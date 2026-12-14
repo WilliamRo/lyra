@@ -629,11 +629,16 @@ class GuestsMixin(GuestTokensMixin):
 
   def guest_avatar(self, guest, name):
     with self.db.lock:
-      avatars = self.db.all(GUEST_VISIBLE_PEOPLE +
+      if 'shell_session_hash' in guest.keys():
+        self.guest_shell_session_now(self.db.conn, guest)
+      elif 'guest_digest' in guest.keys():
+        self.guest_ceiling_now(self.db.conn, guest)
+      avatars = [{'avatar': r['avatar']} for r in self.db.all(
+        GUEST_VISIBLE_PEOPLE +
         'SELECT avatar FROM principals WHERE id IN (SELECT id FROM visible) '
         'UNION ALL SELECT avatar FROM projects WHERE id IN (SELECT project_id FROM granted)',
-        (guest['id'], guest['id'], guest['id']))
-      return self._read_scoped_avatar(avatars, name)
+        (guest['id'], guest['id'], guest['id']))]
+    return self._read_scoped_avatar(avatars, name)
 
   def _guest_expiry(self, data):
     now = self.now()
@@ -706,12 +711,12 @@ class GuestsMixin(GuestTokensMixin):
         }
         for r in rows
       }
-      for r in self.db.all('SELECT i.id, t.ceiling, t.enabled, t.token_hash IS NOT NULL AS present, '
-                           't.token_prefix, t.rotated_at, t.last_used_at FROM guest_invites i '
-                           'JOIN guest_tokens t ON t.principal_id=i.guest_id'):
+      for r in self.db.all('SELECT i.id, i.guest_id, t.ceiling, t.enabled, t.token_hash, '
+                           't.token_hash IS NOT NULL AS present, t.token_prefix, t.rotated_at, t.last_used_at '
+                           'FROM guest_invites i JOIN guest_tokens t ON t.principal_id=i.guest_id'):
         items[r['id']].update(api_ceiling=r['ceiling'], token_enabled=bool(r['enabled']), has_token=bool(r['present']),
                               token_prefix=r['token_prefix'], token_rotated_at=r['rotated_at'],
-                              token_last_used_at=r['last_used_at'])
+                              token_last_used_at=self.guest_last_used_at(r['guest_id'], r['last_used_at'], r['token_hash']))
       for table, column in (('guest_projects', 'project_id'), ('guest_tasks', 'task_id')):
         for r in self.db.all(f'SELECT invite_id,{column} FROM {table} ORDER BY invite_id,{column}'):
           items[r['invite_id']][column + 's'].append(r[column])
@@ -774,6 +779,8 @@ class GuestsMixin(GuestTokensMixin):
       for gid in targets:
         self.events.append(c, 'guest_scope', guest_id=gid)
     self.events.notify()
+    if 'api_ceiling' in data:
+      self.events.notify_sessions()
     return {'updated': True}
 
   def new_guest_reset(self, guest_id, data):
@@ -799,10 +806,12 @@ class GuestsMixin(GuestTokensMixin):
       c.execute("UPDATE users SET status='disabled' WHERE id=?", (u['id'],))
       c.execute("UPDATE principals SET status='revoked',revoked_at=COALESCE(revoked_at,?) WHERE id=?",
                 (self.now(), guest_id))
+      hashes = [r[0] for r in c.execute('SELECT id_hash FROM web_sessions WHERE user_id=?', (u['id'],)).fetchall()]
       c.execute('DELETE FROM web_sessions WHERE user_id=?', (u['id'],))
       c.execute('DELETE FROM guest_reset_codes WHERE user_id=?', (u['id'],))
       for gid in sorted({guest_id} | before):
         self.events.append(c, 'guest_scope', guest_id=gid)
+    self._clear_shell_touches(hashes)
     self.events.notify()
     self.events.notify_sessions()       # Task #259 B: open streams re-check the session now
     return {'disabled': True}
@@ -858,6 +867,7 @@ class GuestsMixin(GuestTokensMixin):
       if not HANDLE_RE.fullmatch(username) or username in RESERVED_HANDLES:
         raise ApiError(422, 'bad_username', 'choose an available agent-style handle')
     password_hash = security.hash_password(password)
+    cleared_hashes = []
     with self.db.tx() as c:
       now = self.now()
       row = c.execute(query, (digest, now)).fetchone()
@@ -866,6 +876,8 @@ class GuestsMixin(GuestTokensMixin):
       if reset:
         c.execute('UPDATE users SET password_hash=? WHERE id=?', (password_hash, row['id']))
         c.execute('DELETE FROM guest_reset_codes WHERE user_id=?', (row['id'],))
+        cleared_hashes = [r[0] for r in c.execute(
+          'SELECT id_hash FROM web_sessions WHERE user_id=?', (row['id'],)).fetchall()]
         c.execute('DELETE FROM web_sessions WHERE user_id=?', (row['id'],))
         self.events.append(c, 'guest_scope', guest_id=row['principal_id'])
         self.throttle.clear('guest-u:' + row['username'].lower())
@@ -886,6 +898,7 @@ class GuestsMixin(GuestTokensMixin):
         session = self._issue_session(c, user, bool(data.get('remember')))
     self.events.notify()
     if reset:
+      self._clear_shell_touches(cleared_hashes)
       # Task #259 B: the reset signed this guest out everywhere; open streams re-check the session now.
       self.events.notify_sessions()
       return {'reset': True}

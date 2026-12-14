@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Optional
 from urllib.parse import urlsplit
@@ -84,6 +85,71 @@ def _bool(v):
   return str(v).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+_TRUSTED_HOST_RE = re.compile(
+  r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\Z'
+)
+TRUSTED_ORIGIN_CAP = 64
+
+
+def normalize_trusted_origin(raw, *, strict_header=False):
+  """Validate and normalize https://host[:port]; reject HTTP, wildcards, null, paths, userinfo."""
+  if not isinstance(raw, str):
+    raise ValueError('trusted origin must be a string')
+  if strict_header and raw != raw.strip():
+    raise ValueError('trusted origin must not have leading or trailing whitespace')
+  val = raw if strict_header else raw.strip()
+  if not val or len(val) > 269 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in val):
+    raise ValueError('trusted origin is empty or contains invalid characters')
+  if any(ch in val for ch in ('*', '?', '#', '@')):
+    raise ValueError('trusted origin must be a concrete origin without wildcards, queries, fragments or userinfo')
+  if '://' not in val:
+    raise ValueError('trusted origin must use https://host[:port]')
+  u = urlsplit(val)
+  if u.scheme.lower() != 'https' or not u.netloc or u.netloc.endswith(':'):
+    raise ValueError('trusted origin must use https://host[:port]')
+  if u.username is not None or u.password is not None or u.path != '' or u.query != '' or u.fragment != '':
+    raise ValueError('trusted origin must not include userinfo, path, query or fragment')
+  try:
+    port = u.port
+    host = (u.hostname or '').lower()
+  except ValueError as exc:
+    raise ValueError('trusted origin has an invalid port or host') from exc
+  if not host or host == 'null' or host.endswith('.') or len(host) > 253:
+    raise ValueError('trusted origin has an invalid host')
+  if port is not None and not 1 <= port <= 65535:
+    raise ValueError('trusted origin port out of range')
+  try:
+    ip = ipaddress.ip_address(host)
+    host_part = f'[{ip}]' if ip.version == 6 else str(ip)
+  except ValueError:
+    if not _TRUSTED_HOST_RE.fullmatch(host):
+      raise ValueError('trusted origin host must be a valid DNS name or IP address')
+    host_part = host
+  if port == 443 and strict_header:
+    raise ValueError('Origin header must not include explicit default port :443')
+  canonical = f'https://{host_part}' if port in (None, 443) else f'https://{host_part}:{port}'
+  if strict_header and val != canonical:
+    raise ValueError('non-canonical Origin header')
+  return canonical
+
+
+def parse_trusted_origins_csv(raw):
+  """Parse a comma-separated list of HTTPS origins into a deduplicated sorted list."""
+  out = []
+  seen = set()
+  for part in str(raw or '').split(','):
+    item = part.strip()
+    if not item:
+      continue
+    origin = normalize_trusted_origin(item)
+    if origin not in seen:
+      seen.add(origin)
+      out.append(origin)
+    if len(out) > TRUSTED_ORIGIN_CAP:
+      raise ValueError(f'at most {TRUSTED_ORIGIN_CAP} trusted origins are supported')
+  return sorted(out)
+
+
 @dataclass
 class Settings:
   bind: str = '127.0.0.1'
@@ -113,6 +179,12 @@ class Settings:
   invite_ttl_sec: int = 86400
   invite_retry_window_sec: int = 600
   remember_me_days: int = 30
+  guest_shell_remember_days: int = 90
+  guest_trusted_origins: str = ''
+  org_name: str = ''
+  guest_max_sse_per_principal: int = 2
+  guest_max_sse_total: int = 64
+  guest_last_used_flush_sec: int = 300
   session_idle_hours: int = 12
   max_body_bytes: int = 65536
   # /checkin and /me/model-catalog may carry a full model catalog (64 models with long
@@ -321,6 +393,15 @@ def validate(s):
     problems.append('MCP/OAuth TTLs and caps must be positive')
   if s.mcp_auth_code_ttl_sec > 60:
     problems.append('LYRA_MCP_AUTH_CODE_TTL_SEC must not exceed 60')
+  if not 1 <= s.guest_shell_remember_days <= 90:
+    problems.append('LYRA_GUEST_SHELL_REMEMBER_DAYS must be between 1 and 90')
+  if min(s.guest_max_sse_per_principal, s.guest_max_sse_total, s.guest_last_used_flush_sec) <= 0:
+    problems.append('guest SSE caps and flush intervals must be positive')
+  if s.guest_trusted_origins:
+    try:
+      parse_trusted_origins_csv(s.guest_trusted_origins)
+    except ValueError as exc:
+      problems.append(f'LYRA_GUEST_TRUSTED_ORIGINS: {exc}')
   if not hasattr(hashlib, 'scrypt'):
     problems.append(
       "Python's hashlib lacks scrypt (common with Apple's LibreSSL /usr/bin/python3 on macOS); "
@@ -347,5 +428,6 @@ def describe(s):
     'message_ttl_sec': s.message_ttl_sec,
     'invite_ttl_sec': s.invite_ttl_sec,
     'remember_me_days': s.remember_me_days,
+    'guest_shell_remember_days': s.guest_shell_remember_days,
     'recent_conversation_days': s.recent_conversation_days,
   }

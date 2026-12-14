@@ -244,7 +244,9 @@ class AttachmentMixin:
 
   def read_attachment(self, viewer, aid, include_all=False, *, metadata_only=False):
     with self.db.lock:
-      if 'guest_digest' in viewer.keys():
+      if 'shell_session_hash' in viewer.keys():
+        self.guest_shell_session_now(self.db.conn, viewer)
+      elif 'guest_digest' in viewer.keys():
         self.guest_ceiling_now(self.db.conn, viewer)
       row = self.db.one('SELECT a.*, m.conversation_id, cv.kind AS conversation_kind FROM attachments a '
                         'LEFT JOIN message_attachments ma ON ma.attachment_id=a.id '
@@ -254,7 +256,9 @@ class AttachmentMixin:
         raise ApiError(404, 'no_attachment', 'unknown attachment')
       cid = row['conversation_id']
       if cid is None:
-        allowed = row['uploader_id'] == viewer['id'] and 'guest_digest' not in viewer.keys()
+        allowed = (row['uploader_id'] == viewer['id']
+                   and 'guest_digest' not in viewer.keys()
+                   and 'shell_session_hash' not in viewer.keys())
       elif row['conversation_kind'] == 'agent_guest':
         allowed = viewer['kind'] == 'owner' or self._can_chat(self.db.conn, cid, viewer)
       elif row['conversation_kind'] == 'human_dm':

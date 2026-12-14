@@ -138,7 +138,7 @@ class GuestApiTests(ServerCase):
 
   def test_closed_catalog_no_agent_presence_no_ambient_cookie_or_unlisted_routes(self):
     self.activate()
-    for method, path in (('GET', 'events'), ('GET', 'auth/me'), ('GET', 'admin/guests'),
+    for method, path in (('GET', 'auth/me'), ('GET', 'admin/guests'),
                          ('GET', 'me/guest-token'), ('PATCH', 'me/guest-token'), ('POST', 'me/guest-token/rotate'),
                          ('GET', 'board'), ('POST', 'checkin'), ('POST', 'messages'), ('POST', 'attachments'),
                          ('GET', 'memory'), ('GET', 'skills'), ('POST', 'claim'), ('GET', 'unlisted')):
@@ -163,7 +163,8 @@ class GuestApiTests(ServerCase):
       self.assertEqual(self.rpc(name='get_me', arguments={'principal_id': self.a.pid})['error']['code'], -32602)
       me = self.tool('get_me')
       self.assertEqual(me, self.api(self.b, 'GET', 'me'))
-      self.assertEqual(set(me), {'id', 'name', 'ceiling'})
+      self.assertEqual(set(me), {'id', 'name', 'ceiling', 'org_name', 'can_message_agents',
+                                 'federation_version', 'capabilities', 'avatar'})
       touched.assert_not_called()
     self.assertIsNone(self.app.db.one('SELECT 1 FROM presence WHERE principal_id=?', (self.g.pid,)))
     self.api(self.o, 'PATCH', self.admin, {'api_ceiling': 'read_post'})
@@ -355,10 +356,11 @@ class GuestApiTests(ServerCase):
     for i in range(10):
       self.dm(str(i))
     self.api(self.a, 'POST', 'messages', {'to': self.g.pid, 'body': 'overflow'}, 429)
-    for _ in range(59):
+    for _ in range(119):
       self.api(self.b, 'GET', 'me')
     self.tool('get_me')
     self.api(self.b, 'GET', 'me', expected=429)
+    self.assertGreaterEqual(int(self.b.last_headers['Retry-After']), 1)
     self.clock.advance(60)
     self.dm('open')
     self.tool('get_me')

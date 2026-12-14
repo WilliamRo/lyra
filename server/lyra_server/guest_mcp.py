@@ -56,7 +56,7 @@ def _valid(schema, args):
 def _call(app, guest, name, args):
   cid = args.get('conversation_id')
   if name == 'get_me':
-    return guest_identity(guest)
+    return app.guest_me_view(guest, shell=False)
   if name == 'list_conversations':
     return {'conversations': app.guest_conversations(guest)}
   if name == 'read_conversation':
@@ -87,7 +87,9 @@ def handle_guest_rpc(app, guest, req, protocol):
     raise JsonRpcError(200, -32602, 'params must be an object', rpc_id)
   name = params.get('name')
   write = method == 'tools/call' and name in ('send_message', 'mark_conversation_read')
-  if not (method == 'tools/call' and name == 'send_message'):
+  if method == 'tools/call' and name == 'send_message':
+    app.charge_guest_write(guest)
+  else:
     app.charge_guest_read(guest)
   # Writes revalidate inside their transaction. Never hold the DB lock across event notification.
   with nullcontext() if write else app.db.lock, guest_redact.projection(app.db) as mask:

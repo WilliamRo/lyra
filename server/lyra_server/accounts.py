@@ -5,7 +5,9 @@
 import secrets
 
 from . import security
+from .db import loads
 from .events import ApiError
+from .guest_tokens import guest_shell_session_hash
 
 
 COOKIE_NAME = 'lyra_session'
@@ -53,7 +55,9 @@ class AccountsMixin:
         raise ApiError(404, 'no_user', 'unknown username')
       c.execute('UPDATE users SET password_hash=? WHERE id=?',
                 (security.hash_password(password), row['id']))
+      hashes = [r[0] for r in c.execute('SELECT id_hash FROM web_sessions WHERE user_id=?', (row['id'],)).fetchall()]
       c.execute('DELETE FROM web_sessions WHERE user_id=?', (row['id'],))
+    self._clear_shell_touches(hashes)
     self.events.notify_sessions()
     return {'username': username, 'sessions_cleared': True}
 
@@ -106,6 +110,81 @@ class AccountsMixin:
       with self.db.tx() as c:
         c.execute('DELETE FROM web_sessions WHERE id_hash=?', (security.token_hash(token),))
       self.events.notify_sessions()
+
+  def guest_shell_login(self, username, password, remember, client_ip, origin):
+    from .guests import guest_can_message_agents
+    approved = self.is_trusted_guest_origin(origin)
+    if not approved:
+      raise ApiError(403, 'origin_not_allowed', 'origin is not allowed for guest shell sign-in')
+    uname = username.strip()[:USERNAME_MAX].lower() if isinstance(username, str) else ''
+    keys = [f'guest-u:{uname}', f'guest-ip:{client_ip}']
+    wait = self.throttle.retry_after(keys)
+    if wait:
+      raise ApiError(429, 'too_many_attempts', 'too many failed sign-ins; try again later',
+                     retry_after=wait)
+    row = self.db.one(
+      "SELECT u.*, p.status AS principal_status, p.display_name, p.handle, p.avatar "
+      "FROM users u JOIN principals p ON p.id=u.principal_id "
+      "WHERE u.username=? AND u.status='active' AND u.role='guest' AND p.kind='guest'",
+      (uname,),
+    )
+    if row and row['principal_status'] != 'admitted':
+      row = None
+    stored = row['password_hash'] if row else security.hash_password(secrets.token_hex(8))
+    if not security.verify_password(password if isinstance(password, str) else '', stored) or not row:
+      self.throttle.fail(keys)
+      raise ApiError(401, 'bad_credentials', 'wrong username or password')
+    token = security.new_token('lygs')
+    sid_hash = guest_shell_session_hash(approved, token)
+    remember_days = min(int(self.settings.guest_shell_remember_days), 90)
+    with self.db.tx() as c:
+      if not self.is_trusted_guest_origin(approved, c):
+        raise ApiError(403, 'origin_not_allowed', 'origin is not allowed for guest shell sign-in')
+      fresh = c.execute(
+        "SELECT u.id, u.username, u.role, u.principal_id, p.display_name, p.handle, p.avatar "
+        "FROM users u JOIN principals p ON p.id=u.principal_id "
+        "WHERE u.id=? AND u.password_hash=? AND u.status='active' AND p.kind='guest' AND p.status='admitted'",
+        (row['id'], stored),
+      ).fetchone()
+      if not fresh:
+        raise ApiError(401, 'bad_credentials', 'wrong username or password')
+      now = self.now()
+      expires = now + (remember_days * 86400 if remember else min(self.settings.session_idle_hours * 3600, remember_days * 86400))
+      c.execute(
+        'INSERT INTO web_sessions(id_hash, user_id, persistent, created_at, last_seen_at, '
+        'expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+        (sid_hash, fresh['id'], 1 if remember else 0, now, now, expires),
+      )
+      can_agents = guest_can_message_agents(c, fresh['principal_id'])
+      org = self.org_name(c)
+    self.throttle.clear(keys[0])
+    user = {
+      'username': fresh['username'],
+      'role': fresh['role'],
+      'principal_id': fresh['principal_id'],
+      'handle': fresh['handle'] or fresh['username'],
+      'display_name': fresh['display_name'] or fresh['username'],
+      'avatar': loads(fresh['avatar']),
+      'can_message_agents': can_agents,
+    }
+    return {
+      'token': token,
+      'expires_at': expires,
+      'persistent': bool(remember),
+      'user': user,
+      'org_name': org,
+      'federation_version': 1,
+      'capabilities': self.guest_capabilities(shell=True),
+    }
+
+  def guest_shell_logout(self, guest):
+    sid_hash = guest.get('shell_session_hash')
+    if sid_hash:
+      with self.db.tx() as c:
+        c.execute('DELETE FROM web_sessions WHERE id_hash=?', (sid_hash,))
+      self._clear_shell_touches([sid_hash])
+      self.events.notify_sessions()
+    return {'ok': True}
 
   def user_for_cookie(self, token, *, touch=True):
     """Validate a session. Passive callers leave the idle deadline unchanged."""

@@ -69,10 +69,12 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
       derived_changed = self.sweep_derived_presence(c, now)
       expired, _lapsed = self.sweep_messages(c, now)
       self.events.prune(c, now - self.settings.event_retention_days * 86400)
+      flushed_guest = self.stage_guest_activity_flush(c, force=False)
       self.prune_sessions(c, now)
       self.sweep_orphan_attachments(c, now)
       self.sweep_oauth(c, now)
       self.sweep_mcp_events(c, now)
+    self.ack_guest_activity_flush(flushed_guest)
     if went_offline or expired or reaped_progress or derived_changed:
       self.events.notify()
     try:
@@ -81,6 +83,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
       log.exception('watchdog sweep failed')
     # i. Lapsed leases become claimable again; wake long-pollers to retry.
     self.delivery_cv_notify()
+    self.reap_dead_guest_sse_slots()
     return {'offline': went_offline, 'expired': expired, 'reaped_progress': reaped_progress,
             'derived_changed': derived_changed}
 
@@ -98,6 +101,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Questions
   def stop(self):
     self._stop.set()
     self.stop_mcp_events_workers()
+    self.flush_guest_activity(force=True)
     self.events.close()
     self.delivery_cv_notify()
     self._notify_control_waiters()

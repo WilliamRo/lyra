@@ -26,7 +26,7 @@ from .security import token_hash
 from .guest_stream import GuestStream
 from . import guest_redact
 from .guest_views import guest_comment_thread, guest_message, guest_pin
-from .guest_tokens import guest_api_error, guest_identity, invalid_guest_token
+from .guest_tokens import guest_api_error, guest_identity, guest_sse_slot_cancelled, invalid_guest_token
 from .progress import strip_owner_bullet_fields
 from .registry import AVATAR_HASHED_RE, ROLE_TIERS, can_read_all
 from .snapshots import CompactSnapshot, json_bytes
@@ -301,6 +301,22 @@ def h_guest_login(ctx):
   return {'user': user, 'remember': bool(b.get('remember'))}
 
 
+@route('POST', r'/api/v1/auth/guest/shell-login', PUBLIC)
+def h_guest_shell_login(ctx):
+  b = ctx.body()
+  return ctx.app.guest_shell_login(
+    b.get('username'), b.get('password'), bool(b.get('remember')),
+    ctx.client_ip(), ctx.h._single_origin(),
+  )
+
+
+@route('POST', r'/api/v1/auth/guest/shell-logout', BROWSER)
+def h_guest_shell_logout(ctx):
+  if not ctx.guest_shell:
+    raise invalid_guest_token()
+  return ctx.app.guest_shell_logout(ctx.principal)
+
+
 @route('POST', r'/api/v1/auth/guest/signup', PUBLIC)
 def h_guest_signup(ctx):
   ctx.check_origin()
@@ -374,6 +390,24 @@ def h_guest_enable(ctx, guest_id):
   return ctx.app.enable_guest(int(guest_id))
 
 
+@route('GET', r'/api/v1/admin/guests/trusted-origins', ADMIN_API)
+def h_guest_trusted_origins_list(ctx):
+  return ctx.app.list_trusted_guest_origins()
+
+
+@route('POST', r'/api/v1/admin/guests/trusted-origins', ADMIN_API)
+def h_guest_trusted_origins_add(ctx):
+  return ctx.app.add_trusted_guest_origin(ctx.body())
+
+
+@route('DELETE', r'/api/v1/admin/guests/trusted-origins', ADMIN_API)
+def h_guest_trusted_origins_del(ctx):
+  data = ctx.body()
+  if not data and 'origin' in ctx.query():
+    data = {'origin': ctx.query()['origin']}
+  return ctx.app.remove_trusted_guest_origin(data)
+
+
 @route('GET', r'/api/v1/auth/me', BROWSER)
 def h_me(ctx):
   return {'user': ctx.app._user_view(ctx.user)}
@@ -389,7 +423,8 @@ def h_self_picture(ctx):
   if ctx.h.headers.get_content_type() == 'application/json':
     ctx.app.check_self_avatar_fields(ctx.principal, ctx.body())
     raise ApiError(415, 'unsupported_media_type', 'expected an image body')
-  return ctx.app.upload_avatar(ctx.principal['id'], ctx.read_bytes(ctx.settings.max_avatar_bytes, 'avatar_too_large'))
+  return ctx.app.upload_avatar(ctx.principal['id'], ctx.read_bytes(ctx.settings.max_avatar_bytes, 'avatar_too_large'),
+                               principal=ctx.principal)
 
 
 def _avatar_target_handle(ctx, fields):
@@ -1615,7 +1650,7 @@ def h_checkin(ctx):
 def h_agent_me(ctx):
   p = ctx.principal
   if ctx.guest_api:
-    return guest_identity(p)
+    return ctx.app.guest_me_view(p, shell=ctx.guest_shell)
   pool_row = ctx.app.db.one(
     'SELECT id, reporter_principal_id, account_key, usage FROM pools WHERE id=?',
     (p['pool_id'],),
@@ -1779,6 +1814,7 @@ class Ctx:
     self.principal = None
     self.is_admin = False
     self.guest_api = False
+    self.guest_shell = False
     self.response_status = 200
     self._body = None
     self._body_read = False
@@ -1908,8 +1944,17 @@ class Ctx:
 
 
 # Match resolved handlers (including HTTP method), never just a URL prefix.
-GUEST_API = frozenset((h_agent_me, h_convs, h_conv_get, h_conv_msgs, h_conv_pins_list, h_msg_search,
-                       h_msg_loc, h_task_timeline, h_image, h_attachment_limits, h_read, h_conv_send))
+GUEST_API = frozenset((
+  h_agent_me, h_projects, h_project_detail, h_avatar, h_convs, h_conv_get, h_conv_msgs,
+  h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline, h_image, h_attachment_limits,
+  h_read, h_conv_send,
+))
+GUEST_SHELL_API = frozenset((
+  h_agent_me, h_self_avatar, h_self_picture, h_projects, h_project_detail, h_avatar, h_convs,
+  h_conv_get, h_conv_msgs, h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline,
+  h_image, h_attachment_limits, h_read, h_conv_send, h_guest_shell_logout,
+))
+GUEST_SHELL_CORS_HANDLERS = GUEST_SHELL_API | frozenset((h_guest_shell_login,))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2005,6 +2050,15 @@ class Handler(BaseHTTPRequestHandler):
     extra_hdrs = dict(extra or {})
     if self.close_connection and not any(k.lower() == 'connection' for k in extra_hdrs):
       extra_hdrs['Connection'] = 'close'
+    cors_origin = getattr(self, '_cors_origin', None)
+    if cors_origin:
+      extra_hdrs.setdefault('Access-Control-Allow-Origin', cors_origin)
+      extra_hdrs.setdefault('Access-Control-Expose-Headers', 'Retry-After')
+      vary_key = next((k for k in extra_hdrs if k.lower() == 'vary'), 'Vary')
+      vals = [v.strip() for v in extra_hdrs.get(vary_key, '').split(',') if v.strip()]
+      if not any(v.lower() == 'origin' for v in vals):
+        vals.append('Origin')
+      extra_hdrs[vary_key] = ', '.join(vals)
     hsts = None if any(k.lower() == 'strict-transport-security' for k in extra_hdrs) else self._hsts_header()
     self.send_response(status)
     self.send_header('Content-Type', ctype)
@@ -2171,25 +2225,117 @@ class Handler(BaseHTTPRequestHandler):
     http_st, extra_hdrs, resp = ctx.app.mcp_handle_rpc(principal, req)
     return self._json(http_st, resp, extra=extra_hdrs)
 
+  @staticmethod
+  def _cors_route_methods(path):
+    if path == '/api/v1/events':
+      return ('GET',)
+    methods = []
+    for m, rx, _auth, fn in ROUTES:
+      if fn in GUEST_SHELL_CORS_HANDLERS and rx.match(path) and m not in methods:
+        methods.append(m)
+    return tuple(methods)
+
+  def _single_origin(self):
+    origins = self.headers.get_all('Origin', [])
+    return origins[0] if len(origins) == 1 else None
+
+  def _cors_preflight(self):
+    self._ctx = None
+    self._cors_origin = None
+    path = urlsplit(self.path).path
+    methods = self._cors_route_methods(path)
+    if not methods:
+      return self._json(405, {'error': 'method_not_allowed', 'message': 'CORS is unavailable for this route'})
+    approved = self.server.app.is_trusted_guest_origin(self._single_origin())
+    if not approved:
+      return self._json(403, {'error': 'origin_not_allowed', 'message': 'origin is not allowed'})
+    req_method = (self.headers.get('Access-Control-Request-Method') or '').strip().upper()
+    if not req_method or req_method not in methods:
+      return self._json(405, {'error': 'method_not_allowed', 'message': 'requested method is not allowed'})
+    if self._has_unread_body():
+      self.close_connection = True
+    allow_methods = ', '.join([*methods, 'OPTIONS'])
+    extra = {
+      'Access-Control-Allow-Origin': approved,
+      'Access-Control-Allow-Methods': allow_methods,
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type, Last-Event-ID',
+      'Access-Control-Expose-Headers': 'Retry-After',
+      'Access-Control-Max-Age': '600',
+      'Vary': 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers',
+    }
+    self._headers(204, 'text/plain; charset=utf-8', None, extra)
+    return None
+
   def _dispatch(self, method):
     self._ctx = None
+    self._cors_origin = None
     path = urlsplit(self.path).path
     # Do not fall through to public routes, SSE, or a more privileged ambient cookie.
     ctx = Ctx(self)
     self._ctx = ctx
-    guest_auth = [a.split(None, 1)[1].strip() for a in self.headers.get_all('Authorization', [])
+    cors_methods = self._cors_route_methods(path)
+    raw_origin = self._single_origin()
+    auth_headers = self.headers.get_all('Authorization', [])
+    shell_auth = [a.split(None, 1)[1].strip() for a in auth_headers
+                  if re.match(r'(?i)^bearer\s+lygs_', a)]
+    guest_auth = [a.split(None, 1)[1].strip() for a in auth_headers
                   if re.match(r'(?i)^bearer\s+lyg_', a)]
-    if guest_auth:
+    if shell_auth:
       ctx.guest_api = True
-      allowed = ((path == '/mcp' and method == 'POST') or
-                 any(m == method and fn in GUEST_API and rx.match(path) for m, rx, auth, fn in ROUTES))
+      ctx.guest_shell = True
+      approved = ctx.app.is_trusted_guest_origin(raw_origin)
+      if not approved:
+        return self._json(403, {'error': 'origin_not_allowed', 'message': 'origin is not allowed for guest shell access'})
+      if method in cors_methods:
+        self._cors_origin = approved
+      allowed = (len(auth_headers) == 1 and
+                 ((path == '/api/v1/events' and method == 'GET') or
+                  any(m == method and fn in GUEST_SHELL_API and rx.match(path) for m, rx, auth, fn in ROUTES)))
       try:
-        ctx.principal = ctx.app.guest_bearer(guest_auth[0], ctx.client_ip(),
-                                             allowed=allowed and len(self.headers.get_all('Authorization')) == 1)
-        if path != '/mcp' and (method == 'GET' or path.endswith('/read')):
-          ctx.app.charge_guest_read(ctx.principal)
+        ctx.principal = ctx.app.guest_shell_bearer(
+          shell_auth[0], approved, ctx.client_ip(), allowed=allowed)
+        if path == '/api/v1/events':
+          ctx.app.charge_guest_sse_connect(ctx.principal)
+        elif path != '/api/v1/auth/guest/shell-logout':
+          if method in ('POST', 'PUT', 'PATCH', 'DELETE') and not path.endswith('/read'):
+            ctx.app.charge_guest_write(ctx.principal)
+          elif method == 'GET' or path.endswith('/read'):
+            ctx.app.charge_guest_read(ctx.principal)
       except ApiError as exc:
-        return self._json(exc.status, exc.body())
+        extra = {'Retry-After': str(exc.extra['retry_after'])} if exc.status == 429 and exc.extra.get('retry_after') else None
+        return self._json(exc.status, exc.body(), extra=extra)
+    elif guest_auth:
+      ctx.guest_api = True
+      approved = ctx.app.is_trusted_guest_origin(raw_origin)
+      if approved and method in cors_methods:
+        self._cors_origin = approved
+      allowed = (len(auth_headers) == 1 and
+                 ((path == '/mcp' and method == 'POST') or
+                  (path == '/api/v1/events' and method == 'GET') or
+                  any(m == method and fn in GUEST_API and rx.match(path) for m, rx, auth, fn in ROUTES)))
+      try:
+        ctx.principal = ctx.app.guest_bearer(guest_auth[0], ctx.client_ip(), allowed=allowed)
+        if path == '/api/v1/events':
+          ctx.app.charge_guest_sse_connect(ctx.principal)
+        elif path != '/mcp':
+          if method in ('POST', 'PUT', 'PATCH', 'DELETE') and not path.endswith('/read'):
+            ctx.app.charge_guest_write(ctx.principal)
+          elif method == 'GET' or path.endswith('/read'):
+            ctx.app.charge_guest_read(ctx.principal)
+      except ApiError as exc:
+        extra = {'Retry-After': str(exc.extra['retry_after'])} if exc.status == 429 and exc.extra.get('retry_after') else None
+        return self._json(exc.status, exc.body(), extra=extra)
+    elif method == 'POST' and path == '/api/v1/auth/guest/shell-login':
+      approved = ctx.app.is_trusted_guest_origin(raw_origin)
+      if not approved:
+        return self._json(403, {'error': 'origin_not_allowed', 'message': 'origin is not allowed for guest shell sign-in'})
+      self._cors_origin = approved
+    elif method == 'POST' and path == '/api/v1/auth/guest/shell-logout':
+      approved = ctx.app.is_trusted_guest_origin(raw_origin)
+      if not approved:
+        return self._json(403, {'error': 'origin_not_allowed', 'message': 'origin is not allowed for guest shell logout'})
+      self._cors_origin = approved
+      return self._json(401, invalid_guest_token().body())
     if method in ('GET', 'HEAD') and path in ('/', '/index.html', '/guest'):
       return self._static('index.html', head_only=(method == 'HEAD'))
     if method in ('GET', 'HEAD') and path.startswith('/static/'):
@@ -2203,7 +2349,7 @@ class Handler(BaseHTTPRequestHandler):
       self._headers(405, 'application/json; charset=utf-8', 0)
       return
     if method == 'GET' and path == '/api/v1/events':
-      return self._sse()
+      return self._sse(ctx)
     try:
       if path == '/mcp':
         return self._mcp(ctx)
@@ -2214,25 +2360,29 @@ class Handler(BaseHTTPRequestHandler):
         if not hit:
           continue
         if ctx.guest_api:
-          if fn not in GUEST_API:
+          allowset = GUEST_SHELL_API if ctx.guest_shell else GUEST_API
+          if fn not in allowset:
             raise invalid_guest_token()
         elif auth != PUBLIC:
           passive = method == 'GET' and ctx.query().get('passive') == '1'
           ctx.authenticate(auth, method, touch=not passive)
-        # Keep the grant check and the JSON read in one snapshot. Image reads lock inside read_attachment.
+        # Keep the grant check and the JSON read in one snapshot. Image and avatar reads manage locking internally.
         guard = ctx.app.db.lock if ctx.is_guest and method == 'GET' and fn not in (h_image, h_avatar) else nullcontext()
-        guest = ctx.is_guest or fn in (h_guest_login, h_guest_signup, h_guest_reset)
+        guest = ctx.is_guest or fn in (h_guest_login, h_guest_signup, h_guest_reset, h_guest_shell_login)
         with guard, guest_redact.projection(ctx.app.db) if guest else nullcontext() as mask:
-          if ctx.guest_api and method == 'GET' and fn is not h_image:
-            ceiling = ctx.app.guest_ceiling_now(ctx.app.db.conn, ctx.principal)
-            ctx.principal = dict(ctx.principal, ceiling=ceiling)
+          if ctx.guest_api and method == 'GET' and fn not in (h_image, h_avatar):
+            if ctx.guest_shell:
+              ctx.app.guest_shell_session_now(ctx.app.db.conn, ctx.principal)
+            else:
+              ceiling = ctx.app.guest_ceiling_now(ctx.app.db.conn, ctx.principal)
+              ctx.principal = dict(ctx.principal, ceiling=ceiling)
           out = fn(ctx, *hit.groups())
           if ctx.is_guest and isinstance(out, dict) and 'message' in out:
             out['message'] = guest_message(out['message'])
           # Final copy after shaping, including compact snapshots, write echoes and nested card replies.
           if mask is not None:
-            # Only the browser management response may disclose a freshly issued credential.
-            issued = out.pop('token', None) if fn is h_guest_token else None
+            # Only the direct token-issuing responses may disclose a freshly issued credential.
+            issued = out.pop('token', None) if fn in (h_guest_token, h_guest_shell_login) else None
             out = mask.project(out)
             if issued:
               out['token'] = issued
@@ -2257,7 +2407,8 @@ class Handler(BaseHTTPRequestHandler):
       error = exc.body()
       if ctx.is_guest:
         error = guest_redact.GuestRedactor(ctx.app.db).project(error)
-      return self._json(exc.status, error, ctx.cookie_out)
+      extra = {'Retry-After': str(exc.extra['retry_after'])} if exc.status == 429 and exc.extra.get('retry_after') else None
+      return self._json(exc.status, error, ctx.cookie_out, extra=extra)
     except (BrokenPipeError, ConnectionResetError):
       return None
     except Exception:  # noqa: BLE001
@@ -2279,98 +2430,130 @@ class Handler(BaseHTTPRequestHandler):
     the session is due for a re-check, or the scope changed; a quiet timeout ticks every GUEST_TICK_SEC with no lock.
     """
     app = ctx.app
-    q = ctx.query()
-    resume2 = q.get('resume') == '2'
-    token = ctx.cookie()
-    stream = GuestStream(app, ctx.principal, token, resume2)
-    with app.db.lock:
-      latest = app.events.latest_id()
-      oldest = app.events.oldest_id() if resume2 else None
-      stream.prime(getattr(app.events, 'session_seq', None))
-    raw = self.headers.get('Last-Event-ID') or q.get('last')
-    if resume2:
-      last, reset_reason = _parse_sse_cursor(raw, oldest, latest, enforce_cap=True)
-    else:
-      reset_reason = None
+    is_guest_api = ctx.guest_api is True
+    is_guest_shell = ctx.guest_shell is True
+    if not is_guest_api:
       try:
-        cursor = int(raw)
-      except (TypeError, ValueError):
-        cursor = latest
-      last = cursor if 0 <= cursor <= latest else latest
-    self.close_connection = True
-    self._headers(200, 'text/event-stream; charset=utf-8', None,
-                  {'X-Accel-Buffering': 'no', 'Connection': 'close'}, cache='no-store')
-    replay_target = None
+        app.charge_guest_sse_connect(ctx.principal)
+      except ApiError as exc:
+        extra = {'Retry-After': str(exc.extra['retry_after'])} if exc.status == 429 and exc.extra.get('retry_after') else None
+        return self._json(exc.status, exc.body(), extra=extra)
+    pid = ctx.principal['id']
+    slot = app.acquire_guest_sse_slot(pid, getattr(self, 'request', None))
+    if slot is None:
+      return self._json(
+        429,
+        {'error': 'too_many_streams', 'message': 'too many concurrent guest event streams', 'retry_after': 15},
+        extra={'Retry-After': '15'},
+      )
     try:
-      if not resume2:
-        self.wfile.write(b'retry: 3000\nevent: workspace\ndata: {}\n\n')
+      q = ctx.query()
+      resume2 = q.get('resume') == '2'
+      if is_guest_shell:
+        token, auth_mode = None, 'shell_bearer'
+      elif is_guest_api:
+        token, auth_mode = None, 'guest_token'
       else:
-        self.wfile.write(b'retry: 3000\n\n')
-        if reset_reason:
-          self._write_reset(latest, reset_reason)
-        elif last >= latest:
-          self._write_replay_end(latest)
+        token, auth_mode = ctx.cookie(), 'cookie'
+      stream = GuestStream(app, ctx.principal, token, resume2, auth_mode=auth_mode)
+      with app.db.lock:
+        latest = app.events.latest_id()
+        oldest = app.events.oldest_id() if resume2 else None
+        stream.prime(getattr(app.events, 'session_seq', None))
+      raw = self.headers.get('Last-Event-ID') or q.get('last')
+      if resume2:
+        last, reset_reason = _parse_sse_cursor(raw, oldest, latest, enforce_cap=True)
+      else:
+        reset_reason = None
+        try:
+          cursor = int(raw)
+        except (TypeError, ValueError):
+          cursor = latest
+        last = cursor if 0 <= cursor <= latest else latest
+      if guest_sse_slot_cancelled(slot):
+        return
+      self.close_connection = True
+      self._headers(200, 'text/event-stream; charset=utf-8', None,
+                    {'X-Accel-Buffering': 'no', 'Connection': 'close'}, cache='no-store')
+      replay_target = None
+      try:
+        if not resume2:
+          self.wfile.write(b'retry: 3000\nevent: workspace\ndata: {}\n\n')
         else:
-          replay_target = latest
-      self.wfile.flush()
-      while not self.server.stopping:
-        s_seq = getattr(app.events, 'session_seq', None)
-        batch = app.events.since(last, max_id=replay_target, cached=True)
-        active, updates = stream.process(batch, s_seq)
-        if not active:
-          self.wfile.write(b'event: signed-out\ndata: {}\n\n')
-          self.wfile.flush()
-          return
-        if batch:
-          last = batch[-1]['id']
-          wrote = False
-          if updates:
-            ws_eid = None
-            for eid, kind, payload in updates:
-              if kind == 'workspace':
-                ws_eid = eid
-              else:
-                self.wfile.write(f'id: {eid}\nevent: {kind}\ndata: {json.dumps(payload)}\n\n'.encode())
+          self.wfile.write(b'retry: 3000\n\n')
+          if reset_reason:
+            self._write_reset(latest, reset_reason)
+          elif last >= latest:
+            self._write_replay_end(latest)
+          else:
+            replay_target = latest
+        self.wfile.flush()
+        while not self.server.stopping:
+          # Read session_seq BEFORE checking slot cancellation (Dekker ordering vs notify_sessions()).
+          s_seq = getattr(app.events, 'session_seq', None)
+          if guest_sse_slot_cancelled(slot):
+            return
+          batch = app.events.since(last, max_id=replay_target, cached=True)
+          active, updates = stream.process(batch, s_seq)
+          if guest_sse_slot_cancelled(slot):
+            return
+          if not active:
+            self.wfile.write(b'event: signed-out\ndata: {}\n\n')
+            self.wfile.flush()
+            return
+          if batch:
+            last = batch[-1]['id']
+            wrote = False
+            if updates:
+              ws_eid = None
+              for eid, kind, payload in updates:
+                if kind == 'workspace':
+                  ws_eid = eid
+                else:
+                  self.wfile.write(f'id: {eid}\nevent: {kind}\ndata: {json.dumps(payload)}\n\n'.encode())
+                  wrote = True
+              if not resume2:
+                self.wfile.write(b'event: workspace\ndata: {}\n\n')
                 wrote = True
-            if not resume2:
-              self.wfile.write(b'event: workspace\ndata: {}\n\n')
+              elif ws_eid is not None:
+                self.wfile.write(f'id: {ws_eid}\nevent: workspace\ndata: {{}}\n\n'.encode())
+                wrote = True
+            if replay_target is not None and last >= replay_target:
+              done_id = max(last, replay_target)
+              last = done_id
+              replay_target = None
+              self._write_replay_end(done_id)
               wrote = True
-            elif ws_eid is not None:
-              self.wfile.write(f'id: {ws_eid}\nevent: workspace\ndata: {{}}\n\n'.encode())
-              wrote = True
-          if replay_target is not None and last >= replay_target:
+            if wrote:
+              self.wfile.flush()
+          elif replay_target is not None:
             done_id = max(last, replay_target)
             last = done_id
             replay_target = None
             self._write_replay_end(done_id)
-            wrote = True
-          if wrote:
             self.wfile.flush()
-        elif replay_target is not None:
-          done_id = max(last, replay_target)
-          last = done_id
-          replay_target = None
-          self._write_replay_end(done_id)
-          self.wfile.flush()
-        elif not app.events.wait(last, GUEST_TICK_SEC, session_seq=s_seq):
-          if self.server.stopping or getattr(app.events, 'closed', False) is True:
-            return
-          tick_data = json.dumps({'ts': round(app.now(), 3)})
-          self.wfile.write(f'event: tick\ndata: {tick_data}\n\n'.encode('utf-8'))
-          self.wfile.flush()
-    except (BrokenPipeError, ConnectionResetError, OSError):
-      pass
+          elif not app.events.wait(last, GUEST_TICK_SEC, session_seq=s_seq):
+            if self.server.stopping or getattr(app.events, 'closed', False) is True or guest_sse_slot_cancelled(slot):
+              return
+            tick_data = json.dumps({'ts': round(app.now(), 3)})
+            self.wfile.write(f'event: tick\ndata: {tick_data}\n\n'.encode('utf-8'))
+            self.wfile.flush()
+      except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
+    finally:
+      app.release_guest_sse_slot(slot)
 
   def _write_event(self, ev):
     payload = json.dumps({'type': ev['type'], **ev['payload']}, ensure_ascii=False)
     self.wfile.write(f"id: {ev['id']}\nevent: {ev['type']}\ndata: {payload}\n\n".encode('utf-8'))
 
-  def _sse(self):
-    ctx = Ctx(self)
-    try:
-      ctx.authenticate(BROWSER, 'GET', touch=False)
-    except ApiError as exc:
-      return self._json(exc.status, exc.body())
+  def _sse(self, ctx=None):
+    if ctx is None or ctx.guest_api is not True:
+      ctx = Ctx(self)
+      try:
+        ctx.authenticate(BROWSER, 'GET', touch=False)
+      except ApiError as exc:
+        return self._json(exc.status, exc.body())
     app = self.server.app
     if ctx.is_guest:
       return self._guest_sse(ctx)
@@ -2444,6 +2627,9 @@ class Handler(BaseHTTPRequestHandler):
       log.debug('sse stream ended', exc_info=True)
       return None
     return None
+
+  def do_OPTIONS(self):  # noqa: N802
+    self._cors_preflight()
 
   def do_GET(self):  # noqa: N802
     self._dispatch('GET')

@@ -39,12 +39,13 @@ def _named_ids(payload):
 class GuestStream:
   """One guest SSE connection: session check, scope cache, the update filter and the live task projection."""
 
-  def __init__(self, app, guest, token, resume2):
+  def __init__(self, app, guest, token, resume2, *, auth_mode='cookie'):
     self.app = app
     self.guest = guest
     self.gid = None
     self.token = token
     self.resume2 = resume2
+    self.auth_mode = auth_mode
     self.active = False
     self.auth_seq = None
     self.auth_at = float('-inf')
@@ -61,7 +62,16 @@ class GuestStream:
       self.live_tasks = self.app.guest_task_now(self.guest)
 
   def _auth(self, s_seq):
-    self.active = bool(self.app.user_for_cookie(self.token, touch=False))
+    if self.auth_mode == 'shell_bearer':
+      self.active = self.app.guest_shell_session_valid(self.app.db.conn, self.guest)
+    elif self.auth_mode == 'guest_token':
+      try:
+        self.app.guest_ceiling_now(self.app.db.conn, self.guest)
+        self.active = True
+      except Exception:  # noqa: BLE001
+        self.active = False
+    else:
+      self.active = bool(self.app.user_for_cookie(self.token, touch=False))
     self.auth_seq = s_seq
     self.auth_at = time.monotonic()
 

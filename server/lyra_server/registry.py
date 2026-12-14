@@ -1541,6 +1541,8 @@ class RegistryMixin(CompactionMixin):
     self.check_self_avatar_fields(principal, data)
     pid = principal['id']
     with self.db.tx() as c:
+      if 'shell_session_hash' in principal.keys():
+        self.guest_shell_session_now(c, principal)
       p = c.execute('SELECT avatar,display_name FROM principals WHERE id=?', (pid,)).fetchone()
       name = p['display_name']
       if 'display_name' in data:
@@ -1592,7 +1594,7 @@ class RegistryMixin(CompactionMixin):
         # Serialize the check and charge across both interfaces, including Consul edits of other seats.
         wait = self._avatar_upload_rl.retry_after([actor_id])
         if wait:
-          raise ApiError(429, 'rate_limited', f'too many avatar uploads, retry in {wait}s')
+          raise ApiError(429, 'rate_limited', f'too many avatar uploads, retry in {wait}s', retry_after=wait)
         result = self._save_avatar_picture(c, 'principals', target, name, value)
         self._avatar_upload_rl.fail([actor_id])
       else:
@@ -1610,16 +1612,17 @@ class RegistryMixin(CompactionMixin):
     self.events.notify()
     return result
 
-  def upload_avatar(self, pid, data):
+  def upload_avatar(self, pid, data, *, principal=None):
     """Store an avatar under <data_dir>/avatars/<sha256_16>.<ext> and point the principal at it.
 
     PNG, JPEG or WebP by magic bytes, at most max_avatar_bytes. The principal keeps its
     icon and color (a preset string becomes the icon); only `image` changes.
     """
     return self._store_avatar(data, 'principals', pid, ApiError(404, 'no_principal', 'unknown principal'),
-                              lambda c: self.events.append(c, 'principal', id=pid, action='updated'))
+                              lambda c: self.events.append(c, 'principal', id=pid, action='updated'),
+                              principal=principal)
 
-  def _store_avatar(self, data, table, row_id, missing, saved):
+  def _store_avatar(self, data, table, row_id, missing, saved, *, principal=None):
     """The shared upload path for principal and project avatars (Task #24): check the image, store it
     once per content and set `image` on row `row_id` of `table` ('principals' or 'projects'), keeping
     its icon and color. The file lands atomically inside the transaction that updates the row, so an
@@ -1629,10 +1632,18 @@ class RegistryMixin(CompactionMixin):
       raise ValueError('avatars belong to principals or projects')
     name = self._avatar_filename(data)
     with self.db.tx() as c:
+      if principal is not None and 'shell_session_hash' in principal.keys():
+        self.guest_shell_session_now(c, principal)
+      if principal is not None and principal['kind'] == 'guest':
+        wait = self._avatar_upload_rl.retry_after([row_id])
+        if wait:
+          raise ApiError(429, 'rate_limited', f'too many avatar uploads, retry in {wait}s', retry_after=wait)
       row = c.execute(f'SELECT id,avatar FROM {table} WHERE id=?', (row_id,)).fetchone()
       if not row:
         raise missing
       result = self._save_avatar_picture(c, table, row, name, data)
+      if principal is not None and principal['kind'] == 'guest':
+        self._avatar_upload_rl.fail([row_id])
       saved(c)
     self.events.notify()
     return result

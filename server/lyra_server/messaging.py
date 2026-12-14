@@ -456,7 +456,12 @@ class MessagingMixin:
   def guest_post(self, guest, cid, data, source):
     """Only the REST and MCP Guest allowlists call this. Never route to a DM or comment thread."""
     with self.db.tx() as c:
-      ceiling = self.guest_ceiling_now(c, guest)
+      is_shell = 'shell_session_hash' in guest.keys()
+      if is_shell:
+        self.guest_shell_session_now(c, guest)
+        ceiling = 'read_post'
+      else:
+        ceiling = self.guest_ceiling_now(c, guest)
       if not guest_conv_allowed(c, guest['id'], cid):
         raise guest_not_found()
       if not guest_chat_allowed(c, guest['id'], cid):
@@ -476,7 +481,33 @@ class MessagingMixin:
         "WHERE sender_id=? AND source IN ('guest_api','guest_mcp') AND created_at>?",
         (now - 60, now - 60, cid, guest['id'], now - 3600)).fetchone()
       if count >= 60 or (recent or 0) >= 10 or (local or 0) >= 5:
-        raise ApiError(429, 'rate_limited', 'too many Guest messages')
+        waits = []
+        if count >= 60:
+          oldest = c.execute(
+            "SELECT created_at FROM messages WHERE sender_id=? AND source IN ('guest_api','guest_mcp') "
+            "AND created_at>? ORDER BY created_at ASC LIMIT 1 OFFSET ?",
+            (guest['id'], now - 3600, count - 60),
+          ).fetchone()
+          if oldest:
+            waits.append(int(max(0.0, 3600 - (now - oldest[0]))) + 1)
+        if (recent or 0) >= 10:
+          oldest = c.execute(
+            "SELECT created_at FROM messages WHERE sender_id=? AND source IN ('guest_api','guest_mcp') "
+            "AND created_at>? ORDER BY created_at ASC LIMIT 1 OFFSET ?",
+            (guest['id'], now - 60, (recent or 0) - 10),
+          ).fetchone()
+          if oldest:
+            waits.append(int(max(0.0, 60 - (now - oldest[0]))) + 1)
+        if (local or 0) >= 5:
+          oldest = c.execute(
+            "SELECT created_at FROM messages WHERE sender_id=? AND source IN ('guest_api','guest_mcp') "
+            "AND created_at>? AND conversation_id=? ORDER BY created_at ASC LIMIT 1 OFFSET ?",
+            (guest['id'], now - 60, cid, (local or 0) - 5),
+          ).fetchone()
+          if oldest:
+            waits.append(int(max(0.0, 60 - (now - oldest[0]))) + 1)
+        wait = max(waits) if waits else 60
+        raise ApiError(429, 'rate_limited', 'too many Guest messages', retry_after=wait)
       result = self._send_in_tx(c, guest, body=data['body'], conversation_id=cid, reply_to_id=reply,
                                 mode='queue', now=now, source=source)
     return self._finish_send(result)
@@ -1288,7 +1319,9 @@ class MessagingMixin:
 
   def mark_read(self, viewer, cid, mid, admin=False):
     with self.db.tx() as c:
-      if 'guest_digest' in viewer.keys():
+      if 'shell_session_hash' in viewer.keys():
+        self.guest_shell_session_now(c, viewer)
+      elif 'guest_digest' in viewer.keys():
         self.guest_ceiling_now(c, viewer)
       conv = c.execute('SELECT id, kind FROM conversations WHERE id=?', (cid,)).fetchone()
       if not conv:
