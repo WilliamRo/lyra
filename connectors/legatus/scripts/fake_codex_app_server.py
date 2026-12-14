@@ -237,7 +237,8 @@ for raw in sys.stdin:
             emit({"id": "permission", "method": "item/permissions/requestApproval",
                   "params": {"threadId": thread, "turnId": turn, "itemId": "perm"}})
         text = "lyra probe weather paris" if script.get("probe_query_shape") == "answer_only" and "Use web search" in probe_text else turn_script.get("text", "OK")
-        item("agentMessage", "final", text=text, phase="final_answer")
+        if not turn_script.get("skip_final"):
+            item("agentMessage", "final", text=text, phase="final_answer")
         if "error_payload" in turn_script:
             end("failed", turn_script["error_payload"])
         elif "error" in turn_script:

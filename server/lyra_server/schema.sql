@@ -95,7 +95,8 @@ CREATE TABLE IF NOT EXISTS guest_invites (
   created_at REAL NOT NULL,
   expires_at REAL NOT NULL,
   redeemed_at REAL,
-  guest_id INTEGER UNIQUE REFERENCES principals(id)
+  guest_id INTEGER UNIQUE REFERENCES principals(id),
+  can_message_agents INTEGER NOT NULL DEFAULT 0 CHECK (can_message_agents IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS guest_projects (
   invite_id INTEGER NOT NULL REFERENCES guest_invites(id) ON DELETE CASCADE,

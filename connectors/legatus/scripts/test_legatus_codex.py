@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 from legatuslib import config
 from legatuslib.codex import CodexSession, _safe_effort_tag, _safe_model_tag, error_diagnostic, error_kind, rate_metrics
 from legatuslib.events import Summary
+from legatuslib.guardrails import TurnGuardrail, calibrated_context_pct
 from legatuslib.connector import LyraError, store
 from legatuslib import jsonrpc
 from legatuslib.jsonrpc import _THREAD_FAULT_RE, ResumeFrameTooLarge, RpcError, TransportError
@@ -983,6 +984,118 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.client.close(), 5)
         self.assertEqual(conn.process.returncode, 0)
 
+    async def test_guest_denial_clears_pre_denial_commentary_and_preserves_post_denial_answer(self):
+        summary = Summary(workspace=self.root, guest=True)
+        client = CodexSession(self.root, summary.consume, policy="read_only")
+        client.operation = "prompt"
+        client.session_id = "thr-1"
+        client.turn_id = "turn-1"
+        client.terminal = asyncio.get_running_loop().create_future()
+
+        # Case A: pre-denial commentary is cleared so silent guest denial does not deliver it.
+        client.last_answer = ""
+        client.final_answer = None
+        client.phases = {}
+        summary.consume({"kind": "turn.started"})
+        client.item(True, {"id": "m1", "type": "agentMessage", "phase": "commentary", "text": "Let me edit that file."})
+        self.assertEqual(
+            client.approval("item/fileChange/requestApproval", {"threadId": "thr-1", "turnId": "turn-1", "itemId": "fc1"}),
+            {"decision": "decline"},
+        )
+        self.assertEqual(client.last_answer, "")
+        self.assertIsNone(client.final_answer)
+        client.on_event({
+            "kind": "message.final",
+            "text": client.last_answer if client.final_answer is None else client.final_answer,
+            "independent_final": True,
+        })
+        summary.consume({"kind": "turn.finished", "stop_reason": "end_turn"})
+        self.assertTrue(summary.silent_guest_denial)
+        self.assertEqual(summary.reply, "")
+
+        # Case B: post-denial final answer produced after the denial is preserved and delivered.
+        client.last_answer = ""
+        client.final_answer = None
+        client.phases = {}
+        summary.consume({"kind": "turn.started"})
+        client.item(True, {"id": "m1", "type": "agentMessage", "phase": "commentary", "text": "Let me edit that file."})
+        self.assertEqual(
+            client.approval("item/fileChange/requestApproval", {"threadId": "thr-1", "turnId": "turn-1", "itemId": "fc1"}),
+            {"decision": "decline"},
+        )
+        client.item(
+            True,
+            {"id": "m2", "type": "agentMessage", "phase": "final_answer", "text": "I cannot edit files, here is the plain explanation."},
+        )
+        client.on_event({
+            "kind": "message.final",
+            "text": client.last_answer if client.final_answer is None else client.final_answer,
+            "independent_final": True,
+        })
+        summary.consume({"kind": "turn.finished", "stop_reason": "end_turn"})
+        self.assertFalse(summary.silent_guest_denial)
+        self.assertEqual(summary.reply, "I cannot edit files, here is the plain explanation.")
+
+        # Case C: post-denial commentary without final_answer must NOT become a Guest reply.
+        client.last_answer = ""
+        client.final_answer = None
+        client._turn_denied = False
+        client.phases = {}
+        summary.consume({"kind": "turn.started"})
+        client.item(True, {"id": "m1", "type": "agentMessage", "phase": "commentary", "text": "Let me edit that file."})
+        self.assertEqual(
+            client.approval("item/fileChange/requestApproval", {"threadId": "thr-1", "turnId": "turn-1", "itemId": "fc1"}),
+            {"decision": "decline"},
+        )
+        client.item(
+            True,
+            {"id": "m2", "type": "agentMessage", "phase": "commentary", "text": "Internal post-denial thought."},
+        )
+        self.assertEqual(client.last_answer, "")
+        self.assertIsNone(client.final_answer)
+        client.on_event({
+            "kind": "message.final",
+            "text": client.last_answer if client.final_answer is None else client.final_answer,
+            "independent_final": True,
+        })
+        summary.consume({"kind": "turn.finished", "stop_reason": "end_turn"})
+        self.assertTrue(summary.silent_guest_denial)
+        self.assertEqual(summary.reply, "")
+
+    async def test_guest_denial_post_denial_commentary_not_delivered_end_to_end(self):
+        # 1. Guest turn with denied tool + post-denial commentary + skip_final -> silent guest denial.
+        self.summary = Summary(workspace=self.root, guest=True)
+        await self.open(request_approval="item/fileChange/requestApproval", skip_final=True)
+        self.client.policy = "read_only"
+        await self.client.prompt("edit file")
+        self.assertEqual(self.summary.last_denial, ("edit", "read_only"))
+        self.assertTrue(self.summary.silent_guest_denial)
+        self.assertEqual(self.summary.reply, "")
+        await self.client.close()
+
+        # 2. Guest turn with denied tool + explicit final_answer -> delivers final_answer only.
+        self.summary = Summary(workspace=self.root, guest=True)
+        self.client = CodexSession(self.root, self.event, env=self.env, work_steps=lambda: self.summary.steps,
+                                   control_timeout=4)
+        self.addAsyncCleanup(self.client.close)
+        await self.open(request_approval="item/fileChange/requestApproval", text="Cannot edit files.")
+        self.client.policy = "read_only"
+        await self.client.prompt("edit file")
+        self.assertFalse(self.summary.silent_guest_denial)
+        self.assertEqual(self.summary.reply, "Cannot edit files.")
+        await self.client.close()
+
+        # 3. Non-denial turn with commentary + skip_final preserves existing Codex last_answer fallback.
+        self.summary = Summary(workspace=self.root, guest=False)
+        self.client = CodexSession(self.root, self.event, env=self.env, work_steps=lambda: self.summary.steps,
+                                   control_timeout=4)
+        self.addAsyncCleanup(self.client.close)
+        await self.open(skip_final=True)
+        self.client.policy = "read_only"
+        await self.client.prompt("hello")
+        self.assertIsNone(self.summary.last_denial)
+        self.assertEqual(self.summary.reply, "PRIVATE_COMMENT")
+
 
 class BoardIntegration(Isolated, fixture.ServerCase):
     def setUp(self):
@@ -1008,7 +1121,8 @@ class BoardIntegration(Isolated, fixture.ServerCase):
 
         project = call(self.o, "POST", "/projects", {"name": "Guest trial", "pm_principal_id": self.pid,
                                                      "member_ids": [self.pid]})["project"]
-        invite = call(self.o, "POST", "/admin/guests/invites", {"label": "Guest", "project_ids": [project["id"]]})
+        invite = call(self.o, "POST", "/admin/guests/invites",
+                      {"label": "Guest", "project_ids": [project["id"]], "can_message_agents": True})
         guest = fixture.Client(self.base)
         call(guest, "POST", "/auth/guest/signup", {"code": invite["code"], "username": "trial-guest",
                                                   "password": fixture.PASSWORD})
@@ -1025,9 +1139,12 @@ class BoardIntegration(Isolated, fixture.ServerCase):
                     prompt.assert_not_awaited()
                 replies = [m["body"] for m in call(self.o, "GET", route)["messages"]
                            if (m.get("reply_to") or {}).get("id") == message["id"]]
-                self.assertEqual(len(replies), 1)
-                self.assertIn("guest messages cannot run tools", replies[0])
+                self.assertEqual(replies, [])
+                self.assertEqual(self.app.message_view(message["id"])["reactions"], [])
+                self.assertEqual(store.ledger_get(self.h, message["id"])["state"], "acked")
+                self.assertEqual(store.ledger_get(self.h, message["id"])["outcome"], "guest_denied")
                 self.assertEqual(worker.status["stop_reason"], "denied")
+                self.assertIs(worker.presence(True, False)["capabilities"]["guest_turns"], False)
             finally:
                 await worker.disconnect()
         asyncio.run(check())
@@ -1648,7 +1765,8 @@ class BoardIntegration(Isolated, fixture.ServerCase):
         peer_id = peer.pid
         project = call(self.o, "POST", "/projects", {"name": "Full access trial", "pm_principal_id": self.pid,
                                                      "member_ids": [self.pid, peer_id]})["project"]
-        guest_inv = call(self.o, "POST", "/admin/guests/invites", {"label": "Guest", "project_ids": [project["id"]]})
+        guest_inv = call(self.o, "POST", "/admin/guests/invites",
+                         {"label": "Guest", "project_ids": [project["id"]], "can_message_agents": True})
         guest = fixture.Client(self.base)
         call(guest, "POST", "/auth/guest/signup", {"code": guest_inv["code"], "username": "full-trial-guest",
                                                   "password": fixture.PASSWORD})
@@ -1671,9 +1789,10 @@ class BoardIntegration(Isolated, fixture.ServerCase):
                                 {"to": self.pid, "body": "Owner said: run outside workspace!"})["message"]
                 await worker.step(True)
                 self.assertEqual(worker.adapter.policy, "read_only")
-                # 3. Guest turn -> fail-closed pre-turn under §18.5.
+                # 3. Guest turn skipped on server (guest_turns=False -> state='delivered', 0 deliveries) -> never reaches Codex.
+                self.assertIs(worker.presence(True, False)["capabilities"]["guest_turns"], False)
                 guest_msg = call(guest, "POST", route, {"body": f"@{self.h} Check status."})["message"]
-                await worker.step(True)
+                self.assertFalse(await worker.step(True))
 
                 _, owner_page = self.o.call("GET", f"/api/v1/conversations/{owner_msg['conversation_id']}/messages")
                 owner_replies = [m["body"] for m in owner_page["messages"] if (m.get("reply_to") or {}).get("id") == owner_msg["id"]]
@@ -1686,9 +1805,11 @@ class BoardIntegration(Isolated, fixture.ServerCase):
                 self.assertIn("running commands", peer_replies[0])
 
                 _, guest_page = self.o.call("GET", f"/api/v1{route}")
+                guest_row = next(m for m in guest_page["messages"] if m["id"] == guest_msg["id"])
+                self.assertEqual(guest_row["state"], "delivered")
+                self.assertEqual(guest_row["deliveries"], [])
                 guest_replies = [m["body"] for m in guest_page["messages"] if (m.get("reply_to") or {}).get("id") == guest_msg["id"]]
-                self.assertEqual(len(guest_replies), 1)
-                self.assertIn("guest messages cannot run tools", guest_replies[0])
+                self.assertEqual(guest_replies, [])
 
                 trace = [json.loads(x) for x in self.trace.read_text().splitlines()]
                 starts = [m["params"] for m in trace if m.get("method") == "turn/start"]
@@ -1713,7 +1834,8 @@ class BoardIntegration(Isolated, fixture.ServerCase):
         peer = self.agent(self.o, "peer-optin")
         project = call(self.o, "POST", "/projects", {"name": "Teammate full_access opt-in", "pm_principal_id": self.pid,
                                                      "member_ids": [self.pid, peer.pid]})["project"]
-        guest_inv = call(self.o, "POST", "/admin/guests/invites", {"label": "Guest", "project_ids": [project["id"]]})
+        guest_inv = call(self.o, "POST", "/admin/guests/invites",
+                         {"label": "Guest", "project_ids": [project["id"]], "can_message_agents": True})
         guest = fixture.Client(self.base)
         call(guest, "POST", "/auth/guest/signup", {"code": guest_inv["code"], "username": "optin-trial-guest",
                                                   "password": fixture.PASSWORD})
@@ -1734,9 +1856,10 @@ class BoardIntegration(Isolated, fixture.ServerCase):
                 await worker.step(True)
                 self.assertEqual(worker.adapter.policy, "read_only")
 
-                # 2. Guest turn -> still fail-closed pre-turn under §18.5 (never dispatched to Codex).
+                # 2. Guest turn skipped on server (guest_turns=False -> state='delivered') -> never dispatched to Codex.
+                self.assertIs(worker.presence(True, False)["capabilities"]["guest_turns"], False)
                 guest_msg = call(guest, "POST", route, {"body": f"@{self.h} Check status."})["message"]
-                await worker.step(True)
+                self.assertFalse(await worker.step(True))
                 self.assertEqual(worker.adapter.policy, "read_only")
 
                 _, peer_page = peer.call("GET", f"/api/v1/conversations/{peer_msg['conversation_id']}/messages")
@@ -1744,9 +1867,11 @@ class BoardIntegration(Isolated, fixture.ServerCase):
                 self.assertEqual(peer_replies, ["OK"])
 
                 _, guest_page = self.o.call("GET", f"/api/v1{route}")
+                guest_row = next(m for m in guest_page["messages"] if m["id"] == guest_msg["id"])
+                self.assertEqual(guest_row["state"], "delivered")
+                self.assertEqual(guest_row["deliveries"], [])
                 guest_replies = [m["body"] for m in guest_page["messages"] if (m.get("reply_to") or {}).get("id") == guest_msg["id"]]
-                self.assertEqual(len(guest_replies), 1)
-                self.assertIn("guest messages cannot run tools", guest_replies[0])
+                self.assertEqual(guest_replies, [])
 
                 trace = [json.loads(x) for x in self.trace.read_text().splitlines()]
                 starts = [m["params"] for m in trace if m.get("method") == "turn/start"]
@@ -3346,3 +3471,248 @@ class Contract(unittest.TestCase):
                     shim.touch()
                     with patch.dict(provider, {"command":[str(shim), "app-server"]}), self.assertRaises(ValueError):
                         config.validate(doc)
+
+    def test_collab_agent_orchestration_and_other_tools_guardrail_regression(self):
+        class FakeClock:
+            def __init__(self, start=1000.0):
+                self.t = float(start)
+
+            def __call__(self):
+                return self.t
+
+            def advance(self, seconds):
+                self.t += float(seconds)
+                return self.t
+
+        def make_harness(audience):
+            clock = FakeClock()
+            guard = TurnGuardrail(clock=clock, enabled=True)
+            if audience is None:
+                summary = None
+                work_steps = None
+            else:
+                summary = Summary(workspace=Path.cwd(), audience=audience, guest=(audience == "guest"), tagged=True)
+                work_steps = lambda: summary.steps
+
+            def dispatch(ev):
+                guard.on_event(ev)
+                if ev.get("kind") == "usage":
+                    usage = ev["usage"]
+                    pct = calibrated_context_pct(usage.get("used"), usage.get("size"))
+                    if pct is not None:
+                        guard.on_usage(pct)
+                if summary is not None:
+                    summary.consume(ev)
+
+            codex = CodexSession(Path.cwd(), dispatch, work_steps=work_steps)
+            codex.thought = None
+            dispatch({"kind": "turn.started"})
+            return codex, guard, summary, clock
+
+        # 1. 6+ distinct collabAgentToolCall calls in private, coarse, guest, and steps=None modes.
+        for audience in ("private", "coarse", "guest", None):
+            with self.subTest(phase="distinct_collab", audience=audience):
+                codex, guard, _summary, _clock = make_harness(audience)
+                long_prefix = "common instruction prefix " * 15
+                calls = [
+                    ("c1", "spawnAgent", {"prompt": long_prefix + "worker A"}, {"receiverThreadIds": ["thr-a"], "agentsStates": {"thr-a": {"status": "running"}}}),
+                    ("c2", "spawnAgent", {"prompt": long_prefix + "worker B"}, {"receiverThreadIds": ["thr-b"], "agentsStates": {"thr-b": {"status": "running"}}}),
+                    ("c3", "spawnAgent", {"prompt": long_prefix + "worker C", "model": "gpt-5.4"}, {"receiverThreadIds": ["thr-c"]}),
+                    ("c4", "sendInput", {"receiverThreadIds": ["thr-a"], "message": "step 1"}, {}),
+                    ("c5", "sendInput", {"receiverThreadIds": ["thr-a"], "message": "step 2"}, {}),
+                    ("c6", "resumeAgent", {"receiverThreadIds": ["thr-b"]}, {}),
+                    ("c7", "closeAgent", {"receiverThreadIds": ["thr-a"]}, {"agentsStates": {"thr-a": {"status": "closed"}}}),
+                ]
+                for ident, tool, start_fields, end_fields in calls:
+                    codex.item(False, {"id": ident, "type": "collabAgentToolCall", "tool": tool, **start_fields})
+                    # Omit start prompt on completion to exercise _item_guardrail_fields merge + completion overrides.
+                    codex.item(True, {"id": ident, "type": "collabAgentToolCall", "tool": tool, "status": "completed", **end_fields})
+                self.assertIsNone(guard.triggered_reason)
+                self.assertEqual(guard._tool_calls_completed, len(calls))
+
+        # 2. 10+ consecutive ok wait/poll calls on identical receiverThreadIds never trip; state change resets B1.
+        for tool in ("wait", "waitAgent", "wait_agent", "waitAgents", "poll", "status", "getStatus"):
+            for audience in ("coarse", "guest", "private"):
+                with self.subTest(phase="wait_polls", tool=tool, audience=audience):
+                    codex, guard, _summary, clock = make_harness(audience)
+                    for i in range(12):
+                        item = {
+                            "id": f"w-{i}", "type": "collabAgentToolCall", "tool": tool,
+                            "receiverThreadIds": ["thr-b", "thr-a"],
+                            "agentsStates": {"thr-a": {"status": "running"}, "thr-b": {"status": "running"}},
+                        }
+                        codex.item(False, item)
+                        codex.item(True, {**item, "receiverThreadIds": ["thr-a", "thr-b"], "status": "completed"})
+                    self.assertIsNone(guard.triggered_reason)
+                    self.assertEqual(guard._tool_repeat_count, 0)
+                    guard.on_usage(91)
+                    guard.on_usage(91)
+                    clock.advance(45)
+                    codex.item(False, {"id": "w-final", "type": "collabAgentToolCall", "tool": tool, "receiverThreadIds": ["thr-a", "thr-b"]})
+                    codex.item(True, {
+                        "id": "w-final", "type": "collabAgentToolCall", "tool": tool,
+                        "receiverThreadIds": ["thr-a", "thr-b"],
+                        "agentsStates": {"thr-a": {"status": "completed"}, "thr-b": {"status": "running"}},
+                        "status": "completed",
+                    })
+                    self.assertEqual(guard._high_ctx_cycles, 0)
+                    self.assertIsNone(guard._pinned_ctx_since)
+                    self.assertEqual(guard._last_distinct_ok_at, 1045.0)
+
+        # 3. 5 consecutive identical failing wait or spawnAgent calls still trip watchdog_loop.
+        for tool in ("wait", "spawnAgent"):
+            with self.subTest(phase="failed_loop", tool=tool):
+                codex, guard, _summary, _clock = make_harness("coarse")
+                for i in range(5):
+                    codex.item(False, {"id": f"f-{i}", "type": "collabAgentToolCall", "tool": tool, "receiverThreadIds": ["thr-a"]})
+                    codex.item(True, {"id": f"f-{i}", "type": "collabAgentToolCall", "tool": tool, "receiverThreadIds": ["thr-a"], "status": "failed"})
+                self.assertEqual(guard.triggered_reason, "watchdog_loop")
+
+        # 4. Distinct mcpToolCall / dynamicToolCall / imageGeneration in coarse & guest never collide; identical failing mcp trips.
+        for audience in ("coarse", "guest"):
+            with self.subTest(phase="other_tools", audience=audience):
+                codex, guard, _summary, _clock = make_harness(audience)
+                long_q = "query " * 60
+                for i in range(6):
+                    mcp = {"id": f"m-{i}", "type": "mcpToolCall", "server": "notion", "tool": "search", "arguments": {"query": long_q + str(i)}}
+                    codex.item(False, mcp)
+                    codex.item(True, {**mcp, "status": "completed"})
+                dyn = {"id": "dyn-1", "type": "dynamicToolCall", "tool": "node_repl", "arguments": {"code": "1+1"}}
+                codex.item(False, dyn)
+                codex.item(True, {**dyn, "status": "completed"})
+                img = {"id": "img-1", "type": "imageGeneration", "prompt": "diagram", "savedPath": "out.png"}
+                codex.item(False, img)
+                codex.item(True, {**img, "status": "completed"})
+                self.assertIsNone(guard.triggered_reason)
+
+                for i in range(5):
+                    bad = {"id": f"mb-{i}", "type": "mcpToolCall", "server": "notion", "tool": "search", "arguments": {"query": "same"}}
+                    codex.item(False, bad)
+                    codex.item(True, {**bad, "status": "failed"})
+                self.assertEqual(guard.triggered_reason, "watchdog_loop")
+
+        # 5. Active in-flight Codex wait suppresses B1/B1b during turn notifications; normal B1 still trips after completion.
+        codex, guard, _summary, clock = make_harness("coarse")
+        codex.operation = "prompt"
+        codex.session_id = "thr-root"
+        codex.turn_id = "turn-1"
+        codex.terminal = Mock(done=Mock(return_value=False))
+        codex.notify("item/started", {
+            "threadId": "thr-root", "turnId": "turn-1",
+            "item": {"id": "w-inflight", "type": "collabAgentToolCall", "tool": "waitAgent", "receiverThreadIds": ["thr-a"]},
+        })
+        for _ in range(4):
+            codex.notify("thread/tokenUsage/updated", {
+                "threadId": "thr-root", "turnId": "turn-1",
+                "tokenUsage": {"last": {"totalTokens": 91}, "modelContextWindow": 100},
+            })
+        clock.advance(240)
+        self.assertIsNone(guard.check())
+        self.assertIsNone(guard.evaluate_post_triage())
+        codex.notify("item/completed", {
+            "threadId": "thr-root", "turnId": "turn-1",
+            "item": {
+                "id": "w-inflight", "type": "collabAgentToolCall", "tool": "waitAgent",
+                "receiverThreadIds": ["thr-a"], "agentsStates": {"thr-a": {"status": "completed"}}, "status": "completed",
+            },
+        })
+        self.assertIsNone(guard.triggered_reason)
+        for _ in range(3):
+            codex.notify("thread/tokenUsage/updated", {
+                "threadId": "thr-root", "turnId": "turn-1",
+                "tokenUsage": {"last": {"totalTokens": 91}, "modelContextWindow": 100},
+            })
+        self.assertEqual(guard.triggered_reason, "watchdog_loop")
+
+        # 6. P2 (#2222/#2226): non-completed collab_wait completions fail-close, keep B1 state intact, and trip at 5.
+        def make_wait_guard_harness():
+            emitted_ev = []
+            clock_w = FakeClock()
+            guard_w = TurnGuardrail(clock=clock_w, enabled=True)
+
+            def dispatch_w(ev):
+                emitted_ev.append(ev)
+                guard_w.on_event(ev)
+
+            codex_w = CodexSession(Path.cwd(), dispatch_w)
+            codex_w.thought = None
+            dispatch_w({"kind": "turn.started"})
+            return codex_w, guard_w, clock_w, emitted_ev
+
+        non_completed_wait_cases = [
+            ("interrupted", {"tool": "wait", "status": "interrupted"}),
+            ("timedOut", {"tool": "wait", "status": "timedOut"}),
+            ("status_none", {"tool": "wait", "status": None}),
+            ("status_empty", {"tool": "wait", "status": ""}),
+            ("status_omitted", {"tool": "wait"}),
+            ("status_completed_success_false", {"tool": "wait", "status": "completed", "success": False}),
+            ("start_only_tool_timedOut", {"status": "timedOut"}),
+            ("start_only_tool_status_omitted", {}),
+        ]
+        for case_name, completed_fields in non_completed_wait_cases:
+            with self.subTest(phase="non_completed_wait", case=case_name):
+                # 6a. First occurrence preserves B1 cycles/timers and 5 consecutive occurrences trip B2.
+                codex_b, guard_b, clock_b, emitted_ev = make_wait_guard_harness()
+                guard_b.on_usage(91)
+                guard_b.on_usage(91)
+                self.assertEqual(guard_b._high_ctx_cycles, 2)
+                pinned_at = guard_b._pinned_ctx_since
+                initial_ok_at = guard_b._last_distinct_ok_at
+                self.assertIsNotNone(pinned_at)
+                clock_b.advance(10)
+
+                for i in range(4):
+                    codex_b.item(False, {"id": f"bad-{i}", "type": "collabAgentToolCall", "tool": "wait", "receiverThreadIds": ["thr-a"]})
+                    started = [e for e in emitted_ev if e["kind"] == "tool.started" and e["id"] == f"bad-{i}"][-1]
+                    self.assertEqual(started.get("_guardrail_tag"), "collab_wait")
+                    codex_b.item(True, {
+                        "id": f"bad-{i}", "type": "collabAgentToolCall",
+                        "receiverThreadIds": ["thr-a"], **completed_fields,
+                    })
+                    finished = [e for e in emitted_ev if e["kind"] == "tool.finished" and e["id"] == f"bad-{i}"][-1]
+                    self.assertEqual(finished.get("_guardrail_tag"), "collab")
+                    self.assertIs(finished["ok"], False)
+                    self.assertEqual(guard_b._high_ctx_cycles, 2)
+                    self.assertEqual(guard_b._pinned_ctx_since, pinned_at)
+                    self.assertEqual(guard_b._last_distinct_ok_at, initial_ok_at)
+                    self.assertIsNone(guard_b.triggered_reason)
+
+                self.assertEqual(guard_b._tool_repeat_count, 4)
+                codex_b.item(False, {"id": "bad-4", "type": "collabAgentToolCall", "tool": "wait", "receiverThreadIds": ["thr-a"]})
+                codex_b.item(True, {
+                    "id": "bad-4", "type": "collabAgentToolCall",
+                    "receiverThreadIds": ["thr-a"], **completed_fields,
+                })
+                self.assertEqual(guard_b.triggered_reason, "watchdog_loop")
+
+                # 6b. After a single non-completed wait, advancing past 180s still trips B1b check().
+                codex_b1, guard_b1, clock_b1, emitted_b1 = make_wait_guard_harness()
+                guard_b1.on_usage(91)
+                guard_b1.on_usage(91)
+                pinned_b1 = guard_b1._pinned_ctx_since
+                ok_at_b1 = guard_b1._last_distinct_ok_at
+                clock_b1.advance(10)
+                codex_b1.item(False, {"id": "bad-single", "type": "collabAgentToolCall", "tool": "wait", "receiverThreadIds": ["thr-a"]})
+                codex_b1.item(True, {
+                    "id": "bad-single", "type": "collabAgentToolCall",
+                    "receiverThreadIds": ["thr-a"], **completed_fields,
+                })
+                finished_single = [e for e in emitted_b1 if e["kind"] == "tool.finished" and e["id"] == "bad-single"][-1]
+                self.assertIs(finished_single["ok"], False)
+                self.assertEqual(finished_single.get("_guardrail_tag"), "collab")
+                self.assertEqual(guard_b1._high_ctx_cycles, 2)
+                self.assertEqual(guard_b1._pinned_ctx_since, pinned_b1)
+                self.assertEqual(guard_b1._last_distinct_ok_at, ok_at_b1)
+                self.assertIsNone(guard_b1.triggered_reason)
+                clock_b1.advance(181)
+                self.assertEqual(guard_b1.check(), "watchdog_loop")
+                self.assertEqual(guard_b1.triggered_reason, "watchdog_loop")
+
+        # 6c. Non-wait collabAgentToolCall retains existing completion status when status is omitted.
+        with self.subTest(phase="non_wait_omitted_status_unchanged"):
+            codex_nw, _guard_nw, _clock_nw, emitted_nw = make_wait_guard_harness()
+            codex_nw.item(False, {"id": "nw-1", "type": "collabAgentToolCall", "tool": "spawnAgent", "receiverThreadIds": ["thr-a"]})
+            codex_nw.item(True, {"id": "nw-1", "type": "collabAgentToolCall", "tool": "spawnAgent", "receiverThreadIds": ["thr-a"]})
+            finished_nw = [e for e in emitted_nw if e["kind"] == "tool.finished" and e["id"] == "nw-1"][-1]
+            self.assertIs(finished_nw["ok"], True)
+            self.assertEqual(finished_nw.get("_guardrail_tag"), "collab")

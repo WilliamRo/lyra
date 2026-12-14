@@ -2,6 +2,7 @@
 
 const hashChips = (() => {
   const revealed = new Set();
+  const files = new WeakMap();
   const menu = document.getElementById('hash-menu');
   const thread = document.getElementById('messages');
   const copyItem = menu.querySelector('[data-act="copy"]');
@@ -18,9 +19,23 @@ const hashChips = (() => {
     }, h('span', { text: value }));
   }
 
+  function fileChip(mid, index, info) {
+    if (typeof isGuest === 'function' && isGuest()) return null;
+    const key = mid == null ? '' : ['f', mid, index, info.full].join(':');
+    const expanded = revealed.has(key);
+    const btn = h('button', { type: 'button', class: 'md-hash md-file', 'data-hash-key': key,
+      'aria-label': 'File ' + info.short, 'aria-expanded': String(expanded),
+      'data-tip': 'File path\n' + info.full, 'data-tip-full': true
+    }, h('span', { text: expanded ? info.full : info.short }));
+    files.set(btn, info);
+    return btn;
+  }
+
   function toggle(button) {
     const show = button.getAttribute('aria-expanded') !== 'true';
     button.setAttribute('aria-expanded', String(show));
+    const f = files.get(button);
+    if (f && button.firstChild) button.firstChild.textContent = show ? f.full : f.short;
     const key = button.dataset.hashKey;
     if (key) {
       if (show) revealed.add(key); else revealed.delete(key);
@@ -46,12 +61,16 @@ const hashChips = (() => {
     if (!button.isConnected) return;
     closeMsgMenu(false);
     anchor = button;
-    const value = button.textContent;
-    menu.querySelector('.hash-menu-header span').textContent = 'Hash (' + value.length + ' characters)';
+    const f = files.get(button);
+    const value = f ? f.path : button.textContent;
+    menu.setAttribute('aria-label', f ? 'File path actions' : 'Hash actions');
+    menu.querySelector('.hash-menu-header span').textContent = f ? 'File path' : 'Hash (' + value.length + ' characters)';
     menu.querySelector('code').textContent = value;
     const expanded = button.getAttribute('aria-expanded') === 'true';
+    const copyLabel = copyItem.querySelector('.ctx-label') || copyItem;
+    copyLabel.textContent = f ? 'Copy path' : 'Copy full hash';
     const revealLabel = revealItem.querySelector('.ctx-label') || revealItem;
-    revealLabel.textContent = expanded ? 'Hide full hash' : 'Show full hash';
+    revealLabel.textContent = (expanded ? 'Hide' : 'Show') + ' full ' + (f ? 'path' : 'hash');
     const revealPath = revealItem.querySelector('.ctx-ico svg path');
     if (revealPath && typeof ICONS !== 'undefined') revealPath.setAttribute('d', expanded ? ICONS.eyeOff : ICONS.eye);
     menu.hidden = false;
@@ -63,10 +82,11 @@ const hashChips = (() => {
 
   copyItem.addEventListener('click', async () => {
     if (!anchor) return;
-    const value = anchor.textContent;
+    const f = files.get(anchor);
+    const value = f ? f.path : anchor.textContent;
     close(true);
     const ok = await copyText(value);
-    toast(ok ? 'Copied full hash' : 'Could not copy hash', ok ? 'ok' : 'bad');
+    toast(ok ? 'Copied ' + (f ? 'path' : 'full hash') : 'Could not copy ' + (f ? 'path' : 'hash'), ok ? 'ok' : 'bad');
   });
   revealItem.addEventListener('click', () => {
     if (anchor) toggle(anchor);
@@ -142,5 +162,5 @@ const hashChips = (() => {
   }, true);
   thread.addEventListener('scroll', () => { if (anchor && scrollAtOpen !== thread.scrollTop) close(); }, { passive: true });
   window.addEventListener('resize', () => { if (anchor) close(); });
-  return { chip, syncMenu, reset() { revealed.clear(); cancelPress(); close(); } };
+  return { chip, fileChip, syncMenu, reset() { revealed.clear(); cancelPress(); close(); } };
 })();

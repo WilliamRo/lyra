@@ -1587,7 +1587,8 @@ class BoardSessionIntegrationTests(Isolated, fixture.ServerCase):
 
         project = call(self.o, "POST", "/projects", {"name": "Claude Guest", "pm_principal_id": self.pid,
                                                      "member_ids": [self.pid]})["project"]
-        invite = call(self.o, "POST", "/admin/guests/invites", {"label": "Guest", "project_ids": [project["id"]]})
+        invite = call(self.o, "POST", "/admin/guests/invites",
+                      {"label": "Guest", "project_ids": [project["id"]], "can_message_agents": True})
         guest = fixture.Client(self.base)
         call(guest, "POST", "/auth/guest/signup", {"code": invite["code"], "username": "claude-guest",
                                                   "password": fixture.PASSWORD})
@@ -1599,7 +1600,7 @@ class BoardSessionIntegrationTests(Isolated, fixture.ServerCase):
             "trace_file": str(self.trace),
             "turns": [{"tools": [{"name": "Read", "input": {"file_path": "secret.txt"}, "check_can_use_tool": False}],
                        "emit_rate_limit": {"rateLimitType": "five_hour", "utilization": 0.42, "resetsAt": 1900000000},
-                       "reply_text": "Should be replaced by denial"}],
+                       "reply_text": "Clean post-denial answer"}],
         })
         pid = self.seed_legacy_pool("anthropic", "ClaudePool", reporter_principal_id=self.pid, member_pids=[self.pid])
 
@@ -1608,13 +1609,14 @@ class BoardSessionIntegrationTests(Isolated, fixture.ServerCase):
                 worker = Session(self.cfg_row, asyncio.Event())
                 try:
                     await asyncio.wait_for(worker.connect(), 10)
+                    self.assertIs(worker.presence(True, False)["capabilities"]["guest_turns"], True)
                     with patch.object(worker.adapter, "prompt", wraps=worker.adapter.prompt) as prompt_spy:
                         await asyncio.wait_for(worker.step(True), 10)
                         prompt_spy.assert_awaited_once()
+                    self.assertEqual(worker.summary.last_denial, ("read", "deny_all"))
                     replies = [m["body"] for m in call(self.o, "GET", route)["messages"]
                                if (m.get("reply_to") or {}).get("id") == message["id"]]
-                    self.assertEqual(len(replies), 1)
-                    self.assertIn("guest messages cannot run tools", replies[0])
+                    self.assertEqual(replies, ["Clean post-denial answer"])
 
                     # Verify real Session.beat() -> PoolReporting.exchange() drops sample once .claude.json switches A -> B
                     await asyncio.wait_for(worker.beat(False), 5)

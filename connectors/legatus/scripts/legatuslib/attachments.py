@@ -1,11 +1,13 @@
 """Keep board attachments inside the workspace and out of Git."""
 import hashlib
+import math
 import os
 import re
 import stat
 import subprocess
 import tempfile
 import time
+import unicodedata
 from http.client import HTTPException
 from pathlib import Path
 from urllib.request import Request
@@ -236,25 +238,146 @@ def download_verified_attachment(client, attachment, dest_path, *, cancelled=Non
             Path(tmp).unlink(missing_ok=True)
 
 
-def receive(client, workspace, handle, msg, *, cancelled=None, state_dir=None):
-    paths = []
-    items = msg.get("attachments") or ()
-    if not items:
-        return paths
+_MAX_PLACEHOLDER_NAME = 80
+_UNSAFE_FILENAME_CHARS = frozenset('[]"\\/')
+_WHITESPACE_CTRL = frozenset("\r\n\t\x0b\x0c\x85\u2028\u2029")
+_SIZE_UNITS = ("B", "KB", "MB", "GB", "TB")
+_FILE_MIME_TYPES = frozenset(("application/x-git-bundle", "text/x-patch", "text/plain"))
+
+
+def _attachment_kind(item):
+    raw_kind = item.get("kind")
+    if raw_kind is None or raw_kind == "":
+        kind_cls = None
+    elif isinstance(raw_kind, str) and raw_kind in ("file", "image"):
+        kind_cls = raw_kind
+    else:
+        return None
+
+    raw_mime = item.get("mime_type")
+    if raw_mime is None:
+        mime_cls = None
+    elif isinstance(raw_mime, str):
+        stripped = raw_mime.strip()
+        mime = stripped.split(";", 1)[0].strip().lower()
+        if not stripped:
+            mime_cls = None
+        elif mime in EXTENSIONS:
+            mime_cls = "image"
+        elif mime in _FILE_MIME_TYPES:
+            mime_cls = "file"
+        else:
+            return None
+    else:
+        return None
+
+    if kind_cls is not None and mime_cls is not None:
+        return kind_cls if kind_cls == mime_cls else None
+    return kind_cls if kind_cls is not None else mime_cls
+
+
+def _is_supported(kind, capabilities):
+    if capabilities is None:
+        return True
+    cap_key = "files" if kind == "file" else "images"
+    return isinstance(capabilities, dict) and capabilities.get(cap_key) is True
+
+
+def _sanitize_filename(filename, kind):
+    raw = filename if isinstance(filename, str) else ""
+    chars = []
+    for ch in raw:
+        if ch in _WHITESPACE_CTRL:
+            chars.append(" ")
+        elif ch in _UNSAFE_FILENAME_CHARS:
+            continue
+        elif unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            continue
+        else:
+            chars.append(ch)
+    cleaned = re.sub(r"\s+", " ", "".join(chars)).strip()[:_MAX_PLACEHOLDER_NAME].strip()
+    if cleaned:
+        return cleaned
+    return "pasted image" if kind == "image" else "attachment"
+
+
+def _format_size(size_bytes):
+    if type(size_bytes) is not int or size_bytes < 0:
+        return None
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
     try:
-        limits = client.request("GET", "/api/v1/attachments/limits")
-    except LyraError as exc:
-        if exc.status not in (404, 405):
-            return ["attachment unavailable"] * len(items)
-        limits = {}  # Older boards expose only the admitted byte count on the message.
+        val = float(size_bytes)
+    except OverflowError:
+        return None
+    if not math.isfinite(val):
+        return None
+    idx = 0
+    while val >= 1024 and idx < len(_SIZE_UNITS) - 1:
+        val /= 1024.0
+        idx += 1
+    if val >= 10:
+        rounded = round(val)
+        if rounded >= 1024 and idx < len(_SIZE_UNITS) - 1:
+            val = rounded / 1024.0
+            idx += 1
+        else:
+            return f"{rounded} {_SIZE_UNITS[idx]}"
+    num = f"{val:.1f}".rstrip("0").rstrip(".")
+    return f"{num} {_SIZE_UNITS[idx]}"
+
+
+def _unsupported_placeholder(item, kind):
+    aid = item["id"]
+    safe_name = _sanitize_filename(item.get("filename"), kind)
+    size_label = _format_size(item.get("size_bytes"))
+    meta = f"{kind}, {size_label}" if size_label is not None else kind
+    plural = "files" if kind == "file" else "images"
+    return (
+        f'[Attachment #{aid}: "{safe_name}" ({meta}) was not loaded: '
+        f'this seat cannot open {plural}. Do not guess its contents; '
+        f'ask the sender to paste the relevant text if needed.]'
+    )
+
+
+def receive(client, workspace, handle, msg, *, cancelled=None, state_dir=None, capabilities=None):
+    paths = []
+    raw_items = msg.get("attachments") if isinstance(msg, dict) else None
+    if not isinstance(raw_items, (list, tuple)) or not raw_items:
+        return paths
+    items = raw_items
+    limits = None
     for item in items:
         if cancelled is not None and cancelled.is_set():
             break
         try:
+            if not isinstance(item, dict):
+                raise ValueError("invalid attachment metadata")
             aid = item["id"]
             if type(aid) is not int or aid <= 0:
                 raise ValueError("invalid attachment ID")
-            key = "max_file_attachment_bytes" if item.get("kind") == "file" else "max_attachment_bytes"
+            kind = _attachment_kind(item)
+            if capabilities is not None:
+                if kind is None:
+                    paths.append("attachment unavailable")
+                    continue
+                if not _is_supported(kind, capabilities):
+                    paths.append(_unsupported_placeholder(item, kind))
+                    continue
+            if limits is None:
+                try:
+                    limits = client.request("GET", "/api/v1/attachments/limits")
+                except LyraError as exc:
+                    if exc.status in (404, 405):
+                        limits = {}  # Older boards expose only the admitted byte count on the message.
+                    else:
+                        limits = False
+                except (OSError, HTTPException):
+                    limits = False
+            if limits is False:
+                paths.append("attachment unavailable")
+                continue
+            key = "max_file_attachment_bytes" if (kind == "file" or (kind is None and item.get("kind") == "file")) else "max_attachment_bytes"
             if key in limits and item["size_bytes"] > limits[key]:
                 raise ValueError("attachment exceeds the server limit")
             ext = EXTENSIONS.get(item.get("mime_type"))

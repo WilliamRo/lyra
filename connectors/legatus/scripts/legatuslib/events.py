@@ -618,18 +618,25 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
     ident = update.get('toolCallId')
     if not isinstance(ident, str) or not ident:
       return []
+    guardrail_extra = {}
+    g_key = update.get('_guardrail_key')
+    if isinstance(g_key, str) and g_key:
+      guardrail_extra['_guardrail_key'] = g_key
+    g_tag = update.get('_guardrail_tag')
+    if isinstance(g_tag, str) and g_tag:
+      guardrail_extra['_guardrail_tag'] = g_tag
     if steps is not None and steps.guest:
       meta = update.get('_meta')
       nested = meta.get('x.ai/tool') if isinstance(meta, dict) else None
       tool = _tool_kind(update.get('kind'), nested.get('kind') if isinstance(nested, dict) else None) or 'other'
       if kind == 'tool_call' or (not steps.find(ident) and update.get('status') in ('completed', 'failed')):
-        events = [{'kind': 'tool.started', 'id': ident, 'name': tool, 'tool_kind': tool, 'target': ''}]
+        events = [{'kind': 'tool.started', 'id': ident, 'name': tool, 'tool_kind': tool, 'target': '', **guardrail_extra}]
       else:
-        events = [{'kind': 'tool.intent', 'id': ident, 'intent': '', 'tool_kind': tool}]
+        events = [{'kind': 'tool.intent', 'id': ident, 'intent': '', 'tool_kind': tool, **guardrail_extra}]
         if codex_web:
           events[0]['web_kind'] = tool
       if update.get('status') in ('completed', 'failed'):
-        events.append({'kind': 'tool.finished', 'id': ident, 'ok': update['status'] == 'completed'})
+        events.append({'kind': 'tool.finished', 'id': ident, 'ok': update['status'] == 'completed', **guardrail_extra})
       return events
     events = []
     details = {}
@@ -769,7 +776,8 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
                                update.get('status') in ('completed', 'failed')):
       tool = resolved_kind or 'other'
       # Free-form titles may contain shell commands, paths or output.
-      event = {'kind': 'tool.started', 'id': ident, 'name': tool, 'tool_kind': tool, 'target': '', **details}
+      event = {'kind': 'tool.started', 'id': ident, 'name': tool, 'tool_kind': tool, 'target': '',
+               **details, **guardrail_extra}
       if tool == 'execute' and show_program_names:
         program = command_program({'command':details['detail']} if details.get('detail') else update.get('rawInput'))
         event['program'] = steps.filter.visible_token(program) if steps and steps.filter.rich else program
@@ -783,10 +791,13 @@ def normalize(update, workspace, *, hide_tag=None, show_program_names=DEFAULT_SH
         events.append({'kind': 'tool.program', 'id': ident, 'program': program})
     if codex_web:
       details['web_kind'] = resolved_kind
-    if (steps is not None or codex_web or 'step_kind' in details) and kind == 'tool_call_update' and (details or 'rawInput' in update or resolved_kind):
-      events.append({'kind': 'tool.intent', 'id': ident, 'intent': '', 'tool_kind': tool_kind or 'other', **details})
+    if ((steps is not None or codex_web or 'step_kind' in details or guardrail_extra)
+        and kind == 'tool_call_update'
+        and (details or 'rawInput' in update or resolved_kind or guardrail_extra)):
+      events.append({'kind': 'tool.intent', 'id': ident, 'intent': '', 'tool_kind': tool_kind or 'other',
+                     **details, **guardrail_extra})
     if update.get('status') in ('completed', 'failed'):
-      events.append({'kind': 'tool.finished', 'id': ident, 'ok': update['status'] == 'completed'})
+      events.append({'kind': 'tool.finished', 'id': ident, 'ok': update['status'] == 'completed', **guardrail_extra})
     return events
   if kind == 'plan':
     entries = update.get('entries')
@@ -810,11 +821,12 @@ class Summary:
   """Per-turn filter. Only progress() and reply are intended for transmission."""
 
   def __init__(self, clock=time.monotonic, *, workspace=None, guest=False, tagged=False, audience=None,
-               owner_dm=False, operational=False, prior_filter=None):
+               owner_dm=False, operational=False, prior_filter=None, allow_silent_guest_denial=None):
     self.owner_dm = owner_dm and not guest
     self.operational = not guest and (self.owner_dm or operational is True)
     self._prior_filter = prior_filter
     self.guest = guest
+    self.allow_silent_guest_denial = bool(guest) if allow_silent_guest_denial is None else bool(allow_silent_guest_denial)
     self.audience = audience
     if audience is not None and (guest or audience != 'private'):
       self.audience = 'coarse'
@@ -854,6 +866,7 @@ class Summary:
     self._text_length = 0
     self.last_denial = None
     self._denial_step = -1
+    self.silent_guest_denial = False
     self._final_transcript = None
     self._final_progress = None
     self._has_final_answer = False
@@ -927,15 +940,27 @@ class Summary:
   def clean_reply(self, value):
     return private_progress.reply_text(value, self.reply_filter(), operational=self.operational)
 
-  def _resolve_reply(self, transcript, *, cancel_reason=None, stop_reason=None, steer=None):
+  def _resolve_reply(self, transcript, *, cancel_reason=None, stop_reason=None, steer=None, errored=False):
     # One decision order for all providers: recorded cancel reason, then recorded denial,
     # then final answer text or the section 13.3 fallback.
+    self.silent_guest_denial = False
     if cancel_reason is not None:
       self._has_final_answer = False
       return cancel_reply(cancel_reason, steer=steer)
     transcript, offsets = self.text.redact_turn(transcript, self._step_offsets)
     self._final_progress = self.text.clean(transcript)
     if self.last_denial is not None:
+      if self.guest and self.allow_silent_guest_denial:
+        end = offsets[-1]
+        answer = self.clean_reply(transcript[end:])
+        if not errored and answer.strip() and not is_no_reply(answer):
+          self._has_final_answer = True
+          if stop_reason == 'max_turn_requests':
+            return answer.rstrip() + '\n' + STEP_END
+          return answer
+        self._has_final_answer = False
+        self.silent_guest_denial = True
+        return ''
       self._has_final_answer = False
       narration = self._last_narration(transcript, offsets, before=self._denial_step, ignore_no_reply=True)
       ending = self._denial_reply()
@@ -1040,7 +1065,7 @@ class Summary:
     elif kind == 'error':
       if self.last_denial is not None:
         transcript = ''.join(self.chunks) if self._final_transcript is None else self._final_transcript
-        self.reply = self._resolve_reply(transcript)
+        self.reply = self._resolve_reply(transcript, errored=True)
         self.chunks.clear()
         self._closed = self._closed_by_error = True
         return

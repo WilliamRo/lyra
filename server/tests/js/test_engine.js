@@ -132,6 +132,69 @@
     assert.eq(flat(inl('xhttps://no.example')), 'xhttps://no.example');
   });
 
+  test('markdown: file:// links parse into safe file tokens with line ranges and decoding', function () {
+    assert.deep(inl('[app.js](file:///path/to/app.js#L10-L20)'), [
+      { t: 'file', path: '/path/to/app.js', short: 'app.js:L10-L20', full: '/path/to/app.js:L10-L20' },
+    ]);
+    assert.deep(inl('[label](file:///C:/dir/foo.py)'), [
+      { t: 'file', path: 'C:/dir/foo.py', short: 'foo.py', full: 'C:/dir/foo.py' },
+    ]);
+    assert.deep(inl('[win](file:///C%3A/dir/My%20Docs/foo.py#l5)'), [
+      { t: 'file', path: 'C:/dir/My Docs/foo.py', short: 'foo.py:L5', full: 'C:/dir/My Docs/foo.py:L5' },
+    ]);
+    assert.deep(inl('[p](file:///opt/a/My Folder (1)/notes.md?q=1#L2-3)'), [
+      { t: 'file', path: '/opt/a/My Folder (1)/notes.md', short: 'notes.md:L2-3', full: '/opt/a/My Folder (1)/notes.md:L2-3' },
+    ]);
+    assert.deep(inl('[lh](file://localhost/dir/a.py) [unc](file://srv/share/b.py)'), [
+      { t: 'file', path: '/dir/a.py', short: 'a.py', full: '/dir/a.py' },
+      { t: 'text', v: ' ' },
+      { t: 'file', path: '//srv/share/b.py', short: 'b.py', full: '//srv/share/b.py' },
+    ]);
+    assert.deep(inl('[bad](file:///dir/bad%ZZname%20ok.py)'), [
+      { t: 'file', path: '/dir/bad%ZZname ok.py', short: 'bad%ZZname ok.py', full: '/dir/bad%ZZname ok.py' },
+    ]);
+    assert.deep(inl('[cjk](file:///dir/%E6%96%87%E6%A1%A3.md#L2-L4)'), [
+      { t: 'file', path: '/dir/\u6587\u6863.md', short: '\u6587\u6863.md:L2-L4', full: '/dir/\u6587\u6863.md:L2-L4' },
+    ]);
+    // Literal apostrophes and nested balanced parentheses in file:// URLs.
+    assert.deep(inl("[outline.md](file:///docs/O'Brien/outline.md)"), [
+      { t: 'file', path: "/docs/O'Brien/outline.md", short: 'outline.md', full: "/docs/O'Brien/outline.md" },
+    ]);
+    assert.deep(inl("[notes](file:///docs/Tuesday's%20notes.md)"), [
+      { t: 'file', path: "/docs/Tuesday's notes.md", short: "Tuesday's notes.md", full: "/docs/Tuesday's notes.md" },
+    ]);
+    assert.deep(inl('[outline.md](file:///docs/Report%20(Review%20(2))/outline.md)'), [
+      { t: 'file', path: '/docs/Report (Review (2))/outline.md', short: 'outline.md', full: '/docs/Report (Review (2))/outline.md' },
+    ]);
+    assert.deep(inl('([a](file:///docs/Report (Review (2))/a.md#L1-L4)) (note)'), [
+      { t: 'text', v: '(' },
+      { t: 'file', path: '/docs/Report (Review (2))/a.md', short: 'a.md:L1-L4', full: '/docs/Report (Review (2))/a.md:L1-L4' },
+      { t: 'text', v: ') (note)' },
+    ]);
+    assert.eq(flat(inl('[u](file:///docs/(unclosed/a.md) [q](file:///docs/"x"/a.md)')),
+      '[u](file:///docs/(unclosed/a.md) [q](file:///docs/"x"/a.md)');
+    // Label containing a host path never leaks into short; control chars and non-file fragments stay clean.
+    assert.deep(inl('[/secret/dir/app.js](file:///secret/dir/app.js%00%0a#<script>)'), [
+      { t: 'file', path: '/secret/dir/app.js', short: 'app.js', full: '/secret/dir/app.js' },
+    ]);
+    // Degenerate root/drive links stay literal, and bare file:// stays literal without turning fragments into #refs.
+    assert.eq(flat(inl('[root](file:///) [drv](file:///C:/) [host](file://justhost)')),
+      '[root](file:///) [drv](file:///C:/) [host](file://justhost)');
+    assert.eq(flat(inl('file:///tmp/app.py#12 and `file:///a/b.py`')),
+      'file:///tmp/app.py#12 and <code>file:///a/b.py</code>');
+    // Bounded 2,048-char destination scan: 2,047-char path + ')' passes; 2,048+ and 8,192+ stay literal.
+    var exactCap = '/' + new Array(2042).join('a') + '/b.py';
+    assert.eq(exactCap.length, 2047);
+    assert.deep(inl('[ok](file://' + exactCap + ')'), [
+      { t: 'file', path: exactCap, short: 'b.py', full: exactCap },
+    ]);
+    var overCap = '/' + new Array(2043).join('a') + '/b.py';
+    assert.eq(overCap.length, 2048);
+    assert.eq(flat(inl('[over](file://' + overCap + ')')), '[over](file://' + overCap + ')');
+    var hugeCap = '/' + new Array(8193).join('a') + '/b.py';
+    assert.eq(flat(inl('[huge](file://' + hugeCap + ')')), '[huge](file://' + hugeCap + ')');
+  });
+
   test('markdown: raw HTML stays text', function () {
     var b = M.parse('<img src=x onerror=alert(1)>\n<script>alert(1)</script>');
     assert.eq(flat(b[0].children), '<img src=x onerror=alert(1)>\\n<script>alert(1)</script>');
@@ -143,6 +206,8 @@
     M.parse(new Array(8001).join('$a'));
     M.parse(new Array(8001).join('`*'));
     M.parse(new Array(4001).join('[a](') );
+    M.parse(new Array(4001).join('[a](file:///('));
+    M.parse(new Array(2001).join('[a](file:///') + new Array(8193).join('a'));
     M.parse(new Array(4001).join('==red:'));
     assert.ok(Date.now() - t0 < 1500, 'took ' + (Date.now() - t0) + ' ms');
   });
@@ -3839,6 +3904,29 @@
     var foc = VZ.panDeltaForRect({ left: 1410, top: 4, right: 1510, bottom: 44, width: 100, height: 40 }, 1440, 900, 16, 'focus');
     assert.eq(foc.dx, (1440 - 16) - 1510);
     assert.eq(foc.dy, 12);
+
+    // Task #307: Space + two-finger slide pan wheel predicates & delta normalization
+    assert.eq(VZ.WHEEL_INERTIA_MS, 220);
+    assert.eq(VZ.WHEEL_INERTIA_EXTEND_GAP_MS, 60);
+    assert.eq(VZ.WHEEL_INERTIA_MAX_MS, 800);
+    assert.eq(VZ.isPanWheel({ altKey: false, metaKey: false, ctrlKey: false }), true);
+    assert.eq(VZ.isPanWheel({ altKey: false, metaKey: false, ctrlKey: false, shiftKey: true }), true);
+    assert.eq(VZ.isPanWheel({ altKey: true, metaKey: false, ctrlKey: false }), false);
+    assert.eq(VZ.isPanWheel({ altKey: false, metaKey: true, ctrlKey: false }), false);
+    assert.eq(VZ.isPanWheel({ altKey: false, metaKey: false, ctrlKey: true }), false);
+    assert.eq(VZ.isPanWheel(null), false);
+
+    assert.deep(VZ.wheelPanDelta({ deltaX: 25, deltaY: -40, deltaMode: 0 }, 1440, 900), { dx: -25, dy: 40 });
+    assert.deep(VZ.wheelPanDelta({ deltaX: -2, deltaY: 3, deltaMode: 1 }, 1440, 900), { dx: 32, dy: -48 });
+    assert.deep(VZ.wheelPanDelta({ deltaX: 1, deltaY: -1, deltaMode: 2 }, 1440, 900), { dx: -240, dy: 240 });
+    assert.deep(VZ.wheelPanDelta({ deltaX: -5000, deltaY: 5000, deltaMode: 0 }, 1440, 900), { dx: 240, dy: -240 });
+    assert.deep(VZ.wheelPanDelta({ deltaX: -0.1, deltaY: 0.2, deltaMode: 2 }, 1000, 500), { dx: 100, dy: -100 });
+
+    assert.eq(VZ.wheelAxisDir(0, 0), '');
+    assert.eq(VZ.wheelAxisDir(20, 5), '+x');
+    assert.eq(VZ.wheelAxisDir(-20, 5), '-x');
+    assert.eq(VZ.wheelAxisDir(5, 20), '+y');
+    assert.eq(VZ.wheelAxisDir(5, -20), '-y');
   });
 
   test('agent-memory: dateMath and sortTagsByCount', function () {

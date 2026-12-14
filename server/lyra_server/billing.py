@@ -984,16 +984,27 @@ class BillingMixin:
     labels = {}
     pool_zero, seat_zero = self._zero_billed_usd(c, today)
     reporting = {mid for mid, p in pres.items() if (loads(p['capabilities'], {}) or {}).get('usage_ledger') is True}
+    # Both board views already derive online via _is_presence_online, including busy grace.
+    # Pending applies only to a live attachment. It never qualifies a seat as measured.
+    pending = set()
+    for a in agents:
+      live = a.get('presence') or {}
+      if (a['id'] not in reporting and live.get('online') and live['status'].get('attached') is True
+          and live['capabilities'].get('usage_pending') is True):
+        pending.add(a['id'])
     for pool in pools:
       if pool.get('pool_kind') != 'api':
         continue
-      members = [x['id'] for x in pool.get('members') or []]
-      missing = len(set(members) - reporting)
+      deepseek = pool['provider'] == 'deepseek'
+      members = {x['id'] for x in pool.get('members') or []}
+      missing = len(members - reporting - pending) if deepseek else len(members - reporting)
       t = self._totals(c, 'pool_id=? AND finished_at>=?', [pool['id'], today])
-      measured = bool(t['rows']) or missing < len(members)
-      pool['spend'] = self._spend_label(t, measured, self._covered(c, pool['id'], today, now),
+      telemetry = bool(t['rows']) or missing < len(members)
+      pool['spend'] = self._spend_label(t, telemetry, self._covered(c, pool['id'], today, now),
                                         pool_zero.get(pool['id'], 0))
-      if missing and measured:  # Task #281: what the total cannot count is a warning line, not part of the text
+      if deepseek and telemetry and not t['rows']:
+        pool['spend']['text'] = 'No usage recorded today'
+      if missing and telemetry:  # Task #281: what the total cannot count is a warning line, not part of the text
         note = f"{missing} seat{'' if missing == 1 else 's'} without telemetry"
         pool['spend']['warning'] = ' · '.join(filter(None, (pool['spend']['warning'], note)))
         pool['spend']['tone'] = 'warn'

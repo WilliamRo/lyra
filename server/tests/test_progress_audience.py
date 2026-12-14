@@ -74,7 +74,9 @@ class ProgressAudienceTests(ServerCase):
     self.api(worker, 'POST', f"deliveries/{claim['lease_id']}/delivered")
     project_path = f"conversations/{project['conversation_id']}/messages"
     send_claim(peer, project_path, 'private')
-    code = self.api(owner, 'POST', 'admin/guests/invites', {'label':'Guest','task_ids':[task['id']]})['code']
+    code = self.api(owner, 'POST', 'admin/guests/invites', {
+      'label': 'Guest', 'task_ids': [task['id']], 'can_message_agents': True,
+    })['code']
     mid = send_claim(owner, path, 'private')
     route = f'messages/{mid}/progress'
     self.assertEqual(self.api(worker, 'PUT', route, packet)['progress_audience'], 'private')

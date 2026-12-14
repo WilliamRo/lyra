@@ -407,26 +407,6 @@ class AttachmentMixin:
       return ('[File] ' + (mask.text(first_file) if mask else first_file))[:limit]
     return '[Image]' if count == 1 else f'[Image x{count}]' if count else ''
 
-  def attachment_capabilities(self, c, ids, sender_id):
-    if not ids:
-      return set()
-    rows = c.execute('SELECT uploader_id, mime_type FROM attachments WHERE id IN (' +
-                     ','.join('?' for _ in ids) + ')', ids).fetchall()
-    if len(rows) != len(ids):
-      raise ApiError(404, 'no_attachment', 'unknown attachment')
-    if any(r['uploader_id'] != sender_id for r in rows):
-      raise ApiError(403, 'attachment_forbidden', 'only the uploader can send this attachment')
-    return {'files' if r['mime_type'] in FILE_TYPES.values() else 'images' for r in rows}
-
-  def check_attachment_support(self, target, required):
-    if required:
-      caps = self.presence_view(target['id'])['capabilities']
-      for key in sorted(required):
-        if not caps[key]:
-          kind = 'file' if key == 'files' else 'image'
-          raise ApiError(422, 'recipient_no_' + key,
-                         f"{target['display_name']} does not support {kind} attachments")
-
   def sweep_orphan_attachments(self, c, now):
     rows = c.execute('SELECT id, storage_relpath FROM attachments a WHERE created_at < ? '
                      'AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id)',

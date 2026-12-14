@@ -470,6 +470,10 @@ class McpEventsMixin:
     conv = c.execute('SELECT kind FROM conversations WHERE id=?', (conversation_id,)).fetchone()
     if conv is None or conv['kind'] in ('human_dm', 'agent_guest'):           # people's private chats never wake an agent
       return
+    sender = c.execute('SELECT kind FROM principals WHERE id=?', (sender_id,)).fetchone()
+    guest_sender = bool(sender and sender['kind'] == 'guest')
+    if guest_sender and not self.guest_can_message_agents(c, sender_id):
+      return
     subs = c.execute(
       'SELECT s.id, s.principal_id, s.event_name, s.callback_url, p.handle FROM mcp_event_subscriptions s '
       "JOIN principals p ON p.id=s.principal_id AND p.kind='agent' AND p.status='admitted' "
@@ -478,6 +482,8 @@ class McpEventsMixin:
       '((s.event_name=? AND s.conversation_id=?) OR (s.event_name=? AND (s.conversation_id IS NULL OR s.conversation_id=?)))'
       ' ORDER BY s.event_name, s.id',
       (conversation_id, now, sender_id, EVENT_NAME, conversation_id, EVENT_MENTION, conversation_id)).fetchall()
+    if guest_sender and subs:
+      subs = [sub for sub in subs if self._accepts_guest_turns(c, sub['principal_id'])]
     chosen, woken, seen_urls = [], set(), set()
     for sub in subs:                                          # lyra.dm.received: every message from someone else
       if sub['event_name'] == EVENT_NAME and comment_thread_id is None:
@@ -680,15 +686,24 @@ class McpEventsMixin:
       live = []
       if reason is None:
         ttl = self.settings.mcp_events_event_ttl_sec
+        guest_blocked = False
         for r in [row] + list(riders):
-          message = c.execute('SELECT conversation_id, sender_id, comment_thread_id FROM messages WHERE id=?',
-                              (r['message_id'],)).fetchone()
+          message = c.execute(
+            'SELECT m.conversation_id, m.sender_id, m.comment_thread_id, p.kind AS sender_kind '
+            'FROM messages m JOIN principals p ON p.id=m.sender_id WHERE m.id=?',
+            (r['message_id'],),
+          ).fetchone()
           if r['created_at'] < now - ttl:
             continue
-          if self._mcp_events_message_ineligible(sub, r, message) is None:
-            live.append(r)
+          if self._mcp_events_message_ineligible(sub, r, message) is not None:
+            continue
+          if message['sender_kind'] == 'guest' and not self.guest_can_message_agents(c, message['sender_id']):
+            guest_blocked = True
+            continue
+          live.append(r)
         if not live:
-          reason = 'event_expired' if row['created_at'] < now - ttl else 'message_gone'
+          reason = ('event_expired' if row['created_at'] < now - ttl
+                    else ('guest_agent_disabled' if guest_blocked else 'message_gone'))
       details = {}
       if reason is None and self.settings.mcp_events_include_body:
         # Only here: the subscription, membership and message checks above have all passed, so a revoked seat, a lost

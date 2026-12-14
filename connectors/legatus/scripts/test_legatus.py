@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from legatuslib.acp import AcpSession
-from legatuslib.events import OutboundText, Summary, ThoughtHeadline, normalize, relative_target
+from legatuslib.events import OutboundText, Summary, ThoughtHeadline, guest_denial, normalize, relative_target
 from legatuslib.jsonrpc import Connection, RpcError, TransportError
 from legatuslib.policy import decide
 
@@ -598,13 +598,40 @@ class FilterTests(IsolatedHome, unittest.TestCase):
     self.assertEqual(summary.reply, 'The turn produced no text.')
 
   def test_guest_denial_uses_guest_wording(self):
-    for policy, allowed in [('read_only', 'can only read'), ('deny_all', 'cannot run tools')]:
+    for policy in ('read_only', 'deny_all'):
       with self.subTest(policy=policy):
-        summary = Summary(guest=True)
-        summary.consume({'kind': 'approval.decided', 'id': '1', 'tool': 'execute', 'denied': True, 'policy': policy})
-        summary.consume({'kind': 'message.final', 'text': ''})
-        summary.consume({'kind': 'turn.finished', 'stop_reason': 'end_turn', 'cancel_reason': None})
-        self.assertEqual(summary.reply, f'Stopped: guest messages {allowed} here. Ask again without that step.')
+        # Empty / <no-reply> / error / pre-denial narration with no post-denial text settles silently.
+        for final_text, errored in (('', False), ('<no-reply>', False), ('', True)):
+          summary = Summary(guest=True)
+          summary.consume({'kind': 'turn.started'})
+          summary.consume({'kind': 'message.delta', 'text': 'Let me check that file first.'})
+          summary.consume({'kind': 'approval.decided', 'id': '1', 'tool': 'execute', 'denied': True, 'policy': policy})
+          if errored:
+            summary.consume({'kind': 'error', 'error_kind': 'agent_error'})
+          else:
+            summary.consume({'kind': 'message.final', 'text': final_text})
+            summary.consume({'kind': 'turn.finished', 'stop_reason': 'end_turn', 'cancel_reason': None})
+          self.assertEqual(summary.reply, '')
+          self.assertTrue(summary.silent_guest_denial)
+          self.assertFalse(summary._has_final_answer)
+
+        # Clean post-denial answer text is delivered without denial spam.
+        recovered = Summary(guest=True)
+        recovered.consume({'kind': 'turn.started'})
+        recovered.consume({'kind': 'approval.decided', 'id': '1', 'tool': 'execute', 'denied': True, 'policy': policy})
+        recovered.consume({'kind': 'message.final', 'text': 'Hello! How can I help?'})
+        recovered.consume({'kind': 'turn.finished', 'stop_reason': 'end_turn', 'cancel_reason': None})
+        self.assertEqual(recovered.reply, 'Hello! How can I help?')
+        self.assertFalse(recovered.silent_guest_denial)
+        self.assertTrue(recovered._has_final_answer)
+
+        # Defensive mixed-batch guard (allow_silent_guest_denial=False) preserves explicit wording.
+        guarded = Summary(guest=True, allow_silent_guest_denial=False)
+        guarded.consume({'kind': 'approval.decided', 'id': '1', 'tool': 'execute', 'denied': True, 'policy': policy})
+        guarded.consume({'kind': 'message.final', 'text': ''})
+        guarded.consume({'kind': 'turn.finished', 'stop_reason': 'end_turn', 'cancel_reason': None})
+        self.assertEqual(guarded.reply, guest_denial(policy))
+        self.assertFalse(guarded.silent_guest_denial)
 
   def test_header_tag_is_hidden_in_live_text_plans_targets_and_final(self):
     clock = [0]

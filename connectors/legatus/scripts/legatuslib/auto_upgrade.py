@@ -506,12 +506,25 @@ def spawn_detached_switcher(root, settings_path, cfg, target, *, service_name=No
             "KeepAlive": False,
             "Umask": 0o077,
         })
-        service.execute(["launchctl", "bootout", domain + "/" + label], check=False, timeout=10)
-        plist.parent.mkdir(parents=True, exist_ok=True)
-        store.atomic_write_bytes(plist, content, mode=0o600, private_acl=False)
-        boot = service.execute(["launchctl", "bootstrap", domain, str(plist)], check=False, timeout=15)
-        if boot.returncode != 0:
-            plist.unlink(missing_ok=True)
+        wrote_plist = False
+
+        def _write_helper_plist():
+            nonlocal wrote_plist
+            plist.parent.mkdir(parents=True, exist_ok=True)
+            store.atomic_write_bytes(plist, content, mode=0o600, private_acl=False)
+            wrote_plist = True
+
+        try:
+            service._darwin_bootout_wait_and_bootstrap(
+                domain, label, plist, timeout=15.0, before_bootstrap=_write_helper_plist
+            )
+        except (subprocess.SubprocessError, TimeoutError, OSError):
+            if wrote_plist:
+                try:
+                    if os.path.lexists(plist) and not plist.is_symlink():
+                        plist.unlink(missing_ok=True)
+                except OSError:
+                    pass
             return False, "launchd_bootstrap_failed"
         return True, label
 
@@ -574,6 +587,16 @@ def _verify_switch_authorization(root, tag, root_tree, expected_activation, swit
         if not isinstance(live_tok, str) or not hmac.compare_digest(live_tok, switch_token):
             raise _SwitchAborted("invalid host switch authorization token")
     return pointers
+
+
+def _switch_failed_reason(exc):
+    reason = f"switch_failed:{type(exc).__name__}"
+    if isinstance(exc, subprocess.CalledProcessError):
+        return f"{reason}:rc={exc.returncode}"
+    cause = getattr(exc, "__cause__", None)
+    if isinstance(cause, subprocess.CalledProcessError):
+        return f"{reason}:rc={cause.returncode}"
+    return reason
 
 
 def apply_auto_upgrade(*, state_dir, config_path, source, tag, root_tree, legatus_tree, epoch,
@@ -675,7 +698,7 @@ def apply_auto_upgrade(*, state_dir, config_path, source, tag, root_tree, legatu
                 raise
         # If LAUNCHER watchdog already recorded the failure, do not double-count.
         if target_key(tag, root_tree) not in (cur_state.get("blocked_targets") or {}):
-            record_blocked(root, tag, root_tree, reason=f"switch_failed:{type(exc).__name__}",
+            record_blocked(root, tag, root_tree, reason=_switch_failed_reason(exc),
                            epoch=epoch, count_failure=True, attempt_id=armed_attempt_id[0])
         raise
     else:

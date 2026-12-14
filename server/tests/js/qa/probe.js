@@ -2730,8 +2730,8 @@
     });
     await step('composer: paperclip control; A -> B -> A keeps a pending upload and Send waits for it', async () => {
       const attach = q('#compose-attach');
-      ok(attach.getAttribute('aria-label') === 'Attach image (up to 10 MB)' && attach.getAttribute('aria-disabled') === 'false', 'enabled, cap labelled');
-      ok(q('#compose-attach-tip').getAttribute('data-tip') === 'Attach image (up to 10 MB)', 'tooltip');
+      ok(attach.getAttribute('aria-label') === 'Attach images or files (.bundle, .patch, .txt, up to 2 MB)' && attach.getAttribute('aria-disabled') === 'false', 'enabled, cap labelled');
+      ok(q('#compose-attach-tip').getAttribute('data-tip') === 'Attach images or files (.bundle, .patch, .txt, up to 2 MB)', 'tooltip');
       ok(q('#compose-attach svg'), 'icon');
       await hook('stall?path=/api/v1/attachments&ms=2500&count=1');
       const dt = new DataTransfer();
@@ -2860,18 +2860,17 @@
       const labels = qa('#messages .msg.mine .rc-label').map((l) => l.textContent);
       ok(labels.includes('Server, #2 in queue') && labels.includes('Cancelled'), 'labels ' + labels.join(' | '));
       const attach = q('#compose-attach');
-      ok(!attach.disabled && attach.getAttribute('aria-disabled') === 'true' && attach.getAttribute('aria-label').indexOf('Text only') === 0, 'text-only attach');
+      ok(!attach.disabled && attach.getAttribute('aria-disabled') === 'false' && attach.getAttribute('aria-label').indexOf('Attach images or files') === 0, 'attach stays enabled on text-only agent');
       attach.focus();
       ok(document.activeElement === attach, 'still focusable');
       await until(() => getComputedStyle(q('#compose-attach-tip'), '::after').opacity === '1', 2000, 'tooltip on focus');
       const files = q('#compose-files'); let opened = false;
-      const spy = () => { opened = true; };
+      const spy = (ev) => { ev.preventDefault(); opened = true; };
       files.addEventListener('click', spy, { once: true });
       attach.blur();
       attach.click();
-      ok(!opened, 'file picker opened while disabled');
-      ok(document.activeElement === attach, 'tap focuses the control (tooltip)');
-      ok(!q('#compose-image-note').hidden && q('#compose-image-note').textContent === 'Text only: this agent does not accept images', 'tap explains why');
+      ok(opened, 'file picker still opens on text-only agent');
+      ok(q('#compose-image-note').hidden, 'no pre-staging hint on text-only agent');
       files.removeEventListener('click', spy);
       attach.blur();
       const before = qa('#messages .receipt[data-kind="cancelled"]').length;

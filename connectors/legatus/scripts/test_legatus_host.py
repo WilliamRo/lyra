@@ -848,8 +848,13 @@ class Loopback(Isolated, fixture.ServerCase):
                     self.assertEqual(prompt.await_count, 0 if blocked else 1)
                     if blocked:
                         progress.assert_any_call(mid, "done")
-                self.assertEqual(self.answers(original), [refusal if blocked else "hello world"])
-                self.assertEqual(store.ledger_get(self.h, mid)["state"], "acked")
+                self.assertEqual(self.answers(original),
+                                 ([] if kind == "guest" else [refusal]) if blocked else ["hello world"])
+                self.assertEqual(self.app.message_view(mid)["reactions"], [])
+                rec = store.ledger_get(self.h, mid)
+                self.assertEqual(rec["state"], "acked")
+                if blocked and kind == "guest":
+                    self.assertEqual(rec["outcome"], "guest_denied")
                 self.assertEqual(self.app.message_view(mid)["state"], "delivered")
                 self.assertIsNone(self.app.message_view(mid)["progress"])
             finally:
@@ -1152,7 +1157,7 @@ class Loopback(Isolated, fixture.ServerCase):
         task = self.api(owner, "POST", f"projects/{pid}/tasks", {
             "title": "Guest request", "assignee_ids": [self.pid]})["task"]
         code = self.api(owner, "POST", "admin/guests/invites", {
-            "label": "Memory guest", "task_ids": [task["id"]]})["code"]
+            "label": "Memory guest", "task_ids": [task["id"]], "can_message_agents": True})["code"]
         guest = fixture.Client(self.base)
         self.api(guest, "POST", "auth/guest/signup", {
             "code": code, "username": "memory_guest", "password": fixture.PASSWORD})
@@ -4629,7 +4634,7 @@ class Loopback(Isolated, fixture.ServerCase):
         task = self.owner_client.call("POST", f"/api/v1/projects/{project['id']}/tasks", {
             "title": "Path fixture task", "assignee_ids": [self.pid]})[1]["task"]
         code = self.owner_client.call("POST", "/api/v1/admin/guests/invites", {
-            "label": "Path fixture guest", "task_ids": [task["id"]]})[1]["code"]
+            "label": "Path fixture guest", "task_ids": [task["id"]], "can_message_agents": True})[1]["code"]
         guest = fixture.Client(self.base)
         self.assertEqual(guest.call("POST", "/api/v1/auth/guest/signup", {
             "code": code, "username": "path_fixture_guest", "password": fixture.PASSWORD})[0], 200)

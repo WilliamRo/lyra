@@ -17,6 +17,7 @@ from legatuslib import private_progress
 from legatuslib.codex import CodexSession
 from legatuslib.connector import LyraError
 from legatuslib.events import Summary, normalize
+from legatuslib.guardrails import TurnGuardrail
 from legatuslib.session import Session, is_admitted_shared_turn, is_owner_dm
 
 
@@ -1125,3 +1126,88 @@ curl.exe --token 'FixtureDecodedToken125' https://example.test/read"""
     pkt_hdr = self.s.steps.packet(tagged=True)
     self.assertEqual(pkt_hdr['summary'], 'Working')
     self.assertEqual(pkt_hdr['bullets'][0]['summary'], 'Verify release notes')
+
+  def test_collab_and_other_guardrail_metadata_stays_private_and_out_of_wire(self):
+    secrets = (
+      'CollabSecretPrompt901',
+      'SecretMessage902',
+      'SecretArg903',
+      'SecretAgentOutput904',
+      'McpSecret905',
+      'DynSecret906',
+      'ImgPromptSecret907',
+      'SecretImageFile908',
+    )
+    for audience in ('private', 'coarse', 'guest'):
+      with self.subTest(audience=audience):
+        summary = Summary(workspace=Path.cwd(), audience=audience, guest=(audience == 'guest'), tagged=True, operational=True)
+        guardrail = TurnGuardrail(enabled=True)
+        emitted = []
+
+        def dispatch(event):
+          emitted.append(event)
+          guardrail.on_event(event)
+          summary.consume(event)
+
+        codex = CodexSession(Path.cwd(), dispatch, work_steps=lambda: summary.steps)
+        codex.thought = None
+        dispatch({'kind': 'turn.started'})
+        items = [
+          {
+            'id': 'c1', 'type': 'collabAgentToolCall', 'tool': 'spawnAgent',
+            'prompt': secrets[0], 'message': secrets[1], 'input': {'k': secrets[2]},
+            'arguments': {'secret': secrets[2]}, 'receiverThreadIds': ['thr-secret-1'],
+            'agentsStates': {'thr-secret-1': {'status': 'completed', 'output': secrets[3]}},
+          },
+          {
+            'id': 'm1', 'type': 'mcpToolCall', 'server': 'notion', 'tool': 'search',
+            'arguments': {'token': secrets[4]},
+          },
+          {
+            'id': 'd1', 'type': 'dynamicToolCall', 'tool': 'py',
+            'arguments': {'payload': secrets[5]},
+          },
+          {
+            'id': 'i1', 'type': 'imageGeneration',
+            'prompt': secrets[6], 'savedPath': f'out/{secrets[7]}.png',
+          },
+        ]
+        for item in items:
+          codex.item(False, dict(item))
+          codex.item(True, {**item, 'status': 'completed'})
+
+        # Events carry only pre-hashed 16-hex _guardrail_key (and scalar _guardrail_tag on collab).
+        flagged = [e for e in emitted if '_guardrail_key' in e]
+        self.assertEqual([e['kind'] for e in flagged], ['tool.started', 'tool.intent', 'tool.finished'] * 4)
+        keys = [e.get('_guardrail_key') for e in flagged]
+        self.assertTrue(all(isinstance(k, str) and len(k) == 16 and set(k) <= set('0123456789abcdef') for k in keys))
+
+        # Wire packets and Summary progress must never include guardrail keys/tags or secret payloads.
+        wire_blobs = [str(summary.progress())]
+        for tagged in (True, False):
+          pkt = summary.steps.packet(tagged=tagged)
+          wire_blobs.append(str(pkt))
+          for row in pkt.get('bullets', []):
+            self.assertNotIn('_guardrail_key', row)
+            self.assertNotIn('_guardrail_tag', row)
+        guardrail_state = '\n'.join([
+          str(codex._item_guardrail_fields),
+          str(guardrail._active_tools),
+          str(guardrail._last_tool_sig),
+          str(guardrail._seen_ok_sigs),
+          str(guardrail.snapshot()),
+        ])
+        wire_combined = '\n'.join(wire_blobs)
+        emitted_str = str(emitted)
+        self.assertNotIn('_guardrail_key', wire_combined)
+        self.assertNotIn('_guardrail_tag', wire_combined)
+        self.assertNotIn('_guardrail_key', guardrail_state)
+        self.assertNotIn('_guardrail_tag', guardrail_state)
+        for secret in secrets[:7]:
+          self.assertNotIn(secret, wire_combined)
+          self.assertNotIn(secret, emitted_str)
+        if audience != 'private':
+          self.assertNotIn(secrets[7], wire_combined)
+          self.assertNotIn(secrets[7], emitted_str)
+        for secret in secrets:
+          self.assertNotIn(secret, guardrail_state)

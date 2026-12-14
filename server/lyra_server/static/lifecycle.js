@@ -585,8 +585,9 @@
     var doc = sc && sc.ownerDocument, wp = root.LyraWorkPop;
     if (popReady(doc) && wp && wp.sync) return wp.sync(sc, opts);
     var st = doc && POP_BOOT ? POP_BOOT.get(doc) : null;
-    if (!st || !st.p || st.p.sc !== sc) return;
-    if (opts && opts.hidden) { st.p = null; return; }
+    if (!st || !st.p) return;
+    if (st.p.sc !== sc && !(opts?.forceClose && sc?.contains?.(st.p.sc))) return;
+    if (opts?.hidden || opts?.forceClose) { st.p = null; return; }
     var nx = matchFullRow(sc, st.p.t);
     if (nx && nx.isConnected) { st.p.r = nx; st.p.t = captureFullTarget(sc, nx); } else st.p = null;
   }
@@ -624,7 +625,8 @@
     var mode = toggleable
       ? ((ctx && (ctx.mode === 'summary' || ctx.mode === 'detail')) ? ctx.mode : getProgressMode())
       : 'detail';
-    if (LIVE_STATE) LIVE_STATE.set(el, { msg: msg, ctx: ctx || {} });
+    var liveState = { msg: msg, ctx: ctx || {} };
+    if (LIVE_STATE) LIVE_STATE.set(el, liveState);
     el.hidden = false;
     el.className = 'live-status is-' + info.phase + (info.stale ? ' is-stale' : '') + (info.stalled ? ' is-stalled' : '') +
       (toggleable && mode === 'summary' ? ' is-summary' : '') + (keepWi ? ' wi-live-card' : '');
@@ -666,11 +668,14 @@
       note.hidden = !info.note;
       el.appendChild(note);
     }
+    var syncOpts = { hidden: false };
     if (info.bullets.length && info.phase !== 'thinking') {
       var isSummary = !!(toggleable && mode === 'summary');
       var shown = isSummary ? groupBullets(info.bullets) : info.bullets;
       var card = node(doc, 'div', 'work-card');
       var win = visibleWindow(shown, ctx && ctx.maxBullets);
+      liveState.rows = { shown: shown, summary: isSummary, win: win };
+      syncOpts = { hidden: false, shown: shown, summary: isSummary, win: win };
       var steps = function (rows) { return rows.reduce(function (n, r) { return n + (isSummary ? r.runs : 1); }, 0); };
       if (win.start > 0) card.appendChild(node(doc, 'div', 'work-more', steps(shown.slice(0, win.start)) + ' earlier steps done'));
       var ul = node(doc, 'ul', 'work-bullets'), sub = null, subIntent = '';
@@ -692,7 +697,7 @@
       if (win.end < shown.length) card.appendChild(node(doc, 'div', 'work-more', '+' + steps(shown.slice(win.end)) + ' more'));
       el.appendChild(card);
     }
-    syncPopovers(el, { hidden: false });
+    syncPopovers(el, syncOpts);
     if (wasToggleFocused) {
       var rebuiltBtn = el.querySelector('.live-mode-toggle');
       if (rebuiltBtn && typeof rebuiltBtn.focus === 'function') rebuiltBtn.focus({ preventScroll: true });
@@ -727,6 +732,7 @@
     replied: replied,
     cleanProgress: cleanProgress,
     getFullMeta: function (el) { return FULL_META && el ? FULL_META.get(el) || null : null; },
+    getScopeRows: function (el) { var st = LIVE_STATE && el ? LIVE_STATE.get(el) : null; return (st && st.rows) || null; },
     attachFullText: attachFullText,
     captureFullTarget: captureFullTarget,
     matchFullRow: matchFullRow,

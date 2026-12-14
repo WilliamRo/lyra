@@ -354,7 +354,8 @@ class Task302E2ETests(unittest.TestCase):
       hintHidden: document.querySelector('#zoom-hud .zoom-hud-hint')?.hidden,
       tip: $('zoom-hud-reset')?.dataset.tip || '',
     }))()""")
-    self.assertEqual(hint_info['hintText'], 'Hold Space + drag to pan')
+    expected_hint = 'Hold Space and drag or swipe to pan' if sys.platform == 'darwin' else 'Hold Space and drag or scroll to pan'
+    self.assertEqual(hint_info['hintText'], expected_hint)
     self.assertFalse(hint_info['hintHidden'])
     self.assertIn('Space + drag', hint_info['tip'])
     self.assertIn('resets', hint_info['tip'])

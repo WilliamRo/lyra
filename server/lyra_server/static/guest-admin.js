@@ -691,7 +691,7 @@ window.LyraGuestAdmin = (() => {
     try { data = await api('GET', base); }
     catch (e) { if (rev === revision) status().textContent = e.message; return; }
     if (rev !== revision) return;
-    const invite = section('Invite a guest', "Guests sign in at /guest. They see only the projects and tasks you share, can post and react in those chats, and can’t edit anything.");
+    const invite = section('Invite a guest', "Guests sign in at /guest. They see only the projects and tasks you share, can post and react in those chats, and can’t edit anything. Their messages don't wake agents unless you allow it on their account.");
     const invites = section('Open invites');
     const accounts = section('Guest accounts');
     invite.classList.add('guest-invite'); invites.classList.add('guest-open'); accounts.classList.add('guest-accounts');   // Task #77 §9
@@ -914,6 +914,18 @@ window.LyraGuestAdmin = (() => {
     accounts.append(toolbar, activeList, activePager, empty);
     const matches = g => !filterQ || (g.username + ' ' + accessSummary(g, projects)).toLowerCase().includes(filterQ);
 
+    function syncAgentsPill(pills, active, enabled) {
+      let badge = pills.querySelector('.guest-agents-pill');
+      if (active && enabled) {
+        if (!badge) {
+          badge = el('span', 'Agents on', 'pill info guest-agents-pill');
+          pills.append(badge);
+        }
+      } else if (badge) {
+        badge.remove();
+      }
+    }
+
     function guestRow(g) {
       const active = g.status === 'active';
       const row = el('div', null, 'list-row' + (active ? '' : ' is-disabled')), details = el('div', null, 'grow');
@@ -921,7 +933,11 @@ window.LyraGuestAdmin = (() => {
       row.dataset.guestId = g.guest_id;
       row.dataset.hasToken = g.has_token ? '1' : '0';
       row.dataset.ceiling = g.api_ceiling || 'read_only';
-      row.append(details, el('span', active ? 'Active' : 'Disabled', active ? 'pill ok' : 'pill'));
+      row.dataset.canMessageAgents = g.can_message_agents ? '1' : '0';
+      const pills = el('div', null, 'guest-row-pills');
+      pills.append(el('span', active ? 'Active' : 'Disabled', active ? 'pill ok' : 'pill'));
+      syncAgentsPill(pills, active, !!g.can_message_agents);
+      row.append(details, pills);
       syncAvatar(row, g.username);
       if (!active) {
         if (g.disabled_at != null) details.append(el('div', disabledDate(g.disabled_at), 'muted'));
@@ -979,6 +995,52 @@ window.LyraGuestAdmin = (() => {
         else if (revision === rev && ceilingSel.isConnected) ceilingSel.value = prev;
       };
       apiField.append(ceilingSel);
+      const agentSwitch = el('button', null, 'guest-agent-switch');
+      agentSwitch.type = 'button';
+      agentSwitch.setAttribute('role', 'switch');
+      agentSwitch.setAttribute('aria-checked', g.can_message_agents ? 'true' : 'false');
+      agentSwitch.setAttribute('aria-label', 'Can message agents for ' + g.username);
+      const swKnob = el('span', null, 'notify-switch');
+      swKnob.setAttribute('aria-hidden', 'true');
+      agentSwitch.append(el('span', 'Can message agents'), swKnob);
+      agentSwitch.onclick = async () => {
+        if (agentSwitch.disabled || agentSwitch.getAttribute('aria-busy') === 'true') return;
+        const prev = agentSwitch.getAttribute('aria-checked') === 'true';
+        const next = !prev;
+        agentSwitch.setAttribute('aria-checked', String(next));
+        agentSwitch.setAttribute('aria-busy', 'true');
+        agentSwitch.disabled = true;
+        row.dataset.canMessageAgents = next ? '1' : '0';
+        syncAgentsPill(pills, true, next);
+        try {
+          await api('PATCH', base + '/' + g.guest_id, { can_message_agents: next });
+          if (revision !== rev) {
+            if (refreshAccounts) refreshAccounts();
+            return;
+          }
+          const rec = guests.find(person => person.guest_id === g.guest_id);
+          if (rec) rec.can_message_agents = next;
+          guestSignature = JSON.stringify(guests);
+          const msg = next
+            ? g.username + ' can now message agents.'
+            : g.username + "'s messages no longer reach agents.";
+          status().textContent = msg;
+          if (typeof toast === 'function') toast(msg);
+        } catch (e) {
+          if (revision === rev && row.isConnected) {
+            agentSwitch.setAttribute('aria-checked', String(prev));
+            row.dataset.canMessageAgents = prev ? '1' : '0';
+            syncAgentsPill(pills, g.status === 'active', prev);
+            status().textContent = e.message;
+            if (typeof toast === 'function') toast(e.message, 'bad');
+          }
+        } finally {
+          if (agentSwitch.isConnected) {
+            agentSwitch.removeAttribute('aria-busy');
+            agentSwitch.disabled = false;
+          }
+        }
+      };
       const tokenMeta = el('span', tokenStatusText(g), 'muted guest-token-meta');
       const apiActs = el('div', null, 'guest-api-actions');
       const rotateBtn = button('Rotate token', 'ghost guest-token-rotate', () => {
@@ -997,7 +1059,7 @@ window.LyraGuestAdmin = (() => {
       revokeBtn.setAttribute('aria-label', 'Revoke API token for ' + g.username);
       revokeBtn.disabled = !g.has_token;
       apiActs.append(rotateBtn, revokeBtn);
-      apiBar.append(apiField, tokenMeta, apiActs);
+      apiBar.append(apiField, agentSwitch, tokenMeta, apiActs);
       const editor = el('div', null, 'guest-access-editor');
       const actions = el('div', null, 'guest-row-actions');
       actions.append(edit);
@@ -1027,6 +1089,13 @@ window.LyraGuestAdmin = (() => {
           const curCeiling = g.api_ceiling || 'read_only';
           row.dataset.hasToken = g.has_token ? '1' : '0';
           row.dataset.ceiling = curCeiling;
+          row.dataset.canMessageAgents = g.can_message_agents ? '1' : '0';
+          const pills = row.querySelector('.guest-row-pills');
+          if (pills) syncAgentsPill(pills, g.status === 'active', !!g.can_message_agents);
+          const sw = row.querySelector('.guest-agent-switch');
+          if (sw && sw.getAttribute('aria-busy') !== 'true') {
+            sw.setAttribute('aria-checked', g.can_message_agents ? 'true' : 'false');
+          }
           row.querySelector('.grow .muted').textContent = accessSummary(g, projects);
           const sel = row.querySelector('.guest-api-select');
           if (sel) { sel.value = curCeiling; sel.dataset.prev = sel.value; }

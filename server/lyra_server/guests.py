@@ -67,6 +67,11 @@ def guest_one_way():
   return ApiError(403, 'guest_dm_one_way', 'direct messaging is unavailable here')
 
 
+def guest_can_message_agents(c, guest_id):
+  row = c.execute('SELECT can_message_agents FROM guest_invites WHERE guest_id=?', (guest_id,)).fetchone()
+  return bool(row and row['can_message_agents'] == 1)
+
+
 def is_active_human(c, principal):
   if not principal or principal['status'] != 'admitted':
     return False
@@ -225,14 +230,21 @@ class GuestsMixin(GuestTokensMixin):
       peers.add(r['principal_id'])
     return peers
 
+  @staticmethod
+  def guest_can_message_agents(c, guest_id):
+    return guest_can_message_agents(c, guest_id)
+
   @guest_output
   def guest_conversations(self, guest, *, conv_id=None, conv_ids=None):
     convs = self.conversations_for(guest, conv_id=conv_id, conv_ids=conv_ids)
     if not convs:
       return []
-    leads = {r['id']: r['lead'] for r in self.db.all(
+    with self.db.lock:
+      can_call = self.guest_can_message_agents(self.db.conn, guest['id'])
+    leads = ({r['id']: r['lead'] for r in self.db.all(
       'SELECT s.id, COALESCE(t.leader_principal_id, p.pm_principal_id) AS lead FROM (' + GUEST_CHATS + ') s '
       'JOIN projects p ON p.id=s.project_id LEFT JOIN tasks t ON t.id=s.task_id', (guest['id'],))}
+      if can_call else {})
     for conv in convs:
       # Pinning is an owner-only workspace preference; guests never render a Pinned group.
       conv['pinned'] = False
@@ -243,8 +255,10 @@ class GuestsMixin(GuestTokensMixin):
         continue
       conv['members'] = [guest_person(p) for p in conv['members'] if p['status'] == 'admitted']
       conv['guests'] = [guest_person(p) for p in (conv.get('guests') or ())]
-      conv['default_lead'] = next((p for p in conv['members'] if p['kind'] == 'agent' and
-                                   p['id'] == leads.get(conv['id'])), None)
+      conv['default_lead'] = (
+        next((p for p in conv['members'] if p['kind'] == 'agent' and p['id'] == leads.get(conv['id'])), None)
+        if can_call else None
+      )
     return convs
 
   def guest_conversation(self, guest, conv_id):
@@ -266,7 +280,8 @@ class GuestsMixin(GuestTokensMixin):
       owner = self.owner_principal()
       return {
         'viewer': {'role': 'guest', 'principal_id': guest['id'], 'handle': guest['handle'],
-                   'display_name': guest['display_name'], 'avatar': loads(guest['avatar'])},
+                   'display_name': guest['display_name'], 'avatar': loads(guest['avatar']),
+                   'can_message_agents': self.guest_can_message_agents(self.db.conn, guest['id'])},
         'guest_faces': self.guest_faces(guest['id']),
         'owner': {'id': owner['id'], 'handle': owner['handle'] or 'owner', 'kind': 'owner',
                   'display_name': owner['display_name'], 'avatar': loads(owner['avatar'])},
@@ -642,17 +657,29 @@ class GuestsMixin(GuestTokensMixin):
           raise ApiError(422, 'bad_assignment', f'unknown {column}')
         c.execute(f'INSERT INTO {grants}(invite_id, {column}) VALUES (?,?)', (invite_id, ident))
 
+  def _guest_permission(self, data):
+    if 'can_message_agents' not in data:
+      return None
+    val = data['can_message_agents']
+    if type(val) is not bool:
+      raise ApiError(422, 'bad_permission', 'can_message_agents must be a boolean')
+    return val
+
   def new_guest_invite(self, data):
     label = data.get('label', '')
     if not isinstance(label, str) or len(label.strip()) > 160:
       raise ApiError(422, 'bad_label', 'label must fit in 160 characters')
+    can_message_agents = bool(self._guest_permission(data) or False)
     expires = self._guest_expiry(data)
     code = security.new_token('lyra-guest')
     with self.db.tx() as c:
-      iid = c.execute('INSERT INTO guest_invites(code_hash,label,created_at,expires_at) VALUES (?,?,?,?)',
-                      (security.token_hash(code), label.strip(), self.now(), expires)).lastrowid
+      iid = c.execute(
+        'INSERT INTO guest_invites(code_hash,label,created_at,expires_at,can_message_agents) VALUES (?,?,?,?,?)',
+        (security.token_hash(code), label.strip(), self.now(), expires, int(can_message_agents)),
+      ).lastrowid
       self._guest_assignments(c, iid, data)
-    return {'invite_id': iid, 'code': code, 'expires_at': expires}
+    return {'invite_id': iid, 'code': code, 'expires_at': expires,
+            'can_message_agents': can_message_agents}
 
   def cancel_guest_invite(self, invite_id):
     with self.db.tx() as c:
@@ -666,11 +693,19 @@ class GuestsMixin(GuestTokensMixin):
   def guest_accounts(self):
     with self.db.lock:
       rows = self.db.all(
-        'SELECT i.id AS invite_id,i.label,i.created_at,i.expires_at,i.redeemed_at,i.guest_id,u.username,u.status, '
+        'SELECT i.id AS invite_id,i.label,i.created_at,i.expires_at,i.redeemed_at,i.guest_id,'
+        'i.can_message_agents,u.username,u.status, '
         "CASE WHEN u.status='disabled' THEN p.revoked_at END AS disabled_at "
         'FROM guest_invites i LEFT JOIN users u ON u.principal_id=i.guest_id '
         'LEFT JOIN principals p ON p.id=i.guest_id ORDER BY i.id DESC')
-      items = {r['invite_id']: {**dict(r), 'project_ids': [], 'task_ids': []} for r in rows}
+      items = {
+        r['invite_id']: {
+          **dict(r),
+          'can_message_agents': bool(r['can_message_agents']),
+          'project_ids': [], 'task_ids': [],
+        }
+        for r in rows
+      }
       for r in self.db.all('SELECT i.id, t.ceiling, t.enabled, t.token_hash IS NOT NULL AS present, '
                            't.token_prefix, t.rotated_at, t.last_used_at FROM guest_invites i '
                            'JOIN guest_tokens t ON t.principal_id=i.guest_id'):
@@ -683,17 +718,60 @@ class GuestsMixin(GuestTokensMixin):
     return {'invites': [i for i in items.values() if i['guest_id'] is None],
             'guests': [i for i in items.values() if i['guest_id'] is not None]}
 
+  def _cancel_unclaimed_guest_deliveries(self, c, guest_id, now):
+    mids = [r[0] for r in c.execute(
+      "SELECT DISTINCT md.message_id FROM message_deliveries md "
+      "JOIN messages m ON m.id=md.message_id "
+      "WHERE m.sender_id=? AND md.state='waiting' AND md.lease_id IS NULL "
+      "ORDER BY md.message_id",
+      (guest_id,),
+    ).fetchall()]
+    if not mids:
+      return
+    c.execute(
+      "DELETE FROM message_deliveries WHERE state='waiting' AND lease_id IS NULL "
+      "AND message_id IN (SELECT id FROM messages WHERE sender_id=?)",
+      (guest_id,),
+    )
+    for mid in mids:
+      rem = c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? LIMIT 1', (mid,)).fetchone()
+      if rem:
+        self._sync_group_message_state(c, mid, now)
+        continue
+      cur = c.execute('SELECT conversation_id, comment_thread_id FROM messages WHERE id=?', (mid,)).fetchone()
+      if not cur:
+        continue
+      c.execute(
+        "UPDATE messages SET state='delivered', state_reason=NULL, delivered_at=COALESCE(delivered_at, ?) "
+        "WHERE id=?",
+        (now, mid),
+      )
+      self.events.append(
+        c, 'message_state', id=mid, state='delivered', reason=None,
+        conversation_id=cur['conversation_id'], recipient_ids=[],
+        **self._comment_ev_meta(c, cur['comment_thread_id']),
+      )
+
   def change_guest_assignments(self, guest_id, data):
+    perm = self._guest_permission(data)
     with self.db.tx() as c:
-      row = c.execute('SELECT id FROM guest_invites WHERE guest_id=?', (guest_id,)).fetchone()
+      row = c.execute('SELECT id, can_message_agents FROM guest_invites WHERE guest_id=?', (guest_id,)).fetchone()
       if not row:
         raise ApiError(404, 'no_guest', 'unknown guest')
-      before = self._affected_guest_peers(c, guest_id)
+      scope_changed = ('project_ids' in data) or ('task_ids' in data)
+      before = self._affected_guest_peers(c, guest_id) if scope_changed else set()
       if 'api_ceiling' in data:
         self._guest_ceiling(c, guest_id, data['api_ceiling'], self.owner_principal()['id'])
+      if perm is not None:
+        prev = bool(row['can_message_agents'])
+        if perm != prev:
+          c.execute('UPDATE guest_invites SET can_message_agents=? WHERE id=?', (int(perm), row['id']))
+          if prev and not perm:
+            self._cancel_unclaimed_guest_deliveries(c, guest_id, self.now())
       self._guest_assignments(c, row['id'], data)
-      after = self._affected_guest_peers(c, guest_id)
-      for gid in sorted({guest_id} | before | after):
+      after = self._affected_guest_peers(c, guest_id) if scope_changed else set()
+      targets = sorted({guest_id} | before | after) if scope_changed else [guest_id]
+      for gid in targets:
         self.events.append(c, 'guest_scope', guest_id=gid)
     self.events.notify()
     return {'updated': True}

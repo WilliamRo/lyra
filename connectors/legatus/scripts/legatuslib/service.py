@@ -9,6 +9,7 @@ import plistlib
 import re
 import subprocess
 import sys
+import time
 from xml.etree import ElementTree as ET
 
 from . import config
@@ -329,6 +330,135 @@ def service_owns_pid(pid=None, *, service_name=None, root=None, settings=None):
     return False, "unsupported_platform"
 
 
+_DARWIN_POLL_SECONDS = 0.2
+_DARWIN_BOOTSTRAP_RETRY_CAP = 15.0
+_DARWIN_PRINT_TIMEOUT = 10.0
+_DARWIN_BOOTSTRAP_TIMEOUT = 30.0
+_DARWIN_TRANSIENT_BOOTOUT_RCS = (36, 37)
+_DARWIN_TRANSIENT_BOOTOUT_HINTS = (b"operation already in progress", b"operation now in progress")
+_DARWIN_TRANSIENT_RCS = (37, 5)
+_DARWIN_TRANSIENT_HINTS = (b"operation already in progress", b"input/output error")
+
+
+def _as_bytes(value):
+    if value is None:
+        return b""
+    return value if isinstance(value, (bytes, bytearray)) else str(value).encode("utf-8", errors="replace")
+
+
+def _is_darwin_transient_bootout(returncode, stdout=b"", stderr=b""):
+    if returncode in _DARWIN_TRANSIENT_BOOTOUT_RCS:
+        return True
+    detail = (_as_bytes(stderr) + b"\n" + _as_bytes(stdout)).lower()
+    return any(hint in detail for hint in _DARWIN_TRANSIENT_BOOTOUT_HINTS)
+
+
+def _is_darwin_transient_bootstrap(returncode, stdout=b"", stderr=b""):
+    if returncode in _DARWIN_TRANSIENT_RCS:
+        return True
+    detail = (_as_bytes(stderr) + b"\n" + _as_bytes(stdout)).lower()
+    return any(hint in detail for hint in _DARWIN_TRANSIENT_HINTS)
+
+
+def _darwin_bootout_wait_and_bootstrap(domain, label, plist, *, timeout,
+                                       execute_fn=None, sleep_fn=None,
+                                       monotonic_fn=None, before_bootstrap=None):
+    """Unload an existing launchd job, wait until launchd drops it, then bootstrap."""
+    run = execute if execute_fn is None else execute_fn
+    pause = time.sleep if sleep_fn is None else sleep_fn
+    now = time.monotonic if monotonic_fn is None else monotonic_fn
+    timeout = max(0.0, float(timeout))
+    deadline = now() + timeout
+    target = domain + "/" + label
+    inspect = ["launchctl", "print", target]
+    bootout_cmd = ["launchctl", "bootout", target]
+    boot_cmd = ["launchctl", "bootstrap", domain, str(plist)]
+
+    rem = deadline - now()
+    if rem <= 0:
+        raise TimeoutError(f"launchd service {target} exceeded {timeout:g}s deadline")
+    if run(inspect, check=False, timeout=min(_DARWIN_PRINT_TIMEOUT, rem)).returncode == 0:
+        rem = deadline - now()
+        if rem <= 0:
+            raise TimeoutError(f"launchd service {target} did not finish unloading within {timeout:g}s")
+        bootout_err = None
+        try:
+            bootout = run(bootout_cmd, check=False, timeout=rem)
+        except subprocess.CalledProcessError as exc:
+            bootout_err = exc
+        else:
+            if bootout.returncode != 0:
+                bootout_err = subprocess.CalledProcessError(
+                    bootout.returncode, bootout_cmd, output=bootout.stdout, stderr=bootout.stderr
+                )
+        bootout_permanent = bootout_err is not None and not _is_darwin_transient_bootout(
+            bootout_err.returncode, bootout_err.output, bootout_err.stderr
+        )
+        while True:
+            rem = deadline - now()
+            if rem <= 0:
+                if bootout_permanent:
+                    raise bootout_err
+                raise TimeoutError(f"launchd service {target} did not finish unloading within {timeout:g}s")
+            if run(inspect, check=False, timeout=min(_DARWIN_PRINT_TIMEOUT, rem)).returncode != 0:
+                break
+            if bootout_permanent:
+                raise bootout_err
+            rem = deadline - now()
+            if rem <= 0:
+                raise TimeoutError(f"launchd service {target} did not finish unloading within {timeout:g}s")
+            pause(min(_DARWIN_POLL_SECONDS, rem))
+
+    if deadline - now() <= 0:
+        raise TimeoutError(f"launchd service {target} exceeded {timeout:g}s deadline")
+    if before_bootstrap is not None:
+        before_bootstrap()
+    if deadline - now() <= 0:
+        raise TimeoutError(f"launchd service {target} exceeded {timeout:g}s deadline")
+
+    retry_deadline = min(deadline, now() + _DARWIN_BOOTSTRAP_RETRY_CAP)
+    delay = _DARWIN_POLL_SECONDS
+    last_exc = None
+    while True:
+        attempt_limit = deadline if last_exc is None else retry_deadline
+        rem = attempt_limit - now()
+        if rem <= 0:
+            if last_exc is not None:
+                raise last_exc
+            raise TimeoutError(f"launchd service {target} exceeded {timeout:g}s deadline")
+        try:
+            boot = run(boot_cmd, check=False, timeout=min(_DARWIN_BOOTSTRAP_TIMEOUT, rem))
+        except subprocess.CalledProcessError as exc:
+            if not _is_darwin_transient_bootstrap(exc.returncode, exc.output, exc.stderr):
+                raise
+            last_exc = exc
+        else:
+            if boot.returncode == 0:
+                return boot
+            last_exc = subprocess.CalledProcessError(
+                boot.returncode, boot_cmd, output=boot.stdout, stderr=boot.stderr
+            )
+            if not _is_darwin_transient_bootstrap(boot.returncode, boot.stdout, boot.stderr):
+                raise last_exc
+        rem = retry_deadline - now()
+        if rem <= 0:
+            raise last_exc
+        pause(min(delay, rem))
+        delay = min(0.5, delay + 0.1)
+        while True:
+            rem = retry_deadline - now()
+            if rem <= 0:
+                raise last_exc
+            if run(inspect, check=False, timeout=min(_DARWIN_PRINT_TIMEOUT, rem)).returncode != 0:
+                break
+            rem = retry_deadline - now()
+            if rem <= 0:
+                raise last_exc
+            pause(min(_DARWIN_POLL_SECONDS, rem))
+        if retry_deadline - now() <= 0:
+            raise last_exc
+
+
 def restart(*, service_name=None):
     custom = _valid_service_name(service_name)
     if sys.platform == "win32":
@@ -348,9 +478,7 @@ def restart(*, service_name=None):
         domain = f"gui/{os.getuid()}"
         label = custom or LABEL
         path = Path.home() / "Library/LaunchAgents" / (label + ".plist")
-        if execute(["launchctl", "print", domain + "/" + label], check=False).returncode == 0:
-            execute(["launchctl", "bootout", domain + "/" + label], timeout=stop_timeout())
-        execute(["launchctl", "bootstrap", domain, str(path)])
+        _darwin_bootout_wait_and_bootstrap(domain, label, path, timeout=stop_timeout())
     elif sys.platform.startswith("linux"):
         unit = custom or UNIT
         execute(["systemctl", "--user", "restart", unit], timeout=stop_timeout())

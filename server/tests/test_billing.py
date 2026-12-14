@@ -21,7 +21,7 @@ for _p in (SERVER, TESTS_DIR):
 
 from lyra_server import backup, billing  # noqa: E402
 from lyra_server.db import SCHEMA_VERSION, Database  # noqa: E402
-from lyra_server.registry import clean_usage  # noqa: E402
+from lyra_server.registry import clean_capabilities, clean_usage  # noqa: E402
 from test_server import Client, PASSWORD, ServerCase, tmpdir  # noqa: E402
 
 KEY_A, KEY_B = '1' * 32, '2' * 32
@@ -62,7 +62,7 @@ class BillingSchemaTests(unittest.TestCase):
     return path
 
   def test_v37_database_migrates_to_38_and_is_idempotent(self):
-    self.assertEqual(SCHEMA_VERSION, 42)
+    self.assertEqual(SCHEMA_VERSION, 43)
     for table in ('usage_ledger', 'price_overrides', 'billing_reconciliations'):
       self.assertIn(table, backup.TABLES)
     path = self.fresh()
@@ -75,7 +75,7 @@ class BillingSchemaTests(unittest.TestCase):
     for _ in range(2):                                       # the second open is a no-op on a v38 database
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '42')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '43')
         self.assertIn('monthly_cap_nusd', [r[1] for r in db.conn.execute('PRAGMA table_info(pools)')])
         cols = [r[1] for r in db.conn.execute('PRAGMA table_info(presence)')]
         self.assertTrue({'connector_release', 'billing_mode'} <= set(cols))
@@ -105,6 +105,8 @@ class BillingSchemaTests(unittest.TestCase):
       c.execute("INSERT INTO meta(key, value) VALUES ('billing_timezone', 'Asia/Kuala_Lumpur')")
       c.execute("INSERT INTO principals(id, kind, handle, display_name, status, created_at) VALUES (51, 'agent', 'later', 'Later', 'admitted', ?)", (now,))
     db.close()
+    self.assertEqual(load_script('downgrade_v43').main(
+      [str(path), '--export', str(path.parent / 'path-v43.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v42').main(
       [str(path), '--export', str(path.parent / 'path-v42.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v41').main(
@@ -138,12 +140,14 @@ class BillingSchemaTests(unittest.TestCase):
     self.assertEqual(script.main([str(path), '--export', str(path.parent / 'again.json'), '--yes']), 2)   # not v38 any more
     db = Database(path)                                     # the current server migrates it again
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '42')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '43')
     finally:
       db.close()
 
   def test_v40_migrates_populated_v39_replays_old_hash_and_round_trips(self):
     path = self.fresh()
+    self.assertEqual(load_script('downgrade_v43').main(
+      [str(path), '--export', str(path.parent / 'path-v43.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v42').main(
       [str(path), '--export', str(path.parent / 'path-v42.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v41').main(
@@ -175,7 +179,7 @@ class BillingSchemaTests(unittest.TestCase):
       c.close()
     db = Database(path)
     try:
-      self.assertEqual(db._version(), 42)
+      self.assertEqual(db._version(), 43)
       self.assertEqual(tuple(db.one('SELECT * FROM usage_ledger'))[:len(old)], old)
       self.assertEqual(db.one('SELECT cap_nanos FROM pool_caps')[0], 5000000000)
       self.assertEqual(db.one('SELECT supersedes_id FROM billing_reconciliations WHERE id=2')[0], 1)
@@ -198,6 +202,8 @@ class BillingSchemaTests(unittest.TestCase):
     snap, dest = path.parent/'snap.sqlite', path.parent/'restored.sqlite'
     self.assertEqual(backup.backup(path,snap)['rows'], backup.restore(snap,dest)['rows'])
     self.assertTrue(set(script.TABLES) <= backup.row_counts(dest).keys())
+    self.assertEqual(load_script('downgrade_v43').main(
+      [str(dest), '--export', str(dest.parent / 'dest-v43.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v42').main(
       [str(dest), '--export', str(dest.parent / 'dest-v42.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v41').main(
@@ -234,15 +240,18 @@ class BillingSchemaTests(unittest.TestCase):
     self.assertRegex(cat['as_of'], r'^\d{4}-\d{2}-\d{2}$')
     self.assertIn('anthropic/claude-opus-5-5', cat['models'])
     m = billing.legatus_manifest()
-    # Task #303 Track A promotes live-20261213-301-2 with a soft usage_ledger recommendation only.
+    # Task #312 Track A-v2 promotes live-20261214-314-1 with a soft usage_ledger recommendation only.
     self.assertEqual((m['target_tag'], m['root_tree'], m['legatus_tree']),
-                     ('live-20261213-301-2', '703eec181bdd85f1b997c9c87d137ab8132b8f77',
-                      '01c373469cb654f1040a2c75a9b41ff9de9647fa'))
+                     ('live-20261214-314-1', 'e0a24bc777fb56dfd32130128b6874525817f74c',
+                      'c9eca85acc0a3a7b7a8e3cc96198968d7cc69f89'))
+    self.assertEqual(m['legatus_epoch'], 76)
     for older in ('eaac023cadcbd1602ada099e48e13f6662509fad', '295d665925d5ca7a3658506a9b71cb483e0f86c1',
                   '2793b8e704c57555d853ecac75b17a2f2662b070', '390ec92fb686dd88f57aa43d0703947d27dbb8cb',
-                  'bdad8fe811b28ba0474b55a2e8e5ad5d57394b30'):
+                  'bdad8fe811b28ba0474b55a2e8e5ad5d57394b30', 'b28e11fff400ad42b72693d4e74af7b7e9359bc6',
+                  '01c373469cb654f1040a2c75a9b41ff9de9647fa', '1247cf9c5b32ab93e1701febe2191f5c298f6f3d',
+                  '425d395b56681958d150c23631e2b668f214dc52'):
       self.assertLess(m['known'][older]['epoch'], m['legatus_epoch'])
-    self.assertEqual(m['known']['b28e11fff400ad42b72693d4e74af7b7e9359bc6']['epoch'], m['legatus_epoch'] - 1)
+    self.assertEqual(m['known']['31bb8df983c3c07314893f5ba6a22c53c5d9e5fe']['epoch'], m['legatus_epoch'] - 1)
     self.assertEqual((m['min_protocol'], m['required_capabilities'], m['recommended_capabilities']), (1, [], ['usage_ledger']))
     self.assertEqual(m['legatus_epoch'], max(i['epoch'] for i in m['known'].values()))
     self.assertEqual(len({i['epoch'] for i in m['known'].values()}), len(m['known']))      # epochs are distinct
@@ -617,6 +626,140 @@ class BillingApiTests(ServerCase):
     board = self.api(self.o, 'GET', 'board')
     pool = next(p for p in board['pools'] if p['id'] == self.pool_id)
     return pool, {a['id']: a['spend']['text'] for a in board['agents'] if 'spend' in a}
+
+  # Task #309: the DeepSeek pool may be waiting for a first measurement. Seat labels still require usage_ledger.
+  def deepseek_checkin(self, seat, caps, **status):
+    self.checkin(seat, provider='deepseek', connector='legatus', billing_mode='api',
+                 api_account={'provider': 'deepseek', 'key': self.key},
+                 capabilities=caps, status={'attached': True, **status})
+
+  def deepseek_pool(self, caps):
+    self.deepseek_checkin(self.seat, caps)
+    self.pool_id = self.api(self.seat, 'GET', 'me')['principal']['pool_id']
+    return f'billing/pools/{self.pool_id}'
+
+  def test_deepseek_pending_capability_and_presence_refresh(self):
+    for value in (False, None, 0, 1, 'true', [], {}):
+      self.assertNotIn('usage_pending', clean_capabilities({'usage_pending': value}))
+    self.assertIs(clean_capabilities({'usage_pending': True}).get('usage_pending'), True)
+    self.deepseek_pool({})
+    self.assertEqual(self.board_spend()[0]['spend']['text'], 'API · No telemetry')
+    for caps, text in (({'usage_pending': True}, 'No usage recorded today'), ({}, 'API · No telemetry')):
+      before = self.app.events.latest_id()
+      self.deepseek_checkin(self.seat, caps)
+      events = self.app.db.all("SELECT payload FROM events WHERE id>? AND type='presence'", (before,))
+      self.assertTrue(any(json.loads(e[0])['id'] == self.seat.pid for e in events))
+      view = self.api(self.o, 'GET', 'board?slice=presence')
+      live = view['agents'][str(self.seat.pid)]['presence']
+      self.assertEqual(live['capabilities'].get('usage_pending'), caps.get('usage_pending'))
+      pool = next(p for p in view['pools'] if p['id'] == self.pool_id)
+      self.assertEqual(pool['spend']['text'], text)
+      self.assertEqual(pool['spend'], self.board_spend()[0]['spend'])
+
+  def test_deepseek_first_measurement_loss_and_recovery(self):
+    measured = {'usage_ledger': True}
+    self.deepseek_pool(measured)
+    self.post(self.seat, self.rows(model='deepseek-chat', input_tokens=12, output_tokens=3,
+                                  cost_usd='1.25', cost_verified=True))
+    baseline = self.board_spend()[0]['spend']
+    self.assertEqual(baseline['text'], 'Today ~US$1.25 · 15 tok')
+    self.deepseek_checkin(self.plain, {'usage_pending': True})
+    pool, seats = self.board_spend()
+    self.assertEqual(pool['spend'], baseline)
+    self.assertEqual(seats[self.plain.pid], 'DeepSeek API · No telemetry')
+    self.assertEqual(keys_named(self.api(self.guest(), 'GET', 'board'), BILLING_KEYS | {'usage_pending'}), [])
+    self.deepseek_checkin(self.plain, measured)
+    self.assertEqual(self.board_spend()[0]['spend'], baseline)
+    self.deepseek_checkin(self.plain, {})  # Failed measurement or an older connector.
+    self.assertEqual(self.board_spend()[0]['spend'], dict(baseline, warning='1 seat without telemetry', tone='warn'))
+    self.deepseek_checkin(self.plain, measured)
+    self.assertEqual(self.board_spend()[0]['spend'], baseline)
+    self.deepseek_checkin(self.plain, dict(measured, usage_pending=True), attached=False)
+    pool, seats = self.board_spend()
+    self.assertEqual(pool['spend'], baseline)
+    self.assertEqual(seats[self.plain.pid], 'DeepSeek API · Today · no usage')
+
+  def test_deepseek_idle_pending_and_missing_keeps_warning(self):
+    self.deepseek_pool({'usage_pending': True})
+    self.deepseek_checkin(self.plain, {})
+    expected = {'text': 'No usage recorded today', 'chip': None, 'warning': '1 seat without telemetry', 'tone': 'warn'}
+    for path in ('board', 'board?slice=presence'):
+      with self.subTest(path=path):
+        board = self.api(self.o, 'GET', path)
+        pool = next(p for p in board['pools'] if p['id'] == self.pool_id)
+        self.assertEqual(pool['spend'], expected)
+
+  def test_deepseek_pending_requires_live_attachment(self):
+    pending = {'usage_pending': True}
+    self.deepseek_pool({'usage_ledger': True})
+    for attached in (False, None, 1, 'true'):
+      self.deepseek_checkin(self.plain, pending, attached=attached, busy=True)
+      self.assertEqual(self.board_spend()[0]['spend']['warning'], '1 seat without telemetry')
+    self.deepseek_checkin(self.plain, pending)
+    self.assertIsNone(self.board_spend()[0]['spend']['warning'])
+    self.addCleanup(setattr, self.clock, 't', self.clock())
+    self.clock.advance(self.settings.checkin_ttl_sec + 1)
+    self.assertEqual(self.board_spend()[0]['spend']['warning'], '1 seat without telemetry')
+    self.deepseek_checkin(self.seat, pending)  # One live pending seat, one stale.
+    self.assertEqual(self.board_spend()[0]['spend']['warning'], '1 seat without telemetry')
+    self.deepseek_checkin(self.seat, {})
+    self.assertEqual(self.board_spend()[0]['spend']['text'], 'API · No telemetry')
+
+  def test_deepseek_pending_uses_existing_busy_grace(self):
+    self.addCleanup(setattr, self.clock, 't', self.clock())
+    self.deepseek_pool({'usage_ledger': True})
+    self.deepseek_checkin(self.plain, {'usage_pending': True}, busy=True)
+    mid = self.api(self.o, 'POST', 'messages', {'to': self.plain.pid, 'body': 'first turn'})['message']['id']
+    self.clock.advance(self.settings.checkin_ttl_sec - 1)
+    self.api(self.plain, 'PUT', f'messages/{mid}/progress', {'phase': 'working', 'summary': 'Step 1'})
+    self.clock.advance(2)  # Past the regular check-in deadline, but the first turn is still active.
+    self.assertIsNone(self.board_spend()[0]['spend']['warning'])
+    self.clock.advance(self.settings.checkin_busy_grace_sec)
+    self.assertEqual(self.board_spend()[0]['spend']['warning'], '1 seat without telemetry')
+
+  def test_deepseek_idle_zero_cost_rows_and_day_rollover(self):
+    pending = {'usage_pending': True}
+    url = self.deepseek_pool(pending)
+    self.deepseek_checkin(self.plain, pending)
+    self.api(self.o, 'POST', url + '/currency', {'currency': 'CNY'}, 201)
+    self.api(self.o, 'PATCH', url, {'currency': 'CNY', 'monthly_cap': '100'})
+    pool, _ = self.board_spend()
+    idle = {'text': 'No usage recorded today', 'chip': None, 'warning': None, 'tone': ''}
+    self.assertEqual(pool['spend'], idle)
+    self.assertEqual(pool['month'], self.api(self.o, 'GET', url)['month'])
+    self.assertEqual((pool['month']['cap_text'], pool['month']['used_pct']), ('CN¥100.00', 0))
+    self.post(self.seat, self.rows(model='deepseek-chat', finished_at=self.clock(), input_tokens=9, output_tokens=1,
+                                  cost_currency='CNY', cost_amount='0', cost_verified=True))
+    pool, _ = self.board_spend()
+    self.assertEqual(pool['spend']['text'], 'Today ~CN¥0.00 · 10 tok')
+    self.assertIsNone(pool['spend']['warning'])
+    self.assertEqual(pool['month']['used_pct'], 0)
+    self.post(self.seat, self.rows(turn='unknown', model='unknown-309', finished_at=self.clock(),
+                                  input_tokens=4, output_tokens=1))
+    self.post(self.seat, self.rows(turn='lost', model='deepseek-chat', finished_at=self.clock(),
+                                  input_tokens=None, output_tokens=None, usage_missing=True))
+    self.assertEqual(self.board_spend()[0]['spend']['warning'], '1 turn unpriced (5 tok) · 1 turn without usage')
+    self.deepseek_checkin(self.seat, {})
+    self.assertEqual(self.board_spend()[0]['spend']['warning'],
+                     '1 turn unpriced (5 tok) · 1 turn without usage · 1 seat without telemetry')
+    self.addCleanup(setattr, self.clock, 't', self.clock())
+    self.clock.advance(86400)
+    self.o = self.owner()  # The test Owner's session expired overnight.
+    self.deepseek_checkin(self.seat, {'usage_ledger': True})
+    self.deepseek_checkin(self.plain, pending)
+    self.assertEqual(self.board_spend()[0]['spend'], idle)
+    self.api(self.o, 'POST', 'billing/reconciliations', {
+      'pool_id': self.pool_id, 'period_start': self.clock() - 86400, 'period_end': self.clock(),
+      'currency': 'CNY', 'official_amount': '0'}, 201)
+    self.assertEqual(self.board_spend()[0]['spend'], dict(idle, chip='Reconciled'))
+
+  def test_deepseek_pending_flag_does_not_change_other_pools(self):
+    self.assertEqual(self.board_spend()[0]['spend']['text'], 'Today · no usage')
+    self.checkin(self.plain, provider='anthropic', billing_mode='api',
+                 api_account={'provider': 'anthropic', 'key': self.key},
+                 status={'attached': True}, capabilities={'usage_pending': True})
+    pool, _ = self.board_spend()
+    self.assertEqual((pool['spend']['text'], pool['spend']['warning']), ('Today · no usage', '1 seat without telemetry'))
 
   def test_board_zero_usd_keeps_tokens_cache_and_warnings(self):
     self.post(self.seat, self.rows(turn='free', cost_usd='0', cost_verified=True,

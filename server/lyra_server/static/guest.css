@@ -135,7 +135,8 @@
   #guest-admin-content > .guest-accounts { grid-column: 2; grid-row: 1 / span 2; }
   #pane-guests .guest-accounts .list-row { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto minmax(0, max-content);
     align-items: center; gap: .45rem .5rem; }
-  #pane-guests .guest-accounts .list-row > .pill { justify-self: start; }
+  #pane-guests .guest-accounts .list-row > .pill,
+  #pane-guests .guest-accounts .list-row > .guest-row-pills { justify-self: start; }
   #pane-guests .guest-accounts .list-row > .guest-row-actions { justify-self: end; justify-content: flex-end; gap: .35rem; }
   #pane-guests .guest-accounts .list-row > .guest-row-actions > button { padding: .25rem .55rem; }
   #pane-guests .guest-accounts .guest-access-editor { grid-column: 1 / -1; }
@@ -167,6 +168,14 @@
 .guest-api-field { display: inline-flex; align-items: center; gap: .4rem; min-width: 0; font-size: .8rem; font-weight: 500; color: var(--muted); }
 .guest-api-select { width: auto; min-height: 30px; padding: .2rem 1.8rem .2rem .55rem; font-size: .82rem; font-weight: 500;
   border-radius: 7px; color: var(--text); }
+.guest-row-pills { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .3rem; }
+.guest-agent-switch { display: inline-flex; align-items: center; gap: .45rem; padding: .2rem .5rem; min-height: 30px;
+  border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: var(--text); font: inherit;
+  font-size: .8rem; font-weight: 500; cursor: pointer; }
+.guest-agent-switch:hover:not(:disabled) { background: var(--hover); border-color: var(--line-strong); }
+.guest-agent-switch:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.guest-agent-switch[aria-checked="true"] .notify-switch { background: var(--accent); justify-content: flex-end; }
+.guest-agent-switch:disabled { opacity: .6; cursor: default; }
 .guest-token-meta { flex: 1 1 9rem; min-width: 0; font-size: .78rem; overflow-wrap: anywhere; }
 .guest-api-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin-left: auto; }
 #pane-guests .guest-api-actions > button { min-height: 28px; padding: .2rem .55rem; font-size: .8rem; white-space: nowrap; }
@@ -197,7 +206,7 @@
 .guest-token-feedback { min-height: 1.2em; font-size: .8rem; color: var(--accent); margin: 0; }
 .guest-token-off { border: 1px solid var(--line); border-radius: var(--r-card); background: var(--bg-2); padding: .8rem; color: var(--text); }
 @media (pointer: coarse), (width < 640px) {
-  #pane-guests .guest-api-actions > button, #pane-guests .guest-api-select,
+  #pane-guests .guest-api-actions > button, #pane-guests .guest-api-select, #pane-guests .guest-agent-switch,
   .guest-token-close, .guest-token-switch, .guest-token-controls button, .guest-token-copy-row button,
   .guest-token-reveal-actions button { min-height: 44px; }
 }

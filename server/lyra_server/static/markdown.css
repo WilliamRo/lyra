@@ -78,12 +78,12 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
 .md-hash { display: inline-block; position: relative; vertical-align: baseline; max-width: 100%;
   min-height: 0; padding: .04em .32em; font: .86em/1.25 var(--font-mono); font-variant-numeric: tabular-nums;
   color: var(--text); background: var(--code); border: 1px solid var(--line-strong); border-radius: 5px;
-  text-align: start; }
-.md-hash[aria-expanded="false"] > span { display: inline-block; max-width: 8ch; overflow: hidden;
+  text-align: start; overflow-wrap: anywhere; }
+.md-hash:not(.md-file)[aria-expanded="false"] > span { display: inline-block; max-width: 8ch; overflow: hidden;
   vertical-align: bottom; white-space: nowrap; }
-.md-hash[aria-expanded="false"]::after { content: "…"; color: var(--muted); }
+.md-hash:not(.md-file)[aria-expanded="false"]::after { content: "…"; color: var(--muted); }
 .md-hash:hover { border-color: var(--muted); }
-.md-hash[aria-expanded="true"] { overflow-wrap: anywhere; white-space: normal; border-color: var(--accent);
+.md-hash[aria-expanded="true"] { white-space: normal; border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 8%, var(--code)); }
 .md-code .md-hash { font-size: 1em; padding: 0; background: transparent; border: 0;
   border-bottom: 1px dashed var(--muted); border-radius: 0; }

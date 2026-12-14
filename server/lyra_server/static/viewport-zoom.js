@@ -36,6 +36,9 @@
     SNAP_EPS: 0.02,
     WHEEL_K: 0.0022,
     WHEEL_CLAMP: 240,
+    WHEEL_INERTIA_MS: 220,
+    WHEEL_INERTIA_EXTEND_GAP_MS: 60,
+    WHEEL_INERTIA_MAX_MS: 800,
     PAN_THRESHOLD_PX: 5,
 
     initial: function () {
@@ -192,6 +195,34 @@
       return !!ev.altKey && !ev.metaKey;
     },
 
+    isPanWheel: function (ev) {
+      return !!(ev && !ev.altKey && !ev.metaKey && !ev.ctrlKey);
+    },
+
+    wheelPanDelta: function (ev, vw, vh) {
+      var dx = Number(ev && ev.deltaX) || 0;
+      var dy = Number(ev && ev.deltaY) || 0;
+      if (ev && ev.deltaMode === 1) {
+        dx *= 16;
+        dy *= 16;
+      } else if (ev && ev.deltaMode === 2) {
+        dx *= Number(vw) || 800;
+        dy *= Number(vh) || 600;
+      }
+      return {
+        dx: math.clamp(-dx, -math.WHEEL_CLAMP, math.WHEEL_CLAMP),
+        dy: math.clamp(-dy, -math.WHEEL_CLAMP, math.WHEEL_CLAMP),
+      };
+    },
+
+    wheelAxisDir: function (dx, dy) {
+      var ax = Math.abs(dx || 0);
+      var ay = Math.abs(dy || 0);
+      if (!ax && !ay) return '';
+      if (ax > ay) return dx > 0 ? '+x' : '-x';
+      return dy > 0 ? '+y' : '-y';
+    },
+
     isResetKey: function (ev, isMac) {
       if (!ev || ev.isComposing || ev.ctrlKey || ev.shiftKey) return false;
       var isZero = ev.key === '0' || ev.code === 'Digit0' || ev.code === 'Numpad0';
@@ -240,7 +271,7 @@
       if (!hintEl) {
         hintEl = doc.createElement('span');
         hintEl.className = 'zoom-hud-hint';
-        hintEl.textContent = 'Hold Space + drag to pan';
+        hintEl.textContent = isMac ? 'Hold Space and drag or swipe to pan' : 'Hold Space and drag or scroll to pan';
         hintEl.hidden = true;
         hud.insertBefore(hintEl, resetBtn || null);
       }
@@ -250,8 +281,8 @@
     }
     if (resetBtn) {
       resetBtn.setAttribute('data-tip', isMac
-        ? 'Space + drag or middle-drag to pan \u00b7 \u23250 / \u23180 resets'
-        : 'Space + drag or middle-drag to pan \u00b7 Alt+0 resets');
+        ? 'Pan: Space + drag or swipe, or middle-drag \u00b7 \u23250 / \u23180 resets'
+        : 'Pan: Space + drag or wheel, or middle-drag \u00b7 Alt+0 resets');
     }
 
     var st = math.initial();
@@ -259,6 +290,15 @@
     var rafId = 0;
     var pan = null;
     var spaceArmed = false;
+    var wheelPanActive = false;
+    var wheelPanned = false;
+    var lastWheelPanAt = 0;
+    var lastWheelAxisDir = '';
+    var wheelPanTimer = 0;
+    var wheelInertiaStart = 0;
+    var wheelInertiaUntil = 0;
+    var wheelInertiaLastAt = 0;
+    var wheelInertiaDir = '';
     var pendingClickAfterPan = false;
     var deferredClickBound = false;
     var suppressAuxUntil = 0;
@@ -448,13 +488,39 @@
       }
     }
 
+    function clearWheelInertia() {
+      wheelInertiaStart = 0;
+      wheelInertiaUntil = 0;
+      wheelInertiaLastAt = 0;
+      wheelInertiaDir = '';
+    }
+
+    function clearWheelPanTimer() {
+      if (wheelPanTimer) {
+        clearTimeout(wheelPanTimer);
+        wheelPanTimer = 0;
+      }
+    }
+
+    function endWheelPan(clearAll) {
+      clearWheelPanTimer();
+      wheelPanActive = false;
+      if (doc && doc.body) doc.body.classList.remove('is-viewport-wheel-panning');
+      if (clearAll) {
+        wheelPanned = false;
+        lastWheelPanAt = 0;
+        lastWheelAxisDir = '';
+        clearWheelInertia();
+      }
+    }
+
     function scheduleSettle() {
       clearSettle();
-      if (!(st.scale > 1) || pan) return;
+      if (!(st.scale > 1) || pan || wheelPanActive) return;
       // Settle onto a 2D translate() matrix after motion stops so Retina/HiDPI re-rasterizes crisp vectors.
       settleTimer = setTimeout(function () {
         settleTimer = 0;
-        if (!destroyed && !pan && st.scale > 1) applyTransform(false);
+        if (!destroyed && !pan && !wheelPanActive && st.scale > 1) applyTransform(false);
       }, 120);
     }
 
@@ -482,6 +548,7 @@
         if (target.style.transformOrigin) target.style.transformOrigin = '';
         clearAllTopLayerTransforms();
         disarmSpace();
+        endWheelPan(true);
         hideHint();
         if (doc && doc.documentElement) doc.documentElement.classList.remove('is-viewport-zoomed');
         if (doc && doc.body) doc.body.classList.remove('is-viewport-panning');
@@ -577,6 +644,7 @@
 
     function reset(rOpts) {
       endPan('cancel');
+      endWheelPan(true);
       clearDeferredClick();
       disarmSpace();
       pendingClickAfterPan = false;
@@ -609,12 +677,80 @@
     }
 
     function onWheel(ev) {
-      if (destroyed || !isEnabled() || isBlocked() || isExcludedModalOpen()) return;
-      if (!math.isZoomWheel(ev, isMac)) return;
-      if (isExcludedTarget(ev.target)) return;
-      if (!Number(ev.deltaY)) return;
-      ev.preventDefault();
-      applyWheelEvent(ev);
+      if (destroyed || !isEnabled()) return;
+      if (isBlocked() || isExcludedModalOpen() || isExcludedTarget(ev.target)) {
+        endWheelPan(true);
+        return;
+      }
+      if (math.isZoomWheel(ev, isMac)) {
+        if (!Number(ev.deltaY)) return;
+        endWheelPan(true);
+        ev.preventDefault();
+        ev.stopPropagation();
+        applyWheelEvent(ev);
+        return;
+      }
+      if (!(st.scale > 1) || !math.isPanWheel(ev)) return;
+      if (pan) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        return;
+      }
+      if (math.isSpacePanGuarded(doc && doc.activeElement)) {
+        disarmSpace();
+        endWheelPan(true);
+        return;
+      }
+      var now = Date.now();
+      if (spaceArmed && !isOtherDragActive()) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        var d = math.wheelPanDelta(ev, root.innerWidth, root.innerHeight);
+        if (d.dx || d.dy) {
+          var firstMove = !wheelPanned;
+          wheelPanned = true;
+          wheelPanActive = true;
+          lastWheelPanAt = now;
+          lastWheelAxisDir = math.wheelAxisDir(d.dx, d.dy);
+          clearWheelInertia();
+          hideHint();
+          if (doc && doc.body) doc.body.classList.add('is-viewport-wheel-panning');
+          if (firstMove) {
+            if (typeof o.onInteractionStart === 'function') o.onInteractionStart();
+            notifyChange();
+          }
+          var next = math.panBy(st, d.dx, d.dy, root.innerWidth, root.innerHeight);
+          if (next.tx !== st.tx || next.ty !== st.ty) {
+            st = next;
+            applyTransform(true);
+          }
+          clearWheelPanTimer();
+          wheelPanTimer = setTimeout(function () {
+            wheelPanTimer = 0;
+            wheelPanActive = false;
+            if (doc && doc.body) doc.body.classList.remove('is-viewport-wheel-panning');
+            if (!destroyed && !pan && st.scale > 1) applyTransform(false);
+          }, 120);
+        }
+        return;
+      }
+      if (wheelInertiaUntil) {
+        if (now >= wheelInertiaUntil || now >= wheelInertiaStart + math.WHEEL_INERTIA_MAX_MS ||
+            (now - wheelInertiaLastAt) > math.WHEEL_INERTIA_EXTEND_GAP_MS) {
+          clearWheelInertia();
+          return;
+        }
+        var id = math.wheelPanDelta(ev, root.innerWidth, root.innerHeight);
+        var dir = math.wheelAxisDir(id.dx, id.dy);
+        if (dir && wheelInertiaDir && dir !== wheelInertiaDir) {
+          clearWheelInertia();
+          return;
+        }
+        ev.preventDefault();
+        ev.stopPropagation();
+        wheelInertiaLastAt = now;
+        wheelInertiaUntil = Math.min(wheelInertiaStart + math.WHEEL_INERTIA_MAX_MS, now + math.WHEEL_INERTIA_MS);
+      }
     }
 
     function onMouseDown(ev) {
@@ -704,7 +840,9 @@
     }
 
     function onPointerDown(ev) {
-      if (destroyed || !(st.scale > 1)) return;
+      if (destroyed) return;
+      clearWheelInertia();
+      if (!(st.scale > 1)) return;
       if (ev.pointerType && ev.pointerType !== 'mouse' && ev.pointerType !== 'pen') return;
       if (!spaceArmed && ev.button === 0) {
         pendingClickAfterPan = false;
@@ -734,6 +872,7 @@
       }
 
       endPan('cancel');
+      endWheelPan(true);
       hideHint();
       pan = {
         kind: kind,
@@ -814,7 +953,9 @@
     }
 
     function onKeyDown(ev) {
-      if (destroyed || !(st.scale > 1)) return;
+      if (destroyed) return;
+      if (ev.code !== 'Space' && ev.key !== ' ') clearWheelInertia();
+      if (!(st.scale > 1)) return;
       if (!isEnabled() || isBlocked() || isExcludedModalOpen()) return;
       if (math.isResetKey(ev, isMac)) {
         ev.preventDefault();
@@ -843,20 +984,40 @@
         ev.preventDefault();
       }
       if (ev.code === 'Space' || ev.key === ' ') {
+        var now = Date.now();
+        var shouldGuard = !!(wheelPanned && (now - lastWheelPanAt) <= math.WHEEL_INERTIA_MS);
+        var prevLast = lastWheelPanAt;
+        var prevDir = lastWheelAxisDir;
         if (spaceArmed || (pan && pan.kind === 'space')) {
           ev.preventDefault();
           ev.stopPropagation();
         }
         disarmSpace();
+        endWheelPan(true);
+        if (shouldGuard) {
+          wheelInertiaStart = now;
+          wheelInertiaUntil = now + math.WHEEL_INERTIA_MS;
+          wheelInertiaLastAt = prevLast;
+          wheelInertiaDir = prevDir;
+        }
         if (pan && pan.kind === 'space') {
           endPan('spaceup');
+        } else if (shouldGuard && st.scale > 1) {
+          scheduleSettle();
         }
       }
     }
 
     function onFocusIn(ev) {
-      if (destroyed || !(st.scale > 1) || !isEnabled() || isBlocked() || isExcludedModalOpen() || pan || spaceArmed) return;
+      if (destroyed) return;
       var el = ev.target;
+      if (math.isSpacePanGuarded(el) || isExcludedTarget(el)) {
+        var wasArmed = spaceArmed || wheelPanActive || !!wheelInertiaUntil;
+        disarmSpace();
+        endWheelPan(true);
+        if (wasArmed || isExcludedTarget(el)) return;
+      }
+      if (!(st.scale > 1) || !isEnabled() || isBlocked() || isExcludedModalOpen() || pan || spaceArmed) return;
       if (!el || !doc || el === doc.body || el === doc.documentElement || el.tagName === 'DIALOG') return;
       if (hud && hud.contains && hud.contains(el)) return;
       if (el.closest && el.closest('.select-menu')) return;
@@ -884,6 +1045,7 @@
       var idx = openDialogStack.indexOf(dlg);
       if (idx !== -1) openDialogStack.splice(idx, 1);
       disarmSpace();
+      endWheelPan(true);
       if (pan && pan.kind === 'space') endPan('cancel');
       syncTopLayer(false);
     }
@@ -913,7 +1075,12 @@
       suppressClickUntil = 0;
       clearDeferredClick();
       disarmSpace();
+      endWheelPan(true);
       endPan('cancel');
+    }
+
+    function onWindowLeave(ev) {
+      if (!ev || ev.relatedTarget == null) clearWheelInertia();
     }
 
     function onVisibilityChange() {
@@ -923,6 +1090,7 @@
         suppressClickUntil = 0;
         clearDeferredClick();
         disarmSpace();
+        endWheelPan(true);
         endPan('cancel');
       }
     }
@@ -1016,10 +1184,12 @@
     root.addEventListener('lyra:top-layer-sync', onTopLayerSync);
     root.addEventListener('resize', onResize);
     root.addEventListener('blur', onBlur);
+    root.addEventListener('mouseout', onWindowLeave);
     if (doc) {
       doc.addEventListener('focusin', onFocusIn, true);
       doc.addEventListener('close', onDialogCloseCapture, true);
       doc.addEventListener('visibilitychange', onVisibilityChange);
+      if (doc.documentElement) doc.documentElement.addEventListener('pointerleave', onWindowLeave);
     }
     if (resetBtn) resetBtn.addEventListener('click', onResetClick);
 
@@ -1029,7 +1199,7 @@
       syncTopLayer: syncTopLayer,
       getState: function () { return { scale: st.scale, tx: st.tx, ty: st.ty }; },
       isZoomed: function () { return st.scale > 1; },
-      isPanning: function () { return !!(pan && pan.moved); },
+      isPanning: function () { return !!((pan && pan.moved) || wheelPanActive); },
       isSpaceArmed: function () { return spaceArmed; },
       destroy: function () {
         if (destroyed) return;
@@ -1037,6 +1207,7 @@
         clearSettle();
         hideHint();
         endPan('cancel');
+        endWheelPan(true);
         clearDeferredClick();
         disarmSpace();
         if (topObserver) {
@@ -1053,10 +1224,12 @@
         root.removeEventListener('lyra:top-layer-sync', onTopLayerSync);
         root.removeEventListener('resize', onResize);
         root.removeEventListener('blur', onBlur);
+        root.removeEventListener('mouseout', onWindowLeave);
         if (doc) {
           doc.removeEventListener('focusin', onFocusIn, true);
           doc.removeEventListener('close', onDialogCloseCapture, true);
           doc.removeEventListener('visibilitychange', onVisibilityChange);
+          if (doc.documentElement) doc.documentElement.removeEventListener('pointerleave', onWindowLeave);
         }
         if (resetBtn) resetBtn.removeEventListener('click', onResetClick);
         st = math.initial();

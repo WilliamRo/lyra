@@ -4,6 +4,7 @@
 
   var DOC_POPS = typeof WeakMap === 'function' ? new WeakMap() : null;
   var POP_DIALOGS = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var PLACEHOLDER_RE = /^(?:file|read|image|view|edit|write|tool)(?:\s*(?:\.{3}|\u2026|<outside workspace>))?$/i;
 
   function node(doc, tag, cls, text, attrs) {
     var n = doc.createElement(tag);
@@ -96,6 +97,12 @@
     return e ? { ft: e.ft || e.txt || '', tag: e.tag || '', plain: !e.ft } : { ft: m.ft, tag: m.tag, plain: false };
   }
 
+  function hhmm() {
+    var dt = new Date();
+    var h = dt.getHours(), m = dt.getMinutes();
+    return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m;
+  }
+
   function renderBar(s) {
     var steps = s.steps;
     s.bar.hidden = !steps;
@@ -104,7 +111,10 @@
     steps.forEach(function (x) { runs += x.n || 1; });
     s.count.textContent = (s.k + 1) + ' / ' + steps.length + (runs !== steps.length ? ' \u00b7 ' + runs + ' runs' : '');
     s.stag.textContent = (e.tag || '') + (e.n > 1 ? ' \u00d7' + e.n : '');
-    s.sst.textContent = e.failed ? 'failed' : e.st === 'active' ? 'running' : e.st === 'pending' ? 'pending' : 'done';
+    s.sst.textContent = e.failed ? 'failed'
+      : e.st === 'active' ? (s.frozen ? 'ended' : 'running')
+      : e.st === 'pending' ? 'pending'
+      : 'done';
     s.sst.classList.toggle('is-bad', !!e.failed);
     s.prev.setAttribute('aria-disabled', s.k <= 0 ? 'true' : 'false');
     s.next.setAttribute('aria-disabled', s.k >= steps.length - 1 ? 'true' : 'false');
@@ -145,8 +155,8 @@
     return typeof m.sel === 'number' ? m.sel : steps.length - 1;
   }
 
-  function refOf(s, scopeEl, row, m) {
-    var r = snapOf(scopeEl, row, m);
+  function refOf(s, scopeEl, row, m, rowsData) {
+    var r = snapOf(scopeEl, row, m, rowsData, s.steps && !s.plain ? s.ft : '');
     r.grp = !!s.steps;
     r.k = s.k;
     r.kft = s.steps ? s.ft : '';
@@ -160,8 +170,8 @@
     var k = Math.max(0, Math.min(s.steps.length - 1, s.k + dir));
     if (k === s.k) return;
     if (show(s, s.m, s.steps, k, false)) s.pre.scrollTop = 0;
-    s.ref = refOf(s, s.scope, s.a, s.m);
-    placePop(s);
+    if (!s.frozen) s.ref = refOf(s, s.scope, s.a, s.m);
+    placePop(s, false);
   }
 
   function setExp(el, v) {
@@ -170,11 +180,13 @@
     if (el.classList) el.classList.toggle('is-pop-open', !!v);
   }
 
-  function placePop(s) {
+  function placePop(s, reanchor) {
     var a = s.a;
     var p = s.p;
     var d = s.doc;
-    if (!a || !a.isConnected || !p || p.hidden) return;
+    if (!p || p.hidden || (reanchor ? (!a || !a.isConnected) : !s.lock)) return;
+    if (!reanchor && d.body && d.body.classList &&
+        (d.body.classList.contains('is-viewport-panning') || d.body.classList.contains('is-viewport-wheel-panning'))) return;
     var w = d.defaultView || root;
     var de = d.documentElement;
     var vw = w.innerWidth || (de && de.clientWidth) || 800;
@@ -183,8 +195,8 @@
     var sc = z && z.scale > 1 ? z.scale : 1;
     var tx = sc > 1 ? z.tx : 0;
     var ty = sc > 1 ? z.ty : 0;
-    var rawR = a.getBoundingClientRect();
-    var r = sc > 1
+    var rawR = reanchor ? a.getBoundingClientRect() : null;
+    var r = !rawR ? null : sc > 1
       ? { left: (rawR.left - tx) / sc, top: (rawR.top - ty) / sc, right: (rawR.right - tx) / sc, bottom: (rawR.bottom - ty) / sc }
       : rawR;
     var minX = sc > 1 ? Math.max(0, Math.ceil((-tx + 8) / sc)) : 8;
@@ -228,9 +240,13 @@
     p.style.top = Math.round(minY) + 'px';
     var pw = p.offsetWidth || 320;
     var ph = p.offsetHeight || 160;
-    var top = (maxY - r.bottom - 6 >= ph || maxY - r.bottom >= r.top - minY) ? r.bottom + 6 : r.top - ph - 6;
-    var rawLeft = Math.max(minX, Math.min(r.left, Math.max(minX, maxX - pw)));
-    var rawTop = Math.max(minY, Math.min(top, Math.max(minY, maxY - ph)));
+    function computePos() {
+      var below = reanchor ? (maxY - r.bottom - 6 >= ph || maxY - r.bottom >= r.top - minY) : (s.lock.placement !== 'above');
+      var t = reanchor ? (below ? r.bottom + 6 : r.top - ph - 6) : (below ? s.lock.edge : (s.lock.edge - ph));
+      return { below: below, left: Math.max(minX, Math.min(reanchor ? r.left : s.lock.left, Math.max(minX, maxX - pw))),
+               top: Math.max(minY, Math.min(t, Math.max(minY, maxY - ph))) };
+    }
+    var pos = computePos();
     if (sc > 1) {
       var hud = d.getElementById && d.getElementById('zoom-hud');
       if (hud && !hud.hidden && typeof hud.getBoundingClientRect === 'function') {
@@ -239,23 +255,55 @@
           var hudLeft = (hudR.left - tx) / sc;
           var hudTop = (hudR.top - 8 - ty) / sc;
           var hudBottom = Math.ceil((hudR.bottom + 8 - ty) / sc);
-          if (rawLeft + pw > hudLeft && rawTop < hudBottom && rawTop + ph > hudTop && maxY - hudBottom >= 100) {
+          if (pos.left + pw > hudLeft && pos.top < hudBottom && pos.top + ph > hudTop && maxY - hudBottom >= 100) {
             minY = Math.max(minY, hudBottom);
             var hudAvailH = Math.max(80, Math.floor(maxY - minY));
             p.style.maxHeight = hudAvailH + 'px';
             fitTight(hudAvailH);
             pw = p.offsetWidth || pw;
             ph = p.offsetHeight || ph;
-            top = (maxY - r.bottom - 6 >= ph || maxY - r.bottom >= r.top - minY) ? r.bottom + 6 : r.top - ph - 6;
-            rawLeft = Math.max(minX, Math.min(r.left, Math.max(minX, maxX - pw)));
-            rawTop = Math.max(minY, Math.min(top, Math.max(minY, maxY - ph)));
+            pos = computePos();
           }
         }
       }
     }
-    p.style.left = (sc > 1 ? Math.max(minX, Math.floor(rawLeft)) : Math.round(rawLeft)) + 'px';
-    p.style.top = (sc > 1 ? Math.max(minY, Math.floor(rawTop)) : Math.round(rawTop)) + 'px';
+    var finalLeft = sc > 1 ? Math.max(minX, Math.floor(pos.left)) : Math.round(pos.left);
+    var finalTop = sc > 1 ? Math.max(minY, Math.floor(pos.top)) : Math.round(pos.top);
+    p.style.left = finalLeft + 'px';
+    p.style.top = finalTop + 'px';
+    if (reanchor) s.lock = { left: finalLeft, edge: pos.below ? finalTop : (finalTop + ph), placement: pos.below ? 'below' : 'above' };
     if (sc > 1) notifyTopLayer(d);
+  }
+
+  function resetFrozen(s) {
+    s.frozen = false;
+    s.p.classList.remove('is-finished');
+    s.fin.hidden = true;
+    s.fin.removeAttribute('title');
+    s.fin.removeAttribute('data-tip');
+    s.p.setAttribute('aria-label', 'Full command');
+    if (s.live) s.live.textContent = '';
+  }
+
+  function freezePop(s) {
+    if (!s || !s.open || s.frozen) return;
+    var hadFocus = !!(s.doc && s.doc.activeElement && s.p.contains(s.doc.activeElement));
+    setExp(s.a, false);
+    s.a = null;
+    s.frozen = true;
+    s.p.classList.add('is-finished');
+    var tip = 'Turn ended at ' + hhmm();
+    s.fin.textContent = 'Turn ended';
+    s.fin.title = tip;
+    s.fin.setAttribute('data-tip', tip);
+    s.fin.hidden = false;
+    s.p.setAttribute('aria-label', ((s.m && s.m.title) || 'Full command') + ', turn ended');
+    renderBar(s);
+    if (s.live) {
+      s.live.textContent = '';
+      if (hadFocus) s.live.textContent = 'Turn ended. Details kept open.';
+    }
+    placePop(s, false);
   }
 
   function closePop(s, refocus) {
@@ -263,11 +311,16 @@
     clearTimeout(s.ct);
     s.ct = null;
     var prev = s.a;
+    var wasFrozen = !!s.frozen;
+    var prevHost = s.host;
+    if (s.hmo) { s.hmo.disconnect(); s.hmo = null; }
+    var hadFocus = !!(s.doc && s.doc.activeElement && s.p.contains(s.doc.activeElement));
     var foc = !!(refocus && prev && prev.isConnected && typeof prev.focus === 'function');
     setExp(prev, false);
     natPop(s.p, false);
     s.p.hidden = true;
     s.p.classList.remove('is-tight');
+    resetFrozen(s);
     s.p.style.removeProperty('max-width');
     s.p.style.removeProperty('min-width');
     s.p.style.removeProperty('max-height');
@@ -277,7 +330,7 @@
     }
     s.open = false;
     s.gen += 1;
-    s.a = s.scope = s.ref = s.m = s.steps = null;
+    s.a = s.scope = s.ref = s.m = s.steps = s.lock = null;
     s.k = -1;
     s.plain = false;
     s.ft = s.tag = s.pre.textContent = '';
@@ -286,26 +339,74 @@
     s.title.classList.remove('is-intent');
     setCopied(s, false);
     notifyTopLayer(s.doc);
-    if (foc) prev.focus({ preventScroll: true });
+    if (foc) {
+      prev.focus({ preventScroll: true });
+    } else if (refocus && wasFrozen && hadFocus) {
+      var fb = null;
+      if (prevHost && prevHost.tagName === 'DIALOG' && prevHost.open) {
+        fb = prevHost.querySelector('.sheet-close, button[data-close], button:not([hidden]):not([disabled])') || prevHost;
+      } else if (s.doc && s.doc.getElementById) {
+        var msgs = s.doc.getElementById('messages');
+        if (msgs) {
+          if (!msgs.hasAttribute('tabindex') && msgs.tabIndex < 0) msgs.setAttribute('tabindex', '-1');
+          fb = msgs;
+        }
+      }
+      if (fb && typeof fb.focus === 'function') fb.focus({ preventScroll: true });
+    }
   }
 
-  function captureTarget(scopeEl, row) {
-    var m = metaOf(row);
-    if (!m) return null;
-    var other = [];
-    if (scopeEl && typeof scopeEl.querySelectorAll === 'function') {
-      var rows = scopeEl.querySelectorAll('.has-full');
-      for (var i = 0; i < rows.length; i++) {
-        if (rows[i] === row) continue;
-        var om = metaOf(rows[i]);
-        if (om && om.ft && om.ft !== m.ft && other.indexOf(om.ft) === -1) other.push(om.ft);
+  function scopeRows(scopeEl, opts) {
+    if (opts && Array.isArray(opts.shown)) return opts;
+    var lc = root.LyraLifecycle;
+    return lc && typeof lc.getScopeRows === 'function' ? lc.getScopeRows(scopeEl) : null;
+  }
+
+  function virtualMeta(scopeEl, item, idx, summary) {
+    if (!item) return null;
+    if (!summary) {
+      if (!item.full_text) return null;
+      var sm = item.summary || '';
+      return { ft: item.full_text, scope: scopeEl, key: item.full_text, idx: idx, tag: item.tag || '',
+               txt: item.text || '', sm: sm, mode: 'd', title: sm && !PLACEHOLDER_RE.test(sm) ? sm : '', steps: null, sel: null };
+    }
+    var steps = Array.isArray(item.steps) ? item.steps : null;
+    var sel = steps && typeof item.sel === 'number' ? item.sel : (steps ? steps.length - 1 : -1);
+    var pick = steps && steps[sel] && steps[sel].ft ? sel : -1;
+    if (steps) for (var k = steps.length - 1; pick < 0 && k >= 0; k--) if (steps[k].ft) pick = k;
+    if (pick < 0) return null;
+    return { ft: steps[pick].ft, scope: scopeEl, key: steps[pick].ft, idx: idx, tag: steps[pick].tag || '',
+             txt: item.text || '', sm: item.key || '', mode: 's', title: item.text || '',
+             steps: steps.length > 1 ? steps : null, sel: steps.length > 1 ? item.sel : null };
+  }
+
+  function siblingInfo(scopeEl, row, m, rowsData, selfFt) {
+    var other = [], ownFt = selfFt || m.ft, dup = false;
+    var check = function (ft, txt, sm, mode) {
+      if (!ft) return;
+      if (ft === ownFt || ft === m.ft) {
+        if ((!m.mode || !mode || m.mode === mode) && (!m.sm || !sm || m.sm === sm) && samePreview(m.txt, txt)) dup = true;
+      } else if (other.indexOf(ft) === -1) other.push(ft);
+    };
+    if (rowsData && Array.isArray(rowsData.shown)) {
+      rowsData.shown.forEach(function (it, i) {
+        if (!it || i === m.idx) return;
+        if (rowsData.summary && Array.isArray(it.steps)) {
+          if (it.key && m.sm && it.key === m.sm) dup = true;
+          it.steps.forEach(function (st) { if (st) check(st.ft, it.text, it.key, 's'); });
+        } else check(it.full_text, it.text, it.summary, 'd');
+      });
+    } else {
+      var rows = scopeEl && scopeEl.querySelectorAll ? scopeEl.querySelectorAll('.has-full') : [];
+      for (var j = 0; j < rows.length; j++) if (rows[j] !== row) {
+        var om = metaOf(rows[j]);
+        if (om) { if (om.mode === 's' && om.sm && m.sm && om.sm === m.sm) dup = true; check(om.ft, om.txt, om.sm, om.mode); }
       }
     }
-    return {
-      ft: m.ft, idx: m.idx, tag: m.tag, txt: m.txt,
-      sm: m.sm || '', mode: m.mode || '', key: m.key, otherFts: other,
-    };
+    return { other: other, dup: dup };
   }
+
+  function captureTarget(scopeEl, row, rowsData) { return snapOf(scopeEl, row, metaOf(row), rowsData); }
 
   var REDACT_RE = /\[redacted\]|<redacted>/i;
   var REDACT_ALL_RE = /\[redacted\]|<redacted>/gi;
@@ -389,59 +490,62 @@
     return (ta || tb) && ba.length >= 16 && bb.length >= 16 && (ba.indexOf(bb) === 0 || bb.indexOf(ba) === 0);
   }
 
-  function matchRow(scopeEl, target) {
-    if (!scopeEl || !target || typeof scopeEl.querySelectorAll !== 'function') return null;
-    var rows = scopeEl.querySelectorAll('.has-full');
-    // A grouped Summary row keeps its popover while steps join it, finish or fail (Task #257).
-    if (target.sm && target.mode === 's') {
-      var grp = null;
-      for (var g = 0; g < rows.length; g++) {
-        var gm = metaOf(rows[g]);
-        if (!gm || gm.mode !== 's' || gm.sm !== target.sm || !(target.grp || gm.steps)) continue;
-        if (gm.idx === target.idx) return rows[g];
-        grp = grp || rows[g];
-      }
-      if (grp) return grp;
-    }
-    var exact = null, shifted = null, inPlace = null, modeToggle = null;
-    var other = Array.isArray(target.otherFts) ? target.otherFts : [];
-    for (var i = 0; i < rows.length; i++) {
-      var m = metaOf(rows[i]);
-      if (!m) continue;
-      if (target.sm && m.sm && target.sm !== m.sm) continue;
-      if (m.ft === target.ft) {
-        var okPreview = samePreview(target.txt, m.txt) ||
-          (target.mode === 's' && m.mode === 's' && target.sm && m.sm === target.sm);
-        if ((target.idx == null || m.idx === target.idx) && okPreview) { exact = rows[i]; break; }
-        if (!shifted && okPreview) shifted = rows[i];
-        if (!modeToggle && target.mode && m.mode && target.mode !== m.mode) modeToggle = rows[i];
-      } else if (!inPlace && target.idx != null && m.idx === target.idx && (m.tag || '') === (target.tag || '') &&
-          other.indexOf(m.ft) === -1 && isRedactedUpdate(target.ft, m.ft)) {
-        var ambig = false;
-        for (var j = 0; j < other.length; j++) {
-          if (isRedactedUpdate(other[j], m.ft)) { ambig = true; break; }
-        }
-        if (!ambig) inPlace = rows[i];
-      }
-    }
-    var hit = exact || shifted || inPlace || modeToggle;
-    if (hit || !target.ft || target.mode !== 'd') return hit;
-    // From Detail into Summary: the grouped row of the same intent that now holds the same command.
-    var want = String(target.sm || '').replace(/\s+/g, ' ').trim();
-    for (var h = 0; h < rows.length; h++) {
-      var hm = metaOf(rows[h]);
-      if (hm && hm.steps && (!want || want === hm.sm) && hm.steps.some(function (st) { return st.ft === target.ft; })) return rows[h];
-    }
-    return null;
+  function domEntries(scopeEl) {
+    var out = [], rows = scopeEl && scopeEl.querySelectorAll ? scopeEl.querySelectorAll('.has-full') : [];
+    for (var i = 0; i < rows.length; i++) { var m = metaOf(rows[i]); if (m) out.push({ el: rows[i], m: m }); }
+    return out;
   }
 
-  function snapOf(scopeEl, row, m) {
-    var cap = captureTarget(scopeEl, row);
-    if (cap) return cap;
-    return {
-      ft: m.ft, idx: typeof m.idx === 'number' ? m.idx : null, tag: m.tag || '',
-      txt: m.txt || '', sm: m.sm || '', mode: m.mode || '', key: m.key || m.ft, otherFts: [],
-    };
+  function matchCandidate(entries, target) {
+    if (!target || !entries || !entries.length) return null;
+    var record = function (slot, e) { if (!slot.hit || (e.el && !slot.hit.el)) slot.hit = e; slot.n += 1; };
+    // A grouped Summary row keeps its popover while steps join it, finish or fail (Task #257).
+    if (target.sm && target.mode === 's') {
+      var grp = { hit: null, n: 0 };
+      for (var g = 0; g < entries.length; g++) {
+        var gm = entries[g].m;
+        if (gm.mode !== 's' || gm.sm !== target.sm || !(target.grp || gm.steps)) continue;
+        if (gm.idx === target.idx) return entries[g];
+        record(grp, entries[g]);
+      }
+      if (grp.n) return !target.dup && grp.n === 1 ? grp.hit : null;
+    }
+    var exact = null, shifted = { hit: null, n: 0 }, inPlace = { hit: null, n: 0 }, modeToggle = null;
+    var other = Array.isArray(target.otherFts) ? target.otherFts : [];
+    for (var i = 0; i < entries.length; i++) {
+      var e = entries[i], m = e.m;
+      if (target.sm && m.sm && target.sm !== m.sm) continue;
+      if (m.ft === target.ft) {
+        var okPreview = samePreview(target.txt, m.txt) || (target.mode === 's' && m.mode === 's' && target.sm && m.sm === target.sm);
+        var sameMode = !target.mode || !m.mode || target.mode === m.mode;
+        if ((target.idx == null || m.idx === target.idx) && okPreview && sameMode) { exact = e; break; }
+        if (sameMode && okPreview) record(shifted, e);
+        if (target.mode && m.mode && target.mode !== m.mode && (!modeToggle || (e.el && !modeToggle.el))) modeToggle = e;
+      } else if (target.idx != null && m.idx === target.idx && (m.tag || '') === (target.tag || '') &&
+          other.indexOf(m.ft) === -1 && isRedactedUpdate(target.ft, m.ft)) {
+        if (!other.some(function (oFt) { return isRedactedUpdate(oFt, m.ft); })) record(inPlace, e);
+      }
+    }
+    var hit = exact || (inPlace.n === 1 ? inPlace.hit : null) || (!target.dup && shifted.n === 1 ? shifted.hit : null) || modeToggle;
+    if (hit || !target.ft || target.mode !== 'd') return hit;
+    // From Detail into Summary: the grouped row of the same intent that now holds the same command.
+    var want = String(target.sm || '').replace(/\s+/g, ' ').trim(), ds = { hit: null, n: 0 };
+    for (var h = 0; h < entries.length; h++) {
+      var hm = entries[h].m;
+      if (hm.steps && (!want || want === hm.sm) && hm.steps.some(function (st) { return st.ft === target.ft; })) record(ds, entries[h]);
+    }
+    return ds.n === 1 ? ds.hit : null;
+  }
+
+  function matchRow(scopeEl, target) { var hit = matchCandidate(domEntries(scopeEl), target); return hit ? hit.el : null; }
+
+  function snapOf(scopeEl, row, m, rowsData, selfFt) {
+    var mm = m || (row ? metaOf(row) : null);
+    if (!mm) return null;
+    var sib = siblingInfo(scopeEl, row, mm, rowsData || scopeRows(scopeEl), selfFt);
+    return { ft: mm.ft, idx: typeof mm.idx === 'number' ? mm.idx : null, tag: mm.tag || '',
+             txt: mm.txt || '', sm: mm.sm || '', mode: mm.mode || '', key: mm.key || mm.ft,
+             otherFts: sib.other, dup: sib.dup };
   }
 
   // PowerShell approved verbs, so a hyphenated word such as git-lfs stays out of PowerShell.
@@ -687,15 +791,18 @@
   }
 
   function openPop(s, row) {
+    if (!row || !row.isConnected) return;
     var m = metaOf(row);
     var d = s && s.doc;
-    if (!m || !d || !d.body) return;
+    if (!m || !m.ft || !d || !d.body) return;
     if (s.a && s.a !== row) setExp(s.a, false);
+    var wasFrozen = !!s.frozen;
+    resetFrozen(s);
     var dlg = row.closest ? row.closest('dialog[open]') : null;
     var host = dlg || d.body;
     if (dlg && POP_DIALOGS && !POP_DIALOGS.has(dlg)) {
       POP_DIALOGS.set(dlg, true);
-      on(dlg, 'close', function () { if (s.open && s.host === dlg) closePop(s, false); });
+      on(dlg, 'close', function () { if (s.open && s.host === dlg && !dlg.open) closePop(s, false); });
       on(dlg, 'cancel', function (ev) {
         if (s.open || Date.now() - s.esc < 120) {
           ev.preventDefault();
@@ -708,10 +815,18 @@
       host.appendChild(s.p);
     }
     s.host = host;
+    if (s.hmo) { s.hmo.disconnect(); s.hmo = null; }
+    var MO = (d.defaultView && d.defaultView.MutationObserver) || root.MutationObserver;
+    if (dlg && typeof MO === 'function') {
+      s.hmo = new MO(function () {
+        if (s.open && s.host === dlg && !dlg.open) closePop(s, false);
+      });
+      s.hmo.observe(dlg, { attributes: true, attributeFilter: ['open'] });
+    }
     var steps = m.steps && m.steps.length > 1 ? m.steps : null;
     var k = !steps ? -1 : s.open && s.a === row && s.steps ? Math.min(s.k, steps.length - 1) :
       (typeof m.sel === 'number' ? m.sel : steps.length - 1);
-    if (show(s, m, steps, k, !s.open)) s.pre.scrollTop = 0;
+    if (show(s, m, steps, k, !s.open || wasFrozen)) s.pre.scrollTop = 0;
     s.a = row;
     s.scope = m.scope;
     s.ref = refOf(s, m.scope, row, m);
@@ -719,7 +834,7 @@
     setExp(row, true);
     s.p.hidden = false;
     natPop(s.p, true);
-    placePop(s);
+    placePop(s, true);
   }
 
   function copyPop(s) {
@@ -779,7 +894,10 @@
     act.appendChild(cls);
     var head = node(d, 'div', 'work-pop-head');
     var title = node(d, 'span', 'work-pop-title', 'Full command');
+    var fin = node(d, 'span', 'work-pop-finished', 'Turn ended');
+    fin.hidden = true;
     head.appendChild(title);
+    head.appendChild(fin);
     head.appendChild(act);
     var bar = node(d, 'div', 'work-pop-steps');
     bar.hidden = true;
@@ -790,13 +908,15 @@
     var sst = node(d, 'span', 'work-pop-state');
     [prev, count, next, stag, sst].forEach(function (n) { bar.appendChild(n); });
     var pre = node(d, 'pre', 'work-pop-body');
+    var live = node(d, 'span', 'sr-only', '', { role: 'status', 'aria-live': 'polite' });
     p.appendChild(head);
     p.appendChild(bar);
     p.appendChild(pre);
+    p.appendChild(live);
     var s = {
-      doc: d, p: p, host: null, pre: pre, copy: copy, copyPath: copy.querySelector('path'),
-      title: title, bar: bar, prev: prev, next: next, count: count, stag: stag, sst: sst,
-      open: false, a: null, scope: null, ref: null, m: null, steps: null, k: -1,
+      doc: d, p: p, host: null, hmo: null, pre: pre, copy: copy, copyPath: copy.querySelector('path'),
+      title: title, fin: fin, live: live, bar: bar, prev: prev, next: next, count: count, stag: stag, sst: sst,
+      open: false, frozen: false, a: null, scope: null, ref: null, m: null, steps: null, lock: null, k: -1,
       ft: '', tag: '', plain: false, gen: 0, ct: null, esc: 0,
     };
     DOC_POPS.set(d, s);
@@ -847,15 +967,17 @@
       if (ev.button === 1) return;
       if (ev.target && ev.target.closest && ev.target.closest('#zoom-hud')) return;
       if (d.body && d.body.classList &&
-          (d.body.classList.contains('is-viewport-pan-ready') || d.body.classList.contains('is-viewport-panning'))) return;
+          (d.body.classList.contains('is-viewport-pan-ready') ||
+           d.body.classList.contains('is-viewport-panning') ||
+           d.body.classList.contains('is-viewport-wheel-panning'))) return;
       if (s.open && !p.contains(ev.target) && !fullHit(d, ev.target)) closePop(s, false);
     }, true);
-    on(d, 'scroll', function (ev) {
-      if (s.open && ev.target !== pre && !p.contains(ev.target)) placePop(s);
+    on(d, 'close', function (ev) {
+      if (s.open && s.host && ev.target === s.host && !s.host.open) closePop(s, false);
     }, true);
     if (d.defaultView && typeof d.defaultView.addEventListener === 'function') {
-      on(d.defaultView, 'resize', function () { if (s.open) placePop(s); });
-      on(d.defaultView, 'lyra:zoom-change', function () { if (s.open) placePop(s); });
+      on(d.defaultView, 'resize', function () { if (s.open) placePop(s, false); });
+      on(d.defaultView, 'lyra:zoom-change', function () { if (s.open) placePop(s, false); });
     }
     return s;
   }
@@ -872,23 +994,43 @@
     if (s.open || s.ft || s.pre.textContent) closePop(s, !!refocus);
   }
 
+  function matchesForceScope(s, scopeEl) {
+    if (!scopeEl) return false;
+    if (s.scope === scopeEl || s.host === scopeEl) return true;
+    if (typeof scopeEl.contains === 'function') {
+      if (s.host && scopeEl.contains(s.host)) return true;
+      if (s.scope && scopeEl.contains(s.scope)) return true;
+    }
+    return false;
+  }
+
   function sync(scopeEl, opts) {
     var s = scopeEl && scopeEl.ownerDocument && DOC_POPS ? DOC_POPS.get(scopeEl.ownerDocument) : null;
-    if (!s || !s.open || s.scope !== scopeEl) return;
+    if (!s || !s.open) return;
     var o = opts || {};
-    if (o.forceClose || o.hidden) return closePop(s, false);
-    var target = matchRow(scopeEl, s.ref);
-    if (target) {
-      var tm = metaOf(target);
-      if (s.a && s.a !== target) setExp(s.a, false);
-      s.a = target;
-      show(s, tm, tm.steps && tm.steps.length > 1 ? tm.steps : null, pickStep(tm, s.ref), false);
-      s.ref = refOf(s, scopeEl, target, tm);
-      setExp(target, true);
-      placePop(s);
-    } else {
-      closePop(s, false);
+    if (o.forceClose) {
+      if (matchesForceScope(s, scopeEl)) closePop(s, false);
+      return;
     }
+    if (s.frozen || s.scope !== scopeEl) return;
+    if (o.hidden) return freezePop(s);
+    var entries = domEntries(scopeEl), rowsData = scopeRows(scopeEl, o), shown = rowsData && rowsData.shown;
+    if (Array.isArray(shown)) {
+      var start = rowsData.win ? rowsData.win.start : 0, end = rowsData.win ? rowsData.win.end : shown.length;
+      for (var i = 0; i < shown.length; i++) if (i < start || i >= end) {
+        var fm = virtualMeta(scopeEl, shown[i], i, !!rowsData.summary);
+        if (fm) entries.push({ el: null, m: fm });
+      }
+    }
+    var hit = matchCandidate(entries, s.ref);
+    if (!hit) return closePop(s, false);
+    if (s.a && s.a !== hit.el) setExp(s.a, false);
+    s.a = hit.el || null;
+    var tm = hit.m;
+    show(s, tm, tm.steps && tm.steps.length > 1 ? tm.steps : null, pickStep(tm, s.ref), false);
+    s.ref = refOf(s, scopeEl, s.a, tm, rowsData);
+    if (s.a) setExp(s.a, true);
+    placePop(s, false);
   }
 
   function focusAnchor(row) {
@@ -901,6 +1043,11 @@
     return !!(s && s.open);
   }
 
+  function isFrozen(doc) {
+    var s = doc && DOC_POPS ? DOC_POPS.get(doc) : null;
+    return !!(s && s.open && s.frozen);
+  }
+
   root.LyraWorkPop = {
     ensure: ensure,
     paint: paint,
@@ -911,5 +1058,6 @@
     matchRow: matchRow,
     focusAnchor: focusAnchor,
     isOpen: isOpen,
+    isFrozen: isFrozen,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

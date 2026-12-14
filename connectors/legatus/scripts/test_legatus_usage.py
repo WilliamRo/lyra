@@ -592,14 +592,8 @@ def dsh_late_frames():
     return zstd_frame(events[:3]), zstd_frame(events[3:5]), zstd_frame(events[5:6]), tail
 
 
-class DshUsageTests(_IsolatedEnv, unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        super().setUp()
-        self.env = dict(os.environ, DSH_HOME=str(self.root))
-        self.meter = dsh_usage.DshUsage(AGY_ID, self.workspace, self.env, resumed=True)
-        self.path = self.meter.path
-        self.path.parent.mkdir(parents=True)
-        self.header = dict(type="session", version=4, id=AGY_ID, cwd=str(self.workspace), isSeeded=False)
+class DshFrames:
+    def use_dsh_frames(self):
         if not any(Path(p).is_file() for p in ("/usr/bin/zstd", "/opt/homebrew/bin/zstd", "/usr/local/bin/zstd")):
             # Platforms without a zstd executable still exercise the watermark and real ACP subprocess.
             def decode(stream):
@@ -626,6 +620,17 @@ class DshUsageTests(_IsolatedEnv, unittest.IsolatedAsyncioTestCase):
             patch = mock.patch.object(dsh_usage, "_decode", decode)
             patch.start()
             self.addCleanup(patch.stop)
+
+
+class DshUsageTests(DshFrames, _IsolatedEnv, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.env = dict(os.environ, DSH_HOME=str(self.root))
+        self.meter = dsh_usage.DshUsage(AGY_ID, self.workspace, self.env, resumed=True)
+        self.path = self.meter.path
+        self.path.parent.mkdir(parents=True)
+        self.header = dict(type="session", version=4, id=AGY_ID, cwd=str(self.workspace), isSeeded=False)
+        self.use_dsh_frames()
 
     def append(self, data):
         with self.path.open("ab") as out:
@@ -736,6 +741,7 @@ class DshUsageTests(_IsolatedEnv, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ad.session_id, AGY_ID)
         self.assertIn("session/resume", self.trace.read_text(encoding="utf-8"))
         self.assertFalse(ad.supports_billing)
+        self.assertTrue(ad.billing_pending)
         original = ad.connection.request
         async def dispatch(method, *args, **kw):
             if method == "session/prompt":
@@ -759,8 +765,31 @@ class DshUsageTests(_IsolatedEnv, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["rows"][0]["output_tokens"] for e in events if e["kind"] == "billing"], [2, 3419])
         await ad.prompt("occupancy only")
         self.assertFalse(ad.supports_billing)
+        self.assertFalse(ad.billing_pending)
         self.assertEqual([e["kind"] for e in events if e["kind"].startswith("billing")],
                          ["billing", "billing", "billing.missing"])
+        await ad.close()
+        await ad.open(self.definition["providers"]["agy"]["command"], log_path=self.root / "log", resume_id=AGY_ID)
+        self.assertFalse(ad.supports_billing)
+        self.assertFalse(ad.billing_pending)
+
+    async def test_interrupted_first_read_does_not_reopen_as_pending(self):
+        events = []
+        ad = acp.AcpSession(self.workspace, events.append, env=self.env)
+        self.addAsyncCleanup(ad.close)
+
+        async def dispatch():
+            return {"stopReason": "end_turn"}
+
+        await open_acp(ad, self.root, dispatch, name=dsh_usage.AGENT)
+        with mock.patch.object(ad._meter, "finish", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await ad.prompt("interrupted read")
+        self.assertIsNone(ad.connection)
+        await open_acp(ad, self.root, dispatch, name=dsh_usage.AGENT, resume=AGY_ID)
+        self.assertFalse(ad.billing_pending)
+        self.assertFalse(ad.supports_billing)
+        self.assertEqual([e["kind"] for e in events if e["kind"].startswith("billing")], ["billing.missing"])
 
     async def test_dsh_cancel_and_error_account_before_outcome(self):
         self.append(zstd_frame([self.header]))
@@ -787,6 +816,23 @@ class DshUsageTests(_IsolatedEnv, unittest.IsolatedAsyncioTestCase):
                 await ad.prompt("failure")
         self.assertEqual([e["kind"] for e in events if e["kind"] in ("billing", "turn.finished", "error")],
                          ["billing", "turn.finished", "billing", "error"])
+
+    def test_first_missing_baseline_then_no_call_then_measurement(self):
+        self.assertEqual(self.meter.state, "pending")
+        before = self.meter.start()  # Resumed session with no baseline.
+        self.append(zstd_frame([self.header] + dsh_turn()))
+        self.assertEqual(self.meter.finish(before), [])
+        self.assertEqual(self.meter.state, "failed")
+        before = self.meter.start()
+        self.append(zstd_frame(dsh_turn(2, 5, steps=0)))
+        self.assertEqual(self.meter.finish(before), [])
+        self.assertEqual(self.meter.state, "failed")
+        before = self.meter.start()
+        self.append(zstd_frame(dsh_turn(3, 7)))
+        self.assertEqual(len(self.meter.finish(before)), 1)
+        self.assertEqual(self.meter.state, "measured")
+        self.assertEqual(self.meter.finish(before), [])
+        self.assertTrue(self.meter.supported)
 
     def test_retry_stream_tail_resume_gap_and_duplicate_finish(self):
         self.assertIsNone(self.meter.start())
@@ -845,7 +891,7 @@ class DshUsageTests(_IsolatedEnv, unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(dsh_usage._turn(dsh_turn() + dsh_turn(2, 5), DSH_ROUTE))
 
 
-class SeatUsageTests(_IsolatedEnv, fixture.ServerCase):
+class SeatUsageTests(DshFrames, _IsolatedEnv, fixture.ServerCase):
     _seq = 0
 
     def setUp(self):
@@ -929,6 +975,96 @@ class SeatUsageTests(_IsolatedEnv, fixture.ServerCase):
                 self.close(w)
 
         with mock.patch.dict("os.environ", GEMINI_API_KEY="fixture-key"):
+            asyncio.run(run())
+
+    def test_deepseek_pending_loss_reconnect_and_recovery_on_owner_board(self):
+        self.use_dsh_frames()
+        self.definition["providers"]["agy"].update(lyra_provider="deepseek", api_key_env="TEST_POOL_KEY")
+        self.save_config()
+        owner = self.owner()
+
+        async def run():
+            w = self.session()
+            w.principal = w.client.me()["principal"]
+            ad = w.adapter
+            ad.env["DSH_HOME"] = str(self.root)
+            header = dict(type="session", version=4, id=AGY_ID, cwd=str(self.workspace), isSeeded=False)
+            turn = seq = 0
+
+            async def dispatch():
+                nonlocal turn, seq
+                turn += 1
+                records = dsh_turn(turn, seq, steps=0 if outcome == "empty" else 1)
+                seq += len(records)
+                path = ad._meter.path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                frame = zstd_frame(([header] if turn == 1 else []) + records)
+                with path.open("ab") as stream:
+                    stream.write(frame[:-3] if outcome == "torn" else frame)
+                return {"stopReason": "end_turn"}
+
+            def payload(flag, attached=True):
+                data = w.presence(attached, False)
+                flags = {k: v for k, v in data["capabilities"].items() if k in ("usage_pending", "usage_ledger")}
+                self.assertEqual(flags, {flag: True} if flag else {})
+                return data
+
+            async def check(flag, tokens, *, missing=False, attached=True):
+                await w.checkin(payload(flag, attached))
+                if w._usage_drain_task:
+                    await w._usage_drain_task
+                board = self.api(owner, "GET", "board")
+                spend = next(p["spend"] for p in board["pools"] if p["id"] == pid)
+                self.assertRegex(spend["text"], rf"\b{tokens} tok\b")
+                self.assertEqual(spend["warning"], "1 seat without telemetry" if missing else None)
+
+            try:
+                payload(None)
+                conn = await open_acp(ad, self.root, dispatch, name=dsh_usage.AGENT)
+                await w.checkin(payload("usage_pending"))  # Negotiate API pool membership.
+                await w.checkin(payload("usage_pending"))
+                pid = w.client.me()["principal"]["pool_id"]
+                self.assertIsNotNone(pid)
+                peer = self.agent(owner, self.h + "-peer", provider="deepseek", checkin=False)
+                key = pool.api_account_key(w.pool.secret, "deepseek", "fixture-309")
+                self.checkin(peer, provider="deepseek", billing_mode="api", capabilities={"usage_ledger": True},
+                             api_account={"provider": "deepseek", "key": key})
+                row = dict(ROW, turn_id="peer", line_no=0, model="deepseek-flash", finished_at=self.clock())
+                self.api(peer, "POST", "usage/turns", {"rows": [row]})
+                await check("usage_pending", 15)
+                await check(None, 15, missing=True, attached=False)
+                conn.closed = True
+                payload(None)  # A stale attached argument cannot revive a dead transport.
+                await ad.close()
+                await open_acp(ad, self.root, dispatch, name=dsh_usage.AGENT)
+                w._cli_turn_id = "fixture-309"
+                for outcome, flag, total, failures in (
+                    ("empty", "usage_pending", 15, 0),
+                    ("measured", "usage_ledger", 34, 0),
+                    ("empty", "usage_ledger", 34, 0),
+                    ("torn", None, 34, 1),
+                    ("empty", None, 34, 1),
+                    ("measured", "usage_ledger", 53, 1),
+                ):
+                    await ad.prompt(outcome)
+                    await check(flag, total, missing=flag is None)
+                    self.assertEqual(w.status["usage_missing"], failures)
+                    if outcome == "torn":
+                        await ad.close()
+                        await open_acp(ad, self.root, dispatch, name=dsh_usage.AGENT, resume=AGY_ID)
+                        await check(None, total, missing=True)
+                await ad.close()
+                payload(None)
+                await open_acp(ad, self.root, dispatch, name=dsh_usage.AGENT, resume=AGY_ID)
+                await check("usage_pending", 53)
+                billed = self.app.db.all("SELECT turn_id FROM usage_ledger WHERE principal_id=? ORDER BY id",
+                                         (w.principal["id"],))
+                self.assertEqual([r["turn_id"] for r in billed], ["fixture-309:1", "fixture-309:2"])
+            finally:
+                await ad.close()
+                self.close(w)
+
+        with mock.patch.dict(os.environ, TEST_POOL_KEY="fixture-309"):
             asyncio.run(run())
 
     def test_deepseek_api_pool_combines_two_adapters_without_merging_seats(self):
@@ -1049,6 +1185,7 @@ class SeatUsageTests(_IsolatedEnv, fixture.ServerCase):
                 w.principal = w.client.request("GET", "/api/v1/me")["principal"]
                 await open_acp(w.adapter, self.root, dispatch)
                 self.assertNotIn("usage_ledger", w.presence(True, False)["capabilities"])
+                self.assertNotIn("usage_pending", w.presence(True, False)["capabilities"])
                 w._cli_turn_id = "first"
                 await w.adapter.prompt("test")
                 self.assertTrue(w.presence(True, False)["capabilities"]["usage_ledger"])
@@ -1062,6 +1199,7 @@ class SeatUsageTests(_IsolatedEnv, fixture.ServerCase):
                 await w.adapter.close()
                 await open_acp(w.adapter, self.root, dispatch, name="occupancy-only")
                 self.assertNotIn("usage_ledger", w.presence(True, False)["capabilities"])
+                self.assertNotIn("usage_pending", w.presence(True, False)["capabilities"])
             finally:
                 await w.adapter.close()
                 self.close(w)

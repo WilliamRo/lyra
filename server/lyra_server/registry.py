@@ -384,9 +384,11 @@ MCP_SEAT_CAPABILITIES = {'images': True, 'files': True}   # Remote MCP seats can
 
 def clean_capabilities(caps):
   result = {key: isinstance(caps, dict) and caps.get(key) is True for key in ('images', 'files')}
-  for opt in ('compact', 'steer', 'hook_repair', 'system_sender', 'usage_ledger'):
+  for opt in ('compact', 'steer', 'hook_repair', 'system_sender', 'usage_ledger', 'usage_pending'):
     if isinstance(caps, dict) and caps.get(opt) is True:
       result[opt] = True
+  if isinstance(caps, dict) and type(caps.get('guest_turns')) is bool:
+    result['guest_turns'] = caps['guest_turns']
   return result
 
 
@@ -2414,6 +2416,7 @@ class RegistryMixin(CompactionMixin):
       active = self._active_progress_row(self.db.conn, pid)
       stale_waiting = self._has_stale_waiting(self.db.conn, pid, now)
     online, eff, eff_since = self._derive_presence(r, now, active, stale_waiting=stale_waiting)
+    stored_caps = loads(r['capabilities'], {}) or {}
     return {
       'online': online, 'effective_status': eff, 'effective_since': eff_since,
       'last_checkin_at': r['last_checkin_at'], 'last_activity_at': r['last_activity_at'], 'instance_id': r['instance_id'],
@@ -2422,8 +2425,9 @@ class RegistryMixin(CompactionMixin):
       'status': loads(r['status'], {}), 'host_metrics': loads(r['host_metrics'], {}),
       # A Remote MCP seat is never "online" (it only calls in), but what it can receive is fixed, so its stored
       # capabilities always apply (Task #253).
-      'capabilities': clean_capabilities(loads(r['capabilities']) if online or r['connector'] == 'mcp' else
-                                         {'compact': loads(r['capabilities'], {}).get('compact')}),
+      'capabilities': clean_capabilities(stored_caps if online or r['connector'] == 'mcp' else
+                                         {'compact': stored_caps.get('compact'),
+                                          'guest_turns': stored_caps.get('guest_turns')}),
       'consumer_active': self.is_consumer_active(pid, now),
       'last_claim_at': self._last_claim_ts(pid),
       'model_catalog': loads(r['model_catalog']),

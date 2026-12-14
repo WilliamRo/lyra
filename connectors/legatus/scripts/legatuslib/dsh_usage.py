@@ -168,9 +168,10 @@ def _turn(events, model):
 
 class DshUsage:
   """One single-use watermark per dispatch. Never read prior turns for a resumed session."""
-  def __init__(self, session_id, cwd, env, *, resumed):
-    self.supported = False
-    self.pending = None
+  def __init__(self, session_id, cwd, env, *, resumed, failed=False):
+    self.state = 'failed' if failed else 'pending'
+    self.last_missing = False
+    self._watermark = None
     self._last_dispatch = None
     self.path = None
     self.session_id = session_id
@@ -186,6 +187,10 @@ class DshUsage:
     except _ERRORS:
       pass
 
+  @property
+  def supported(self):
+    return self.state == 'measured'
+
   def _stat(self):
     if self.path is None or self.path.resolve() != self.path:
       raise ValueError('redirected session')
@@ -195,26 +200,27 @@ class DshUsage:
     return info.st_dev, info.st_ino, info.st_size
 
   def start(self):
-    self.pending = None
+    self._watermark = None
     try:
-      self.pending = self._stat()
+      snapshot = self._stat()
       # Two dispatches at the same byte cannot distinguish a wholly late
       # previous turn from a new one. Require a fresh boundary to re-arm.
-      if not self.pending[2] or self.pending == self._last_dispatch:
-        self.pending = None
+      if snapshot[2] and snapshot != self._last_dispatch:
+        self._watermark = snapshot
     except FileNotFoundError:
       if not self.resumed:
-        self.pending = (None, None, 0)
+        self._watermark = (None, None, 0)
     except _ERRORS:
       pass
-    if self.pending is None:
-      self.supported = False
-    return self.pending
+    self.last_missing = self._watermark is None
+    if self.last_missing:
+      self.state = 'failed'
+    return self._watermark
 
   def finish(self, before, model=None):
-    if before is None or before is not self.pending:
+    if before is None or before is not self._watermark:
       return []
-    self.pending = None
+    self._watermark = None
     self._last_dispatch = before
     self.resumed = True
     # The ACP reply can beat the writer's last append. Keep the dispatch
@@ -256,12 +262,13 @@ class DshUsage:
               or header.get('id') != self.session_id or header.get('cwd') != self.cwd or header.get('isSeeded')):
             break
         rows = _turn(events, model)
-        if rows == []:
-          return []  # A valid turn without attempts preserves previously measured support.
-        if rows:
-          self.supported = True
+        if rows is not None:
+          # A complete turn with no calls preserves even a previous failure.
+          if rows:
+            self.state = 'measured'
           return rows
       except (TypeError, AttributeError) + _ERRORS:
         continue
-    self.supported = False
+    self.state = 'failed'
+    self.last_missing = True
     return []

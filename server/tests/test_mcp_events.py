@@ -76,6 +76,7 @@ class McpEventsBase(unittest.TestCase):
   _login_owner = _tm.McpPhase1Tests._login_owner
   _dcr_to_token = _tm.McpPhase1Tests._dcr_to_token
   _rpc = _tm.McpPhase1Tests._rpc
+  _enroll_guest = _tm.McpPhase1Tests._enroll_guest
 
   def setUp(self):
     self.data_dir, self.settings, self.clock, self.app, self.base = self._boot()
@@ -1215,6 +1216,62 @@ class DeliveryTests(McpEventsBase):
     self.clock.advance(60)
     self.assertEqual(len(self.app.mcp_events_claim(4)), 1)                     # the lease lapsed: claimable again
 
+  def test_guest_mentions_skip_outbox_for_guest_turns_false_seats(self):
+    cat_tok, cat = self.second_seat()
+    st, _rh, proj_res = self._json_req(
+      self.base, 'POST', '/api/v1/projects',
+      {'name': 'Guest Mention Filtering', 'member_ids': [self.seat['id'], cat['id']]},
+      headers={'Origin': PUBLIC_URL}, jar=self.jar,
+    )
+    self.assertEqual(st, 200, proj_res)
+    proj = proj_res['project']
+    pcid = proj['conversation_id']
+    gjar, _gpid, _ghandle = self._enroll_guest(
+      self.base, self.jar, PUBLIC_URL, username='guest_ev', project_ids=[proj['id']], can_message_agents=True,
+    )
+    dot_sub = self.subscribe(name=MENTION, url='https://hooks.example.test/dot-mention', arguments={'conversation_id': pcid})['result']['id']
+    cat_sub = self.call('events/subscribe', self.sub_params(
+      name=MENTION, url='https://hooks.example.test/cat-mention', arguments={'conversation_id': pcid},
+    ), tok=cat_tok)['result']['id']
+
+    with self.app.db.tx() as c:
+      c.execute(
+        'UPDATE presence SET capabilities=? WHERE principal_id=?',
+        (json.dumps({'images': True, 'files': True, 'guest_turns': False}), self.seat['id']),
+      )
+
+    # Guest @dot @cat: dot skips outbox (guest_turns=False); legacy cat (omitted guest_turns) still enqueues.
+    st_g, _rh_g, msg_g = self._json_req(
+      self.base, 'POST', f'/api/v1/conversations/{pcid}/messages',
+      {'body': '@dot @cat guest ping'}, headers={'Origin': PUBLIC_URL}, jar=gjar,
+    )
+    self.assertEqual(st_g, 200, msg_g)
+    self.assertEqual([(r['subscription_id'], r['message_id']) for r in self.outbox()],
+                     [(cat_sub, msg_g['message']['id'])])
+
+    # Owner @dot: unaffected, dot still receives an outbox event.
+    st_o, _rh_o, msg_o = self._json_req(
+      self.base, 'POST', f'/api/v1/conversations/{pcid}/messages',
+      {'body': '@dot owner ping'}, headers={'Origin': PUBLIC_URL}, jar=self.jar,
+    )
+    self.assertEqual(st_o, 200, msg_o)
+    self.assertEqual([r['message_id'] for r in self.outbox(subscription_id=dot_sub)],
+                     [msg_o['message']['id']])
+
+    # Flip dot to guest_turns=True -> subsequent guest @dot enqueues normally.
+    with self.app.db.tx() as c:
+      c.execute(
+        'UPDATE presence SET capabilities=? WHERE principal_id=?',
+        (json.dumps({'images': True, 'files': True, 'guest_turns': True}), self.seat['id']),
+      )
+    st_g2, _rh_g2, msg_g2 = self._json_req(
+      self.base, 'POST', f'/api/v1/conversations/{pcid}/messages',
+      {'body': '@dot enabled ping'}, headers={'Origin': PUBLIC_URL}, jar=gjar,
+    )
+    self.assertEqual(st_g2, 200, msg_g2)
+    self.assertEqual([r['message_id'] for r in self.outbox(subscription_id=dot_sub)],
+                     [msg_o['message']['id'], msg_g2['message']['id']])
+
 
 # =============================================================================================================
 class StatusAndMigrationTests(McpEventsBase):
@@ -1234,7 +1291,7 @@ class StatusAndMigrationTests(McpEventsBase):
     self.assertIn(st, (401, 403))
 
   def test_v33_database_migrates_to_v34_and_keeps_its_rows(self):
-    self.assertEqual(SCHEMA_VERSION, 42)
+    self.assertEqual(SCHEMA_VERSION, 43)
     path = self.data_dir / 'v33.sqlite'
     schema = (ROOT / 'lyra_server' / 'schema.sql').read_text(encoding='utf-8')
     v33 = schema.split('-- MCP Events v34 begin')[0]
@@ -1249,7 +1306,7 @@ class StatusAndMigrationTests(McpEventsBase):
       conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '42')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '43')
       for table in ('mcp_event_subscriptions', 'mcp_event_outbox'):
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)))
       cols = {r[1] for r in db.conn.execute('PRAGMA table_info(mcp_event_subscriptions)')}

@@ -1380,10 +1380,13 @@ class HostTeammateUnrestrictedTests(_HostTestMixin, Isolated, fixture.ServerCase
                     {"name": "AskUserQuestion", "input": {"q": "?"}},
                     {"name": "ExitPlanMode", "input": {}},
                 ], "reply_text": "unrestricted done"},
-                {"tools": [{"name": "Bash", "input": {"command": "echo hi"}}], "reply_text": "should be denied by guest"},
+                {"tools": [{"name": "Bash", "input": {"command": "echo hi"}}], "reply_text": ""},
             ],
         })
-        invite = self.o.call("POST", "/api/v1/admin/guests/invites", {"label": "Guest", "project_ids": [proj["id"]]})[1]
+        invite = self.o.call(
+            "POST", "/api/v1/admin/guests/invites",
+            {"label": "Guest", "project_ids": [proj["id"]], "can_message_agents": True},
+        )[1]
         guest = fixture.Client(self.base)
         self.assertEqual(guest.call("POST", "/api/v1/auth/guest/signup", {"code": invite["code"], "username": "g-host",
                                                                           "password": fixture.PASSWORD})[0], 200)
@@ -1423,12 +1426,20 @@ class HostTeammateUnrestrictedTests(_HostTestMixin, Isolated, fixture.ServerCase
                             ("mcp__claude_ai_Slack__post", "allow"),
                         ],
                     )
-                    # Guest still denied on same session!
-                    st_g, _ = guest.call("POST", route, {"body": f"@{self.handle} run bash"})
-                    self.assertEqual(st_g, 200)
+                    # Guest still denied on same session (silent settlement, zero 👍, Bash denied in PreToolUse)!
+                    cursor_before = len(unres_trace.read_text(encoding="utf-8").splitlines()) if unres_trace.exists() else 0
+                    st_g, g_post = guest.call("POST", route, {"body": f"@{self.handle} run bash"})
+                    self.assertEqual(st_g, 200, g_post)
                     self.assertTrue(await asyncio.wait_for(w.step(True), 10))
-                    replies = [m["body"] for m in self.o.call("GET", route)[1]["messages"] if m["sender"]["kind"] != "guest"]
-                    self.assertTrue(any("guest messages cannot run tools" in b for b in replies))
+                    self.assertEqual(w.summary.last_denial, ("execute", "deny_all"))
+                    guest_rows = [json.loads(ln) for ln in unres_trace.read_text(encoding="utf-8").splitlines()[cursor_before:] if ln.strip()]
+                    guest_hooks = [r["data"] for r in guest_rows if r.get("kind") == "hook_resp"]
+                    self.assertEqual([(d["tool"], d["resp"]["response"]["hookSpecificOutput"]["permissionDecision"]) for d in guest_hooks],
+                                     [("Bash", "deny")])
+                    guest_replies = [m["body"] for m in self.o.call("GET", route)[1]["messages"]
+                                     if (m.get("reply_to") or {}).get("id") == g_post["message"]["id"]]
+                    self.assertEqual(guest_replies, [])
+                    self.assertEqual(self.app.message_view(g_post["message"]["id"])["reactions"], [])
                 finally:
                     await w.disconnect()
         asyncio.run(run_unrestricted_and_guest())

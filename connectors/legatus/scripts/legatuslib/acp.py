@@ -78,6 +78,7 @@ class AcpSession:
     self._chunks = None
     self._usage = {}
     self._meter = None
+    self._dsh_failed = False  # Only a failed measurement carries over to a replacement connection.
     self._agy_profile = None
     self._live_context_tokens = None
     self._saw_usage_update = False
@@ -207,7 +208,7 @@ class AcpSession:
                                               resumed=resumed)
       elif dsh:
         self._meter = await asyncio.to_thread(dsh_usage.DshUsage, self.session_id, self.workspace, self.env,
-                                              resumed=resumed)
+                                              resumed=resumed, failed=self._dsh_failed)
       self.on_event({'kind': 'session.opened', 'resumed': resumed})
       return self.session_id
     except BaseException:
@@ -699,6 +700,11 @@ class AcpSession:
   def supports_billing(self):
     return self._meter is not None and self._meter.supported
 
+  @property
+  def billing_pending(self):
+    return (isinstance(self._meter, dsh_usage.DshUsage) and self._meter.state == 'pending'
+            and self.connection is not None and not self.connection.closed)
+
   async def prompt(self, text):
     if self._launch is None or self._turn_done is not None or self._compacting:
       raise RuntimeError('prompt requires an open idle session')
@@ -745,10 +751,19 @@ class AcpSession:
       finally:
         # One dispatch, one accounting boundary, including errors and cancellation.
         if meter is not None:
-          rows = await asyncio.to_thread(meter.finish, before, *route)
+          try:
+            rows = await asyncio.to_thread(meter.finish, before, *route)
+          except asyncio.CancelledError:
+            # The prompt ran, but the read was abandoned before any rows could reach the outbox.
+            if dsh:
+              self._dsh_failed = True
+              self.on_event({'kind': 'billing.missing', 'operation': 'prompt'})
+            raise
+          if dsh:
+            self._dsh_failed = meter.state == 'failed'
           if rows:
             self.on_event({'kind': 'billing', 'rows': rows})
-          elif dsh:
+          elif dsh and meter.last_missing:
             self.on_event({'kind': 'billing.missing', 'operation': 'prompt'})
       reason = result.get('stopReason') if isinstance(result, dict) else None
       if reason not in STOP_REASONS:

@@ -662,6 +662,12 @@ class MessagingMixin:
       steer_row['did_interrupt'] = bool(steer_row.get('did_interrupt'))
     return {'message': res['message'], 'steer': steer_row, 'duplicate': res['duplicate']}
 
+  def _accepts_guest_turns(self, c, pid):
+    """Return True unless the agent explicitly advertised guest_turns=False in presence capabilities."""
+    row = c.execute('SELECT capabilities FROM presence WHERE principal_id=?', (pid,)).fetchone()
+    caps = loads(row['capabilities'], {}) if row else {}
+    return not (isinstance(caps, dict) and caps.get('guest_turns') is False)
+
   def _send_in_tx(self, c, sender, to=None, body=None, mode=None, client_msg_id=None, reply_to_id=None,
                   attachment_ids=None, client_sent_at=None, conversation_id=None, *,
                   conv=None, recipient=None, comment_thread_id=None, comment_op=None,
@@ -823,6 +829,11 @@ class MessagingMixin:
                              'break-in steering in group chats must target one admitted agent')
             if targets[0]['id'] == sender['id']:
               raise ApiError(422, 'self_steer', 'cannot break in on yourself')
+        if sender['kind'] == 'guest' and targets:
+          if not self.guest_can_message_agents(c, sender['id']):
+            targets = []
+          else:
+            targets = [t for t in targets if self._accepts_guest_turns(c, t['id'])]
 
       has_agent_target = any(t['kind'] == 'agent' and t['status'] == 'admitted' for t in targets)
       warnings = self.message_hook_warnings(sender, conv, body, comment_thread_id is not None,
@@ -831,9 +842,7 @@ class MessagingMixin:
       reject_secrets(body)
       warning_json = dumps(warnings) if warnings else None
       if group_chat:
-        required = self.attachment_capabilities(c, ids, sender['id'])
         for target in targets:
-          self.check_attachment_support(target, required)
           if mode != 'steer':
             modes = self.recipient_modes(target['id'])
             if mode not in modes:
@@ -932,14 +941,12 @@ class MessagingMixin:
           if recipient['id'] == sender['id']:
             raise ApiError(422, 'self_steer', 'cannot break in on yourself')
           mode = 'steer'
-          self.check_attachment_support(recipient, self.attachment_capabilities(c, ids, sender['id']))
           steer_info = self._prepare_steer_in_tx(c, sender, recipient, msg_priority, sender_tier, now)
         else:
           mode = 'queue' if immediate_dm else raw_mode
           msg_priority, _ = self._authorize_steer_mode(sender, mode)
           steer_info = None
           if recipient['kind'] == 'agent':
-            self.check_attachment_support(recipient, self.attachment_capabilities(c, ids, sender['id']))
             modes = self.recipient_modes(recipient['id'])
             if mode not in modes:
               raise ApiError(422, 'mode_unsupported', f'recipient supports only {modes}',

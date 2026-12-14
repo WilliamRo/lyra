@@ -420,7 +420,7 @@ def finish_restart(root, pending, restart, *, service_name=None, record_manual_r
                 restart()
     except Exception as exc:
         write_pointers(root, original)
-        if pending["was_serving"] and not is_serving(root, original):
+        if pending["was_serving"]:
             try:
                 if restart is None:
                     restart_service(root, original, service_name=service_name)

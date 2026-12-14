@@ -250,8 +250,8 @@
     }
   }
 
-  function resolveCommentTarget(conv, parentMsg, thread, threadMsgs, projects) {
-    if (!conv || conv.kind === 'human_dm' || PERSON_BAD_KINDS[conv.kind]) {
+  function resolveCommentTarget(conv, parentMsg, thread, threadMsgs, projects, noAgent) {
+    if (noAgent || !conv || conv.kind === 'human_dm' || PERSON_BAD_KINDS[conv.kind]) {
       return { showSelector: false, defaultTarget: null, options: [] };
     }
     var members = (conv.members || []).filter(function (m) {
@@ -434,7 +434,7 @@
     if (!msgEl || !msg) return null;
     var o = opts || {};
     var threads = Array.isArray(msg.comment_threads) ? msg.comment_threads : [];
-    var hasPending = !!(o.pending && Number(o.pending.parentMsgId) === Number(msg.id));
+    var hasPending = !!(o.pending && !o.pending.sheet && Number(o.pending.parentMsgId) === Number(msg.id));
     var stack = msgEl.querySelector(':scope > .comment-stack');
     if (!threads.length && !hasPending) {
       if (stack) stack.remove();
@@ -506,6 +506,9 @@
       if (!draftCard || Number(draftCard.dataset.quoteEpoch || 0) !== Number(o.pending.epoch || 0)) {
         if (draftCard) draftCard.remove();
         draftCard = buildDraftBox(o.pending, o);
+      } else {
+        var draftTarget = resolveCommentTarget(o.conv, msg, null, null, o.projects, !!o.guestNoAgents);
+        syncDraftBoxMeta(draftCard, o.pending, draftTarget, o);
       }
       desiredNodes.push(draftCard);
     }
@@ -664,12 +667,16 @@
     var replyForm = bodyWrap.querySelector(':scope > .comment-reply-form');
     if (o.canReply) {
       var msgsForRoute = stateEntry && stateEntry.messages ? stateEntry.messages : [];
-      var targetInfo = resolveCommentTarget(o.conv, parentMsg, thread, msgsForRoute, o.projects);
+      var targetInfo = resolveCommentTarget(o.conv, parentMsg, thread, msgsForRoute, o.projects, !!o.guestNoAgents);
       if (!replyForm) {
         replyForm = buildReplyForm(tid, thread, targetInfo, o);
         bodyWrap.appendChild(replyForm);
       } else {
         syncReplyFormMeta(replyForm, tid, targetInfo, o);
+        var replyTa = replyForm.querySelector('.comment-reply-input');
+        if (replyTa) {
+          replyTa.placeholder = targetInfo.showSelector ? 'Reply (@ to mention, Ctrl+Enter to send)' : 'Reply (Ctrl+Enter to send)';
+        }
       }
     } else if (replyForm) {
       replyForm.remove();
@@ -739,6 +746,15 @@
     }
   }
 
+  function resolveTargetId(targetInfo, currentId) {
+    if (!targetInfo || !targetInfo.showSelector) return null;
+    var opts = targetInfo.options || [];
+    if (currentId != null && opts.some(function (opt) { return Number(opt.id) === Number(currentId); })) {
+      return Number(currentId);
+    }
+    return targetInfo.defaultTarget ? Number(targetInfo.defaultTarget.id) : null;
+  }
+
   function syncReplyFormMeta(form, tid, targetInfo, o) {
     var sel = form.querySelector('.comment-target-select');
     var targetWrap = form.querySelector('.comment-target-wrap');
@@ -752,13 +768,45 @@
         form.insertBefore(targetWrap, form.firstChild);
       }
       var draft = o.drafts && o.drafts.get(tid);
-      var currentVal = draft && draft.targetId != null ? draft.targetId : null;
-      populateTargetSelect(sel, targetInfo, currentVal);
+      var nextVal = resolveTargetId(targetInfo, draft && draft.targetId);
+      populateTargetSelect(sel, targetInfo, nextVal);
       sel.onchange = function () {
         if (o.onDraftChange) o.onDraftChange(tid, { targetId: Number(sel.value) || null });
       };
-    } else if (targetWrap) {
-      targetWrap.remove();
+    } else {
+      if (targetWrap) targetWrap.remove();
+      var stale = o.drafts && o.drafts.get(tid);
+      if (stale) stale.targetId = null;
+    }
+    var replyTa = form.querySelector('.comment-reply-input');
+    if (replyTa) {
+      replyTa.placeholder = targetInfo.showSelector ? 'Reply (@ to mention, Ctrl+Enter to send)' : 'Reply (Ctrl+Enter to send)';
+    }
+  }
+
+  function syncDraftBoxMeta(box, pending, targetInfo, o) {
+    box.dataset.guestNoAgents = o.guestNoAgents ? '1' : '0';
+    var targetWrap = box.querySelector('.comment-target-wrap');
+    var sel = box.querySelector('.comment-target-select');
+    var ta = box.querySelector('.comment-draft-input');
+    if (targetInfo.showSelector) {
+      pending.targetId = resolveTargetId(targetInfo, pending.targetId);
+      if (!targetWrap) {
+        sel = el('select', { class: 'comment-target-select', 'aria-label': 'Target agent' });
+        targetWrap = el('label', { class: 'comment-target-wrap' },
+          el('span', { class: 'muted', text: 'To ' }),
+          sel
+        );
+        box.insertBefore(targetWrap, ta || null);
+      }
+      populateTargetSelect(sel, targetInfo, pending.targetId);
+      sel.onchange = function () { pending.targetId = Number(sel.value) || null; };
+    } else {
+      pending.targetId = null;
+      if (targetWrap) targetWrap.remove();
+    }
+    if (ta) {
+      ta.placeholder = targetInfo.showSelector ? 'Add comment (@ to mention, Ctrl+Enter to send)' : 'Add comment (Ctrl+Enter to send)';
     }
   }
 
@@ -804,19 +852,12 @@
     var box = el('form', {
       class: 'comment-draft-box',
       'data-quote-epoch': String(pending.epoch || 0),
+      'data-guest-no-agents': o.guestNoAgents ? '1' : '0',
     });
     var quoteBanner = el('div', { class: 'comment-quote-banner', text: pending.quoteText });
     box.appendChild(quoteBanner);
 
-    var targetInfo = resolveCommentTarget(o.conv, o.parentMsgForPending, null, null, o.projects);
-    var sel = null;
-    if (targetInfo.showSelector) {
-      sel = el('select', { class: 'comment-target-select', 'aria-label': 'Target agent' });
-      populateTargetSelect(sel, targetInfo, pending.targetId);
-      sel.onchange = function () { pending.targetId = Number(sel.value) || null; };
-      box.appendChild(el('label', { class: 'comment-target-wrap' }, el('span', { class: 'muted', text: 'To ' }), sel));
-    }
-
+    var targetInfo = resolveCommentTarget(o.conv, o.parentMsgForPending, null, null, o.projects, !!o.guestNoAgents);
     var ta = el('textarea', {
       class: 'comment-draft-input',
       rows: '1',
@@ -855,6 +896,7 @@
 
     box.appendChild(ta);
     box.appendChild(el('div', { class: 'comment-reply-actions' }, errEl, cancelBtn, sendBtn));
+    syncDraftBoxMeta(box, pending, targetInfo, o);
     return box;
   }
 
@@ -895,6 +937,8 @@
         closeMention();
         return;
       }
+      var prevHandle = mentionState.open && mentionState.ta === ta && mentionState.items[mentionState.sel]
+        ? mentionState.items[mentionState.sel].handle : null;
       if (!mentionState.listEl || mentionState.ta !== ta) {
         closeMention();
         mentionState.listEl = el('ul', {
@@ -909,8 +953,29 @@
       mentionState.ta = ta;
       mentionState.items = items;
       mentionState.q = q;
-      if (mentionState.sel >= items.length) mentionState.sel = 0;
+      var idx = prevHandle ? items.findIndex(function (p) { return p.handle === prevHandle; }) : -1;
+      mentionState.sel = idx >= 0 ? idx : 0;
       renderMentionList();
+    }
+
+    function refreshOpenMention() {
+      var doc = root.document;
+      if (mentionState.open && mentionState.ta && mentionState.ta.isConnected) {
+        var ownerForm = (mentionState.listEl && mentionState.listEl.parentNode)
+          || (mentionState.ta.closest && mentionState.ta.closest('form'));
+        if (ownerForm) {
+          attachMention(mentionState.ta, ownerForm);
+          return;
+        }
+      }
+      var active = doc && doc.activeElement;
+      if (active && active.isConnected && typeof active.matches === 'function'
+          && active.matches('.comment-draft-input, .comment-reply-input, #comment-sheet-body')) {
+        var form = active.closest && active.closest('form');
+        if (form) attachMention(active, form);
+      } else if (mentionState.open) {
+        closeMention();
+      }
     }
 
     function pickMention(idx) {
@@ -938,6 +1003,7 @@
           id: 'comment-mention-opt-' + i,
           role: 'option',
           class: 'mention-item',
+          'data-handle': p.handle,
           'aria-selected': String(i === mentionState.sel),
           onpointerdown: function (ev) { ev.preventDefault(); pickMention(i); },
         }, el('span', { class: 'mention-name', text: p.display_name || p.handle }),
@@ -970,6 +1036,12 @@
       return false;
     }
 
+    function isGuestNoAgents() {
+      if (d.guestNoAgents) return !!d.guestNoAgents();
+      var curViewer = d.getViewer ? d.getViewer() : {};
+      return !!(d.isGuest && d.isGuest() && !curViewer.can_message_agents);
+    }
+
     function syncOpts(parentMsg) {
       var conv = d.getConv ? d.getConv() : null;
       var convMeta = conv && d.getConvMeta ? d.getConvMeta(conv.id) : null;
@@ -988,6 +1060,7 @@
         parentMsgForPending: parentMsg,
         viewerId: viewer.id,
         isGuest: !!(d.isGuest && d.isGuest()),
+        guestNoAgents: isGuestNoAgents(),
         canReply: canChat,
         canToggleDismiss: function (thread) {
           if (!canChat) return false;
@@ -1132,7 +1205,7 @@
       var prevParent = pending ? pending.parentMsgId : null;
       epoch += 1;
       var parentMsg = d.getMsg ? d.getMsg(ctx.messageId) : null;
-      var targetInfo = resolveCommentTarget(conv, parentMsg, null, null, d.getProjects ? d.getProjects() : []);
+      var targetInfo = resolveCommentTarget(conv, parentMsg, null, null, d.getProjects ? d.getProjects() : [], isGuestNoAgents());
       pending = {
         parentMsgId: ctx.messageId,
         quoteText: ctx.quoteText,
@@ -1294,13 +1367,42 @@
       });
     }
 
+    function applyMobileSheetMeta(pend, targetInfo) {
+      var sheet = root.document && root.document.getElementById('comment-sheet');
+      if (!sheet) return;
+      var targetWrap = sheet.querySelector('#comment-sheet-target-wrap');
+      var targetSel = sheet.querySelector('#comment-sheet-target');
+      var ta = sheet.querySelector('#comment-sheet-body');
+      if (targetWrap && targetSel) {
+        targetWrap.hidden = !targetInfo.showSelector;
+        if (targetInfo.showSelector) {
+          pend.targetId = resolveTargetId(targetInfo, pend.targetId);
+          populateTargetSelect(targetSel, targetInfo, pend.targetId);
+          targetSel.onchange = function () { pend.targetId = Number(targetSel.value) || null; };
+        } else {
+          pend.targetId = null;
+          targetSel.onchange = null;
+          targetSel.replaceChildren();
+        }
+      }
+      if (ta) {
+        ta.placeholder = targetInfo.showSelector ? 'Add comment (@ to mention, Ctrl+Enter to send)' : 'Add comment (Ctrl+Enter to send)';
+      }
+    }
+
+    function syncMobileSheet() {
+      if (!pending || !pending.sheet || !isSheetOpen()) return;
+      var conv = d.getConv ? d.getConv() : null;
+      var parentMsg = d.getMsg ? d.getMsg(pending.parentMsgId) : null;
+      var targetInfo = resolveCommentTarget(conv, parentMsg, null, null, d.getProjects ? d.getProjects() : [], isGuestNoAgents());
+      applyMobileSheetMeta(pending, targetInfo);
+    }
+
     // Mobile sheet & floating pill
     function openMobileSheet(pend, targetInfo) {
       var sheet = root.document && root.document.getElementById('comment-sheet');
       if (!sheet) return;
       var quoteEl = sheet.querySelector('#comment-sheet-quote');
-      var targetWrap = sheet.querySelector('#comment-sheet-target-wrap');
-      var targetSel = sheet.querySelector('#comment-sheet-target');
       var ta = sheet.querySelector('#comment-sheet-body');
       var errEl = sheet.querySelector('#comment-sheet-error');
       var sendBtn = sheet.querySelector('#comment-sheet-send');
@@ -1308,13 +1410,7 @@
       var form = sheet.querySelector('#comment-sheet-form');
 
       if (quoteEl) quoteEl.textContent = pend.quoteText;
-      if (targetWrap && targetSel) {
-        targetWrap.hidden = !targetInfo.showSelector;
-        if (targetInfo.showSelector) {
-          populateTargetSelect(targetSel, targetInfo, pend.targetId);
-          targetSel.onchange = function () { pend.targetId = Number(targetSel.value) || null; };
-        }
-      }
+      applyMobileSheetMeta(pend, targetInfo);
       if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
       if (ta) {
         ta.value = pend.body || '';
@@ -1526,8 +1622,10 @@
           seen.add(entry.thread.parent_message_id);
         }
       });
-      if (pending && pending.parentMsgId != null) seen.add(pending.parentMsgId);
+      if (pending && !pending.sheet && pending.parentMsgId != null) seen.add(pending.parentMsgId);
       seen.forEach(function (pid) { patchParentById(pid); });
+      syncMobileSheet();
+      refreshOpenMention();
     }
 
     return {

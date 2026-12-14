@@ -618,7 +618,7 @@ class GuestAccountTests(ServerCase):
     board = fetch('/board')
     self.assertEqual(board['projects'], fetch('/projects')['projects'])
     self.assertEqual(board['conversations'], fetch('/conversations')['conversations'])
-    self.assertEqual(board['viewer'], {'principal_id': guest_id, 'display_name': 'task-reader', 'handle': 'task-reader', 'role': 'guest', 'avatar': None})
+    self.assertEqual(board['viewer'], {'principal_id': guest_id, 'display_name': 'task-reader', 'handle': 'task-reader', 'role': 'guest', 'avatar': None, 'can_message_agents': False})
     self.assertEqual(set(board), {'viewer','owner','guest_faces','agents','projects','conversations','settings','favorites','questions_open','hosts','pools','needs','server_storage','last_event_id'})
     self.assertEqual(board['favorites'], [])
     self.assertEqual(board['hosts'] + board['pools'] + board['needs'], [])
@@ -662,6 +662,7 @@ class GuestAccountTests(ServerCase):
     self.assertNotIn('role', message['sender'])
     self.assertEqual(fetch(f'/attachments/{aid}'), png)
     self.assertIn('no-store',guest.last_headers['Cache-Control'])
+    self.assertEqual(owner.call('PATCH', self.admin + f'/{guest_id}', {'can_message_agents': True})[0], 200)
     post(guest, f"/messages/{refs[0]}/reply", {'body': '@assigned-agent project question', 'mode': 'jump'})
     got = self.claim(agent)['message']
     self.assertEqual(got['sender']['kind'], 'guest')
@@ -926,7 +927,7 @@ class GuestAccountTests(ServerCase):
     project = call(owner, 'POST', '/projects', {'name':'Cards', 'pm_principal_id':lead.pid, 'member_ids':[lead.pid, other.pid]})['project']
     task = call(owner, 'POST', f"/projects/{project['id']}/tasks",
                 {'title':'Review', 'assignee_ids':[other.pid], 'leader_principal_id':other.pid})['task']
-    first = self.invite(owner, project_ids=[project['id']])
+    first = self.invite(owner, project_ids=[project['id']], can_message_agents=True)
     second = self.invite(owner, task_ids=[task['id']])
     invites = call(owner, 'GET', '/admin/guests')['invites']
     self.assertEqual([(r['project_ids'],r['task_ids']) for r in invites[:2]], [([], [task['id']]), ([project['id']], [])])
@@ -1656,17 +1657,20 @@ class AttachmentTests(ServerCase):
       st, err = upload(name, mime, data)
       self.assertEqual((st, err['message']), (415, 'Only .bundle, .patch and .txt files'))
     payload = {'to': agent.pid, 'attachment_ids': [f['id']]}
-    self.checkin(agent, capabilities={'images': True})
-    self.assertEqual(owner.call('POST', '/api/v1/messages', payload)[1]['error'], 'recipient_no_files')
+    self.checkin(agent, capabilities={'images': True, 'files': False})
+    st, sent = owner.call('POST', '/api/v1/messages', payload)
+    self.assertEqual(st, 200, sent)
+    self.assertEqual([a['id'] for a in sent['message']['attachments']], [f['id']])
     self.checkin(agent, capabilities={'files': True})
-    message = owner.call('POST', '/api/v1/messages', payload)[1]['message']
+    f2 = upload('c.bundle', 'application/x-git-bundle', b'# v2 git bundle\n')[1]['attachment']
+    message = owner.call('POST', '/api/v1/messages', {'to': agent.pid, 'attachment_ids': [f2['id']]})[1]['message']
     quote = agent.call('POST', f"/api/v1/messages/{message['id']}/reply", {'body': 'received'})
-    self.assertEqual(quote[1]['message']['reply_to']['excerpt'], '[File] b.bundle')
-    path = self.app.db.one('SELECT storage_relpath FROM attachments WHERE id=?', (f['id'],))[0]
+    self.assertEqual(quote[1]['message']['reply_to']['excerpt'], '[File] c.bundle')
+    path = self.app.db.one('SELECT storage_relpath FROM attachments WHERE id=?', (f2['id'],))[0]
     stored = self.settings.attachments_path / path
     self.addCleanup(stored.write_bytes, stored.read_bytes())
     stored.unlink()
-    self.assertEqual(owner.call('GET', f['url'])[0], 410)
+    self.assertEqual(owner.call('GET', f2['url'])[0], 410)
     self.assertFalse(self.app.message_view(message['id'])['attachments'][0]['available'])
 
   def test_access_before_and_after_binding(self):
@@ -1706,16 +1710,23 @@ class AttachmentTests(ServerCase):
     quote = o.call('POST', reply_url, {'body': 'received'})[1]['message']
     self.assertEqual((quote['reply_to']['excerpt'], quote['attachments']), ('[Image]', []))
     self.checkin(a)
-    st, res = o.call('POST', reply_url, {'attachment_ids': [self.upload(o)['id']]})
-    self.assertEqual((st, res['error']), (422, 'recipient_no_images'))
+    no_cap_img = self.upload(o)['id']
+    st, res = o.call('POST', reply_url, {'attachment_ids': [no_cap_img]})
+    self.assertEqual(st, 200, res)
+    self.assertEqual([att['id'] for att in res['message']['attachments']], [no_cap_img])
 
   def test_capability_gating_and_presence_event(self):
     o = self.owner()
     a = self.agent(o, 'imgtoggle')
-    aid = self.upload(o)['id']
-    body = {'to': a.pid, 'attachment_ids': [aid]}
-    st, error = o.call('POST', '/api/v1/messages', body)
-    self.assertEqual((st, error['error']), (422, 'recipient_no_images'))
+    off = self.agent(o, 'imgoff', checkin=False)
+    aid_offline = self.upload(o)['id']
+    st_off, sent_offline = o.call('POST', '/api/v1/messages', {'to': off.pid, 'attachment_ids': [aid_offline]})
+    self.assertEqual(st_off, 200, sent_offline)
+    self.assertEqual([att['id'] for att in sent_offline['message']['attachments']], [aid_offline])
+    aid_nocheck = self.upload(o)['id']
+    st, sent = o.call('POST', '/api/v1/messages', {'to': a.pid, 'attachment_ids': [aid_nocheck]})
+    self.assertEqual(st, 200, sent)
+    self.assertEqual([att['id'] for att in sent['message']['attachments']], [aid_nocheck])
     self.assertEqual(o.call('POST', '/api/v1/messages', {'to': a.pid, 'body': 'text'})[0], 200)
     n = self.app.events.latest_id()
     self.checkin(a, capabilities={'images': True})
@@ -1725,9 +1736,100 @@ class AttachmentTests(ServerCase):
     observer = self.agent(o, 'imgobserver')
     mates = {p['handle']: p for p in observer.call('GET', '/api/v1/teammates')[1]['teammates']}
     self.assertTrue(all(mates[h]['capabilities']['images'] for h in ('owner', a.handle)))
-    self.assertEqual(o.call('POST', '/api/v1/messages', body)[0], 200)
+    aid_online = self.upload(o)['id']
+    self.assertEqual(o.call('POST', '/api/v1/messages', {'to': a.pid, 'attachment_ids': [aid_online]})[0], 200)
     self.clock.advance(self.settings.checkin_ttl_sec + 1)
     self.assertFalse(self.app.presence_view(a.pid)['capabilities']['images'])
+
+  def test_attachments_allowed_regardless_of_recipient_capability(self):
+    o = self.owner()
+    offline_agent = self.agent(o, 'attoffline', checkin=False)
+    text_agent = self.agent(o, 'atttextonly', checkin=False)
+    capable_agent = self.agent(o, 'attcapable', checkin=False)
+    self.checkin(text_agent, modes=['queue'], capabilities={'images': False, 'files': False, 'steer': True},
+                 status={'busy': True, 'activity': {'state': 'busy', 'turn_started_at': self.clock()}})
+    self.checkin(capable_agent, modes=['queue'], capabilities={'images': True, 'files': True})
+
+    def up_file(name='notes.txt', data=b'hello attachment\n', mime='text/plain'):
+      st_up, res_up = o.call('POST', '/api/v1/attachments', data,
+                             {'X-Filename': name, 'Content-Type': mime})
+      self.assertEqual(st_up, 200, res_up)
+      return res_up['attachment']
+
+    def assert_hooks_clean(mid):
+      self.assertIsNone(self.app.db.one('SELECT hook_warnings FROM messages WHERE id=?', (mid,))[0])
+
+    # 1. 1:1 DM and reply to offline and images=False, files=False agents (both image and file).
+    for target in (offline_agent, text_agent):
+      img = self.upload(o)
+      txt = up_file()
+      st, sent = o.call('POST', '/api/v1/messages', {'to': target.pid, 'attachment_ids': [img['id'], txt['id']]})
+      self.assertEqual(st, 200, sent)
+      self.assertEqual([a['id'] for a in sent['message']['attachments']], [img['id'], txt['id']])
+      assert_hooks_clean(sent['message']['id'])
+      rep_img = self.upload(o)
+      st, rep = o.call('POST', f"/api/v1/messages/{sent['message']['id']}/reply", {'attachment_ids': [rep_img['id']]})
+      self.assertEqual(st, 200, rep)
+      self.assertEqual([a['id'] for a in rep['message']['attachments']], [rep_img['id']])
+      assert_hooks_clean(rep['message']['id'])
+
+    # 2. Group chat targeting capable + text-only + offline agents + comment threads.
+    proj = o.call('POST', '/api/v1/projects', {
+      'name': 'Mixed cap attach',
+      'member_ids': [capable_agent.pid, text_agent.pid, offline_agent.pid],
+    })[1]['project']
+    g_img, g_file = self.upload(o), up_file('group.patch', b'diff --git a/x b/x\n', 'text/x-patch')
+    st, g_msg = o.call('POST', f"/api/v1/conversations/{proj['conversation_id']}/messages", {
+      'body': f'@{capable_agent.handle} @{text_agent.handle} @{offline_agent.handle} check files',
+      'attachment_ids': [g_img['id'], g_file['id']],
+    })
+    self.assertEqual(st, 200, g_msg)
+    self.assertEqual([a['id'] for a in g_msg['message']['attachments']], [g_img['id'], g_file['id']])
+    assert_hooks_clean(g_msg['message']['id'])
+
+    # Comment thread create + reply with image & file to text-only agent.
+    c_img = self.upload(o)
+    st, c_res = o.call('POST', f"/api/v1/messages/{g_msg['message']['id']}/comments", {
+      'quote_text': 'check files', 'body': f'@{text_agent.handle} thread start', 'attachment_ids': [c_img['id']],
+    })
+    self.assertEqual(st, 200, c_res)
+    self.assertEqual([a['id'] for a in c_res['message']['attachments']], [c_img['id']])
+    c_file = up_file('comment.txt')
+    st, c_rep = o.call('POST', f"/api/v1/comments/{c_res['thread']['id']}/messages", {
+      'body': f'@{offline_agent.handle} follow-up', 'attachment_ids': [c_file['id']],
+    })
+    self.assertEqual(st, 200, c_rep)
+    self.assertEqual([a['id'] for a in c_rep['message']['attachments']], [c_file['id']])
+
+    # 3. DM Steer to active text-only agent: bad attachment rolls back steer atomically; valid attachment succeeds.
+    while True:
+      got = self.claim(text_agent)
+      if not got.get('message'):
+        break
+      self.assertEqual(text_agent.call('POST', f"/api/v1/deliveries/{got['lease_id']}/delivered", {})[0], 200)
+    seed_ask = o.call('POST', '/api/v1/messages', {'to': text_agent.pid, 'body': 'start turn'})[1]['message']
+    claimed = self.claim(text_agent)
+    self.assertEqual(claimed['message']['id'], seed_ask['id'])
+    self.assertEqual(text_agent.call('POST', f"/api/v1/deliveries/{claimed['lease_id']}/delivered", {})[0], 200)
+
+    before_msgs = self.app.db.one('SELECT COUNT(*) FROM messages WHERE recipient_id=?', (text_agent.pid,))[0]
+    before_steers = self.app.db.one('SELECT COUNT(*) FROM agent_steer WHERE principal_id=?', (text_agent.pid,))[0]
+    bad_st, bad_err = o.call('POST', '/api/v1/messages', {
+      'to': text_agent.pid, 'body': 'missing att steer', 'mode': 'steer', 'attachment_ids': [999999999],
+    })
+    self.assertEqual((bad_st, bad_err['error']), (404, 'no_attachment'))
+    self.assertEqual(self.app.db.one('SELECT COUNT(*) FROM messages WHERE recipient_id=?', (text_agent.pid,))[0], before_msgs)
+    self.assertEqual(self.app.db.one('SELECT COUNT(*) FROM agent_steer WHERE principal_id=?', (text_agent.pid,))[0], before_steers)
+
+    steer_img, steer_file = self.upload(o), up_file('steer.txt')
+    st_ok, steer_res = o.call('POST', '/api/v1/messages', {
+      'to': text_agent.pid, 'body': 'steer with attachments', 'mode': 'steer',
+      'attachment_ids': [steer_img['id'], steer_file['id']],
+    })
+    self.assertEqual(st_ok, 200, steer_res)
+    self.assertEqual(steer_res['message']['mode'], 'steer')
+    self.assertEqual([a['id'] for a in steer_res['message']['attachments']], [steer_img['id'], steer_file['id']])
+    assert_hooks_clean(steer_res['message']['id'])
 
   def test_validation_ownership_and_atomic_reuse(self):
     o = self.owner()
@@ -3192,7 +3294,7 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 42)
+      self.assertEqual(SCHEMA_VERSION, 43)
       self.assertIn('name', [r['name'] for r in db.all('PRAGMA table_info(pools)')])
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_memory_revisions'"))
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_diary'"))
@@ -6481,7 +6583,7 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 42)
+        self.assertEqual(SCHEMA_VERSION, 43)
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_mentions'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_message_mentions_principal'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_guest_projects_project'"))
@@ -9205,7 +9307,7 @@ class AccountPoolRenameTests(ServerCase):
       self.assertEqual(pre['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 42)
+        self.assertEqual(SCHEMA_VERSION, 43)
         self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
         cols = [r['name'] for r in db.all('PRAGMA table_info(pools)')]
         self.assertIn('name', cols)
@@ -9378,7 +9480,7 @@ class RosterOrderTests(ServerCase):
   def test_v30_to_v31_migration_owner_prefs_and_backup(self):
     from lyra_server.db import Database
 
-    self.assertEqual(SCHEMA_VERSION, 42)
+    self.assertEqual(SCHEMA_VERSION, 43)
     self.assertIn('owner_prefs', backup.TABLES)
 
     data_dir = Path(tmpdir())

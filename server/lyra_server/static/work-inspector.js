@@ -110,11 +110,17 @@
       if (s.abort) { try { s.abort.abort(); } catch (_e) { /* ignore */ } s.abort = null; }
     }
 
-    function closeNowPopovers(s) {
+    function freezeNowPopovers(s) {
       var lc = root.LyraLifecycle;
       if (!s || !lc || typeof lc.syncPopovers !== 'function') return;
       if (s.liveEl) lc.syncPopovers(s.liveEl, { hidden: true });
       if (s.extCardEl) lc.syncPopovers(s.extCardEl, { hidden: true });
+    }
+
+    function closeDrawerPopovers(scopeEl) {
+      var lc = root.LyraLifecycle;
+      if (!lc || typeof lc.syncPopovers !== 'function') return;
+      lc.syncPopovers(scopeEl || dialog, { forceClose: true });
     }
 
     function finalizeClose() {
@@ -123,7 +129,7 @@
       var s = state;
       if (!s) return;
       state = null;
-      closeNowPopovers(s);
+      closeDrawerPopovers(dialog);
       stopTimers(s);
       if (deps.onStateChange) deps.onStateChange(s.agentId, false);
       if (s.navigating) return;
@@ -141,7 +147,7 @@
       var s = state;
       if (!s || !dialog.open) return;
       if (opts && opts.navigating) s.navigating = true;
-      closeNowPopovers(s);
+      closeDrawerPopovers(dialog);
       stopTimers(s);
       if (reducedMotion.matches || (opts && opts.immediate)) {
         dialog.classList.remove('closing');
@@ -426,7 +432,7 @@
       } : null));
 
       if (!nowWork && !extWork) {
-        closeNowPopovers(s);
+        freezeNowPopovers(s);
         s.nowMsgId = null;
         s.nowExtKey = null;
         s.liveEl = null;
@@ -445,7 +451,7 @@
           syncExtCard(s.extCardEl, extWork);
           return sec;
         }
-        closeNowPopovers(s);
+        closeDrawerPopovers(dialog);
         s.nowMsgId = null;
         s.nowExtKey = extKey;
         s.liveEl = null;
@@ -463,7 +469,7 @@
 
       var lc = root.LyraLifecycle;
       if (s.extCardEl && lc && typeof lc.syncPopovers === 'function') {
-        lc.syncPopovers(s.extCardEl, { hidden: true });
+        lc.syncPopovers(s.extCardEl, { forceClose: true });
       }
       s.nowExtKey = null;
       s.extCardEl = null;
@@ -475,9 +481,7 @@
         syncNowActiveExtras(s, data);
         return sec;
       }
-      if (s.liveEl && lc && typeof lc.syncPopovers === 'function') {
-        lc.syncPopovers(s.liveEl, { hidden: true });
-      }
+      closeDrawerPopovers(dialog);
       s.nowMsgId = nowWork.message_id;
       clear(s.nowContent);
 
@@ -836,8 +840,8 @@
       if (deps.isGuest && deps.isGuest()) return;
       var aid = Number(agentId);
       if (!Number.isInteger(aid) || aid <= 0) return;
+      closeDrawerPopovers(doc.body);
       if (state) {
-        closeNowPopovers(state);
         stopTimers(state);
       }
       clear(bodyEl);
@@ -945,6 +949,7 @@
 
     function reset() {
       var s = state;
+      closeDrawerPopovers(dialog);
       if (s) {
         s.navigating = true;
         stopTimers(s);

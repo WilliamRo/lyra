@@ -36,7 +36,7 @@ class Task215Tests(ServerCase):
   def test_v29_to_v30_migration_and_backup_parity(self):
     for tbl in ('agent_steer', 'owner_work_detail'):
       self.assertIn(tbl, backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 42)
+    self.assertEqual(SCHEMA_VERSION, 43)
 
     data_dir = Path(tmpdir())
     self.addCleanup(shutil.rmtree, data_dir, True)
@@ -291,7 +291,7 @@ class Task215Tests(ServerCase):
     task = self.api(owner, 'POST', f"projects/{pr['id']}/tasks",
                     {'title': 'Steer', 'assignee_ids': [worker.pid, senator.pid, consul.pid, regular.pid, other_sen.pid]})['task']
     code = self.api(owner, 'POST', 'admin/guests/invites',
-                    {'label': 'G', 'task_ids': [task['id']]})['code']
+                    {'label': 'G', 'task_ids': [task['id']], 'can_message_agents': True})['code']
     guest = Client(self.base)
     self.api(guest, 'POST', 'auth/guest/signup', {'code': code, 'username': 'st_guest', 'password': PASSWORD})
 
@@ -496,7 +496,7 @@ class Task215Tests(ServerCase):
     task = self.api(owner, 'POST', f"projects/{proj['id']}/tasks",
                     {'title': 'GuestTask', 'assignee_ids': [worker.pid, peer.pid]})['task']
     code = self.api(owner, 'POST', 'admin/guests/invites',
-                    {'label': 'G', 'task_ids': [task['id']]})['code']
+                    {'label': 'G', 'task_ids': [task['id']], 'can_message_agents': True})['code']
     guest = Client(self.base)
     guser = self.api(guest, 'POST', 'auth/guest/signup', {'code': code, 'username': 'priv_guest', 'password': PASSWORD})['user']
     guest_row = {'id': guser['principal_id']}
@@ -697,7 +697,9 @@ class Task215Tests(ServerCase):
     pr = self.api(owner, 'POST', 'projects', {'name': 'ThrottleProj', 'member_ids': [worker.pid]})['project']
     task = self.api(owner, 'POST', f"projects/{pr['id']}/tasks",
                     {'title': 'ThrottleTask', 'assignee_ids': [worker.pid]})['task']
-    code = self.api(owner, 'POST', 'admin/guests/invites', {'label': 'G', 'task_ids': [task['id']]})['code']
+    code = self.api(owner, 'POST', 'admin/guests/invites', {
+      'label': 'G', 'task_ids': [task['id']], 'can_message_agents': True,
+    })['code']
     guest = Client(self.base)
     self.api(guest, 'POST', 'auth/guest/signup', {'code': code, 'username': 'thr_guest', 'password': PASSWORD})
 
@@ -822,7 +824,9 @@ class Task215Tests(ServerCase):
     pr = self.api(owner, 'POST', 'projects', {'name': 'DetailGuardProj', 'member_ids': [worker.pid]})['project']
     task = self.api(owner, 'POST', f"projects/{pr['id']}/tasks",
                     {'title': 'DetailGuardTask', 'assignee_ids': [worker.pid]})['task']
-    code = self.api(owner, 'POST', 'admin/guests/invites', {'label': 'G', 'task_ids': [task['id']]})['code']
+    code = self.api(owner, 'POST', 'admin/guests/invites', {
+      'label': 'G', 'task_ids': [task['id']], 'can_message_agents': True,
+    })['code']
     guest = Client(self.base)
     self.api(guest, 'POST', 'auth/guest/signup', {'code': code, 'username': 't228det_guest', 'password': PASSWORD})
 

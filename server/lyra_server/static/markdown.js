@@ -1,45 +1,8 @@
 // Lyra markdown.js: DOM-safe Markdown subset for chat bubbles (zero dependencies).
-//
-// Two stages, as in UI_SPEC_AND_QA section 4.7:
 //   parse(text)  -> block AST (pure data, no DOM; testable in any JS engine)
-//   render(text) -> DocumentFragment built only with createElement / createTextNode /
-//                   setAttribute / classList. No HTML string is ever parsed.
-// Math goes through the vendored KaTeX (window.katex) when it is loaded; otherwise the
-// TeX source is shown as text. Semantic colour tokens (==red:text==) map to fixed CSS
-// classes from an allow-list, never to user-supplied styles.
-//
-// Wave 2 additions:
-//   - GitHub-style callouts: "> [!NOTE]" ... "> [!CAUTION]" become a "callout" block.
-//   - Question cards: a ```lyra-questions fence with valid JSON becomes a "questions" block
-//     (malformed JSON stays a literal code block). parseQuestions, initialAnswers,
-//     answerText, validateAnswers, formatAnswers and readAnswers are pure; the card itself
-//     is DOM-built and reports through render(text, { questions: fn(spec, index) }).
-//   - render(text, { mentions: ['dario', ...] }) highlights those @handles in text runs.
-//
-// Stage 4F:
-//   - "#123" message references (1 to 6 digits) parse into { t: 'ref', id } tokens. With
-//     render(text, { onJumpMessage: fn(id, event) }) they become quiet jump chips
-//     (<button class="md-msg-ref" data-msg-id>); without it they stay plain text. Code, links,
-//     headings and question-card labels never carry chips. messageRefs(text) lists the ids.
-//
-// Task #28:
-//   - "Task #15" (any case, a whole word) is a task reference, never a message one: with
-//     render(text, { onJumpTask: fn(id, event) }) it becomes a chip that opens the task
-//     (<button class="md-msg-ref md-task-ref" data-task-id>); without it, plain text.
-//
-// Task #167:
-//   - "Project #1" / "Projects #1, #2" / CJK project head (\u9879\u76ee #1) parse into
-//     { t: 'projectref', id } tokens. With render(text, { canJumpProject, onJumpProject }),
-//     authorized projects render as warm amber chips (<button class="md-msg-ref md-project-ref"
-//     data-project-id>); unknown or unauthorized IDs render strictly as plain text.
-//   - "Conv #10" / "Conversation #333" / "Chat #5" / CJK session head (\u4f1a\u8bdd #10) and
-//     contiguous list/range runs never render as message chips.
-//
-// Task #258 R1:
-//   - Those conversation IDs parse into { t: 'convref', id } tokens. With render(text, { canJumpConv,
-//     onJumpConv }) the ones canJumpConv(id) allows become chips with a two-bubble icon
-//     (<button class="md-msg-ref md-conv-ref" data-conv-id>); otherwise they stay plain text. convTip(id)
-//     and onMiddleJumpConv(id, event) work like the project chip's.
+//   render(text) -> DocumentFragment built via DOM APIs only (no HTML string parsing).
+// Supports KaTeX math, allow-listed colour tokens, callouts, lyra-questions cards,
+// entity reference chips (#id, Task/Project/Conv/M/Attachment), and file:// path chips.
 (function (root) {
   'use strict';
 
@@ -464,7 +427,50 @@
 
   var COLOR_RE = /^==([a-z]+):((?:[^=\n]|=(?!=))+)==/;
   var LINK_RE = /^\[([^\]\n]{1,500})\]\((https?:\/\/[^\s()<>"'`]+(?:\([^\s()<>"'`]*\)[^\s()<>"'`]*)*)\)/;
+  var FILE_HEAD_RE = /^\[[^\]\n]{1,500}\]\(file:\/\//i;
   var URL_RE = /^https?:\/\/[^\s<>"'`]+/;
+
+  function decodeFilePart(s) {
+    try { return decodeURIComponent(s); } catch (_e) {
+      return s.replace(/(?:%[0-9a-f]{2})+/gi, function (m) {
+        try { return decodeURIComponent(m); } catch (_x) { return m; }
+      });
+    }
+  }
+
+  function matchFileLink(src) {
+    var head = FILE_HEAD_RE.exec(src);
+    if (!head) return null;
+    var start = head[0].length, j = start, end = Math.min(src.length, start + 2048), depth = 1;
+    while (j < end && depth > 0) {
+      var c = src.charCodeAt(j);
+      if (c === 40) depth++;
+      else if (c === 41) depth--;
+      else if (c < 32 || c === 34 || c === 96 || c === 127) return null;
+      j++;
+    }
+    if (depth !== 0) return null;
+    var rest = src.slice(start, j - 1);
+    var hash = rest.indexOf('#');
+    var frag = hash < 0 ? '' : rest.slice(hash + 1);
+    if (hash >= 0) rest = rest.slice(0, hash);
+    var query = rest.indexOf('?');
+    if (query >= 0) rest = rest.slice(0, query);
+    var hasLocalhost = /^localhost\//i.test(rest);
+    var local = rest[0] === '/' || hasLocalhost;
+    if (hasLocalhost) rest = rest.slice(9);
+    if (!local && !/[\\/]/.test(rest)) return null;
+    var path = decodeFilePart(rest).replace(/[\x00-\x1f\x7f]/g, '');
+    if (local) path = path.replace(/^\/(?=[A-Za-z]:[\\/])/, '');
+    else if (!/^[A-Za-z]:[\\/]/.test(path)) path = '//' + path;
+    var base = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+    if (!base || /^[A-Za-z]:$/.test(base)) return null;
+    var line = /^L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i.test(frag) ? frag.toUpperCase() : '';
+    return {
+      len: j,
+      tok: { t: 'file', path: path, short: line ? base + ':' + line : base, full: line ? path + ':' + line : path },
+    };
+  }
 
   function isAlnum(ch) {
     return !!ch && /[A-Za-z0-9]/.test(ch);
@@ -596,11 +602,14 @@
         }
       }
 
-      // v. Links: [label](https://...), attachment citations "[Attachment #id: name]", and bare http(s) URLs.
+      // v. Links: [label](https://...), [label](file://...), attachment citations, and bare http(s) URLs.
       if (ch === '[') {
-        var lm = LINK_RE.exec(s.slice(i, lineEnd(s, i)));
+        var line = s.slice(i, lineEnd(s, i));
+        var lm = LINK_RE.exec(line);
         if (lm) { push({ t: 'link', href: lm[2], v: lm[1] }); i += lm[0].length; continue; }
-        var am = ATT_REF_RE.exec(s.slice(i, lineEnd(s, i)));
+        var fm = matchFileLink(line);
+        if (fm) { push(fm.tok); i += fm.len; continue; }
+        var am = ATT_REF_RE.exec(line);
         if (am) {
           push({ t: 'attref', id: Number(am[1]), name: (am[2] || '').trim(), v: am[0] });
           i += am[0].length;
@@ -1131,6 +1140,17 @@
     return btn;
   }
 
+  function chipOpts(info, onMiddle, defaultFull) {
+    var o = { onMiddle: onMiddle || null };
+    if (defaultFull && typeof info === 'string') { o.tip = o.ariaLabel = info; o.fullTip = true; }
+    else if (info && typeof info === 'object') {
+      if (info.tip) o.tip = info.tip;
+      if (info.ariaLabel) o.ariaLabel = info.ariaLabel;
+      if (defaultFull ? info.fullTip !== false : info.fullTip) o.fullTip = true;
+    }
+    return o;
+  }
+
   // Task and memory chips have distinct micro-icons and pill styling while keeping the arrow.
   function entityChip(tok, ctx, kind, label, open, opts) {
     var o = opts || {};
@@ -1252,53 +1272,33 @@
           break;
         case 'projectref':
           if (!ctx.noRefs && ctx.canJumpProject && ctx.onJumpProject && ctx.canJumpProject(tok.id)) {
-            var pInfo = ctx.projectTip ? ctx.projectTip(tok.id) : null;
-            var pLabel = 'Open project #' + tok.id;
-            var pOpts = { onMiddle: ctx.onMiddleJumpProject || null };
-            if (typeof pInfo === 'string') {
-              pOpts.tip = pInfo;
-              pOpts.ariaLabel = pInfo;
-              pOpts.fullTip = true;
-            } else if (pInfo && typeof pInfo === 'object') {
-              if (pInfo.tip) pOpts.tip = pInfo.tip;
-              if (pInfo.ariaLabel) pOpts.ariaLabel = pInfo.ariaLabel;
-              if (pInfo.fullTip !== false) pOpts.fullTip = true;
-            }
-            parent.appendChild(entityChip(tok, ctx, 'project', pLabel, ctx.onJumpProject, pOpts));
+            parent.appendChild(entityChip(tok, ctx, 'project', 'Open project #' + tok.id, ctx.onJumpProject,
+              chipOpts(ctx.projectTip && ctx.projectTip(tok.id), ctx.onMiddleJumpProject, true)));
           } else appendText(parent, tok.v, ctx);
           break;
         case 'convref':
           if (!ctx.noRefs && ctx.canJumpConv && ctx.onJumpConv && ctx.canJumpConv(tok.id)) {
-            var cInfo = ctx.convTip ? ctx.convTip(tok.id) : null;
-            var cOpts = { onMiddle: ctx.onMiddleJumpConv || null };
-            if (cInfo && typeof cInfo === 'object') {
-              if (cInfo.tip) cOpts.tip = cInfo.tip;
-              if (cInfo.ariaLabel) cOpts.ariaLabel = cInfo.ariaLabel;
-              if (cInfo.fullTip) cOpts.fullTip = true;
-            }
-            parent.appendChild(entityChip(tok, ctx, 'conv', 'Open conversation #' + tok.id, ctx.onJumpConv, cOpts));
+            parent.appendChild(entityChip(tok, ctx, 'conv', 'Open conversation #' + tok.id, ctx.onJumpConv,
+              chipOpts(ctx.convTip && ctx.convTip(tok.id), ctx.onMiddleJumpConv, false)));
           } else appendText(parent, tok.v, ctx);
           break;
         case 'taskref':
           if (ctx.onJumpTask && !ctx.noRefs) {
-            var tInfo = ctx.taskTip ? ctx.taskTip(tok.id) : null;
-            var tLabel = 'Open task #' + tok.id;
-            var tOpts = { onMiddle: ctx.onMiddleJumpTask || null };
-            if (typeof tInfo === 'string') {
-              tOpts.tip = tInfo;
-              tOpts.ariaLabel = tInfo;
-              tOpts.fullTip = true;
-            } else if (tInfo && typeof tInfo === 'object') {
-              if (tInfo.tip) tOpts.tip = tInfo.tip;
-              if (tInfo.ariaLabel) tOpts.ariaLabel = tInfo.ariaLabel;
-              if (tInfo.fullTip !== false) tOpts.fullTip = true;
-            }
-            parent.appendChild(entityChip(tok, ctx, 'task', tLabel, ctx.onJumpTask, tOpts));
+            parent.appendChild(entityChip(tok, ctx, 'task', 'Open task #' + tok.id, ctx.onJumpTask,
+              chipOpts(ctx.taskTip && ctx.taskTip(tok.id), ctx.onMiddleJumpTask, true)));
           } else appendText(parent, tok.v, ctx);
           break;
         case 'attref':
           if (ctx.onOpenAttachment && !ctx.noRefs) parent.appendChild(attChip(tok, ctx));
           else appendText(parent, tok.v, ctx);
+          break;
+        case 'file':
+          n = ctx.renderFile && !ctx.noRefs ? ctx.renderFile(tok, ctx.fileIndex++) : null;
+          if (!n) {
+            n = el(doc, 'span', 'md-code md-file');
+            n.textContent = tok.short;
+          }
+          parent.appendChild(n);
           break;
         case 'link':
           n = el(doc, 'a', 'md-link');
@@ -1811,7 +1811,8 @@
     var doc = o.document || root.document;
     if (!doc) throw new Error('LyraMarkdown.render needs a document');
     return {
-      doc: doc, katex: o.katex || null, qIndex: 0, hashIndex: 0, renderHash: o.renderHash,
+      doc: doc, katex: o.katex || null, qIndex: 0, hashIndex: 0, fileIndex: 0,
+      renderHash: o.renderHash, renderFile: typeof o.renderFile === 'function' ? o.renderFile : null,
       questions: typeof o.questions === 'function' ? o.questions : null,
       mentions: Array.isArray(o.mentions) ? o.mentions.map(function (x) { return String(x).toLowerCase(); }) : null,
       onJumpMessage: typeof o.onJumpMessage === 'function' ? o.onJumpMessage : null,

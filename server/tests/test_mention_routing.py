@@ -50,7 +50,9 @@ class MentionFallbackTests(ServerCase):
         self.assertEqual(message['mentions'], case['deliveries'])
         self.assertEqual([d['handle'] for d in message['deliveries']], case['deliveries'])
 
-    invite = self.api(owner, 'POST', 'admin/guests/invites', {'project_ids': [project['id']]})
+    invite = self.api(owner, 'POST', 'admin/guests/invites', {
+      'project_ids': [project['id']], 'can_message_agents': True,
+    })
     guest = Client(self.base)
     self.api(guest, 'POST', 'auth/guest/signup', {'code': invite['code'], 'username': 'guest-reader', 'password': PASSWORD})
     body = '> @reader'

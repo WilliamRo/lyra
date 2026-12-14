@@ -301,6 +301,51 @@ class Releases(Isolated, unittest.TestCase):
                         proc.kill()
                         proc.wait(timeout=10)
 
+    def test_finish_restart_recovers_original_even_when_dying_predecessor_still_serves(self):
+        self.install()
+        original = release.read_pointers(self.state)
+        v2_pin = release.stage(self.repo, "v2", self.v2, self.state / "release")
+        pending = {
+            "active": v2_pin,
+            "previous": original["active"],
+            "activation": "act-v2",
+            "before_restart": original,
+            "rolling_back": False,
+            "was_serving": True,
+        }
+
+        # Default restart=None path: dying predecessor still answers is_serving(root, original) == True,
+        # yet recovery restart_service(root, original, ...) MUST still run.
+        release.write_pointers(self.state, pending)
+        err37 = subprocess.CalledProcessError(37, ["launchctl", "bootstrap"])
+        with patch.object(release, "is_serving", side_effect=lambda _root, ptrs: ptrs == original), \
+                patch.object(release, "restart_service", side_effect=[err37, None]) as rec:
+            with self.assertRaises(subprocess.CalledProcessError):
+                release.finish_restart(self.state, pending, None, service_name="org.lyra.legatus.alt")
+        self.assertEqual(rec.call_args_list, [
+            call(self.state, pending, service_name="org.lyra.legatus.alt"),
+            call(self.state, original, service_name="org.lyra.legatus.alt"),
+        ])
+        self.assertEqual(release.read_pointers(self.state), original)
+
+        # Custom restart callback path preserves second callback semantics even when is_serving returns True.
+        release.write_pointers(self.state, pending)
+        custom_restart = Mock(side_effect=[RuntimeError("mid-teardown"), None])
+        with patch.object(release, "is_serving", side_effect=lambda _root, ptrs: ptrs == original):
+            with self.assertRaisesRegex(RuntimeError, "mid-teardown"):
+                release.finish_restart(self.state, pending, custom_restart)
+        self.assertEqual(custom_restart.call_count, 2)
+        self.assertEqual(release.read_pointers(self.state), original)
+
+        # When recovery also fails, ValueError chains back to the initial restart error.
+        release.write_pointers(self.state, pending)
+        with patch.object(release, "is_serving", side_effect=lambda _root, ptrs: ptrs == original), \
+                patch.object(release, "restart_service", side_effect=[err37, TimeoutError("stuck")]):
+            with self.assertRaisesRegex(ValueError, "previous pointer restored, recovery failed") as ctx:
+                release.finish_restart(self.state, pending, None)
+        self.assertIs(ctx.exception.__cause__, err37)
+        self.assertEqual(release.read_pointers(self.state), original)
+
 
 class Roster(Isolated, unittest.TestCase):
     def test_empty_roster_can_be_listed_but_cannot_start_a_host(self):

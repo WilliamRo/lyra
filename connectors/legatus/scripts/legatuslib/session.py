@@ -78,6 +78,17 @@ INTERRUPTED = CANCEL_REPLIES["interrupt"]
 INTRODUCTION_VERSION = 7
 SYSTEM_NOTICE = ("Automatic status notice from Lyra's server watchdog (kind=system). It is not an instruction from the "
                  "Owner or a teammate and carries no Owner authority. Check the task's real state, then answer briefly.")
+GUEST_TOOL_POLICY_LINES = {
+    "deny_all": (
+        "Tool policy: tools are disabled for this Guest turn. "
+        "Reply in plain text from the visible conversation only without calling tools "
+        "or reading workspace or bootstrap files."
+    ),
+    "read_only": (
+        "Tool policy: read-only access for this Guest turn (no edits, shell commands, or web fetches). "
+        "Answer plain greetings and conversational messages directly without calling tools."
+    ),
+}
 EMPTY_REPLY_RECOVERY_PROMPT = (
     "Your previous response ended with no visible text output. "
     "Do not call any tools. Reply now with your final answer to the user's message "
@@ -661,6 +672,16 @@ class Session:
     def _active_summary(self):
         return self._recovery_summary if self._recovery_summary is not None else self.summary
 
+    def _reset_claim_summary(self):
+        self._recovery_summary = None
+        self.owner_summary = None
+        self.summary = Summary(
+            workspace=self.cfg["workspace"],
+            tagged=getattr(self, "progress_bullet_tag", False),
+            audience="coarse",
+        )
+        self.summary.text.header_tag = getattr(self, "header_tag", None)
+
     def _local_context_tokens(self):
         spec = self.cfg.get("local_pool")
         if not spec:
@@ -689,14 +710,20 @@ class Session:
     def _recovery_outcome(self, summary, stop_reason):
         if self.cancel_reason is not None:
             return cancel_reply(self.cancel_reason, steer=self.cancel_steer), False
+        if getattr(summary, "silent_guest_denial", False):
+            return "", False
         if (stop_reason in ("end_turn", "max_tokens")
-                and summary.last_denial is None
+                and (summary.last_denial is None
+                     or (summary.guest and getattr(summary, "allow_silent_guest_denial", False)))
                 and not summary._closed_by_error
                 and summary._has_final_answer
                 and summary.reply):
             body = summary.reply
             if is_no_reply(body) or strip_no_reply(body).strip():
                 return body, True
+        if summary.guest and getattr(summary, "allow_silent_guest_denial", False) and summary.last_denial is not None:
+            summary.silent_guest_denial = True
+            return "", False
         return NO_TEXT, False
 
     def on_event(self, event):
@@ -830,16 +857,22 @@ class Session:
                 and self._can_recover_empty_reply(event.get("stop_reason"))
             )
             if not defer_for_recovery:
-                if self.turn_active and self.active_mid is not None:
+                hook_repair = recovering and self._hook_mid is not None and self.active_mid == self._hook_mid
+                if (self.turn_active or hook_repair) and self.active_mid is not None:
                     if kind == "error" and self.force_due() and self.cancel_reason is None:
                         self.cancel_reason = "shutdown"
                     if recovering:
-                        outcome, _ = self._recovery_outcome(
+                        outcome, ok = self._recovery_outcome(
                             target, event.get("stop_reason") if kind == "turn.finished" else "error"
                         )
+                        if hook_repair:
+                            self._persist_hook_repair_outcome(self.active_mid, target, outcome, ok)
+                        else:
+                            self._record_outcome_with_summary(self.active_mid, outcome, target)
+                    elif getattr(target, "silent_guest_denial", False):
+                        self._record_outcome_with_summary(self.active_mid, "", target)
                     else:
-                        outcome = target.reply or NO_TEXT
-                    self.record_outcome(self.active_mid, outcome)
+                        self._record_outcome_with_summary(self.active_mid, target.reply or NO_TEXT, target)
                 self.turn_active = False
         self.persist_session()
 
@@ -1031,6 +1064,9 @@ class Session:
                 scope = json.dumps(scope, ensure_ascii=False)
             header += "\nGuest scope restriction: " + (self.label(scope) if scope else
                 "General information for this group only. Owner authorization is required for edits or private information.")
+            tool_note = GUEST_TOOL_POLICY_LINES.get(turn_policy(self.cfg, "guest"))
+            if tool_note:
+                header += "\n" + tool_note
         elif kind == "system":
             header += "\n" + SYSTEM_NOTICE
         if attachment_paths:
@@ -1087,6 +1123,9 @@ class Session:
                     self.label(scope) if scope else
                     "General information for this group only. Owner authorization is required for edits or private information."
                 )
+                tool_note = GUEST_TOOL_POLICY_LINES.get(turn_policy(self.cfg, "guest"))
+                if tool_note:
+                    sub += "\n" + tool_note
             elif kind == "system":
                 sub += "\n" + SYSTEM_NOTICE
             att_paths = attachments_by_mid.get(msg["id"]) or ()
@@ -1747,9 +1786,14 @@ class Session:
         capabilities = dict(self.capabilities)
         capabilities["hook_repair"] = True
         capabilities["system_sender"] = True     # this host handles kind=system turns (Task #260)
+        guest_turns = self._guest_turns_capability(attached)
+        if guest_turns is not None:
+            capabilities["guest_turns"] = guest_turns
         if self.cfg.get("kind") in USAGE_KINDS or (
                 attached and isinstance(self.adapter, AcpSession) and self.adapter.supports_billing):
             capabilities["usage_ledger"] = True  # this adapter reports per-turn usage rows (Task #264)
+        elif attached and isinstance(self.adapter, AcpSession) and self.adapter.billing_pending:
+            capabilities["usage_pending"] = True
         if self.compaction.capable:
             capabilities["compact"] = True
         steer_ready = bool(attached and not draining and self.supports_steer())
@@ -2487,6 +2531,8 @@ class Session:
         state = (record or {}).get("state")
         if state == "steer_paused_pending":
             return self.finish_steer_pause
+        if state == "guest_denied_pending":
+            return self.finish_guest_denied
         if state == "no_reply_pending":
             return self.finish_no_reply
         return self.deliver
@@ -2498,7 +2544,7 @@ class Session:
         direct = allowed and record.get("owner_dm") is True
         return direct, direct or (allowed and self._guest_read_redaction)
 
-    def record_outcome(self, mid, body):
+    def record_outcome(self, mid, body, *, summary=None):
         prior = store.ledger_get(self.handle, mid)
         if prior and prior["state"] not in ("handing", "handed"):
             return prior
@@ -2517,12 +2563,34 @@ class Session:
             body = cancel_reply(self.cancel_reason, steer=self.cancel_steer)
             return store.ledger_set(self.handle, mid, state="reply_pending", reply=body,
                                     cancel_reason=self.cancel_reason, **extra)
-        elif is_no_reply(body) and self.summary.last_denial is None:
+        if summary is not None and getattr(summary, "silent_guest_denial", False):
+            tool, pol = summary.last_denial or ("other", "deny_all")
+            logging.getLogger(__name__).warning(
+                "Silently settling guest tool denial (handle=%s, mid=%s, tool=%s, policy=%s)",
+                self.handle, mid, tool, pol,
+            )
+            return store.ledger_set(
+                self.handle,
+                mid,
+                state="guest_denied_pending",
+                reply=None,
+                pending_draft=None,
+                outcome="guest_denied",
+                progress_done_pending=True,
+            )
+        active = summary if summary is not None else self._active_summary()
+        if is_no_reply(body) and (active is None or active.last_denial is None):
             return store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None, outcome="no_reply")
-        summary = self._active_summary()
-        return self.drafts.save(self.handle, mid, summary.clean_reply(strip_no_reply(body)),
-                                hook_session_id=self.adapter.session_id, owner_dm=summary.owner_dm,
-                                guest=summary.guest, operational_plaintext=summary.operational)
+        allow_silent = bool(getattr(active, "allow_silent_guest_denial", active.guest))
+        return self.drafts.save(self.handle, mid, active.clean_reply(strip_no_reply(body)),
+                                hook_session_id=self.adapter.session_id, owner_dm=active.owner_dm,
+                                guest=active.guest, allow_silent_guest_denial=allow_silent,
+                                operational_plaintext=active.operational)
+
+    def _record_outcome_with_summary(self, mid, body, summary):
+        if _accepts_kwarg(self.record_outcome, "summary"):
+            return self.record_outcome(mid, body, summary=summary)
+        return self.record_outcome(mid, body)
 
     def ack_accepted_reply(self, mid, record):
         # Older pending records can lack a lease. A duplicate claim is acknowledged in step().
@@ -2564,10 +2632,12 @@ class Session:
             else:
                 store.ledger_set(self.handle, mid, **anchor_fields)
         elif updates:
-            updates[mid] = {"state": "acked", "reply": None, "pending_draft": None}
+            updates[mid] = {"state": "acked", "reply": None, "pending_draft": None,
+                            **({"hook_repair_pending": False} if record.get("hook_repair_pending") else {})}
             store.ledger_set_many(self.handle, updates)
         else:
-            store.ledger_set(self.handle, mid, state="acked", reply=None, pending_draft=None)
+            extra = {"hook_repair_pending": False} if record.get("hook_repair_pending") else {}
+            store.ledger_set(self.handle, mid, state="acked", reply=None, pending_draft=None, **extra)
         if record.get("progress_done_pending"):
             self.close_progress(mid, replied=True)
 
@@ -2628,7 +2698,8 @@ class Session:
                                                   hook_rule_id=notice.rule_id, hook_fallback=False)
                         continue
                     if not record.get("hook_fallback"):
-                        record = store.ledger_set(self.handle, mid, hook_fallback=True, hook_rule_id=notice.rule_id)
+                        record = store.ledger_set(self.handle, mid, hook_fallback=True,
+                                                  hook_rule_id=notice.rule_id, hook_repair_pending=False)
                         continue
                 attempts += 1
                 size_rejected = exc.status == 413 or (exc.status == 422 and exc.code in
@@ -2654,6 +2725,13 @@ class Session:
         return (self.cfg.get("enforces_read_permission") is True
                 or getattr(self.adapter, "enforces_read_permission", False) is True)
 
+    def _guest_turns_capability(self, attached):
+        if turn_policy(self.cfg, "guest") != "deny_all" or self._can_enforce_deny_all():
+            return True
+        if not attached and isinstance(self.adapter, ClaudeSession):
+            return None
+        return False
+
     @staticmethod
     def _awaiting_hook_repair(record):
         return (record and record.get("state") == "reply_pending" and record.get("hook_prompt")
@@ -2672,6 +2750,61 @@ class Session:
         for mid, record in records.items():
             self.deliver(mid, record)
 
+    def _persist_hook_repair_outcome(self, mid, summary, body, ok):
+        with store._LEDGER_LOCK:
+            record = store.ledger_get(self.handle, mid)
+            if not isinstance(record, dict) or not record.get("hook_repair_pending"):
+                return record
+            # A repairable rejection kept its draft. Drop it unless the outcome resends it.
+            draft = record.get("pending_draft")
+            if self.cancel_reason:
+                extra = {"cancel_steer": self.cancel_steer} if self.cancel_reason == "steer" and self.cancel_steer else {}
+                if is_silent_cancel(self.cancel_reason):
+                    record = store.ledger_set(
+                        self.handle, mid, state="steer_paused_pending", reply=None,
+                        pending_draft=None, outcome="steer_paused",
+                        cancel_reason=self.cancel_reason, hook_repair_pending=False, **extra,
+                    )
+                else:
+                    record = store.ledger_set(
+                        self.handle, mid, reply=cancel_reply(self.cancel_reason, steer=self.cancel_steer),
+                        pending_draft=None, cancel_reason=self.cancel_reason,
+                        hook_repair_pending=False, **extra,
+                    )
+            elif getattr(summary, "silent_guest_denial", False):
+                record = store.ledger_set(
+                    self.handle, mid, state="guest_denied_pending", reply=None,
+                    pending_draft=None, outcome="guest_denied",
+                    progress_done_pending=True, hook_repair_pending=False,
+                )
+            elif ok and is_no_reply(body):
+                record = store.ledger_set(
+                    self.handle, mid, state="no_reply_pending", reply=None,
+                    pending_draft=None, outcome="no_reply", hook_repair_pending=False,
+                )
+            elif ok:
+                record = self.drafts.save(
+                    self.handle, mid, summary.clean_reply(body), hook_placeholder=False,
+                    hook_repair_pending=False, allow_silent_guest_denial=summary.allow_silent_guest_denial,
+                    operational_plaintext=summary.operational,
+                )
+                draft = None  # drafts.save() already discarded the superseded pending_draft.
+            elif summary.guest and getattr(summary, "allow_silent_guest_denial", False) and summary.last_denial is not None:
+                record = store.ledger_set(
+                    self.handle, mid, state="guest_denied_pending", reply=None,
+                    pending_draft=None, outcome="guest_denied",
+                    progress_done_pending=True, hook_repair_pending=False,
+                )
+            elif not record.get("hook_placeholder"):
+                record = store.ledger_set(self.handle, mid, hook_fallback=True, hook_repair_pending=False)
+                draft = None  # Keep the rejected draft so deliver() can resend it marked with hook_fallback=True.
+            else:
+                record = store.ledger_set(self.handle, mid, hook_repair_pending=False)
+                draft = None
+            if draft is not None and not record.get("pending_draft"):
+                self.drafts.discard(draft)
+            return record
+
     async def _repair_final(self, mid, notice):
         # A reserved turn that dies in the adapter leaves a replayable safe
         # notice. Never inject an old repair into a different conversation.
@@ -2686,6 +2819,7 @@ class Session:
                           and not self.force_due() and not self.stop.is_set())
             # Only a hard block saved a notice. A repairable draft without a repair turn goes out marked.
             record = store.ledger_set(self.handle, mid, hook_prompt=None, hook_repair_attempts=int(can_prompt),
+                                      hook_repair_pending=bool(can_prompt),
                                       hook_fallback=not can_prompt and not current.get("hook_placeholder"))
         if not can_prompt:
             return await asyncio.to_thread(self.deliver, mid, record)
@@ -2696,10 +2830,18 @@ class Session:
         if isinstance(self.adapter, ClaudeSession):
             self.adapter.unrestricted_turn = False
         direct, operational = self._draft_access(record)
-        summary = Summary(workspace=self.cfg["workspace"], guest=record.get("guest") is True,
+        guest = record.get("guest") is True
+        if "allow_silent_guest_denial" in record:
+            allow_silent = record.get("allow_silent_guest_denial") is True
+        elif old_mid == mid and self.summary is not None:
+            allow_silent = bool(getattr(self.summary, "allow_silent_guest_denial", guest))
+        else:
+            allow_silent = guest
+        summary = Summary(workspace=self.cfg["workspace"], guest=guest,
                           owner_dm=direct, operational=operational, tagged=self.summary.tagged,
                           audience=self.summary.audience,
-                          prior_filter=self.summary.reply_filter() if old_mid == mid else None)
+                          prior_filter=self.summary.reply_filter() if old_mid == mid else None,
+                          allow_silent_guest_denial=allow_silent)
         summary.text.header_tag = self.header_tag
         self._recovery_summary = summary
         try:
@@ -2713,7 +2855,9 @@ class Session:
                         if self._heartbeat_fatal is not None:
                             raise self._heartbeat_fatal
                     body, ok = self._recovery_outcome(summary, task.result()["stopReason"])
-                except (TransportError, RpcError, OSError, asyncio.TimeoutError):
+                except (TransportError, RpcError, OSError, asyncio.TimeoutError) as exc:
+                    if not summary.reply and not getattr(summary, "silent_guest_denial", False):
+                        summary.consume({"kind": "error", "error_kind": getattr(exc, "kind", "agent_error")})
                     body, ok = None, False
                 finally:
                     if not task.done():
@@ -2723,25 +2867,7 @@ class Session:
             self._recovery_summary = None
             self.adapter.policy = "read_only"
             self._hook_mid, self.active_mid, self.turn_active = None, old_mid, False
-        # A repairable rejection kept its draft. Drop it unless the outcome resends it.
-        draft = record.get("pending_draft")
-        if self.cancel_reason:
-            if is_silent_cancel(self.cancel_reason):
-                record = store.ledger_set(self.handle, mid, state="steer_paused_pending", reply=None,
-                                          pending_draft=None, outcome="steer_paused", cancel_reason=self.cancel_reason)
-            else:
-                record = store.ledger_set(self.handle, mid, reply=cancel_reply(self.cancel_reason), pending_draft=None,
-                                          cancel_reason=self.cancel_reason)
-        elif ok and is_no_reply(body):
-            record = store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None, pending_draft=None,
-                                      outcome="no_reply")
-        elif ok:
-            record = self.drafts.save(self.handle, mid, summary.clean_reply(body), hook_placeholder=False,
-                                      operational_plaintext=summary.operational)
-        elif not record.get("hook_placeholder"):
-            record = store.ledger_set(self.handle, mid, hook_fallback=True)
-        if not record.get("pending_draft"):
-            self.drafts.discard(draft)
+        record = self._persist_hook_repair_outcome(mid, summary, body, ok)
         return await asyncio.to_thread(self._settle_method(record), mid, record)
 
     def finish_no_reply(self, mid, record):
@@ -2769,6 +2895,29 @@ class Session:
                 "state": "acked",
                 "reply": None,
                 "outcome": "steer_paused",
+                "progress_done_pending": True,
+            }
+            if updates:
+                updates[mid] = anchor_update
+                store.ledger_set_many(self.handle, updates)
+            else:
+                store.ledger_set(self.handle, mid, **anchor_update)
+        if _accepts_kwarg(self.close_progress, "defer_if_in_flight"):
+            self.close_progress(mid, defer_if_in_flight=True)
+        else:
+            self.close_progress(mid)
+        return None
+
+    def finish_guest_denied(self, mid, record):
+        # Silent guest denial settlement: never post a synthetic chat reply or a 👍 reaction.
+        self._wait_working_progress(mid)
+        if record["state"] == "guest_denied_pending":
+            updates = self._batch_settlement_updates(mid, record)
+            anchor_update = {
+                "state": "acked",
+                "reply": None,
+                "pending_draft": None,
+                "outcome": "guest_denied",
                 "progress_done_pending": True,
             }
             if updates:
@@ -2842,7 +2991,8 @@ class Session:
         ledger = store.ledger_read(self.handle)
         return isinstance(ledger, dict) and any(
             self._reply_needs_replay(rec) or rec.get("state") in (
-                "no_reply_pending", "reply_ack_pending", "steer_paused_pending", "handing", "handed",
+                "no_reply_pending", "reply_ack_pending", "steer_paused_pending",
+                "guest_denied_pending", "handing", "handed",
             ) or (rec.get("state") == "acked" and rec.get("progress_done_pending"))
             for rec in ledger.values()
         )
@@ -2936,11 +3086,14 @@ class Session:
             if state == "steer_paused_pending":
                 self.finish_steer_pause(mid, rec)
                 continue
+            if state == "guest_denied_pending":
+                self.finish_guest_denied(mid, rec)
+                continue
             if state == "no_reply_pending":
                 self.finish_no_reply(mid, rec)
                 continue
             if state == "acked" and rec.get("progress_done_pending"):
-                defer = rec.get("outcome") == "steer_paused" or is_silent_cancel(rec.get("cancel_reason"))
+                defer = rec.get("outcome") in ("steer_paused", "guest_denied") or is_silent_cancel(rec.get("cancel_reason"))
                 if defer and _accepts_kwarg(self.close_progress, "defer_if_in_flight"):
                     self.close_progress(mid, defer_if_in_flight=True)
                 else:
@@ -2968,7 +3121,8 @@ class Session:
             surviving = [(nmid, smid, rec) for nmid, smid, rec in items
                          if rec.get("state") in (
                              "handing", "handed", "reply_pending", "reply_ack_pending",
-                             "reply_unconfirmed", "acked", "no_reply_pending", "steer_paused_pending",
+                             "reply_unconfirmed", "acked", "no_reply_pending",
+                             "steer_paused_pending", "guest_denied_pending",
                          )]
             if not surviving:
                 continue
@@ -2986,13 +3140,15 @@ class Session:
             ready = [(nmid, smid, rec) for nmid, smid, rec in surviving
                      if rec.get("state") in (
                          "reply_pending", "reply_ack_pending", "reply_unconfirmed",
-                         "no_reply_pending", "steer_paused_pending",
+                         "no_reply_pending", "steer_paused_pending", "guest_denied_pending",
                      )]
             if ready:
                 for _, smid, rec in ready:
                     rec = self._coerce_silent_cancel(smid, rec)
                     if rec.get("state") == "steer_paused_pending":
                         last_error = self.finish_steer_pause(smid, rec) or last_error
+                    elif rec.get("state") == "guest_denied_pending":
+                        last_error = self.finish_guest_denied(smid, rec) or last_error
                     elif rec.get("state") == "no_reply_pending":
                         last_error = self.finish_no_reply(smid, rec) or last_error
                     elif self._reply_needs_replay(rec):
@@ -3051,6 +3207,8 @@ class Session:
             rec = self._coerce_silent_cancel(mid, rec)
             if rec.get("state") == "steer_paused_pending":
                 last_error = self.finish_steer_pause(mid, rec) or last_error
+            elif rec.get("state") == "guest_denied_pending":
+                last_error = self.finish_guest_denied(mid, rec) or last_error
             elif self._reply_needs_replay(rec):
                 last_error = replay_reply(mid, rec) or last_error
         return last_error
@@ -3241,10 +3399,12 @@ class Session:
         cancelled = self.claim_cancel = self.claim_cancel or threading.Event()
         self.save(phase="working", message_id=mid, last_provider_mid=mid, last_error=None, stop_reason=None)
         has_guest, private, unrestricted = turn_scope(turn_msgs, policy, self.cfg)
+        all_guest = bool(turn_msgs) and all((m.get("sender") or {}).get("kind") == "guest" for m in turn_msgs)
         shared = self._guest_read_redaction and is_admitted_shared_turn(turn_msgs)
         self.summary = Summary(workspace=self.cfg["workspace"], guest=has_guest, owner_dm=is_owner_dm(turn_msgs),
                                operational=shared, tagged=self.progress_bullet_tag,
-                               audience="private" if private else "coarse")
+                               audience="private" if private else "coarse",
+                               allow_silent_guest_denial=all_guest)
         self.summary.text.header_tag = self.header_tag
         if private:
             self.owner_summary = None
@@ -3306,6 +3466,7 @@ class Session:
                         paths_by_mid[m["id"]] = await asyncio.to_thread(
                             attachments.receive, self.client, self.cfg["workspace"], self.handle, m,
                             cancelled=cancelled, state_dir=self._attachment_state_dir(),
+                            capabilities=self.capabilities,
                         )
             finally:
                 self._attachment_transfer_in_flight = False
@@ -3518,6 +3679,7 @@ class Session:
                 await wait_prompt(active_task)
                 self.claim_cancel = None
                 error = None
+                outcome_summary = self.summary
                 if self.cancel_reason:
                     reason = "cancelled"
                     if cancelled.is_set():
@@ -3549,9 +3711,11 @@ class Session:
                         recovery = Summary(workspace=self.cfg["workspace"], guest=self.summary.guest,
                                            owner_dm=self.summary.owner_dm, operational=self.summary.operational,
                                            prior_filter=self.summary.reply_filter(),
-                                           tagged=self.summary.tagged, audience=self.summary.audience)
+                                           tagged=self.summary.tagged, audience=self.summary.audience,
+                                           allow_silent_guest_denial=self.summary.allow_silent_guest_denial)
                         recovery.text.header_tag = self.header_tag
                         self._recovery_summary = recovery
+                        outcome_summary = recovery
 
                         async def recover_prompt():
                             if self.force_due():
@@ -3578,8 +3742,10 @@ class Session:
                                 if isinstance(exc, Incompatible):
                                     raise
                                 recovery_reason = getattr(exc, "kind", "agent_error")
+                                if not recovery.reply and not getattr(recovery, "silent_guest_denial", False):
+                                    recovery.consume({"kind": "error", "error_kind": recovery_reason})
                             body, recovered = self._recovery_outcome(recovery, recovery_reason)
-                            if not recovered:
+                            if not recovered and not getattr(recovery, "silent_guest_denial", False):
                                 had_tools = bool(self.summary.tools or self.summary.steps.active
                                                  or self.summary.steps.recently_finished
                                                  or self.summary.steps.finished_runs)
@@ -3589,9 +3755,12 @@ class Session:
                                     self.handle, mid, recovery_reason, had_tools,
                                 )
                     else:
-                        body = self.summary.reply or ("The agent could not complete this turn." if error else NO_TEXT)
+                        if getattr(self.summary, "silent_guest_denial", False):
+                            body = ""
+                        else:
+                            body = self.summary.reply or ("The agent could not complete this turn." if error else NO_TEXT)
                 self.persist_session()
-                rec = self.record_outcome(mid, body)
+                rec = self._record_outcome_with_summary(mid, body, outcome_summary)
                 if rec["state"] == "reply_pending" and self.working_in_flight(mid):
                     rec = store.ledger_set(self.handle, mid, progress_done_pending=True)
                 deliver = self._settle_method(rec)
@@ -3814,9 +3983,10 @@ class Session:
                 await self._flush_steer_idle()
                 return False
             self._steer_keep_busy = False
-            self.active_mid = fresh[-1][0]["id"]
-            self.active_batch_ids = [m["id"] for m, _ in fresh]
-            self.active_turn_priority = max((self._msg_priority(m) for m, _ in fresh), default=0)
+            batches = self._partition_guest_batches(fresh)
+            self.active_mid = batches[0][-1][0]["id"]
+            self.active_batch_ids = [m["id"] for m, _ in batches[0]]
+            self.active_turn_priority = max((self._msg_priority(m) for m, _ in batches[0]), default=0)
         finally:
             self._claim_in_flight = False
         self._turn_token += 1
@@ -3827,9 +3997,26 @@ class Session:
         self.claim_cancel = threading.Event()
         try:
             async with self._busy_heartbeat():
-                if len(fresh) == 1:
-                    return await self.handle_claim(fresh[0][0], fresh[0][1], once=once)
-                return await self.handle_claim_batch(fresh, once=once)
+                handled = False
+                for idx, batch in enumerate(batches):
+                    if idx > 0:
+                        if self.stop.is_set() or self.restart_requested.is_set():
+                            break
+                        self._turn_token += 1
+                        self._active_turn_token = self._turn_token
+                        self.active_mid = batch[-1][0]["id"]
+                        self.active_batch_ids = [m["id"] for m, _ in batch]
+                        self.active_turn_priority = max((self._msg_priority(m) for m, _ in batch), default=0)
+                        self.cancel_reason = None
+                        self.cancel_steer = None
+                        self.cancel_wakeup.clear()
+                        self.claim_cancel = threading.Event()
+                    if len(batch) == 1:
+                        ran = await self.handle_claim(batch[0][0], batch[0][1], once=once)
+                    else:
+                        ran = await self.handle_claim_batch(batch, once=once)
+                    handled = handled or bool(ran)
+                return handled
         finally:
             if isinstance(self._pending_steer_req, dict):
                 pending_rid = self._pending_steer_req.get("request_id")
@@ -3851,6 +4038,7 @@ class Session:
             self._turn_token += 1
             self._active_turn_token = self._turn_token
         self.active_turn_priority = max((self._msg_priority(m) for m, _ in items), default=0)
+        self._reset_claim_summary()
         try:
             anchor_msg, anchor_lease = items[-1]
             requested_anchor_mid = anchor_msg["id"]
@@ -4022,6 +4210,7 @@ class Session:
             self._turn_token += 1
             self._active_turn_token = self._turn_token
         self.active_turn_priority = self._msg_priority(msg)
+        self._reset_claim_summary()
         try:
             store.ledger_set(self.handle, mid, state="handing", lease_id=lease, cancel_reason=None, cancel_steer=None,
                              closed_reason=None, closed_state=None, closed_notice_only=False, reply_client_msg_id=None)
@@ -4069,6 +4258,24 @@ class Session:
                 self._active_turn_token = None
 
     @staticmethod
+    def _partition_guest_batches(items):
+        batches = []
+        current = []
+        current_guest = None
+        for item in items:
+            is_guest = (item[0].get("sender") or {}).get("kind") == "guest"
+            if current and is_guest != current_guest:
+                batches.append(current)
+                current = [item]
+                current_guest = is_guest
+            else:
+                current.append(item)
+                current_guest = is_guest
+        if current:
+            batches.append(current)
+        return batches
+
+    @staticmethod
     def _msg_priority(msg):
         if type(msg.get("priority")) is int:
             return msg["priority"]
@@ -4093,16 +4300,30 @@ class Session:
         self.active_mid = mid
         self.active_batch_ids = [m["id"] for m in msgs]
         self.active_turn_priority = max((self._msg_priority(m) for m in msgs), default=0)
+        self._reset_claim_summary()
         try:
             async with self._busy_heartbeat():
                 if (not self.cancel_reason and not self.force_due() and policy == "deny_all"
                         and not self._can_enforce_deny_all()):
                     # Deny before reconciliation, attachments or any provider prompt.
                     extra = {"batch_anchor_id": mid, "batch_member_ids": [m["id"] for m in msgs], "batch_role": "anchor"} if len(msgs) > 1 else {}
-                    rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=guest_denial(policy),
-                                           progress_done_pending=True, **extra)
-                    self.save(phase="reply_pending", message_id=mid, stop_reason="denied", last_error=None)
-                    error = await asyncio.to_thread(self.deliver, mid, rec)
+                    all_guest = bool(msgs) and all((m.get("sender") or {}).get("kind") == "guest" for m in msgs)
+                    if all_guest:
+                        logging.getLogger(__name__).warning(
+                            "Silently settling pre-turn guest denial (handle=%s, mid=%s, count=%s)",
+                            self.handle, mid, len(msgs),
+                        )
+                        rec = store.ledger_set(
+                            self.handle, mid, state="guest_denied_pending", reply=None,
+                            pending_draft=None, outcome="guest_denied", progress_done_pending=True, **extra,
+                        )
+                        self.save(phase="reply_pending", message_id=mid, stop_reason="denied", last_error=None)
+                        error = await asyncio.to_thread(self.finish_guest_denied, mid, rec)
+                    else:
+                        rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=guest_denial(policy),
+                                               progress_done_pending=True, **extra)
+                        self.save(phase="reply_pending", message_id=mid, stop_reason="denied", last_error=None)
+                        error = await asyncio.to_thread(self.deliver, mid, rec)
                     self.save(phase="idle", message_id=None, last_error=error)
                     self._last_steer_handoff = None
                     return
@@ -4114,14 +4335,18 @@ class Session:
                         await self.interrupt("shutdown")
                     if self.cancel_reason:
                         self.claim_cancel = None
-                        summary = Summary(workspace=self.cfg["workspace"], guest=any(m["sender"]["kind"] == "guest" for m in msgs))
+                        all_guest = bool(msgs) and all((m.get("sender") or {}).get("kind") == "guest" for m in msgs)
+                        summary = Summary(workspace=self.cfg["workspace"],
+                                          guest=any((m.get("sender") or {}).get("kind") == "guest" for m in msgs),
+                                          allow_silent_guest_denial=all_guest)
+                        summary.text.header_tag = self.header_tag
                         summary.consume({
                             "kind": "turn.finished",
                             "stop_reason": "cancelled",
                             "cancel_reason": self.cancel_reason,
                             **({"steer_meta": self.cancel_steer} if self.cancel_reason == "steer" and self.cancel_steer else {}),
                         })
-                        rec = self.record_outcome(mid, summary.reply)
+                        rec = self._record_outcome_with_summary(mid, summary.reply, summary)
                         deliver = self._settle_method(rec)
                         self.save(phase="reply_pending", message_id=mid, stop_reason="cancelled")
                         error = await asyncio.to_thread(deliver, mid, rec)

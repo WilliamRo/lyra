@@ -1112,8 +1112,25 @@ class ServiceOwnershipAndHelpersTests(Isolated, unittest.TestCase):
         target = {"target_tag": "live-20261213-2", "root_tree": "b" * 40, "legatus_tree": "c" * 40, "legatus_epoch": 2}
 
         # macOS helper spawn creates LaunchAgents dir & 0600 plist, and cleanup deletes it.
+        mac_state = {"loaded": True}
+        seen = []
+
+        def fake_mac_exec(cmd, check=True, timeout=30):
+            seen.append(cmd)
+            if cmd == ["launchctl", "print", "gui/501"]:
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd == ["launchctl", "print", "gui/501/org.lyra.legatus.alt.upgrade"]:
+                return subprocess.CompletedProcess(cmd, 0 if mac_state["loaded"] else 113, b"", b"")
+            if cmd == ["launchctl", "bootout", "gui/501/org.lyra.legatus.alt.upgrade"]:
+                mac_state["loaded"] = False
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd[:2] == ["launchctl", "bootstrap"]:
+                mac_state["loaded"] = True
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            raise AssertionError(f"unexpected launchctl call: {cmd}")
+
         with patch("sys.platform", "darwin"), patch.object(os, "getuid", return_value=501, create=True), \
-             patch.object(service, "execute", return_value=subprocess.CompletedProcess([], 0, b"", b"")) as ex:
+             patch.object(service, "execute", side_effect=fake_mac_exec):
             ok, detail = auto_upgrade.spawn_detached_switcher(self.state, self.cfg, cfg, target, service_name="org.lyra.legatus.alt")
             self.assertEqual((ok, detail), (True, "org.lyra.legatus.alt.upgrade"))
             plist_path = self.root / "Library/LaunchAgents/org.lyra.legatus.alt.upgrade.plist"
@@ -1125,7 +1142,7 @@ class ServiceOwnershipAndHelpersTests(Isolated, unittest.TestCase):
             self.assertEqual(loaded["Label"], "org.lyra.legatus.alt.upgrade")
             auto_upgrade.cleanup_stale_helpers(self.state, service_name="org.lyra.legatus.alt", force=True)
             self.assertFalse(plist_path.exists())
-            self.assertIn(["launchctl", "bootout", "gui/501/org.lyra.legatus.alt.upgrade"], [c.args[0] for c in ex.call_args_list])
+            self.assertIn(["launchctl", "bootout", "gui/501/org.lyra.legatus.alt.upgrade"], seen)
 
         # macOS active running helper is NEVER unlinked or booted out!
         running_plist_out = b"gui/501/org.lyra.legatus.alt.upgrade = {\n\tstate = running\n}\n"
@@ -1369,6 +1386,196 @@ class RollbackWatchdogProbationAndCliTests(Isolated, unittest.TestCase):
         self.assertIn(f"live-20261213-2:{v2_tree}", st["blocked_targets"])
         self.assertEqual(st["blocked_targets"][f"live-20261213-2:{v2_tree}"]["reason"], "manual_rollback")
         self.assertEqual(st["consecutive_failures"], 0)
+
+    def test_darwin_spawn_helper_waits_for_stale_bootout_and_handles_failures(self):
+        src = self.root / "src"
+        src.mkdir(exist_ok=True)
+        cfg = config.auto_upgrade_config({"auto_upgrade": {"enabled": True, "source": str(src),
+                                                            "service_name": "org.lyra.legatus.alt"}})
+        target = {"target_tag": "live-20261213-2", "root_tree": "b" * 40,
+                  "legatus_tree": "c" * 40, "legatus_epoch": 2}
+        helper_target = "gui/501/org.lyra.legatus.alt.upgrade"
+        plist_path = self.root / "Library/LaunchAgents/org.lyra.legatus.alt.upgrade.plist"
+
+        # Stale helper loaded: waits 3 teardown polls before writing plist and bootstrapping.
+        clock = [500.0]
+        sleeps = []
+        cmds = []
+        loaded = [True]
+        polls_left = [0]
+
+        def fake_sleep(secs):
+            sleeps.append(round(secs, 4))
+            clock[0] += secs
+
+        def wait_execute(cmd, check=True, timeout=30):
+            cmds.append(cmd)
+            if cmd == ["launchctl", "print", "gui/501"]:
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd == ["launchctl", "print", helper_target]:
+                self.assertFalse(plist_path.exists())
+                code = 0 if loaded[0] else 113
+                if loaded[0] and polls_left[0] > 0:
+                    polls_left[0] -= 1
+                    if polls_left[0] == 0:
+                        loaded[0] = False
+                return subprocess.CompletedProcess(cmd, code, b"", b"")
+            if cmd == ["launchctl", "bootout", helper_target]:
+                polls_left[0] = 3
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd[:2] == ["launchctl", "bootstrap"]:
+                self.assertFalse(loaded[0])
+                self.assertTrue(plist_path.is_file())
+                loaded[0] = True
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            raise AssertionError(f"unexpected launchctl call: {cmd}")
+
+        with patch("sys.platform", "darwin"), patch.object(os, "getuid", return_value=501, create=True), \
+                patch.object(service, "execute", side_effect=wait_execute), \
+                patch.object(service.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(service.time, "sleep", side_effect=fake_sleep):
+            ok, detail = auto_upgrade.spawn_detached_switcher(
+                self.state, self.cfg, cfg, target, service_name="org.lyra.legatus.alt"
+            )
+        self.assertEqual((ok, detail), (True, "org.lyra.legatus.alt.upgrade"))
+        self.assertEqual(sleeps, [0.2, 0.2, 0.2])
+        self.assertEqual(cmds[-1][:2], ["launchctl", "bootstrap"])
+        plist_path.unlink(missing_ok=True)
+
+        # Non-transient bootstrap error unlinks the newly written plist and degrades cleanly.
+        def fail_boot_execute(cmd, check=True, timeout=30):
+            if cmd == ["launchctl", "print", "gui/501"]:
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd == ["launchctl", "print", helper_target]:
+                return subprocess.CompletedProcess(cmd, 113, b"", b"")
+            if cmd[:2] == ["launchctl", "bootstrap"]:
+                return subprocess.CompletedProcess(cmd, 125, b"", b"Domain does not support specified action")
+            raise AssertionError(f"unexpected launchctl call: {cmd}")
+
+        with patch("sys.platform", "darwin"), patch.object(os, "getuid", return_value=501, create=True), \
+                patch.object(service, "execute", side_effect=fail_boot_execute):
+            res = auto_upgrade.spawn_detached_switcher(
+                self.state, self.cfg, cfg, target, service_name="org.lyra.legatus.alt"
+            )
+        self.assertEqual(res, (False, "launchd_bootstrap_failed"))
+        self.assertFalse(plist_path.exists())
+
+        # Teardown timeout degrades cleanly and does not clobber an existing plist.
+        plist_path.parent.mkdir(parents=True, exist_ok=True)
+        plist_path.write_bytes(b"existing-helper-plist")
+        clock_t = [600.0]
+
+        def stuck_execute(cmd, check=True, timeout=30):
+            if cmd in (["launchctl", "print", "gui/501"], ["launchctl", "print", helper_target],
+                       ["launchctl", "bootout", helper_target]):
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            raise AssertionError(f"unexpected launchctl call: {cmd}")
+
+        with patch("sys.platform", "darwin"), patch.object(os, "getuid", return_value=501, create=True), \
+                patch.object(service, "execute", side_effect=stuck_execute), \
+                patch.object(service.time, "monotonic", side_effect=lambda: clock_t[0]), \
+                patch.object(service.time, "sleep", side_effect=lambda s: clock_t.__setitem__(0, clock_t[0] + s)):
+            res_t = auto_upgrade.spawn_detached_switcher(
+                self.state, self.cfg, cfg, target, service_name="org.lyra.legatus.alt"
+            )
+        self.assertEqual(res_t, (False, "launchd_bootstrap_failed"))
+        self.assertEqual(plist_path.read_bytes(), b"existing-helper-plist")
+        plist_path.unlink(missing_ok=True)
+
+    def test_darwin_spawn_helper_plist_cleanup_permission_error_releases_claim_pause(self):
+        src = self.root / "src"
+        src.mkdir(exist_ok=True)
+        config.private_directory(self.state)
+        config.private_directory(self.state / "release")
+        v2_tag, v2_tree, v2_leg = "live-20261213-2", "b" * 40, "c" * 40
+        (self.state / "release" / v2_tag).mkdir(parents=True, exist_ok=True)
+        cfg = config.auto_upgrade_config({"auto_upgrade": {
+            "enabled": True, "source": str(src), "service_name": "org.lyra.legatus.alt",
+        }})
+        target = {"target_tag": v2_tag, "root_tree": v2_tree, "legatus_tree": v2_leg, "legatus_epoch": 2}
+        tkey = auto_upgrade.target_key(v2_tag, v2_tree)
+        pointers = {"active": {"tag": "live-20261213-1", "tree": "a" * 40, "legatus_tree": "d" * 40}, "activation": "act-1"}
+        helper_target = "gui/501/org.lyra.legatus.alt.upgrade"
+        plist_path = self.root / "Library/LaunchAgents/org.lyra.legatus.alt.upgrade.plist"
+
+        def fail_boot_execute(cmd, check=True, timeout=30):
+            if cmd == ["launchctl", "print", "gui/501"]:
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd == ["launchctl", "print", helper_target]:
+                return subprocess.CompletedProcess(cmd, 113, b"", b"")
+            if cmd[:2] == ["launchctl", "bootstrap"]:
+                return subprocess.CompletedProcess(cmd, 125, b"", b"Domain does not support specified action")
+            raise AssertionError(f"unexpected launchctl call: {cmd}")
+
+        real_unlink = Path.unlink
+        unlink_errors = [0]
+
+        def fail_plist_unlink(self_path, missing_ok=False):
+            if self_path == plist_path:
+                unlink_errors[0] += 1
+                raise PermissionError("denied")
+            return real_unlink(self_path, missing_ok=missing_ok)
+
+        stop = asyncio.Event()
+        pause = asyncio.Event()
+        coord = auto_upgrade.AutoUpgradeCoordinator(
+            self.state, self.cfg, cfg, {}, {"tag": "live-20261213-1", "legatus_tree": "d" * 40, "protocol": 2},
+            service_managed=True, claim_paused=pause, stop_event=stop,
+            clock=lambda: 100.0, wall_clock=lambda: 1000.0,
+        )
+        coord._status = "draining_claim"
+        coord._claim_paused_at = 99.0
+        coord._claim_paused_target = tkey
+        pause.set()
+
+        try:
+            with patch("sys.platform", "darwin"), patch.object(os, "getuid", return_value=501, create=True), \
+                    patch.object(service, "execute", side_effect=fail_boot_execute), \
+                    patch.object(Path, "unlink", fail_plist_unlink):
+                asyncio.run(coord._spawn_switcher(target, tkey, pointers))
+            self.assertEqual(unlink_errors[0], 1)
+            self.assertTrue(plist_path.is_file())
+            self.assertFalse(pause.is_set())
+            snap = coord.snapshot()
+            self.assertEqual(snap["status"], "staged")
+            self.assertEqual(snap["blocker"], "launchd_bootstrap_failed")
+        finally:
+            plist_path.unlink(missing_ok=True)
+
+    def test_apply_records_called_process_error_rc_in_switch_failed_reason(self):
+        repo, _, (v2_tree, v2_leg), (v3_tree, v3_leg) = self._setup_managed_repo()
+        err37 = subprocess.CalledProcessError(37, ["launchctl", "bootstrap"], stderr=b"Operation already in progress")
+        with patch.object(release, "change", side_effect=err37):
+            with self.assertRaises(subprocess.CalledProcessError):
+                auto_upgrade.apply_auto_upgrade(
+                    state_dir=str(self.state), config_path=str(self.cfg), source=str(repo),
+                    tag="live-20261213-2", root_tree=v2_tree, legatus_tree=v2_leg, epoch=2,
+                )
+        st = auto_upgrade.load_state(self.state)
+        self.assertEqual(
+            st["blocked_targets"][f"live-20261213-2:{v2_tree}"]["reason"],
+            "switch_failed:CalledProcessError:rc=37",
+        )
+
+        legatus.main(["upgrade", "--clear-blocked"])
+
+        def raise_chained(*_args, **_kwargs):
+            try:
+                raise subprocess.CalledProcessError(37, ["launchctl", "bootstrap"])
+            except subprocess.CalledProcessError as exc:
+                raise ValueError("restart failed (errno 37); previous pointer restored, recovery failed (timeout)") from exc
+
+        with patch.object(release, "change", side_effect=raise_chained):
+            with self.assertRaises(ValueError):
+                auto_upgrade.apply_auto_upgrade(
+                    state_dir=str(self.state), config_path=str(self.cfg), source=str(repo),
+                    tag="live-20261213-3", root_tree=v3_tree, legatus_tree=v3_leg, epoch=3,
+                )
+        st2 = auto_upgrade.load_state(self.state)
+        self.assertEqual(
+            st2["blocked_targets"][f"live-20261213-3:{v3_tree}"]["reason"],
+            "switch_failed:ValueError:rc=37",
+        )
 
     def test_probation_success_pruning_and_crash_loop(self):
         repo, (v1_tree, v1_leg), (v2_tree, v2_leg), (v3_tree, v3_leg) = self._setup_managed_repo()

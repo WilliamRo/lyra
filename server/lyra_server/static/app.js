@@ -30,14 +30,13 @@ function initCommentsUI() {
     getMsg: (mid) => currentMsg(mid),
     getMsgNode: (mid) => msgNode(mid),
     isGuest: () => isGuest(),
+    guestNoAgents: () => guestNoAgents(),
     isGroup: (c) => B.isGroup(c),
     isPhoneViewport: () => isPhoneViewport(),
     hasModalOpen: () => anyDialogOpen() || !!(commentsUI && commentsUI.isSheetOpen()),
     formatTime: (ts) => shortTime(ts),
     mentionQuery: (val, pos) => B.mentionQuery(val, pos),
-    mentionCandidates: (q) => inGroup()
-      ? B.mentionCandidates(groupInfo().members, q, null, { agentById, humans: groupHumans(S.conv), selfId: viewer().id })
-      : [],
+    mentionCandidates: (q) => inGroup() ? groupMentions(q) : [],
     renderMarkdown: (text, cm) => renderBody(text, {
       mentions: cm && cm.mentions && inGroup() ? memberHandles().filter((h) => cm.mentions.includes(h)) : null,
       onJumpMessage: (id, ev) => handleMessageRefClick(id, ev),
@@ -1906,6 +1905,7 @@ function commitBoard(board, seq, questionSeq, dismissedBeforeRead) {
   if (seq <= v.committed) return false;
   v.committed = seq;
   const prevProjectIds = new Set((S.board?.projects || []).map(p => p.id));
+  const permChanged = isGuest() && !!S.board?.viewer?.can_message_agents !== !!board?.viewer?.can_message_agents;
   S.board = board;
   if (!isGuest() && board.roster_order && !S.rosterOrderSaving && !S.rosterOrderPending) applyRosterOrder(board.roster_order, { render: false });
   if (!isGuest() && !MOD.lazy?.isSaveData?.() && (mqDesktop.matches || currentTab() === 'agents')) ensureRosterReorder().catch(() => {});
@@ -1927,8 +1927,11 @@ function commitBoard(board, seq, questionSeq, dismissedBeforeRead) {
   if (projectsChanged && S.conv && S.msgsConvId === S.conv.id
       && S.msgs.some(m => m.body && (/(?:projects?|\u9879\u76ee)[^\S\r\n\v\f\u2028\u2029]*#/i.test(m.body)))) {
     renderMessages({ keep: true });
-  } else if (commentsUI && S.conv && S.msgsConvId === S.conv.id) {
-    commentsUI.syncVisibleThreads();
+  }
+  if (commentsUI && S.conv && S.msgsConvId === S.conv.id) commentsUI.syncVisibleThreads();
+  if (permChanged && S.conv) {
+    renderRoute();
+    if (S.mention.open || document.activeElement === $('compose-body')) updateMention();
   }
   if (S.lastEventId == null && board.last_event_id != null) S.lastEventId = String(board.last_event_id);
   pruneChatTabs();
@@ -2446,15 +2449,13 @@ function syncOpenConv() {
     c.title || null,
     !!c.read_only,
     c.read_only_reason || null,
+    c.default_lead?.id || null,
   ]);
   const before = key(S.conv);
   if (meta.members) S.conv.members = meta.members;
-  if (meta.guests !== undefined) S.conv.guests = meta.guests;
   if (meta.title) S.conv.title = meta.title;
-  if (meta.read_only !== undefined) S.conv.read_only = meta.read_only;
-  if (meta.read_only_reason !== undefined) S.conv.read_only_reason = meta.read_only_reason;
-  if (meta.shared !== undefined) S.conv.shared = meta.shared;
-  if (meta.audit_notice !== undefined) S.conv.audit_notice = meta.audit_notice;
+  for (const k of ['default_lead', 'guests', 'read_only', 'read_only_reason', 'shared', 'audit_notice'])
+    if (meta[k] !== undefined) S.conv[k] = meta[k];
   return key(S.conv) !== before;
 }
 
@@ -8215,6 +8216,7 @@ function closeUnsharedChat() {
 function transcriptGone(e) {
   if (e.status !== 404 && e.status !== 403) return false;
   if (isGuest()) { closeUnsharedChat(); return true; }
+  closeWorkPop();
   S.conv = null; S.view.selectedConvId = null; saveView(); renderThread();
   return true;
 }
@@ -9569,6 +9571,7 @@ function messageNode(m, ctx, questions) {
     m.body ? h('div', { class: 'msg-body' }, renderBody(sys ? m.body.replace(/^Lyra watchdog(, last automatic nudge)?:\s*(.)/, (_, l, c) => l ? 'Last automatic nudge: ' + c : c.toUpperCase()) : m.body, {
       mentions: mentions.length ? memberHandles().filter(handle => mentions.includes(handle)) : null,
       questions, renderHash: (value, index) => hashChips.chip(m.id, index, value),
+      renderFile: isGuest() ? null : (info, index) => hashChips.fileChip(m.id, index, info),
       onJumpMessage: (id, ev) => handleMessageRefClick(id, ev), ...chipCtx(),
       onOpenAttachment: openAttachmentCitation, attachmentInfo: resolveAttachmentMeta })) : null,
     h('div', { class: 'file-list' }, (m.attachments || []).filter(isFileAttachment).map((f) => fileChip(f))),
@@ -10620,7 +10623,7 @@ function renderMessages(opts) {
   // "No messages yet." is only ever said about a thread that loaded empty.
   const loading = S.conv.id != null && S.msgsConvId !== S.conv.id;
   if (loading) box.setAttribute('aria-busy', 'true'); else box.removeAttribute('aria-busy');
-  if (!all.length) clear(box);
+  if (!all.length) { MOD.life?.syncPopovers?.(box, { forceClose: true }); clear(box); }
   const visibleIds = new Set(all.map(message => message.id));
   for (const id of S.receiptNodes.keys()) if (!visibleIds.has(id)) S.receiptNodes.delete(id);
   if (!all.length && loading && S.win.loadError) {
@@ -10653,7 +10656,7 @@ function renderMessages(opts) {
     for (const node of Array.from(box.children)) {
       if (!keep.has(node)) {
         const lb = node.dataset?.liveFor && node.querySelector('.live-status');
-        if (lb) MOD.life?.syncPopovers?.(lb, { hidden: true });
+        if (lb) MOD.life?.syncPopovers?.(lb, tail && visibleIds.has(Number(node.dataset.liveFor)) ? { hidden: true } : { forceClose: true });
         node.remove();
       }
     }
@@ -11151,6 +11154,10 @@ function renderFitChip() {
 
 // --- group chats: routing hint and @mention autocomplete ------------------------------------
 
+const guestNoAgents = () => isGuest() && !S.board?.viewer?.can_message_agents;
+const groupMentions = (q) => B.mentionCandidates(guestNoAgents() ? [] : groupInfo().members, q, null,
+  { agentById, humans: groupHumans(S.conv), selfId: viewer().id });
+
 // "Default: @dario" (no mention: the leader gets it), "To: @alpha @beta", "Notifies @human · no agent woken", or no recipient at all.
 function renderRoute() {
   const el = $('compose-route');
@@ -11178,11 +11185,15 @@ function renderRoute() {
   const replyHandle = S.replyTo && !S.replyTo.pending && S.replyTo.sender && S.replyTo.sender.kind === 'agent'
     ? S.replyTo.sender.handle : null;
   const r = B.groupRoute($('compose-body').value, g.members, g.leaderId, replyHandle, humans);
+  if (guestNoAgents()) r.kind = r.humanTargets.length ? 'human_mentions' : 'people_only';
   const role = S.conv.kind === 'task' ? 'task leader' : 'project manager';
   clear(el);
   el.hidden = false;
   el.dataset.route = r.kind;
-  if (r.kind === 'mentions') {
+  if (r.kind === 'people_only') {
+    el.dataset.tip = "Your messages here reach people. Agents aren't notified.";
+    el.append(h('span', { class: 'route-label', text: 'People only' }));
+  } else if (r.kind === 'mentions') {
     el.append(h('span', { class: 'route-label', text: 'To:' }), ...r.targets.map((t) => h('span', { class: 'route-who', text: '@' + t.handle })));
     if (r.humanTargets.length) {
       el.append(h('span', { class: 'route-label', text: '· notifies' }),
@@ -11209,8 +11220,7 @@ function updateMention() {
   const ta = $('compose-body');
   if (!inGroup() || ta.selectionStart !== ta.selectionEnd) { closeMention(); return; }
   const q = B.mentionQuery(ta.value, ta.selectionStart);
-  const items = q ? B.mentionCandidates(groupInfo().members, q.query, null,
-    { agentById, humans: groupHumans(S.conv), selfId: viewer().id }) : [];
+  const items = q ? groupMentions(q.query) : [];
   if (!q || !items.length) { closeMention(); return; }
   const prev = S.mention.open && S.mention.items[S.mention.sel] ? S.mention.items[S.mention.sel].handle : null;
   S.mention = { open: true, items, q, sel: Math.max(0, items.findIndex((p) => p.handle === prev)) };
@@ -11368,20 +11378,49 @@ async function checkRestoredAttachment(item, img) {
   renderImages();
 }
 
-// Images: the DM agent must accept them; in a group chat every recipient of this message must.
-function attachmentsAllowed(kind) {
+function canAttach() {
   if (!S.conv || S.conv.read_only) return false;
   if (S.conv.kind === 'human_dm') return !isGuest() || S.conv.id != null;
-  const accepts = (agent) => agent && agent.presence && agent.presence.capabilities && agent.presence.capabilities[kind] === true;
-  // Guest snapshots omit agent capabilities. The shared upload route validates the chat grant.
-  if (isGuest()) return inGroup() && !S.conv.read_only;
-  if (!inGroup()) return accepts(recipientAgent());
-  const g = groupInfo();
-  const replyHandle = S.replyTo && !S.replyTo.pending && S.replyTo.sender && S.replyTo.sender.kind === 'agent'
-    ? S.replyTo.sender.handle : null;
-  const r = B.groupRoute($('compose-body').value, g.members, g.leaderId, replyHandle, groupHumans(S.conv));
-  if (r.kind === 'human_mentions') return true;
-  return r.targets.length > 0 && r.targets.every((t) => accepts(agentById(t.id)));
+  return !isGuest() || inGroup();
+}
+
+function attachHint() {
+  if (!S.conv || S.conv.read_only || isGuest() || S.conv.kind === 'human_dm' || S.conv.kind === 'agent_guest') return '';
+  let hasImg = false, hasFile = false;
+  for (const item of S.staged) {
+    if (item.error) continue;
+    if (item.fileKind || isFileAttachment(item.image)) hasFile = true;
+    else hasImg = true;
+  }
+  if (!hasImg && !hasFile) return '';
+  let targets = [];
+  if (inGroup()) {
+    const g = groupInfo();
+    const replyHandle = S.replyTo && !S.replyTo.pending && S.replyTo.sender && S.replyTo.sender.kind === 'agent'
+      ? S.replyTo.sender.handle : null;
+    const r = B.groupRoute($('compose-body').value, g.members, g.leaderId, replyHandle, groupHumans(S.conv));
+    if (r.kind !== 'human_mentions') targets = r.targets.map((t) => agentById(t.id)).filter(Boolean);
+  } else {
+    const a = recipientAgent();
+    if (a) targets = [a];
+  }
+  const names = [];
+  let missImg = false, missFile = false;
+  for (const a of targets) {
+    const p = a.presence, c = p && (p.online || p.connector === 'mcp') && p.capabilities;
+    if (!c) continue;
+    const mi = hasImg && c.images === false, mf = hasFile && c.files === false;
+    if (!mi && !mf) continue;
+    names.push(a.display_name || a.handle);
+    if (mi) missImg = true;
+    if (mf) missFile = true;
+  }
+  if (!names.length) return '';
+  const kind = missImg && missFile ? 'images or files' : (missFile ? 'files' : 'images');
+  const rest = names.length - 2;
+  const who = names.length === 1 ? names[0] : names.length === 2 ? names[0] + ' and ' + names[1]
+    : names[0] + ', ' + names[1] + ' and ' + rest + (rest === 1 ? ' other' : ' others');
+  return who + " can't open " + kind + ' and will only see the file name and size.';
 }
 
 function stagedControls(root) {
@@ -11470,29 +11509,19 @@ function stagedChip(item) {
 }
 
 function renderImages() {
-  const images = attachmentsAllowed('images');
-  const files = attachmentsAllowed('files');
-  const allowed = images || files;
-  const blockedFile = !files && S.staged.some((item) => item.fileKind || isFileAttachment(item.image));
-  const blockedImage = !images && S.staged.some((item) => !item.fileKind && !isFileAttachment(item.image));
+  const allowed = canAttach();
   const limit = B.mbLabel(fileLimit());
-  const group = inGroup();
   const humanDmPendingGuest = S.conv?.kind === 'human_dm' && !allowed && isGuest() && S.conv.id == null;
   const note = $('compose-image-note');
   const attach = $('compose-attach');
   // aria-disabled keeps the control focusable, so keyboard and touch users still get the tooltip.
   attach.setAttribute('aria-disabled', String(!allowed || S.sending));
-  let tip = humanDmPendingGuest
+  setAttachTip(humanDmPendingGuest
     ? 'Send a first message before attaching images or files'
-    : (group ? 'Text only: every recipient must accept images' : 'Text only: this agent does not accept images');
-  if (files) tip = 'Attach ' + (images ? 'images or files' : 'files') + ' (.bundle, .patch, .txt, up to ' + limit + ')';
-  else if (images) tip = 'Attach image (up to ' + B.mbLabel(B.attachmentLimit(S.board && S.board.settings)) + ')';
-  setAttachTip(tip);
-  note.hidden = !(S.conv && (blockedFile || blockedImage));
-  const blockedKind = blockedFile ? 'files' : 'images';
-  note.textContent = group
-    ? 'A recipient of this message does not accept ' + blockedKind + '. Remove them or change the @mentions.'
-    : 'This agent does not accept ' + blockedKind + ' right now. Remove them or send when it does.';
+    : 'Attach images or files (.bundle, .patch, .txt, up to ' + limit + ')');
+  const hint = attachHint();
+  note.hidden = !hint;
+  note.textContent = hint;
   const strip = $('compose-attachments');
   const oldControl = document.activeElement;
   const oldChip = strip.contains(oldControl) && oldControl.closest('[data-upload]');
@@ -11505,7 +11534,7 @@ function renderImages() {
     const here = strip.children.item(i);
     if (chip !== here) strip.insertBefore(chip, here);
   });
-  $('compose-send').disabled = S.sending || S.staged.some((item) => !item.image || (item.checking && isFileAttachment(item.image))) || (blockedFile || blockedImage)
+  $('compose-send').disabled = S.sending || S.staged.some((item) => !item.image || (item.checking && isFileAttachment(item.image)))
     || !($('compose-body').value.trim() || S.staged.length);
   renderFitChip();
   if (oldChip && (!oldControl.isConnected || oldControl.disabled)) restoreStagedFocus(strip, oldChip, oldControl, oldIndex);
@@ -11612,9 +11641,11 @@ function stageImages(files) {
     const known = Object.hasOwn(FILE_MIMES, ext);
     const declaredImage = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type);
     const fileKind = !declaredImage && (known || !(/^image\//.test(file.type) || /^(png|jpe?g|webp|gif)$/.test(ext)));
-    if (!attachmentsAllowed(fileKind ? 'files' : 'images')) {
-      setComposeError(fileKind ? 'This recipient does not accept files.' : 'Image sending is disabled for this recipient (text only).');
-      continue;
+    if (!canAttach()) {
+      if (S.conv?.kind === 'human_dm' && isGuest() && S.conv.id == null) {
+        setComposeError('Send a first message before attaching images or files');
+      }
+      break;
     }
     const item = { name: file.name, token: clientId(), draftKey: draftKey(), file, ext, fileKind, path };
     if (fileKind) {
@@ -11648,11 +11679,9 @@ $('compose-attach').addEventListener('click', () => {
   const attach = $('compose-attach');
   if (attach.getAttribute('aria-disabled') === 'true') {
     attach.focus();                       // shows the tooltip
-    if (!attachmentsAllowed('images') && !attachmentsAllowed('files')) {
+    if (!canAttach() && S.conv?.kind === 'human_dm' && isGuest() && S.conv.id == null) {
       const note = $('compose-image-note');   // touch screens have no hover: say it in the composer too
-      note.textContent = (S.conv?.kind === 'human_dm' && isGuest() && S.conv.id == null)
-        ? 'Send a first message before attaching images or files'
-        : (inGroup() ? 'Text only: every recipient must accept images' : 'Text only: this agent does not accept images');
+      note.textContent = 'Send a first message before attaching images or files';
       note.hidden = false;
     }
     return;

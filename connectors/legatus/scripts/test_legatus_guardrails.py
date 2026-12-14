@@ -266,6 +266,256 @@ class TurnGuardrailDetectorTests(unittest.TestCase):
         clock.advance(1)
         self.assertEqual(g.check(), "watchdog_timeout")
 
+    def test_b2_guardrail_key_distinguishes_calls_and_preserves_across_intent_and_denial(self):
+        clock = FakeClock(1000.0)
+        g = guardrails.TurnGuardrail(clock=clock)
+        # 6 distinct 'other' tool calls where key updates arrive on tool.intent/tool.finished never trip.
+        for i in range(6):
+            g.on_event({"kind": "tool.started", "id": f"c{i}", "tool_kind": "other"})
+            g.on_event({"kind": "tool.intent", "id": f"c{i}", "tool_kind": "other", "_guardrail_key": f"start-{i}"})
+            self.assertIsNone(g.on_event({
+                "kind": "tool.finished", "id": f"c{i}", "ok": False, "_guardrail_key": f"done-{i}",
+            }))
+        # approval.decided merges/preserves _active_tools guardrail_key so distinct denied calls do not collide.
+        for i in range(5):
+            g.on_event({"kind": "tool.started", "id": f"d{i}", "tool_kind": "other", "_guardrail_key": f"deny-{i}"})
+            self.assertIsNone(g.on_event({"kind": "approval.decided", "id": f"d{i}", "tool": "other", "denied": True}))
+        # 5 identical denied calls with matching guardrail_key still trip watchdog_loop.
+        for i in range(4):
+            g.on_event({"kind": "tool.started", "id": f"same{i}", "tool_kind": "other", "_guardrail_key": "same-deny"})
+            self.assertIsNone(g.on_event({"kind": "approval.decided", "id": f"same{i}", "tool": "other", "denied": True}))
+        g.on_event({"kind": "tool.started", "id": "same4", "tool_kind": "other", "_guardrail_key": "same-deny"})
+        self.assertEqual(
+            g.on_event({"kind": "approval.decided", "id": "same4", "tool": "other", "denied": True}),
+            "watchdog_loop",
+        )
+
+    def test_b2_collab_wait_ok_exempt_while_failed_or_denied_still_trip(self):
+        clock = FakeClock(1000.0)
+        g = guardrails.TurnGuardrail(clock=clock)
+        g.on_usage(91)
+        g.on_usage(91)
+        self.assertEqual(g._high_ctx_cycles, 2)
+        self.assertIsNotNone(g._pinned_ctx_since)
+
+        # 12 consecutive identical ok collab_wait polls never increment repeat streak or trip watchdog_loop.
+        for i in range(12):
+            g.on_event({
+                "kind": "tool.started", "id": f"w{i}", "tool_kind": "other",
+                "_guardrail_key": "poll-same", "_guardrail_tag": "collab_wait",
+            })
+            self.assertIsNone(g.on_event({
+                "kind": "tool.finished", "id": f"w{i}", "ok": True,
+                "_guardrail_key": "poll-same", "_guardrail_tag": "collab_wait",
+            }))
+            self.assertEqual(g._tool_repeat_count, 0)
+        self.assertEqual(g._tool_calls_completed, 12)
+        # First poll already reset B1 counters because its ok sig was new.
+        self.assertEqual(g._high_ctx_cycles, 0)
+        self.assertIsNone(g._pinned_ctx_since)
+
+        # Subsequent state transition updates _last_distinct_ok_at and clears B1 stagnation.
+        g.on_usage(91)
+        g.on_usage(91)
+        clock.advance(50)
+        g.on_event({
+            "kind": "tool.started", "id": "w-new", "tool_kind": "other",
+            "_guardrail_key": "poll-changed", "_guardrail_tag": "collab_wait",
+        })
+        g.on_event({
+            "kind": "tool.finished", "id": "w-new", "ok": True,
+            "_guardrail_key": "poll-changed", "_guardrail_tag": "collab_wait",
+        })
+        self.assertEqual(g._last_distinct_ok_at, 1050.0)
+        self.assertEqual(g._high_ctx_cycles, 0)
+        self.assertIsNone(g._pinned_ctx_since)
+
+        # Failed collab_wait polls are NOT exempt: 5 consecutive failures still trip watchdog_loop.
+        for i in range(4):
+            g.on_event({
+                "kind": "tool.started", "id": f"wf{i}", "tool_kind": "other",
+                "_guardrail_key": "poll-fail", "_guardrail_tag": "collab_wait",
+            })
+            self.assertIsNone(g.on_event({"kind": "tool.finished", "id": f"wf{i}", "ok": False}))
+        g.on_event({
+            "kind": "tool.started", "id": "wf4", "tool_kind": "other",
+            "_guardrail_key": "poll-fail", "_guardrail_tag": "collab_wait",
+        })
+        self.assertEqual(g.on_event({"kind": "tool.finished", "id": "wf4", "ok": False}), "watchdog_loop")
+
+        # Denied collab_wait calls also still trip watchdog_loop.
+        g_denied = guardrails.TurnGuardrail(clock=clock)
+        for i in range(4):
+            g_denied.on_event({
+                "kind": "tool.started", "id": f"wd{i}", "tool_kind": "other",
+                "_guardrail_key": "poll-deny", "_guardrail_tag": "collab_wait",
+            })
+            self.assertIsNone(g_denied.on_event({"kind": "approval.decided", "id": f"wd{i}", "tool": "other", "denied": True}))
+        g_denied.on_event({
+            "kind": "tool.started", "id": "wd4", "tool_kind": "other",
+            "_guardrail_key": "poll-deny", "_guardrail_tag": "collab_wait",
+        })
+        self.assertEqual(
+            g_denied.on_event({"kind": "approval.decided", "id": "wd4", "tool": "other", "denied": True}),
+            "watchdog_loop",
+        )
+
+        # Identical non-wait collab calls (ok=True) still trip when identical.
+        g_collab = guardrails.TurnGuardrail(clock=clock)
+        for i in range(4):
+            g_collab.on_event({
+                "kind": "tool.started", "id": f"sp{i}", "tool_kind": "other",
+                "_guardrail_key": "spawn-same", "_guardrail_tag": "collab",
+            })
+            self.assertIsNone(g_collab.on_event({"kind": "tool.finished", "id": f"sp{i}", "ok": True}))
+        g_collab.on_event({
+            "kind": "tool.started", "id": "sp4", "tool_kind": "other",
+            "_guardrail_key": "spawn-same", "_guardrail_tag": "collab",
+        })
+        self.assertEqual(g_collab.on_event({"kind": "tool.finished", "id": "sp4", "ok": True}), "watchdog_loop")
+
+    def test_b1_active_collab_wait_suppresses_high_context_and_pinned_stagnation(self):
+        clock = FakeClock(1000.0)
+        g = guardrails.TurnGuardrail(clock=clock, max_turn_seconds=600)
+        g.on_usage(91)
+        self.assertIsNotNone(g._pinned_ctx_since)
+
+        # Start an active collab_wait before pinned duration reaches 180s.
+        clock.advance(60)
+        g.on_event({
+            "kind": "tool.started", "id": "wait-1", "tool_kind": "other",
+            "_guardrail_key": "wait-k1", "_guardrail_tag": "collab_wait",
+        })
+        for _ in range(5):
+            self.assertIsNone(g.on_usage(92))
+        self.assertEqual(g._last_ctx_pct, 92)
+        self.assertEqual(g._high_ctx_cycles, 1)  # Only pre-wait tick counted.
+        clock.advance(240)
+        # > 180s elapsed during active collab_wait: neither check() nor evaluate_post_triage() trips B1/B1b.
+        self.assertIsNone(g.check())
+        self.assertIsNone(g.evaluate_post_triage())
+
+        # max_turn_seconds backstop remains enforced even while collab_wait is active.
+        clock.advance(300)
+        self.assertEqual(g.check(), "watchdog_timeout")
+
+        # After collab_wait completes cleanly (no active wait), normal B1 rules resume.
+        clock2 = FakeClock(1000.0)
+        g2 = guardrails.TurnGuardrail(clock=clock2)
+        g2.on_event({
+            "kind": "tool.started", "id": "wait-2", "tool_kind": "other",
+            "_guardrail_key": "wait-k2", "_guardrail_tag": "collab_wait",
+        })
+        self.assertIsNone(g2.on_usage(91))
+        self.assertIsNone(g2.on_usage(91))
+        self.assertIsNone(g2.on_usage(91))
+        self.assertEqual(g2._high_ctx_cycles, 0)
+        clock2.advance(200)
+        self.assertIsNone(g2.evaluate_post_triage())
+        self.assertIsNone(g2.on_event({"kind": "tool.finished", "id": "wait-2", "ok": True}))
+        for _ in range(2):
+            self.assertIsNone(g2.on_usage(91))
+        self.assertEqual(g2.on_usage(91), "watchdog_loop")
+
+    def test_b1_same_signature_ok_collab_wait_resets_timers_and_cycles(self):
+        # Scenario 1 (#2222): 90% pinned before a 200s same-signature ok collab_wait does not trip right after exit.
+        clock1 = FakeClock(1000.0)
+        g1 = guardrails.TurnGuardrail(clock=clock1, max_turn_seconds=1000)
+        g1.on_event({
+            "kind": "tool.started", "id": "p1-0", "tool_kind": "other",
+            "_guardrail_key": "same-wait", "_guardrail_tag": "collab_wait",
+        })
+        self.assertIsNone(g1.on_event({
+            "kind": "tool.finished", "id": "p1-0", "ok": True,
+            "_guardrail_key": "same-wait", "_guardrail_tag": "collab_wait",
+        }))
+        self.assertIsNone(g1.on_usage(90))
+        self.assertEqual(g1._pinned_ctx_since, 1000.0)
+        g1.on_event({
+            "kind": "tool.started", "id": "p1-1", "tool_kind": "other",
+            "_guardrail_key": "same-wait", "_guardrail_tag": "collab_wait",
+        })
+        clock1.advance(200)
+        self.assertIsNone(g1.check())
+        self.assertIsNone(g1.on_event({
+            "kind": "tool.finished", "id": "p1-1", "ok": True,
+            "_guardrail_key": "same-wait", "_guardrail_tag": "collab_wait",
+        }))
+        self.assertIsNone(g1._pinned_ctx_since)
+        self.assertEqual(g1._last_distinct_ok_at, 1200.0)
+        self.assertEqual(g1._high_ctx_cycles, 0)
+        self.assertIsNone(g1.check())
+        # Once polling stops, >= 180s pinned at 90% still trips B1b.
+        self.assertIsNone(g1.on_usage(90))
+        clock1.advance(179)
+        self.assertIsNone(g1.check())
+        clock1.advance(1)
+        self.assertEqual(g1.check(), "watchdog_loop")
+
+        # Scenario 2 (#2222): 85% across a 200s same-signature ok collab_wait past triage does not trip after exit.
+        clock2 = FakeClock(1000.0)
+        g2 = guardrails.TurnGuardrail(clock=clock2)
+        g2.on_event({
+            "kind": "tool.started", "id": "p2-0", "tool_kind": "other",
+            "_guardrail_key": "same-wait", "_guardrail_tag": "collab_wait",
+        })
+        g2.on_event({
+            "kind": "tool.finished", "id": "p2-0", "ok": True,
+            "_guardrail_key": "same-wait", "_guardrail_tag": "collab_wait",
+        })
+        g2.on_usage(85)
+        g2.on_event({
+            "kind": "tool.started", "id": "p2-1", "tool_kind": "other",
+            "_guardrail_key": "same-wait", "_guardrail_tag": "collab_wait",
+        })
+        clock2.advance(200)
+        self.assertIsNone(g2.evaluate_post_triage())
+        g2.on_event({
+            "kind": "tool.finished", "id": "p2-1", "ok": True,
+            "_guardrail_key": "same-wait", "_guardrail_tag": "collab_wait",
+        })
+        self.assertEqual(g2._last_distinct_ok_at, 1200.0)
+        self.assertEqual(g2._high_ctx_cycles, 0)
+        self.assertIsNone(g2.evaluate_post_triage())
+        # Once polling stops for >= 180s at 85%, post-triage stagnation still trips.
+        clock2.advance(180)
+        self.assertEqual(g2.evaluate_post_triage(), "watchdog_loop")
+
+        # Scenario 3 (#2222): 3 short identical ok collab_wait polls with intervening on_usage(86) readings.
+        clock3 = FakeClock(1000.0)
+        g3 = guardrails.TurnGuardrail(clock=clock3, max_turn_seconds=300)
+        for i in range(3):
+            clock3.advance(5)
+            g3.on_event({
+                "kind": "tool.started", "id": f"p3-{i}", "tool_kind": "other",
+                "_guardrail_key": "same-wait", "_guardrail_tag": "collab_wait",
+            })
+            self.assertIsNone(g3.on_event({
+                "kind": "tool.finished", "id": f"p3-{i}", "ok": True,
+                "_guardrail_key": "same-wait", "_guardrail_tag": "collab_wait",
+            }))
+            self.assertEqual(g3._high_ctx_cycles, 0)
+            self.assertIsNone(g3.on_usage(86))
+            self.assertEqual(g3._high_ctx_cycles, 1)
+        # 2 more consecutive on_usage(86) readings after polling stops reach cycle limit (3) -> watchdog_loop.
+        self.assertIsNone(g3.on_usage(86))
+        self.assertEqual(g3.on_usage(86), "watchdog_loop")
+
+        # max_turn_seconds remains unconditionally enforced across repeated identical ok collab_wait polls.
+        clock4 = FakeClock(1000.0)
+        g4 = guardrails.TurnGuardrail(clock=clock4, max_turn_seconds=25)
+        for i in range(5):
+            clock4.advance(5)
+            g4.on_event({
+                "kind": "tool.started", "id": f"p4-{i}", "tool_kind": "other",
+                "_guardrail_key": "same-wait", "_guardrail_tag": "collab_wait",
+            })
+            g4.on_event({
+                "kind": "tool.finished", "id": f"p4-{i}", "ok": True,
+                "_guardrail_key": "same-wait", "_guardrail_tag": "collab_wait",
+            })
+        self.assertEqual(g4.check(), "watchdog_timeout")
+
 
 class FakeBoardClient:
     def __init__(self):
@@ -414,6 +664,41 @@ class SessionGuardrailIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await sess._provider_turn(msg, "workspace_write")
             self.assertTrue(adapter.cancelled)
             self.assertEqual(sess.client.replies, [(501, events.CANCEL_REPLIES["watchdog_loop"])])
+
+    async def test_provider_turn_codex_collab_orchestration_completes_without_false_kill(self):
+        from legatuslib.codex import CodexSession
+        with tempfile.TemporaryDirectory() as td:
+            sess = self._make_session(td, guardrails_on=True)
+            codex = CodexSession(sess.cfg["workspace"], sess.on_event, work_steps=lambda: sess.summary.steps)
+            self.addAsyncCleanup(codex.close)
+            codex.thought = None
+
+            class FakeCollabCodexAdapter(FakeLoopingAdapter):
+                async def prompt(self, _text):
+                    self._active = True
+                    codex.on_event({"kind": "turn.started"})
+                    for i in range(6):
+                        codex.item(False, {"id": f"s{i}", "type": "collabAgentToolCall", "tool": "spawnAgent", "prompt": f"subtask {i}"})
+                        codex.item(True, {"id": f"s{i}", "type": "collabAgentToolCall", "tool": "spawnAgent", "status": "completed", "receiverThreadIds": [f"t-{i}"]})
+                    for i in range(10):
+                        w = {"id": f"w{i}", "type": "collabAgentToolCall", "tool": "waitAgent", "receiverThreadIds": ["t-0", "t-1"]}
+                        codex.item(False, w)
+                        codex.item(True, {**w, "status": "completed"})
+                    codex.on_event({"kind": "message.final", "text": "All sub-agents finished.", "independent_final": True})
+                    self._active = False
+                    codex.on_event({"kind": "turn.finished", "stop_reason": "end_turn"})
+                    return {"stopReason": "end_turn"}
+
+            adapter = FakeCollabCodexAdapter(sess.on_event)
+            sess.adapter = adapter
+            sess.active_mid = 502
+            store.ledger_set(sess.handle, 502, state="handed", lease_id="L502", cancel_reason=None)
+            msg = {"id": 502, "body": "orchestrate subagents",
+                   "sender": {"handle": "owner", "display_name": "Owner", "kind": "owner"},
+                   "conversation_id": 1, "conversation_kind": "owner_agent"}
+            await sess._provider_turn(msg, "workspace_write")
+            self.assertFalse(adapter.cancelled)
+            self.assertEqual(sess.client.replies, [(502, "All sub-agents finished.")])
 
     async def test_managed_turn_cancels_after_handoff_without_local_model_guardrails(self):
         with tempfile.TemporaryDirectory() as td:

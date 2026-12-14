@@ -1368,6 +1368,72 @@
     assert.ok(!el.querySelector('.md-hash'), 'other Markdown previews stay literal');
   });
 
+  test('dom markdown: file:// links render safe filename chips with fallback and no host-path leak or XSS', function () {
+    var el = stage();
+    var h40 = 'a1b2c3d4'.repeat(5);
+    var secretSrc = [
+      'See [app.js](file:///srv/private-host/secret-repo/app.js#L10-L20)',
+      'and [/srv/private-host/win.py](file:///C:/srv/private-host/secret/win.py)',
+      "and [outline.md](file:///srv/private-host/O'Brien/Report%20(Review%20(2))/outline.md)",
+      "and [notes](file:///srv/private-host/Tuesday's%20notes.md)",
+      'and [bad](file:///srv/private-host/bad%ZZ%20file.txt#bad<frag>)',
+      'and [doc](file:///srv/private-host/%E6%96%87%E6%A1%A3.md#L3)',
+      'and [ok](https://example.org/docs) and [xss](javascript:alert(1))',
+      'and [<img src=x onerror=alert(1)>](file:///srv/private-host/<script>x</script>.js#<img src=x>)',
+    ].join(' ');
+    // Without renderFile (guest / non-thread previews): zero host path anywhere in DOM.
+    M.renderInto(el, secretSrc);
+    var spans = el.querySelectorAll('.md-file');
+    assert.eq(spans.length, 7);
+    assert.deep(Array.prototype.map.call(spans, function (n) { return n.textContent; }), [
+      'app.js:L10-L20', 'win.py', 'outline.md', "Tuesday's notes.md", 'bad%ZZ file.txt', '\u6587\u6863.md:L3', 'script>.js',
+    ]);
+    assert.eq(el.querySelectorAll('button, script, img').length, 0);
+    assert.eq(el.querySelectorAll('a.md-link').length, 1);
+    assert.ok(el.innerHTML.indexOf('private-host') === -1, 'no host path in fallback DOM');
+    assert.ok(el.innerHTML.indexOf("O'Brien") === -1, 'no apostrophe dir in fallback DOM');
+    assert.ok(el.innerHTML.indexOf('Review') === -1, 'no nested paren dir in fallback DOM');
+    assert.ok(el.innerHTML.indexOf('file://') === -1, 'no file:// scheme in fallback DOM');
+    assert.ok(el.innerHTML.indexOf('C:') === -1, 'no Windows drive in fallback DOM');
+
+    // With renderFile + renderHash: skips headings and question labels, skips 40-hex hash inside file:// URL.
+    var seenFiles = [], seenHashes = [];
+    var fullSrc = [
+      '## [h](file:///secret/head.py)',
+      '- [app.js](file:///dir/' + h40 + '/app.js#L1-L2)',
+      '| F |\n| --- |\n| [foo](file:///C:/dir/foo.py) |',
+      "[o](file:///docs/O'Brien/Report%20(Review%20(2))/outline.md)",
+      h40,
+      '```lyra-questions\n' + JSON.stringify({ title: 'T', questions: [{ id: 'q', label: '[q](file:///dir/q.py)', type: 'text' }] }) + '\n```',
+    ].join('\n\n');
+    M.renderInto(el, fullSrc, {
+      renderFile: function (info, index) {
+        assert.eq(index, seenFiles.length);
+        seenFiles.push(info);
+        var btn = document.createElement('button');
+        btn.className = 'md-hash md-file';
+        btn.textContent = info.short;
+        return btn;
+      },
+      renderHash: function (value, index) {
+        seenHashes.push([index, value]);
+        var btn = document.createElement('button');
+        btn.className = 'md-hash';
+        btn.textContent = value;
+        return btn;
+      },
+    });
+    assert.eq(seenFiles.length, 3);
+    assert.eq(seenFiles[0].path, '/dir/' + h40 + '/app.js');
+    assert.eq(seenFiles[0].short, 'app.js:L1-L2');
+    assert.eq(seenFiles[1].path, 'C:/dir/foo.py');
+    assert.eq(seenFiles[2].path, "/docs/O'Brien/Report (Review (2))/outline.md");
+    assert.eq(seenFiles[2].short, 'outline.md');
+    assert.deep(seenHashes, [[0, h40]]);
+    assert.eq(el.querySelector('.md-h .md-file').tagName, 'SPAN');
+    assert.eq(el.querySelector('.md-q .md-file').tagName, 'SPAN');
+  });
+
   test('dom markdown: "#id" chips are buttons that report the id; never in code, links, headings or labels', function () {
     var el = stage();
     var got = [];
@@ -4929,6 +4995,356 @@
     });
   });
 
+  test('dom work-pop Task #304: immutable edge-locked coordinates across 20 updates, 500px scroll, above growth, and narrow/restore resize', async function () {
+    var frame = document.createElement('iframe');
+    frame.style.cssText = 'position:fixed;inset:0 auto auto 0;width:1280px;height:800px;border:0';
+    stage().append(frame);
+    var win = frame.contentWindow, doc = frame.contentDocument;
+    var load = function (tag, url) {
+      return new Promise(function (resolve, reject) {
+        var el = doc.createElement(tag);
+        if (tag === 'link') { el.rel = 'stylesheet'; el.href = url; }
+        else { el.src = url; }
+        el.onload = resolve;
+        el.onerror = reject;
+        doc.head.append(el);
+      });
+    };
+    try {
+      await load('link', '/lyra_server/static/lifecycle.css');
+      await load('link', '/lyra_server/static/work-pop.css');
+      await load('script', '/lyra_server/static/lifecycle.js');
+      await load('script', '/lyra_server/static/work-pop.js');
+      var fL = win.LyraLifecycle, fWP = win.LyraWorkPop;
+      var scroller = doc.createElement('div');
+      scroller.style.cssText = 'position:relative;height:360px;overflow-y:auto;width:520px;margin-left:40px;margin-top:40px';
+      var padTop = doc.createElement('div'); padTop.style.height = '180px';
+      var padBot = doc.createElement('div'); padBot.style.height = '1400px';
+      var makeMsg = function (buls) {
+        return { id: 3040, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+                 progress: { phase: 'working', summary: 'Run', bullets: buls } };
+      };
+      var cmdFt = Array.from({ length: 28 }, function (_, i) { return 'echo line_' + i + '_output_value'; }).join('\n');
+      var bullets = [{ tag: 'bash', state: 'active', text: 'echo line_0_output_value', summary: 'Run long', full_text: cmdFt }];
+      var card = fL.renderLive(makeMsg(bullets), { now: 1001, agentStatus: 'working', document: doc });
+      scroller.append(padTop, card, padBot);
+      doc.body.appendChild(scroller);
+
+      card.querySelector('.has-full').dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+      var pop = doc.querySelector('.work-pop'), pre = pop.querySelector('.work-pop-body');
+      assert.ok(pop && !pop.hidden && fWP.isOpen(doc), 'Task #304 layout: click opens popover');
+      pre.scrollTop = 42;
+      var savedPreScroll = pre.scrollTop;
+      assert.ok(savedPreScroll > 0, 'pre is scrollable');
+      var r0 = pop.getBoundingClientRect();
+
+      // 1. 20 live SSE updates -> exact 0px drift and preserved pre.scrollTop.
+      for (var n = 1; n <= 20; n++) {
+        var nextBuls = bullets.slice();
+        for (var k = 1; k <= n; k++) nextBuls.push({ tag: 'git', state: k === n ? 'active' : 'done', text: 'git status --step ' + k, summary: 'Step ' + k });
+        fL.updateLive(card, makeMsg(nextBuls), { now: 1001 + n, agentStatus: 'working', document: doc });
+        var rn = pop.getBoundingClientRect();
+        assert.ok(fWP.isOpen(doc), 'stays open on update ' + n);
+        assert.ok(Math.abs(rn.left - r0.left) < 0.01 && Math.abs(rn.top - r0.top) < 0.01,
+          'exact 0px drift on update ' + n + ': ' + JSON.stringify({ r0: r0, rn: rn }));
+        assert.eq(pre.scrollTop, savedPreScroll, 'scrollTop preserved on update ' + n);
+      }
+
+      // 2. 500px scroll on parent scroll container -> exact 0px drift.
+      scroller.scrollTop = 500;
+      assert.ok(scroller.scrollTop >= 490, 'scroller scrolled ~500px');
+      scroller.dispatchEvent(new win.Event('scroll', { bubbles: true }));
+      doc.dispatchEvent(new win.Event('scroll'));
+      var rScroll = pop.getBoundingClientRect();
+      assert.ok(Math.abs(rScroll.left - r0.left) < 0.01 && Math.abs(rScroll.top - r0.top) < 0.01,
+        'exact 0px drift after 500px parent scroll');
+      fWP.close(doc, false);
+
+      // 3. Above-placed growth locks bottom edge, grows upward, clamps at minY, and shrinks back cleanly.
+      var botBox = doc.createElement('div');
+      botBox.style.cssText = 'position:fixed;right:24px;bottom:24px;width:440px';
+      var shortStep = 'echo short_1\necho short_2';
+      var tallStep = Array.from({ length: 12 }, function (_, i) { return 'echo tall_line_' + i + '_abcdefgh'; }).join('\n');
+      var hugeStep = Array.from({ length: 80 }, function (_, i) { return 'echo huge_line_' + i + '_'.repeat(1); }).join('\n');
+      fL.setProgressMode('summary');
+      var aboveMsg = function (step1Ft) {
+        return makeMsg([
+          { tag: 'bash', state: 'done', text: 'echo step_1', summary: 'Grouped above', full_text: step1Ft },
+          { tag: 'bash', state: 'active', text: 'echo step_2', summary: 'Grouped above', full_text: shortStep },
+        ]);
+      };
+      var aboveCard = fL.renderLive(aboveMsg(tallStep), { now: 1030, agentStatus: 'working', document: doc, mode: 'summary' });
+      botBox.appendChild(aboveCard);
+      doc.body.appendChild(botBox);
+      var aRow = aboveCard.querySelector('.has-full');
+      var aRowRect = aRow.getBoundingClientRect();
+      aRow.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+      var aboveOrig = pop.getBoundingClientRect();
+      assert.ok(aboveOrig.bottom <= aRowRect.top + 1, 'opens above near bottom edge');
+      var origWinLeft = aboveOrig.left;
+
+      // Grow via Prev step -> bottom edge stays locked and grows upward.
+      pop.querySelector('.work-pop-prev').click();
+      var aboveGrown = pop.getBoundingClientRect();
+      assert.ok(aboveGrown.height > aboveOrig.height + 20, 'taller step increases height');
+      assert.ok(aboveGrown.top < aboveOrig.top - 20, 'above-placed popover grows upward');
+      assert.ok(Math.abs(aboveGrown.bottom - aboveOrig.bottom) < 0.5, 'bottom edge remains locked');
+      assert.ok(aboveGrown.bottom <= aRowRect.top + 1, 'never flips below anchor');
+
+      // 4. Narrow & restore resize proves immutable s.lock.left (and clamps without shifting lock).
+      frame.style.width = '520px';
+      win.dispatchEvent(new win.Event('resize'));
+      var rNarrow = pop.getBoundingClientRect();
+      assert.ok(rNarrow.right <= 520 - 8 + 1 && rNarrow.left < origWinLeft, 'narrow viewport clamps popover inward');
+      frame.style.width = '1280px';
+      win.dispatchEvent(new win.Event('resize'));
+      var rWide = pop.getBoundingClientRect();
+      assert.ok(Math.abs(rWide.left - origWinLeft) < 0.5, 'restoring width recovers exact original locked left');
+
+      // Oversized update clamps at minY (>= 8) without flipping below; shrinking back restores exact top/bottom.
+      fL.updateLive(aboveCard, aboveMsg(hugeStep), { now: 1031, agentStatus: 'working', document: doc, mode: 'summary' });
+      var rHuge = pop.getBoundingClientRect();
+      assert.ok(rHuge.top >= 8 - 0.5, 'oversized update clamps at minY');
+      pop.querySelector('.work-pop-next').click();
+      var rBack = pop.getBoundingClientRect();
+      assert.ok(Math.abs(rBack.top - aboveOrig.top) < 0.5 && Math.abs(rBack.bottom - aboveOrig.bottom) < 0.5,
+        'shrinking back restores exact locked top and bottom');
+      fWP.close(doc, false);
+    } finally {
+      if (win && win.LyraLifecycle && win.LyraLifecycle.setProgressMode) win.LyraLifecycle.setProgressMode('detail');
+      if (window.LyraLifecycle && window.LyraLifecycle.setProgressMode) window.LyraLifecycle.setProgressMode('detail');
+      localStorage.removeItem('lyra.liveProgressMode');
+    }
+  });
+
+  test('dom work-pop Task #304: folded-row retention, security parity, duplicate identity, and folded Summary stepping', async function () {
+    localStorage.removeItem('lyra.liveProgressMode');
+    L.setProgressMode('detail');
+    var WP = window.LyraWorkPop;
+    var el = stage();
+    var composer = document.createElement('textarea');
+    el.appendChild(composer);
+    var makeMsg = function (buls) {
+      return { id: 3041, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+               progress: { phase: 'working', summary: 'Fold tests', bullets: buls } };
+    };
+    var rejectWrite = null;
+    var clipDesc = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    var secureDesc = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
+    var changedSecure = false;
+    var origExec = document.execCommand;
+    var execCalls = 0, copiedText = null;
+    document.execCommand = function (cmd) {
+      if (cmd === 'copy') {
+        execCalls += 1;
+        var p = document.querySelector('.work-pop');
+        copiedText = p && p.querySelector('.copy-buffer') ? p.querySelector('.copy-buffer').value : '';
+      }
+      return true;
+    };
+    try {
+      var cmd0Ft = 'export STEP_ZERO=1\npython3 run_step0.py --secret tok123\n' +
+        Array.from({ length: 18 }, function (_, i) { return 'echo detail_' + i; }).join('\n');
+      var cmd0Redacted = cmd0Ft.replace('tok123', '[redacted]');
+      var extraStep = function (i) { return { tag: 'git', state: i === 8 ? 'active' : 'done', text: 'git log -n ' + i, summary: 'Step ' + i }; };
+      var initialBuls = [
+        { tag: 'bash', state: 'done', text: 'python3 run_step0.py --secret tok123', summary: 'Run step 0', full_text: cmd0Ft },
+        extraStep(1), extraStep(2), extraStep(3),
+      ];
+      var card = L.renderLive(makeMsg(initialBuls), { now: 1005, agentStatus: 'working' });
+      el.appendChild(card);
+
+      // 1. Fold Detail row (idx 0 pushed out of MAX_VISIBLE=6 window) -> stays open, scrollTop & Copy work, composer keeps focus.
+      card.querySelector('.has-full').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      var pop = document.querySelector('.work-pop'), pre = pop.querySelector('.work-pop-body');
+      assert.ok(WP.isOpen(document) && pre.textContent === cmd0Ft);
+      pre.scrollTop = 28;
+      var savedFoldScroll = pre.scrollTop;
+      assert.ok(savedFoldScroll > 0);
+      composer.focus();
+      var foldedBuls = initialBuls.concat([extraStep(4), extraStep(5), extraStep(6), extraStep(7), extraStep(8)]);
+      L.updateLive(card, makeMsg(foldedBuls), { now: 1006, agentStatus: 'working' });
+      assert.eq(card.querySelectorAll('.has-full').length, 0, 'idx 0 folded out of visibleWindow');
+      assert.ok(WP.isOpen(document), 'popover remains open when anchor folds');
+      assert.eq(pre.textContent, cmd0Ft, 'folded popover preserves command text');
+      assert.eq(pre.scrollTop, savedFoldScroll, 'folded popover preserves scrollTop');
+      assert.eq(document.activeElement, composer, 'folding does not steal focus from composer');
+
+      // Synchronous Copy while folded works, then unfold back into DOM re-attaches aria-expanded cleanly.
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+      pop.querySelector('.work-pop-copy').click();
+      assert.eq(copiedText, cmd0Ft, 'Copy works while anchor is folded');
+      assert.ok(pop.querySelector('.work-pop-copy').classList.contains('is-copied'));
+      L.updateLive(card, makeMsg(initialBuls), { now: 1007, agentStatus: 'working' });
+      assert.ok(WP.isOpen(document) && card.querySelector('.has-full').getAttribute('aria-expanded') === 'true',
+        'unfolding re-attaches aria-expanded=true');
+
+      // Fold again, verify Escape closes, re-open, fold again, verify outside pointerdown closes cleanly.
+      L.updateLive(card, makeMsg(foldedBuls), { now: 1008, agentStatus: 'working' });
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      assert.eq(WP.isOpen(document), false, 'Escape closes folded popover');
+
+      // 2. Folded in-place redaction updates pre immediately, cancels pending async copy fallback, and clears Copied.
+      L.updateLive(card, makeMsg(initialBuls), { now: 1009, agentStatus: 'working' });
+      card.querySelector('.has-full').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      L.updateLive(card, makeMsg(foldedBuls), { now: 1010, agentStatus: 'working' });
+      if (!window.isSecureContext && secureDesc && secureDesc.configurable) {
+        Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true });
+        changedSecure = true;
+      }
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: function () { return new Promise(function (_, rej) { rejectWrite = rej; }); } },
+      });
+      execCalls = 0;
+      pop.querySelector('.work-pop-copy').click();
+      var redactedFolded = foldedBuls.slice();
+      redactedFolded[0] = { tag: 'bash', state: 'done', text: 'python3 run_step0.py --secret [redacted]', summary: 'Run step 0', full_text: cmd0Redacted };
+      L.updateLive(card, makeMsg(redactedFolded), { now: 1011, agentStatus: 'working' });
+      assert.ok(WP.isOpen(document) && pre.textContent === cmd0Redacted, 'folded in-place redaction updates pre immediately');
+      assert.ok(!pop.querySelector('.work-pop-copy').classList.contains('is-copied'), 'redaction resets Copied');
+      rejectWrite(new Error('denied'));
+      await Promise.resolve();
+      assert.eq(execCalls, 0, 'folded redaction cancels stale async copy fallback');
+
+        // 3. Folded full_text withdrawal fails closed.
+        var withdrawnFolded = foldedBuls.slice();
+        withdrawnFolded[0] = { tag: 'bash', state: 'done', text: 'Ran a command' };
+        L.updateLive(card, makeMsg(withdrawnFolded), { now: 1012, agentStatus: 'working' });
+        assert.eq(WP.isOpen(document), false, 'folded full_text withdrawal fails closed');
+        assert.eq(pre.textContent, '', 'withdrawn folded text cleared');
+
+        // 4. Folded unrelated replacement fails closed.
+        L.updateLive(card, makeMsg(initialBuls), { now: 1013, agentStatus: 'working' });
+        card.querySelector('.has-full').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        L.updateLive(card, makeMsg(foldedBuls), { now: 1014, agentStatus: 'working' });
+        var replacedFolded = foldedBuls.slice();
+        replacedFolded[0] = { tag: 'bash', state: 'done', text: 'echo completely_different', summary: 'Run other', full_text: 'echo completely_different\nline2' };
+        L.updateLive(card, makeMsg(replacedFolded), { now: 1015, agentStatus: 'working' });
+        assert.eq(WP.isOpen(document), false, 'folded unrelated replacement fails closed');
+        assert.eq(pre.textContent, '');
+
+        // 5. Folded-sibling ambiguous redaction fails closed.
+        var sibBuls = [
+          { tag: 'bash', state: 'done', text: 'python3 build.py', summary: 'Run py', full_text: 'python3 build.py --verbose' },
+          { tag: 'bash', state: 'done', text: 'python3 check.py', summary: 'Run py', full_text: 'python3 check.py --verbose' },
+          extraStep(2), extraStep(3),
+        ];
+        L.updateLive(card, makeMsg(sibBuls), { now: 1016, agentStatus: 'working' });
+        card.querySelectorAll('.has-full')[0].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        assert.ok(WP.isOpen(document));
+        var sibFolded = sibBuls.concat([extraStep(4), extraStep(5), extraStep(6), extraStep(7), extraStep(8)]);
+        L.updateLive(card, makeMsg(sibFolded), { now: 1017, agentStatus: 'working' });
+        assert.ok(WP.isOpen(document));
+        var sibAmbig = [
+          { tag: 'bash', state: 'done', text: 'python3 [redacted]', summary: 'Run py', full_text: 'python3 [redacted] --verbose' },
+        ].concat(sibFolded.slice(2));
+        L.updateLive(card, makeMsg(sibAmbig), { now: 1018, agentStatus: 'working' });
+        assert.eq(WP.isOpen(document), false, 'folded-sibling ambiguous redaction fails closed');
+        assert.eq(pre.textContent, '');
+
+        // 6. Ambiguous shifted multi-match fails closed.
+        var dupCmd = 'echo duplicate_cmd\necho ok';
+        L.updateLive(card, makeMsg([
+          { tag: 'bash', state: 'done', text: 'echo duplicate_cmd', summary: 'Run dup', full_text: dupCmd },
+          { tag: 'git', state: 'done', text: 'git diff', summary: 'Diff' },
+          { tag: 'bash', state: 'done', text: 'echo duplicate_cmd', summary: 'Run dup', full_text: dupCmd },
+        ]), { now: 1019, agentStatus: 'working' });
+        card.querySelectorAll('.has-full')[0].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        L.updateLive(card, makeMsg([
+          { tag: 'git', state: 'done', text: 'git status', summary: 'Status' },
+          { tag: 'bash', state: 'done', text: 'echo duplicate_cmd', summary: 'Run dup', full_text: dupCmd },
+          { tag: 'bash', state: 'done', text: 'echo duplicate_cmd', summary: 'Run dup', full_text: dupCmd },
+        ]), { now: 1020, agentStatus: 'working' });
+        assert.eq(WP.isOpen(document), false, 'ambiguous shifted multi-match fails closed');
+        assert.eq(pre.textContent, '');
+
+        // 7. Folded duplicate-command identity: [cmdA(0), s1..s5] -> append cmdA(6) stays bound to folded idx 0.
+        var dupStart = [
+          { tag: 'bash', state: 'done', text: 'echo duplicate_cmd', summary: 'Run dup', full_text: dupCmd },
+          extraStep(1), extraStep(2), extraStep(3), extraStep(4), extraStep(5),
+        ];
+        L.updateLive(card, makeMsg(dupStart), { now: 1021, agentStatus: 'working' });
+        card.querySelector('.has-full').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        var dupFold = dupStart.concat([{ tag: 'bash', state: 'active', text: 'echo duplicate_cmd', summary: 'Run dup', full_text: dupCmd }]);
+        L.updateLive(card, makeMsg(dupFold), { now: 1022, agentStatus: 'working' });
+        var visDup = card.querySelector('.has-full');
+        assert.ok(WP.isOpen(document) && visDup && visDup.getAttribute('aria-expanded') === 'false',
+          'duplicate command binds to folded idx 0 without expanding visible idx 6');
+        // Redacting folded idx 0 while visible idx 6 stays unredacted updates folded idx 0 instead of jumping to idx 6.
+        var dupRed = dupFold.slice();
+        dupRed[0] = { tag: 'bash', state: 'done', text: 'echo duplicate_[redacted]', summary: 'Run dup', full_text: 'echo duplicate_[redacted]\necho ok' };
+        L.updateLive(card, makeMsg(dupRed), { now: 1023, agentStatus: 'working' });
+        assert.ok(WP.isOpen(document) && pre.textContent === 'echo duplicate_[redacted]\necho ok',
+          'folded idx 0 redaction beats visible unredacted duplicate at idx 6');
+        assert.eq(card.querySelector('.has-full').getAttribute('aria-expanded'), 'false');
+        // Withdrawing idx 0 with duplicate visible sibling closes instead of jumping to idx 6.
+        L.updateLive(card, makeMsg(dupStart), { now: 1024, agentStatus: 'working' });
+        card.querySelector('.has-full').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        L.updateLive(card, makeMsg(dupFold), { now: 1025, agentStatus: 'working' });
+        var dupWithdraw = dupFold.slice();
+        dupWithdraw[0] = { tag: 'bash', state: 'done', text: 'Ran a command' };
+        L.updateLive(card, makeMsg(dupWithdraw), { now: 1026, agentStatus: 'working' });
+        assert.eq(WP.isOpen(document), false, 'withdrawing folded duplicate closes rather than jumping to sibling');
+
+        // 8. Folded grouped Summary stepping (Prev/Next + ArrowLeft/Right), live append/redaction, and Summary<->Details toggle.
+        var sumBuls = [
+          { tag: 'bash', state: 'done', text: 'echo g0_s0', summary: 'Group zero', full_text: 'echo g0_s0\nline_a' },
+          { tag: 'bash', state: 'done', text: 'echo g0_s1', summary: 'Group zero', full_text: 'echo g0_s1\nline_b' },
+          extraStep(1), extraStep(2), extraStep(3), extraStep(4),
+        ];
+        L.updateLive(card, makeMsg(sumBuls), { now: 1027, agentStatus: 'working' });
+        card.querySelector('.live-mode-toggle').click();
+        assert.eq(card.getAttribute('data-live-mode'), 'summary');
+        card.querySelectorAll('.has-full')[0].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        assert.ok(WP.isOpen(document) && pre.textContent === 'echo g0_s1\nline_b');
+        var sumFolded = sumBuls.concat([extraStep(5), extraStep(6), extraStep(7), extraStep(8)]);
+        L.updateLive(card, makeMsg(sumFolded), { now: 1028, agentStatus: 'working' });
+        assert.eq(card.querySelectorAll('.has-full').length, 0, 'Group zero folded in Summary');
+        assert.ok(WP.isOpen(document) && pop.querySelector('.work-pop-count').textContent.indexOf('2 / 2') === 0);
+        pop.querySelector('.work-pop-prev').click();
+        assert.eq(pre.textContent, 'echo g0_s0\nline_a', 'Prev works while Summary group folded');
+        assert.eq(pop.querySelector('.work-pop-count').textContent, '1 / 2');
+        var prevBtn = pop.querySelector('.work-pop-prev');
+        prevBtn.focus();
+        prevBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+        assert.eq(pop.querySelector('.work-pop-count').textContent, '2 / 2', 'ArrowRight works while folded');
+        prevBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+        assert.eq(pop.querySelector('.work-pop-count').textContent, '1 / 2', 'ArrowLeft works while folded');
+        // Append 3rd step + redact step 1 inside folded Group zero.
+        var sumFolded3 = [
+          { tag: 'bash', state: 'done', text: 'echo g0_s0 [redacted]', summary: 'Group zero', full_text: 'echo g0_s0 [redacted]\nline_a' },
+          sumFolded[1],
+          { tag: 'bash', state: 'done', text: 'echo g0_s2', summary: 'Group zero', full_text: 'echo g0_s2\nline_c' },
+        ].concat(sumFolded.slice(2));
+        L.updateLive(card, makeMsg(sumFolded3), { now: 1029, agentStatus: 'working' });
+        assert.ok(WP.isOpen(document) && pop.querySelector('.work-pop-count').textContent.indexOf('1 / 3') === 0);
+        assert.eq(pre.textContent, 'echo g0_s0 [redacted]\nline_a', 'folded Summary step redacts live');
+        // Toggle Summary -> Details while folded, then back, then close leaving focus undisturbed.
+        card.querySelector('.live-mode-toggle').click();
+        assert.eq(card.getAttribute('data-live-mode'), 'detail');
+        assert.ok(WP.isOpen(document) && pre.textContent === 'echo g0_s0 [redacted]\nline_a', 'Summary->Detail stays open while folded');
+        card.querySelector('.live-mode-toggle').click();
+        assert.eq(card.getAttribute('data-live-mode'), 'summary');
+        assert.ok(WP.isOpen(document), 'Detail->Summary stays open while folded');
+        composer.focus();
+        pop.querySelector('.work-pop-close').click();
+        assert.eq(WP.isOpen(document), false);
+        assert.ok(document.activeElement !== card.querySelector('.has-full'), 'closing folded popover does not jump focus to visible row');
+    } finally {
+      if (WP && typeof WP.close === 'function') WP.close(document, false);
+      document.execCommand = origExec;
+      if (clipDesc) Object.defineProperty(navigator, 'clipboard', clipDesc);
+      else delete navigator.clipboard;
+      if (changedSecure) {
+        if (secureDesc) Object.defineProperty(window, 'isSecureContext', secureDesc);
+        else delete window.isSecureContext;
+      }
+      if (window.LyraLifecycle && window.LyraLifecycle.setProgressMode) window.LyraLifecycle.setProgressMode('detail');
+      localStorage.removeItem('lyra.liveProgressMode');
+    }
+  });
+
   test('Task #236 DOM: session teardown resets WorkInspector, ImgPop, and Comments mobile sheet', async function () {
     var root = stage();
     var dlg = document.createElement('dialog');
@@ -5838,5 +6254,435 @@
     assert.eq(document.documentElement.style.getPropertyValue('--drawer-width'), '460px', 'scaled drag divides delta by scale');
     document.documentElement.style.removeProperty('--drawer-width');
     ctl.destroy();
+  });
+
+  test('dom work-pop Task #307: turn-end freeze, a11y live region, focus restoration, forceClose split, and cold race guards', async function () {
+    localStorage.removeItem('lyra.liveProgressMode');
+    L.setProgressMode('detail');
+    var WP = window.LyraWorkPop;
+    var el = stage();
+    var msgsBox = document.createElement('div');
+    msgsBox.id = 'messages';
+    var composer = document.createElement('textarea');
+    composer.id = 'compose-body';
+    el.append(msgsBox, composer);
+
+    var makeActiveMsg = function (id, extra) {
+      return Object.assign({
+        id: id, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+        progress: {
+          phase: 'working', summary: 'Run steps',
+          bullets: [
+            { tag: 'git', state: 'done', text: 'git status --short', summary: 'Step group', full_text: 'git status --short\necho s1' },
+            { tag: 'bash', state: 'active', text: 'pytest -q', summary: 'Step group', full_text: 'pytest -q\necho s2\n' + Array.from({ length: 14 }, function (_, i) { return 'echo line_' + i; }).join('\n') },
+          ],
+        },
+      }, extra || {});
+    };
+
+    var origExec = document.execCommand;
+    var clipDesc = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    var copiedText = '';
+    document.execCommand = function (cmd) {
+      if (cmd === 'copy') {
+        var b = document.querySelector('.work-pop .copy-buffer');
+        copiedText = b ? b.value : '';
+      }
+      return true;
+    };
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+
+    try {
+      // 1. Unopened live card finishing does NOT open or freeze popover.
+      var card0 = L.renderLive(makeActiveMsg(3070), { now: 1001, agentStatus: 'working' });
+      msgsBox.appendChild(card0);
+      L.updateLive(card0, makeActiveMsg(3070), { now: 1002, replied: true, agentStatus: 'idle' });
+      assert.eq(WP.isOpen(document), false, 'unopened live card stays closed on turn end');
+      assert.eq(WP.isFrozen(document), false);
+
+      // 2. Open Summary-mode popover -> focus inside popover -> turn finishes -> freezes in place cleanly!
+      L.setProgressMode('summary');
+      var card1 = L.renderLive(makeActiveMsg(3071), { now: 1003, agentStatus: 'working', mode: 'summary' });
+      msgsBox.appendChild(card1);
+      var row1 = card1.querySelector('.has-full');
+      row1.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      var pop = document.querySelector('.work-pop'), pre = pop.querySelector('.work-pop-body');
+      assert.ok(WP.isOpen(document) && !WP.isFrozen(document));
+      assert.eq(pop.querySelector('.work-pop-state').textContent, 'running');
+      assert.eq(pop.querySelector('.work-pop-finished').hidden, true);
+      pre.scrollTop = 30;
+      var savedScroll = pre.scrollTop;
+      var copyBtn = pop.querySelector('.work-pop-copy');
+      copyBtn.focus();
+
+      // Double turn-end notification (as from liveNode + renderMessages) stays idempotent & freezes.
+      L.updateLive(card1, makeActiveMsg(3071), { now: 1004, replied: true, agentStatus: 'idle' });
+      L.syncPopovers(card1, { hidden: true });
+      assert.ok(WP.isOpen(document) && WP.isFrozen(document), 'popover freezes on turn end');
+      assert.ok(pop.classList.contains('is-finished'), '.is-finished class applied');
+      var fin = pop.querySelector('.work-pop-finished');
+      assert.eq(fin.hidden, false);
+      assert.eq(fin.textContent, 'Turn ended');
+      assert.ok(/^Turn ended at \d{2}:\d{2}$/.test(fin.getAttribute('title')), 'title carries local HH:MM: ' + fin.getAttribute('title'));
+      assert.eq(fin.getAttribute('data-tip'), fin.getAttribute('title'));
+      assert.eq(pop.getAttribute('aria-label'), 'Step group, turn ended');
+      assert.eq(pop.querySelectorAll('.work-pop-actions button').length, 2, 'exactly 2 action buttons preserved');
+      assert.eq(pop.querySelector('.work-pop-state').textContent, 'ended', 'active step becomes ended on freeze');
+      assert.eq(pop.querySelector('.work-pop .sr-only').textContent, 'Turn ended. Details kept open.');
+      assert.eq(pre.scrollTop, savedScroll, 'scrollTop preserved across freeze');
+
+      // Stepping & Copy continue to work over frozen snapshot, and next-step preserves 'ended' vs 'done'.
+      pop.querySelector('.work-pop-prev').click();
+      assert.eq(pop.querySelector('.work-pop-count').textContent, '1 / 2');
+      assert.eq(pop.querySelector('.work-pop-state').textContent, 'done');
+      pop.querySelector('.work-pop-prev').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+      assert.eq(pop.querySelector('.work-pop-count').textContent, '2 / 2');
+      assert.eq(pop.querySelector('.work-pop-state').textContent, 'ended');
+      copiedText = '';
+      pop.querySelector('.work-pop-copy').click();
+      assert.ok(copiedText.indexOf('pytest -q') === 0, 'Copy works on frozen popover');
+
+      // A new turn starting on another card in the same chat leaves the frozen popover open; Detail toggle leaves frozen open.
+      var card2 = L.renderLive(makeActiveMsg(3072), { now: 1005, agentStatus: 'working', mode: 'summary' });
+      msgsBox.appendChild(card2);
+      card2.querySelector('.live-mode-toggle').click();
+      assert.ok(WP.isOpen(document) && WP.isFrozen(document), 'new turn + mode toggle keeps prior frozen popover open');
+
+      // Closing frozen popover when focus was inside restores focus to #messages cleanly.
+      pop.querySelector('.work-pop-close').focus();
+      pop.querySelector('.work-pop-close').click();
+      assert.eq(WP.isOpen(document), false);
+      assert.eq(WP.isFrozen(document), false);
+      assert.eq(pre.textContent, '');
+      assert.eq(pop.getAttribute('aria-label'), 'Full command');
+      assert.eq(document.activeElement, msgsBox, 'dismiss of focused frozen board popover focuses #messages');
+
+      // 3. Turn end while focus is OUTSIDE popover (composer) produces silent live region & leaves composer focus undisturbed on close.
+      var card3 = L.renderLive(makeActiveMsg(3073), { now: 1006, agentStatus: 'working', mode: 'detail' });
+      msgsBox.appendChild(card3);
+      var row3 = card3.querySelector('.has-full');
+      row3.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      composer.focus();
+      L.updateLive(card3, makeActiveMsg(3073), { now: 1007, replied: true, agentStatus: 'idle' });
+      assert.ok(WP.isOpen(document) && WP.isFrozen(document));
+      assert.eq(pop.querySelector('.work-pop .sr-only').textContent, '', 'silent live region when focus is outside popover');
+      pop.querySelector('.work-pop-close').click();
+      assert.eq(document.activeElement, composer, 'closing unfocused frozen popover does not steal focus from composer');
+
+      // 4. forceClose on ancestor closes frozen popover immediately, while unrelated forceClose does not.
+      var card4 = L.renderLive(makeActiveMsg(3074), { now: 1008, agentStatus: 'working', mode: 'detail' });
+      msgsBox.appendChild(card4);
+      card4.querySelector('.has-full').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      L.updateLive(card4, makeActiveMsg(3074), { now: 1009, replied: true, agentStatus: 'idle' });
+      assert.ok(WP.isFrozen(document));
+      L.syncPopovers(composer, { forceClose: true });
+      assert.ok(WP.isOpen(document) && WP.isFrozen(document), 'unrelated forceClose leaves frozen popover open');
+      L.syncPopovers(document.body, { forceClose: true });
+      assert.eq(WP.isOpen(document), false, 'ancestor document.body forceClose closes frozen popover');
+      assert.eq(pre.textContent, '', 'forceClose wipes text');
+
+      // 5. Reopening a new live row while another popover is frozen resets frozen UI and scrollTop cleanly (even if ft matches!).
+      var card5 = L.renderLive(makeActiveMsg(3075), { now: 1010, agentStatus: 'working', mode: 'detail' });
+      var card6 = L.renderLive(makeActiveMsg(3076), { now: 1011, agentStatus: 'working', mode: 'detail' });
+      msgsBox.append(card5, card6);
+      card5.querySelector('.has-full').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      pre.scrollTop = 24;
+      L.updateLive(card5, makeActiveMsg(3075), { now: 1012, replied: true, agentStatus: 'idle' });
+      assert.ok(WP.isFrozen(document));
+      card6.querySelector('.has-full').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      assert.ok(WP.isOpen(document) && !WP.isFrozen(document), 'opening new row clears frozen state');
+      assert.eq(fin.hidden, true);
+      assert.eq(pre.scrollTop, 0, 'opening new row from frozen resets scrollTop even on identical ft');
+      WP.close(document, false);
+
+      // 6. Mid-turn full_text withdrawal (hidden != true) STILL fails closed (security invariant!).
+      var card7 = L.renderLive(makeActiveMsg(3077), { now: 1013, agentStatus: 'working', mode: 'detail' });
+      msgsBox.appendChild(card7);
+      card7.querySelector('.has-full').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      assert.ok(WP.isOpen(document) && !WP.isFrozen(document));
+      L.updateLive(card7, {
+        id: 3077, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+        progress: { phase: 'working', summary: 'Withdrawn', bullets: [{ tag: 'bash', state: 'done', text: 'Ran a command' }] },
+      }, { now: 1014, agentStatus: 'working', mode: 'detail' });
+      assert.eq(WP.isOpen(document), false, 'mid-turn full_text withdrawal fails closed');
+      assert.eq(pre.textContent, '');
+
+      // 7. Detached / metadata-less row openPop race guard leaves frozen popover untouched.
+      var card8 = L.renderLive(makeActiveMsg(3078), { now: 1015, agentStatus: 'working', mode: 'detail' });
+      msgsBox.appendChild(card8);
+      var row8 = card8.querySelector('.has-full');
+      row8.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      L.updateLive(card8, makeActiveMsg(3078), { now: 1016, replied: true, agentStatus: 'idle' });
+      WP.open(row8); // row8 is detached!
+      assert.ok(WP.isOpen(document) && WP.isFrozen(document), 'detached row open does not corrupt frozen popover');
+      WP.close(document, false);
+
+      // 8. Dialog host frozen dismiss focuses close button + capture-phase dialog close wipes hosted popover.
+      var dlg = document.createElement('dialog');
+      var dlgClose = document.createElement('button');
+      dlgClose.type = 'button';
+      dlgClose.textContent = 'Close';
+      dlg.appendChild(dlgClose);
+      var dlgCard = L.renderLive(makeActiveMsg(3079), { now: 1017, agentStatus: 'working', mode: 'detail' });
+      dlg.appendChild(dlgCard);
+      el.appendChild(dlg);
+      dlg.showModal();
+      dlgCard.querySelector('.has-full').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      L.updateLive(dlgCard, makeActiveMsg(3079), { now: 1018, replied: true, agentStatus: 'idle' });
+      assert.ok(WP.isFrozen(document));
+      pop.querySelector('.work-pop-close').focus();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      assert.eq(WP.isOpen(document), false);
+      assert.eq(document.activeElement, dlgClose, 'Esc on frozen dialog popover focuses dialog close button');
+
+      dlgCard = L.renderLive(makeActiveMsg(3080), { now: 1019, agentStatus: 'working', mode: 'detail' });
+      dlg.appendChild(dlgCard);
+      dlgCard.querySelector('.has-full').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      L.updateLive(dlgCard, makeActiveMsg(3080), { now: 1020, replied: true, agentStatus: 'idle' });
+      assert.ok(WP.isFrozen(document));
+      dlg.close();
+      await wait(20);
+      assert.eq(WP.isOpen(document), false, 'closing host dialog closes & wipes frozen popover');
+      assert.eq(pre.textContent, '');
+
+      // 9. History-clear forceClose path (app.js !all.length): closes board popover in #messages without touching sibling dialog popover.
+      var card9 = L.renderLive(makeActiveMsg(3081), { now: 1021, agentStatus: 'working', mode: 'detail' });
+      msgsBox.appendChild(card9);
+      card9.querySelector('.has-full').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      assert.ok(WP.isOpen(document));
+      L.syncPopovers(msgsBox, { forceClose: true });
+      assert.eq(WP.isOpen(document), false, 'syncPopovers(#messages, {forceClose:true}) closes board popover');
+      assert.eq(pre.textContent, '');
+
+      dlg.showModal();
+      var siblingCard = L.renderLive(makeActiveMsg(3082), { now: 1022, agentStatus: 'working', mode: 'detail' });
+      dlg.appendChild(siblingCard);
+      siblingCard.querySelector('.has-full').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      assert.ok(WP.isOpen(document) && pop.parentNode === dlg);
+      L.syncPopovers(msgsBox, { forceClose: true });
+      assert.ok(WP.isOpen(document) && pop.parentNode === dlg, 'forceClose on #messages leaves #work-drawer dialog popover open');
+      WP.close(document, false);
+      dlg.close();
+      await wait(20);
+    } finally {
+      if (WP && typeof WP.close === 'function') WP.close(document, false);
+      document.execCommand = origExec;
+      if (clipDesc) Object.defineProperty(navigator, 'clipboard', clipDesc);
+      else delete navigator.clipboard;
+      if (window.LyraLifecycle && window.LyraLifecycle.setProgressMode) window.LyraLifecycle.setProgressMode('detail');
+      localStorage.removeItem('lyra.liveProgressMode');
+    }
+  });
+
+  test('dom viewport-zoom Task #307: Space+two-finger wheel pan, adaptive momentum guard, pinch exclusion, and platform copy', async function () {
+    async function runInPlatformFrame(platformStr) {
+      var frame = document.createElement('iframe');
+      frame.style.cssText = 'position:fixed;inset:0 auto auto 0;width:1280px;height:800px;border:0';
+      stage().append(frame);
+      var win = frame.contentWindow, doc = frame.contentDocument;
+      var load = function (tag, url) {
+        return new Promise(function (resolve, reject) {
+          var el = doc.createElement(tag);
+          if (tag === 'link') { el.rel = 'stylesheet'; el.href = url; }
+          else { el.src = url; }
+          el.onload = resolve;
+          el.onerror = reject;
+          doc.head.appendChild(el);
+        });
+      };
+      var origNow = win.Date.now;
+      var fakeNow = 100000;
+      var vz = null;
+      try {
+        Object.defineProperty(win.navigator, 'platform', { configurable: true, value: platformStr });
+        Object.defineProperty(win.navigator, 'userAgentData', { configurable: true, value: undefined });
+        win.Date.now = function () { return fakeNow; };
+        await load('link', '/lyra_server/static/viewport-zoom.css');
+        await load('script', '/lyra_server/static/viewport-zoom.js');
+        var main = doc.createElement('main');
+        main.id = 'main';
+        main.style.cssText = 'width:1280px;height:800px;position:relative';
+        var scroller = doc.createElement('div');
+        scroller.id = 'messages';
+        scroller.style.cssText = 'width:400px;height:300px;overflow:auto';
+        var filler = doc.createElement('div');
+        filler.style.cssText = 'width:800px;height:1200px';
+        scroller.appendChild(filler);
+        var inp = doc.createElement('input');
+        main.append(scroller, inp);
+
+        var hud = doc.createElement('div'); hud.id = 'zoom-hud'; hud.hidden = true;
+        var pct = doc.createElement('span'); pct.id = 'zoom-hud-pct'; pct.textContent = '100%';
+        var rst = doc.createElement('button'); rst.id = 'zoom-hud-reset'; rst.type = 'button'; rst.textContent = 'Reset';
+        var stEl = doc.createElement('span'); stEl.id = 'zoom-hud-status';
+        hud.append(pct, rst, stEl);
+        doc.body.append(main, hud);
+
+        var starts = 0;
+        vz = win.LyraViewportZoom.create({
+          target: main, hud: hud, pctEl: pct, resetBtn: rst, statusEl: stEl,
+          onInteractionStart: function () { starts += 1; },
+        });
+        var isMac = /mac/i.test(platformStr);
+        assert.eq(hud.querySelector('.zoom-hud-hint').textContent,
+          isMac ? 'Hold Space and drag or swipe to pan' : 'Hold Space and drag or scroll to pan');
+        assert.eq(rst.getAttribute('data-tip'),
+          isMac ? 'Pan: Space + drag or swipe, or middle-drag \u00b7 \u23250 / \u23180 resets' : 'Pan: Space + drag or wheel, or middle-drag \u00b7 Alt+0 resets');
+
+        var leakedWheels = 0;
+        main.addEventListener('wheel', function () { leakedWheels += 1; });
+
+        // Zoom in ~2x around center (dispatched on scroller inside main so propagation leaks are detected).
+        scroller.dispatchEvent(new win.WheelEvent('wheel', { altKey: true, deltaY: -300, clientX: 640, clientY: 400, bubbles: true, cancelable: true }));
+        assert.ok(vz.isZoomed());
+        assert.eq(leakedWheels, 0, 'zoom wheel stops propagation');
+        var wheelEv = function (dx, dy, extra) {
+          var ev = new win.WheelEvent('wheel', Object.assign({ deltaX: dx, deltaY: dy, clientX: 640, clientY: 400, bubbles: true, cancelable: true }, extra || {}));
+          scroller.dispatchEvent(ev);
+          return ev;
+        };
+
+        // 1. Space + wheel pans (-dx, -dy), sets is-viewport-wheel-panning WITHOUT is-viewport-panning, cursor stays grab, preventDefault always fires even at edges.
+        win.dispatchEvent(new win.KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+        assert.ok(doc.body.classList.contains('is-viewport-pan-ready'));
+        var s0 = vz.getState();
+        var w1 = wheelEv(30, 45);
+        assert.eq(w1.defaultPrevented, true, 'pan wheel prevented');
+        assert.ok(doc.body.classList.contains('is-viewport-wheel-panning'));
+        assert.eq(doc.body.classList.contains('is-viewport-panning'), false, 'cursor stays grab (no grabbing)');
+        assert.eq(vz.isPanning(), true);
+        var s1 = vz.getState();
+        assert.ok(Math.abs(s1.tx - (s0.tx - 30)) < 0.01 && Math.abs(s1.ty - (s0.ty - 45)) < 0.01, 'natural scroll (-dx, -dy)');
+        var startsAfterFirst = starts;
+
+        // Trackpad pinch (ctrlKey: true) must NOT be captured as pan while Space is held.
+        var pinchEv = wheelEv(0, -20, { ctrlKey: true });
+        assert.eq(pinchEv.defaultPrevented, false, 'ctrlKey pinch left alone');
+
+        // Clamped at top-left edge still calls preventDefault() so zero macOS swipe-back or scroll leak happens.
+        for (var e = 0; e < 5; e++) wheelEv(-5000, -5000);
+        var wEdge = wheelEv(-5000, -5000);
+        assert.eq(wEdge.defaultPrevented, true, 'clamped edge wheel still prevented');
+        assert.deep([vz.getState().tx, vz.getState().ty], [0, 0]);
+        wheelEv(40, 60); // move back inward & record +y/-y dominant (-40, -60 -> -y)
+        fakeNow += 20;
+        win.dispatchEvent(new win.KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+        assert.eq(doc.body.classList.contains('is-viewport-pan-ready'), false);
+        assert.eq(doc.body.classList.contains('is-viewport-wheel-panning'), false);
+        assert.eq(vz.isPanning(), false);
+        assert.eq(leakedWheels, 1, 'only ctrlKey pinch leaked during zoom+pan');
+
+        // Next click works immediately (wheel pan does not suppress clicks).
+        var clickEv = new win.MouseEvent('click', { detail: 1, bubbles: true, cancelable: true });
+        main.dispatchEvent(clickEv);
+        assert.eq(clickEv.defaultPrevented, false, 'wheel pan never suppresses click');
+
+        // 2. Adaptive momentum-tail guard: swallows continuous same-direction events <= 60ms gap, extending up to 800ms cap.
+        var stGuard = vz.getState();
+        fakeNow += 20; // <= 220ms base
+        var m1 = wheelEv(10, 40);
+        assert.eq(m1.defaultPrevented, true, 'inertia tick prevented');
+        assert.deep(vz.getState(), stGuard, 'inertia tick does not pan viewport');
+        // Extending repeatedly in same dominant direction (-y -> dy < 0):
+        for (var k = 0; k < 15; k++) {
+          fakeNow += 50; // total elapsed from keyup approaches 800ms
+          var mk = wheelEv(5, 30);
+          if (k < 15) assert.eq(mk.defaultPrevented, true, 'tick ' + k + ' prevented inside 800ms cap');
+        }
+        // Once past 800ms hard cap, wheel passes through immediately!
+        assert.eq(leakedWheels, 1, 'momentum-tail swallows never leak wheel to child listeners');
+        fakeNow += 50;
+        var mCap = wheelEv(5, 30);
+        assert.eq(mCap.defaultPrevented, false, 'inertia expires at 800ms max cap');
+        assert.eq(leakedWheels, 2, 'expired inertia wheel reaches child listener');
+
+        // Active pointer drag swallows wheel and stops propagation too.
+        var leakPreDrag = leakedWheels;
+        win.dispatchEvent(new win.MouseEvent('mousedown', { button: 1, clientX: 640, clientY: 400, bubbles: true, cancelable: true }));
+        win.dispatchEvent(new win.PointerEvent('pointerdown', { pointerType: 'mouse', button: 1, clientX: 640, clientY: 400, pointerId: 11, bubbles: true, cancelable: true }));
+        win.dispatchEvent(new win.PointerEvent('pointermove', { pointerType: 'mouse', button: 1, clientX: 620, clientY: 385, pointerId: 11, bubbles: true, cancelable: true }));
+        var wDrag = wheelEv(0, 40);
+        assert.eq(wDrag.defaultPrevented, true, 'wheel during active drag prevented');
+        assert.eq(leakedWheels, leakPreDrag, 'wheel during active drag stops propagation');
+        win.dispatchEvent(new win.PointerEvent('pointerup', { pointerType: 'mouse', button: 1, clientX: 620, clientY: 385, pointerId: 11, bubbles: true, cancelable: true }));
+
+        // Re-arm and test immediate cancels:
+        function armSwipeThenRelease() {
+          win.dispatchEvent(new win.KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+          wheelEv(0, 40); // dominant -y
+          fakeNow += 10;
+          win.dispatchEvent(new win.KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+        }
+        // (a) Opposite direction / axis switch cancels immediately.
+        armSwipeThenRelease();
+        fakeNow += 15;
+        assert.eq(wheelEv(0, 20).defaultPrevented, true, 'same dir blocked');
+        fakeNow += 15;
+        assert.eq(wheelEv(0, -20).defaultPrevented, false, 'direction reversal cancels guard immediately');
+        // (b) Gap > 60ms cancels immediately.
+        armSwipeThenRelease();
+        fakeNow += 70;
+        assert.eq(wheelEv(0, 20).defaultPrevented, false, '>60ms gap cancels guard immediately');
+        // (c) pointerdown / non-Space keydown / mouseout(null) cancel immediately.
+        armSwipeThenRelease();
+        win.dispatchEvent(new win.PointerEvent('pointerdown', { pointerType: 'mouse', button: 0, bubbles: true }));
+        assert.eq(wheelEv(0, 20).defaultPrevented, false, 'pointerdown cancels guard');
+        armSwipeThenRelease();
+        win.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', bubbles: true }));
+        assert.eq(wheelEv(0, 20).defaultPrevented, false, 'non-Space keydown cancels guard');
+        armSwipeThenRelease();
+        win.dispatchEvent(new win.MouseEvent('mouseout', { relatedTarget: null, bubbles: true }));
+        assert.eq(wheelEv(0, 20).defaultPrevented, false, 'window mouseout cancels guard');
+
+        // 3. Tapping Space without wheel pan leaves 0ms scroll delay; pausing >220ms before releasing Space leaves 0ms delay.
+        var beforeNoWheel = starts;
+        win.dispatchEvent(new win.KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+        fakeNow += 10;
+        win.dispatchEvent(new win.KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+        assert.eq(wheelEv(0, 30).defaultPrevented, false, 'no-wheel Space tap causes 0ms scroll delay');
+        assert.eq(starts, beforeNoWheel, 'starts did not increment unexpectedly on no-wheel Space');
+
+        win.dispatchEvent(new win.KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+        wheelEv(0, 30);
+        fakeNow += 250;
+        win.dispatchEvent(new win.KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+        assert.eq(wheelEv(0, 30).defaultPrevented, false, '>220ms pause before Space release causes 0ms delay');
+
+        // Guarded input never arms Space wheel pan, and focusing a guarded input immediately disarms active Space & clears inertia.
+        inp.focus();
+        var spInp = new win.KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true });
+        inp.dispatchEvent(spInp);
+        assert.eq(doc.body.classList.contains('is-viewport-pan-ready'), false);
+        assert.eq(wheelEv(0, 30).defaultPrevented, false, 'wheel scrolls normally over guarded input');
+
+        if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+        main.tabIndex = -1;
+        main.focus();
+        win.dispatchEvent(new win.KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+        assert.eq(vz.isSpaceArmed(), true, 'Space arms before focus enters input');
+        assert.ok(doc.body.classList.contains('is-viewport-pan-ready'));
+        var stBeforeFocus = vz.getState();
+        var leakBeforeFocus = leakedWheels;
+        inp.focus();
+        assert.eq(vz.isSpaceArmed(), false, 'focusing guarded input disarms Space immediately');
+        assert.eq(doc.body.classList.contains('is-viewport-pan-ready'), false);
+        var wfFocus = wheelEv(25, 45);
+        assert.eq(wfFocus.defaultPrevented, false, 'wheel after focusing guarded input passes through');
+        assert.eq(leakedWheels, leakBeforeFocus + 1);
+        assert.deep(vz.getState(), stBeforeFocus, 'wheel after guarded focus does not pan');
+        win.dispatchEvent(new win.KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+
+        main.focus();
+        armSwipeThenRelease();
+        inp.focus();
+        fakeNow += 15;
+        assert.eq(wheelEv(0, 20).defaultPrevented, false, 'focusing guarded input clears active momentum-tail guard');
+      } finally {
+        if (vz) vz.destroy();
+        win.Date.now = origNow;
+      }
+    }
+    await runInPlatformFrame('MacIntel');
+    await runInPlatformFrame('Linux x86_64');
   });
 })();

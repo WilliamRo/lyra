@@ -1,5 +1,6 @@
 """Codex app-server over stdio. Each operation owns one thread and one turn."""
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -63,6 +64,77 @@ _ALLOWED_ERROR_CODES = frozenset({
 _DIAG_MAX_LEN = 64
 # Cumulative counters of tokenUsage.total. Input includes cached input, and output includes reasoning.
 _TOKEN_FIELDS = ("inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens")
+_GUARDRAIL_OTHER_KINDS = frozenset({"collabAgentToolCall", "mcpToolCall", "dynamicToolCall", "imageGeneration"})
+_COLLAB_WAIT_TOOLS = frozenset({
+    "wait",
+    "waitagent",
+    "waitagents",
+    "waitforagent",
+    "waitforagents",
+    "poll",
+    "pollagent",
+    "pollagents",
+    "status",
+    "getstatus",
+    "agentstatus",
+    "getagentstatus",
+})
+_MAX_GUARDRAIL_ITEMS = 64
+
+
+def _digest_text(text):
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _digest_value(value, *, depth=0):
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, str):
+        return _digest_text(value)
+    if depth >= 4:
+        return _digest_text(type(value).__name__)
+    if isinstance(value, (list, tuple)):
+        return ["list", len(value), [_digest_value(v, depth=depth + 1) for v in value[:32]]]
+    if isinstance(value, dict):
+        items = sorted((str(k), v) for k, v in value.items())
+        return ["dict", len(items), [[_digest_text(k), _digest_value(v, depth=depth + 1)] for k, v in items[:32]]]
+    return _digest_text(str(value))
+
+
+def _summarize_agents_states(states):
+    if isinstance(states, dict):
+        items = sorted((str(k), v) for k, v in states.items())
+        rows = []
+        for tid, st in items[:32]:
+            if isinstance(st, dict):
+                entry = {"id": _digest_text(tid)}
+                if type(st.get("exitCode")) is int:
+                    entry["exitCode"] = st["exitCode"]
+                matched = False
+                for key in ("status", "state", "phase", "error", "message", "output", "result"):
+                    if st.get(key) is not None:
+                        entry[key] = _digest_value(st[key], depth=1)
+                        matched = True
+                if not matched:
+                    entry["raw"] = _digest_value(st, depth=1)
+                rows.append(entry)
+            else:
+                rows.append([_digest_text(tid), _digest_value(st, depth=1)])
+        return ["agents_dict", len(items), rows]
+    if isinstance(states, list):
+        return ["agents_list", len(states), [_digest_value(v, depth=1) for v in states[:32]]]
+    return _digest_value(states)
+
+
+def _collab_tool_norm(value):
+    if not isinstance(value, str):
+        return ""
+    stripped = value.strip()
+    return re.sub(r"[\s_-]+", "", stripped.lower()) if stripped else ""
 _PUBLIC_MODELS = {
     m: m for m in (
         "gpt-4o", "gpt-4o-mini",
@@ -348,6 +420,7 @@ class CodexSession:
         self._rotations = []  # (monotonic expiry, wall-clock reservation time)
         self.operation = self.turn_id = self.terminal = None
         self.phases = {}
+        self._item_guardrail_fields = {}
         self._message_id = None
         self._commentary = ""
         self.last_update = 0
@@ -708,6 +781,8 @@ class CodexSession:
             if active:
                 if not accept:
                     self._turn_denied = True
+                    self.last_answer = ""
+                    self.final_answer = None
                 self.on_event({"kind": "approval.decided", "id": params.get("itemId", ""),
                                "tool": tools[method], "denied": not accept, "policy": self.policy})
             if method == "item/permissions/requestApproval":
@@ -790,6 +865,52 @@ class CodexSession:
             "cache_write_tokens": None, "output_tokens": delta["outputTokens"] - thinking, "thinking_tokens": thinking,
             "long_context": False, "cost_usd": None, "cost_verified": False}]})
 
+    def _guardrail_meta(self, completed, kind, ident, item):
+        """Compute bounded SHA-256 guardrail identity and tag without forwarding raw args."""
+        if kind not in _GUARDRAIL_OTHER_KINDS:
+            return None, None, False
+        fields = {"kind": kind}
+        if kind == "collabAgentToolCall":
+            norm_tool = _collab_tool_norm(item.get("tool"))
+            if norm_tool:
+                fields["tool"] = norm_tool
+                fields["tag"] = "collab_wait" if norm_tool in _COLLAB_WAIT_TOOLS else "collab"
+            targets = item.get("receiverThreadIds")
+            if isinstance(targets, list):
+                rids = sorted(t for t in targets if isinstance(t, str) and t)
+                if rids:
+                    fields["receivers"] = [len(rids), [_digest_value(r) for r in rids[:32]]]
+            for key in ("receiverThreadId", "agentId", "model", "agentType", "agent_type",
+                        "prompt", "message", "input", "arguments"):
+                if item.get(key) is not None:
+                    fields[key] = _digest_value(item[key])
+            if completed and item.get("agentsStates") is not None:
+                fields["agentsStates"] = _summarize_agents_states(item["agentsStates"])
+        else:
+            for key in ("server", "namespace", "tool", "name", "arguments", "input", "prompt", "savedPath"):
+                if item.get(key) is not None:
+                    fields[key] = _digest_value(item[key])
+        if isinstance(ident, str) and ident:
+            if not completed:
+                if ident not in self._item_guardrail_fields and len(self._item_guardrail_fields) >= _MAX_GUARDRAIL_ITEMS:
+                    self._item_guardrail_fields.pop(next(iter(self._item_guardrail_fields)), None)
+                merged = {**self._item_guardrail_fields.get(ident, {}), **fields}
+                self._item_guardrail_fields[ident] = merged
+            else:
+                prior = self._item_guardrail_fields.pop(ident, None) or {}
+                merged = {**prior, **fields}
+        else:
+            merged = fields
+        is_wait = kind == "collabAgentToolCall" and merged.get("tag") == "collab_wait"
+        wait_ok = item.get("status") == "completed" and item.get("success") is not False
+        if kind == "collabAgentToolCall":
+            tag = "collab_wait" if (is_wait and (not completed or wait_ok)) else "collab"
+        else:
+            tag = None
+        wait_failed = bool(completed and is_wait and not wait_ok)
+        payload = json.dumps(merged, sort_keys=True, separators=(",", ":"))
+        return _digest_text(payload), tag, wait_failed
+
     def item(self, completed, item):
         kind, ident = item.get("type"), item.get("id")
         steps = self.work_steps() if self.work_steps else None
@@ -802,7 +923,8 @@ class CodexSession:
                 self._commentary = ""
             self.phases[ident] = phase
             if completed and isinstance(item.get("text"), str):
-                self.last_answer = item["text"]
+                if phase != "commentary" or not self._turn_denied:
+                    self.last_answer = item["text"]
                 if phase == "final_answer":
                     self.final_answer = item["text"]
                 elif (phase == "commentary" and ident == self._message_id and steps is not None
@@ -822,8 +944,14 @@ class CodexSession:
         elif tool:
             update = {"sessionUpdate": "tool_call_update" if completed else "tool_call", "toolCallId": ident,
                       "kind": tool}
+            g_key, g_tag, wait_failed = self._guardrail_meta(completed, kind, ident, item)
             if completed:
-                update["status"] = "failed" if item.get("status") in ("failed", "declined", "cancelled") or item.get("success") is False else "completed"
+                failed = (
+                    item.get("status") in ("failed", "declined", "cancelled", "interrupted")
+                    or item.get("success") is False
+                    or wait_failed
+                )
+                update["status"] = "failed" if failed else "completed"
             if kind == "webSearch" and completed:
                 action = item.get("action")
                 if isinstance(action, dict) and action.get("type") == "openPage":
@@ -862,6 +990,10 @@ class CodexSession:
                 update["locations"] = item.get("changes") or []
             if not completed and self._commentary and steps is not None and not steps.guest:
                 update["progressIntent"] = self._commentary
+            if g_key:
+                update["_guardrail_key"] = g_key
+            if g_tag:
+                update["_guardrail_tag"] = g_tag
         else:
             return
         for event in normalize(update, self.workspace, hide_tag=self.hide_tag, thought=self.thought,
@@ -884,6 +1016,7 @@ class CodexSession:
         self.operation = None
         self._message_id = None
         self._commentary = ""
+        self._item_guardrail_fields = {}
         self._started.set()
         if self.terminal and not self.terminal.done():
             self.terminal.cancel()
@@ -906,6 +1039,7 @@ class CodexSession:
         self.last_answer = ""
         self.final_answer = None
         self.phases = {}
+        self._item_guardrail_fields = {}
         self.thought = ThoughtHeadline()
         self.on_event({"kind": "turn.started"})
         try:

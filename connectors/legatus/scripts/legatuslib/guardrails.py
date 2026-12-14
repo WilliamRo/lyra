@@ -47,14 +47,17 @@ def local_slot_confirmed_idle(info):
     return slots_busy is not None and type(slots_busy) is int and slots_busy == 0
 
 
-def _tool_hash(tool_kind, target, program, intent, outcome):
-    payload = json.dumps([
+def _tool_hash(tool_kind, target, program, intent, outcome, guardrail_key=""):
+    fields = [
         str(tool_kind or "other"),
         str(target or ""),
         str(program or ""),
         str(intent or ""),
         str(outcome or ""),
-    ], separators=(",", ":"))
+    ]
+    if guardrail_key:
+        fields.append(str(guardrail_key))
+    payload = json.dumps(fields, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -134,9 +137,23 @@ class TurnGuardrail:
         self._stall_idle_checks = 0
         self._stall_last_idle_check_at = None
 
-    def _record_tool_outcome(self, tool_kind, target, program, intent, outcome):
-        sig = _tool_hash(tool_kind, target, program, intent, outcome)
+    def _has_active_collab_wait(self):
+        return any(info.get("guardrail_tag") == "collab_wait" for info in self._active_tools.values())
+
+    def _record_tool_outcome(self, tool_kind, target, program, intent, outcome,
+                             *, guardrail_key="", guardrail_tag=""):
+        sig = _tool_hash(tool_kind, target, program, intent, outcome, guardrail_key=guardrail_key)
         self._tool_calls_completed += 1
+        if guardrail_tag == "collab_wait" and outcome == "ok":
+            # Healthy polling waits on sub-agents are legitimate progress rather than a repeat loop
+            # or context-ceiling stagnation, even across repeated identical polls.
+            self._last_tool_sig = sig
+            self._tool_repeat_count = 0
+            self._seen_ok_sigs.add(sig)
+            self._last_distinct_ok_at = self.clock()
+            self._high_ctx_cycles = 0
+            self._pinned_ctx_since = None
+            return
         if sig == self._last_tool_sig:
             self._tool_repeat_count += 1
         else:
@@ -157,6 +174,13 @@ class TurnGuardrail:
             return self.triggered_reason
         ts = self.clock() if now is None else now
         self._last_ctx_pct = context_pct
+        if self._has_active_collab_wait():
+            if context_pct < self.high_ctx_pct:
+                self._high_ctx_cycles = 0
+                self._pinned_ctx_since = None
+            elif context_pct < self.pinned_ctx_pct:
+                self._pinned_ctx_since = None
+            return self.triggered_reason
         if context_pct >= self.high_ctx_pct:
             self._high_ctx_cycles += 1
             if context_pct >= self.pinned_ctx_pct:
@@ -178,6 +202,10 @@ class TurnGuardrail:
         if not self.enabled or not isinstance(event, dict):
             return self.triggered_reason
         kind = event.get("kind")
+        g_key = event.get("_guardrail_key")
+        g_key = g_key if isinstance(g_key, str) else ""
+        g_tag = event.get("_guardrail_tag")
+        g_tag = g_tag if isinstance(g_tag, str) else ""
         if kind == "tool.started":
             ident = event.get("id")
             if isinstance(ident, str) and ident:
@@ -189,6 +217,8 @@ class TurnGuardrail:
                     "target": event.get("target") or "",
                     "program": event.get("program") or "",
                     "intent": event.get("intent") or "",
+                    "guardrail_key": g_key,
+                    "guardrail_tag": g_tag,
                 }
         elif kind == "tool.program":
             info = self._active_tools.get(event.get("id"))
@@ -203,9 +233,17 @@ class TurnGuardrail:
                     info["target"] = event["target"]
                 if event.get("intent"):
                     info["intent"] = event["intent"]
+                if g_key:
+                    info["guardrail_key"] = g_key
+                if g_tag:
+                    info["guardrail_tag"] = g_tag
         elif kind == "tool.finished":
             ident = event.get("id")
             info = self._active_tools.pop(ident, None) or {}
+            if g_key:
+                info["guardrail_key"] = g_key
+            if g_tag:
+                info["guardrail_tag"] = g_tag
             outcome = "ok" if event.get("ok") else "failed"
             self._record_tool_outcome(
                 info.get("tool_kind") or "other",
@@ -213,18 +251,26 @@ class TurnGuardrail:
                 info.get("program") or "",
                 info.get("intent") or "",
                 outcome,
+                guardrail_key=info.get("guardrail_key") or "",
+                guardrail_tag=info.get("guardrail_tag") or "",
             )
         elif kind == "approval.decided" and (
             event.get("denied") is True or (event.get("denied") is None and event.get("granted") is False)
         ):
             ident = event.get("id")
             info = self._active_tools.pop(ident, None) or {}
+            if g_key:
+                info["guardrail_key"] = g_key
+            if g_tag:
+                info["guardrail_tag"] = g_tag
             self._record_tool_outcome(
                 event.get("tool_kind") or event.get("tool") or info.get("tool_kind") or "other",
                 info.get("target") or "",
                 info.get("program") or "",
                 info.get("intent") or "",
                 "denied",
+                guardrail_key=info.get("guardrail_key") or "",
+                guardrail_tag=info.get("guardrail_tag") or "",
             )
         return self.triggered_reason
 
@@ -254,7 +300,8 @@ class TurnGuardrail:
         ts = self.clock() if now is None else now
 
         # B1b: pinned at >= 90% context without distinct tool completion for >= 180s.
-        if (self._pinned_ctx_since is not None
+        if (not self._has_active_collab_wait()
+                and self._pinned_ctx_since is not None
                 and ts - self._pinned_ctx_since >= self.pinned_ctx_stall_seconds):
             self.triggered_reason = "watchdog_loop"
             return self.triggered_reason
@@ -319,7 +366,8 @@ class TurnGuardrail:
         if not self.enabled:
             return None
         # Post-10m high-context stagnation without new distinct tool progress -> watchdog_loop.
-        if (self._last_ctx_pct is not None and self._last_ctx_pct >= self.high_ctx_pct
+        if (not self._has_active_collab_wait()
+                and self._last_ctx_pct is not None and self._last_ctx_pct >= self.high_ctx_pct
                 and ts - self._last_distinct_ok_at >= self.pinned_ctx_stall_seconds):
             self.triggered_reason = "watchdog_loop"
             return self.triggered_reason

@@ -201,7 +201,9 @@ class Adoption(Isolated, fixture.ServerCase):
         async def inspect():
             session = Session(config.load()[1][self.handle], asyncio.Event())
             self.assertEqual(session.adapter.env["LYRA_LINK_STATE_DIR"], str(identity.cli_root(self.handle)))
-            self.assertEqual(session.presence(True, False)["capabilities"], {"images": True, "files": False, "steer": True, "hook_repair": True, "system_sender": True})
+            self.assertEqual(session.presence(True, False)["capabilities"],
+                             {"images": True, "files": False, "steer": True, "hook_repair": True,
+                              "system_sender": True, "guest_turns": False})
         asyncio.run(inspect())
         bad = dict(item, sha256="0" * 64)
         self.assertEqual(attachments.receive(Client(self.base, self.agent_client.token), self.workspace, self.handle,
@@ -235,7 +237,7 @@ class Adoption(Isolated, fixture.ServerCase):
                         status, page = self.owner_client.call("GET", f"/api/v1/conversations/{msg['conversation_id']}/messages")
                         self.assertEqual(status, 200, page)
                         reply = next(m for m in page["messages"] if (m.get("reply_to") or {}).get("id") == msg["id"])
-                        self.assertIn("guest messages cannot run tools here", reply["body"])
+                        self.assertEqual(reply["body"], "ok")
             finally:
                 await worker.adapter.close()
         asyncio.run(verify())

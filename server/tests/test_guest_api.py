@@ -13,6 +13,7 @@ from lyra_server.db import Database
 from lyra_server.events import ApiError
 from lyra_server.guest_stream import GuestStream
 from lyra_server.guest_redact import MASK, mask_credentials
+from lyra_server.registry import clean_capabilities
 
 
 # Synthetic POSIX paths must exercise the same redaction rules on every test OS.
@@ -212,7 +213,7 @@ class GuestApiTests(ServerCase):
     self.activate(write=True)
     b, c = [self.agent(self.o, 'extra' + str(self.serial) + x) for x in ('a', 'b')]
     cid = self.api(self.o, 'POST', 'projects', {'name': 'Peers', 'member_ids': [self.a.pid, b.pid, c.pid]})['project']
-    self.api(self.o, 'PATCH', self.admin, {'project_ids': [cid['id']]})
+    self.api(self.o, 'PATCH', self.admin, {'project_ids': [cid['id']], 'can_message_agents': True})
     cid = cid['conversation_id']
     path = f'conversations/{cid}/messages'
     for text in ('@all', '@Everyone', f'@{self.a.handle} @{b.handle} @{c.handle}'):
@@ -418,6 +419,8 @@ class GuestApiTests(ServerCase):
     with self.app.db.lock:
       self.app.db.conn.backup(db)
     db.close()
+    self.assertEqual(load_script('downgrade_v43').main(
+      [str(path), '--export', str(path.with_suffix('.v43.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v42').main(
       [str(path), '--export', str(path.with_suffix('.v42.json')), '--yes']), 0)
     counts = backup.row_counts(path)
@@ -452,14 +455,200 @@ class GuestApiTests(ServerCase):
     for _ in range(2):
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 42)
+        self.assertEqual(db._version(), 43)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.one("SELECT count(*) FROM messages WHERE source!='human'")[0], 0)
         self.assertEqual(tuple(db.one('SELECT enabled,ceiling,token_hash FROM guest_tokens WHERE principal_id=?',
                                       (self.g.pid,))), (0, 'read_only', None))
       finally:
         db.close()
+    self.assertEqual(load_script('downgrade_v43').main(
+      [str(path), '--export', str(path.with_suffix('.repeat-v43.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v42').main(
       [str(path), '--export', str(path.with_suffix('.repeat-v42.json')), '--yes']), 0)
     self.assertEqual(script.main([str(path), '--export', str(path.with_suffix('.second.json')), '--yes']), 0)
     self.assertEqual(backup.row_counts(path), counts40)
+
+  def test_guest_turns_tri_state_capability_and_offline_presence(self):
+    for raw in (None, {}, {'guest_turns': None}, {'guest_turns': 0}, {'guest_turns': 1}, {'guest_turns': 'false'}):
+      self.assertNotIn('guest_turns', clean_capabilities(raw))
+    self.assertIs(clean_capabilities({'guest_turns': True})['guest_turns'], True)
+    self.assertIs(clean_capabilities({'guest_turns': False})['guest_turns'], False)
+
+    agent = self.agent(self.o, f'tristate{self.serial}', checkin=False)
+    self.checkin(agent, capabilities={'images': True, 'files': True, 'guest_turns': False})
+    view = self.app.presence_view(agent.pid)
+    self.assertTrue(view['online'])
+    self.assertIs(view['capabilities']['guest_turns'], False)
+    self.assertTrue(view['capabilities']['images'])
+
+    # Toggling guest_turns while online emits a presence event.
+    cursor = self.app.events.latest_id()
+    self.checkin(agent, capabilities={'images': True, 'files': True, 'guest_turns': True})
+    events = [e for e in self.app.events.since(cursor) if e['type'] == 'presence' and e['payload'].get('id') == agent.pid]
+    self.assertTrue(any(e['payload'].get('changed') for e in events), events)
+
+    # Re-set to False and expire check-in TTL -> guest_turns persists offline while online-only caps clear.
+    self.checkin(agent, capabilities={'images': True, 'files': True, 'guest_turns': False})
+    self.clock.advance(self.settings.checkin_ttl_sec + 5)
+    off_false = self.app.presence_view(agent.pid)
+    self.assertFalse(off_false['online'])
+    self.assertIs(off_false['capabilities']['guest_turns'], False)
+    self.assertFalse(off_false['capabilities']['images'])
+    self.assertFalse(off_false['capabilities']['files'])
+
+    # Explicit True also persists offline.
+    self.checkin(agent, capabilities={'images': True, 'files': True, 'guest_turns': True})
+    self.clock.advance(self.settings.checkin_ttl_sec + 5)
+    off_true = self.app.presence_view(agent.pid)
+    self.assertFalse(off_true['online'])
+    self.assertIs(off_true['capabilities']['guest_turns'], True)
+
+    # Omitted guest_turns stays omitted online and offline.
+    self.checkin(agent, capabilities={'images': True, 'files': True})
+    self.assertNotIn('guest_turns', self.app.presence_view(agent.pid)['capabilities'])
+    self.clock.advance(self.settings.checkin_ttl_sec + 5)
+    self.assertNotIn('guest_turns', self.app.presence_view(agent.pid)['capabilities'])
+
+  def test_guest_delivery_skip_legacy_compatibility_privacy_and_fallback_prevention(self):
+    tag = str(self.serial)
+    nonrun = self.agent(self.o, f'nonrun{tag}', modes=('queue',), checkin=False)
+    self.checkin(nonrun, modes=('queue',), capabilities={'images': False, 'files': False, 'guest_turns': False})
+    runnable = self.agent(self.o, f'runnable{tag}', modes=('queue', 'jump'), checkin=False)
+    self.checkin(runnable, modes=('queue', 'jump'), capabilities={'images': True, 'files': True, 'guest_turns': True})
+    legacy = self.agent(self.o, f'legacy{tag}', modes=('queue',), checkin=False)
+    self.checkin(legacy, modes=('queue',), capabilities={'images': True, 'files': True})
+
+    proj = self.api(self.o, 'POST', 'projects', {
+      'name': f'SkipProj{tag}',
+      'pm_principal_id': nonrun.pid,
+      'member_ids': [nonrun.pid, runnable.pid, legacy.pid],
+    })['project']
+    task = self.api(self.o, 'POST', f"projects/{proj['id']}/tasks", {
+      'title': f'SkipTask{tag}',
+      'leader_principal_id': nonrun.pid,
+      'assignee_ids': [nonrun.pid, runnable.pid, legacy.pid],
+    })['task']
+    pcid, tcid = proj['conversation_id'], task['conversation_id']
+    self.api(self.o, 'PATCH', self.admin, {'project_ids': [self.proj['id'], proj['id']], 'can_message_agents': True})
+    self.activate(write=True)
+
+    def deliveries(mid):
+      return self.app.db.all('SELECT * FROM message_deliveries WHERE message_id=? ORDER BY id', (mid,))
+
+    def msg_row(mid):
+      return self.app.db.one('SELECT state, delivered_at FROM messages WHERE id=?', (mid,))
+
+    # 1. No-mention guest sends in project & task where PM/leader has guest_turns=False:
+    # message saves as 'delivered' for humans with 0 deliveries and NO fallback to bystanders.
+    for conv_id in (pcid, tcid):
+      msg = self.api(self.g, 'POST', f'conversations/{conv_id}/messages', {'body': 'hello world'})['message']
+      row = msg_row(msg['id'])
+      self.assertEqual(row['state'], 'delivered')
+      self.assertIsNotNone(row['delivered_at'])
+      self.assertEqual(deliveries(msg['id']), [])
+      owner_view = self.api(self.o, 'GET', f'conversations/{conv_id}/messages')['messages']
+      guest_view = self.api(self.g, 'GET', f'conversations/{conv_id}/messages')['messages']
+      self.assertTrue(any(m['id'] == msg['id'] and m['state'] == 'delivered' for m in owner_view))
+      self.assertTrue(any(m['id'] == msg['id'] for m in guest_view))
+      for peer in (nonrun, runnable, legacy):
+        self.assertIsNone(self.claim(peer)['message'])
+
+    # 2. Explicit @nonrun via Web UI, REST API, MCP send_message, and reply_to nonrun's message.
+    nonrun_msg = self.api(nonrun, 'POST', f'conversations/{pcid}/messages', {'body': 'Anchor note from nonrun'})['message']
+    for sent in (
+      self.api(self.g, 'POST', f'conversations/{pcid}/messages', {'body': f'@{nonrun.handle} web ping'})['message'],
+      self.api(self.b, 'POST', f'conversations/{pcid}/messages', {'body': f'@{nonrun.handle} rest ping'})['message'],
+      self.tool('send_message', conversation_id=pcid, body=f'@{nonrun.handle} mcp ping')['message'],
+      self.api(self.g, 'POST', f"messages/{nonrun_msg['id']}/reply", {'body': 'plain reply to nonrun'})['message'],
+    ):
+      row = msg_row(sent['id'])
+      self.assertEqual(row['state'], 'delivered')
+      self.assertIsNotNone(row['delivered_at'])
+      self.assertEqual(deliveries(sent['id']), [])
+      self.assertIsNone(self.claim(nonrun)['message'])
+
+    # 3. Group comment thread anchored on nonrun's message & explicit @nonrun reply in thread.
+    st, c1 = self.g.call('POST', f"/api/v1/messages/{nonrun_msg['id']}/comments", {
+      'quote_text': 'Anchor note', 'body': 'Question in thread',
+    })
+    self.assertEqual(st, 200, c1)
+    self.assertEqual(msg_row(c1['message']['id'])['state'], 'delivered')
+    self.assertEqual(deliveries(c1['message']['id']), [])
+    tid = c1['thread']['id']
+    st, c2 = self.g.call('POST', f'/api/v1/comments/{tid}/messages', {'body': f'@{nonrun.handle} follow-up'})
+    self.assertEqual(st, 200, c2)
+    self.assertEqual(msg_row(c2['message']['id'])['state'], 'delivered')
+    self.assertEqual(deliveries(c2['message']['id']), [])
+    self.assertIsNone(self.claim(nonrun)['message'])
+
+    # 4. Mixed @runnable @nonrun with attachment + mode='jump': filters BEFORE attachment/mode checks.
+    st, up1 = self.g.call('POST', f'/api/v1/attachments?conversation_id={pcid}', b'guest file note',
+                           {'X-Filename': 'note.txt', 'Content-Type': 'text/plain'})
+    self.assertEqual(st, 200, up1)
+    aid1 = up1['attachment']['id']
+    mixed = self.api(self.g, 'POST', f'conversations/{pcid}/messages', {
+      'body': f'@{runnable.handle} @{nonrun.handle} jump with file',
+      'attachment_ids': [aid1],
+      'mode': 'jump',
+    })['message']
+    self.assertEqual(msg_row(mixed['id'])['state'], 'waiting')
+    self.assertEqual([(d['recipient_id'], d['mode']) for d in deliveries(mixed['id'])], [(runnable.pid, 'jump')])
+    c_run = self.claim(runnable)
+    self.assertEqual(c_run['message']['id'], mixed['id'])
+    self.api(runnable, 'POST', f"deliveries/{c_run['lease_id']}/delivered", {})
+
+    # 5. Guest attachment mentioning ONLY @nonrun succeeds & binds attachment without 422.
+    st, up2 = self.g.call('POST', f'/api/v1/attachments?conversation_id={pcid}', b'only nonrun',
+                           {'X-Filename': 'solo.txt', 'Content-Type': 'text/plain'})
+    self.assertEqual(st, 200, up2)
+    aid2 = up2['attachment']['id']
+    solo_att = self.api(self.g, 'POST', f'conversations/{pcid}/messages', {
+      'body': f'@{nonrun.handle} attached file',
+      'attachment_ids': [aid2],
+    })['message']
+    self.assertEqual(msg_row(solo_att['id'])['state'], 'delivered')
+    self.assertEqual(deliveries(solo_att['id']), [])
+    self.assertEqual([a['id'] for a in solo_att['attachments']], [aid2])
+
+    # 6. Offline nonrun seat still skips guest deliveries and avoids queuing doomed work.
+    self.clock.advance(self.settings.checkin_ttl_sec + 5)
+    self.assertFalse(self.app.presence_view(nonrun.pid)['online'])
+    self.assertIs(self.app.presence_view(nonrun.pid)['capabilities']['guest_turns'], False)
+    off_msg = self.api(self.g, 'POST', f'conversations/{pcid}/messages', {'body': f'@{nonrun.handle} offline ping'})['message']
+    self.assertEqual(msg_row(off_msg['id'])['state'], 'delivered')
+    self.assertEqual(deliveries(off_msg['id']), [])
+
+    # 7. Legacy omitted guest_turns creates a delivery; pre-existing delivery is NOT stranded by claim()
+    # even if legacy subsequently advertises guest_turns=False.
+    self.checkin(nonrun, modes=('queue',), capabilities={'images': False, 'files': False, 'guest_turns': False})
+    self.checkin(runnable, modes=('queue', 'jump'), capabilities={'images': True, 'files': True, 'guest_turns': True})
+    self.checkin(legacy, modes=('queue',), capabilities={'images': True, 'files': True})
+    leg_msg = self.api(self.g, 'POST', f'conversations/{pcid}/messages', {'body': f'@{legacy.handle} legacy check'})['message']
+    self.assertEqual(msg_row(leg_msg['id'])['state'], 'waiting')
+    self.assertEqual([d['recipient_id'] for d in deliveries(leg_msg['id'])], [legacy.pid])
+    self.checkin(legacy, modes=('queue',), capabilities={'images': False, 'files': False, 'guest_turns': False})
+    c_leg = self.claim(legacy)
+    self.assertIsNotNone(c_leg['message'])
+    self.assertEqual(c_leg['message']['id'], leg_msg['id'])
+    self.api(legacy, 'POST', f"deliveries/{c_leg['lease_id']}/delivered", {})
+
+    # 8. Owner and Agent sends to nonrun remain completely unaffected.
+    owner_msg = self.api(self.o, 'POST', f'conversations/{pcid}/messages', {'body': f'@{nonrun.handle} owner ping'})['message']
+    self.assertEqual([d['recipient_id'] for d in deliveries(owner_msg['id'])], [nonrun.pid])
+    peer_msg = self.api(runnable, 'POST', f'conversations/{pcid}/messages', {'body': f'@{nonrun.handle} peer ping'})['message']
+    self.assertEqual([d['recipient_id'] for d in deliveries(peer_msg['id'])], [nonrun.pid])
+
+    # 9. Guest snapshots and MCP endpoints never leak presence capabilities or guest_turns.
+    leaked_payloads = [
+      self.api(self.g, 'GET', 'board'),
+      self.api(self.g, 'GET', 'conversations'),
+      self.api(self.b, 'GET', 'conversations'),
+      self.api(self.b, 'GET', f'conversations/{pcid}'),
+      self.tool('list_conversations'),
+      self.tool('read_conversation', conversation_id=pcid),
+    ]
+    for payload in leaked_payloads:
+      dumped = json.dumps(payload)
+      self.assertNotIn('"capabilities"', dumped)
+      self.assertNotIn('guest_turns', dumped)

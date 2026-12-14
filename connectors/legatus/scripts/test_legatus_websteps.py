@@ -301,7 +301,8 @@ class SharedTaskWebTests(fixture.ServerCase):
         'name':'Forecast', 'member_ids':[agent.pid,peer.pid]})['project']
     task = self.api(owner, 'POST', f"projects/{project['id']}/tasks", {
         'title':'Outlook', 'assignee_ids':[agent.pid,peer.pid]})['task']
-    invite = self.api(owner, 'POST', 'admin/guests/invites', {'label':'Reader','task_ids':[task['id']]})
+    invite = self.api(owner, 'POST', 'admin/guests/invites',
+                      {'label':'Reader','task_ids':[task['id']],'can_message_agents':True})
     guest = fixture.Client(self.base)
     self.api(guest, 'POST', 'auth/guest/signup', {
         'code':invite['code'], 'username':'forecast-reader', 'password':fixture.PASSWORD})

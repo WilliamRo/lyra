@@ -354,9 +354,38 @@ python3 -B connectors/legatus/scripts/legatus.py run
 # 3. In another shell, run doctor to confirm permissions, online presence, and sign-in (rc=0, INFO normal on source checkout)
 python3 -B connectors/legatus/scripts/legatus.py doctor
 
-# 4. Inspect session health or install a pinned release as a persistent user service
+# 4. Inspect session health
 python3 -B connectors/legatus/scripts/legatus.py status
-python3 -B connectors/legatus/scripts/legatus.py install --from . && python3 -B connectors/legatus/scripts/legatus.py service install
+```
+
+### Install or upgrade a managed Legatus host
+
+Get `target_tag` and `root_tree` from your own server's approved connector manifest
+(`server/lyra_server/legatus_manifest.json` in the deployed server release, or the
+Owner's connector health response). The target can predate the server release.
+Use the full 40-character repository tree ID. A commit ID or `legatus_tree` will fail verification.
+
+From your local clone, replace both placeholders with those approved values. Fetch only the named tag from
+the public mirror. Stop if it is missing or conflicts with a local tag.
+
+```bash
+TAG='<target_tag>'
+TREE='<root_tree>'
+git fetch --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
+```
+
+For a first managed installation, stop any foreground host before starting the service.
+
+```bash
+python3 -B connectors/legatus/scripts/legatus.py install --from . --tag "$TAG" --tree "$TREE" &&
+  python3 -B connectors/legatus/scripts/legatus.py service install
+```
+
+For an existing managed host, run the following command in a maintenance window. It verifies the
+local tag and both connector trees before switching releases and restarting the service.
+
+```bash
+python3 -B connectors/legatus/scripts/legatus.py upgrade --from . --tag "$TAG" --tree "$TREE"
 ```
 
 To migrate an existing `lyra-link` session to Legatus without creating a new principal, use `legatus.py adopt <handle> --from <lyra-link-state-dir>` instead of `join`.

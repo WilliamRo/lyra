@@ -90,7 +90,7 @@ class CiBase(ServerCase):
 
 class CiSchemaTests(unittest.TestCase):
   def test_v36_database_migrates_to_37_and_is_idempotent(self):
-    self.assertEqual(SCHEMA_VERSION, 42)
+    self.assertEqual(SCHEMA_VERSION, 43)
     for table in ('ci_reporters', 'ci_runs'):
       self.assertIn(table, backup.TABLES)
     data_dir = Path(tmpdir())
@@ -104,7 +104,7 @@ class CiSchemaTests(unittest.TestCase):
     conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '42')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '43')
       reporter_cols = [r[1] for r in db.conn.execute('PRAGMA table_info(ci_reporters)')]
       run_cols = [r[1] for r in db.conn.execute('PRAGMA table_info(ci_runs)')]
       self.assertEqual(reporter_cols, ['id', 'name', 'project_id', 'token_hash', 'created_at', 'revoked_at', 'last_used_at'])
@@ -124,7 +124,7 @@ class CiSchemaTests(unittest.TestCase):
     self.addCleanup(shutil.rmtree, data_dir, True)
     db = Database(data_dir / 'fresh.sqlite')
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '42')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '43')
       for table in ('ci_reporters', 'ci_runs'):
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)))
     finally:

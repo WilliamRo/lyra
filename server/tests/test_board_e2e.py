@@ -305,10 +305,12 @@ class WiredBoardTests(unittest.TestCase):
             c.wait_for("!!document.querySelector('#compose-attachments .file-hash')")
             self.assertEqual(c.eval("document.querySelector('#compose-attachments .file-name').textContent"), 'review.txt')
             board.checkin('dario', images=True, files=False)
-            c.wait_for("!document.getElementById('compose-image-note').hidden && document.getElementById('compose-send').disabled")
-            self.assertIn('does not accept files', c.eval("document.getElementById('compose-image-note').textContent"))
+            c.wait_for("!document.getElementById('compose-image-note').hidden && !document.getElementById('compose-send').disabled")
+            self.assertEqual(c.eval("document.getElementById('compose-image-note').textContent"),
+                             "Dario can't open files and will only see the file name and size.")
+            self.assertEqual(c.eval("document.getElementById('compose-image-note').getAttribute('role')"), 'status')
             board.checkin('dario', images=True, files=True)
-            c.wait_for("!document.getElementById('compose-send').disabled")
+            c.wait_for("document.getElementById('compose-image-note').hidden && !document.getElementById('compose-send').disabled")
           if (width, theme) == sizes[-1]:
             c.eval("document.getElementById('compose-send').click()")
             c.wait_for("Array.from(document.querySelectorAll('#messages .file-name')).some(n=>n.textContent==='review.txt')")
@@ -2635,7 +2637,7 @@ class WiredBoardTests(unittest.TestCase):
     self.board_click(c,f'.proj-detail .task-chat[data-conv-id="{self.board.task_conv}"]')
     target=f'[data-msg-id="{fixture["cards"]["C1"]}"]'
     c.wait_for(f"!!document.querySelector('{target} .msg-more')")
-    self.assertIn('Default:',c.eval("document.querySelector('#compose-route').textContent"))
+    self.assertEqual(c.eval("document.querySelector('#compose-route').textContent"), 'People only')
     c.eval(f"document.querySelector('{target} .msg-body').dispatchEvent(new MouseEvent('contextmenu',{{bubbles:true,cancelable:true}}))")
     actions=c.eval("Array.from(document.querySelectorAll('#msg-menu [data-act]')).map(b=>b.dataset.act)")
     self.assertEqual(actions,['react','reply','favorite','copy-id'])

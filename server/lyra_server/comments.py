@@ -377,11 +377,18 @@ class CommentsMixin:
         raise ApiError(409, 'comment_limit_reached',
                        f'a message can have at most {MAX_THREADS_PER_PARENT} comment threads')
 
-      target_override = self._parse_target_override(c, conv, actor, data.get('target_principal_id'))
+      guest_no_agents = actor['kind'] == 'guest' and not self.guest_can_message_agents(c, actor['id'])
+      target_override = (
+        None if guest_no_agents
+        else self._parse_target_override(c, conv, actor, data.get('target_principal_id'))
+      )
       default_target_id = None
       if conv['kind'] in ('project', 'task'):
         mentions = _extract_mentions(body)
-        mention_targets = self._resolve_group_targets(c, conv, actor, mentions) if mentions else []
+        mention_targets = (
+          self._resolve_group_targets(c, conv, actor, mentions)
+          if mentions and not guest_no_agents else []
+        )
         if mention_targets:
           default_target_id = mention_targets[0]['id']
         elif target_override is not None:
@@ -451,7 +458,11 @@ class CommentsMixin:
             or rm['comment_thread_id'] not in (tid, None)
             or (rm['comment_thread_id'] is None and rm['id'] != thread_row['parent_message_id'])):
           raise ApiError(422, 'bad_reply_target', 'reply_to_id must belong to this comment thread')
-      target_override = self._parse_target_override(c, conv, actor, data.get('target_principal_id'))
+      guest_no_agents = actor['kind'] == 'guest' and not self.guest_can_message_agents(c, actor['id'])
+      target_override = (
+        None if guest_no_agents
+        else self._parse_target_override(c, conv, actor, data.get('target_principal_id'))
+      )
       if target_override is not None and conv['kind'] in ('project', 'task') and actor['kind'] in ('owner', 'guest'):
         mentions = _extract_mentions(body)
         if not mentions:

@@ -90,36 +90,402 @@ class Operations(unittest.TestCase):
         (self.root / "legatus.py").touch()
         self.settings.write_text("{}", encoding="utf-8")
         target = "gui/501/" + service.LABEL
-        ok = subprocess.CompletedProcess([], 0, f"{target} = {{\n\tstate = running\n}}\n".encode())
+        state = {"loaded": True, "running": True}
+        calls = []
+
+        def fake_execute(cmd, check=True, timeout=30):
+            calls.append(cmd)
+            if cmd[:2] == ["launchctl", "print"]:
+                if not state["loaded"]:
+                    return subprocess.CompletedProcess(cmd, 113, b"", b"Could not find service")
+                if state["running"]:
+                    return subprocess.CompletedProcess(cmd, 0, f"{target} = {{\n\tstate = running\n}}\n".encode())
+                stopped = (f"{target} = {{\n\tresource coalition = {{\n\t\tstate = running\n\t}}\n"
+                           "\tstate = not running\n}\n")
+                return subprocess.CompletedProcess(cmd, 0, stopped.encode())
+            if cmd[:2] == ["launchctl", "bootout"]:
+                state["loaded"] = False
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd[:2] == ["launchctl", "bootstrap"]:
+                state["loaded"] = True
+                state["running"] = True
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            raise AssertionError(f"unexpected command: {cmd}")
+
         with patch("sys.platform", "darwin"), patch.object(os, "getuid", return_value=501, create=True), \
-                patch.object(service, "execute", return_value=ok) as run, patch.object(service.config, "check_private"):
+                patch.object(service, "execute", side_effect=fake_execute), patch.object(service.config, "check_private"):
             self.assertEqual(service.manage("install"), 0)
             path = self.home / "Library/LaunchAgents" / (service.LABEL + ".plist")
             plist = plistlib.loads(path.read_bytes())
             self.assertIn(str(self.root / "legatus.py"), plist["ProgramArguments"])
-            self.assertIn(["launchctl", "bootstrap", "gui/501", str(path)], [c.args[0] for c in run.call_args_list])
-            run.reset_mock()
+            self.assertIn(["launchctl", "bootstrap", "gui/501", str(path)], calls)
+            calls.clear()
             self.assertEqual(service.manage("install"), 0)
             inspect = ["launchctl", "print", target]
-            self.assertEqual([c.args[0] for c in run.call_args_list], [inspect])
+            self.assertEqual(calls, [inspect])
             with redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(service.manage("status"), 0)
             self.assertEqual(output.getvalue().strip(), "running")
-            stopped = (f"{target} = {{\n\tresource coalition = {{\n\t\tstate = running\n\t}}\n"
-                       "\tstate = not running\n}\n")
-            run.return_value = subprocess.CompletedProcess([], 0, stopped.encode())
+            state["running"] = False
             with redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(service.manage("status"), 1)
             self.assertEqual(output.getvalue().strip(), "stopped")
-            run.reset_mock()
+            calls.clear()
             self.assertEqual(service.manage("install"), 0)
-            self.assertEqual([c.args[0] for c in run.call_args_list],
+            self.assertEqual(calls,
                              [inspect, inspect, ["launchctl", "bootout", target],
-                              ["launchctl", "bootstrap", "gui/501", str(path)]])
-            run.reset_mock()
+                              inspect, ["launchctl", "bootstrap", "gui/501", str(path)]])
+            calls.clear()
             self.assertEqual(service.manage("uninstall"), 0)
-            self.assertEqual([c.args[0] for c in run.call_args_list], [inspect, ["launchctl", "bootout", target]])
+            self.assertEqual(calls, [inspect, ["launchctl", "bootout", target]])
             self.assertFalse(path.exists())
+
+    def test_darwin_restart_waits_for_bootout_teardown_before_bootstrap(self):
+        target = "gui/501/" + service.LABEL
+        plist = self.home / "Library/LaunchAgents" / (service.LABEL + ".plist")
+        inspect = ["launchctl", "print", target]
+        clock = [100.0]
+        sleeps = []
+        cmds = []
+        polls_left = [0]
+        loaded = [True]
+
+        def fake_sleep(secs):
+            sleeps.append(round(secs, 4))
+            clock[0] += secs
+
+        def fake_execute(cmd, check=True, timeout=30):
+            cmds.append(cmd)
+            if cmd == inspect:
+                if loaded[0]:
+                    if polls_left[0] > 0:
+                        polls_left[0] -= 1
+                        if polls_left[0] == 0:
+                            loaded[0] = False
+                    return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                return subprocess.CompletedProcess(cmd, 113, b"", b"Could not find service")
+            if cmd == ["launchctl", "bootout", target]:
+                polls_left[0] = 3
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd == ["launchctl", "bootstrap", "gui/501", str(plist)]:
+                self.assertFalse(loaded[0])
+                loaded[0] = True
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch("sys.platform", "darwin"), patch.object(os, "getuid", return_value=501, create=True), \
+                patch.object(service, "stop_timeout", return_value=10.0), \
+                patch.object(service, "execute", side_effect=fake_execute), \
+                patch.object(service.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(service.time, "sleep", side_effect=fake_sleep):
+            service.restart()
+        self.assertEqual(cmds, [inspect, ["launchctl", "bootout", target], inspect, inspect, inspect, inspect,
+                                ["launchctl", "bootstrap", "gui/501", str(plist)]])
+        self.assertEqual(sleeps, [0.2, 0.2, 0.2])
+
+    def test_darwin_restart_retries_transient_bootstrap_errors(self):
+        target = "gui/501/" + service.LABEL
+        plist = self.home / "Library/LaunchAgents" / (service.LABEL + ".plist")
+        inspect = ["launchctl", "print", target]
+        cases = (
+            ("errno37", 37, b"37: Operation already in progress", [113]),
+            ("errno5_late_reap", 5, b"Bootstrap failed: 5: Input/output error", [0, 113]),
+        )
+        for name, rc, err, retry_prints in cases:
+            with self.subTest(case=name):
+                clock = [200.0]
+                sleeps = []
+                boot_attempts = [0]
+                loaded = [False]
+                retry_iter = iter(retry_prints)
+
+                def fake_sleep(secs):
+                    sleeps.append(round(secs, 4))
+                    clock[0] += secs
+
+                def fake_execute(cmd, check=True, timeout=30):
+                    if cmd == inspect:
+                        code = 0 if loaded[0] else (next(retry_iter) if boot_attempts[0] else 113)
+                        return subprocess.CompletedProcess(cmd, code, b"", b"")
+                    if cmd == ["launchctl", "bootstrap", "gui/501", str(plist)]:
+                        boot_attempts[0] += 1
+                        if boot_attempts[0] == 1:
+                            return subprocess.CompletedProcess(cmd, rc, b"", err)
+                        loaded[0] = True
+                        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                    raise AssertionError(f"unexpected command: {cmd}")
+
+                with patch("sys.platform", "darwin"), patch.object(os, "getuid", return_value=501, create=True), \
+                        patch.object(service, "stop_timeout", return_value=10.0), \
+                        patch.object(service, "execute", side_effect=fake_execute), \
+                        patch.object(service.time, "monotonic", side_effect=lambda: clock[0]), \
+                        patch.object(service.time, "sleep", side_effect=fake_sleep):
+                    service.restart()
+                self.assertEqual(boot_attempts[0], 2)
+                self.assertTrue(loaded[0])
+                self.assertGreater(len(sleeps), 0)
+
+    def test_darwin_restart_teardown_timeout_and_non_transient_bootstrap_failure(self):
+        target = "gui/501/" + service.LABEL
+        plist = self.home / "Library/LaunchAgents" / (service.LABEL + ".plist")
+        inspect = ["launchctl", "print", target]
+
+        # Teardown timeout raises TimeoutError without invoking bootstrap.
+        clock = [300.0]
+        cmds = []
+
+        def fake_sleep_a(secs):
+            clock[0] += secs
+
+        def stuck_execute(cmd, check=True, timeout=30):
+            cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        with patch("sys.platform", "darwin"), patch.object(os, "getuid", return_value=501, create=True), \
+                patch.object(service, "stop_timeout", return_value=0.5), \
+                patch.object(service, "execute", side_effect=stuck_execute), \
+                patch.object(service.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(service.time, "sleep", side_effect=fake_sleep_a):
+            with self.assertRaisesRegex(TimeoutError, "did not finish unloading"):
+                service.restart()
+        self.assertFalse(any(c[:2] == ["launchctl", "bootstrap"] for c in cmds))
+        self.assertLess(clock[0] - 300.0, 1.0)
+
+        # Non-transient bootstrap error fails immediately with zero retries.
+        boot_calls = [0]
+        sleeps = []
+
+        def non_transient_execute(cmd, check=True, timeout=30):
+            if cmd == inspect:
+                return subprocess.CompletedProcess(cmd, 113, b"", b"")
+            if cmd == ["launchctl", "bootstrap", "gui/501", str(plist)]:
+                boot_calls[0] += 1
+                return subprocess.CompletedProcess(cmd, 125, b"", b"Domain does not support specified action")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch("sys.platform", "darwin"), patch.object(os, "getuid", return_value=501, create=True), \
+                patch.object(service, "stop_timeout", return_value=10.0), \
+                patch.object(service, "execute", side_effect=non_transient_execute), \
+                patch.object(service.time, "sleep", side_effect=lambda s: sleeps.append(s)):
+            with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                service.restart()
+        self.assertEqual(ctx.exception.returncode, 125)
+        self.assertEqual(boot_calls[0], 1)
+        self.assertEqual(sleeps, [])
+
+        # Exhausted transient errno 37 retries fail cleanly within bounded budget.
+        clock_c = [400.0]
+        boot_calls_c = [0]
+
+        def fake_sleep_c(secs):
+            clock_c[0] += secs
+
+        def always_busy_execute(cmd, check=True, timeout=30):
+            if cmd == inspect:
+                return subprocess.CompletedProcess(cmd, 113, b"", b"")
+            if cmd == ["launchctl", "bootstrap", "gui/501", str(plist)]:
+                boot_calls_c[0] += 1
+                return subprocess.CompletedProcess(cmd, 37, b"", b"Operation already in progress")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch("sys.platform", "darwin"), patch.object(os, "getuid", return_value=501, create=True), \
+                patch.object(service, "stop_timeout", return_value=30.0), \
+                patch.object(service, "execute", side_effect=always_busy_execute), \
+                patch.object(service.time, "monotonic", side_effect=lambda: clock_c[0]), \
+                patch.object(service.time, "sleep", side_effect=fake_sleep_c):
+            with self.assertRaises(subprocess.CalledProcessError) as ctx_c:
+                service.restart()
+        self.assertEqual(ctx_c.exception.returncode, 37)
+        self.assertGreater(boot_calls_c[0], 2)
+        self.assertLessEqual(clock_c[0] - 400.0, 16.0)
+
+    def test_darwin_wall_clock_deadlines_bound_subprocesses_and_block_overdue_steps(self):
+        target = "gui/501/" + service.LABEL
+        plist = self.home / "Library/LaunchAgents" / (service.LABEL + ".plist")
+        inspect = ["launchctl", "print", target]
+        boot_cmd = ["launchctl", "bootstrap", "gui/501", str(plist)]
+        bootout_cmd = ["launchctl", "bootout", target]
+
+        # (a1) Overdue bootstrap retry exhaustion stops right after backoff (no retry inspect/bootstrap).
+        clock = [0.0]
+        cmds = []
+
+        def sleep_a1(secs):
+            clock[0] += secs
+
+        def exec_a1(cmd, check=True, timeout=30):
+            cmds.append((cmd, round(timeout, 4)))
+            if cmd == inspect:
+                return subprocess.CompletedProcess(cmd, 113, b"", b"")
+            if cmd == boot_cmd:
+                clock[0] += 14.9
+                return subprocess.CompletedProcess(cmd, 37, b"", b"Operation already in progress")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with self.assertRaises(subprocess.CalledProcessError) as ctx_a1:
+            service._darwin_bootout_wait_and_bootstrap(
+                "gui/501", service.LABEL, plist, timeout=30.0,
+                execute_fn=exec_a1, sleep_fn=sleep_a1, monotonic_fn=lambda: clock[0],
+            )
+        self.assertEqual(ctx_a1.exception.returncode, 37)
+        self.assertAlmostEqual(clock[0], 15.0, places=6)
+        self.assertEqual([c for c, _ in cmds], [inspect, boot_cmd])
+
+        # (a2) Overdue retry inspect bounds its timeout and aborts before a second bootstrap.
+        clock_a2 = [100.0]
+        cmds_a2 = []
+
+        def sleep_a2(secs):
+            clock_a2[0] += secs
+
+        def exec_a2(cmd, check=True, timeout=30):
+            cmds_a2.append((cmd, round(timeout, 4)))
+            if cmd == inspect:
+                if len(cmds_a2) > 1:
+                    clock_a2[0] += 9.0
+                return subprocess.CompletedProcess(cmd, 113, b"", b"")
+            if cmd == boot_cmd:
+                clock_a2[0] += 14.7
+                return subprocess.CompletedProcess(cmd, 37, b"", b"Operation already in progress")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with self.assertRaises(subprocess.CalledProcessError) as ctx_a2:
+            service._darwin_bootout_wait_and_bootstrap(
+                "gui/501", service.LABEL, plist, timeout=30.0,
+                execute_fn=exec_a2, sleep_fn=sleep_a2, monotonic_fn=lambda: clock_a2[0],
+            )
+        self.assertEqual(ctx_a2.exception.returncode, 37)
+        self.assertEqual([c for c, _ in cmds_a2], [inspect, boot_cmd, inspect])
+        self.assertGreater(cmds_a2[2][1], 0.0)
+        self.assertLessEqual(cmds_a2[2][1], 0.1)
+
+        # (b) Overdue teardown before before_bootstrap never writes plist or calls bootstrap.
+        clock_b = [200.0]
+        cmds_b = []
+        before_calls = [0]
+
+        def exec_b(cmd, check=True, timeout=30):
+            cmds_b.append((cmd, round(timeout, 4)))
+            if cmd == inspect:
+                if len(cmds_b) == 1:
+                    return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                clock_b[0] += 4.0
+                return subprocess.CompletedProcess(cmd, 113, b"", b"")
+            if cmd == bootout_cmd:
+                clock_b[0] += 14.9
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with self.assertRaisesRegex(TimeoutError, "exceeded 15s deadline"):
+            service._darwin_bootout_wait_and_bootstrap(
+                "gui/501", service.LABEL, plist, timeout=15.0,
+                execute_fn=exec_b, sleep_fn=lambda s: clock_b.__setitem__(0, clock_b[0] + s),
+                monotonic_fn=lambda: clock_b[0],
+                before_bootstrap=lambda: before_calls.__setitem__(0, before_calls[0] + 1),
+            )
+        self.assertEqual([c for c, _ in cmds_b], [inspect, bootout_cmd, inspect])
+        self.assertEqual(cmds_b[1][1], 15.0)
+        self.assertGreater(cmds_b[2][1], 0.0)
+        self.assertLessEqual(cmds_b[2][1], 0.1)
+        self.assertEqual(before_calls[0], 0)
+
+        # (c) Zero remaining budget fails before running any subprocess.
+        cmds_c = []
+        before_c = [0]
+        with self.assertRaisesRegex(TimeoutError, "exceeded 0s deadline"):
+            service._darwin_bootout_wait_and_bootstrap(
+                "gui/501", service.LABEL, plist, timeout=0.0,
+                execute_fn=lambda cmd, **_kw: cmds_c.append(cmd),
+                before_bootstrap=lambda: before_c.__setitem__(0, before_c[0] + 1),
+            )
+        self.assertEqual(cmds_c, [])
+        self.assertEqual(before_c[0], 0)
+
+    def test_darwin_bootout_permanent_benign_and_transient_errors(self):
+        target = "gui/501/" + service.LABEL
+        plist = self.home / "Library/LaunchAgents" / (service.LABEL + ".plist")
+        inspect = ["launchctl", "print", target]
+        bootout_cmd = ["launchctl", "bootout", target]
+        boot_cmd = ["launchctl", "bootstrap", "gui/501", str(plist)]
+
+        # (a) Permanent bootout rc=125 while still loaded raises CalledProcessError immediately.
+        clock_a = [10.0]
+        sleeps_a = []
+        cmds_a = []
+
+        def exec_perm(cmd, check=True, timeout=30):
+            cmds_a.append(cmd)
+            if cmd == inspect:
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd == bootout_cmd:
+                return subprocess.CompletedProcess(cmd, 125, b"", b"Invalid action")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with self.assertRaises(subprocess.CalledProcessError) as ctx_a:
+            service._darwin_bootout_wait_and_bootstrap(
+                "gui/501", service.LABEL, plist, timeout=15.0,
+                execute_fn=exec_perm, sleep_fn=lambda s: sleeps_a.append(s), monotonic_fn=lambda: clock_a[0],
+            )
+        self.assertEqual(ctx_a.exception.returncode, 125)
+        self.assertEqual(ctx_a.exception.stderr, b"Invalid action")
+        self.assertEqual(sleeps_a, [])
+        self.assertEqual(cmds_a, [inspect, bootout_cmd, inspect])
+
+        # (b) Non-zero bootout rc=3 where print confirms unloaded proceeds cleanly to bootstrap.
+        clock_b = [20.0]
+        sleeps_b = []
+        print_b = [0]
+        cmds_b = []
+
+        def exec_benign(cmd, check=True, timeout=30):
+            cmds_b.append(cmd)
+            if cmd == inspect:
+                print_b[0] += 1
+                return subprocess.CompletedProcess(cmd, 0 if print_b[0] == 1 else 113, b"", b"")
+            if cmd == bootout_cmd:
+                return subprocess.CompletedProcess(cmd, 3, b"", b"No such process")
+            if cmd == boot_cmd:
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        service._darwin_bootout_wait_and_bootstrap(
+            "gui/501", service.LABEL, plist, timeout=15.0,
+            execute_fn=exec_benign, sleep_fn=lambda s: sleeps_b.append(s), monotonic_fn=lambda: clock_b[0],
+        )
+        self.assertEqual(sleeps_b, [])
+        self.assertEqual(cmds_b, [inspect, bootout_cmd, inspect, boot_cmd])
+
+        # (c) Transient bootout rc=37 and rc=36 while still loaded continue polling until unloaded.
+        for rc, err in ((37, b"Operation already in progress"), (36, b"Operation now in progress")):
+            with self.subTest(rc=rc):
+                clock_c = [30.0]
+                sleeps_c = []
+                prints_left = [3]  # initial print=0 + 2 teardown polls returning 0 before 113
+                cmds_c = []
+
+                def sleep_c(secs):
+                    sleeps_c.append(round(secs, 4))
+                    clock_c[0] += secs
+
+                def exec_transient(cmd, check=True, timeout=30):
+                    cmds_c.append(cmd)
+                    if cmd == inspect:
+                        code = 0 if prints_left[0] > 0 else 113
+                        if prints_left[0] > 0:
+                            prints_left[0] -= 1
+                        return subprocess.CompletedProcess(cmd, code, b"", b"")
+                    if cmd == bootout_cmd:
+                        return subprocess.CompletedProcess(cmd, rc, b"", err)
+                    if cmd == boot_cmd:
+                        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                    raise AssertionError(f"unexpected command: {cmd}")
+
+                service._darwin_bootout_wait_and_bootstrap(
+                    "gui/501", service.LABEL, plist, timeout=15.0,
+                    execute_fn=exec_transient, sleep_fn=sleep_c, monotonic_fn=lambda: clock_c[0],
+                )
+                self.assertEqual(sleeps_c, [0.2, 0.2])
+                self.assertEqual(cmds_c[-1], boot_cmd)
 
     def test_windows_install_prints_only_user_task(self):
         self.root.mkdir()

@@ -882,10 +882,20 @@ class AcpModePermissionAndUsageTests(KimiIsolatedMixin, unittest.TestCase):
         worker.force_due = lambda: False
         worker.save = lambda **kw: None
         worker.deliver = lambda mid, rec: None
+        worker.finish_guest_denied = lambda mid, rec: None
         worker.prepare_claim_model = lambda: (_ for _ in ()).throw(AssertionError("should not touch provider"))
         saved_ledger = []
         with patch.object(store, "ledger_set", side_effect=lambda h, mid, **kw: (saved_ledger.append(kw), kw)[-1]):
             asyncio.run(worker.turn({"id": 99, "sender": {"kind": "guest"}, "body": "read secret"}))
+        self.assertEqual(saved_ledger[-1]["state"], "guest_denied_pending")
+        self.assertEqual(saved_ledger[-1]["outcome"], "guest_denied")
+        self.assertIsNone(saved_ledger[-1]["reply"])
+        # Non-guest turn under host deny_all still records explicit refusal reply.
+        doc_deny = self.host_doc()
+        doc_deny["permission_policy"] = "deny_all"
+        worker.cfg = config.validate(doc_deny)["kimi-dev"]
+        with patch.object(store, "ledger_set", side_effect=lambda h, mid, **kw: (saved_ledger.append(kw), kw)[-1]):
+            asyncio.run(worker.turn({"id": 100, "sender": {"kind": "owner"}, "body": "read secret"}))
         self.assertEqual(saved_ledger[-1]["state"], "reply_pending")
         self.assertIn("cannot run tools", saved_ledger[-1]["reply"])
 
