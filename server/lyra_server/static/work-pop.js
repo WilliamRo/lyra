@@ -39,6 +39,16 @@
     } catch (_) {}
   }
 
+  function zoomState() {
+    var vz = root.LyraViewportZoom;
+    return vz && typeof vz.getActiveState === 'function' ? vz.getActiveState() : { scale: 1, tx: 0, ty: 0 };
+  }
+
+  function notifyTopLayer(d) {
+    var w = d && d.defaultView ? d.defaultView : root;
+    try { if (w && typeof w.dispatchEvent === 'function') w.dispatchEvent(new Event('lyra:top-layer-sync')); } catch (_) {}
+  }
+
   var icons = {
     copy: 'M9 9h10.5v10.5H9zM5 15V4.5h10.5',
     check: 'M5 12.5l4.5 4.5L19 7.5',
@@ -169,22 +179,83 @@
     var de = d.documentElement;
     var vw = w.innerWidth || (de && de.clientWidth) || 800;
     var vh = w.innerHeight || (de && de.clientHeight) || 600;
-    var r = a.getBoundingClientRect();
-    var minX = 8;
-    var maxX = vw - 8;
-    if (s.host && s.host !== d.body && typeof p.showPopover !== 'function' && typeof s.host.getBoundingClientRect === 'function') {
-      var hr = s.host.getBoundingClientRect();
-      minX = Math.max(8, hr.left + 8);
-      maxX = Math.min(vw - 8, hr.right - 8);
-      p.style.maxWidth = Math.max(180, Math.floor(maxX - minX)) + 'px';
-    } else {
-      p.style.removeProperty('max-width');
+    var z = zoomState();
+    var sc = z && z.scale > 1 ? z.scale : 1;
+    var tx = sc > 1 ? z.tx : 0;
+    var ty = sc > 1 ? z.ty : 0;
+    var rawR = a.getBoundingClientRect();
+    var r = sc > 1
+      ? { left: (rawR.left - tx) / sc, top: (rawR.top - ty) / sc, right: (rawR.right - tx) / sc, bottom: (rawR.bottom - ty) / sc }
+      : rawR;
+    var minX = sc > 1 ? Math.max(0, Math.ceil((-tx + 8) / sc)) : 8;
+    var maxX = sc > 1 ? Math.min(vw, Math.floor((vw - tx - 8) / sc)) : (vw - 8);
+    var minY = sc > 1 ? Math.max(0, Math.ceil((-ty + 8) / sc)) : 8;
+    var maxY = sc > 1 ? Math.min(vh, Math.floor((vh - ty - 8) / sc)) : (vh - 8);
+    var fallbackHost = !!(s.host && s.host !== d.body && typeof p.showPopover !== 'function' && typeof s.host.getBoundingClientRect === 'function');
+    if (fallbackHost) {
+      var rawHr = s.host.getBoundingClientRect();
+      var hrLeft = sc > 1 ? (rawHr.left - tx) / sc : rawHr.left;
+      var hrRight = sc > 1 ? (rawHr.right - tx) / sc : rawHr.right;
+      minX = Math.max(minX, hrLeft + 8);
+      maxX = Math.min(maxX, hrRight - 8);
     }
+    var availW = Math.max(120, Math.floor(maxX - minX));
+    var availH = Math.max(80, Math.floor(maxY - minY));
+    function fitTight(hLimit) {
+      if (!(sc > 1)) { p.classList.remove('is-tight'); return; }
+      p.classList.remove('is-tight');
+      var headH = s.title && s.title.parentNode ? (s.title.parentNode.offsetHeight || 0) : 0;
+      var barH = s.bar && !s.bar.hidden ? (s.bar.offsetHeight || 0) : 0;
+      if (hLimit < 170 || (hLimit - headH - barH) < 72) p.classList.add('is-tight');
+    }
+    if (sc > 1) {
+      p.style.maxWidth = Math.min(620, availW) + 'px';
+      p.style.minWidth = Math.min(260, availW) + 'px';
+      p.style.maxHeight = availH + 'px';
+      fitTight(availH);
+    } else if (fallbackHost) {
+      p.classList.remove('is-tight');
+      p.style.maxWidth = Math.max(180, availW) + 'px';
+      p.style.removeProperty('min-width');
+      p.style.removeProperty('max-height');
+    } else {
+      p.classList.remove('is-tight');
+      p.style.removeProperty('max-width');
+      p.style.removeProperty('min-width');
+      p.style.removeProperty('max-height');
+    }
+    p.style.left = Math.round(minX) + 'px';
+    p.style.top = Math.round(minY) + 'px';
     var pw = p.offsetWidth || 320;
     var ph = p.offsetHeight || 160;
-    var top = (vh - r.bottom - 14 >= ph || vh - r.bottom >= r.top) ? r.bottom + 6 : r.top - ph - 6;
-    p.style.left = Math.round(Math.max(minX, Math.min(r.left, Math.max(minX, maxX - pw)))) + 'px';
-    p.style.top = Math.round(Math.max(8, Math.min(top, Math.max(8, vh - ph - 8)))) + 'px';
+    var top = (maxY - r.bottom - 6 >= ph || maxY - r.bottom >= r.top - minY) ? r.bottom + 6 : r.top - ph - 6;
+    var rawLeft = Math.max(minX, Math.min(r.left, Math.max(minX, maxX - pw)));
+    var rawTop = Math.max(minY, Math.min(top, Math.max(minY, maxY - ph)));
+    if (sc > 1) {
+      var hud = d.getElementById && d.getElementById('zoom-hud');
+      if (hud && !hud.hidden && typeof hud.getBoundingClientRect === 'function') {
+        var hudR = hud.getBoundingClientRect();
+        if (hudR.width > 0 && hudR.height > 0) {
+          var hudLeft = (hudR.left - tx) / sc;
+          var hudTop = (hudR.top - 8 - ty) / sc;
+          var hudBottom = Math.ceil((hudR.bottom + 8 - ty) / sc);
+          if (rawLeft + pw > hudLeft && rawTop < hudBottom && rawTop + ph > hudTop && maxY - hudBottom >= 100) {
+            minY = Math.max(minY, hudBottom);
+            var hudAvailH = Math.max(80, Math.floor(maxY - minY));
+            p.style.maxHeight = hudAvailH + 'px';
+            fitTight(hudAvailH);
+            pw = p.offsetWidth || pw;
+            ph = p.offsetHeight || ph;
+            top = (maxY - r.bottom - 6 >= ph || maxY - r.bottom >= r.top - minY) ? r.bottom + 6 : r.top - ph - 6;
+            rawLeft = Math.max(minX, Math.min(r.left, Math.max(minX, maxX - pw)));
+            rawTop = Math.max(minY, Math.min(top, Math.max(minY, maxY - ph)));
+          }
+        }
+      }
+    }
+    p.style.left = (sc > 1 ? Math.max(minX, Math.floor(rawLeft)) : Math.round(rawLeft)) + 'px';
+    p.style.top = (sc > 1 ? Math.max(minY, Math.floor(rawTop)) : Math.round(rawTop)) + 'px';
+    if (sc > 1) notifyTopLayer(d);
   }
 
   function closePop(s, refocus) {
@@ -196,6 +267,10 @@
     setExp(prev, false);
     natPop(s.p, false);
     s.p.hidden = true;
+    s.p.classList.remove('is-tight');
+    s.p.style.removeProperty('max-width');
+    s.p.style.removeProperty('min-width');
+    s.p.style.removeProperty('max-height');
     if (s.doc && s.doc.body && s.p.parentNode !== s.doc.body) {
       s.doc.body.appendChild(s.p);
       s.host = s.doc.body;
@@ -210,6 +285,7 @@
     s.title.textContent = 'Full command';
     s.title.classList.remove('is-intent');
     setCopied(s, false);
+    notifyTopLayer(s.doc);
     if (foc) prev.focus({ preventScroll: true });
   }
 
@@ -768,6 +844,10 @@
       }
     }, true);
     on(d, 'pointerdown', function (ev) {
+      if (ev.button === 1) return;
+      if (ev.target && ev.target.closest && ev.target.closest('#zoom-hud')) return;
+      if (d.body && d.body.classList &&
+          (d.body.classList.contains('is-viewport-pan-ready') || d.body.classList.contains('is-viewport-panning'))) return;
       if (s.open && !p.contains(ev.target) && !fullHit(d, ev.target)) closePop(s, false);
     }, true);
     on(d, 'scroll', function (ev) {
@@ -775,6 +855,7 @@
     }, true);
     if (d.defaultView && typeof d.defaultView.addEventListener === 'function') {
       on(d.defaultView, 'resize', function () { if (s.open) placePop(s); });
+      on(d.defaultView, 'lyra:zoom-change', function () { if (s.open) placePop(s); });
     }
     return s;
   }

@@ -547,6 +547,97 @@ def compact_threshold(value):
     return value
 
 
+_AUTO_UPGRADE_REMOTE_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$")
+_SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9._@][A-Za-z0-9._@-]{0,127}$")
+_AUTO_UPGRADE_KEYS = frozenset({
+    "enabled", "source", "fetch", "remote", "fetch_timeout_seconds", "quiet_seconds",
+    "check_interval_seconds", "jitter_seconds", "max_backoff_seconds", "probation_seconds",
+    "restart_mode", "service_name",
+})
+
+
+def _int_range(raw, key, default, lo, hi):
+    value = raw.get(key, default)
+    if type(value) is not int or not lo <= value <= hi:
+        raise ValueError(f"auto_upgrade.{key} must be an integer from {lo} to {hi}")
+    return value
+
+
+def auto_upgrade_config(cfg):
+    """Validate optional host.json auto_upgrade settings (default disabled)."""
+    raw = cfg.get("auto_upgrade") if isinstance(cfg, dict) else None
+    if raw is None:
+        return {
+            "enabled": False,
+            "source": None,
+            "fetch": True,
+            "remote": "origin",
+            "fetch_timeout_seconds": 60,
+            "quiet_seconds": 120,
+            "check_interval_seconds": 300,
+            "jitter_seconds": 60,
+            "max_backoff_seconds": 3600,
+            "probation_seconds": 180,
+            "restart_mode": "service",
+            "service_name": None,
+        }
+    if not isinstance(raw, dict):
+        raise ValueError("auto_upgrade must be an object")
+    unknown = sorted(set(raw) - _AUTO_UPGRADE_KEYS)
+    if unknown:
+        raise ValueError(f"unknown auto_upgrade setting: {', '.join(unknown)}")
+    enabled = raw.get("enabled", False)
+    if type(enabled) is not bool:
+        raise ValueError("auto_upgrade.enabled must be a boolean")
+    fetch = raw.get("fetch", True)
+    if type(fetch) is not bool:
+        raise ValueError("auto_upgrade.fetch must be a boolean")
+    raw_source = raw.get("source")
+    source = None
+    if raw_source is not None:
+        if not isinstance(raw_source, str) or not raw_source.strip() or "\x00" in raw_source:
+            raise ValueError("auto_upgrade.source must be a nonempty path string")
+        source = str(local_path(raw_source))
+    elif enabled:
+        raise ValueError("auto_upgrade.source is required when auto_upgrade.enabled is true")
+    raw_remote = raw.get("remote")
+    if raw_remote is None:
+        remote = "origin"
+    else:
+        if not isinstance(raw_remote, str) or not _AUTO_UPGRADE_REMOTE_RE.fullmatch(raw_remote):
+            raise ValueError("auto_upgrade.remote must be a valid Git remote name")
+        remote = raw_remote
+    fetch_timeout = _int_range(raw, "fetch_timeout_seconds", 60, 10, 300)
+    quiet_seconds = _int_range(raw, "quiet_seconds", 120, 30, 3600)
+    check_interval = _int_range(raw, "check_interval_seconds", 300, 60, 86400)
+    jitter_seconds = _int_range(raw, "jitter_seconds", 60, 0, 600)
+    max_backoff = _int_range(raw, "max_backoff_seconds", 3600, 300, 86400)
+    if max_backoff < check_interval:
+        raise ValueError("auto_upgrade.max_backoff_seconds must be at least check_interval_seconds")
+    probation_seconds = _int_range(raw, "probation_seconds", 180, 30, 3600)
+    restart_mode = raw.get("restart_mode", "service")
+    if restart_mode not in ("service", "stage_only"):
+        raise ValueError("auto_upgrade.restart_mode must be 'service' or 'stage_only'")
+    service_name = raw.get("service_name")
+    if service_name is not None:
+        if not isinstance(service_name, str) or not _SERVICE_NAME_RE.fullmatch(service_name):
+            raise ValueError("auto_upgrade.service_name must be a valid service identifier")
+    return {
+        "enabled": enabled,
+        "source": source,
+        "fetch": fetch,
+        "remote": remote,
+        "fetch_timeout_seconds": fetch_timeout,
+        "quiet_seconds": quiet_seconds,
+        "check_interval_seconds": check_interval,
+        "jitter_seconds": jitter_seconds,
+        "max_backoff_seconds": max_backoff,
+        "probation_seconds": probation_seconds,
+        "restart_mode": restart_mode,
+        "service_name": service_name,
+    }
+
+
 def _full_access_senders(value):
     if (not isinstance(value, list) or not value or not all(isinstance(v, str) for v in value)
             or len(value) != len(set(value)) or "owner" not in value or not set(value) <= {"owner", "agent"}):
@@ -745,6 +836,7 @@ def validate(cfg, *, allow_empty=False):
         raise ValueError("set auth_mode on a provider or session")
 
     drain = drain_seconds(cfg)
+    auto_upgrade_config(cfg)
     compact_timeout = cfg.get("compact_timeout_seconds", 300)
     host_min_turns = _min_turns(cfg.get("auto_compact_min_turns"))
     host_max_turn_seconds = _max_turn_seconds(cfg.get("max_turn_seconds"))

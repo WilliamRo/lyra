@@ -187,7 +187,7 @@ input:focus, textarea:focus { outline: none; border-color: var(--accent);
 .select-trigger:focus-visible, select:focus-visible, .lyra-select:has(> select:focus-visible) .select-trigger {
   outline: 2px solid var(--focus); outline-offset: 2px; box-shadow: none; }
 .select-menu.ctx-menu { display: block; min-width: 0; max-width: min(360px, calc(100vw - 16px)); max-height: min(320px, 50dvh);
-  overflow: auto; overscroll-behavior: contain; outline: none; }
+  margin: 0; inset: auto; overflow: auto; overscroll-behavior: contain; outline: none; }
 .select-group-label { padding: .35rem .55rem .15rem; font-size: 11.5px; font-weight: 600; color: var(--muted); }
 .select-option { display: flex; align-items: center; justify-content: space-between; gap: .5rem; min-height: 32px;
   padding: .3rem .55rem; border-radius: 6px; color: var(--text); font-size: .86rem; overflow-wrap: anywhere; cursor: pointer; }
@@ -3163,17 +3163,3 @@ body.is-roster-dragging #lyra-tip { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .is-reordering > [data-reorder-scope], .roster-grip { transition: none; }
 }
-
-/* Task #223: Desktop viewport magnifier zoom & middle-drag ROI pan HUD. */
-html.is-viewport-zoomed, html.is-viewport-zoomed body { overflow: hidden; overscroll-behavior: none; }
-body.is-viewport-panning, body.is-viewport-panning * { cursor: grabbing !important; }
-body.is-viewport-panning { user-select: none; -webkit-user-select: none; }
-body.is-viewport-panning #lyra-tip { display: none; }
-.zoom-hud { position: fixed; top: 64px; right: 16px; z-index: 55; display: inline-flex; align-items: center; gap: .45rem;
-  padding: .25rem .32rem .25rem .65rem; border-radius: var(--r-pill); border: 1px solid var(--line-strong);
-  background: color-mix(in srgb, var(--card) 92%, transparent); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
-  box-shadow: var(--shadow-float); font-size: .8rem; line-height: 1; color: var(--text); }
-.zoom-hud-pct { font-weight: 600; min-width: 3.1ch; text-align: right; color: var(--text); }
-.zoom-hud-reset { min-height: 24px; padding: .2rem .55rem; border: 1px solid var(--line); border-radius: var(--r-pill);
-  background: var(--bg); color: var(--text); font: inherit; font-weight: 500; cursor: pointer; }
-.zoom-hud-reset:hover, .zoom-hud-reset:focus-visible { background: var(--hover); border-color: var(--line-strong); }

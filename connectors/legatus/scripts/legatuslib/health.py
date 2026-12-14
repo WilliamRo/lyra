@@ -325,6 +325,21 @@ def doctor():
     if not private_root:
         return 1
     check("host", "running release", lambda: running_release(root))
+    from . import auto_upgrade
+    def _auto_upgrade_check():
+        status, detail, warnings = auto_upgrade.doctor_check(root, raw)
+        if status == "info":
+            return ("INFO", detail, warnings)
+        return ("OK", detail, warnings)
+    try:
+        au_status, au_detail, au_warnings = _auto_upgrade_check()
+        print(f"{au_status}\thost\tauto-upgrade\t{cell(au_detail)}")
+        for warn in au_warnings:
+            print(f"WARN\thost\tauto-upgrade\t{cell(warn)}")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        detail = str(exc) if type(exc) is ValueError else type(exc).__name__
+        print(f"FAIL\thost\tauto-upgrade\t{cell(detail)}")
+        failures.append("auto-upgrade")
     moves = check("host", "session layout", lambda: layout.check(root, sessions))
     if moves is None:
         return 1

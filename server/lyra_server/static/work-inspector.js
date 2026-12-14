@@ -1060,6 +1060,7 @@
     var win = o.win || (doc && doc.defaultView) || root;
     if (!doc || !win) return null;
     var storage = o.storage !== undefined ? o.storage : drawerDefaultStorage(win);
+    var getScale = typeof o.getScale === 'function' ? o.getScale : function () { return 1; };
     var rootEl = doc.documentElement;
     var currentWidth = null;
     var dragging = null;
@@ -1067,14 +1068,23 @@
     var handles = [];
     var cleanupFns = [];
 
+    function scaleFactor() {
+      var sc = Number(getScale());
+      return sc >= 1 ? sc : 1;
+    }
+
     function viewportW() {
       return Number(win.innerWidth) || 1024;
     }
 
     function measuredWidth(dialog) {
+      if (dialog && typeof dialog.offsetWidth === 'number' && dialog.offsetWidth >= DRAWER_MIN) {
+        return Math.round(dialog.offsetWidth);
+      }
       if (dialog && typeof dialog.getBoundingClientRect === 'function') {
         var r = dialog.getBoundingClientRect();
-        if (r && r.width >= DRAWER_MIN) return Math.round(r.width);
+        var w = r ? Math.round(r.width / scaleFactor()) : 0;
+        if (w >= DRAWER_MIN) return w;
       }
       return drawerDefaultWidth(viewportW());
     }
@@ -1106,13 +1116,16 @@
         if (persist) drawerSaveWidth(storage, clamped);
       }
       syncAria();
+      try { if (typeof win.dispatchEvent === 'function') win.dispatchEvent(new Event('lyra:top-layer-sync')); } catch (_e) { /* ignore */ }
     }
 
     function onMove(ev) {
       if (!dragging || ev.pointerId !== dragging.pointerId) return;
       dragging.moved = true;
       var vw = viewportW();
-      var next = drawerClampWidth(vw - ev.clientX, vw);
+      var sc = scaleFactor();
+      var raw = sc > 1 ? (dragging.startW + (dragging.startX - ev.clientX) / sc) : (vw - ev.clientX);
+      var next = drawerClampWidth(raw, vw);
       if (next != null) applyWidth(next, false);
     }
 
@@ -1171,7 +1184,8 @@
         if (ev.button !== 0 || viewportW() < DRAWER_DESKTOP_MIN) return;
         ev.preventDefault();
         ev.stopPropagation();
-        dragging = { dialog: dialog, handle: hdl, pointerId: ev.pointerId, moved: false };
+        var startW = currentWidth != null ? drawerClampWidth(currentWidth, viewportW()) : measuredWidth(dialog);
+        dragging = { dialog: dialog, handle: hdl, pointerId: ev.pointerId, startX: ev.clientX, startW: startW, moved: false };
         dialog.classList.add('is-resizing');
         if (rootEl) rootEl.classList.add('is-drawer-resizing');
         try { if (hdl.setPointerCapture) hdl.setPointerCapture(ev.pointerId); } catch (_e) { /* ignore */ }

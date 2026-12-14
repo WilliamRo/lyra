@@ -22504,19 +22504,26 @@ class WiredBoardTests(unittest.TestCase):
     self.assertTrue(0 <= menu_check['left'] and menu_check['right'] <= 1440 and 0 <= menu_check['top'] and menu_check['bottom'] <= 900, menu_check)
     c.eval("closeAgentMenu(false); true")
 
-    # <dialog[open]> blocks viewport magnifier wheel/reset and keeps existing help entries intact
+    # Help dialog preserves zoom copy (including v2 Space+drag), while #imgpop-dialog[open] freezes viewport zoom/reset and hides #zoom-hud
     c.eval("$('help-dialog').showModal(); true")
     c.wait_for("$('help-dialog').open", timeout=3)
     help_text = c.eval("$('help-dialog').textContent")
     self.assertIn('Zoom the board', help_text)
+    self.assertIn('Space + drag', help_text)
+    c.eval("$('help-dialog').close(); true")
+    c.wait_for("!$('help-dialog').open", timeout=3)
+
+    c.eval("MOD.lazy.load('imgpop').then(() => window.LyraImgPop.open('/static/favicon.svg', { alt: 'Exclusion test' })); true")
+    c.wait_for("!!$('imgpop-dialog')?.open && $('zoom-hud').hidden", timeout=8)
     frozen_before = c.eval("[viewportScale(), $('main').style.transform]")
     c.send('Input.dispatchMouseEvent', {'type': 'mouseWheel', 'x': 720, 'y': 450, 'deltaX': 0, 'deltaY': -120, 'modifiers': 1})
     c.send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': '0', 'code': 'Digit0', 'windowsVirtualKeyCode': 48, 'modifiers': 1})
     c.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': '0', 'code': 'Digit0', 'windowsVirtualKeyCode': 48, 'modifiers': 1})
     time.sleep(0.08)
     self.assertEqual(c.eval("[viewportScale(), $('main').style.transform]"), frozen_before)
-    c.eval("$('help-dialog').close(); true")
-    c.wait_for("!$('help-dialog').open", timeout=3)
+    self.assertTrue(c.eval("$('zoom-hud').hidden"))
+    c.eval("window.LyraImgPop.close(); true")
+    c.wait_for("!$('imgpop-dialog')?.open && !$('zoom-hud').hidden", timeout=4)
 
     # Alt+0 resets cleanly to 100%
     c.send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': '0', 'code': 'Digit0', 'windowsVirtualKeyCode': 48, 'modifiers': 1})

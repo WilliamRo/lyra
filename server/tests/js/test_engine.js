@@ -3811,6 +3811,34 @@
     assert.eq(VZ.isResetKey({ metaKey: true, key: '0', code: 'Digit0' }, true), true);
     assert.eq(VZ.isResetKey({ altKey: true, key: '\u00ba', code: 'Digit0' }, true), true);
     assert.eq(VZ.isResetKey({ ctrlKey: true, altKey: true, key: '0', code: 'Digit0' }, true), false);
+
+    // Task #302: topLayerTransform viewport-space affine invariance
+    var topZ = { scale: 2.25, tx: -340, ty: -180 };
+    var L = 420, T = 160;
+    var tl = VZ.topLayerTransform(topZ, L, T);
+    approx(tl.scale, 2.25);
+    approx(tl.tx, topZ.tx + (topZ.scale - 1) * L, 1e-4);
+    approx(tl.ty, topZ.ty + (topZ.scale - 1) * T, 1e-4);
+    // Point at local offset (dx=50, dy=40) inside top-layer element maps identically to world point (L+dx, T+dy) under #main transform
+    approx(L + 50 * tl.scale + (tl.tx - L + L), L * topZ.scale + topZ.tx + 50 * topZ.scale, 1e-4);
+    approx(L + tl.tx + 50 * tl.scale, topZ.tx + (L + 50) * topZ.scale, 1e-4);
+    approx(T + tl.ty + 40 * tl.scale, topZ.ty + (T + 40) * topZ.scale, 1e-4);
+
+    // screenToWorldRect round-trip against forward affine mapping
+    var wr = VZ.screenToWorldRect({ left: -340 + 2.25 * 100, top: -180 + 2.25 * 50, right: -340 + 2.25 * 300, bottom: -180 + 2.25 * 150 }, topZ);
+    approx(wr.left, 100, 1e-4);
+    approx(wr.top, 50, 1e-4);
+    approx(wr.width, 200, 1e-4);
+    approx(wr.height, 100, 1e-4);
+
+    // panDeltaForRect: dialog mode skips >=50% visible, pulls off-screen drawer into view; focus mode uses 16px margin
+    assert.deep(VZ.panDeltaForRect({ left: 100, top: 100, right: 900, bottom: 700, width: 800, height: 600 }, 1440, 900, 16, 'dialog'), { dx: 0, dy: 0 });
+    var pull = VZ.panDeltaForRect({ left: 2112, top: 0, right: 2880, bottom: 1800, width: 768, height: 1800 }, 1440, 900, 16, 'dialog');
+    assert.eq(pull.dx, 1424 - 2880);
+    assert.eq(pull.dy, 0);
+    var foc = VZ.panDeltaForRect({ left: 1410, top: 4, right: 1510, bottom: 44, width: 100, height: 40 }, 1440, 900, 16, 'focus');
+    assert.eq(foc.dx, (1440 - 16) - 1510);
+    assert.eq(foc.dy, 12);
   });
 
   test('agent-memory: dateMath and sortTagsByCount', function () {

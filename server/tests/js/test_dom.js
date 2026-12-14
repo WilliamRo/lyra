@@ -5787,4 +5787,56 @@
     assert.eq(document.activeElement, btns[1], 'normal paging moves focus to active pager button');
     btns[1].blur();
   });
+
+  test('Task #302 DOM: isSpacePanGuarded controls and LyraDrawerResize getScale scaling', function () {
+    var VZ = window.LyraViewportZoom && window.LyraViewportZoom.math;
+    var DR = window.LyraDrawerResize;
+    var host = stage();
+
+    var inp = document.createElement('input');
+    var chk = document.createElement('input'); chk.type = 'checkbox';
+    var ta = document.createElement('textarea');
+    var sel = document.createElement('select');
+    var ed = document.createElement('div'); ed.setAttribute('contenteditable', 'true');
+    var btn = document.createElement('button'); btn.type = 'button'; btn.textContent = 'Close';
+    var roleBox = document.createElement('div'); roleBox.setAttribute('role', 'combobox');
+    var dlg = document.createElement('dialog'); dlg.className = 'drawer-sheet';
+    var bodyChild = document.createElement('div');
+    dlg.appendChild(bodyChild);
+    host.append(inp, chk, ta, sel, ed, btn, roleBox, dlg);
+
+    assert.eq(VZ.isSpacePanGuarded(inp), true, 'input guarded');
+    assert.eq(VZ.isSpacePanGuarded(chk), true, 'checkbox guarded');
+    assert.eq(VZ.isSpacePanGuarded(ta), true, 'textarea guarded');
+    assert.eq(VZ.isSpacePanGuarded(sel), true, 'select guarded');
+    assert.eq(VZ.isSpacePanGuarded(ed), true, 'contenteditable guarded');
+    assert.eq(VZ.isSpacePanGuarded(roleBox), true, 'ARIA combobox guarded');
+    assert.eq(VZ.isSpacePanGuarded(btn), false, 'plain button yields to Space pan when zoomed');
+    assert.eq(VZ.isSpacePanGuarded(bodyChild), false, 'non-editable drawer body yields to Space pan');
+
+    var scale = 2;
+    dlg.style.width = '400px';
+    dlg.open = true;
+    var winListeners = {};
+    var fakeWin = {
+      innerWidth: 1200,
+      addEventListener: function (type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+      removeEventListener: function (type, fn) {
+        if (!winListeners[type]) return;
+        winListeners[type] = winListeners[type].filter(function (f) { return f !== fn; });
+      },
+      dispatchEvent: function () {},
+      emit: function (type, ev) { (winListeners[type] || []).slice().forEach(function (fn) { fn(ev); }); },
+    };
+    var ctl = DR.attach([dlg], { win: fakeWin, doc: document, storage: null, getScale: function () { return scale; } });
+    ctl.add(dlg);
+    var hdl = dlg.querySelector('.drawer-resize-handle');
+    // Dispatch scaled drag (-120 screen px at scale=2 -> +60 CSS px width delta)
+    hdl.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: 640, pointerId: 7, bubbles: true }));
+    fakeWin.emit('pointermove', { pointerId: 7, clientX: 520 });
+    fakeWin.emit('pointerup', { type: 'pointerup', pointerId: 7, clientX: 520 });
+    assert.eq(document.documentElement.style.getPropertyValue('--drawer-width'), '460px', 'scaled drag divides delta by scale');
+    document.documentElement.style.removeProperty('--drawer-width');
+    ctl.destroy();
+  });
 })();

@@ -9,8 +9,8 @@
     "agent-memory.css": "281840fe",
     "agent-memory.js": "8eb6f8ba",
     "agent-menu.js": "f8aaed63",
-    "app.css": "e20adc60",
-    "app.js": "897cac9b",
+    "app.css": "c45b2474",
+    "app.js": "f77f01b8",
     "avatar.css": "dc1b801d",
     "avatar.js": "54edd38d",
     "board.js": "c887b581",
@@ -45,7 +45,7 @@
     "reactions.js": "0fac4c55",
     "recent-views.js": "447f96e6",
     "roster-reorder.js": "5988a56b",
-    "select.js": "edf9e639",
+    "select.js": "ca871d8b",
     "senate-panel.js": "2d02958f",
     "senate.css": "4414ae4a",
     "senate.js": "d8558fca",
@@ -66,11 +66,12 @@
     "tooltip.js": "0342dc13",
     "vendor/katex/katex.min.css": "717bc9ae",
     "vendor/katex/katex.min.js": "e6bfe5de",
-    "viewport-zoom.js": "d3b72242",
+    "viewport-zoom.css": "a5f199eb",
+    "viewport-zoom.js": "d698d4c6",
     "work-inspector.css": "f9a8b54b",
-    "work-inspector.js": "e2c11a8e",
-    "work-pop.css": "f898ad5e",
-    "work-pop.js": "3acc2af2",
+    "work-inspector.js": "35c4846f",
+    "work-pop.css": "cd02fae5",
+    "work-pop.js": "fc173cf7",
     "worldmap.js": "50f87631"
   };
   /* LYRA_ASSET_VERSIONS_END */
@@ -202,7 +203,7 @@
       check: function () { return !!root.LyraRosterReorder; },
     },
     'viewport-zoom': {
-      css: [],
+      css: ['viewport-zoom.css'],
       js: ['viewport-zoom.js'],
       check: function () { return !!root.LyraViewportZoom; },
     },
@@ -238,6 +239,7 @@
     'task-gantt.css',
     'senate.css',
     'spend.css',
+    'viewport-zoom.css',
   ];
 
   var inflightCss = {};

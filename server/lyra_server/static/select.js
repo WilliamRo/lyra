@@ -101,10 +101,11 @@
 
   function close(restore) {
     if (!popup) return;
-    const { c, menu } = popup;
+    const { c, menu, usePop } = popup;
     popup = null;
     c.button.setAttribute('aria-expanded', 'false');
     c.button.removeAttribute('aria-activedescendant');
+    if (usePop && typeof menu.hidePopover === 'function') try { menu.hidePopover(); } catch (_e) {}
     menu.remove();
     if (restore && c.button.isConnected) c.button.focus({ preventScroll: true });
   }
@@ -208,9 +209,13 @@
     const menu = node('div', 'ctx-menu select-menu');
     menu.setAttribute('role', 'listbox');
     menu.tabIndex = -1;
-    (c.sel.closest('dialog') || document.body).append(menu);
-    popup = { c, menu, key: keyOf(c.sel), selected: c.sel.selectedOptions[0]?.value,
+    const dlg = c.sel.closest('dialog');
+    const usePop = !!(dlg && typeof menu.showPopover === 'function');
+    if (usePop) menu.popover = 'manual';
+    (dlg || document.body).append(menu);
+    popup = { c, menu, usePop, key: keyOf(c.sel), selected: c.sel.selectedOptions[0]?.value,
       index: -1, rows: [], prefix: '', typed: 0 };
+    if (usePop) try { menu.showPopover(); } catch (_e) {}
     menu.addEventListener('mousedown', ev => ev.preventDefault());
     menu.addEventListener('click', ev => {
       const row = ev.target.closest('[role=option]');
@@ -265,6 +270,7 @@
     if (!last || current[0] !== last[0] || current[1] !== last[1]) close(false);
   }, true);
   window.addEventListener('resize', position);
+  window.addEventListener('lyra:zoom-change', () => close(false));
   document.addEventListener('lyra-select-dismiss', ev => {
     if (focused?.sel === ev.target) focused = null;
     if (popup?.c.sel === ev.target) close(false);

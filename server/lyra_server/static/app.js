@@ -461,12 +461,12 @@ function closeTransientMenusForZoom() {
   const mm = $('memory-menu');
   if (mm && !mm.hidden) { try { mm.hidePopover?.(); } catch (_e) {} mm.hidden = true; }
   if (pinsUI && pinsUI.isOpen && pinsUI.isOpen()) pinsUI.closePopover(false);
-  closeWorkPop();
 }
 const closeWorkPop = () => window.LyraWorkPop?.close(document, false);
 
 let viewportZoomUI = null;
 let viewportZoomLoad = null;
+const zoomBlocked = () => $('main').hidden || !!document.querySelector('#imgpop-dialog[open],dialog[open].is-gantt');
 function ensureViewportZoom() {
   if (viewportZoomUI || window.LyraViewportZoom) {
     if (!viewportZoomUI) {
@@ -477,7 +477,7 @@ function ensureViewportZoom() {
         resetBtn: $('zoom-hud-reset'),
         statusEl: $('zoom-hud-status'),
         isEnabled: () => mqViewportZoom.matches,
-        isBlocked: () => $('main').hidden || anyDialogOpen(),
+        isBlocked: zoomBlocked,
         onScaleChange: (s) => { S.zoomScale = s; },
         onInteractionStart: closeTransientMenusForZoom,
       });
@@ -525,11 +525,11 @@ const isMacViewport = IS_MAC || /mac|iphone|ipad|ipod/i.test(navigator.userAgent
 const pendingZoomWheels = [];
 let coldAltZoomed = false;
 function onColdZoomWheel(ev) {
-  if (viewportZoomUI || !mqViewportZoom.matches || $('main').hidden || anyDialogOpen()) return;
+  if (viewportZoomUI || !mqViewportZoom.matches || zoomBlocked()) return;
   if (ev.ctrlKey || ev.shiftKey || !ev.deltaY) return;
   const modOk = isMacViewport ? ((ev.metaKey && !ev.altKey) || (ev.altKey && !ev.metaKey)) : (ev.altKey && !ev.metaKey);
   if (!modOk) return;
-  if (ev.target && ev.target.closest && ev.target.closest('#imgpop-dialog, #th-gantt, .tg-root, .work-pop')) return;
+  if (ev.target && ev.target.closest && ev.target.closest('#imgpop-dialog, dialog.is-gantt, #th-gantt, .tg-root')) return;
   ev.preventDefault();
   if (ev.altKey) coldAltZoomed = true;
   pendingZoomWheels.push({ deltaY: ev.deltaY, deltaMode: ev.deltaMode, clientX: ev.clientX, clientY: ev.clientY, altKey: ev.altKey });
@@ -14903,7 +14903,7 @@ let drawerResize = null;
 
 function initDrawerResize() {
   if (!drawerResize && window.LyraDrawerResize) {
-    drawerResize = window.LyraDrawerResize.attach([$('org-memory-dialog'), $('members-drawer'), $('work-drawer'), $('agent-memory-dialog')]);
+    drawerResize = window.LyraDrawerResize.attach([$('org-memory-dialog'), $('members-drawer'), $('work-drawer'), $('agent-memory-dialog')], { getScale: viewportScale });
   }
   return drawerResize;
 }

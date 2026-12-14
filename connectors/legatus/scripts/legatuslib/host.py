@@ -12,7 +12,7 @@ import socket
 import threading
 import time
 
-from .config import DEFAULT_DRAIN_SECONDS, check_private, read_host, validate
+from .config import DEFAULT_DRAIN_SECONDS, auto_upgrade_config, check_private, config_path, read_host, validate
 from .connector import store
 from .host_metrics import HostMetricsCache
 from .local_pool import LocalPoolCache
@@ -69,10 +69,11 @@ def request(root, command, handle=None):
             return json.loads(stream.readline(4096))
 
 
-async def run(root, configs, once=False, selection=None):
+async def run(root, configs, once=False, selection=None, *, service_managed=False, watchdog_cancel=None):
     with exclusive(root / "host.lock"):
         started = time.monotonic()
         stop = asyncio.Event()
+        claim_paused = asyncio.Event()
         loop = asyncio.get_running_loop()
         seconds = next(iter(configs.values()), {}).get("drain_seconds", DEFAULT_DRAIN_SECONDS)
         deadline = None
@@ -101,25 +102,41 @@ async def run(root, configs, once=False, selection=None):
                 "heartbeat_executor" in session_params
                 or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in session_params.values())
             )
+            accepts_upgrade_hooks = (
+                ("claim_paused" in session_params and "on_checkin" in session_params)
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in session_params.values())
+            )
         except (TypeError, ValueError):
             accepts_hb_exec = False
+            accepts_upgrade_hooks = False
         from .release import running_release
         release_info = running_release(root, selection)        # Task #264: reported at check-in, None from a checkout
         try:
             accepts_release = "connector_release" in inspect.signature(Session).parameters
         except (TypeError, ValueError):
             accepts_release = False
-        sessions = {
-            h: Session(
+        try:
+            raw_host = read_host()
+        except (OSError, ValueError):
+            raw_host = {}
+        from .auto_upgrade import AutoUpgradeCoordinator
+        settings_path = config_path()
+        upgrade_cfg = auto_upgrade_config(raw_host)
+        sessions = {}
+        coordinator = AutoUpgradeCoordinator(
+            root, settings_path, upgrade_cfg, sessions, release_info,
+            service_managed=service_managed, claim_paused=claim_paused, stop_event=stop,
+        )
+        for h, cfg in configs.items():
+            sessions[h] = Session(
                 cfg, stop, force_due=force_due, quota_cache=quota_cache, metrics_cache=metrics_cache,
                 **({"connector_release": release_info} if accepts_release else {}),
                 **({"heartbeat_executor": heartbeat_executor} if accepts_hb_exec else {}),
+                **({"claim_paused": claim_paused, "on_checkin": coordinator.on_checkin} if accepts_upgrade_hooks else {}),
                 **({"local_pool_cache": local_pool_cache} if cfg.get("local_pool") else {}),
                 **({"watchdog_coordinator": watchdog_coordinator}
                    if (cfg.get("local_pool") or cfg.get("watchdog_triage") is True or cfg.get("guardrails")) else {}),
             )
-            for h, cfg in configs.items()
-        }
 
         def force():
             nonlocal forcing, deadline
@@ -183,6 +200,9 @@ async def run(root, configs, once=False, selection=None):
                     elif data.get("command") == "restart" and data.get("handle") in sessions:
                         sessions[data["handle"]].request_restart()
                         ok = True
+                    elif data.get("command") == "auto-upgrade":
+                        reply = coordinator.snapshot()
+                        ok = True
                 writer.write((json.dumps({"ok": ok, **reply}) + "\n").encode())
                 await writer.drain()
             except (ValueError, OSError, TypeError, asyncio.TimeoutError):
@@ -217,7 +237,8 @@ async def run(root, configs, once=False, selection=None):
                     previous[sig] = signal.signal(sig, lambda *_: loop.call_soon_threadsafe(request_stop))
             await server.start_serving()
             from .release import announce_serving
-            serving = announce_serving(root, selection)
+            serving = announce_serving(root, selection, watchdog_cancel=watchdog_cancel)
+            coordinator.on_serving(serving)
             tasks = [asyncio.create_task(session.run(once)) for session in sessions.values()]
             async def monitor_canaries():
                 from . import canary
@@ -229,12 +250,24 @@ async def run(root, configs, once=False, selection=None):
                     await asyncio.sleep(1)
             monitor = asyncio.create_task(monitor_canaries())
             cleanup.add(monitor)
+            if not once:
+                async def monitor_auto_upgrade():
+                    while not stop.is_set():
+                        try:
+                            await coordinator.tick()
+                        except Exception as exc:
+                            print(f"auto-upgrade: local tick error ({type(exc).__name__})")
+                        await asyncio.sleep(1)
+                cleanup.add(asyncio.create_task(monitor_auto_upgrade()))
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for session, result in zip(sessions.values(), results):
                 if isinstance(result, Exception):
                     session.save(phase="stopped", message_id=None, last_error=type(result).__name__)
+            if coordinator.rollback_exit_requested:
+                return False
             return all(result is True for result in results)
         finally:
+            coordinator.close()
             quota_cache.close()
             metrics_cache.close()
             local_pool_cache.close()

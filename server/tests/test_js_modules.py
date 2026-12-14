@@ -187,7 +187,7 @@ class StaticHygieneTests(unittest.TestCase):
                      '/static/members.js', '/static/imgpop.js', '/static/comments.js',
                      '/static/memory-citations.js', '/static/task-load.js', '/static/pins.js',
                      '/static/longpress.js', '/static/senate.js', '/static/roster-reorder.js',
-                     '/static/viewport-zoom.js', '/static/work-pop.js', '/static/agent-menu.js',
+                     '/static/viewport-zoom.js', '/static/viewport-zoom.css', '/static/work-pop.js', '/static/agent-menu.js',
                      '/static/skills.js', '/static/skills.css',
                      '/static/chat-swipe.js', '/static/chat-swipe.css'):
       self.assertNotIn(deferred, stripped, f'{deferred} must be lazy-loaded, not eager in index.html')
@@ -261,6 +261,7 @@ class StaticHygieneTests(unittest.TestCase):
       # typeof-guarded, and ensureMemoryNotebook() loads memory-citations before the notebooks mount
       ('senate-panel.js', 'memory-citations.js'): {'nbSharedAdapters', 'refreshOpenOrgDialog'},
       ('senate-panel.js', 'memory-notebook.js'): {'LyraMemoryNotebook'},
+      ('work-pop.js', 'viewport-zoom.js'): {'LyraViewportZoom'},
     }
     for bname, bfiles in bundles.items():
       bset = set(bfiles)

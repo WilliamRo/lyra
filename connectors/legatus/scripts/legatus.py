@@ -57,7 +57,25 @@ def main(argv=None):
     sub.add_parser("stop")
     sub.add_parser("kimi-quota", help="query Moonshot Pool #3 usage from KIMI_CODE_HOME without consuming tokens")
     sub.add_parser("grok-quota", help="query Grok unified credits from auth.json without starting a turn")
+    apply_au = sub.add_parser("_apply-auto-upgrade", help=argparse.SUPPRESS)
+    apply_au.add_argument("--state-dir", required=True)
+    apply_au.add_argument("--config-path", required=True)
+    apply_au.add_argument("--source", required=True)
+    apply_au.add_argument("--tag", required=True)
+    apply_au.add_argument("--tree", required=True)
+    apply_au.add_argument("--legatus-tree", required=True)
+    apply_au.add_argument("--epoch", type=int, required=True)
+    apply_au.add_argument("--service-name")
+    apply_au.add_argument("--expected-activation")
+    apply_au.add_argument("--switch-token")
     args = parser.parse_args(argv)
+    if args.command == "_apply-auto-upgrade":
+        try:
+            from legatuslib.auto_upgrade import cli_apply
+            return cli_apply(args)
+        except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+            print(f"legatus: {exc}", file=sys.stderr)
+            return 1
     if args.command == "kimi-quota":
         from legatuslib.kimi_quota import main as kimi_quota_main
         return kimi_quota_main()
@@ -124,7 +142,11 @@ def main(argv=None):
         else:
             root, configs = config.load(migrate=args.command == "run", allow_empty=args.command == "status")
         if args.command == "run":
-            return 0 if asyncio.run(host.run(root, configs, args.once, globals().get("_legatus_selection"))) else 1
+            return 0 if asyncio.run(host.run(
+                root, configs, args.once, globals().get("_legatus_selection"),
+                service_managed=bool(args.service_paths),
+                watchdog_cancel=globals().get("_legatus_watchdog_cancel"),
+            )) else 1
         elif args.command == "status":
             from legatuslib.health import print_status
             print_status(configs)

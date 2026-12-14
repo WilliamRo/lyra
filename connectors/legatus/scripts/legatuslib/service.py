@@ -1,6 +1,8 @@
 """Manage the single user service. Windows registration stays with the operator."""
 import csv
 import io
+import json
+import ntpath
 import os
 from pathlib import Path
 import plistlib
@@ -106,9 +108,231 @@ def stop_timeout():
     return config.drain_seconds(settings_json(settings) if settings.exists() else {}) + 30
 
 
-def restart():
+def _valid_service_name(service_name):
+    if service_name is None:
+        return None
+    if not isinstance(service_name, str) or not config._SERVICE_NAME_RE.fullmatch(service_name):
+        raise ValueError("invalid service name")
+    return service_name
+
+
+def _split_windows_cmdline(text):
+    """Parse a Windows command line following Win32 CommandLineToArgvW quoting rules."""
+    if not isinstance(text, str) or not text:
+        return []
+    args = []
+    buf = []
+    in_arg = False
+    in_quotes = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in " \t" and not in_quotes:
+            if in_arg:
+                args.append("".join(buf))
+                buf = []
+                in_arg = False
+            i += 1
+            continue
+        in_arg = True
+        if ch == "\\":
+            slashes = 0
+            while i < n and text[i] == "\\":
+                slashes += 1
+                i += 1
+            if i < n and text[i] == '"':
+                buf.append("\\" * (slashes // 2))
+                if slashes % 2 == 1:
+                    buf.append('"')
+                    i += 1
+                continue
+            buf.append("\\" * slashes)
+            continue
+        if ch == '"':
+            if in_quotes and i + 1 < n and text[i + 1] == '"':
+                buf.append('"')
+                i += 2
+            else:
+                in_quotes = not in_quotes
+                i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if in_arg:
+        args.append("".join(buf))
+    return args
+
+
+def _norm_win_path(value):
+    return ntpath.normpath(str(value)).casefold()
+
+
+def _extract_service_paths(tokens):
+    found = None
+    i = 0
+    while i < len(tokens):
+        low = tokens[i].casefold()
+        if low.startswith("--service-paths="):
+            return None
+        if low == "--service-paths":
+            if i + 2 >= len(tokens):
+                return None
+            pair = (_norm_win_path(tokens[i + 1]), _norm_win_path(tokens[i + 2]))
+            if found is not None and found != pair:
+                return None
+            found = pair
+            i += 3
+            continue
+        i += 1
+    return found
+
+
+def windows_upgrade_task_xml(argv, sid, *, execution_limit_seconds=None):
+    """Build a one-shot Scheduled Task XML descriptor for detached auto-upgrade."""
+    if not sid or not re.fullmatch(r"S-1-[0-9-]+", sid):
+        raise ValueError("valid Windows SID is required")
+    limit = max(300, int(execution_limit_seconds)) if execution_limit_seconds is not None else max(300, 2 * stop_timeout() + 120)
+    task = ET.Element("Task", version="1.2", xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task")
+    node = ET.SubElement
+    node(node(task, "RegistrationInfo"), "Description").text = "Lyra Legatus one-shot auto-upgrade helper"
+    node(task, "Triggers")
+    principal = node(node(task, "Principals"), "Principal", id="User")
+    node(principal, "UserId").text = sid
+    node(principal, "LogonType").text = "InteractiveToken"
+    node(principal, "RunLevel").text = "LeastPrivilege"
+    settings = node(task, "Settings")
+    node(settings, "MultipleInstancesPolicy").text = "IgnoreNew"
+    node(settings, "DisallowStartIfOnBatteries").text = "false"
+    node(settings, "StopIfGoingOnBatteries").text = "false"
+    node(settings, "ExecutionTimeLimit").text = f"PT{limit}S"
+    command = node(node(task, "Actions", Context="User"), "Exec")
+    node(command, "Command").text = argv[0]
+    node(command, "Arguments").text = subprocess.list2cmdline(argv[1:])
+    ET.indent(task)
+    return ET.tostring(task, encoding="utf-8")
+
+
+def _launchctl_fields(stdout):
+    # Inspect only the job's own top-level properties (depth == 1), ignoring nested resource coalitions.
+    fields = {}
+    depth = 0
+    for line in stdout.splitlines():
+        field = line.strip()
+        if depth == 1 and b" = " in field:
+            key, val = field.split(b" = ", 1)
+            fields[key] = val
+        if field.endswith(b" = {"):
+            depth += 1
+        elif field == b"}":
+            depth -= 1
+    return fields
+
+
+def service_owns_pid(pid=None, *, service_name=None, root=None, settings=None):
+    """Return (True, target_name) iff the targeted OS service owns this host process."""
+    target_pid = os.getpid() if pid is None else int(pid)
+    if target_pid <= 0:
+        return False, "invalid_pid"
+    custom = _valid_service_name(service_name)
+    if sys.platform.startswith("linux"):
+        unit = custom or UNIT
+        result = execute(["systemctl", "--user", "show", "--property=ActiveState,MainPID", unit],
+                         check=False, timeout=10)
+        if result.returncode:
+            return False, "service_inactive"
+        props = {}
+        for line in result.stdout.decode("utf-8", errors="replace").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k.strip()] = v.strip()
+        pid_raw = props.get("MainPID", "")
+        if props.get("ActiveState") != "active" or not pid_raw.isdigit() or int(pid_raw) != target_pid:
+            return False, "service_pid_mismatch"
+        return True, unit
+    if sys.platform == "darwin":
+        label = custom or LABEL
+        domain = f"gui/{os.getuid()}"
+        result = execute(["launchctl", "print", domain + "/" + label], check=False, timeout=10)
+        if result.returncode:
+            return False, "service_inactive"
+        fields = _launchctl_fields(result.stdout)
+        if fields.get(b"state") != b"running" or fields.get(b"pid") != str(target_pid).encode("ascii"):
+            return False, "service_pid_mismatch"
+        return True, label
     if sys.platform == "win32":
-        name, _ = windows_name()
+        _, sid = windows_name()
+        name = custom or f"Lyra-Legatus-{sid}"
+        if root is None or settings is None:
+            def_root, def_settings = paths()
+            root = root or def_root
+            settings = settings or def_settings
+        task_q = (
+            f"$ErrorActionPreference='Stop'; "
+            f"$t=Get-ScheduledTask -TaskPath '\\' -TaskName '{name}'; "
+            f"$a=$t.Actions | Select-Object -First 1; "
+            f"$p=Get-CimInstance Win32_Process -Filter \"ProcessId={target_pid}\"; "
+            f"$o=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid; "
+            f"$svc=Get-CimInstance Win32_Service -Filter \"Name='Schedule'\"; "
+            f"$pp=if ($p.ParentProcessId) {{ Get-CimInstance Win32_Process -Filter \"ProcessId=$($p.ParentProcessId)\" }} else {{ $null }}; "
+            f"@{{state=$t.State.ToString(); user_id=[string]$t.Principal.UserId; "
+            f"task_exe=[string]$a.Execute; task_args=[string]$a.Arguments; "
+            f"proc_cmd=[string]$p.CommandLine; owner_sid=[string]$o.Sid; "
+            f"sched_pid=[int]$svc.ProcessId; parent_pid=[int]$p.ParentProcessId; "
+            f"parent_name=if ($pp) {{ [string]$pp.Name }} else {{ '' }}; "
+            f"grandparent_pid=if ($pp) {{ [int]$pp.ParentProcessId }} else {{ 0 }} }} | "
+            f"ConvertTo-Json -Compress"
+        )
+        result = execute(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", task_q],
+                         check=False, timeout=15)
+        if result.returncode:
+            return False, "service_inactive"
+        try:
+            info = json.loads(result.stdout.decode("utf-8", errors="replace").strip() or "{}")
+        except ValueError:
+            return False, "service_inactive"
+        if not isinstance(info, dict) or info.get("state") != "Running":
+            return False, "service_inactive"
+        user_id = str(info.get("user_id") or "").strip()
+        if not user_id or (user_id.upper().startswith("S-1-") and user_id != sid):
+            return False, "service_pid_mismatch"
+        if str(info.get("owner_sid") or "").strip() != sid:
+            return False, "service_pid_mismatch"
+        sched_pid = info.get("sched_pid")
+        parent_pid = info.get("parent_pid")
+        grandparent_pid = info.get("grandparent_pid")
+        parent_name = str(info.get("parent_name") or "").strip().casefold()
+        if any(type(v) is not int for v in (sched_pid, parent_pid, grandparent_pid)) or sched_pid <= 0:
+            return False, "service_pid_mismatch"
+        parent_ok = parent_pid == sched_pid or (
+            grandparent_pid == sched_pid
+            and bool(re.fullmatch(r"(?:py|pyw|python|pythonw)(?:[0-9.]*)(?:\.exe)?", parent_name))
+        )
+        if not parent_ok:
+            return False, "service_pid_mismatch"
+        expected_paths = (_norm_win_path(root), _norm_win_path(settings))
+        expected_script = _norm_win_path(ntpath.join(str(root), "legatus.py"))
+        task_exe = str(info.get("task_exe") or "").strip()
+        task_tokens = _split_windows_cmdline(str(info.get("task_args") or ""))
+        if (not task_exe
+                or "run" not in task_tokens
+                or expected_script not in [_norm_win_path(tok) for tok in task_tokens]
+                or _extract_service_paths(task_tokens) != expected_paths):
+            return False, "service_path_mismatch"
+        proc_tokens = _split_windows_cmdline(str(info.get("proc_cmd") or ""))
+        if (not proc_tokens
+                or "run" not in proc_tokens
+                or expected_script not in [_norm_win_path(tok) for tok in proc_tokens]
+                or _extract_service_paths(proc_tokens) != expected_paths):
+            return False, "service_pid_mismatch"
+        return True, name
+    return False, "unsupported_platform"
+
+
+def restart(*, service_name=None):
+    custom = _valid_service_name(service_name)
+    if sys.platform == "win32":
+        name = custom or windows_name()[0]
         from . import host
         root, _ = paths()
         task = f"Get-ScheduledTask -TaskPath '\\' -TaskName '{name}'"
@@ -122,12 +346,14 @@ def restart():
         execute(shell + [f"$ErrorActionPreference='Stop'; Start-ScheduledTask -TaskPath '\\' -TaskName '{name}'"])
     elif sys.platform == "darwin":
         domain = f"gui/{os.getuid()}"
-        path = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
-        if execute(["launchctl", "print", domain + "/" + LABEL], check=False).returncode == 0:
-            execute(["launchctl", "bootout", domain + "/" + LABEL], timeout=stop_timeout())
+        label = custom or LABEL
+        path = Path.home() / "Library/LaunchAgents" / (label + ".plist")
+        if execute(["launchctl", "print", domain + "/" + label], check=False).returncode == 0:
+            execute(["launchctl", "bootout", domain + "/" + label], timeout=stop_timeout())
         execute(["launchctl", "bootstrap", domain, str(path)])
     elif sys.platform.startswith("linux"):
-        execute(["systemctl", "--user", "restart", UNIT], timeout=stop_timeout())
+        unit = custom or UNIT
+        execute(["systemctl", "--user", "restart", unit], timeout=stop_timeout())
     else:
         raise ValueError("unsupported per-user service platform")
 
@@ -135,18 +361,7 @@ def restart():
 def running(platform, result):
     if result.returncode or platform != "darwin":
         return result.returncode == 0
-    # launchctl print also succeeds for stopped jobs. Inspect the job's own
-    # state, ignoring the states of nested objects such as resource coalitions.
-    depth = 0
-    for line in result.stdout.splitlines():
-        field = line.strip()
-        if depth == 1 and field.startswith(b"state = "):
-            return field == b"state = running"
-        if field.endswith(b" = {"):
-            depth += 1
-        elif field == b"}":
-            depth -= 1
-    return False
+    return _launchctl_fields(result.stdout).get(b"state") == b"running"
 
 
 def manage(action):

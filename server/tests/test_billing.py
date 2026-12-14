@@ -234,14 +234,15 @@ class BillingSchemaTests(unittest.TestCase):
     self.assertRegex(cat['as_of'], r'^\d{4}-\d{2}-\d{2}$')
     self.assertIn('anthropic/claude-opus-5-5', cat['models'])
     m = billing.legatus_manifest()
-    # Task #293 Track A promotes live-20261213-290-2 with a soft usage_ledger recommendation only.
+    # Task #303 Track A promotes live-20261213-301-2 with a soft usage_ledger recommendation only.
     self.assertEqual((m['target_tag'], m['root_tree'], m['legatus_tree']),
-                     ('live-20261213-290-2', '759207a43801cc50d11b4b0a908622d443b2ad74',
-                      '390ec92fb686dd88f57aa43d0703947d27dbb8cb'))
+                     ('live-20261213-301-2', '703eec181bdd85f1b997c9c87d137ab8132b8f77',
+                      '01c373469cb654f1040a2c75a9b41ff9de9647fa'))
     for older in ('eaac023cadcbd1602ada099e48e13f6662509fad', '295d665925d5ca7a3658506a9b71cb483e0f86c1',
-                  '2793b8e704c57555d853ecac75b17a2f2662b070'):
+                  '2793b8e704c57555d853ecac75b17a2f2662b070', '390ec92fb686dd88f57aa43d0703947d27dbb8cb',
+                  'bdad8fe811b28ba0474b55a2e8e5ad5d57394b30'):
       self.assertLess(m['known'][older]['epoch'], m['legatus_epoch'])
-    self.assertEqual(m['known']['aa2639cba0712225b2fb928117d821d6042c339c']['epoch'], m['legatus_epoch'] - 1)
+    self.assertEqual(m['known']['b28e11fff400ad42b72693d4e74af7b7e9359bc6']['epoch'], m['legatus_epoch'] - 1)
     self.assertEqual((m['min_protocol'], m['required_capabilities'], m['recommended_capabilities']), (1, [], ['usage_ledger']))
     self.assertEqual(m['legatus_epoch'], max(i['epoch'] for i in m['known'].values()))
     self.assertEqual(len({i['epoch'] for i in m['known'].values()}), len(m['known']))      # epochs are distinct

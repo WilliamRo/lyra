@@ -281,6 +281,12 @@ class Session:
     _active_turn_token = None
     _local_activity_since = None
     _hook_mid = None
+    _claim_paused = None
+    _on_checkin = None
+    _claim_in_flight = False
+    _attachment_transfer_in_flight = False
+    _memory_sync_in_flight = False
+    _last_checkin_ok_at = None
 
     def _is_host_claude(self):
         return self.cfg.get("kind") == "claude" and self.cfg.get("profile") == "host"
@@ -293,8 +299,16 @@ class Session:
 
     def __init__(self, cfg, stop, *, force_due=lambda at=None: False, quota_cache=None,
                  metrics_cache=None, local_pool_cache=None, watchdog_coordinator=None,
-                 heartbeat_executor=None, connector_release=None):
+                 heartbeat_executor=None, connector_release=None,
+                 claim_paused=None, on_checkin=None):
         self.cfg, self.stop = cfg, stop
+        self._claim_paused = claim_paused
+        self._on_checkin = on_checkin
+        self._claim_in_flight = False
+        self._attachment_transfer_in_flight = False
+        self._memory_sync_in_flight = False
+        self._last_checkin_ok_at = None
+        self._recovered_hooks = []
         self.connector_release = connector_release if isinstance(connector_release, dict) else None
         self.force_due = force_due
         self.metrics_cache = SHARED_CACHE if metrics_cache is None else metrics_cache
@@ -882,30 +896,34 @@ class Session:
         self._memory_pending = None
 
     async def _prepare_memory(self):
-        synced = self._memory_synced_revisions
-        synced_skills = self._memory_synced_skill_revisions
-        skills_on = self._skills_on
-        if not memory_sync.due(
-            synced, self._memory_delta_on, self._server_memory_sync, self._server_org_memory,
-            skills_on=skills_on, synced_skills=synced_skills, skill_sync=self._server_skill_sync,
-        ):
-            return None
+        self._memory_sync_in_flight = True
         try:
-            update = await asyncio.to_thread(
-                memory_sync.fetch, self.client, self._memory_delta_on,
-                self._memory_known if synced else {},
-                skills_on=skills_on,
-                known_skills=self._memory_known_skills if synced_skills else {},
-            )
-        except Exception:
-            logging.getLogger(__name__).warning("Memory fetch failed, retrying on the next delivery")
-            return None
-        # Clearing/compacting/downgrading a session replaces its maps even during a fetch.
-        return update if (
-            synced is self._memory_synced_revisions
-            and synced_skills is self._memory_synced_skill_revisions
-            and skills_on == self._skills_on
-        ) else None
+            synced = self._memory_synced_revisions
+            synced_skills = self._memory_synced_skill_revisions
+            skills_on = self._skills_on
+            if not memory_sync.due(
+                synced, self._memory_delta_on, self._server_memory_sync, self._server_org_memory,
+                skills_on=skills_on, synced_skills=synced_skills, skill_sync=self._server_skill_sync,
+            ):
+                return None
+            try:
+                update = await asyncio.to_thread(
+                    memory_sync.fetch, self.client, self._memory_delta_on,
+                    self._memory_known if synced else {},
+                    skills_on=skills_on,
+                    known_skills=self._memory_known_skills if synced_skills else {},
+                )
+            except Exception:
+                logging.getLogger(__name__).warning("Memory fetch failed, retrying on the next delivery")
+                return None
+            # Clearing/compacting/downgrading a session replaces its maps even during a fetch.
+            return update if (
+                synced is self._memory_synced_revisions
+                and synced_skills is self._memory_synced_skill_revisions
+                and skills_on == self._skills_on
+            ) else None
+        finally:
+            self._memory_sync_in_flight = False
 
     async def _ack_memory(self, pending):
         if self._memory_pending is not pending:
@@ -1833,6 +1851,9 @@ class Session:
         # Task #264: post usage only to a server that takes it; an older server never sees the route.
         self._usage_ledger_on = features.get("usage_ledger") == 1
         self._checkin_seen = True
+        self._last_checkin_ok_at = time.monotonic()
+        if callable(self._on_checkin) and isinstance(answer, dict):
+            self._on_checkin(answer)
         delta_flag = features.get("memory_delta")
         self._memory_delta_on = type(delta_flag) is int and delta_flag == 1
         skills_flag = features.get("skills")
@@ -3278,12 +3299,16 @@ class Session:
 
         async def prompt():
             paths_by_mid = {}
-            for m in turn_msgs:
-                if m.get("attachments") and not cancelled.is_set() and not self.force_due():
-                    paths_by_mid[m["id"]] = await asyncio.to_thread(
-                        attachments.receive, self.client, self.cfg["workspace"], self.handle, m,
-                        cancelled=cancelled, state_dir=self._attachment_state_dir(),
-                    )
+            self._attachment_transfer_in_flight = True
+            try:
+                for m in turn_msgs:
+                    if m.get("attachments") and not cancelled.is_set() and not self.force_due():
+                        paths_by_mid[m["id"]] = await asyncio.to_thread(
+                            attachments.receive, self.client, self.cfg["workspace"], self.handle, m,
+                            cancelled=cancelled, state_dir=self._attachment_state_dir(),
+                        )
+            finally:
+                self._attachment_transfer_in_flight = False
             # Both attachment downloads and memory reads can outlive a child.
             # A replacement may need a full snapshot instead of the old delta.
             pending = None
@@ -3675,15 +3700,84 @@ class Session:
                 if isinstance(exc, Incompatible) or not self.stop.is_set():
                     raise
 
+    def auto_upgrade_idle_blocker(self, *, allow_claim_in_flight=False):
+        """Return None iff this session is completely idle-clean for host-wide auto-upgrade."""
+        h = self.handle
+        if self.stop.is_set():
+            return f"{h}:draining"
+        if self.restart_requested.is_set() or self.pending_restart_token is not None:
+            return f"{h}:restarting"
+        if self.active_mid is not None or self.active_batch_ids or self.turn_active:
+            return f"{h}:active_turn"
+        phase = self.status.get("phase")
+        if phase not in ("idle", "offline", "board unavailable", "incompatible"):
+            return f"{h}:phase_{phase or 'unknown'}"
+        if (
+            self._steer_keep_busy
+            or self._last_steer_handoff is not None
+            or self._pending_steer_req is not None
+            or self._inflight_steer_rid is not None
+            or (self._steer_dispatch_task is not None and not self._steer_dispatch_task.done())
+            or bool(self._steer_ack_tasks)
+            or bool(self._steer_wait_threads)
+            or bool(self._pending_steer_progress)
+        ):
+            return f"{h}:steer_busy"
+        if self._in_prepare_claim:
+            return f"{h}:prepare_claim"
+        if not allow_claim_in_flight and self._claim_in_flight:
+            return f"{h}:claim_in_flight"
+        if (
+            self._after_checkin_in_flight()
+            or self.switch_connection is not None
+            or self.selection_pending
+            or (self.models is not None and self.models.pending is not None)
+        ):
+            return f"{h}:model_switch"
+        if (
+            self.compaction.running
+            or (self.compaction.task is not None and not self.compaction.task.done())
+            or self.compaction.pending_ack is not None
+        ):
+            return f"{h}:compaction_busy"
+        with self.progress_lock:
+            done_pending = any(not ev.is_set() for ev in (self._working_done_events or {}).values())
+            if self.close_after_working or self._closing_progress_mids or done_pending:
+                return f"{h}:progress_in_flight"
+        if self._attachment_transfer_in_flight:
+            return f"{h}:attachment_transfer"
+        if self._memory_sync_in_flight or self._memory_pending is not None:
+            return f"{h}:memory_sync"
+        if getattr(self, "_recovered_hooks", None) or self._has_pending_recovery():
+            return f"{h}:pending_recovery"
+        if (
+            self.usage_outbox.pending_count() > 0
+            or (self._usage_drain_task is not None and not self._usage_drain_task.done())
+        ):
+            return f"{h}:usage_outbox_pending"
+        if self._local_activity_payload() is not None:
+            return f"{h}:local_activity"
+        return None
+
     async def step(self, once):
         if self.restart_requested.is_set() or not await self.ready_for_turn() or self.stop.is_set():
             self._steer_keep_busy = False
             self._last_steer_handoff = None
             return False
+        if self._claim_paused is not None and self._claim_paused.is_set() and not once:
+            self._steer_keep_busy = False
+            self._last_steer_handoff = None
+            try:
+                await asyncio.wait_for(self.stop.wait(), timeout=0.25)
+            except asyncio.TimeoutError:
+                pass
+            return False
         limit = int(self.cfg.get("coalesce_limit", 1) or 1)
         def poll():
             # The executor may have queued this work before stop closed admission.
-            if self.stop.is_set() or self.restart_requested.is_set():
+            if self.stop.is_set() or self.restart_requested.is_set() or (
+                self._claim_paused is not None and self._claim_paused.is_set() and not once
+            ):
                 result = {}
             elif limit > 1 and _accepts_kwarg(self.client.claim, "coalesce_conv"):
                 result = self.client.claim(wait=0 if once else 2, limit=limit, coalesce_conv=True)
@@ -3691,36 +3785,40 @@ class Session:
                 result = self.client.claim(wait=0 if once else 2)
             return result, time.monotonic()
 
-        got, returned_at = await asyncio.to_thread(poll)
-        if not isinstance(got, dict) or self.force_due(returned_at) or self.restart_requested.is_set():
-            await self._flush_steer_idle()
-            return False
-        raw_items = got.get("items")
-        if isinstance(raw_items, list):
-            claimed = [(it["message"], it["lease_id"]) for it in raw_items
-                       if isinstance(it, dict) and it.get("message") and it.get("lease_id")]
-        elif got.get("message") and got.get("lease_id"):
-            claimed = [(got["message"], got["lease_id"])]
-        else:
-            await self._flush_steer_idle()
-            return False
-        if not claimed:
-            await self._flush_steer_idle()
-            return False
-        fresh = []
-        for msg, lease in claimed:
-            prior = store.ledger_get(self.handle, msg["id"])
-            if prior and prior["state"] != "superseded" and not self._is_retryable_unprocessed_close(prior, msg, lease):
-                await asyncio.to_thread(self.client.ack, lease, "delivered")
+        self._claim_in_flight = True
+        try:
+            got, returned_at = await asyncio.to_thread(poll)
+            if not isinstance(got, dict) or self.force_due(returned_at) or self.restart_requested.is_set():
+                await self._flush_steer_idle()
+                return False
+            raw_items = got.get("items")
+            if isinstance(raw_items, list):
+                claimed = [(it["message"], it["lease_id"]) for it in raw_items
+                           if isinstance(it, dict) and it.get("message") and it.get("lease_id")]
+            elif got.get("message") and got.get("lease_id"):
+                claimed = [(got["message"], got["lease_id"])]
             else:
-                fresh.append((msg, lease))
-        if not fresh:
-            await self._flush_steer_idle()
-            return False
-        self._steer_keep_busy = False
-        self.active_mid = fresh[-1][0]["id"]
-        self.active_batch_ids = [m["id"] for m, _ in fresh]
-        self.active_turn_priority = max((self._msg_priority(m) for m, _ in fresh), default=0)
+                await self._flush_steer_idle()
+                return False
+            if not claimed:
+                await self._flush_steer_idle()
+                return False
+            fresh = []
+            for msg, lease in claimed:
+                prior = store.ledger_get(self.handle, msg["id"])
+                if prior and prior["state"] != "superseded" and not self._is_retryable_unprocessed_close(prior, msg, lease):
+                    await asyncio.to_thread(self.client.ack, lease, "delivered")
+                else:
+                    fresh.append((msg, lease))
+            if not fresh:
+                await self._flush_steer_idle()
+                return False
+            self._steer_keep_busy = False
+            self.active_mid = fresh[-1][0]["id"]
+            self.active_batch_ids = [m["id"] for m, _ in fresh]
+            self.active_turn_priority = max((self._msg_priority(m) for m, _ in fresh), default=0)
+        finally:
+            self._claim_in_flight = False
         self._turn_token += 1
         self._active_turn_token = self._turn_token
         self.cancel_reason = None

@@ -23,6 +23,8 @@ def parsers(sub):
         cmd.add_argument("--tree", help="full repository tree ID published by the release gate")
         if name == "upgrade":
             cmd.add_argument("--rollback", action="store_true")
+            cmd.add_argument("--status", action="store_true", help="show auto-upgrade status and circuit breaker state")
+            cmd.add_argument("--clear-blocked", action="store_true", help="clear blocked auto-upgrade targets and unpause")
     add = sub.add_parser("add", help="configure a session and optionally adopt its existing identity")
     add.add_argument("handle")
     add.add_argument("--from", dest="source", help="existing lyra-link identity approved by the host owner")
@@ -214,11 +216,41 @@ def enroll(args, join):
     return 0
 
 
+def _upgrade_status(root):
+    from . import auto_upgrade
+    raw = config.read_host() if config.config_path().exists() else {}
+    cfg = config.auto_upgrade_config(raw)
+    live = None
+    try:
+        live = host.request(root, "auto-upgrade")
+    except (OSError, ValueError):
+        live = None
+    summary = auto_upgrade.status_summary(root, cfg, live=live)
+    print(json.dumps(summary, indent=2, sort_keys=True))
+
+
 def run(args):
     root = config.state_dir()
     if args.command in ("install", "upgrade"):
+        status_flag = getattr(args, "status", False)
+        clear_flag = getattr(args, "clear_blocked", False)
+        if status_flag or clear_flag:
+            if getattr(args, "rollback", False) or any((args.source, args.tag, args.tree)) or (status_flag and clear_flag):
+                raise ValueError("--status and --clear-blocked cannot be combined with each other or upgrade pins")
+            if status_flag:
+                _upgrade_status(root)
+                return 0
+            config.private_directory(root)
+            from . import auto_upgrade
+            with host.exclusive(root / "manage.lock"):
+                cleared = auto_upgrade.clear_blocked(root)
+            print(f"Cleared {cleared} blocked target(s) and unpaused auto-upgrade.")
+            return 0
+        svc_name = None
+        if args.command == "upgrade" and config.config_path().exists():
+            svc_name = config.auto_upgrade_config(config.read_host()).get("service_name")
         pin = release.change(root, upgrade=args.command == "upgrade", rollback=getattr(args, "rollback", False),
-                             source=args.source, tag=args.tag, tree=args.tree)
+                             source=args.source, tag=args.tag, tree=args.tree, service_name=svc_name)
         print(f"Active {pin['tag']} {pin['tree']}\nLauncher: {root / 'legatus.py'}")
     else:
         layout.session_handle(args.handle)

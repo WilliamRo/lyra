@@ -1,8 +1,8 @@
 {
- "target_tag": "live-20261213-290-2",
- "root_tree": "759207a43801cc50d11b4b0a908622d443b2ad74",
- "legatus_tree": "390ec92fb686dd88f57aa43d0703947d27dbb8cb",
- "legatus_epoch": 69,
+ "target_tag": "live-20261213-301-2",
+ "root_tree": "703eec181bdd85f1b997c9c87d137ab8132b8f77",
+ "legatus_tree": "01c373469cb654f1040a2c75a9b41ff9de9647fa",
+ "legatus_epoch": 72,
  "min_protocol": 1,
  "required_capabilities": [],
  "recommended_capabilities": [
@@ -284,6 +284,18 @@
   "390ec92fb686dd88f57aa43d0703947d27dbb8cb": {
    "tag": "live-20261213-290-2",
    "epoch": 69
+  },
+  "bdad8fe811b28ba0474b55a2e8e5ad5d57394b30": {
+   "tag": "live-20261213-219-2",
+   "epoch": 70
+  },
+  "b28e11fff400ad42b72693d4e74af7b7e9359bc6": {
+   "tag": "live-20261213-301-1",
+   "epoch": 71
+  },
+  "01c373469cb654f1040a2c75a9b41ff9de9647fa": {
+   "tag": "live-20261213-301-2",
+   "epoch": 72
   }
  }
 }
