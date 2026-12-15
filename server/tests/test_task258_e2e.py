@@ -351,9 +351,8 @@ class Task258A1E2ETests(unittest.TestCase):
 
   def open_storage(self, chrome):
     chrome.eval("window.confirm = () => true; document.querySelector('[data-tab=\"senate\"]').click(), true")
-    chrome.wait_for("!!document.querySelector('#storage .storage-head') && !!window.LyraSenate && !!document.querySelector('#gov-nav .gov-link[data-section=\"storage-title\"]')", timeout=10)
-    chrome.eval("document.querySelector('#gov-nav .gov-link[data-section=\"storage-title\"]').click(), true")
-    chrome.wait_for("document.querySelector('#storage')?.getClientRects().length > 0", timeout=5)
+    chrome.wait_for("!!document.querySelector('#storage .storage-head') && !!window.LyraSenate", timeout=10)
+    chrome.eval("document.getElementById('storage-title').scrollIntoView({ block: 'start', behavior: 'instant' }), true")
 
   def seed_cleanup(self):
     app = self.board.app

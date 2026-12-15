@@ -337,30 +337,9 @@ def h_guest_reset(ctx):
   return result
 
 
-def _guest_id(raw):
-  if len(raw) > 19 or not 0 < int(raw) < 2**63:
-    raise ApiError(404, 'no_guest', 'unknown guest')
-  return int(raw)
-
-
 @route('GET', r'/api/v1/admin/guests', ADMIN_API)
 def h_guest_list(ctx):
-  q = ctx.query(keep_blank_values=True)
-  if not q.keys() & {'page', 'limit', 'status', 'q'}:
-    return ctx.app.guest_accounts()
-  return ctx.app.guest_account_page(_int(q.get('page', '1')), _int(q.get('limit', '10')),
-                                    q.get('status', 'all'), q.get('q', ''))
-
-
-@route('GET', r'/api/v1/admin/guests/(\d+)', ADMIN_API)
-def h_guest_detail(ctx, guest_id):
-  return ctx.app.guest_account_detail(_guest_id(guest_id))
-
-
-@route('POST', r'/api/v1/admin/guests/(\d+)/shell-sessions/revoke', ADMIN_API)
-def h_guest_revoke_shell(ctx, guest_id):
-  ctx.body()
-  return ctx.app.revoke_guest_shell_sessions(_guest_id(guest_id))
+  return ctx.app.guest_accounts()
 
 
 @route('POST', r'/api/v1/admin/guests/invites', ADMIN_API)
@@ -375,7 +354,7 @@ def h_guest_cancel_invite(ctx, invite_id):
 
 @route('PATCH', r'/api/v1/admin/guests/(\d+)', ADMIN_API)
 def h_guest_assignments(ctx, guest_id):
-  return ctx.app.change_guest_assignments(_guest_id(guest_id), ctx.body())
+  return ctx.app.change_guest_assignments(int(guest_id), ctx.body())
 
 
 @route('POST', r'/api/v1/admin/guests/(\d+)/token/(rotate|revoke)', ADMIN)
@@ -420,9 +399,16 @@ def h_guest_trusted_origins_list(ctx):
 
 
 @route('POST', r'/api/v1/admin/guests/trusted-origins', ADMIN_API)
+def h_guest_trusted_origins_add(ctx):
+  return ctx.app.add_trusted_guest_origin(ctx.body())
+
+
 @route('DELETE', r'/api/v1/admin/guests/trusted-origins', ADMIN_API)
-def h_guest_trusted_origins_retired(ctx):
-  raise ApiError(410, 'use_per_guest_origin', 'set trusted_origin on the individual guest account')
+def h_guest_trusted_origins_del(ctx):
+  data = ctx.body()
+  if not data and 'origin' in ctx.query():
+    data = {'origin': ctx.query()['origin']}
+  return ctx.app.remove_trusted_guest_origin(data)
 
 
 @route('GET', r'/api/v1/federation/saved-orgs', ADMIN)
@@ -2370,7 +2356,9 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(exc.status, exc.body(), extra=extra)
     elif guest_auth:
       ctx.guest_api = True
-      # Ordinary API and MCP credentials never opt into browser federation.
+      approved = ctx.app.is_trusted_guest_origin(raw_origin)
+      if approved and method in cors_methods:
+        self._cors_origin = approved
       allowed = (len(auth_headers) == 1 and
                  ((path == '/mcp' and method == 'POST') or
                   (path == '/api/v1/events' and method == 'GET') or

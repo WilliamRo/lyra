@@ -235,9 +235,10 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     })
     home_guest_pid = h_gsign['user']['principal_id']
 
-    # Seed External server (agent, project + task + PNG attachment, guest_ext + per-guest trusted_origin)
+    # Seed External server (trusted origin = home_url, agent, project + task + PNG attachment, guest_ext)
     e_owner = _HttpsClient(ext['base'], ssl_ctx)
     e_owner.call('POST', '/api/v1/auth/login', {'username': 'owner', 'password': PASSWORD, 'remember': True})
+    e_owner.call('POST', '/api/v1/admin/guests/trusted-origins', {'origin': home['base']})
 
     _, e_inv = e_owner.call('POST', '/api/v1/admin/invites', {'display_name': 'PartnerBot', 'handle': 'partnerbot'})
     e_agent = _HttpsClient(ext['base'], ssl_ctx)
@@ -273,7 +274,6 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
       'code': e_ginv['code'], 'username': 'guest_ext', 'password': PASSWORD,
     })
     ext_guest_pid = e_gsign['user']['principal_id']
-    e_owner.call('PATCH', f'/api/v1/admin/guests/{ext_guest_pid}', {'trusted_origin': home['base']})
 
     e_conv_id = e_proj['conversation_id']
     _, att_up = e_owner.call('POST', '/api/v1/attachments', raw=png_bytes(160, 90),
@@ -305,7 +305,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     self.assertNotIn('Paused or finished work', conv_list_text)
     self.assertNotIn('older chats', conv_list_text)
     self.assertTrue(c.eval("document.querySelector('#ext-orgs-sidebar').hidden"))
-    self.assertIsNone(c.eval("document.querySelector('#projects .proj-seg')"))
+    self.assertTrue(c.eval("document.querySelector('#projects-scope-bar').hidden"))
 
     # 3. Senate redesign: hidden .senate-tabs, unreachable Servers, 4 muted captions & reordered nav.
     self.board_click(c, '[data-tab="senate"]')
@@ -318,32 +318,33 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     }))()""")
     self.assertTrue(senate_info['tabsHidden'], senate_info)
     self.assertTrue(senate_info['serversTabHidden'], senate_info)
-    self.assertEqual(senate_info['captions'], ['Agent', 'Knowledge', 'Infrastructure', 'Rules'])
+    self.assertEqual(senate_info['captions'], ['People', 'Knowledge', 'Infrastructure', 'Rules'])
     self.assertLess(senate_info['links'].index('Agent control'), senate_info['links'].index('SPQR Knowledge'))
     self.assertLess(senate_info['links'].index('Invites and access'), senate_info['links'].index('SPQR Knowledge'))
 
-    # 4. Guests pane redesign + read-only env trusted origins footer + per-guest origin UI + #1624 toast feedback.
+    # 4. Guests pane redesign + Trusted Lyra origins + #1624 toast feedback.
     self.board_click(c, '[data-tab="guests"]')
-    c.wait_for("!!document.querySelector('.guest-env-origins')", timeout=8)
-    self.assertEqual(c.eval("document.querySelectorAll('#guests-nav .gov-link').length"), 2)
-    env_origin_text = c.eval("document.querySelector('.guest-env-origins')?.textContent || ''")
+    c.wait_for("!!document.querySelector('.guest-origins')", timeout=8)
+    self.assertEqual(c.eval("document.querySelectorAll('.guests-nav-tab').length"), 2)
+    env_origin_text = c.eval("document.querySelector('.guest-origins')?.textContent || ''")
     self.assertIn('https://env-trusted.example', env_origin_text)
-    self.assertIsNone(c.eval("document.querySelector('.guest-origin-form')"))
+    self.assertEqual(c.eval("document.querySelector('.guest-origin-row[data-origin=\"https://env-trusted.example\"] .pill')?.textContent"), 'Environment')
+    self.assertIsNone(c.eval("document.querySelector('.guest-origin-row[data-origin=\"https://env-trusted.example\"] button')"))
 
-    # Expand local guest card -> set and clear per-guest trusted origin + save access (#1624 toast + sr-only live region)
+    # Add and remove a DB trusted origin via UI
+    c.eval("""(() => {
+      const inp = document.querySelector('.guest-origin-form input');
+      inp.value = 'https://friend-test.example';
+    })()""")
+    self.board_click(c, '.guest-origin-form button[type="submit"]')
+    c.wait_for("document.querySelector('.guest-origins')?.textContent.includes('https://friend-test.example')", timeout=8)
+    self.board_click(c, '.guest-origins .guest-origin-row[data-origin="https://friend-test.example"] button')
+    c.wait_for("!document.querySelector('.guest-origins')?.textContent.includes('https://friend-test.example')", timeout=8)
+
+    # Save local guest access -> #1624 toast + sr-only live region
     row_sel = f'#guest-admin-content [data-guest-id="{home_guest_pid}"]'
-    c.wait_for(f"!!document.querySelector('{row_sel} .guest-row-toggle')", timeout=8)
-    self.board_click(c, row_sel + ' .guest-row-toggle')
-    c.wait_for(f"!!document.querySelector('{row_sel} .guest-origin-edit')", timeout=8)
-    self.board_click(c, row_sel + ' .guest-origin-edit')
-    c.wait_for(f"!!document.querySelector('{row_sel} .guest-origin-input')", timeout=6)
-    c.eval(f"document.querySelector({json.dumps(row_sel + ' .guest-origin-input')}).value = 'https://friend-test.example'")
-    self.board_click(c, row_sel + ' .guest-origin-save')
-    c.wait_for(f"document.querySelector({json.dumps(row_sel + ' .guest-origin-val')})?.textContent.includes('https://friend-test.example')", timeout=8)
-    self.board_click(c, row_sel + ' .guest-origin-clear')
-    c.wait_for(f"document.querySelector({json.dumps(row_sel + ' .guest-origin-val')})?.textContent.includes('Not set')", timeout=8)
-
-    self.board_click(c, row_sel + ' .guest-edit')
+    c.wait_for(f"!!document.querySelector('{row_sel} .guest-row-actions button')", timeout=8)
+    self.board_click(c, row_sel + ' .guest-row-actions button')
     c.wait_for(f"!!document.querySelector('{row_sel} .guest-access-editor button.primary')", timeout=6)
     self.board_click(c, row_sel + ' .guest-access-editor button.primary')
     c.wait_for("document.querySelector('#toasts .toast')?.textContent.includes('Access saved')", timeout=8)
@@ -355,8 +356,6 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     self._click_and_wait_reload(c, '#guests-tab-orgs')
     c.wait_for("!!document.querySelector('#fed-join-form')", timeout=10)
     self.assertEqual(c.eval("typeof window.LyraFederation"), 'object')
-    join_boxes = c.eval("[...document.querySelectorAll('#fed-join-form input[type=\"checkbox\"]')].map(el => Math.round(el.getBoundingClientRect().width))")
-    self.assertTrue(all(w >= 17 for w in join_boxes), join_boxes)
 
     # Reject http:// URL client-side before any remote request
     c.eval("""(() => {
@@ -382,8 +381,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     }})()""")
     self.board_click(c, '#fed-join-form button[type="submit"]')
     c.wait_for("!!document.querySelector('.fed-org-card')", timeout=12)
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Connected'", timeout=10)
-    self.assertLessEqual(c.eval("document.querySelectorAll('.fed-org-card button.primary').length"), 1)
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Signed in'", timeout=10)
     self.assertEqual(c.eval("document.querySelector('.fed-org-card .fed-monogram')?.textContent"), 'FL')
     self.assertEqual(c.eval("document.querySelector('.fed-org-card .fed-org-memo')?.textContent"), 'Friend Lab')
 
@@ -406,21 +404,22 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     self.assertIn('teal', av_after['avatar'])
     self.board_click(c, '.fed-org-card .fed-change-avatar-btn')
 
-    # 6. Projects unified switcher inside #projects .proj-list + reused detail
+    # 6. Projects #1625 switcher
     self.board_click(c, '[data-tab="projects"]')
-    c.wait_for("!!document.querySelector('#projects .proj-seg [data-projects-scope=\"joined\"]')", timeout=8)
-    self.board_click(c, '#projects .proj-seg [data-projects-scope="joined"]')
-    c.wait_for("(document.querySelector('#projects .proj-list')?.textContent || '').includes('Partner Alpha') && (document.querySelector('#projects .proj-detail')?.textContent || '').includes('Cross-Org Deliverable')", timeout=8)
-    self.board_click(c, '#projects .proj-detail .proj-head button.chat-btn')
+    c.wait_for("!document.querySelector('#projects-scope-bar').hidden", timeout=8)
+    self.board_click(c, '[data-projects-scope="joined"]')
+    c.wait_for("!document.querySelector('#ext-projects').hidden && document.querySelector('#ext-projects').textContent.includes('Partner Alpha')", timeout=8)
+    self.assertIn('Cross-Org Deliverable', c.eval("document.querySelector('#ext-projects').textContent"))
+    self.board_click(c, '#ext-projects .ext-proj-card-head button.primary')
 
     # 7. Remote thread view: header, placeholder, blob: attachment, reply_to
     c.wait_for("document.querySelector('.conv-view').classList.contains('is-ext-thread') && document.querySelector('#ext-thread-view').textContent.includes('Initial remote brief from External partner')", timeout=10)
     self.assertEqual(c.eval("document.querySelector('.ext-thread-context').textContent"), 'Partner Studio · as guest_ext')
     self.assertEqual(c.eval("document.querySelector('.ext-composer textarea').placeholder"), 'Message Partner Studio as guest_ext...')
-    c.wait_for("document.querySelector('#ext-thread-view .image-strip img')?.src.startsWith('blob:') && document.querySelector('#ext-thread-view .image-strip img').naturalWidth > 0", timeout=10)
+    c.wait_for("document.querySelector('#ext-thread-view .ext-att-thumb img')?.src.startsWith('blob:') && document.querySelector('#ext-thread-view .ext-att-thumb img').naturalWidth > 0", timeout=10)
 
     # Reply within remote chat
-    self.board_click(c, f'#ext-thread-view [data-ext-msg-id="{first_ext_mid}"] .msg-foot button')
+    self.board_click(c, f'#ext-thread-view [data-ext-msg-id="{first_ext_mid}"] .ext-msg-foot button')
     c.wait_for("document.querySelector('#ext-thread-view .ext-reply-bar')?.textContent.includes('Replying to')", timeout=5)
     c.eval("""(() => {
       const ta = document.querySelector('#ext-thread-view .ext-composer textarea');
@@ -438,7 +437,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     home_badge_before = c.eval("document.querySelector('#tab-unread').textContent")
     c.eval(f"openConv({h_proj['conversation_id']}, {{ user: true }})")
     c.wait_for("!document.querySelector('.conv-view').classList.contains('is-ext-thread')", timeout=6)
-    e_owner.call('POST', f'/api/v1/conversations/{e_conv_id}/messages', {'body': '@guest_ext Fresh unread ping from Partner'})
+    e_owner.call('POST', f'/api/v1/conversations/{e_conv_id}/messages', {'body': 'Fresh unread ping from Partner'})
     c.wait_for("!document.querySelector('#tab-ext-unread').hidden", timeout=10)
     home_badge_after = c.eval("document.querySelector('#tab-unread').textContent")
     self.assertEqual(home_badge_before, home_badge_after)
@@ -447,18 +446,18 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     self.board_click(c, '[data-tab="guests"]')
     c.wait_for("!!document.querySelector('.fed-org-card .fed-signout-org-btn')", timeout=6)
     self.board_click(c, '.fed-org-card .fed-signout-org-btn')
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Signed out'", timeout=8)
-    self.assertIsNone(c.eval("document.querySelector('#projects .proj-seg')"))
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Signed out'", timeout=8)
+    self.assertTrue(c.eval("document.querySelector('#projects-scope-bar').hidden"))
 
     # Re-sign in and then disable remote guest -> SSE signed-out revokes cleanly
     self.board_click(c, '.fed-org-card .fed-signin-org-btn')
     c.wait_for("!!document.querySelector('.fed-org-card .fed-org-inline-form input[type=\"password\"]')", timeout=5)
     c.eval("document.querySelector('.fed-org-card .fed-org-inline-form input[type=\"password\"]').value = " + json.dumps(PASSWORD))
     self.board_click(c, '.fed-org-card .fed-org-inline-form button[type="submit"]')
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Connected'", timeout=10)
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Signed in'", timeout=10)
 
     e_owner.call('DELETE', f'/api/v1/admin/guests/{ext_guest_pid}')
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Access revoked'", timeout=10)
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Access revoked'", timeout=10)
 
     # 9. Zero-proxy guarantee: Home never received External conversation/project/message/attachment traffic
     with home['rec_lock']:
@@ -511,6 +510,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
 
     e_owner = _HttpsClient(ext['base'], ssl_ctx)
     e_owner.call('POST', '/api/v1/auth/login', {'username': 'owner', 'password': PASSWORD, 'remember': True})
+    e_owner.call('POST', '/api/v1/admin/guests/trusted-origins', {'origin': home['base']})
     _, e_inv = e_owner.call('POST', '/api/v1/admin/invites', {'display_name': 'ExtBot', 'handle': 'extbot'})
     e_agent = _HttpsClient(ext['base'], ssl_ctx)
     _, e_j = e_agent.call('POST', '/api/v1/join', {
@@ -525,10 +525,9 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
       'label': 'Recovery Guest', 'project_ids': [e_proj['project']['id']],
     })
     e_guest = _HttpsClient(ext['base'], ssl_ctx)
-    _, e_gsign = e_guest.call('POST', '/api/v1/auth/guest/signup', {
+    e_guest.call('POST', '/api/v1/auth/guest/signup', {
       'code': e_ginv['code'], 'username': 'guest_rec', 'password': PASSWORD,
     })
-    e_owner.call('PATCH', f"/api/v1/admin/guests/{e_gsign['user']['principal_id']}", {'trusted_origin': home['base']})
 
     c = Chrome(ignore_cert_errors=True).open_page(1440, 900, mobile=False)
     self.addCleanup(c.close)
@@ -553,7 +552,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
       chks[1].checked = true;
     }})()""")
     self.board_click(c, '#fed-join-form button[type="submit"]')
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Connected'", timeout=10)
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Signed in'", timeout=10)
     row_before = home_box[0]['app'].db.one('SELECT cred_kind, cred_box FROM saved_guest_orgs')
     self.assertEqual(row_before['cred_kind'], 'shell_token')
     self.assertIsNotNone(row_before['cred_box'])
@@ -571,10 +570,12 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
       self.board_click(c, '[data-tab="guests"]')
       c.wait_for("!!document.querySelector('#guests-tab-orgs')", timeout=6)
       self.board_click(c, '#guests-tab-orgs')
-      c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Sign in again' && !!document.querySelector('.fed-org-card .fed-org-inline-form input[type=\"password\"]')", timeout=10)
+      c.wait_for("document.querySelector('.fed-org-card .error')?.textContent.includes('key mismatch')", timeout=10)
 
-    # Case A: remember=true, saveServer=false after missing-key restore (inline form already open on locked card)
+    # Case A: remember=true, saveServer=false after missing-key restore
     rotate_key_and_clear_idb()
+    self.board_click(c, '.fed-org-card .fed-signin-org-btn')
+    c.wait_for("!!document.querySelector('.fed-org-card .fed-org-inline-form input[type=\"password\"]')", timeout=6)
     c.eval(f"""(() => {{
       const f = document.querySelector('.fed-org-card .fed-org-inline-form');
       f.querySelector('input[type="password"]').value = {json.dumps(PASSWORD)};
@@ -583,7 +584,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
       chks[1].checked = false;
     }})()""")
     self.board_click(c, '.fed-org-card .fed-org-inline-form button[type="submit"]')
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Connected'", timeout=10)
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Signed in'", timeout=10)
     self.assertIsNone(c.eval("document.querySelector('.fed-org-card .error')"))
     row_a = home_box[0]['app'].db.one('SELECT cred_kind, cred_box FROM saved_guest_orgs')
     self.assertEqual(row_a['cred_kind'], 'none')
@@ -594,12 +595,12 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     c.wait_for("document.body?.dataset?.role === 'owner' && !document.querySelector('#main')?.hidden", timeout=12)
     self.board_click(c, '[data-tab="guests"]')
     self.board_click(c, '#guests-tab-orgs')
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Connected'", timeout=10)
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Signed in'", timeout=10)
     self.assertIsNone(c.eval("document.querySelector('.fed-org-card .error')"))
 
     # Case B: remember=false, saveServer=false after another missing-key restore
     self.board_click(c, '.fed-org-card .fed-signout-org-btn')
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Signed out'", timeout=8)
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Signed out'", timeout=8)
     self.board_click(c, '.fed-org-card .fed-signin-org-btn')
     c.wait_for("!!document.querySelector('.fed-org-card .fed-org-inline-form input[type=\"password\"]')", timeout=6)
     c.eval(f"""(() => {{
@@ -610,9 +611,11 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
       chks[1].checked = true;
     }})()""")
     self.board_click(c, '.fed-org-card .fed-org-inline-form button[type="submit"]')
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Connected'", timeout=10)
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Signed in'", timeout=10)
 
     rotate_key_and_clear_idb()
+    self.board_click(c, '.fed-org-card .fed-signin-org-btn')
+    c.wait_for("!!document.querySelector('.fed-org-card .fed-org-inline-form input[type=\"password\"]')", timeout=6)
     c.eval(f"""(() => {{
       const f = document.querySelector('.fed-org-card .fed-org-inline-form');
       f.querySelector('input[type="password"]').value = {json.dumps(PASSWORD)};
@@ -621,7 +624,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
       chks[1].checked = false;
     }})()""")
     self.board_click(c, '.fed-org-card .fed-org-inline-form button[type="submit"]')
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Connected'", timeout=10)
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Signed in'", timeout=10)
     row_b = home_box[0]['app'].db.one('SELECT cred_kind, cred_box FROM saved_guest_orgs')
     self.assertEqual(row_b['cred_kind'], 'none')
     self.assertIsNone(row_b['cred_box'])
@@ -630,7 +633,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     c.wait_for("document.body?.dataset?.role === 'owner' && !document.querySelector('#main')?.hidden", timeout=12)
     self.board_click(c, '[data-tab="guests"]')
     self.board_click(c, '#guests-tab-orgs')
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Signed out'", timeout=10)
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Signed out'", timeout=10)
     self.assertIsNone(c.eval("document.querySelector('.fed-org-card .error')"))
 
     # Case C: PATCH failure on Home surfaces cleanly inside inline form error and does not sign in.
@@ -652,9 +655,9 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
       chks[1].checked = false;
     }})()""")
     self.board_click(c, '.fed-org-card .fed-org-inline-form button[type="submit"]')
-    c.wait_for("(() => { const el = document.querySelector('.fed-org-card .fed-org-inline-form .error'); return !!el && !el.hidden; })()", timeout=8)
+    c.wait_for("!document.querySelector('.fed-org-card .fed-org-inline-form .error')?.hidden", timeout=8)
     self.assertIn('Home PATCH rejected test', c.eval("document.querySelector('.fed-org-card .fed-org-inline-form .error').textContent"))
-    self.assertNotEqual(c.eval("document.querySelector('.fed-org-card .fed-org-status')?.textContent"), 'Connected')
+    self.assertNotEqual(c.eval("document.querySelector('.fed-org-card .fed-status-chip')?.textContent"), 'Signed in')
     c.eval("if (window.__origFetchFed) window.fetch = window.__origFetchFed; true")
 
     # Case D (Sama #2292): Sign in with saveServer=true, then fail Home PATCH on Sign out ->
@@ -667,7 +670,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
       chks[1].checked = true;
     }})()""")
     self.board_click(c, '.fed-org-card .fed-org-inline-form button[type="submit"]')
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Connected'", timeout=10)
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Signed in'", timeout=10)
     row_d1 = home_box[0]['app'].db.one('SELECT cred_kind, cred_box FROM saved_guest_orgs')
     self.assertEqual(row_d1['cred_kind'], 'shell_token')
     self.assertIsNotNone(row_d1['cred_box'])
@@ -683,7 +686,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
       };
     })()""")
     self.board_click(c, '.fed-org-card .fed-signout-org-btn')
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Cleanup failed'", timeout=8)
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Cleanup failed'", timeout=8)
     self.assertIn('Home cleanup rejected', c.eval("document.querySelector('.fed-org-card .error')?.textContent || ''"))
     self.assertIn('failed to clear saved quick sign-in', c.eval("document.querySelector('#toasts')?.textContent || ''"))
     self.assertTrue(c.eval("!!document.querySelector('.fed-org-card .fed-retry-cleanup-btn')"))
@@ -692,7 +695,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
 
     c.eval("if (window.__origFetchFed2) window.fetch = window.__origFetchFed2; true")
     self.board_click(c, '.fed-org-card .fed-retry-cleanup-btn')
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Signed out' && !document.querySelector('.fed-org-card .fed-retry-cleanup-btn')", timeout=8)
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Signed out' && !document.querySelector('.fed-org-card .fed-retry-cleanup-btn')", timeout=8)
     self.assertIsNone(c.eval("document.querySelector('.fed-org-card .error')"))
     row_d3 = home_box[0]['app'].db.one('SELECT cred_kind, cred_box FROM saved_guest_orgs')
     self.assertEqual(row_d3['cred_kind'], 'none')
@@ -702,7 +705,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     c.wait_for("document.body?.dataset?.role === 'owner' && !document.querySelector('#main')?.hidden", timeout=12)
     self.board_click(c, '[data-tab="guests"]')
     self.board_click(c, '#guests-tab-orgs')
-    c.wait_for("document.querySelector('.fed-org-card .fed-org-status')?.textContent === 'Signed out'", timeout=10)
+    c.wait_for("document.querySelector('.fed-org-card .fed-status-chip')?.textContent === 'Signed out'", timeout=10)
     self.assertIsNone(c.eval("document.querySelector('.fed-org-card .error')"))
 
   def test_rework_mobile_autoread_drafts_memo_pins_pagination_perms_refs(self):
@@ -733,6 +736,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     # Seed External partner server with 53-message task conv, pin, timeline milestone, multi-ref, and question card
     e_owner = _HttpsClient(ext['base'], ssl_ctx)
     e_owner.call('POST', '/api/v1/auth/login', {'username': 'owner', 'password': PASSWORD, 'remember': True})
+    e_owner.call('POST', '/api/v1/admin/guests/trusted-origins', {'origin': home['base']})
     _, e_inv = e_owner.call('POST', '/api/v1/admin/invites', {'display_name': 'PartnerBot', 'handle': 'partnerbot'})
     e_agent = _HttpsClient(ext['base'], ssl_ctx)
     _, e_j = e_agent.call('POST', '/api/v1/join', {
@@ -758,7 +762,6 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
       'code': e_ginv['code'], 'username': 'guest_ux', 'password': PASSWORD,
     })
     ext_guest_pid = e_gsign['user']['principal_id']
-    e_owner.call('PATCH', f'/api/v1/admin/guests/{ext_guest_pid}', {'trusted_origin': home['base']})
     _, e_shell = e_guest.call('POST', '/api/v1/auth/guest/shell-login', {
       'username': 'guest_ux', 'password': PASSWORD, 'remember': True,
     }, headers={'Origin': home['base']})
@@ -809,19 +812,15 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     c.wait_for("!document.querySelector('#login').hidden && document.activeElement.matches('#login-form input')", timeout=10)
     c.eval("window.__reloadProbe = 'before'; document.querySelector('#login-user').value='owner';document.querySelector('#login-pass').value=" + json.dumps(PASSWORD))
     self._click_and_wait_reload(c, '#login-submit')
-    c.wait_for("!!document.querySelector('#ext-orgs-sidebar .ext-org-group') && !!document.querySelector('.conv-seg [data-conv-tab=\"group\"]')", timeout=15)
-    self.board_click(c, '.conv-seg [data-conv-tab="group"]')
-    c.wait_for(f"!!document.querySelector('#ext-orgs-sidebar .conv-row[data-ext-conv=\"{e_proj['conversation_id']}\"] .conv-expand')", timeout=10)
-    self.board_click(c, f'#ext-orgs-sidebar .conv-row[data-ext-conv="{e_proj["conversation_id"]}"] .conv-expand')
-    c.wait_for(f"!!document.querySelector('#ext-orgs-sidebar .conv-row[data-ext-conv=\"{e_conv_id}\"] .conv-main')", timeout=8)
+    c.wait_for(f"!!document.querySelector('.ext-conv-row[data-ext-conv=\"{e_conv_id}\"]')", timeout=15)
     self.assertIsNone(c.eval("window.__reloadProbe ?? null"))
 
     # (a) & (c) First-open on mobile 390x844: single tap opens visible thread immediately;
     # Pins & Timeline work on first open; pagination loads all 53 messages.
     c.send('Emulation.setDeviceMetricsOverride', {'width': 390, 'height': 844, 'deviceScaleFactor': 2, 'mobile': True})
-    c.wait_for(f"document.querySelector('.chats')?.dataset.view === 'list' && !!document.querySelector('#ext-orgs-sidebar .conv-row[data-ext-conv=\"{e_conv_id}\"] .conv-main')", timeout=8)
-    self.board_click(c, f'#ext-orgs-sidebar .conv-row[data-ext-conv="{e_conv_id}"] .conv-main')
-    c.wait_for(f"document.querySelector('.chats')?.dataset.view === 'thread' && !document.querySelector('#ext-thread-view').hidden && document.querySelectorAll('#ext-thread-view .msg').length === 50", timeout=10)
+    c.wait_for(f"document.querySelector('.chats')?.dataset.view === 'list' && !!document.querySelector('.ext-conv-row[data-ext-conv=\"{e_conv_id}\"]')", timeout=8)
+    self.board_click(c, f'.ext-conv-row[data-ext-conv="{e_conv_id}"]')
+    c.wait_for(f"document.querySelector('.chats')?.dataset.view === 'thread' && !document.querySelector('#ext-thread-view').hidden && document.querySelectorAll('#ext-thread-view .ext-msg').length === 50", timeout=10)
     t_wait = time.time() + 8
     while ext_read_cursor() < m_rich and time.time() < t_wait:
       time.sleep(0.05)
@@ -838,31 +837,31 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     # Pagination 50 -> 53 (has_more_before) and preserve history across later message #54
     self.assertFalse(c.eval("document.querySelector('#ext-thread-view .ext-older-bar').hidden"))
     self.board_click(c, '#ext-thread-view .ext-older-bar button')
-    c.wait_for("document.querySelectorAll('#ext-thread-view .msg').length === 53 && document.querySelector('#ext-thread-view .ext-older-bar').hidden", timeout=10)
+    c.wait_for("document.querySelectorAll('#ext-thread-view .ext-msg').length === 53 && document.querySelector('#ext-thread-view .ext-older-bar').hidden", timeout=10)
 
     # Multiple #id refs in same paragraph + question label rendering (e)
-    qcard_text = c.eval("document.querySelector('#ext-thread-view .md-q.is-readonly')?.textContent || ''")
+    qcard_text = c.eval("document.querySelector('#ext-thread-view .ext-qcard')?.textContent || ''")
     self.assertIn('Deploy Gate', qcard_text)
-    self.assertIn('Ship tonight?', qcard_text)
-    self.assertIn('Yes', qcard_text)
+    self.assertIn('1. Ship tonight?', qcard_text)
+    self.assertIn('Options: Yes', qcard_text)
     self.board_click(c, f'#ext-thread-view [data-ext-msg-id="{m_rich}"] .md-msg-ref:nth-of-type(1)')
-    c.wait_for(f"document.querySelector('#ext-thread-view [data-ext-msg-id=\"{m_ref1}\"]')?.classList.contains('is-jump-target')", timeout=6)
-    self.assertFalse(c.eval(f"!!document.querySelector('#ext-thread-view [data-ext-msg-id=\"{m_ref2}\"]')?.classList.contains('is-jump-target')"))
+    c.wait_for(f"document.querySelector('#ext-thread-view [data-ext-msg-id=\"{m_ref1}\"]')?.classList.contains('is-jump')", timeout=6)
+    self.assertFalse(c.eval(f"!!document.querySelector('#ext-thread-view [data-ext-msg-id=\"{m_ref2}\"]')?.classList.contains('is-jump')"))
     self.board_click(c, f'#ext-thread-view [data-ext-msg-id="{m_rich}"] .md-msg-ref:nth-of-type(2)')
-    c.wait_for(f"document.querySelector('#ext-thread-view [data-ext-msg-id=\"{m_ref2}\"]')?.classList.contains('is-jump-target')", timeout=6)
+    c.wait_for(f"document.querySelector('#ext-thread-view [data-ext-msg-id=\"{m_ref2}\"]')?.classList.contains('is-jump')", timeout=6)
 
     # Mobile Back closes remote thread; SSE message while on list does NOT call /read
     self.board_click(c, '#ext-thread-view .ext-back-btn')
     c.wait_for("document.querySelector('.chats')?.dataset.view === 'list' && !window.LyraFederation.hasActiveThread()", timeout=6)
-    m_54 = e_owner.call('POST', f'/api/v1/conversations/{e_conv_id}/messages', {'body': '@guest_ux Unread on mobile list'})[1]['message']['id']
-    c.wait_for(f"!!document.querySelector('#ext-orgs-sidebar .conv-row[data-ext-conv=\"{e_conv_id}\"] .count-badge')", timeout=10)
+    m_54 = e_owner.call('POST', f'/api/v1/conversations/{e_conv_id}/messages', {'body': 'Unread on mobile list'})[1]['message']['id']
+    c.wait_for(f"!!document.querySelector('.ext-conv-row[data-ext-conv=\"{e_conv_id}\"] .count-badge')", timeout=10)
     self.assertEqual(ext_read_cursor(), m_rich)
 
     # Desktop: open thread -> switch to Projects -> SSE m_55 must NOT mark read until returning to Chats!
     c.send('Emulation.clearDeviceMetricsOverride')
     c.send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
-    self.board_click(c, f'#ext-orgs-sidebar .conv-row[data-ext-conv="{e_conv_id}"] .conv-main')
-    c.wait_for("document.querySelectorAll('#ext-thread-view .msg').length === 54 && document.querySelector('#ext-thread-view .ext-older-bar').hidden", timeout=10)
+    self.board_click(c, f'.ext-conv-row[data-ext-conv="{e_conv_id}"]')
+    c.wait_for("document.querySelectorAll('#ext-thread-view .ext-msg').length === 54 && document.querySelector('#ext-thread-view .ext-older-bar').hidden", timeout=10)
     t_wait = time.time() + 8
     while ext_read_cursor() < m_54 and time.time() < t_wait:
       time.sleep(0.05)
@@ -870,12 +869,12 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
 
     self.board_click(c, '[data-tab="projects"]')
     c.wait_for("document.querySelector('#pane-projects').classList.contains('active')", timeout=6)
-    m_55 = e_owner.call('POST', f'/api/v1/conversations/{e_conv_id}/messages', {'body': '@guest_ux Hidden behind Projects'})[1]['message']['id']
+    m_55 = e_owner.call('POST', f'/api/v1/conversations/{e_conv_id}/messages', {'body': 'Hidden behind Projects'})[1]['message']['id']
     c.wait_for("!document.querySelector('#tab-ext-unread').hidden", timeout=10)
     self.assertEqual(ext_read_cursor(), m_54)
 
     self.board_click(c, '[data-tab="chats"]')
-    c.wait_for("document.querySelector('#pane-chats').classList.contains('active') && document.querySelectorAll('#ext-thread-view .msg').length === 55", timeout=10)
+    c.wait_for("document.querySelector('#pane-chats').classList.contains('active') && document.querySelectorAll('#ext-thread-view .ext-msg').length === 55", timeout=10)
     t_wait = time.time() + 8
     while ext_read_cursor() < m_55 and time.time() < t_wait:
       time.sleep(0.05)
@@ -898,7 +897,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     self.assertEqual(dup_cnt, 1)
 
     # (b2) Send A -> switch Home -> return before ack keeps Send disabled, then ack clears empty composer + reply bar
-    self.board_click(c, f'#ext-thread-view [data-ext-msg-id="{m_ref1}"] .msg-foot button')
+    self.board_click(c, f'#ext-thread-view [data-ext-msg-id="{m_ref1}"] .ext-msg-foot button')
     c.wait_for(f"document.querySelector('#ext-thread-view .ext-reply-bar')?.textContent.includes('#{m_ref1}')", timeout=5)
     c.eval("""(() => {
       const ta = document.querySelector('#ext-thread-view .ext-composer textarea');
@@ -908,7 +907,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     self.board_click(c, '#ext-thread-view .ext-composer button[type="submit"]')
     c.eval(f"openConv({h_proj['conversation_id']}, {{ user: true }})")
     c.wait_for("!document.querySelector('.conv-view').classList.contains('is-ext-thread')", timeout=6)
-    self.board_click(c, f'#ext-orgs-sidebar .conv-row[data-ext-conv="{e_conv_id}"] .conv-main')
+    self.board_click(c, f'.ext-conv-row[data-ext-conv="{e_conv_id}"]')
     c.wait_for("document.querySelector('.conv-view').classList.contains('is-ext-thread')", timeout=6)
     self.assertTrue(c.eval("document.querySelector('#ext-thread-view .ext-composer button[type=\"submit\"]').disabled"))
     c.eval("document.querySelector('#ext-thread-view .ext-composer textarea').focus()")
@@ -921,7 +920,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
 
     # (b3) Slow send A preserves newer draft B, reply_to, focus, and cursor;
     # (d) restored draft warnings & live permission hint update & Home project link resets scope
-    self.board_click(c, f'#ext-thread-view [data-ext-msg-id="{m_ref1}"] .msg-foot button')
+    self.board_click(c, f'#ext-thread-view [data-ext-msg-id="{m_ref1}"] .ext-msg-foot button')
     c.wait_for(f"document.querySelector('#ext-thread-view .ext-reply-bar')?.textContent.includes('#{m_ref1}')", timeout=5)
     c.eval("""(() => {
       const ta = document.querySelector('#ext-thread-view .ext-composer textarea');
@@ -929,7 +928,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
       ta.dispatchEvent(new Event('input', { bubbles: true }));
     })()""")
     self.board_click(c, '#ext-thread-view .ext-composer button[type="submit"]')
-    self.board_click(c, f'#ext-thread-view [data-ext-msg-id="{m_ref2}"] .msg-foot button')
+    self.board_click(c, f'#ext-thread-view [data-ext-msg-id="{m_ref2}"] .ext-msg-foot button')
     c.eval("""(() => {
       const ta = document.querySelector('#ext-thread-view .ext-composer textarea');
       ta.focus();
@@ -961,7 +960,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     c.wait_for("!document.querySelector('#ext-thread-view .ext-warn-banner').hidden", timeout=5)
     c.eval(f"openConv({h_proj['conversation_id']}, {{ user: true }})")
     c.wait_for("!document.querySelector('.conv-view').classList.contains('is-ext-thread')", timeout=6)
-    self.board_click(c, f'#ext-orgs-sidebar .conv-row[data-ext-conv="{e_conv_id}"] .conv-main')
+    self.board_click(c, f'.ext-conv-row[data-ext-conv="{e_conv_id}"]')
     c.wait_for("document.querySelector('.conv-view').classList.contains('is-ext-thread')", timeout=6)
     self.assertFalse(c.eval("document.querySelector('#ext-thread-view .ext-warn-banner').hidden"))
     self.assertIn('localscout', c.eval("document.querySelector('#ext-thread-view .ext-warn-banner').textContent"))
@@ -990,7 +989,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
       inp.dispatchEvent(new Event('input', { bubbles: true }));
       inp.setSelectionRange(6, 6);
     })()""")
-    e_owner.call('POST', f'/api/v1/conversations/{e_conv_id}/messages', {'body': '@guest_ux SSE while editing memo'})
+    e_owner.call('POST', f'/api/v1/conversations/{e_conv_id}/messages', {'body': 'SSE while editing memo'})
     c.wait_for("!document.querySelector('#tab-ext-unread').hidden", timeout=10)
     memo_state = c.eval("""(() => {
       const card1 = document.querySelector('.fed-org-card:nth-of-type(1)');
@@ -1015,11 +1014,12 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
 
     # Home project link (openProjectTab) switches Projects back from Joined orgs to My org
     self.board_click(c, '[data-tab="projects"]')
-    c.wait_for("!!document.querySelector('#projects .proj-seg [data-projects-scope=\"joined\"]')", timeout=8)
-    self.board_click(c, '#projects .proj-seg [data-projects-scope="joined"]')
-    c.wait_for("!!document.querySelector('#projects .fed-proj-org')", timeout=8)
+    c.wait_for("!document.querySelector('#projects-scope-bar').hidden", timeout=8)
+    self.board_click(c, '[data-projects-scope="joined"]')
+    c.wait_for("!document.querySelector('#ext-projects').hidden", timeout=8)
     c.eval(f"openProjectTab(projectById({h_proj['id']})); true")
-    c.wait_for("!document.querySelector('#projects .fed-proj-org') && document.querySelector('#projects .proj-seg [data-projects-scope=\"mine\"]')?.getAttribute('aria-checked') === 'true'", timeout=8)
+    c.wait_for("!document.querySelector('#projects').hidden && document.querySelector('#ext-projects').hidden", timeout=8)
+    self.assertEqual(c.eval("document.querySelector('[data-projects-scope=\"mine\"]')?.getAttribute('aria-selected')"), 'true')
 
     probs = [e for e in c.console_problems()
              if '401' not in e and '404' not in e and 'Unauthorized' not in e]

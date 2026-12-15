@@ -1849,43 +1849,6 @@ class AttachmentTests(ServerCase):
     st, res = send([mine])
     self.assertEqual((st, res['error']), (409, 'attachment_in_use'))
 
-  def test_draft_retention_default_and_override(self):
-    self.assertEqual(config.load(env={}).orphan_attachment_ttl_sec, 86400)
-    self.assertEqual(config.load(env={'LYRA_ORPHAN_ATTACHMENT_TTL_SEC': '7200'}).orphan_attachment_ttl_sec, 7200)
-    o = self.owner(remember=True)
-    for ttl in (86400, 7200):
-      with self.subTest(ttl=ttl):
-        url = self.upload(o)['url'] + '?metadata=1'
-        self.settings.orphan_attachment_ttl_sec = ttl
-        with self.app.db.tx() as db:
-          for age in (3601, ttl):
-            self.app.sweep_orphan_attachments(db, self.clock() + age)
-        self.assertEqual(o.call('GET', url), (200, {'available': True}))
-        with self.app.db.tx() as db:
-          self.app.sweep_orphan_attachments(db, self.clock() + ttl + 1)
-        status, error = o.call('GET', url)
-        self.assertEqual((status, error['error']), (404, 'no_attachment'))
-
-  def test_draft_metadata_and_missing_file_send_are_private_and_atomic(self):
-    o = self.owner()
-    a = self.agent(o, 'draftcheck')
-    keep, lost = self.upload(o), self.upload(o)
-    url = lost['url'] + '?metadata=1'
-    with mock.patch.object(Path, 'read_bytes', side_effect=AssertionError('metadata must not read content')):
-      self.assertEqual(o.call('GET', url), (200, {'available': True}))
-    path = self.app.db.one('SELECT storage_relpath FROM attachments WHERE id=?', (lost['id'],))[0]
-    (self.settings.attachments_path / path).unlink()
-    self.assertEqual(a.call('GET', url)[0], 403)
-    status, error = o.call('GET', url)
-    self.assertEqual((status, error['error']), (410, 'attachment_gone'))
-    self.assertEqual(o.call('GET', keep['url'] + '?metadata=1'), (200, {'available': True}))
-    payload = {'to': a.pid, 'body': 'draft', 'attachment_ids': [keep['id'], lost['id']], 'client_msg_id': 'draft1'}
-    status, error = o.call('POST', '/api/v1/messages', payload)
-    self.assertEqual((status, error['error']), (410, 'attachment_gone'))
-    self.assertIsNone(self.app.db.one("SELECT id FROM messages WHERE client_msg_id='draft1'"))
-    payload['attachment_ids'] = [keep['id']]
-    self.assertEqual(o.call('POST', '/api/v1/messages', payload)[0], 200)
-
   def test_orphan_sweep_and_backup_restore(self):
     o = self.owner()
     a = self.agent(o, 'imgbackup')
@@ -3331,7 +3294,7 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 45)
+      self.assertEqual(SCHEMA_VERSION, 44)
       self.assertIn('name', [r['name'] for r in db.all('PRAGMA table_info(pools)')])
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_memory_revisions'"))
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_diary'"))
@@ -6620,7 +6583,7 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 45)
+        self.assertEqual(SCHEMA_VERSION, 44)
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_mentions'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_message_mentions_principal'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_guest_projects_project'"))
@@ -9344,7 +9307,7 @@ class AccountPoolRenameTests(ServerCase):
       self.assertEqual(pre['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 45)
+        self.assertEqual(SCHEMA_VERSION, 44)
         self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
         cols = [r['name'] for r in db.all('PRAGMA table_info(pools)')]
         self.assertIn('name', cols)
@@ -9517,7 +9480,7 @@ class RosterOrderTests(ServerCase):
   def test_v30_to_v31_migration_owner_prefs_and_backup(self):
     from lyra_server.db import Database
 
-    self.assertEqual(SCHEMA_VERSION, 45)
+    self.assertEqual(SCHEMA_VERSION, 44)
     self.assertIn('owner_prefs', backup.TABLES)
 
     data_dir = Path(tmpdir())

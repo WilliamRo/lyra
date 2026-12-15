@@ -74,9 +74,7 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
         c = self._browser(width, height, theme, '/', dpr=2 if SHOTS_DIR else 1)
         self.board_signin(c, 'owner', guest=False)
         self.board_click(c, '[data-tab="guests"]')
-        c.wait_for(f"!!document.querySelector('{row_sel} .guest-row-toggle')", timeout=8)
-        self.board_click(c, '#guest-admin-content .guest-invite-toggle')
-        c.wait_for("!document.querySelector('#guest-admin-content .guest-invite')?.hidden", timeout=4)
+        c.wait_for(f"!!document.querySelector('{sw_sel}')", timeout=8)
 
         # Invite copy note present, NO switch in the invite form.
         invite_info = c.eval("""(() => ({
@@ -85,42 +83,36 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
         }))()""")
         self.assertIn("Their messages don't wake agents unless you allow it on their account.", invite_info['lede'])
         self.assertFalse(invite_info['hasInviteSwitch'], invite_info)
-        self.board_click(c, '#guest-admin-content .guest-invite-toggle')
 
-        self.board_click(c, f'{row_sel} .guest-row-toggle')
-        c.wait_for(f"!!document.querySelector('{sw_sel}')", timeout=8)
-
-        # Row starts OFF by default inside expanded panel alongside API access, with only the Active pill.
+        # Row starts OFF by default, adjacent to API access select, with only the Active pill.
         init = c.eval(f"""(() => {{
           const row = document.querySelector({json.dumps(row_sel)});
           const sw = row.querySelector('.guest-agent-switch');
           const sel = row.querySelector('.guest-api-select');
-          const panel = row.querySelector('.guest-panel');
           return {{
             checked: sw.getAttribute('aria-checked'),
             role: sw.getAttribute('role'),
-            samePanel: !!(panel && panel.contains(sw) && panel.contains(sel)),
+            sameBar: !!(sw.parentElement && sel.closest('.guest-api-bar') === sw.parentElement),
             pills: [...row.querySelectorAll('.guest-row-pills .pill')].map(p => p.textContent.trim()),
             hasAgentsPill: !!row.querySelector('.guest-agents-pill'),
-            name: row.querySelector('.guest-row-name')?.textContent || '',
+            name: row.querySelector('.grow strong')?.textContent || '',
           }};
         }})()""")
         self.assertEqual(init['checked'], 'false')
         self.assertEqual(init['role'], 'switch')
-        self.assertTrue(init['samePanel'], init)
+        self.assertTrue(init['sameBar'], init)
         self.assertEqual(init['pills'], ['Active'])
         self.assertFalse(init['hasAgentsPill'])
         guest_name = init['name']
 
-        sw_idle = f"!sw.disabled && sw.getAttribute('aria-busy') !== 'true'"
         if (width, theme) == (1440, 'light'):
           _shot(c, 'owner-guests-off-desktop-light')
 
-          # Toggle ON -> optimistic switch + "Agents on" pill beside Active + toast, then wait for PATCH completion.
+          # Toggle ON -> optimistic switch + "Agents on" pill beside Active + toast.
           self.board_click(c, sw_sel)
           on_msg = f'{guest_name} can now message agents.'
           c.wait_for(
-            f"(() => {{ const sw = document.querySelector({json.dumps(sw_sel)}); return !!sw && sw.getAttribute('aria-checked') === 'true' && {sw_idle}; }})()"
+            f"document.querySelector({json.dumps(sw_sel)})?.getAttribute('aria-checked') === 'true'"
             f" && document.querySelector({json.dumps(pill_sel)})?.textContent.trim() === 'Agents on'"
             f" && document.querySelector('#guest-admin-status')?.textContent.includes({json.dumps(on_msg)})"
             f" && document.querySelector('#toasts')?.textContent.includes({json.dumps(on_msg)})",
@@ -134,19 +126,17 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
           c.navigate(self.proxy.base + '/')
           c.wait_for("document.body?.dataset?.role === 'owner' && !document.querySelector('#main')?.hidden", timeout=8)
           self.board_click(c, '[data-tab="guests"]')
-          c.wait_for(f"!!document.querySelector('{row_sel} .guest-row-toggle')", timeout=8)
-          self.board_click(c, f'{row_sel} .guest-row-toggle')
           c.wait_for(
-            f"(() => {{ const sw = document.querySelector({json.dumps(sw_sel)}); return !!sw && sw.getAttribute('aria-checked') === 'true' && {sw_idle}; }})()"
+            f"document.querySelector({json.dumps(sw_sel)})?.getAttribute('aria-checked') === 'true'"
             f" && document.querySelector({json.dumps(pill_sel)})?.textContent.trim() === 'Agents on'",
             timeout=6,
           )
 
-          # Toggle OFF -> pill removed + toast, waiting for PATCH completion.
+          # Toggle OFF -> pill removed + toast.
           self.board_click(c, sw_sel)
           off_msg = f"{guest_name}'s messages no longer reach agents."
           c.wait_for(
-            f"(() => {{ const sw = document.querySelector({json.dumps(sw_sel)}); return !!sw && sw.getAttribute('aria-checked') === 'false' && {sw_idle}; }})()"
+            f"document.querySelector({json.dumps(sw_sel)})?.getAttribute('aria-checked') === 'false'"
             f" && !document.querySelector({json.dumps(pill_sel)})"
             f" && document.querySelector('#guest-admin-status')?.textContent.includes({json.dumps(off_msg)})"
             f" && document.querySelector('#toasts')?.textContent.includes({json.dumps(off_msg)})",
@@ -169,7 +159,7 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
           }})()""")
           self.board_click(c, sw_sel)
           c.wait_for(
-            f"(() => {{ const sw = document.querySelector({json.dumps(sw_sel)}); return !!sw && sw.getAttribute('aria-checked') === 'false' && {sw_idle}; }})()"
+            f"document.querySelector({json.dumps(sw_sel)})?.getAttribute('aria-checked') === 'false'"
             f" && !document.querySelector({json.dumps(pill_sel)})"
             f" && document.querySelector('#guest-admin-status')?.textContent.includes('simulated failure')"
             f" && document.querySelector('#toasts')?.textContent.includes('simulated failure')",
@@ -180,7 +170,7 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
           # Dark desktop & light/dark phone checks: toggle ON cleanly, capture dark shot, check phone layout, restore OFF.
           self.board_click(c, sw_sel)
           c.wait_for(
-            f"(() => {{ const sw = document.querySelector({json.dumps(sw_sel)}); return !!sw && sw.getAttribute('aria-checked') === 'true' && {sw_idle}; }})()"
+            f"document.querySelector({json.dumps(sw_sel)})?.getAttribute('aria-checked') === 'true'"
             f" && document.querySelector({json.dumps(pill_sel)})?.textContent.trim() === 'Agents on'",
             timeout=6,
           )
@@ -201,7 +191,7 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
             self.assertTrue(box['pillVisible'], box)
           self.board_click(c, sw_sel)
           c.wait_for(
-            f"(() => {{ const sw = document.querySelector({json.dumps(sw_sel)}); return !!sw && sw.getAttribute('aria-checked') === 'false' && {sw_idle}; }})()"
+            f"document.querySelector({json.dumps(sw_sel)})?.getAttribute('aria-checked') === 'false'"
             f" && !document.querySelector({json.dumps(pill_sel)})",
             timeout=6,
           )

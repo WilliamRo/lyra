@@ -81,8 +81,7 @@ class GuestFederationB1Tests(ServerCase):
 
   def setUp(self):
     super().setUp()
-    with self.app.guest_origin_transaction() as c:
-      c.execute('DELETE FROM guest_shell_origins')
+    with self.app.db.tx() as c:
       c.execute("DELETE FROM owner_prefs WHERE key='guest_trusted_origins'")
       c.execute('DELETE FROM web_sessions')
     with self.app._guest_limit_lock:
@@ -133,11 +132,10 @@ class GuestFederationB1Tests(ServerCase):
     })['user']
     client.pid = user['principal_id']
     client.username = username
-    self._trust(owner, client, TRUSTED_HOME)
     return client
 
-  def _trust(self, owner, guest, origin):
-    return self.api(owner, 'PATCH', f'admin/guests/{guest.pid}', {'trusted_origin': origin})
+  def _trust(self, owner, origin):
+    return self.api(owner, 'POST', 'admin/guests/trusted-origins', {'origin': origin})
 
   def _shell_login(self, username, origin=TRUSTED_HOME, *, password=PASSWORD, remember=True, expected=200):
     c = Client(self.base, origin=origin)
@@ -182,31 +180,36 @@ class GuestFederationB1Tests(ServerCase):
       '',
       123,
     ):
-      self.assertEqual(self.api(owner, 'PATCH', f'admin/guests/{g.pid}',
-                                {'trusted_origin': bad}, expected=422)['error'], 'bad_origin')
-    self.assertTrue(view0['legacy'])
-    for method in ('POST', 'DELETE'):
-      self.assertEqual(self.api(owner, method, 'admin/guests/trusted-origins',
-                                {'origin': TRUSTED_HOME}, expected=410)['error'], 'use_per_guest_origin')
+      self.assertEqual(self.api(owner, 'POST', 'admin/guests/trusted-origins', {'origin': bad}, expected=422)['error'], 'bad_origin')
+    self.assertEqual(self.api(owner, 'POST', 'admin/guests/trusted-origins',
+                              {'origin': TRUSTED_HOME, 'extra': 1}, expected=422)['error'], 'bad_origin')
 
     # Normalization lowercases and strips :443, keeps explicit non-443 ports and IPv6.
-    for raw, canonical in (('https://[::1]:8443', 'https://[::1]:8443'), (TRUSTED_PORT, TRUSTED_PORT),
-                           (' HTTPS://Home.Example:443 ', TRUSTED_HOME)):
-      self._trust(owner, g, raw)
-      self.assertEqual(self.api(owner, 'GET', f'admin/guests/{g.pid}')['trusted_origin'], canonical)
+    added = self._trust(owner, ' HTTPS://Home.Example:443 ')
+    self.assertEqual(added['origin'], TRUSTED_HOME)
+    self.assertEqual(added['origins'], ['https://env.example', TRUSTED_HOME])
+    self._trust(owner, TRUSTED_PORT)
+    v6 = self._trust(owner, 'https://[::1]:8443')
+    self.assertIn('https://[::1]:8443', v6['origins'])
 
-    sibling = self._signup(owner, 'origsibling')
-    self._trust(owner, sibling, TRUSTED_PORT)
-    shell_env, _ = self._shell_login('origguest', origin='https://env.example')
-    shell_a, _ = self._shell_login('origguest')
-    shell_b, _ = self._shell_login('origsibling', origin=TRUSTED_PORT)
-    mcp_client = Client(self.base, origin=TRUSTED_HOME)
-    mcp_client.token = self.api(g, 'PATCH', 'me/guest-token', {'enabled': True})['token']
-    self.assertEqual(self.api(mcp_client, 'GET', 'me')['id'], g.pid)
-    self.assertIsNone(mcp_client.last_headers.get('Access-Control-Allow-Origin'))
-    self._shell_login('origguest', origin=TRUSTED_PORT, expected=403)
-    self._shell_login('origsibling', origin=TRUSTED_HOME, expected=403)
-    self.assertEqual(self.api(shell_env, 'GET', 'me')['id'], g.pid)
+    # Env-managed origins cannot be persisted into db_origins twice and reject DELETE with 409 env_managed_origin.
+    add_env = self._trust(owner, 'https://env.example')
+    self.assertNotIn('https://env.example', add_env['db_origins'])
+    self.assertEqual(add_env['env_origins'], ['https://env.example'])
+    shell_env, _ = self._shell_login('origguest', origin='https://env.example', remember=True)
+    self.assertEqual(
+      self.api(owner, 'DELETE', 'admin/guests/trusted-origins', {'origin': 'https://env.example'}, expected=409)['error'],
+      'env_managed_origin',
+    )
+    self.assertEqual(shell_env.call('GET', '/api/v1/me')[0], 200)
+
+    # Issue a cookie session, a second origin shell session, an origin A shell session, and MCP lyg_ token.
+    cookie_token = next(c.value for c in g.jar if c.name == 'lyra_session')
+    shell_a, _ = self._shell_login('origguest', origin=TRUSTED_HOME, remember=True)
+    shell_b, _ = self._shell_login('origguest', origin=TRUSTED_PORT, remember=True)
+    mcp_token = self.api(g, 'PATCH', 'me/guest-token', {'enabled': True})['token']
+    mcp_client = Client(self.base, origin=None)
+    mcp_client.token = mcp_token
 
     # Open live SSE stream for origin A.
     conn_a, resp_a = self._open_sse('/api/v1/events?resume=2', headers={
@@ -218,9 +221,9 @@ class GuestFederationB1Tests(ServerCase):
       events_init = _read_sse_until(resp_a, lambda evs: any(e.get('event') == 'replay_end' for e in evs))
       self.assertTrue(any(e.get('event') == 'replay_end' for e in events_init))
 
-      # Clearing this guest also revokes their environment-origin sessions.
-      self._trust(owner, g, None)
-      self.assertEqual(shell_env.call('GET', '/api/v1/me')[0], 401)
+      # Deleting TRUSTED_HOME wipes ONLY origin A's web_sessions & disconnects SSE A immediately.
+      deleted = self.api(owner, 'DELETE', 'admin/guests/trusted-origins', {'origin': TRUSTED_HOME})
+      self.assertNotIn(TRUSTED_HOME, deleted['origins'])
       self.assertEqual(shell_a.call('GET', '/api/v1/me')[0], 403)
       hash_a = guest_shell_session_hash(TRUSTED_HOME, shell_a.token)
       self.assertIsNone(self.app.db.one('SELECT 1 FROM web_sessions WHERE id_hash=?', (hash_a,)))
@@ -238,119 +241,20 @@ class GuestFederationB1Tests(ServerCase):
     self.assertEqual(mcp_client.call('GET', '/api/v1/me')[0], 200)
     self.assertIsNotNone(self.app.db.one('SELECT 1 FROM web_sessions WHERE id_hash=?',
                                          (guest_shell_session_hash(TRUSTED_PORT, shell_b.token),)))
-    # Multiple guests sharing one origin use one slot. Replacing the sole binding frees its slot.
-    with mock.patch('lyra_server.guest_tokens.TRUSTED_ORIGIN_CAP', 1):
-      self._trust(owner, g, TRUSTED_PORT)
-      self.assertEqual(self.api(owner, 'PATCH', f'admin/guests/{g.pid}',
-                                {'trusted_origin': TRUSTED_HOME}, expected=422)['error'], 'too_many_origins')
-      self.assertEqual(self.api(owner, 'GET', f'admin/guests/{g.pid}')['trusted_origin'], TRUSTED_PORT)
-      self._trust(owner, sibling, None)
-      self._trust(owner, g, TRUSTED_HOME)
+    self.assertEqual(len(cookie_token) > 10, True)
 
-  def test_shared_origin_change_and_revoke_scope_rollback_and_sse(self):
-    owner = self.owner()
-    g = self._signup(owner, 'shared_a')
-    other = self._signup(owner, 'shared_b')
-    sibling, _ = self._shell_login(other.username, remember=False)
-    mcp = Client(self.base, origin=None)
-    mcp.token = self.api(g, 'PATCH', 'me/guest-token', {'enabled': True})['token']
-    path = f'admin/guests/{g.pid}'
-    for action in ('change', 'revoke', 'clear'):
-      self._trust(owner, g, TRUSTED_HOME)
-      sh, _ = self._shell_login(g.username, remember=False)
-      env, _ = self._shell_login(g.username, origin='https://env.example')
-      self.clock.advance(65)
-      cached = self.app.guest_shell_bearer(sh.token, TRUSTED_HOME, '127.0.0.1')
-      sid = cached['shell_session_hash']
-      self.assertIn(sid, self.app._shell_session_touches)
-      self.api(sibling, 'GET', 'me')
-      sibling_sid = guest_shell_session_hash(TRUSTED_HOME, sibling.token)
-
-      # Same normalized binding, an omitted field and a rolled-back multi-field PATCH preserve sessions.
-      self._trust(owner, g, 'https://HOME.example:443')
-      self.api(owner, 'PATCH', path, {'can_message_agents': True})
-      self.api(owner, 'PATCH', path, {'trusted_origin': TRUSTED_PORT, 'task_ids': [-1]}, expected=422)
-      self.assertIsNone(self.app.is_trusted_guest_origin(TRUSTED_PORT))
-      self.assertIn(sid, self.app._shell_session_touches)
-      detail = self.api(owner, 'GET', path)
-      self.assertEqual(detail['shell_sessions'], {'active_count': 2, 'last_used_at': self.clock()})
-      conn, resp = self._open_sse('/api/v1/events?resume=2', headers={
-        'Origin': TRUSTED_HOME, 'Authorization': f'Bearer {sh.token}',
-      })
-      try:
-        self.assertEqual(resp.status, 200)
-        first = _read_sse_until(resp, lambda events: events[-1].get('event') == 'replay_end')
-        self.assertEqual(first[-1]['event'], 'replay_end')
-        if action == 'revoke':
-          for who, code in ((g, 403), (sh, 401), (mcp, 401)):
-            self.api(who, 'POST', path + '/shell-sessions/revoke', {}, expected=code)
-            self.assertIsNone(who.last_headers.get('Access-Control-Allow-Origin'))
-          self.assertEqual(self.api(owner, 'POST', path + '/shell-sessions/revoke', {}), {
-            'revoked_count': 2, 'shell_sessions': {'active_count': 0, 'last_used_at': None}})
-          self.assertEqual(self.api(owner, 'POST', path + '/shell-sessions/revoke', {})['revoked_count'], 0)
-          self.assertEqual(self.api(owner, 'GET', path)['trusted_origin'], TRUSTED_HOME)
-        else:
-          self._trust(owner, g, TRUSTED_PORT if action == 'change' else None)
-        end = _read_sse_until(resp, lambda events: events[-1].get('event') == 'signed-out', timeout=3)
-        self.assertEqual(end[-1]['event'], 'signed-out')
-      finally:
-        resp.close()
-        conn.close()
-      self.assertNotIn(sid, self.app._shell_session_touches)
-      self.assertIn(sibling_sid, self.app._shell_session_touches)
-      self.api(sh, 'GET', 'me', expected=401)
-      self.api(env, 'GET', 'me', expected=401)
-      for client in (sibling, mcp):
-        self.assertEqual(self.api(client, 'GET', 'me')['id'], other.pid if client is sibling else g.pid)
-      self.api(g, 'GET', 'auth/me')
-      with self.assertRaises(ApiError) as denied:
-        self.app.guest_post(cached, 1, {'body': 'revoked'}, 'guest_api')
-      self.assertEqual(denied.exception.status, 401)
-
-  def test_origin_membership_cache_and_per_guest_reauthorization(self):
-    owner = self.owner()
-    a = self._signup(owner, 'bound_a')
-    b = self._signup(owner, 'bound_b')
-    self._trust(owner, b, TRUSTED_PORT)
-
-    def preflight(origin, expected):
-      st, pairs, _ = self._http_raw('OPTIONS', '/api/v1/me', headers={
-        'Origin': origin, 'Access-Control-Request-Method': 'GET'})
-      self.assertEqual(st, expected)
-      self.assertEqual(dict(pairs).get('Access-Control-Allow-Origin'), origin if expected == 204 else None)
-
-    spy = _CountingLock(self.app.db.lock)
-    with mock.patch.object(self.app.db, 'lock', spy):
-      preflight(TRUSTED_HOME, 204)
-      preflight(TRUSTED_PORT, 204)
-      preflight('https://env.example', 204)
-      preflight(UNTRUSTED_ORIGIN, 403)
-    self.assertEqual(spy.count, 0)
-    self.api(owner, 'DELETE', f'admin/guests/{a.pid}')
-    preflight(TRUSTED_HOME, 403)
-    self.api(owner, 'POST', f'admin/guests/{a.pid}/enable', {})
-    preflight(TRUSTED_HOME, 204)
-    sh, _ = self._shell_login(a.username)
-    saved = self.app.guest_shell_bearer(sh.token, TRUSTED_HOME, '127.0.0.1')
-    # Simulate a surviving pre-v45 session. The union still permits the origin for B.
-    self._trust(owner, b, TRUSTED_HOME)
-    with self.app.guest_origin_transaction() as c:
-      c.execute('UPDATE guest_shell_origins SET origin=? WHERE principal_id=?', (TRUSTED_PORT, a.pid))
-    preflight(TRUSTED_HOME, 204)
-    self.api(sh, 'GET', 'me', expected=401)
-    self._shell_login(a.username, expected=403)
-    with self.app.db.lock:
-      self.assertFalse(self.app.guest_shell_session_valid(self.app.db.conn, saved))
-      self.assertFalse(self.app.guest_shell_session_valid(self.app.db.conn, dict(saved, id=b.pid)))
-    self.assertEqual(self.api(owner, 'GET', f'admin/guests/{a.pid}')['shell_sessions']['active_count'], 0)
-    with self.assertRaises(ApiError) as denied:
-      self.app.mark_read(saved, 1, 1)
-    self.assertEqual(denied.exception.status, 401)
+    # Cap at 64 trusted origins.
+    self._trust(owner, TRUSTED_HOME)
+    current = len(self.api(owner, 'GET', 'admin/guests/trusted-origins')['origins'])
+    for i in range(64 - current):
+      self._trust(owner, f'https://cap-{i}.example')
+    self.assertEqual(self.api(owner, 'POST', 'admin/guests/trusted-origins',
+                              {'origin': 'https://cap-overflow.example'}, expected=422)['error'], 'too_many_origins')
 
   def test_guest_shell_login_90_day_expiry_isolation_and_logout(self):
     owner = self.owner()
-    sibling = self._signup(owner, 'shellsibling')
-    self._trust(owner, sibling, TRUSTED_PORT)
+    self._trust(owner, TRUSTED_HOME)
+    self._trust(owner, TRUSTED_PORT)
     proj = self.api(owner, 'POST', 'projects', {'name': 'ShellProj', 'member_ids': []})['project']
     g = self._signup(owner, 'shellguest', project_ids=[proj['id']], can_message_agents=True)
 
@@ -470,7 +374,7 @@ class GuestFederationB1Tests(ServerCase):
 
     sh_dis, _ = self._shell_login('shellguest', origin=TRUSTED_HOME, password=PASSWORD + '-upd2', remember=True)
     self.api(owner, 'DELETE', f'admin/guests/{g.pid}')
-    self.assertEqual(self.api(sh_dis, 'GET', 'me', expected=403)['error'], 'origin_not_allowed')
+    self.assertEqual(self.api(sh_dis, 'GET', 'me', expected=401)['error'], 'guest_token_invalid')
 
     # Failed shell-login triggers 429 + Retry-After header.
     self.api(owner, 'POST', f'admin/guests/{g.pid}/enable', {})
@@ -483,6 +387,7 @@ class GuestFederationB1Tests(ServerCase):
 
   def test_closed_guest_shell_cors_preflight_and_negative_isolation(self):
     owner = self.owner()
+    self._trust(owner, TRUSTED_HOME)
     agent = self.agent(owner, 'corsagent')
     proj = self.api(owner, 'POST', 'projects', {'name': 'CorsProj', 'member_ids': [agent.pid]})['project']
     task = self.api(owner, 'POST', f"projects/{proj['id']}/tasks",
@@ -594,6 +499,7 @@ class GuestFederationB1Tests(ServerCase):
 
   def test_guest_shell_projects_avatars_self_avatar_and_post(self):
     owner = self.owner()
+    self._trust(owner, TRUSTED_HOME)
     agent = self.agent(owner, 'projagent')
     proj = self.api(owner, 'POST', 'projects', {'name': 'WorkProj', 'member_ids': [agent.pid]})['project']
     task = self.api(owner, 'POST', f"projects/{proj['id']}/tasks",
@@ -711,6 +617,7 @@ class GuestFederationB1Tests(ServerCase):
 
   def test_twenty_guests_debounced_activity_lockfree_throttles_and_unified_sse_caps(self):
     owner = self.owner()
+    self._trust(owner, TRUSTED_HOME)
     proj = self.api(owner, 'POST', 'projects', {'name': 'ScaleProj', 'member_ids': []})['project']
     cid = proj['conversation_id']
 
@@ -908,6 +815,7 @@ class GuestFederationB1Tests(ServerCase):
 
   def test_debounced_flush_rollback_and_handler_bound_sse_reaping(self):
     owner = self.owner()
+    self._trust(owner, TRUSTED_HOME)
     proj = self.api(owner, 'POST', 'projects', {'name': 'ReapProj', 'member_ids': []})['project']
     g = self._signup(owner, 'reapguest', project_ids=[proj['id']])
     tok = self.api(g, 'PATCH', 'me/guest-token', {'enabled': True})['token']

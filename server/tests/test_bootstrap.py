@@ -399,7 +399,7 @@ class BootstrapSnapshotTests(ServerCase):
       self.assertEqual((st, err['error']), (404, 'not_found'))
 
   def test_attachment_thumbnails_auth_fallback_webp_cache_backup_exclusion_and_cleanup(self):
-    owner = self.owner(remember=True)  # The orphan sweep advances the clock beyond the idle session.
+    owner = self.owner()
     agent = self.agent(owner, 'thumb-agent', checkin=False)
     self.api(agent, 'POST', 'checkin', {
       'host': 'thumb-host', 'provider': 'test', 'instance_id': 'thumb-1',
@@ -571,7 +571,7 @@ class BootstrapSnapshotTests(ServerCase):
       self.assertEqual(owner.call('GET', f"/api/v1/attachments/{priv_att['id']}?thumb=1")[0], 410)
 
   def test_attachment_lock_release_viewer_webp_etag_304_and_guest_isolation(self):
-    owner = self.owner(remember=True)  # The orphan sweep advances the clock beyond the idle session.
+    owner = self.owner()
     agent = self.agent(owner, 'view-agent', checkin=False)
     self.api(agent, 'POST', 'checkin', {
       'host': 'view-host', 'provider': 'test', 'instance_id': 'view-1',

@@ -62,12 +62,6 @@
   function imagePath(v) {
     return typeof v === 'string' && IMAGE_RE.test(v) && v.indexOf('..') === -1 ? v : null;
   }
-
-  function resolvedImageSrc(v) {
-    if (typeof v !== 'string') return null;
-    if (imagePath(v)) return v;
-    return /^blob:[^\s"'<>]+$/i.test(v) ? v : null;
-  }
   var NAMED = { red: '#b4233c', orange: '#a23d05', amber: '#8a4b08', yellow: '#ffd60a', gold: '#c98a12',
                 green: '#08704f', blue: '#1d4fd8', navy: '#1e2f6b', purple: '#7b2cbf', pink: '#be185d',
                 gray: '#475569', grey: '#475569', black: '#0f1626', white: '#ffffff' };
@@ -138,11 +132,9 @@
 
   function roleKey(principal, options) {
     var o = options || {};
-    if (Object.prototype.hasOwnProperty.call(o, 'role')) {
-      return typeof o.role === 'string' && Object.prototype.hasOwnProperty.call(ROLES, o.role) ? o.role : null;
-    }
     if (principal && (principal.kind === 'owner' || principal.kind === 'guest')) return principal.kind;
-    var r = o.consul ? 'consul' : principal && principal.role;      // the older { consul: true } still works
+    var r = Object.prototype.hasOwnProperty.call(o, 'role') ? o.role
+      : o.consul ? 'consul' : principal && principal.role;      // the older { consul: true } still works
     return typeof r === 'string' && Object.prototype.hasOwnProperty.call(ROLES, r) ? r : null;
   }
 
@@ -239,9 +231,7 @@
     if (o.inline) label.setAttribute('data-glyph', s.text);
     else label.textContent = s.text;
     n.appendChild(label);
-    var attachImage = function (src) {
-      var safeSrc = resolvedImageSrc(src);
-      if (!safeSrc) return;
+    if (s.image) {
       var img = doc.createElement('img');
       img.className = 'avatar-img';
       img.alt = '';
@@ -252,24 +242,9 @@
         n.classList.remove('has-image');
         paint();
       });
-      img.src = safeSrc;
+      img.src = s.image;
       n.classList.add('has-image');
-      n.insertBefore(img, label.nextSibling);
-    };
-    if (s.image) {
-      if (typeof o.resolveImage === 'function') {
-        paint();
-        try {
-          var resolved = o.resolveImage(s.image);
-          if (typeof resolved === 'string') {
-            attachImage(resolved);
-          } else if (resolved && typeof resolved.then === 'function') {
-            resolved.then(function (url) { if (n.isConnected) attachImage(url); }, function () {});
-          }
-        } catch (_e) {}
-      } else {
-        attachImage(s.image);
-      }
+      n.appendChild(img);
     } else {
       paint();
     }
@@ -308,8 +283,7 @@
     var roles = [];
     shown.forEach(function (p) {
       var extra = typeof o.optsFor === 'function' ? o.optsFor(p) : null;
-      var baseOpts = typeof o.resolveImage === 'function' ? { document: doc, resolveImage: o.resolveImage } : { document: doc };
-      var face = el(p, size || 'xs', extra ? Object.assign({}, baseOpts, extra) : baseOpts);
+      var face = el(p, size || 'xs', extra ? Object.assign({ document: doc }, extra) : { document: doc });
       face.setAttribute('aria-hidden', 'true');               // named once on the stack, below
       face.removeAttribute('role');
       face.removeAttribute('aria-label');

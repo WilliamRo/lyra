@@ -1255,14 +1255,10 @@
       await until(() => !q('.agent-details', gemCard()), 2000, 'drawer closed');
       q('[data-tab="senate"]').click();
       if (q('#senate-tab-governance') && !q('#senate-tab-governance').hidden) q('#senate-tab-governance').click();
-      await until(() => q('#gov-nav .gov-link[data-section="control-title"]'), 4000, 'agent control tab');
-      q('#gov-nav .gov-link[data-section="control-title"]').click();
       const ctl = await until(() => q(`.control-row[data-agent-id="${id}"]`), 4000, 'agent control');
       ctl.scrollIntoView({ block: 'center' });
       roleBadgeAt(q('.control-who > .avatar', ctl), 'consul', 'Senate agent control');
       ok(!q('.pill.consul, .tag-consul', ctl), 'agent control: no inline pill');
-      q('#gov-nav .gov-link[data-section="senate-title"]').click();
-      await until(() => !q('#senate-status').closest('section').hidden, 2000, 'Senate status section');
       q('#senate-status').scrollIntoView({ block: 'center' });
       roleBadgeAt(q('#senate-status .consul-seat > .avatar'), 'consul', 'Senate Consul card');
       // Task #77 §5: the plaque has no Consul pill (the coin, the gold and the beam's count say it); its Dismiss names the role.
@@ -1520,23 +1516,41 @@
     const links = qa('#gov-nav .gov-link');
     ok(links.map((a) => a.textContent).join('|') === heads.map((x) => x.textContent.trim()).join('|'),
       'the links are the h2s: ' + links.map((a) => a.textContent).join('|'));
-    ok(links.every((a, i) => a.getAttribute('role') === 'tab' && a.dataset.section === heads[i].id), 'each tab points at its heading');
+    ok(links.every((a, i) => a.getAttribute('href') === '#' + heads[i].id), 'each link points at its heading');
     ok(q('#gov-nav').tagName === 'NAV' && q('#gov-nav').getAttribute('aria-label') === 'Governance sections', 'a named navigation');
-    const current = () => q('#gov-nav [aria-selected="true"]');
-    q('#gov-nav-list [data-section="senate-title"]')?.click();
-    await until(() => current() === links[0], 2000, 'the first section is active');
-    ok(qa('#gov-nav [aria-selected="true"]').length === 1, 'one active tab');
-    // Switching shows only the active tabpanel and keeps the navigation in view.
+    const current = () => q('#gov-nav [aria-current="location"]');
+    const release = () => pane.dispatchEvent(new WheelEvent('wheel', { bubbles: true }));   // the reader scrolls
+    release();
+    pane.scrollTop = 0;
+    await until(() => current() === links[0], 2000, 'the first section is current at the top');
+    ok(qa('#gov-nav [aria-current]').length === 1, 'one current link');
+    // A click lands on the heading, moves focus there (or the section's live control) and marks it current; the navigation stays in view.
     const inviteTarget = links.find((a) => a.dataset.section === 'invite-title');
     inviteTarget.click();
-    await until(() => current() === inviteTarget && !q('#invite-title').closest('section').hidden, 2000, 'switches to Invites');
-    ok(heads.filter((h) => !h.closest('section').hidden).length === 1, 'one visible section panel at a time');
+    await until(() => document.activeElement === q('#invite-title'), 2000, 'focus on the Invites heading');
     const target = links.find((a) => a.dataset.section === 'pools-title');
     target.click();
-    await until(() => current() === target && !q('#pools-title').closest('section').hidden, 2000, 'switches to Account pools');
-    const nr = q('#gov-nav').getBoundingClientRect();
+    await until(() => {
+      const firstPicker = [...document.querySelectorAll('#pools .pool-tile .pool-reporter')]
+        .map((box) => [...box.querySelectorAll('.select-trigger, select')]
+          .find((el) => !el.disabled && el.tabIndex >= 0 && !el.closest('[aria-hidden="true"]') && el.getClientRects().length > 0))
+        .find(Boolean);
+      return document.activeElement === (firstPicker || q('#pools-title'));
+    }, 2000, 'focus on the Account pools reporter picker or heading');
     const pr = pane.getBoundingClientRect();
+    await until(() => { const r = q('#pools-title').getBoundingClientRect(); return r.top >= pr.top - 1 && r.top < pr.top + (mobile ? 140 : 80); },
+      3000, 'the heading at the top');
+    ok(current() === target, 'the picked section is current');
+    const nr = q('#gov-nav').getBoundingClientRect();
     ok(nr.top >= pr.top - 1 && nr.top <= pr.top + 16, 'sticky: ' + Math.round(nr.top - pr.top));
+    // Scrolling by the reader moves aria-current: the top, a middle section, the bottom.
+    release();
+    pane.scrollTop = 0;
+    await until(() => current() === links[0], 2000, 'back at the top: the first section');
+    pane.scrollTop += heads[3].closest('section').getBoundingClientRect().top - pr.top - 4;
+    await until(() => current() === links[3], 2000, 'scrolled to Agent control: ' + (current() && current().textContent));
+    pane.scrollTop = pane.scrollHeight;
+    await until(() => current() === links[links.length - 1], 2000, 'the bottom: the last section');
     if (mobile) {
       const bar = q('#gov-nav-list');
       ok(getComputedStyle(bar).display === 'flex' && getComputedStyle(bar).overflowX === 'auto', 'a horizontal bar');
@@ -1547,23 +1561,19 @@
       ok(cr.left >= lr.left - 1 && cr.right <= lr.right + 1, 'the current link is in view on the bar');
       ok(noOverflow(), 'page overflows');
       ok(pane.scrollWidth <= pane.clientWidth + 1, 'the Senate pane does not scroll sideways: ' + pane.scrollWidth + ' > ' + pane.clientWidth);
-      q('#gov-nav-list [data-section="roles-title"]')?.click();
-      await until(() => !q('#role-charters-section').hidden, 2000, 'roles section shown');
       qa('.role-tab').forEach((t) => ok(tall(t), 'short role tab ' + t.textContent));
       await noCrossing('mobile governance navigation');
     } else {
       ok(q('#gov-nav').getBoundingClientRect().right <= q('.gov-body').getBoundingClientRect().left, 'beside the sections');
       ok(getComputedStyle(q('#gov-nav-list')).display === 'grid', 'a vertical list');
-      await until(() => {
-        const cs = getComputedStyle(current());
-        return cs.borderLeftColor === cs.color && cs.borderLeftColor !== getComputedStyle(links[0]).color;
-      }, 600, 'the current link uses the accent');
+      ok(getComputedStyle(current()).borderLeftColor === getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()
+        || getComputedStyle(current()).color === getComputedStyle(current()).borderLeftColor, 'the current link uses the accent');
     }
-    links[0]?.click();
+    release();
     pane.scrollTop = 0;
   }
   async function task31Desktop() {
-    await step('task #31: Governance navigation switches the active section tabpanel', async () => {
+    await step('task #31: Governance navigation lists the h2s, a click lands on the heading, scrolling moves aria-current', async () => {
       await task31Checks(false);
     });
   }
@@ -2168,8 +2178,6 @@
     await step('senate: Agent control lists each admitted agent with wake method, consumer and Wake', async () => {
       q('[data-tab="senate"]').click();
       if (q('#senate-tab-governance').getAttribute('aria-selected') !== 'true') q('#senate-tab-governance').click();
-      await until(() => qa('#gov-nav .gov-link').some((l) => l.dataset.section === 'control-title'), 3000, 'control tab');
-      q('#gov-nav .gov-link[data-section="control-title"]').click();
       const b = await board();
       const rows = await until(() => qa('#senate-control .control-row').length && qa('#senate-control .control-row'), 3000, 'rows');
       ok(rows.length === b.agents.filter((a) => a.status === 'admitted').length, 'one row per admitted agent');
@@ -2183,7 +2191,7 @@
     });
     await step('senate: tabs hidden, Governance locked, nav groups shown', async () => {
       ok(q('.senate-tabs').hidden && q('#senate-servers').hidden && !q('#senate-governance').hidden, 'tabs hidden');
-      ok(qa('#gov-nav-list .gov-nav-group').map((el) => el.textContent).join() === 'Agent,Knowledge,Infrastructure,Rules', 'gov groups');
+      ok(qa('#gov-nav-list .gov-nav-group').map((el) => el.textContent).join() === 'People,Knowledge,Infrastructure,Rules', 'gov groups');
     });
   }
 
@@ -2959,8 +2967,6 @@
       await noCrossing('senate');
     });
     await step('storage: usage against the 10 GB quota, breakdown, cleanup refreshes', async () => {
-      q('#gov-nav .gov-link[data-section="storage-title"]')?.click();
-      await until(() => !q('#storage').closest('section').hidden, 2000, 'storage section');
       ok(q('#storage .storage-used').textContent.indexOf('used of 10 GB') !== -1, 'quota ' + q('#storage .storage-used').textContent);
       const stats = qa('#storage .stat dt').map((d) => d.textContent);
       ['Database', 'Attachments', 'Orphaned uploads', 'Backups', 'Events', 'Messages', 'Host disk'].forEach((s) => ok(stats.includes(s), 'stat ' + s));
@@ -3277,8 +3283,6 @@
 
       // Senate role charter actions parity
       q('[data-tab="senate"]').click();
-      await until(() => q('#gov-nav .gov-link[data-section="roles-title"]'), 3000, 'roles nav');
-      q('#gov-nav .gov-link[data-section="roles-title"]').click();
       await until(() => q('#role-charter-panel .nb-add-btn'), 3000, 'senate charter add button');
       q('#role-charter-panel .nb-add-btn').click();
       await until(() => q('#role-charter-panel .nb-save'), 2000, 'senate charter composer');
@@ -3372,9 +3376,7 @@
     });
     await step('mobile: senate and storage fit the phone', async () => {
       q('[data-tab="senate"]').click();
-      await until(() => q('#gov-nav .gov-link[data-section="storage-title"]'), 3000, 'storage nav');
-      q('#gov-nav .gov-link[data-section="storage-title"]').click();
-      await until(() => q('#storage .storage-used') && !q('#storage').closest('section').hidden, 3000, 'storage');
+      await until(() => q('#storage .storage-used'), 3000, 'storage');
       await noCrossing('mobile senate');
     });
     await step('mobile: question card targets are 44 px; group chats fit the phone', async () => {
@@ -3401,9 +3403,8 @@
     await step('mobile: Senate governance and agent control fit the phone', async () => {
       q('[data-tab="senate"]').click();
       await until(() => !q('#senate-governance').hidden && q('#senate-servers').hidden, 4000, 'senate');
-      ok(qa('#gov-nav-list .gov-nav-group').every((g) => getComputedStyle(g).display !== 'none'), 'mobile captions shown');
-      q('#gov-nav .gov-link[data-section="control-title"]')?.click();
-      await until(() => qa('.control-row .wake-btn').some((b) => b.getClientRects().length > 0), 2000, 'control rows');
+      ok(qa('#gov-nav-list .gov-nav-group').every((g) => getComputedStyle(g).display === 'none'), 'mobile captions hidden');
+      q('#control-title').scrollIntoView();
       qa('.control-row .wake-btn').forEach((b) => ok(tall(b), 'wake target'));
       await noCrossing('mobile control');
     });

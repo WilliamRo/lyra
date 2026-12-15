@@ -723,72 +723,6 @@ class GuestsMixin(GuestTokensMixin):
     return {'invites': [i for i in items.values() if i['guest_id'] is None],
             'guests': [i for i in items.values() if i['guest_id'] is not None]}
 
-  # Owner-only. Do not reuse these projections in project members or guest views.
-  _ACCOUNT_FROM = (
-    " FROM guest_invites i JOIN users u ON u.principal_id=i.guest_id AND u.role='guest' "
-    "JOIN principals p ON p.id=i.guest_id AND p.kind='guest' "
-    "LEFT JOIN guest_shell_origins o ON o.principal_id=i.guest_id "
-    "LEFT JOIN guest_tokens t ON t.principal_id=i.guest_id ")
-  _ACCOUNT_FIELDS = (
-    "SELECT i.id AS invite_id,i.guest_id,i.label,u.username,u.status,i.can_message_agents, "
-    "CASE WHEN u.status='disabled' THEN p.revoked_at END AS disabled_at, "
-    "o.origin AS trusted_origin,t.ceiling AS api_ceiling,t.token_hash IS NOT NULL AS has_token")
-  _GRANT_COUNTS = (
-    "(SELECT count(*) FROM guest_projects WHERE invite_id=i.id) AS project_count, "
-    "(SELECT count(*) FROM guest_tasks WHERE invite_id=i.id) AS task_count")
-
-  @staticmethod
-  def _account_fields(row):
-    return dict(row, can_message_agents=bool(row['can_message_agents']), has_token=bool(row['has_token']),
-                has_trusted_origin=row['trusted_origin'] is not None)
-
-  def guest_account_page(self, page, limit, status, q):
-    if page is None or not 1 <= page < 2**31 or limit is None or not 1 <= limit <= 50:
-      raise ApiError(422, 'bad_page', 'expected a positive page and a limit from 1 to 50')
-    if status not in ('all', 'active', 'disabled') or len(q) > 160:
-      raise ApiError(422, 'bad_filter', 'use all, active or disabled and up to 160 search characters')
-    # Search counts feed both filters. The selected status controls only total and page rows.
-    where = self._ACCOUNT_FROM + "WHERE (instr(lower(u.username), lower(?)) OR instr(lower(i.label), lower(?))) "
-    args = (q.strip(), q.strip())
-    with self.db.lock:
-      c = self.db.conn
-      counts = dict(c.execute('SELECT u.status,count(*)' + where + 'GROUP BY u.status', args))
-      if status != 'all':
-        where += 'AND u.status=? '
-        args += (status,)
-      rows = c.execute(self._ACCOUNT_FIELDS + ', ' + self._GRANT_COUNTS + where +
-                       'ORDER BY i.id DESC LIMIT ? OFFSET ?', (*args, limit, (page - 1) * limit)).fetchall()
-      sessions = self._shell_activity(c, {r['guest_id']: r['trusted_origin'] for r in rows})
-      guests = [dict(self._account_fields(r), shell_session_count=sessions[r['guest_id']]['active_count'])
-                for r in rows]
-      invites = [dict(r, can_message_agents=bool(r['can_message_agents'])) for r in c.execute(
-        'SELECT i.id AS invite_id,i.label,i.created_at,i.expires_at,i.can_message_agents,' +
-        self._GRANT_COUNTS + ' FROM guest_invites i WHERE i.guest_id IS NULL AND i.redeemed_at IS NULL '
-        'AND i.expires_at>? ORDER BY i.id DESC', (self.now(),))]
-    return {'guests': guests, 'invites': invites, 'page': page, 'limit': limit,
-            'total': sum(counts.values()) if status == 'all' else counts.get(status, 0),
-            'active_count': counts.get('active', 0), 'disabled_count': counts.get('disabled', 0),
-            'env_trusted_origins': sorted(self._env_origins)}
-
-  def guest_account_detail(self, gid):
-    with self.db.lock:
-      c = self.db.conn
-      row = c.execute(
-        self._ACCOUNT_FIELDS + ', i.created_at,i.expires_at,i.redeemed_at,t.enabled AS token_enabled,'
-        't.token_prefix,t.rotated_at AS token_rotated_at,t.last_used_at AS token_last_used_at' +
-        self._ACCOUNT_FROM + 'WHERE i.guest_id=?', (gid,)).fetchone()
-      if not row:
-        raise ApiError(404, 'no_guest', 'unknown guest')
-      item = self._account_fields(row)
-      item['token_enabled'] = bool(row['token_enabled'])
-      digest = c.execute('SELECT token_hash FROM guest_tokens WHERE principal_id=?', (gid,)).fetchone()
-      item['token_last_used_at'] = self.guest_last_used_at(gid, row['token_last_used_at'], digest[0] if digest else None)
-      item['shell_sessions'] = self._shell_activity(c, {gid: row['trusted_origin']})[gid]
-      for table, col in (('guest_projects', 'project_id'), ('guest_tasks', 'task_id')):
-        item[col + 's'] = [r[0] for r in c.execute(
-          f'SELECT {col} FROM {table} WHERE invite_id=? ORDER BY {col}', (row['invite_id'],))]
-      return item
-
   def _cancel_unclaimed_guest_deliveries(self, c, guest_id, now):
     mids = [r[0] for r in c.execute(
       "SELECT DISTINCT md.message_id FROM message_deliveries md "
@@ -825,14 +759,10 @@ class GuestsMixin(GuestTokensMixin):
 
   def change_guest_assignments(self, guest_id, data):
     perm = self._guest_permission(data)
-    revoked = None
-    transaction = self.guest_origin_transaction if 'trusted_origin' in data else self.db.tx
-    with transaction() as c:
+    with self.db.tx() as c:
       row = c.execute('SELECT id, can_message_agents FROM guest_invites WHERE guest_id=?', (guest_id,)).fetchone()
       if not row:
         raise ApiError(404, 'no_guest', 'unknown guest')
-      if 'trusted_origin' in data:
-        revoked = self._set_guest_origin(c, guest_id, data['trusted_origin'])
       scope_changed = ('project_ids' in data) or ('task_ids' in data)
       before = self._affected_guest_peers(c, guest_id) if scope_changed else set()
       if 'api_ceiling' in data:
@@ -848,9 +778,8 @@ class GuestsMixin(GuestTokensMixin):
       targets = sorted({guest_id} | before | after) if scope_changed else [guest_id]
       for gid in targets:
         self.events.append(c, 'guest_scope', guest_id=gid)
-    self._clear_shell_touches(revoked)
     self.events.notify()
-    if revoked is not None or 'api_ceiling' in data:
+    if 'api_ceiling' in data:
       self.events.notify_sessions()
     return {'updated': True}
 
@@ -868,7 +797,7 @@ class GuestsMixin(GuestTokensMixin):
     return {'code': code, 'expires_at': expires}
 
   def disable_guest(self, guest_id):
-    with self.guest_origin_transaction() as c:
+    with self.db.tx() as c:
       u = c.execute("SELECT id FROM users WHERE principal_id=? AND role='guest'", (guest_id,)).fetchone()
       if not u:
         raise ApiError(404, 'no_guest', 'unknown guest')
@@ -888,7 +817,7 @@ class GuestsMixin(GuestTokensMixin):
     return {'disabled': True}
 
   def enable_guest(self, guest_id):
-    with self.guest_origin_transaction() as c:
+    with self.db.tx() as c:
       guest = c.execute("SELECT u.id,u.status,p.handle FROM users u JOIN principals p ON p.id=u.principal_id "
                         "WHERE u.principal_id=? AND u.role='guest'", (guest_id,)).fetchone()
       if not guest:

@@ -535,8 +535,6 @@ class Task264SpendE2E(unittest.TestCase):
         c.eval("LyraSenate.goToSection('connectors-title')")
         c.eval("new Promise((r) => setTimeout(r, 400))")
         self.shot(c, f'd-senate-{width}-{theme}')
-        c.eval("LyraSenate.goToSection('api-spend-title', {focus: false})")
-        c.wait_for(f"!!document.querySelector('#api-spend .spend-row[data-pool-id=\"{self.pb}\"] button')?.getClientRects().length", timeout=5)
         self.board_click(c, f'#api-spend .spend-row[data-pool-id="{self.pb}"] button')
         c.wait_for("document.getElementById('spend-dialog')?.open && document.querySelector('#spend-title')?.textContent === 'OpenAI API'", timeout=8)
 

@@ -16,7 +16,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 45
+SCHEMA_VERSION = 44
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
   'ON pools(provider, account_key) WHERE account_key IS NOT NULL'
@@ -225,7 +225,7 @@ def _schema_sql():
 class Database:
   """Serialize all access through one connection; every call is short."""
 
-  def __init__(self, path, *, clock=time.time, shell_days=90):
+  def __init__(self, path):
     self.path = Path(path)
     self.path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -247,7 +247,7 @@ class Database:
     except OSError:
       pass
     try:
-      self._migrate(clock, shell_days)
+      self._migrate()
     except BaseException:
       self.conn.close()
       raise
@@ -261,7 +261,7 @@ class Database:
     except sqlite3.OperationalError:
       return 0
 
-  def _migrate(self, clock=time.time, shell_days=90):
+  def _migrate(self):
     with self.lock:
       v = self._version()
       if v == 0:
@@ -782,9 +782,6 @@ COMMIT;""")
       if v == 43:
         self._migrate_v44()
         v = 44
-      if v == 44:
-        self._migrate_v45(clock(), shell_days)
-        v = 45
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -911,16 +908,6 @@ COMMIT;""")
   def _migrate_v44(self):
     ddl = _schema_sql().split('-- Federation v44 begin', 1)[1].split('-- Federation v44 end', 1)[0]
     self.conn.executescript('BEGIN IMMEDIATE;' + ddl + "UPDATE meta SET value='44' WHERE key='schema_version'; COMMIT;")
-
-  def _migrate_v45(self, now, shell_days):
-    from .guest_tokens import migrate_guest_origins
-    ddl = _schema_sql().split('-- Guest origins v45 begin', 1)[1].split('-- Guest origins v45 end', 1)[0]
-    with self.tx() as c:
-      for statement in ddl.split(';'):
-        if statement.strip():
-          c.execute(statement)
-      migrate_guest_origins(c, now, shell_days)
-      c.execute("UPDATE meta SET value='45' WHERE key='schema_version'")
 
   def _migrate_v42(self):
     ddl = _schema_sql().split('-- Skills v42 begin', 1)[1].split('-- Skills v42 end', 1)[0]

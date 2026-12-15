@@ -814,59 +814,6 @@
     assert.eq(getComputedStyle(pic.querySelector('img.avatar-img')).borderRadius, '28%', 'the picture crops to the square');
   });
 
-  test('dom avatar: resolveImage resolves async URLs safely and role:null hides role coins (Task #321 B2)', function () {
-    var el = stage();
-    var resolvedSrc = '/static/avatars/route.png';
-    var stackSrc = '/static/avatars/gem.png';
-    var badResolved = [];
-    var badPerson = { id: 91, handle: 'bad', display_name: 'Bad Url', avatar: { image: '/api/v1/avatars/bad.png', icon: 'leaf' } };
-    var badAv = A.el(badPerson, 'xs', {
-      resolveImage: function () { badResolved.push(true); return 'javascript:alert(1)'; },
-    });
-    el.appendChild(badAv);
-    assert.eq(badResolved.length, 1);
-    assert.eq(badAv.querySelector('img.avatar-img'), null, 'rejects unsafe resolved URL schemes');
-
-    var roleHidden = A.el({ id: 92, handle: 'maya', kind: 'guest', display_name: 'Maya Lin' }, 'xs', { status: null, role: null });
-    var roleShown = A.el({ id: 93, handle: 'owen', kind: 'guest', display_name: 'Owen Park' }, 'xs', { status: null });
-    el.appendChild(roleHidden);
-    el.appendChild(roleShown);
-    assert.eq(roleHidden.querySelector('.avatar-role'), null, 'explicit role:null suppresses guest role coin');
-    assert.ok(roleShown.querySelector('.avatar-role.is-guest'), 'default guest keeps role coin');
-
-    var resolvePending;
-    var remote = { id: 94, handle: 'north', display_name: 'North Bot', avatar: { image: '/api/v1/avatars/abc123.png', icon: 'star' } };
-    var asyncAv = A.el(remote, 'md', {
-      status: null,
-      resolveImage: function () {
-        return new Promise(function (res) { resolvePending = res; });
-      },
-    });
-    el.appendChild(asyncAv);
-    assert.eq(asyncAv.querySelector('img.avatar-img'), null, 'fallback paints before async resolve');
-    assert.ok(asyncAv.style.backgroundColor !== '', 'background color paints immediately');
-
-    var detachedAv = A.el(remote, 'md', {
-      status: null,
-      resolveImage: function () { return Promise.resolve(resolvedSrc); },
-    });
-    var stackEl = A.stack([remote, { id: 95, handle: 'mate', display_name: 'Mate' }], 'xs', {
-      resolveImage: function () { return stackSrc; },
-    });
-    el.appendChild(stackEl);
-    assert.ok((stackEl.querySelector('.avatar img.avatar-img')?.getAttribute('src') || '').indexOf(stackSrc) >= 0, 'stack forwards resolveImage');
-
-    resolvePending(resolvedSrc);
-    return Promise.resolve().then(function () {
-      return Promise.resolve();
-    }).then(function () {
-      var img = asyncAv.querySelector('img.avatar-img');
-      assert.ok(img && asyncAv.classList.contains('has-image'), 'async resolved URL attaches img and has-image');
-      assert.ok((img.getAttribute('src') || '').indexOf(resolvedSrc) >= 0);
-      assert.eq(detachedAv.querySelector('img.avatar-img'), null, 'skips attaching when disconnected before resolution');
-    });
-  });
-
   test('dom avatar: 2xs inline glyph avoids textContent noise and retired omits presence dot (Task #46)', function () {
     var el = stage();
     var p = document.createElement('p');

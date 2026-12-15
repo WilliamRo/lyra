@@ -38,7 +38,7 @@ class GuestFederationBackendTests(ServerCase):
     super().tearDown()
 
   def test_schema_v44_migration_backup_and_downgrade(self):
-    self.assertEqual(SCHEMA_VERSION, 45)
+    self.assertEqual(SCHEMA_VERSION, 44)
     self.assertIn('saved_guest_orgs', backup.TABLES)
     o = self.owner()
     created = self.api(o, 'POST', 'federation/saved-orgs', {
@@ -77,8 +77,6 @@ class GuestFederationBackendTests(ServerCase):
       finally:
         dst.close()
 
-    self.assertEqual(load_script('downgrade_v45').main(
-      [str(copy_db), '--export', str(d / 'v45_export.json'), '--yes']), 0)
     script = load_script('downgrade_v44')
     export = d / 'v44_export.json'
     self.assertEqual(script.main([str(copy_db), '--export', str(export)]), 0)
@@ -119,7 +117,7 @@ class GuestFederationBackendTests(ServerCase):
     for _ in range(2):
       migrated = Database(copy_db)
       try:
-        self.assertEqual(migrated._version(), 45)
+        self.assertEqual(migrated._version(), 44)
         self.assertIsNotNone(migrated.one("SELECT 1 FROM sqlite_master WHERE name='saved_guest_orgs'"))
         migrated._migrate_v44()
         self.assertEqual(migrated.one('PRAGMA integrity_check')[0], 'ok')

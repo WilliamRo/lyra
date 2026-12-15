@@ -59,10 +59,8 @@ function renderSenateOrgMemory() {
   const sec = $('senate-org-memory-section');
   if (!sec) return;
   const visible = !isGuest() && !!S.board;
-  const wasUnavailable = sec.dataset.govUnavailable === '1';
-  sec.dataset.govUnavailable = visible ? '' : '1';
-  if (!visible) { sec.hidden = true; if (!wasUnavailable) window.LyraSenate?.syncNav?.(); return; }
-  if (wasUnavailable) window.LyraSenate?.syncNav?.();
+  sec.hidden = !visible;
+  if (!visible) return;
   ensureSenateOrgNotebook();
 }
 
@@ -173,7 +171,8 @@ function finishCharterJump() {
 function senateJumpToCharter(entryId) {
   SENATE_NB.charterJump = entryId != null ? { tier: 'senator', id: entryId } : null;
   renderSenate(false);
-  window.LyraSenate?.goToSection?.('roles-title', { focus: false });
+  const sec = $('role-charters-section');
+  if (sec) sec.scrollIntoView({ block: 'start', behavior: mqReduceMotion.matches ? 'auto' : 'smooth' });
   const chNb = ensureCharterNotebook();
   if (chNb && entryId != null) chNb.setJumpTarget(entryId);
 }
@@ -203,12 +202,8 @@ $('charter-migration-dismiss')?.addEventListener('click', () => {
 function renderRoles() {
   const sec = $('role-charters-section');
   const supported = !!(S.board && (S.board.charter_revisions || S.board.charter_counts));
-  if (sec) {
-    const wasUnavailable = sec.dataset.govUnavailable === '1';
-    sec.dataset.govUnavailable = supported ? '' : '1';
-    if (!supported) { sec.hidden = true; if (!wasUnavailable) window.LyraSenate?.syncNav?.(); return; }
-    if (wasUnavailable) window.LyraSenate?.syncNav?.();
-  } else if (!supported) return;
+  if (sec) sec.hidden = !supported;
+  if (!supported) return;
   renderCharterMigrationBanner();
   ensureCharterNotebook();
 }

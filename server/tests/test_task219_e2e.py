@@ -293,8 +293,6 @@ class Task219SkillsE2ETests(unittest.TestCase):
 
     # 4. Senate headings & Senator charter scope (#role-charter-panel): switch to Skills & expand.
     self.board_click(c, '[data-tab="senate"]')
-    c.wait_for("!!document.querySelector('#gov-nav .gov-link[data-section=\"roles-title\"]')", timeout=8)
-    self.board_click(c, '#gov-nav .gov-link[data-section="roles-title"]')
     c.wait_for("!!document.querySelector('#role-charter-panel .nb-layer-tab[data-layer=\"skills\"]')", timeout=8)
     self.assertEqual(c.eval("$('org-memory-title')?.textContent"), 'SPQR Knowledge')
     self.assertEqual(c.eval("$('roles-title')?.textContent"), 'Senator Knowledge')

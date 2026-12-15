@@ -86,16 +86,6 @@ CREATE TABLE IF NOT EXISTS guest_tokens (
 CREATE UNIQUE INDEX IF NOT EXISTS ix_guest_tokens_hash ON guest_tokens(token_hash) WHERE token_hash IS NOT NULL;
 -- Guest API v41 end
 
--- Guest origins v45 begin
-CREATE TABLE IF NOT EXISTS guest_shell_origins (
-  principal_id INTEGER PRIMARY KEY REFERENCES principals(id) ON DELETE CASCADE,
-  origin TEXT NOT NULL,
-  updated_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS ix_guest_shell_origins_origin ON guest_shell_origins(origin);
-CREATE INDEX IF NOT EXISTS ix_web_sessions_user_hash ON web_sessions(user_id, id_hash);
--- Guest origins v45 end
-
 -- Project/task grants are attached to the invitation before signup. Redemption
 -- binds that same grant set to a guest; editing it does not require new credentials.
 CREATE TABLE IF NOT EXISTS guest_invites (

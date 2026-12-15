@@ -1,8 +1,6 @@
 """Browser-managed Guest credentials & Guest Shell sessions. No agent seats, OAuth grants or cookies are minted here."""
 
-from contextlib import contextmanager
 import hashlib
-import re
 import select
 import socket
 import sqlite3
@@ -13,7 +11,7 @@ from urllib.parse import urlsplit
 
 from . import security
 from .config import TRUSTED_ORIGIN_CAP, normalize_trusted_origin, parse_trusted_origins_csv
-from .db import loads
+from .db import dumps, loads
 from .events import ApiError
 
 TRUSTED_ORIGINS_KEY = 'guest_trusted_origins'
@@ -39,11 +37,6 @@ def guest_shell_origin_hash(origin):
   return hashlib.sha256(origin.encode('utf-8')).hexdigest()[:16]
 
 
-def _session_origin_hash(sid):
-  match = re.fullmatch(r'gs:([0-9a-f]{16}):[0-9a-f]{64}', sid)
-  return match[1] if match else None
-
-
 def guest_shell_session_hash(origin, token):
   digest = hashlib.sha256(f'guest_shell:{origin}:{token}'.encode('utf-8')).hexdigest()
   return f'gs:{guest_shell_origin_hash(origin)}:{digest}'
@@ -66,42 +59,6 @@ def _metadata(row, *, last_used_at=None):
   return {'enabled': bool(row['enabled']), 'ceiling': row['ceiling'],
           'has_token': row['token_hash'] is not None, 'prefix': row['token_prefix'],
           'rotated_at': row['rotated_at'], 'last_used_at': last_used_at}
-
-
-def legacy_guest_origins(c):
-  row = c.execute('SELECT value FROM owner_prefs WHERE key=?', (TRUSTED_ORIGINS_KEY,)).fetchone()
-  parsed = loads(row['value'], []) if row else []
-  origins = set()
-  if isinstance(parsed, list):
-    for item in parsed:
-      try:
-        origins.add(normalize_trusted_origin(item))
-      except ValueError:
-        continue
-  return sorted(origins)
-
-
-def migrate_guest_origins(c, now, shell_days):
-  """Only a single live origin hash with one known legacy match proves a binding."""
-  legacy = legacy_guest_origins(c)
-  if not legacy or len(legacy) > TRUSTED_ORIGIN_CAP:
-    return
-  candidates = {}
-  for origin in legacy:
-    candidates.setdefault(guest_shell_origin_hash(origin), []).append(origin)
-  live = {}
-  for row in c.execute(
-      "SELECT u.principal_id,s.id_hash FROM web_sessions s JOIN users u ON u.id=s.user_id "
-      "JOIN principals p ON p.id=u.principal_id WHERE s.id_hash GLOB 'gs:*' "
-      "AND u.role='guest' AND u.status='active' AND p.kind='guest' AND p.status='admitted' "
-      "AND s.expires_at>=? AND s.created_at BETWEEN ? AND ?",
-      (now, now - min(shell_days, 90) * 86400, now)):
-    # Unknown or malformed live sessions cannot break a tie in favour of a known origin.
-    live.setdefault(row['principal_id'], set()).add(_session_origin_hash(row['id_hash']))
-  for gid, hashes in live.items():
-    matches = candidates.get(next(iter(hashes)), ()) if len(hashes) == 1 else ()
-    if len(matches) == 1:
-      c.execute('INSERT OR IGNORE INTO guest_shell_origins VALUES (?,?,?)', (gid, matches[0], now))
 
 
 class _GuestSseSlot:
@@ -130,8 +87,6 @@ class GuestTokensMixin:
     self._guest_sse_total = 0
     self._guest_last_used = {}
     self._shell_session_touches = {}
-    self._env_origins = frozenset(self._env_trusted_origins())
-    self._preflight_origins = self._active_guest_origins(self.db.conn)
 
   # --- org identity & trusted HTTPS origins --------------------------------
 
@@ -166,106 +121,99 @@ class GuestTokensMixin:
     except ValueError:
       return []
 
-  def _active_guest_origins(self, c):
-    # Unauthenticated OPTIONS reads this snapshot only. Each source (DB and env)
-    # has a separate cap so changing environment overrides never evicts a binding.
-    rows = c.execute(
-      "SELECT DISTINCT o.origin FROM guest_shell_origins o JOIN users u ON u.principal_id=o.principal_id "
-      "JOIN principals p ON p.id=o.principal_id WHERE u.role='guest' AND u.status='active' "
-      "AND p.kind='guest' AND p.status='admitted' LIMIT ?", (TRUSTED_ORIGIN_CAP + 1,)).fetchall()
-    if len(rows) > TRUSTED_ORIGIN_CAP:
-      raise RuntimeError('too many guest shell origins')
-    return self._env_origins.union(r[0] for r in rows)
+  def _stored_trusted_origins(self, conn=None):
+    sql = 'SELECT value FROM owner_prefs WHERE key=?'
+    row = conn.execute(sql, (TRUSTED_ORIGINS_KEY,)).fetchone() if conn is not None else self.db.one(sql, (TRUSTED_ORIGINS_KEY,))
+    if not row:
+      return []
+    parsed = loads(row['value'], [])
+    if not isinstance(parsed, list):
+      return []
+    out = []
+    seen = set()
+    for item in parsed:
+      try:
+        origin = normalize_trusted_origin(item)
+      except ValueError:
+        continue
+      if origin not in seen:
+        seen.add(origin)
+        out.append(origin)
+    return sorted(out)
 
-  @contextmanager
-  def guest_origin_transaction(self):
-    # Publish only committed membership, in commit order. Never authorize a principal from this cache.
-    with self.db.lock:
-      with self.db.tx() as c:
-        yield c
-        origins = self._active_guest_origins(c)
-      self._preflight_origins = origins
+  def _trusted_origins_view(self, conn=None):
+    db_origins = self._stored_trusted_origins(conn)
+    env_origins = self._env_trusted_origins()
+    origins = sorted(set(db_origins) | set(env_origins))[:TRUSTED_ORIGIN_CAP]
+    return {'origins': origins, 'db_origins': db_origins, 'env_origins': env_origins}
 
-  def is_trusted_guest_origin(self, raw_origin):
+  def trusted_guest_origins(self, conn=None):
+    return self._trusted_origins_view(conn)['origins']
+
+  def is_trusted_guest_origin(self, raw_origin, conn=None):
+    if not raw_origin:
+      return None
     try:
       canonical = normalize_trusted_origin(raw_origin, strict_header=True)
     except ValueError:
       return None
-    return canonical if canonical in self._preflight_origins else None
-
-  def guest_origin_allowed(self, c, gid, origin):
-    return origin in self._env_origins or c.execute(
-      'SELECT 1 FROM guest_shell_origins WHERE principal_id=? AND origin=?', (gid, origin)).fetchone() is not None
+    if canonical in set(self.trusted_guest_origins(conn)):
+      return canonical
+    return None
 
   def list_trusted_guest_origins(self):
-    with self.db.lock:
-      stored = legacy_guest_origins(self.db.conn)
-    return {'legacy': True, 'origins': sorted(self._env_origins.union(stored)),
-            'db_origins': stored, 'env_origins': sorted(self._env_origins)}
+    return self._trusted_origins_view()
 
-  @staticmethod
-  def _delete_guest_shell_sessions(c, gid):
-    users = "SELECT id FROM users WHERE principal_id=? AND role='guest'"
-    if not c.execute(users, (gid,)).fetchone():
-      raise ApiError(404, 'no_guest', 'unknown guest')
-    where = f"WHERE user_id IN ({users}) AND id_hash GLOB 'gs:*'"
-    hashes = [r[0] for r in c.execute('SELECT id_hash FROM web_sessions ' + where, (gid,))]
-    c.execute('DELETE FROM web_sessions ' + where, (gid,))
-    return hashes
-
-  def revoke_guest_shell_sessions(self, gid):
-    with self.db.tx() as c:
-      hashes = self._delete_guest_shell_sessions(c, gid)
-    self._clear_shell_touches(hashes)
-    self.events.notify_sessions()
-    return {'revoked_count': len(hashes), 'shell_sessions': {'active_count': 0, 'last_used_at': None}}
-
-  def _set_guest_origin(self, c, gid, raw):
+  def add_trusted_guest_origin(self, data):
+    if not isinstance(data, dict) or set(data) != {'origin'}:
+      raise ApiError(422, 'bad_origin', 'expected an origin field')
     try:
-      origin = normalize_trusted_origin(raw) if raw is not None else None
+      origin = normalize_trusted_origin(data['origin'])
     except ValueError as exc:
       raise ApiError(422, 'bad_origin', str(exc)) from None
-    prev = c.execute('SELECT origin FROM guest_shell_origins WHERE principal_id=?', (gid,)).fetchone()
-    if (prev[0] if prev else None) == origin:
-      return None
-    c.execute('DELETE FROM guest_shell_origins WHERE principal_id=?', (gid,))
-    if origin:
-      # Count distinct stored origins including disabled guests so re-enabling never exceeds the bound.
-      stored = {r[0] for r in c.execute('SELECT DISTINCT origin FROM guest_shell_origins')}
-      if len(stored | {origin}) > TRUSTED_ORIGIN_CAP:
-        raise ApiError(422, 'too_many_origins', f'at most {TRUSTED_ORIGIN_CAP} distinct guest origins allowed')
-      c.execute('INSERT INTO guest_shell_origins VALUES (?,?,?)', (gid, origin, self.now()))
-    return self._delete_guest_shell_sessions(c, gid)
-
-  def _shell_activity(self, c, bindings):
-    """Active sessions for just the requested page, including unflushed rolling touches."""
-    result = {gid: {'active_count': 0, 'last_used_at': None} for gid in bindings}
-    if not bindings:
-      return result
-    overrides = {guest_shell_origin_hash(o) for o in self._env_origins}
-    allowed = {gid: guest_shell_origin_hash(o) for gid, o in bindings.items() if o}
     now = self.now()
-    cutoff = now - min(int(self.settings.guest_shell_remember_days), 90) * 86400
-    ids = ','.join('?' for _ in bindings)
-    rows = c.execute(
-      "SELECT u.principal_id,s.id_hash,s.last_seen_at,s.expires_at FROM users u "
-      "JOIN principals p ON p.id=u.principal_id JOIN web_sessions s ON s.user_id=u.id "
-      f"WHERE u.principal_id IN ({ids}) AND u.role='guest' AND u.status='active' "
-      "AND p.kind='guest' AND p.status='admitted' AND s.id_hash GLOB 'gs:*' AND s.created_at>=?",
-      (*bindings, cutoff))
-    for gid, sid, seen, expires in rows:
-      origin_hash = _session_origin_hash(sid)
-      if not origin_hash or (origin_hash != allowed.get(gid) and origin_hash not in overrides):
-        continue
-      with self._guest_limit_lock:
-        touch = self._shell_session_touches.get(sid)
-        if touch:
-          seen, expires = max(seen, touch[0]), max(expires, touch[1])
-      if expires >= now:
-        item = result[gid]
-        item['active_count'] += 1
-        item['last_used_at'] = max(item['last_used_at'] or 0, seen)
-    return result
+    with self.db.tx() as c:
+      stored = self._stored_trusted_origins(c)
+      env_origins = set(self._env_trusted_origins())
+      if origin not in stored and origin not in env_origins:
+        combined = set(stored) | env_origins | {origin}
+        if len(combined) > TRUSTED_ORIGIN_CAP:
+          raise ApiError(422, 'too_many_origins', f'at most {TRUSTED_ORIGIN_CAP} trusted origins allowed')
+        stored = sorted(set(stored) | {origin})
+        c.execute(
+          'INSERT INTO owner_prefs(key, value, updated_at) VALUES (?, ?, ?) '
+          'ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at',
+          (TRUSTED_ORIGINS_KEY, dumps(stored), now),
+        )
+      view = self._trusted_origins_view(c)
+    return {'origin': origin, **view}
+
+  def remove_trusted_guest_origin(self, data):
+    if not isinstance(data, dict) or set(data) != {'origin'}:
+      raise ApiError(422, 'bad_origin', 'expected an origin field')
+    try:
+      origin = normalize_trusted_origin(data['origin'])
+    except ValueError as exc:
+      raise ApiError(422, 'bad_origin', str(exc)) from None
+    if origin in set(self._env_trusted_origins()):
+      raise ApiError(409, 'env_managed_origin',
+                     'origin is configured via LYRA_GUEST_TRUSTED_ORIGINS and cannot be removed from the UI')
+    prefix = f'gs:{guest_shell_origin_hash(origin)}:'
+    now = self.now()
+    with self.db.tx() as c:
+      stored = [o for o in self._stored_trusted_origins(c) if o != origin]
+      c.execute(
+        'INSERT INTO owner_prefs(key, value, updated_at) VALUES (?, ?, ?) '
+        'ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at',
+        (TRUSTED_ORIGINS_KEY, dumps(stored), now),
+      )
+      c.execute('DELETE FROM web_sessions WHERE id_hash LIKE ?', (prefix + '%',))
+      view = self._trusted_origins_view(c)
+    with self._guest_limit_lock:
+      for sid_hash in [k for k in self._shell_session_touches if k.startswith(prefix)]:
+        self._shell_session_touches.pop(sid_hash, None)
+    self.events.notify_sessions()
+    return {'origin': origin, **view}
 
   # --- debounced guest activity & lock-free throttles/caps -----------------
 
@@ -397,30 +345,31 @@ class GuestTokensMixin:
         "WHERE s.id_hash=? AND u.role='guest' AND u.status='active' AND p.kind='guest' AND p.status='admitted'",
         (sid_hash,),
       ).fetchone()
-      if not row or not self.guest_origin_allowed(self.db.conn, row['id'], approved):
-        self._charge_guest_invalid(ip)
-        raise invalid_guest_token()
-      if not allowed:
-        raise invalid_guest_token()
-      now = self.now()
-      hard_cap = row['session_created_at'] + min(int(self.settings.guest_shell_remember_days), 90) * 86400
-      eff_expires = min(row['session_expires_at'], hard_cap)
-      # Keep validation and touch under db.lock so a revocation cannot leave a late dirty entry.
+    if not row:
+      self._charge_guest_invalid(ip)
+      raise invalid_guest_token()
+    now = self.now()
+    hard_cap = row['session_created_at'] + min(int(self.settings.guest_shell_remember_days), 90) * 86400
+    eff_expires = min(row['session_expires_at'], hard_cap)
+    with self._guest_limit_lock:
+      touch = self._shell_session_touches.get(sid_hash)
+      if touch is not None:
+        eff_expires = max(eff_expires, min(touch[1], hard_cap))
+    if eff_expires < now:
+      self._charge_guest_invalid(ip)
+      raise invalid_guest_token()
+    if not allowed:
+      raise invalid_guest_token()
+    if not row['persistent']:
       with self._guest_limit_lock:
         touch = self._shell_session_touches.get(sid_hash)
-        if touch is not None:
-          eff_expires = max(eff_expires, min(touch[1], hard_cap))
         prev_seen = touch[0] if touch is not None else row['session_last_seen_at']
-        if eff_expires >= now and now - prev_seen >= GUEST_LAST_USED_STEP_SEC:
-          # Remembered sessions report activity too, but must never extend their expiry.
-          if not row['persistent']:
-            eff_expires = min(now + self.settings.session_idle_hours * 3600, hard_cap)
+        if prev_seen is None or now - prev_seen >= GUEST_LAST_USED_STEP_SEC:
+          new_exp = min(now + self.settings.session_idle_hours * 3600, hard_cap)
           first_dirty = touch[2] if touch is not None else now
           prev_db_exp = touch[3] if touch is not None else row['session_expires_at']
-          self._shell_session_touches[sid_hash] = [now, eff_expires, first_dirty, prev_db_exp]
-      if eff_expires < now:
-        self._charge_guest_invalid(ip)
-        raise invalid_guest_token()
+          self._shell_session_touches[sid_hash] = [now, new_exp, first_dirty, prev_db_exp]
+          eff_expires = max(eff_expires, new_exp)
     principal = dict(row)
     principal['shell_session_hash'] = sid_hash
     principal['shell_origin'] = approved
@@ -430,17 +379,17 @@ class GuestTokensMixin:
     return principal
 
   def guest_shell_session_valid(self, c, guest):
-    approved = guest.get('shell_origin')
-    sid_hash = guest.get('shell_session_hash')
-    if not approved or not sid_hash or _session_origin_hash(sid_hash) != guest_shell_origin_hash(approved):
+    approved = self.is_trusted_guest_origin(guest.get('shell_origin'), c)
+    if not approved:
       return False
-    if not self.guest_origin_allowed(c, guest['id'], approved):
+    sid_hash = guest.get('shell_session_hash')
+    if not sid_hash:
       return False
     row = c.execute(
       'SELECT s.persistent, s.created_at, s.expires_at '
       'FROM web_sessions s JOIN users u ON u.id=s.user_id JOIN principals p ON p.id=u.principal_id '
-      "WHERE s.id_hash=? AND p.id=? AND u.role='guest' AND u.status='active' AND p.kind='guest' AND p.status='admitted'",
-      (sid_hash, guest['id']),
+      "WHERE s.id_hash=? AND u.role='guest' AND u.status='active' AND p.kind='guest' AND p.status='admitted'",
+      (sid_hash,),
     ).fetchone()
     if not row:
       return False
