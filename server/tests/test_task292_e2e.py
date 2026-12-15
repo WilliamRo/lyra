@@ -94,6 +94,8 @@ class Task292Batch2E2E(unittest.TestCase):
         c.grant(self.proxy.base, ['clipboardReadWrite', 'clipboardSanitizedWrite'])
         self.board_signin(c, 'owner', guest=False)
         self.board_click(c, '[data-tab="guests"]')
+        c.wait_for(f"!!document.querySelector('{row_sel} .guest-row-toggle')", timeout=8)
+        self.board_click(c, f'{row_sel} .guest-row-toggle')
         c.wait_for(f"!!document.querySelector('{row_sel} .guest-api-select')", timeout=8)
         if (width, theme) == (1440, 'light'):
           # Initial defaults on first pass: Read only ceiling, No token, Revoke disabled, Rotate enabled.
@@ -121,6 +123,8 @@ class Task292Batch2E2E(unittest.TestCase):
           c.navigate(self.proxy.base + '/')
           c.wait_for("document.body?.dataset?.role === 'owner' && !document.querySelector('#main')?.hidden", timeout=8)
           self.board_click(c, '[data-tab="guests"]')
+          c.wait_for(f"!!document.querySelector('{row_sel} .guest-row-toggle')", timeout=6)
+          self.board_click(c, f'{row_sel} .guest-row-toggle')
           c.wait_for(f"document.querySelector({json.dumps(row_sel + ' .guest-api-select')})?.value === 'read_post'", timeout=6)
 
           # Rotate token -> one-time reveal + Copy + Dismiss + wipe + storage check.
@@ -501,6 +505,8 @@ class Task292Batch2E2E(unittest.TestCase):
     self.board_signin(oc, 'owner', guest=False)
     self.board_click(oc, '[data-tab="guests"]')
     row_sel = f'#guest-admin-content [data-guest-id="{alice_pid}"]'
+    oc.wait_for(f"!!document.querySelector('{row_sel} .guest-row-toggle')", timeout=6)
+    self.board_click(oc, f'{row_sel} .guest-row-toggle')
     oc.wait_for(f"!!document.querySelector('{row_sel} .guest-token-rotate')", timeout=6)
     oc.eval(f"""(() => {{
       const realFetch = window.fetch;
@@ -719,6 +725,9 @@ class Task292Batch2E2E(unittest.TestCase):
     self.board_click(oc, '[data-tab="guests"]')
     alice_row = f'#guest-admin-content [data-guest-id="{alice_pid}"]'
     bob_row = f'#guest-admin-content [data-guest-id="{bob_pid}"]'
+    oc.wait_for(f"!!document.querySelector('{alice_row} .guest-row-toggle') && !!document.querySelector('{bob_row} .guest-row-toggle')", timeout=8)
+    self.board_click(oc, f'{alice_row} .guest-row-toggle')
+    self.board_click(oc, f'{bob_row} .guest-row-toggle')
     oc.wait_for(f"!!document.querySelector('{alice_row} .guest-token-rotate') && !!document.querySelector('{bob_row} .guest-token-meta')", timeout=8)
     oc.eval(f"""(() => {{
       const realFetch = window.fetch;
@@ -758,6 +767,9 @@ class Task292Batch2E2E(unittest.TestCase):
     soc = self._browser(1440, 900, 'light', '/')
     self.board_signin(soc, 'owner', guest=False)
     self.board_click(soc, '[data-tab="guests"]')
+    soc.wait_for(f"!!document.querySelector('{alice_row} .guest-row-toggle') && !!document.querySelector('{bob_row} .guest-row-toggle')", timeout=8)
+    self.board_click(soc, f'{alice_row} .guest-row-toggle')
+    self.board_click(soc, f'{bob_row} .guest-row-toggle')
     soc.wait_for(f"!!document.querySelector('{alice_row} .guest-token-rotate') && !!document.querySelector('{bob_row} .guest-api-select')", timeout=8)
     soc.eval(f"""(() => {{
       const realFetch = window.fetch;

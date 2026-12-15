@@ -508,6 +508,173 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for("!!document.querySelector('#compose-attachments .staged-image img') && !document.getElementById('compose-send').disabled")
     self.assertEqual(c.eval("document.querySelectorAll('#compose-attachments .file-chip').length"), 0)
 
+  def draft_with_uploads(self, *, restore=False):
+    c = self.file_composer()
+    c.wait_for("S.msgs.some(canReply)")
+    mid = c.eval("""startReply(S.msgs.find(canReply));
+      $('compose-body').value = 'Keep this caption';
+      $('compose-body').dispatchEvent(new Event('input'));
+      pickNotes('first.txt', 'keep.txt'); S.replyTo.id""")
+    c.wait_for("S.staged.length === 2 && !$('compose-send').disabled")
+    if restore:
+      qa_shots._start(c, self.proxy.base)
+      c.eval("__qa.open('Dario')")
+      c.wait_for("S.staged.length === 2 && S.staged.every(i => i.restored && !i.checking) && S.replyTo")
+    c.eval("""window.draftIds = () => S.staged.map(item => item.image?.id);
+      window.action = label => [...$('compose-error').querySelectorAll('button')].find(b => b.textContent === label);
+      window.attempts = []; window.probes = [];
+      const request = window.fetch;
+      window.fetch = (url, opts) => {
+        if (String(url).includes('?metadata=1')) probes.push(String(url));
+        if (opts?.method === 'POST' && String(url).endsWith('/reply')) {
+          attempts.push(JSON.parse(opts.body));
+          if (window.failOnce) { window.failOnce = false; throw new TypeError('offline'); }
+        }
+        return request(url, opts);
+      }; true""")
+    return c, mid, c.eval('draftIds()')
+
+  def expire_upload(self, aid, *, keep_row=False):
+    app = self.board.app
+    with app.db.tx() as db:
+      if keep_row:
+        path = db.execute('SELECT storage_relpath FROM attachments WHERE id=?', (aid,)).fetchone()[0]
+        (app.settings.attachments_path / path).unlink()
+      else:
+        db.execute('UPDATE attachments SET created_at=0 WHERE id=?', (aid,))
+        app.sweep_orphan_attachments(db, app.now())
+
+  def assert_recovered_reply(self, c, mid, ids):
+    self.assertEqual(c.eval("[$('compose-body').value, S.replyTo.id, draftIds()]"), ['Keep this caption', mid, ids])
+    self.assertEqual(c.eval("""(() => {
+      const d = store.drafts.load(draftKey()); return [d.text, d.replyToId, d.attachments.map(a => a.id)];
+    })()"""), ['Keep this caption', mid, ids])
+    c.eval("$('compose-send').click()")
+    c.wait_for("!S.sending && !$('compose-body').value && !S.staged.length && !S.optimistic.length")
+    db = self.board.app.db
+    sent = db.all('SELECT id, reply_to_id FROM messages WHERE body=?', ('Keep this caption',))
+    self.assertEqual([row['reply_to_id'] for row in sent], [mid])
+    self.assertEqual([row[0] for row in db.all('SELECT attachment_id FROM message_attachments WHERE message_id=? '
+                                                'ORDER BY position', (sent[0]['id'],))], ids)
+
+  def test_expired_draft_reattaches_only_missing_files_in_order(self):
+    c, mid, _ = self.draft_with_uploads()
+    self.pick_png(c, 'screenshot.png')
+    c.wait_for("S.staged.length === 3 && !$('compose-send').disabled")
+    ids = c.eval('draftIds()')
+    self.expire_upload(ids[0])
+    self.expire_upload(ids[2])
+    c.eval("$('compose-send').click()")
+    c.wait_for("!!action('Reattach missing files')")
+    self.assertCountEqual(c.eval('probes'), [f'/api/v1/attachments/{i}?metadata=1' for i in ids])
+    self.assertNotIn('keep.txt', c.eval("$('compose-error').textContent"))
+    self.assertEqual(c.eval('draftIds()'), ids)
+    c.eval("action('Reattach missing files').click()")
+    c.wait_for("!S.sending && !S.optimistic.length")
+    updated = c.eval('draftIds()')
+    self.assertEqual(c.eval('S.staged.map(i => i.name)'), ['first.txt', 'keep.txt', 'screenshot.png'])
+    self.assertEqual(updated[1], ids[1])
+    self.assertTrue({updated[0], updated[2]}.isdisjoint(ids))
+    self.assertEqual(c.eval('attempts.length'), 1)
+    self.assert_recovered_reply(c, mid, updated)
+
+  def test_expired_draft_retry_confirms_removal_of_gone_file(self):
+    c, mid, ids = self.draft_with_uploads()
+    c.eval("window.failOnce = true; $('compose-send').click()")
+    c.wait_for("!!document.querySelector('.msg.local .is-send_failed')")
+    self.expire_upload(ids[0], keep_row=True)
+    c.eval("document.querySelector('.msg.local .is-send_failed .rc-btn').click()")
+    c.wait_for("!!action('Remove missing files')")
+    self.assertTrue(c.eval('attempts[0].client_msg_id === attempts[1].client_msg_id'))
+    c.eval("""window.confirm = text => { window.question = text; return false; };
+              action('Remove missing files').click()""")
+    self.assertIn('first.txt', c.eval('window.question'))
+    self.assertEqual(c.eval('draftIds()'), ids)
+    c.eval("window.confirm = () => true; action('Remove missing files').click()")
+    self.assertEqual(c.eval('attempts.length'), 2)
+    self.assert_recovered_reply(c, mid, ids[1:])
+
+  def test_expired_draft_picker_after_reload(self):
+    c, mid, ids = self.draft_with_uploads(restore=True)
+    self.expire_upload(ids[0])
+    c.eval("$('compose-send').click()")
+    c.wait_for("!!action('Reattach missing files')")
+    c.eval("""HTMLInputElement.prototype.click = function () { window.picker = this; };
+      action('Reattach missing files').click(); true""")
+    self.assertEqual(c.eval('picker.type'), 'file')
+    self.assertEqual(c.eval('draftIds()'), ids)
+    c.eval("""const data = new DataTransfer(); data.items.add(new File(['new'], 'new.txt'));
+      picker.files = data.files; picker.dispatchEvent(new Event('change')); true""")
+    c.wait_for("!S.sending && !S.optimistic.length && S.staged[0].name === 'new.txt'")
+    updated = c.eval('draftIds()')
+    self.assertNotEqual(updated[0], ids[0])
+    self.assertEqual(updated[1:], ids[1:])
+    self.assert_recovered_reply(c, mid, updated)
+
+  def test_expired_draft_keeps_uncertain_uploads_and_recovers_after_upload_error(self):
+    c, mid, ids = self.draft_with_uploads()
+    self.expire_upload(ids[0])
+    # A generic 404 from an intermediary does not authorize dropping a file.
+    self.proxy.qa.fail_held(f'/api/v1/attachments/{ids[1]}', status=404, method='GET').set()
+    c.eval("$('compose-send').click()")
+    c.wait_for("!!action('Reattach missing files')")
+    self.assertNotIn('keep.txt', c.eval("$('compose-error').textContent"))
+    self.proxy.qa.fail_held('/api/v1/attachments', method='POST').set()
+    c.eval("action('Reattach missing files').click()")
+    c.wait_for("!S.sending && !!action('Reattach missing files')")
+    self.assertEqual(c.eval('draftIds()'), ids)
+    c.eval("action('Reattach missing files').click()")
+    c.wait_for("!S.sending && !S.optimistic.length")
+    updated = c.eval('draftIds()')
+    self.assertEqual(updated[1:], ids[1:])
+    self.assert_recovered_reply(c, mid, updated)
+
+  def test_expired_draft_late_repair_cannot_change_another_chat(self):
+    c, _, ids = self.draft_with_uploads()
+    self.expire_upload(ids[0])
+    c.eval("$('compose-send').click()")
+    c.wait_for("!!action('Reattach missing files')")
+    release = self.proxy.qa.hold_next('/api/v1/attachments', method='POST')
+    try:
+      c.eval("window.beforeKey = draftKey(); action('Reattach missing files').click()")
+      c.wait_for("S.sending && !!document.querySelector('.msg.local')")
+      self.assertTrue(c.eval("__qa.open('Claude')"))
+      c.wait_for("draftKey() && draftKey() !== beforeKey && !S.staged.length")
+      c.eval("$('compose-body').value = 'Another draft'; $('compose-body').dispatchEvent(new Event('input'))")
+    finally:
+      release.set()
+    c.wait_for("!S.sending")
+    self.assertEqual(c.eval("[$('compose-body').value, draftIds(), $('compose-error').textContent]"),
+                     ['Another draft', [], ''])
+    self.assertEqual(c.eval('store.drafts.load(beforeKey).attachments.map(a => a.id)'), ids)
+    self.assertEqual(c.eval('attempts.length'), 1)
+
+  def test_failed_bubble_retry_preserves_newer_uploads_and_reply_edits(self):
+    c, _, ids = self.draft_with_uploads()
+    c.eval("window.failOnce = true; $('compose-send').click()")
+    c.wait_for("!!document.querySelector('.msg.local .is-send_failed')")
+    c.eval("""$('reply-to').querySelector('button').click();
+      [...$('compose-attachments').querySelectorAll('.file-remove')].forEach(b => b.click());
+      pickNotes('later.txt'); true""")
+    c.wait_for("S.staged.length === 1 && !$('compose-send').disabled")
+    later = c.eval('draftIds()')
+    c.eval("document.querySelector('.msg.local .is-send_failed .rc-btn').click()")
+    c.wait_for("!S.sending && !S.optimistic.length")
+    self.assertEqual(c.eval('attempts[1].attachment_ids'), ids)
+    self.assertEqual(c.eval("[$('compose-body').value, S.replyTo, draftIds()]"), ['Keep this caption', None, later])
+    self.assertEqual(c.eval('store.drafts.load(draftKey()).attachments.map(a => a.id)'), later)
+
+  def test_network_retry_preserves_draft_id_with_valid_attachments(self):
+    c, mid, ids = self.draft_with_uploads()
+    c.eval("window.failOnce = true; $('compose-send').click()")
+    c.wait_for("!!document.querySelector('.msg.local .is-send_failed')")
+    self.assertFalse(c.eval("!!action('Remove missing files')"))
+    self.assert_recovered_reply(c, mid, ids)
+    self.assertEqual(c.eval('probes'), [])
+    attempts = c.eval('attempts')
+    self.assertEqual(len(attempts), 2)
+    self.assertEqual(attempts[0], attempts[1])
+
   def test_restored_draft_removes_only_cleaned_up_file(self):
     c = self.file_composer()
     c.eval("""const caption = document.getElementById('compose-body'); caption.value = 'Keep this caption';
@@ -1979,6 +2146,8 @@ class WiredBoardTests(unittest.TestCase):
           c.wait_for("!$('task-dialog').open")
           # 5. Guests tab controls.
           self.board_click(c, '[data-tab=guests]')
+          c.wait_for("!!document.querySelector('#guest-admin-content .guest-invite-toggle')")
+          self.board_click(c, '#guest-admin-content .guest-invite-toggle')
           c.wait_for("!!document.querySelector('form .grant-project-row .grant-toggle')")
           save_shot(c, f'phone-guests-{theme}')
           guests = c.eval("""(() => {
@@ -1993,14 +2162,14 @@ class WiredBoardTests(unittest.TestCase):
           self.assertEqual(guests['overflow'], 0)
           self.assertEqual(guests['toggle'], 34)
           self.assertEqual(guests['actions'], [34, 34, 34])
-          self.assertEqual(guests['submit'], 34)
+          self.assertGreaterEqual(guests['submit'], 44)
           # 6. Agents & Senate filter/tab controls.
           self.board_click(c, '[data-tab=agents]')
           c.wait_for("!!document.querySelector('#pane-agents .seg-btn')")
           self.assertTrue(all(hh == 30 for hh in c.eval("[...document.querySelectorAll('#pane-agents .seg-btn')].map(e=>Math.round(e.getBoundingClientRect().height))")))
           self.board_click(c, '[data-tab=senate]')
           c.wait_for("!!document.querySelector('#gov-nav .gov-link')")
-          self.assertTrue(all(hh == 34 for hh in c.eval("[...document.querySelectorAll('#gov-nav .gov-link')].map(e=>Math.round(e.getBoundingClientRect().height))")))
+          self.assertTrue(all(hh >= 44 for hh in c.eval("[...document.querySelectorAll('#gov-nav .gov-link')].map(e=>Math.round(e.getBoundingClientRect().height))")))
           self.assertEqual(c.console_problems(), [])
         finally:
           c.close()
@@ -2855,6 +3024,8 @@ class WiredBoardTests(unittest.TestCase):
         c.navigate(self.proxy.base)
         c.wait_for("!!document.querySelector('#roster .agent')")
         self.board_click(c,'[data-tab=guests]')
+        c.wait_for("!!document.querySelector('#guest-admin-content .guest-invite-toggle')")
+        self.board_click(c,'#guest-admin-content .guest-invite-toggle')
         c.wait_for("!!document.querySelector('.grant-project-row')")
         toggle='.grant-project-row .grant-toggle:not(:disabled)'
         c.eval(f"document.querySelector('{toggle}').focus()")
@@ -2891,6 +3062,8 @@ class WiredBoardTests(unittest.TestCase):
           c.navigate(self.proxy.base)
           c.wait_for("!!document.querySelector('#roster .agent')")
           self.board_click(c, '[data-tab=guests]')
+          c.wait_for("!!document.querySelector('#guest-admin-content .guest-invite-toggle')")
+          self.board_click(c, '#guest-admin-content .guest-invite-toggle')
           c.wait_for("document.querySelectorAll('form .grant-project-row').length >= 8")
           # Real right-edge tap on the disclosure button must expand without checking the project.
           edge = c.eval("""(() => {
@@ -3050,45 +3223,57 @@ class WiredBoardTests(unittest.TestCase):
             c.navigate(self.proxy.base)
             c.wait_for("!!document.querySelector('#roster .agent')")
             self.board_click(c, '[data-tab=guests]')
-            c.wait_for("document.querySelector('.guest-disclosure')?.getAttribute('aria-label')==='Show disabled accounts, 2'")
+            c.wait_for("document.querySelector('[data-guest-status=\"disabled\"]')?.textContent === 'Disabled (2)'")
             c.eval("window.confirm=()=>true")
             def capture(state):
-              c.eval("document.querySelector('.guest-disclosure').closest('section').scrollIntoView({block:'start',behavior:'instant'})")
+              c.eval("document.querySelector('.guest-accounts').scrollIntoView({block:'start',behavior:'instant'})")
               self.assertTrue(c.eval('document.documentElement.scrollWidth <= innerWidth+1'))
               output = os.environ.get('LYRA_QA_SHOTS')
               if output:
                 Path(output).mkdir(exist_ok=True, parents=True)
                 c.screenshot(str(Path(output) / f'dg-{state}-{width}-{theme}.png'))
-            c.eval("document.querySelector('.guest-disclosure').scrollIntoView({block:'center'})")
+            c.eval("document.querySelector('.guest-status-seg').scrollIntoView({block:'center'})")
             capture('collapsed')
-            self.assertEqual(c.eval("document.querySelector('.guest-disclosure').offsetHeight"), 34 if width < 640 else (44 if width < 960 else 38))
-            c.eval("document.querySelector('.guest-disclosure').focus()")
-            self.press(c, 'Enter', 'Enter', 13, '\r')
-            c.wait_for("document.activeElement.getAttribute('aria-expanded')==='true'")
-            self.assertEqual(c.eval("document.querySelectorAll('#guest-disabled-list button').length"), 2)
-            self.assertIn('Disabled today', c.eval("document.querySelector('#guest-disabled-list').innerText"))
+            if width < 960:
+              self.assertGreaterEqual(c.eval("document.querySelector('[data-guest-status=\"disabled\"]').getBoundingClientRect().height"), 44)
+            c.eval("document.querySelector('[data-guest-status=\"active\"]').focus()")
+            self.press(c, 'ArrowRight', 'ArrowRight', 39, '')
+            c.wait_for("document.querySelector('[data-guest-status=\"disabled\"]').getAttribute('aria-checked')==='true' && document.querySelectorAll('.guest-list .guest-card.is-disabled').length === 2")
+            self.assertEqual(c.eval("document.querySelectorAll('.guest-list .guest-card').length"), 2)
+            self.assertIn('Disabled today', c.eval("document.querySelector('.guest-list').innerText"))
+            self.board_click(c, row('disabled-guest') + ' .guest-row-toggle')
+            c.wait_for(f"!!document.querySelector('{row('disabled-guest')} .guest-enable')")
             capture('expanded')
-            self.press(c, ' ', 'Space', 32, ' ')
-            c.wait_for("document.activeElement.getAttribute('aria-expanded')==='false'")
-            self.board_click(c, row('bob') + ' .danger')
-            c.wait_for("document.activeElement.classList.contains('guest-disclosure') && document.activeElement.getAttribute('aria-label')==='Show disabled accounts, 3'")
+            self.eval_seg = "document.querySelector('[data-guest-status=\"disabled\"]').focus()"
+            c.eval(self.eval_seg)
+            self.press(c, 'ArrowLeft', 'ArrowLeft', 37, '')
+            c.wait_for("document.querySelector('[data-guest-status=\"active\"]').getAttribute('aria-checked')==='true'")
+            c.wait_for(f"!!document.querySelector('{row('bob')} .guest-row-toggle')")
+            self.board_click(c, row('bob') + ' .guest-row-toggle')
+            c.wait_for(f"!!document.querySelector('{row('bob')} .guest-disable')")
+            self.board_click(c, row('bob') + ' .guest-disable')
+            c.wait_for("document.querySelector('[data-guest-status=\"disabled\"]')?.textContent === 'Disabled (3)' && document.activeElement.dataset.guestStatus === 'disabled'")
             self.assertEqual(c.eval("document.querySelector('#guest-admin-status').textContent"),
-                             'bob disabled. The account is under disabled accounts.')
+                             'bob disabled. Switch to Disabled to view or re-enable.')
             capture('disable')
-            self.board_click(c, '.guest-disclosure')
+            self.board_click(c, '[data-guest-status="disabled"]')
+            c.wait_for(f"!!document.querySelector('{row('bob')} .guest-row-toggle')")
+            self.board_click(c, row('bob') + ' .guest-row-toggle')
+            c.wait_for("!!document.querySelector('[aria-label=\"Re-enable bob\"]')")
             self.board_click(c, '[aria-label="Re-enable bob"]')
-            c.wait_for(f"document.activeElement.matches('{row('bob')} .guest-edit')")
+            c.wait_for(f"document.activeElement.matches('{row('bob')} .guest-row-toggle')")
             self.assertEqual(c.eval("document.querySelector('#guest-admin-status').textContent"), 'bob re-enabled. They can sign in again.')
-            self.assertEqual(c.eval("document.querySelector('.guest-disclosure').getAttribute('aria-label')"), 'Hide disabled accounts, 2')
+            self.assertEqual(c.eval("document.querySelector('[data-guest-status=\"disabled\"]').textContent"), 'Disabled (2)')
             for name in ('alice', 'bob'):
-              self.board_click(c, row(name) + ' .danger')
-              c.wait_for("!!document.querySelector(" + json.dumps(f'[aria-label="Re-enable {name}"]') + ")")
-            self.board_click(c, '.guest-disclosure')
-            self.assertIn('No active guest accounts.', c.eval("document.querySelector('#guest-admin-content').innerText"))
+              self.board_click(c, row(name) + ' .guest-row-toggle')
+              c.wait_for(f"!!document.querySelector('{row(name)} .guest-disable')")
+              self.board_click(c, row(name) + ' .guest-disable')
+              c.wait_for(f"!document.querySelector('{row(name)}')")
+            c.wait_for("document.querySelector('.guest-empty')?.textContent.includes('No active guest accounts.')")
             capture('empty')
             for name in people:
               owner.call('POST', account(name) + '/enable', {})
-            c.wait_for("!document.querySelector('.guest-disclosure')", timeout=10)
+            c.wait_for("document.querySelector('[data-guest-status=\"disabled\"]')?.textContent === 'Disabled (0)'", timeout=10)
             self.assertEqual(c.console_problems(), [])
           finally:
             c.close()
@@ -3100,16 +3285,18 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for("!!document.querySelector('#roster .agent')")
     self.board_click(c, '[data-tab=guests]')
     c.wait_for("document.querySelector('#guest-admin-content').innerText.includes('No guest accounts yet.')")
-    self.assertFalse(c.eval("!!document.querySelector('.guest-disclosure')"))
+    self.assertEqual(c.eval("document.querySelector('[data-guest-status=\"disabled\"]')?.textContent"), 'Disabled (0)')
     self.board.seed_guests()
     self.board.join('disabled-guest', 'Replacement', 'qa-host', 'test')
-    c.wait_for("!!document.querySelector('.guest-disclosure')")
-    self.board_click(c, '.guest-disclosure')
+    c.wait_for("document.querySelector('[data-guest-status=\"disabled\"]')?.textContent === 'Disabled (1)'")
+    self.board_click(c, '[data-guest-status="disabled"]')
+    c.wait_for("!!document.querySelector('.guest-list .guest-card .guest-row-toggle')")
+    self.board_click(c, '.guest-list .guest-card .guest-row-toggle')
+    c.wait_for("!!document.querySelector('[aria-label=\"Re-enable disabled-guest\"]')")
     self.board_click(c, '[aria-label="Re-enable disabled-guest"]')
     c.wait_for("document.querySelector('#guest-admin-status').textContent.includes('the name disabled-guest is now in use.')")
-    self.assertEqual(c.eval("document.querySelector('.guest-disclosure').getAttribute('aria-label')"),
-                     'Hide disabled accounts, 1')
-    self.assertEqual(c.eval("document.querySelector('#guest-disabled-list .pill').textContent"), 'Disabled')
+    self.assertEqual(c.eval("document.querySelector('[data-guest-status=\"disabled\"]').textContent"), 'Disabled (1)')
+    self.assertEqual(c.eval("document.querySelector('.guest-list .pill').textContent"), 'Disabled')
 
   def test_passive_guest_scope_keeps_owner_draft_and_focus(self):
     people = self.board.seed_guests()['people']
@@ -3120,14 +3307,18 @@ class WiredBoardTests(unittest.TestCase):
       c.navigate(self.proxy.base)
       c.wait_for("!!document.querySelector('#roster .agent')")
       self.board_click(c, '[data-tab=guests]')
-      c.wait_for("!!document.querySelector('.guest-disclosure')")
+      c.wait_for("!!document.querySelector('#guest-admin-content .guest-invite-toggle')")
       tabs.append(c)
     acting, watching = tabs
+    self.board_click(watching, '#guest-admin-content .guest-invite-toggle')
+    watching.wait_for("!!document.querySelector('.guest-fields input')")
     watching.eval("const name=document.querySelector('.guest-fields input'); name.focus(); name.value='Unsent invitation'")
     acting.eval('window.confirm=()=>true')
     pid = people['bob'][1]['principal_id']
-    self.board_click(acting, f'[data-guest-id="{pid}"] .danger')
-    watching.wait_for("document.querySelector('.guest-disclosure')?.getAttribute('aria-label')==='Show disabled accounts, 2'", timeout=10)
+    self.board_click(acting, f'[data-guest-id="{pid}"] .guest-row-toggle')
+    acting.wait_for(f"!!document.querySelector('[data-guest-id=\"{pid}\"] .guest-disable')")
+    self.board_click(acting, f'[data-guest-id="{pid}"] .guest-disable')
+    watching.wait_for("document.querySelector('[data-guest-status=\"disabled\"]')?.textContent === 'Disabled (2)'", timeout=10)
     self.assertEqual(watching.eval("document.activeElement.value"), 'Unsent invitation')
     self.assertEqual(watching.eval("document.querySelector('#guest-admin-status').textContent"), '')
 
@@ -3138,7 +3329,9 @@ class WiredBoardTests(unittest.TestCase):
     c=self.guest_browser(proxy.base,390,844,'dark','/')
     self.board_signin(c,'owner',guest=False)
     self.board_click(c,'[data-tab=guests]')
-    c.wait_for("document.querySelectorAll('#guest-admin-content .admin-section').length===4")
+    c.wait_for("!!document.querySelector('#guest-admin-content .guest-invite-toggle')")
+    self.board_click(c,'#guest-admin-content .guest-invite-toggle')
+    c.wait_for("!document.querySelector('#guest-admin-content .guest-invite')?.hidden && !!document.querySelector('#guest-admin-content .guest-open-disclosure')")
     c.grant(proxy.base,['clipboardReadWrite','clipboardSanitizedWrite'])
     form='#guest-admin-content form '
     c.eval("document.querySelector('.guest-fields input').value='Workshop'")
@@ -3158,14 +3351,19 @@ class WiredBoardTests(unittest.TestCase):
     invites=self.board.owner.call('GET','/api/v1/admin/guests')['invites']
     invite=next(i for i in invites if i['label']=='Workshop')
     self.assertEqual(invite['task_ids'],[fixture['task']['id']])
+    self.board_click(c, '.guest-open-disclosure')
     row=f'[data-invite-id="{invite["invite_id"]}"]'
+    c.wait_for(f"!!document.querySelector('{row}')")
     self.assertIn('1 task',c.eval(f"document.querySelector('{row}').textContent"))
     c.eval("window.confirm=()=>true")
     self.board_click(c,row+' button.danger')
     c.wait_for(f"!document.querySelector('{row}')")
     account=f'[data-guest-id="{fixture["people"]["bob"][1]["principal_id"]}"]'
-    self.board_click(c,account+' button.ghost')
+    self.board_click(c,account+' .guest-row-toggle')
+    c.wait_for(f"!!document.querySelector('{account} .guest-edit')")
+    self.board_click(c,account+' .guest-edit')
     picker=account+' .guest-access-editor'
+    c.wait_for(f"!!document.querySelector('{picker} .grant-picker')")
     c.eval(f"[...document.querySelectorAll('{picker} button')].find(b=>b.textContent==='Expand all').click()")
     self.assertTrue(c.eval(f"document.querySelector('{picker} .is-covered input').disabled && document.querySelector('{picker} .is-covered input').checked"))
     c.eval(f"[...document.querySelectorAll('{picker} button')].find(b=>b.textContent==='Collapse all').click()")
@@ -3192,7 +3390,7 @@ class WiredBoardTests(unittest.TestCase):
     self.assertIn('/guest#reset',c.eval('navigator.clipboard.readText()'))
     self.board_click(c,account+' button.danger')
     g.wait_for("!document.querySelector('#login').hidden && document.querySelector('#login-error').textContent.includes('Your guest access ended.')", timeout=8)
-    c.wait_for(f"!document.querySelector('{account} button')")
+    c.wait_for(f"!document.querySelector('{account}')")
     self.assertTrue(c.eval("document.documentElement.scrollWidth<=innerWidth+1"))
 
   def test_guest_account_row_action_layout_and_alignment(self):
@@ -3215,37 +3413,32 @@ class WiredBoardTests(unittest.TestCase):
       }
       const layoutCols = getComputedStyle(document.querySelector('.guests-layout')).gridTemplateColumns.trim().split(/\\s+/).filter(Boolean).length;
       const cols = getComputedStyle(content).gridTemplateColumns.trim().split(/\\s+/).filter(Boolean).length;
-      const rows = [...document.querySelectorAll('#pane-guests .guest-accounts .list-row')].map(row => {
-        const rr = row.getBoundingClientRect();
-        const cs = getComputedStyle(row);
-        const innerW = row.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
-        const av = row.querySelector('.avatar').getBoundingClientRect();
-        const grow = row.querySelector('.grow').getBoundingClientRect();
-        const pill = row.querySelector('.pill').getBoundingClientRect();
-        const actEl = row.querySelector('.guest-row-actions');
-        const act = actEl.getBoundingClientRect();
-        const edEl = row.querySelector('.guest-access-editor');
+      const rows = [...document.querySelectorAll('#pane-guests .guest-list .guest-card')].map(card => {
+        const rr = card.getBoundingClientRect();
+        const cs = getComputedStyle(card);
+        const toggle = card.querySelector('.guest-row-toggle');
+        const tr = toggle.getBoundingClientRect();
+        const av = toggle.querySelector('.avatar').getBoundingClientRect();
+        const main = toggle.querySelector('.guest-row-main').getBoundingClientRect();
+        const pill = toggle.querySelector('.pill').getBoundingClientRect();
+        const panel = card.querySelector('.guest-panel');
+        const pr = panel && !panel.hidden ? panel.getBoundingClientRect() : null;
+        const edEl = card.querySelector('.guest-access-editor');
         const ed = edEl && edEl.childElementCount ? edEl.getBoundingClientRect() : null;
-        const btns = [...actEl.querySelectorAll(':scope > button')].map(b => {
+        const btns = panel && !panel.hidden ? [...panel.querySelectorAll('button')].map(b => {
           const br = b.getBoundingClientRect();
-          const range = document.createRange();
-          range.selectNodeContents(b);
-          return {
-            text: b.textContent,
-            top: br.top, bottom: br.bottom, left: br.left, right: br.right, width: br.width, height: br.height,
-            textRects: range.getClientRects().length,
-          };
-        });
+          return { text: b.textContent, top: br.top, bottom: br.bottom, left: br.left, right: br.right, width: br.width, height: br.height };
+        }) : [];
         return {
-          id: row.dataset.guestId,
-          disabled: row.classList.contains('is-disabled'),
-          sw: row.scrollWidth, cw: row.clientWidth, innerW,
-          rowRightBound: rr.right - (parseFloat(cs.paddingRight) || 0),
+          id: card.dataset.guestId,
+          disabled: card.classList.contains('is-disabled'),
+          sw: card.scrollWidth, cw: card.clientWidth,
           rect: { left: rr.left, right: rr.right, top: rr.top, bottom: rr.bottom },
+          toggle: { left: tr.left, right: tr.right, top: tr.top, bottom: tr.bottom, height: tr.height },
           avatar: { left: av.left, right: av.right, bottom: av.bottom },
-          growWidth: grow.width,
+          mainWidth: main.width,
           pill: { left: pill.left, right: pill.right, top: pill.top, bottom: pill.bottom, height: pill.height },
-          act: { left: act.left, right: act.right, top: act.top, bottom: act.bottom, height: act.height },
+          panel: pr ? { left: pr.left, right: pr.right, top: pr.top, width: pr.width } : null,
           ed: ed ? { left: ed.left, right: ed.right, top: ed.top, width: ed.width } : null,
           btns,
         };
@@ -3253,54 +3446,24 @@ class WiredBoardTests(unittest.TestCase):
       return { paneCw: pane.clientWidth, paneSw: pane.scrollWidth, layoutCols, cols, overflow, rows };
     })()"""
 
-    def assert_rows(data, wide, width, mobile, expected_active_btns):
+    def assert_rows(data, wide, width, mobile):
       self.assertEqual(data['overflow'], [])
       self.assertLessEqual(data['paneSw'], data['paneCw'] + 1)
       self.assertEqual(data['cols'], 1)
-      self.assertEqual(data['layoutCols'], 2 if data['paneCw'] >= 720 else 1)
+      self.assertEqual(data['layoutCols'], 2 if width >= 960 else 1)
       if width == 1270 and wide:
         self.assertGreaterEqual(data['paneCw'], 1240)
         self.assertLess(data['paneCw'], 1265)
-      active_rows = [r for r in data['rows'] if not r['disabled']]
-      disabled_rows = [r for r in data['rows'] if r['disabled']]
-      self.assertGreaterEqual(len(active_rows), 3)
-      self.assertGreaterEqual(len(disabled_rows), 1)
-      max_btn_h = 38 if mobile else 36
-      for r in active_rows:
+      self.assertGreaterEqual(len(data['rows']), 3)
+      for r in data['rows']:
         self.assertLessEqual(r['sw'], r['cw'] + 1)
-        self.assertEqual([b['text'] for b in r['btns']], expected_active_btns)
-        heights = [b['height'] for b in r['btns']]
-        self.assertLessEqual(max(heights) - min(heights), 1.0)
-        tops = [b['top'] for b in r['btns']]
-        for i, b in enumerate(r['btns']):
-          self.assertEqual(b['textRects'], 1)
-          self.assertLessEqual(b['height'], max_btn_h)
+        self.assertGreaterEqual(r['toggle']['height'], 48)
+        self.assertGreaterEqual(r['mainWidth'], 80)
+        for b in r['btns']:
+          if mobile:
+            self.assertGreaterEqual(b['height'], 44)
           self.assertGreaterEqual(b['left'], r['rect']['left'] - 1)
           self.assertLessEqual(b['right'], r['rect']['right'] + 1)
-          if b['top'] < r['avatar']['bottom'] - 1:
-            self.assertGreater(b['left'], r['avatar']['right'] - 1)
-          if i and not mobile:
-            self.assertGreaterEqual(b['left'], r['btns'][i - 1]['right'] - 1)
-        if not mobile:
-          self.assertLessEqual(max(tops) - min(tops), 1.5)
-        if wide or width == 1440:
-          self.assertGreaterEqual(r['act']['left'], r['pill']['right'] - 1)
-        if wide:
-          self.assertGreaterEqual(r['growWidth'], 140)
-      if wide or width == 1440:
-        lefts = [r['act']['left'] for r in active_rows]
-        rights = [r['act']['right'] for r in active_rows]
-        self.assertLessEqual(max(lefts) - min(lefts), 1.5)
-        self.assertLessEqual(max(rights) - min(rights), 1.5)
-      for r in disabled_rows:
-        self.assertLessEqual(r['sw'], r['cw'] + 1)
-        self.assertEqual([b['text'] for b in r['btns']], ['Re-enable'])
-        b = r['btns'][0]
-        self.assertEqual(b['textRects'], 1)
-        self.assertLessEqual(b['height'], max_btn_h)
-        if wide or width == 1440:
-          self.assertGreaterEqual(r['act']['left'], r['pill']['right'] - 1)
-          self.assertLessEqual(abs(r['act']['right'] - active_rows[0]['act']['right']), 2.0)
 
     scenarios = [
         (1440, 900, False, 'light', True),
@@ -3320,16 +3483,16 @@ class WiredBoardTests(unittest.TestCase):
           c.navigate(self.proxy.base)
           c.wait_for("!!document.querySelector('#roster .agent')")
           self.board_click(c, '[data-tab=guests]')
-          c.wait_for("document.querySelectorAll('#pane-guests .guest-accounts .list-row').length >= 3 && !!document.querySelector('.guest-disclosure')")
+          c.wait_for("document.querySelectorAll('#pane-guests .guest-list .guest-card').length >= 3 && !!document.querySelector('[data-guest-status=\"disabled\"]')")
           if wide and c.eval("document.querySelector('#sidebar-toggle')?.getAttribute('aria-expanded')") == 'true':
             self.board_click(c, '#sidebar-toggle')
             c.wait_for("document.querySelector('#layout').classList.contains('sidebar-collapsed')")
-          self.board_click(c, '.guest-disclosure')
-          c.wait_for("!!document.querySelector('#guest-disabled-list .list-row')")
           c.eval("document.fonts.ready.then(()=>true)")
           data = c.eval(measure_js)
-          assert_rows(data, wide, width, mobile, ['Edit access', 'Message', 'Reset code', 'Disable'])
+          assert_rows(data, wide, width, mobile)
           if (wide and width == 1440 and theme == 'light') or (mobile and theme == 'dark'):
+            self.board_click(c, f'[data-guest-id="{alice_id}"] .guest-row-toggle')
+            c.wait_for(f"!!document.querySelector('[data-guest-id=\"{alice_id}\"] .guest-edit')")
             edit_sel = f'[data-guest-id="{alice_id}"] .guest-edit'
             self.board_click(c, edit_sel)
             c.wait_for(f"!!document.querySelector('[data-guest-id=\"{alice_id}\"] .guest-access-editor .grant-picker')")
@@ -3337,14 +3500,14 @@ class WiredBoardTests(unittest.TestCase):
             self.assertEqual(ed_data['overflow'], [])
             alice_row = next(r for r in ed_data['rows'] if str(r['id']) == str(alice_id))
             self.assertIsNotNone(alice_row['ed'])
-            self.assertGreaterEqual(alice_row['ed']['top'], alice_row['act']['bottom'] - 1)
-            self.assertLessEqual(abs(alice_row['ed']['width'] - alice_row['innerW']), 4.0)
+            self.assertGreaterEqual(alice_row['ed']['top'], alice_row['toggle']['bottom'] - 1)
+            self.assertLessEqual(alice_row['ed']['width'], alice_row['panel']['width'] + 1)
             self.board_click(c, f'[data-guest-id="{alice_id}"] .guest-access-editor button.quiet')
             c.wait_for(f"!document.querySelector('[data-guest-id=\"{alice_id}\"] .guest-access-editor .grant-picker')")
           if wide and width == 1440 and theme == 'light':
             c.eval("window.LyraGuestAdmin.open(api, S.board.projects, null, { onMessage: null })")
-            c.wait_for("!document.querySelector('#pane-guests .guest-message') && !!document.querySelector('#guest-disabled-list .list-row')")
-            assert_rows(c.eval(measure_js), True, 1440, False, ['Edit access', 'Reset code', 'Disable'])
+            c.wait_for(f"!document.querySelector('#pane-guests .guest-message') && !!document.querySelector('[data-guest-id=\"{alice_id}\"] .guest-panel')")
+            assert_rows(c.eval(measure_js), True, 1440, False)
           self.assertEqual(c.console_problems(), [])
         finally:
           c.close()
@@ -3401,17 +3564,17 @@ class WiredBoardTests(unittest.TestCase):
             c.wait_for("!!document.querySelector('#roster .agent')")
             c.wait_for(f"effectiveTheme() === '{theme}'")
             self.board_click(c, '[data-tab=guests]')
-            c.wait_for(f"!!document.querySelector('{trigger}')")
+            c.wait_for("!!document.querySelector('#guest-admin-content .guest-invite-toggle')")
             if width == 1440 and c.eval("document.querySelector('#sidebar-toggle').getAttribute('aria-expanded')") == 'true':
               self.board_click(c, '#sidebar-toggle')
               c.wait_for("document.querySelector('#layout').classList.contains('sidebar-collapsed')", timeout=8)
             self.assertFalse(c.eval("!!document.querySelector('#guest-admin-content input[type=date]')"))
-            self.board_click(c, '.guest-disclosure')
-            for row, png in ((account, active_png), (f'[data-guest-id="{disabled_id}"]', disabled_png)):
-              img = f"document.querySelector('{row} img.avatar-img')"
-              url = avatar_prefix + hashlib.sha256(png).hexdigest()[:16] + '.png'
-              c.wait_for(f"{img}?.naturalWidth > 0 && {img}.getAttribute('src') === {json.dumps(url)}")
-
+            # Verify active + disabled guest avatars and active expanded disable button bounds.
+            img_a = f"document.querySelector('{account} img.avatar-img')"
+            url_a = avatar_prefix + hashlib.sha256(active_png).hexdigest()[:16] + '.png'
+            c.wait_for(f"{img_a}?.naturalWidth > 0 && {img_a}.getAttribute('src') === {json.dumps(url_a)}")
+            self.board_click(c, account + ' .guest-row-toggle')
+            c.wait_for(f"!!document.querySelector('{account} button.danger')")
             self.assertTrue(c.eval(f"""(() => {{
               const row = document.querySelector('{account}');
               const button = row.querySelector('button.danger');
@@ -3422,6 +3585,14 @@ class WiredBoardTests(unittest.TestCase):
               return bounds.right <= Math.min(row.getBoundingClientRect().right, paneRight, innerWidth) + 1
                 && button.contains(document.elementFromPoint(bounds.right - 3, bounds.top + bounds.height / 2));
             }})()"""))
+            self.board_click(c, '[data-guest-status="disabled"]')
+            img_d = f"document.querySelector('[data-guest-id=\"{disabled_id}\"] img.avatar-img')"
+            url_d = avatar_prefix + hashlib.sha256(disabled_png).hexdigest()[:16] + '.png'
+            c.wait_for(f"{img_d}?.naturalWidth > 0 && {img_d}.getAttribute('src') === {json.dumps(url_d)}")
+            self.board_click(c, '[data-guest-status="active"]')
+            c.wait_for(f"!!document.querySelector('{account}')")
+            self.board_click(c, '#guest-admin-content .guest-invite-toggle')
+            c.wait_for(f"!!document.querySelector('{trigger}')")
             if shots:
               c.screenshot(str(Path(shots) / f'guest-admin-{width}-{theme}.png'))
 
@@ -3508,6 +3679,7 @@ class WiredBoardTests(unittest.TestCase):
             self.assertEqual(next(i['expires_at'] for i in invites if i['label'] == name), expiry)
 
             if (width, theme) == (390, 'dark'):
+              c.eval("document.querySelector('#guest-admin-content .guest-invite-toggle').click()")
               original = f"document.querySelector('{account}')"
               c.eval(f"window.initialGuestRow = {original}")
               alice.call('PATCH', '/api/v1/me/avatar', {'image': None, 'icon': 'star', 'color': 'teal'})
@@ -4129,6 +4301,10 @@ class WiredBoardTests(unittest.TestCase):
     guest_id = self.board.seed_guests()['people']['alice'][1]['principal_id']
     for index in range(18):
       owner.call('POST', '/api/v1/admin/guests/invites', {'label': f'Scroll invite {index}'})
+      owner.call('POST', '/api/v1/admin/invites', {'display_name': f'Scroll open {index}', 'handle': f'scroll-o-{index}'})
+    for index in range(8):
+      rev_agent = self.board.join(f'revscroll{index}', f'Revoked {index}', 'mac-mini.local', 'openai', checkin=False)
+      owner.call('POST', f'/api/v1/admin/principals/{rev_agent.pid}/revoke', {})
     for width, height in ((390, 844), (1440, 900)):
       with self.subTest(width=width):
         chrome = Chrome().open_page(width, height, mobile=width == 390)
@@ -4136,10 +4312,21 @@ class WiredBoardTests(unittest.TestCase):
           qa_shots._start(chrome, self.proxy.base)
           for tab in ('senate', 'guests'):
             chrome.eval(f"document.querySelector('.tab[data-tab={tab}]').click()")
-            target = '#senate-status.has-consul' if tab == 'senate' else '#guest-admin-content .admin-section'
-            chrome.wait_for(f"document.querySelector('{target}')?.offsetHeight > 0")
+            target = '#invites' if tab == 'senate' else '#guest-admin-content .admin-section'
+            if tab == 'senate':
+              chrome.wait_for("!!document.querySelector('#gov-nav .gov-link[data-section=\"invite-title\"]')")
+              self.board_click(chrome, '#gov-nav .gov-link[data-section="invite-title"]')
+              chrome.wait_for("document.querySelector('#invites')?.offsetHeight > 0")
+              chrome.wait_for("document.querySelectorAll('#invites .invite-table tr').length >= 2 && document.querySelectorAll('#revoked button').length >= 2")
+            else:
+              chrome.wait_for(f"document.querySelector('{target}')?.offsetHeight > 0")
+              chrome.wait_for("!!document.querySelector('#guest-admin-content .guest-open-disclosure')")
+              self.board_click(chrome, '#guest-admin-content .guest-invite-toggle')
+              self.board_click(chrome, '#guest-admin-content .guest-open-disclosure')
+              chrome.wait_for("!document.querySelector('#guest-open-invites-panel').hidden")
             initial = chrome.eval(f"""(() => {{
-              let node=document.querySelector('{target}');
+              const pane = document.getElementById('pane-{tab}');
+              let node = pane || document.querySelector('{target}');
               while (node && (!/(auto|scroll)/.test(getComputedStyle(node).overflowY)
                      || node.scrollHeight <= node.clientHeight)) node=node.parentElement;
               window.paneScroller=node || document.scrollingElement;
@@ -4155,8 +4342,8 @@ class WiredBoardTests(unittest.TestCase):
               project_ids = [self.board.project_id] if width == 390 else []
               owner.call('PATCH', f'/api/v1/admin/guests/{guest_id}', {'project_ids': project_ids, 'task_ids': []})
               chrome.eval("LyraGuestAdmin.refresh()")
-              expected = 'Route audit (all tasks)' if project_ids else 'No access'
-              chrome.wait_for(f"""document.querySelector('[data-guest-id="{guest_id}"] .grow .muted').textContent === {json.dumps(expected)}""")
+              expected = '1 project' if project_ids else 'No access'
+              chrome.wait_for(f"""document.querySelector('[data-guest-id="{guest_id}"] .guest-row-summary')?.textContent === {json.dumps(expected)}""")
             self.assertEqual(chrome.eval("paneScroller.scrollTop"), initial)
           self.assertEqual(chrome.console_problems(), [])
         finally:
@@ -4756,7 +4943,7 @@ class WiredBoardTests(unittest.TestCase):
       self.assertTrue(chrome.eval("document.getElementById('senate-servers').hidden"))
       self.assertEqual(chrome.eval("senateTab()"), 'governance')
       groups = chrome.eval("[...document.querySelectorAll('#gov-nav-list .gov-nav-group')].map(el => el.textContent)")
-      self.assertEqual(groups, ['People', 'Knowledge', 'Infrastructure', 'Rules'])
+      self.assertEqual(groups, ['Agent', 'Knowledge', 'Infrastructure', 'Rules'])
       expected = set(self.proxy.qa.expected)
       self.assertEqual([p for p in chrome.console_problems() if not any(e in p for e in expected)], [])
     finally:
@@ -5639,9 +5826,8 @@ class WiredBoardTests(unittest.TestCase):
       chrome.close()
 
   def test_governance_jump_bar_fits_a_360_px_phone_and_jumps_without_motion_when_reduced(self):
-    """Task #31 on a 360 px phone with reduced motion and real taps: the Governance jump bar fits with 44 px
-    links and scrolls sideways; a tap jumps at once (no smooth scrolling) to the section, focuses its heading,
-    marks the link current and keeps it in view on the bar."""
+    """Task #321 switch-style nav on a 360 px phone with real taps: the Governance pill bar fits with >= 44 px
+    tabs, shows inline gold captions, switches panels, marks aria-selected, and keeps the active tab in view."""
     chrome = Chrome().open_page(360, 780, mobile=True, dpr=2)
     try:
       chrome.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-reduced-motion', 'value': 'reduce'}]})
@@ -5653,12 +5839,14 @@ class WiredBoardTests(unittest.TestCase):
         const bar = document.getElementById('gov-nav-list'); const nav = document.getElementById('gov-nav').getBoundingClientRect();
         return { left: nav.left, right: nav.right, scrolls: bar.scrollWidth > bar.clientWidth,
                  heights: [...bar.querySelectorAll('.gov-link')].map((a) => a.getBoundingClientRect().height),
+                 captionsVisible: [...bar.querySelectorAll('.gov-nav-group')].every((g) => getComputedStyle(g).display !== 'none'),
                  page: document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1 }; })())"""))
       self.assertTrue(fit['left'] >= 0 and fit['right'] <= 360, fit)
       self.assertTrue(fit['scrolls'], 'the bar scrolls sideways')
-      self.assertTrue(all(33.5 <= hh <= 35 for hh in fit['heights']), fit['heights'])
+      self.assertTrue(all(hh >= 43.5 for hh in fit['heights']), fit['heights'])
+      self.assertTrue(fit['captionsVisible'], 'inline mobile group captions are visible')
       self.assertTrue(fit['page'], 'no page overflow')
-      # Review: the pane itself must not scroll sideways (3 px from the bar at 390, 8 px from Storage at 360).
+      # Review: the pane itself must not scroll sideways at 360 or 390 px.
       for width in (360, 390):
         chrome.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 780, 'deviceScaleFactor': 2, 'mobile': True})
         time.sleep(0.3)
@@ -5667,28 +5855,21 @@ class WiredBoardTests(unittest.TestCase):
         self.assertLessEqual(pane[0], pane[1] + 1, f'{width} px: the Senate pane scrolls sideways {pane}')
       chrome.send('Emulation.setDeviceMetricsOverride', {'width': 360, 'height': 780, 'deviceScaleFactor': 2, 'mobile': True})
       time.sleep(0.3)
-      # Bring "Lyra Server Storage" into view on the bar, then tap it.
-      # The first mark (when the pane shows) brings "The Senate" into view; swipe only after it.
-      chrome.wait_for("!!document.querySelector('#gov-nav [aria-current=\"location\"]')", timeout=3)
+      # Swipe "Lyra Server Storage" into view on the bar, then tap it to switch tabpanel.
+      chrome.wait_for("!!document.querySelector('#gov-nav [aria-selected=\"true\"]')", timeout=3)
       time.sleep(0.3)
       chrome.eval("document.getElementById('gov-nav-list').scrollLeft = 1e6, true")
-      # A board refresh while the reader swipes must not pull the bar back to the current link.
-      chrome.eval("typeof renderSenate === 'function' && renderSenate(), true")   # a classic script: a global function
+      chrome.eval("typeof renderSenate === 'function' && renderSenate(), true")
       time.sleep(0.6)
       self.assertGreater(chrome.eval("document.getElementById('gov-nav-list').scrollLeft"), 0, 'the swiped bar stays put')
       pt = chrome.eval("""(() => { const a = document.querySelector('#gov-nav .gov-link[data-section="storage-title"]');
         const r = a.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()""")
       chrome.tap(**pt)
-      chrome.wait_for("document.activeElement && document.activeElement.id === 'storage-title'", timeout=3)
-      # Reduced motion: the jump is immediate, so the heading is already near the top of the pane.
-      top = chrome.eval("Math.round(document.getElementById('storage-title').getBoundingClientRect().top"
-                        " - document.getElementById('pane-senate').getBoundingClientRect().top)")
-      at_bottom = chrome.eval("(() => { const p = document.getElementById('pane-senate'); return p.scrollTop + p.clientHeight >= p.scrollHeight - 2; })()")
-      self.assertTrue(top < 140 or at_bottom, f'the heading is at the top (or the pane at its end): {top}')
-      self.assertEqual(chrome.eval("document.querySelector('#gov-nav [aria-current=\"location\"]').dataset.section"), 'storage-title')
+      chrome.wait_for("!document.getElementById('storage-title').closest('section').hidden", timeout=3)
+      self.assertEqual(chrome.eval("document.querySelector('#gov-nav [aria-selected=\"true\"]').dataset.section"), 'storage-title')
       self.assertTrue(chrome.eval("""(() => { const bar = document.getElementById('gov-nav-list').getBoundingClientRect();
-        const a = document.querySelector('#gov-nav [aria-current]').getBoundingClientRect();
-        return a.left >= bar.left - 1 && a.right <= bar.right + 1; })()"""), 'the current link is in view')
+        const a = document.querySelector('#gov-nav [aria-selected="true"]').getBoundingClientRect();
+        return a.left >= bar.left - 1 && a.right <= bar.right + 1; })()"""), 'the selected tab is in view')
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()
@@ -6645,7 +6826,7 @@ class WiredBoardTests(unittest.TestCase):
                 " s.senateTab = 'governance'; localStorage.setItem('lyra.ui.v2.state', JSON.stringify(s)); return true; })()")
     chrome.navigate(self.proxy.base + '/')
     chrome.wait_for("document.querySelectorAll('#senators .senator-row').length >= 1"
-                    " && !document.getElementById('role-charters-section').hidden"
+                    " && document.querySelectorAll('#gov-nav .gov-link').length >= 7"
                     " && !!document.querySelector('#role-charter-panel .nb-add-btn')", timeout=20)
     chrome.eval("window.confirm = () => true, true")
 
@@ -6653,6 +6834,7 @@ class WiredBoardTests(unittest.TestCase):
     chrome = Chrome().open_page(1440, 900)
     self.addCleanup(chrome.close)
     self.open_governance(chrome)
+    self.board_click(chrome, '#gov-nav .gov-link[data-section="storage-title"]')
     chrome.wait_for("Number.isInteger(storageSnapshot?.data?.messages_count)")
     before = chrome.eval("storageSnapshot.data.messages_count")
     chrome.eval("storageSnapshot.readAt = Date.now() - 31000")
@@ -6752,6 +6934,8 @@ class WiredBoardTests(unittest.TestCase):
     chrome = Chrome().open_page(1440, 900)
     try:
       self.open_governance(chrome)
+      self.board_click(chrome, '#gov-nav .gov-link[data-section="senators-title"]')
+      chrome.wait_for("!document.getElementById('senators').closest('section').hidden", timeout=4)
       gem, kimi = self.board.ids['gem'], self.board.ids['kimi']
       rows = chrome.eval("[...document.querySelectorAll('#senators .senator-row')].map((r) => ({ id: +r.dataset.senatorId,"
                          " tip: r.dataset.tip || '', remove: !!r.querySelector('button.danger') }))")
@@ -6887,13 +7071,14 @@ class WiredBoardTests(unittest.TestCase):
       mouse_click(chrome, '.senate-wing.is-right')
       chrome.wait_for("!document.querySelector('.select-menu') && document.getElementById('seat-pop').hidden"
                       " && document.activeElement === document.getElementById('seat-add')", timeout=3)
-      # A press on a control (the SPQR Add note button, below the scene) keeps the focus it gives.
+      # A press on a control (a nav tab beside the scene) closes the popover without moving focus back to the badge.
       chrome.eval("document.querySelector('.senate-count.is-consul').click(), true")
-      mouse_click(chrome, '#senate-org-memory-host .nb-add-btn')
+      mouse_click(chrome, '#gov-nav .gov-link[data-section="org-memory-title"]')
       chrome.wait_for("document.getElementById('badge-pop').hidden", timeout=3)
-      time.sleep(0.6)
-      self.assertTrue(chrome.eval("document.querySelector('#senate-org-memory-host .nb-add-form .nb-textarea') === document.activeElement"
-                                  " || document.querySelector('#senate-org-memory-host .nb-add-btn') === document.activeElement"))
+      time.sleep(0.2)
+      self.assertEqual(chrome.eval("document.activeElement.dataset?.section || ''"), 'org-memory-title')
+      self.board_click(chrome, '#gov-nav .gov-link[data-section="senate-title"]')
+      chrome.wait_for("!document.getElementById('senate-title').closest('section').hidden", timeout=3)
       chrome.eval("document.getElementById('senate-title').scrollIntoView({ block: 'center' }), true")
       # The seat popover: Tab inside it is a no-op (no Unread list), and the same outside-press rule applies.
       chrome.eval("document.getElementById('seat-add').click(), true")
@@ -6944,7 +7129,9 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(route, ['badge-ink', 'badge-save', 'badge-save', 'badge-ink'])
       self.press(chrome, 'Escape', 'Escape', 27, '')
       chrome.wait_for("document.getElementById('badge-pop').hidden", timeout=3)
-      # Appoint Senator form: the same pick-to-Appoint route.
+      # Appoint Senator form: the same pick-to-Appoint route (under Senators tab).
+      self.board_click(chrome, '#gov-nav .gov-link[data-section="senators-title"]')
+      chrome.wait_for("!document.getElementById('senators').closest('section').hidden", timeout=3)
       chrome.eval("document.getElementById('senator-add').click(), true")
       chrome.wait_for("!document.getElementById('senator-form').hidden", timeout=3)
       self.assertEqual(chrome.eval(active), 'trigger:senator-form')
@@ -6958,21 +7145,23 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(chrome.eval(active), 'trigger:senator-form')
       self.press(chrome, 'Escape', 'Escape', 27, '')
       chrome.wait_for("document.getElementById('senator-form').hidden && document.activeElement === document.getElementById('senator-add')", timeout=3)
-      # A board refresh rebuilds the counts, the "+", Dismiss and the Senators bench; focus stays on the same control
-      # (jobs #4849: it used to drop to <body>, so Esc's return to a badge could be lost to a refresh).
-      # The counts and the "+" are updated in place (the same node); Dismiss and the Senators bench are rebuilt and
-      # focus returns to the same control.
+      # A board refresh rebuilds the counts, the "+", Dismiss and the Senators bench; focus stays on the same control.
       kept = {}
-      for sel in ('.senate-count.is-senator', '.senate-count.is-consul', '#seat-add', '#senate-status .consul-dismiss', '#senator-add'):
+      kept['#senator-add'] = chrome.eval("(() => { document.querySelector('#senator-add').focus(); const was = document.activeElement;"
+                                         " renderSenate(); const now = document.activeElement;"
+                                         " return now === document.querySelector('#senator-add') ? (now === was ? 'same node' : 'refocused') : 'lost'; })()")
+      # Appoint Senator is a native button inside a list item.
+      self.assertEqual(self.ax_role(chrome, '#senator-add'), 'button')
+      self.assertEqual(self.ax_role(chrome, '.senator-add-item'), 'listitem')
+      self.assertEqual(self.ax(chrome, '#senator-add'), (False, 'Appoint Senator'))
+      self.board_click(chrome, '#gov-nav .gov-link[data-section="senate-title"]')
+      chrome.wait_for("!document.getElementById('senate-title').closest('section').hidden", timeout=3)
+      for sel in ('.senate-count.is-senator', '.senate-count.is-consul', '#seat-add', '#senate-status .consul-dismiss'):
         kept[sel] = chrome.eval(f"(() => {{ document.querySelector('{sel}').focus(); const was = document.activeElement;"
                                 f" renderSenate(); const now = document.activeElement;"
                                 f" return now === document.querySelector('{sel}') ? (now === was ? 'same node' : 'refocused') : 'lost'; }})()")
       self.assertEqual(kept, {'.senate-count.is-senator': 'same node', '.senate-count.is-consul': 'same node', '#seat-add': 'same node',
                               '#senate-status .consul-dismiss': 'refocused', '#senator-add': 'refocused'})
-      # Appoint Senator is a native button inside a list item.
-      self.assertEqual(self.ax_role(chrome, '#senator-add'), 'button')
-      self.assertEqual(self.ax_role(chrome, '.senator-add-item'), 'listitem')
-      self.assertEqual(self.ax(chrome, '#senator-add'), (False, 'Appoint Senator'))
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()
@@ -6993,6 +7182,8 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(hits, [True, True], '44 px hit areas on the count badges')
       self.assertTrue(chrome.eval("(() => { const [a, b] = [...document.querySelectorAll('button.senate-count')].map((e) => e.getBoundingClientRect());"
                                   " return a.right + 5 < b.left - 5; })()"), 'the two hit areas do not overlap')
+      self.board_click(chrome, '#gov-nav .gov-link[data-section="senators-title"]')
+      chrome.wait_for("!document.getElementById('senators').closest('section').hidden", timeout=3)
       chrome.eval("document.getElementById('senator-add').scrollIntoView({ block: 'center' }), document.getElementById('senator-add').click(), true")
       chrome.wait_for("document.activeElement === document.getElementById('senator-agent')", timeout=3)
       self.assertEqual(chrome.console_problems(), [])
@@ -7090,10 +7281,14 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(chrome.eval("document.querySelector('#role-charter-panel .nb-root')?.getAttribute('aria-label')"), 'Senator notes')
 
       # Inline Approve on proposed SPQR entry.
+      self.board_click(chrome, '#gov-nav .gov-link[data-section="org-memory-title"]')
+      chrome.wait_for("!document.getElementById('senate-org-memory-section').hidden", timeout=3)
       self.board_click(chrome, f'#senate-org-memory-host .nb-row[data-memory-id="{prop["id"]}"] .nb-approve-btn')
       chrome.wait_for(f"!!document.querySelector('#senate-org-memory-host .nb-row[data-memory-id=\"{prop['id']}\"]:not(.proposed)')", timeout=8)
 
-      # Open Add composer, enter multi-paragraph bullets, test secret_like 422 keeping draft, then Split & save.
+      # Open Add composer on Senator Knowledge, enter multi-paragraph bullets, test secret_like 422 keeping draft, then Split & save.
+      self.board_click(chrome, '#gov-nav .gov-link[data-section="roles-title"]')
+      chrome.wait_for("!document.getElementById('role-charters-section').hidden", timeout=3)
       self.board_click(chrome, '#role-charter-panel .nb-add-btn')
       chrome.wait_for("!!document.querySelector('#role-charter-panel .nb-add-form .nb-textarea')", timeout=3)
       chrome.eval("(() => { const t = document.querySelector('#role-charter-panel .nb-add-form .nb-textarea');"
@@ -7210,6 +7405,7 @@ class WiredBoardTests(unittest.TestCase):
             try:
               c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
               self.open_governance(c)
+              self.board_click(c, '#gov-nav .gov-link[data-section="roles-title"]')
               c.wait_for("!document.getElementById('charter-migration-banner').hidden", timeout=5)
               self.assertIn('2 entries', c.eval("document.getElementById('charter-migration-text').textContent"))
               c.wait_for(f"!!document.querySelector('#role-charter-panel .nb-row[data-memory-id=\"{note['id']}\"]')", timeout=8)
@@ -7657,6 +7853,8 @@ class WiredBoardTests(unittest.TestCase):
           qa_shots._start(chrome, self.proxy.base)
           self.assertFalse(chrome.eval(f"S.board.needs_you.some(w => w.message_id === {mid})"))
           chrome.eval("setTab('senate'); setSenateTab('governance')")
+          chrome.wait_for("!!window.LyraSenate?.goToSection && document.querySelectorAll('#gov-nav .gov-link').length >= 1")
+          chrome.eval("window.LyraSenate.goToSection('policy-hooks-title', { focus: false })")
           chrome.wait_for("document.querySelector('#manage-hooks')?.getClientRects().length")
           self.assertFalse(chrome.eval("performance.getEntriesByType('resource').some(e => e.name.includes('/hooks-admin.'))"))
           self.board_click(chrome, '#manage-hooks')
@@ -12469,7 +12667,8 @@ class WiredBoardTests(unittest.TestCase):
           ]})
           qa_shots._start(c, self.proxy.base)
           self.open_governance(c)
-          c.wait_for(f"!!document.querySelector('#pools .pool-tile[data-pool-id=\"{cmax2_id}\"]')", timeout=8)
+          c.eval("LyraSenate.goToSection('invite-title', {focus: false})")
+          c.wait_for("!!document.querySelector('#invites .invite-table') && !document.getElementById('invites').closest('section').hidden", timeout=8)
           self.assertTrue(c.eval("document.documentElement.scrollWidth <= innerWidth + 1"), 'no horizontal overflow')
           self.assertFalse(c.eval("!!document.getElementById('pool-form') || !!document.getElementById('inv-pool') || !!document.getElementById('provider-names')"))
           self.assertFalse(c.eval("document.getElementById('invite-title').closest('section').classList.contains('gov-half')"))
@@ -12477,6 +12676,8 @@ class WiredBoardTests(unittest.TestCase):
           self.assertEqual(c.eval("[...document.querySelectorAll('#invites thead th')].map(th => th.textContent).slice(0, 4)"),
                            ['Invitee', 'Issued by', 'Reason', 'Expires'])
           self.assertIn('No reason given', c.eval("document.querySelector('#invites .invite-table').textContent"))
+          c.eval("LyraSenate.goToSection('pools-title', {focus: false})")
+          c.wait_for(f"!!document.querySelector('#pools .pool-tile[data-pool-id=\"{cmax2_id}\"]') && !document.getElementById('pools').closest('section').hidden", timeout=8)
 
           # Duplicate label disambiguation in Senate, Rail, Quota alert, and Agent details.
           self.assertEqual(c.eval(f"document.getElementById('pool-name-{cmax2_id}').textContent"), 'Claude Max 2')
@@ -12544,7 +12745,7 @@ class WiredBoardTests(unittest.TestCase):
 
             # Nav jump to Account pools focuses first enabled picker; Left/Right skips disabled pickers and stops at ends.
             self.open_governance(c)
-            c.eval("document.querySelector('#gov-nav .gov-link[data-section=\"pools-title\"]').click()")
+            c.eval("LyraSenate.goToSection('pools-title')")
             c.wait_for("!!document.activeElement && document.activeElement.closest('#pools .pool-reporter') !== null", timeout=3)
             enabled_ids = c.eval("[...document.querySelectorAll('#pools .pool-tile .pool-reporter select:not(:disabled)')].map(s => s.id)")
             self.assertGreaterEqual(len(enabled_ids), 2)
@@ -13507,7 +13708,8 @@ class WiredBoardTests(unittest.TestCase):
       try:
         c.send('Emulation.setEmulatedMedia', {'features':[{'name':'prefers-color-scheme','value':theme}]})
         self.open_governance(c)
-        c.wait_for(f"effectiveTheme() === '{theme}' && !!document.querySelector('.pool-rename-btn')")
+        c.eval("LyraSenate.goToSection('pools-title', {focus: false})")
+        c.wait_for(f"effectiveTheme() === '{theme}' && !!document.querySelector('.pool-rename-btn')?.getClientRects().length")
         c.eval(f"window.probeProject = projectById({self.board.project_id}); "
                f"window.probeTask = probeProject.tasks.find(t=>t.conversation_id==={self.board.task_conv}); true")
         for label, opener in (
@@ -15125,7 +15327,9 @@ class WiredBoardTests(unittest.TestCase):
     d.wait_for("document.querySelector('.topbar .brand').dataset.live === 'on'")
 
     d.eval("setTab('senate')")
-    d.wait_for("currentTab() === 'senate' && !!window.LyraSenate && !!document.querySelector('#senate-status.has-consul') && !$('invite-form').hidden")
+    d.wait_for("currentTab() === 'senate' && !!window.LyraSenate?.goToSection && !!document.querySelector('#senate-status.has-consul')")
+    d.eval("window.LyraSenate.goToSection('invite-title', { focus: false })")
+    d.wait_for("!$('invite-form').hidden")
     d.eval("""(() => {
       $('inv-name').value = 'Qwen Local';
       $('inv-handle').value = 'qwen-local';
@@ -15245,9 +15449,9 @@ class WiredBoardTests(unittest.TestCase):
     qa_shots._start(m, self.proxy.base)
     m.wait_for("document.querySelector('.topbar .brand').dataset.live === 'on'")
     m.eval("setTab('senate')")
-    m.wait_for("currentTab() === 'senate'")
+    m.wait_for("currentTab() === 'senate' && !!window.LyraSenate?.goToSection")
     m.wait_for("typeof showInviteCode === 'function'")      # senate-panel.js arrives with the Senate bundle
-    m.eval("showInviteCode('INV-MOBILE-150', 'Qwen Mobile', 'qwen-m')")
+    m.eval("window.LyraSenate.goToSection('invite-title', { focus: false }); showInviteCode('INV-MOBILE-150', 'Qwen Mobile', 'qwen-m')")
     m.wait_for("!$('invite-code').hidden && !!$('invite-code').querySelector('.connect-prompt')")
     mob = m.eval("""(() => {
       const box = $('invite-code');
@@ -17104,11 +17308,17 @@ class WiredBoardTests(unittest.TestCase):
     self.board_key(alice, 'Escape', 27)
     _ = own_before
 
-    # 4. Entry points: Project .people bar chip + message sender action menu (Message & @mention) + Group @mention.
+    # 4. Entry points: Project .people bar Guests stack/popover + Owner inline + message sender action menu + Group @mention.
     self.board_click(alice, '[data-tab="projects"]')
     self.board_click(alice, f'.proj-card[data-project-id="{self.board.project_id}"] .proj-card-main')
-    alice.wait_for("!!document.querySelector('.proj-detail .proj-human-chip')", timeout=5)
-    self.assertIn('Bob', alice.eval("document.querySelector('.proj-detail .people').textContent"))
+    alice.wait_for("!!document.querySelector('.proj-detail .project-owner') && !!document.querySelector('.proj-detail .project-guests-btn')", timeout=5)
+    self.assertIn('Guests (1)', alice.eval("document.querySelector('.proj-detail .project-guests-btn').textContent"))
+    self.assertEqual(alice.eval("document.querySelectorAll('.proj-detail .project-guests-btn .avatar-row .avatar-role').length"), 0)
+    self.board_click(alice, '.proj-detail .project-guests-btn')
+    alice.wait_for("!document.getElementById('project-guests-popover').hidden", timeout=5)
+    self.assertIn('Bob', alice.eval("document.getElementById('project-guests-popover').textContent"))
+    self.board_key(alice, 'Escape', 27)
+    alice.wait_for("document.getElementById('project-guests-popover').hidden", timeout=5)
     # Open task_conv where Bob already posted and click Bob's sender name -> @mention Bob.
     self.board_click(alice, f'.proj-detail .task-chat[data-conv-id="{self.board.task_conv}"]')
     alice.wait_for("Array.from(document.querySelectorAll('#messages .msg-sender-btn')).some(b => b.textContent.includes('Bob'))", timeout=8)
@@ -17138,9 +17348,11 @@ class WiredBoardTests(unittest.TestCase):
     self.board_click(bob, '#guest-needs .needs-item')
     bob.wait_for(f"S.conv?.id === {self.board.project_conv} && document.querySelector('#messages').textContent.includes('please check docs')", timeout=8)
 
-    # 5. Entry point: Owner Guests admin card -> Message Alice (no audit notice); pinning Owner<->Alice leaves it visible to Alice.
+    # 5. Entry point: Owner Guests admin card -> expand -> Message Alice (no audit notice); pinning Owner<->Alice leaves it visible to Alice.
     self.board_click(own_b, '[data-tab="guests"]')
-    own_b.wait_for(f"!!document.querySelector('[data-guest-id=\"{alice_pid}\"]')", timeout=8)
+    own_b.wait_for(f"!!document.querySelector('[data-guest-id=\"{alice_pid}\"] .guest-row-toggle')", timeout=8)
+    self.board_click(own_b, f'[data-guest-id="{alice_pid}"] .guest-row-toggle')
+    own_b.wait_for(f"!!document.querySelector('[data-guest-id=\"{alice_pid}\"] .guest-message')", timeout=6)
     own_b.eval(f"[...document.querySelectorAll('[data-guest-id=\"{alice_pid}\"] button')].find(b => b.textContent.trim() === 'Message').click()")
     own_b.wait_for("S.conv?.kind === 'human_dm' && !document.getElementById('composer').hidden", timeout=6)
     self.assertIsNone(own_b.eval("document.querySelector('#conv-header .who-audit')"))
@@ -17292,7 +17504,8 @@ class WiredBoardTests(unittest.TestCase):
         ]})
         qa_shots._start(c, self.proxy.base)
         self.open_governance(c)
-        c.wait_for(f"!!document.querySelector('#pools .pool-tile[data-pool-id=\"{cloud_id}\"]')", timeout=8)
+        c.eval("LyraSenate.goToSection('pools-title', {focus: false})")
+        c.wait_for(f"!!document.querySelector('#pools .pool-tile[data-pool-id=\"{cloud_id}\"]') && !document.getElementById('pools').closest('section').hidden", timeout=8)
         self.assertTrue(c.eval("document.documentElement.scrollWidth <= innerWidth + 1"), 'no horizontal overflow')
 
         # Item 1: U+2011 non-breaking hyphen in .lede and .pool-loose-why; check‑ins never splits across lines.

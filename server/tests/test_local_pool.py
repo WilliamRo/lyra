@@ -385,6 +385,8 @@ class LocalPoolBrowserE2ETests(unittest.TestCase):
                  " s.activeTab = 'senate'; s.senateTab = 'governance';"
                  " localStorage.setItem('lyra.ui.v2.state', JSON.stringify(s)); return true; })()")
           c.navigate(proxy.base + '/')
+          c.wait_for("!!window.LyraSenate && !!document.querySelector('#gov-nav .gov-link[data-section=\"pools-title\"]')", timeout=10)
+          c.eval("document.querySelector('#gov-nav .gov-link[data-section=\"pools-title\"]').click()")
           c.wait_for(f"!!document.querySelector('#pools .pool-tile[data-pool-id=\"{pool_id}\"]')", timeout=10)
           tile_sel = f"#pools .pool-tile[data-pool-id=\"{pool_id}\"]"
           self.assertTrue(c.eval(f"document.querySelector('{tile_sel}').classList.contains('is-local')"))

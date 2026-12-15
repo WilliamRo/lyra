@@ -371,7 +371,7 @@ class AttachmentMixin:
 
   def bind_attachments(self, c, ids, mid, sender_id):
     for position, aid in enumerate(ids):
-      row = c.execute('SELECT uploader_id FROM attachments WHERE id=?', (aid,)).fetchone()
+      row = c.execute('SELECT uploader_id, storage_relpath FROM attachments WHERE id=?', (aid,)).fetchone()
       if not row:
         raise ApiError(404, 'no_attachment', 'unknown attachment')
       if row['uploader_id'] != sender_id:
@@ -381,6 +381,12 @@ class AttachmentMixin:
         raise ApiError(403, 'attachment_forbidden', 'attachment belongs to another chat')
       if c.execute('SELECT 1 FROM message_attachments WHERE attachment_id=?', (aid,)).fetchone():
         raise ApiError(409, 'attachment_in_use', 'attachment already belongs to a message')
+      # A lost file can leave a live row. Check only after authorization and
+      # reject the entire send before binding a broken attachment.
+      try:
+        (self.settings.attachments_path / row['storage_relpath']).stat()
+      except FileNotFoundError:
+        raise ApiError(410, 'attachment_gone', 'No longer available') from None
       c.execute('INSERT INTO message_attachments VALUES (?, ?, ?)', (mid, aid, position))
 
   def message_attachments(self, mid):

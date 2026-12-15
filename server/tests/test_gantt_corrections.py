@@ -583,6 +583,8 @@ class GanttCorrectionTests(ServerCase):
       dest.close()
     count = backup.row_counts(dbfile)['task_gantt_corrections']
     self.assertGreaterEqual(count, 2)
+    self.assertEqual(load_script('downgrade_v45').main(
+      [str(dbfile), '--export', str(dbfile.parent / 'dbfile-v45.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v44').main(
       [str(dbfile), '--export', str(dbfile.parent / 'dbfile-v44.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v43').main(
@@ -613,7 +615,7 @@ class GanttCorrectionTests(ServerCase):
     for _ in range(2):
       db = Database(dbfile)
       try:
-        self.assertEqual(db._version(), 44)
+        self.assertEqual(db._version(), 45)
         self.assertEqual(db.one("SELECT value FROM meta WHERE key='later_write'")[0], 'keep')
         self.assertEqual(db.one('SELECT COUNT(*) FROM task_gantt_corrections')[0], 0)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])

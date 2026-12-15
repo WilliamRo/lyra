@@ -1,4 +1,4 @@
-"""Manage the single user service. Windows registration stays with the operator."""
+"""Manage per-user services and restart operator-managed Linux system units."""
 import csv
 import io
 import json
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -115,6 +116,36 @@ def _valid_service_name(service_name):
     if not isinstance(service_name, str) or not config._SERVICE_NAME_RE.fullmatch(service_name):
         raise ValueError("invalid service name")
     return service_name
+
+
+def _system_restart_command(service_name):
+    return ["systemctl", "restart", "--", _valid_service_name(service_name) or UNIT]
+
+
+def systemd_warnings(cfg):
+    """Check Linux upgrade prerequisites without running a restart or prompting."""
+    if not sys.platform.startswith("linux"):
+        return []
+    system = cfg.get("systemd_scope", "user") == "system"
+    restarting = cfg["restart_mode"] == "service"
+    warnings = []
+    if (system or restarting) and not shutil.which("systemd-run"):
+        warnings.append("systemd-run unavailable; restarts degrade to staged")
+    if not system:
+        return warnings
+    if not shutil.which("systemctl"):
+        warnings.append("systemctl unavailable; cannot check or restart the system unit")
+    elif restarting and os.geteuid() != 0:
+        # List authorization for this exact command. Never run it or rely on a cached login.
+        command = _system_restart_command(cfg.get("service_name"))
+        try:
+            result = execute(["sudo", "-n", "-k", "-l", "--", *command], check=False, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            warnings.append("non-interactive sudo policy check unavailable for system unit restart")
+        else:
+            if result.returncode:
+                warnings.append("non-interactive sudo policy check failed for system unit restart")
+    return warnings
 
 
 def _split_windows_cmdline(text):
@@ -230,7 +261,7 @@ def _launchctl_fields(stdout):
     return fields
 
 
-def service_owns_pid(pid=None, *, service_name=None, root=None, settings=None):
+def service_owns_pid(pid=None, *, service_name=None, systemd_scope="user", root=None, settings=None):
     """Return (True, target_name) iff the targeted OS service owns this host process."""
     target_pid = os.getpid() if pid is None else int(pid)
     if target_pid <= 0:
@@ -238,8 +269,13 @@ def service_owns_pid(pid=None, *, service_name=None, root=None, settings=None):
     custom = _valid_service_name(service_name)
     if sys.platform.startswith("linux"):
         unit = custom or UNIT
-        result = execute(["systemctl", "--user", "show", "--property=ActiveState,MainPID", unit],
-                         check=False, timeout=10)
+        system = config.validate_systemd_scope(systemd_scope) == "system"
+        cmd = ["systemctl", "show", "--property=ActiveState,MainPID", "--", unit] if system else [
+            "systemctl", "--user", "show", "--property=ActiveState,MainPID", unit]
+        try:
+            result = execute(cmd, check=False, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return False, "systemctl_unavailable"
         if result.returncode:
             return False, "service_inactive"
         props = {}
@@ -248,7 +284,7 @@ def service_owns_pid(pid=None, *, service_name=None, root=None, settings=None):
                 k, v = line.split("=", 1)
                 props[k.strip()] = v.strip()
         pid_raw = props.get("MainPID", "")
-        if props.get("ActiveState") != "active" or not pid_raw.isdigit() or int(pid_raw) != target_pid:
+        if props.get("ActiveState") != "active" or pid_raw != str(target_pid):
             return False, "service_pid_mismatch"
         return True, unit
     if sys.platform == "darwin":
@@ -459,7 +495,7 @@ def _darwin_bootout_wait_and_bootstrap(domain, label, plist, *, timeout,
             raise last_exc
 
 
-def restart(*, service_name=None):
+def restart(*, service_name=None, systemd_scope="user"):
     custom = _valid_service_name(service_name)
     if sys.platform == "win32":
         name = custom or windows_name()[0]
@@ -481,7 +517,15 @@ def restart(*, service_name=None):
         _darwin_bootout_wait_and_bootstrap(domain, label, path, timeout=stop_timeout())
     elif sys.platform.startswith("linux"):
         unit = custom or UNIT
-        execute(["systemctl", "--user", "restart", unit], timeout=stop_timeout())
+        if config.validate_systemd_scope(systemd_scope) == "system":
+            command = _system_restart_command(unit)
+            if os.geteuid() != 0:
+                command = ["sudo", "-n", *command]
+            result = execute(command, check=False, timeout=stop_timeout())
+            if result.returncode:
+                raise ValueError(f"system unit restart failed for {unit} (exit {result.returncode})")
+        else:
+            execute(["systemctl", "--user", "restart", unit], timeout=stop_timeout())
     else:
         raise ValueError("unsupported per-user service platform")
 
@@ -492,12 +536,25 @@ def running(platform, result):
     return _launchctl_fields(result.stdout).get(b"state") == b"running"
 
 
-def manage(action):
+def manage(action, *, systemd_scope="user", service_name=None):
     root, settings = paths()
     platform = sys.platform
     python = Path(sys.executable)
+    if platform.startswith("linux"):
+        raw = settings_json(settings) if settings.exists() else {}
+        cfg = config.auto_upgrade_config(raw)
+        if config.validate_systemd_scope(systemd_scope) == "system" or cfg["systemd_scope"] == "system":
+            if action != "status":
+                raise ValueError("system units are operator-managed; install and uninstall are unavailable")
+            unit = _valid_service_name(service_name if service_name is not None else cfg["service_name"]) or UNIT
+            result = execute(["systemctl", "is-active", "--", unit], check=False)
+            print("inactive or unavailable" if result.returncode else "running")
+            return int(result.returncode != 0)
     if action == "install":
-        raw = settings_json(settings)
+        if not platform.startswith("linux"):
+            raw = settings_json(settings)
+        elif not settings.exists():
+            raise ValueError("host.json is required to install the user service")
         environment(raw)
         seconds = config.drain_seconds(raw)
         if not (root / "legatus.py").is_file():

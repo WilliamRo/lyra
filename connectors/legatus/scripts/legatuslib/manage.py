@@ -225,7 +225,7 @@ def _upgrade_status(root):
         live = host.request(root, "auto-upgrade")
     except (OSError, ValueError):
         live = None
-    summary = auto_upgrade.status_summary(root, cfg, live=live)
+    summary = auto_upgrade.status_summary(root, cfg, live=live, diagnostics=True)
     print(json.dumps(summary, indent=2, sort_keys=True))
 
 
@@ -246,11 +246,13 @@ def run(args):
                 cleared = auto_upgrade.clear_blocked(root)
             print(f"Cleared {cleared} blocked target(s) and unpaused auto-upgrade.")
             return 0
-        svc_name = None
+        upgrade_cfg = {}
         if args.command == "upgrade" and config.config_path().exists():
-            svc_name = config.auto_upgrade_config(config.read_host()).get("service_name")
+            upgrade_cfg = config.auto_upgrade_config(config.read_host())
         pin = release.change(root, upgrade=args.command == "upgrade", rollback=getattr(args, "rollback", False),
-                             source=args.source, tag=args.tag, tree=args.tree, service_name=svc_name)
+                             source=args.source, tag=args.tag, tree=args.tree,
+                             service_name=upgrade_cfg.get("service_name"),
+                             systemd_scope=upgrade_cfg.get("systemd_scope", "user"))
         print(f"Active {pin['tag']} {pin['tree']}\nLauncher: {root / 'legatus.py'}")
     else:
         layout.session_handle(args.handle)

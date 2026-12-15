@@ -310,15 +310,15 @@ def is_serving(root, pointers):
             all(live.get(key) == receipt[key] for key in ("activation", "tree", "pid")))
 
 
-def restart_service(root, pointers, *, service_name=None):
+def restart_service(root, pointers, *, service_name=None, systemd_scope="user"):
     try:
         from .service import restart
     except ImportError as exc:
         raise ValueError("installed service manager is unavailable") from exc
-    if service_name is not None:
-        restart(service_name=service_name)
+    if service_name is None and systemd_scope == "user":
+        restart()  # Preserve the original no-argument launcher contract.
     else:
-        restart()
+        restart(service_name=service_name, systemd_scope=systemd_scope)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if is_serving(root, pointers):
@@ -410,12 +410,12 @@ def write_pointers(root, pointers):
     store.atomic_write_bytes(root / "release" / "active.json", json.dumps(pointers).encode(), private_acl=True)
 
 
-def finish_restart(root, pending, restart, *, service_name=None, record_manual_rollback=False):
+def finish_restart(root, pending, restart, *, service_name=None, systemd_scope="user", record_manual_rollback=False):
     original = pending["before_restart"]
     try:
         if not is_serving(root, pending):
             if restart is None:
-                restart_service(root, pending, service_name=service_name)
+                restart_service(root, pending, service_name=service_name, systemd_scope=systemd_scope)
             else:
                 restart()
     except Exception as exc:
@@ -423,7 +423,7 @@ def finish_restart(root, pending, restart, *, service_name=None, record_manual_r
         if pending["was_serving"]:
             try:
                 if restart is None:
-                    restart_service(root, original, service_name=service_name)
+                    restart_service(root, original, service_name=service_name, systemd_scope=systemd_scope)
                 else:
                     restart()
             except Exception as recovery:
@@ -440,9 +440,10 @@ def finish_restart(root, pending, restart, *, service_name=None, record_manual_r
 
 
 def change(root, *, upgrade, rollback=False, source=None, tag=None, tree=None, restart=None,
-           service_name=None, record_manual_rollback=True, expected_activation=None,
+           service_name=None, systemd_scope="user", record_manual_rollback=True, expected_activation=None,
            before_switch=None):
     from . import layout
+    config.validate_systemd_scope(systemd_scope)
     if rollback:
         if not upgrade or any((source, tag, tree)):
             raise ValueError("rollback requires no source or pins")
@@ -472,6 +473,7 @@ def change(root, *, upgrade, rollback=False, source=None, tag=None, tree=None, r
                 state,
                 restart,
                 service_name=service_name,
+                systemd_scope=systemd_scope,
                 record_manual_rollback=bool(record_manual_rollback and state.get("rolling_back")),
             )
             if retry_rollback and not any((source, tag, tree)):
@@ -510,6 +512,7 @@ def change(root, *, upgrade, rollback=False, source=None, tag=None, tree=None, r
                 new,
                 restart,
                 service_name=service_name,
+                systemd_scope=systemd_scope,
                 record_manual_rollback=bool(rollback and record_manual_rollback),
             )
             if not rollback and record_manual_rollback:

@@ -85,6 +85,64 @@ class Operations(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 service.environment({"service": {"env": invalid}})
 
+    @patch("sys.platform", "linux")
+    def test_system_unit_exact_ownership_and_invalid_names(self):
+        name = "lyra-legatus-alt.service"
+        with patch.object(service, "execute") as run:
+            for state, pid, ok in (("active", "35", True), ("active", "36", False),
+                                   ("active", "035", False), ("inactive", "35", False), ("active", "", False)):
+                run.return_value = subprocess.CompletedProcess([], 0, f"MainPID={pid}\nActiveState={state}\n".encode())
+                result = service.service_owns_pid(35, service_name=name, systemd_scope="system")
+                self.assertEqual(result, (ok, name if ok else "service_pid_mismatch"))
+                run.assert_called_with(["systemctl", "show", "--property=ActiveState,MainPID", "--", name],
+                                       check=False, timeout=10)
+            run.return_value = subprocess.CompletedProcess([], 1)
+            self.assertEqual(service.service_owns_pid(35, systemd_scope="system"), (False, "service_inactive"))
+            run.side_effect = FileNotFoundError()
+            self.assertEqual(service.service_owns_pid(35, systemd_scope="system"), (False, "systemctl_unavailable"))
+            run.reset_mock()
+            for fn in (service.service_owns_pid, service.restart):
+                for bad in ("--now", "-a", "two words", "unit\n", "/tmp/test", "bad;unit", "", 7):
+                    with self.subTest(fn=fn.__name__, bad=bad), self.assertRaisesRegex(ValueError, "service name"):
+                        fn(service_name=bad, systemd_scope="system")
+                with self.assertRaisesRegex(ValueError, "systemd_scope"):
+                    fn(systemd_scope="global")
+            run.assert_not_called()
+
+    @patch("sys.platform", "linux")
+    def test_system_restart_only_elevates_the_exact_restart(self):
+        name = "lyra-legatus-alt.service"
+        with patch.object(service, "execute") as run, patch.object(os, "geteuid", create=True) as uid:
+            for user, prefix in ((0, []), (1001, ["sudo", "-n"])):
+                uid.return_value = user
+                argv = prefix + ["systemctl", "restart", "--", name]
+                run.return_value = subprocess.CompletedProcess([], 0)
+                service.restart(service_name=name, systemd_scope="system")
+                run.assert_called_with(argv, check=False, timeout=630)
+                run.return_value = subprocess.CompletedProcess([], 1, stderr=b"private output")
+                with self.assertRaisesRegex(ValueError, "restart failed") as err:
+                    service.restart(service_name=name, systemd_scope="system")
+                self.assertNotIn("private output", str(err.exception))
+                run.assert_called_with(argv, check=False, timeout=630)
+            self.assertEqual(run.call_count, 4)
+            service.restart()
+            run.assert_called_with(["systemctl", "--user", "restart", service.UNIT], timeout=630)
+
+    @patch("sys.platform", "linux")
+    def test_system_service_is_operator_managed(self):
+        name = "lyra-legatus-alt.service"
+        self.settings.write_text(json.dumps({"auto_upgrade": {"systemd_scope": "system", "service_name": name}}))
+        with patch.object(service.config, "check_private"), patch.object(service, "execute") as run, \
+                redirect_stdout(io.StringIO()):
+            for action in ("install", "uninstall"):
+                with self.assertRaisesRegex(ValueError, "operator-managed"):
+                    service.manage(action)
+            run.assert_not_called()
+            run.return_value = subprocess.CompletedProcess([], 0)
+            self.assertEqual(legatus.main(["service", "status"]), 0)
+            run.assert_called_once_with(["systemctl", "is-active", "--", name], check=False)
+            self.assertFalse((self.home / "cfg/systemd").exists())
+
     def test_launchagent_reinstall_and_removal(self):
         self.root.mkdir()
         (self.root / "legatus.py").touch()

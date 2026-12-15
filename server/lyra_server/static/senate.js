@@ -181,16 +181,10 @@
     }
   }
 
-  // --- Governance navigation (Task #31) ----------------------------------------------------------
-  // William (#1571): a quiet table of contents beside the Governance sections (a sticky jump bar below 960 px),
-  // built from the sections' h2s, so a new section joins on its own. The section at the reading line (a
-  // third down the pane, at most 160 px) is current, with aria-current="location"; at the very bottom the last
-  // one is. A click scrolls to the section (no smooth scrolling under reduced motion) and moves focus to its
-  // heading; a section picked that way stays current even when it is too short to reach the reading line,
-  // until the reader scrolls by themselves.
-  const GOV = { links: [], key: '', io: null, pinned: null, current: null };
+  // --- Governance navigation (Task #321 switch-style tablist/tabpanel) --------------------------
+  const GOV = { links: [], key: '', activeId: null };
   const GOV_GROUPS = [
-    ['People', new Set(['senate-title', 'senators-title', 'control-title', 'invite-title'])],
+    ['Agent', new Set(['senate-title', 'senators-title', 'control-title', 'invite-title'])],
     ['Knowledge', new Set(['org-memory-title', 'roles-title'])],
     ['Infrastructure', new Set(['connectors-title', 'api-spend-title', 'pools-title', 'storage-title'])],
     ['Rules', new Set(['policy-hooks-title'])],
@@ -203,88 +197,95 @@
 
   function govSections() {
     return Array.from(document.querySelectorAll('#senate-governance > .gov-body > section.admin-section'))
-      .filter((sec) => !sec.hidden && sec.querySelector(':scope > h2'));
+      .filter((sec) => sec.dataset.govUnavailable !== '1' && sec.querySelector(':scope > h2'));
+  }
+
+  function scrollGovPillIntoView(entry) {
+    const list = $('gov-nav-list');
+    if (!entry || !list || list.scrollWidth <= list.clientWidth + 1) return;
+    const lr = list.getBoundingClientRect();
+    const ar = entry.a.getBoundingClientRect();
+    if (!ar.width) return;
+    if (ar.left < lr.left) list.scrollLeft -= lr.left - ar.left + 12;
+    else if (ar.right > lr.right) list.scrollLeft += ar.right - lr.right + 12;
+  }
+
+  function keepFocusedTargetOnscreen(el) {
+    if (!el || typeof el.scrollIntoView !== 'function') return;
+    try { el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' }); }
+    catch (_e) { el.scrollIntoView(false); }
+  }
+
+  function selectGovSection(entry, { focusTab = false, focusHeading = false, scrollPill = true, resetScroll = false } = {}) {
+    if (!entry || !GOV.links.length) return;
+    const changed = GOV.activeId !== entry.h2.id;
+    GOV.activeId = entry.h2.id;
+    for (const l of GOV.links) {
+      const on = l === entry;
+      l.sec.hidden = !on;
+      l.a.setAttribute('aria-selected', String(on));
+      l.a.tabIndex = on ? 0 : -1;
+    }
+    const pane = $('pane-senate');
+    if ((changed || resetScroll) && pane) pane.scrollTop = 0;
+    if ((changed || resetScroll) && scrollPill) scrollGovPillIntoView(entry);
+    if (focusTab) {
+      keepFocusedTargetOnscreen(entry.a);
+      entry.a.focus({ preventScroll: true });
+    } else if (focusHeading) {
+      const target = entry.h2.id === 'pools-title' ? (poolPickers()[0] || entry.h2) : entry.h2;
+      keepFocusedTargetOnscreen(target);
+      target.focus({ preventScroll: true });
+    }
   }
 
   function syncGovNav() {
     const secs = govSections();
     const key = secs.map((sec) => sec.querySelector(':scope > h2').id + '=' + sec.querySelector(':scope > h2').textContent.trim()).join('|');
-    if (key === GOV.key) { markGovCurrent(); return; }
+    if (key === GOV.key && GOV.links.length) {
+      const active = GOV.links.find((l) => l.h2.id === GOV.activeId) || GOV.links.find((l) => l.h2.id === 'senate-title') || GOV.links[0];
+      selectGovSection(active, { scrollPill: false });
+      return;
+    }
     GOV.key = key;
-    GOV.current = null;
     const list = clear($('gov-nav-list'));
     let prevGroup = null;
     GOV.links = secs.map((sec, i) => {
       const h2 = sec.querySelector(':scope > h2');
       if (!h2.id) h2.id = 'gov-section-' + (i + 1);
-      h2.setAttribute('tabindex', '-1');                    // the link's focus target
+      if (!sec.id) sec.id = 'gov-panel-' + h2.id;
+      h2.setAttribute('tabindex', '-1');
       const grp = govGroupFor(h2.id);
       if (grp && grp !== prevGroup) {
         prevGroup = grp;
-        list.append(h('li', { class: 'gov-nav-group', role: 'presentation', 'aria-hidden': 'true', text: grp }));
+        list.append(h('div', { class: 'gov-nav-group', role: 'presentation', 'aria-hidden': 'true', text: grp }));
       }
-      const a = h('a', { class: 'gov-link', href: '#' + h2.id, 'data-section': h2.id, text: h2.textContent.trim(),
-        onclick: (ev) => { ev.preventDefault(); goToGovSection(entry); } });
-      const entry = { sec, h2, a };
-      list.append(h('li', {}, a));
+      const tabId = 'gov-tab-' + h2.id;
+      const btn = h('button', {
+        type: 'button', role: 'tab', id: tabId, class: 'gov-link',
+        'data-section': h2.id, 'aria-controls': sec.id, 'aria-selected': 'false', tabindex: '-1',
+        text: h2.textContent.trim(),
+        onclick: () => selectGovSection(entry, { focusTab: true, resetScroll: true }),
+      });
+      sec.setAttribute('role', 'tabpanel');
+      if (!sec.getAttribute('aria-labelledby')) sec.setAttribute('aria-labelledby', h2.id);
+      const entry = { sec, h2, a: btn };
+      list.append(btn);
       return entry;
     });
-    if (GOV.io) GOV.io.disconnect();
-    if ('IntersectionObserver' in window) {
-      GOV.io = new IntersectionObserver(() => markGovCurrent(), { root: $('pane-senate'), threshold: [0, 0.25, 0.5, 0.75, 1] });
-      GOV.links.forEach((l) => GOV.io.observe(l.sec));
-    }
-    markGovCurrent();
+    const active = GOV.links.find((l) => l.h2.id === GOV.activeId)
+      || GOV.links.find((l) => l.h2.id === 'senate-title')
+      || GOV.links[0];
+    if (active) selectGovSection(active, { scrollPill: false });
   }
 
-  function markGovCurrent() {
-    const pane = $('pane-senate');
-    if (!GOV.links.length || $('senate-governance').hidden || !pane.getClientRects().length) return;
-    const box = pane.getBoundingClientRect();
-    const line = box.top + Math.min(160, pane.clientHeight / 3);
-    let cur = GOV.links[0];
-    for (const l of GOV.links) if (l.sec.getBoundingClientRect().top <= line) cur = l;
-    if (pane.scrollTop > 0 && pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 2) cur = GOV.links[GOV.links.length - 1];
-    const pin = GOV.pinned;
-    if (pin) {
-      const r = pin.sec.getBoundingClientRect();
-      if (r.bottom > box.top && r.top < box.bottom) cur = pin;          // the picked section is on screen
-      else GOV.pinned = null;
-    }
-    for (const l of GOV.links) {
-      if (l === cur) l.a.setAttribute('aria-current', 'location');
-      else l.a.removeAttribute('aria-current');
-    }
-    // On the phone bar, a newly current link scrolls into view. Only on a change: a board refresh re-marks the
-    // same section and must not pull back a bar the reader is swiping through.
-    const changed = GOV.current !== cur.h2.id;
-    GOV.current = cur.h2.id;
-    const list = $('gov-nav-list');
-    if (changed && list.scrollWidth > list.clientWidth + 1) {
-      const lr = list.getBoundingClientRect(); const ar = cur.a.getBoundingClientRect();
-      if (ar.left < lr.left) list.scrollLeft -= lr.left - ar.left + 12;
-      else if (ar.right > lr.right) list.scrollLeft += ar.right - lr.right + 12;
-    }
-  }
-
-  // Ctrl+K "/" commands (Task #258 R3): jump to a Governance section by its heading id.
-  function goToSection(id) {
+  // Ctrl+K "/" commands (Task #258 R3) and charter jumps: switch to the Governance section by heading id.
+  function goToSection(id, opts) {
     syncGovNav();
     const entry = GOV.links.find((l) => l.h2.id === id);
-    if (entry) goToGovSection(entry);
+    if (entry) selectGovSection(entry, { focusHeading: opts?.focus !== false, resetScroll: true });
     return !!entry;
   }
-
-  function goToGovSection(entry) {
-    GOV.pinned = entry;
-    entry.sec.scrollIntoView({ block: 'start', behavior: mqReduceMotion.matches ? 'auto' : 'smooth' });
-    const target = entry.h2.id === 'pools-title' ? (poolPickers()[0] || entry.h2) : entry.h2;
-    target.focus({ preventScroll: true });
-    markGovCurrent();
-  }
-
-  // The reader scrolling by themselves releases a picked section.
-    let govFrame = 0;
 
   // --- Agent control: wake method, consumer liveness and a Wake action per admitted agent ------
 
@@ -609,9 +610,16 @@
   const SB = { open: false, q: '', page: 1 };
 
   function renderSenators() {
+    const sec = $('senators').closest('section');
     const supported = Array.isArray(S.board.senators);          // a server before schema v11 has no Senators
-    $('senators').closest('section').hidden = !supported;
-    if (!supported) return;
+    const wasUnavailable = sec.dataset.govUnavailable === '1';
+    sec.dataset.govUnavailable = supported ? '' : '1';
+    if (!supported) {
+      sec.hidden = true;
+      if (!wasUnavailable && GOV.links.length) syncGovNav();
+      return;
+    }
+    if (wasUnavailable && GOV.links.length) syncGovNav();
     const ae = document.activeElement;
     const pagerBox = $('senators-pager');
     const pagerDir = ae && pagerBox && pagerBox.contains(ae) ? ae.dataset.pagerDir : null;
@@ -1416,15 +1424,16 @@
     $('role-badge-form').addEventListener('change', onBadgeField);
     $('role-badge-form').addEventListener('submit', (ev) => { ev.preventDefault(); saveRoleBadge(false); });
     $('badge-reset').addEventListener('click', () => saveRoleBadge(true));
-    ['wheel', 'touchstart', 'keydown'].forEach((type) => $('pane-senate').addEventListener(type, (ev) => {
-      if (type === 'keydown' && !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(ev.key)) return;
-      GOV.pinned = null;
-    }, { passive: true }));
-    $('pane-senate').addEventListener('scroll', () => {
-      if (govFrame) return;
-      govFrame = requestAnimationFrame(() => { govFrame = 0; markGovCurrent(); });
-    }, { passive: true });
-    window.addEventListener('resize', () => markGovCurrent());
+    $('gov-nav')?.addEventListener('keydown', (ev) => {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.isComposing || !GOV.links.length) return;
+      const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1, Home: 'first', End: 'last' }[ev.key];
+      if (step === undefined) return;
+      const curIdx = Math.max(0, GOV.links.findIndex((l) => l.h2.id === GOV.activeId));
+      const nextIdx = step === 'first' ? 0 : step === 'last' ? GOV.links.length - 1
+        : (curIdx + step + GOV.links.length) % GOV.links.length;
+      ev.preventDefault();
+      selectGovSection(GOV.links[nextIdx], { focusTab: true, resetScroll: true });
+    });
     $('role-badge-form').addEventListener('keydown', (ev) => {
       if (!/^Arrow(Up|Down|Left|Right)$/.test(ev.key) || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
       if (ev.target.closest('.badge-glyph')) return;
@@ -1525,15 +1534,22 @@
   }
 
   function renderBody(storage) {
-    $('manage-hooks').closest('section').hidden = !B.canManageHooks(S.me?.role);
+    const hooksSec = $('manage-hooks').closest('section');
+    const hooksAvail = B.canManageHooks(S.me?.role);
+    hooksSec.dataset.govUnavailable = hooksAvail ? '' : '1';
+    if (!hooksAvail) hooksSec.hidden = true;
+    const senSec = $('senators').closest('section');
+    const senAvail = Array.isArray(S.board.senators);
+    senSec.dataset.govUnavailable = senAvail ? '' : '1';
+    if (!senAvail) senSec.hidden = true;
     buildSenateScene();
     renderRoleBadges();
     root.LyraSpend?.renderSenate();                 // Task #264: Connectors and API spend join the section index
-    syncGovNav();
     root.renderConsul();
     renderSenators();
     renderSenateOrgMemory();
     renderRoles();
+    syncGovNav();
     renderControl();
     renderAdmin();
     renderStorage(storage);
@@ -1549,11 +1565,15 @@
     INV.openPage = 1;
     INV.closedPage = 1;
     INV.closedOpen = false;
-    if (GOV.io) { GOV.io.disconnect(); GOV.io = null; }
     GOV.links = [];
     GOV.key = '';
-    GOV.pinned = null;
-    GOV.current = null;
+    GOV.activeId = null;
+    document.querySelectorAll('#senate-governance > .gov-body > section.admin-section').forEach((sec) => {
+      delete sec.dataset.govUnavailable;
+      sec.hidden = false;
+    });
+    const hooksReset = $('manage-hooks')?.closest('section');
+    if (hooksReset) hooksReset.hidden = true;
     dropSeatPop();
     closePop(false);
     clearAllPoolNotices();
@@ -1607,6 +1627,7 @@
     renderRoleBadges,
     isPopoverOpen: () => !!POP.open,
     goToSection,
+    syncNav: syncGovNav,
     resetSession,
   };
 })(window);

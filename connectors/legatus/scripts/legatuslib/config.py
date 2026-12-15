@@ -552,7 +552,7 @@ _SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9._@][A-Za-z0-9._@-]{0,127}$")
 _AUTO_UPGRADE_KEYS = frozenset({
     "enabled", "source", "fetch", "remote", "fetch_timeout_seconds", "quiet_seconds",
     "check_interval_seconds", "jitter_seconds", "max_backoff_seconds", "probation_seconds",
-    "restart_mode", "service_name",
+    "restart_mode", "service_name", "systemd_scope",
 })
 
 
@@ -561,6 +561,12 @@ def _int_range(raw, key, default, lo, hi):
     if type(value) is not int or not lo <= value <= hi:
         raise ValueError(f"auto_upgrade.{key} must be an integer from {lo} to {hi}")
     return value
+
+
+def validate_systemd_scope(scope):
+    if scope not in ("user", "system"):
+        raise ValueError("auto_upgrade.systemd_scope must be 'user' or 'system'")
+    return scope
 
 
 def auto_upgrade_config(cfg):
@@ -580,6 +586,7 @@ def auto_upgrade_config(cfg):
             "probation_seconds": 180,
             "restart_mode": "service",
             "service_name": None,
+            "systemd_scope": "user",
         }
     if not isinstance(raw, dict):
         raise ValueError("auto_upgrade must be an object")
@@ -635,6 +642,7 @@ def auto_upgrade_config(cfg):
         "probation_seconds": probation_seconds,
         "restart_mode": restart_mode,
         "service_name": service_name,
+        "systemd_scope": validate_systemd_scope(raw.get("systemd_scope", "user")),
     }
 
 

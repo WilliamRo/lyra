@@ -2,6 +2,67 @@
 window.LyraGuestAdmin = (() => {
   const root = () => document.getElementById('guest-admin-content');
   const status = () => document.getElementById('guest-admin-status');
+  const BASE = '/api/v1/admin/guests';
+  const PAGE_SIZE = 10;
+
+  let revision = 0;
+  let refreshAccounts = null;
+  let onMessageHandler = null;
+  let latestProjects = [];
+
+  let pageState = { status: 'active', q: '', page: 1, invitesPage: 1 };
+  let inviteFormOpen = false;
+  let openInvitesExpanded = false;
+  let unfilteredActiveCount = null;
+  let lastListData = null;
+
+  const expandedIds = new Set();
+  const detailCache = new Map();
+  const loadingDetailIds = new Set();
+  const detailErrors = new Map();
+  const detailSeq = new Map();
+  const detailLoadedSeq = new Map();
+  const accessEditingIds = new Set();
+  const accessDrafts = new Map();
+  const originEditingIds = new Set();
+  const originDrafts = new Map();
+  const originErrors = new Map();
+
+  let paneRev = 0;
+  let activeTokenReveal = null;
+  let activeTokenWipe = null;
+  const guestRevealRev = new Map();
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  function el(tag, text, cls) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function button(text, cls, action) {
+    const b = el('button', text, cls);
+    b.type = 'button';
+    if (action) b.onclick = action;
+    return b;
+  }
+
+  function labelField(title, input) {
+    const node = el('label');
+    node.append(el('span', title), input);
+    return node;
+  }
+
+  function plural(n, word) {
+    return `${n} ${word}${n === 1 ? '' : 's'}`;
+  }
+
+  function sortedTasks(tasks) {
+    return [...(tasks || [])].sort((a, b) => a.id - b.id);
+  }
+
   const STATUS_LABELS = {
     open: 'Open',
     planning: 'Planning',
@@ -11,10 +72,17 @@ window.LyraGuestAdmin = (() => {
     done: 'Done',
     cancelled: 'Cancelled',
   };
-  let revision = 0;
-  let disabledExpanded = false;
-  let refreshAccounts = null;
-  let pagerState = { invitesPage: 1, activePage: 1, disabledPage: 1 };
+
+  function statusLabel(state) {
+    if (!state) return 'Open';
+    if (Object.prototype.hasOwnProperty.call(STATUS_LABELS, state)) return STATUS_LABELS[state];
+    const s = String(state).replace(/_/g, ' ');
+    return s.charAt(0).toUpperCase() + s.slice(1);
+  }
+
+  function statusClass(state) {
+    return String(state || 'open').replace(/[^a-z0-9_-]/gi, '_');
+  }
 
   function disabledDate(seconds) {
     if (seconds == null) return '';
@@ -22,34 +90,71 @@ window.LyraGuestAdmin = (() => {
     yesterday.setDate(today.getDate() - 1);
     if (date.toDateString() === today.toDateString()) return 'Disabled today';
     if (date.toDateString() === yesterday.toDateString()) return 'Disabled yesterday';
-    return 'Disabled ' + date.toLocaleDateString('en-GB', {day: 'numeric', month: 'short'});
-  }
-  function el(tag, text, cls) {
-    const node = document.createElement(tag);
-    if (cls) node.className = cls;
-    if (text != null) node.textContent = text;
-    return node;
-  }
-  function label(title, input) {
-    const node = el('label', title + ' '); node.append(input); return node;
-  }
-  function statusLabel(state) {
-    if (!state) return 'Open';
-    if (Object.prototype.hasOwnProperty.call(STATUS_LABELS, state)) return STATUS_LABELS[state];
-    const s = String(state).replace(/_/g, ' ');
-    return s.charAt(0).toUpperCase() + s.slice(1);
-  }
-  function statusClass(state) {
-    return String(state || 'open').replace(/[^a-z0-9_-]/gi, '_');
-  }
-  function sortedTasks(tasks) {
-    return [...(tasks || [])].sort((a, b) => a.id - b.id);
+    return 'Disabled ' + date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
   }
 
-  function plural(n, word) { return `${n} ${word}${n === 1 ? '' : 's'}`; }
+  function tokenAgo(seconds) {
+    if (seconds == null) return '';
+    const diff = Math.max(0, Math.floor(Date.now() / 1000 - seconds));
+    if (diff < 60) return 'just now';
+    if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
+    if (diff < 86400) return Math.floor(diff / 3600) + 'h ago';
+    if (diff < 86400 * 7) return Math.floor(diff / 86400) + 'd ago';
+    return new Date(seconds * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+  }
 
-  function assignments(projects, current) {
+  function formatAccessCount(projCount, taskCount) {
+    const parts = [];
+    if (projCount > 0) parts.push(plural(projCount, 'project'));
+    if (taskCount > 0) parts.push(plural(taskCount, 'task'));
+    return parts.join(', ') || 'No access';
+  }
+
+  function accessCountText(item) {
+    const projCount = item.project_count != null ? item.project_count : (item.project_ids ? item.project_ids.length : 0);
+    const taskCount = item.task_count != null ? item.task_count : (item.task_ids ? item.task_ids.length : 0);
+    return formatAccessCount(projCount, taskCount);
+  }
+
+  function accessNamesText(person, projects) {
+    if (!person || (!person.project_ids && !person.task_ids)) return '';
+    const all = new Set(person.project_ids || []), tasks = new Set(person.task_ids || []);
+    return (projects || []).flatMap(p => {
+      if (all.has(p.id)) return [p.name + ' (all tasks)'];
+      const n = (p.tasks || []).filter(t => tasks.has(t.id)).length;
+      return n ? [p.name + ': ' + plural(n, 'task')] : [];
+    }).join(', ');
+  }
+
+  const CEILINGS = [
+    ['disabled', 'Off'],
+    ['read_only', 'Read only'],
+    ['read_post', 'Read and post'],
+  ];
+
+  function tokenStatusText(g) {
+    if ((g.api_ceiling || 'read_only') === 'disabled') return 'API off';
+    if (!g.has_token) return 'No token';
+    const prefix = g.token_prefix ? ' · ' + g.token_prefix + '…' : '';
+    const used = g.token_last_used_at != null ? ' · last used ' + tokenAgo(g.token_last_used_at) : '';
+    return (g.token_enabled !== false ? 'Token on' : 'Token paused') + prefix + used;
+  }
+
+  function shellSessionsText(detail) {
+    const ss = detail && detail.shell_sessions;
+    const count = ss ? Number(ss.active_count || 0) : Number(detail?.shell_session_count || 0);
+    if (!count) return 'None active';
+    const last = ss && ss.last_used_at != null ? ', last used ' + tokenAgo(ss.last_used_at) : '';
+    return `${count} active${last}`;
+  }
+
+  function assignments(projects, current, onChange) {
     const field = el('fieldset', null, 'grant-picker');
+    const emitChange = () => {
+      if (typeof onChange === 'function') {
+        onChange({ project_ids: [...selectedProjects], task_ids: [...selectedTasks] });
+      }
+    };
     field.append(el('legend', 'Access'));
     const orderedProjects = (projects || []).map((p) => ({
       id: p.id, avatar: p.avatar,
@@ -259,12 +364,14 @@ window.LyraGuestAdmin = (() => {
         pBox.onchange = () => {
           if (pBox.checked) selectedProjects.add(p.id);
           else selectedProjects.delete(p.id);
+          emitChange();
           renderBody();
         };
         pBox.setAttribute('aria-label', p.name + ' (all tasks)');
         const pName = el('span', p.name, 'grant-project-name');
         pName.dataset.tip = p.name;
-        pLabel.append(pBox, projectAvatar(p, 'xs'), pName);
+        if (typeof projectAvatar === 'function') pLabel.append(pBox, projectAvatar(p, 'xs'), pName);
+        else pLabel.append(pBox, pName);
         controls.append(toggle, pLabel);
         c1.append(controls);
 
@@ -296,6 +403,7 @@ window.LyraGuestAdmin = (() => {
           tBox.onchange = () => {
             if (tBox.checked) selectedTasks.add(t.id);
             else selectedTasks.delete(t.id);
+            emitChange();
             renderBody();
           };
           const tId = el('span', `#${t.id}`, 'grant-task-id tnum');
@@ -399,6 +507,18 @@ window.LyraGuestAdmin = (() => {
     renderBody();
     return {
       field,
+      reset() {
+        selectedProjects.clear();
+        selectedTasks.clear();
+        manualExpanded.clear();
+        searchOverrides.clear();
+        taskPages.clear();
+        grantPage = 1;
+        query = '';
+        search.value = '';
+        selectedOnly = false;
+        renderBody();
+      },
       value() {
         const projectIds = [];
         const taskIds = [];
@@ -423,35 +543,6 @@ window.LyraGuestAdmin = (() => {
     };
   }
 
-  const CEILINGS = [
-    ['disabled', 'Off'],
-    ['read_only', 'Read only'],
-    ['read_post', 'Read and post'],
-  ];
-
-  function tokenAgo(seconds) {
-    if (seconds == null) return '';
-    const diff = Math.max(0, Math.floor(Date.now() / 1000 - seconds));
-    if (diff < 60) return 'just now';
-    if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
-    if (diff < 86400) return Math.floor(diff / 3600) + 'h ago';
-    if (diff < 86400 * 7) return Math.floor(diff / 86400) + 'd ago';
-    return new Date(seconds * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
-  }
-
-  function tokenStatusText(g) {
-    if ((g.api_ceiling || 'read_only') === 'disabled') return 'API off';
-    if (!g.has_token) return 'No token';
-    const prefix = g.token_prefix ? ' · ' + g.token_prefix + '…' : '';
-    const used = g.token_last_used_at != null ? ' · last used ' + tokenAgo(g.token_last_used_at) : '';
-    return (g.token_enabled ? 'Token on' : 'Token paused') + prefix + used;
-  }
-
-  function button(text, cls, action) {
-    const b = el('button', text, cls);
-    b.type = 'button'; b.onclick = action;
-    return b;
-  }
   function expiryPicker() {
     const field = el('div', null, 'guest-expiry');
     const label = el('span', 'Expires (optional)');
@@ -507,7 +598,6 @@ window.LyraGuestAdmin = (() => {
     dialog.append(hint, head, grid, foot);
     field.append(label, trigger, dialog);
 
-    // UTC stores a calendar day. The form converts it to the administrator's local end of day.
     const dateFormat = new Intl.DateTimeFormat('en-GB', { dateStyle: 'full', timeZone: 'UTC' });
     const shortDate = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeZone: 'UTC' });
     const monthFormat = new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' });
@@ -518,7 +608,7 @@ window.LyraGuestAdmin = (() => {
       picked = date;
       value.textContent = date ? shortDate.format(date) : 'Select date';
       trigger.classList.toggle('is-selected', !!date);
-      dialog.close();
+      if (dialog.open) dialog.close();
     }
     function show() {
       const now = new Date();
@@ -546,17 +636,18 @@ window.LyraGuestAdmin = (() => {
       for (let week = 0; week < 6; week++) {
         const row = el('div', null, 'guest-date-week');
         row.setAttribute('role', 'row');
-        for (let day = 0; day < 7; day++, date = dayAt(date, 1)) {
-          const cell = el('span');
-          const selected = picked?.getTime() === date.getTime();
+        for (let weekday = 0; weekday < 7; weekday++, date = dayAt(date, 1)) {
+          const cell = el('div');
           cell.setAttribute('role', 'gridcell');
+          const dayValue = date;
+          const selected = !!picked && iso(dayValue) === iso(picked);
+          const active = iso(dayValue) === iso(cursor);
+          const outside = dayValue.getUTCMonth() !== m;
+          const btn = button(String(dayValue.getUTCDate()), 'guest-date-day' + (outside ? ' is-outside' : ''), () => select(dayValue));
+          btn.tabIndex = active ? 0 : -1;
+          btn.setAttribute('aria-label', dateFormat.format(dayValue));
+          if (iso(dayValue) === iso(today)) btn.setAttribute('aria-current', 'date');
           cell.setAttribute('aria-selected', String(selected));
-          const current = date;
-          const btn = button(String(date.getUTCDate()), 'guest-date-day', () => select(current));
-          btn.setAttribute('aria-label', dateFormat.format(date));
-          if (date.getTime() === today.getTime()) btn.setAttribute('aria-current', 'date');
-          if (date.getUTCMonth() !== m) btn.classList.add('is-outside');
-          btn.tabIndex = date.getTime() === cursor.getTime() ? 0 : -1;
           if (btn.tabIndex === 0) focused = btn;
           cell.append(btn);
           row.append(cell);
@@ -608,45 +699,44 @@ window.LyraGuestAdmin = (() => {
         moveMonth((ev.key === 'PageUp' ? -1 : 1) * (ev.shiftKey ? 12 : 1)).focus();
       }
     });
-    return { field, trigger, expiry: () => picked ? new Date(iso(picked) + 'T23:59:59').getTime() / 1000 : null };
+    return {
+      field,
+      trigger,
+      reset() { select(null); },
+      expiry: () => picked ? new Date(iso(picked) + 'T23:59:59').getTime() / 1000 : null,
+    };
+  }
+
+  function avatarPersonFor(guestId, username) {
+    const face = S.board?.guest_faces?.find(p => p.id === guestId);
+    return face || { id: guestId, handle: username, display_name: username, kind: 'guest' };
   }
 
   const avatarKeys = new WeakMap();
-  function syncAvatar(row, username) {
-    const id = Number(row.dataset.guestId);
-    const face = S.board?.guest_faces?.find(p => p.id === id);
-    const person = face || { id, handle: username, display_name: username, kind: 'guest' };
+  function syncAvatar(toggleBtn, guestId, username) {
+    if (!toggleBtn) return;
+    const person = avatarPersonFor(guestId, username);
     const key = JSON.stringify([person.display_name, person.handle, person.avatar]);
-    if (avatarKeys.get(row) === key) return;
-    if (avatarKeys.has(row)) row.firstElementChild.remove();
-    row.prepend(avatar(person, 'sm'));
-    avatarKeys.set(row, key);
+    if (avatarKeys.get(toggleBtn) === key) return;
+    const oldAv = toggleBtn.querySelector('.avatar');
+    if (oldAv) oldAv.remove();
+    const av = avatar(person, 'sm');
+    const chev = toggleBtn.querySelector('.guest-row-chev');
+    if (chev) chev.after(av);
+    else toggleBtn.prepend(av);
+    avatarKeys.set(toggleBtn, key);
   }
 
   function syncAvatars() {
-    for (const row of root().querySelectorAll('[data-guest-id]')) {
-      syncAvatar(row, row.querySelector('.grow strong').textContent);
+    const r = root();
+    if (!r) return;
+    for (const card of r.querySelectorAll('.guest-card[data-guest-id]')) {
+      const id = Number(card.dataset.guestId);
+      const name = card.dataset.username || card.querySelector('.guest-row-name')?.textContent || '';
+      syncAvatar(card.querySelector('.guest-row-toggle'), id, name);
     }
   }
 
-  function section(title, lede) {
-    const node = el('section', null, 'admin-section');
-    node.append(el('h2', title, 'pane-title'));
-    if (lede) node.append(el('p', lede, 'muted lede'));
-    return node;
-  }
-  function accessSummary(person, projects) {
-    const all = new Set(person.project_ids || []), tasks = new Set(person.task_ids || []);
-    return projects.flatMap(p => {
-      if (all.has(p.id)) return [p.name + ' (all tasks)'];
-      const n = (p.tasks || []).filter(t => tasks.has(t.id)).length;
-      return n ? [p.name + ': ' + plural(n, 'task')] : [];
-    }).join(', ') || 'No access';
-  }
-  let onMessageHandler = null;
-  let paneRev = 0;
-  let activeTokenReveal = null;
-  const guestRevealRev = new Map();
   function getGuestRev(id) { return guestRevealRev.get(String(id)) || 0; }
   function bumpGuestRev(id) {
     const k = String(id);
@@ -661,168 +751,470 @@ window.LyraGuestAdmin = (() => {
       && isVisible());
   }
   function isVisible() {
-    const el = root();
-    const pane = el && el.closest('.pane');
-    return !!(el && el.isConnected && !el.closest('[hidden]') && (!pane || pane.classList.contains('active')));
+    const node = root();
+    const pane = node && node.closest('.pane');
+    return !!(node && node.isConnected && !node.closest('[hidden]') && (!pane || pane.classList.contains('active')));
   }
   function clearReveal(scope) {
     paneRev++;
     activeTokenReveal = null;
+    if (activeTokenWipe) { activeTokenWipe(); activeTokenWipe = null; }
     for (const card of (scope || document).querySelectorAll('#guest-admin-content .guest-token-reveal')) {
       const code = card.querySelector('code');
       if (code) code.textContent = '';
       card.remove();
     }
   }
+  function clearCodeBanner() {
+    if (activeTokenWipe) { activeTokenWipe(); activeTokenWipe = null; }
+    const banner = root()?.querySelector('#guest-code-banner');
+    if (!banner) return;
+    for (const code of banner.querySelectorAll('code')) code.textContent = '';
+    banner.replaceChildren();
+    banner.hidden = true;
+  }
+
   function clear() {
     clearReveal(root());
+    clearCodeBanner();
     guestRevealRev.clear();
-    revision++; refreshAccounts = null; disabledExpanded = false; onMessageHandler = null;
-    pagerState = { invitesPage: 1, activePage: 1, disabledPage: 1 };
-    root().replaceChildren(); status().replaceChildren();
+    revision++;
+    refreshAccounts = null;
+    onMessageHandler = null;
+    latestProjects = [];
+    pageState = { status: 'active', q: '', page: 1, invitesPage: 1 };
+    inviteFormOpen = false;
+    openInvitesExpanded = false;
+    unfilteredActiveCount = null;
+    lastListData = null;
+    expandedIds.clear();
+    detailCache.clear();
+    loadingDetailIds.clear();
+    detailErrors.clear();
+    detailSeq.clear();
+    detailLoadedSeq.clear();
+    accessEditingIds.clear();
+    accessDrafts.clear();
+    originEditingIds.clear();
+    originDrafts.clear();
+    originErrors.clear();
+    root()?.replaceChildren();
+    status()?.replaceChildren();
   }
+
+  function buildListUrl(st) {
+    const params = new URLSearchParams();
+    params.set('page', String(st.page));
+    params.set('limit', String(PAGE_SIZE));
+    params.set('status', st.status === 'disabled' ? 'disabled' : 'active');
+    const q = st.q ? String(st.q).slice(0, 160) : '';
+    if (q) params.set('q', q);
+    return `${BASE}?${params.toString()}`;
+  }
+
   async function open(api, projects, issued, opts) {
     if (opts && Object.prototype.hasOwnProperty.call(opts, 'onMessage')) onMessageHandler = opts.onMessage;
+    if (Array.isArray(projects)) latestProjects = projects;
     const rev = ++revision;
-    const base = '/api/v1/admin/guests';
-    let changedWhileLoading = false;
-    refreshAccounts = () => { changedWhileLoading = true; };
-    let data, originsData;
+    const r = root();
+    if (!r) return;
+
+    const focusGuestId = opts && opts.focusGuestId != null ? Number(opts.focusGuestId) : null;
+    let searchTimer = null;
+
+    function hasFreshDetail(guestId) {
+      const k = String(guestId);
+      return detailCache.has(k)
+        && detailLoadedSeq.get(k) === detailSeq.get(k)
+        && !loadingDetailIds.has(k);
+    }
+
+    function latestSummary(guestId) {
+      return (lastListData && Array.isArray(lastListData.guests))
+        ? (lastListData.guests.find(item => item.guest_id === guestId) || null)
+        : null;
+    }
+
+    async function fetchDetail(guestId) {
+      const key = String(guestId);
+      const mySeq = (detailSeq.get(key) || 0) + 1;
+      detailSeq.set(key, mySeq);
+      loadingDetailIds.add(key);
+      detailErrors.delete(key);
+      const isCurrent = () => rev === revision && detailSeq.get(key) === mySeq;
+      try {
+        const d = await api('GET', `${BASE}/${guestId}`);
+        if (!isCurrent()) return null;
+        detailCache.set(key, d);
+        detailLoadedSeq.set(key, mySeq);
+        return d;
+      } catch (e) {
+        if (isCurrent()) {
+          detailLoadedSeq.delete(key);
+          detailErrors.set(key, e.message);
+        }
+        return null;
+      } finally {
+        if (detailSeq.get(key) === mySeq || rev !== revision) {
+          loadingDetailIds.delete(key);
+        }
+      }
+    }
+
+    async function locateFocusGuest(guestId) {
+      const d = await fetchDetail(guestId);
+      if (!d || rev !== revision) return false;
+      pageState.status = d.status === 'disabled' ? 'disabled' : 'active';
+      pageState.q = '';
+      expandedIds.add(String(guestId));
+      let scanPage = 1;
+      while (rev === revision) {
+        const chunk = await api('GET', `${BASE}?page=${scanPage}&limit=50&status=${pageState.status}`);
+        if (rev !== revision) return false;
+        const rows = chunk.guests || [];
+        const idx = rows.findIndex(item => item.guest_id === guestId);
+        if (idx >= 0) {
+          const offset = (scanPage - 1) * 50 + idx;
+          pageState.page = Math.floor(offset / PAGE_SIZE) + 1;
+          return true;
+        }
+        if (scanPage * 50 >= (chunk.total || 0) || !rows.length) break;
+        scanPage += 1;
+      }
+      pageState.page = 1;
+      return true;
+    }
+
+    let listSeq = 0;
+    let latestReload = null;
+
+    async function fetchListSnapshot({ refreshOpenDetails = false, forceDetailIds = [], seq } = {}) {
+      const mySeq = seq == null ? ++listSeq : seq;
+      const stale = () => rev !== revision || mySeq !== listSeq;
+      const cntPromise = pageState.q
+        ? api('GET', `${BASE}?page=1&limit=1&status=active`).catch(() => null)
+        : null;
+      let data = await api('GET', buildListUrl(pageState));
+      if (stale()) return null;
+      const pages = Math.max(1, Math.ceil((data.total || 0) / PAGE_SIZE));
+      if (pageState.page > pages) {
+        pageState.page = pages;
+        data = await api('GET', buildListUrl(pageState));
+        if (stale()) return null;
+      }
+      if (!pageState.q) {
+        unfilteredActiveCount = data.active_count;
+      } else if (cntPromise) {
+        const cntRes = await cntPromise;
+        if (!stale() && cntRes && cntRes.active_count != null) {
+          unfilteredActiveCount = cntRes.active_count;
+        }
+      }
+      const detailIds = new Set((forceDetailIds || []).map(String));
+      if (refreshOpenDetails) {
+        for (const row of (data.guests || [])) {
+          const gid = String(row.guest_id);
+          if (expandedIds.has(gid)) detailIds.add(gid);
+        }
+      }
+      if (detailIds.size) {
+        await Promise.all([...detailIds].map(id => fetchDetail(id)));
+        if (stale()) return null;
+      }
+      return data;
+    }
+
+    let focusedOk = false;
     try {
-      [data, originsData] = await Promise.all([
-        api('GET', base),
-        api('GET', base + '/trusted-origins'),
-      ]);
+      if (focusGuestId != null && Number.isFinite(focusGuestId)) {
+        focusedOk = await locateFocusGuest(focusGuestId);
+        if (rev !== revision) return;
+      }
+      const data = await fetchListSnapshot({ refreshOpenDetails: expandedIds.size > 0 });
+      if (!data || rev !== revision) return;
+      lastListData = data;
     } catch (e) {
       if (rev === revision) {
         status().textContent = e.message;
         const errEl = el('p', e.message, 'error');
         errEl.setAttribute('role', 'alert');
-        root().replaceChildren(errEl);
+        r.replaceChildren(errEl);
       }
       return;
     }
-    if (rev !== revision) return;
-    const invite = section('Invite a guest', "Guests sign in at /guest. They see only the projects and tasks you share, can post and react in those chats, and can’t edit anything. Their messages don't wake agents unless you allow it on their account.");
-    const invites = section('Open invites');
-    const accounts = section('Guest accounts');
-    const originsSec = section('Trusted Lyra origins',
-      'HTTPS origins allowed to sign in to this Lyra server as a guest shell from another host.');
-    invite.classList.add('guest-invite'); invites.classList.add('guest-open'); accounts.classList.add('guest-accounts');
-    originsSec.classList.add('guest-origins');
-    root().replaceChildren(invite, invites, accounts, originsSec);
+
+    // Mount page shell cleanly once per open().
+    const accounts = el('section', null, 'admin-section guest-accounts');
+    const pageHead = el('div', null, 'guest-page-head');
+    const titleWrap = el('div', null, 'guest-page-title-wrap');
+    titleWrap.append(el('h2', 'My guests', 'pane-title'));
+    const activePill = el('span', '', 'pill ok guest-active-pill');
+    titleWrap.append(activePill);
+    const inviteToggle = button('+ Invite guest', 'primary guest-invite-toggle');
+    inviteToggle.setAttribute('aria-controls', 'guest-invite-panel');
+    inviteToggle.setAttribute('aria-expanded', String(inviteFormOpen));
+    pageHead.append(titleWrap, inviteToggle);
+
+    const invitePanel = el('div', null, 'guest-invite');
+    invitePanel.id = 'guest-invite-panel';
+    invitePanel.hidden = !inviteFormOpen;
+    invitePanel.append(el('p',
+      "Guests sign in at /guest. They see only the projects and tasks you share, can post and react in those chats, and can’t edit anything. Their messages don't wake agents unless you allow it on their account.",
+      'muted lede'));
+    const inviteForm = el('form');
+    const fields = el('div', null, 'form-row guest-fields');
+    const invName = el('input');
+    invName.maxLength = 160;
+    const expires = expiryPicker();
+    invName.setAttribute('aria-keyshortcuts', 'ArrowDown');
+    expires.trigger.setAttribute('aria-keyshortcuts', 'ArrowUp');
+    fields.append(labelField('Label', invName), expires.field);
+    fields.addEventListener('keydown', ev => {
+      if (ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      let target;
+      if (ev.target === invName && ev.key === 'ArrowDown') target = expires.trigger;
+      if (ev.target === expires.trigger && ev.key === 'ArrowUp') target = invName;
+      if (!target) return;
+      ev.preventDefault();
+      target.focus();
+    });
+    const grant = assignments(latestProjects, {});
+    const inviteSubmit = el('button', 'Create invite', 'primary');
+    inviteSubmit.type = 'submit';
+    const inviteCancel = button('Cancel', 'quiet', () => {
+      invName.value = '';
+      expires.reset();
+      grant.reset();
+      inviteErr.textContent = '';
+      inviteErr.hidden = true;
+      inviteFormOpen = false;
+      syncInviteVisibility();
+      inviteToggle.focus();
+    });
+    const inviteActs = el('div', null, 'guest-invite-actions');
+    inviteActs.append(inviteSubmit, inviteCancel);
+    const inviteErr = el('p', null, 'error guest-inline-error');
+    inviteErr.setAttribute('role', 'alert');
+    inviteErr.hidden = true;
+    inviteForm.append(fields, grant.field, inviteActs, inviteErr);
+    invitePanel.append(inviteForm);
+
+    function syncInviteVisibility() {
+      invitePanel.hidden = !inviteFormOpen;
+      inviteToggle.setAttribute('aria-expanded', String(inviteFormOpen));
+    }
+    inviteToggle.onclick = () => {
+      inviteFormOpen = !inviteFormOpen;
+      syncInviteVisibility();
+      if (inviteFormOpen) invName.focus({ preventScroll: true });
+    };
+
+    const codeBanner = el('div', null, 'guest-code-banner');
+    codeBanner.id = 'guest-code-banner';
+    codeBanner.hidden = true;
+
+    const openSec = el('div', null, 'guest-open');
+    const openDisclosure = button('', 'guest-open-disclosure quiet-disclosure', () => {
+      openInvitesExpanded = !openInvitesExpanded;
+      renderOpenInvites();
+    });
+    const openChevron = el('span', null, 'guest-disclosure-chevron quiet-disclosure-chevron');
+    openChevron.setAttribute('aria-hidden', 'true');
+    openChevron.append(icon('chevron', 12));
+    const openLabel = el('span', 'Open invites');
+    const openCount = el('span', '', 'conv-group-count');
+    openCount.setAttribute('aria-hidden', 'true');
+    openDisclosure.append(openChevron, openLabel, openCount);
+    const openWrap = el('div');
+    openWrap.id = 'guest-open-invites-panel';
+    openWrap.hidden = true;
+    openDisclosure.setAttribute('aria-controls', openWrap.id);
+    const openList = el('div');
+    const openPager = el('div', null, 'section-pager');
+    openPager.hidden = true;
+    openWrap.append(openList, openPager);
+    openSec.append(openDisclosure, openWrap);
+
+    const toolbar = el('div', null, 'guest-toolbar');
+    const searchInput = el('input', null, 'guest-search');
+    searchInput.type = 'search';
+    searchInput.maxLength = 160;
+    searchInput.placeholder = 'Search guests';
+    searchInput.autocomplete = 'off';
+    searchInput.value = String(pageState.q || '').slice(0, 160);
+    pageState.q = searchInput.value.trim();
+    searchInput.setAttribute('aria-label', 'Search guests');
+
+    const statusSeg = el('div', null, 'seg guest-status-seg');
+    statusSeg.setAttribute('role', 'radiogroup');
+    statusSeg.setAttribute('aria-label', 'Filter guest accounts by status');
+    const segActive = button('', 'seg-btn');
+    segActive.setAttribute('role', 'radio');
+    segActive.dataset.guestStatus = 'active';
+    const segDisabled = button('', 'seg-btn');
+    segDisabled.setAttribute('role', 'radio');
+    segDisabled.dataset.guestStatus = 'disabled';
+    statusSeg.append(segActive, segDisabled);
+    toolbar.append(searchInput, statusSeg);
+
+    const filterErr = el('p', null, 'error guest-inline-error guest-filter-error');
+    filterErr.setAttribute('role', 'alert');
+    filterErr.hidden = true;
+    const listEl = el('div', null, 'guest-list');
+    const listPager = el('div', null, 'section-pager guest-accounts-pager');
+    listPager.hidden = true;
+    const emptyMsg = el('p', null, 'muted guest-empty');
+    emptyMsg.hidden = true;
+    const envOriginsEl = el('p', null, 'muted guest-env-origins');
+    envOriginsEl.hidden = true;
+
+    accounts.append(pageHead, invitePanel, codeBanner, openSec, toolbar, filterErr, listEl, listPager, emptyMsg);
+    r.replaceChildren(accounts, envOriginsEl);
     status().replaceChildren();
-    function showInlineError(anchor, msg) {
-      const box = anchor?.closest('.guest-access-editor, form, .admin-section') || root();
-      let err = box.querySelector(':scope > .guest-inline-error');
-      if (!err) {
-        err = el('p', null, 'error guest-inline-error');
-        err.setAttribute('role', 'alert');
-        box.append(err);
+
+    function showFilterError(msg) {
+      filterErr.textContent = msg;
+      filterErr.hidden = false;
+      status().textContent = msg;
+    }
+
+    function clearFilterError() {
+      filterErr.textContent = '';
+      filterErr.hidden = true;
+    }
+
+    function syncSegmentedFilter() {
+      const d = lastListData || { active_count: 0, disabled_count: 0 };
+      const actCount = unfilteredActiveCount != null ? unfilteredActiveCount : d.active_count;
+      activePill.textContent = `${actCount} active`;
+      segActive.textContent = `Active (${d.active_count})`;
+      segDisabled.textContent = `Disabled (${d.disabled_count})`;
+      const isAct = pageState.status !== 'disabled';
+      segActive.setAttribute('aria-checked', String(isAct));
+      segActive.tabIndex = isAct ? 0 : -1;
+      segDisabled.setAttribute('aria-checked', String(!isAct));
+      segDisabled.tabIndex = isAct ? -1 : 0;
+    }
+
+    let committedFilter = {
+      status: pageState.status,
+      q: pageState.q,
+      page: (lastListData && lastListData.page) || pageState.page,
+    };
+
+    function restoreCommittedFilter() {
+      pageState.status = committedFilter.status;
+      pageState.q = committedFilter.q;
+      pageState.page = committedFilter.page;
+      if (searchInput.value !== committedFilter.q) {
+        searchInput.value = committedFilter.q;
       }
-      err.textContent = msg;
-      err.hidden = false;
+      syncSegmentedFilter();
     }
-    function clearInlineErrors(scope) {
-      for (const err of (scope || root()).querySelectorAll('.guest-inline-error')) err.remove();
-    }
-    function pulseGuestRow(gid) {
-      if (gid == null) return;
-      const row = root().querySelector(`[data-guest-id="${gid}"]`);
-      if (!row) return;
-      row.classList.remove('is-saved-pulse');
-      void row.offsetWidth;
-      row.classList.add('is-saved-pulse');
-      row.addEventListener('animationend', () => row.classList.remove('is-saved-pulse'), { once: true });
-    }
-    async function apply(b, method, suffix, body, success, issuedFor, after, conflictMessage) {
-      b.disabled = true;
-      clearInlineErrors(b.closest('.guest-access-editor, form, .admin-section') || root());
-      const isTokenRotate = !!(issuedFor && issuedFor.guestId != null);
-      if (isTokenRotate) bumpGuestRev(issuedFor.guestId);
-      const pRev = paneRev;
-      const gRev = isTokenRotate ? getGuestRev(issuedFor.guestId) : 0;
-      try {
-        const result = await api(method, base + suffix, body);
-        if (result.token) {
-          const candidate = { token: result.token, guestId: issuedFor?.guestId, label: issuedFor?.label,
-            paneRev: pRev, guestRev: gRev };
-          if (!tokenRevealValid(candidate)) {
-            if (revision !== rev) {
-              if (refreshAccounts) refreshAccounts();
-            } else {
-              await open(api, projects, null);
-            }
-            return true;
-          }
-          activeTokenReveal = candidate;
-          const next = revision + 1;
-          await open(api, projects, candidate);
-          if (revision === next) {
-            status().textContent = success;
-            if (success && typeof toast === 'function') toast(success);
-            if (after && isVisible()) after();
-          }
-          return true;
-        }
-        if (revision !== rev) {
-          if (refreshAccounts) refreshAccounts();
-          return true;
-        }
-        const next = revision + 1;
-        const reveal = result.code ? { ...result, ...issuedFor } : null;
-        await open(api, projects, reveal);
-        if (revision === next && !result.code) {
-          status().textContent = success;
-          if (success && typeof toast === 'function') toast(success);
-          if (after && isVisible()) after();
-        }
-        return true;
-      } catch (e) {
-        const msg = conflictMessage && e.data?.error === 'handle_taken' ? conflictMessage : e.message;
-        if (revision === rev) {
-          status().textContent = msg;
-          showInlineError(b, msg);
-          if (typeof toast === 'function') toast(msg, 'bad');
-        }
-        return false;
+
+    async function setStatusFilter(nextStatus, { focusBtn = false } = {}) {
+      const normalized = nextStatus === 'disabled' ? 'disabled' : 'active';
+      if (normalized === pageState.status) {
+        if (focusBtn) (normalized === 'disabled' ? segDisabled : segActive).focus({ preventScroll: true });
+        return;
       }
-      finally {
-        const wasFocused = document.activeElement === b || document.activeElement === document.body;
-        b.disabled = false;
-        if (wasFocused && b.isConnected && !b.disabled) b.focus({ preventScroll: true });
+      if (searchTimer) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+      }
+      pageState.status = normalized;
+      pageState.page = 1;
+      syncSegmentedFilter();
+      if (focusBtn) (normalized === 'disabled' ? segDisabled : segActive).focus({ preventScroll: true });
+      const res = await reloadView({ refreshOpenDetails: true, reportError: true });
+      if (res && !res.ok && res.error && rev === revision) {
+        restoreCommittedFilter();
+        showFilterError(res.error.message || 'Could not load guest list.');
       }
     }
-    function clearGuestReveal(guestId, invalidate) {
-      if (invalidate && guestId != null) bumpGuestRev(guestId);
-      for (const card of accounts.querySelectorAll('.guest-token-reveal')) {
-        if (guestId == null || card.dataset.tokenGuestId === String(guestId)) {
-          const code = card.querySelector('code');
-          if (code) code.textContent = '';
-          card.remove();
-        }
+    segActive.onclick = () => setStatusFilter('active');
+    segDisabled.onclick = () => setStatusFilter('disabled');
+    statusSeg.addEventListener('keydown', ev => {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.isComposing) return;
+      const key = ev.key;
+      if (key === 'ArrowLeft' || key === 'ArrowUp' || key === 'Home') {
+        ev.preventDefault();
+        setStatusFilter(key === 'Home' ? 'active' : (pageState.status === 'active' ? 'disabled' : 'active'), { focusBtn: true });
+      } else if (key === 'ArrowRight' || key === 'ArrowDown' || key === 'End') {
+        ev.preventDefault();
+        setStatusFilter(key === 'End' ? 'disabled' : (pageState.status === 'active' ? 'disabled' : 'active'), { focusBtn: true });
+      }
+    });
+
+    async function runSearchFilter() {
+      if (searchTimer) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+      }
+      const raw = searchInput.value;
+      if (raw.length > 160) searchInput.value = raw.slice(0, 160);
+      const nextQ = searchInput.value.trim().slice(0, 160);
+      pageState.q = nextQ;
+      pageState.page = 1;
+      const res = await reloadView({ refreshOpenDetails: true, reportError: true });
+      if (res && !res.ok && res.error && rev === revision) {
+        restoreCommittedFilter();
+        showFilterError(res.error.message || 'Search failed.');
       }
     }
-    function showCode(container, item) {
+
+    searchInput.oninput = () => {
+      if (searchInput.value.length > 160) searchInput.value = searchInput.value.slice(0, 160);
+      if (searchTimer) clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        searchTimer = null;
+        if (rev === revision) runSearchFilter();
+      }, 160);
+    };
+    searchInput.onkeydown = ev => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+        runSearchFilter();
+      } else if (ev.key === 'Escape' && searchInput.value) {
+        ev.preventDefault();
+        searchInput.value = '';
+        if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+        runSearchFilter();
+      }
+    };
+
+    function showCode(item) {
       const rec = item || issued;
+      if (!rec) return;
+      if (activeTokenWipe) { activeTokenWipe(); activeTokenWipe = null; }
+      activeTokenReveal = null;
       const area = el('div', null, 'code-card' + (rec.token ? ' guest-token-reveal' : ''));
       area.setAttribute('role', 'status');
       if (rec.token) {
         let secret = rec.token;
         if (rec.guestId != null) area.dataset.tokenGuestId = String(rec.guestId);
         const tokenEl = el('code', secret);
+        activeTokenWipe = () => {
+          secret = null;
+          tokenEl.textContent = '';
+        };
         const row = el('div', null, 'guest-code-line');
         const btnRow = el('div', null, 'guest-token-reveal-actions');
         const copy = button('Copy token', 'primary', async () => {
           if (!secret) return;
           if (await copyText(secret)) status().textContent = 'Token copied.';
-          else { const r = document.createRange(); r.selectNodeContents(tokenEl); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); }
+          else {
+            const range = document.createRange();
+            range.selectNodeContents(tokenEl);
+            const sel = getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
         });
         const dismiss = button('Dismiss', 'quiet', () => {
-          secret = null;
-          tokenEl.textContent = '';
-          area.remove();
-          root().querySelector(`[data-guest-id="${rec.guestId}"] .guest-token-rotate`)?.focus();
+          clearGuestReveal(rec.guestId, true);
+          r.querySelector(`[data-guest-id="${rec.guestId}"] .guest-token-rotate`)?.focus({ preventScroll: true });
         });
         btnRow.append(copy, dismiss);
         row.append(tokenEl, btnRow);
@@ -831,202 +1223,451 @@ window.LyraGuestAdmin = (() => {
           el('span', "Shown once. You won't see this again.", 'muted'),
           row
         );
-        container.insertBefore(area, container.querySelector('.guest-toolbar')?.nextSibling || null);
-        copy.focus();
+        codeBanner.replaceChildren(area);
+        codeBanner.hidden = false;
+        copy.focus({ preventScroll: true });
         return;
       }
       const url = new URL('/guest', location.origin);
-      if (rec.reset) url.hash = 'reset'; else url.searchParams.set('invite', rec.code);
-      const expires = new Date(rec.expires_at * 1000).toLocaleString();
-      area.append(el('strong', (rec.reset ? 'Reset code for ' : 'Invite for ') + rec.label),
-        el('span', 'Shown once. It works once and expires ' + expires + '.', 'muted'));
+      if (rec.reset) url.hash = 'reset';
+      else url.searchParams.set('invite', rec.code);
+      const expText = new Date(rec.expires_at * 1000).toLocaleString();
+      area.append(
+        el('strong', (rec.reset ? 'Reset code for ' : 'Invite for ') + rec.label),
+        el('span', 'Shown once. It works once and expires ' + expText + '.', 'muted')
+      );
       if (rec.reset) area.append(el('code', rec.code));
       const line = el('div', null, 'guest-code-line');
+      const link = el('code', url.href);
       const copy = button(rec.reset ? 'Copy reset details' : 'Copy link', 'primary', async () => {
         const details = rec.reset ? rec.code + '\n' + url.href : url.href;
         if (await copyText(details)) status().textContent = rec.reset ? 'Reset details copied.' : 'Link copied.';
-        else { const r = document.createRange(); r.selectNodeContents(link); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); }
+        else {
+          const range = document.createRange();
+          range.selectNodeContents(link);
+          const sel = getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
       });
-      const link = el('code', url.href);
-      line.append(link, copy); area.append(line); container.append(area); copy.focus();
+      const dismiss = button('Dismiss', 'quiet', () => {
+        area.remove();
+        if (!codeBanner.childElementCount) codeBanner.hidden = true;
+      });
+      const btnRow = el('div', null, 'guest-token-reveal-actions');
+      btnRow.append(copy, dismiss);
+      line.append(link, btnRow);
+      area.append(line);
+      codeBanner.replaceChildren(area);
+      codeBanner.hidden = false;
+      copy.focus({ preventScroll: true });
     }
-    const form = el('form'), fields = el('div', null, 'form-row guest-fields');
-    const name = el('input'); name.maxLength = 160;
-    const expires = expiryPicker();
-    name.setAttribute('aria-keyshortcuts', 'ArrowDown');
-    expires.trigger.setAttribute('aria-keyshortcuts', 'ArrowUp');
-    fields.append(label('Label', name), expires.field);
-    fields.addEventListener('keydown', ev => {
-      if (ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
-      let target;
-      if (ev.target === name && ev.key === 'ArrowDown') target = expires.trigger;
-      if (ev.target === expires.trigger && ev.key === 'ArrowUp') target = name;
-      if (!target) return;
+
+    function clearGuestReveal(guestId, invalidate) {
+      if (invalidate && guestId != null) bumpGuestRev(guestId);
+      for (const card of r.querySelectorAll('.guest-token-reveal')) {
+        if (guestId == null || card.dataset.tokenGuestId === String(guestId)) {
+          if (activeTokenWipe) { activeTokenWipe(); activeTokenWipe = null; }
+          const code = card.querySelector('code');
+          if (code) code.textContent = '';
+          card.remove();
+        }
+      }
+      if (!codeBanner.childElementCount) codeBanner.hidden = true;
+    }
+
+    function pulseGuestRow(gid) {
+      if (gid == null) return;
+      const card = r.querySelector(`.guest-card[data-guest-id="${gid}"]`);
+      if (!card) return;
+      card.classList.remove('is-saved-pulse');
+      void card.offsetWidth;
+      card.classList.add('is-saved-pulse');
+      card.addEventListener('animationend', () => card.classList.remove('is-saved-pulse'), { once: true });
+    }
+
+    function showPanelError(scopeEl, msg) {
+      if (!scopeEl) return;
+      let err = scopeEl.querySelector(':scope > .guest-inline-error');
+      if (!err) {
+        err = el('p', null, 'error guest-inline-error');
+        err.setAttribute('role', 'alert');
+        scopeEl.append(err);
+      }
+      err.textContent = msg;
+      err.hidden = false;
+    }
+
+    function clearPanelErrors(scopeEl) {
+      for (const err of (scopeEl || r).querySelectorAll('.guest-inline-error')) err.remove();
+    }
+
+    async function mutateGuest(btn, method, suffix, body, successMsg, optsMut) {
+      const o = optsMut || {};
+      btn.disabled = true;
+      const errScope = o.errorScope || btn.closest('.guest-panel, .guest-invite, .admin-section');
+      clearPanelErrors(errScope);
+      const pRev = paneRev;
+      let gRev = null;
+      if (o.issuedFor && o.issuedFor.guestId != null) {
+        bumpGuestRev(o.issuedFor.guestId);
+        clearGuestReveal(o.issuedFor.guestId, false);
+        gRev = getGuestRev(o.issuedFor.guestId);
+      }
+      try {
+        const result = await api(method, BASE + suffix, body);
+        if (rev !== revision) return false;
+        if (o.onResult) await o.onResult(result);
+        await reloadView({ refreshOpenDetails: true, forceDetailIds: o.guestId != null ? [o.guestId] : [] });
+        if (rev !== revision) return false;
+        if (successMsg) {
+          status().textContent = successMsg;
+          if (typeof toast === 'function') toast(successMsg);
+        }
+        if (result && result.token && o.issuedFor) {
+          const cand = { token: result.token, guestId: o.issuedFor.guestId, label: o.issuedFor.label, paneRev: pRev, guestRev: gRev };
+          activeTokenReveal = null;
+          if (tokenRevealValid(cand)) showCode(cand);
+        } else if (result && result.code && o.issuedFor) {
+          showCode({ ...result, ...o.issuedFor });
+        }
+        if (o.after && isVisible()) o.after();
+        return true;
+      } catch (e) {
+        const msg = o.conflictMessage && e.data?.error === 'handle_taken' ? o.conflictMessage : e.message;
+        if (rev === revision) {
+          status().textContent = msg;
+          if (errScope) showPanelError(errScope, msg);
+          if (typeof toast === 'function') toast(msg, 'bad');
+        }
+        return false;
+      } finally {
+        if (btn.isConnected) btn.disabled = false;
+      }
+    }
+
+    inviteForm.onsubmit = async ev => {
       ev.preventDefault();
-      target.focus();
-    });
-    const grant = assignments(projects, {}), submit = el('button', 'Create invite', 'primary');
-    submit.type = 'submit'; form.append(fields, grant.field, submit);
-    invite.append(form);
-    form.onsubmit = ev => {
-      ev.preventDefault();
-      const body = { label: name.value, ...grant.value() };
-      const expiry = expires.expiry();
-      if (expiry !== null) body.expires_at = expiry;
-      apply(submit, 'POST', '/invites', body, '', { label: name.value || 'guest' });
+      inviteSubmit.disabled = true;
+      inviteErr.hidden = true;
+      const labelText = invName.value;
+      const body = { label: labelText, ...grant.value() };
+      const exp = expires.expiry();
+      if (exp !== null) body.expires_at = exp;
+      try {
+        const result = await api('POST', BASE + '/invites', body);
+        if (rev !== revision) return;
+        invName.value = '';
+        expires.reset();
+        grant.reset();
+        inviteFormOpen = false;
+        syncInviteVisibility();
+        if (result && result.code) showCode({ ...result, label: labelText || 'guest' });
+        await reloadView({ refreshOpenDetails: true });
+        if (rev === revision && !result?.code) {
+          status().textContent = 'Invite created.';
+          if (typeof toast === 'function') toast('Invite created.');
+        }
+      } catch (e) {
+        if (rev === revision) {
+          inviteErr.textContent = e.message;
+          inviteErr.hidden = false;
+          status().textContent = e.message;
+          if (typeof toast === 'function') toast(e.message, 'bad');
+        }
+      } finally {
+        if (inviteSubmit.isConnected) inviteSubmit.disabled = false;
+      }
     };
-    const pending = data.invites.filter(i => !i.redeemed_at && !i.guest_id && i.expires_at * 1000 > Date.now());
-    const pendingWrap = el('div');
-    const pendingPager = el('div', null, 'section-pager');
-    pendingPager.hidden = true;
-    if (pending.length) {
-      invites.append(pendingWrap, pendingPager);
-    } else {
-      invites.append(el('p', 'No open invites.', 'muted'));
-    }
-    function renderPendingInvites() {
-      if (!pending.length) return;
+
+    function renderOpenInvites() {
+      const pending = (lastListData && lastListData.invites) || [];
+      if (!pending.length) {
+        openSec.hidden = true;
+        openWrap.hidden = true;
+        openList.replaceChildren();
+        return;
+      }
+      openSec.hidden = false;
+      openDisclosure.classList.toggle('is-open', openInvitesExpanded);
+      openDisclosure.setAttribute('aria-expanded', String(openInvitesExpanded));
+      openDisclosure.setAttribute('aria-label', `${openInvitesExpanded ? 'Hide' : 'Show'} open invites, ${pending.length}`);
+      openCount.textContent = `(${pending.length})`;
+      openWrap.hidden = !openInvitesExpanded;
+      if (!openInvitesExpanded) return;
+
       const B = window.LyraBoard;
-      const paged = B.paginate(pending, pagerState.invitesPage, B.LIST_PAGE_SIZE);
-      pagerState.invitesPage = paged.page;
-      // Task #77 §9: a compact table of Label, Access, Expires and Cancel.
+      const paged = B.paginate(pending, pageState.invitesPage, PAGE_SIZE);
+      pageState.invitesPage = paged.page;
       const table = el('table', null, 'guest-invite-table'), head = el('tr'), body = el('tbody');
       table.append(el('caption', 'Open guest invites', 'sr-only'));
-      for (const name of ['Label', 'Access', 'Expires']) { const th = el('th', name); th.scope = 'col'; head.append(th); }
-      const actions = el('th'); actions.scope = 'col'; actions.append(el('span', 'Actions', 'sr-only')); head.append(actions);
-      const thead = el('thead'); thead.append(head); table.append(thead, body);
+      for (const colName of ['Label', 'Access', 'Expires']) {
+        const th = el('th', colName);
+        th.scope = 'col';
+        head.append(th);
+      }
+      const actTh = el('th');
+      actTh.scope = 'col';
+      actTh.append(el('span', 'Actions', 'sr-only'));
+      head.append(actTh);
+      const thead = el('thead');
+      thead.append(head);
+      table.append(thead, body);
+
       for (const item of paged.items) {
         const row = el('tr');
         row.dataset.inviteId = item.invite_id;
-        const label = el('td', null, 'guest-invite-label'); label.append(el('strong', item.label || 'Invitation'));
-        const expiry = el('td', 'in ' + plural(Math.max(1, Math.ceil((item.expires_at * 1000 - Date.now()) / 86400000)), 'day'), 'num');
+        const lbl = el('td', null, 'guest-invite-label');
+        lbl.append(el('strong', item.label || 'Invitation'));
+        const expDays = Math.max(1, Math.ceil((item.expires_at * 1000 - Date.now()) / 86400000));
+        const expiry = el('td', 'in ' + plural(expDays, 'day'), 'num');
         expiry.dataset.tip = new Date(item.expires_at * 1000).toLocaleString();
         const cancel = button('Cancel', 'danger', () => {
-          if (window.confirm('Cancel this invite? The code will stop working.'))
-            apply(cancel, 'DELETE', '/invites/' + item.invite_id, undefined, 'Invitation cancelled.');
+          if (window.confirm('Cancel this invite? The code will stop working.')) {
+            mutateGuest(cancel, 'DELETE', '/invites/' + item.invite_id, undefined, 'Invitation cancelled.', {
+              errorScope: openWrap,
+            });
+          }
         });
         cancel.setAttribute('aria-label', 'Cancel the invite ' + (item.label || 'Invitation'));
-        const act = el('td', null, 'act'); act.append(cancel);
-        row.append(label, el('td', accessSummary(item, projects), 'muted'), expiry, act); body.append(row);
+        const act = el('td', null, 'act');
+        act.append(cancel);
+        row.append(lbl, el('td', accessCountText(item), 'muted'), expiry, act);
+        body.append(row);
       }
-      pendingWrap.replaceChildren(table);
-      B.syncListPager(pendingPager, document, {
+      openList.replaceChildren(table);
+      B.syncListPager(openPager, document, {
         page: paged.page,
         pages: paged.pages,
         total: pending.length,
-        pageSize: B.LIST_PAGE_SIZE,
+        pageSize: PAGE_SIZE,
         label: 'Open guest invites pages',
         compact: true,
-        fallback: pendingWrap.querySelector('button'),
+        fallback: openList.querySelector('button'),
         onPage: (nextPage, dir) => {
-          pagerState.invitesPage = nextPage;
-          renderPendingInvites();
-          B.restoreListPagerFocus(pendingPager, dir, pendingWrap.querySelector('button'));
+          pageState.invitesPage = nextPage;
+          renderOpenInvites();
+          B.restoreListPagerFocus(openPager, dir, openList.querySelector('button'));
         },
       });
     }
-    renderPendingInvites();
-    const activeList = el('div');
-    const activePager = el('div', null, 'section-pager');
-    activePager.hidden = true;
-    const empty = el('p', null, 'muted');
-    const group = el('div');
-    const disabledList = el('div');
-    const disabledPager = el('div', null, 'section-pager');
-    disabledPager.hidden = true;
-    group.id = 'guest-disabled-list';
-    group.setAttribute('role', 'group');
-    group.setAttribute('aria-label', 'Disabled accounts');
-    group.append(disabledList, disabledPager);
-    let guests = data.guests;
-    const toggle = button('', 'guest-disclosure quiet-disclosure', () => {
-      disabledExpanded = !disabledExpanded;
-      renderAccounts();
-    });
-    const chevron = el('span', null, 'guest-disclosure-chevron quiet-disclosure-chevron');
-    chevron.setAttribute('aria-hidden', 'true');
-    chevron.append(icon('chevron', 12));
-    const toggleLabel = el('span'), count = el('span', null, 'conv-group-count');
-    count.setAttribute('aria-hidden', 'true');
-    toggle.setAttribute('aria-controls', group.id);
-    toggle.append(chevron, toggleLabel, count);
-    const toolbar = el('div', null, 'guest-toolbar'), activePill = el('span', null, 'pill ok');
-    let filterQ = '';
-    const filter = el('input'); filter.type = 'search'; filter.placeholder = 'Filter guests'; filter.autocomplete = 'off';
-    filter.setAttribute('aria-label', 'Filter guests by username or shared scope');
-    filter.oninput = () => {
-      filterQ = filter.value.trim().toLowerCase();
-      pagerState.activePage = 1;
-      pagerState.disabledPage = 1;
-      renderAccounts();
-    };
-    toolbar.append(activePill);
-    accounts.append(toolbar, activeList, activePager, empty);
-    const matches = g => !filterQ || (g.username + ' ' + accessSummary(g, projects)).toLowerCase().includes(filterQ);
 
-    function syncAgentsPill(pills, active, enabled) {
-      let badge = pills.querySelector('.guest-agents-pill');
-      if (active && enabled) {
-        if (!badge) {
-          badge = el('span', 'Agents on', 'pill info guest-agents-pill');
-          pills.append(badge);
-        }
-      } else if (badge) {
-        badge.remove();
-      }
+    function syncRowPills(pillsEl, active, canMsg, hasOrigin) {
+      pillsEl.replaceChildren(
+        el('span', active ? 'Active' : 'Disabled', active ? 'pill ok' : 'pill')
+      );
+      if (active && canMsg) pillsEl.append(el('span', 'Agents on', 'pill info guest-agents-pill'));
+      if (active && hasOrigin) pillsEl.append(el('span', 'Origin set', 'pill guest-origin-pill'));
     }
 
-    function guestRow(g) {
-      const active = g.status === 'active';
-      const row = el('div', null, 'list-row' + (active ? '' : ' is-disabled')), details = el('div', null, 'grow');
-      details.append(el('strong', g.username), el('div', accessSummary(g, projects), 'muted'));
-      row.dataset.guestId = g.guest_id;
-      row.dataset.hasToken = g.has_token ? '1' : '0';
-      row.dataset.ceiling = g.api_ceiling || 'read_only';
-      row.dataset.canMessageAgents = g.can_message_agents ? '1' : '0';
-      const pills = el('div', null, 'guest-row-pills');
-      pills.append(el('span', active ? 'Active' : 'Disabled', active ? 'pill ok' : 'pill'));
-      syncAgentsPill(pills, active, !!g.can_message_agents);
-      row.append(details, pills);
-      syncAvatar(row, g.username);
-      if (!active) {
-        if (g.disabled_at != null) details.append(el('div', disabledDate(g.disabled_at), 'muted'));
-        const enable = button('Re-enable', 'ghost', () => apply(enable, 'POST', '/' + g.guest_id + '/enable', {},
-          g.username + ' re-enabled. They can sign in again.', null, () => {
-            root().querySelector(`[data-guest-id="${g.guest_id}"] .guest-edit`)?.focus();
-          }, g.username + " can't be re-enabled: the name " + g.username + " is now in use."));
-        enable.setAttribute('aria-label', 'Re-enable ' + g.username);
-        const actions = el('div', null, 'guest-row-actions');
-        actions.append(enable);
-        row.append(actions);
-        return row;
+    function buildExpandedPanel(summary, panel) {
+      const id = summary.guest_id;
+      const key = String(id);
+      const detail = detailCache.get(key) || null;
+      const isLoading = loadingDetailIds.has(key) && !detail;
+      const errMsg = detailErrors.get(key) || '';
+      const active = (detail ? detail.status : summary.status) === 'active';
+
+      if (isLoading) {
+        panel.replaceChildren(el('p', 'Loading guest details\u2026', 'muted'));
+        return;
       }
-      const edit = button('Edit access', 'ghost guest-edit', () => {
-        if (editor.childElementCount) { editor.replaceChildren(); edit.setAttribute('aria-expanded','false'); return; }
-        const picker = assignments(projects, guests.find(person => person.guest_id === g.guest_id) || g);
-        const cancel = button('Cancel', 'quiet', () => { editor.replaceChildren(); edit.setAttribute('aria-expanded','false'); edit.focus(); });
-        const save = button('Save access', 'primary', () => apply(save, 'PATCH', '/' + g.guest_id, picker.value(),
-          'Access saved.', null, () => {
-            pulseGuestRow(g.guest_id);
-            root().querySelector(`[data-guest-id="${g.guest_id}"] .guest-edit`)?.focus();
-          }));
-        editor.append(picker.field, cancel, save); edit.setAttribute('aria-expanded','true'); picker.field.querySelector('input').focus();
-      });
-      edit.setAttribute('aria-expanded','false');
-      const reset = button('Reset code', 'ghost', () => apply(reset,'POST','/' + g.guest_id + '/reset',{},'', {reset:true,label:g.username}));
-      const disable = button('Disable', 'danger', () => {
-        if (window.confirm('Disable ' + g.username + '? Their guest sessions will end.')) {
-          clearGuestReveal(g.guest_id, true);
-          apply(disable, 'DELETE', '/' + g.guest_id, undefined,
-            g.username + ' disabled. The account is under disabled accounts.', null, () => {
-              const target = root().querySelector('.guest-disclosure');
-              if (target) { target.focus(); target.classList.add('is-jump-target'); }
+      if (!detail && errMsg) {
+        const retry = button('Retry', 'ghost', async () => {
+          const p = fetchDetail(id);
+          const reqSeq = detailSeq.get(key);
+          buildExpandedPanel(latestSummary(id) || summary, panel);
+          await p;
+          if (rev === revision && panel.isConnected && detailSeq.get(key) === reqSeq) {
+            buildExpandedPanel(latestSummary(id) || summary, panel);
+          }
+        });
+        const err = el('p', errMsg, 'error');
+        err.setAttribute('role', 'alert');
+        panel.replaceChildren(err, retry);
+        return;
+      }
+      const g = detail || summary;
+      const freshDetail = hasFreshDetail(id);
+
+      if (!active) {
+        const row = el('div', null, 'guest-panel-row');
+        row.append(
+          el('span', 'Status', 'guest-panel-label'),
+          el('span', disabledDate(g.disabled_at) || 'Disabled', 'guest-panel-val muted')
+        );
+        const enableBtn = button('Re-enable', 'ghost guest-enable', () => {
+          mutateGuest(enableBtn, 'POST', `/${id}/enable`, {},
+            `${g.username} re-enabled. They can sign in again.`, {
+              guestId: id,
+              errorScope: panel,
+              conflictMessage: `${g.username} can't be re-enabled: the name ${g.username} is now in use.`,
+              onResult: () => {
+                expandedIds.delete(key);
+                pageState.status = 'active';
+                pageState.page = 1;
+                unfilteredActiveCount = null;
+                detailCache.delete(key);
+                detailLoadedSeq.delete(key);
+              },
+              after: () => {
+                r.querySelector(`.guest-card[data-guest-id="${id}"] .guest-row-toggle`)?.focus({ preventScroll: true });
+              },
             });
+        });
+        enableBtn.setAttribute('aria-label', 'Re-enable ' + g.username);
+        const ctrl = el('div', null, 'guest-panel-ctl');
+        ctrl.append(enableBtn);
+        row.append(ctrl);
+        panel.replaceChildren(row);
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+
+      // 1. Access row
+      const accessRow = el('div', null, 'guest-panel-row guest-panel-row-access');
+      const accessLabel = el('span', 'Access', 'guest-panel-label');
+      const accessValWrap = el('div', null, 'guest-panel-val');
+      const countLine = el('div', g.project_ids ? formatAccessCount(g.project_ids.length, (g.task_ids || []).length) : accessCountText(g));
+      accessValWrap.append(countLine);
+      const namesLine = accessNamesText(g, latestProjects);
+      if (namesLine) accessValWrap.append(el('div', namesLine, 'muted guest-access-names'));
+      const accessCtl = el('div', null, 'guest-panel-ctl');
+      const editBtn = button(accessEditingIds.has(key) ? 'Close' : 'Edit', 'ghost guest-edit', async () => {
+        if (accessEditingIds.has(key)) {
+          accessEditingIds.delete(key);
+          accessDrafts.delete(key);
+          buildExpandedPanel(summary, panel);
+          panel.querySelector('.guest-edit')?.focus({ preventScroll: true });
+          return;
         }
+        if (!hasFreshDetail(id)) await fetchDetail(id);
+        if (rev !== revision) return;
+        if (!hasFreshDetail(id)) {
+          buildExpandedPanel(summary, panel);
+          return;
+        }
+        accessEditingIds.add(key);
+        buildExpandedPanel(summary, panel);
+        panel.querySelector('.guest-access-editor input')?.focus({ preventScroll: true });
       });
-      const apiBar = el('div', null, 'guest-api-bar');
-      const apiField = el('label', null, 'guest-api-field');
-      apiField.append(el('span', 'API access'));
+      editBtn.setAttribute('aria-expanded', String(accessEditingIds.has(key)));
+      editBtn.setAttribute('aria-label', 'Edit access for ' + g.username);
+      accessCtl.append(editBtn);
+      accessRow.append(accessLabel, accessValWrap, accessCtl);
+      frag.append(accessRow);
+
+      if (accessEditingIds.has(key)) {
+        const editor = el('div', null, 'guest-access-editor');
+        const draftSource = accessDrafts.get(key) || g;
+        const picker = assignments(latestProjects, draftSource, val => accessDrafts.set(key, val));
+        const edActs = el('div', null, 'guest-access-actions');
+        const saveBtn = button('Save access', 'primary', () => {
+          if (!hasFreshDetail(id)) return;
+          mutateGuest(saveBtn, 'PATCH', `/${id}`, picker.value(), 'Access saved.', {
+            guestId: id,
+            errorScope: editor,
+            onResult: () => {
+              accessEditingIds.delete(key);
+              accessDrafts.delete(key);
+            },
+            after: () => {
+              pulseGuestRow(id);
+              r.querySelector(`.guest-card[data-guest-id="${id}"] .guest-edit`)?.focus({ preventScroll: true });
+            },
+          });
+        });
+        saveBtn.disabled = !freshDetail;
+        const cancelBtn = button('Cancel', 'quiet', () => {
+          accessEditingIds.delete(key);
+          accessDrafts.delete(key);
+          buildExpandedPanel(summary, panel);
+          panel.querySelector('.guest-edit')?.focus({ preventScroll: true });
+        });
+        edActs.append(saveBtn, cancelBtn);
+        editor.append(picker.field);
+        if (!freshDetail && errMsg) {
+          const staleErr = el('p', errMsg, 'error guest-inline-error');
+          staleErr.setAttribute('role', 'alert');
+          const retryDet = button('Retry details', 'ghost', async () => {
+            const p = fetchDetail(id);
+            const reqSeq = detailSeq.get(key);
+            buildExpandedPanel(latestSummary(id) || summary, panel);
+            await p;
+            if (rev === revision && panel.isConnected && detailSeq.get(key) === reqSeq) {
+              buildExpandedPanel(latestSummary(id) || summary, panel);
+            }
+          });
+          editor.append(staleErr, retryDet);
+        }
+        editor.append(edActs);
+        frag.append(editor);
+      }
+
+      // 2. Agents row
+      const agentsRow = el('div', null, 'guest-panel-row');
+      agentsRow.append(el('span', 'Agents', 'guest-panel-label'), el('span', 'Messages can wake agents', 'guest-panel-val'));
+      const agentsCtl = el('div', null, 'guest-panel-ctl');
+      const agentSwitch = el('button', null, 'guest-agent-switch');
+      agentSwitch.type = 'button';
+      agentSwitch.setAttribute('role', 'switch');
+      agentSwitch.setAttribute('aria-checked', g.can_message_agents ? 'true' : 'false');
+      agentSwitch.setAttribute('aria-label', 'Messages can wake agents for ' + g.username);
+      const swKnob = el('span', null, 'notify-switch');
+      swKnob.setAttribute('aria-hidden', 'true');
+      agentSwitch.append(swKnob);
+      agentSwitch.onclick = async () => {
+        if (agentSwitch.disabled || agentSwitch.getAttribute('aria-busy') === 'true') return;
+        const prev = agentSwitch.getAttribute('aria-checked') === 'true';
+        const next = !prev;
+        agentSwitch.setAttribute('aria-checked', String(next));
+        agentSwitch.setAttribute('aria-busy', 'true');
+        agentSwitch.disabled = true;
+        const card = panel.closest('.guest-card');
+        if (card) {
+          card.dataset.canMessageAgents = next ? '1' : '0';
+          const pills = card.querySelector('.guest-row-pills');
+          if (pills) syncRowPills(pills, true, next, card.dataset.hasOrigin === '1');
+        }
+        try {
+          await api('PATCH', `${BASE}/${id}`, { can_message_agents: next });
+          if (rev !== revision) return;
+          if (detailCache.has(key)) detailCache.get(key).can_message_agents = next;
+          if (lastListData && Array.isArray(lastListData.guests)) {
+            const sumRow = lastListData.guests.find(item => item.guest_id === id);
+            if (sumRow) sumRow.can_message_agents = next;
+          }
+          const msg = next ? `${g.username} can now message agents.` : `${g.username}'s messages no longer reach agents.`;
+          status().textContent = msg;
+          if (typeof toast === 'function') toast(msg);
+        } catch (e) {
+          if (rev === revision && agentSwitch.isConnected) {
+            agentSwitch.setAttribute('aria-checked', String(prev));
+            if (card) {
+              card.dataset.canMessageAgents = prev ? '1' : '0';
+              const pills = card.querySelector('.guest-row-pills');
+              if (pills) syncRowPills(pills, true, prev, card.dataset.hasOrigin === '1');
+            }
+            status().textContent = e.message;
+            if (typeof toast === 'function') toast(e.message, 'bad');
+          }
+        } finally {
+          if (agentSwitch.isConnected) {
+            agentSwitch.removeAttribute('aria-busy');
+            agentSwitch.disabled = false;
+          }
+        }
+      };
+      agentsCtl.append(agentSwitch);
+      agentsRow.append(agentsCtl);
+      frag.append(agentsRow);
+
+      // 3. API access row
+      const apiRow = el('div', null, 'guest-panel-row');
+      apiRow.append(el('span', 'API access', 'guest-panel-label'));
+      const apiVal = el('span', tokenStatusText(g), 'guest-panel-val muted guest-token-meta');
+      const apiCtl = el('div', null, 'guest-panel-ctl guest-api-actions');
       const ceilingSel = el('select', null, 'guest-api-select');
       ceilingSel.setAttribute('aria-label', 'API access for ' + g.username);
       for (const [val, txt] of CEILINGS) {
@@ -1039,307 +1680,500 @@ window.LyraGuestAdmin = (() => {
       ceilingSel.onchange = async () => {
         const prev = ceilingSel.dataset.prev || 'read_only';
         const nextVal = ceilingSel.value;
-        if (nextVal === 'disabled') clearGuestReveal(g.guest_id, true);
-        const ok = await apply(ceilingSel, 'PATCH', '/' + g.guest_id, { api_ceiling: nextVal },
-          'API access updated for ' + g.username + '.', null, () => {
-            const elSel = root().querySelector(`[data-guest-id="${g.guest_id}"] .guest-api-select`);
-            if (elSel) { elSel.dataset.prev = nextVal; elSel.focus(); }
+        if (nextVal === 'disabled') clearGuestReveal(id, true);
+        const ok = await mutateGuest(ceilingSel, 'PATCH', `/${id}`, { api_ceiling: nextVal },
+          `API access updated for ${g.username}.`, {
+            guestId: id,
+            errorScope: panel,
+            after: () => {
+              const sel = r.querySelector(`[data-guest-id="${id}"] .guest-api-select`);
+              if (sel) { sel.dataset.prev = nextVal; sel.focus({ preventScroll: true }); }
+            },
           });
-        if (ok) ceilingSel.dataset.prev = nextVal;
-        else if (revision === rev && ceilingSel.isConnected) ceilingSel.value = prev;
+        if (!ok && rev === revision && ceilingSel.isConnected) ceilingSel.value = prev;
       };
-      apiField.append(ceilingSel);
-      const agentSwitch = el('button', null, 'guest-agent-switch');
-      agentSwitch.type = 'button';
-      agentSwitch.setAttribute('role', 'switch');
-      agentSwitch.setAttribute('aria-checked', g.can_message_agents ? 'true' : 'false');
-      agentSwitch.setAttribute('aria-label', 'Can message agents for ' + g.username);
-      const swKnob = el('span', null, 'notify-switch');
-      swKnob.setAttribute('aria-hidden', 'true');
-      agentSwitch.append(el('span', 'Can message agents'), swKnob);
-      agentSwitch.onclick = async () => {
-        if (agentSwitch.disabled || agentSwitch.getAttribute('aria-busy') === 'true') return;
-        const prev = agentSwitch.getAttribute('aria-checked') === 'true';
-        const next = !prev;
-        agentSwitch.setAttribute('aria-checked', String(next));
-        agentSwitch.setAttribute('aria-busy', 'true');
-        agentSwitch.disabled = true;
-        row.dataset.canMessageAgents = next ? '1' : '0';
-        syncAgentsPill(pills, true, next);
-        try {
-          await api('PATCH', base + '/' + g.guest_id, { can_message_agents: next });
-          if (revision !== rev) {
-            if (refreshAccounts) refreshAccounts();
-            return;
-          }
-          const rec = guests.find(person => person.guest_id === g.guest_id);
-          if (rec) rec.can_message_agents = next;
-          guestSignature = JSON.stringify(guests);
-          const msg = next
-            ? g.username + ' can now message agents.'
-            : g.username + "'s messages no longer reach agents.";
-          status().textContent = msg;
-          if (typeof toast === 'function') toast(msg);
-        } catch (e) {
-          if (revision === rev && row.isConnected) {
-            agentSwitch.setAttribute('aria-checked', String(prev));
-            row.dataset.canMessageAgents = prev ? '1' : '0';
-            syncAgentsPill(pills, g.status === 'active', prev);
-            status().textContent = e.message;
-            if (typeof toast === 'function') toast(e.message, 'bad');
-          }
-        } finally {
-          if (agentSwitch.isConnected) {
-            agentSwitch.removeAttribute('aria-busy');
-            agentSwitch.disabled = false;
-          }
-        }
-      };
-      const tokenMeta = el('span', tokenStatusText(g), 'muted guest-token-meta');
-      const apiActs = el('div', null, 'guest-api-actions');
-      const rotateBtn = button('Rotate token', 'ghost guest-token-rotate', () => {
-        apply(rotateBtn, 'POST', '/' + g.guest_id + '/token/rotate', {},
-          'API token rotated for ' + g.username + '.', { guestId: g.guest_id, label: g.username });
+      const rotateBtn = button('Rotate', 'quiet guest-token-rotate', () => {
+        mutateGuest(rotateBtn, 'POST', `/${id}/token/rotate`, {},
+          `API token rotated for ${g.username}.`, {
+            guestId: id,
+            errorScope: panel,
+            issuedFor: { guestId: id, label: g.username },
+          });
       });
       rotateBtn.setAttribute('aria-label', 'Rotate API token for ' + g.username);
       rotateBtn.disabled = ceilingSel.value === 'disabled';
-      const revokeBtn = button('Revoke token', 'ghost guest-token-revoke', () => {
-        clearGuestReveal(g.guest_id, true);
-        apply(revokeBtn, 'POST', '/' + g.guest_id + '/token/revoke', {},
-          'API token revoked for ' + g.username + '.', null, () => {
-            root().querySelector(`[data-guest-id="${g.guest_id}"] .guest-token-rotate`)?.focus();
+      const revokeBtn = button('Revoke', 'quiet guest-token-revoke', () => {
+        clearGuestReveal(id, true);
+        mutateGuest(revokeBtn, 'POST', `/${id}/token/revoke`, {},
+          `API token revoked for ${g.username}.`, {
+            guestId: id,
+            errorScope: panel,
+            after: () => {
+              r.querySelector(`[data-guest-id="${id}"] .guest-token-rotate`)?.focus({ preventScroll: true });
+            },
           });
       });
       revokeBtn.setAttribute('aria-label', 'Revoke API token for ' + g.username);
       revokeBtn.disabled = !g.has_token;
-      apiActs.append(rotateBtn, revokeBtn);
-      apiBar.append(apiField, agentSwitch, tokenMeta, apiActs);
-      const editor = el('div', null, 'guest-access-editor');
-      const actions = el('div', null, 'guest-row-actions');
-      actions.append(edit);
+      apiCtl.append(ceilingSel, rotateBtn, revokeBtn);
+      apiRow.append(apiVal, apiCtl);
+      frag.append(apiRow);
+
+      // 4. Trusted Lyra origin row
+      const origRow = el('div', null, 'guest-panel-row');
+      origRow.append(el('span', 'Trusted Lyra origin', 'guest-panel-label'));
+      const origVal = el('div', null, 'guest-panel-val guest-origin-val');
+      if (g.trusted_origin) {
+        origVal.append(el('code', g.trusted_origin));
+      } else {
+        origVal.append(el('span', 'Not set', 'muted'));
+      }
+      const origCtl = el('div', null, 'guest-panel-ctl guest-origin-actions');
+      const isEditingOrigin = originEditingIds.has(key);
+      const editOrigBtn = button(g.trusted_origin ? 'Change' : 'Set', 'ghost guest-origin-edit', () => {
+        if (originEditingIds.has(key)) {
+          originEditingIds.delete(key);
+          originErrors.delete(key);
+        } else {
+          originEditingIds.add(key);
+          originDrafts.set(key, g.trusted_origin || '');
+          originErrors.delete(key);
+        }
+        buildExpandedPanel(summary, panel);
+        if (originEditingIds.has(key)) panel.querySelector('.guest-origin-input')?.focus({ preventScroll: true });
+      });
+      editOrigBtn.hidden = isEditingOrigin;
+      editOrigBtn.disabled = isEditingOrigin;
+      editOrigBtn.setAttribute('aria-expanded', String(isEditingOrigin));
+      editOrigBtn.setAttribute('aria-label', (g.trusted_origin ? 'Change' : 'Set') + ' trusted origin for ' + g.username);
+      const clearOrigBtn = button('Clear', 'quiet guest-origin-clear', () => {
+        mutateGuest(clearOrigBtn, 'PATCH', `/${id}`, { trusted_origin: null },
+          `Cleared trusted origin for ${g.username}.`, {
+            guestId: id,
+            errorScope: panel,
+            onResult: () => {
+              originEditingIds.delete(key);
+              originDrafts.delete(key);
+              originErrors.delete(key);
+            },
+            after: () => {
+              r.querySelector(`[data-guest-id="${id}"] .guest-origin-edit`)?.focus({ preventScroll: true });
+            },
+          });
+      });
+      clearOrigBtn.disabled = !g.has_trusted_origin;
+      clearOrigBtn.setAttribute('aria-label', 'Clear trusted origin for ' + g.username);
+      origCtl.append(editOrigBtn, clearOrigBtn);
+      origRow.append(origVal, origCtl);
+      frag.append(origRow);
+
+      if (originEditingIds.has(key)) {
+        const inlineBox = el('form', null, 'guest-origin-inline');
+        inlineBox.noValidate = true;
+        const origIn = el('input', null, 'guest-origin-input');
+        origIn.type = 'url';
+        origIn.placeholder = 'https://\u2026';
+        origIn.autocomplete = 'off';
+        origIn.spellcheck = false;
+        origIn.setAttribute('aria-label', 'Trusted HTTPS origin for ' + g.username);
+        origIn.value = originDrafts.has(key) ? originDrafts.get(key) : (g.trusted_origin || '');
+        origIn.oninput = () => {
+          originDrafts.set(key, origIn.value);
+        };
+        const origErr = el('p', originErrors.get(key) || '', 'error guest-inline-error');
+        origErr.setAttribute('role', 'alert');
+        origErr.hidden = !originErrors.get(key);
+        const saveOrigBtn = button('Save', 'primary guest-origin-save');
+        saveOrigBtn.type = 'submit';
+        const cancelOrigBtn = button('Cancel', 'quiet guest-origin-cancel', () => {
+          originEditingIds.delete(key);
+          originDrafts.delete(key);
+          originErrors.delete(key);
+          buildExpandedPanel(summary, panel);
+          panel.querySelector('.guest-origin-edit')?.focus({ preventScroll: true });
+        });
+        const origFormRow = el('div', null, 'guest-origin-inline-row');
+        origFormRow.append(origIn, saveOrigBtn, cancelOrigBtn);
+        inlineBox.append(origFormRow, origErr);
+        inlineBox.addEventListener('keydown', ev => {
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            cancelOrigBtn.click();
+          }
+        });
+        inlineBox.onsubmit = async ev => {
+          ev.preventDefault();
+          const trimmed = origIn.value.trim();
+          saveOrigBtn.disabled = true;
+          originErrors.delete(key);
+          origErr.hidden = true;
+          try {
+            await api('PATCH', `${BASE}/${id}`, { trusted_origin: trimmed });
+            if (rev !== revision) return;
+            originEditingIds.delete(key);
+            originDrafts.delete(key);
+            await reloadView({ refreshOpenDetails: true, forceDetailIds: [id] });
+            if (rev !== revision) return;
+            const msg = `Saved trusted origin for ${g.username}.`;
+            status().textContent = msg;
+            if (typeof toast === 'function') toast(msg);
+            r.querySelector(`[data-guest-id="${id}"] .guest-origin-edit`)?.focus({ preventScroll: true });
+          } catch (e) {
+            if (rev === revision) {
+              const rawMsg = String((e && e.message) || '');
+              const msg = ((e && (e.code === 'bad_origin' || e.status === 422 || e.status === 400)) || /origin|https/i.test(rawMsg))
+                ? 'Use an HTTPS origin, for example https://lyra.example'
+                : (rawMsg || 'Could not save trusted origin.');
+              originErrors.set(key, msg);
+              origErr.textContent = msg;
+              origErr.hidden = false;
+              status().textContent = msg;
+              origIn.focus({ preventScroll: true });
+            }
+          } finally {
+            if (saveOrigBtn.isConnected) saveOrigBtn.disabled = false;
+          }
+        };
+        frag.append(inlineBox);
+      }
+
+      // 5. Shell sessions row
+      const ssRow = el('div', null, 'guest-panel-row');
+      ssRow.append(el('span', 'Shell sessions', 'guest-panel-label'));
+      const ssVal = el('span', shellSessionsText(g), 'guest-panel-val muted guest-shell-val');
+      const ssCtl = el('div', null, 'guest-panel-ctl');
+      const ssCount = g.shell_sessions ? Number(g.shell_sessions.active_count || 0) : Number(g.shell_session_count || 0);
+      const signoutAllBtn = button('Sign out all', 'ghost guest-shell-revoke', () => {
+        mutateGuest(signoutAllBtn, 'POST', `/${id}/shell-sessions/revoke`, {},
+          `Signed out shell sessions for ${g.username}.`, {
+            guestId: id,
+            errorScope: panel,
+          });
+      });
+      signoutAllBtn.disabled = ssCount <= 0;
+      signoutAllBtn.setAttribute('aria-label', 'Sign out all shell sessions for ' + g.username);
+      ssCtl.append(signoutAllBtn);
+      ssRow.append(ssVal, ssCtl);
+      frag.append(ssRow);
+
+      // 6. Sign-in code row
+      const codeRow = el('div', null, 'guest-panel-row');
+      codeRow.append(el('span', 'Sign-in code', 'guest-panel-label'), el('span', 'One-time reset link', 'guest-panel-val muted'));
+      const codeCtl = el('div', null, 'guest-panel-ctl');
+      const resetBtn = button('Reset code', 'ghost guest-reset', () => {
+        mutateGuest(resetBtn, 'POST', `/${id}/reset`, {}, '', {
+          guestId: id,
+          errorScope: panel,
+          issuedFor: { reset: true, label: g.username },
+        });
+      });
+      resetBtn.setAttribute('aria-label', 'Reset code for ' + g.username);
+      codeCtl.append(resetBtn);
+      codeRow.append(codeCtl);
+      frag.append(codeRow);
+
+      // Footer: Message left, Disable guest right
+      const foot = el('div', null, 'guest-panel-foot');
       if (typeof onMessageHandler === 'function') {
         const msgBtn = button('Message', 'ghost guest-message', () => onMessageHandler(g));
         msgBtn.setAttribute('aria-label', 'Message ' + g.username);
         msgBtn.dataset.act = 'message-guest';
-        actions.append(msgBtn);
+        foot.append(msgBtn);
       }
-      actions.append(reset, disable);
-      row.append(actions, apiBar, editor);
-      return row;
-    }
-
-    function syncRows(list, items) {
-      const rows = new Map(Array.from(list.children, node => [node.dataset.guestId, node]));
-      const ids = new Set(items.map(g => String(g.guest_id)));
-      for (const [id, row] of rows) {
-        if (!ids.has(id)) row.remove();
-      }
-      items.forEach((g, index) => {
-        let row = rows.get(String(g.guest_id));
-        if (!row) row = guestRow(g);
-        else {
-          const hadToken = row.dataset.hasToken === '1';
-          const prevCeiling = row.dataset.ceiling || 'read_only';
-          const curCeiling = g.api_ceiling || 'read_only';
-          row.dataset.hasToken = g.has_token ? '1' : '0';
-          row.dataset.ceiling = curCeiling;
-          row.dataset.canMessageAgents = g.can_message_agents ? '1' : '0';
-          const pills = row.querySelector('.guest-row-pills');
-          if (pills) syncAgentsPill(pills, g.status === 'active', !!g.can_message_agents);
-          const sw = row.querySelector('.guest-agent-switch');
-          if (sw && sw.getAttribute('aria-busy') !== 'true') {
-            sw.setAttribute('aria-checked', g.can_message_agents ? 'true' : 'false');
-          }
-          row.querySelector('.grow .muted').textContent = accessSummary(g, projects);
-          const sel = row.querySelector('.guest-api-select');
-          if (sel) { sel.value = curCeiling; sel.dataset.prev = sel.value; }
-          const meta = row.querySelector('.guest-token-meta');
-          if (meta) meta.textContent = tokenStatusText(g);
-          const rot = row.querySelector('.guest-token-rotate');
-          if (rot) rot.disabled = curCeiling === 'disabled';
-          const revBtn = row.querySelector('.guest-token-revoke');
-          if (revBtn) revBtn.disabled = !g.has_token;
-          if (!g.has_token || curCeiling === 'disabled') {
-            clearGuestReveal(g.guest_id, (hadToken && !g.has_token) || (prevCeiling !== 'disabled' && curCeiling === 'disabled'));
-          }
-          if (g.status === 'disabled' && g.disabled_at != null) {
-            const details = row.querySelector('.grow');
-            if (details.children.length < 3) details.append(el('div', null, 'muted'));
-            details.lastElementChild.textContent = disabledDate(g.disabled_at);
-          }
+      const disableBtn = button('Disable guest', 'danger guest-disable', () => {
+        if (window.confirm(`Disable ${g.username}? Their guest sessions will end.`)) {
+          clearGuestReveal(id, true);
+          mutateGuest(disableBtn, 'DELETE', `/${id}`, undefined,
+            `${g.username} disabled. Switch to Disabled to view or re-enable.`, {
+              guestId: id,
+              errorScope: panel,
+              onResult: () => {
+                expandedIds.delete(key);
+                accessEditingIds.delete(key);
+                accessDrafts.delete(key);
+                originEditingIds.delete(key);
+                originDrafts.delete(key);
+                originErrors.delete(key);
+                unfilteredActiveCount = null;
+                detailCache.delete(key);
+                detailLoadedSeq.delete(key);
+              },
+              after: () => {
+                segDisabled.focus({ preventScroll: true });
+              },
+            });
         }
-        if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
       });
+      disableBtn.setAttribute('aria-label', 'Disable ' + g.username);
+      foot.append(disableBtn);
+      frag.append(foot);
+
+      panel.replaceChildren(frag);
     }
 
-    function renderAccounts() {
-      const B = window.LyraBoard;
-      const allActive = guests.filter(g => g.status === 'active');
-      activePill.textContent = allActive.length + ' active';
-      if (guests.length > 8) { if (!filter.isConnected) toolbar.append(filter); }
-      else if (filter.isConnected) { filter.remove(); filterQ = ''; filter.value = ''; }
-      const active = allActive.filter(matches);
-      const disabled = guests.filter(g => g.status === 'disabled' && matches(g))
-        .sort((a, b) => (b.disabled_at ?? -Infinity) - (a.disabled_at ?? -Infinity));
-      const pagedActive = B.paginate(active, pagerState.activePage, B.LIST_PAGE_SIZE);
-      pagerState.activePage = pagedActive.page;
-      syncRows(activeList, pagedActive.items);
-      B.syncListPager(activePager, document, {
-        page: pagedActive.page,
-        pages: pagedActive.pages,
-        total: active.length,
-        pageSize: B.LIST_PAGE_SIZE,
-        label: 'Active guest accounts pages',
-        compact: true,
-        fallback: activeList.querySelector('button') || toggle,
-        onPage: (nextPage, dir) => {
-          pagerState.activePage = nextPage;
-          renderAccounts();
-          B.restoreListPagerFocus(activePager, dir, activeList.querySelector('button') || toggle);
-        },
-      });
-      empty.hidden = active.length > 0;
-      empty.textContent = disabled.length ? 'No active guest accounts.' : 'No guest accounts yet.';
-      const pagedDisabled = B.paginate(disabled, pagerState.disabledPage, B.LIST_PAGE_SIZE);
-      pagerState.disabledPage = pagedDisabled.page;
-      if (disabled.length) {
-        if (!toggle.isConnected) accounts.append(toggle, group);
-        toggleLabel.textContent = disabledExpanded ? 'Hide disabled accounts' : 'Show disabled accounts';
-        count.textContent = disabled.length;
-        toggle.setAttribute('aria-label', toggleLabel.textContent + ', ' + disabled.length);
-        toggle.setAttribute('aria-expanded', String(disabledExpanded));
-        group.hidden = !disabledExpanded;
-      } else {
-        disabledExpanded = false;
-        toggle.remove();
-        group.remove();
-      }
-      syncRows(disabledList, disabledExpanded ? pagedDisabled.items : []);
-      B.syncListPager(disabledPager, document, {
-        page: pagedDisabled.page,
-        pages: disabledExpanded ? pagedDisabled.pages : 1,
-        total: disabled.length,
-        pageSize: B.LIST_PAGE_SIZE,
-        label: 'Disabled guest accounts pages',
-        compact: true,
-        fallback: toggle,
-        onPage: (nextPage, dir) => {
-          pagerState.disabledPage = nextPage;
-          renderAccounts();
-          B.restoreListPagerFocus(disabledPager, dir, toggle);
-        },
-      });
-    }
+    function buildGuestCard(g) {
+      const id = g.guest_id;
+      const key = String(id);
+      const active = g.status === 'active';
+      const isExp = expandedIds.has(key);
 
-    let read = 0;
-    let guestSignature = JSON.stringify(guests);
-    refreshAccounts = async () => {
-      const seq = ++read;
-      try {
-        const latest = await api('GET', base);
-        if (rev !== revision || seq !== read) return;
-        const signature = JSON.stringify(latest.guests);
-        if (signature === guestSignature) return;
-        guests = latest.guests;
-        window.LyraBoard.preserveScroll(root(), renderAccounts);
-        guestSignature = signature;
-      } catch (_e) { /* Keep the current view until the next refresh. */ }
-    };
-    renderAccounts();
-    const originForm = el('form', null, 'guest-origin-form');
-    const originInput = el('input');
-    originInput.type = 'url';
-    originInput.id = 'guest-origin-input';
-    originInput.placeholder = 'https://\u2026';
-    originInput.autocomplete = 'off';
-    originInput.spellcheck = false;
-    originInput.setAttribute('aria-label', 'Trusted HTTPS origin');
-    const originSubmit = button('Add origin', 'primary');
-    originSubmit.type = 'submit';
-    const originErr = el('p', null, 'error guest-inline-error');
-    originErr.setAttribute('role', 'alert');
-    originErr.hidden = true;
-    originForm.append(originInput, originSubmit);
-    const originsList = el('div', null, 'guest-origins-list');
-    originsSec.append(originForm, originErr, originsList);
+      const card = el('div', null, 'guest-card' + (active ? '' : ' is-disabled') + (isExp ? ' is-expanded' : ''));
+      card.dataset.guestId = key;
+      card.dataset.username = g.username;
+      card.dataset.status = g.status;
+      card.dataset.hasToken = g.has_token ? '1' : '0';
+      card.dataset.ceiling = g.api_ceiling || 'read_only';
+      card.dataset.canMessageAgents = g.can_message_agents ? '1' : '0';
+      card.dataset.hasOrigin = g.has_trusted_origin ? '1' : '0';
 
-    function renderOrigins(view) {
-      originsList.replaceChildren();
-      const envSet = new Set(view.env_origins || []);
-      const allOrigins = view.origins || [];
-      if (!allOrigins.length) {
-        originsList.append(el('p', 'No trusted cross-origin shells configured.', 'muted'));
-        return;
-      }
-      for (const orig of allOrigins) {
-        const row = el('div', null, 'guest-origin-row');
-        row.dataset.origin = orig;
-        row.append(el('code', orig, 'guest-origin-val'));
-        if (envSet.has(orig)) {
-          row.append(el('span', 'Environment', 'pill'));
+      const toggleBtn = button('', 'guest-row-toggle');
+      toggleBtn.setAttribute('aria-expanded', String(isExp));
+      toggleBtn.setAttribute('aria-controls', `guest-panel-${id}`);
+
+      const chev = el('span', null, 'guest-row-chev');
+      chev.setAttribute('aria-hidden', 'true');
+      chev.append(icon('chevron', 12));
+
+      const main = el('span', null, 'guest-row-main');
+      main.append(el('span', g.username, 'guest-row-name'));
+      const sumText = active ? accessCountText(g) : (disabledDate(g.disabled_at) || 'Disabled');
+      main.append(el('span', sumText, 'muted guest-row-summary'));
+
+      const pills = el('span', null, 'guest-row-pills');
+      syncRowPills(pills, active, !!g.can_message_agents, !!g.has_trusted_origin);
+
+      toggleBtn.append(chev, main, pills);
+      syncAvatar(toggleBtn, id, g.username);
+
+      const panel = el('div', null, 'guest-panel');
+      panel.id = `guest-panel-${id}`;
+      panel.tabIndex = -1;
+      panel.hidden = !isExp;
+
+      toggleBtn.onclick = async () => {
+        const opening = !expandedIds.has(key);
+        if (opening) {
+          expandedIds.add(key);
+          card.classList.add('is-expanded');
+          toggleBtn.setAttribute('aria-expanded', 'true');
+          panel.hidden = false;
+          const detailReq = fetchDetail(id);
+          const reqSeq = detailSeq.get(key);
+          buildExpandedPanel(latestSummary(id) || g, panel);
+          await detailReq;
+          if (rev === revision && panel.isConnected && expandedIds.has(key) && detailSeq.get(key) === reqSeq) {
+            buildExpandedPanel(latestSummary(id) || g, panel);
+          }
         } else {
-          const rm = button('Remove', 'danger guest-origin-remove', async () => {
-            rm.disabled = true;
-            originErr.hidden = true;
-            try {
-              const updated = await api('DELETE', base + '/trusted-origins', { origin: orig });
-              if (rev !== revision) return;
-              renderOrigins(updated);
-              status().textContent = 'Trusted origin removed.';
-              if (typeof toast === 'function') toast('Trusted origin removed.');
-              originInput.focus();
-            } catch (e) {
-              if (rev === revision) {
-                originErr.textContent = e.message;
-                originErr.hidden = false;
-                status().textContent = e.message;
-                if (typeof toast === 'function') toast(e.message, 'bad');
-                rm.disabled = false;
-                rm.focus();
-              }
-            }
-          });
-          rm.setAttribute('aria-label', 'Remove trusted origin ' + orig);
-          row.append(rm);
+          expandedIds.delete(key);
+          accessEditingIds.delete(key);
+          accessDrafts.delete(key);
+          originEditingIds.delete(key);
+          originDrafts.delete(key);
+          originErrors.delete(key);
+          detailCache.delete(key);
+          detailErrors.delete(key);
+          detailLoadedSeq.delete(key);
+          loadingDetailIds.delete(key);
+          detailSeq.set(key, (detailSeq.get(key) || 0) + 1);
+          card.classList.remove('is-expanded');
+          toggleBtn.setAttribute('aria-expanded', 'false');
+          panel.hidden = true;
         }
-        originsList.append(row);
+      };
+
+      if (isExp) buildExpandedPanel(g, panel);
+      card.append(toggleBtn, panel);
+      return card;
+    }
+
+    function updateExistingCard(card, g) {
+      const id = g.guest_id;
+      const key = String(id);
+      const active = g.status === 'active';
+      const isExp = expandedIds.has(key);
+      const hadToken = card.dataset.hasToken === '1';
+      const prevCeiling = card.dataset.ceiling || 'read_only';
+      const curCeiling = g.api_ceiling || 'read_only';
+
+      card.classList.toggle('is-disabled', !active);
+      card.classList.toggle('is-expanded', isExp);
+      card.dataset.username = g.username;
+      card.dataset.status = g.status;
+      card.dataset.hasToken = g.has_token ? '1' : '0';
+      card.dataset.ceiling = curCeiling;
+      card.dataset.canMessageAgents = g.can_message_agents ? '1' : '0';
+      card.dataset.hasOrigin = g.has_trusted_origin ? '1' : '0';
+
+      const toggleBtn = card.querySelector('.guest-row-toggle');
+      if (toggleBtn) {
+        toggleBtn.setAttribute('aria-expanded', String(isExp));
+        toggleBtn.querySelector('.guest-row-name').textContent = g.username;
+        toggleBtn.querySelector('.guest-row-summary').textContent = active
+          ? accessCountText(g) : (disabledDate(g.disabled_at) || 'Disabled');
+        const pills = toggleBtn.querySelector('.guest-row-pills');
+        if (pills) syncRowPills(pills, active, !!g.can_message_agents, !!g.has_trusted_origin);
+        syncAvatar(toggleBtn, id, g.username);
+      }
+
+      if (!g.has_token || curCeiling === 'disabled') {
+        clearGuestReveal(id, (hadToken && !g.has_token) || (prevCeiling !== 'disabled' && curCeiling === 'disabled'));
+      }
+
+      const panel = card.querySelector('.guest-panel');
+      if (panel) {
+        panel.hidden = !isExp;
+        if (isExp) {
+          const editingOrigin = originEditingIds.has(key) && !!panel.querySelector('.guest-origin-inline')?.contains(document.activeElement);
+          const editingAccess = accessEditingIds.has(key) && !!panel.querySelector('.guest-access-editor')?.contains(document.activeElement);
+          if (!editingOrigin && !editingAccess) {
+            buildExpandedPanel(g, panel);
+          }
+        }
       }
     }
-    renderOrigins(originsData);
-    originForm.onsubmit = async (ev) => {
-      ev.preventDefault();
-      originSubmit.disabled = true;
-      originErr.hidden = true;
-      try {
-        const updated = await api('POST', base + '/trusted-origins', { origin: originInput.value.trim() });
-        if (rev !== revision) return;
-        originInput.value = '';
-        renderOrigins(updated);
-        status().textContent = 'Trusted origin added.';
-        if (typeof toast === 'function') toast('Trusted origin added.');
-        originInput.focus();
-      } catch (e) {
-        if (rev === revision) {
-          originErr.textContent = e.message;
-          originErr.hidden = false;
-          status().textContent = e.message;
-          if (typeof toast === 'function') toast(e.message, 'bad');
-          originInput.focus();
-        }
-      } finally {
-        originSubmit.disabled = false;
+
+    function renderList() {
+      const B = window.LyraBoard;
+      syncSegmentedFilter();
+      renderOpenInvites();
+
+      const d = lastListData || { guests: [], page: 1, limit: PAGE_SIZE, total: 0, active_count: 0, disabled_count: 0, env_trusted_origins: [] };
+      const items = d.guests || [];
+      const existing = new Map(Array.from(listEl.children, node => [node.dataset.guestId, node]));
+      const present = new Set(items.map(g => String(g.guest_id)));
+      for (const [gid, card] of existing) {
+        if (!present.has(gid)) card.remove();
       }
+      items.forEach((g, idx) => {
+        const key = String(g.guest_id);
+        let card = existing.get(key);
+        if (!card) card = buildGuestCard(g);
+        else updateExistingCard(card, g);
+        if (listEl.children[idx] !== card) listEl.insertBefore(card, listEl.children[idx] || null);
+      });
+
+      const pages = Math.max(1, Math.ceil((d.total || 0) / PAGE_SIZE));
+      B.syncListPager(listPager, document, {
+        page: d.page || 1,
+        pages,
+        total: d.total || 0,
+        pageSize: PAGE_SIZE,
+        label: 'Guest account pages',
+        compact: true,
+        fallback: searchInput,
+        onPage: async (nextPage, dir) => {
+          if (searchTimer) {
+            clearTimeout(searchTimer);
+            searchTimer = null;
+          }
+          pageState.page = nextPage;
+          const res = await reloadView({ refreshOpenDetails: true, reportError: true });
+          if (res && !res.ok && res.error && rev === revision) {
+            restoreCommittedFilter();
+            showFilterError(res.error.message || 'Could not load guest page.');
+            return;
+          }
+          B.restoreListPagerFocus(listPager, dir, searchInput);
+        },
+      });
+
+      if (!items.length) {
+        emptyMsg.hidden = false;
+        if (pageState.q) emptyMsg.textContent = 'No matching guests.';
+        else if (pageState.status === 'disabled') emptyMsg.textContent = 'No disabled guest accounts.';
+        else emptyMsg.textContent = d.disabled_count ? 'No active guest accounts.' : 'No guest accounts yet.';
+      } else {
+        emptyMsg.hidden = true;
+      }
+
+      const envOrigins = d.env_trusted_origins || [];
+      if (envOrigins.length) {
+        envOriginsEl.replaceChildren(document.createTextNode('Environment trusted origins: '));
+        envOrigins.forEach((orig, i) => {
+          if (i > 0) envOriginsEl.append(document.createTextNode(', '));
+          envOriginsEl.append(el('code', orig));
+        });
+        envOriginsEl.hidden = false;
+      } else {
+        envOriginsEl.hidden = true;
+        envOriginsEl.replaceChildren();
+      }
+    }
+
+    async function reloadView({ refreshOpenDetails = false, forceDetailIds = [], reportError = false } = {}) {
+      const seq = ++listSeq;
+      let outcome = { ok: false, stale: true };
+      const run = (async () => {
+        try {
+          const data = await fetchListSnapshot({ refreshOpenDetails, forceDetailIds, seq });
+          if (!data || rev !== revision || seq !== listSeq) return;
+          lastListData = data;
+          committedFilter = { status: pageState.status, q: pageState.q, page: data.page || pageState.page };
+          pageState.page = committedFilter.page;
+          if (!searchTimer && document.activeElement !== searchInput && searchInput.value !== committedFilter.q) {
+            searchInput.value = committedFilter.q;
+          }
+          clearFilterError();
+          window.LyraBoard.preserveScroll(r, renderList);
+          outcome = { ok: true };
+        } catch (e) {
+          if (rev === revision && seq === listSeq) {
+            if (reportError || pageState.status !== committedFilter.status || pageState.q !== committedFilter.q || pageState.page !== committedFilter.page) {
+              if (searchTimer) {
+                clearTimeout(searchTimer);
+                searchTimer = null;
+              }
+              restoreCommittedFilter();
+            }
+            outcome = { ok: false, error: e };
+            if (!reportError) { /* Keep current view until next refresh. */ }
+          }
+        }
+      })();
+      latestReload = run;
+      await run;
+      while (latestReload && latestReload !== run && rev === revision) {
+        const next = latestReload;
+        await next;
+        if (latestReload === next) break;
+      }
+      return outcome;
+    }
+
+    refreshAccounts = async (newProjects) => {
+      if (Array.isArray(newProjects)) latestProjects = newProjects;
+      unfilteredActiveCount = null;
+      await reloadView({ refreshOpenDetails: true });
     };
-    if (changedWhileLoading) refreshAccounts();
+
+    renderList();
+
+    if (focusedOk && focusGuestId != null) {
+      const targetPanel = r.querySelector(`#guest-panel-${focusGuestId}`);
+      const targetCard = targetPanel?.closest('.guest-card');
+      if (targetCard) targetCard.scrollIntoView({ block: 'nearest' });
+      if (targetPanel && !targetPanel.hidden) targetPanel.focus({ preventScroll: true });
+    }
+
     const pendingReveal = (issued && issued.token) ? issued : activeTokenReveal;
     if (issued && issued.code) {
-      showCode(issued.reset ? accounts : invite, issued);
+      showCode(issued);
     } else if (pendingReveal && tokenRevealValid(pendingReveal)) {
       activeTokenReveal = null;
-      showCode(accounts, pendingReveal);
+      showCode(pendingReveal);
     } else if (activeTokenReveal && !tokenRevealValid(activeTokenReveal)) {
       activeTokenReveal = null;
     }
   }
-  return { open, clear, clearReveal, syncAvatars, refresh() { if (refreshAccounts) return refreshAccounts(); } };
+
+  return {
+    open,
+    clear,
+    clearReveal,
+    syncAvatars,
+    refresh(projects) {
+      if (refreshAccounts) return refreshAccounts(projects);
+    },
+  };
 })();

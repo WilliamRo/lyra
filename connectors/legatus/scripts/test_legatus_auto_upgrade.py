@@ -124,6 +124,7 @@ class ConfigSchemaTests(Isolated, unittest.TestCase):
             "probation_seconds": 180,
             "restart_mode": "service",
             "service_name": None,
+            "systemd_scope": "user",
         })
         src = self.root / "clone"
         src.mkdir()
@@ -140,9 +141,12 @@ class ConfigSchemaTests(Isolated, unittest.TestCase):
             "probation_seconds": 30,
             "restart_mode": "stage_only",
             "service_name": "org.lyra.legatus.alt",
+            "systemd_scope": "system",
         }
         self.save_config()
         config.load()
+        self.assertEqual(config.auto_upgrade_config(self.definition)["systemd_scope"], "system")
+        self.assertEqual(config.auto_upgrade_config({"auto_upgrade": {}})["systemd_scope"], "user")
 
     def test_invalid_settings_rejected(self):
         src = self.root / "clone"
@@ -161,6 +165,10 @@ class ConfigSchemaTests(Isolated, unittest.TestCase):
             ({"remote": "--upload-pack=evil"}, "remote must be"),
             ({"service_name": "-bad"}, "service_name must be"),
             ({"service_name": "bad/name"}, "service_name must be"),
+            ({"service_name": "bad name"}, "service_name must be"),
+            ({"systemd_scope": "global"}, "systemd_scope must be"),
+            ({"systemd_scope": None}, "systemd_scope must be"),
+            ({"systemd_scope": True}, "systemd_scope must be"),
             ({"fetch_timeout_seconds": 9}, "fetch_timeout_seconds"),
             ({"fetch_timeout_seconds": True}, "fetch_timeout_seconds"),
             ({"quiet_seconds": 3601}, "quiet_seconds"),
@@ -1020,6 +1028,96 @@ class IdleBarrierAndClaimPauseTests(Isolated, unittest.TestCase):
 
 
 class ServiceOwnershipAndHelpersTests(Isolated, unittest.TestCase):
+    def test_linux_helper_runs_as_caller_with_explicit_target_scope(self):
+        target = _release_answer()["legatus_release"]
+        name = "lyra-legatus-alt.service"
+        cfg = config.auto_upgrade_config({"auto_upgrade": {"source": str(self.root)}})
+        with patch("sys.platform", "linux"), patch.object(os, "geteuid", create=True) as uid, \
+                patch.object(shutil, "which", return_value="/usr/bin/systemd-run"), \
+                patch.object(service, "execute", return_value=subprocess.CompletedProcess([], 0)) as run:
+            for scope, caller, manager in (("user", 0, ["--user"]), ("system", 1001, ["--user"]), ("system", 0, [])):
+                uid.return_value = caller
+                cfg["systemd_scope"] = scope
+                ok, unit = auto_upgrade.spawn_detached_switcher(self.state, self.cfg, cfg, target, service_name=name)
+                self.assertTrue(ok)
+                argv = run.call_args.args[0]
+                start = argv.index("--") + 1
+                self.assertEqual(argv[:start], ["systemd-run", *manager, f"--unit={unit}", "--collect", "--"])
+                self.assertEqual(argv[start], sys.executable)
+                self.assertEqual(argv[argv.index("--systemd-scope") + 1], scope)
+                self.assertEqual(argv[argv.index("--service-name") + 1], name)
+                self.assertNotIn("sudo", argv)
+            run.return_value = subprocess.CompletedProcess([], 1)
+            self.assertEqual(auto_upgrade.spawn_detached_switcher(self.state, self.cfg, cfg, target),
+                             (False, "systemd_run_failed"))
+
+    def test_system_scope_coordinator_forwards_to_both_service_checks_and_helper(self):
+        cfg = config.auto_upgrade_config({"auto_upgrade": {
+            "source": str(self.root), "enabled": True, "systemd_scope": "system", "service_name": "alt.service",
+        }})
+        coord = auto_upgrade.AutoUpgradeCoordinator(self.state, self.cfg, cfg, {}, {}, service_managed=True)
+        target = _release_answer()["legatus_release"]
+
+        async def drive():
+            await coord._check_service_owns_pid(1)
+            await coord._check_service_owns_pid(2, force=True)
+            await coord._spawn_switcher(target, "key", {"activation": "before"})
+
+        with patch.object(service, "service_owns_pid", return_value=(True, "alt.service")) as owns, \
+                patch.object(auto_upgrade, "spawn_detached_switcher", return_value=(True, "helper")) as spawn, \
+                patch.object(service, "systemd_warnings", side_effect=AssertionError("no probes in live snapshots")):
+            asyncio.run(drive())
+            coord.snapshot()
+        self.assertEqual(owns.call_count, 2)
+        spawn.assert_called_once()
+        for c in owns.call_args_list + spawn.call_args_list:
+            self.assertEqual((c.kwargs["service_name"], c.kwargs["systemd_scope"]), ("alt.service", "system"))
+
+    def test_system_diagnostics_are_read_only_and_never_restart(self):
+        raw = {"enabled": True, "source": str(self.root), "systemd_scope": "system", "service_name": "alt.service"}
+        self.definition["auto_upgrade"] = raw
+        self.save_config()
+        with patch("sys.platform", "linux"), patch.object(os, "geteuid", return_value=1001, create=True) as uid, \
+                patch.object(shutil, "which", return_value=None) as which, \
+                patch.object(auto_upgrade, "_run_git", return_value=subprocess.CompletedProcess([], 0)), \
+                patch.object(service, "execute") as run, patch.object(host, "request", return_value=None):
+            def doctor():
+                return auto_upgrade.doctor_check(self.state, self.definition)[2]
+
+            missing = " ".join(doctor())
+            self.assertIn("systemd-run", missing)
+            self.assertIn("systemctl", missing)
+            run.assert_not_called()
+            which.side_effect = lambda cmd: "/usr/bin/" + cmd
+            run.return_value = subprocess.CompletedProcess([], 1)
+            warnings = doctor()
+            self.assertIn("sudo", warnings[0])
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(legatus.main(["upgrade", "--status"]), 0)
+            parsed = json.loads(out.getvalue())
+            self.assertEqual(parsed["systemd_scope"], "system")
+            self.assertEqual(parsed["warnings"], warnings)
+            run.return_value = subprocess.CompletedProcess([], 0)
+            self.assertEqual(doctor(), [])
+            for failure in (FileNotFoundError(), subprocess.TimeoutExpired("sudo", 10)):
+                run.side_effect = failure
+                self.assertIn("sudo", doctor()[0])
+            self.assertEqual(run.call_count, 5)
+            for c in run.call_args_list:
+                self.assertEqual(c.args[0], ["sudo", "-n", "-k", "-l", "--", "systemctl", "restart", "--", "alt.service"])
+            run.reset_mock()
+            uid.return_value = 0
+            self.assertEqual(doctor(), [])
+            uid.return_value = 1001
+            raw["restart_mode"] = "stage_only"
+            self.assertEqual(doctor(), [])
+            raw["restart_mode"] = "service"
+            for platform in ("darwin", "win32"):
+                with patch("sys.platform", platform):
+                    self.assertEqual(doctor(), [])
+            run.assert_not_called()
+        self.assertFalse(auto_upgrade.state_path(self.state).exists())
+
     def test_cross_platform_service_owns_pid_checks(self):
         # Linux handles reversed MainPID / ActiveState key-value output.
         ok_linux = subprocess.CompletedProcess([], 0, b"MainPID=5150\nActiveState=active\n", b"")
@@ -1264,6 +1362,68 @@ class RollbackWatchdogProbationAndCliTests(Isolated, unittest.TestCase):
         p2 = release.stage(repo, "live-20261213-2", v2_tree, rel_dir)
         p3 = release.stage(repo, "live-20261213-3", v3_tree, rel_dir)
         return repo, (v1_tree, v1_leg), (p2["tree"], p2["legatus_tree"]), (p3["tree"], p3["legatus_tree"])
+
+    def test_system_helper_cli_probation_and_failed_restart_recovery(self):
+        repo, _, (tree, leg), (next_tree, next_leg) = self._setup_managed_repo()
+        name = "lyra-legatus-alt.service"
+        cfg = config.auto_upgrade_config({"auto_upgrade": {
+            "enabled": True, "source": str(repo), "systemd_scope": "system", "service_name": name,
+        }})
+        tag = "live-20261213-2"
+        answer = _release_answer(tag=tag, root_tree=tree, legatus_tree=leg)
+        base = release.read_pointers(self.state)
+        active = base["activation"]
+        auth = {"ok": True, "status": "switching", "claim_paused": True, "switch_authorized": True,
+                "running_activation": active, "switch_target": auto_upgrade.target_key(tag, tree),
+                "switch_token": "fixture"}
+        with patch("sys.platform", "linux"), patch.object(os, "geteuid", return_value=1001, create=True), \
+                patch.object(shutil, "which", return_value="/usr/bin/systemd-run"), \
+                patch.object(service, "execute", return_value=subprocess.CompletedProcess([], 0)) as run:
+            ok, _ = auto_upgrade.spawn_detached_switcher(
+                self.state, self.cfg, cfg, answer["legatus_release"], service_name=name,
+                expected_activation=active, switch_token="fixture",
+            )
+            self.assertTrue(ok)
+            argv = run.call_args.args[0]
+            apply_args = argv[argv.index("_apply-auto-upgrade"):]
+            with patch.object(host, "request", return_value=auth), \
+                    patch.object(release, "is_serving", side_effect=[True, False, True]):
+                self.assertEqual(legatus.main(apply_args), 0)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args.args[0], ["sudo", "-n", "systemctl", "restart", "--", name])
+
+        pointers = release.read_pointers(self.state)
+        self.assertEqual(pointers["previous"], base["active"])
+        self.assertEqual(pointers["active"]["tree"], tree)
+        self.assertNotIn("before_restart", pointers)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE((self.state / "release/active.json").stat().st_mode), 0o600)
+        coord = auto_upgrade.AutoUpgradeCoordinator(
+            self.state, self.cfg, cfg, {}, {"tag": tag, "legatus_tree": leg, "protocol": 2},
+            service_managed=True, clock=lambda: 0.0,
+        )
+        coord.on_serving({"pid": os.getpid(), "activation": pointers["activation"], "tree": tree})
+        coord.on_checkin(_release_answer(tag=tag, root_tree=tree, legatus_tree=leg, drift="current"))
+        state, pending = coord._probation_tick(auto_upgrade.load_state(self.state), cfg["probation_seconds"])
+        self.assertFalse(pending)
+        self.assertIsNone(state["upgrade_attempt"])
+        self.assertEqual(state["max_activated_epoch"], 2)
+
+        # Root system unit. A failed forward restart must restore and restart the same system unit.
+        with patch("sys.platform", "linux"), patch.object(os, "geteuid", return_value=0, create=True), \
+                patch.object(release, "is_serving", side_effect=[True, False, True]), \
+                patch.object(service, "execute", side_effect=[subprocess.CompletedProcess([], 1),
+                                                              subprocess.CompletedProcess([], 0)]) as run:
+            with self.assertRaisesRegex(ValueError, "system unit restart failed"):
+                auto_upgrade.apply_auto_upgrade(
+                    state_dir=str(self.state), config_path=str(self.cfg), source=str(repo), tag="live-20261213-3",
+                    root_tree=next_tree, legatus_tree=next_leg, epoch=3, service_name=name, systemd_scope="system",
+                )
+            self.assertEqual([c.args[0] for c in run.call_args_list], [["systemctl", "restart", "--", name]] * 2)
+        self.assertEqual(release.read_pointers(self.state), pointers)
+        state = auto_upgrade.load_state(self.state)
+        self.assertEqual(state["max_activated_epoch"], 2)
+        self.assertIn(auto_upgrade.target_key("live-20261213-3", next_tree), state["blocked_targets"])
 
     def test_launcher_watchdog_restores_on_crash_and_timeout(self):
         repo, (v1_tree, _), (v2_tree, _), (v3_tree, _) = self._setup_managed_repo()
@@ -1701,14 +1861,15 @@ class RollbackWatchdogProbationAndCliTests(Isolated, unittest.TestCase):
         self.assertIn(f"live-20261213-2:{v2_tree}", st["blocked_targets"])
         self.assertNotIn(f"live-20261213-1:{v1_tree}", st["blocked_targets"])
 
-        # CLI `legatus upgrade --rollback` preserves configured auto_upgrade.service_name!
+        # Manual rollback must target the same service and systemd manager as automatic activation.
         self.definition["auto_upgrade"] = {
-            "enabled": True, "source": str(repo), "service_name": "org.lyra.legatus.alt",
+            "enabled": True, "source": str(repo), "service_name": "alt.service", "systemd_scope": "system",
         }
         self.save_config()
         with patch.object(release, "change", return_value=v1_pin) as chg:
             legatus.main(["upgrade", "--rollback"])
-            self.assertEqual(chg.call_args.kwargs["service_name"], "org.lyra.legatus.alt")
+            self.assertEqual(chg.call_args.kwargs["service_name"], "alt.service")
+            self.assertEqual(chg.call_args.kwargs["systemd_scope"], "system")
 
         # Probation pruning computes protected tags strictly under manage.lock (preserves staged/before_restart tags).
         d2 = rel_dir / "live-20261213-2"

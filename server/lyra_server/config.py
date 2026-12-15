@@ -194,7 +194,7 @@ class Settings:
   max_file_attachment_bytes: int = 2 * 1024 * 1024
   max_avatar_bytes: int = 512 * 1024
   max_attachments_per_message: int = 8
-  orphan_attachment_ttl_sec: int = 3600
+  orphan_attachment_ttl_sec: int = 86400
   recent_conversation_days: int = 14
   max_message_chars: int = 16000
   question_legacy_cutoff_id: Optional[int] = None

@@ -323,8 +323,8 @@ class Releases(Isolated, unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 release.finish_restart(self.state, pending, None, service_name="org.lyra.legatus.alt")
         self.assertEqual(rec.call_args_list, [
-            call(self.state, pending, service_name="org.lyra.legatus.alt"),
-            call(self.state, original, service_name="org.lyra.legatus.alt"),
+            call(self.state, pending, service_name="org.lyra.legatus.alt", systemd_scope="user"),
+            call(self.state, original, service_name="org.lyra.legatus.alt", systemd_scope="user"),
         ])
         self.assertEqual(release.read_pointers(self.state), original)
 

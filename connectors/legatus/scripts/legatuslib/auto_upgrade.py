@@ -456,7 +456,7 @@ def cleanup_stale_helpers(root, *, service_name=None, force=False):
     return True
 
 
-def spawn_detached_switcher(root, settings_path, cfg, target, *, service_name=None,
+def spawn_detached_switcher(root, settings_path, cfg, target, *, service_name=None, systemd_scope=None,
                             expected_activation=None, switch_token=None):
     """Spawn a detached OS helper that runs `legatus _apply-auto-upgrade` across restart."""
     python = Path(sys.executable)
@@ -482,11 +482,18 @@ def spawn_detached_switcher(root, settings_path, cfg, target, *, service_name=No
         argv.extend(["--switch-token", switch_token])
 
     if sys.platform.startswith("linux"):
+        scope = config.validate_systemd_scope(cfg.get("systemd_scope", "user") if systemd_scope is None else systemd_scope)
+        argv.extend(["--systemd-scope", scope])
         if not shutil.which("systemd-run"):
             return False, "systemd_run_unavailable"
         unit = f"lyra-legatus-upgrade-{secrets.token_hex(6)}"
-        res = service.execute(["systemd-run", "--user", f"--unit={unit}", "--collect", "--", *argv],
-                              check=False, timeout=15)
+        # The helper must outlive the unit being restarted, without changing the service user's UID.
+        manager = [] if scope == "system" and os.geteuid() == 0 else ["--user"]
+        try:
+            res = service.execute(["systemd-run", *manager, f"--unit={unit}", "--collect", "--", *argv],
+                                  check=False, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return False, "systemd_run_failed"
         if res.returncode != 0:
             return False, "systemd_run_failed"
         return True, unit
@@ -600,7 +607,7 @@ def _switch_failed_reason(exc):
 
 
 def apply_auto_upgrade(*, state_dir, config_path, source, tag, root_tree, legatus_tree, epoch,
-                       service_name=None, expected_activation=None, switch_token=None):
+                       service_name=None, systemd_scope="user", expected_activation=None, switch_token=None):
     """Executed inside the detached helper process to swap pointers, restart, and arm probation."""
     root = config.local_path(state_dir)
     settings_path = config.local_path(config_path)
@@ -612,8 +619,8 @@ def apply_auto_upgrade(*, state_dir, config_path, source, tag, root_tree, legatu
         raise ValueError("invalid release tree hashes")
     if type(epoch) is not int or epoch < 1:
         raise ValueError("invalid release epoch")
-    if service_name is not None and not config._SERVICE_NAME_RE.fullmatch(service_name):
-        raise ValueError("invalid service name")
+    config.validate_systemd_scope(systemd_scope)
+    service._valid_service_name(service_name)
 
     os.environ["LYRA_LEGATUS_STATE_DIR"] = str(root)
     os.environ["LYRA_LEGATUS_CONFIG"] = str(settings_path)
@@ -663,6 +670,7 @@ def apply_auto_upgrade(*, state_dir, config_path, source, tag, root_tree, legatu
             tag=tag,
             tree=root_tree,
             service_name=service_name,
+            systemd_scope=systemd_scope,
             record_manual_rollback=False,
             expected_activation=expected_activation,
             before_switch=_authorize_and_arm,
@@ -735,6 +743,7 @@ def cli_apply(args):
         legatus_tree=args.legatus_tree,
         epoch=args.epoch,
         service_name=args.service_name,
+        systemd_scope=getattr(args, "systemd_scope", "user"),
         expected_activation=getattr(args, "expected_activation", None),
         switch_token=getattr(args, "switch_token", None),
     )
@@ -787,7 +796,7 @@ def prune_old_releases(root, keep_tags):
     return removed
 
 
-def status_summary(root, cfg=None, live=None):
+def status_summary(root, cfg=None, live=None, *, diagnostics=False):
     """Return read-only status summary dict for `legatus upgrade --status` and diagnostics."""
     state = load_state(root) if os.path.lexists(state_path(root)) else default_state()
     pointers = None
@@ -814,6 +823,11 @@ def status_summary(root, cfg=None, live=None):
         "fetch_backoff": state.get("fetch_backoff"),
         "last_target": state.get("last_target"),
     }
+    if isinstance(cfg, dict) and sys.platform.startswith("linux"):
+        out["systemd_scope"] = cfg.get("systemd_scope", "user")
+        # The live host also calls this function during switch authorization. Never block its loop on sudo.
+        if diagnostics and out["enabled"]:
+            out["warnings"] = service.systemd_warnings(cfg)
     if isinstance(live, dict) and live.get("ok"):
         out["live"] = {
             "status": live.get("status"),
@@ -847,6 +861,8 @@ def doctor_check(root, raw):
     if blocked:
         warnings.append(f"blocked={','.join(sorted(blocked))}")
     parts = [f"enabled ({cfg['restart_mode']}, fetch={'on' if cfg['fetch'] else 'off'})"]
+    if sys.platform.startswith("linux"):
+        parts.append(f"systemd_scope={cfg['systemd_scope']}")
     if cfg.get("service_name"):
         parts.append(f"service={cfg['service_name']}")
     staged = state.get("staged")
@@ -855,8 +871,7 @@ def doctor_check(root, raw):
     attempt = state.get("upgrade_attempt")
     if isinstance(attempt, dict) and attempt.get("tag"):
         parts.append(f"probation={attempt['tag']}")
-    if cfg["restart_mode"] == "service" and sys.platform.startswith("linux") and not shutil.which("systemd-run"):
-        warnings.append("systemd-run unavailable; restarts degrade to staged")
+    warnings.extend(service.systemd_warnings(cfg))
     return "ok", "; ".join(parts), warnings
 
 
@@ -1312,6 +1327,7 @@ class AutoUpgradeCoordinator:
             self.cfg,
             target,
             service_name=self.cfg.get("service_name"),
+            systemd_scope=self.cfg.get("systemd_scope", "user"),
             expected_activation=expected_activation,
             switch_token=switch_token,
         )
@@ -1333,6 +1349,7 @@ class AutoUpgradeCoordinator:
             return self._last_pid_owns, self._last_pid_reason
         owns, reason = await asyncio.to_thread(
             owns_fn, os.getpid(), service_name=self.cfg.get("service_name"),
+            systemd_scope=self.cfg.get("systemd_scope", "user"),
             root=self.root, settings=self.settings_path,
         )
         self._last_pid_check_mono = now_mono

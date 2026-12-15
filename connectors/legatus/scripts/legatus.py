@@ -66,6 +66,7 @@ def main(argv=None):
     apply_au.add_argument("--legatus-tree", required=True)
     apply_au.add_argument("--epoch", type=int, required=True)
     apply_au.add_argument("--service-name")
+    apply_au.add_argument("--systemd-scope", choices=("user", "system"), default="user")
     apply_au.add_argument("--expected-activation")
     apply_au.add_argument("--switch-token")
     args = parser.parse_args(argv)
