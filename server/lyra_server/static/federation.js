@@ -14,6 +14,9 @@
   var LAST_DAYS_WARN_SEC = 7 * 86400;
   var CHANNEL_NAME = 'lyra-fed-sync';
 
+  var EXT_EXPANDED_KEY = 'lyra.fed.expandedProjects.v1';
+  var EXT_HIDE_OFFLINE_PREFIX = 'lyra.fed.hideOffline.v1:';
+  var EXT_GROUP_VIEW = { groupMentionsOnly: true };
   var host = null;
   var inited = false;
   var sessions = new Map();       // orgId -> session state
@@ -21,14 +24,39 @@
   var activeThread = null;        // { orgId, convId }
   var projectScope = 'mine';      // 'mine' | 'joined'
   var collapsedProjOrgs = new Set();
+  var extExpandedProjects = loadExtExpandedProjects(); // Map<string(orgId), Set<number(projectId)>>
+  var hideOfflineOrgs = false;
+  var hideOfflineViewerId = null;
+  var extTaskPages = new Map();   // "${orgId}:${projectId}" -> page
+  var extGroupPages = new Map();  // orgId -> page
+  var extDmPages = new Map();     // orgId -> page
+  var lastSyncedConvSegSig = '';
+  var activeJoinedProject = null; // { orgId, projectId }
+  var joinedProjectView = 'list'; // 'list' | 'detail'
+  var joinedProjectStatusFilter = 'all';
+  var joinedTaskStatusFilter = 'all';
+  var joinedTaskPage = null;      // { orgId, projectId, filter, page }
   var reqSeq = 0;
   var tabId = Math.random().toString(36).slice(2) + Date.now().toString(36);
   var channel = typeof root.BroadcastChannel === 'function' ? new root.BroadcastChannel(CHANNEL_NAME) : null;
   var idleTimer = null;
   var lastActivityAt = Date.now();
   var syncInFlight = null;
+  var authGen = 0;
+  var signedOut = false;
+  var sessionSeq = 0;
   var renderPending = false;
+  var renderRafId = null;
   var expandedFormOrgId = null;
+  var dismissedLockedOrgIds = new Set();
+  var pendingFocusPassOrgId = null;
+  var inlineErrors = new Map();
+  var inlineSignInPrefs = new Map();
+  var inlineSignInDrafts = new Map();
+  var inlineDraftVer = new Map();
+  var pendingClearPass = new Map();
+  var pendingJoinHandles = new Set();
+  var joinFormOpen = false;
   var editMemoOrgId = null;
   var editMemoDraft = '';
   var avatarEditOrgId = null;
@@ -36,6 +64,49 @@
   var removeConfirmOrgId = null;
   var joinErrorText = '';
   var lightboxDlg = null;
+  var threadMountGen = 0;
+  var lightboxReqSeq = 0;
+  var lightboxOrgId = null;
+
+  function isSessionCurrent(session, expectedAuthGen, expectedWorkerGen) {
+    return !signedOut
+      && expectedAuthGen === authGen
+      && !!session
+      && !!session.org
+      && sessions.get(session.org.id) === session
+      && (expectedWorkerGen == null || session.workerGen === expectedWorkerGen);
+  }
+
+  function ensureIdleTimer() {
+    if (!idleTimer && inited) idleTimer = root.setInterval(checkIdleSse, 10000);
+  }
+
+  function wipeContainerInputs(node) {
+    if (!node) return;
+    node.querySelectorAll('input, textarea').forEach(function (inp) {
+      if (inp.type === 'checkbox' || inp.type === 'radio') inp.checked = false;
+      else inp.value = '';
+    });
+  }
+
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+  function pencilSvg() {
+    var svg = root.document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '14');
+    svg.setAttribute('height', '14');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    var p = root.document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', 'M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z');
+    p.setAttribute('fill', 'none');
+    p.setAttribute('stroke', 'currentColor');
+    p.setAttribute('stroke-width', '1.8');
+    p.setAttribute('stroke-linecap', 'round');
+    p.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(p);
+    return svg;
+  }
 
   // Per-(orgId, convId) isolated store
   var convMsgs = new Map();       // key -> { messages: [], hasMore: false, loading: false, pins: null, timeline: null, drawer: '', newCount: 0, atTail: true, lastMarkedReadId: 0 }
@@ -86,6 +157,85 @@
     return node;
   }
 
+  function loadExtExpandedProjects() {
+    var out = new Map();
+    try {
+      var raw = root.localStorage && root.localStorage.getItem(EXT_EXPANDED_KEY);
+      if (!raw) return out;
+      var parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return out;
+      Object.keys(parsed).forEach(function (k) {
+        if (Array.isArray(parsed[k])) {
+          out.set(String(k), new Set(parsed[k].map(Number).filter(function (n) { return !isNaN(n); })));
+        }
+      });
+    } catch (_e) {}
+    return out;
+  }
+
+  function saveExtExpandedProjects() {
+    try {
+      if (!root.localStorage) return;
+      var obj = {};
+      extExpandedProjects.forEach(function (set, k) {
+        if (set && set.size) obj[k] = Array.from(set);
+      });
+      root.localStorage.setItem(EXT_EXPANDED_KEY, JSON.stringify(obj));
+    } catch (_e) {}
+  }
+
+  function isExtProjectExpanded(orgId, projectId) {
+    var set = extExpandedProjects.get(String(orgId));
+    return !!(set && set.has(projectId));
+  }
+
+  function setExtProjectExpanded(orgId, projectId, wantOpen, renderNow) {
+    var key = String(orgId);
+    var set = extExpandedProjects.get(key);
+    var has = !!(set && set.has(projectId));
+    var next = wantOpen == null ? !has : !!wantOpen;
+    if (next === has) return false;
+    if (!set) {
+      set = new Set();
+      extExpandedProjects.set(key, set);
+    }
+    if (next) set.add(projectId);
+    else set.delete(projectId);
+    saveExtExpandedProjects();
+    if (renderNow !== false) renderChatsSidebar();
+    return true;
+  }
+
+  function syncHideOfflinePref() {
+    var vid = host && typeof host.getViewerId === 'function' ? host.getViewerId() : null;
+    if (vid == null) return hideOfflineOrgs;
+    var nextKey = String(vid);
+    if (hideOfflineViewerId !== nextKey) {
+      hideOfflineViewerId = nextKey;
+      try {
+        hideOfflineOrgs = !!(root.localStorage && root.localStorage.getItem(EXT_HIDE_OFFLINE_PREFIX + nextKey) === '1');
+      } catch (_e) {
+        hideOfflineOrgs = false;
+      }
+    }
+    return hideOfflineOrgs;
+  }
+
+  function toggleHideOfflineOrgs() {
+    syncHideOfflinePref();
+    hideOfflineOrgs = !hideOfflineOrgs;
+    if (hideOfflineViewerId != null) {
+      try {
+        if (root.localStorage) {
+          var k = EXT_HIDE_OFFLINE_PREFIX + hideOfflineViewerId;
+          if (hideOfflineOrgs) root.localStorage.setItem(k, '1');
+          else root.localStorage.removeItem(k);
+        }
+      } catch (_e) {}
+    }
+    renderChatsSidebar();
+  }
+
   function convKey(orgId, convId) {
     return String(orgId) + ':' + String(convId);
   }
@@ -99,11 +249,20 @@
         hasNewer: false,
         loading: false,
         pins: null,
+        pinsError: '',
+        pinsReqSeq: 0,
         timeline: null,
+        timelineError: '',
+        timelineReqSeq: 0,
         drawer: '',
         newCount: 0,
         atTail: true,
         lastMarkedReadId: 0,
+        readInFlightId: 0,
+        readAckedId: 0,
+        readWatermarkBase: null,
+        needsPostReadRefresh: false,
+        jump: null,
         inFlight: false,
         inFlightDraftVer: 0,
         inFlightReplyVer: 0,
@@ -171,16 +330,6 @@
     return /^#[0-9a-fA-F]{6}$/.test(c) ? c : null;
   }
 
-  function formatRelativeTime(sec) {
-    if (!sec) return '';
-    try {
-      var d = new Date(sec * 1000);
-      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    } catch (_e) {
-      return '';
-    }
-  }
-
   // --- Media ObjectURL LRU Cache ---
   function mediaTouch(key, val) {
     if (mediaCache.has(key)) mediaCache.delete(key);
@@ -207,7 +356,8 @@
   }
 
   function fetchWorkerMediaUrl(session, path, maxBytes) {
-    if (!session || !session.worker || session.status !== 'signed_in') return Promise.resolve(null);
+    if (signedOut || !session || !session.worker || session.status !== 'signed_in') return Promise.resolve(null);
+    if (sessions.get(session.org.id) !== session) return Promise.resolve(null);
     if (typeof path !== 'string' || path.indexOf('/api/v1/') !== 0) return Promise.resolve(null);
     var key = String(session.org.id) + ':' + path;
     if (mediaCache.has(key)) {
@@ -216,6 +366,7 @@
       return Promise.resolve(hit.url);
     }
     if (mediaInflight.has(key)) return mediaInflight.get(key);
+    var myAuthGen = authGen;
     var gen = session.workerGen;
     var p = workerCall(session, {
       type: 'request',
@@ -224,44 +375,54 @@
       binary: true,
       maxBytes: maxBytes || (8 * 1024 * 1024),
     }).then(function (res) {
-      mediaInflight.delete(key);
-      if (!res || !res.ok || session.workerGen !== gen || !ALLOWED_RASTER_MIMES.has(res.mime) || !(res.buffer instanceof ArrayBuffer)) {
+      if (mediaInflight.get(key) === p) mediaInflight.delete(key);
+      if (!res || !res.ok || !isSessionCurrent(session, myAuthGen, gen) || !ALLOWED_RASTER_MIMES.has(res.mime) || !(res.buffer instanceof ArrayBuffer)) {
         return null;
       }
       var url = root.URL.createObjectURL(new root.Blob([res.buffer], { type: res.mime }));
       mediaTouch(key, { url: url, orgId: session.org.id });
       return url;
     }).catch(function () {
-      mediaInflight.delete(key);
+      if (mediaInflight.get(key) === p) mediaInflight.delete(key);
       return null;
     });
     mediaInflight.set(key, p);
     return p;
   }
 
-  function buildRemoteAvatar(session, person, sm) {
-    var spec = root.LyraAvatar ? root.LyraAvatar.spec(person || {}) : { bg: orgColor(session && session.org.server_url), fg: '#ffffff', text: '?' };
-    var wrap = el('span', { class: 'fed-remote-av' + (sm ? ' is-sm' : ''), bgColor: spec.bg });
-    var txt = el('span', { text: spec.text });
-    wrap.append(txt);
-    var imgPath = spec.image;
-    if (imgPath) {
-      if (imgPath.indexOf('/static/avatars/') === 0) {
-        var staticImg = el('img', { alt: '', src: imgPath });
-        staticImg.addEventListener('error', function () { staticImg.remove(); });
-        clearNode(wrap);
-        wrap.append(staticImg);
-      } else if (session && imgPath.indexOf('/api/v1/avatars/') === 0) {
-        fetchWorkerMediaUrl(session, imgPath, 2 * 1024 * 1024).then(function (blobUrl) {
-          if (!blobUrl || !wrap.isConnected) return;
-          var bImg = el('img', { alt: '', src: blobUrl });
-          bImg.addEventListener('error', function () { bImg.remove(); });
-          clearNode(wrap);
-          wrap.append(bImg);
-        });
+  function makeAvatarResolver(session) {
+    return function (path) {
+      if (typeof path !== 'string') return null;
+      if (path.indexOf('/static/avatars/') === 0) return path;
+      if (session && path.indexOf('/api/v1/avatars/') === 0) {
+        return fetchWorkerMediaUrl(session, path, 2 * 1024 * 1024);
       }
+      return null;
+    };
+  }
+
+  function remoteAvatarEl(session, person, size, opts) {
+    if (root.LyraAvatar && typeof root.LyraAvatar.el === 'function') {
+      return root.LyraAvatar.el(person || {}, size || 'md', Object.assign({
+        status: null,
+        resolveImage: makeAvatarResolver(session),
+      }, opts || {}));
     }
-    return wrap;
+    var name = (person && (person.display_name || person.handle)) || '?';
+    return el('span', { class: 'avatar avatar-' + (size || 'md'), text: String(name).slice(0, 1).toUpperCase(), 'aria-hidden': 'true' });
+  }
+
+  function remoteProjectAvatarEl(session, proj, size, opts) {
+    var face = {
+      id: 'project-' + (proj && proj.id),
+      display_name: (proj && proj.name) || 'Project',
+      avatar: (proj && proj.avatar) || null,
+    };
+    return remoteAvatarEl(session, face, size || 'sm', Object.assign({}, opts || {}, { shape: 'square' }));
+  }
+
+  function buildRemoteAvatar(session, person, sm) {
+    return remoteAvatarEl(session, person, sm ? 'xs' : 'md');
   }
 
   // --- IndexedDB + Web Crypto AES-GCM Token Vault ---
@@ -337,14 +498,17 @@
   }
 
   function sealVaultToken(orgId, token, expiresAt) {
-    if (!token) return Promise.resolve(false);
+    if (!token || signedOut) return Promise.resolve(false);
+    var sealAuthGen = authGen;
     return openVaultDb().then(function (db) {
       if (!db) return false;
+      if (signedOut || sealAuthGen !== authGen) { db.close(); return false; }
       return getOrCreateMasterKey(db).then(function (key) {
-        if (!key) { db.close(); return false; }
+        if (!key || signedOut || sealAuthGen !== authGen) { db.close(); return false; }
         var iv = root.crypto.getRandomValues(new Uint8Array(12));
         var pt = new TextEncoder().encode(token);
         return root.crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, pt).then(function (ct) {
+          if (signedOut || sealAuthGen !== authGen) { db.close(); return false; }
           return idbPut(db, 'tokens', String(orgId), {
             iv: Array.from(iv),
             ct: Array.from(new Uint8Array(ct)),
@@ -471,16 +635,18 @@
   }
 
   function ensureOrgWorker(session) {
+    if (signedOut || !session || sessions.get(session.org.id) !== session) return Promise.resolve(null);
     if (session.worker && session.workerCall) return Promise.resolve(session);
     if (session.workerPromise) return session.workerPromise;
+    var myAuthGen = authGen;
     var gen = session.workerGen;
     var workerUrl = '/api/v1/federation/worker.js?org_id=' + encodeURIComponent(session.org.id);
     session.workerPromise = spawnWorkerForOrigin(workerUrl, session.org.server_url, function (msg) {
-      if (session.workerGen !== gen) return;
+      if (!isSessionCurrent(session, myAuthGen, gen)) return;
       handleWorkerEvent(session, msg);
     }).then(function (handle) {
       session.workerPromise = null;
-      if (session.workerGen !== gen) {
+      if (!isSessionCurrent(session, myAuthGen, gen)) {
         try { handle.worker.terminate(); } catch (_e) {}
         return null;
       }
@@ -491,29 +657,43 @@
       return session;
     }).catch(function (err) {
       session.workerPromise = null;
+      if (!isSessionCurrent(session, myAuthGen, gen) || signedOut || (err && err.message === 'worker terminated')) {
+        return null;
+      }
       throw err;
     });
     return session.workerPromise;
   }
 
   function workerCall(session, payload, transfers) {
-    var gen = session.workerGen;
+    var myAuthGen = authGen;
+    var gen = session ? session.workerGen : 0;
+    if (!isSessionCurrent(session, myAuthGen, gen)) return Promise.resolve({ ok: false, status: 0, data: null });
     return ensureOrgWorker(session).then(function (ready) {
-      if (!ready || session.workerGen !== gen) return { ok: false, status: 0, data: null };
+      if (!ready || !isSessionCurrent(session, myAuthGen, gen)) return { ok: false, status: 0, data: null };
       return ready.workerCall(payload, transfers).then(function (res) {
-        if (session.workerGen === gen && payload.type === 'request' && payload.auth !== false && res && res.status === 401) {
+        if (isSessionCurrent(session, myAuthGen, gen) && payload.type === 'request' && payload.auth !== false && !payload.probe && res && res.status === 401) {
           handleSessionInvalidated(session, 'revoked', 'Access revoked or session expired.');
         }
         return res;
+      }, function (err) {
+        if (!isSessionCurrent(session, myAuthGen, gen) || signedOut || (err && err.message === 'worker terminated')) {
+          return { ok: false, status: 0, data: null };
+        }
+        throw err;
       });
     });
   }
 
   function handleSessionInvalidated(session, nextStatus, notice) {
-    if (!session || (session.status === nextStatus && !session.worker)) return;
+    if (signedOut || !session || sessions.get(session.org.id) !== session) return;
+    if (session.status === nextStatus && !session.worker) return;
     terminateSessionWorker(session);
     revokeMediaForOrg(session.org.id);
     clearConvCacheForOrg(session.org.id);
+    session.convReqSeq = 0;
+    session.convAppliedSeq = 0;
+    if (session.convReadFloors) session.convReadFloors.clear();
     session.status = nextStatus || 'revoked';
     session.me = null;
     session.convs = [];
@@ -521,6 +701,7 @@
     session.expiresAt = null;
     session.persistent = false;
     deleteVaultToken(session.org.id);
+    if (lightboxOrgId === session.org.id) closeLightbox(false);
     if (activeThread && activeThread.orgId === session.org.id) {
       closeRemoteThread();
     }
@@ -530,7 +711,7 @@
   }
 
   function handleWorkerEvent(session, msg) {
-    if (!msg || !msg.type) return;
+    if (signedOut || !msg || !msg.type || !session || sessions.get(session.org.id) !== session) return;
     if (msg.type === 'sse_signed_out') {
       handleSessionInvalidated(session, 'revoked', session.org.memo_name + ': access revoked or signed out.');
       return;
@@ -551,7 +732,7 @@
       debounceRefreshOrgData(session, false);
     } else if (kind === 'principal') {
       refreshOrgMe(session);
-      debounceRefreshOrgData(session, false);
+      debounceRefreshOrgData(session, true);
     } else if (kind === 'reaction' || kind === 'pin') {
       if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === data.conversation_id) {
         refreshOpenThread(session, data.conversation_id, false);
@@ -574,11 +755,14 @@
   }
 
   function debounceRefreshOrgData(session, withProjects) {
-    if (session.status !== 'signed_in') return;
+    if (signedOut || !session || sessions.get(session.org.id) !== session || session.status !== 'signed_in') return;
     if (withProjects) session.wantProjectsRefresh = true;
     if (session.sseDebounce) return;
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
     session.sseDebounce = setTimeout(function () {
       session.sseDebounce = null;
+      if (!isSessionCurrent(session, myAuthGen, gen)) return;
       var wantProj = !!session.wantProjectsRefresh;
       session.wantProjectsRefresh = false;
       refreshOrgConversations(session);
@@ -588,6 +772,7 @@
 
   // --- Idle 90s SSE Disconnect & Cross-Tab Sync ---
   function markUserActivity() {
+    if (signedOut) return;
     lastActivityAt = Date.now();
     if (!root.document.hidden) {
       sessions.forEach(function (s) {
@@ -601,6 +786,7 @@
   }
 
   function checkIdleSse() {
+    if (signedOut) return;
     var shouldDisconnect = root.document.hidden || ((Date.now() - lastActivityAt >= IDLE_SSE_MS) && !activeThread);
     if (!shouldDisconnect) return;
     sessions.forEach(function (s) {
@@ -637,41 +823,142 @@
   }
 
   function refreshOrgMe(session) {
-    if (!session || session.status !== 'signed_in') return Promise.resolve(null);
+    if (!session || session.status !== 'signed_in' || signedOut) return Promise.resolve(null);
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
     return workerCall(session, { type: 'request', method: 'GET', path: '/api/v1/me' }).then(function (res) {
-      if (!res || !res.ok || !res.data) return null;
+      if (!isSessionCurrent(session, myAuthGen, gen)) return null;
+      if (!res || !res.ok || !res.data) {
+        if (res && res.status === 0) {
+          session.status = 'unreachable';
+          session.errorMsg = 'Could not reach the remote server.';
+          scheduleRender();
+        }
+        return null;
+      }
       session.me = res.data;
       scheduleRender();
       return session.me;
-    });
+    }).catch(function () { return null; });
+  }
+
+  function applyReadWatermark(conv, cursor, prev, st) {
+    if (!conv || !cursor) return;
+    var lastId = Number(conv.last && conv.last.id) || 0;
+    var serverCursor = Number(conv.last_read_message_id) || 0;
+    var prevLastId = prev ? (Number(prev.last && prev.last.id) || 0) : 0;
+    var prevConfirmed = prev ? (Number(prev._confirmedCursor) || 0) : 0;
+    if (serverCursor < cursor && prev && prevConfirmed >= cursor && prevLastId >= lastId) {
+      conv.unread_count = prev.unread_count;
+      conv.unread_mention_count = prev.unread_mention_count;
+      conv.first_unread_mention_id = prev.first_unread_mention_id;
+      conv._confirmedCursor = prevConfirmed;
+      if (prevLastId > lastId) conv.last = prev.last;
+      cursor = Math.max(cursor, Number(prev.last_read_message_id) || 0);
+    } else if (lastId <= cursor) {
+      conv.unread_count = 0;
+      conv.unread_mention_count = 0;
+      conv.first_unread_mention_id = null;
+    } else if (serverCursor < cursor) {
+      var base = st && st.readWatermarkBase;
+      var mentions = Number(conv.unread_mention_count) || 0;
+      var firstMention = Number(conv.first_unread_mention_id) || 0;
+      var lastMentionsMe = !!(conv.last && conv.last.mentions_me);
+      if (base && base.floor === cursor && serverCursor === base.cursor) {
+        conv.unread_count = Math.max(0, (Number(conv.unread_count) || 0) - base.unread);
+        mentions = Math.max(0, mentions - base.mentions);
+        conv.unread_mention_count = mentions;
+        if (!mentions) {
+          conv.first_unread_mention_id = null;
+        } else if (!firstMention || firstMention <= cursor) {
+          conv.first_unread_mention_id = lastMentionsMe ? lastId : null;
+        }
+      } else if (prev && (Number(prev.last_read_message_id) || 0) >= cursor && prevLastId >= lastId) {
+        conv.unread_count = prev.unread_count;
+        conv.unread_mention_count = prev.unread_mention_count;
+        conv.first_unread_mention_id = prev.first_unread_mention_id;
+        if (prevLastId > lastId) conv.last = prev.last;
+      } else if (firstMention > 0 && firstMention <= cursor) {
+        conv.unread_mention_count = lastMentionsMe ? 1 : 0;
+        conv.first_unread_mention_id = lastMentionsMe ? lastId : null;
+      }
+      if (st && (st.readInFlightId || 0) > serverCursor) {
+        st.needsPostReadRefresh = true;
+      }
+    }
+    conv.last_read_message_id = Math.max(serverCursor, cursor);
   }
 
   function refreshOrgConversations(session) {
-    if (!session || session.status !== 'signed_in') return Promise.resolve();
+    if (!session || session.status !== 'signed_in' || signedOut) return Promise.resolve();
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
+    var reqNum = (session.convReqSeq || 0) + 1;
+    session.convReqSeq = reqNum;
     return workerCall(session, { type: 'request', method: 'GET', path: '/api/v1/conversations' }).then(function (res) {
-      if (!res) return;
+      if (!res || !isSessionCurrent(session, myAuthGen, gen)) return;
+      if (reqNum < (session.convAppliedSeq || 0)) return;
       if (res.ok && res.data && Array.isArray(res.data.conversations)) {
-        session.convs = res.data.conversations;
+        session.convAppliedSeq = reqNum;
+        if (!session.convReadFloors) session.convReadFloors = new Map();
+        var prevById = new Map();
+        if (Array.isArray(session.convs)) {
+          session.convs.forEach(function (p) { if (p && p.id != null) prevById.set(p.id, p); });
+        }
+        var convs = res.data.conversations;
+        convs.forEach(function (c) {
+          var st = convMsgs.get(convKey(session.org.id, c.id));
+          var prev = prevById.get(c.id) || null;
+          var serverCursor = Number(c.last_read_message_id) || 0;
+          var floor = Math.max(
+            st ? (st.readInFlightId || 0) : 0,
+            st ? (st.readAckedId || 0) : 0,
+            session.convReadFloors.get(c.id) || 0
+          );
+          if (floor > serverCursor) {
+            applyReadWatermark(c, floor, prev, st);
+          } else {
+            c._confirmedCursor = serverCursor;
+            if (serverCursor > (session.convReadFloors.get(c.id) || 0)) {
+              session.convReadFloors.set(c.id, serverCursor);
+            }
+            if (st && st.readWatermarkBase && serverCursor >= st.readWatermarkBase.floor) {
+              st.readWatermarkBase = null;
+            }
+            if (st && st.needsPostReadRefresh && (st.readInFlightId || 0) <= serverCursor) {
+              st.needsPostReadRefresh = false;
+            }
+          }
+          if (st && serverCursor > (st.readAckedId || 0)) {
+            st.readAckedId = serverCursor;
+          }
+        });
+        session.convs = convs;
         scheduleRender();
       } else if (res.status === 0) {
         session.status = 'unreachable';
         scheduleRender();
       }
-    });
+    }).catch(function () {});
   }
 
   function refreshOrgProjects(session) {
-    if (!session || session.status !== 'signed_in') return Promise.resolve();
+    if (!session || session.status !== 'signed_in' || signedOut) return Promise.resolve();
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
     return workerCall(session, { type: 'request', method: 'GET', path: '/api/v1/projects' }).then(function (res) {
-      if (!res) return;
+      if (!res || !isSessionCurrent(session, myAuthGen, gen)) return;
       if (res.ok && res.data && Array.isArray(res.data.projects)) {
         session.projects = res.data.projects;
         scheduleRender();
       }
-    });
+    }).catch(function () {});
   }
 
   function hydrateSignedInSession(session, openStream) {
+    if (signedOut || !session || sessions.get(session.org.id) !== session) return Promise.resolve();
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
     session.status = 'signed_in';
     session.errorMsg = '';
     return Promise.all([
@@ -679,16 +966,17 @@
       refreshOrgConversations(session),
       refreshOrgProjects(session),
     ]).then(function () {
+      if (!isSessionCurrent(session, myAuthGen, gen)) return;
       if (openStream && session.status === 'signed_in' && session.workerNotify && !root.document.hidden) {
         session.sseOpen = true;
         session.workerNotify({ type: 'sse_open' });
       }
       scheduleRender();
-    });
+    }).catch(function () {});
   }
 
   function tryAutoUnlockSession(session) {
-    if (!session || session.autoTried) return Promise.resolve();
+    if (!session || session.autoTried || signedOut || sessions.get(session.org.id) !== session) return Promise.resolve();
     session.autoTried = true;
     if (session.org.token_locked) {
       session.status = 'locked';
@@ -696,48 +984,122 @@
       scheduleRender();
       return Promise.resolve();
     }
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
+    var hasHomeSecret = (session.org.cred_kind === 'shell_token' && session.org.has_secret);
+    if (hasHomeSecret) {
+      session.status = 'connecting';
+      session.errorMsg = '';
+      scheduleRender();
+    }
+    function failAutoUnlock(err) {
+      if (!isSessionCurrent(session, myAuthGen, gen)) return;
+      if (err && err.code === 'federation_key_mismatch') {
+        session.status = 'locked';
+        session.errorMsg = 'Saved sign-in key mismatch on this Home server. Sign in again.';
+      } else if (err && err.status === 0) {
+        session.status = 'unreachable';
+        session.errorMsg = 'Could not reach the remote server.';
+      } else if (session.status === 'connecting') {
+        session.status = 'signed_out';
+      }
+      scheduleRender();
+    }
     return openVaultToken(session.org.id).then(function (vault) {
+      if (!isSessionCurrent(session, myAuthGen, gen)) return;
       if (vault && vault.token) {
+        session.status = 'connecting';
+        session.errorMsg = '';
         session.expiresAt = vault.expiresAt || session.org.cred_expires_at || null;
         session.persistent = true;
+        scheduleRender();
         return ensureOrgWorker(session).then(function () {
+          if (!isSessionCurrent(session, myAuthGen, gen)) return;
           return workerCall(session, { type: 'set_token', token: vault.token });
         }).then(function () {
+          if (!isSessionCurrent(session, myAuthGen, gen)) return;
           return hydrateSignedInSession(session, true);
-        }).then(function () {
-          if (session.status === 'signed_in' && session.me) return;
-        });
+        }).catch(failAutoUnlock);
       }
-      if (session.org.cred_kind === 'shell_token' && session.org.has_secret) {
+      if (hasHomeSecret) {
         return host.api('POST', '/api/v1/federation/saved-orgs/' + session.org.id + '/unlock', {}).then(function (uRes) {
-          if (!uRes || !uRes.token) return;
+          if (!isSessionCurrent(session, myAuthGen, gen)) return;
+          if (!uRes || !uRes.token) {
+            session.status = 'signed_out';
+            scheduleRender();
+            return;
+          }
           session.expiresAt = session.org.cred_expires_at || null;
           session.persistent = true;
           return ensureOrgWorker(session).then(function () {
+            if (!isSessionCurrent(session, myAuthGen, gen)) return;
             return workerCall(session, { type: 'set_token', token: uRes.token });
           }).then(function () {
+            if (!isSessionCurrent(session, myAuthGen, gen)) return;
             return hydrateSignedInSession(session, true);
           });
-        }).catch(function (err) {
-          if (err && err.code === 'federation_key_mismatch') {
-            session.status = 'locked';
-            session.errorMsg = 'Saved sign-in key mismatch on this Home server. Sign in again.';
-          } else {
-            session.status = 'signed_out';
+        }).catch(failAutoUnlock);
+      }
+      session.status = 'signed_out';
+      scheduleRender();
+    }).catch(failAutoUnlock);
+  }
+
+  function retryConnectSavedOrg(session) {
+    if (!session || !session.org || signedOut || sessions.get(session.org.id) !== session) return Promise.resolve();
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
+    session.status = 'connecting';
+    session.errorMsg = '';
+    inlineErrors.delete(session.org.id);
+    scheduleRender();
+    if (session.org.token_locked) {
+      session.status = 'locked';
+      session.errorMsg = 'Saved sign-in key mismatch on this Home server. Sign in again.';
+      scheduleRender();
+      return Promise.resolve();
+    }
+    return openVaultToken(session.org.id).then(function (vault) {
+      if (!isSessionCurrent(session, myAuthGen, gen)) return;
+      if ((vault && vault.token) || (session.org.cred_kind === 'shell_token' && session.org.has_secret)) {
+        session.autoTried = false;
+        return tryAutoUnlockSession(session);
+      }
+      if (session.worker) {
+        return workerCall(session, { type: 'request', method: 'GET', path: '/api/v1/me', probe: true }).then(function (res) {
+          if (!isSessionCurrent(session, myAuthGen, gen)) return;
+          if (res && res.ok) return hydrateSignedInSession(session, true);
+          if (res && res.status === 0) {
+            session.status = 'unreachable';
+            session.errorMsg = 'Could not reach the remote server.';
+            scheduleRender();
+            return;
           }
+          session.status = 'signed_out';
+          expandedFormOrgId = session.org.id;
+          pendingFocusPassOrgId = session.org.id;
           scheduleRender();
         });
       }
       session.status = 'signed_out';
+      expandedFormOrgId = session.org.id;
+      pendingFocusPassOrgId = session.org.id;
+      scheduleRender();
+    }).catch(function () {
+      if (!isSessionCurrent(session, myAuthGen, gen)) return;
+      session.status = 'unreachable';
+      session.errorMsg = 'Could not reach the remote server.';
       scheduleRender();
     });
   }
 
   function syncSavedOrgsFromHome() {
-    if (!host || !host.api) return Promise.resolve();
+    if (signedOut || !host || !host.api) return Promise.resolve();
     if (syncInFlight) return syncInFlight;
-    syncInFlight = host.api('GET', '/api/v1/federation/saved-orgs').then(function (res) {
-      syncInFlight = null;
+    var myAuthGen = authGen;
+    var req = host.api('GET', '/api/v1/federation/saved-orgs').then(function (res) {
+      if (syncInFlight === req) syncInFlight = null;
+      if (myAuthGen !== authGen || signedOut) return;
       var orgs = (res && Array.isArray(res.orgs)) ? res.orgs : [];
       var nextIds = [];
       var present = new Set();
@@ -752,6 +1114,7 @@
             existing.errorMsg = 'Saved sign-in key mismatch on this Home server. Sign in again.';
           } else if (existing.cleanupPending && org.cred_kind === 'none' && !org.token_locked && !org.has_secret) {
             existing.cleanupPending = false;
+            existing.cleanupError = '';
             existing.errorMsg = '';
           }
         } else {
@@ -761,7 +1124,13 @@
             status: st,
             errorMsg: org.token_locked ? 'Saved sign-in key mismatch on this Home server. Sign in again.' : '',
             cleanupPending: false,
+            cleanupError: '',
             cleanupBusy: false,
+            sessionInstanceId: ++sessionSeq,
+            signInSeq: 0,
+            convReqSeq: 0,
+            convAppliedSeq: 0,
+            convReadFloors: new Map(),
             workerGen: 0,
             worker: null,
             workerPromise: null,
@@ -787,7 +1156,9 @@
           terminateSessionWorker(s);
           revokeMediaForOrg(id);
           clearConvCacheForOrg(id);
+          if (s.convReadFloors) s.convReadFloors.clear();
           deleteVaultToken(id);
+          if (lightboxOrgId === id) closeLightbox(false);
           if (activeThread && activeThread.orgId === id) closeRemoteThread();
           sessions.delete(id);
         }
@@ -795,9 +1166,10 @@
       savedOrgsOrder = nextIds;
       scheduleRender();
     }).catch(function () {
-      syncInFlight = null;
+      if (syncInFlight === req) syncInFlight = null;
     });
-    return syncInFlight;
+    syncInFlight = req;
+    return req;
   }
 
   // --- Actions against Home & Remote Worker ---
@@ -831,6 +1203,7 @@
   }
 
   function joinNewOrg(fields, onDone) {
+    if (signedOut) return;
     joinErrorText = '';
     var rawUrl = String(fields.serverUrl || '').trim();
     var username = String(fields.username || '').trim();
@@ -859,8 +1232,14 @@
     var origin = u.origin;
     var workerUrl = '/api/v1/federation/worker.js?origin=' + encodeURIComponent(origin);
     var tempHandle = null;
+    var myAuthGen = authGen;
     spawnWorkerForOrigin(workerUrl, origin, null).then(function (h) {
+      if (myAuthGen !== authGen || signedOut) {
+        if (h && h.worker) { try { h.worker.terminate(); } catch (_e) {} }
+        return null;
+      }
       tempHandle = h;
+      pendingJoinHandles.add(h);
       return h.call({
         type: 'login',
         username: username,
@@ -870,10 +1249,12 @@
       });
     }).then(function (loginRes) {
       if (tempHandle) {
+        pendingJoinHandles.delete(tempHandle);
         try { tempHandle.worker.terminate(); } catch (_e) {}
         tempHandle = null;
       }
-      if (!loginRes || !loginRes.ok || !loginRes.data || !loginRes.data.token) {
+      if (!loginRes || myAuthGen !== authGen || signedOut) return;
+      if (!loginRes.ok || !loginRes.data || !loginRes.data.token) {
         var info = friendlyAuthError(loginRes ? loginRes.status : 0, loginRes ? loginRes.data : null);
         joinErrorText = info.message;
         onDone(false);
@@ -897,6 +1278,7 @@
         cred_kind: 'none',
       };
       return host.api('POST', '/api/v1/federation/saved-orgs', homePayload).then(function (saveRes) {
+        if (myAuthGen !== authGen || signedOut) return;
         var org = saveRes && saveRes.org;
         if (!org) throw new Error('Failed to save org metadata');
         var existing = sessions.get(org.id);
@@ -906,7 +1288,10 @@
           status: 'signed_in',
           errorMsg: '',
           cleanupPending: false,
+          cleanupError: '',
           cleanupBusy: false,
+          sessionInstanceId: ++sessionSeq,
+          signInSeq: 0,
           workerGen: existing ? existing.workerGen + 1 : 1,
           worker: null,
           workerPromise: null,
@@ -924,37 +1309,82 @@
           autoTried: true,
         };
         sessions.set(org.id, session);
+        inlineSignInPrefs.delete(org.id);
+        inlineSignInDrafts.delete(org.id);
+        inlineDraftVer.delete(org.id);
+        pendingClearPass.delete(org.id);
         if (!savedOrgsOrder.includes(org.id)) savedOrgsOrder.push(org.id);
         var pVault = rememberBrowser ? sealVaultToken(org.id, tok, d.expires_at) : deleteVaultToken(org.id);
         return Promise.all([
           pVault,
           ensureOrgWorker(session).then(function () {
+            if (!isSessionCurrent(session, myAuthGen)) return;
             return workerCall(session, { type: 'set_token', token: tok });
           }),
         ]).then(function () {
+          if (!isSessionCurrent(session, myAuthGen)) {
+            terminateSessionWorker(session);
+            return;
+          }
           return hydrateSignedInSession(session, true);
         }).then(function () {
+          if (!isSessionCurrent(session, myAuthGen)) return;
           broadcastInvalidate('orgs');
-          if (host.toast) host.toast('Joined ' + org.memo_name + '.', 'ok');
+          if (host && host.toast) host.toast('Joined ' + org.memo_name + '.', 'ok');
           onDone(true);
         });
       });
     }).catch(function (err) {
       if (tempHandle) {
+        pendingJoinHandles.delete(tempHandle);
         try { tempHandle.worker.terminate(); } catch (_e) {}
+        tempHandle = null;
       }
+      if (myAuthGen !== authGen || signedOut) return;
       joinErrorText = (err && err.message) || 'Failed to join remote org.';
       onDone(false);
     });
   }
 
   function signInSavedOrg(session, password, rememberBrowser, saveServer, onDone) {
-    if (!session || !password) {
-      onDone('Enter your password.');
+    if (!session || !session.org || signedOut || sessions.get(session.org.id) !== session) return;
+    if (!password) {
+      inlineErrors.set(session.org.id, 'Enter your password.');
+      if (onDone) onDone('Enter your password.');
+      scheduleRender();
       return;
     }
+    var orgId = session.org.id;
+    var prevStatus = session.status === 'locked' ? 'locked' : 'signed_out';
+    var prevErrorMsg = prevStatus === 'locked' ? (session.errorMsg || '') : '';
+    var myAuthGen = authGen;
     var gen = session.workerGen;
+    var submitSeq = (session.signInSeq = (session.signInSeq || 0) + 1);
+    var submittedDraftVer = inlineDraftVer.get(orgId) || 0;
+    inlineSignInPrefs.set(orgId, { remember: !!rememberBrowser, saveServer: !!saveServer });
+    inlineErrors.delete(orgId);
+    session.status = 'connecting';
+    session.errorMsg = '';
+    scheduleRender();
+    function applyRetryableFailure(errMsg) {
+      var draftChanged = (inlineDraftVer.get(orgId) || 0) !== submittedDraftVer;
+      session.status = prevStatus;
+      session.errorMsg = prevErrorMsg;
+      if (!draftChanged) {
+        inlineSignInDrafts.delete(orgId);
+        pendingClearPass.set(orgId, { submittedValue: password, draftVer: submittedDraftVer });
+      } else {
+        pendingClearPass.delete(orgId);
+      }
+      inlineErrors.set(orgId, errMsg);
+      expandedFormOrgId = orgId;
+      dismissedLockedOrgIds.delete(orgId);
+      pendingFocusPassOrgId = orgId;
+      if (onDone) onDone(errMsg);
+      scheduleRender();
+    }
     ensureOrgWorker(session).then(function () {
+      if (!isSessionCurrent(session, myAuthGen, gen) || session.signInSeq !== submitSeq) return null;
       return workerCall(session, {
         type: 'login',
         username: session.org.username,
@@ -963,13 +1393,24 @@
         returnToken: true,
       });
     }).then(function (loginRes) {
-      if (session.workerGen !== gen) return;
-      if (!loginRes || !loginRes.ok || !loginRes.data || !loginRes.data.token) {
+      if (!loginRes || !isSessionCurrent(session, myAuthGen, gen) || session.signInSeq !== submitSeq) return;
+      if (!loginRes.ok || !loginRes.data || !loginRes.data.token) {
         var info = friendlyAuthError(loginRes ? loginRes.status : 0, loginRes ? loginRes.data : null);
-        session.status = info.statusKind;
-        session.errorMsg = info.message;
-        onDone(info.message);
-        scheduleRender();
+        if (loginRes && loginRes.status === 401) {
+          applyRetryableFailure(info.message);
+        } else if (info.statusKind === 'not_supported' || info.statusKind === 'revoked' || info.statusKind === 'unreachable') {
+          session.status = info.statusKind;
+          session.errorMsg = info.message;
+          inlineSignInDrafts.delete(orgId);
+          inlineDraftVer.delete(orgId);
+          pendingClearPass.delete(orgId);
+          inlineErrors.delete(orgId);
+          if (expandedFormOrgId === orgId) expandedFormOrgId = null;
+          if (onDone) onDone(info.message);
+          scheduleRender();
+        } else {
+          applyRetryableFailure(info.message);
+        }
         return;
       }
       var d = loginRes.data;
@@ -978,60 +1419,78 @@
         token: d.token,
         cred_expires_at: d.expires_at,
       } : { cred_kind: 'none' };
-      return host.api('PATCH', '/api/v1/federation/saved-orgs/' + session.org.id, patchPayload).then(function (pRes) {
-        if (session.workerGen !== gen) return;
+      return host.api('PATCH', '/api/v1/federation/saved-orgs/' + orgId, patchPayload).then(function (pRes) {
+        if (!isSessionCurrent(session, myAuthGen, gen) || session.signInSeq !== submitSeq) return;
         if (pRes && pRes.org) session.org = pRes.org;
         session.cleanupPending = false;
+        session.cleanupError = '';
         session.cleanupBusy = false;
         session.errorMsg = '';
+        inlineErrors.delete(orgId);
+        inlineSignInPrefs.delete(orgId);
+        inlineSignInDrafts.delete(orgId);
+        inlineDraftVer.delete(orgId);
+        pendingClearPass.delete(orgId);
+        dismissedLockedOrgIds.delete(orgId);
         session.expiresAt = d.expires_at || null;
         session.persistent = !!(rememberBrowser || saveServer);
         session.me = Object.assign({}, d.user, { org_name: d.org_name, capabilities: d.capabilities });
-        return (rememberBrowser ? sealVaultToken(session.org.id, d.token, d.expires_at) : deleteVaultToken(session.org.id)).then(function () {
+        return (rememberBrowser ? sealVaultToken(orgId, d.token, d.expires_at) : deleteVaultToken(orgId)).then(function () {
+          if (!isSessionCurrent(session, myAuthGen, gen) || session.signInSeq !== submitSeq) return;
           return hydrateSignedInSession(session, true);
         }).then(function () {
+          if (!isSessionCurrent(session, myAuthGen, gen) || session.signInSeq !== submitSeq) return;
           expandedFormOrgId = null;
-          broadcastInvalidate('orgs', session.org.id);
-          if (host.toast) host.toast('Signed in to ' + session.org.memo_name + '.', 'ok');
-          onDone('');
+          broadcastInvalidate('orgs', orgId);
+          if (host && host.toast) host.toast('Signed in to ' + session.org.memo_name + '.', 'ok');
+          if (onDone) onDone('');
         });
       }, function (patchErr) {
-        if (session.workerGen !== gen) return;
+        if (!isSessionCurrent(session, myAuthGen, gen) || session.signInSeq !== submitSeq) return;
         if (session.worker) workerCall(session, { type: 'clear_token' }).catch(function () {});
         var patchMsg = (patchErr && patchErr.message) || 'Failed to update saved sign-in preference.';
-        session.errorMsg = patchMsg;
-        onDone(patchMsg);
-        scheduleRender();
+        applyRetryableFailure(patchMsg);
       });
     }).catch(function (err) {
-      onDone((err && err.message) || 'Sign-in failed.');
+      if (!isSessionCurrent(session, myAuthGen, gen) || session.signInSeq !== submitSeq) return;
+      var msg = (err && err.message) || 'Sign-in failed.';
+      applyRetryableFailure(msg);
     });
   }
 
   function clearHomeQuickSignIn(session) {
+    var myAuthGen = authGen;
     return host.api('PATCH', '/api/v1/federation/saved-orgs/' + session.org.id, { cred_kind: 'none' }).then(function (r) {
-      if (r && r.org) session.org = r.org;
-      session.cleanupPending = false;
+      if (myAuthGen === authGen && !signedOut && sessions.get(session.org.id) === session) {
+        if (r && r.org) session.org = r.org;
+        session.cleanupPending = false;
+      }
       return { ok: true };
     }, function (err) {
-      session.cleanupPending = true;
+      if (myAuthGen === authGen && !signedOut && sessions.get(session.org.id) === session) {
+        session.cleanupPending = true;
+      }
       return { ok: false, message: (err && err.message) || 'Failed to clear saved quick sign-in on Home.' };
     });
   }
 
   function retryClearHomeQuickSignIn(session) {
-    if (!session || session.cleanupBusy) return Promise.resolve();
+    if (!session || !session.org || session.cleanupBusy || signedOut || sessions.get(session.org.id) !== session) return Promise.resolve();
+    var myAuthGen = authGen;
     session.cleanupBusy = true;
     scheduleRender();
     return clearHomeQuickSignIn(session).then(function (res) {
+      if (myAuthGen !== authGen || signedOut || sessions.get(session.org.id) !== session) return;
       session.cleanupBusy = false;
       if (res.ok) {
+        session.cleanupError = '';
         session.errorMsg = '';
         broadcastInvalidate('orgs', session.org.id);
         scheduleRender();
         if (host && host.toast) host.toast('Cleared saved quick sign-in for ' + session.org.memo_name + '.', 'ok');
       } else {
-        session.errorMsg = 'Signed out locally, but failed to clear saved quick sign-in on Home: ' + res.message;
+        session.cleanupError = 'Signed out locally, but failed to clear saved quick sign-in on Home: ' + res.message;
+        session.errorMsg = session.cleanupError;
         scheduleRender();
         if (host && host.toast) host.toast('Failed to clear saved quick sign-in on Home.', 'bad');
       }
@@ -1039,7 +1498,8 @@
   }
 
   function signOutSavedOrg(session) {
-    if (!session) return Promise.resolve();
+    if (!session || !session.org || signedOut || sessions.get(session.org.id) !== session) return Promise.resolve();
+    var myAuthGen = authGen;
     var pLogout = session.worker
       ? workerCall(session, { type: 'logout' }).catch(function () {})
       : Promise.resolve();
@@ -1048,35 +1508,47 @@
     return Promise.all([pLogout, pHome, deleteVaultToken(session.org.id)]).then(function (results) {
       var homeRes = results[1];
       terminateSessionWorker(session);
+      if (myAuthGen !== authGen || signedOut || sessions.get(session.org.id) !== session) return;
       revokeMediaForOrg(session.org.id);
       clearConvCacheForOrg(session.org.id);
+      session.convReqSeq = 0;
+      session.convAppliedSeq = 0;
+      if (session.convReadFloors) session.convReadFloors.clear();
       session.status = 'signed_out';
       session.me = null;
       session.convs = [];
       session.projects = [];
       session.expiresAt = null;
       session.persistent = false;
+      inlineSignInPrefs.delete(session.org.id);
+      inlineSignInDrafts.delete(session.org.id);
+      inlineDraftVer.delete(session.org.id);
+      pendingClearPass.delete(session.org.id);
+      if (lightboxOrgId === session.org.id) closeLightbox(false);
       if (activeThread && activeThread.orgId === session.org.id) closeRemoteThread();
       if (homeRes && !homeRes.ok) {
         session.cleanupPending = true;
+        session.cleanupError = 'Signed out locally, but failed to clear saved quick sign-in on Home: ' + homeRes.message;
         session.cleanupBusy = false;
-        session.errorMsg = 'Signed out locally, but failed to clear saved quick sign-in on Home: ' + homeRes.message;
+        session.errorMsg = session.cleanupError;
         broadcastInvalidate('orgs', session.org.id);
         scheduleRender();
         if (host && host.toast) host.toast('Signed out locally, but failed to clear saved quick sign-in on Home.', 'bad');
       } else {
         session.cleanupPending = false;
+        session.cleanupError = '';
         session.cleanupBusy = false;
         session.errorMsg = '';
         broadcastInvalidate('orgs', session.org.id);
         scheduleRender();
         if (host && host.toast) host.toast('Signed out of ' + session.org.memo_name + '.');
       }
-    });
+    }).catch(function () { terminateSessionWorker(session); });
   }
 
   function removeSavedOrg(session) {
-    if (!session) return Promise.resolve();
+    if (!session || !session.org || signedOut || sessions.get(session.org.id) !== session) return Promise.resolve();
+    var myAuthGen = authGen;
     var orgId = session.org.id;
     var pLogout = session.worker
       ? workerCall(session, { type: 'logout' }).catch(function () {})
@@ -1085,26 +1557,46 @@
       terminateSessionWorker(session);
       revokeMediaForOrg(orgId);
       clearConvCacheForOrg(orgId);
+      if (session.convReadFloors) session.convReadFloors.clear();
+      if (lightboxOrgId === orgId) closeLightbox(false);
       return deleteVaultToken(orgId);
     }).then(function () {
+      if (myAuthGen !== authGen || signedOut) return null;
       return host.api('DELETE', '/api/v1/federation/saved-orgs/' + orgId);
-    }).then(function () {
+    }).then(function (delRes) {
+      if (delRes == null || myAuthGen !== authGen || signedOut) return;
       sessions.delete(orgId);
+      inlineSignInPrefs.delete(orgId);
+      inlineSignInDrafts.delete(orgId);
+      inlineDraftVer.delete(orgId);
+      pendingClearPass.delete(orgId);
       savedOrgsOrder = savedOrgsOrder.filter(function (id) { return id !== orgId; });
+      if (extExpandedProjects.delete(String(orgId))) saveExtExpandedProjects();
+      extTaskPages.forEach(function (_v, k) {
+        if (k.indexOf(String(orgId) + ':') === 0) extTaskPages.delete(k);
+      });
+      if (activeJoinedProject && activeJoinedProject.orgId === orgId) {
+        activeJoinedProject = null;
+        joinedProjectView = 'list';
+      }
       if (activeThread && activeThread.orgId === orgId) closeRemoteThread();
       removeConfirmOrgId = null;
       broadcastInvalidate('orgs', orgId);
       scheduleRender();
       if (host && host.toast) host.toast('Removed joined org.');
     }).catch(function (err) {
+      if (myAuthGen !== authGen || signedOut) return;
       if (host && host.toast) host.toast((err && err.message) || 'Failed to remove org.', 'bad');
     });
   }
 
   function patchOrgMemo(session, nextMemo) {
+    if (!session || !session.org || signedOut || sessions.get(session.org.id) !== session) return Promise.resolve();
+    var myAuthGen = authGen;
     var clean = String(nextMemo || '').trim();
     if (!clean) return Promise.reject(new Error('Memo name cannot be empty.'));
     return host.api('PATCH', '/api/v1/federation/saved-orgs/' + session.org.id, { memo_name: clean }).then(function (res) {
+      if (myAuthGen !== authGen || signedOut || sessions.get(session.org.id) !== session) return;
       if (res && res.org) session.org = res.org;
       editMemoOrgId = null;
       editMemoDraft = '';
@@ -1115,16 +1607,19 @@
   }
 
   function toggleOrgSidebarCollapsed(session) {
+    if (!session || !session.org || signedOut || sessions.get(session.org.id) !== session) return;
+    var myAuthGen = authGen;
     var nextVal = !session.org.collapsed;
     session.org.collapsed = nextVal;
     scheduleRender();
     host.api('PATCH', '/api/v1/federation/saved-orgs/' + session.org.id, { collapsed: nextVal }).then(function (res) {
+      if (myAuthGen !== authGen || signedOut || sessions.get(session.org.id) !== session) return;
       if (res && res.org) session.org = res.org;
       broadcastInvalidate('orgs', session.org.id);
     }).catch(function () {});
   }
 
-  // --- Org Card Status Chip Logic ---
+  // --- Org Card Status Pill Logic ---
   function orgStatusInfo(session) {
     var st = session.status;
     if (st === 'signed_in') {
@@ -1133,52 +1628,80 @@
         var rem = session.expiresAt - nowSec;
         if (rem > 0 && rem <= LAST_DAYS_WARN_SEC) {
           var days = Math.max(1, Math.ceil(rem / 86400));
-          return { cls: 'is-warn', text: 'Expires in ' + days + (days === 1 ? ' day' : ' days') };
+          return { cls: 'warn', text: 'Expires in ' + days + (days === 1 ? ' day' : ' days') };
         }
       }
-      return { cls: 'is-ok', text: 'Signed in' };
+      return { cls: 'ok', text: 'Connected' };
     }
-    if (session.cleanupPending) return { cls: 'is-bad', text: 'Cleanup failed' };
-    if (st === 'unreachable') return { cls: 'is-warn', text: 'Unreachable' };
-    if (st === 'revoked') return { cls: 'is-bad', text: 'Access revoked' };
-    if (st === 'not_supported') return { cls: 'is-bad', text: 'Not supported' };
-    if (st === 'locked') return { cls: 'is-warn', text: 'Signed out' };
+    if (st === 'connecting') return { cls: 'info', text: 'Connecting\u2026' };
+    if (session.cleanupPending) return { cls: 'bad', text: 'Cleanup failed' };
+    if (st === 'unreachable') return { cls: 'warn', text: 'Unreachable' };
+    if (st === 'revoked') return { cls: 'bad', text: 'Access revoked' };
+    if (st === 'not_supported') return { cls: 'bad', text: 'Not supported' };
+    if (st === 'locked') return { cls: 'warn', text: 'Sign in again' };
     return { cls: '', text: 'Signed out' };
   }
 
   // --- Render: Joined Orgs Panel (#guest-joined-orgs) ---
   function buildJoinFormSection() {
-    var sec = el('section', { class: 'admin-section fed-join-sec' },
+    var sec = el('section', { class: 'admin-section fed-join-sec', id: 'fed-join-sec' },
       el('h2', { class: 'pane-title', text: 'Join another Lyra org' }),
       el('p', { class: 'lede muted', text: 'Connect directly from your browser as a guest on another Lyra server. External messages and files never pass through your Home server.' })
     );
-    var urlIn = el('input', { type: 'url', name: 'server_url', placeholder: 'https://...', autocomplete: 'url', spellcheck: 'false', required: true });
-    var userIn = el('input', { type: 'text', name: 'username', placeholder: 'Guest username', autocomplete: 'username', spellcheck: 'false', required: true });
-    var passIn = el('input', { type: 'password', name: 'password', placeholder: 'Guest password', autocomplete: 'current-password', required: true });
+    var urlIn = el('input', { type: 'url', name: 'server_url', placeholder: 'https://...', autocomplete: 'url', spellcheck: 'false' });
+    var userIn = el('input', { type: 'text', name: 'username', placeholder: 'Guest username', autocomplete: 'username', spellcheck: 'false' });
+    var passIn = el('input', { type: 'password', name: 'password', placeholder: 'Guest password', autocomplete: 'current-password' });
     var memoIn = el('input', { type: 'text', name: 'memo_name', placeholder: 'Optional nickname shown on Home', maxlength: '80' });
     var remChk = el('input', { type: 'checkbox', checked: true });
     var saveChk = el('input', { type: 'checkbox', checked: false });
     var errEl = el('p', { class: 'error', role: 'alert', hidden: !joinErrorText, text: joinErrorText });
     var submitBtn = el('button', { type: 'submit', class: 'primary solid', text: 'Join org' });
+    var cancelBtn = el('button', {
+      type: 'button',
+      class: 'quiet fed-join-cancel-btn',
+      text: 'Cancel',
+      hidden: !savedOrgsOrder.length,
+      onclick: function () {
+        var clickAuthGen = authGen;
+        joinFormOpen = false;
+        joinErrorText = '';
+        passIn.value = '';
+        errEl.textContent = '';
+        errEl.hidden = true;
+        scheduleRender();
+        root.requestAnimationFrame(function () {
+          if (clickAuthGen !== authGen || signedOut) return;
+          root.document.querySelector('#guest-joined-orgs .fed-toggle-join-btn')?.focus();
+        });
+      },
+    });
 
-    var form = el('form', { class: 'fed-join-form', id: 'fed-join-form' },
+    var form = el('form', { class: 'fed-join-form', id: 'fed-join-form', novalidate: true },
       el('div', { class: 'fed-form-grid' },
         el('label', null, el('span', { text: 'Remote server URL (HTTPS)' }), urlIn),
-        el('label', null, el('span', { text: 'Memo name' }), memoIn),
         el('label', null, el('span', { text: 'Guest username' }), userIn),
-        el('label', null, el('span', { text: 'Guest password' }), passIn)
+        el('label', null, el('span', { text: 'Guest password' }), passIn),
+        el('label', null, el('span', { text: 'Memo name (optional)' }), memoIn)
       ),
-      el('div', { class: 'fed-checks' },
-        el('label', null, remChk, el('span', { text: 'Remember me for 90 days' })),
-        el('label', null, saveChk, el('span', { text: 'Save quick sign-in on this server (encrypted)' }))
+      el('div', { class: 'fed-check-stack' },
+        el('label', { class: 'check' }, remChk, el('span', { text: 'Stay signed in for 90 days' })),
+        el('label', { class: 'check' }, saveChk, el('span', { text: 'Save quick sign-in on this server' }))
       ),
-      el('p', { class: 'fed-hint', text: 'Quick sign-in seals your revocable guest session token with Home encryption. Your password is never stored.' }),
+      el('p', { class: 'fed-hint', text: 'Stores an encrypted, revocable session token, never your password.' }),
       errEl,
-      el('div', { class: 'fed-form-actions' }, submitBtn)
+      el('div', { class: 'fed-form-actions' }, submitBtn, cancelBtn)
     );
+
+    form.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape' && savedOrgsOrder.length) {
+        ev.preventDefault();
+        cancelBtn.click();
+      }
+    });
 
     form.addEventListener('submit', function (ev) {
       ev.preventDefault();
+      var formAuthGen = authGen;
       submitBtn.disabled = true;
       joinNewOrg({
         serverUrl: urlIn.value,
@@ -1188,17 +1711,21 @@
         rememberBrowser: remChk.checked,
         saveServer: saveChk.checked,
       }, function (ok) {
+        if (formAuthGen !== authGen || signedOut) return;
         submitBtn.disabled = false;
         passIn.value = '';
         if (ok) {
           urlIn.value = '';
           userIn.value = '';
           memoIn.value = '';
+          joinErrorText = '';
+          joinFormOpen = false;
           errEl.hidden = true;
           errEl.textContent = '';
         } else {
           errEl.textContent = joinErrorText;
           errEl.hidden = !joinErrorText;
+          scheduleRender();
         }
       });
     });
@@ -1230,6 +1757,8 @@
     var iconsRow = el('div', { class: 'fed-icons' });
 
     function applyPreset(nextIcon, nextColor) {
+      var myAuthGen = authGen;
+      var gen = session.workerGen;
       avatarEditNotice = { orgId: session.org.id, text: 'Saving...', error: '' };
       errEl.hidden = true;
       statusEl.textContent = avatarEditNotice.text;
@@ -1239,6 +1768,7 @@
         path: '/api/v1/me/avatar',
         body: { icon: nextIcon, color: nextColor, image: null },
       }).then(function (res) {
+        if (!isSessionCurrent(session, myAuthGen, gen)) return;
         if (!res || !res.ok) {
           var msg = (res && res.data && res.data.message) || 'Avatar update failed.';
           avatarEditNotice = { orgId: session.org.id, text: '', error: msg };
@@ -1249,9 +1779,17 @@
         }
         avatarEditNotice = { orgId: session.org.id, text: 'Saved on ' + session.org.memo_name + '.', error: '' };
         return refreshOrgMe(session).then(function () {
+          if (!isSessionCurrent(session, myAuthGen, gen)) return;
           statusEl.textContent = avatarEditNotice.text;
-          if (host.toast) host.toast('Updated remote avatar on ' + session.org.memo_name + '.', 'ok');
+          if (host && host.toast) host.toast('Updated remote avatar on ' + session.org.memo_name + '.', 'ok');
         });
+      }).catch(function () {
+        if (!isSessionCurrent(session, myAuthGen, gen)) return;
+        var msg = 'Avatar update failed.';
+        avatarEditNotice = { orgId: session.org.id, text: '', error: msg };
+        errEl.textContent = msg;
+        errEl.hidden = false;
+        statusEl.textContent = '';
       });
     }
 
@@ -1289,9 +1827,12 @@
     fileIn.addEventListener('change', function () {
       var f = fileIn.files && fileIn.files[0];
       if (!f) return;
+      var myAuthGen = authGen;
+      var gen = session.workerGen;
       errEl.hidden = true;
       statusEl.textContent = 'Uploading...';
       f.arrayBuffer().then(function (buf) {
+        if (!isSessionCurrent(session, myAuthGen, gen)) return null;
         return workerCall(session, {
           type: 'request',
           method: 'POST',
@@ -1301,7 +1842,8 @@
         }, [buf]);
       }).then(function (res) {
         fileIn.value = '';
-        if (!res || !res.ok) {
+        if (!res || !isSessionCurrent(session, myAuthGen, gen)) return;
+        if (!res.ok) {
           var upErr = (res && res.data && res.data.message) || 'Picture upload failed.';
           avatarEditNotice = { orgId: session.org.id, text: '', error: upErr };
           errEl.textContent = upErr;
@@ -1311,9 +1853,18 @@
         }
         avatarEditNotice = { orgId: session.org.id, text: 'Picture saved.', error: '' };
         return refreshOrgMe(session).then(function () {
+          if (!isSessionCurrent(session, myAuthGen, gen)) return;
           statusEl.textContent = 'Picture saved.';
-          if (host.toast) host.toast('Uploaded remote avatar picture.', 'ok');
+          if (host && host.toast) host.toast('Uploaded remote avatar picture.', 'ok');
         });
+      }).catch(function () {
+        fileIn.value = '';
+        if (!isSessionCurrent(session, myAuthGen, gen)) return;
+        var upErr = 'Picture upload failed.';
+        avatarEditNotice = { orgId: session.org.id, text: '', error: upErr };
+        errEl.textContent = upErr;
+        errEl.hidden = false;
+        statusEl.textContent = '';
       });
     });
 
@@ -1330,10 +1881,40 @@
     return wrap;
   }
 
-  function buildOrgCard(session) {
+  function orgCardIsFormOpen(session) {
+    var id = session.org.id;
+    return (session.status === 'signed_out' && expandedFormOrgId === id)
+      || (session.status === 'locked' && !dismissedLockedOrgIds.has(id));
+  }
+
+  function orgCardRenderKey(session) {
     var org = session.org;
     var chip = orgStatusInfo(session);
-    var card = el('article', { class: 'fed-org-card', 'data-org-id': String(org.id) });
+    return JSON.stringify([
+      authGen, session.sessionInstanceId || 0,
+      org.memo_name, org.server_url, org.username, org.cred_kind, org.token_locked,
+      session.status, chip.cls, chip.text, session.errorMsg || '', session.cleanupError || '',
+      inlineErrors.get(org.id) || '',
+      !!session.cleanupPending, !!session.cleanupBusy,
+      editMemoOrgId === org.id, avatarEditOrgId === org.id,
+      avatarEditNotice.orgId === org.id ? avatarEditNotice : null,
+      removeConfirmOrgId === org.id,
+      orgCardIsFormOpen(session),
+      session.me ? [session.me.id, session.me.org_name, session.me.avatar] : null,
+    ]);
+  }
+
+  function buildOrgCard(session) {
+    var org = session.org;
+    var st = session.status;
+    var chip = orgStatusInfo(session);
+    var isFormOpen = orgCardIsFormOpen(session);
+    var card = el('article', {
+      class: 'fed-org-card',
+      'data-org-id': String(org.id),
+      'aria-busy': st === 'connecting' ? 'true' : null,
+    });
+    card.dataset.orgRenderState = orgCardRenderKey(session);
 
     var badge = el('span', {
       class: 'fed-monogram',
@@ -1350,20 +1931,24 @@
         editMemoDraft = memoEditIn.value;
       });
       var memoErr = el('p', { class: 'error', role: 'alert', hidden: true });
-      var memoForm = el('form', { class: 'fed-org-inline-form' },
+      var memoForm = el('form', { class: 'fed-org-inline-form fed-memo-form' },
         memoEditIn,
-        el('button', { type: 'submit', class: 'primary', text: 'Save' }),
-        el('button', {
-          type: 'button',
-          class: 'quiet',
-          text: 'Cancel',
-          onclick: function () { editMemoOrgId = null; editMemoDraft = ''; scheduleRender(); },
-        }),
+        el('div', { class: 'fed-form-actions' },
+          el('button', { type: 'submit', class: 'primary', text: 'Save' }),
+          el('button', {
+            type: 'button',
+            class: 'quiet',
+            text: 'Cancel',
+            onclick: function () { editMemoOrgId = null; editMemoDraft = ''; scheduleRender(); },
+          })
+        ),
         memoErr
       );
       memoForm.addEventListener('submit', function (ev) {
         ev.preventDefault();
+        var formAuthGen = authGen;
         patchOrgMemo(session, memoEditIn.value).catch(function (err) {
+          if (formAuthGen !== authGen || signedOut) return;
           memoErr.textContent = (err && err.message) || 'Save failed.';
           memoErr.hidden = false;
         });
@@ -1382,17 +1967,27 @@
 
     var pencilBtn = el('button', {
       type: 'button',
-      class: 'quiet fed-edit-memo-btn',
-      text: 'Edit memo',
-      'aria-label': 'Edit memo name for ' + org.memo_name,
+      class: 'icon-btn fed-edit-memo-btn',
+      'aria-label': 'Rename ' + org.memo_name,
+      'data-tip': 'Rename memo',
       onclick: function () { editMemoOrgId = org.id; editMemoDraft = org.memo_name; scheduleRender(); },
-    });
-    var statusChip = el('span', { class: 'fed-status-chip ' + chip.cls, text: chip.text });
-    titleRow.append(el('span', { class: 'fed-org-memo', text: org.memo_name }), pencilBtn, statusChip);
+    }, pencilSvg());
+    var pillClass = 'pill fed-org-status' + (chip.cls ? ' ' + chip.cls : '');
+    var statusPill = el('span', { class: pillClass, text: chip.text });
+    titleRow.append(el('span', { class: 'fed-org-memo', text: org.memo_name }), pencilBtn, statusPill);
 
-    var remoteAv = session.status === 'signed_in' && session.me
+    var remoteAv = st === 'signed_in' && session.me
       ? buildRemoteAvatar(session, { id: session.me.id, display_name: session.me.name || org.username, handle: org.username, avatar: session.me.avatar }, true)
       : null;
+
+    var stateNote = null;
+    if (st === 'locked') {
+      stateNote = el('p', { class: 'fed-hint', text: 'Saved quick sign-in couldn\u2019t be unlocked on this server. Enter the password to restore it.' });
+    } else if (st === 'unreachable') {
+      stateNote = el('p', { class: 'fed-hint', text: session.errorMsg || 'Could not reach the remote server.' });
+    } else if (st === 'revoked' || st === 'not_supported') {
+      stateNote = el('p', { class: 'fed-hint fed-org-reason', text: session.errorMsg || (st === 'revoked' ? 'Access revoked on this remote server.' : 'Remote server does not support Joined orgs.') });
+    }
 
     var mainCol = el('div', { class: 'fed-org-card-main' },
       titleRow,
@@ -1400,15 +1995,112 @@
         remoteAv,
         el('span', { class: 'fed-org-host', text: hostDisplay(org.server_url) + ' · as ' + org.username }),
         session.me && session.me.org_name && session.me.org_name !== org.memo_name
-          ? el('span', { class: 'muted', text: '(' + session.me.org_name + ')' })
+          ? el('span', { class: 'muted fed-org-host', text: '(' + session.me.org_name + ')' })
           : null
       ),
-      session.errorMsg ? el('p', { class: 'error', role: 'alert', text: session.errorMsg }) : null
+      stateNote,
+      session.cleanupPending && (session.cleanupError || session.errorMsg)
+        ? el('p', { class: 'error', role: 'alert', text: session.cleanupError || session.errorMsg })
+        : null
     );
 
-    var actions = el('div', { class: 'fed-org-card-actions' });
-    if (session.status === 'signed_in') {
-      actions.append(
+    card.append(el('div', { class: 'fed-org-card-top' }, badge, mainCol));
+
+    if (st === 'signed_in' && avatarEditOrgId === org.id) {
+      card.append(buildRemoteAvatarEditor(session));
+    }
+
+    if (isFormOpen) {
+      var inlineErrMsg = inlineErrors.get(org.id) || '';
+      var prefs = inlineSignInPrefs.get(org.id) || {
+        remember: true,
+        saveServer: org.cred_kind === 'shell_token',
+      };
+      var passIn = el('input', {
+        type: 'password',
+        class: 'fed-pass-input',
+        placeholder: 'Password for ' + org.username,
+        autocomplete: 'current-password',
+        value: inlineSignInDrafts.get(org.id) || '',
+      });
+      passIn.addEventListener('input', function () {
+        inlineDraftVer.set(org.id, (inlineDraftVer.get(org.id) || 0) + 1);
+        inlineSignInDrafts.set(org.id, passIn.value);
+      });
+      var remChk = el('input', { type: 'checkbox', checked: prefs.remember });
+      var saveChk = el('input', { type: 'checkbox', checked: prefs.saveServer });
+      function syncInlinePrefs() {
+        inlineSignInPrefs.set(org.id, { remember: remChk.checked, saveServer: saveChk.checked });
+      }
+      remChk.addEventListener('change', syncInlinePrefs);
+      saveChk.addEventListener('change', syncInlinePrefs);
+      var signErr = el('p', { class: 'error fed-inline-error', role: 'alert', hidden: !inlineErrMsg, text: inlineErrMsg });
+      var signBtn = el('button', { type: 'submit', class: 'primary solid fed-inline-submit', text: 'Sign in' });
+      function cancelInlineSignIn() {
+        var clickAuthGen = authGen;
+        inlineErrors.delete(org.id);
+        inlineSignInPrefs.delete(org.id);
+        inlineSignInDrafts.delete(org.id);
+        inlineDraftVer.delete(org.id);
+        pendingClearPass.delete(org.id);
+        passIn.value = '';
+        if (st === 'locked') dismissedLockedOrgIds.add(org.id);
+        if (expandedFormOrgId === org.id) expandedFormOrgId = null;
+        scheduleRender();
+        root.requestAnimationFrame(function () {
+          if (clickAuthGen !== authGen || signedOut) return;
+          var cardEl = root.document.querySelector('.fed-org-card[data-org-id="' + org.id + '"] .fed-signin-org-btn');
+          if (cardEl) cardEl.focus({ preventScroll: true });
+        });
+      }
+      var cancelSignBtn = el('button', {
+        type: 'button',
+        class: 'quiet fed-inline-cancel',
+        text: 'Cancel',
+        onclick: cancelInlineSignIn,
+      });
+      var signForm = el('form', { class: 'fed-org-inline-form', novalidate: true },
+        el('div', { class: 'fed-pass-field' }, passIn, signErr),
+        el('div', { class: 'fed-check-stack' },
+          el('label', { class: 'check' }, remChk, el('span', { text: 'Stay signed in for 90 days' })),
+          el('label', { class: 'check' }, saveChk, el('span', { text: 'Save quick sign-in on this server' }))
+        ),
+        el('p', { class: 'fed-hint', text: 'Stores an encrypted, revocable session token, never your password.' }),
+        el('div', { class: 'fed-form-actions' }, signBtn, cancelSignBtn)
+      );
+      signForm.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          cancelInlineSignIn();
+        }
+      });
+      signForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        if (!passIn.value) {
+          inlineErrors.set(org.id, 'Enter your password.');
+          signErr.textContent = 'Enter your password.';
+          signErr.hidden = false;
+          passIn.focus({ preventScroll: true });
+          return;
+        }
+        syncInlinePrefs();
+        signInSavedOrg(session, passIn.value, remChk.checked, saveChk.checked);
+      });
+      card.append(signForm);
+      if (pendingFocusPassOrgId === org.id) {
+        pendingFocusPassOrgId = null;
+        var focusAuthGen = authGen;
+        root.requestAnimationFrame(function () {
+          if (focusAuthGen === authGen && !signedOut && passIn.isConnected) {
+            passIn.focus({ preventScroll: true });
+          }
+        });
+      }
+    }
+
+    var foot = el('div', { class: 'fed-org-card-foot' });
+    if (st === 'signed_in') {
+      foot.append(
         el('button', {
           type: 'button',
           class: 'primary fed-open-chats-btn',
@@ -1437,98 +2129,123 @@
           onclick: function () { signOutSavedOrg(session); },
         })
       );
-    } else {
-      actions.append(
+    } else if (st === 'connecting') {
+      // No action controls while connecting.
+    } else if (st === 'unreachable') {
+      foot.append(
+        el('button', {
+          type: 'button',
+          class: 'ghost fed-retry-org-btn',
+          text: 'Retry',
+          onclick: function () { retryConnectSavedOrg(session); },
+        })
+      );
+    } else if (st === 'revoked' || st === 'not_supported') {
+      // Only cleanup/remove sit in the footer.
+    } else if (!isFormOpen) {
+      foot.append(
         el('button', {
           type: 'button',
           class: 'primary fed-signin-org-btn',
           text: 'Sign in',
           onclick: function () {
-            expandedFormOrgId = expandedFormOrgId === org.id ? null : org.id;
+            expandedFormOrgId = org.id;
+            dismissedLockedOrgIds.delete(org.id);
+            pendingFocusPassOrgId = org.id;
             scheduleRender();
           },
         })
       );
-      if (session.cleanupPending) {
-        actions.append(
-          el('button', {
-            type: 'button',
-            class: 'quiet fed-retry-cleanup-btn',
-            text: session.cleanupBusy ? 'Retrying...' : 'Retry cleanup',
-            disabled: !!session.cleanupBusy,
-            onclick: function () { retryClearHomeQuickSignIn(session); },
-          })
-        );
-      }
+    }
+    if (st !== 'signed_in' && st !== 'connecting' && session.cleanupPending) {
+      foot.append(
+        el('button', {
+          type: 'button',
+          class: 'quiet fed-retry-cleanup-btn',
+          text: session.cleanupBusy ? 'Retrying...' : 'Retry cleanup',
+          disabled: !!session.cleanupBusy,
+          onclick: function () { retryClearHomeQuickSignIn(session); },
+        })
+      );
     }
 
+    var removeZone = el('div', { class: 'fed-org-card-remove' });
     if (removeConfirmOrgId === org.id) {
-      actions.append(
+      removeZone.append(
         el('button', { type: 'button', class: 'danger fed-remove-confirm-btn', text: 'Confirm remove', onclick: function () { removeSavedOrg(session); } }),
         el('button', { type: 'button', class: 'quiet', text: 'Cancel', onclick: function () { removeConfirmOrgId = null; scheduleRender(); } })
       );
     } else {
-      actions.append(
+      removeZone.append(
         el('button', { type: 'button', class: 'quiet fed-remove-org-btn', text: 'Remove', onclick: function () { removeConfirmOrgId = org.id; scheduleRender(); } })
       );
     }
 
-    card.append(el('div', { class: 'fed-org-card-top' }, badge, mainCol), actions);
-
-    if (session.status === 'signed_in' && avatarEditOrgId === org.id) {
-      card.append(buildRemoteAvatarEditor(session));
-    }
-
-    if (session.status !== 'signed_in' && expandedFormOrgId === org.id) {
-      var passIn = el('input', { type: 'password', placeholder: 'Password for ' + org.username, autocomplete: 'current-password', required: true });
-      var remChk = el('input', { type: 'checkbox', checked: true });
-      var saveChk = el('input', { type: 'checkbox', checked: org.cred_kind === 'shell_token' });
-      var signErr = el('p', { class: 'error', role: 'alert', hidden: true });
-      var signBtn = el('button', { type: 'submit', class: 'primary solid', text: 'Sign in' });
-      var signForm = el('form', { class: 'fed-org-inline-form' },
-        passIn,
-        el('label', null, remChk, el('span', { text: 'Remember 90d' })),
-        el('label', null, saveChk, el('span', { text: 'Save quick sign-in' })),
-        signBtn,
-        signErr
-      );
-      signForm.addEventListener('submit', function (ev) {
-        ev.preventDefault();
-        signBtn.disabled = true;
-        signInSavedOrg(session, passIn.value, remChk.checked, saveChk.checked, function (errMsg) {
-          signBtn.disabled = false;
-          passIn.value = '';
-          if (errMsg) {
-            signErr.textContent = errMsg;
-            signErr.hidden = false;
-          }
-        });
-      });
-      card.append(signForm);
-    }
-
+    foot.append(removeZone);
+    card.append(foot);
     return card;
   }
 
   function renderJoinedOrgs(container) {
+    if (signedOut) return;
     var box = container || root.document.getElementById('guest-joined-orgs');
     if (!box) return;
     var stack = box.querySelector('.fed-stack');
     var joinSec = stack && stack.querySelector('.fed-join-sec');
     if (!stack || !joinSec) {
+      var addBtn = el('button', {
+        type: 'button',
+        class: 'ghost fed-toggle-join-btn',
+        text: '+ Join an org',
+        'aria-expanded': 'false',
+        'aria-controls': 'fed-join-sec',
+        onclick: function () {
+          var clickAuthGen = authGen;
+          joinFormOpen = !joinFormOpen;
+          if (!joinFormOpen) {
+            joinErrorText = '';
+            var jPass = box.querySelector('#fed-join-form input[name="password"]');
+            if (jPass) jPass.value = '';
+          }
+          renderJoinedOrgs(box);
+          if (joinFormOpen) {
+            root.requestAnimationFrame(function () {
+              if (clickAuthGen !== authGen || signedOut) return;
+              box.querySelector('#fed-join-form input[name="server_url"]')?.focus({ preventScroll: true });
+            });
+          }
+        },
+      });
       stack = el('div', { class: 'fed-stack' },
         el('section', { class: 'admin-section fed-orgs-sec' },
-          el('h2', { class: 'pane-title', text: 'Joined orgs' }),
-          el('p', { class: 'lede muted', text: 'Saved remote org memberships. Passwords are never saved; quick sign-in stores only a revocable encrypted guest session token.' }),
+          el('div', { class: 'fed-orgs-head' },
+            el('div', { class: 'fed-orgs-head-text' },
+              el('h2', { class: 'pane-title', text: 'Joined orgs' }),
+              el('p', { class: 'lede muted', text: 'Saved remote org memberships. Passwords are never saved; quick sign-in stores only a revocable encrypted session token.' })
+            ),
+            addBtn
+          ),
           el('div', { class: 'fed-org-list' })
         ),
         buildJoinFormSection()
       );
       clearNode(box);
       box.append(stack);
+      joinSec = stack.querySelector('.fed-join-sec');
     }
+    var toggleBtn = stack.querySelector('.fed-toggle-join-btn');
+    var joinCancelBtn = joinSec.querySelector('.fed-join-cancel-btn');
+    var hasOrgs = savedOrgsOrder.length > 0;
+    var showJoin = !hasOrgs || joinFormOpen || !!joinErrorText;
+    if (toggleBtn) {
+      toggleBtn.hidden = !hasOrgs;
+      toggleBtn.setAttribute('aria-expanded', String(showJoin));
+    }
+    if (joinCancelBtn) joinCancelBtn.hidden = !hasOrgs;
+    joinSec.hidden = !showJoin;
+
     var cards = stack.querySelector('.fed-orgs-sec .fed-org-list');
-    if (!savedOrgsOrder.length) {
+    if (!hasOrgs) {
       clearNode(cards);
       cards.append(el('p', { class: 'muted', text: 'No joined orgs yet. Use the form below to connect as a guest on another Lyra server.' }));
       return;
@@ -1538,16 +2255,58 @@
       var oid = child.getAttribute('data-org-id');
       if (oid) existingByOrg.set(oid, child);
     });
+    var ae = root.document.activeElement;
     var orderedCards = [];
     savedOrgsOrder.forEach(function (id) {
       var s = sessions.get(id);
       if (!s) return;
       var curNode = existingByOrg.get(String(id));
-      var keepMemoNode = curNode && editMemoOrgId === id && !!curNode.querySelector('input[aria-label="Memo name"]');
-      var keepSignInNode = curNode && expandedFormOrgId === id && s.status !== 'signed_in' && !!curNode.querySelector('input[type="password"]');
-      orderedCards.push((keepMemoNode || keepSignInNode) ? curNode : buildOrgCard(s));
+      var curKey = orgCardRenderKey(s);
+      var keepNode = curNode && curNode.dataset.orgRenderState === curKey
+        && (editMemoOrgId === id || orgCardIsFormOpen(s));
+      if (keepNode) {
+        var passEl = curNode.querySelector('.fed-pass-input');
+        var clearRec = pendingClearPass.get(id);
+        if (clearRec) {
+          pendingClearPass.delete(id);
+          if (passEl && (inlineDraftVer.get(id) || 0) === clearRec.draftVer && passEl.value === clearRec.submittedValue) {
+            passEl.value = '';
+            inlineSignInDrafts.delete(id);
+          }
+        }
+        var inlineErrEl = curNode.querySelector('.fed-inline-error');
+        if (inlineErrEl) {
+          var curErrText = inlineErrors.get(id) || '';
+          inlineErrEl.textContent = curErrText;
+          inlineErrEl.hidden = !curErrText;
+        }
+        var curPrefs = inlineSignInPrefs.get(id);
+        if (curPrefs) {
+          var chks = curNode.querySelectorAll('.fed-check-stack input[type="checkbox"]');
+          if (chks.length >= 2) {
+            chks[0].checked = !!curPrefs.remember;
+            chks[1].checked = !!curPrefs.saveServer;
+          }
+        }
+        if (pendingFocusPassOrgId === id) {
+          pendingFocusPassOrgId = null;
+          if (passEl) {
+            var focusAuthGen = authGen;
+            root.requestAnimationFrame(function () {
+              if (focusAuthGen === authGen && !signedOut && passEl.isConnected) {
+                passEl.focus({ preventScroll: true });
+              }
+            });
+          }
+        }
+      } else {
+        pendingClearPass.delete(id);
+      }
+      if (!keepNode && ae && curNode && curNode.contains(ae) && ae.classList && ae.classList.contains('fed-pass-input')) {
+        pendingFocusPassOrgId = id;
+      }
+      orderedCards.push(keepNode ? curNode : buildOrgCard(s));
     });
-    var ae = root.document.activeElement;
     var anchorIdx = -1;
     var anchorNode = null;
     for (var ai = 0; ai < orderedCards.length; ai += 1) {
@@ -1573,15 +2332,70 @@
   }
 
   // --- Render: Chats Sidebar Extension (#ext-orgs-sidebar) & #tab-ext-unread ---
+  function isGroupConv(c) {
+    return root.LyraBoard && typeof root.LyraBoard.isGroup === 'function'
+      ? root.LyraBoard.isGroup(c)
+      : (!!c && (c.kind === 'project' || c.kind === 'task'));
+  }
+
+  function extConvUnread(c) {
+    if (!c) return 0;
+    var B = root.LyraBoard;
+    if (B && typeof B.ownerUnread === 'function') return B.ownerUnread(c, EXT_GROUP_VIEW);
+    return isGroupConv(c) ? (Number(c.unread_mention_count) || 0) : (Number(c.unread_count) || 0);
+  }
+
+  function extConvQuietUnread(c) {
+    if (!c || !isGroupConv(c)) return 0;
+    return extConvUnread(c) > 0 ? 0 : (Number(c.unread_count) || 0);
+  }
+
   function totalRemoteUnread() {
     var total = 0;
     sessions.forEach(function (s) {
       if (s.status !== 'signed_in' || !Array.isArray(s.convs)) return;
       for (var i = 0; i < s.convs.length; i += 1) {
-        total += Number(s.convs[i].unread_count) || 0;
+        total += extConvUnread(s.convs[i]);
       }
     });
     return total;
+  }
+
+  function getConvTabUnread() {
+    var dm = 0;
+    var group = 0;
+    var groupQuiet = 0;
+    sessions.forEach(function (s) {
+      if (s.status !== 'signed_in' || !Array.isArray(s.convs)) return;
+      for (var i = 0; i < s.convs.length; i += 1) {
+        var c = s.convs[i];
+        var u = extConvUnread(c);
+        if (isGroupConv(c)) {
+          group += u;
+          if (!u) groupQuiet += extConvQuietUnread(c);
+        } else {
+          dm += u;
+        }
+      }
+    });
+    return { dm: dm, group: group, groupQuiet: groupQuiet };
+  }
+
+  function partitionOrgConvs(s, activeCid, orgTaskPages) {
+    var B = root.LyraBoard;
+    if (!B) return { dmItems: [], groupNodes: [] };
+    var g = B.convGroups(s.convs || [], {
+      projects: s.projects || [],
+      view: EXT_GROUP_VIEW,
+      activeId: activeCid,
+      taskPages: orgTaskPages || {},
+    });
+    var dmItems = (g.pinnedAll || []).filter(function (c) { return !B.isGroup(c); }).concat(g.dmAll || [], g.teamAll || []);
+    var pinnedGroups = (g.pinnedAll || []).filter(B.isGroup).map(function (c) {
+      return (g.pinnedTasks && g.pinnedTasks[c.id]) || { conv: c, project: null, tasks: [], total: 0, unread: 0, at: 0 };
+    });
+    var groupNodes = pinnedGroups.concat(g.groupTree || []);
+    return { dmItems: dmItems, groupNodes: groupNodes };
   }
 
   function convTitleForSession(conv) {
@@ -1593,40 +2407,106 @@
     return 'Conversation #' + conv.id;
   }
 
+  function openJoinedProject(orgId, projectId, detailView) {
+    projectScope = 'joined';
+    collapsedProjOrgs.delete(orgId);
+    if (projectId != null) {
+      activeJoinedProject = { orgId: orgId, projectId: projectId };
+      var s = sessions.get(orgId);
+      var proj = s && Array.isArray(s.projects) ? s.projects.find(function (p) { return p.id === projectId; }) : null;
+      if (proj && joinedProjectStatusFilter !== 'all' && proj.status !== joinedProjectStatusFilter) {
+        joinedProjectStatusFilter = 'all';
+      }
+    }
+    joinedProjectView = detailView === false ? 'list' : 'detail';
+    if (host && host.setTab) host.setTab('projects');
+    if (host && host.renderProjects) host.renderProjects();
+  }
+
   function renderChatsSidebar() {
+    syncHideOfflinePref();
     var box = root.document.getElementById('ext-orgs-sidebar');
     var tabDot = root.document.getElementById('tab-ext-unread');
     if (tabDot) {
       tabDot.hidden = totalRemoteUnread() <= 0;
     }
+    var convTab = (host && typeof host.getConvTab === 'function') ? host.getConvTab() : 'dm';
     if (!box) return;
     if (!savedOrgsOrder.length) {
       box.hidden = true;
       clearNode(box);
+      var zeroSig = '0:0:0:0';
+      if (zeroSig !== lastSyncedConvSegSig) {
+        lastSyncedConvSegSig = zeroSig;
+        if (host && host.renderConvList) host.renderConvList();
+      }
       return;
     }
+    var ae = root.document.activeElement;
+    var fMark = null;
+    if (ae && box.contains(ae)) {
+      var offBtn = ae.closest('.ext-offline-toggle');
+      var tgl = ae.closest('.ext-org-group-toggle');
+      var rowEl = ae.closest('.conv-row[data-ext-org][data-ext-conv]');
+      var taskPagerBtn = ae.closest('.conv-kids .pager-btn');
+      var orgPagerBtn = ae.closest('.ext-org-pager .pager-btn');
+      var signBtn = ae.closest('.ext-org-signed-out button');
+      if (offBtn) fMark = { kind: 'offlineToggle' };
+      else if (tgl) fMark = { kind: 'toggle', ctrl: tgl.getAttribute('aria-controls') };
+      else if (rowEl) fMark = { kind: 'row', org: rowEl.dataset.extOrg, conv: rowEl.dataset.extConv, expand: !!ae.closest('.conv-expand') };
+      else if (taskPagerBtn) {
+        var kidsEl = taskPagerBtn.closest('.conv-kids');
+        if (kidsEl) fMark = { kind: 'taskPager', org: kidsEl.dataset.orgId, proj: kidsEl.dataset.taskProject, dir: taskPagerBtn.dataset.pagerDir || '' };
+      } else if (orgPagerBtn) {
+        var pagerWrap = orgPagerBtn.closest('.ext-org-pager');
+        if (pagerWrap) fMark = { kind: 'orgPager', org: pagerWrap.dataset.extPagerOrg || '', dir: orgPagerBtn.dataset.pagerDir || '' };
+      } else if (signBtn) {
+        var grpEl = signBtn.closest('.ext-org-group');
+        if (grpEl) fMark = { kind: 'signin', org: grpEl.dataset.orgId || '' };
+      }
+    }
     box.hidden = false;
-    var frag = root.document.createDocumentFragment();
-    savedOrgsOrder.forEach(function (id) {
-      var s = sessions.get(id);
-      if (!s) return;
+    var B = root.LyraBoard;
+    function buildSidebarOrgGroup(s) {
       var org = s.org;
       var unread = 0;
+      var quiet = 0;
       if (s.status === 'signed_in' && Array.isArray(s.convs)) {
-        s.convs.forEach(function (c) { unread += Number(c.unread_count) || 0; });
+        s.convs.forEach(function (c) {
+          if (convTab === 'group' ? isGroupConv(c) : !isGroupConv(c)) {
+            unread += extConvUnread(c);
+            quiet += extConvQuietUnread(c);
+          }
+        });
       }
       var chip = orgStatusInfo(s);
-      var group = el('section', { class: 'ext-org-group', 'data-org-id': String(org.id) });
+      var chipCls = chip.cls === 'is-ok' ? 'ok' : chip.cls === 'is-warn' ? 'warn' : chip.cls === 'is-bad' ? 'bad' : (chip.cls || '');
+      var bodyId = 'ext-org-body-' + String(org.id);
+      var group = el('section', { class: 'ext-org-group conv-group', 'data-org-id': String(org.id) });
+      var chev = host && typeof host.icon === 'function' ? host.icon('chevron', 12) : null;
+      var headBadge = null;
+      if (unread > 0) {
+        if (convTab === 'group' && host && host.setMentionBadge) {
+          headBadge = host.setMentionBadge(el('span', { class: 'count-badge mention-badge', role: 'img' }), unread);
+        } else {
+          headBadge = el('span', { class: 'count-badge tnum', text: unread > 99 ? '99+' : String(unread) });
+        }
+      } else if (convTab === 'group' && quiet > 0) {
+        var quietLbl = quiet + (quiet === 1 ? ' new message' : ' new messages') + ', none mention you';
+        headBadge = el('span', { class: 'quiet-unread-dot', role: 'img', 'data-tip': quietLbl, 'aria-label': quietLbl });
+      }
       var toggle = el('button', {
         type: 'button',
         class: 'ext-org-group-toggle',
         'aria-expanded': String(!org.collapsed),
+        'aria-controls': bodyId,
         onclick: function () { toggleOrgSidebarCollapsed(s); },
       },
+        el('span', { class: 'conv-group-chev', 'aria-hidden': 'true' }, chev),
         el('span', { class: 'fed-monogram is-sm', bgColor: orgColor(org.server_url), text: orgMonogram(org.memo_name, org.server_url), 'aria-hidden': 'true' }),
         el('span', { class: 'ext-org-group-name', text: org.memo_name }),
-        s.status !== 'signed_in' ? el('span', { class: 'fed-status-chip ' + chip.cls, text: chip.text }) : null,
-        unread > 0 ? el('span', { class: 'count-badge', text: String(unread) }) : null
+        s.status !== 'signed_in' ? el('span', { class: 'pill ' + chipCls, text: chip.text }) : null,
+        headBadge
       );
       group.append(el('div', { class: 'ext-org-group-head' }, toggle));
 
@@ -1647,457 +2527,651 @@
           );
           group.append(row);
         } else {
-          var list = el('div', { class: 'ext-org-chats' });
-          if (!s.convs.length) {
-            list.append(el('p', { class: 'muted fed-hint', text: 'No shared chats yet.' }));
-          } else {
-            s.convs.forEach(function (conv) {
-              var isAct = !!(activeThread && activeThread.orgId === org.id && activeThread.convId === conv.id);
-              var cUnread = Number(conv.unread_count) || 0;
-              var sub = conv.kind === 'agent_guest'
-                ? 'DM · read only'
-                : (conv.last && conv.last.excerpt ? conv.last.excerpt : hostDisplay(org.server_url));
-              var rowBtn = el('button', {
-                type: 'button',
-                class: 'ext-conv-row' + (isAct ? ' active' : ''),
-                'data-ext-org': String(org.id),
-                'data-ext-conv': String(conv.id),
-                onclick: function () { openRemoteConv(org.id, conv.id); },
-              },
-                el('span', { class: 'ext-conv-row-main' },
-                  el('span', { class: 'ext-conv-title', text: convTitleForSession(conv) }),
-                  el('span', { class: 'ext-conv-sub', text: sub })
-                ),
-                cUnread > 0 ? el('span', { class: 'count-badge', text: String(cUnread) }) : null
-              );
-              list.append(rowBtn);
+          var body = el('div', { class: 'conv-group-body', id: bodyId, role: 'group', 'aria-label': org.memo_name });
+          if (host && host.convRow && host.projectBranch && B) {
+            var orgTaskPages = {};
+            var prefix = String(org.id) + ':';
+            extTaskPages.forEach(function (pg, k) {
+              if (k.indexOf(prefix) === 0) orgTaskPages[Number(k.slice(prefix.length))] = pg;
             });
+            var activeCid = (activeThread && activeThread.orgId === org.id) ? activeThread.convId : null;
+            var parts = partitionOrgConvs(s, activeCid, orgTaskPages);
+            var ctx = {
+              orgId: org.id,
+              viewerId: s.me && (s.me.principal_id != null ? s.me.principal_id : s.me.id),
+              projects: s.projects || [],
+              activeConvId: activeCid,
+              isGuestMode: true,
+              groupMentionsOnly: true,
+              canPin: false,
+              canContextMenu: false,
+              canNewTab: false,
+              isExpanded: function (projectId) { return isExtProjectExpanded(org.id, projectId); },
+              onToggleProject: function (projectId, wantOpen) { setExtProjectExpanded(org.id, projectId, wantOpen, true); },
+              onTaskPage: function (projectId, page, dir) {
+                extTaskPages.set(String(org.id) + ':' + String(projectId), page);
+                renderChatsSidebar();
+                var kids = box.querySelector('[data-org-id="' + org.id + '"][data-task-project="' + projectId + '"]');
+                var preferred = kids && kids.querySelectorAll('.pager-btn')[dir];
+                var target = (preferred && !preferred.disabled) ? preferred : (kids && (kids.querySelector('.pager-btn:enabled') || kids.querySelector('.conv-main')));
+                if (target) target.focus({ preventScroll: true });
+              },
+              onOpenConv: function (convId) { openRemoteConv(org.id, convId); },
+              onOpenProject: function (project) { openJoinedProject(org.id, project && project.id, true); },
+              resolveAvatar: function (person, size, opts) { return remoteAvatarEl(s, person, size, opts); },
+              resolveProjectAvatar: function (proj, size, opts) { return remoteProjectAvatarEl(s, proj, size, opts); },
+              resolveImage: makeAvatarResolver(s),
+              unreadFor: extConvUnread,
+              scopeRoot: function () { return root.document.querySelector('#ext-orgs-sidebar .ext-org-group[data-org-id="' + org.id + '"]'); },
+            };
+            var isGrpTab = convTab === 'group';
+            var modeCfg = isGrpTab ? {
+              items: parts.groupNodes, pageMap: extGroupPages, pageSize: B.GROUP_PAGE_SIZE || 10,
+              emptyText: 'No project chats', pagerLabel: org.memo_name + ' project chat pages',
+              appendItem: function (node) { host.projectBranch(node, ctx).forEach(function (n) { body.append(n); }); },
+            } : {
+              items: parts.dmItems, pageMap: extDmPages, pageSize: B.DM_PAGE_SIZE || 10,
+              emptyText: 'No direct chats', pagerLabel: org.memo_name + ' direct chat pages',
+              appendItem: function (c) { body.append(host.convRow(c, { ctx: ctx })); },
+            };
+            var paged = B.paginate(modeCfg.items, modeCfg.pageMap.get(org.id) || 1, modeCfg.pageSize);
+            modeCfg.pageMap.set(org.id, paged.page);
+            if (!modeCfg.items.length) {
+              body.append(el('p', { class: 'conv-empty', text: modeCfg.emptyText }));
+            } else {
+              paged.items.forEach(modeCfg.appendItem);
+              if (paged.pages > 1 && B.buildListPager) {
+                body.append(el('div', { class: 'ext-org-pager', 'data-ext-pager-org': String(org.id) },
+                  B.buildListPager(root.document, {
+                    page: paged.page,
+                    pages: paged.pages,
+                    total: modeCfg.items.length,
+                    pageSize: modeCfg.pageSize,
+                    label: modeCfg.pagerLabel,
+                    icon: host.icon,
+                    compact: true,
+                    onPage: function (pg) {
+                      modeCfg.pageMap.set(org.id, pg);
+                      renderChatsSidebar();
+                    },
+                  })
+                ));
+              }
+            }
           }
-          group.append(list);
+          group.append(body);
         }
       }
-      frag.append(group);
+      return group;
+    }
+
+    var onlineOrgs = [];
+    var connectingOrgs = [];
+    var offlineOrgs = [];
+    savedOrgsOrder.forEach(function (id) {
+      var s = sessions.get(id);
+      if (!s) return;
+      if (s.status === 'signed_in') onlineOrgs.push(s);
+      else if (s.status === 'connecting') connectingOrgs.push(s);
+      else offlineOrgs.push(s);
     });
+    var frag = root.document.createDocumentFragment();
+    onlineOrgs.forEach(function (s) { frag.append(buildSidebarOrgGroup(s)); });
+    connectingOrgs.forEach(function (s) { frag.append(buildSidebarOrgGroup(s)); });
+    if (offlineOrgs.length) {
+      var offlineList = el('div', {
+        class: 'ext-offline-list',
+        id: 'ext-offline-orgs',
+        role: 'group',
+        'aria-label': 'Offline orgs',
+        hidden: hideOfflineOrgs,
+      });
+      offlineOrgs.forEach(function (s) { offlineList.append(buildSidebarOrgGroup(s)); });
+      var offChev = host && typeof host.icon === 'function' ? host.icon('chevron', 12) : null;
+      frag.append(el('div', { class: 'ext-offline-wrap' },
+        el('button', {
+          type: 'button',
+          class: 'ext-offline-toggle',
+          'aria-expanded': String(!hideOfflineOrgs),
+          'aria-controls': 'ext-offline-orgs',
+          onclick: toggleHideOfflineOrgs,
+        },
+          el('span', { class: 'conv-group-chev', 'aria-hidden': 'true' }, offChev),
+          el('span', { class: 'ext-offline-label', text: 'Offline orgs (' + offlineOrgs.length + ')' }),
+          el('span', { class: 'ext-offline-action', text: hideOfflineOrgs ? 'Show' : 'Hide' })
+        ),
+        offlineList
+      ));
+    }
     clearNode(box);
     box.append(frag);
+    if (fMark && (!root.document.activeElement || root.document.activeElement === root.document.body)) {
+      var esc = root.CSS && typeof root.CSS.escape === 'function' ? root.CSS.escape : String;
+      var target = null;
+      if (fMark.kind === 'offlineToggle') {
+        target = box.querySelector('.ext-offline-toggle');
+      } else if (fMark.kind === 'toggle' && fMark.ctrl) {
+        target = box.querySelector('.ext-org-group-toggle[aria-controls="' + esc(fMark.ctrl) + '"]');
+      } else if (fMark.kind === 'row') {
+        var rowHit = box.querySelector('.conv-row[data-ext-org="' + esc(fMark.org) + '"][data-ext-conv="' + esc(fMark.conv) + '"]');
+        if (rowHit) target = rowHit.querySelector(fMark.expand ? '.conv-expand' : '.conv-main') || rowHit.querySelector('.conv-main');
+        else target = box.querySelector('.ext-org-group[data-org-id="' + esc(fMark.org) + '"] .ext-org-group-toggle');
+      } else if (fMark.kind === 'taskPager' && B && B.restoreListPagerFocus) {
+        var kidsHost = box.querySelector('.conv-kids[data-org-id="' + esc(fMark.org) + '"][data-task-project="' + esc(fMark.proj) + '"]');
+        if (kidsHost) B.restoreListPagerFocus(kidsHost, fMark.dir, kidsHost.querySelector('.conv-main'));
+      } else if (fMark.kind === 'orgPager' && B && B.restoreListPagerFocus) {
+        var pgHost = box.querySelector('.ext-org-pager[data-ext-pager-org="' + esc(fMark.org) + '"]');
+        var pgFallback = box.querySelector('.ext-org-group[data-org-id="' + esc(fMark.org) + '"] .conv-main, .ext-org-group[data-org-id="' + esc(fMark.org) + '"] .ext-org-group-toggle');
+        if (pgHost) B.restoreListPagerFocus(pgHost, fMark.dir, pgFallback);
+      } else if (fMark.kind === 'signin') {
+        target = box.querySelector('.ext-org-group[data-org-id="' + esc(fMark.org) + '"] .ext-org-signed-out button');
+      }
+      if (target) target.focus({ preventScroll: true });
+    }
+    var tabStats = getConvTabUnread();
+    var segSig = savedOrgsOrder.length + ':' + tabStats.dm + ':' + tabStats.group + ':' + tabStats.groupQuiet;
+    if (segSig !== lastSyncedConvSegSig) {
+      lastSyncedConvSegSig = segSig;
+      if (host && host.renderConvList) host.renderConvList();
+    }
   }
 
-  // --- Render: Projects Scope Switcher (#projects-scope-bar & #ext-projects) ---
-  function syncProjectsScope() {
-    var bar = root.document.getElementById('projects-scope-bar');
-    var localEl = root.document.getElementById('projects');
-    var extEl = root.document.getElementById('ext-projects');
-    if (!bar || !localEl || !extEl) return;
+  // --- Unified Projects Panel State Provider (consumed by app.js renderProjects) ---
+  function unreadForOrgConv(session, convId) {
+    if (!session || convId == null) return 0;
+    var c = findOrgConv(session, convId);
+    return extConvUnread(c);
+  }
 
+  function findJoinedSelection(orgsWithProjects) {
+    if (activeJoinedProject) {
+      for (var i = 0; i < orgsWithProjects.length; i += 1) {
+        var s = orgsWithProjects[i];
+        if (s.org.id !== activeJoinedProject.orgId) continue;
+        var hit = (s.projects || []).find(function (p) { return p.id === activeJoinedProject.projectId; });
+        if (hit) return { session: s, project: hit };
+      }
+    }
+    var firstS = orgsWithProjects[0];
+    var firstP = firstS && Array.isArray(firstS.projects) ? firstS.projects[0] : null;
+    if (firstS && firstP) {
+      activeJoinedProject = { orgId: firstS.org.id, projectId: firstP.id };
+      return { session: firstS, project: firstP };
+    }
+    activeJoinedProject = null;
+    return null;
+  }
+
+  function makeJoinedCtx(s, sel) {
+    var org = s.org;
+    return {
+      mode: 'joined',
+      orgId: org.id,
+      orgName: org.memo_name,
+      orgBadge: function () {
+        return el('span', { class: 'pill fed-proj-org-pill' },
+          el('span', { class: 'fed-monogram is-xs', bgColor: orgColor(org.server_url), text: orgMonogram(org.memo_name, org.server_url), 'aria-hidden': 'true' }),
+          el('span', { text: org.memo_name })
+        );
+      },
+      convs: s.convs || [],
+      isActive: function (p) { return !!(sel && sel.session.org.id === org.id && sel.project.id === p.id); },
+      onSelectProject: function (p) {
+        activeJoinedProject = { orgId: org.id, projectId: p.id };
+        joinedProjectView = 'detail';
+        if (host && host.renderProjects) host.renderProjects();
+        if (host && host.renderTabs) host.renderTabs();
+      },
+      onBackToList: function () {
+        joinedProjectView = 'list';
+        if (host && host.renderTabs) host.renderTabs();
+        if (host && host.renderProjects) host.renderProjects();
+      },
+      onOpenConv: function (convId) {
+        openRemoteConv(org.id, convId, { activateChats: true });
+      },
+      onOpenHistory: function (_p, t) {
+        if (!t || t.conversation_id == null) return;
+        openRemoteConv(org.id, t.conversation_id, { openTimelineTaskId: t.id, activateChats: true });
+      },
+      renderDescription: function (text) {
+        if (host && typeof host.renderMarkdown === 'function') {
+          return host.renderMarkdown(text || '', { onJumpMessage: function (id) { jumpRemoteMessage(s, id); } });
+        }
+        return el('p', { class: 'md-p', text: String(text || '') });
+      },
+      resolveAvatar: function (person, size, opts) { return remoteAvatarEl(s, person, size, opts); },
+      resolveProjectAvatar: function (proj, size, opts) { return remoteProjectAvatarEl(s, proj, size, opts); },
+      unreadForConv: function (convId) { return unreadForOrgConv(s, convId); },
+      taskStatusFilter: joinedTaskStatusFilter,
+      onTaskStatusFilter: function (next) {
+        joinedTaskStatusFilter = next || 'all';
+        if (host && host.renderProjects) host.renderProjects();
+      },
+      taskPage: joinedTaskPage,
+      onTaskPage: function (proj, filter, page) {
+        joinedTaskPage = { orgId: org.id, projectId: proj.id, filter: filter, page: page };
+        if (host && host.renderProjects) host.renderProjects();
+      },
+    };
+  }
+
+  function getProjectsState() {
     var orgsWithProjects = [];
-    var joinedHasUnread = false;
+    var hasUnread = false;
     savedOrgsOrder.forEach(function (id) {
       var s = sessions.get(id);
       if (s && s.status === 'signed_in' && Array.isArray(s.projects) && s.projects.length > 0) {
         orgsWithProjects.push(s);
-        if (s.convs.some(function (c) { return (Number(c.unread_count) || 0) > 0; })) {
-          joinedHasUnread = true;
+        if (s.convs.some(function (c) { return isGroupConv(c) && extConvUnread(c) > 0; })) {
+          hasUnread = true;
         }
       }
     });
-
     if (!orgsWithProjects.length) {
       projectScope = 'mine';
-      bar.hidden = true;
-      extEl.hidden = true;
-      localEl.hidden = false;
-      clearNode(bar);
-      clearNode(extEl);
-      return;
+      activeJoinedProject = null;
+      joinedProjectView = 'list';
+      return {
+        hasJoinedProjects: false,
+        scope: 'mine',
+        hasUnread: false,
+        orgs: [],
+        active: null,
+        signature: 'none',
+      };
     }
-
-    bar.hidden = false;
-    var seg = el('div', { class: 'seg projects-scope-seg', role: 'tablist', 'aria-label': 'Project source' },
-      el('button', {
-        type: 'button',
-        role: 'tab',
-        class: 'seg-btn',
-        'data-projects-scope': 'mine',
-        'aria-selected': String(projectScope === 'mine'),
-        onclick: function () { projectScope = 'mine'; syncProjectsScope(); },
-      }, el('span', { text: 'My org' })),
-      el('button', {
-        type: 'button',
-        role: 'tab',
-        class: 'seg-btn',
-        'data-projects-scope': 'joined',
-        'aria-selected': String(projectScope === 'joined'),
-        onclick: function () { projectScope = 'joined'; syncProjectsScope(); },
-      },
-        el('span', { text: 'Joined orgs' }),
-        joinedHasUnread ? el('span', { class: 'tab-ext-dot', 'aria-hidden': 'true' }) : null
-      )
-    );
-    clearNode(bar);
-    bar.append(seg);
-
-    if (projectScope !== 'joined') {
-      localEl.hidden = false;
-      extEl.hidden = true;
-      return;
-    }
-
-    localEl.hidden = true;
-    extEl.hidden = false;
-    var frag = root.document.createDocumentFragment();
-    orgsWithProjects.forEach(function (s) {
-      var collapsed = collapsedProjOrgs.has(s.org.id);
-      var sec = el('section', { class: 'ext-proj-org', 'data-ext-proj-org': String(s.org.id) });
-      var head = el('button', {
-        type: 'button',
-        class: 'ext-proj-org-head',
-        'aria-expanded': String(!collapsed),
-        onclick: function () {
-          if (collapsed) collapsedProjOrgs.delete(s.org.id);
-          else collapsedProjOrgs.add(s.org.id);
-          syncProjectsScope();
-        },
-      },
-        el('span', { class: 'fed-monogram is-sm', bgColor: orgColor(s.org.server_url), text: orgMonogram(s.org.memo_name, s.org.server_url), 'aria-hidden': 'true' }),
-        el('span', { text: s.org.memo_name }),
-        el('span', { class: 'muted', text: '· ' + hostDisplay(s.org.server_url) })
-      );
-      sec.append(head);
-      if (!collapsed) {
-        var body = el('div', { class: 'ext-proj-org-body' });
-        s.projects.forEach(function (proj) {
-          var counts = proj.task_counts || { total: (proj.tasks || []).length, done: 0 };
-          var projHead = el('div', { class: 'ext-proj-card-head' },
-            el('div', null,
-              el('strong', { text: proj.name || ('Project #' + proj.id) }),
-              proj.status ? el('span', { class: 'pill', text: ' ' + proj.status }) : null,
-              el('span', { class: 'muted', text: ' · ' + (counts.done || 0) + '/' + (counts.total || 0) + ' tasks' })
-            ),
-            proj.conversation_id != null
-              ? el('button', {
-                  type: 'button',
-                  class: 'primary',
-                  text: 'Open chat',
-                  onclick: function () {
-                    host.setTab('chats', true);
-                    openRemoteConv(s.org.id, proj.conversation_id);
-                  },
-                })
-              : null
-          );
-          var card = el('div', { class: 'ext-proj-card' }, projHead);
-          if (Array.isArray(proj.tasks) && proj.tasks.length) {
-            var taskList = el('div', { class: 'ext-proj-tasks' });
-            proj.tasks.forEach(function (t) {
-              taskList.append(el('div', { class: 'ext-proj-task-row' },
-                el('span', null,
-                  el('strong', { text: '#' + t.id + ' ' }),
-                  el('span', { text: t.title || ('Task #' + t.id) }),
-                  t.status ? el('span', { class: 'muted', text: ' (' + t.status + ')' }) : null
-                ),
-                t.conversation_id != null
-                  ? el('button', {
-                      type: 'button',
-                      class: 'quiet',
-                      text: 'Open task chat',
-                      onclick: function () {
-                        host.setTab('chats', true);
-                        openRemoteConv(s.org.id, t.conversation_id);
-                      },
-                    })
-                  : null
-              ));
-            });
-            card.append(taskList);
-          }
-          body.append(card);
-        });
-        sec.append(body);
-      }
-      frag.append(sec);
+    var sel = findJoinedSelection(orgsWithProjects);
+    var orgItems = orgsWithProjects.map(function (s) {
+      var org = s.org;
+      return {
+        orgId: org.id,
+        name: org.memo_name,
+        color: orgColor(org.server_url),
+        monogram: orgMonogram(org.memo_name, org.server_url),
+        collapsed: collapsedProjOrgs.has(org.id),
+        projects: s.projects || [],
+        ctx: makeJoinedCtx(s, sel),
+      };
     });
-    clearNode(extEl);
-    extEl.append(frag);
-  }
-
-  function makeJumpRemoteHandler(session, targetId) {
-    return function () { jumpRemoteMessage(session, targetId); };
-  }
-
-  // --- Restricted DOM-Only Markdown Renderer for Remote Messages ---
-  function appendInlineRestricted(parent, text, session) {
-    var src = String(text || '');
-    var i = 0;
-    while (i < src.length) {
-      if (src[i] === '`') {
-        var endTick = src.indexOf('`', i + 1);
-        if (endTick > i + 1) {
-          parent.append(el('code', { class: 'md-code', text: src.slice(i + 1, endTick) }));
-          i = endTick + 1;
-          continue;
-        }
+    var activeItem = null;
+    if (sel) {
+      var matchedOrg = orgItems.find(function (o) { return o.orgId === sel.session.org.id; });
+      if (matchedOrg) {
+        activeItem = { orgId: matchedOrg.orgId, project: sel.project, ctx: matchedOrg.ctx };
       }
-      if (src.slice(i, i + 2) === '**') {
-        var endBold = src.indexOf('**', i + 2);
-        if (endBold > i + 2) {
-          parent.append(el('strong', { text: src.slice(i + 2, endBold) }));
-          i = endBold + 2;
-          continue;
-        }
+    }
+    var sig = JSON.stringify([
+      projectScope, hasUnread, joinedProjectStatusFilter, joinedTaskStatusFilter,
+      joinedProjectView, activeJoinedProject, joinedTaskPage,
+      Array.from(collapsedProjOrgs),
+      orgsWithProjects.map(function (s) {
+        return [
+          s.org.id, s.org.memo_name,
+          s.projects || [],
+          (s.convs || []).map(function (c) { return [c.id, extConvUnread(c), Number(c.unread_count) || 0, c.last && c.last.created_at]; }),
+        ];
+      }),
+    ]);
+    function setScope(scope, opts) {
+      projectScope = scope === 'joined' ? 'joined' : 'mine';
+      if (host && host.renderProjects) host.renderProjects();
+      if (host && host.renderTabs) host.renderTabs();
+      if (opts && opts.focus) {
+        var btn = root.document.querySelector('#projects .proj-seg [data-projects-scope="' + projectScope + '"]');
+        if (btn) btn.focus();
       }
-      var rest = src.slice(i);
-      // Do not turn external markdown links or file:// links into clickable anchors.
-      var mdLinkM = rest.match(/^\[([^\]\r\n]{1,120})\]\(([^)\r\n]+)\)/);
-      if (mdLinkM) {
-        parent.append(el('span', { class: 'muted', text: mdLinkM[1] + ' (link omitted)' }));
-        i += mdLinkM[0].length;
-        continue;
-      }
-      // Strip raw file:// URIs or other URLs to plain text
-      var bareUrlM = rest.match(/^(?:file|https?):\/\/[^\s<>()]+/i);
-      if (bareUrlM) {
-        parent.append(el('span', { class: 'muted', text: '[link removed]' }));
-        i += bareUrlM[0].length;
-        continue;
-      }
-      // #123 message reference (avoid Task/Project/Conv #N)
-      if (rest[0] === '#' && (i === 0 || !/[A-Za-z0-9_&#/]/.test(src[i - 1]))) {
-        var refM = rest.match(/^#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/);
-        if (refM) {
-          var prevWord = src.slice(Math.max(0, i - 16), i).toLowerCase();
-          if (!/(?:task|tasks|project|projects|conv|conversation|chat)s?\s+$/.test(prevWord)) {
-            var targetId = Number(refM[1]);
-            parent.append(el('button', {
+    }
+    return {
+      hasJoinedProjects: true,
+      scope: projectScope,
+      hasUnread: hasUnread,
+      projectScope: projectScope,
+      projectView: joinedProjectView,
+      viewMode: joinedProjectView === 'detail' && activeItem ? 'detail' : 'list',
+      projectStatusFilter: joinedProjectStatusFilter,
+      orgs: orgItems,
+      active: activeItem,
+      signature: sig,
+      focusMark: function (ae) {
+        if (!ae) return null;
+        var orgToggle = ae.closest('.fed-proj-org-toggle');
+        if (orgToggle) return { orgToggle: orgToggle.dataset.fedOrgToggle || '' };
+        var scopeBtn = ae.closest('.proj-seg');
+        return scopeBtn ? { scope: ae.dataset.projectsScope || '' } : null;
+      },
+      restoreFocus: function (rootEl, fmark) {
+        if (!rootEl || !fmark) return;
+        var sel = fmark.scope ? '.proj-seg [data-projects-scope="' + root.CSS.escape(fmark.scope) + '"]'
+          : fmark.orgToggle ? '.fed-proj-org-toggle[data-fed-org-toggle="' + root.CSS.escape(fmark.orgToggle) + '"]' : null;
+        var target = sel ? rootEl.querySelector(sel) : null;
+        if (target) target.focus({ preventScroll: true });
+      },
+      setScope: setScope,
+      setProjectStatusFilter: function (f) {
+        joinedProjectStatusFilter = f || 'all';
+        if (host && host.renderProjects) host.renderProjects();
+      },
+      toggleOrgCollapsed: function (orgId) {
+        if (collapsedProjOrgs.has(orgId)) collapsedProjOrgs.delete(orgId);
+        else collapsedProjOrgs.add(orgId);
+        if (host && host.renderProjects) host.renderProjects();
+      },
+      buildScopeSeg: function () {
+        var seg = el('div', { class: 'seg proj-seg', role: 'radiogroup', 'aria-label': 'Project source' },
+          [['mine', 'My org'], ['joined', 'Joined orgs']].map(function (pair) {
+            var id = pair[0];
+            var on = id === projectScope;
+            return el('button', {
               type: 'button',
-              class: 'md-msg-ref',
-              text: '#' + targetId,
-              onclick: makeJumpRemoteHandler(session, targetId),
-            }));
-            i += refM[0].length;
-            continue;
-          }
-        }
-      }
-      var nextSpecial = src.slice(i + 1).search(/[`*#\[]|(?:file|https?):\/\//i);
-      var chunkEnd = nextSpecial < 0 ? src.length : i + 1 + nextSpecial;
-      parent.append(root.document.createTextNode(src.slice(i, chunkEnd)));
-      i = chunkEnd;
-    }
-  }
-
-  function renderReadOnlyQuestionCard(rawJson) {
-    var parsed = null;
-    var parsedTitle = '';
-    try {
-      parsed = JSON.parse(rawJson);
-      if (parsed && !Array.isArray(parsed) && parsed.title) parsedTitle = String(parsed.title);
-    } catch (_e) {
-      parsed = null;
-    }
-    var box = el('div', { class: 'ext-qcard' }, el('strong', { text: 'Question card (read-only)' + (parsedTitle ? ': ' + parsedTitle : '') }));
-    if (!parsed) {
-      box.append(el('span', { class: 'muted', text: 'Unable to parse question card.' }));
-      return box;
-    }
-    var qs = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.questions) ? parsed.questions : []);
-    qs.slice(0, 12).forEach(function (q, idx) {
-      var item = el('div', { class: 'ext-qcard-item' });
-      var qLabel = (q && (q.label || q.prompt || q.question || q.text)) || '';
-      item.append(el('span', { text: String(idx + 1) + '. ' + String(qLabel) }));
-      if (q && Array.isArray(q.options) && q.options.length) {
-        item.append(el('span', { class: 'muted', text: 'Options: ' + q.options.map(function (o) { return typeof o === 'string' ? o : (o && o.label) || ''; }).filter(Boolean).join(' · ') }));
-      }
-      box.append(item);
-    });
-    return box;
-  }
-
-  function renderRestrictedMarkdown(bodyText, session) {
-    var frag = root.document.createDocumentFragment();
-    var lines = String(bodyText || '').replace(/\r\n?/g, '\n').split('\n');
-    var i = 0;
-    while (i < lines.length) {
-      var line = lines[i];
-      if (!line.trim()) { i += 1; continue; }
-      var fenceM = line.match(/^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)/);
-      if (fenceM) {
-        var mark = fenceM[1][0];
-        var len = fenceM[1].length;
-        var lang = (fenceM[2] || '').toLowerCase();
-        var codeLines = [];
-        i += 1;
-        while (i < lines.length) {
-          if (new RegExp('^ {0,3}' + mark + '{' + len + ',}\\s*$').test(lines[i])) { i += 1; break; }
-          codeLines.push(lines[i]);
-          i += 1;
-        }
-        var codeStr = codeLines.join('\n');
-        if (lang === 'lyra-questions') {
-          frag.append(renderReadOnlyQuestionCard(codeStr));
-        } else {
-          frag.append(el('div', { class: 'md-code-wrap' },
-            lang ? el('div', { class: 'md-code-head' }, el('span', { class: 'md-code-lang', text: lang })) : null,
-            el('pre', { class: 'md-pre' }, el('code', { text: codeStr }))
+              role: 'radio',
+              class: 'seg-btn',
+              'data-projects-scope': id,
+              'aria-checked': String(on),
+              tabindex: on ? '0' : '-1',
+              onclick: function () { setScope(id); },
+            },
+              el('span', { class: 'seg-label', text: pair[1] }),
+              id === 'joined' && hasUnread ? el('span', { class: 'tab-ext-dot', 'aria-hidden': 'true' }) : null
+            );
+          })
+        );
+        seg.addEventListener('keydown', function (ev) {
+          if ((ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          setScope(projectScope === 'mine' ? 'joined' : 'mine', { focus: true });
+        });
+        return seg;
+      },
+      buildJoinedList: function (projectStates) {
+        var frag = root.document.createDocumentFragment();
+        var activeFilter = joinedProjectStatusFilter || 'all';
+        var states = [['all', 'All']].concat(projectStates || []);
+        frag.append(el('div', { class: 'filters', role: 'group', 'aria-label': 'Filter projects by status' },
+          states.map(function (pair) {
+            return el('button', {
+              type: 'button',
+              class: 'filter',
+              'aria-pressed': String(activeFilter === pair[0]),
+              text: pair[1],
+              onclick: function () {
+                joinedProjectStatusFilter = pair[0] || 'all';
+                if (host && host.renderProjects) host.renderProjects();
+              },
+            });
+          })
+        ));
+        var shownCount = 0;
+        orgItems.forEach(function (org) {
+          var matching = org.projects.filter(function (proj) {
+            return activeFilter === 'all' || (proj.status || 'active') === activeFilter;
+          });
+          if (!matching.length) return;
+          shownCount += matching.length;
+          var bodyId = 'fed-proj-org-' + String(org.orgId);
+          var chev = host && typeof host.icon === 'function' ? host.icon('chevron', 12) : null;
+          frag.append(el('section', { class: 'fed-proj-org', 'data-fed-proj-org': String(org.orgId) },
+            el('button', {
+              type: 'button',
+              class: 'conv-group-toggle fed-proj-org-toggle',
+              'data-fed-org-toggle': String(org.orgId),
+              'aria-expanded': String(!org.collapsed),
+              'aria-controls': bodyId,
+              onclick: function () {
+                if (collapsedProjOrgs.has(org.orgId)) collapsedProjOrgs.delete(org.orgId);
+                else collapsedProjOrgs.add(org.orgId);
+                if (host && host.renderProjects) host.renderProjects();
+              },
+            },
+              el('span', { class: 'conv-group-chev', 'aria-hidden': 'true' }, chev),
+              el('span', { class: 'fed-monogram is-sm', bgColor: org.color, text: org.monogram, 'aria-hidden': 'true' }),
+              el('span', { class: 'conv-group-title', text: org.name }),
+              el('span', { class: 'conv-group-count tnum', text: String(matching.length) })
+            ),
+            el('div', { class: 'fed-proj-org-body', id: bodyId, hidden: org.collapsed },
+              matching.map(function (proj) {
+                return host && host.renderProjectCard ? host.renderProjectCard(proj, org.ctx) : null;
+              })
+            )
           ));
+        });
+        if (!shownCount) {
+          frag.append(el('p', { class: 'list-empty', text: 'No projects with this status.' }));
         }
-        continue;
-      }
-      var hM = line.match(/^ {0,3}(#{1,4})\s+(.*)$/);
-      if (hM) {
-        var lvl = hM[1].length;
-        var hEl = el('h' + String(Math.min(6, lvl + 2)), { class: 'md-h md-h' + lvl });
-        appendInlineRestricted(hEl, hM[2], session);
-        frag.append(hEl);
-        i += 1;
-        continue;
-      }
-      if (/^ {0,3}>\s?/.test(line)) {
-        var bq = el('blockquote', { class: 'md-quote' });
-        var first = true;
-        while (i < lines.length && /^ {0,3}>\s?/.test(lines[i])) {
-          if (!first) bq.append(el('br'));
-          appendInlineRestricted(bq, lines[i].replace(/^ {0,3}>\s?/, ''), session);
-          first = false;
-          i += 1;
-        }
-        frag.append(bq);
-        continue;
-      }
-      if (/^\s*[-*+]\s+/.test(line)) {
-        var ul = el('ul', { class: 'md-list' });
-        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-          var li = el('li');
-          appendInlineRestricted(li, lines[i].replace(/^\s*[-*+]\s+/, ''), session);
-          ul.append(li);
-          i += 1;
-        }
-        frag.append(ul);
-        continue;
-      }
-      var p = el('p', { class: 'md-p' });
-      var firstP = true;
-      while (i < lines.length && lines[i].trim() && !/^ {0,3}(`{3,}|~{3,}|#{1,4}\s|>\s?)|^\s*[-*+]\s+/.test(lines[i])) {
-        if (!firstP) p.append(el('br'));
-        appendInlineRestricted(p, lines[i], session);
-        firstP = false;
-        i += 1;
-      }
-      frag.append(p);
-    }
-    return frag;
+        return frag;
+      },
+    };
   }
 
-  // --- Remote Thread Operations ---
+  function syncProjectsScope() {
+    if (host && host.renderProjects) host.renderProjects(true);
+    if (host && host.renderTabs) host.renderTabs();
+  }
+
+  // --- Remote Thread Operations & Local Message Renderer Adapter ---
+  function canDownloadRemoteFile(f) {
+    if (!f || f.available === false) return false;
+    var mime = String(f.mime_type || '').toLowerCase();
+    if (mime === 'text/plain' || mime === 'text/x-patch') return true;
+    if (mime === 'application/x-git-bundle') return false;
+    var name = String(f.filename || '').toLowerCase();
+    return name.endsWith('.txt') || name.endsWith('.patch');
+  }
+
+  function sha256Hex(buf) {
+    if (!root.crypto || !root.crypto.subtle || typeof root.crypto.subtle.digest !== 'function') {
+      return Promise.reject(new Error('WebCrypto SHA-256 unavailable'));
+    }
+    return root.crypto.subtle.digest('SHA-256', buf).then(function (digest) {
+      var bytes = new Uint8Array(digest);
+      var hex = '';
+      for (var i = 0; i < bytes.length; i += 1) {
+        hex += (bytes[i] < 16 ? '0' : '') + bytes[i].toString(16);
+      }
+      return hex;
+    });
+  }
+
+  function downloadRemoteFile(session, f) {
+    if (!session || session.status !== 'signed_in' || signedOut || !f || f.id == null) return;
+    if (!canDownloadRemoteFile(f)) return;
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
+    workerCall(session, {
+      type: 'request',
+      method: 'GET',
+      path: '/api/v1/attachments/' + Number(f.id),
+      rawDownload: true,
+      maxBytes: 2 * 1024 * 1024,
+    }).then(function (res) {
+      if (!isSessionCurrent(session, myAuthGen, gen)) return;
+      if (!res || !res.ok || !(res.buffer instanceof ArrayBuffer)) {
+        if (host && host.toast) host.toast('Could not download file.', 'bad');
+        return;
+      }
+      var expected = f.sha256 != null ? String(f.sha256).trim().toLowerCase() : '';
+      if (expected && !/^[0-9a-f]{64}$/.test(expected)) {
+        if (host && host.toast) host.toast('Could not verify file integrity.', 'bad');
+        return;
+      }
+      return sha256Hex(res.buffer).then(function (actualHex) {
+        if (!isSessionCurrent(session, myAuthGen, gen)) return;
+        if (expected && actualHex !== expected) {
+          if (host && host.toast) host.toast('Could not verify file integrity.', 'bad');
+          return;
+        }
+        var mime = res.mime || String(f.mime_type || 'text/plain').toLowerCase();
+        var safeName = String(f.filename || ('file-' + f.id)).replace(/[\x00-\x1f/\\]/g, '_').slice(0, 120) || 'download';
+        var blobUrl = root.URL.createObjectURL(new root.Blob([res.buffer], { type: mime }));
+        var a = el('a', { href: blobUrl, download: safeName, hidden: true });
+        root.document.body.append(a);
+        a.click();
+        a.remove();
+        root.setTimeout(function () {
+          try { root.URL.revokeObjectURL(blobUrl); } catch (_e) {}
+        }, 1000);
+      }, function () {
+        if (isSessionCurrent(session, myAuthGen, gen) && host && host.toast) {
+          host.toast('Could not verify file integrity.', 'bad');
+        }
+      });
+    }).catch(function () {
+      if (isSessionCurrent(session, myAuthGen, gen) && host && host.toast) {
+        host.toast('Could not download file.', 'bad');
+      }
+    });
+  }
+
+  function renderRemoteImage(session, att, convId) {
+    if (!att || !att.mime_type || !ALLOWED_RASTER_MIMES.has(String(att.mime_type).toLowerCase())) return null;
+    var openView = function () {
+      var myAuthGen = authGen;
+      var gen = session.workerGen;
+      var originOrgId = session.org.id;
+      var originConvId = convId;
+      var originMountGen = threadMountGen;
+      var myReq = ++lightboxReqSeq;
+      fetchWorkerMediaUrl(session, '/api/v1/attachments/' + Number(att.id) + '?view=1', 10 * 1024 * 1024).then(function (fullUrl) {
+        if (!isSessionCurrent(session, myAuthGen, gen)) return;
+        if (myReq !== lightboxReqSeq || originMountGen !== threadMountGen) return;
+        if (!activeThread || activeThread.orgId !== originOrgId || activeThread.convId !== originConvId || !img.isConnected) return;
+        if (fullUrl) openLightbox(att.filename || 'Image', fullUrl, originOrgId);
+        else if (host && host.toast) host.toast('Could not load image.', 'bad');
+      });
+    };
+    var img = el('img', {
+      alt: att.filename || 'Image',
+      width: '120',
+      height: '72',
+      tabindex: '0',
+      role: 'button',
+      'data-tip': 'Click to zoom',
+      'data-ext-att-id': String(att.id),
+      onclick: function (ev) { ev.stopPropagation(); openView(); },
+      onkeydown: function (ev) {
+        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); ev.stopPropagation(); openView(); }
+      },
+    });
+    fetchWorkerMediaUrl(session, '/api/v1/attachments/' + Number(att.id) + '?thumb=1', 4 * 1024 * 1024).then(function (blobUrl) {
+      if (blobUrl && img.isConnected) img.src = blobUrl;
+    });
+    return img;
+  }
+
   function jumpRemoteMessage(session, mid) {
-    if (!session || session.status !== 'signed_in') return;
+    if (!session || session.status !== 'signed_in' || signedOut) return;
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
     workerCall(session, { type: 'request', method: 'GET', path: '/api/v1/messages/' + mid + '/location' }).then(function (res) {
+      if (!isSessionCurrent(session, myAuthGen, gen)) return;
       if (!res || !res.ok || !res.data || !res.data.conversation_id) {
         if (host && host.toast) host.toast('Message #' + mid + ' not accessible on ' + session.org.memo_name + '.');
         return;
       }
-      openRemoteConv(session.org.id, res.data.conversation_id, { jumpMid: mid });
+      openRemoteConv(session.org.id, res.data.conversation_id, { jumpMid: mid, activateChats: true });
+    }).catch(function () {
+      if (isSessionCurrent(session, myAuthGen, gen) && host && host.toast) {
+        host.toast('Message #' + mid + ' not accessible on ' + session.org.memo_name + '.');
+      }
     });
   }
 
-  function openLightbox(title, imgUrl) {
+  function closeLightbox(removeEl) {
+    lightboxReqSeq += 1;
+    lightboxOrgId = null;
+    if (!lightboxDlg) return;
+    if (lightboxDlg.open) {
+      try { lightboxDlg.close(); } catch (_e) {}
+    }
+    clearNode(lightboxDlg);
+    if (removeEl) {
+      lightboxDlg.remove();
+      lightboxDlg = null;
+    }
+  }
+
+  function openLightbox(title, imgUrl, orgId) {
     if (!lightboxDlg) {
       lightboxDlg = el('dialog', { class: 'ext-lightbox' });
+      lightboxDlg.addEventListener('close', function () {
+        lightboxOrgId = null;
+        clearNode(lightboxDlg);
+      });
       root.document.body.append(lightboxDlg);
     }
     clearNode(lightboxDlg);
+    lightboxOrgId = orgId != null ? orgId : null;
     lightboxDlg.append(
       el('div', { class: 'ext-lightbox-head' },
         el('strong', { text: title || 'Attachment' }),
-        el('button', { type: 'button', class: 'quiet', text: 'Close', onclick: function () { lightboxDlg.close(); } })
+        el('button', { type: 'button', class: 'quiet', text: 'Close', onclick: function () { closeLightbox(false); } })
       ),
       el('img', { class: 'ext-lightbox-img', src: imgUrl, alt: title || 'Attachment' })
     );
     if (!lightboxDlg.open) lightboxDlg.showModal();
   }
 
-  function buildMessageRow(session, conv, m) {
-    var sender = m.sender || {};
-    var isMine = !!(session.me && sender.id === session.me.id);
-    var node = el('article', {
-      class: 'ext-msg' + (isMine ? ' is-mine' : ''),
-      'data-ext-msg-id': String(m.id),
+  function extMessageAdapter(session, conv, st) {
+    var pins = Array.isArray(st.pins) ? st.pins : [];
+    var pinMap = new Map();
+    pins.forEach(function (pin) {
+      var mid = pin && ((pin.message && pin.message.id) != null ? pin.message.id : pin.message_id);
+      if (mid != null) pinMap.set(Number(mid), pin);
     });
-
-    var senderWrap = el('span', { class: 'ext-msg-sender' },
-      buildRemoteAvatar(session, sender, true),
-      el('span', { text: sender.display_name || sender.handle || 'User' })
-    );
-    var head = el('div', { class: 'ext-msg-head' },
-      senderWrap,
-      el('span', { class: 'muted', text: '#' + m.id + (m.created_at ? ' · ' + formatRelativeTime(m.created_at) : '') })
-    );
-    node.append(head);
-
-    if (m.reply_to && m.reply_to.id) {
-      node.append(el('div', { class: 'ext-reply-quote' },
-        el('strong', { text: m.reply_to.sender_name || ('#' + m.reply_to.id) }),
-        el('span', { text: m.reply_to.excerpt ? ': ' + m.reply_to.excerpt : '' })
-      ));
-    }
-
-    var bodyEl = el('div', { class: 'ext-msg-body' });
-    bodyEl.append(renderRestrictedMarkdown(m.body || '', session));
-    node.append(bodyEl);
-
-    if (Array.isArray(m.attachments) && m.attachments.length) {
-      var attWrap = el('div', { class: 'ext-msg-atts' });
-      m.attachments.forEach(function (att) {
-        if (att.mime_type && ALLOWED_RASTER_MIMES.has(String(att.mime_type).toLowerCase())) {
-          var thumbBtn = el('button', {
-            type: 'button',
-            class: 'ext-att-thumb',
-            'aria-label': 'View image ' + (att.filename || ('attachment ' + att.id)),
-            onclick: function () {
-              fetchWorkerMediaUrl(session, '/api/v1/attachments/' + att.id + '?view=1', 10 * 1024 * 1024).then(function (fullUrl) {
-                if (fullUrl) openLightbox(att.filename || 'Image', fullUrl);
-                else if (host && host.toast) host.toast('Could not load image.', 'bad');
-              });
-            },
-          });
-          var img = el('img', { alt: att.filename || 'Attachment' });
-          thumbBtn.append(img);
-          fetchWorkerMediaUrl(session, '/api/v1/attachments/' + att.id + '?thumb=1', 4 * 1024 * 1024).then(function (blobUrl) {
-            if (blobUrl && img.isConnected) img.src = blobUrl;
-          });
-          attWrap.append(thumbBtn);
-        } else {
-          attWrap.append(el('span', { class: 'ext-att-file', text: att.filename || ('File #' + att.id) }));
-        }
-      });
-      node.append(attWrap);
-    }
-
-    if (!conv.read_only) {
-      var foot = el('div', { class: 'ext-msg-foot' },
-        el('span'),
-        el('button', {
-          type: 'button',
-          class: 'quiet',
-          text: 'Reply',
-          onclick: function () {
-            var key = convKey(session.org.id, conv.id);
-            setConvReply(key, {
-              id: m.id,
-              senderName: sender.display_name || sender.handle || ('#' + m.id),
-              excerpt: String(m.body || '').slice(0, 80),
-            });
-            renderOpenThread();
-            var ta = root.document.querySelector('#ext-thread-view textarea');
-            if (ta) ta.focus();
-          },
-        })
-      );
-      node.append(foot);
-    }
-    return node;
+    var knownHandles = new Set(remoteHandlesForConv(conv, st.messages || []).map(function (p) {
+      return String(p.handle || '').toLowerCase();
+    }).filter(Boolean));
+    var viewerId = session.me && (session.me.principal_id != null ? session.me.principal_id : session.me.id);
+    return {
+      viewerId: viewerId,
+      group: isGroupConv(conv),
+      team: !!(root.LyraBoard && typeof root.LyraBoard.isTeam === 'function' && root.LyraBoard.isTeam(conv)),
+      isMine: function (m) {
+        return !!(m && m.sender && viewerId != null && Number(m.sender.id) === Number(viewerId));
+      },
+      resolveAvatar: function (person, size, opts) {
+        return remoteAvatarEl(session, person, size || 'sm', opts);
+      },
+      pinInfo: function (mid) {
+        return mid != null ? (pinMap.get(Number(mid)) || null) : null;
+      },
+      mentions: function (_m, handles) {
+        return (handles || []).filter(function (h) { return knownHandles.has(String(h).toLowerCase()); });
+      },
+      onJumpMessage: function (mid) {
+        jumpRemoteMessage(session, mid);
+      },
+      renderImage: function (att) {
+        return renderRemoteImage(session, att, conv.id);
+      },
+      canDownloadFile: canDownloadRemoteFile,
+      onDownloadFile: function (f) {
+        downloadRemoteFile(session, f);
+      },
+      canReply: function (m) {
+        return !!(m && m.id != null && !conv.read_only && m.sender && m.sender.kind !== 'system'
+          && !(viewerId != null && Number(m.sender.id) === Number(viewerId)));
+      },
+      onReply: function (m) {
+        var sender = m.sender || {};
+        var key = convKey(session.org.id, conv.id);
+        setConvReply(key, {
+          id: m.id,
+          senderName: sender.display_name || sender.handle || ('#' + m.id),
+          excerpt: String(m.body || '').slice(0, 80),
+        });
+        renderOpenThread();
+        var ta = root.document.querySelector('#ext-thread-view textarea');
+        if (ta) ta.focus();
+      },
+      jump: st.jump,
+    };
   }
 
-  function patchMessageListDom(listEl, session, conv, messages) {
+  function patchMessageListDom(listEl, session, conv, st) {
+    var messages = (st && st.messages) || [];
+    var ext = extMessageAdapter(session, conv, st || {});
     var existingById = new Map();
     Array.from(listEl.children).forEach(function (child) {
       var idAttr = child.getAttribute('data-ext-msg-id');
@@ -2108,9 +3182,16 @@
       var m = messages[i];
       var key = String(m.id);
       var node = existingById.get(key);
-      if (!node || node.dataset.msgSig !== JSON.stringify([m.body, m.reply_to && m.reply_to.id, (m.attachments || []).length])) {
-        node = buildMessageRow(session, conv, m);
-        node.dataset.msgSig = JSON.stringify([m.body, m.reply_to && m.reply_to.id, (m.attachments || []).length]);
+      var sig = JSON.stringify([
+        m.body, m.reply_to && m.reply_to.id, m.attachments || null, m.reactions || null,
+        m.sender && [m.sender.display_name, m.sender.avatar], !!conv.read_only,
+        ext.pinInfo(m.id) ? 1 : 0,
+      ]);
+      if (!node || node.dataset.msgSig !== sig) {
+        node = host && typeof host.renderMessage === 'function'
+          ? host.renderMessage(m, ext)
+          : el('div', { class: 'msg', 'data-ext-msg-id': key, text: String(m.body || '') });
+        node.dataset.msgSig = sig;
       }
       ordered.push(node);
     }
@@ -2162,15 +3243,18 @@
         && scroller.clientHeight > 0 && scroller.getClientRects().length) {
       scroller.scrollTop = scroller.scrollHeight;
     }
-    if (!isRemoteThreadVisiblyReadable(scroller)) return;
+    if (!isRemoteThreadVisiblyReadable(scroller) || st.hasNewer) return;
     st.atTail = true;
     var lastId = st.messages[st.messages.length - 1].id;
-    var needRead = (Number(conv.unread_count) || 0) > 0 || st.newCount > 0 || (st.lastMarkedReadId || 0) < lastId;
     if (st.newCount > 0) {
       st.newCount = 0;
       var pill = root.document.querySelector('#ext-thread-view .ext-new-pill');
       if (pill) pill.hidden = true;
     }
+    if ((st.readInFlightId || 0) >= lastId) return;
+    var serverCursor = Number(conv.last_read_message_id) || 0;
+    var needRead = (st.lastMarkedReadId || 0) < lastId
+      || (serverCursor < lastId && ((Number(conv.unread_count) || 0) > 0 || (Number(conv.unread_mention_count) || 0) > 0));
     if (needRead) {
       st.lastMarkedReadId = lastId;
       markRemoteConvRead(session, conv.id, lastId);
@@ -2178,16 +3262,20 @@
   }
 
   function loadOlderRemoteMessages(session, convId) {
+    if (signedOut || !session || sessions.get(session.org.id) !== session) return;
     var key = convKey(session.org.id, convId);
     var st = ensureConvState(key);
     if (!st || st.loading || !st.messages.length) return;
     st.loading = true;
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
     var firstId = st.messages[0].id;
     workerCall(session, {
       type: 'request',
       method: 'GET',
       path: '/api/v1/conversations/' + convId + '/messages?limit=50&before=' + firstId,
     }).then(function (res) {
+      if (!isSessionCurrent(session, myAuthGen, gen)) return;
       st.loading = false;
       if (!res || !res.ok || !res.data) return;
       var older = res.data.messages || [];
@@ -2207,57 +3295,163 @@
         }
       }
     }).catch(function () {
-      st.loading = false;
+      if (isSessionCurrent(session, myAuthGen, gen)) st.loading = false;
     });
   }
 
   function loadPinsDrawer(session, convId) {
+    if (signedOut || !session || sessions.get(session.org.id) !== session) return;
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
     var key = convKey(session.org.id, convId);
     var st = ensureConvState(key);
-    workerCall(session, { type: 'request', method: 'GET', path: '/api/v1/conversations/' + convId + '/pins' }).then(function (res) {
-      if (!res || !res.ok || !res.data) return;
-      st.pins = res.data.pins || [];
+    var reqSeq = (st.pinsReqSeq || 0) + 1;
+    st.pinsReqSeq = reqSeq;
+    var hadErr = !!st.pinsError;
+    st.pinsError = '';
+    if (hadErr && activeThread && activeThread.orgId === session.org.id && activeThread.convId === convId) {
+      renderOpenThread();
+    }
+    function setPinsError() {
+      if (!isSessionCurrent(session, myAuthGen, gen) || signedOut || st.pinsReqSeq !== reqSeq) return;
+      st.pinsError = 'Could not load pins.';
       if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === convId) {
         renderOpenThread();
       }
+    }
+    workerCall(session, { type: 'request', method: 'GET', path: '/api/v1/conversations/' + convId + '/pins' }).then(function (res) {
+      if (!isSessionCurrent(session, myAuthGen, gen) || signedOut || st.pinsReqSeq !== reqSeq) return;
+      if (!res || !res.ok || !res.data || !Array.isArray(res.data.pins)) {
+        setPinsError();
+        return;
+      }
+      st.pinsError = '';
+      st.pins = res.data.pins;
+      if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === convId) {
+        renderOpenThread();
+      }
+    }).catch(function () {
+      setPinsError();
     });
   }
 
   function loadTimelineDrawer(session, taskId, convId) {
+    if (signedOut || !session || sessions.get(session.org.id) !== session) return;
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
     var key = convKey(session.org.id, convId);
     var st = ensureConvState(key);
+    var reqSeq = (st.timelineReqSeq || 0) + 1;
+    st.timelineReqSeq = reqSeq;
+    var hadErr = !!st.timelineError;
+    st.timelineError = '';
+    if (hadErr && activeThread && activeThread.orgId === session.org.id && activeThread.convId === convId) {
+      renderOpenThread();
+    }
+    function setTimelineError() {
+      if (!isSessionCurrent(session, myAuthGen, gen) || signedOut || st.timelineReqSeq !== reqSeq) return;
+      st.timelineError = 'Could not load timeline.';
+      if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === convId) {
+        renderOpenThread();
+      }
+    }
     workerCall(session, { type: 'request', method: 'GET', path: '/api/v1/tasks/' + taskId + '/timeline' }).then(function (res) {
-      if (!res || !res.ok || !res.data) return;
+      if (!isSessionCurrent(session, myAuthGen, gen) || signedOut || st.timelineReqSeq !== reqSeq) return;
+      if (!res || !res.ok || !res.data || !Array.isArray(res.data.entries)) {
+        setTimelineError();
+        return;
+      }
+      st.timelineError = '';
       st.timeline = res.data;
       if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === convId) {
         renderOpenThread();
       }
+    }).catch(function () {
+      setTimelineError();
     });
   }
 
   function markRemoteConvRead(session, convId, lastMsgId) {
-    if (!session || session.status !== 'signed_in' || !lastMsgId) return;
+    if (signedOut || !session || session.status !== 'signed_in' || !lastMsgId || sessions.get(session.org.id) !== session) return;
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
+    var key = convKey(session.org.id, convId);
+    var st = ensureConvState(key);
+    st.readInFlightId = Math.max(st.readInFlightId || 0, lastMsgId);
+    st.lastMarkedReadId = Math.max(st.lastMarkedReadId || 0, lastMsgId);
     var conv = findOrgConv(session, convId);
-    if (conv && Number(conv.unread_count) > 0) {
-      conv.unread_count = 0;
+    if (conv) {
+      var curCursor = Number(conv.last_read_message_id) || 0;
+      var curUnread = Math.max(0, Number(conv.unread_count) || 0);
+      var curMentions = Math.max(0, Number(conv.unread_mention_count) || 0);
+      if (curCursor < lastMsgId) {
+        if (st.readWatermarkBase && (Number(conv._confirmedCursor) || 0) < curCursor && st.readWatermarkBase.floor === curCursor) {
+          st.readWatermarkBase = {
+            cursor: st.readWatermarkBase.cursor,
+            floor: lastMsgId,
+            unread: st.readWatermarkBase.unread + curUnread,
+            mentions: st.readWatermarkBase.mentions + curMentions,
+          };
+        } else if (!st.readWatermarkBase || curCursor > st.readWatermarkBase.cursor || lastMsgId > st.readWatermarkBase.floor) {
+          st.readWatermarkBase = {
+            cursor: curCursor,
+            floor: lastMsgId,
+            unread: curUnread,
+            mentions: curMentions,
+          };
+        }
+      }
+      applyReadWatermark(conv, lastMsgId, null, st);
       renderChatsSidebar();
+      syncProjectsScope();
     }
     workerCall(session, {
       type: 'request',
       method: 'POST',
       path: '/api/v1/conversations/' + convId + '/read',
       body: { last_read_message_id: lastMsgId },
-    }).then(function () {
-      broadcastInvalidate('read', session.org.id, convId);
-    }).catch(function () {});
+    }).then(function (res) {
+      if (!isSessionCurrent(session, myAuthGen, gen)) return;
+      if (res && res.ok) {
+        st.readAckedId = Math.max(st.readAckedId || 0, lastMsgId);
+        if (st.readInFlightId <= lastMsgId) st.readInFlightId = 0;
+        if (!session.convReadFloors) session.convReadFloors = new Map();
+        session.convReadFloors.set(convId, Math.max(session.convReadFloors.get(convId) || 0, lastMsgId));
+        broadcastInvalidate('read', session.org.id, convId);
+        var curConv = findOrgConv(session, convId);
+        var curLastId = Number(curConv && curConv.last && curConv.last.id) || 0;
+        if (st.needsPostReadRefresh || curLastId > lastMsgId) {
+          st.needsPostReadRefresh = false;
+          refreshOrgConversations(session);
+        }
+      } else {
+        if (st.readInFlightId <= lastMsgId) st.readInFlightId = 0;
+        if (st.lastMarkedReadId <= lastMsgId) st.lastMarkedReadId = st.readAckedId || 0;
+        if (st.readWatermarkBase && st.readWatermarkBase.floor <= lastMsgId) st.readWatermarkBase = null;
+        st.needsPostReadRefresh = false;
+        refreshOrgConversations(session);
+      }
+    }).catch(function () {
+      if (!isSessionCurrent(session, myAuthGen, gen)) return;
+      if (st.readInFlightId <= lastMsgId) st.readInFlightId = 0;
+      if (st.lastMarkedReadId <= lastMsgId) st.lastMarkedReadId = st.readAckedId || 0;
+      if (st.readWatermarkBase && st.readWatermarkBase.floor <= lastMsgId) st.readWatermarkBase = null;
+      st.needsPostReadRefresh = false;
+      refreshOrgConversations(session);
+    }).finally(function () {
+      if (st.readInFlightId <= lastMsgId) st.readInFlightId = 0;
+    });
   }
 
-  function refreshOpenThread(session, convId, markReadIfVisible, jumpMid) {
+  function refreshOpenThread(session, convId, markReadIfVisible, jumpMid, forceTail) {
+    if (signedOut || !session || sessions.get(session.org.id) !== session) return Promise.resolve();
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
     var key = convKey(session.org.id, convId);
     var st = ensureConvState(key);
     var path = '/api/v1/conversations/' + convId + '/messages?limit=50' + (jumpMid ? ('&around=' + jumpMid) : '');
     return workerCall(session, { type: 'request', method: 'GET', path: path }).then(function (res) {
-      if (!res || !res.ok || !res.data) return;
+      if (!isSessionCurrent(session, myAuthGen, gen) || !res || !res.ok || !res.data) return;
       var incoming = res.data.messages || [];
       var prevMax = st.messages.length ? st.messages[st.messages.length - 1].id : 0;
       var oldestExisting = st.messages.length ? st.messages[0].id : Infinity;
@@ -2291,22 +3485,23 @@
           st.hasNewer = false;
         }
       }
-      if (!wasAtBottom && st.messages.length) {
+      if (forceTail) st.jump = null;
+      if (jumpMid || forceTail || wasAtBottom) {
+        st.newCount = 0;
+      } else if (st.messages.length) {
         var addedNew = st.messages.filter(function (m) { return m.id > prevMax; }).length;
         if (addedNew > 0) st.newCount += addedNew;
-      } else {
-        st.newCount = 0;
       }
       if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === convId) {
-        renderOpenThread({ stickBottom: wasAtBottom && !jumpMid, jumpMid: jumpMid });
+        renderOpenThread({ stickBottom: !!forceTail || (wasAtBottom && !jumpMid), jumpMid: jumpMid });
         var postScroller = root.document.querySelector('#ext-thread-view .ext-thread-scroll');
-        if (markReadIfVisible && !jumpMid && st.messages.length && isRemoteThreadVisiblyReadable(postScroller)) {
+        if (markReadIfVisible && !jumpMid && !st.hasNewer && st.messages.length && isRemoteThreadVisiblyReadable(postScroller)) {
           var lastId = st.messages[st.messages.length - 1].id;
           st.lastMarkedReadId = lastId;
           markRemoteConvRead(session, convId, lastId);
         }
       }
-    });
+    }).catch(function () {});
   }
 
   function remoteHandlesForConv(conv, messages) {
@@ -2461,30 +3656,29 @@
         onclick: function () {
           var curSt = ensureConvState(key);
           curSt.newCount = 0;
+          if (curSt.hasNewer) {
+            curSt.atTail = true;
+            refreshOpenThread(session, conv.id, true, null, true);
+            return;
+          }
+          newPill.hidden = true;
           scroller.scrollTop = scroller.scrollHeight;
           curSt.atTail = true;
-          newPill.hidden = true;
-          if (curSt.messages.length && isRemoteThreadVisiblyReadable(scroller)) {
-            var lastId = curSt.messages[curSt.messages.length - 1].id;
-            curSt.lastMarkedReadId = lastId;
-            markRemoteConvRead(session, conv.id, lastId);
-          }
+          maybeMarkActiveRemoteRead();
         },
       });
-      var scroller = el('div', { class: 'ext-thread-scroll' }, olderBar, msgList, newPill);
+      var scroller = el('div', { class: 'messages ext-thread-scroll' }, olderBar, msgList, newPill);
       scroller.addEventListener('scroll', function () {
         var curSt = ensureConvState(key);
         if (scroller.clientHeight > 0 && scroller.getClientRects().length) {
           curSt.atTail = (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) < 60;
         }
-        if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40 && curSt.newCount > 0) {
-          curSt.newCount = 0;
-          newPill.hidden = true;
-          if (curSt.messages.length && isRemoteThreadVisiblyReadable(scroller)) {
-            var lastId = curSt.messages[curSt.messages.length - 1].id;
-            curSt.lastMarkedReadId = lastId;
-            markRemoteConvRead(session, conv.id, lastId);
+        if (!curSt.hasNewer && curSt.atTail) {
+          if (curSt.newCount > 0) {
+            curSt.newCount = 0;
+            newPill.hidden = true;
           }
+          maybeMarkActiveRemoteRead();
         }
       });
 
@@ -2585,6 +3779,7 @@
           var sentReplyVer = convReplyVer.get(key) || 0;
           var rTo = convReplyTo.get(key);
           var reqBody = rTo ? { body: bodyText, reply_to: rTo.id } : { body: bodyText };
+          var myAuthGen = authGen;
           var gen = session.workerGen;
           curSt.inFlight = true;
           curSt.inFlightDraftVer = sentDraftVer;
@@ -2599,7 +3794,7 @@
             path: '/api/v1/conversations/' + conv.id + '/messages',
             body: reqBody,
           }).then(function (res) {
-            if (session.workerGen !== gen || session.status !== 'signed_in') return;
+            if (!isSessionCurrent(session, myAuthGen, gen) || session.status !== 'signed_in') return;
             var doneSt = ensureConvState(key);
             doneSt.inFlight = false;
             doneSt.inFlightDraftVer = 0;
@@ -2642,7 +3837,7 @@
               refreshOpenThread(session, conv.id, true);
             }
           }).catch(function () {
-            if (session.workerGen !== gen || session.status !== 'signed_in') return;
+            if (!isSessionCurrent(session, myAuthGen, gen) || session.status !== 'signed_in') return;
             var failSt = ensureConvState(key);
             failSt.inFlight = false;
             failSt.inFlightDraftVer = 0;
@@ -2685,6 +3880,7 @@
 
     var drawerNode = box.querySelector('.ext-drawer');
     if (drawerNode) {
+      var drawerHadFocus = drawerNode.contains(root.document.activeElement);
       clearNode(drawerNode);
       if (st.drawer === 'pins') {
         drawerNode.hidden = false;
@@ -2692,7 +3888,17 @@
           el('span', { text: 'Pinned messages' }),
           el('button', { type: 'button', class: 'quiet', text: 'Close', onclick: function () { st.drawer = ''; renderOpenThread(); } })
         ));
-        if (!st.pins) drawerNode.append(el('span', { class: 'muted', text: 'Loading pins...' }));
+        if (st.pinsError) {
+          drawerNode.append(el('div', { class: 'fed-form-actions ext-drawer-error' },
+            el('span', { class: 'muted', role: 'alert', text: st.pinsError }),
+            el('button', {
+              type: 'button',
+              class: 'quiet',
+              text: 'Retry',
+              onclick: function () { loadPinsDrawer(session, conv.id); },
+            })
+          ));
+        } else if (!st.pins) drawerNode.append(el('span', { class: 'muted', text: 'Loading pins...' }));
         else if (!st.pins.length) drawerNode.append(el('span', { class: 'muted', text: 'No pinned messages.' }));
         else st.pins.forEach(function (pin) {
           var pm = pin.message || {};
@@ -2701,6 +3907,7 @@
             el('span', { text: pm.excerpt || '' })
           ));
         });
+        if (drawerHadFocus) { var dc1 = drawerNode.querySelector('.ext-drawer-head button'); if (dc1) dc1.focus({ preventScroll: true }); }
       } else if (st.drawer === 'timeline') {
         drawerNode.hidden = false;
         drawerNode.append(el('div', { class: 'ext-drawer-head' },
@@ -2708,7 +3915,17 @@
           el('button', { type: 'button', class: 'quiet', text: 'Close', onclick: function () { st.drawer = ''; renderOpenThread(); } })
         ));
         var entries = (st.timeline && st.timeline.entries) || null;
-        if (!entries) drawerNode.append(el('span', { class: 'muted', text: 'Loading timeline...' }));
+        if (st.timelineError) {
+          drawerNode.append(el('div', { class: 'fed-form-actions ext-drawer-error' },
+            el('span', { class: 'muted', role: 'alert', text: st.timelineError }),
+            el('button', {
+              type: 'button',
+              class: 'quiet',
+              text: 'Retry',
+              onclick: function () { if (conv.task_id != null) loadTimelineDrawer(session, conv.task_id, conv.id); },
+            })
+          ));
+        } else if (!entries) drawerNode.append(el('span', { class: 'muted', text: 'Loading timeline...' }));
         else if (!entries.length) drawerNode.append(el('span', { class: 'muted', text: 'No timeline entries.' }));
         else entries.forEach(function (ent) {
           drawerNode.append(el('div', { class: 'ext-tl-item' },
@@ -2716,6 +3933,7 @@
             el('span', { text: ent.summary || ent.note || '' })
           ));
         });
+        if (drawerHadFocus) { var dc2 = drawerNode.querySelector('.ext-drawer-head button'); if (dc2) dc2.focus({ preventScroll: true }); }
       } else {
         drawerNode.hidden = true;
       }
@@ -2726,12 +3944,16 @@
 
     var listNode = box.querySelector('.ext-msg-list');
     var scrollerNode = box.querySelector('.ext-thread-scroll');
-    if (listNode) patchMessageListDom(listNode, session, conv, st.messages || []);
+    if (o.jumpMid) st.jump = { id: Number(o.jumpMid), at: Date.now(), cardIndex: null };
+    if (listNode) patchMessageListDom(listNode, session, conv, st);
 
     var pillNode = box.querySelector('.ext-new-pill');
     if (pillNode) {
-      pillNode.hidden = !(st.newCount > 0);
-      if (st.newCount > 0) pillNode.textContent = st.newCount + ' new';
+      var showPill = st.newCount > 0 || !!st.hasNewer;
+      pillNode.hidden = !showPill;
+      if (showPill) {
+        pillNode.textContent = st.newCount > 0 ? (st.newCount + ' new') : 'Jump to latest';
+      }
     }
 
     var replyEl = box.querySelector('.ext-reply-bar');
@@ -2756,19 +3978,34 @@
     if (scrollerNode) {
       if (o.jumpMid) {
         if (listNode) {
-          Array.from(listNode.querySelectorAll('.ext-msg.is-jump')).forEach(function (n) { n.classList.remove('is-jump'); });
+          Array.from(listNode.querySelectorAll('.is-jump-target')).forEach(function (n) {
+            n.classList.remove('is-jump-target');
+            n.style.removeProperty('--jump-delay');
+          });
         }
         var targetRow = listNode ? listNode.querySelector('[data-ext-msg-id="' + o.jumpMid + '"]') : null;
         if (targetRow) {
-          targetRow.classList.add('is-jump');
+          if (host && typeof host.applyJumpMark === 'function') {
+            host.applyJumpMark(targetRow, { id: Number(o.jumpMid) }, st.jump);
+          } else {
+            targetRow.classList.add('is-jump-target');
+          }
           targetRow.scrollIntoView({ block: 'center' });
           if (scrollerNode.clientHeight > 0 && scrollerNode.getClientRects().length) {
             st.atTail = (scrollerNode.scrollHeight - scrollerNode.scrollTop - scrollerNode.clientHeight) < 60;
           }
         }
-      } else if (o.stickBottom) {
-        scrollerNode.scrollTop = scrollerNode.scrollHeight;
-        st.atTail = true;
+      } else {
+        if (!st.jump && listNode) {
+          Array.from(listNode.querySelectorAll('.is-jump-target')).forEach(function (n) {
+            n.classList.remove('is-jump-target');
+            n.style.removeProperty('--jump-delay');
+          });
+        }
+        if (o.stickBottom) {
+          scrollerNode.scrollTop = scrollerNode.scrollHeight;
+          st.atTail = true;
+        }
       }
     }
   }
@@ -2778,12 +4015,57 @@
     if (!session || session.status !== 'signed_in') return;
     var openLoaded = function () {
       var jumpMid = opts && opts.jumpMid;
+      var tlTaskId = opts && opts.openTimelineTaskId;
       var box = root.document.getElementById('ext-thread-view');
       var key = convKey(orgId, convId);
       var alreadyActive = !!(activeThread && activeThread.orgId === orgId && activeThread.convId === convId && box && box.dataset.threadKey === key);
+      if (!alreadyActive) {
+        threadMountGen += 1;
+        closeLightbox(false);
+      }
+      var targetConv = findOrgConv(session, convId);
+      var B = root.LyraBoard;
+      if (B && typeof B.projectOfTaskConv === 'function') {
+        var parentProj = B.projectOfTaskConv(convId, session.projects || []);
+        if (parentProj) {
+          setExtProjectExpanded(orgId, parentProj.id, true, false);
+          var g = B.convGroups(session.convs || [], {
+            projects: session.projects || [],
+            view: EXT_GROUP_VIEW,
+            activeId: convId,
+          });
+          var node = g.groupTree && g.groupTree.find(function (n) { return n.project && n.project.id === parentProj.id; });
+          var idx = node && node.tasksAll ? node.tasksAll.findIndex(function (t) { return t.id === convId; }) : -1;
+          if (idx >= 0 && B.TASKS_SHOWN) {
+            extTaskPages.set(String(orgId) + ':' + String(parentProj.id), Math.floor(idx / B.TASKS_SHOWN) + 1);
+          }
+        }
+      }
+      if (B && targetConv) {
+        var parts = partitionOrgConvs(session, convId, {});
+        if (isGroupConv(targetConv)) {
+          var gIdx = parts.groupNodes.findIndex(function (n) {
+            return (n.conv && n.conv.id === convId) || (n.tasksAll && n.tasksAll.some(function (t) { return t.id === convId; }));
+          });
+          if (gIdx >= 0) extGroupPages.set(orgId, Math.floor(gIdx / (B.GROUP_PAGE_SIZE || 10)) + 1);
+        } else {
+          var dIdx = parts.dmItems.findIndex(function (c) { return c.id === convId; });
+          if (dIdx >= 0) extDmPages.set(orgId, Math.floor(dIdx / (B.DM_PAGE_SIZE || 10)) + 1);
+        }
+      }
       activeThread = { orgId: orgId, convId: convId };
       if (host && host.enterRemoteThread) host.enterRemoteThread();
+      if (host && host.setConvTab && targetConv) {
+        host.setConvTab(isGroupConv(targetConv) ? 'group' : 'dm');
+      }
+      if (opts && opts.activateChats && host && host.setTab) {
+        host.setTab('chats', false);
+      }
       var st = ensureConvState(key);
+      if (tlTaskId != null) {
+        st.drawer = 'timeline';
+        loadTimelineDrawer(session, tlTaskId, convId);
+      }
       if (box && !alreadyActive) delete box.dataset.threadKey;
       markUserActivity();
       renderChatsSidebar();
@@ -2796,15 +4078,19 @@
       refreshOpenThread(session, convId, true, jumpMid);
     };
     if (!findOrgConv(session, convId)) {
+      var myAuthGen = authGen;
+      var gen = session.workerGen;
       refreshOrgConversations(session).then(function () {
-        if (findOrgConv(session, convId)) openLoaded();
-      });
+        if (isSessionCurrent(session, myAuthGen, gen) && findOrgConv(session, convId)) openLoaded();
+      }).catch(function () {});
       return;
     }
     openLoaded();
   }
 
   function closeRemoteThread() {
+    threadMountGen += 1;
+    closeLightbox(false);
     if (!activeThread) return;
     activeThread = null;
     var box = root.document.getElementById('ext-thread-view');
@@ -2812,6 +4098,7 @@
     if (box) {
       box.hidden = true;
       delete box.dataset.threadKey;
+      wipeContainerInputs(box);
       clearNode(box);
     }
     if (convView) convView.classList.remove('is-ext-thread');
@@ -2820,7 +4107,9 @@
 
   // --- Coordinated Render & Sign Out ---
   function renderAll() {
+    renderRafId = null;
     renderPending = false;
+    if (signedOut) return;
     var joinedBox = root.document.getElementById('guest-joined-orgs');
     if (joinedBox && !joinedBox.hidden) renderJoinedOrgs(joinedBox);
     renderChatsSidebar();
@@ -2829,49 +4118,98 @@
   }
 
   function scheduleRender() {
-    if (renderPending) return;
+    if (renderPending || signedOut) return;
     renderPending = true;
-    root.requestAnimationFrame(renderAll);
+    renderRafId = root.requestAnimationFrame(renderAll);
   }
 
   function onBoardSync() {
+    signedOut = false;
+    ensureIdleTimer();
+    syncHideOfflinePref();
     syncSavedOrgsFromHome();
   }
 
   function onSignOut() {
+    authGen += 1;
+    signedOut = true;
+    hideOfflineOrgs = false;
+    hideOfflineViewerId = null;
+    syncInFlight = null;
+    if (renderRafId != null && typeof root.cancelAnimationFrame === 'function') {
+      root.cancelAnimationFrame(renderRafId);
+    }
+    renderRafId = null;
+    renderPending = false;
     if (idleTimer) {
       clearInterval(idleTimer);
       idleTimer = null;
     }
+    pendingJoinHandles.forEach(function (h) {
+      if (h && h.pending) {
+        h.pending.forEach(function (entry) { entry.reject(new Error('signed out')); });
+        h.pending.clear();
+      }
+      if (h && h.worker) { try { h.worker.terminate(); } catch (_e) {} }
+    });
+    pendingJoinHandles.clear();
     sessions.forEach(function (s) { terminateSessionWorker(s); });
     sessions.clear();
     savedOrgsOrder = [];
     activeThread = null;
     projectScope = 'mine';
+    collapsedProjOrgs.clear();
+    activeJoinedProject = null;
+    joinedProjectView = 'list';
+    joinedProjectStatusFilter = 'all';
+    joinedTaskStatusFilter = 'all';
+    joinedTaskPage = null;
+    extTaskPages.clear();
+    extGroupPages.clear();
+    extDmPages.clear();
+    lastSyncedConvSegSig = '';
+    extExpandedProjects.clear();
+    try { if (root.localStorage) root.localStorage.removeItem(EXT_EXPANDED_KEY); } catch (_e) {}
+    expandedFormOrgId = null;
+    dismissedLockedOrgIds.clear();
+    pendingFocusPassOrgId = null;
+    inlineErrors.clear();
+    inlineSignInPrefs.clear();
+    inlineSignInDrafts.clear();
+    inlineDraftVer.clear();
+    pendingClearPass.clear();
+    joinFormOpen = false;
+    joinErrorText = '';
     editMemoOrgId = null;
     editMemoDraft = '';
+    avatarEditOrgId = null;
+    avatarEditNotice = { orgId: null, text: '', error: '' };
+    removeConfirmOrgId = null;
     convMsgs.clear();
     convDrafts.clear();
     convDraftVer.clear();
     convReplyTo.clear();
     convReplyVer.clear();
+    mediaInflight.clear();
     revokeMediaForOrg(null);
     wipeAllVaultTokens();
-    if (lightboxDlg && lightboxDlg.open) lightboxDlg.close();
+    threadMountGen += 1;
+    closeLightbox(true);
+    var joinedBox = root.document.getElementById('guest-joined-orgs');
+    if (joinedBox) {
+      wipeContainerInputs(joinedBox);
+      clearNode(joinedBox);
+    }
     var dot = root.document.getElementById('tab-ext-unread');
     if (dot) dot.hidden = true;
     var side = root.document.getElementById('ext-orgs-sidebar');
     if (side) { side.hidden = true; clearNode(side); }
-    var bar = root.document.getElementById('projects-scope-bar');
-    if (bar) { bar.hidden = true; clearNode(bar); }
-    var extP = root.document.getElementById('ext-projects');
-    if (extP) { extP.hidden = true; clearNode(extP); }
-    var locP = root.document.getElementById('projects');
-    if (locP) locP.hidden = false;
+    syncProjectsScope();
     var thr = root.document.getElementById('ext-thread-view');
     if (thr) {
       thr.hidden = true;
       delete thr.dataset.threadKey;
+      wipeContainerInputs(thr);
       clearNode(thr);
       var cv = thr.closest('.conv-view');
       if (cv) cv.classList.remove('is-ext-thread');
@@ -2880,22 +4218,42 @@
 
   function init(hostApi) {
     host = hostApi;
+    signedOut = false;
+    ensureIdleTimer();
     if (inited) return;
     inited = true;
     ['pointerdown', 'keydown', 'focus'].forEach(function (evName) {
       root.addEventListener(evName, markUserActivity, { passive: true });
     });
+    var extBox = root.document.getElementById('ext-orgs-sidebar');
+    if (extBox) {
+      extBox.addEventListener('keydown', function (ev) {
+        if ((ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+        var pagerWrap = ev.target && ev.target.closest && ev.target.closest('.ext-org-pager');
+        if (!pagerWrap) return;
+        var bs = Array.from(pagerWrap.querySelectorAll('.pager-btn:not(:disabled)'));
+        var idx = bs.indexOf(ev.target);
+        if (bs.length > 1 && idx >= 0) {
+          ev.preventDefault();
+          bs[(idx + (ev.key === 'ArrowRight' ? 1 : bs.length - 1)) % bs.length].focus();
+        }
+      });
+    }
     root.document.addEventListener('visibilitychange', function () {
+      if (signedOut) return;
       if (root.document.hidden) checkIdleSse();
       else {
         markUserActivity();
         maybeMarkActiveRemoteRead();
       }
     });
-    root.addEventListener('focus', maybeMarkActiveRemoteRead);
+    root.addEventListener('focus', function () {
+      if (!signedOut) maybeMarkActiveRemoteRead();
+    });
     idleTimer = root.setInterval(checkIdleSse, 10000);
     if (channel) {
       channel.onmessage = function (ev) {
+        if (signedOut) return;
         var msg = ev.data || {};
         if (!msg || msg.sender === tabId) return;
         if (msg.type === 'orgs') syncSavedOrgsFromHome();
@@ -2920,8 +4278,18 @@
       syncProjectsScope();
     },
     renderJoinedOrgs: function (box) {
-      return syncSavedOrgsFromHome().then(function () { renderJoinedOrgs(box); });
+      signedOut = false;
+      ensureIdleTimer();
+      var myAuthGen = authGen;
+      return syncSavedOrgsFromHome().then(function () {
+        if (myAuthGen !== authGen || signedOut) return;
+        renderJoinedOrgs(box);
+      });
     },
+    getProjectsState: getProjectsState,
+    renderChatsSidebar: renderChatsSidebar,
+    getConvTabUnread: getConvTabUnread,
+    hasSavedOrgs: function () { return savedOrgsOrder.length > 0; },
     syncProjectsScope: syncProjectsScope,
     openRemoteConv: openRemoteConv,
     closeRemoteThread: closeRemoteThread,

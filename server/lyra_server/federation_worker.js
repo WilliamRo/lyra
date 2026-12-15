@@ -55,6 +55,9 @@
     return null;
   }
 
+  const ALLOWED_RAW_DOWNLOAD_MIMES = new Set(['text/plain', 'text/x-patch']);
+  const RAW_DOWNLOAD_PATH_RE = /^\/api\/v1\/attachments\/\d+$/;
+
   function closeSse() {
     sseGen += 1;
     if (sseTimer) {
@@ -178,6 +181,10 @@
   async function handleRequest(msg) {
     const method = String(msg.method || 'GET').toUpperCase();
     const url = sameOriginUrl(msg.path);
+    if (msg.rawDownload && (method !== 'GET' || !RAW_DOWNLOAD_PATH_RE.test(String(msg.path || '')))) {
+      self.postMessage({ id: msg.id, ok: false, status: 400, data: { error: 'bad_download_path' } });
+      return;
+    }
     const headers = {};
     if (msg.auth !== false) {
       if (!token) {
@@ -186,7 +193,7 @@
       }
       headers.Authorization = 'Bearer ' + token;
     }
-    const opts = { method, mode: 'cors', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', headers };
+    const opts = { method, mode: 'cors', credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer', headers };
     if (msg.rawBody instanceof ArrayBuffer) {
       if (msg.contentType) headers['Content-Type'] = String(msg.contentType);
       opts.body = msg.rawBody;
@@ -212,6 +219,31 @@
         return;
       }
       self.postMessage({ id: msg.id, ok: true, status: res.status, mime, buffer: buf }, [buf]);
+      return;
+    }
+    if (msg.rawDownload) {
+      if (!res.ok) {
+        self.postMessage({ id: msg.id, ok: false, status: res.status, data: null });
+        return;
+      }
+      const dlMime = String(res.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+      if (!ALLOWED_RAW_DOWNLOAD_MIMES.has(dlMime)) {
+        self.postMessage({ id: msg.id, ok: false, status: 415, data: { error: 'unsupported_media_type' } });
+        return;
+      }
+      const dlMaxBytes = Math.min(Math.max(1, typeof msg.maxBytes === 'number' && Number.isFinite(msg.maxBytes) ? msg.maxBytes : 2 * 1024 * 1024), 10 * 1024 * 1024);
+      const clHeader = res.headers.get('Content-Length');
+      const cl = clHeader != null && clHeader.trim() !== '' ? Number(clHeader) : NaN;
+      if (Number.isFinite(cl) && cl > dlMaxBytes) {
+        self.postMessage({ id: msg.id, ok: false, status: 413, data: { error: 'file_too_large' } });
+        return;
+      }
+      const dlBuf = await res.arrayBuffer();
+      if (dlBuf.byteLength > dlMaxBytes) {
+        self.postMessage({ id: msg.id, ok: false, status: 413, data: { error: 'file_too_large' } });
+        return;
+      }
+      self.postMessage({ id: msg.id, ok: true, status: res.status, mime: dlMime, buffer: dlBuf }, [dlBuf]);
       return;
     }
     const ct = (res.headers.get('Content-Type') || '').toLowerCase();

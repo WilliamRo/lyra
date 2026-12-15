@@ -601,8 +601,8 @@ def senate5h(c, base, outdir, theme):
     return true; })()""")
   c.eval("__qa.tab('senate')")
   _ready(c, "document.querySelectorAll('#senators .senator-row').length >= 2 && !document.getElementById('role-charter-panel').closest('section').hidden")
-  c.eval("document.getElementById('senators-title').scrollIntoView({ block: 'start' })")
-  _ready(c, "true")
+  c.eval("document.querySelector('.chamber-seg [data-chamber-view=\"list\"]')?.click(); document.getElementById('senate-title').scrollIntoView({ block: 'start' })")
+  _ready(c, "document.getElementById('senate-title').closest('section').dataset.view === 'list'")
   shots.append(_shot(c, outdir, f'{tag}-senate-senators-{theme}'))
   c.eval("""(() => {
     document.getElementById('roles-title').scrollIntoView({ block: 'start' });

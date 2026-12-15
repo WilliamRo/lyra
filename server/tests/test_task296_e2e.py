@@ -816,6 +816,8 @@ class Task296E2ETests(unittest.TestCase):
 
     # Item 8: Policy hooks sits at the bottom of Governance immediately after Storage.
     c.eval("setTab('senate'); setSenateTab('governance')")
+    c.wait_for("!!document.querySelector('#gov-nav .gov-link[data-section=\"policy-hooks-title\"]')", timeout=8)
+    self.board_click(c, '#gov-nav .gov-link[data-section="policy-hooks-title"]')
     c.wait_for("document.querySelector('#manage-hooks')?.getClientRects().length > 0", timeout=8)
     sec_order = c.eval("""[...document.querySelectorAll('#senate-governance > .gov-body > section.admin-section')]
       .map(s => s.getAttribute('aria-labelledby'))""")
@@ -914,6 +916,8 @@ class Task296E2ETests(unittest.TestCase):
     cm = self._page(390, 844, 'light')
     cm.eval("localStorage.setItem('lyra_drawer_width_px', '560'); document.documentElement.style.setProperty('--drawer-width', '560px');")
     cm.eval("setTab('senate'); setSenateTab('governance')")
+    cm.wait_for("!!document.querySelector('#gov-nav .gov-link[data-section=\"policy-hooks-title\"]')", timeout=8)
+    cm.eval("document.querySelector('#gov-nav .gov-link[data-section=\"policy-hooks-title\"]')?.click()")
     cm.wait_for("document.querySelector('#manage-hooks')?.getClientRects().length > 0", timeout=8)
     self.board_click(cm, '#manage-hooks')
     cm.wait_for("!!document.querySelector('.hooks-dialog[open]') && [...document.querySelectorAll('.hooks-dialog button')].some(b => b.textContent === 'Add rule')", timeout=8)
@@ -1323,6 +1327,8 @@ class Task296E2ETests(unittest.TestCase):
 
     def _measure_policy_controls(page):
       page.eval("setTab('senate'); setSenateTab('governance')")
+      page.wait_for("!!document.querySelector('#gov-nav .gov-link[data-section=\"policy-hooks-title\"]')", timeout=8)
+      page.eval("document.querySelector('#gov-nav .gov-link[data-section=\"policy-hooks-title\"]')?.click()")
       page.wait_for("document.querySelector('#manage-hooks')?.getClientRects().length > 0", timeout=8)
       self.board_click(page, '#manage-hooks')
       page.wait_for("[...document.querySelectorAll('.hooks-dialog[open] button')].some(b => b.textContent === 'Add rule')", timeout=8)

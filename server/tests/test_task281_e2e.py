@@ -324,7 +324,9 @@ class Task281CurrencyE2E(unittest.TestCase):
     c = self.page(1440, 900)
     self.proxy.qa.fail_held('/api/v1/billing/prices', 503).set()
     self.board_click(c, '.tab[data-tab="senate"]')
-    c.wait_for("!!document.querySelector('#api-spend .spend-foot')", timeout=12)
+    c.wait_for("!!document.querySelector('#api-spend .spend-foot') && !!document.querySelector('#gov-nav .gov-link[data-section=\"api-spend-title\"]')", timeout=12)
+    self.board_click(c, '#gov-nav .gov-link[data-section="api-spend-title"]')
+    c.wait_for("!!document.querySelector('#api-spend .spend-row button')?.getClientRects().length", timeout=5)
     cells = c.eval(f"""[...document.querySelectorAll('#api-spend .spend-row[data-pool-id="{self.pm}"] .spend-cell b')].map((b) => b.textContent)""")
     self.assertEqual(cells, ['~JP¥412'] * 4)
     gaps = c.eval(f"""[...document.querySelectorAll('#api-spend .spend-row[data-pool-id="{self.pd}"] .spend-gap')].map((g) => g.textContent)""")
@@ -455,8 +457,10 @@ class Task281CurrencyE2E(unittest.TestCase):
       with self.subTest(width=width, theme=theme):
         c = self.page(width, height, theme)
         self.board_click(c, '.tab[data-tab="senate"]')
-        c.wait_for("!!document.querySelector('#api-spend .spend-foot') && !document.querySelector('#api-spend')?.textContent.includes('…')",
-                   timeout=12)
+        c.wait_for("!!document.querySelector('#api-spend .spend-foot') && !document.querySelector('#api-spend')?.textContent.includes('…')"
+                   " && !!document.querySelector('#gov-nav .gov-link[data-section=\"api-spend-title\"]')", timeout=12)
+        c.eval("LyraSenate.goToSection('api-spend-title', {focus: false})")
+        c.wait_for("!!document.querySelector('#api-spend .spend-row .spend-cell')?.getClientRects().length", timeout=5)
         got = c.eval("""(() => Object.fromEntries([...document.querySelectorAll('#api-spend .spend-row')].map((r) => {
           const cells = [...r.querySelectorAll('.spend-cell')];
           return [r.dataset.poolId, { cells: cells.map((x) => [...x.querySelectorAll('b > span')].map((s) => s.textContent)),
@@ -487,7 +491,6 @@ class Task281CurrencyE2E(unittest.TestCase):
           self.assertTrue(all(v['rows'] == 2 for v in got.values()), got)       # two period cells per line
         else:
           self.assertTrue(all(v['rows'] == 1 for v in got.values()), got)
-        c.eval("LyraSenate.goToSection('api-spend-title')")
         c.eval("new Promise((r) => setTimeout(r, 400))")
         self.shot(c, f'281-senate-{width}-{theme}')
 

@@ -13,11 +13,11 @@
 <link rel="stylesheet" href="/static/avatar.css?v=dc1b801d">
 <link rel="stylesheet" href="/static/lifecycle.css?v=bdd0d6ad">
 <link rel="stylesheet" href="/static/reactions.css?v=f3b1bdec">
-<link rel="stylesheet" href="/static/app.css?v=ca58570e">
-<script src="/static/lazy.js?v=3d25d248" defer></script>
+<link rel="stylesheet" href="/static/app.css?v=229a76b9">
+<script src="/static/lazy.js?v=6be248c9" defer></script>
 <script src="/static/markdown.js?v=feeee5e8" defer></script>
 <script src="/static/store.js?v=910884ae" defer></script>
-<script src="/static/avatar.js?v=54edd38d" defer></script>
+<script src="/static/avatar.js?v=ebf2c600" defer></script>
 <script src="/static/lifecycle.js?v=4d4ba0ae" defer></script>
 <script src="/static/board.js?v=c887b581" defer></script>
 <script src="/static/reactions.js?v=0fac4c55" defer></script>
@@ -26,7 +26,7 @@
 <script src="/static/hash-chips.js?v=9f9f22ed" defer></script>
 <script src="/static/recent-views.js?v=447f96e6" defer></script>
 <script src="/static/tooltip.js?v=0342dc13" defer></script>
-<script src="/static/app.js?v=08d4260b" defer></script>
+<script src="/static/app.js?v=e568f094" defer></script>
 </head>
 <body>
 <div id="app">
@@ -244,25 +244,21 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       </section>
 
       <section id="pane-projects" class="pane pane-projects" data-pane="projects" aria-label="Projects">
-        <div id="projects-scope-bar" class="projects-scope-bar" hidden></div>
         <div id="projects" class="projects"></div>
-        <div id="ext-projects" class="ext-projects" hidden></div>
         <span id="task-page-status" class="sr-only" role="status" aria-live="polite"></span>
       </section>
 
       <section id="pane-guests" class="pane pane-admin scroll" data-pane="guests" aria-label="Guests">
         <div class="admin-wrap guests-layout">
-          <nav id="guests-nav" class="gov-nav guests-nav" aria-label="Guest sections">
-            <div class="gov-nav-list guests-nav-list" role="tablist" aria-label="Guest sections">
-              <button type="button" role="tab" id="guests-tab-mine" class="gov-link guests-nav-tab" data-guests-tab="mine"
-                      aria-selected="true" aria-controls="guest-admin-content">My guests</button>
-              <button type="button" role="tab" id="guests-tab-orgs" class="gov-link guests-nav-tab" data-guests-tab="orgs"
-                      aria-selected="false" aria-controls="guest-joined-orgs" tabindex="-1">Joined orgs</button>
+          <nav id="guests-nav" class="gov-nav" aria-label="Guest sections">
+            <div class="gov-nav-list">
+              <a class="gov-link" href="#guest-admin-content" id="guests-tab-mine" data-guests-tab="mine"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M5.2 5a2.8 2.8 0 1 0 5.6 0 2.8 2.8 0 1 0-5.6 0M2.6 13.6a5.4 5.4 0 0 1 10.8 0"/></svg><span>My guests</span></a>
+              <a class="gov-link" href="#guest-joined-orgs" id="guests-tab-orgs" data-guests-tab="orgs"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M2.5 13.5h11M3.5 13.5V6.2L8 3l4.5 3.2v7.3M6.2 13.5v-3h3.6v3M6 7.4h4"/></svg><span>Joined orgs</span></a>
             </div>
           </nav>
           <div class="guests-body">
-            <div id="guest-admin-content" role="tabpanel" aria-labelledby="guests-tab-mine"></div>
-            <div id="guest-joined-orgs" role="tabpanel" aria-labelledby="guests-tab-orgs" hidden></div>
+            <div id="guest-admin-content"></div>
+            <div id="guest-joined-orgs"></div>
             <p id="guest-admin-status" class="sr-only" role="status" aria-live="polite"></p>
           </div>
         </div>
@@ -276,17 +272,24 @@ To use the board from other devices on your LAN or the web later, follow deploy/
                     aria-controls="senate-servers" aria-selected="false" tabindex="-1" hidden>Servers</button>
           </div>
           <div id="senate-governance" class="senate-panel" role="tabpanel" aria-labelledby="senate-tab-governance">
-          <!-- Task #31: a table of contents built from the sections' h2s (a sticky jump bar on phones). -->
-          <nav id="gov-nav" class="gov-nav" aria-label="Governance sections"><ul id="gov-nav-list" class="gov-nav-list"></ul></nav>
+          <!-- Task #323: Governance is one stacked page. The rail (a sticky chip bar below 960 px) is built from the
+               sections' h2s, and a scroll-spy marks the section at the reading line (scroll-spy.js). -->
+          <nav id="gov-nav" class="gov-nav" aria-label="Governance sections"><div id="gov-nav-list" class="gov-nav-list"></div></nav>
           <div class="gov-body">
-          <!-- Task #77 §4: the Senate House scene. The h2 stays the section's first child (Task #31 navigation) and is
-               overlaid on the roof; the SVGs (sky, roof, stone filters) are built once by app.js and are aria-hidden. -->
-          <section class="admin-section senate-house" aria-labelledby="senate-title">
-            <h2 id="senate-title" class="pane-title senate-inscription">The Senate</h2>
+          <!-- Task #323: the Senate Chamber, the Co-Consuls and the Senators in one section. The h2 stays the section's
+               first child (Task #31 navigation); senate.js builds the header tools and the seat chart once. -->
+          <section class="admin-section senate-chamber" aria-labelledby="senate-title">
+            <h2 id="senate-title" class="pane-title">Senate Chamber</h2>
             <p id="senate-lede" class="sr-only">Only the Owner appoints or dismisses a Consul, and a dismissed Consul keeps Senator standing. Each Consul may issue one-time agent invites with a recorded reason.</p>
             <p id="senate-seats" class="sr-only" aria-live="polite"></p>
-            <!-- app.js buildSenateScene() builds the scene here, once, and moves #senate-status into its porch. -->
+            <form id="senator-form" class="senator-addform" hidden>
+              <label><span class="sr-only">Agent</span> <select id="senator-agent" aria-label="Agent"></select></label>
+              <button type="submit" class="primary">Appoint Senator</button>
+            </form>
+            <p id="senator-error" class="error" role="alert"></p>
             <div id="senate-status" class="senate-hall" tabindex="-1"></div>
+            <div id="senators" class="senator-list" role="list" aria-label="Senators"></div>
+            <div id="senators-pager" class="section-pager" hidden></div>
             <p id="senate-error" class="error" role="alert"></p>
             <!-- Owner-only (§11): app.js builds the seat popover from this inert template while a seat is free. -->
             <template id="seat-pop-tpl">
@@ -314,18 +317,6 @@ To use the board from other devices on your LAN or the web later, follow deploy/
                 <span id="badge-feedback" role="status" class="muted"></span>
               </form>
             </div>
-          </section>
-
-          <section class="admin-section" aria-labelledby="senators-title">
-            <h2 id="senators-title" class="pane-title">Senators</h2>
-            <!-- Task #77 §7: a bench of tiles; the "+ Appoint Senator" tile opens #senator-form inside the bench. -->
-            <div id="senators" class="senator-bench" role="list" aria-label="Senators"></div>
-            <div id="senators-pager" class="section-pager" hidden></div>
-            <form id="senator-form" class="senator-addform" hidden>
-              <label><span class="sr-only">Agent</span> <select id="senator-agent" aria-label="Agent"></select></label>
-              <button type="submit" class="primary">Appoint Senator</button>
-            </form>
-            <p id="senator-error" class="error" role="alert"></p>
           </section>
 
           <section class="admin-section" aria-labelledby="control-title">
@@ -452,6 +443,8 @@ To use the board from other devices on your LAN or the web later, follow deploy/
   <div id="unread-menu" class="ctx-menu unread-menu" role="menu" aria-label="Unread chats" hidden></div>
   <div id="pinned-backdrop" class="pinned-backdrop" hidden></div>
   <div id="pinned-popover" class="pinned-popover" role="dialog" aria-labelledby="pinned-popover-title" hidden></div>
+  <div id="project-guests-backdrop" class="project-guests-backdrop" hidden></div>
+  <div id="project-guests-popover" class="project-guests-popover" role="dialog" aria-labelledby="project-guests-title" hidden></div>
   <p id="unread-note" class="unread-note" role="status" aria-live="polite"></p>
   <span id="msg-menu-status" class="sr-only" role="status" aria-live="polite"></span>
 

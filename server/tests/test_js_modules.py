@@ -27,7 +27,7 @@ SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
 MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js']
-SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js']
+SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js', 'scroll-spy.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 RESULT_RE = re.compile(r'<pre id="lyra-result">(.*?)</pre>', re.S)
 
@@ -137,6 +137,8 @@ class StaticHygieneTests(unittest.TestCase):
   REPO_URL = 'https://github.com/WilliamRo/lyra'
   # The connect prompt builder shows only the documented DeepSeek Anthropic base URL example as plain text.
   DEEPSEEK_ANTHROPIC_URL = 'https://api.deepseek.com/anthropic'
+  # Guest origin inline validation shows only a placeholder RFC 2606 origin example in error copy.
+  GUEST_ORIGIN_EXAMPLE_URL = 'https://lyra.example'
 
   def test_static_files_make_no_external_requests(self):
     for p in self.shipped():
@@ -158,6 +160,13 @@ class StaticHygieneTests(unittest.TestCase):
           self.assertTrue(found)
           for u in found:
             self.assertEqual(u, self.DEEPSEEK_ANTHROPIC_URL)
+      elif p.name == 'guest-admin.js':
+        allowed.add('lyra.example')
+        with self.subTest(file=p.name, check='guest origin example url'):
+          found = [m.group(0) for m in re.finditer(r"https?://[^\s'\"`),`]+", src)]
+          self.assertIn(self.GUEST_ORIGIN_EXAMPLE_URL, found)
+          for u in found:
+            self.assertIn(u, {self.GUEST_ORIGIN_EXAMPLE_URL, 'http://www.w3.org/2000/svg', 'https://\\u2026'})
       hosts = {m.group(1).lower() for m in self.URL_RE.finditer(src)} - allowed
       with self.subTest(file=p.name):
         self.assertEqual(hosts, set())

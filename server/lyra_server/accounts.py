@@ -138,8 +138,6 @@ class AccountsMixin:
     sid_hash = guest_shell_session_hash(approved, token)
     remember_days = min(int(self.settings.guest_shell_remember_days), 90)
     with self.db.tx() as c:
-      if not self.is_trusted_guest_origin(approved, c):
-        raise ApiError(403, 'origin_not_allowed', 'origin is not allowed for guest shell sign-in')
       fresh = c.execute(
         "SELECT u.id, u.username, u.role, u.principal_id, p.display_name, p.handle, p.avatar "
         "FROM users u JOIN principals p ON p.id=u.principal_id "
@@ -148,6 +146,8 @@ class AccountsMixin:
       ).fetchone()
       if not fresh:
         raise ApiError(401, 'bad_credentials', 'wrong username or password')
+      if not self.guest_origin_allowed(c, fresh['principal_id'], approved):
+        raise ApiError(403, 'origin_not_allowed', 'origin is not allowed for guest shell sign-in')
       now = self.now()
       expires = now + (remember_days * 86400 if remember else min(self.settings.session_idle_hours * 3600, remember_days * 86400))
       c.execute(

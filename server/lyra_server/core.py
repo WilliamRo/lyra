@@ -44,7 +44,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
   def __init__(self, settings, clock=time.time):
     self.settings = settings
     self.now = clock
-    self.db = Database(settings.db_path)
+    self.db = Database(settings.db_path, clock=clock, shell_days=settings.guest_shell_remember_days)
     self.events = EventLog(self.db, clock)
     self.throttle = LoginThrottle(settings.login_max_failures, settings.login_window_sec, clock)
     self._policy_hooks = self._compiled_hooks(self.db.conn)
