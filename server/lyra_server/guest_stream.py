@@ -52,10 +52,10 @@ class GuestStream:
     self.scope = None
     self.live_tasks = None
 
-  # --- caches (callers hold db.lock) ------------------------------------------------------------------------
+  # --- caches (callers hold a db.read() snapshot) ---------------------------------------------------------------
 
   def prime(self, s_seq):
-    """At connect, under db.lock: session, scope and the live task projection."""
+    """At connect, inside db.read(): session, scope and the live task projection."""
     self._auth(s_seq)
     if self.active:
       self._load_scope()
@@ -162,7 +162,7 @@ class GuestStream:
     if not (auth_due or scope_due) and not any(self._wants(ev) for ev in batch) and not self._task_now_due(batch):
       return True, []
     app = self.app
-    with app.db.lock:
+    with app.db.read():               # Task #329: a read snapshot, no longer the global db.lock
       if auth_due:
         self._auth(s_seq)
       if not self.active:

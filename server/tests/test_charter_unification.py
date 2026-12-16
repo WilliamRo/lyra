@@ -301,9 +301,9 @@ class CharterApiAndRbacTests(ServerCase):
     self.assertIn('Consul leadership note.', c_snap)
 
     # Mirror & citations parity.
-    self.assertEqual(member.call('GET', '/api/v1/me/roles')[1]['effective_roles'], [])
+    self.assertEqual(member.call('GET', '/api/v1/me/roles')[1]['charter_tiers'], [])
     roles_res = senator.call('GET', '/api/v1/me/roles')[1]
-    self.assertEqual(roles_res['effective_roles'], ['senator'])
+    self.assertEqual(roles_res['charter_tiers'], ['senator'])
     self.assertEqual([c['tier'] for c in roles_res['charters']], ['senator'])
     self.assertEqual(roles_res['role_policies'][0]['info'], '')
     self.assertIn('Senator rule.', roles_res['role_policies'][0]['charter'])

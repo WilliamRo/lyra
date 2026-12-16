@@ -83,7 +83,7 @@ class CommentsTests(ServerCase):
   def test_v24_to_v25_migration_and_restart_persistence(self):
     self.assertIn('comment_threads', backup.TABLES)
     self.assertIn('charter_revisions', backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 45)
+    self.assertEqual(SCHEMA_VERSION, 46)
     data_dir = Path(tmpdir())
     try:
       clock = Clock()
@@ -557,11 +557,11 @@ class CommentsTests(ServerCase):
     with self.app.db.lock:
       owner_row = self.app.owner_principal()
       traced = []
-      self.app.db.conn.set_trace_callback(traced.append)
+      self.app.db.set_trace_callback(traced.append)
       try:
         self.app.owner_comment_needs(self.app.db.conn, owner_row['id'])
       finally:
-        self.app.db.conn.set_trace_callback(None)
+        self.app.db.set_trace_callback(None)
       q_list = [q for q in traced if 'FROM comment_threads' in q]
       self.assertEqual(len(q_list), 1, traced)
       plan = ' | '.join(r[3] for r in self.app.db.conn.execute('EXPLAIN QUERY PLAN ' + q_list[0]).fetchall())

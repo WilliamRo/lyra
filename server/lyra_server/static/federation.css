@@ -63,6 +63,11 @@
 .ext-org-group-toggle[aria-expanded="true"] .conv-group-chev svg,
 .fed-proj-org-toggle[aria-expanded="true"] .conv-group-chev svg { transform: rotate(90deg); }
 .ext-org-group-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Task #336: a colour dot names the org; an open header reads in the text colour; one guide line under the chevron. */
+.fed-org-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; }
+.ext-org-group-toggle[aria-expanded="true"] .ext-org-group-name,
+.fed-proj-org-toggle[aria-expanded="true"] .conv-group-title { color: var(--text); }
+.ext-org-group > .conv-group-body, .fed-proj-org-body { margin-left: .72rem; padding-left: .35rem; border-left: 1px solid var(--line); }
 .ext-org-signed-out { display: flex; align-items: center; justify-content: space-between; gap: .45rem;
   padding: .35rem .5rem; border-radius: 8px; background: var(--bg-2); font-size: .8rem; color: var(--muted); }
 .ext-org-signed-out button { min-height: 28px; padding: .15rem .55rem; font-size: .78rem; }
@@ -112,16 +117,21 @@
 .ext-new-pill { position: sticky; bottom: .6rem; align-self: center; z-index: 4; padding: .35rem .85rem; border-radius: var(--r-pill);
   border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text); font-size: .8rem; font-weight: 600; box-shadow: var(--shadow-float); }
 
-.ext-composer { flex: none; position: relative; border-top: 1px solid var(--line); padding: .55rem .85rem; background: var(--card); display: grid; gap: .4rem; }
-.ext-reply-bar { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .25rem .5rem; border-radius: 7px; background: var(--bg-2); font-size: .8rem; color: var(--muted); }
-.ext-composer textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 2.5rem; max-height: 9rem; }
-.ext-composer-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
-.ext-route-hint { font-size: .78rem; color: var(--muted); }
+/* Task #335: the joined-org composer uses the local .composer, .reply-to, .mention-pop and .composer-row rules; only
+   what the local rules key to #compose-send is repeated here for its Send button. */
+.ext-composer .composer-right .primary { border-radius: var(--r-pill); padding-left: 1.1rem; padding-right: 1.1rem; }
 .ext-warn-banner { font-size: .8rem; padding: .3rem .55rem; border-radius: 7px; background: var(--warn-wash); color: var(--warn); }
-.ext-mention-pop { position: absolute; left: .85rem; right: .85rem; bottom: 100%; margin: 0 0 .25rem; padding: .25rem; list-style: none;
-  background: var(--raised); border: 1px solid var(--line-strong); border-radius: 9px; box-shadow: var(--shadow-float); max-height: 11rem; overflow-y: auto; z-index: 6; }
-.ext-mention-btn { width: 100%; text-align: left; padding: .35rem .55rem; border: 0; border-radius: 6px; background: transparent; color: var(--text); }
-.ext-mention-btn:hover { background: var(--hover); }
+.ext-composer > .error { margin: 0; }
+.ext-composer { grid-template-columns: minmax(0, 1fr); }
+.ext-composer .composer-left { flex: 1 1 auto; min-width: 0; }
+.ext-composer .ext-route-hint { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+@media (max-width: 640px) {
+  .ext-composer .composer-right .primary { padding-left: .95rem; padding-right: .95rem; }
+}
+@media (width < 640px) {
+  .ext-composer .composer-right .primary { position: relative; min-height: 34px; padding: 0 1rem; font-size: .9rem; }
+  .ext-composer .composer-right .primary::after { content: ""; position: absolute; inset: -6px 0; }
+}
 
 .ext-lightbox { width: min(92vw, 900px); max-height: 90dvh; padding: .75rem; border: 1px solid var(--line-strong); border-radius: var(--r-card); background: var(--raised); color: var(--text); }
 .ext-lightbox::backdrop { background: var(--scrim); }

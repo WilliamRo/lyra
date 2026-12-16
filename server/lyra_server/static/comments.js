@@ -1490,6 +1490,11 @@
     }
 
     function updateMobilePill() {
+      // Task #328: a caret moving in a text box is no selection in the thread; leave before any viewport read.
+      var ae = root.document && root.document.activeElement;
+      var s0 = ae && /^(TEXTAREA|INPUT)$/.test(ae.tagName) && root.getSelection && root.getSelection();
+      var msgs = s0 && root.document.getElementById('messages');
+      if (s0 && (s0.isCollapsed || !msgs || !msgs.contains(s0.anchorNode))) { hidePill(); return; }
       var pill = root.document && root.document.getElementById('comment-pill');
       if (!pill || !d.isPhoneViewport || !d.isPhoneViewport()) {
         hidePill();

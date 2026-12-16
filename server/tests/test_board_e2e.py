@@ -2669,7 +2669,7 @@ class WiredBoardTests(unittest.TestCase):
         chrome = self.guest_browser(proxy.base, width, height, theme)
         try:
           self.board_signin(chrome, 'alice')
-          chrome.wait_for("!!document.querySelector('.conv-row') && !!document.querySelector('.proj-card')", timeout=8)
+          chrome.wait_for("!!S.board && !!document.querySelector('.conv-row')", timeout=8)
           tabs = chrome.eval("Array.from(document.querySelectorAll('.tabs .tab')).filter(b=>b.getClientRects().length).map(b=>b.dataset.tab)")
           self.assertEqual(tabs, ['chats','projects'])
           self.assertTrue(chrome.eval("""['#pane-agents','#sidebar-toggle','#pane-senate','#pane-guests',
@@ -2681,6 +2681,7 @@ class WiredBoardTests(unittest.TestCase):
           self.board_click(chrome, '[data-tab=projects]')
           # A task-only guest has neither project action. The title gets both empty columns back.
           selector = f'.proj-card[data-project-id="{partial}"]'
+          chrome.wait_for("!!document.querySelector(" + json.dumps(selector) + ")", timeout=8)
           chrome.eval("var partialCard = document.querySelector(" + json.dumps(selector) + ")")
           self.assertFalse(chrome.eval("!!partialCard.querySelector('.fav-btn, .proj-chat')"))
           self.assertTrue(chrome.eval("Math.abs(partialCard.querySelector('.proj-card-top').offsetWidth - "
@@ -4062,6 +4063,7 @@ class WiredBoardTests(unittest.TestCase):
       chrome.eval("(() => { const b = document.getElementById('compose-body'); b.value = 'one\\ntwo\\nthree\\nfour\\nfive\\nsix';"
                   " b.dispatchEvent(new Event('input', { bubbles: true })); return true; })()")
       height = lambda: chrome.eval("document.getElementById('compose-body').getBoundingClientRect().height")
+      chrome.wait_for("document.getElementById('compose-body').getBoundingClientRect().height > 100", timeout=3)   # Task #328: sized on the next frame
       grown = height()
       self.assertGreater(grown, 100)
       chrome.navigate(self.proxy.base + '/')                  # reload: the draft comes back at its height
@@ -4492,6 +4494,7 @@ class WiredBoardTests(unittest.TestCase):
     self.board_click(c, '#conv-header .chat-edit')
     c.wait_for("$('task-dialog').open")
     c.eval("$('tf-status').value = 'planning'; $('tf-status').dispatchEvent(new Event('change',{bubbles:true}))")
+    c.wait_for("!$('tf-submit').disabled")
     self.board_click(c, '#tf-submit')
     c.wait_for("!$('task-dialog').open")
     c.wait_for(f"S.board.projects.find(p => p.id === {project}).tasks.find(t => t.conversation_id === {cid}).status === 'planning'")
@@ -4516,7 +4519,7 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for(f"S.msgsConvId === {first}")
     trigger = '#conv-header .chat-edit'
     self.board_click(c, trigger)
-    c.wait_for(f"$('task-dialog').open && editingTask.conversation_id === {first}")
+    c.wait_for(f"$('task-dialog').open && !!$('tf-notify') && editingTask.conversation_id === {first}")
     c.eval("$('tf-status').value = 'planning'")
     self.board_key(c, 'Escape', 27)
     c.wait_for("!$('task-dialog').open && document.activeElement.matches('#conv-header .chat-edit')")
@@ -4528,7 +4531,7 @@ class WiredBoardTests(unittest.TestCase):
       return {t['conversation_id']: t['status'] for t in current['tasks'] if t['conversation_id'] in chats}
     self.assertEqual(saved(), {first: 'open', second: 'open'})
     self.board_click(c, trigger)
-    c.wait_for(f"$('task-dialog').open && editingTask.conversation_id === {second}")
+    c.wait_for(f"$('task-dialog').open && !!$('tf-notify') && editingTask.conversation_id === {second}")
     c.eval("$('tf-status').value = 'planning'")
     self.board_click(c, '#tf-submit')
     c.wait_for("!$('task-dialog').open")
@@ -8382,7 +8385,7 @@ class WiredBoardTests(unittest.TestCase):
       # 6. New task "From" list.
       chrome.eval("document.querySelector('[data-tab=\"projects\"]').click(), true")
       chrome.eval(f"openTaskDialog(projectById({self.board.project_id}), null), true")
-      chrome.wait_for("document.getElementById('task-dialog').open", timeout=5)
+      chrome.wait_for("$('task-dialog').open && !!document.querySelector('#task-dialog .assign-mode')", timeout=5)
       chrome.eval("document.querySelector('#task-dialog .assign-mode [value=\"auto\"]').click(), true")
       chrome.wait_for("[...document.querySelectorAll('#tf-auto-from option')].some((opt) => opt.textContent === 'Claude Pro')", timeout=5)
       self.assertNotIn(email, chrome.eval("[...document.querySelectorAll('#tf-auto-from option')].map((opt) => opt.textContent).join('\\n')"))
@@ -11317,6 +11320,8 @@ class WiredBoardTests(unittest.TestCase):
           self.board_key(c, 'ArrowRight', 39)
           c.wait_for("document.activeElement.matches('#conv-header .chat-edit')")
           self.board_key(c, 'ArrowRight', 39)
+          c.wait_for("document.activeElement.matches('#conv-header [data-act=project-knowledge]')")
+          self.board_key(c, 'ArrowRight', 39)
           c.wait_for("document.activeElement.matches('#conv-header .conv-search-btn')")
         finally:
           c.close()
@@ -11374,7 +11379,7 @@ class WiredBoardTests(unittest.TestCase):
     top = c.eval(f"{body}.scrollTop = 24; {body}.scrollTop")
     self.assertGreater(top, 0)
     self.board_click(c, edit)
-    c.wait_for(f"$('task-dialog').open && editingTask.conversation_id === {task}")
+    c.wait_for(f"$('task-dialog').open && !!$('tf-notify') && editingTask.conversation_id === {task}")
     self.board_click(c, '#tf-notify')
     self.board_click(c, '#tf-submit')
     c.wait_for(f"store.view.load().groupNotificationOverrides[{task}] === 'all'")
@@ -11383,7 +11388,7 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(c.eval(body + '.scrollTop'), top)
     resize(390, 844)
     self.board_click(c, edit)
-    c.wait_for("$('task-dialog').open")
+    c.wait_for("$('task-dialog').open && !!$('tf-notify')")
     c.eval("$('tf-notify').click(); $('tf-status').value = 'planning'")
     self.board_click(c, '#tf-submit')
     c.wait_for("!$('task-dialog').open")
@@ -11815,7 +11820,7 @@ class WiredBoardTests(unittest.TestCase):
       window.releaseProjectReads = [];
       window.fetch = async (url, opts) => {{
         const response = await fetchNormally(url, opts);
-        if (url === '/api/v1/projects/{pid}') {{
+        if (url === '/api/v1/projects/{pid}' || /^[/]api[/]v1[/]tasks[/][0-9]+$/.test(url)) {{
           await new Promise(resolve => window.releaseProjectReads.push(resolve));
         }}
         return response;
@@ -11828,7 +11833,7 @@ class WiredBoardTests(unittest.TestCase):
     row_edit = """[...document.querySelectorAll('#projects .task button')].find(b => b.textContent === 'Edit')"""
     chrome.wait_for(f"window.releaseProjectReads.length === 1 && !!({row_edit})")
     chrome.eval(f"({row_edit}).click()")
-    chrome.wait_for("window.releaseProjectReads.length === 2")
+    chrome.wait_for("window.releaseProjectReads.length === 2 && $('task-dialog').open && $('tf-submit').disabled")
     chrome.eval("setTab('chats'); setTab('projects'); true")
     chrome.eval("window.releaseProjectReads.forEach(release => release()); window.editAttempt")
     self.assertFalse(chrome.eval("$('task-dialog').open"), 'leaving the view invalidates the pending edit')
@@ -13531,7 +13536,7 @@ class WiredBoardTests(unittest.TestCase):
       trigger = f'[data-focus=edit-{kind}-{record_id}]'
       c.wait_for(f"!!document.querySelector('{trigger}')")
       self.board_click(c, trigger)
-      c.wait_for(f"chatEditors.{kind}.open")
+      c.wait_for(f"chatEditors.{kind}.open && !!$('{prefix}-notify')")
       self.assertEqual(c.eval(f"$('{prefix}-notify').getAttribute('aria-checked')"), 'true')
       self.board_click(c, f'#{prefix}-notify')
       self.board_click(c, f'#{prefix}-submit')
@@ -13542,7 +13547,7 @@ class WiredBoardTests(unittest.TestCase):
     c.eval(f"openGroupChat({self.board.task_conv})")
     c.wait_for(f"currentTab() === 'chats' && S.msgsConvId === {self.board.task_conv}")
     self.board_click(c, pencil)
-    c.wait_for("chatEditors.task.open")
+    c.wait_for("chatEditors.task.open && !!$('tf-notify')")
     c.eval("""$('tf-status').value = 'blocked'; $('tf-status').dispatchEvent(new Event('change'));
       $('tf-blocked').value = 'Waiting for review'; $('tf-notify').click()""")
     self.board_click(c, '#tf-submit')
@@ -14235,7 +14240,7 @@ class WiredBoardTests(unittest.TestCase):
     self.addCleanup(proxy.close)
     cg = self.guest_browser(proxy.base, 1440, 900, 'light')
     self.board_signin(cg, 'alice')
-    cg.wait_for("!!document.querySelector('.conv-row') && !!document.querySelector('.proj-card')", timeout=8)
+    cg.wait_for("!!S.board && !!document.querySelector('.conv-row')", timeout=8)
     cg.eval(f"openConv({self.board.task_conv}, {{user: true}})")
     revoked_sel = f'#messages .msg[data-msg-id="{ref_in_task["id"]}"] .md-msg-ref[data-msg-id="{revoked_msg["id"]}"]'
     granted_sel = f'#messages .msg[data-msg-id="{ref_in_task["id"]}"] .md-msg-ref[data-msg-id="{granted_msg["id"]}"]'
@@ -14722,7 +14727,7 @@ class WiredBoardTests(unittest.TestCase):
     self.addCleanup(proxy.close)
     cg = self.guest_browser(proxy.base, 1440, 900, 'light')
     self.board_signin(cg, 'alice')
-    cg.wait_for("!!document.querySelector('.conv-row') && !!document.querySelector('.proj-card')", timeout=8)
+    cg.wait_for("!!S.board && !!document.querySelector('.conv-row')", timeout=8)
     cg.eval(f"openConv({self.board.task_conv}, {{user: true}})")
     cg.wait_for(f"S.conv?.id === {self.board.task_conv} && !!document.querySelector({json.dumps(amb_sel)})", timeout=8)
     self.board_click(cg, amb_sel)
@@ -15848,7 +15853,7 @@ class WiredBoardTests(unittest.TestCase):
     self.addCleanup(proxy.close)
     cg = self.guest_browser(proxy.base, 1440, 900, 'light')
     self.board_signin(cg, 'alice')
-    cg.wait_for("!!document.querySelector('.conv-row') && !!document.querySelector('.proj-card')", timeout=8)
+    cg.wait_for("!!S.board && !!document.querySelector('.conv-row')", timeout=8)
     cg.eval(f"openConv({self.board.task_conv}, {{user: true}})")
     cg.wait_for(f"S.conv?.id === {self.board.task_conv} && !!document.querySelector('[data-msg-id=\"{mid}\"] .md-project-ref')", timeout=8)
     ginfo = cg.eval(f"""(() => {{
@@ -23114,7 +23119,7 @@ class WiredBoardTests(unittest.TestCase):
     self.addCleanup(proxy.close)
     c = self.guest_browser(proxy.base, 1440, 900, 'light', '/')
     self.board_signin(c, 'owner', guest=False)
-    c.wait_for("!!document.querySelector('.proj-card') && !!document.querySelector('.conv-row')", timeout=8)
+    c.wait_for("!!S.board && !!document.querySelector('.conv-row')", timeout=8)
 
     # Open Dario chat, stage an image + reply-to + draft body in composer.
     dario_cid = self.board.owner.call('POST', '/api/v1/messages', {

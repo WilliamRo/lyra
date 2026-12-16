@@ -28,7 +28,12 @@ import test_board_e2e as tbe  # noqa: E402  (module import: its TestCase does no
 # Short share timings (the same code paths as the 10 s / 30 s / 60 s defaults) and the WebKit teardown stub.
 SETUP = """
 window.LYRA_SSE_SHARE_MS = JSON.parse(sessionStorage.getItem('shareMs') || 'null')
-  || { beat: 300, steal: 4000, answer: 600, retry: 50, sleep: 1200, check: 200 };
+  || { beat: 300, steal: 4000, answer: 600, retry: 50, sleep: 1200, check: 200, stale: 600 };
+document.addEventListener('DOMContentLoaded', () => {
+  window.__liveLog = [];
+  const el = document.querySelector('#live .live-text');
+  new MutationObserver(() => __liveLog.push(el.textContent)).observe(el, { childList: true, characterData: true, subtree: true });
+});
 (() => {
   const real = navigator.locks, pending = new Set();
   let tearing = false;
@@ -155,7 +160,7 @@ class Task278E2ETests(unittest.TestCase):
     self.assertTrue(c.eval("S.share?.isLeader() && !!S.es"))
     self.message_reaches(c, (a, b), 'after a back/forward pagehide')
 
-    # 5. A reload behind a frozen leader: no answer to its vis within `answer` (600 ms here, 3 s by default), so
+    # 5. A reload behind a frozen leader: no answer to its vis within `answer` (600 ms here, 7 s by default), so
     #    it takes the lock on its own timer. The share poll keeps its default 5 s period and the silent-leader
     #    steal its 30 s, so neither can rescue a slow answer check.
     c.session = b
@@ -166,12 +171,16 @@ class Task278E2ETests(unittest.TestCase):
            "{ beat: 5000, check: 5000, steal: 30000, answer: 600, retry: 50, sleep: 60000 })), true")
     started = time.monotonic()
     c.send('Page.reload', {})
-    # While it waits for an answer the follower has no stream, so its dot must not say live.
+    # Task #330: while it waits for an answer the follower's dot does not flash offline (a live leader answers in
+    # milliseconds); once the window passes unanswered it says offline, then live again on its own stream.
     self.until(c, a, "!window.oldDocument && !!S.share?.following", timeout=6)
-    self.assertEqual(c.eval("[S.share.following, document.querySelector('#live').classList.contains('on')]"), [True, False])
+    self.assertEqual(c.eval("[S.share.following, document.querySelector('#live .live-text').textContent !== 'offline']"), [True, True])
     self.until(c, a, "!window.oldDocument && S.share?.isLeader() && !!S.es && document.querySelector('#live').classList.contains('on')",
                timeout=6)
     self.assertLess(time.monotonic() - started, 3.0)
+    log = c.eval("__liveLog")
+    self.assertIn('offline', log, log)
+    self.assertEqual(log[-1], 'live', log)
     c.session = b
     c.send('Debugger.resume')
     self.until(c, b, "S.share?.following && !S.es", timeout=6)
@@ -186,7 +195,8 @@ class Task278E2ETests(unittest.TestCase):
     self.until(c, a, "S.conn.up && !!S.es && S.es !== window.staleEs", timeout=8)
     self.message_reaches(c, (a, b), 'after the wake check')
 
-    # 7. A follower whose leader goes silent shows offline after two missed beats, before it steals the lock.
+    # 7. A follower whose leader goes silent shows offline after its stale span (600 ms here; the app's watchdog span
+    #    by default, Task #330), before it steals the lock.
     c.session = a
     c.eval("window.oldDocument = true, sessionStorage.removeItem('shareMs'), true")
     c.send('Page.reload', {})

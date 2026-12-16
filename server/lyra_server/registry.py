@@ -164,6 +164,8 @@ RESERVED_HANDLES = {'owner', 'admin', 'lyra', 'system'}
 LEGACY_ROLE_TIERS = ('member', 'senator', 'consul', 'owner')
 RETIRED_ROLE_TIERS = ('member', 'consul', 'owner')
 ROLE_TIERS = ('senator',)
+# Charter consolidation left the original order of role inheritance intact.
+ROLE_ORDER = LEGACY_ROLE_TIERS
 MAX_CONSULS = 2                    # Task #36: Co-Consuls, like the Republic's two
 POLICY_TEXT_LIMIT = 32768
 BADGE_DEFAULTS = {'consul': 'crown', 'senator': 'portico'}
@@ -181,13 +183,21 @@ def can_read_all(actor, is_admin):
 
 MODES = ('queue', 'jump', 'steer')
 STATUS_KEYS = ('model', 'effort', 'context_pct', 'busy', 'attached', 'version', 'gate', 'activity',
-               'auto_compact_pct', 'auto_compact_paused')
+               'auto_compact_pct', 'auto_compact_paused', 'claim_paused')
 ACTIVITY_STATES = ('busy', 'idle', 'waiting_input', 'unknown')
 # Effective statuses that mean the agent is still in a turn.
 WORKING_STATUSES = ('working', 'stale', 'stalled', 'needs_input')
 # A message is handed over a moment before the turn it starts: look back this far from the turn start.
 HANDOFF_SLACK_SEC = 120
 IDLE_SOURCES = ('stop', 'stop_failure', 'idle_prompt')
+# Offline agents silent past the cutoff that still hold work state to clear (Task #329 N6).
+DEFERRED_CLEAR_SQL = (
+  "SELECT p.principal_id FROM presence p WHERE p.online=0 AND COALESCE(p.connector, '') != 'mcp' "
+  'AND (p.last_checkin_at IS NULL OR p.last_checkin_at < ?) AND ('
+  'EXISTS (SELECT 1 FROM meta m WHERE m.key = ? || p.principal_id) '
+  'OR EXISTS (SELECT 1 FROM owner_work_detail w WHERE w.principal_id = p.principal_id) '
+  "OR EXISTS (SELECT 1 FROM agent_steer s WHERE s.principal_id = p.principal_id AND s.status = 'running'))"
+)
 def progress_left_over(phase, updated_at, busy, act_state, act_since, now, stale_sec):
   """True for active progress left over from an earlier turn.
 
@@ -842,6 +852,8 @@ class RegistryMixin(CompactionMixin):
       if self._active_claimers.get(pid, 0) > 0:
         return True
       last = self._last_claim_at.get(pid)
+    if last is None:                  # Task #329 N7: a restart is not a consumer that stopped claiming
+      last = getattr(self, '_started_at', None)
     return last is not None and (now - last) <= self.settings.consumer_stale_sec
 
   def _last_claim_ts(self, pid):
@@ -1132,7 +1144,7 @@ class RegistryMixin(CompactionMixin):
 
   def role_policies(self, tiers):
     """One-release read-only synthesized mirror built from active charter entries."""
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       c = self.db.conn
       marks = ','.join('?' for _ in tiers)
       legacy = {
@@ -1170,16 +1182,29 @@ class RegistryMixin(CompactionMixin):
         raise ApiError(403, 'memory_forbidden', 'role charters are unavailable to guests')
       if not row or row['status'] != 'admitted':
         raise ApiError(401, 'bad_token', 'agent is no longer admitted')
-      tiers = ('senator',) if (is_admin or row['kind'] == 'owner' or is_senator(row)) else ()
+      # Report the current appointment independently of which charters still exist.
+      owner = row['kind'] == 'owner'
+      senator = is_senator(row)
+      if owner:
+        current_role = 'owner'
+      else:
+        current_role = row['role'] if senator else 'member'
+      charter_tiers = ('senator',) if (is_admin or owner or senator) else ()
       charters = [
         {
           'tier': t,
           'revision': self._notebook_revision(self.db.conn, None, scope='charter', tier=t),
           'entries': self.charter_entries_for_tier(self.db.conn, t, active_only=True),
         }
-        for t in tiers
+        for t in charter_tiers
       ]
-      return {'effective_roles': list(tiers), 'charters': charters, 'role_policies': self.role_policies(tiers)}
+      return {
+        'current_role': current_role,
+        'effective_roles': list(ROLE_ORDER[:ROLE_ORDER.index(current_role) + 1]),
+        'charter_tiers': list(charter_tiers),
+        'charters': charters,
+        'role_policies': self.role_policies(charter_tiers),
+      }
 
   def save_role_policy(self, actor, is_admin, role, data):
     if actor is None or actor['kind'] == 'guest':
@@ -1735,6 +1760,8 @@ class RegistryMixin(CompactionMixin):
       del status['auto_compact_pct']
     if status['auto_compact_paused'] is not True:
       del status['auto_compact_paused']
+    if status['claim_paused'] is not True:     # Task #329 N7: a connector holding claims on purpose
+      del status['claim_paused']
     capabilities = clean_capabilities(data.get('capabilities'))
     if capabilities.get('compact') and not valid_percentage(status['context_pct']):
       status['context_pct'] = None
@@ -1826,6 +1853,12 @@ class RegistryMixin(CompactionMixin):
                          effective_status='on-demand', last_activity_at=now, since=now)
     self.events.notify()
 
+  def offline_after_sec(self):
+    """Task #329 N6: an idle agent reads offline this long after its last check-in (TTL plus one interval)."""
+    s = self.settings
+    grace = s.checkin_interval_sec if s.checkin_offline_grace_sec < 0 else s.checkin_offline_grace_sec
+    return s.checkin_ttl_sec + grace
+
   def _is_presence_online(self, r, now, active_row=None):
     if r['connector'] == 'mcp':
       if r['derived_status'] == 'offline':
@@ -1833,12 +1866,13 @@ class RegistryMixin(CompactionMixin):
       return False, r['last_activity_at'] or r['activity_since']
     last_at = r['last_checkin_at']
     ttl = self.settings.checkin_ttl_sec
+    hold = self.offline_after_sec()
     if not r['online'] or last_at is None:
-      return False, (last_at + ttl) if last_at is not None else None
+      return False, (last_at + hold) if last_at is not None else None
     age = now - last_at
-    if age <= ttl:
+    if age <= hold:
       return True, None
-    grace = max(ttl, self.settings.checkin_busy_grace_sec)
+    grace = max(hold, self.settings.checkin_busy_grace_sec)
     if age <= grace:
       status = loads(r['status'], {})
       busy_flag = status.get('busy')
@@ -1854,7 +1888,7 @@ class RegistryMixin(CompactionMixin):
         latest_act = max(fresh_refs) if fresh_refs else None
         if latest_act is not None and (now - latest_act) <= ttl:
           return True, None
-      return False, last_at + ttl
+      return False, last_at + hold
     return False, last_at + grace
 
   def _derive_presence(self, r, now, active_row, stale_waiting=False):
@@ -1884,7 +1918,8 @@ class RegistryMixin(CompactionMixin):
     #     stream is re-armed between turns, so a working agent never reads as detached.
     if status.get('attached') is False and not is_working:
       return False, 'detached', act_since or last_at
-    if r['connector'] != 'mcp' and stale_waiting and not is_working \
+    # Task #329 N7: a connector that checks in while holding claims on purpose (claim_paused) is not detached.
+    if r['connector'] != 'mcp' and stale_waiting and not is_working and status.get('claim_paused') is not True \
         and not self.is_consumer_active(pid, now) and not self._recently_busy(pid, r, now):
       return False, 'detached', act_since or last_at
     if act_state == 'waiting_input' or prog_phase == 'input_required':
@@ -2105,11 +2140,18 @@ class RegistryMixin(CompactionMixin):
     ack_result = None
     compact_ack = None
     with self.db.tx() as c:
+      appended = self.events.appended   # Task #329 N8: sampled inside the write, so only this check-in's appends count
       prev = c.execute('SELECT * FROM presence WHERE principal_id=?', (pid,)).fetchone()
       if prev and prev['instance_id'] and instance and prev['instance_id'] != instance \
           and prev['last_checkin_at'] and now - prev['last_checkin_at'] <= ttl:
         raise ApiError(409, 'instance_conflict',
                        'another live instance holds this identity', holder=prev['instance_id'])
+      if prev and prev['instance_id'] and instance and prev['instance_id'] != instance:
+        # Task #329: a replacement connector takes over; the old instance's turn state is not its own (the
+        # deferred clears keep work state only for the same instance coming back).
+        self._clear_busy(pid, c)
+        self._clear_owner_work_detail(c, pid)
+        self._close_running_steer(c, pid, now)
       old_modes = loads(prev['modes'], []) if prev else []
       old_status = loads(prev['status'], {}) if prev else {}
       old_derived = prev['derived_status'] if prev else None
@@ -2254,11 +2296,13 @@ class RegistryMixin(CompactionMixin):
       account_secret = self._account_secret(c)
       memory_sync = self._memory_sync(c, principal)
       skill_sync = self._skill_sync(c, principal, memory_sync)
+      did_append = self.events.appended != appended
     legatus_rel = (
       legatus_release_target(loads(cur['connector_release']), loads(cur['capabilities'], {}))
       if cur['connector'] == 'legatus' else None
     )
-    self.events.notify()
+    if did_append:
+      self.events.notify()
     if steer_ack and steer_ack.get('ok'):
       self._notify_control_waiters(pid)
     return {
@@ -2299,11 +2343,14 @@ class RegistryMixin(CompactionMixin):
         continue
       c.execute("UPDATE presence SET online=0, derived_status='offline' WHERE principal_id=?",
                 (r['principal_id'],))
+      self.events.append(c, 'presence', id=r['principal_id'], online=False, effective_status='offline')
+      went_offline += 1
+    # Task #329 N6: busy grace, work detail and a running steer are cleared only once the agent has been silent
+    # for twice the TTL, so a short gap that just flipped it offline does not wipe what it was doing.
+    for r in c.execute(DEFERRED_CLEAR_SQL, (now - 2 * ttl, BUSY_GRACE_META_PREFIX)).fetchall():
       self._clear_busy(r['principal_id'], c)
       self._clear_owner_work_detail(c, r['principal_id'])
       self._close_running_steer(c, r['principal_id'], now)
-      self.events.append(c, 'presence', id=r['principal_id'], online=False, effective_status='offline')
-      went_offline += 1
     return went_offline
 
   def sweep_derived_presence(self, c, now):
@@ -2416,7 +2463,7 @@ class RegistryMixin(CompactionMixin):
 
   def presence_view(self, pid):
     now = self.now()
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       r = self.db.conn.execute('SELECT * FROM presence WHERE principal_id=?', (pid,)).fetchone()
       if not r:
         return {'online': False, 'effective_status': 'offline', 'effective_since': None,
@@ -2554,7 +2601,7 @@ class RegistryMixin(CompactionMixin):
     return {k: row[k] for k in MODEL_CONFIG_FIELDS} if row is not None else None
 
   def model_config_view(self, pid):
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       row = self.db.conn.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone()
     return self._model_config_view(row)
 
@@ -3396,7 +3443,7 @@ class RegistryMixin(CompactionMixin):
 
   def usage_view(self, *, include_account_label=True):
     """One entry per non-empty pool, grouped by provider in display order."""
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       now = self.now()
       providers = {}
       all_pools = sorted(

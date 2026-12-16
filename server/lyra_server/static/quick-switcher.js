@@ -1,0 +1,260 @@
+// Search result labels are also used by quick-refs.js once the switcher opens.
+'use strict';
+
+function quickConvLabel(r) {
+  const c = S.convs.find((x) => x.id === r.conversation_id);
+  if (c) return convTitle(c);
+  return r.conversation_title || 'Conversation';
+}
+
+window.LyraQuickSwitcher = (() => {
+  // Quick switcher: queries of two characters or more also search message text (newest first).
+  function scheduleQuickMessages() {
+    const qs = S.qs;
+    clearTimeout(qs.msgTimer);
+    const q = $('qs-input').value.trim();
+    if (quickMode(q) === 'cmd' || !B.searchable(q, 2)) {
+      qs.msgSeq = (qs.msgSeq || 0) + 1;
+      if (qs.msgAbort) { qs.msgAbort.abort(); qs.msgAbort = null; }
+      qs.msgs = []; qs.msgQ = '';
+      return;
+    }
+    qs.msgTimer = setTimeout(() => runQuickMessages(q), 180);
+  }
+
+  async function runQuickMessages(q) {
+    const qs = S.qs;
+    const seq = qs.msgSeq = (qs.msgSeq || 0) + 1;
+    if (qs.msgAbort) qs.msgAbort.abort();
+    const ac = new AbortController();
+    qs.msgAbort = ac;
+    try {
+      const r = await api('GET', B.searchPath(q, { limit: 8 }), undefined, {}, { signal: ac.signal });
+      if (seq !== qs.msgSeq || !$('qs-dialog').open) return;
+      qs.msgs = r.results || [];
+      qs.msgQ = q;
+    } catch (_e) {
+      if (seq !== qs.msgSeq) return;
+      qs.msgs = []; qs.msgQ = q;
+    }
+    if (qs.msgAbort === ac) qs.msgAbort = null;
+    if ($('qs-input').value.trim() === q) renderQuick();
+  }
+
+  function quickMessageItems() {
+    const qs = S.qs;
+    const q = $('qs-input').value.trim();
+    if (!qs.msgs || !qs.msgs.length || qs.msgQ !== q) return [];
+    return qs.msgs.map((r) => {
+      const who = senderLabel(r.sender);
+      const where = quickConvLabel(r);
+      return { key: 'msg:' + r.id, kind: shortTime(r.created_at), message: r, query: q,
+        label: who === where ? who : `${who} in ${where}`, sub: B.plainExcerpt(r.snippet || r.excerpt || ''),
+        avatar: r.sender && r.sender.kind === 'agent' ? (agentById(r.sender.id) || r.sender) : null,
+        run: () => jumpToMessage(r.id, { convId: r.conversation_id }) };
+    });
+  }
+
+  function fuzzy(query, text) {
+    const q = query.toLowerCase().replace(/\s+/g, '');
+    const t = text.toLowerCase();
+    if (!q) return 1;
+    if (t.startsWith(q)) return 100 - t.length / 100;
+    const idx = t.indexOf(q);
+    if (idx !== -1) return 60 - idx / 10;
+    let ti = 0; let score = 0; let run = 0;
+    for (const ch of q) {
+      const at = t.indexOf(ch, ti);
+      if (at === -1) return 0;
+      run = at === ti ? run + 1 : 0;
+      score += 1 + run + (at === 0 || /[\s@._-]/.test(t[at - 1]) ? 3 : 0);
+      ti = at + 1;
+    }
+    return Math.min(50, score);
+  }
+
+  function quickItems() {
+    return jumpTargets().map(({ key, run, conv: c, agent, project, person, label }) => {
+      if (c) {
+        const group = B.isGroup(c);
+        const humanDm = c.kind === 'human_dm';
+        const peer = humanDm ? convHumanPeer(c) : null;
+        return { key, run,
+          kind: group ? `${groupKindLabel(c.kind)} chat` : (humanDm || (c.kind === 'agent_guest' && !B.isTeam(c))) ? 'Direct message' : 'Conversation',
+          label: peer ? `${peer.display_name}${peer.handle ? ' @' + peer.handle : ''}` : convTitle(c),
+          sub: c.last ? B.plainExcerpt(c.last.excerpt) : '', avatar: group ? null : (humanDm ? peer : convAgents(c)[0]) };
+      }
+      if (agent) return { key, run, kind: 'Agent', label: `${agent.display_name} @${agent.handle}`,
+        sub: activity(agent).label, avatar: agent };
+      if (person) return { key, run, kind: 'Person', label, sub: humanSharedText(null, person), avatar: person };
+      if (project) return { key, run, kind: 'Project', label: project.name, sub: stateLabel(PROJECT_STATES, project.status) };
+      return { key, run, kind: 'Section', label, sub: '' };
+    });
+  }
+
+  function quickRecentItems(all) {
+    if (!recentViews || !MOD.recent) return [];
+    const byKey = new Map();
+    for (const it of all) if (it.key && !byKey.has(it.key)) byKey.set(it.key, it);
+    const activeKey = MOD.recent.viewKey(currentView());
+    const entries = recentViews.list({
+      excludeKey: activeKey,
+      keep: (entry) => {
+        if (entry.type === 'section' && entry.id === 'servers') return false;
+        return resolveRecentItem(entry, byKey) != null;
+      },
+    });
+    const out = [];
+    for (const entry of entries) {
+      const item = resolveRecentItem(entry, byKey);
+      if (item) out.push(item);
+    }
+    return out;
+  }
+
+  // Task #258 R3: "#N" (exact IDs) and "/" (Senate commands, never for guests) come from the lazy quick-refs.js.
+  // Until the user moves, the highlight stays on row 0 so a late Message #N becomes the Enter target; after arrows,
+  // paging or a hover it follows its item.
+  let quickRefs = null;
+
+  function quickMode(q) {
+    if (q.startsWith('/') && !isGuest()) return 'cmd';
+    return /^#[0-9]*$/.test(q) ? 'id' : null;
+  }
+
+  function ensureQuickRefs() {
+    quickRefs = quickRefs || window.LyraQuickRefs || null;
+    if (quickRefs || !MOD.lazy) return Promise.resolve(quickRefs);
+    return MOD.lazy.load('quick-refs').then(() => (quickRefs = window.LyraQuickRefs || null));
+  }
+
+  function renderQuick() {
+    const q = $('qs-input').value.trim();
+    const mode = quickMode(q);
+    let recent = [];
+    let local = [];
+    let found = null;
+    if (mode) {
+      const ids = !quickRefs ? null : mode === 'cmd' ? { exact: quickRefs.commands(q), mentions: [] } : quickRefs.ids(q);
+      if (!ids) ensureQuickRefs().then(() => { if ($('qs-dialog').open) renderQuick(); }, () => {});
+      local = ids ? ids.exact : [];
+      found = ids ? ids.mentions : [];
+    } else if (!q) {
+      recent = quickRecentItems(S.qs.all);
+      const seen = new Set(recent.map((it) => it.key));
+      const rest = S.qs.all.filter((it) => !seen.has(it.key));
+      local = recent.concat(rest);
+    } else {
+      const scored = S.qs.all.map((it, i) => ({ it, s: fuzzy(q, it.label), i })).filter((x) => x.s > 0)
+        .sort((a, b) => b.s - a.s || a.i - b.i);
+      local = scored.map((x) => x.it);
+    }
+    S.qs.items = local.concat(found || quickMessageItems());
+    const total = S.qs.items.length;
+    const kept = S.qs.userMoved && S.qs.selKey ? S.qs.items.findIndex((it) => it.key === S.qs.selKey) : -1;
+    S.qs.sel = kept >= 0 ? kept : S.qs.userMoved ? S.qs.sel : 0;
+    S.qs.sel = total ? Math.max(0, Math.min(S.qs.sel, total - 1)) : 0;
+    if (kept >= 0) S.qs.page = B.pageForIndex(S.qs.sel, B.LIST_PAGE_SIZE);
+    $('qs-dialog').querySelector('.qs-hint').textContent = (mode && quickRefs?.hint[mode]) || 'Enter to open, arrows to move, Esc to close';
+    const paged = B.paginate(S.qs.items, S.qs.page || 1, B.LIST_PAGE_SIZE);
+    S.qs.page = paged.page;
+    const start = (paged.page - 1) * B.LIST_PAGE_SIZE;
+    if (paged.items.length && (S.qs.sel < start || S.qs.sel >= start + paged.items.length)) {
+      S.qs.sel = start;
+    }
+    const list = clear($('qs-list'));
+    let lastSec = null;
+    paged.items.forEach((it, offset) => {
+      const i = start + offset;
+      const sec = it.sec || (it.message ? 'messages' : (!q && recent.length ? (i < recent.length ? 'recent' : 'all') : null));
+      if (sec && sec !== lastSec) {
+        list.append(h('li', { class: 'qs-section', role: 'presentation', id: 'qs-' + sec,
+          text: { recent: 'Recent', all: 'All', exact: 'Exact ID', mentions: `Messages mentioning ${q}`, commands: 'Senate' }[sec]
+            || 'Messages' }));
+        lastSec = sec;
+      }
+      const li = h('li', { class: 'qs-item' + (it.message ? ' is-message' : ''), role: 'option', id: 'qs-opt-' + i,
+        'aria-selected': String(i === S.qs.sel), 'data-msg-id': it.message ? it.message.id : null,
+        'data-qs-key': it.key || null,
+        onclick: () => runQuick(i), onmousemove: () => { if (S.qs.sel !== i) quickMoveTo(i); } },
+        it.avatar ? avatar(it.avatar, 'sm') : h('span', { class: 'qs-icon', 'aria-hidden': 'true',
+          text: it.glyph || (it.message ? '#' : it.kind[0]) }),
+        h('span', { class: 'conv-text' }, h('span', { class: 'conv-title', text: it.label }),
+          it.sub ? (it.message ? snippetNode(it.sub, it.query, 'conv-excerpt') : h('span', { class: 'conv-excerpt', text: it.sub })) : null),
+        h('span', { class: it.code ? 'qs-kind is-cmd' : 'qs-kind', text: it.kind }));
+      list.append(li);
+    });
+    if (!total) {
+      list.append(h('li', { class: 'list-empty',
+        text: q === '#' ? 'Type a number after # to open that message, task, chat or project' : 'No matches' }));
+    }
+    renderPagerSlot('qs-pager', paged.page, paged.pages, total, B.LIST_PAGE_SIZE, 'Quick switcher pages',
+      (p) => {
+        S.qs.page = p;
+        S.qs.sel = (p - 1) * B.LIST_PAGE_SIZE;
+        S.qs.userMoved = true;
+        S.qs.selKey = S.qs.items[S.qs.sel]?.key || null;
+        const keep = !!B._hoverPaging;
+        renderQuick();
+        if (!keep) $('qs-input').focus({ preventScroll: true });
+      }, { compact: true, keepFocus: true });
+    S.qs.selKey = total ? S.qs.items[S.qs.sel].key || null : null;
+    $('qs-input').setAttribute('aria-activedescendant', total ? 'qs-opt-' + S.qs.sel : '');
+    const active = $('qs-opt-' + S.qs.sel);
+    if (active) active.scrollIntoView({ block: 'nearest' });
+  }
+
+  function openQuick() {
+    if (!S.board || $('main').hidden) return;
+    if (!isGuest() && !S.servers.loaded && !S.servers.loading) loadServers().catch(() => {});
+    const d = $('qs-dialog');
+    S.qs.all = quickItems();
+    S.qs.sel = 0;
+    S.qs.page = 1;
+    S.qs.userMoved = false;
+    ensureQuickRefs().catch(() => {});
+    scheduleQuickMessages();
+    renderQuick();
+    if (!d.open) d.showModal();
+    $('qs-input').focus({ preventScroll: true });
+  }
+
+  function runQuick(i) {
+    const it = S.qs.items[i];
+    $('qs-dialog').close();
+    if (it) it.run();
+  }
+
+  $('qs-dialog').addEventListener('click', (ev) => {
+    const d = $('qs-dialog');
+    if (ev.target !== d) return;
+    const r = d.getBoundingClientRect();
+    if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom
+      || (ev.clientX === 0 && ev.clientY === 0)) {
+      d.close();
+    }
+  });
+  $('qs-input').addEventListener('input', () => { S.qs.sel = 0; S.qs.page = 1; S.qs.userMoved = false; scheduleQuickMessages(); renderQuick(); });
+  // A user move: from now on the highlight follows this item when results change (Task #258 R3).
+  function quickMoveTo(i) {
+    const total = S.qs.items.length;
+    if (total) {
+      S.qs.sel = Math.max(0, Math.min(total - 1, i));
+      S.qs.page = B.pageForIndex(S.qs.sel, B.LIST_PAGE_SIZE);
+      S.qs.userMoved = true;
+      S.qs.selKey = S.qs.items[S.qs.sel].key || null;
+    }
+    renderQuick();
+  }
+
+  $('qs-input').addEventListener('keydown', (ev) => {
+    const step = { ArrowDown: 1, ArrowUp: -1, PageDown: B.LIST_PAGE_SIZE, PageUp: -B.LIST_PAGE_SIZE }[ev.key];
+    if (step) {
+      if (!S.qs.items.length && ev.key.startsWith('Page')) return;
+      ev.preventDefault();
+      quickMoveTo(S.qs.sel + step);
+    } else if (ev.key === 'Enter') { ev.preventDefault(); runQuick(S.qs.sel); }
+  });
+
+  return { openQuick, renderQuick, quickItems };
+})();

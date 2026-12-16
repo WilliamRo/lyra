@@ -253,14 +253,23 @@ button.senate-count:hover, .senate-count[aria-expanded="true"] { box-shadow: 0 0
 .hc-dais { fill: var(--consul-wash); stroke: color-mix(in srgb, var(--consul-gold) 50%, transparent); }
 .hc-floor { stroke: var(--line-strong); stroke-width: 1; }
 .hc-seat { cursor: pointer; outline: none; }
-.hc-dot { fill: var(--seat); stroke: var(--card); stroke-width: 1.5; }
-.hc-ini { fill: var(--seat-ink, light-dark(#ffffff, #16171a)); text-anchor: middle; font-weight: 650; pointer-events: none; }
-.hc-seat.is-off .hc-dot { fill: var(--card); stroke: var(--line-strong); stroke-dasharray: 2.5 2; }
-.hc-seat.is-off .hc-ini { fill: var(--muted); }
+/* Task #326: each seat wears the agent's own avatar (--av-bg / --av-fg set through the CSSOM from LyraAvatar.spec()) inside
+   a ring: the provider's colour for a Senator, gold for a Consul. A hairline in the card colour keeps a busy picture
+   apart from the ring. Offline: the face dims to grey inside a dashed muted ring, still recognisable. */
+.hc-dot { fill: var(--av-bg, var(--seat)); }
+.hc-ini { fill: var(--av-fg, var(--seat-ink, light-dark(#ffffff, #16171a))); text-anchor: middle; font-weight: 700; pointer-events: none; }
+.hc-seat.has-image .hc-dot { fill: var(--raised); }
+.hc-seat.has-image .hc-ini { visibility: hidden; }
+.hc-img { pointer-events: none; }
+.hc-seat:not(.has-image) .hc-img { visibility: hidden; }
+.hc-sep { fill: none; stroke: var(--card); stroke-width: 1; opacity: .9; pointer-events: none; }
+.hc-edge { fill: none; stroke: var(--seat); pointer-events: none; }
+.hc-seat.is-off .hc-face { filter: grayscale(1); opacity: .5; }
+.hc-seat.is-off .hc-edge { stroke: var(--line-strong); stroke-dasharray: 2.5 2; }
+.hc-seat.is-consul:not(.is-off) .hc-edge { stroke: var(--consul-gold); }
 .hc-halo { fill: none; stroke: var(--seat); stroke-width: 2.2; opacity: .5; }
 .hc-flag { fill: var(--warn); stroke: var(--card); stroke-width: 1.5; }
 .hc-crown { fill: var(--consul-coin); stroke: var(--consul-coin-rim); stroke-width: 1; stroke-linejoin: round; }
-.hc-seat.is-consul .hc-dot { stroke: var(--consul-coin-rim); }
 .hc-vacant { fill: none; stroke: var(--consul-gold); stroke-width: 1.5; stroke-dasharray: 3 3; }
 .hc-ring { fill: none; stroke: transparent; stroke-width: 2; }
 .hc-seat.is-hot .hc-ring { stroke: var(--line-strong); }

@@ -162,9 +162,13 @@
       : key === 'needs_input' || key === 'stalled' ? 'need' : 'idle';
   }
 
-  function seatInitials(a) {
+  // Task #326: a seat shows the agent's own avatar (LyraAvatar.spec(): its picture, else its colour and glyph or
+  // initials), the same face as in the roster and the chats. Without avatar.js the provider colour and initials stay.
+  function seatFace(a) {
+    const sp = MOD.av && MOD.av.spec ? MOD.av.spec(a) : null;
+    if (sp) return sp;
     const two = Array.from(String(a.display_name || a.handle || '')).filter((ch) => /[\p{L}\p{N}]/u.test(ch)).slice(0, 2);
-    return two.length ? two[0].toUpperCase() + (two[1] || '').toLowerCase() : '?';
+    return { bg: null, fg: null, text: two.length ? two[0].toUpperCase() + (two[1] || '').toLowerCase() : '?', image: null };
   }
 
   // The Senators without a Consul seat, grouped by provider: the named families first, then the others by name.
@@ -226,25 +230,43 @@
     return p;
   }
 
-  function seatNode(seat, r, fs) {
+  // The face (disc, glyph, picture) is drawn inside a ring: the provider's colour for a Senator, gold for a Consul,
+  // a dashed muted ring with a dimmed grey face when offline (senate.css). A picture is clipped by the chart's shared
+  // clip circle for its radius and shows once loaded; until then, and for good if it fails, the colour and glyph show.
+  function seatNode(seat, r, fs, clipId) {
     const { a, state } = seat;
     const consul = seat.role === 'consul';
+    const face = seatFace(a);
     const label = [a.display_name, consul ? 'Consul' : 'Senator', seat.label, activity(a).label].filter(Boolean).join(', ');
-    const g = svgEl('g', { class: `hc-seat hue-${seat.hue} is-${state}` + (consul ? ' is-consul' : ''), role: 'button', tabindex: -1,
-      'aria-label': label, 'data-seat-id': a.id, 'data-focus': 'seat-' + a.id, 'data-agent-avatar-id': a.id,
+    const img = face.image ? svgEl('image', { class: 'hc-img', href: face.image, x: fx(-r), y: fx(-r), width: fx(2 * r), height: fx(2 * r),
+      preserveAspectRatio: 'xMidYMid slice', 'clip-path': `url(#${clipId})` }) : null;
+    const g = svgEl('g', { class: `hc-seat hue-${seat.hue} is-${state}` + (consul ? ' is-consul' : ''),
+      role: 'button', tabindex: -1, 'aria-label': label, 'data-seat-id': a.id, 'data-focus': 'seat-' + a.id, 'data-agent-avatar-id': a.id,
       transform: `translate(${fx(seat.x)} ${fx(seat.y)})` },
     state === 'work' ? svgEl('circle', { class: 'hc-halo', r: fx(r + 4.2) }) : null,
-    svgEl('circle', { class: 'hc-dot', r: fx(r) }),
-    fs >= 5.5 ? svgEl('text', { class: 'hc-ini', y: fx(fs * .36), 'font-size': fx(fs) }, seatInitials(a)) : null,
+    svgEl('g', { class: 'hc-face' },
+      svgEl('circle', { class: 'hc-dot', r: fx(r) }),
+      svgEl('text', { class: 'hc-ini', y: fx(fs * .36), 'font-size': fx(fs) }, face.text),
+      img),
+    svgEl('circle', { class: 'hc-sep', r: fx(r - Math.max(1.6, r * .11) - .5) }),
+    svgEl('circle', { class: 'hc-edge', r: fx(r - Math.max(1.6, r * .11) / 2), 'stroke-width': fx(Math.max(1.6, r * .11)) }),
     state === 'need' ? svgEl('circle', { class: 'hc-flag', cx: fx(r * .74), cy: fx(-r * .74), r: fx(Math.max(2.4, r * .24)) }) : null,
     consul ? svgEl('path', { class: 'hc-crown', transform: `translate(0 ${fx(-r - 6 * r / 22)}) scale(${fx(r / 22)})`,
       d: 'M-6.5 3.2 L-6.5 -2.4 L-3.2 .8 L0 -4.4 L3.2 .8 L6.5 -2.4 L6.5 3.2 Z' }) : null,
     svgEl('circle', { class: 'hc-ring', r: fx(r + (state === 'work' ? 8.4 : 5)) }));
+    // The avatar's own colours, through the CSSOM (never a style attribute string): .hc-dot and .hc-ini read them.
+    if (face.bg) g.style.setProperty('--av-bg', face.bg);
+    if (face.fg) g.style.setProperty('--av-fg', face.fg);
+    if (img) {
+      // The colour and glyph stay until the picture has arrived: a slow or failing request never shows a blank seat.
+      img.addEventListener('load', () => { g.classList.add('has-image'); g.dataset.img = 'loaded'; }, { once: true });
+      img.addEventListener('error', () => { img.remove(); g.dataset.img = 'failed'; }, { once: true });
+    }
     seat.el = g;
     return g;
   }
 
-  // Rebuilt only when a seat, a name, a provider, a status or the stage width changes, so a quiet board refresh never
+  // Rebuilt only when a seat, a name, an avatar, a provider, a status or the stage width changes, so a quiet board refresh never
   // moves the keyboard or a hovered card (the roster's convention); focus returns to the same seat after a rebuild.
   function renderChamber() {
     if (!CH.built) return;
@@ -264,8 +286,9 @@
       if (last && last.hue === m.hue && last.label === m.label) last.n++;
       else groups.push({ hue: m.hue, label: m.label, n: 1 });
     }
-    const key = JSON.stringify([mqPhone.matches, multi, consuls.map((c) => [c.id, c.display_name, seatState(c)]),
-      members.map((m) => [m.a.id, m.a.display_name, m.hue, m.label, m.state])]);
+    // An avatar edit is a new key too, so a new picture or colour shows on the next board update.
+    const key = JSON.stringify([mqPhone.matches, multi, consuls.map((c) => [c.id, c.display_name, c.handle, c.avatar || null, seatState(c)]),
+      members.map((m) => [m.a.id, m.a.display_name, m.a.handle, m.a.avatar || null, m.hue, m.label, m.state])]);
     if (key === CH.key) { if (CH.hot) fillSeatCard(CH.hot); return; }
     CH.key = key;
     const stage = $('chamber-stage');
@@ -277,10 +300,13 @@
       'aria-label': `Seat chart: ${consuls.length} ${consuls.length === 1 ? 'Consul' : 'Consuls'} and ${n} ${n === 1 ? 'Senator' : 'Senators'}` },
     p.radii.map((r) => svgEl('path', { class: 'hc-tier', d: band(r) })),
     svgEl('path', { class: 'hc-dais', d: `M${p.cx - p.dais} ${p.cy} A${p.dais} ${p.dais} 0 0 1 ${p.cx + p.dais} ${p.cy} Z` }),
-    svgEl('path', { class: 'hc-floor', d: `M${fx(p.cx - p.out - 16)} ${p.cy + .5} H${fx(p.cx + p.out + 16)}` }));
-    const fs = p.sr * (p.compact ? .64 : .56);
+    svgEl('path', { class: 'hc-floor', d: `M${fx(p.cx - p.out - 16)} ${p.cy + .5} H${fx(p.cx + p.out + 16)}` }),
+    // One clip circle per seat radius, centred on the seat's own origin (each seat is translated into place).
+    svgEl('defs', {}, [['hc-clip-s', p.sr], ['hc-clip-c', p.coin]].map(([id, r]) => svgEl('clipPath', { id, clipPathUnits: 'userSpaceOnUse' },
+      svgEl('circle', { cx: 0, cy: 0, r: fx(r) })))));
+    const fs = p.sr * (p.compact ? .74 : .7);
     CH.seats = members.slice(0, p.slots.length).map((m, i) => Object.assign(m, p.slots[i], { role: 'senator' }));
-    for (const seat of CH.seats) svg.append(seatNode(seat, p.sr, fs));
+    for (const seat of CH.seats) svg.append(seatNode(seat, p.sr, fs, 'hc-clip-s'));
     // The rostrum: one place per Consul seat, a dashed ring while it is free.
     const places = multi ? CONSUL_SEATS : 1;
     for (let i = 0; i < places; i++) {
@@ -290,7 +316,7 @@
       const seat = { a: c, state: seatState(c), hue: 'consul', label: FAMILIES[agentProviderKey(c)]?.[1] || providerName(agentProviderKey(c)),
         role: 'consul', x, y, ang: i ? 89 : 91 };
       CH.seats.push(seat);
-      svg.append(seatNode(seat, p.coin, p.coin * .52));
+      svg.append(seatNode(seat, p.coin, p.coin * .66, 'hc-clip-c'));
     }
     if (CH.seats.length) CH.seats[0].el.setAttribute('tabindex', '0');
     // Each wedge is named along the rim where there is room; the legend beside the chart names them all.
@@ -321,7 +347,7 @@
       legend.append(
         h('div', { class: 'legend-block' }, h('h3', { class: 'chamber-cap', text: 'Seats by provider' }), stack,
           h('ul', { class: 'legend-list' }, groups.map((grp) => row('hue-' + grp.hue, grp.label, grp.n)))),
-        h('div', { class: 'legend-block' }, h('h3', { class: 'chamber-cap', text: 'Filled seats are present' }),
+        h('div', { class: 'legend-block' }, h('h3', { class: 'chamber-cap', text: 'Seat status' }),
           h('ul', { class: 'legend-list' }, SEAT_STATES.map(([state, text]) => row('is-' + state, text, count(state))))));
     }
     CH.over = CH.focus = CH.hot = null;

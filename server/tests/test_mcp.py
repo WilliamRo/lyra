@@ -1020,7 +1020,7 @@ class McpPhase1Tests(unittest.TestCase):
     self.assertTrue(pipe_resp.startswith('HTTP/1.1 403 '), pipe_resp)
     self.assertIn('connection: close\r\n', pipe_resp.lower())
     self.assertEqual(pipe_resp.count('HTTP/1.1 '), 1, pipe_resp)
-    self.assertNotIn('501', pipe_resp)
+    self.assertNotIn('HTTP/1.1 501', pipe_resp)       # not a bare '501': the build stamp header can contain it
 
     # Normal keep-alive reuse works when the request body IS consumed.
     conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
@@ -1615,7 +1615,7 @@ class McpPhase1Tests(unittest.TestCase):
   def test_v28_to_v29_migration_and_backup_allowlist(self):
     for tbl in ('oauth_clients', 'oauth_pending_authorizations', 'oauth_auth_codes', 'oauth_refresh_tokens'):
       self.assertIn(tbl, backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 45)
+    self.assertEqual(SCHEMA_VERSION, 46)
 
     data_dir = Path(tmpdir())
     self.addCleanup(shutil.rmtree, data_dir, True)
@@ -2184,6 +2184,31 @@ class McpPhase1Tests(unittest.TestCase):
 
   # --- 12. get_me, list_teammates, timeline & task writes isolation -----
 
+  def test_get_me_follows_appointments_on_the_same_bearer(self):
+    _d, settings, _clock, app, base = self._boot()
+    jar, _ = self._login_owner(base, settings)
+    _, token, agent = self._dcr_to_token(base, app, settings, owner_jar=jar, client_name='Roles', handle='role-mcp')
+
+    def me():
+      return self._call_tool(base, token['access_token'], 'get_me')[2]['result']['structuredContent']
+
+    member = me()
+    self.assertIsNone(member['principal']['role'])
+    self.assertEqual((member['current_role'], member['effective_roles']), ('member', ['member']))
+    for key in ('charter_tiers', 'charters', 'role_policies'):
+      self.assertEqual(member[key], [])
+    app.appoint_consul(agent['id'])
+    consul = me()
+    self.assertEqual((consul['principal']['role'], consul['current_role']), ('consul', 'consul'))
+    self.assertEqual(consul['effective_roles'], ['member', 'senator', 'consul'])
+    self.assertEqual(consul['charter_tiers'], ['senator'])
+    app.dismiss_consul(agent['id'])
+    senator = me()
+    self.assertEqual(senator['current_role'], 'senator')
+    self.assertEqual(senator['effective_roles'], ['member', 'senator'])
+    for key in ('charter_tiers', 'charters', 'role_policies'):
+      self.assertEqual(senator[key], consul[key])
+
   def test_mcp_identity_teammates_and_task_execution_isolation(self):
     _d, settings, clock, app, base = self._boot()
     jar, _ = self._login_owner(base, settings)
@@ -2211,9 +2236,11 @@ class McpPhase1Tests(unittest.TestCase):
       self.assertNotIn(forbidden_top, me)
     for forbidden_pres in ('host', 'instance_id', 'host_metrics', 'model_catalog'):
       self.assertNotIn(forbidden_pres, me['presence'])
-    self.assertEqual(me['effective_roles'], ['senator'])
-    self.assertIn('charters', me)
-    self.assertIn('role_policies', me)
+    self.assertEqual(me['current_role'], 'senator')
+    self.assertEqual(me['effective_roles'], ['member', 'senator'])
+    self.assertEqual(me['charter_tiers'], ['senator'])
+    self.assertEqual([ch['tier'] for ch in me['charters']], ['senator'])
+    self.assertEqual([p['role'] for p in me['role_policies']], ['senator'])
 
     # list_teammates: strips 'host' from every entry
     tm = self._call_tool(base, bsen, 'list_teammates')[2]['result']['structuredContent']['teammates']

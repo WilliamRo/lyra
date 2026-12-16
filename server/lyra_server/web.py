@@ -13,6 +13,7 @@ from pathlib import PurePosixPath
 import re
 import socket
 import ssl
+import time
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .attachments import FILE_TYPES, _SHA256_RE, file_upload, thumbnail_filename
@@ -53,6 +54,26 @@ BROWSER = 'browser'    # session identity only; Owner and guest cookie sessions
 ADMIN_API = 'admin_api'
 MAX_REPLAY_EVENTS = 500
 GUEST_TICK_SEC = 25     # Task #259 B: a quiet guest stream ticks this often (clients wait 60 s, proxies idle out at 60 s)
+OWNER_TICK_SEC = 15.0   # the owner stream's tick (the board's watchdog waits 30 s)
+SSE_AUTH_EVERY = 30.0   # Task #329 N8: the owner stream re-reads its session this often, or at once on a sign-out
+SSE_SEND_TIMEOUT = 30   # Task #329 N2: a write blocked this long means a dead peer
+
+
+def _sse_socket(sock):
+  """Task #329 N2: keepalive and a send timeout, so a half-dead peer frees its stream thread."""
+  try:
+    sock.settimeout(SSE_SEND_TIMEOUT)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+  except (OSError, ValueError):
+    return
+  for name, value in (('TCP_KEEPIDLE', 30), ('TCP_KEEPALIVE', 30), ('TCP_KEEPINTVL', 10), ('TCP_KEEPCNT', 3),
+                      ('TCP_USER_TIMEOUT', SSE_SEND_TIMEOUT * 1000)):
+    opt = getattr(socket, name, None)
+    if opt is not None:
+      try:
+        sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+      except OSError:
+        pass
 
 
 def _parse_sse_cursor(raw_last, oldest, latest, *, enforce_cap=False):
@@ -562,7 +583,7 @@ def h_board(ctx):
       data = shape.board_slice(data)
     ctx.revalidate = True
     return data
-  with ctx.app.db.lock:
+  with ctx.app.db.read():
     board = board_view(ctx, compact)
     if compact:
       shape = CompactSnapshot()
@@ -595,7 +616,7 @@ def h_bootstrap(ctx):
   tab_ids = [] if ctx.is_guest else _int_list(q.get('tab_ids'), limit=8)
   active_ids = ([cid] if cid else []) + tab_ids
   include_archived = q.get('include_archived') == '1'
-  with ctx.app.db.lock:
+  with ctx.app.db.read():
     board = board_view(ctx, q.get('compact') == '1')
     convs = board.pop('conversations') if ctx.is_guest else conversation_list(ctx)
     if include_archived:
@@ -676,7 +697,7 @@ def h_invite_new(ctx):
 
 @route('GET', r'/api/v1/senate', ADMIN)
 def h_senate_get(ctx):
-  with ctx.app.db.lock:
+  with ctx.app.db.read():
     return {
       **ctx.app._consuls_payload(),
       'senators': ctx.app.senators_view(),
@@ -954,7 +975,7 @@ def h_cleanup(ctx):
   return ctx.app.cleanup_storage(
     action=b.get('action') or 'all',
     keep_backups=_int(b.get('keep_backups')) or 5,
-    event_days=_int(b.get('event_days')) or 7,
+    event_days=_int(b.get('event_days')) or None,     # Task #329: default to the retention setting
   )
 
 
@@ -976,6 +997,15 @@ def h_project_detail(ctx, pid):
     raise ApiError(404, 'no_project', 'unknown project')
   ctx.revalidate = True
   return {'project': projects[0]}
+
+
+@route('GET', r'/api/v1/tasks/(\d{1,19})', BROWSER)
+def h_task_detail(ctx, tid):
+  tid = int(tid)
+  if tid > 2**63 - 1:
+    raise ApiError(404, 'no_task', 'unknown task')
+  ctx.revalidate = True
+  return {'task': ctx.app.task_detail(tid, ctx.principal)}
 
 
 @route('GET', r'/api/v1/projects/(\d+)/quotas', EITHER)
@@ -1161,8 +1191,9 @@ def h_task_history(ctx, tid):
 
 @route('GET', r'/api/v1/tasks/(\d+)/timeline', SHARED)
 def h_task_timeline(ctx, tid):
-  return (ctx.app.guest_task_timeline(ctx.principal, int(tid)) if ctx.is_guest
-          else ctx.app.task_timeline(int(tid), viewer=ctx.principal, include_all=ctx.can_read_all))
+  with ctx.app.db.read():             # Task #329: one snapshot, without db.lock
+    return (ctx.app.guest_task_timeline(ctx.principal, int(tid)) if ctx.is_guest
+            else ctx.app.task_timeline(int(tid), viewer=ctx.principal, include_all=ctx.can_read_all))
 
 
 @route('POST', r'/api/v1/tasks/(\d+)/gantt-corrections', EITHER)
@@ -1242,7 +1273,7 @@ def h_convs(ctx):
       res['conversations'] = [shape.conversation(c) for c in res['conversations']]
       res['principals'] = shape.principals
     return res
-  with ctx.app.db.lock:
+  with ctx.app.db.read():
     conversations = conversation_list(ctx)
     extra = {}
     if scope in ('recent', 'archived'):
@@ -2010,6 +2041,7 @@ GUEST_SHELL_API = frozenset((
   h_agent_me, h_self_avatar, h_self_picture, h_projects, h_project_detail, h_avatar, h_convs,
   h_conv_get, h_conv_msgs, h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline,
   h_image, h_attachment_limits, h_read, h_conv_send, h_guest_shell_logout,
+  h_react_add, h_react_del,           # Task #335: joined-org reactions from a trusted Home
 ))
 GUEST_SHELL_CORS_HANDLERS = GUEST_SHELL_API | frozenset((h_guest_shell_login,))
 
@@ -2430,6 +2462,9 @@ class Handler(BaseHTTPRequestHandler):
           ctx.authenticate(auth, method, touch=not passive)
         # Keep the grant check and the JSON read in one snapshot. Image and avatar reads manage locking internally.
         guard = ctx.app.db.lock if ctx.is_guest and method == 'GET' and fn not in (h_image, h_avatar) else nullcontext()
+        if ctx.is_guest and fn is h_task_detail:
+          # Keep grants, task data and the final guest projection on the same WAL reader.
+          guard = ctx.app.db.read()
         guest = ctx.is_guest or fn in (h_guest_login, h_guest_signup, h_guest_reset, h_guest_shell_login)
         with guard, guest_redact.projection(ctx.app.db) if guest else nullcontext() as mask:
           if ctx.guest_api and method == 'GET' and fn not in (h_image, h_avatar):
@@ -2518,10 +2553,20 @@ class Handler(BaseHTTPRequestHandler):
       else:
         token, auth_mode = ctx.cookie(), 'cookie'
       stream = GuestStream(app, ctx.principal, token, resume2, auth_mode=auth_mode)
-      with app.db.lock:
-        latest = app.events.latest_id()
-        oldest = app.events.oldest_id() if resume2 else None
-        stream.prime(getattr(app.events, 'session_seq', None))
+      # Task #329: the session sequence is read before the snapshot opens, so a sign-out that lands meanwhile is
+      # never cached as current; if it moved, the snapshot is taken again before anything is sent.
+      primed = False
+      for _ in range(5):
+        s_seq = getattr(app.events, 'session_seq', None)
+        with app.db.read():
+          latest = app.events.latest_id()
+          oldest = app.events.oldest_id() if resume2 else None
+          stream.prime(s_seq)
+        if getattr(app.events, 'session_seq', None) == s_seq:
+          primed = True
+          break
+      if not primed:                      # sessions kept changing: send nothing; the browser retries in a second
+        return self._json(503, {'error': 'busy', 'message': 'sessions are changing; retry'}, extra={'Retry-After': '1'})
       raw = self.headers.get('Last-Event-ID') or q.get('last')
       if resume2:
         last, reset_reason = _parse_sse_cursor(raw, oldest, latest, enforce_cap=True)
@@ -2537,8 +2582,14 @@ class Handler(BaseHTTPRequestHandler):
       self.close_connection = True
       self._headers(200, 'text/event-stream; charset=utf-8', None,
                     {'X-Accel-Buffering': 'no', 'Connection': 'close'}, cache='no-store')
+      _sse_socket(self.connection)
       replay_target = None
+      last_write, due = time.monotonic(), False
       try:
+        if not stream.active:             # the session ended before the stream started
+          self.wfile.write(b'event: signed-out\ndata: {}\n\n')
+          self.wfile.flush()
+          return
         if not resume2:
           self.wfile.write(b'retry: 3000\nevent: workspace\ndata: {}\n\n')
         else:
@@ -2588,18 +2639,26 @@ class Handler(BaseHTTPRequestHandler):
               wrote = True
             if wrote:
               self.wfile.flush()
+              last_write = time.monotonic()
           elif replay_target is not None:
             done_id = max(last, replay_target)
             last = done_id
             replay_target = None
             self._write_replay_end(done_id)
             self.wfile.flush()
-          elif not app.events.wait(last, GUEST_TICK_SEC, session_seq=s_seq):
+            last_write = time.monotonic()
+          elif not app.events.wait(last, max(0.1, GUEST_TICK_SEC - (time.monotonic() - last_write)), session_seq=s_seq):
             if self.server.stopping or getattr(app.events, 'closed', False) is True or guest_sse_slot_cancelled(slot):
               return
+            due = True                        # the wait ran out: a tick interval since the last write
+          # Task #329 N2: tick whenever nothing went out for a tick interval, even while events this guest
+          # cannot see keep waking the loop.
+          if due or time.monotonic() - last_write >= GUEST_TICK_SEC:
+            due = False
             tick_data = json.dumps({'ts': round(app.now(), 3)})
             self.wfile.write(f'event: tick\ndata: {tick_data}\n\n'.encode('utf-8'))
             self.wfile.flush()
+            last_write = time.monotonic()
       except (BrokenPipeError, ConnectionResetError, OSError):
         pass
     finally:
@@ -2622,7 +2681,7 @@ class Handler(BaseHTTPRequestHandler):
     q = ctx.query()
     resume2 = q.get('resume') == '2'
     raw_last = self.headers.get('Last-Event-ID') or q.get('last')
-    with app.db.lock:
+    with app.db.read():
       latest = app.events.latest_id()
       oldest = app.events.oldest_id()
     last, reset_reason = _parse_sse_cursor(raw_last, oldest, latest, enforce_cap=resume2)
@@ -2630,6 +2689,7 @@ class Handler(BaseHTTPRequestHandler):
     self._headers(200, 'text/event-stream; charset=utf-8', None,
                   {'X-Accel-Buffering': 'no', 'Connection': 'close'}, cache='no-cache')
     replay_target = None
+    _sse_socket(self.connection)
     try:
       self.wfile.write(b'retry: 3000\n\n')
       if reset_reason:
@@ -2640,13 +2700,34 @@ class Handler(BaseHTTPRequestHandler):
         else:
           replay_target = latest
       self.wfile.flush()
+      last_write, due = time.monotonic(), False
+      auth_seq, auth_at, auth_expires = None, float('-inf'), float('inf')
       while not self.server.stopping:
         s_seq = getattr(app.events, 'session_seq', None)
-        if not app.user_for_cookie(ctx.cookie(), touch=False):
-          self.wfile.write(b'event: signed-out\ndata: {}\n\n')
+        # Task #329 N8: the session is re-read every SSE_AUTH_EVERY, at once after notify_sessions() (a sign-out or
+        # revocation), and once its idle deadline has passed.
+        if s_seq != auth_seq or time.monotonic() - auth_at >= SSE_AUTH_EVERY or \
+            (auth_expires != float('inf') and app.now() >= auth_expires):
+          row = app.user_for_cookie(ctx.cookie(), touch=False)
+          if not row:
+            self.wfile.write(b'event: signed-out\ndata: {}\n\n')
+            self.wfile.flush()
+            return None
+          auth_seq, auth_at = s_seq, time.monotonic()
+          try:
+            auth_expires = float(row['expires_at'])
+          except (TypeError, ValueError, KeyError, IndexError):
+            auth_expires = float('inf')
+        # Task #329 N2: tick whenever nothing went out for a tick interval, even while events this viewer
+        # cannot see keep waking the loop (after the session check, so an expired session hears signed-out).
+        if due or time.monotonic() - last_write >= OWNER_TICK_SEC:
+          due = False
+          tick_data = json.dumps({'ts': round(app.now(), 3)})
+          self.wfile.write(f'event: tick\ndata: {tick_data}\n\n'.encode('utf-8'))
           self.wfile.flush()
-          return None
+          last_write = time.monotonic()
         batch = app.events.since(last, max_id=replay_target, cached=True)
+        wrote = False
         for ev in batch:
           last = ev['id']
           payload = ev.get('payload') or {}
@@ -2663,26 +2744,23 @@ class Handler(BaseHTTPRequestHandler):
                 and isinstance(payload.get('bullets'), list)):
               out_ev = dict(ev, payload=dict(payload, bullets=strip_owner_bullet_fields(payload['bullets'])))
             self._write_event(out_ev)
+            wrote = True
         if replay_target is not None and (not batch or last >= replay_target):
           done_id = max(last, replay_target)
           last = done_id
           replay_target = None
           self._write_replay_end(done_id)
           self.wfile.flush()
+          last_write = time.monotonic()
           continue
-        if batch:
+        if wrote:
           self.wfile.flush()
-          continue
-        if not app.events.wait(last, 15.0, session_seq=s_seq):
+          last_write = time.monotonic()
+        if not batch and not app.events.wait(last, max(0.1, OWNER_TICK_SEC - (time.monotonic() - last_write)),
+                                             session_seq=s_seq):
           if self.server.stopping or getattr(app.events, 'closed', False) is True:
             return None
-          if not app.user_for_cookie(ctx.cookie(), touch=False):
-            self.wfile.write(b'event: signed-out\ndata: {}\n\n')
-            self.wfile.flush()
-            return None
-          tick_data = json.dumps({'ts': round(app.now(), 3)})
-          self.wfile.write(f'event: tick\ndata: {tick_data}\n\n'.encode('utf-8'))
-          self.wfile.flush()
+          due = True                          # the wait ran out: a tick interval since the last write
     except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
       return None
     except Exception:  # noqa: BLE001 - e.g. database closed during shutdown
@@ -2715,6 +2793,7 @@ class Handler(BaseHTTPRequestHandler):
 class LyraHTTPServer(ThreadingHTTPServer):
   daemon_threads = True
   allow_reuse_address = True
+  request_queue_size = 128          # Task #329 N9: a reconnect burst after a restart fits in the listen backlog
 
   def __init__(self, app):
     s = app.settings

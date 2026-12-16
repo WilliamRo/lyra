@@ -100,6 +100,22 @@ class ConnectorRoundTrip(ServerCase):
     checkin(False)
     self.assertEqual(json.loads(settings.read_text(encoding='utf-8')), ['b', 'high'])
 
+  def test_my_roles_cli_passes_through_consul_role_and_visible_charters(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'role-cli')
+    self.api(owner, 'POST', 'senate/consuls', {'principal_id': agent.pid})
+    self.addCleanup(owner.call, 'DELETE', f'/api/v1/senate/consuls/{agent.pid}')
+    store.write_json(store.config_path(agent.handle), {'server_url': self.base})
+    store.write_json(store.creds_path(agent.handle), {'token': agent.token})
+    result = subprocess.run([sys.executable, '-B', str(CONNECTOR / 'lyra_link.py'), 'my-roles', agent.handle],
+                            capture_output=True, text=True, timeout=15)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    roles = json.loads(result.stdout)
+    self.assertEqual(roles, self.api(agent, 'GET', 'me/roles'))
+    self.assertEqual(roles['current_role'], 'consul')
+    self.assertEqual(roles['effective_roles'], ['member', 'senator', 'consul'])
+    self.assertEqual(roles['charter_tiers'], ['senator'])
+
   def test_connector_prints_group_dump_hint_verbatim(self):
     owner = self.owner()
     _, invite = owner.call('POST', '/api/v1/admin/invites', {'display_name':'Guard','handle':'guard-cli'})

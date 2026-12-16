@@ -1,5 +1,6 @@
 # =============================================================================
-# db.py: Single-connection SQLite (WAL) with a process lock and migrations.
+# db.py: SQLite (WAL): one write connection behind a process lock, a small pool of read-only
+# connections for reads (Task #329), and migrations.
 # =============================================================================
 
 from contextlib import contextmanager
@@ -16,7 +17,8 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 45
+SCHEMA_VERSION = 46
+READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
   'ON pools(provider, account_key) WHERE account_key IS NOT NULL'
@@ -222,26 +224,69 @@ def _schema_sql():
   return resources.files('lyra_server').joinpath('schema.sql').read_text('utf-8')
 
 
+class _ThreadLock:
+  """db.lock: a re-entrant lock that knows whether the calling thread holds it (Task #329)."""
+
+  def __init__(self, tls):
+    self._lock = threading.RLock()
+    self._tls = tls
+
+  def acquire(self, blocking=True, timeout=-1):
+    if not self._lock.acquire(blocking, timeout):
+      return False
+    self._tls.locks = getattr(self._tls, 'locks', 0) + 1
+    return True
+
+  def release(self):
+    self._tls.locks -= 1
+    self._lock.release()
+
+  __enter__ = acquire
+
+  def __exit__(self, *exc):
+    self.release()
+
+  def held(self):
+    return getattr(self._tls, 'locks', 0) > 0
+
+  _is_owned = held                    # the RLock spelling, for callers (and tests) that use it
+
+
 class Database:
-  """Serialize all access through one connection; every call is short."""
+  """Writes serialize through one connection under db.lock; reads use read-only WAL connections.
+
+  Task #329: with self.db.read() as c gives one consistent snapshot on a pooled read-only connection without
+  db.lock, so a long board read no longer stalls writers, heartbeats or SSE. Rules, per thread:
+    - inside tx(), or while holding db.lock, reads (read(), one(), all(), conn) use the write connection, so the
+      thread sees its own uncommitted writes;
+    - inside read(), nested read(), one(), all() and conn reuse that connection and snapshot;
+    - tx() inside read() raises RuntimeError;
+    - one() and all() elsewhere take a pooled connection for the one statement.
+  Never hold read() across events.wait(), sleeps or network writes: an open snapshot pins the WAL.
+  An in-memory database has one connection, so every read takes db.lock as before.
+  """
 
   def __init__(self, path, *, clock=time.time, shell_days=90):
     self.path = Path(path)
-    self.path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-      os.chmod(self.path.parent, 0o700)
-    except OSError:
-      pass
-    self.lock = threading.RLock()
+    self._file_backed = str(path) != ':memory:'
+    if self._file_backed:
+      self.path.parent.mkdir(parents=True, exist_ok=True)
+      try:
+        os.chmod(self.path.parent, 0o700)
+      except OSError:
+        pass
+    self._tls = threading.local()
+    self.lock = _ThreadLock(self._tls)
+    self._pool_lock = threading.Lock()
+    self._pool_cv = threading.Condition(self._pool_lock)
+    self._read_idle = []
+    self._read_all = []
+    self._leased = 0                  # read connections out right now; close() waits for them
+    self._closed = False
+    self._trace = None
+    self._ro_uri = self.path.resolve().as_uri() + '?mode=ro' if self._file_backed else None
     self.cache_token = secrets.token_hex(8)
-    self.conn = sqlite3.connect(
-      str(self.path), check_same_thread=False, isolation_level=None, timeout=30,
-    )
-    self.conn.row_factory = sqlite3.Row
-    self.conn.execute('PRAGMA journal_mode=WAL')
-    self.conn.execute('PRAGMA foreign_keys=ON')
-    self.conn.execute('PRAGMA synchronous=NORMAL')
-    self.conn.execute('PRAGMA busy_timeout=5000')
+    self._write_conn = self._open_writer()
     try:
       os.chmod(self.path, 0o600)
     except OSError:
@@ -249,8 +294,59 @@ class Database:
     try:
       self._migrate(clock, shell_days)
     except BaseException:
-      self.conn.close()
+      self._write_conn.close()
       raise
+
+  def _open_writer(self):
+    c = sqlite3.connect(
+      str(self.path) if self._file_backed else ':memory:', check_same_thread=False, isolation_level=None, timeout=30,
+    )
+    c.row_factory = sqlite3.Row
+    c.execute('PRAGMA journal_mode=WAL')
+    c.execute('PRAGMA foreign_keys=ON')
+    c.execute('PRAGMA synchronous=NORMAL')
+    c.execute('PRAGMA busy_timeout=5000')
+    # Sorts and temporary B-trees (an index build on a large table, a big read) stay in memory: under systemd
+    # ProtectSystem=strict the temp directories and the working directory are read-only.
+    c.execute('PRAGMA temp_store=MEMORY')
+    if self._trace is not None:
+      c.set_trace_callback(self._trace)
+    return c
+
+  def _end_failed_tx(self):
+    """After a failed write, under db.lock: roll back (once more if that fails), and if the connection is still
+    inside the transaction, close it so SQLite discards the uncommitted rows, then open a clean one.
+
+    SQLite may already have rolled back by itself (a disk I/O error, a full disk); nothing here raises, so the
+    caller's own error is the one that propagates.
+    """
+    c = self._write_conn
+    for _ in range(2):
+      if not c.in_transaction:
+        return
+      try:
+        c.execute('ROLLBACK')
+      except sqlite3.Error:
+        pass
+    if not c.in_transaction:
+      return
+    log.error('ROLLBACK failed twice; replacing the write connection to discard the open transaction')
+    try:
+      c.close()
+    except sqlite3.Error:
+      pass
+    if not self._file_backed:
+      return                          # an in-memory database ends with its only connection
+    try:
+      self._write_conn = self._open_writer()
+    except sqlite3.Error:
+      log.exception('could not reopen the write connection; writes will fail until restart')
+
+  @property
+  def conn(self):
+    """The connection this thread should use: its read() connection inside read(), else the write connection."""
+    reads = getattr(self._tls, 'reads', None)
+    return reads[-1] if reads else self._write_conn
 
   # --- schema --------------------------------------------------------------
 
@@ -785,6 +881,9 @@ COMMIT;""")
       if v == 44:
         self._migrate_v45(clock(), shell_days)
         v = 45
+      if v == 45:
+        self._migrate_v46()
+        v = 46
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -922,6 +1021,15 @@ COMMIT;""")
       migrate_guest_origins(c, now, shell_days)
       c.execute("UPDATE meta SET value='45' WHERE key='schema_version'")
 
+  def _migrate_v46(self):
+    """Task #329: indexes for bounded event pruning and for clearing finished progress payloads (additive only)."""
+    ddl = _schema_sql().split('-- Retention v46 begin', 1)[1].split('-- Retention v46 end', 1)[0]
+    with self.tx() as c:
+      for statement in ddl.split(';'):
+        if statement.strip():
+          c.execute(statement)
+      c.execute("UPDATE meta SET value='46' WHERE key='schema_version'")
+
   def _migrate_v42(self):
     ddl = _schema_sql().split('-- Skills v42 begin', 1)[1].split('-- Skills v42 end', 1)[0]
     self.conn.executescript('BEGIN IMMEDIATE;' + ddl + "UPDATE meta SET value='42' WHERE key='schema_version'; COMMIT;")
@@ -972,30 +1080,172 @@ COMMIT;""")
 
   # --- access --------------------------------------------------------------
 
+  def _state(self):
+    t = self._tls
+    if not hasattr(t, 'reads'):
+      t.reads, t.tx = [], 0
+    return t
+
+  def _open_reader(self):
+    c = sqlite3.connect(self._ro_uri, uri=True, check_same_thread=False, isolation_level=None, timeout=30)
+    c.row_factory = sqlite3.Row
+    c.execute('PRAGMA query_only=ON')
+    c.execute('PRAGMA busy_timeout=5000')
+    c.execute('PRAGMA temp_store=MEMORY')
+    if self._trace is not None:
+      c.set_trace_callback(self._trace)
+    return c
+
+  def _take_reader(self):
+    """An idle read connection, a new one while the pool has room, or None (the caller uses the write connection)."""
+    with self._pool_lock:
+      if self._closed:
+        raise sqlite3.ProgrammingError('Cannot operate on a closed database.')
+      if self._read_idle:
+        c = self._read_idle.pop()
+      elif len(self._read_all) >= READ_POOL_MAX:
+        return None
+      else:
+        c = self._open_reader()
+        self._read_all.append(c)
+      self._leased += 1
+      return c
+
+  def _give_reader(self, c, healthy=True):
+    """Return a leased reader; one left inside a transaction (or returned after close()) is closed, not pooled."""
+    healthy = healthy and not c.in_transaction
+    with self._pool_lock:
+      self._leased -= 1
+      keep = healthy and not self._closed
+      if keep:
+        self._read_idle.append(c)
+      elif c in self._read_all:
+        self._read_all.remove(c)
+      self._pool_cv.notify_all()
+    if not keep:
+      try:
+        c.close()
+      except sqlite3.Error:
+        pass
+
+  def _shares_write_conn(self, t):
+    held = getattr(self.lock, 'held', None)     # a lock swapped in without held() keeps the old, locked reads
+    return t.tx > 0 or held is None or held() or not self._file_backed
+
+  @contextmanager
+  def read(self):
+    """One consistent snapshot; yields the connection (see the class rules)."""
+    t = self._state()
+    if t.reads:
+      t.reads.append(t.reads[-1])
+      try:
+        yield t.reads[-1]
+      finally:
+        t.reads.pop()
+      return
+    c = None if self._shares_write_conn(t) else self._take_reader()
+    if c is None:
+      with self.lock:
+        t.reads.append(self._write_conn)
+        try:
+          yield self._write_conn
+        finally:
+          t.reads.pop()
+      return
+    t.reads.append(c)
+    healthy = True
+    try:
+      c.execute('BEGIN')
+      try:
+        yield c
+      finally:
+        try:
+          c.execute('ROLLBACK')          # read-only: ends the snapshot
+        except sqlite3.Error:            # never mask the body's own exception; the reader is dropped below
+          healthy = False
+    finally:
+      t.reads.pop()
+      self._give_reader(c, healthy)
+
+  @contextmanager
+  def _reader(self):
+    t = self._state()
+    if t.reads:
+      yield t.reads[-1]
+      return
+    c = None if self._shares_write_conn(t) else self._take_reader()
+    if c is None:
+      with self.lock:
+        yield self._write_conn
+      return
+    try:
+      yield c
+    finally:
+      self._give_reader(c)
+
   @contextmanager
   def tx(self):
     """Exclusive write transaction; yields the connection."""
+    t = self._state()
+    if t.reads:
+      raise RuntimeError('db.tx() inside db.read(): start the write outside the read snapshot')
     with self.lock:
-      self.conn.execute('BEGIN IMMEDIATE')
+      self._write_conn.execute('BEGIN IMMEDIATE')
+      t.tx += 1
       try:
-        yield self.conn
+        yield self._write_conn
       except BaseException:
-        self.conn.execute('ROLLBACK')
+        self._end_failed_tx()           # never raises: the original error is the one to propagate
         raise
       else:
-        self.conn.execute('COMMIT')
+        self._write_conn.execute('COMMIT')
+      finally:
+        t.tx -= 1
 
   def one(self, sql, args=()):
-    with self.lock:
-      return self.conn.execute(sql, args).fetchone()
+    with self._reader() as c:
+      cur = c.execute(sql, args)
+      try:
+        return cur.fetchone()
+      finally:
+        cur.close()
 
   def all(self, sql, args=()):
-    with self.lock:
-      return self.conn.execute(sql, args).fetchall()
+    with self._reader() as c:
+      return c.execute(sql, args).fetchall()
 
-  def close(self):
+  def set_trace_callback(self, callback):
+    """Trace every statement on every connection, the read pool included (tests, diagnostics); None stops."""
+    with self._pool_lock:
+      self._trace = callback
+      conns = [self._write_conn, *self._read_all]
+    for c in conns:
+      c.set_trace_callback(callback)
+
+  def read_pool_size(self):
+    """(open, idle) read connections, for tests and diagnostics."""
+    with self._pool_lock:
+      return len(self._read_all), len(self._read_idle)
+
+  def close(self, drain_timeout=5.0):
+    """Close the write connection and the idle readers, waiting up to drain_timeout for leased readers.
+
+    A reader still leased after that stays open for its caller and is closed when it comes back.
+    """
+    with self._pool_lock:
+      self._closed = True
+      deadline = time.monotonic() + drain_timeout
+      while self._leased > 0 and self._pool_cv.wait(max(0.0, deadline - time.monotonic())):
+        pass
+      readers, self._read_idle = self._read_idle, []
+      self._read_all = [c for c in self._read_all if c not in readers]
+    for c in readers:
+      try:
+        c.close()
+      except sqlite3.Error:
+        pass
     with self.lock:
-      self.conn.close()
+      self._write_conn.close()
 
 
 def loads(text, default=None):

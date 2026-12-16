@@ -138,7 +138,7 @@ class GuestApiTests(ServerCase):
 
   def test_closed_catalog_no_agent_presence_no_ambient_cookie_or_unlisted_routes(self):
     self.activate()
-    for method, path in (('GET', 'auth/me'), ('GET', 'admin/guests'),
+    for method, path in (('GET', 'auth/me'), ('GET', 'admin/guests'), ('GET', 'me/roles'),
                          ('GET', 'me/guest-token'), ('PATCH', 'me/guest-token'), ('POST', 'me/guest-token/rotate'),
                          ('GET', 'board'), ('POST', 'checkin'), ('POST', 'messages'), ('POST', 'attachments'),
                          ('GET', 'memory'), ('GET', 'skills'), ('POST', 'claim'), ('GET', 'unlisted')):
@@ -421,6 +421,7 @@ class GuestApiTests(ServerCase):
     with self.app.db.lock:
       self.app.db.conn.backup(db)
     db.close()
+    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)   # Task #329: v46 first
     self.assertEqual(load_script('downgrade_v45').main(
       [str(path), '--export', str(path.with_suffix('.v45.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v44').main(
@@ -461,13 +462,14 @@ class GuestApiTests(ServerCase):
     for _ in range(2):
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 45)
+        self.assertEqual(db._version(), 46)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.one("SELECT count(*) FROM messages WHERE source!='human'")[0], 0)
         self.assertEqual(tuple(db.one('SELECT enabled,ceiling,token_hash FROM guest_tokens WHERE principal_id=?',
                                       (self.g.pid,))), (0, 'read_only', None))
       finally:
         db.close()
+    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)   # Task #329: v46 first
     self.assertEqual(load_script('downgrade_v45').main(
       [str(path), '--export', str(path.with_suffix('.repeat-v45.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v44').main(
@@ -500,7 +502,7 @@ class GuestApiTests(ServerCase):
 
     # Re-set to False and expire check-in TTL -> guest_turns persists offline while online-only caps clear.
     self.checkin(agent, capabilities={'images': True, 'files': True, 'guest_turns': False})
-    self.clock.advance(self.settings.checkin_ttl_sec + 5)
+    self.clock.advance(self.app.offline_after_sec() + 5)
     off_false = self.app.presence_view(agent.pid)
     self.assertFalse(off_false['online'])
     self.assertIs(off_false['capabilities']['guest_turns'], False)
@@ -509,7 +511,7 @@ class GuestApiTests(ServerCase):
 
     # Explicit True also persists offline.
     self.checkin(agent, capabilities={'images': True, 'files': True, 'guest_turns': True})
-    self.clock.advance(self.settings.checkin_ttl_sec + 5)
+    self.clock.advance(self.app.offline_after_sec() + 5)
     off_true = self.app.presence_view(agent.pid)
     self.assertFalse(off_true['online'])
     self.assertIs(off_true['capabilities']['guest_turns'], True)
@@ -517,7 +519,7 @@ class GuestApiTests(ServerCase):
     # Omitted guest_turns stays omitted online and offline.
     self.checkin(agent, capabilities={'images': True, 'files': True})
     self.assertNotIn('guest_turns', self.app.presence_view(agent.pid)['capabilities'])
-    self.clock.advance(self.settings.checkin_ttl_sec + 5)
+    self.clock.advance(self.app.offline_after_sec() + 5)
     self.assertNotIn('guest_turns', self.app.presence_view(agent.pid)['capabilities'])
 
   def test_guest_delivery_skip_legacy_compatibility_privacy_and_fallback_prevention(self):
@@ -622,7 +624,7 @@ class GuestApiTests(ServerCase):
     self.assertEqual([a['id'] for a in solo_att['attachments']], [aid2])
 
     # 6. Offline nonrun seat still skips guest deliveries and avoids queuing doomed work.
-    self.clock.advance(self.settings.checkin_ttl_sec + 5)
+    self.clock.advance(self.app.offline_after_sec() + 5)
     self.assertFalse(self.app.presence_view(nonrun.pid)['online'])
     self.assertIs(self.app.presence_view(nonrun.pid)['capabilities']['guest_turns'], False)
     off_msg = self.api(self.g, 'POST', f'conversations/{pcid}/messages', {'body': f'@{nonrun.handle} offline ping'})['message']

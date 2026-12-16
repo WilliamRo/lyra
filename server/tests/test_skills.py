@@ -202,6 +202,7 @@ class SkillMigrationTests(SkillCase):
 
     notes = [tuple(row) for row in self.app.db.all('SELECT * FROM memories')]
     copy()
+    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)   # Task #329: v46 first
     self.assertEqual(load_script('downgrade_v45').main(
       [str(path), '--export', str(path.with_suffix('.v45-a.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v44').main(
@@ -214,7 +215,7 @@ class SkillMigrationTests(SkillCase):
     for i in range(2):
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 45)
+        self.assertEqual(db._version(), 46)
         db._migrate_v42()
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.one('PRAGMA integrity_check')[0], 'ok')
@@ -229,6 +230,7 @@ class SkillMigrationTests(SkillCase):
     copy()
     out = path.with_suffix('.skills.json')
     args = [str(path), '--export', str(out)]
+    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)   # Task #329: v46 first
     self.assertEqual(load_script('downgrade_v45').main(
       [str(path), '--export', str(path.with_suffix('.v45-b.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v44').main(

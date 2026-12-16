@@ -27,7 +27,8 @@ SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
 MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js']
-SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js', 'scroll-spy.js']
+SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js', 'scroll-spy.js',
+                     'projects-ui.js', 'avatar-editor.js', 'signin-prompt.js', 'quick-switcher.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 RESULT_RE = re.compile(r'<pre id="lyra-result">(.*?)</pre>', re.S)
 
@@ -272,6 +273,27 @@ class StaticHygieneTests(unittest.TestCase):
       ('senate-panel.js', 'memory-citations.js'): {'nbSharedAdapters', 'refreshOpenOrgDialog'},
       ('senate-panel.js', 'memory-notebook.js'): {'LyraMemoryNotebook'},
       ('work-pop.js', 'viewport-zoom.js'): {'LyraViewportZoom'},
+      # Project cards are called via fedHost only inside paintProjects. taskProject is a dataset key.
+      ('federation.js', 'projects-ui.js'): {'renderProjectCard', 'taskProject'},
+      ('projects-ui.js', 'guest-admin.js'): {'LyraGuestAdmin'},  # optional, falls back to the Guests tab
+      ('projects-ui.js', 'task-watchdog.js'): {'LyraTaskWatchdog'},  # after load('task-watchdog')
+      # ensureMembers loads both files before the editor opens. Reverse reads require an open editor.
+      ('projects-ui.js', 'members.js'): {'freshMemberProject', 'memberPickers', 'mountChatNotification', 'setMemberPicker'},
+      ('projects-ui.js', 'task-load.js'): {'canRouteTask', 'intakeFilter', 'mountTaskAssignment', 'showIntakeEmpty',
+                                          'stopTaskAssignment', 'taskAssignment'},
+      ('members.js', 'projects-ui.js'): {'conflictTask'},
+      ('task-load.js', 'projects-ui.js'): {'editingTask', 'taskProject'},
+      # Guarded until ensureMemoryNotebook has loaded both dependencies.
+      ('projects-ui.js', 'memory-citations.js'): {'projectMemory', 'projectMemorySection', 'syncProjectMemory'},
+      ('projects-ui.js', 'memory-notebook.js'): {'LyraMemoryNotebook'},
+      # Timeline rendering follows ensureTaskTimeline. Gantt is loaded with the timeline read.
+      ('projects-ui.js', 'task-timeline.js'): {'LyraTaskTimeline'},
+      ('projects-ui.js', 'task-history.js'): {'historyPane', 'prepareHistoryCI', 'renderTaskHistory'},
+      ('projects-ui.js', 'task-gantt.js'): {'LyraTaskGantt'},
+      ('task-history.js', 'projects-ui.js'): {'historyTask', 'loadTaskHistory'},
+      # ensureQuickRefs is invoked by the switcher, after its label helper is available.
+      ('quick-switcher.js', 'quick-refs.js'): {'LyraQuickRefs'},
+      ('quick-refs.js', 'quick-switcher.js'): {'quickConvLabel'},
     }
     for bname, bfiles in bundles.items():
       bset = set(bfiles)

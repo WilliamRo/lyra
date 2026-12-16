@@ -422,17 +422,27 @@ class QuestionsMixin:
   def question_page(self, messages, conversation_id):
     if not messages:
       return messages
-    with self.db.lock:
-      winners = {}
+    with self.db.read():        # Task #329: a read snapshot, not db.lock; the in-memory specs are copied per message
+      winners, open_msgs = {}, {}
+      cards_of = lambda mid: list((self._question_msgs.get(mid) or {}).items())
       for msg in messages:
         parent = msg['reply_to']
-        if parent and parent['id'] in self._question_msgs:
-          msg['closed_card_indices'] = [idx for idx, spec in self._question_msgs[parent['id']].items()
-                                        if spec.get('closing_reply_id') == msg['id']]
-        for idx, spec in self._question_msgs.get(msg['id'], {}).items():
-          msg.setdefault('question_states', {})[str(idx)] = spec.get('close_reason', 'open')
+        parent_cards = cards_of(parent['id']) if parent else []
+        if parent_cards:
+          msg['closed_card_indices'] = [idx for idx, spec in parent_cards if spec.get('closing_reply_id') == msg['id']]
+        for idx, spec in cards_of(msg['id']):
+          state = msg.setdefault('question_states', {})[str(idx)] = spec.get('close_reason', 'open')
+          if state == 'open':
+            open_msgs[msg['id']] = msg
           if 'closing_reply_id' in spec:
             winners.setdefault(spec['closing_reply_id'], []).append((msg, idx))
+      if open_msgs:
+        # A withdrawal commits before the in-memory spec says so: this snapshot's withdrawals win.
+        for r in self._batched('SELECT message_id, card_index FROM question_withdrawals WHERE message_id IN ({marks})',
+                               set(open_msgs), c=self.db.conn):
+          states = open_msgs[r['message_id']]['question_states']
+          if states.get(str(r['card_index'])) == 'open':
+            states[str(r['card_index'])] = 'withdrawn'
       if winners:
         for row in self._batched(
             'SELECT m.id,m.reply_to_id,m.body,m.state,p.id AS sender_id,p.kind,p.role,p.handle,p.display_name FROM messages m '
@@ -450,9 +460,16 @@ class QuestionsMixin:
     """The viewer's open cards, oldest first (the Needs you and N step-through order)."""
     if viewer is None or viewer['kind'] not in ('owner', 'guest'):
       return []
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       c = self.db.conn
-      entries = [e for e in self._questions.values() if audience_allows(e['policy'], viewer)]
+      entries = [e for e in list(self._questions.values()) if audience_allows(e['policy'], viewer)]   # a copy: no db.lock here
+      if entries:
+        # A withdrawal commits before the in-memory index drops its card (replies and superseding cards update the
+        # index inside their own transaction), so cards this snapshot already shows withdrawn are left out.
+        withdrawn = {(r['message_id'], r['card_index']) for r in self._batched(
+          'SELECT message_id, card_index FROM question_withdrawals WHERE message_id IN ({marks})',
+          {e['message_id'] for e in entries}, c=c)}
+        entries = [e for e in entries if (e['message_id'], e['card_index']) not in withdrawn]
       if not entries:
         return []
       def lookup(sql, ids):

@@ -63,19 +63,19 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
 
   # --- background sweeper --------------------------------------------------
 
-  def sweep_once(self):
+  def sweep_once(self, *, maintenance=True):
+    """State transitions in one short transaction; then, unless maintenance=False, the housekeeping.
+
+    Task #329 N1: the background loop runs housekeeping on its own slower cadence (sweep_maintenance), so this
+    transaction no longer scans or deletes old rows every 2 s while holding the write lock.
+    """
     now = self.now()
     with self.db.tx() as c:
       went_offline = self.sweep_presence(c, now)
       reaped_progress = self.sweep_progress(c, now)
       derived_changed = self.sweep_derived_presence(c, now)
       expired, _lapsed = self.sweep_messages(c, now)
-      self.events.prune(c, now - self.settings.event_retention_days * 86400)
       flushed_guest = self.stage_guest_activity_flush(c, force=False)
-      self.prune_sessions(c, now)
-      self.sweep_orphan_attachments(c, now)
-      self.sweep_oauth(c, now)
-      self.sweep_mcp_events(c, now)
     self.ack_guest_activity_flush(flushed_guest)
     if went_offline or expired or reaped_progress or derived_changed:
       self.events.notify()
@@ -86,22 +86,83 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     # i. Lapsed leases become claimable again; wake long-pollers to retry.
     self.delivery_cv_notify()
     self.reap_dead_guest_sse_slots()
+    if maintenance:
+      self.sweep_maintenance(now=now)
     return {'offline': went_offline, 'expired': expired, 'reaped_progress': reaped_progress,
             'derived_changed': derived_changed}
 
-  def start(self, interval=2.0):
+  def clear_progress_payloads(self, c, before_ts, limit=1000):
+    """Drop summary and bullets of finished progress older than before_ts, at most `limit` rows per table.
+
+    The rows stay: timelines read their phase and updated_at for turn timing, and presence checks phase='done'.
+    """
+    cleared = 0
+    for table in ('delivery_progress', 'message_progress'):
+      cleared += c.execute(
+        f'UPDATE {table} SET summary=NULL, bullets=NULL WHERE rowid IN (SELECT rowid FROM {table} '
+        "WHERE phase='done' AND updated_at < ? AND (summary IS NOT NULL OR bullets IS NOT NULL) "
+        'ORDER BY updated_at LIMIT ?)',
+        (before_ts, int(limit)),
+      ).rowcount
+    return cleared
+
+  def sweep_maintenance(self, *, now=None, batch_limit=1000):
+    """Housekeeping in three short transactions; `more` says a bounded batch was full.
+
+    Once stop() has run, it does nothing more between transactions.
+    """
+    now = self.now() if now is None else now
+    s = self.settings
+    out = {'events_pruned': 0, 'progress_cleared': 0, 'more': False}
+    if self._stop.is_set():
+      return out
+    with self.db.tx() as c:
+      out['events_pruned'] = self.events.prune(c, now - max(1, int(s.event_retention_days)) * 86400, limit=batch_limit)
+    if out['events_pruned']:
+      self.events.after_prune()
+    if self._stop.is_set():
+      return out
+    with self.db.tx() as c:
+      out['progress_cleared'] = self.clear_progress_payloads(
+        c, now - max(0, int(s.progress_payload_retention_sec)), limit=batch_limit)
+    if self._stop.is_set():
+      return out
+    with self.db.tx() as c:                     # small, unbatched tasks share one transaction
+      self.prune_sessions(c, now)
+      self.sweep_orphan_attachments(c, now)
+      self.sweep_oauth(c, now)
+      self.sweep_mcp_events(c, now)
+    out['more'] = out['events_pruned'] >= batch_limit or out['progress_cleared'] >= batch_limit
+    return out
+
+  def start(self, interval=2.0, maintenance_interval=60.0):
     def loop():
+      next_maintenance = time.monotonic() + maintenance_interval      # not at start: a fresh server sweeps first
       while not self._stop.wait(interval):
         try:
-          self.sweep_once()
+          self.sweep_once(maintenance=False)
         except Exception:  # noqa: BLE001 - keep sweeping
           log.exception('sweep failed')
+        if time.monotonic() < next_maintenance:
+          continue
+        more = False
+        try:
+          for _ in range(5):              # a backlog drains in bounded batches, with writers between them
+            more = self.sweep_maintenance()['more']
+            if not more or self._stop.wait(0.05):
+              break
+        except Exception:  # noqa: BLE001 - keep sweeping
+          log.exception('maintenance sweep failed')
+        next_maintenance = time.monotonic() + (interval if more else maintenance_interval)
     self._sweeper = threading.Thread(target=loop, name='lyra-sweeper', daemon=True)
     self._sweeper.start()
     self.start_mcp_events_workers()
 
   def stop(self):
     self._stop.set()
+    sweeper = self._sweeper
+    if sweeper is not None and sweeper is not threading.current_thread():
+      sweeper.join(timeout=30)        # no sweep or maintenance runs after stop() returns
     self.stop_mcp_events_workers()
     self.flush_guest_activity(force=True)
     self.events.close()
@@ -175,8 +236,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     bk_dir = db_path.parent / 'backups'
     bk_files = [p for p in bk_dir.glob('*.sqlite') if p.is_file()] if bk_dir.is_dir() else []
     bk_bytes = sum(p.stat().st_size for p in bk_files)
-    with self.db.lock:
-      c = self.db.conn
+    with self.db.read() as c:
       events_count = c.execute('SELECT COUNT(*) FROM events').fetchone()[0]
       messages_count = c.execute('SELECT COUNT(*) FROM messages').fetchone()[0]
       orphan_row = c.execute("""
@@ -213,7 +273,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       'uptime_sec': round(max(0.0, self.now() - self._started_at), 1),
     }
 
-  def cleanup_storage(self, action='all', keep_backups=5, event_days=7, orphan_grace_sec=None):
+  def cleanup_storage(self, action='all', keep_backups=5, event_days=None, orphan_grace_sec=None):
     if action not in ('all', 'sweep_orphans', 'prune_events', 'prune_backups', 'vacuum_wal'):
       raise ApiError(422, 'bad_cleanup_action', 'unknown cleanup action')
     now = self.now()
@@ -240,10 +300,13 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
         cleaned['orphans_removed'] = len(rows)
         cleaned['thumbs_removed'] = self.prune_orphan_thumbs(c)
     if action in ('all', 'prune_events'):
-      cutoff = now - max(1, int(event_days)) * 86400
+      days = self.settings.event_retention_days if event_days is None else event_days
+      cutoff = now - max(1, int(days)) * 86400
       with self.db.tx() as c:
         cur = c.execute('DELETE FROM events WHERE ts < ?', (cutoff,))
         cleaned['events_deleted'] = cur.rowcount
+      if cleaned['events_deleted']:
+        self.events.after_prune()
     if action in ('all', 'prune_backups'):
       bk_dir = self.settings.db_path.parent / 'backups'
       if bk_dir.is_dir():
@@ -262,9 +325,9 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     return {'cleaned': cleaned, 'storage': self.storage_view()}
 
   def board(self, *, include_storage=True):
-    # Hold db.lock across every snapshot query and latest_id() so concurrent mutations
-    # cannot update last_event_id after stale rows were read.
-    with self.db.lock:
+    # One read snapshot across every query and latest_id(), so last_event_id never runs ahead of the rows read
+    # (Task #329: a read-only WAL snapshot instead of db.lock, so writers keep going meanwhile).
+    with self.db.read():
       now = self.now()
       agents = self.db.all("SELECT * FROM principals WHERE kind='agent' ORDER BY status, display_name")
       owner = self.owner_principal()
@@ -359,7 +422,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     """Lightweight owner board slices for activity and presence invalidations."""
     if slice_name not in ('activity', 'presence'):
       raise ApiError(422, 'bad_slice', 'unknown board slice')
-    with self.db.lock:
+    with self.db.read():
       now = self.now()
       owner = self.owner_principal()
       agent_rows = self.db.all("SELECT * FROM principals WHERE kind='agent' ORDER BY status, display_name")

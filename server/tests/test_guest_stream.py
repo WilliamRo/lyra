@@ -1,5 +1,6 @@
 """Task #259 Batch B: the in-memory event ring, the guest stream filter, session endings and the guest tick."""
 
+import contextlib
 import json
 import threading
 import time
@@ -306,6 +307,7 @@ class GuestStreamTests(ServerCase):
     self.assertEqual(web.GUEST_TICK_SEC, 25)
     ctx, handler = mock.Mock(), mock.Mock()
     lock = ctx.app.db.lock = threading.Lock()
+    ctx.app.db.read.return_value = contextlib.nullcontext()   # Task #329: reads use a snapshot, not db.lock
     ctx.principal = {'id': 7, 'kind': 'guest'}
     ctx.app.db.all.return_value = []
     ctx.app.events.latest_id.return_value = 0
@@ -329,7 +331,9 @@ class GuestStreamTests(ServerCase):
     handler.wfile.write.side_effect = write
     web.Handler._guest_sse(handler, ctx)
     self.assertEqual(len(ticks), 3)
-    self.assertEqual({c.args[1] for c in ctx.app.events.wait.call_args_list}, {25})
+    # Task #329 N2: each wait lasts what is left of the 25 s since the last write.
+    self.assertTrue(all(24 < c.args[1] <= 25 for c in ctx.app.events.wait.call_args_list),
+                    [c.args[1] for c in ctx.app.events.wait.call_args_list])
     ctx.app.user_for_cookie.assert_called_once_with(ctx.cookie(), touch=False)
 
 

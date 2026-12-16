@@ -83,6 +83,9 @@ initCommentsUI();
 function showBuildSkewBanner() {
   const b = $('build-skew-banner');
   if (b) b.hidden = false;
+  if ($('main')?.hidden && !$('login')?.hidden && b && b.parentNode !== $('login')) {
+    $('login').insertBefore(b, $('login').firstChild);
+  }
 }
 $('build-skew-reload')?.addEventListener('click', () => location.reload());
 if (MOD.lazy) MOD.lazy.onSkew(showBuildSkewBanner);
@@ -139,6 +142,8 @@ function scheduleMathUpgrade() {
 }
 
 let membersInited = false;
+const ensureTaskLoad = ensureMembers;  // The members bundle also loads task-load.js.
+
 async function ensureMembers() {
   if (MOD.lazy) await MOD.lazy.load('members');
   if (!membersInited && typeof initMemberDrawer === 'function') {
@@ -275,27 +280,11 @@ async function ensureConnectPrompt() {
   return window.LyraConnectPrompt || null;
 }
 
-async function ensureTaskTimeline() {
-  if (MOD.lazy) await MOD.lazy.load('task-timeline');
-  MOD.timeline = window.LyraTaskTimeline || null;
-  return MOD.timeline;
-}
-
-async function ensureTaskGanttAssets() {
-  if (MOD.lazy) await MOD.lazy.load('task-gantt');
-  MOD.gantt = window.LyraTaskGantt || null;
-  return MOD.gantt;
-}
-
-async function ensureTaskLoad() {
-  await ensureMembers();
-}
-
 let fedHostPromise = null;
 const fedHost = {
-  api, toast, setTab, renderTabs, setGuestsTab,
+  api, toast, copyText, setTab, renderTabs, setGuestsTab,
   getConvTab: activeConvTab, setConvTab, renderConvList,
-  icon, convRow, projectBranch, renderProjects, renderProjectCard,
+  icon, convRow, projectBranch, renderProjects, renderProjectCard: (...args) => renderProjectCard(...args),
   setMentionBadge, applyJumpMark,
   getViewerId: () => S.me?.principal_id ?? null,
   getLocalHandles: () => (S.board?.agents || []).map((a) => a.handle).filter(Boolean),
@@ -494,7 +483,7 @@ function closeTransientMenusForZoom() {
   const mm = $('memory-menu');
   if (mm && !mm.hidden) { try { mm.hidePopover?.(); } catch (_e) {} mm.hidden = true; }
   if (pinsUI && pinsUI.isOpen && pinsUI.isOpen()) pinsUI.closePopover(false);
-  closeProjectGuests(false);
+  window.closeProjectGuests?.(false);
 }
 const closeWorkPop = () => window.LyraWorkPop?.close(document, false);
 
@@ -1105,43 +1094,14 @@ const _zapVal = (ids) => ids.forEach((id) => { if ($(id)) $(id).value = ''; });
 const _zapText = (ids, hide) => ids.forEach((id) => { const el = $(id); if (el) { el.textContent = ''; if (hide) el.hidden = true; } });
 const _zapHide = (ids) => ids.forEach((id) => { if ($(id)) $(id).hidden = true; });
 
-function resetProjectDialog() {
-  if (typeof projectDialogSeq !== 'undefined') projectDialogSeq += 1;
-  if (typeof editingProject !== 'undefined') editingProject = null;
-  $('project-form')?.reset();
-  _zapVal(['pf-name', 'pf-desc']);
-  _zapClear(['pf-status', 'pf-members', 'pf-avatar-face']);
-  if (typeof memberPickers !== 'undefined') memberPickers.delete('pf-members');
-  _zapHide(['pf-avatar-row']);
-  $('pf-avatar')?.removeAttribute('aria-label');
-  _zapText(['pf-error']);
-}
-
-function resetTaskDialog() {
-  if (typeof taskDialogSeq !== 'undefined') taskDialogSeq += 1;
-  if (typeof taskDialogOpenSeq !== 'undefined') taskDialogOpenSeq = null;
-  if (typeof pendingTaskEdit !== 'undefined') pendingTaskEdit = null;
-  if (typeof editingTask !== 'undefined') editingTask = null;
-  if (typeof editingTaskVersion !== 'undefined') editingTaskVersion = null;
-  if (typeof taskProject !== 'undefined') taskProject = null;
-  if (typeof conflictTask !== 'undefined') conflictTask = null;
-  if (typeof taskSavingSeq !== 'undefined') taskSavingSeq = null;
-  if (typeof stopTaskAssignment === 'function') stopTaskAssignment();
-  $('task-form')?.reset();
-  _zapVal(['tf-title', 'tf-desc', 'tf-blocked']);
-  _zapClear(['tf-status', 'tf-priority', 'tf-assignees', 'tf-conflict-fields']);
-  if (typeof memberPickers !== 'undefined') memberPickers.delete('tf-assignees');
-  _zapHide(['tf-blocked-wrap', 'tf-conflict']);
-  _zapText(['tf-project', 'tf-error']);
-}
-
 let previousPrincipal = null, signingOut = null, bootedSignedOut = false;
 function reloadForOwnerCsp(guestsTab) {
   if (guestsTab) { S.view.activeTab = 'guests'; saveView(); }
   history.replaceState({ lyraSigninReload: true, lyraGuestsTab: guestsTab || null, previousState: history.state }, '');
   location.reload();
 }
-function showLogin(ended = false) {
+function showLogin(ended = false, error) {
+  resetTyping();
   const guest = isGuest();
   const guestAccessEnded = guest && ended && signingOut !== S.session;
   signingOut = null;
@@ -1152,10 +1112,13 @@ function showLogin(ended = false) {
   window.LyraFederation?.onSignOut?.();
   for (const d of document.querySelectorAll('dialog[open]')) d.close();
   closeWorkPop();
-  closeProjectGuests(false);
+  window.closeProjectGuests?.(false);
   document.querySelectorAll('select').forEach((sel) => sel.dispatchEvent(new Event('lyra-select-dismiss', { bubbles: true })));
-  resetProjectDialog();
-  resetTaskDialog();
+  cancelPendingEditor();
+  resetEditorShell(false);
+  resetEditorShell(true);
+  window.resetProjectDialog?.(true);
+  window.resetTaskDialog?.();
   closeThreadSearch(false, true);
   cancelDetails();
   if (typeof clearMemberSettings === 'function') clearMemberSettings();
@@ -1163,7 +1126,8 @@ function showLogin(ended = false) {
   if (S.me) clearQuestionDrafts();
   S.role = null; S.me = null; delete document.body.dataset.role;
   S.lastEventId = S.seenEventId = S.convsEventId = null; S.board = S.conv = S.msgsConvId = S.replyTo = null;
-  S.conn.downSince = null; S.conn.replayEnds = 0;
+  Object.assign(S.conn, { up: false, attempt: 0, retryAt: 0, wasDown: false, quiet: false, downSince: null, lastBeat: 0, replayEnds: 0 });
+  $('conn-banner').hidden = true;
   S.msgs = []; S.convs = []; S.people = []; S.staged = []; S.optimistic = []; S.needs = []; S.needsKeys = null; S.needsKey = null;
   S.failed = new Map(); S.dismissedFailed = null;
   S.convArchive = freshConvArchive(); S.convFetches.clear();
@@ -1207,7 +1171,7 @@ function showLogin(ended = false) {
   S.qs.msgSeq = (S.qs.msgSeq || 0) + 1;
   clearTimeout(S.qs.msgTimer);
   if (S.qs.msgAbort) { S.qs.msgAbort.abort(); S.qs.msgAbort = null; }
-  S.qs.msgs = []; S.qs.msgQ = '';
+  S.qs.all = []; S.qs.items = []; S.qs.msgs = []; S.qs.msgQ = '';
   S.servers.page = 1; S.servers.loaded = S.servers.loading = false; S.servers.seq += 1;
   senateLoadSeq += 1;
   senateLoading = false;
@@ -1226,7 +1190,6 @@ function showLogin(ended = false) {
     _zapText(['invites-count', 'servers-error']);
   }
   paneRenderKeys.delete($('pane-senate'));
-  if (typeof TH !== 'undefined') { TH.page = null; }
   if (recentViews) recentViews.seed(null);
   if (jumplist) jumplist.clear();
   if (chatTabs) chatTabs.clear();
@@ -1237,7 +1200,6 @@ function showLogin(ended = false) {
   renderChatTabs();
   if (typeof clearProjectMemory === 'function') clearProjectMemory();
   else { clearRefTipMemoryCache(); S.memoryCollapsed.clear(); }
-  projectDetails = null;
   storageSnapshot = null;
   window.clearSenateNotebooks?.();             // senate-panel.js, only once the Senate bundle has loaded
   safeResetMemoryCitations();
@@ -1259,10 +1221,11 @@ function showLogin(ended = false) {
   r.pending = false; r.inflight = false; r.again = false; r.attempt = 0; r.initial = false; r.mode = null; r.replayTimer = null; r.dirty = null;
   clearTimeout(S.pending.timer);
   S.pending.dirty = emptyDirty();
+  S.pending.since = 0;
   S.session.abort();
   S.pendingUploads.clear();
   S.session = new AbortController();
-  editingServer = editingHost = null;
+  editingServer = null;
   $('server-form')?.reset();
   $('host-form')?.reset();
   $('pool-rename-form')?.reset();
@@ -1270,20 +1233,13 @@ function showLogin(ended = false) {
   if ($('lifecycle-body')) delete $('lifecycle-body').dataset.messageId;
   if ($('avatar-dialog')?.open) $('avatar-dialog').close();
   if ($('pool-dialog') && $('pool-dialog').open) $('pool-dialog').close();
-  if (typeof AV_PENDING !== 'undefined') AV_PENDING.clear();
-  if (typeof AV_CONFIRMED !== 'undefined') AV_CONFIRMED.clear();
+  S.menuHost = null;
+  window.resetAvatarEditor?.();
   if (agentMemoryDrawer) agentMemoryDrawer.reset();
   S.agentDiagOpen.clear();
-  AV.session += 1;
-  AV.target = AV.draft = null;
-  endTaskHistory();                           // never left open over the sign-in card (it sits in the top layer)
+  window.endTaskHistory?.();                           // never left open over the sign-in card (it sits in the top layer)
   $('main').hidden = true;
-  $('login').hidden = false;
-  showLoginState(loginFromUrl(), true);
-  if (guestAccessEnded) {
-    $('login-error').textContent = 'Your guest access ended. Ask the owner for a new invite code.';
-    $('login-error').hidden = false;
-  }
+  return openSignin(guestAccessEnded, error);
 }
 
 function renderIdentityChip() {
@@ -1295,15 +1251,9 @@ function renderIdentityChip() {
   chip.setAttribute('aria-label', hint);
   chip.dataset.tip = hint;
   chip.replaceChildren(avatar(face, 'sm'), h('span', {class: 'me-name', text: face.display_name}));
-  if ($('avatar-dialog').open && $('avatar-dialog').dataset.view === 'account') {
-    if (!AV.target && S.board) {
-      AV.target = face;
-      $('av-name-field').hidden = $('av-name').disabled = isGuest();
-      syncAvatarLayout();
-    } else renderAccountProfile();
-  }
+  window.refreshAccount?.(face);
 }
-$('guest-identity').addEventListener('click', () => startAvatarDialog('self', S.board ? viewer() : null));
+$('guest-identity').addEventListener('click', () => avatarEditor(() => startAvatarDialog('self', S.board ? viewer() : null)));
 
 async function boot(fromSignin = false) {
   const seq = loginAttempt;
@@ -1350,9 +1300,7 @@ async function boot(fromSignin = false) {
   } catch (e) {
     if (seq !== loginAttempt) return;
     if (!fromSignin && e.status === 401 && !S.me) bootedSignedOut = true;
-    showLogin();
-    if (fromSignin) showSigninError(e);
-    return;
+    return showLogin(false, fromSignin && e);
   }
   $('login').hidden = true;
   $('main').hidden = false;
@@ -1373,8 +1321,6 @@ async function boot(fromSignin = false) {
   ensureShare();
 }
 
-// --- sign-in page: the open-source self-host prompt -----------------------------------------------
-
 // Copy to the clipboard; without the async Clipboard API (plain HTTP on a LAN), a hidden textarea. The
 // textarea takes focus to be selected, so focus goes back to where it was (a menu item, a button) after.
 async function copyText(text) {
@@ -1393,133 +1339,28 @@ async function copyText(text) {
   return ok;
 }
 
-$('selfhost-copy').addEventListener('click', async () => {
-  const status = $('selfhost-status');
-  clearTimeout(S.copyTimer);
-  const ok = await copyText($('selfhost-prompt').textContent);
-  status.textContent = ok ? 'Copied' : 'Select the prompt and copy it';
-  status.classList.toggle('is-ok', ok);
-  if (!ok) {
-    const range = document.createRange();
-    range.selectNodeContents($('selfhost-prompt'));
-    const sel = window.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(range);
-  }
-  S.copyTimer = setTimeout(() => { status.textContent = ''; status.classList.remove('is-ok'); }, 2400);
-});
-
-const loginStates = {
-  owner: ['Sign in to the board.', 'Sign in'],
-  login: ['Sign in to the projects shared with you.', 'Sign in'],
-  invite: ['Create your guest account with the invite code from the owner.', 'Create account and sign in'],
-  reset: ['Set a new password with the reset code from the owner.', 'Set new password'],
-};
-let loginState = 'owner';
 let loginAttempt = 0;
-function loginFromUrl() {
-  const url = new URL(location.href);
-  if (url.pathname !== '/guest') return 'owner';
-  if (url.searchParams.has('invite') || url.hash === '#invite') return 'invite';
-  return url.hash === '#reset' ? 'reset' : 'login';
-}
-function showLoginState(state, fromAddress = false, push = false) {
-  loginState = state;
-  ++loginAttempt;
-  const owner = state === 'owner', invite = state === 'invite', reset = state === 'reset', code = invite || reset;
-  if (!fromAddress) {
-    const url = owner ? '/' : '/guest' + (code ? '#' + state : '');
-    if (push) history.pushState(null, '', url);
-    else history.replaceState(null, '', url);
-  }
-  $('login-sub').textContent = loginStates[state][0];
-  $('login-submit').textContent = loginStates[state][1];
-  $('login-submit').disabled = false;
-  $('login-error').hidden = $('login-notice').hidden = true;
-  $('login-error').textContent = $('login-notice').textContent = '';
-  for (const b of document.querySelectorAll('[data-login-role]')) {
-    const selected = b.dataset.loginRole === (owner ? 'owner' : 'guest');
-    b.setAttribute('aria-checked', String(selected));
-    b.tabIndex = selected ? 0 : -1;
-  }
-  $('login-links').hidden = owner;
-  for (const b of $('login-links').children) b.hidden = (b.dataset.loginState === 'login') !== code;
-  $('login-code-field').hidden = $('login-code').disabled = !code;
-  $('login-code').required = code;
-  $('login-code-field').firstElementChild.textContent = reset ? 'Reset code' : 'Invite code';
-  $('login-code').value = invite && fromAddress ? new URL(location.href).searchParams.get('invite') || '' : '';
-  $('login-user-field').hidden = $('login-user').disabled = reset;
-  $('login-user-field').firstElementChild.textContent = invite ? 'Choose a username' : 'Username';
-  $('login-pass-label').textContent = invite ? 'Choose a password' : reset ? 'New password' : 'Password';
-  $('login-pass').value = '';
-  $('login-pass').autocomplete = code ? 'new-password' : 'current-password';
-  $('login-pass').minLength = code ? 10 : 0;
-  $('login-pass-hint').hidden = !code;
-  $('login-remember-field').hidden = reset;
-  const first = [$('login-code'), $('login-user'), $('login-pass')].find(x => !x.disabled && !x.value);
-  first.focus();
-}
-for (const b of document.querySelectorAll('[data-login-role]')) {
-  b.addEventListener('click', () => showLoginState(b.dataset.loginRole === 'owner' ? 'owner' : 'login'));
-  b.addEventListener('keydown', ev => {
-    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
-    ev.preventDefault();
-    showLoginState(b.dataset.loginRole === 'owner' ? 'login' : 'owner');
-    document.querySelector('.login-as [aria-checked=true]').focus();
-  });
-}
-for (const b of $('login-links').children) b.addEventListener('click', () => showLoginState(b.dataset.loginState, false, true));
-window.addEventListener('popstate', () => { if (!$('login').hidden) showLoginState(loginFromUrl(), true); });
-window.addEventListener('hashchange', () => {
-  if (!$('login').hidden && loginFromUrl() !== loginState) showLoginState(loginFromUrl(), true);
-});
-function showSigninError(e) {
-  const code = e.data && e.data.error;
-  const messages = { bad_credentials: 'Username or password is incorrect.',
-    invalid_code: loginState === 'reset' ? 'That reset code has expired or was already used. Ask the owner for a new code.'
-      : 'That code has expired or was already used. Ask the owner for a new invite.' };
-  $('login-error').textContent = messages[code] || (e.name === 'AbortError'
-    ? 'Sign-in was interrupted. Please try again.' : e.message || 'Sign-in failed. Please try again.');
-  $('login-error').hidden = false;
-  $('login-pass').value = '';
-  const user = $('login-user');
-  if (code === 'invalid_code') $('login-code').focus();
-  else if (code === 'bad_username' || (!user.disabled && !user.value)) user.focus();
-  else $('login-pass').focus();
-}
-
-$('login-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  if ($('login-submit').disabled) return;
-  const state = loginState, seq = ++loginAttempt;
-  $('login-error').hidden = $('login-notice').hidden = true;
-  $('login-submit').disabled = true;
+async function openSignin(ended, error) {
+  const seq = ++loginAttempt;
   try {
-    const path = state === 'owner' ? '/api/v1/auth/login' : '/api/v1/auth/guest/' + (state === 'invite' ? 'signup' : state);
-    const data = { password: $('login-pass').value };
-    if (state !== 'reset') Object.assign(data, { username: $('login-user').value, remember: $('login-remember').checked });
-    if (state === 'invite' || state === 'reset') data.code = $('login-code').value;
-    const result = await api('POST', path, data);
+    if (!window.showLoginState) await MOD.lazy.load('signin-prompt');
+  } catch (err) {
     if (seq !== loginAttempt) return;
-    $('login-pass').value = $('login-code').value = '';
-    if (state === 'reset') {
-      showLoginState('login');
-      $('login-notice').textContent = 'Password changed. Sign in with your new password.';
-      $('login-notice').hidden = false;
-      return;
-    }
-    const entry = state === 'owner' ? '/' : '/guest';
-    if (location.pathname !== entry || location.hash || new URL(location.href).searchParams.has('invite'))
-      history.replaceState(null, '', entry);
-    // Another account starts with a fresh document, including its event handlers and controls.
-    if (previousPrincipal != null && previousPrincipal !== result.user.principal_id) {
-      history.replaceState({ lyraSigninReload: true, previousState: history.state }, '');
-      location.reload();
-    } else await boot(true);
-  } catch (e) {
-    if (seq === loginAttempt) showSigninError(e);
-  } finally { if (seq === loginAttempt) $('login-submit').disabled = false; }
-});
+    $('login').hidden = $('login-error').hidden = false;
+    $('login-submit').disabled = true;
+    renderLazyError($('login-error'), () => openSignin(ended, error), err);
+    if (err?.code !== 'version_skew') toast("Couldn't load sign-in.", 'bad');
+    return;
+  }
+  if (seq !== loginAttempt) return;
+  $('login').hidden = false;
+  showLoginState(loginFromUrl(), true);
+  if (error) showSigninError(error);
+  if (ended) {
+    $('login-error').textContent = 'Your guest access ended. Ask the owner for a new invite code.';
+    $('login-error').hidden = false;
+  }
+}
 
 async function signOut() {
   const session = S.session;
@@ -1701,7 +1542,7 @@ function setTab(tab, readThread = false) {
   if (isGuest() && !['chats','projects'].includes(tab)) return;
   if (tab !== 'chats' && pinsUI) pinsUI.closePopover(false);
   if (tab !== 'chats') closeWorkPop();
-  if (tab !== 'projects') closeProjectGuests(false);
+  if (tab !== 'projects') window.closeProjectGuests?.(false);
   if (!mqDesktop.matches && tab !== 'agents' && S.rosterReorderMode) setRosterReorderMode(false);
   S.view.activeTab = tab;
   saveView();
@@ -1710,7 +1551,7 @@ function setTab(tab, readThread = false) {
   if (tab === 'agents' && !isGuest() && !MOD.lazy?.isSaveData?.()) ensureRosterReorder().catch(() => {});
   if (tab === 'guests') openGuestAdmin();
   else window.LyraGuestAdmin?.clearReveal();
-  if (tab === 'projects') renderProjects(true);
+  if (tab === 'projects') renderProjects(true, true);
   if (tab === 'chats') {
     if (readThread) allowDisplayedThreadRead();
     maybeMarkRead();
@@ -1720,9 +1561,18 @@ function setTab(tab, readThread = false) {
   }
 }
 
+let lastPanelTab, lastPanelOrigin, panelSeq = 0, projectRenderSeq = 0;
 function renderTabs() {
   const tab = currentTab();
-  if (pendingTaskEdit && pendingTaskEdit.origin !== taskEditOrigin()) pendingTaskEdit = null;
+  const origin = panelOrigin();
+  // Leaving a project, view or scope cancels pending dialogs even on a round trip.
+  if ((lastPanelTab && lastPanelTab !== tab) || (lastPanelOrigin && origin && lastPanelOrigin !== origin)) panelSeq++;
+  if (pendingEditor && pendingEditor.origin !== origin) cancelPendingEditor();
+  if (origin) lastPanelOrigin = origin;
+  if (lastPanelTab !== tab) {
+    lastPanelTab = tab;
+    projectRenderSeq++;
+  }
   if (tab !== 'chats' || (!mqWide.matches && S.view.mobileChatView !== 'thread')) cancelComposerFocus();
   document.querySelectorAll('.tab').forEach((b) => {
     const on = b.dataset.tab === tab;
@@ -1794,7 +1644,7 @@ function applySidebar() {
   r.setAttribute('aria-valuemax', String(sidebarMax()));
   r.setAttribute('aria-valuenow', String(Math.min(S.view.sidebarWidth, sidebarMax())));
   applyConvWidth();
-  applyProjWidth();
+  window.applyProjWidth?.();
 }
 
 function toggleSidebar() {
@@ -1838,29 +1688,6 @@ function setConvWidth(width, persist) {
   if (persist) store?.view.patch({ convListWidth: S.view.convListWidth });
 }
 
-function projMax() {
-  const available = projectsGrid.clientWidth - (parseFloat(getComputedStyle(projectsGrid).columnGap) || 0) - 460;
-  return projectsGrid.clientWidth && mqWide.matches
-    ? Math.max(PROJ_LIST.min, Math.min(PROJ_LIST.max, Math.floor(available))) : PROJ_LIST.max;
-}
-
-function applyProjWidth() {
-  const max = projMax();
-  const width = Math.min(S.view.projectListWidth, max);
-  projectsGrid.style.setProperty('--proj-w', width + 'px');
-  const r = $('proj-resizer');
-  if (r) {
-    r.setAttribute('aria-valuemax', String(max));
-    r.setAttribute('aria-valuenow', String(width));
-  }
-}
-
-function setProjWidth(width, persist) {
-  S.view.projectListWidth = Math.max(PROJ_LIST.min, Math.min(projMax(), Math.round(width)));
-  applyProjWidth();
-  if (persist) store?.view.patch({ projectListWidth: S.view.projectListWidth });
-}
-
 function wireResizer(r, { current, set, initial }) {
   let startX = 0; let startW = 0;
   const move = (ev) => set(startW + (ev.clientX - startX) / viewportScale(), false);
@@ -1900,7 +1727,6 @@ wireResizer($('sidebar-resizer'), { current: () => Math.min(S.view.sidebarWidth,
 wireResizer($('conv-resizer'), { current: () => Math.min(S.view.convListWidth, convMax()),
   set: setConvWidth, initial: CONV_LIST.initial });
 new ResizeObserver(() => { if (S.view) applyConvWidth(); }).observe(chatsGrid);
-new ResizeObserver(() => { if (S.view) applyProjWidth(); }).observe(projectsGrid);
 
 // =============================================================================
 // Loading and live refresh
@@ -2014,7 +1840,7 @@ function commitBoard(board, seq, questionSeq, dismissedBeforeRead) {
   const nextProjects = board.projects || [];
   const projectsChanged = prevProjectIds.size !== nextProjects.length
     || nextProjects.some(p => !prevProjectIds.has(p.id));
-  if (typeof refreshTaskAssignment === 'function') refreshTaskAssignment();
+  if (!pendingEditor && typeof refreshTaskAssignment === 'function') refreshTaskAssignment();
   renderIdentityChip();
   if (Array.isArray(board.questions_open)) {
     if (!commitQuestions(questionSeq, board.questions_open, S.resync.pending)) board.questions_open = S.questions;
@@ -2164,7 +1990,7 @@ async function loadBoardSlice(kind = 'activity', passive = true) {
     S.board.last_event_id = data.last_event_id;
     if (S.lastEventId == null) S.lastEventId = String(data.last_event_id);
   }
-  if (typeof refreshTaskAssignment === 'function') refreshTaskAssignment();
+  if (!pendingEditor && typeof refreshTaskAssignment === 'function') refreshTaskAssignment();
   return true;
 }
 
@@ -2528,15 +2354,19 @@ function hasDirty(d) {
     d.questions || d.favorites || d.pins || d.taskHistory || d.servers);
 }
 
+// Task #328: a steady run of events cannot starve the refresh; it runs within a second of the first.
 function schedule(flags) {
-  mergeDirty(S.pending.dirty, flags);
-  clearTimeout(S.pending.timer);
-  S.pending.timer = setTimeout(runRefresh, 200);
+  const p = S.pending, t = Date.now();
+  mergeDirty(p.dirty, flags);
+  clearTimeout(p.timer);
+  p.since = p.since || t;
+  p.timer = setTimeout(runRefresh, Math.max(0, Math.min(200, p.since + 1000 - t)));
 }
 
 async function runRefresh() {
   const want = S.pending.dirty;
   S.pending.dirty = emptyDirty();
+  S.pending.since = 0;
   try { await refreshWanted(want, false); } catch (_e) { /* the next event or reconnect retries */ }
 }
 
@@ -2611,7 +2441,7 @@ async function refreshWanted(want, propagate) {
   if (gotBoard && (wantFullBoard || ((wantPresence || wantActivity) && currentTab() === 'senate'))) {
     renderSenate(true);
   }
-  if (wantFullBoard && gotBoard) paintProjectAvatarRow();
+  if (wantFullBoard && gotBoard) window.paintProjectAvatarRow?.();
   // A board-only refresh can change the tree, task summaries, or the question badges.
   const questionsChanged = gotBoard && wantFullBoard && (previousQuestions.length !== S.questions.length ||
     previousQuestions.some((q, i) => B.questionKey(q) !== B.questionKey(S.questions[i])));
@@ -2638,7 +2468,7 @@ async function refreshWanted(want, propagate) {
     });
   } else if (gotBoard && S.conv) {
     renderThreadHeader();
-    renderComposer();
+    renderComposerIdle();
   }
   if (want.taskHistory && TH.taskId != null && $('task-history-dialog').open) await loadTaskHistory(true);
 }
@@ -2660,15 +2490,17 @@ const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite
   'message_progress', 'queue_reordered', 'reaction', 'question', 'comment', 'pin', 'conversation', 'server', 'role_badge', 'memory', 'memory_read',
   'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'replay_end', 'reset', 'tick'];
 
-function stopEvents() {
+function stopEvents(keepGrace) {
   if (S.es) { S.es.close(); S.es = null; }
   clearTimeout(S.conn.timer);
+  S.conn.timer = 0;
   clearInterval(S.conn.tick);
   clearTimeout(S.resync.replayTimer);
   S.resync.replayTimer = null;
+  if (!keepGrace) { clearTimeout(S.conn.grace); S.conn.grace = 0; }
 }
 
-// A stream frame: this tab's own, or relayed by the tab that holds the shared stream (Task #259 C, sse-share.js).
+// A stream frame: this tab's own, or relayed by the sharing leader (sse-share.js).
 function sseEvent(t, ev) {
   if (t === 'signed-out') return showLogin(isGuest());
   if (t !== 'workspace') return onEvent(t === 'task_history' ? 'project' : t, ev);
@@ -2688,7 +2520,7 @@ function ensureShare() {
 }
 
 function connectEvents() {
-  stopEvents();
+  stopEvents(true);
   if (S.share?.following) return;
   const params = ['resume=2'];
   if (S.lastEventId) params.push('last=' + encodeURIComponent(S.lastEventId));
@@ -2699,13 +2531,16 @@ function connectEvents() {
   es.onopen = () => {
     if (es !== S.es) return;
     const recovered = S.conn.wasDown;
+    const quiet = S.conn.quiet = recovered && !!S.conn.grace && $('conn-banner').hidden;
+    clearTimeout(S.conn.grace);
+    S.conn.grace = 0;
     S.conn.attempt = 0;
     S.conn.wasDown = false;
     S.conn.lastBeat = Date.now();
     setConn(true);
     S.share?.state(true);
     if (recovered) {
-      if (!S.resync.pending) showBanner('Back online. Refreshing…', true);
+      if (!S.resync.pending && !quiet) showBanner('Back online. Refreshing…', true);
       const stale = S.conn.downSince != null && Date.now() - S.conn.downSince > 30 * 60 * 1000;
       if (S.lastEventId == null || !S.board || stale || S.resync.inflight || (S.resync.pending && S.resync.mode === 'full')) {
         startResync(null);
@@ -2725,7 +2560,6 @@ function dropConnection(es) {
   if (!es || es !== S.es) return;
   es.close();
   S.es = null;
-  S.share?.state(false);
   resetNoticeStream();
   S.conn.wasDown = true;
   if (S.conn.downSince == null) S.conn.downSince = Date.now();
@@ -2736,8 +2570,13 @@ function dropConnection(es) {
     S.resync.mode = null;
     S.resync.dirty = null;
   }
-  setConn(false);
-  planReconnect();          // the banner shows now and the retry is scheduled no matter what follows
+  // A stream live a moment ago gets a grace window before the tab shows offline.
+  if (!S.conn.grace) {
+    if (S.conn.up && navigator.onLine !== false && Date.now() - S.conn.lastBeat < WATCHDOG_MS * (isGuest() ? 2 : 1)) {
+      S.conn.grace = setTimeout(lostNow, window.LYRA_CONN_GRACE_MS ?? 3000);
+    } else lostNow();
+  }
+  planReconnect();
   // Only the session that started this check can be expired by its response.
   const session = S.session;
   api('GET', passiveRead('/api/v1/auth/me'), undefined, {}, { timeoutMs: 5000 }).catch(e => {
@@ -2745,7 +2584,32 @@ function dropConnection(es) {
   });
 }
 
+function lostNow() {
+  clearTimeout(S.conn.grace);
+  S.conn.grace = 0;
+  S.conn.quiet = false;
+  setConn(false);
+  S.share?.state(false);
+  paintRetry();
+}
+
+// Network back, page restored or shown: reconnect (or retry a reload) now.
+function wake() {
+  const sh = S.share;
+  if (!S.me || navigator.onLine === false || sh?.following || sh?.isSleeping()) return;
+  if ((!S.es && (S.conn.wasDown || S.conn.timer)) || S.es?.readyState === 2) { S.conn.attempt = 0; connectEvents(); }
+  else if (S.resync.pending && !S.resync.inflight && S.resync.attempt) { S.resync.attempt = 0; startResync(null); }
+}
+window.addEventListener('online', wake);
+window.addEventListener('pageshow', (ev) => { if (ev.persisted) wake(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) wake(); });
+window.addEventListener('offline', () => {
+  if (S.conn.grace) lostNow();
+  if (!S.es && S.conn.timer) planReconnect();
+});
+
 function finishSyncBanner() {
+  if (S.conn.quiet) { S.conn.quiet = false; $('conn-banner').hidden = true; return; }
   if (!S.conn.up) return;
   showBanner('Back online.', true);
   setTimeout(() => { if (S.conn.up && !S.resync.pending) $('conn-banner').hidden = true; }, 1500);
@@ -2820,8 +2684,7 @@ async function finishReplayResume(latestId) {
   }
 }
 
-// Reload the board after a reset or a reconnect. The cursor only moves once the reload worked;
-// failures retry with backoff behind the banner.
+// Reload the board after a reset or a reconnect; the cursor moves only once it worked, failures retry with backoff.
 async function startResync(latest, opts) {
   const r = S.resync;
   const o = opts || {};
@@ -2852,8 +2715,7 @@ async function startResync(latest, opts) {
     await refreshAll(r.initial);
     if (session !== S.session) return;      // signed out meanwhile
     r.initial = false;                      // the view is restored; later loops are plain reloads
-    // Events that arrived during the reload: apply them (and any that arrive meanwhile) before the
-    // board counts as current. Only then does the cursor move and the badge read "live".
+    // Apply events that arrived during the reload before the board counts as current.
     while (hasDirty(r.dirty) && !r.again) {
       const flags = r.dirty;
       r.dirty = null;
@@ -2887,13 +2749,14 @@ function retryResync() {
   const r = S.resync;
   clearTimeout(r.timer);
   r.attempt += 1;
+  S.conn.quiet = false;
+  setConn(S.conn.up);
   const delay = Math.min(30, Math.pow(2, r.attempt)) * (0.5 + Math.random() * 0.5);
   showBanner(`Could not ${S.board ? 'reload' : 'load'} the board. Resyncing in ${Math.max(1, Math.round(delay))} s…`, false);
   r.timer = setTimeout(() => startResync(null), delay * 1000);
 }
 
-// Health watchdog: a silent stream (no tick or event for 30 s, 60 s for a guest) is treated as dead. lastBeat
-// starts when the EventSource is created, so a connect whose response never arrives is caught too.
+// Watchdog: a stream silent 30 s (60 s for a guest), counted from its creation, is dead.
 setInterval(() => {
   if (S.es && Date.now() - S.conn.lastBeat > WATCHDOG_MS * (isGuest() ? 2 : 1)) dropConnection(S.es);
 }, 5000);
@@ -2902,8 +2765,7 @@ function onEvent(type, ev) {
   S.conn.lastBeat = Date.now();
   if (ev.lastEventId) {
     S.seenEventId = ev.lastEventId;
-    // Held back while a reload is pending, and never taken from a reset frame (it names the server's
-    // newest event, which is only ours once the reload has succeeded).
+    // Held back during a reload, and never taken from a reset frame (ours only once the reload worked).
     if (!S.resync.pending && type !== 'reset') S.lastEventId = ev.lastEventId;
   }
   if (type === 'tick') return;
@@ -2933,7 +2795,7 @@ function onEvent(type, ev) {
       if (!inReplay) clearFailed(d.sender_id);      // an agent that replies is reachable
       if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
       invalidate({ convs: true, activity: !isGuest(), convAppend: inConv });
-      historyActivityEvent(d);
+      window.historyActivityEvent?.(d);
       break;
     case 'message_state':
       if (d.state === 'failed') noteFailed(d.conversation_id, d.recipient_id);
@@ -2950,7 +2812,7 @@ function onEvent(type, ev) {
         break;
       }
       invalidate({ activity: !isGuest(), convDirtyId: inConv ? d.id : null, conv: inConv && d.id == null });
-      historyActivityEvent(d);
+      window.historyActivityEvent?.(d);
       break;
     case 'message_progress':
       if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
@@ -3051,7 +2913,7 @@ function onEvent(type, ev) {
       if (typeof memberProjectRevision !== 'undefined') memberProjectRevision++;
       const thMatch = TH.taskId != null && $('task-history-dialog').open && d.task_id === TH.taskId;
       invalidate({ board: true, taskHistory: syncing && thMatch });
-      if (!syncing) historyEvent(d);
+      if (!syncing) window.historyEvent?.(d);
       break;
     }
     case 'conversation': invalidate({ convs: true }); break;
@@ -3098,7 +2960,7 @@ function onEvent(type, ev) {
 function setConn(up, text) {
   S.conn.up = up;
   const live = $('live');
-  const syncing = up && S.resync.pending;    // connected, but the board is not current yet
+  const syncing = up && S.resync.pending && !S.conn.quiet;    // connected, but the board is not current yet
   live.querySelector('.live-text').textContent = !up ? 'offline' : syncing ? 'syncing' : 'live';
   live.classList.toggle('on', up && !syncing);
   live.classList.toggle('off', !up || syncing);
@@ -3117,17 +2979,19 @@ function showBanner(text, ok) {
 function planReconnect() {
   clearTimeout(S.conn.timer);
   clearInterval(S.conn.tick);
-  const base = Math.min(30, Math.pow(2, S.conn.attempt));
+  const base = navigator.onLine === false ? 30 : S.conn.attempt ? Math.min(30, Math.pow(2, S.conn.attempt)) : .25;
   const delay = base * (0.5 + Math.random() * 0.5);
   S.conn.attempt += 1;
   S.conn.retryAt = Date.now() + delay * 1000;
-  const paint = () => {
-    const s = Math.max(0, Math.ceil((S.conn.retryAt - Date.now()) / 1000));
-    showBanner(`Connection lost. Reconnecting… (retry in ${s} s)`, false);
-  };
-  paint();
-  S.conn.tick = setInterval(paint, 1000);
-  S.conn.timer = setTimeout(() => { clearInterval(S.conn.tick); connectEvents(); }, delay * 1000);
+  paintRetry();
+  S.conn.tick = setInterval(paintRetry, 1000);
+  S.conn.timer = setTimeout(() => { clearInterval(S.conn.tick); if (navigator.onLine === false) planReconnect(); else connectEvents(); }, delay * 1000);
+}
+
+function paintRetry() {
+  if (S.conn.grace) return;
+  const s = Math.max(0, Math.ceil((S.conn.retryAt - Date.now()) / 1000));
+  showBanner(`Connection lost. Reconnecting… (retry in ${s} s)`, false);
 }
 
 $('conn-retry').addEventListener('click', () => {
@@ -3260,11 +3124,6 @@ syncComposerPlaceholder();
 mqHideKbdHints.addEventListener('change', syncComposerPlaceholder);
 mqPhone.addEventListener('change', () => {
   closeNotifyMenu(false);
-  if ($('avatar-dialog').open && !$('avatar-dialog').dataset.view) {
-    const titleFocused = document.activeElement === $('avatar-dialog-title');
-    syncAvatarLayout();
-    if (!mqPhone.matches && titleFocused) focusAvatarField(avatarFields()[0]);
-  }
   if (!S.view) return;
   if (!mqPhone.matches && typeof clearMemberSettings === 'function') clearMemberSettings();
   renderThreadHeader();
@@ -4085,7 +3944,7 @@ for (const evName of ['pointerover', 'focusin']) {
     const isTouch = evName === 'pointerover' && ev.pointerType === 'touch';
     const allowFetch = !isTouch && !mqNoHover.matches;
     const t = ev.target && ev.target.closest ? ev.target : null;
-    if (!t) return;
+    if (!t || t.closest('#ext-thread-view')) return;   // remote ids
     const taskChip = t.closest('.md-task-ref[data-task-id]');
     if (taskChip) { syncTaskChipTip(taskChip); return; }
     const projectChip = t.closest('.md-project-ref[data-project-id]');
@@ -4107,35 +3966,6 @@ for (const evName of ['pointerout', 'focusout']) {
   }, true);
 }
 
-// Projects, with the task in view: clears a status filter that would hide it, then a calm pulse.
-function jumpToTask(projectId, taskId) {
-  const p = (S.board && S.board.projects || []).find((x) => x.id === projectId);
-  if (!p) { toast('This project is no longer on the board.', 'bad'); return; }
-  const t = (p.tasks || []).find((x) => x.id === taskId);
-  if (t && S.view.taskStatusFilter && S.view.taskStatusFilter !== 'all' && S.view.taskStatusFilter !== t.status) {
-    S.view.taskStatusFilter = 'all';
-  }
-  if (t) {
-    const index = projectTaskList(p, S.view.taskStatusFilter).indexOf(t);
-    S.view.taskPage = { project: p.id, filter: S.view.taskStatusFilter, page: Math.floor(index / TASK_PAGE_SIZE) + 1 };
-  }
-  const jump = { id: taskId, at: performance.now() };
-  S.taskJump = jump;
-  openProjectTab(p);
-  setTimeout(() => {
-    if (S.taskJump !== jump) return;
-    S.taskJump = null;
-    $('projects').querySelector('.task.is-jump-target')?.classList.remove('is-jump-target');
-  }, TASK_JUMP_MS);
-  requestAnimationFrame(() => {
-    if (S.taskJump && S.taskJump !== jump) return;
-    const row = document.querySelector(`.task[data-task-id="${taskId}"]`);
-    if (!row) { toast(`Task #${taskId} is not in this project any more.`, 'bad'); return; }
-    row.scrollIntoView({ block: 'center' });
-    row.setAttribute('tabindex', '-1');
-    row.focus({ preventScroll: true });
-  });
-}
 
 function statusPill(a) {
   const act = activity(a);
@@ -6027,9 +5857,30 @@ async function setHold(a, hold) {
   } catch (e) { window.alert(e.message); }
 }
 
-// --- machine aliases: right-click menu and rename dialog -------------------------
-
-// --- Stage 5C: edit an agent's name and avatar --------------------------------------------------
+let hostMenuSeq = 0, hostMenuScroll = 0;
+function avatarEditor(open) { return openPanel('avatar-editor', open); }
+function openAvatarDialog(a) { return avatarEditor(() => editAgentAvatar(a)); }
+function openProjectAvatarDialog(p) {
+  const fromDialog = $('project-dialog').open;
+  return avatarEditor(() => {
+    if (!fromDialog || $('project-dialog').open) editProjectAvatar(p);
+  });
+}
+function openHostDialog(host) { return avatarEditor(() => editHost(host)); }
+function saveHostAlias(host, name) { return avatarEditor(() => submitHostAlias(host, name)); }
+function openHostMenu(ev, host) {
+  ev.preventDefault();
+  const seq = ++hostMenuSeq, card = ev.currentTarget;
+  const at = { type: ev.type, clientX: ev.clientX, clientY: ev.clientY, rect: card.getBoundingClientRect() };
+  hostMenuScroll = $('roster').scrollTop;
+  return avatarEditor(() => {
+    if (seq === hostMenuSeq && card.isConnected) showHostMenu(at, host);
+  });
+}
+function closeHostMenu(restore) {
+  hostMenuSeq++;
+  window.hideHostMenu?.(restore);
+}
 
 // Task #264: the menu body is lazy (agent-menu.js). A newer open, any close or a removed anchor drops a pending open.
 let agentMenuSeq = 0;
@@ -6085,511 +5936,15 @@ document.addEventListener('contextmenu', (ev) => {
   openAgentMenu(ev, a, el);
 }, true);
 
-// Shared agent/project avatar editor draft; AV_PENDING serializes in-flight uploads/saves per target.
-const AV = { kind: 'agent', target: null, draft: null, session: 0, mobileView: 'account' };
-const AV_PENDING = new Map();
-// Server-confirmed avatar baseline per target key (survives board refreshes across uploads).
-const AV_CONFIRMED = new Map();
-
-function avatarConfirmed(key, fallback) { return AV_CONFIRMED.get(key) || fallback; }
-
-function confirmAvatar(key, fields) { AV_CONFIRMED.set(key, Object.assign({}, AV_CONFIRMED.get(key), fields)); }
-const AV_NOTE = 'PNG, JPEG or WebP, up to 512 KB. Applies right away.';
-
-function avatarKey(kind, id) { return kind + ':' + id; }
-
-// The writes in flight for `key`, or for the target the editor is open for.
-function avatarPending(key) {
-  return AV_PENDING.get(key || (AV.target ? avatarKey(AV.kind, AV.target.id) : '')) || null;
-}
-
-function avatarSaving() { const p = avatarPending(); return !!(p && p.save); }
-
-function setAvatarPending(key, field, value) {
-  const p = Object.assign({ upload: false, save: null }, AV_PENDING.get(key), { [field]: value });
-  if (p.upload || p.save) AV_PENDING.set(key, p);
-  else AV_PENDING.delete(key);
-}
-
-function avatarNote(p) { return p && p.save ? 'Saving…' : p && p.upload ? 'Uploading…' : AV_NOTE; }
-
-// The draft an opening starts from, or starts again from once a Save of the same target settles.
-function setAvatarDraft(name, av, mcp) {
-  AV.draft = Object.assign({ name }, avatarParts(av));
-  AV.custom = { icon: AV.draft.icon, color: AV.draft.color };     // a current value outside the presets
-  $('av-name').value = AV.kind === 'project' ? '' : (name || '');
-  const fields = clear($('av-mcp'));
-  fields.hidden = !mcp;
-  if (mcp) {
-    const providers = new Set(['mcp', ...POOL_PROVIDER_ORDER, mcp.provider]);
-    const select = h('select', { id: 'av-provider' }, ...[...providers].map(key =>
-      h('option', { value: key, text: providerName(key) })));
-    select.value = mcp.provider;
-    fields.append(h('label', {}, 'Provider ', select), h('label', {}, 'Client label ',
-      h('input', { id: 'av-client', maxlength: '64', value: mcp.runtime || '' })));
-    if (mcp.eligible) {
-      const note = h('p', { id: 'av-readall-note', class: 'av-readall-note', hidden: !mcp.read_all },
-        'This seat can then read every chat it is not in, including guest-shared chats and attachment details, '
-        + 'and what it reads leaves the board for its cloud provider. Person-to-person DMs stay private.');
-      const sw = h('button', { type: 'button', role: 'switch', id: 'av-readall', class: 'control-switch-row av-readall',
-        'aria-checked': String(!!mcp.read_all), 'aria-describedby': 'av-readall-note',
-        onclick: () => { const on = sw.getAttribute('aria-checked') !== 'true'; sw.setAttribute('aria-checked', String(on)); note.hidden = !on; renderAvatarDialog(); } },
-      h('span', { class: 'control-switch-text' }, h('span', { text: 'Read all chats' }),
-        h('small', { text: 'Senator and Consul seats only. Applies on Save.' })),
-      h('span', { class: 'notify-switch', 'aria-hidden': 'true' }));
-      fields.append(sw, note);
-    }
-  }
-}
-
-function avatarParts(av) {
-  const a = typeof av === 'string' ? { icon: av } : av && typeof av === 'object' ? av : {};
-  return { icon: a.icon || 'initials', color: a.color || null, image: a.image || null };
-}
-
-function draftAvatar(d) {
-  const out = {};
-  if (d.icon && d.icon !== 'initials') out.icon = d.icon;
-  if (d.color) out.color = d.color;
-  if (d.image) out.image = d.image;
-  return Object.keys(out).length ? out : null;
-}
-
-function openAvatarDialog(a) {
-  startAvatarDialog('agent', agentById(a.id) || a);
-}
-
-function openProjectAvatarDialog(p) {
-  startAvatarDialog('project', projectById(p.id) || p);
-}
-
-const [accountContent, editHeader] = $('av-phone-layout').content.children;
-
-// Move the existing controls while the phone sheet is mounted. Their listeners and
-// the original desktop editor survive the breakpoint, including an unsaved draft.
-function mountPhoneAvatar(phone) {
-  const form = $('avatar-form'), account = $('av-account');
-  if (phone === (account.parentElement === $('avatar-dialog'))) return;
-  const desktop = $('av-desktop-notify'), group = $('av-group-mentions'), exit = $('av-signout'), apiBtn = $('av-guest-api');
-  if (phone) {
-    accountContent.querySelector('#av-notify-rows').prepend(group, desktop);
-    accountContent.querySelector('#av-profile').after(apiBtn);
-    accountContent.querySelector('#av-exit-group').append(exit);
-    account.append(accountContent);
-    form.before(account, editHeader);
-  } else {
-    if (accountContent.contains(desktop)) {
-      desktop.hidden = group.hidden = false;
-      desktop.setAttribute('role', 'switch');
-      account.append(desktop, group);
-    }
-    account.append(exit);
-    accountContent.remove();
-    editHeader.remove();
-    form.querySelector('.av-preview').after(apiBtn, account);
-  }
-}
-
-function renderAccountProfile() {
-  if (!AV.target || !$('av-profile')) return;
-  const face = viewer();
-  $('av-profile-face').replaceChildren(avatar(face, 'md'));
-  $('av-profile-name').textContent = face.display_name;
-  $('av-profile-sub').textContent = isGuest() ? 'Guest · Edit avatar' : 'Owner · Edit name & avatar';
-}
-
-function focusPhoneAvatar(returning = false) {
-  const edit = $('avatar-dialog').dataset.view === 'edit';
-  (edit ? $('av-back') : returning && AV.target ? $('av-profile') : $('av-account-title')).focus({preventScroll:true});
-}
-
-function syncAvatarLayout() {
-  const dialog = $('avatar-dialog'), form = $('avatar-form');
-  const selfView = AV.kind === 'self';
-  mountPhoneAvatar(selfView);
-  const title = $('avatar-dialog-title');
-  if (mqPhone.matches) title.tabIndex = -1;
-  else title.removeAttribute('tabindex');
-  title.toggleAttribute('autofocus', mqPhone.matches && !selfView);
-  const overview = selfView && AV.mobileView === 'account';
-  // Account can cover an active edit. Reuse that draft when Profile opens again.
-  if (!overview && AV.target && !AV.draft) {
-    if (AV.kind === 'self') AV.target = viewer();
-    prepareAvatarDraft();
-  }
-  form.hidden = overview;
-  $('av-account').hidden = !overview;
-  $('av-guest-api').hidden = !(AV.kind === 'self' && !!AV.target && isGuest());
-  dialog.setAttribute('aria-labelledby', selfView ? (overview ? 'av-account-title' : 'av-edit-title') : title.id);
-  if (!selfView) { delete dialog.dataset.view; return; }
-  dialog.dataset.view = AV.mobileView;
-  editHeader.hidden = overview;
-  $('av-edit-title').textContent = isGuest() ? 'Edit avatar' : 'Your avatar';
-  $('av-profile').hidden = !AV.target;
-  $('av-notifications').hidden = !AV.target;
-  renderAccountProfile();
-  if (S.view) renderNotifyToggle();
-}
-
-function prepareAvatarDraft() {
-  const target = AV.target, project = AV.kind === 'project';
-  const key = avatarKey(AV.kind, target.id), pending = avatarPending(key);
-  const confirmed = { name: project ? target.name : target.display_name, avatar: target.avatar };
-  if (AV.kind === 'agent' && target.presence?.connector === 'mcp') {
-    confirmed.mcp = { provider: target.presence.provider || 'mcp', runtime: target.presence.runtime || null,
-      read_all: !!target.mcp_read_all, eligible: target.role === 'senator' || target.role === 'consul' };
-  }
-  AV_CONFIRMED.set(key, confirmed);
-  const from = pending?.save || confirmed;
-  setAvatarDraft(from.name, from.avatar, from.mcp);
-  $('av-image-note').textContent = avatarNote(pending);
-  $('av-preview-handle').textContent = AV.kind === 'self'
-    ? (target.kind === 'guest' ? 'Guest, seen by the owner and people in your shared chats' : 'Owner')
-    : project ? 'Project' : '@' + target.handle;
-  $('av-error').textContent = '';
-  $('av-file').value = '';
-  renderAvatarDialog();
-}
-
-function switchPhoneAvatar(view) {
-  if (!AV.target || !$('avatar-dialog').open || !$('avatar-dialog').dataset.view) return;
-  if (view === 'account') {
-    AV.session++;
-    AV.draft = null;
-  }
-  AV.mobileView = view;
-  syncAvatarLayout();
-  $('avatar-dialog').scrollTop = 0;
-  focusPhoneAvatar(view === 'account');
-}
-
-function finishAvatarEdit() {
-  if ($('avatar-dialog').dataset.view) switchPhoneAvatar('account');
-  else $('avatar-dialog').close();
-}
-
-accountContent.querySelector('#av-profile').addEventListener('click', () => switchPhoneAvatar('edit'));
-editHeader.querySelector('#av-back').addEventListener('click', () => switchPhoneAvatar('account'));
-for (const close of [accountContent.querySelector('#av-account-close'), editHeader.querySelector('#av-edit-close')])
-  close.addEventListener('click', () => $('avatar-dialog').close());
-$('avatar-dialog').addEventListener('click', ev => {
-  const dialog = ev.currentTarget;
-  if (ev.target !== dialog || !dialog.dataset.view) return;
-  const r = dialog.getBoundingClientRect();
-  if (ev.clientX < r.left || ev.clientX >= r.right || ev.clientY < r.top || ev.clientY >= r.bottom) dialog.close();
-});
-$('avatar-dialog').addEventListener('close', () => {
-  const dialog = $('avatar-dialog');
-  if (dialog.open || !dialog.dataset.view) return;
-  mountPhoneAvatar(false);
-  delete dialog.dataset.view;
-  $('avatar-form').hidden = false;
-  $('av-account').hidden = true;
-  dialog.setAttribute('aria-labelledby', 'avatar-dialog-title');
-  AV.draft = null;
-});
-
-function startAvatarDialog(kind, target) {
-  const project = kind === 'project';
-  const self = kind === 'self';
-  // Before the first snapshot, the phone account dialog offers sign-out without creating an avatar draft.
-  const accountOnly = self && !target;
-  AV.session += 1;
-  AV.kind = kind;
-  AV.target = target;
-  AV.mobileView = 'account';
-  const hideName = accountOnly || project || (self && target.kind === 'guest');
-  $('avatar-dialog-title').textContent = self ? 'Your avatar' : project ? 'Project avatar' : 'Edit name & avatar';
-  $('avatar-dialog').classList.toggle('is-project', project);
-  $('av-name-field').hidden = hideName;
-  $('av-name').disabled = hideName;
-  AV.draft = null;
-  syncAvatarLayout();
-  $('avatar-dialog').showModal();
-  if ($('avatar-dialog').dataset.view) focusPhoneAvatar();
-  else if (mqPhone.matches) $('avatar-dialog-title').focus({preventScroll:true});
-  else if (hideName) focusAvatarField($('av-icons'));
-  else { $('av-name').focus(); $('av-name').select(); }
-}
-
-// The face the dialog previews: the agent with the draft name, or the project (its name is edited in
-// Edit project), both with the draft avatar.
-function avatarDraftFace() {
-  const t = AV.target;
-  const d = AV.draft;
-  return AV.kind === 'project' ? projectFace({ id: t.id, name: t.name, avatar: draftAvatar(d) })
-    : { id: t.id, kind: t.kind, handle: t.handle, role: t.role, display_name: d.name || t.display_name, avatar: draftAvatar(d) };
-}
-
-// The swatches stay in the page while the draft changes: only their checked state, tab stop and face
-// update, so Space, Enter or a click on one keeps the keyboard on it (a rebuild dropped focus to the page,
-// Sama's review). They are rebuilt only when the choices themselves change (a custom value of another
-// opening), and then the keyboard moves to the checked one. Handlers read AV.draft when they run, so a
-// swatch kept from an earlier opening edits the current draft.
-function syncSwatches(group, choices, build, update) {
-  const had = group.contains(document.activeElement);
-  const keys = choices.map((c) => c.key).join('\n');
-  const rebuilt = Array.from(group.children).map((el) => el.dataset.key).join('\n') !== keys;
-  if (rebuilt) clear(group).append(...choices.map(build));
-  Array.from(group.children).forEach((el, i) => {
-    const on = update(el, choices[i]);
-    el.setAttribute('aria-checked', String(on));
-    el.tabIndex = on ? 0 : -1;
-  });
-  // Whatever the value, each group keeps exactly one swatch in the keyboard route.
-  if (!group.querySelector('[tabindex="0"]') && group.firstElementChild) group.firstElementChild.tabIndex = 0;
-  if (rebuilt && had) focusAvatarField(group);
-}
-
-function renderAvatarDialog() {
-  const a = AV.target;
-  const d = AV.draft;
-  if (!a || !d) return;
-  const draft = avatarDraftFace();
-  const shape = AV.kind === 'project' ? { shape: 'square' } : {};
-  const ra = $('av-readall');
-  if (ra) shape.bronze = ra.getAttribute('aria-checked') !== 'true';
-  clear($('av-preview-face')).append(avatar(draft, 'lg', shape));
-  $('av-preview-name').textContent = draft.display_name;
-  const L = MOD.av;
-  const presetIcons = ['initials'].concat(Object.keys((L && L.ICONS) || {}));
-  // A current icon or color outside the presets stays a choice of its own ("Custom"), so it is never
-  // lost on Save and each group always has one checked, focusable swatch.
-  const customIcon = AV.custom && AV.custom.icon && !presetIcons.includes(AV.custom.icon) ? AV.custom.icon : null;
-  const icons = presetIcons.concat(customIcon ? [customIcon] : []).map((k) => ({ key: k, custom: k === customIcon,
-    label: k === 'initials' ? 'Initials' : k === customIcon ? 'Custom icon' : k }));
-  syncSwatches($('av-icons'), icons,
-    (c) => h('button', { type: 'button', role: 'radio', class: 'av-swatch av-icon' + (c.custom ? ' is-custom' : ''),
-      'data-key': c.key, 'data-icon': c.key, 'data-tip': c.label, 'aria-label': c.label,
-      onclick: () => { if (AV.draft && !avatarSaving()) { AV.draft.icon = c.key; renderAvatarDialog(); } } }, h('span', { 'aria-hidden': 'true' })),
-    (el, c) => {
-      el.firstElementChild.textContent = c.key === 'initials' ? ((L && L.initials(draft.display_name, draft.handle)) || '?')
-        : c.custom ? (L.spec(Object.assign({}, draft, { avatar: { icon: c.key } })).text || '?') : L.ICONS[c.key];
-      return d.icon === c.key;
-    });
-  const palette = (L && L.PALETTE) || [];
-  const customColor = AV.custom && AV.custom.color && !palette.some((c) => c.name === AV.custom.color)
-    ? { name: AV.custom.color, bg: L.color(AV.custom.color), custom: true } : null;
-  const colors = [{ name: 'auto', bg: null }].concat(palette, customColor && customColor.bg ? [customColor] : [])
-    .map((c) => Object.assign({ key: (c.custom ? 'custom:' : '') + c.name,
-      label: c.custom ? `Custom color ${c.name}` : c.bg ? c.name : 'Automatic' }, c));
-  syncSwatches($('av-colors'), colors,
-    (c) => {
-      const b = h('button', { type: 'button', role: 'radio', class: 'av-swatch av-color' + (c.bg ? '' : ' is-auto') + (c.custom ? ' is-custom' : ''),
-        'data-key': c.key, 'data-color': c.custom ? 'custom' : c.name, 'data-tip': c.label, 'aria-label': c.label,
-        onclick: () => { if (AV.draft && !avatarSaving()) { AV.draft.color = c.bg ? c.name : null; renderAvatarDialog(); } } });
-      if (c.bg) b.style.backgroundColor = c.bg;          // CSSOM, never a style attribute in markup
-      return b;
-    },
-    (el, c) => (d.color || 'auto') === c.name);
-  const pending = !!avatarPending();
-  const saving = avatarSaving();                        // read only until the Save settles
-  $('av-remove').hidden = !d.image;
-  $('av-remove').disabled = pending;
-  $('av-icons').classList.toggle('is-muted', !!d.image);
-  for (const g of [$('av-icons'), $('av-colors')]) g.setAttribute('aria-disabled', String(saving));
-  $('av-name').readOnly = saving;
-  if ($('av-provider')) { $('av-provider').disabled = saving; $('av-client').readOnly = saving; }
-  if ($('av-readall')) $('av-readall').disabled = saving;
-  $('av-upload').disabled = pending;
-  $('av-save').disabled = pending;
-}
-
-// Keyboard route (Tab never moves focus on this board): Up and Down step through the dialog's fields
-// (phone title and account controls, Name, Icon, Color, picture buttons, Cancel and Save). Left and Right step inside a
-// swatch group (the choice follows focus) or move between Cancel and Save.
-function avatarFields() {
-  const view = $('avatar-dialog').dataset.view;
-  if (view === 'account') return [$('av-account-title'), ...$('av-account').querySelectorAll('button')]
-    .filter(el => !el.closest('[hidden]') && !el.disabled);
-  const phone = view === 'edit' ? [$('av-back'), $('av-edit-close')] : mqPhone.matches ? [$('avatar-dialog-title')] : [];
-  return [...phone, $('av-guest-api'), $('av-name'), ...$('av-mcp').querySelectorAll('select:not([aria-hidden="true"]),.select-trigger:not([aria-hidden="true"]),input,#av-readall'),
-    $('av-icons'), $('av-colors'), $('av-upload'), $('av-remove'),
-    $('avatar-form').querySelector('[data-close]'), $('av-save')].filter((el) => !el.closest('[hidden]') && !el.disabled);
-}
-
-function focusAvatarField(el) {
-  const target = el.getAttribute('role') === 'radiogroup' ? el.querySelector('[tabindex="0"]') : el;
-  if (target) target.focus();
-}
-
-$('avatar-dialog').addEventListener('keydown', (ev) => {
-  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing) return;
-  const fields = avatarFields();
-  const group = ev.target.closest('[role="radiogroup"]');
-  const here = group || ev.target;
-  const at = fields.indexOf(here);
-  if (at === -1) return;
-  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
-    const next = fields[at + (ev.key === 'ArrowDown' ? 1 : -1)];
-    ev.preventDefault();
-    if (next) focusAvatarField(next);
-  } else if (group && (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft')) {
-    ev.preventDefault();
-    const items = Array.from(group.querySelectorAll('[role="radio"]'));
-    const i = Math.max(0, items.indexOf(ev.target));
-    items[(i + (ev.key === 'ArrowRight' ? 1 : -1) + items.length) % items.length].click();
-    const now = group.querySelector('[aria-checked="true"]');
-    if (now) now.focus();
-  } else if (!group && ev.target.tagName === 'BUTTON' && (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft')) {
-    const next = fields[at + (ev.key === 'ArrowRight' ? 1 : -1)];
-    if (next && next.tagName === 'BUTTON') { ev.preventDefault(); next.focus(); }
-  }
-});
-
-$('av-name').addEventListener('input', () => { if (AV.draft) { AV.draft.name = $('av-name').value; renderAvatarDialog(); } });
-$('av-upload').addEventListener('click', () => $('av-file').click());
-$('av-remove').addEventListener('click', () => { if (AV.draft) { AV.draft.image = null; renderAvatarDialog(); } });
-
-$('av-file').addEventListener('change', async () => {
-  const file = $('av-file').files && $('av-file').files[0];
-  $('av-file').value = '';
-  if (!file || !AV.target || avatarPending()) return;
-  const problem = B.avatarFileProblem(file);
-  $('av-error').textContent = problem;
-  if (problem) return;                                  // nothing is sent
-  const a = AV.target;
-  const project = AV.kind === 'project';
-  const key = avatarKey(AV.kind, a.id);
-  const session = AV.session;
-  const mine = () => session === AV.session;            // still the opening this upload started from
-  const here = () => !!AV.target && avatarKey(AV.kind, AV.target.id) === key;   // this opening or a later one for the same target
-  // The keyboard came from Upload image (the file chooser hands focus back to it); it is disabled until
-  // the upload settles, which drops focus to the page, so it gets it back then.
-  const back = document.activeElement === $('av-upload');
-  setAvatarPending(key, 'upload', true);                // Save waits for it (see AV_PENDING)
-  $('av-image-note').textContent = 'Uploading…';
-  renderAvatarDialog();
-  try {
-    const url = AV.kind === 'self' ? '/api/v1/me/avatar' : `/api/v1/admin/${project ? 'projects' : 'principals'}/${a.id}/avatar`;
-    const r = await api('POST', url, file,
-      { 'Content-Type': file.type });
-    const av = r.avatar && typeof r.avatar === 'object' ? r.avatar
-      : Object.assign({}, draftAvatar(avatarParts(avatarConfirmed(key, a).avatar)) || {}, { image: r.url });
-    setAvatarPending(key, 'upload', false);
-    confirmAvatar(key, { avatar: av });                 // the server set the picture: the new baseline
-    // Live now; the principal or project event confirms it.
-    if (project) applyProjectUpdate(a.id, { avatar: av });
-    else applyPersonUpdate(a.id, { avatar: av });
-    if (here() && AV.draft) {                           // only the picture: the icon and color stay the draft's
-      AV.draft.image = avatarParts(av).image;
-      $('av-image-note').textContent = 'Picture updated.';
-    }
-  } catch (e) {
-    setAvatarPending(key, 'upload', false);
-    const why = e.status === 413 ? 'That image is too large for the server.' : `Upload failed: ${e.message}`;
-    if (here() && $('avatar-dialog').open && $('avatar-dialog').dataset.view !== 'account') {
-      $('av-error').textContent = why;
-      $('av-image-note').textContent = AV_NOTE;
-    } else toast(why, 'bad');                            // closed meanwhile: still said
-  } finally {
-    setAvatarPending(key, 'upload', false);
-    if (here()) renderAvatarDialog();
-    const ae = document.activeElement;
-    if (mine() && back && (!ae || ae === document.body || ae === $('avatar-dialog'))) $('av-upload').focus();
-  }
-});
-
-$('avatar-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const a = AV.target;
-  const d = AV.draft;
-  const project = AV.kind === 'project';
-  // Enter in the name field submits too: never while a picture uploads (its draft lacks it) or a Save of
-  // the same target is still in flight (see AV_PENDING).
-  if (!a || !d || avatarPending()) return;
-  const name = project ? a.name : (d.name || '').trim();
-  if (!name) { $('av-error').textContent = 'Give the agent a name.'; $('av-name').focus(); return; }
-  const key = avatarKey(AV.kind, a.id);
-  // Compared with what the server last confirmed (AV_CONFIRMED), not with the object captured at open time.
-  const base = avatarConfirmed(key, { name: project ? a.name : a.display_name, avatar: a.avatar });
-  const body = {};
-  if (!project && !(AV.kind === 'self' && a.kind === 'guest') && name !== base.name) body.display_name = name;
-  const next = draftAvatar(d);
-  if (JSON.stringify(next) !== JSON.stringify(draftAvatar(avatarParts(base.avatar)))) body.avatar = next;
-  const ra = $('av-readall');
-  const mcp = base.mcp && { provider: $('av-provider').value, runtime: $('av-client').value.trim() || null,
-    read_all: ra ? ra.getAttribute('aria-checked') === 'true' : !!base.mcp.read_all, eligible: !!base.mcp.eligible };
-  if (mcp) {
-    for (const key of ['provider', 'runtime']) if (mcp[key] !== base.mcp[key]) body[key] = mcp[key];
-    if (mcp.read_all !== !!base.mcp.read_all) body.mcp_read_all = mcp.read_all;
-  }
-  if (!Object.keys(body).length) { finishAvatarEdit(); return; }
-  const session = AV.session;
-  const mine = () => session === AV.session;            // a later opening (another agent) is left alone
-  const later = () => !mine() && !!AV.target && avatarKey(AV.kind, AV.target.id) === key;   // reopened meanwhile
-  const saving = { name, avatar: 'avatar' in body ? next : base.avatar, mcp };
-  setAvatarPending(key, 'save', saving);
-  $('av-image-note').textContent = 'Saving…';
-  renderAvatarDialog();
-  try {
-    let saved = saving.avatar;
-    if (project) {
-      const r = await api('PATCH', `/api/v1/projects/${a.id}`, body);    // the avatar only: owner-only on the server
-      if (r && r.project) saved = r.project.avatar;
-      setAvatarPending(key, 'save', null);
-      confirmAvatar(key, { avatar: saved });
-      applyProjectUpdate(a.id, { avatar: saved });
-      toast(`Saved the ${name} avatar.`);
-    } else {
-      if (AV.kind === 'self') {
-        const patch = {};
-        if ('display_name' in body) patch.display_name = name;
-        const before = avatarParts(base.avatar);
-        for (const field of ['icon', 'color']) {
-          if (before[field] !== d[field]) patch[field] = next?.[field] ?? null;
-        }
-        if (before.image && !d.image) patch.image = null;
-        const result = await api('PATCH', '/api/v1/me/avatar', patch);
-        saved = result.avatar;
-      } else await api('PATCH', `/api/v1/admin/principals/${a.id}`, body);
-      setAvatarPending(key, 'save', null);
-      confirmAvatar(key, { name, avatar: saved, mcp });
-      if (mcp) {
-        const presence = agentById(a.id)?.presence;
-        if (presence) for (const key of ['provider', 'runtime']) if (key in body) presence[key] = body[key];
-        if ('mcp_read_all' in body && agentById(a.id)) {
-          agentById(a.id).mcp_read_all = body.mcp_read_all;
-          const own = new Set(S.board?.read_own_ids || []);
-          if (body.mcp_read_all) own.delete(a.id); else own.add(a.id);
-          if (S.board) S.board.read_own_ids = [...own];
-        }
-        schedule({ board: true });
-      }
-      applyPersonUpdate(a.id, Object.assign({}, body.display_name ? { display_name: name } : {}, 'avatar' in body ? { avatar: saved } : {}));
-      toast(`Saved ${name}.`);
-    }
-    if (mine()) finishAvatarEdit();
-    else if (later() && AV.draft) {                     // the reopened editor starts from what was saved
-      setAvatarDraft(name, saved, mcp);
-      $('av-image-note').textContent = AV_NOTE;
-    }
-  } catch (e) {
-    setAvatarPending(key, 'save', null);
-    if (later() && AV.draft) {                          // it never saved: back to the avatar before it
-      const was = avatarConfirmed(key, base);
-      setAvatarDraft(was.name, was.avatar, was.mcp);
-    }
-    if ((mine() || later()) && $('avatar-dialog').open && $('avatar-dialog').dataset.view !== 'account') {
-      $('av-error').textContent = `Could not save: ${e.message}`;
-      $('av-image-note').textContent = AV_NOTE;
-    } else toast(`Could not save ${name}: ${e.message}`, 'bad');      // closed meanwhile: still said
-  } finally {
-    setAvatarPending(key, 'save', null);
-    if (mine() || later()) renderAvatarDialog();
-  }
-});
-
 // A project's avatar changed here (Task #24): Projects, the Conversations list, an open project chat's header
 // and an open Edit project dialog follow at once; the project event's board reload confirms it.
 function applyProjectUpdate(id, fields) {
   const p = projectById(id);
   if (p) Object.assign(p, fields);
-  if (editingProject && editingProject.id === id && editingProject !== p) Object.assign(editingProject, fields);
+  window.refreshProjectAvatar?.(id, fields);
   renderProjects();
   renderConvList();
   if (S.conv && B.isGroup(S.conv)) renderThreadHeader();
-  paintProjectAvatarRow();
 }
 
 // One person changed (a save here, or a principal event): every place that shows them follows at once:
@@ -6621,91 +5976,20 @@ function applyPrincipals(all) {
   for (const c of S.convs) n += B.refreshPeople(c.members, people);
   if (S.conv) n += B.refreshPeople(S.conv.members, people);
   for (const entry of S.cache.values()) B.refreshPeople(entry.msgs, people);
-  if (all) { renderAgents(); renderConvList(); syncOpenHistory(); }
+  if (all) { renderAgents(); renderConvList(); window.syncOpenHistory?.(); }
   else if (n) renderConvList();
-  if (S.conv && (all || n || isGuest())) { renderThreadHeader(); renderComposer(); }
+  if (S.conv && (all || n || isGuest())) { renderThreadHeader(); renderComposerIdle(); }
   if (n && S.conv && S.msgsConvId === S.conv.id) renderMessages({ keep: true });
   else if (commentsUI && S.conv && S.msgsConvId === S.conv.id) commentsUI.syncVisibleThreads();
   return n;
 }
 
-function openHostMenu(ev, host) {
-  ev.preventDefault();
-  const menu = $('host-menu');
-  S.menuHost = host;
-  menu.querySelector('[data-act="clear"]').hidden = !(host.display_name && host.display_name !== host.host);
-  menu.hidden = false;
-  const r = ev.currentTarget.getBoundingClientRect();
-  const fromKeys = ev.type === 'keydown' || !ev.clientX;     // keyboard: anchor to the card, not the pointer
-  const x = fromKeys ? r.left + 12 : ev.clientX;
-  const y = fromKeys ? r.top + 24 : ev.clientY;
-  const w = menu.offsetWidth; const hgt = menu.offsetHeight;
-  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - w - 8)) + 'px';
-  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - hgt - 8)) + 'px';
-  menu.querySelector('button:not([hidden])').focus();
-}
-
-function closeHostMenu(restoreFocus) {
-  const menu = $('host-menu');
-  if (menu.hidden) return;
-  menu.hidden = true;
-  if (restoreFocus && S.menuHost) {
-    const card = document.querySelector(`.rail-card[data-host="${CSS.escape(S.menuHost.host)}"]`);
-    if (card) card.focus();
-  }
-}
-
-$('host-menu').addEventListener('click', (ev) => {
-  const b = ev.target.closest('button[data-act]');
-  if (!b || !S.menuHost) return;
-  const host = S.menuHost;
-  closeHostMenu(false);
-  if (b.dataset.act === 'rename') openHostDialog(host);
-  else if (b.dataset.act === 'clear') saveHostAlias(host.host, null);
-  else if (b.dataset.act === 'details') {
-    if (!S.view.expandedMachineIds.includes(host.host)) toggleIn(S.view.expandedMachineIds, host.host);
-    renderAgents();
-  }
-});
-$('host-menu').addEventListener('keydown', (ev) => {
-  const items = Array.from($('host-menu').querySelectorAll('button:not([hidden])'));
-  const i = items.indexOf(document.activeElement);
-  if (ev.key === 'Escape') { ev.preventDefault(); closeHostMenu(true); }
-  else if (ev.key === 'ArrowDown') { ev.preventDefault(); items[(i + 1) % items.length].focus(); }
-  else if (ev.key === 'ArrowUp') { ev.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
-  else if (ev.key === 'Tab') closeHostMenu(false);
-});
 document.addEventListener('pointerdown', (ev) => { if (!ev.target.closest('#host-menu')) closeHostMenu(false); });
 window.addEventListener('resize', () => closeHostMenu(false));
-$('roster').addEventListener('scroll', () => closeHostMenu(false), { passive: true });
-
-let editingHost = null;
-function openHostDialog(host) {
-  editingHost = host;
-  $('host-dialog-host').textContent = `Host name: ${host.host}`;
-  $('host-alias').value = host.display_name && host.display_name !== host.host ? host.display_name : '';
-  $('host-error').textContent = '';
-  $('host-dialog').showModal();
-  $('host-alias').focus();
-}
-
-async function saveHostAlias(host, name) {
-  try {
-    await api('PUT', `/api/v1/admin/hosts/${encodeURIComponent(host)}`, { display_name: name && name.trim() ? name.trim() : null });
-    schedule({ board: true });
-    return true;
-  } catch (e) {
-    if ($('host-dialog').open) $('host-error').textContent = e.message; else window.alert(e.message);
-    return false;
-  }
-}
-
-$('host-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  if (!editingHost) return;
-  if (await saveHostAlias(editingHost.host, $('host-alias').value)) $('host-dialog').close();
-});
-
+// Shift+F10 may follow focus scrolling before the queued scroll event fires.
+$('roster').addEventListener('scroll', () => {
+  if ($('roster').scrollTop !== hostMenuScroll) closeHostMenu(false);
+}, { passive: true });
 // =============================================================================
 // Conversations: pins, unread badges, read receipts
 // =============================================================================
@@ -8057,6 +7341,7 @@ function cancelComposerFocus() {
 }
 
 function leaveConv(keepRemote = false) {
+  resetTyping();
   cancelComposerFocus();
   closeRefChoiceMenu(false);
   closeTaskPriorityMenu(false);
@@ -8297,6 +7582,7 @@ function noteLoaded(list, id) {
 function lastMsgId() { return S.msgs.length ? S.msgs[S.msgs.length - 1].id : 0; }
 
 function clearSelectedThread() {
+  resetTyping();
   ++S.navigation;
   S.win = freshWindow(S.win.gen + 1);
   S.composeMode = 'queue';
@@ -8340,6 +7626,7 @@ function transcriptGone(e) {
   if (e.status !== 404 && e.status !== 403) return false;
   if (isGuest()) { closeUnsharedChat(); return true; }
   closeWorkPop();
+  resetTyping();
   S.conv = null; S.view.selectedConvId = null; saveView(); renderThread();
   return true;
 }
@@ -8492,7 +7779,7 @@ async function reloadConv(opts) {
     if (typingStateKey() !== typingBefore) renderConvList();
     if (o.markRead) allowDisplayedThreadRead(r.messages?.at(-1)?.id || 0);
     renderMessages({ toBottom: o.toBottom, grew: lastMsgId() > before });
-    renderComposer();
+    renderComposerIdle();
   } catch (e) {
     if (navigation !== S.navigation || seq <= v.committed || gen !== S.win.gen) return;
     if (e.status === 404 || e.status === 403) { S.cache.delete(id); pruneRefTipMsgConv(id); }
@@ -9738,21 +9025,20 @@ function messageNode(m, ctx, questions) {
   if (ext ? ext.canReply?.(m) : canReply(m)) {
     foot.append(h('button', { type: 'button', class: 'quiet', onclick: () => (ext ? ext.onReply(m) : startReply(m)) }, 'Reply'));
   }
-  const rx = ext ? (MOD.rx && Array.isArray(m.reactions) && m.reactions.length
-    ? MOD.rx.row(m.reactions, { viewerId: ext.viewerId, canReact: false }) : null) : reactionRow(m);
+  const rx = ext ? ext.rx?.(m) : reactionRow(m);
   if (rx) bubble.append(rx);
   if (!ext && m.id && !m.local && !sys) foot.append(favorites.foot(m.id));
   bubble.append(foot);
-  const tools = !ext && !sys && msgTools(m);
+  const tools = !sys && (ext ? ext.tools?.(m) : msgTools(m));
   if (tools) bubble.append(tools);
-  const tapped = tools && m.id != null && S.rx.tapped === String(m.id);
+  const tapped = !ext && tools && m.id != null && S.rx.tapped === String(m.id);
   const node = h('div', { class: 'msg' + (mine ? ' mine' : '') + (m.local ? ' local' : '') + (tapped ? ' is-tools' : '') + (sys ? ' sys-note' + (last ? ' is-last' : '') : ''),
     'data-msg-id': m.id || '',
     'data-ext-msg-id': ext && m.id != null ? String(m.id) : null,
     // A row is focusable by script only (the board never moves focus on Tab): see onMsgKey.
-    tabindex: !ext && m.id != null && !m.local ? '-1' : null,
-    oncontextmenu: !ext ? (ev) => onMsgContextMenu(ev, m) : null,
-    onkeydown: !ext ? (ev) => onMsgKey(ev, m) : null });
+    tabindex: m.id != null && !m.local ? '-1' : null,
+    oncontextmenu: (ev) => (ext ? ext.menu?.(ev, m) : onMsgContextMenu(ev, m)),
+    onkeydown: (ev) => (ext ? ext.key?.(ev, m) : onMsgKey(ev, m)) });
   if (!mine) {
     const av = sys ? icon(last ? 'warn' : 'clock', 16)
       : ext ? ext.resolveAvatar(m.sender, 'sm') : avatar(m.sender, 'sm');
@@ -11054,14 +10340,39 @@ function removeFromStoredDraft(key, id) {
   store.drafts.save(key, d);
 }
 
+// Task #328: a key only toggles Send. Size, route and @mention list wait a frame (and an IME commit); the draft
+// waits 300 ms, or a blur, hide, send or chat switch; a live refresh redraws the composer after 500 ms of quiet.
+const TY = { at: 0, frame: 0, ime: false, draft: 0, late: 0, h: '' };
+
 function saveDraft() {
+  clearTimeout(TY.draft);
+  TY.draft = 0;
   const key = draftKey();
   if (!key || !store) return;
   const attachments = S.staged.filter((i) => i.image).map((i) => attachmentMeta(i.image, i.name));
   const persistedMode = composeMode() === 'steer' ? 'queue' : composeMode();
   store.drafts.save(key, { text: $('compose-body').value, replyToId: S.replyTo ? S.replyTo.id : null,
     mode: persistedMode, attachments });
-  $('draft-hint').textContent = $('compose-body').value || attachments.length ? 'Draft saved' : '';
+  const hint = $('compose-body').value || attachments.length ? 'Draft saved' : '';
+  if ($('draft-hint').textContent !== hint) $('draft-hint').textContent = hint;
+}
+
+function flushDraft() { if (TY.draft) saveDraft(); }
+
+// Every way out of a chat: the draft is written while S.conv still names it, and nothing is left waiting.
+function resetTyping() {
+  flushDraft();
+  cancelAnimationFrame(TY.frame);
+  clearTimeout(TY.late);
+  Object.assign(TY, { at: 0, frame: 0, ime: false, late: 0, h: '' });
+  closeMention();
+}
+
+function renderComposerIdle() {
+  clearTimeout(TY.late);
+  const wait = TY.ime ? 500 : TY.at + 500 - Date.now();
+  if (wait > 0 && document.activeElement === $('compose-body')) TY.late = setTimeout(renderComposerIdle, wait);
+  else renderComposer();
 }
 
 // Never measures a hidden composer: a hidden textarea reads 0 and would collapse a grown draft.
@@ -11077,7 +10388,10 @@ function autoGrow() {
   const short = KB.open && document.documentElement.dataset.kbFit;    // a short keyboard: one line, then scroll
   const cap = short ? 40 : KB.open && vv ? Math.min(120, vv.height * 0.28) : Math.min(220, window.innerHeight * 0.32);
   if (!B.growTextarea(el, cap, 40)) return;
-  $('pane-chats').style.setProperty('--composer-h', comp.offsetHeight + 'px');
+  const hpx = comp.offsetHeight + 'px';
+  if (hpx === TY.h) return;
+  TY.h = hpx;                               // only the two pills read it
+  for (const id of ['new-pill', 'latest-pill']) $(id).style.setProperty('--composer-h', hpx);
 }
 
 // Send keeps the message box focused, so on a phone the keyboard stays open between messages (no
@@ -11248,6 +10562,7 @@ function cycleComposeMode(step) {
 function composeMode() { return (inGroup() || S.conv?.kind === 'human_dm') ? 'queue' : S.composeMode || 'queue'; }
 
 function renderComposer() {
+  clearTimeout(TY.late);
   const ro = !S.conv || S.conv.read_only || S.conv.kind === 'agent_agent';
   $('read-only').hidden = !(S.conv && ro);
   $('read-only').textContent = B.readOnlyNote(S.conv, viewer().id);
@@ -11303,8 +10618,17 @@ const groupMentions = (q) => B.mentionCandidates(guestNoAgents() ? [] : groupInf
   { agentById, humans: groupHumans(S.conv), selfId: viewer().id });
 
 // "Default: @dario" (no mention: the leader gets it), "To: @alpha @beta", "Notifies @human · no agent woken", or no recipient at all.
+// Task #328: built aside and swapped in only when it differs.
 function renderRoute() {
-  const el = $('compose-route');
+  const live = $('compose-route'), el = live.cloneNode(false);
+  buildRoute(el);
+  if (el.isEqualNode(live)) return;
+  live.hidden = el.hidden;
+  for (const k of ['route', 'tip']) { if (k in el.dataset) live.dataset[k] = el.dataset[k]; else delete live.dataset[k]; }
+  live.replaceChildren(...el.childNodes);
+}
+
+function buildRoute(el) {
   if (S.conv && S.conv.kind === 'human_dm') {
     const peer = convHumanPeer(S.conv);
     const mentions = B.extractMentions($('compose-body').value);
@@ -11361,6 +10685,7 @@ function renderRoute() {
 }
 
 function updateMention() {
+  if (TY.ime) return;
   const ta = $('compose-body');
   if (!inGroup() || ta.selectionStart !== ta.selectionEnd) { closeMention(); return; }
   const q = B.mentionQuery(ta.value, ta.selectionStart);
@@ -11429,11 +10754,12 @@ function insertComposerMention(handle) {
 }
 
 function pickMention(i) {
-  const m = S.mention;
-  const p = m.items[i];
-  if (!p || !m.q) return;
+  const p = S.mention.items[i];
   const ta = $('compose-body');
-  const r = B.applyMention(ta.value, m.q, p.handle);
+  // The list may be a frame behind the text: pick only what the text at the caret still offers.
+  const q = B.mentionQuery(ta.value, ta.selectionStart);
+  if (TY.ime || !p || !q || !groupMentions(q.query).some((x) => x.handle === p.handle)) { closeMention(); return; }
+  const r = B.applyMention(ta.value, q, p.handle);
   ta.value = r.text;
   ta.focus();
   ta.setSelectionRange(r.caret, r.caret);
@@ -11678,10 +11004,14 @@ function renderImages() {
     const here = strip.children.item(i);
     if (chip !== here) strip.insertBefore(chip, here);
   });
-  $('compose-send').disabled = S.sending || S.staged.some((item) => !item.image || (item.checking && isFileAttachment(item.image)))
-    || !($('compose-body').value.trim() || S.staged.length);
+  sendOff();
   renderFitChip();
   if (oldChip && (!oldControl.isConnected || oldControl.disabled)) restoreStagedFocus(strip, oldChip, oldControl, oldIndex);
+}
+
+function sendOff() {
+  $('compose-send').disabled = S.sending || S.staged.some((item) => !item.image || (item.checking && isFileAttachment(item.image)))
+    || !($('compose-body').value.trim() || S.staged.length);
 }
 
 function removeStaged(item) {
@@ -11852,14 +11182,39 @@ $('composer').addEventListener('drop', (ev) => {
   const files = Array.from(ev.dataTransfer.files);
   if (files.length) { ev.preventDefault(); stageImages(files); }
 });
-$('compose-body').addEventListener('input', () => { saveDraft(); autoGrow(); renderImages(); renderRoute(); updateMention(); });
+function typedFrame() {
+  cancelAnimationFrame(TY.frame);
+  TY.frame = 0;
+  autoGrow();
+  if (TY.ime) return;
+  if (S.staged.length) renderImages();        // its hint names whoever the text mentions
+  renderRoute();
+  updateMention();
+}
+$('compose-body').addEventListener('input', () => {
+  TY.at = Date.now();
+  sendOff();
+  clearTimeout(TY.draft);
+  TY.draft = setTimeout(saveDraft, 300);
+  if (!TY.frame) TY.frame = requestAnimationFrame(typedFrame);
+});
+// A step, pick or Esc straight after a key acts on the text as it is now (before the Tab handler reads the list).
+window.addEventListener('keydown', (ev) => {
+  if (TY.frame && !TY.ime && ev.target === $('compose-body') && ['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(ev.key)) typedFrame();
+}, true);
+$('compose-body').addEventListener('compositionstart', () => { TY.ime = true; closeMention(); });
+$('compose-body').addEventListener('compositionend', () => { TY.ime = false; typedFrame(); flushDraft(); });
+window.addEventListener('pagehide', flushDraft);
+document.addEventListener('visibilitychange', () => { if (document.hidden) flushDraft(); });
 $('compose-body').addEventListener('click', updateMention);
 $('compose-body').addEventListener('keyup', (ev) => {
   if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(ev.key)) updateMention();
 });
-$('compose-body').addEventListener('blur', () => setTimeout(() => {
-  if (document.activeElement !== $('compose-body')) closeMention();
-}, 120));
+$('compose-body').addEventListener('blur', () => {
+  TY.ime = false;
+  flushDraft();
+  setTimeout(() => { if (document.activeElement !== $('compose-body')) closeMention(); }, 120);
+});
 $('compose-mode').addEventListener('keydown', (ev) => {
   const seg = $('compose-mode');
   const modes = S.composeModes || [];
@@ -11931,6 +11286,7 @@ function clientId() {
 $('composer').addEventListener('submit', (ev) => {
   ev.preventDefault();
   if ($('compose-send').disabled || !S.conv || S.conv.read_only) return;
+  flushDraft();
   closeMention();
   const group = inGroup();
   const humanDm = S.conv.kind === 'human_dm';
@@ -12146,12 +11502,6 @@ function activeProject() {
 
 function stateLabel(list, key) { const f = list.find((x) => x[0] === key); return f ? f[1] : key; }
 
-function projectPill(status) {
-  if (!status) return null;
-  const cls = { active: 'ok', paused: 'warn', completed: 'info' }[status] || '';
-  return h('span', { class: 'pill ' + cls, text: stateLabel(PROJECT_STATES, status) });
-}
-
 function taskStatusCls(status) {
   return { planning: 'plan', in_progress: 'info', in_review: 'info', blocked: 'bad', done: 'ok' }[status] || '';
 }
@@ -12199,686 +11549,14 @@ function taskLeaderId(t) {
   return t.leader ? t.leader.id : null;
 }
 
-function projectManager(pm, avFn = avatar) {
-  if (!pm) return h('span', { class: 'person muted', text: 'No manager' });
-  return h('span', { class: 'person' }, avFn(pm, 'xs'),
-    h('span', { class: 'person-name', 'data-tip': pm.display_name, text: pm.display_name }));
-}
-
-function avatarRowStack(people, limit, opts) {
-  const list = (people || []).filter(Boolean);
-  if (!list.length) return null;
-  const o = opts || {}, avFn = o.avatarFn || avatar, dec = !!o.decorative;
-  // A final face fits in the space a +1 badge would take.
-  const shown = list.length === limit + 1 ? list : list.slice(0, limit);
-  const rest = list.slice(shown.length);
-  const hiddenNames = rest.map(p => p.display_name || p.handle || '').filter(Boolean).join(', ');
-  const moreLbl = `${rest.length} ${o.moreLabel || 'more members'}${hiddenNames ? ': ' + hiddenNames : ''}`;
-  return h('span', { class: 'avatar-row', 'aria-hidden': dec ? 'true' : null }, shown.map(p => {
-    const face = avFn(p, 'xs', dec ? o.avatarOpts : { ...o.avatarOpts, label: p.display_name });
-    if (!dec && !face.dataset.tip) face.dataset.tip = face.getAttribute('aria-label') || p.display_name;
-    return face;
-  }), rest.length ? h('span', { class: 'members-more', text: '+' + rest.length,
-    role: dec ? null : 'img', 'data-tip': dec ? null : hiddenNames, 'aria-label': dec ? null : moreLbl }) : null);
-}
-
-function projectMemberRow(project, limit, avFn = avatar) {
-  const members = (project.members || []).filter(p => p.id !== project.pm?.id);
-  return avatarRowStack(members, limit, { avatarFn: avFn, moreLabel: 'more members' });
-}
-
-function taskCounts(p) {
-  if (p.task_counts) return p.task_counts;
-  const c = { total: p.tasks.length };
-  TASK_STATES.forEach(([k]) => { c[k] = p.tasks.filter((t) => t.status === k).length; });
-  return c;
-}
-
-function countBar(counts) {
-  const bar = h('span', { class: 'count-bar', role: 'img', 'aria-label':
-    TASK_STATES.filter(([k]) => counts[k]).map(([k, l]) => `${counts[k]} ${l.toLowerCase()}`).join(', ') || 'No tasks' });
-  if (!counts.total) return bar;
-  for (const k of ['done', 'in_review', 'in_progress', 'planning', 'blocked', 'cancelled']) {
-    if (!counts[k]) continue;
-    const seg = h('span', { class: 'cb-' + k, 'data-tip': `${counts[k]} ${stateLabel(TASK_STATES, k).toLowerCase()}` });
-    seg.style.width = (100 * counts[k] / counts.total) + '%';
-    bar.append(seg);
-  }
-  return bar;
-}
-
-let projMemoryLoading = false;
-function lazyProjectMemorySection(p) {
-  if (typeof projectMemorySection === 'function' && window.LyraMemoryNotebook) return projectMemorySection(p);
-  const ph = h('section', { class: 'proj-memory memory-section', 'data-project-id': String(p.id) },
-    h('p', { class: 'muted', text: 'Loading project memory\u2026' }));
-  if (!projMemoryLoading) {
-    projMemoryLoading = true;
-    ensureMemoryNotebook().then(() => {
-      projMemoryLoading = false;
-      const box = ph.isConnected ? ph : $('projects')?.querySelector('.proj-detail > section.memory-section[data-project-id]');
-      const cur = activeProject();
-      if (box && cur && String(cur.id) === box.dataset.projectId && typeof projectMemorySection === 'function') {
-        box.replaceWith(projectMemorySection(cur));
-        syncProjectMemory();
-      }
-    }, (err) => {
-      projMemoryLoading = false;
-      const box = ph.isConnected ? ph : $('projects')?.querySelector('.proj-detail > section.memory-section[data-project-id]');
-      if (box) renderLazyError(box, () => {
-        const cur = activeProject();
-        if (cur && box.isConnected) box.replaceWith(lazyProjectMemorySection(cur));
-      }, err);
-    });
-  }
-  return ph;
-}
-
 const fedProjectsState = () => (!isGuest() && window.LyraFederation?.getProjectsState?.()) || null;
 
-// A refresh (an SSE board reload, a saved task) rebuilds the pane: the keyboard stays on the same control of
-// the same task (its History, Edit or status select) or the same project card.
-function projectsFocusMark(root) {
-  const ae = document.activeElement;
-  if (!ae || ae === document.body || !root.contains(ae)) return null;
-  const task = ae.closest('.task[data-task-id]');
-  const card = ae.closest('.proj-card[data-project-id]');
-  const projPager = ae.closest('[data-pager-scope="projects-list"]') ? ae.dataset.pagerDir : null;
-  const fedMark = fedProjectsState()?.focusMark?.(ae);
-  return { key: ae.dataset.focus, task: task ? task.dataset.taskId : null, row: ae === task,
-    card: card ? card.dataset.projectId : null, org: card?.dataset.orgId || null, fedMark,
-    pager: ae.closest('[data-task-page-control]')?.dataset.taskPageControl, projPager, filter: ae.dataset.taskFilter,
-    act: ae.dataset.act || null, tag: ae.tagName, cls: ae.className, label: ae.textContent };
-}
-
-function projectsFocusRestore(root, mark) {
-  if (!mark || (document.activeElement && document.activeElement !== document.body)) return;
-  if (mark.fedMark) { fedProjectsState()?.restoreFocus?.(root, mark.fedMark); return; }
-  if (mark.key?.startsWith('edit-')) {
-    const opener = root.querySelector('[data-focus="' + mark.key + '"]');
-    if (opener) { opener.focus({preventScroll:true}); return; }
-  }
-  if (mark.projPager) { focusListPager(root.querySelector('[data-pager-scope="projects-list"]'), mark.projPager, root.querySelector('.proj-card-main')); return; }
-  if (mark.pager) { focusTaskPager(root, mark.pager); return; }
-  if (mark.filter) { root.querySelector(`[data-task-filter="${CSS.escape(mark.filter)}"]`)?.focus({ preventScroll: true }); return; }
-  const host = mark.task ? root.querySelector(`.task[data-task-id="${CSS.escape(mark.task)}"]`)
-    : mark.card ? root.querySelector(`.proj-card${mark.org ? `[data-org-id="${CSS.escape(mark.org)}"]` : ''}[data-project-id="${CSS.escape(mark.card)}"]`) : null;
-  if (!host) { if (mark.task) focusTaskPager(root); return; }
-  if (mark.row) { host.tabIndex = -1; host.focus({ preventScroll: true }); return; }
-  const all = Array.from(host.querySelectorAll('button, select, a[href]'));
-  const el = (mark.act && host.querySelector(`[data-act="${CSS.escape(mark.act)}"]`))
-    || all.find((x) => x.tagName === mark.tag && x.className === mark.cls && x.textContent === mark.label)
-    || all.find((x) => x.tagName === mark.tag && x.className === mark.cls);
-  if (el) el.focus({ preventScroll: true });
-}
-
-// Header create buttons (William's choice E): a "+" square, the label in the tooltip and the accessible name.
-// A disabled one says why in its tooltip.
-function addButton(label, onclick, disabledWhy) {
-  if (isGuest()) return null;
-  return h('button', { type: 'button', class: 'add-btn', 'aria-label': label, 'data-tip': disabledWhy || label,
-    disabled: !!disabledWhy, onclick }, icon('plus', 18));
-}
-
 const paneRenderKeys = new WeakMap();
-const TASK_PAGE_SIZE = 10;
-
-function projectTaskList(project, filter, convs = S.convs) {
-  return project.tasks.filter(task => filter === 'all' || task.status === filter).sort((a, b) => byTaskActivity(a, b, convs));
-}
-
-function taskPagerControls(root) {
-  return Array.from(root.querySelectorAll('.task-pager button, .task-pager select')).filter(el =>
-    !el.disabled && el.getAttribute('aria-hidden') !== 'true' && el.getClientRects().length);
-}
-
-function focusTaskPager(root, key) {
-  const controls = taskPagerControls(root);
-  const target = controls.find(el => el.closest('[data-task-page-control]').dataset.taskPageControl === key)
-    || controls.find(el => el.hasAttribute('aria-current') || el.closest('.task-pager-pick'))
-    || root.querySelector('[data-task-filter][aria-pressed="true"]');
-  target?.focus({ preventScroll: true });
-}
-
-function taskPager(project, filter, page, pages, total, ctx) {
-  const first = (page - 1) * TASK_PAGE_SIZE + 1, last = Math.min(page * TASK_PAGE_SIZE, total);
-  function change(next, control) {
-    if (ctx?.onTaskPage) {
-      ctx.onTaskPage(project, filter, next);
-    } else {
-      S.view.taskPage = { project: project.id, filter, page: next };
-      saveView();
-      renderProjects();
-    }
-    const root = $('projects'), pane = root.querySelector('.proj-detail');
-    const offset = pane.querySelector('.proj-toolbar .filters').getBoundingClientRect().top
-      - pane.getBoundingClientRect().top - pane.clientTop;
-    if (offset < 0) pane.scrollBy({ top: offset, behavior: 'instant' });
-    if (!B._hoverPaging) focusTaskPager(root, control);
-  }
-  function step(next) {
-    const forward = next > page, label = forward ? 'Next' : 'Previous', key = forward ? 'next' : 'prev';
-    const arrow = icon(forward ? 'chevron' : 'back', 16);
-    const words = h('span', { class: 'task-pager-step-text', text: label });
-    return h('button', { type: 'button', class: 'filter task-pager-step',
-      disabled: next < 1 || next > pages, 'aria-label': label + ' page', 'data-task-page-control': key,
-      'data-pager-dir': key, 'data-tip': mqFineDesktop.matches ? label + ' page (' + (forward ? 'D' : 'A') + ')' : null,
-      onclick: () => change(next, key) }, ...(forward ? [words, arrow] : [arrow, words]));
-  }
-  const numbers = B.pagerSlots(page, pages).map(n => n
-    ? h('button', { type: 'button', class: 'filter task-pager-num', 'aria-label': 'Page ' + n,
-        'aria-current': n === page ? 'page' : null, 'data-task-page-control': n, text: n, onclick: () => change(n, String(n)) })
-    : h('span', { class: 'task-pager-gap', 'aria-hidden': 'true', text: '…' }));
-  const pick = h('select', { 'aria-label': 'Page', onchange: ev => change(Number(ev.target.value), 'pick') },
-    Array.from({ length: pages }, (_, i) => h('option', { value: i + 1, selected: i + 1 === page, text: `Page ${i + 1} of ${pages}` })));
-  const nav = h('nav', { class: 'task-pager', 'aria-label': 'Task pages',
-    'data-page-status': `Page ${page} of ${pages}, tasks ${first} to ${last}` },
-    h('div', { class: 'task-pager-row' },
-      h('p', { class: 'task-pager-range', text: `${first === last ? last : first + '–' + last} of ${total} tasks` }),
-      h('div', { class: 'task-pager-controls' }, step(page - 1), h('span', { class: 'task-pager-pages' }, numbers),
-        h('span', { class: 'task-pager-pick', 'data-task-page-control': 'pick' }, pick), step(page + 1))));
-  nav.addEventListener('keydown', ev => {
-    if ((ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') || ev.altKey || ev.ctrlKey || ev.metaKey) return;
-    const controls = taskPagerControls(nav), i = controls.indexOf(ev.target);
-    if (i < 0) return;
-    ev.preventDefault();
-    controls[i + (ev.key === 'ArrowRight' ? 1 : -1)]?.focus({ preventScroll: true });
-  });
-  return nav;
-}
-
-let projectDetails = null;
-
-async function readProject(pid, passive = false) {
-  return (await api('GET', passiveRead(`/api/v1/projects/${pid}`, passive))).project;
-}
-
-function detailTaskKey(task) {
-  return [task.id, task.version, task.updated_at, task.current_work?.id, task.history_count].join(':');
-}
-
-function projectDetailsFor(project) {
-  if (!project?.tasks.some(t => !('description' in t)) || currentTab() !== 'projects') return null;
-  const key = JSON.stringify([project.id, project.access, project.tasks.map(detailTaskKey)]);
-  if (projectDetails?.key === key) return projectDetails;
-  const detail = { key, tasks: null, error: '' };
-  projectDetails = detail;
-  readProject(project.id, isGuest()).then((full) => {
-    if (detail !== projectDetails) return;
-    detail.tasks = new Map(full.tasks.map(t => [detailTaskKey(t), t]));
-    renderProjects(true);
-  }).catch((e) => {
-    if (detail !== projectDetails || e.name === 'AbortError') return;
-    detail.error = 'Could not load task details.';
-    renderProjects(true);
-  });
-  return detail;
-}
-
 const projectViewMode = (fed = fedProjectsState()) =>
   fed?.hasJoinedProjects && fed.scope === 'joined' ? fed.viewMode
     : (S.view.projectView === 'detail' && activeProject() ? 'detail' : 'list');
 
 let pgState = null;
-
-function positionProjectGuests() {
-  const pop = $('project-guests-popover'), bd = $('project-guests-backdrop');
-  if (!pgState || !pop) return;
-  const phone = mqPhone.matches;
-  if (bd) bd.hidden = !phone;
-  pop.classList.toggle('is-sheet', phone);
-  if (phone) { pop.style.left = pop.style.top = ''; return; }
-  const r = pgState.anchor?.isConnected && pgState.anchor.getBoundingClientRect?.();
-  if (!r) return;
-  const w = pop.offsetWidth, hgt = pop.offsetHeight;
-  const top = r.bottom + 6 + hgt > innerHeight - 8 && r.top - hgt - 6 >= 8 ? r.top - hgt - 6 : r.bottom + 6;
-  pop.style.left = Math.round(Math.max(8, Math.min(r.left, innerWidth - w - 8))) + 'px';
-  pop.style.top = Math.round(Math.max(8, Math.min(top, innerHeight - hgt - 8))) + 'px';
-}
-
-function stepPgFocus(ev, pop) {
-  const k = ev.key, ae = document.activeElement, row = ae?.closest('.pg-row');
-  if (!pop || ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing || (ev.shiftKey && k !== 'Tab')) return false;
-  const btns = [...pop.querySelectorAll('button')], rows = [...pop.querySelectorAll('.pg-row')];
-  const mv = (p, c, d) => { const i = p.indexOf(c); return p[i < 0 ? 0 : (i + d + p.length) % p.length]; };
-  let next;
-  if (k === 'Tab' || k === 'ArrowLeft' || k === 'ArrowRight') {
-    next = mv(k !== 'Tab' && row ? [...row.querySelectorAll('button')] : btns, ae, k === 'ArrowLeft' || ev.shiftKey ? -1 : 1);
-  } else if (k === 'Home' || k === 'End' || k === 'ArrowDown' || k === 'ArrowUp') {
-    const r = k === 'Home' ? rows[0] : k === 'End' ? rows.at(-1) : mv([null, ...rows], row || null, k === 'ArrowUp' ? -1 : 1);
-    next = r?.querySelector(`[data-act="${ae?.dataset.act || 'message'}"]`) || r?.querySelector('button') || btns[0];
-  } else return false;
-  ev.preventDefault();
-  next?.focus();
-  return true;
-}
-
-function openProjectGuests(project, guests, anchor, focus = true) {
-  const pop = $('project-guests-popover');
-  if (!pop || !guests.length) return;
-  const ae = pop.contains(document.activeElement) ? document.activeElement : null;
-  const gid = ae?.closest('.pg-row')?.dataset.guestId, act = ae?.dataset.act;
-  const samePid = !focus && pgState?.pid === project.id;
-  const prevListTop = samePid ? (pop.querySelector('.pg-list')?.scrollTop || 0) : 0;
-  const prevPopTop = samePid ? (pop.scrollTop || 0) : 0;
-  if (pgState?.anchor && pgState.anchor !== anchor && pgState.anchor.isConnected) pgState.anchor.setAttribute('aria-expanded', 'false');
-  pgState = { pid: project.id, anchor: anchor || null };
-  pgState.anchor?.setAttribute('aria-expanded', 'true');
-  pop.replaceChildren(
-    h('div', { class: 'pinned-pop-head' },
-      h('h3', { id: 'project-guests-title', class: 'pinned-pop-title', text: 'Project guests' }),
-      h('span', { class: 'pinned-pop-meta muted tnum', text: String(guests.length) }),
-      h('button', { type: 'button', class: 'icon-btn pinned-pop-close', 'aria-label': 'Close',
-        onclick: () => closeProjectGuests(true) }, icon('close', 15))),
-    h('ul', { class: 'pg-list' }, guests.map(({ person, access }) => {
-      const label = person.display_name || person.handle || 'Guest';
-      return h('li', { class: 'pg-row', 'data-guest-id': String(person.id) },
-        avatar(person, 'sm', { status: null }),
-        h('span', { class: 'pg-meta' },
-          h('span', { class: 'pg-name-row' },
-            h('span', { class: 'person-name', text: label }),
-            h('span', { class: 'pill pg-access', text: access })),
-          person.handle ? h('span', { class: 'pg-handle muted', text: '@' + person.handle }) : null),
-        h('span', { class: 'pg-actions' }, (() => {
-          const act = (kind, text, fn) => h('button', { type: 'button', class: 'quiet', 'data-act': kind,
-            'aria-label': `${text} ${label}`, onclick: fn }, text);
-          return [
-            act('message', 'Message', () => { closeProjectGuests(false); openWithHuman(person); }),
-            S.role === 'owner' ? act('manage', 'Manage', () => {
-              closeProjectGuests(false);
-              const fn = window.openMyGuest || window.LyraGuestAdmin?.openMyGuest;
-              if (typeof fn === 'function') fn(person.id);
-              else { setGuestsTab('mine', { focus: false, openPanel: false }); setTab('guests'); }
-            }) : null,
-          ];
-        })()));
-    })));
-  pop.hidden = false;
-  positionProjectGuests();
-  const list = pop.querySelector('.pg-list');
-  if (samePid) {
-    if (prevPopTop) pop.scrollTop = prevPopTop;
-    if (list && prevListTop) list.scrollTop = prevListTop;
-  }
-  const r = !focus && gid ? pop.querySelector(`[data-guest-id="${CSS.escape(gid)}"]`) : null;
-  const hit = focus || ae ? (r?.querySelector(`[data-act="${act}"]`) || r?.querySelector('button') || pop.querySelector('button')) : null;
-  if (hit) {
-    hit.focus({ preventScroll: true });
-    if (samePid && r) r.scrollIntoView({ block: 'nearest' });
-  }
-}
-
-function closeProjectGuests(restore = false) {
-  const pop = $('project-guests-popover'), hadFocus = !!pop?.contains(document.activeElement);
-  const prev = pgState;
-  pgState = null;
-  if (prev?.anchor?.isConnected) prev.anchor.setAttribute('aria-expanded', 'false');
-  if (pop) { pop.hidden = true; pop.classList.remove('is-sheet'); pop.style.left = pop.style.top = ''; clear(pop); }
-  if ($('project-guests-backdrop')) $('project-guests-backdrop').hidden = true;
-  if (prev && (restore || hadFocus)) {
-    const back = (prev.anchor?.isConnected && prev.anchor) || $('projects')?.querySelector('.project-guests-btn');
-    if (back?.getClientRects().length) back.focus({ preventScroll: true });
-  }
-}
-
-$('project-guests-backdrop')?.addEventListener('click', () => closeProjectGuests(true));
-$('project-guests-popover')?.addEventListener('keydown', (ev) => stepPgFocus(ev, ev.currentTarget));
-document.addEventListener('pointerdown', (ev) => { if (pgState && !ev.target.closest('#project-guests-popover, .project-guests-btn')) closeProjectGuests(false); });
-window.addEventListener('resize', () => { if (pgState) positionProjectGuests(); });
-mqPhone.addEventListener('change', () => { if (currentTab() === 'projects') renderProjects(); if (pgState) positionProjectGuests(); });
-
-function projectHumansForDetail(p) {
-  const projConv = p.conversation_id != null && S.convs.find((c) => c.id === p.conversation_id);
-  const projTaskIds = new Set((p.tasks || []).map((t) => t.id));
-  const projGuestSet = new Set((projConv?.guests || []).map((g) => g.id));
-  const selfId = viewer().id;
-  let owner = null;
-  const guests = [];
-  for (const person of (S.people || [])) {
-    if (!person || person.id == null || person.id === selfId) continue;
-    if (person.kind === 'owner') owner = person;
-    else if (person.kind === 'guest') {
-      const hasProj = projGuestSet.has(person.id) || (person.shared || []).some((s) => s.kind === 'project' && s.id === p.id);
-      if (hasProj || (person.shared || []).some((s) => s.kind === 'task' && projTaskIds.has(s.id))) {
-        guests.push({ person, access: hasProj ? 'Project' : 'Task' });
-      }
-    }
-  }
-  return { owner, guests };
-}
-
-function renderProjectCard(p, ctx) {
-  ctx = asCtx(ctx);
-  const joined = ctx?.mode === 'joined';
-  const avFn = joined ? ctx.resolveAvatar : avatar;
-  const projAv = joined ? ctx.resolveProjectAvatar(p, 'sm') : projectAvatar(p, 'sm');
-  const counts = taskCounts(p);
-  const active = ctx?.isActive ? ctx.isActive(p) : S.view.activeProjectId === p.id;
-  const card = h('div', { class: 'proj-card' + (active ? ' active' : ''),
-    'data-project-id': p.id, 'data-org-id': ctx?.orgId || null,
-    'data-tip': p.conversation_id != null ? 'Click for tasks · Middle-click for the project chat' : null,
-    onclick: () => {
-      if (ctx?.onSelectProject) { ctx.onSelectProject(p); return; }
-      S.view.activeProjectId = p.id; S.view.projectView = 'detail'; saveView(); renderProjects(); renderTabs(); trackRecentView();
-    } },
-    h('button', { type: 'button', class: 'proj-card-main', 'aria-current': active ? 'true' : null },
-      h('span', { class: 'proj-card-top' }, projAv, h('span', { class: 'proj-card-name', 'data-tip': p.name, text: p.name }),
-        projectPill(p.status)),
-      guestTaskNote(p, joined), countBar(counts),
-      h('span', { class: 'proj-card-foot' },
-        projectManager(p.pm, avFn), projectMemberRow(p, 4, avFn),
-        h('span', { class: 'project-counts' },
-          h('span', { class: 'tnum', text: `${counts.done || 0}/${counts.total - (counts.cancelled || 0)} done` }),
-          counts.blocked ? h('span', { class: 'pill warn', text: counts.blocked + ' blocked' }) : null))),
-    joined || (isGuest() && p.access === 'task') ? null : favorites.button('project', p.id, p.name),
-    chatButton(p.conversation_id, `${p.name} project`, joinedChatOpts(ctx, p.conversation_id, 'icon-btn proj-chat')));
-  if (p.conversation_id != null) {
-    B.bindMiddleClick(card, () => (joined ? ctx.onOpenConv(p.conversation_id) : openGroupChat(p.conversation_id)));
-  }
-  return card;
-}
-
-function renderProjects(passive = false) {
-  if (!S.board) return;
-  const root = $('projects');
-  const fed = fedProjectsState();
-  const hasJoined = !!(fed && fed.hasJoinedProjects);
-  const isJoined = !!(hasJoined && fed.scope === 'joined');
-  const projects = S.board.projects || [];
-  if (!isJoined && S.pendingProjectPageId != null && projects.some((p) => p.id === S.pendingProjectPageId)) {
-    const syncId = S.pendingProjectPageId;
-    S.pendingProjectPageId = null;
-    syncActiveProjectPage(syncId);
-  }
-  const filter = S.view.projectStatusFilter;
-  const p = isJoined ? null : activeProject();
-  const taskDetails = isJoined ? null : projectDetailsFor(p);
-  const signature = JSON.stringify([viewer(), projects, S.view.activeProjectId, filter, S.view.taskStatusFilter,
-    taskDetails?.key, taskDetails?.tasks ? Array.from(taskDetails.tasks.keys()) : null, taskDetails?.error,
-    S.view.projectView, S.board.favorites, S.board.role_badges, S.board.read_own_ids,
-    S.convs.filter(B.isGroup).map(conv => [conv.id, B.ownerUnread(conv, S.view), conv.last?.created_at]),
-    fed?.signature || null]);
-  const pageKey = () => signature + ':' + (S.view.taskPage?.page || 1) + ':' + (S.projectsPage || 1) + ':' + Number(mqPhone.matches);
-  if (passive && root.firstElementChild && paneRenderKeys.get(root) === pageKey()) {
-    if (!isJoined && typeof syncProjectMemory === 'function') syncProjectMemory();
-    syncOpenHistory();
-    return;
-  }
-  const mark = projectsFocusMark(root);
-  const oldPanel = typeof projectMemory !== 'undefined' ? projectMemory.panel : null;
-  const memoryFocus = oldPanel && oldPanel.section.contains(document.activeElement) ? document.activeElement : null;
-  const memoryScroll = oldPanel?.list.scrollTop;
-  const list = document.createDocumentFragment();
-  list.append(
-    h('div', { class: 'proj-toolbar' }, h('h2', { class: 'pane-title', text: 'Projects' }),
-      !isJoined ? addButton('New project', () => openProjectDialog(null)) : null));
-  if (!isGuest() && hasJoined) list.append(fed.buildScopeSeg());
-
-  let pagedPage = S.projectsPage || 1;
-  let activeProj = p;
-  let detailCtx = null;
-  let detailObj = taskDetails;
-  let activeFilter = filter;
-  if (isJoined) {
-    activeFilter = fed.projectStatusFilter || 'all';
-    list.append(fed.buildJoinedList(PROJECT_STATES));
-    activeProj = fed.active?.project || null;
-    detailCtx = fed.active?.ctx || null;
-    detailObj = null;
-  } else {
-    list.append(
-      h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter projects by status' },
-        [['all', 'All']].concat(PROJECT_STATES).map(([k, label]) => h('button', { type: 'button', class: 'filter',
-          'aria-pressed': String(filter === k), onclick: () => { S.view.projectStatusFilter = k; S.projectsPage = 1; saveView(); renderProjects(); } }, label))));
-    const shown = projects.filter((proj) => filter === 'all' || proj.status === filter);
-    const pagedProjects = B.paginate(shown, S.projectsPage || 1, B.LIST_PAGE_SIZE);
-    S.projectsPage = pagedPage = pagedProjects.page;
-    if (!shown.length) list.append(h('p', { class: 'list-empty', text: projects.length ? 'No projects with this status.' : isGuest() ? 'No projects are shared with you yet.' : 'No projects yet.' }));
-    for (const proj of pagedProjects.items) list.append(renderProjectCard(proj, null));
-    if (pagedProjects.pages > 1) {
-      list.append(h('div', { 'data-pager-scope': 'projects-list' },
-        listPagerFor(pagedProjects.page, pagedProjects.pages, shown.length, B.LIST_PAGE_SIZE, 'Project pages',
-          (pg, dir) => {
-            S.projectsPage = pg;
-            renderProjects();
-            focusListPager($('projects')?.querySelector('[data-pager-scope="projects-list"]'), dir, $('projects')?.querySelector('.proj-card-main'));
-          })));
-    }
-  }
-  const detail = document.createDocumentFragment();
-  if (!activeProj) {
-    detail.append(h('div', { class: 'conv-empty-state' }, h('div', {},
-      h('h2', { class: 'pane-title', text: 'Projects and tasks' }),
-      h('p', { text: isGuest() || isJoined ? 'Choose a project to see its tasks.' : 'Choose a project to see its tasks, or create one.' }))));
-  }
-  const listWrap = root.querySelector('.proj-list-wrap') || h('div', { class: 'proj-list-wrap' });
-  const listPane = listWrap.querySelector('.proj-list') || h('div', { class: 'proj-list' });
-  let projResizer = listWrap.querySelector('#proj-resizer');
-  if (!projResizer) {
-    projResizer = h('div', {
-      id: 'proj-resizer', class: 'resizer', role: 'separator', 'aria-orientation': 'vertical', tabindex: '0',
-      'aria-label': 'Resize projects panel', 'aria-valuemin': String(PROJ_LIST.min),
-      'aria-valuemax': String(PROJ_LIST.max), 'aria-valuenow': String(PROJ_LIST.initial),
-      'data-tip': 'Drag to resize, double-click to reset',
-    });
-    wireResizer(projResizer, {
-      current: () => Math.min(S.view.projectListWidth, projMax()),
-      set: setProjWidth,
-      initial: PROJ_LIST.initial,
-    });
-  }
-  const detailPane = root.querySelector('.proj-detail') || h('div', { class: 'proj-detail' });
-  let renderedGuests = [];
-  B.preserveScroll(root, () => {
-    B.preserveScroll(listPane, () => listPane.replaceChildren(list));
-    B.preserveScroll(detailPane, () => {
-      if (activeProj) {
-        const res = renderProjectDetail(activeProj, detailObj, detailCtx);
-        renderedGuests = res.guests || [];
-        detail.append(res.frag);
-      }
-      detailPane.replaceChildren(detail);
-    });
-    if (!listPane.parentNode) listWrap.append(listPane, projResizer);
-    if (!listWrap.parentNode) root.append(listWrap, detailPane);
-  });
-  if (pgState) {
-    const newBtn = !isJoined && activeProj && pgState.pid === activeProj.id ? detailPane.querySelector('.project-guests-btn') : null;
-    if (!newBtn || !renderedGuests.length) closeProjectGuests(false);
-    else openProjectGuests(activeProj, renderedGuests, newBtn, false);
-  }
-  applyProjWidth();
-  const curScope = isJoined ? 'joined' : 'mine';
-  if (listPane.dataset.scope !== curScope || listPane.dataset.filter !== activeFilter || listPane.dataset.projPage !== String(pagedPage)) {
-    listPane.scrollTop = 0;
-  }
-  listPane.dataset.scope = curScope;
-  listPane.dataset.filter = activeFilter;
-  listPane.dataset.projPage = String(pagedPage);
-  const detailKey = isJoined
-    ? JSON.stringify(['joined', detailCtx?.orgId ?? null, activeProj?.id ?? null, detailCtx?.taskStatusFilter ?? 'all'])
-    : JSON.stringify([activeProj?.id ?? null, S.view.taskStatusFilter]);
-  if (detailPane.dataset.viewKey !== detailKey) detailPane.scrollTop = 0;
-  detailPane.dataset.viewKey = detailKey;
-  // Project rows are replaced on refresh. Continue the original pulse on the current row.
-  if (!isJoined && S.taskJump) {
-    const elapsed = performance.now() - S.taskJump.at;
-    const row = detailPane.querySelector(`.task[data-task-id="${CSS.escape(String(S.taskJump.id))}"]`);
-    if (row && elapsed < TASK_JUMP_MS) {
-      row.classList.add('is-jump-target');
-      const pulse = row.getAnimations().find(a => a.animationName === 'lyra-jump-pulse');
-      if (pulse) pulse.currentTime = elapsed;
-    }
-  }
-  const pageStatus = $('task-page-status'), announcement = detailPane.querySelector('.task-pager')?.dataset.pageStatus || '';
-  if (pageStatus.textContent !== announcement) pageStatus.textContent = announcement;
-  root.dataset.view = projectViewMode(fed);
-  if (!isJoined && oldPanel?.section.isConnected) {
-    oldPanel.list.scrollTop = memoryScroll;
-    if (memoryFocus?.isConnected) memoryFocus.focus({ preventScroll: true });
-  }
-  if (!isJoined && typeof syncProjectMemory === 'function') syncProjectMemory();
-  projectsFocusRestore(root, mark);
-  paneRenderKeys.set(root, pageKey());
-  syncOpenHistory();
-}
-
-function guestTaskNote(p, joined = false) {
-  return (isGuest() || joined) && p.access === 'task' ? h('span', { class: 'muted', text: 'Only the tasks shared with you' }) : null;
-}
-
-function renderProjectDetail(p, detail, ctx) {
-  ctx = asCtx(ctx);
-  const joined = ctx?.mode === 'joined';
-  const readOnly = joined || isGuest();
-  const avFn = joined ? ctx.resolveAvatar : avatar;
-  const projAv = joined ? ctx.resolveProjectAvatar(p, 'md') : projectAvatar(p, 'md');
-  const tf = joined ? (ctx.taskStatusFilter || 'all') : S.view.taskStatusFilter;
-  const counts = taskCounts(p);
-  const humans = joined ? { owner: null, guests: [] } : projectHumansForDetail(p);
-  const guestLimit = mqPhone.matches ? 3 : 4;
-  const orgBadge = joined ? ctx.orgBadge?.() : null;
-  const descNode = p.description
-    ? h('div', { class: 'msg-body' }, joined ? ctx.renderDescription(p.description) : renderBody(p.description))
-    : null;
-  const frag = document.createDocumentFragment();
-  frag.append(h('div', { class: 'proj-head' },
-    h('div', { class: 'proj-head-top' },
-      h('button', { type: 'button', class: 'proj-back conv-back quiet', 'aria-label': 'Back to projects',
-        onclick: () => {
-          if (ctx?.onBackToList) { ctx.onBackToList(); return; }
-          S.view.projectView = 'list'; saveView(); renderTabs(); trackRecentView();
-        } }, icon('back', 18)),
-      projAv, h('h2', { class: 'pane-title', text: p.name }), orgBadge, projectPill(p.status),
-      chatButton(p.conversation_id, `${p.name} project`, joinedChatOpts(ctx, p.conversation_id, 'ghost', 'Project chat')),
-      joined || (isGuest() && p.access === 'task') ? null : favorites.button('project', p.id, p.name),
-      readOnly ? null : h('button', { type: 'button', class: 'ghost', 'data-focus': 'edit-project-' + p.id, onclick: ev => { ev.currentTarget.focus(); openProjectDialog(p); } }, 'Edit project')),
-    guestTaskNote(p, joined), descNode,
-    h('div', { class: 'people' },
-      h('span', { class: 'project-manager' }, p.pm ? 'Manager' : null, projectManager(p.pm, avFn)),
-      h('span', { class: 'project-members' }, `Members (${(p.members || []).length})`, projectMemberRow(p, 6, avFn)),
-      humans.owner ? h('span', { class: 'project-owner' }, 'Owner',
-        h('button', { type: 'button', class: 'person person-btn',
-          'aria-label': `Message ${humans.owner.display_name}`, 'data-tip': `Message ${humans.owner.display_name}`,
-          onclick: () => openWithHuman(humans.owner) },
-          avatar(humans.owner, 'xs', { status: null }),
-          h('span', { class: 'person-name', text: humans.owner.display_name }))) : null,
-      humans.guests.length ? h('button', {
-        type: 'button', class: 'project-guests-btn',
-        'aria-haspopup': 'dialog', 'aria-controls': 'project-guests-popover',
-        'aria-expanded': String(!!(pgState && pgState.pid === p.id)),
-        'data-project-id': String(p.id),
-        'data-tip': humans.guests.map((g) => g.person.display_name || g.person.handle || 'Guest').join(', '),
-        onclick: (ev) => {
-          ev.stopPropagation();
-          if (pgState && pgState.pid === p.id) closeProjectGuests(true);
-          else openProjectGuests(p, humans.guests, ev.currentTarget);
-        },
-      },
-        h('span', { class: 'project-guests-label', text: `Guests (${humans.guests.length})` }),
-        avatarRowStack(humans.guests.map((g) => g.person), guestLimit, {
-          decorative: true, avatarOpts: { status: null, role: null }, moreLabel: 'more guests',
-        }),
-        h('span', { class: 'project-guests-chev', 'aria-hidden': 'true' }, icon('chevron', 12))) : null),
-    countBar(counts)));
-  if (!joined && S.role === 'owner') frag.append(lazyProjectMemorySection(p));
-  frag.append(h('div', { class: 'proj-toolbar' },
-    h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter tasks by status' },
-      [['all', 'All']].concat(TASK_STATES).map(([k, label]) => h('button', { type: 'button', class: 'filter',
-        'aria-pressed': String(tf === k), 'data-task-filter': k,
-        onclick: () => {
-          if (ctx?.onTaskStatusFilter) { ctx.onTaskStatusFilter(k); return; }
-          S.view.taskStatusFilter = k; saveView(); renderProjects();
-        } },
-        label + (k === 'all' ? '' : ` ${counts[k] || 0}`)))),
-    readOnly ? null : addButton('New task', () => openTaskDialog(p, null),
-      (p.members || []).length ? null : 'Add members before creating tasks')));
-  // Task #33 (William): the most recently active task first, whatever its status (the filter chips narrow it).
-  const tasks = projectTaskList(p, tf, joined ? ctx.convs : S.convs);
-  const saved = joined ? ctx.taskPage : S.view.taskPage;
-  const sameList = joined
-    ? (saved?.orgId === ctx.orgId && saved?.projectId === p.id && saved.filter === tf)
-    : (saved?.project === p.id && saved.filter === tf);
-  const { items, page, pages } = B.paginate(tasks, sameList ? saved.page : 1, TASK_PAGE_SIZE);
-  if (!joined && (!sameList || saved.page !== page)) {
-    S.view.taskPage = { project: p.id, filter: tf, page };
-    saveView();
-  }
-  const list = h('div', { class: 'tasks' });
-  if (!joined && detail?.error) list.append(h('p', { class: 'muted' }, detail.error + ' ',
-    h('button', { type: 'button', class: 'quiet', onclick: () => {
-      projectDetails = null;
-      renderProjects();
-    } }, 'Retry')));
-  if (!tasks.length) list.append(h('p', { class: 'list-empty', text: (p.tasks || []).length ? 'No tasks with this status.' : 'No tasks yet.' }));
-  for (const stub of items) {
-    const full = !joined ? detail?.tasks?.get(detailTaskKey(stub)) : null;
-    const t = full ? { ...stub, description: full.description, current_work: full.current_work } : stub;
-    const statusSel = readOnly ? h('span', { class: 'pill ' + taskStatusCls(t.status), text: stateLabel(TASK_STATES, t.status) }) : taskStatusSelect(p, t, { 'data-focus': `task-status-${t.id}` });
-    const prio = Math.max(0, Math.min(3, t.priority));
-    const leadId = taskLeaderId(t);
-    // The leader comes first and carries a "Lead" tag; the others follow in their order.
-    const people = (t.assignees || []).slice().sort((x, y) => (y.id === leadId) - (x.id === leadId));
-    const row = h('div', { class: 'task is-' + t.status, 'data-task-id': t.id,
-      'data-tip': t.conversation_id != null ? 'Middle-click for the task chat' : null },
-      h('span', { class: 'prio p' + prio, 'data-tip': 'Priority', text: stateLabel(PRIORITIES, prio) }),
-      h('span', { class: 'task-num tnum', 'data-tip': `Task #${t.id}`, text: `#${t.id}` }),
-      h('span', { class: 'task-title', text: t.title }),
-      h('span', { class: 'task-side' },
-        joined ? null : favorites.button('task', t.id, t.title),
-        chatButton(t.conversation_id, `${t.title} task`, joinedChatOpts(ctx, t.conversation_id, 'icon-btn task-chat')),
-        statusSel,
-        historyButton(p, t, ctx),
-        readOnly ? null : h('button', { type: 'button', class: 'quiet', 'data-focus': 'edit-task-' + t.id, onclick: ev => { ev.currentTarget.focus(); openTaskDialog(p, t); } }, 'Edit')),
-      currentWorkLine(t, ctx),
-      t.description || (t.status === 'blocked' && t.blocked_reason) ? h('span', { class: 'task-desc' },
-        t.status === 'blocked' && t.blocked_reason ? h('span', { class: 'task-blocked', text: `Blocked: ${t.blocked_reason}` }) : null,
-        t.description ? h('span', { text: t.description.slice(0, 180) }) : null) : null,
-      h('span', { class: 'task-who' }, people.map((a) => {
-        const lead = a.id === leadId;
-        const label = lead ? `${a.display_name} leads this task. Chat with ${a.display_name}` : `Chat with ${a.display_name}`;
-        return h('span', { class: 'task-person' + (lead ? ' is-lead' : '') },
-          readOnly ? avFn(a, 'xs', { label: a.display_name }) : h('button', { type: 'button', 'data-tip': label, 'aria-label': label,
-            onclick: () => { const ag = agentById(a.id); if (ag) openWith(ag); } }, avatar(a, 'xs')),
-          lead ? h('span', { class: 'lead-tag', 'aria-hidden': 'true', text: 'Lead' }) : null);
-      })));
-    if (t.conversation_id != null) {
-      B.bindMiddleClick(row, () => (joined ? ctx.onOpenConv(t.conversation_id) : openGroupChat(t.conversation_id)));
-    }
-    list.append(row);
-  }
-  frag.append(list);
-  if (pages > 1) frag.append(taskPager(p, tf, page, pages, tasks.length, ctx));
-  return { frag, guests: humans.guests };
-}
-
-function taskStatusSelect(project, task, attrs) {
-  const select = h('select', { ...attrs, 'aria-label': 'Status of ' + task.title },
-    TASK_STATES.map(([value, text]) => h('option', { value, text, selected: value === task.status })));
-  select.onchange = () => changeTaskStatus(project, task, select);
-  return select;
-}
-
-function changeTaskStatus(p, t, sel) {
-  if (sel.value === 'blocked') {        // a blocked task needs a reason: ask in the task dialog
-    const want = sel.value;
-    sel.value = t.status;
-    openTaskDialog(p, t, { status: want });
-    return;
-  }
-  patchTask(t, { status: sel.value });
-}
-
-function conflictMessage(e) {
-  return e.data && e.data.error === 'version_conflict'
-    ? 'Someone changed this task meanwhile. The latest version is loaded; apply your change again.' : e.message;
-}
-
-async function patchTask(t, data) {
-  try { await api('PATCH', `/api/v1/tasks/${t.id}`, Object.assign({ expected_version: t.version }, data)); }
-  catch (e) { window.alert(conflictMessage(e)); }
-  schedule({ board: true });
-}
 
 function loadBadges(agent) {
   const info = B.agentLoad(agent);
@@ -12893,355 +11571,353 @@ function loadBadges(agent) {
   return h('span', { class: 'load-badges' }, ...chips);
 }
 
-let editingProject = null;
-let editingTask = null;
-let editingTaskVersion = null;      // the version the owner opened; a newer one on the server is a conflict
-let taskDialogSeq = 0;              // bumps on open and close: late responses for an older dialog are dropped
-let taskDialogOpenSeq = null;       // tracks the seq that actually opened #task-dialog (guards queued close events)
-let conflictTask = null;
-let taskProject = null;
-let taskSavingSeq = null;
-
-let projectDialogSeq = 0, projectSavingSeq = null;
-async function openProjectDialog(p) {
-  const opener = document.activeElement;
-  const seq = ++projectDialogSeq;
-  editingProject = p;
-  $('project-dialog-title').textContent = p ? 'Edit project' : 'New project';
-  $('pf-submit').textContent = p ? 'Save project' : 'Create project';
-  $('pf-name').value = p ? p.name : '';
-  $('pf-desc').value = p ? (p.description || '') : '';
-  const statusSel = clear($('pf-status'));
-  PROJECT_STATES.forEach(([k, label]) => statusSel.append(h('option', { value: k, selected: (p ? p.status : 'active') === k, text: label })));
-  statusSel.disabled = !p;
-  const agents = (S.board.agents || []).filter((a) => a.status === 'admitted');
-  paintProjectAvatarRow();
-  $('pf-error').textContent = '';
-  if (typeof setMemberPicker !== 'function') {
-    try { await ensureMembers(); } catch (err) {
-      if (seq !== projectDialogSeq || !S.me || $('main').hidden) return;
-      const box = $('pf-members');
-      if (box) renderLazyError(box, () => openProjectDialog(p), err);
-      if (!$('project-dialog').open) $('project-dialog').showModal();
-      return;
-    }
-    if (seq !== projectDialogSeq || !S.me || $('main').hidden) return;
-  }
-  setMemberPicker('pf-members', agents, p?.members || [], p?.pm_principal_id, false);
-  mountWatchdogSlot('pf-watchdog', 'mountProject', p ? 'watchdog_default' in p && { enabled: p.watchdog_default } : !isGuest() && {});
-  mountChatNotification('pf', p, opener);
-  if (!$('project-dialog').open) $('project-dialog').showModal();
-  $('pf-name').focus();
+function panelOrigin() {
+  if (!S.view) return null;
+  const tab = currentTab();
+  return tab === 'projects'
+    ? `projects:${fedProjectsState()?.scope || 'mine'}:${S.view.activeProjectId}:${S.view.projectView}`
+    : `${tab}:${S.navigation}`;
 }
 
-// Task #24: Edit project shows the project's avatar and opens the shared avatar editor for it (saved on
-// its own, owner only). A new project gets initials and a stable color; its avatar can be changed once
-// it exists. Keyboard (Tab never moves focus): Down from Name reaches Change avatar, Up goes back, Down
-// goes on to the description.
-function paintProjectAvatarRow() {
-  const row = $('pf-avatar-row');
-  const p = editingProject ? (projectById(editingProject.id) || editingProject) : null;
-  row.hidden = !p;
-  if (!p) return;
-  clear($('pf-avatar-face')).append(projectAvatar(p, 'lg'));
-  $('pf-avatar').setAttribute('aria-label', `Change the avatar of ${p.name}`);
+// Session identity changes on sign-out. Recheck the same request after members and timeline reads too.
+function openPanel(bundle, open) {
+  const seq = ++panelSeq, session = S.session, origin = panelOrigin();
+  const current = () => seq === panelSeq && session === S.session && session !== signingOut
+    && !!S.me && !$('main').hidden && (!origin || origin === panelOrigin());
+  if (!current()) return;
+  if (MOD.lazy.isLoaded(bundle)) return open(current);
+  return MOD.lazy.load(bundle).then(() => current() && open(current), err => {
+    if (current()) panelError(err);
+  });
 }
 
-$('pf-avatar').addEventListener('click', () => {
-  if (editingProject) openProjectAvatarDialog(projectById(editingProject.id) || editingProject);
-});
+function panelError(err) {
+  if (err?.code === 'version_skew') showBuildSkewBanner();
+  else toast("Couldn't load this panel. Try again.", 'bad');
+}
 
-// Back from the avatar editor to Edit project: its preview shows the saved avatar, focus on the button.
-$('avatar-dialog').addEventListener('close', () => {
-  if (AV.kind !== 'project' || $('avatar-dialog').open || !$('project-dialog').open) return;
-  paintProjectAvatarRow();
-  $('pf-avatar').focus();
-});
-
-$('project-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  if (typeof memberPickers === 'undefined' || !memberPickers.has('pf-members')) return;
-  const seq = projectDialogSeq;
-  if (projectSavingSeq === seq) return;
-  const notification = ev.currentTarget._notification?.pending();
-  if (notification?.only) { notification.apply(); $('project-dialog').close(); return; }
-  const { ids, lead } = memberPickers.get('pf-members');
-  const body = { name: $('pf-name').value.trim(), description: $('pf-desc').value.trim() || null,
-    pm_principal_id: lead, member_ids: ids.slice() };
-  if (!body.name) { $('pf-error').textContent = 'Enter a project name.'; return; }
-  Object.assign(body, $('pf-watchdog')._wd?.fields());
-  projectSavingSeq = seq;
-  try {
-    let r;
-    if (editingProject) {
-      const latest = await freshMemberProject(editingProject.id);
-      if (seq !== projectDialogSeq || !$('project-dialog').open) return;
-      const before = editingProject.members.map(m => m.id);
-      body.member_ids = latest.members.map(m => m.id).filter(id => !before.includes(id) || ids.includes(id));
-      for (const id of ids) if (!before.includes(id) && !body.member_ids.includes(id)) body.member_ids.push(id);
-      if (lead === editingProject.pm_principal_id && latest.pm_principal_id !== lead) {
-        body.pm_principal_id = body.member_ids.includes(latest.pm_principal_id) ? latest.pm_principal_id : null;
+function renderProjects(passive = false, retry = false) {
+  if (!S.board || currentTab() !== 'projects') {
+    const root = $('projects');
+    if (root && root.firstElementChild) {
+      if (!S.board || root.querySelector('.proj-list[data-scope="joined"], .fed-proj-org')) {
+        clear(root);
+        paneRenderKeys.delete(root);
+      } else if (!fedProjectsState()?.hasJoinedProjects) {
+        const seg = root.querySelector('.proj-seg');
+        if (seg) {
+          seg.remove();
+          paneRenderKeys.delete(root);
+        }
       }
-      r = await api('PATCH', `/api/v1/projects/${editingProject.id}`, Object.assign(body, { status: $('pf-status').value }));
     }
-    else r = await api('POST', '/api/v1/projects', body);
-    if (seq !== projectDialogSeq || !$('project-dialog').open) { schedule({ board: true }); return; }
-    notification?.apply();
-    $('project-dialog').close();
-    if (!editingProject || currentTab() === 'projects') {
-      S.view.activeProjectId = r.project.id;
-      S.pendingProjectPageId = r.project.id;
-      S.view.projectView = 'detail';
-      saveView();
-    }
-    schedule({ board: true });
-  } catch (e) {
-    if (seq !== projectDialogSeq) return;
-    $('pf-error').textContent = e.data && e.data.error === 'member_has_sole_task'
-      ? 'A member you removed is the only assignee of an unfinished task. Reassign that task first.' : e.message;
-  } finally {
-    if (projectSavingSeq === seq) projectSavingSeq = null;
+    window.syncOpenHistory?.();
+    return;
   }
-});
+  if (window.paintProjects) return paintProjects(passive);
+  // Leave Retry usable across background board updates. Selecting the tab also retries.
+  if (!retry && $('projects').querySelector(':scope > .lazy-error')) return;
+  const seq = ++projectRenderSeq, session = S.session;
+  const current = () => seq === projectRenderSeq && session === S.session && session !== signingOut
+    && S.board && currentTab() === 'projects';
+  return MOD.lazy.load('projects-ui').then(() => {
+    if (current()) paintProjects(passive);
+  }, err => {
+    if (!current()) return;
+    panelError(err);
+    renderLazyError($('projects'), () => renderProjects(false, true), err);
+  });
+}
+
+// Only the form shell is eager. A pending open belongs to one dialog, session and navigation origin.
+let pendingEditor = null;
+function cancelPendingEditor() {
+  const editor = pendingEditor;
+  pendingEditor = null;
+  if (editor) {
+    editor.controller.abort();
+    editor.dialog.close();
+  }
+}
+
+function resetEditorShell(task) {
+  const prefix = task ? 'tf' : 'pf';
+  const form = $(task ? 'task-form' : 'project-form');
+  form.reset();
+  form.querySelector('.chat-notification')?.remove();
+  form._notification = form._opener = null;
+  const slot = $(prefix + '-watchdog');
+  slot._seq = (slot._seq || 0) + 1;
+  slot._wd = null;
+  clear(slot).hidden = true;
+  const picker = clear($(task ? 'tf-assignees' : 'pf-members'));
+  picker.inert = false;
+  picker.removeAttribute('aria-busy');
+  $(prefix + '-submit').disabled = true;
+  $(prefix + '-error').textContent = '';
+  if (task) {
+    _zapVal(['tf-title', 'tf-desc', 'tf-blocked']);
+    _zapClear(['tf-status', 'tf-priority', 'tf-conflict-fields']);
+    _zapHide(['tf-blocked-wrap', 'tf-conflict']);
+    _zapText(['tf-project']);
+    setTaskDescription('');
+  } else {
+    _zapVal(['pf-name', 'pf-desc']);
+    _zapClear(['pf-status', 'pf-avatar-face']);
+    _zapHide(['pf-avatar-row']);
+    $('pf-avatar').removeAttribute('aria-label');
+  }
+}
+
+function setTaskDescription(value, loading = false) {
+  const desc = $('tf-desc');
+  desc.value = value || '';
+  desc.disabled = loading;
+  desc.placeholder = loading ? 'Loading description…' : '';
+  if (loading) desc.setAttribute('aria-busy', 'true');
+  else desc.removeAttribute('aria-busy');
+}
 
 function syncBlockedField() {
-  const blocked = $('tf-status').value === 'blocked';
-  $('tf-blocked-wrap').hidden = !blocked;
+  $('tf-blocked-wrap').hidden = $('tf-status').value !== 'blocked';
 }
-
-let pendingTaskEdit = null;
-
-function taskEditOrigin() {
-  const tab = currentTab();
-  return tab === 'projects' ? `projects:${S.view.activeProjectId}:${S.view.projectView}` : `${tab}:${S.navigation}`;
-}
-
-function mountWatchdogSlot(id, kind, st) {
-  const slot = $(id), seq = slot._seq = (slot._seq || 0) + 1;
-  slot._wd = null;
-  slot.replaceChildren();
-  slot.hidden = !st;
-  if (st) MOD.lazy.load('task-watchdog').then(() => { if (seq === slot._seq) slot._wd = LyraTaskWatchdog[kind](slot, st); },
-    (err) => { if (seq === slot._seq) renderLazyError(slot, () => mountWatchdogSlot(id, kind, st), err); });
-}
-
-async function openTaskDialog(p, t, preset) {
-  const opener = document.activeElement;
-  const seq = ++taskDialogSeq;
-  const request = { origin: taskEditOrigin() };
-  pendingTaskEdit = request;
-  const isCurrent = () => request === pendingTaskEdit && seq === taskDialogSeq
-    && !!S.me && !$('main').hidden && request.origin === taskEditOrigin();
-  try {
-    if (t && !('description' in t)) {
-      try {
-        p = await readProject(p.id);
-        if (!isCurrent()) return;
-        t = p.tasks.find(full => full.id === t.id);
-        if (!t) { toast('This task no longer exists.', 'bad'); return; }
-      } catch (e) {
-        if (e.name !== 'AbortError' && isCurrent()) toast('Could not load task details.', 'bad');
-        return;
-      }
-    }
-    taskProject = p;
-    editingTask = t;
-    editingTaskVersion = t ? t.version : null;
-    conflictTask = null;
-    $('tf-conflict').hidden = true;
-    $('task-dialog-title').textContent = t ? 'Edit task' : 'New task';
-    $('tf-submit').textContent = t ? 'Save task' : 'Create task';
-    $('tf-project').textContent = `Project: ${p.name}`;
-    $('tf-title').value = t ? t.title : '';
-    $('tf-desc').value = t ? (t.description || '') : '';
-    const status = (preset && preset.status) || (t ? t.status : 'open');
-    const st = clear($('tf-status'));
-    TASK_STATES.forEach(([k, label]) => st.append(h('option', { value: k, selected: status === k, text: label })));
-    const pr = clear($('tf-priority'));
-    PRIORITIES.forEach(([k, label]) => pr.append(h('option', { value: k, selected: (t ? t.priority : 1) === k, text: label })));
-    $('tf-blocked').value = t && t.blocked_reason ? t.blocked_reason : '';
-    syncBlockedField();
-    // Assignees come strictly from the project's members (spec 8.3); the leader from the assignees.
-    if (typeof stopTaskAssignment === 'function') stopTaskAssignment();
-    $('tf-error').textContent = '';
-    const needMembers = typeof setMemberPicker !== 'function';
-    const needLoad = !t && typeof mountTaskAssignment !== 'function';
-    if (needMembers || needLoad) {
-      try {
-        await Promise.all([needMembers ? ensureMembers() : Promise.resolve(), needLoad ? ensureTaskLoad() : Promise.resolve()]);
-      } catch (err) {
-        if (!isCurrent()) return;
-        const box = $('tf-assignees');
-        if (box) renderLazyError(box, () => openTaskDialog(p, t, preset), err);
-        taskDialogOpenSeq = seq;
-        if (!$('task-dialog').open) $('task-dialog').showModal();
-        return;
-      }
-      if (!isCurrent()) return;
-    }
-    setMemberPicker('tf-assignees', p.members, t?.assignees || [], t ? taskLeaderId(t) : null, !!t);
-    const wp = projectById(p.id) || p;
-    mountWatchdogSlot('tf-watchdog', 'mountTask', t ? t.watchdog : 'watchdog_default' in wp && { enabled: wp.watchdog_default });
-    mountChatNotification('tf', t, opener);
-    if (!t && typeof mountTaskAssignment === 'function') mountTaskAssignment(p);
-    taskDialogOpenSeq = seq;
-    if (!$('task-dialog').open) $('task-dialog').showModal();
-    if (preset && preset.status === 'blocked') $('tf-blocked').focus(); else $('tf-title').focus();
-  } finally {
-    if (pendingTaskEdit === request) pendingTaskEdit = null;
-  }
-}
-
 $('tf-status').addEventListener('change', syncBlockedField);
 
-$('task-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  if (typeof memberPickers === 'undefined' || !memberPickers.has('tf-assignees')) return;
-  if (taskSavingSeq === taskDialogSeq) return;
-  const notification = ev.currentTarget._notification?.pending();
-  if (notification?.only) { notification.apply(); $('task-dialog').close(); return; }
-  const { ids, lead } = memberPickers.get('tf-assignees');
-  const assignment = typeof taskAssignment !== 'undefined' ? taskAssignment : null;
-  const body = { title: $('tf-title').value.trim(), description: $('tf-desc').value.trim() || null,
-    status: $('tf-status').value, priority: Number($('tf-priority').value) };
-  if (assignment?.auto && !editingTask) {
-    if (!assignment.ready || typeof canRouteTask !== 'function' || !canRouteTask(projectById(assignment.pid))) return;
-    body.auto_assign = {count:assignment.count, ...intakeFilter(assignment)};
-  } else {
-    if (!ids.length) { $('tf-error').textContent = 'Select at least one project member.'; return; }
-    if (lead == null || !ids.includes(lead)) { $('tf-error').textContent = 'Choose a new leader'; return; }
-    Object.assign(body, {assignee_ids:ids, leader_principal_id:lead});
-  }
-  if (!body.title) { $('tf-error').textContent = 'Enter a task title.'; return; }
-  if (body.status === 'blocked') body.blocked_reason = $('tf-blocked').value.trim() || null;
-  Object.assign(body, $('tf-watchdog')._wd?.fields());
-  const seq = taskDialogSeq;
-  const task = editingTask;
-  const project = taskProject;
-  taskSavingSeq = seq;
-  try {
-    if (task) {
-      await api('PATCH', `/api/v1/tasks/${task.id}`, Object.assign({ expected_version: editingTaskVersion }, body));
-    } else {
-      await api('POST', `/api/v1/projects/${project.id}/tasks`, body);
-      if (seq === taskDialogSeq && S.view.activeProjectId === project.id) {
-        if (S.view.taskStatusFilter !== body.status) S.view.taskStatusFilter = 'all';
-        S.view.taskPage = { project: project.id, filter: S.view.taskStatusFilter, page: 1 };
-        saveView();
-      }
-    }
-    schedule({ board: true });
-    if (seq === taskDialogSeq && $('task-dialog').open) {
-      notification?.apply();
-      $('task-dialog').close();
-    }
-  } catch (e) {
-    if (seq !== taskDialogSeq) return;
-    const liveAssignment = typeof taskAssignment !== 'undefined' ? taskAssignment : null;
-    if (e.data?.error === 'no_eligible_candidate' && assignment === liveAssignment && assignment?.auto && body.auto_assign &&
-        JSON.stringify(body.auto_assign) === JSON.stringify({count:assignment.count, ...intakeFilter(assignment)})) {
-      clearTimeout(assignment.timer);
-      assignment.timer = null;
-      assignment.generation++;
-      showIntakeEmpty(assignment, e.data.matched, e.data.skip_reasons);
-    } else if (e.data && e.data.error === 'version_conflict') await showTaskConflict(seq);
-    else $('tf-error').textContent = e.message;
-  } finally {
-    if (taskSavingSeq === seq) taskSavingSeq = null;
-  }
-});
-$('task-dialog').addEventListener('close', () => {
-  if (!$('task-dialog').open) {
-    if (taskDialogOpenSeq === taskDialogSeq) {
-      taskDialogSeq += 1;
-      if (typeof stopTaskAssignment === 'function') stopTaskAssignment();
-    }
-    taskDialogOpenSeq = null;
-  }
-});
+function editorOptions(id, choices, value) {
+  const sel = clear($(id));
+  for (const [k, label] of choices) sel.append(h('option', { value: k, selected: k === value, text: label }));
+}
 
-// --- Stage 5F: task timeline ---------------------------------------------------------------
-// A task card shows its current work (the newest timeline row) and a History button; the History
-// dialog reads the whole timeline (GET /tasks/<id>/history) and keeps it live through SSE "project"
-// events for that task. It only reads: agents write the timeline (POST /tasks/<id>/history).
+async function readTask(id, signal) {
+  const {task} = await api('GET', `/api/v1/tasks/${id}`, undefined, {}, {signal});
+  if (task?.id !== id || !('description' in task)) throw new Error('Incomplete task details.');
+  return task;
+}
+
+function openProjectDialog(p) { return openEditor('project', p); }
+function openTaskDialog(p, t, preset) { return openEditor('task', p, t, preset); }
+
+// Move focus before replacing a Retry button or disabling Save. Respect any subsequent navigation.
+function retainEditorFocus(field, ...replaced) {
+  const active = document.activeElement;
+  const restore = active === document.body || replaced.some(el => el.contains(active));
+  if (restore) field.focus({preventScroll: true});
+  return (target = field) => {
+    if (document.activeElement === document.body || (restore && document.activeElement === field)) target.focus();
+  };
+}
+
+function openEditor(kind, p, t, preset) {
+  if (!S.board || !S.me || isGuest() || S.session === signingOut || $('main').hidden) return;
+  const opening = t;
+  cancelPendingEditor();
+  panelSeq++;
+  const task = kind === 'task', dialog = $(kind + '-dialog'), opener = document.activeElement;
+  const picker = $(task ? 'tf-assignees' : 'pf-members'), submit = $(task ? 'tf-submit' : 'pf-submit');
+  const session = S.session, origin = panelOrigin();
+  if (task) window.resetTaskDialog?.();
+  else window.resetProjectDialog?.();
+  resetEditorShell(task);
+  $(kind + '-form')._opener = opener;
+  if (task) {
+    $('task-dialog-title').textContent = t ? 'Edit task' : 'New task';
+    submit.textContent = t ? 'Save task' : 'Create task';
+    $('tf-project').textContent = `Project: ${p.name}`;
+    $('tf-title').value = t?.title || '';
+    setTaskDescription(t?.description, t && !('description' in t));
+    editorOptions('tf-status', TASK_STATES, preset?.status || t?.status || 'open');
+    editorOptions('tf-priority', PRIORITIES, t?.priority ?? 1);
+    $('tf-blocked').value = t?.blocked_reason || '';
+    syncBlockedField();
+  } else {
+    $('project-dialog-title').textContent = p ? 'Edit project' : 'New project';
+    submit.textContent = p ? 'Save project' : 'Create project';
+    $('pf-name').value = p?.name || '';
+    $('pf-desc').value = p?.description || '';
+    editorOptions('pf-status', PROJECT_STATES, p?.status || 'active');
+    $('pf-status').disabled = !p;
+  }
+
+  async function load() {
+    const request = pendingEditor = {dialog, origin, controller: new AbortController()};
+    const current = () => {
+      if (pendingEditor !== request) return false;
+      if (dialog.open && session === S.session && session !== signingOut && origin === panelOrigin()) return true;
+      cancelPendingEditor();
+      return false;
+    };
+    const restoreFocus = dialog.open ? retainEditorFocus($(task ? 'tf-title' : 'pf-name'), picker) : null;
+    picker.setAttribute('aria-busy', 'true');
+    picker.textContent = task ? 'Loading assignees…' : 'Loading members…';
+    if (!dialog.open) {
+      dialog.showModal();
+      // Focus once. Hydration must never steal the user's caret.
+      $(task ? (preset?.status === 'blocked' ? 'tf-blocked' : 'tf-title') : 'pf-name').focus();
+    }
+    try {
+      let detail;
+      if (t && !('description' in t)) {
+        setTaskDescription('', true);
+        detail = readTask(t.id, request.controller.signal).then(full => {
+          if (!current()) return;
+          // Merge concurrent server changes only into fields still at the opening value.
+          if ($('tf-title').value === opening.title) $('tf-title').value = full.title;
+          if (!preset?.status && $('tf-status').value === opening.status) $('tf-status').value = full.status;
+          if ($('tf-priority').value === String(opening.priority)) $('tf-priority').value = String(full.priority);
+          if ($('tf-blocked').value === (opening.blocked_reason || '')) $('tf-blocked').value = full.blocked_reason || '';
+          syncBlockedField();
+          setTaskDescription(full.description);
+          t = full;
+        });
+      }
+      await Promise.all([detail, MOD.lazy.load('projects-ui'), ensureMembers()]);
+      if (!current()) return;
+      picker.removeAttribute('aria-busy');
+      if (task) {
+        // Keep the opening version on overlap so PATCH surfaces the conflict, even after a retry.
+        const overlap = !!(opening && t && t.version !== opening.version && (
+          ($('tf-title').value !== t.title && t.title !== opening.title) ||
+          ($('tf-status').value !== t.status && t.status !== opening.status) ||
+          ($('tf-priority').value !== String(t.priority) && String(t.priority) !== String(opening.priority)) ||
+          ($('tf-blocked').value !== (t.blocked_reason || '') && (t.blocked_reason || '') !== (opening.blocked_reason || ''))
+        ));
+        const expectedVersion = overlap ? opening.version : (t ? t.version : null);
+        editTask(p, t, opener, expectedVersion);
+      } else editProject(p, opener);
+      pendingEditor = null;
+      restoreFocus?.();
+    } catch (err) {
+      if (!current()) return;
+      request.controller.abort();
+      if (err.status === 404) {
+        cancelPendingEditor();
+        toast('This task no longer exists.', 'bad');
+        return;
+      }
+      submit.disabled = true;
+      picker.removeAttribute('aria-busy');
+      if (task && $('tf-desc').disabled) {
+        $('tf-desc').removeAttribute('aria-busy');
+        $('tf-desc').placeholder = 'Description unavailable.';
+      }
+      renderLazyError(picker, () => { if (current()) load(); }, err);
+      restoreFocus?.(picker.querySelector('button'));
+    }
+  }
+  return load();
+}
+
+// The same arrow and textarea rules apply before and after the picker bundle takes over.
+function textareaAtEdge(ta, dir) {
+  if (ta.selectionStart !== ta.selectionEnd) return false;
+  const pos = ta.selectionStart, val = ta.value;
+  if (!val) return true;
+  if (dir < 0 && pos === 0) return true;
+  if (dir < 0 && val.lastIndexOf('\n', pos - 1) !== -1) return false;
+  if (dir > 0 && pos === val.length) return true;
+  if (dir > 0 && val.indexOf('\n', pos) !== -1) return false;
+  const cs = getComputedStyle(ta);
+  const mirror = document.createElement('div');
+  const mark = () => h('span', { text: '\u200b' });
+  const first = mark(), caret = mark(), last = mark();
+  const s = mirror.style;
+  s.position = 'fixed'; s.left = '-9999px'; s.top = '0'; s.visibility = 'hidden';
+  s.boxSizing = 'content-box';
+  s.width = Math.max(1, ta.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)) + 'px';
+  s.font = cs.font; s.letterSpacing = cs.letterSpacing; s.wordSpacing = cs.wordSpacing;
+  s.lineHeight = cs.lineHeight; s.tabSize = cs.tabSize;
+  s.whiteSpace = 'pre-wrap'; s.overflowWrap = 'break-word'; s.wordBreak = cs.wordBreak;
+  mirror.append(first, val.slice(0, pos), caret, val.slice(pos), last);
+  document.body.append(mirror);
+  try {
+    const targetTop = caret.getBoundingClientRect().top;
+    const edgeTop = (dir < 0 ? first : last).getBoundingClientRect().top;
+    return Math.abs(targetTop - edgeTop) < 2;
+  } finally {
+    mirror.remove();
+  }
+}
+
+function loadingEditorRows(form) {
+  const rows = [];
+  for (const child of form.children) {
+    const items = [...child.querySelectorAll('input, textarea, select, button')].filter(el =>
+      !el.matches(':disabled, [aria-hidden="true"]') && !el.closest('[hidden], [inert]') && el.getClientRects().length);
+    if (items.length) rows.push({ kind: 'row', items });
+  }
+  return rows;
+}
+
+function routeEditorKey(ev, formRows = loadingEditorRows, focusRow = row => row.items[0].focus()) {
+  if (ev.isComposing || ev.keyCode === 229) return;
+  const form = ev.currentTarget.querySelector('form');
+  if (!form) return;
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key === 'Enter') {
+    ev.preventDefault();
+    const submit = form.querySelector('[type="submit"]');
+    if (!submit || !submit.disabled) form.requestSubmit();
+    return;
+  }
+  if (ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+  if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(ev.key)) return;
+  if (ev.target.closest?.('[role="listbox"], [role="menu"]')) return;
+  const rows = formRows(form);
+  const rowIndex = rows.findIndex(r => r.items ? r.items.includes(ev.target)
+    : r.el ? r.el.contains(ev.target) : r.root.contains(ev.target));
+  if (rowIndex < 0) return;
+  const entry = rows[rowIndex];
+  if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+    if (entry.kind !== 'row' || entry.items.length < 2 || ['INPUT', 'TEXTAREA'].includes(ev.target.tagName)) return;
+    const col = entry.items.indexOf(ev.target);
+    if (col < 0) return;
+    ev.preventDefault();
+    entry.items[col + (ev.key === 'ArrowRight' ? 1 : -1)]?.focus();
+    return;
+  }
+  const dir = ev.key === 'ArrowDown' ? 1 : -1;
+  if (ev.target.tagName === 'TEXTAREA' && !textareaAtEdge(ev.target, dir)) return;
+  ev.preventDefault();
+  if (rows[rowIndex + dir]) focusRow(rows[rowIndex + dir], dir);
+}
+
+for (const dialog of [$('project-dialog'), $('task-dialog')]) {
+  dialog.addEventListener('keydown', ev => {
+    if (!dialog.dataset.formRouted) routeEditorKey(ev);
+  });
+  dialog.addEventListener('close', () => {
+    if (dialog.open) return;
+    if (pendingEditor?.dialog === dialog) cancelPendingEditor();
+    const form = dialog.querySelector('form');
+    const key = form._opener?.dataset.focus;
+    form._opener = form._notification = null;
+    form.querySelector('.chat-notification')?.remove();
+    // A live repaint can replace the opener even while members.js is still loading.
+    if (key && (document.activeElement === document.body || dialog.contains(document.activeElement))) {
+      const opener = document.querySelector('[data-focus="' + CSS.escape(key) + '"]');
+      if (opener && !opener.closest('[hidden], [inert]') && opener.getClientRects().length)
+        opener.focus({preventScroll:true});
+    }
+  });
+  // Even programmatic submission during a cold load must not navigate or reuse an old picker.
+  dialog.addEventListener('submit', ev => {
+    if (!dialog.open || pendingEditor?.dialog === dialog) {
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
+  }, true);
+}
+
+function openTaskHistory(...args) { return openPanel('projects-ui', current => showTaskHistory(current, ...args)); }
+function jumpToTask(...args) { return openPanel('projects-ui', () => revealTask(...args)); }
+
+const LAZY_PANEL_FORMS = new Set(['login-form', 'project-form', 'task-form', 'avatar-form', 'host-form']);
+document.addEventListener('submit', ev => {
+  if (LAZY_PANEL_FORMS.has(ev.target?.id)) ev.preventDefault();
+}, true);
 
 const TH = { taskId: null, projectId: null, projectName: '', title: '', timeline: null, entries: [], people: [], load: 0, abort: null,
   loading: false, error: '', lazyErr: null, timer: null, liveTimer: null, loadedOnce: false, fromChat: false, page: null, stageFilter: 'all', jumping: false,
   view: 'log', viewPref: null, resizeTimer: null, ganttRendered: null };
-
-// The session ended: drop every trace of the open timeline and close it without returning focus to the card.
-function endTaskHistory() {
-  if (TH.abort) TH.abort.abort();
-  clearTimeout(TH.timer);
-  clearTimeout(TH.liveTimer);
-  clearTimeout(TH.resizeTimer);
-  TH.load += 1;
-  Object.assign(TH, { taskId: null, projectId: null, projectName: '', title: '', timeline: null, entries: [], people: [], abort: null,
-    loading: false, error: '', lazyErr: null, liveTimer: null, resizeTimer: null, ganttRendered: null, loadedOnce: false, page: null, stageFilter: 'all', jumping: false,
-    view: 'log', viewPref: null });
-  const dlg = $('task-history-dialog');
-  dlg.classList.remove('is-gantt');
-  const kicker = $('th-kicker');
-  if (kicker) { kicker.textContent = ''; kicker.hidden = true; }
-  $('th-title').textContent = 'Execution timeline';
-  const meta = $('th-meta');
-  if (meta) { clear(meta); meta.hidden = true; }
-  const dlBtn = $('th-download-svg');
-  if (dlBtn) dlBtn.hidden = true;
-  const viewBar = $('th-view-bar');
-  if (viewBar) viewBar.hidden = true;
-  const ganttHost = $('th-gantt');
-  if (ganttHost) { delete ganttHost.dataset.openSheetLane; clear(ganttHost); ganttHost.hidden = true; }
-  $('th-task').hidden = false;
-  clear($('th-summary'));
-  const originEl = $('th-origin');
-  if (originEl) { clear(originEl); originEl.hidden = true; }
-  const copyBtn = $('th-copy-m21');
-  if (copyBtn) copyBtn.hidden = true;
-  clear($('th-list'));
-  const thPager = $('th-pager');
-  if (thPager) { clear(thPager); thPager.hidden = true; }
-  $('th-task').textContent = '';
-  $('th-status').textContent = '';
-  if (dlg.open) dlg.close();
-}
-
-function historyButton(p, t, ctx) {
-  ctx = asCtx(ctx);
-  if (ctx?.onOpenHistory && t.conversation_id == null) return null;
-  const b = B.historyButton(t.history_count, t.title);
-  return h('button', { type: 'button', class: 'quiet task-history', 'data-act': 'history', 'aria-label': b.label,
-    'data-tip': b.label, onclick: () => (ctx?.onOpenHistory ? ctx.onOpenHistory(p, t) : openTaskHistory(p, t)) },
-  h('span', { text: 'History' }), b.count ? h('span', { class: 'count-badge is-muted tnum', 'aria-hidden': 'true', text: String(b.count) }) : null);
-}
-
-// The card's "now" line: who is working on the task right now (Task #21), then its current work. A task with
-// neither (from before the timeline, nobody on it) has no line at all.
-function currentWorkLine(t, ctx) {
-  ctx = asCtx(ctx);
-  const cw = B.currentWork(t);
-  const aw = B.activeWorker(t);
-  const who = aw ? (ctx ? aw : (agentById(aw.id) || aw)) : null;
-  if (!cw && !who) return null;
-  const avFn = ctx?.resolveAvatar || avatar;
-  const name = who ? (who.display_name || who.handle || '') : '';
-  const face = who ? h('span', { class: 'task-now-who', 'data-tip': `Working now: ${name}` },
-    avFn(who, 'xs', { label: `Working now: ${name}` })) : null;
-  if (!cw) {
-    return h('span', { class: 'task-now', 'data-tip': `Working now: ${name}` }, face,
-      h('span', { class: 'task-now-label', text: 'Working now' }), h('span', { class: 'task-now-text', text: name }));
-  }
-  return h('span', { class: 'task-now', 'data-tip': `Current work: ${cw.summary}` + (who ? ` · ${name} is working on it` : '') },
-    face,
-    h('span', { class: 'task-now-label', text: 'Current work' }),
-    h('span', { class: 'task-now-text', text: cw.summary }),
-    cw.at ? h('span', { class: 'task-now-when', 'data-tip': fullTime(cw.at) }, agoNode(cw.at)) : null);
-}
-
-function historyTask() {
-  const p = ((S.board && S.board.projects) || []).find((x) => x.id === TH.projectId);
-  return p ? (p.tasks || []).find((t) => t.id === TH.taskId) || null : null;
-}
 
 function ciStatus(run) {
   const left = /^(queued|running)$/.test(run.state) && run.updated_at * 1000 + 600000 - Date.now();
@@ -13344,160 +12020,7 @@ $('task-strip').addEventListener('keydown', ev => {
   if (first) focusRow(first); else focusComposer();
 });
 
-async function openTaskHistory(p, t, fromChat = false) {
-  if (!window.renderTaskHistory) {                 // first opening: fetch the lazy bundle (later ones stay synchronous)
-    try {
-      await ensureTaskTimeline();
-    } catch (e) {
-      toast(`Couldn't open the timeline: ${e.message || 'network error'}`, 'bad');
-      return;
-    }
-  }
-  if (TH.abort) TH.abort.abort();
-  clearTimeout(TH.liveTimer);
-  TH.load += 1;
-  Object.assign(TH, { taskId: t.id, projectId: p.id, projectName: p.name || '', title: t.title, timeline: null, entries: [], people: [],
-    loading: true, error: '', lazyErr: null, abort: null, liveTimer: null, ganttRendered: null, loadedOnce: false, fromChat, page: null, stageFilter: 'all', jumping: false, view: 'log' });
-  const kicker = $('th-kicker');
-  if (kicker) { kicker.textContent = ''; kicker.hidden = true; }
-  $('th-title').textContent = 'Execution timeline';
-  $('th-task').hidden = false;
-  $('th-task').textContent = `${t.title} · ${p.name}`;
-  prepareHistoryCI(t, fromChat);
-  renderTaskHistory();
-  $('task-history-dialog').showModal();
-  trackRecentView();
-  historyPane().focus();
-  loadTaskHistory();
-}
-
-// Opening, closing or switching tasks bumps TH.load and aborts the read: a late answer never lands.
-async function loadTaskHistory(passive = false) {
-  const tid = TH.taskId;
-  if (tid == null) return;
-  if (TH.abort) TH.abort.abort();
-  const seq = ++TH.load;
-  const ctl = new AbortController();
-  TH.abort = ctl;
-  TH.loading = true;
-  renderTaskHistory();
-  try {
-    const [r] = await Promise.all([
-      api('GET', passiveRead(`/api/v1/tasks/${tid}/timeline`, passive), undefined, {}, { signal: ctl.signal }),
-      ensureTaskTimeline(),
-      ensureTaskGanttAssets(),
-    ]);
-    if (seq !== TH.load || tid !== TH.taskId || !$('task-history-dialog').open) return;
-    TH.timeline = r;
-    TH.entries = r.entries || [];
-    TH.people = r.people || [];
-    TH.error = '';
-    TH.lazyErr = null;
-  } catch (e) {
-    if (e.name === 'AbortError' || seq !== TH.load || tid !== TH.taskId) return;
-    if (isGuest() && (e.status === 403 || e.status === 404)) { endTaskHistory(); return; }
-    if (e.code === 'load_failed' || e.code === 'version_skew') {
-      TH.lazyErr = e;
-      TH.error = e.code === 'version_skew' ? 'Lyra was updated. Reload to continue.' : "Couldn't load this panel.";
-    } else {
-      TH.lazyErr = null;
-      TH.error = e.status === 404 ? 'This task no longer exists.' : `Could not load the timeline: ${e.message || 'network error'}`;
-    }
-  }
-  TH.loading = false;
-  TH.abort = null;
-  renderTaskHistory();
-  if (!TH.error) syncOpenHistory(false);                // the board moved on while this read was out
-}
-
 function personLabel(p) { return (p && (p.display_name || p.handle)) || ''; }
-
-// The history list and Gantt rendering, its dialog listeners and the Gantt resize hook live in the
-// lazy task-timeline bundle (task-history.js, Task #246). openTaskHistory loads it before the dialog opens,
-// and every other renderTaskHistory() caller runs only while that dialog is open.
-
-// The board shows a newer row (or more rows) for the open task than the dialog has, from any path (an
-// event without a task id, a resync, a POST answer): re-read the timeline. It converges: a read brings
-// the dialog level with the board, and a stale board never asks for one.
-function historyBehind() {
-  const t = historyTask();
-  if (!t) return false;
-  const top = TH.entries.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
-  return (!!t.current_work && (Number(t.current_work.id) || 0) > top) || (Number(t.history_count) || 0) > TH.entries.length;
-}
-
-function syncOpenHistory(rerender = true) {
-  if (TH.taskId == null || !$('task-history-dialog').open) return;
-  if (isGuest() && !historyTask()) { endTaskHistory(); seedRecentView(); return; }
-  if (TH.loading) return;
-  if (historyBehind()) loadTaskHistory(true);
-  else if (rerender) renderTaskHistory();
-}
-
-// A task change for the open timeline (SSE "project" with its task_id): re-read it, a little later.
-function historyEvent(d) {
-  if (TH.taskId == null || !$('task-history-dialog').open || d.task_id !== TH.taskId) return;
-  clearTimeout(TH.timer);
-  TH.timer = setTimeout(() => loadTaskHistory(true), 120);
-}
-
-// A task-chat message or delivery state change while the dialog is open: debounced 1.5 s refetch.
-function historyActivityEvent(d) {
-  if (TH.taskId == null || !$('task-history-dialog').open || d.comment_thread_id != null) return;
-  const cid = TH.timeline && TH.timeline.task ? TH.timeline.task.conversation_id : null;
-  if (cid == null || d.conversation_id !== cid) return;
-  clearTimeout(TH.liveTimer);
-  TH.liveTimer = setTimeout(() => { TH.liveTimer = null; loadTaskHistory(true); }, 1500);
-}
-
-// Someone else saved first: show their version next to the owner's unsaved edits. Saving again
-// is then a deliberate overwrite of exactly that version.
-async function showTaskConflict(seq) {
-  $('tf-error').textContent = '';
-  const taskId = editingTask.id;
-  let latest;
-  try {
-    const p = await readProject(taskProject.id);
-    latest = p.tasks.find(t => t.id === taskId);
-    if (await loadBoard()) { renderAgents(); renderProjects(); renderSenate(); }
-  } catch (e) {
-    if (seq === taskDialogSeq) $('tf-error').textContent = `This task changed elsewhere and the latest version could not be loaded: ${e.message}`;
-    return;
-  }
-  if (seq !== taskDialogSeq) return;          // the owner moved on to another task meanwhile
-  if (!latest) { $('tf-error').textContent = 'This task no longer exists.'; return; }
-  conflictTask = latest;
-  editingTaskVersion = latest.version;
-  const kv = clear($('tf-conflict-fields'));
-  const add = (k, v) => kv.append(h('dt', { text: k }), h('dd', { text: v || 'none' }));
-  add('Title', latest.title);
-  add('Status', stateLabel(TASK_STATES, latest.status) + (latest.status === 'blocked' && latest.blocked_reason ? `: ${latest.blocked_reason}` : ''));
-  add('Priority', stateLabel(PRIORITIES, Math.max(0, Math.min(3, latest.priority))));
-  add('Assignees', latest.assignees.map((a) => a.display_name).join(', '));
-  const lead = latest.assignees.find((a) => a.id === taskLeaderId(latest));
-  add('Leader', lead ? lead.display_name : '');
-  add('Description', (latest.description || '').slice(0, 200));
-  $('tf-conflict').hidden = false;
-  $('tf-submit').textContent = 'Save my version';
-}
-
-$('tf-use-latest').addEventListener('click', () => {
-  const t = conflictTask;
-  if (!t) return;
-  $('tf-title').value = t.title;
-  $('tf-desc').value = t.description || '';
-  $('tf-status').value = t.status;
-  $('tf-priority').value = String(Math.max(0, Math.min(3, t.priority)));
-  $('tf-blocked').value = t.blocked_reason || '';
-  syncBlockedField();
-  taskProject = projectById(taskProject.id) || taskProject;
-  setMemberPicker('tf-assignees', taskProject.members, t.assignees, taskLeaderId(t), true);
-  mountWatchdogSlot('tf-watchdog', 'mountTask', t.watchdog);
-  $('task-form')._notification?.resetRecord();
-  $('tf-conflict').hidden = true;
-  $('tf-submit').textContent = 'Save task';
-  conflictTask = null;
-});
 
 // A field can be inside the scrollport but under the sticky action row.
 document.addEventListener('invalid', ev => {
@@ -13514,7 +12037,7 @@ document.querySelectorAll('.sheet-form .error, #tf-conflict').forEach(el =>
   sheetErrors.observe(el, {childList:true, attributeFilter:['hidden']}));
 
 document.querySelectorAll('dialog [data-close]').forEach((b) => b.addEventListener('click',
-  b.closest('#avatar-form') ? finishAvatarEdit : () => b.closest('dialog').close()));
+  b.closest('#avatar-form') ? () => finishAvatarEdit() : () => b.closest('dialog').close()));
 
 // =============================================================================
 // Senate: Consul, invites, pools, server storage
@@ -13865,80 +12388,7 @@ document.addEventListener('pointerdown', (ev) => {
   if (S.ts.shown && !ev.target.closest('#thread-search')) { S.ts.shown = false; renderThreadSearch(); }
 });
 
-// Quick switcher: queries of two characters or more also search message text (newest first).
-function quickConvLabel(r) {
-  const c = S.convs.find((x) => x.id === r.conversation_id);
-  if (c) return convTitle(c);
-  return r.conversation_title || 'Conversation';
-}
-
-function scheduleQuickMessages() {
-  const qs = S.qs;
-  clearTimeout(qs.msgTimer);
-  const q = $('qs-input').value.trim();
-  if (quickMode(q) === 'cmd' || !B.searchable(q, 2)) {
-    qs.msgSeq = (qs.msgSeq || 0) + 1;
-    if (qs.msgAbort) { qs.msgAbort.abort(); qs.msgAbort = null; }
-    qs.msgs = []; qs.msgQ = '';
-    return;
-  }
-  qs.msgTimer = setTimeout(() => runQuickMessages(q), 180);
-}
-
-async function runQuickMessages(q) {
-  const qs = S.qs;
-  const seq = qs.msgSeq = (qs.msgSeq || 0) + 1;
-  if (qs.msgAbort) qs.msgAbort.abort();
-  const ac = new AbortController();
-  qs.msgAbort = ac;
-  try {
-    const r = await api('GET', B.searchPath(q, { limit: 8 }), undefined, {}, { signal: ac.signal });
-    if (seq !== qs.msgSeq || !$('qs-dialog').open) return;
-    qs.msgs = r.results || [];
-    qs.msgQ = q;
-  } catch (_e) {
-    if (seq !== qs.msgSeq) return;
-    qs.msgs = []; qs.msgQ = q;
-  }
-  if (qs.msgAbort === ac) qs.msgAbort = null;
-  if ($('qs-input').value.trim() === q) renderQuick();
-}
-
-function quickMessageItems() {
-  const qs = S.qs;
-  const q = $('qs-input').value.trim();
-  if (!qs.msgs || !qs.msgs.length || qs.msgQ !== q) return [];
-  return qs.msgs.map((r) => {
-    const who = senderLabel(r.sender);
-    const where = quickConvLabel(r);
-    return { key: 'msg:' + r.id, kind: shortTime(r.created_at), message: r, query: q,
-      label: who === where ? who : `${who} in ${where}`, sub: B.plainExcerpt(r.snippet || r.excerpt || ''),
-      avatar: r.sender && r.sender.kind === 'agent' ? (agentById(r.sender.id) || r.sender) : null,
-      run: () => jumpToMessage(r.id, { convId: r.conversation_id }) };
-  });
-}
-
-// =============================================================================
-// Power-user ergonomics: quick switcher, stepping, shortcuts
-// =============================================================================
-
-function fuzzy(query, text) {
-  const q = query.toLowerCase().replace(/\s+/g, '');
-  const t = text.toLowerCase();
-  if (!q) return 1;
-  if (t.startsWith(q)) return 100 - t.length / 100;
-  const idx = t.indexOf(q);
-  if (idx !== -1) return 60 - idx / 10;
-  let ti = 0; let score = 0; let run = 0;
-  for (const ch of q) {
-    const at = t.indexOf(ch, ti);
-    if (at === -1) return 0;
-    run = at === ti ? run + 1 : 0;
-    score += 1 + run + (at === 0 || /[\s@._-]/.test(t[at - 1]) ? 3 : 0);
-    ti = at + 1;
-  }
-  return Math.min(50, score);
-}
+function openRecentTask(...args) { return openPanel('projects-ui', () => showRecentTask(...args)); }
 
 function findTaskWithProject(taskId) {
   for (const p of (S.board && S.board.projects) || []) {
@@ -13946,26 +12396,6 @@ function findTaskWithProject(taskId) {
     if (t) return { project: p, task: t };
   }
   return null;
-}
-
-function openRecentTask(projectId, taskId) {
-  const found = findTaskWithProject(taskId);
-  const p = found ? found.project : null;
-  const t = found ? found.task : null;
-  if (!p || !t) { toast(`Task #${taskId} is not on the board.`, 'bad'); return; }
-  S.view.activeProjectId = p.id;
-  S.view.projectView = 'detail';
-  if (S.view.taskStatusFilter && S.view.taskStatusFilter !== 'all' && S.view.taskStatusFilter !== t.status) {
-    S.view.taskStatusFilter = 'all';
-  }
-  const index = projectTaskList(p, S.view.taskStatusFilter).indexOf(t);
-  S.view.taskPage = { project: p.id, filter: S.view.taskStatusFilter, page: Math.floor(index / TASK_PAGE_SIZE) + 1 };
-  S.view.activeTab = 'projects';
-  saveView();
-  syncActiveProjectPage(p.id);
-  renderTabs();
-  renderProjects();
-  openTaskHistory(p, t);
 }
 
 function agentProviderKey(a) {
@@ -14049,7 +12479,7 @@ function openSectionFromQuick(section) {
     S.view.projectView = 'list';
     saveView();
     renderTabs();
-    renderProjects();
+    renderProjects(false, true);
     trackRecentView();
     return;
   }
@@ -14226,7 +12656,7 @@ function openAgentInNewTab(a) {
 }
 
 function jumplistValidator() {
-  const all = quickItems();
+  const all = jumpTargets();
   const byKey = new Map();
   for (const it of all) if (it.key && !byKey.has(it.key)) byKey.set(it.key, it);
   const isValid = (entry) => {
@@ -14743,40 +13173,33 @@ function stepJumplist(dir) {
   return true;
 }
 
-function quickItems() {
+// The chat tab back/forward buttons also need the current destinations before Search loads.
+function jumpTargets() {
   const items = [];
   for (const c of orderedConvs().all) {
-    const group = B.isGroup(c);
-    const humanDm = c.kind === 'human_dm';
-    const peer = humanDm ? convHumanPeer(c) : null;
-    items.push({ key: 'conv:' + c.id,
-      kind: group ? `${groupKindLabel(c.kind)} chat` : (humanDm || (c.kind === 'agent_guest' && !B.isTeam(c))) ? 'Direct message' : 'Conversation',
-      label: peer ? `${peer.display_name}${peer.handle ? ' @' + peer.handle : ''}` : convTitle(c),
-      sub: c.last ? B.plainExcerpt(c.last.excerpt) : '',
-      avatar: group ? null : (humanDm ? peer : convAgents(c)[0]),
-      run: () => openConv(c.id, { user: true }) });
+    items.push({ key: 'conv:' + c.id, conv: c, run: () => openConv(c.id, { user: true }) });
   }
-  for (const a of (S.board.agents || []).filter((x) => x.status === 'admitted')) {
-    if (isGuest()) continue;
-    items.push({ key: 'agent:' + a.id, kind: 'Agent', label: `${a.display_name} @${a.handle}`, sub: activity(a).label, avatar: a,
-      run: () => openWith(a) });
+  if (!isGuest()) for (const a of S.board.agents || []) {
+    if (a.status === 'admitted') items.push({ key: 'agent:' + a.id, agent: a, run: () => openWith(a) });
   }
-  for (const p of (S.people || [])) {
+  for (const p of S.people || []) {
     if (!p || p.id == null || p.id === viewer().id) continue;
-    items.push({ key: 'human:' + p.id, kind: 'Person',
-      label: p.handle ? `${p.display_name} @${p.handle}` : p.display_name,
-      sub: humanSharedText(null, p), avatar: p,
-      run: () => openWithHuman(p) });
+    items.push({ key: 'human:' + p.id, kind: 'Person', person: p,
+      label: p.handle ? `${p.display_name} @${p.handle}` : p.display_name, run: () => openWithHuman(p) });
   }
-  for (const p of (S.board.projects || [])) {
-    items.push({ key: 'project:' + p.id, kind: 'Project', label: p.name, sub: stateLabel(PROJECT_STATES, p.status), run: () => openProjectTab(p) });
+  for (const p of S.board.projects || []) {
+    items.push({ key: 'project:' + p.id, project: p, run: () => openProjectTab(p) });
   }
   const sections = [['chats','Chats'], ['projects','Projects']];
   if (!isGuest()) sections.push(['senate','Senate'], ['guests','Guests'], ['agents','Agents']);
-  sections.forEach(([k, label]) =>
-    items.push({ key: 'section:' + k, kind: 'Section', label, sub: '', run: () => openSectionFromQuick(k) }));
+  for (const [k, label] of sections) {
+    items.push({ key: 'section:' + k, label, run: () => openSectionFromQuick(k) });
+  }
   return items;
 }
+
+function quickItems() { return window.LyraQuickSwitcher?.quickItems() || jumpTargets(); }
+function renderQuick() { if ($('qs-dialog').open) window.LyraQuickSwitcher?.renderQuick(); }
 
 function resolveRecentItem(entry, byKey) {
   if (entry.type === 'task') {
@@ -14796,172 +13219,13 @@ function resolveRecentItem(entry, byKey) {
   return byKey.get(entry.type + ':' + entry.id) || null;
 }
 
-function quickRecentItems(all) {
-  if (!recentViews || !MOD.recent) return [];
-  const byKey = new Map();
-  for (const it of all) if (it.key && !byKey.has(it.key)) byKey.set(it.key, it);
-  const activeKey = MOD.recent.viewKey(currentView());
-  const entries = recentViews.list({
-    excludeKey: activeKey,
-    keep: (entry) => {
-      if (entry.type === 'section' && entry.id === 'servers') return false;
-      return resolveRecentItem(entry, byKey) != null;
-    },
-  });
-  const out = [];
-  for (const entry of entries) {
-    const item = resolveRecentItem(entry, byKey);
-    if (item) out.push(item);
-  }
-  return out;
-}
-
-// Task #258 R3: "#N" (exact IDs) and "/" (Senate commands, never for guests) come from the lazy quick-refs.js.
-// Until the user moves, the highlight stays on row 0 so a late Message #N becomes the Enter target; after arrows,
-// paging or a hover it follows its item.
-let quickRefs = null;
-
-function quickMode(q) {
-  if (q.startsWith('/') && !isGuest()) return 'cmd';
-  return /^#[0-9]*$/.test(q) ? 'id' : null;
-}
-
-function ensureQuickRefs() {
-  quickRefs = quickRefs || window.LyraQuickRefs || null;
-  if (quickRefs || !MOD.lazy) return Promise.resolve(quickRefs);
-  return MOD.lazy.load('quick-refs').then(() => (quickRefs = window.LyraQuickRefs || null));
-}
-
-function renderQuick() {
-  const q = $('qs-input').value.trim();
-  const mode = quickMode(q);
-  let recent = [];
-  let local = [];
-  let found = null;
-  if (mode) {
-    const ids = !quickRefs ? null : mode === 'cmd' ? { exact: quickRefs.commands(q), mentions: [] } : quickRefs.ids(q);
-    if (!ids) ensureQuickRefs().then(() => { if ($('qs-dialog').open) renderQuick(); }, () => {});
-    local = ids ? ids.exact : [];
-    found = ids ? ids.mentions : [];
-  } else if (!q) {
-    recent = quickRecentItems(S.qs.all);
-    const seen = new Set(recent.map((it) => it.key));
-    const rest = S.qs.all.filter((it) => !seen.has(it.key));
-    local = recent.concat(rest);
-  } else {
-    const scored = S.qs.all.map((it, i) => ({ it, s: fuzzy(q, it.label), i })).filter((x) => x.s > 0)
-      .sort((a, b) => b.s - a.s || a.i - b.i);
-    local = scored.map((x) => x.it);
-  }
-  S.qs.items = local.concat(found || quickMessageItems());
-  const total = S.qs.items.length;
-  const kept = S.qs.userMoved && S.qs.selKey ? S.qs.items.findIndex((it) => it.key === S.qs.selKey) : -1;
-  S.qs.sel = kept >= 0 ? kept : S.qs.userMoved ? S.qs.sel : 0;
-  S.qs.sel = total ? Math.max(0, Math.min(S.qs.sel, total - 1)) : 0;
-  if (kept >= 0) S.qs.page = B.pageForIndex(S.qs.sel, B.LIST_PAGE_SIZE);
-  $('qs-dialog').querySelector('.qs-hint').textContent = (mode && quickRefs?.hint[mode]) || 'Enter to open, arrows to move, Esc to close';
-  const paged = B.paginate(S.qs.items, S.qs.page || 1, B.LIST_PAGE_SIZE);
-  S.qs.page = paged.page;
-  const start = (paged.page - 1) * B.LIST_PAGE_SIZE;
-  if (paged.items.length && (S.qs.sel < start || S.qs.sel >= start + paged.items.length)) {
-    S.qs.sel = start;
-  }
-  const list = clear($('qs-list'));
-  let lastSec = null;
-  paged.items.forEach((it, offset) => {
-    const i = start + offset;
-    const sec = it.sec || (it.message ? 'messages' : (!q && recent.length ? (i < recent.length ? 'recent' : 'all') : null));
-    if (sec && sec !== lastSec) {
-      list.append(h('li', { class: 'qs-section', role: 'presentation', id: 'qs-' + sec,
-        text: { recent: 'Recent', all: 'All', exact: 'Exact ID', mentions: `Messages mentioning ${q}`, commands: 'Senate' }[sec]
-          || 'Messages' }));
-      lastSec = sec;
-    }
-    const li = h('li', { class: 'qs-item' + (it.message ? ' is-message' : ''), role: 'option', id: 'qs-opt-' + i,
-      'aria-selected': String(i === S.qs.sel), 'data-msg-id': it.message ? it.message.id : null,
-      'data-qs-key': it.key || null,
-      onclick: () => runQuick(i), onmousemove: () => { if (S.qs.sel !== i) quickMoveTo(i); } },
-      it.avatar ? avatar(it.avatar, 'sm') : h('span', { class: 'qs-icon', 'aria-hidden': 'true',
-        text: it.glyph || (it.message ? '#' : it.kind[0]) }),
-      h('span', { class: 'conv-text' }, h('span', { class: 'conv-title', text: it.label }),
-        it.sub ? (it.message ? snippetNode(it.sub, it.query, 'conv-excerpt') : h('span', { class: 'conv-excerpt', text: it.sub })) : null),
-      h('span', { class: it.code ? 'qs-kind is-cmd' : 'qs-kind', text: it.kind }));
-    list.append(li);
-  });
-  if (!total) {
-    list.append(h('li', { class: 'list-empty',
-      text: q === '#' ? 'Type a number after # to open that message, task, chat or project' : 'No matches' }));
-  }
-  renderPagerSlot('qs-pager', paged.page, paged.pages, total, B.LIST_PAGE_SIZE, 'Quick switcher pages',
-    (p) => {
-      S.qs.page = p;
-      S.qs.sel = (p - 1) * B.LIST_PAGE_SIZE;
-      S.qs.userMoved = true;
-      S.qs.selKey = S.qs.items[S.qs.sel]?.key || null;
-      const keep = !!B._hoverPaging;
-      renderQuick();
-      if (!keep) $('qs-input').focus({ preventScroll: true });
-    }, { compact: true, keepFocus: true });
-  S.qs.selKey = total ? S.qs.items[S.qs.sel].key || null : null;
-  $('qs-input').setAttribute('aria-activedescendant', total ? 'qs-opt-' + S.qs.sel : '');
-  const active = $('qs-opt-' + S.qs.sel);
-  if (active) active.scrollIntoView({ block: 'nearest' });
-}
-
-function openQuick() {
-  if (!S.board || $('main').hidden) return;
-  if (!isGuest() && !S.servers.loaded && !S.servers.loading) loadServers().catch(() => {});
-  const d = $('qs-dialog');
-  S.qs.all = quickItems();
-  S.qs.sel = 0;
-  S.qs.page = 1;
-  S.qs.userMoved = false;
-  ensureQuickRefs().catch(() => {});
-  $('qs-input').value = '';
-  scheduleQuickMessages();
-  renderQuick();
-  if (!d.open) d.showModal();
-  $('qs-input').focus({ preventScroll: true });
-}
-
-function runQuick(i) {
-  const it = S.qs.items[i];
-  $('qs-dialog').close();
-  if (it) it.run();
-}
-
 $('qs-open').addEventListener('click', openQuick);
-$('qs-dialog').addEventListener('click', (ev) => {
-  const d = $('qs-dialog');
-  if (ev.target !== d) return;
-  const r = d.getBoundingClientRect();
-  if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom
-    || (ev.clientX === 0 && ev.clientY === 0)) {
-    d.close();
-  }
-});
-$('qs-input').addEventListener('input', () => { S.qs.sel = 0; S.qs.page = 1; S.qs.userMoved = false; scheduleQuickMessages(); renderQuick(); });
-// A user move: from now on the highlight follows this item when results change (Task #258 R3).
-function quickMoveTo(i) {
-  const total = S.qs.items.length;
-  if (total) {
-    S.qs.sel = Math.max(0, Math.min(total - 1, i));
-    S.qs.page = B.pageForIndex(S.qs.sel, B.LIST_PAGE_SIZE);
-    S.qs.userMoved = true;
-    S.qs.selKey = S.qs.items[S.qs.sel].key || null;
-  }
-  renderQuick();
-}
-
-$('qs-input').addEventListener('keydown', (ev) => {
-  const step = { ArrowDown: 1, ArrowUp: -1, PageDown: B.LIST_PAGE_SIZE, PageUp: -B.LIST_PAGE_SIZE }[ev.key];
-  if (step) {
-    if (!S.qs.items.length && ev.key.startsWith('Page')) return;
-    ev.preventDefault();
-    quickMoveTo(S.qs.sel + step);
-  } else if (ev.key === 'Enter') { ev.preventDefault(); runQuick(S.qs.sel); }
-});
 $('qs-kbd').textContent = IS_MAC ? '⌘ K' : 'Ctrl K';
+function openQuick() {
+  if (!S.board) return;
+  $('qs-input').value = '';
+  return openPanel('quick-switcher', () => LyraQuickSwitcher.openQuick());
+}
 
 function stepConversation(dir) {
   const flat = orderedConvs().flat;
@@ -15105,6 +13369,7 @@ document.addEventListener('keydown', (ev) => {
     openQuick();
     return;
   }
+  if (key === 'Escape') panelSeq++;
   if (key === 'Escape' && pgState) { ev.preventDefault(); closeProjectGuests(true); return; }
   if (key === 'Escape' && !$('host-menu').hidden) { closeHostMenu(true); return; }
   if (key === 'Escape' && !$('agent-menu').hidden) { closeAgentMenu(true); return; }

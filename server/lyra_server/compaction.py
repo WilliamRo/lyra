@@ -35,7 +35,7 @@ class CompactionMixin:
     return dict(row) if row is not None else None
 
   def compact_view(self, pid):
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       return self._compact_row(self.db.conn, pid)
 
   @staticmethod

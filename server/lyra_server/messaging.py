@@ -1686,7 +1686,7 @@ class MessagingMixin:
     joins = 'LEFT JOIN projects pr ON pr.id = cv.project_id LEFT JOIN tasks tk ON tk.id = cv.task_id'
     id_filter = ' AND cv.id = ?' if conv_id is not None else ''
     id_arg = (conv_id,) if conv_id is not None else ()
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       if viewer['kind'] == 'guest':
         rows = self.db.all(f'SELECT cv.*, {title_expr} FROM conversations cv {joins} '
                            f'WHERE cv.id IN ({GUEST_CONVS}){id_filter} ORDER BY cv.id',
@@ -1855,7 +1855,7 @@ class MessagingMixin:
     recent_days = max(1, int(self.settings.recent_conversation_days))
     cutoff = self.now() - recent_days * 86400
     keep_ids = {int(cid) for cid in active_ids if cid is not None}
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       c = self.db.conn
       if favorites is None and viewer['kind'] in ('owner', 'guest'):
         favorites = self.favorites(viewer['id'], compact=True)
@@ -1939,7 +1939,7 @@ class MessagingMixin:
     if scope not in ('all', 'recent'):
       raise ApiError(422, 'bad_scope', 'expected scope all or recent')
     is_guest = viewer['kind'] == 'guest'
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       oldest = self.events.oldest_id()
       latest = self.events.latest_id()
 
@@ -2118,7 +2118,7 @@ class MessagingMixin:
       raise ApiError(404, 'no_conversation', 'unknown conversation')
     read_only_reason = None
     audit_notice = False
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       if conv['kind'] == 'human_dm':
         if viewer['kind'] not in ('owner', 'guest') or not self._is_member(self.db.conn, conv_id, viewer['id']):
           raise ApiError(403, 'not_member', 'you are not in this conversation')
@@ -3052,7 +3052,7 @@ class MessagingMixin:
     """Close active progress rows when the target agent goes offline or exceeds progress_ttl_sec."""
     ttl = self.settings.checkin_ttl_sec
     grace = max(ttl, self.settings.checkin_busy_grace_sec)
-    checkin_cutoff = now - ttl
+    checkin_cutoff = now - self.offline_after_sec()   # Task #329 N6: the same grace as presence
     grace_cutoff = now - grace
     progress_cutoff = now - self.settings.progress_ttl_sec
     rows = c.execute("""

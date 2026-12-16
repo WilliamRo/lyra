@@ -213,7 +213,7 @@ class WorkInspectorTests(ServerCase):
     guest_row = {'id': guser['principal_id']}
 
     # 1. Offline with waiting message (advance past checkin_ttl_sec and sweep)
-    self.clock.advance(self.app.settings.checkin_ttl_sec + 5)
+    self.clock.advance(self.app.offline_after_sec() + 5)
     self.app.sweep_once()
     m_wait = self.api(owner, 'POST', 'messages', {'to': worker.pid, 'body': 'Wait while offline'})['message']['id']
     off = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')

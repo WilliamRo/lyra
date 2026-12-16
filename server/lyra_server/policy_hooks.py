@@ -431,7 +431,7 @@ class PolicyHooksMixin:
 
   def policy_needs_you(self, owner):
     """Only the latest conversational message can leave a wait for the Owner."""
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       open_chats = self.open_question_counts(owner)
       notices = ','.join('?' for _ in SYSTEM_NOTICES)
       rows = self.db.conn.execute(f"""

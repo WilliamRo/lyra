@@ -34,7 +34,7 @@ class CompactionTests(ServerCase):
     self.api(other, 'DELETE', path, expected=403)
     self.api(self.o, 'POST', 'senate/consuls', {'principal_id': other.pid})
     self.report(status={'busy': True})
-    self.clock.advance(self.settings.checkin_ttl_sec + 1)
+    self.clock.advance(self.app.offline_after_sec() + 1)
     board = self.board_agent(self.o, self.a.pid)
     self.assertFalse(board['presence']['online'])
     self.assertTrue(board['presence']['capabilities']['compact'])
@@ -72,7 +72,7 @@ class CompactionTests(ServerCase):
     row = self.request()['compact']
     self.assertEqual(row['status'], 'pending_turn_end')
     self.api(self.o, 'DELETE', self.path + '?expected_request_id=' + row['request_id'])
-    self.clock.advance(self.settings.checkin_ttl_sec + 1)
+    self.clock.advance(self.app.offline_after_sec() + 1)
     self.assertEqual(self.request()['compact']['status'], 'queued')
 
   def test_manual_lifecycle(self):

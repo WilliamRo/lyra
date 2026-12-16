@@ -10,7 +10,8 @@
     "agent-memory.js": "8eb6f8ba",
     "agent-menu.js": "f8aaed63",
     "app.css": "229a76b9",
-    "app.js": "e568f094",
+    "app.js": "2e03fe2e",
+    "avatar-editor.js": "09979072",
     "avatar.css": "dc1b801d",
     "avatar.js": "ebf2c600",
     "board.js": "c887b581",
@@ -18,12 +19,12 @@
     "chat-swipe.css": "4aa6e2d2",
     "chat-swipe.js": "ac6ed28b",
     "comments.css": "29ef6d4f",
-    "comments.js": "9225a075",
+    "comments.js": "7ef97981",
     "connect-prompt.js": "e7f5d4d7",
     "favicon.svg": "8fdc0856",
     "favorites.js": "a8656b02",
-    "federation.css": "187b5ab3",
-    "federation.js": "ae8e6e45",
+    "federation.css": "9637a605",
+    "federation.js": "36a172c9",
     "guest-admin.js": "f3639eff",
     "guest-token.js": "1bf36314",
     "guest.css": "04433e1e",
@@ -38,11 +39,13 @@
     "markdown.css": "973e5250",
     "markdown.js": "feeee5e8",
     "members.css": "8d56083e",
-    "members.js": "4b40a848",
+    "members.js": "f1a177ce",
     "memory-citations.js": "601cb6ae",
     "memory-notebook.js": "1b1362d1",
     "pins.js": "c7a1e7f6",
+    "projects-ui.js": "13a59dbc",
     "quick-refs.js": "202aa55a",
+    "quick-switcher.js": "3b54dcb1",
     "reactions.css": "f3b1bdec",
     "reactions.js": "0fac4c55",
     "recent-views.js": "447f96e6",
@@ -50,13 +53,14 @@
     "scroll-spy.js": "d61b6347",
     "select.js": "ca871d8b",
     "senate-panel.js": "bd1a7a53",
-    "senate.css": "6b00e4a9",
-    "senate.js": "f8bc41b3",
+    "senate.css": "1e9d30d0",
+    "senate.js": "40de42e6",
+    "signin-prompt.js": "3a51bd7e",
     "skills.css": "87342126",
     "skills.js": "20e85583",
     "spend.css": "46b57c9e",
     "spend.js": "dd25a7d1",
-    "sse-share.js": "f8e8f4f6",
+    "sse-share.js": "f9602925",
     "store.js": "910884ae",
     "task-gantt.css": "ea4d5b1a",
     "task-gantt.js": "c4a696a4",
@@ -80,6 +84,26 @@
   /* LYRA_ASSET_VERSIONS_END */
 
   var BUNDLES = {
+    'projects-ui': {
+      css: [],
+      js: ['projects-ui.js'],
+      check: function () { return typeof root.paintProjects === 'function'; },
+    },
+    'avatar-editor': {
+      css: [],
+      js: ['avatar-editor.js'],
+      check: function () { return typeof root.startAvatarDialog === 'function'; },
+    },
+    'quick-switcher': {
+      css: [],
+      js: ['quick-switcher.js'],
+      check: function () { return !!root.LyraQuickSwitcher; },
+    },
+    'signin-prompt': {
+      css: [],
+      js: ['signin-prompt.js'],
+      check: function () { return typeof root.showLoginState === 'function'; },
+    },
     'katex': {
       css: ['vendor/katex/katex.min.css'],
       js: ['vendor/katex/katex.min.js'],
@@ -133,7 +157,7 @@
     'task-timeline': {
       css: ['task-timeline.css'],
       js: ['task-timeline.js', 'task-history.js'],
-      check: function () { return !!root.LyraTaskTimeline; },
+      check: function () { return !!root.LyraTaskTimeline && typeof root.renderTaskHistory === 'function'; },
     },
     'task-gantt': {
       css: ['task-gantt.css'],
@@ -503,7 +527,8 @@
     inflightJs[rel] = new Promise(function (resolve, reject) {
       var script = d.createElement('script');
       script.src = url;
-      script.async = false;
+      // Sign-out must not queue the independent login screen behind a stalled board panel.
+      script.async = rel === 'signin-prompt.js';
       script.dataset.lyraLazyManaged = '1';
       script.addEventListener('load', function () {
         script.dataset.lyraLazyLoaded = '1';

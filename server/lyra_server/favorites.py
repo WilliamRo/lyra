@@ -72,7 +72,7 @@ class FavoritesMixin:
   def favorites(self, pid, kind=None, compact=False):
     kinds = [favorite_type(kind)] if kind is not None else SUMMARIES
     result = []
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       c = self.db.conn
       actor = self._favorite_viewer(c, pid)
       mask = for_viewer(self.db, actor)

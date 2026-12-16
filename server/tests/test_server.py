@@ -5,6 +5,7 @@
 
 import ast
 import base64
+import contextlib
 import fnmatch
 import hashlib
 import hmac
@@ -576,6 +577,62 @@ class GuestAccountTests(ServerCase):
       results = list(executor.map(lambda u: self.signup(Client(self.base), code, u)[0], ['racer-one', 'racer-two']))
     self.assertEqual(sorted(results), [200, 400])
 
+  def test_single_task_detail_parity_visibility_and_query_scope(self):
+    owner = self.owner()
+    agents = [self.agent(owner, name) for name in ('detail-z', 'detail-a')]
+    # Guest assignees follow chat order (Owner first), unlike the Owner's alphabetical list.
+    ids = [a.pid for a in agents] + [self.app.db.one("SELECT id FROM principals WHERE kind='owner'")['id']]
+    pid = self.api(owner, 'POST', 'projects', {'name': 'Detail', 'member_ids': ids})['project']['id']
+
+    def create(title):
+      return self.api(owner, 'POST', f'projects/{pid}/tasks', {
+        'title': title, 'description': 'Details', 'status': 'blocked', 'blocked_reason': 'Review',
+        'assignee_ids': ids, 'leader_principal_id': ids[0]})['task']['id']
+
+    tid, sibling = create('Selected'), create('Other')
+    path = f'tasks/{tid}'
+    self.api(owner, 'POST', path + '/history', {'kind': 'milestone', 'summary': 'Public work',
+             'worker_ids': ids, 'handoff_to': ids[1], 'artifact_refs': {'branch': 'tasks/detail'}})
+    self.api(owner, 'POST', path + '/history', {'kind': 'note', 'summary': 'Internal work', 'visibility': 'internal'})
+    with self.app.db.tx() as c:
+      rid = c.execute('INSERT INTO ci_reporters(name,project_id,token_hash,created_at) VALUES (?,?,?,?)',
+                      ('detail', pid, 'detail-test-hash', self.clock())).lastrowid
+      for state in ('queued', 'passed'):
+        c.execute('INSERT INTO ci_runs(reporter_id,project_id,task_id,branch,commit_sha,tree_sha,base_main_sha,'
+                  'state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                  (rid, pid, tid, 'tasks/detail', 'a'*40, 'b'*40, 'c'*40, state, self.clock(), self.clock()))
+    guest = Client(self.base)
+    self.assertEqual(self.signup(guest, self.invite(owner, task_ids=[tid]), 'detail-reader')[0], 200)
+    for client in (owner, guest):
+      items = self.api(client, 'GET', f'projects/{pid}')['project']['tasks']
+      expected = next(t for t in items if t['id'] == tid)
+      queries = []
+      self.app.db.set_trace_callback(queries.append)
+      try:
+        self.assertEqual(self.api(client, 'GET', path), {'task': expected})
+      finally:
+        self.app.db.set_trace_callback(None)
+      self.assertTrue(expected['blocked_update'])
+      self.assertIsNotNone(expected['active_worker'])
+      task_query = next(i for i, q in enumerate(queries) if f'FROM tasks WHERE id={tid}' in q)
+      self.assertIn('BEGIN', queries[:task_query])
+      self.assertIn('ROLLBACK', queries[task_query + 1:])
+      self.assertFalse(any('FROM tasks WHERE project_id' in q for q in queries))
+      if client is owner:
+        self.assertIn('watchdog', expected)
+        self.assertEqual(expected['ci']['state'], 'passed')
+        self.assertEqual(expected['current_work']['summary'], 'Internal work')
+        etag = client.last_headers['ETag']
+        self.assertEqual(client.call('GET', '/api/v1/' + path, headers={'If-None-Match': etag})[0], 304)
+      else:
+        self.assertTrue({'watchdog', 'ci', 'version'}.isdisjoint(expected))
+        self.assertEqual(expected['current_work']['summary'], 'Public work')
+        self.assertIsNone(expected['current_work'].get('artifact_refs'))
+      for missing in (0, 2**63 - 1, 2**63):
+        self.assertEqual(self.api(client, 'GET', f'tasks/{missing}', expected=404)['error'], 'no_task')
+    self.assertEqual(self.api(guest, 'GET', f'tasks/{sibling}', expected=404)['error'], 'no_task')
+    self.api(agents[0], 'GET', path, expected=401)
+
   def test_project_and_task_scope_across_board_chat_history_and_images(self):
     owner = self.owner()
     agent = self.agent(owner, 'assigned-agent', modes=('queue','jump'))
@@ -1068,6 +1125,7 @@ class GuestAccountTests(ServerCase):
   def test_signed_out_stream_writes_after_releasing_database_lock(self):
     ctx, handler = mock.Mock(), mock.Mock()
     lock = ctx.app.db.lock = threading.Lock()
+    ctx.app.db.read.return_value = contextlib.nullcontext()   # Task #329: reads use a snapshot, not db.lock
     ctx.principal = {'id': 7, 'kind': 'guest'}
     ctx.app.events.latest_id.return_value = 0
     ctx.app.events.since.return_value = []
@@ -1086,6 +1144,7 @@ class GuestAccountTests(ServerCase):
   def test_guest_sse_keepalive_emits_tick_event(self):
     ctx, handler = mock.Mock(), mock.Mock()
     lock = ctx.app.db.lock = threading.Lock()
+    ctx.app.db.read.return_value = contextlib.nullcontext()   # Task #329: reads use a snapshot, not db.lock
     ctx.principal = {'id': 7, 'kind': 'guest'}
     ctx.app.db.all.return_value = []
     ctx.app.events.latest_id.return_value = 0
@@ -1357,6 +1416,8 @@ class InviteTests(ServerCase):
 class PresenceTests(ServerCase):
 
   def test_pausing_one_agent_only_takes_it_offline(self):
+    self.settings.checkin_offline_grace_sec = 0     # Task #329: this timeline pins the 45 s TTL itself (no N6 grace)
+    self.addCleanup(setattr, self.settings, 'checkin_offline_grace_sec', -1)
     o = self.owner()
     a = self.agent(o, 'alpha')
     b = self.agent(o, 'beta')
@@ -1389,6 +1450,8 @@ class PresenceTests(ServerCase):
     self.assertEqual(self.app.events.latest_id(), before)
 
   def test_busy_progress_grace_prevents_false_offline_without_masking_crashes(self):
+    self.settings.checkin_offline_grace_sec = 0     # Task #329: this timeline pins the 45 s TTL itself (no N6 grace)
+    self.addCleanup(setattr, self.settings, 'checkin_offline_grace_sec', -1)
     o = self.owner()
     busy_live = self.agent(o, 'busylive')
     busy_crash = self.agent(o, 'busycrash')
@@ -1738,7 +1801,7 @@ class AttachmentTests(ServerCase):
     self.assertTrue(all(mates[h]['capabilities']['images'] for h in ('owner', a.handle)))
     aid_online = self.upload(o)['id']
     self.assertEqual(o.call('POST', '/api/v1/messages', {'to': a.pid, 'attachment_ids': [aid_online]})[0], 200)
-    self.clock.advance(self.settings.checkin_ttl_sec + 1)
+    self.clock.advance(self.app.offline_after_sec() + 1)
     self.assertFalse(self.app.presence_view(a.pid)['capabilities']['images'])
 
   def test_attachments_allowed_regardless_of_recipient_capability(self):
@@ -2388,7 +2451,7 @@ class StageOneTests(ServerCase):
     self.assertEqual(host['metrics_at'], t_rich2)
 
     # Once all richer reporters go offline, an online legacy reporter wins cleanly (no stale offline metrics).
-    self.clock.advance(self.app.settings.checkin_ttl_sec + 5)
+    self.clock.advance(self.app.offline_after_sec() + 5)
     t_legacy_online = self.clock()
     self.checkin(legacy, host='gpu-win', host_metrics=legacy_metrics)
     host = board_host('gpu-win')
@@ -2503,7 +2566,7 @@ class StageOneTests(ServerCase):
     o = self.owner()
     a = self.agent(o, 'derived')
     self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'unknown')
-    self.clock.advance(self.settings.checkin_ttl_sec + 1)
+    self.clock.advance(self.app.offline_after_sec() + 1)
     self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'offline')
     self.checkin(a, status={'busy': False})
     self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'idle')
@@ -2536,7 +2599,7 @@ class StageOneTests(ServerCase):
     self.assertEqual(self.app.presence_view(a.pid)['effective_status'], 'stalled')
     # Offline agent progress is reaped cleanly by sweep_once
     before_off = self.app.events.latest_id()
-    self.clock.advance(self.settings.checkin_ttl_sec + 1)
+    self.clock.advance(self.app.offline_after_sec() + 1)
     res_off = self.app.sweep_once()
     self.assertEqual(res_off['reaped_progress'], 1)
     self.assertIsNone(self.app.message_view(m1['id'])['progress'])
@@ -3156,6 +3219,9 @@ class SenateAndConsulTests(ServerCase):
     self.assertEqual((ap['consul']['id'], ap['consul']['role']), (a.pid, 'consul'))
     st, me = a.call('GET', '/api/v1/me')
     self.assertEqual((st, me['principal']['role']), (200, 'consul'))
+    self.assertEqual(me['current_role'], 'consul')
+    self.assertEqual(me['effective_roles'], ['member', 'senator', 'consul'])
+    self.assertEqual(me['charter_tiers'], ['senator'])
     st, mates = b.call('GET', '/api/v1/teammates')
     self.assertEqual(next(t for t in mates['teammates'] if t['handle'] == 'gem')['role'], 'consul')
 
@@ -3213,7 +3279,11 @@ class SenateAndConsulTests(ServerCase):
     self.assertEqual((st, r['error']), (404, 'not_consul'))
     st, dis = o.call('DELETE', f'/api/v1/senate/consuls/{a.pid}')
     self.assertEqual((st, dis['consul']['handle'], [x['handle'] for x in dis['consuls']]), (200, 'dario', ['dario']))
-    self.assertEqual(a.call('GET', '/api/v1/me')[1]['principal']['role'], 'senator', 'a dismissed Consul keeps Senator standing')
+    dismissed = self.api(a, 'GET', 'me')
+    self.assertEqual((dismissed['principal']['role'], dismissed['current_role']), ('senator', 'senator'))
+    self.assertEqual(dismissed['effective_roles'], ['member', 'senator'])
+    self.assertEqual(dismissed['charter_tiers'], me['charter_tiers'])
+    self.assertEqual(self.api(a, 'GET', 'consul/invites', expected=403)['error'], 'consul_required')
     st, r = a.call('POST', '/api/v1/consul/invites', {'handle': 'kimi4', 'reason': 'late request'})
     self.assertEqual((st, r['error']), (403, 'consul_required'))
     self.assertEqual(o.call('POST', '/api/v1/senate/consuls', {'principal_id': k.pid})[0], 200, 'a freed seat takes a new Consul')
@@ -3331,7 +3401,7 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 45)
+      self.assertEqual(SCHEMA_VERSION, 46)
       self.assertIn('name', [r['name'] for r in db.all('PRAGMA table_info(pools)')])
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_memory_revisions'"))
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_diary'"))
@@ -3680,6 +3750,11 @@ class Stage4BackendTests(ServerCase):
       app2.db.close()
       app2 = None
       app3 = Lyra(re_settings, clock=re_clock)
+      app3.checkin(r_chk, {'instance_id': 'inst-chk', 'host': 'leg-host', 'connector': 'legatus',
+                           'online': True, 'status': {'busy': False, 'attached': True}})
+      # Task #329 N7: a server that just started has seen no claims yet; it waits consumer_stale_sec from boot.
+      self.assertEqual(app3.presence_view(r_chk['id'])['effective_status'], 'idle')
+      re_clock.t += stale_sec + 1
       app3.checkin(r_chk, {'instance_id': 'inst-chk', 'host': 'leg-host', 'connector': 'legatus',
                            'online': True, 'status': {'busy': False, 'attached': True}})
       self.assertEqual(app3.presence_view(r_chk['id'])['effective_status'], 'detached')
@@ -4127,11 +4202,11 @@ class StageFiveBackendTests(ServerCase):
       if i % 5 == 0:
         self.api(o, 'PUT', f"messages/{sent['id']}/reactions/%F0%9F%91%8D")
     statements = []
-    self.app.db.conn.set_trace_callback(statements.append)
+    self.app.db.set_trace_callback(statements.append)
     try:
       page = self.api(o, 'GET', f'conversations/{cid}/messages?limit=200')
     finally:
-      self.app.db.conn.set_trace_callback(None)
+      self.app.db.set_trace_callback(None)
     self.assertEqual(len(page['messages']), 43)
     selects = [q for q in statements if q.lstrip().upper().startswith('SELECT')]
     # i. Before batching this page cost about six queries per message (over 250).
@@ -4230,11 +4305,11 @@ class StageFiveBackendTests(ServerCase):
 
   def selects_during(self, fn):
     statements = []
-    self.app.db.conn.set_trace_callback(statements.append)
+    self.app.db.set_trace_callback(statements.append)
     try:
       result = fn()
     finally:
-      self.app.db.conn.set_trace_callback(None)
+      self.app.db.set_trace_callback(None)
     return result, [q for q in statements if q.lstrip().upper().startswith('SELECT')]
 
   def test_explicit_idle_outranks_leftover_progress(self):
@@ -5693,6 +5768,8 @@ class CurrentWorkTests(ServerCase):
       self.assertEqual([t['id'] for t in tasks], [shared['id']])
       owner_project = next(row for row in self.api(owner, 'GET', 'projects')['projects'] if row['id'] == p['id'])
       privileged = next(t for t in owner_project['tasks'] if t['id'] == shared['id'])
+      for client, expected in ((guest, tasks[0]), (owner, privileged)):
+        self.assertEqual(self.api(client, 'GET', f"tasks/{shared['id']}")['task'], expected)
       self.assertEqual([w['agent'] for w in tasks[0]['now']], [w['agent'] for w in privileged['now']])
       return tasks[0]['now']
     self.assertEqual(now(), [])
@@ -6620,7 +6697,7 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 45)
+        self.assertEqual(SCHEMA_VERSION, 46)
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_mentions'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_message_mentions_principal'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_guest_projects_project'"))
@@ -6728,10 +6805,15 @@ class StageFiveHSenateTests(ServerCase):
     self.api(o, 'DELETE', f'senate/consuls/{a.pid}')
     self.assertEqual(self.api(a, 'GET', 'me')['principal']['role'], 'senator')
     self.api(o, 'DELETE', 'senate/consul')
-    self.assertEqual(self.api(b, 'GET', 'me/roles')['effective_roles'], ['senator'])
+    self.assertEqual(self.api(b, 'GET', 'me/roles')['effective_roles'], ['member', 'senator'])
     for _ in range(2):
       self.api(o, 'DELETE', f'senate/senators/{b.pid}')
-    self.assertEqual(self.api(b, 'GET', 'me/roles')['effective_roles'], [])
+    demoted = self.api(b, 'GET', 'me/roles')
+    self.assertEqual(demoted['current_role'], 'member')
+    self.assertEqual(demoted['effective_roles'], ['member'])
+    self.assertEqual(demoted['charter_tiers'], [])
+    self.assertEqual(demoted['charters'], [])
+    self.assertEqual(demoted['role_policies'], [])
     changes = [e['payload'] for e in self.app.events.since(start) if e['type'] == 'principal']
     self.assertEqual([p['id'] for p in changes if p['action'] == 'senator_appointed'], [a.pid, b.pid])
     self.assertEqual([p['id'] for p in changes if p['action'] == 'senator_removed'], [b.pid])
@@ -6755,14 +6837,21 @@ class StageFiveHSenateTests(ServerCase):
       self.assertEqual(entry['updated_by']['handle'], 'owner')
       events = [e['payload'] for e in self.app.events.since(start) if e['type'] == 'memory' and e['payload'].get('scope') == 'charter']
       self.assertEqual([(ev['tier'], ev['action']) for ev in events], [('senator', 'added')])
-      for who, expect_roles in ((m, []), (s, ['senator']), (c, ['senator']), (o, ['senator'])):
-        with self.subTest(who=getattr(who, 'pid', 'owner')):
+      for who, roles, tiers in (
+        (m, ['member'], []),
+        (s, ['member', 'senator'], ['senator']),
+        (c, ['member', 'senator', 'consul'], ['senator']),
+        (o, ['member', 'senator', 'consul', 'owner'], ['senator']),
+      ):
+        with self.subTest(role=roles[-1]):
           mine = self.api(who, 'GET', 'me/roles')
-          self.assertEqual(mine['effective_roles'], expect_roles)
+          self.assertEqual(mine['current_role'], roles[-1])
+          self.assertEqual(mine['effective_roles'], roles)
+          self.assertEqual(mine['charter_tiers'], tiers)
           self.assertEqual([(ch['tier'], [e['body'] for e in ch['entries']]) for ch in mine['charters']],
-                           [('senator', ['c-senator'])] if expect_roles else [])
+                           [('senator', ['c-senator'])] if tiers else [])
           self.assertEqual([(p['role'], p['info'], p['charter']) for p in mine['role_policies']],
-                           [('senator', '', 'c-senator')] if expect_roles else [])
+                           [('senator', '', 'c-senator')] if tiers else [])
           if who is o:
             board = self.api(o, 'GET', 'board')
             self.assertIn('charter_revisions', board)
@@ -6771,11 +6860,10 @@ class StageFiveHSenateTests(ServerCase):
             self.assertEqual(self.api(o, 'GET', 'senate/roles')['role_policies'], mine['role_policies'])
           else:
             me = self.api(who, 'GET', 'me')
-            self.assertEqual(me['charters'], mine['charters'])
-            self.assertEqual(me['role_policies'], mine['role_policies'])
-            self.assertEqual(me['effective_roles'], mine['effective_roles'])
+            self.assertEqual(me['principal']['role'], None if who is m else roles[-1])
+            self.assertEqual({key: me[key] for key in mine}, mine)
             visible = json.dumps([me, self.api(who, 'GET', 'teammates')])
-            if not expect_roles:
+            if not tiers:
               self.assertNotIn('c-senator', visible)
             for method, path, data, code in [('GET', 'senate/roles', None, 403),
                                              ('PUT', 'senate/roles/owner', {}, 410),
@@ -7002,7 +7090,9 @@ class StageFiveHSenateTests(ServerCase):
         self.assertEqual(dump(app.db.conn), before, 'every existing row is kept as it was')
         self.assertEqual(app.consul_view()['id'], c.pid)
         self.assertEqual([a['id'] for a in app.senators_view()], [c.pid])
-        self.assertEqual(app.my_roles({'id': c.pid}, False)['effective_roles'], ['senator'])
+        roles = app.my_roles({'id': c.pid}, False)
+        self.assertEqual(roles['effective_roles'], ['member', 'senator', 'consul'])
+        self.assertEqual(roles['charter_tiers'], ['senator'])
         projects = {p['id']: p for p in app.projects_view()}
         self.assertEqual((projects[proj['id']]['avatar'], projects[pic['id']]['avatar']), (preset, picture))
         task = next(t for t in projects[proj['id']]['tasks'] if t['id'] == tid)
@@ -9344,7 +9434,7 @@ class AccountPoolRenameTests(ServerCase):
       self.assertEqual(pre['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 45)
+        self.assertEqual(SCHEMA_VERSION, 46)
         self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
         cols = [r['name'] for r in db.all('PRAGMA table_info(pools)')]
         self.assertIn('name', cols)
@@ -9517,7 +9607,7 @@ class RosterOrderTests(ServerCase):
   def test_v30_to_v31_migration_owner_prefs_and_backup(self):
     from lyra_server.db import Database
 
-    self.assertEqual(SCHEMA_VERSION, 45)
+    self.assertEqual(SCHEMA_VERSION, 46)
     self.assertIn('owner_prefs', backup.TABLES)
 
     data_dir = Path(tmpdir())

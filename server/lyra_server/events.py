@@ -52,6 +52,7 @@ class EventLog:
     self._dirty = True
     self._refreshing = False
     self._read_at = 0.0
+    self.appended = 0                 # bumps on every append (Task #329: a check-in notifies only after one)
 
   @property
   def closed(self):
@@ -73,6 +74,7 @@ class EventLog:
       'INSERT INTO events(ts, type, payload) VALUES (?, ?, ?)',
       (self.clock(), type_, dumps(payload)),
     )
+    self.appended += 1
 
   def notify(self):
     with self.cv:
@@ -121,6 +123,30 @@ class EventLog:
         self._refreshing = False
         self.cv.notify_all()
     return top
+
+  def after_prune(self):
+    """Drop ring entries whose rows were pruned; with every row gone, the ring top falls back to the table.
+
+    Otherwise a fully pruned table (latest_id() 0) under a stale ring top would wake readers for events that no
+    longer exist, over and over.
+    """
+    with self.cv:                     # one refresher at a time: a refresh in flight cannot restore the old top
+      while self._refreshing:
+        self.cv.wait()
+      self._refreshing = True
+    try:
+      oldest, latest = self.oldest_id(), self.latest_id()
+      with self._ring_lock:
+        while self._ring and (oldest is None or self._ring[0]['id'] < oldest):
+          self._ring.popleft()
+        if oldest is None:
+          self._top = self._floor = latest
+        elif self._floor is not None and self._floor < oldest - 1:
+          self._floor = oldest - 1
+    finally:
+      with self.cv:
+        self._refreshing, self._dirty = False, True
+        self.cv.notify_all()
 
   def latest_id(self):
     row = self.db.one('SELECT MAX(id) FROM events')
@@ -182,5 +208,9 @@ class EventLog:
           return False
         self.cv.wait(remaining)
 
-  def prune(self, conn, before_ts):
-    conn.execute('DELETE FROM events WHERE ts < ?', (before_ts,))
+  def prune(self, conn, before_ts, limit=1000):
+    """Delete up to `limit` events older than before_ts, oldest first (ix_events_ts); return how many went."""
+    return conn.execute(
+      'DELETE FROM events WHERE id IN (SELECT id FROM events WHERE ts < ? ORDER BY ts LIMIT ?)',
+      (before_ts, int(limit)),
+    ).rowcount

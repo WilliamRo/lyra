@@ -165,6 +165,9 @@ class Settings:
   checkin_interval_sec: int = 15
   checkin_ttl_sec: int = 45
   checkin_busy_grace_sec: int = 90
+  # Task #329 N6: an idle agent reads offline only this long after its check-in TTL lapses; -1 means one
+  # check-in interval, 0 none. Clearing its work state waits for twice the TTL.
+  checkin_offline_grace_sec: int = -1
   progress_stale_sec: int = 300
   stall_sec: int = 600
   progress_ttl_sec: int = 1800
@@ -198,7 +201,10 @@ class Settings:
   recent_conversation_days: int = 14
   max_message_chars: int = 16000
   question_legacy_cutoff_id: Optional[int] = None
-  event_retention_days: int = 30
+  # Task #329 N1: events older than this are pruned in bounded batches (at least 1 day), and finished progress rows
+  # lose their summary and bullets after progress_payload_retention_sec (the rows themselves stay).
+  event_retention_days: int = 2
+  progress_payload_retention_sec: int = 86400
   # Agent messages per conversation per hour, in agent DMs and in project and task chats alike: the brake on
   # runaway agent loops. 120 is the owner's choice (William, #1094); LYRA_AGENT_RATE_PER_HOUR overrides it.
   agent_rate_per_hour: int = 120
@@ -376,6 +382,12 @@ def validate(s):
     problems.append('LYRA_CHECKIN_TTL_SEC must exceed LYRA_CHECKIN_INTERVAL_SEC')
   if s.checkin_busy_grace_sec < s.checkin_ttl_sec:
     problems.append('LYRA_CHECKIN_BUSY_GRACE_SEC must be at least LYRA_CHECKIN_TTL_SEC')
+  if s.event_retention_days < 1:
+    problems.append('LYRA_EVENT_RETENTION_DAYS must be at least 1')
+  if s.progress_payload_retention_sec < 0:
+    problems.append('LYRA_PROGRESS_PAYLOAD_RETENTION_SEC must be nonnegative')
+  if s.checkin_offline_grace_sec < -1:
+    problems.append('LYRA_CHECKIN_OFFLINE_GRACE_SEC must be -1 (one check-in interval) or nonnegative')
   if s.recent_conversation_days < 1:
     problems.append('LYRA_RECENT_CONVERSATION_DAYS must be at least 1')
   cutoff = s.question_legacy_cutoff_id

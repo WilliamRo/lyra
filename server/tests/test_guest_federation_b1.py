@@ -76,7 +76,9 @@ class _CountingLock:
     return self.inner.__exit__(*exc)
 
 
-class GuestFederationB1Tests(ServerCase):
+class _GuestFederationBase(ServerCase):
+  """Shared setup and helpers. No tests of its own: subclasses are the test classes, each with its own server, so
+  Fast CI's per-class shards stay balanced (Task #335)."""
   overrides = {'LYRA_GUEST_TRUSTED_ORIGINS': 'https://env.example'}
 
   def setUp(self):
@@ -149,6 +151,8 @@ class GuestFederationB1Tests(ServerCase):
       c.pid = res['user']['principal_id']
     return c, res
 
+
+class GuestFederationB1Tests(_GuestFederationBase):
   def test_trusted_origins_validation_crud_env_merge_and_wipe(self):
     owner = self.owner()
     agent = self.agent(owner, 'origagent')
@@ -512,6 +516,8 @@ class GuestFederationB1Tests(ServerCase):
       ('/api/v1/messages/1/location', 'GET'),
       (f"/api/v1/tasks/{task['id']}/timeline", 'GET'),
       (f'/api/v1/conversations/{cid}/read', 'POST'),
+      ('/api/v1/messages/1/reactions/%F0%9F%91%8D', 'PUT'),       # Task #335: joined-org reactions
+      ('/api/v1/messages/1/reactions/%F0%9F%91%8D', 'DELETE'),
       ('/api/v1/events', 'GET'),
     ]
     for path, req_m in allowed_preflights:
@@ -544,7 +550,9 @@ class GuestFederationB1Tests(ServerCase):
       ('/static/app.js', 'GET', TRUSTED_HOME, 405),
       ('/', 'GET', TRUSTED_HOME, 405),
       ('/api/v1/messages/1/reply', 'POST', TRUSTED_HOME, 405),
-      ('/api/v1/messages/1/reactions/%F0%9F%91%8D', 'PUT', TRUSTED_HOME, 405),
+      ('/api/v1/messages/1/reactions/%F0%9F%91%8D', 'POST', TRUSTED_HOME, 405),
+      ('/api/v1/messages/1/reactions/%F0%9F%91%8D', 'GET', TRUSTED_HOME, 405),
+      ('/api/v1/messages/1/reactions/%F0%9F%91%8D', 'PUT', UNTRUSTED_ORIGIN, 403),
       ('/api/v1/me', 'GET', UNTRUSTED_ORIGIN, 403),
       ('/api/v1/me', 'GET', TRUSTED_HOME.upper(), 403),
       ('/api/v1/me', 'GET', 'null', 403),
@@ -929,7 +937,15 @@ class GuestFederationB1Tests(ServerCase):
     self.clock.advance(305)
 
     # Failed sweep rolls back SQLite and preserves BOTH dirty caches in memory!
-    with mock.patch.object(self.app, 'sweep_mcp_events', side_effect=RuntimeError('boom')):
+    # Task #329: housekeeping now runs in its own transactions, so the failure comes right after staging, inside
+    # the state transaction that holds the staged writes.
+    real_stage = self.app.stage_guest_activity_flush
+
+    def stage_then_fail(c, force=False):
+      real_stage(c, force=force)
+      raise RuntimeError('boom')
+
+    with mock.patch.object(self.app, 'stage_guest_activity_flush', side_effect=stage_then_fail):
       with self.assertRaises(RuntimeError):
         self.app.sweep_once()
     self.assertEqual(
@@ -1049,6 +1065,65 @@ class GuestFederationB1Tests(ServerCase):
             break
           time.sleep(0.01)
       self.assertEqual(self.app._guest_sse_total, 0)
+
+
+class GuestShellReactionsTests(_GuestFederationBase):
+  def test_guest_shell_reactions_from_a_trusted_home(self):
+    """Task #335: a shell token (lygs_) may react where its guest may chat; nothing else changes."""
+    owner = self.owner()
+    agent = self.agent(owner, 'rxagent')
+    proj = self.api(owner, 'POST', 'projects', {'name': 'ReactProj', 'member_ids': [agent.pid]})['project']
+    other = self.api(owner, 'POST', 'projects', {'name': 'HiddenProj', 'member_ids': [agent.pid]})['project']
+    cid = proj['conversation_id']
+    mid = self.api(owner, 'POST', f'conversations/{cid}/messages', {'body': 'react to me'})['message']['id']
+    hidden = self.api(owner, 'POST', f"conversations/{other['conversation_id']}/messages", {'body': 'not yours'})['message']['id']
+    g = self._signup(owner, 'rxguest', project_ids=[proj['id']], can_message_agents=True)
+    sh, _ = self._shell_login('rxguest', origin=TRUSTED_HOME, remember=True)
+    thumbs = '%F0%9F%91%8D'
+
+    def shell(method, path, token=None, origin=TRUSTED_HOME):
+      body = b'{}' if method == 'PUT' else None
+      headers = {'Origin': origin, 'Authorization': f'Bearer {token or sh.token}'}
+      if body is not None:
+        headers['Content-Type'] = 'application/json'
+      return self._http_raw(method, path, headers=headers, body=body)
+
+    # i. PUT and DELETE work from the trusted Home, with CORS for it and a reaction event for live readers.
+    cursor = self.app.events.latest_id()
+    st, pairs, res = shell('PUT', f'/api/v1/messages/{mid}/reactions/{thumbs}')
+    self.assertEqual(st, 200, res)
+    hdrs = {k.lower(): v for k, v in pairs}
+    self.assertEqual(hdrs.get('access-control-allow-origin'), TRUSTED_HOME)
+    self.assertEqual([(r['emoji'], r['by']) for r in res['reactions']], [('\N{THUMBS UP SIGN}', g.pid)])
+    self.assertEqual(set(res), {'ok', 'reactions'})              # the answer is the list, nothing about other chats
+    self.assertIn('reaction', [e['type'] for e in self.app.events.since(cursor)])
+    st, _, res = shell('DELETE', f'/api/v1/messages/{mid}/reactions/{thumbs}')
+    self.assertEqual((st, res['reactions']), (200, []))
+    # ii. Where the guest may not chat: a project it was never given, a one-way chat with an agent.
+    st, _, res = shell('PUT', f'/api/v1/messages/{hidden}/reactions/{thumbs}')
+    self.assertIn(st, (403, 404), res)
+    self.assertEqual(self.app.db.one('SELECT COUNT(*) FROM reactions WHERE message_id=?', (hidden,))[0], 0)
+    dm = self.api(agent, 'POST', 'messages', {'to': g.pid, 'body': 'one-way note'})['message']
+    self.assertEqual(dm['conversation_kind'], 'agent_guest')
+    st, _, res = shell('PUT', f"/api/v1/messages/{dm['id']}/reactions/{thumbs}")
+    self.assertEqual((st, res['error']), (403, 'guest_dm_one_way'))
+    # iii. Not from an untrusted origin, and not with the MCP token (lyg_), which stays read-and-post only.
+    st, pairs, _ = shell('PUT', f'/api/v1/messages/{mid}/reactions/{thumbs}', origin=UNTRUSTED_ORIGIN)
+    self.assertIn(st, (401, 403))
+    self.assertFalse(any(k.lower().startswith('access-control-') for k, _ in pairs))
+    mcp_tok = self.api(g, 'PATCH', 'me/guest-token', {'enabled': True})['token']
+    st, _, res = self._http_raw('PUT', f'/api/v1/messages/{mid}/reactions/{thumbs}', body=b'{}',
+                                headers={'Authorization': f'Bearer {mcp_tok}', 'Content-Type': 'application/json'})
+    self.assertEqual((st, res['error']), (401, 'guest_token_invalid'))      # unchanged: not a lyg_ route
+    self.assertEqual(self.app.db.one('SELECT COUNT(*) FROM reactions WHERE message_id=?', (mid,))[0], 0)
+    # iv. A cookie session reacts as before and gets no CORS headers.
+    st, res = g.call('PUT', f'/api/v1/messages/{mid}/reactions/{thumbs}', {})
+    self.assertEqual(st, 200, res)
+    self.assertNotIn('Access-Control-Allow-Origin', g.last_headers)
+    # v. A revoked guest's shell token stops working.
+    self.api(owner, 'DELETE', f'admin/guests/{g.pid}')
+    st, _, res = shell('DELETE', f'/api/v1/messages/{mid}/reactions/{thumbs}')
+    self.assertIn(st, (401, 403), res)
 
 
 if __name__ == '__main__':

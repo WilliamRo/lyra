@@ -133,7 +133,7 @@ class BootstrapSnapshotTests(ServerCase):
     self.assertEqual(status, 200, old)
     tag = owner.last_headers['ETag']
     self.assertTrue(next(a for a in old['agents'] if a['id'] == agent.pid)['presence']['online'])
-    self.clock.advance(self.settings.checkin_ttl_sec + 1)
+    self.clock.advance(self.app.offline_after_sec() + 1)
     status, current = owner.call('GET', path, headers={'If-None-Match': tag})
     self.assertEqual(status, 200, current)
     self.assertEqual(old['last_event_id'], current['last_event_id'])

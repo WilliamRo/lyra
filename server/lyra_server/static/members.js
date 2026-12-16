@@ -858,41 +858,12 @@ function initMemberDrawer() {
   });
 }
 
-function textareaAtEdge(ta, dir) {
-  if (ta.selectionStart !== ta.selectionEnd) return false;
-  const pos = ta.selectionStart, val = ta.value;
-  if (!val) return true;
-  if (dir < 0 && pos === 0) return true;
-  if (dir < 0 && val.lastIndexOf('\n', pos - 1) !== -1) return false;
-  if (dir > 0 && pos === val.length) return true;
-  if (dir > 0 && val.indexOf('\n', pos) !== -1) return false;
-  const cs = getComputedStyle(ta);
-  const mirror = document.createElement('div');
-  const mark = () => h('span', { text: '\u200b' });
-  const first = mark(), caret = mark(), last = mark();
-  const s = mirror.style;
-  s.position = 'fixed'; s.left = '-9999px'; s.top = '0'; s.visibility = 'hidden';
-  s.boxSizing = 'content-box';
-  s.width = Math.max(1, ta.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)) + 'px';
-  s.font = cs.font; s.letterSpacing = cs.letterSpacing; s.wordSpacing = cs.wordSpacing;
-  s.lineHeight = cs.lineHeight; s.tabSize = cs.tabSize;
-  s.whiteSpace = 'pre-wrap'; s.overflowWrap = 'break-word'; s.wordBreak = cs.wordBreak;
-  mirror.append(first, val.slice(0, pos), caret, val.slice(pos), last);
-  document.body.append(mirror);
-  try {
-    const targetTop = caret.getBoundingClientRect().top;
-    const edgeTop = (dir < 0 ? first : last).getBoundingClientRect().top;
-    return Math.abs(targetTop - edgeTop) < 2;
-  } finally {
-    mirror.remove();
-  }
-}
-
 // Task #100: shared keyboard route for .form-sheet dialogs (Up/Down step fields, Left/Right step rows,
 // Ctrl/Cmd+Enter submits; Tab stays suppressed globally per owner rule).
 function formRoute(dialog) {
   if (!dialog) return;
-  const visible = el => !!el && !el.disabled && !el.hidden && !el.closest('[hidden]') && el.getClientRects().length > 0;
+  const visible = el => !!el && !el.disabled && !el.inert && !el.closest('[hidden], [inert]') &&
+    el.getClientRects().length > 0;
   const controlFor = el => {
     if (el.classList.contains('lyra-select')) {
       const trigger = el.querySelector(':scope > .select-trigger:not([aria-hidden="true"])');
@@ -915,7 +886,8 @@ function formRoute(dialog) {
     const rows = [];
     for (const child of form.children) {
       if (!visible(child)) continue;
-      if (child.matches('.member-picker')) {
+      // A failed or pending picker is an ordinary row (Retry or no controls).
+      if (child.matches('.member-picker') && child.querySelector('.member-strip, input[type="search"], .member-grid')) {
         const modeGroup = child.querySelector(':scope > .assign-mode');
         if (visible(modeGroup)) rows.push({ kind: 'radiogroup', el: modeGroup });
         const autoPanel = child.querySelector(':scope > .auto-panel');
@@ -947,7 +919,7 @@ function formRoute(dialog) {
       const filter = root.querySelector('input[type="search"]');
       const grid = root.querySelector('.member-grid');
       const stripLead = () => strip?.querySelector('.lead-radio[aria-checked="true"]') || strip?.querySelector('.lead-radio');
-      const gridButtons = grid ? [...grid.querySelectorAll('button:not(:disabled)')] : [];
+      const gridButtons = grid ? [...grid.querySelectorAll('button')].filter(visible) : [];
       if (dir > 0) {
         (stripLead() || (visible(filter) ? filter : null) || gridButtons[0])?.focus();
       } else if (gridButtons.length) {
@@ -960,37 +932,8 @@ function formRoute(dialog) {
       entry.items[0]?.focus();
     }
   };
-  dialog.addEventListener('keydown', (ev) => {
-    if (ev.isComposing || ev.keyCode === 229) return;
-    const form = dialog.querySelector('form');
-    if (!form) return;
-    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key === 'Enter') {
-      ev.preventDefault();
-      const submit = form.querySelector('[type="submit"]');
-      if (!submit || !submit.disabled) form.requestSubmit();
-      return;
-    }
-    if (ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
-    if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(ev.key)) return;
-    if (ev.target.closest?.('[role="listbox"], [role="menu"]')) return;
-    const rows = formRows(form);
-    const rowIndex = rows.findIndex(r => r.items ? r.items.includes(ev.target)
-      : r.el ? r.el.contains(ev.target) : r.root.contains(ev.target));
-    if (rowIndex < 0) return;
-    const entry = rows[rowIndex];
-    if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
-      if (entry.kind !== 'row' || entry.items.length < 2 || ['INPUT', 'TEXTAREA'].includes(ev.target.tagName)) return;
-      const col = entry.items.indexOf(ev.target);
-      if (col < 0) return;
-      ev.preventDefault();
-      entry.items[col + (ev.key === 'ArrowRight' ? 1 : -1)]?.focus();
-      return;
-    }
-    const dir = ev.key === 'ArrowDown' ? 1 : -1;
-    if (ev.target.tagName === 'TEXTAREA' && !textareaAtEdge(ev.target, dir)) return;
-    ev.preventDefault();
-    if (rows[rowIndex + dir]) focusRow(rows[rowIndex + dir], dir);
-  });
+  dialog.addEventListener('keydown', ev => routeEditorKey(ev, formRows, focusRow));
+  dialog.dataset.formRouted = 'true';
 }
 
 formRoute($('project-dialog'));
@@ -1036,17 +979,4 @@ function mountChatNotification(prefix, record, opener) {
       return { only: !(task && conflictTask) && snapshot() === original, apply: () => updateGroupSetting(c, mode) };
     },
   };
-}
-
-for (const id of ['project-form', 'task-form']) {
-  const form = $(id), dialog = form.closest('dialog');
-  dialog.addEventListener('close', () => {
-    if (dialog.open) return;
-    const key = form._opener?.dataset.focus;
-    form._opener = form._notification = null;
-    form.querySelector('.chat-notification')?.remove();
-    // A preference repaint can replace the Projects opener before native focus restoration.
-    if (key && (document.activeElement === document.body || dialog.contains(document.activeElement)))
-      document.querySelector('[data-focus="' + CSS.escape(key) + '"]')?.focus({preventScroll:true});
-  });
 }

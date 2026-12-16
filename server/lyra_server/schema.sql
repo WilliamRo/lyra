@@ -1145,3 +1145,13 @@ CREATE TABLE IF NOT EXISTS saved_guest_orgs (
   UNIQUE(server_url, username)
 );
 -- Federation v44 end
+
+-- Retention v46 begin
+-- Task #329: bounded event pruning by age, and clearing the payloads of finished progress rows (the rows stay:
+-- timelines read their phase and updated_at).
+CREATE INDEX IF NOT EXISTS ix_events_ts ON events(ts);
+CREATE INDEX IF NOT EXISTS ix_delivery_progress_done_updated ON delivery_progress(updated_at)
+  WHERE phase = 'done' AND (summary IS NOT NULL OR bullets IS NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_message_progress_done_updated ON message_progress(updated_at)
+  WHERE phase = 'done' AND (summary IS NOT NULL OR bullets IS NOT NULL);
+-- Retention v46 end

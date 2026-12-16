@@ -489,12 +489,12 @@ class PersistenceAndCostTests(WatchdogBase):
     self.app._init_watchdog()
     self.assertFalse(self.app._watchdog_armed)
     statements = []
-    self.app.db.conn.set_trace_callback(statements.append)
+    self.app.db.set_trace_callback(statements.append)
     try:
       for _ in range(5):
         self.assertFalse(self.tick(120))
     finally:
-      self.app.db.conn.set_trace_callback(None)
+      self.app.db.set_trace_callback(None)
     self.assertEqual(statements, [])
     self.api(self.o, 'PATCH', f'tasks/{self.tid}', {'watchdog_enabled': True})
     self.assertTrue(self.app._watchdog_armed)                            # switching one on arms it
@@ -510,7 +510,7 @@ class PersistenceAndCostTests(WatchdogBase):
     self.settings.watchdog_tick_sec = 60
     self.app._watchdog_next = 0.0
     queries = []
-    self.app.db.conn.set_trace_callback(queries.append)
+    self.app.db.set_trace_callback(queries.append)
     try:
       self.app.sweep_watchdog()
       first = len(queries)
@@ -521,7 +521,7 @@ class PersistenceAndCostTests(WatchdogBase):
       self.app.sweep_watchdog()
       self.assertGreater(len(queries), first)
     finally:
-      self.app.db.conn.set_trace_callback(None)
+      self.app.db.set_trace_callback(None)
 
   def test_a_nudge_wakes_the_board_and_the_delivery_waiters(self):
     self.make_task(idle=600)
@@ -606,7 +606,7 @@ class SystemPrincipalTests(WatchdogBase):
         conn.close()
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 45)
+        self.assertEqual(db._version(), 46)
         cols = {r['name'] for r in db.all('PRAGMA table_info(tasks)')}
         self.assertTrue(set(FIELDS) <= cols)
         self.assertIn('watchdog_default', {r['name'] for r in db.all('PRAGMA table_info(projects)')})

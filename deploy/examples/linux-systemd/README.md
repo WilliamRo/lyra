@@ -26,6 +26,7 @@ ExecStart=/opt/lyra/venv/bin/lyra-server serve
 Restart=on-failure
 NoNewPrivileges=true
 ProtectSystem=strict
+PrivateTmp=yes
 ReadWritePaths=/var/lib/lyra
 
 [Install]

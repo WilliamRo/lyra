@@ -8,10 +8,10 @@ import unicodedata
 from .attachments import attachment_view
 from .db import loads
 from .events import ApiError
-from .guest_redact import reject_secrets
-from .ci import latest_ci_by_task
+from .guest_redact import guest_output, reject_secrets
+from .ci import latest_ci_by_task, task_ci_summary
 from .watchdog import FIELDS as WATCHDOG_FIELDS, clean_watchdog_fields, watchdog_view
-from .progress import AGENT_SHARED_GUESTS, PHASE_LABELS
+from .progress import AGENT_SHARED_GUESTS, GUEST_CHATS, PHASE_LABELS
 from .registry import (
   can_read_all, clean_avatar, clean_usage, extract_local_info, is_local_pool_row, pool_usage_stale,
 )
@@ -280,6 +280,26 @@ def _principals(c, relation, key, rid):
     'ORDER BY p.display_name, p.id', (rid,))]
 
 
+def _task_item(c, t, cid, work, live, blocked, count, worker, can_watch):
+  """Shared record for the project list and single-task reads. Guests use a separate allowlist."""
+  assignees = _principals(c, 'task_assignees', 'task_id', t['id'])
+  leader = next((p for p in assignees if p['id'] == t['leader_principal_id']), None)
+  if not leader and t['leader_principal_id']:
+    lr = c.execute('SELECT id, handle, display_name, kind, role, avatar FROM principals WHERE id=?',
+                   (t['leader_principal_id'],)).fetchone()
+    leader = _person(lr) if lr else None
+  item = dict(t)
+  raw = {k: item.pop(k, None) for k in WATCHDOG_FIELDS}
+  if can_watch:
+    item['watchdog'] = watchdog_view(raw)
+  return {
+    **item, 'assignees': assignees,
+    'leader': ({k: leader[k] for k in ('id', 'handle', 'display_name', 'role', 'avatar')} if leader else None),
+    'conversation_id': cid, 'current_work': work, 'now': live, 'blocked_update': blocked,
+    'history_count': count, 'active_worker': worker,
+  }
+
+
 class ProjectsMixin:
   def _ensure_group_conversation(self, c, kind, key, project_id, task_id, member_ids, now,
                                  *, return_removed=False):
@@ -362,7 +382,7 @@ class ProjectsMixin:
     return {e['task_id']: {'actor': e['actor'], 'at': e['created_at']} for e in _entries(self.db.conn, rows)}
 
   def projects_view(self, project_id=None, board_agents=None, actor=None, admin=False, *, allow_read_all=True):
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       c = self.db.conn
       query = 'SELECT * FROM projects'
       rows = c.execute(query + (' WHERE id=?' if project_id is not None else '') + ' ORDER BY id',
@@ -394,29 +414,10 @@ class ProjectsMixin:
         history_counts = {r[0]: r[1] for r in c.execute(
           'SELECT task_id, COUNT(*) FROM task_history WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?) '
           'GROUP BY task_id', (pid,))}
-        tasks = []
-        for t in task_rows:
-          assignees = _principals(c, 'task_assignees', 'task_id', t['id'])
-          leader = next((p for p in assignees if p['id'] == t['leader_principal_id']), None)
-          if not leader and t['leader_principal_id']:
-            lr = c.execute('SELECT id, handle, display_name, kind, role, avatar FROM principals WHERE id=?',
-                           (t['leader_principal_id'],)).fetchone()
-            leader = _person(lr) if lr else None
-          tasks.append({
-            **dict(t),
-            'assignees': assignees,
-            'leader': ({k: leader[k] for k in ('id', 'handle', 'display_name', 'role', 'avatar')} if leader else None),
-            'conversation_id': task_convs.get(t['id']),
-            'current_work': latest.get(t['id']),
-            'now': live.get(t['id'], []), 'blocked_update': blocked.get(t['id']),
-            'history_count': history_counts.get(t['id'], 0),
-            'active_worker': active.get(t['active_worker_principal_id']),
-          })
         can_watch = actor is None or admin or self.watchdog_manager(c, actor, admin, project)
-        for t in tasks:                       # Task #260: the watchdog is for those who run it, never for guests or members
-          raw = {k: t.pop(k, None) for k in WATCHDOG_FIELDS}
-          if can_watch:
-            t['watchdog'] = watchdog_view(raw)
+        tasks = [_task_item(c, t, task_convs.get(t['id']), latest.get(t['id']), live.get(t['id'], []),
+                            blocked.get(t['id']), history_counts.get(t['id'], 0),
+                            active.get(t['active_worker_principal_id']), can_watch) for t in task_rows]
         # Task #262: the newest CI run per task, for the Owner and the project's own agents; a task with no run
         # carries no `ci` key at all, and guests never reach this code (guest_projects_view).
         if actor is None or admin or actor['kind'] == 'owner' or (
@@ -444,6 +445,56 @@ class ProjectsMixin:
           'pm': {k: pm[k] for k in ('id', 'handle', 'display_name', 'role', 'avatar')} if pm else None,
         })
       return result
+
+  def task_detail(self, tid, actor):
+    """Browser detail: authorize and resolve one task, including its latest visible work, in one snapshot."""
+    with self.db.read() as c:
+      guest = actor['kind'] == 'guest'
+      if guest:
+        chat = c.execute(GUEST_CHATS + " AND cv.kind='task' AND cv.task_id=?", (actor['id'], tid)).fetchone()
+      elif actor['kind'] == 'owner':
+        chat = c.execute("SELECT id FROM conversations WHERE kind='task' AND task_id=?", (tid,)).fetchone()
+      else:
+        raise ApiError(404, 'no_task', 'unknown task')
+      if guest and not chat:
+        raise ApiError(404, 'no_task', 'unknown task')
+      t = c.execute('SELECT * FROM tasks WHERE id=?', (tid,)).fetchone()
+      if not t:
+        raise ApiError(404, 'no_task', 'unknown task')
+      cid = chat['id'] if chat else None
+      visible = " AND COALESCE(visibility, 'shared')='shared'" if guest else ''
+      stats = c.execute('SELECT MAX(id), COUNT(*) FROM task_history WHERE task_id=?' + visible, (tid,)).fetchone()
+      latest = _entries(c, c.execute(HISTORY_SELECT + ' WHERE h.id=?', (stats[0],)),
+                        attachments_root=self.settings.attachments_path)
+      work = latest[0] if latest else None
+      live = self.task_now({tid: cid}, guest=guest).get(tid, []) if cid else []
+      blocked = self._block_updates([tid], shared_only=guest).get(tid) if t['status'] == 'blocked' else None
+      if guest:
+        return self._guest_task_item(c, actor, t, cid, work, live, blocked, stats[1])
+      worker = t['active_worker_principal_id']
+      item = _task_item(c, t, cid, work, live, blocked, stats[1], _people(c, [worker]).get(worker), True)
+      run = c.execute('SELECT * FROM ci_runs WHERE task_id=? ORDER BY updated_at DESC, id DESC LIMIT 1',
+                      (tid,)).fetchone()
+      if run:
+        item['ci'] = task_ci_summary(run)
+      return item
+
+  @guest_output
+  def _guest_task_item(self, c, guest, t, cid, work, live, blocked, count):
+    # Match guest_projects_view without walking unrelated conversations or projecting an owner record.
+    people = self._guest_task_people(c, cid)
+    # Guest assignees retain the conversation member order, including the Owner when assigned.
+    assigned = c.execute('SELECT p.id FROM task_assignees a JOIN principals p ON p.id=a.principal_id '
+                         'WHERE a.task_id=? ORDER BY p.kind DESC, p.display_name, p.id', (t['id'],))
+    return {
+      **{k: t[k] for k in ('id', 'project_id', 'title', 'description', 'status', 'priority', 'blocked_reason',
+                            'created_at', 'updated_at')},
+      'conversation_id': cid, 'assignees': [people[p['id']] for p in assigned if p['id'] in people],
+      'leader': people.get(t['leader_principal_id']), 'active_worker': people.get(t['active_worker_principal_id']),
+      'now': live, 'history_count': count,
+      'blocked_update': {'at': blocked['at'], 'actor': people.get((blocked['actor'] or {}).get('id'))} if blocked else None,
+      'current_work': self._guest_entry(c, guest['id'], work, people) if work else None,
+    }
 
   def scoped_quotas(self, actor, admin, kind, scope_id):
     """Read leadership, membership and pool data under the same database lock."""
@@ -920,7 +971,7 @@ class ProjectsMixin:
   def task_timeline(self, tid, viewer=None, *, include_all=None, require_membership=False, allow_read_all=True,
                     mcp_read_all=False, _turns=None):
     """Structured execution timeline, phase durations, and audit metrics for one task."""
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       c = self.db.conn
       row = c.execute(
         'SELECT t.*, p.name AS project_name, cv.id AS conversation_id '

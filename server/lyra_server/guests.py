@@ -172,7 +172,7 @@ class GuestsMixin(GuestTokensMixin):
   def people_for(self, viewer):
     if viewer['kind'] not in ('owner', 'guest'):
       raise ApiError(403, 'forbidden', 'agents cannot list human contacts')
-    with self.db.lock:
+    with self.db.read():        # Task #329: a read snapshot, not db.lock
       c = self.db.conn
       if viewer['kind'] == 'owner':
         rows = c.execute(
