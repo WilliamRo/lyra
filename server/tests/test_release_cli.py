@@ -1,6 +1,7 @@
 """Release behavior against a disposable Git remote and a simulated service."""
 
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -15,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 import zlib
 from contextlib import closing
 from types import SimpleNamespace
@@ -200,6 +202,9 @@ class ReleaseTests(unittest.TestCase):
           'CREATE TABLE backup_image_bytes(id INTEGER PRIMARY KEY,content BLOB);'
           'CREATE TABLE backup_avatar_bytes(name TEXT PRIMARY KEY,content BLOB);'
         )
+      if hasattr(self, 'widget_zip'):
+        with zipfile.ZipFile(str(backup) + '.widgets.zip', 'w') as archive:
+          archive.writestr(*self.widget_zip)
       return b''
     if target.SITE in args:
       return os.fsencode(self.site)
@@ -253,6 +258,8 @@ class ReleaseTests(unittest.TestCase):
       return b''
     self.assertIn('os.chmod', ' '.join(args))
     self.fail_once('permissions')
+    if target.BACKUP_MODE in args:
+      return subprocess.check_output([sys.executable, *args[1:]])
     return b''
 
   def fake_get(self, url):
@@ -1072,6 +1079,106 @@ class ReleaseTests(unittest.TestCase):
     self.assertEqual(self.rollback()['commit'], self.base)
     self.assertEqual(target.package_hashes(installed), target.package_hashes(images))
     self.assertFalse(self.pending.exists())
+
+  def widget_fixture(self):
+    raw = b'<p>release fixture</p>'
+    data = gzip.compress(raw, mtime=0)
+    sha = hashlib.sha256(raw).hexdigest()
+    name = f'widgets/{sha[:2]}/{sha}.html.gz'
+    with closing(sqlite3.connect(self.db)) as db:
+      db.execute('CREATE TABLE widget_bundles(sha256 TEXT PRIMARY KEY, storage_path TEXT, raw_bytes INT, gz_bytes INT)')
+      db.execute('INSERT INTO widget_bundles VALUES(?,?,?,?)', (sha, name, len(raw), len(data)))
+      db.commit()
+    return name, data
+
+  def test_widget_archive_release_probe(self):
+    name, data = self.widget_fixture()
+    sidecar = Path(str(self.db) + '.widgets.zip')
+    host = target.Host(self.cfg)
+
+    def check():
+      return host.probe('check', self.db, 20, self.data / 'avatars')
+
+    with closing(sqlite3.connect(self.db)) as db:
+      db.executescript(
+        'CREATE TABLE backup_image_bytes(id INTEGER PRIMARY KEY,content BLOB);'
+        'CREATE TABLE backup_avatar_bytes(name TEXT PRIMARY KEY,content BLOB);'
+      )
+      # The live and migration probes check the DB alone. A backup must also include the exact archive.
+      self.assertTrue(host.probe('check', self.db, 20)['integrity'])
+      with self.assertRaisesRegex(target.Failure, 'missing widget archive'):
+        check()
+      other = gzip.compress(b'<p>release fixturz</p>', mtime=0)
+      for entries in ([], [('../' + name, data)], [(name, data), ('extra', data)],
+                      [(name, data[:-1])], [(name, other)], [(name, b'x' * len(data))]):
+        with zipfile.ZipFile(sidecar, 'w') as archive:
+          for entry in entries:
+            archive.writestr(*entry)
+        with self.assertRaises(target.Failure):
+          check()
+      with zipfile.ZipFile(sidecar, 'w') as archive:
+        archive.writestr(name, data)
+      self.assertEqual(check()['widget_archive'], str(sidecar))
+      self.assertEqual(host.probe('newest', self.data)['widget_archive'], str(sidecar))
+      for field, value in (('raw_bytes', 262145), ('gz_bytes', 131073), ('storage_path', '../other')):
+        db.execute(f'UPDATE widget_bundles SET {field}=?', (value,))
+        db.commit()
+        with self.assertRaises(target.Failure):
+          check()
+        db.execute('UPDATE widget_bundles SET raw_bytes=?, gz_bytes=?, storage_path=?',
+                   (len(gzip.decompress(data)), len(data), name))
+        db.commit()
+
+  def test_widget_archive_after_one_of_two_shared_cards_swaps(self):
+    old, data = self.widget_fixture()
+    raw = b'<p>release fixture v2</p>'
+    packed = gzip.compress(raw, mtime=0)
+    sha = hashlib.sha256(raw).hexdigest()
+    new = f'widgets/{sha[:2]}/{sha}.html.gz'
+    with closing(sqlite3.connect(self.db)) as db:
+      db.executescript(
+        'CREATE TABLE backup_image_bytes(id INTEGER PRIMARY KEY,content BLOB);'
+        'CREATE TABLE backup_avatar_bytes(name TEXT PRIMARY KEY,content BLOB);'
+        'CREATE TABLE widget_states(message_id INTEGER PRIMARY KEY,bundle_sha256 TEXT REFERENCES widget_bundles);'
+        'INSERT INTO widget_states SELECT 1,sha256 FROM widget_bundles;'
+        'INSERT INTO widget_states SELECT 2,sha256 FROM widget_bundles;'
+      )
+      db.execute('INSERT INTO widget_bundles VALUES(?,?,?,?)', (sha, new, len(raw), len(packed)))
+      db.execute('UPDATE widget_states SET bundle_sha256=? WHERE message_id=2', (sha,))
+      db.commit()
+    host = target.Host(self.cfg)
+    sidecar = Path(str(self.db) + '.widgets.zip')
+    for omitted in (old, new, None):
+      with zipfile.ZipFile(sidecar, 'w') as archive:
+        for name, content in ((old, data), (new, packed)):
+          if name != omitted:
+            archive.writestr(name, content)
+      if omitted:
+        with self.assertRaisesRegex(target.Failure, 'widget archive members mismatch'):
+          host.probe('check', self.db, 20, self.data / 'avatars')
+      else:
+        result = host.probe('check', self.db, 20, self.data / 'avatars')
+        self.assertEqual(result['widget_archive'], str(sidecar))
+
+  def test_widget_archive_permissions_receipt_and_recovery(self):
+    self.widget_zip = self.widget_fixture()
+    self.train()
+    self.simulate()
+    receipt = release.execute(self.args)
+    sidecar = receipt['backup'] + '.widgets.zip'
+    self.assertEqual(receipt['widget_archive'], sidecar)
+    for file in (receipt['backup'], sidecar):
+      self.assertTrue(Path(file).is_file())
+      if os.name == 'posix':
+        self.assertEqual(Path(file).stat().st_mode & 0o777, 0o640)
+    manifest = target.read_json(self.manifest)
+    self.assertEqual(manifest['widget_archive'], sidecar)
+    self.assertEqual(release.execute(self.args)['widget_archive'], sidecar)
+    host = target.Host(self.cfg)
+    self.assertIn(sidecar, host.recovery_message('error', self.root, manifest, manifest))
+    manifest.pop('widget_archive')
+    self.assertIn(sidecar, host.recovery_message('error', self.root, manifest, manifest))
+    self.assertEqual(host.rollback(True)['widget_archive'], sidecar)
 
   def test_backup_checks_exact_avatars_and_attachments(self):
     avatar = self.data / 'avatars' / 'one.png'

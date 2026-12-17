@@ -805,12 +805,14 @@ MCP_TOOLS = (
     'description': (
       'Edit your avatar. Give icon and/or color to replace the picture, data_base64 and mime to upload '
       'PNG/JPEG/WebP (512 KiB by default), or reset=true for initials. Only a current Consul can set '
-      'target_handle to another admitted agent. Ten avatar uploads per actor per hour.'
+      'target_handle to another admitted agent or project_id to any local project. Omit both for self. '
+      'Ten avatar uploads per actor per hour.'
     ),
     'inputSchema': {
       'type': 'object',
       'properties': {
         'target_handle': {'type': 'string', 'minLength': 1},
+        'project_id': {**_pos_int_schema(), 'maximum': 2**63 - 1},
         'icon': {'type': 'string', 'minLength': 1},
         'color': {'type': 'string', 'minLength': 1},
         'data_base64': {'type': 'string', 'minLength': 1},
@@ -1529,14 +1531,18 @@ def _h_withdraw_question_card(app, principal, args):
 
 
 def _h_update_avatar(app, principal, args):
-  _check_allowed_args('update_avatar', args, {'target_handle', 'icon', 'color', 'reset', 'data_base64', 'mime'})
+  selectors = {'target_handle', 'project_id'}
+  _check_allowed_args('update_avatar', args, selectors | {'icon', 'color', 'reset', 'data_base64', 'mime'})
+  if selectors <= args.keys():
+    raise JsonRpcError(200, -32602, 'supply only one avatar target')
   target = _req_str(args, 'target_handle') if 'target_handle' in args else None
-  fields = set(args) - {'target_handle'}
+  pid = _req_int(args, 'project_id') if 'project_id' in args else None
+  fields = set(args) - selectors
   if fields == {'reset'} and args['reset'] is True:
-    result = app.update_agent_avatar(principal, target, 'reset')
+    result = app.update_agent_avatar(principal, target, 'reset', project_id=pid)
   elif fields and fields <= {'icon', 'color'}:
     preset = {key: _req_str(args, key) for key in fields}
-    result = app.update_agent_avatar(principal, target, 'preset', preset)
+    result = app.update_agent_avatar(principal, target, 'preset', preset, project_id=pid)
   elif fields == {'data_base64', 'mime'}:
     encoded = _req_str(args, 'data_base64')
     mime = _req_str(args, 'mime')
@@ -1548,8 +1554,7 @@ def _h_update_avatar(app, principal, args):
       data = base64.b64decode(encoded, validate=True)
     except (ValueError, binascii.Error):
       raise JsonRpcError(200, -32602, 'data_base64 is not valid base64') from None
-    _charge_mcp_upload(app, principal)
-    result = app.update_agent_avatar(principal, target, 'upload', data, mime=mime)
+    result = app.update_agent_avatar(principal, target, 'upload', data, mime=mime, project_id=pid)
   else:
     raise JsonRpcError(200, -32602, 'supply only icon/color, data_base64 with mime, or reset=true')
   return 200, {}, _tool_ok(result)

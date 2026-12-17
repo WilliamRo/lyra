@@ -19,6 +19,7 @@ for _p in (SERVER, TESTS_DIR):
   if str(_p) not in sys.path:
     sys.path.insert(0, str(_p))
 
+from schema_fixtures import as_v47
 from lyra_server import backup, billing  # noqa: E402
 from lyra_server.db import SCHEMA_VERSION, Database  # noqa: E402
 from lyra_server.registry import clean_capabilities, clean_usage  # noqa: E402
@@ -62,7 +63,7 @@ class BillingSchemaTests(unittest.TestCase):
     return path
 
   def test_v37_database_migrates_to_38_and_is_idempotent(self):
-    self.assertEqual(SCHEMA_VERSION, 46)
+    self.assertEqual(SCHEMA_VERSION, 48)
     for table in ('usage_ledger', 'price_overrides', 'billing_reconciliations'):
       self.assertIn(table, backup.TABLES)
     path = self.fresh()
@@ -75,7 +76,7 @@ class BillingSchemaTests(unittest.TestCase):
     for _ in range(2):                                       # the second open is a no-op on a v38 database
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '46')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '48')
         self.assertIn('monthly_cap_nusd', [r[1] for r in db.conn.execute('PRAGMA table_info(pools)')])
         cols = [r[1] for r in db.conn.execute('PRAGMA table_info(presence)')]
         self.assertTrue({'connector_release', 'billing_mode'} <= set(cols))
@@ -105,7 +106,9 @@ class BillingSchemaTests(unittest.TestCase):
       c.execute("INSERT INTO meta(key, value) VALUES ('billing_timezone', 'Asia/Kuala_Lumpur')")
       c.execute("INSERT INTO principals(id, kind, handle, display_name, status, created_at) VALUES (51, 'agent', 'later', 'Later', 'admitted', ?)", (now,))
     db.close()
-    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)   # Task #329: v46 first
+    as_v47(path)
+    self.assertEqual(load_script('downgrade_v47').main([str(path), '--yes']), 0)
+    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v45').main(
       [str(path), '--export', str(path.parent / 'path-v45.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v44').main(
@@ -145,13 +148,15 @@ class BillingSchemaTests(unittest.TestCase):
     self.assertEqual(script.main([str(path), '--export', str(path.parent / 'again.json'), '--yes']), 2)   # not v38 any more
     db = Database(path)                                     # the current server migrates it again
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '46')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '48')
     finally:
       db.close()
 
   def test_v40_migrates_populated_v39_replays_old_hash_and_round_trips(self):
     path = self.fresh()
-    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)   # Task #329: v46 first
+    as_v47(path)
+    self.assertEqual(load_script('downgrade_v47').main([str(path), '--yes']), 0)
+    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v45').main(
       [str(path), '--export', str(path.parent / 'path-v45-b.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v44').main(
@@ -189,7 +194,7 @@ class BillingSchemaTests(unittest.TestCase):
       c.close()
     db = Database(path)
     try:
-      self.assertEqual(db._version(), 46)
+      self.assertEqual(db._version(), 48)
       self.assertEqual(tuple(db.one('SELECT * FROM usage_ledger'))[:len(old)], old)
       self.assertEqual(db.one('SELECT cap_nanos FROM pool_caps')[0], 5000000000)
       self.assertEqual(db.one('SELECT supersedes_id FROM billing_reconciliations WHERE id=2')[0], 1)
@@ -212,7 +217,9 @@ class BillingSchemaTests(unittest.TestCase):
     snap, dest = path.parent/'snap.sqlite', path.parent/'restored.sqlite'
     self.assertEqual(backup.backup(path,snap)['rows'], backup.restore(snap,dest)['rows'])
     self.assertTrue(set(script.TABLES) <= backup.row_counts(dest).keys())
-    self.assertEqual(load_script('downgrade_v46').main([str(dest), '--yes']), 0)   # Task #329: v46 first
+    as_v47(dest)
+    self.assertEqual(load_script('downgrade_v47').main([str(dest), '--yes']), 0)
+    self.assertEqual(load_script('downgrade_v46').main([str(dest), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v45').main(
       [str(dest), '--export', str(dest.parent / 'dest-v45.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v44').main(

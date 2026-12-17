@@ -33,7 +33,8 @@ import test_task310_b2_e2e as _t310  # noqa: E402
 import test_task324_e2e as _t324  # noqa: E402
 
 SIDEBAR = '#ext-orgs-sidebar'
-SCROLLER = "document.querySelector('#ext-thread-view .ext-thread-scroll')"
+SCROLL_SEL = '#ext-thread-view .ext-thread-scroll'
+SCROLLER = f"document.querySelector('{SCROLL_SEL}')"
 
 
 @unittest.skipUnless(os.environ.get('LYRA_BROWSER_TESTS') == '1', 'set LYRA_BROWSER_TESTS=1 to run Chrome tests')
@@ -87,9 +88,6 @@ class Task336E2E(unittest.TestCase):
 
   def theme(self, c, value):
     c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': value}]})
-
-  def frames(self, c):
-    c.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))")
 
   # --- Part 1 ----------------------------------------------------------------------------------------------------
 
@@ -220,17 +218,15 @@ class Task336E2E(unittest.TestCase):
                        (25, "document.dispatchEvent(new Event('visibilitychange'))"),
                        (40, "window.dispatchEvent(new Event('focus'))")):
       c.eval(f"(() => {{ const s = {SCROLLER}; s.scrollTop = s.scrollTop - {step}; return true; }})()")
-      self.frames(c)
+      c.wait_scroll_settled(SCROLL_SEL)
       c.eval(f"{poke}, true")
-      self.frames(c)
-      time.sleep(0.15)
-      tops.append(c.eval(f"{SCROLLER}.scrollTop"))
+      # Keep observing through the delayed focus/visibility callbacks.
+      tops.append(c.wait_scroll_settled(SCROLL_SEL, frames=12))
     self.assertEqual([round(tops[i] - tops[i + 1]) for i in range(3)], [15, 25, 40], tops)
 
     # ii. 20 px above the bottom, a new message shows the pill and leaves the thread where it is.
     c.eval(f"(() => {{ const s = {SCROLLER}; s.scrollTop = s.scrollHeight - s.clientHeight - 20; return true; }})()")
-    self.frames(c)
-    before = c.eval(f"{SCROLLER}.scrollTop")
+    before = c.wait_scroll_settled(SCROLL_SEL)
     _, m1 = e_owner.call('POST', f'/api/v1/conversations/{cid}/messages', {'body': 'Arrives while you read above.'})
     c.wait_for(f"!!document.querySelector('#ext-thread-view .msg[data-ext-msg-id=\"{m1['message']['id']}\"]')"
                " && !document.querySelector('#ext-thread-view .ext-new-pill').hidden", timeout=8)
@@ -239,7 +235,7 @@ class Task336E2E(unittest.TestCase):
     self.assertGreater(c.eval(dist), 20)
 
     # iii. The pill jumps to the bottom.
-    c.eval("document.querySelector('#ext-thread-view .ext-new-pill').click(), true")
+    c.click_in_place('#ext-thread-view .ext-new-pill')
     c.wait_for(f"{dist} <= 1 && document.querySelector('#ext-thread-view .ext-new-pill').hidden", timeout=4)
 
     # iv. At the bottom, a new message keeps the thread at the bottom.

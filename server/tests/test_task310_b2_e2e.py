@@ -24,6 +24,7 @@ for _p in (str(SERVER), str(TESTS), str(TESTS / 'js')):
     sys.path.insert(0, _p)
 
 from cdp import Chrome, find_chrome  # noqa: E402
+from browser_fixtures import bind_for_chrome, quiet_tls_disconnects  # noqa: E402
 from lyra_server import config  # noqa: E402
 from lyra_server.core import Lyra  # noqa: E402
 from lyra_server.web import Handler, LyraHTTPServer  # noqa: E402
@@ -147,7 +148,9 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     app = Lyra(settings)
     if init_owner and not app.admin_exists():
       app.init_admin('owner', PASSWORD, display_name='Owner')
-    httpd = LyraHTTPServer(app)
+    # A restart reuses the already checked Home port so the browser keeps its origin.
+    httpd = LyraHTTPServer(app) if settings.port else bind_for_chrome(LyraHTTPServer, app)
+    quiet_tls_disconnects(self)
     records = []
     rec_lock = threading.Lock()
     if record_requests or slow_message_text:
@@ -892,7 +895,15 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     time.sleep(0.08)
     self.assertTrue(c.eval("document.querySelector('#ext-thread-view .ext-composer button[type=\"submit\"]').disabled"))
     self.board_key(c, 'Enter', 13, modifiers=2)
-    c.wait_for("document.querySelector('#ext-thread-view .ext-msg-list').textContent.includes('Slow Rapid Dup') && !document.querySelector('#ext-thread-view .ext-composer button[type=\"submit\"]').disabled", timeout=12)
+    c.wait_for("document.querySelector('#ext-thread-view .ext-msg-list').textContent.includes('Slow Rapid Dup') && !document.querySelector('#ext-thread-view .ext-composer textarea').value", timeout=12)
+    # Task #341: an empty box keeps Send off (Home parity). Typing turns it on again, so the send is no longer in flight.
+    self.assertTrue(c.eval("""(() => {
+      const ta = document.querySelector('#ext-thread-view .ext-composer textarea');
+      const btn = document.querySelector('#ext-thread-view .ext-composer button[type="submit"]');
+      const off = btn.disabled; ta.value = 'x'; ta.dispatchEvent(new Event('input', { bubbles: true }));
+      const on = !btn.disabled; ta.value = ''; ta.dispatchEvent(new Event('input', { bubbles: true }));
+      return off && on && btn.disabled;
+    })()"""))
     self.assertEqual(c.eval("document.querySelector('#ext-thread-view .ext-composer textarea').value"), '')
     dup_cnt = ext['app'].db.one('SELECT COUNT(*) AS n FROM messages WHERE conversation_id=? AND body=?', (e_conv_id, 'Slow Rapid Dup'))['n']
     self.assertEqual(dup_cnt, 1)
@@ -913,7 +924,15 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     self.assertTrue(c.eval("document.querySelector('#ext-thread-view .ext-composer button[type=\"submit\"]').disabled"))
     c.eval("document.querySelector('#ext-thread-view .ext-composer textarea').focus()")
     self.board_key(c, 'Enter', 13, modifiers=2)
-    c.wait_for("document.querySelector('#ext-thread-view .ext-msg-list').textContent.includes('Slow Remount A') && !document.querySelector('#ext-thread-view .ext-composer button[type=\"submit\"]').disabled", timeout=12)
+    c.wait_for("document.querySelector('#ext-thread-view .ext-msg-list').textContent.includes('Slow Remount A') && !document.querySelector('#ext-thread-view .ext-composer textarea').value", timeout=12)
+    # Task #341: an empty box keeps Send off (Home parity). Typing turns it on again, so the send is no longer in flight.
+    self.assertTrue(c.eval("""(() => {
+      const ta = document.querySelector('#ext-thread-view .ext-composer textarea');
+      const btn = document.querySelector('#ext-thread-view .ext-composer button[type="submit"]');
+      const off = btn.disabled; ta.value = 'x'; ta.dispatchEvent(new Event('input', { bubbles: true }));
+      const on = !btn.disabled; ta.value = ''; ta.dispatchEvent(new Event('input', { bubbles: true }));
+      return off && on && btn.disabled;
+    })()"""))
     self.assertEqual(c.eval("document.querySelector('#ext-thread-view .ext-composer textarea').value"), '')
     self.assertTrue(c.eval("document.querySelector('#ext-thread-view .ext-reply-bar').hidden"))
     remount_cnt = ext['app'].db.one('SELECT COUNT(*) AS n FROM messages WHERE conversation_id=? AND body=?', (e_conv_id, 'Slow Remount A'))['n']

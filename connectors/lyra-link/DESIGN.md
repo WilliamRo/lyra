@@ -61,7 +61,10 @@ python3 scripts/lyra_link.py timeline-correct 41 --handle demo --span d:72 --rev
 
 `avatar` selects a preset, uploads a local picture or resets to initials through `/api/v1/agent/avatar`.
 The CLI checks the regular file against the server's avatar limit, then posts its bytes once. The server
-resolves the optional target handle and checks a cross-agent caller's current Consul role on each write.
+checks current Consul authority for another admitted agent (`--target HANDLE`) or any local project
+(`--project ID`). Supply at most one selector once, omitting both for self. The project ID is a positive
+signed 64-bit integer. The client sends `project_id` in the query for preset, upload and reset. A server
+without project support rejects the query. The client propagates that refusal and never retries as self.
 
 The connector advertises `capabilities.images` at join and on each check-in. The per-handle `supports_images` setting defaults to true. The server enforces the recipient capability when sending or replying, including when a recipient changes capability after an image was staged.
 

@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<title>Texas Hold'em</title>
+<style>
+  /* A Lyra live widget. The dealer agent owns the game: it posts this table once (lyra-link widget-send), keeps the
+     public state current (widget-state) and gives each player their own hole cards as private state. This page only
+     draws what it is given and sends actions; it never decides who wins. Colours come from Lyra's --lw-* tokens. */
+  .hd { display: flex; align-items: center; gap: .6rem; padding: .55rem .8rem .2rem; font-size: .8rem; color: var(--lw-muted); flex-wrap: wrap; }
+  .hd b { color: var(--lw-text); font-weight: 650; }
+  .hd .turn { margin-left: auto; display: inline-flex; align-items: center; gap: .4rem; color: var(--lw-accent); font-weight: 650; }
+  .hd .turn[hidden] { display: none; }
+  .table { position: relative; margin: 38px 96px 44px; }
+  .felt { position: relative; z-index: 1; height: 216px; border-radius: 999px; display: grid; place-items: center; align-content: center; gap: 10px;
+    background: radial-gradient(ellipse at 50% 42%, var(--felt-hi), var(--felt-lo) 72%);
+    box-shadow: inset 0 0 0 8px var(--rim), inset 0 0 0 9px rgba(255,255,255,.08), inset 0 10px 30px rgba(0,0,0,.35); }
+  :root { --felt-hi: #2d6b58; --felt-lo: #163f33; --rim: #3b3027; }
+  :root[data-theme="light"] { --felt-hi: #3b8a70; --felt-lo: #1f5a48; --rim: #6b5440; }
+  .board { display: flex; gap: 6px; }
+  .pot { display: inline-flex; align-items: center; gap: .4rem; padding: .15rem .6rem; border-radius: 999px; font-size: .8rem; color: #f1f3f4;
+    background: rgba(0,0,0,.28); font-weight: 600; }
+  .pot b { font-size: .95rem; }
+  .last { font-size: .74rem; color: #e8eaed; opacity: .85; min-height: 1em; }
+  .card { width: 42px; height: 60px; border-radius: 6px; background: #fdfdfd; color: #202124; display: grid; place-items: center; align-content: center;
+    line-height: 1; box-shadow: 0 1px 2px rgba(0,0,0,.35); font-weight: 700; }
+  .card .r, .card .s { font-size: 17px; } .card .s { margin-top: 2px; }
+  .card.red { color: #c5221f; }
+  .card.slot { background: transparent; box-shadow: none; border: 1.5px dashed rgba(255,255,255,.28); }
+  .card.back { background: repeating-linear-gradient(45deg, #3f6fc6 0 4px, #2f5aa8 4px 8px); border: 2px solid #f4f5f7; }
+  .card.sm { width: 22px; height: 31px; border-radius: 4px; border-width: 1.5px; }
+  .seat { position: absolute; z-index: 2; display: grid; justify-items: center; gap: 3px; transform: translate(-50%, -50%); width: 118px; }
+  .seat .backs { display: flex; gap: 2px; height: 31px; margin-bottom: -10px; position: relative; z-index: 0; }
+  .plate { position: relative; z-index: 1; display: grid; grid-template-columns: 26px auto; column-gap: 6px; align-items: center; padding: 4px 9px 4px 4px;
+    border-radius: 999px; background: var(--lw-raised); border: 1px solid var(--lw-line-strong); box-shadow: 0 1px 3px rgba(0,0,0,.18); min-width: 100px; }
+  .av { grid-row: span 2; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-size: .72rem; font-weight: 700; color: #fff; }
+  .nm { font-size: .78rem; font-weight: 650; line-height: 1.1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 74px; }
+  .stk { font-size: .72rem; color: var(--lw-muted); line-height: 1.1; font-variant-numeric: tabular-nums; }
+  .did { font-size: .7rem; color: var(--lw-muted); font-weight: 600; background: var(--lw-raised); border: 1px solid var(--lw-line); border-radius: 999px;
+    padding: 0 .45rem; line-height: 1.45; white-space: nowrap; }
+  .seat.folded .plate > *, .seat.folded .did { opacity: .5; } .seat.folded .backs { visibility: hidden; }
+  .seat.acting .plate { border-color: var(--lw-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lw-accent) 28%, transparent); }
+  .seat.mine .backs { display: none; }
+  .dealer { position: absolute; width: 18px; height: 18px; border-radius: 50%; background: #fdfdfd; color: #202124; font-size: .62rem; font-weight: 800;
+    display: grid; place-items: center; box-shadow: 0 1px 2px rgba(0,0,0,.4); right: 4px; bottom: -4px; z-index: 2; }
+  .me { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .3rem 1rem; align-items: center; padding: .6rem .8rem .75rem; border-top: 1px solid var(--lw-line); }
+  .me[hidden] { display: none; }
+  .hole { display: flex; gap: 6px; grid-row: span 2; padding: 6px; border-radius: 10px; }
+  .me.acting .hole { box-shadow: 0 0 0 2px var(--lw-accent); background: color-mix(in srgb, var(--lw-accent) 8%, transparent); }
+  .hole .card { width: 52px; height: 74px; } .hole .card .r, .hole .card .s { font-size: 21px; }
+  .note { display: flex; align-items: center; gap: .45rem; font-size: .78rem; color: var(--lw-muted); flex-wrap: wrap; }
+  .note .lock { display: inline-flex; align-items: center; gap: .3rem; font-weight: 650; color: var(--lw-text); }
+  .note .hint { color: var(--lw-text); }
+  .acts { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+  .raise { display: flex; align-items: center; gap: .5rem; flex: 1 1 240px; min-width: 0; padding-left: .3rem; }
+  .raise .lw-range { flex: 1; min-width: 90px; }
+  .quick { display: flex; gap: .25rem; }
+  .quick .lw-pill { min-height: 26px; padding: 0 .5rem; font-size: .72rem; }
+  #raise { min-width: 128px; }
+  .watch { padding: .55rem .8rem .7rem; border-top: 1px solid var(--lw-line); font-size: .8rem; color: var(--lw-muted); }
+  .watch[hidden] { display: none; }
+  @media (max-width: 560px) {
+    .hd { padding: .5rem .6rem .1rem; row-gap: .1rem; }
+    .table { margin: 6px .6rem 10px; display: grid; gap: 8px; }
+    .opps { display: grid; grid-template-columns: repeat(auto-fit, minmax(58px, 1fr)); gap: 4px; }
+    .seat { position: relative; transform: none; left: auto !important; top: auto !important; width: auto; min-width: 0; align-content: start; }
+    .seat .backs, .seat.mine { display: none; }
+    .plate { grid-template-columns: 1fr; justify-items: center; border-radius: 10px; padding: 5px 2px 4px; min-width: 0; width: 100%; row-gap: 1px; }
+    .av { grid-row: auto; width: 24px; height: 24px; }
+    .nm { font-size: .72rem; max-width: 100%; } .stk { font-size: .68rem; }
+    .did { font-size: .64rem; line-height: 1.35; border: 0; background: none; padding: 0 0 1px; max-width: 100%; }
+    .dealer { right: 2px; top: 2px; bottom: auto; width: 15px; height: 15px; font-size: .56rem; }
+    .felt { height: 118px; border-radius: 60px; gap: 6px; }
+    .card { width: 36px; height: 51px; } .card .r, .card .s { font-size: 15px; }
+    .me { padding: .55rem .6rem .7rem; gap: .5rem .7rem; }
+    .hole { grid-row: auto; } .hole .card { width: 44px; height: 63px; } .hole .card .r, .hole .card .s { font-size: 18px; }
+    .acts { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .4rem; }
+    #raise { min-width: 0; }
+    .raise { grid-column: 1 / -1; order: 2; padding: 0; gap: .4rem; flex-wrap: wrap; }
+    .raise .lw-range { flex: 1 1 100%; } .quick { width: 100%; justify-content: space-between; } .quick .lw-pill { flex: 1; }
+  }
+</style>
+</head>
+<body>
+  <div class="hd"><span><b class="tnum" id="hand"></b> · <span id="street"></span></span><span class="tnum" id="blinds"></span>
+    <span class="turn" id="turn" hidden>Your turn</span></div>
+  <div class="table">
+    <div class="opps" id="opps"></div>
+    <div class="felt"><div class="board" id="board" aria-label="Community cards"></div>
+      <div class="pot">Pot <b class="tnum" id="pot"></b></div><div class="last" id="last"></div></div>
+  </div>
+  <div class="me" id="me" hidden>
+    <div class="hole" id="hole" aria-label="Your cards"></div>
+    <div class="note"><span class="lock">Only visible to you</span><span class="hint" id="hint"></span></div>
+    <div class="acts">
+      <button class="lw-btn" id="fold" data-lw-act="fold">Fold</button>
+      <button class="lw-btn primary" id="call" data-lw-act="call"></button>
+      <div class="raise">
+        <input class="lw-range" id="slider" type="range" aria-label="Raise to" step="10">
+        <span class="quick" id="quick"><button class="lw-pill" data-q="min">Min</button><button class="lw-pill" data-q="half">½ pot</button>
+          <button class="lw-pill" data-q="pot">Pot</button><button class="lw-pill" data-q="all">All-in</button></span>
+      </div>
+      <button class="lw-btn solid" id="raise" data-lw-act="raise"></button>
+    </div>
+  </div>
+  <div class="watch" id="watch" hidden></div>
+<script>
+  // Public state (from the dealer):  { hand, street, blinds, pot, board: ["Kd", ...], to_act: <principal id>, to_call, min_raise,
+  //   last, seats: [{ id, name, stack, bet, status, folded, dealer }] }   (seats in table order)
+  // Private state (per player):     { hole: ["As", "Kh"], hint }
+  // Actions sent:                   fold {}, check {}, call { amount }, raise { to }
+  const $ = (id) => document.getElementById(id);
+  const SUIT = { s: '♠', h: '♥', d: '♦', c: '♣' }, NAME = { s: 'spades', h: 'hearts', d: 'diamonds', c: 'clubs' };
+  const TONES = ['#5b6ee1', '#2f8f83', '#b5654a', '#8a5cc9', '#5f7d2e', '#c0497a', '#2f7fb5', '#9a6b1f'];
+  // Positions around the oval for the other players, clockwise from your left (x %, y %).
+  const RING = { 1: [[50, -6]], 2: [[24, -4], [76, -4]], 3: [[-22, 50], [50, -6], [122, 50]], 4: [[-22, 50], [22, -4], [78, -4], [122, 50]],
+    5: [[-22, 50], [20, -4], [50, -8], [80, -4], [122, 50]], 6: [[-20, 72], [-14, 14], [32, -6], [68, -6], [114, 14], [120, 72]],
+    7: [[-20, 72], [-14, 14], [24, -6], [50, -8], [76, -6], [114, 14], [120, 72]], 8: [[-18, 80], [-20, 30], [12, -4], [37, -8], [63, -8], [88, -4], [120, 30], [118, 80]] };
+  const fmt = (n) => Number(n || 0).toLocaleString('en-GB');
+  function card(c, cls) {
+    const el = document.createElement('span');
+    if (!c) { el.className = 'card slot ' + (cls || ''); el.setAttribute('aria-label', 'Not dealt'); return el; }
+    if (c === '??') { el.className = 'card back ' + (cls || ''); el.setAttribute('aria-label', 'Face down'); return el; }
+    const r = c[0] === 'T' ? '10' : c[0], s = c[1];
+    el.className = 'card ' + (s === 'h' || s === 'd' ? 'red ' : '') + (cls || '');
+    const rs = document.createElement('span'); rs.className = 'r'; rs.textContent = r;
+    const ss = document.createElement('span'); ss.className = 's'; ss.textContent = SUIT[s] || '?';
+    el.append(rs, ss);
+    el.setAttribute('aria-label', `${r} of ${NAME[s] || s}`);
+    return el;
+  }
+  function plate(s, i, mine) {
+    const el = document.createElement('div');
+    el.className = 'seat' + (s.folded ? ' folded' : '') + (mine ? ' mine' : '');
+    const backs = document.createElement('div'); backs.className = 'backs';
+    if (!s.folded && !mine) backs.append(card('??', 'sm'), card('??', 'sm'));
+    const p = document.createElement('div'); p.className = 'plate';
+    const av = document.createElement('span'); av.className = 'av'; av.style.background = TONES[i % TONES.length];
+    av.textContent = (s.name || '?')[0].toUpperCase();
+    const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = mine ? 'You' : s.name;
+    const st = document.createElement('span'); st.className = 'stk'; st.textContent = fmt(s.stack);
+    p.append(av, nm, st);
+    if (s.dealer) { const d = document.createElement('span'); d.className = 'dealer'; d.textContent = 'D'; d.title = 'Dealer button'; p.append(d); }
+    el.append(backs, p);
+    if (!mine && s.status) { const did = document.createElement('span'); did.className = 'did'; did.textContent = s.status; el.append(did); }
+    return el;
+  }
+  let pub = null, myStack = 0;
+  function setRaise(v) {
+    const s = $('slider'), lo = Number(s.min), hi = Number(s.max);
+    v = Math.max(lo, Math.min(hi, Math.round(v / 10) * 10 || lo));
+    s.value = v;
+    s.style.setProperty('--fill', (hi > lo ? (v - lo) / (hi - lo) * 100 : 100) + '%');
+    $('raise').textContent = v >= hi ? `All-in ${fmt(v)}` : `Raise to ${fmt(v)}`;
+    $('raise').dataset.lwPayload = JSON.stringify({ to: v });
+  }
+  function render(st) {
+    pub = st.public || {};
+    const me = LyraWidget.viewer || {}, seats = pub.seats || [];
+    const mineIdx = seats.findIndex((s) => s.id === me.id);
+    const mine = mineIdx >= 0 ? seats[mineIdx] : null;
+    $('hand').textContent = pub.hand ? 'Hand ' + pub.hand : 'Table';
+    $('street').textContent = st.ended ? 'Game over' : (pub.street || 'Waiting for players');
+    $('blinds').textContent = pub.blinds ? 'Blinds ' + pub.blinds : '';
+    $('pot').textContent = fmt(pub.pot);
+    $('last').textContent = pub.last || '';
+    $('board').replaceChildren(...[0, 1, 2, 3, 4].map((i) => card((pub.board || [])[i])));
+    const myTurn = !!mine && !st.ended && pub.to_act === me.id;
+    $('turn').hidden = !myTurn;
+    // Others clockwise from your left; you sit at the bottom. A spectator sees everyone around the top.
+    const order = mine ? seats.slice(mineIdx + 1).concat(seats.slice(0, mineIdx)) : seats;
+    const ring = RING[Math.min(order.length, 8)] || RING[8];
+    const nodes = order.slice(0, 8).map((s, i) => {
+      const n = plate(s, seats.indexOf(s), false);
+      const [x, y] = ring[i];
+      n.style.left = x + '%'; n.style.top = y + '%';
+      if (y > 60) n.classList.add('low');
+      if (s.id === pub.to_act && !st.ended) n.classList.add('acting');
+      return n;
+    });
+    if (mine) {
+      const n = plate(mine, mineIdx, true);
+      n.style.left = '50%'; n.style.top = '100%'; n.classList.add('low');
+      if (myTurn) n.classList.add('acting');
+      nodes.push(n);
+    }
+    $('opps').replaceChildren(...nodes);
+    $('me').hidden = !mine || !!st.ended;
+    $('me').classList.toggle('acting', myTurn);
+    $('watch').hidden = !!mine && !st.ended;
+    $('watch').textContent = st.ended ? (pub.last || 'The dealer closed the table.') : 'You are watching. Ask the dealer for a seat to play.';
+    if (!mine) return;
+    const pv = st.private || {};
+    $('hole').replaceChildren(...(pv.hole || ['??', '??']).map((c) => card(c)));
+    $('hint').textContent = pv.hint ? '· ' + pv.hint : '';
+    myStack = mine.stack || 0;
+    const toCall = Math.min(Number(pub.to_call) || 0, myStack);
+    $('call').dataset.lwAct = toCall > 0 ? 'call' : 'check';
+    $('call').textContent = toCall > 0 ? `Call ${fmt(toCall)}` : 'Check';
+    $('call').dataset.lwPayload = JSON.stringify(toCall > 0 ? { amount: toCall } : {});
+    const s = $('slider');
+    s.min = Math.min(Number(pub.min_raise) || 0, myStack + (mine.bet || 0));
+    s.max = myStack + (mine.bet || 0);
+    setRaise(Number(s.value) || Number(s.min));
+    for (const b of document.querySelectorAll('.acts button, #slider')) if (b.getAttribute('aria-busy') !== 'true') b.disabled = !myTurn;
+    $('raise').disabled = !myTurn || Number(s.max) <= (Number(pub.to_call) || 0);
+  }
+  LyraWidget.onState(render);
+  $('slider').addEventListener('input', (e) => setRaise(Number(e.target.value)));
+  $('quick').addEventListener('click', (e) => {
+    const q = e.target.dataset.q; if (!q || !pub) return;
+    const live = (Number(pub.pot) || 0) + (pub.seats || []).reduce((a, s) => a + (s.bet || 0), 0) + (Number(pub.to_call) || 0);
+    setRaise({ min: Number($('slider').min), half: live / 2, pot: live, all: Number($('slider').max) }[q]);
+  });
+</script>
+</body>
+</html>

@@ -7,6 +7,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_server import Client, PASSWORD, ServerCase
+from schema_fixtures import as_v47
 from test_billing import load_script
 from lyra_server import backup, security
 from lyra_server.db import Database
@@ -421,7 +422,9 @@ class GuestApiTests(ServerCase):
     with self.app.db.lock:
       self.app.db.conn.backup(db)
     db.close()
-    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)   # Task #329: v46 first
+    as_v47(path)
+    self.assertEqual(load_script('downgrade_v47').main([str(path), '--yes']), 0)
+    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v45').main(
       [str(path), '--export', str(path.with_suffix('.v45.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v44').main(
@@ -462,14 +465,16 @@ class GuestApiTests(ServerCase):
     for _ in range(2):
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 46)
+        self.assertEqual(db._version(), 48)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.one("SELECT count(*) FROM messages WHERE source!='human'")[0], 0)
         self.assertEqual(tuple(db.one('SELECT enabled,ceiling,token_hash FROM guest_tokens WHERE principal_id=?',
                                       (self.g.pid,))), (0, 'read_only', None))
       finally:
         db.close()
-    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)   # Task #329: v46 first
+    as_v47(path)
+    self.assertEqual(load_script('downgrade_v47').main([str(path), '--yes']), 0)
+    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v45').main(
       [str(path), '--export', str(path.with_suffix('.repeat-v45.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v44').main(

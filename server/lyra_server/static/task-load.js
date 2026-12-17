@@ -68,8 +68,12 @@ function stopTaskAssignment() {
   taskAssignment = null;
 }
 
+// A Thread needs an explicit roster. Reuse the manual picker when changing type,
+// including its selection, and detach any in-flight intake preview.
+$('tf-kind')?.addEventListener('change', refreshTaskAssignment);
+
 function mountTaskAssignment(project) {
-  if (!canRouteTask(project)) return;
+  if ($('tf-kind')?.value === 'thread' || !canRouteTask(project)) return;
   const root = $('tf-assignees');
   const manual = h('div', {class:'assign-manual'}, [...root.children]);
   const from = h('select', {id:'tf-auto-from', 'aria-label':'From'});
@@ -116,7 +120,7 @@ function syncIntakeFilters(s, project) {
 }
 
 function activeRoutingTask(ctx) {
-  return !!ctx.task && !['done','cancelled'].includes(ctx.task.status) && canRouteTask(ctx.project);
+  return !!ctx.task && !isThread(ctx.task) && !['done','cancelled'].includes(ctx.task.status) && canRouteTask(ctx.project);
 }
 
 function clearReassignment(state) {
@@ -232,11 +236,11 @@ function intakeFilter(s) {
 }
 
 function refreshTaskAssignment() {
-  if (!$('task-dialog').open || editingTask) return;
+  if (!$('task-dialog').open || pendingEditor || typeof taskProject === 'undefined' || !taskProject || editingTask) return;
   const project = projectById(taskProject?.id);
   const s = taskAssignment;
-  if (!s) { if (canRouteTask(project)) mountTaskAssignment(project); return; }
-  if (!canRouteTask(project)) {
+  if (!s) { mountTaskAssignment(project); return; }
+  if ($('tf-kind')?.value === 'thread' || !canRouteTask(project)) {
     clearTimeout(s.timer);
     $('tf-assignees').replaceChildren(...s.manual.children);
     const picker = memberPickers.get('tf-assignees');

@@ -2,8 +2,9 @@
 # backup.py: Consistent online backups and verified restores (stdlib only).
 # =============================================================================
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime
+import gzip
 import hashlib
 import json
 import os
@@ -13,14 +14,18 @@ from pathlib import Path
 import shutil
 import sqlite3
 import stat
+import zipfile
+import zlib
 
 from .memory import UnknownMemoryIdHigh, damaged_citation_read, memory_id_high
+from .widgets import GZIP_LIMIT, HTML_LIMIT, bundle_path, checked_html
 
 
 TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 'conversations',
           'conversation_members', 'messages', 'message_mentions', 'message_deliveries', 'delivery_attempts', 'reactions',
+          'widget_bundles', 'widget_uploads', 'widget_states', 'widget_private_states', 'widget_actions',
           'events', 'attachments', 'message_attachments', 'conversation_reads', 'message_progress',
-          'delivery_progress', 'projects', 'project_members', 'tasks', 'task_assignees',
+          'delivery_progress', 'projects', 'project_members', 'tasks', 'task_assignees', 'task_restore_settings',
           'host_aliases', 'agent_controls', 'infra_nodes', 'task_history', 'task_gantt_corrections', 'agent_model_config', 'role_badges',
           'guest_tokens', 'guest_shell_origins', 'guest_invites', 'guest_projects', 'guest_tasks', 'guest_reset_codes', 'guest_upload_chats', 'memories',
           'memory_notebooks', 'memory_reads', 'charter_revisions', 'agent_memory_revisions', 'agent_diary',
@@ -95,6 +100,66 @@ def _verify(data, digest):
     raise ValueError('attachment backup checksum mismatch')
 
 
+def _widget_assets(conn):
+  if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='widget_bundles'").fetchone():
+    for digest, rel, raw, gz in conn.execute('SELECT sha256, storage_path, raw_bytes, gz_bytes FROM widget_bundles'):
+      if not isinstance(digest, str) or rel != bundle_path(digest):
+        raise ValueError('invalid widget storage path')
+      if not (type(raw) is int and 0 < raw <= HTML_LIMIT and type(gz) is int and 0 < gz <= GZIP_LIMIT):
+        raise ValueError('invalid widget sizes')
+      yield rel, (digest, raw, gz)
+
+
+def _widget_bytes(stream, digest, raw, gz):
+  data = stream.read(GZIP_LIMIT + 1)
+  if len(data) != gz or len(checked_html(data, digest).encode('utf-8')) != raw:
+    raise ValueError('widget size mismatch')
+  return data
+
+
+def _pack_widgets(conn, root, path):
+  # Keep executable bytes out of SQLite, even in snapshots. The archive contains only digest paths.
+  assets = dict(_widget_assets(conn))
+  if not assets:
+    return
+  with open(path, 'xb', opener=lambda name, flags: os.open(name, flags, 0o600)) as stream, zipfile.ZipFile(stream, 'w') as archive:
+    for rel, metadata in assets.items():
+      with (root / rel).open('rb') as f:
+        archive.writestr(rel, _widget_bytes(f, *metadata))
+
+
+def _restore_widgets(conn, root, src, work, *, packed):
+  """Validate every entry into the private work directory before installing any live files."""
+  assets = dict(_widget_assets(conn))
+  sidecar = Path(str(src) + '.widgets.zip')
+  if sidecar.is_symlink() or (packed and assets and not sidecar.is_file()):
+    raise ValueError('missing or invalid widget archive')
+  staged = []
+  try:
+    # Only a raw SQLite snapshot may rely on an intact attachment tree.
+    with (zipfile.ZipFile(sidecar) if sidecar.exists() else nullcontext()) as archive:
+      if archive is not None:
+        if len(archive.infolist()) != len(assets) or set(archive.namelist()) != set(assets):
+          raise ValueError('widget archive members mismatch')
+      for rel, metadata in assets.items():
+        dest = root / rel
+        dest.resolve().relative_to(root.resolve())
+        if archive is None:
+          with dest.open('rb') as f:
+            _widget_bytes(f, *metadata)
+          continue
+        info = archive.getinfo(rel)
+        if (info.orig_filename != rel or info.file_size != metadata[2] or info.compress_size != info.file_size
+            or info.compress_type != zipfile.ZIP_STORED):
+          raise ValueError('invalid widget archive member')
+        with archive.open(info) as f, tempfile.NamedTemporaryFile(dir=work, delete=False) as staged_file:
+          staged_file.write(_widget_bytes(f, *metadata))
+        staged.append((Path(staged_file.name), dest))
+  except (zipfile.BadZipFile, gzip.BadGzipFile, EOFError, zlib.error, RuntimeError) as exc:
+    raise ValueError('invalid widget archive') from exc
+  return staged
+
+
 def backup(db_path, out=None, keep=14):
   """Copy a live WAL database with the sqlite3 backup API, then rotate."""
   db_path = Path(db_path)
@@ -113,6 +178,8 @@ def backup(db_path, out=None, keep=14):
     raise ValueError('backup target must differ from the live database')
   fd, temp = tempfile.mkstemp(dir=target.parent)
   os.close(fd)
+  widget_temp = Path(temp + '.widgets.zip')
+  widget_archive = Path(str(target) + '.widgets.zip')
   src = sqlite3.connect(str(db_path))
   dst = sqlite3.connect(temp)
   try:
@@ -123,6 +190,7 @@ def backup(db_path, out=None, keep=14):
       src.backup(dst)
       dst.execute('PRAGMA journal_mode=DELETE')
       dst.execute('CREATE TABLE backup_image_bytes (id INTEGER PRIMARY KEY, content BLOB NOT NULL)')
+      _pack_widgets(dst, db_path.parent / 'attachments', widget_temp)
       assets = list(_assets(dst))
       bound = {r[0] for r in dst.execute('SELECT attachment_id FROM message_attachments')} if assets else set()
       def pack(aid, rel, digest):
@@ -152,8 +220,14 @@ def backup(db_path, out=None, keep=14):
     if ok != 'ok':
       raise RuntimeError(f'backup integrity check failed: {ok}')
     dst.close()
+    has_widgets = widget_temp.exists()
+    if has_widgets:
+      os.replace(widget_temp, widget_archive)
     os.replace(temp, target)
+    if not has_widgets:
+      widget_archive.unlink(missing_ok=True)
   finally:
+    widget_temp.unlink(missing_ok=True)
     dst.close()
     src.close()
     Path(temp).unlink(missing_ok=True)
@@ -162,8 +236,12 @@ def backup(db_path, out=None, keep=14):
     snaps = sorted(rotate_dir.glob('lyra-*.sqlite'))
     for old in snaps[:-keep]:
       old.unlink()
+      Path(str(old) + '.widgets.zip').unlink(missing_ok=True)
       removed.append(old.name)
-  return {'backup': str(target), 'integrity': ok, 'rows': row_counts(target), 'rotated': removed}
+  result = {'backup': str(target), 'integrity': ok, 'rows': row_counts(target), 'rotated': removed}
+  if result['rows'].get('widget_bundles'):
+    result['widget_archive'] = str(widget_archive)
+  return result
 
 
 def _restored_memory_high(conn):
@@ -359,6 +437,7 @@ def restore(src, db_path, force=False, *, memory_id_floor=None):
         recovery['memory_id_high'] = high
       packed = staged_db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_image_bytes'").fetchone()
       root = db_path.parent / 'attachments'
+      widgets = _restore_widgets(staged_db, root, src, work, packed=bool(packed))
       for aid, rel, digest in _assets(staged_db):
         target = _asset_path(root, rel)
         row = staged_db.execute('SELECT content FROM backup_image_bytes WHERE id=?', (aid,)).fetchone() if packed else None
@@ -390,7 +469,7 @@ def restore(src, db_path, force=False, *, memory_id_floor=None):
     finally:
       staged_db.close()
     try:
-      _install_with_avatars(staged, db_path, staged_avatars, Path(work))
+      _install_with_assets(staged, db_path, staged_avatars + widgets, Path(work))
     except RollbackIncomplete:
       keep_work = True                   # it holds the only copies of the files not put back
       raise
@@ -409,20 +488,20 @@ class RollbackIncomplete(RuntimeError):
   """A failed restore could not put every file back; the work directory keeps their copies."""
 
 
-def _install_with_avatars(staged, db_path, avatars, work):
-  """Install the restored avatar files, then the database, as one step.
+def _install_with_assets(staged, db_path, assets, work):
+  """Install staged avatars and widget bundles, then the database, as one step.
 
-  Until the database swap commits, any failure puts the avatar files back as they were
+  Until the database swap commits, any failure puts the files back as they were
   (operator-named files are mutable; the replaced copies wait in `work`) and re-raises.
   Once it commits nothing here rolls back: the aside copies are left for the caller's cleanup.
   """
   undo = []
   try:
-    for i, (src, target) in enumerate(avatars):
-      target.parent.mkdir(mode=0o700, exist_ok=True)
+    for i, (src, target) in enumerate(assets):
+      target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
       aside = None
       if target.exists():
-        aside = work / f'avatar-aside-{i}'
+        aside = work / f'asset-aside-{i}'
         os.replace(target, aside)
       undo.append((target, aside))
       os.replace(src, target)

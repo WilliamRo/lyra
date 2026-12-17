@@ -61,7 +61,8 @@
 @media (max-width: 479px) {
   .conv-header.is-group { gap: .125rem; padding-inline: .25rem; }
   /* The subtitle can use the space beneath the avatar as well as the title. */
-  .conv-header .gs-mobile { display: grid; grid-template-columns: auto 1fr; gap: 0 .375rem; }
+  .conv-header .gs-mobile { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 .375rem; }
+  .conv-header .task-badge-btn + .gs-mobile { grid-template-columns: minmax(0, 1fr); }
   .gs-mobile .conv-who { display: contents; }
   .gs-mobile .who-sub { grid-column: 1 / -1; }
 }

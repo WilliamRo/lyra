@@ -32,7 +32,7 @@
 
 import base64
 import http.client
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 import re
@@ -53,6 +53,7 @@ HERE = Path(__file__).resolve().parent
 SERVER = HERE.parents[1]
 sys.path.insert(0, str(SERVER))
 
+from browser_fixtures import BrowserHTTPServer, bind_for_chrome  # noqa: E402
 from lyra_server import config  # noqa: E402
 from lyra_server.core import Lyra  # noqa: E402
 from lyra_server.web import LyraHTTPServer  # noqa: E402
@@ -119,7 +120,7 @@ class SeededBoard:
     self.settings = config.validate(config.load(env=env))
     self.app = Lyra(self.settings)
     self.app.init_admin('owner', PASSWORD, display_name='Owner')
-    self.httpd = LyraHTTPServer(self.app)
+    self.httpd = bind_for_chrome(LyraHTTPServer, self.app)
     self.settings.port = self.httpd.server_address[1]
     self.base = f'http://127.0.0.1:{self.settings.port}'
     self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
@@ -604,7 +605,7 @@ class QAState:
     self.expected = set()   # paths with injected failures or stalls (their console noise is expected)
 
 
-  def hold_next(self, path, timeout=30, query_re=None, method=None):
+  def hold_next(self, path, timeout=30, query_re=None, method=None, seen=None):
     """Hold the next response body for `path` after the server produced it; set the event to release.
 
     query_re (a full-match regular expression for the query) and method narrow it to one request, so a
@@ -612,7 +613,7 @@ class QAState:
     the one held by accident."""
     ev = threading.Event()
     with self.lock:
-      self.hold.append({'path': path, 'count': 1, 'event': ev, 'timeout': timeout,
+      self.hold.append({'path': path, 'count': 1, 'event': ev, 'timeout': timeout, 'seen': seen,
                         'query_re': re.compile(query_re) if query_re else None, 'method': method})
     return ev
 
@@ -781,7 +782,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     if failing:
       if failing.get('event'):
         failing['event'].wait(failing['timeout'])
-      self._json(failing['status'], {'error': 'qa_injected', 'message': f"QA injected {failing['status']}"})
+      self._json(failing['status'], failing.get('body') or {'error': 'qa_injected', 'message': f"QA injected {failing['status']}"})
       entry['end'], entry['status'] = time.monotonic(), failing['status']
       return
     stalling = self.qa.take(self.qa.stall, u.path)
@@ -904,6 +905,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
       # release, so this response resolves after any newer request for the same resource.
       self.wfile.flush()
       entry['held'] = True
+      if holding.get('seen') is not None:
+        holding['seen'].set()
       holding['event'].wait(holding['timeout'])
       entry['held'] = False
     self.wfile.write(payload)
@@ -912,22 +915,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
   do_HEAD = do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _forward
 
 
-class _QuietServer(ThreadingHTTPServer):
-  daemon_threads = True
-
-  def handle_error(self, request, client_address):
-    # Browsers drop idle keep-alive connections at will; only report real handler errors.
-    if isinstance(sys.exc_info()[1], OSError):
-      return
-    super().handle_error(request, client_address)
-
-
 class QAProxy:
   def __init__(self, board, *, browser_auth=False):
     self.qa = QAState()
     handler = type('BoundProxy', (_ProxyHandler,), {'board': board, 'sse': set(), 'sse_lock': threading.Lock(),
                                                     'qa': self.qa, 'browser_auth': browser_auth})
-    self.httpd = _QuietServer(('127.0.0.1', 0), handler)
+    self.httpd = bind_for_chrome(BrowserHTTPServer, ('127.0.0.1', 0), handler)
     self.base = f'http://127.0.0.1:{self.httpd.server_address[1]}'
     threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
 

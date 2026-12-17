@@ -340,6 +340,7 @@ class AcpSession:
       raise RpcError(-32601)
     if not self._active or params.get('sessionId') != self.session_id:
       return {'outcome': {'outcome': 'cancelled'}}
+    self.last_update = time.monotonic()
     self._flush_reply_text()
     raw_call = params.get('toolCall', {})
     call = dict(raw_call) if isinstance(raw_call, dict) else {}
@@ -850,10 +851,11 @@ class AcpSession:
     self._opening_commands = None
     self._opening_config_options = None
     self._opening_mode = None
-    if self.connection is not None:
-      await self.connection.close()
+    conn = self.connection
     self.connection = None
     self._awaiting_prompt_after_load = False
+    if conn is not None:
+      await conn.close()
 
   async def close(self):
     self._launch = None

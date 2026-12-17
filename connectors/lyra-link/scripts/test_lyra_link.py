@@ -29,6 +29,46 @@ import lyra_link
 from lyralib import account, activity, client, daemon, link, model_adapter, procwatch, questions, status, store, stream, telemetry  # noqa: E402,E501
 from lyralib.client import LyraError  # noqa: E402
 
+_LOOPBACK_TLS_CERT_B64 = (
+      'LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSURKVENDQWcyZ0F3SUJBZ0lVUWNQa3RqMm10VHc2RjdmSUxwUE42UDVHRUUwd0RRWUpLb1'
+      'pJaHZjTkFRRUwKQlFBd0ZERVNNQkFHQTFVRUF3d0piRzlqWVd4b2IzTjBNQjRYRFRJMk1USXhOekEzTlRjeU4xb1hEVE0yTVRJeApOREEzTlRj'
+      'eU4xb3dGREVTTUJBR0ExVUVBd3dKYkc5allXeG9iM04wTUlJQklqQU5CZ2txaGtpRzl3MEJBUUVGCkFBT0NBUThBTUlJQkNnS0NBUUVBc2Y2TW'
+      'dxd0ZPaG5rS1RNUXdFMFdyaExzVXp3bVNpTHZYajBERWF1OVAxTHEKb0ZndnNYZHpNb2Y2dmEzU0Q3ZmU0QWhlYWZwdEJBcW9rc1l6UC90VjJ5'
+      'ZWRkajJWeGlNN1Zad3J1UFZia1VlYQp6eldVa2RTUGtkQjh5aXJFYUo1SHFxK1JUZHZ1Y09vQmx6MWxzWDRKTzc5NDB2ODJBTTNITzNPVk50Wj'
+      'ZaaFBuClBhUU9Hc21ab2VFQkJ6MmVqMjZIUjlYVEhQeThJTVArcFlUTDV6OGZNT011OWR5NUY1dlVLdkplTDRQWTA3OW4KOTh5SCtIT2ZOSG50'
+      'QklNT1JRVm5ReTNmdWJhVFQ5dXd1NmpPbmR4eXBwQk16V293cGNIMGFwTllVSmE4Y0krcgpMUTBtVlRVcGRvNWZRKzRqbXRBVmZLMFB4eE1FSz'
+      'Nkb1lXeC9LSEVOcVFJREFRQUJvMjh3YlRBZEJnTlZIUTRFCkZnUVVhUHB5eUl6QnFpZUxjSEd0ZWF3VCt1WU11VW93SHdZRFZSMGpCQmd3Rm9B'
+      'VWFQcHl5SXpCcWllTGNIR3QKZWF3VCt1WU11VW93RHdZRFZSMFRBUUgvQkFVd0F3RUIvekFhQmdOVkhSRUVFekFSaHdSL0FBQUJnZ2xzYjJOaA'
+      'piR2h2YzNRd0RRWUpLb1pJaHZjTkFRRUxCUUFEZ2dFQkFLcUlCekU3NmFXRmF3SEFVSUNiSHdhMkxpK1FRV2tzClRzZkhUTzdyaUFhYTlTNitn'
+      'd1E0V3NBWUR2ZTV6N3l2dlhrWU1la2o5UzBKcWJvK2VleXhRTU94RTRPRVQwdzcKajlvaldLcUxrYVY5YWNwd01vdllRR2V4cENaZ0JpaDFwTU'
+      '9RT2txN051amJhVGdUWnNnZytTcFJGTDMzUGJTdgpCc2kyWWgwUllOSmVuZURWeE4rSDJJZEw3RDRnNUtmbUhvTUZ6YytPTTNQRmFlaWc3c0ZQ'
+      'NVF3ZnF4ZVRHdWV1CnhvNWxCbWVIWHhrNHViRFExMDNTeUhINXVuTHYxNWlzcU45ZWVDenh6RkQ5M2ZHa0NCSkY5WTBQTUhXMzJINDYKOUc1dW'
+      'JPSW5TUWIyOVU2N0VxZjFxOTBEdWk4aUpCaWlHRUEyeXdhbjZOYXNOT3FtRmJhMWplRT0KLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo='
+  )
+_LOOPBACK_TLS_KEY_B64 = (
+      'LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JSUV2UUlCQURBTkJna3Foa2lHOXcwQkFRRUZBQVNDQktjd2dnU2pBZ0VBQW9JQkFRQ3gvb3'
+      'lDckFVNkdlUXAKTXhEQVRSYXVFdXhUUENaS0l1OWVQUU1ScTcwL1V1cWdXQyt4ZDNNeWgvcTlyZElQdDk3Z0NGNXArbTBFQ3FpUwp4ak0vKzFY'
+      'Yko1MTJQWlhHSXp0Vm5DdTQ5VnVSUjVyUE5aU1IxSStSMEh6S0tzUm9ua2VxcjVGTjIrNXc2Z0dYClBXV3hmZ2s3djNqUy96WUF6Y2M3YzVVMj'
+      'FucG1FK2M5cEE0YXlabWg0UUVIUFo2UGJvZEgxZE1jL0x3Z3cvNmwKaE12blB4OHc0eTcxM0xrWG05UXE4bDR2ZzlqVHYyZjN6SWY0YzU4MGVl'
+      'MEVndzVGQldkRExkKzV0cE5QMjdDNwpxTTZkM0hLbWtFek5hakNsd2ZScWsxaFFscnh3ajZzdERTWlZOU2wyamw5RDdpT2EwQlY4clEvSEV3UX'
+      'JkMmhoCmJIOG9jUTJwQWdNQkFBRUNnZ0VBQXQ4Vm9yVUdONC83M1l0SW1hV1V1Rld2VU05dldiSlRGTHpjdkEvK2MxTlIKM0NqWUNoK2djTi8v'
+      'TkVpbDB5R1crNXUrOUN3NVRuK2loUTJqL1lQL09GUWRCdStLNTBHaHZ5bVFEZ0dOU3R4eQpHNllrWWE3aGF3dUhPOWF4U1BQR3ViTHYzK2Jzbz'
+      'Q4dTIrTCtiVHpZaHNsNXVFT3NPaHFYdkhhS29YSVgwdVkzCjZJWjc2azVNMFlTSjZ5c2dURlR0NkViRXN6a3JMYng4dGNlbVJMVnRSS2w4S2dT'
+      'SlJVcUdwS1ZJSTg2TzJZR24KM09uNEV1U0hSWkVMVXZJQWhLU3VXOGpWK1BRYUZuOWJSa3BzOVNQbzZWeHBlMW1Db285Um5ob0kxdmNJeTFtOA'
+      'p1UWd3SzVqSTFSOGdZWndYTUtJK2dHTm1zSDFpTmFvR0NJUGNTR0w4NFFLQmdRRGNMMDVWNUwrUDBBaUFQUVlGCjRXTUhVNko5UUYvL3M2V01L'
+      'a3FnczVFUnloMHhDWXB1Z2QrbWxrejJZV2JDdWZTRnkrWGxxVjFGRzZLQnpHMWoKNEkydWthSFF4S0tzdTd6TnVNMmRTeFRYaW02cFlXSGQxYz'
+      'ZPYnVKVUwvbXdBMjdjMXFHN09VWWpCTGJxaVRqcApzeTF3bWczNjVBZFFtaU5aaE0wclQ5UnZrUUtCZ1FETzhtVGVHSkU5KytRa0gwSFZ0VytC'
+      'VzE2QWltQzFxMTVpCmI0UitTaGRFU041ZWFoQTlNQ1dsR0RTZkRUUDlzSlVabXFpMTFhRnJrWWYyc1dDT05YSFpZL1NaZ3RUUVZxR1QKUUc2SX'
+      'FKYk5lQys0YkxOR3Y3MGQyR3h4NEZzKzBadU5VYWl3MWhhQ3ZwdnpNR1REa1BkTWlKSGR4RGRNWjg1SwpMUmtyOUdSZ21RS0JnRFd5dDhrTTI0'
+      'Y0lOanFJSjJMaHY5UDJtcWN2UHZwT1pxNVRWaFh4RlEwZ25KUHIvcjNLCm9LK3c4aDRZVFFacWNXNzc5aHBYZnE2dSthZnNJalY4ZXpFNnhScj'
+      'BDYlJVcU13SEtPWVdmSVBBZUJLSTlHUTAKazRaN0ZtbHZ0ZFl1VUNnOWsvM2tEdTNWWllLM2FwRGNLTlhRVEY2R3BCNE5LVmZZb216UXNEOXhB'
+      'b0dBZk5JMQpSc1NZcmtORlN3aFRaRHhvUWlURExsTEluQ3I5NWUrUGdjRGNvY0kxNWNxaGV0YVVqaXk0YUlyRkppb2c5RzJWCmZ2K1l1bEh3S1'
+      'RxNW0yemUrNWxQaWx3Z1VuMCtQWnZxVDZFb1BFeFd0QzFVUU1NYnBXbkpseklVdHlJa2FhdXMKVE9VRWROM1ZJR3k3Q2o1Zyt4ZVFxNnRURTFH'
+      'MVdvWXpIWkR1RGxrQ2dZRUFseVZtWGV0RjM4ekZXZmg4VnBNUgpGdGFwc3hnSnM0SnpxNFV2Rmljb0RUcVQyUFAzRHBULzcrRW95NlNOMUtzQX'
+      'BoVGxWVGZ1NUN3QUNSc0l3STlmCmx3bjgvZ2F2bFBaUGdLbmVjZmV4SkJGelNvcG1JVHZaTDJWZTdlZmgzaFpTSHBybFNhdStMYlFSdHlnTkJZ'
+      'RFcKUFRqckk3QXVGM3g2K3p5aGFlbVFMY2s9Ci0tLS0tRU5EIFBSSVZBVEUgS0VZLS0tLS0K'
+  )
+
 SELF = os.getpid()
 
 
@@ -63,6 +103,15 @@ class ManagedTurnTests(Base):
     with patch.object(lyra_link, '_client', return_value=self.client), patch.object(lyra_link, 'out'), \
          patch.object(sys, 'stdin', io.StringIO('handoff')):
       return lyra_link.main([cmd, self.handle, *args])
+
+  def test_widget_commands_share_post_budget(self):
+    self.assertEqual(self.call('widget-send', '--conversation', '4', '--title', 'Draft', '--summary', 'Ready',
+                               '--mode', 'static', '--html-file', str(Path(self.tmp) / 'missing')), 1)
+    self.assertEqual(self.call('widget-action', '--message', '19', '--action', 'vote',
+                               '--expected-rev', '2', '--client-action-id', 'first'), 0)
+    self.assertEqual(self.call('widget-send', '--conversation', '4'), 1)
+    self.client.widget_send.assert_not_called()
+    self.client.widget_action.assert_called_once()
 
   def test_scope_batch_reply_and_one_handoff(self):
     for mid in (16, 17):
@@ -173,6 +222,21 @@ class ManagedTurnTests(Base):
     else:
       self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
+
+  def test_read_limit_and_accepted_read_note(self):
+    access = self.guard.cli_access(self.root, self.handle)
+    for index in range(4):
+      access.account('read', {'query': index})
+    with self.assertRaisesRegex(RuntimeError, r'remaining_reads: 0/4 remaining'):
+      access.account('read', {'query': 4})
+    self.start()
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+      self.assertEqual(self.call('conversations'), 0)
+    self.assertIn('read budget 1/4 used (3/4 remaining)', err.getvalue())
+    self.assertEqual(self.guard.snapshot(self.root)['reads'], 1)
+    for name in ('task-timeline', 'task-get', 'skill', 'ci-status', 'diary'):
+      self.assertNotIn(name, lyra_link.TURN_READS)
 
 class ActivityTests(Base):
 
@@ -869,18 +933,33 @@ class ModelAdapterTests(Base):
     cfg = {'switch_cmd': self.slow_switch(marker)}
     mc = model_adapter.ModelControl('worker', cfg, discover=lambda cfg, **kw: dict(self.OFFERED),
                                     turn_lock=lambda: activity.turn_lock(SELF))
-    real_wait = subprocess.Popen.wait
+    started = []
+    real_popen = subprocess.Popen
+    class TrackedPopen(real_popen):
+      def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        started.append(self)
+    real_wait = real_popen.wait
     def interrupted(proc, timeout=None):
       if timeout == model_adapter.SWITCH_TIMEOUT_SEC + model_adapter.RUNNER_GRACE_SEC:
         raise KeyboardInterrupt('controller stopped while the hook runs')
       return real_wait(proc, timeout)
-    with patch.object(subprocess.Popen, 'wait', interrupted):
+    with patch.object(subprocess, 'Popen', TrackedPopen), patch.object(real_popen, 'wait', interrupted):
       with self.assertRaises(KeyboardInterrupt):
         mc.after_checkin(FakeModelClient(), self.directive('mc_unwind'), busy=False, sent_catalog=False)
     self.assertFalse(marker.exists())
     # i. The parent only closed its descriptor: the runner still holds the gate, so a prompt waits.
     self.prompt_hook()
     self.assertEqual(marker.read_text(encoding='utf-8'), 'x')
+    for proc in started:
+      try:
+        proc.wait(timeout=10)
+      except Exception:
+        try:
+          proc.kill()
+          proc.wait(timeout=5)
+        except Exception:
+          pass
 
   def test_a_replacement_request_never_overtakes_a_running_switch(self):
     result = Path(self.tmp) / 'mc_A.result'
@@ -1205,6 +1284,138 @@ class StatusTests(unittest.TestCase):
     self.assertEqual(status.read('/nonexistent/file.json'), ({}, None))
 
 
+class WidgetCommandTests(Base):
+  def setUp(self):
+    super().setUp()
+    self.addCleanup(shutil.rmtree, self.tmp, True)
+
+  def command(self, cmd, flags, data=None):
+    api = client.Client('http://127.0.0.1')
+    with patch.object(lyra_link, '_client', return_value=api), patch.object(lyra_link, 'out'), \
+         patch.object(sys, 'stdin', io.StringIO(json.dumps(data))), patch.object(api, 'request') as request:
+      self.assertEqual(lyra_link.main([cmd, 'writer', *flags.split()]), 0)
+      request.assert_called_once()
+      return request.call_args
+
+  def test_send_and_read(self):
+    data = {'private_states': {'2': {'note': 'mine'}}, 'html': '<p>Sample</p>'}
+    call = self.command('widget-send', '--conversation 4 --stdin --title Sample --summary Ready --mode live', data)
+    self.assertEqual(call.args, ('POST', '/api/v1/conversations/4/widgets',
+                                 dict(data, title='Sample', summary='Ready', mode='live')))
+    self.assertEqual(self.command('widget-state', '--message 9 --mine').args, ('GET', '/api/v1/messages/9/widget'))
+
+  def test_patch(self):
+    data = {'public': {'n': 1}, 'private_states': {'2': None}}
+    flags = '--message 9 --expected-rev 4 --stdin --ack-action 1 --ack-action 2 --reject-action 3:late --end --summary Done'
+    call = self.command('widget-state', flags, data)
+    self.assertEqual(call.args, ('PATCH', '/api/v1/messages/9/widget', dict(
+      data, expected_rev=4, ack_actions=[1, 2], reject_actions=[{'id': 3, 'reason': 'late'}], ended=True, summary='Done')))
+    self.assertEqual(call.kwargs, {'retries': 0})
+
+  def test_patch_bundle_from_file_or_upload(self):
+    html = '<p>Example Δ</p>\r\n'
+    path = Path(self.tmp) / 'v2 file.html'
+    path.write_bytes(html.encode('utf-8'))
+    api = client.Client('http://127.0.0.1')
+    with patch.object(lyra_link, '_client', return_value=api), patch.object(lyra_link, 'out'), \
+         patch.object(sys, 'stdin', io.StringIO('{"public":{"v":2}}')), patch.object(api, 'request') as request:
+      args = ['widget-state', 'writer', '--message', '9', '--expected-rev', '4']
+      self.assertEqual(lyra_link.main([*args, '--stdin', '--html', str(path)]), 0)
+      request.assert_called_once_with('PATCH', '/api/v1/messages/9/widget',
+                                      dict(expected_rev=4, public={'v': 2}, html=html), retries=0)
+    call = self.command('widget-state', '--message 9 --expected-rev 5 --upload-id 17')
+    self.assertEqual(call.args, ('PATCH', '/api/v1/messages/9/widget', dict(expected_rev=5, upload_id=17)))
+    self.assertEqual(call.kwargs, {'retries': 0})
+
+  def test_patch_bundle_rejects_read_mode_and_conflicting_sources(self):
+    api = client.Client('http://127.0.0.1')
+    with contextlib.redirect_stderr(io.StringIO()), patch.object(lyra_link, '_client', return_value=api), \
+         patch.object(api, 'request') as request, contextlib.redirect_stdout(io.StringIO()):
+      cmd = ['widget-state', 'writer', '--message', '9']
+      for source in (['--html', 'ignored'], ['--upload-id', '10']):
+        self.assertEqual(lyra_link.main([*cmd, '--mine', *source]), 1)
+        with patch.object(sys, 'stdin', io.StringIO('{"html":"v2"}')):
+          self.assertEqual(lyra_link.main([*cmd, '--expected-rev', '1', '--stdin', *source]), 1)
+      with self.assertRaises(SystemExit):
+        lyra_link.main([*cmd, '--expected-rev', '1', '--html', 'ignored', '--upload-id', '10'])
+      with self.assertRaises(ValueError):
+        api.widget_state(9, dict(expected_rev=1, html='v2', upload_id=10))
+      request.assert_not_called()
+
+  def test_submit_and_reject(self):
+    call = self.command('widget-action', '--message 9 --expected-rev 4 --action save --client-action-id x --stdin', {'n': 2})
+    self.assertEqual(call.args, ('POST', '/api/v1/messages/9/widget/actions',
+                                 dict(expected_rev=4, action='save', client_action_id='x', payload={'n': 2})))
+    self.assertEqual(self.command('widget-reject', '--message 9 --action-id 8 --reason stale').args,
+                     ('POST', '/api/v1/messages/9/widget/actions/8/reject', {'reason': 'stale'}))
+
+  def test_private_flags_unavailable(self):
+    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+      lyra_link.main(['widget-state', 'writer', '--message', '9', '--expected-rev', '1', '--private-states', '{}'])
+
+
+class AvatarTargetTests(Base):
+  def setUp(self):
+    super().setUp()
+    self.addCleanup(shutil.rmtree, self.tmp, True)
+    self.api = client.Client('http://127.0.0.1')
+    self.path = '/api/v1/agent/avatar'
+    self.picture = Path(self.tmp) / 'picture.png'
+    self.picture.write_bytes(b'fixture')
+
+  def run_avatar(self, *args):
+    with patch.object(lyra_link, '_client', return_value=self.api), patch.object(lyra_link, 'out') as emit:
+      rc = lyra_link.main(['avatar', '--handle', 'artist', *args])
+      return rc, emit.call_args.args[0]
+
+  def test_single_selector_on_every_write(self):
+    for flags, query in (([], ''), (['--target', '@peer'], '?target_handle=%40peer'),
+                         (['--project', '9223372036854775807'], '?project_id=9223372036854775807')):
+      with self.subTest(flags=flags), patch.object(self.api, 'request', return_value={'ok': True}) as req:
+        path = self.path + query
+        self.assertEqual(self.run_avatar(*flags, '--icon', 'leaf', '--color', 'red'), (0, {'ok': True}))
+        req.assert_called_once_with('PATCH', path, {'icon': 'leaf', 'color': 'red'}, retries=0)
+        req.reset_mock()
+        self.assertEqual(self.run_avatar(*flags, '--reset'), (0, {'ok': True}))
+        req.assert_called_once_with('DELETE', path, retries=0)
+        req.reset_mock()
+        self.assertEqual(self.run_avatar(*flags, '--image', str(self.picture)), (0, {'ok': True}))
+        self.assertEqual(req.call_count, 2)
+        self.assertEqual(req.call_args_list[0].args, ('GET', '/api/v1/attachments/limits'))
+        req.assert_called_with('POST', path, raw_body=b'fixture', retries=0,
+                               headers={'Content-Type': 'application/octet-stream'})
+
+  def test_invalid_selectors_fail_before_io(self):
+    with patch.object(self.api, 'request') as req:
+      for value in (None, True, False, 0, -1, 1.0, '1', 2**63, [], {}):
+        with self.subTest(value=value), self.assertRaises(ValueError):
+          self.api.update_avatar(project_id=value, image=self.picture)
+      with self.assertRaises(ValueError):
+        self.api.update_avatar(project_id=1, target_handle='peer', reset=True)
+      for value in ('', '0', '01', '-1', '+1', ' 1', '1.0', '1_0', '１２', '1&target_handle=x', str(2**63)):
+        self.assertEqual(self.run_avatar('--project', value, '--reset')[0], 1, value)
+      for key in ('--target', '--project'):
+        self.assertEqual(self.run_avatar(key, '1', key, '2', '--icon', 'sun')[0], 1)
+      self.assertEqual(self.run_avatar('--target', '', '--reset')[0], 1)
+      with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+        self.run_avatar('--target', 'peer', '--project', '1', '--reset')
+      req.assert_not_called()
+
+  def test_old_server_refusal_never_retries_as_self(self):
+    def old_server(method, path, *args, **kwargs):
+      if method == 'GET':
+        return {'max_avatar_bytes': 100}
+      raise LyraError(422, 'avatar_fields_only', 'only one target_handle is allowed')
+    for operation in (['--icon', 'sun'], ['--reset'], ['--image', str(self.picture)]):
+      with patch.object(self.api, 'request', side_effect=old_server) as req:
+        code, result = self.run_avatar('--project', '9', *operation)
+        self.assertEqual((code, result['status'], result['error']), (1, 422, 'avatar_fields_only'))
+        writes = [c for c in req.call_args_list if c.args[0] != 'GET']
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0].args[1], self.path + '?project_id=9')
+        self.assertEqual(writes[0].kwargs['retries'], 0)
+
+
 class ClientTests(unittest.TestCase):
 
   def test_charter_commands_show_and_edit_deprecation_aliases(self):
@@ -1248,6 +1459,524 @@ class ClientTests(unittest.TestCase):
         with self.subTest(path=path):
           self.assertIs(call(), request.return_value)
           request.assert_called_with('GET', '/api/v1' + path)
+
+  def test_claim_control_wait_timeouts_and_wall_clock_jump_detection(self):
+    api = client.Client('http://127.0.0.1')
+    api.request = Mock(return_value={})
+    api.claim(wait=2)
+    self.assertEqual(api.request.call_args, unittest.mock.call(
+      'POST', '/api/v1/deliveries/claim?wait=2', timeout=7, retries=0))
+    api.claim(wait=0, limit=3, coalesce_conv=True)
+    self.assertEqual(api.request.call_args, unittest.mock.call(
+      'POST', '/api/v1/deliveries/claim?wait=0&limit=3&coalesce_conv=1', timeout=5, retries=0))
+    api.control_wait(wait=2, cursor='st_1:queued')
+    self.assertEqual(api.request.call_args, unittest.mock.call(
+      'GET', '/api/v1/me/control/wait?wait=2&cursor=st_1%3Aqueued', timeout=7, retries=0))
+
+    with patch('lyralib.client.time.time', side_effect=[1000.0, 5000.0, 5000.0]), \
+         patch('lyralib.client.time.monotonic', side_effect=[50.0, 52.0, 52.0]):
+      jump_api = client.Client('http://127.0.0.1')
+      delta = jump_api.clock_jump()
+      self.assertGreater(delta, 3000.0)
+      self.assertEqual(jump_api.clock_jump_count, 1)
+      self.assertEqual(jump_api.clock_jump(), 0.0)
+      self.assertEqual(jump_api.clock_jump_count, 1)
+
+    # Equal wall-clock and monotonic advances are ordinary awake gaps for Client: no false wake.
+    with patch('lyralib.client.time.time', side_effect=[2000.0, 2600.0]), \
+         patch('lyralib.client.time.monotonic', side_effect=[1000.0, 1600.0]):
+      sleep_api = client.Client('http://127.0.0.1')
+      self.assertEqual(sleep_api.clock_jump(), 0.0)
+      self.assertEqual(sleep_api.clock_jump_count, 0)
+
+  def test_awake_six_second_request_does_not_trigger_client_jump_or_abort(self):
+    import http.server
+    import socketserver
+    import threading
+    state = {'wall': 1000.0, 'mono': 500.0}
+    class Handler(http.server.BaseHTTPRequestHandler):
+      def do_GET(self):
+        # Ordinary awake latency >= 6s in both clocks must not be treated as a sleep gap.
+        state['wall'] += 6.0
+        state['mono'] += 6.0
+        payload = b'{"ok": true}'
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+      def log_message(self, *args):
+        pass
+    class Server(socketserver.ThreadingTCPServer):
+      daemon_threads = True
+      allow_reuse_address = True
+    server = Server(('127.0.0.1', 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+      fake_time = SimpleNamespace(
+        time=lambda: state['wall'], monotonic=lambda: state['mono'],
+        sleep=time.sleep,
+      )
+      with patch('lyralib.client.time', fake_time):
+        api = client.Client(f'http://127.0.0.1:{server.server_address[1]}')
+        self.assertEqual(api.request('GET', '/api/v1/me', retries=0), {'ok': True})
+        self.assertEqual(api.clock_jump_count, 0)
+        self.assertEqual(api.clock_jump(), 0.0)
+        self.assertEqual(api.clock_jump_count, 0)
+    finally:
+      server.shutdown()
+      server.server_close()
+
+  def test_retire_stale_io_aborts_blocked_request_promptly(self):
+    import http.server
+    import socketserver
+    import threading
+    ready = threading.Event()
+    release = threading.Event()
+    requests = []
+    class Handler(http.server.BaseHTTPRequestHandler):
+      def do_POST(self):
+        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        requests.append(self.path)
+        if len(requests) == 1:
+          ready.set()
+          release.wait(timeout=4.0)
+          return
+        payload = b'{}'
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+      def log_message(self, *args):
+        pass
+    class Server(socketserver.ThreadingTCPServer):
+      daemon_threads = True
+      allow_reuse_address = True
+    server = Server(('127.0.0.1', 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+      api = client.Client(f'http://127.0.0.1:{server.server_address[1]}')
+      result = []
+      def blocked():
+        try:
+          api.claim(wait=2)
+          result.append(('ok', None))
+        except Exception as exc:
+          result.append(('error', type(exc).__name__, getattr(exc, 'status', None)))
+      caller = threading.Thread(target=blocked)
+      caller.start()
+      self.assertTrue(ready.wait(2.0))
+      started = time.monotonic()
+      self.assertGreaterEqual(api.retire_connections(), 1)
+      caller.join(timeout=2.0)
+      self.assertFalse(caller.is_alive())
+      self.assertLess(time.monotonic() - started, 2.0)
+      self.assertEqual(result, [('error', 'LyraError', 0)])
+      # The recreated opener handles the next request normally.
+      self.assertEqual(api.claim(wait=0), {})
+      self.assertEqual(requests, ['/api/v1/deliveries/claim?wait=2', '/api/v1/deliveries/claim?wait=0'])
+    finally:
+      release.set()
+      server.shutdown()
+      server.server_close()
+
+  def test_loopback_https_request_uses_tracked_handler(self):
+    import base64
+    import http.server
+    import socketserver
+    import ssl
+    import tempfile
+    import threading
+    payload = b'{"ok": true}'
+    class Handler(http.server.BaseHTTPRequestHandler):
+      def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+      def log_message(self, *args):
+        pass
+    class Server(socketserver.ThreadingTCPServer):
+      daemon_threads = True
+      allow_reuse_address = True
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp = Path(tmp)
+      cert_file, key_file = tmp / 'cert.pem', tmp / 'key.pem'
+      cert_file.write_bytes(base64.b64decode(_LOOPBACK_TLS_CERT_B64))
+      key_file.write_bytes(base64.b64decode(_LOOPBACK_TLS_KEY_B64))
+      server = Server(('127.0.0.1', 0), Handler)
+      ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+      ctx.load_cert_chain(str(cert_file), str(key_file))
+      server.socket = ctx.wrap_socket(server.socket, server_side=True)
+      worker = threading.Thread(target=server.serve_forever, daemon=True)
+      worker.start()
+      try:
+        api = client.Client(f'https://127.0.0.1:{server.server_address[1]}', ca_bundle=str(cert_file))
+        self.assertEqual(api.request('GET', '/api/v1/me'), {'ok': True})
+        self.assertEqual(api.request('GET', '/api/v1/me', retries=0), {'ok': True})
+      finally:
+        server.shutdown()
+        server.server_close()
+
+  def test_retire_connections_aborts_preheader_and_partial_body_http_and_https(self):
+    import base64
+    import http.server
+    import socketserver
+    import ssl
+    import tempfile
+    import threading
+    for tls in (False, True):
+      for partial in (False, True):
+        with self.subTest(tls=tls, partial=partial):
+          ready = threading.Event()
+          release = threading.Event()
+          class Handler(http.server.BaseHTTPRequestHandler):
+            def _wait(self):
+              self.rfile.read(int(self.headers.get('Content-Length', 0) or 0))
+              if partial:
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', '100')
+                self.end_headers()
+                self.wfile.write(b'{"partial":')
+                self.wfile.flush()
+              ready.set()
+              release.wait(timeout=4.0)
+              if partial:
+                try:
+                  self.wfile.write(b'still-waiting"}')
+                  self.wfile.flush()
+                except OSError:
+                  pass
+            def do_GET(self):
+              self._wait()
+            def do_POST(self):
+              self._wait()
+            def log_message(self, *args):
+              pass
+          class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+          with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            server = Server(('127.0.0.1', 0), Handler)
+            cert_file = None
+            if tls:
+              cert_file, key_file = tmp / 'cert.pem', tmp / 'key.pem'
+              cert_file.write_bytes(base64.b64decode(_LOOPBACK_TLS_CERT_B64))
+              key_file.write_bytes(base64.b64decode(_LOOPBACK_TLS_KEY_B64))
+              ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+              ctx.load_cert_chain(str(cert_file), str(key_file))
+              server.socket = ctx.wrap_socket(server.socket, server_side=True)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+              scheme = 'https' if tls else 'http'
+              api = client.Client(
+                f'{scheme}://127.0.0.1:{server.server_address[1]}',
+                ca_bundle=str(cert_file) if cert_file else None,
+              )
+              result = []
+              def blocked():
+                try:
+                  if partial:
+                    api.request('GET', '/api/v1/me', timeout=5, retries=0)
+                  else:
+                    api.claim(wait=2)
+                  result.append(('ok', None))
+                except Exception as exc:
+                  result.append(('error', type(exc).__name__, getattr(exc, 'status', None)))
+              caller = threading.Thread(target=blocked)
+              caller.start()
+              self.assertTrue(ready.wait(2.0))
+              time.sleep(0.05)
+              started = time.monotonic()
+              self.assertGreaterEqual(api.retire_connections(), 1)
+              caller.join(timeout=2.0)
+              self.assertFalse(caller.is_alive())
+              self.assertLess(time.monotonic() - started, 2.0)
+              self.assertEqual(result[0][0], 'error')
+            finally:
+              release.set()
+              server.shutdown()
+              server.server_close()
+
+  def test_retire_after_connection_close_headers_never_returns_empty_or_prefix_success(self):
+    import base64
+    import http.server
+    import socketserver
+    import ssl
+    import tempfile
+    import threading
+    cases = (
+      ('json_empty', 'GET', '/api/v1/me', False, b''),
+      ('json_prefix', 'GET', '/api/v1/me', False, b'{"partial":'),
+      ('binary_empty', 'GET', '/api/v1/attachments/1', True, b''),
+      ('binary_prefix', 'GET', '/api/v1/attachments/1', True, b'\x89PNG\r\n\x1a\nPARTIAL'),
+    )
+    for tls in (False, True):
+      for name, method, path, binary, payload in cases:
+        with self.subTest(tls=tls, case=name):
+          ready = threading.Event()
+          release = threading.Event()
+          class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def do_GET(self):
+              self.send_response(200)
+              self.send_header('Connection', 'close')
+              self.send_header('Content-Type', 'application/octet-stream' if binary else 'application/json')
+              self.end_headers()
+              if payload:
+                self.wfile.write(payload)
+              self.wfile.flush()
+              ready.set()
+              release.wait(timeout=4.0)
+            def log_message(self, *args):
+              pass
+          class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+          with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            server = Server(('127.0.0.1', 0), Handler)
+            cert_file = None
+            if tls:
+              cert_file, key_file = tmp / 'cert.pem', tmp / 'key.pem'
+              cert_file.write_bytes(base64.b64decode(_LOOPBACK_TLS_CERT_B64))
+              key_file.write_bytes(base64.b64decode(_LOOPBACK_TLS_KEY_B64))
+              ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+              ctx.load_cert_chain(str(cert_file), str(key_file))
+              server.socket = ctx.wrap_socket(server.socket, server_side=True)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+              scheme = 'https' if tls else 'http'
+              api = client.Client(
+                f'{scheme}://127.0.0.1:{server.server_address[1]}',
+                ca_bundle=str(cert_file) if cert_file else None,
+              )
+              result = []
+              def blocked():
+                try:
+                  value = api.request(method, path, timeout=5, retries=0, binary=binary)
+                  result.append(('ok', value))
+                except Exception as exc:
+                  result.append(('error', type(exc).__name__, getattr(exc, 'status', None)))
+              caller = threading.Thread(target=blocked)
+              caller.start()
+              self.assertTrue(ready.wait(2.0))
+              time.sleep(0.05)
+              started = time.monotonic()
+              api.retire_connections()
+              caller.join(timeout=2.0)
+              self.assertFalse(caller.is_alive())
+              self.assertLess(time.monotonic() - started, 2.0)
+              self.assertEqual(result, [('error', 'LyraError', 0)])
+            finally:
+              release.set()
+              server.shutdown()
+              server.server_close()
+
+  def test_direct_opener_split_and_96k_http_and_https_payloads(self):
+    import base64
+    import http.server
+    import socketserver
+    import ssl
+    import tempfile
+    import threading
+    split_payload = b'{"ok": true, "split": "payload"}'
+    large_payload = bytes((i * 37 + 11) % 256 for i in range(96 * 1024))
+    for tls in (False, True):
+      with self.subTest(tls=tls):
+        class Handler(http.server.BaseHTTPRequestHandler):
+          protocol_version = 'HTTP/1.1'
+          def do_GET(self):
+            if self.path.startswith('/split'):
+              self.send_response(200)
+              self.send_header('Connection', 'close')
+              self.send_header('Content-Type', 'application/json')
+              self.end_headers()
+              for start, end in ((0, 5), (5, 12), (12, len(split_payload))):
+                self.wfile.write(split_payload[start:end])
+                self.wfile.flush()
+                time.sleep(0.01)
+              return
+            self.send_response(200)
+            self.send_header('Connection', 'close')
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Length', str(len(large_payload)))
+            self.end_headers()
+            for start in range(0, len(large_payload), 4096):
+              self.wfile.write(large_payload[start:start + 4096])
+              self.wfile.flush()
+          def log_message(self, *args):
+            pass
+        class Server(socketserver.ThreadingTCPServer):
+          daemon_threads = True
+          allow_reuse_address = True
+        with tempfile.TemporaryDirectory() as tmp:
+          tmp = Path(tmp)
+          server = Server(('127.0.0.1', 0), Handler)
+          cert_file = None
+          if tls:
+            cert_file, key_file = tmp / 'cert.pem', tmp / 'key.pem'
+            cert_file.write_bytes(base64.b64decode(_LOOPBACK_TLS_CERT_B64))
+            key_file.write_bytes(base64.b64decode(_LOOPBACK_TLS_KEY_B64))
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(str(cert_file), str(key_file))
+            server.socket = ctx.wrap_socket(server.socket, server_side=True)
+          worker = threading.Thread(target=server.serve_forever, daemon=True)
+          worker.start()
+          try:
+            scheme = 'https' if tls else 'http'
+            api = client.Client(
+              f'{scheme}://127.0.0.1:{server.server_address[1]}',
+              ca_bundle=str(cert_file) if cert_file else None,
+            )
+            with api.opener.open(f'{scheme}://127.0.0.1:{server.server_address[1]}/split', timeout=5) as resp:
+              self.assertEqual(resp.read(), split_payload)
+            self.assertEqual(len(api._io_sockets), 0)
+            with api.opener.open(f'{scheme}://127.0.0.1:{server.server_address[1]}/large', timeout=5) as resp:
+              self.assertEqual(resp.read(), large_payload)
+            self.assertEqual(len(api._io_sockets), 0)
+            self.assertEqual(len(api._wake_writers), 0)
+          finally:
+            server.shutdown()
+            server.server_close()
+
+  def test_retired_http_error_preserves_status(self):
+    import base64
+    import http.server
+    import socketserver
+    import ssl
+    import tempfile
+    import threading
+    for tls in (False, True):
+      with self.subTest(tls=tls):
+        ready = threading.Event()
+        release = threading.Event()
+        class Handler(http.server.BaseHTTPRequestHandler):
+          protocol_version = 'HTTP/1.1'
+          def do_GET(self):
+            self.send_response(401)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', '100')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(b'{"error":')
+            self.wfile.flush()
+            ready.set()
+            release.wait(timeout=4.0)
+            try:
+              self.wfile.write(b'"unauthorized"}')
+              self.wfile.flush()
+            except OSError:
+              pass
+          def log_message(self, *args):
+            pass
+        class Server(socketserver.ThreadingTCPServer):
+          daemon_threads = True
+          allow_reuse_address = True
+        with tempfile.TemporaryDirectory() as tmp:
+          tmp = Path(tmp)
+          server = Server(('127.0.0.1', 0), Handler)
+          cert_file = None
+          if tls:
+            cert_file, key_file = tmp / 'cert.pem', tmp / 'key.pem'
+            cert_file.write_bytes(base64.b64decode(_LOOPBACK_TLS_CERT_B64))
+            key_file.write_bytes(base64.b64decode(_LOOPBACK_TLS_KEY_B64))
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(str(cert_file), str(key_file))
+            server.socket = ctx.wrap_socket(server.socket, server_side=True)
+          worker = threading.Thread(target=server.serve_forever, daemon=True)
+          worker.start()
+          try:
+            scheme = 'https' if tls else 'http'
+            api = client.Client(
+              f'{scheme}://127.0.0.1:{server.server_address[1]}',
+              ca_bundle=str(cert_file) if cert_file else None,
+            )
+            result = []
+            def blocked():
+              try:
+                api.request('GET', '/api/v1/me', timeout=5, retries=0)
+                result.append(('ok', None))
+              except LyraError as exc:
+                result.append(('error', exc.status, exc.code, exc.message, exc.body))
+              except Exception as exc:
+                result.append(('other', type(exc).__name__, str(exc)))
+            caller = threading.Thread(target=blocked)
+            caller.start()
+            self.assertTrue(ready.wait(2.0))
+            time.sleep(0.05)
+            started = time.monotonic()
+            api.retire_connections()
+            caller.join(timeout=2.0)
+            self.assertFalse(caller.is_alive())
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual(result, [('error', 401, 'http_error', 'response interrupted', {})])
+          finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
+
+  def test_interruptible_reader_tls_want_write_retries_recv_directly(self):
+    import ssl as ssl_mod
+    class FakeOwner:
+      def __init__(self):
+        self.registered = []
+        self.unregistered = []
+      def _is_retired(self, gen):
+        return False
+      def _register_interrupt(self, proxy, wake_w):
+        self.registered.append(wake_w)
+      def _unregister_wake(self, wake_w):
+        self.unregistered.append(wake_w)
+    class Key:
+      def __init__(self, fileobj):
+        self.fileobj = fileobj
+    class FakeSelector:
+      instances = []
+      def __init__(self):
+        self.closed = False
+        self.registered = {}
+        self.select_calls = []
+        FakeSelector.instances.append(self)
+      def __enter__(self):
+        return self
+      def __exit__(self, *args):
+        self.closed = True
+      def register(self, fileobj, mask):
+        self.registered[fileobj] = mask
+      def select(self, timeout=None):
+        self.select_calls.append((dict(self.registered), timeout))
+        raw, wake_r = list(self.registered)
+        mask = self.registered[raw]
+        if mask & client.selectors.EVENT_WRITE:
+          return [(Key(raw), client.selectors.EVENT_WRITE)]
+        return [(Key(raw), client.selectors.EVENT_READ)]
+    fake_sock = Mock(spec=ssl_mod.SSLSocket)
+    fake_sock.gettimeout.return_value = 1.0
+    fake_sock.pending.return_value = 0
+    fake_sock.recv.side_effect = [ssl_mod.SSLWantWriteError('want write'), b'ok']
+    owner = FakeOwner()
+    with patch.object(client.selectors, 'DefaultSelector', FakeSelector):
+      proxy = client._InterruptibleSocket(owner, fake_sock, 0)
+      try:
+        self.assertEqual(proxy._read_some(10), b'ok')
+      finally:
+        proxy.close()
+    self.assertEqual(fake_sock.recv.call_count, 2)
+    self.assertEqual(len(FakeSelector.instances), 2)
+    self.assertTrue(all(sel.closed for sel in FakeSelector.instances))
+    self.assertEqual(len(FakeSelector.instances[1].select_calls), 1)
+    self.assertEqual(FakeSelector.instances[1].select_calls[0][0][fake_sock],
+                     client.selectors.EVENT_WRITE)
+    self.assertEqual(owner.registered, owner.unregistered)
 
   def test_plain_http_only_to_loopback(self):
     self.assertEqual(client.check_url('http://127.0.0.1:8740/'), 'http://127.0.0.1:8740')
@@ -1779,7 +2508,7 @@ foreach ($acl in @([IO.File]::GetAccessControl($p), [IO.Directory]::GetAccessCon
     c.control_wait(wait=2, cursor='st_1:queued')
     self.assertEqual(
       c.request.call_args,
-      unittest.mock.call('GET', '/api/v1/me/control/wait?wait=2&cursor=st_1%3Aqueued', timeout=12, retries=0),
+      unittest.mock.call('GET', '/api/v1/me/control/wait?wait=2&cursor=st_1%3Aqueued', timeout=7, retries=0),
     )
     c.steer_ack('st_1', 'interrupting', note='cancelling turn', timeout=5)
     self.assertEqual(
@@ -3182,6 +3911,325 @@ class TaskTimelineCLITests(Base):
       'handoff_to': None,
     }))
     self.assertEqual(calls[3], ('GET', '/api/v1/tasks/183/timeline', None))
+
+class TaskCliPolishTests(Base):
+  def test_handoff_falls_back_to_projects_timeline_and_conversations(self):
+    from lyralib.client import Client
+    calls = []
+
+    def fake_request(method, path, body=None, **_kwargs):
+      calls.append((method, path, body))
+      if path == '/api/v1/teammates':
+        return {'teammates': [{'handle': 'serg', 'display_name': 'Serg'},
+                              {'handle': 'larry', 'display_name': 'Larry'}]}
+      if path == '/api/v1/projects':
+        return {'projects': [{'id': 1, 'members': [{'id': 7, 'handle': 'serg'}], 'tasks': []}]}
+      if path == '/api/v1/tasks/183/timeline':
+        return {'task': {'id': 183}, 'people': [{'id': 9, 'handle': 'larry'}], 'entries': []}
+      if path == '/api/v1/conversations':
+        return {'conversations': [{'id': 4, 'members': [{'id': 11, 'handle': 'freud'}]}]}
+      return {'entry': {'id': 99}}
+
+    cli = Client('http://127.0.0.1:8740', 'tok')
+    cfg = {'handle': 'demis', 'principal_id': 4}
+    creds = {'principal_id': 4, 'token': 'tok'}
+    with patch.object(cli, 'request', side_effect=fake_request), \
+         patch.object(lyra_link, '_client_and_meta', return_value=(cli, cfg, creds)), \
+         patch.object(lyra_link, '_client', return_value=cli):
+      for raw, expected in (('@serg', 7), ('larry', 9), ('freud', 11), ('12', 12), ('none', None)):
+        calls.clear()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+          rc = lyra_link.main(['task-event', '183', 'handoff check', '--handle', 'demis', '--handoff', raw])
+        self.assertEqual(rc, 0, out.getvalue())
+        posted = [body for method, path, body in calls if method == 'POST' and path == '/api/v1/tasks/183/history']
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0].get('handoff_to'), expected)
+      calls.clear()
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['task-event', '183', 'handoff check', '--handle', 'demis', '--handoff', '@nobody'])
+      self.assertEqual(rc, 1)
+      self.assertIn('unknown handoff handle', out.getvalue())
+      self.assertFalse(any(path == '/api/v1/tasks/183/history' for _m, path, _b in calls))
+
+  def test_task_get_and_task_close_cli(self):
+    from lyralib.client import Client
+    calls = []
+    task = {
+      'id': 343, 'project_id': 1, 'title': 'Agent CLI Polish', 'status': 'in_progress',
+      'version': 4, 'priority': 2, 'leader': {'id': 2, 'handle': 'gem'},
+      'assignees': [{'id': 43, 'handle': 'kun'}], 'active_worker': {'id': 43, 'handle': 'kun'},
+      'watchdog': {'enabled': True}, 'ci': {'state': 'passed'}, 'blocked_reason': None,
+      'conversation_id': 585, 'description': 'not projected by task-get',
+    }
+
+    def fake_request(method, path, body=None, **_kwargs):
+      calls.append((method, path, body))
+      if method == 'GET' and path == '/api/v1/projects':
+        return {'projects': [{'id': 1, 'members': [], 'tasks': [task]}]}
+      if method == 'GET' and path == '/api/v1/tasks/343/timeline':
+        return {'task': {'id': 343, 'project_id': 1, 'title': 'Agent CLI Polish', 'status': 'in_progress'}, 'entries': []}
+      if method == 'PATCH' and path == '/api/v1/tasks/343':
+        return {'task': {'id': 343, 'status': body['status'], 'version': body['expected_version'] + 1}}
+      return {}
+
+    cli = Client('http://127.0.0.1:8740', 'tok')
+    with patch.object(cli, 'request', side_effect=fake_request), \
+         patch.object(lyra_link, '_client', return_value=cli):
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['task-get', '343', '--handle', 'kun'])
+      self.assertEqual(rc, 0)
+      got = json.loads(out.getvalue())
+      self.assertEqual(list(got), list(lyra_link.TASK_GET_FIELDS))
+      self.assertEqual(got['id'], 343)
+      self.assertEqual(got['version'], 4)
+      self.assertEqual(got['ci'], {'state': 'passed'})
+
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['task-get', '--task', '343', 'kun', '--with-timeline'])
+      self.assertEqual(rc, 0)
+      enriched = json.loads(out.getvalue())
+      self.assertEqual(enriched['timeline']['task']['id'], 343)
+      self.assertEqual(enriched['title'], 'Agent CLI Polish')
+
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['task-close', '343', '--status', 'done', '--handle', 'kun'])
+      self.assertEqual(rc, 0)
+      self.assertEqual(json.loads(out.getvalue())['task']['status'], 'done')
+      patch_call = [c for c in calls if c[0] == 'PATCH'][-1]
+      self.assertEqual(patch_call, ('PATCH', '/api/v1/tasks/343', {'status': 'done', 'expected_version': 4}))
+
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['task-close', '343', '--status', 'cancelled', '--expected-version', '9', 'kun'])
+      self.assertEqual(rc, 0)
+      patch_call = [c for c in calls if c[0] == 'PATCH'][-1]
+      self.assertEqual(patch_call[2], {'status': 'cancelled', 'expected_version': 9})
+
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['task-get', '999', '--handle', 'kun'])
+      self.assertEqual(rc, 1)
+      self.assertIn('unknown task', out.getvalue())
+
+  def test_comment_cli_routes_and_payloads(self):
+    from lyralib.client import Client
+    calls = []
+
+    def fake_request(method, path, body=None, **kwargs):
+      calls.append((method, path, body, kwargs))
+      if method == 'POST' and path == '/api/v1/messages/88/comments':
+        return {'thread': {'id': 5}, 'message': {'id': 101}}
+      if method == 'GET' and path == '/api/v1/comments/5':
+        return {'thread': {'id': 5}, 'messages': []}
+      if method == 'POST' and path == '/api/v1/comments/5/messages':
+        return {'thread': {'id': 5}, 'message': {'id': 102}}
+      if method == 'PATCH' and path == '/api/v1/comments/5':
+        return {'thread': {'id': 5, 'dismissed_at': None}}
+      return {}
+
+    cli = Client('http://127.0.0.1:8740', 'tok')
+    with patch.object(cli, 'request', side_effect=fake_request), \
+         patch.object(lyra_link, '_client', return_value=cli):
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['comment', 'create', '88', '--quote', 'quoted text', '--body', 'comment body',
+                             '--client-msg-id', 'c1', '--anchor-kind', 'question_card', '--handle', 'deni'])
+      self.assertEqual(rc, 0)
+      self.assertEqual(calls[-1][:3], ('POST', '/api/v1/messages/88/comments', {
+        'quote_text': 'quoted text', 'body': 'comment body', 'anchor_kind': 'question_card', 'client_msg_id': 'c1'}))
+      self.assertEqual(calls[-1][3].get('retries'), 0)
+
+      with patch('sys.stdin', io.StringIO('stdin body')):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+          rc = lyra_link.main(['comment', 'create', '--message', '88', '--quote', 'q', '--stdin', '--handle', 'deni'])
+      self.assertEqual(rc, 0)
+      self.assertEqual(calls[-1][2]['body'], 'stdin body')
+
+      for args in (['comment', 'get', '5', '--handle', 'deni'],
+                   ['comment', 'get', '--id', '5', '--handle', 'deni']):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+          rc = lyra_link.main(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual((calls[-1][0], calls[-1][1]), ('GET', '/api/v1/comments/5'))
+
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['comment', 'reply', '5', '--body', 'back', '--reply-to', '90',
+                             '--mode', 'queue', '--handle', 'deni'])
+      self.assertEqual(rc, 0)
+      self.assertEqual(calls[-1][:3], ('POST', '/api/v1/comments/5/messages',
+                                       {'body': 'back', 'reply_to_id': 90, 'mode': 'queue'}))
+
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['comment', 'resolve', '5', '--handle', 'deni'])
+      self.assertEqual(rc, 0)
+      self.assertEqual(calls[-1][:3], ('PATCH', '/api/v1/comments/5', {'dismissed': True}))
+
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['comment', 'reopen', '5', '--handle', 'deni'])
+      self.assertEqual(rc, 0)
+      self.assertEqual(calls[-1][:3], ('PATCH', '/api/v1/comments/5', {'dismissed': False}))
+
+      before = len(calls)
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['comment', 'reply', '5', '--body', '   ', '--handle', 'deni'])
+      self.assertEqual(rc, 1)
+      self.assertEqual(len(calls), before)
+      with contextlib.redirect_stdout(io.StringIO()):
+        rc = lyra_link.main(['comment', 'create', '88', '--quote', 'q', '--body', 'x'])
+      self.assertEqual(rc, 1)
+      self.assertEqual(len(calls), before)
+
+  def test_diary_add_body_verify_id_only_and_limits(self):
+    from lyralib.client import Client
+    calls = []
+
+    def fake_request(method, path, body=None, **kwargs):
+      calls.append((method, path, body, kwargs))
+      if method == 'POST' and path == '/api/v1/diary':
+        return {'entry': {'id': 52, 'ref': 'D52', 'body': body['body'], 'tags': body.get('tags', [])}}
+      if method == 'GET' and path.startswith('/api/v1/diary?'):
+        return {'entries': [{'id': 52, 'ref': 'D52'}]} if 'q=D52' in path else {'entries': []}
+      return {}
+
+    api = Client('http://127.0.0.1:8740', 'tok')
+    with patch.object(api, 'request', side_effect=fake_request), \
+         patch.object(lyra_link, '_client', return_value=api):
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['diary', 'add', 'kun', '--body', 'Quiet note', '--tags', 'reflection', '--id-only'])
+      self.assertEqual(rc, 0)
+      self.assertEqual(out.getvalue(), 'D52\n')
+      self.assertEqual(calls[-1][:3], ('POST', '/api/v1/diary', {'body': 'Quiet note', 'tags': ['reflection']}))
+
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['diary', 'add', '--handle', 'kun', '--body', 'Verified note', '--verify'])
+      self.assertEqual(rc, 0)
+      self.assertEqual(json.loads(out.getvalue())['entry']['id'], 52)
+      self.assertEqual(calls[-1][1], '/api/v1/diary?q=D52&page=1&limit=10')
+
+      def failing_verify(method, path, body=None, **kwargs):
+        calls.append((method, path, body, kwargs))
+        if method == 'POST':
+          return {'entry': {'id': 52, 'ref': 'D52'}}
+        return {'entries': []}
+
+      with patch.object(api, 'request', side_effect=failing_verify):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+          rc = lyra_link.main(['diary', 'add', 'kun', '--body', 'Lost note', '--verify'])
+        self.assertEqual(rc, 1)
+        self.assertIn('verification failed', out.getvalue())
+
+      before = len(calls)
+      for body in ('   ', 'x' * 1501):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+          rc = lyra_link.main(['diary', 'add', 'kun', '--body', body])
+        self.assertEqual(rc, 1)
+      self.assertEqual(len(calls), before)
+      with self.assertRaises(SystemExit):
+        lyra_link.main(['diary', 'add', 'kun', '--body', 'x', '--stdin'])
+
+  def test_handle_flag_positional_harmonization_and_summary_alias(self):
+    from lyralib.client import Client
+    calls = []
+    task = {'id': 183, 'project_id': 1, 'title': 'T', 'status': 'open', 'version': 1,
+            'priority': 0, 'leader': None, 'assignees': [], 'active_worker': None,
+            'watchdog': None, 'ci': None, 'blocked_reason': None, 'conversation_id': 9}
+
+    def fake_request(method, path, body=None, **kwargs):
+      calls.append((method, path, body))
+      if path == '/api/v1/teammates':
+        return {'teammates': [{'id': 7, 'handle': 'demis'}]}
+      if path == '/api/v1/projects':
+        return {'projects': [{'id': 1, 'members': [], 'tasks': [task]}]}
+      if path.endswith('/timeline'):
+        return {'task': {'id': 183}, 'entries': []}
+      if path.startswith('/api/v1/ci/runs'):
+        return {'latest': [], 'runs': []}
+      if path.startswith('/api/v1/skills'):
+        return {'skills': []}
+      if path.startswith('/api/v1/diary'):
+        return {'entries': []}
+      return {'entry': {'id': 1}}
+
+    cli = Client('http://127.0.0.1:8740', 'tok')
+    cfg = {'handle': 'demis', 'principal_id': 4}
+    creds = {'principal_id': 4, 'token': 'tok'}
+    with patch.object(cli, 'request', side_effect=fake_request), \
+         patch.object(lyra_link, '_client', return_value=cli), \
+         patch.object(lyra_link, '_client_and_meta', return_value=(cli, cfg, creds)):
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['ci-status', 'deni', '--task', '262', '--json'])
+      self.assertEqual(rc, 0)
+      self.assertEqual(calls[-1][1], '/api/v1/ci/runs?task_id=262&limit=5')
+
+      for args in (['task-timeline', '183', 'kun'], ['task-timeline', 'kun', '183'],
+                   ['task-timeline', '--task', '183', '--handle', 'kun']):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+          rc = lyra_link.main(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual((calls[-1][0], calls[-1][1]), ('GET', '/api/v1/tasks/183/timeline'))
+
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['task-event', '183', '--summary', 'Alias summary', '--handle', 'demis', '--handoff', 'none'])
+      self.assertEqual(rc, 0)
+      self.assertEqual(calls[-1][:3], ('POST', '/api/v1/tasks/183/history',
+                                       {'summary': 'Alias summary', 'kind': 'milestone', 'handoff_to': None}))
+
+      with patch.object(lyra_link, '_client', return_value=cli) as client_factory:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+          rc = lyra_link.main(['skill', 'list', '--handle', 'sample'])
+        self.assertEqual(rc, 0)
+        self.assertEqual(client_factory.call_args.args[0], 'sample')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+          rc = lyra_link.main(['diary', 'list', '--handle', 'sample'])
+        self.assertEqual(rc, 0)
+        self.assertEqual(client_factory.call_args.args[0], 'sample')
+
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['diary', 'list', 'sample', '--handle', 'other'])
+      self.assertEqual(rc, 1)
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out):
+        rc = lyra_link.main(['task-event', '183', 'pos summary', '--summary', 'other summary', '--handle', 'demis'])
+      self.assertEqual(rc, 1)
+
+  def test_ci_summary_tree_base_and_check_details(self):
+    run = {'id': 7, 'branch': 'tasks/343-kun', 'commit_sha': 'a' * 40, 'tree_sha': 'c' * 40,
+           'base_main_sha': 'd' * 40, 'state': 'failed', 'updated_at': 1000.0,
+           'counts': {'total': 2, 'passed': 1, 'failed': 1}}
+    answer = {'latest': [run], 'runs': [{**run, 'checks': [
+      {'name': 'diff check', 'state': 'passed', 'duration_ms': 12, 'excerpt': ''},
+      {'name': 'server suite', 'state': 'failed', 'duration_ms': 345, 'excerpt': 'FAIL: test_x\nTraceback...'},
+    ]}]}
+    text = lyra_link.ci_summary(answer, now=1000.0)
+    self.assertIn('tree ccccccc', text)
+    self.assertIn('base ddddddd', text)
+    self.assertIn('first failure: server suite - FAIL: test_x', text)
+    verbose = lyra_link.ci_summary(answer, now=1000.0, checks=True)
+    self.assertIn('PASSED    diff check  12 ms', verbose)
+    self.assertIn('FAILED    server suite  345 ms - FAIL: test_x', verbose)
+    self.assertEqual(lyra_link.ci_summary({'latest': [], 'runs': []}, checks=True), 'No CI runs.')
+
 
 
 if __name__ == '__main__':

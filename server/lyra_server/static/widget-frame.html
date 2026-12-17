@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Widget</title>
+<!-- Task #351: the shell a message widget runs in. Lyra serves it with its own CSP (inline code, no network, framed only
+     by the board) inside an iframe sandbox="allow-scripts" (an opaque origin: no cookies, storage or same-origin access).
+     The board hands over the author's HTML, with the LyraWidget bridge in front, once; nothing else is accepted. It
+     never boots unless it really is sandboxed (an opaque origin) and framed. -->
+<script>
+if (origin === 'null' && parent !== window) {
+  addEventListener('message', function boot(ev) {
+    if (ev.source !== parent || !ev.data || ev.data.type !== 'lw:boot' || typeof ev.data.html !== 'string') return;
+    removeEventListener('message', boot);
+    document.open();
+    document.write(ev.data.html);
+    document.close();
+  });
+  parent.postMessage({ type: 'lw:shell' }, '*');
+}
+</script>

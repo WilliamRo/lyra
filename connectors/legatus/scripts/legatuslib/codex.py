@@ -779,6 +779,7 @@ class CodexSession:
                       and params.get("turnId") == self.turn_id and params.get("threadId") == self.session_id)
             accept = active and method != "item/permissions/requestApproval" and self.policy in ("allow_all", "full_access")
             if active:
+                self.last_update = time.monotonic()
                 if not accept:
                     self._turn_denied = True
                     self.last_answer = ""
@@ -1195,6 +1196,8 @@ class CodexSession:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._catalog_task = self._quota_task = None
-        if self.connection:
-            await self.connection.close()
-        self.connection = self.session_id = self.sample = self._token_total = None
+        conn = self.connection
+        self.connection = None
+        if conn is not None:
+            await conn.close()
+        self.session_id = self.sample = self._token_total = None

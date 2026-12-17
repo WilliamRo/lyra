@@ -253,8 +253,66 @@ CREATE TABLE IF NOT EXISTS messages (
   failed_at REAL,
   cancelled_at REAL,
   source TEXT NOT NULL DEFAULT 'human' CHECK (source IN ('human','guest_api','guest_mcp')),
+  message_kind TEXT NOT NULL DEFAULT 'text' CHECK (message_kind IN ('text','widget','widget_action')),
+  widget_message_id INTEGER REFERENCES messages(id),
   UNIQUE (sender_id, client_msg_id)
 );
+
+-- Widgets v48 begin
+CREATE TABLE IF NOT EXISTS widget_bundles (
+  sha256 TEXT PRIMARY KEY, storage_path TEXT NOT NULL, raw_bytes INTEGER NOT NULL,
+  gz_bytes INTEGER NOT NULL, format_version INTEGER NOT NULL DEFAULT 1, created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS widget_uploads (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL REFERENCES widget_bundles(sha256),
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  uploader_principal_id INTEGER NOT NULL REFERENCES principals(id),
+  bound_message_id INTEGER UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+  expires_at REAL NOT NULL, created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_widget_upload_bundle ON widget_uploads(sha256);
+CREATE INDEX IF NOT EXISTS ix_widget_expiry ON widget_uploads(expires_at) WHERE bound_message_id IS NULL;
+CREATE TABLE IF NOT EXISTS widget_states (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  bundle_sha256 TEXT NOT NULL REFERENCES widget_bundles(sha256),
+  mode TEXT NOT NULL CHECK (mode IN ('static','live')), title TEXT NOT NULL, summary TEXT NOT NULL,
+  height_hint INTEGER, controller_principal_id INTEGER REFERENCES principals(id),
+  rev INTEGER NOT NULL DEFAULT 1, public_json TEXT NOT NULL DEFAULT '{}',
+  ended INTEGER NOT NULL DEFAULT 0, ended_at REAL, updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_widget_state_bundle ON widget_states(bundle_sha256);
+CREATE TABLE IF NOT EXISTS widget_private_states (
+  message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  state_json TEXT NOT NULL, rev INTEGER NOT NULL, updated_at REAL NOT NULL,
+  PRIMARY KEY(message_id, principal_id)
+);
+CREATE INDEX IF NOT EXISTS ix_widget_private_viewer ON widget_private_states(principal_id);
+CREATE TABLE IF NOT EXISTS widget_actions (
+  id INTEGER PRIMARY KEY, widget_message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  action_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+  actor_principal_id INTEGER NOT NULL REFERENCES principals(id), expected_rev INTEGER NOT NULL,
+  action TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', client_action_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','applied','rejected','withdrawn')),
+  reason TEXT, applied_rev INTEGER, created_at REAL NOT NULL, resolved_at REAL,
+  UNIQUE(widget_message_id, actor_principal_id, client_action_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_widget_action_pending ON widget_actions(widget_message_id, actor_principal_id)
+  WHERE status='pending';
+CREATE UNIQUE INDEX IF NOT EXISTS ix_widget_action_message ON widget_actions(action_message_id);
+CREATE INDEX IF NOT EXISTS ix_widget_receipts ON widget_actions(widget_message_id, actor_principal_id, id);
+CREATE TRIGGER IF NOT EXISTS widget_member_left AFTER DELETE ON conversation_members BEGIN
+  DELETE FROM widget_private_states WHERE principal_id=OLD.principal_id AND message_id IN
+    (SELECT id FROM messages WHERE conversation_id=OLD.conversation_id);
+END;
+CREATE TRIGGER IF NOT EXISTS widget_revoked AFTER UPDATE OF status ON principals WHEN NEW.status!='admitted' BEGIN
+  DELETE FROM widget_private_states WHERE principal_id=NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS widget_token_revoked AFTER UPDATE ON guest_tokens
+WHEN (OLD.token_hash IS NOT NULL AND OLD.token_hash IS NOT NEW.token_hash) OR (OLD.enabled AND NOT NEW.enabled) BEGIN
+  DELETE FROM widget_private_states WHERE principal_id=OLD.principal_id;
+END;
+-- Widgets v48 end
 CREATE INDEX IF NOT EXISTS ix_messages_queue ON messages(recipient_id, state, priority DESC, created_at);
 CREATE INDEX IF NOT EXISTS ix_messages_conv ON messages(conversation_id, id);
 
@@ -391,8 +449,21 @@ CREATE TABLE IF NOT EXISTS tasks (
   watchdog_nudges INTEGER NOT NULL DEFAULT 0,
   watchdog_last_nudge_at REAL,
   watchdog_tripped_at REAL,
-  watchdog_dismissed_at REAL
+  watchdog_dismissed_at REAL,
+  kind TEXT NOT NULL DEFAULT 'task' CHECK (kind IN ('task', 'thread'))
 );
+-- Threads v47 begin
+CREATE TABLE IF NOT EXISTS task_restore_settings (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+  status TEXT NOT NULL,
+  priority INTEGER NOT NULL,
+  blocked_reason TEXT,
+  watchdog_enabled INTEGER NOT NULL CHECK (watchdog_enabled IN (0, 1)),
+  watchdog_idle_sec INTEGER NOT NULL CHECK (watchdog_idle_sec IN (600, 900, 1800, 3600, 7200)),
+  started_at REAL,
+  completed_at REAL
+);
+-- Threads v47 end
 CREATE INDEX IF NOT EXISTS ix_tasks_project ON tasks(project_id, id);
 CREATE TABLE IF NOT EXISTS task_assignees (
   task_id INTEGER NOT NULL REFERENCES tasks(id),

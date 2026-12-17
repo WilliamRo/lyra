@@ -431,7 +431,7 @@ function renderTaskHistory() {
         stagePill,
         verdictPill,
         h('span', { class: 'pill th-kind-pill', text: B.historyKindLabel(e.kind) }),
-        e.status ? h('span', { class: 'th-status', text: stateLabel(TASK_STATES, e.status) }) : null,
+        e.status ? h('span', { class: 'th-status', text: stateLabel(e.status === 'closed' ? THREAD_STATES : TASK_STATES, e.status) }) : null,
         h('time', { datetime: new Date((e.created_at || 0) * 1000).toISOString(), 'data-tip': fullTime(e.created_at),
           text: fullTime(e.created_at) }),
         deltaNode),

@@ -126,7 +126,7 @@ class WatchdogMixin:
       tasks = c.execute(
         'SELECT t.*, p.pm_principal_id AS pm_id, cv.id AS conv_id FROM tasks t '
         'JOIN projects p ON p.id=t.project_id '
-        "JOIN conversations cv ON cv.task_id=t.id AND cv.kind='task' WHERE t.watchdog_enabled=1 ORDER BY t.id").fetchall()
+        "JOIN conversations cv ON cv.task_id=t.id AND cv.kind='task' WHERE t.kind='task' AND t.watchdog_enabled=1 ORDER BY t.id").fetchall()
       if not tasks:
         self._watchdog_armed = False
         return False

@@ -57,6 +57,8 @@
 
   const ALLOWED_RAW_DOWNLOAD_MIMES = new Set(['text/plain', 'text/x-patch']);
   const RAW_DOWNLOAD_PATH_RE = /^\/api\/v1\/attachments\/\d+$/;
+  // Task #341: a filename travels only with a binary upload to the remote's own attachment route.
+  const UPLOAD_PATH_RE = /^\/api\/v1\/attachments\?conversation_id=[1-9][0-9]{0,18}$/;
 
   function closeSse() {
     sseGen += 1;
@@ -193,9 +195,15 @@
       }
       headers.Authorization = 'Bearer ' + token;
     }
+    if (msg.filename != null && (method !== 'POST' || !(msg.rawBody instanceof ArrayBuffer) || !msg.contentType
+        || !UPLOAD_PATH_RE.test(String(msg.path || '')))) {
+      self.postMessage({ id: msg.id, ok: false, status: 400, data: { error: 'bad_upload_path' } });
+      return;
+    }
     const opts = { method, mode: 'cors', credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer', headers };
     if (msg.rawBody instanceof ArrayBuffer) {
       if (msg.contentType) headers['Content-Type'] = String(msg.contentType);
+      if (msg.filename != null) headers['X-Filename'] = encodeURIComponent(String(msg.filename));
       opts.body = msg.rawBody;
     } else if (msg.body !== undefined) {
       headers['Content-Type'] = 'application/json';

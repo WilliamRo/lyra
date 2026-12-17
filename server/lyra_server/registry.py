@@ -2,6 +2,7 @@
 # registry.py: One-time invites, credentials, check-ins, presence, usage pools.
 # =============================================================================
 
+from contextlib import ExitStack
 from pathlib import Path
 import hashlib
 import json
@@ -1589,13 +1590,28 @@ class RegistryMixin(CompactionMixin):
     self.events.notify()
     return {'display_name': name, 'avatar': loads(encoded)}
 
-  @staticmethod
-  def _agent_avatar_target(c, actor_id, target_handle):
-    """Resolve both seats under the write lock. The authenticated snapshot may predate a demotion."""
+  def _agent_avatar_target(self, c, principal, target_handle, project_id):
+    """Resolve the caller and exactly one local target under the write lock."""
+    actor_id = principal['id']
+    # An upload may outlive the credential used to authenticate its headers.
+    if '_avatar_digest' in principal.keys() and not c.execute(
+        "SELECT 1 FROM credentials WHERE principal_id=? AND token_hash=? AND status='active' "
+        "AND (expires_at IS NULL OR expires_at>=?)",
+        (actor_id, principal['_avatar_digest'], self.now())).fetchone():
+      raise ApiError(401, 'bad_token', 'agent credential is invalid or revoked')
     actor = c.execute("SELECT id,handle,role,avatar FROM principals "
                       "WHERE id=? AND kind='agent' AND status='admitted'", (actor_id,)).fetchone()
     if not actor:
       raise ApiError(403, 'agent_required', 'an admitted agent is required')
+    if project_id is not None:
+      if target_handle is not None or type(project_id) is not int or not 1 <= project_id < 2**63:
+        raise ApiError(422, 'invalid_target', 'expected a single positive project id')
+      if actor['role'] != 'consul':
+        raise ApiError(403, 'avatar_forbidden', 'only a current Consul may edit a project avatar')
+      project = c.execute('SELECT id,avatar FROM projects WHERE id=?', (project_id,)).fetchone()
+      if not project:
+        raise ApiError(404, 'no_project', 'unknown project')
+      return project
     if target_handle is None:
       return actor
     handle = target_handle.strip().removeprefix('@').lower() if isinstance(target_handle, str) else ''
@@ -1609,31 +1625,45 @@ class RegistryMixin(CompactionMixin):
       raise ApiError(403, 'avatar_forbidden', 'only a current Consul may edit another admitted agent')
     return target
 
-  def update_agent_avatar(self, actor, target_handle, operation, value=None, *, mime=None):
-    """Avatar-only writes for agent REST and MCP clients. A preset takes precedence over a photo."""
+  def update_agent_avatar(self, actor, target_handle, operation, value=None, *, mime=None, project_id=None):
+    """Agent REST and MCP avatar-only writes. Only MCP passes a declared MIME type."""
     actor_id = actor['id']
-    with self.db.tx() as c:
-      target = self._agent_avatar_target(c, actor_id, target_handle)
-      if operation == 'upload':
-        name = self._avatar_filename(value, mime)
-        # Serialize the check and charge across both interfaces, including Consul edits of other seats.
-        wait = self._avatar_upload_rl.retry_after([actor_id])
-        if wait:
-          raise ApiError(429, 'rate_limited', f'too many avatar uploads, retry in {wait}s', retry_after=wait)
-        result = self._save_avatar_picture(c, 'principals', target, name, value)
-        self._avatar_upload_rl.fail([actor_id])
-      else:
-        if operation == 'reset':
-          avatar = None
-        elif operation == 'preset' and value and set(value) <= {'icon', 'color'}:
-          avatar = self._avatar_fields(target)
-          avatar.pop('image', None)
-          avatar.update(value)
+    table = 'projects' if project_id is not None else 'principals'
+    # Keep the writer lock through rollback cleanup or commit and charging.
+    with self.db.lock, ExitStack() as rollback:
+      with self.db.tx() as c:
+        target = self._agent_avatar_target(c, actor, target_handle, project_id)
+        if operation == 'upload':
+          name = self._avatar_filename(value, mime)
+          wait = self._avatar_upload_rl.retry_after([actor_id])
+          if wait:
+            raise ApiError(429, 'rate_limited', f'too many avatar uploads, retry in {wait}s', retry_after=wait)
+          if mime is not None:
+            wait = self._mcp_upload_rl.retry_after([actor_id])
+            if wait:
+              raise ApiError(429, 'rate_limited', f'too many uploads, retry in {wait}s')
+          result = self._save_avatar_picture(c, table, target, name, value, rollback=rollback)
         else:
-          raise ApiError(422, 'avatar_fields_only', 'supply an icon, a color or both')
-        c.execute('UPDATE principals SET avatar=? WHERE id=?', (clean_avatar(avatar), target['id']))
-        result = {'ok': True, 'avatar': avatar}
-      self.events.append(c, 'principal', id=target['id'], action='updated', by=actor_id, operation=operation)
+          if operation == 'reset':
+            avatar = None
+          elif operation == 'preset' and value and set(value) <= {'icon', 'color'}:
+            avatar = self._avatar_fields(target)
+            avatar.pop('image', None)
+            avatar.update(value)
+          else:
+            raise ApiError(422, 'avatar_fields_only', 'supply an icon, a color or both')
+          c.execute(f'UPDATE {table} SET avatar=? WHERE id=?', (clean_avatar(avatar), target['id']))
+          result = {'ok': True, 'avatar': avatar}
+        if project_id is not None:
+          c.execute('UPDATE projects SET updated_at=? WHERE id=?', (self.now(), project_id))
+          self.events.append(c, 'project', id=project_id, project_id=project_id, by=actor_id, operation=operation)
+        else:
+          self.events.append(c, 'principal', id=target['id'], action='updated', by=actor_id, operation=operation)
+      rollback.pop_all()
+      if operation == 'upload':
+        self._avatar_upload_rl.fail([actor_id])
+        if mime is not None:
+          self._mcp_upload_rl.fail([actor_id])
     self.events.notify()
     return result
 
@@ -1692,7 +1722,7 @@ class RegistryMixin(CompactionMixin):
     old = loads(row['avatar'])
     return dict(old) if isinstance(old, dict) else ({'icon': old} if isinstance(old, str) and old else {})
 
-  def _save_avatar_picture(self, c, table, row, name, data):
+  def _save_avatar_picture(self, c, table, row, name, data, *, rollback=None):
     """Caller has authorized the target. Validate the merged value before creating even a temporary file."""
     url = f'/api/v1/avatars/{name}'
     avatar = self._avatar_fields(row)
@@ -1709,6 +1739,8 @@ class RegistryMixin(CompactionMixin):
           out.flush()
           os.fsync(out.fileno())
         os.replace(tmp, path)
+        if rollback is not None:  # Never delete an existing content hash on a failed write.
+          rollback.callback(path.unlink, missing_ok=True)
       finally:
         Path(tmp).unlink(missing_ok=True)
     c.execute(f'UPDATE {table} SET avatar=? WHERE id=?', (encoded, row['id']))
@@ -2451,14 +2483,14 @@ class RegistryMixin(CompactionMixin):
                       'display_name': sender['display_name']} if sender else None),
             'project': None, 'task': None}
     if m['kind'] in ('task', 'project'):
-      task = (c.execute('SELECT id, title, project_id FROM tasks WHERE id=?', (m['task_id'],)).fetchone()
+      task = (c.execute('SELECT id, kind, title, project_id FROM tasks WHERE id=?', (m['task_id'],)).fetchone()
               if m['task_id'] is not None else None)
       project_id = m['project_id'] if m['project_id'] is not None else (task['project_id'] if task else None)
       project = (c.execute('SELECT id, name FROM projects WHERE id=?', (project_id,)).fetchone()
                  if project_id is not None else None)
       work['kind'] = 'task' if task else 'project'
       work['project'] = {'id': project['id'], 'name': project['name']} if project else None
-      work['task'] = {'id': task['id'], 'title': task['title']} if task else None
+      work['task'] = {'id': task['id'], 'kind': task['kind'], 'title': task['title']} if task else None
     return work
 
   def presence_view(self, pid):

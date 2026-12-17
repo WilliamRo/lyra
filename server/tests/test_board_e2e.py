@@ -11509,6 +11509,8 @@ class WiredBoardTests(unittest.TestCase):
               else:
                 c.eval("openProjectDialog("+('pickProject' if editing else 'null')+")")
               root = '#tf-assignees' if kind == 'task' else '#pf-members'
+              # Task #345 / #349: the picker is on the Agents tab of both editors.
+              self.board_click(c, '#tf-tab-agents' if kind == 'task' else '#pf-tab-agents')
               if not editing:
                 c.eval("document.getElementById(" + ("'tf-title'" if kind == 'task' else "'pf-name'") +
                        ").value = " + json.dumps('Review release notes' if kind == 'task' else 'Release planning'))
@@ -11557,10 +11559,12 @@ class WiredBoardTests(unittest.TestCase):
     })()"""
     for width in (390,320):
       with self.subTest(width=width):
-        c = Chrome().open_page(width,640,mobile=True)
+        # Task #349: with the members on their own tab the editor fits 640 px, so measure where it still scrolls.
+        c = Chrome().open_page(width,440,mobile=True)
         try:
           qa_shots._start(c,self.proxy.base)
           c.eval('openProjectDialog(null)')
+          self.board_click(c, '#pf-tab-agents')  # Task #349: the picker is on the Agents tab
           for handle in ('gem','dario'):
             self.board_click(c,f'#pf-members .pick[data-agent-id="{self.board.ids[handle]}"]')
           before = c.eval(measure)
@@ -11864,6 +11868,7 @@ class WiredBoardTests(unittest.TestCase):
     self.board_click(c,'#members-close')
     c.wait_for("!document.querySelector('#members-drawer').open")
     c.eval(f"openTaskDialog(projectById({project['id']}), projectById({project['id']}).tasks.find(t=>t.id==={task['id']}))")
+    self.board_click(c, '#tf-tab-agents')  # Task #345: the picker is on the Agents tab
     self.board_click(c,'#tf-assignees .is-lead .chip-remove')
     self.assertTrue(c.eval("document.querySelector('#tf-submit').disabled"))
     self.assertIn('Choose a new leader',c.eval("document.querySelector('#tf-assignees .picker-hint').textContent"))
@@ -11909,6 +11914,7 @@ class WiredBoardTests(unittest.TestCase):
     project, _, lead, peer, pool = self.routing_fixture()
     c = self.routing_browser(project)
     c.eval("openTaskDialog(routeProject(), null); $('tf-title').value='Draft routing'")
+    self.board_click(c, '#tf-tab-agents')  # Task #345: the picker is on the Agents tab
     self.board_click(c,f'.member-grid [data-agent-id="{lead}"]')
     self.board_click(c,'.assign-mode [value="auto"]')
     c.wait_for("document.querySelector('.auto-name')?.textContent === 'Maple@maple'")
@@ -11959,6 +11965,7 @@ class WiredBoardTests(unittest.TestCase):
     release = self.proxy.qa.hold_next(path, timeout=10)
     try:
       c.eval("openTaskDialog(routeProject(),null); $('tf-title').value='Keep my draft'")
+      self.board_click(c, '#tf-tab-agents')  # Task #345: the picker is on the Agents tab
       self.board_click(c,f'.member-grid [data-agent-id="{lead}"]')
       self.board_click(c,'.assign-mode [value="auto"]')
       deadline = time.monotonic()+4
@@ -12023,7 +12030,10 @@ class WiredBoardTests(unittest.TestCase):
         {'name':'Session','used_pct':40},{'name':'Week','remaining_pct':remaining}]})
     report(12)
     c = self.routing_browser(project)
-    c.eval("openTaskDialog(routeProject(),null); document.querySelector('.assign-mode [value=auto]').click()")
+    c.eval("openTaskDialog(routeProject(),null)")
+    self.board_click(c, '#tf-tab-agents')  # Task #345: the picker is on the Agents tab
+    c.wait_dialog_ready('#task-dialog', '.assign-mode [value=auto]')
+    c.eval("document.querySelector('.assign-mode [value=auto]').click()")
     c.wait_for("!$('tf-submit').disabled")
     self.assertIn('Everyone who can take it is busy',c.eval("document.querySelector('.auto-preview').textContent"))
     c.eval(f"$('tf-auto-from').value='pool_id:{pool}'; $('tf-auto-from').dispatchEvent(new Event('change'))")
@@ -12112,7 +12122,10 @@ class WiredBoardTests(unittest.TestCase):
       for theme in ['light','dark']:
         with self.subTest(width=width,theme=theme):
           c.eval(f"document.documentElement.dataset.theme='{theme}'")
-          c.eval("openTaskDialog(routeProject(),null); document.querySelector('.assign-mode [value=auto]').click()")
+          c.eval("openTaskDialog(routeProject(),null)")
+          self.board_click(c, '#tf-tab-agents')  # Task #345: the picker is on the Agents tab
+          c.wait_dialog_ready('#task-dialog', '.assign-mode [value=auto]')
+          c.eval("document.querySelector('.assign-mode [value=auto]').click()")
           c.wait_for("!$('tf-submit').disabled")
           self.assertTrue(c.eval("[$('task-dialog'),document.querySelector('.auto-panel')].every(el=>el.scrollWidth<=el.clientWidth+1)"))
           if width<600:
@@ -12130,7 +12143,8 @@ class WiredBoardTests(unittest.TestCase):
 
   def assert_no_load_routing(self, c, proxy, project_id, cid):
     # Exercise both rendering entry points, including direct invocation of the normally hidden create dialog.
-    c.eval(f"openTaskDialog(projectById({project_id}),null); refreshTaskAssignment()")
+    c.eval(f"openTaskDialog(projectById({project_id}),null)")
+    c.eval("refreshTaskAssignment()")
     self.assertFalse(c.eval("!!document.querySelector('.assign-mode, .auto-panel')"))
     c.eval("$('task-dialog').close()")
     c.eval(f"openConv({cid},{{user:true}})")
@@ -12245,10 +12259,14 @@ class WiredBoardTests(unittest.TestCase):
     def tab(): self.board_key(c, 'Tab', 9)
     def space(): self.press(c, ' ', 'Space', 32, ' ')
 
-    # Up on first field and Tab never move focus.
+    # Task #345: Up from Title steps to the Details tab (the first row), where further Up/Tab stay put; Down returns to Title.
     up()
-    self.assertEqual(c.eval("document.activeElement.id"), 'tf-title')
+    self.assertEqual(c.eval("document.activeElement.id"), 'tf-tab-details')
+    up()
+    self.assertEqual(c.eval("document.activeElement.id"), 'tf-tab-details')
     tab()
+    self.assertEqual(c.eval("document.activeElement.id"), 'tf-tab-details')
+    down()
     self.assertEqual(c.eval("document.activeElement.id"), 'tf-title')
 
     c.send('Input.insertText', {'text': 'Keyboard route task'})
@@ -12266,26 +12284,29 @@ class WiredBoardTests(unittest.TestCase):
     down()
     self.assertTrue(c.eval("document.activeElement.id === 'tf-desc' && $('tf-desc').selectionStart > 10"))
     down()
-    self.assertTrue(c.eval("document.activeElement.matches('.lyra-select:has(> #tf-status) .select-trigger') && !document.querySelector('.select-menu')"))
-    self.assertTrue(c.eval("document.activeElement.matches(':focus-visible')"))
+    self.assertTrue(c.eval("document.activeElement.matches('#tf-type [data-kind=\"task\"]') && document.activeElement.matches(':focus-visible')"))
 
-    # Closed Status picker passed unchanged with Down -> Assign mode -> Filter (7 candidates), then Up back.
+    # Task #345: the Type row passes Down to the watchdog, then the actions; Up comes back to the row's start.
     down()
-    self.assertTrue(c.eval("document.activeElement.matches('#tf-assignees .assign-mode [value=\"manual\"]')"))
+    self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
     down()
-    self.assertTrue(c.eval("document.activeElement.matches('#tf-assignees input[type=\"search\"]')"))
+    self.assertTrue(c.eval("document.activeElement.matches('#task-dialog [data-close]')"))
     up()
-    self.assertTrue(c.eval("document.activeElement.matches('#tf-assignees .assign-mode [value=\"manual\"]')"))
     up()
-    self.assertTrue(c.eval("document.activeElement.matches('.lyra-select:has(> #tf-status) .select-trigger')"))
+    self.assertTrue(c.eval("document.activeElement.matches('#tf-type [data-kind=\"task\"]')"))
 
-    # Status <-> Priority horizontal row (no wrapping).
+    # Task, Thread, Status, Priority are one horizontal row (no wrapping); moving across Type never changes it.
     left()
-    self.assertTrue(c.eval("document.activeElement.matches('.lyra-select:has(> #tf-status) .select-trigger')"))
+    self.assertTrue(c.eval("document.activeElement.matches('#tf-type [data-kind=\"task\"]')"))
+    right()
+    self.assertTrue(c.eval("document.activeElement.matches('#tf-type [data-kind=\"thread\"]')"))
+    right()
+    self.assertTrue(c.eval("document.activeElement.matches('.lyra-select:has(> #tf-status) .select-trigger') && !document.querySelector('.select-menu')"))
     right()
     self.assertTrue(c.eval("document.activeElement.matches('.lyra-select:has(> #tf-priority) .select-trigger')"))
     right()
     self.assertTrue(c.eval("document.activeElement.matches('.lyra-select:has(> #tf-priority) .select-trigger')"))
+    self.assertEqual(c.eval("[$('tf-kind').value, $('tf-type').querySelector('[aria-pressed=\"true\"]').dataset.kind]"), ['task', 'task'])
 
     # Alt+Down opens list; Esc closes list first while keeping dialog open and focus on trigger.
     self.board_key(c, 'ArrowDown', 40, modifiers=1)
@@ -12314,13 +12335,23 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for("!document.querySelector('.select-menu') && !$('tf-blocked-wrap').hidden", timeout=3)
     down()
     self.assertEqual(c.eval("document.activeElement.id"), 'tf-blocked')
-    up()
+    up()                     # back to the row's start (Task), then across to Status
+    right()
+    right()
     space()
     c.wait_for("!!document.querySelector('.select-menu')", timeout=3)
     self.board_key(c, 'Home', 36)
     enter()
     c.wait_for("!document.querySelector('.select-menu') && $('tf-blocked-wrap').hidden", timeout=3)
 
+    # Task #345: the picker is on the Agents tab. Up to the tabs, Right opens Agents, Down enters the picker.
+    for _ in range(6):        # Status row -> Description (its own lines first) -> Title -> Details tab
+      if c.eval("document.activeElement.id") == 'tf-tab-details':
+        break
+      up()
+    self.assertEqual(c.eval("document.activeElement.id"), 'tf-tab-details')
+    right()
+    self.assertTrue(c.eval("document.activeElement.id === 'tf-tab-agents' && !$('tf-panel-agents').inert && $('tf-panel-details').inert"))
     # Assignee picker (Assign mode -> visible Filter -> 2D grid -> add -> hidden Filter -> lead strip -> Exit top/bottom).
     down()
     self.assertTrue(c.eval("document.activeElement.matches('#tf-assignees .assign-mode [value=\"manual\"]')"))
@@ -12356,15 +12387,10 @@ class WiredBoardTests(unittest.TestCase):
       down()
     last_row_start = ((5 - 1) // cols) * cols
     self.assertEqual(c.eval("[...document.querySelectorAll('#tf-assignees .member-grid button')].indexOf(document.activeElement)"), last_row_start)
-    down()  # Task #260: the stall watchdog switch sits between the assignees and the actions (Quiet for is disabled while off)
-    self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
-    down()
+    down()  # Task #345: the watchdog is on Details, so the picker's last row steps straight to the actions
     self.assertTrue(c.eval("document.activeElement.matches('#task-dialog [data-close]')"))
     up()
-    self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
-    up()
     self.assertEqual(c.eval("[...document.querySelectorAll('#tf-assignees .member-grid button')].indexOf(document.activeElement)"), last_row_start)
-    down()
     down()
     right()
     self.assertEqual(c.eval("document.activeElement.id"), 'tf-submit')
@@ -12402,7 +12428,7 @@ class WiredBoardTests(unittest.TestCase):
     up()
     self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
     up()
-    self.assertTrue(c.eval("document.activeElement.closest('#tf-assignees') !== null"))
+    self.assertTrue(c.eval("document.activeElement.matches('#tf-type [data-kind=\"task\"]')"))   # Task #345: the Type row precedes the watchdog
     down()
     self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
     down()
@@ -12416,8 +12442,18 @@ class WiredBoardTests(unittest.TestCase):
     # Shared formRoute(dialog) on New project and Edit project dialogs.
     c.eval("openProjectDialog(null)")
     c.wait_for("$('project-dialog').open && document.activeElement.id === 'pf-name'", timeout=5)
+    c.wait_for("!!document.querySelector('#pf-watchdog .wd-switch')", timeout=5)
     down()
     self.assertEqual(c.eval("document.activeElement.id"), 'pf-desc')
+    down()  # Task #349: the members are on the Agents tab; Details ends with the watchdog
+    self.assertTrue(c.eval("document.activeElement.matches('#pf-watchdog .wd-switch')"))
+    up()
+    up()
+    self.assertEqual(c.eval("document.activeElement.id"), 'pf-name')
+    up()
+    self.assertEqual(c.eval("document.activeElement.id"), 'pf-tab-details')
+    right()
+    self.assertTrue(c.eval("document.activeElement.id === 'pf-tab-agents' && !$('pf-panel-agents').inert"))
     down()
     self.assertTrue(c.eval("document.activeElement.matches('#pf-members input[type=\"search\"]')"))
     c.eval("$('project-dialog').close()")
@@ -12429,8 +12465,13 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(c.eval("document.activeElement.id"), 'pf-avatar')
     down()
     self.assertEqual(c.eval("document.activeElement.id"), 'pf-desc')
-    down()
+    up()
+    up()
+    self.assertEqual(c.eval("document.activeElement.id"), 'pf-name')
+    right()  # Task #349: Name and Status share a row
     self.assertTrue(c.eval("document.activeElement.matches('.lyra-select:has(> #pf-status) .select-trigger')"))
+    up()
+    right()
     down()
     self.assertTrue(c.eval("document.activeElement.matches('#pf-members .lead-radio')"))
     self.board_key(c, 'Enter', 13, modifiers=2)
@@ -12452,8 +12493,8 @@ class WiredBoardTests(unittest.TestCase):
     c.eval(f"openTaskDialog(projectById({auto_proj['id']}), null)")
     c.wait_for("$('task-dialog').open && document.activeElement.id === 'tf-title'", timeout=5)
     c.send('Input.insertText', {'text': 'Auto route task'})
-    down()  # Description
-    down()  # Status trigger
+    up()    # Task #345: the Details tab
+    right()  # the Agents tab
     down()  # Choose members / Auto-assign
     self.assertTrue(c.eval("document.activeElement.matches('#tf-assignees .assign-mode [value=\"manual\"]')"))
     right()
@@ -12489,9 +12530,7 @@ class WiredBoardTests(unittest.TestCase):
     right()  # How many (2)
     self.assertTrue(c.eval("document.activeElement.matches('.auto-count [value=\"2\"]')"))
     c.wait_for("!$('tf-submit').disabled && !!document.querySelector('.auto-preview .auto-row')", timeout=5)
-    down()  # Skips "Will assign" preview rows -> the stall watchdog switch (Task #260)
-    self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
-    down()
+    down()  # Skips "Will assign" preview rows -> the actions (Task #345: the watchdog is on the Details tab)
     self.assertTrue(c.eval("document.activeElement.matches('#task-dialog [data-close]')"))
     right()  # Create task
     self.assertEqual(c.eval("document.activeElement.id"), 'tf-submit')
@@ -12504,8 +12543,8 @@ class WiredBoardTests(unittest.TestCase):
     # Empty state's "Choose members instead" button reached with Down -> Enter switches back to Choose members.
     c.eval(f"openTaskDialog(projectById({auto_proj['id']}), null)")
     c.wait_for("$('task-dialog').open && document.activeElement.id === 'tf-title'", timeout=5)
-    down()  # Description
-    down()  # Status
+    up()    # Task #345: the Details tab
+    right()  # the Agents tab
     down()  # assign-mode
     right()  # Auto-assign
     down()  # From
@@ -12522,11 +12561,8 @@ class WiredBoardTests(unittest.TestCase):
     self.assertTrue(c.eval("document.activeElement.matches('.auto-count [value=\"1\"]')"))
     down()  # Choose members instead
     self.assertTrue(c.eval("document.activeElement.matches('.auto-empty button')"))
-    down()  # The stall watchdog switch (Task #260), then Cancel
-    self.assertTrue(c.eval("document.activeElement.matches('#tf-watchdog .wd-switch')"))
-    down()
+    down()  # Cancel (Task #345: the stall watchdog is on the Details tab)
     self.assertTrue(c.eval("document.activeElement.matches('#task-dialog [data-close]')"))
-    up()
     up()  # Back to Choose members instead
     self.assertTrue(c.eval("document.activeElement.matches('.auto-empty button')"))
     enter()
@@ -12543,8 +12579,14 @@ class WiredBoardTests(unittest.TestCase):
     mobile.eval(f"openTaskDialog(projectById({auto_proj['id']}), null)")
     mobile.wait_for("$('task-dialog').open && document.activeElement.id === 'tf-title'", timeout=5)
     self.board_key(mobile, 'ArrowDown', 40)  # Description
-    self.board_key(mobile, 'ArrowDown', 40)  # Status native <select>
+    self.board_key(mobile, 'ArrowDown', 40)  # Task #345: the Type row (Task, Thread, Status, Priority)
+    self.board_key(mobile, 'ArrowRight', 39)
+    self.board_key(mobile, 'ArrowRight', 39)  # Status native <select>
     self.assertEqual(mobile.eval("document.activeElement.id"), 'tf-status')
+    for _ in range(3):
+      self.board_key(mobile, 'ArrowUp', 38)  # Description, Title, then the Details tab
+    self.assertEqual(mobile.eval("document.activeElement.id"), 'tf-tab-details')
+    self.board_key(mobile, 'ArrowRight', 39)  # the Agents tab
     self.board_key(mobile, 'ArrowDown', 40)  # assign-mode
     self.board_key(mobile, 'ArrowRight', 39)  # Auto-assign
     self.board_key(mobile, 'ArrowDown', 40)  # Native From <select>
@@ -13658,7 +13700,9 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for("$('project-dialog').open && !!$('pf-notify')", timeout=6)
     self.assertFalse(c.eval("window.bubbled"))
     person = self.board.ids['claude']
+    self.board_click(c, '#pf-tab-agents')  # Task #349: members on Agents, notifications on Details
     self.board_click(c, f'#pf-members .member-chip[data-agent-id="{person}"] .chip-remove')
+    self.board_click(c, '#pf-tab-details')
     self.board_click(c, '#pf-notify')
     self.board_click(c, '#pf-submit')
     c.wait_for("$('pf-error').textContent.includes('only assignee')", timeout=6)
@@ -23442,7 +23486,7 @@ class WiredBoardTests(unittest.TestCase):
             openWith = (a) => { got = a; };
             row.querySelector('.agent-main').dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true }));
             openWith = realOpen;
-            return { kept, probe: got && got.probe246, sameObject: got === row._d };
+            return { kept, probe: got && got.probe246, sameObject: got === liveAgents.get(id) };   // Task #348: one datum per agent
           })()""")
           self.assertEqual(fresh, {'kept': True, 'probe': 'fresh', 'sameObject': True})
 
@@ -23472,7 +23516,8 @@ class WiredBoardTests(unittest.TestCase):
               conv: String(cid),
               replacedConvs: convsAfter.filter((el) => !convs.includes(el)).map((el) => el.dataset.convId) };
           })()""")
-          self.assertEqual(changed['replacedAgents'], [changed['agent']], changed)
+          # Task #348: an agent row is a container now; a change patches inside it and the row itself is kept.
+          self.assertEqual(changed['replacedAgents'], [], changed)
           self.assertTrue(changed['renamed'], changed)
           self.assertLessEqual(set(changed['replacedConvs']), {changed['conv']}, changed)
 

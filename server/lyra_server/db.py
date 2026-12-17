@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 46
+SCHEMA_VERSION = 48
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -884,6 +884,12 @@ COMMIT;""")
       if v == 45:
         self._migrate_v46()
         v = 46
+      if v == 46:
+        self._migrate_v47()
+        v = 47
+      if v == 47:
+        self._migrate_v48()
+        v = 48
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1020,6 +1026,49 @@ COMMIT;""")
           c.execute(statement)
       migrate_guest_origins(c, now, shell_days)
       c.execute("UPDATE meta SET value='45' WHERE key='schema_version'")
+
+  def _migrate_v48(self):
+    ddl = _schema_sql().split('-- Widgets v48 begin', 1)[1].split('-- Widgets v48 end', 1)[0]
+    existing = {r[1] for r in self.conn.execute('PRAGMA table_info(messages)')}
+    cols = ("message_kind TEXT NOT NULL DEFAULT 'text' CHECK (message_kind IN ('text','widget','widget_action'))",
+            'widget_message_id INTEGER REFERENCES messages(id)')
+    add = ''.join('ALTER TABLE messages ADD COLUMN ' + col + ';' for col in cols if col.split()[0] not in existing)
+    self.conn.executescript('BEGIN IMMEDIATE;' + add + ddl +
+                            "UPDATE meta SET value='48' WHERE key='schema_version'; COMMIT;")
+
+  def _migrate_v47(self):
+    """Existing rows are ordinary tasks. Only an explicit v47 rollback leaves a Thread archive."""
+    ddl = _schema_sql().split('-- Threads v47 begin', 1)[1].split('-- Threads v47 end', 1)[0]
+    with self.tx() as c:
+      if 'kind' not in {r[1] for r in c.execute('PRAGMA table_info(tasks)')}:
+        c.execute("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'task' CHECK (kind IN ('task', 'thread'))")
+      c.execute(ddl)
+      if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v47_threads'").fetchone():
+        # Never silently discard a v46 edit. Recovery requires reconciling it against the offline backup.
+        if c.execute("""SELECT 1 FROM v47_threads a LEFT JOIN tasks t ON t.id=a.task_id
+                        WHERE t.id IS NULL OR t.version!=a.version OR t.project_id!=a.project_id
+                        OR t.status!=CASE a.thread_status WHEN 'closed' THEN 'cancelled' ELSE 'open' END
+                        OR t.active_worker_principal_id IS NOT NULL OR t.watchdog_enabled!=0
+                        OR t.blocked_reason IS NOT NULL OR t.priority!=0 LIMIT 1""").fetchone():
+          raise RuntimeError('Thread changed during schema 46 rollback. Reconcile with the backup before upgrading.')
+        c.execute("""UPDATE tasks SET kind='thread',status=(SELECT thread_status FROM v47_threads WHERE task_id=tasks.id)
+                     WHERE id IN (SELECT task_id FROM v47_threads)""")
+        c.execute("""INSERT INTO task_restore_settings
+                     (task_id,status,priority,blocked_reason,watchdog_enabled,watchdog_idle_sec,started_at,completed_at)
+                     SELECT task_id,status,priority,blocked_reason,watchdog_enabled,watchdog_idle_sec,started_at,completed_at
+                     FROM v47_threads WHERE status IS NOT NULL""")
+        if c.execute("""SELECT 1 FROM v47_thread_history a LEFT JOIN task_history h ON h.id=a.id
+                        WHERE h.id IS NULL OR a.task_id!=h.task_id
+                        OR h.status IS NOT CASE a.status WHEN 'closed' THEN 'cancelled' ELSE a.status END
+                        OR h.summary IS NOT CASE h.kind WHEN 'blocked' THEN 'Blocked' ELSE a.summary END
+                        OR h.detail IS NOT CASE h.kind WHEN 'blocked' THEN NULL ELSE a.detail END LIMIT 1""").fetchone():
+          raise RuntimeError('Thread history changed during rollback. Reconcile with the backup before upgrading.')
+        c.execute("""UPDATE task_history SET (status,summary,detail)=(
+                       SELECT status,summary,detail FROM v47_thread_history WHERE id=task_history.id)
+                     WHERE id IN (SELECT id FROM v47_thread_history)""")
+        c.execute('DROP TABLE v47_thread_history')
+        c.execute('DROP TABLE v47_threads')
+      c.execute("UPDATE meta SET value='47' WHERE key='schema_version'")
 
   def _migrate_v46(self):
     """Task #329: indexes for bounded event pruning and for clearing finished progress payloads (additive only)."""

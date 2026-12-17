@@ -2023,6 +2023,9 @@ class ClaudeSession:
             ident = req.get("tool_use_id") or payload.get("tool_use_id") or ""
             parent_id = req.get("parent_tool_use_id") or payload.get("parent_tool_use_id") or self._subagent_parents.get(ident)
 
+        active = self.operation == "prompt" and self.terminal is not None and not self.terminal.done()
+        if active:
+            self.last_update = time.monotonic()
         if tool_name in ("AskUserQuestion", "ExitPlanMode"):
             if subtype == "hook_callback":
                 return {
@@ -2034,7 +2037,6 @@ class ClaudeSession:
                 }
             return {"behavior": "deny", "message": LYRA_QUESTIONS_DENIAL}
 
-        active = self.operation == "prompt" and self.terminal is not None and not self.terminal.done()
         descriptor = self._tool_descriptor(tool_name, tool_input)
         kind = descriptor["kind"]
         if not active:

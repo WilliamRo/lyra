@@ -106,9 +106,13 @@ class Access:
         if 'last_query' in state:  # An active record written before the per-query window.
           read_times[state.pop('last_query')] = state.pop('last_read_at')
         previous = read_times.get(digest)
+        remaining = max(0, READ_LIMIT - state['reads'])
         if state['reads'] >= READ_LIMIT or (
             previous is not None and now - previous < REPEAT_SECONDS):
-          why = 'Active-conversation read limit reached.'
+          detail = f'remaining_reads: {remaining}/{READ_LIMIT} remaining'
+          if previous is not None and now - previous < REPEAT_SECONDS and state['reads'] < READ_LIMIT:
+            detail += f'; repeat query within {REPEAT_SECONDS}s'
+          why = f'Active-conversation read limit reached ({detail}).'
         else:
           read_times[digest] = now
           state['reads'] += 1
@@ -122,6 +126,7 @@ class Access:
         state['blocks'] += 1
         state.setdefault('blocked_at', now)
       _save(self.root, state)
+      self.state = state
     if why:
       raise RuntimeError(why + ' ' + STOP)
 

@@ -10,7 +10,8 @@ from .registry import can_read_all
 SUMMARIES = {
   'project': """SELECT p.id,p.name AS title,p.status,p.avatar,p.description,cv.id AS chat_id
     FROM projects p LEFT JOIN conversations cv ON cv.project_id=p.id AND cv.kind='project'""",
-  'task': """SELECT t.id,t.project_id,p.name AS project_title,t.title,t.status,t.priority,
+  'task': """SELECT t.id,t.kind,t.project_id,p.name AS project_title,t.title,t.status,
+    CASE WHEN t.kind='task' THEN t.priority END AS priority,
     cv.id AS conversation_id,cv.id AS chat_id FROM tasks t JOIN projects p ON p.id=t.project_id
     LEFT JOIN conversations cv ON cv.task_id=t.id AND cv.kind='task'""",
   'message': """SELECT m.id,m.conversation_id,cv.id AS chat_id,cv.kind AS conversation_kind,

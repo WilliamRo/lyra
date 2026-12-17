@@ -53,8 +53,11 @@
     }
     const ft = findTaskWithProject(n);
     if (ft) {
-      exact.push({ key: 'id-task:' + n, sec: 'exact', glyph: 'T', kind: 'Task', label: `Task #${n}: ${ft.task.title}`,
-        sub: `${ft.project.name}, ${stateLabel(TASK_STATES, ft.task.status).toLowerCase()}`,
+      const thread = isThread(ft.task);
+      exact.push({ key: 'id-task:' + n, sec: 'exact', glyph: thread ? '∞' : 'T',
+        kind: thread ? 'Thread' : 'Task',
+        label: `${thread ? 'Thread' : 'Task'} #${n}: ${ft.task.title}`,
+        sub: `${ft.project.name}, ${taskStatusLabel(ft.task).toLowerCase()}`,
         run: () => openRecentTask(ft.project.id, n) });
     }
     const c = knownConv(n);
@@ -68,8 +71,11 @@
     }
     const p = findProjectById(n);
     if (p) {
+      const taskTotal = Array.isArray(p.tasks) && (p.tasks.length || !p.task_counts?.total)
+        ? p.tasks.filter((t) => !isThread(t)).length
+        : (p.task_counts?.total || 0);
       exact.push({ key: 'id-project:' + n, sec: 'exact', glyph: 'P', kind: 'Project', label: `Project #${n}: ${p.name}`,
-        sub: `${plural((p.tasks || []).length, 'task')}, ${plural((p.members || []).length, 'member')}`,
+        sub: `${plural(taskTotal, 'task')}, ${plural((p.members || []).length, 'member')}`,
         run: () => openProjectTab(p) });
     }
     const mentions = results.filter((r) => r.id !== n).map((r) => ({ key: 'msg:' + r.id, sec: 'mentions', glyph: '#',

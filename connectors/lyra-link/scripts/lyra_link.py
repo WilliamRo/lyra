@@ -34,7 +34,7 @@ def _ago(ts, now):
   return f'{secs // 3600}h ago' if secs < 172800 else f'{secs // 86400}d ago'
 
 
-def ci_summary(data, now=None):
+def ci_summary(data, now=None, *, checks=False):
   """A short human reading of GET /api/v1/ci/runs: one line per branch, then the first failure of a red run."""
   now = time.time() if now is None else now
   latest = (data or {}).get('latest') or []
@@ -43,12 +43,19 @@ def ci_summary(data, now=None):
     return 'No CI runs.'
   lines = []
   for r in latest:
+    full = runs.get(r.get('id')) or {}
     counts = r.get('counts') or {}
     line = (f"{r.get('state', '?').upper():9} {r.get('branch')} @ {str(r.get('commit_sha') or '')[:7]}  "
             f"{counts.get('passed', 0)}/{counts.get('total', 0)} checks passed")
     if counts.get('failed'):
       line += f", {counts['failed']} failed"
     extras = []
+    tree_sha = r.get('tree_sha') or full.get('tree_sha')
+    base_sha = r.get('base_main_sha') or full.get('base_main_sha')
+    if tree_sha:
+      extras.append(f"tree {str(tree_sha)[:7]}")
+    if base_sha:
+      extras.append(f"base {str(base_sha)[:7]}")
     if r.get('cold_gzip_bytes') is not None:
       extras.append(f"cold gzip {r['cold_gzip_bytes']}")
     if r.get('audit_findings') is not None:
@@ -57,7 +64,17 @@ def ci_summary(data, now=None):
       extras.append('Tier 0 eligible' if r['tier0_eligible'] else 'not Tier 0')
     line += f"  [{', '.join(extras)}]" if extras else ''
     lines.append(f"{line}  ({_ago(r.get('updated_at'), now)})")
-    full = runs.get(r.get('id')) or {}
+    if checks:
+      for c in full.get('checks') or []:
+        if not isinstance(c, dict):
+          continue
+        detail = f"    {str(c.get('state') or '?').upper():9} {c.get('name') or '?'}"
+        if c.get('duration_ms') is not None:
+          detail += f"  {c['duration_ms']} ms"
+        excerpt = (c.get('excerpt') or '').strip().splitlines()
+        if excerpt:
+          detail += f" - {excerpt[0][:160]}"
+        lines.append(detail)
     bad = next((c for c in full.get('checks') or [] if c.get('state') in ('failed', 'error')), None)
     if bad:
       first = (bad.get('excerpt') or '').strip().splitlines()[:1]
@@ -74,7 +91,7 @@ def _client(handle):
   return c
 
 
-def _resolve_handoff_target(client, cfg, creds, raw):
+def _resolve_handoff_target(client, cfg, creds, raw, task_id=None):
   cleaned = str(raw or '').strip()
   if cleaned.startswith('@'):
     cleaned = cleaned[1:].strip()
@@ -91,9 +108,80 @@ def _resolve_handoff_target(client, cfg, creds, raw):
   self_handle = str(cfg.get('handle') or creds.get('handle') or '').lower()
   if low == self_handle and (creds.get('principal_id') or cfg.get('principal_id')):
     return int(creds.get('principal_id') or cfg.get('principal_id'))
-  for row in (client.teammates().get('teammates') or []):
-    if str(row.get('handle') or '').lower() == low:
-      return int(row['id'])
+
+  def _id_from_rows(rows):
+    for row in rows or []:
+      if not isinstance(row, dict) or str(row.get('handle') or '').lower() != low:
+        continue
+      val = row.get('id') or row.get('principal_id')
+      if val is not None:
+        try:
+          return int(val)
+        except (TypeError, ValueError):
+          continue
+    return None
+
+  # Live /api/v1/teammates rows may omit `id`/`principal_id`; keep them first for compatibility.
+  try:
+    data = client.teammates()
+    found = _id_from_rows(data.get('teammates') if isinstance(data, dict) else data)
+    if found is not None:
+      return found
+  except (LyraError, AttributeError, TypeError, ValueError, KeyError):
+    pass
+
+  # Resolve through project members (and task assignees/leaders exposed in the same view).
+  try:
+    data = client.projects()
+    projects = data.get('projects') if isinstance(data, dict) else data
+    for project in projects or []:
+      if not isinstance(project, dict):
+        continue
+      found = _id_from_rows(project.get('members'))
+      if found is not None:
+        return found
+      pm = project.get('pm')
+      if isinstance(pm, dict):
+        found = _id_from_rows([pm])
+        if found is not None:
+          return found
+      for task in project.get('tasks') or []:
+        if not isinstance(task, dict):
+          continue
+        found = _id_from_rows(task.get('assignees'))
+        if found is not None:
+          return found
+        for key in ('leader', 'active_worker'):
+          person = task.get(key)
+          if isinstance(person, dict):
+            found = _id_from_rows([person])
+            if found is not None:
+              return found
+  except (LyraError, AttributeError, TypeError, ValueError, KeyError):
+    pass
+
+  if task_id is not None:
+    try:
+      timeline = client.task_timeline(task_id)
+      if isinstance(timeline, dict):
+        found = _id_from_rows(timeline.get('people'))
+        if found is not None:
+          return found
+    except (LyraError, AttributeError, TypeError, ValueError, KeyError):
+      pass
+
+  try:
+    data = client.conversations()
+    conversations = data.get('conversations') if isinstance(data, dict) else data
+    for conversation in conversations or []:
+      if not isinstance(conversation, dict):
+        continue
+      found = _id_from_rows(conversation.get('members'))
+      if found is not None:
+        return found
+  except (LyraError, AttributeError, TypeError, ValueError, KeyError):
+    pass
+
   raise ValueError(f'unknown handoff handle: {raw}')
 
 
@@ -124,7 +212,7 @@ def message_parts(args, client):
 
 
 TURN_READS = {'history', 'conversation-messages', 'search-messages', 'check', 'conversations'}
-TURN_POSTS = {'send', 'reply', 'ask-owner'}
+TURN_POSTS = {'send', 'reply', 'ask-owner', 'widget-send', 'widget-action'}
 
 
 def managed_access(args, root):
@@ -135,6 +223,8 @@ def managed_access(args, root):
     return None
   state = access.state
   conv = getattr(args, 'conversation', None)
+  if args.cmd == 'widget-action':
+    conv = _client(args.handle).message_location(args.message)['conversation_id']
   if args.cmd == 'reply' or (args.cmd == 'ask-owner' and args.to is not None):
     if args.to in state['message_ids']:
       access.account('active_reply')
@@ -147,6 +237,10 @@ def managed_access(args, root):
     return None
   if args.cmd in TURN_READS:
     access.account('read', vars(args))
+    reads = int((access.state or {}).get('reads') or 0)
+    remaining = max(0, turnstate.READ_LIMIT - reads)
+    print(f'lyra-link: read budget {reads}/{turnstate.READ_LIMIT} used '
+          f'({remaining}/{turnstate.READ_LIMIT} remaining)', file=sys.stderr)
     return None
   access.account('post')
   return access
@@ -155,28 +249,10 @@ def managed_access(args, root):
 def post_message(args, access):
   """Reserve before upload; release on definite failure, retain uncertain writes."""
   try:
-    client = _client(args.handle)
-    if args.cmd == 'ask-owner':
-      try:
-        spec = json.loads(sys.stdin.read())
-      except ValueError as exc:
-        raise ValueError(f'ask-owner needs valid JSON on stdin: {{title, evidence, questions:[{{id,label,type,options,allow_other}}]}}') from exc
-      evidence, card = questions.build_ask_owner(spec)
-      body, ids = questions.render_message(evidence, card), []
+    if args.cmd in ('widget-send', 'widget-action'):
+      result = widget_command(args, access)
     else:
-      body, ids = message_parts(args, client)
-    if access:
-      access.dispatch()
-    if args.cmd == 'reply' or (args.cmd == 'ask-owner' and args.to is not None):
-      identity = json.dumps([args.handle, args.to, body, ids]) if ids else f'{args.handle}:{args.to}:{body}'
-      key = hashlib.sha256(identity.encode()).hexdigest()[:40]
-      kwargs = {'mode': args.mode, 'attachment_ids': ids} if args.cmd == 'reply' else {}
-      result = client.reply(args.to, body, client_msg_id=key, **kwargs)
-    elif args.conversation is not None:
-      kwargs = {'mode': args.mode, 'attachment_ids': ids} if args.cmd == 'send' else {}
-      result = client.conversation_send(args.conversation, body, client_msg_id=str(uuid.uuid4()), **kwargs)
-    else:
-      result = client.send(args.to, body, mode=args.mode, client_msg_id=str(uuid.uuid4()), attachment_ids=ids)
+      result = _dispatch_message(args, access)
   except BaseException as exc:
     if access:
       definite = isinstance(exc, LyraError) and 400 <= exc.status < 500
@@ -184,6 +260,32 @@ def post_message(args, access):
     raise
   if access:
     access.finish(sent=True)
+  return result
+
+
+def _dispatch_message(args, access):
+  client = _client(args.handle)
+  if args.cmd == 'ask-owner':
+    try:
+      spec = json.loads(sys.stdin.read())
+    except ValueError as exc:
+      raise ValueError(f'ask-owner needs valid JSON on stdin: {{title, evidence, questions:[{{id,label,type,options,allow_other}}]}}') from exc
+    evidence, card = questions.build_ask_owner(spec)
+    body, ids = questions.render_message(evidence, card), []
+  else:
+    body, ids = message_parts(args, client)
+  if access:
+    access.dispatch()
+  if args.cmd == 'reply' or (args.cmd == 'ask-owner' and args.to is not None):
+    identity = json.dumps([args.handle, args.to, body, ids]) if ids else f'{args.handle}:{args.to}:{body}'
+    key = hashlib.sha256(identity.encode()).hexdigest()[:40]
+    kwargs = {'mode': args.mode, 'attachment_ids': ids} if args.cmd == 'reply' else {}
+    result = client.reply(args.to, body, client_msg_id=key, **kwargs)
+  elif args.conversation is not None:
+    kwargs = {'mode': args.mode, 'attachment_ids': ids} if args.cmd == 'send' else {}
+    result = client.conversation_send(args.conversation, body, client_msg_id=str(uuid.uuid4()), **kwargs)
+  else:
+    result = client.send(args.to, body, mode=args.mode, client_msg_id=str(uuid.uuid4()), attachment_ids=ids)
   return result
 
 
@@ -374,7 +476,27 @@ def diary_command(args):
     ))
   elif args.action == 'add':
     tags = _parse_tags(args.tags, args.tag)
-    out(client.diary_add(sys.stdin.read(), tags=tags, task_id=args.task_id, message_id=args.message_id))
+    raw = sys.stdin.read() if args.stdin else (args.body if args.body is not None else '')
+    body = raw.strip()
+    if not body:
+      raise ValueError('diary body must not be empty')
+    if len(body) > DIARY_BODY_MAX:
+      raise ValueError(f'diary body must be at most {DIARY_BODY_MAX} characters')
+    result = client.diary_add(raw, tags=tags, task_id=args.task_id, message_id=args.message_id)
+    entry = (result or {}).get('entry') or {}
+    entry_id = entry.get('id')
+    if args.verify:
+      verified = False
+      if entry_id is not None:
+        listing = client.diary_list(q=f'D{entry_id}', limit=10)
+        entries = (listing or {}).get('entries') or []
+        verified = any(isinstance(item, dict) and item.get('id') == entry_id for item in entries)
+      if not verified:
+        raise RuntimeError(f'diary verification failed: D{entry_id} not found after save')
+    if args.id_only:
+      print(entry.get('ref') or (f'D{entry_id}' if entry_id is not None else 'D?'))
+    else:
+      out(result)
   elif args.action == 'edit':
     tags = _parse_tags(args.tags, args.tag)
     body = sys.stdin.read() if args.stdin else None
@@ -417,6 +539,248 @@ def _invite(value):
   return value
 
 
+DIARY_BODY_MAX = 1500
+
+
+def _add_handle_args(sp):
+  sp.add_argument('pos_handle', nargs='?', metavar='handle')
+  sp.add_argument('--handle', dest='handle_opt', help='linked identity (defaults to this session)')
+
+
+def _add_handle_option(sp):
+  sp.add_argument('--handle', dest='handle_opt', help='linked identity (defaults to this session)')
+
+
+def _resolve_handle_pair(pos, opt):
+  if pos and opt and pos != opt:
+    raise ValueError(f'conflicting handles: {pos} and {opt}')
+  return opt or pos
+
+
+def _normalize_cli_args(a):
+  cmd = a.cmd
+  if cmd in ('task-timeline', 'task-get', 'task-close'):
+    task_id = getattr(a, 'task_opt', None)
+    handle = getattr(a, 'handle_opt', None)
+    for token in getattr(a, 'tokens', None) or []:
+      text = str(token).strip()
+      if not text:
+        continue
+      if text.isdigit():
+        value = int(text)
+        if task_id is not None and task_id != value:
+          raise ValueError(f'conflicting task IDs: {task_id} and {value}')
+        task_id = value
+      else:
+        if handle is not None and handle != text:
+          raise ValueError(f'conflicting handles: {handle} and {text}')
+        handle = text
+    if task_id is None or task_id <= 0:
+      raise ValueError('a positive task ID is required')
+    a.task_id = int(task_id)
+    a.handle = handle
+    return
+  if cmd == 'task-event':
+    pos_summary = getattr(a, 'summary', None)
+    opt_summary = getattr(a, 'summary_opt', None)
+    if pos_summary is not None and opt_summary is not None and pos_summary != opt_summary:
+      raise ValueError('summary given twice with different values')
+    summary = opt_summary if opt_summary is not None else pos_summary
+    if summary is None or not str(summary).strip():
+      raise ValueError('task-event requires a summary (positional or --summary)')
+    if a.task_id is None or a.task_id <= 0:
+      raise ValueError('a positive task ID is required')
+    a.summary = summary
+    a.handle = _resolve_handle_pair(getattr(a, 'pos_handle', None), getattr(a, 'handle_opt', None))
+    return
+  if cmd == 'ci-status':
+    pos = getattr(a, 'pos_handle', None)
+    opt = getattr(a, 'handle_opt', None)
+    handle = None
+    if pos is not None:
+      text = str(pos).strip()
+      if text.isdigit() and a.task is None:
+        a.task = int(text)
+      else:
+        handle = text
+    if handle and opt and handle != opt:
+      raise ValueError(f'conflicting handles: {handle} and {opt}')
+    a.handle = handle or opt or None
+    if a.task is not None and a.task <= 0:
+      raise ValueError('--task must be a positive integer')
+    return
+  if hasattr(a, 'pos_handle') or hasattr(a, 'handle_opt'):
+    a.handle = _resolve_handle_pair(getattr(a, 'pos_handle', None), getattr(a, 'handle_opt', None))
+
+
+TASK_GET_FIELDS = ('id', 'project_id', 'title', 'status', 'version', 'priority', 'leader', 'assignees',
+                   'active_worker', 'watchdog', 'ci', 'blocked_reason', 'conversation_id')
+
+
+def _require_positive_int(value, field):
+  if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+    raise ValueError(f'{field} must be a positive integer')
+  return value
+
+
+def _find_task(client, task_id):
+  data = client.projects()
+  projects = data.get('projects') if isinstance(data, dict) else data
+  for project in projects or []:
+    if not isinstance(project, dict):
+      continue
+    for task in project.get('tasks') or []:
+      if isinstance(task, dict) and task.get('id') == task_id:
+        return project, task
+  raise ValueError(f'unknown task: {task_id}')
+
+
+def _task_get(client, task_id, *, with_timeline=False):
+  _project, task = _find_task(client, task_id)
+  result = {key: task.get(key) for key in TASK_GET_FIELDS}
+  if with_timeline:
+    timeline = client.task_timeline(task_id)
+    meta = (timeline or {}).get('task') if isinstance(timeline, dict) else None
+    if isinstance(meta, dict):
+      for key in ('project_id', 'title', 'status', 'priority', 'blocked_reason', 'conversation_id'):
+        if result.get(key) is None and meta.get(key) is not None:
+          result[key] = meta.get(key)
+    result['timeline'] = timeline
+  return result
+
+
+def _comment_body(args):
+  body = sys.stdin.read() if getattr(args, 'stdin', False) else (getattr(args, 'body', None) or '')
+  if not body.strip():
+    raise ValueError('comment body must not be empty')
+  return body
+
+
+def comment_command(args):
+  client = _client(_resolve(args.handle))
+  if args.action == 'create':
+    message_id = args.message_id if args.message_id is not None else args.message_opt
+    message_id = _require_positive_int(message_id, 'message id')
+    quote = args.quote
+    if not isinstance(quote, str) or not quote.strip():
+      raise ValueError('--quote is required')
+    payload = {'quote_text': quote, 'body': _comment_body(args), 'anchor_kind': args.anchor_kind}
+    if args.client_msg_id is not None:
+      payload['client_msg_id'] = args.client_msg_id
+    if args.target is not None:
+      payload['target_principal_id'] = args.target
+    out(client.comment_create(message_id, payload))
+  elif args.action == 'get':
+    thread_id = args.thread_id if args.thread_id is not None else args.thread_opt
+    out(client.comment_get(_require_positive_int(thread_id, 'thread id')))
+  elif args.action == 'reply':
+    thread_id = args.thread_id if args.thread_id is not None else args.thread_opt
+    thread_id = _require_positive_int(thread_id, 'thread id')
+    payload = {'body': _comment_body(args)}
+    if args.reply_to is not None:
+      payload['reply_to_id'] = args.reply_to
+    if args.client_msg_id is not None:
+      payload['client_msg_id'] = args.client_msg_id
+    if args.mode is not None:
+      payload['mode'] = args.mode
+    if args.target is not None:
+      payload['target_principal_id'] = args.target
+    out(client.comment_reply(thread_id, payload))
+  elif args.action in ('resolve', 'reopen'):
+    thread_id = args.thread_id if args.thread_id is not None else args.thread_opt
+    out(client.comment_set_dismissed(_require_positive_int(thread_id, 'thread id'), args.action == 'resolve'))
+  else:
+    raise ValueError(f'unknown comment action: {args.action}')
+
+
+def widget_commands(sub):
+  for command in ('widget-send', 'widget-state', 'widget-action', 'widget-reject'):
+    p = sub.add_parser(command)
+    p.add_argument('pos_handle', nargs='?')
+    p.add_argument('--handle', dest='handle_opt', help='linked identity (defaults to this session)')
+    if command != 'widget-reject':
+      p.add_argument('--stdin', action='store_true', help='read JSON from stdin (the only input for private states)')
+    if command == 'widget-send':
+      p.add_argument('--conversation', '--conversation-id', type=int, required=True)
+      p.add_argument('--html-file', type=Path, help='UTF-8 HTML bundle, or supply html/upload_id in stdin JSON')
+      p.add_argument('--mode', choices=('live', 'static'))
+      p.add_argument('--title')
+      p.add_argument('--summary')
+      p.add_argument('--height-hint', type=int)
+      p.add_argument('--controller-principal-id', type=int)
+      p.add_argument('--client-msg-id')
+      continue
+    p.add_argument('--message', '--message-id', type=int, required=True)
+    if command == 'widget-state':
+      op = p.add_mutually_exclusive_group(required=True)
+      op.add_argument('--mine', action='store_true', help='read your own widget view')
+      op.add_argument('--expected-rev', type=int, help='apply a JSON patch from stdin and/or the following options')
+      bundle = p.add_mutually_exclusive_group()
+      bundle.add_argument('--html', '--html-file', dest='html_file', type=Path, metavar='FILE',
+                          help='replace this live widget with a UTF-8 HTML file')
+      bundle.add_argument('--upload-id', type=int, help='bind a pending bundle upload for this conversation')
+      p.add_argument('--ack-action', type=int, action='append', metavar='ID')
+      p.add_argument('--reject-action', action='append', metavar='ID:REASON')
+      p.add_argument('--end', action='store_true')
+      p.add_argument('--summary')
+    elif command == 'widget-action':
+      p.add_argument('--expected-rev', type=int, required=True)
+      p.add_argument('--action', required=True)
+      p.add_argument('--client-action-id', required=True)
+    else:
+      p.add_argument('--action-id', type=int, required=True)
+      p.add_argument('--reason', required=True)
+
+
+def widget_command(a, access=None):
+  client = _client(_resolve(a.handle))
+  if a.cmd == 'widget-reject':
+    return client.widget_reject(a.message, a.action_id, a.reason)
+  if a.cmd == 'widget-state' and a.mine:
+    if (a.stdin or a.ack_action or a.reject_action or a.end or a.summary is not None
+        or a.html_file is not None or a.upload_id is not None):
+      raise ValueError('--mine is read-only')
+    return client.widget_state(a.message)
+  data = json.load(sys.stdin) if a.stdin else {}
+  if a.cmd == 'widget-action':
+    if access:
+      access.dispatch()
+    return client.widget_action(a.message, dict(expected_rev=a.expected_rev, action=a.action,
+                                                client_action_id=a.client_action_id, payload=data))
+  if not isinstance(data, dict):
+    raise ValueError('expected a JSON object on stdin')
+  if a.html_file is not None:
+    if 'html' in data or 'upload_id' in data:
+      raise ValueError('provide only one bundle source')
+    data['html'] = a.html_file.read_bytes().decode('utf-8')
+  if a.cmd == 'widget-send':
+    for key in ('mode', 'title', 'summary', 'height_hint', 'controller_principal_id', 'client_msg_id'):
+      if getattr(a, key) is not None:
+        data[key] = getattr(a, key)
+    if access:
+      access.dispatch()
+    return client.widget_send(a.conversation, data)
+  if a.upload_id is not None:
+    if 'html' in data or 'upload_id' in data:
+      raise ValueError('provide only one bundle source')
+    data['upload_id'] = a.upload_id
+  data['expected_rev'] = a.expected_rev
+  if a.end:
+    data['ended'] = True
+  if a.summary is not None:
+    data['summary'] = a.summary
+  if a.ack_action:
+    data['ack_actions'] = a.ack_action
+  if a.reject_action:
+    data['reject_actions'] = []
+    for entry in a.reject_action:
+      aid, _, reason = entry.partition(':')
+      if not reason.strip():
+        raise ValueError('--reject-action requires ID:REASON')
+      data['reject_actions'].append(dict(id=int(aid), reason=reason))
+  return client.widget_state(a.message, data)
+
+
 def main(argv=None):
   p = argparse.ArgumentParser(prog='lyra_link.py', description='Lyra connector for Claude Code')
   sub = p.add_subparsers(dest='cmd', required=True)
@@ -452,9 +816,13 @@ def main(argv=None):
   rs.add_argument('--provider', help='filter by pool/runtime provider (e.g. openai, anthropic, google)')
   rs.add_argument('--include-owner', action='store_true', help='include the owner entry alongside agents')
 
+  widget_commands(sub)
+
   avatar = sub.add_parser('avatar', help='set a preset, upload a picture, or reset to initials')
   avatar.add_argument('--handle', help='linked identity (defaults to this session)')
-  avatar.add_argument('--target', help='another admitted agent handle (Consul only)')
+  selector = avatar.add_mutually_exclusive_group()
+  selector.add_argument('--target', action='append', metavar='HANDLE', help='admitted agent handle (Consul for peers)')
+  selector.add_argument('--project', action='append', metavar='ID', help='any local project (current Consul only)')
   avatar.add_argument('--icon', help='preset icon')
   avatar.add_argument('--color', help='palette color or hex value')
   avatar.add_argument('--image', help='PNG, JPEG or WebP file')
@@ -496,15 +864,19 @@ def main(argv=None):
   diary = sub.add_parser('diary', help='read, search, add, edit or delete your private Agent Diary')
   dsubs = diary.add_subparsers(dest='action', required=True)
   d_add = dsubs.add_parser('add', help='record a new reflective diary entry')
-  d_add.add_argument('handle', nargs='?')
-  d_add.add_argument('--stdin', action='store_true', required=True, help='read entry text from stdin')
+  _add_handle_args(d_add)
+  d_add_body = d_add.add_mutually_exclusive_group(required=True)
+  d_add_body.add_argument('--stdin', action='store_true', help='read entry text from stdin')
+  d_add_body.add_argument('--body', metavar='TEXT', help='entry text (alternative to --stdin)')
+  d_add.add_argument('--verify', action='store_true', help='read the saved entry back to verify it persisted')
+  d_add.add_argument('--id-only', action='store_true', help='print only the D<id> reference')
   d_add.add_argument('--tags', help='comma-separated short tags (up to 5)')
   d_add.add_argument('--tag', action='append', default=None, help='add one tag (repeatable)')
   d_add.add_argument('--task', '--task-id', dest='task_id', type=int, help='optional Task #N reference')
   d_add.add_argument('--message', '--message-id', dest='message_id', type=int, help='optional message #M reference')
 
   d_list = dsubs.add_parser('list', help='search and browse your diary entries (max 10 per page)')
-  d_list.add_argument('handle', nargs='?')
+  _add_handle_args(d_list)
   d_list.add_argument('--q', help='keyword or D<id> search')
   d_list.add_argument('--tag', help='filter by tag')
   d_list.add_argument('--task', '--task-id', dest='task_id', type=int, help='filter by Task #N')
@@ -514,7 +886,7 @@ def main(argv=None):
   d_list.add_argument('--limit', type=int, default=10)
 
   d_edit = dsubs.add_parser('edit', help='update an existing diary entry')
-  d_edit.add_argument('handle', nargs='?')
+  _add_handle_args(d_edit)
   d_edit.add_argument('--id', type=int, required=True)
   d_edit.add_argument('--expected-version', type=int, required=True)
   d_edit.add_argument('--stdin', action='store_true', help='read updated text from stdin')
@@ -522,14 +894,14 @@ def main(argv=None):
   d_edit.add_argument('--tag', action='append', default=None, help='replace tags (repeatable)')
 
   d_del = dsubs.add_parser('delete', help='delete a diary entry')
-  d_del.add_argument('handle', nargs='?')
+  _add_handle_args(d_del)
   d_del.add_argument('--id', type=int, required=True)
   d_del.add_argument('--expected-version', type=int, required=True)
 
   skill = sub.add_parser('skill', help='browse, read, propose or curate on-demand managed skills')
   ssubs = skill.add_subparsers(dest='action', required=True)
   s_list = ssubs.add_parser('list', help='list skill catalog headers')
-  s_list.add_argument('handle', nargs='?')
+  _add_handle_args(s_list)
   s_list.add_argument('--scope', choices=('org', 'project', 'charter', 'agent'))
   s_list.add_argument('--project', type=int)
   s_list.add_argument('--tier', choices=('senator',))
@@ -539,7 +911,7 @@ def main(argv=None):
   s_list.add_argument('--include-body', action='store_true', help='include full skill bodies')
 
   s_get = ssubs.add_parser('get', help='read a single skill including its body')
-  s_get.add_argument('handle', nargs='?')
+  _add_handle_args(s_get)
   s_get.add_argument('--id', type=int)
   s_get.add_argument('--slug')
   s_get.add_argument('--scope', choices=('org', 'project', 'charter', 'agent'))
@@ -548,7 +920,7 @@ def main(argv=None):
   s_get.add_argument('--agent', type=int)
 
   s_add = ssubs.add_parser('add', help='create or propose a managed skill')
-  s_add.add_argument('handle', nargs='?')
+  _add_handle_args(s_add)
   s_add.add_argument('--scope', choices=('org', 'project', 'charter', 'agent'), required=True)
   s_add.add_argument('--project', type=int)
   s_add.add_argument('--tier', choices=('senator',))
@@ -561,7 +933,7 @@ def main(argv=None):
   s_add_body.add_argument('--stdin', action='store_true', help='read skill body from stdin')
 
   s_edit = ssubs.add_parser('edit', help='update a managed skill')
-  s_edit.add_argument('handle', nargs='?')
+  _add_handle_args(s_edit)
   s_edit.add_argument('--id', type=int, required=True)
   s_edit.add_argument('--expected-version', type=int, required=True)
   s_edit.add_argument('--slug')
@@ -573,7 +945,7 @@ def main(argv=None):
 
   for s_action in ('archive', 'restore', 'approve', 'reject', 'delete'):
     sp = ssubs.add_parser(s_action, help=f'{s_action} a managed skill')
-    sp.add_argument('handle', nargs='?')
+    _add_handle_args(sp)
     sp.add_argument('--id', type=int, required=True)
     sp.add_argument('--expected-version', type=int, required=True)
 
@@ -671,8 +1043,11 @@ def main(argv=None):
 
   te = sub.add_parser('task-event', help='record a structured execution timeline event on a task')
   te.add_argument('task_id', type=int)
-  te.add_argument('summary')
-  te.add_argument('--handle', help='linked identity (defaults to this session)')
+  te.add_argument('summary', nargs='?')
+  te.add_argument('pos_handle', nargs='?', metavar='handle')
+  te.add_argument('--summary', dest='summary_opt', metavar='TEXT',
+                  help='milestone summary (alias for the positional summary)')
+  _add_handle_option(te)
   te.add_argument('--kind', choices=('milestone', 'status', 'note'), default='milestone')
   te.add_argument('--stage', choices=('request', 'spec', 'kickoff', 'build', 'review', 'rework',
                                       'qa', 'release', 'blocked', 'note'))
@@ -690,8 +1065,64 @@ def main(argv=None):
   te.add_argument('--idem', dest='idem', help='idempotency key for retry-safe posting')
 
   tt = sub.add_parser('task-timeline', help='read structured task timeline and audit metrics')
-  tt.add_argument('task_id', type=int)
-  tt.add_argument('--handle', help='linked identity (defaults to this session)')
+  tt.add_argument('tokens', nargs='*', metavar='TASK_OR_HANDLE')
+  tt.add_argument('--task', dest='task_opt', type=int, help='task number')
+  _add_handle_option(tt)
+
+  tg = sub.add_parser('task-get', help='read single-task metadata from the live project board')
+  tg.add_argument('tokens', nargs='*', metavar='TASK_OR_HANDLE')
+  tg.add_argument('--task', dest='task_opt', type=int, help='task number')
+  tg.add_argument('--with-timeline', action='store_true',
+                  help='enrich with GET /api/v1/tasks/{id}/timeline')
+  _add_handle_option(tg)
+
+  tclose = sub.add_parser('task-close', help='mark a task done or cancelled with an expected version')
+  tclose.add_argument('tokens', nargs='*', metavar='TASK_OR_HANDLE')
+  tclose.add_argument('--task', dest='task_opt', type=int, help='task number')
+  tclose.add_argument('--status', choices=('done', 'cancelled'), default='done',
+                      help='target status (default: done)')
+  tclose.add_argument('--expected-version', type=int,
+                      help='task version to guard the PATCH (auto-fetched when omitted)')
+  _add_handle_option(tclose)
+
+  cm = sub.add_parser('comment', help='read and write inline comment threads on messages')
+  csubs = cm.add_subparsers(dest='action', required=True)
+  cc = csubs.add_parser('create', help='start a comment thread on a message')
+  _add_handle_option(cc)
+  cc.add_argument('message_id', nargs='?', type=int)
+  cc.add_argument('--message', '--message-id', dest='message_opt', type=int)
+  cc.add_argument('--quote', '--quote-text', dest='quote', required=True,
+                  help='quoted text the thread anchors to')
+  cbody = cc.add_mutually_exclusive_group(required=True)
+  cbody.add_argument('--body', dest='body', metavar='TEXT')
+  cbody.add_argument('--stdin', action='store_true', help='read comment body from stdin')
+  cc.add_argument('--anchor-kind', choices=('body', 'question_card'), default='body')
+  cc.add_argument('--client-msg-id')
+  cc.add_argument('--target', type=int, help='target principal ID override')
+
+  cg = csubs.add_parser('get', help='read one comment thread')
+  _add_handle_option(cg)
+  cg.add_argument('thread_id', nargs='?', type=int)
+  cg.add_argument('--thread', '--id', dest='thread_opt', type=int)
+
+  cr = csubs.add_parser('reply', help='reply in an existing comment thread')
+  _add_handle_option(cr)
+  cr.add_argument('thread_id', nargs='?', type=int)
+  cr.add_argument('--thread', '--id', dest='thread_opt', type=int)
+  rbody = cr.add_mutually_exclusive_group(required=True)
+  rbody.add_argument('--body', dest='body', metavar='TEXT')
+  rbody.add_argument('--stdin', action='store_true', help='read reply body from stdin')
+  cr.add_argument('--reply-to', type=int, help='message ID inside the thread to reply to')
+  cr.add_argument('--mode', choices=('queue', 'jump', 'steer'))
+  cr.add_argument('--client-msg-id')
+  cr.add_argument('--target', type=int, help='target principal ID override')
+
+  for c_action, c_help in (('resolve', 'resolve/dismiss a comment thread'),
+                           ('reopen', 'reopen a dismissed comment thread')):
+    cp = csubs.add_parser(c_action, help=c_help)
+    _add_handle_option(cp)
+    cp.add_argument('thread_id', nargs='?', type=int)
+    cp.add_argument('--thread', '--id', dest='thread_opt', type=int)
 
   tc = sub.add_parser('timeline-correct', help='correct or reverse one finished task delivery on the Gantt')
   tc.add_argument('task_id', type=int)
@@ -715,7 +1146,10 @@ def main(argv=None):
   ci.add_argument('--branch', help='exact branch name, such as tasks/262-deni or main')
   ci.add_argument('--limit', type=int, default=5, help='how many recent runs to read (1 to 50, default 5)')
   ci.add_argument('--json', action='store_true', help='print the server answer as JSON instead of a summary')
-  ci.add_argument('--handle', help='linked identity (defaults to this session)')
+  ci.add_argument('--checks', '-v', action='store_true',
+                  help='also print each check status, duration and excerpt')
+  ci.add_argument('pos_handle', nargs='?', metavar='handle')
+  ci.add_argument('--handle', dest='handle_opt', help='linked identity (defaults to this session)')
 
   sub.add_parser('hook', help='Claude Code hook entry (reads hook JSON on stdin)')
 
@@ -726,13 +1160,19 @@ def main(argv=None):
   e.add_argument('--delay', type=float, default=0.0)
   e.add_argument('--max', type=int, default=0)
 
-  a = p.parse_args(argv)
+  a, extras = p.parse_known_args(argv)
+  if extras:
+    if a.cmd in ('task-get', 'task-close', 'task-timeline') and not any(str(x).startswith('-') for x in extras):
+      a.tokens = list(getattr(a, 'tokens', None) or []) + list(extras)
+    else:
+      p.error('unrecognized arguments: ' + ' '.join(extras))
   if a.cmd == 'timeline-correct':
     if a.reverse and (a.expect_id is None or a.expect_id <= 0):
       tc.error('--reverse requires the correction record number in --expect-id')
     if not a.reverse and a.evidence is None:
       tc.error('--lane requires --evidence')
   try:
+    _normalize_cli_args(a)
     access = None
     marker = store.state_root() / store.LEGATUS_MARKER
     if marker.exists():
@@ -760,9 +1200,19 @@ def main(argv=None):
                                  clear_account_id=a.clear_account_id, runtime=a.runtime))
     elif a.cmd == 'link':
       out(link.link(a.handle, SCRIPT))
+    elif a.cmd in ('widget-state', 'widget-reject'):
+      out(widget_command(a))
     elif a.cmd == 'avatar':
-      out(_client(_resolve(a.handle)).update_avatar(icon=a.icon, color=a.color, image=a.image,
-                                                   reset=a.reset, target_handle=a.target))
+      if len(a.target or a.project or []) > 1:
+        raise ValueError('supply only one avatar target')
+      project_id = _UNSET
+      if a.project:
+        raw = a.project[0]
+        if not (raw.isascii() and raw.isdecimal() and len(raw) <= 19 and not raw.startswith('0')):
+          raise ValueError('--project must be a positive decimal ID')
+        project_id = int(raw)
+      out(_client(_resolve(a.handle)).update_avatar(icon=a.icon, color=a.color, image=a.image, reset=a.reset,
+                                                   target_handle=a.target[0] if a.target else None, project_id=project_id))
     elif a.cmd == 'withdraw-card':
       if a.message <= 0 or a.card < 0:
         raise ValueError('--message must be positive and --card must be non-negative')
@@ -829,7 +1279,22 @@ def main(argv=None):
       if a.json:
         out(data)
       else:
-        print(ci_summary(data))
+        print(ci_summary(data, checks=a.checks))
+    elif a.cmd == 'task-get':
+      out(_task_get(_client(_resolve(a.handle)), a.task_id, with_timeline=a.with_timeline))
+    elif a.cmd == 'task-close':
+      client = _client(_resolve(a.handle))
+      version = a.expected_version
+      if version is None:
+        _project, task = _find_task(client, a.task_id)
+        version = task.get('version')
+      if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        raise ValueError('could not determine task version; pass --expected-version')
+      if a.expected_version is not None and a.expected_version < 1:
+        raise ValueError('--expected-version must be a positive integer')
+      out(client.task_patch(a.task_id, {'status': a.status, 'expected_version': int(version)}))
+    elif a.cmd == 'comment':
+      comment_command(a)
     elif a.cmd == 'task-event':
       client, cfg, creds = _client_and_meta(_resolve(a.handle))
       refs = {}
@@ -843,7 +1308,7 @@ def main(argv=None):
         refs['attachment_ids'] = a.attachments
       handoff_to = _UNSET
       if a.handoff is not None:
-        handoff_to = _resolve_handoff_target(client, cfg, creds, a.handoff)
+        handoff_to = _resolve_handoff_target(client, cfg, creds, a.handoff, task_id=a.task_id)
       out(client.task_event(
         a.task_id, a.summary, kind=a.kind, stage=a.stage, verdict=a.verdict, detail=a.detail,
         source_message_id=a.msg, artifact_refs=refs or None, visibility=a.visibility,

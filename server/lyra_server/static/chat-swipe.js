@@ -40,9 +40,13 @@
         '.work-pop:not([hidden]), .hash-pop:not([hidden]), [popover]:is(:popover-open)');
   }
 
-  function surface(el) {
-    if (!el.closest?.('#conv-header, #task-strip, #pinned-bar, #messages') ||
-        el.closest('input, textarea, select, [contenteditable]')) return false;
+  // A joined org's thread (Task #341) offers its header and message list; a Home chat its own surfaces.
+  const LOCAL_SURFACE = '#conv-header, #task-strip, #pinned-bar, #messages';
+  const REMOTE_SURFACE = '#ext-thread-view .ext-thread-head, #ext-thread-view .ext-thread-scroll';
+
+  function surface(el, remote) {
+    if (!el.closest?.(remote ? REMOTE_SURFACE : LOCAL_SURFACE) ||
+        el.closest('input, textarea, select, [contenteditable], .lw-card, .lw-pin')) return false;    // Task #351: a widget owns its gestures
     // Even at scrollLeft = 0 the nested scroller owns the entire gesture.
     for (; el && !el.matches('.conv-view'); el = el.parentElement) {
       if (el.scrollWidth > el.clientWidth + 1 && /^(auto|scroll)$/.test(getComputedStyle(el).overflowX)) return false;
@@ -59,10 +63,18 @@
     const list = grid.querySelector('.conv-list-wrap');
     const scale = () => root.visualViewport?.scale || 1;
     let drag = null, frame = 0, timer = 0, suppressUntil = 0;
+    // Joined threads clear S.conv. Their gesture holds the {org, chat, mount} it started on instead.
+    const fed = () => root.LyraFederation;
+    const remoteToken = () => (!S.conv && fed()?.swipeThreadToken?.()) || null;
+
+    function sameChat() {
+      if (!drag) return !!S.conv || !!remoteToken();
+      if (drag.remote) return !!fed()?.sameThreadToken?.(remoteToken(), drag.remote);
+      return !!S.conv && drag.chat === S.conv && drag.chatId === S.conv.id;
+    }
 
     function current() {
-      return grid.classList.contains('swipe-ready') && !mqWide.matches && scale() <= 1.02 &&
-        S.conv && (!drag || (drag.chat === S.conv && drag.chatId === S.conv.id)) &&
+      return grid.classList.contains('swipe-ready') && !mqWide.matches && scale() <= 1.02 && sameChat() &&
         currentTab() === 'chats' && grid.dataset.view === 'thread' &&
         !$('main').hidden && !document.hidden;
     }
@@ -102,8 +114,11 @@
       suppressUntil = performance.now() + 500;
       const end = () => {
         const back = drag.commit && current() && !blocked();
+        const remote = drag.remote;
         reset();
-        if (back) goBackToList();
+        if (!back) return;
+        if (remote) fed()?.swipeCloseThread?.(remote);
+        else goBackToList();
       };
       if (!drag.ms) return end();
       grid.style.setProperty('--swipe-time', drag.ms + 'ms');
@@ -137,12 +152,16 @@
       if (drag) return track(ev);
       suppressUntil = 0;
       if (ev.pointerType !== 'touch' || !ev.isPrimary || !view.contains(ev.target)) return;
-      if (!current() || !surface(ev.target) || blocked()) return;
+      const remote = remoteToken();
+      if (!current() || !surface(ev.target, !!remote) || blocked()) return;
       drag = step(null, ev, scale());
       if (drag) {
         drag.width = view.offsetWidth;
-        drag.chat = S.conv;
-        drag.chatId = S.conv.id;
+        if (remote) drag.remote = remote;
+        else {
+          drag.chat = S.conv;
+          drag.chatId = S.conv.id;
+        }
       }
     }
 

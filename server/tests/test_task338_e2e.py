@@ -14,6 +14,7 @@ for path in (TESTS.parent, TESTS, TESTS / 'js'):
 
 import test_board_e2e as board
 from cdp import Chrome
+from e2e_helpers import hold
 
 
 @unittest.skipUnless(os.environ.get('LYRA_BROWSER_TESTS') == '1', 'set LYRA_BROWSER_TESTS=1 to run Chrome tests')
@@ -48,9 +49,12 @@ class Task338E2E(unittest.TestCase):
     self.c.wait_for(f"S.msgsConvId === {cid} && !!document.querySelector('{self.pencil}:enabled')", timeout=8)
 
   def hold(self, path):
-    event = self.qa.hold_next(path, method='GET')
-    self.addCleanup(event.set)
-    return event
+    return hold(self, self.qa, path, timeout=30).release
+
+  def agents(self):
+    # Task #345: the picker, its placeholder and its Retry are on the Agents tab.
+    self.click(self.c, '#tf-tab-agents')
+    self.c.wait_for("!$('tf-panel-agents').inert && $('tf-tab-agents').ariaSelected === 'true'", timeout=3)
 
   def arrow(self, direction, selector):
     vk = {'Left': 37, 'Up': 38, 'Right': 39, 'Down': 40}[direction]
@@ -115,7 +119,7 @@ class Task338E2E(unittest.TestCase):
     self.instant(self.pencil, 'task', 'Edit task')
     self.wait_reads(self.path, '/static/projects-ui.js', '/static/members.js')
     self.assertNotIn(self.project, self.reads())
-    self.assertEqual(c.eval("""[$('tf-project').textContent, $('tf-title').value, $('tf-status').value,
+    self.assertEqual(c.eval("""[$('tf-project').dataset.tip, $('tf-title').value, $('tf-status').value,
       $('tf-priority').value, $('tf-blocked').value, $('tf-desc').disabled, $('tf-desc').ariaBusy,
       $('tf-assignees').textContent, $('tf-assignees').ariaBusy, $('tf-submit').disabled]"""),
       ['Project: Route audit', self.task['title'], self.task['status'], str(self.task['priority']),
@@ -195,6 +199,7 @@ class Task338E2E(unittest.TestCase):
       fail_members.set()
       c.wait_for("!!document.querySelector('#tf-assignees .lazy-error button')", timeout=8)
     if retry:
+      self.agents()
       self.click(c, '#tf-assignees .lazy-error button')
     c.wait_for("!$('tf-submit').disabled && !!$('tf-notify')", timeout=8)
     self.assertEqual(c.eval("[editingTask.version, editingTask.status]"), [latest['version'], 'done'])
@@ -264,11 +269,14 @@ class Task338E2E(unittest.TestCase):
     release.set()
     c.wait_for("!!document.querySelector('#pf-members .lazy-error button')", timeout=8)
     self.assertTrue(c.eval("$('project-dialog').open && $('pf-submit').disabled"))
+    self.assertTrue(c.eval("!!$('pf-tab-agents').querySelector('.tf-err')"))   # Task #349: the failed load marks Agents
+    self.click(c, '#pf-tab-agents')
     self.click(c, '#pf-members .lazy-error button')
     c.wait_for("!$('pf-submit').disabled && !!$('pf-notify')", timeout=8)
     self.assertTrue(c.eval("$('project-dialog').contains(document.activeElement)"))
     self.assertEqual(c.eval("[$('pf-name').value, $('pf-desc').value, $('pf-status').value]"),
                      ['Before load', 'My description', 'paused'])
+    self.click(c, '#pf-tab-details')
     self.click(c, '#pf-notify')
     self.click(c, '#pf-submit')
     c.wait_for("!$('project-dialog').open", timeout=8)
@@ -288,7 +296,8 @@ class Task338E2E(unittest.TestCase):
     self.instant(f'[data-focus="edit-task-{self.home.csp_task}"]', 'task', 'Edit task')
     c.eval("$('tf-title').value = 'Edit from Projects'")
     release.set()
-    c.wait_for("!$('tf-submit').disabled && !$('tf-desc').disabled", timeout=8)
+    c.wait_dialog_ready('#task-dialog', '#tf-submit')
+    c.wait_for("!$('tf-desc').disabled", timeout=8)
     self.assertEqual(c.eval("[$('tf-title').value, $('tf-desc').value]"), ['Edit from Projects', 'Full task description'])
     self.assertFalse(c.eval("$('project-dialog').open"))
 
@@ -300,6 +309,8 @@ class Task338E2E(unittest.TestCase):
     c.wait_for("!!document.querySelector('#tf-assignees .lazy-error button')", timeout=8)
     self.assertTrue(c.eval("$('task-dialog').open && $('tf-submit').disabled && $('tf-desc').disabled"))
     c.eval("$('tf-title').value = 'Survive retry'")
+    self.assertTrue(c.eval("!!$('tf-tab-agents').querySelector('.tf-err')"))   # the failed load marks the Agents tab
+    self.agents()
     self.retry('#tf-assignees .lazy-error button', self.path, pointer=True)
     self.click(c, '#tf-assignees .lazy-error button')
     c.wait_for("!$('tf-submit').disabled && !$('tf-desc').disabled", timeout=8)
@@ -324,10 +335,15 @@ class Task338E2E(unittest.TestCase):
     self.arrow('Down', '#pf-desc')
     c.eval(r"$('pf-desc').value = 'One\nTwo'; $('pf-desc').setSelectionRange(0, 0)")
     self.arrow('Down', '#pf-desc')
-    self.arrow('Down', retry)  # New project has a disabled Status.
-    self.arrow('Down', '#project-form [data-close]')
+    self.arrow('Down', '#project-form [data-close]')  # Task #349: Retry is on the Agents tab
     self.arrow('Right', '#project-form [data-close]')  # Submit is still disabled.
-    self.arrow('Up', retry)
+    for _ in range(6):                                 # Description (its own lines first), Name, then the Details tab
+      if c.eval("document.activeElement.id") == 'pf-tab-details':
+        break
+      board.WiredBoardTests.board_key(c, 'ArrowUp', 38)
+    self.assertEqual(c.eval("document.activeElement.id"), 'pf-tab-details')
+    self.arrow('Right', '#pf-tab-agents')
+    self.arrow('Down', retry)
     self.retry(retry, path)
     self.retry(retry)
     c.wait_for("!$('pf-submit').disabled && !!$('pf-members').querySelector('.member-grid')", timeout=8)
@@ -342,7 +358,10 @@ class Task338E2E(unittest.TestCase):
     self.instant(self.pencil, 'task', 'Edit task')
     retry = '#tf-assignees .lazy-error button'
     c.wait_for(f"!!document.querySelector('{retry}')", timeout=8)
-    self.arrow('Down', '.lyra-select:has(#tf-status) .select-trigger')  # Description unavailable.
+    self.arrow('Down', '#tf-type [data-kind="task"]')  # Description unavailable.
+    self.arrow('Up', '#tf-title')
+    self.arrow('Up', '#tf-tab-details')                # Task #345: Retry is on the Agents tab
+    self.arrow('Right', '#tf-tab-agents')
     self.arrow('Down', retry)
     self.retry(retry, self.path)
     self.retry(retry)
@@ -386,9 +405,12 @@ class Task338E2E(unittest.TestCase):
           self.wait_reads('/static/members.js')
           if kind == 'task':
             c.eval("$('tf-desc').focus()")
-            self.arrow('Down', '.lyra-select:has(#tf-status) .select-trigger')
+            self.arrow('Down', '#tf-type [data-kind="task"]')     # Task #345: Type, Status and Priority are one row
+            self.arrow('Right', '#tf-type [data-kind="thread"]')
+            self.arrow('Right', '.lyra-select:has(#tf-status) .select-trigger')
             self.arrow('Right', '.lyra-select:has(#tf-priority) .select-trigger')
             self.arrow('Left', '.lyra-select:has(#tf-status) .select-trigger')
+            self.assertEqual(c.eval("$('tf-kind').value"), 'task')  # moving across Type never changes it
             self.arrow('Down', '#task-form [data-close]')
           name = f'Repaint {kind} {cancel}'
           self.home.owner.call('PATCH', self.project, {'name': name})
@@ -446,6 +468,7 @@ class Task338E2E(unittest.TestCase):
     c.wait_for("!!document.querySelector('#tf-assignees .lazy-error button')", timeout=8)
     self.assertTrue(c.eval("$('task-dialog').open && $('tf-submit').disabled"))
     release = self.hold('/static/projects-ui.js')
+    self.agents()
     self.click(c, '#tf-assignees .lazy-error button')
     c.wait_for("!!document.querySelector('script[src*=\"projects-ui.js\"]')", timeout=8)
     c.eval("$('logout').click()")

@@ -1602,6 +1602,47 @@
     assert.deep(v.expandedProjectIds, [100], 'expanded projects are validated against the board');
   });
 
+  test('board: threads follow Open/Closed active-chat rules without losing open question cards', function () {
+    assert.ok(LB.isThread({ id: 1, kind: 'thread', status: 'open' }));
+    assert.ok(!LB.isThread({ id: 2, kind: null, status: 'open' }));
+    assert.ok(!LB.isThread({ id: 3, status: 'open' }));
+    assert.ok(LB.isActiveTask({ id: 1, kind: 'thread', status: 'open' }));
+    assert.ok(!LB.isActiveTask({ id: 2, kind: 'thread', status: 'closed' }));
+    assert.ok(LB.isActiveTask({ id: 3, status: 'blocked' }));
+
+    var convs = [
+      { id: 1, kind: 'project', project_id: 200, last: { created_at: 5 } },
+      { id: 2, kind: 'task', project_id: 200, last: { created_at: 20 } },
+      { id: 3, kind: 'task', project_id: 200, last: { created_at: 10 }, open_questions: 0 },
+      { id: 4, kind: 'task', project_id: 200, last: { created_at: 15 }, open_questions: 1 },
+      { id: 5, kind: 'project', project_id: 201, last: { created_at: 5 } },
+      { id: 6, kind: 'task', project_id: 201, last: { created_at: 18 } },
+    ];
+    var projects = [
+      { id: 200, status: 'active', conversation_id: 1, tasks: [
+        { id: 10, kind: 'thread', status: 'open', conversation_id: 2 },
+        { id: 11, kind: 'thread', status: 'closed', conversation_id: 3 },
+        { id: 12, kind: 'thread', status: 'closed', conversation_id: 4 },
+      ] },
+      { id: 201, status: 'paused', conversation_id: 5, tasks: [
+        { id: 13, kind: 'thread', status: 'open', conversation_id: 6 },
+      ] },
+    ];
+    var tree = LB.projectTree(convs, projects, {});
+    assert.deep(tree.nodes.map(function (n) { return n.conv.id; }), [1]);
+    assert.deep(tree.nodes[0].tasks.map(function (c) { return c.id; }), [4, 2], 'open threads and closed threads with open question cards stay in Chats');
+    assert.eq(tree.elsewhere, 3, 'closed thread without questions + paused project and its open thread');
+
+    var selected = LB.projectTree(convs, projects, { activeId: 6 });
+    assert.ok(selected.nodes.some(function (n) { return n.conv.id === 6 && n.stray; }), 'selected open thread of paused project stays reachable');
+
+    var guestProjects = [{ id: 200, access: 'task', conversation_id: null, tasks: projects[0].tasks }];
+    var guestConvs = convs.filter(function (c) { return c.id >= 2 && c.id <= 4; });
+    var guestTree = LB.projectTree(guestConvs, guestProjects, {});
+    assert.deep(guestTree.nodes[0].tasks.map(function (c) { return c.id; }), [4, 2], 'guest sees open threads and closed threads with open questions only');
+    assert.eq(guestTree.elsewhere, 1, 'guest closed thread without open questions leaves active list');
+  });
+
   test('lifecycle: quiet progress stays calm while presence says the agent is working', function () {
     var base = { id: 1, state: 'delivered', delivered_at: 1000,
       progress: { phase: 'working', summary: 'Auditing', updated_at: 1000, stale: true, bullets: [] } };

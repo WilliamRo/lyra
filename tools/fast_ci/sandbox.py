@@ -197,29 +197,40 @@ class Sandbox:
 
   def run_many(self, argvs, cwd, timeout, cancel, extra_envs=None):
     """Run commands side by side under one deadline. Returns one StepResult per command, in order."""
-    started = time.monotonic()
+    deadline = time.monotonic() + timeout
     running = []
     for i, argv in enumerate(argvs):
+      started = time.monotonic()
       proc, cap = self.start(argv, cwd, (extra_envs or {}).get(i))
-      running.append((argv, proc, cap))
+      running.append((argv, proc, cap, started))
+    # Poll every shard, even while the first one is running. Capture completion
+    # before teardown so a slow sibling or pipe drain cannot inflate its time.
+    finished = {}
     timed_out = cancelled = False
-    while any(p.poll() is None for _, p, _ in running):
+    while True:
+      for i, (_, proc, _, _) in enumerate(running):
+        if i not in finished and proc.poll() is not None:
+          finished[i] = time.monotonic()
+      now = time.monotonic()
+      if len(finished) == len(running):
+        break
       if cancel is not None and cancel.is_set():
         cancelled = True
         break
-      if time.monotonic() - started > timeout:
+      if now >= deadline:
         timed_out = True
         break
-      time.sleep(0.1)
+      time.sleep(min(0.1, deadline - now))
     results = []
-    for argv, proc, cap in running:
-      if proc.poll() is None:
+    for i, (argv, proc, cap, started) in enumerate(running):
+      pending = i not in finished
+      seconds = (now if pending else finished[i]) - started
+      if pending and proc.poll() is None:
         kill_tree(proc)
       rc = proc.returncode
       text = cap.text()
       proc.stdout.close()
-      results.append(StepResult(argv, rc, text, time.monotonic() - started, timed_out and rc != 0,
-                                cancelled and rc != 0))
+      results.append(StepResult(argv, rc, text, seconds, timed_out and pending, cancelled and pending))
     return results
 
   def run(self, argv, cwd, timeout, cancel, extra_env=None):

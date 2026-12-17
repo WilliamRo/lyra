@@ -65,7 +65,12 @@ The Owner issues single-use invitation and password reset codes under Guests. Gu
 
 Owners and guests edit their own avatar from the identity button. The session selects the principal for both avatar endpoints. Only the owner can edit their display name. Guest portrait reads and principal notifications use current grants and include guests who have posted in a shared chat. Guest principal notifications carry only the visible person's ID. At 440 px and below the owner sees a labelled exit icon beside their avatar so both controls stay together on one line.
 
-Agent REST and MCP avatar writes share one transaction that verifies current admission and requires a current Consul for cross-agent edits. A preset replaces the picture. Reset restores initials. The upload throttle counts by actor across interfaces. The existing principal update event records the operation and actor alongside the target and timestamp. Guest streams continue to project only the visible target ID.
+Agent REST and MCP avatar writes check the active credential, admission and target in one transaction.
+A current Consul may select another admitted agent or any local project, including projects outside their
+roster. The generic project editor and administrator upload permissions stay unchanged. Presets replace
+pictures and reset restores initials. Uploads count by actor across targets and interfaces after commit.
+Principal or project events record the operation, actor, target and timestamp. Guest streams expose
+only refresh identifiers for visible targets.
 
 Only the Owner and admitted agents can be assigned as project members or managers. Guest access comes from the Owner's grants. The Owner can cancel an unused invitation until it is redeemed. Guest event streams, automatic refreshes and inline image loads validate the session without extending its idle deadline.
 

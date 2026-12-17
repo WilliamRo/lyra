@@ -28,11 +28,15 @@ from .events import (
     cancel_reply, guest_denial, is_no_reply, is_silent_cancel, private_progress,
     steer_progress_label, strip_no_reply,
 )
-from .guardrails import SideChannelGuardrail, TurnGuardrail, calibrated_context_pct
+from .guardrails import (
+    SILENCE_ACTION_ALERT, SILENCE_ACTION_CANCEL, SILENCE_CANCEL_REASON, SilenceGuard,
+    SideChannelGuardrail, TurnGuardrail, calibrated_context_pct,
+)
 from .openai_local import OpenAILocalSession
 from .watchdog import (
     DEFAULT_TRIAGE_AFTER_SECONDS, DEFAULT_TRIAGE_TIMEOUT_SECONDS, MAX_TRIAGES_PER_TURN,
-    WatchdogCoordinator, is_triage_message, run_triage, should_enable_triage,
+    WatchdogCoordinator, is_control_dm, is_silence_alert_message, is_triage_message,
+    run_silence_alert, run_triage, should_enable_triage,
 )
 from .worksteps import (
     MAX_BULLET_FULL_TEXT, MAX_BULLET_SUMMARY, PurposeFilter, TOOL_KINDS,
@@ -69,6 +73,15 @@ HEARTBEAT_RETRY_DELAY = 2.0
 BOARD_RETRY_DELAYS = (1, 2, 4, 5)
 HEARTBEAT_WARN_INTERVAL = 60.0
 HEARTBEAT_TRANSIENT_ERRORS = (LyraError, HTTPException, OSError, TimeoutError, asyncio.TimeoutError, ValueError)
+POST_CANCEL_CLOSE_TIMEOUT = 10.0
+POST_CANCEL_OPEN_TIMEOUT = 30.0
+CLOCK_JUMP_SECONDS = 5.0
+SILENCE_ALERT_TURN_INSTRUCTIONS = (
+    "This is an automated Legatus silence-alert control notification, not a teammate request. "
+    "Inspect the stalled seat if useful, then escalate through Lyra CLI as appropriate: post in the task chat, "
+    "send a targeted Break In, notify the task leader, or notify Owner. Do not reply in this direct message. "
+    f"End your turn with exact `{NO_REPLY}`; Legatus settles this turn silently."
+)
 LOCAL_ACTIVITY_KINDS = frozenset(("compacting", "switching_model", "local_session", "local_turn", "background_task"))
 LOCAL_ACTIVITY_TAGS = TOOL_KINDS | frozenset(("plan",))
 TRUNCATED = "(truncated)"
@@ -277,6 +290,15 @@ class Session:
     _memory_synced_skill_revisions = None
     _memory_pending = None
     active_turn_priority = 0
+    _silence_guard = None
+    _silent_control_mid = None
+    _client_clock_jump_seen = 0
+    _clock_wall_anchor = None
+    _clock_mono_anchor = None
+    _wake_generation = 0
+    _wake_fresh = False
+    _wake_resume = None
+    _retry_wake_seen = False
     cancel_steer = None
     _last_steer_handoff = None
     _steer_keep_busy = False
@@ -330,6 +352,16 @@ class Session:
         self.active_turn_priority = 0
         self.cancel_reason = None
         self.cancel_steer = None
+        self._silence_guard = None
+        self._silent_control_mid = None
+        self._server_checkin_ttl = None
+        self._client_clock_jump_seen = 0
+        self._clock_wall_anchor = time.time()
+        self._clock_mono_anchor = time.monotonic()
+        self._wake_generation = 0
+        self._wake_fresh = False
+        self._wake_resume = asyncio.Event()
+        self._retry_wake_seen = False
         self._last_steer_handoff = None
         self._steer_keep_busy = False
         self._pending_steer_progress = {}
@@ -626,6 +658,14 @@ class Session:
             self._is_host_claude()
             and (self.host_workspace_claimed or getattr(self.adapter, "host_workspace_claimed", False))
         )
+        cleared_tid = getattr(self.adapter, "cleared_thread_id", None)
+        if sid is None and claimed and not cleared_tid:
+            # A subprocess close clears the in-memory session id. Host-mode Claude must keep the
+            # previously saved --resume id on disk until the replacement adapter resumes it.
+            previous = store.read_json(self.state_path) or {}
+            saved_id = self.saved_session_id(previous)
+            if previous.get("identity") == self.identity and isinstance(saved_id, str) and saved_id:
+                sid = saved_id
         marker = (sid, claimed, self.introduction_version, self.header_tag, self.selection, self.selection_mode,
                   compact_state, self._memory_known, self._memory_synced_revisions,
                   self._memory_known_skills, self._memory_synced_skill_revisions)
@@ -694,6 +734,8 @@ class Session:
         return static_ctx if type(static_ctx) is int and static_ctx > 0 else None
 
     def _can_recover_empty_reply(self, stop_reason):
+        if self._silent_control_mid is not None and self.active_mid == self._silent_control_mid:
+            return False
         conn = self.adapter.connection
         return (
             stop_reason == "end_turn"
@@ -820,6 +862,8 @@ class Session:
         recovering = self._recovery_summary is not None
         if self._guardrail is not None and not recovering:
             self._guardrail.on_event(event)
+        if self._silence_guard is not None and not recovering:
+            self._silence_guard.on_event(event)
         target = self._recovery_summary if recovering else self.summary
         if kind == "turn.finished":
             from . import canary
@@ -872,7 +916,14 @@ class Session:
                     elif getattr(target, "silent_guest_denial", False):
                         self._record_outcome_with_summary(self.active_mid, "", target)
                     else:
-                        self._record_outcome_with_summary(self.active_mid, target.reply or NO_TEXT, target)
+                        silent_control = (
+                            self._silent_control_mid is not None
+                            and self.active_mid == self._silent_control_mid
+                        )
+                        self._record_outcome_with_summary(
+                            self.active_mid, target.reply or NO_TEXT, target,
+                            force_no_reply=silent_control,
+                        )
                 self.turn_active = False
         self.persist_session()
 
@@ -1069,6 +1120,8 @@ class Session:
                 header += "\n" + tool_note
         elif kind == "system":
             header += "\n" + SYSTEM_NOTICE
+        elif is_silence_alert_message(msg):
+            header += "\n" + SILENCE_ALERT_TURN_INSTRUCTIONS
         if attachment_paths:
             header += "\nAttachments:\n" + "\n".join(attachment_paths)
         return header + "\n--- Message body ---\n" + msg["body"]
@@ -1804,6 +1857,8 @@ class Session:
             status["auto_compact_pct"] = self.cfg["auto_compact_pct"]
         if self.compaction.paused:
             status["auto_compact_paused"] = True
+        if self._claim_paused is not None and self._claim_paused.is_set():
+            status["claim_paused"] = True
         payload = {"instance_id": f"legatus-{self.handle}", "host": local_host_name(),
                    "modes": modes,
                    "provider": self.cfg["lyra_provider"], "runtime": config.runtime(self.cfg), "connector": "legatus",
@@ -1823,6 +1878,189 @@ class Session:
                 if local_act:
                     payload["owner_activity"] = local_act
         return payload
+
+    def _heartbeat_interval_seconds(self, answer):
+        """Align the heartbeat cadence with the server's interval and presence TTL.
+
+        The server advertises checkin_interval_sec and checkin_ttl_sec; a 15s interval with a 45s
+        TTL yields 15s beats (3x margin), while an explicit TTL also caps an oversized interval.
+        """
+        ans = answer if isinstance(answer, dict) else {}
+        raw_interval = ans.get("checkin_interval_sec")
+        interval = raw_interval if type(raw_interval) is int and raw_interval >= 1 else 10
+        raw_ttl = ans.get("checkin_ttl_sec")
+        ttl = raw_ttl if type(raw_ttl) is int and raw_ttl > 0 else self._server_checkin_ttl
+        if type(ttl) is int and ttl > 0:
+            self._server_checkin_ttl = ttl
+            interval = min(interval, max(1, ttl // 3))
+        else:
+            interval = min(interval, 10)
+        return max(1, interval)
+
+    def _reset_clock_anchors(self):
+        self._clock_wall_anchor = time.time()
+        self._clock_mono_anchor = time.monotonic()
+        fn = getattr(self.client, "reset_clock_anchors", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def _wake_event(self):
+        event = getattr(self, "_wake_resume", None)
+        if event is None:
+            event = asyncio.Event()
+            self._wake_resume = event
+        return event
+
+    def _retire_stale_client_io(self):
+        fn = getattr(self.client, "retire_connections", None)
+        if not callable(fn):
+            fn = getattr(self.client, "retire_stale_io", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Retire stale client IO failed for %s (%s)", self.handle, type(exc).__name__,
+                )
+
+    def _note_wake_detected(self, jump=0.0):
+        now_wall, now_mono = time.time(), time.monotonic()
+        self._clock_wall_anchor = now_wall
+        self._clock_mono_anchor = now_mono
+        fn = getattr(self.client, "reset_clock_anchors", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+        self._client_clock_jump_seen = getattr(self.client, "clock_jump_count", 0)
+        self.next_beat = 0
+        self._wake_generation = getattr(self, "_wake_generation", 0) + 1
+        self._wake_fresh = True
+        self._retire_stale_client_io()
+        self._wake_event().set()
+        logging.getLogger(__name__).info(
+            "Wake/sleep gap detected for %s (%.1fs); forcing immediate heartbeat", self.handle, jump,
+        )
+
+    def _poll_clock_jump(self):
+        """Detect wall-vs-monotonic skew (and client-reported jumps); equal sleep gaps use timers."""
+        now_wall, now_mono = time.time(), time.monotonic()
+        if self._clock_wall_anchor is None or self._clock_mono_anchor is None:
+            self._clock_wall_anchor = now_wall
+            self._clock_mono_anchor = now_mono
+            return False
+        wall_delta = now_wall - self._clock_wall_anchor
+        mono_delta = now_mono - self._clock_mono_anchor
+        self._clock_wall_anchor = now_wall
+        self._clock_mono_anchor = now_mono
+        offset = wall_delta - mono_delta
+        jump = offset if abs(offset) >= CLOCK_JUMP_SECONDS else 0.0
+        client = self.client
+        fn = getattr(client, "clock_jump", None)
+        if callable(fn):
+            try:
+                client_jump = fn()
+                if client_jump:
+                    jump = client_jump
+            except Exception:
+                pass
+        count = getattr(client, "clock_jump_count", 0)
+        seen = getattr(self, "_client_clock_jump_seen", 0)
+        if jump or (type(count) is int and count != seen):
+            self._note_wake_detected(jump)
+            return True
+        return False
+
+    def _sleep_gap(self, start_wall, start_mono, expected):
+        now_wall, now_mono = time.time(), time.monotonic()
+        wall_delta = now_wall - start_wall
+        mono_delta = now_mono - start_mono
+        offset = wall_delta - mono_delta
+        if abs(offset) >= CLOCK_JUMP_SECONDS:
+            return offset
+        if mono_delta >= float(expected) + CLOCK_JUMP_SECONDS:
+            return wall_delta if wall_delta else mono_delta
+        return 0.0
+
+    async def _wake_watch_loop(self):
+        """1s watcher: equal wall/monotonic sleep gaps only count as overshoot beyond a tick."""
+        last_wall, last_mono = time.time(), time.monotonic()
+        while not self.stop.is_set():
+            start_gen = getattr(self, "_wake_generation", 0)
+            await asyncio.sleep(1.0)
+            if self.stop.is_set():
+                break
+            now_wall, now_mono = time.time(), time.monotonic()
+            if getattr(self, "_wake_generation", 0) != start_gen:
+                # The retry timer (or another detector) already handled this wake.
+                last_wall, last_mono = now_wall, now_mono
+                continue
+            wall_delta = now_wall - last_wall
+            mono_delta = now_mono - last_mono
+            last_wall, last_mono = now_wall, now_mono
+            offset = wall_delta - mono_delta
+            if abs(offset) >= CLOCK_JUMP_SECONDS or mono_delta >= 1.0 + CLOCK_JUMP_SECONDS:
+                self._note_wake_detected(offset if abs(offset) >= CLOCK_JUMP_SECONDS else wall_delta)
+
+    async def _await_with_clock_watch(self, task):
+        """Await one I/O task while polling wake jumps and retiring stale sockets promptly."""
+        while not task.done():
+            self._poll_clock_jump()
+            await asyncio.wait((task,), timeout=0.25)
+        return task.result()
+
+    def _idle_beat_allowed(self):
+        if self.client is None or self.models is None:
+            return False
+        if (self._heartbeat_active or self.active_mid is not None or self.turn_active
+                or self.stop.is_set() or getattr(self.adapter, "incompatible", None)):
+            return False
+        conn = getattr(self.adapter, "connection", None)
+        return conn is not None and not getattr(conn, "closed", False)
+
+    async def _idle_liveness_checkin(self):
+        """Pure idle liveness check-in; never runs compaction/model reconciliation mid-claim."""
+        async with self.presence_lock:
+            if not self._idle_beat_allowed() or time.monotonic() < self.next_beat:
+                return
+            conn = self.adapter.connection
+            live = conn is not None and not conn.closed
+            prev_timeout = self._checkin_timeout
+            self._checkin_timeout = HEARTBEAT_CHECKIN_TIMEOUT
+            try:
+                answer = await self.checkin(self.presence(live, False))
+            finally:
+                self._checkin_timeout = prev_timeout
+            self.next_beat = time.monotonic() + self._heartbeat_interval_seconds(answer)
+
+    async def _idle_beat_while_waiting(self):
+        """Keep idle presence fresh while a claim poll is blocked in its worker thread."""
+        if not self._idle_beat_allowed() or time.monotonic() < self.next_beat:
+            return
+        try:
+            await self._await_with_clock_watch(asyncio.create_task(self._idle_liveness_checkin()))
+        except Incompatible:
+            raise
+        except HEARTBEAT_TRANSIENT_ERRORS as exc:
+            if isinstance(exc, LyraError) and exc.status in (401, 403):
+                raise
+            failed_at = time.monotonic()
+            if failed_at - self._heartbeat_last_warn >= HEARTBEAT_WARN_INTERVAL:
+                self._heartbeat_last_warn = failed_at
+                logging.getLogger(__name__).warning(
+                    "Idle heartbeat failed for %s (%s); retrying in %.0fs",
+                    self.handle, getattr(exc, "code", type(exc).__name__),
+                    0 if self._wake_fresh else HEARTBEAT_RETRY_DELAY,
+                )
+            if self._wake_fresh:
+                self._wake_fresh = False
+                self.next_beat = 0
+            else:
+                self.next_beat = failed_at + HEARTBEAT_RETRY_DELAY
 
     async def _run_heartbeat_io(self, fn, *args, **kwargs):
         call = functools.partial(fn, *args, **kwargs)
@@ -1896,6 +2134,7 @@ class Session:
         self._usage_ledger_on = features.get("usage_ledger") == 1
         self._checkin_seen = True
         self._last_checkin_ok_at = time.monotonic()
+        self._wake_fresh = False
         if callable(self._on_checkin) and isinstance(answer, dict):
             self._on_checkin(answer)
         delta_flag = features.get("memory_delta")
@@ -1980,10 +2219,11 @@ class Session:
                 answer = await self.checkin(self.presence(live, True))
             finally:
                 self._checkin_timeout = prev_timeout
-            self.next_beat = time.monotonic() + max(1, min(10, answer.get("checkin_interval_sec", 10)))
+            self.next_beat = time.monotonic() + self._heartbeat_interval_seconds(answer)
 
     async def _busy_heartbeat_loop(self, stop_event):
         while not stop_event.is_set():
+            self._poll_clock_jump()
             now = time.monotonic()
             delay = self.next_beat - now
             if delay > 0:
@@ -2003,9 +2243,11 @@ class Session:
                     continue
             try:
                 if self._in_prepare_claim or self._after_checkin_in_flight():
-                    await self._busy_liveness_checkin()
+                    beat_task = asyncio.create_task(self._busy_liveness_checkin())
                 else:
-                    await self.beat(True, checkin_timeout=HEARTBEAT_CHECKIN_TIMEOUT)
+                    beat_task = asyncio.create_task(
+                        self.beat(True, checkin_timeout=HEARTBEAT_CHECKIN_TIMEOUT))
+                await self._await_with_clock_watch(beat_task)
             except Incompatible as exc:
                 self._heartbeat_fatal = exc
                 return
@@ -2018,9 +2260,14 @@ class Session:
                     self._heartbeat_last_warn = failed_at
                     logging.getLogger(__name__).warning(
                         "Mid-turn heartbeat failed for %s (%s); retrying in %.0fs",
-                        self.handle, getattr(exc, "code", type(exc).__name__), HEARTBEAT_RETRY_DELAY,
+                        self.handle, getattr(exc, "code", type(exc).__name__),
+                        0 if self._wake_fresh else HEARTBEAT_RETRY_DELAY,
                     )
-                self.next_beat = failed_at + HEARTBEAT_RETRY_DELAY
+                if self._wake_fresh:
+                    self._wake_fresh = False
+                    self.next_beat = 0
+                else:
+                    self.next_beat = failed_at + HEARTBEAT_RETRY_DELAY
 
     def _safe_steer_ack(self, request_id, status, note=None):
         fn = getattr(self.client, "steer_ack", None)
@@ -2362,7 +2609,7 @@ class Session:
                 answer = await self.checkin(payload)
             finally:
                 self._checkin_timeout = prev_timeout
-            self.next_beat = time.monotonic() + max(1, min(10, answer.get("checkin_interval_sec", 10)))
+            self.next_beat = time.monotonic() + self._heartbeat_interval_seconds(answer)
         self.catalog_connection = live
         if live and not busy and not wire_busy and self.active_mid is None and self.compaction.due() and not self.stop.is_set():
             self.next_beat = 0
@@ -2422,7 +2669,7 @@ class Session:
         model, effort = self.observed_model() if live else (None, None)
         if (model, effort) != (self.status["model"], self.status["effort"]):
             self.save(model=model, effort=effort)
-        self.next_beat = time.monotonic() + max(1, min(10, answer.get("checkin_interval_sec", 10)))
+        self.next_beat = time.monotonic() + self._heartbeat_interval_seconds(answer)
         target = self.choices.target_id(raw, self.adapter.config_options) if self.adapter.connection else None
         if target != observed["target_id"]:
             self.next_beat = 0
@@ -2456,8 +2703,19 @@ class Session:
             fields = {"cancel_reason": reason}
             if steer_meta is not None:
                 fields["cancel_steer"] = steer_meta
-            if record and (record["state"] == "handed" or self._hook_mid == self.active_mid):
-                if silent:
+            silent_alert_record = bool(
+                record and (
+                    record.get("silent_alert") is True
+                    or (self._silent_control_mid is not None and self._silent_control_mid == self.active_mid)
+                )
+            )
+            if record and (
+                    record["state"] == "handed" or self._hook_mid == self.active_mid or silent_alert_record
+            ):
+                if silent_alert_record:
+                    fields.update(state="no_reply_pending", reply=None, pending_draft=None,
+                                  outcome="no_reply", silent_alert=True)
+                elif silent:
                     fields.update(state="steer_paused_pending", reply=None, outcome="steer_paused")
                 else:
                     fields.update(state="reply_pending", reply=reply_text)
@@ -2544,10 +2802,14 @@ class Session:
         direct = allowed and record.get("owner_dm") is True
         return direct, direct or (allowed and self._guest_read_redaction)
 
-    def record_outcome(self, mid, body, *, summary=None):
+    def record_outcome(self, mid, body, *, summary=None, force_no_reply=False):
         prior = store.ledger_get(self.handle, mid)
         if prior and prior["state"] not in ("handing", "handed"):
             return prior
+        if force_no_reply or (isinstance(prior, dict) and prior.get("silent_alert") is True):
+            # Pure silence-alert control turns settle silently through every settlement/replay path.
+            return store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None,
+                                    pending_draft=None, outcome="no_reply", silent_alert=True)
         if self.cancel_reason:
             extra = {"cancel_steer": self.cancel_steer} if self.cancel_reason == "steer" and self.cancel_steer else {}
             if is_silent_cancel(self.cancel_reason):
@@ -2587,10 +2849,13 @@ class Session:
                                 guest=active.guest, allow_silent_guest_denial=allow_silent,
                                 operational_plaintext=active.operational)
 
-    def _record_outcome_with_summary(self, mid, body, summary):
+    def _record_outcome_with_summary(self, mid, body, summary, *, force_no_reply=False):
+        kwargs = {}
         if _accepts_kwarg(self.record_outcome, "summary"):
-            return self.record_outcome(mid, body, summary=summary)
-        return self.record_outcome(mid, body)
+            kwargs["summary"] = summary
+        if force_no_reply and _accepts_kwarg(self.record_outcome, "force_no_reply"):
+            kwargs["force_no_reply"] = True
+        return self.record_outcome(mid, body, **kwargs)
 
     def ack_accepted_reply(self, mid, record):
         # Older pending records can lack a lease. A duplicate claim is acknowledged in step().
@@ -3162,6 +3427,26 @@ class Session:
             ]
             anchor_nmid, anchor_smid, anchor_rec = max(explicit_anchors or surviving, key=lambda item: item[0])
             surv_ids = [nmid for nmid, _, _ in sorted(surviving)]
+            if all(srec.get("silent_alert") is True for _, _, srec in surviving):
+                batch_updates = {
+                    smid: {
+                        "state": "no_reply_pending" if smid == anchor_smid else "handed",
+                        "reply": None,
+                        "pending_draft": None,
+                        "outcome": "no_reply",
+                        "silent_alert": True,
+                        "batch_anchor_id": anchor_nmid,
+                        "batch_member_ids": surv_ids,
+                        "batch_role": "anchor" if smid == anchor_smid else "member",
+                    }
+                    for _, smid, _ in surviving
+                }
+                written_batch = store.ledger_set_many(self.handle, batch_updates)
+                anchor_rec = written_batch[anchor_smid]
+                for _, smid, _ in surviving:
+                    handled_batch_mids.add(smid)
+                last_error = self.finish_no_reply(anchor_smid, anchor_rec) or last_error
+                continue
             cause = anchor_rec.get("cancel_reason")
             steer_meta = anchor_rec.get("cancel_steer")
             if cause not in CANCEL_REPLIES:
@@ -3199,7 +3484,12 @@ class Session:
             state = rec.get("state")
             if state in ("handing", "handed"):
                 cause = rec.get("cancel_reason")
-                if cause in CANCEL_REPLIES and is_silent_cancel(cause):
+                if rec.get("silent_alert") is True:
+                    rec = store.ledger_set(
+                        self.handle, mid, state="no_reply_pending", reply=None, pending_draft=None,
+                        outcome="no_reply", silent_alert=True,
+                    )
+                elif cause in CANCEL_REPLIES and is_silent_cancel(cause):
                     rec = store.ledger_set(self.handle, mid, state="steer_paused_pending", reply=None, outcome="steer_paused")
                 else:
                     reply = cancel_reply(cause, steer=rec.get("cancel_steer")) if cause in CANCEL_REPLIES else RESTARTED
@@ -3209,6 +3499,8 @@ class Session:
                 last_error = self.finish_steer_pause(mid, rec) or last_error
             elif rec.get("state") == "guest_denied_pending":
                 last_error = self.finish_guest_denied(mid, rec) or last_error
+            elif rec.get("state") == "no_reply_pending":
+                last_error = self.finish_no_reply(mid, rec) or last_error
             elif self._reply_needs_replay(rec):
                 last_error = replay_reply(mid, rec) or last_error
         return last_error
@@ -3442,13 +3734,24 @@ class Session:
             self.adapter.guest_turn = has_guest
         if isinstance(self.adapter, ClaudeSession):
             self.adapter.unrestricted_turn = self.adapter.host_mode and unrestricted
-        triage_dm = is_triage_message(msg)
-        guardrails_on = (not triage_dm) and bool(self.cfg.get("guardrails", bool(self.cfg.get("local_pool"))))
+        control_dm = any(is_control_dm(m) for m in turn_msgs)
+        pure_silence_alert = bool(turn_msgs) and all(is_silence_alert_message(m) for m in turn_msgs)
+        self._silent_control_mid = mid if pure_silence_alert else None
+        guardrails_on = (not control_dm) and bool(self.cfg.get("guardrails", bool(self.cfg.get("local_pool"))))
         self._guardrail = TurnGuardrail(
             enabled=guardrails_on,
             max_turn_seconds=self.cfg.get("max_turn_seconds"),
         ) if guardrails_on else None
-        triage_enabled = should_enable_triage(self.cfg, self.principal, msg)
+        silence_cfg = self.cfg.get("watchdog_silence", True)
+        silence_on = (not control_dm) and silence_cfg is not False and silence_cfg is not None
+        silence_alert_seconds = self.cfg.get("watchdog_silence_alert_seconds", 900)
+        silence_cancel_seconds = self.cfg.get("watchdog_silence_cancel_seconds", 1800)
+        self._silence_guard = SilenceGuard(
+            enabled=silence_on,
+            alert_seconds=silence_alert_seconds,
+            cancel_seconds=silence_cancel_seconds,
+        ) if silence_on else None
+        triage_enabled = (not control_dm) and should_enable_triage(self.cfg, self.principal, msg)
         triage_after = self.cfg.get("watchdog_triage_seconds", DEFAULT_TRIAGE_AFTER_SECONDS)
         triage_timeout = self.cfg.get("watchdog_triage_timeout_seconds", DEFAULT_TRIAGE_TIMEOUT_SECONDS)
         turn_started_at = time.monotonic()
@@ -3456,6 +3759,60 @@ class Session:
         triage_count = 0
         triage_task = None
         triage_stop = asyncio.Event()
+        silence_alert_task = None
+        silence_flap_task = None
+        silence_floor = turn_started_at
+        prev_collab_wait = False
+        last_silence_anchor = turn_started_at
+
+        def _silence_snapshot(now, silent_sec, repeated_tool_streak):
+            snap = self._silence_guard.snapshot(
+                now, silent_sec=silent_sec, elapsed_sec=max(0.0, now - turn_started_at),
+                context_pct=self.context_pct, repeated_tool_streak=repeated_tool_streak,
+            )
+            return snap
+
+        def _silence_identity():
+            return {
+                "provider": self.cfg.get("lyra_provider") or self.cfg.get("provider") or "unknown",
+                "runtime": config.runtime(self.cfg),
+                "role": (self.principal or {}).get("role") or "agent",
+                "guest_turn": bool(self.summary.guest),
+            }
+
+        def _ensure_silence_alert(now, silent_sec, *, owner_only=False, cancel_state="scheduled"):
+            nonlocal silence_alert_task, silence_flap_task
+            if owner_only:
+                if silence_flap_task is not None and not silence_flap_task.done():
+                    return
+            elif silence_alert_task is not None and not silence_alert_task.done():
+                return
+            streak = None
+            if self._guardrail is not None:
+                streak = self._guardrail.snapshot(now, acp_silent_sec=silent_sec).get("repeated_tool_streak")
+            snap = _silence_snapshot(now, silent_sec, streak)
+            ident = _silence_identity()
+            task = asyncio.create_task(run_silence_alert(
+                client=self.client,
+                worker_handle=self.handle,
+                self_host=local_host_name(),
+                self_local_pool_key=(
+                    self.cfg.get("local_pool", {}).get("key")
+                    if isinstance(self.cfg.get("local_pool"), dict) else None
+                ),
+                coordinator=self.watchdog_coordinator,
+                snapshot=snap,
+                provider=ident["provider"], runtime=ident["runtime"], role=ident["role"],
+                guest_turn=ident["guest_turn"],
+                alert_seconds=silence_alert_seconds, cancel_seconds=silence_cancel_seconds,
+                cancel_state=cancel_state,
+                incident_id=getattr(self._silence_guard, "incident_id", None),
+                owner_only=owner_only,
+            ))
+            if owner_only:
+                silence_flap_task = task
+            else:
+                silence_alert_task = task
 
         async def prompt():
             paths_by_mid = {}
@@ -3510,9 +3867,11 @@ class Session:
         async def wait_prompt(task):
             nonlocal next_cli_check, next_queue_sample, waiting
             nonlocal next_progress, stall_reported, next_triage_at, triage_count, triage_task
+            nonlocal silence_alert_task, silence_flap_task, silence_floor, prev_collab_wait, last_silence_anchor
             while True:
                 await asyncio.wait((task,), timeout=0.2)
                 now = time.monotonic()
+                self._poll_clock_jump()
                 if self.force_due() and not task.done():
                     await self.interrupt("shutdown")
                 if self._recovery_summary is None and not task.done() and self.cancel_reason is None:
@@ -3579,6 +3938,11 @@ class Session:
                                 break
                         elif outcome == "CONTINUE":
                             next_triage_at = (now + triage_after) if triage_count < MAX_TRIAGES_PER_TURN else None
+                            # A triage CONTINUE extends the anomaly watch: do not immediately double-page
+                            # with a silence alert/auto-cancel right after the 10m review.
+                            silence_floor = max(silence_floor, now)
+                            if self._silence_guard is not None:
+                                self._silence_guard.note_activity(now)
                         elif outcome == "FALLBACK":
                             if spec and self.local_pool_cache is not None:
                                 lp_info = self.local_pool_cache.get(spec, refresh=True, force_refresh=True)
@@ -3632,6 +3996,67 @@ class Session:
                             timeout_seconds=triage_timeout,
                             stop_event=triage_stop,
                         ))
+                    silence_guard = self._silence_guard
+                    if silence_guard is not None and silence_guard.enabled and self.cancel_reason is None:
+                        adapter_anchor = (
+                            last_update
+                            if isinstance(last_update, (int, float)) and last_update >= turn_started_at
+                            else turn_started_at
+                        )
+                        collab_wait = silence_guard.active_collab_wait()
+                        if collab_wait:
+                            if not prev_collab_wait:
+                                silence_guard.note_activity(now)
+                            silence_floor = now
+                        elif prev_collab_wait:
+                            silence_floor = max(silence_floor, now)
+                        prev_collab_wait = collab_wait
+                        if adapter_anchor != last_silence_anchor:
+                            if adapter_anchor > last_silence_anchor:
+                                silence_guard.note_activity(now)
+                            last_silence_anchor = adapter_anchor
+                        effective_anchor = max(adapter_anchor, silence_floor)
+                        silent_sec = max(0.0, now - effective_anchor)
+                        silence_action = silence_guard.check(
+                            now, silent_sec=silent_sec, elapsed_sec=now - turn_started_at,
+                            context_pct=self.context_pct, collab_wait=collab_wait,
+                        )
+                        if silence_action == SILENCE_ACTION_ALERT:
+                            logging.getLogger(__name__).warning(
+                                "Silence alert %s for %s on message %s (silent_s=%d, elapsed_s=%d)",
+                                silence_guard.incident_id, self.handle, mid,
+                                int(silent_sec), int(now - turn_started_at),
+                            )
+                            if silence_cancel_seconds is None:
+                                cancel_state = "disabled"
+                            elif self.watchdog_coordinator.is_silence_flapping(
+                                self.handle, now=now, cancel_seconds=silence_cancel_seconds,
+                            ):
+                                cancel_state = "paused_by_flapping"
+                            else:
+                                cancel_state = "scheduled"
+                            _ensure_silence_alert(now, silent_sec, cancel_state=cancel_state)
+                        elif silence_action == SILENCE_ACTION_CANCEL:
+                            if self.watchdog_coordinator.is_silence_flapping(
+                                self.handle, now=now, cancel_seconds=silence_cancel_seconds,
+                            ):
+                                logging.getLogger(__name__).warning(
+                                    "Silence auto-cancel suppressed by flapping guard for %s on message %s",
+                                    self.handle, mid,
+                                )
+                                _ensure_silence_alert(
+                                    now, silent_sec, owner_only=True, cancel_state="paused_by_flapping",
+                                )
+                            else:
+                                logging.getLogger(__name__).warning(
+                                    "Silence auto-cancel triggered for %s on message %s (silent_s=%d, elapsed_s=%d)",
+                                    self.handle, mid, int(silent_sec), int(now - turn_started_at),
+                                )
+                                self.watchdog_coordinator.record_silence_cancel(self.handle, now=now)
+                                await self.interrupt(SILENCE_CANCEL_REASON)
+                                if not task.done() and getattr(self.adapter, "connection", None) is None:
+                                    task.cancel()
+                                    break
                 if cancelled.is_set():
                     break
                 if now >= next_progress and not self.working_in_flight(mid):
@@ -3760,7 +4185,11 @@ class Session:
                         else:
                             body = self.summary.reply or ("The agent could not complete this turn." if error else NO_TEXT)
                 self.persist_session()
-                rec = self._record_outcome_with_summary(mid, body, outcome_summary)
+                if self.cancel_reason is None and reason == "end_turn" and not control_dm:
+                    self.watchdog_coordinator.clear_silence_flapping(self.handle)
+                rec = self._record_outcome_with_summary(
+                    mid, body, outcome_summary, force_no_reply=pure_silence_alert,
+                )
                 if rec["state"] == "reply_pending" and self.working_in_flight(mid):
                     rec = store.ledger_set(self.handle, mid, progress_done_pending=True)
                 deliver = self._settle_method(rec)
@@ -3768,6 +4197,17 @@ class Session:
                 delivery_error = await asyncio.to_thread(deliver, mid, rec)
                 if isinstance(delivery_error, HookNotice):
                     delivery_error = await self._repair_final(mid, delivery_error)
+                conn_after = getattr(self.adapter, "connection", None)
+                recycled_needed = bool(
+                    self.cancel_reason
+                    and self.cancel_reason != "shutdown"
+                    and not self.stop.is_set()
+                    and not self.force_due()
+                    and (self.cancel_reason == SILENCE_CANCEL_REASON
+                         or conn_after is None or getattr(conn_after, "closed", False))
+                )
+                if recycled_needed and isinstance(self.adapter, (AcpSession, ClaudeSession, CodexSession)):
+                    await self._recycle_after_silence_cancel()
                 self.save(phase="idle", message_id=None, last_error=delivery_error or error)
             finally:
                 triage_stop.set()
@@ -3775,6 +4215,11 @@ class Session:
                     triage_task.cancel()
                 if triage_task is not None:
                     await asyncio.gather(triage_task, return_exceptions=True)
+                for alert_task in (silence_alert_task, silence_flap_task):
+                    if alert_task is not None and not alert_task.done():
+                        alert_task.cancel()
+                    if alert_task is not None:
+                        await asyncio.gather(alert_task, return_exceptions=True)
                 self.adapter.policy = "read_only"
                 if isinstance(self.adapter, OpenAILocalSession):
                     self.adapter.guest_turn = False
@@ -3788,7 +4233,31 @@ class Session:
                 await asyncio.gather(active_task, return_exceptions=True)
                 self._recovery_summary = None
                 self._guardrail = None
+                self._silence_guard = None
+                self._silent_control_mid = None
                 self.owner_summary = None
+
+    async def _recycle_after_silence_cancel(self):
+        """Recycle a subprocess cloud adapter after a cancel that closed its connection.
+
+        Runs strictly after persist_session() and reply delivery, before the idle beat.  Resuming in
+        the same Legatus process keeps host-mode Claude keychain auth and avoids offline/canary churn.
+        """
+        if not isinstance(self.adapter, (AcpSession, ClaudeSession, CodexSession)):
+            return
+        try:
+            await asyncio.wait_for(self.adapter.close(), timeout=POST_CANCEL_CLOSE_TIMEOUT)
+        except asyncio.TimeoutError:
+            logging.getLogger(__name__).warning(
+                "Bounded post-cancel adapter.close timed out for %s", self.handle,
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Post-cancel adapter.close failed for %s (%s)", self.handle, type(exc).__name__,
+            )
+        if self.adapter.connection is not None:
+            raise TransportError("recycle_close_failed")
+        await asyncio.wait_for(self.open_adapter(), timeout=POST_CANCEL_OPEN_TIMEOUT)
 
     async def ready_for_turn(self, refresh=False, *, keep_busy=False):
         if getattr(self.adapter, "incompatible", None):
@@ -3812,14 +4281,16 @@ class Session:
             )
         )
         while not wake.is_set():
+            self._poll_clock_jump()
             conn = self.adapter.connection
             if conn is None or conn.closed:
                 raise TransportError("agent_exited")
             if refresh or time.monotonic() >= self.next_beat or conn is not self.catalog_connection or self.awaiting_reconciliation:
                 if presence_busy and _accepts_kwarg(self._beat_idle, "presence_busy"):
-                    await self._beat_idle(presence_busy=True)
+                    beat_task = asyncio.create_task(self._beat_idle(presence_busy=True))
                 else:
-                    await self._beat_idle()
+                    beat_task = asyncio.create_task(self._beat_idle())
+                await self._await_with_clock_watch(beat_task)
             if wake.is_set():
                 return False  # Forced maintenance shutdown can deliberately close the ACP child.
             if self.adapter.connection is None or self.adapter.connection.closed:
@@ -3955,8 +4426,30 @@ class Session:
             return result, time.monotonic()
 
         self._claim_in_flight = True
+        claim_task = None
+        wake_aborted = False
         try:
-            got, returned_at = await asyncio.to_thread(poll)
+            claim_task = asyncio.create_task(asyncio.to_thread(poll))
+            while not claim_task.done():
+                if self._poll_clock_jump():
+                    wake_aborted = True
+                await self._idle_beat_while_waiting()
+                if claim_task.done():
+                    break
+                allowed = self._idle_beat_allowed()
+                delay = self.next_beat - time.monotonic()
+                if allowed:
+                    timeout = max(0.02, min(0.25, delay)) if delay > 0 else 0.02
+                else:
+                    timeout = 0.25
+                await asyncio.wait((claim_task,), timeout=timeout)
+            try:
+                got, returned_at = claim_task.result()
+            except (LyraError, HTTPException, OSError, TimeoutError, asyncio.TimeoutError) as exc:
+                if wake_aborted and (not isinstance(exc, LyraError) or exc.status == 0):
+                    await self._flush_steer_idle()
+                    return False
+                raise
             if not isinstance(got, dict) or self.force_due(returned_at) or self.restart_requested.is_set():
                 await self._flush_steer_idle()
                 return False
@@ -3989,6 +4482,8 @@ class Session:
             self.active_turn_priority = max((self._msg_priority(m) for m, _ in batches[0]), default=0)
         finally:
             self._claim_in_flight = False
+            if claim_task is not None and not claim_task.done():
+                claim_task.cancel()
         self._turn_token += 1
         self._active_turn_token = self._turn_token
         self.cancel_reason = None
@@ -4043,6 +4538,8 @@ class Session:
             anchor_msg, anchor_lease = items[-1]
             requested_anchor_mid = anchor_msg["id"]
             member_ids = [m["id"] for m, _ in items]
+            silent_alert_batch = bool(items) and all(is_silence_alert_message(m) for m, _ in items)
+            self._silent_control_mid = requested_anchor_mid if silent_alert_batch else None
             store.ledger_set_many(
                 self.handle,
                 {
@@ -4057,6 +4554,7 @@ class Session:
                         "reply_client_msg_id": None,
                         "batch_anchor_id": requested_anchor_mid,
                         "batch_member_ids": member_ids,
+                        "silent_alert": is_silence_alert_message(m),
                     }
                     for m, lease in items
                 },
@@ -4129,6 +4627,32 @@ class Session:
                 c_closed_reason = c_anchor_res.get("error") or "closed"
                 c_closed_state = c_anchor_res.get("state")
                 closed_ids = [cm["id"] for cm, _, _ in noticeable]
+                cancel_fields = {}
+                if self.cancel_reason:
+                    cancel_fields["cancel_reason"] = self.cancel_reason
+                    if self.cancel_reason == "steer" and self.cancel_steer:
+                        cancel_fields["cancel_steer"] = self.cancel_steer
+                if silent_alert_batch:
+                    updates[c_anchor] = {
+                        "state": "no_reply_pending",
+                        "reply": None,
+                        "pending_draft": None,
+                        "outcome": "no_reply",
+                        "silent_alert": True,
+                        "lease_id": c_anchor_lease,
+                        "closed_reason": c_closed_reason,
+                        "closed_state": c_closed_state,
+                        "batch_anchor_id": c_anchor,
+                        "batch_member_ids": closed_ids,
+                        "batch_role": "anchor",
+                        **cancel_fields,
+                    }
+                    written = store.ledger_set_many(self.handle, updates)
+                    rec = written[str(c_anchor)]
+                    error = await asyncio.to_thread(self.finish_no_reply, c_anchor, rec)
+                    self.save(phase="idle", message_id=None, last_error=error)
+                    self._last_steer_handoff = None
+                    return True
                 if self.cancel_reason and is_silent_cancel(self.cancel_reason):
                     if updates:
                         store.ledger_set_many(self.handle, updates)
@@ -4151,11 +4675,6 @@ class Session:
                         "reply_client_msg_id": f"legatus-closed-{digest}",
                     }
                 notice_body = cancel_reply(self.cancel_reason, steer=self.cancel_steer) if self.cancel_reason else RESTARTED
-                cancel_fields = {}
-                if self.cancel_reason:
-                    cancel_fields["cancel_reason"] = self.cancel_reason
-                    if self.cancel_reason == "steer" and self.cancel_steer:
-                        cancel_fields["cancel_steer"] = self.cancel_steer
                 updates[c_anchor] = {
                     "state": "reply_pending",
                     "reply": notice_body,
@@ -4200,11 +4719,14 @@ class Session:
             return True
         finally:
             self.active_turn_priority = 0
+            self._silent_control_mid = None
             if owns_token:
                 self._active_turn_token = None
 
     async def handle_claim(self, msg, lease, *, once=False):
         mid = msg["id"]
+        silent_alert = is_silence_alert_message(msg)
+        self._silent_control_mid = mid if silent_alert else None
         owns_token = self._active_turn_token is None
         if owns_token:
             self._turn_token += 1
@@ -4213,7 +4735,8 @@ class Session:
         self._reset_claim_summary()
         try:
             store.ledger_set(self.handle, mid, state="handing", lease_id=lease, cancel_reason=None, cancel_steer=None,
-                             closed_reason=None, closed_state=None, closed_notice_only=False, reply_client_msg_id=None)
+                             closed_reason=None, closed_state=None, closed_notice_only=False, reply_client_msg_id=None,
+                             silent_alert=silent_alert)
             failures = 0
             while True:
                 last_attempt = failures > 0 and self.force_due()
@@ -4254,6 +4777,7 @@ class Session:
             return True
         finally:
             self.active_turn_priority = 0
+            self._silent_control_mid = None
             if owns_token:
                 self._active_turn_token = None
 
@@ -4263,7 +4787,15 @@ class Session:
         current = []
         current_guest = None
         for item in items:
-            is_guest = (item[0].get("sender") or {}).get("kind") == "guest"
+            msg = item[0] if item else {}
+            if is_control_dm(msg):
+                if current:
+                    batches.append(current)
+                    current = []
+                    current_guest = None
+                batches.append([item])
+                continue
+            is_guest = (msg.get("sender") or {}).get("kind") == "guest"
             if current and is_guest != current_guest:
                 batches.append(current)
                 current = [item]
@@ -4300,6 +4832,8 @@ class Session:
         self.active_mid = mid
         self.active_batch_ids = [m["id"] for m in msgs]
         self.active_turn_priority = max((self._msg_priority(m) for m in msgs), default=0)
+        silent_alert_batch = bool(msgs) and all(is_silence_alert_message(m) for m in msgs)
+        self._silent_control_mid = mid if silent_alert_batch else None
         self._reset_claim_summary()
         try:
             async with self._busy_heartbeat():
@@ -4308,7 +4842,13 @@ class Session:
                     # Deny before reconciliation, attachments or any provider prompt.
                     extra = {"batch_anchor_id": mid, "batch_member_ids": [m["id"] for m in msgs], "batch_role": "anchor"} if len(msgs) > 1 else {}
                     all_guest = bool(msgs) and all((m.get("sender") or {}).get("kind") == "guest" for m in msgs)
-                    if all_guest:
+                    if silent_alert_batch:
+                        rec = store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None,
+                                               pending_draft=None, outcome="no_reply", progress_done_pending=True,
+                                               silent_alert=True, **extra)
+                        self.save(phase="reply_pending", message_id=mid, stop_reason="denied", last_error=None)
+                        error = await asyncio.to_thread(self.finish_no_reply, mid, rec)
+                    elif all_guest:
                         logging.getLogger(__name__).warning(
                             "Silently settling pre-turn guest denial (handle=%s, mid=%s, count=%s)",
                             self.handle, mid, len(msgs),
@@ -4346,7 +4886,8 @@ class Session:
                             "cancel_reason": self.cancel_reason,
                             **({"steer_meta": self.cancel_steer} if self.cancel_reason == "steer" and self.cancel_steer else {}),
                         })
-                        rec = self._record_outcome_with_summary(mid, summary.reply, summary)
+                        rec = self._record_outcome_with_summary(
+                            mid, summary.reply, summary, force_no_reply=silent_alert_batch)
                         deliver = self._settle_method(rec)
                         self.save(phase="reply_pending", message_id=mid, stop_reason="cancelled")
                         error = await asyncio.to_thread(deliver, mid, rec)
@@ -4372,6 +4913,7 @@ class Session:
         finally:
             self._cli_turn_id = None
             self.active_turn_priority = 0
+            self._silent_control_mid = None
             if owns_token:
                 self._active_turn_token = None
 
@@ -4407,23 +4949,91 @@ class Session:
             if not prev_prepare:
                 self._flush_pending_steer()
 
-    async def retry_delay(self, failures, wake=None):
+    async def _wait_for_resume(self, planned, wake=None):
+        """Bounded sleep that detects sleep/resume overshoot and interrupts remaining wait."""
+        planned = float(planned)
+        stop_ev = wake or self.stop
+        self._retry_wake_seen = False
+        wake_ev = self._wake_event()
+        if stop_ev.is_set():
+            return "stop"
+        entry_gen = getattr(self, "_wake_generation", 0)
+        if wake_ev.is_set():
+            # A wake signal from an earlier episode is stale for this wait.
+            wake_ev.clear()
+        loop = asyncio.get_running_loop()
+        start_wall, start_mono = time.time(), time.monotonic()
+        deadline = loop.time() + planned
+
+        def wake_advanced():
+            return getattr(self, "_wake_generation", 0) > entry_gen
+
+        async def wait_inner():
+            while True:
+                if stop_ev.is_set():
+                    return "stop"
+                if wake_ev.is_set():
+                    if wake_advanced():
+                        return "wake"
+                    wake_ev.clear()
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return "timeout"
+                slice_s = min(0.25, remaining)
+                slice_wall, slice_mono = time.time(), time.monotonic()
+                await asyncio.sleep(slice_s)
+                if wake_advanced():
+                    return "wake"
+                now_wall, now_mono = time.time(), time.monotonic()
+                offset = (now_wall - slice_wall) - (now_mono - slice_mono)
+                if abs(offset) >= CLOCK_JUMP_SECONDS:
+                    self._note_wake_detected(offset)
+                    return "wake"
+                if (now_mono - slice_mono) >= slice_s + CLOCK_JUMP_SECONDS:
+                    self._note_wake_detected((now_wall - slice_wall) or (now_mono - slice_mono))
+                    return "wake"
+
+        outcome = "timeout"
         try:
-            await asyncio.wait_for((wake or self.stop).wait(), timeout=(1, 2, 4, 30)[min(failures, 3)])
-        except (asyncio.TimeoutError, TimeoutError):
-            return True
-        return False
+            outcome = await asyncio.wait_for(wait_inner(), timeout=planned)
+        except asyncio.TimeoutError:
+            if stop_ev.is_set():
+                outcome = "stop"
+            elif wake_advanced():
+                outcome = "wake"
+            else:
+                gap = self._sleep_gap(start_wall, start_mono, planned)
+                if gap:
+                    self._note_wake_detected(gap)
+                    outcome = "wake"
+        if outcome == "wake":
+            if wake_advanced():
+                wake_ev.clear()
+                self._retry_wake_seen = True
+            else:
+                wake_ev.clear()
+                outcome = "timeout"
+        elif outcome == "timeout" and wake_ev.is_set():
+            if wake_advanced():
+                wake_ev.clear()
+                self._retry_wake_seen = True
+                outcome = "wake"
+            else:
+                wake_ev.clear()
+        elif wake_ev.is_set() and not wake_advanced():
+            wake_ev.clear()
+        return outcome
+
+    async def retry_delay(self, failures, wake=None):
+        planned = (1, 2, 4, 30)[min(failures, 3)]
+        outcome = await self._wait_for_resume(planned, wake)
+        return outcome != "stop"
 
     async def board_retry_delay(self, failures):
         """Sleep briefly between idle transient board errors so recovery stays well inside checkin_ttl_sec."""
-        try:
-            await asyncio.wait_for(
-                self.stop.wait(),
-                timeout=BOARD_RETRY_DELAYS[min(failures, len(BOARD_RETRY_DELAYS) - 1)],
-            )
-        except (asyncio.TimeoutError, TimeoutError):
-            return True
-        return False
+        planned = BOARD_RETRY_DELAYS[min(failures, len(BOARD_RETRY_DELAYS) - 1)]
+        outcome = await self._wait_for_resume(planned)
+        return outcome != "stop"
 
     async def disconnect(self):
         await self._drain_after_checkin()
@@ -4464,9 +5074,19 @@ class Session:
             return False
         failures = 0
         board_failures = 0
+        self._reset_clock_anchors()
+        last_wake_generation = self._wake_generation
+        pre_io_gen = self._wake_generation
+        wake_watch = asyncio.create_task(self._wake_watch_loop())
         try:
             while not self.stop.is_set():
                 try:
+                    self._poll_clock_jump()
+                    if self._wake_generation != last_wake_generation:
+                        last_wake_generation = self._wake_generation
+                        board_failures = 0
+                        failures = 0
+                    pre_io_gen = self._wake_generation
                     if self.restart_requested.is_set():
                         await self.restart_provider()
                     ready = await asyncio.to_thread(self.refusal.ready)
@@ -4515,10 +5135,14 @@ class Session:
                             break
                         if getattr(self.adapter, "incompatible", None):
                             raise Incompatible(self.adapter.incompatible)
+                        if self._wake_generation != last_wake_generation:
+                            last_wake_generation = self._wake_generation
+                            board_failures = 0
+                            failures = 0
+                        pre_io_gen = self._wake_generation
                         handled = await self.step(once)
                         board_failures = 0
-                        if handled:
-                            failures = 0
+                        failures = 0
                         if once:
                             if recovery_error:
                                 self.save(last_error=recovery_error)
@@ -4537,9 +5161,21 @@ class Session:
                     self.save(phase="board unavailable", last_error=exc.code)
                     if once or self.stop.is_set() or exc.status in (401, 403):
                         return False
+                    if self._wake_generation != pre_io_gen:
+                        failures = 0
+                        board_failures = 0
+                        self.next_beat = 0
+                        last_wake_generation = self._wake_generation
+                        continue
                     if transient_board_error(exc):
                         if await self.board_retry_delay(board_failures):
-                            board_failures += 1
+                            if getattr(self, "_retry_wake_seen", False):
+                                self._retry_wake_seen = False
+                                board_failures = 0
+                                failures = 0
+                                last_wake_generation = self._wake_generation
+                            else:
+                                board_failures += 1
                         continue
                 except (RpcError, TransportError, asyncio.TimeoutError, TimeoutError,
                         OSError, ValueError, KeyError) as exc:
@@ -4549,9 +5185,23 @@ class Session:
                     if once or self.stop.is_set():
                         return False
                     await self.disconnect()
+                    if self._wake_generation != pre_io_gen:
+                        failures = 0
+                        board_failures = 0
+                        self.next_beat = 0
+                        last_wake_generation = self._wake_generation
+                        continue
                 if await self.retry_delay(failures):
-                    failures += 1
+                    if getattr(self, "_retry_wake_seen", False):
+                        self._retry_wake_seen = False
+                        failures = 0
+                        board_failures = 0
+                        last_wake_generation = self._wake_generation
+                    else:
+                        failures += 1
         finally:
+            wake_watch.cancel()
+            await asyncio.gather(wake_watch, return_exceptions=True)
             if self.restart_timer is not None:
                 self.restart_timer.cancel()
             await self.disconnect()

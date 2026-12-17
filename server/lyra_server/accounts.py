@@ -181,7 +181,8 @@ class AccountsMixin:
     sid_hash = guest.get('shell_session_hash')
     if sid_hash:
       with self.db.tx() as c:
-        c.execute('DELETE FROM web_sessions WHERE id_hash=?', (sid_hash,))
+        if c.execute('DELETE FROM web_sessions WHERE id_hash=?', (sid_hash,)).rowcount:
+          c.execute('DELETE FROM widget_private_states WHERE principal_id=?', (guest['id'],))
       self._clear_shell_touches([sid_hash])
       self.events.notify_sessions()
     return {'ok': True}

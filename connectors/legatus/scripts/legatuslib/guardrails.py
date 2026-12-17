@@ -1,6 +1,7 @@
 """Local-model context calibration and deterministic loop/stall guardrails."""
 import hashlib
 import json
+import secrets
 import time
 
 
@@ -378,3 +379,132 @@ class TurnGuardrail:
             self.triggered_reason = "watchdog_stall"
             return self.triggered_reason
         return None
+
+
+SILENCE_ACTION_ALERT = "alert"
+SILENCE_ACTION_CANCEL = "cancel"
+SILENCE_CANCEL_REASON = "watchdog_cloud_stall"
+DEFAULT_SILENCE_ALERT_SECONDS = 900
+DEFAULT_SILENCE_CANCEL_SECONDS = 1800
+
+
+class SilenceGuard:
+    """Two-tier provider event-stream silence protection independent of local_pool/guardrails.
+
+    The session computes ``silent_sec`` from the adapter's ``last_update`` anchor.  This guard
+    owns direct event tracking so Codex ``collab_wait`` pauses and diagnostic tool counts work
+    even when the opt-in B1/B2 ``TurnGuardrail`` is disabled.
+    """
+
+    def __init__(
+        self,
+        *,
+        clock=time.monotonic,
+        enabled=True,
+        alert_seconds=DEFAULT_SILENCE_ALERT_SECONDS,
+        cancel_seconds=DEFAULT_SILENCE_CANCEL_SECONDS,
+    ):
+        self.clock = clock
+        self.enabled = bool(enabled)
+        self.alert_seconds = alert_seconds
+        self.cancel_seconds = cancel_seconds
+        self.started_at = self.clock()
+        self._active_tools = {}
+        self._tool_calls_completed = 0
+        self._alerted = False
+        self._cancelled = False
+        self._incident_id = None
+        self._last_alert_at = None
+        self._last_cancel_at = None
+
+    @property
+    def incident_id(self):
+        return self._incident_id
+
+    @property
+    def alerted(self):
+        return self._alerted
+
+    @property
+    def cancelled(self):
+        return self._cancelled
+
+    @property
+    def tool_calls_completed(self):
+        return self._tool_calls_completed
+
+    def on_event(self, event):
+        """Consume normalized adapter events for collab_wait and completed-tool diagnostics."""
+        if not isinstance(event, dict):
+            return
+        kind = event.get("kind")
+        g_tag = event.get("_guardrail_tag")
+        g_tag = g_tag if isinstance(g_tag, str) else ""
+        ident = event.get("id")
+        if kind == "tool.started":
+            if isinstance(ident, str) and ident:
+                if len(self._active_tools) >= MAX_ACTIVE_TOOLS:
+                    oldest = next(iter(self._active_tools))
+                    self._active_tools.pop(oldest, None)
+                self._active_tools[ident] = g_tag
+        elif kind == "tool.intent":
+            if isinstance(ident, str) and ident in self._active_tools and g_tag:
+                self._active_tools[ident] = g_tag
+        elif kind == "tool.finished" or (
+                kind == "approval.decided" and (
+                    event.get("denied") is True
+                    or (event.get("denied") is None and event.get("granted") is False)
+                )):
+            if isinstance(ident, str):
+                self._active_tools.pop(ident, None)
+            self._tool_calls_completed += 1
+
+    def active_collab_wait(self):
+        return any(tag == "collab_wait" for tag in self._active_tools.values())
+
+    def note_activity(self, now=None):
+        """A genuine provider activity update closes the current alert episode."""
+        self._alerted = False
+        self._incident_id = None
+
+    def mark_timed_out(self, now=None):
+        self._cancelled = True
+        self._last_cancel_at = self.clock() if now is None else now
+
+    def check(self, now=None, *, silent_sec=0.0, elapsed_sec=None, collab_wait=None, context_pct=None):
+        """Return 'alert' or 'cancel' when a tier boundary is first crossed, else None."""
+        if not self.enabled:
+            return None
+        if collab_wait is None:
+            collab_wait = self.active_collab_wait()
+        if collab_wait:
+            return None
+        ts = self.clock() if now is None else now
+        silent = max(0.0, float(silent_sec or 0.0))
+        if (self.alert_seconds is not None and not self._alerted
+                and silent >= float(self.alert_seconds)):
+            self._alerted = True
+            self._last_alert_at = ts
+            if self._incident_id is None:
+                self._incident_id = secrets.token_hex(8)
+            return SILENCE_ACTION_ALERT
+        if (self.cancel_seconds is not None and not self._cancelled
+                and silent >= float(self.cancel_seconds)):
+            self._cancelled = True
+            self._last_cancel_at = ts
+            return SILENCE_ACTION_CANCEL
+        return None
+
+    def snapshot(self, now=None, *, silent_sec=0.0, elapsed_sec=None, context_pct=None,
+                 repeated_tool_streak=None):
+        ts = self.clock() if now is None else now
+        elapsed = max(0.0, ts - self.started_at) if elapsed_sec is None else max(0.0, float(elapsed_sec))
+        return {
+            "elapsed_sec": elapsed,
+            "silent_sec": max(0.0, float(silent_sec or 0.0)),
+            "context_pct": context_pct if type(context_pct) is int else None,
+            "tool_calls_completed": self._tool_calls_completed,
+            "repeated_tool_streak": repeated_tool_streak if type(repeated_tool_streak) is int else None,
+            "active_collab_wait": self.active_collab_wait(),
+            "incident_id": self._incident_id,
+        }

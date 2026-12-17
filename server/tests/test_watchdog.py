@@ -591,7 +591,8 @@ class SystemPrincipalTests(WatchdogBase):
       path = Path(folder) / 'v35.sqlite'
       schema = (Path(__file__).parents[1] / 'lyra_server' / 'schema.sql').read_text('utf8')
       # A v35 database: the same schema without the watchdog columns, the system principal or the handoff rule.
-      v35 = re.sub(r',\n  -- v36 \(Task #260\).*?watchdog_dismissed_at REAL\n\)', '\n)', schema, flags=re.S)
+      v35 = re.sub(r'-- Threads v47 begin.*?-- Threads v47 end', '', schema, flags=re.S)
+      v35 = re.sub(r',\n  -- v36 \(Task #260\).*?\n\)', '\n)', v35, flags=re.S)
       v35 = re.sub(r',\n  watchdog_default INTEGER[^\n]*\n\)', '\n)', v35)
       self.assertNotIn('watchdog', v35)
       conn = sqlite3.connect(path)
@@ -606,7 +607,7 @@ class SystemPrincipalTests(WatchdogBase):
         conn.close()
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 46)
+        self.assertEqual(db._version(), 48)
         cols = {r['name'] for r in db.all('PRAGMA table_info(tasks)')}
         self.assertTrue(set(FIELDS) <= cols)
         self.assertIn('watchdog_default', {r['name'] for r in db.all('PRAGMA table_info(projects)')})

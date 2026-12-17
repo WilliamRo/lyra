@@ -16,6 +16,7 @@ for directory in (TESTS, TESTS.parent):
 from lyra_server import backup  # noqa: E402
 from lyra_server.db import Database  # noqa: E402
 from lyra_server.timeline import clear_gantt_cache  # noqa: E402
+from schema_fixtures import as_v47
 from test_billing import load_script  # noqa: E402
 from test_server import ServerCase  # noqa: E402
 import test_timeline  # noqa: E402
@@ -583,7 +584,9 @@ class GanttCorrectionTests(ServerCase):
       dest.close()
     count = backup.row_counts(dbfile)['task_gantt_corrections']
     self.assertGreaterEqual(count, 2)
-    self.assertEqual(load_script('downgrade_v46').main([str(dbfile), '--yes']), 0)   # Task #329: v46 first
+    as_v47(dbfile)
+    self.assertEqual(load_script('downgrade_v47').main([str(dbfile), '--yes']), 0)
+    self.assertEqual(load_script('downgrade_v46').main([str(dbfile), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v45').main(
       [str(dbfile), '--export', str(dbfile.parent / 'dbfile-v45.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v44').main(
@@ -616,7 +619,7 @@ class GanttCorrectionTests(ServerCase):
     for _ in range(2):
       db = Database(dbfile)
       try:
-        self.assertEqual(db._version(), 46)
+        self.assertEqual(db._version(), 48)
         self.assertEqual(db.one("SELECT value FROM meta WHERE key='later_write'")[0], 'keep')
         self.assertEqual(db.one('SELECT COUNT(*) FROM task_gantt_corrections')[0], 0)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])

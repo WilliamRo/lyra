@@ -301,7 +301,7 @@ class GuestsMixin(GuestTokensMixin):
         groups = self.guest_conversations(guest)
       members = {g['id']: {p['id']: p for p in g['members']} for g in groups}
       rows = self.db.all('SELECT s.*, p.name,p.avatar,p.description AS project_description,p.status AS project_status,'
-                         'p.pm_principal_id,t.title,t.description,t.status,t.priority,t.blocked_reason,'
+                         'p.pm_principal_id,t.kind AS task_kind,t.title,t.description,t.status,t.priority,t.blocked_reason,'
                          't.leader_principal_id,t.active_worker_principal_id,t.created_at,t.updated_at FROM (' + GUEST_CHATS + ') s '
                          'JOIN projects p ON p.id=s.project_id LEFT JOIN tasks t ON t.id=s.task_id '
                          + ('WHERE s.project_id=? ' if project_id is not None else '') + 'ORDER BY p.id,s.task_id',
@@ -338,11 +338,13 @@ class GuestsMixin(GuestTokensMixin):
           continue
         tid = r['task_id']
         update = blocked.get(tid)
-        project['task_counts']['total'] += 1
-        project['task_counts'][r['status']] += 1
+        if r['task_kind'] == 'task':
+          project['task_counts']['total'] += 1
+          project['task_counts'][r['status']] += 1
         project['tasks'].append({
+          'kind': r['task_kind'], 'priority': None if r['task_kind'] == 'thread' else r['priority'],
           'id': tid, 'project_id': r['project_id'], 'conversation_id': r['id'],
-          **{k: r[k] for k in ('title', 'description', 'status', 'priority', 'blocked_reason', 'created_at', 'updated_at')},
+          **{k: r[k] for k in ('title', 'description', 'status', 'blocked_reason', 'created_at', 'updated_at')},
           'assignees': [p for p in people.values() if p['id'] in assigned.get(tid, ())],
           'leader': people.get(r['leader_principal_id']), 'active_worker': people.get(r['active_worker_principal_id']),
           'now': live.get(tid, []),
@@ -510,7 +512,8 @@ class GuestsMixin(GuestTokensMixin):
           origin_id = None
       task_meta = {
         'id': row['id'], 'project_id': row['project_id'], 'project_name': row['project_name'],
-        'title': row['title'], 'status': row['status'], 'priority': row['priority'],
+        'kind': row['kind'], 'title': row['title'], 'status': row['status'],
+        'priority': None if row['kind'] == 'thread' else row['priority'],
         'conversation_id': group['id'], 'origin_message_id': origin_id,
         'blocked_reason': row['blocked_reason'],
         'created_at': row['created_at'], 'started_at': row['started_at'],
@@ -568,7 +571,7 @@ class GuestsMixin(GuestTokensMixin):
                                           (guest['id'], pid)) is not None
       return (guest_chat_allowed(self.db.conn, guest['id'], payload.get('conversation_id'))
               and audience_allows(payload.get('audience'), guest))
-    if kind in ('message', 'reaction', 'conversation', 'comment', 'pin'):
+    if kind in ('message', 'reaction', 'conversation', 'comment', 'pin', 'widget', 'widget_action'):
       return guest_conv_allowed(self.db.conn, guest['id'], payload.get('conversation_id'))
     if kind in ('project', 'task_history') and payload.get('visibility') == 'internal':
       return False
@@ -604,6 +607,9 @@ class GuestsMixin(GuestTokensMixin):
     fields = {'conversation': ('id', 'conversation_id', 'project_id', 'task_id'),
               'message': ('id', 'conversation_id', 'sender_id'), 'reaction': ('message_id', 'conversation_id'),
               'comment': ('op', 'thread_id', 'parent_message_id', 'conversation_id', 'dismissed', 'sender_id', 'message_id'),
+              'widget': ('conversation_id', 'message_id', 'rev', 'ended', 'summary', 'bundle_sha256',
+                         'acked_actions', 'rejected_actions'),
+              'widget_action': ('conversation_id', 'message_id', 'action_message_id', 'action_id', 'status', 'rev'),
               'pin': ('action', 'conversation_id', 'message_id'),
               'project': ('id', 'project_id', 'task_id', 'action'), 'task_history': ('project_id', 'task_id'),
               'question': ('op', 'conversation_id', 'message_id', 'card_index', 'project_id')}
@@ -844,6 +850,10 @@ class GuestsMixin(GuestTokensMixin):
           if prev and not perm:
             self._cancel_unclaimed_guest_deliveries(c, guest_id, self.now())
       self._guest_assignments(c, row['id'], data)
+      if scope_changed:
+        c.execute('DELETE FROM widget_private_states WHERE principal_id=? AND message_id IN '
+                  '(SELECT id FROM messages WHERE conversation_id NOT IN (' + GUEST_CONVS + '))',
+                  (guest_id, guest_id, guest_id))
       after = self._affected_guest_peers(c, guest_id) if scope_changed else set()
       targets = sorted({guest_id} | before | after) if scope_changed else [guest_id]
       for gid in targets:

@@ -17,6 +17,7 @@ for _p in (str(SERVER), str(TESTS)):
 from lyra_server import backup  # noqa: E402
 from lyra_server.db import SCHEMA_VERSION, Database  # noqa: E402
 from lyra_server.mcp_events import SecretBox  # noqa: E402
+from schema_fixtures import as_v47
 from test_billing import load_script  # noqa: E402
 from tests import test_server as _ts  # noqa: E402
 
@@ -38,7 +39,7 @@ class GuestFederationBackendTests(ServerCase):
     super().tearDown()
 
   def test_schema_v44_migration_backup_and_downgrade(self):
-    self.assertEqual(SCHEMA_VERSION, 46)
+    self.assertEqual(SCHEMA_VERSION, 48)
     self.assertIn('saved_guest_orgs', backup.TABLES)
     o = self.owner()
     created = self.api(o, 'POST', 'federation/saved-orgs', {
@@ -77,7 +78,9 @@ class GuestFederationBackendTests(ServerCase):
       finally:
         dst.close()
 
-    self.assertEqual(load_script('downgrade_v46').main([str(copy_db), '--yes']), 0)   # Task #329: v46 first
+    as_v47(copy_db)
+    self.assertEqual(load_script('downgrade_v47').main([str(copy_db), '--yes']), 0)
+    self.assertEqual(load_script('downgrade_v46').main([str(copy_db), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v45').main(
       [str(copy_db), '--export', str(d / 'v45_export.json'), '--yes']), 0)
     script = load_script('downgrade_v44')
@@ -120,7 +123,7 @@ class GuestFederationBackendTests(ServerCase):
     for _ in range(2):
       migrated = Database(copy_db)
       try:
-        self.assertEqual(migrated._version(), 46)
+        self.assertEqual(migrated._version(), 48)
         self.assertIsNotNone(migrated.one("SELECT 1 FROM sqlite_master WHERE name='saved_guest_orgs'"))
         migrated._migrate_v44()
         self.assertEqual(migrated.one('PRAGMA integrity_check')[0], 'ok')

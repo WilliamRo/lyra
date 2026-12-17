@@ -12,6 +12,7 @@ for _p in (str(ROOT), str(TESTS_DIR)):
   if _p not in sys.path:
     sys.path.insert(0, _p)
 
+from schema_fixtures import as_v47
 from test_billing import load_script  # noqa: E402
 import test_mcp as _tm  # noqa: E402
 from test_mcp_events import FakeHook, MENTION, EVENT, SECRET  # noqa: E402
@@ -36,7 +37,7 @@ def _drain_claims(app, agent_client):
 
 class GuestAgentPermissionMigrationTests(ServerCase):
   def test_v42_upgrade_default_off_idempotent_downgrade_and_backup_roundtrip(self):
-    self.assertEqual(SCHEMA_VERSION, 46)
+    self.assertEqual(SCHEMA_VERSION, 48)
     self.assertIn('guest_invites', backup.TABLES)
     o = self.owner()
     proj = self.api(o, 'POST', 'projects', {'name': 'Migr'})['project']
@@ -83,7 +84,9 @@ class GuestAgentPermissionMigrationTests(ServerCase):
       finally:
         dst.close()
 
-    self.assertEqual(load_script('downgrade_v46').main([str(copy_db), '--yes']), 0)   # Task #329: v46 first
+    as_v47(copy_db)
+    self.assertEqual(load_script('downgrade_v47').main([str(copy_db), '--yes']), 0)
+    self.assertEqual(load_script('downgrade_v46').main([str(copy_db), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v45').main(
       [str(copy_db), '--export', str(d / 'v45_export.json'), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v44').main(
@@ -132,8 +135,8 @@ class GuestAgentPermissionMigrationTests(ServerCase):
     for _ in range(2):
       migrated = Database(copy_db)
       try:
-        self.assertEqual(migrated._version(), 46)
-        self.assertEqual(migrated.one("SELECT value FROM meta WHERE key='schema_version'")[0], '46')
+        self.assertEqual(migrated._version(), 48)
+        self.assertEqual(migrated.one("SELECT value FROM meta WHERE key='schema_version'")[0], '48')
         cols = {r[1] for r in migrated.all('PRAGMA table_info(guest_invites)')}
         self.assertIn('can_message_agents', cols)
         vals = {r['id']: r['can_message_agents'] for r in migrated.all('SELECT id, can_message_agents FROM guest_invites')}

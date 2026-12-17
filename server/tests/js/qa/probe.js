@@ -3568,7 +3568,7 @@
       ok(mobile ? control('pick').contains(document.activeElement) : document.activeElement === control('2'), 'lost row focuses the remaining pager');
       q(detail + 'button[aria-label="New task"]').click();
       q('#tf-title').value = 'New task from page two';
-      q('#tf-assignees .pick').click();
+      (await until(() => q('#tf-assignees .pick'), 6000, 'new task assignee picker')).click();
       q('#task-form').requestSubmit();
       await expect('1–10 of 21 tasks');
       ok(q('.task-title', row()[0]).textContent === 'New task from page two', 'Create returns to the new task');

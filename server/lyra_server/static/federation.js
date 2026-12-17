@@ -114,6 +114,8 @@
   var convDraftVer = new Map();   // key -> monotonic edit counter
   var convReplyTo = new Map();    // key -> { id, senderName, excerpt }
   var convReplyVer = new Map();   // key -> monotonic reply target counter
+  var convStaged = new Map();     // key -> files staged for that chat (Task #341), uploaded straight to the remote org
+  var stagedSeq = 0;
 
   // Validated raster Blob ObjectURL LRU cache
   var mediaCache = new Map();     // cacheKey -> { url, orgId }
@@ -285,6 +287,287 @@
     if (val) convReplyTo.set(key, val);
     else convReplyTo.delete(key);
     convReplyVer.set(key, (convReplyVer.get(key) || 0) + 1);
+  }
+
+  // --- Task #341: files for a joined-org chat go from this browser straight to that org, never through Home --------
+  var EXT_UPLOAD_TYPES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+    txt: 'text/plain', patch: 'text/x-patch' };
+  var EXT_UPLOAD_ACCEPT = 'image/png,image/jpeg,image/webp,image/gif,.patch,.txt';
+
+  function stagedFor(key) { return convStaged.get(key) || []; }
+
+  function dropStaged(item) {
+    item.removed = true;
+    if (item.url) {
+      try { root.URL.revokeObjectURL(item.url); } catch (_e) {}
+      item.url = '';
+    }
+  }
+
+  function clearStaged(prefix) {
+    convStaged.forEach(function (list, k) {
+      if (prefix != null && k.indexOf(prefix) !== 0) return;
+      list.forEach(dropStaged);
+      convStaged.delete(k);
+    });
+  }
+
+  function mbText(bytes) {
+    var B = root.LyraBoard;
+    return B && typeof B.mbLabel === 'function' ? B.mbLabel(bytes) : Math.round(bytes / 1048576) + ' MB';
+  }
+
+  function loadAttachLimits(session) {
+    var gen = session.workerGen;
+    var myAuthGen = authGen;
+    session.attachLimits = { gen: gen, pending: true, ok: false };
+    workerCall(session, { type: 'request', method: 'GET', path: '/api/v1/attachments/limits' }).then(function (res) {
+      var d = res && res.ok ? res.data : null;
+      var num = function (k) { var v = d && d[k]; return Number.isSafeInteger(v) && v > 0 ? v : 0; };
+      var lim = { gen: gen, ok: false, at: Date.now(), maxImage: num('max_attachment_bytes'), maxFile: num('max_file_attachment_bytes'),
+        perMessage: Math.min(num('max_attachments_per_message'), 8) };
+      lim.ok = !!(lim.maxImage && lim.maxFile && lim.perMessage);
+      return lim;
+    }, function () {
+      return { gen: gen, ok: false, at: Date.now() };
+    }).then(function (lim) {
+      if (!isSessionCurrent(session, myAuthGen, gen)) return;
+      session.attachLimits = lim;
+      if (activeThread && activeThread.orgId === session.org.id) paintExtComposer(convKey(activeThread.orgId, activeThread.convId));
+    });
+  }
+
+  // An older remote has no upload route for joined chats: text still sends, the paperclip explains why it is off.
+  function attachSupport(session) {
+    var memo = session.org.memo_name;
+    var caps = session.me && session.me.capabilities;
+    if (!caps || caps.attachment_upload_v1 !== true) {
+      return { ok: false, tip: memo + ' runs an older Lyra: text still sends, but files cannot be attached here yet' };
+    }
+    var lim = session.attachLimits;
+    if (!lim || lim.gen !== session.workerGen || (!lim.ok && !lim.pending && Date.now() - lim.at > 30000)) {
+      loadAttachLimits(session);
+      lim = session.attachLimits;
+    }
+    if (lim.pending) return { ok: false, tip: 'Checking which files ' + memo + ' accepts' };
+    if (!lim.ok) return { ok: false, tip: 'Attachments to ' + memo + ' are unavailable right now' };
+    return { ok: true, limits: lim,
+      tip: 'Attach images (up to ' + mbText(lim.maxImage) + ') or .patch, .txt files (up to ' + mbText(lim.maxFile) + ')' };
+  }
+
+  function extSendBlocked(key, text) {
+    var items = stagedFor(key);
+    return !!ensureConvState(key).inFlight || items.some(function (i) { return i.state !== 'ready'; })
+      || !(String(text || '').trim() || items.length);
+  }
+
+  function stageExtFiles(session, convId, key, files) {
+    var sup = attachSupport(session);
+    var st = ensureConvState(key);
+    if (!sup.ok || st.inFlight) return;
+    var lim = sup.limits;
+    var list = stagedFor(key).slice();
+    var notes = [];
+    files.forEach(function (f) {
+      var name = String(f.name || '');
+      var ext = name.indexOf('.') >= 0 ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : '';
+      var mime = EXT_UPLOAD_TYPES[ext];
+      if (!mime) { notes.push(name + ': only PNG, JPEG, GIF, WebP, .patch and .txt files can be sent to ' + session.org.memo_name); return; }
+      var isFile = ext === 'txt' || ext === 'patch';
+      var cap = isFile ? lim.maxFile : lim.maxImage;
+      if (f.size > cap) { notes.push(name + ' is larger than ' + mbText(cap)); return; }
+      if (list.length >= lim.perMessage) { notes.push('Up to ' + lim.perMessage + ' files per message'); return; }
+      if (!isFile && EXT_UPLOAD_TYPES[String(f.type || '').split('/')[1]] === f.type) mime = f.type;
+      // The destination travels with the file: retries go to this org, chat and session only (CR #2844).
+      var item = { seq: ++stagedSeq, file: f, name: name, mime: mime, isFile: isFile, state: 'uploading', attachment: null,
+        error: '', url: isFile ? '' : root.URL.createObjectURL(f), orgId: session.org.id, convId: convId, session: session,
+        authGen: authGen, workerGen: session.workerGen };
+      list.push(item);
+      uploadStagedItem(session, convId, key, item);
+    });
+    convStaged.set(key, list);
+    st.attachNote = Array.from(new Set(notes)).join(' · ');
+    paintExtComposer(key);
+  }
+
+  function uploadStagedItem(session, convId, key, item) {
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
+    var live = function () {
+      return !item.removed && stagedFor(key).indexOf(item) >= 0 && isSessionCurrent(session, myAuthGen, gen);
+    };
+    item.state = 'uploading';
+    item.error = '';
+    item.file.arrayBuffer().then(function (buf) {
+      if (!live()) return null;
+      return workerCall(session, {
+        type: 'request',
+        method: 'POST',
+        path: '/api/v1/attachments?conversation_id=' + Number(convId),
+        rawBody: buf,
+        contentType: item.mime,
+        filename: item.name,
+      }, [buf]);
+    }).then(function (res) {
+      if (!res || !live()) return;
+      var att = res.ok && res.data && res.data.attachment;
+      if (att && Number.isSafeInteger(att.id) && att.id > 0) {
+        item.state = 'ready';
+        item.attachment = att;
+      } else {
+        item.state = 'error';
+        item.error = res.status === 409
+          ? 'Too many unsent files are waiting on ' + session.org.memo_name + '. Send the files that are ready.'
+            + ' Removing a file here does not free that space: it counts until the upload expires.'
+          : ((res.data && res.data.message) || 'Upload failed.');
+      }
+      paintExtComposer(key);
+    }).catch(function () {
+      if (!live()) return;
+      item.state = 'error';
+      item.error = 'Upload failed.';
+      paintExtComposer(key);
+    });
+  }
+
+  // A Retry or Remove button acts only from the live strip it was painted into, for the thread, org, chat and session
+  // its file was staged in. A detached button from another org's thread (same chat id) does nothing (CR #2844).
+  function stagedControlLive(key, item, btn, mountGen) {
+    var box = root.document.getElementById('ext-thread-view');
+    var strip = box && box.dataset.threadKey === key ? box.querySelector('form.ext-composer .ext-staged') : null;
+    return !!btn && btn.isConnected && !!strip && strip.contains(btn) && mountGen === threadMountGen
+      && !!activeThread && activeThread.orgId === item.orgId && activeThread.convId === item.convId
+      && convKey(item.orgId, item.convId) === key && sessions.get(item.orgId) === item.session
+      && isSessionCurrent(item.session, item.authGen, item.workerGen) && box._session === item.session
+      && !item.removed && stagedFor(key).indexOf(item) >= 0 && !ensureConvState(key).inFlight;
+  }
+
+  function removeStagedItem(key, item, btn, mountGen) {
+    if (!stagedControlLive(key, item, btn, mountGen)) return;
+    dropStaged(item);
+    var rest = stagedFor(key).filter(function (i) { return i !== item; });
+    if (rest.length) convStaged.set(key, rest);
+    else convStaged.delete(key);
+    ensureConvState(key).attachNote = '';
+    paintExtComposer(key);
+  }
+
+  function retryStagedItem(key, item, btn, mountGen) {
+    if (item.state !== 'error' || !stagedControlLive(key, item, btn, mountGen)) return;
+    uploadStagedItem(item.session, item.convId, key, item);
+    paintExtComposer(key);
+  }
+
+  function stagedChipNode(key, item, busy) {
+    var mountGen = threadMountGen;
+    var chip = el('div', { class: 'staged-image ext-staged-item is-' + item.state, 'data-upload': String(item.seq), title: item.name },
+      item.url ? el('img', { src: item.url, alt: item.name }) : el('span', { class: 'staged-uploading ext-file-name', text: item.name }));
+    if (item.state === 'uploading') chip.append(el('span', { class: 'ext-staged-status', text: 'Uploading...' }));
+    if (item.state === 'error') {
+      chip.append(el('button', { type: 'button', class: 'staged-retry', 'data-act': 'retry', 'aria-label': 'Retry ' + item.name,
+        text: 'Retry', disabled: busy, onclick: function (ev) { retryStagedItem(key, item, ev.currentTarget, mountGen); } }));
+    }
+    chip.append(el('button', { type: 'button', class: 'remove', 'data-act': 'remove', 'aria-label': 'Remove ' + item.name,
+      text: '\u00d7', disabled: busy, onclick: function (ev) { removeStagedItem(key, item, ev.currentTarget, mountGen); } }));
+    return chip;
+  }
+
+  // Home's data-kb-fit compacts only below 260 px of height. The joined composer also folds its extras at 260 px or less
+  // (a keyboard's --app-h, or a short window) so Send stays on screen (CR #2844).
+  // Sized against the room the thread really has (CR #2850): the smaller of its own height and the viewport below its
+  // top (a keyboard's --app-h when open). Fold at 330 px or less, hide the header below 190 px, and step up a level
+  // whenever Send would still end below that room (a rotated phone, a tall reply, a failed file's controls).
+  function syncExtTight() {
+    var box = root.document.getElementById('ext-thread-view');
+    if (!box || box.hidden) return;
+    var html = root.document.documentElement;
+    var appH = html.dataset.kb === '1' ? parseFloat(html.style.getPropertyValue('--app-h')) : NaN;
+    var vpH = appH > 0 ? appH : (root.visualViewport && root.visualViewport.height) || root.innerHeight;
+    var rect = box.getBoundingClientRect();
+    var room = Math.min(box.clientHeight || vpH, vpH - Math.max(0, rect.top));
+    var limit = Math.min(vpH, rect.bottom);
+    var send = box.querySelector('form.ext-composer button[type="submit"]');
+    var clipped = function () { return !!send && send.getBoundingClientRect().bottom > limit + 0.5; };
+    box.classList.remove('is-tight', 'is-tiny');
+    if (room <= 330 || clipped()) box.classList.add('is-tight');
+    if (box.classList.contains('is-tight') && (room < 190 || clipped())) box.classList.add('is-tiny');
+  }
+
+  var tightWatch = false;
+  function watchExtTight() {
+    if (tightWatch) return;
+    tightWatch = true;
+    root.addEventListener('resize', syncExtTight);
+    if (root.visualViewport) root.visualViewport.addEventListener('resize', syncExtTight);
+    var box = root.document.getElementById('ext-thread-view');
+    if (box && typeof root.ResizeObserver === 'function') new root.ResizeObserver(syncExtTight).observe(box);
+    if (typeof root.MutationObserver === 'function') {
+      new root.MutationObserver(syncExtTight).observe(root.document.documentElement,
+        { attributes: true, attributeFilter: ['data-kb', 'data-kb-fit', 'style'] });
+    }
+  }
+
+  // The paperclip, the staged files, the one-line summary above a short keyboard, and Send (Home's rules).
+  function paintExtComposer(key) {
+    var box = root.document.getElementById('ext-thread-view');
+    var session = activeThread && sessions.get(activeThread.orgId);
+    var form = box && box.dataset.threadKey === key ? box.querySelector('form.ext-composer') : null;
+    if (!form || !session) return;
+    var st = ensureConvState(key);
+    var items = stagedFor(key);
+    var busy = !!st.inFlight;
+    watchExtTight();
+    syncExtTight();
+    var sup = attachSupport(session);
+    var btn = form.querySelector('.ext-attach-btn');
+    btn.setAttribute('aria-disabled', String(!sup.ok || busy));
+    btn.setAttribute('aria-label', sup.ok ? 'Attach images or files' : sup.tip);
+    form.querySelector('.ext-attach-tip').dataset.tip = sup.tip;
+    var strip = form.querySelector('.ext-staged');
+    var was = root.document.activeElement;
+    var wasChip = strip.contains(was) ? was.closest('[data-upload]') : null;
+    var wasAct = wasChip ? was.dataset.act : '';
+    var wasIdx = wasChip ? Array.from(strip.children).indexOf(wasChip) : -1;
+    strip.replaceChildren.apply(strip, items.map(function (i) { return stagedChipNode(key, i, busy); }));
+    if (wasChip && !strip.contains(was)) {
+      var same = strip.querySelector('[data-upload="' + wasChip.dataset.upload + '"] [data-act="' + wasAct + '"]')
+        || strip.querySelector('[data-upload="' + wasChip.dataset.upload + '"] [data-act="remove"]');
+      var next = same || (strip.children[Math.min(wasIdx, strip.children.length - 1)] || {}).lastElementChild
+        || form.querySelector('textarea');
+      if (next && typeof next.focus === 'function') next.focus({ preventScroll: true });
+    }
+    var errs = items.filter(function (i) { return i.state === 'error'; }).map(function (i) { return i.name + ': ' + i.error; });
+    if (st.attachNote) errs.unshift(st.attachNote);
+    var note = form.querySelector('.ext-upload-error');
+    note.textContent = errs.join(' · ');
+    note.hidden = !errs.length;
+    var ta = form.querySelector('textarea');
+    form.querySelector('button[type="submit"]').disabled = extSendBlocked(key, ta.value);
+    var rTo = convReplyTo.get(key);
+    var warn = form.querySelector('.ext-warn-banner');
+    var fit = [rTo ? 'Replying to #' + rTo.id : '', items.length ? items.length + (items.length === 1 ? ' file' : ' files') : '',
+      errs.length ? 'Upload problem' : '', warn && !warn.hidden ? 'Mention warning' : ''].filter(Boolean).join(' · ');
+    var fitEl = form.querySelector('.ext-compose-fit');
+    fitEl.textContent = fit;
+    fitEl.hidden = !fit;
+  }
+
+  function paperclipSvg() {
+    var svg = root.document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '19');
+    svg.setAttribute('height', '19');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    var p = root.document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', 'M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48');
+    p.setAttribute('fill', 'none');
+    p.setAttribute('stroke', 'currentColor');
+    p.setAttribute('stroke-width', '1.9');
+    p.setAttribute('stroke-linecap', 'round');
+    p.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(p);
+    return svg;
   }
 
   function hashStr(str) {
@@ -740,6 +1023,12 @@
         // A page or window read is out and may bring this message with its reactions as they were: re-read after.
         (rst.pendingRxIds || (rst.pendingRxIds = new Set())).add(Number(data.message_id));
       }
+    } else if ((kind === 'widget' || kind === 'widget_action') && data.message_id != null) {
+      // Task #351: revision-only events; the widget re-reads its own state (with only our private part) through this worker.
+      if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === data.conversation_id) {
+        if (host && typeof host.widgetEvent === 'function') host.widgetEvent(kind, data, 'org:' + session.org.id);
+        if (kind === 'widget_action') refreshOpenThread(session, data.conversation_id, false);
+      }
     } else if (kind === 'reaction' || kind === 'pin') {
       if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === data.conversation_id) {
         refreshOpenThread(session, data.conversation_id, false);
@@ -812,6 +1101,22 @@
   }
 
   // --- Remote Data Fetching ---
+  // A rejoin replaces the org's session object. Its staged files and their previews go (they belonged to the old
+  // session), and sends or uploads still out on it can no longer settle, so their busy flags clear here. Drafts and
+  // replies stay; nothing is resent, with or without files (CR #2844).
+  function retireReplacedSession(orgId) {
+    var prefix = String(orgId) + ':';
+    clearStaged(prefix);
+    convMsgs.forEach(function (st, k) {
+      if (k.indexOf(prefix) !== 0 || !st.inFlight) return;
+      st.inFlight = false;
+      st.inFlightDraftVer = 0;
+      st.inFlightReplyVer = 0;
+      st.inFlightText = '';
+      st.sendErrMsg = 'You joined again before this message was confirmed. Check the thread before sending it again.';
+    });
+  }
+
   function clearConvCacheForOrg(orgId) {
     var prefix = String(orgId) + ':';
     convMsgs.forEach(function (v, k) {
@@ -823,7 +1128,9 @@
     convDraftVer.forEach(function (_v, k) { if (k.indexOf(prefix) === 0) convDraftVer.delete(k); });
     convReplyTo.forEach(function (_v, k) { if (k.indexOf(prefix) === 0) convReplyTo.delete(k); });
     convReplyVer.forEach(function (_v, k) { if (k.indexOf(prefix) === 0) convReplyVer.delete(k); });
+    clearStaged(prefix);
     dropExtRx(orgId);
+    if (host && typeof host.dropWidgets === 'function') host.dropWidgets('org:' + orgId);
   }
 
   function findOrgConv(session, convId) {
@@ -1294,7 +1601,10 @@
         var org = saveRes && saveRes.org;
         if (!org) throw new Error('Failed to save org metadata');
         var existing = sessions.get(org.id);
-        if (existing) terminateSessionWorker(existing);
+        if (existing) {
+          terminateSessionWorker(existing);
+          retireReplacedSession(org.id);
+        }
         var session = {
           org: org,
           status: 'signed_in',
@@ -3531,6 +3841,8 @@
     }
     if (ev.key === 'Enter' || ev.key === ' ') {
       ev.preventDefault();
+      // Task #351: a widget action row opens its own list instead of a message menu.
+      if (row.classList.contains('lw-audit')) { if (controls[0]) controls[0].click(); return; }
       if (LB.messageRef(m)) openExtMenu(ev, session, conv, m, ext);
       return;
     }
@@ -3647,7 +3959,44 @@
       if (root.LyraBoard.messageRef(m)) openExtMenu(ev, session, conv, m, adapter);
     };
     adapter.key = function (ev, m) { extRowKey(ev, session, conv, m, adapter); };
+    // Task #351: a joined org's widget reads and acts through that org's worker only (its credentials never leave it).
+    adapter.widget = function () {
+      var caps = session.me && session.me.capabilities;
+      var myAuthGen = authGen, myWorkerGen = session.workerGen;
+      return {
+        scope: 'org:' + session.org.id,
+        remote: true,
+        viewerId: viewerId,
+        orgName: session.org.memo_name,
+        supported: !!(caps && caps.widget_v1 === true),
+        api: function (method, path, body) {
+          if (!/^\/api\/v1\/messages\/\d{1,19}\/widget(?:\/bundle\?sha256=[0-9a-f]{64}|\/actions(?:\/\d{1,19})?)?$/.test(path)) {
+            return Promise.reject({ status: 0, data: { error: 'not_allowed', message: 'Not a widget request.' } });
+          }
+          if (!isSessionCurrent(session, myAuthGen, myWorkerGen)) {
+            return Promise.reject({ status: 0, data: { error: 'session_changed', message: 'Sign in to ' + session.org.memo_name + ' again.' } });
+          }
+          var req = { type: 'request', method: method, path: path };
+          if (body !== undefined) req.body = body;
+          return workerCall(session, req).then(function (res) {
+            if (res && res.ok) return res.data;
+            throw { status: res ? res.status : 0, data: (res && res.data) || { error: 'remote_error', message: session.org.memo_name + ' did not answer.' } };
+          });
+        },
+      };
+    };
     return adapter;
+  }
+
+  // Task #351: a widget row rebuilds only for what it shows (rebuilding reloads its frame). The summary the server
+  // appends to the body, the live state and a hot-swapped bundle change inside the card; an action row follows its status.
+  function widgetRowSig(m) {
+    if (m.message_kind === 'widget' && m.widget) {
+      var sum = m.widget.summary || '', body = m.body || '';
+      return [sum && body.endsWith(sum) ? body.slice(0, -sum.length).trim() : body, m.widget.mode];
+    }
+    if (m.message_kind === 'widget_action' && m.widget_action) return [m.body, m.widget_action.status];
+    return m.body;
   }
 
   function patchMessageListDom(listEl, session, conv, st) {
@@ -3664,7 +4013,7 @@
       var key = String(m.id);
       var node = existingById.get(key);
       var sig = JSON.stringify([
-        m.body, m.reply_to && m.reply_to.id, m.attachments || null,
+        widgetRowSig(m), m.reply_to && m.reply_to.id, m.attachments || null,
         m.sender && [m.sender.display_name, m.sender.avatar], !!conv.read_only,
         ext.pinInfo(m.id) ? 1 : 0,
       ]);
@@ -4099,11 +4448,13 @@
       return remotePeople;
     }
 
-    // Build skeleton once per active thread switch
-    if (box.dataset.threadKey !== key) {
+    // Build skeleton once per active thread switch, and again when a rejoin replaced the org's session object, so no
+    // handler stays closed over the old session (CR #2844).
+    if (box.dataset.threadKey !== key || box._session !== session) {
       closeExtMenu(false);
       clearNode(box);
       box.dataset.threadKey = key;
+      box._session = session;
 
       var accent = el('div', { class: 'ext-thread-accent', bgColor: orgColor(session.org.server_url) });
       var backBtn = el('button', {
@@ -4240,7 +4591,29 @@
             ? 'Remote chat: your messages can wake remote agents here.'
             : 'Remote chat: your messages are saved without waking remote agents.',
         });
-        var sendBtn = el('button', { type: 'submit', class: 'primary solid', 'data-tip': 'Send (Ctrl+Enter)', text: 'Send', disabled: !!st.inFlight });
+        var sendBtn = el('button', { type: 'submit', class: 'primary solid', 'data-tip': 'Send (Ctrl+Enter)', text: 'Send',
+          disabled: extSendBlocked(key, convDrafts.get(key) || '') });
+        // Task #341: Home's paperclip, staged strip and short-keyboard summary line, for files sent straight to the org.
+        var fileIn = el('input', { type: 'file', class: 'ext-files', accept: EXT_UPLOAD_ACCEPT, multiple: true, hidden: true });
+        var attachBtn = el('button', { type: 'button', class: 'icon-btn attach-btn ext-attach-btn', 'aria-label': 'Attach images or files' },
+          paperclipSvg());
+        var attachTip = el('span', { class: 'tip ext-attach-tip', 'data-tip': 'Attach images or files' }, attachBtn);
+        var stagedStrip = el('div', { class: 'staged-strip image-strip ext-staged', 'aria-live': 'polite' });
+        var fitChip = el('p', { class: 'compose-fit ext-compose-fit', hidden: true });
+        var uploadErr = el('p', { class: 'error ext-upload-error', role: 'status', hidden: true });
+        attachBtn.addEventListener('click', function () {
+          if (attachBtn.getAttribute('aria-disabled') === 'true') return;
+          fileIn.click();
+        });
+        fileIn.addEventListener('change', function () {
+          var picked = Array.from(fileIn.files || []);
+          fileIn.value = '';
+          if (picked.length && sessions.get(session.org.id) === session) stageExtFiles(session, conv.id, key, picked);
+        });
+        // Send keeps the message box focused, so a phone keyboard stays open between messages (as on Home).
+        sendBtn.addEventListener('pointerdown', function (ev) {
+          if (root.document.activeElement === ta) ev.preventDefault();
+        });
         var mention = { open: false, items: [], sel: 0, start: 0, end: 0 };
         var composing = false;
         var growFrame = 0;
@@ -4326,6 +4699,7 @@
           var curSt = ensureConvState(key);
           var remotePeople = syncComposerWarnings(ta.value, curConv, curSt.messages, warnEl);
           updateMention(remotePeople);
+          paintExtComposer(key);
           growSoon();
         }
 
@@ -4371,27 +4745,33 @@
 
         compSection = el('form', { class: 'composer ext-composer' },
           replyBar,
+          stagedStrip,
+          fitChip,
           mentionPop,
           warnEl,
           ta,
           mentionStatus,
+          fileIn,
           el('div', { class: 'composer-row' },
-            el('div', { class: 'composer-left' }, hintEl),
+            el('div', { class: 'composer-left' }, attachTip, hintEl),
             el('div', { class: 'composer-right' }, sendBtn)),
+          uploadErr,
           sendErr
         );
         compSection.addEventListener('submit', function (ev) {
           ev.preventDefault();
           closeMention();                  // Send by button or keys: the list never outlives the message
           var curSt = ensureConvState(key);
-          if (curSt.inFlight) return;
           var bodyText = ta.value;
-          if (!bodyText.trim()) return;
+          if (extSendBlocked(key, bodyText)) return;
+          // The exact staged files go with this message, or the message does not go: never without them.
+          var sentFiles = stagedFor(key).slice();
           if ((convDrafts.get(key) || '') !== bodyText) setConvDraft(key, bodyText, true);
           var sentDraftVer = convDraftVer.get(key) || 0;
           var sentReplyVer = convReplyVer.get(key) || 0;
           var rTo = convReplyTo.get(key);
           var reqBody = rTo ? { body: bodyText, reply_to: rTo.id } : { body: bodyText };
+          if (sentFiles.length) reqBody.attachment_ids = sentFiles.map(function (i) { return i.attachment.id; });
           var myAuthGen = authGen;
           var gen = session.workerGen;
           curSt.inFlight = true;
@@ -4399,8 +4779,9 @@
           curSt.inFlightReplyVer = sentReplyVer;
           curSt.inFlightText = bodyText;
           curSt.sendErrMsg = '';
+          curSt.attachNote = '';
           sendErr.hidden = true;
-          sendBtn.disabled = true;
+          paintExtComposer(key);
           workerCall(session, {
             type: 'request',
             method: 'POST',
@@ -4417,16 +4798,20 @@
             if (!res || !res.ok) {
               var errText = (res && res.data && res.data.message) || 'Message failed to send.';
               doneSt.sendErrMsg = errText;
-              if (mounted) {
-                if (mounted.sendBtn) mounted.sendBtn.disabled = false;
-                if (mounted.sendErr) {
-                  mounted.sendErr.textContent = errText;
-                  mounted.sendErr.hidden = false;
-                }
+              if (mounted && mounted.sendErr) {
+                mounted.sendErr.textContent = errText;
+                mounted.sendErr.hidden = false;
               }
+              paintExtComposer(key);
               return;
             }
             doneSt.sendErrMsg = '';
+            if (sentFiles.length) {
+              var unsent = stagedFor(key).filter(function (i) { return sentFiles.indexOf(i) < 0; });
+              sentFiles.forEach(dropStaged);
+              if (unsent.length) convStaged.set(key, unsent);
+              else convStaged.delete(key);
+            }
             if ((convDraftVer.get(key) || 0) === sentDraftVer && (convDrafts.get(key) || '') === bodyText) {
               setConvDraft(key, '', true);
               if (mounted) {
@@ -4444,10 +4829,8 @@
             if ((convReplyVer.get(key) || 0) === sentReplyVer) {
               setConvReply(key, null);
             }
-            if (mounted) {
-              if (mounted.sendBtn) mounted.sendBtn.disabled = false;
-              if (mounted.sendErr) mounted.sendErr.hidden = true;
-            }
+            if (mounted && mounted.sendErr) mounted.sendErr.hidden = true;
+            paintExtComposer(key);
             if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === conv.id) {
               renderOpenThread();
               refreshOpenThread(session, conv.id, true);
@@ -4461,13 +4844,11 @@
             failSt.inFlightText = '';
             failSt.sendErrMsg = 'Message failed to send.';
             var mounted = findMountedComposer(key);
-            if (mounted) {
-              if (mounted.sendBtn) mounted.sendBtn.disabled = false;
-              if (mounted.sendErr) {
-                mounted.sendErr.textContent = 'Message failed to send.';
-                mounted.sendErr.hidden = false;
-              }
+            if (mounted && mounted.sendErr) {
+              mounted.sendErr.textContent = 'Message failed to send.';
+              mounted.sendErr.hidden = false;
             }
+            paintExtComposer(key);
           });
         });
       }
@@ -4481,8 +4862,6 @@
     if (ctxEl) ctxEl.textContent = session.org.memo_name + ' · as ' + session.org.username;
     var taEl = box.querySelector('.ext-composer textarea');
     if (taEl) taEl.placeholder = 'Message ' + session.org.memo_name + ' as ' + session.org.username + '...';
-    var sendBtnNow = box.querySelector('.ext-composer button[type="submit"]');
-    if (sendBtnNow) sendBtnNow.disabled = !!st.inFlight;
     var hintElNow = box.querySelector('.ext-composer .ext-route-hint');
     if (hintElNow) {
       var canWakeNow = !!(session.me && session.me.can_message_agents);
@@ -4596,6 +4975,7 @@
         }
       }
     }
+    paintExtComposer(key);
 
     if (scrollerNode) {
       if (o.jumpMid) {
@@ -4712,6 +5092,32 @@
     openLoaded();
   }
 
+  // Task #341: a swipe captures which thread it started on and closes only that one, through the Back path. Drafts,
+  // the reply target and staged files stay; menus, the mention list and the open drawer go.
+  function swipeThreadToken() {
+    var box = root.document.getElementById('ext-thread-view');
+    if (!activeThread || !box || box.hidden || !box.dataset.threadKey) return null;
+    return { orgId: activeThread.orgId, convId: activeThread.convId, gen: threadMountGen, key: box.dataset.threadKey };
+  }
+
+  function sameThreadToken(a, b) {
+    return !!a && !!b && a.orgId === b.orgId && a.convId === b.convId && a.gen === b.gen && a.key === b.key;
+  }
+
+  function swipeCloseThread(token) {
+    if (!sameThreadToken(swipeThreadToken(), token)) return false;
+    var ta = root.document.querySelector('#ext-thread-view .ext-composer textarea');
+    if (ta) {
+      if (ta.closeMention) ta.closeMention();
+      if ((convDrafts.get(token.key) || '') !== ta.value) setConvDraft(token.key, ta.value, true);
+    }
+    ensureConvState(token.key).drawer = '';
+    closeExtMenu(false);
+    closeRemoteThread();
+    if (host && host.exitRemoteThread) host.exitRemoteThread();
+    return true;
+  }
+
   function closeRemoteThread() {
     threadMountGen += 1;
     closeLightbox(false);
@@ -4819,6 +5225,7 @@
     convDraftVer.clear();
     convReplyTo.clear();
     convReplyVer.clear();
+    clearStaged(null);
     mediaInflight.clear();
     revokeMediaForOrg(null);
     wipeAllVaultTokens();
@@ -4925,6 +5332,9 @@
     syncProjectsScope: syncProjectsScope,
     openRemoteConv: openRemoteConv,
     closeRemoteThread: closeRemoteThread,
+    swipeThreadToken: swipeThreadToken,
+    sameThreadToken: sameThreadToken,
+    swipeCloseThread: swipeCloseThread,
     hasActiveThread: function () { return !!activeThread; },
   };
 }(window));

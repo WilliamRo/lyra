@@ -239,6 +239,7 @@ class Connection:
     self.observer = observer
     self.envelope = envelope
     self._job = job
+    self._pgid = process.pid if (job is None and os.name != "nt") else None
     self.process = process
     self.on_notification = on_notification
     self.on_request = on_request
@@ -267,10 +268,11 @@ class Connection:
         return open(self.baseFilename, self.mode, encoding='utf-8', opener=private_opener)
     log = PrivateLog(path, maxBytes=1024 * 1024, backupCount=2, encoding='utf-8') if path is not None else logging.NullHandler()
     job = child = None
+    pgid = None
     flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
     child_env = noninteractive_git_env(env, override=env is None)
     try:
-      if envelope == 'lite' and os.name == 'nt':
+      if os.name == 'nt':
         from lyralib.switch_runner import Job
         from .windows_job import CREATE_SUSPENDED, resume_primary_thread
         job = Job.create(None)
@@ -281,20 +283,38 @@ class Connection:
         stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024,
         start_new_session=os.name != 'nt',
         creationflags=flags)
+      if os.name != 'nt':
+        pgid = child.pid
       if job is not None:
         job.assign(child._transport.get_extra_info('subprocess'))
         resume_primary_thread(child.pid)
     except BaseException:
       log.close()
       if job is not None:
-        job.close()
+        try:
+          job.terminate()
+        except OSError:
+          pass
+      if pgid is not None:
+        try:
+          os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+          pass
+      if job is not None:
+        try:
+          job.close()
+        except OSError:
+          pass
       if child is not None:
         if child.returncode is None:
           try:
             child.kill()
-          except ProcessLookupError:
+          except (ProcessLookupError, OSError):
             pass
-        await child.wait()
+        try:
+          await asyncio.wait_for(child.wait(), 2.0)
+        except Exception:
+          pass
       raise
     return cls(child, log, on_notification, on_request, envelope=envelope, job=job, observer=observer)
 
@@ -447,11 +467,14 @@ class Connection:
       for pending in self._pending.values():
         if not pending.done():
           pending.set_exception(TransportError(reason))
-      if self.process.returncode is None:
+      if reason == 'agent_exited':
+        await self._wait_process_exit(0.5)
+      if self.process.returncode is None or self._job is not None or self._pgid is not None:
         try:
-          self.process.kill()
-        except ProcessLookupError:
+          self._signal_tree(True)
+        except (ProcessLookupError, OSError):
           pass
+        await self._wait_tree(2.0)
 
   @property
   def disconnected(self):
@@ -462,38 +485,127 @@ class Connection:
   def closed(self):
     return self._error is not None or self.process.returncode is not None
 
+  async def _wait_process_exit(self, timeout):
+    """Wait for the leader's returncode without requiring every inherited stdio pipe to close."""
+    if self.process.returncode is not None:
+      return True
+    deadline = asyncio.get_running_loop().time() + max(0.0, float(timeout))
+    while self.process.returncode is None:
+      remaining = deadline - asyncio.get_running_loop().time()
+      if remaining <= 0:
+        return False
+      await asyncio.sleep(min(0.02, remaining))
+    return True
+
+  async def _wait_pgid_empty(self, timeout):
+    deadline = asyncio.get_running_loop().time() + max(0.0, float(timeout))
+    while self._pgid is not None:
+      try:
+        os.killpg(self._pgid, 0)
+      except ProcessLookupError:
+        self._pgid = None
+        break
+      except OSError:
+        break
+      if asyncio.get_running_loop().time() >= deadline:
+        break
+      await asyncio.sleep(0.02)
+
+  async def _wait_job_empty(self, timeout):
+    deadline = asyncio.get_running_loop().time() + max(0.0, float(timeout))
+    while self._job is not None:
+      try:
+        active = self._job.active()
+      except OSError:
+        break
+      if active <= 0:
+        break
+      if asyncio.get_running_loop().time() >= deadline:
+        break
+      await asyncio.sleep(0.02)
+
+  async def _wait_tree(self, timeout):
+    if self._pgid is not None:
+      await self._wait_pgid_empty(timeout)
+    if self._job is not None:
+      await self._wait_job_empty(timeout)
+
   def _signal_tree(self, force):
     if self._job is not None:
-      self._job.terminate()
-    elif self.envelope == 'lite' and os.name != 'nt':
-      os.killpg(self.process.pid, signal.SIGKILL if force else signal.SIGTERM)
-    elif force:
-      self.process.kill()
-    else:
-      self.process.terminate()
-
-  async def terminate(self, grace=5):
+      try:
+        self._job.terminate()
+      except OSError:
+        pass
+      return
+    if self._pgid is not None:
+      try:
+        os.killpg(self._pgid, signal.SIGKILL if force else signal.SIGTERM)
+      except ProcessLookupError:
+        self._pgid = None
+      except OSError:
+        pass
+      return
     if self.process.returncode is None:
       try:
-        self._signal_tree(False)
-      except ProcessLookupError:
+        if force:
+          self.process.kill()
+        else:
+          self.process.terminate()
+      except (ProcessLookupError, OSError):
         pass
-    try:
-      await asyncio.wait_for(self.process.wait(), grace)
-    except asyncio.TimeoutError:
+
+  async def terminate(self, grace=5):
+    if self.process.returncode is None or self._job is not None or self._pgid is not None:
+      try:
+        self._signal_tree(False)
+      except (ProcessLookupError, OSError):
+        pass
+    exited = await self._wait_process_exit(grace)
+    if self._pgid is not None:
+      await self._wait_pgid_empty(min(grace, 2.0) if exited else 0.0)
+    if not exited or self._pgid is not None or self._job is not None:
       try:
         self._signal_tree(True)
-      except ProcessLookupError:
+      except (ProcessLookupError, OSError):
         pass
-      await self.process.wait()
+      if not exited:
+        await self._wait_process_exit(2.0)
+      await self._wait_tree(2.0)
+    if self._job is not None:
+      try:
+        if self._job.active() > 0:
+          self._job.terminate()
+      except OSError:
+        pass
+      await self._wait_job_empty(2.0)
 
   async def close(self):
-    self.process.stdin.close()
-    try:
-      await asyncio.wait_for(self.process.wait(), 5 if self.envelope == "lite" else 2)
-    except asyncio.TimeoutError:
-      await self.terminate()
+    if self.process.stdin is not None and not self.process.stdin.is_closing():
+      self.process.stdin.close()
+    wait_grace = 5.0 if self.envelope == "lite" else 2.0
+    if not await self._wait_process_exit(wait_grace):
+      await self.terminate(grace=2.0)
+    if self._pgid is not None:
+      try:
+        self._signal_tree(True)
+      except (ProcessLookupError, OSError):
+        pass
+      await self._wait_pgid_empty(2.0)
+      self._pgid = None
     if self._job is not None:
-      self._job.close()
+      try:
+        if self._job.active() > 0:
+          self._job.terminate()
+      except OSError:
+        pass
+      await self._wait_job_empty(2.0)
+      try:
+        self._job.close()
+      except OSError:
+        pass
       self._job = None
-    await asyncio.gather(self._reader, self._stderr)
+    _, pending = await asyncio.wait((self._reader, self._stderr), timeout=2.0)
+    for task in pending:
+      task.cancel()
+    if pending:
+      await asyncio.gather(*pending, return_exceptions=True)

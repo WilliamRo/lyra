@@ -10,7 +10,7 @@
 # =============================================================================
 
 import html
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import SimpleHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -28,13 +28,14 @@ STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
 MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js']
 SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js', 'scroll-spy.js',
-                     'projects-ui.js', 'avatar-editor.js', 'signin-prompt.js', 'quick-switcher.js']
+                     'projects-ui.js', 'avatar-editor.js', 'signin-prompt.js', 'quick-switcher.js', 'widgets.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 RESULT_RE = re.compile(r'<pre id="lyra-result">(.*?)</pre>', re.S)
 
 sys.path.insert(0, str(SERVER))
 sys.path.insert(0, str(JS))
 import cdp  # noqa: E402
+from browser_fixtures import BrowserHTTPServer, bind_for_chrome  # noqa: E402
 from lyra_server.mcp import MCP_PROVIDERS  # noqa: E402
 from lyra_server.web import CSP  # noqa: E402  (read-only: the CSP the server sends)
 
@@ -64,6 +65,24 @@ def engine_command():
 
 def find_chrome():
   return cdp.find_chrome(CHROMES)
+
+
+def dump_dom(cmd):
+  # A failed browser's children can keep capture pipes open long after it exits.
+  # Wait on the browser itself and read its output from files, even on failure.
+  with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+    try:
+      proc = subprocess.run(cmd, stdout=stdout, stderr=stderr, timeout=30)
+    except OSError as exc:
+      raise RuntimeError(f'cannot launch headless Chrome ({cmd[0]}): {exc}') from exc
+    except subprocess.TimeoutExpired as exc:
+      raise RuntimeError('headless Chrome did not complete --dump-dom within 30s') from exc
+    stderr.seek(0)
+    errors = stderr.read().decode('utf-8', 'replace')[-1500:]
+    if proc.returncode:
+      raise RuntimeError(f'headless Chrome exited with code {proc.returncode}:\n{errors}')
+    stdout.seek(0)
+    return stdout.read().decode('utf-8', 'replace'), errors
 
 
 def parse_result(text, marker='LYRA_JS_RESULT '):
@@ -265,6 +284,8 @@ class StaticHygieneTests(unittest.TestCase):
       ('memory-citations.js', 'longpress.js'): {'LyraLongPress'},  # optional EXCLUDED_SELECTOR with inline fallback
       ('roster-reorder.js', 'longpress.js'): {'LyraLongPress'},  # optional EXCLUDED_SELECTOR with inline fallback
       ('chat-swipe.js', 'longpress.js'): {'LyraLongPress'},  # optional cancel on lock, guarded when unloaded
+      # Task #341: a joined-org thread exists only once federation.js has loaded; every call is optional-chained.
+      ('chat-swipe.js', 'federation.js'): {'LyraFederation'},
       ('members.js', 'memory-citations.js'): {'openOrgMemory'},  # guarded via lazyOpenOrgMemory fallback
       # Task #246: the Senate notebooks moved into the lazy senate bundle; the call is typeof-guarded (no-op unloaded).
       ('memory-citations.js', 'senate-panel.js'): {'invalidateOrgNotebooks'},
@@ -484,7 +505,7 @@ class BrowserTests(unittest.TestCase):
     cls.chrome = find_chrome()
     if not cls.chrome:
       raise RuntimeError(cdp.CHROME_REQUIRED)
-    cls.httpd = ThreadingHTTPServer(('127.0.0.1', 0), _StaticHandler)
+    cls.httpd = bind_for_chrome(BrowserHTTPServer, ('127.0.0.1', 0), _StaticHandler)
     cls.base = f'http://127.0.0.1:{cls.httpd.server_address[1]}'
     cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
     cls.thread.start()
@@ -504,9 +525,9 @@ class BrowserTests(unittest.TestCase):
            '--virtual-time-budget=15000', '--dump-dom', f'{self.base}/tests/js/{page}?csp=live']
     if sys.platform.startswith('linux'):
       cmd.insert(1, '--no-sandbox')
-    out = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace', timeout=120)
-    m = RESULT_RE.search(out.stdout)
-    self.assertIsNotNone(m, 'browser produced no result:\n' + out.stdout[-1500:] + out.stderr[-1500:])
+    dom, errors = dump_dom(cmd)
+    m = RESULT_RE.search(dom)
+    self.assertIsNotNone(m, 'browser produced no result:\n' + dom[-1500:] + errors)
     return json.loads(html.unescape(m.group(1)))
 
   def test_browser_suite_under_live_csp(self):

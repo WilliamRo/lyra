@@ -208,12 +208,12 @@ function drawerTriggers(conv, group, face, title, subtitles, count) {
     if (ev.detail && !selection.isCollapsed && ev.currentTarget.querySelector('.who-sub')?.contains(selection.anchorNode)) return;
     openMembers(conv.id, ev.currentTarget);
   };
-  const phoneStatus = mqPhone.matches && !isGuest() && group.task ? stateLabel(TASK_STATES, group.task.status) : '';
+  const phoneStatus = mqPhone.matches && !isGuest() && group.task ? taskStatusLabel(group.task) : '';
   const trigger = (cls, ...children) => memberButton('Members and roles, ' + count + ': ' + names + (phoneStatus ? ', ' + phoneStatus : ''),
     showMembers, { class:cls, 'data-tip':'Members and roles', 'data-conv-id':conv.id,
       'aria-haspopup':'dialog', 'aria-expanded':String(memberDrawer?.cid === conv.id), 'aria-controls':'members-drawer' }, ...children);
   const subtitle = mqPhone.matches ? subtitles.phone : subtitles.desktop;
-  const dot = phoneStatus ? h('span', {class:'hdr-status-dot', 'data-status':taskStatusCls(group.task.status)},
+  const dot = phoneStatus && !isThread(group.task) ? h('span', {class:'hdr-status-dot', 'data-status':taskStatusCls(group.task.status)},
     h('span', {class:'sr-only', text:phoneStatus + ', '})) : null;
   const body = h('span', {class:'conv-who'}, title, subtitle ? h('span', {class:'who-sub'}, dot, subtitle) : null);
   const stack = h('span', {class:'avatar-stack'}, people.slice(0,4).map(p => {
@@ -351,11 +351,21 @@ function reconcileMemberNodes(parent, nodes) {
       old.setAttribute('aria-label', node.getAttribute('aria-label'));
       old.setAttribute('aria-expanded', node.getAttribute('aria-expanded'));
       reconcileMemberNodes(old, [...node.children]);
-    } else if (old.matches('.task-badge-btn') && node.matches('.task-badge-btn') && old.dataset.taskId === node.dataset.taskId) {
-      old.setAttribute('aria-label', node.getAttribute('aria-label') || '');
-      old.setAttribute('aria-expanded', node.getAttribute('aria-expanded') || 'false');
+    } else if ((old.matches('.task-badge-btn') && node.matches('.task-badge-btn') && old.dataset.taskId === node.dataset.taskId)
+      || (old.matches('.task-badge-static') && node.matches('.task-badge-static'))) {
+      old.className = node.className;
+      if (old.hasAttribute('aria-label') || node.hasAttribute('aria-label')) old.setAttribute('aria-label', node.getAttribute('aria-label') || '');
+      if (old.hasAttribute('aria-expanded') || node.hasAttribute('aria-expanded')) old.setAttribute('aria-expanded', node.getAttribute('aria-expanded') || 'false');
+      if (node.hasAttribute('data-tip-full')) old.setAttribute('data-tip-full', '');
+      else old.removeAttribute('data-tip-full');
       old.dataset.tip = node.dataset.tip || '';
       reconcileMemberNodes(old, [...node.children]);
+    } else if (old.matches('.task-badge.is-thread') && node.matches('.task-badge.is-thread')) {
+      old.className = node.className;
+      old.dataset.status = node.dataset.status || '';
+      if (node.dataset.tip) old.dataset.tip = node.dataset.tip; else delete old.dataset.tip;
+      const num = old.querySelector('.tb-num'), newNum = node.querySelector('.tb-num');
+      if (num && newNum && num.textContent !== newNum.textContent) num.textContent = newNum.textContent;
     } else if (old.matches('.conv-mem-btn[aria-controls="project-memory-dialog"]') && node.matches('.conv-mem-btn[aria-controls="project-memory-dialog"]')) {
       old.disabled = node.disabled;
       old.dataset.projectId = node.dataset.projectId || '';
@@ -884,7 +894,7 @@ function formRoute(dialog) {
   };
   const formRows = form => {
     const rows = [];
-    for (const child of form.children) {
+    for (const child of editorRowEls(form)) {
       if (!visible(child)) continue;
       // A failed or pending picker is an ordinary row (Retry or no controls).
       if (child.matches('.member-picker') && child.querySelector('.member-strip, input[type="search"], .member-grid')) {
@@ -965,7 +975,7 @@ function mountChatNotification(prefix, record, opener) {
     h('span', {}, 'Notifications for this chat (only you)', mode), toggle));
 
   // Compare the editable values, ignoring transient controls such as the member filter.
-  const fields = task ? ['title','desc','priority','blocked'] : ['name','desc'];
+  const fields = task ? ['kind','title','desc','priority','blocked'] : ['name','desc'];
   const snapshot = (status = $(prefix + '-status').value) => JSON.stringify([status,
     fields.map(key => $(prefix + '-' + key).value), memberPickers.get(form.querySelector('.member-picker').id),
     slot._wd?.fields() || {}]);

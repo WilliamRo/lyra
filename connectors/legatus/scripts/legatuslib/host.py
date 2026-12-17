@@ -106,9 +106,14 @@ async def run(root, configs, once=False, selection=None, *, service_managed=Fals
                 ("claim_paused" in session_params and "on_checkin" in session_params)
                 or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in session_params.values())
             )
+            accepts_watchdog_coordinator = (
+                "watchdog_coordinator" in session_params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in session_params.values())
+            )
         except (TypeError, ValueError):
             accepts_hb_exec = False
             accepts_upgrade_hooks = False
+            accepts_watchdog_coordinator = False
         from .release import running_release
         release_info = running_release(root, selection)        # Task #264: reported at check-in, None from a checkout
         try:
@@ -135,7 +140,7 @@ async def run(root, configs, once=False, selection=None, *, service_managed=Fals
                 **({"claim_paused": claim_paused, "on_checkin": coordinator.on_checkin} if accepts_upgrade_hooks else {}),
                 **({"local_pool_cache": local_pool_cache} if cfg.get("local_pool") else {}),
                 **({"watchdog_coordinator": watchdog_coordinator}
-                   if (cfg.get("local_pool") or cfg.get("watchdog_triage") is True or cfg.get("guardrails")) else {}),
+                   if accepts_watchdog_coordinator else {}),
             )
 
         def force():

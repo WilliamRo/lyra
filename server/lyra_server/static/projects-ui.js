@@ -13,12 +13,22 @@ async function ensureTaskGanttAssets() {
   return MOD.gantt;
 }
 
+let activeConvertFlow = null;
+
 function resetProjectDialog(signOut = false) {
   if (signOut) projectDetails = null;
   projectDialogSeq += 1;
   editingProject = null;
+  if ($('task-convert-dialog')?.open) {
+    convertReturnOpener = false;
+    activeConvertFlow = null;
+    $('task-convert-dialog').close();
+  }
   if (typeof memberPickers !== 'undefined') memberPickers.delete('pf-members');
+  projectRefusedIds = null;
 }
+
+let partialRestoreTask = null;
 
 function resetTaskDialog() {
   taskDialogSeq += 1;
@@ -27,7 +37,10 @@ function resetTaskDialog() {
   editingTaskVersion = null;
   taskProject = null;
   conflictTask = null;
+  partialRestoreTask = null;
   taskSavingSeq = null;
+  const note = $('tf-convert-note');
+  if (note) { note.hidden = true; delete note.dataset.hasLiveReply; clear(note); }
   if (typeof stopTaskAssignment === 'function') stopTaskAssignment();
   if (typeof memberPickers !== 'undefined') memberPickers.delete('tf-assignees');
 }
@@ -62,7 +75,7 @@ function revealTask(projectId, taskId) {
   const p = (S.board && S.board.projects || []).find((x) => x.id === projectId);
   if (!p) { toast('This project is no longer on the board.', 'bad'); return; }
   const t = (p.tasks || []).find((x) => x.id === taskId);
-  if (t && S.view.taskStatusFilter && S.view.taskStatusFilter !== 'all' && S.view.taskStatusFilter !== t.status) {
+  if (t && S.view.taskStatusFilter && S.view.taskStatusFilter !== 'all' && (B.isThread(t) || S.view.taskStatusFilter !== t.status)) {
     S.view.taskStatusFilter = 'all';
   }
   if (t) {
@@ -122,9 +135,15 @@ function projectMemberRow(project, limit, avFn = avatar) {
 }
 
 function taskCounts(p) {
+  if (Array.isArray(p.tasks) && (p.tasks.length || !p.task_counts?.total)) {
+    const tasks = p.tasks.filter((t) => !B.isThread(t));
+    const c = { total: tasks.length };
+    TASK_STATES.forEach(([k]) => { c[k] = tasks.filter((t) => t.status === k).length; });
+    return c;
+  }
   if (p.task_counts) return p.task_counts;
-  const c = { total: p.tasks.length };
-  TASK_STATES.forEach(([k]) => { c[k] = p.tasks.filter((t) => t.status === k).length; });
+  const c = { total: 0 };
+  TASK_STATES.forEach(([k]) => { c[k] = 0; });
   return c;
 }
 
@@ -215,7 +234,9 @@ function addButton(label, onclick, disabledWhy) {
 const TASK_PAGE_SIZE = 10;
 
 function projectTaskList(project, filter, convs = S.convs) {
-  return project.tasks.filter(task => filter === 'all' || task.status === filter).sort((a, b) => byTaskActivity(a, b, convs));
+  return project.tasks
+    .filter((task) => filter === 'all' || (!B.isThread(task) && task.status === filter))
+    .sort((a, b) => byTaskActivity(a, b, convs));
 }
 
 function taskPagerControls(root) {
@@ -700,29 +721,31 @@ function renderProjectDetail(p, detail, ctx) {
   for (const stub of items) {
     const full = !joined ? detail?.tasks?.get(detailTaskKey(stub)) : null;
     const t = full ? { ...stub, description: full.description, current_work: full.current_work } : stub;
-    const statusSel = readOnly ? h('span', { class: 'pill ' + taskStatusCls(t.status), text: stateLabel(TASK_STATES, t.status) }) : taskStatusSelect(p, t, { 'data-focus': `task-status-${t.id}` });
-    const prio = Math.max(0, Math.min(3, t.priority));
+    const thread = B.isThread(t);
+    const statusSel = readOnly ? h('span', { class: 'pill ' + taskStatusCls(t.status), text: taskStatusLabel(t) }) : taskStatusSelect(p, t, { 'data-focus': `task-status-${t.id}` });
+    const prio = thread ? 1 : Math.max(0, Math.min(3, t.priority ?? 1));
     const leadId = taskLeaderId(t);
     // The leader comes first and carries a "Lead" tag; the others follow in their order.
     const people = (t.assignees || []).slice().sort((x, y) => (y.id === leadId) - (x.id === leadId));
     const row = h('div', { class: 'task is-' + t.status, 'data-task-id': t.id,
-      'data-tip': t.conversation_id != null ? 'Middle-click for the task chat' : null },
-      h('span', { class: 'prio p' + prio, 'data-tip': 'Priority', text: stateLabel(PRIORITIES, prio) }),
-      h('span', { class: 'task-num tnum', 'data-tip': `Task #${t.id}`, text: `#${t.id}` }),
+      'data-tip': t.conversation_id != null ? `Middle-click for the ${thread ? 'thread' : 'task'} chat` : null },
+      thread ? h('span', { class: 'prio is-thread', 'data-tip': 'Thread', text: '∞ Thread' })
+        : h('span', { class: 'prio p' + prio, 'data-tip': 'Priority', text: stateLabel(PRIORITIES, prio) }),
+      h('span', { class: 'task-num tnum', 'data-tip': `${thread ? 'Thread' : 'Task'} #${t.id}`, text: `#${t.id}` }),
       h('span', { class: 'task-title', text: t.title }),
       h('span', { class: 'task-side' },
         joined ? null : favorites.button('task', t.id, t.title),
-        chatButton(t.conversation_id, `${t.title} task`, joinedChatOpts(ctx, t.conversation_id, 'icon-btn task-chat')),
+        chatButton(t.conversation_id, `${t.title} ${thread ? 'thread' : 'task'}`, joinedChatOpts(ctx, t.conversation_id, 'icon-btn task-chat')),
         statusSel,
         historyButton(p, t, ctx),
         readOnly ? null : h('button', { type: 'button', class: 'quiet', 'data-focus': 'edit-task-' + t.id, onclick: ev => { ev.currentTarget.focus(); openTaskDialog(p, t); } }, 'Edit')),
       currentWorkLine(t, ctx),
-      t.description || (t.status === 'blocked' && t.blocked_reason) ? h('span', { class: 'task-desc' },
-        t.status === 'blocked' && t.blocked_reason ? h('span', { class: 'task-blocked', text: `Blocked: ${t.blocked_reason}` }) : null,
+      t.description || (!thread && t.status === 'blocked' && t.blocked_reason) ? h('span', { class: 'task-desc' },
+        !thread && t.status === 'blocked' && t.blocked_reason ? h('span', { class: 'task-blocked', text: `Blocked: ${t.blocked_reason}` }) : null,
         t.description ? h('span', { text: t.description.slice(0, 180) }) : null) : null,
       h('span', { class: 'task-who' }, people.map((a) => {
         const lead = a.id === leadId;
-        const label = lead ? `${a.display_name} leads this task. Chat with ${a.display_name}` : `Chat with ${a.display_name}`;
+        const label = lead ? `${a.display_name} leads this ${thread ? 'thread' : 'task'}. Chat with ${a.display_name}` : `Chat with ${a.display_name}`;
         return h('span', { class: 'task-person' + (lead ? ' is-lead' : '') },
           readOnly ? avFn(a, 'xs', { label: a.display_name }) : h('button', { type: 'button', 'data-tip': label, 'aria-label': label,
             onclick: () => { const ag = agentById(a.id); if (ag) openWith(ag); } }, avatar(a, 'xs')),
@@ -740,7 +763,7 @@ function renderProjectDetail(p, detail, ctx) {
 
 function taskStatusSelect(project, task, attrs) {
   const select = h('select', { ...attrs, 'aria-label': 'Status of ' + task.title },
-    TASK_STATES.map(([value, text]) => h('option', { value, text, selected: value === task.status })));
+    taskStatesFor(task).map(([value, text]) => h('option', { value, text, selected: value === task.status })));
   select.onchange = () => changeTaskStatus(project, task, select);
   return select;
 }
@@ -785,6 +808,8 @@ function editProject(p, opener) {
   mountWatchdogSlot('pf-watchdog', 'mountProject', p ? 'watchdog_default' in p && { enabled: p.watchdog_default } : !isGuest() && {});
   mountChatNotification('pf', p, opener);
   $('pf-submit').disabled = false;
+  projectRefusedIds = null;
+  syncProjectTabs();
 }
 
 // Task #24: Edit project shows the project's avatar and opens the shared avatar editor for it (saved on
@@ -822,10 +847,12 @@ $('project-form').addEventListener('submit', async (ev) => {
       $('pf-desc').value === (editingProject.description || '')) {
     notification.apply(); $('project-dialog').close(); return;
   }
-  const { ids, lead } = memberPickers.get('pf-members');
+  // Save what is on screen now. The picker and Status stay editable while the save is out: read neither after an await.
+  const picker = memberPickers.get('pf-members'), lead = picker.lead, submittedIds = picker.ids.slice();
+  const status = $('pf-status').value;
   const body = { name: $('pf-name').value.trim(), description: $('pf-desc').value.trim() || null,
-    pm_principal_id: lead, member_ids: ids.slice() };
-  if (!body.name) { $('pf-error').textContent = 'Enter a project name.'; return; }
+    pm_principal_id: lead, member_ids: submittedIds.slice() };
+  if (!body.name) { editorError('pf', 'Enter a project name.', 'name'); flagEditorTab('pf', false, $('pf-name'), 'name'); return; }
   Object.assign(body, $('pf-watchdog')._wd?.fields());
   projectSavingSeq = seq;
   try {
@@ -834,12 +861,12 @@ $('project-form').addEventListener('submit', async (ev) => {
       const latest = await freshMemberProject(editingProject.id);
       if (seq !== projectDialogSeq || !$('project-dialog').open) return;
       const before = editingProject.members.map(m => m.id);
-      body.member_ids = latest.members.map(m => m.id).filter(id => !before.includes(id) || ids.includes(id));
-      for (const id of ids) if (!before.includes(id) && !body.member_ids.includes(id)) body.member_ids.push(id);
+      body.member_ids = latest.members.map(m => m.id).filter(id => !before.includes(id) || submittedIds.includes(id));
+      for (const id of submittedIds) if (!before.includes(id) && !body.member_ids.includes(id)) body.member_ids.push(id);
       if (lead === editingProject.pm_principal_id && latest.pm_principal_id !== lead) {
         body.pm_principal_id = body.member_ids.includes(latest.pm_principal_id) ? latest.pm_principal_id : null;
       }
-      r = await api('PATCH', `/api/v1/projects/${editingProject.id}`, Object.assign(body, { status: $('pf-status').value }));
+      r = await api('PATCH', `/api/v1/projects/${editingProject.id}`, Object.assign(body, { status }));
     }
     else r = await api('POST', '/api/v1/projects', body);
     if (seq !== projectDialogSeq || !$('project-dialog').open) { schedule({ board: true }); return; }
@@ -854,8 +881,16 @@ $('project-form').addEventListener('submit', async (ev) => {
     schedule({ board: true });
   } catch (e) {
     if (seq !== projectDialogSeq) return;
-    $('pf-error').textContent = e.data && e.data.error === 'member_has_sole_task'
-      ? 'A member you removed is the only assignee of an unfinished task. Reassign that task first.' : e.message;
+    if (e.data && e.data.error === 'member_has_sole_task') {
+      const msg = 'A member you removed is the only assignee of an unfinished task. Reassign that task first.';
+      projectRefusedIds = submittedIds.join();
+      // Refused for the members that were sent. Already changed meanwhile: say it, but leave the reader where they are.
+      if (memberPickers.get('pf-members')?.ids.join() !== projectRefusedIds) editorError('pf', msg);
+      else {
+        editorError('pf', msg, 'members');
+        flagEditorTab('pf', true, pickerFocus('pf'), 'members');
+      }
+    } else editorError('pf', e.message);
   } finally {
     if (projectSavingSeq === seq) projectSavingSeq = null;
   }
@@ -870,18 +905,244 @@ function mountWatchdogSlot(id, kind, st) {
     (err) => { if (seq === slot._seq) renderLazyError(slot, () => mountWatchdogSlot(id, kind, st), err); });
 }
 
+function mountTaskWatchdogForKind(kind, t, project) {
+  if (kind === 'thread') { mountWatchdogSlot('tf-watchdog', 'mountTask', null); return; }
+  const def = project && 'watchdog_default' in project && { enabled: project.watchdog_default };
+  const cfg = t && isThread(t)
+    ? (t.restore_preview ? { enabled: !!t.restore_preview.watchdog_enabled, idle_sec: t.restore_preview.watchdog_idle_sec } : def)
+    : (t ? t.watchdog : def);
+  mountWatchdogSlot('tf-watchdog', 'mountTask', cfg);
+}
+
+function taskWithLiveActivity(base) {
+  if (!base) return base;
+  const live = findTaskWithProject(base.id)?.task;
+  if (!live) return base;
+  return {
+    ...base,
+    now: live.now?.length ? live.now : base.now,
+    conversation_id: base.conversation_id ?? live.conversation_id,
+  };
+}
+
+function renderTaskConvertNote(taskOverride = null, opts = {}) {
+  const note = $('tf-convert-note');
+  if (!note) return;
+  const prevChecked = !!$('tf-convert-confirm')?.checked;
+  const prevHasLiveReply = note.dataset.hasLiveReply === '1';
+  clear(note);
+  const base = taskOverride || conflictTask || editingTask;
+  if (!base) { note.hidden = true; delete note.dataset.hasLiveReply; return; }
+  const wasThread = isThread(base);
+  const wantKind = $('tf-kind')?.value === 'thread' ? 'thread' : 'task';
+  if (wantKind === (wasThread ? 'thread' : 'task')) { note.hidden = true; delete note.dataset.hasLiveReply; return; }
+  note.hidden = false;
+  const checkTask = taskWithLiveActivity(base);
+  const active = taskHasActiveWork(checkTask);
+  const gainedLiveReply = !prevHasLiveReply && !!active.liveReply;
+  const ackChecked = (opts?.resetAck || gainedLiveReply) ? false : prevChecked;
+  note.dataset.hasLiveReply = active.liveReply ? '1' : '';
+  const statusVal = $('tf-status').value;
+  if (wantKind === 'thread') {
+    const shift = B.isActiveTask(base) !== (statusVal === 'open');
+    const items = [];
+    if (active.activeStatus) items.push(`Current status (${taskStatusLabel(base)}) clears; Target Thread status: ${statusVal === 'closed' ? 'Closed' : 'Open'}.`);
+    if (active.handoff) items.push('Active worker handoff detaches without interrupting replies in flight.');
+    if (active.liveReply) items.push('A live reply is running and will finish uninterrupted.');
+    if (active.watchdog) items.push('Idle reminders turn off while this is a Thread.');
+    if (shift) items.push(statusVal === 'closed'
+      ? 'Closing removes this item from active Chats (still available under Projects -> All).'
+      : 'Opening places this Thread in active Chats.');
+    note.append(...[
+      h('h3', { text: 'Convert to Thread' }),
+      h('p', { text: 'Priority, blocked reason, and idle reminders are saved for restore. Existing replies finish uninterrupted.' }),
+      items.length ? h('ul', { class: 'tf-convert-list' }, items.map(t => h('li', { text: t }))) : null,
+      active.any ? h('label', { class: 'tf-convert-ack' },
+        h('input', { type: 'checkbox', id: 'tf-convert-confirm', checked: ackChecked }),
+        ' I understand — convert to Thread') : null,
+    ].filter(Boolean));
+    return;
+  }
+  const rp = base.restore_preview;
+  const shift = B.isActiveTask(base) !== B.isActiveTask({ kind: 'task', status: statusVal });
+  const items = [];
+  if (active.liveReply) items.push('A live reply is running and will finish uninterrupted.');
+  if (shift) items.push(B.isActiveTask({ kind: 'task', status: statusVal })
+    ? 'This restored Task returns to active Chats.'
+    : 'Done or cancelled Task status keeps it out of active Chats (still under Projects).');
+  if (rp) {
+    const dl = h('dl', { class: 'conv-convert-preview' });
+    const add = (k, v) => dl.append(h('dt', { text: k }), h('dd', { text: v }));
+    add('Status', stateLabel(TASK_STATES, rp.status || 'open'));
+    add('Priority', stateLabel(PRIORITIES, rp.priority ?? 1));
+    if (rp.blocked_reason) add('Blocked reason', rp.blocked_reason);
+    add('Idle reminders', rp.watchdog_enabled ? 'Enabled (starts fresh)' : 'Off');
+    note.append(
+      h('h3', { text: 'Restore Task settings' }),
+      dl,
+      h('p', { text: 'No stale worker handoff is re-attached. Existing replies finish uninterrupted.' }));
+  } else {
+    note.append(
+      h('h3', { text: 'Convert Thread to Task' }),
+      h('p', { text: 'Created directly as a Thread, so choose Task status, priority, and reminders above before saving. Existing replies finish uninterrupted.' }));
+  }
+  if (items.length) note.append(h('ul', { class: 'tf-convert-list' }, items.map(t => h('li', { text: t }))));
+  if (active.any) {
+    note.append(h('label', { class: 'tf-convert-ack' },
+      h('input', { type: 'checkbox', id: 'tf-convert-confirm', checked: ackChecked }),
+      ' I understand — convert to Task'));
+  }
+}
+
+$('tf-kind')?.addEventListener('change', () => {
+  if (pendingEditor) return; // The eager shell handles changes until the editor is ready.
+  const kind = $('tf-kind').value === 'thread' ? 'thread' : 'task';
+  partialRestoreTask = null;
+  taskError('');
+  syncTaskKindShell(kind, editingTask);
+  mountTaskWatchdogForKind(kind, editingTask, taskProject || {});
+  renderTaskConvertNote();
+  syncTaskTabs();
+});
+
+// --- Task #345: the editor's tabs --------------------------------------------------------------------------------
+const PICKER_ERRORS = ['Choose a new leader', 'Select at least one project member.'];
+let taskPickerWasOk = false;
+// The one writer of an editor's error line (#tf-error, #pf-error). A local check names its cause (title, convert,
+// picker, name, members) so the message goes once that is resolved; server, network and Retry messages carry none.
+function editorError(prefix, text, why) {
+  const err = $(prefix + '-error');
+  err.textContent = text;
+  if (why) err.dataset.why = why;
+  else delete err.dataset.why;
+  return err;
+}
+const taskError = (text, why) => editorError('tf', text, why);
+// Each tab's red dot, and a tagged error, go once what they mark is resolved.
+function settleEditorMarks(prefix, resolved) {
+  for (const dot of document.querySelectorAll(`#${prefix === 'tf' ? 'task' : 'project'}-form .tf-tabs .tf-err`)) {
+    const left = (dot.dataset.why || '').split(' ').filter((w) => w && !resolved[w]);
+    if (left.length) dot.dataset.why = left.join(' ');
+    else dot.remove();
+  }
+  const err = $(prefix + '-error');
+  if (err.dataset.why && resolved[err.dataset.why]) editorError(prefix, '');
+  return err;
+}
+// The Agents tab counts who is on the task (Auto while auto-assign picks them) and names the leader to screen readers.
+// Each tab's red dot goes only once what it marks is resolved. A picker the reader made invalid (no one, or no
+// leader) keeps Agents marked and says why next to Save, so a disabled Save is never left unexplained.
+function syncTaskTabs() {
+  const picker = typeof memberPickers !== 'undefined' ? memberPickers.get('tf-assignees') : null;
+  const assignment = typeof taskAssignment !== 'undefined' ? taskAssignment : null;
+  const auto = !editingTask && $('tf-kind').value !== 'thread' && assignment?.auto && assignment.modes?.isConnected;
+  const lead = picker && picker.lead != null
+    ? (taskProject?.members || []).find((m) => m.id === picker.lead) || agentById(picker.lead) : null;
+  $('tf-agent-count').textContent = auto ? 'Auto' : picker ? String(picker.ids.length) : '';
+  $('tf-agent-sr').textContent = auto ? ', auto-assign'
+    : picker ? `, ${picker.ids.length} selected${lead ? ', led by ' + lead.display_name : ''}` : '';
+  const pickerOk = !!(auto || (picker && picker.ids.length && picker.ids.includes(picker.lead)));
+  const confirm = $('tf-convert-confirm');
+  const resolved = {
+    title: !!$('tf-title').value.trim(),
+    convert: !confirm || confirm.checked || $('tf-convert-note').hidden,
+    picker: pickerOk,
+  };
+  const err = settleEditorMarks('tf', resolved);
+  if (picker && !pickerOk && taskPickerWasOk) {
+    if (!err.textContent || err.dataset.why) taskError(PICKER_ERRORS[picker.ids.length ? 0 : 1], 'picker');
+    markTaskTab(true, 'picker');
+  }
+  taskPickerWasOk = taskPickerWasOk || pickerOk;
+}
+// The auto-assign switch and the picker change on their own handlers; read them after those ran.
+for (const ev of ['click', 'keydown']) $('tf-panel-agents').addEventListener(ev, () => syncTaskTabs());
+for (const ev of ['input', 'change']) $('task-form').addEventListener(ev, () => syncTaskTabs());
+
+// A problem on the other tab: open that tab at its top, mark it until the problem is resolved, focus the field.
+function flagEditorTab(prefix, agents, field, why) {
+  markEditorTab(prefix, agents, why);
+  showEditorTab(prefix, agents);
+  const el = typeof field === 'function' ? field() : field;   // chosen once its tab is open
+  el?.focus();
+  el?.scrollIntoView({ block: 'nearest' });
+}
+// The control to land on in a picker: the leader's radio, else the first one the keyboard can reach (a small
+// project hides the search), else the Agents tab itself.
+const pickerFocus = (prefix) => () => {
+  const root = $(prefix === 'tf' ? 'tf-assignees' : 'pf-members');
+  const ok = (el) => el && !el.disabled && !el.closest('[hidden], [inert]') && el.getClientRects().length > 0;
+  const lead = root.querySelector('.lead-radio[aria-checked="true"]');
+  return ok(lead) ? lead : [...root.querySelectorAll('button, input:not([type="hidden"])')].find(ok) || $(prefix + '-tab-agents');
+};
+const flagTaskTab = (agents, field, why) => flagEditorTab('tf', agents, field, why);
+// A required field (the title, the project name) on the closed tab: the browser can only point at it once it is open.
+for (const [prefix, why] of [['tf', 'title'], ['pf', 'name']]) {
+  $(prefix === 'tf' ? 'task-form' : 'project-form').addEventListener('invalid', (ev) => {
+    const panel = ev.target.closest('[role="tabpanel"]');
+    if (!panel?.inert) return;
+    const err = $(prefix + '-error');
+    if (!err.textContent || err.dataset.why) {
+      editorError(prefix, prefix === 'pf' ? 'Enter a project name.' : $('tf-kind').value === 'thread' ? 'Enter a thread title.' : 'Enter a task title.', why);
+    }
+    flagEditorTab(prefix, panel.id.endsWith('agents'), null, why);
+  }, true);
+}
+
+// --- Task #349: the project editor's tabs -------------------------------------------------------------------------
+// The Agents tab counts the members and names the project manager to screen readers. A save the server refused over
+// the members ("only assignee of an unfinished task") keeps Agents marked until the member list changes.
+let projectRefusedIds = null;
+function syncProjectTabs() {
+  const picker = typeof memberPickers !== 'undefined' ? memberPickers.get('pf-members') : null;
+  const lead = picker ? picker.lead : null;
+  // The project manager may be the Owner or another person, not only an agent.
+  const pm = lead == null ? null : agentById(lead) || (editingProject?.members || []).find((m) => m.id === lead)
+    || (S.board?.owner?.id === lead ? S.board.owner : null);
+  $('pf-agent-count').textContent = picker ? String(picker.ids.length) : '';
+  $('pf-agent-sr').textContent = picker ? `, ${picker.ids.length} selected${pm ? ', project manager ' + pm.display_name : ''}` : '';
+  settleEditorMarks('pf', { name: !!$('pf-name').value.trim(), members: !picker || picker.ids.join() !== projectRefusedIds });
+}
+for (const ev of ['click', 'keydown']) $('pf-panel-agents').addEventListener(ev, () => syncProjectTabs());
+for (const ev of ['input', 'change']) $('project-form').addEventListener(ev, () => syncProjectTabs());
+$('tf-status')?.addEventListener('change', () => {
+  if (editingTask && !$('tf-convert-note').hidden) renderTaskConvertNote();
+});
+
 function editTask(p, t, opener, expectedVersion) {
   taskDialogOpenSeq = ++taskDialogSeq;
+  taskPickerWasOk = false;
   taskProject = projectById(p.id) || p;
   editingTask = t;
   editingTaskVersion = expectedVersion ?? (t ? t.version : null);
   conflictTask = null;
+  partialRestoreTask = null;
   // The picker enables submit only when a valid leader is selected.
   setMemberPicker('tf-assignees', taskProject.members, t?.assignees || [], t ? taskLeaderId(t) : null, !!t);
-  mountWatchdogSlot('tf-watchdog', 'mountTask', t ? t.watchdog :
-    'watchdog_default' in taskProject && { enabled: taskProject.watchdog_default });
+  const wantKind = $('tf-kind')?.value === 'thread' ? 'thread' : ($('tf-kind')?.value || (isThread(t) ? 'thread' : 'task'));
+  mountTaskWatchdogForKind(wantKind, t, taskProject);
+  renderTaskConvertNote();
   mountChatNotification('tf', t, opener);
   if (!t) mountTaskAssignment(taskProject);
+  syncTaskTabs();
+}
+
+function commitRestoredTaskInEditor(seq, nextTask) {
+  const live = findTaskWithProject(nextTask.id)?.task;
+  if (live) Object.assign(live, nextTask);
+  renderThreadHeader();
+  renderConvList();
+  if (currentTab() === 'projects') renderProjects(true);
+  schedule({ board: true });
+  if (seq === taskDialogSeq) {
+    editingTask = nextTask;
+    editingTaskVersion = nextTask.version;
+    conflictTask = null;
+    $('tf-conflict').hidden = true;
+    $('task-dialog-title').textContent = 'Edit task';
+    $('tf-submit').textContent = 'Save task';
+    renderTaskConvertNote();
+  }
 }
 
 $('task-form').addEventListener('submit', async (ev) => {
@@ -889,38 +1150,146 @@ $('task-form').addEventListener('submit', async (ev) => {
   if ($('tf-assignees').inert) return;
   if (typeof memberPickers === 'undefined' || !memberPickers.has('tf-assignees')) return;
   if (taskSavingSeq === taskDialogSeq) return;
+  const wantKind = $('tf-kind')?.value === 'thread' ? 'thread' : 'task';
+  const wasThread = isThread(editingTask);
+  const serverTask = conflictTask || editingTask;
+  const converting = !!(serverTask && (wantKind === 'thread') !== isThread(serverTask));
+  if (converting) {
+    const checkTask = taskWithLiveActivity(serverTask);
+    const activeNow = taskHasActiveWork(checkTask);
+    const note = $('tf-convert-note');
+    const newLiveReply = !!(activeNow.liveReply && note?.dataset.hasLiveReply !== '1');
+    let confirmBox = $('tf-convert-confirm');
+    if ((activeNow.any && !confirmBox) || newLiveReply) {
+      renderTaskConvertNote(checkTask, { resetAck: newLiveReply });
+      confirmBox = $('tf-convert-confirm');
+    }
+    if (confirmBox && !confirmBox.checked) {
+      taskError('Confirm the conversion before saving.', 'convert');
+      flagTaskTab(false, confirmBox, 'convert');
+      return;
+    }
+  }
   const notification = ev.currentTarget._notification?.pending();
-  if (notification?.only && editingTaskVersion === editingTask.version && $('tf-title').value === editingTask.title &&
-      $('tf-desc').value === (editingTask.description || '') && $('tf-priority').value === String(editingTask.priority) &&
-      $('tf-blocked').value === (editingTask.blocked_reason || '')) {
+  if (notification?.only && editingTask && !partialRestoreTask && editingTaskVersion === editingTask.version && !converting &&
+      wantKind === (wasThread ? 'thread' : 'task') &&
+      $('tf-title').value === editingTask.title &&
+      $('tf-desc').value === (editingTask.description || '') &&
+      $('tf-status').value === editingTask.status &&
+      (wasThread || ($('tf-priority').value === String(editingTask.priority ?? 1) &&
+        $('tf-blocked').value === (editingTask.blocked_reason || '')))) {
     notification.apply(); $('task-dialog').close(); return;
   }
   const { ids, lead } = memberPickers.get('tf-assignees');
   const assignment = typeof taskAssignment !== 'undefined' ? taskAssignment : null;
-  const body = { title: $('tf-title').value.trim(), description: $('tf-desc').value.trim() || null,
-    status: $('tf-status').value, priority: Number($('tf-priority').value) };
-  if (assignment?.auto && !editingTask) {
+  let body = { title: $('tf-title').value.trim(), description: $('tf-desc').value.trim() || null };
+  if (wantKind === 'task' && assignment?.auto && !editingTask) {
     if (!assignment.ready || typeof canRouteTask !== 'function' || !canRouteTask(projectById(assignment.pid))) return;
     body.auto_assign = {count:assignment.count, ...intakeFilter(assignment)};
   } else {
-    if (!ids.length) { $('tf-error').textContent = 'Select at least one project member.'; return; }
-    if (lead == null || !ids.includes(lead)) { $('tf-error').textContent = 'Choose a new leader'; return; }
+    if (!ids.length) { taskError(PICKER_ERRORS[1], 'picker'); flagTaskTab(true, pickerFocus('tf'), 'picker'); return; }
+    if (lead == null || !ids.includes(lead)) { taskError(PICKER_ERRORS[0], 'picker'); flagTaskTab(true, pickerFocus('tf'), 'picker'); return; }
     Object.assign(body, {assignee_ids:ids, leader_principal_id:lead});
   }
-  if (!body.title) { $('tf-error').textContent = 'Enter a task title.'; return; }
-  if (body.status === 'blocked') body.blocked_reason = $('tf-blocked').value.trim() || null;
-  Object.assign(body, $('tf-watchdog')._wd?.fields());
+  if (!body.title) {
+    taskError(wantKind === 'thread' ? 'Enter a thread title.' : 'Enter a task title.', 'title');
+    flagTaskTab(false, $('tf-title'), 'title');
+    return;
+  }
+  let restoreOverrides = null;
+  if (wantKind === 'thread') {
+    body.kind = 'thread';
+    body.status = $('tf-status').value === 'closed' ? 'closed' : 'open';
+  } else if (converting && wasThread && editingTask.restore_preview) {
+    const rp = editingTask.restore_preview;
+    body.kind = 'task';
+    restoreOverrides = {};
+    if ($('tf-status').value !== (rp.status || 'open')) restoreOverrides.status = $('tf-status').value;
+    const prio = Number($('tf-priority').value);
+    if (prio !== (rp.priority ?? 1)) restoreOverrides.priority = prio;
+    if ($('tf-status').value === 'blocked') {
+      const blk = $('tf-blocked').value.trim() || null;
+      if (blk !== (rp.blocked_reason || null)) restoreOverrides.blocked_reason = blk;
+    }
+    const wd = $('tf-watchdog')._wd?.fields?.();
+    if (wd && Object.keys(wd).length) Object.assign(restoreOverrides, wd);
+    if (Object.keys(restoreOverrides).length) Object.assign(body, restoreOverrides);
+    else restoreOverrides = null;
+  } else {
+    if (converting) body.kind = 'task';
+    body.status = $('tf-status').value;
+    body.priority = Number($('tf-priority').value);
+    if (body.status === 'blocked') body.blocked_reason = $('tf-blocked').value.trim() || null;
+    Object.assign(body, $('tf-watchdog')._wd?.fields());
+  }
+  if (partialRestoreTask && editingTask && !conflictTask && !converting && wantKind === 'task') {
+    const diff = {};
+    if (body.title !== (editingTask.title || '')) diff.title = body.title;
+    if ((body.description || null) !== (editingTask.description || null)) diff.description = body.description;
+    const curIds = (editingTask.assignees || []).map((a) => a.id).sort((a, b) => a - b);
+    const newIds = ids.slice().sort((a, b) => a - b);
+    if (curIds.length !== newIds.length || curIds.some((id, i) => id !== newIds[i]) || lead !== taskLeaderId(editingTask)) {
+      diff.assignee_ids = ids;
+      diff.leader_principal_id = lead;
+    }
+    if (body.status !== editingTask.status) diff.status = body.status;
+    if (body.priority !== (editingTask.priority ?? 1)) diff.priority = body.priority;
+    if (body.status === 'blocked' && (body.blocked_reason || null) !== (editingTask.blocked_reason || null)) {
+      diff.blocked_reason = body.blocked_reason;
+    }
+    const wd = $('tf-watchdog')._wd?.fields?.() || {};
+    if ('watchdog_enabled' in wd && wd.watchdog_enabled !== !!editingTask.watchdog?.enabled) diff.watchdog_enabled = wd.watchdog_enabled;
+    if ('watchdog_idle_sec' in wd && wd.watchdog_idle_sec !== (editingTask.watchdog?.idle_sec || 900)) diff.watchdog_idle_sec = wd.watchdog_idle_sec;
+    if (!Object.keys(diff).length) {
+      partialRestoreTask = null;
+      notification?.apply();
+      $('task-dialog').close();
+      return;
+    }
+    body = diff;
+  }
   const seq = taskDialogSeq;
+  const session = S.session;
   const task = editingTask;
   const project = taskProject;
   taskSavingSeq = seq;
+  let partialRestoreAttempted = null;
   try {
     if (task) {
-      await api('PATCH', `/api/v1/tasks/${task.id}`, Object.assign({ expected_version: editingTaskVersion }, body));
+      let res = await api('PATCH', `/api/v1/tasks/${task.id}`, Object.assign({ expected_version: editingTaskVersion }, body));
+      if (restoreOverrides && res?.task) {
+        const nextTask = res.task;
+        const pendingOverrides = {};
+        if ('status' in restoreOverrides && nextTask.status !== restoreOverrides.status) pendingOverrides.status = restoreOverrides.status;
+        if ('priority' in restoreOverrides && nextTask.priority !== restoreOverrides.priority) pendingOverrides.priority = restoreOverrides.priority;
+        if ('blocked_reason' in restoreOverrides && (nextTask.blocked_reason || null) !== restoreOverrides.blocked_reason) {
+          pendingOverrides.blocked_reason = restoreOverrides.blocked_reason;
+        }
+        if ('watchdog_enabled' in restoreOverrides && !!nextTask.watchdog?.enabled !== !!restoreOverrides.watchdog_enabled) {
+          pendingOverrides.watchdog_enabled = restoreOverrides.watchdog_enabled;
+        }
+        if ('watchdog_idle_sec' in restoreOverrides && nextTask.watchdog?.idle_sec !== restoreOverrides.watchdog_idle_sec) {
+          pendingOverrides.watchdog_idle_sec = restoreOverrides.watchdog_idle_sec;
+        }
+        if (Object.keys(pendingOverrides).length) {
+          commitRestoredTaskInEditor(seq, nextTask);
+          if (session !== S.session || session === signingOut) return;
+          partialRestoreAttempted = nextTask;
+          if (seq === taskDialogSeq) partialRestoreTask = nextTask;
+          res = await api('PATCH', `/api/v1/tasks/${task.id}`, Object.assign({ expected_version: nextTask.version }, pendingOverrides));
+        }
+      }
+      if (seq === taskDialogSeq) partialRestoreTask = null;
+      const live = findTaskWithProject(task.id)?.task;
+      if (live && res?.task) Object.assign(live, res.task);
+      if (converting || body.kind === 'thread' || isThread(live)) {
+        renderThreadHeader();
+        renderConvList();
+      }
     } else {
       await api('POST', `/api/v1/projects/${project.id}/tasks`, body);
       if (seq === taskDialogSeq && S.view.activeProjectId === project.id) {
-        if (S.view.taskStatusFilter !== body.status) S.view.taskStatusFilter = 'all';
+        if (body.kind === 'thread' || S.view.taskStatusFilter !== body.status) S.view.taskStatusFilter = 'all';
         S.view.taskPage = { project: project.id, filter: S.view.taskStatusFilter, page: 1 };
         saveView();
       }
@@ -932,6 +1301,7 @@ $('task-form').addEventListener('submit', async (ev) => {
     }
   } catch (e) {
     if (seq !== taskDialogSeq) return;
+    const wasPartial = !!(partialRestoreAttempted || partialRestoreTask);
     const liveAssignment = typeof taskAssignment !== 'undefined' ? taskAssignment : null;
     if (e.data?.error === 'no_eligible_candidate' && assignment === liveAssignment && assignment?.auto && body.auto_assign &&
         JSON.stringify(body.auto_assign) === JSON.stringify({count:assignment.count, ...intakeFilter(assignment)})) {
@@ -939,8 +1309,17 @@ $('task-form').addEventListener('submit', async (ev) => {
       assignment.timer = null;
       assignment.generation++;
       showIntakeEmpty(assignment, e.data.matched, e.data.skip_reasons);
-    } else if (e.data && e.data.error === 'version_conflict') await showTaskConflict(seq);
-    else $('tf-error').textContent = e.message;
+    } else if (e.data && e.data.error === 'version_conflict') {
+      partialRestoreTask = null;
+      await showTaskConflict(seq, wasPartial
+        ? 'Converted to Task, but someone updated it before your custom edits were saved. Review the latest version below.'
+        : '');
+    } else if (wasPartial) {
+      partialRestoreTask = editingTask;
+      taskError(`Converted to Task (v${editingTask?.version ?? ''}), but your custom edits could not be saved: ${e.message}. Click Save task to retry your edits.`);
+    } else {
+      taskError(e.message);
+    }
   } finally {
     if (taskSavingSeq === seq) taskSavingSeq = null;
   }
@@ -1009,6 +1388,7 @@ function historyButton(p, t, ctx) {
 // The card's "now" line: who is working on the task right now (Task #21), then its current work. A task with
 // neither (from before the timeline, nobody on it) has no line at all.
 function currentWorkLine(t, ctx) {
+  if (B.isThread(t)) return null;
   ctx = asCtx(ctx);
   const cw = B.currentWork(t);
   const aw = B.activeWorker(t);
@@ -1141,9 +1521,9 @@ function historyActivityEvent(d) {
 
 // Someone else saved first: show their version next to the owner's unsaved edits. Saving again
 // is then a deliberate overwrite of exactly that version.
-async function showTaskConflict(seq) {
-  const restoreFocus = retainEditorFocus($('tf-title'), $('tf-error'), $('tf-submit'), $('tf-assignees'), $('tf-conflict'));
-  $('tf-error').textContent = 'Loading latest version…';
+async function showTaskConflict(seq, notice = '') {
+  const restoreFocus = retainEditorFocus(taskEditorHome(), $('tf-error'), $('tf-submit'), $('tf-assignees'), $('tf-conflict'));
+  taskError('Loading latest version…');
   $('tf-conflict').hidden = true;
   $('tf-submit').disabled = true;
   $('tf-assignees').inert = true;
@@ -1157,26 +1537,34 @@ async function showTaskConflict(seq) {
       $('task-dialog').close();
       toast('This task no longer exists.', 'bad');
     } else {
-      $('tf-error').textContent = `This task changed elsewhere and the latest version could not be loaded: ${e.message} `;
+      const prefix = notice ? 'Converted to Task, and the latest version could not be loaded' : 'This task changed elsewhere and the latest version could not be loaded';
+      taskError(`${prefix}: ${e.message} `);
       $('tf-error').append(h('button', { type: 'button', class: 'ghost', text: 'Retry', onclick: () => {
-        if (seq === taskDialogSeq && $('task-dialog').open) showTaskConflict(seq);
+        if (seq === taskDialogSeq && $('task-dialog').open) showTaskConflict(seq, notice);
       }}));
       restoreFocus($('tf-error').querySelector('button'));
     }
     return;
   }
   if (seq !== taskDialogSeq || !$('task-dialog').open) return;
-  $('tf-error').textContent = '';
+  taskError(notice || '');
   $('tf-assignees').inert = false;
   $('tf-submit').disabled = false;
   schedule({ board: true });
   conflictTask = latest;
   editingTaskVersion = latest.version;
+  // Keep the draft inputs, but saving them may now convert newly active work.
+  // Require a fresh acknowledgement against the version being replaced.
+  editingTask = latest;
+  delete $('tf-convert-note').dataset.hasLiveReply;
+  clear($('tf-convert-note'));
+  renderTaskConvertNote();
   const kv = clear($('tf-conflict-fields'));
   const add = (k, v) => kv.append(h('dt', { text: k }), h('dd', { text: v || 'none' }));
+  add('Type', isThread(latest) ? 'Thread' : 'Task');
   add('Title', latest.title);
-  add('Status', stateLabel(TASK_STATES, latest.status) + (latest.status === 'blocked' && latest.blocked_reason ? `: ${latest.blocked_reason}` : ''));
-  add('Priority', stateLabel(PRIORITIES, Math.max(0, Math.min(3, latest.priority))));
+  add('Status', taskStatusLabel(latest) + (!isThread(latest) && latest.status === 'blocked' && latest.blocked_reason ? `: ${latest.blocked_reason}` : ''));
+  if (!isThread(latest)) add('Priority', stateLabel(PRIORITIES, Math.max(0, Math.min(3, latest.priority ?? 1))));
   add('Assignees', latest.assignees.map((a) => a.display_name).join(', '));
   const lead = latest.assignees.find((a) => a.id === taskLeaderId(latest));
   add('Leader', lead ? lead.display_name : '');
@@ -1190,18 +1578,20 @@ $('tf-use-latest').addEventListener('click', () => {
   const t = conflictTask;
   if (!t) return;
   editingTask = t;
+  partialRestoreTask = null;
+  taskError('');
+  const latestKind = isThread(t) ? 'thread' : 'task';
   $('tf-title').value = t.title;
   $('tf-desc').value = t.description || '';
-  $('tf-status').value = t.status;
-  $('tf-priority').value = String(Math.max(0, Math.min(3, t.priority)));
-  $('tf-blocked').value = t.blocked_reason || '';
-  syncBlockedField();
+  syncTaskKindShell(latestKind, t);
   taskProject = projectById(taskProject.id) || taskProject;
   setMemberPicker('tf-assignees', taskProject.members, t.assignees, taskLeaderId(t), true);
-  mountWatchdogSlot('tf-watchdog', 'mountTask', t.watchdog);
+  syncTaskTabs();
+  mountTaskWatchdogForKind(latestKind, t, taskProject);
+  renderTaskConvertNote();
   $('task-form')._notification?.resetRecord();
   $('tf-conflict').hidden = true;
-  $('tf-submit').textContent = 'Save task';
+  $('tf-submit').textContent = latestKind === 'thread' ? 'Save thread' : 'Save task';
   conflictTask = null;
 });
 
@@ -1218,7 +1608,7 @@ function showRecentTask(projectId, taskId) {
   if (!p || !t) { toast(`Task #${taskId} is not on the board.`, 'bad'); return; }
   S.view.activeProjectId = p.id;
   S.view.projectView = 'detail';
-  if (S.view.taskStatusFilter && S.view.taskStatusFilter !== 'all' && S.view.taskStatusFilter !== t.status) {
+  if (S.view.taskStatusFilter && S.view.taskStatusFilter !== 'all' && (B.isThread(t) || S.view.taskStatusFilter !== t.status)) {
     S.view.taskStatusFilter = 'all';
   }
   const index = projectTaskList(p, S.view.taskStatusFilter).indexOf(t);
@@ -1229,4 +1619,352 @@ function showRecentTask(projectId, taskId) {
   renderTabs();
   renderProjects();
   openTaskHistory(p, t);
+}
+
+let convertFlowSeq = 0;
+let convertAbort = null;
+let convertReturnOpener = true;
+
+function ensureConvertDialog() {
+  let dlg = $('task-convert-dialog');
+  if (dlg) return dlg;
+  dlg = h('dialog', { id: 'task-convert-dialog', class: 'sheet form-sheet', 'aria-labelledby': 'tcd-title' },
+    h('form', { class: 'sheet-form', method: 'dialog' },
+      h('h2', { id: 'tcd-title', class: 'pane-title', text: 'Convert' }),
+      h('div', { id: 'tcd-body', class: 'conv-confirm-card' }),
+      h('p', { id: 'tcd-error', class: 'error', role: 'alert' }),
+      h('div', { id: 'tcd-actions', class: 'sheet-actions' })));
+  document.body.append(dlg);
+  dlg.addEventListener('close', () => {
+    convertFlowSeq += 1;
+    activeConvertFlow = null;
+    if (convertAbort) { convertAbort.abort(); convertAbort = null; }
+    const op = dlg._opener;
+    const tid = dlg._taskId;
+    const ret = convertReturnOpener;
+    dlg._opener = null;
+    dlg._taskId = null;
+    convertReturnOpener = true;
+    if (ret && S.me && !$('main').hidden) {
+      const target = op?.isConnected ? op
+        : (tid != null ? $('conv-header')?.querySelector(`.task-badge-btn[data-task-id="${CSS.escape(String(tid))}"]`) : null);
+      if (target) target.focus({ preventScroll: true });
+    }
+  });
+  return dlg;
+}
+
+function syncConvertDialogOnBoardUpdate() {
+  if (activeConvertFlow && !activeConvertFlow.submitting && !activeConvertFlow.stoppedStale) {
+    activeConvertFlow.onBoardUpdate();
+  }
+}
+
+function runConvertTaskFlow(current, taskOrIntent, opener) {
+  if (!taskOrIntent || !current() || isGuest()) return;
+  const sourceId = taskOrIntent.id;
+  const sourceProjectId = taskOrIntent.project_id ?? null;
+  const sourceKind = taskOrIntent.sourceKind || (isThread(taskOrIntent) ? 'thread' : 'task');
+  const targetKind = taskOrIntent.targetKind || (sourceKind === 'thread' ? 'task' : 'thread');
+  const openingVersion = taskOrIntent.openingVersion ?? taskOrIntent.version ?? null;
+  const seq = ++convertFlowSeq;
+  let detailSeq = 0;
+  if (convertAbort) convertAbort.abort();
+  const dlg = ensureConvertDialog();
+  dlg._opener = opener || document.activeElement;
+  dlg._taskId = sourceId;
+  convertReturnOpener = true;
+  const isStopped = () => !activeConvertFlow || activeConvertFlow.seq !== seq || activeConvertFlow.stoppedStale;
+  const stillLive = () => seq === convertFlowSeq && current() && dlg.open;
+  const stillActive = () => stillLive() && !isStopped();
+  const stillReading = (myLoadSeq, controller) =>
+    stillActive() && myLoadSeq === detailSeq && convertAbort === controller && !controller.signal.aborted;
+
+  function applyUpdatedTask(resTask) {
+    const found = findTaskWithProject(sourceId);
+    if (found?.task && resTask) Object.assign(found.task, resTask);
+    renderThreadHeader();
+    renderConvList();
+    if (currentTab() === 'projects') renderProjects(true);
+    schedule({ board: true });
+  }
+
+  function showStaleStopped(latest) {
+    if (!stillLive()) return;
+    detailSeq += 1;
+    if (convertAbort) { convertAbort.abort(); convertAbort = null; }
+    if (activeConvertFlow?.seq === seq) {
+      activeConvertFlow.stoppedStale = true;
+      activeConvertFlow.inFlight = false;
+      activeConvertFlow.pendingVersion = null;
+    }
+    applyUpdatedTask(latest);
+    $('tcd-title').textContent = sourceKind === 'thread' ? `Thread #${sourceId} already changed` : `Task #${sourceId} already changed`;
+    $('tcd-error').textContent = '';
+    const latestKind = isThread(latest) ? 'thread' : 'task';
+    const msg = latestKind === 'task'
+      ? `This item is already a Task (${taskStatusLabel(latest)}). Close to review the latest state before taking another action.`
+      : `This item is already a Thread ∞ (${taskStatusLabel(latest)}). Close to review the latest state before taking another action.`;
+    clear($('tcd-body')).append(h('p', { class: 'tf-convert-note', text: msg }));
+    const closeBtn = h('button', { type: 'button', class: 'primary', text: 'Close', onclick: () => dlg.close() });
+    clear($('tcd-actions')).append(closeBtn);
+    closeBtn.focus({ preventScroll: true });
+  }
+
+  function onBoardUpdate() {
+    if (!stillActive()) return;
+    const live = findTaskWithProject(sourceId)?.task;
+    if (!live) return;
+    const liveKind = isThread(live) ? 'thread' : 'task';
+    if (liveKind !== sourceKind) {
+      showStaleStopped(live);
+      return;
+    }
+    if (live.version == null) return;
+    if (activeConvertFlow.inFlight) {
+      // Coalesce repeated same-version (or older) board refreshes while a detail read is in flight.
+      if (activeConvertFlow.pendingVersion != null && live.version <= activeConvertFlow.pendingVersion) return;
+      loadDetail('Someone updated this item meanwhile. Review the latest state before converting.', { targetVersion: live.version });
+      return;
+    }
+    if (activeConvertFlow.displayedVersion != null && live.version !== activeConvertFlow.displayedVersion
+        && live.version !== activeConvertFlow.failedVersion) {
+      loadDetail('Someone updated this item meanwhile. Review the latest state before converting.', { targetVersion: live.version });
+    }
+  }
+
+  activeConvertFlow = {
+    seq, sourceId, sourceKind, targetKind, openingVersion,
+    displayedVersion: null, pendingVersion: null, failedVersion: null,
+    inFlight: false, stoppedStale: false, submitting: false, onBoardUpdate,
+  };
+
+  async function submitConvert(body, full, btn, shownLiveReply = false) {
+    if (!stillActive()) return;
+    const live = findTaskWithProject(sourceId)?.task;
+    if (live) {
+      const liveKind = isThread(live) ? 'thread' : 'task';
+      if (liveKind !== sourceKind) {
+        showStaleStopped(live);
+        return;
+      }
+      if (live.version != null && full.version != null && live.version !== full.version) {
+        loadDetail('Someone updated this item meanwhile. Review the latest state before converting.');
+        return;
+      }
+    }
+    const checkTask = taskWithLiveActivity(full);
+    const activeNow = taskHasActiveWork(checkTask);
+    if ((!btn && activeNow.any) || (!shownLiveReply && activeNow.liveReply)) {
+      loadDetail('A live reply is now running in this conversation. Review and confirm before converting.');
+      return;
+    }
+    const actions = $('tcd-actions');
+    const btns = [...actions.querySelectorAll('button')];
+    for (const b of btns) b.disabled = true;
+    if (btn) btn.textContent = 'Converting…';
+    $('tcd-error').textContent = '';
+    if (activeConvertFlow?.seq === seq) activeConvertFlow.submitting = true;
+    try {
+      const res = await api('PATCH', `/api/v1/tasks/${full.id}`, body);
+      if (!stillLive()) return;
+      applyUpdatedTask(res?.task);
+      dlg.close();
+      toast(body.kind === 'thread' ? `Task #${full.id} converted to Thread ∞.` : `Thread #${full.id} converted to Task.`);
+    } catch (e) {
+      if (!stillLive()) return;
+      if (e.data?.error === 'version_conflict') {
+        loadDetail('Someone updated this item meanwhile. Review the latest state before converting.');
+        return;
+      }
+      $('tcd-error').textContent = e.status === 403 ? 'You do not have permission to convert this item.' : e.message;
+      if (!btn) {
+        clear($('tcd-body')).append(h('p', { class: 'muted', text: 'Conversion did not complete.' }));
+        const closeBtn = h('button', { type: 'button', class: 'ghost', text: 'Close', onclick: () => dlg.close() });
+        const retryBtn = e.status !== 403 && e.status !== 404
+          ? h('button', { type: 'button', class: 'primary', text: 'Retry', onclick: () => loadDetail(null, { fromRetry: true }) })
+          : null;
+        clear($('tcd-actions')).append(...[retryBtn, closeBtn].filter(Boolean));
+        (retryBtn || closeBtn).focus({ preventScroll: true });
+      } else {
+        for (const b of btns) b.disabled = false;
+        btn.textContent = body.kind === 'thread' ? 'Convert to Thread ∞' : 'Convert to Task';
+        if (btn.isConnected) btn.focus({ preventScroll: true });
+      }
+    } finally {
+      if (activeConvertFlow?.seq === seq) activeConvertFlow.submitting = false;
+    }
+  }
+
+  async function loadDetail(bannerMsg = null, opts = {}) {
+    if (!current() || isStopped()) return;
+    const myLoadSeq = ++detailSeq;
+    const targetVer = opts?.targetVersion ?? findTaskWithProject(sourceId)?.task?.version ?? openingVersion;
+    if (convertAbort) convertAbort.abort();
+    const controller = convertAbort = new AbortController();
+    if (activeConvertFlow?.seq === seq) {
+      activeConvertFlow.inFlight = true;
+      activeConvertFlow.pendingVersion = targetVer;
+      activeConvertFlow.failedVersion = null;
+    }
+    $('tcd-title').textContent = sourceKind === 'thread' ? `Convert Thread #${sourceId} to Task` : `Convert Task #${sourceId} to Thread ∞`;
+    $('tcd-error').textContent = '';
+    clear($('tcd-body')).append(h('p', { class: 'muted', text: 'Loading details…' }));
+    const cancelBtn = h('button', { type: 'button', class: 'ghost', text: 'Cancel', onclick: () => dlg.close() });
+    clear($('tcd-actions')).append(cancelBtn);
+    if (!dlg.open) dlg.showModal();
+    cancelBtn.focus({ preventScroll: true });
+
+    let full;
+    try {
+      full = await readTask(sourceId, controller.signal);
+    } catch (e) {
+      if (e.name === 'AbortError' || !stillReading(myLoadSeq, controller)) return;
+      if (activeConvertFlow?.seq === seq) activeConvertFlow.failedVersion = targetVer;
+      clear($('tcd-body'));
+      $('tcd-error').textContent = e.status === 403
+        ? 'You do not have permission to convert this item.'
+        : `Could not load details: ${e.message}`;
+      const closeBtn = h('button', { type: 'button', class: 'ghost', text: 'Close', onclick: () => dlg.close() });
+      const retryBtn = e.status !== 403 && e.status !== 404
+        ? h('button', { type: 'button', class: 'primary', text: 'Retry', onclick: () => loadDetail(bannerMsg, { fromRetry: true }) })
+        : null;
+      clear($('tcd-actions')).append(...[retryBtn, closeBtn].filter(Boolean));
+      (retryBtn || closeBtn).focus({ preventScroll: true });
+      return;
+    } finally {
+      if (convertAbort === controller) convertAbort = null;
+      if (activeConvertFlow?.seq === seq && myLoadSeq === detailSeq) {
+        activeConvertFlow.inFlight = false;
+        activeConvertFlow.pendingVersion = null;
+      }
+    }
+    if (!stillActive() || myLoadSeq !== detailSeq) return;
+
+    const liveNow = findTaskWithProject(sourceId)?.task;
+    if (liveNow) {
+      const liveKind = isThread(liveNow) ? 'thread' : 'task';
+      if (liveKind !== sourceKind) {
+        showStaleStopped(liveNow);
+        return;
+      }
+      if (liveNow.version != null && full.version != null && full.version < liveNow.version) {
+        loadDetail('Someone updated this item meanwhile. Review the latest state before converting.', { targetVersion: liveNow.version });
+        return;
+      }
+    }
+
+    const fullKind = isThread(full) ? 'thread' : 'task';
+    if (fullKind !== sourceKind) {
+      showStaleStopped(full);
+      return;
+    }
+    const versionChanged = openingVersion != null && full.version != null && full.version !== openingVersion;
+    if (versionChanged) applyUpdatedTask(full);
+    if (activeConvertFlow?.seq === seq) {
+      activeConvertFlow.displayedVersion = full.version;
+      activeConvertFlow.failedVersion = null;
+    }
+    const effectiveBanner = bannerMsg || (versionChanged ? 'Someone updated this item meanwhile. Review the latest state before converting.' : null);
+
+    const checkTask = taskWithLiveActivity(full);
+    const project = findTaskWithProject(full.id)?.project
+      || (S.board?.projects || []).find((p) => p.id === (full.project_id ?? sourceProjectId));
+    const bodyEl = clear($('tcd-body'));
+    const actionsEl = clear($('tcd-actions'));
+    if (effectiveBanner) bodyEl.append(h('p', { class: 'tf-convert-note', text: effectiveBanner }));
+
+    if (sourceKind === 'task') {
+      const nextStatus = defaultThreadStatusFor(full);
+      const active = taskHasActiveWork(checkTask);
+      const shift = B.isActiveTask(full) !== (nextStatus === 'open');
+      if (!effectiveBanner && !active.any && !shift) {
+        bodyEl.append(h('p', { class: 'muted', text: 'Converting to Thread ∞…' }));
+        actionsEl.append(h('button', { type: 'button', class: 'ghost', text: 'Cancel', onclick: () => dlg.close() }));
+        await submitConvert({ kind: 'thread', status: nextStatus, expected_version: full.version }, full, null, false);
+        return;
+      }
+      $('tcd-title').textContent = `Convert Task #${full.id} to Thread ∞`;
+      const items = [];
+      if (active.activeStatus) items.push(`Current status (${taskStatusLabel(full)}) clears; Thread starts ${nextStatus === 'open' ? 'Open' : 'Closed'}.`);
+      if (active.handoff) items.push('Active worker handoff detaches without interrupting replies in flight.');
+      if (active.liveReply) items.push('A live reply is running and will finish uninterrupted.');
+      if (active.watchdog) items.push('Idle reminders turn off while this is a Thread.');
+      if (shift) items.push(nextStatus === 'closed'
+        ? 'Closing removes this item from active Chats (still available under Projects -> All).'
+        : 'Opening keeps this Thread in active Chats.');
+      bodyEl.append(...[
+        h('p', { text: `Target status: ${nextStatus === 'open' ? 'Open' : 'Closed'}. Priority, blocked reason, and idle reminders are saved for restore. Existing replies finish uninterrupted.` }),
+        items.length ? h('ul', { class: 'tf-convert-list' }, items.map((t) => h('li', { text: t }))) : null,
+      ].filter(Boolean));
+      const confirmBtn = h('button', { type: 'button', class: 'primary', text: 'Convert to Thread ∞',
+        onclick: (ev) => submitConvert({ kind: 'thread', status: nextStatus, expected_version: full.version }, full, ev.currentTarget, active.liveReply) });
+      actionsEl.append(...[
+        h('button', { type: 'button', class: 'ghost', text: 'Cancel', onclick: () => dlg.close() }),
+        project ? h('button', { type: 'button', class: 'ghost', text: 'Edit first…', onclick: () => {
+          dlg.close();
+          openTaskDialog(project, full, { kind: 'thread' });
+        } }) : null,
+        confirmBtn,
+      ].filter(Boolean));
+      confirmBtn.focus({ preventScroll: true });
+      return;
+    }
+
+    const rp = full.restore_preview;
+    if (!rp) {
+      if (!effectiveBanner) {
+        dlg.close();
+        if (project) openTaskDialog(project, full, { kind: 'task' });
+        else toast('Project details unavailable.', 'bad');
+        return;
+      }
+      $('tcd-title').textContent = `Convert Thread #${full.id} to Task`;
+      bodyEl.append(h('p', { text: 'This Thread was created directly and has no saved Task settings. Use Edit first… to choose Task fields and save.' }));
+      const editBtn = project ? h('button', { type: 'button', class: 'primary', text: 'Edit first…', onclick: () => {
+        dlg.close();
+        openTaskDialog(project, full, { kind: 'task' });
+      } }) : null;
+      actionsEl.append(...[
+        h('button', { type: 'button', class: 'ghost', text: 'Cancel', onclick: () => dlg.close() }),
+        editBtn,
+      ].filter(Boolean));
+      (editBtn || actionsEl.firstChild).focus({ preventScroll: true });
+      return;
+    }
+
+    $('tcd-title').textContent = `Convert Thread #${full.id} to Task`;
+    const dl = h('dl', { class: 'conv-convert-preview' });
+    const add = (k, v) => dl.append(h('dt', { text: k }), h('dd', { text: v }));
+    const restoredStatus = rp.status || 'open';
+    add('Status', stateLabel(TASK_STATES, restoredStatus));
+    add('Priority', stateLabel(PRIORITIES, rp.priority ?? 1));
+    if (rp.blocked_reason) add('Blocked reason', rp.blocked_reason);
+    add('Idle reminders', rp.watchdog_enabled ? 'Enabled (starts fresh)' : 'Off');
+    const active = taskHasActiveWork(checkTask);
+    const shift = (full.status === 'open') !== B.isActiveTask({ kind: 'task', status: restoredStatus });
+    const items = [];
+    if (active.liveReply) items.push('A live reply is running and will finish uninterrupted.');
+    if (shift) items.push(B.isActiveTask({ kind: 'task', status: restoredStatus })
+      ? 'This restored Task returns to active Chats.'
+      : 'Done or cancelled Task status keeps it out of active Chats (still under Projects).');
+    bodyEl.append(...[
+      dl,
+      h('p', { text: 'No stale worker handoff is re-attached. Existing replies finish uninterrupted.' }),
+      items.length ? h('ul', { class: 'tf-convert-list' }, items.map((t) => h('li', { text: t }))) : null,
+    ].filter(Boolean));
+    const confirmBtn = h('button', { type: 'button', class: 'primary', text: 'Convert to Task',
+      onclick: (ev) => submitConvert({ kind: 'task', expected_version: full.version }, full, ev.currentTarget, active.liveReply) });
+    actionsEl.append(...[
+      h('button', { type: 'button', class: 'ghost', text: 'Cancel', onclick: () => dlg.close() }),
+      project ? h('button', { type: 'button', class: 'ghost', text: 'Edit first…', onclick: () => {
+        dlg.close();
+        openTaskDialog(project, full, { kind: 'task' });
+      } }) : null,
+      confirmBtn,
+    ].filter(Boolean));
+    confirmBtn.focus({ preventScroll: true });
+  }
+
+  loadDetail();
 }

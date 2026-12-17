@@ -200,11 +200,25 @@ class GuestRedactor:
       end = max(end, right)
     return ''.join(parts) + value[end:]
 
-  def project(self, value):
+  def project(self, value, *, authored=False):
+    """Enum keys are trusted only in server-defined objects, never in arbitrary author JSON."""
     if isinstance(value, dict):
+      if authored:
+        out, next_suffix = {}, {}
+        for k, v in value.items():
+          key = self.text(k) if isinstance(k, str) else k
+          # Reserve literal keys, including numbered masks that occur later in the object.
+          if key in out or (key != k and key in value):
+            n = next_suffix.get(key, 2)
+            while f'{key} ({n})' in out or f'{key} ({n})' in value:
+              n += 1
+            next_suffix[key] = n + 1
+            key = f'{key} ({n})'
+          out[key] = self.project(v, authored=True)
+        return out
       return {k: v if k in _ENUMS and isinstance(v, str) else self.project(v) for k, v in value.items()}
     if isinstance(value, (tuple, list)):
-      return type(value)(self.project(v) for v in value)
+      return type(value)(self.project(v, authored=authored) for v in value)
     return self.text(value) if isinstance(value, str) else value
 
 

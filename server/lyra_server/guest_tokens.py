@@ -154,6 +154,7 @@ class GuestTokensMixin:
       'guest_sse': True,
       'avatars': True,
       'self_avatar': bool(shell),
+      **({'attachment_upload_v1': True, 'widget_v1': True} if shell else {}),
       'shell_remember_days': int(self.settings.guest_shell_remember_days),
     }
 
@@ -211,6 +212,7 @@ class GuestTokensMixin:
     where = f"WHERE user_id IN ({users}) AND id_hash GLOB 'gs:*'"
     hashes = [r[0] for r in c.execute('SELECT id_hash FROM web_sessions ' + where, (gid,))]
     c.execute('DELETE FROM web_sessions ' + where, (gid,))
+    c.execute('DELETE FROM widget_private_states WHERE principal_id=?', (gid,))
     return hashes
 
   def revoke_guest_shell_sessions(self, gid):
@@ -607,6 +609,7 @@ class GuestTokensMixin:
       self._clear_guest_token(c, gid, actor_id)
 
   def _clear_guest_token(self, c, gid, actor_id):
+    c.execute('DELETE FROM widget_private_states WHERE principal_id=?', (gid,))
     c.execute('UPDATE guest_tokens SET enabled=0, token_hash=NULL, token_prefix=NULL, updated_at=?, '
               'updated_by_principal_id=? WHERE principal_id=?', (self.now(), actor_id, gid))
     with self._guest_limit_lock:

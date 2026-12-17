@@ -5,6 +5,7 @@ import io
 import os
 import re
 import secrets
+import stat
 import tempfile
 
 from .events import ApiError
@@ -12,6 +13,10 @@ from .events import ApiError
 
 FILE_TYPES = {'bundle': 'application/x-git-bundle', 'patch': 'text/x-patch', 'txt': 'text/plain'}
 FILE_TYPE_HINT = 'Only .bundle, .patch and .txt files'
+IMAGE_TYPES = ('image/png', 'image/jpeg', 'image/gif', 'image/webp')
+SHELL_TYPE_HINT = 'expected PNG, JPEG, GIF, WebP, UTF-8 .txt or .patch'
+SHELL_PENDING_FILES = 16
+SHELL_PENDING_BYTES = 80 * 1024 * 1024
 THUMB_WIDTH = 240
 THUMB_HEIGHT = 144
 THUMB_MAX_PIXELS = 40_000_000
@@ -26,17 +31,17 @@ def file_extension(name):
   return leaf.rpartition('.')[2].lower() if '.' in leaf else ''
 
 
-def validate_file(data, ext, declared):
+def validate_file(data, ext, declared, *, hint=FILE_TYPE_HINT):
   if declared != FILE_TYPES[ext]:
-    raise ApiError(415, 'unsupported_media_type', FILE_TYPE_HINT)
+    raise ApiError(415, 'unsupported_media_type', hint)
   if ext == 'bundle':
     if data.partition(b'\n')[0] not in (b'# v2 git bundle', b'# v3 git bundle'):
-      raise ApiError(415, 'unsupported_media_type', FILE_TYPE_HINT)
+      raise ApiError(415, 'unsupported_media_type', hint)
   else:
     try:
       data.decode('utf-8')
     except UnicodeDecodeError:
-      raise ApiError(415, 'unsupported_media_type', FILE_TYPE_HINT) from None
+      raise ApiError(415, 'unsupported_media_type', hint) from None
 
 
 def image_type(data):
@@ -162,25 +167,52 @@ def attachment_view(row, root):
 
 def file_upload(name, declared):
   # Older image clients send raw bytes with an arbitrary name and a generic content type.
-  if declared in ('image/png', 'image/jpeg', 'image/gif', 'image/webp'):
+  if declared in IMAGE_TYPES:
     return False
   return declared in FILE_TYPES.values() or (file_extension(name) in FILE_TYPES
       and declared not in (None, 'application/octet-stream', 'application/json'))
 
 
+def shell_attachment_limits(settings):
+  """The remote may configure stricter limits than the joined-chat protocol."""
+  return {
+    'max_attachment_bytes': min(settings.max_attachment_bytes, 10 * 1024 * 1024),
+    'max_file_attachment_bytes': min(settings.max_file_attachment_bytes, 2 * 1024 * 1024),
+    'max_attachments_per_message': min(settings.max_attachments_per_message, 8),
+    'max_pending_attachments': SHELL_PENDING_FILES,
+    'max_pending_attachment_bytes': SHELL_PENDING_BYTES,
+  }
+
+
+def shell_upload_limit(settings, name, mime):
+  limits = shell_attachment_limits(settings)
+  ext = file_extension(name)
+  if ext in ('txt', 'patch') and mime == FILE_TYPES[ext]:
+    return limits['max_file_attachment_bytes']
+  if ext not in FILE_TYPES and mime in IMAGE_TYPES:
+    return limits['max_attachment_bytes']
+  raise ApiError(415, 'unsupported_media_type', SHELL_TYPE_HINT)
+
 
 class AttachmentMixin:
   def upload_attachment(self, uploader, data, filename=None, conversation_id=None, declared_type=None):
+    if 'guest_digest' in uploader.keys():
+      from .guest_tokens import invalid_guest_token
+      raise invalid_guest_token()
     ext = file_extension(filename)
     is_file = file_upload(filename, declared_type)
-    limit = self.settings.max_file_attachment_bytes if is_file else self.settings.max_attachment_bytes
+    shell = 'shell_session_hash' in uploader.keys()
+    if shell:
+      limit = shell_upload_limit(self.settings, filename, declared_type)
+    else:
+      limit = self.settings.max_file_attachment_bytes if is_file else self.settings.max_attachment_bytes
     if len(data) > limit:
       raise ApiError(413, 'attachment_too_large', 'attachment exceeds the upload limit')
     if is_file:
       if ext not in FILE_TYPES:
         raise ApiError(415, 'unsupported_media_type', FILE_TYPE_HINT)
       mime = FILE_TYPES[ext]
-      validate_file(data, ext, declared_type)
+      validate_file(data, ext, declared_type, hint=SHELL_TYPE_HINT if shell else FILE_TYPE_HINT)
     else:
       if not data:
         raise ApiError(422, 'empty_attachment', 'image is empty')
@@ -190,6 +222,8 @@ class AttachmentMixin:
         if ext in FILE_TYPES:
           raise ApiError(415, 'unsupported_media_type', FILE_TYPE_HINT) from None
         raise
+      if shell and mime != declared_type:
+        raise ApiError(415, 'unsupported_media_type', 'image does not match Content-Type')
     filename = safe_filename(filename, ext)
     digest = hashlib.sha256(data).hexdigest()
     token = secrets.token_hex(24)
@@ -205,9 +239,19 @@ class AttachmentMixin:
         out.flush()
         os.fsync(out.fileno())
       with self.db.tx() as c:
-        if uploader['kind'] == 'guest' and not self._can_chat(c, conversation_id, uploader):
+        if shell:
+          self.require_guest_post_chat(c, uploader, conversation_id)
+          # Count all outstanding files for this guest across sessions and chats.
+          # Serialize the check with insertion so concurrent uploads cannot overbook.
+          count, used = c.execute(
+            'SELECT count(*), coalesce(sum(size_bytes), 0) FROM attachments a WHERE uploader_id=? '
+            'AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id)',
+            (uploader['id'],)).fetchone()
+          if count >= SHELL_PENDING_FILES or used + len(data) > SHELL_PENDING_BYTES:
+            raise ApiError(409, 'pending_attachment_limit', 'too many pending attachments or bytes')
+        elif uploader['kind'] == 'guest' and not self._can_chat(c, conversation_id, uploader):
           raise ApiError(403, 'attachment_forbidden', 'choose an assigned chat for this attachment')
-        if conversation_id is not None:
+        if not shell and conversation_id is not None:
           conv = c.execute('SELECT kind FROM conversations WHERE id=?', (conversation_id,)).fetchone()
           if conv and conv['kind'] == 'agent_guest':
             if uploader['kind'] == 'guest':
@@ -369,24 +413,35 @@ class AttachmentMixin:
       raise ApiError(422, 'bad_attachment_ids', 'expected an ordered list of unique attachment IDs within the limit')
     return ids
 
-  def bind_attachments(self, c, ids, mid, sender_id):
+  def bind_attachments(self, c, ids, mid, sender_id, *, shell=False):
     for position, aid in enumerate(ids):
-      row = c.execute('SELECT uploader_id, storage_relpath FROM attachments WHERE id=?', (aid,)).fetchone()
+      row = c.execute('SELECT uploader_id, storage_relpath, filename, mime_type, size_bytes, created_at '
+                      'FROM attachments WHERE id=?', (aid,)).fetchone()
       if not row:
         raise ApiError(404, 'no_attachment', 'unknown attachment')
       if row['uploader_id'] != sender_id:
         raise ApiError(403, 'attachment_forbidden', 'only the uploader can send this attachment')
       staged = c.execute('SELECT conversation_id FROM guest_upload_chats WHERE attachment_id=?', (aid,)).fetchone()
+      if shell and not staged:
+        raise ApiError(403, 'attachment_forbidden', 'attachment has no assigned chat')
       if staged and not c.execute('SELECT 1 FROM messages WHERE id=? AND conversation_id=?', (mid, staged[0])).fetchone():
         raise ApiError(403, 'attachment_forbidden', 'attachment belongs to another chat')
       if c.execute('SELECT 1 FROM message_attachments WHERE attachment_id=?', (aid,)).fetchone():
         raise ApiError(409, 'attachment_in_use', 'attachment already belongs to a message')
+      if shell:
+        # A guest may also have staged a file via the local cookie client.
+        if row['size_bytes'] > shell_upload_limit(self.settings, row['filename'], row['mime_type']):
+          raise ApiError(413, 'attachment_too_large', 'attachment exceeds the upload limit')
+        if row['created_at'] < self.now() - self.settings.orphan_attachment_ttl_sec:
+          raise ApiError(410, 'attachment_gone', 'No longer available')
       # A lost file can leave a live row. Check only after authorization and
       # reject the entire send before binding a broken attachment.
       try:
-        (self.settings.attachments_path / row['storage_relpath']).stat()
+        info = (self.settings.attachments_path / row['storage_relpath']).stat()
       except FileNotFoundError:
         raise ApiError(410, 'attachment_gone', 'No longer available') from None
+      if shell and (not stat.S_ISREG(info.st_mode) or info.st_size != row['size_bytes']):
+        raise ApiError(410, 'attachment_gone', 'No longer available')
       c.execute('INSERT INTO message_attachments VALUES (?, ?, ?)', (mid, aid, position))
 
   def message_attachments(self, mid):

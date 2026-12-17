@@ -94,8 +94,10 @@ class Task337E2E(unittest.TestCase):
         ('[data-focus^="edit-task-"]', 'task', 'Edit task')):
       with self.subTest(title=title):
         self.click(c, '#projects ' + selector)
-        c.wait_for(f"$('{kind}-dialog').open && $('{kind}-dialog-title').textContent === '{title}'")
+        c.wait_for(f"$('{kind}-dialog').open && $('{kind}-dialog-title').textContent === '{title}'",
+                   diagnose=f"$('{kind}-dialog-title')?.textContent")
         if title == 'Edit project':
+          c.wait_dialog_ready('#project-dialog', '#pf-avatar')
           self.click(c, '#pf-avatar')
           c.wait_for("$('avatar-dialog').open && AV.kind === 'project'", timeout=10)
           self.click(c, '#avatar-form [data-close]')

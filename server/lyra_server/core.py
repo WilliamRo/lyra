@@ -20,6 +20,7 @@ from .guests import GuestsMixin
 from .mcp import McpMixin
 from .mcp_events import McpEventsMixin
 from .messaging import MessagingMixin
+from .widgets import WidgetsMixin
 from .registry import RegistryMixin, ROLE_TIERS
 from .projects import ProjectsMixin
 from .comments import CommentsMixin
@@ -38,7 +39,7 @@ log = logging.getLogger('lyra')
 
 
 class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, FederationMixin, QuestionsMixin, MemoryMixin, SkillsMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
+           RegistryMixin, WidgetsMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):
@@ -130,6 +131,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     with self.db.tx() as c:                     # small, unbatched tasks share one transaction
       self.prune_sessions(c, now)
       self.sweep_orphan_attachments(c, now)
+      self.sweep_widget_uploads(c, now)
       self.sweep_oauth(c, now)
       self.sweep_mcp_events(c, now)
     out['more'] = out['events_pruned'] >= batch_limit or out['progress_cleared'] >= batch_limit
@@ -236,6 +238,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     bk_dir = db_path.parent / 'backups'
     bk_files = [p for p in bk_dir.glob('*.sqlite') if p.is_file()] if bk_dir.is_dir() else []
     bk_bytes = sum(p.stat().st_size for p in bk_files)
+    bk_bytes += sum(p.stat().st_size for p in bk_dir.glob('*.sqlite.widgets.zip') if p.is_file())
     with self.db.read() as c:
       events_count = c.execute('SELECT COUNT(*) FROM events').fetchone()[0]
       messages_count = c.execute('SELECT COUNT(*) FROM messages').fetchone()[0]
@@ -297,6 +300,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
           except OSError:
             pass
           c.execute('DELETE FROM attachments WHERE id=?', (row['id'],))
+        self.sweep_widget_uploads(c, now)
         cleaned['orphans_removed'] = len(rows)
         cleaned['thumbs_removed'] = self.prune_orphan_thumbs(c)
     if action in ('all', 'prune_events'):
@@ -315,6 +319,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
         for old in files[max(1, int(keep_backups)):]:
           try:
             old.unlink()
+            old.with_name(old.name + '.widgets.zip').unlink(missing_ok=True)
             cleaned['backups_removed'] += 1
           except OSError:
             pass

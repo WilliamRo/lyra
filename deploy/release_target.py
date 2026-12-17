@@ -373,9 +373,28 @@ def unpack(data, digest, root):
     raise Failure('invalid release archive') from exc
 
 
+BACKUP_MODE = r"""import os, stat, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+for file in (path, Path(str(path) + '.widgets.zip')):
+  try:
+    fd = os.open(file, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+  except FileNotFoundError:
+    if file == path:
+      raise
+    continue
+  try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or file.is_symlink():
+      raise ValueError('invalid backup file')
+    os.chmod(fd if os.chmod in os.supports_fd else file, 0o640)
+  finally:
+    os.close(fd)
+"""
+
 # This fixed program runs with the service account's existing access. Only summaries use stdout.
 DB_PROBE = r"""from contextlib import closing
-import hashlib, json, os, re, shutil, sqlite3, sys, time
+import gzip, hashlib, io, json, os, re, shutil, sqlite3, sys, time, zipfile, zlib
 from pathlib import Path
 
 class Invalid(Exception):
@@ -388,6 +407,42 @@ def need(value, reason):
 def image_digest(path):
   with path.open('rb') as stream:
     return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+def check_widgets(db, path, summary):
+  # The release probe runs independently of the installed server. Verify the exact
+  # content-addressed archive format here, even when the candidate has not yet installed.
+  assets = {}
+  if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='widget_bundles'").fetchone():
+    for sha, rel, raw, gz in db.execute('SELECT sha256, storage_path, raw_bytes, gz_bytes FROM widget_bundles'):
+      need(re.fullmatch('[0-9a-f]{64}', sha) and rel == f'widgets/{sha[:2]}/{sha}.html.gz'
+           and rel not in assets, 'invalid widget path')
+      need(type(raw) is int and 0 < raw <= 262144 and type(gz) is int and 0 < gz <= 131072,
+           'invalid widget sizes')
+      assets[rel] = (sha, raw, gz)
+  else:
+    need(summary['schema'] < 48, 'missing widget table')
+  sidecar = Path(str(path) + '.widgets.zip')
+  need(not sidecar.is_symlink(), 'invalid widget archive')
+  if not sidecar.exists():
+    need(not assets, 'missing widget archive')
+    return
+  need(sidecar.is_file(), 'invalid widget archive')
+  with zipfile.ZipFile(sidecar) as archive:
+    need(len(archive.infolist()) == len(assets) and set(archive.namelist()) == set(assets),
+         'widget archive members mismatch')
+    for info in archive.infolist():
+      sha, raw, gz = assets[info.filename]
+      need(info.orig_filename == info.filename and info.file_size == info.compress_size == gz
+           and info.compress_type == zipfile.ZIP_STORED,
+           'invalid widget archive member')
+      with archive.open(info) as stream:
+        data = stream.read(gz + 1)
+      need(len(data) == gz, 'truncated widget archive member')
+      with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+        html = stream.read(raw + 1)
+      need(len(html) == raw and hashlib.sha256(html).hexdigest() == sha, 'widget checksum mismatch')
+      html.decode('utf-8')
+  summary['widget_archive'] = str(sidecar)
 
 def check_database(path, expected, avatar_dir=None):
   summary = dict(integrity=True, foreign_keys=True, schema=expected, attachments=None, avatars=None)
@@ -440,6 +495,7 @@ def check_database(path, expected, avatar_dir=None):
       packed.add(name)
     need(packed == names, 'missing referenced avatar in backup')
     summary['avatars'] = len(packed)
+    check_widgets(db, path, summary)
     return summary
 
 def installed_schema(path):
@@ -461,7 +517,11 @@ def probe(op, path, *args):
     if not backups:
       return {'path': None, 'age_seconds': None}
     newest = max(backups, key=lambda p: p.stat().st_mtime)
-    return {'path': str(newest), 'age_seconds': max(0, int(time.time()-newest.stat().st_mtime))}
+    result = {'path': str(newest), 'age_seconds': max(0, int(time.time()-newest.stat().st_mtime))}
+    sidecar = Path(str(newest) + '.widgets.zip')
+    if sidecar.is_file():
+      result['widget_archive'] = str(sidecar)
+    return result
   if op == 'stage-backup':
     # FD 0 is a new file opened by the operator inside its private rehearsal directory.
     with path.open('rb') as source, os.fdopen(0, 'wb', closefd=False) as staged:
@@ -474,7 +534,8 @@ try:
   print(json.dumps({'ok': True, 'result': result}))
 except Invalid as error:
   print(json.dumps({'ok': False, 'reason': str(error)}))
-except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, OverflowError,
+        zipfile.BadZipFile, EOFError, zlib.error, RuntimeError):
   print(json.dumps({'ok': False, 'reason': 'database probe failed'}))
 """
 
@@ -798,12 +859,14 @@ class Host(Endpoint):
         candidate,
         tag=tag,
         backup=pending['backup'],
+        **self.widget_receipt(pending),
         tier0_skip=pending['tier0_skip'],
         rollback_backup=pending['rollback_backup'],
       )
       self.awaiting = (pending, installed, {'snapshot': dest.name})
     result = dict(
       state='reconciliation-plan' if dry else 'reconciled',
+      **self.widget_receipt(pending),
       dry_run=dry,
       commit=candidate['commit'],
       tree=candidate['tree'],
@@ -832,6 +895,7 @@ class Host(Endpoint):
       need(pending.get('operation') == 'deploy', 'unfinished cutover; inspect pending record and use rollback')
       return {
         'state': 'recover',
+        **self.widget_receipt(pending),
         'pin': {key: pending[key] for key in ('commit', 'tree', 'tag')},
         'dry_run': dry,
         'worker_user': self.worker_user,
@@ -906,7 +970,7 @@ class Host(Endpoint):
       str(self.target_python),
       '-I',
       '-c',
-      'import os,sys;os.chmod(sys.argv[1],0o640)',
+      BACKUP_MODE,
       str(self.backup_path),
     ]
     self.build_cmd = [
@@ -1060,12 +1124,28 @@ class Host(Endpoint):
       *self.overlays,
     ]
 
+  @staticmethod
+  def widget_receipt(record):
+    # Preserve the service-account probe's result even if the operator cannot list backups.
+    if record.get('widget_archive'):
+      return {'widget_archive': record['widget_archive']}
+    if record.get('backup'):
+      sibling = Path(record['backup'] + '.widgets.zip')
+      try:
+        if sibling.is_file():
+          return {'widget_archive': str(sibling)}
+      except PermissionError:
+        pass
+    return {}
+
   def recovery_message(self, error, dest, current, previous):
     try:
       live_schema = self.probe('schema', self.db)['schema']
     except (OSError, ValueError, TypeError):
       live_schema = 'unreadable'
     backup = current.get('backup')
+    archive = self.widget_receipt(current).get('widget_archive')
+    sidecar = f'Keep the widget archive alongside the backup: {archive}. ' if archive else ''
     steps = []
     if backup:
       steps.append(
@@ -1078,7 +1158,7 @@ class Host(Endpoint):
       f'{error}; database not restored. Live schema {live_schema}, '
       f"previous {previous['schema']}, candidate {current['schema']}. "
       f'Pending record location: {self.pending}. Release backup: {backup or "none recorded"}. '
-      'Operator restore only: stop the service, inspect the database and select a verified recovery point '
+      f'{sidecar}Operator restore only: stop the service, inspect the database and select a verified recovery point '
       'before running recovery commands on the target:\n'
       + '\n'.join(map(show, steps))
       + ('' if backup else '\nNo release backup is recorded. Select a verified database recovery point.')
@@ -1192,6 +1272,7 @@ class Host(Endpoint):
         commands.append(self.env_command())
       return {
         'state': 'rollback-plan',
+        **self.widget_receipt(current),
         'dry_run': True,
         'commit': previous['commit'],
         'tree': previous['tree'],
@@ -1201,6 +1282,7 @@ class Host(Endpoint):
     count = self.restore(current, dest, previous) if replace else self.verify_committed(previous)
     return {
       'state': 'rolled-back',
+      **self.widget_receipt(current),
       'commit': previous['commit'],
       'tree': previous['tree'],
       'static_files': count,
@@ -1211,10 +1293,11 @@ class Host(Endpoint):
 
   def deploy(self, archive, digest):
     need(not self.dry and self.state in ('install', 'verify'), 'missing live deployment plan')
-    candidate, backup = self.candidate, None
+    candidate, backup, widgets = self.candidate, None, {}
     if self.state == 'verify':
       count = self.verify_committed(candidate)
       backup = self.old.get('backup')
+      widgets = self.widget_receipt(self.old)
     else:
       self.releases_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
       self.work.mkdir(mode=0o700, exist_ok=False)
@@ -1227,7 +1310,8 @@ class Host(Endpoint):
       if not self.tier0:
         command(self.backup_cmd)
         command(self.mode_cmd)
-        self.probe('check', self.backup_path, self.from_state['schema'], self.data_dir / 'avatars')
+        checked = self.probe('check', self.backup_path, self.from_state['schema'], self.data_dir / 'avatars')
+        widgets = self.widget_receipt(checked)
         backup = str(self.backup_path)
       if candidate['schema'] != self.from_state['schema']:
         migrated = self.work / 'migration' / 'check.sqlite'
@@ -1241,7 +1325,7 @@ class Host(Endpoint):
       need(len(list((self.work / 'wheels').glob('*.whl'))) == 1, 'build must produce exactly one wheel')
       dest = self.snapshot()
       installed = dict(
-        candidate, tag=self.tag, backup=backup, tier0_skip=self.tier0, rollback_backup=self.previous_backup
+        candidate, tag=self.tag, backup=backup, tier0_skip=self.tier0, rollback_backup=self.previous_backup, **widgets
       )
       pending = dict(installed, operation='deploy', snapshot=dest.name, previous_active=read_json(self.active))
       atomic_json(self.pending, pending)
@@ -1272,6 +1356,7 @@ class Host(Endpoint):
       'tree': candidate['tree'],
       'tag': self.tag,
       'backup': backup,
+      **widgets,
       'tier0_skip': self.old.get('tier0_skip', False) if self.state == 'verify' else self.tier0,
       'rollback_backup': self.previous_backup,
       'health': 'ok',

@@ -115,6 +115,7 @@ $('login-form').addEventListener('submit', async (ev) => {
       $('login-notice').hidden = false;
       return;
     }
+    window.LyraBrand?.bumpAuth?.();            // Task #340: another tab's pending boot preload is now stale
     const entry = state === 'owner' ? '/' : '/guest';
     if (location.pathname !== entry || location.hash || new URL(location.href).searchParams.has('invite'))
       history.replaceState(null, '', entry);

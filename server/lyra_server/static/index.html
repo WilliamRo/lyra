@@ -8,28 +8,38 @@
 <meta name="theme-color" content="#18191c" media="(prefers-color-scheme: dark)">
 <title>Lyra</title>
 <link rel="icon" href="/static/favicon.svg?v=8fdc0856" type="image/svg+xml">
-<script src="/static/brand.js?v=a07e9e19"></script>
+<script src="/static/brand.js?v=58836481"></script>
 <link rel="stylesheet" href="/static/markdown.css?v=973e5250">
 <link rel="stylesheet" href="/static/avatar.css?v=dc1b801d">
 <link rel="stylesheet" href="/static/lifecycle.css?v=bdd0d6ad">
 <link rel="stylesheet" href="/static/reactions.css?v=f3b1bdec">
-<link rel="stylesheet" href="/static/app.css?v=229a76b9">
-<script src="/static/lazy.js?v=a1692f0c" defer></script>
+<link rel="stylesheet" href="/static/app.css?v=ba22ca00">
+<script src="/static/lazy.js?v=cbbf5fe9" defer></script>
 <script src="/static/markdown.js?v=feeee5e8" defer></script>
 <script src="/static/store.js?v=910884ae" defer></script>
-<script src="/static/avatar.js?v=ebf2c600" defer></script>
+<script src="/static/avatar.js?v=90051284" defer></script>
 <script src="/static/lifecycle.js?v=4d4ba0ae" defer></script>
-<script src="/static/board.js?v=c887b581" defer></script>
+<script src="/static/board.js?v=268cacc2" defer></script>
 <script src="/static/reactions.js?v=0fac4c55" defer></script>
 <script src="/static/favorites.js?v=a8656b02" defer></script>
 <script src="/static/select.js?v=ca871d8b" defer></script>
 <script src="/static/hash-chips.js?v=9f9f22ed" defer></script>
 <script src="/static/recent-views.js?v=447f96e6" defer></script>
 <script src="/static/tooltip.js?v=0342dc13" defer></script>
-<script src="/static/app.js?v=2e03fe2e" defer></script>
+<script src="/static/app.js?v=b407ed27" defer></script>
 </head>
 <body>
 <div id="app">
+  <div id="boot-shell" class="boot-shell" aria-hidden="true">
+    <div class="boot-topbar"><div class="boot-brand"></div><div class="boot-bars"><span class="skel-bar w-40"></span></div></div>
+    <div class="boot-layout">
+      <div class="boot-card boot-sidebar"><div class="boot-bars"><span class="skel-bar w-60"></span><span class="skel-bar w-85"></span><span class="skel-bar w-70"></span><span class="skel-bar w-85"></span><span class="skel-bar w-55"></span></div></div>
+      <div class="boot-chats">
+        <div class="boot-card boot-conv-list"><div class="boot-bars"><span class="skel-bar w-70"></span><span class="skel-bar w-85"></span><span class="skel-bar w-60"></span><span class="skel-bar w-85"></span><span class="skel-bar w-45"></span><span class="skel-bar w-70"></span></div></div>
+        <div class="boot-card boot-thread"><div class="boot-bars"><span class="skel-bar w-40"></span><span class="skel-bar w-85"></span><span class="skel-bar w-70"></span><span class="skel-bar w-55"></span><span class="skel-bar w-85"></span></div></div>
+      </div>
+    </div>
+  </div>
   <section id="login" class="login" hidden>
     <div class="login-layout">
       <form id="login-form" class="login-card" autocomplete="on">
@@ -609,52 +619,90 @@ To use the board from other devices on your LAN or the web later, follow deploy/
 
   <dialog id="project-dialog" class="sheet form-sheet" aria-labelledby="project-dialog-title">
     <form id="project-form" class="sheet-form">
-      <h2 id="project-dialog-title" class="pane-title">New project</h2>
-      <label>Name <input id="pf-name" required maxlength="120" autocomplete="off"></label>
-      <div id="pf-avatar-row" class="pf-avatar" hidden>
-        <span id="pf-avatar-face" class="pf-avatar-face" aria-hidden="true"></span>
-        <span class="pf-avatar-text"><span class="pf-avatar-label">Avatar</span>
-          <span id="pf-avatar-note" class="muted note">Saved on its own, apart from this form.</span></span>
-        <button id="pf-avatar" type="button" class="ghost" aria-describedby="pf-avatar-note">Change avatar…</button>
+      <header class="tf-head">
+        <div class="tf-head-top"><h2 id="project-dialog-title" class="pane-title">New project</h2></div>
+        <div class="seg tf-tabs" role="tablist" aria-label="Editor sections">
+          <button type="button" class="seg-btn" role="tab" id="pf-tab-details" aria-controls="pf-panel-details" aria-selected="true">Details</button>
+          <button type="button" class="seg-btn" role="tab" id="pf-tab-agents" aria-controls="pf-panel-agents" aria-selected="false" tabindex="-1">Agents <span id="pf-agent-count" class="tf-count" aria-hidden="true"></span><span id="pf-agent-sr" class="sr-only"></span></button>
+        </div>
+      </header>
+      <div class="tf-panels">
+        <div role="tabpanel" id="pf-panel-details" aria-labelledby="pf-tab-details">
+          <div class="tf-pair">
+            <label>Name <input id="pf-name" required maxlength="120" autocomplete="off"></label>
+            <label>Status <select id="pf-status"></select></label>
+          </div>
+          <div id="pf-avatar-row" class="pf-avatar" hidden>
+            <span id="pf-avatar-face" class="pf-avatar-face" aria-hidden="true"></span>
+            <span class="pf-avatar-text"><span class="pf-avatar-label">Avatar</span>
+              <span id="pf-avatar-note" class="muted note">Saved on its own, apart from this form.</span></span>
+            <button id="pf-avatar" type="button" class="ghost" aria-describedby="pf-avatar-note">Change avatar…</button>
+          </div>
+          <label>Description <textarea id="pf-desc" rows="3"></textarea></label>
+          <section id="pf-watchdog" class="wd-section" hidden></section>
+        </div>
+        <div role="tabpanel" id="pf-panel-agents" aria-labelledby="pf-tab-agents" inert>
+          <section id="pf-members" class="member-picker" aria-label="Members and project manager"></section>
+        </div>
       </div>
-      <label>Description <textarea id="pf-desc" rows="3"></textarea></label>
-      <div class="form-row">
-        <label>Status <select id="pf-status"></select></label>
-      </div>
-      <section id="pf-members" class="member-picker" aria-label="Members and project manager"></section>
-      <section id="pf-watchdog" class="wd-section" hidden></section>
-      <p id="pf-error" class="error" role="alert"></p>
-      <div class="sheet-actions">
-        <button type="button" class="ghost" data-close>Cancel</button>
-        <button type="submit" class="primary" id="pf-submit">Create project</button>
+      <div class="tf-foot">
+        <p id="pf-error" class="error" role="alert"></p>
+        <div class="sheet-actions">
+          <button type="button" class="ghost" data-close>Cancel</button>
+          <button type="submit" class="primary" id="pf-submit">Create project</button>
+        </div>
       </div>
     </form>
   </dialog>
 
   <dialog id="task-dialog" class="sheet form-sheet" aria-labelledby="task-dialog-title">
     <form id="task-form" class="sheet-form">
-      <h2 id="task-dialog-title" class="pane-title">New task</h2>
-      <p id="tf-project" class="muted"></p>
-      <label>Title <input id="tf-title" required maxlength="200" autocomplete="off"></label>
-      <label>Description <textarea id="tf-desc" rows="3"></textarea></label>
-      <div class="form-row">
-        <label>Status <select id="tf-status"></select></label>
-        <label>Priority <select id="tf-priority"></select></label>
+      <header class="tf-head">
+        <div class="tf-head-top">
+          <h2 id="task-dialog-title" class="pane-title">New task</h2>
+          <p id="tf-project" class="tf-proj"></p>
+        </div>
+        <div class="seg tf-tabs" role="tablist" aria-label="Editor sections">
+          <button type="button" class="seg-btn" role="tab" id="tf-tab-details" aria-controls="tf-panel-details" aria-selected="true">Details</button>
+          <button type="button" class="seg-btn" role="tab" id="tf-tab-agents" aria-controls="tf-panel-agents" aria-selected="false" tabindex="-1">Agents <span id="tf-agent-count" class="tf-count" aria-hidden="true"></span><span id="tf-agent-sr" class="sr-only"></span></button>
+        </div>
+      </header>
+      <div class="tf-panels">
+        <div role="tabpanel" id="tf-panel-details" aria-labelledby="tf-tab-details">
+          <label>Title <input id="tf-title" required maxlength="200" autocomplete="off"></label>
+          <label>Description <textarea id="tf-desc" rows="3"></textarea></label>
+          <div class="tf-meta">
+            <div class="tf-typecell"><span id="tf-type-label">Type</span>
+              <input type="hidden" id="tf-kind" value="task">
+              <div id="tf-type" class="seg tf-type" role="group" aria-labelledby="tf-type-label">
+                <button type="button" class="seg-btn" data-kind="task" aria-pressed="true">Task</button>
+                <button type="button" class="seg-btn" data-kind="thread" aria-pressed="false">Thread</button>
+              </div>
+            </div>
+            <label class="tf-statuscell">Status <select id="tf-status"></select></label>
+            <label id="tf-priority-wrap">Priority <select id="tf-priority"></select></label>
+          </div>
+          <label id="tf-blocked-wrap" hidden>Blocked because <input id="tf-blocked" maxlength="400" autocomplete="off"
+                 placeholder="Waiting on credentials from IT"></label>
+          <section id="tf-convert-note" class="tf-convert-note" hidden></section>
+          <section id="tf-watchdog" class="wd-section" hidden></section>
+        </div>
+        <div role="tabpanel" id="tf-panel-agents" aria-labelledby="tf-tab-agents" inert>
+          <section id="tf-assignees" class="member-picker" aria-label="Assignees and leader"></section>
+        </div>
       </div>
-      <label id="tf-blocked-wrap" hidden>Blocked because <input id="tf-blocked" maxlength="400" autocomplete="off"
-             placeholder="Waiting on credentials from IT"></label>
-      <section id="tf-assignees" class="member-picker" aria-label="Assignees and leader"></section>
-      <section id="tf-watchdog" class="wd-section" hidden></section>
       <section id="tf-conflict" class="conflict" role="alert" aria-labelledby="tf-conflict-title" hidden>
         <h3 id="tf-conflict-title">Someone else changed this task</h3>
         <p class="muted note">Your edits are still in the form. Their latest version is below. Save again to replace it with yours, or use theirs.</p>
         <dl id="tf-conflict-fields" class="kv"></dl>
         <button id="tf-use-latest" type="button" class="ghost">Use their version</button>
       </section>
-      <p id="tf-error" class="error" role="alert"></p>
-      <div class="sheet-actions">
-        <button type="button" class="ghost" data-close>Cancel</button>
-        <button type="submit" class="primary" id="tf-submit">Create task</button>
+      <div class="tf-foot">
+        <p id="tf-error" class="error" role="alert"></p>
+        <div class="sheet-actions">
+          <button type="button" class="ghost" data-close>Cancel</button>
+          <button type="submit" class="primary" id="tf-submit">Create task</button>
+        </div>
       </div>
     </form>
   </dialog>

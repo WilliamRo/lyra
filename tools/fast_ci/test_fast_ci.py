@@ -22,7 +22,10 @@ from fast_ci import checks, config, refs, report, sandbox  # noqa: E402
 from fast_ci.gitcache import GitCache, GitError  # noqa: E402
 from fast_ci.runner import Executor, summarize  # noqa: E402
 from fast_ci.scrub import Scrubber, clip_bytes  # noqa: E402
-from fast_ci.service import Job, Service  # noqa: E402
+if os.name == 'posix':  # The service takes a POSIX file lock. Timing and reporting tests also run on Windows.
+  from fast_ci.service import Job, Service  # noqa: E402
+
+requires_posix = unittest.skipUnless(os.name == 'posix', 'requires POSIX service, process or filesystem semantics')
 
 SHA_A, SHA_B, SHA_C = 'a' * 40, 'b' * 40, 'c' * 40
 PATTERNS = ['main', 'tasks/*', 'train/*']
@@ -39,13 +42,17 @@ def base_config(**over):
 class ConfigTests(unittest.TestCase):
   def test_defaults_and_validation(self):
     cfg = base_config()
-    self.assertEqual((cfg['poll_interval_sec'], cfg['step_timeout_sec'], cfg['run_timeout_sec']), (20, 120, 300))
+    self.assertEqual((cfg['poll_interval_sec'], cfg['step_timeout_sec'], cfg['run_timeout_sec']), (20, 120, 480))
+    self.assertEqual(cfg['suite_timeout_sec'], {'server': 240, 'legatus': 240})
+    self.assertEqual(base_config(run_timeout_sec=180)['suite_timeout_sec'], {'server': 180, 'legatus': 180})
     self.assertEqual(cfg['branch_patterns'], PATTERNS)
     for bad in ({'server_url': 'http://lyra.example.org'}, {'server_url': 'ftp://x'}, {'git_url': 'http://lyra.example.org/g'},
-                {'poll_interval_sec': 1}, {'step_timeout_sec': 400}, {'network_isolation': 'maybe'},
+                {'poll_interval_sec': 1}, {'step_timeout_sec': 400, 'run_timeout_sec': 300}, {'network_isolation': 'maybe'},
                 {'branch_patterns': ['tasks/*/x']}, {'branch_patterns': ['*']}, {'shards': {'server': 0}},
                 {'state_dir': 'relative'}, {'known_flaky': 'x'}, {'install_dir': ''},
-                {'suite_timeout_sec': {'legatus': 5}}, {'suite_timeout_sec': {'nope': 60}}, {'suite_timeout_sec': {'server': 301}},
+                {'suite_timeout_sec': {'legatus': 5}}, {'suite_timeout_sec': {'nope': 60}},
+                {'suite_timeout_sec': {'server': 301}, 'run_timeout_sec': 300},
+                {'step_timeout_sec': 481}, {'suite_timeout_sec': {'server': 481}},
                 {'suite_timeout_sec': 'x'}):
       with self.subTest(bad=bad):
         with self.assertRaises(config.ConfigError):
@@ -63,6 +70,7 @@ class ConfigTests(unittest.TestCase):
     self.assertEqual(config.validate({**raw, 'allow_unsandboxed': True})['network_isolation'], 'off')
     self.assertEqual(config.validate({k: v for k, v in raw.items() if k != 'network_isolation'})['network_isolation'], 'required')
 
+  @requires_posix
   def test_what_tests_can_see_never_overlaps_what_they_must_not(self):
     self.assertEqual(base_config()['work_dir'], '/var/lib/fast-ci-work', 'a sibling of the state folder, never inside it')
     for bad in ({'work_dir': '/var/lib/fast-ci/work'},                     # inside the state folder
@@ -91,6 +99,8 @@ class ConfigTests(unittest.TestCase):
     raw = json.loads((Path(__file__).parent / 'config.example.json').read_text())
     self.assertEqual(config.validate(raw)['network_isolation'], 'required')
     self.assertEqual(raw['hidden_paths'], ['/etc/fast-ci'])
+    for key in ('step_timeout_sec', 'run_timeout_sec', 'suite_timeout_sec'):
+      self.assertEqual(raw[key], config.DEFAULTS[key])
 
 
 class RefTests(unittest.TestCase):
@@ -143,6 +153,33 @@ class RoutingTests(unittest.TestCase):
     self.assertEqual(checks.shard([], 4), [])
     self.assertEqual(checks.shard([1, 2], 9), [[1], [2]])
 
+  def test_server_shards_cover_mixed_class_and_method_targets_once(self):
+    sizes = {'test_board_e2e.Browser': 293, 'test_release_cli.ReleaseTests': 42,
+             'test_mcp.Events': 8, 'test_server.Large': 101, 'test_server.Small': 3}
+    classes = {cls: [f'{cls}.test_{i:03d}' for i in range(size)] for cls, size in sizes.items()}
+    ids = [test for methods in classes.values() for test in methods]
+    for n in (1, 2, 4, 6, 32):
+      with self.subTest(n=n):
+        groups = checks.server_shards(ids, n)
+        self.assertEqual(groups, checks.server_shards(reversed(ids), n))
+        self.assertEqual(len(groups), n)
+        targets = [target for group in groups for target in group]
+        self.assertCountEqual([test for target in targets for test in classes.get(target, [target])], ids)
+        self.assertIn('test_board_e2e.Browser', targets)
+        self.assertIn('test_server.Small', targets)
+        for group in groups:
+          self.assertEqual(group, sorted(group))
+    self.assertEqual(checks.server_shards([], 4), [])
+
+  def test_server_shards_spread_large_and_expensive_classes(self):
+    for cls, count in (('test_server.Large', 101), ('test_release_cli.ReleaseTests', 42), ('test_mcp.Events', 8)):
+      with self.subTest(cls=cls):
+        ids = [f'{cls}.test_{i}' for i in range(count)]
+        groups = checks.server_shards(ids, 4)
+        self.assertEqual(len(groups), 4)
+        self.assertCountEqual([test for group in groups for test in group], ids)
+        self.assertLessEqual(max(map(len, groups)) - min(map(len, groups)), 1)
+
   def test_test_output_helpers(self):
     out = ('..\nFAIL: test_x (mod.Cls.test_x)\nTraceback...\nERROR: test_y (mod.Other.test_y) [sub]\nRan 12 tests in 1.0s\n'
            'FAILED (failures=1)\n')
@@ -150,6 +187,96 @@ class RoutingTests(unittest.TestCase):
     self.assertEqual(checks.tests_ran(out + 'Ran 3 test in 0.1s\n'), 15)
     self.assertTrue(checks.failure_excerpt(out).startswith('FAIL: test_x'))
     self.assertEqual(checks.failure_excerpt('a\nb\nc'), 'a\nb\nc')
+
+
+class ShardTimingTests(unittest.TestCase):
+  def setUp(self):
+    self.ctx = mock.Mock(wt=REPO, python=sys.executable, cancel=None)
+    self.ctx.scrub.side_effect = lambda text: text.replace('private', '<removed>')
+    self.ctx.cfg = {'shards': {'server': 2, 'legatus': 2}, 'known_flaky': []}
+    self.ctx.sandbox_shard_env.return_value = {}
+    self.checks = checks.Checks(self.ctx)
+
+  def test_discovery_is_reported_but_does_not_consume_the_shard_budget(self):
+    for suite in ('server', 'legatus'):
+      with self.subTest(suite=suite), tempfile.TemporaryDirectory() as tmp:
+        self.ctx.sandbox.tmp = Path(tmp)
+        (Path(tmp) / f'{suite}-test-ids.json').write_text(json.dumps({
+          'ids': ['mod.A.test_x', 'mod.B.test_y'], 'broken': []}))
+        self.ctx.timeout.side_effect = lambda name=None: 120 if name == suite else 30
+        self.ctx.sandbox.run.return_value = sandbox.StepResult([], 0, '', 7.25)
+        self.ctx.sandbox.run_many.return_value = [
+          sandbox.StepResult([], 0, 'Ran 1 test in 1s', t) for t in (3.5, 118)]
+        outcome = getattr(self.checks, suite + '_suite')()
+        self.assertEqual(self.ctx.sandbox.run.call_args.args[2], 30)
+        self.assertEqual(self.ctx.sandbox.run_many.call_args.args[2], 120)
+        self.assertEqual(outcome.state, 'passed')
+        self.assertIn('2 tests in 2 shards', outcome.excerpt)
+        self.assertIn('discovery: 7.25s, shard 0: 3.50s, shard 1: 118.00s', outcome.excerpt)
+
+  def test_server_shard_can_import_siblings_before_any_other_test_runs(self):
+    ids = [f'test_release_cli.Release.test_{i}' for i in range(8)]
+    with mock.patch.object(self.checks, 'list_test_ids', return_value=(ids, None, 0)), \
+         mock.patch.object(self.checks, 'run_shards') as run:
+      self.checks.server_suite()
+    _, _, argvs, cwd, envs = run.call_args.args
+    self.assertEqual(cwd, REPO)
+    self.assertCountEqual([name for argv in argvs for name in argv[4:]], ['server.tests.' + test for test in ids])
+    for env in [*envs.values(), run.call_args.kwargs['env']]:
+      self.assertEqual(env['PYTHONPATH'].split(os.pathsep), [str(REPO / 'server'), str(REPO / 'server' / 'tests')])
+
+  def test_discovery_timeout_has_no_shard(self):
+    self.ctx.sandbox.tmp = REPO
+    self.ctx.sandbox.run.return_value = sandbox.StepResult([], 1, 'private', 30, timed_out=True)
+    out = self.checks.server_suite()
+    self.assertEqual(out.state, 'error')
+    self.assertIn('discovery: 30.00s', out.excerpt)
+    self.assertNotIn('private', out.excerpt)
+    self.ctx.sandbox.run_many.assert_not_called()
+
+  def test_shard_exit_times_and_timeout_attribution_are_independent(self):
+    # The slow first child must not mask a sibling that already failed or one that passed.
+    sb = sandbox.Sandbox.__new__(sandbox.Sandbox)
+    clock = mock.Mock()
+    clock.monotonic.return_value = 0
+
+    def advance(seconds):
+      clock.monotonic.return_value += seconds
+
+    def start(argv, cwd, env):
+      end, status = argv
+      proc, cap = mock.Mock(), mock.Mock()
+      proc.returncode = status
+      proc.poll.side_effect = lambda: status if clock.monotonic() >= end else None
+      cap.text.return_value = 'private'
+      return proc, cap
+
+    clock.sleep.side_effect = advance
+    sb.start = start
+    with mock.patch.object(sandbox, 'time', clock), mock.patch.object(sandbox, 'kill_tree') as kill:
+      results = sb.run_many([(200, -1), (0.15, 1), (0.25, 0)], REPO, 120, None)
+    kill.assert_called_once()
+    self.assertEqual([r.timed_out for r in results], [True, False, False])
+    self.assertEqual([round(r.seconds, 2) for r in results], [120, 0.2, 0.3])
+    out = self.checks.combine(results, 'in 3 shards', 5)
+    self.assertEqual(out.state, 'error')
+    self.assertIn('shard 0 timed out', out.excerpt)
+    self.assertIn('shard 0: 120.00s, shard 1: 0.20s, shard 2: 0.30s', out.excerpt)
+    self.assertNotIn('private', out.excerpt)
+
+  def test_failed_and_flaky_excerpts_keep_timings_and_scrub_output(self):
+    failed = sandbox.StepResult([], 1, 'FAIL: test_x (mod.A.test_x)\nprivate', 5)
+    self.ctx.sandbox.run_many.return_value = [failed]
+    out = self.checks.run_shards('server', 1, [[]], REPO, {})
+    self.assertEqual(out.state, 'failed')
+    self.assertIn('shard 0 failed', out.excerpt)
+    self.assertNotIn('private', out.excerpt)
+    self.ctx.cfg['known_flaky'] = ['mod.A.test_x']
+    self.ctx.sandbox.run.return_value = sandbox.StepResult([], 0, '', 2)
+    retry = self.checks.run_shards('server', 1, [[]], REPO, {})
+    self.assertEqual(retry.state, 'flaky')
+    for result in (out, retry):
+      self.assertIn('discovery: 1.00s, shard 0: 5.00s', result.excerpt)
 
 
 class PlanOrderTests(unittest.TestCase):
@@ -362,6 +489,7 @@ class FakeExecutor:
     return state, [], run_id
 
 
+@requires_posix
 class ServiceBase(unittest.TestCase):
   def setUp(self):
     self.tmp = Path(tempfile.mkdtemp(prefix='fastci-test-'))
@@ -572,6 +700,7 @@ def git(cwd, *args):
                  capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
 
+@requires_posix
 class RemoteBase(unittest.TestCase):
   scrubber = None
 
@@ -817,6 +946,7 @@ class EndToEndTests(RemoteBase):
     del job
 
 
+@requires_posix
 class EntryPointTests(unittest.TestCase):
   def make(self, **over):
     tmp = Path(tempfile.mkdtemp(prefix='fastci-main-'))
@@ -870,6 +1000,7 @@ class EntryPointTests(unittest.TestCase):
 
 
 class SandboxTests(unittest.TestCase):
+  @requires_posix
   def test_commands_get_a_minimal_environment_and_a_throwaway_home(self):
     tmp = Path(tempfile.mkdtemp(prefix='fastci-sb-'))
     self.addCleanup(shutil.rmtree, tmp, True)
@@ -885,6 +1016,7 @@ class SandboxTests(unittest.TestCase):
     self.addCleanup(sb.cleanup)
     self.assertEqual(env['PATH'], base_config()['path'])
 
+  @requires_posix
   def test_isolation_wraps_the_command_in_namespaces_and_hides_the_secrets(self):
     tmp = Path(tempfile.mkdtemp(prefix='fastci-sb-'))
     self.addCleanup(shutil.rmtree, tmp, True)
@@ -942,6 +1074,7 @@ class SandboxTests(unittest.TestCase):
     self.assertNotIn(os.path.realpath(tmp / 'absent'), hidden, 'something that does not exist has nothing to hide')
     self.assertEqual(config.ALWAYS_HIDDEN, ('/run',))
 
+  @requires_posix
   def test_a_scratch_folder_inside_something_hidden_is_refused(self):
     tmp = Path(tempfile.mkdtemp(prefix='fastci-sb-'))
     self.addCleanup(shutil.rmtree, tmp, True)
@@ -952,6 +1085,7 @@ class SandboxTests(unittest.TestCase):
     with self.assertRaises(RuntimeError):
       sandbox.Sandbox(cfg, tmp / 'work' / 'run', isolate=True)
 
+  @requires_posix
   def test_removing_a_tree_a_test_made_unreadable_works_and_never_follows_links(self):
     tmp = Path(tempfile.mkdtemp(prefix='fastci-rm-'))
     self.addCleanup(shutil.rmtree, tmp, True)
@@ -968,6 +1102,7 @@ class SandboxTests(unittest.TestCase):
     self.assertFalse(tree.exists())
     self.assertEqual(os.stat(outside).st_mode & 0o777, 0o755, 'a link out of the tree is left alone')
 
+  @requires_posix
   def test_output_is_capped_to_its_tail(self):
     tmp = Path(tempfile.mkdtemp(prefix='fastci-sb-'))
     self.addCleanup(shutil.rmtree, tmp, True)
@@ -994,6 +1129,7 @@ class SandboxTests(unittest.TestCase):
     self.assertIn('BLOCKED', res.output)
 
 
+@requires_posix
 class ProcessIsGoneTests(unittest.TestCase):
   def test_a_live_child_is_not_gone_and_a_killed_unreaped_child_is(self):
     live = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
@@ -1066,6 +1202,7 @@ class GitTimeoutTests(unittest.TestCase):
     self.cache = GitCache(self.cfg, self.tmp / 'state')
     (self.tmp / 'state' / 'cache.git').mkdir()
 
+  @requires_posix
   def test_a_timeout_is_a_git_error_that_names_the_command_and_ends_the_whole_process_group(self):
     t0 = time.time()
     with self.assertRaises(GitError) as ctx:
@@ -1078,6 +1215,7 @@ class GitTimeoutTests(unittest.TestCase):
       time.sleep(0.05)
     self.assertTrue(process_is_gone(child), 'the helper the git command started was killed with it')
 
+  @requires_posix
   def test_the_timeouts_of_ls_remote_and_fetch_come_from_the_configuration(self):
     self.cfg['ls_remote_timeout_sec'] = 1
     with self.assertRaises(GitError) as ctx:
@@ -1280,6 +1418,7 @@ class RecordingKernel:
       raise OSError(1, 'Operation not permitted', 'capset')
 
 
+@requires_posix
 class LauncherTests(unittest.TestCase):
   def setUp(self):
     self.exec = load_helper('sandbox_exec')
@@ -1479,6 +1618,7 @@ class ProbeTests(unittest.TestCase):
         self.probe.capabilities = lambda status=status: status
         self.assertEqual(len(self.problems(self.probe.check_capabilities, {})), expected)
 
+  @requires_posix
   def test_the_read_only_install_and_the_writable_scratch_are_both_checked(self):
     scratch, install = self.tmp / 'scratch', self.tmp / 'install'
     scratch.mkdir(), install.mkdir()
@@ -1489,6 +1629,7 @@ class ProbeTests(unittest.TestCase):
       self.assertEqual(self.problems(self.probe.check_writable, str(scratch), [str(install)]), [])
     self.assertTrue(any('not writable' in p for p in self.problems(self.probe.check_writable, str(self.tmp / 'missing'), [])))
 
+  @requires_posix  # sandbox_probe loads libc via ctypes.CDLL(None).
   def test_run_for_real_it_reports_json_and_never_crashes_even_where_nothing_is_isolated(self):
     spec = {'hidden': [{'path': str(self.tmp), 'kind': 'dir'}], 'canary': str(self.tmp / 'x'), 'scratch': str(self.tmp / 's'),
             'readonly': []}
@@ -1501,6 +1642,7 @@ class ProbeTests(unittest.TestCase):
     self.assertTrue(any('first process' in p or 'could not run' in p for p in report_['problems']), report_['problems'])
 
 
+@requires_posix
 class IsolationCheckPlumbingTests(unittest.TestCase):
   """isolation_check around a stand-in probe: what it hands the probe, how it reads the verdict, what it leaves behind.
   (The probe itself, and the namespaces, are tried for real in RealSandboxTests on Linux.)"""

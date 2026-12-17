@@ -3401,7 +3401,7 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 46)
+      self.assertEqual(SCHEMA_VERSION, 48)
       self.assertIn('name', [r['name'] for r in db.all('PRAGMA table_info(pools)')])
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_memory_revisions'"))
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_diary'"))
@@ -5924,7 +5924,7 @@ class CurrentWorkTests(ServerCase):
     turn(a, True)
     w = work(a.pid)
     self.assertEqual((w['kind'], w['message_id'], w['conversation_id'], w['task'], w['project']),
-                     ('task', m1['id'], task['conversation_id'], {'id': task['id'], 'title': 'Draw the map'},
+                     ('task', m1['id'], task['conversation_id'], {'id': task['id'], 'kind': 'task', 'title': 'Draw the map'},
                       {'id': project['id'], 'name': 'Work map'}))
     self.assertEqual(w['from']['kind'], 'owner')
     # iii. A newer direct message from the owner, handed over mid-turn: replying, with the message to open.
@@ -6697,7 +6697,7 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 46)
+        self.assertEqual(SCHEMA_VERSION, 48)
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_mentions'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_message_mentions_principal'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_guest_projects_project'"))
@@ -7050,8 +7050,16 @@ class StageFiveHSenateTests(ServerCase):
     # What stage5-live runs before Stage 5H: a Consul, projects with avatars (preset and picture), a task
     # timeline with workers and a handoff, and messages, but no role_policies.
     from lyra_server.db import Database
-    o = self.owner()
-    c, pm, dev, qa = [self.agent(o, 'prod-' + h) for h in ('c', 'pm', 'dev', 'qa')]
+    # The snapshot must contain exactly this roster even if another Senate test ran first.
+    # Use the normal HTTP fixture with its own class attributes, including the DB and clock.
+    class SnapshotServer(ServerCase):
+      pass
+
+    SnapshotServer.setUpClass()
+    self.addCleanup(SnapshotServer.tearDownClass)
+    source = SnapshotServer()
+    o = source.owner()
+    c, pm, dev, qa = [source.agent(o, 'prod-' + h) for h in ('c', 'pm', 'dev', 'qa')]
     self.seat_consul(o, c.pid)
     preset = {'icon': 'gem', 'color': '#2563EB'}
     proj = self.api(o, 'POST', 'projects', {'name': 'Prod project', 'pm_principal_id': pm.pid,
@@ -7065,7 +7073,7 @@ class StageFiveHSenateTests(ServerCase):
     self.api(dev, 'POST', 'messages', {'to': qa.pid, 'body': 'over to you'})
     with tempfile.TemporaryDirectory(dir=os.environ.get('LYRA_TEST_TMP')) as d:
       snap, restored = Path(d) / 'backup.sqlite', Path(d) / 'restore' / 'lyra.sqlite'
-      backup.backup(self.settings.db_path, out=snap)
+      backup.backup(source.settings.db_path, out=snap)
       backup.restore(snap, restored)
       tables_sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('meta', 'role_policies') ORDER BY name"
 
@@ -9434,7 +9442,7 @@ class AccountPoolRenameTests(ServerCase):
       self.assertEqual(pre['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 46)
+        self.assertEqual(SCHEMA_VERSION, 48)
         self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
         cols = [r['name'] for r in db.all('PRAGMA table_info(pools)')]
         self.assertIn('name', cols)
@@ -9607,7 +9615,7 @@ class RosterOrderTests(ServerCase):
   def test_v30_to_v31_migration_owner_prefs_and_backup(self):
     from lyra_server.db import Database
 
-    self.assertEqual(SCHEMA_VERSION, 46)
+    self.assertEqual(SCHEMA_VERSION, 48)
     self.assertIn('owner_prefs', backup.TABLES)
 
     data_dir = Path(tmpdir())

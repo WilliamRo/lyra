@@ -11,7 +11,7 @@ import threading
 import time
 import unicodedata
 
-from .attachments import attachment_view
+from .attachments import attachment_view, shell_attachment_limits
 from .db import dumps, loads
 from .events import ApiError
 from .guest_redact import MASK, for_viewer, mask_credentials, reject_secrets
@@ -453,22 +453,69 @@ class MessagingMixin:
       raise ApiError(422, 'too_many_mentions', 'mention at most two agents and no broadcast groups')
     return [h for h in mentions if h in visible]
 
+  def require_guest_post_chat(self, c, guest, cid):
+    """Check the current credential and grant under the caller's lock or transaction."""
+    if 'shell_session_hash' in guest.keys():
+      self.guest_shell_session_now(c, guest)
+      ceiling = 'read_post'
+    else:
+      ceiling = self.guest_ceiling_now(c, guest)
+    if not guest_conv_allowed(c, guest['id'], cid):
+      raise guest_not_found()
+    if not guest_chat_allowed(c, guest['id'], cid):
+      raise guest_one_way()
+    if ceiling != 'read_post':
+      raise ApiError(403, 'guest_token_read_only', 'posting is disabled')
+
+  @staticmethod
+  def _check_guest_post_limits(c, guest, cid, now):
+    count, recent, local = c.execute(
+      "SELECT count(*), sum(created_at>?), sum(created_at>? AND conversation_id=?) FROM messages "
+      "WHERE sender_id=? AND source IN ('guest_api','guest_mcp') AND created_at>?",
+      (now - 60, now - 60, cid, guest['id'], now - 3600)).fetchone()
+    if count >= 60 or (recent or 0) >= 10 or (local or 0) >= 5:
+      waits = []
+      if count >= 60:
+        oldest = c.execute(
+          "SELECT created_at FROM messages WHERE sender_id=? AND source IN ('guest_api','guest_mcp') "
+          "AND created_at>? ORDER BY created_at ASC LIMIT 1 OFFSET ?",
+          (guest['id'], now - 3600, count - 60),
+        ).fetchone()
+        if oldest:
+          waits.append(int(max(0.0, 3600 - (now - oldest[0]))) + 1)
+      if (recent or 0) >= 10:
+        oldest = c.execute(
+          "SELECT created_at FROM messages WHERE sender_id=? AND source IN ('guest_api','guest_mcp') "
+          "AND created_at>? ORDER BY created_at ASC LIMIT 1 OFFSET ?",
+          (guest['id'], now - 60, (recent or 0) - 10),
+        ).fetchone()
+        if oldest:
+          waits.append(int(max(0.0, 60 - (now - oldest[0]))) + 1)
+      if (local or 0) >= 5:
+        oldest = c.execute(
+          "SELECT created_at FROM messages WHERE sender_id=? AND source IN ('guest_api','guest_mcp') "
+          "AND created_at>? AND conversation_id=? ORDER BY created_at ASC LIMIT 1 OFFSET ?",
+          (guest['id'], now - 60, cid, (local or 0) - 5),
+        ).fetchone()
+        if oldest:
+          waits.append(int(max(0.0, 60 - (now - oldest[0]))) + 1)
+      wait = max(waits) if waits else 60
+      raise ApiError(429, 'rate_limited', 'too many Guest messages', retry_after=wait)
+
   def guest_post(self, guest, cid, data, source):
-    """Only the REST and MCP Guest allowlists call this. Never route to a DM or comment thread."""
+    """Only the REST, Shell and MCP Guest allowlists call this. Never route to a DM or comment thread."""
     with self.db.tx() as c:
-      is_shell = 'shell_session_hash' in guest.keys()
-      if is_shell:
-        self.guest_shell_session_now(c, guest)
-        ceiling = 'read_post'
-      else:
-        ceiling = self.guest_ceiling_now(c, guest)
-      if not guest_conv_allowed(c, guest['id'], cid):
-        raise guest_not_found()
-      if not guest_chat_allowed(c, guest['id'], cid):
-        raise guest_one_way()
-      if ceiling != 'read_post':
-        raise ApiError(403, 'guest_token_read_only', 'posting is disabled')
-      if set(data) - {'body', 'reply_to'} or not isinstance(data.get('body'), str):
+      self.require_guest_post_chat(c, guest, cid)
+      fields = {'body', 'reply_to'}
+      ids = []
+      if 'attachment_ids' in data and 'shell_session_hash' in guest.keys():
+        fields.add('attachment_ids')
+        ids = data['attachment_ids']
+        limit = shell_attachment_limits(self.settings)['max_attachments_per_message']
+        if not isinstance(ids, list) or len(ids) > limit:
+          raise ApiError(422, 'bad_attachment_ids', 'expected a list of attachment IDs within the limit')
+      body = data.get('body', '' if ids else None)
+      if set(data) - fields or not isinstance(body, str):
         raise ApiError(422, 'bad_body', 'expected a text body and optional reply_to')
       reply = data.get('reply_to')
       if reply is not None and (type(reply) is not int or not 0 < reply < 2**63 or not c.execute(
@@ -476,40 +523,9 @@ class MessagingMixin:
           (reply, cid)).fetchone()):
         raise guest_not_found()
       now = self.now()
-      count, recent, local = c.execute(
-        "SELECT count(*), sum(created_at>?), sum(created_at>? AND conversation_id=?) FROM messages "
-        "WHERE sender_id=? AND source IN ('guest_api','guest_mcp') AND created_at>?",
-        (now - 60, now - 60, cid, guest['id'], now - 3600)).fetchone()
-      if count >= 60 or (recent or 0) >= 10 or (local or 0) >= 5:
-        waits = []
-        if count >= 60:
-          oldest = c.execute(
-            "SELECT created_at FROM messages WHERE sender_id=? AND source IN ('guest_api','guest_mcp') "
-            "AND created_at>? ORDER BY created_at ASC LIMIT 1 OFFSET ?",
-            (guest['id'], now - 3600, count - 60),
-          ).fetchone()
-          if oldest:
-            waits.append(int(max(0.0, 3600 - (now - oldest[0]))) + 1)
-        if (recent or 0) >= 10:
-          oldest = c.execute(
-            "SELECT created_at FROM messages WHERE sender_id=? AND source IN ('guest_api','guest_mcp') "
-            "AND created_at>? ORDER BY created_at ASC LIMIT 1 OFFSET ?",
-            (guest['id'], now - 60, (recent or 0) - 10),
-          ).fetchone()
-          if oldest:
-            waits.append(int(max(0.0, 60 - (now - oldest[0]))) + 1)
-        if (local or 0) >= 5:
-          oldest = c.execute(
-            "SELECT created_at FROM messages WHERE sender_id=? AND source IN ('guest_api','guest_mcp') "
-            "AND created_at>? AND conversation_id=? ORDER BY created_at ASC LIMIT 1 OFFSET ?",
-            (guest['id'], now - 60, cid, (local or 0) - 5),
-          ).fetchone()
-          if oldest:
-            waits.append(int(max(0.0, 60 - (now - oldest[0]))) + 1)
-        wait = max(waits) if waits else 60
-        raise ApiError(429, 'rate_limited', 'too many Guest messages', retry_after=wait)
-      result = self._send_in_tx(c, guest, body=data['body'], conversation_id=cid, reply_to_id=reply,
-                                mode='queue', now=now, source=source)
+      self._check_guest_post_limits(c, guest, cid, now)
+      result = self._send_in_tx(c, guest, body=body, conversation_id=cid, reply_to_id=reply,
+                                attachment_ids=ids, mode='queue', now=now, source=source)
     return self._finish_send(result)
 
   def _check_group_limits(self, c, conv, sender, now, *, comment_thread_id=None):
@@ -807,7 +823,7 @@ class MessagingMixin:
         dup = c.execute('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?',
                         (sender['id'], client_msg_id)).fetchone()
         if dup:
-          if (dup['body'] != body or dup['conversation_id'] != conv['id']
+          if (dup['message_kind'] != 'text' or dup['body'] != body or dup['conversation_id'] != conv['id']
               or (not group_chat and dup['recipient_id'] != recipient['id'])
               or dup['reply_to_id'] != reply_to_id or dup['comment_thread_id'] != comment_thread_id):
             raise ApiError(409, 'client_msg_id_conflict',
@@ -926,7 +942,7 @@ class MessagingMixin:
         for pid in mentioned_human_ids:
           c.execute('INSERT OR IGNORE INTO message_mentions(message_id, principal_id) VALUES (?, ?)',
                     (cur.lastrowid, pid))
-        self.bind_attachments(c, ids, cur.lastrowid, sender['id'])
+        self.bind_attachments(c, ids, cur.lastrowid, sender['id'], shell='shell_session_hash' in sender.keys())
         if comment_thread_id is None:
           self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
         self._mcp_events_enqueue(c, conv['id'], cur.lastrowid, sender['id'], now, comment_thread_id)
@@ -1510,6 +1526,7 @@ class MessagingMixin:
     } if steer_ids else {})
     mask = for_viewer(self.db, viewer)
     out = []
+    widgets = self._widget_views(rows, viewer, c)
     for mid in found:
       m = rows[mid]
       dl = delivs.get(mid, [])
@@ -1522,6 +1539,7 @@ class MessagingMixin:
       st_row = steers.get(mid)
       out.append({
         'id': m['id'], 'conversation_id': m['conversation_id'],
+        'message_kind': m['message_kind'], **widgets.get(mid, {}),
         'conversation_kind': m['conversation_kind'],
         'conversation_title': m['conversation_title'],
         'project_id': m['project_id'], 'task_id': m['task_id'],
@@ -1766,7 +1784,8 @@ class MessagingMixin:
       reads = {r['conversation_id']: r for r in self._batched(
         'SELECT cv.id AS conversation_id, COALESCE(r.last_read_message_id, 0) AS cursor, '
         '(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = cv.id '
-        'AND m.comment_thread_id IS NULL AND m.id > COALESCE(r.last_read_message_id, 0) AND m.sender_id != ?) AS unread '
+        "AND m.message_kind!='widget_action' AND m.comment_thread_id IS NULL "
+        'AND m.id > COALESCE(r.last_read_message_id, 0) AND m.sender_id != ?) AS unread '
         'FROM conversations cv LEFT JOIN conversation_reads r '
         'ON r.conversation_id = cv.id AND r.principal_id = ? WHERE cv.id IN ({marks})',
         conv_ids, head=(viewer['id'], viewer['id']))}
@@ -2015,7 +2034,7 @@ class MessagingMixin:
           if viewer['kind'] != 'owner' or viewer['id'] not in (payload.get('member_ids') or ()):
             continue
 
-        if kind in ('message', 'conversation', 'comment', 'pin'):
+        if kind in ('message', 'conversation', 'comment', 'pin', 'widget', 'widget_action'):
           cid = payload.get('conversation_id')
           if cid is None and kind == 'conversation':
             cid = payload.get('id')
@@ -2492,6 +2511,13 @@ class MessagingMixin:
       c.execute('INSERT INTO delivery_attempts(message_id, lease_id, claimed_at, lease_until, recipient_id) '
                 'VALUES (?, ?, ?, ?, ?)', (cand['msg_id'], lease_id, now, until, agent['id']))
     view = self.message_view(cand['msg_id'], c=c, viewer=agent)
+    # Only the controller's actual claim gets the untrusted action data, never the public transcript.
+    if view['message_kind'] == 'widget_action':
+      payload = c.execute('SELECT a.payload_json FROM widget_actions a JOIN widget_states w '
+                          'ON w.message_id=a.widget_message_id WHERE a.action_message_id=? '
+                          "AND w.controller_principal_id=? AND a.status='pending'", (cand['msg_id'], agent['id'])).fetchone()
+      if payload:
+        view['body'] += '\nAction payload (JSON): ' + payload[0]
     view['progress_audience'] = audience(c, view['conversation_id'], view['sender']['kind'])
     if view['sender']['kind'] == 'system':
       # A host that has not announced `system_sender` knows only owner, agent and guest turns and would refuse an
@@ -2675,6 +2701,8 @@ class MessagingMixin:
         raise ApiError(403, 'not_member', 'you are not in this conversation')
       if not admin and m['sender_id'] != actor['id']:
         raise ApiError(403, 'not_sender', 'only the sender or administrator can cancel this message')
+      if m['message_kind'] == 'widget_action':
+        raise ApiError(409, 'use_widget_withdraw', 'withdraw the pending action instead')
       has_delivs = c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? LIMIT 1', (mid,)).fetchone()
       if has_delivs:
         cur = c.execute(
@@ -2984,6 +3012,9 @@ class MessagingMixin:
       m = c.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
+      if m['message_kind'] == 'widget_action' and not c.execute(
+          "SELECT 1 FROM widget_actions WHERE action_message_id=? AND status='pending'", (mid,)).fetchone():
+        raise ApiError(409, 'already_resolved')
       has_unconfirmed_deliv = c.execute(
         "SELECT 1 FROM message_deliveries WHERE message_id=? AND state='unconfirmed' LIMIT 1", (mid,),
       ).fetchone() is not None

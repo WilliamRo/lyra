@@ -25,6 +25,7 @@ for _p in (str(SERVER), str(TESTS), str(TESTS / 'js')):
     sys.path.insert(0, _p)
 
 from cdp import Chrome, find_chrome  # noqa: E402
+from browser_fixtures import CLIENT_DISCONNECTS, bind_for_chrome, quiet_tls_disconnects  # noqa: E402
 from lyra_server import config  # noqa: E402
 from lyra_server.core import Lyra  # noqa: E402
 from lyra_server.web import Handler, LyraHTTPServer  # noqa: E402
@@ -60,7 +61,8 @@ class Task324FederationPolishE2E(unittest.TestCase):
     app = Lyra(settings)
     if not app.admin_exists():
       app.init_admin('owner', PASSWORD, display_name='Owner')
-    httpd = LyraHTTPServer(app)
+    httpd = bind_for_chrome(LyraHTTPServer, app)
+    quiet_tls_disconnects(self)
     records = []
     rec_lock = threading.Lock()
     state = hooks if hooks is not None else {}
@@ -163,6 +165,9 @@ class Task324FederationPolishE2E(unittest.TestCase):
             self._headers(200, 'text/plain', len(bad_bytes))
             self.wfile.write(bad_bytes)
             return
+        except CLIENT_DISCONNECTS:
+          self.close_connection = True
+          return
         except Exception as exc:
           with rec_lock:
             state.setdefault('handler_errors', []).append(repr(exc))

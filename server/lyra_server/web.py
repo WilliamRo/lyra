@@ -16,10 +16,13 @@ import ssl
 import time
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from .attachments import FILE_TYPES, _SHA256_RE, file_upload, thumbnail_filename
+from .attachments import (
+  FILE_TYPES, _SHA256_RE, file_upload, shell_attachment_limits, shell_upload_limit, thumbnail_filename,
+)
 from .accounts import COOKIE_NAME
 from .config import is_loopback
 from .events import ApiError
+from .widgets import HTML_LIMIT
 from .favorites import favorite_audience
 from .mcp import JsonRpcError, OAuthError
 from .ci import MAX_BODY_BYTES as CI_MAX_BODY_BYTES
@@ -37,8 +40,13 @@ log = logging.getLogger('lyra.web')
 
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self'; "
        "style-src-attr 'unsafe-inline'; img-src 'self'; "
-       "connect-src 'self'; font-src 'self'; manifest-src 'self'; frame-ancestors 'none'; "
+       "connect-src 'self'; font-src 'self'; manifest-src 'self'; frame-src 'self'; frame-ancestors 'none'; "
        "base-uri 'none'; form-action 'self'")
+# Task #351: the message widget shell. Author code runs inline in an iframe sandbox="allow-scripts" (an opaque origin)
+# with no network, forms or base URL, framed only by the board. The board's frame-src 'self' keeps it from navigating
+# itself anywhere else.
+WIDGET_FRAME_CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; "
+                    "font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'")
 
 
 OWNER_INDEX_CSP = CSP.replace("img-src 'self';", "img-src 'self' blob:; worker-src 'self';")
@@ -505,35 +513,60 @@ def h_self_picture(ctx):
                                principal=ctx.principal)
 
 
-def _avatar_target_handle(ctx, fields):
+def _avatar_actor(principal, token):
+  # Bind this write to the authenticated credential, including across rotation.
+  return {'id': principal['id'], 'kind': principal['kind'], '_avatar_digest': token_hash(token)}
+
+
+def _avatar_target(ctx, fields):
   query = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True)
-  handles = query.pop('target_handle', [])
-  if 'target_handle' in fields:
-    handles.append(fields.pop('target_handle'))
-  if query or len(handles) > 1:
-    raise ApiError(422, 'avatar_fields_only', 'only one target_handle is allowed')
-  if handles and not isinstance(handles[0], str):
+  selectors = ('target_handle', 'project_id')
+  if (query.keys() - set(selectors) or
+      sum(len(query.get(k, ())) + (k in fields) for k in selectors) > 1):
+    raise ApiError(422, 'avatar_fields_only', 'supply target_handle or project_id at most once')
+  if 'project_id' in query:
+    raw = query['project_id'][0]
+    if not re.fullmatch('[1-9][0-9]{0,18}', raw):
+      raise ApiError(422, 'invalid_target', 'expected a positive project id')
+    fields['project_id'] = int(raw)
+  if 'project_id' in fields:
+    pid = fields.pop('project_id')
+    if type(pid) is not int or not 1 <= pid < 2**63:
+      raise ApiError(422, 'invalid_target', 'expected a positive project id')
+    return None, pid
+  if 'target_handle' in query:
+    fields['target_handle'] = query['target_handle'][0]
+  if 'target_handle' in fields and not isinstance(fields['target_handle'], str):
     raise ApiError(422, 'bad_handle', 'expected an agent handle')
-  return handles[0] if handles else None
+  return fields.pop('target_handle', None), None
+
+
+def _unique_fields(pairs):
+  fields = dict(pairs)
+  if len(fields) != len(pairs):
+    raise ValueError('duplicate JSON field')
+  return fields
 
 
 @route('PATCH', r'/api/v1/agent/avatar', AGENT)
 @route('DELETE', r'/api/v1/agent/avatar', AGENT)
 def h_agent_avatar(ctx):
-  fields = dict(ctx.body())
-  target = _avatar_target_handle(ctx, fields)
+  fields = dict(ctx.body(unique_fields=True))
+  target, pid = _avatar_target(ctx, fields)
+  actor = _avatar_actor(ctx.principal, ctx.h.headers['Authorization'][7:].strip())
   if ctx.h.command == 'DELETE' and fields:
-    raise ApiError(422, 'avatar_fields_only', 'reset takes only a target_handle')
+    raise ApiError(422, 'avatar_fields_only', 'reset takes only a target selector')
   if ctx.h.command == 'DELETE' or fields == {'image': None}:
-    return ctx.app.update_agent_avatar(ctx.principal, target, 'reset')
-  return ctx.app.update_agent_avatar(ctx.principal, target, 'preset', fields)
+    return ctx.app.update_agent_avatar(actor, target, 'reset', project_id=pid)
+  return ctx.app.update_agent_avatar(actor, target, 'preset', fields, project_id=pid)
 
 
 @route('POST', r'/api/v1/agent/avatar', AGENT)
 def h_agent_picture(ctx):
-  target = _avatar_target_handle(ctx, {})
+  target, pid = _avatar_target(ctx, {})
+  actor = _avatar_actor(ctx.principal, ctx.h.headers['Authorization'][7:].strip())
   raw = ctx.read_bytes(ctx.settings.max_avatar_bytes, 'avatar_too_large')
-  return ctx.app.update_agent_avatar(ctx.principal, target, 'upload', raw)
+  return ctx.app.update_agent_avatar(actor, target, 'upload', raw, project_id=pid)
 
 
 def board_view(ctx, compact=False):
@@ -1550,6 +1583,8 @@ def h_msg_loc(ctx, mid):
 
 @route('GET', r'/api/v1/attachments/limits', SHARED)
 def h_attachment_limits(ctx):
+  if ctx.guest_shell:
+    return shell_attachment_limits(ctx.settings)
   limits = {'max_file_attachment_bytes': ctx.settings.max_file_attachment_bytes,
             'max_attachment_bytes': ctx.settings.max_attachment_bytes}
   if ctx.principal['kind'] == 'agent':
@@ -1557,14 +1592,46 @@ def h_attachment_limits(ctx):
   return limits
 
 
+def _shell_write_chat(ctx, raw):
+  # Check before reading either binary or JSON. Never hold the lock during
+  # network I/O. Both write transactions repeat this check on current state.
+  if not re.fullmatch(r'[0-9]{1,19}', raw) or not 0 < int(raw) < 2**63:
+    raise ApiError(422, 'bad_conversation_id', 'expected a positive conversation_id')
+  cid = int(raw)
+  with ctx.app.db.lock:
+    ctx.app.require_guest_post_chat(ctx.app.db.conn, ctx.principal, cid)
+  return cid
+
+
+def _shell_upload_headers(headers):
+  names = headers.get_all('X-Filename', [])
+  if len(names) != 1 or not names[0].isascii() or re.search(r'%(?![0-9a-fA-F]{2})', names[0]):
+    raise ApiError(422, 'bad_filename', 'expected a URL-encoded X-Filename')
+  try:
+    name = unquote(names[0], errors='strict')
+  except UnicodeDecodeError:
+    raise ApiError(422, 'bad_filename', 'expected a UTF-8 filename') from None
+  if not name.strip() or re.search(r'[\x00-\x1f\x7f]', name):
+    raise ApiError(422, 'bad_filename', 'invalid filename')
+  types = headers.get_all('Content-Type', [])
+  if len(types) != 1:
+    raise ApiError(415, 'unsupported_media_type', 'expected an explicit Content-Type')
+  return name, types[0].partition(';')[0].strip().lower()
+
+
 @route('POST', r'/api/v1/attachments', SHARED)
 def h_upload(ctx):
-  name = unquote(ctx.h.headers.get('X-Filename', ''))
-  mime = ctx.h.headers.get_content_type() if 'Content-Type' in ctx.h.headers else None
-  is_file = file_upload(name, mime)
-  limit = ctx.settings.max_file_attachment_bytes if is_file else ctx.settings.max_attachment_bytes
+  if ctx.guest_shell:
+    chats = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True).get('conversation_id', [])
+    cid = _shell_write_chat(ctx, chats[0] if len(chats) == 1 else '')
+    name, mime = _shell_upload_headers(ctx.h.headers)
+    limit = shell_upload_limit(ctx.settings, name, mime)
+  else:
+    cid = _int(ctx.query().get('conversation_id'))
+    name = unquote(ctx.h.headers.get('X-Filename', ''))
+    mime = ctx.h.headers.get_content_type() if 'Content-Type' in ctx.h.headers else None
+    limit = ctx.settings.max_file_attachment_bytes if file_upload(name, mime) else ctx.settings.max_attachment_bytes
   raw = ctx.read_bytes(limit, 'attachment_too_large')
-  cid = _int(ctx.query().get('conversation_id'))
   return {'attachment': ctx.app.upload_attachment(ctx.principal, raw, name, cid, mime)}
 
 
@@ -1627,6 +1694,62 @@ def h_image(ctx, aid):
   ctx.h.wfile.write(raw)
 
 
+@route('POST', r'/api/v1/conversations/(\d{1,19})/widget-bundles', SHARED)
+def h_widget_upload(ctx, cid):
+  if ctx.h.headers.get_content_type() == 'text/html':
+    try:
+      data = {'html': ctx.read_bytes(HTML_LIMIT, 'widget_html_too_large').decode('utf-8')}
+    except UnicodeError:
+      raise ApiError(422, 'invalid_html') from None
+  else:
+    data = ctx.body(limit=6 * HTML_LIMIT + 128, unique_fields=True)
+  ctx.response_status = 201
+  return ctx.app.upload_widget(ctx.principal, int(cid), data)
+
+
+@route('POST', r'/api/v1/conversations/(\d{1,19})/widgets', SHARED)
+def h_widget_send(ctx, cid):
+  ctx.response_status = 201
+  return ctx.app.send_widget(ctx.principal, int(cid), ctx.body(limit=2 * 1024 * 1024, unique_fields=True))
+
+
+@route('GET', r'/api/v1/messages/(\d{1,19})/widget/bundle', SHARED)
+def h_widget_bundle(ctx, mid):
+  stamps = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True).get('sha256', [])
+  if len(stamps) > 1:
+    raise ApiError(422, 'bad_bundle_sha256')
+  return ctx.app.widget_bundle(ctx.principal, int(mid), include_all=ctx.can_read_all,
+                               sha256=stamps[0] if stamps else None)
+
+
+@route('GET', r'/api/v1/messages/(\d{1,19})/widget', SHARED)
+def h_widget_state(ctx, mid):
+  if 'viewer_id' in ctx.query(keep_blank_values=True):
+    raise ApiError(400, 'viewer_from_auth_only')
+  return ctx.app.widget_state(ctx.principal, int(mid), include_all=ctx.can_read_all)
+
+
+@route('PATCH', r'/api/v1/messages/(\d{1,19})/widget', EITHER)
+def h_widget_patch(ctx, mid):
+  return ctx.app.patch_widget(ctx.principal, int(mid), ctx.body(limit=2 * 1024 * 1024, unique_fields=True))
+
+
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/actions', SHARED)
+def h_widget_action(ctx, mid):
+  ctx.response_status = 202
+  return ctx.app.widget_action(ctx.principal, int(mid), ctx.body(unique_fields=True))
+
+
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/actions/(\d{1,19})/reject', EITHER)
+def h_widget_reject(ctx, mid, aid):
+  return ctx.app.resolve_widget_action(ctx.principal, int(mid), int(aid), ctx.body(unique_fields=True))
+
+
+@route('DELETE', r'/api/v1/messages/(\d{1,19})/widget/actions/(\d{1,19})', SHARED)
+def h_widget_withdraw(ctx, mid, aid):
+  return ctx.app.resolve_widget_action(ctx.principal, int(mid), int(aid))
+
+
 @route('POST', r'/api/v1/messages', SHARED)
 def h_send(ctx):
   b = ctx.body()
@@ -1639,6 +1762,8 @@ def h_send(ctx):
 
 @route('POST', r'/api/v1/conversations/(\d+)/messages', SHARED)
 def h_conv_send(ctx, cid):
+  if ctx.guest_shell:
+    cid = _shell_write_chat(ctx, cid)
   b = ctx.body()
   if ctx.guest_api:
     return ctx.app.guest_post(ctx.principal, int(cid), b, 'guest_api')
@@ -1930,7 +2055,7 @@ class Ctx:
     self._body_read = True
     return raw
 
-  def body(self, limit=None, *, object_status=400):
+  def body(self, limit=None, *, object_status=400, unique_fields=False):
     if self._body is not None:
       return self._body
     raw = self.read_bytes(limit or self.settings.max_body_bytes, 'body_too_large')
@@ -1938,8 +2063,8 @@ class Ctx:
       self._body = {}
       return self._body
     try:
-      data = json.loads(raw.decode('utf-8'))
-    except (UnicodeDecodeError, ValueError):
+      data = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_fields if unique_fields else None)
+    except (UnicodeDecodeError, ValueError, RecursionError):
       raise ApiError(400, 'bad_json', 'request body must be JSON') from None
     if not isinstance(data, dict):
       raise ApiError(object_status, 'bad_json', 'request body must be a JSON object')
@@ -2040,7 +2165,8 @@ GUEST_API = frozenset((
 GUEST_SHELL_API = frozenset((
   h_agent_me, h_self_avatar, h_self_picture, h_projects, h_project_detail, h_avatar, h_convs,
   h_conv_get, h_conv_msgs, h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline,
-  h_image, h_attachment_limits, h_read, h_conv_send, h_guest_shell_logout,
+  h_image, h_attachment_limits, h_upload, h_read, h_conv_send, h_guest_shell_logout,
+  h_widget_bundle, h_widget_state, h_widget_action, h_widget_withdraw,
   h_react_add, h_react_del,           # Task #335: joined-org reactions from a trusted Home
 ))
 GUEST_SHELL_CORS_HANDLERS = GUEST_SHELL_API | frozenset((h_guest_shell_login,))
@@ -2133,7 +2259,8 @@ class Handler(BaseHTTPRequestHandler):
     except OSError:
       pass
 
-  def _headers(self, status, ctype, length, extra=None, cache='no-store', csp=CSP, referrer_policy='no-referrer'):
+  def _headers(self, status, ctype, length, extra=None, cache='no-store', csp=CSP, referrer_policy='no-referrer',
+               frame_options='DENY'):
     if self._has_unread_body():
       self.close_connection = True
     extra_hdrs = dict(extra or {})
@@ -2157,7 +2284,7 @@ class Handler(BaseHTTPRequestHandler):
     self.send_header('Content-Security-Policy', csp)
     self.send_header('X-Content-Type-Options', 'nosniff')
     self.send_header('Referrer-Policy', referrer_policy)
-    self.send_header('X-Frame-Options', 'DENY')
+    self.send_header('X-Frame-Options', frame_options)
     self.send_header('X-Lyra-Build', static_build_id())
     if hsts is not None:
       self.send_header('Strict-Transport-Security', hsts)
@@ -2165,14 +2292,14 @@ class Handler(BaseHTTPRequestHandler):
       self.send_header(k, v)
     self.end_headers()
 
-  def _json(self, status, obj, cookie=None, extra=None):
+  def _json(self, status, obj, cookie=None, extra=None, *, cache='no-store'):
     data = json.dumps(obj, ensure_ascii=False).encode('utf-8')
     hdrs = dict(extra or {})
     if cookie:
       hdrs['Set-Cookie'] = cookie
     if status == 429 and isinstance(obj, dict) and obj.get('retry_after') and 'Retry-After' not in hdrs:
       hdrs['Retry-After'] = str(obj['retry_after'])
-    self._headers(status, 'application/json; charset=utf-8', len(data), hdrs)
+    self._headers(status, 'application/json; charset=utf-8', len(data), hdrs, cache=cache)
     self.wfile.write(data)
 
   def _html(self, status, html_body, *, csp, extra=None, cookie=None, referrer_policy='same-origin'):
@@ -2254,6 +2381,9 @@ class Handler(BaseHTTPRequestHandler):
       cache = 'no-cache'
       use_etag = True
     csp = CSP
+    framing = 'DENY'
+    if name == 'widget-frame.html':
+      csp, framing = WIDGET_FRAME_CSP, 'SAMEORIGIN'
     extra = {'X-Lyra-Asset-Version': digest8}
     if name == 'index.html':
       extra['Vary'] = 'Cookie'
@@ -2268,13 +2398,13 @@ class Handler(BaseHTTPRequestHandler):
     if use_etag:
       extra['ETag'] = etag
       if etag_matches(self.headers.get('If-None-Match'), etag):
-        self._headers(304, ctype, None, extra, cache=cache, csp=csp)
+        self._headers(304, ctype, None, extra, cache=cache, csp=csp, frame_options=framing)
         return
-      self._headers(200, ctype, len(data), extra, cache=cache, csp=csp)
+      self._headers(200, ctype, len(data), extra, cache=cache, csp=csp, frame_options=framing)
       if not head_only:
         self.wfile.write(data)
       return
-    self._headers(200, ctype, len(data), extra, cache=cache, csp=csp)
+    self._headers(200, ctype, len(data), extra, cache=cache, csp=csp, frame_options=framing)
     if not head_only:
       self.wfile.write(data)
 
@@ -2312,13 +2442,29 @@ class Handler(BaseHTTPRequestHandler):
       return self._json(400, {'jsonrpc': '2.0', 'id': safe_id, 'error': {'code': -32600, 'message': 'Invalid Request'}})
     if 'id' in req and raw_id is not None and type(raw_id) not in (str, int):
       return self._json(400, {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32600, 'message': 'Invalid Request'}})
-    if not ctx.guest_api:
+    params = req.get('params')
+    avatar = (not ctx.guest_api and req['method'] == 'tools/call' and isinstance(params, dict)
+              and params.get('name') == 'update_avatar')
+    if avatar:
+      # Only the avatar tool needs stricter targeting. Reject duplicate envelopes too:
+      # a second arguments object could otherwise silently turn a targeted write into self.
+      try:
+        json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_fields)
+      except ValueError:
+        raise JsonRpcError(200, -32602, 'duplicate avatar field', safe_id) from None
+      if any(k in req or k in params or k in ctx.query(keep_blank_values=True)
+             for k in ('project_id', 'target_handle')):
+        raise JsonRpcError(200, -32602, 'avatar targets belong in arguments', safe_id)
+      principal = _avatar_actor(principal, token)
+    elif not ctx.guest_api:
       ctx.app.touch_mcp_presence(principal['id'])
     if 'id' not in req:
       # JSON-RPC 2.0 notifications return 202 with empty body and no Mcp-Session-Id.
       self._headers(202, 'application/json; charset=utf-8', 0)
       return None
     http_st, extra_hdrs, resp = ctx.app.mcp_handle_rpc(principal, req)
+    if avatar and not resp['result']['isError']:
+      ctx.app.touch_mcp_presence(principal['id'])
     return self._json(http_st, resp, extra=extra_hdrs)
 
   @staticmethod
@@ -2351,10 +2497,11 @@ class Handler(BaseHTTPRequestHandler):
     if self._has_unread_body():
       self.close_connection = True
     allow_methods = ', '.join([*methods, 'OPTIONS'])
+    upload = path == '/api/v1/attachments' and req_method == 'POST'
     extra = {
       'Access-Control-Allow-Origin': approved,
       'Access-Control-Allow-Methods': allow_methods,
-      'Access-Control-Allow-Headers': 'Authorization, Content-Type, Last-Event-ID',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type, ' + ('X-Filename' if upload else 'Last-Event-ID'),
       'Access-Control-Expose-Headers': 'Retry-After',
       'Access-Control-Max-Age': '600',
       'Vary': 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers',
@@ -2480,12 +2627,26 @@ class Handler(BaseHTTPRequestHandler):
           if mask is not None:
             # Only the direct token-issuing responses may disclose a freshly issued credential.
             issued = out.pop('token', None) if fn in (h_guest_token, h_guest_shell_login) else None
-            out = mask.project(out)
+            # Never hand a client modified code under the original immutable digest.
+            if fn is h_widget_state:
+              authored = {'public', 'private', 'title', 'summary'}
+              projected = mask.project({k: v for k, v in out.items() if k not in authored})
+              projected.update({k: mask.project(out[k], authored=True) for k in authored})
+            else:
+              projected = mask.project(out)
+            if fn is h_widget_bundle and projected != out:
+              raise ApiError(403, 'widget_bundle_redacted')
+            out = projected
             if issued:
               out['token'] = issued
         if out is not None:
           if ctx.revalidate and not ctx.is_guest:
             self._revalidated_json(out, ctx.cookie_out)
+          elif fn is h_widget_bundle:
+            cache = 'private, max-age=3600, immutable' if 'sha256' in ctx.query() else 'private, no-store'
+            self._json(ctx.response_status, out, ctx.cookie_out, {'Vary': 'Cookie, Authorization'}, cache=cache)
+          elif fn is h_widget_state:
+            self._json(ctx.response_status, out, ctx.cookie_out, cache='private, no-store')
           else:
             self._json(ctx.response_status, out, ctx.cookie_out)
         return
@@ -2499,7 +2660,8 @@ class Handler(BaseHTTPRequestHandler):
     except OAuthError as exc:
       return self._json(exc.status, exc.body(), ctx.cookie_out, extra=exc.headers)
     except ApiError as exc:
-      if ctx.guest_api or (ctx.is_guest and exc.code in ('not_member', 'no_message', 'no_conversation')):
+      if ctx.guest_api or (ctx.is_guest and exc.code in (
+          'not_member', 'no_message', 'no_conversation', 'no_widget', 'no_widget_action')):
         exc = guest_api_error(exc)
       error = exc.body()
       if ctx.is_guest:

@@ -24,7 +24,9 @@ from .timeline import (
 
 PROJECT_STATES = ('active', 'paused', 'completed', 'archived')
 TASK_STATES = ('open', 'planning', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled')
-STATUS_LABELS = {'open': 'Open', 'planning': 'Planning', 'in_progress': 'In progress', 'in_review': 'In review', 'blocked': 'Blocked',
+THREAD_STATES = ('open', 'closed')
+RESTORE_FIELDS = ('status', 'priority', 'blocked_reason', 'watchdog_enabled', 'watchdog_idle_sec')
+STATUS_LABELS = {'closed': 'Closed', 'open': 'Open', 'planning': 'Planning', 'in_progress': 'In progress', 'in_review': 'In review', 'blocked': 'Blocked',
                  'done': 'Done', 'cancelled': 'Cancelled'}
 # v7 task timeline: every row is one event in a task's life; the newest one is its current work.
 HISTORY_KINDS = ('created', 'status', 'blocked', 'assignees', 'handoff', 'milestone', 'note')
@@ -34,12 +36,16 @@ DETAIL_MAX = 2000
 WORKERS_MAX = 8
 HISTORY_SELECT = (
   "SELECT h.id, h.task_id, CASE WHEN h.kind='status_change' THEN 'status' ELSE h.kind END AS kind, h.kind AS stored_kind, "
-  'h.summary, h.detail, h.status, h.actor_principal_id, h.created_at, h.worker_ids, h.handoff, '
+  # A blocked edit may have copied the former reason into both fields. Keep the event and its
+  # attribution, but mask the text on every history surface while the task is a Thread.
+  "CASE WHEN ht.kind='thread' AND h.kind='blocked' THEN 'Blocked' ELSE h.summary END AS summary, "
+  "CASE WHEN ht.kind='thread' AND h.kind='blocked' THEN NULL ELSE h.detail END AS detail, "
+  'h.status, h.actor_principal_id, h.created_at, h.worker_ids, h.handoff, '
   "h.stage, h.verdict, h.source_message_id, h.artifact_refs, COALESCE(h.visibility, 'shared') AS visibility, "
   'm_src.conversation_id AS source_conversation_id, '
   'p.id AS actor_id, p.handle AS actor_handle, p.display_name AS actor_name, p.avatar AS actor_avatar, '
   'p.role AS actor_role, p.status AS actor_status '
-  'FROM task_history h '
+  'FROM task_history h JOIN tasks ht ON ht.id=h.task_id '
   'LEFT JOIN principals p ON p.id = h.actor_principal_id '
   'LEFT JOIN messages m_src ON m_src.id = h.source_message_id')
 
@@ -290,7 +296,9 @@ def _task_item(c, t, cid, work, live, blocked, count, worker, can_watch):
     leader = _person(lr) if lr else None
   item = dict(t)
   raw = {k: item.pop(k, None) for k in WATCHDOG_FIELDS}
-  if can_watch:
+  if item['kind'] == 'thread':
+    item['priority'] = None
+  elif can_watch:
     item['watchdog'] = watchdog_view(raw)
   return {
     **item, 'assignees': assignees,
@@ -426,9 +434,10 @@ class ProjectsMixin:
           for tid, summary in latest_ci_by_task(c, pid).items():
             if tid in by_id:
               by_id[tid]['ci'] = summary
-        counts = {'total': len(tasks), **{s: 0 for s in TASK_STATES}}
+        counts = dict.fromkeys(('total', *TASK_STATES), 0)
         for t in tasks:
-          if t['status'] in counts:
+          if t['kind'] == 'task':
+            counts['total'] += 1
             counts[t['status']] += 1
         if actor is not None and actor['kind'] == 'agent':
           self._scrub_agent_task_views(
@@ -477,6 +486,10 @@ class ProjectsMixin:
                       (tid,)).fetchone()
       if run:
         item['ci'] = task_ci_summary(run)
+      if t['kind'] == 'thread':  # Only the Owner can reach this branch of the detail endpoint.
+        saved = c.execute('SELECT * FROM task_restore_settings WHERE task_id=?', (tid,)).fetchone()
+        item['restore_preview'] = ({**{k: saved[k] for k in RESTORE_FIELDS},
+                                    'watchdog_enabled': bool(saved['watchdog_enabled'])} if saved else None)
       return item
 
   @guest_output
@@ -487,7 +500,8 @@ class ProjectsMixin:
     assigned = c.execute('SELECT p.id FROM task_assignees a JOIN principals p ON p.id=a.principal_id '
                          'WHERE a.task_id=? ORDER BY p.kind DESC, p.display_name, p.id', (t['id'],))
     return {
-      **{k: t[k] for k in ('id', 'project_id', 'title', 'description', 'status', 'priority', 'blocked_reason',
+      'priority': None if t['kind'] == 'thread' else t['priority'],
+      **{k: t[k] for k in ('id', 'kind', 'project_id', 'title', 'description', 'status', 'blocked_reason',
                             'created_at', 'updated_at')},
       'conversation_id': cid, 'assignees': [people[p['id']] for p in assigned if p['id'] in people],
       'leader': people.get(t['leader_principal_id']), 'active_worker': people.get(t['active_worker_principal_id']),
@@ -734,26 +748,32 @@ class ProjectsMixin:
     return {'project': project}
 
   def _record_task_save(self, c, tid, old, status, blocked_reason, assignees, current, leader_id, note, detail,
-                        actor, now, active_id=None, *, stage=None, verdict=None, source_message_id=None,
+                        actor, now, active_id=None, *, task_kind, stage=None, verdict=None, source_message_id=None,
                         artifact_refs=None, visibility='shared', idempotency_key=None):
     """One timeline row per save at most: creation always; an edit only with an explicit note, structured
     timeline metadata, or when the status, the blocked reason (while blocked), the assignees and leader,
     or the active worker change (a handoff, Task #21: a row each time)."""
+    converting = old is not None and old['kind'] != task_kind
     if idempotency_key is not None and c.execute(
         'SELECT 1 FROM task_history WHERE task_id=? AND idempotency_key=?', (tid, idempotency_key)).fetchone():
+      if converting or (old and task_kind == 'thread' and old['status'] != status):
+        raise ApiError(409, 'idempotency_conflict', 'use a fresh key for a lifecycle change')
       return None
     if not old:
       eff_stage, eff_verdict = infer_save_stage_verdict(c, tid, None, status, False, stage, verdict)
-      return _record(c, tid, 'created', note or 'Task created', detail, status, actor['id'], now,
+      return _record(c, tid, 'created', note or ('Thread created' if task_kind == 'thread' else 'Task created'), detail, status, actor['id'], now,
                      handoff=(None, active_id) if active_id is not None else None,
                      stage=eff_stage, verdict=eff_verdict, source_message_id=source_message_id,
                      artifact_refs=artifact_refs, visibility=visibility, idempotency_key=idempotency_key)
     kinds, parts = [], []
     was_reason = old['blocked_reason'] if old['status'] == 'blocked' else None
-    reason_changed = status == 'blocked' and bool(blocked_reason) and blocked_reason != was_reason
+    reason_changed = not converting and status == 'blocked' and bool(blocked_reason) and blocked_reason != was_reason
     # Still blocked, but the reason was removed: the old reason must not stay the current work.
     reason_cleared = status == 'blocked' and old['status'] == 'blocked' and bool(was_reason) and not blocked_reason
-    if old['status'] != status:
+    if converting:
+      kinds.append('status_change')
+      parts.append(f"Converted {old['kind'].title()} to {task_kind.title()} ({STATUS_LABELS[status]})")
+    elif old['status'] != status:
       kinds.append('status_change')
       parts.append(f"Status: {STATUS_LABELS.get(old['status'], old['status'])} \u2192 {STATUS_LABELS.get(status, status)}")
     if reason_changed:
@@ -772,7 +792,13 @@ class ProjectsMixin:
       if not parts:                     # a handoff alone: its own words are the summary (and the card's line)
         parts.append(_handoff_summary(c, *handoff))
     has_structured = any(x is not None for x in (stage, verdict, source_message_id, artifact_refs))
-    eff_stage, eff_verdict = infer_save_stage_verdict(c, tid, old, status, reason_changed, stage, verdict)
+    if converting:
+      # Reinstating a prior status is neither a new release nor an unblock.
+      eff_stage, eff_verdict = stage or 'note', verdict
+    else:
+      eff_stage, eff_verdict = infer_save_stage_verdict(c, tid, old, status, reason_changed, stage, verdict)
+    if note and (converting or (task_kind == 'thread' and old['status'] != status)):
+      note = parts[0] + ': ' + note
     if note:
       return _record(c, tid, kinds[0] if kinds else 'note', note, detail, status, actor['id'], now, handoff=handoff,
                      stage=eff_stage, verdict=eff_verdict, source_message_id=source_message_id,
@@ -990,7 +1016,8 @@ class ProjectsMixin:
         raise ApiError(403, 'project_forbidden', 'project membership required')
       task_meta = {
         'id': row['id'], 'project_id': row['project_id'], 'project_name': row['project_name'],
-        'title': row['title'], 'status': row['status'], 'priority': row['priority'],
+        'kind': row['kind'], 'title': row['title'], 'status': row['status'],
+        'priority': None if row['kind'] == 'thread' else row['priority'],
         'conversation_id': row['conversation_id'], 'origin_message_id': row['origin_message_id'],
         'blocked_reason': row['blocked_reason'],
         'created_at': row['created_at'], 'started_at': row['started_at'],
@@ -1103,6 +1130,8 @@ class ProjectsMixin:
       if 'handoff_to' in data:
         target = data['handoff_to']
         if target is not None:
+          if task['kind'] == 'thread':
+            raise ApiError(422, 'bad_thread', 'a Thread cannot carry an active workflow')
           if type(target) is not int or not 0 < target < 2**63:
             raise ApiError(422, 'bad_handoff_to', 'handoff_to must be a principal ID or null')
           if target not in allowed_assignees:
@@ -1130,6 +1159,51 @@ class ProjectsMixin:
     self.events.notify()
     return {'entry': entry, 'timeline_entry': t_entry, 'task': view}
 
+  def _task_settings(self, c, actor, admin, project, old, data, kind):
+    """Resolve protected settings once under the save transaction, including implicit changes."""
+    converting = old is not None and old['kind'] != kind
+    self.watchdog_gate(c, actor, admin, project, data)
+    if any(k.startswith(('restore', 'saved_', 'snapshot', 'thread_', 'task_restore')) for k in data):
+      raise ApiError(422, 'bad_restore', 'restore settings are managed by the server')
+    if (kind == 'thread' or converting) and any(
+        k in data for k in ('active_worker_id', 'active_worker_principal_id', 'handoff_to', 'auto_assign')):
+      raise ApiError(422, 'bad_thread', 'a Thread cannot carry an active workflow')
+    saved = None
+    if kind == 'thread':
+      if any(k in data for k in ('priority', 'blocked_reason', 'reason', 'watchdog_enabled', 'watchdog_idle_sec')):
+        raise ApiError(422, 'bad_thread', 'omit task-only fields on a Thread')
+      default = old['status'] if old else 'open'
+      if converting:
+        default = 'closed' if old['status'] in ('done', 'cancelled') else 'open'
+      status = _state(data.get('status', default), THREAD_STATES)
+      priority, blocked_reason = 0, None
+      wd_enabled, wd_idle = clean_watchdog_fields({})
+    else:
+      if converting:
+        saved = c.execute('SELECT * FROM task_restore_settings WHERE task_id=?', (old['id'],)).fetchone()
+      # A direct Thread has no prior task. Its first task edit starts from normal creation defaults.
+      base = None if converting else old
+      status = _state(data.get('status', base['status'] if base else 'open'), TASK_STATES)
+      priority = data.get('priority', base['priority'] if base else 0)
+      if type(priority) is not int or not -(2**63) <= priority < 2**63:
+        raise ApiError(422, 'bad_priority', 'priority must be an integer')
+      if 'blocked_reason' in data or 'reason' in data:
+        raw = _text(data.get('blocked_reason', data.get('reason')), 'blocked_reason')
+        blocked_reason = raw[:400] if raw else None
+      else:
+        blocked_reason = base['blocked_reason'] if base and status == 'blocked' else None
+      if base is None and 'watchdog_enabled' not in data:
+        wd_enabled, wd_idle = clean_watchdog_fields({**data, 'watchdog_enabled': project['watchdog_default']})
+      else:
+        wd_enabled, wd_idle = clean_watchdog_fields(data, base)
+      # Validate submitted fields normally, but never reconstruct or compare the private
+      # settings against a client payload. A prior task always resumes its exact settings.
+      if saved:
+        status, priority, blocked_reason, wd_enabled, wd_idle = (saved[k] for k in RESTORE_FIELDS)
+    if converting and (wd_enabled, wd_idle) != (old['watchdog_enabled'], old['watchdog_idle_sec']):
+      self.watchdog_gate(c, actor, admin, project, {'watchdog_enabled': wd_enabled})
+    return status, priority, blocked_reason, wd_enabled, wd_idle, saved
+
   def save_task(self, actor, admin, data, pid=None, tid=None, *, allow_read_all=True):
     now = self.now()
     with self.db.tx() as c:
@@ -1144,11 +1218,12 @@ class ProjectsMixin:
                            allow_read_all=allow_read_all)
       if not isinstance(data, dict):
         raise ApiError(422, 'bad_body', 'expected a JSON object')
-      self.watchdog_gate(c, actor, admin, project, data)
-      if old is None and 'watchdog_enabled' not in data:
-        wd_enabled, wd_idle = clean_watchdog_fields({**data, 'watchdog_enabled': project['watchdog_default']})
-      else:
-        wd_enabled, wd_idle = clean_watchdog_fields(data, old)
+      kind = data.get('kind', old['kind'] if old else 'task')
+      if kind not in ('task', 'thread'):
+        raise ApiError(422, 'bad_kind', 'kind must be task or thread')
+      converting = old is not None and kind != old['kind']
+      if converting and 'expected_version' not in data:
+        raise ApiError(422, 'bad_version', 'expected_version is required for conversion')
       if 'auto_assign' in data and (old or 'assignee_ids' in data or data.get('leader_principal_id') is not None):
         raise ApiError(422, 'bad_auto_assign', 'auto_assign is for new tasks without explicit assignments')
       options = _intake_options(data['auto_assign']) if 'auto_assign' in data else None
@@ -1162,7 +1237,8 @@ class ProjectsMixin:
       fields = {**(dict(old) if old else {}), **data}
       title = _text(fields.get('title'), 'title', required=True)
       description = _text(fields.get('description'), 'description')
-      status = _state(fields.get('status', 'open'), TASK_STATES)
+      status, priority, blocked_reason, wd_enabled, wd_idle, saved = self._task_settings(
+        c, actor, admin, project, old, data, kind)
       # An explicit timeline line for this save ("current_work" is accepted as an alias).
       note_key = 'history_note' if 'history_note' in data else 'current_work'
       note = _history_text(data.get(note_key), note_key, SUMMARY_MAX)
@@ -1181,17 +1257,6 @@ class ProjectsMixin:
       )
       ev_art = validate_artifact_refs(c, self, actor, admin, data.get('artifact_refs'))
       ev_idem = validate_idempotency_key(data.get('idempotency_key'))
-      raw_reason = data['blocked_reason'] if 'blocked_reason' in data else data.get('reason')
-      if 'blocked_reason' in data or 'reason' in data:
-        blocked_reason = _text(raw_reason, 'blocked_reason')
-        blocked_reason = blocked_reason[:400] if blocked_reason else None
-      elif status != 'blocked':
-        blocked_reason = None
-      else:
-        blocked_reason = old['blocked_reason'] if old else None
-      priority = fields.get('priority', 0)
-      if type(priority) is not int or not -(2**63) <= priority < 2**63:
-        raise ApiError(422, 'bad_priority', 'priority must be an integer')
       current = {r[0] for r in c.execute('SELECT principal_id FROM task_assignees WHERE task_id=?', (tid,))}
       auto_note = None
       if options is not None:
@@ -1231,19 +1296,32 @@ class ProjectsMixin:
         prev_active = old['active_worker_principal_id'] if old else None
         active_id = prev_active if prev_active in assignees else None
       if old:
-        status_changed = old['status'] != status
+        if converting:
+          active_id = None
+          if kind == 'thread':
+            c.execute('INSERT INTO task_restore_settings '
+                      '(task_id,status,priority,blocked_reason,watchdog_enabled,watchdog_idle_sec,started_at,completed_at) '
+                      'SELECT id,status,priority,blocked_reason,watchdog_enabled,watchdog_idle_sec,started_at,completed_at '
+                      'FROM tasks WHERE id=?', (tid,))
+          elif saved:
+            c.execute('DELETE FROM task_restore_settings WHERE task_id=?', (tid,))
+        status_changed = converting or old['status'] != status
         status_changed_at = now if status_changed else old['status_changed_at']
         started_at = old['started_at'] or (now if status == 'in_progress' else None)
         if status in ('done', 'cancelled'):
           completed_at = old['completed_at'] or now
         else:
           completed_at = None
-        c.execute('UPDATE tasks SET title=?, description=?, status=?, priority=?, leader_principal_id=?, '
+        if kind == 'thread':
+          started_at = completed_at = None
+        elif saved:
+          started_at, completed_at = saved['started_at'], saved['completed_at']
+        c.execute('UPDATE tasks SET kind=?, title=?, description=?, status=?, priority=?, leader_principal_id=?, '
                   'blocked_reason=?, status_changed_at=?, started_at=?, completed_at=?, active_worker_principal_id=?, '
                   'origin_message_id=?, watchdog_enabled=?, watchdog_idle_sec=?, version=version+1, updated_at=? WHERE id=?',
-                  (title, description, status, priority, leader_id, blocked_reason,
+                  (kind, title, description, status, priority, leader_id, blocked_reason,
                    status_changed_at, started_at, completed_at, active_id, origin_message_id, wd_enabled, wd_idle, now, tid))
-        if wd_enabled != old['watchdog_enabled'] or wd_idle != old['watchdog_idle_sec']:
+        if converting or wd_enabled != old['watchdog_enabled'] or wd_idle != old['watchdog_idle_sec']:
           # Switching it off, on, or changing the quiet period starts the count over.
           c.execute('UPDATE tasks SET watchdog_nudges=0, watchdog_last_nudge_at=NULL, watchdog_tripped_at=NULL, '
                     'watchdog_dismissed_at=NULL WHERE id=?', (tid,))
@@ -1254,17 +1332,17 @@ class ProjectsMixin:
         tid = c.execute('INSERT INTO tasks(project_id,title,description,status,priority,created_by_principal_id,'
                         'leader_principal_id,version,status_changed_at,started_at,completed_at,blocked_reason,'
                         'active_worker_principal_id,origin_message_id,created_at,updated_at,'
-                        'watchdog_enabled,watchdog_idle_sec) '
-                        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                        'watchdog_enabled,watchdog_idle_sec,kind) '
+                        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                         (pid, title, description, status, priority, actor['id'], leader_id,
                          1, status_changed_at, started_at, completed_at, blocked_reason, active_id,
-                         origin_message_id, now, now, wd_enabled, wd_idle)).lastrowid
+                         origin_message_id, now, now, wd_enabled, wd_idle, kind)).lastrowid
       c.executemany('DELETE FROM task_assignees WHERE task_id=? AND principal_id=?',
                     ((tid, p) for p in current - assignees))
       c.executemany('INSERT INTO task_assignees VALUES (?, ?, ?)', ((tid, p, now) for p in assignees - current))
       history_id = self._record_task_save(c, tid, old, status, blocked_reason, assignees, current, leader_id,
                                           auto_note or note, None if auto_note and note else note_detail,
-                                          actor, now, active_id, stage=ev_stage, verdict=ev_verdict,
+                                          actor, now, active_id, task_kind=kind, stage=ev_stage, verdict=ev_verdict,
                                           source_message_id=ev_src_msg, artifact_refs=ev_art,
                                           visibility=ev_vis, idempotency_key=ev_idem)
       if auto_note and note:
@@ -1277,7 +1355,7 @@ class ProjectsMixin:
         c, 'task', f'task:{tid}', pid, tid, task_members, now, return_removed=True,
       )
       shared_changed = (
-        not old
+        not old or converting
         or title != old['title']
         or description != old['description']
         or status != old['status']

@@ -5,7 +5,7 @@ import json
 
 
 TASK_FIELDS = (
-  'id', 'project_id', 'title', 'status', 'priority', 'conversation_id',
+  'id', 'kind', 'project_id', 'title', 'status', 'priority', 'conversation_id',
   'version', 'created_at', 'updated_at', 'started_at', 'completed_at',
   'status_changed_at', 'blocked_reason', 'history_count',
   'watchdog',             # Task #260: present only for the Owner, a Consul or the project PM (projects.py)

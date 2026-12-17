@@ -79,6 +79,37 @@ def shard(items, n, weight=None):
   return [g for g in groups if g]
 
 
+def server_shards(ids, n):
+  """Return unittest targets, keeping small classes intact and spreading expensive ones by method."""
+  classes = {}
+  for test in sorted(ids):
+    classes.setdefault(test.rsplit('.', 1)[0], []).append(test)
+
+  blocks = []
+  for cls, methods in classes.items():
+    module = cls.split('.')[0]
+    if module.endswith('_e2e'):  # Browser classes skip in fast CI. test_run_e2e_parallel actually runs.
+      blocks.append((1, [cls]))
+      continue
+
+    # Relative costs per method: Git repos and multi-guest fixtures, then server boots and connector runs.
+    cost = 1
+    if module.startswith(('test_release_cli', 'test_guest_federation')):
+      cost = 4
+    elif module.startswith(('test_mcp', 'test_integration')):
+      cost = 2
+    weight = cost * len(methods)
+    if n > 1 and weight >= 16:  # At four shards, roughly four ordinary tests per batch or more.
+      for batch in shard(methods, n):
+        blocks.append((cost * len(batch), batch))
+    else:
+      blocks.append((weight, [cls]))
+
+  groups = shard(blocks, n, weight=lambda block: block[0])
+  # Batches from one class may land together. Keep their methods adjacent and in unittest order.
+  return [sorted(target for _, batch in group for target in batch) for group in groups]
+
+
 class Checks:
   """One run's checks. `ctx` carries the pins, the sandbox, the cache repository and the scrubber."""
 
@@ -253,67 +284,83 @@ class Checks:
     return self.verdict(res, (res.output.strip().splitlines() or [''])[-1])
 
   def list_test_ids(self, start, pattern, name):
-    """Test ids under `start`, discovered inside the sandbox (importing the tests runs branch code). (data, outcome)."""
+    """Return (ids, problem, discovery seconds). Imports run in their own sandbox step."""
     c = self.c
     ids_file = c.sandbox.tmp / f'{name}-test-ids.json'
     listing = c.sandbox.run([c.python, str(HELPERS / 'list_tests.py'), '.', pattern, str(ids_file)], start, c.timeout(),
                             c.cancel, {'PYTHONPATH': str(c.wt / 'server')})
+
+    def problem(out):
+      out.excerpt = c.scrub(f'discovery: {listing.seconds:.2f}s\n' + out.excerpt)
+      return None, out, listing.seconds
+
     if not listing.ok:
-      return None, self.verdict(listing)
+      return problem(self.verdict(listing))
     try:
       data = json.loads(ids_file.read_text(encoding='utf-8'))
     except (OSError, ValueError):
-      return None, Outcome('error', c.scrub(failure_excerpt(listing.output)))
+      return problem(Outcome('error', failure_excerpt(listing.output)))
     if data['broken']:
-      return None, Outcome('failed', c.scrub('cannot load: ' + ', '.join(data['broken'][:5])))
-    return data['ids'], None
+      return problem(Outcome('failed', 'cannot load: ' + ', '.join(data['broken'][:5])))
+    return data['ids'], None, listing.seconds
 
   def server_suite(self):
-    """The non-browser server tests, split by test class so each class keeps its own server and its order."""
+    """The non-browser server tests, batched by estimated cost."""
     c = self.c
     tests = c.wt / 'server' / 'tests'
-    ids, problem = self.list_test_ids(tests, 'test_*.py', 'server')
+    ids, problem, discovery = self.list_test_ids(tests, 'test_*.py', 'server')
     if problem:
       return problem
-    counts = {}
-    for i in ids:
-      counts[i.rsplit('.', 1)[0]] = counts.get(i.rsplit('.', 1)[0], 0) + 1
-    # Browser classes skip without LYRA_BROWSER_TESTS, so they cost almost nothing whatever their size.
-    weight = lambda cls: 1 if cls.split('.')[0].endswith('_e2e') or '_e2e' in cls.split('.')[0] else counts[cls]
-    groups = shard(sorted(counts), c.cfg['shards']['server'], weight=weight)
-    env = {'PYTHONPATH': str(c.wt / 'server')}
-    argvs = [self.py('-m', 'unittest', *[f'server.tests.{cls}' for cls in g]) for g in groups]
+    groups = server_shards(ids, c.cfg['shards']['server'])
+    # Tests import sibling helpers (e.g. test_server) even when they are first in a fresh shard.
+    env = {'PYTHONPATH': os.pathsep.join((str(c.wt / 'server'), str(tests)))}
+    argvs = [self.py('-m', 'unittest', *[f'server.tests.{target}' for target in g]) for g in groups]
     envs = {i: {**c.sandbox_shard_env(i), **env} for i in range(len(argvs))}
-    results = c.sandbox.run_many(argvs, c.wt, c.timeout('server'), c.cancel, envs)
-    outcome = self.combine(results, f'in {len(argvs)} shards')
-    return self.retry_flaky(results, outcome, c.wt, prefix='server.tests.', env=env) if outcome.state == 'failed' else outcome
+    return self.run_shards('server', discovery, argvs, c.wt, envs, prefix='server.tests.', env=env)
 
   def legatus_suite(self):
     c = self.c
     scripts = c.wt / 'connectors' / 'legatus' / 'scripts'
-    ids, problem = self.list_test_ids(scripts, 'test_*.py', 'legatus')
+    ids, problem, discovery = self.list_test_ids(scripts, 'test_*.py', 'legatus')
     if problem:
       return problem
     groups = shard(ids, c.cfg['shards']['legatus'])         # by test: one class holds most of the time
     argvs = [self.py('-m', 'unittest', *g) for g in groups]
     envs = {i: c.sandbox_shard_env(i) for i in range(len(argvs))}
-    results = c.sandbox.run_many(argvs, scripts, c.timeout('legatus'), c.cancel, envs)
-    outcome = self.combine(results, f'in {len(argvs)} shards')
-    return self.retry_flaky(results, outcome, scripts) if outcome.state == 'failed' else outcome
+    return self.run_shards('legatus', discovery, argvs, scripts, envs)
 
-  def combine(self, results, note):
+  def run_shards(self, suite, discovery, argvs, cwd, envs, **retry):
+    # Discovery has finished. Only the overall run deadline can shorten the suite budget.
     c = self.c
-    if any(r.cancelled for r in results):
-      return Outcome('skipped', 'cancelled')
-    if any(r.timed_out for r in results):
-      worst = next(r for r in results if r.timed_out)
-      return Outcome('error', f'timed out after {int(worst.seconds)}s\n' + c.scrub(failure_excerpt(worst.output)))
-    failed = [r for r in results if not r.ok]
-    if not failed:
-      return Outcome('passed', f'{sum(tests_ran(r.output) for r in results)} tests {note}')
-    return Outcome('failed', c.scrub(failure_excerpt(failed[0].output)))
+    results = c.sandbox.run_many(argvs, cwd, c.timeout(suite), c.cancel, envs)
+    outcome = self.combine(results, f'in {len(argvs)} shards', discovery)
+    if outcome.state == 'failed':
+      return self.retry_flaky(results, outcome, cwd, discovery=discovery, **retry)
+    return outcome
 
-  def retry_flaky(self, results, outcome, cwd, prefix='', env=None):
+  @staticmethod
+  def timings(results, discovery):
+    times = [f'shard {i}: {r.seconds:.2f}s' for i, r in enumerate(results)]
+    if discovery is not None:
+      times.insert(0, f'discovery: {discovery:.2f}s')
+    return ', '.join(times)
+
+  def combine(self, results, note, discovery=None):
+    c = self.c
+    timing = self.timings(results, discovery)
+    if any(r.cancelled for r in results):
+      return Outcome('skipped', 'cancelled\n' + timing)
+    expired = [i for i, r in enumerate(results) if r.timed_out]
+    failed = [i for i, r in enumerate(results) if not r.ok]
+    if not failed:
+      return Outcome('passed', f'{sum(tests_ran(r.output) for r in results)} tests {note}\n{timing}')
+    indices = expired or failed
+    status = 'timed out' if expired else 'failed'
+    summary = ', '.join(f'shard {i}' for i in indices) + ' ' + status
+    detail = failure_excerpt(results[indices[0]].output)
+    return Outcome('error' if expired else 'failed', c.scrub(f'{summary}\n{timing}\n{detail}'))
+
+  def retry_flaky(self, results, outcome, cwd, prefix='', env=None, discovery=None):
     """A shard that failed only on tests the configuration calls flaky gets those tests once more."""
     c = self.c
     ids = sorted({i for r in results if not r.ok for i in failing_ids(r.output)})
@@ -322,7 +369,8 @@ class Checks:
       return outcome
     again = c.sandbox.run(self.py('-m', 'unittest', *[prefix + i for i in ids]), cwd, c.timeout(), c.cancel, env)
     if again.ok:
-      return Outcome('flaky', 'passed on a second try: ' + ', '.join(ids))
+      timing = self.timings(results, discovery)
+      return Outcome('flaky', c.scrub(f'passed on a second try: {", ".join(ids)}\n{timing}'))
     return outcome
 
   def plan(self):

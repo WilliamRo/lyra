@@ -730,21 +730,106 @@ class Chrome:
                      + self._navigation_diagnostics())
     return r.get('result', {}).get('value')
 
-  def wait_for(self, expr, timeout=60, interval=0.1):
-    t0 = time.time()
-    while time.time() - t0 < timeout:
+  @staticmethod
+  def _context_lost(exc):
+    msg = str(exc).split('\n', 1)[0]
+    return 'Execution context was destroyed' in msg or 'Cannot find context' in msg
+
+  def _navigating(self, event_start):
+    # A reload can replace the context between the failed predicate and this probe.
+    try:
+      if self.eval('document.readyState') != 'complete':
+        return True
+    except CDPError as exc:
+      if self._context_lost(exc):
+        return True
+      raise
+    return any(e.get('sessionId') == self.session and e.get('method') in (
+      'Page.frameNavigated', 'Page.frameStartedLoading', 'Page.loadEventFired', 'Runtime.executionContextsCleared',
+      'Runtime.executionContextDestroyed') for e in self.events[event_start:])
+
+  def wait_for(self, expr, timeout=60, interval=0.1, diagnose=None):
+    """Poll a JS predicate. On timeout, sample an optional JS expression or zero-argument callable."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+      start = len(self.events)
       try:
         v = self.eval(expr)
       except CDPError as exc:
-        msg = str(exc)
-        if 'Execution context was destroyed' in msg or 'Cannot find context' in msg:
-          time.sleep(interval)
-          continue
-        raise
-      if v:
-        return v
-      time.sleep(interval)
-    raise CDPError('timed out waiting for ' + expr + self._navigation_diagnostics())
+        if not self._context_lost(exc) and not (
+            str(exc).startswith('eval failed: ReferenceError:') and self._navigating(start)):
+          raise
+      else:
+        if v:
+          return v
+      time.sleep(min(interval, max(0, deadline - time.monotonic())))
+    detail = ''
+    if diagnose is not None:
+      try:
+        observed = diagnose() if callable(diagnose) else self.eval(diagnose, timeout=2)
+        detail = '\nObserved: ' + repr(observed)[:1500]
+      except Exception as exc:  # The original timeout still matters if the page went away.
+        detail = '\nDiagnostic failed: ' + str(exc)[:500]
+    raise CDPError('timed out waiting for ' + expr + detail + self._navigation_diagnostics())
+
+  def click_in_place(self, selector):
+    """Click the visible center without scrolling. Refuse to click through an overlay."""
+    def point(at=None):
+      hit = self.eval("""(() => {
+        const el = document.querySelector(%s);
+        if (!el) return {missing:true};
+        const r = el.getBoundingClientRect();
+        const left = Math.max(r.left, 0), top = Math.max(r.top, 0);
+        const right = Math.min(r.right, innerWidth), bottom = Math.min(r.bottom, innerHeight);
+        const [x,y] = %s || [(left + right) / 2, (top + bottom) / 2];
+        const target = document.elementFromPoint(x, y);
+        return {x, y, ok:right > left && bottom > top && el.contains(target),
+                hit:target && target.tagName + '#' + target.id, scrollTop:el.parentElement?.scrollTop};
+      })()""" % (json.dumps(selector), json.dumps(at)))
+      if not hit.get('ok'):
+        raise CDPError(f'cannot click {selector} in place: {hit}')
+      return hit['x'], hit['y']
+
+    x, y = point()
+    self.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y})
+    point((x, y))  # Hover can replace the toolbar or move its controls.
+    for kind in ('mousePressed', 'mouseReleased'):
+      self.send('Input.dispatchMouseEvent', {'type': kind, 'x': x, 'y': y, 'button': 'left', 'clickCount': 1})
+
+  def wait_scroll_settled(self, selector, frames=3, timeout=5):
+    """Return scrollTop after consecutive frames at the same position on the same element."""
+    if frames < 2:
+      raise ValueError('need at least two frames')
+    result = self.eval("""new Promise(resolve => {
+      let previous, top, count = 0, frame;
+      const timer = setTimeout(() => { cancelAnimationFrame(frame); resolve(null); }, %s);
+      function sample() {
+        const el = document.querySelector(%s);
+        const now = el?.scrollTop;
+        count = !el ? 0 : el === previous && now === top ? count + 1 : 1;
+        previous = el;
+        top = now;
+        if (count >= %s) { clearTimeout(timer); resolve(top); }
+        else frame = requestAnimationFrame(sample);
+      }
+      frame = requestAnimationFrame(sample);
+    })""" % (int(timeout * 1000), json.dumps(selector), int(frames)), timeout=timeout + 1)
+    if result is None:
+      raise CDPError(f'scroll did not settle for {selector}' + self._navigation_diagnostics())
+    return result
+
+  def wait_dialog_ready(self, dialog_sel, control_sel, timeout=8):
+    """Wait for open, then for an actionable control inside that dialog, sharing one deadline."""
+    deadline = time.monotonic() + timeout
+    dialog = f'document.querySelector({json.dumps(dialog_sel)})'
+    self.wait_for(dialog + '?.open', timeout=timeout)
+    state = """(() => {
+      const d = %s, c = d?.querySelector(%s);
+      return {open:!!d?.open, present:!!c, visible:!!c?.getClientRects().length,
+              blocked:!!c?.closest(':disabled, [aria-disabled="true"], [inert], [aria-busy="true"]')};
+    })()""" % (dialog, json.dumps(control_sel))
+    self.wait_for(f'((s) => s.open && s.visible && !s.blocked)({state})',
+                  timeout=max(0, deadline - time.monotonic()), diagnose=state)
 
   def tap(self, x, y):
     if os.name == 'nt' or sys.platform.startswith('linux'):

@@ -79,8 +79,10 @@ window.LyraQuickSwitcher = (() => {
         const group = B.isGroup(c);
         const humanDm = c.kind === 'human_dm';
         const peer = humanDm ? convHumanPeer(c) : null;
+        const groupTask = group && c.kind === 'task' ? B.groupContext(c, S.board?.projects).task : null;
         return { key, run,
-          kind: group ? `${groupKindLabel(c.kind)} chat` : (humanDm || (c.kind === 'agent_guest' && !B.isTeam(c))) ? 'Direct message' : 'Conversation',
+          kind: group ? (isThread(groupTask) ? 'Thread' : `${groupKindLabel(c.kind, groupTask)} chat`)
+            : (humanDm || (c.kind === 'agent_guest' && !B.isTeam(c))) ? 'Direct message' : 'Conversation',
           label: peer ? `${peer.display_name}${peer.handle ? ' @' + peer.handle : ''}` : convTitle(c),
           sub: c.last ? B.plainExcerpt(c.last.excerpt) : '', avatar: group ? null : (humanDm ? peer : convAgents(c)[0]) };
       }

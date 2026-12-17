@@ -190,7 +190,7 @@ function fallbackDrawerTriggers(conv, group, face, title, subtitles, count) {
     if (ev.detail && !selection.isCollapsed && ev.currentTarget.querySelector('.who-sub')?.contains(selection.anchorNode)) return;
     lazyOpenMembers(conv.id, ev.currentTarget);
   };
-  const phoneStatus = mqPhone.matches && !isGuest() && group.task ? stateLabel(TASK_STATES, group.task.status) : '';
+  const phoneStatus = mqPhone.matches && !isGuest() && group.task ? taskStatusLabel(group.task) : '';
   const trigger = (cls, ...children) => h('button', {
     type: 'button', class: cls, 'data-tip': 'Members and roles', 'data-conv-id': conv.id,
     'aria-label': 'Members and roles, ' + count + ': ' + names + (phoneStatus ? ', ' + phoneStatus : ''),
@@ -198,7 +198,7 @@ function fallbackDrawerTriggers(conv, group, face, title, subtitles, count) {
     onclick: showMembers,
   }, ...children);
   const subtitle = mqPhone.matches ? subtitles.phone : subtitles.desktop;
-  const dot = phoneStatus ? h('span', { class: 'hdr-status-dot', 'data-status': taskStatusCls(group.task.status) },
+  const dot = phoneStatus && !isThread(group.task) ? h('span', { class: 'hdr-status-dot', 'data-status': taskStatusCls(group.task.status) },
     h('span', { class: 'sr-only', text: phoneStatus + ', ' })) : null;
   const body = h('span', { class: 'conv-who' }, title, subtitle ? h('span', { class: 'who-sub' }, dot, subtitle) : null);
   const stack = h('span', { class: 'avatar-stack' }, people.slice(0, 4).map((p) => {
@@ -224,6 +224,64 @@ async function ensureImgPop() {
     });
   }
   return MOD.pop;
+}
+
+// Task #351: message widgets live in a lazy bundle, created on the first widget in view.
+let widgetsUI = null;
+let widgetSession = 0;                  // bumped on sign-out: a bundle still loading then mounts nothing
+function ensureWidgets() {
+  if (widgetsUI) return Promise.resolve(widgetsUI);
+  return (MOD.lazy ? MOD.lazy.load('widgets') : Promise.resolve()).then(() => widgetsUI || (widgetsUI = window.LyraWidgets.create({
+    api: (method, path, body) => api(method, path, body), copyText: (t) => copyText(t), toast: (t) => toast(t),
+    isPhone: () => isPhoneViewport(), connected: () => !!S.conn.up, messagesBox: () => $('messages'),
+    assetUrl: (rel) => MOD.lazy ? MOD.lazy.assetUrl(rel) : '/static/' + rel })));
+}
+// The bubble shows the author's text; the server appends the widget summary to the body for search and notices.
+function widgetBody(m) {
+  const sum = m.widget?.summary || '', body = m.body || '';
+  return sum && body.endsWith(sum) ? body.slice(0, -sum.length).trim() : body;
+}
+function widgetSlot(m, ext) {
+  // The hint is a number from the author or a joined org; never text that reaches a style attribute.
+  const hint = m.widget.height_hint;
+  const slot = h('div', { class: 'lw-slot' });
+  slot.style.height = ((typeof hint === 'number' && Number.isFinite(hint) ? Math.min(640, Math.max(96, Math.round(hint))) : 240) + 38) + 'px';
+  const session = widgetSession;
+  ensureWidgets().then((ui) => {
+    if (session === widgetSession && slot.isConnected) ui.mount(slot, m, ext ? ext.widget?.(m) || { remote: true, supported: false } : null);
+  })
+    .catch(() => slot.replaceWith(h('div', { class: 'msg-state failed', text: 'This widget could not load.' })));
+  return slot;
+}
+// Consecutive widget actions fold into one row; each names who did what and whether it was applied. It is a thread row
+// like any other: Up and Down move between rows, Right reaches its button, Enter or Space opens the list.
+function widgetAuditRow(run, previous, ext) {
+  const sig = JSON.stringify(run.map((m) => [m.id, m.widget_action?.status]));
+  if (previous && previous.dataset.lwAudit === sig) return previous;
+  const label = (m) => `${m.widget_action?.actor?.display_name || m.sender?.display_name || 'Someone'}: ${m.widget_action?.action || 'action'}` +
+    (m.widget_action && m.widget_action.status !== 'applied' ? ` (${m.widget_action.status})` : '');
+  const list = h('ol', { class: 'lw-audit-list', hidden: true }, run.map((m) => h('li', { text: label(m) })));
+  const btn = h('button', { type: 'button', class: 'lw-audit-btn', 'aria-expanded': 'false', onclick: () => {
+    list.hidden = !list.hidden; btn.setAttribute('aria-expanded', String(!list.hidden)); } }, icon('list', 12),
+  h('b', { text: run.length === 1 ? '1 widget action' : `${run.length} widget actions` }),
+  h('span', { text: ' · ' + run.slice(-3).map(label).join(' · ') }));
+  return h('div', { class: 'msg lw-audit', 'data-msg-id': String(run[0].id), 'data-ext-msg-id': ext ? String(run[0].id) : null,
+    'data-lw-audit': sig, tabindex: '-1', onkeydown: (ev) => (ext ? ext.key?.(ev, run[0]) : auditKey(ev)) }, btn, list);
+}
+function auditKey(ev) {
+  const row = ev.currentTarget, btn = row.querySelector('.lw-audit-btn');
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.isComposing) return;
+  if (ev.target === btn) {
+    if (ev.key === 'ArrowLeft' || ev.key === 'Escape') { ev.preventDefault(); row.focus(); }
+    return;
+  }
+  if (ev.target !== row) return;
+  if (ev.key === 'ArrowRight') { ev.preventDefault(); btn.focus(); return; }
+  if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); btn.click(); return; }
+  const rows = threadRows(), to = B.rowStep(rows.length, rows.indexOf(row), ev.key);
+  if (to === null) return;
+  ev.preventDefault();
+  if (to === 'composer') focusComposer(); else focusRow(rows[to]);
 }
 
 async function ensureComments() {
@@ -290,6 +348,8 @@ const fedHost = {
   getLocalHandles: () => (S.board?.agents || []).map((a) => a.handle).filter(Boolean),
   renderMarkdown: (text, opts) => renderBody(text, Object.assign({ external: true }, opts || {})),
   renderMessage: (m, ext) => messageNode(m, { ext }),
+  widgetEvent: (type, d, scope) => widgetsUI?.onEvent(type, d, scope),
+  dropWidgets: (scope) => widgetsUI?.dropScope(scope),
   enterRemoteThread: () => {
     if (S.conv) {
       leaveConv(true);
@@ -577,8 +637,25 @@ mqViewportZoom.addEventListener('change', () => {
 });
 const TASK_STATES = [['open', 'Open'], ['planning', 'Planning'], ['in_progress', 'In progress'], ['in_review', 'In review'],
   ['blocked', 'Blocked'], ['done', 'Done'], ['cancelled', 'Cancelled']];
+const THREAD_STATES = [['open', 'Open'], ['closed', 'Closed']];
 const PROJECT_STATES = [['active', 'Active'], ['paused', 'Paused'], ['completed', 'Completed'], ['archived', 'Archived']];
 const PRIORITIES = [[0, 'Low'], [1, 'Normal'], [2, 'High'], [3, 'Urgent']];
+function isThread(t) { return !!(t && t.kind === 'thread'); }
+function taskStatesFor(t) { return isThread(t) ? THREAD_STATES : TASK_STATES; }
+function taskStatusLabel(t) { return stateLabel(taskStatesFor(t), t?.status || 'open'); }
+function defaultThreadStatusFor(t) {
+  return t && (t.status === 'done' || t.status === 'cancelled') ? 'closed' : 'open';
+}
+function taskHasActiveWork(task, convId = task?.conversation_id) {
+  const activeStatus = !!(task && ['in_progress', 'in_review', 'blocked'].includes(task.status));
+  const handoff = !!(task && (task.active_worker || task.active_worker_principal_id));
+  const c = convId != null ? { id: convId, kind: 'task' } : null;
+  const liveReply = !!(task?.now?.length || (c && threadAnsweringForConv(c, null, task)));
+  const wd = task?.watchdog;
+  const watchdog = !!(wd && (wd.enabled || wd.state === 'nudged' || wd.state === 'tripped'));
+  return { any: activeStatus || handoff || liveReply || watchdog, activeStatus,
+    blocked: task?.status === 'blocked', handoff, liveReply, watchdog };
+}
 const CONV_LIST = MOD.store?.CONV_LIST || { min: 240, max: 440, initial: 290 };
 const PROJ_LIST = MOD.store?.PROJ_LIST || { min: 240, max: 440, initial: 300 };
 const SIDEBAR = MOD.store ? MOD.store.SIDEBAR : { min: 280, max: 560, initial: 360 };
@@ -706,16 +783,19 @@ function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return
 // Task #246: keyed reconciliation for the sidebar lists (agents, Needs you, conversations). A re-render still
 // builds fresh nodes with h(); reconcile() keeps every live node whose rendering is unchanged, so focus, hover,
 // tooltips and scroll position survive SSE ticks and nothing is rebuilt when nothing changed.
-// - Leaves are nodes with h() handlers (_on) or a datum (_d, keyed by _k): a live leaf is kept only when its
+// - Leaves are nodes with h() handlers (_on), a datum (_d, keyed by _k) or an explicit _leaf mark: a live leaf is kept only when its
 //   markup is identical, and then its datum object is refreshed in place, so the kept handlers (closures over
 //   that object) read the current data instead of a stale snapshot. A changed leaf is replaced whole.
 // - Containers are kept: their attributes are synced and their children reconciled, by _k where set and
 //   otherwise by position among siblings of the same tag and base class.
 const RK_SKIP = 'aria-describedby';                  // tooltip.js marks the hovered anchor; it is not rendering
+// el._live names attributes that may change without replacing a kept leaf (a hover tip): reconcile copies them.
 function rkSig(el) {
   if (el.nodeType !== 1) return el.nodeType + ':' + el.nodeValue;
   let s = '<' + el.nodeName;
-  for (const a of [...el.attributes].sort((x, y) => (x.name < y.name ? -1 : 1))) if (a.name !== RK_SKIP) s += ` ${a.name}=${a.value}`;
+  for (const a of [...el.attributes].sort((x, y) => (x.name < y.name ? -1 : 1))) {
+    if (a.name !== RK_SKIP && !el._live?.includes(a.name)) s += ` ${a.name}=${a.value}`;
+  }
   for (const c of el.childNodes) s += rkSig(c);
   return s + '>';
 }
@@ -729,9 +809,13 @@ function refreshDatum(to, from) {
 }
 function rkAdopt(o, n) {
   if (o.nodeType !== 1) { if (o.nodeValue !== n.nodeValue) o.nodeValue = n.nodeValue; return o; }
-  if (n._on || n._d !== undefined) {
+  if (n._on || n._leaf || n._d !== undefined) {
     if (rkSig(o) !== rkSig(n)) return n;
     refreshDatum(o._d, n._d);
+    for (const name of n._live || []) {
+      const v = n.getAttribute(name);
+      if (v === null) o.removeAttribute(name); else if (o.getAttribute(name) !== v) o.setAttribute(name, v);
+    }
     return o;
   }
   for (const a of [...o.attributes]) if (a.name !== RK_SKIP && !n.hasAttribute(a.name)) o.removeAttribute(a.name);
@@ -1101,6 +1185,11 @@ function reloadForOwnerCsp(guestsTab) {
   location.reload();
 }
 function showLogin(ended = false, error) {
+  liveAgents.clear();
+  widgetSession += 1;
+  widgetsUI?.dropScope('local');                     // no widget, Escape handler or full view outlives the session
+  takeBootPreload()?.controller.abort();
+  if (S.me) window.LyraBrand?.bumpAuth?.();          // a session ended (sign-out or 401): other tabs' preloads are stale
   resetTyping();
   const guest = isGuest();
   const guestAccessEnded = guest && ended && signingOut !== S.session;
@@ -1255,6 +1344,43 @@ function renderIdentityChip() {
 }
 $('guest-identity').addEventListener('click', () => avatarEditor(() => startAvatarDialog('self', S.board ? viewer() : null)));
 
+// Task #340: brand.js paints #boot-shell and starts the first bootstrap read before this file runs.
+function clearBootShell() {
+  $('boot-shell')?.remove();
+  document.documentElement.removeAttribute('data-boot-sidebar');
+}
+function takeBootPreload() {
+  const pre = window.__lyraBootPreload || null;
+  window.__lyraBootPreload = null;
+  return pre;
+}
+// An opaque tag of the signed-in identity. When it differs from the last boot's, other tabs' preloads are stale.
+function noteAuthIdentity(id) {
+  let h = 5381;
+  for (let i = 0; i < id.length; i++) h = (h * 33 + id.charCodeAt(i)) >>> 0;
+  const tag = h.toString(36);
+  try {
+    const prev = localStorage.getItem('lyra.auth.tag');
+    if (prev === tag) return;
+    localStorage.setItem('lyra.auth.tag', tag);
+    if (prev) window.LyraBrand?.bumpAuth?.();
+  } catch (_e) { /* storage unavailable: sign-in and sign-out still bump */ }
+}
+async function bootPreloadData(pre) {
+  const session = S.session, stop = () => pre.controller.abort();
+  session.signal.addEventListener('abort', stop, { once: true });
+  let r;
+  try { r = await pre.promise; } finally { session.signal.removeEventListener('abort', stop); }
+  if (session !== S.session) throw new DOMException('Session ended.', 'AbortError');
+  if (r.build && MOD.lazy) MOD.lazy.observeBuild(r.build);
+  if (!r.ok) {
+    const err = new Error(r.data?.message || r.data?.error || `HTTP ${r.status}`);
+    err.status = r.status; err.data = r.data;
+    throw err;
+  }
+  return r.data;
+}
+
 async function boot(fromSignin = false) {
   const seq = loginAttempt;
   let snapshot;
@@ -1269,9 +1395,18 @@ async function boot(fromSignin = false) {
     try {
       let query = savedConv == null ? '' : '&conv_id=' + encodeURIComponent(savedConv);
       if (savedTabIds.length) query += '&tab_ids=' + encodeURIComponent(savedTabIds.join(','));
-      snapshot = await api('GET', '/api/v1/bootstrap?compact=1' + query);
+      const path = '/api/v1/bootstrap?compact=1' + query, pre = takeBootPreload();
+      // Another tab's sign-in or sign-out since brand.js started the read makes it stale: never render it.
+      const stale = () => pre.stale || pre.authEpoch !== window.LyraBrand?.authEpoch?.();
+      let usePre = !!pre && !fromSignin && pre.path === path && !stale();
+      if (pre && !usePre) pre.controller.abort();
+      if (usePre) {
+        try { snapshot = await bootPreloadData(pre); } catch (e) { if (!stale()) throw e; }
+        if (stale()) { snapshot = null; usePre = false; }
+      }
+      if (!usePre) snapshot = await api('GET', path);
       identity = snapshot.user;
-      snapshot.readStartedAt = readStartedAt;
+      snapshot.readStartedAt = usePre ? pre.startedAt : readStartedAt;
     } catch (e) {
       if (e.status === 401 || e.name === 'AbortError') throw e;
     }
@@ -1284,6 +1419,7 @@ async function boot(fromSignin = false) {
     S.me = identity;
     S.role = S.me.role === 'guest' ? 'guest' : 'owner';
     document.body.dataset.role = S.role;
+    noteAuthIdentity(S.role + ':' + S.me.principal_id);
     store = isGuest() && MOD.store ? MOD.store.create(null, { namespace: 'guest-' + S.me.principal_id }) : ownerStore;
     recentViews = isGuest() && MOD.recent ? MOD.recent.create(null, { namespace: 'guest-' + S.me.principal_id }) : ownerRecent;
     chatTabs = isGuest() && MOD.recent && MOD.recent.createChatTabs
@@ -1304,6 +1440,7 @@ async function boot(fromSignin = false) {
   }
   $('login').hidden = true;
   $('main').hidden = false;
+  clearBootShell();
   try {
     await refreshAll(true, snapshot);
     if (seq !== loginAttempt) return;
@@ -1347,6 +1484,7 @@ async function openSignin(ended, error) {
   } catch (err) {
     if (seq !== loginAttempt) return;
     $('login').hidden = $('login-error').hidden = false;
+    clearBootShell();
     $('login-submit').disabled = true;
     renderLazyError($('login-error'), () => openSignin(ended, error), err);
     if (err?.code !== 'version_skew') toast("Couldn't load sign-in.", 'bad');
@@ -1354,6 +1492,7 @@ async function openSignin(ended, error) {
   }
   if (seq !== loginAttempt) return;
   $('login').hidden = false;
+  clearBootShell();
   showLoginState(loginFromUrl(), true);
   if (error) showSigninError(error);
   if (ended) {
@@ -1678,6 +1817,8 @@ function applyConvWidth() {
   const max = convMax();
   const width = Math.min(S.view.convListWidth, max);
   chatsGrid.style.setProperty('--conv-w', width + 'px');
+  document.documentElement.style.removeProperty('--conv-w');   // the boot shell's copy (Task #340)
+  if (isGuest()) { try { localStorage.setItem('lyra.guest.convW', String(S.view.convListWidth)); } catch (_e) { /* no storage */ } }
   $('conv-resizer').setAttribute('aria-valuemax', String(max));
   $('conv-resizer').setAttribute('aria-valuenow', String(width));
 }
@@ -2396,7 +2537,7 @@ function syncOpenConv() {
 
 function projectChatListKey() {
   return JSON.stringify((S.board?.projects || []).map(p => [p.id, p.name, p.avatar, p.status, p.access, p.conversation_id,
-    (p.tasks || []).map(t => [t.id, t.conversation_id, t.status, t.priority])]));
+    (p.tasks || []).map(t => [t.id, t.conversation_id, t.kind || 'task', t.status, t.priority])]));
 }
 
 async function refreshWanted(want, propagate) {
@@ -2445,7 +2586,8 @@ async function refreshWanted(want, propagate) {
   // A board-only refresh can change the tree, task summaries, or the question badges.
   const questionsChanged = gotBoard && wantFullBoard && (previousQuestions.length !== S.questions.length ||
     previousQuestions.some((q, i) => B.questionKey(q) !== B.questionKey(S.questions[i])));
-  if (gotConvs || gotQuestions || questionsChanged || (wantAnyBoard && typingStateKey() !== typingBefore)
+  const typingChanged = wantAnyBoard && typingStateKey() !== typingBefore;
+  if (gotConvs || gotQuestions || questionsChanged || typingChanged
       || (gotBoard && wantFullBoard && projectChatListKey() !== projectRows)) renderConvList();
   else if (gotBoard) refreshTaskRowTips();
   if (gotConvs && !S.resync.pending) await notifyNewMessages();
@@ -2459,6 +2601,7 @@ async function refreshWanted(want, propagate) {
   if (isGuest() && (gotBoard || gotConvs || gotQuestions)) renderNeeds();
   if (gotBoard || gotConvs || gotQuestions) renderTitle();
   if ((gotQuestions || questionsChanged) && $('fav-dialog').open) favorites.paint();
+  if (gotBoard) window.syncConvertDialogOnBoardUpdate?.();
   if (willReloadConv) {
     await reloadConv({
       propagate,
@@ -2469,6 +2612,8 @@ async function refreshWanted(want, propagate) {
   } else if (gotBoard && S.conv) {
     renderThreadHeader();
     renderComposerIdle();
+  } else if (typingChanged) {
+    syncHeaderThreadActivity();
   }
   if (want.taskHistory && TH.taskId != null && $('task-history-dialog').open) await loadTaskHistory(true);
 }
@@ -2488,7 +2633,7 @@ function invalidate(flags) {
 
 const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'roster_order', 'project', 'message', 'message_state',
   'message_progress', 'queue_reordered', 'reaction', 'question', 'comment', 'pin', 'conversation', 'server', 'role_badge', 'memory', 'memory_read',
-  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'replay_end', 'reset', 'tick'];
+  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'widget', 'widget_action', 'replay_end', 'reset', 'tick'];
 
 function stopEvents(keepGrace) {
   if (S.es) { S.es.close(); S.es = null; }
@@ -2901,6 +3046,14 @@ function onEvent(type, ev) {
         onReactionEvent(d);
       }
       break;
+    case 'widget':
+    case 'widget_action':
+      if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
+      if (inConv) {
+        widgetsUI?.onEvent(type, d, 'local');
+        if (type === 'widget_action') invalidate(d.status === 'pending' ? { convAppend: true } : { convDirtyId: d.action_message_id });
+      }
+      break;
     case 'pin':
       if (d.conversation_id != null) S.pinsCache.delete(d.conversation_id);
       if (inConv) {
@@ -2965,6 +3118,7 @@ function setConn(up, text) {
   live.classList.toggle('on', up && !syncing);
   live.classList.toggle('off', !up || syncing);
   document.querySelector('.topbar .brand').dataset.live = up && !syncing ? 'on' : 'off';
+  widgetsUI?.connection(up);
   if (text) showBanner(text, false);
 }
 
@@ -3077,7 +3231,7 @@ function notificationTrack() {
 function chatSettings(c, group, existing, { full = false } = {}) {
   const box = existing || h('div', { class: 'hdr-ctl' });
   if (!isGuest()) {
-    const label = c.kind === 'task' ? 'Edit task' : 'Edit project';
+    const label = group?.task && isThread(group.task) ? 'Edit thread' : c.kind === 'task' ? 'Edit task' : 'Edit project';
     if (!existing) box.append(h('button', { type: 'button', class: 'icon-btn chat-edit',
       'aria-label': label, 'data-tip': label, 'data-focus': (full ? 'drawer-edit-' : 'chat-edit-') + c.id,
       onclick: ev => {
@@ -3087,7 +3241,10 @@ function chatSettings(c, group, existing, { full = false } = {}) {
         ev.currentTarget.focus({preventScroll:true});
         if (task) openTaskDialog(project, task); else openProjectDialog(project);
       } }, icon('edit', 16)));
-    box.firstChild.disabled = !group.project || (c.kind === 'task' && !group.task);
+    const btn = box.firstChild;
+    btn.setAttribute('aria-label', label);
+    btn.dataset.tip = label;
+    btn.disabled = !group.project || (c.kind === 'task' && !group.task);
     return box;
   }
   let toggle = box.querySelector('button');
@@ -3422,6 +3579,7 @@ function workText(a) {
 }
 
 function goToWork(w) {
+  if (!w) return;                                 // the work ended under a kept label (e.g. a deferred drag repaint)
   if (w.kind === 'task' && w.task) openGroupChat(w.conversation_id, () => jumpToTask(w.project && w.project.id, w.task.id));
   else if (w.kind === 'project') openGroupChat(w.conversation_id);
   else jumpToMessage(w.message_id, { convId: w.conversation_id });
@@ -3436,15 +3594,15 @@ function workLink(a) {
   const w = a.current_work;
   if (!w) return null;
   if (w.kind === 'task' && w.task) {
-    return h('button', { type: 'button', class: 'work-link', 'data-tip': workHint(w), onclick: () => goToWork(w) },
+    return h('button', { type: 'button', class: 'work-link', 'data-tip': workHint(w), onclick: () => goToWork(a.current_work) },
     w.project ? h('span', { class: 'muted', text: w.project.name + ' › ' }) : null,
     h('span', { text: `#${w.task.id} ${w.task.title}` }));
   }
   if (w.kind === 'project') {
-    return h('button', { type: 'button', class: 'work-link', 'data-tip': workHint(w), onclick: () => goToWork(w) },
+    return h('button', { type: 'button', class: 'work-link', 'data-tip': workHint(w), onclick: () => goToWork(a.current_work) },
       `${w.project ? w.project.name : 'Project'} chat`);
   }
-  return h('button', { type: 'button', class: 'work-link', 'data-tip': workHint(w), onclick: () => goToWork(w) },
+  return h('button', { type: 'button', class: 'work-link', 'data-tip': workHint(w), onclick: () => goToWork(a.current_work) },
   `Replying to ${w.from ? w.from.display_name : 'a message'}`, h('span', { class: 'muted tnum', text: ` #${w.message_id}` }));
 }
 
@@ -3456,9 +3614,10 @@ function taskChipInfo(taskId) {
     return { tip: `Task #${taskId}`, ariaLabel: `Task #${taskId}`, fullTip: false };
   }
   const t = found.task;
-  const title = `Task #${t.id}: ${t.title}`;
+  const thread = isThread(t);
+  const title = `${thread ? 'Thread' : 'Task'} #${t.id}: ${t.title}`;
   const hasChat = t.conversation_id != null && (S.convs.some((c) => c.id === t.conversation_id) || S.convArchive.archived_count > 0);
-  const hint = hasChat ? 'Click: task chat · Middle-click: Projects' : 'Click: Projects';
+  const hint = hasChat ? `Click: ${thread ? 'thread' : 'task'} chat · Middle-click: Projects` : 'Click: Projects';
   return { tip: `${title}\n${hint}`, ariaLabel: title, fullTip: true };
 }
 
@@ -3513,7 +3672,9 @@ function projectChipInfo(projectId) {
     return { tip: `Project #${projectId}`, ariaLabel: `Project #${projectId}`, fullTip: false };
   }
   const status = stateLabel(PROJECT_STATES, p.status || 'active');
-  const open = (p.tasks || []).filter((t) => t.status !== 'done' && t.status !== 'cancelled').length;
+  const open = Array.isArray(p.tasks) && (p.tasks.length || !p.task_counts?.total)
+    ? p.tasks.filter((t) => !isThread(t) && t.status !== 'done' && t.status !== 'cancelled').length
+    : Math.max(0, (p.task_counts?.total || 0) - (p.task_counts?.done || 0) - (p.task_counts?.cancelled || 0));
   const members = (p.members || []).length;
   const hasChat = p.conversation_id != null && S.convs.some((c) => c.id === p.conversation_id);
   const head = `Project #${p.id} · ${p.name} (${status})`;
@@ -3540,7 +3701,11 @@ function chipCtx(before) {
 function canJumpConv(id) { return isGuest() ? S.convs.some((c) => c.id === id) : true; }
 
 function convKindText(c) {
-  return c.kind === 'task' ? 'Task chat' : c.kind === 'project' ? 'Project chat'
+  if (c.kind === 'task') {
+    const t = B.groupContext(c, S.board?.projects).task;
+    return isThread(t) ? 'Thread' : 'Task chat';
+  }
+  return c.kind === 'project' ? 'Project chat'
     : c.kind === 'agent_agent' ? 'Agent-to-agent chat' : 'Direct message';
 }
 
@@ -4087,7 +4252,19 @@ function roleBadge(role) {
   return t ? h('span', { class: `pill ${t.cls}`, text: t.text }) : null;
 }
 
-function agentRow(a) {
+// Task #348: every render of an agent's row closes over one datum object, refreshed in place. Kept leaves (the
+// row button under the pointer) then read current data, so the row reconciles child by child instead of being
+// swapped whole on each live tick, which dropped the hover highlight.
+const liveAgents = new Map();
+function liveAgent(fresh) {
+  let d = liveAgents.get(fresh.id);
+  if (!d) liveAgents.set(fresh.id, d = {});
+  refreshDatum(d, fresh);
+  return d;
+}
+
+function agentRow(fresh) {
+  const a = liveAgent(fresh);
   const p = a.presence || {};
   const st = p.status || {};
   const consul = a.role === 'consul';
@@ -4124,7 +4301,7 @@ function agentRow(a) {
     'data-tip': tip, 'data-tip-full': '',
     onclick: () => {
       toggleIn(S.view.expandedAgentIds, a.id);
-      if (admitted) {
+      if (a.status === 'admitted') {
         const nowExpanded = S.view.expandedAgentIds.includes(a.id);
         S.focusedAgentId = nowExpanded ? a.id : (S.view.expandedAgentIds[S.view.expandedAgentIds.length - 1] || null);
       }
@@ -4134,18 +4311,22 @@ function agentRow(a) {
     oncontextmenu: admitted ? (ev) => openAgentMenu(ev, a) : null,
     onkeydown: admitted ? (ev) => { if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openAgentMenu(ev, a); } : null },
     h('span', { class: 'agent-chev', 'aria-hidden': 'true' }, icon('chevron', 14)));
+  main._live = ['data-tip'];
   // The work label opens the work; its secondary gestures match the row's: the context menu (right-click,
   // Shift+F10, the menu key) and middle-click to chat (Sama's review).
   const cw = a.current_work;
   const workBtn = work ? h('button', { type: 'button', class: 'agent-work', 'data-tip-full': '',
     'data-tip': `${work}\n${cw.task ? 'Click: task chat · Middle-click: DM' : workHint(cw)}`,
+    // A kept label outlives the render it came from: read admission live (Task #348).
     onclick: () => goToWork(a.current_work),
-    oncontextmenu: admitted ? (ev) => openAgentMenu(ev, a) : null,
-    onkeydown: admitted ? (ev) => { if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openAgentMenu(ev, a); } : null },
+    oncontextmenu: (ev) => { if (a.status === 'admitted') openAgentMenu(ev, a); },
+    onkeydown: (ev) => { if (a.status === 'admitted' && (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10'))) openAgentMenu(ev, a); } },
   work) : null;
-  if (workBtn && admitted) B.bindMiddleClick(workBtn, () => openWith(a));
+  if (workBtn) { workBtn._live = ['data-tip']; B.bindMiddleClick(workBtn, () => { if (a.status === 'admitted') openWith(a); }); }
+  const av = avatar(a, 'md', { status: presenceDot(a) });
+  av._leaf = true;                                // its image error handler closes over this wrapper: replace whole
   const face = h('div', { class: 'agent-face' },
-    avatar(a, 'md', { status: presenceDot(a) }),
+    av,
     h('span', { class: 'agent-text' },
       h('span', { class: 'agent-line1' },
         h('span', { class: 'agent-name', text: a.display_name }),
@@ -4164,15 +4345,16 @@ function agentRow(a) {
   // Chat is a gesture, not chrome: middle-click the row (the drawer keeps "Message" for keyboard and touch).
   if (admitted) B.bindMiddleClick(main, () => openWith(a));
   const grip = admitted ? rosterGrip() : null;
-  if (grip) grip.oncontextmenu = (ev) => openAgentMenu(ev, a, main);
+  if (grip) grip.oncontextmenu = (ev) => openAgentMenu(ev, a, grip.parentElement?.querySelector(':scope > .agent-main') || main);
   const row = h('div', { class: 'agent-row' + (expanded ? ' is-open' : '') }, grip, main, face);
   const wrap = h('div', { class: 'agent' + (consul ? ' is-consul' : '') + (a.hold ? ' is-held' : ''),
     'data-agent-id': a.id,
     'data-reorder-scope': admitted ? 'agent' : null,
     'data-reorder-key': admitted ? String(a.id) : null }, row);
-  if (expanded) wrap.append(agentDetails(a, detailsId));
-  wrap._d = a;                                    // reconcile(): live datum and key
-  wrap._k = 'a' + a.id;
+  // The drawer stays one leaf: its handlers close over per-render values (the model draft, the catalog), so it
+  // is kept only when unchanged and otherwise replaced whole, as the whole row used to be.
+  if (expanded) { const details = agentDetails(a, detailsId); details._d = a; wrap.append(details); }
+  wrap._k = 'a' + a.id;                           // reconcile(): key; a container, so live ticks patch the row in place
   return wrap;
 }
 
@@ -4323,7 +4505,10 @@ function compactSection(a, opts) {
       h('button', { type: 'button', class: 'ghost', 'data-focus': 'compact-' + a.id, 'data-act': 'compact',
         disabled: busy || pending || state === 'applying', onclick: () => changeCompact(a) }, 'Compact now'));
     if (pending) acts.append(h('button', { type: 'button', class: 'ghost', 'data-focus': 'compact-cancel-' + a.id,
-      'data-act': 'compact-cancel', disabled: busy, onclick: () => changeCompact(a, row.request_id) }, 'Cancel'));
+      'data-act': 'compact-cancel', disabled: busy, onclick: () => {
+        const cur = a.compact;                      // live: a repaint can lag (a drag); cancel only a request still pending
+        if (cur && (cur.status === 'queued' || cur.status === 'pending_turn_end') && cur.request_id) changeCompact(a, cur.request_id);
+      } }, 'Cancel'));
     head.append(acts);
   }
   box.append(head);
@@ -5660,6 +5845,11 @@ function renderNeeds() {
 }
 
 function renderAgents() {
+  // Task #348: drop row data of agents that left the board; refresh the rest even when their rows are hidden.
+  if (liveAgents.size) {
+    const all = new Map((S.board?.agents || []).map((x) => [x.id, x]));
+    for (const [id, d] of liveAgents) { if (all.has(id)) refreshDatum(d, all.get(id)); else liveAgents.delete(id); }
+  }
   if (isGuest()) return;
   if (!S.board) return;
   if (S.rosterDrag && S.rosterDrag.active) {
@@ -6066,7 +6256,10 @@ function groupTile(kind, size) {
     icon(kind === 'task' ? 'task' : 'project', size === 'sm' ? 14 : 16));
 }
 
-function groupKindLabel(kind) { return kind === 'task' ? 'Task' : 'Project'; }
+function groupKindLabel(kind, task) {
+  if (task && isThread(task)) return 'Thread';
+  return kind === 'task' ? 'Task' : 'Project';
+}
 
 function groupMembersCount(c) { return (c.members || []).length; }
 
@@ -6196,16 +6389,160 @@ function taskStatusIcon(status) {
   return svg;
 }
 
+function threadInfIcon(lg) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 18 9');
+  svg.setAttribute('width', lg ? '16' : '14');
+  svg.setAttribute('height', lg ? '8' : '7');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const p = document.createElementNS(SVG_NS, 'path');
+  p.setAttribute('d', 'M 5.1 1.7 C 2.7 1.7 1.7 3.1 1.7 4.5 C 1.7 5.9 2.7 7.3 5.1 7.3 C 7.2 7.3 8.1 5.6 9 4.5 C 9.9 3.4 10.8 1.7 12.9 1.7 C 15.3 1.7 16.3 3.1 16.3 4.5 C 16.3 5.9 15.3 7.3 12.9 7.3 C 10.8 7.3 9.9 5.6 9 4.5 C 8.1 3.4 7.2 1.7 5.1 1.7 Z');
+  p.setAttribute('fill', 'none');
+  p.setAttribute('stroke', 'currentColor');
+  p.setAttribute('stroke-width', '1.65');
+  p.setAttribute('stroke-linecap', 'round');
+  p.setAttribute('stroke-linejoin', 'round');
+  svg.append(p);
+  return svg;
+}
+
 function taskBadge(task, opts) {
+  const lg = opts && opts.size === 'lg';
+  if (isThread(task)) {
+    const status = task.status === 'closed' ? 'closed' : 'open';
+    return h('span', { class: `task-badge is-thread st-${status}${lg ? ' is-lg' : ''}${opts?.tip ? ' is-live' : ''}`,
+      'data-kind': 'thread', 'data-status': status, 'data-tip': opts?.tip, 'aria-hidden': 'true' },
+      h('span', { class: 'tb-inf' }, threadInfIcon(lg)),
+      h('span', { class: 'tb-num tnum' + (Number(task.id) >= 1000 ? ' long' : ''), text: '#' + task.id }));
+  }
   const prio = task.priority ?? 1;
   const status = task.status || 'open';
-  const lg = opts && opts.size === 'lg';
   // Task #288: opts.tip marks a Chats row whose task an agent is on; the priority bar breathes and says who.
   return h('span', { class: `task-badge p${prio} st-${status}${lg ? ' is-lg' : ''}${opts?.tip ? ' is-live' : ''}`,
     'data-priority': String(prio), 'data-status': status, 'data-tip': opts?.tip, 'aria-hidden': 'true' },
     h('span', { class: 'tb-prio' }),
     h('span', { class: 'tb-num tnum' + (Number(task.id) >= 1000 ? ' long' : ''), text: '#' + task.id }),
     h('span', { class: 'tb-status st-' + status }, taskStatusIcon(status)));
+}
+
+function threadAnsweringForConv(c, ctx, task) {
+  if (!c) return null;
+  if (asCtx(ctx)) return task?.now?.length ? { active: true, names: [], tip: 'Replying…' } : null;
+  const t = typingAgentsForConv(c);
+  return t && t.kind !== 'work' ? t : null;
+}
+
+function snapElStyle(inf) {
+  if (!inf) return null;
+  const cs = getComputedStyle(inf);
+  return { opacity: cs.opacity, transform: cs.transform, color: cs.color, filter: cs.filter };
+}
+
+function snapThreadInf(badge) {
+  const inf = badge?.matches?.('.task-badge.is-thread.is-live') ? badge.querySelector('.tb-inf') : null;
+  return snapElStyle(inf);
+}
+
+function cancelThreadSettle(inf) {
+  if (inf?._settle) { inf._settle.cancel(); inf._settle = null; }
+}
+
+function settleThreadInf(inf, snap, duration = 360) {
+  if (!inf || !snap || matchMedia('(prefers-reduced-motion: reduce)').matches || typeof inf.animate !== 'function') return;
+  cancelThreadSettle(inf);
+  const cs = getComputedStyle(inf);
+  const endFilter = snap.filter && snap.filter !== 'none' ? 'drop-shadow(0 0 0 transparent)' : 'none';
+  const anim = inf.animate([
+    { opacity: snap.opacity, transform: snap.transform === 'none' ? 'scale(1)' : snap.transform, color: snap.color, filter: snap.filter },
+    { opacity: '1', transform: 'scale(1)', color: cs.color, filter: endFilter },
+  ], { duration, easing: 'ease-out' });
+  inf._settle = anim;
+  anim.onfinish = anim.oncancel = () => { if (inf._settle === anim) inf._settle = null; };
+}
+
+function captureListThreadSnaps() {
+  const snaps = new Map();
+  for (const row of $('conv-list')?.querySelectorAll('.conv-row[data-conv-id]') || []) {
+    const badge = row.querySelector('.task-badge.is-thread');
+    const inf = badge?.querySelector('.tb-inf');
+    if (!inf) continue;
+    if (badge.classList.contains('is-live')) {
+      const anim = inf.getAnimations?.().find(a => a.animationName === 'lyra-thread-breathe');
+      snaps.set(row.dataset.convId, { live: true, snap: snapElStyle(inf), ct: anim?.currentTime ?? null, inf });
+    } else if (inf._settle?.playState === 'running') {
+      const remaining = Math.max(0, 360 - Number(inf._settle.currentTime || 0));
+      snaps.set(row.dataset.convId, { live: false, snap: snapElStyle(inf), remaining, inf });
+    }
+  }
+  return snaps;
+}
+
+function settleListThreadSnaps(snaps) {
+  if (!snaps?.size) return;
+  for (const [cid, entry] of snaps) {
+    const badge = $('conv-list')?.querySelector(`.conv-row[data-conv-id="${CSS.escape(cid)}"] .task-badge.is-thread`);
+    const inf = badge?.querySelector('.tb-inf');
+    if (!inf) continue;
+    if (badge.classList.contains('is-live')) {
+      cancelThreadSettle(inf);
+      if (entry.live && entry.ct != null && inf !== entry.inf) {
+        getComputedStyle(inf).animationName;
+        const anim = inf.getAnimations?.().find(a => a.animationName === 'lyra-thread-breathe');
+        if (anim) anim.currentTime = entry.ct;
+      }
+    } else if (entry.live) {
+      settleThreadInf(inf, entry.snap, 360);
+    } else if (entry.remaining > 16 && inf !== entry.inf) {
+      settleThreadInf(inf, entry.snap, entry.remaining);
+    }
+  }
+}
+
+function threadHeaderMeta(g, project, answering) {
+  const statusLabel = taskStatusLabel(g.task);
+  const projPart = g.project ? `Project #${g.project.id} (${g.project.name})` : project;
+  const stateLine = `Status: ${statusLabel}` + (answering ? ` · ${answering.tip}` : '');
+  const tip = [`Thread #${g.task.id}` + (projPart ? ` · ${projPart}` : ''), stateLine,
+    !isGuest() ? 'Click to manage thread' : null].filter(Boolean).join('\n');
+  const aria = `Thread #${g.task.id}, ${statusLabel}` + (answering ? `, ${answering.tip}` : '') + '. Open thread controls';
+  return { tip, aria };
+}
+
+function syncHeaderThreadActivity() {
+  const head = $('conv-header');
+  const badge = head?.querySelector('.task-badge.is-thread');
+  if (!badge || !S.conv || !B.isGroup(S.conv)) return;
+  const g = groupInfo();
+  if (!g?.task || !isThread(g.task)) return;
+  const answering = threadAnsweringForConv(S.conv, null, g.task);
+  const wasLive = badge.classList.contains('is-live');
+  const wantLive = !!answering;
+  const inf = badge.querySelector('.tb-inf');
+  if (wasLive && !wantLive) {
+    const snap = snapThreadInf(badge);
+    badge.classList.remove('is-live');
+    delete badge.dataset.tip;
+    settleThreadInf(inf, snap);
+  } else if (wantLive) {
+    if (!wasLive) cancelThreadSettle(inf);
+    badge.classList.add('is-live');
+    if (badge.dataset.tip !== answering.tip) badge.dataset.tip = answering.tip;
+  }
+  const project = S.conv.project_id == null ? '' : `Project #${S.conv.project_id}`;
+  const meta = threadHeaderMeta(g, project, answering);
+  const wrap = badge.closest('.task-badge-btn, .task-badge-static');
+  if (wrap) {
+    if (wrap.dataset.tip !== meta.tip) wrap.dataset.tip = meta.tip;
+    if (wrap.classList.contains('task-badge-btn') && wrap.getAttribute('aria-label') !== meta.aria) {
+      wrap.setAttribute('aria-label', meta.aria);
+    }
+  }
+  const sr = head.querySelector('[data-thread-live-sr]');
+  if (sr) {
+    const nextSr = answering ? `, ${answering.tip}` : '';
+    if (sr.textContent !== nextSr) sr.textContent = nextSr;
+  }
 }
 
 // Item (1): Conversations typing indicator from live board agents and active open-thread progress.
@@ -6284,10 +6621,15 @@ function typingStateKey() {
 }
 
 function taskRowTip(task, members, ctx) {
-  const priority = task.priority ?? 1;
-  const status = stateLabel(TASK_STATES, task.status);
+  const status = taskStatusLabel(task);
   const lead = personLabel(asCtx(ctx) ? task.leader : (task.leader || agentById(task.leader_principal_id)));
   const workers = (task.now || []).map(w => personLabel(w.agent)).filter(Boolean).join(', ');
+  if (isThread(task)) {
+    return [`Thread #${task.id}: ${status}`,
+      lead && 'Lead: ' + lead, workers && 'Replying now: ' + workers,
+      `${members} member${members === 1 ? '' : 's'}`].filter(Boolean).join('\n');
+  }
+  const priority = task.priority ?? 1;
   const blocked = task.status === 'blocked';
   const work = blocked ? task.blocked_reason : B.currentWork(task)?.summary;
   return [`Task #${task.id}: ${status}` + (priority === 1 ? '' : ', ' + stateLabel(PRIORITIES, priority) + ' priority'),
@@ -6328,8 +6670,10 @@ function convRow(c, opts) {
   const projects = ctx?.projects || S.board?.projects;
   const qCount = B.ownerOpenQuestions(c) + (node && !expanded ? (node.taskQuestions || 0) : 0);
   const task = c.kind === 'task' && B.groupContext(c, projects).task;
-  const typing = ctx ? (task?.now?.length ? { active: true, names: [], tip: 'Replying…' } : null)
-    : (humanDm ? null : typingAgentsForConv(c));
+  const thread = isThread(task);
+  const typing = thread ? threadAnsweringForConv(c, ctx, task)
+    : ctx ? (task?.now?.length ? { active: true, names: [], tip: 'Replying…' } : null)
+      : (humanDm ? null : typingAgentsForConv(c));
   const toggle = ctx?.onToggleProject || toggleProject;
   const openChat = ctx?.onOpenConv || ((id) => openConv(id, { user: true }));
   const avFn = ctx?.resolveAvatar || avatar;
@@ -6374,13 +6718,15 @@ function convRow(c, opts) {
     h('span', { class: 'conv-text' },
       h('span', { class: 'conv-title' }, h('span', { text: titleText }),
         humanDm && humanPeer ? humanRolePill(humanPeer) : null,
+        thread && task.status === 'closed' ? h('span', { class: 'thread-closed-pill', text: 'Closed' }) : null,
         c.kind === 'project' && c.project_id != null ? h('span', { class: 'conv-proj-id tnum', 'aria-hidden': 'true', text: '#' + c.project_id }) : null,
         typing && task ? h('span', { class: 'sr-only', text: ', ' + typing.tip }) : typing ? h('span', {
           class: typing.kind === 'work' ? 'conv-working' : 'thinking-dots conv-typing', role: 'img',
           'data-tip': typing.tip, 'aria-label': typing.tip }, typing.kind === 'work' ? null : [h('span'), h('span'), h('span')]) : null,
         mode ? h('span', { class: 'group-override', role: 'img', 'data-tip': modeLabel, 'aria-label': modeLabel },
           mode === 'mentions' ? '@' : icon('bell', 12)) : null,
-        group ? h('span', { class: 'sr-only', text: `, ${groupKindLabel(c.kind).toLowerCase()} chat` + (task ? ', ' + stateLabel(TASK_STATES, task.status) : '') }) : null),
+        group ? h('span', { class: 'sr-only', text: thread ? `, thread, ${taskStatusLabel(task)}`
+          : `, ${groupKindLabel(c.kind).toLowerCase()} chat` + (task ? ', ' + stateLabel(TASK_STATES, task.status) : '') }) : null),
       h('span', { class: 'conv-excerpt', text: convExcerpt(c, ctx) })),
     h('span', { class: 'conv-meta' },
       h('span', { text: c.last ? shortTime(c.last.created_at) : '' }),
@@ -6662,17 +7008,20 @@ function focusListPager(container, dir, fallback) {
 
 function renderConvList(pagerFocus) {
   const focused = document.activeElement;
+  const focusedRowId = focused?.matches?.('#conv-list .conv-main') ? focused.closest('.conv-row[data-conv-id]')?.dataset.convId : null;
   const project = focused?.closest('#conv-list [data-task-project]')?.dataset.taskProject;
   const convGroup = !project ? focused?.closest('#conv-list .conv-group[data-group]')?.dataset.group : null;
   if (!pagerFocus && focused?.matches('.pager-btn')) {
     if (project) pagerFocus = { project, direction: focused.matches(':last-child') ? 1 : 0 };
     else if (convGroup) pagerFocus = { group: convGroup, dir: focused.dataset.pagerDir || (focused.matches(':last-child') ? 'next' : 'prev') };
   }
+  const liveSnaps = captureListThreadSnaps();
   const live = $('conv-list');
   const root = document.createElement('div');       // built detached, then reconciled into the live list
   if (isGuest() && !S.convs.length && !(S.convArchive && S.convArchive.archived_count > 0)) {
     root.append(h('p',{class:'list-empty',text:'No chats are shared with you yet. The owner can add you to a project or task.'}));
     reconcile(live, root.childNodes);
+    syncHeaderThreadActivity();
     return;
   }
   const g = convGroupsNow();
@@ -6775,6 +7124,11 @@ function renderConvList(pagerFocus) {
     root.append(h('p', { class: 'conv-empty', text: 'No conversations yet. Middle-click an agent, or open it and choose Message.' }));
   }
   reconcile(live, root.childNodes);
+  settleListThreadSnaps(liveSnaps);
+  if (focusedRowId && (!document.activeElement || document.activeElement === document.body || !live.contains(document.activeElement))) {
+    live.querySelector(`.conv-row[data-conv-id="${CSS.escape(focusedRowId)}"] .conv-main`)?.focus({ preventScroll: true });
+  }
+  syncHeaderThreadActivity();
   if (!B._hoverPaging && pagerFocus?.project != null) {
     const kids = live.querySelector(`[data-task-project="${CSS.escape(String(pagerFocus.project))}"]`);
     const preferred = kids?.querySelectorAll('.pager-btn')[pagerFocus.direction];
@@ -7342,6 +7696,7 @@ function cancelComposerFocus() {
 
 function leaveConv(keepRemote = false) {
   resetTyping();
+  widgetsUI?.leave();
   cancelComposerFocus();
   closeRefChoiceMenu(false);
   closeTaskPriorityMenu(false);
@@ -8431,6 +8786,18 @@ function searchToggle() {
     onclick: () => (S.ts.open ? closeThreadSearch(true) : openThreadSearch()) }, icon('search', 17));
 }
 
+let taskPrioMenuSeq = 0;
+
+function isTaskMenuStale(taskId, opts) {
+  if (opts?.seq != null && S.taskPrioMenu && S.taskPrioMenu.seq !== opts.seq) return true;
+  const live = findTaskWithProject(taskId)?.task;
+  if (!live) return true;
+  const liveKind = isThread(live) ? 'thread' : 'task';
+  if (opts?.expectedKind && liveKind !== opts.expectedKind) return true;
+  if (opts?.expectedVersion != null && live.version != null && live.version !== opts.expectedVersion) return true;
+  return false;
+}
+
 function closeTaskPriorityMenu(restoreFocus) {
   const menu = $('task-prio-menu');
   const m = S.taskPrioMenu;
@@ -8452,17 +8819,43 @@ function openTaskPriorityMenu(task, anchor) {
   const menu = $('task-prio-menu');
   if (!menu) return;
   clear(menu);
-  const current = task.priority ?? 1;
-  S.taskPrioMenu = { taskId: task.id, anchor };
+  const sourceKind = isThread(task) ? 'thread' : 'task';
+  const thread = sourceKind === 'thread';
+  const openingVersion = task.version ?? null;
+  const seq = ++taskPrioMenuSeq;
+  const intent = { id: task.id, project_id: task.project_id ?? null, sourceKind, openingVersion };
+  menu.setAttribute('aria-label', thread ? 'Thread controls' : 'Task controls');
+  S.taskPrioMenu = { seq, taskId: task.id, kind: sourceKind, version: openingVersion, anchor };
   anchor.setAttribute('aria-expanded', 'true');
-  for (const [val, label] of PRIORITIES.slice().reverse()) {
-    const selected = current === val;
-    menu.append(h('button', { type: 'button', role: 'menuitemradio', class: `ctx-item prio-item p${val}`,
-      'data-priority': String(val), 'aria-checked': String(selected),
-      onclick: () => setTaskPriority(task.id, val) },
-      h('span', { class: `prio-swatch p${val}`, 'aria-hidden': 'true' }),
-      h('span', { class: 'ctx-label', text: label }),
-      h('span', { class: 'prio-check', 'aria-hidden': 'true', text: selected ? '✓' : '' })));
+  if (thread) {
+    const current = task.status === 'closed' ? 'closed' : 'open';
+    for (const [val, label] of THREAD_STATES) {
+      const selected = current === val;
+      menu.append(h('button', { type: 'button', role: 'menuitemradio', class: `ctx-item thread-state-item st-${val}`,
+        'data-thread-status': val, 'aria-checked': String(selected),
+        onclick: () => setThreadStatus(task.id, val, { seq, expectedKind: 'thread', expectedVersion: openingVersion }) },
+        h('span', { class: 'ctx-label', text: label }),
+        h('span', { class: 'prio-check', 'aria-hidden': 'true', text: selected ? '✓' : '' })));
+    }
+    menu.append(h('div', { class: 'ctx-sep', role: 'separator' }),
+      h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'convert-task',
+        onclick: () => openConvertTaskFlow({ ...intent, targetKind: 'task' }, anchor, seq) },
+        h('span', { class: 'ctx-label', text: 'Convert to Task' })));
+  } else {
+    const current = task.priority ?? 1;
+    for (const [val, label] of PRIORITIES.slice().reverse()) {
+      const selected = current === val;
+      menu.append(h('button', { type: 'button', role: 'menuitemradio', class: `ctx-item prio-item p${val}`,
+        'data-priority': String(val), 'aria-checked': String(selected),
+        onclick: () => setTaskPriority(task.id, val, { seq, expectedKind: 'task', expectedVersion: openingVersion }) },
+        h('span', { class: `prio-swatch p${val}`, 'aria-hidden': 'true' }),
+        h('span', { class: 'ctx-label', text: label }),
+        h('span', { class: 'prio-check', 'aria-hidden': 'true', text: selected ? '✓' : '' })));
+    }
+    menu.append(h('div', { class: 'ctx-sep', role: 'separator' }),
+      h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'convert-thread',
+        onclick: () => openConvertTaskFlow({ ...intent, targetKind: 'thread' }, anchor, seq) },
+        h('span', { class: 'ctx-label', text: 'Convert to Thread ∞' })));
   }
   menu.hidden = false;
   const r = anchor.getBoundingClientRect();
@@ -8474,25 +8867,95 @@ function openTaskPriorityMenu(task, anchor) {
   top = Math.max(8, Math.min(top, window.innerHeight - hgt - 8));
   menu.style.left = left + 'px';
   menu.style.top = top + 'px';
-  const focusTarget = menu.querySelector('[aria-checked="true"]') || menu.querySelector('[role="menuitemradio"]');
+  const focusTarget = menu.querySelector('[aria-checked="true"]') || menu.querySelector('[role="menuitemradio"], [role="menuitem"]');
   if (focusTarget) focusTarget.focus({ preventScroll: true });
 }
 
-async function setTaskPriority(taskId, priority) {
+async function setThreadStatus(taskId, status, opts) {
+  const stale = isTaskMenuStale(taskId, opts);
   closeTaskPriorityMenu(true);
-  const found = findTaskWithProject(taskId);
-  const current = found?.task?.priority ?? 1;
-  if (priority === current) return;
+  if (stale) {
+    renderThreadHeader();
+    renderConvList();
+    if (currentTab() === 'projects') renderProjects(true);
+    schedule({ board: true });
+    toast('This item changed elsewhere. Loaded the latest controls.', 'bad');
+    return;
+  }
+  const t = findTaskWithProject(taskId)?.task;
+  if (!t || !isThread(t) || (t.status || 'open') === status) return;
   try {
-    const res = await api('PATCH', '/api/v1/tasks/' + taskId, { priority });
+    const res = await api('PATCH', '/api/v1/tasks/' + taskId, { status, expected_version: opts?.expectedVersion ?? t.version });
     const live = findTaskWithProject(taskId)?.task;
-    if (live) live.priority = res?.task?.priority ?? priority;
+    if (live) {
+      if (res?.task) Object.assign(live, res.task);
+      else live.status = status;
+    }
+    renderThreadHeader();
+    renderConvList();
+    if (currentTab() === 'projects') renderProjects(true);
+    schedule({ board: true });
+    if (status === 'closed') {
+      toast(`Thread #${taskId} closed. Still available in Projects under All.`);
+    }
+  } catch (e) {
+    if (e.data?.error === 'version_conflict') schedule({ board: true });
+    toast(e.data?.error === 'version_conflict'
+      ? 'Someone updated this item first. Loaded the latest version.' : e.message, 'bad');
+  }
+}
+
+function openConvertTaskFlow(taskOrIntent, anchor, menuSeq) {
+  const sourceKind = taskOrIntent.sourceKind || (isThread(taskOrIntent) ? 'thread' : 'task');
+  const openingVersion = taskOrIntent.openingVersion ?? taskOrIntent.version ?? null;
+  const targetKind = taskOrIntent.targetKind || (sourceKind === 'thread' ? 'task' : 'thread');
+  const intent = { id: taskOrIntent.id, project_id: taskOrIntent.project_id ?? null, sourceKind, openingVersion, targetKind };
+  const stale = menuSeq != null
+    ? isTaskMenuStale(intent.id, { seq: menuSeq, expectedKind: sourceKind, expectedVersion: openingVersion })
+    : false;
+  closeTaskPriorityMenu(stale);
+  if (stale) {
+    renderThreadHeader();
+    renderConvList();
+    if (currentTab() === 'projects') renderProjects(true);
+    schedule({ board: true });
+    toast('This item changed elsewhere. Open controls again to review the latest state.', 'bad');
+    return;
+  }
+  return openPanel('projects-ui', current => runConvertTaskFlow(current, intent, anchor));
+}
+
+async function setTaskPriority(taskId, priority, opts) {
+  const stale = isTaskMenuStale(taskId, opts);
+  closeTaskPriorityMenu(true);
+  if (stale) {
+    renderThreadHeader();
+    renderConvList();
+    if (currentTab() === 'projects') renderProjects(true);
+    schedule({ board: true });
+    toast('This item changed elsewhere. Loaded the latest controls.', 'bad');
+    return;
+  }
+  const t = findTaskWithProject(taskId)?.task;
+  const current = t?.priority ?? 1;
+  if (!t || isThread(t) || priority === current) return;
+  const expectedVersion = opts?.expectedVersion ?? t.version;
+  const payload = expectedVersion != null ? { priority, expected_version: expectedVersion } : { priority };
+  try {
+    const res = await api('PATCH', '/api/v1/tasks/' + taskId, payload);
+    const live = findTaskWithProject(taskId)?.task;
+    if (live) {
+      if (res?.task) Object.assign(live, res.task);
+      else live.priority = priority;
+    }
     renderThreadHeader();
     renderConvList();
     if (currentTab() === 'projects') renderProjects(true);
     schedule({ board: true });
   } catch (e) {
-    toast(e.message, 'bad');
+    if (e.data?.error === 'version_conflict') schedule({ board: true });
+    toast(e.data?.error === 'version_conflict'
+      ? 'Someone updated this task first. Loaded the latest version.' : e.message, 'bad');
   }
 }
 
@@ -8513,13 +8976,21 @@ document.addEventListener('pointerdown', (ev) => {
 window.addEventListener('resize', () => closeTaskPriorityMenu(false));
 
 function renderThreadHeader() {
+  const focusedBadge = document.activeElement?.closest('#conv-header .task-badge-btn')?.dataset.taskId;
   const focusedGroup = document.activeElement?.closest('#conv-header [aria-controls="members-drawer"]')?.dataset.convId;
   const focusedWork = document.activeElement?.closest('#conv-header [aria-controls="work-drawer"]')?.dataset.agentId;
   const focusedMem = document.activeElement?.closest('#conv-header [aria-controls="agent-memory-dialog"]')?.dataset.agentId;
   const focusedProjMem = document.activeElement?.closest('#conv-header [aria-controls="project-memory-dialog"]')?.dataset.projectId;
   const head = $('conv-header');
   const group = B.isGroup(S.conv) ? groupInfo() : null;
-  if (!group || head.querySelector('.gs-btn')?.dataset.convId !== String(S.conv.id)) clear(head);
+  const sameConv = !!(group && head.querySelector('.gs-btn')?.dataset.convId === String(S.conv.id));
+  const prevBadge = sameConv ? head.querySelector('.task-badge.is-thread') : null;
+  const prevInf = prevBadge?.querySelector('.tb-inf') || null;
+  const prevSnap = prevBadge?.classList.contains('is-live') ? snapElStyle(prevInf) : null;
+  const prevSettle = !prevSnap && prevInf?._settle?.playState === 'running'
+    ? { snap: snapElStyle(prevInf), remaining: Math.max(0, 360 - Number(prevInf._settle.currentTime || 0)), inf: prevInf }
+    : null;
+  if (!sameConv) clear(head);
   head.className = group ? 'conv-header is-group' : 'conv-header';
   renderTaskStrip(group?.task);
   const back = h('button', { type: 'button', class: 'conv-back quiet', 'aria-label': 'Back to conversations',
@@ -8565,13 +9036,36 @@ function renderThreadHeader() {
       desktop: kind === 'project' ? [project, manager, members].filter(Boolean).join(', ') : '',
       phone: kind === 'project' ? [project, members].filter(Boolean).join(', ') + ' ›' : `${members} ›`,
     };
+    const thread = !!(g.task && isThread(g.task));
+    const answering = thread ? threadAnsweringForConv(S.conv, null, g.task) : null;
     const title = h('span', { class: 'who-name' }, h('span', { text: convTitle(S.conv) }),
-      h('span', { class: 'tag-group is-' + kind, text: groupKindLabel(kind) }),
-      isGuest() && g.task ? h('span', { class: 'pill ' + taskStatusCls(g.task.status), text: stateLabel(TASK_STATES, g.task.status) }) : null);
+      h('span', { class: 'tag-group is-' + (thread ? 'thread' : kind), text: groupKindLabel(kind, g.task) }),
+      thread && g.task.status === 'closed'
+        ? h('span', { class: 'thread-closed-pill', text: 'Closed' })
+        : isGuest() && g.task ? h('span', { class: 'pill ' + taskStatusCls(g.task.status), text: taskStatusLabel(g.task) }) : null,
+      thread ? h('span', { class: 'sr-only', 'data-thread-live-sr': '1', text: answering ? `, ${answering.tip}` : '' }) : null);
     let face;
     if (kind === 'project') {
       face = projectAvatar(g.project || convProject(S.conv), 'md');
+    } else if (g.task && thread) {
+      const taskId = g.task.id;
+      const meta = threadHeaderMeta(g, project, answering);
+      const badge = taskBadge(g.task, { size: 'lg', tip: answering?.tip });
+      face = isGuest()
+        ? h('span', { class: 'task-badge-static is-thread', 'data-tip': meta.tip, 'data-tip-full': '' }, badge)
+        : h('button', { type: 'button', class: 'task-badge-btn is-thread', 'data-task-id': g.task.id,
+            'aria-haspopup': 'menu', 'aria-controls': 'task-prio-menu',
+            'aria-expanded': String(S.taskPrioMenu?.taskId === g.task.id),
+            'aria-label': meta.aria,
+            'data-tip': meta.tip, 'data-tip-full': '',
+            onclick: (ev) => {
+              ev.stopPropagation();
+              const live = findTaskWithProject(taskId)?.task || g.task;
+              if (S.taskPrioMenu?.taskId === taskId) closeTaskPriorityMenu(true);
+              else openTaskPriorityMenu(live, ev.currentTarget);
+            } }, badge);
     } else if (g.task) {
+      const taskId = g.task.id;
       const projPart = g.project ? `Project #${g.project.id} (${g.project.name})` : project;
       const prioLabel = stateLabel(PRIORITIES, g.task.priority ?? 1);
       const statusLabel = stateLabel(TASK_STATES, g.task.status);
@@ -8588,8 +9082,9 @@ function renderThreadHeader() {
             'data-tip': tip, 'data-tip-full': '',
             onclick: (ev) => {
               ev.stopPropagation();
-              if (S.taskPrioMenu?.taskId === g.task.id) closeTaskPriorityMenu(true);
-              else openTaskPriorityMenu(g.task, ev.currentTarget);
+              const live = findTaskWithProject(taskId)?.task || g.task;
+              if (S.taskPrioMenu?.taskId === taskId) closeTaskPriorityMenu(true);
+              else openTaskPriorityMenu(live, ev.currentTarget);
             } }, badge);
     } else {
       face = groupTile(kind);
@@ -8603,7 +9098,37 @@ function renderThreadHeader() {
       head.replaceChildren(...[back, ...triggers.title, chatSettings(S.conv, g, head.querySelector('.hdr-ctl')), triggers.pill, pk, st].filter(Boolean));
       ensureMembers().catch(() => {});
     }
-    if (focusedGroup === String(S.conv.id)) {
+    if (g.task && thread) {
+      const liveBadge = head.querySelector('.task-badge.is-thread');
+      const liveInf = liveBadge?.querySelector('.tb-inf');
+      if (liveBadge?.classList.contains('is-live')) {
+        cancelThreadSettle(liveInf);
+      } else if (liveBadge && prevSnap) {
+        settleThreadInf(liveInf, prevSnap, 360);
+      } else if (liveInf && prevSettle && prevSettle.remaining > 16 && liveInf !== prevSettle.inf) {
+        settleThreadInf(liveInf, prevSettle.snap, prevSettle.remaining);
+      }
+    }
+    if (S.taskPrioMenu) {
+      const m = S.taskPrioMenu;
+      const liveTask = g.task && g.task.id === m.taskId ? g.task : findTaskWithProject(m.taskId)?.task;
+      const liveKind = liveTask ? (isThread(liveTask) ? 'thread' : 'task') : null;
+      const invalidated = !g.task || g.task.id !== m.taskId || !liveTask || liveKind !== m.kind
+        || (m.version != null && liveTask.version != null && liveTask.version !== m.version);
+      if (invalidated) {
+        const hadMenuFocus = !!$('task-prio-menu')?.contains(document.activeElement);
+        const liveBtn = g.task?.id === m.taskId ? head.querySelector('.task-badge-btn') : null;
+        if (liveBtn) m.anchor = liveBtn;
+        closeTaskPriorityMenu(hadMenuFocus);
+      } else {
+        const liveBtn = head.querySelector('.task-badge-btn');
+        if (liveBtn) m.anchor = liveBtn;
+      }
+    }
+    if (focusedBadge && String(g.task?.id) === focusedBadge) {
+      const btn = head.querySelector('.task-badge-btn');
+      if (btn && btn !== document.activeElement) btn.focus({ preventScroll: true });
+    } else if (focusedGroup === String(S.conv.id)) {
       const visible = [...head.querySelectorAll('[aria-controls="members-drawer"]')].find(el=>el.getClientRects().length);
       if (visible && visible !== document.activeElement) visible.focus({preventScroll:true});
     } else if (focusedProjMem && focusedProjMem === String(g.project?.id ?? S.conv.project_id ?? '')) {
@@ -8940,6 +9465,8 @@ function draftCardConfig(message, spec, index, config) {
 
 function messageNode(m, ctx, questions) {
   const ext = ctx?.ext || null;
+  if (m.message_kind === 'widget_action') return widgetAuditRow([m], null, ext);
+  const widget = m.message_kind === 'widget' && m.widget ? m : null;
   const mine = ext ? !!ext.isMine?.(m) : isMine(m);
   const sys = m.sender?.kind === 'system', last = sys && /^Lyra watchdog, last automatic nudge:/.test(m.body);
   const team = ext ? !!ext.team : B.isTeam(S.conv);
@@ -8991,9 +9518,11 @@ function messageNode(m, ctx, questions) {
     m.reply_to ? h('button', { type: 'button', class: 'quote', 'data-reply-to': m.reply_to.id,
       'data-tip': 'Jump to the message this replies to', 'aria-label': `Jump to the replied message. ${quoted}`,
       onclick: () => (ext ? ext.onJumpMessage?.(m.reply_to.id) : jumpToMessage(m.reply_to.id)) }, h('span', { class: 'quote-text', text: quoted })) : null,
-    m.body ? h('div', { class: 'msg-body' }, renderBody(sys ? m.body.replace(/^Lyra watchdog(, last automatic nudge)?:\s*(.)/, (_, l, c) => l ? 'Last automatic nudge: ' + c : c.toUpperCase()) : m.body, bodyOpts)) : null,
+    widget ? (widgetBody(m) ? h('div', { class: 'msg-body' }, renderBody(widgetBody(m), bodyOpts)) : null)
+      : m.body ? h('div', { class: 'msg-body' }, renderBody(sys ? m.body.replace(/^Lyra watchdog(, last automatic nudge)?:\s*(.)/, (_, l, c) => l ? 'Last automatic nudge: ' + c : c.toUpperCase()) : m.body, bodyOpts)) : null,
     h('div', { class: 'file-list' }, (m.attachments || []).filter(isFileAttachment).map((f) => fileChip(f, null, null, ext))),
-    h('div', { class: 'image-strip' }, (m.attachments || []).filter((a) => !isFileAttachment(a)).map((a) => (ext ? ext.renderImage?.(a) : postedThumb(a))).filter(Boolean)));
+    h('div', { class: 'image-strip' }, (m.attachments || []).filter((a) => !isFileAttachment(a)).map((a) => (ext ? ext.renderImage?.(a) : postedThumb(a))).filter(Boolean)),
+    widget && m.id != null && !m.local ? widgetSlot(m, ext) : null);
   const foot = h('div', { class: 'msg-foot' });
   if (!ext) {
     appendHookWarning(foot, m);
@@ -9032,7 +9561,7 @@ function messageNode(m, ctx, questions) {
   const tools = !sys && (ext ? ext.tools?.(m) : msgTools(m));
   if (tools) bubble.append(tools);
   const tapped = !ext && tools && m.id != null && S.rx.tapped === String(m.id);
-  const node = h('div', { class: 'msg' + (mine ? ' mine' : '') + (m.local ? ' local' : '') + (tapped ? ' is-tools' : '') + (sys ? ' sys-note' + (last ? ' is-last' : '') : ''),
+  const node = h('div', { class: 'msg' + (widget ? ' has-widget' : '') + (mine ? ' mine' : '') + (m.local ? ' local' : '') + (tapped ? ' is-tools' : '') + (sys ? ' sys-note' + (last ? ' is-last' : '') : ''),
     'data-msg-id': m.id || '',
     'data-ext-msg-id': ext && m.id != null ? String(m.id) : null,
     // A row is focusable by script only (the board never moves focus on Tab): see onMsgKey.
@@ -9999,7 +10528,12 @@ function transcriptRow(message, ctx, previous) {
   const resolve = questionsFor(message);
   const cardState = config => [config.state, config.stateLabel, config.note, config.deferNote, config.inert,
     config.shown, config.busy, config.error, !!config.onWithdraw];
-  const sigMsg = Object.assign({}, message, { comment_threads: undefined });
+  // A widget row rebuilds only for what it shows: its frame would reload. Live state, deliveries, the summary and a
+  // hot-swapped bundle change in place (the widget follows its own event stream and swaps its frame itself).
+  const sigMsg = message.widget
+    ? { id: message.id, sender: message.sender, created_at: message.created_at, reply_to: message.reply_to, attachments: message.attachments,
+        body: widgetBody(message), widget: message.widget.mode }
+    : Object.assign({}, message, { comment_threads: undefined });
   const pinInfo = pinnedInfoFor(message.id);
   const pinSig = pinInfo ? [pinInfo.pinned_at, pinInfo.pinned_by?.id, pinInfo.pinned_by?.display_name] : null;
   const memKey = hasMemoryCitationRef(message, previous) ? ctx.memoryKey : null;
@@ -10072,7 +10606,13 @@ function renderMessages(opts) {
   const isMcp = recipientAgent()?.presence?.connector === 'mcp';
   const ctx = { msgs: S.msgs, isMcp, memoryKey: memoryIndexKey(), viewKey: JSON.stringify([S.conv.id, S.conv.kind, !!S.conv.read_only, viewer(), isMcp,
     B.isGroup(S.conv) ? memberHandles() : null, S.board?.role_badges, S.board?.read_own_ids]) };
-  for (const m of all) nodes.push(transcriptRow(m, ctx, existing.get(String(m.id))));
+  for (let i = 0; i < all.length; i++) {
+    if (all[i].message_kind === 'widget_action' && !all[i].local) {
+      const run = [all[i]];
+      while (all[i + 1]?.message_kind === 'widget_action') run.push(all[++i]);
+      nodes.push(widgetAuditRow(run, existing.get(String(run[0].id))));
+    } else nodes.push(transcriptRow(all[i], ctx, existing.get(String(all[i].id))));
+  }
   if (S.conv.kind === 'owner_agent' && tail) {
     for (const m of S.msgs) {
       if (m.recipient && m.recipient.kind === 'agent' && m.progress) {
@@ -11655,11 +12195,18 @@ function resetEditorShell(task) {
   picker.removeAttribute('aria-busy');
   $(prefix + '-submit').disabled = true;
   $(prefix + '-error').textContent = '';
+  delete $(prefix + '-error').dataset.why;
+  _zapText([prefix + '-agent-count', prefix + '-agent-sr']);
+  form.querySelectorAll('.tf-err').forEach((e) => e.remove());
+  showEditorTab(prefix, false);
   if (task) {
     _zapVal(['tf-title', 'tf-desc', 'tf-blocked']);
-    _zapClear(['tf-status', 'tf-priority', 'tf-conflict-fields']);
-    _zapHide(['tf-blocked-wrap', 'tf-conflict']);
+    if ($('tf-kind')) $('tf-kind').value = 'task';
+    if ($('tf-priority-wrap')) $('tf-priority-wrap').hidden = false;
+    _zapClear(['tf-status', 'tf-priority', 'tf-conflict-fields', 'tf-convert-note']);
+    _zapHide(['tf-blocked-wrap', 'tf-conflict', 'tf-convert-note']);
     _zapText(['tf-project']);
+    delete $('tf-project').dataset.tip;
     setTaskDescription('');
   } else {
     _zapVal(['pf-name', 'pf-desc']);
@@ -11679,9 +12226,87 @@ function setTaskDescription(value, loading = false) {
 }
 
 function syncBlockedField() {
-  $('tf-blocked-wrap').hidden = $('tf-status').value !== 'blocked';
+  $('tf-blocked-wrap').hidden = $('tf-kind')?.value === 'thread' || $('tf-status').value !== 'blocked';
 }
 $('tf-status').addEventListener('change', syncBlockedField);
+$('tf-kind').addEventListener('change', () => {
+  if (pendingEditor?.dialog === $('task-dialog')) syncTaskKindShell($('tf-kind').value, pendingEditor.task);
+});
+
+// Task #345: Type is a pair of toggle buttons (Enter or Space; arrows only move, so moving never converts) over the
+// hidden #tf-kind both editors read. The two tabs are eager too: this shell owns the dialog while the picker loads.
+$('tf-type').onclick = (ev) => {
+  const b = ev.target.closest('[data-kind]');
+  if (!b || $('tf-kind').value === b.dataset.kind) return;
+  $('tf-kind').value = b.dataset.kind;
+  $('tf-kind').dispatchEvent(new Event('change'));
+};
+// The task (tf) and project (pf, Task #349) editors share their two tabs, Details and Agents.
+function showEditorTab(prefix, agents, focus) {
+  for (const [tab, on] of [['details', !agents], ['agents', !!agents]]) {
+    $(prefix + '-tab-' + tab).setAttribute('aria-selected', String(on));
+    $(prefix + '-tab-' + tab).tabIndex = on ? 0 : -1;
+    $(prefix + '-panel-' + tab).inert = !on;
+  }
+  $(prefix === 'tf' ? 'task-dialog' : 'project-dialog').scrollTop = 0;   // a tab starts at its top, never under the sticky head
+  if (focus) $(prefix + (agents ? '-tab-agents' : '-tab-details')).focus();
+}
+const showTaskTab = (agents, focus) => showEditorTab('tf', agents, focus);
+for (const prefix of ['tf', 'pf']) {
+  const tabs = $(prefix + '-tab-details').parentNode, agentsOpen = () => !$(prefix + '-panel-agents').inert;
+  tabs.onclick = (ev) => { const t = ev.target.closest('[role="tab"]'); if (t) showEditorTab(prefix, t.id.endsWith('agents'), true); };
+  tabs.onkeydown = (ev) => {
+    const k = ev.key;
+    if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(k)) return;
+    ev.preventDefault();
+    showEditorTab(prefix, k === 'End' || (k !== 'Home' && !agentsOpen()), true);
+  };
+  // Rows reach the tabs on the selected one.
+  tabs.addEventListener('focusin', (ev) => { if (ev.target.tabIndex < 0) $(prefix + (agentsOpen() ? '-tab-agents' : '-tab-details')).focus(); });
+}
+// A problem on a tab the reader may not be looking at: a red dot that says so. It keeps what it marks (load, title,
+// convert, picker, name, members) and goes only when each is resolved (a failed load: on the next attempt).
+function markEditorTab(prefix, agents, why) {
+  const tab = $(prefix + (agents ? '-tab-agents' : '-tab-details'));
+  const dot = tab.querySelector('.tf-err') || tab.appendChild(h('span', { class: 'tf-err' }, h('span', { class: 'sr-only', text: ', has a problem' })));
+  dot.dataset.why = [...new Set((dot.dataset.why || '').split(' ').concat(why).filter(Boolean))].join(' ');
+}
+const markTaskTab = (agents, why) => markEditorTab('tf', agents, why);
+// Where the keyboard waits while Save or the picker is replaced: the first field, or the Agents tab when it is open.
+const editorHome = (prefix) => ($(prefix + '-panel-agents').inert ? $(prefix === 'tf' ? 'tf-title' : 'pf-name') : $(prefix + '-tab-agents'));
+const taskEditorHome = () => editorHome('tf');
+// The rows of an editor form: the head, the open tab's rows, then the rest (Task #345).
+function editorRowEls(form) {
+  return [...form.children].flatMap((c) => (c.classList.contains('tf-panels') ? [...c.querySelector(':scope > :not([inert])').children]
+    : c.classList.contains('tf-foot') ? [...c.children] : [c]));
+}
+
+function editorPriority(value) {
+  // The API also accepts priorities outside the four UI presets. Keep the exact saved value.
+  const choices = PRIORITIES.some(([key]) => key === value) ? PRIORITIES : [...PRIORITIES, [value, String(value)]];
+  editorOptions('tf-priority', choices, value);
+}
+
+function syncTaskKindShell(kind, t, preset) {
+  const thread = kind === 'thread';
+  if ($('tf-kind')) $('tf-kind').value = thread ? 'thread' : 'task';
+  const noun = thread ? 'thread' : 'task';
+  $('task-dialog-title').textContent = (t ? 'Edit ' : 'New ') + noun;
+  $('tf-submit').textContent = (t ? 'Save ' : 'Create ') + noun;
+  const rp = t && isThread(t) ? t.restore_preview : null;
+  const status = thread
+    ? (preset?.status || (t ? (isThread(t) ? (t.status === 'closed' ? 'closed' : 'open') : defaultThreadStatusFor(t)) : 'open'))
+    : (preset?.status || (t ? (isThread(t) ? (rp?.status || 'open') : t.status) : 'open'));
+  editorOptions('tf-status', thread ? THREAD_STATES : TASK_STATES, status);
+  if ($('tf-priority-wrap')) $('tf-priority-wrap').hidden = thread;
+  for (const b of $('tf-type').children) b.setAttribute('aria-pressed', String(b.dataset.kind === (thread ? 'thread' : 'task')));
+  const prio = !thread && t ? (isThread(t) ? (rp?.priority ?? 1) : (t.priority ?? 1)) : 1;
+  editorPriority(prio);
+  if (!thread) {
+    $('tf-blocked').value = t ? (isThread(t) ? (rp?.blocked_reason || '') : (t.blocked_reason || '')) : '';
+  }
+  syncBlockedField();
+}
 
 function editorOptions(id, choices, value) {
   const sel = clear($(id));
@@ -11720,15 +12345,12 @@ function openEditor(kind, p, t, preset) {
   resetEditorShell(task);
   $(kind + '-form')._opener = opener;
   if (task) {
-    $('task-dialog-title').textContent = t ? 'Edit task' : 'New task';
-    submit.textContent = t ? 'Save task' : 'Create task';
-    $('tf-project').textContent = `Project: ${p.name}`;
+    const initialKind = preset?.kind || (isThread(t) ? 'thread' : 'task');
+    $('tf-project').replaceChildren(projectAvatar(p, 'xs'), h('span', { class: 'sr-only', text: 'Project: ' }), h('b', { text: p.name }));
+    $('tf-project').dataset.tip = `Project: ${p.name}`;
     $('tf-title').value = t?.title || '';
     setTaskDescription(t?.description, t && !('description' in t));
-    editorOptions('tf-status', TASK_STATES, preset?.status || t?.status || 'open');
-    editorOptions('tf-priority', PRIORITIES, t?.priority ?? 1);
-    $('tf-blocked').value = t?.blocked_reason || '';
-    syncBlockedField();
+    syncTaskKindShell(initialKind, t, preset);
   } else {
     $('project-dialog-title').textContent = p ? 'Edit project' : 'New project';
     submit.textContent = p ? 'Save project' : 'Create project';
@@ -11739,16 +12361,17 @@ function openEditor(kind, p, t, preset) {
   }
 
   async function load() {
-    const request = pendingEditor = {dialog, origin, controller: new AbortController()};
+    const request = pendingEditor = {dialog, origin, task: t, controller: new AbortController()};
     const current = () => {
       if (pendingEditor !== request) return false;
       if (dialog.open && session === S.session && session !== signingOut && origin === panelOrigin()) return true;
       cancelPendingEditor();
       return false;
     };
-    const restoreFocus = dialog.open ? retainEditorFocus($(task ? 'tf-title' : 'pf-name'), picker) : null;
+    const restoreFocus = dialog.open ? retainEditorFocus(editorHome(task ? 'tf' : 'pf'), picker) : null;
     picker.setAttribute('aria-busy', 'true');
     picker.textContent = task ? 'Loading assignees…' : 'Loading members…';
+    $(task ? 'tf-tab-agents' : 'pf-tab-agents').querySelector('.tf-err')?.remove();
     if (!dialog.open) {
       dialog.showModal();
       // Focus once. Hydration must never steal the user's caret.
@@ -11756,30 +12379,54 @@ function openEditor(kind, p, t, preset) {
     }
     try {
       let detail;
-      if (t && !('description' in t)) {
-        setTaskDescription('', true);
+      // Mutation responses include a description, but only Owner detail can distinguish
+      // a direct Thread (null preview) from a converted one with saved settings.
+      if (t && (!('description' in t) || (isThread(t) && !('restore_preview' in t)))) {
+        if (!('description' in t)) setTaskDescription('', true);
         detail = readTask(t.id, request.controller.signal).then(full => {
           if (!current()) return;
+          const openKind = isThread(opening) ? 'thread' : 'task';
+          const fullKind = isThread(full) ? 'thread' : 'task';
+          const wantKind = $('tf-kind')?.value || openKind;
           // Merge concurrent server changes only into fields still at the opening value.
           if ($('tf-title').value === opening.title) $('tf-title').value = full.title;
-          if (!preset?.status && $('tf-status').value === opening.status) $('tf-status').value = full.status;
-          if ($('tf-priority').value === String(opening.priority)) $('tf-priority').value = String(full.priority);
-          if ($('tf-blocked').value === (opening.blocked_reason || '')) $('tf-blocked').value = full.blocked_reason || '';
-          syncBlockedField();
-          setTaskDescription(full.description);
-          t = full;
+          if (!preset?.kind && fullKind !== openKind && wantKind === openKind) {
+            syncTaskKindShell(fullKind, full, preset);
+          } else {
+            if (!preset?.status && wantKind === fullKind && $('tf-status').value === opening.status) {
+              $('tf-status').value = full.status;
+            }
+            if (wantKind === 'task' && fullKind === 'task') {
+              if ($('tf-priority').value === String(opening.priority ?? 1) && full.priority !== opening.priority) editorPriority(full.priority ?? 1);
+              if ($('tf-blocked').value === (opening.blocked_reason || '')) $('tf-blocked').value = full.blocked_reason || '';
+            } else if (wantKind === 'task' && fullKind === 'thread' && full.restore_preview) {
+              const rp = full.restore_preview;
+              if (!preset?.status && $('tf-status').value === 'open') $('tf-status').value = rp.status || 'open';
+              if ($('tf-priority').value === '1') editorPriority(rp.priority ?? 1);
+              if (!$('tf-blocked').value) $('tf-blocked').value = rp.blocked_reason || '';
+            }
+            syncBlockedField();
+          }
+          if ($('tf-desc').disabled || $('tf-desc').value === (opening.description || '')) setTaskDescription(full.description);
+          request.task = t = full;
         });
       }
       await Promise.all([detail, MOD.lazy.load('projects-ui'), ensureMembers()]);
       if (!current()) return;
       picker.removeAttribute('aria-busy');
       if (task) {
+        const openKind = isThread(opening) ? 'thread' : 'task';
+        const fullKind = isThread(t) ? 'thread' : 'task';
+        const openPrio = String(opening?.priority ?? 1);
+        const fullPrio = String(t?.priority ?? 1);
         // Keep the opening version on overlap so PATCH surfaces the conflict, even after a retry.
         const overlap = !!(opening && t && t.version !== opening.version && (
+          ($('tf-kind')?.value !== fullKind && fullKind !== openKind) ||
           ($('tf-title').value !== t.title && t.title !== opening.title) ||
+          ('description' in opening && $('tf-desc').value !== (t.description || '') && t.description !== opening.description) ||
           ($('tf-status').value !== t.status && t.status !== opening.status) ||
-          ($('tf-priority').value !== String(t.priority) && String(t.priority) !== String(opening.priority)) ||
-          ($('tf-blocked').value !== (t.blocked_reason || '') && (t.blocked_reason || '') !== (opening.blocked_reason || ''))
+          (fullKind === 'task' && $('tf-kind')?.value === 'task' && $('tf-priority').value !== fullPrio && fullPrio !== openPrio) ||
+          (fullKind === 'task' && $('tf-kind')?.value === 'task' && $('tf-blocked').value !== (t.blocked_reason || '') && (t.blocked_reason || '') !== (opening.blocked_reason || ''))
         ));
         const expectedVersion = overlap ? opening.version : (t ? t.version : null);
         editTask(p, t, opener, expectedVersion);
@@ -11801,6 +12448,7 @@ function openEditor(kind, p, t, preset) {
         $('tf-desc').placeholder = 'Description unavailable.';
       }
       renderLazyError(picker, () => { if (current()) load(); }, err);
+      markEditorTab(task ? 'tf' : 'pf', true, 'load');
       restoreFocus?.(picker.querySelector('button'));
     }
   }
@@ -11840,7 +12488,7 @@ function textareaAtEdge(ta, dir) {
 
 function loadingEditorRows(form) {
   const rows = [];
-  for (const child of form.children) {
+  for (const child of editorRowEls(form)) {
     const items = [...child.querySelectorAll('input, textarea, select, button')].filter(el =>
       !el.matches(':disabled, [aria-hidden="true"]') && !el.closest('[hidden], [inert]') && el.getClientRects().length);
     if (items.length) rows.push({ kind: 'row', items });
@@ -11867,7 +12515,10 @@ function routeEditorKey(ev, formRows = loadingEditorRows, focusRow = row => row.
   if (rowIndex < 0) return;
   const entry = rows[rowIndex];
   if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
-    if (entry.kind !== 'row' || entry.items.length < 2 || ['INPUT', 'TEXTAREA'].includes(ev.target.tagName)) return;
+    if (entry.kind !== 'row' || entry.items.length < 2 || ev.target.tagName === 'TEXTAREA') return;
+    // A text field keeps its caret keys; at its edge (Name next to Status, Task #349) the arrow moves on.
+    const t = ev.target, end = ev.key === 'ArrowRight' ? t.value?.length : 0;
+    if (t.tagName === 'INPUT' && !(t.selectionStart === t.selectionEnd && t.selectionStart === end)) return;
     const col = entry.items.indexOf(ev.target);
     if (col < 0) return;
     ev.preventDefault();
@@ -11928,10 +12579,11 @@ let ciStripTimer;
 function renderTaskStrip(task) {
   clearTimeout(ciStripTimer);
   const strip = clear($('task-strip'));
-  const note = B.currentWork(task);
+  const thread = isThread(task);
+  const note = thread ? null : B.currentWork(task);
   const workers = task?.now || [];
-  const blocked = task?.status === 'blocked';
-  const wd = task?.watchdog?.enabled && task.watchdog;
+  const blocked = !thread && task?.status === 'blocked';
+  const wd = !thread && task?.watchdog?.enabled && task.watchdog;
   const ci = !isGuest() && task?.ci;
   strip.hidden = !blocked && !workers.length && !note && !wd && !ci;
   if (strip.hidden) {

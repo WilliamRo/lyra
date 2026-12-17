@@ -4542,8 +4542,16 @@
       point(shortText, 'pointerover');
       await wait(650);
       assert.ok(tip.hidden, 'an unclipped intent shows no balloon');
-      point(longText, 'pointerover');
-      await until(() => !tip.hidden);
+      // Under virtual time the iframe's initial resize can arrive during the hover delay.
+      // The tooltip correctly hides on resize. Point at the newly laid-out row once if it does.
+      const hover = () => point(longText, 'pointerover');
+      win.addEventListener('resize', hover, {once: true});
+      hover();
+      try {
+        await until(() => !tip.hidden);
+      } finally {
+        win.removeEventListener('resize', hover);
+      }
       assert.eq(tip.textContent, long);
       assert.ok(tip.classList.contains('clip-hint') && tip.classList.contains('full-hint'));
       assert.ok(tip.getBoundingClientRect().width <= 361, 'the balloon wraps at 360 px');

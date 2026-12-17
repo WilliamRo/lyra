@@ -34,6 +34,8 @@ from lyra_server.db import SCHEMA_VERSION, Database  # noqa: E402
 from lyra_server.events import EventLog  # noqa: E402
 from lyra_server.web import LyraHTTPServer  # noqa: E402
 import downgrade_v46  # noqa: E402
+from schema_fixtures import as_v47
+import downgrade_v47  # noqa: E402
 import test_server as ts  # noqa: E402  (module import: its TestCases do not run twice)
 
 V46_INDEXES = ['ix_delivery_progress_done_updated', 'ix_events_ts', 'ix_message_progress_done_updated']
@@ -58,10 +60,12 @@ class SchemaV46Tests(unittest.TestCase):
     return code, out.getvalue() + err.getvalue()
 
   def test_fresh_migrated_and_rolled_back_databases(self):
-    self.assertEqual(SCHEMA_VERSION, 46)
+    self.assertEqual(SCHEMA_VERSION, 48)
     db = Database(self.path)
     self.assertEqual(indexes(db.conn), V46_INDEXES)
     db.close()
+    as_v47(self.path)
+    self.assertEqual(downgrade_v47.main([str(self.path), '--yes']), 0)
     # The dry run reads only; --yes drops the indexes and reverts to v45 with integrity intact.
     code, text = self.run_script('--dry-run')
     self.assertEqual((code, '3 of 3 v46 indexes present' in text), (0, True), text)
@@ -74,9 +78,11 @@ class SchemaV46Tests(unittest.TestCase):
     self.assertEqual((code, 'Expected schema 46' in text), (2, True), text)
     # A v45 database migrates forward again.
     db = Database(self.path)
-    self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '46')
+    self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '48')
     self.assertEqual(indexes(db.conn), V46_INDEXES)
     db.close()
+    as_v47(self.path)
+    self.assertEqual(downgrade_v47.main([str(self.path), '--yes']), 0)
     proc = subprocess.run([sys.executable, str(ROOT / 'scripts' / 'downgrade_v46.py'), str(self.path), '--dry-run'],
                           capture_output=True, text=True, timeout=30)
     self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -356,6 +362,8 @@ class ReadPoolTests(unittest.TestCase):
   def test_migration_and_rollback_need_no_writable_temp_or_working_directory(self):
     path = self.dir / 'v45.sqlite'
     Database(path).close()
+    as_v47(path)
+    self.assertEqual(downgrade_v47.main([str(path), '--yes']), 0)
     self.assertEqual(downgrade_v46.main([str(path), '--yes']), 0)
     with sqlite3.connect(path) as c:
       c.executemany("INSERT INTO events(ts, type, payload) VALUES (?, 'qa', ?)",
@@ -365,13 +373,15 @@ class ReadPoolTests(unittest.TestCase):
     locked.chmod(0o500)
     self.addCleanup(locked.chmod, 0o700)
     env = {**os.environ, 'SQLITE_TMPDIR': str(self.dir / 'no-such-dir'), 'TMPDIR': str(self.dir / 'no-such-dir')}
-    code = ('import sys\nsys.path[:0] = [sys.argv[2], sys.argv[3]]\nfrom lyra_server.db import Database\nimport downgrade_v46\n'
+    code = ('import sys\nsys.path[:0] = [sys.argv[2], sys.argv[3], sys.argv[4]]\nfrom lyra_server.db import Database\nimport downgrade_v46, downgrade_v47\n'
             'db = Database(sys.argv[1])\nprint(db.one("SELECT value FROM meta WHERE key=\'schema_version\'")[0])\n'
             'print(db.one("SELECT COUNT(*) FROM sqlite_master WHERE name=\'ix_events_ts\'")[0])\ndb.close()\n'
+            "from schema_fixtures import as_v47\nas_v47(sys.argv[1])\n"
+            "assert downgrade_v47.main([sys.argv[1], '--yes']) == 0\n"
             "sys.exit(downgrade_v46.main([sys.argv[1], '--yes']))\n")
-    proc = subprocess.run([sys.executable, '-B', '-c', code, str(path), str(TESTS.parent), str(ROOT / 'scripts')],
+    proc = subprocess.run([sys.executable, '-B', '-c', code, str(path), str(TESTS.parent), str(ROOT / 'scripts'), str(TESTS)],
                           cwd=locked, env=env, capture_output=True, text=True, timeout=60)
-    self.assertEqual((proc.returncode, proc.stdout.split()), (0, ['46', '1']), proc.stderr)
+    self.assertEqual((proc.returncode, proc.stdout.split()), (0, ['48', '1']), proc.stderr)
     with sqlite3.connect(path) as c:
       self.assertEqual(c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], '45')
       self.assertEqual(c.execute("SELECT COUNT(*) FROM events WHERE type='qa'").fetchone()[0], 3000)
@@ -381,7 +391,7 @@ class ReadPoolTests(unittest.TestCase):
     try:
       with db.read() as c:
         self.assertIs(c, db.conn)
-        self.assertEqual(c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], '46')
+        self.assertEqual(c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], '48')
       self.assertEqual(db.read_pool_size(), (0, 0))
     finally:
       db.close()
@@ -592,7 +602,10 @@ class Task329ServerTests(ts.ServerCase):
       frames = []
       self.read_frames(resp, 8, frames)
       self.wait_until(lambda: any(name == 'replay_end' for _, name in frames))
+      # With an empty replay, the handler flushes replay_end before its first loop session check.
+      self.wait_until(lambda: len(seen) >= 2)
       base = len(seen)                               # the request's own sign-in check and the stream's first
+      self.assertEqual(base, 2)
       for _ in range(12):                            # events keep waking the loop
         with self.app.db.tx() as c:
           self.app.events.append(c, 'favorite', principal_id=0)

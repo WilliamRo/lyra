@@ -1,5 +1,5 @@
 """Tests for pooled Chrome reuse and per-test BrowserContext isolation (Task #118)."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import os
 from pathlib import Path
 import sys
@@ -11,6 +11,7 @@ from unittest.mock import patch
 JS = Path(__file__).resolve().parent / 'js'
 sys.path.insert(0, str(JS))
 import cdp  # noqa: E402
+from browser_fixtures import BrowserHTTPServer, bind_for_chrome  # noqa: E402
 
 
 class _FakeBrowser:
@@ -143,7 +144,7 @@ class PoolBrowserTests(unittest.TestCase):
   def setUpClass(cls):
     if not cdp.find_chrome():
       raise RuntimeError(cdp.CHROME_REQUIRED)
-    cls.httpd = ThreadingHTTPServer(('127.0.0.1', 0), _BlankHandler)
+    cls.httpd = bind_for_chrome(BrowserHTTPServer, ('127.0.0.1', 0), _BlankHandler)
     cls.base = f'http://127.0.0.1:{cls.httpd.server_address[1]}'
     cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
     cls.thread.start()
@@ -192,7 +193,7 @@ class PoolBrowserTests(unittest.TestCase):
         self.end_headers()
         self.wfile.write(body)
 
-    httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    httpd = bind_for_chrome(BrowserHTTPServer, ('127.0.0.1', 0), Handler)
     self.addCleanup(httpd.server_close)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     self.addCleanup(httpd.shutdown)

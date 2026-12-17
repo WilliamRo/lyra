@@ -169,12 +169,99 @@
     return t || systemTheme();
   }
 
-  function storedTheme() {
+  function storedView() {
     try {
       var raw = root.localStorage && root.localStorage.getItem(VIEW_KEY);
       var v = raw ? JSON.parse(raw) : null;
-      return v && (v.theme === 'dark' || v.theme === 'light') ? v.theme : null;
+      return v && typeof v === 'object' ? v : null;
     } catch (_e) { return null; }
+  }
+
+  function storedTheme(v) {
+    if (v === undefined) v = storedView();
+    return v && (v.theme === 'dark' || v.theme === 'light') ? v.theme : null;
+  }
+
+  // Task #340: the boot shell gets the stored pane widths and sidebar state before first paint, clamped
+  // like app.js sidebarMax()/convMax() (42vw, a 240px list and a 460px thread at 1200px+) so nothing jumps.
+  function clampN(n, lo, hi) { n = Number(n); return isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : lo; }
+  var GUEST_CONV_KEY = 'lyra.guest.convW';   // the signed-in guest's list width only (app.js); never the owner's view
+  function applyStoredLayout(v, path) {
+    var html = root.document.documentElement, rem = 15, w = html.clientWidth || root.innerWidth || 0;
+    if (path === '/guest') {
+      var g = null;
+      try { g = root.localStorage && root.localStorage.getItem(GUEST_CONV_KEY); } catch (_e) { g = null; }
+      v = g == null ? null : { convListWidth: g };
+    }
+    var collapsed = path === '/guest' || !!(v && v.sidebarCollapsed === true), tab = v && v.activeTab;
+    var sw = v && v.sidebarWidth != null ? clampN(v.sidebarWidth, 280, 560) : 360;
+    var cw = v && v.convListWidth != null ? clampN(v.convListWidth, 240, 440) : 290;
+    if (w >= 960) {
+      var max = Math.min(560, Math.floor((root.innerWidth || w) * 0.42));          // rem: app.css :root is 15px
+      if (w >= 1200 && (!tab || tab === 'chats' || tab === 'projects')) max = Math.min(max, Math.floor(w - 3.2 * rem - 700));
+      sw = Math.min(sw, Math.max(280, max));
+      var list = w - 2.4 * rem - (collapsed ? 0 : sw + 0.8 * rem) - 460;
+      if (w >= 1200) cw = Math.min(cw, Math.max(240, Math.min(440, Math.floor(list))));
+    }
+    html.style.setProperty('--sidebar-w', sw + 'px');
+    html.style.setProperty('--conv-w', cw + 'px');
+    if (collapsed) html.setAttribute('data-boot-sidebar', 'collapsed');
+  }
+
+  // Task #340: sign-in, sign-out and identity changes bump this epoch (localStorage + BroadcastChannel). A
+  // preload started under an older epoch is aborted and never rendered: another tab may have switched accounts.
+  var AUTH_KEY = 'lyra.auth.epoch', authBC = null, authLocal = 0;
+  function authEpoch() {
+    var stored = '';
+    try { stored = (root.localStorage && root.localStorage.getItem(AUTH_KEY)) || ''; } catch (_e) { /* private mode */ }
+    return stored + '/' + authLocal;
+  }
+  function authChanged() {
+    authLocal++;
+    var pre = root.__lyraBootPreload;
+    if (pre && !pre.stale) { pre.stale = true; try { pre.controller.abort(); } catch (_e) { /* already settled */ } }
+  }
+  function bumpAuth() {
+    try {
+      root.localStorage.setItem(AUTH_KEY, Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+      root.localStorage.removeItem(GUEST_CONV_KEY);
+    } catch (_e) { /* BC still carries it */ }
+    try { if (authBC) authBC.postMessage(1); } catch (_e) { /* closed */ }
+    authChanged();
+  }
+  // Browser pages only: under Node a BroadcastChannel would keep the process alive. A null key is localStorage.clear().
+  if (root.document && root.addEventListener) {
+    root.addEventListener('storage', function (e) { if (e.key === AUTH_KEY || e.key === null) authChanged(); });
+  }
+  try { if (root.document && root.BroadcastChannel) { authBC = new root.BroadcastChannel('lyra-auth'); authBC.onmessage = authChanged; } } catch (_e) { authBC = null; }
+
+  // Task #340: start the board's first read while app.js downloads. app.js takes it over (same path) or aborts it.
+  function bootPreload(v, path) {
+    if (!root.fetch || !root.AbortController || !root.performance) return;
+    var q = '', conv = path !== '/guest' && v && v.selectedConvId != null ? v.selectedConvId : null, ids = [];
+    if (conv != null) q = '&conv_id=' + encodeURIComponent(conv);
+    if (path !== '/guest') {
+      try {
+        var tabs = JSON.parse(root.localStorage.getItem('lyra.ui.v2.chatTabs') || '[]'), seen = {}, n = 0;
+        for (var i = 0; Array.isArray(tabs) && i < tabs.length && n < 8; i++) {
+          var t = tabs[i], id = t ? Number(t.id) : 0, k = t && t.type + ':' + id;
+          if (!t || typeof t.type !== 'string' || !(id > 0) || seen[k]) continue;
+          seen[k] = 1; n++;
+          if (t.type === 'conv' && (conv == null || id !== Number(conv))) ids.push(id);
+        }
+      } catch (_e) { ids = []; }
+    }
+    if (ids.length) q += '&tab_ids=' + encodeURIComponent(ids.join(','));
+    var ctl = new AbortController(), pre = { path: '/api/v1/bootstrap?compact=1' + q, startedAt: root.performance.now(), controller: ctl,
+      authEpoch: authEpoch(), stale: false };
+    pre.promise = root.fetch(pre.path, { method: 'GET', credentials: 'same-origin', headers: {}, signal: ctl.signal }).then(function (res) {
+      pre.build = res.headers.get('X-Lyra-Build');
+      return res.json().catch(function (e) { if (e && e.name === 'AbortError') throw e; return {}; }).then(function (data) {
+        return { status: res.status, ok: res.ok, build: pre.build, data: data };
+      });
+    });
+    pre.promise.catch(function () {});     // app.js reads the outcome; this only keeps an unread failure quiet
+    root.__lyraBootPreload = pre;
   }
 
   root.LyraBrand = {
@@ -189,7 +276,18 @@
     THEME_COLORS: THEME_COLORS,
     systemTheme: systemTheme,
     storedTheme: storedTheme,
+    authEpoch: authEpoch,
+    bumpAuth: bumpAuth,
   };
 
-  if (root.document && root.document.documentElement) applyTheme(storedTheme());
+  if (root.document && root.document.documentElement) {
+    var bootView = storedView(), bootPath = root.location && root.location.pathname;
+    applyTheme(storedTheme(bootView));
+    if (bootPath === '/' || bootPath === '/guest' || bootPath === '/index.html') {
+      applyStoredLayout(bootView, bootPath);
+      // A post-sign-in reload boots fresh in app.js (fromSignin), so a preload would only be thrown away.
+      var hs = root.history && root.history.state;
+      if (!(hs && hs.lyraSigninReload === true)) bootPreload(bootView, bootPath);
+    }
+  }
 })(typeof window !== 'undefined' ? window : globalThis);

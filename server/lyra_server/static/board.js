@@ -487,6 +487,11 @@
   var ACTIVE_TASK = ['open', 'planning', 'in_progress', 'in_review', 'blocked'];
   var TASKS_SHOWN = 5;
 
+  function isThread(t) { return !!(t && t.kind === 'thread'); }
+  function isActiveTask(t) {
+    return !!t && (isThread(t) ? t.status === 'open' : ACTIVE_TASK.indexOf(t.status) !== -1);
+  }
+
   function preserveScroll(root, update) {
     const positions = [];
     for (let node = root; node; node = node.parentElement) {
@@ -514,6 +519,7 @@
     var pinned = {};
     var elsewhere = 0;
     var suppressed = {};      // task chats hidden with their project: never a row, never reached by x or the switcher
+    var closedThreads = {};   // closed Threads leave active Chats even when currently viewed
     var free = function (c) { return c && !c.pinned && !isHidden(c); };
     function taskPage(chats, projectId) {
       var ordered = chats.filter(c => ownerOpenQuestions(c)).concat(chats.filter(c => !ownerOpenQuestions(c)));
@@ -529,10 +535,17 @@
       var kids = (p.tasks || []).map(function (t) {
         var c = t.conversation_id != null ? byId[String(t.conversation_id)] : null;
         if (c) placed[c.id] = true;
+        if (c && isThread(t) && t.status === 'closed') closedThreads[c.id] = true;
         return c ? { task: t, conv: c } : null;
       }).filter(Boolean);
       if (p.access === 'task' && !pc) {
-        var granted = kids.map(k => k.conv).filter(free).sort(byActivity);
+        var granted = [];
+        kids.forEach(function (k) {
+          if (!free(k.conv)) return;
+          if (!isThread(k.task) || k.task.status === 'open' || ownerOpenQuestions(k.conv)) granted.push(k.conv);
+          else elsewhere++;
+        });
+        granted.sort(byActivity);
         if (granted.length) {
           var shared = taskPage(granted, p.id);
           nodes.push({ ...shared, project: p, conv: granted[0], taskOnly: true, at: lastAt(granted[0]) });
@@ -552,7 +565,7 @@
         }
         kids.forEach(function (k) {
           if (!free(k.conv)) return;
-          if (ownerOpenQuestions(k.conv) || (live && ACTIVE_TASK.indexOf(k.task.status) !== -1)) {
+          if (ownerOpenQuestions(k.conv) || (live && isActiveTask(k.task))) {
             listStandalone(k.conv, p);
           } else elsewhere++;
         });
@@ -561,7 +574,7 @@
       var active = [];
       kids.forEach(function (k) {
         if (!free(k.conv)) return;
-        if (ownerOpenQuestions(k.conv) || ACTIVE_TASK.indexOf(k.task.status) !== -1) active.push(k.conv); else elsewhere++;
+        if (ownerOpenQuestions(k.conv) || isActiveTask(k.task)) active.push(k.conv); else elsewhere++;
       });
       active.sort(byActivity);
       var page = taskPage(active, p.id);
@@ -582,7 +595,7 @@
       return nodes.some(function (n) { return String(n.conv.id) === id || (n.tasksAll || n.tasks).some(function (t) { return String(t.id) === id; }); })
         || Object.keys(pinned).some(function (k) { return pinned[k].tasksAll.some(function (t) { return String(t.id) === id; }); });
     };
-    if (open && free(open) && !suppressed[activeId] && !listed(activeId)) {
+    if (open && free(open) && !suppressed[activeId] && !listed(activeId) && !closedThreads[activeId]) {
       nodes.push({ conv: open, project: null, tasks: [], total: 0, unread: 0, at: lastAt(open), stray: true });
       elsewhere = Math.max(0, elsewhere - 1);
     }
@@ -2075,6 +2088,8 @@
     projectTree: projectTree,
     preserveScroll: preserveScroll,
     projectOfTaskConv: projectOfTaskConv,
+    isThread: isThread,
+    isActiveTask: isActiveTask,
     ACTIVE_TASK: ACTIVE_TASK,
     TASKS_SHOWN: TASKS_SHOWN,
     teamDmsWith: teamDmsWith,

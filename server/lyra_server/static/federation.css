@@ -133,6 +133,42 @@
   .ext-composer .composer-right .primary::after { content: ""; position: absolute; inset: -6px 0; }
 }
 
+/* Task #341: files go straight to the remote org. The strip, chips and paperclip reuse Home's rules. */
+.ext-staged:empty { display: none; }
+/* One row that scrolls sideways, so eight files never push Send off a short screen (CR #2844). */
+.ext-composer .ext-staged { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; }
+.ext-composer .ext-staged > .ext-staged-item { flex: none; }
+.ext-staged-item.is-uploading img { opacity: .55; }
+.ext-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 .5rem; }
+.ext-staged-status { position: absolute; inset: auto 0 0; padding: .1rem .3rem; font-size: .7rem; text-align: center;
+  color: var(--muted); background: color-mix(in srgb, var(--card) 85%, transparent); border-radius: 0 0 8px 8px; }
+.ext-staged-item .staged-retry { position: absolute; inset: auto 0 0; border-radius: 0 0 8px 8px; }
+.ext-upload-error { margin: 0; font-size: .78rem; }
+/* Above a short keyboard (Home's data-kb-fit) the header shrinks, then goes, and the extras fold into one line. */
+html[data-kb-fit] .ext-composer :is(.ext-reply-bar, .ext-staged, .ext-warn-banner, .ext-upload-error) { display: none; }
+html[data-kb-fit="compact"] .ext-thread-head { padding-top: .15rem; padding-bottom: .15rem; gap: .45rem; }
+html[data-kb-fit="compact"] .ext-thread-context { display: none; }
+html[data-kb-fit="minimal"] .ext-thread-head { display: none; }
+/* The same folding at 260 px of height or less, with or without a keyboard (set by syncExtTight). */
+.ext-thread-view.is-tight .ext-composer :is(.ext-reply-bar, .ext-staged, .ext-warn-banner, .ext-upload-error) { display: none; }
+.ext-thread-view.is-tight .ext-compose-fit { display: block; }
+.ext-thread-view.is-tight .ext-thread-head { padding-top: .15rem; padding-bottom: .15rem; gap: .45rem; }
+.ext-thread-view.is-tight .ext-thread-context { display: none; }
+.ext-thread-view.is-tight .ext-composer textarea { max-height: 40px; }
+.ext-thread-view.is-tiny .ext-thread-head { display: none; }
+/* A failed file keeps its Retry and Remove when the strip folds: one compact row per failed file (CR #2850). */
+.ext-thread-view.is-tight .ext-composer .ext-staged:has(.ext-staged-item.is-error) { display: flex; }
+.ext-thread-view.is-tight .ext-staged-item:not(.is-error) { display: none; }
+.ext-thread-view.is-tight .ext-staged-item.is-error { display: flex; align-items: center; gap: .3rem; height: 32px;
+  padding: 0 .25rem 0 .5rem; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+.ext-thread-view.is-tight .ext-staged-item.is-error::before { content: attr(title); max-width: 9rem; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; font-size: .75rem; color: var(--warn); }
+.ext-thread-view.is-tight .ext-staged-item.is-error :is(img, .ext-file-name) { display: none; }
+.ext-thread-view.is-tight .ext-staged-item.is-error :is(.staged-retry, .remove) { position: static; inset: auto; width: auto;
+  min-width: 32px; height: 28px; min-height: 28px; padding: 0 .45rem; border-radius: 6px; }
+.ext-thread-view.is-tight .ext-staged-item.is-error .remove { background: var(--bg-2); color: var(--text); }
+.ext-thread-view.is-tight .ext-staged-item.is-error .remove::before { display: none; }
+
 .ext-lightbox { width: min(92vw, 900px); max-height: 90dvh; padding: .75rem; border: 1px solid var(--line-strong); border-radius: var(--r-card); background: var(--raised); color: var(--text); }
 .ext-lightbox::backdrop { background: var(--scrim); }
 .ext-lightbox-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: .5rem; }

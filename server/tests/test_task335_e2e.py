@@ -18,7 +18,6 @@ older page is out is painted once the page lands; revoking one org leaves anothe
 a menu closed by leaving for Projects act on nothing when clicked from a held reference.
 """
 
-import io
 import json
 import os
 from pathlib import Path
@@ -26,7 +25,6 @@ import shutil
 import ssl
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from unittest import mock
@@ -38,6 +36,7 @@ for _p in (str(SERVER), str(TESTS), str(TESTS / 'js')):
     sys.path.insert(0, _p)
 
 from cdp import Chrome, find_chrome  # noqa: E402
+from e2e_helpers import hold  # noqa: E402
 from lyra_server import web  # noqa: E402
 import test_board_e2e as board_e2e  # noqa: E402  (module imports: their TestCases do not run twice)
 import test_task310_b2_e2e as _t310  # noqa: E402
@@ -89,40 +88,8 @@ class Task335E2E(unittest.TestCase):
       out[slot + '_org'] = saved['org']['id']
     return out
 
-  def hold(self, srv, match):
-    """Holds the browser's matching requests to a remote org (they come from the Home origin; the remote agent's test
-    client sends the remote org's own). mode 'after': handled, the answer held back; 'drop': never handled, answered
-    503 on release; None: passes through. Install before the browser connects: a kept-alive connection keeps its
-    handler."""
-    gate = {'mode': None, 'release': threading.Event(), 'seen': threading.Event()}
-    base = srv['httpd'].RequestHandlerClass
-
-    class _Held(base):
-      def _dispatch(self, method):
-        mode = gate['mode']
-        if not mode or not match(method, self.path) or self.headers.get('Origin') == srv['base']:
-          return super()._dispatch(method)
-        if mode == 'after':
-          real, self.wfile = self.wfile, io.BytesIO()
-          try:
-            super()._dispatch(method)
-          finally:
-            buf, self.wfile = self.wfile, real
-          gate['seen'].set()
-          gate['release'].wait(timeout=20)
-          real.write(buf.getvalue())
-          real.flush()
-          return None
-        gate['seen'].set()
-        gate['release'].wait(timeout=20)
-        return self._send_hook_json(503, {'error': 'held_reaction_dropped'})
-
-    srv['httpd'].RequestHandlerClass = _Held
-    self.addCleanup(gate['release'].set)
-    return gate
-
   def hold_reactions(self, srv):
-    return self.hold(srv, lambda method, path: method in ('PUT', 'DELETE') and '/reactions/' in path)
+    return hold(self, srv, lambda method, path: method in ('PUT', 'DELETE') and '/reactions/' in path)
 
   def fill(self, partner, cid, n=20):
     for i in range(n):
@@ -372,10 +339,10 @@ class Task335E2E(unittest.TestCase):
     _, late = e_owner.call('POST', f'/api/v1/conversations/{cid}/messages', {'body': 'Order these reactions.'})
     lmid = late['message']['id']
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(lmid))})", timeout=8)
-    gate['mode'] = 'after'
+    gate.mode = 'after'
     self.hover(c, lmid)
     self.board_click(c, self.row(lmid) + ' .msg-tools .rx-quick')
-    self.assertTrue(gate['seen'].wait(timeout=6), 'the reaction write never reached the remote org')
+    self.assertTrue(gate.seen.wait(timeout=6), 'the reaction write never reached the remote org')
     e_agent.call('PUT', f"/api/v1/messages/{lmid}/reactions/%F0%9F%91%8D", {})
     count = json.dumps(self.row(lmid) + ' .rx-pill .rx-count')
     c.wait_for(f"document.querySelector({count})?.textContent === '2'", timeout=8)
@@ -387,7 +354,7 @@ class Task335E2E(unittest.TestCase):
       return true;
     }})()""")
     reads = self.message_reads(partner['ext'], cid)
-    gate['release'].set()
+    gate.release.set()
     deadline = time.time() + 6
     while self.message_reads(partner['ext'], cid) <= reads and not c.eval("window.__dropped"):
       self.assertLess(time.time(), deadline, 'the settled write was never re-read')
@@ -395,7 +362,7 @@ class Task335E2E(unittest.TestCase):
     time.sleep(0.5)
     self.assertFalse(c.eval("window.__dropped"), 'the late answer undid the newer count')
     self.assertEqual(c.eval(f"document.querySelector({count})?.textContent"), '2')
-    gate['mode'] = None
+    gate.mode = None
 
     # vii. The last reaction goes under an open menu at the bottom of the thread (the scroll clamps): light, dark.
     self.menu_survives_clamp(c, partner, cid)
@@ -481,12 +448,12 @@ class Task335E2E(unittest.TestCase):
 
     # i. A reaction on the first org whose answer lands while the second org's thread (same message id) is open:
     #    the second org's row is never painted with it, and its own actions still act on the second org.
-    gate['mode'] = 'after'
+    gate.mode = 'after'
     self.open_thread(c, org1, cid1)
     self.hover(c, mid)
     self.board_click(c, self.row(mid) + ' .msg-tools .rx-quick')
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(mid) + ' .rx-pill.is-mine')})", timeout=3)
-    self.assertTrue(gate['seen'].wait(timeout=6), 'the reaction write never reached the first org')
+    self.assertTrue(gate.seen.wait(timeout=6), 'the reaction write never reached the first org')
     self.open_thread(c, org2, cid2)
     c.eval(f"""(() => {{
       const row = document.querySelector({json.dumps(self.row(mid))});
@@ -497,7 +464,7 @@ class Task335E2E(unittest.TestCase):
       return true;
     }})()""")
     reads = self.message_reads(first['ext'], cid1)
-    gate['release'].set()
+    gate.release.set()
     deadline = time.time() + 6
     while self.message_reads(first['ext'], cid1) <= reads:
       self.assertLess(time.time(), deadline, 'the first org never re-read its settled write')
@@ -530,13 +497,13 @@ class Task335E2E(unittest.TestCase):
     #      next tap is sent.
     _, fresh = second['e_owner'].call('POST', f'/api/v1/conversations/{cid2}/messages', {'body': 'Sign out while this is pending.'})
     smid = fresh['message']['id']
-    gate2['mode'] = 'drop'
+    gate2.mode = 'drop'
     self.open_thread(c, org2, cid2)
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(smid))})", timeout=8)
     self.hover(c, smid)
     self.board_click(c, self.row(smid) + ' .msg-tools .rx-quick')
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(smid) + ' .rx-pill.is-mine')})", timeout=3)
-    self.assertTrue(gate2['seen'].wait(timeout=6), 'the reaction write never reached the second org')
+    self.assertTrue(gate2.seen.wait(timeout=6), 'the reaction write never reached the second org')
     card = f'.fed-org-card[data-org-id="{org2}"]'
     self.board_click(c, '[data-tab="guests"]')
     c.wait_for(f"!!document.querySelector({json.dumps(card + ' .fed-signout-org-btn')})", timeout=6)
@@ -548,7 +515,7 @@ class Task335E2E(unittest.TestCase):
     c.eval(f"document.querySelector({pw}).value = {json.dumps(_t324.PASSWORD)}, true")
     self.board_click(c, card + ' .fed-org-inline-form button[type="submit"]')
     c.wait_for(f"document.querySelector({json.dumps(card + ' .fed-org-status')})?.textContent === 'Connected'", timeout=10)
-    gate2['mode'] = None
+    gate2.mode = None
     self.board_click(c, '[data-tab="chats"]')
     self.open_thread(c, org2, cid2)
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(smid))})", timeout=8)
@@ -586,7 +553,7 @@ class Task335E2E(unittest.TestCase):
     e_owner, e_agent, cid = partner['e_owner'], partner['e_agent'], partner['e_proj']['conversation_id']
     ids = [e_owner.call('POST', f'/api/v1/conversations/{cid}/messages', {'body': f'Long thread note {i + 1}.'})[1]['message']['id']
            for i in range(60)]
-    older = self.hold(partner['ext'], lambda method, path: method == 'GET' and '/messages?' in path and 'before=' in path)
+    older = hold(self, partner['ext'], lambda method, path: method == 'GET' and '/messages?' in path and 'before=' in path)
     c = Chrome(ignore_cert_errors=True).open_page(1440, 900, mobile=False)
     self.addCleanup(c.close)
     self._login_chrome_owner(c, home['base'])
@@ -596,14 +563,14 @@ class Task335E2E(unittest.TestCase):
     #    message meanwhile (its event arrives before that message is loaded). Once the page lands it is painted.
     c.wait_for("!document.querySelector('#ext-thread-view .ext-older-bar').hidden", timeout=6)
     self.assertIsNone(c.eval(f"document.querySelector({json.dumps(self.row(ids[0]))})"))
-    older['mode'] = 'after'
+    older.mode = 'after'
     c.eval("document.querySelector('#ext-thread-view .ext-older-bar button').click(), true")
-    self.assertTrue(older['seen'].wait(timeout=6), 'the older page was never read')
+    self.assertTrue(older.seen.wait(timeout=6), 'the older page was never read')
     e_agent.call('PUT', f"/api/v1/messages/{ids[0]}/reactions/%F0%9F%91%8D", {})
     time.sleep(0.8)                                   # the event lands while the page is still out
     self.assertIsNone(c.eval(f"document.querySelector({json.dumps(self.row(ids[0]))})"))
-    older['mode'] = None
-    older['release'].set()
+    older.mode = None
+    older.release.set()
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(ids[0]))})", timeout=8)
     c.wait_for(f"document.querySelector({json.dumps(self.row(ids[0]) + ' .rx-pill .rx-count')})?.textContent === '1'", timeout=8)
     self.assertGreaterEqual(c.eval("document.querySelectorAll('#ext-thread-view .ext-msg-list .msg').length"), 60)

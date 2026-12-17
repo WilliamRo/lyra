@@ -248,8 +248,10 @@
       img.decoding = 'async';
       img.draggable = false;
       img.addEventListener('error', function () {      // missing or blocked file: icon or initials
-        if (img.parentNode) img.parentNode.removeChild(img);
+        var host = img.parentNode;                    // the wrapper it now sits in (a reconciler may have moved it)
+        if (host) host.removeChild(img);
         n.classList.remove('has-image');
+        if (host && host !== n && host.classList) host.classList.remove('has-image');
         paint();
       });
       img.src = safeSrc;

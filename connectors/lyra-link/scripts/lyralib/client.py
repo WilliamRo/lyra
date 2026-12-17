@@ -6,9 +6,13 @@ import http.client
 import ipaddress
 import json
 import os
+import select
+import selectors
+import socket
 import stat
 from pathlib import Path
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -19,6 +23,358 @@ from . import store
 
 FILE_TYPES = {'.bundle': 'application/x-git-bundle', '.patch': 'text/x-patch', '.txt': 'text/plain'}
 _UNSET = object()
+CLOCK_JUMP_SECONDS = 5.0
+REQUEST_TIMEOUT_MARGIN_SECONDS = 5
+
+
+class _RequestBucket:
+  def __init__(self):
+    self.sockets = set()
+    self.interrupters = []
+
+
+class _TrackedConnectionMixin:
+  def __init__(self, *args, _owner=None, **kwargs):
+    self._owner = _owner
+    super().__init__(*args, **kwargs)
+
+  def connect(self):
+    super().connect()
+    if self._owner is not None and self.sock is not None:
+      self._owner._register_socket(self.sock)
+
+  def getresponse(self):
+    owner = self._owner
+    proxy = None
+    if owner is not None and self.sock is not None:
+      proxy = owner._interruptible_socket(self.sock)
+      self.sock = proxy
+      try:
+        response = super().getresponse()
+      except BaseException:
+        self.sock = None
+        proxy.close()
+        raise
+      self.sock = None
+      return response
+    response = super().getresponse()
+    if owner is not None:
+      # urllib would otherwise close h.sock after headers for Connection: close; keep the
+      # live socket tracked/open through body reads until Client.request()'s finally.
+      self.sock = None
+    return response
+
+  def close(self):
+    if isinstance(self.sock, _InterruptibleSocket):
+      # The response reader and request bucket own the proxy's wake pair; never close it here.
+      return
+    if self._owner is not None and self._owner._request_active():
+      # The active request's finally untracks and closes the socket after the body completes.
+      return
+    super().close()
+
+
+class _TrackedHTTPConnection(_TrackedConnectionMixin, http.client.HTTPConnection):
+  pass
+
+
+class _TrackedHTTPSConnection(_TrackedConnectionMixin, http.client.HTTPSConnection):
+  pass
+
+
+class _TrackedHTTPHandler(urllib.request.HTTPHandler):
+  def __init__(self, owner):
+    super().__init__()
+    self._owner = owner
+
+  def http_open(self, req):
+    owner = self._owner if self._owner is not None and self._owner._request_active() else None
+    def make(host, **kwargs):
+      return _TrackedHTTPConnection(host, _owner=owner, **kwargs)
+    return self.do_open(make, req)
+
+
+class _TrackedHTTPSHandler(urllib.request.HTTPSHandler):
+  def __init__(self, owner, context=None):
+    super().__init__(context=context)
+    self._owner = owner
+
+  def https_open(self, req):
+    owner = self._owner if self._owner is not None and self._owner._request_active() else None
+    def make(host, **kwargs):
+      return _TrackedHTTPSConnection(host, _owner=owner, **kwargs)
+    # context already carries check_hostname; passing check_hostname breaks Python 3.12.9+.
+    return self.do_open(make, req, context=self._context)
+
+
+class _InterruptibleSocket:
+  """Makefile facade whose reader waits with select(raw_sock, wake_r) so retire wakes it everywhere."""
+
+  def __init__(self, owner, sock, attempt_gen):
+    self._owner = owner
+    self._sock = sock
+    self._attempt_gen = attempt_gen
+    self._wake_r = None
+    self._wake_w = None
+    self._wake_lock = threading.Lock()
+    self._wake_closed = False
+    self._timeout = sock.gettimeout()
+    try:
+      wake_r, wake_w = socket.socketpair()
+    except OSError:
+      raise
+    try:
+      wake_r.setblocking(False)
+      wake_w.setblocking(False)
+      self._wake_r, self._wake_w = wake_r, wake_w
+      sock.setblocking(False)
+      owner._register_interrupt(self, wake_w)
+    except BaseException:
+      self._wake_r, self._wake_w = wake_r, wake_w
+      self._close_wake_sockets()
+      raise
+
+  def _close_wake_sockets(self):
+    with self._wake_lock:
+      if self._wake_closed:
+        return
+      self._wake_closed = True
+      wake_r, wake_w = self._wake_r, self._wake_w
+      self._wake_r = None
+      self._wake_w = None
+    if self._owner is not None and wake_w is not None:
+      self._owner._unregister_wake(wake_w)
+    for sock in (wake_w, wake_r):
+      if sock is not None:
+        try:
+          sock.close()
+        except OSError:
+          pass
+
+  def close(self):
+    self._close_wake_sockets()
+
+  def makefile(self, mode='rb', *args, **kwargs):
+    if 'r' not in mode or 'b' not in mode or any(ch in mode for ch in 'wa+'):
+      raise ValueError('interruptible socket supports binary read mode only')
+    return _InterruptibleReader(self)
+
+  def _wait_events(self, raw_sock, wake_r, mask, remaining):
+    owner = self._owner
+    with selectors.DefaultSelector() as selector:
+      try:
+        selector.register(raw_sock, mask)
+        selector.register(wake_r, selectors.EVENT_READ)
+      except (OSError, ValueError):
+        if owner._is_retired(self._attempt_gen):
+          raise ConnectionAbortedError('request retired') from None
+        raise
+      try:
+        ready = selector.select(remaining())
+      except (OSError, ValueError):
+        if owner._is_retired(self._attempt_gen):
+          raise ConnectionAbortedError('request retired') from None
+        raise
+    if not ready:
+      raise socket.timeout('timed out')
+    objects = {key.fileobj for key, _ in ready}
+    return raw_sock in objects, wake_r in objects
+
+  def _read_some(self, limit):
+    owner = self._owner
+    raw_sock = self._sock
+    timeout = self._timeout
+    deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+
+    def remaining():
+      if deadline is None:
+        return None
+      left = deadline - time.monotonic()
+      if left <= 0:
+        raise socket.timeout('timed out')
+      return left
+
+    while True:
+      if owner._is_retired(self._attempt_gen):
+        raise ConnectionAbortedError('request retired')
+      wake_r = self._wake_r
+      if wake_r is None:
+        raise ConnectionAbortedError('request retired')
+      ready = False
+      if isinstance(raw_sock, ssl.SSLSocket):
+        try:
+          ready = raw_sock.pending() > 0
+        except (OSError, ValueError):
+          ready = False
+      if not ready:
+        raw_ready, wake_ready = self._wait_events(
+          raw_sock, wake_r, selectors.EVENT_READ, remaining)
+        if owner._is_retired(self._attempt_gen):
+          raise ConnectionAbortedError('request retired')
+        if wake_ready:
+          raise ConnectionAbortedError('request retired')
+        if not raw_ready:
+          raise socket.timeout('timed out')
+      while True:
+        if owner._is_retired(self._attempt_gen):
+          raise ConnectionAbortedError('request retired')
+        try:
+          chunk = raw_sock.recv(min(max(1, int(limit)), 65536))
+        except ssl.SSLWantReadError:
+          break
+        except ssl.SSLWantWriteError:
+          wake_r = self._wake_r
+          if wake_r is None:
+            raise ConnectionAbortedError('request retired')
+          raw_ready, wake_ready = self._wait_events(
+            raw_sock, wake_r, selectors.EVENT_WRITE, remaining)
+          if owner._is_retired(self._attempt_gen):
+            raise ConnectionAbortedError('request retired')
+          if wake_ready:
+            raise ConnectionAbortedError('request retired')
+          if not raw_ready:
+            raise socket.timeout('timed out')
+          continue
+        except (BlockingIOError, InterruptedError):
+          break
+        except (socket.timeout, TimeoutError):
+          if owner._is_retired(self._attempt_gen):
+            raise ConnectionAbortedError('request retired') from None
+          raise socket.timeout('timed out') from None
+        except OSError:
+          if owner._is_retired(self._attempt_gen):
+            raise ConnectionAbortedError('request retired') from None
+          raise
+        if owner._is_retired(self._attempt_gen):
+          raise ConnectionAbortedError('request retired')
+        return chunk
+
+
+class _InterruptibleReader:
+  def __init__(self, proxy):
+    self._proxy = proxy
+    self._buf = bytearray()
+    self._eof = False
+    self._closed = False
+
+  @property
+  def closed(self):
+    return self._closed
+
+  def _check_open(self):
+    if self._closed:
+      raise ValueError('I/O operation on closed file.')
+    self._proxy._owner._check_retired(self._proxy._attempt_gen)
+
+  def _fill(self):
+    if self._closed:
+      raise ValueError('I/O operation on closed file.')
+    if self._eof:
+      return False
+    self._proxy._owner._check_retired(self._proxy._attempt_gen)
+    chunk = self._proxy._read_some(65536)
+    if chunk:
+      self._buf.extend(chunk)
+      return True
+    self._eof = True
+    return False
+
+  def read(self, size=-1):
+    self._check_open()
+    if size is None or size < 0:
+      while self._fill():
+        pass
+      data = bytes(self._buf)
+      self._buf.clear()
+      return data
+    size = int(size)
+    if size == 0:
+      return b''
+    while len(self._buf) < size and not self._eof:
+      self._fill()
+    data = bytes(self._buf[:size])
+    del self._buf[:size]
+    return data
+
+  def read1(self, size=-1):
+    self._check_open()
+    if size is not None and int(size) == 0:
+      return b''
+    if not self._buf and not self._eof:
+      self._fill()
+    if size is None or size < 0:
+      data = bytes(self._buf)
+      self._buf.clear()
+      return data
+    size = int(size)
+    data = bytes(self._buf[:size])
+    del self._buf[:size]
+    return data
+
+  def readinto(self, b):
+    self._check_open()
+    view = memoryview(b)
+    if view.format != 'B':
+      view = view.cast('B')
+    data = self.read(view.nbytes)
+    view[:len(data)] = data
+    return len(data)
+
+  def readline(self, size=-1):
+    self._check_open()
+    limit = None if size is None or int(size) < 0 else int(size)
+    if limit == 0:
+      return b''
+    while True:
+      idx = self._buf.find(b'\n')
+      if idx >= 0:
+        end = idx + 1 if limit is None else min(idx + 1, limit)
+        data = bytes(self._buf[:end])
+        del self._buf[:end]
+        return data
+      if limit is not None and len(self._buf) >= limit:
+        data = bytes(self._buf[:limit])
+        del self._buf[:limit]
+        return data
+      if self._eof:
+        end = len(self._buf) if limit is None else min(len(self._buf), limit)
+        data = bytes(self._buf[:end])
+        del self._buf[:end]
+        return data
+      self._fill()
+
+  def peek(self, size=1):
+    self._check_open()
+    if not self._buf and not self._eof:
+      self._fill()
+    if size is None or size < 0:
+      return bytes(self._buf)
+    return bytes(self._buf[:size])
+
+  def close(self):
+    if self._closed:
+      return
+    self._closed = True
+    self._buf.clear()
+    self._proxy.close()
+
+  def readable(self):
+    return True
+
+  def writable(self):
+    return False
+
+  def seekable(self):
+    return False
+
+  def flush(self):
+    pass
+
+  def isatty(self):
+    return False
+
+  def fileno(self):
+    return self._proxy._sock.fileno()
 
 
 class LyraError(Exception):
@@ -54,47 +410,211 @@ class Client:
     self.base = check_url(server_url)
     self.token = token
     self.timeout = timeout
+    self._clock_lock = threading.Lock()
+    self._clock_wall = time.time()
+    self._clock_mono = time.monotonic()
+    self.clock_jump_count = 0
+    self.last_clock_jump = 0.0
+    self._io_lock = threading.Lock()
+    self._io_sockets = set()
+    self._wake_writers = set()
+    self._retire_gen = 0
+    self._io_epoch = 0
+    self._io_local = threading.local()
     self.ctx = None
     if self.base.startswith('https://'):
       self.ctx = ssl.create_default_context(cafile=ca_bundle) if ca_bundle else \
         ssl.create_default_context()
-    handlers = [urllib.request.HTTPSHandler(context=self.ctx)] if self.ctx else []
+    self.opener = self._build_opener()
+
+  def _build_opener(self):
+    handlers = [_TrackedHTTPHandler(self), _TrackedHTTPSHandler(self, self.ctx)]
     if _loopback(urlsplit(self.base).hostname or ''):
       handlers.append(urllib.request.ProxyHandler({}))  # never route loopback via a proxy
-    self.opener = urllib.request.build_opener(*handlers)
+    return urllib.request.build_opener(*handlers)
+
+  def _request_active(self):
+    stack = getattr(self._io_local, "stack", None)
+    return bool(stack)
+
+  def _register_socket(self, sock):
+    with self._io_lock:
+      self._io_sockets.add(sock)
+    stack = getattr(self._io_local, "stack", None)
+    if stack:
+      stack[-1].sockets.add(sock)
+
+  def _unregister_socket(self, sock):
+    with self._io_lock:
+      self._io_sockets.discard(sock)
+
+  def _register_interrupt(self, proxy, wake_w):
+    with self._io_lock:
+      self._wake_writers.add(wake_w)
+
+  def _unregister_wake(self, wake_w):
+    with self._io_lock:
+      self._wake_writers.discard(wake_w)
+
+  def _retire_generation(self):
+    with self._io_lock:
+      return self._retire_gen
+
+  def _is_retired(self, attempt_gen):
+    return self._retire_gen != attempt_gen
+
+  def _check_retired(self, attempt_gen):
+    if self._retire_gen != attempt_gen:
+      raise ConnectionAbortedError('request retired')
+
+  def _interruptible_socket(self, sock):
+    attempt_gen = getattr(self._io_local, "attempt_gen", None)
+    if attempt_gen is None:
+      attempt_gen = self._retire_generation()
+    proxy = _InterruptibleSocket(self, sock, attempt_gen)
+    stack = getattr(self._io_local, "stack", None)
+    if stack:
+      stack[-1].interrupters.append(proxy)
+    return proxy
+
+  def _untrack_request_sockets(self, bucket):
+    sockets = bucket.sockets if hasattr(bucket, 'sockets') else bucket
+    interrupters = getattr(bucket, 'interrupters', ())
+    for proxy in interrupters:
+      try:
+        proxy.close()
+      except Exception:
+        pass
+    with self._io_lock:
+      for sock in sockets:
+        self._io_sockets.discard(sock)
+    for sock in sockets:
+      try:
+        sock.close()
+      except OSError:
+        pass
+
+  def retire_connections(self):
+    """Abort in-flight sockets, wake reader-side selects, and recreate the opener."""
+    with self._io_lock:
+      self._retire_gen += 1
+      sockets = list(self._io_sockets)
+      self._io_sockets.clear()
+      wakes = list(self._wake_writers)
+      self._io_epoch += 1
+    for wake in wakes:
+      try:
+        wake.send(b'x')
+      except OSError:
+        pass
+    for sock in sockets:
+      try:
+        sock.shutdown(socket.SHUT_RDWR)
+      except OSError:
+        pass
+      try:
+        sock.close()
+      except OSError:
+        pass
+    self.opener = self._build_opener()
+    return len(sockets)
+
+  def retire_stale_io(self):
+    return self.retire_connections()
+
+  def reset_clock_anchors(self):
+    with self._clock_lock:
+      self._clock_wall = time.time()
+      self._clock_mono = time.monotonic()
+
+  def clock_jump(self):
+    """Return the wall-minus-monotonic skew when a host sleep/clock jump is detected."""
+    now_wall = time.time()
+    now_mono = time.monotonic()
+    with self._clock_lock:
+      wall_delta = now_wall - self._clock_wall
+      mono_delta = now_mono - self._clock_mono
+      self._clock_wall = now_wall
+      self._clock_mono = now_mono
+      offset = wall_delta - mono_delta
+      if abs(offset) >= CLOCK_JUMP_SECONDS:
+        self.clock_jump_count += 1
+        self.last_clock_jump = offset
+        return offset
+      return 0.0
 
   def request(self, method, path, body=None, timeout=None, retries=2, *, raw_body=None,
               headers=None, binary=False, ensure_ascii=True):
+    self.clock_jump()
     data = json.dumps(body, ensure_ascii=ensure_ascii).encode('utf-8') if body is not None else None
     if raw_body is not None:
       data = raw_body
+    stack = getattr(self._io_local, "stack", None)
+    if stack is None:
+      stack = []
+      self._io_local.stack = stack
+    bucket = _RequestBucket()
+    stack.append(bucket)
     last = None
-    for attempt in range(retries + 1):
-      req = urllib.request.Request(self.base + path, data=data, method=method)
-      req.add_header('Content-Type', 'application/json')
-      req.add_header('Accept', '*/*' if binary else 'application/json')
-      for name, value in (headers or {}).items():
-        req.add_header(name, value)
-      if self.token:
-        req.add_header('Authorization', f'Bearer {self.token}')
-      try:
-        with self.opener.open(req, timeout=timeout or self.timeout) as r:
-          raw = r.read()
-          if binary:
-            return raw
-          return json.loads(raw) if raw else {}
-      except urllib.error.HTTPError as e:
-        raw = e.read()
+    try:
+      for attempt in range(retries + 1):
+        self.clock_jump()
+        attempt_gen = self._retire_generation()
+        self._io_local.attempt_gen = attempt_gen
+        req = urllib.request.Request(self.base + path, data=data, method=method)
+        req.add_header('Content-Type', 'application/json')
+        req.add_header('Accept', '*/*' if binary else 'application/json')
+        for name, value in (headers or {}).items():
+          req.add_header(name, value)
+        if self.token:
+          req.add_header('Authorization', f'Bearer {self.token}')
         try:
-          b = json.loads(raw) if raw else {}
+          with self.opener.open(req, timeout=timeout or self.timeout) as r:
+            raw = r.read()
+            self._check_retired(attempt_gen)
+            self.clock_jump()
+            if binary:
+              self._check_retired(attempt_gen)
+              return raw
+            result = json.loads(raw) if raw else {}
+            self._check_retired(attempt_gen)
+            return result
+        except urllib.error.HTTPError as e:
+          try:
+            raw = e.read()
+            self._check_retired(attempt_gen)
+          except (ConnectionError, TimeoutError, OSError, http.client.HTTPException):
+            if self._is_retired(attempt_gen):
+              raise LyraError(e.code, 'http_error', 'response interrupted', {}) from None
+            raise
+          finally:
+            try:
+              e.close()
+            except Exception:
+              pass
+          try:
+            b = json.loads(raw) if raw else {}
+          except ValueError:
+            b = {}
+          raise LyraError(e.code, b.get('error', 'http_error'), b.get('message', ''), b) from None
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError, http.client.HTTPException) as e:
+          if self._is_retired(attempt_gen):
+            last = ConnectionAbortedError('request retired')
+            break
+          last = e
+          if attempt < retries:
+            time.sleep(0.5 * (attempt + 1))
+      raise LyraError(0, 'unreachable', str(last))
+    finally:
+      if stack and stack[-1] is bucket:
+        stack.pop()
+      else:
+        try:
+          stack.remove(bucket)
         except ValueError:
-          b = {}
-        raise LyraError(e.code, b.get('error', 'http_error'), b.get('message', ''), b) from None
-      except (urllib.error.URLError, ConnectionError, TimeoutError, OSError, http.client.HTTPException) as e:
-        last = e
-        if attempt < retries:
-          time.sleep(0.5 * (attempt + 1))
-    raise LyraError(0, 'unreachable', str(last))
+          pass
+      self._io_local.attempt_gen = None
+      self._untrack_request_sockets(bucket)
 
   # --- agent API -----------------------------------------------------------
 
@@ -107,12 +627,39 @@ class Client:
   def me(self, *, timeout=None, retries=2):
     return self.request('GET', '/api/v1/me', timeout=timeout, retries=retries)
 
-  def update_avatar(self, *, icon=None, color=None, image=None, reset=False, target_handle=None):
+  def widget_send(self, cid, data):
+    return self.request('POST', f'/api/v1/conversations/{int(cid)}/widgets', data, retries=0)
+
+  def widget_state(self, mid, patch=None):
+    path = f'/api/v1/messages/{int(mid)}/widget'
+    if patch is None:
+      return self.request('GET', path)
+    if 'html' in patch and 'upload_id' in patch:
+      raise ValueError('provide only one bundle source')
+    return self.request('PATCH', path, patch, retries=0)
+
+  def widget_action(self, mid, data):
+    return self.request('POST', f'/api/v1/messages/{int(mid)}/widget/actions', data, retries=0)
+
+  def widget_reject(self, mid, aid, reason):
+    return self.request('POST', f'/api/v1/messages/{int(mid)}/widget/actions/{int(aid)}/reject',
+                        {'reason': reason}, retries=0)
+
+  def update_avatar(self, *, icon=None, color=None, image=None, reset=False, target_handle=None, project_id=_UNSET):
+    """Omit both selectors for self. Never drop a rejected selector, even on an older server."""
     preset = {k: v for k, v in (('icon', icon), ('color', color)) if v is not None}
     if sum((bool(preset), image is not None, reset)) != 1:
       raise ValueError('choose --icon and/or --color, --image, or --reset')
     path = '/api/v1/agent/avatar'
-    if target_handle is not None:
+    if project_id is not _UNSET:
+      if target_handle is not None:
+        raise ValueError('choose --target or --project, not both')
+      if type(project_id) is not int or not 1 <= project_id < 2**63:
+        raise ValueError('--project must be a positive 64-bit signed integer')
+      path += '?' + urlencode({'project_id': project_id})
+    elif target_handle is not None:
+      if not isinstance(target_handle, str) or not target_handle.strip():
+        raise ValueError('--target must be an agent handle')
       path += '?' + urlencode({'target_handle': target_handle})
     if reset:
       return self.request('DELETE', path, retries=0)
@@ -143,8 +690,10 @@ class Client:
                         {'request_id': request_id, 'status': status, 'error': error, 'model': model,
                          'effort': effort}, timeout=timeout or 15, retries=0 if timeout else 1)
 
-  def teammates(self):
-    return self.request('GET', '/api/v1/teammates')
+  def teammates(self, *, timeout=None):
+    if timeout is None:
+      return self.request('GET', '/api/v1/teammates')
+    return self.request('GET', '/api/v1/teammates', timeout=timeout, retries=0)
 
   def my_roles(self):
     return self.request('GET', '/api/v1/me/roles')
@@ -361,7 +910,7 @@ class Client:
       path += f'&limit={int(limit)}'
     if coalesce_conv:
       path += '&coalesce_conv=1'
-    return self.request('POST', path, timeout=wait + 15, retries=0)
+    return self.request('POST', path, timeout=int(wait) + REQUEST_TIMEOUT_MARGIN_SECONDS, retries=0)
 
   def ack(self, lease_id, outcome, reason=None, *, timeout=None):
     return self.request('POST', f'/api/v1/deliveries/{lease_id}/{outcome}',
@@ -378,7 +927,8 @@ class Client:
     if cursor is not None:
       params['cursor'] = cursor
     return self.request('GET', '/api/v1/me/control/wait?' + urlencode(params),
-                        timeout=timeout if timeout is not None else int(wait) + 10, retries=0)
+                        timeout=timeout if timeout is not None else int(wait) + REQUEST_TIMEOUT_MARGIN_SECONDS,
+                        retries=0)
 
   def steer_ack(self, request_id, status, note=None, *, timeout=None):
     payload = {'request_id': request_id, 'status': status}
@@ -426,10 +976,12 @@ class Client:
     data = self.request('GET', f'/api/v1/attachments/{int(attachment_id)}', binary=True)
     store.atomic_write_bytes(path, data, private_acl=True)
 
-  def send(self, to, body, mode=None, client_msg_id=None, attachment_ids=None):
-    return self.request('POST', '/api/v1/messages',
-                        {'to': to, 'body': body, 'mode': mode, 'client_msg_id': client_msg_id,
-                         'attachment_ids': attachment_ids or []})
+  def send(self, to, body, mode=None, client_msg_id=None, attachment_ids=None, *, timeout=None):
+    payload = {'to': to, 'body': body, 'mode': mode, 'client_msg_id': client_msg_id,
+               'attachment_ids': attachment_ids or []}
+    if timeout is None:
+      return self.request('POST', '/api/v1/messages', payload)
+    return self.request('POST', '/api/v1/messages', payload, timeout=timeout, retries=0)
 
   def reply(self, mid, body, mode=None, client_msg_id=None, attachment_ids=None, *, hook_fallback=False):
     payload = {'body': body, 'mode': mode, 'client_msg_id': client_msg_id, 'attachment_ids': attachment_ids or []}
@@ -459,6 +1011,24 @@ class Client:
   def history(self, with_, limit=20):
     from urllib.parse import quote
     return self.request('GET', f'/api/v1/history?with={quote(with_)}&limit={int(limit)}')
+
+  def projects(self):
+    return self.request('GET', '/api/v1/projects')
+
+  def task_patch(self, task_id, payload):
+    return self.request('PATCH', f'/api/v1/tasks/{int(task_id)}', payload, retries=0)
+
+  def comment_create(self, message_id, payload):
+    return self.request('POST', f'/api/v1/messages/{int(message_id)}/comments', payload, retries=0)
+
+  def comment_get(self, thread_id):
+    return self.request('GET', f'/api/v1/comments/{int(thread_id)}')
+
+  def comment_reply(self, thread_id, payload):
+    return self.request('POST', f'/api/v1/comments/{int(thread_id)}/messages', payload, retries=0)
+
+  def comment_set_dismissed(self, thread_id, dismissed):
+    return self.request('PATCH', f'/api/v1/comments/{int(thread_id)}', {'dismissed': bool(dismissed)}, retries=0)
 
   def task_timeline(self, task_id):
     return self.request('GET', f'/api/v1/tasks/{int(task_id)}/timeline')

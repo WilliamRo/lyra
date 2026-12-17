@@ -689,6 +689,18 @@ def _watchdog_triage_timeout(value):
     return value
 
 
+def _watchdog_silence_flag(value):
+    if value is not None and type(value) is not bool:
+        raise ValueError("watchdog_silence must be a boolean or null")
+    return value
+
+
+def _watchdog_silence_seconds(value, key):
+    if value is not None and (type(value) is not int or not 60 <= value <= 86400):
+        raise ValueError(f"{key} must be an integer from 60 to 86400, or null")
+    return value
+
+
 def _coalesce_limit(value):
     if value is not None and (type(value) is not int or not 1 <= value <= 10):
         raise ValueError("coalesce_limit must be an integer between 1 and 10")
@@ -852,6 +864,12 @@ def validate(cfg, *, allow_empty=False):
     host_watchdog_triage = _watchdog_triage_flag(cfg.get("watchdog_triage"))
     host_triage_seconds = _watchdog_triage_seconds(cfg.get("watchdog_triage_seconds"))
     host_triage_timeout = _watchdog_triage_timeout(cfg.get("watchdog_triage_timeout_seconds"))
+    if "watchdog_silence" in cfg:
+        _watchdog_silence_flag(cfg.get("watchdog_silence"))
+    if "watchdog_silence_alert_seconds" in cfg:
+        _watchdog_silence_seconds(cfg.get("watchdog_silence_alert_seconds"), "watchdog_silence_alert_seconds")
+    if "watchdog_silence_cancel_seconds" in cfg:
+        _watchdog_silence_seconds(cfg.get("watchdog_silence_cancel_seconds"), "watchdog_silence_cancel_seconds")
     host_coalesce_limit = _coalesce_limit(cfg.get("coalesce_limit"))
     host_report_local_activity = _report_local_activity(cfg.get("report_local_activity"))
     if "teammate_unrestricted" in cfg and type(cfg["teammate_unrestricted"]) is not bool:
@@ -910,6 +928,12 @@ def validate(cfg, *, allow_empty=False):
         add_extra_dirs(provider)
         if "teammate_unrestricted" in provider and type(provider["teammate_unrestricted"]) is not bool:
             raise ValueError("teammate_unrestricted must be a boolean")
+        if "watchdog_silence" in provider:
+            _watchdog_silence_flag(provider["watchdog_silence"])
+        if "watchdog_silence_alert_seconds" in provider:
+            _watchdog_silence_seconds(provider["watchdog_silence_alert_seconds"], "watchdog_silence_alert_seconds")
+        if "watchdog_silence_cancel_seconds" in provider:
+            _watchdog_silence_seconds(provider["watchdog_silence_cancel_seconds"], "watchdog_silence_cancel_seconds")
     sessions = {}
     for row in cfg["sessions"]:
         add_extra_dirs(row)
@@ -918,6 +942,12 @@ def validate(cfg, *, allow_empty=False):
             raise ValueError("duplicate session handle")
         if "teammate_unrestricted" in row and type(row["teammate_unrestricted"]) is not bool:
             raise ValueError("teammate_unrestricted must be a boolean")
+        if "watchdog_silence" in row:
+            _watchdog_silence_flag(row["watchdog_silence"])
+        if "watchdog_silence_alert_seconds" in row:
+            _watchdog_silence_seconds(row["watchdog_silence_alert_seconds"], "watchdog_silence_alert_seconds")
+        if "watchdog_silence_cancel_seconds" in row:
+            _watchdog_silence_seconds(row["watchdog_silence_cancel_seconds"], "watchdog_silence_cancel_seconds")
         provider_key = row["provider"]
         from .versions import name as provider_name
         provider_name(provider_key)
@@ -1201,6 +1231,26 @@ def validate(cfg, *, allow_empty=False):
             prov_triage_to if prov_triage_to is not None else
             host_triage_timeout if host_triage_timeout is not None else 90
         )
+        # Silence protection is independent of guardrails/local_pool and defaults on for every seat.
+        # Presence of the key (including explicit false/null) stops inheritance; null disables this layer.
+        session_silence = bool(
+            row["watchdog_silence"] if "watchdog_silence" in row else
+            provider["watchdog_silence"] if "watchdog_silence" in provider else
+            cfg["watchdog_silence"] if "watchdog_silence" in cfg else True
+        )
+        session_silence_alert = (
+            row["watchdog_silence_alert_seconds"] if "watchdog_silence_alert_seconds" in row else
+            provider["watchdog_silence_alert_seconds"] if "watchdog_silence_alert_seconds" in provider else
+            cfg["watchdog_silence_alert_seconds"] if "watchdog_silence_alert_seconds" in cfg else 900
+        )
+        session_silence_cancel = (
+            row["watchdog_silence_cancel_seconds"] if "watchdog_silence_cancel_seconds" in row else
+            provider["watchdog_silence_cancel_seconds"] if "watchdog_silence_cancel_seconds" in provider else
+            cfg["watchdog_silence_cancel_seconds"] if "watchdog_silence_cancel_seconds" in cfg else 1800
+        )
+        if (session_silence_alert is not None and session_silence_cancel is not None
+                and session_silence_cancel <= session_silence_alert):
+            raise ValueError("watchdog_silence_cancel_seconds must be greater than watchdog_silence_alert_seconds")
         prov_coalesce_limit = _coalesce_limit(provider.get("coalesce_limit"))
         row_coalesce_limit = _coalesce_limit(row.get("coalesce_limit"))
         session_coalesce_limit = (
@@ -1224,6 +1274,9 @@ def validate(cfg, *, allow_empty=False):
                                 watchdog_triage=session_watchdog_triage,
                                 watchdog_triage_seconds=session_triage_seconds,
                                 watchdog_triage_timeout_seconds=session_triage_timeout,
+                                watchdog_silence=session_silence,
+                                watchdog_silence_alert_seconds=session_silence_alert,
+                                watchdog_silence_cancel_seconds=session_silence_cancel,
                                 coalesce_limit=session_coalesce_limit,
                                 report_local_activity=session_local_activity,
                                 argv=argv + args, env=env, show_program_names=show_program_names,

@@ -15,6 +15,7 @@ from lyra_server import backup
 from lyra_server.db import Database
 from lyra_server.events import ApiError
 from lyra_server.web import personal_layer_audience
+from schema_fixtures import as_v47
 from test_billing import load_script
 from test_server import Client, PASSWORD, ServerCase
 
@@ -202,7 +203,9 @@ class SkillMigrationTests(SkillCase):
 
     notes = [tuple(row) for row in self.app.db.all('SELECT * FROM memories')]
     copy()
-    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)   # Task #329: v46 first
+    as_v47(path)
+    self.assertEqual(load_script('downgrade_v47').main([str(path), '--yes']), 0)
+    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v45').main(
       [str(path), '--export', str(path.with_suffix('.v45-a.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v44').main(
@@ -215,7 +218,7 @@ class SkillMigrationTests(SkillCase):
     for i in range(2):
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 46)
+        self.assertEqual(db._version(), 48)
         db._migrate_v42()
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.one('PRAGMA integrity_check')[0], 'ok')
@@ -230,7 +233,9 @@ class SkillMigrationTests(SkillCase):
     copy()
     out = path.with_suffix('.skills.json')
     args = [str(path), '--export', str(out)]
-    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)   # Task #329: v46 first
+    as_v47(path)
+    self.assertEqual(load_script('downgrade_v47').main([str(path), '--yes']), 0)
+    self.assertEqual(load_script('downgrade_v46').main([str(path), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v45').main(
       [str(path), '--export', str(path.with_suffix('.v45-b.json')), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v44').main(

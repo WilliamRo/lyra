@@ -560,6 +560,7 @@ _GANTT_STATUS_BADGES = {
   'blocked': ('bad', 'Blocked'),
   'done': ('done', 'Done'),
   'cancelled': ('muted', 'Cancelled'),
+  'closed': ('muted', 'Closed'),
 }
 
 # Prose is read only for the opening line of a reply, and only for a verdict. Closed list, English, Chinese, Japanese.
@@ -1710,6 +1711,8 @@ def load_gantt_timeline(
       conversation_id,
       viewer_scope,
       task_meta.get('updated_at'),
+      task_meta.get('kind'),
+      task_meta.get('status'),
       task_meta.get('title'),
       task_meta.get('project_name'),
       task_meta.get('origin_message_id'),
