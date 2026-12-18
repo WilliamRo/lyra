@@ -1784,7 +1784,8 @@ def h_reply(ctx, mid):
 
 @route('POST', r'/api/v1/messages/(\d+)/comments', SHARED)
 def h_comment_create(ctx, mid):
-  res = ctx.app.create_comment_thread(ctx.principal, int(mid), ctx.body())
+  # Task #353: a Home's guest shell writes comments as it posts messages (source 'guest_api': its limits apply).
+  res = ctx.app.create_comment_thread(ctx.principal, int(mid), ctx.body(), source='guest_api' if ctx.guest_api else None)
   if ctx.is_guest:
     res = {**res, 'thread': guest_comment_thread(res['thread']), 'message': guest_message(res['message'])}
   return res
@@ -1792,7 +1793,7 @@ def h_comment_create(ctx, mid):
 
 @route('GET', r'/api/v1/comments/(\d+)', SHARED)
 def h_comment_get(ctx, tid):
-  res = ctx.app.get_comment_thread(ctx.principal, int(tid), include_all=ctx.can_read_all)
+  res = ctx.app.get_comment_thread(ctx.principal, int(tid), include_all=ctx.can_read_all, guest_api=ctx.guest_api)
   if ctx.is_guest:
     res = {'thread': guest_comment_thread(res['thread']),
            'messages': [guest_message(m) for m in res['messages']]}
@@ -1801,7 +1802,7 @@ def h_comment_get(ctx, tid):
 
 @route('POST', r'/api/v1/comments/(\d+)/messages', SHARED)
 def h_comment_post(ctx, tid):
-  res = ctx.app.post_comment_message(ctx.principal, int(tid), ctx.body())
+  res = ctx.app.post_comment_message(ctx.principal, int(tid), ctx.body(), source='guest_api' if ctx.guest_api else None)
   if ctx.is_guest:
     res = {**res, 'thread': guest_comment_thread(res['thread']), 'message': guest_message(res['message'])}
   return res
@@ -1812,7 +1813,8 @@ def h_comment_patch(ctx, tid):
   b = ctx.body()
   if 'dismissed' not in b:
     raise ApiError(422, 'bad_dismissed', 'dismissed is required')
-  res = ctx.app.set_comment_thread_dismissed(ctx.principal, int(tid), b.get('dismissed'))
+  res = ctx.app.set_comment_thread_dismissed(ctx.principal, int(tid), b.get('dismissed'),
+                                             source='guest_api' if ctx.guest_api else None)
   if ctx.is_guest:
     res = {**res, 'thread': guest_comment_thread(res['thread'])}
   return res
@@ -2168,6 +2170,8 @@ GUEST_SHELL_API = frozenset((
   h_image, h_attachment_limits, h_upload, h_read, h_conv_send, h_guest_shell_logout,
   h_widget_bundle, h_widget_state, h_widget_action, h_widget_withdraw,
   h_react_add, h_react_del,           # Task #335: joined-org reactions from a trusted Home
+  # Task #353: joined-org quoted comment threads (create, read, reply, dismiss or reopen one's own)
+  h_comment_create, h_comment_get, h_comment_post, h_comment_patch,
 ))
 GUEST_SHELL_CORS_HANDLERS = GUEST_SHELL_API | frozenset((h_guest_shell_login,))
 

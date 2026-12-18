@@ -913,6 +913,13 @@
     var pendingLoadOpts = new Map();
     var focusThreadId = null;
     var mentionState = { open: false, ta: null, items: [], sel: 0, q: null, listEl: null };
+    // The shared phone sheet and pill belong to the controller that opened them (Home's or a joined chat's): only
+    // it closes or hides them, and closing drops every handler it set (Task #353 R2).
+    var me = {};
+    // The message list this controller serves: Home's #messages, or a joined org's thread list (Task #353).
+    function messagesBox() {
+      return typeof d.messagesBox === 'function' ? d.messagesBox() : (root.document && root.document.getElementById('messages'));
+    }
 
     function closeMention() {
       if (mentionState.listEl && mentionState.listEl.parentNode) {
@@ -1042,11 +1049,17 @@
       return !!(d.isGuest && d.isGuest() && !curViewer.can_message_agents);
     }
 
+    // Whether comments can be written here: never read-only or agent-to-agent chats, and only where the host says
+    // so (a joined org's one-way DM shows its threads without any way to write, Task #353 R2).
+    function canWrite(conv) {
+      return !!(conv && !conv.read_only && conv.kind !== 'agent_agent' && (!d.canWrite || d.canWrite(conv)));
+    }
+
     function syncOpts(parentMsg) {
       var conv = d.getConv ? d.getConv() : null;
       var convMeta = conv && d.getConvMeta ? d.getConvMeta(conv.id) : null;
       var viewer = d.getViewer ? d.getViewer() : {};
-      var canChat = !!(conv && !conv.read_only && conv.kind !== 'agent_agent');
+      var canChat = canWrite(conv);
       return {
         expanded: expanded,
         dismissedOpen: dismissedOpen,
@@ -1153,7 +1166,8 @@
           patchParentById(r.thread.parent_message_id);
         }
         if (settledOpts.focusMsgId) {
-          var elMsg = root.document && root.document.querySelector('.comment-msg[data-comment-msg-id="' + settledOpts.focusMsgId + '"]');
+          var box0 = messagesBox();
+          var elMsg = box0 && box0.querySelector('.comment-msg[data-comment-msg-id="' + settledOpts.focusMsgId + '"]');
           if (elMsg && typeof elMsg.scrollIntoView === 'function') elMsg.scrollIntoView({ block: 'nearest' });
         }
       }).catch(function (e) {
@@ -1200,7 +1214,7 @@
 
     function openCreate(ctx) {
       var conv = d.getConv ? d.getConv() : null;
-      if (!ctx || !conv || conv.read_only || conv.kind === 'agent_agent') return;
+      if (!ctx || !canWrite(conv)) return;
       hidePill();
       var prevParent = pending ? pending.parentMsgId : null;
       epoch += 1;
@@ -1262,16 +1276,19 @@
       };
       if (pending.targetId != null) payload.target_principal_id = pending.targetId;
       var mid = pending.parentMsgId;
+      var mine = pending;                         // this draft: a newer one started meanwhile is left alone
       var myEpoch = convEpoch;
       var curConv = d.getConv ? d.getConv() : null;
       var myConvId = curConv ? curConv.id : null;
       d.api('POST', '/api/v1/messages/' + mid + '/comments', payload).then(function (r) {
         var nowConv = d.getConv ? d.getConv() : null;
         if (convEpoch !== myEpoch || !nowConv || nowConv.id !== myConvId) return;
-        closeMention();
-        closeMobileSheet();
-        pending = null;
-        clearQuoteHighlight(root.document, root);
+        if (pending === mine) {
+          closeMention();
+          closeMobileSheet();
+          pending = null;
+          clearQuoteHighlight(root.document, root);
+        }
         if (r && r.thread) {
           expanded.add(r.thread.id);
           loaded.set(r.thread.id, {
@@ -1287,7 +1304,8 @@
       }).catch(function (e) {
         var nowConv = d.getConv ? d.getConv() : null;
         if (convEpoch !== myEpoch || !nowConv || nowConv.id !== myConvId) return;
-        if (pending) pending.sending = false;
+        mine.sending = false;
+        if (pending !== mine) return;             // cancelled or replaced: its error is nobody's now
         if (sendBtn) sendBtn.disabled = false;
         if (errEl) {
           errEl.textContent = (e && e.message) || 'Could not post comment.';
@@ -1409,6 +1427,7 @@
       var cancelBtn = sheet.querySelector('#comment-sheet-cancel');
       var form = sheet.querySelector('#comment-sheet-form');
 
+      sheet._lcOwner = me;
       if (quoteEl) quoteEl.textContent = pend.quoteText;
       applyMobileSheetMeta(pend, targetInfo);
       if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
@@ -1454,7 +1473,16 @@
 
     function closeMobileSheet() {
       var sheet = root.document && root.document.getElementById('comment-sheet');
-      if (!sheet) return;
+      if (!sheet || (sheet._lcOwner && sheet._lcOwner !== me)) return;
+      sheet._lcOwner = null;
+      var sform = sheet.querySelector('#comment-sheet-form');
+      var scancel = sheet.querySelector('#comment-sheet-cancel');
+      var sbody = sheet.querySelector('#comment-sheet-body');
+      if (sform) sform.onsubmit = null;
+      if (scancel) scancel.onclick = null;
+      if (sbody) { sbody.oninput = null; sbody.onkeydown = null; }
+      sheet.oncancel = null;
+      sheet.onclick = null;
       var quoteEl = sheet.querySelector('#comment-sheet-quote');
       var targetWrap = sheet.querySelector('#comment-sheet-target-wrap');
       var targetSel = sheet.querySelector('#comment-sheet-target');
@@ -1486,14 +1514,18 @@
 
     function hidePill() {
       var pill = root.document && root.document.getElementById('comment-pill');
-      if (pill) pill.hidden = true;
+      if (!pill || (pill._lcOwner && pill._lcOwner !== me)) return;
+      pill._lcOwner = null;
+      pill.onclick = null;
+      pill.onpointerdown = null;
+      pill.hidden = true;
     }
 
     function updateMobilePill() {
       // Task #328: a caret moving in a text box is no selection in the thread; leave before any viewport read.
       var ae = root.document && root.document.activeElement;
       var s0 = ae && /^(TEXTAREA|INPUT)$/.test(ae.tagName) && root.getSelection && root.getSelection();
-      var msgs = s0 && root.document.getElementById('messages');
+      var msgs = s0 && messagesBox();
       if (s0 && (s0.isCollapsed || !msgs || !msgs.contains(s0.anchorNode))) { hidePill(); return; }
       var pill = root.document && root.document.getElementById('comment-pill');
       if (!pill || !d.isPhoneViewport || !d.isPhoneViewport()) {
@@ -1501,20 +1533,26 @@
         return;
       }
       var conv = d.getConv ? d.getConv() : null;
-      if (!conv || conv.read_only || conv.kind === 'agent_agent' || (d.hasModalOpen && d.hasModalOpen())) {
+      if (!conv || !canWrite(conv) || (d.hasModalOpen && d.hasModalOpen())) {
         hidePill();
         return;
       }
       var sel = root.getSelection && root.getSelection();
-      var box = root.document && root.document.getElementById('messages');
-      var ctx = resolveSelectionContext(sel, box, null);
+      var box = messagesBox();
+      // The list must be on screen: a selection left in a chat behind another tab offers nothing.
+      var ctx = box && box.getClientRects().length ? resolveSelectionContext(sel, box, null) : null;
       if (!ctx) {
         hidePill();
         return;
       }
+      pill._lcOwner = me;
       pill.hidden = false;
       pill.onpointerdown = function (ev) { ev.preventDefault(); };
-      pill.onclick = function () { openCreate(ctx); };
+      pill.onclick = function () {
+        var nowBox = messagesBox();
+        if (!nowBox || !nowBox.getClientRects().length) { hidePill(); return; }
+        openCreate(ctx);
+      };
     }
 
     function onEvent(type, payload) {
@@ -1604,7 +1642,7 @@
     function growVisibleInputs() {
       var doc = root.document;
       if (!doc) return;
-      var box = doc.getElementById('messages');
+      var box = messagesBox();
       if (box) growCommentInputsIn(box, d.growTextarea, root);
       if (isSheetOpen()) {
         var sheetTa = doc.getElementById('comment-sheet-body');
@@ -1615,8 +1653,9 @@
     function syncVisibleThreads() {
       var seen = new Set();
       var doc = root.document;
-      if (doc && typeof doc.querySelectorAll === 'function') {
-        var stacks = doc.querySelectorAll('.comment-stack[data-parent-msg-id]');
+      var box1 = messagesBox();
+      if (box1 && typeof box1.querySelectorAll === 'function') {
+        var stacks = box1.querySelectorAll('.comment-stack[data-parent-msg-id]');
         for (var i = 0; i < stacks.length; i++) {
           var raw = Number(stacks[i].dataset && stacks[i].dataset.parentMsgId);
           if (Number.isFinite(raw) && raw > 0) seen.add(raw);

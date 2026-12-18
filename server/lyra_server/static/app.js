@@ -348,6 +348,20 @@ const fedHost = {
   getLocalHandles: () => (S.board?.agents || []).map((a) => a.handle).filter(Boolean),
   renderMarkdown: (text, opts) => renderBody(text, Object.assign({ external: true }, opts || {})),
   renderMessage: (m, ext) => messageNode(m, { ext }),
+  // Task #352: Home's header, task strip, search snippets, pins and members drawer parts for a joined org's thread.
+  threadHeader: (c, ctx) => extThreadHeader(c, ctx),
+  ensureComments: () => (MOD.lazy ? MOD.lazy.load('comments') : Promise.resolve()).then(() => window.LyraComments || null),
+  currentTab: () => currentTab(),
+  taskStrip: (el, task, opts) => renderTaskStrip(task, Object.assign({ el }, opts || {})),
+  snippet: (text, query) => snippetNode(B.plainExcerpt(text || ''), query, 'ts-snippet'),
+  shortTime: (ts) => shortTime(ts),
+  fullTime: (ts) => fullTime(ts),
+  isPhone: () => mqPhone.matches,
+  ensurePins: () => (MOD.lazy ? MOD.lazy.load('pins') : Promise.resolve()).then(() => window.LyraPins || null),
+  ensureMembersLook: () => (MOD.lazy ? MOD.lazy.load('members') : Promise.resolve()),
+  avatar: (p, size, o) => avatar(p, size, o),
+  anyDialogOpen: () => anyDialogOpen(),
+  isTyping: (t) => isTyping(t),
   widgetEvent: (type, d, scope) => widgetsUI?.onEvent(type, d, scope),
   dropWidgets: (scope) => widgetsUI?.dropScope(scope),
   enterRemoteThread: () => {
@@ -429,6 +443,7 @@ function scheduleIdlePrefetch() {
 
 if (typeof document !== 'undefined') {
   document.addEventListener('selectionchange', () => {
+    if (window.LyraFederation?.hasActiveThread?.()) return;   // a joined chat's controller owns the pill (Task #353)
     if (commentsUI) { commentsUI.updateMobilePill(); return; }
     const sel = window.getSelection && window.getSelection();
     const box = $('messages');
@@ -1681,6 +1696,10 @@ function setTab(tab, readThread = false) {
   if (isGuest() && !['chats','projects'].includes(tab)) return;
   if (tab !== 'chats' && pinsUI) pinsUI.closePopover(false);
   if (tab !== 'chats') closeWorkPop();
+  if (tab !== 'chats') {                          // the comment pill speaks for a chat selection, Home's or a joined one
+    const pill = $('comment-pill');
+    if (pill) { pill.hidden = true; pill.onclick = null; pill.onpointerdown = null; pill._lcOwner = null; }
+  }
   if (tab !== 'projects') window.closeProjectGuests?.(false);
   if (!mqDesktop.matches && tab !== 'agents' && S.rosterReorderMode) setRosterReorderMode(false);
   S.view.activeTab = tab;
@@ -6704,9 +6723,12 @@ function convRow(c, opts) {
       }
       openChat(c.id);
     },
-    oncontextmenu: menu ? (ev) => openConvMenu(ev, c) : null,
+    // A joined org's row opens that org's row menu (ctx.onContextMenu, Task #352); Home's rows open Home's.
+    oncontextmenu: menu ? (ev) => (ctx?.onContextMenu ? ctx.onContextMenu(ev, c, node) : openConvMenu(ev, c)) : null,
     onkeydown: (ev) => {
-      if (menu && (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10'))) openConvMenu(ev, c);
+      if (menu && (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10'))) {
+        if (ctx?.onContextMenu) ctx.onContextMenu(ev, c, node); else openConvMenu(ev, c);
+      }
       else if (node && (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft')) {   // tree keys open and close a project
         ev.preventDefault();
         toggle(node.project.id, ev.key === 'ArrowRight');
@@ -6874,13 +6896,18 @@ function expandToggle(node, ctx) {
   const unread = !open && node.unread;
   const mentions = !open && node.mentions;
   const questions = !open && (node.taskQuestions || 0);
-  return h('button', { type: 'button', class: 'conv-expand quiet' + (unread ? ' has-unread' : ''),
+  // Quiet: new messages that mention no one, where a chat row would show the quiet dot (Task #352).
+  const quiet = !open && !unread && !questions && (ctx ? !!ctx.groupMentionsOnly : !isGuest()) && (node.quiet || 0);
+  const quietLabel = quiet ? `${quiet} new message${quiet === 1 ? '' : 's'}, none mention you` : '';
+  return h('button', { type: 'button', class: 'conv-expand quiet' + (unread ? ' has-unread' : quiet ? ' has-quiet' : ''),
     'aria-expanded': String(open), 'aria-controls': branchKidsId(node, ctx),
     'aria-label': `${open ? 'Hide' : 'Show'} ${n} task chat${n === 1 ? '' : 's'} in ${name}`
       + (questions ? `, ${B.questionBadgeLabel(questions)}` : '')
       + (unread ? `, ${node.unread} unread` : '')
+      + (quiet ? `, ${quietLabel}` : '')
       + (mentions ? ', ' + mentionLabel(mentions) : ''),
-    'data-tip': open ? 'Hide task chats (middle-click the project)' : 'Show task chats (middle-click the project)',
+    'data-tip': (open ? 'Hide task chats (middle-click the project)' : 'Show task chats (middle-click the project)')
+      + (quiet ? ' · ' + quietLabel : ''),
     onclick: (ev) => {
       ev.stopPropagation();
       if (ctx) ctx.onToggleProject(node.project.id);
@@ -8975,6 +9002,66 @@ document.addEventListener('pointerdown', (ev) => {
 });
 window.addEventListener('resize', () => closeTaskPriorityMenu(false));
 
+// Task #352: a joined org's chat header from Home's header parts (renderThreadHeader), as the guest the viewer is on
+// that org sees it: the face (project avatar, task or thread badge, the DM's peer), the title with its kind tag and
+// task status, the org line (ctx.orgLine) before Home's facts, the members stack and the search toggle. It reads and
+// changes nothing of Home's own open chat; ctx carries the org's people, projects and actions.
+function extThreadHeader(c, ctx) {
+  const projects = ctx.projects || [];
+  const phone = mqPhone.matches;
+  const back = h('button', { type: 'button', class: 'conv-back quiet ext-back-btn', 'aria-label': 'Back to conversations',
+    onclick: ctx.onBack }, icon('back', 18), h('span', { class: 'sr-only', text: 'Conversations' }));
+  const search = h('button', { type: 'button', class: 'icon-btn conv-search-btn ext-search-btn', 'aria-label': 'Search this chat',
+    'data-tip': 'Search this chat (F)', 'aria-expanded': String(!!ctx.searchOpen), 'aria-controls': ctx.searchId,
+    onclick: ctx.onSearch }, icon('search', 17));
+  const sub = (facts) => h('span', { class: 'who-sub' }, ctx.orgLine(), facts ? h('span', { class: 'ext-who-facts', text: ' · ' + facts }) : null);
+  const people = (Array.isArray(c.members) ? c.members : []).filter((p) => p && typeof p === 'object');
+  if (!B.isGroup(c)) {
+    const others = people.filter((p) => p.id !== ctx.viewerId);
+    const peer = c.kind === 'agent_guest' ? others.find((p) => p.kind !== 'guest') || others[0] : others[0];
+    const facts = [peer?.handle ? '@' + peer.handle : null, c.read_only ? 'read only' : null].filter(Boolean).join(' · ');
+    return [back, ctx.resolveAvatar(peer || {}, 'md', { status: null }),
+      h('div', { class: 'conv-who' }, h('div', { class: 'who-name' }, h('span', { text: peer ? peer.display_name || peer.handle : convTitle(c, ctx) })),
+        sub(facts)), search];
+  }
+  const g = B.groupContext(c, projects);
+  const kind = c.kind;
+  const task = g.task;
+  const thread = !!(task && isThread(task));
+  const roster = people.filter((p) => p.status == null || p.status === 'admitted');
+  const n = roster.length;
+  const pm = roster.find((p) => p.id === (g.leaderId ?? g.project?.pm?.id));
+  const members = `${n} ${n === 1 ? 'member' : 'members'}`;
+  const project = c.project_id == null ? '' : `Project #${c.project_id}`;
+  const facts = phone ? (kind === 'project' ? [project, members] : [members]).filter(Boolean).join(', ') + ' ›'
+    : kind === 'project' ? [project, pm ? `managed by ${pm.display_name}` : 'no manager', members].filter(Boolean).join(', ') : '';
+  const title = h('span', { class: 'who-name' }, h('span', { text: convTitle(c, ctx) }),
+    h('span', { class: 'tag-group is-' + (thread ? 'thread' : kind), text: groupKindLabel(kind, task) }),
+    thread && task.status === 'closed' ? h('span', { class: 'thread-closed-pill', text: 'Closed' })
+      : task ? h('span', { class: 'pill ' + taskStatusCls(task.status), text: taskStatusLabel(task) }) : null);
+  let face;
+  if (kind === 'project') face = ctx.resolveProjectAvatar(g.project || convProject(c, projects), 'md');
+  else if (task) {
+    const where = g.project ? ` · Project #${g.project.id} (${g.project.name})` : project ? ' · ' + project : '';
+    const tip = [`${thread ? 'Thread' : 'Task'} #${task.id}${where}`,
+      `Status: ${taskStatusLabel(task)} · Priority: ${stateLabel(PRIORITIES, task.priority ?? 1)}`].join('\n');
+    face = h('span', { class: 'task-badge-static' + (thread ? ' is-thread' : ''), 'data-tip': tip, 'data-tip-full': '' },
+      taskBadge(task, { size: 'lg' }));
+  } else face = groupTile(kind);
+  const names = roster.map((p) => p.display_name || p.handle).join(', ');
+  const trigger = (cls, ...kids) => h('button', { type: 'button', class: cls, 'aria-label': `Members and roles, ${n}: ${names}`,
+    'data-tip': 'Members and roles', 'data-conv-id': c.id, 'aria-haspopup': 'dialog', 'aria-expanded': String(!!ctx.membersOpen),
+    onclick: (ev) => ctx.onMembers(ev.currentTarget) }, ...kids);
+  const who = h('span', { class: 'conv-who' }, title, sub(facts));
+  const stack = h('span', { class: 'avatar-stack' }, roster.slice(0, 4).map((p) => {
+    const f = ctx.resolveAvatar(p, 'sm', { label: p.display_name });
+    f.dataset.tip = p.display_name || p.handle || '';
+    return f;
+  }));
+  const pill = trigger('group-stack gs-btn', stack, h('span', { class: 'tnum', text: String(n) }), h('span', { 'aria-hidden': 'true', text: '›' }));
+  return [back].concat(phone ? [trigger('gs-mobile', face, who)] : [face, who], [pill, search]);
+}
+
 function renderThreadHeader() {
   const focusedBadge = document.activeElement?.closest('#conv-header .task-badge-btn')?.dataset.taskId;
   const focusedGroup = document.activeElement?.closest('#conv-header [aria-controls="members-drawer"]')?.dataset.convId;
@@ -9581,6 +9668,8 @@ function messageNode(m, ctx, questions) {
   if (!ext && !m.local && m.id != null) {
     if (commentsUI) commentsUI.syncMessageEl(node, m);
     else if (m.comment_threads && m.comment_threads.length) ensureComments().catch(() => {});
+  } else if (ext && ext.syncComments && !m.local && m.id != null) {
+    ext.syncComments(node, m);                    // Task #353: a joined chat's own comments controller
   }
   applyJumpMark(node, m, ext ? ext.jump : S.jump);
   return node;
@@ -12576,16 +12665,21 @@ function ciStatus(run) {
 }
 
 let ciStripTimer;
-function renderTaskStrip(task) {
-  clearTimeout(ciStripTimer);
-  const strip = clear($('task-strip'));
+// Task #352: a joined org's thread paints its own strip with the same lines (opts.el, opts.nameId); it never shows
+// Home's CI and, as its only way to the task timeline, says so when the task has nothing else to show (opts.always).
+function renderTaskStrip(task, opts) {
+  const o = opts || {};
+  const local = !o.el;
+  if (local) clearTimeout(ciStripTimer);
+  const strip = clear(o.el || $('task-strip'));
   const thread = isThread(task);
   const note = thread ? null : B.currentWork(task);
   const workers = task?.now || [];
   const blocked = !thread && task?.status === 'blocked';
   const wd = !thread && task?.watchdog?.enabled && task.watchdog;
-  const ci = !isGuest() && task?.ci;
-  strip.hidden = !blocked && !workers.length && !note && !wd && !ci;
+  const ci = local && !isGuest() && task?.ci;
+  const quiet = !blocked && !workers.length && !note && !wd && !ci;
+  strip.hidden = !task || (quiet && !o.always);
   if (strip.hidden) {
     delete strip.dataset.tip;
     delete strip.dataset.taskId;
@@ -12593,7 +12687,7 @@ function renderTaskStrip(task) {
     return;
   }
   strip.dataset.taskId = task.id;
-  const name = h('span', { id: 'task-strip-name', class: 'sr-only' });
+  const name = h('span', { id: o.nameId || 'task-strip-name', class: 'sr-only' });
   const tips = [];
   function line(label, body, full, author, at, tip = full, tone) {
     const by = personLabel(author);
@@ -12642,6 +12736,7 @@ function renderTaskStrip(task) {
       : wd.state === 'nudged' ? ['Nudged', `Nudge ${wd.nudges} of 2 sent, next ${q}`, wd.last_nudge_at] : ['Watchdog', 'On, nudges ' + q];
     line(label, body, body, null, at);
   }
+  if (quiet) line('Timeline', 'History and milestones', 'History and milestones', null, null);
   if (ci) {
     const [status, left] = ciStatus(ci);
     const {total, passed, failed} = ci.counts;

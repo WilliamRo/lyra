@@ -984,6 +984,7 @@
     session.expiresAt = null;
     session.persistent = false;
     deleteVaultToken(session.org.id);
+    dropJoinedDetail(session.org.id);               // Task #353: its project detail read is void
     if (lightboxOrgId === session.org.id) closeLightbox(false);
     if (activeThread && activeThread.orgId === session.org.id) {
       closeRemoteThread();
@@ -1029,9 +1030,15 @@
         if (host && typeof host.widgetEvent === 'function') host.widgetEvent(kind, data, 'org:' + session.org.id);
         if (kind === 'widget_action') refreshOpenThread(session, data.conversation_id, false);
       }
+    } else if (kind === 'comment') {
+      // Task #353: a thread made, answered, dismissed or reopened in the open chat; counts refresh for the list.
+      var cui = activeThread && activeThread.orgId === session.org.id ? extCommentsUi(session, data.conversation_id) : null;
+      if (cui) cui.onEvent('comment', data);
+      debounceRefreshOrgData(session, false);
     } else if (kind === 'reaction' || kind === 'pin') {
       if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === data.conversation_id) {
         refreshOpenThread(session, data.conversation_id, false);
+        if (kind === 'pin') loadExtPins(session, data.conversation_id);   // Task #352: the pinned bar follows
       }
     } else if (kind === 'task_history') {
       if (activeThread && activeThread.orgId === session.org.id) {
@@ -1106,6 +1113,7 @@
   // replies stay; nothing is resent, with or without files (CR #2844).
   function retireReplacedSession(orgId) {
     var prefix = String(orgId) + ':';
+    dropJoinedDetail(orgId);                        // Task #353 R2: the replaced sign-in's project read is void
     clearStaged(prefix);
     convMsgs.forEach(function (st, k) {
       if (k.indexOf(prefix) !== 0 || !st.inFlight) return;
@@ -1119,6 +1127,8 @@
 
   function clearConvCacheForOrg(orgId) {
     var prefix = String(orgId) + ':';
+    cancelExtSearchFor(prefix);
+    dropJoinedDetail(orgId);                        // Task #353 R2: sign-out, removal, revocation read it afresh
     convMsgs.forEach(function (v, k) {
       if (k.indexOf(prefix) !== 0) return;
       if (v.pendingRxIds) v.pendingRxIds.clear();
@@ -2673,14 +2683,46 @@
   }
 
   function totalRemoteUnread() {
-    var total = 0;
-    sessions.forEach(function (s) {
-      if (s.status !== 'signed_in' || !Array.isArray(s.convs)) return;
-      for (var i = 0; i < s.convs.length; i += 1) {
-        total += extConvUnread(s.convs[i]);
-      }
+    var t = getConvTabUnread();
+    return t.dm + t.group;
+  }
+
+  // Task #352: an org's totals count only the chats its sidebar lists (the partitioned tree: DMs, project chats and
+  // every active task chat under them, collapsed or on another page), as the Home tabs do (convTabStats). Chats of
+  // paused projects or finished tasks are reached from Projects and never light a dot no row explains.
+  function orgTaskPagesFor(orgId) {
+    var out = {};
+    var prefix = String(orgId) + ':';
+    extTaskPages.forEach(function (pg, k) {
+      if (k.indexOf(prefix) === 0) out[Number(k.slice(prefix.length))] = pg;
     });
-    return total;
+    return out;
+  }
+
+  function orgActiveConvId(orgId) {
+    return (activeThread && activeThread.orgId === orgId) ? activeThread.convId : null;
+  }
+
+  function visibleOrgStats(s) {
+    var st = { dm: 0, group: 0, groupQuiet: 0 };
+    if (!s || s.status !== 'signed_in' || !Array.isArray(s.convs)) return st;
+    var parts = partitionOrgConvs(s, orgActiveConvId(s.org.id), orgTaskPagesFor(s.org.id));
+    var seen = {};
+    parts.dmItems.forEach(function (c) {
+      if (!c || seen[c.id]) return;
+      seen[c.id] = true;
+      st.dm += extConvUnread(c);
+    });
+    parts.groupNodes.forEach(function (n) {
+      (n.taskOnly ? [] : [n.conv]).concat(n.tasksAll || n.tasks || []).forEach(function (c) {
+        if (!c || seen[c.id]) return;
+        seen[c.id] = true;
+        var u = extConvUnread(c);
+        st.group += u;
+        if (!u) st.groupQuiet += extConvQuietUnread(c);
+      });
+    });
+    return st;
   }
 
   function getConvTabUnread() {
@@ -2688,17 +2730,10 @@
     var group = 0;
     var groupQuiet = 0;
     sessions.forEach(function (s) {
-      if (s.status !== 'signed_in' || !Array.isArray(s.convs)) return;
-      for (var i = 0; i < s.convs.length; i += 1) {
-        var c = s.convs[i];
-        var u = extConvUnread(c);
-        if (isGroupConv(c)) {
-          group += u;
-          if (!u) groupQuiet += extConvQuietUnread(c);
-        } else {
-          dm += u;
-        }
-      }
+      var st = visibleOrgStats(s);
+      dm += st.dm;
+      group += st.group;
+      groupQuiet += st.groupQuiet;
     });
     return { dm: dm, group: group, groupQuiet: groupQuiet };
   }
@@ -2791,16 +2826,9 @@
     var B = root.LyraBoard;
     function buildSidebarOrgGroup(s) {
       var org = s.org;
-      var unread = 0;
-      var quiet = 0;
-      if (s.status === 'signed_in' && Array.isArray(s.convs)) {
-        s.convs.forEach(function (c) {
-          if (convTab === 'group' ? isGroupConv(c) : !isGroupConv(c)) {
-            unread += extConvUnread(c);
-            quiet += extConvQuietUnread(c);
-          }
-        });
-      }
+      var vis = visibleOrgStats(s);              // only what this org's list shows (Task #352)
+      var unread = convTab === 'group' ? vis.group : vis.dm;
+      var quiet = vis.groupQuiet;
       var chip = orgStatusInfo(s);
       var chipCls = chip.cls === 'is-ok' ? 'ok' : chip.cls === 'is-warn' ? 'warn' : chip.cls === 'is-bad' ? 'bad' : (chip.cls || '');
       var bodyId = 'ext-org-body-' + String(org.id);
@@ -2851,12 +2879,8 @@
         } else {
           var body = el('div', { class: 'conv-group-body', id: bodyId, role: 'group', 'aria-label': org.memo_name });
           if (host && host.convRow && host.projectBranch && B) {
-            var orgTaskPages = {};
-            var prefix = String(org.id) + ':';
-            extTaskPages.forEach(function (pg, k) {
-              if (k.indexOf(prefix) === 0) orgTaskPages[Number(k.slice(prefix.length))] = pg;
-            });
-            var activeCid = (activeThread && activeThread.orgId === org.id) ? activeThread.convId : null;
+            var orgTaskPages = orgTaskPagesFor(org.id);
+            var activeCid = orgActiveConvId(org.id);
             var parts = partitionOrgConvs(s, activeCid, orgTaskPages);
             var ctx = {
               orgId: org.id,
@@ -2866,7 +2890,9 @@
               isGuestMode: true,
               groupMentionsOnly: true,
               canPin: false,
-              canContextMenu: false,
+              // Task #352: right-click, long-press and the menu keys open this org's row menu (openExtRowMenu).
+              canContextMenu: true,
+              onContextMenu: function (ev, c, node) { openExtRowMenu(ev, s, c, node); },
               canNewTab: false,
               isExpanded: function (projectId) { return isExtProjectExpanded(org.id, projectId); },
               onToggleProject: function (projectId, wantOpen) { setExtProjectExpanded(org.id, projectId, wantOpen, true); },
@@ -3066,6 +3092,7 @@
       resolveProjectAvatar: function (proj, size, opts) { return remoteProjectAvatarEl(s, proj, size, opts); },
       unreadForConv: function (convId) { return unreadForOrgConv(s, convId); },
       taskStatusFilter: joinedTaskStatusFilter,
+      onRetryDetail: function () { dropJoinedDetail(org.id); },   // Task #353: the next render reads it again
       onTaskStatusFilter: function (next) {
         joinedTaskStatusFilter = next || 'all';
         if (host && host.renderProjects) host.renderProjects();
@@ -3076,6 +3103,43 @@
         if (host && host.renderProjects) host.renderProjects();
       },
     };
+  }
+
+  // --- Task #353: a joined project's full detail (Home's projectDetailsFor, read from that org) ---------------
+  // A shown project is read from its org (as Home reads its own), so its tasks' descriptions and live work are the
+  // org's current ones, not the list's. One read at a time, keyed by org, project and task versions (a change reads
+  // again); a read for another key, sign-in or org is ignored when it answers.
+  var joinedDetail = null;        // { key, orgId, session, project, error }
+
+  function joinedDetailTaskKey(t) {
+    return [t.id, t.version, t.updated_at, t.current_work && t.current_work.id, t.history_count].join(':');
+  }
+
+  function joinedDetailFor(s, project) {
+    if (!s || !project || !Array.isArray(project.tasks)) return null;
+    var key = JSON.stringify([s.org.id, project.id, project.access, project.tasks.map(joinedDetailTaskKey)]);
+    // The same sign-in only: a sign-out and sign-in (a new worker) reads again even when nothing changed.
+    if (joinedDetail && joinedDetail.key === key && joinedDetail.session === s && joinedDetail.gen === s.workerGen) return joinedDetail;
+    var detail = { key: key, orgId: s.org.id, session: s, gen: s.workerGen, project: null, error: '' };
+    joinedDetail = detail;
+    var myAuthGen = authGen;
+    var gen = s.workerGen;
+    var current = function () { return detail === joinedDetail && !signedOut && isSessionCurrent(s, myAuthGen, gen); };
+    workerCall(s, { type: 'request', method: 'GET', path: '/api/v1/projects/' + project.id + '?passive=1' }).then(function (res) {
+      if (!current()) return;
+      if (!res || !res.ok || !res.data || !res.data.project) throw new Error('detail');
+      detail.project = res.data.project;
+    }).catch(function () {
+      if (!current()) return;
+      detail.error = 'Could not load task details.';
+    }).then(function () {
+      if (current() && host && host.renderProjects) host.renderProjects(true);
+    });
+    return detail;
+  }
+
+  function dropJoinedDetail(orgId) {
+    if (joinedDetail && (orgId == null || joinedDetail.orgId === orgId)) joinedDetail = null;
   }
 
   function getProjectsState() {
@@ -3093,6 +3157,7 @@
     if (!orgsWithProjects.length) {
       projectScope = 'mine';
       activeJoinedProject = null;
+      dropJoinedDetail(null);
       joinedProjectView = 'list';
       return {
         hasJoinedProjects: false,
@@ -3120,12 +3185,16 @@
     if (sel) {
       var matchedOrg = orgItems.find(function (o) { return o.orgId === sel.session.org.id; });
       if (matchedOrg) {
-        activeItem = { orgId: matchedOrg.orgId, project: sel.project, ctx: matchedOrg.ctx };
+        activeItem = { orgId: matchedOrg.orgId, project: sel.project, ctx: matchedOrg.ctx,
+          // Read only while Projects is the tab on screen (as Home's projectDetailsFor).
+          detail: projectScope === 'joined' && host && host.currentTab && host.currentTab() === 'projects'
+            ? joinedDetailFor(sel.session, sel.project) : null };
       }
     }
+    var detailSig = activeItem && activeItem.detail ? [activeItem.detail.key, !!activeItem.detail.project, activeItem.detail.error] : null;
     var sig = JSON.stringify([
       projectScope, hasUnread, joinedProjectStatusFilter, joinedTaskStatusFilter,
-      joinedProjectView, activeJoinedProject, joinedTaskPage,
+      joinedProjectView, activeJoinedProject, joinedTaskPage, detailSig,
       Array.from(collapsedProjOrgs),
       orgsWithProjects.map(function (s) {
         return [
@@ -3702,7 +3771,8 @@
 
   // The local message menu's items, look and keys: React (or remove), Reply, then Copy ID. Star and Pin are
   // home-only, so they are left out; a read-only chat keeps Copy ID.
-  function openExtMenu(ev, session, conv, m, ext) {
+  // selCtx (Task #353): the menu for text selected in this message, Home's: Copy, then Comment where it can.
+  function openExtMenu(ev, session, conv, m, ext, selCtx) {
     ev.preventDefault();
     ev.stopPropagation();
     closeExtMenu(false);
@@ -3734,17 +3804,57 @@
       menu.append(b);
       return b;
     }
-    if (extCanReact(session, conv, cur)) {
+    if (selCtx) {
+      var cui = extCommentsUi(session, conv.id);
+      item('copy-selection', extCtxIcon('copy'), el('span', { class: 'ctx-label', text: 'Copy' }),
+        function () { if (live()) { closeExtMenu(false); if (host && host.copyText) host.copyText(selCtx.quoteText); } });
+      if (cui && !conv.read_only && isGroupConv(conv)) {
+        item('comment-selection', extCtxIcon('comment'), el('span', { class: 'ctx-label', text: 'Comment\u2026' }),
+          function () { if (live()) { closeExtMenu(false); cui.openCreate(selCtx); } });
+      }
+    }
+    if (!selCtx && extCanReact(session, conv, cur)) {
       var q = LB.QUICK_EMOJI;
       var mine = LB.hasReacted(extShown(session, conv.id, cur), rxViewer(session).id, q);
       item('react', extCtxIcon('react', mine), el('span', { class: 'ctx-label', text: mine ? 'Remove your ' + q : 'React with ' + q }),
         function () { if (live()) { closeExtMenu(true); toggleExtReaction(session, conv, cur.id, q); } });
     }
-    if (ext && ext.canReply && ext.canReply(cur)) {
+    if (!selCtx && ext && ext.canReply && ext.canReply(cur)) {
       item('reply', extCtxIcon('reply'), el('span', { class: 'ctx-label', text: 'Reply' }),
         function () { if (live()) { closeExtMenu(false); ext.onReply(cur); } });
     }
-    var ref = LB.messageRef(cur);
+    // Task #352: Home's Pin item where this org lets the guest pin, and @mention for a person in this chat.
+    var pinSt = ensureConvState(convKey(session.org.id, conv.id));
+    if (!selCtx && cur.id && !cur.local && pinSt.canPin && !conv.read_only && Array.isArray(pinSt.pins)) {
+      var isPinned = pinSt.pins.some(function (p) { return Number(p.message_id) === Number(cur.id); });
+      var atCap = !isPinned && typeof pinSt.pinLimit === 'number' && pinSt.pins.length >= pinSt.pinLimit;
+      var pinItem = item('pin', extCtxIcon('pin', isPinned), el('span', { class: 'ctx-label', text: isPinned ? 'Unpin message' : 'Pin message' }),
+        function () { if (live() && !atCap) { closeExtMenu(true); setExtPinned(session, conv.id, cur.id, !isPinned); } });
+      if (atCap) {
+        pinItem.disabled = true;
+        pinItem.setAttribute('aria-disabled', 'true');
+        pinItem.setAttribute('data-tip', (root.LyraPins && root.LyraPins.CAP_TOOLTIP) || 'Too many messages are pinned here. Unpin one first.');
+      }
+    }
+    var sender = cur.sender || {};
+    var viewerPid = session.me && (session.me.principal_id != null ? session.me.principal_id : session.me.id);
+    if (!selCtx && isGroupConv(conv) && !conv.read_only && sender.handle && sender.id !== viewerPid
+        && (sender.kind === 'owner' || sender.kind === 'guest' || sender.kind === 'human')) {
+      item('mention-person', extCtxIcon('at'), el('span', { class: 'ctx-label', text: '@mention ' + (sender.display_name || sender.handle) }),
+        function () {
+          if (!live()) return;
+          closeExtMenu(false);
+          var ta = root.document.querySelector('#ext-thread-view .ext-composer textarea');
+          if (!ta) return;
+          var v = ta.value;
+          var add = (v && !/\s$/.test(v) ? ' ' : '') + '@' + sender.handle + ' ';
+          ta.value = v + add;
+          ta.focus();
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+          ta.dispatchEvent(new root.Event('input', { bubbles: true }));
+        });
+    }
+    var ref = selCtx ? null : LB.messageRef(cur);
     if (ref) {
       if (menu.firstChild) menu.append(el('div', { class: 'ctx-sep', role: 'separator' }));
       var label = el('span', { class: 'ctx-label', text: 'Copy ID' });
@@ -3932,6 +4042,11 @@
       onDownloadFile: function (f) {
         downloadRemoteFile(session, f);
       },
+      // Task #353: the row's quoted comment stack, from this chat's controller (none for an older org).
+      syncComments: function (node, m) {
+        var ui = extCommentsUi(session, conv.id);
+        if (ui) ui.syncMessageEl(node, m);
+      },
       canReply: function (m) {
         return !!(m && m.id != null && !conv.read_only && m.sender && m.sender.kind !== 'system'
           && !(viewerId != null && Number(m.sender.id) === Number(viewerId)));
@@ -3945,7 +4060,8 @@
           excerpt: String(m.body || '').slice(0, 80),
         });
         renderOpenThread();
-        var ta = root.document.querySelector('#ext-thread-view textarea');
+        // The chat's message box, never a comment's reply field above it (Task #353 R2).
+        var ta = root.document.querySelector('#ext-thread-view .ext-composer textarea');
         if (ta) ta.focus();
       },
       jump: st.jump,
@@ -3955,7 +4071,14 @@
     adapter.tools = function (m) { return extRxTools(session, conv, m, adapter); };
     adapter.menu = function (ev, m) {
       var sel = root.getSelection && root.getSelection();
-      if ((sel && !sel.isCollapsed) || (ev.target.closest && ev.target.closest('a, img, .md-att-ref'))) return;
+      if (sel && !sel.isCollapsed) {
+        // Task #353 (Home's rule): text selected inside this one message opens Copy and Comment; any other
+        // selection keeps the browser's own menu.
+        var selCtx = extSelectionFor(m.id);
+        if (selCtx) openExtMenu(ev, session, conv, m, adapter, selCtx);
+        return;
+      }
+      if (ev.target.closest && ev.target.closest('a, img, .md-att-ref')) return;
       if (root.LyraBoard.messageRef(m)) openExtMenu(ev, session, conv, m, adapter);
     };
     adapter.key = function (ev, m) { extRowKey(ev, session, conv, m, adapter); };
@@ -4146,42 +4269,6 @@
       drainPendingRx(session, convId, st);
     }).catch(function () {
       if (isSessionCurrent(session, myAuthGen, gen)) { st.loading = false; drainPendingRx(session, convId, st); }
-    });
-  }
-
-  function loadPinsDrawer(session, convId) {
-    if (signedOut || !session || sessions.get(session.org.id) !== session) return;
-    var myAuthGen = authGen;
-    var gen = session.workerGen;
-    var key = convKey(session.org.id, convId);
-    var st = ensureConvState(key);
-    var reqSeq = (st.pinsReqSeq || 0) + 1;
-    st.pinsReqSeq = reqSeq;
-    var hadErr = !!st.pinsError;
-    st.pinsError = '';
-    if (hadErr && activeThread && activeThread.orgId === session.org.id && activeThread.convId === convId) {
-      renderOpenThread();
-    }
-    function setPinsError() {
-      if (!isSessionCurrent(session, myAuthGen, gen) || signedOut || st.pinsReqSeq !== reqSeq) return;
-      st.pinsError = 'Could not load pins.';
-      if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === convId) {
-        renderOpenThread();
-      }
-    }
-    workerCall(session, { type: 'request', method: 'GET', path: '/api/v1/conversations/' + convId + '/pins' }).then(function (res) {
-      if (!isSessionCurrent(session, myAuthGen, gen) || signedOut || st.pinsReqSeq !== reqSeq) return;
-      if (!res || !res.ok || !res.data || !Array.isArray(res.data.pins)) {
-        setPinsError();
-        return;
-      }
-      st.pinsError = '';
-      st.pins = res.data.pins;
-      if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === convId) {
-        renderOpenThread();
-      }
-    }).catch(function () {
-      setPinsError();
     });
   }
 
@@ -4414,6 +4501,789 @@
     };
   }
 
+  // --- Task #352: a joined org's thread with Home's parts ---------------------------------------------------------
+  // The header, task strip, pinned bar, search and members come from Home's renderers (through host) for the guest
+  // the viewer is on that org; actions the guest has no right to on that org are left out, never shown disabled.
+  var extMembers = null;          // { key, dialog, trigger }
+  var extPinPop = null;
+  var extPinBackdrop = null;
+
+  function extOrgLine(session) {
+    var org = session.org || {};
+    return el('span', { class: 'ext-org-line', 'data-tip': 'Signed in to ' + (org.memo_name || 'this org') + ' as ' + (org.username || 'a guest') },
+      el('span', { class: 'fed-monogram is-xs', bgColor: orgColor(org.server_url), text: orgMonogram(org.memo_name, org.server_url), 'aria-hidden': 'true' }),
+      ' ', el('span', { class: 'ext-thread-context', text: (org.memo_name || '') + ' · as ' + (org.username || '') }));
+  }
+
+  function extThreadGroup(session, conv) {
+    var B = root.LyraBoard;
+    return B && isGroupConv(conv) ? B.groupContext(conv, session.projects || []) : { project: null, task: null };
+  }
+
+  function extHeaderSig(session, conv, key) {
+    var g = extThreadGroup(session, conv);
+    var t = g.task;
+    var st = ensureConvState(key);
+    var members = (Array.isArray(conv.members) ? conv.members : []).map(function (p) {
+      return p ? [p.id, p.display_name, p.handle, p.status, p.avatar_url || (p.avatar && p.avatar.image) || ''].join(':') : '';
+    }).join('|');
+    return JSON.stringify([conv.id, conv.kind, conv.title, conv.project_id, conv.read_only, members,
+      g.project ? [g.project.id, g.project.name, g.project.pm && g.project.pm.id, g.project.pm_principal_id] : null,
+      t ? [t.id, t.status, t.priority, t.kind, t.title, t.leader_id, (t.now || []).length] : null, g.leaderId,
+      session.org.memo_name, session.org.username, session.org.server_url,
+      !!(st.search && st.search.open), !!(extMembers && extMembers.key === key), host && host.isPhone && host.isPhone()]);
+  }
+
+  function paintExtHeader(box, session, conv, key) {
+    var head = box.querySelector('.ext-thread-head');
+    if (!head || !host || typeof host.threadHeader !== 'function') return;
+    var sig = extHeaderSig(session, conv, key);
+    if (head.dataset.sig === sig) return;
+    var ae = root.document.activeElement;
+    var refocus = ae && head.contains(ae)
+      ? ['.ext-search-btn', '.gs-btn', '.gs-mobile', '.ext-back-btn'].filter(function (s) { return ae.matches(s); })[0] : null;
+    var nodes;
+    try {
+      nodes = host.threadHeader(conv, {
+        orgId: session.org.id,
+        viewerId: session.me && (session.me.principal_id != null ? session.me.principal_id : session.me.id),
+        projects: session.projects || [],
+        resolveAvatar: function (person, size, opts) { return remoteAvatarEl(session, person, size, opts); },
+        resolveProjectAvatar: function (proj, size, opts) { return remoteProjectAvatarEl(session, proj, size, opts); },
+        orgLine: function () { return extOrgLine(session); },
+        searchId: 'ext-thread-search',
+        searchOpen: !!(ensureConvState(key).search && ensureConvState(key).search.open),
+        membersOpen: !!(extMembers && extMembers.key === key),
+        onBack: function () {
+          closeRemoteThread();
+          if (host && host.exitRemoteThread) host.exitRemoteThread();
+        },
+        onSearch: function () {
+          var s = ensureConvState(key).search;
+          if (s && s.open) closeExtSearch(true, true); else openExtSearch();
+        },
+        onMembers: function (trigger) { openExtMembers(session, conv.id, trigger); },
+      });
+    } catch (err) {
+      if (root.console) root.console.error('Joined Org header could not be drawn', err);
+      return;                                   // the last header stays; the thread and its composer are unaffected
+    }
+    head.dataset.sig = sig;
+    head.className = 'conv-header ext-thread-head' + (isGroupConv(conv) ? ' is-group' : '');
+    head.replaceChildren.apply(head, nodes.filter(Boolean));
+    if (refocus) {
+      var again = Array.from(head.querySelectorAll(refocus)).filter(function (n) { return n.getClientRects().length; })[0];
+      if (again) again.focus({ preventScroll: true });
+    }
+  }
+
+  // The task strip: Home's lines for this org's task; it opens the task's timeline (Home's strip opens its history).
+  function paintExtStrip(box, session, conv, key) {
+    var strip = box.querySelector('.ext-task-strip');
+    if (!strip) return;
+    var task = conv.task_id != null ? extThreadGroup(session, conv).task : null;
+    if (!task || !host || typeof host.taskStrip !== 'function') { strip.hidden = true; return; }
+    host.taskStrip(strip, task, { nameId: 'ext-task-strip-name', always: true });
+    strip.setAttribute('aria-expanded', String(ensureConvState(key).drawer === 'timeline'));
+  }
+
+  // --- Pinned bar (Home's LyraPins, its own bar and popover) ---
+  // One instance at a time, kept here (not only on its bar): a chat that goes away destroys it, which closes and
+  // empties the popover and backdrop and removes every listener it added (Task #352 R2).
+  var extPinsInst = null;
+  var extPinsBar = null;
+
+  function extPinLayer() {
+    if (!extPinPop || !extPinPop.isConnected) {
+      extPinBackdrop = el('div', { class: 'pinned-backdrop ext-pinned-backdrop', hidden: true });
+      extPinPop = el('div', { class: 'pinned-popover ext-pinned-popover', role: 'dialog', 'aria-labelledby': 'ext-pinned-popover-title', hidden: true });
+      root.document.body.append(extPinBackdrop, extPinPop);
+    }
+  }
+
+  function destroyExtPins() {
+    var inst = extPinsInst;
+    extPinsInst = null;
+    extPinsBar = null;
+    if (inst) inst.destroy();
+    if (extPinPop) { extPinPop.hidden = true; extPinPop.replaceChildren(); }
+    if (extPinBackdrop) extPinBackdrop.hidden = true;
+  }
+
+  // Everything a joined chat lays over the board (its pins list, members drawer, menus) leaves with that chat:
+  // on a switch, a failed build, closing the thread and signing out.
+  function teardownExtOverlays() {
+    destroyExtPins();
+    closeExtMembers(false, true);
+    closeExtMenu(false);
+    dropExtComments();                              // Task #353: its comment sheet, pill and caches too
+  }
+
+  // The chat on screen lets go of its search (timer, reads) and its overlays, always before its key leaves the view.
+  function releaseExtThread(key) {
+    var v = key ? convMsgs.get(key) : null;
+    if (v) cancelExtSearch(v.search);
+    teardownExtOverlays();
+  }
+
+  function extPinsUi(box, session, convId) {
+    var bar = box.querySelector('.ext-pinned-bar');
+    if (!bar || !root.LyraPins) return null;
+    if (extPinsInst && extPinsBar === bar) return extPinsInst;
+    destroyExtPins();
+    extPinLayer();
+    var B = root.LyraBoard;
+    extPinsBar = bar;
+    extPinsInst = root.LyraPins.create({
+      bar: bar, popover: extPinPop, backdrop: extPinBackdrop, titleId: 'ext-pinned-popover-title', board: B,
+      icon: function (name, size) { return host && host.icon ? host.icon(name, size) : null; },
+      avatar: function (person, size) { return remoteAvatarEl(session, person, size, { status: null }); },
+      shortTime: function (ts) { return host && host.shortTime ? host.shortTime(ts) : ''; },
+      fullTime: function (ts) { return host && host.fullTime ? host.fullTime(ts) : ''; },
+      isPhone: function () { return !!(host && host.isPhone && host.isPhone()); },
+      onBeforeOpen: function () { closeExtMenu(false); },
+      onJump: function (mid) { jumpExtMessage(session, convId, mid); },
+      onUnpin: function (mid) { setExtPinned(session, convId, mid, false); },
+      onBarArrow: function (dir) {
+        var tv = root.document.getElementById('ext-thread-view');
+        var target = dir < 0 ? (tv && (tv.querySelector('.ext-task-strip:not([hidden])') || tv.querySelector('.ext-search-btn')))
+          : extFirstRowOrComposer(tv);
+        if (target) { target.focus(); return true; }
+        return false;
+      },
+      onEmptyFocus: function () {
+        var ta = root.document.querySelector('#ext-thread-view .ext-composer textarea');
+        if (ta) ta.focus();
+      },
+    });
+    return extPinsInst;
+  }
+
+  function extFirstRowOrComposer(tv) {
+    return tv && (tv.querySelector('.ext-msg-list .msg[data-ext-msg-id][tabindex]') || tv.querySelector('.ext-composer textarea'));
+  }
+
+  function closeExtPinsPopover() {
+    if (extPinsInst && extPinsInst.isOpen()) extPinsInst.closePopover(false);
+  }
+
+  function paintExtPins(box, session, conv, key) {
+    var bar = box.querySelector('.ext-pinned-bar');
+    if (!bar) return;
+    var st = ensureConvState(key);
+    if (st.pinsError) {
+      if (extPinsInst && extPinsBar === bar) extPinsInst.setPins([], {});
+      bar.hidden = false;
+      bar.classList.add('is-error');
+      bar.replaceChildren(el('span', { class: 'muted ext-pins-error', role: 'alert', text: 'Pinned messages could not be loaded.' }),
+        el('button', { type: 'button', class: 'quiet ext-pins-retry', text: 'Retry', onclick: function () { loadExtPins(session, conv.id); } }));
+      return;
+    }
+    if (bar.classList.contains('is-error')) { bar.classList.remove('is-error'); bar.replaceChildren(); bar.hidden = true; }
+    if (!st.pins) return;
+    var ui = extPinsUi(box, session, conv.id);
+    if (!ui) {
+      if (host && host.ensurePins) host.ensurePins().then(function () { if (isMountedThread(session, conv.id)) renderOpenThread(); }, function () {});
+      return;
+    }
+    // A read-only chat offers no Unpin, whatever the org says about pinning (as on Home).
+    ui.setPins(st.pins, { limit: st.pinLimit, canPin: !!st.canPin && !conv.read_only });
+  }
+
+  function loadExtPins(session, convId) {
+    if (signedOut || !session || sessions.get(session.org.id) !== session) return;
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
+    var st = ensureConvState(convKey(session.org.id, convId));
+    var reqSeq = (st.pinsReqSeq || 0) + 1;
+    st.pinsReqSeq = reqSeq;
+    workerCall(session, { type: 'request', method: 'GET', path: '/api/v1/conversations/' + convId + '/pins' }).then(function (res) {
+      if (!isSessionCurrent(session, myAuthGen, gen) || signedOut || st.pinsReqSeq !== reqSeq) return;
+      if (!res || !res.ok || !res.data || !Array.isArray(res.data.pins)) throw new Error('pins');
+      st.pinsError = '';
+      st.pins = res.data.pins;
+      st.pinLimit = typeof res.data.limit === 'number' ? res.data.limit : null;
+      st.canPin = res.data.can_pin === true;
+    }).catch(function () {
+      if (!isSessionCurrent(session, myAuthGen, gen) || signedOut || st.pinsReqSeq !== reqSeq) return;
+      st.pinsError = 'Could not load pins.';
+    }).then(function () {
+      if (st.pinsReqSeq === reqSeq && isSessionCurrent(session, myAuthGen, gen) && isMountedThread(session, convId)) renderOpenThread();
+    });
+  }
+
+  function setExtPinned(session, convId, mid, pin) {
+    var conv = findOrgConv(session, convId);
+    if (!conv || conv.read_only) return;
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
+    workerCall(session, { type: 'request', method: pin ? 'PUT' : 'DELETE', path: '/api/v1/conversations/' + convId + '/pins/' + Number(mid), body: pin ? {} : undefined })
+      .then(function (res) {
+        if (!isSessionCurrent(session, myAuthGen, gen)) return;
+        if (!res || !res.ok) {
+          var msg = res && res.data && (res.data.message || res.data.error);
+          if (host && host.toast) host.toast(msg ? String(msg) : (pin ? 'Could not pin the message.' : 'Could not unpin the message.'), 'bad');
+        }
+        loadExtPins(session, convId);
+      }, function () {
+        if (isSessionCurrent(session, myAuthGen, gen) && host && host.toast) host.toast(pin ? 'Could not pin the message.' : 'Could not unpin the message.', 'bad');
+      });
+  }
+
+  function jumpExtMessage(session, convId, mid) {
+    if (!isMountedThread(session, convId)) return;
+    if (extMsg(session, convId, mid)) renderOpenThread({ jumpMid: Number(mid) });
+    else openRemoteConv(session.org.id, convId, { jumpMid: Number(mid) });
+  }
+
+  function extTime(ts) {
+    return typeof ts === 'number' && isFinite(ts) && ts > 0 ? ts : null;
+  }
+
+  // --- In-chat search: Home's bar and result list, reading this org's message search ---
+  // A search belongs to one chat of one sign-in and one input: its timer and reads are cancelled when the text
+  // changes, the chat goes, the search closes or the session ends, and an answer counts only while all still hold.
+  function extSearchState(key) {
+    var st = ensureConvState(key);
+    if (!st.search) st.search = { open: false, q: '', results: [], sel: 0, loading: false, error: '', shown: false, seq: 0, timer: 0, ctx: null };
+    return st.search;
+  }
+
+  function cancelExtSearch(s) {
+    if (!s) return;
+    clearTimeout(s.timer);
+    s.timer = 0;
+    s.seq += 1;
+    s.loading = false;
+  }
+
+  function cancelExtSearchFor(prefix) {
+    convMsgs.forEach(function (v, k) { if (v.search && (prefix == null || k.indexOf(prefix) === 0)) cancelExtSearch(v.search); });
+  }
+
+  // The bound chat is still the one on screen, through the same sign-in, with this input in it.
+  function extSearchLive(c) {
+    var tv = root.document.getElementById('ext-thread-view');
+    return !!(c && !signedOut && tv && tv.dataset.threadKey === c.key && c.input.isConnected && tv.contains(c.input)
+      && isMountedThread(c.session, c.convId) && isSessionCurrent(c.session, c.authGen, c.gen));
+  }
+
+  function buildExtSearchBar(session, conv, key) {
+    var input = el('input', { type: 'search', class: 'ext-ts-input', placeholder: 'Search this chat', autocomplete: 'off', spellcheck: 'false',
+      role: 'combobox', 'aria-expanded': 'false', 'aria-autocomplete': 'list', 'aria-controls': 'ext-ts-results', 'aria-label': 'Search this chat' });
+    var count = el('span', { class: 'ts-count tnum ext-ts-count', 'aria-live': 'polite' });
+    var close = el('button', { type: 'button', class: 'icon-btn ts-close', 'aria-label': 'Close search', 'data-tip': 'Close search (Esc)',
+      onclick: function () { closeExtSearch(true, true); } }, host && host.icon ? host.icon('close', 15) : '×');
+    var list = el('ul', { id: 'ext-ts-results', class: 'ts-results ext-ts-results', role: 'listbox', 'aria-label': 'Matching messages', hidden: true });
+    var bar = el('div', { id: 'ext-thread-search', class: 'thread-search ext-thread-search', role: 'search', 'aria-label': 'Search this chat', hidden: true },
+      el('div', { class: 'ts-bar' }, host && host.icon ? host.icon('search', 16) : null, input, count, close), list);
+    var ctx = { key: key, session: session, convId: conv.id, input: input, authGen: authGen, gen: session.workerGen };
+    var s = extSearchState(key);
+    s.ctx = ctx;
+    input.addEventListener('input', function () {
+      var cur = extSearchState(key);
+      // The earlier query's timer, read and matches end now: nothing of it can be shown or clicked any more.
+      cancelExtSearch(cur);
+      cur.q = ''; cur.results = []; cur.sel = 0; cur.error = '';
+      cur.shown = true;
+      cur.loading = !!input.value.trim();
+      cur.timer = setTimeout(function () { cur.timer = 0; runExtSearch(ctx); }, 180);
+      paintExtSearch(key);
+    });
+    input.addEventListener('focus', function () {
+      var cur = extSearchState(key);
+      if (input.value.trim() && !cur.shown) { cur.shown = true; paintExtSearch(key); }
+    });
+    input.addEventListener('keydown', function (ev) {
+      var cur = extSearchState(key);
+      var n = cur.results.length;
+      if (ev.isComposing) return;
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (cur.shown && n) { cur.shown = false; paintExtSearch(key); } else closeExtSearch(true, true);
+      } else if ((ev.key === 'ArrowDown' || ev.key === 'ArrowUp') && n) {
+        ev.preventDefault();
+        if (!cur.shown) cur.shown = true;
+        else cur.sel = (cur.sel + (ev.key === 'ArrowDown' ? 1 : -1) + n) % n;
+        paintExtSearch(key);
+      } else if (ev.key === 'Enter') {
+        ev.preventDefault();
+        // Enter on the same query walks the matches: the selected one opens, the next Enter takes the next.
+        if (n && cur.q === input.value.trim()) {
+          pickExtResult(ctx, cur.sel);
+          cur.sel = (cur.sel + 1) % n;
+        } else {
+          cancelExtSearch(cur);
+          cur.shown = true;
+          runExtSearch(ctx);
+        }
+      }
+    });
+    return bar;
+  }
+
+  function runExtSearch(c) {
+    var s = extSearchState(c.key);
+    if (s.ctx !== c || !extSearchLive(c)) { cancelExtSearch(s); return; }
+    var q = c.input.value.trim();
+    var B = root.LyraBoard;
+    var seq = ++s.seq;
+    if (!B || !B.searchable(q)) {
+      s.q = ''; s.results = []; s.sel = 0; s.loading = false; s.error = ''; s.shown = false;
+      paintExtSearch(c.key);
+      return;
+    }
+    var current = function () { return seq === s.seq && s.ctx === c && extSearchLive(c) && c.input.value.trim() === q; };
+    // Whether the list shows stays with the viewer (typing, Enter, focusing the field), never with this delayed read:
+    // a press outside during the wait keeps it closed.
+    s.loading = true;
+    paintExtSearch(c.key);
+    workerCall(c.session, { type: 'request', method: 'GET', path: B.searchPath(q, { convId: c.convId, limit: 30 }) }).then(function (res) {
+      if (!current()) return;
+      if (!res || !res.ok || !res.data) throw new Error((res && res.data && res.data.message) || 'Search failed');
+      s.q = q; s.results = Array.isArray(res.data.results) ? res.data.results : []; s.sel = 0; s.error = '';
+    }).catch(function (e) {
+      if (!current()) return;
+      s.q = q; s.results = []; s.sel = 0; s.error = 'Search failed: ' + ((e && e.message) || 'network error');
+    }).then(function () {
+      if (!current()) return;
+      s.loading = false;
+      paintExtSearch(c.key);
+    });
+  }
+
+  // seq and mid (an option's click): the option belongs to these very results, and to this message in them.
+  function pickExtResult(c, i, seq, mid) {
+    var s = extSearchState(c.key);
+    var r = s.results[i];
+    // Only a match of the query still in the box, in the chat it was read for.
+    if (!r || s.ctx !== c || !extSearchLive(c) || s.loading || s.q !== c.input.value.trim()) return;
+    if ((seq != null && seq !== s.seq) || (mid != null && r.id !== mid)) return;
+    s.sel = i;
+    s.shown = false;                           // the list closes so the message shows; typing opens it again
+    paintExtSearch(c.key);
+    jumpExtMessage(c.session, c.convId, r.id);
+  }
+
+  function paintExtSearch(key) {
+    var tv = root.document.getElementById('ext-thread-view');
+    var bar = tv && tv.dataset.threadKey === key ? tv.querySelector('.ext-thread-search') : null;
+    if (!bar) return;
+    var s = extSearchState(key);
+    var input = bar.querySelector('.ext-ts-input');
+    var count = bar.querySelector('.ext-ts-count');
+    var list = bar.querySelector('.ext-ts-results');
+    bar.hidden = !s.open;
+    var typed = input.value.trim();
+    var n = s.results.length;
+    count.textContent = !s.open || !typed ? '' : s.loading ? 'Searching…' : s.error ? ''
+      : (n === 0 ? 'No matches' : (s.sel + 1) + ' of ' + n + (n === 30 ? '+' : ''));
+    var show = s.open && s.shown && !!typed && !s.loading;
+    list.hidden = !show;
+    input.setAttribute('aria-expanded', String(show));
+    clearNode(list);
+    if (!show) { input.removeAttribute('aria-activedescendant'); return; }
+    if (s.error) { list.append(el('li', { class: 'ts-empty', role: 'presentation', text: s.error })); return; }
+    if (!n) { list.append(el('li', { class: 'ts-empty', role: 'presentation', text: 'No messages match.' })); return; }
+    s.sel = Math.max(0, Math.min(s.sel, n - 1));
+    var c = s.ctx;
+    var listSeq = s.seq;
+    s.results.forEach(function (r, i) {
+      var sender = r.sender || {};
+      var ts = extTime(r.created_at);
+      list.append(el('li', { id: 'ext-ts-opt-' + i, role: 'option', class: 'ts-item', 'aria-selected': String(i === s.sel), 'data-msg-id': r.id,
+        onpointerdown: function (ev) { ev.preventDefault(); },
+        // A kept reference to an option of an earlier list (detached, or of other results) picks nothing.
+        onclick: function (ev) { if (c && ev.currentTarget.isConnected) pickExtResult(c, i, listSeq, r.id); },
+        onmousemove: function () { if (s.sel !== i) { s.sel = i; paintExtSearch(key); } } },
+      el('span', { class: 'ts-meta' }, el('strong', { text: sender.display_name || sender.handle || 'Unknown' }),
+        ts ? el('time', { datetime: new Date(ts * 1000).toISOString(), text: host && host.shortTime ? host.shortTime(ts) : '' }) : null,
+        el('span', { class: 'ts-id', text: '#' + r.id })),
+      host && host.snippet ? host.snippet(r.snippet || r.excerpt || '', s.q) : el('span', { class: 'ts-snippet', text: r.snippet || r.excerpt || '' })));
+    });
+    input.setAttribute('aria-activedescendant', 'ext-ts-opt-' + s.sel);
+    var act = list.querySelector('[aria-selected="true"]');
+    if (act) act.scrollIntoView({ block: 'nearest' });
+  }
+
+  function openExtSearch() {
+    if (!activeThread) return;
+    var key = convKey(activeThread.orgId, activeThread.convId);
+    var tv = root.document.getElementById('ext-thread-view');
+    if (!tv || tv.dataset.threadKey !== key) return;
+    closeExtPinsPopover();
+    var s = extSearchState(key);
+    s.open = true;
+    s.shown = !!s.q;
+    renderOpenThread();
+    var input = tv.querySelector('.ext-ts-input');
+    if (input) { input.focus(); input.select(); }
+  }
+
+  // forget (Esc, Close, leaving the chat) also clears the query and the matches; any timer or read still out ends.
+  function closeExtSearch(restoreFocus, forget) {
+    if (!activeThread) return;
+    var key = convKey(activeThread.orgId, activeThread.convId);
+    var s = extSearchState(key);
+    cancelExtSearch(s);
+    if (forget) {
+      s.q = ''; s.results = []; s.sel = 0; s.error = '';
+      var input = root.document.querySelector('#ext-thread-view .ext-ts-input');
+      if (input) input.value = '';
+    }
+    s.open = false;
+    s.shown = false;
+    renderOpenThread();
+    if (restoreFocus) {
+      var b = root.document.querySelector('#ext-thread-view .ext-search-btn');
+      if (b) b.focus({ preventScroll: true });
+    }
+  }
+
+  // A press outside the search bar closes its match list (as on Home); focusing the field opens it again.
+  function onExtOutsidePress(ev) {
+    if (!activeThread) return;
+    var s = convMsgs.get(convKey(activeThread.orgId, activeThread.convId));
+    s = s && s.search;
+    if (!s || !s.shown || (ev.target && ev.target.closest && ev.target.closest('.ext-thread-search'))) return;
+    s.shown = false;
+    paintExtSearch(convKey(activeThread.orgId, activeThread.convId));
+  }
+
+  // The task strip's arrows (as on Home): up to the header's last control, down to the pinned bar, else the first
+  // message, else the message box.
+  function onExtStripKey(ev) {
+    if (ev.shiftKey || ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing) return;
+    var tv = root.document.getElementById('ext-thread-view');
+    if (!tv) return;
+    var target = null;
+    if (ev.key === 'ArrowUp') target = tv.querySelector('.ext-thread-head .ext-search-btn');
+    else if (ev.key === 'ArrowDown') {
+      var pinBar = tv.querySelector('.ext-pinned-bar:not([hidden])');
+      target = (pinBar && pinBar.querySelector('.pinned-bar-jump, .ext-pins-retry')) || extFirstRowOrComposer(tv);
+    }
+    if (!target) return;
+    ev.preventDefault();
+    target.focus();
+  }
+
+  // f or Ctrl/Cmd+F searches the open joined chat; m shows its members (Home's keys for its own chats).
+  function onExtKeys(ev) {
+    if (!activeThread || ev.defaultPrevented || ev.altKey || ev.isComposing) return;
+    var tv = root.document.getElementById('ext-thread-view');
+    if (!tv || tv.hidden || !tv.getClientRects().length) return;
+    if (host && host.anyDialogOpen && host.anyDialogOpen()) return;
+    var k = String(ev.key || '').toLowerCase();
+    var mod = ev.ctrlKey || ev.metaKey;
+    var typing = host && host.isTyping ? host.isTyping(ev.target) : /^(input|textarea|select)$/i.test(ev.target && ev.target.tagName);
+    var inList = !!(ev.target && ev.target.closest && ev.target.closest('[role="menu"], [role="listbox"]'));
+    if (k === 'f' && !ev.shiftKey && (mod || !typing)) {
+      if (!mod && inList) return;
+      ev.preventDefault();
+      openExtSearch();
+    } else if (k === 'm' && !mod && !ev.shiftKey && !typing && !inList) {
+      var session = sessions.get(activeThread.orgId);
+      var conv = session && findOrgConv(session, activeThread.convId);
+      if (!conv || !isGroupConv(conv)) return;
+      var trig = Array.from(tv.querySelectorAll('.gs-btn, .gs-mobile')).filter(function (n) { return n.getClientRects().length; })[0];
+      ev.preventDefault();
+      openExtMembers(session, conv.id, trig || null);
+    }
+  }
+
+  // --- Task #353: quoted comment threads in a joined chat ------------------------------------------------------
+  // Home's LyraComments, one controller per joined chat (thread ids are per org, so no cache crosses chats or orgs),
+  // talking to that org through its worker. Only an org that says comments_v1 gets it: an older org shows none.
+  var extComments = null;         // { key, session, convId, ui }
+
+  function extCommentsSupported(session) {
+    var caps = session && session.me && session.me.capabilities;
+    return !!(caps && caps.comments_v1 === true);
+  }
+
+  function extViewer(session) {
+    var me = session.me || {};
+    return { id: me.principal_id != null ? me.principal_id : me.id, kind: 'guest', display_name: me.display_name,
+      handle: me.username || me.handle, can_message_agents: !!me.can_message_agents };
+  }
+
+  // Home's api() contract for the controller: data on success, an Error with the server's message otherwise; an
+  // answer for a sign-in that has since ended is never handed on.
+  function extCommentsApi(session) {
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
+    var aborted = function () {
+      var e = new Error('This chat is closed.');
+      e.name = 'AbortError';
+      return e;
+    };
+    return function (method, path, body) {
+      if (signedOut || !isSessionCurrent(session, myAuthGen, gen)) return Promise.reject(aborted());
+      var req = { type: 'request', method: method, path: path };
+      if (body !== undefined) req.body = body;
+      return workerCall(session, req).then(function (res) {
+        if (signedOut || !isSessionCurrent(session, myAuthGen, gen)) throw aborted();
+        if (res && res.ok) return res.data;
+        var data = (res && res.data) || {};
+        var err = new Error(data.message || data.error || (session.org.memo_name + ' did not answer.'));
+        err.status = res ? res.status : 0;
+        err.data = data;
+        throw err;
+      });
+    };
+  }
+
+  function extCommentsUi(session, convId) {
+    var c = extComments;
+    return c && c.session === session && c.convId === convId && sessions.get(session.org.id) === session ? c.ui : null;
+  }
+
+  function dropExtComments() {
+    var c = extComments;
+    extComments = null;
+    if (c && c.ui) c.ui.resetConv();          // its sheet, pill, mention list, quote highlight and caches go
+  }
+
+  function extCommentsFor(session, conv, key) {
+    if (!root.LyraComments || !extCommentsSupported(session)) return null;
+    var have = extComments;
+    if (have && have.key === key && have.session === session) return have.ui;
+    dropExtComments();
+    var convId = conv.id;
+    var LB = root.LyraBoard;
+    var listEl = function () {
+      var tv = root.document.getElementById('ext-thread-view');
+      return tv && tv.dataset.threadKey === key ? tv.querySelector('.ext-msg-list') : null;
+    };
+    var api = extCommentsApi(session);
+    var ui = root.LyraComments.create({
+      api: api,
+      passiveRead: function (path, passive) { return passive ? path + (path.indexOf('?') >= 0 ? '&' : '?') + 'passive=1' : path; },
+      threadReadable: function () { return isMountedThread(session, convId) && !root.document.hidden; },
+      getConv: function () { return isMountedThread(session, convId) ? findOrgConv(session, convId) : null; },
+      getConvMeta: function (cid) { return findOrgConv(session, cid); },
+      getProjects: function () { return session.projects || []; },
+      getViewer: function () { return extViewer(session); },
+      getMsg: function (mid) { return extMsg(session, convId, mid); },
+      getMsgNode: function (mid) {
+        var l = listEl();
+        return l ? l.querySelector('.msg[data-ext-msg-id="' + Number(mid) + '"]') : null;
+      },
+      messagesBox: listEl,
+      isGuest: function () { return true; },
+      // A guest writes comments only in project and task chats there (a DM with an agent is one-way).
+      canWrite: function (c) { return isGroupConv(c); },
+      guestNoAgents: function () { return !(session.me && session.me.can_message_agents); },
+      isGroup: function (c) { return isGroupConv(c); },
+      isPhoneViewport: function () { return !!(host && host.isPhone && host.isPhone()); },
+      hasModalOpen: function () { return !!((host && host.anyDialogOpen && host.anyDialogOpen()) || (ui && ui.isSheetOpen())); },
+      formatTime: function (ts) { return host && host.shortTime ? host.shortTime(ts) : ''; },
+      mentionQuery: function (val, pos) { return LB && LB.mentionQuery ? LB.mentionQuery(val, pos) : null; },
+      mentionCandidates: function (q) {
+        var cur = findOrgConv(session, convId);
+        var st = ensureConvState(key);
+        var needle = String(q || '').toLowerCase();
+        return remoteHandlesForConv(cur, st.messages || []).filter(function (p) {
+          return p && p.handle && (String(p.handle).toLowerCase().indexOf(needle) === 0
+            || String(p.display_name || '').toLowerCase().indexOf(needle) !== -1);
+        }).slice(0, 8);
+      },
+      renderMarkdown: function (text) {
+        return host && host.renderMarkdown
+          ? host.renderMarkdown(text || '', { onJumpMessage: function (id) { jumpRemoteMessage(session, id); } })
+          : el('p', { text: String(text || '') });
+      },
+      renderDeliveries: function () { return null; },       // a guest sees no delivery details
+      growTextarea: function (ta, maxPx, minPx) { return LB && LB.growTextarea ? LB.growTextarea(ta, maxPx, minPx) : false; },
+      resolveSender: function (sender) { return sender || null; },
+      renderAvatar: function (sender) { return sender ? remoteAvatarEl(session, sender, 'xs', { status: null }) : null; },
+      senderSignature: function (s) {
+        return s ? [s.id, s.display_name || '', s.handle || '', s.kind || '', s.avatar_url || (s.avatar && s.avatar.image) || ''].join('|') : null;
+      },
+      updateParentThread: function (parentMid, thread) {
+        var pm = extMsg(session, convId, parentMid);
+        if (pm) pm.comment_threads = root.LyraComments.patchThreadList(pm.comment_threads, thread);
+      },
+      markConvRead: function (cid, through) {
+        if (!isMountedThread(session, cid)) return;
+        api('POST', '/api/v1/conversations/' + cid + '/read', { last_read_message_id: through })
+          .catch(function () {}).then(function () { debounceRefreshOrgData(session, false); });
+      },
+      scheduleRefresh: function (flags) {
+        if (flags && flags.conv && isMountedThread(session, convId)) refreshOpenThread(session, convId, false);
+        debounceRefreshOrgData(session, false);
+      },
+      toast: function (text, tone) { if (host && host.toast) host.toast(text, tone); },
+    });
+    extComments = { key: key, session: session, convId: convId, ui: ui };
+    return ui;
+  }
+
+  // Every row of the open chat takes its comment stack (rows kept across renders are patched in place).
+  function syncExtComments(box, session, conv, key) {
+    var ui = extCommentsUi(session, conv.id);
+    if (!ui) return;
+    var list = box.querySelector('.ext-msg-list');
+    var st = ensureConvState(key);
+    if (!list) return;
+    (st.messages || []).forEach(function (m) {
+      if (!m || m.id == null || m.local) return;
+      var node = list.querySelector('.msg[data-ext-msg-id="' + Number(m.id) + '"]');
+      if (node) ui.syncMessageEl(node, m);
+    });
+    ui.syncVisibleThreads();
+  }
+
+  // Loads Home's comments code once for a chat whose org supports comments, then draws the stacks. When the code
+  // arrives later, the controller is mounted on the chat already on screen (same chat, same sign-in); the thread
+  // is never drawn again for it, so nothing typed in its message box is touched (Task #353 R2, #3077).
+  function ensureExtComments(box, session, conv, key) {
+    if (!extCommentsSupported(session)) return;
+    if (root.LyraComments) {
+      if (extCommentsFor(session, conv, key)) syncExtComments(box, session, conv, key);
+      return;
+    }
+    if (!host || !host.ensureComments) return;
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
+    host.ensureComments().then(function () {
+      var tv = root.document.getElementById('ext-thread-view');
+      if (!root.LyraComments || signedOut || !isSessionCurrent(session, myAuthGen, gen) || !isMountedThread(session, conv.id)
+          || !tv || tv.dataset.threadKey !== key) return;
+      var cur = findOrgConv(session, conv.id);
+      if (cur && extCommentsFor(session, cur, key)) syncExtComments(tv, session, cur, key);
+    }, function () {});
+  }
+
+  // A selection inside one joined message (Home's quote rule): its "Comment…" item in that message's menu.
+  function extSelectionFor(mid) {
+    var LC = root.LyraComments;
+    var list = root.document.querySelector('#ext-thread-view .ext-msg-list');
+    var sel = root.getSelection && root.getSelection();
+    return LC && list && sel ? LC.resolveSelectionContext(sel, list, mid) : null;
+  }
+
+  function onExtSelectionChange() {
+    if (!activeThread || !extComments) return;
+    var ui = extCommentsUi(sessions.get(activeThread.orgId), activeThread.convId);
+    if (ui) ui.updateMobilePill();
+  }
+
+  // --- Members and roles: Home's drawer look, read-only (a guest changes no one's role on another org) ---
+  function openExtMembers(session, convId, trigger) {
+    closeExtPinsPopover();
+    if (extMembers) closeExtMembers(false);
+    var key = convKey(session.org.id, convId);
+    var go = function () {
+      var conv = findOrgConv(session, convId);
+      if (!conv || !isMountedThread(session, convId) || (extMembers && extMembers.key === key)) return;
+      var g = extThreadGroup(session, conv);
+      var leadId = g.leaderId != null ? g.leaderId : (g.project && (g.project.pm ? g.project.pm.id : g.project.pm_principal_id));
+      var task = !!g.task;
+      var viewerId = session.me && (session.me.principal_id != null ? session.me.principal_id : session.me.id);
+      var people = (Array.isArray(conv.members) ? conv.members : []).filter(function (p) { return p && (p.status == null || p.status === 'admitted'); });
+      people.sort(function (a, b) { return (b.id === leadId) - (a.id === leadId); });
+      var close = el('button', { type: 'button', class: 'icon-btn ext-members-close', 'aria-label': 'Close members and roles', 'data-tip': 'Close', text: '×',
+        onclick: function () { closeExtMembers(true); } });
+      var rows = people.map(function (p) {
+        var line = el('div', { class: 'member-line' }, el('strong', { class: 'member-name', text: p.display_name || p.handle || 'Member', 'data-tip': p.display_name || '' }));
+        if (p.id === leadId) line.append(el('span', { class: 'pill info', text: task ? 'Leader' : 'PM' }));
+        if (p.id === viewerId) line.append(el('span', { class: 'pill', text: 'You' }));
+        return el('div', { class: 'drawer-row' + (p.id === leadId ? ' is-lead' : ''), 'data-member-id': String(p.id) },
+          el('div', { class: 'drawer-row-top' }, remoteAvatarEl(session, p, host && host.isPhone && host.isPhone() ? 'sm' : 'md', { label: p.display_name }),
+            el('div', { class: 'member-info' }, line, el('div', { class: 'member-secondary', text: p.handle ? '@' + p.handle : (p.kind === 'guest' ? 'Guest' : '') }))));
+      });
+      var dialog = el('dialog', { class: 'drawer-sheet ext-members-drawer', 'aria-labelledby': 'ext-members-heading' },
+        el('header', { class: 'members-heading' },
+          el('div', {}, el('h2', { id: 'ext-members-heading', class: 'pane-title', text: 'Members and roles' }),
+            el('p', { text: convTitleForSession(conv) + ' · ' + session.org.memo_name })),
+          close),
+        el('div', { class: 'ext-members-body' }, rows.length ? rows : el('p', { class: 'muted', text: 'No members to show.' })));
+      dialog.addEventListener('close', function () { if (extMembers && extMembers.dialog === dialog) closeExtMembers(true); });
+      root.document.body.append(dialog);
+      extMembers = { key: key, dialog: dialog, trigger: trigger };
+      dialog.showModal();
+      close.focus({ preventScroll: true });
+      renderOpenThread();
+    };
+    var ready = host && host.ensureMembersLook ? host.ensureMembersLook() : Promise.resolve();
+    Promise.resolve(ready).then(go, go);
+  }
+
+  // noRender: the chat is going (teardownExtOverlays), so nothing is drawn for it.
+  function closeExtMembers(restoreFocus, noRender) {
+    var m = extMembers;
+    if (!m) return;
+    extMembers = null;
+    if (m.dialog.open) m.dialog.close();
+    m.dialog.remove();
+    if (noRender) return;
+    if (activeThread) renderOpenThread();
+    if (restoreFocus) {
+      var tv = root.document.getElementById('ext-thread-view');
+      var again = tv && Array.from(tv.querySelectorAll('.gs-btn, .gs-mobile')).filter(function (n) { return n.getClientRects().length; })[0];
+      if (again) again.focus({ preventScroll: true });
+    }
+  }
+
+  // --- Chat list rows: Home's row menu, with what a guest can do on that org ---
+  function openExtRowMenu(ev, session, conv, node) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    closeExtMenu(false);
+    var anchor = ev.currentTarget && ev.currentTarget.getBoundingClientRect ? ev.currentTarget : ev.target;
+    var menu = el('div', { class: 'ctx-menu ext-row-menu', role: 'menu', 'aria-label': convTitleForSession(conv) });
+    var item = function (act, ico, label, fn) {
+      menu.append(el('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': act,
+        onclick: function () { closeExtMenu(false); fn(); } }, extCtxIcon(ico), el('span', { class: 'ctx-label', text: label })));
+    };
+    var g = extThreadGroup(session, conv);
+    item('open', 'chat', 'Open chat', function () { openRemoteConv(session.org.id, conv.id); });
+    if (isGroupConv(conv) && Array.isArray(conv.members) && conv.members.length) {
+      item('members', 'people', 'Members and roles…', function () {
+        openRemoteConv(session.org.id, conv.id);
+        setTimeout(function () { openExtMembers(session, conv.id, null); }, 0);
+      });
+    }
+    if (node && node.project && node.total) {
+      var open = isExtProjectExpanded(session.org.id, node.project.id);
+      item('expand', 'list', open ? 'Hide task chats' : 'Show task chats (' + node.total + ')', function () {
+        setExtProjectExpanded(session.org.id, node.project.id, !open, true);
+      });
+    }
+    if (g.project) item('project', 'project', 'Open in Projects', function () { openJoinedProject(session.org.id, g.project.id, true); });
+    root.document.body.append(menu);
+    var r = anchor.getBoundingClientRect();
+    var fromKeys = ev.type === 'keydown' || !ev.clientX;
+    var x = fromKeys ? r.left + 24 : ev.clientX;
+    var y = fromKeys ? r.top + 24 : ev.clientY;
+    menu.style.left = Math.max(8, Math.min(x, root.innerWidth - menu.offsetWidth - 8)) + 'px';
+    menu.style.top = Math.max(8, Math.min(y, root.innerHeight - menu.offsetHeight - 8)) + 'px';
+    var back = ev.currentTarget && ev.currentTarget.focus ? ev.currentTarget : null;
+    extMenu = {
+      el: menu, back: back, more: null, scroller: null, orgId: session.org.id,   // revoking the org closes it (dropExtRx)
+      onOutside: function (e) { if (!menu.contains(e.target)) closeExtMenu(false); },
+      onResize: function () { closeExtMenu(false); },
+      ro: null,
+    };
+    root.addEventListener('pointerdown', extMenu.onOutside, true);
+    root.addEventListener('resize', extMenu.onResize);
+    menu.addEventListener('keydown', function (e) {
+      var items = Array.from(menu.querySelectorAll('[role="menuitem"]:not(:disabled)'));
+      var i = items.indexOf(root.document.activeElement);
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeExtMenu(true); }
+      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        items[(i + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length].focus();
+      } else if (e.key === 'Home' || e.key === 'End') {
+        e.preventDefault();
+        items[e.key === 'Home' ? 0 : items.length - 1].focus();
+      } else if (e.key === 'Tab') e.preventDefault();
+    });
+    menu.querySelector('[role="menuitem"]').focus();
+  }
+
   function renderOpenThread(opts) {
     var box = root.document.getElementById('ext-thread-view');
     var convView = box ? box.closest('.conv-view') : null;
@@ -4424,7 +5294,8 @@
     }
     var session = sessions.get(activeThread.orgId);
     var conv = session ? findOrgConv(session, activeThread.convId) : null;
-    if (!session || session.status !== 'signed_in' || !conv) {
+    // A rejoin can leave a session without its org or a chat without its id for a moment: nothing is drawn from it.
+    if (!session || session.status !== 'signed_in' || !session.org || !conv || conv.id == null) {
       closeRemoteThread();
       return;
     }
@@ -4449,417 +5320,413 @@
     }
 
     // Build skeleton once per active thread switch, and again when a rejoin replaced the org's session object, so no
-    // handler stays closed over the old session (CR #2844).
+    // handler stays closed over the old session (CR #2844). Task #352: the thread is recorded as shown only once the
+    // whole view is built. A build that throws (partial data after a rejoin) commits nothing, so the next render
+    // builds again instead of keeping an empty view without its message box.
     if (box.dataset.threadKey !== key || box._session !== session) {
-      closeExtMenu(false);
-      clearNode(box);
-      box.dataset.threadKey = key;
-      box._session = session;
+      // The outgoing chat's search (timer, reads) and overlays end before anything of this one is built.
+      releaseExtThread(box.dataset.threadKey);
+      var shellNodes = null;
+      try {
+        var accent = el('div', { class: 'ext-thread-accent', bgColor: orgColor(session.org.server_url) });
+        // Home's header (painted below on every render), task strip, pinned bar and search bar.
+        var head = el('header', { class: 'conv-header ext-thread-head' + (isGroupConv(conv) ? ' is-group' : '') });
+        var strip = el('button', { type: 'button', class: 'task-now task-strip ext-task-strip ext-tl-btn', 'data-tip-full': '',
+          'aria-expanded': 'false', hidden: true, onkeydown: onExtStripKey,
+          onclick: function () {
+            var curSt = ensureConvState(key);
+            curSt.drawer = curSt.drawer === 'timeline' ? '' : 'timeline';
+            if (curSt.drawer === 'timeline' && conv.task_id != null) loadTimelineDrawer(session, conv.task_id, conv.id);
+            renderOpenThread();
+          } });
+        var pinBar = el('div', { class: 'pinned-bar ext-pinned-bar', role: 'region', 'aria-label': 'Pinned messages', hidden: true });
+        var searchBar = buildExtSearchBar(session, conv, key);
 
-      var accent = el('div', { class: 'ext-thread-accent', bgColor: orgColor(session.org.server_url) });
-      var backBtn = el('button', {
-        type: 'button',
-        class: 'quiet ext-back-btn',
-        text: 'Back',
-        onclick: function () {
-          closeRemoteThread();
-          if (host && host.exitRemoteThread) host.exitRemoteThread();
-        },
-      });
-      var head = el('header', { class: 'ext-thread-head' },
-        el('div', { class: 'ext-thread-head-left' },
-          backBtn,
-          el('span', { class: 'fed-monogram is-sm', bgColor: orgColor(session.org.server_url), text: orgMonogram(session.org.memo_name, session.org.server_url) }),
-          el('div', { class: 'ext-thread-titles' },
-            el('div', { class: 'ext-thread-title', text: convTitleForSession(conv) }),
-            el('div', { class: 'ext-thread-context', text: session.org.memo_name + ' · as ' + session.org.username })
-          )
-        ),
-        el('div', { class: 'ext-thread-head-actions' },
+        var drawerEl = el('div', { class: 'ext-drawer', hidden: true });
+        var olderBar = el('div', { class: 'ext-older-bar', hidden: true },
           el('button', {
             type: 'button',
-            class: 'quiet ext-pins-btn',
-            text: 'Pins',
-            onclick: function () {
-              var curSt = ensureConvState(key);
-              curSt.drawer = curSt.drawer === 'pins' ? '' : 'pins';
-              if (curSt.drawer === 'pins') loadPinsDrawer(session, conv.id);
-              renderOpenThread();
-            },
-          }),
-          conv.task_id != null ? el('button', {
-            type: 'button',
-            class: 'quiet ext-tl-btn',
-            text: 'Timeline',
-            onclick: function () {
-              var curSt = ensureConvState(key);
-              curSt.drawer = curSt.drawer === 'timeline' ? '' : 'timeline';
-              if (curSt.drawer === 'timeline') loadTimelineDrawer(session, conv.task_id, conv.id);
-              renderOpenThread();
-            },
-          }) : null
-        )
-      );
-
-      var drawerEl = el('div', { class: 'ext-drawer', hidden: true });
-      var olderBar = el('div', { class: 'ext-older-bar', hidden: true },
-        el('button', {
+            class: 'quiet',
+            text: 'Load older messages',
+            onclick: function () { loadOlderRemoteMessages(session, conv.id); },
+          })
+        );
+        var msgList = el('div', { class: 'ext-msg-list' });
+        // Touch screens have no hover: a tap on a bubble (not a link, button or field) shows its actions (Task #335).
+        msgList.addEventListener('click', function (ev) {
+          // A control that re-painted its own row (a reaction) is detached by now: that tap changes nothing here.
+          if (!root.matchMedia('(hover: none), (pointer: coarse)').matches || !ev.target.isConnected) return;
+          var node = ev.target.closest('.msg[data-ext-msg-id]');
+          var interactive = ev.target.closest('a, button, input, textarea, select, summary, img, [role="button"]');
+          Array.from(msgList.querySelectorAll('.msg.is-tools')).forEach(function (open) { if (open !== node) open.classList.remove('is-tools'); });
+          var tapSt = ensureConvState(key);
+          tapSt.tapped = node && node.classList.contains('is-tools') ? node.dataset.extMsgId : null;
+          if (!node || interactive || !node.querySelector('.msg-tools')) return;
+          var sel = root.getSelection && root.getSelection();
+          if (sel && !sel.isCollapsed) return;
+          tapSt.tapped = node.classList.toggle('is-tools') ? node.dataset.extMsgId : null;
+        });
+        var newPill = el('button', {
           type: 'button',
-          class: 'quiet',
-          text: 'Load older messages',
-          onclick: function () { loadOlderRemoteMessages(session, conv.id); },
-        })
-      );
-      var msgList = el('div', { class: 'ext-msg-list' });
-      // Touch screens have no hover: a tap on a bubble (not a link, button or field) shows its actions (Task #335).
-      msgList.addEventListener('click', function (ev) {
-        // A control that re-painted its own row (a reaction) is detached by now: that tap changes nothing here.
-        if (!root.matchMedia('(hover: none), (pointer: coarse)').matches || !ev.target.isConnected) return;
-        var node = ev.target.closest('.msg[data-ext-msg-id]');
-        var interactive = ev.target.closest('a, button, input, textarea, select, summary, img, [role="button"]');
-        Array.from(msgList.querySelectorAll('.msg.is-tools')).forEach(function (open) { if (open !== node) open.classList.remove('is-tools'); });
-        var tapSt = ensureConvState(key);
-        tapSt.tapped = node && node.classList.contains('is-tools') ? node.dataset.extMsgId : null;
-        if (!node || interactive || !node.querySelector('.msg-tools')) return;
-        var sel = root.getSelection && root.getSelection();
-        if (sel && !sel.isCollapsed) return;
-        tapSt.tapped = node.classList.toggle('is-tools') ? node.dataset.extMsgId : null;
-      });
-      var newPill = el('button', {
-        type: 'button',
-        class: 'ext-new-pill',
-        hidden: true,
-        onclick: function () {
-          var curSt = ensureConvState(key);
-          curSt.newCount = 0;
-          if (curSt.hasNewer) {
-            curSt.atTail = true;
-            refreshOpenThread(session, conv.id, true, null, true);
-            return;
-          }
-          newPill.hidden = true;
-          scroller.scrollTop = scroller.scrollHeight;
-          curSt.atTail = true;
-          maybeMarkActiveRemoteRead();
-        },
-      });
-      var scroller = el('div', { class: 'messages ext-thread-scroll' }, olderBar, msgList, newPill);
-      scroller.addEventListener('scroll', function () {
-        var curSt = ensureConvState(key);
-        if (scroller.clientHeight > 0 && scroller.getClientRects().length) {
-          curSt.atTail = atBottom(scroller);
-          if (!curSt.atTail) curSt.pendingSnapBottom = false;   // the reader scrolled away: no snap later
-        }
-        if (!curSt.hasNewer && curSt.atTail) {
-          if (curSt.newCount > 0) {
+          class: 'ext-new-pill',
+          hidden: true,
+          onclick: function () {
+            var curSt = ensureConvState(key);
             curSt.newCount = 0;
-            newPill.hidden = true;
-          }
-          maybeMarkActiveRemoteRead();
-        }
-      });
-
-      var compSection = null;
-      if (conv.read_only) {
-        compSection = el('p', { class: 'read-only muted', text: 'Read-only conversation on ' + session.org.memo_name + '.' });
-      } else {
-        // Task #335: the local composer's markup and classes (one row that grows, the route hint on the left, Send
-        // on the right), with the joined-org classes kept for its own styling and tests.
-        var replyBar = el('div', { class: 'reply-to ext-reply-bar', hidden: true });
-        var listId = 'ext-mention-list';
-        var mentionPop = el('ul', { id: listId, class: 'mention-pop ext-mention-pop', role: 'listbox',
-          'aria-label': 'Mention someone on ' + session.org.memo_name, hidden: true });
-        var mentionStatus = el('span', { class: 'sr-only', 'aria-live': 'polite' });
-        var warnEl = el('div', { class: 'ext-warn-banner', hidden: true });
-        var sendErr = el('p', {
-          class: 'error',
-          role: 'alert',
-          hidden: !st.sendErrMsg,
-          text: st.sendErrMsg || '',
-        });
-        var ta = el('textarea', {
-          rows: '1',
-          'aria-label': 'Message',
-          'aria-keyshortcuts': 'Control+Enter Meta+Enter',
-          placeholder: 'Message ' + session.org.memo_name + ' as ' + session.org.username + '...',
-          value: convDrafts.get(key) || '',
-        });
-        var canWake = session.me && session.me.can_message_agents;
-        var hintEl = el('span', {
-          class: 'route-hint ext-route-hint',
-          text: canWake
-            ? 'Remote chat: your messages can wake remote agents here.'
-            : 'Remote chat: your messages are saved without waking remote agents.',
-        });
-        var sendBtn = el('button', { type: 'submit', class: 'primary solid', 'data-tip': 'Send (Ctrl+Enter)', text: 'Send',
-          disabled: extSendBlocked(key, convDrafts.get(key) || '') });
-        // Task #341: Home's paperclip, staged strip and short-keyboard summary line, for files sent straight to the org.
-        var fileIn = el('input', { type: 'file', class: 'ext-files', accept: EXT_UPLOAD_ACCEPT, multiple: true, hidden: true });
-        var attachBtn = el('button', { type: 'button', class: 'icon-btn attach-btn ext-attach-btn', 'aria-label': 'Attach images or files' },
-          paperclipSvg());
-        var attachTip = el('span', { class: 'tip ext-attach-tip', 'data-tip': 'Attach images or files' }, attachBtn);
-        var stagedStrip = el('div', { class: 'staged-strip image-strip ext-staged', 'aria-live': 'polite' });
-        var fitChip = el('p', { class: 'compose-fit ext-compose-fit', hidden: true });
-        var uploadErr = el('p', { class: 'error ext-upload-error', role: 'status', hidden: true });
-        attachBtn.addEventListener('click', function () {
-          if (attachBtn.getAttribute('aria-disabled') === 'true') return;
-          fileIn.click();
-        });
-        fileIn.addEventListener('change', function () {
-          var picked = Array.from(fileIn.files || []);
-          fileIn.value = '';
-          if (picked.length && sessions.get(session.org.id) === session) stageExtFiles(session, conv.id, key, picked);
-        });
-        // Send keeps the message box focused, so a phone keyboard stays open between messages (as on Home).
-        sendBtn.addEventListener('pointerdown', function (ev) {
-          if (root.document.activeElement === ta) ev.preventDefault();
-        });
-        var mention = { open: false, items: [], sel: 0, start: 0, end: 0 };
-        var composing = false;
-        var growFrame = 0;
-
-        syncComposerWarnings(ta.value, findOrgConv(session, conv.id) || conv, st.messages, warnEl);
-
-        function growSoon() {
-          if (!growFrame) growFrame = root.requestAnimationFrame(function () { growFrame = 0; growExtTa(ta); });
-        }
-
-        function closeMention() {
-          if (!mention.open && mentionPop.hidden) return;
-          mention = { open: false, items: [], sel: 0, start: 0, end: 0 };
-          paintMention();
-        }
-
-        function paintMention() {
-          clearNode(mentionPop);
-          mentionPop.hidden = !mention.open;
-          if (!mention.open) {
-            ta.removeAttribute('aria-activedescendant');
-            ta.removeAttribute('aria-controls');
-            mentionStatus.textContent = '';
-            return;
-          }
-          mention.items.forEach(function (p, i) {
-            mentionPop.append(el('li', {
-              id: listId + '-' + i, role: 'option', class: 'mention-item', 'aria-selected': String(i === mention.sel),
-              'data-handle': p.handle,
-              onpointerdown: function (ev) { ev.preventDefault(); pickMention(i); },
-              onmousemove: function () { if (mention.sel !== i) { mention.sel = i; paintMention(); } },
-            },
-            el('span', { class: 'mention-name', text: p.display_name || p.handle }),
-            el('span', { class: 'mention-handle', text: '@' + p.handle })));
-          });
-          ta.setAttribute('aria-controls', listId);
-          ta.setAttribute('aria-activedescendant', listId + '-' + mention.sel);
-          var opt = mentionPop.children[mention.sel];
-          if (opt && typeof opt.scrollIntoView === 'function') opt.scrollIntoView({ block: 'nearest' });
-          var n = mention.items.length;
-          mentionStatus.textContent = n + (n === 1 ? ' person' : ' people') + ' to mention, '
-            + (mention.items[mention.sel].display_name || mention.items[mention.sel].handle) + ' selected';
-        }
-
-        // Remote-only @mention autocomplete, from the people on the remote org.
-        function updateMention(remotePeople) {
-          if (composing || ta.selectionStart !== ta.selectionEnd) { closeMention(); return; }
-          var caret = ta.selectionStart || 0;
-          var mHit = ta.value.slice(0, caret).match(/(?:^|[^A-Za-z0-9_.-])@([A-Za-z0-9_-]*)$/);
-          var people = remotePeople || remoteHandlesForConv(findOrgConv(session, conv.id) || conv, ensureConvState(key).messages || []);
-          if (!mHit || !people.length) { closeMention(); return; }
-          var q = mHit[1].toLowerCase();
-          var matches = people.filter(function (p) {
-            return String(p.handle || '').toLowerCase().indexOf(q) === 0
-              || String(p.display_name || '').toLowerCase().indexOf(q) !== -1;
-          }).slice(0, 8);
-          if (!matches.length) { closeMention(); return; }
-          var prev = mention.open && mention.items[mention.sel] ? mention.items[mention.sel].handle : null;
-          var keep = matches.findIndex(function (p) { return p.handle === prev; });
-          mention = { open: true, items: matches, sel: Math.max(0, keep), start: caret - mHit[1].length, end: caret };
-          paintMention();
-        }
-
-        function pickMention(i) {
-          var p = mention.items[i];
-          if (!p || composing) { closeMention(); return; }
-          // The list may be a step behind the text: pick only what the text at the caret still asks for.
-          var caret = ta.selectionStart || 0;
-          var mHit = ta.value.slice(0, caret).match(/(?:^|[^A-Za-z0-9_.-])@([A-Za-z0-9_-]*)$/);
-          if (!mHit) { closeMention(); return; }
-          var startIdx = caret - mHit[1].length;
-          ta.value = ta.value.slice(0, startIdx) + p.handle + ' ' + ta.value.slice(caret);
-          var at = startIdx + p.handle.length + 1;
-          ta.focus();
-          ta.setSelectionRange(at, at);
-          closeMention();
-          syncComposerUi();
-        }
-
-        function syncComposerUi() {
-          setConvDraft(key, ta.value, true);
-          var curConv = findOrgConv(session, conv.id) || conv;
-          var curSt = ensureConvState(key);
-          var remotePeople = syncComposerWarnings(ta.value, curConv, curSt.messages, warnEl);
-          updateMention(remotePeople);
-          paintExtComposer(key);
-          growSoon();
-        }
-
-        ta.addEventListener('input', syncComposerUi);
-        ta.addEventListener('click', function () { updateMention(); });
-        ta.addEventListener('keyup', function (ev) {
-          if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].indexOf(ev.key) >= 0) updateMention();
-        });
-        ta.addEventListener('compositionstart', function () { composing = true; closeMention(); });
-        ta.addEventListener('compositionend', function () { composing = false; syncComposerUi(); });
-        ta.addEventListener('blur', function () {
-          composing = false;
-          setTimeout(function () { if (root.document.activeElement !== ta) closeMention(); }, 120);
-        });
-        ta.closeMention = closeMention;
-        ta.addEventListener('keydown', function (ev) {
-          if (ev.isComposing || ev.keyCode === 229) return;
-          if (mention.open && !mentionPop.hidden && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-            var n = mention.items.length;
-            if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
-              ev.preventDefault();
-              mention.sel = (mention.sel + (ev.key === 'ArrowDown' ? 1 : -1) + n) % n;
-              paintMention();
+            if (curSt.hasNewer) {
+              curSt.atTail = true;
+              refreshOpenThread(session, conv.id, true, null, true);
               return;
             }
-            if ((ev.key === 'Enter' || ev.key === 'Tab') && !ev.shiftKey) { ev.preventDefault(); pickMention(mention.sel); return; }
-            if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeMention(); return; }
+            newPill.hidden = true;
+            scroller.scrollTop = scroller.scrollHeight;
+            curSt.atTail = true;
+            maybeMarkActiveRemoteRead();
+          },
+        });
+        var scroller = el('div', { class: 'messages ext-thread-scroll' }, olderBar, msgList, newPill);
+        scroller.addEventListener('scroll', function () {
+          var curSt = ensureConvState(key);
+          if (scroller.clientHeight > 0 && scroller.getClientRects().length) {
+            curSt.atTail = atBottom(scroller);
+            if (!curSt.atTail) curSt.pendingSnapBottom = false;   // the reader scrolled away: no snap later
           }
-          if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
-            ev.preventDefault();
-            closeMention();
-            if (ensureConvState(key).inFlight) return;
-            compSection.requestSubmit();
-            return;
-          }
-          // ArrowUp at the very start of the box walks into the thread, to the newest message.
-          if (ev.key === 'ArrowUp' && !ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey
-              && ta.selectionStart === 0 && ta.selectionEnd === 0) {
-            var rows = msgList.querySelectorAll('.msg[data-ext-msg-id][tabindex]');
-            if (rows.length) { ev.preventDefault(); rows[rows.length - 1].focus(); }
+          if (!curSt.hasNewer && curSt.atTail) {
+            if (curSt.newCount > 0) {
+              curSt.newCount = 0;
+              newPill.hidden = true;
+            }
+            maybeMarkActiveRemoteRead();
           }
         });
 
-        compSection = el('form', { class: 'composer ext-composer' },
-          replyBar,
-          stagedStrip,
-          fitChip,
-          mentionPop,
-          warnEl,
-          ta,
-          mentionStatus,
-          fileIn,
-          el('div', { class: 'composer-row' },
-            el('div', { class: 'composer-left' }, attachTip, hintEl),
-            el('div', { class: 'composer-right' }, sendBtn)),
-          uploadErr,
-          sendErr
-        );
-        compSection.addEventListener('submit', function (ev) {
-          ev.preventDefault();
-          closeMention();                  // Send by button or keys: the list never outlives the message
-          var curSt = ensureConvState(key);
-          var bodyText = ta.value;
-          if (extSendBlocked(key, bodyText)) return;
-          // The exact staged files go with this message, or the message does not go: never without them.
-          var sentFiles = stagedFor(key).slice();
-          if ((convDrafts.get(key) || '') !== bodyText) setConvDraft(key, bodyText, true);
-          var sentDraftVer = convDraftVer.get(key) || 0;
-          var sentReplyVer = convReplyVer.get(key) || 0;
-          var rTo = convReplyTo.get(key);
-          var reqBody = rTo ? { body: bodyText, reply_to: rTo.id } : { body: bodyText };
-          if (sentFiles.length) reqBody.attachment_ids = sentFiles.map(function (i) { return i.attachment.id; });
-          var myAuthGen = authGen;
-          var gen = session.workerGen;
-          curSt.inFlight = true;
-          curSt.inFlightDraftVer = sentDraftVer;
-          curSt.inFlightReplyVer = sentReplyVer;
-          curSt.inFlightText = bodyText;
-          curSt.sendErrMsg = '';
-          curSt.attachNote = '';
-          sendErr.hidden = true;
-          paintExtComposer(key);
-          workerCall(session, {
-            type: 'request',
-            method: 'POST',
-            path: '/api/v1/conversations/' + conv.id + '/messages',
-            body: reqBody,
-          }).then(function (res) {
-            if (!isSessionCurrent(session, myAuthGen, gen) || session.status !== 'signed_in') return;
-            var doneSt = ensureConvState(key);
-            doneSt.inFlight = false;
-            doneSt.inFlightDraftVer = 0;
-            doneSt.inFlightReplyVer = 0;
-            doneSt.inFlightText = '';
-            var mounted = findMountedComposer(key);
-            if (!res || !res.ok) {
-              var errText = (res && res.data && res.data.message) || 'Message failed to send.';
-              doneSt.sendErrMsg = errText;
+        var compSection = null;
+        if (conv.read_only) {
+          // Home's read-only note (who can write, or why not), for the guest the viewer is on that org (Task #352).
+          var LBro = root.LyraBoard;
+          var roNote = LBro && LBro.readOnlyNote ? LBro.readOnlyNote(conv, session.me && (session.me.principal_id != null ? session.me.principal_id : session.me.id)) : '';
+          compSection = el('p', { class: 'read-only muted', text: (roNote || 'Read only.') + ' (' + session.org.memo_name + ')' });
+        } else {
+          // Task #335: the local composer's markup and classes (one row that grows, the route hint on the left, Send
+          // on the right), with the joined-org classes kept for its own styling and tests.
+          var replyBar = el('div', { class: 'reply-to ext-reply-bar', hidden: true });
+          var listId = 'ext-mention-list';
+          var mentionPop = el('ul', { id: listId, class: 'mention-pop ext-mention-pop', role: 'listbox',
+            'aria-label': 'Mention someone on ' + session.org.memo_name, hidden: true });
+          var mentionStatus = el('span', { class: 'sr-only', 'aria-live': 'polite' });
+          var warnEl = el('div', { class: 'ext-warn-banner', hidden: true });
+          var sendErr = el('p', {
+            class: 'error',
+            role: 'alert',
+            hidden: !st.sendErrMsg,
+            text: st.sendErrMsg || '',
+          });
+          var ta = el('textarea', {
+            rows: '1',
+            'aria-label': 'Message',
+            'aria-keyshortcuts': 'Control+Enter Meta+Enter',
+            placeholder: 'Message ' + session.org.memo_name + ' as ' + session.org.username + '...',
+            value: convDrafts.get(key) || '',
+          });
+          var canWake = session.me && session.me.can_message_agents;
+          var hintEl = el('span', {
+            class: 'route-hint ext-route-hint',
+            text: canWake
+              ? 'Remote chat: your messages can wake remote agents here.'
+              : 'Remote chat: your messages are saved without waking remote agents.',
+          });
+          var sendBtn = el('button', { type: 'submit', class: 'primary solid', 'data-tip': 'Send (Ctrl+Enter)', text: 'Send',
+            disabled: extSendBlocked(key, convDrafts.get(key) || '') });
+          // Task #341: Home's paperclip, staged strip and short-keyboard summary line, for files sent straight to the org.
+          var fileIn = el('input', { type: 'file', class: 'ext-files', accept: EXT_UPLOAD_ACCEPT, multiple: true, hidden: true });
+          var attachBtn = el('button', { type: 'button', class: 'icon-btn attach-btn ext-attach-btn', 'aria-label': 'Attach images or files' },
+            paperclipSvg());
+          var attachTip = el('span', { class: 'tip ext-attach-tip', 'data-tip': 'Attach images or files' }, attachBtn);
+          var stagedStrip = el('div', { class: 'staged-strip image-strip ext-staged', 'aria-live': 'polite' });
+          var fitChip = el('p', { class: 'compose-fit ext-compose-fit', hidden: true });
+          var uploadErr = el('p', { class: 'error ext-upload-error', role: 'status', hidden: true });
+          attachBtn.addEventListener('click', function () {
+            if (attachBtn.getAttribute('aria-disabled') === 'true') return;
+            fileIn.click();
+          });
+          fileIn.addEventListener('change', function () {
+            var picked = Array.from(fileIn.files || []);
+            fileIn.value = '';
+            if (picked.length && sessions.get(session.org.id) === session) stageExtFiles(session, conv.id, key, picked);
+          });
+          // Send keeps the message box focused, so a phone keyboard stays open between messages (as on Home).
+          sendBtn.addEventListener('pointerdown', function (ev) {
+            if (root.document.activeElement === ta) ev.preventDefault();
+          });
+          var mention = { open: false, items: [], sel: 0, start: 0, end: 0 };
+          var composing = false;
+          var growFrame = 0;
+
+          syncComposerWarnings(ta.value, findOrgConv(session, conv.id) || conv, st.messages, warnEl);
+
+          function growSoon() {
+            if (!growFrame) growFrame = root.requestAnimationFrame(function () { growFrame = 0; growExtTa(ta); });
+          }
+
+          function closeMention() {
+            if (!mention.open && mentionPop.hidden) return;
+            mention = { open: false, items: [], sel: 0, start: 0, end: 0 };
+            paintMention();
+          }
+
+          function paintMention() {
+            clearNode(mentionPop);
+            mentionPop.hidden = !mention.open;
+            if (!mention.open) {
+              ta.removeAttribute('aria-activedescendant');
+              ta.removeAttribute('aria-controls');
+              mentionStatus.textContent = '';
+              return;
+            }
+            mention.items.forEach(function (p, i) {
+              mentionPop.append(el('li', {
+                id: listId + '-' + i, role: 'option', class: 'mention-item', 'aria-selected': String(i === mention.sel),
+                'data-handle': p.handle,
+                onpointerdown: function (ev) { ev.preventDefault(); pickMention(i); },
+                onmousemove: function () { if (mention.sel !== i) { mention.sel = i; paintMention(); } },
+              },
+              el('span', { class: 'mention-name', text: p.display_name || p.handle }),
+              el('span', { class: 'mention-handle', text: '@' + p.handle })));
+            });
+            ta.setAttribute('aria-controls', listId);
+            ta.setAttribute('aria-activedescendant', listId + '-' + mention.sel);
+            var opt = mentionPop.children[mention.sel];
+            if (opt && typeof opt.scrollIntoView === 'function') opt.scrollIntoView({ block: 'nearest' });
+            var n = mention.items.length;
+            mentionStatus.textContent = n + (n === 1 ? ' person' : ' people') + ' to mention, '
+              + (mention.items[mention.sel].display_name || mention.items[mention.sel].handle) + ' selected';
+          }
+
+          // Remote-only @mention autocomplete, from the people on the remote org.
+          function updateMention(remotePeople) {
+            if (composing || ta.selectionStart !== ta.selectionEnd) { closeMention(); return; }
+            var caret = ta.selectionStart || 0;
+            var mHit = ta.value.slice(0, caret).match(/(?:^|[^A-Za-z0-9_.-])@([A-Za-z0-9_-]*)$/);
+            var people = remotePeople || remoteHandlesForConv(findOrgConv(session, conv.id) || conv, ensureConvState(key).messages || []);
+            if (!mHit || !people.length) { closeMention(); return; }
+            var q = mHit[1].toLowerCase();
+            var matches = people.filter(function (p) {
+              return String(p.handle || '').toLowerCase().indexOf(q) === 0
+                || String(p.display_name || '').toLowerCase().indexOf(q) !== -1;
+            }).slice(0, 8);
+            if (!matches.length) { closeMention(); return; }
+            var prev = mention.open && mention.items[mention.sel] ? mention.items[mention.sel].handle : null;
+            var keep = matches.findIndex(function (p) { return p.handle === prev; });
+            mention = { open: true, items: matches, sel: Math.max(0, keep), start: caret - mHit[1].length, end: caret };
+            paintMention();
+          }
+
+          function pickMention(i) {
+            var p = mention.items[i];
+            if (!p || composing) { closeMention(); return; }
+            // The list may be a step behind the text: pick only what the text at the caret still asks for.
+            var caret = ta.selectionStart || 0;
+            var mHit = ta.value.slice(0, caret).match(/(?:^|[^A-Za-z0-9_.-])@([A-Za-z0-9_-]*)$/);
+            if (!mHit) { closeMention(); return; }
+            var startIdx = caret - mHit[1].length;
+            ta.value = ta.value.slice(0, startIdx) + p.handle + ' ' + ta.value.slice(caret);
+            var at = startIdx + p.handle.length + 1;
+            ta.focus();
+            ta.setSelectionRange(at, at);
+            closeMention();
+            syncComposerUi();
+          }
+
+          function syncComposerUi() {
+            setConvDraft(key, ta.value, true);
+            var curConv = findOrgConv(session, conv.id) || conv;
+            var curSt = ensureConvState(key);
+            var remotePeople = syncComposerWarnings(ta.value, curConv, curSt.messages, warnEl);
+            updateMention(remotePeople);
+            paintExtComposer(key);
+            growSoon();
+          }
+
+          ta.addEventListener('input', syncComposerUi);
+          ta.addEventListener('click', function () { updateMention(); });
+          ta.addEventListener('keyup', function (ev) {
+            if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].indexOf(ev.key) >= 0) updateMention();
+          });
+          ta.addEventListener('compositionstart', function () { composing = true; closeMention(); });
+          ta.addEventListener('compositionend', function () { composing = false; syncComposerUi(); });
+          ta.addEventListener('blur', function () {
+            composing = false;
+            setTimeout(function () { if (root.document.activeElement !== ta) closeMention(); }, 120);
+          });
+          ta.closeMention = closeMention;
+          ta.addEventListener('keydown', function (ev) {
+            if (ev.isComposing || ev.keyCode === 229) return;
+            if (mention.open && !mentionPop.hidden && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+              var n = mention.items.length;
+              if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+                ev.preventDefault();
+                mention.sel = (mention.sel + (ev.key === 'ArrowDown' ? 1 : -1) + n) % n;
+                paintMention();
+                return;
+              }
+              if ((ev.key === 'Enter' || ev.key === 'Tab') && !ev.shiftKey) { ev.preventDefault(); pickMention(mention.sel); return; }
+              if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeMention(); return; }
+            }
+            if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+              ev.preventDefault();
+              closeMention();
+              if (ensureConvState(key).inFlight) return;
+              compSection.requestSubmit();
+              return;
+            }
+            // ArrowUp at the very start of the box walks into the thread, to the newest message.
+            if (ev.key === 'ArrowUp' && !ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey
+                && ta.selectionStart === 0 && ta.selectionEnd === 0) {
+              var rows = msgList.querySelectorAll('.msg[data-ext-msg-id][tabindex]');
+              if (rows.length) { ev.preventDefault(); rows[rows.length - 1].focus(); }
+            }
+          });
+
+          compSection = el('form', { class: 'composer ext-composer' },
+            replyBar,
+            stagedStrip,
+            fitChip,
+            mentionPop,
+            warnEl,
+            ta,
+            mentionStatus,
+            fileIn,
+            el('div', { class: 'composer-row' },
+              el('div', { class: 'composer-left' }, attachTip, hintEl),
+              el('div', { class: 'composer-right' }, sendBtn)),
+            uploadErr,
+            sendErr
+          );
+          compSection.addEventListener('submit', function (ev) {
+            ev.preventDefault();
+            closeMention();                  // Send by button or keys: the list never outlives the message
+            var curSt = ensureConvState(key);
+            var bodyText = ta.value;
+            if (extSendBlocked(key, bodyText)) return;
+            // The exact staged files go with this message, or the message does not go: never without them.
+            var sentFiles = stagedFor(key).slice();
+            if ((convDrafts.get(key) || '') !== bodyText) setConvDraft(key, bodyText, true);
+            var sentDraftVer = convDraftVer.get(key) || 0;
+            var sentReplyVer = convReplyVer.get(key) || 0;
+            var rTo = convReplyTo.get(key);
+            var reqBody = rTo ? { body: bodyText, reply_to: rTo.id } : { body: bodyText };
+            if (sentFiles.length) reqBody.attachment_ids = sentFiles.map(function (i) { return i.attachment.id; });
+            var myAuthGen = authGen;
+            var gen = session.workerGen;
+            curSt.inFlight = true;
+            curSt.inFlightDraftVer = sentDraftVer;
+            curSt.inFlightReplyVer = sentReplyVer;
+            curSt.inFlightText = bodyText;
+            curSt.sendErrMsg = '';
+            curSt.attachNote = '';
+            sendErr.hidden = true;
+            paintExtComposer(key);
+            workerCall(session, {
+              type: 'request',
+              method: 'POST',
+              path: '/api/v1/conversations/' + conv.id + '/messages',
+              body: reqBody,
+            }).then(function (res) {
+              if (!isSessionCurrent(session, myAuthGen, gen) || session.status !== 'signed_in') return;
+              var doneSt = ensureConvState(key);
+              doneSt.inFlight = false;
+              doneSt.inFlightDraftVer = 0;
+              doneSt.inFlightReplyVer = 0;
+              doneSt.inFlightText = '';
+              var mounted = findMountedComposer(key);
+              if (!res || !res.ok) {
+                var errText = (res && res.data && res.data.message) || 'Message failed to send.';
+                doneSt.sendErrMsg = errText;
+                if (mounted && mounted.sendErr) {
+                  mounted.sendErr.textContent = errText;
+                  mounted.sendErr.hidden = false;
+                }
+                paintExtComposer(key);
+                return;
+              }
+              doneSt.sendErrMsg = '';
+              if (sentFiles.length) {
+                var unsent = stagedFor(key).filter(function (i) { return sentFiles.indexOf(i) < 0; });
+                sentFiles.forEach(dropStaged);
+                if (unsent.length) convStaged.set(key, unsent);
+                else convStaged.delete(key);
+              }
+              if ((convDraftVer.get(key) || 0) === sentDraftVer && (convDrafts.get(key) || '') === bodyText) {
+                setConvDraft(key, '', true);
+                if (mounted) {
+                  if (mounted.ta) {
+                    mounted.ta.value = '';
+                    growExtTa(mounted.ta);
+                  }
+                  if (mounted.warnEl) {
+                    mounted.warnEl.hidden = true;
+                    mounted.warnEl.textContent = '';
+                  }
+                  if (mounted.ta && mounted.ta.closeMention) mounted.ta.closeMention();
+                }
+              }
+              if ((convReplyVer.get(key) || 0) === sentReplyVer) {
+                setConvReply(key, null);
+              }
+              if (mounted && mounted.sendErr) mounted.sendErr.hidden = true;
+              paintExtComposer(key);
+              if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === conv.id) {
+                renderOpenThread();
+                refreshOpenThread(session, conv.id, true);
+              }
+            }).catch(function () {
+              if (!isSessionCurrent(session, myAuthGen, gen) || session.status !== 'signed_in') return;
+              var failSt = ensureConvState(key);
+              failSt.inFlight = false;
+              failSt.inFlightDraftVer = 0;
+              failSt.inFlightReplyVer = 0;
+              failSt.inFlightText = '';
+              failSt.sendErrMsg = 'Message failed to send.';
+              var mounted = findMountedComposer(key);
               if (mounted && mounted.sendErr) {
-                mounted.sendErr.textContent = errText;
+                mounted.sendErr.textContent = 'Message failed to send.';
                 mounted.sendErr.hidden = false;
               }
               paintExtComposer(key);
-              return;
-            }
-            doneSt.sendErrMsg = '';
-            if (sentFiles.length) {
-              var unsent = stagedFor(key).filter(function (i) { return sentFiles.indexOf(i) < 0; });
-              sentFiles.forEach(dropStaged);
-              if (unsent.length) convStaged.set(key, unsent);
-              else convStaged.delete(key);
-            }
-            if ((convDraftVer.get(key) || 0) === sentDraftVer && (convDrafts.get(key) || '') === bodyText) {
-              setConvDraft(key, '', true);
-              if (mounted) {
-                if (mounted.ta) {
-                  mounted.ta.value = '';
-                  growExtTa(mounted.ta);
-                }
-                if (mounted.warnEl) {
-                  mounted.warnEl.hidden = true;
-                  mounted.warnEl.textContent = '';
-                }
-                if (mounted.ta && mounted.ta.closeMention) mounted.ta.closeMention();
-              }
-            }
-            if ((convReplyVer.get(key) || 0) === sentReplyVer) {
-              setConvReply(key, null);
-            }
-            if (mounted && mounted.sendErr) mounted.sendErr.hidden = true;
-            paintExtComposer(key);
-            if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === conv.id) {
-              renderOpenThread();
-              refreshOpenThread(session, conv.id, true);
-            }
-          }).catch(function () {
-            if (!isSessionCurrent(session, myAuthGen, gen) || session.status !== 'signed_in') return;
-            var failSt = ensureConvState(key);
-            failSt.inFlight = false;
-            failSt.inFlightDraftVer = 0;
-            failSt.inFlightReplyVer = 0;
-            failSt.inFlightText = '';
-            failSt.sendErrMsg = 'Message failed to send.';
-            var mounted = findMountedComposer(key);
-            if (mounted && mounted.sendErr) {
-              mounted.sendErr.textContent = 'Message failed to send.';
-              mounted.sendErr.hidden = false;
-            }
-            paintExtComposer(key);
+            });
           });
-        });
-      }
+        }
 
-      box.append(accent, head, drawerEl, scroller, compSection);
+        shellNodes = [accent, head, strip, pinBar, searchBar, drawerEl, scroller, compSection];
+      } catch (err) {
+        if (root.console) root.console.error('Joined Org chat could not be drawn', err);
+        releaseExtThread(box.dataset.threadKey);
+        delete box.dataset.threadKey;
+        box._session = null;
+        clearNode(box);
+        box.append(el('div', { class: 'ext-thread-error', role: 'alert' },
+          el('p', { text: 'This chat could not be shown.' }),
+          el('button', { type: 'button', class: 'quiet', text: 'Try again', onclick: function () { renderOpenThread(); } })));
+        return;
+      }
+      clearNode(box);
+      box.dataset.threadKey = key;
+      box._session = session;
+      box.append.apply(box, shellNodes);
       watchExtTa(box.querySelector('.ext-composer textarea'));
+      // A chat opens with search closed (as on Home); the search bar built above bound a fresh state.
+      var fresh = st.search;
+      st.search = null;
+      if (fresh) cancelExtSearch(fresh);
+      extSearchState(key).ctx = fresh && fresh.ctx;
+      loadExtPins(session, conv.id);
     }
 
     // Update dynamic regions without rebuilding outer shell
-    var ctxEl = box.querySelector('.ext-thread-context');
-    if (ctxEl) ctxEl.textContent = session.org.memo_name + ' · as ' + session.org.username;
+    paintExtHeader(box, session, conv, key);
+    paintExtStrip(box, session, conv, key);
+    paintExtPins(box, session, conv, key);
+    paintExtSearch(key);
     var taEl = box.querySelector('.ext-composer textarea');
     if (taEl) taEl.placeholder = 'Message ' + session.org.memo_name + ' as ' + session.org.username + '...';
     var hintElNow = box.querySelector('.ext-composer .ext-route-hint');
@@ -4878,33 +5745,7 @@
     if (drawerNode) {
       var drawerHadFocus = drawerNode.contains(root.document.activeElement);
       clearNode(drawerNode);
-      if (st.drawer === 'pins') {
-        drawerNode.hidden = false;
-        drawerNode.append(el('div', { class: 'ext-drawer-head' },
-          el('span', { text: 'Pinned messages' }),
-          el('button', { type: 'button', class: 'quiet', text: 'Close', onclick: function () { st.drawer = ''; renderOpenThread(); } })
-        ));
-        if (st.pinsError) {
-          drawerNode.append(el('div', { class: 'fed-form-actions ext-drawer-error' },
-            el('span', { class: 'muted', role: 'alert', text: st.pinsError }),
-            el('button', {
-              type: 'button',
-              class: 'quiet',
-              text: 'Retry',
-              onclick: function () { loadPinsDrawer(session, conv.id); },
-            })
-          ));
-        } else if (!st.pins) drawerNode.append(el('span', { class: 'muted', text: 'Loading pins...' }));
-        else if (!st.pins.length) drawerNode.append(el('span', { class: 'muted', text: 'No pinned messages.' }));
-        else st.pins.forEach(function (pin) {
-          var pm = pin.message || {};
-          drawerNode.append(el('div', { class: 'ext-pin-item' },
-            el('strong', { text: '#' + pm.id + ' ' + ((pm.sender && pm.sender.display_name) || '') }),
-            el('span', { text: pm.excerpt || '' })
-          ));
-        });
-        if (drawerHadFocus) { var dc1 = drawerNode.querySelector('.ext-drawer-head button'); if (dc1) dc1.focus({ preventScroll: true }); }
-      } else if (st.drawer === 'timeline') {
+      if (st.drawer === 'timeline') {
         drawerNode.hidden = false;
         drawerNode.append(el('div', { class: 'ext-drawer-head' },
           el('span', { text: 'Execution timeline' }),
@@ -4941,7 +5782,10 @@
     var listNode = box.querySelector('.ext-msg-list');
     var scrollerNode = box.querySelector('.ext-thread-scroll');
     if (o.jumpMid) st.jump = { id: Number(o.jumpMid), at: Date.now(), cardIndex: null };
+    // Task #353: the chat's comments controller exists before rows are drawn, so new rows get their stacks.
+    if (root.LyraComments && extCommentsSupported(session)) extCommentsFor(session, conv, key);
     if (listNode) patchMessageListDom(listNode, session, conv, st);
+    if (listNode) ensureExtComments(box, session, conv, key);
 
     var pillNode = box.querySelector('.ext-new-pill');
     if (pillNode) {
@@ -5070,7 +5914,10 @@
         st.drawer = 'timeline';
         loadTimelineDrawer(session, tlTaskId, convId);
       }
-      if (box && !alreadyActive) delete box.dataset.threadKey;
+      if (box && !alreadyActive) {
+        releaseExtThread(box.dataset.threadKey);    // the outgoing chat's search and overlays end before its key goes
+        delete box.dataset.threadKey;
+      }
       markUserActivity();
       renderChatsSidebar();
       if (jumpMid && st.messages.some(function (m) { return m.id === jumpMid; })) {
@@ -5124,6 +5971,7 @@
     closeExtMenu(false);
     unwatchExtTa();
     if (!activeThread) return;
+    releaseExtThread(convKey(activeThread.orgId, activeThread.convId));   // its search, pins list, drawer and menus
     activeThread = null;
     var box = root.document.getElementById('ext-thread-view');
     var convView = box ? box.closest('.conv-view') : null;
@@ -5192,6 +6040,7 @@
     projectScope = 'mine';
     collapsedProjOrgs.clear();
     activeJoinedProject = null;
+    dropJoinedDetail(null);
     joinedProjectView = 'list';
     joinedProjectStatusFilter = 'all';
     joinedTaskStatusFilter = 'all';
@@ -5217,6 +6066,8 @@
     avatarEditOrgId = null;
     avatarEditNotice = { orgId: null, text: '', error: '' };
     removeConfirmOrgId = null;
+    cancelExtSearchFor(null);
+    teardownExtOverlays();                          // nothing of a joined chat stays above the sign-in screen
     convMsgs.forEach(function (v) { if (v.pendingRxIds) v.pendingRxIds.clear(); });
     convMsgs.clear();
     dropExtRx(null);
@@ -5264,6 +6115,12 @@
     ['pointerdown', 'keydown', 'focus'].forEach(function (evName) {
       root.addEventListener(evName, markUserActivity, { passive: true });
     });
+    root.document.addEventListener('keydown', onExtKeys);    // Task #352: f, Ctrl/Cmd+F and m in a joined chat
+    root.document.addEventListener('pointerdown', onExtOutsidePress);
+    root.document.addEventListener('selectionchange', onExtSelectionChange);   // Task #353: the phone comment pill
+    // Home's header takes its phone form below 640px (members from the subtitle): repaint the open chat's header.
+    var phoneMq = root.matchMedia ? root.matchMedia('(width < 640px)') : null;
+    if (phoneMq && phoneMq.addEventListener) phoneMq.addEventListener('change', function () { if (activeThread) renderOpenThread(); });
     var extBox = root.document.getElementById('ext-orgs-sidebar');
     if (extBox) {
       extBox.addEventListener('keydown', function (ev) {

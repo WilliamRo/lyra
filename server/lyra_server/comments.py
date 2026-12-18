@@ -4,7 +4,7 @@ from .db import loads
 from .events import ApiError
 from .guest_redact import reject_secrets
 from .guest_tokens import guest_not_found
-from .guests import guest_one_way, human_dm_peer_status
+from .guests import guest_conv_allowed, guest_one_way, human_dm_peer_status
 from .messaging import _extract_mentions
 
 MAX_QUOTE_CHARS = 500
@@ -330,7 +330,35 @@ class CommentsMixin:
         by_thread[tid]['unread_count'] += 1
     return ordered
 
-  def create_comment_thread(self, actor, parent_mid, data):
+  # --- Task #353: a Guest API caller (a Home's guest shell) ---------------------------------------------------------
+  # Its session is checked first (401 once revoked, even mid-request), then its grant: a chat it may not see answers
+  # exactly as an id that does not exist (404 not_found), so nothing tells them apart. Writes then take its posting
+  # rules (one-way chats, the read-and-post ceiling) and, for a new message only, the Guest message limits, which
+  # count comment messages with chat messages (source 'guest_api'). Its comments are queued like its messages.
+
+  def _guest_api_input(self, data):
+    if data.get('mode') not in (None, 'queue') or data.get('awaiting_owner'):
+      raise ApiError(422, 'bad_body', 'guest comments are queued: mode and awaiting_owner are not accepted')
+    ids = data.get('attachment_ids')
+    if ids is not None:
+      from .attachments import shell_attachment_limits
+      limit = shell_attachment_limits(self.settings)['max_attachments_per_message']
+      if not isinstance(ids, list) or len(ids) > limit:
+        raise ApiError(422, 'bad_attachment_ids', 'expected a list of attachment IDs within the limit')
+
+  def _guest_api_scope(self, c, actor, conv, *, write):
+    if 'shell_session_hash' in actor.keys():
+      self.guest_shell_session_now(c, actor)
+    else:
+      self.guest_ceiling_now(c, actor)
+    if conv is None or not guest_conv_allowed(c, actor['id'], conv['id']):
+      raise guest_not_found()
+    if write:
+      self.require_guest_post_chat(c, actor, conv['id'])
+
+  def create_comment_thread(self, actor, parent_mid, data, *, source=None):
+    if source:
+      self._guest_api_input(data)
     quote_text = _clean_quote(data.get('quote_text'))
     reject_secrets(quote_text)
     anchor_kind = _clean_anchor_kind(data.get('anchor_kind'))
@@ -345,8 +373,10 @@ class CommentsMixin:
     with self.db.tx() as c:
       parent_msg = c.execute('SELECT * FROM messages WHERE id=?', (parent_mid,)).fetchone()
       if not parent_msg:
-        raise ApiError(404, 'no_message', 'unknown message')
+        raise guest_not_found() if source else ApiError(404, 'no_message', 'unknown message')
       conv = c.execute('SELECT * FROM conversations WHERE id=?', (parent_msg['conversation_id'],)).fetchone()
+      if source:
+        self._guest_api_scope(c, actor, conv, write=True)
       self._require_comment_conv(c, actor, conv, write=True)
       if parent_msg['comment_thread_id'] is not None:
         raise ApiError(422, 'nested_comment_unsupported', 'comments cannot be nested inside another comment thread')
@@ -371,6 +401,8 @@ class CommentsMixin:
             'duplicate': True,
           }
 
+      if source:
+        self._check_guest_post_limits(c, actor, conv['id'], now)   # a new message only (a replay returned above)
       existing_count = c.execute('SELECT COUNT(*) FROM comment_threads WHERE parent_message_id=?',
                                  (parent_mid,)).fetchone()[0]
       if existing_count >= MAX_THREADS_PER_PARENT:
@@ -415,29 +447,34 @@ class CommentsMixin:
       tid = cur.lastrowid
       thread_row = c.execute('SELECT * FROM comment_threads WHERE id=?', (tid,)).fetchone()
       res = self._send_in_tx(
-        c, actor, body=body, mode=data.get('mode'), client_msg_id=client_msg_id,
+        c, actor, body=body, mode='queue' if source else data.get('mode'), client_msg_id=client_msg_id,
         attachment_ids=attachment_ids, client_sent_at=data.get('client_sent_at'),
-        awaiting_owner=data.get('awaiting_owner', False),
+        awaiting_owner=False if source else data.get('awaiting_owner', False),
         conv=conv, comment_thread_id=tid, comment_op='thread_created',
         comment_target_override=target_override, parent_msg=parent_msg, thread_row=thread_row, now=now,
+        **({'source': source} if source else {}),
       )
       summary = self.comment_thread_summary(c, tid)
     return {'thread': summary, **self._finish_send(res)}
 
-  def get_comment_thread(self, actor, tid, *, include_all=False):
+  def get_comment_thread(self, actor, tid, *, include_all=False, guest_api=False):
     with self.db.lock:
       c = self.db.conn
       thread_row = c.execute('SELECT * FROM comment_threads WHERE id=?', (tid,)).fetchone()
       if not thread_row:
-        raise ApiError(404, 'no_comment_thread', 'unknown comment thread')
+        raise guest_not_found() if guest_api else ApiError(404, 'no_comment_thread', 'unknown comment thread')
       conv = c.execute('SELECT * FROM conversations WHERE id=?', (thread_row['conversation_id'],)).fetchone()
+      if guest_api:
+        self._guest_api_scope(c, actor, conv, write=False)
       self._require_comment_conv(c, actor, conv, write=False, include_all=include_all)
       summary = self.comment_thread_summary(c, tid)
       mids = [r[0] for r in c.execute('SELECT id FROM messages WHERE comment_thread_id=? ORDER BY id ASC',
                                       (tid,)).fetchall()]
       return {'thread': summary, 'messages': self.message_views(mids, c=c, viewer=actor)}
 
-  def post_comment_message(self, actor, tid, data):
+  def post_comment_message(self, actor, tid, data, *, source=None):
+    if source:
+      self._guest_api_input(data)
     raw_reply = data.get('reply_to_id')
     if raw_reply is not None and (type(raw_reply) is not int or raw_reply <= 0):
       raise ApiError(422, 'bad_reply_target', 'reply_to_id must be a positive integer')
@@ -446,8 +483,10 @@ class CommentsMixin:
     with self.db.tx() as c:
       thread_row = c.execute('SELECT * FROM comment_threads WHERE id=?', (tid,)).fetchone()
       if not thread_row:
-        raise ApiError(404, 'no_comment_thread', 'unknown comment thread')
+        raise guest_not_found() if source else ApiError(404, 'no_comment_thread', 'unknown comment thread')
       conv = c.execute('SELECT * FROM conversations WHERE id=?', (thread_row['conversation_id'],)).fetchone()
+      if source:
+        self._guest_api_scope(c, actor, conv, write=True)
       self._require_comment_conv(c, actor, conv, write=True)
       parent_msg = c.execute('SELECT * FROM messages WHERE id=?',
                              (thread_row['parent_message_id'],)).fetchone()
@@ -458,9 +497,14 @@ class CommentsMixin:
             or rm['comment_thread_id'] not in (tid, None)
             or (rm['comment_thread_id'] is None and rm['id'] != thread_row['parent_message_id'])):
           raise ApiError(422, 'bad_reply_target', 'reply_to_id must belong to this comment thread')
+      # A replay of a message already sent (same client_msg_id) changes nothing here and is not charged: the send
+      # below returns it (or refuses different content) before any limit or default-target update.
+      cmid = data.get('client_msg_id')
+      replay = bool(cmid) and c.execute('SELECT 1 FROM messages WHERE sender_id=? AND client_msg_id=?',
+                                        (actor['id'], str(cmid)[:64])).fetchone() is not None
       guest_no_agents = actor['kind'] == 'guest' and not self.guest_can_message_agents(c, actor['id'])
       target_override = (
-        None if guest_no_agents
+        None if guest_no_agents or replay
         else self._parse_target_override(c, conv, actor, data.get('target_principal_id'))
       )
       if target_override is not None and conv['kind'] in ('project', 'task') and actor['kind'] in ('owner', 'guest'):
@@ -468,20 +512,23 @@ class CommentsMixin:
         if not mentions:
           c.execute('UPDATE comment_threads SET default_target_id=? WHERE id=?', (target_override['id'], tid))
           thread_row = c.execute('SELECT * FROM comment_threads WHERE id=?', (tid,)).fetchone()
+      if source and not replay:
+        self._check_guest_post_limits(c, actor, conv['id'], now)
 
       res = self._send_in_tx(
-        c, actor, body=body, mode=data.get('mode'), client_msg_id=data.get('client_msg_id'),
+        c, actor, body=body, mode='queue' if source else data.get('mode'), client_msg_id=data.get('client_msg_id'),
         reply_to_id=raw_reply, attachment_ids=data.get('attachment_ids'),
         client_sent_at=data.get('client_sent_at'),
-        awaiting_owner=data.get('awaiting_owner', False),
+        awaiting_owner=False if source else data.get('awaiting_owner', False),
         conv=conv, comment_thread_id=tid, comment_op='message',
         comment_target_override=target_override, parent_msg=parent_msg, thread_row=thread_row, now=now,
+        **({'source': source} if source else {}),
       )
       summary = self.comment_thread_summary(c, tid)
     result = self._finish_send(res)
     return result if result.get('suppressed') else {'thread': summary, **result}
 
-  def set_comment_thread_dismissed(self, actor, tid, dismissed):
+  def set_comment_thread_dismissed(self, actor, tid, dismissed, *, source=None):
     if type(dismissed) is not bool:
       raise ApiError(422, 'bad_dismissed', 'dismissed must be a boolean')
     now = self.now()
@@ -489,8 +536,10 @@ class CommentsMixin:
     with self.db.tx() as c:
       thread_row = c.execute('SELECT * FROM comment_threads WHERE id=?', (tid,)).fetchone()
       if not thread_row:
-        raise ApiError(404, 'no_comment_thread', 'unknown comment thread')
+        raise guest_not_found() if source else ApiError(404, 'no_comment_thread', 'unknown comment thread')
       conv = c.execute('SELECT * FROM conversations WHERE id=?', (thread_row['conversation_id'],)).fetchone()
+      if source:
+        self._guest_api_scope(c, actor, conv, write=True)
       self._require_comment_conv(c, actor, conv, write=True)
       if actor['kind'] == 'guest' and thread_row['created_by'] != actor['id']:
         raise ApiError(403, 'forbidden', 'guests may only dismiss or reopen comment threads they created')

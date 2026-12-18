@@ -581,7 +581,9 @@
       var unread = active.reduce(function (n, c) { return n + ownerUnread(c, o.view); }, 0);
       var mentions = active.reduce(function (n, c) { return n + (c.unread_mention_count || 0); }, 0);
       var taskQuestions = active.reduce(function (n, c) { return n + ownerOpenQuestions(c); }, 0);
-      var node = { ...page, conv: pc, project: p, unread: unread, mentions: mentions, taskQuestions: taskQuestions,
+      // New messages in task chats that mention no one (Task #352: rolled up on a collapsed project like unread).
+      var quiet = active.reduce(function (n, c) { return n + (ownerUnread(c, o.view) ? 0 : (c.unread_count || 0)); }, 0);
+      var node = { ...page, conv: pc, project: p, unread: unread, mentions: mentions, taskQuestions: taskQuestions, quiet: quiet,
                    at: Math.max(lastAt(pc), active.length ? lastAt(active[0]) : 0) };
       if (pc.pinned) pinned[pc.id] = node; else nodes.push(node);
     });

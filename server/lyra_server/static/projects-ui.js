@@ -309,6 +309,19 @@ function detailTaskKey(task) {
   return [task.id, task.version, task.updated_at, task.current_work?.id, task.history_count].join(':');
 }
 
+// Task #353: a joined project's full read (made by federation.js from its org) in this detail shape, once per read.
+const joinedDetailShapes = new WeakMap();
+function joinedDetailObj(d) {
+  if (!d) return null;
+  let o = joinedDetailShapes.get(d);
+  if (!o || o.loaded !== !!d.project || o.error !== d.error) {
+    o = { key: d.key, tasks: d.project ? new Map((d.project.tasks || []).map(t => [detailTaskKey(t), t])) : null,
+      error: d.error, loaded: !!d.project };
+    joinedDetailShapes.set(d, o);
+  }
+  return o;
+}
+
 function projectDetailsFor(project) {
   if (!project?.tasks.some(t => !('description' in t)) || currentTab() !== 'projects') return null;
   const key = JSON.stringify([project.id, project.access, project.tasks.map(detailTaskKey)]);
@@ -531,7 +544,7 @@ function paintProjects(passive = false) {
     list.append(fed.buildJoinedList(PROJECT_STATES));
     activeProj = fed.active?.project || null;
     detailCtx = fed.active?.ctx || null;
-    detailObj = null;
+    detailObj = joinedDetailObj(fed.active?.detail);
   } else {
     list.append(
       h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter projects by status' },
@@ -712,14 +725,15 @@ function renderProjectDetail(p, detail, ctx) {
     saveView();
   }
   const list = h('div', { class: 'tasks' });
-  if (!joined && detail?.error) list.append(h('p', { class: 'muted' }, detail.error + ' ',
+  // A joined project's detail is read from its org (Task #353); Retry reads it again there.
+  if (detail?.error) list.append(h('p', { class: 'muted' }, detail.error + ' ',
     h('button', { type: 'button', class: 'quiet', onclick: () => {
-      projectDetails = null;
+      if (joined) ctx.onRetryDetail?.(); else projectDetails = null;
       renderProjects();
     } }, 'Retry')));
   if (!tasks.length) list.append(h('p', { class: 'list-empty', text: (p.tasks || []).length ? 'No tasks with this status.' : 'No tasks yet.' }));
   for (const stub of items) {
-    const full = !joined ? detail?.tasks?.get(detailTaskKey(stub)) : null;
+    const full = detail?.tasks?.get(detailTaskKey(stub)) || null;
     const t = full ? { ...stub, description: full.description, current_work: full.current_work } : stub;
     const thread = B.isThread(t);
     const statusSel = readOnly ? h('span', { class: 'pill ' + taskStatusCls(t.status), text: taskStatusLabel(t) }) : taskStatusSelect(p, t, { 'data-focus': `task-status-${t.id}` });

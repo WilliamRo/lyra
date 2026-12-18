@@ -110,6 +110,14 @@
     var canPin = false;
     var open = false;
     var page = 1;
+    var destroyed = false;
+    // Every listener this bar adds (some on shared nodes: the popover, the backdrop, document, window) is undone by
+    // destroy(), so a bar that goes away (a joined org's chat closing) leaves nothing behind (Task #352).
+    var undo = [];
+    function on(target, type, fn) {
+      target.addEventListener(type, fn);
+      undo.push(function () { target.removeEventListener(type, fn); });
+    }
 
     function getPlainExcerpt(pin) {
       var raw = pin && pin.message ? pin.message.excerpt : '';
@@ -261,7 +269,7 @@
 
       var head = el(doc, 'div', 'pinned-pop-head');
       var title = el(doc, 'h3', 'pinned-pop-title', 'Pinned messages');
-      title.id = 'pinned-popover-title';
+      title.id = o.titleId || 'pinned-popover-title';   // a second bar (a joined org's chat) names its own
       var countMeta = el(doc, 'span', 'pinned-pop-meta tnum muted', pins.length + '/' + limit);
       var closeBtn = el(doc, 'button', 'icon-btn pinned-pop-close');
       closeBtn.type = 'button';
@@ -290,7 +298,7 @@
         var meta = el(doc, 'div', 'pinned-row-meta');
         meta.appendChild(el(doc, 'strong', 'pinned-row-sender', senderName));
         var ts = pin.message && pin.message.created_at;
-        if (ts) {
+        if (typeof ts === 'number' && isFinite(ts) && ts > 0) {
           var tm = el(doc, 'time', 'pinned-row-time', getShortTime(ts));
           tm.setAttribute('datetime', new Date(ts * 1000).toISOString());
           var ft = getFullTime(ts);
@@ -360,7 +368,7 @@
     }
 
     function openPopover() {
-      if (!popover || pins.length < 2) return;
+      if (destroyed || !popover || pins.length < 2) return;
       if (typeof o.onBeforeOpen === 'function') o.onBeforeOpen();
       page = 1;
       open = true;
@@ -425,6 +433,7 @@
     }
 
     function setPins(list, meta) {
+      if (destroyed) return;
       var m = meta || {};
       pins = sortPins(list);
       byId = new Map();
@@ -440,7 +449,7 @@
     }
 
     if (bar) {
-      bar.addEventListener('keydown', function (ev) {
+      on(bar, 'keydown', function (ev) {
         if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.isComposing) return;
         var btns = Array.prototype.slice.call(bar.querySelectorAll('button'));
         if (!btns.length) return;
@@ -457,7 +466,7 @@
     }
 
     if (popover) {
-      popover.addEventListener('keydown', function (ev) {
+      on(popover, 'keydown', function (ev) {
         if (ev.key === 'Escape') {
           ev.preventDefault();
           ev.stopPropagation();
@@ -497,17 +506,17 @@
     }
 
     if (backdrop) {
-      backdrop.addEventListener('click', function () { closePopover(false); });
+      on(backdrop, 'click', function () { closePopover(false); });
     }
 
     if (doc) {
-      doc.addEventListener('pointerdown', function (ev) {
+      on(doc, 'pointerdown', function (ev) {
         if (!open) return;
         if (popover && popover.contains(ev.target)) return;
         if (ev.target && ev.target.closest && ev.target.closest('.pinned-bar-count')) return;
         closePopover(false);
       });
-      doc.addEventListener('keydown', function (ev) {
+      on(doc, 'keydown', function (ev) {
         if (!open || ev.key !== 'Escape' || ev.defaultPrevented) return;
         if (doc.querySelector && doc.querySelector('dialog[open], #msg-menu:not([hidden])')) return;
         ev.preventDefault();
@@ -517,9 +526,21 @@
     }
 
     if (root && root.addEventListener) {
-      root.addEventListener('resize', function () {
+      on(root, 'resize', function () {
         if (open) positionPopover();
       });
+    }
+
+    // Idempotent: closes and empties the popover and backdrop, removes every listener above, forgets the pins.
+    function destroy() {
+      if (destroyed) return;
+      closePopover(false);
+      destroyed = true;
+      undo.splice(0).forEach(function (fn) { fn(); });
+      pins = [];
+      byId = new Map();
+      canPin = false;
+      page = 1;
     }
 
     return {
@@ -536,6 +557,8 @@
       closePopover: closePopover,
       isOpen: function () { return open; },
       renderPopover: renderPopover,
+      destroy: destroy,
+      isDestroyed: function () { return destroyed; },
       reset: function () {
         pins = [];
         byId = new Map();

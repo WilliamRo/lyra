@@ -830,9 +830,8 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
       time.sleep(0.05)
     self.assertEqual(ext_read_cursor(), m_rich)
 
-    # First-open Pins & Timeline drawers
-    self.board_click(c, '#ext-thread-view .ext-pins-btn')
-    c.wait_for(f"!document.querySelector('#ext-thread-view .ext-drawer').hidden && document.querySelector('#ext-thread-view .ext-drawer').textContent.includes('#{m_ref1}')", timeout=8)
+    # First open: the pinned bar (Task #352: Home's, read with the chat) and the Timeline drawer from the task strip
+    c.wait_for(f"!!document.querySelector('#ext-thread-view .ext-pinned-bar:not([hidden]) .pinned-bar-jump[data-pin-jump=\"{m_ref1}\"]')", timeout=8)
     self.board_click(c, '#ext-thread-view .ext-tl-btn')
     c.wait_for("document.querySelector('#ext-thread-view .ext-drawer').textContent.includes('Timeline milestone visible')", timeout=8)
     self.board_click(c, '#ext-thread-view .ext-drawer-head button')

@@ -356,7 +356,12 @@ class Task341E2E(_t335.Task335E2E):
     c.wait_for(f"window.LyraFederation && document.querySelectorAll('.fed-org-card').length >= 1", timeout=12)
     gate.release.set()
     c.eval("setTab('chats', false)")
-    c.wait_for(f"!document.querySelector({json.dumps(VIEW)}).hidden && document.querySelector({json.dumps(VIEW)}).dataset.threadKey === '{org_id}:{cid}'", timeout=12)
+    # Task #352: the view is recorded as shown only once it is whole, so the key comes with the message box. If it
+    # ever does not, say what the view holds and what the console said (the build error is logged there).
+    c.wait_for(f"!document.querySelector({json.dumps(VIEW)}).hidden && document.querySelector({json.dumps(VIEW)}).dataset.threadKey === '{org_id}:{cid}'"
+               f" && !!document.querySelector({json.dumps(TA)})", timeout=12,
+               diagnose=lambda: {'view': c.eval(f"(document.querySelector({json.dumps(VIEW)})?.outerHTML || '').slice(0, 500)"),
+                                 'console': c.console_problems()})
     c.wait_for(f"document.querySelectorAll({json.dumps(CHIPS)}).length === 0", timeout=8)
     self.assertIn(old_src, c.eval('__revoked'))
     self.assertEqual(c.eval(f"document.querySelector({json.dumps(TA)}).value"), 'Draft across a rejoin.')

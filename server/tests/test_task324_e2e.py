@@ -1427,26 +1427,25 @@ class Task324FederationPolishE2E(unittest.TestCase):
     self.board_click(c, proj_row_sel + ' .conv-expand')
     task_row_sel = f'#ext-orgs-sidebar .conv-row[data-ext-org="{saved_org_id}"][data-ext-conv="{e_task_cid}"] .conv-main'
     c.wait_for(f"!!document.querySelector({json.dumps(task_row_sel)})", timeout=6)
-    self.board_click(c, task_row_sel)
-    c.wait_for("!!document.querySelector('#ext-thread-view .ext-pins-btn') && !!document.querySelector('#ext-thread-view .ext-tl-btn')", timeout=8)
 
-    # 1. Pins drawer HTTP 503 -> shows error + Retry (not stuck on Loading pins...), then Retry -> 200 renders pin.
+    # 1. Pins (Task #352: Home's pinned bar, read when the chat opens): HTTP 503 -> the bar says so with Retry (not an
+    #    empty bar), then Retry -> 200 shows the pin.
     ext_hooks['fail_pins_503'] = True
-    self.board_click(c, '#ext-thread-view .ext-pins-btn')
+    self.board_click(c, task_row_sel)
+    c.wait_for("!!document.querySelector('#ext-thread-view .ext-tl-btn')", timeout=8)
     c.wait_for(
-      "!document.querySelector('#ext-thread-view .ext-drawer')?.hidden "
-      "&& (document.querySelector('#ext-thread-view .ext-drawer .ext-drawer-error [role=\"alert\"]')?.textContent || '').includes('Could not load pins.') "
-      "&& document.querySelector('#ext-thread-view .ext-drawer .ext-drawer-error button')?.textContent === 'Retry'",
+      "!document.querySelector('#ext-thread-view .ext-pinned-bar')?.hidden "
+      "&& (document.querySelector('#ext-thread-view .ext-pinned-bar [role=\"alert\"]')?.textContent || '').includes('could not be loaded') "
+      "&& document.querySelector('#ext-thread-view .ext-pinned-bar .ext-pins-retry')?.textContent === 'Retry'",
       timeout=8,
     )
-    self.assertNotIn('Loading pins...', c.eval("document.querySelector('#ext-thread-view .ext-drawer')?.textContent || ''"))
     self.assertGreaterEqual(ext_hooks.get('injected_pins_503_count', 0), 1)
 
     ext_hooks['fail_pins_503'] = False
-    self.board_click(c, '#ext-thread-view .ext-drawer .ext-drawer-error button')
+    self.board_click(c, '#ext-thread-view .ext-pinned-bar .ext-pins-retry')
     c.wait_for(
-      "!document.querySelector('#ext-thread-view .ext-drawer .ext-drawer-error') "
-      "&& (document.querySelector('#ext-thread-view .ext-drawer .ext-pin-item')?.textContent || '').includes('Pinned drawer retry verification message.')",
+      "!document.querySelector('#ext-thread-view .ext-pinned-bar .ext-pins-retry') "
+      "&& (document.querySelector('#ext-thread-view .ext-pinned-bar .pinned-bar-excerpt')?.textContent || '').includes('Pinned drawer retry verification message.')",
       timeout=8,
     )
 

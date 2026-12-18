@@ -296,6 +296,10 @@ class StaticHygieneTests(unittest.TestCase):
       ('work-pop.js', 'viewport-zoom.js'): {'LyraViewportZoom'},
       # Project cards are called via fedHost only inside paintProjects. taskProject is a dataset key.
       ('federation.js', 'projects-ui.js'): {'renderProjectCard', 'taskProject'},
+      # Task #352: a joined chat's pinned bar is made only after host.ensurePins() loaded the pins bundle (root.LyraPins checked).
+      ('federation.js', 'pins.js'): {'LyraPins'},
+      # Task #353: a joined chat's comments controller is made only after host.ensureComments() loaded the bundle.
+      ('federation.js', 'comments.js'): {'LyraComments'},
       ('projects-ui.js', 'guest-admin.js'): {'LyraGuestAdmin'},  # optional, falls back to the Guests tab
       ('projects-ui.js', 'task-watchdog.js'): {'LyraTaskWatchdog'},  # after load('task-watchdog')
       # ensureMembers loads both files before the editor opens. Reverse reads require an open editor.

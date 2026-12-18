@@ -352,7 +352,9 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 :is(.notify-item, .av-switch-row)[aria-checked=true] .notify-switch { background: var(--accent); justify-content: flex-end; }
 :is(.notify-item, .av-switch-row)[aria-disabled=true] { color: var(--muted); cursor: default; }
 .conv-row.quiet-unread .conv-title { font-weight: 400; }
-.quiet-unread-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); align-self: flex-end; }
+.quiet-unread-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); align-self: center; }
+/* Task #352: centred wherever it sits (a tab, an org header); only a chat row's meta column puts it at the bottom. */
+.conv-meta .quiet-unread-dot { align-self: flex-end; }
 .group-override { display: inline-flex; flex: none; color: var(--muted); font-size: 12px; font-weight: 400; align-items: center; }
 @media (max-width: 600px), (pointer: coarse) {
   #notify-menu .notify-item { min-height: 44px; }
@@ -630,17 +632,18 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .agent-model { flex: 1 1 0; min-width: 0; color: var(--muted); font-size: .78rem; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; }
 .agent-line1 .pill, .agent-line1 .prov, .agent-line1 .ctx-ring { flex: none; }
-.agent-line2 { display: flex; flex-wrap: wrap; align-items: center; gap: 2px .35rem; min-width: 0; font-size: .76rem;
-  color: var(--muted); }
+/* Task #352: row 2 is one line whatever appears on it (a status pill, "2 waiting", the work), so a row never grows
+   and never moves the rows below; what does not fit ends in an ellipsis and its tooltip has the whole text. */
+.agent-line2 { display: flex; flex-wrap: nowrap; align-items: center; gap: .35rem; min-width: 0; overflow: hidden;
+  font-size: .76rem; line-height: 1.35; color: var(--muted); }
 .agent-line2 .pill { flex: none; }
-/* At least a few characters, or the details move to their own line instead of clipping to one letter. */
-.agent-extra { flex: 1 1 0; min-width: min(7ch, 100%); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* The counts give way first (down to a few characters), then the work. */
+.agent-extra { flex: 0 4 auto; min-width: min(5ch, 100%); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Row 2: what the agent is on ("#19 Pool quota...", "to William"), in the text color so it reads before the extras. */
-.agent-work { flex: 1 1 0; min-width: min(9ch, 100%); color: var(--text); white-space: nowrap; overflow: hidden;
+.agent-work { flex: 0 1 auto; min-width: min(6ch, 100%); color: var(--text); white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; pointer-events: auto; border: 0; background: none; padding: 0; min-height: 0; font: inherit;
   text-align: left; border-radius: 3px; text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 2px; }
 .agent-work:hover { color: var(--link); text-decoration-color: currentColor; }
-.agent-work ~ .agent-extra { flex-basis: 100%; }   /* the counts take their own line under the work */
 .work-link { display: inline; padding: 0; min-height: 0; border: 0; background: none; color: var(--accent); font: inherit;
   text-align: left; cursor: pointer; text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent);
   text-underline-offset: 2px; overflow-wrap: break-word; }
@@ -784,7 +787,6 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .proj-seg { margin: 0 0 .55rem; }
 .conv-seg .seg-btn, .proj-seg .seg-btn { display: inline-flex; align-items: center; justify-content: center; gap: .32rem; min-width: 0; }
 .conv-seg .count-badge, .proj-seg .count-badge { font-size: .66rem; min-width: 1.15rem; height: 1.15rem; padding: 0 .3rem; }
-.conv-seg .quiet-unread-dot, .proj-seg .quiet-unread-dot { align-self: center; }
 .conv-group-head { display: flex; align-items: center; justify-content: space-between; gap: .4rem; min-width: 0;
   padding: 0 .15rem 0 0; }
 .conv-group-head.is-pager-only { justify-content: flex-end; padding: 0 .15rem .15rem; }
@@ -829,8 +831,10 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .conv-expand:hover { color: var(--text); background: var(--hover); }
 .conv-expand-chev { display: inline-grid; place-items: center; transition: transform .12s ease-out; }
 .conv-expand[aria-expanded="true"] .conv-expand-chev { transform: rotate(90deg); }
-.conv-expand.has-unread::after { content: ""; position: absolute; top: 3px; right: 2px; width: 6px; height: 6px;
-  border-radius: 50%; background: var(--accent); }
+.conv-expand.has-unread::after, .conv-expand.has-quiet::after { content: ""; position: absolute; top: 3px; right: 2px;
+  width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+/* A collapsed project's task chats with new messages that mention no one: the quiet dot, rolled up. */
+.conv-expand.has-quiet::after { background: var(--muted); }
 .conv-kids { display: grid; gap: 2px; margin-left: 1.15rem; padding-left: .45rem; border-left: 1px solid var(--line); }
 .conv-row.is-child .conv-main { min-height: 44px; padding-top: .3rem; padding-bottom: .3rem; }
 .conv-row.is-child .conv-title { font-size: .86rem; }

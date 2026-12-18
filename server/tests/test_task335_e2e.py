@@ -282,15 +282,18 @@ class Task335E2E(unittest.TestCase):
     c.wait_for(f"document.querySelector({json.dumps(self.row(mid) + ' .rx-pill .rx-count')})?.textContent === '2'", timeout=8)
     self.assertTrue(c.eval(f"document.querySelector({json.dumps(self.row(mid))}).__same === true"))
 
-    # v. The message menu from "...": React (now Remove), Reply, then Copy ID; arrows move; Copy ID keeps it open.
+    # v. The message menu from "...": React (now Remove), Reply, @mention its person (Task #352, as on Home), then
+    #    Copy ID; arrows move; Copy ID keeps it open.
     self.board_click(c, self.row(mid) + ' .msg-tools .msg-more')
     c.wait_for("!!document.querySelector('.ext-msg-menu [role=\"menuitem\"]')", timeout=3)
     menu = c.eval("""(() => ({ acts: [...document.querySelectorAll('.ext-msg-menu [role="menuitem"]')].map((b) => b.dataset.act),
       labels: [...document.querySelectorAll('.ext-msg-menu .ctx-label')].map((s) => s.textContent),
       id: document.querySelector('.ext-msg-menu .ctx-id')?.textContent, focus: document.activeElement.dataset.act,
       expanded: document.querySelector('#ext-thread-view .msg-more[aria-expanded="true"]') !== null }))()""")
-    self.assertEqual(menu, {'acts': ['react', 'reply', 'copy-id'], 'labels': [f'Remove your {THUMBS}', 'Reply', 'Copy ID'],
+    self.assertEqual(menu, {'acts': ['react', 'reply', 'mention-person', 'copy-id'],
+                            'labels': [f'Remove your {THUMBS}', 'Reply', '@mention Owner', 'Copy ID'],
                             'id': f'#{mid}', 'focus': 'react', 'expanded': True})
+    self.key(c, 'ArrowDown', 40)
     self.key(c, 'ArrowDown', 40)
     self.key(c, 'ArrowDown', 40)
     self.assertEqual(c.eval("document.activeElement.dataset.act"), 'copy-id')
@@ -379,10 +382,12 @@ class Task335E2E(unittest.TestCase):
     c.eval("window.__held = [...document.querySelectorAll('.ext-msg-menu [role=\"menuitem\"]')], window.__held.length")
     self.board_click(c, '.tab[data-tab="projects"]')
     c.wait_for("!document.querySelector('.ext-msg-menu')", timeout=3)
-    self.assertEqual(c.eval("window.__held.map((b) => b.dataset.act)"), ['react', 'reply', 'copy-id'])
+    self.assertEqual(c.eval("window.__held.map((b) => b.dataset.act)"), ['react', 'reply', 'mention-person', 'copy-id'])
+    draft = c.eval(f"document.querySelector({json.dumps(TA)}).value")
     c.eval("window.__held.forEach((b) => b.click()), true")
     time.sleep(0.8)
     self.assertEqual([tuple(r) for r in self.remote_reactions(partner, mid)], reacted)
+    self.assertEqual(c.eval(f"document.querySelector({json.dumps(TA)}).value"), draft)
     clip = c.eval("(async () => { try { return await navigator.clipboard.readText(); } catch (_e) { return null; } })()")
     self.assertNotEqual(clip, f'#{mid}')
     self.board_click(c, '.tab[data-tab="chats"]')
