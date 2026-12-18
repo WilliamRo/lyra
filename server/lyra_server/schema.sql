@@ -313,6 +313,30 @@ WHEN (OLD.token_hash IS NOT NULL AND OLD.token_hash IS NOT NEW.token_hash) OR (O
   DELETE FROM widget_private_states WHERE principal_id=OLD.principal_id;
 END;
 -- Widgets v48 end
+
+-- Widget chat v49 begin
+CREATE TABLE IF NOT EXISTS widget_chat_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  widget_message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  sender_principal_id INTEGER NOT NULL REFERENCES principals(id),
+  body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 300),
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_widget_chat_msg ON widget_chat_messages(widget_message_id, id);
+
+-- Pruning the visible timeline must not reset quotas or allow a changed action retry.
+-- Retain only metadata for an hour, or a digest for the lifetime of a paired action.
+CREATE TABLE IF NOT EXISTS widget_chat_receipts (
+  chat_id INTEGER PRIMARY KEY,
+  widget_message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  sender_principal_id INTEGER NOT NULL REFERENCES principals(id),
+  created_at REAL NOT NULL,
+  action_id INTEGER UNIQUE REFERENCES widget_actions(id) ON DELETE CASCADE,
+  body_sha256 TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_widget_chat_sender ON widget_chat_receipts(sender_principal_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_widget_chat_expiry ON widget_chat_receipts(created_at) WHERE action_id IS NULL;
+-- Widget chat v49 end
 CREATE INDEX IF NOT EXISTS ix_messages_queue ON messages(recipient_id, state, priority DESC, created_at);
 CREATE INDEX IF NOT EXISTS ix_messages_conv ON messages(conversation_id, id);
 

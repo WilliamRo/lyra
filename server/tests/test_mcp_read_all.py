@@ -1,6 +1,6 @@
 """Task #242: Owner opt-in read-all for Remote MCP Senator seats.
 
-Covers the grant rules (Owner only, Remote MCP Senator/Consul seats only), the 48-tool classification,
+Covers the grant rules (Owner only, Remote MCP Senator/Consul seats only), the 54-tool classification,
 behaviour with the flag off and on, the locks that stay in place (person-to-person DMs, other agents'
 diaries, every write), zero unread/receipt side effects, the hourly read log, and fail-closed
 clearing on demotion and revocation.
@@ -31,6 +31,8 @@ PNG_1X1 = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlE
 # Every MCP tool, classified. 'read_all' tools widen to unjoined chats when the flag is on; 'own' tools
 # keep their member/own scope whatever the flag says. A new tool must be added here deliberately.
 TOOL_SCOPE = {
+  'widget_state': 'read_all', 'widget_chat_list': 'read_all', 'widget_send': 'own',
+  'widget_action': 'own', 'widget_reject': 'own', 'widget_chat_send': 'own',
   'list_skills': 'read_all', 'get_skill': 'read_all', 'propose_skill': 'own', 'edit_skill': 'own',
   'archive_skill': 'own', 'review_skill_proposal': 'own',
   'list_conversations': 'read_all', 'read_conversation': 'read_all', 'list_tasks': 'read_all',
@@ -159,8 +161,8 @@ class McpReadAllTests(unittest.TestCase):
 
   # --- tests -----------------------------------------------------------------
 
-  def test_all_48_tools_are_classified(self):
-    self.assertEqual(len(_HANDLERS), 48)
+  def test_all_54_tools_are_classified(self):
+    self.assertEqual(len(_HANDLERS), 54)
     self.assertEqual(set(TOOL_SCOPE), set(_HANDLERS))
 
   def test_memory_delta_member_scope_project_ack_and_behind_only_hints(self):
@@ -244,7 +246,7 @@ class McpReadAllTests(unittest.TestCase):
     self.assertNotIn('memory_sync_hint', self._ok('get_pending_messages'))
 
   def test_schema_v33_migration_and_backup_allowlist(self):
-    self.assertEqual(SCHEMA_VERSION, 48)
+    self.assertEqual(SCHEMA_VERSION, 49)
     self.assertIn('mcp_read_all_audit', backup.TABLES)
     cols = {r[1] for r in self.app.db.conn.execute('PRAGMA table_info(principals)')}
     self.assertTrue({'mcp_read_all', 'mcp_read_all_granted_at', 'mcp_read_all_granted_by'} <= cols)
@@ -259,7 +261,7 @@ class McpReadAllTests(unittest.TestCase):
     conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '48')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '49')
       self.assertIsNotNone(db.one("SELECT name FROM sqlite_master WHERE name='mcp_read_all_audit'"))
     finally:
       db.close()
@@ -322,14 +324,22 @@ class McpReadAllTests(unittest.TestCase):
       self.assertNotIn(word, text)
 
   def test_every_tool_with_flag_off_and_on(self):
-    """Each of the 48 tools is called with the flag off and on. Read-all tools reveal the hidden project only when
+    """Each of the 54 tools is called with the flag off and on. Read-all tools reveal the hidden project only when
     it is on; every other tool gives the same outcome either way."""
     self._appoint()
     project = {'scope': 'project', 'project_id': self.proj['id']}
     fields = {'slug': 'hidden-project', 'title': 'Hidden project guide', 'when_to_use': 'Only here', 'body': 'Manual'}
     skill = self.app.skill_add(self.app.owner_principal(), True, {**project, **fields})['skill']
     target = {'skill_id': skill['id'], 'expected_version': 1}
+    widget = dict(mode='live', title='Test', summary='Summary', html='<b>Board</b>',
+                  controller_principal_id=self.legacy['id'])
+    st, sent = self._owner('POST', f'/api/v1/conversations/{self.proj_cid}/widgets', widget)
+    self.assertEqual(st, 201, sent)
+    mid = sent['message']['id']
+    self.assertEqual(self._owner('POST', f'/api/v1/messages/{mid}/widget/chat', {'body': 'hidden line'})[0], 201)
     sec = {
+      'widget_state': ({'message_id': mid}, lambda r: r['title'] == 'Test' and r['private'] is None),
+      'widget_chat_list': ({'message_id': mid}, lambda r: r['messages'][0]['body'] == 'hidden line'),
       'list_skills': (project, lambda r: 'Hidden project guide' in json.dumps(r)),
       'get_skill': ({'skill_id': skill['id']}, lambda r: r['skill']['body'] == 'Manual'),
       'list_conversations': ({}, lambda r: str(self.proj_cid) in json.dumps([c['id'] for c in r['conversations']])),
@@ -349,6 +359,10 @@ class McpReadAllTests(unittest.TestCase):
       'read_attachment': ({'attachment_id': self.proj_att['id']}, lambda r: r['id'] == self.proj_att['id']),
     }
     own = {
+      'widget_send': dict(widget, conversation_id=self.proj_cid),
+      'widget_action': dict(message_id=mid, expected_rev=1, action='mark', client_action_id='one'),
+      'widget_reject': dict(message_id=mid, action_id=1, reason='test'),
+      'widget_chat_send': dict(message_id=mid, body='own-chat'),
       'propose_skill': {**project, **fields, 'slug': 'own-guide'},
       'edit_skill': {**target, 'title': 'Own title'},
       'archive_skill': target,

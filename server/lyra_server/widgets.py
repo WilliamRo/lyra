@@ -13,7 +13,8 @@ import zlib
 from .events import ApiError
 from .guest_redact import reject_secrets
 from .registry import can_read_all
-from .guests import guest_one_way, human_dm_peer_status, is_active_human, require_agent_guest_scope
+from .guests import (guest_one_way, human_dm_peer_status, is_active_human, project_widget_chat,
+                     require_agent_guest_scope)
 
 HTML_LIMIT = 256 * 1024
 GZIP_LIMIT = 128 * 1024
@@ -118,6 +119,14 @@ def _expect(w, data):
     raise ApiError(409, 'stale_rev', current_rev=w['rev'])
 
 
+def _chat_body(value):
+  return _text(value.strip() if isinstance(value, str) else value, 300, 'widget_chat_body')
+
+
+def _chat_digest(body):
+  return hashlib.sha256(body.encode()).hexdigest() if body is not None else None
+
+
 class WidgetsMixin:
   def _widget_views(self, rows, viewer, c):
     """Two bounded queries, neither reads payload_json or state_json."""
@@ -151,11 +160,12 @@ class WidgetsMixin:
     user = self._principal(c, actor['id'])
     if not user or user['status'] != 'admitted' or (user['kind'] == 'guest' and not is_active_human(c, user)):
       raise ApiError(403, 'not_member')
-    if 'shell_session_hash' in actor.keys():
-      if post:
-        self.require_guest_post_chat(c, actor, cid)
-      else:
-        self.guest_shell_session_now(c, actor)
+    if post and ('shell_session_hash' in actor.keys() or 'guest_digest' in actor.keys()):
+      self.require_guest_post_chat(c, actor, cid)
+    elif 'shell_session_hash' in actor.keys():
+      self.guest_shell_session_now(c, actor)
+    elif 'guest_digest' in actor.keys():
+      self.guest_ceiling_now(c, actor)
     conv = c.execute('SELECT * FROM conversations WHERE id=?', (cid,)).fetchone()
     # Match list_messages. Recheck the spectator's current role in this snapshot.
     spectator = include_all and not post and can_read_all(user, user['kind'] == 'owner')
@@ -253,6 +263,7 @@ class WidgetsMixin:
     c.execute('UPDATE widget_uploads SET bound_message_id=? WHERE id=?', (mid, uid))
 
   def sweep_widget_uploads(self, c, now):
+    c.execute('DELETE FROM widget_chat_receipts WHERE action_id IS NULL AND created_at<=?', (now - 3600,))
     c.execute('DELETE FROM widget_uploads WHERE bound_message_id IS NULL AND expires_at<=? AND created_at<=?',
               (now, now - 60))
     for row in c.execute('SELECT sha256 FROM widget_bundles b WHERE created_at<=? '
@@ -288,8 +299,67 @@ class WidgetsMixin:
       viewer = {k: actor[k] for k in ('id', 'handle', 'display_name', 'kind')}
       viewer['is_controller'] = w['controller_principal_id'] == pid
       return dict(_metadata(w), message_id=mid, bundle_sha256=w['bundle_sha256'], viewer=viewer,
-                  public=json.loads(w['public_json']),
+                  recent_chat=self._chat_page(c, actor, w, None, 20), public=json.loads(w['public_json']),
                   private=json.loads(mine[0]) if mine else None, my_action=_receipt(last))
+
+  def _chat_page(self, c, actor, w, after_id, limit):
+    if w['mode'] != 'live':
+      return []
+    # With no cursor, start at the tail. Explicit cursors page forward without skipping rows.
+    order = 'DESC' if after_id is None else 'ASC'
+    rows = c.execute('SELECT m.*,p.handle,p.display_name,p.kind FROM widget_chat_messages m '
+                     'JOIN principals p ON p.id=m.sender_principal_id WHERE m.widget_message_id=? AND m.id>? '
+                     f'ORDER BY m.id {order} LIMIT ?', (w['message_id'], after_id or 0, limit)).fetchall()
+    if after_id is None:
+      rows.reverse()
+    messages = []
+    for row in rows:
+      sender = dict(id=row['sender_principal_id'], handle=row['handle'], display_name=row['display_name'],
+                    kind=row['kind'])
+      item = dict(id=row['id'], widget_message_id=w['message_id'], sender=sender, body=row['body'],
+                  created_at=row['created_at'])
+      messages.append(project_widget_chat(self.db, actor, item))
+    return messages
+
+  def widget_chat_list(self, actor, mid, *, after_id=None, limit=50, include_all=False):
+    if (type(limit) is not int or not 1 <= limit <= 100 or
+        (after_id is not None and (type(after_id) is not int or not 0 <= after_id < 2**63))):
+      raise ApiError(422, 'bad_widget_chat_page')
+    with self.db.read() as c:
+      w = self._widget(c, actor, mid, include_all=include_all)
+      return {'messages': self._chat_page(c, actor, w, after_id, limit)}
+
+  def _append_widget_chat(self, c, actor, w, body, now, *, action_id=None):
+    if w['mode'] != 'live':
+      raise ApiError(409, 'widget_not_live')
+    if w['ended']:
+      raise ApiError(409, 'widget_ended')
+    mid, cid, pid = w['message_id'], w['conversation_id'], actor['id']
+    if c.execute('SELECT 1 FROM widget_chat_receipts WHERE sender_principal_id=? AND created_at>? '
+                 'AND widget_message_id=? LIMIT 1 OFFSET 4', (pid, now - 10, mid)).fetchone():
+      raise ApiError(429, 'widget_chat_rate', retry_after=10)
+    if actor['kind'] == 'guest':
+      self._check_guest_post_limits(c, actor, cid, now)
+    chat_id = c.execute('INSERT INTO widget_chat_messages(widget_message_id,sender_principal_id,body,created_at) '
+                        'VALUES(?,?,?,?)', (mid, pid, body, now)).lastrowid
+    c.execute('INSERT INTO widget_chat_receipts(chat_id,widget_message_id,sender_principal_id,created_at,'
+              'action_id,body_sha256) VALUES(?,?,?,?,?,?)',
+              (chat_id, mid, pid, now, action_id, _chat_digest(body) if action_id else None))
+    c.execute('DELETE FROM widget_chat_messages WHERE widget_message_id=? AND id<=('
+              'SELECT id FROM widget_chat_messages WHERE widget_message_id=? ORDER BY id DESC LIMIT 1 OFFSET 100)',
+              (mid, mid))
+    sender = dict(c.execute('SELECT id,handle,display_name,kind FROM principals WHERE id=?', (pid,)).fetchone())
+    self.events.append(c, 'widget_chat', conversation_id=cid, message_id=mid, chat_id=chat_id,
+                       sender=sender, body=body, created_at=now)
+    return dict(id=chat_id, widget_message_id=mid, sender=sender, body=body, created_at=now)
+
+  def widget_chat_send(self, actor, mid, data):
+    _fields(data, 'body')
+    with self.db.tx() as c:
+      w = self._widget(c, actor, mid, post=True)
+      item = self._append_widget_chat(c, actor, w, _chat_body(data.get('body')), self.now())
+    self.events.notify()
+    return {'message': project_widget_chat(self.db, actor, item)}
 
   def _private_changes(self, c, cid, changes):
     if not isinstance(changes, dict):
@@ -417,9 +487,9 @@ class WidgetsMixin:
     return dict(_receipt(row), status=status, reason=reason, resolved_at=now, applied_rev=rev)
 
   def patch_widget(self, actor, mid, data):
-    _fields(data, 'expected_rev public summary title ended private_states ack_actions reject_actions upload_id html')
+    _fields(data, 'expected_rev public summary title ended private_states ack_actions reject_actions upload_id html chat')
     with self.db.tx() as c:
-      w = self._widget(c, actor, mid, controller=True)
+      w = self._widget(c, actor, mid, post=True, controller=True)
       _expect(w, data)
       rev, cid, now = w['rev'] + 1, w['conversation_id'], self.now()
       sha = w['bundle_sha256']
@@ -461,6 +531,8 @@ class WidgetsMixin:
         conv = c.execute('SELECT * FROM conversations WHERE id=?', (cid,)).fetchone()
         self.message_hook_warnings(actor, conv, body, False, False, False, False, False, c=c, has_agent_target=False)
         c.execute('UPDATE messages SET body=? WHERE id=?', (body, mid))
+      if 'chat' in data:
+        self._append_widget_chat(c, actor, w, _chat_body(data['chat']), now)
       if packed or uid is not None:
         self._bind_widget_upload(c, actor, cid, mid, uid, packed, now)
       c.execute('UPDATE widget_states SET public_json=?,summary=?,title=?,ended=?,ended_at=?,rev=?,updated_at=?,'
@@ -494,7 +566,8 @@ class WidgetsMixin:
     return {'action': receipt}
 
   def widget_action(self, actor, mid, data):
-    _fields(data, 'expected_rev action payload client_action_id')
+    _fields(data, 'expected_rev action payload client_action_id chat')
+    chat = _chat_body(data['chat']) if 'chat' in data else None
     key = _text(data.get('client_action_id'), 128, 'client_action_id')
     action = data.get('action')
     if not isinstance(action, str) or not re.fullmatch('[A-Za-z0-9_.-]{1,64}', action):
@@ -508,7 +581,9 @@ class WidgetsMixin:
       prev = c.execute('SELECT * FROM widget_actions WHERE widget_message_id=? AND actor_principal_id=? '
                        'AND client_action_id=?', (mid, pid, key)).fetchone()
       if prev:
-        if (prev['expected_rev'], prev['action'], prev['payload_json']) != (_id(data.get('expected_rev')), action, payload):
+        saved = c.execute('SELECT body_sha256 FROM widget_chat_receipts WHERE action_id=?', (prev['id'],)).fetchone()
+        if ((prev['expected_rev'], prev['action'], prev['payload_json'], saved[0] if saved else None)
+            != (_id(data.get('expected_rev')), action, payload, _chat_digest(chat))):
           raise ApiError(409, 'client_action_id_conflict')
         return {'action': _receipt(prev)}
       _expect(w, data)
@@ -535,6 +610,9 @@ class WidgetsMixin:
                       (cid, pid, ctrl, body, now, mid, 'guest_api' if actor['kind'] == 'guest' else 'human')).lastrowid
       c.execute('UPDATE widget_actions SET action_message_id=? WHERE id=?', (msg, aid))
       c.execute('INSERT INTO message_deliveries(message_id,recipient_id,created_at) VALUES(?,?,?)', (msg, ctrl, now))
+      # A paired Guest write accounts for both public entries. A failed chat rolls back the entire action.
+      if chat is not None:
+        self._append_widget_chat(c, actor, w, chat, now, action_id=aid)
       receipt = _receipt(c.execute('SELECT * FROM widget_actions WHERE id=?', (aid,)).fetchone())
       self._action_event(c, w, receipt)
     self.events.notify()

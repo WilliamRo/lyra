@@ -24,6 +24,7 @@ from .widgets import GZIP_LIMIT, HTML_LIMIT, bundle_path, checked_html
 TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 'conversations',
           'conversation_members', 'messages', 'message_mentions', 'message_deliveries', 'delivery_attempts', 'reactions',
           'widget_bundles', 'widget_uploads', 'widget_states', 'widget_private_states', 'widget_actions',
+          'widget_chat_messages', 'widget_chat_receipts',
           'events', 'attachments', 'message_attachments', 'conversation_reads', 'message_progress',
           'delivery_progress', 'projects', 'project_members', 'tasks', 'task_assignees', 'task_restore_settings',
           'host_aliases', 'agent_controls', 'infra_nodes', 'task_history', 'task_gantt_corrections', 'agent_model_config', 'role_badges',

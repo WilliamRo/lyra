@@ -245,6 +245,33 @@ class SkillsMixin:
         raise _forbidden()
       return {'skill': _view(c, row)}
 
+  def seed_starter_skills(self, actor_id=None):
+    """Install missing defaults once. A proposal or an archive also reserves its slug."""
+    from .starter_skills import STARTER_SKILLS
+    seeded, skipped = [], []
+    with self.db.tx() as c:
+      owner = c.execute("SELECT id FROM principals WHERE kind='owner' AND status='admitted' "
+                        "ORDER BY id LIMIT 1").fetchone()
+      if not owner or (actor_id is not None and actor_id != owner['id']):
+        raise RuntimeError('Starter skills require an admitted Owner. Run init-admin first.')
+      for skill in STARTER_SKILLS:
+        slug = skill['slug']
+        if c.execute("SELECT 1 FROM skills WHERE scope='org' AND scope_id IS NULL AND slug=?", (slug,)).fetchone():
+          skipped.append(slug)
+          continue
+        fields = [_field(k, skill[k]) for k in LIMITS]
+        _count(c, 'org', None, check=True)
+        now = self.now()
+        sid = c.execute(
+          "INSERT INTO skills(scope,scope_id,slug,title,when_to_use,body,status,version,author_id,updated_by_id,"
+          "created_at,updated_at) VALUES ('org',NULL,?,?,?,?,'active',1,?,?,?,?)",
+          (*fields, owner['id'], owner['id'], now, now)).lastrowid
+        self._skill_event(c, _get(c, sid), 'added', True)
+        seeded.append(slug)
+    if seeded:
+      self.events.notify()
+    return dict(seeded=seeded, skipped=skipped)
+
   def skill_add(self, actor, admin, data, *, allow_read_all=True):
     with self.db.tx() as c:
       self._memory_reader(c, actor)

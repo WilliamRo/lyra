@@ -1645,6 +1645,7 @@ class ClaudeSession:
         self.version = None
         self.protocol = PROTOCOL
         self.probe_observer = None
+        self.isolated_system = None
         self.incompatible = None
         self.enforces_read_permission = False
         self.profile_dir = None
@@ -1738,6 +1739,10 @@ class ClaudeSession:
                                     _override_root=self._managed_override)
             profile = self.profile_dir
         apply_settings_env(auth_env, settings_env)
+        if self.isolated_system:
+            if resume_id or self.allow_bypass or self.policy != "deny_all":
+                raise Incompatible("guest_isolation")
+            auth_env = config.claude_guest_env(auth_env)
         await asyncio.to_thread(verify_claude_auth, argv[0], self.workspace, auth_env, self.auth_mode)
         frozen_identity = None if self.auth_mode == "api_key" else await asyncio.to_thread(anthropic_identity, profile)
 
@@ -1758,7 +1763,11 @@ class ClaudeSession:
                 "--include-partial-messages",
                 "--permission-prompt-tool", "stdio",
             ]
-            if not self.host_mode or self.auth_mode == "api_key":
+            if self.isolated_system:
+                launch_argv.extend(["-p", "--safe-mode", "--tools", "", "--setting-sources", "", "--strict-mcp-config",
+                                    "--disable-slash-commands", "--no-session-persistence",
+                                    "--system-prompt", self.isolated_system])
+            elif not self.host_mode or self.auth_mode == "api_key":
                 launch_argv.extend(["--setting-sources", "user", "--strict-mcp-config"])
             if self.allow_bypass:
                 launch_argv.append("--allow-dangerously-skip-permissions")
@@ -1834,7 +1843,8 @@ class ClaudeSession:
                     raise TransportError("agent_exited")
 
                 conn.clear_startup_stderr()
-                if init.get("hooks_applied") is False or init.get("hook_on_failure_supported") is not True:
+                if (init.get("hooks_applied") is False or init.get("hook_on_failure_supported") is not True
+                        or (self.isolated_system and init.get("hooks_applied") is not True)):
                     raise Incompatible("claude_hooks")
                 models = init.get("models")
                 if not isinstance(models, list):

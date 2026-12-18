@@ -838,7 +838,7 @@ class Loopback(Isolated, fixture.ServerCase):
             message = claim["message"]
             message["sender"] = dict(message["sender"], kind=kind)
             worker = self.session()
-            if not blocked:
+            if not blocked or attested:
                 await worker.connect()
             try:
                 worker.client.progress(mid, "working")
@@ -862,7 +862,7 @@ class Loopback(Isolated, fixture.ServerCase):
 
         for case in (("guest", "allow_all", None, True), ("owner", "deny_all", False, True),
                      ("owner", "read_only", None, False), ("owner", "allow_all", False, False),
-                     ("guest", "allow_all", True, False)):
+                     ("guest", "allow_all", True, True)):
             with self.subTest(case=case):
                 asyncio.run(verify(*case))
 
@@ -1148,10 +1148,20 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(self.answers(normal), [RESTARTED])
         self.assertEqual(self.prompt_count(), 3)
 
+    def _guest_local_server(self):
+        import fake_openai_local_server as fake_srv
+
+        server = fake_srv.FakeOpenAILocalServer().start()
+        self.addCleanup(server.stop)
+        self.definition["providers"]["local"] = {"kind": "openai_local", "base_url": server.base_url}
+        self.definition["sessions"][0]["provider"] = "local"
+        self.save_config()
+        return server
+
     def test_memguest_defers_bootstrap_and_skips_mixed_and_legacy_turns(self):
         self.definition["sessions"][0]["guest_policy"] = "read_only"
-        self.definition["providers"]["agy"]["enforces_read_permission"] = True
-        self.save_config()
+        server = self._guest_local_server()
+        server.push({"content": "OK"}, {"content": "Private answer"}, {"content": "Legacy answer"})
         owner = self.owner_client
         pid = self.api(owner, "POST", "projects", {"name": "Shared task", "member_ids": [self.pid]})["project"]["id"]
         task = self.api(owner, "POST", f"projects/{pid}/tasks", {
@@ -1170,7 +1180,6 @@ class Loopback(Isolated, fixture.ServerCase):
         self.api(owner, "POST", "skills", {
             "scope": "project", "project_id": pid, "slug": "proj-skill-canary", "title": "Project skill",
             "when_to_use": "Project skill canary", "body": "Project skill secret body"})
-        self.fake([{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OK"}}}])
 
         def post(sender, body):
             return self.api(sender, "POST", chat, {"body": f"@{self.h} {body}"})["message"]
@@ -1213,7 +1222,12 @@ class Loopback(Isolated, fixture.ServerCase):
                     post(owner, "owner anchor")
                     items = client.claim(wait=0, limit=2)["items"]
                     self.assertEqual([i["message"]["sender"]["kind"] for i in items], ["guest", "owner"])
-                    await worker.handle_claim_batch([(i["message"], i["lease_id"]) for i in items], once=True)
+                    with patch.object(worker.adapter, "prompt", wraps=worker.adapter.prompt) as parent:
+                        await worker.handle_claim_batch([(i["message"], i["lease_id"]) for i in items], once=True)
+                        parent.assert_not_awaited()
+                    self.assertEqual(len([r for r in server.requests if r["method"] == "POST"]), 2)
+                    # Defensive mixed rejection skips the regular post-turn heartbeat.
+                    await worker.beat(False)
                     self.assertGreater(worker._server_org_memory["revision"], previous["org"])
                     self.assertEqual(worker._memory_synced_revisions, previous)
                     self.assertEqual(worker._memory_synced_skill_revisions, previous_skills)
@@ -1241,17 +1255,18 @@ class Loopback(Isolated, fixture.ServerCase):
                 await worker.disconnect()
 
         asyncio.run(verify())
-        first, private, mixed, legacy = [
-            event["params"]["prompt"][0]["text"] for line in self.trace.read_text(encoding="utf-8").splitlines()
-            if (event := json.loads(line)).get("method") == "session/prompt"]
+        first, private, legacy = [json.dumps(r["body"]["messages"]) for r in server.requests if r["method"] == "POST"]
         self.assertIn("Org canary", private)
         self.assertIn("Project canary", private)
         self.assertIn("Org skill canary", private)
         self.assertIn("Project skill canary", private)
         self.assertNotIn("secret body", private)
-        self.assertIn("group question", mixed)
-        self.assertIn("owner anchor", mixed)
-        for prompt in (first, mixed, legacy):
+        self.assertIn("first question", first)
+        self.assertIn("after compact", legacy)
+        for prompt in (first, legacy):
+            self.assertNotIn("private follow-up", prompt)
+            self.assertNotIn("group question", prompt)
+            self.assertNotIn("owner anchor", prompt)
             self.assertNotIn("canary", prompt)
             self.assertNotIn("Begin team memory", prompt)
 
@@ -2938,7 +2953,13 @@ class Loopback(Isolated, fixture.ServerCase):
                                 patch.object(worker.client, "reply") as post, patch.object(worker, "finish_reply"):
                             await worker._repair_final(mid, notice)
                         reply = post.call_args.args[1]
-                        self.assertIn("Review", reply)
+                        if guest:
+                            # A pre-upgrade draft must not invoke the parent for repair.
+                            self.assertEqual(reply, "Retry")
+                            self.assertTrue(post.call_args.kwargs["hook_fallback"])
+                            self.assertEqual(store.ledger_get(self.h, mid)["hook_repair_attempts"], 0)
+                        else:
+                            self.assertIn("Review", reply)
                         for detail in ("node.lan", path):
                             self.assertEqual(detail in reply, allowed, reply)
                         for secret in (tag, "FixtureLearned146", "FixtureKey144", "FixtureTest145", "PRIVATE KEY"):
@@ -4643,10 +4664,23 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertEqual(status, 200, data)
         path = str(PurePosixPath("/home", "fixture-user", "report.png"))
         secret = "FixtureGuestPathSecret201"
-        self.fake([{"update": {"sessionUpdate": "tool_call", "toolCallId": "image", "kind": "read",
-                               "title": "File ...", "status": "completed", "rawInput": {"Path": path}}},
-                   {"update": {"sessionUpdate": "agent_message_chunk",
-                               "content": {"type": "text", "text": f"Open {path}.\nBearer {secret}"}}}])
+        # Delivery queued before the ACP worker advertised its inability to serve guests.
+        async def deny_legacy():
+            worker = self.session()
+            await worker.connect()
+            try:
+                self.assertFalse(worker.presence(True, False)["capabilities"]["guest_turns"])
+                with patch.object(worker.adapter, "prompt", wraps=worker.adapter.prompt) as parent:
+                    self.assertTrue(await worker.step(once=True))
+                    parent.assert_not_awaited()
+            finally:
+                await worker.disconnect()
+
+        asyncio.run(deny_legacy())
+        self.assertEqual(self.answers(data["message"]), [])
+        self.assertEqual(store.ledger_get(self.h, data["message"]["id"])["outcome"], "guest_denied")
+        server = self._guest_local_server()
+        server.push({"content": f"Open {path}.\nBearer {secret}"})
         progress = []
         original = fixture.web.Ctx.body
 
@@ -4656,8 +4690,19 @@ class Loopback(Isolated, fixture.ServerCase):
                 progress.append(payload)
             return payload
 
+        async def isolated_reply():
+            worker = self.session()
+            await worker.connect()
+            try:
+                status, sent = guest.call("POST", conversation, {"body": f"@{self.h} check the screenshot again"})
+                self.assertEqual(status, 200, sent)
+                self.assertTrue(await worker.step(once=True))
+                return sent
+            finally:
+                await worker.disconnect()
+
         with patch.object(fixture.web.Ctx, "body", spy):
-            self.cli("run", "--once")
+            data = asyncio.run(isolated_reply())
         page = guest.call("GET", conversation)[1]
         replies = [msg["body"] for msg in page["messages"]
                    if (msg.get("reply_to") or {}).get("id") == data["message"]["id"]]
@@ -4666,7 +4711,10 @@ class Loopback(Isolated, fixture.ServerCase):
         self.assertNotIn(path, str(progress))
         self.assertTrue(progress)
         seen = [{"summary": payload.get("summary"), "bullets": payload.get("bullets")} for payload in progress]
-        self.assertIn("Read a file", str(seen))
+        self.assertTrue(all(row["summary"] == "Working" and not row["bullets"] for row in seen), seen)
+        post, = [r["body"] for r in server.requests if r["method"] == "POST"]
+        self.assertEqual(post["tool_choice"], "none")
+        self.assertNotIn("tools", post)
         self.assertNotIn(path, str(seen))
         self.assertNotIn(secret, str(progress))
 

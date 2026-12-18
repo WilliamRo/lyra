@@ -23,6 +23,7 @@ from legatuslib.session import EMPTY_REPLY_RECOVERY_PROMPT, Session, turn_policy
 from legatuslib.versions import Incompatible
 from test_legatus_host import Isolated, fixture
 from test_legatus_claude import (
+    _guest_cli,
     _isolated_managed_check,
     _make_wrapper,
     _private_dir,
@@ -1380,7 +1381,6 @@ class HostTeammateUnrestrictedTests(_HostTestMixin, Isolated, fixture.ServerCase
                     {"name": "AskUserQuestion", "input": {"q": "?"}},
                     {"name": "ExitPlanMode", "input": {}},
                 ], "reply_text": "unrestricted done"},
-                {"tools": [{"name": "Bash", "input": {"command": "echo hi"}}], "reply_text": ""},
             ],
         })
         invite = self.o.call(
@@ -1426,16 +1426,24 @@ class HostTeammateUnrestrictedTests(_HostTestMixin, Isolated, fixture.ServerCase
                             ("mcp__claude_ai_Slack__post", "allow"),
                         ],
                     )
-                    # Guest still denied on same session (silent settlement, zero 👍, Bash denied in PreToolUse)!
-                    cursor_before = len(unres_trace.read_text(encoding="utf-8").splitlines()) if unres_trace.exists() else 0
+                    # Inject a forbidden Bash request in the isolated child. The tripwire
+                    # must stop it before either hook approval or a post-tool answer.
+                    child_trace = self.root / "guest-bash.trace.jsonl"
+                    attempt = {"tools": [{"name": "Bash", "input": {"command": "echo hi"}}],
+                               "reply_text": "must not be posted"}
                     st_g, g_post = guest.call("POST", route, {"body": f"@{self.handle} run bash"})
                     self.assertEqual(st_g, 200, g_post)
-                    self.assertTrue(await asyncio.wait_for(w.step(True), 10))
-                    self.assertEqual(w.summary.last_denial, ("execute", "deny_all"))
-                    guest_rows = [json.loads(ln) for ln in unres_trace.read_text(encoding="utf-8").splitlines()[cursor_before:] if ln.strip()]
-                    guest_hooks = [r["data"] for r in guest_rows if r.get("kind") == "hook_resp"]
-                    self.assertEqual([(d["tool"], d["resp"]["response"]["hookSpecificOutput"]["permissionDecision"]) for d in guest_hooks],
-                                     [("Bash", "deny")])
+                    with _guest_cli(child_trace, attempt, host_mode=True), \
+                            patch.object(w.adapter, "prompt", wraps=w.adapter.prompt) as parent_prompt:
+                        self.assertTrue(await asyncio.wait_for(w.step(True), 10))
+                        parent_prompt.assert_not_awaited()
+                    rows = [json.loads(line) for line in child_trace.read_text(encoding="utf-8").splitlines()]
+                    self.assertIn("run bash", json.dumps(rows))
+                    self.assertFalse(any(r["kind"] in ("hook_resp", "can_use_tool_resp", "tool_gate") for r in rows))
+                    rec = store.ledger_get(self.handle, g_post["message"]["id"])
+                    self.assertEqual((rec["state"], rec["outcome"]), ("acked", "guest_denied"))
+                    self.assertTrue(w.guest_lock.exists())
+                    self.assertFalse(w.presence(True, False)["capabilities"]["guest_turns"])
                     guest_replies = [m["body"] for m in self.o.call("GET", route)[1]["messages"]
                                      if (m.get("reply_to") or {}).get("id") == g_post["message"]["id"]]
                     self.assertEqual(guest_replies, [])

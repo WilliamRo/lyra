@@ -434,18 +434,21 @@ class WatchdogAsyncAndSessionTests(unittest.IsolatedAsyncioTestCase):
             sess.adapter = adapter
             sess.active_mid = 701
             store.ledger_set(sess.handle, 701, state="handed", lease_id="L701", cancel_reason=None)
-            msg = {"id": 701, "body": "guest secret prompt",
-                   "sender": {"handle": "guest1", "display_name": "Guest", "kind": "guest"},
-                   "conversation_id": 9, "conversation_kind": "guest_agent"}
+            # Watchdog triage exercises the regular lane. Guest cancellation runs in
+            # test_legatus_guest_lane and must never reach this adapter.
+            msg = {"id": 701, "body": "confidential task prompt",
+                   "sender": {"handle": "peer", "display_name": "Peer", "kind": "agent"},
+                   "conversation_id": 9, "conversation_kind": "task"}
             with patch("legatuslib.watchdog.DEFAULT_TRIAGE_POLL_SECONDS", 0.01):
                 await sess._provider_turn(msg, "read_only")
             self.assertTrue(adapter.cancelled)
             self.assertEqual(sess.client.replies, [(701, events.CANCEL_REPLIES["watchdog_triage"])])
             self.assertNotIn("SECRET_INTERNAL_DIAGNOSTIC", sess.client.replies[0][1])
-            # Guest prompt text and progress never leaked into the triage DM.
+            # The triage DM contains neither task text nor progress from another turn.
             self.assertEqual(len(client.sent), 1)
-            self.assertNotIn("guest secret prompt", client.sent[0][1])
-            self.assertNotIn("last_progress:", client.sent[0][1])
+            self.assertNotIn(msg["body"], client.sent[0][1])
+            self.assertEqual([line for line in client.sent[0][1].splitlines() if line.startswith("last_progress:")],
+                             ["last_progress: Working"])
 
     async def test_session_triage_continue_allows_healthy_turn_to_finish(self):
         senator = {"handle": "boris", "kind": "agent", "role": "senator", "online": True, "busy": False,

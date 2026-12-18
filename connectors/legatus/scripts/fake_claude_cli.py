@@ -196,7 +196,14 @@ class FakeClaudeServer:
             sys.stderr.flush()
             sys.exit(9)
         joined = " ".join(self.argv)
-        if self.script.get("host_mode"):
+        if "--no-session-persistence" in self.argv:
+            for key in ("--tools", "--setting-sources"):
+                if key not in self.argv or self.argv[self.argv.index(key) + 1] != "":
+                    sys.exit(9)
+            if "--resume" in self.argv or any(k.upper().startswith("LYRA_") for k in os.environ):
+                sys.exit(9)
+            required_pairs = ("--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--system-prompt")
+        elif self.script.get("host_mode"):
             for forbidden in ("--setting-sources", "--strict-mcp-config"):
                 if forbidden in self.argv:
                     sys.stderr.write(f"FORBIDDEN_FLAG:{forbidden}\n")

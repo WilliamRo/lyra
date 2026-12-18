@@ -619,7 +619,7 @@ class GanttCorrectionTests(ServerCase):
     for _ in range(2):
       db = Database(dbfile)
       try:
-        self.assertEqual(db._version(), 48)
+        self.assertEqual(db._version(), 49)
         self.assertEqual(db.one("SELECT value FROM meta WHERE key='later_write'")[0], 'keep')
         self.assertEqual(db.one('SELECT COUNT(*) FROM task_gantt_corrections')[0], 0)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])

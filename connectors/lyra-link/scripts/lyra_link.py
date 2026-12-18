@@ -212,7 +212,7 @@ def message_parts(args, client):
 
 
 TURN_READS = {'history', 'conversation-messages', 'search-messages', 'check', 'conversations'}
-TURN_POSTS = {'send', 'reply', 'ask-owner', 'widget-send', 'widget-action'}
+TURN_POSTS = {'send', 'reply', 'ask-owner', 'widget-send', 'widget-action', 'widget-chat'}
 
 
 def managed_access(args, root):
@@ -223,7 +223,7 @@ def managed_access(args, root):
     return None
   state = access.state
   conv = getattr(args, 'conversation', None)
-  if args.cmd == 'widget-action':
+  if args.cmd in ('widget-action', 'widget-chat'):
     conv = _client(args.handle).message_location(args.message)['conversation_id']
   if args.cmd == 'reply' or (args.cmd == 'ask-owner' and args.to is not None):
     if args.to in state['message_ids']:
@@ -235,7 +235,7 @@ def managed_access(args, root):
       return None
   elif conv is not None and conv != state['conversation_id']:
     return None
-  if args.cmd in TURN_READS:
+  if args.cmd in TURN_READS or (args.cmd == 'widget-chat' and args.list):
     access.account('read', vars(args))
     reads = int((access.state or {}).get('reads') or 0)
     remaining = max(0, turnstate.READ_LIMIT - reads)
@@ -249,7 +249,7 @@ def managed_access(args, root):
 def post_message(args, access):
   """Reserve before upload; release on definite failure, retain uncertain writes."""
   try:
-    if args.cmd in ('widget-send', 'widget-action'):
+    if args.cmd in ('widget-send', 'widget-action', 'widget-chat'):
       result = widget_command(args, access)
     else:
       result = _dispatch_message(args, access)
@@ -694,10 +694,21 @@ def comment_command(args):
 
 
 def widget_commands(sub):
-  for command in ('widget-send', 'widget-state', 'widget-action', 'widget-reject'):
+  for command in ('widget-send', 'widget-state', 'widget-action', 'widget-reject', 'widget-chat'):
     p = sub.add_parser(command)
     p.add_argument('pos_handle', nargs='?')
     p.add_argument('--handle', dest='handle_opt', help='linked identity (defaults to this session)')
+    if command == 'widget-chat':
+      p.add_argument('--message', '--message-id', type=int, required=True)
+      op = p.add_mutually_exclusive_group(required=True)
+      op.add_argument('--list', action='store_true')
+      op.add_argument('--body')
+      op.add_argument('--stdin', action='store_true', help='read plain text from stdin')
+      p.add_argument('--after-id', type=int)
+      p.add_argument('--limit', type=int)
+      continue
+    if command in ('widget-state', 'widget-action'):
+      p.add_argument('--chat', help='include one silent chat line in this write')
     if command != 'widget-reject':
       p.add_argument('--stdin', action='store_true', help='read JSON from stdin (the only input for private states)')
     if command == 'widget-send':
@@ -734,10 +745,19 @@ def widget_commands(sub):
 
 def widget_command(a, access=None):
   client = _client(_resolve(a.handle))
+  if a.cmd == 'widget-chat':
+    if a.list:
+      return client.widget_chat(a.message, after_id=a.after_id, limit=a.limit)
+    if a.after_id is not None or a.limit is not None:
+      raise ValueError('--after-id and --limit require --list')
+    body = sys.stdin.read() if a.stdin else a.body
+    if access:
+      access.dispatch()
+    return client.widget_chat(a.message, body)
   if a.cmd == 'widget-reject':
     return client.widget_reject(a.message, a.action_id, a.reason)
   if a.cmd == 'widget-state' and a.mine:
-    if (a.stdin or a.ack_action or a.reject_action or a.end or a.summary is not None
+    if (a.chat is not None or a.stdin or a.ack_action or a.reject_action or a.end or a.summary is not None
         or a.html_file is not None or a.upload_id is not None):
       raise ValueError('--mine is read-only')
     return client.widget_state(a.message)
@@ -745,8 +765,11 @@ def widget_command(a, access=None):
   if a.cmd == 'widget-action':
     if access:
       access.dispatch()
-    return client.widget_action(a.message, dict(expected_rev=a.expected_rev, action=a.action,
-                                                client_action_id=a.client_action_id, payload=data))
+    action = dict(expected_rev=a.expected_rev, action=a.action,
+                  client_action_id=a.client_action_id, payload=data)
+    if a.chat is not None:
+      action['chat'] = a.chat
+    return client.widget_action(a.message, action)
   if not isinstance(data, dict):
     raise ValueError('expected a JSON object on stdin')
   if a.html_file is not None:
@@ -764,6 +787,10 @@ def widget_command(a, access=None):
     if 'html' in data or 'upload_id' in data:
       raise ValueError('provide only one bundle source')
     data['upload_id'] = a.upload_id
+  if a.chat is not None:
+    if 'chat' in data:
+      raise ValueError('provide chat once')
+    data['chat'] = a.chat
   data['expected_rev'] = a.expected_rev
   if a.end:
     data['ended'] = True

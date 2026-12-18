@@ -4,7 +4,7 @@ import sqlite3
 
 from . import security
 from .guest_tokens import GuestTokensMixin
-from .guest_redact import guest_output
+from .guest_redact import for_viewer, guest_output
 from .accounts import PASSWORD_MIN
 from .db import loads
 from .projects import HISTORY_SELECT, TASK_STATES, _entries
@@ -38,6 +38,14 @@ GUEST_CONVS = (
   'JOIN conversation_members cm ON cm.conversation_id=cv.id '
   "WHERE cv.kind IN ('human_dm','agent_guest') AND cm.principal_id=?"
 )
+
+
+def project_widget_chat(db, viewer, message):
+  mask = for_viewer(db, viewer)
+  if mask is None:
+    return message
+  sender = mask.project(message['sender'])
+  return dict(message, sender=sender, body=mask.project(message['body'], authored=True))
 
 
 def guest_chat_allowed(c, guest_id, cid):
@@ -571,7 +579,7 @@ class GuestsMixin(GuestTokensMixin):
                                           (guest['id'], pid)) is not None
       return (guest_chat_allowed(self.db.conn, guest['id'], payload.get('conversation_id'))
               and audience_allows(payload.get('audience'), guest))
-    if kind in ('message', 'reaction', 'conversation', 'comment', 'pin', 'widget', 'widget_action'):
+    if kind in ('message', 'reaction', 'conversation', 'comment', 'pin', 'widget', 'widget_action', 'widget_chat'):
       return guest_conv_allowed(self.db.conn, guest['id'], payload.get('conversation_id'))
     if kind in ('project', 'task_history') and payload.get('visibility') == 'internal':
       return False
@@ -609,11 +617,14 @@ class GuestsMixin(GuestTokensMixin):
               'comment': ('op', 'thread_id', 'parent_message_id', 'conversation_id', 'dismissed', 'sender_id', 'message_id'),
               'widget': ('conversation_id', 'message_id', 'rev', 'ended', 'summary', 'bundle_sha256',
                          'acked_actions', 'rejected_actions'),
+              'widget_chat': ('conversation_id', 'message_id', 'chat_id', 'sender', 'body', 'created_at'),
               'widget_action': ('conversation_id', 'message_id', 'action_message_id', 'action_id', 'status', 'rev'),
               'pin': ('action', 'conversation_id', 'message_id'),
               'project': ('id', 'project_id', 'task_id', 'action'), 'task_history': ('project_id', 'task_id'),
               'question': ('op', 'conversation_id', 'message_id', 'card_index', 'project_id')}
     safe = {k: data[k] for k in fields[kind] if k in data}
+    if kind == 'widget_chat':
+      safe = project_widget_chat(self.db, guest, safe)
     if kind == 'message':
       mid = data.get('id')
       safe['mentions_me'] = (

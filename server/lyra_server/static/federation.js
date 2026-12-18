@@ -684,6 +684,30 @@
     };
   }
 
+  // Task #356: a joined widget's avatar request: only this viewer, that chat's members and the senders it has loaded.
+  function extWidgetPerson(session, convId, id) {
+    var pick = function (p) { return { id: p.id, display_name: p.display_name, handle: p.handle, avatar: p.avatar }; };
+    var me = session.me || {};
+    var meId = me.principal_id != null ? me.principal_id : me.id;
+    if (meId != null && Number(meId) === id) {
+      return { id: id, display_name: me.name || me.display_name || me.handle, handle: me.handle, avatar: me.avatar };
+    }
+    var conv = findOrgConv(session, convId);
+    var st = convMsgs.get(convKey(session.org.id, convId));
+    var lists = [conv && Array.isArray(conv.members) ? conv.members : [],
+      ((st && st.messages) || []).map(function (m) { return m && m.sender; })];
+    var found = null;
+    for (var i = 0; i < lists.length; i += 1) {
+      for (var j = 0; j < lists[i].length; j += 1) {
+        var p = lists[i][j];
+        if (!p || Number(p.id) !== id) continue;
+        if (p.avatar !== undefined) return pick(p);
+        found = found || p;
+      }
+    }
+    return found ? pick(found) : null;
+  }
+
   function remoteAvatarEl(session, person, size, opts) {
     if (root.LyraAvatar && typeof root.LyraAvatar.el === 'function') {
       return root.LyraAvatar.el(person || {}, size || 'md', Object.assign({
@@ -1024,8 +1048,9 @@
         // A page or window read is out and may bring this message with its reactions as they were: re-read after.
         (rst.pendingRxIds || (rst.pendingRxIds = new Set())).add(Number(data.message_id));
       }
-    } else if ((kind === 'widget' || kind === 'widget_action') && data.message_id != null) {
+    } else if ((kind === 'widget' || kind === 'widget_action' || kind === 'widget_chat') && data.message_id != null) {
       // Task #351: revision-only events; the widget re-reads its own state (with only our private part) through this worker.
+      // Task #356: widget_chat carries one silent line (already redacted for us by that org); it goes to the running frame only.
       if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === data.conversation_id) {
         if (host && typeof host.widgetEvent === 'function') host.widgetEvent(kind, data, 'org:' + session.org.id);
         if (kind === 'widget_action') refreshOpenThread(session, data.conversation_id, false);
@@ -1114,6 +1139,8 @@
   function retireReplacedSession(orgId) {
     var prefix = String(orgId) + ':';
     dropJoinedDetail(orgId);                        // Task #353 R2: the replaced sign-in's project read is void
+    // Task #356 R3: its widgets, run approvals and avatar copies go with the old sign-in.
+    if (host && typeof host.dropWidgets === 'function') host.dropWidgets('org:' + orgId);
     clearStaged(prefix);
     convMsgs.forEach(function (st, k) {
       if (k.indexOf(prefix) !== 0 || !st.inFlight) return;
@@ -1263,6 +1290,8 @@
           }
         });
         session.convs = convs;
+        // Task #356: members (and their faces) may have changed; frames hear only the ids they asked for.
+        if (host && typeof host.widgetAvatars === 'function') host.widgetAvatars('org:' + session.org.id);
         scheduleRender();
       } else if (res.status === 0) {
         session.status = 'unreachable';
@@ -4092,8 +4121,21 @@
         viewerId: viewerId,
         orgName: session.org.memo_name,
         supported: !!(caps && caps.widget_v1 === true),
+        // Task #356: silent chat only where that org serves it; avatars only for people this chat already shows.
+        v2: !!(caps && caps.widget_v2 === true),
+        convId: conv.id,
+        person: function (id) {
+          if (!isSessionCurrent(session, myAuthGen, myWorkerGen)) return null;
+          return extWidgetPerson(session, conv.id, id);
+        },
+        resolveImage: function (path) {
+          if (!isSessionCurrent(session, myAuthGen, myWorkerGen)) return null;
+          return makeAvatarResolver(session)(path);
+        },
         api: function (method, path, body) {
-          if (!/^\/api\/v1\/messages\/\d{1,19}\/widget(?:\/bundle\?sha256=[0-9a-f]{64}|\/actions(?:\/\d{1,19})?)?$/.test(path)) {
+          var chat = /^\/api\/v1\/messages\/\d{1,19}\/widget\/chat(?:\?(?:after_id=\d{1,19}(?:&limit=\d{1,3})?|limit=\d{1,3}))?$/.test(path);
+          if (chat ? !(caps && caps.widget_v2 === true) :
+            !/^\/api\/v1\/messages\/\d{1,19}\/widget(?:\/bundle\?sha256=[0-9a-f]{64}|\/actions(?:\/\d{1,19})?)?$/.test(path)) {
             return Promise.reject({ status: 0, data: { error: 'not_allowed', message: 'Not a widget request.' } });
           }
           if (!isSessionCurrent(session, myAuthGen, myWorkerGen)) {
@@ -4617,6 +4659,7 @@
     closeExtMembers(false, true);
     closeExtMenu(false);
     dropExtComments();                              // Task #353: its comment sheet, pill and caches too
+    if (host && typeof host.leaveWidgets === 'function') host.leaveWidgets();   // Task #356: no card floats past its chat
   }
 
   // The chat on screen lets go of its search (timer, reads) and its overlays, always before its key leaves the view.
@@ -6033,7 +6076,11 @@
       if (h && h.worker) { try { h.worker.terminate(); } catch (_e) {} }
     });
     pendingJoinHandles.clear();
-    sessions.forEach(function (s) { terminateSessionWorker(s); });
+    sessions.forEach(function (s) {
+      terminateSessionWorker(s);
+      // Task #356 R3: Home sign-out drops every joined org's widgets, run approvals and avatar copies.
+      if (host && typeof host.dropWidgets === 'function' && s && s.org) host.dropWidgets('org:' + s.org.id);
+    });
     sessions.clear();
     savedOrgsOrder = [];
     activeThread = null;

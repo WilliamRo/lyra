@@ -387,6 +387,9 @@ class Task352JoinedOrgE2E(unittest.TestCase):
                            c.wait_for(f"document.querySelector('{VIEW}').dataset.threadKey === '{org}:{cid}'"
                                       f" && !!document.querySelector('{VIEW} .ext-pinned-bar:not([hidden]) .pinned-bar-count')", timeout=10))
     self.board_click(c, '.conv-seg .seg-btn[data-conv-tab="group"]')
+    # openRemoteConv does nothing until that org has signed in: wait for both orgs' chat rows (as open_thread does).
+    for org, cid in ((org_a, cid_a), (org_b, cid_b)):
+      c.wait_for(f"!!document.querySelector('#ext-orgs-sidebar .conv-row[data-ext-org=\"{org}\"][data-ext-conv=\"{cid}\"]')", timeout=12)
     # i. Four visits (A, B, A, B): one ArrowDown in the pins list moves one row.
     for org, cid in ((org_a, cid_a), (org_b, cid_b), (org_a, cid_a), (org_b, cid_b)):
       go(org, cid)

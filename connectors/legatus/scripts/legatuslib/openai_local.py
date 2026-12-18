@@ -483,6 +483,7 @@ class OpenAILocalSession:
         self.incompatible = None
         self.enforces_read_permission = True
         self.guest_turn = False
+        self.guest_guard = None
         self.models = {}
         self.config_options = []
         self.choices = OpenAILocalChoices([], default_effort=self.default_effort, complete=False)
@@ -862,8 +863,8 @@ class OpenAILocalSession:
             payload["stream_options"] = {"include_usage": True}
         if tools:
             payload["tools"] = tools
-            if tool_choice is not None:
-                payload["tool_choice"] = tool_choice
+        if tool_choice is not None and (tools or self.guest_guard):
+            payload["tool_choice"] = tool_choice
         if self.temperature is not None:
             payload["temperature"] = self.temperature
         if conn is not None:
@@ -979,6 +980,8 @@ class OpenAILocalSession:
 
                 def process_chunk(obj):
                     nonlocal saw_structured_reasoning, finish_reason, usage_obj
+                    if self.guest_guard:
+                        self.guest_guard("in", obj)
                     mark_update()
                     if isinstance(obj.get("usage"), dict):
                         usage_obj = obj["usage"]
@@ -1130,6 +1133,31 @@ class OpenAILocalSession:
         self.context_pct = calibrated_context_pct(used, self.n_ctx)
         self.on_event({"kind": "usage", "usage": {"used": used, "size": self.n_ctx}})
         return used
+
+    def guest_session(self, workspace, guard):
+        """Share transport settings and model selection only. No history store, summary or tool loop."""
+        child = OpenAILocalSession(
+            workspace, guard.event, policy="deny_all", base_url=self.base_url, model=self.model,
+            api_key_env=self.api_key_env, env={self.api_key_env: self._resolved_api_key()} if self.api_key_env else {},
+            default_effort=self.effort, thinking_mode=self.thinking_mode, thinking_budgets=self.thinking_budgets,
+            max_tokens=self.max_tokens, temperature=self.temperature, request_timeout_seconds=self.request_timeout_seconds,
+            context_tokens=self.n_ctx, shell_tool=False,
+        )
+        child.connection = OpenAILocalConnection(asyncio.get_running_loop())
+        child._is_llama_cpp = self._is_llama_cpp
+        child.guest_guard = guard
+        return child
+
+    async def guest_prompt(self, system, text):
+        if not self.guest_guard or self.policy != "deny_all" or self.history_path or self.shell_tool:
+            raise TransportError("guest_isolation")
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": text}]
+        result = await self._call_model(messages, tools=None, tool_choice="none", emit_events=False)
+        self.guest_guard("in", result)
+        self._record_usage(result)
+        if result.get("finish_reason") != "stop":
+            raise TransportError("guest_incomplete")
+        return result["text"]
 
     def _api_messages(self, history_msgs):
         sys_text = local_tools.SYSTEM_PROMPT

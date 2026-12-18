@@ -232,9 +232,74 @@ let widgetSession = 0;                  // bumped on sign-out: a bundle still lo
 function ensureWidgets() {
   if (widgetsUI) return Promise.resolve(widgetsUI);
   return (MOD.lazy ? MOD.lazy.load('widgets') : Promise.resolve()).then(() => widgetsUI || (widgetsUI = window.LyraWidgets.create({
-    api: (method, path, body) => api(method, path, body), copyText: (t) => copyText(t), toast: (t) => toast(t),
+    api: (method, path, body, signal) => api(method, path, body, {}, { signal }), copyText: (t) => copyText(t), toast: (t) => toast(t),
     isPhone: () => isPhoneViewport(), connected: () => !!S.conn.up, messagesBox: () => $('messages'),
+    person: (id, convId) => widgetPerson(id, convId),
+    viewerId: () => viewer()?.id ?? null, convId: () => S.conv?.id ?? null,   // Task #360: banner pins, per viewer and chat
+    // Task #363: whether a row is in the loaded window (yes while it is still loading), and a jump to one.
+    inWindow: (mid) => S.msgsConvId !== S.conv?.id || S.msgs.some((m) => m.id === mid),
+    jump: (mid, convId) => jumpToMessage(mid, { convId }),
+    composer: () => document.querySelector('#ext-thread-view:not([hidden]) .ext-composer') || $('composer'),
     assetUrl: (rel) => MOD.lazy ? MOD.lazy.assetUrl(rel) : '/static/' + rel })));
+}
+// Task #360 R2: an end clears this viewer's banner pin for that widget at once, even with widgets.js not loaded or another
+// chat open (nothing is loaded or fetched). Same shape and key rules as widgets.js: { viewerId: { convId: mid } }.
+const BANNER_PIN_KEY = 'lyra.widget.bannerPin.v1';
+function clearBannerPin(convId, mid) {
+  const ok = (k) => /^[1-9][0-9]{0,15}$/.test(k) && Number.isSafeInteger(Number(k)) && String(Number(k)) === k;
+  const me = viewer()?.id;
+  if (!Number.isSafeInteger(me) || me <= 0 || !Number.isSafeInteger(mid) || mid <= 0) return;
+  try {
+    const raw = JSON.parse(localStorage.getItem(BANNER_PIN_KEY) || 'null');
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw[me]?.[convId] !== mid) return;
+    const out = {};
+    for (const [v, per] of Object.entries(raw)) {
+      if (!ok(v) || !per || typeof per !== 'object' || Array.isArray(per)) continue;
+      for (const [c, m] of Object.entries(per)) {
+        if (ok(c) && Number.isSafeInteger(m) && m > 0 && !(v === String(me) && c === String(convId))) (out[v] || (out[v] = {}))[c] = m;
+      }
+    }
+    if (Object.keys(out).length) localStorage.setItem(BANNER_PIN_KEY, JSON.stringify(out));
+    else localStorage.removeItem(BANNER_PIN_KEY);
+  } catch (_e) { /* storage unavailable: nothing pinned here */ }
+}
+// Task #363: the thread is on screen: widgets.js repaints its banner. A pin for this viewer and chat whose widget is not
+// in the loaded window loads widgets.js just for that; with no pin it stays unloaded.
+function bannerResume() {
+  if (widgetsUI) { widgetsUI.resume(); return; }
+  if (!threadVisible() || S.msgsConvId !== S.conv.id) return;
+  let mid = null;
+  try { mid = JSON.parse(localStorage.getItem(BANNER_PIN_KEY) || 'null')?.[viewer()?.id]?.[S.conv.id]; } catch (_e) { return; }
+  if (!Number.isSafeInteger(mid) || mid <= 0) return;
+  const session = widgetSession;
+  ensureWidgets().then((ui) => { if (session === widgetSession) ui.resume(); }).catch(() => {});
+}
+// Task #356: a widget's avatar request resolves only people this viewer already sees (that chat's members and senders,
+// the board's faces and people). Anyone else is null, like an id that does not exist: no new read, no oracle.
+// R3: only that chat's participants (members, guests, senders loaded for it) pass; their newest face then comes from
+// the board's lists. A private guest or an agent outside the chat is null.
+function widgetPerson(id, convId) {
+  if (!Number.isSafeInteger(id)) return null;
+  const pick = (p) => ({ id: p.id, display_name: p.display_name, handle: p.handle, avatar: p.avatar });
+  const me = viewer();
+  if (me.id === id) return pick(me);
+  const conv = S.conv && S.conv.id === convId ? S.conv : (S.convs || []).find((c) => c.id === convId);
+  const seen = [conv?.members, conv?.guests, S.msgsConvId === convId ? (S.msgs || []).map((m) => m && m.sender) : null];
+  const hit = (lists) => {
+    let found = null;
+    for (const list of lists) {
+      for (const p of list || []) {
+        if (!p || p.id !== id) continue;
+        if (p.avatar !== undefined) return p;
+        found = found || p;
+      }
+    }
+    return found;
+  };
+  const inChat = hit(seen);
+  if (!inChat) return null;
+  const fresh = hit([S.board?.agents, S.board?.guest_faces, S.board?.owner ? [S.board.owner] : null, S.people]);
+  return pick(fresh && fresh.avatar !== undefined ? fresh : inChat);
 }
 // The bubble shows the author's text; the server appends the widget summary to the body for search and notices.
 function widgetBody(m) {
@@ -364,6 +429,8 @@ const fedHost = {
   isTyping: (t) => isTyping(t),
   widgetEvent: (type, d, scope) => widgetsUI?.onEvent(type, d, scope),
   dropWidgets: (scope) => widgetsUI?.dropScope(scope),
+  leaveWidgets: () => widgetsUI?.leave(),            // Task #356: a joined chat closing docks its floating card
+  widgetAvatars: (scope) => widgetsUI?.avatarsChanged?.(scope),
   enterRemoteThread: () => {
     if (S.conv) {
       leaveConv(true);
@@ -1170,7 +1237,11 @@ async function api(method, path, body, headers = {}, extra = {}) {
   let res;
   try { res = await fetch(path, opts); } finally { clearTimeout(timer); }
   if (MOD.lazy && res && res.headers) {
-    const build = res.headers.get('X-Lyra-Build');
+    // Task #359: an immutable or max-age response may come from the browser cache with the build it was first served
+    // under (a widget bundle after a deploy). Only a fresh answer says which build the server runs now.
+    const cc = (res.headers.get('Cache-Control') || '').toLowerCase();
+    const cached = !/\bno-(?:store|cache)\b/.test(cc) && (/\bimmutable\b/.test(cc) || /\b(?:s-)?max-age\s*=\s*0*[1-9]\d*/.test(cc));
+    const build = !cached && res.headers.get('X-Lyra-Build');
     if (build) MOD.lazy.observeBuild(build);
   }
   let data = {};
@@ -1697,6 +1768,7 @@ function setTab(tab, readThread = false) {
   if (tab !== 'chats' && pinsUI) pinsUI.closePopover(false);
   if (tab !== 'chats') closeWorkPop();
   if (tab !== 'chats') {                          // the comment pill speaks for a chat selection, Home's or a joined one
+    widgetsUI?.leave();                            // Task #356 R3: no widget floats or stays in full view over another tab
     const pill = $('comment-pill');
     if (pill) { pill.hidden = true; pill.onclick = null; pill.onpointerdown = null; pill._lcOwner = null; }
   }
@@ -1751,6 +1823,7 @@ function renderTabs() {
   }
   if (typeof syncProjectMemory === 'function') syncProjectMemory();
   window.syncSenateNotebooks?.();
+  bannerResume();                                  // Task #363: back on the Chats tab or the phone's thread
 }
 
 // Task #26: a click (or tap, or Enter) on the Chats tab while already on Chats opens the Unread quick list;
@@ -2652,7 +2725,7 @@ function invalidate(flags) {
 
 const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'roster_order', 'project', 'message', 'message_state',
   'message_progress', 'queue_reordered', 'reaction', 'question', 'comment', 'pin', 'conversation', 'server', 'role_badge', 'memory', 'memory_read',
-  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'widget', 'widget_action', 'replay_end', 'reset', 'tick'];
+  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'widget', 'widget_action', 'widget_chat', 'replay_end', 'reset', 'tick'];
 
 function stopEvents(keepGrace) {
   if (S.es) { S.es.close(); S.es = null; }
@@ -3067,11 +3140,15 @@ function onEvent(type, ev) {
       break;
     case 'widget':
     case 'widget_action':
+      if (type === 'widget' && d.ended) clearBannerPin(d.conversation_id, d.message_id);   // Task #360 R2
       if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
       if (inConv) {
         widgetsUI?.onEvent(type, d, 'local');
         if (type === 'widget_action') invalidate(d.status === 'pending' ? { convAppend: true } : { convDirtyId: d.action_message_id });
       }
+      break;
+    case 'widget_chat':                                // Task #356: a silent line for a running widget; the thread never changes
+      if (inConv) widgetsUI?.onEvent(type, d, 'local');
       break;
     case 'pin':
       if (d.conversation_id != null) S.pinsCache.delete(d.conversation_id);
@@ -5017,7 +5094,7 @@ function paceTick(box, pace, rem, win) {
 function paintPace(box, pace) {
   const t = box.querySelector('.pace');
   t.hidden = pace == null;
-  if (pace != null) t.style.left = pace + '%';
+  if (pace != null) t.style.left = `clamp(1px, ${pace}%, calc(100% - 1px))`;   // Task #362: the 2px pip stays inside the track
   box.querySelector('.fill').className = 'fill ' + B.remClass(+box.dataset.rem, pace);
 }
 
@@ -5047,6 +5124,12 @@ function paintResetCountdowns() {
     const text = quotaText(el.getAttribute('data-reset-prefix') || '', Number(el.getAttribute('data-reset-at'))) + paceText(pace);
     if (el.classList.contains('qbar')) {
       el.dataset.tip = text;
+      const cap = el.querySelector('.qbar-reset');
+      if (cap) {
+        const sec = Math.floor(Number(el.getAttribute('data-reset-at')) - now());
+        cap.hidden = sec <= 0;
+        if (sec > 0) cap.textContent = 'resets ' + uptime(sec);
+      }
       const track = el.querySelector('.track');
       if (track) track.setAttribute('aria-label', text + (el.classList.contains('is-low') ? ', low' : ''));
     } else {
@@ -5124,6 +5207,8 @@ function poolMeterRows(pool, { withPoolName = '' } = {}) {
       { cls: B.remClass(remain, pace), ariaLabel, valAttrs: resetAttrs(left, m.resets_at), stacked: true });
     paceTick(row, pace, remain, B.windowSec(m));
     row.classList.toggle('is-low', remain < 10);
+    row.classList.toggle('is-zero', Math.round(remain) === 0);
+    if (Math.round(remain) === 0) row.querySelector('.fill').style.width = '0%';   // shown as 0%: no sliver
     rows.push(row);
   }
   return rows;
@@ -5312,27 +5397,34 @@ function quotaBars(pool) {
   if (!bars.length) return h('span', { class: 'rail-sub', text: 'quota unknown' });
   const grouped = bars.some((b) => b.group);
   const children = [];
-  let lastGroup = null;
+  let lastGroup = null, section = null;
   for (const b of bars) {
     if (grouped && b.group && b.group !== lastGroup) {
       lastGroup = b.group;
+      // Task #362: each model group is one section; a low one carries the red accent, its header stays calm.
       const low = B.quotaLevels(pool).some(level => level.group === b.group && level.remaining < 10);
-      children.push(h('span', { class: 'qbar-group' + (low ? ' is-low' : ''), text: b.group }));
+      section = h('span', { class: 'qbar-section' + (low ? ' is-low' : '') },
+        h('span', { class: 'qbar-group' + (low ? ' is-low' : ''), text: b.group }));   // is-low: a hook only, no colour
+      children.push(section);
     }
+    const zero = Math.round(b.remaining) === 0;
     const fill = h('span', { class: 'fill ' + b.cls });
-    fill.style.width = pct(b.remaining) + '%';
+    fill.style.width = (zero ? 0 : pct(b.remaining)) + '%';      // shown as 0%: no sliver for 0.4% left
     const prefix = `${b.name}: ${Math.round(b.remaining)}% left`;
     const text = quotaText(prefix, b.resets_at) + paceText(b.pace);
     const attrs = Object.assign(
-      { class: 'qbar' + (b.short ? ' is-short' : '') + (b.cls === 'bad' ? ' is-low' : ''), 'data-tip': text, 'data-window': b.label },
+      { class: 'qbar' + (b.short ? ' is-short' : '') + (b.cls === 'bad' ? ' is-low' : '') + (zero ? ' is-zero' : ''),
+        'data-tip': text, 'data-window': b.label },
       resetAttrs(prefix, b.resets_at));
     if (b.group) attrs['data-group'] = b.group;
+    const ts = resetAt(b.resets_at), sec = ts == null ? 0 : Math.floor(ts - now());
     const bar = h('span', attrs,
       h('span', { class: 'qbar-label', text: b.label }),
       h('span', { class: 'track', role: 'img', 'aria-label': text + (b.cls === 'bad' ? ', low' : '') }, fill),
-      h('span', { class: 'qbar-val tnum', text: `${Math.round(b.remaining)}%` }));
+      h('span', { class: 'qbar-val tnum', text: `${Math.round(b.remaining)}%` }),
+      zero && sec > 0 ? h('span', { class: 'qbar-reset tnum', text: 'resets ' + uptime(sec) }) : null);
     paceTick(bar, b.pace, b.remaining, b.win);
-    children.push(bar);
+    if (grouped && section && b.group) section.append(bar); else children.push(bar);
   }
   return h('span', { class: 'quota-bars' + (grouped ? ' is-grouped' : '') }, children);
 }
@@ -6187,6 +6279,7 @@ function applyPrincipals(all) {
   for (const entry of S.cache.values()) B.refreshPeople(entry.msgs, people);
   if (all) { renderAgents(); renderConvList(); window.syncOpenHistory?.(); }
   else if (n) renderConvList();
+  widgetsUI?.avatarsChanged?.('local');              // Task #356: frames hear new faces for the ids they asked for
   if (S.conv && (all || n || isGuest())) { renderThreadHeader(); renderComposerIdle(); }
   if (n && S.conv && S.msgsConvId === S.conv.id) renderMessages({ keep: true });
   else if (commentsUI && S.conv && S.msgsConvId === S.conv.id) commentsUI.syncVisibleThreads();
@@ -8675,6 +8768,7 @@ function goBackToList() {
   closeTaskPriorityMenu(false);
   closeMention();
   commentsUI?.hidePill();
+  widgetsUI?.leave();                              // Task #356 R3: back to the list docks a floating widget
   if (S.ts.open) closeThreadSearch(false);
   if (pinsUI) pinsUI.closePopover(false);
   closeWorkPop();
@@ -10749,6 +10843,7 @@ function renderMessages(opts) {
   }
   if (S.conv.scrollbarReadTop != null) S.conv.scrollbarReadTop = box.scrollTop;   // ignore this render's scroll
   maybeMarkRead();
+  bannerResume();                                  // Task #363: a new window may hold, or drop, the pinned widget
 }
 
 $('messages').addEventListener('scroll', () => {
@@ -13213,6 +13308,7 @@ function openRosterAgent(agentId) {
 function openSectionFromQuick(section) {
   if (section === 'senate' || section === 'servers') { openSenateSubtab('governance'); return; }
   if (section === 'chats') {
+    if (isPhoneViewport()) widgetsUI?.leave();     // Task #356 R3: the list replaces the thread on a phone
     S.view.activeTab = 'chats';
     S.view.mobileChatView = 'list';
     saveView();
@@ -13222,6 +13318,7 @@ function openSectionFromQuick(section) {
     return;
   }
   if (section === 'projects') {
+    widgetsUI?.leave();
     S.view.activeTab = 'projects';
     S.view.projectView = 'list';
     saveView();

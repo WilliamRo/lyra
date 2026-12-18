@@ -232,7 +232,10 @@ class Task351E2E(unittest.TestCase):
            " f.addEventListener('load', () => f.__loads++); return true; })()")
     self.click(c, self.card(probe['id']) + ' .lw-tool[aria-label="Open full view"]')
     c.wait_for(f"document.querySelector({json.dumps(self.card(probe['id']))}).matches(':popover-open')", timeout=3)
-    self.wait_h(c, probe['id'], 311)
+    # Task #356 Option A: the frame fills the tall stage (100dvh less 48 px) less the header and the live strip.
+    k = json.dumps(self.card(probe['id']))
+    c.wait_for(f"(() => {{ const k = document.querySelector({k}); return Math.round(parseFloat(k.querySelector('iframe').style.height))"
+               " === Math.round(innerHeight - 50 - k.querySelector('.lw-head').offsetHeight - k.querySelector('.lw-strip').offsetHeight); })()", timeout=8)
     same = c.eval(f"(() => {{ const f = document.querySelector({json.dumps(self.card(probe['id']) + ' iframe')});"
                   " return [f === window.__probeFrame, f.__loads, document.activeElement.getAttribute('aria-label')]; })()")
     self.assertEqual(same, [True, 0, 'Close full view'])
@@ -299,7 +302,7 @@ class Task351E2E(unittest.TestCase):
     c.eval(f"document.querySelector('.msg[data-msg-id=\"{mid}\"]').focus(), true")
     key(c, 'ArrowRight', 39)
     c.wait_for("document.activeElement.getAttribute('aria-label') === 'Open full view'", timeout=3)
-    for _ in range(3):
+    for _ in range(4):                              # Float, Reload, Collapse (Task #356 added Float), More
       key(c, 'ArrowRight', 39)
     c.wait_for("document.activeElement.getAttribute('aria-label') === 'More'", timeout=3)
     key(c, 'ArrowRight', 39)
@@ -339,7 +342,7 @@ class Task351E2E(unittest.TestCase):
     # actions and expands are still refused, by the bridge and by the board.
     c.eval(f"document.querySelector('.msg[data-msg-id=\"{mid}\"]').focus(), true")
     key = board.WiredBoardTests.board_key
-    for _ in range(5):
+    for _ in range(6):
       key(c, 'ArrowRight', 39)
       if c.eval("document.activeElement.classList.contains('lw-frame-box')"):
         break

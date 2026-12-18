@@ -154,7 +154,7 @@ class GuestTokensMixin:
       'guest_sse': True,
       'avatars': True,
       'self_avatar': bool(shell),
-      **({'attachment_upload_v1': True, 'widget_v1': True, 'comments_v1': True} if shell else {}),
+      **({'attachment_upload_v1': True, 'widget_v1': True, 'widget_v2': True, 'comments_v1': True} if shell else {}),
       'shell_remember_days': int(self.settings.guest_shell_remember_days),
     }
 

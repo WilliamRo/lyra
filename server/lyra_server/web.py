@@ -1729,6 +1729,21 @@ def h_widget_state(ctx, mid):
   return ctx.app.widget_state(ctx.principal, int(mid), include_all=ctx.can_read_all)
 
 
+@route('GET', r'/api/v1/messages/(\d{1,19})/widget/chat', SHARED)
+def h_widget_chat_list(ctx, mid):
+  q = ctx.query(keep_blank_values=True)
+  if any(not re.fullmatch('[0-9]{1,19}', q[k]) for k in ('after_id', 'limit') if k in q):
+    raise ApiError(422, 'bad_widget_chat_page')
+  return ctx.app.widget_chat_list(ctx.principal, int(mid), after_id=_int(q.get('after_id')),
+                                  limit=int(q.get('limit', 50)), include_all=ctx.can_read_all)
+
+
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/chat', SHARED)
+def h_widget_chat_send(ctx, mid):
+  ctx.response_status = 201
+  return ctx.app.widget_chat_send(ctx.principal, int(mid), ctx.body(unique_fields=True))
+
+
 @route('PATCH', r'/api/v1/messages/(\d{1,19})/widget', EITHER)
 def h_widget_patch(ctx, mid):
   return ctx.app.patch_widget(ctx.principal, int(mid), ctx.body(limit=2 * 1024 * 1024, unique_fields=True))
@@ -2162,13 +2177,13 @@ class Ctx:
 GUEST_API = frozenset((
   h_agent_me, h_projects, h_project_detail, h_avatar, h_convs, h_conv_get, h_conv_msgs,
   h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline, h_image, h_attachment_limits,
-  h_read, h_conv_send,
+  h_read, h_conv_send, h_widget_chat_list, h_widget_chat_send,
 ))
 GUEST_SHELL_API = frozenset((
   h_agent_me, h_self_avatar, h_self_picture, h_projects, h_project_detail, h_avatar, h_convs,
   h_conv_get, h_conv_msgs, h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline,
   h_image, h_attachment_limits, h_upload, h_read, h_conv_send, h_guest_shell_logout,
-  h_widget_bundle, h_widget_state, h_widget_action, h_widget_withdraw,
+  h_widget_bundle, h_widget_state, h_widget_action, h_widget_withdraw, h_widget_chat_list, h_widget_chat_send,
   h_react_add, h_react_del,           # Task #335: joined-org reactions from a trusted Home
   # Task #353: joined-org quoted comment threads (create, read, reply, dismiss or reopen one's own)
   h_comment_create, h_comment_get, h_comment_post, h_comment_patch,
@@ -2625,7 +2640,7 @@ class Handler(BaseHTTPRequestHandler):
               ceiling = ctx.app.guest_ceiling_now(ctx.app.db.conn, ctx.principal)
               ctx.principal = dict(ctx.principal, ceiling=ceiling)
           out = fn(ctx, *hit.groups())
-          if ctx.is_guest and isinstance(out, dict) and 'message' in out:
+          if ctx.is_guest and fn is not h_widget_chat_send and isinstance(out, dict) and 'message' in out:
             out['message'] = guest_message(out['message'])
           # Final copy after shaping, including compact snapshots, write echoes and nested card replies.
           if mask is not None:
@@ -2649,7 +2664,7 @@ class Handler(BaseHTTPRequestHandler):
           elif fn is h_widget_bundle:
             cache = 'private, max-age=3600, immutable' if 'sha256' in ctx.query() else 'private, no-store'
             self._json(ctx.response_status, out, ctx.cookie_out, {'Vary': 'Cookie, Authorization'}, cache=cache)
-          elif fn is h_widget_state:
+          elif fn in (h_widget_state, h_widget_chat_list):
             self._json(ctx.response_status, out, ctx.cookie_out, cache='private, no-store')
           else:
             self._json(ctx.response_status, out, ctx.cookie_out)

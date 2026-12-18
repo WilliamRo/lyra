@@ -13,6 +13,13 @@
   const LOCAL_MAX = 8192;
   const UPDATING = 'This widget is updating. Try again in a moment.';          // saveLocal bytes kept per widget, in memory only
   const COLLAPSE_KEY = 'lyra.widgets.collapsed';
+  // Task #356: float (desktop picture-in-picture, phone top dock), the Option A stage and the bridge's v2 parts.
+  const FLOAT_KEY = 'lyra.widgets.float';     // the floating rect, for this tab's session only
+  const FLOAT_MIN = { w: 300, h: 200 };
+  const DOCK_SHARE = 0.44;                    // the phone dock's share of the screen height
+  const STAGE_GAP = 48;                       // desktop full view: 24 px above and below the stage
+  const AV_PX = 64;                           // avatars reach a frame as 64 x 64 data: URIs only
+  const CHAT_MAX = 300;                       // characters in one silent chat line
   const FRAME_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; " +
     "font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
   // Chart tokens (validated: blue/red diverging pair against Lyra's card surface, both themes).
@@ -69,7 +76,9 @@
   //  - events, ports and messages are read through cached getters and called with a cached Reflect.apply;
   //  - its own <script> element is removed before the author's HTML is parsed.
   // It never sees another viewer's private state: the host only ever has this viewer's.
-  function bridge(NONCE) {
+  // Task #356: FEAT says which v2 parts this host offers this frame ({ avatars, chat, float }); author code feature-detects
+  // LyraWidget.avatars and LyraWidget.chat, which exist only when offered.
+  function bridge(NONCE, FEAT) {
     'use strict';
     const apply = Reflect.apply;
     const desc = (proto, name) => Object.getOwnPropertyDescriptor(proto, name);
@@ -88,9 +97,12 @@
     const listen = (target, type, fn, capture) => apply(on, target, [type, fn, !!capture]);
     const me = document.currentScript;
     if (me) me.remove();
-    const subs = { state: [], theme: [], viewport: [], restore: [] };
+    const subs = { state: [], theme: [], viewport: [], restore: [], chat: [], avatars: [] };
     const pending = new Map();
-    let port = null, ctx = null, seq = 0, lastH = -1;
+    const calls = new Map();                     // chat and avatar requests waiting for the host's answer
+    const faces = Object.create(null);           // principal id -> data: URI (or null) the host has given
+    let port = null, ctx = null, seq = 0, cseq = 0, lastH = -1;
+    const feat = freeze({ avatars: !!(FEAT && FEAT.avatars), chat: !!(FEAT && FEAT.chat), float: !!(FEAT && FEAT.float) });
     const send = (msg) => { if (port) apply(post, port, [msg]); };
     const report = (e) => send({ type: 'lw:error', message: String((e && e.message) || e).slice(0, 300) });
     const emit = (kind, value) => subs[kind].slice().forEach((cb) => { try { cb(value); } catch (e) { report(e); } });
@@ -105,7 +117,19 @@
       r.dataset.mode = v.mode;
       r.dataset.pointer = v.pointer;
       r.dataset.capped = v.capped ? '1' : '0';
+      r.style.setProperty('--lw-full-h', typeof v.availableHeight === 'number' ? v.availableHeight + 'px' : 'auto');
     }
+    const call = (type, data) => new Promise((resolve, reject) => {
+      if (!port) { reject({ code: 'not_ready', message: 'The widget is still starting.' }); return; }
+      const id = 'c' + (++cseq);
+      calls.set(id, { resolve, reject });
+      send(Object.assign({ type, id }, data));
+    });
+    const keepFaces = (map) => {
+      const out = {};
+      for (const k of Object.keys(map || {})) { const v = map[k]; faces[k] = out[k] = typeof v === 'string' ? v : null; }
+      return out;
+    };
     function measure() {
       const h = Math.ceil(document.documentElement.getBoundingClientRect().height);
       if (h !== lastH) { lastH = h; send({ type: 'lw:resize', height: h }); }
@@ -143,7 +167,37 @@
       expand() { if (active()) send({ type: 'lw:expand' }); },
       saveLocal(obj) { send({ type: 'lw:local', data: obj }); },
       announce(text) { send({ type: 'lw:announce', text: String(text).slice(0, 200) }); },
+      features: feat,
     };
+    // The host answers only for people this viewer can already see in this chat or org, always as data: URIs.
+    if (feat.avatars) {
+      api.avatars = freeze({
+        get(ids) {
+          const list = (Array.isArray(ids) ? ids : [ids]).slice(0, 64).map(String).filter((x) => /^[0-9]{1,19}$/.test(x));
+          return call('lw:avatars', { ids: list }).then(keepFaces);
+        },
+        url(id) { const v = faces[String(id)]; return typeof v === 'string' ? v : null; },
+        onChange(cb) { subs.avatars.push(cb); },
+      });
+    }
+    // Silent chat (live widgets): lines go to this widget's timeline, never to the conversation or an agent's turn.
+    if (feat.chat) {
+      api.chat = freeze({
+        list(opts) {
+          const o = opts || {};
+          return call('lw:chat-list', { afterId: o.afterId == null ? o.after_id : o.afterId, limit: o.limit });
+        },
+        send(body) {
+          const text = typeof body === 'string' ? body.trim() : '';
+          const n = Array.from(text).length;
+          if (!n || n > 300) return Promise.reject({ code: 'bad_body', message: 'A chat line takes 1 to 300 characters.' });
+          if (!active()) return Promise.reject({ code: 'no_gesture', message: 'Sending needs a click or a key press.' });
+          return call('lw:chat-send', { body: text });
+        },
+        onMessage(cb) { subs.chat.push(cb); },
+        onChat(cb) { subs.chat.push(cb); },
+      });
+    }
     Object.defineProperty(window, 'LyraWidget', { value: freeze(api), enumerable: true });
     function onPort(ev) {
       const m = apply(evData, ev, []);
@@ -157,6 +211,15 @@
         pending.delete(m.id);
         if (p.el && p.el.isConnected) { p.el.removeAttribute('aria-busy'); p.el.disabled = false; }
         if (m.ok) p.resolve(m.result); else p.reject(m.error);
+      } else if (m.type === 'lw:call-result') {
+        const c = calls.get(m.id);
+        if (!c) return;
+        calls.delete(m.id);
+        if (m.ok) c.resolve(m.result); else c.reject(m.error);
+      } else if (m.type === 'lw:chat') {
+        if (feat.chat && m.message) emit('chat', m.message);
+      } else if (m.type === 'lw:avatars') {
+        if (feat.avatars) emit('avatars', keepFaces(m.avatars));
       } else if (m.type === 'lw:focus') {
         const t = document.querySelector('[autofocus], [data-lw-act]:not(:disabled), button:not(:disabled), input, select, textarea');
         (t || document.body).focus();
@@ -207,6 +270,10 @@
       'm6.4 8 1.7 1.6-1.7 1.6M9.4 11.2h1.6'],
     lock: ['M5 7V5.6a3 3 0 0 1 6 0V7M3.8 7h8.4v6.2H3.8z'],
     expand: ['M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9'],
+    float: ['M13.25 7.25v-3a1.5 1.5 0 0 0-1.5-1.5h-8a1.5 1.5 0 0 0-1.5 1.5v6.5a1.5 1.5 0 0 0 1.5 1.5h2.5', 'M8.75 9.25h5v4h-5z'],
+    // Task #357: back into the frame (an arrow ending inside it), unlike float's pop-out and close's cross.
+    dock: ['M7 2.75h5.25a1.5 1.5 0 0 1 1.5 1.5v7.5a1.5 1.5 0 0 1-1.5 1.5h-8a1.5 1.5 0 0 1-1.5-1.5V9', 'M2.25 2.25 7.75 7.75M7.75 4.25v3.5h-3.5'],
+    pin: ['M6 2.7h4l-.7 3.3 2 2H4.7l2-2L6 2.7z', 'M8 10v3.3'],      // Task #361: the board's pin, at 16 px
     reload: ['M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3'],
     collapse: ['m4 10 4-4 4 4'],
     open: ['m4 6 4 4 4-4'],
@@ -221,7 +288,7 @@
   function ico(name, size) {
     const s = document.createElementNS(SVG, 'svg');
     s.setAttribute('viewBox', '0 0 16 16'); s.setAttribute('width', size || 16); s.setAttribute('height', size || 16);
-    s.setAttribute('aria-hidden', 'true'); s.setAttribute('class', 'lw-i');
+    s.setAttribute('aria-hidden', 'true'); s.setAttribute('class', 'lw-i'); s.setAttribute('data-icon', name);
     for (const d of PATHS[name]) {
       const p = document.createElementNS(SVG, 'path');
       p.setAttribute('d', d);
@@ -246,6 +313,44 @@
   function gesture() { const u = navigator.userActivation; return !u || u.isActive; }
   function errorCode(e) { return (e && e.data && (e.data.error || e.data.code)) || (e && e.error) || null; }
   function errorText(e, fallback) { return (e && e.data && e.data.message) || (e && e.message) || fallback; }
+
+  // --- Task #356: the host avatar bridge --------------------------------------------------------------
+  // A frame never sees an avatar URL: a preset becomes an inline SVG, a picture a 64 x 64 copy drawn offscreen.
+  function faceSpec(p) {
+    const AV = root.LyraAvatar;
+    if (AV && typeof AV.spec === 'function') return AV.spec(p);
+    const name = String((p && (p.display_name || p.handle)) || '?');
+    return { bg: '#475569', fg: '#ffffff', text: Array.from(name)[0].toUpperCase(), image: null };
+  }
+  function presetSvg(s) {
+    const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
+    const hex = (v, d) => (/^#[0-9a-fA-F]{6}$/.test(v || '') ? v : d);
+    const fs = Array.from(String(s.text || '')).length > 1 ? 26 : 30;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${AV_PX}" height="${AV_PX}" viewBox="0 0 64 64">` +
+      `<rect width="64" height="64" fill="${hex(s.bg, '#475569')}"/><text x="32" y="32" dy=".35em" text-anchor="middle" ` +
+      `font-family="system-ui,-apple-system,'Segoe UI',sans-serif" font-size="${fs}" font-weight="600" fill="${hex(s.fg, '#ffffff')}">` +
+      `${esc(s.text || '?')}</text></svg>`;
+    return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  }
+  // Only the board's own avatar paths or a joined org's worker-made blob: URL are ever drawn (never a remote URL).
+  async function downscale(src) {
+    const url = await src;
+    if (typeof url !== 'string' || !(/^\/(?:static|api\/v1)\/avatars\/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/.test(url) || /^blob:/.test(url))) return null;
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = url;
+    await img.decode();
+    const w = img.naturalWidth, h = img.naturalHeight, side = Math.min(w, h);
+    if (!side) return null;
+    const c = document.createElement('canvas');
+    c.width = c.height = AV_PX;
+    const g = c.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(img, (w - side) / 2, (h - side) / 2, side, side, 0, 0, AV_PX, AV_PX);
+    const out = c.toDataURL('image/webp', 0.86);
+    return /^data:image\/(?:webp|png);base64,/.test(out) ? out : null;
+  }
+  function chatCount(text) { return Array.from(text).length; }
 
   // SHA-256 of the UTF-8 text. SubtleCrypto needs a secure context; a LAN board on plain HTTP uses this small fallback.
   const K256 = new Uint32Array([0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -311,17 +416,58 @@
   function writeCollapsed(set) {
     try { root.localStorage.setItem(COLLAPSE_KEY, JSON.stringify(Array.from(set).slice(-300))); } catch (_e) { /* private mode */ }
   }
+  // Task #360: a personal "pin to banner", per viewer and chat: { "<viewerId>": { "<convId>": <message id> } }. Ids only
+  // (no title, summary or content), validated on every read; storage errors leave it unpinned.
+  const BANNER_KEY = 'lyra.widget.bannerPin.v1';
+  const ID_RE = /^[1-9][0-9]{0,15}$/;
+  function posInt(v) { return Number.isSafeInteger(v) && v > 0 ? v : null; }
+  // R2 (#3163): a key is a safe positive integer written canonically (9007199254740992 and up are dropped).
+  function idKey(k) { return ID_RE.test(k) && !!posInt(Number(k)) && String(Number(k)) === k; }
+  function readBanner() {
+    try {
+      const raw = JSON.parse(root.localStorage.getItem(BANNER_KEY) || '{}'), out = {};
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+      for (const [v, per] of Object.entries(raw)) {
+        if (!idKey(v) || !per || typeof per !== 'object' || Array.isArray(per)) continue;
+        for (const [c, mid] of Object.entries(per)) if (idKey(c) && posInt(mid)) (out[v] || (out[v] = {}))[c] = mid;
+      }
+      return out;
+    } catch (_e) { return {}; }
+  }
+  // Task #361: says whether the write happened, so a failed write never shows a pin or a toast.
+  function writeBanner(all) {
+    try {
+      if (Object.keys(all).length) root.localStorage.setItem(BANNER_KEY, JSON.stringify(all));
+      else root.localStorage.removeItem(BANNER_KEY);               // nothing pinned: nothing kept
+      return true;
+    } catch (_e) { return false; }                                 // private mode or full: nothing changed
+  }
+  function readFloatRect() {
+    try {
+      const r = JSON.parse(root.sessionStorage.getItem(FLOAT_KEY) || 'null');
+      return r && ['x', 'y', 'w', 'h'].every((k) => Number.isFinite(r[k])) ? { x: r.x, y: r.y, w: r.w, h: r.h } : null;
+    } catch (_e) { return null; }
+  }
+  function writeFloatRect(r) {
+    try { root.sessionStorage.setItem(FLOAT_KEY, JSON.stringify(r)); } catch (_e) { /* private mode */ }
+  }
 
   // --- the manager ------------------------------------------------------------------------------
   function create(host) {
-    // host: { api(method, path, body), copyText(text), toast(text), isPhone(), connected(), messagesBox(), jump(mid) }
+    // host: { api(method, path, body), copyText(text), toast(text), isPhone(), connected(), messagesBox(), jump(mid),
+    //         person(id, convId) (Task #356: a principal this viewer can see there, else null), composer() }
+    // A joined org's env brings its own api, person and resolveImage, and v2 when that org serves widget chat.
     const cards = new Map();            // key -> W (key = scope + ':' + message id)
     const bundles = new Map();          // sha256 -> verified html (content addressed, so shared across scopes)
     const trusted = new Set();          // remote widget keys the viewer chose to run this session
     const collapsed = readCollapsed();
+    const faceCache = new Map();        // scope -> Map(picture path or preset -> Promise<data: URI>), dropped with the scope
     let theme = resolveTheme();
     let mountedOrder = [];
     let pin = null;
+    let rec = null, recSeq = 0, recAbort = null;   // Task #363: the unloaded pin's record (see pinRecord)
+    let floatW = null;                  // the one floating card
+    let floatRect = readFloatRect();
 
     // Mount within one screen of the thread's scroller, unmount beyond three. The observers are rooted on that scroller
     // (Home #messages or a joined org's thread): a viewport root would count every clipped card as far away.
@@ -341,7 +487,7 @@
         far: new IntersectionObserver((entries) => {
           for (const en of entries) {
             const W = en.target._lw;
-            if (W && !en.isIntersecting && W.frame && !W.expanded && !W.card.contains(document.activeElement)) unload(W);
+            if (W && !en.isIntersecting && W.frame && !W.expanded && !W.floating && !W.card.contains(document.activeElement)) unload(W);
           }
         }, { root: rootEl, rootMargin: '300% 0px' }),
         seen: new IntersectionObserver((entries) => {
@@ -365,20 +511,56 @@
       }
       const o = W.obs = observersFor(W.card.closest('#messages, .ext-thread-scroll') || null);
       o.near.observe(W.card); o.far.observe(W.card); o.seen.observe(W.card);
+      watchThread(W.card.closest('#ext-thread-view, #messages'));
+      schedulePin();
+    }
+    // R4: a card whose thread goes away (a chat switch, a joined thread closed or rebuilt) gives up its frame, its port and
+    // any load or swap still out, at once. What it knew (local UI state, receipt, state, dismissals) stays on W for its next
+    // mount. The thread containers persist, so one observer on each sees every row leave.
+    const threadRoots = new Set();
+    const detachWatch = new MutationObserver((records) => { if (records.some((r) => r.removedNodes.length)) retireDetached(); });
+    function watchThread(box) {
+      if (!box || threadRoots.has(box)) return;
+      threadRoots.add(box);
+      detachWatch.observe(box, { childList: true, subtree: true });
+    }
+    function retireDetached() {
+      for (const W of cards.values()) {
+        if (!W.card || W.card.isConnected || !(W.frame || W.loading || W.swapToken)) continue;
+        if (W.expanded) collapseFull(W, false);
+        if (W.floating) dock(W, false, false);
+        teardownFrame(W);                            // closes the port and moves the generation on: late reads build nothing
+        if (W.obs) { W.obs.near.unobserve(W.card); W.obs.far.unobserve(W.card); W.obs.seen.unobserve(W.card); }
+        W.card.dataset.state = 'unmounted';
+      }
     }
 
     function touch(W) { mountedOrder = mountedOrder.filter((x) => x !== W); mountedOrder.push(W); }
     function cap() { return host.isPhone() ? 3 : 6; }
     // Frames are capped. Cards on screen come first: an overscan card never takes a visible card's frame, and a
     // visible card evicts the least recently seen off-screen frame before any visible one.
-    function others(W) { return mountedOrder.filter((x) => x !== W && (x.frame || x.loading) && !x.expanded); }
+    function others(W) { return mountedOrder.filter((x) => x !== W && (x.frame || x.loading) && !x.expanded && !x.floating); }
     function hasRoom(W) {
       const o = others(W);
-      return o.length < cap() || o.some((x) => !x.visible) || !!W.visible;
+      return o.length < cap() || o.some((x) => !inView(x)) || inView(W) || !!W.floating || !!W.expanded;   // R6: live geometry
     }
-    function makeRoom(W) {
-      const o = others(W);
-      const victims = o.filter((x) => !x.visible).concat(W.visible ? o.filter((x) => x.visible) : []);
+    // visible: whether W is on screen (R3 #3191: settle() passes its own reading; the observer's may still say no).
+    // R5 (#3216): where a card is now, against its thread's scroller. A load that completes before the observer has
+    // reported a card back on screen never takes it for off-screen. W.visible stays the observer's own.
+    function inView(W) {
+      if (!W.card || !W.card.isConnected) return false;
+      const box = W.card.closest('#messages, .ext-thread-scroll');
+      const r = W.card.getBoundingClientRect(), b = box ? box.getBoundingClientRect() : { top: 0, bottom: innerHeight };
+      return r.height > 0 && r.bottom > b.top && r.top < b.bottom;
+    }
+    // R6 (#3223): a card holding the keyboard, or just back inline (keepUntil), goes last within its group. An observer
+    // batch that touches cards in DOM order can make the returning card the least recently seen; it is still never the
+    // first to lose its frame (and a draft in it) while a visible peer could give one up.
+    function isKept(x, now) { return !!((x.card && x.card.contains(document.activeElement)) || (x.keepUntil && x.keepUntil > now)); }
+    function makeRoom(W, visible = inView(W)) {
+      const o = others(W), now = Date.now(), seen = new Map(o.map((x) => [x, inView(x)]));
+      const order = (list) => list.filter((x) => !isKept(x, now)).concat(list.filter((x) => isKept(x, now)));
+      const victims = order(o.filter((x) => !seen.get(x))).concat(visible || W.floating || W.expanded ? order(o.filter((x) => seen.get(x))) : []);
       for (let over = o.length + 1 - cap(); over > 0 && victims.length; over--) unload(victims.shift());
     }
     function heightCap() { return Math.min(640, Math.round(innerHeight * (host.isPhone() ? 0.6 : 0.7))); }
@@ -441,6 +623,7 @@
       if (wasUnknown && W.card && W.card.dataset.state === 'trust') showTrust(W);
       else if (W.trustSum) W.trustSum.textContent = text;
       paintText(W);
+      schedulePin();
     }
     function unknownSummary(W) {
       W.summaryUnknown = true;
@@ -473,6 +656,8 @@
         W.summaryNow = w.summary || '';
         W.summaryUnknown = false;
       }
+      // Task #360: an ended Home widget is unpinned (R2: a joined org's widget never touches Home's pins).
+      if (scope === 'local' && !(env && env.remote) && w.mode === 'live' && w.ended) bannerClearIf(m.conversation_id, m.id);
       cards.set(k, W);
       W.card = build(W);
       W.card._lw = W;
@@ -496,8 +681,17 @@
       W.moreBtn = tool('more', 'More', (ev) => openMore(W, ev.currentTarget));
       W.closeBtn = tool('close', 'Close full view', () => collapseFull(W), 'close');
       W.closeBtn.hidden = true;
-      W.tools = el('div', { class: 'lw-tools' }, W.expandBtn, W.reloadBtn, W.collapseBtn, W.moreBtn, W.closeBtn);
-      W.head = el('div', { class: 'lw-head' }, ico('widget'), W.title, W.badge, W.priv, W.tools);
+      // Task #356: Float (desktop picture-in-picture, phone top dock); the dock's own one-tap collapse.
+      W.floatBtn = tool('float', 'Float widget', () => toggleFloat(W), 'float');
+      W.floatBtn.setAttribute('aria-pressed', 'false');
+      W.dockBtn = tool('collapse', 'Collapse dock', () => toggleDockMin(W), 'dockt');
+      W.dockBtn.hidden = true;
+      W.tools = el('div', { class: 'lw-tools' }, W.dockBtn, W.expandBtn, W.floatBtn, W.reloadBtn, W.collapseBtn, W.moreBtn, W.closeBtn);
+      // Task #361: a quiet "Pinned" chip for this viewer's banner pin (a span outside the tools: keyboard and drag unchanged).
+      W.pinned = el('span', { class: 'lw-pinned', 'data-tip': 'Pinned to banner — shows when scrolled past', hidden: true },
+        ico('pin', 11), el('span', { class: 'lw-pinned-txt', text: 'Pinned' }));
+      W.head = el('div', { class: 'lw-head' }, ico('widget'), W.title, W.badge, W.pinned, W.priv, W.tools);
+      W.head.addEventListener('pointerdown', (ev) => startDrag(W, ev));
       W.body = el('div', { class: 'lw-body' });
       W.body.style.height = heightHint(w.height_hint) + 'px';
       W.box = el('div', { class: 'lw-frame-box', tabindex: '-1', role: 'group',
@@ -507,8 +701,10 @@
       W.text = el('div', { class: 'lw-text', hidden: true });
       W.strip = live ? el('div', { class: 'lw-strip', role: 'status' }) : null;
       W.summary = el('div', { class: 'lw-summary', hidden: true });
+      W.grip = el('div', { class: 'lw-grip', 'aria-hidden': 'true' });
+      W.grip.addEventListener('pointerdown', (ev) => startResize(W, ev));
       const card = el('div', { class: 'lw-card' + (live ? ' is-live' : ''), 'data-widget-mid': W.mid },
-        W.head, W.summary, W.box, W.text, W.strip);
+        W.head, W.summary, W.box, W.text, W.strip, W.grip);
       card.addEventListener('keydown', (ev) => onKey(W, ev));
       W.box.addEventListener('keydown', (ev) => {
         if ((ev.key === 'Enter' || ev.key === ' ') && ev.target === W.box) { ev.preventDefault(); enterFrame(W); }
@@ -531,7 +727,8 @@
       W.badge.className = cls; W.badge.textContent = label;
       W.title.textContent = (st && st.title) || w.title;
       const mine = st ? st.private != null : !!w.has_private;
-      W.priv.hidden = !mine || !!ended || host.isPhone();
+      W.priv.hidden = !mine || !!ended || host.isPhone() || !!W.floating;   // Task #357: a floating header has no room for it
+      W.pinned.hidden = !isPinned(W);
       const isCollapsed = collapsed.has(W.key);
       W.card.classList.toggle('is-collapsed', isCollapsed);
       W.box.hidden = isCollapsed;
@@ -540,7 +737,9 @@
       W.collapseBtn.replaceChildren(ico(isCollapsed ? 'open' : 'collapse'));
       W.collapseBtn.setAttribute('aria-label', isCollapsed ? 'Expand widget' : 'Collapse widget');
       W.collapseBtn.dataset.tip = isCollapsed ? 'Expand widget' : 'Collapse widget';
+      floatLabel(W, !!W.floating);                   // Task #356: 'Float widget' on a desktop, 'Dock at the top' on a phone
       if (W.strip) paintStrip(W, offline, ended, mine);
+      schedulePin();
     }
 
     function controllerName(W) {
@@ -552,7 +751,7 @@
       const s = W.strip, who = controllerName(W), r = W.receipt;
       s.className = 'lw-strip';
       const parts = [];
-      const lock = host.isPhone() && mine && !ended
+      const lock = (host.isPhone() || W.floating) && mine && !ended
         ? el('span', { class: 'lw-private' }, ico('lock', 11), el('span', { text: 'Private to you' })) : null;
       if (ended) {
         parts.push(ico('ok', 13), el('span', { text: `${who} ended this widget` }));
@@ -645,6 +844,10 @@
           : errorCode(failure) === 'widget_bundle_unavailable' ? 'This widget is no longer available.' : "This widget didn't start.", !failure.integrity);
         return;
       }
+      if (!W.card || !W.card.isConnected) {          // R4: the thread moved on while the bundle was read: build nothing
+        if (W.card) W.card.dataset.state = 'unmounted';
+        return;
+      }
       W.state = newest(W.state, state);
       W.updatedAt = state.updated_at;
       mergeReceipt(W, state.my_action);
@@ -702,6 +905,7 @@
         // Its callers note the summary that came with this digest first; a digest from a 409 comes without one.
         if (ahead) unknownSummary(W);
         if (W.expanded) collapseFull(W);
+        if (W.floating) dock(W, false);
         teardownFrame(W);
         if (!collapsed.has(W.key)) showTrust(W);
         return;
@@ -719,6 +923,11 @@
         return;
       }
       if (W.swapToken !== token || W.gen !== gen || cards.get(W.key) !== W || !W.frame) return;
+      if (!W.card || !W.card.isConnected) {                 // R3: the thread moved on: retire the old frame, build none
+        teardownFrame(W);
+        if (W.card) W.card.dataset.state = 'unmounted';
+        return;
+      }
       W.swapToken = null;
       if (st.bundle_sha256 && st.bundle_sha256 !== sha) {     // swapped again meanwhile: follow, within the budget
         if (spend(W)) swap(W, st.bundle_sha256);
@@ -731,7 +940,7 @@
       noteSummary(W, st.summary, st.rev);
       mergeReceipt(W, st.my_action);
       const keepH = W.body.style.height;
-      teardownFrame(W);
+      teardownFrame(W, true);
       W.body.style.height = keepH;
       frame(W, html, sha, boot);
     }
@@ -748,7 +957,8 @@
       W.port = null;
       W.html = '<!doctype html><html><head><meta charset="utf-8">' +
         `<meta http-equiv="Content-Security-Policy" content="${FRAME_CSP}">` +
-        '<style>' + KIT_CSS + '</style><script>(' + bridge.toString() + ')(' + JSON.stringify(W.nonce) + ');</' + 'script></head>' +
+        '<style>' + KIT_CSS + '</style><script>(' + bridge.toString() + ')(' + JSON.stringify(W.nonce) + ',' +
+        JSON.stringify(features(W)) + ');</' + 'script></head>' +
         html;
       W.frame = el('iframe', { class: 'lw-frame', sandbox: 'allow-scripts', title: W.m.widget.title,
         referrerpolicy: 'no-referrer', loading: 'eager' });
@@ -762,10 +972,17 @@
       makeRoom(W);
     }
 
+    // mode stays 'expanded' for full view (the v1 contract widgets already read); Task #356 adds 'float' and the frame's
+    // height outside inline (availableHeight, also --lw-full-h inside the frame).
     function viewport(W) {
-      return { mode: W.expanded ? 'expanded' : 'inline', pointer: host.isPhone() ? 'coarse' : 'fine', capped: !!W.capped && !W.expanded,
-        visible: !!W.visible };
+      const mode = W.floating ? 'float' : W.expanded ? 'expanded' : 'inline';
+      return { mode, pointer: host.isPhone() ? 'coarse' : 'fine', capped: !!W.capped && mode === 'inline',
+        visible: !!W.visible || !!W.floating, availableHeight: mode === 'inline' ? null : (W.availH || null) };
     }
+    function postViewport(W) { if (W.port) W.port.postMessage({ type: 'lw:viewport', viewport: viewport(W) }); }
+    function chatOn(W) { return W.m.widget.mode === 'live' && (!W.remote || W.env.v2 === true); }
+    function faceSource(W) { return typeof (W.env.person || host.person) === 'function'; }
+    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true }; }
     // A frame only ever hears state for the bundle it runs: the newest such state, else the state it booted with.
     function frameState(W) {
       const s = W.state;
@@ -777,7 +994,17 @@
     function stateFor(W) {
       const s = frameState(W) || {};
       return { rev: s.rev, mode: s.mode || W.m.widget.mode, title: s.title, summary: s.summary, ended: !!s.ended,
-        public: s.public == null ? {} : s.public, private: s.private == null ? null : s.private };
+        public: s.public == null ? {} : s.public, private: s.private == null ? null : s.private,
+        recent_chat: chatOn(W) && Array.isArray(s.recent_chat) ? s.recent_chat.map((x) => chatLine(W, x)).filter(Boolean) : [] };
+    }
+    // One silent chat line as a frame sees it: plain fields only (the frame renders text, never markup).
+    function chatLine(W, d) {
+      const id = Number(d && (d.id != null ? d.id : d.chat_id));
+      if (!Number.isSafeInteger(id) || id <= 0 || typeof d.body !== 'string') return null;
+      const s = d.sender && typeof d.sender === 'object' ? d.sender : {};
+      const str = (v) => (typeof v === 'string' ? v : '');
+      return { id, widget_message_id: W.mid, body: d.body, created_at: Number(d.created_at) || 0,
+        sender: { id: Number.isSafeInteger(s.id) ? s.id : null, handle: str(s.handle), display_name: str(s.display_name), kind: str(s.kind) } };
     }
 
     function connect(W) {
@@ -785,9 +1012,150 @@
       W.port = ch.port1;
       W.port.onmessage = ({ data }) => onPort(W, data);
       const v = W.state && W.state.viewer || {};
+      const state = stateFor(W);
       W.frame.contentWindow.postMessage({ type: 'lw:init', version: 1, nonce: W.nonce,
         viewer: { id: v.id, name: v.display_name || v.handle, kind: v.kind, isController: !!v.is_controller },
-        theme, viewport: viewport(W), state: stateFor(W), local: W.local || null }, '*', [ch.port2]);
+        theme, viewport: viewport(W), state, local: W.local || null }, '*', [ch.port2]);
+      // Chat lines the boot state already holds are not sent again; lines that came while the frame started follow it.
+      W.chatIds = new Set(state.recent_chat.map((x) => x.id));
+      W.chatFloor = state.recent_chat.reduce((a, x) => Math.max(a, x.id), 0);
+      const queued = W.chatQueue || [];
+      W.chatQueue = null;
+      for (const line of queued) pushChat(W, line);
+    }
+
+    // ---- Task #356: silent chat and avatars through the port ----
+    function pushChat(W, line) {
+      if (!line || !chatOn(W)) return;
+      // R3: while a frame is being made (a cold load after its state read, a hot swap, a frame still starting) lines wait
+      // for it; its boot state's recent_chat and floor then decide which of them it has not seen.
+      if (W.loading || W.swapToken || (W.frame && !W.port)) {
+        (W.chatQueue || (W.chatQueue = [])).push(line);
+        if (W.chatQueue.length > 100) W.chatQueue.shift();
+        return;
+      }
+      if (!W.port) return;
+      if (line.id <= W.chatFloor || W.chatIds.has(line.id)) return;
+      W.chatIds.add(line.id);
+      if (W.chatIds.size > 400) W.chatIds = new Set(Array.from(W.chatIds).slice(-200));
+      W.port.postMessage({ type: 'lw:chat', message: line });
+    }
+    function answer(W, port, id, ok, extra) {
+      if (port && W.port === port) port.postMessage(Object.assign({ type: 'lw:call-result', id, ok }, extra));
+    }
+    const CHAT_ERRORS = { widget_chat_rate: ['rate_limited', 'Too many chat lines. Wait a few seconds.'],
+      rate_limited: ['rate_limited', 'Too many messages. Wait a moment.'], widget_ended: ['ended', 'This widget has ended.'],
+      widget_not_live: ['not_allowed', 'This widget takes no chat.'], not_member: ['not_allowed', 'You can’t chat in this widget.'],
+      forbidden: ['not_allowed', 'You can’t chat in this widget.'], guest_token_read_only: ['not_allowed', 'You can’t chat in this widget.'],
+      guest_dm_one_way: ['not_allowed', 'You can’t chat in this widget.'], credential_rejected: ['rejected', 'Lyra does not send a line that looks like a secret.'] };
+    async function chatSend(W, m) {
+      const port = W.port, fail = (code, message) => answer(W, port, m.id, false, { error: { code, message } });
+      const st = frameState(W);
+      if (!chatOn(W)) return fail('not_allowed', 'This widget takes no chat.');
+      if (st && st.ended) return fail('ended', 'This widget has ended.');
+      if (!host.connected()) return fail('offline', 'Lyra is offline.');
+      // Like an action: the click or key happened in this frame, which holds focus.
+      if (document.activeElement !== W.frame || !gesture()) return fail('no_gesture', 'Sending needs a click or a key press.');
+      const body = typeof m.body === 'string' ? m.body.trim() : '';
+      if (!body || chatCount(body) > CHAT_MAX) return fail('bad_body', 'A chat line takes 1 to 300 characters.');
+      if (W.chatSending) return fail('busy', 'The last line is still on its way.');
+      W.chatSending = true;
+      try {
+        const res = await W.api('POST', `/api/v1/messages/${W.mid}/widget/chat`, { body });
+        const line = chatLine(W, res && res.message);
+        answer(W, port, m.id, true, { result: line });
+        if (W.port === port) pushChat(W, line);
+      } catch (e) {
+        const [code, text] = CHAT_ERRORS[errorCode(e)] || ['rejected', errorText(e, 'The line was not sent.')];
+        fail(code, text);
+      } finally {
+        W.chatSending = false;
+      }
+    }
+    async function chatList(W, m) {
+      const port = W.port, q = [];
+      if (!chatOn(W)) return answer(W, port, m.id, false, { error: { code: 'not_allowed', message: 'This widget takes no chat.' } });
+      if (W.chatListing) return answer(W, port, m.id, false, { error: { code: 'busy', message: 'The last read is still on its way.' } });
+      W.chatListing = true;
+      if (Number.isSafeInteger(m.afterId) && m.afterId >= 0) q.push('after_id=' + m.afterId);
+      if (Number.isSafeInteger(m.limit) && m.limit >= 1 && m.limit <= 100) q.push('limit=' + m.limit);
+      try {
+        const res = await W.api('GET', `/api/v1/messages/${W.mid}/widget/chat` + (q.length ? '?' + q.join('&') : ''));
+        answer(W, port, m.id, true, { result: (res && Array.isArray(res.messages) ? res.messages : []).map((x) => chatLine(W, x)).filter(Boolean) });
+      } catch (e) {
+        answer(W, port, m.id, false, { error: { code: 'rejected', message: errorText(e, 'The chat could not be read.') } });
+      } finally {
+        W.chatListing = false;
+      }
+    }
+    // Only people the host already shows this viewer there (conversation, org); anyone else is null, like an unknown id.
+    function faceFor(W, p) {
+      let cache = faceCache.get(W.scope);
+      if (!cache) faceCache.set(W.scope, cache = new Map());
+      const s = faceSpec(p), preset = 'p|' + s.bg + '|' + s.fg + '|' + s.text;
+      const k = s.image ? 'i|' + s.image + '|' + preset : preset;
+      if (cache.has(k)) return cache.get(k);
+      const svg = presetSvg(s), resolve = W.env.resolveImage || host.resolveImage;
+      const job = s.image
+        ? downscale(typeof resolve === 'function' ? resolve(s.image) : s.image).then((d) => d || svg, () => svg)
+        : Promise.resolve(svg);
+      cache.set(k, job);
+      if (cache.size > 300) cache.delete(cache.keys().next().value);
+      return job;
+    }
+    async function facesFor(W, ids) {
+      const person = W.env.person || host.person, out = {};
+      const cid = W.m.conversation_id != null ? W.m.conversation_id : W.env.convId;
+      const list = (Array.isArray(ids) ? ids : []).slice(0, 64).map(String).filter((x) => /^[0-9]{1,19}$/.test(x));
+      await Promise.all(list.map(async (id) => {
+        let p = null;
+        try { p = typeof person === 'function' ? person(Number(id), cid) : null; } catch (_e) { p = null; }
+        out[id] = p ? await faceFor(W, p).catch(() => null) : null;
+      }));
+      return out;
+    }
+    // R3: the ids a frame asked for (at most 64, the newest kept), each with the newest resolve started for it. Ids are
+    // registered before any await, an older resolve (a picture still decoding) never overwrites a newer face, and nothing
+    // is kept for a frame that has gone. W.faces holds what the frame was last given.
+    function watchFaces(W, ids) {
+      const list = (Array.isArray(ids) ? ids : []).slice(0, 64).map(String).filter((x) => /^[0-9]{1,19}$/.test(x));
+      if (!W.faceIds) W.faceIds = new Map();
+      for (const id of list) { W.faceIds.delete(id); W.faceIds.set(id, 0); }
+      while (W.faceIds.size > 64) {
+        const old = W.faceIds.keys().next().value;
+        W.faceIds.delete(old);
+        if (W.faces) delete W.faces[old];
+      }
+      return list;
+    }
+    async function resolveFaces(W, list) {
+      const port = W.port, seq = W.faceSeq = (W.faceSeq || 0) + 1;
+      for (const id of list) if (W.faceIds && W.faceIds.has(id)) W.faceIds.set(id, seq);
+      const got = await facesFor(W, list);
+      if (!port || W.port !== port || !W.faceIds) return null;
+      if (!W.faces) W.faces = {};
+      return { port, got, newest: new Set(list.filter((id) => W.faceIds.get(id) === seq)) };
+    }
+    async function faces(W, m) {
+      const list = watchFaces(W, m.ids), r = await resolveFaces(W, list);
+      if (!r) return;
+      const out = {};
+      for (const id of list) {
+        if (r.newest.has(id)) out[id] = W.faces[id] = r.got[id];
+        else out[id] = Object.prototype.hasOwnProperty.call(W.faces, id) ? W.faces[id] : r.got[id];   // a newer resolve owns it
+      }
+      answer(W, r.port, m.id, true, { result: out });
+    }
+    // A person's avatar changed (or someone became visible): frames hear only the ids they asked for.
+    async function avatarsChanged(scope) {
+      for (const W of Array.from(cards.values())) {
+        if ((scope && W.scope !== scope) || !W.port || !W.faceIds || !W.faceIds.size) continue;
+        const r = await resolveFaces(W, Array.from(W.faceIds.keys()));
+        if (!r) continue;
+        const diff = {};
+        for (const id of r.newest) if (r.got[id] !== W.faces[id]) diff[id] = W.faces[id] = r.got[id];
+        if (Object.keys(diff).length) r.port.postMessage({ type: 'lw:avatars', avatars: diff });
+      }
     }
 
     function onPort(W, m) {
@@ -804,8 +1172,14 @@
         size(W, Number(m.height) || 0);
       } else if (m.type === 'lw:act') {
         act(W, m);
+      } else if (m.type === 'lw:chat-send') {
+        chatSend(W, m);
+      } else if (m.type === 'lw:chat-list') {
+        chatList(W, m);
+      } else if (m.type === 'lw:avatars') {
+        if (faceSource(W)) faces(W, m); else answer(W, W.port, m.id, true, { result: {} });
       } else if (m.type === 'lw:escape') {
-        if (W.expanded) W.closeBtn.focus(); else W.box.focus();
+        if (W.floating) dock(W); else if (W.expanded) W.closeBtn.focus(); else W.box.focus();
       } else if (m.type === 'lw:expand') {
         if (document.activeElement === W.frame && gesture()) expand(W);
       } else if (m.type === 'lw:local') {
@@ -821,15 +1195,10 @@
 
     function size(W, h) {
       if (!W.frame || h <= 0) return;
+      // R5 (#3216): a stage height (full view, float) never becomes the inline content height snapInline() returns to.
+      if (W.expanded || W.floating) { fit(W); return; }
       W.contentH = h;
       const before = W.card.getBoundingClientRect();
-      if (W.expanded) {
-        const max = innerHeight - (host.isPhone() ? 0 : 36) - W.head.offsetHeight;
-        const want = host.isPhone() ? max : Math.min(h, max);
-        W.frame.style.height = want + 'px';
-        W.body.style.height = want + 'px';
-        return;
-      }
       const limit = heightCap();
       const shown = Math.max(96, Math.min(h, limit));
       const capped = h > limit;
@@ -852,16 +1221,18 @@
     }
 
     function unload(W) {
-      if (!W.frame) return;
-      W.body.style.height = W.body.getBoundingClientRect().height + 'px';    // hold the space: the thread never jumps
+      if (!W.frame && !W.loading) return;            // R6: a load still out counts against the cap, so it can be cancelled
+      if (W.frame) W.body.style.height = W.body.getBoundingClientRect().height + 'px';    // hold the space: the thread never jumps
       teardownFrame(W);
       W.card.dataset.state = 'unmounted';
       W.body.replaceChildren(el('div', { class: 'lw-skel', 'aria-hidden': 'true' }));
     }
-    function teardownFrame(W) {
+    // keepChat: a hot swap hands the lines that came while it staged to the frame it builds next.
+    function teardownFrame(W, keepChat) {
       clearTimeout(W.readyTimer); clearTimeout(W.slowTimer);
       if (W.port) { try { W.port.close(); } catch (_e) { /* closed */ } }
-      W.port = null; W.ready = false; W.booted = false; W.html = null; W.swapToken = null;
+      W.port = null; W.ready = false; W.booted = false; W.html = null; W.swapToken = null; W.faces = null; W.faceIds = null;
+      if (!keepChat) W.chatQueue = null;
       if (W.frame) W.frame.remove();
       W.frame = null;
       W.gen = (W.gen || 0) + 1;
@@ -870,6 +1241,7 @@
     }
     function teardown(W, forget) {
       if (W.expanded) collapseFull(W, false);
+      if (W.floating) dock(W, false, false);
       clearTimeout(W.freshTimer);
       if (W.onDocKey) document.removeEventListener('keydown', W.onDocKey, true);
       teardownFrame(W);
@@ -929,6 +1301,7 @@
       const on = show === undefined ? W.text.hidden : show;
       W.text.hidden = !on;
       paintText(W);
+      fit(W);                                        // R3: full view and float give the frame what the text view leaves
     }
     // The text view says what the card says now: the current summary (or that it could not be loaded), then the
     // author's text without the summary the server appended when the message was sent.
@@ -937,6 +1310,7 @@
       const author = authorText(W.m);
       W.text.replaceChildren(el('p', { class: 'lw-text-sum' + (W.summaryUnknown ? ' muted' : ''), text: shownSummary(W) }),
         author ? el('p', { class: 'muted', text: author }) : null);
+      fit(W);                                        // a longer summary arriving live never pushes the strip out
     }
 
     // ---- actions ----
@@ -1037,6 +1411,7 @@
           if (!W.state || st.rev >= W.state.rev) {                  // never step back to an older revision
             W.state = st;
             W.updatedAt = st.updated_at;
+            if (st.ended && W.scope === 'local' && !W.remote) bannerClearIf(convOf(W), W.mid);
             // New HTML: the swap stages it with its own state. The running frame only hears state for its bundle.
             if (W.frame && st.bundle_sha256 && st.bundle_sha256 !== W.frameSha) { if (!W.swapToken) swap(W, st.bundle_sha256); }
             else if (gen === W.gen) postState(W);
@@ -1049,9 +1424,28 @@
     }
 
     function onEvent(type, d, scope) {
+      // Task #360: an end unpins the widget from this viewer's banner even when its card is not mounted.
+      if (type === 'widget' && d.ended && (scope || 'local') === 'local') bannerClearIf(d.conversation_id, d.message_id);
+      // Task #363: the unloaded pin's banner follows its widget too. An end voids any read still out (it never brings the
+      // banner back); a newer revision brings its summary.
+      if (type === 'widget' && rec && rec.mid === d.message_id && (scope || 'local') === 'local') {
+        if (d.ended) {
+          const r = rec;
+          recStop();
+          rec = bannerGet(r.c) === r.mid ? (suppress(r), r) : null;   // R2: storage refused the clear: suppressed
+        }
+        else if (typeof d.summary === 'string' && !(rec.rev > d.rev)) { rec.summary = d.summary; rec.rev = d.rev; }
+        schedulePin();
+      }
       const W = cards.get(key(scope || 'local', d.message_id));
       if (!W) return;
       if (type === 'widget') {
+        if (d.ended) {
+          W.ended = true;
+          if (W.card && W.card.querySelector('.lw-menu')) closeMenus();   // R2: its items (Pin to banner) are stale now
+          syncPinned();
+        }
+        schedulePin();
         // An event older than what the card knows (a replay after a newer read, or before a digest a 409 named)
         // changes neither the summary nor the digest: a swap never adopts a digest without its own summary.
         const old = behind(W, d.rev, d.bundle_sha256);
@@ -1069,6 +1463,8 @@
         // its 202 arrives: while one is being sent, any settlement is read.
         if (W.sending) { W.settled = true; refresh(W); }
         else if (W.receipt && W.receipt.id === d.action_id) refresh(W);
+      } else if (type === 'widget_chat') {
+        pushChat(W, chatLine(W, d));            // Task #356: a silent line, to a running frame only (never a turn)
       }
     }
 
@@ -1078,24 +1474,37 @@
         paint(W);
         if (up) refresh(W);
       }
+      if (up && rec) { rec.stale = true; rec.failed = 0; schedulePin(); }   // Task #363: read the unloaded pin again
     }
 
-    // Leaving a thread (or signing out): no widget stays in full view and the pinned bar goes.
+    // Leaving a thread (or signing out): no widget stays in full view or floats, and the pinned bar goes.
     function leave() {
       for (const W of cards.values()) if (W.expanded) collapseFull(W, false);
+      if (floatW) dock(floatW, false);
+      clearToasts();                                 // R2: no widget toast outlives the thread
       closeMenus();
+      recStop();                                     // Task #363: a read still out for the unloaded pin is void
       if (pin) { pin.remove(); pin = null; }
     }
+    // Task #363: the thread is on screen again (back from another tab, the phone's list or a joined chat).
+    function resume() { schedulePin(); }
 
     function dropScope(scope) {
       for (const W of Array.from(cards.values())) if (W.scope === scope) teardown(W, true);
       for (const k of Array.from(trusted)) if (k.startsWith(scope + ':')) trusted.delete(k);
-      paintPin();
+      faceCache.delete(scope);                     // Task #356: no avatar copy outlives its scope (sign-out, removal)
+      if (scope === 'local' && pin) { pin.remove(); pin = null; }   // Task #360: no banner outlives the account
+      if (scope === 'local') { recStop(); rec = null; }             // Task #363: nor its unloaded pin, nor a read for it
+      if (scope === 'local') clearToasts();          // R2: nor a widget toast
+      // Task #363: no repaint once the account goes (it would start a read for a pin with the session already over);
+      // the next thread shown repaints through resume().
+      if (scope !== 'local') paintPin();
     }
 
     // ---- collapse, full view, more ----
     function toggleCollapse(W) {
       if (W.expanded) collapseFull(W, false);
+      if (W.floating) dock(W, false);
       if (collapsed.has(W.key)) collapsed.delete(W.key); else collapsed.add(W.key);
       writeCollapsed(collapsed);
       // Either way any read still out is void: a collapsed card mounts nothing, a reopened one starts afresh.
@@ -1104,13 +1513,16 @@
       if (collapsed.has(W.key)) W.card.dataset.state = 'collapsed';
       paint(W);
       if (!collapsed.has(W.key)) load(W);
+      paintPin();
       (host.isPhone() ? W.moreBtn : W.collapseBtn).focus();
     }
 
     function expand(W) {
       if (W.expanded || collapsed.has(W.key)) return;
+      // Full view and float never both: no reload either way. R4: not a return inline, so no distance or cap check here.
+      if (W.floating) dock(W, false, false);
+      W.expanded = true;                             // R5 (#3217): first, so the load below always has room (as float)
       if (!W.frame) load(W);
-      W.expanded = true;
       W.returnTo = document.activeElement && W.card.contains(document.activeElement) ? document.activeElement : W.expandBtn;
       const rect = W.card.getBoundingClientRect();
       W.held = el('div', { class: 'lw-held', style: `height:${Math.round(rect.height)}px` }, ico('expand', 14), el('span', { text: 'Open in full view' }));
@@ -1130,15 +1542,35 @@
         collapseFull(W);
       };
       document.addEventListener('keydown', W.onDocKey, true);
-      if (W.port) W.port.postMessage({ type: 'lw:viewport', viewport: viewport(W) });
-      size(W, W.contentH || parseFloat(W.body.style.height) || 240);
+      W.onStageResize = () => requestAnimationFrame(() => { if (W.expanded) fit(W); });
+      root.addEventListener('resize', W.onStageResize);
+      fit(W, true);
       W.closeBtn.focus();
+      paintPin();                                    // R4: no pinned bar for a card shown in full view
+    }
+
+    // R4 (#3203): back inline at once, without the 160 ms height transition. Shrinking from the stage over 160 ms moved the
+    // peers below out of view and back, and a peer that loaded again then took this card's frame (and a draft in it).
+    function snapInline(W) {
+      W.body.style.transition = 'none';
+      if (W.frame) W.frame.style.transition = 'none';
+      W.capped = null;
+      if (W.frame && W.contentH) size(W, W.contentH);
+      else {
+        const h = heightHint(W.m.widget.height_hint) + 'px';
+        W.body.style.height = h;
+        if (W.frame) W.frame.style.height = h;
+      }
+      void W.card.offsetHeight;                      // apply the height before the transition comes back
+      W.body.style.transition = '';
+      if (W.frame) W.frame.style.transition = '';
     }
 
     function collapseFull(W, refocus = true) {
       if (!W.expanded) return;
       W.expanded = false;
       document.removeEventListener('keydown', W.onDocKey, true);
+      root.removeEventListener('resize', W.onStageResize);
       if (W.card.matches(':popover-open')) W.card.hidePopover();
       W.card.removeAttribute('popover');
       W.card.classList.remove('is-expanded');
@@ -1148,24 +1580,267 @@
       W.held = null;
       if (W.port) W.port.postMessage({ type: 'lw:viewport', viewport: viewport(W) });
       // Back to the inline size of its content (a fixed-height widget reports no new height), Show all recomputed.
-      W.capped = null;
-      if (W.frame && W.contentH) size(W, W.contentH);
-      if (!refocus) return;
+      snapInline(W);
+      if (!refocus) { paintPin(); return; }
       const ret = W.returnTo && W.returnTo.isConnected && !W.returnTo.hidden ? W.returnTo : W.expandBtn;
       ret.focus({ preventScroll: true });
       // Closing a popover may restore focus on its own afterwards; the keyboard goes back to where full view began.
       requestAnimationFrame(() => { if (!W.expanded && ret.isConnected && document.activeElement !== ret) ret.focus({ preventScroll: true }); });
+      W.keepUntil = Date.now() + 2000;               // R6: just back inline, it gives up its frame last
+      settle(W);                                     // R4: back inline, the distance and cap rules apply again
+      paintPin();
+    }
+
+    // ---- Task #356: the Option A stage and float ----
+    // Outside inline the frame fills what its stage leaves after the header, the live strip and an open text view, so
+    // a widget at height: 100vh (or var(--lw-full-h)) never runs under the strip.
+    function chrome(W) {
+      return W.head.offsetHeight + (W.strip ? W.strip.offsetHeight : 0) + (W.text.hidden ? 0 : W.text.offsetHeight);
+    }
+    function dockHeight() { return Math.round(innerHeight * DOCK_SHARE); }
+    function fit(W, force) {
+      if (!W.expanded && !W.floating) return;
+      const phone = host.isPhone();
+      let stage, border = 2;
+      if (W.floating && W.dockMode) { stage = dockHeight(); border = 1; }
+      else if (W.floating) stage = floatRect ? floatRect.h : FLOAT_MIN.h;
+      else if (phone) { stage = innerHeight; border = 0; }
+      else stage = innerHeight - STAGE_GAP;
+      const avail = Math.max(0, Math.round(stage - border - chrome(W)));
+      if (W.frame) W.frame.style.height = avail + 'px';
+      W.body.style.height = avail + 'px';
+      if (force || avail !== W.availH) { W.availH = avail; postViewport(W); }
+    }
+    function composerTop() {
+      const c = typeof host.composer === 'function' ? host.composer() : null;
+      const r = c && c.getClientRects().length ? c.getBoundingClientRect() : null;
+      return r && r.height ? Math.min(innerHeight, r.top) : innerHeight;
+    }
+    // Inside the window and above the composer; a resize keeps the corner it started from, a drag keeps the size.
+    function clampRect(r, resize) {
+      const floor = composerTop() - 8;
+      let { x, y, w, h } = r;
+      if (resize) { w = Math.min(w, innerWidth - 8 - x); h = Math.min(h, floor - y); }
+      w = Math.max(FLOAT_MIN.w, Math.min(w, innerWidth - 16));
+      h = Math.max(FLOAT_MIN.h, Math.min(h, floor - 8));
+      x = Math.min(Math.max(8, x), Math.max(8, innerWidth - w - 8));
+      y = Math.min(Math.max(8, y), Math.max(8, floor - h));
+      return { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) };
+    }
+    function defaultRect() {
+      const w = Math.min(480, Math.max(FLOAT_MIN.w, Math.round(innerWidth * 0.34)));
+      const h = Math.min(400, Math.max(FLOAT_MIN.h, Math.round(innerHeight * 0.42)));
+      return { x: innerWidth - w - 24, y: composerTop() - h - 16, w, h };
+    }
+    function placeFloat(W) {
+      if (!W.floating) return;
+      if (host.isPhone() !== W.dockMode) switchMode(W);       // R3: crossing 640 px moves between the dock and the float
+      const s = W.card.style;
+      if (W.dockMode) {
+        // R3: a thread that is not on screen (another tab, the list) has no top to dock to: put the card back instead.
+        const box = W.dockBox && W.dockBox.isConnected && W.dockBox.getClientRects().length ? W.dockBox : null;
+        if (!box) { dock(W, false); return; }
+        s.top = Math.max(0, Math.round(box.getBoundingClientRect().top)) + 'px';
+        s.left = '0px';
+        s.width = '100%';
+        s.height = W.dockMin ? 'auto' : dockHeight() + 'px';
+        box.style.setProperty('--lw-dock-h', (W.dockMin ? W.head.offsetHeight + 1 : dockHeight()) + 'px');
+      } else {
+        floatRect = clampRect(floatRect || defaultRect());
+        s.left = floatRect.x + 'px'; s.top = floatRect.y + 'px'; s.width = floatRect.w + 'px'; s.height = floatRect.h + 'px';
+      }
+      fit(W);
+    }
+    function toggleFloat(W) { if (W.floating) dock(W); else float(W); }
+    // Task #357 (Option A): floating on a desktop, the Float button becomes a labelled Dock pill (the dock icon and "Dock",
+    // at the far right of the header); in the phone top dock it is the dock icon alone, beside the dock's collapse button.
+    // Reload and Collapse step aside while floating (Reload moves into More), so the header fits a 300 px float.
+    function floatLabel(W, on) {
+      const face = !on ? 'float' : W.dockMode ? 'dock' : 'pill';
+      const label = face === 'pill' ? 'Dock widget' : face === 'dock' ? 'Put back in the chat'
+        : host.isPhone() ? 'Dock at the top' : 'Float widget';
+      W.floatBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      W.floatBtn.setAttribute('aria-label', label);
+      W.floatBtn.dataset.tip = face === 'pill' ? 'Dock back into the chat (Esc)' : label;
+      if (W.floatFace !== face) {
+        W.floatFace = face;
+        W.floatBtn.classList.toggle('is-pill', face === 'pill');
+        W.floatBtn.replaceChildren(...[ico(face === 'float' ? 'float' : 'dock'), face === 'pill' ? el('span', { text: 'Dock' }) : null].filter(Boolean));
+      }
+      W.reloadBtn.hidden = W.collapseBtn.hidden = !!on;
+    }
+    // One painter for the dock's collapse button, from float, dock, a collapse and a breakpoint switch.
+    function paintDockBtn(W) {
+      const label = W.dockMin ? 'Expand dock' : 'Collapse dock';
+      W.dockBtn.replaceChildren(ico(W.dockMin ? 'open' : 'collapse'));
+      W.dockBtn.setAttribute('aria-label', label);
+      W.dockBtn.dataset.tip = label;
+      W.dockBtn.hidden = !(W.floating && W.dockMode);
+    }
+    // Desktop float stays above a composer that grows (a long draft) as well as one that moves.
+    function watchComposer(W) {
+      if (W.composerRO) { W.composerRO.disconnect(); W.composerRO = null; }
+      const c = W.floating && !W.dockMode && typeof host.composer === 'function' ? host.composer() : null;
+      if (!c || typeof ResizeObserver !== 'function') return;
+      W.composerRO = new ResizeObserver(() => requestAnimationFrame(() => placeFloat(W)));
+      W.composerRO.observe(c);
+    }
+    function heldLabels(W) {
+      if (W.heldText) W.heldText.textContent = W.dockMode ? 'Docked at the top' : 'Floating';
+      if (W.heldBtn) W.heldBtn.textContent = W.dockMode ? 'Put back here' : 'Dock here';
+    }
+    function switchMode(W) {
+      W.dockMode = host.isPhone();
+      W.dockMin = false;
+      W.card.classList.toggle('is-dock', W.dockMode);
+      W.card.classList.remove('is-min');
+      for (const p of ['left', 'top', 'width', 'height']) W.card.style.removeProperty(p);
+      if (W.dockBox) {
+        W.dockBox.classList.toggle('lw-dock-pad', W.dockMode);
+        if (!W.dockMode) W.dockBox.style.removeProperty('--lw-dock-h');
+      }
+      heldLabels(W);
+      floatLabel(W, true);
+      paintDockBtn(W);
+      watchComposer(W);
+    }
+    // The same card goes to the top layer as a non-modal popover: the frame never moves, so it never reloads, and the
+    // chat, its transcript and the composer stay usable. One card floats at a time.
+    function float(W) {
+      if (W.floating || collapsed.has(W.key) || !W.card.isConnected || typeof W.card.showPopover !== 'function') return;
+      if (floatW && floatW !== W) dock(floatW, false);
+      if (W.expanded) collapseFull(W, false);
+      const rect = W.card.getBoundingClientRect();
+      W.floating = true;
+      floatW = W;
+      if (!W.frame) load(W);                                   // a floating card always has room for its frame
+      W.dockMode = host.isPhone();
+      W.dockMin = false;
+      W.heldText = el('span');
+      W.heldBtn = el('button', { type: 'button', class: 'lw-act', onclick: () => dock(W) });
+      W.held = el('div', { class: 'lw-held', style: `height:${Math.round(rect.height)}px` }, ico('float', 14), W.heldText, W.heldBtn);
+      heldLabels(W);
+      W.card.after(W.held);
+      W.dockBox = W.held.closest('#messages, .ext-thread-scroll');
+      W.card.classList.add('is-floating');
+      W.card.classList.toggle('is-dock', W.dockMode);
+      if (W.dockMode && W.dockBox) W.dockBox.classList.add('lw-dock-pad');
+      W.card.popover = 'manual';
+      W.card.showPopover();
+      paint(W);                                                // the Dock face, and the private chip moves into the strip
+      paintDockBtn(W);
+      W.onFloatKey = (ev) => {
+        if (ev.key !== 'Escape' || ev.defaultPrevented || !W.card.contains(ev.target) || ev.target.closest?.('.lw-menu')) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        dock(W);
+      };
+      document.addEventListener('keydown', W.onFloatKey, true);
+      W.onFloatResize = () => requestAnimationFrame(() => placeFloat(W));
+      root.addEventListener('resize', W.onFloatResize);
+      watchComposer(W);
+      placeFloat(W);
+      if (W.floating) fit(W, true);
+      paintPin();                                              // R3: the pinned bar for this card goes at once
+    }
+    // settle false: the card is being torn down (no distance or cap check for a frame that goes anyway).
+    function dock(W, refocus = true, settleAfter = true) {
+      if (!W.floating) return;
+      W.floating = false;
+      if (floatW === W) floatW = null;
+      document.removeEventListener('keydown', W.onFloatKey, true);
+      root.removeEventListener('resize', W.onFloatResize);
+      if (W.composerRO) { W.composerRO.disconnect(); W.composerRO = null; }
+      if (W.card.matches(':popover-open')) W.card.hidePopover();
+      W.card.removeAttribute('popover');
+      W.card.classList.remove('is-floating', 'is-dock', 'is-min');
+      for (const p of ['left', 'top', 'width', 'height']) W.card.style.removeProperty(p);
+      if (W.dockBox) { W.dockBox.classList.remove('lw-dock-pad'); W.dockBox.style.removeProperty('--lw-dock-h'); }
+      W.dockBox = null;
+      W.dockMode = W.dockMin = false;
+      paintDockBtn(W);
+      paint(W);                                                // back to Float, with Reload and Collapse
+      W.held && W.held.remove();
+      W.held = W.heldText = W.heldBtn = null;
+      postViewport(W);
+      snapInline(W);
+      if (refocus && W.card.isConnected) W.floatBtn.focus({ preventScroll: true });
+      if (settleAfter) {
+        W.keepUntil = Date.now() + 2000;             // R6: just back inline, it gives up its frame last
+        settle(W);
+      }
+      paintPin();
+    }
+    // R3: back inline, a docked card follows the frame rules again: beyond three screens from the reader it unloads
+    // (unless the keyboard is inside its frame), and it never keeps a frame past the cap.
+    function settle(W) {
+      if (!W.frame || !W.card.isConnected) return;
+      const box = W.card.closest('#messages, .ext-thread-scroll');
+      const b = box ? box.getBoundingClientRect() : { top: 0, bottom: innerHeight, height: innerHeight };
+      const r = W.card.getBoundingClientRect(), h = b.height || innerHeight;
+      // Task #361 R2: a local reading only. W.visible stays the observer's: written here, it could stick at true once
+      // the card scrolls away (the observer reports nothing new when its last report was already "not visible").
+      const visible = inView(W);
+      if ((r.bottom < b.top - 3 * h || r.top > b.bottom + 3 * h) && !W.box.contains(document.activeElement)) { unload(W); return; }
+      const o = others(W);
+      if (o.length >= cap()) {
+        if (visible) touch(W);                       // R4: an on-screen card back inline is the most recently seen
+        if (visible || o.some((x) => !inView(x))) makeRoom(W, visible);
+        else unload(W);
+      }
+    }
+    function toggleDockMin(W) {
+      if (!W.floating || !W.dockMode) return;
+      W.dockMin = !W.dockMin;
+      W.card.classList.toggle('is-min', W.dockMin);
+      paintDockBtn(W);
+      placeFloat(W);
+    }
+    function track(W, ev, move) {
+      const t = ev.currentTarget;
+      try { t.setPointerCapture(ev.pointerId); } catch (_e) { /* the pointer is gone */ }
+      if (W.frame) W.frame.style.pointerEvents = 'none';     // the frame never swallows the drag
+      let raf = 0, last = null;
+      const onMove = (e) => { last = e; if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (last && W.floating) move(last); }); };
+      const done = () => {
+        t.removeEventListener('pointermove', onMove); t.removeEventListener('pointerup', done); t.removeEventListener('pointercancel', done);
+        cancelAnimationFrame(raf);
+        if (last && W.floating) move(last);
+        if (W.frame) W.frame.style.pointerEvents = '';
+        if (W.floating && !W.dockMode) writeFloatRect(floatRect);
+      };
+      t.addEventListener('pointermove', onMove); t.addEventListener('pointerup', done); t.addEventListener('pointercancel', done);
+    }
+    function startDrag(W, ev) {
+      if (!W.floating || W.dockMode || ev.button !== 0 || ev.target.closest('button, a, input, .lw-menu')) return;
+      ev.preventDefault();
+      const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, floatRect);
+      track(W, ev, (e) => { floatRect = clampRect({ x: r0.x + e.clientX - sx, y: r0.y + e.clientY - sy, w: r0.w, h: r0.h }); placeFloat(W); });
+    }
+    function startResize(W, ev) {
+      if (!W.floating || W.dockMode || ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, floatRect);
+      track(W, ev, (e) => { floatRect = clampRect({ x: r0.x, y: r0.y, w: r0.w + e.clientX - sx, h: r0.h + e.clientY - sy }, true); placeFloat(W); });
     }
 
     function openMore(W, anchor) {
       closeMenus();
-      const item = (label, fn) => el('button', { type: 'button', role: 'menuitem', class: 'ctx-item', onclick: () => { closeMenus(); fn(); } }, label);
+      // R2 (#3136): the item goes with the menu, so the keyboard returns to More first (inside the card: Escape still docks).
+      const item = (label, fn) => el('button', { type: 'button', role: 'menuitem', class: 'ctx-item', onclick: () => {
+        closeMenus();
+        if (anchor && anchor.isConnected) anchor.focus({ preventScroll: true });
+        fn();
+      } }, label);
       const menu = el('div', { class: 'lw-menu', role: 'menu' },
-        host.isPhone() ? item('Reload widget', () => reload(W)) : null,
-        host.isPhone() ? item(collapsed.has(W.key) ? 'Expand widget' : 'Collapse widget', () => toggleCollapse(W)) : null,
+        host.isPhone() || W.floating ? item('Reload widget', () => reload(W)) : null,
+        host.isPhone() && !W.floating ? item(collapsed.has(W.key) ? 'Expand widget' : 'Collapse widget', () => toggleCollapse(W)) : null,
         item(W.text.hidden ? 'View as text' : 'Hide text', () => toggleText(W)),
+        bannerable(W) ? item(bannerGet(convOf(W)) === W.mid ? 'Unpin from banner' : 'Pin to banner', () => toggleBanner(W)) : null,
         item('Copy link', () => host.copyText('#' + W.mid)));
       W.card.append(menu);
+      W.card.classList.add('has-menu');              // R3: a short card (the collapsed phone dock) never clips its menu
       const r = anchor.getBoundingClientRect(), c = W.card.getBoundingClientRect();
       menu.style.top = Math.round(r.bottom - c.top + 4) + 'px';
       menu.style.right = Math.round(c.right - r.right) + 'px';
@@ -1184,6 +1859,7 @@
     function closeMenus() {
       document.removeEventListener('pointerdown', closeOnOutside, true);
       for (const m of document.querySelectorAll('.lw-menu')) m.remove();
+      for (const c of document.querySelectorAll('.lw-card.has-menu')) c.classList.remove('has-menu');
     }
 
     // ---- keyboard: the board's row keys reach the header tools (they are bubble buttons); the arrows go on from the
@@ -1219,26 +1895,195 @@
     }
 
     // ---- pinned bar: a live widget you take part in, scrolled out of view ----
+    // ---- Task #360: this viewer's banner pin for a chat (Home live widgets only; message pins are untouched) ----
+    function bannerViewer() { return posInt(typeof host.viewerId === 'function' ? host.viewerId() : null); }
+    function bannerConv() { return posInt(typeof host.convId === 'function' ? host.convId() : null); }
+    function bannerGet(cid) {
+      const v = bannerViewer(), c = posInt(cid);
+      if (!v || !c) return null;
+      const per = readBanner()[v];
+      return per ? posInt(per[c]) : null;
+    }
+    function bannerSet(cid, mid) {
+      const v = bannerViewer(), c = posInt(cid);
+      if (!v || !c) return false;
+      const all = readBanner(), per = all[v] || {};
+      if (posInt(mid)) per[c] = mid; else delete per[c];      // one widget per viewer and chat: a new pin replaces the old
+      if (Object.keys(per).length) all[v] = per; else delete all[v];
+      return writeBanner(all);
+    }
+    function bannerClearIf(cid, mid) { return !!posInt(mid) && bannerGet(cid) === mid && bannerSet(cid, null); }
+    function isEnded(W) { return Boolean(W.ended || (W.state ? W.state.ended : W.m && W.m.widget && W.m.widget.ended)); }
+    function convOf(W) { return W.m.conversation_id != null ? W.m.conversation_id : bannerConv(); }
+    function isPinned(W) { return bannerable(W) && bannerGet(convOf(W)) === W.mid; }
+    function syncPinned() { for (const W of cards.values()) if (W.pinned) W.pinned.hidden = !isPinned(W); }
+    function bannerable(W) {
+      return W.scope === 'local' && W.m.widget.mode === 'live' && !isEnded(W) && !!bannerViewer() && !!posInt(convOf(W));
+    }
+    function toggleBanner(W) {
+      const cid = convOf(W), on = bannerGet(cid) !== W.mid;
+      // R2 (#3163): a menu opened before the widget ended (or was replaced) never pins it or drops the pin before it.
+      if (on && !(bannerable(W) && cards.get(W.key) === W && W.card && W.card.isConnected)) { closeMenus(); return; }
+      if (!bannerSet(cid, on ? W.mid : null)) return;            // Task #361: storage refused: no chip, no toast
+      paintPin();
+      showToast(W, on ? 'Pinned to banner — shows when scrolled past' : 'Unpinned from banner');
+      announce(on ? 'Pinned to the banner. It shows while the widget is scrolled out of view.' : 'Unpinned from the banner.');
+    }
+    function unpinBanner(cid, mid) {
+      // R2 (#3179): a refused write changes nothing: no repaint (the button keeps focus), no toast, no announcement.
+      if (!bannerClearIf(cid, mid)) {
+        if (bannerGet(cid) !== mid) paintPin();
+        return;
+      }
+      paintPin();
+      showToast(null, 'Unpinned from banner');
+      announce('Unpinned from the banner.');
+      const next = pin && pin.querySelector('.lw-jump'), box = host.messagesBox();
+      if (next) next.focus({ preventScroll: true });
+      else if (box) {
+        if (!box.hasAttribute('tabindex')) box.setAttribute('tabindex', '-1');
+        box.focus({ preventScroll: true });
+      }
+    }
+    // R2 (#3179): a card in full view or floating sits in the top layer, above the board's toasts. Its confirmation goes to
+    // a top-layer stack of its own, raised above the card (no aria-live: announce() already speaks it). Inline, it is the
+    // board's own toast.
+    let toastLayer = null;
+    function dropToast(t) {
+      t.remove();
+      if (toastLayer && !toastLayer.children.length && toastLayer.matches(':popover-open')) toastLayer.hidePopover();
+    }
+    function clearToasts() {
+      if (!toastLayer) return;
+      toastLayer.replaceChildren();
+      if (toastLayer.matches(':popover-open')) toastLayer.hidePopover();
+    }
+    function showToast(W, text) {
+      if (typeof host.toast !== 'function') return;
+      if (!(W && (W.expanded || W.floating)) || typeof HTMLElement.prototype.showPopover !== 'function') { host.toast(text); return; }
+      if (!toastLayer || !toastLayer.isConnected) {
+        toastLayer = el('div', { class: 'toasts lw-toasts', popover: 'manual' });
+        document.body.append(toastLayer);
+      }
+      const t = el('div', { class: 'toast' }, el('span', { class: 'toast-text', text }),
+        el('button', { type: 'button', class: 'toast-close', 'aria-label': 'Dismiss', onclick: () => dropToast(t) }, '×'));
+      toastLayer.append(t);
+      while (toastLayer.children.length > 3) toastLayer.firstChild.remove();
+      if (toastLayer.matches(':popover-open')) toastLayer.hidePopover();
+      toastLayer.showPopover();                      // shown last: above the card in the top layer
+      setTimeout(() => { t.classList.add('is-leaving'); setTimeout(() => dropToast(t), 200); }, 3200);
+    }
+    let pinRaf = 0;
+    function schedulePin() { if (!pinRaf) pinRaf = requestAnimationFrame(() => { pinRaf = 0; paintPin(); }); }
+
+    // ---- pinned bar: this viewer's pinned widget, else a live widget they take part in, scrolled out of view above ----
     function paintPin() {
       const box = host.messagesBox();
       if (!box) return;
-      let best = null;
+      // Task #363: a hidden thread (another tab, the phone's list) shows no bar and reads nothing; resume() repaints it.
+      if (!box.clientHeight) { if (pin) { pin.remove(); pin = null; } return; }
+      const bottom = box.getBoundingClientRect().bottom, cid = bannerConv(), saved = bannerGet(cid);
+      let manual = null, auto = null;
       for (const W of cards.values()) {
+        if (W.scope !== 'local' || !W.card || !W.card.isConnected || !box.contains(W.card) || W.m.widget.mode !== 'live') continue;
+        if (isEnded(W)) { if (saved === W.mid) bannerClearIf(convOf(W), W.mid); continue; }
+        // Task #363: where the card is now, not the observer's last word (it says off screen while the thread was hidden).
+        if (inView(W) || W.floating || W.expanded || collapsed.has(W.key)) continue;
+        if (W.card.getBoundingClientRect().top > bottom) continue;     // only above the reader
+        if (saved === W.mid) manual = W;
         const st = W.state;
-        if (!st || W.scope !== 'local' || !W.card.isConnected || !box.contains(W.card)) continue;
-        if (st.mode !== 'live' || st.ended || W.visible || collapsed.has(W.key)) continue;
-        if (st.private == null && !(W.receipt && W.receipt.status === 'pending')) continue;
-        if (W.card.getBoundingClientRect().top > box.getBoundingClientRect().bottom) continue;     // only above the reader
-        if (!best || W.mid > best.mid) best = W;
+        if (st && st.mode === 'live' && (st.private != null || (W.receipt && W.receipt.status === 'pending')) && (!auto || W.mid > auto.mid)) auto = W;
       }
+      syncPinned();                                  // Task #361: the header chip follows every pin, unpin, end and switch
+      const r = manual ? null : pinRecord(box, cid, saved);
+      const best = manual || r || auto;
       if (!best) { if (pin) { pin.remove(); pin = null; } return; }
       if (!pin || !pin.isConnected) {
         pin = el('div', { class: 'lw-pin', role: 'region', 'aria-label': 'Live widget' });
         box.parentElement.insertBefore(pin, box);
       }
-      pin.replaceChildren(el('span', { class: 'lw-badge live', text: 'Live' }), el('b', { class: 'lw-pin-title', text: best.state.title || best.m.widget.title }),
-        el('span', { class: 'lw-pin-sum', text: liveSummary(best) }),
-        el('button', { type: 'button', class: 'lw-jump', onclick: () => { best.card.scrollIntoView({ block: 'center' }); best.box.focus({ preventScroll: true }); } }, 'Jump to widget'));
+      // The unloaded pin has no card to float: Jump to widget and Unpin only, until its card mounts.
+      // R2 (#3254): the optional buttons that do not apply are left out, never a literal "null" text node.
+      pin.replaceChildren(...[el('span', { class: 'lw-badge live', text: 'Live' }),
+        el('b', { class: 'lw-pin-title', text: r ? r.title : (best.state && best.state.title) || best.m.widget.title }),
+        el('span', { class: 'lw-pin-sum', text: r ? r.summary : liveSummary(best) }),
+        host.isPhone() || r ? null : el('button', { type: 'button', class: 'lw-pin-float', onclick: () => { float(best); if (best.floating) best.floatBtn.focus({ preventScroll: true }); } },
+          ico('float', 14), 'Float'),
+        best === manual || r ? el('button', { type: 'button', class: 'lw-pin-unpin', 'aria-label': 'Unpin widget from banner', onclick: () => unpinBanner(r ? r.c : convOf(best), best.mid) }, 'Unpin') : null,
+        el('button', { type: 'button', class: 'lw-jump', onclick: () => {
+          if (r) { jumpToPin(r); return; }
+          best.card.scrollIntoView({ block: 'center' }); best.box.focus({ preventScroll: true }); } }, 'Jump to widget')].filter(Boolean));
+    }
+
+    // Task #363: the viewer's pin whose card is outside the loaded window (a cold open under newer messages, a trimmed
+    // window, a jump away). Its banner comes from a record of its own, never a card: the frame cap, detach cleanup and the
+    // automatic banner never see it. It keeps only what the bar shows (title, summary, revision), never a private part,
+    // receipt or chat. Seeded from the card when one was mounted, else read once (location first, then state).
+    function recStop() {                             // voids any read still out; a record already read stays
+      recSeq++;
+      if (recAbort) { recAbort.abort(); recAbort = null; }
+      if (rec && !rec.ready) rec = null;
+    }
+    function pinRecord(box, cid, mid) {
+      const v = bannerViewer(), W = mid ? cards.get(key('local', mid)) : null;
+      if (!v || !mid) { if (rec) { recStop(); rec = null; } return null; }
+      // Its card shows it, or will: the row is in the loaded window (or the window is still loading).
+      if ((W && W.card && box.contains(W.card)) || !host.inWindow || host.inWindow(mid)) return null;
+      if (!(rec && rec.v === v && rec.c === cid && rec.mid === mid)) {
+        recStop();
+        rec = { v, c: cid, mid, rev: -1, title: '', summary: '' };
+        if (W && convOf(W) === cid && !isEnded(W)) {
+          Object.assign(rec, { ready: true, title: (W.state && W.state.title) || W.m.widget.title, summary: liveSummary(W) });
+          if (typeof W.knownRev === 'number') rec.rev = W.knownRev;
+        }
+      }
+      // R2 (#3254): a failed read waits 10 s, a warm one too (a reconnect clears failed and reads at once).
+      if (!rec.busy && !rec.bad && !(rec.failed > Date.now() - 10000) && (!rec.ready || rec.stale)) readPin(rec);
+      return rec.ready ? rec : null;
+    }
+    function suppress(r) { Object.assign(r, { bad: true, ready: false, stale: false, failed: 0 }); }
+    async function readPin(r) {
+      const seq = ++recSeq, ctl = new AbortController();
+      if (recAbort) recAbort.abort();
+      recAbort = ctl;
+      r.busy = true;
+      // Still this viewer's pin, in this chat, and no switch, unpin, end or newer read since.
+      const current = () => seq === recSeq && rec === r && bannerViewer() === r.v && bannerConv() === r.c && bannerGet(r.c) === r.mid;
+      // R2 (#3254): confirmed gone. A storage write that fails keeps the record, suppressed: never shown, never read again.
+      const gone = () => {
+        if (bannerClearIf(r.c, r.mid) || bannerGet(r.c) !== r.mid) rec = null;
+        else suppress(r);
+        paintPin();
+      };
+      try {
+        const loc = await host.api('GET', `/api/v1/messages/${r.mid}/location`, undefined, ctl.signal);
+        if (!current()) return;
+        // Another chat's message: the pin is kept but never shown (R2 #3254: nor the text a warm record had).
+        if (!loc || loc.conversation_id !== r.c) { suppress(r); paintPin(); return; }
+        const st = await host.api('GET', `/api/v1/messages/${r.mid}/widget`, undefined, ctl.signal);
+        if (!current()) return;
+        if (!st || st.ended || st.mode !== 'live') { gone(); return; }
+        r.title = String(st.title || '');
+        if (!(r.rev > st.rev)) { r.summary = String(st.summary || ''); r.rev = st.rev; }
+        Object.assign(r, { ready: true, stale: false, failed: 0 });
+        paintPin();
+      } catch (e) {
+        if (!current()) return;
+        if (e && (e.status === 404 || e.status === 403)) { gone(); return; }
+        r.failed = Date.now();                       // 401, 429, 5xx, offline: the pin stays; read again later
+      } finally {
+        r.busy = false;
+        if (recAbort === ctl) recAbort = null;
+      }
+    }
+    async function jumpToPin(r) {
+      const { c, mid } = r;
+      try { await host.jump(mid, c); } catch (_e) { return; }
+      for (let i = 0; i < 120 && bannerConv() === c && bannerViewer() === r.v; i++) {   // the card mounts after the window renders
+        const W = cards.get(key('local', mid)), box = host.messagesBox();
+        if (W && W.card && box && box.contains(W.card)) { W.box.focus({ preventScroll: true }); return; }
+        await new Promise((res) => requestAnimationFrame(res));
+      }
     }
     host.messagesBox()?.addEventListener('scroll', () => { if (pin || cards.size) requestAnimationFrame(paintPin); }, { passive: true });
 
@@ -1248,7 +2093,8 @@
       live.textContent = text;
     }
 
-    return { mount, onEvent, connection, dropScope, leave, focusFirst, retheme, count: () => cards.size };
+    return { mount, onEvent, connection, dropScope, leave, resume, focusFirst, retheme, avatarsChanged, count: () => cards.size,
+      frames: () => Array.from(cards.values()).filter((W) => W.frame).length };
   }
 
   root.LyraWidgets = { create, sha256Hex, _sha256Bytes: sha256Bytes };

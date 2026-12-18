@@ -106,6 +106,16 @@ _CLAUDE_TRANSPORT_ENV = frozenset({
 _HOME_ENV = frozenset({"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"})
 
 
+def claude_guest_env(env):
+    # Apply after merging provider settings too. Never copy the worker CLI environment.
+    allowed = _CLAUDE_RUNTIME_ENV | _HOME_ENV | {
+        "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+    }
+    return {**{key: value for key, value in env.items() if key.upper() in allowed},
+            "DISABLE_UPDATES": "1", "DISABLE_AUTOUPDATER": "1", "DISABLE_AUTO_COMPACT": "1",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}
+
+
 def claude_api_variable(key):
     return key in CLAUDE_API_ENV or re.fullmatch(r"ANTHROPIC_DEFAULT_[A-Z0-9_]+_MODEL", key) is not None
 
@@ -880,6 +890,7 @@ def validate(cfg, *, allow_empty=False):
     server = check_url(cfg["server"])
     policy = cfg.get("permission_policy", "read_only")
     teammate_policy = cfg.get("teammate_policy", "allow_all")
+    # A ceiling only. This field never attests that an adapter can isolate a guest.
     guest_policy = cfg.get("guest_policy", "deny_all")
     policies = ("read_only", "deny_all", "workspace_write", "allow_all")
     full_policies = (*policies, "full_access")

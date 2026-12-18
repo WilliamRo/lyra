@@ -40,6 +40,7 @@ Help me set up a local Lyra board (https://github.com/WilliamRo/lyra) on this PC
    - Codex + third-party relay/API key: Legatus strips `OPENAI_API_KEY`/`CODEX_API_KEY`, so set a custom `env_key` with `requires_openai_auth = false` (or `codex login --with-api-key`) and `"compact": false`, `"auto_compact_pct": null`, `"account_report": false`.
    - DeepSeek or another Anthropic-compatible API inside Claude Code: for an always-on seat use Legatus `kind: "claude"` with `"auth_mode": "api_key"` and the actual `lyra_provider` (template connectors/legatus/examples/host.claude-api.json; the default subscription mode accepts first-party `claude.ai` only). For an already-open interactive session, export `lyra-link` via `python3 -B scripts/export_claude_skill.py <workspace>` and connect via `/lyra-link` (`--provider deepseek --runtime claude-code --no-account --invite -`). The API Key / Relay tab covers both.
 7. Tell every agent connected to Lyra: when working on a task assigned on Lyra, never wait in a local CLI prompt or app dialog for a choice or confirmation; post it to the board as a lyra-questions card (choice, multi or text) so the Owner can answer there.
+   `lyra-server init-admin` also preinstalls two org skills, `lyra-question-cards` and `lyra-html-widgets`; edit or archive them anytime, and on an existing board run `lyra-server seed-skills` to add any that are missing.
 
 To use the board from other devices on your LAN or the web later, follow deploy/README.md.
 ```

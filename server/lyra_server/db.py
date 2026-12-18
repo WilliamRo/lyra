@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 48
+SCHEMA_VERSION = 49
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -890,6 +890,9 @@ COMMIT;""")
       if v == 47:
         self._migrate_v48()
         v = 48
+      if v < 49:
+        self._migrate_v49()
+        v = 49
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1026,6 +1029,17 @@ COMMIT;""")
           c.execute(statement)
       migrate_guest_origins(c, now, shell_days)
       c.execute("UPDATE meta SET value='45' WHERE key='schema_version'")
+
+  def _migrate_v49(self):
+    ddl = _schema_sql().split('-- Widget chat v49 begin', 1)[1].split('-- Widget chat v49 end', 1)[0]
+    with self.tx() as c:
+      for table in ('widget_chat_messages', 'widget_chat_receipts'):
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", ('v49_' + table,)).fetchone():
+          c.execute(f'ALTER TABLE v49_{table} RENAME TO {table}')
+      for statement in ddl.split(';'):
+        if statement.strip():
+          c.execute(statement)
+      c.execute("UPDATE meta SET value='49' WHERE key='schema_version'")
 
   def _migrate_v48(self):
     ddl = _schema_sql().split('-- Widgets v48 begin', 1)[1].split('-- Widgets v48 end', 1)[0]

@@ -18,7 +18,8 @@ import unicodedata
 import time
 
 from .connector import Client, LyraError, model_adapter, store, turnstate
-from . import attachments, config, identity, local_tools, memory_sync
+from . import attachments, config, guest, identity, local_tools, memory_sync
+from .policy import delivery_tier
 from .acp import AcpSession
 from .claude import ClaudeSession
 from .codex import CodexSession
@@ -125,8 +126,10 @@ def is_admitted_shared_turn(msgs):
                               for m in msgs)
 
 
-def turn_policy(cfg, sender_kind):
+def turn_policy(cfg, sender_kind, authority=None):
     levels = ("deny_all", "read_only", "workspace_write", "allow_all", "full_access")
+    if authority is not None and authority != sender_kind:
+        return min(turn_policy(cfg, sender_kind), turn_policy(cfg, authority), key=levels.index)
     host = cfg["permission_policy"]
     if sender_kind == "owner":
         return host
@@ -149,7 +152,7 @@ def turn_scope(msgs, policy, cfg):
 
     A system sender (Lyra's watchdog) never makes a turn Owner-scoped or teammate-unrestricted. Its progress audience
     is private by the server's rule, so it may use private progress."""
-    kinds = [m["sender"]["kind"] for m in msgs]
+    kinds = [delivery_tier(m) for m in msgs]
     has_guest = "guest" in kinds
     all_owner = all(k == "owner" for k in kinds)
     all_owner_or_agent = all(k in ("owner", "agent") for k in kinds)
@@ -278,6 +281,8 @@ class Session:
     _after_checkin_task = None
     _checkin_timeout = None
     _guest_read_redaction = False
+    _guest_locked = False
+    _guest_active = False
     _memory_delta_on = False
     _skills_on = False
     _checkin_seen = False
@@ -387,6 +392,8 @@ class Session:
         self.handle = cfg["handle"]
         self.directory = store.hdir(self.handle)
         self.drafts = PendingDrafts(self.directory)
+        self.guest_lock = self.directory / "guest-quarantine.json"
+        self._guest_locked = self.guest_lock.exists()
         # Task #264: API usage rows wait here (fsynced) until the server advertises features.usage_ledger.
         self.usage_outbox = UsageOutbox(self.directory)
         self._usage_seq = 0
@@ -780,6 +787,9 @@ class Session:
                 self.save(usage_missing=self.status.get("usage_missing", 0) + 1)
             except OSError:
                 logging.getLogger(__name__).warning("Cannot save usage diagnostic for %s", self.handle)
+            return
+        if self._guest_active:
+            # The parent reader can still drain delayed events. It cannot finalize a guest draft.
             return
         if kind == "session.opened":
             self.selection_pending = True
@@ -1660,6 +1670,8 @@ class Session:
             fingerprint = await asyncio.to_thread(versions.fingerprint, {**self.cfg, "argv": self.argv})
             self.save(provider_version=version, version_source=source, protocol=getattr(self.adapter, "protocol", None),
                       provider_fingerprint=fingerprint)
+        if self._guest_locked:
+            await self.verify_guest_lane()
         if getattr(self.adapter, "resume_cleared", False) and not self.adapter.session_id and previous.get("id"):
             cleaned = dict(previous)
             self._restore_memory()
@@ -1840,8 +1852,7 @@ class Session:
         capabilities["hook_repair"] = True
         capabilities["system_sender"] = True     # this host handles kind=system turns (Task #260)
         guest_turns = self._guest_turns_capability(attached)
-        if guest_turns is not None:
-            capabilities["guest_turns"] = guest_turns
+        capabilities.update(guest_turns=guest_turns, guest_tool_mode="none", guest_widget_actions=guest_turns)
         if self.cfg.get("kind") in USAGE_KINDS or (
                 attached and isinstance(self.adapter, AcpSession) and self.adapter.supports_billing):
             capabilities["usage_ledger"] = True  # this adapter reports per-turn usage rows (Task #264)
@@ -2845,7 +2856,7 @@ class Session:
             return store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None, outcome="no_reply")
         allow_silent = bool(getattr(active, "allow_silent_guest_denial", active.guest))
         return self.drafts.save(self.handle, mid, active.clean_reply(strip_no_reply(body)),
-                                hook_session_id=self.adapter.session_id, owner_dm=active.owner_dm,
+                                hook_session_id=None if active.guest else self.adapter.session_id, owner_dm=active.owner_dm,
                                 guest=active.guest, allow_silent_guest_denial=allow_silent,
                                 operational_plaintext=active.operational)
 
@@ -2906,7 +2917,28 @@ class Session:
         if record.get("progress_done_pending"):
             self.close_progress(mid, replied=True)
 
+    def _deny_guest(self, mid, record):
+        pending = store.ledger_set(self.handle, mid, state="guest_denied_pending", reply=None,
+                                   pending_draft=None, outcome="guest_denied", progress_done_pending=True,
+                                   guest=True, hook_prompt=None)
+        if record.get("pending_draft"):
+            self.drafts.discard(record["pending_draft"])
+        return self.finish_guest_denied(mid, pending)
+
     def deliver(self, mid, record):
+        if record.get("guest_binding"):
+            try:
+                guest.require(not self._guest_locked)
+                if guest.execute(self, mid, record):
+                    self.finish_reply(mid, record)
+                    self.drafts.discard(record.get("pending_draft"))
+                    return
+            except LyraError as exc:
+                if transient_board_error(exc) or exc.status == 401:
+                    raise
+                return self._deny_guest(mid, record)
+            except (guest.Denied, KeyError, ValueError, TypeError):
+                return self._deny_guest(mid, record)
         if record.get("hook_prompt"):
             return HookNotice(**record["hook_prompt"])
         key = record.get("reply_client_msg_id") or f"legatus-{self.handle}-{mid}"
@@ -2991,11 +3023,9 @@ class Session:
                 or getattr(self.adapter, "enforces_read_permission", False) is True)
 
     def _guest_turns_capability(self, attached):
-        if turn_policy(self.cfg, "guest") != "deny_all" or self._can_enforce_deny_all():
-            return True
-        if not attached and isinstance(self.adapter, ClaudeSession):
-            return None
-        return False
+        # Local transport enforces in-process even across disconnects. Claude attests on open.
+        return bool(not self._guest_locked and (attached or isinstance(self.adapter, OpenAILocalSession))
+                    and guest.backend(self.adapter))
 
     @staticmethod
     def _awaiting_hook_repair(record):
@@ -3078,7 +3108,8 @@ class Session:
             if not self._awaiting_hook_repair(current):
                 return
             conn = self.adapter.connection
-            can_prompt = (self._can_enforce_deny_all() and self.status.get("last_provider_mid") == mid
+            can_prompt = (not current.get("guest") and self._can_enforce_deny_all()
+                          and self.status.get("last_provider_mid") == mid
                           and current.get("hook_session_id") == self.adapter.session_id
                           and conn is not None and not conn.closed and not self.cancel_reason
                           and not self.force_due() and not self.stop.is_set())
@@ -3688,6 +3719,8 @@ class Session:
     async def _provider_turn(self, msg, policy, *, msgs=None):
         mid = msg["id"]
         turn_msgs = msgs or [msg]
+        if any(delivery_tier(m) == "guest" for m in turn_msgs):
+            raise guest.Denied()
         cancelled = self.claim_cancel = self.claim_cancel or threading.Event()
         self.save(phase="working", message_id=mid, last_provider_mid=mid, last_error=None, stop_reason=None)
         has_guest, private, unrestricted = turn_scope(turn_msgs, policy, self.cfg)
@@ -4785,24 +4818,22 @@ class Session:
     def _partition_guest_batches(items):
         batches = []
         current = []
-        current_guest = None
+        previous = None
         for item in items:
             msg = item[0] if item else {}
-            if is_control_dm(msg):
+            if is_control_dm(msg) or msg.get("message_kind") == "widget_action" or msg.get("widget_action"):
                 if current:
                     batches.append(current)
                     current = []
-                    current_guest = None
                 batches.append([item])
                 continue
-            is_guest = (msg.get("sender") or {}).get("kind") == "guest"
-            if current and is_guest != current_guest:
+            key = ((msg.get("conversation_id"), (msg.get("sender") or {}).get("id"))
+                   if delivery_tier(msg) == "guest" else None)
+            if current and key != previous:
                 batches.append(current)
-                current = [item]
-                current_guest = is_guest
-            else:
-                current.append(item)
-                current_guest = is_guest
+                current = []
+            current.append(item)
+            previous = key
         if current:
             batches.append(current)
         return batches
@@ -4824,7 +4855,12 @@ class Session:
     async def turn_batch(self, msgs, anchor_msg):
         mid = anchor_msg["id"]
         levels = ("deny_all", "read_only", "workspace_write", "allow_all", "full_access")
-        policy = min((turn_policy(self.cfg, m["sender"]["kind"]) for m in msgs), key=levels.index)
+        tiers = [delivery_tier(m) for m in msgs]
+        policy = min((turn_policy(self.cfg, msg["sender"]["kind"], tier)
+                      for msg, tier in zip(msgs, tiers)), key=levels.index)
+        # Resolve once before CLI identity, model reconciliation, attachment fetches or memory.
+        restricted = "guest" in tiers
+        plan = guest.backend(self.adapter) if restricted and not self._guest_locked else None
         owns_token = self._active_turn_token is None
         if owns_token:
             self._turn_token += 1
@@ -4837,28 +4873,24 @@ class Session:
         self._reset_claim_summary()
         try:
             async with self._busy_heartbeat():
-                if (not self.cancel_reason and not self.force_due() and policy == "deny_all"
-                        and not self._can_enforce_deny_all()):
+                if restricted and set(tiers) == {"guest"}:
+                    if not plan and not self.cancel_reason and not self.force_due():
+                        self.save(phase="reply_pending", message_id=mid, stop_reason="denied", last_error=None)
+                        error = await asyncio.to_thread(self._deny_guest, mid, {})
+                        self.save(phase="idle", message_id=None, last_error=error)
+                        self._last_steer_handoff = None
+                        return
+                    await self._guest_turn(msgs, anchor_msg, plan)
+                elif restricted or (not self.cancel_reason and not self.force_due() and policy == "deny_all"
+                                  and not self._can_enforce_deny_all()):
                     # Deny before reconciliation, attachments or any provider prompt.
                     extra = {"batch_anchor_id": mid, "batch_member_ids": [m["id"] for m in msgs], "batch_role": "anchor"} if len(msgs) > 1 else {}
-                    all_guest = bool(msgs) and all((m.get("sender") or {}).get("kind") == "guest" for m in msgs)
                     if silent_alert_batch:
                         rec = store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None,
                                                pending_draft=None, outcome="no_reply", progress_done_pending=True,
                                                silent_alert=True, **extra)
                         self.save(phase="reply_pending", message_id=mid, stop_reason="denied", last_error=None)
                         error = await asyncio.to_thread(self.finish_no_reply, mid, rec)
-                    elif all_guest:
-                        logging.getLogger(__name__).warning(
-                            "Silently settling pre-turn guest denial (handle=%s, mid=%s, count=%s)",
-                            self.handle, mid, len(msgs),
-                        )
-                        rec = store.ledger_set(
-                            self.handle, mid, state="guest_denied_pending", reply=None,
-                            pending_draft=None, outcome="guest_denied", progress_done_pending=True, **extra,
-                        )
-                        self.save(phase="reply_pending", message_id=mid, stop_reason="denied", last_error=None)
-                        error = await asyncio.to_thread(self.finish_guest_denied, mid, rec)
                     else:
                         rec = store.ledger_set(self.handle, mid, state="reply_pending", reply=guest_denial(policy),
                                                progress_done_pending=True, **extra)
@@ -4867,35 +4899,8 @@ class Session:
                     self.save(phase="idle", message_id=None, last_error=error)
                     self._last_steer_handoff = None
                     return
-                async with identity.cli_turn(self.handle, anchor_msg, msgs) as cli_id:
-                    self._cli_turn_id = cli_id
-                    self.claim_cancel = self.claim_cancel or threading.Event()
-                    await self.prepare_claim_model()
-                    if self.force_due():
-                        await self.interrupt("shutdown")
-                    if self.cancel_reason:
-                        self.claim_cancel = None
-                        all_guest = bool(msgs) and all((m.get("sender") or {}).get("kind") == "guest" for m in msgs)
-                        summary = Summary(workspace=self.cfg["workspace"],
-                                          guest=any((m.get("sender") or {}).get("kind") == "guest" for m in msgs),
-                                          allow_silent_guest_denial=all_guest)
-                        summary.text.header_tag = self.header_tag
-                        summary.consume({
-                            "kind": "turn.finished",
-                            "stop_reason": "cancelled",
-                            "cancel_reason": self.cancel_reason,
-                            **({"steer_meta": self.cancel_steer} if self.cancel_reason == "steer" and self.cancel_steer else {}),
-                        })
-                        rec = self._record_outcome_with_summary(
-                            mid, summary.reply, summary, force_no_reply=silent_alert_batch)
-                        deliver = self._settle_method(rec)
-                        self.save(phase="reply_pending", message_id=mid, stop_reason="cancelled")
-                        error = await asyncio.to_thread(deliver, mid, rec)
-                        self.save(phase="idle", message_id=None, last_error=error)
-                        if self.cancel_reason == "steer" and not self.stop.is_set():
-                            self._mark_steer_handoff()
-                        return
-                    await self._provider_turn(anchor_msg, policy, msgs=msgs)
+                else:
+                    await self._regular_turn(msgs, anchor_msg, policy, silent_alert_batch)
             # The claim's outcome is settled. The idle heartbeat must compact before switching models.
             self._heartbeat_active = False
             self.active_mid = None
@@ -4916,6 +4921,131 @@ class Session:
             self._silent_control_mid = None
             if owns_token:
                 self._active_turn_token = None
+
+    async def _regular_turn(self, msgs, anchor_msg, policy, silent_alert_batch):
+        mid = anchor_msg["id"]
+        async with identity.cli_turn(self.handle, anchor_msg, msgs) as cli_id:
+            self._cli_turn_id = cli_id
+            self.claim_cancel = self.claim_cancel or threading.Event()
+            await self.prepare_claim_model()
+            if self.force_due():
+                await self.interrupt("shutdown")
+            if self.cancel_reason:
+                self.claim_cancel = None
+                summary = Summary(workspace=self.cfg["workspace"], allow_silent_guest_denial=False)
+                summary.text.header_tag = self.header_tag
+                summary.consume({
+                    "kind": "turn.finished",
+                    "stop_reason": "cancelled",
+                    "cancel_reason": self.cancel_reason,
+                    **({"steer_meta": self.cancel_steer} if self.cancel_reason == "steer" and self.cancel_steer else {}),
+                })
+                rec = self._record_outcome_with_summary(
+                    mid, summary.reply, summary, force_no_reply=silent_alert_batch)
+                deliver = self._settle_method(rec)
+                self.save(phase="reply_pending", message_id=mid, stop_reason="cancelled")
+                error = await asyncio.to_thread(deliver, mid, rec)
+                self.save(phase="idle", message_id=None, last_error=error)
+                if self.cancel_reason == "steer" and not self.stop.is_set():
+                    self._mark_steer_handoff()
+                return
+            await self._provider_turn(anchor_msg, policy, msgs=msgs)
+
+    async def verify_guest_lane(self):
+        """Only a clean, isolated probe on a new connection can clear a persisted trip."""
+        plan = guest.backend(self.adapter)
+        if not self._guest_locked or not plan:
+            return
+        guard = guest.Guard(self.on_event)
+        try:
+            text = await asyncio.wait_for(guest.infer(self, plan, 'Reply with exactly OK.', guard), 60)
+            if not guard.tripped and text.strip() == "OK":
+                self.guest_lock.unlink(missing_ok=True)
+                self._guest_locked = False
+        except Exception:
+            logging.getLogger(__name__).warning("Guest verification failed for %s", self.handle)
+
+    async def _guest_turn(self, msgs, anchor, plan):
+        mid = anchor["id"]
+        self.summary = Summary(workspace=self.cfg["workspace"], guest=True,
+                               audience="coarse", allow_silent_guest_denial=True)
+        self.summary.text.header_tag = self.header_tag
+        self.claim_cancel = self.claim_cancel or threading.Event()
+        guard = guest.Guard(self.on_event)
+        self._guest_active = True
+        self._last_steer_handoff = None
+        outcome = None
+        try:
+            if self.force_due():
+                await self.interrupt("shutdown")
+            if plan and not self.cancel_reason:
+                self.save(phase="working", message_id=mid, last_error=None, stop_reason=None)
+                self.report_working(mid, "Working", [])
+                self.turn_active = True
+                try:
+                    bound, prompt = await asyncio.to_thread(guest.prepare, self, msgs)
+                    guest.require(guest.binding(anchor) == guest.binding(msgs[-1]) and not self.claim_cancel.is_set())
+                    timeout = min(self.cfg.get("max_turn_seconds") or 300, self.cfg.get("request_timeout_seconds") or 300)
+                    request = guest.infer(self, plan, prompt, guard)
+                    task = asyncio.create_task(asyncio.wait_for(request, timeout))
+                    try:
+                        while not task.done():
+                            await asyncio.wait((task,), timeout=0.1)
+                            if self.force_due():
+                                await self.interrupt("shutdown")
+                            if self.claim_cancel.is_set() or self._heartbeat_fatal is not None:
+                                break
+                        if task.done() and not task.cancelled():
+                            raw = task.result()
+                            guest.require(not guard.tripped and not self.cancel_reason)
+                            text = self.summary.clean_reply(raw)
+                            guest.require(text.strip())
+                            if "action_id" in bound:
+                                guest.decision(text, bound)
+                            else:
+                                # Plain chat cannot enlist other agents, issue cards or request a host operation.
+                                guest.require("lyra-widget" not in text.lower() and "lyra-questions" not in text.lower())
+                                text = text.replace("@", "＠")
+                            outcome = (bound, text)
+                    finally:
+                        if not task.done():
+                            task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                except Exception as exc:
+                    # No provider text or guest input in diagnostics. Never retry on the parent.
+                    logging.getLogger(__name__).warning("Guest inference denied (%s)", type(exc).__name__)
+        finally:
+            self._guest_active = False
+            self.turn_active = False
+            self.claim_cancel = None
+            if guard.tripped or (guard.unverified and not self.cancel_reason):
+                self._guest_locked = True
+                self.next_beat = 0
+                store.write_json(self.guest_lock, {"message_id": mid})
+                logging.getLogger(__name__).error("Guest lane quarantined for %s, message %s", self.handle, mid)
+
+        if guard.tripped or (not self.cancel_reason and not outcome):
+            error = await asyncio.to_thread(self._deny_guest, mid, store.ledger_get(self.handle, mid) or {})
+            if guard.tripped:
+                try:
+                    await asyncio.to_thread(self.client.send, "owner",
+                                            f"Guest tool event blocked on {self.handle}, message #{mid}. "
+                                            "Guest turns disabled pending fresh verification.",
+                                            mode="queue", client_msg_id=f"guest-trip-{self.handle}-{mid}", timeout=5)
+                except (LyraError, OSError, ValueError):
+                    logging.getLogger(__name__).error("Guest alert not delivered for %s", self.handle)
+        else:
+            if self.cancel_reason or is_no_reply(outcome[1]):
+                record = self._record_outcome_with_summary(mid, NO_REPLY, self.summary)
+            else:
+                bound, text = outcome
+                record = self.drafts.save(self.handle, mid, text, guest=True, guest_binding=bound,
+                                          hook_session_id=None, operational_plaintext=False, progress_done_pending=True)
+            self.save(phase="reply_pending", message_id=mid)
+            error = await asyncio.to_thread(self._settle_method(record), mid, record)
+        self.save(phase="idle", message_id=None, last_error=error)
+        if self._heartbeat_fatal is not None:
+            raise self._heartbeat_fatal
 
     async def prepare_claim_model(self):
         # A planned stop still runs this acknowledged turn, including reconciliation.

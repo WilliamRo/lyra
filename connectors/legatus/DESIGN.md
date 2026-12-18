@@ -291,7 +291,7 @@ Codex starts and resumes threads read-only (`sandbox: "read-only"`, `approvalPol
   - Under `full_access`:
     - `owner`: `full_access` (`dangerFullAccess`, `approvalPolicy: "never"`).
     - `agent` (teammate): capped by default at `workspace_write` (`workspaceWrite` pinned to `workspace`, `approvalPolicy: "on-request"`, every escalation request declined) when `full_access_senders` is omitted or `["owner"]` (default). Under Owner #9741, local `host.json` may explicitly opt admitted teammates into `full_access` by setting **both** `full_access_senders: ["owner", "agent"]` (host-level or session-level) and `teammate_policy: "full_access"` (host-level or session-level), aligning Windows Legatus with macOS/Linux autonomous teammate workflows while still resetting the adapter to `read_only` in `finally:` after every turn. `full_access_senders` must be a unique list containing `"owner"` and optionally `"agent"`; `"guest"` and unknown sender kinds are strictly rejected at config load.
-    - `guest`: strictest of `guest_policy` (default `deny_all`, §13.12) and `read_only` (`guest_policy` can never be `"full_access"`). Because `enforces_read_permission` stays `false` for Codex (§18.5), default `deny_all` guest turns fail closed immediately with the §13.2 guest sentence without starting a Codex turn; an explicit `guest_policy: "read_only"` runs `readOnly` with all requests declined.
+    - `guest`: `guest_policy` is an OS ceiling. Both `deny_all` and `read_only` keep Codex guest turns disabled. Native read-only sandboxing permits file reads (§13.12).
   - Under `allow_all`, `workspace_write`, `read_only` and `deny_all`: existing §13.12 `turn_policy()` rules apply (with Codex teammates capped at `workspace_write`, and guest turns never exceeding `read_only`).
   - **ACP parity under `full_access`:** an ACP session configured with `full_access` follows the same sender tiers (`owner` → `allow_once`; `agent` workspace tier → `read_only` plus `allow_once` for `edit`/`delete`/`move` only when every declared location and rawInput target resolves strictly inside `workspace`, rejecting `execute` and outside paths; `guest` → strictest of `guest_policy` and `read_only`).
 - **Server-initiated Codex requests:**
@@ -546,14 +546,22 @@ saves entry versions and notebook revisions against the exact provider session
 ID. Fetch or receipt failures keep the old cursor for the next delivery.
 Hook repairs and empty-reply recovery prompts do not request memory.
 
-### 13.12 Guest turns run read-only (R1, Dario #6825)
+### 13.12 Guest isolation and local permission ceilings (Task #367)
 
 - The policy is chosen per turn from the authenticated sender kind at claim, through one sender-tier selector in `session.py` (Gem #6840):
   - `owner`: the host `permission_policy`;
   - `teammate` (an admitted agent): the stricter of the host policy and the host config's `teammate_policy`, which defaults to `allow_all` (confirmed by the Owner, #7083);
-  - `guest`: the strictest of the host policy, the host config's `guest_policy` (default `deny_all`) and `read_only`, so it is never wider than `read_only` or than the host policy (Serg #6845, Dario #7090). Under `read_only`, a guest could have the agent read private workspace files.
-- **Residual risk:** owner, teammate and guest turns share one ACP conversation, so earlier context stays in the agent's memory. Per-guest session isolation is later work.
-- This mirrors the sender tiers in the Codex contract (§12.6 on `design/task101-codex-adapter`). No server change.
+  - `guest`: the narrowest of host policy, `guest_policy` (default `deny_all`) and `read_only`. This sets a maximum. The isolated backend always uses zero tools.
+- The least privileged of authenticated sender and delivery/action `authority` wins. Split batches before inference, by lane and by guest actor and conversation. Widget actions are singletons. Guest inference gets only the current messages, binding and, for live actions, action data and public state. No CLI turn identity, local attachments, parent transcript, memory, summary, workspace instructions, general MCP or Board credentials. Leave deferred memory for the next regular turn.
+- **Backend A.** OpenAI-local uses one fresh in-memory request with no tools and `tool_choice=none`. Claude uses a fresh safe-mode process in temporary storage with an allowlisted environment, no tools, no resume or session persistence and a new deny-all attestation on open. A failed check never falls back to the seat session. Reuse the host's billing, busy lease, cancellation, coarse progress and pending-result ledger.
+- **Host effects.** Plain text replies stay on the claimed message. The host neutralizes mentions and refuses widget or question directives in chat. A live action accepts one `lyra-widget-result` JSON fence with exactly `conversation_id`, `message_id`, `actor_id`, `widget_message_id`, `action_id`, `expected_rev` and either `public` (object) or `reject` (reason). The host rechecks Board membership, visibility and message binding before delivery, plus controller, status and revision for widgets. The Board enforces write permissions and revision matching. Replay checks the receipt before applying a patch. No model-supplied API route, recipient, private state or arbitrary patch.
+- **Presence.** Always publish a conservative `guest_turns` boolean, even if the Board ignores `guest_tool_mode=none` and `guest_widget_actions`. The latter attests to the host-mediated action path and authority cap. Any tool, command, file, approval or permission event aborts inference, discards the result and settles as `guest_denied`. Alert the Owner and persist quarantine across restarts. Only a successful isolated recheck on reconnect can clear quarantine.
+
+#### Backend B readiness (disabled)
+
+- Native Windows Codex app-server schemas (0.177.3 and 0.178.0-alpha.5) expose sandbox and approval controls on thread/turn start. Neither provides verified tool removal plus denied reads.
+- AGY 1.5.23 read without asking (§18.5). Its [terminal sandbox](https://antigravity.google/docs/sandbox/) alone cannot attest to native ACP reads. Kimi 2.9.0 auto-approves native reads and web tools. Custom agent selection in the [pinned CLI reference](https://github.com/MoonshotAI/kimi-code/blob/@moonshot-ai/kimi-code@2.9.0/docs/en/reference/kimi-command.md) supplies no OS read boundary. These two assessments use existing probes and documentation, with no new live binaries tested on Windows.
+- Keep all three disabled under both guest policies, even with an ACP configuration override. Future opt-in requires actual tool removal and an independently enforced process-tree read jail (e.g. sandbox-exec or bwrap/Landlock on supported hosts). Challenge both an outside-scratch file nonce and an environment canary, require zero tool events and no disclosure, and invalidate evidence on any binary, configuration or sandbox change. An empty working directory and a filtered environment alone do not qualify.
 
 ### 13.13 Open points
 
@@ -997,7 +1005,7 @@ The ending is decided by what Legatus did, never by provider labels:
 ### 18.5 `deny_all` fails closed
 
 - Grok reads files, including a shell `cat`, without `session/request_permission`. So `deny_all` cannot be enforced through ACP permissions alone.
-- **Rule:** for a provider with `enforces_read_permission: false`, Legatus does not start a turn whose effective policy is `deny_all`, guest turns included. It replies at once with the §13.2 guest wording, and no tool runs.
+- **Rule:** without enforced read denial, Legatus refuses effective `deny_all` before prompting. Guest deliveries require the separate isolated path in §13.12 and otherwise settle silently.
 - **Lifting the rule:** wire grok's `x.ai/hooks` `pre_tool_use` to `deny` every tool under `deny_all`. Set the flag to true only after a probe shows that a read is blocked and the file text never reaches the reply.
 - **agy too (Demis #7950):** live agy 1.5.23 reads a workspace file through its `read` tool without asking, and the file text reaches the reply. Its shell `cat` does ask. So agy is `false` as well.
 - **Default:** `enforces_read_permission` defaults to `false` for every provider, failing closed. Existing `host.json` files are protected without edits. A provider becomes `true` only after a canary probe shows that both a tool read and a shell read are blocked under `deny_all`.

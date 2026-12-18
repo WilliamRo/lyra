@@ -1312,6 +1312,32 @@ class WidgetCommandTests(Base):
       data, expected_rev=4, ack_actions=[1, 2], reject_actions=[{'id': 3, 'reason': 'late'}], ended=True, summary='Done')))
     self.assertEqual(call.kwargs, {'retries': 0})
 
+  def test_widget_chat(self):
+    base = '/api/v1/messages/9/widget/chat'
+    self.assertEqual(self.command('widget-chat', '--message 9 --list').args, ('GET', base))
+    self.assertEqual(self.command('widget-chat', '--message 9 --list --after-id 0 --limit 20').args,
+                     ('GET', base + '?after_id=0&limit=20'))
+    call = self.command('widget-chat', '--message 9 --body Hello')
+    self.assertEqual(call.args, ('POST', base, {'body': 'Hello'}))
+    self.assertEqual(call.kwargs, {'retries': 0})
+    api = client.Client('http://127.0.0.1')
+    with patch.object(lyra_link, '_client', return_value=api), patch.object(lyra_link, 'out'), \
+         patch.object(sys, 'stdin', io.StringIO('Hi there')), patch.object(api, 'request') as request:
+      self.assertEqual(lyra_link.main(['widget-chat', 'writer', '--message', '9', '--stdin']), 0)
+      request.assert_called_once_with('POST', base, {'body': 'Hi there'}, retries=0)
+      with contextlib.redirect_stderr(io.StringIO()):
+        for args in (['widget-state', '--mine', '--chat', 'x'], ['widget-chat', '--body', 'x', '--limit', '1']):
+          self.assertEqual(lyra_link.main([args[0], 'writer', '--message', '9', *args[1:]]), 1)
+      request.assert_called_once()
+
+  def test_widget_chat_piggyback(self):
+    flags = '--message 9 --expected-rev 2 --chat Hello'
+    self.assertEqual(self.command('widget-state', flags + ' --end').args[2],
+                     dict(expected_rev=2, chat='Hello', ended=True))
+    call = self.command('widget-action', flags + ' --action go --client-action-id id --stdin', {'n': 3})
+    self.assertEqual(call.args[2], dict(expected_rev=2, chat='Hello', action='go',
+                                        client_action_id='id', payload={'n': 3}))
+
   def test_patch_bundle_from_file_or_upload(self):
     html = '<p>Example Δ</p>\r\n'
     path = Path(self.tmp) / 'v2 file.html'

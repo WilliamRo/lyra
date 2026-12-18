@@ -485,3 +485,15 @@ def permission_choice(
 
 def decide(tool_call, options, policy='read_only'):
   return permission_choice(tool_call, options, policy)[0]
+
+
+def delivery_tier(message):
+    """Only server envelope fields confer authority. A lower tier always wins."""
+    sender = (message.get("sender") or {}).get("kind")
+    action = message.get("widget_action")
+    levels = ("guest", "system", "agent", "owner")
+    tiers = [sender]
+    for obj in (message, action if isinstance(action, dict) else {}):
+        if "authority" in obj:
+            tiers.append(obj["authority"])
+    return min((tier if tier in levels else "guest" for tier in tiers), key=levels.index)

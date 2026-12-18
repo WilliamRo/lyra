@@ -27,7 +27,6 @@ from legatuslib.codex import CodexSession  # noqa: E402
 from legatuslib.connector import LyraError, store  # noqa: E402
 from legatuslib.events import (  # noqa: E402
     NO_REPLY,
-    NO_TEXT,
     Summary,
     cancel_reply,
     guest_denial,
@@ -39,7 +38,6 @@ from legatuslib.events import (  # noqa: E402
 from legatuslib.jsonrpc import TransportError  # noqa: E402
 from legatuslib.openai_local import OpenAILocalSession  # noqa: E402
 from legatuslib.session import (  # noqa: E402
-    EMPTY_REPLY_RECOVERY_PROMPT,
     LOCAL_ACTIVITY_KINDS,
     LOCAL_ACTIVITY_TAGS,
     RESTARTED,
@@ -420,28 +418,29 @@ class SilentAckAndReceiptTests(_IsolatedEnv, unittest.TestCase):
                 if attested is not None:
                     s.adapter.enforces_read_permission = attested
                 caps = s.presence(attached, False)["capabilities"]
-                if expected is None:
-                    self.assertNotIn("guest_turns", caps)
-                else:
-                    self.assertIs(caps.get("guest_turns"), expected)
+                self.assertIs(caps["guest_turns"], expected)
+                self.assertEqual(caps["guest_tool_mode"], "none")
+                self.assertIs(caps["guest_widget_actions"], expected)
             finally:
                 if s._owns_heartbeat_executor:
                     s._heartbeat_executor.shutdown(wait=False)
 
         async def _check_matrix():
-            # Claude: omit while detached/unattested, True once attested, False if attached & unattested.
-            check_cap(cfgs["claude-gt"], attached=False, attested=False, expected=None)
+            # Detached presence must explicitly decline on Boards where omission means enabled.
+            check_cap(cfgs["claude-gt"], attached=False, attested=False, expected=False)
+            check_cap(cfgs["claude-gt"], attached=False, attested=True, expected=False)
             check_cap(cfgs["claude-gt"], attached=True, attested=True, expected=True)
             check_cap(cfgs["claude-gt"], attached=True, attested=False, expected=False)
-            # Codex & Kimi: False under deny_all (attached or detached), True under read_only unless host deny_all.
+            # A read-only ceiling cannot attest to tool-free inference.
             for h in ("codex-deny", "kimi-deny", "agy-deny"):
                 check_cap(cfgs[h], attached=False, expected=False)
                 check_cap(cfgs[h], attached=True, expected=False)
             for h in ("codex-ro", "kimi-ro", "agy-ro"):
-                check_cap(cfgs_ro[h], attached=True, expected=True)
+                check_cap(cfgs_ro[h], attached=True, expected=False)
+                check_cap(cfgs_ro[h], attached=False, expected=False)
                 check_cap(cfgs_host_deny[h], attached=True, expected=False)
-            # Enforced ACP & OpenAI-local: always True under allow_all + guest_policy=deny_all.
-            check_cap(cfgs["agy-enforced"], attached=True, expected=True)
+            # The ACP override still cannot supply an isolated guest backend.
+            check_cap(cfgs["agy-enforced"], attached=True, expected=False)
             check_cap(cfgs["local-gt"], attached=True, expected=True)
 
             # Envelope & envelope_batch guest Tool policy framing + non-guest omission.
@@ -477,7 +476,10 @@ class SilentAckAndReceiptTests(_IsolatedEnv, unittest.TestCase):
 
                 # Defensive _partition_guest_batches splits mixed runs in FIFO order.
                 parts = Session._partition_guest_batches([(o1, "l1"), (g1, "l2"), (g2, "l3"), (a1, "l4")])
-                self.assertEqual([[m["id"] for m, _ in b] for b in parts], [[3], [1, 2], [4]])
+                self.assertEqual([[m["id"] for m, _ in b] for b in parts], [[3], [1], [2], [4]])
+                same = dict(g2, sender=g1["sender"])
+                parts = Session._partition_guest_batches([(g1, "a"), (same, "b"), (dict(same, conversation_id=11), "c")])
+                self.assertEqual([len(b) for b in parts], [2, 1])
             finally:
                 for w in (w_deny, w_ro):
                     if w._owns_heartbeat_executor:
@@ -1031,13 +1033,20 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
 
         asyncio.run(verify())
 
+    def _guest_local_server(self):
+        from fake_openai_local_server import FakeOpenAILocalServer
+        server = FakeOpenAILocalServer().start()
+        self.addCleanup(server.stop)
+        self.definition["providers"]["local"] = {"kind": "openai_local", "base_url": server.base_url}
+        self.definition["sessions"][0]["provider"] = "local"
+        self.save_config()
+        return server
     def test_owner_progress_guest_isolation_and_opt_in_local_activity(self):
         # Enable opt-in local activity ONLY on a subtest later; start OFF by default.
-        # Send the task turn from a read-only guest with enforces_read_permission=True so
-        # shared-task progress stays coarse with rich owner_progress even after Task #217.
+        # Hold a real isolated request while observing guest progress and a synthetic
+        # host-private diagnostic. A guest may never read the canary file.
         self.definition["sessions"][0]["guest_policy"] = "read_only"
-        self.definition["providers"]["agy"]["enforces_read_permission"] = True
-        self.save_config()
+        server = self._guest_local_server()
 
         secret_file = self.workspace / "secret_config.py"
         secret_file.write_text("KEY = 1\n", encoding="utf-8")
@@ -1055,26 +1064,13 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
             200,
         )
 
-        # Turn 1 emits tool_call reading workspace file secret_config.py, then waits so we inspect live progress!
-        self.fake([
-            {
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "read-sec",
-                    "kind": "read",
-                    "title": "Reading secret_config.py",
-                    "locations": [{"path": str(secret_file)}],
-                }
-            },
-            {
-                "update": {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": "read-sec",
-                    "status": "completed",
-                }
-            },
-            {"wait_cancel": True},
-        ])
+        release = threading.Event()
+
+        def wait_for_release(body, headers):
+            release.wait(25)
+            return {"content": "done"}
+
+        server.handler_fn = wait_for_release
 
         st_m, m_task_res = guest.call(
             "POST",
@@ -1084,9 +1080,26 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
         self.assertEqual(st_m, 200, m_task_res)
         m_task = m_task_res["message"]
 
-        proc = self.start_host()
         work_url = f"/api/v1/admin/principals/{self.pid}/work"
-        try:
+
+        async def check_live(worker):
+            await asyncio.to_thread(self.wait_for, lambda: any(r["method"] == "POST" for r in server.requests))
+            await worker.beat(True)
+            post, = [r["body"] for r in server.requests if r["method"] == "POST"]
+            self.assertNotIn("tools", post)
+            self.assertEqual(post["tool_choice"], "none")
+            self.assertNotIn(secret_file.name, json.dumps(post))
+            current = await asyncio.to_thread(self.wait_for, lambda: self.app.message_view(m_task["id"]).get("progress"))
+            self.assertEqual((current["phase"], current["summary"]), ("working", "Working"))
+            self.assertFalse(current.get("bullets"))
+            status, result = self.agent_client.call("PUT", f"/api/v1/messages/{m_task['id']}/progress", {
+                "phase": "working", "summary": "Working",
+                "owner_progress": {"summary": "Host diagnostic", "bullets": [
+                    {"state": "active", "text": secret_file.name}]},
+            })
+            self.assertEqual(status, 200, result)
+
+
             def got_both():
                 st_w, wdata = self.owner_client.call("GET", work_url)
                 if st_w != 200 or not wdata.get("now"):
@@ -1100,7 +1113,7 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                     return wdata
                 return None
 
-            wdata = self.wait_for(got_both, timeout=12)
+            wdata = await asyncio.to_thread(self.wait_for, got_both, timeout=12)
             self.assertEqual(wdata["now"]["message_id"], m_task["id"])
             owd_row = self.app.db.one(
                 "SELECT active_message_id, active_batch_ids FROM owner_work_detail WHERE principal_id=?",
@@ -1119,11 +1132,25 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
             self.assertEqual(shared_view["progress"]["phase"], "working")
             self.assertNotIn("secret_config.py", json.dumps(shared_view["progress"]))
             self.assertNotIn("secret_config.py", json.dumps(self.owner_client.call("GET", "/api/v1/board")[1]))
-        finally:
-            self.cli("interrupt", self.h, check=False)
-            self.cli("stop", check=False)
-            proc.wait(timeout=20)
 
+        async def verify_guest():
+            worker = self.session()
+            await worker.connect()
+            task_step = asyncio.create_task(worker.step(once=True))
+            try:
+                await check_live(worker)
+            finally:
+                release.set()
+                try:
+                    self.assertTrue(await asyncio.wait_for(task_step, 10))
+                finally:
+                    await worker.disconnect()
+
+        asyncio.run(verify_guest())
+
+        self.definition["sessions"][0]["provider"] = "agy"
+        self.definition["providers"]["agy"]["enforces_read_permission"] = True
+        self.save_config()
         # Production adapter local_activity() across all 4 adapters + opt-in + allowlist + path scrubbing.
         claude_ad = ClaudeSession(self.workspace, lambda _ev: None, policy="read_only")
         codex_ad = CodexSession(self.workspace, lambda _ev: None, policy="read_only")
@@ -2300,8 +2327,14 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
         asyncio.run(verify())
 
     def test_cross_chat_guest_privacy_and_crash_recovery(self):
-        self.definition["sessions"][0]["guest_policy"] = "read_only"
-        self.definition["providers"]["agy"]["enforces_read_permission"] = True
+        from test_legatus_claude import _guest_cli, _isolated_managed_check, _make_wrapper, _private_dir, _write_claude_account
+
+        self.definition["sessions"][0].update(guest_policy="read_only", provider="claude")
+        profile = _private_dir(self.root / "claude-profile")
+        _write_claude_account(profile)
+        self.definition["providers"]["claude"] = {
+            "kind": "claude", "command": [str(_make_wrapper(self.root))], "profile_dir": str(profile),
+        }
         self.save_config()
 
         pr = self.owner_client.call("POST", "/api/v1/projects", {"name": "BreakInPrivProj", "member_ids": [self.pid]})[1]["project"]
@@ -2318,23 +2351,16 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
             200,
         )
 
-        self.fake(
-            [],
-            turns=[
-                [
-                    {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "working guest"}}},
-                    {"wait_cancel": True},
-                ],
-                [
-                    {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "private steer answer"}}},
-                ],
-            ],
-        )
+        child_trace = self.root / "guest.trace.jsonl"
 
         recorded_progress = []
 
         async def verify():
-            w = self.session()
+            cfg = config.load()[1][self.h]
+            cfg["env"]["LEGATUS_TEST_CLAUDE"] = json.dumps({
+                "trace_file": str(self.trace), "turns": [{"reply_text": "private steer answer"}],
+            })
+            w = Session(cfg, asyncio.Event())
             orig_progress = w.client.progress
 
             def spy_progress(mid, phase, summary=None, bullets=None, *, owner_progress=None):
@@ -2347,14 +2373,16 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
             await w.connect()
             try:
                 st_g, g_res = guest.call(
-                    "POST", f"/api/v1/conversations/{task['conversation_id']}/messages", {"body": f"@{self.h} work slowly"}
+                    "POST", f"/api/v1/conversations/{task['conversation_id']}/messages",
+                    {"body": f"@{self.h} count slowly until interrupted"}
                 )
                 self.assertEqual(st_g, 200, g_res)
                 m_guest = g_res["message"]
 
                 task1 = asyncio.create_task(w.step(once=True))
-                deadline = time.monotonic() + 5.0
-                while not (w.turn_active and w.active_mid == m_guest["id"]):
+                deadline = time.monotonic() + 10.0
+                while not (w.turn_active and w.active_mid == m_guest["id"] and child_trace.exists()
+                           and "count slowly until interrupted" in child_trace.read_text(encoding="utf-8")):
                     if time.monotonic() >= deadline:
                         self.fail("timed out awaiting guest turn")
                     await asyncio.sleep(0.02)
@@ -2398,7 +2426,10 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                 await w.adapter.close()
                 await w.disconnect()
 
-        asyncio.run(verify())
+        with _isolated_managed_check(), _guest_cli(child_trace, {}):
+            asyncio.run(verify())
+        self.assertNotIn("SECRET_DM_TOKEN_42", child_trace.read_text(encoding="utf-8"))
+        self.assertNotIn("count slowly until interrupted", self.trace.read_text(encoding="utf-8"))
 
         # Crash recovery for single & coalesced-batch steer records (steer_paused_pending & handed with cancel_reason='steer').
         m_s1 = self.send("crash single steer")
@@ -3375,10 +3406,8 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
 
         asyncio.run(run_phase_a_and_split())
 
-        # 4. Path B (read_only with enforces_read_permission=True):
-        #    (a) denied tool + empty final -> silent settlement (0 replies, 0 👍, Tool policy injected)
-        #    (b) denied tool + clean post-denial text -> clean text delivered (no denial spam)
-        #    (c) Owner denied tool -> legacy explicit non-guest denial preserved!
+        # Read-only ACP still advertises false, even when configured to ask for reads.
+        # The Board filters new guest deliveries. The Owner's denial stays explicit.
         self.definition["permission_policy"] = "read_only"
         self.definition["guest_policy"] = "read_only"
         self.definition["providers"]["agy"]["enforces_read_permission"] = True
@@ -3393,36 +3422,29 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                 ],
             }
         }
-        self.fake([], turns=[
-            [perm_step],
-            [perm_step, {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Clean read-only answer"}}}],
-            [perm_step],
-        ])
+        self.fake([perm_step])
 
         async def run_path_b():
             w = self.session()
             await w.connect()
             try:
-                self.assertIs(w.presence(True, False)["capabilities"]["guest_turns"], True)
-
-                # (a) Guest denied execute + empty final reply -> silent settlement, 0 👍, Tool policy in prompt.
-                g_empty = guest.call("POST", route, {"body": f"@{self.h} hello world"})[1]["message"]
-                with patch.object(w.client, "reply", wraps=w.client.reply) as reply_spy, \
+                caps = w.presence(True, False)["capabilities"]
+                self.assertIs(caps["guest_turns"], False)
+                self.assertIs(caps["guest_widget_actions"], False)
+                self.assertEqual(caps["guest_tool_mode"], "none")
+                with patch.object(w.adapter, "prompt", wraps=w.adapter.prompt) as prompt_spy, \
+                        patch.object(w.client, "reply", wraps=w.client.reply) as reply_spy, \
                         patch.object(w.client, "react", wraps=w.client.react) as react_spy:
-                    self.assertTrue(await asyncio.wait_for(w.step(once=True), timeout=10))
+                    for body in ("hello world", "hello clean"):
+                        skipped = guest.call("POST", route, {"body": f"@{self.h} {body}"})[1]["message"]
+                        self.assertFalse(await asyncio.wait_for(w.step(once=True), timeout=10))
+                        self.assertIsNone(store.ledger_get(self.h, skipped["id"]))
+                        self.assertEqual(self.answers(skipped), [])
+                        self.assertEqual(self.app.message_view(skipped["id"])["reactions"], [])
+                        self.assertIsNone(self.app.message_view(skipped["id"])["progress"])
+                    prompt_spy.assert_not_awaited()
                     reply_spy.assert_not_called()
                     react_spy.assert_not_called()
-                self.assertEqual(self.answers(g_empty), [])
-                self.assertEqual(self.app.message_view(g_empty["id"])["reactions"], [])
-                self.assertEqual(store.ledger_get(self.h, g_empty["id"])["state"], "acked")
-                self.assertEqual(store.ledger_get(self.h, g_empty["id"])["outcome"], "guest_denied")
-                self.assertIsNone(self.app.message_view(g_empty["id"])["progress"])
-
-                # (b) Guest denied execute + clean post-denial answer -> delivers clean text without denial spam.
-                g_clean = guest.call("POST", route, {"body": f"@{self.h} hello clean"})[1]["message"]
-                self.assertTrue(await asyncio.wait_for(w.step(once=True), timeout=10))
-                self.assertEqual(self.answers(g_clean), ["Clean read-only answer"])
-
                 # (c) Owner denied execute + empty final -> legacy explicit host denial preserved!
                 o_deny = self.owner_client.call("POST", route, {"body": f"@{self.h} owner exec"})[1]["message"]
                 self.assertTrue(await asyncio.wait_for(w.step(once=True), timeout=10))
@@ -3452,8 +3474,10 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
 
         asyncio.run(run_path_b())
         prompts = self.prompts_in_trace()
-        self.assertGreaterEqual(len(prompts), 3)
-        self.assertIn("Tool policy: read-only access for this Guest turn", prompts[-2])
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("owner split", prompts[0])
+        self.assertIn("owner exec", prompts[1])
+        self.assertNotIn("guest split", "".join(prompts))
         self.assertNotIn("Tool policy:", prompts[-1])
 
     def test_cr_regressions_closed_owner_claim_recovery_hook_repair_and_mixed_batch(self):
@@ -3477,41 +3501,8 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
         route = f"/api/v1/conversations/{pcid}/messages"
         self.definition["permission_policy"] = "read_only"
         self.definition["guest_policy"] = "read_only"
-        self.definition["providers"]["agy"]["enforces_read_permission"] = True
-        self.save_config()
-
-        perm_step = {
-            "permission": {
-                "toolCall": {"toolCallId": "exec-cr", "kind": "execute"},
-                "options": [
-                    {"kind": "reject_once", "optionId": "no"},
-                    {"kind": "allow_once", "optionId": "yes"},
-                ],
-            }
-        }
-        # Scripted ACP turns in exact execution order:
-        # 0: g1 denied + empty (leaves summary.silent_guest_denial=True)
-        # 1-2: g_rec_clean empty -> recovery denied + clean answer
-        # 3-4: g_rec_empty empty -> recovery denied + empty
-        # 5: g_rec_err empty (turn 6 recovery raises TransportError in wrapper)
-        # 6: repair_clean denied + clean repaired answer
-        # 7: repair_empty denied + empty
-        # (repair_err raises TransportError in wrapper)
-        # 8-9: mixed [o_mix, g_mix] empty -> recovery denied + empty -> must deliver NO_TEXT
-        # 10: repair_mixed denied + empty -> must resend marked fallback (not guest_denied)
-        self.fake([], turns=[
-            [perm_step],
-            [],
-            [perm_step, {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Clean guest recovery answer"}}}],
-            [],
-            [perm_step],
-            [],
-            [perm_step, {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Repaired safe guest answer"}}}],
-            [perm_step],
-            [],
-            [perm_step],
-            [perm_step],
-        ])
+        server = self._guest_local_server()
+        server.push({"content": ""}, {"content": "Clean guest answer"}, {"content": ""})
 
         async def verify():
             w = self.session()
@@ -3520,7 +3511,8 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                 # 1. Finding 1: Unrecovered Guest denial followed by closed-lease Owner claim must post RESTARTED.
                 g1 = guest.call("POST", route, {"body": f"@{self.h} guest denied first"})[1]["message"]
                 self.assertTrue(await asyncio.wait_for(w.step(once=True), timeout=10))
-                self.assertTrue(w.summary.silent_guest_denial)
+                self.assertTrue(w.summary.guest)
+                self.assertEqual(store.ledger_get(self.h, g1["id"])["state"], "acked")
                 self.assertEqual(store.ledger_get(self.h, g1["id"])["outcome"], "guest_denied")
                 self.assertEqual(self.answers(g1), [])
 
@@ -3537,53 +3529,30 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                 self.assertEqual(store.ledger_get(self.h, o_closed["id"])["state"], "acked")
                 self.assertNotEqual(store.ledger_get(self.h, o_closed["id"]).get("outcome"), "guest_denied")
 
-                # 2a. Finding 2a: Denied tool + clean Guest answer during EMPTY_REPLY_RECOVERY_PROMPT is delivered.
-                g_rec_clean = guest.call("POST", route, {"body": f"@{self.h} recovery clean"})[1]["message"]
-                self.assertTrue(await asyncio.wait_for(w.step(once=True), timeout=10))
-                self.assertEqual(self.answers(g_rec_clean), ["Clean guest recovery answer"])
-                self.assertEqual(store.ledger_get(self.h, g_rec_clean["id"])["state"], "acked")
-                self.assertNotEqual(store.ledger_get(self.h, g_rec_clean["id"]).get("outcome"), "guest_denied")
+                # A clean guest answer is allowed. Empty or failed isolated inference must
+                # never enter the parent session, including its empty-reply recovery path.
+                with patch.object(w.adapter, "prompt", wraps=w.adapter.prompt) as parent:
+                    for body, expected in (("clean", ["Clean guest answer"]), ("empty", []), ("error", [])):
+                        msg = guest.call("POST", route, {"body": f"@{self.h} recovery {body}"})[1]["message"]
+                        if body == "error":
+                            with patch.object(OpenAILocalSession, "guest_prompt",
+                                              side_effect=TransportError("lost child connection")) as child:
+                                self.assertTrue(await asyncio.wait_for(w.step(once=True), timeout=10))
+                                child.assert_awaited_once()
+                        else:
+                            self.assertTrue(await asyncio.wait_for(w.step(once=True), timeout=10))
+                        self.assertEqual(self.answers(msg), expected)
+                        rec = store.ledger_get(self.h, msg["id"])
+                        self.assertEqual(rec["state"], "acked")
+                        self.assertEqual(rec.get("outcome") == "guest_denied", not expected)
+                        self.assertEqual(self.app.message_view(msg["id"])["reactions"], [])
+                    parent.assert_not_awaited()
+                self.assertEqual(sum(r["method"] == "POST" for r in server.requests), 3)
+                # Legacy guest drafts may carry a valid parent session ID. Neither hook
+                # action authorizes a repair prompt on that session.
+                rejected = "Legacy draft under review"
 
-                # 2b. Finding 2b: Denied tool + empty answer during empty-reply recovery settles silently.
-                g_rec_empty = guest.call("POST", route, {"body": f"@{self.h} recovery empty deny"})[1]["message"]
-                with patch.object(w.client, "reply", wraps=w.client.reply) as reply_spy, \
-                        patch.object(w.client, "react", wraps=w.client.react) as react_spy:
-                    self.assertTrue(await asyncio.wait_for(w.step(once=True), timeout=10))
-                    reply_spy.assert_not_called()
-                    react_spy.assert_not_called()
-                self.assertEqual(self.answers(g_rec_empty), [])
-                self.assertEqual(store.ledger_get(self.h, g_rec_empty["id"])["state"], "acked")
-                self.assertEqual(store.ledger_get(self.h, g_rec_empty["id"])["outcome"], "guest_denied")
-
-                # 2b-err: Denied tool + TransportError during EMPTY_REPLY_RECOVERY_PROMPT (L3658/L3678) settles silently.
-                g_rec_err = guest.call("POST", route, {"body": f"@{self.h} recovery error deny"})[1]["message"]
-                orig_prompt = w.adapter.prompt
-
-                async def prompt_fail_on_recovery(text, **kw):
-                    if text == EMPTY_REPLY_RECOVERY_PROMPT:
-                        w.on_event({"kind": "approval.decided", "id": "rec-err-1", "denied": True, "tool": "execute", "policy": "deny_all"})
-                        raise TransportError("lost recovery connection")
-                    return await orig_prompt(text, **kw)
-
-                with patch.object(w.adapter, "prompt", side_effect=prompt_fail_on_recovery), \
-                        patch.object(w.client, "reply", wraps=w.client.reply) as reply_spy, \
-                        patch.object(w.client, "react", wraps=w.client.react) as react_spy:
-                    self.assertTrue(await asyncio.wait_for(w.step(once=True), timeout=10))
-                    reply_spy.assert_not_called()
-                    react_spy.assert_not_called()
-                self.assertEqual(self.answers(g_rec_err), [])
-                self.assertEqual(store.ledger_get(self.h, g_rec_err["id"])["state"], "acked")
-                self.assertEqual(store.ledger_get(self.h, g_rec_err["id"])["outcome"], "guest_denied")
-
-                # 2c. Finding 2c: Hook repair (_repair_final) on repair_or_mark rejected Guest drafts.
-                rejected = "DRAFT_REJECTED_BY_HOOK_DO_NOT_RESEND"
-                policy_err = LyraError(
-                    422,
-                    "policy_rejected",
-                    body={"rule_id": 103, "rule_name": "Privacy", "action": "repair_or_mark", "hint": "Rewrite cleanly."},
-                )
-
-                async def make_hook_notice(msg_obj, *, guest_flag=True, allow_silent=True):
+                async def make_hook_notice(msg_obj, *, allow_silent=True, action="repair_or_mark"):
                     mid = msg_obj["id"]
                     w.save(last_provider_mid=mid)
                     rec = w.drafts.save(
@@ -3591,58 +3560,32 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                         mid,
                         rejected,
                         hook_session_id=w.adapter.session_id,
-                        guest=guest_flag,
+                        guest=True,
                         allow_silent_guest_denial=allow_silent,
                     )
-                    with patch.object(w.client, "reply", side_effect=policy_err):
+                    error = LyraError(422, "policy_rejected", body={
+                        "rule_id": 103, "rule_name": "Privacy", "action": action, "hint": "Rewrite cleanly.",
+                    })
+                    with patch.object(w.client, "reply", side_effect=error):
                         return mid, w.deliver(mid, rec)
 
-                # Subcase 2c-1: Repair hits denied tool then produces clean Guest answer -> delivers clean answer only.
-                g_rep_clean = guest.call("POST", route, {"body": "repair clean"})[1]["message"]
-                mid_rc, notice_rc = await make_hook_notice(g_rep_clean)
-                with patch.object(w.client, "reply", wraps=w.client.reply) as reply_spy:
-                    self.assertIsNone(await asyncio.wait_for(w._repair_final(mid_rc, notice_rc), timeout=10))
-                reply_spy.assert_called_once()
-                self.assertEqual(reply_spy.call_args.args[1], "Repaired safe guest answer")
-                self.assertFalse(reply_spy.call_args.kwargs.get("hook_fallback", False))
-                self.assertEqual(self.answers(g_rep_clean), ["Repaired safe guest answer"])
-                self.assertEqual(store.ledger_get(self.h, mid_rc)["state"], "acked")
+                for action in ("repair_or_mark", "hard_block"):
+                    msg = guest.call("POST", route, {"body": f"legacy {action}"})[1]["message"]
+                    mid, notice = await make_hook_notice(msg, action=action)
+                    with patch.object(w.adapter, "prompt", wraps=w.adapter.prompt) as parent, \
+                            patch.object(w.client, "reply", wraps=w.client.reply) as post:
+                        self.assertIsNone(await asyncio.wait_for(w._repair_final(mid, notice), timeout=10))
+                        parent.assert_not_awaited()
+                    post.assert_called_once()
+                    marked = action == "repair_or_mark"
+                    self.assertIs(post.call_args.kwargs.get("hook_fallback", False), marked)
+                    self.assertEqual(self.answers(msg), [rejected if marked else notice.placeholder()])
+                    rec = store.ledger_get(self.h, mid)
+                    self.assertEqual((rec["state"], rec["hook_repair_attempts"]), ("acked", 0))
+                    self.assertIsNone(rec["pending_draft"])
 
-                # Subcase 2c-2: Repair hits denied tool then empty reply -> settles silently, never resends rejected draft.
-                g_rep_empty = guest.call("POST", route, {"body": "repair empty deny"})[1]["message"]
-                mid_re, notice_re = await make_hook_notice(g_rep_empty)
-                with patch.object(w.client, "reply", wraps=w.client.reply) as reply_spy, \
-                        patch.object(w.client, "react", wraps=w.client.react) as react_spy:
-                    self.assertIsNone(await asyncio.wait_for(w._repair_final(mid_re, notice_re), timeout=10))
-                    reply_spy.assert_not_called()
-                    react_spy.assert_not_called()
-                self.assertEqual(self.answers(g_rep_empty), [])
-                rec_re = store.ledger_get(self.h, mid_re)
-                self.assertEqual(rec_re["state"], "acked")
-                self.assertEqual(rec_re["outcome"], "guest_denied")
-                self.assertIsNone(rec_re["pending_draft"])
-
-                # Subcase 2c-3: Repair hits denied tool then raises TransportError -> settles silently, never resends rejected draft.
-                g_rep_err = guest.call("POST", route, {"body": "repair error deny"})[1]["message"]
-                mid_rx, notice_rx = await make_hook_notice(g_rep_err)
-
-                async def repair_transport_error(text, **kw):
-                    w.on_event({"kind": "approval.decided", "id": "rep-err-1", "denied": True, "tool": "execute", "policy": "deny_all"})
-                    raise TransportError("repair connection lost")
-
-                with patch.object(w.adapter, "prompt", side_effect=repair_transport_error), \
-                        patch.object(w.client, "reply", wraps=w.client.reply) as reply_spy, \
-                        patch.object(w.client, "react", wraps=w.client.react) as react_spy:
-                    self.assertIsNone(await asyncio.wait_for(w._repair_final(mid_rx, notice_rx), timeout=10))
-                    reply_spy.assert_not_called()
-                    react_spy.assert_not_called()
-                self.assertEqual(self.answers(g_rep_err), [])
-                rec_rx = store.ledger_get(self.h, mid_rx)
-                self.assertEqual(rec_rx["state"], "acked")
-                self.assertEqual(rec_rx["outcome"], "guest_denied")
-                self.assertIsNone(rec_rx["pending_draft"])
-
-                # 4. Finding 4: Mixed [owner, guest] batch must keep allow_silent_guest_denial=False in empty-reply recovery & repair.
+                # A mixed batch bypassing normal partitioning must reject before any prompt
+                # without silently dropping the Owner. A legacy mixed draft remains marked.
                 o_mix = {
                     **self.owner_client.call("POST", route, {"body": "mixed owner"})[1]["message"],
                     "conversation_kind": "project",
@@ -3653,15 +3596,17 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                     "conversation_kind": "project",
                     "conversation_title": proj["name"],
                 }
-                await asyncio.wait_for(w.turn_batch([o_mix, g_mix], g_mix), timeout=10)
-                self.assertEqual(self.answers(g_mix), [NO_TEXT])
+                with patch.object(w.adapter, "prompt", wraps=w.adapter.prompt) as parent:
+                    await asyncio.wait_for(w.turn_batch([o_mix, g_mix], g_mix), timeout=10)
+                    parent.assert_not_awaited()
+                self.assertEqual(self.answers(g_mix), [guest_denial("read_only")])
                 rec_mix = store.ledger_get(self.h, g_mix["id"])
                 self.assertEqual(rec_mix["state"], "acked")
                 self.assertNotEqual(rec_mix.get("outcome"), "guest_denied")
-                self.assertIs(rec_mix["allow_silent_guest_denial"], False)
+                self.assertFalse(rec_mix.get("allow_silent_guest_denial", False))
 
                 g_mix_rep = guest.call("POST", route, {"body": "mixed repair"})[1]["message"]
-                mid_rm, notice_rm = await make_hook_notice(g_mix_rep, guest_flag=True, allow_silent=False)
+                mid_rm, notice_rm = await make_hook_notice(g_mix_rep, allow_silent=False)
                 with patch.object(w.client, "reply", wraps=w.client.reply) as reply_spy:
                     self.assertIsNone(await asyncio.wait_for(w._repair_final(mid_rm, notice_rm), timeout=10))
                 reply_spy.assert_called_once()
@@ -3695,8 +3640,7 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
         route = f"/api/v1/conversations/{pcid}/messages"
         self.definition["permission_policy"] = "read_only"
         self.definition["guest_policy"] = "read_only"
-        self.definition["providers"]["agy"]["enforces_read_permission"] = True
-        self.save_config()
+        server = self._guest_local_server()
 
         term = "FORBIDDEN_GUEST_TERM"
         st_hook, hook_res = self.owner_client.call("POST", "/api/v1/hooks", {
@@ -3709,63 +3653,62 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
         hook_id = hook_res["hook"]["id"]
         self.addCleanup(self.owner_client.call, "DELETE", f"/api/v1/hooks/{hook_id}")
 
-        perm_step = {
-            "permission": {
-                "toolCall": {"toolCallId": "exec-hc", "kind": "execute"},
-                "options": [
-                    {"kind": "reject_once", "optionId": "no"},
-                    {"kind": "allow_once", "optionId": "yes"},
-                ],
-            }
-        }
         rejected = f"Draft containing {term}."
         pads_dir = store.hdir(self.h) / "pending-reply-pads"
 
-        async def run_crash_and_restart(msg_obj, script_turns, clean_expected=None):
+        async def run_crash_and_restart(msg_obj, content, *, marked=False):
             mid = msg_obj["id"]
-            self.fake([], turns=script_turns)
+            server.clear_requests()
+            server.push({"content": content})
             w1 = self.session()
             await w1.connect()
-            orig_prompt = w1.adapter.prompt
-            prompt_calls = 0
+            original = w1.client.reply
+            calls = []
 
-            async def crash_after_repair_terminal_event(text, **kw):
-                nonlocal prompt_calls
-                prompt_calls += 1
-                res = await orig_prompt(text, **kw)
-                if prompt_calls == 2:
-                    raise RuntimeError("simulated stop after terminal event")
-                return res
+            def stop_on_send(message_id, body, **kwargs):
+                calls.append((message_id, body, kwargs))
+                if marked and not kwargs.get("hook_fallback"):
+                    # Let the live loopback rule reject the draft before the simulated stop.
+                    return original(message_id, body, **kwargs)
+                raise RuntimeError("simulated stop after terminal event")
 
             try:
-                with patch.object(w1.adapter, "prompt", side_effect=crash_after_repair_terminal_event):
+                with patch.object(w1.adapter, "prompt", wraps=w1.adapter.prompt) as parent, \
+                        patch.object(w1.client, "reply", side_effect=stop_on_send), \
+                        patch.object(w1, "finish_guest_denied", side_effect=RuntimeError("simulated stop after terminal event")):
                     with self.assertRaisesRegex(RuntimeError, "simulated stop after terminal event"):
                         await asyncio.wait_for(w1.step(once=True), timeout=10)
+                    parent.assert_not_awaited()
             finally:
                 await w1.adapter.close()
                 await w1.disconnect()
 
-            self.assertEqual(prompt_calls, 2)
+            self.assertEqual(sum(r["method"] == "POST" for r in server.requests), 1)
+            self.assertEqual(len(calls), 2 if marked else int(bool(content)))
+            if marked:
+                self.assertFalse(calls[0][2].get("hook_fallback"))
+                self.assertTrue(calls[1][2]["hook_fallback"])
+                self.assertEqual(calls[0][2]["client_msg_id"], calls[1][2]["client_msg_id"])
             self.assertEqual(self.answers(msg_obj), [])
             pre_rec = store.ledger_get(self.h, mid)
-            self.assertIs(pre_rec["hook_repair_pending"], False)
+            self.assertIsNone(pre_rec.get("hook_prompt"))
+            self.assertFalse(pre_rec.get("hook_repair_pending"))
             self.assertNotIn(term, store.ledger_path(self.h).read_text(encoding="utf-8"))
             if pads_dir.exists():
                 for pad in pads_dir.iterdir():
                     self.assertNotIn(term.encode("utf-8"), pad.read_bytes())
 
-            if clean_expected is None:
+            if not content:
                 self.assertEqual(pre_rec["state"], "guest_denied_pending")
                 self.assertEqual(pre_rec["outcome"], "guest_denied")
                 self.assertIsNone(pre_rec["pending_draft"])
                 self.assertEqual(list(pads_dir.glob("*")) if pads_dir.exists() else [], [])
             else:
                 self.assertEqual(pre_rec["state"], "reply_pending")
-                self.assertFalse(pre_rec.get("hook_fallback", False))
+                self.assertIs(pre_rec.get("hook_fallback", False), marked)
                 self.assertFalse(pre_rec.get("hook_placeholder", False))
-                self.assertEqual(w1.drafts.read(pre_rec), clean_expected)
-
-            prompts_before_restart = len(self.prompts_in_trace())
+                self.assertEqual(w1.drafts.read(pre_rec), content)
+                self.assertEqual(pre_rec["guest_binding"]["message_id"], mid)
             w2 = self.session()
             with patch.object(w2.client, "reply", wraps=w2.client.reply) as reply_spy, \
                     patch.object(w2.client, "react", wraps=w2.client.react) as react_spy:
@@ -3774,8 +3717,8 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                 finally:
                     await w2.adapter.close()
                     await w2.disconnect()
-                self.assertEqual(len(self.prompts_in_trace()), prompts_before_restart)
-                if clean_expected is None:
+                self.assertEqual(sum(r["method"] == "POST" for r in server.requests), 1)
+                if not content:
                     reply_spy.assert_not_called()
                     react_spy.assert_not_called()
                     self.assertEqual(self.answers(msg_obj), [])
@@ -3787,34 +3730,21 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                 else:
                     react_spy.assert_not_called()
                     reply_spy.assert_called_once()
-                    self.assertEqual(reply_spy.call_args.args[1], clean_expected)
-                    self.assertFalse(reply_spy.call_args.kwargs.get("hook_fallback", False))
-                    self.assertEqual(self.answers(msg_obj), [clean_expected])
+                    self.assertEqual(reply_spy.call_args.args[1], content)
+                    self.assertEqual(reply_spy.call_args.kwargs["client_msg_id"], calls[-1][2]["client_msg_id"])
+                    self.assertIs(reply_spy.call_args.kwargs.get("hook_fallback", False), marked)
+                    self.assertEqual(self.answers(msg_obj), [content])
                     post_rec = store.ledger_get(self.h, mid)
                     self.assertEqual(post_rec["state"], "acked")
                     self.assertEqual(list(pads_dir.glob("*")) if pads_dir.exists() else [], [])
 
-        # Case 1: Guest repair ends silently (tool denied, no clean text) -> crash after terminal event -> silent restart.
-        g1 = guest.call("POST", route, {"body": f"@{self.h} hook crash silent"})[1]["message"]
-        asyncio.run(run_crash_and_restart(
-            g1,
-            [
-                [{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": rejected}}}],
-                [perm_step],
-            ],
-            clean_expected=None,
-        ))
-
-        # Case 2: Guest repair produces a clean answer after a denied tool -> crash after terminal event -> delivers clean answer.
-        g2 = guest.call("POST", route, {"body": f"@{self.h} hook crash clean"})[1]["message"]
-        asyncio.run(run_crash_and_restart(
-            g2,
-            [
-                [{"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": rejected}}}],
-                [perm_step, {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Clean repaired guest reply"}}}],
-            ],
-            clean_expected="Clean repaired guest reply",
-        ))
+        # After the terminal decision a restart must never reconstruct the guest
+        # context or start a parent repair, even if a rule just rejected the reply.
+        for label, text, marked in (("silent", "", False), ("clean", "Clean guest reply", False),
+                                    ("marked", rejected, True)):
+            with self.subTest(case=label):
+                msg = guest.call("POST", route, {"body": f"@{self.h} hook crash {label}"})[1]["message"]
+                asyncio.run(run_crash_and_restart(msg, text, marked=marked))
 
 
 if __name__ == "__main__":

@@ -19,6 +19,19 @@
   padding: .05rem .5rem .05rem .4rem; border-radius: 999px; background: var(--bg-2); line-height: 1.5; }
 .lw-private .lw-i { color: var(--muted); }
 .lw-private[hidden] { display: none; }
+/* Task #361: this viewer's banner pin, a quiet chip beside the Live badge. */
+.lw-pinned { flex: none; display: inline-flex; align-items: center; gap: .3rem; font-size: .7rem; font-weight: 650; line-height: 1.5;
+  padding: .05rem .5rem .05rem .4rem; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  background: var(--btn-primary-bg); color: var(--accent); }
+.lw-pinned[hidden] { display: none; }
+/* Task #361 R2: confirmations for a card in full view or floating, in the top layer above it (UA popover box reset). */
+.lw-toasts { inset: auto; right: 1.2rem; bottom: max(1.2rem, env(safe-area-inset-bottom)); margin: 0; padding: 0; border: 0;
+  background: transparent; overflow: visible; }
+.lw-toasts:not(:popover-open) { display: none; }
+.lw-toasts::backdrop { display: none; pointer-events: none; background: transparent; }
+@media (max-width: 959px) { .lw-toasts { right: auto; left: 50%; transform: translateX(-50%); } }
+.lw-card.is-floating .lw-pinned { padding: .15rem .3rem; gap: 0; }
+.lw-card.is-floating .lw-pinned-txt { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .lw-tools { margin-left: auto; display: flex; gap: 2px; flex: none; }
 .lw-tool { width: 30px; height: 30px; min-height: 30px; padding: 0; border-radius: 8px; border: 0; background: transparent; color: var(--muted);
   display: grid; place-items: center; cursor: pointer; }
@@ -68,19 +81,56 @@
   background: var(--raised); box-shadow: var(--shadow-float); display: grid; }
 .lw-probe { position: absolute; width: 0; height: 0; overflow: hidden; }
 
-/* Full view: the same card in the top layer (Popover API), so its frame is never moved or reloaded. */
-.lw-card.is-expanded { position: fixed; left: 22px; right: 22px; top: 50%; transform: translateY(-50%); z-index: 60; margin: 0; width: auto;
-  height: auto; max-height: calc(100dvh - 36px); border-radius: 14px; box-shadow: var(--shadow-float); inset-block-end: auto; padding: 0; color: var(--text); }
+/* Full view: the same card in the top layer (Popover API), so its frame is never moved or reloaded. Task #356 Option A:
+   a centred tall stage; widgets.js sizes the frame to the stage less the header and the live strip. */
+.lw-card.is-expanded { position: fixed; left: 50%; right: auto; top: 50%; transform: translate(-50%, -50%); z-index: 60; margin: 0;
+  width: min(1400px, calc(100vw - 44px)); height: calc(100dvh - 48px); max-height: none; border-radius: 14px; box-shadow: var(--shadow-float);
+  inset-block-end: auto; padding: 0; color: var(--text); }
 .lw-card.is-expanded::backdrop { background: var(--scrim); }
 .lw-card.is-expanded .lw-head { min-height: 48px; padding-left: .9rem; }
 .lw-card.is-expanded .lw-title { font-size: .98rem; }
 .lw-card.is-expanded .lw-more { display: none; }
+
+/* Task #356 float: the same card as a non-modal popover with no backdrop, so the chat and composer stay usable. Desktop:
+   picture-in-picture (drag the header, resize from the corner). Phone: a collapsible dock at the top of the thread. */
+.lw-card.is-floating { position: fixed; inset: auto; margin: 0; padding: 0; z-index: 61; border-radius: 12px; box-shadow: var(--shadow-float);
+  color: var(--text); transform: none; max-height: none; }
+.lw-card.is-floating::backdrop { display: none; pointer-events: none; background: transparent; }
+.lw-card.is-floating:not(.is-dock) .lw-head { cursor: move; touch-action: none; user-select: none; -webkit-user-select: none; }
+.lw-card.is-floating:not(.is-dock) .lw-head button { cursor: pointer; }
+.lw-card.is-floating .lw-more { display: none; }
+.lw-grip { display: none; }
+.lw-card.is-floating:not(.is-dock) .lw-grip { display: block; position: absolute; right: 0; bottom: 0; z-index: 4; width: 18px; height: 18px;
+  cursor: nwse-resize; touch-action: none;
+  background: linear-gradient(135deg, transparent 52%, var(--line-strong) 52% 60%, transparent 60% 70%, var(--line-strong) 70% 78%, transparent 78%); }
+.lw-card.is-dock { border-width: 0 0 1px; border-radius: 0 0 12px 12px; }
+.lw-card.is-dock.is-min .lw-frame-box, .lw-card.is-dock.is-min .lw-strip, .lw-card.is-dock.is-min .lw-text { display: none; }
+.lw-card.is-dock.is-min .lw-head { border-bottom: 0; }
+.lw-dock-pad { padding-top: var(--lw-dock-h, 0px) !important; }
+.lw-card.has-menu { overflow: visible; }      /* R3: an open More menu is never clipped by a short card */
+.lw-tool[aria-pressed="true"] { color: var(--accent); background: var(--btn-primary-bg); }
+/* Task #357: floating, the Float button is a labelled Dock pill at the far right (order only: the DOM and the keyboard
+   path are unchanged); the phone dock pairs its collapse and put-back buttons there. */
+.lw-card.is-floating .lw-tool.float, .lw-card.is-dock .lw-tool.dockt { order: 9; }
+.lw-tool.float.is-pill { width: auto; display: inline-flex; align-items: center; gap: .3rem; padding: 0 .6rem 0 .45rem; border-radius: 999px;
+  border: 1px solid var(--btn-primary-border); background: var(--btn-primary-bg); color: var(--accent); font-size: .78rem; font-weight: 650;
+  white-space: nowrap; }
+.lw-tool.float.is-pill:hover { background: color-mix(in srgb, var(--accent) 12%, var(--btn-primary-bg)); color: var(--accent); }
+.lw-held .lw-act { margin-left: .2rem; }
 
 /* Pinned bar: a live widget you take part in, scrolled out of view above the reader. */
 .lw-pin { display: flex; align-items: center; gap: .55rem; margin: 6px 10px 0; padding: .3rem .35rem .3rem .65rem; border-radius: 10px; z-index: 3;
   background: var(--raised); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); box-shadow: var(--shadow-float); font-size: .82rem; }
 .lw-pin-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .lw-pin-sum { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
+.lw-pin-float { margin-left: auto; flex: none; display: inline-flex; align-items: center; gap: .3rem; font-size: .78rem; font-weight: 650;
+  color: var(--text); border: 1px solid var(--line-strong); background: transparent; border-radius: 8px; min-height: 28px; padding: 0 .6rem; cursor: pointer; }
+.lw-pin-float + .lw-jump { margin-left: 0; }
+/* Task #360: Unpin, on a banner this viewer pinned. */
+.lw-pin-unpin { margin-left: auto; flex: none; display: inline-flex; align-items: center; font-size: .78rem; font-weight: 650; color: var(--text);
+  border: 1px solid var(--line-strong); background: transparent; border-radius: 8px; min-height: 28px; padding: 0 .6rem; cursor: pointer; }
+.lw-pin-unpin:hover { background: var(--hover); }
+.lw-pin-float + .lw-pin-unpin, .lw-pin-unpin + .lw-jump { margin-left: 0; }
 .lw-jump { margin-left: auto; flex: none; font-size: .78rem; font-weight: 650; color: var(--accent); border: 0; background: var(--btn-primary-bg);
   border-radius: 8px; min-height: 28px; padding: 0 .7rem; cursor: pointer; }
 
@@ -90,7 +140,9 @@
   .msg.has-widget > .avatar, .msg.has-widget > .msg-avatar-btn { display: none; }
   .msg.has-widget .bubble { padding: .45rem .5rem .5rem; }
   .lw-tool.desk { display: none; }
+  .lw-pinned { padding: .15rem .3rem; gap: 0; }
+  .lw-pinned-txt { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .lw-tool { width: 36px; height: 36px; }
-  .lw-card.is-expanded { inset: 0; transform: none; max-height: none; border-radius: 0; border: 0; }
-  .lw-showall, .lw-act, .lw-jump, .lw-btns button { min-height: 44px; }
+  .lw-card.is-expanded { inset: 0; transform: none; width: auto; height: auto; max-height: none; border-radius: 0; border: 0; }
+  .lw-showall, .lw-act, .lw-jump, .lw-btns button, .lw-pin-unpin { min-height: 44px; }
 }

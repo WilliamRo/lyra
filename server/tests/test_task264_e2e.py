@@ -665,14 +665,18 @@ class Task264PaceE2E(unittest.TestCase):
       const track = bar.querySelector('.track'), tick = track.querySelector('.pace');
       const t = track.getBoundingClientRect(), p = tick && !tick.hidden ? tick.getBoundingClientRect() : null;
       return {{ fill: bar.querySelector('.fill').className, tip: bar.dataset.tip, aria: track.getAttribute('aria-label'),
-               at: p && (p.left - t.left) / t.width * 100, w: p && p.width, h: p && p.height, th: t.height }};
+               at: p && (p.left + p.width / 2 - t.left) / t.width * 100, w: p && p.width, h: p && p.height, th: t.height,
+               halo: tick ? getComputedStyle(tick).boxShadow : null, overflow: getComputedStyle(track).overflow }};
     }})()""")
 
   def assert_tick(self, got, pct, cls):
     self.assertEqual(got['fill'], 'fill ' + cls, got)
     self.assertIsNotNone(got['at'], got)
     self.assertAlmostEqual(got['at'], pct, delta=2.5, msg=got)
-    self.assertEqual((got['w'], got['h']), (1, got['th']), got)
+    # Task #362: a 2px cutout pip, 2px over the track at each end, with a surface-coloured halo; the track does not clip it.
+    self.assertEqual((got['w'], got['h']), (2, got['th'] + 4), got)
+    self.assertNotIn(got['halo'], (None, '', 'none'), got)
+    self.assertEqual(got['overflow'], 'visible', got)
     self.assertIn(f'{round(pct)}% of time left', got['tip'])
     self.assertIn('of time left', got['aria'])
 
@@ -761,6 +765,113 @@ class Task264PaceE2E(unittest.TestCase):
             Path(SHOTS).mkdir(parents=True, exist_ok=True)
             c.eval("document.getElementById('roster').scrollTop = 0")
             c.screenshot(Path(SHOTS) / f'pace-{width}-{theme}.png')
+
+  def test_cutout_pip_card_polish_and_dimmed_dark_fills(self):
+    ultra = f'.pool-card[data-pool-id="{self.pools["ultra"]}"]'
+    kimi = f'.pool-card[data-pool-id="{self.pools["kimi"]}"]'
+    for width, height in ((1440, 900), (390, 844)):
+      for theme in ('light', 'dark'):
+        with self.subTest(width=width, theme=theme):
+          c = self.page(width, height, theme)
+          # Dimmed fills: dark mode draws bars from --ok-fill (toward the card); light keeps --ok itself.
+          fills = c.eval(f"""(() => {{
+            const probe = document.createElement('span'); document.body.append(probe);
+            const col = (v) => {{ probe.style.color = v; return getComputedStyle(probe).color; }};
+            const out = {{ fill: getComputedStyle(document.querySelector('{kimi} .fill.ok')).backgroundColor,
+                          ok: col('var(--ok)'), okFill: col('var(--ok-fill)') }};
+            probe.remove(); return out;
+          }})()""")
+          self.assertEqual(fills['fill'], fills['okFill'], fills)
+          if theme == 'dark':
+            self.assertNotEqual(fills['okFill'], fills['ok'], fills)
+          else:
+            self.assertEqual(fills['okFill'], fills['ok'], fills)
+          # Group sections: uppercase muted headers with a hairline; the low group (Claude/GPT Week 7%) carries a 2px
+          # red accent, its label stays muted and its value is bold red; the multi-group card has no whole-card accent.
+          sec = c.eval(f"""(() => {{
+            const secs = [...document.querySelectorAll('{ultra} .qbar-section')], low = secs.find((x) => x.classList.contains('is-low'));
+            const head = secs[0].querySelector('.qbar-group'), hs = getComputedStyle(head), line = getComputedStyle(head, '::after');
+            const lowBar = low.querySelector('.qbar.is-low'), card = document.querySelector('{ultra}');
+            return {{ n: secs.length, lowName: low.querySelector('.qbar-group').textContent, transform: hs.textTransform,
+                     headColor: hs.color, lowHeadColor: getComputedStyle(low.querySelector('.qbar-group')).color,
+                     hairline: line.content !== 'none' && parseFloat(line.height) === 1,
+                     border: getComputedStyle(low).borderLeftWidth, label: getComputedStyle(lowBar.querySelector('.qbar-label')).color,
+                     val: getComputedStyle(lowBar.querySelector('.qbar-val')).color, weight: getComputedStyle(lowBar.querySelector('.qbar-val')).fontWeight,
+                     bad: (() => {{ const s = document.createElement('span'); s.style.color = 'var(--bad)'; document.body.append(s);
+                                    const v = getComputedStyle(s).color; s.remove(); return v; }})(),
+                     muted: getComputedStyle(secs[0].querySelector('.qbar-label')).color,
+                     cardShadow: getComputedStyle(card).boxShadow }};
+          }})()""")
+          self.assertEqual((sec['n'], sec['lowName'], sec['transform'], sec['hairline'], sec['border']),
+                           (2, 'Claude/GPT', 'uppercase', True, '2px'), sec)
+          self.assertEqual(sec['lowHeadColor'], sec['headColor'], sec)
+          self.assertEqual(sec['label'], sec['muted'], sec)
+          self.assertEqual((sec['val'], sec['weight']), (sec['bad'], '700'), sec)
+          self.assertNotIn(' 2px 0px 0px 0px inset', sec['cardShadow'], sec)
+          self.assertIn(' 1px 0px 0px inset', sec['cardShadow'], sec)    # the format is what we think it is
+          # Edge pips stay inside the track.
+          edges = c.eval(f"""(() => {{
+            const bar = document.querySelector('{kimi} .qbar'), t = bar.querySelector('.track').getBoundingClientRect(), out = [];
+            for (const at of [0, 2, 98, 100]) {{
+              paintPace(bar, at);
+              const p = bar.querySelector('.pace').getBoundingClientRect();
+              out.push([at, p.left >= t.left - 0.01 && p.right <= t.right + 0.01]);
+            }}
+            paintResetCountdowns(); return out;
+          }})()""")
+          self.assertEqual(edges, [[0, True], [2, True], [98, True], [100, True]])
+          # 0% left: no red sliver, and a muted "resets in" caption the 15-second repaint keeps current.
+          c.eval(f"""(() => {{
+            const pool = S.board.pools.find((x) => x.id === {self.pools['kimi']}), m = pool.usage.metrics[0];
+            m.used_pct = 99.6; if ('remaining_pct' in m) m.remaining_pct = 0.4; renderAgents();   // 0.4% left, shown as 0%
+          }})()""")
+          zero = f"{kimi} .qbar.is-zero"
+          c.wait_for(f"!!document.querySelector('{zero}')", timeout=5)
+          got = c.eval(f"""(() => {{ const b = document.querySelector('{zero}'), cap = b.querySelector('.qbar-reset');
+            return {{ fill: b.querySelector('.fill').getBoundingClientRect().width, cap: cap && cap.textContent, shown: !!cap && !cap.hidden,
+                     tip: b.dataset.tip, aria: b.querySelector('.track').getAttribute('aria-label') }}; }})()""")
+          self.assertEqual(got['fill'], 0, got)
+          self.assertTrue(got['shown'] and got['cap'].startswith('resets '), got)
+          self.assertIn('0% left', got['tip'])
+          c.eval("window.__now = Date.now; Date.now = () => window.__now() + 5 * 3600e3; paintResetCountdowns()")
+          later = c.eval(f"document.querySelector('{zero} .qbar-reset').textContent")
+          self.assertNotEqual(later, got['cap'])
+          c.eval("Date.now = () => window.__now() + 7 * 3600e3; paintResetCountdowns()")
+          self.assertTrue(c.eval(f"document.querySelector('{zero} .qbar-reset').hidden"))
+          c.eval("Date.now = window.__now; paintResetCountdowns()")
+          # The expanded drawer's meter is empty too.
+          self.board_click(c, kimi)
+          c.wait_for(f"!!document.querySelector('#pool-details-{self.pools['kimi']} .meter.is-zero')", timeout=5)
+          self.assertEqual(c.eval(f"document.querySelector('#pool-details-{self.pools['kimi']} .meter.is-zero .fill')"
+                                  ".getBoundingClientRect().width"), 0)
+          self.board_click(c, kimi)
+          self.assertEqual([e for e in c.console_problems() if 'favicon' not in e], [])
+
+  def test_low_quota_card_accent_falls_back_when_no_low_group_is_shown(self):
+    ultra = f'.pool-card[data-pool-id="{self.pools["ultra"]}"]'
+    c = self.page(1440, 900, 'dark')
+    def show(metrics):
+      return c.eval(f"""(() => {{
+        const reset = new Date(Date.now() + 30 * 3600e3).toISOString().replace(/\\.\\d+Z$/, 'Z');
+        const pool = S.board.pools.find((x) => x.id === {self.pools['ultra']});
+        pool.usage = Object.assign({{}}, pool.usage, {{ metrics: {json.dumps(metrics)}.map((m) => Object.assign({{ resets_at: reset }}, m)) }});
+        renderAgents();
+        const card = document.querySelector('{ultra}');
+        return {{ low: card.classList.contains('is-low'), lowSection: !!card.querySelector('.qbar-section.is-low'),
+                 accent: getComputedStyle(card).boxShadow.includes(' 2px 0px 0px 0px inset') }};   // Chrome serializes inset last
+      }})()""")
+    def wk(group, left):
+      m = {'name': f'{group} Weekly' if group else 'Weekly window', 'remaining_pct': left, 'used_pct': 100 - left}
+      if group:
+        m['group'] = group
+      return m
+    # A low fifth group is not drawn (only four groups are): the whole card keeps its accent.
+    self.assertEqual(show([wk('G1', 80), wk('G2', 80), wk('G3', 80), wk('G4', 80), wk('G5', 5)]),
+                     {'low': True, 'lowSection': False, 'accent': True})
+    # A low unnamed window beside two healthy groups: the same.
+    self.assertEqual(show([wk('G1', 80), wk('G2', 80), wk(None, 6)]), {'low': True, 'lowSection': False, 'accent': True})
+    # A visible low group carries the accent itself; the card drops its own.
+    self.assertEqual(show([wk('G1', 80), wk('G2', 5)]), {'low': True, 'lowSection': True, 'accent': False})
 
   def test_a_guest_sees_no_pools_or_pace(self):
     inv = self.board.owner.call('POST', '/api/v1/admin/guests/invites', {'label': 'Pace guest'})

@@ -641,6 +641,15 @@ class Client:
   def widget_action(self, mid, data):
     return self.request('POST', f'/api/v1/messages/{int(mid)}/widget/actions', data, retries=0)
 
+  def widget_chat(self, mid, body=None, *, after_id=None, limit=None):
+    path = f'/api/v1/messages/{int(mid)}/widget/chat'
+    params = {k: v for k, v in (('after_id', after_id), ('limit', limit)) if v is not None}
+    if body is None:
+      return self.request('GET', path + ('?' + urlencode(params) if params else ''))
+    if params:
+      raise ValueError('pagination is only available with --list')
+    return self.request('POST', path, {'body': body}, retries=0)
+
   def widget_reject(self, mid, aid, reason):
     return self.request('POST', f'/api/v1/messages/{int(mid)}/widget/actions/{int(aid)}/reject',
                         {'reason': reason}, retries=0)

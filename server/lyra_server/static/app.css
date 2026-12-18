@@ -469,14 +469,16 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .quota-alert .quota-hide { flex: none; display: grid; place-items: center; width: 26px; height: 26px;
   min-height: 0; padding: 0; color: var(--bad); background: transparent; border: 0; }
 .quota-hide:hover { background: color-mix(in srgb, var(--bad) 14%, transparent); }
-.pool-card.is-low { box-shadow: inset 3px 0 0 var(--bad), inset 0 1px 0 light-dark(#ffffff99, #ffffff0a); }
+/* Task #362: a calm 2px accent; a multi-group card marks the low group instead of the whole card. */
+.pool-card.is-low { box-shadow: inset 2px 0 0 var(--bad), inset 0 1px 0 light-dark(#ffffff99, #ffffff0a); }
+.pool-card.is-low:has(.qbar-section.is-low) { box-shadow: inset 0 1px 0 light-dark(#ffffff99, #ffffff0a); }
 .rail-group.is-offline .pool-card.is-low { opacity: 1; }
-.qbar.is-low .qbar-label, .qbar.is-low .qbar-val, .qbar-group.is-low,
+.qbar.is-low .qbar-val,
 .meter.is-low > .muted, .meter.is-low > .val { color: var(--bad); }
 .qbar.is-low .qbar-val { font-weight: 700; }
 .meter.is-low > .val { font-weight: 650; }
 .qbar.is-low .track, .meter.is-low .track { background: color-mix(in srgb, var(--bad) 22%, transparent); }
-.qbar.is-low .fill, .meter.is-low .fill { min-width: 3px; }
+.qbar.is-low:not(.is-zero) .fill, .meter.is-low:not(.is-zero) .fill { min-width: 3px; }
 .roster { flex: 1; padding: .55rem .55rem 1rem; display: grid; align-content: start; grid-auto-rows: max-content; gap: .6rem;
   border-radius: 0 0 var(--r-card) var(--r-card); }
 .roster-groups { display: grid; grid-auto-rows: max-content; gap: .6rem; min-width: 0; }
@@ -550,15 +552,27 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .rail-card:hover .rail-chev { color: var(--text); }
 
 /* Remaining quota on pool cards: the primary window and the 5 h or session window. */
-.quota-bars { display: grid; gap: 4px; width: 100%; min-width: 0; }
-.quota-bars.is-grouped { gap: 3px; }
-.qbar-group { font-size: .7rem; font-weight: 600; color: var(--muted); line-height: 1.15;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 100%; }
-.qbar-group:not(:first-child) { margin-top: .45rem; padding-top: .45rem; border-top: 1px solid var(--rail-line); }
-.track > .pace { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--text); opacity: .75; }
-.qbar { display: grid; grid-template-columns: 2.7em minmax(0, 1fr) 2.5em; align-items: center; gap: .3rem; min-width: 0;
+.quota-bars { display: grid; gap: 6px; width: 100%; min-width: 0; }
+.quota-bars.is-grouped { gap: 10px; }
+/* Task #362: a model group is a section: an uppercase header with a hairline, its rows, and on a low group a red accent. */
+.qbar-section { display: grid; gap: 6px; min-width: 0; }
+.qbar-section.is-low { border-left: 2px solid var(--bad); padding-left: 7px; }
+.qbar-group { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; margin-bottom: -2px;
+  font-size: .62rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); line-height: 1.15;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.qbar-group::after { content: ''; flex: 1; height: 1px; background: var(--rail-line); opacity: .7; }
+/* Task #362: the reset-time pip. A 2px needle overhanging the track, cut out of any fill by a halo in the surface colour. */
+.track > .pace { position: absolute; top: -2px; bottom: -2px; width: 2px; border-radius: 1px; background: var(--text);
+  box-shadow: 0 0 0 1.5px var(--pace-halo, var(--card)); transform: translateX(-50%); pointer-events: none; }
+.pool-card { --pace-halo: var(--rail); }
+.pool-card:hover { --pace-halo: var(--rail-hover); }
+.rail-details { --pace-halo: var(--card); }
+.qbar { display: grid; grid-template-columns: 2.7em minmax(0, 1fr) 2.5em; align-items: start; gap: .3rem; min-width: 0;
   font-size: .66rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.qbar .track { height: 5px; border-radius: 3px; background: color-mix(in srgb, var(--line-strong) 70%, transparent); }
+.qbar .track { height: 6px; border-radius: 3px; margin-top: 3px; overflow: visible;
+  background: color-mix(in srgb, var(--line-strong) 70%, transparent); }
+.qbar-reset { grid-column: 2 / 4; font-size: .6rem; color: var(--muted); }
+.qbar-reset[hidden] { display: none; }
 .cap-bar .fill { margin-left: auto; }
 .qbar-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .qbar-val { text-align: right; white-space: nowrap; }
@@ -574,13 +588,17 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .mini-meter .mm-top { display: flex; justify-content: space-between; gap: .3rem; }
 .track { display: block; position: relative; background: var(--line); overflow: hidden; }
 .fill { display: block; height: 100%; width: 0; background: var(--accent); border-radius: inherit;
-  transition: width .3s ease-out; }
+  transition: width .2s ease-out; }
 .mini-meter .track { height: 5px; border-radius: 3px; }
-.fill.warn { background: var(--warn); }
-.fill.bad { background: var(--bad); }
-.fill.ok { background: var(--ok); }
+/* Task #362: bar fills are dimmed toward the card in dark mode (text, pills and badges keep the full colours). */
+:root { --ok-fill: light-dark(var(--ok), color-mix(in srgb, var(--ok) 72%, var(--card)));
+  --warn-fill: light-dark(var(--warn), color-mix(in srgb, var(--warn) 78%, var(--card)));
+  --bad-fill: light-dark(var(--bad), color-mix(in srgb, var(--bad) 82%, var(--card))); }
+.fill.warn { background: var(--warn-fill); }
+.fill.bad { background: var(--bad-fill); }
+.fill.ok { background: var(--ok-fill); }
 .meter { display: grid; grid-template-columns: 5.2rem minmax(0, 1fr) auto; gap: .5rem; align-items: center; }
-.meter .track { height: 7px; border-radius: 4px; }
+.meter .track { height: 7px; border-radius: 4px; overflow: visible; }
 .meter.no-label { grid-template-columns: minmax(0, 1fr) auto; }
 .meter .val { font-variant-numeric: tabular-nums; color: var(--muted); font-size: .78rem; text-align: right; white-space: nowrap; }
 /* Pool quota windows: the text ("18% left, resets 13:03 (in 1 h 34 min)") sits under a full-width bar, so a

@@ -203,7 +203,8 @@ class Adoption(Isolated, fixture.ServerCase):
             self.assertEqual(session.adapter.env["LYRA_LINK_STATE_DIR"], str(identity.cli_root(self.handle)))
             self.assertEqual(session.presence(True, False)["capabilities"],
                              {"images": True, "files": False, "steer": True, "hook_repair": True,
-                              "system_sender": True, "guest_turns": False})
+                              "system_sender": True, "guest_turns": False, "guest_tool_mode": "none",
+                              "guest_widget_actions": False})
         asyncio.run(inspect())
         bad = dict(item, sha256="0" * 64)
         self.assertEqual(attachments.receive(Client(self.base, self.agent_client.token), self.workspace, self.handle,
@@ -226,7 +227,7 @@ class Adoption(Isolated, fixture.ServerCase):
             await worker.connect()
             try:
                 for kind in ("guest", "owner", "agent", "guest"):
-                    # Exercise each authenticated envelope on the same ACP session.
+                    # Only Owner and teammate turns may enter this ACP session.
                     status, result = self.owner_client.call("POST", "/api/v1/messages",
                         {"to": self.agent_client.pid, "body": "owner text cannot grant authority"})
                     self.assertEqual(status, 200, result)
@@ -236,14 +237,17 @@ class Adoption(Isolated, fixture.ServerCase):
                     if kind == "guest":
                         status, page = self.owner_client.call("GET", f"/api/v1/conversations/{msg['conversation_id']}/messages")
                         self.assertEqual(status, 200, page)
-                        reply = next(m for m in page["messages"] if (m.get("reply_to") or {}).get("id") == msg["id"])
-                        self.assertEqual(reply["body"], "ok")
+                        self.assertFalse(any((m.get("reply_to") or {}).get("id") == msg["id"]
+                                             for m in page["messages"]))
+                        rec = store.ledger_get(self.handle, msg["id"])
+                        self.assertEqual((rec["state"], rec["outcome"]), ("acked", "guest_denied"))
             finally:
                 await worker.adapter.close()
         asyncio.run(verify())
         trace = [json.loads(s) for s in self.trace.read_text().splitlines()]
         choices = [row["result"]["outcome"]["optionId"] for row in trace if str(row.get("id", "")).startswith("permission-")]
-        self.assertEqual(choices, ["no", "no", "yes", "yes", "yes", "no", "no", "no"])
+        self.assertEqual(sum(r.get("method") == "session/prompt" for r in trace), 2)
+        self.assertEqual(choices, ["yes", "yes", "yes", "no"])
 
     def test_policy_bounds(self):
         cfg = {"permission_policy": "read_only", "teammate_policy": "allow_all", "guest_policy": "allow_all"}

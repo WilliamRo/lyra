@@ -919,7 +919,7 @@ class McpPhase1Tests(unittest.TestCase):
     self.assertEqual(app.db.one('SELECT state FROM messages WHERE id=?', (m_not_lease['id'],))['state'], 'waiting')
 
     self.assertIsNone(app.db.one('SELECT avatar FROM principals WHERE id=?', (_seat['id'],))[0])
-    # tools/list -> exact 48 tools (including schema invariants and re-export on lyra_server.mcp)
+    # tools/list -> exact 54 tools (including schema invariants and re-export on lyra_server.mcp)
     st_tl, _, d_tl = self._rpc(base, bearer, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
     self.assertEqual(st_tl, 200)
     tools_by_name = {t['name']: t for t in d_tl['result']['tools']}
@@ -937,9 +937,10 @@ class McpPhase1Tests(unittest.TestCase):
       'dismiss_comment_thread', 'ask_owner', 'withdraw_question_card',
       'get_me', 'list_teammates', 'get_task_timeline', 'add_task_event', 'update_task',
       'read_attachment', 'upload_attachment', 'update_avatar',
+      'widget_send', 'widget_state', 'widget_action', 'widget_reject', 'widget_chat_list', 'widget_chat_send',
     }
-    self.assertEqual(len(expected_tools), 48)
-    self.assertEqual(len(d_tl['result']['tools']), 48)
+    self.assertEqual(len(expected_tools), 54)
+    self.assertEqual(len(d_tl['result']['tools']), 54)
     self.assertEqual(set(tools_by_name), expected_tools)
     for tname, tdef in tools_by_name.items():
       self.assertIs(tdef['inputSchema']['additionalProperties'], False, tname)
@@ -1615,7 +1616,7 @@ class McpPhase1Tests(unittest.TestCase):
   def test_v28_to_v29_migration_and_backup_allowlist(self):
     for tbl in ('oauth_clients', 'oauth_pending_authorizations', 'oauth_auth_codes', 'oauth_refresh_tokens'):
       self.assertIn(tbl, backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 48)
+    self.assertEqual(SCHEMA_VERSION, 49)
 
     data_dir = Path(tmpdir())
     self.addCleanup(shutil.rmtree, data_dir, True)

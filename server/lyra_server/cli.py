@@ -73,8 +73,23 @@ def cmd_init_admin(args):
   from .core import Lyra
   s = _settings(args)
   app = Lyra(s)
-  out = app.init_admin(args.username, _password(args), display_name=args.display_name)
-  _print({'created': out, 'data_dir': str(s.data_path)})
+  try:
+    out = app.init_admin(args.username, _password(args), display_name=args.display_name)
+    if not args.no_starter_skills:
+      app.seed_starter_skills()
+    _print({'created': out, 'data_dir': str(s.data_path)})
+  finally:
+    app.db.close()
+  return 0
+
+
+def cmd_seed_skills(args):
+  from .core import Lyra
+  app = Lyra(_settings(args))
+  try:
+    _print(app.seed_starter_skills())
+  finally:
+    app.db.close()
   return 0
 
 
@@ -137,6 +152,8 @@ def build_parser():
     sp.add_argument('--password-stdin', action='store_true')
     if name == 'init-admin':
       sp.add_argument('--display-name')
+      sp.add_argument('--no-starter-skills', action='store_true', help='skip the default organization skills')
+  add('seed-skills', cmd_seed_skills, 'install missing starter organization skills')
   sp = add('backup', cmd_backup, 'online backup with rotation')
   sp.add_argument('--out', help='explicit target file (skips rotation)')
   sp = add('restore', cmd_restore, 'restore a backup into the data directory')

@@ -469,38 +469,21 @@ class MessagingMixin:
 
   @staticmethod
   def _check_guest_post_limits(c, guest, cid, now):
-    count, recent, local = c.execute(
-      "SELECT count(*), sum(created_at>?), sum(created_at>? AND conversation_id=?) FROM messages "
-      "WHERE sender_id=? AND source IN ('guest_api','guest_mcp') AND created_at>?",
-      (now - 60, now - 60, cid, guest['id'], now - 3600)).fetchone()
-    if count >= 60 or (recent or 0) >= 10 or (local or 0) >= 5:
-      waits = []
-      if count >= 60:
-        oldest = c.execute(
-          "SELECT created_at FROM messages WHERE sender_id=? AND source IN ('guest_api','guest_mcp') "
-          "AND created_at>? ORDER BY created_at ASC LIMIT 1 OFFSET ?",
-          (guest['id'], now - 3600, count - 60),
-        ).fetchone()
-        if oldest:
-          waits.append(int(max(0.0, 3600 - (now - oldest[0]))) + 1)
-      if (recent or 0) >= 10:
-        oldest = c.execute(
-          "SELECT created_at FROM messages WHERE sender_id=? AND source IN ('guest_api','guest_mcp') "
-          "AND created_at>? ORDER BY created_at ASC LIMIT 1 OFFSET ?",
-          (guest['id'], now - 60, (recent or 0) - 10),
-        ).fetchone()
-        if oldest:
-          waits.append(int(max(0.0, 60 - (now - oldest[0]))) + 1)
-      if (local or 0) >= 5:
-        oldest = c.execute(
-          "SELECT created_at FROM messages WHERE sender_id=? AND source IN ('guest_api','guest_mcp') "
-          "AND created_at>? AND conversation_id=? ORDER BY created_at ASC LIMIT 1 OFFSET ?",
-          (guest['id'], now - 60, cid, (local or 0) - 5),
-        ).fetchone()
-        if oldest:
-          waits.append(int(max(0.0, 60 - (now - oldest[0]))) + 1)
-      wait = max(waits) if waits else 60
-      raise ApiError(429, 'rate_limited', 'too many Guest messages', retry_after=wait)
+    # Silent chat has its own timeline. Count its receipts even after the UI rolls past 100 rows.
+    rows = c.execute(
+      "SELECT created_at, conversation_id FROM messages "
+      "WHERE sender_id=? AND source IN ('guest_api','guest_mcp') AND created_at>? "
+      "UNION ALL SELECT r.created_at, m.conversation_id FROM widget_chat_receipts r "
+      "JOIN messages m ON m.id=r.widget_message_id WHERE r.sender_principal_id=? AND r.created_at>? "
+      "ORDER BY created_at DESC",
+      (guest['id'], now - 3600, guest['id'], now - 3600)).fetchall()
+    waits = []
+    for cap, window, scoped in ((60, 3600, False), (10, 60, False), (5, 60, True)):
+      times = [t for t, chat in rows if t > now - window and (not scoped or chat == cid)]
+      if len(times) >= cap:
+        waits.append(int(max(0.0, window - (now - times[cap - 1]))) + 1)
+    if waits:
+      raise ApiError(429, 'rate_limited', 'too many Guest messages', retry_after=max(waits))
 
   def guest_post(self, guest, cid, data, source):
     """Only the REST, Shell and MCP Guest allowlists call this. Never route to a DM or comment thread."""

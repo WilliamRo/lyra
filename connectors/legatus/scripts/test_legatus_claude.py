@@ -83,6 +83,23 @@ def _write_claude_account(profile_dir, *, acc_uuid="acc-1", org_uuid="org-1",
     }))
 
 
+def _guest_cli(trace, turn, *, host_mode=False):
+    """Script the isolated child only, after applying the real guest environment filter."""
+    allowed = config.claude_guest_env
+
+    def env(values):
+        filtered = allowed(values)
+        # The fake normally rejects every CLAUDE_CODE_* variable, including both isolation flags.
+        flags = {key for key in filtered if key.startswith("CLAUDE_CODE_")}
+        if flags != {"CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_CLAUDE_MDS"}:
+            raise AssertionError("unexpected Claude environment")
+        return dict(filtered, LEGATUS_TEST_CLAUDE=json.dumps({
+            "allow_stripped_env": True,
+            "trace_file": str(trace), "host_mode": host_mode, "turns": [turn], "expect_allow_bypass": False,
+        }))
+
+    return patch.object(config, "claude_guest_env", env)
+
 def _isolated_managed_check():
     real_check = claude.check_managed_settings
 
@@ -1579,7 +1596,7 @@ class BoardSessionIntegrationTests(Isolated, fixture.ServerCase):
         self.assertIn("claude_managed_eligible", text)
         self.assertNotIn("DOCTOR_AUTH_SECRET_444", text)
 
-    def test_guest_deny_all_runs_through_pretooluse_and_pool_exchange_isolation(self):
+    def test_guest_deny_all_isolated_turn_and_pool_exchange_isolation(self):
         def call(client, method, path, data=None):
             status, result = client.call(method, "/api/v1" + path, data)
             self.assertEqual(status, 200)
@@ -1598,9 +1615,9 @@ class BoardSessionIntegrationTests(Isolated, fixture.ServerCase):
 
         self.cfg_row["env"]["LEGATUS_TEST_CLAUDE"] = json.dumps({
             "trace_file": str(self.trace),
-            "turns": [{"tools": [{"name": "Read", "input": {"file_path": "secret.txt"}, "check_can_use_tool": False}],
-                       "emit_rate_limit": {"rateLimitType": "five_hour", "utilization": 0.42, "resetsAt": 1900000000},
-                       "reply_text": "Clean post-denial answer"}],
+            # Quota belongs to the signed-in parent even when the guest uses a fresh child.
+            "init_rate_limit": {"rateLimitType": "five_hour", "utilization": 0.42, "resetsAt": 1900000000},
+            "get_usage_unsupported": True,
         })
         pid = self.seed_legacy_pool("anthropic", "ClaudePool", reporter_principal_id=self.pid, member_pids=[self.pid])
 
@@ -1610,13 +1627,20 @@ class BoardSessionIntegrationTests(Isolated, fixture.ServerCase):
                 try:
                     await asyncio.wait_for(worker.connect(), 10)
                     self.assertIs(worker.presence(True, False)["capabilities"]["guest_turns"], True)
-                    with patch.object(worker.adapter, "prompt", wraps=worker.adapter.prompt) as prompt_spy:
-                        await asyncio.wait_for(worker.step(True), 10)
-                        prompt_spy.assert_awaited_once()
-                    self.assertEqual(worker.summary.last_denial, ("read", "deny_all"))
+                    child_trace = self.root / "guest.trace.jsonl"
+                    with _guest_cli(child_trace, {"reply_text": "Tool-free answer"}), \
+                            patch.object(worker.adapter, "prompt", wraps=worker.adapter.prompt) as prompt_spy:
+                        self.assertTrue(await asyncio.wait_for(worker.step(True), 10))
+                        prompt_spy.assert_not_awaited()
+                    rows = [json.loads(line) for line in child_trace.read_text(encoding="utf-8").splitlines()]
+                    launch, = [r["data"] for r in rows if r["kind"] == "launch"]
+                    self.assertIn("--no-session-persistence", launch["argv"])
+                    self.assertNotIn("--resume", launch["argv"])
+                    self.assertIn(message["body"], json.dumps(rows))
+                    self.assertNotIn(message["body"], self.trace.read_text(encoding="utf-8"))
                     replies = [m["body"] for m in call(self.o, "GET", route)["messages"]
                                if (m.get("reply_to") or {}).get("id") == message["id"]]
-                    self.assertEqual(replies, ["Clean post-denial answer"])
+                    self.assertEqual(replies, ["Tool-free answer"])
 
                     # Verify real Session.beat() -> PoolReporting.exchange() drops sample once .claude.json switches A -> B
                     await asyncio.wait_for(worker.beat(False), 5)
