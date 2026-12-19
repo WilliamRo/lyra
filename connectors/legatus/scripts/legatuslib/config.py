@@ -1,4 +1,5 @@
 """Load host-owned settings and put connector state in the Legatus namespace."""
+import errno
 import ipaddress
 import json
 import math
@@ -9,6 +10,7 @@ import stat
 import shutil
 import subprocess
 import sys
+import time
 from urllib.parse import urlsplit
 
 from .connector import check_url, store
@@ -481,6 +483,9 @@ foreach ($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentif
         raise ValueError(f"expected a private owner ACL: {path}")
 
 
+_DEFAULT_CHECK_PRIVATE = check_private
+
+
 def runtime(cfg):
     kind = cfg.get("kind")
     if kind == "claude":
@@ -529,16 +534,80 @@ def private_directory(path):
     return path
 
 
-def settings_json(path):
-    check_private(path)
-    cfg = json.loads(path.read_text(encoding="utf-8"))
+def _stat_tuple(info):
+    if os.name != "nt":
+        return (info.st_mtime_ns, info.st_size, info.st_dev, info.st_ino)
+    return (info.st_mtime_ns, info.st_size)
+
+
+def _read_settings_with_stat(path):
+    target = Path(path)
+    check_private(target)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"unexpected file type: {target}") from None
+        raise
+    try:
+        fh = os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+    with fh:
+        before = os.fstat(fh.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"unexpected file type: {target}")
+        if os.name != "nt" and check_private is _DEFAULT_CHECK_PRIVATE:
+            if before.st_uid != os.getuid() or stat.S_IMODE(before.st_mode) & 0o077:
+                raise ValueError(f"expected owner-only permissions: {target}")
+        raw = fh.read()
+        after = os.fstat(fh.fileno())
+    cfg = json.loads(raw.decode("utf-8"))
     if not isinstance(cfg, dict):
         raise ValueError("expected an object in host.json")
+    st_before, st_after = _stat_tuple(before), _stat_tuple(after)
+    return cfg, (st_after if st_before == st_after else st_before)
+
+
+def settings_json(path):
+    cfg, _ = _read_settings_with_stat(path)
     return cfg
 
 
 def read_host():
     return settings_json(config_path())
+
+
+_DEFAULT_SETTINGS_JSON = settings_json
+_DEFAULT_READ_HOST = read_host
+
+
+def stat_host_file(path=None):
+    """Return lightweight stat tuple for host.json without reading contents."""
+    try:
+        target = config_path() if path is None else Path(path)
+        return _stat_tuple(target.stat())
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def read_host_with_stat(path=None):
+    """Read host.json alongside a stat tuple bound to the loaded file handle."""
+    target = config_path() if path is None else Path(path)
+    if path is None and read_host is not _DEFAULT_READ_HOST:
+        pre_stat = stat_host_file(target)
+        doc = read_host()
+        st = pre_stat if pre_stat is not None else stat_host_file(target)
+    elif settings_json is not _DEFAULT_SETTINGS_JSON:
+        pre_stat = stat_host_file(target)
+        doc = settings_json(target)
+        st = pre_stat if pre_stat is not None else stat_host_file(target)
+    else:
+        doc, st = _read_settings_with_stat(target)
+    loaded_at = int(time.time())
+    return doc, target, st, loaded_at
 
 
 DEFAULT_DRAIN_SECONDS = 600
@@ -859,14 +928,15 @@ def _validate_openai_local(row, provider):
     }
 
 
-def validate(cfg, *, allow_empty=False):
+def validate(cfg, *, allow_empty=False, config_file=None, config_stat=None, loaded_at=None):
     from .layout import session_handle
 
     if "auth_mode" in cfg:
         raise ValueError("set auth_mode on a provider or session")
 
     drain = drain_seconds(cfg)
-    auto_upgrade_config(cfg)
+    upgrade_cfg = auto_upgrade_config(cfg)
+    loaded_ts = int(time.time()) if loaded_at is None else int(loaded_at)
     compact_timeout = cfg.get("compact_timeout_seconds", 300)
     host_min_turns = _min_turns(cfg.get("auto_compact_min_turns"))
     host_max_turn_seconds = _max_turn_seconds(cfg.get("max_turn_seconds"))
@@ -898,6 +968,29 @@ def validate(cfg, *, allow_empty=False):
         raise ValueError("unknown permission_policy, teammate_policy or guest_policy")
     host_full_access_senders = _full_access_senders(cfg.get("full_access_senders", ["owner"]))
     roots = [workspace_path(p).resolve(strict=True) for p in cfg["workspaces"]]
+    host_shared_config = {
+        "permission_policy": policy,
+        "teammate_policy": teammate_policy,
+        "guest_policy": guest_policy,
+        "teammate_unrestricted": bool(host_teammate_unrestricted),
+        "full_access_senders": [k for k in ("owner", "agent") if k in host_full_access_senders],
+        "auto_upgrade_enabled": bool(upgrade_cfg["enabled"]),
+        "restart_mode": upgrade_cfg["restart_mode"],
+        "max_turn_seconds": host_max_turn_seconds,
+        "guardrail_enabled": host_guardrails,
+        "drain_seconds": drain,
+        "compact_timeout_seconds": compact_timeout,
+        "auto_compact_min_turns": host_min_turns,
+        "watchdog_triage": host_watchdog_triage,
+        "watchdog_triage_seconds": host_triage_seconds,
+        "watchdog_triage_timeout_seconds": host_triage_timeout,
+        "watchdog_silence": bool(cfg["watchdog_silence"]) if "watchdog_silence" in cfg else True,
+        "watchdog_silence_alert_seconds": cfg["watchdog_silence_alert_seconds"] if "watchdog_silence_alert_seconds" in cfg else 900,
+        "watchdog_silence_cancel_seconds": cfg["watchdog_silence_cancel_seconds"] if "watchdog_silence_cancel_seconds" in cfg else 1800,
+        "coalesce_limit": host_coalesce_limit,
+        "report_local_activity": host_report_local_activity,
+        "workspaces_count": len(roots),
+    }
     disjoint_dirs = list(roots)
     def add_extra_dirs(container):
         if not isinstance(container, dict):
@@ -946,6 +1039,7 @@ def validate(cfg, *, allow_empty=False):
         if "watchdog_silence_cancel_seconds" in provider:
             _watchdog_silence_seconds(provider["watchdog_silence_cancel_seconds"], "watchdog_silence_cancel_seconds")
     sessions = {}
+    session_sources = {}
     for row in cfg["sessions"]:
         add_extra_dirs(row)
         handle = session_handle(row["handle"])
@@ -1276,6 +1370,22 @@ def validate(cfg, *, allow_empty=False):
             prov_local_activity if prov_local_activity is not None else
             host_report_local_activity if host_report_local_activity is not None else False
         )
+        session_sources[handle] = {
+            "permission_policy": "session" if "permission_policy" in row else ("host" if "permission_policy" in cfg else "default"),
+            "teammate_policy": "session" if "teammate_policy" in row else ("host" if "teammate_policy" in cfg else "default"),
+            "guest_policy": "host" if "guest_policy" in cfg else "default",
+            "allow_bypass": "session" if "allow_bypass" in row else ("provider" if "allow_bypass" in provider else "default"),
+            "teammate_unrestricted": (
+                "session" if "teammate_unrestricted" in row
+                else ("provider" if "teammate_unrestricted" in provider
+                      else ("host" if "teammate_unrestricted" in cfg else "default"))
+            ),
+            "shell_tool": (
+                ("session" if "shell_tool" in row else ("provider" if "shell_tool" in provider else "default"))
+                if kind == "openai_local" else "default"
+            ),
+            "full_access_senders": "session" if "full_access_senders" in row else ("host" if "full_access_senders" in cfg else "default"),
+        }
         sessions[handle] = dict(kind=kind, auth_mode=session_auth, billing_mode=session_billing, handle=handle, drain_seconds=drain, provider=provider_key, lyra_provider=lyra_provider,
                                 api_key_env=_validate_api_key_env(row, provider),
                                 compact=allow_compact, compact_mode=compact_mode, auto_compact_pct=compact_pct,
@@ -1352,12 +1462,28 @@ def validate(cfg, *, allow_empty=False):
                 raise ValueError("Claude host mode workspaces must be mutually disjoint from ~/.claude and ~/.claude.json")
     if not sessions and not allow_empty:
         raise ValueError("no configured sessions")
+    ws_counts = {}
+    for s in sessions.values():
+        ws = s["workspace"]
+        ws_counts[ws] = ws_counts.get(ws, 0) + 1
+    for handle, s in sessions.items():
+        s["_host_config_meta"] = {
+            "policy_sources": session_sources[handle],
+            "host_shared_config": dict(host_shared_config),
+            "auto_upgrade_enabled": bool(upgrade_cfg["enabled"]),
+            "restart_mode": upgrade_cfg["restart_mode"],
+            "workspace_shared": bool(s.get("shared_workspace")) or ws_counts[s["workspace"]] > 1,
+            "loaded_at": loaded_ts,
+            "config_file": config_file,
+            "config_stat": config_stat,
+        }
     return sessions
 
 
 def load(*, migrate=False, allow_empty=False):
     from . import layout
-    sessions = validate(read_host(), allow_empty=allow_empty)
+    doc, path, st, loaded_at = read_host_with_stat()
+    sessions = validate(doc, allow_empty=allow_empty, config_file=path, config_stat=st, loaded_at=loaded_at)
     state = private_directory(state_dir())
     layout.prepare(state, sessions, migrate=migrate)
     os.environ["LYRA_LINK_STATE_DIR"] = str(state / "sessions")

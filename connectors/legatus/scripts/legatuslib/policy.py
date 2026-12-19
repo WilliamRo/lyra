@@ -489,6 +489,8 @@ def decide(tool_call, options, policy='read_only'):
 
 def delivery_tier(message):
     """Only server envelope fields confer authority. A lower tier always wins."""
+    if message.get("widget_bot_wake") is not None:
+        return "guest"
     sender = (message.get("sender") or {}).get("kind")
     action = message.get("widget_action")
     levels = ("guest", "system", "agent", "owner")
@@ -497,3 +499,24 @@ def delivery_tier(message):
         if "authority" in obj:
             tiers.append(obj["authority"])
     return min((tier if tier in levels else "guest" for tier in tiers), key=levels.index)
+
+
+def turn_policy(cfg, sender_kind, authority=None):
+    levels = ("deny_all", "read_only", "workspace_write", "allow_all", "full_access")
+    if authority is not None and authority != sender_kind:
+        return min(turn_policy(cfg, sender_kind), turn_policy(cfg, authority), key=levels.index)
+    host = cfg["permission_policy"]
+    if sender_kind == "owner":
+        return host
+    if sender_kind in ("agent", "system"):
+        # Lyra's own watchdog messages (kind "system") get teammate authority at most: never the Owner's, and never
+        # the full_access escalation, whatever full_access_senders lists (Task #260).
+        teammate = cfg.get("teammate_policy", "allow_all")
+        if (sender_kind == "agent" and host == "full_access" and teammate == "full_access"
+                and "agent" in cfg.get("full_access_senders", ["owner"])):
+            return "full_access"
+        ceiling = "workspace_write" if host == "full_access" or cfg.get("kind") == "codex" else "allow_all"
+        return min(host, teammate, ceiling, key=levels.index)
+    if sender_kind == "guest":
+        return min(host, cfg.get("guest_policy", "deny_all"), "read_only", key=levels.index)
+    return "deny_all"

@@ -12,7 +12,7 @@ import socket
 import threading
 import time
 
-from .config import DEFAULT_DRAIN_SECONDS, auto_upgrade_config, check_private, config_path, read_host, validate
+from .config import DEFAULT_DRAIN_SECONDS, auto_upgrade_config, check_private, config_path, read_host, stat_host_file, validate
 from .connector import store
 from .host_metrics import HostMetricsCache
 from .local_pool import LocalPoolCache
@@ -126,6 +126,7 @@ async def run(root, configs, once=False, selection=None, *, service_managed=Fals
             raw_host = {}
         from .auto_upgrade import AutoUpgradeCoordinator
         settings_path = config_path()
+        settings_stat = stat_host_file(settings_path)
         upgrade_cfg = auto_upgrade_config(raw_host)
         sessions = {}
         coordinator = AutoUpgradeCoordinator(
@@ -133,6 +134,9 @@ async def run(root, configs, once=False, selection=None, *, service_managed=Fals
             service_managed=service_managed, claim_paused=claim_paused, stop_event=stop,
         )
         for h, cfg in configs.items():
+            meta = cfg.get("_host_config_meta")
+            if isinstance(meta, dict) and meta.get("config_file") is None and settings_stat is not None:
+                cfg = {**cfg, "_host_config_meta": {**meta, "config_file": settings_path, "config_stat": settings_stat}}
             sessions[h] = Session(
                 cfg, stop, force_due=force_due, quota_cache=quota_cache, metrics_cache=metrics_cache,
                 **({"connector_release": release_info} if accepts_release else {}),

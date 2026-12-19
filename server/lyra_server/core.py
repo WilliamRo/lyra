@@ -9,6 +9,7 @@ import time
 
 from . import __version__
 from .accounts import AccountsMixin
+from .atrium import AtriumMixin
 from .attachments import AttachmentMixin
 from .billing import BillingMixin
 from .ci import CiMixin
@@ -20,6 +21,8 @@ from .guests import GuestsMixin
 from .mcp import McpMixin
 from .mcp_events import McpEventsMixin
 from .messaging import MessagingMixin
+from .stun import StunResponder
+from .widget_audio import WidgetAudioMixin
 from .widgets import WidgetsMixin
 from .registry import RegistryMixin, ROLE_TIERS
 from .projects import ProjectsMixin
@@ -39,7 +42,7 @@ log = logging.getLogger('lyra')
 
 
 class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, FederationMixin, QuestionsMixin, MemoryMixin, SkillsMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, WidgetsMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
+           RegistryMixin, AtriumMixin, WidgetAudioMixin, WidgetsMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):
@@ -51,6 +54,10 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     self._policy_hooks = self._compiled_hooks(self.db.conn)
     self._init_guest_limits()
     self._init_messaging()
+    self._init_widgets()
+    self._init_widget_audio()
+    self._init_atrium()
+    self._stun = None
     self._init_registry()
     self._init_questions()
     self._init_mcp()
@@ -84,6 +91,10 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       self.sweep_watchdog()                       # one flag test and nothing else while no task has a watchdog on
     except Exception:  # noqa: BLE001 - the stall watchdog must never stop the sweeper
       log.exception('watchdog sweep failed')
+    try:
+      self.sweep_widget_bots()
+    except Exception:  # noqa: BLE001 - widget bot sweep must never stop the sweeper
+      log.exception('widget bot sweep failed')
     # i. Lapsed leases become claimable again; wake long-pollers to retry.
     self.delivery_cv_notify()
     self.reap_dead_guest_sse_slots()
@@ -159,9 +170,18 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     self._sweeper = threading.Thread(target=loop, name='lyra-sweeper', daemon=True)
     self._sweeper.start()
     self.start_mcp_events_workers()
+    if self.settings.p2p_stun_port > 0:
+      self._stun = StunResponder(self.settings.p2p_stun_bind or '0.0.0.0', self.settings.p2p_stun_port)
+      self._stun.start()
 
   def stop(self):
     self._stop.set()
+    self._widget_bot_stopping = True
+    self._widget_bot_notify()
+    self._stop_widget_audio()
+    if self._stun is not None:
+      self._stun.stop()
+      self._stun = None
     sweeper = self._sweeper
     if sweeper is not None and sweeper is not threading.current_thread():
       sweeper.join(timeout=30)        # no sweep or maintenance runs after stop() returns
@@ -364,6 +384,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       comment_needs = self.owner_comment_needs(self.db.conn, owner['id']) if owner else []
       roster_order = self.roster_order_view(self.db.conn)
       has_saved_orgs = self.has_saved_orgs(self.db.conn)
+      atrium_rev, atrium_count = self.atrium_summary(self.db.conn)
       last_event_id = self.events.latest_id()
     hosts = self._hosts_view(agents, aliases)
     return {
@@ -380,6 +401,8 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       'comment_needs': comment_needs, 'needs_you': needs_you,
       'roster_order': roster_order,
       'has_saved_orgs': has_saved_orgs,
+      'atrium_rev': atrium_rev,
+      'atrium_count': atrium_count,
       'server_storage': self.storage_view() if include_storage else None,
       'settings': {'question_legacy_cutoff_id': self.settings.question_legacy_cutoff_id,
                    'max_attachment_bytes': self.settings.max_attachment_bytes,

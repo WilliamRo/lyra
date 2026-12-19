@@ -42,14 +42,24 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 
        "style-src-attr 'unsafe-inline'; img-src 'self'; "
        "connect-src 'self'; font-src 'self'; manifest-src 'self'; frame-src 'self'; frame-ancestors 'none'; "
        "base-uri 'none'; form-action 'self'")
-# Task #351: the message widget shell. Author code runs inline in an iframe sandbox="allow-scripts" (an opaque origin)
-# with no network, forms or base URL, framed only by the board. The board's frame-src 'self' keeps it from navigating
-# itself anywhere else.
-WIDGET_FRAME_CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; "
-                    "font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'")
+# Task #351 / #375: the message widget shell. Author code runs inline in an iframe sandbox="allow-scripts"
+# (an opaque origin) with no network, forms, plugins, workers, child frames, or base URL, framed only by
+# the board. Trusted Types (lw-boot + default, no duplicates) closes srcdoc and javascript: child-realm
+# recovery of WebRTC/RTCPeerConnection alongside widget-frame.html's bootstrap lockdown.
+WIDGET_FRAME_CSP = (
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; "
+  "font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; "
+  "frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; media-src 'none'; "
+  "frame-ancestors 'self'; require-trusted-types-for 'script'; trusted-types lw-boot default"
+)
+WIDGET_FRAME_PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), display-capture=()"
 
 
-OWNER_INDEX_CSP = CSP.replace("img-src 'self';", "img-src 'self' blob:; worker-src 'self';")
+OWNER_INDEX_CSP = (
+  CSP.replace("img-src 'self';", "img-src 'self' blob:; worker-src 'self';")
+     .replace("connect-src 'self';", "connect-src 'self'; media-src blob:;")
+)
+GUEST_INDEX_CSP = CSP.replace("connect-src 'self';", "connect-src 'self'; media-src blob:;")
 STATIC_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
                 '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml',
                 '.json': 'application/json', '.woff2': 'font/woff2', '.woff': 'font/woff',
@@ -60,6 +70,7 @@ FAVORITES = 'favorites'  # shared audience with explicit revoked-account reporti
 BROWSER = 'browser'    # session identity only; Owner and guest cookie sessions
 # Owner management API distinguishes a valid but insufficient agent token (403) from no login (401).
 ADMIN_API = 'admin_api'
+WIDGET_BOT = 'widget_bot'
 MAX_REPLAY_EVENTS = 500
 GUEST_TICK_SEC = 25     # Task #259 B: a quiet guest stream ticks this often (clients wait 60 s, proxies idle out at 60 s)
 OWNER_TICK_SEC = 15.0   # the owner stream's tick (the board's watchdog waits 30 s)
@@ -112,7 +123,7 @@ def _parse_sse_cursor(raw_last, oldest, latest, *, enforce_cap=False):
 def personal_layer_audience(ev, principal):
   kind = ev.get('type')
   payload = ev.get('payload') or {}
-  if kind in ('skill', 'skill_read'):
+  if kind in ('skill', 'skill_read', 'atrium'):
     return bool(principal and principal['kind'] == 'owner')
   if kind == 'memory' and payload.get('scope') == 'agent':
     if not principal:
@@ -1213,7 +1224,8 @@ def h_billing_settings_put(ctx):
 
 @route('GET', r'/api/v1/admin/connectors', ADMIN_API)
 def h_admin_connectors(ctx):
-  return ctx.app.connector_health()
+  ctx.h._json(200, ctx.app.connector_health(), ctx.cookie_out, cache='no-store')
+  return None
 
 
 @route('GET', r'/api/v1/tasks/(\d+)/history', SHARED)
@@ -1696,6 +1708,8 @@ def h_image(ctx, aid):
 
 @route('POST', r'/api/v1/conversations/(\d{1,19})/widget-bundles', SHARED)
 def h_widget_upload(ctx, cid):
+  if ctx.guest_api:
+    cid = _shell_write_chat(ctx, cid)
   if ctx.h.headers.get_content_type() == 'text/html':
     try:
       data = {'html': ctx.read_bytes(HTML_LIMIT, 'widget_html_too_large').decode('utf-8')}
@@ -1709,6 +1723,8 @@ def h_widget_upload(ctx, cid):
 
 @route('POST', r'/api/v1/conversations/(\d{1,19})/widgets', SHARED)
 def h_widget_send(ctx, cid):
+  if ctx.guest_api:
+    cid = _shell_write_chat(ctx, cid)
   ctx.response_status = 201
   return ctx.app.send_widget(ctx.principal, int(cid), ctx.body(limit=2 * 1024 * 1024, unique_fields=True))
 
@@ -1724,6 +1740,8 @@ def h_widget_bundle(ctx, mid):
 
 @route('GET', r'/api/v1/messages/(\d{1,19})/widget', SHARED)
 def h_widget_state(ctx, mid):
+  if ctx.is_widget_bot:
+    return ctx.app.widget_bot_read_state(ctx.widget_bot, int(mid))
   if 'viewer_id' in ctx.query(keep_blank_values=True):
     raise ApiError(400, 'viewer_from_auth_only')
   return ctx.app.widget_state(ctx.principal, int(mid), include_all=ctx.can_read_all)
@@ -1741,12 +1759,153 @@ def h_widget_chat_list(ctx, mid):
 @route('POST', r'/api/v1/messages/(\d{1,19})/widget/chat', SHARED)
 def h_widget_chat_send(ctx, mid):
   ctx.response_status = 201
+  if ctx.is_widget_bot:
+    return ctx.app.widget_bot_chat_send(ctx.widget_bot, int(mid), ctx.body(unique_fields=True))
   return ctx.app.widget_chat_send(ctx.principal, int(mid), ctx.body(unique_fields=True))
 
 
-@route('PATCH', r'/api/v1/messages/(\d{1,19})/widget', EITHER)
+@route('GET', r'/api/v1/messages/(\d{1,19})/widget/collaborators', EITHER)
+def h_widget_collaborators_get(ctx, mid):
+  return ctx.app.widget_collaborators(ctx.principal, int(mid))
+
+
+@route('PUT', r'/api/v1/messages/(\d{1,19})/widget/collaborators', EITHER)
+def h_widget_collaborators_put(ctx, mid):
+  return ctx.app.widget_collaborators(ctx.principal, int(mid), ctx.body(unique_fields=True))
+
+
+@route('GET', r'/api/v1/messages/(\d{1,19})/widget/audit', SHARED)
+def h_widget_audit(ctx, mid):
+  q = ctx.query(keep_blank_values=True)
+  if set(q) - {'before_id', 'limit'} or any(not re.fullmatch('[0-9]{1,19}', v) for v in q.values()):
+    raise ApiError(422, 'bad_widget_audit_page')
+  return ctx.app.widget_audit(ctx.principal, int(mid), before_id=_int(q.get('before_id')),
+                              limit=int(q.get('limit', 50)), include_all=ctx.can_read_all)
+
+
+@route('PATCH', r'/api/v1/messages/(\d{1,19})/widget', SHARED)
 def h_widget_patch(ctx, mid):
-  return ctx.app.patch_widget(ctx.principal, int(mid), ctx.body(limit=2 * 1024 * 1024, unique_fields=True))
+  data = ctx.body(limit=2 * 1024 * 1024, unique_fields=True)
+  if ctx.is_widget_bot:
+    return ctx.app.widget_bot_patch(ctx.widget_bot, int(mid), data)
+  return ctx.app.patch_widget(ctx.principal, int(mid), data)
+
+
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/bot', EITHER)
+def h_widget_bot_issue(ctx, mid):
+  ctx.response_status = 201
+  return ctx.app.widget_bot_issue(ctx.principal, int(mid), ctx.body(unique_fields=True))
+
+
+@route('GET', r'/api/v1/messages/(\d{1,19})/widget/bot', EITHER)
+def h_widget_bot_get(ctx, mid):
+  return ctx.app.widget_bot_get(ctx.principal, int(mid))
+
+
+@route('DELETE', r'/api/v1/messages/(\d{1,19})/widget/bot', EITHER)
+def h_widget_bot_revoke(ctx, mid):
+  return ctx.app.widget_bot_revoke(ctx.principal, int(mid))
+
+
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/actions/claim', WIDGET_BOT)
+def h_widget_action_claim(ctx, mid):
+  q = ctx.query(keep_blank_values=True)
+  if set(q) - {'wait'}:
+    raise ApiError(422, 'bad_widget_fields')
+  wait = 0
+  if 'wait' in q:
+    try:
+      wait = float(q['wait'])
+    except ValueError:
+      raise ApiError(422, 'bad_wait', 'wait must be a number between 0 and 25') from None
+  else:
+    data = ctx.body(unique_fields=True)
+    if set(data) - {'wait'}:
+      raise ApiError(422, 'bad_widget_fields')
+    if 'wait' in data:
+      wait = data['wait']
+  return ctx.app.widget_bot_claim_actions(ctx.widget_bot, int(mid), wait=wait)
+
+
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/actions/(\d{1,19})/escalate', WIDGET_BOT)
+def h_widget_action_escalate(ctx, mid, aid):
+  return ctx.app.widget_bot_escalate_action(ctx.widget_bot, int(mid), int(aid), ctx.body(unique_fields=True))
+
+
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/wake', WIDGET_BOT)
+def h_widget_wake(ctx, mid):
+  return ctx.app.widget_bot_wake(ctx.widget_bot, int(mid), ctx.body(unique_fields=True))
+
+
+@route('GET', r'/api/v1/messages/(\d{1,19})/widget/audio/assets', BROWSER)
+def h_widget_audio_assets_list(ctx, mid):
+  if ctx.is_widget_bot:
+    return ctx.app.widget_bot_audio_assets_list(ctx.widget_bot, int(mid))
+  return ctx.app.widget_audio_assets_list(ctx.principal, int(mid), include_all=ctx.can_read_all)
+
+
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/audio/assets', WIDGET_BOT)
+def h_widget_audio_asset_register(ctx, mid):
+  status, payload = ctx.app.widget_bot_audio_asset_register(ctx.widget_bot, int(mid), ctx.body(unique_fields=True))
+  ctx.response_status = status
+  return payload
+
+
+@route('DELETE', r'/api/v1/messages/(\d{1,19})/widget/audio/assets/(\d{1,19})', EITHER)
+def h_widget_audio_asset_delete(ctx, mid, aid):
+  if ctx.is_widget_bot:
+    return ctx.app.widget_bot_audio_asset_delete(ctx.widget_bot, int(mid), int(aid))
+  return ctx.app.widget_audio_asset_delete(ctx.principal, int(mid), int(aid))
+
+
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/audio/sessions', BROWSER)
+def h_widget_audio_session_create(ctx, mid):
+  ctx.response_status = 201
+  return ctx.app.widget_audio_session_create(
+    ctx.principal, int(mid), ctx.body(unique_fields=True), include_all=ctx.can_read_all,
+  )
+
+
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/audio/claim', WIDGET_BOT)
+def h_widget_audio_claim(ctx, mid):
+  q = ctx.query(keep_blank_values=True)
+  if set(q) - {'wait'}:
+    raise ApiError(422, 'bad_widget_fields')
+  wait = 0
+  if 'wait' in q:
+    try:
+      wait = float(q['wait'])
+    except ValueError:
+      raise ApiError(422, 'bad_wait', 'wait must be a number between 0 and 25') from None
+  else:
+    data = ctx.body(unique_fields=True)
+    if set(data) - {'wait'}:
+      raise ApiError(422, 'bad_widget_fields')
+    if 'wait' in data:
+      wait = data['wait']
+  return ctx.app.widget_bot_audio_claim(ctx.widget_bot, int(mid), wait=wait)
+
+
+@route('GET', r'/api/v1/messages/(\d{1,19})/widget/audio/sessions/([A-Za-z0-9_-]{16,64})/signal', BROWSER)
+def h_widget_audio_signal_get(ctx, mid, sid):
+  q = ctx.query(keep_blank_values=True)
+  if set(q) - {'wait'}:
+    raise ApiError(422, 'bad_widget_fields')
+  wait = 0
+  if 'wait' in q:
+    try:
+      wait = float(q['wait'])
+    except ValueError:
+      raise ApiError(422, 'bad_wait', 'wait must be a number between 0 and 25') from None
+  return ctx.app.widget_audio_signal_get(ctx.principal, int(mid), sid, wait=wait, include_all=ctx.can_read_all)
+
+
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/audio/sessions/([A-Za-z0-9_-]{16,64})/signal', BROWSER)
+def h_widget_audio_signal_post(ctx, mid, sid):
+  data = ctx.body(unique_fields=True)
+  if ctx.is_widget_bot:
+    return ctx.app.widget_bot_audio_signal_post(ctx.widget_bot, int(mid), sid, data)
+  return ctx.app.widget_audio_signal_post(ctx.principal, int(mid), sid, data, include_all=ctx.can_read_all)
 
 
 @route('POST', r'/api/v1/messages/(\d{1,19})/widget/actions', SHARED)
@@ -1763,6 +1922,38 @@ def h_widget_reject(ctx, mid, aid):
 @route('DELETE', r'/api/v1/messages/(\d{1,19})/widget/actions/(\d{1,19})', SHARED)
 def h_widget_withdraw(ctx, mid, aid):
   return ctx.app.resolve_widget_action(ctx.principal, int(mid), int(aid))
+
+
+@route('GET', r'/api/v1/atrium', ADMIN_API)
+def h_atrium_get(ctx):
+  return ctx.app.atrium_list(ctx.principal)
+
+
+@route('POST', r'/api/v1/atrium/ops', ADMIN_API)
+def h_atrium_ops(ctx):
+  return ctx.app.atrium_apply(ctx.principal, ctx.body(unique_fields=True))
+
+
+@route('GET', r'/api/v1/atrium/audit', ADMIN_API)
+def h_atrium_audit(ctx):
+  q = ctx.query(keep_blank_values=True)
+  if set(q) - {'before', 'limit'}:
+    raise ApiError(422, 'bad_atrium_audit_page', 'only before and limit query parameters are allowed')
+  raw_before = q.get('before', '')
+  if raw_before == '':
+    before = None
+  elif re.fullmatch(r'[1-9][0-9]{0,18}', raw_before):
+    before = int(raw_before)
+  else:
+    raise ApiError(422, 'bad_atrium_audit_page', 'before must be a positive integer')
+  raw_limit = q.get('limit', '')
+  if raw_limit == '':
+    limit = 50
+  elif re.fullmatch(r'[0-9]{1,3}', raw_limit):
+    limit = int(raw_limit)
+  else:
+    raise ApiError(422, 'bad_atrium_audit_page', 'limit must be an integer between 1 and 100')
+  return ctx.app.atrium_audit_list(ctx.principal, before=before, limit=limit)
 
 
 @route('POST', r'/api/v1/messages', SHARED)
@@ -2045,6 +2236,8 @@ class Ctx:
     self.is_admin = False
     self.guest_api = False
     self.guest_shell = False
+    self.widget_bot = None
+    self.is_widget_bot = False
     self.response_status = 200
     self._body = None
     self._body_read = False
@@ -2130,7 +2323,7 @@ class Ctx:
     if origin not in allowed:
       raise ApiError(403, 'bad_origin', 'request origin is not allowed')
 
-  def authenticate(self, mode, method, *, touch=True):
+  def authenticate(self, mode, method, *, touch=True, revoked_as_403=False):
     auth = self.h.headers.get('Authorization') or ''
     if auth.startswith('Bearer ') and mode in (AGENT, EITHER, SHARED, FAVORITES, ADMIN_API):
       p = self.app.principal_for_token(auth[7:].strip())
@@ -2150,8 +2343,18 @@ class Ctx:
       if browser_user and browser_user['role'] == 'guest':
         raise ApiError(403, 'forbidden', 'agent access required')
       raise ApiError(401, 'agent_auth_required', 'agent bearer token required')
-    user = self.app.user_for_cookie(self.cookie(), touch=touch)
+    tok = self.cookie()
+    user = self.app.user_for_cookie(tok, touch=touch)
     if not user:
+      if revoked_as_403 and mode == BROWSER and tok:
+        dead_row = self.app.db.one(
+          'SELECT u.status AS u_status, p.status AS p_status FROM web_sessions s '
+          'JOIN users u ON u.id=s.user_id JOIN principals p ON p.id=u.principal_id '
+          'WHERE s.id_hash=?',
+          (token_hash(tok),),
+        )
+        if dead_row and (dead_row['u_status'] != 'active' or dead_row['p_status'] != 'admitted'):
+          raise ApiError(403, 'viewer_revoked', 'viewer access revoked')
       raise ApiError(401, 'login_required', 'please sign in')
     if method not in ('GET', 'HEAD'):
       self.check_origin()
@@ -2177,18 +2380,30 @@ class Ctx:
 GUEST_API = frozenset((
   h_agent_me, h_projects, h_project_detail, h_avatar, h_convs, h_conv_get, h_conv_msgs,
   h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline, h_image, h_attachment_limits,
-  h_read, h_conv_send, h_widget_chat_list, h_widget_chat_send,
+  h_read, h_conv_send, h_widget_upload, h_widget_send, h_widget_chat_list, h_widget_chat_send,
+  h_widget_state, h_widget_patch, h_widget_audit,
 ))
 GUEST_SHELL_API = frozenset((
   h_agent_me, h_self_avatar, h_self_picture, h_projects, h_project_detail, h_avatar, h_convs,
   h_conv_get, h_conv_msgs, h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline,
   h_image, h_attachment_limits, h_upload, h_read, h_conv_send, h_guest_shell_logout,
-  h_widget_bundle, h_widget_state, h_widget_action, h_widget_withdraw, h_widget_chat_list, h_widget_chat_send,
+  h_widget_upload, h_widget_send, h_widget_bundle, h_widget_state, h_widget_action,
+  h_widget_withdraw, h_widget_chat_list, h_widget_chat_send, h_widget_patch, h_widget_audit,
   h_react_add, h_react_del,           # Task #335: joined-org reactions from a trusted Home
   # Task #353: joined-org quoted comment threads (create, read, reply, dismiss or reopen one's own)
   h_comment_create, h_comment_get, h_comment_post, h_comment_patch,
 ))
 GUEST_SHELL_CORS_HANDLERS = GUEST_SHELL_API | frozenset((h_guest_shell_login,))
+WIDGET_BOT_API = frozenset((
+  h_widget_state, h_widget_patch, h_widget_action_claim,
+  h_widget_action_escalate, h_widget_chat_send, h_widget_wake,
+  h_widget_audio_assets_list, h_widget_audio_asset_register,
+  h_widget_audio_asset_delete, h_widget_audio_claim, h_widget_audio_signal_post,
+))
+AUDIO_BROWSER_ROUTES = frozenset((
+  h_widget_audio_assets_list, h_widget_audio_session_create,
+  h_widget_audio_signal_get, h_widget_audio_signal_post,
+))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2401,9 +2616,10 @@ class Handler(BaseHTTPRequestHandler):
       use_etag = True
     csp = CSP
     framing = 'DENY'
+    extra = {'X-Lyra-Asset-Version': digest8}
     if name == 'widget-frame.html':
       csp, framing = WIDGET_FRAME_CSP, 'SAMEORIGIN'
-    extra = {'X-Lyra-Asset-Version': digest8}
+      extra['Permissions-Policy'] = WIDGET_FRAME_PERMISSIONS_POLICY
     if name == 'index.html':
       extra['Vary'] = 'Cookie'
       lazy_entry = static_asset('lazy.js')
@@ -2414,6 +2630,9 @@ class Handler(BaseHTTPRequestHandler):
       if user and user['role'] == 'admin':
         csp = OWNER_INDEX_CSP
         etag = etag[:-1] + '-owner"'
+      elif user and user['role'] == 'guest':
+        csp = GUEST_INDEX_CSP
+        etag = etag[:-1] + '-guest"'
     if use_etag:
       extra['ETag'] = etag
       if etag_matches(self.headers.get('If-None-Match'), etag):
@@ -2538,10 +2757,38 @@ class Handler(BaseHTTPRequestHandler):
     cors_methods = self._cors_route_methods(path)
     raw_origin = self._single_origin()
     auth_headers = self.headers.get_all('Authorization', [])
+    bot_auth = [a.split(None, 1)[1].strip() for a in auth_headers
+                if re.match(r'(?i)^bearer\s+lywb_', a)]
     shell_auth = [a.split(None, 1)[1].strip() for a in auth_headers
                   if re.match(r'(?i)^bearer\s+lygs_', a)]
     guest_auth = [a.split(None, 1)[1].strip() for a in auth_headers
                   if re.match(r'(?i)^bearer\s+lyg_', a)]
+    if bot_auth:
+      ctx.is_widget_bot = True
+      matched_fn = None
+      matched_groups = ()
+      for m, rx, _auth, fn in ROUTES:
+        if m != method:
+          continue
+        hit = rx.match(path)
+        if hit:
+          matched_fn = fn
+          matched_groups = hit.groups()
+          break
+      allowed = (len(auth_headers) == 1 and matched_fn in WIDGET_BOT_API)
+      route_mid = int(matched_groups[0]) if allowed else None
+      try:
+        ctx.widget_bot = ctx.app.widget_bot_bearer(
+          bot_auth[0], ctx.client_ip(), allowed=allowed, route_mid=route_mid,
+        )
+        out = matched_fn(ctx, *matched_groups)
+        if out is not None:
+          self._json(ctx.response_status, out, cache='private, no-store')
+      except ApiError as exc:
+        extra = ({'Retry-After': str(exc.extra['retry_after'])}
+                 if exc.status == 429 and exc.extra.get('retry_after') else None)
+        return self._json(exc.status, exc.body(), extra=extra)
+      return
     if shell_auth:
       ctx.guest_api = True
       ctx.guest_shell = True
@@ -2623,11 +2870,17 @@ class Handler(BaseHTTPRequestHandler):
           allowset = GUEST_SHELL_API if ctx.guest_shell else GUEST_API
           if fn not in allowset:
             raise invalid_guest_token()
+        elif auth == WIDGET_BOT:
+          raise ApiError(403, 'bot_token_required', 'endpoint requires a widget bot credential')
         elif auth != PUBLIC:
           passive = method == 'GET' and ctx.query().get('passive') == '1'
-          ctx.authenticate(auth, method, touch=not passive)
+          ctx.authenticate(auth, method, touch=not passive, revoked_as_403=(fn in AUDIO_BROWSER_ROUTES))
         # Keep the grant check and the JSON read in one snapshot. Image and avatar reads manage locking internally.
-        guard = ctx.app.db.lock if ctx.is_guest and method == 'GET' and fn not in (h_image, h_avatar) else nullcontext()
+        guard = (
+          ctx.app.db.lock
+          if ctx.is_guest and method == 'GET' and fn not in (h_image, h_avatar, h_widget_audio_signal_get)
+          else nullcontext()
+        )
         if ctx.is_guest and fn is h_task_detail:
           # Keep grants, task data and the final guest projection on the same WAL reader.
           guard = ctx.app.db.read()
@@ -2647,7 +2900,13 @@ class Handler(BaseHTTPRequestHandler):
             # Only the direct token-issuing responses may disclose a freshly issued credential.
             issued = out.pop('token', None) if fn in (h_guest_token, h_guest_shell_login) else None
             # Never hand a client modified code under the original immutable digest.
-            if fn is h_widget_state:
+            if fn is h_widget_audio_signal_get:
+              # Preserve strictly validated DataChannel answer SDP (incl. RFC 8828 UUIDv4 .local mDNS & ice-pwd).
+              raw_answer_sdp = out.pop('answer_sdp', None)
+              projected = mask.project(out)
+              if raw_answer_sdp is not None:
+                projected['answer_sdp'] = raw_answer_sdp
+            elif fn is h_widget_state:
               authored = {'public', 'private', 'title', 'summary'}
               projected = mask.project({k: v for k, v in out.items() if k not in authored})
               projected.update({k: mask.project(out[k], authored=True) for k in authored})
@@ -2664,7 +2923,12 @@ class Handler(BaseHTTPRequestHandler):
           elif fn is h_widget_bundle:
             cache = 'private, max-age=3600, immutable' if 'sha256' in ctx.query() else 'private, no-store'
             self._json(ctx.response_status, out, ctx.cookie_out, {'Vary': 'Cookie, Authorization'}, cache=cache)
-          elif fn in (h_widget_state, h_widget_chat_list):
+          elif fn in (h_widget_state, h_widget_chat_list, h_widget_audit, h_widget_collaborators_get,
+                        h_widget_bot_issue, h_widget_bot_get,
+                        h_widget_audio_assets_list, h_widget_audio_asset_register,
+                        h_widget_audio_asset_delete, h_widget_audio_session_create,
+                        h_widget_audio_claim, h_widget_audio_signal_get, h_widget_audio_signal_post,
+                        h_atrium_get, h_atrium_ops, h_atrium_audit):
             self._json(ctx.response_status, out, ctx.cookie_out, cache='private, no-store')
           else:
             self._json(ctx.response_status, out, ctx.cookie_out)

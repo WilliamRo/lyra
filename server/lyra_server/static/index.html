@@ -14,7 +14,7 @@
 <link rel="stylesheet" href="/static/lifecycle.css?v=bdd0d6ad">
 <link rel="stylesheet" href="/static/reactions.css?v=f3b1bdec">
 <link rel="stylesheet" href="/static/app.css?v=e9dd9724">
-<script src="/static/lazy.js?v=8d232507" defer></script>
+<script src="/static/lazy.js?v=9842f988" defer></script>
 <script src="/static/markdown.js?v=feeee5e8" defer></script>
 <script src="/static/store.js?v=910884ae" defer></script>
 <script src="/static/avatar.js?v=90051284" defer></script>
@@ -26,7 +26,7 @@
 <script src="/static/hash-chips.js?v=9f9f22ed" defer></script>
 <script src="/static/recent-views.js?v=447f96e6" defer></script>
 <script src="/static/tooltip.js?v=0342dc13" defer></script>
-<script src="/static/app.js?v=e952531e" defer></script>
+<script src="/static/app.js?v=e56084f0" defer></script>
 </head>
 <body>
 <div id="app">
@@ -368,15 +368,6 @@ To use the board from other devices on your LAN or the web later, follow deploy/
             <div id="role-charter-panel" class="role-charter-panel"></div>
           </section>
 
-          <section class="admin-section" aria-labelledby="pools-title">
-            <h2 id="pools-title" class="pane-title">Account pools</h2>
-            <p class="muted lede">Agents signed in to the same subscription share one pool, detected from their check&#8209;ins. You choose which member reports the pool's usage.</p>
-            <div id="pools" class="pool-tiles"></div>
-            <div id="pools-pager" class="section-pager" hidden></div>
-            <p id="pool-status" class="sr-only" role="status" aria-live="polite"></p>
-            <p id="pool-error" class="error" role="alert"></p>
-          </section>
-
           <section class="admin-section" aria-labelledby="storage-title">
             <h2 id="storage-title" class="pane-title">Lyra Server Storage</h2>
             <p class="muted lede">Database, attachments and backups in the server's data directory, against the storage quota.</p>
@@ -389,6 +380,15 @@ To use the board from other devices on your LAN or the web later, follow deploy/
               <button type="button" class="danger" data-cleanup="all">Run full cleanup</button>
             </div>
             <div id="storage-result" class="cleanup-slot"></div>
+          </section>
+
+          <section class="admin-section" aria-labelledby="pools-title">
+            <h2 id="pools-title" class="pane-title">Account pools</h2>
+            <p class="muted lede">Agents signed in to the same subscription share one pool, detected from their check&#8209;ins. You choose which member reports the pool's usage.</p>
+            <div id="pools" class="pool-tiles"></div>
+            <div id="pools-pager" class="section-pager" hidden></div>
+            <p id="pool-status" class="sr-only" role="status" aria-live="polite"></p>
+            <p id="pool-error" class="error" role="alert"></p>
           </section>
 
           <section class="admin-section" aria-labelledby="policy-hooks-title" hidden>

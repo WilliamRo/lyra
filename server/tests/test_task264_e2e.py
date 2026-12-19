@@ -523,7 +523,8 @@ class Task264SpendE2E(unittest.TestCase):
             [...r.querySelectorAll('.spend-cell .spend-gap')].map((s) => s.textContent)]),
         }))()""")
         self.assertLess(got['nav'].index('Connectors'), got['nav'].index('Account pools'))
-        self.assertEqual(got['nav'][got['nav'].index('Connectors') + 1], 'API spend')
+        self.assertEqual(got['nav'][got['nav'].index('Connectors') + 1], 'Lyra Server Storage')
+        self.assertEqual(got['nav'][got['nav'].index('API spend') + 1], 'Account pools')
         self.assertEqual(got['hosts'], [['floor', 'Update required']])         # one host; its worst seat decides
         self.assertIn('Version not reported', got['note'])
         self.assertRegex(got['cmd'], r'^legatus upgrade --from <checkout> --tag live-\S+ --tree [0-9a-f]+$')

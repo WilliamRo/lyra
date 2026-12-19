@@ -81,7 +81,9 @@ CREATE TABLE IF NOT EXISTS guest_tokens (
   rotated_at REAL,
   last_used_at REAL,
   updated_at REAL NOT NULL,
-  updated_by_principal_id INTEGER REFERENCES principals(id)
+  updated_by_principal_id INTEGER REFERENCES principals(id),
+  can_create_live_widget INTEGER NOT NULL DEFAULT 0 CHECK (can_create_live_widget IN (0, 1)),
+  can_edit_widget_state INTEGER NOT NULL DEFAULT 0 CHECK (can_edit_widget_state IN (0, 1))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ix_guest_tokens_hash ON guest_tokens(token_hash) WHERE token_hash IS NOT NULL;
 -- Guest API v41 end
@@ -106,16 +108,23 @@ CREATE TABLE IF NOT EXISTS guest_invites (
   expires_at REAL NOT NULL,
   redeemed_at REAL,
   guest_id INTEGER UNIQUE REFERENCES principals(id),
-  can_message_agents INTEGER NOT NULL DEFAULT 0 CHECK (can_message_agents IN (0, 1))
+  can_message_agents INTEGER NOT NULL DEFAULT 0 CHECK (can_message_agents IN (0, 1)),
+  can_create_live_widget INTEGER NOT NULL DEFAULT 0 CHECK (can_create_live_widget IN (0, 1)),
+  can_edit_widget_state INTEGER NOT NULL DEFAULT 0 CHECK (can_edit_widget_state IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS guest_projects (
   invite_id INTEGER NOT NULL REFERENCES guest_invites(id) ON DELETE CASCADE,
   project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  wake TEXT NOT NULL DEFAULT 'all' CHECK (wake IN ('all','listed','none')),
+  edit_widget_state INTEGER NOT NULL DEFAULT 0 CHECK (edit_widget_state IN (0, 1)),
   PRIMARY KEY (invite_id, project_id)
 );
 CREATE TABLE IF NOT EXISTS guest_tasks (
   invite_id INTEGER NOT NULL REFERENCES guest_invites(id) ON DELETE CASCADE,
   task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  wake TEXT NOT NULL DEFAULT 'inherit' CHECK (wake IN ('inherit','all','listed','none')),
+  grant_mode TEXT NOT NULL DEFAULT 'direct' CHECK (grant_mode IN ('direct','inherit_restriction','legacy_direct')),
+  edit_widget_state INTEGER DEFAULT NULL CHECK (edit_widget_state IS NULL OR edit_widget_state IN (0, 1)),
   PRIMARY KEY (invite_id, task_id)
 );
 CREATE TABLE IF NOT EXISTS guest_upload_chats (
@@ -278,7 +287,18 @@ CREATE TABLE IF NOT EXISTS widget_states (
   mode TEXT NOT NULL CHECK (mode IN ('static','live')), title TEXT NOT NULL, summary TEXT NOT NULL,
   height_hint INTEGER, controller_principal_id INTEGER REFERENCES principals(id),
   rev INTEGER NOT NULL DEFAULT 1, public_json TEXT NOT NULL DEFAULT '{}',
-  ended INTEGER NOT NULL DEFAULT 0, ended_at REAL, updated_at REAL NOT NULL
+  ended INTEGER NOT NULL DEFAULT 0, ended_at REAL, updated_at REAL NOT NULL,
+  original_creator_principal_id INTEGER REFERENCES principals(id),
+  author_principal_id INTEGER REFERENCES principals(id),
+  created_via_token INTEGER NOT NULL DEFAULT 0 CHECK (created_via_token IN (0, 1)),
+  last_edited_by_principal_id INTEGER REFERENCES principals(id),
+  last_edited_at REAL,
+  quiet_actions INTEGER NOT NULL DEFAULT 0 CHECK (quiet_actions IN (0, 1)),
+  allow_collab_with_bot INTEGER NOT NULL DEFAULT 0 CHECK (allow_collab_with_bot IN (0, 1)),
+  last_edited_by_kind TEXT CHECK (last_edited_by_kind IS NULL OR last_edited_by_kind IN ('principal', 'bot')),
+  last_edited_by_bot_token_id INTEGER,
+  last_edited_by_bot_label TEXT,
+  allow_guest_audio INTEGER NOT NULL DEFAULT 0 CHECK (allow_guest_audio IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS ix_widget_state_bundle ON widget_states(bundle_sha256);
 CREATE TABLE IF NOT EXISTS widget_private_states (
@@ -295,6 +315,12 @@ CREATE TABLE IF NOT EXISTS widget_actions (
   action TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', client_action_id TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','applied','rejected','withdrawn')),
   reason TEXT, applied_rev INTEGER, created_at REAL NOT NULL, resolved_at REAL,
+  authority TEXT CHECK (authority IS NULL OR authority = 'guest'),
+  claimed_by_bot_id INTEGER REFERENCES widget_bot_tokens(id) ON DELETE SET NULL,
+  lease_until REAL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  delivery_target TEXT NOT NULL DEFAULT 'controller' CHECK (delivery_target IN ('controller', 'bot')),
+  quiet INTEGER NOT NULL DEFAULT 0 CHECK (quiet IN (0, 1)),
   UNIQUE(widget_message_id, actor_principal_id, client_action_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ix_widget_action_pending ON widget_actions(widget_message_id, actor_principal_id)
@@ -320,7 +346,10 @@ CREATE TABLE IF NOT EXISTS widget_chat_messages (
   widget_message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
   sender_principal_id INTEGER NOT NULL REFERENCES principals(id),
   body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 300),
-  created_at REAL NOT NULL
+  created_at REAL NOT NULL,
+  sender_kind TEXT NOT NULL DEFAULT 'principal' CHECK (sender_kind IN ('principal', 'bot')),
+  bot_token_id INTEGER,
+  bot_label TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_widget_chat_msg ON widget_chat_messages(widget_message_id, id);
 
@@ -1250,3 +1279,255 @@ CREATE INDEX IF NOT EXISTS ix_delivery_progress_done_updated ON delivery_progres
 CREATE INDEX IF NOT EXISTS ix_message_progress_done_updated ON message_progress(updated_at)
   WHERE phase = 'done' AND (summary IS NOT NULL OR bullets IS NOT NULL);
 -- Retention v46 end
+
+-- Guest matrix v50 begin
+CREATE TABLE IF NOT EXISTS guest_project_agents (
+  invite_id INTEGER NOT NULL,
+  project_id INTEGER NOT NULL,
+  agent_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  PRIMARY KEY (invite_id, project_id, agent_id),
+  FOREIGN KEY (invite_id, project_id) REFERENCES guest_projects(invite_id, project_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS ix_guest_project_agents_agent ON guest_project_agents(agent_id, project_id);
+
+CREATE TABLE IF NOT EXISTS guest_task_agents (
+  invite_id INTEGER NOT NULL,
+  task_id INTEGER NOT NULL,
+  agent_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  PRIMARY KEY (invite_id, task_id, agent_id),
+  FOREIGN KEY (invite_id, task_id) REFERENCES guest_tasks(invite_id, task_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS ix_guest_task_agents_agent ON guest_task_agents(agent_id, task_id);
+
+CREATE TRIGGER IF NOT EXISTS tr_guest_project_cleanup_task_restrictions
+AFTER DELETE ON guest_projects BEGIN
+  DELETE FROM guest_tasks
+  WHERE invite_id = OLD.invite_id
+    AND grant_mode = 'inherit_restriction'
+    AND task_id IN (SELECT id FROM tasks WHERE project_id = OLD.project_id);
+END;
+-- Guest matrix v50 end
+
+-- Widget collaboration v51 begin
+CREATE TABLE IF NOT EXISTS widget_collaborators (
+  id INTEGER PRIMARY KEY,
+  message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  principal_id INTEGER REFERENCES principals(id) ON DELETE CASCADE,
+  effect TEXT NOT NULL CHECK (effect IN ('allow','deny')),
+  granted_by INTEGER NOT NULL REFERENCES principals(id),
+  granted_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_widget_collaborator_person
+  ON widget_collaborators(message_id, principal_id) WHERE principal_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ix_widget_collaborator_everyone
+  ON widget_collaborators(message_id) WHERE principal_id IS NULL;
+
+CREATE TABLE IF NOT EXISTS widget_state_audit (
+  id INTEGER PRIMARY KEY,
+  message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  rev INTEGER,
+  event_kind TEXT NOT NULL CHECK (event_kind IN ('state_edit','collaborator_change')),
+  actor_principal_id INTEGER NOT NULL REFERENCES principals(id),
+  fields_json TEXT NOT NULL,
+  before_json TEXT NOT NULL,
+  after_json TEXT NOT NULL,
+  request_id TEXT,
+  created_at REAL NOT NULL,
+  actor_kind TEXT NOT NULL DEFAULT 'principal' CHECK (actor_kind IN ('principal', 'bot')),
+  bot_token_id INTEGER,
+  bot_label TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_widget_audit_revision
+  ON widget_state_audit(message_id, rev) WHERE event_kind='state_edit';
+CREATE INDEX IF NOT EXISTS ix_widget_audit_history ON widget_state_audit(message_id, id DESC);
+CREATE INDEX IF NOT EXISTS ix_widget_edit_rate
+  ON widget_state_audit(actor_principal_id, created_at) WHERE event_kind='state_edit';
+CREATE TRIGGER IF NOT EXISTS widget_state_audit_immutable BEFORE UPDATE ON widget_state_audit BEGIN
+  SELECT RAISE(ABORT, 'widget_state_audit is immutable');
+END;
+-- Widget collaboration v51 end
+
+-- Widget bots v52 begin
+CREATE TABLE IF NOT EXISTS widget_bot_tokens (
+  id INTEGER PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_prefix TEXT NOT NULL,
+  widget_message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  controller_principal_id INTEGER NOT NULL REFERENCES principals(id),
+  issued_by INTEGER NOT NULL REFERENCES principals(id),
+  label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 40),
+  scope_read_state INTEGER NOT NULL DEFAULT 0 CHECK (scope_read_state IN (0, 1)),
+  scope_write_public INTEGER NOT NULL DEFAULT 0 CHECK (scope_write_public IN (0, 1)),
+  scope_write_private INTEGER NOT NULL DEFAULT 0 CHECK (scope_write_private IN (0, 1)),
+  scope_checkpoint INTEGER NOT NULL DEFAULT 0 CHECK (scope_checkpoint IN (0, 1)),
+  scope_consume_actions INTEGER NOT NULL DEFAULT 0 CHECK (scope_consume_actions IN (0, 1)),
+  scope_widget_chat INTEGER NOT NULL DEFAULT 0 CHECK (scope_widget_chat IN (0, 1)),
+  scope_wake_agents INTEGER NOT NULL DEFAULT 0 CHECK (scope_wake_agents IN (0, 1)),
+  scope_escalate_actions INTEGER NOT NULL DEFAULT 0 CHECK (scope_escalate_actions IN (0, 1)),
+  scope_audio_source INTEGER NOT NULL DEFAULT 0 CHECK (scope_audio_source IN (0, 1)),
+  delivery_mode TEXT NOT NULL DEFAULT 'bot_strict' CHECK (delivery_mode IN ('bot_strict', 'bot_fallback')),
+  expires_at REAL NOT NULL,
+  revoked_at REAL,
+  revoked_reason TEXT,
+  last_seen_at REAL,
+  created_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_widget_bot_active
+  ON widget_bot_tokens(widget_message_id) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS ix_widget_bot_tokens_widget
+  ON widget_bot_tokens(widget_message_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS widget_bot_checkpoints (
+  widget_message_id INTEGER PRIMARY KEY REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  state_json TEXT NOT NULL,
+  rev INTEGER NOT NULL,
+  updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS widget_bot_wakes (
+  id INTEGER PRIMARY KEY,
+  widget_message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  rev INTEGER NOT NULL,
+  target_principal_id INTEGER NOT NULL REFERENCES principals(id),
+  bot_token_id INTEGER NOT NULL,
+  bot_label TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK (reason IN ('your_turn', 'input_needed', 'state_changed')),
+  wake_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+  created_at REAL NOT NULL,
+  UNIQUE (widget_message_id, rev, target_principal_id)
+);
+CREATE INDEX IF NOT EXISTS ix_widget_bot_wakes_target
+  ON widget_bot_wakes(target_principal_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_widget_bot_wakes_msg
+  ON widget_bot_wakes(wake_message_id) WHERE wake_message_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS widget_bot_events (
+  id INTEGER PRIMARY KEY,
+  widget_message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  bot_token_id INTEGER NOT NULL,
+  bot_label TEXT NOT NULL,
+  event_kind TEXT NOT NULL,
+  idempotency_key TEXT,
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_widget_bot_events_widget
+  ON widget_bot_events(widget_message_id, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_widget_bot_events_idem
+  ON widget_bot_events(widget_message_id, bot_token_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+-- Widget bots v52 end
+
+-- Widget bots v52 indexes begin
+CREATE INDEX IF NOT EXISTS ix_widget_actions_bot_pending
+  ON widget_actions(widget_message_id, id) WHERE status='pending' AND delivery_target='bot';
+-- Widget bots v52 indexes end
+
+-- Connector host config v53 begin
+CREATE TABLE IF NOT EXISTS connector_host_config (
+  principal_id INTEGER PRIMARY KEY REFERENCES principals(id) ON DELETE CASCADE,
+  connector_instance_id TEXT,
+  fingerprint TEXT CHECK (fingerprint IS NULL OR (length(fingerprint) = 8 AND fingerprint NOT GLOB '*[^0-9a-f]*')),
+  host_fingerprint TEXT CHECK (host_fingerprint IS NULL OR (length(host_fingerprint) = 8 AND host_fingerprint NOT GLOB '*[^0-9a-f]*')),
+  snapshot_json TEXT CHECK (snapshot_json IS NULL OR length(CAST(snapshot_json AS BLOB)) <= 4096),
+  invalid_reason TEXT CHECK (invalid_reason IS NULL OR invalid_reason IN ('oversized', 'bad_format', 'bad_version', 'bad_schema', 'bad_fingerprint')),
+  loaded_at INTEGER CHECK (loaded_at IS NULL OR loaded_at >= 0),
+  changed_since_load INTEGER NOT NULL DEFAULT 0 CHECK (changed_since_load IN (0, 1)),
+  reported_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+-- Connector host config v53 end
+
+-- Widget audio v54 begin
+CREATE TABLE IF NOT EXISTS widget_audio_assets (
+  id INTEGER PRIMARY KEY,
+  widget_message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  source_bot_token_id INTEGER REFERENCES widget_bot_tokens(id) ON DELETE SET NULL,
+  sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+  size INTEGER NOT NULL CHECK (size BETWEEN 1 AND 134217728),
+  mime TEXT NOT NULL CHECK (mime = 'audio/mp4'),
+  codec TEXT NOT NULL CHECK (codec = 'mp4a.40.2'),
+  duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms BETWEEN 1 AND 86400000),
+  title TEXT CHECK (title IS NULL OR length(title) <= 120),
+  created_at REAL NOT NULL,
+  revoked_at REAL
+);
+CREATE INDEX IF NOT EXISTS ix_widget_audio_assets_widget
+  ON widget_audio_assets(widget_message_id, id);
+-- Widget audio v54 end
+
+-- Atrium v55 begin
+INSERT OR IGNORE INTO meta(key, value) VALUES ('atrium_rev', '0');
+
+CREATE TABLE IF NOT EXISTS atrium_folders (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 40),
+  sort_key INTEGER NOT NULL,
+  locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
+  created_by INTEGER NOT NULL REFERENCES principals(id),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_atrium_folders_sort ON atrium_folders(sort_key, id);
+
+CREATE TABLE IF NOT EXISTS atrium_items (
+  id INTEGER PRIMARY KEY,
+  widget_message_id INTEGER NOT NULL UNIQUE REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  folder_id INTEGER REFERENCES atrium_folders(id) ON DELETE RESTRICT,
+  label TEXT CHECK (label IS NULL OR length(label) BETWEEN 1 AND 40),
+  icon_ref TEXT NOT NULL CHECK (length(icon_ref) BETWEEN 1 AND 96),
+  sort_key INTEGER NOT NULL,
+  locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
+  pinned_by INTEGER NOT NULL REFERENCES principals(id),
+  pinned_at REAL NOT NULL,
+  updated_by INTEGER NOT NULL REFERENCES principals(id),
+  updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_atrium_items_container ON atrium_items(folder_id, sort_key, id);
+
+CREATE TABLE IF NOT EXISTS atrium_audit (
+  id INTEGER PRIMARY KEY,
+  rev INTEGER NOT NULL,
+  actor_principal_id INTEGER REFERENCES principals(id),
+  op TEXT NOT NULL,
+  target_kind TEXT NOT NULL CHECK (target_kind IN ('item', 'folder')),
+  target_id INTEGER NOT NULL,
+  widget_message_id INTEGER,
+  before_json TEXT,
+  after_json TEXT,
+  client_op_id TEXT,
+  request_hash TEXT,
+  response_json TEXT,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_atrium_audit_rev ON atrium_audit(rev DESC, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_atrium_audit_client_op
+  ON atrium_audit(actor_principal_id, client_op_id) WHERE client_op_id IS NOT NULL;
+
+CREATE TRIGGER IF NOT EXISTS atrium_audit_append_only BEFORE UPDATE ON atrium_audit
+BEGIN
+  SELECT RAISE(ABORT, 'atrium_audit is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS atrium_item_cascade_audit AFTER DELETE ON atrium_items
+WHEN NOT EXISTS (SELECT 1 FROM widget_states WHERE message_id = OLD.widget_message_id)
+BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'atrium_rev';
+  INSERT INTO atrium_audit(
+    rev, actor_principal_id, op, target_kind, target_id, widget_message_id,
+    before_json, after_json, created_at
+  )
+  VALUES (
+    (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'atrium_rev'),
+    NULL, 'cascade_removed', 'item', OLD.id, OLD.widget_message_id,
+    json_object(
+      'label', OLD.label,
+      'icon_ref', OLD.icon_ref,
+      'folder_id', OLD.folder_id,
+      'locked', OLD.locked,
+      'pinned_by', OLD.pinned_by
+    ),
+    NULL,
+    (julianday('now') - 2440587.5) * 86400.0
+  );
+END;
+-- Atrium v55 end

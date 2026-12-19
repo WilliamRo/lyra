@@ -107,12 +107,21 @@ class AccountsMixin:
 
   def logout(self, token):
     if token:
+      pid = None
       with self.db.tx() as c:
+        row = c.execute(
+          'SELECT u.principal_id FROM web_sessions s JOIN users u ON u.id=s.user_id WHERE s.id_hash=?',
+          (security.token_hash(token),),
+        ).fetchone()
+        if row:
+          pid = row['principal_id']
         c.execute('DELETE FROM web_sessions WHERE id_hash=?', (security.token_hash(token),))
+      if pid is not None:
+        self._drop_audio_sessions_for_viewer(pid, reason='signed_out')
       self.events.notify_sessions()
 
   def guest_shell_login(self, username, password, remember, client_ip, origin):
-    from .guests import guest_can_message_agents
+    from .guests import guest_can_message_agents, guest_live_widget_enabled, guest_widget_edit_flags
     approved = self.is_trusted_guest_origin(origin)
     if not approved:
       raise ApiError(403, 'origin_not_allowed', 'origin is not allowed for guest shell sign-in')
@@ -156,6 +165,8 @@ class AccountsMixin:
         (sid_hash, fresh['id'], 1 if remember else 0, now, now, expires),
       )
       can_agents = guest_can_message_agents(c, fresh['principal_id'])
+      edit_flags = guest_widget_edit_flags(c, {'id': fresh['principal_id']})
+      can_live = guest_live_widget_enabled(c, {'id': fresh['principal_id'], 'kind': 'guest', 'shell_session_hash': sid_hash})
       org = self.org_name(c)
     self.throttle.clear(keys[0])
     user = {
@@ -166,6 +177,8 @@ class AccountsMixin:
       'display_name': fresh['display_name'] or fresh['username'],
       'avatar': loads(fresh['avatar']),
       'can_message_agents': can_agents,
+      'can_create_live_widget': can_live,
+      **edit_flags,
     }
     return {
       'token': token,

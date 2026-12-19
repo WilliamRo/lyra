@@ -483,7 +483,7 @@ class McpEventsMixin:
       ' ORDER BY s.event_name, s.id',
       (conversation_id, now, sender_id, EVENT_NAME, conversation_id, EVENT_MENTION, conversation_id)).fetchall()
     if guest_sender and subs:
-      subs = [sub for sub in subs if self._accepts_guest_turns(c, sub['principal_id'])]
+      subs = [sub for sub in subs if self.guest_can_wake(c, sender_id, conversation_id, sub['principal_id'])]
     chosen, woken, seen_urls = [], set(), set()
     for sub in subs:                                          # lyra.dm.received: every message from someone else
       if sub['event_name'] == EVENT_NAME and comment_thread_id is None:
@@ -697,7 +697,8 @@ class McpEventsMixin:
             continue
           if self._mcp_events_message_ineligible(sub, r, message) is not None:
             continue
-          if message['sender_kind'] == 'guest' and not self.guest_can_message_agents(c, message['sender_id']):
+          if (message['sender_kind'] == 'guest'
+              and not self.guest_can_wake(c, message['sender_id'], message['conversation_id'], sub['principal_id'])):
             guest_blocked = True
             continue
           live.append(r)

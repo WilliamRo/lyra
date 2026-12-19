@@ -1855,7 +1855,7 @@ class WiredBoardTests(unittest.TestCase):
           chrome.eval("document.getElementById('project-dialog').close(); setTab('senate', true); true")
           chrome.wait_for(
             "!!window.LyraSenate && S.board.pools.length > 0"
-            " && document.querySelectorAll('select[id]:not([id^=\"pool-reporter-\"])').length === 10"
+            " && document.querySelectorAll('select[id]:not([id^=\"pool-reporter-\"])').length === 12"
             " && document.querySelectorAll('select[id^=\"pool-reporter-\"]').length === S.board.pools.length"
             " && [...document.querySelectorAll('select')].every(s=>s.closest('.lyra-select'))",
             timeout=8,
@@ -4948,7 +4948,7 @@ class WiredBoardTests(unittest.TestCase):
       self.assertTrue(chrome.eval("document.getElementById('senate-servers').hidden"))
       self.assertEqual(chrome.eval("senateTab()"), 'governance')
       groups = chrome.eval("[...document.querySelectorAll('#gov-nav-list .gov-nav-group')].map(el => el.textContent)")
-      self.assertEqual(groups, ['Agent', 'Knowledge', 'Infrastructure', 'Rules'])
+      self.assertEqual(groups, ['Agent', 'Knowledge', 'Infrastructure', 'Spend', 'Rules'])
       expected = set(self.proxy.qa.expected)
       self.assertEqual([p for p in chrome.console_problems() if not any(e in p for e in expected)], [])
     finally:
@@ -5867,7 +5867,13 @@ class WiredBoardTests(unittest.TestCase):
       # Swipe "Lyra Server Storage" into view on the bar; a refresh leaves the swiped bar alone; a tap jumps there.
       chrome.wait_for("!!document.querySelector('#gov-nav .gov-link[aria-current=\"location\"]')", timeout=3)
       time.sleep(0.3)
-      chrome.eval("document.getElementById('gov-nav-list').scrollLeft = 1e6, true")
+      chrome.eval("""(() => {
+        const bar = document.getElementById('gov-nav-list');
+        const a = document.querySelector('#gov-nav .gov-link[data-section="storage-title"]');
+        const br = bar.getBoundingClientRect(), ar = a.getBoundingClientRect();
+        bar.scrollLeft = Math.max(1, Math.round(bar.scrollLeft + (ar.left - br.left) - (br.width - ar.width) / 2));
+        return true;
+      })()""")
       chrome.eval("typeof renderSenate === 'function' && renderSenate(), true")
       time.sleep(0.6)
       self.assertGreater(chrome.eval("document.getElementById('gov-nav-list').scrollLeft"), 0, 'the swiped bar stays put')

@@ -26,7 +26,8 @@ GUEST_VISIBLE_PEOPLE = """WITH granted AS (""" + GUEST_CHATS + """), visible(id)
     JOIN principals p2 ON p2.id=i2.guest_id AND p2.status='admitted'
     JOIN granted g ON (
       EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i2.id AND gp.project_id=g.project_id)
-      OR (g.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i2.id AND gt.task_id=g.task_id)))
+      OR (g.kind='task' AND EXISTS (
+        SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i2.id AND gt.task_id=g.task_id AND gt.grant_mode!='inherit_restriction')))
   UNION SELECT cm2.principal_id FROM conversation_members cm1
     JOIN conversations cv ON cv.id=cm1.conversation_id AND cv.kind IN ('human_dm','agent_guest')
     JOIN conversation_members cm2 ON cm2.conversation_id=cv.id
@@ -40,10 +41,48 @@ GUEST_CONVS = (
 )
 
 
+def visible_widget_org_ids(c, guest_id, ids):
+  """Active Owner and admitted agents sharing a granted chat. DM history alone is insufficient."""
+  ids = set(ids)
+  if not ids:
+    return set()
+  marks = ','.join('?' * len(ids))
+  return {row[0] for row in c.execute(
+    f"SELECT p.id FROM principals p WHERE p.id IN ({marks}) AND p.status='admitted' AND "
+    "(p.kind='owner' OR (p.kind='agent' AND EXISTS ("
+    "SELECT 1 FROM conversation_members cm JOIN (" + GUEST_CHATS + ") g ON g.id=cm.conversation_id "
+    "WHERE cm.principal_id=p.id)))", (*ids, guest_id))}
+
+
+def widget_person(c, viewer, person):
+  """Recheck visibility on every projection, including historical audit and SSE replay."""
+  if not person:
+    return None
+  if person.get('kind') == 'bot':
+    label = person.get('label') or person.get('display_name') or 'Widget Bot'
+    return {'kind': 'bot', 'label': label, 'display_name': person.get('display_name') or label}
+  if viewer is not None and viewer['kind'] == 'guest' and person['id'] != viewer['id']:
+    if person['kind'] in ('agent', 'owner'):
+      visible = person['id'] in visible_widget_org_ids(c, viewer['id'], [person['id']])
+    else:
+      current = c.execute('SELECT id,kind,status FROM principals WHERE id=?', (person['id'],)).fetchone()
+      visible = can_see_person(c, viewer, current)
+    if not visible:
+      return {'display_name': 'Member'}
+  return guest_person(dict(person))
+
+
 def project_widget_chat(db, viewer, message):
   mask = for_viewer(db, viewer)
   if mask is None:
     return message
+  if isinstance(message.get('sender'), dict) and message['sender'].get('kind') == 'bot':
+    label = mask.project(message['sender'].get('label') or message['sender'].get('display_name') or 'Widget Bot', authored=True)
+    sender = {'kind': 'bot', 'label': label, 'display_name': label}
+    extra = {}
+    if 'bot_label' in message:
+      extra['bot_label'] = mask.project(message['bot_label'], authored=True) if isinstance(message['bot_label'], str) else label
+    return dict(message, sender=sender, **extra, body=mask.project(message['body'], authored=True))
   sender = mask.project(message['sender'])
   return dict(message, sender=sender, body=mask.project(message['body'], authored=True))
 
@@ -78,6 +117,143 @@ def guest_one_way():
 def guest_can_message_agents(c, guest_id):
   row = c.execute('SELECT can_message_agents FROM guest_invites WHERE guest_id=?', (guest_id,)).fetchone()
   return bool(row and row['can_message_agents'] == 1)
+
+
+def _agent_in_wake_list(c, table, id_col, invite_id, scope_id, agent_id):
+  return c.execute(
+    f'SELECT 1 FROM {table} WHERE invite_id=? AND {id_col}=? AND agent_id=?',
+    (invite_id, scope_id, agent_id),
+  ).fetchone() is not None
+
+
+def _project_wake_allows(c, invite_id, project_id, wake, agent_id):
+  if wake == 'all':
+    return True
+  if wake == 'listed':
+    return _agent_in_wake_list(c, 'guest_project_agents', 'project_id', invite_id, project_id, agent_id)
+  return False
+
+
+def guest_can_wake(c, guest_id, conversation_id, agent_id, *, check_presence=True):
+  """Single server-side authorization helper for whether `guest_id` can wake `agent_id` in `conversation_id`."""
+  if guest_id is None or conversation_id is None or agent_id is None:
+    return False
+  inv = c.execute(
+    'SELECT i.id AS invite_id, i.can_message_agents FROM guest_invites i '
+    "JOIN users u ON u.principal_id=i.guest_id AND u.role='guest' AND u.status='active' "
+    "JOIN principals p ON p.id=i.guest_id AND p.kind='guest' AND p.status='admitted' "
+    'WHERE i.guest_id=?',
+    (guest_id,),
+  ).fetchone()
+  if not inv or inv['can_message_agents'] != 1:
+    return False
+  agent_member = c.execute(
+    'SELECT 1 FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id '
+    "WHERE cm.conversation_id=? AND cm.principal_id=? AND p.kind='agent' AND p.status='admitted'",
+    (conversation_id, agent_id),
+  ).fetchone()
+  if not agent_member:
+    return False
+  if check_presence:
+    prow = c.execute('SELECT capabilities FROM presence WHERE principal_id=?', (agent_id,)).fetchone()
+    caps = loads(prow['capabilities'], {}) if prow else {}
+    if isinstance(caps, dict) and caps.get('guest_turns') is False:
+      return False
+  conv = c.execute('SELECT id, kind, project_id, task_id FROM conversations WHERE id=?', (conversation_id,)).fetchone()
+  if not conv or conv['kind'] not in ('project', 'task'):
+    return False
+  invite_id = inv['invite_id']
+  gp = c.execute('SELECT wake FROM guest_projects WHERE invite_id=? AND project_id=?',
+                 (invite_id, conv['project_id'])).fetchone()
+  if conv['kind'] == 'project':
+    return gp is not None and _project_wake_allows(c, invite_id, conv['project_id'], gp['wake'], agent_id)
+  gt = c.execute('SELECT wake, grant_mode FROM guest_tasks WHERE invite_id=? AND task_id=?',
+                 (invite_id, conv['task_id'])).fetchone()
+  if gp is not None:
+    if not _project_wake_allows(c, invite_id, conv['project_id'], gp['wake'], agent_id):
+      return False
+    if gt is None or gt['wake'] in ('inherit', 'all'):
+      return True
+    if gt['wake'] == 'listed':
+      return _agent_in_wake_list(c, 'guest_task_agents', 'task_id', invite_id, conv['task_id'], agent_id)
+    return False
+  if gt is None or gt['grant_mode'] == 'inherit_restriction':
+    return False
+  if gt['wake'] == 'all':
+    return True
+  if gt['wake'] == 'listed':
+    return _agent_in_wake_list(c, 'guest_task_agents', 'task_id', invite_id, conv['task_id'], agent_id)
+  if gt['wake'] == 'inherit':
+    # Pre-v50 migrated standalone task grants keep legacy 'all' wakeup; newly created 'inherit' rows fail closed.
+    return gt['grant_mode'] == 'legacy_direct'
+  return False
+
+
+def guest_live_widget_enabled(c, actor):
+  """Check whether a Guest actor (cookie/shell or lyg_ token) is authorized to create live widgets."""
+  if not actor or actor['kind'] != 'guest':
+    return False
+  inv = c.execute(
+    'SELECT i.can_create_live_widget FROM guest_invites i '
+    "JOIN users u ON u.principal_id=i.guest_id AND u.role='guest' AND u.status='active' "
+    "JOIN principals p ON p.id=i.guest_id AND p.kind='guest' AND p.status='admitted' "
+    'WHERE i.guest_id=?',
+    (actor['id'],),
+  ).fetchone()
+  if not inv or inv['can_create_live_widget'] != 1:
+    return False
+  actor_keys = actor.keys()
+  if 'guest_digest' in actor_keys and 'shell_session_hash' not in actor_keys:
+    tok = c.execute(
+      'SELECT 1 FROM guest_tokens WHERE principal_id=? AND token_hash=? AND enabled=1 '
+      "AND ceiling='read_post' AND can_create_live_widget=1",
+      (actor['id'], actor['guest_digest']),
+    ).fetchone()
+    return tok is not None
+  return True
+
+
+def guest_can_create_live_widget(c, actor, conversation_id):
+  return guest_live_widget_enabled(c, actor) and guest_chat_allowed(c, actor['id'], conversation_id)
+
+
+def guest_widget_edit_flags(c, actor):
+  """Global edit ceilings only. Scope and per-widget grants are checked for each write."""
+  row = c.execute(
+    'SELECT i.can_edit_widget_state, t.can_edit_widget_state, t.ceiling, t.enabled, t.token_hash=? '
+    'FROM guest_invites i JOIN users u ON u.principal_id=i.guest_id '
+    'JOIN principals p ON p.id=i.guest_id LEFT JOIN guest_tokens t ON t.principal_id=i.guest_id '
+    "WHERE i.guest_id=? AND u.status='active' AND p.status='admitted' AND p.kind='guest'",
+    (actor['guest_digest'] if 'guest_digest' in actor.keys() else None, actor['id'])).fetchone()
+  invite = bool(row and row[0])
+  token = bool(row and row[1])
+  effective = invite and token and row[2] == 'read_post'
+  bearer = 'guest_digest' in actor.keys() and 'shell_session_hash' not in actor.keys()
+  return dict(can_edit_widget_state=bool(effective and row[3] and row[4]) if bearer else invite,
+              token_can_edit_widget_state=token, effective_token_can_edit_widget_state=effective)
+
+
+def scope_edit_widget_state(c, guest_id, cid):
+  row = c.execute(
+    'SELECT gp.edit_widget_state, gt.edit_widget_state, gt.grant_mode FROM conversations cv '
+    'JOIN guest_invites i ON i.guest_id=? '
+    'LEFT JOIN guest_projects gp ON gp.invite_id=i.id AND gp.project_id=cv.project_id '
+    "LEFT JOIN guest_tasks gt ON cv.kind='task' AND gt.invite_id=i.id AND gt.task_id=cv.task_id "
+    "WHERE cv.id=? AND cv.kind IN ('project','task')", (guest_id, cid)).fetchone()
+  if not row:
+    return False
+  project, task, mode = row
+  if project is not None:
+    return project == 1 and task != 0
+  return mode in ('direct', 'legacy_direct') and task == 1
+
+
+def guest_widget_edit_reason(c, actor, cid):
+  if not guest_widget_edit_flags(c, actor)['can_edit_widget_state']:
+    return 'guest_edit_disabled'
+  if not scope_edit_widget_state(c, actor['id'], cid):
+    return 'scope_edit_disabled'
+  return None
 
 
 def is_active_human(c, principal):
@@ -147,7 +323,7 @@ class GuestsMixin(GuestTokensMixin):
       'LEFT JOIN tasks t ON t.id=cv.task_id '
       "WHERE cv.kind IN ('project', 'task') AND ("
       'EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=cv.project_id) '
-      "OR (cv.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=cv.task_id))) "
+      "OR (cv.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=cv.task_id AND gt.grant_mode!='inherit_restriction'))) "
       'ORDER BY p.id, cv.kind, cv.task_id',
       tuple(peer_ids),
     ).fetchall()
@@ -199,7 +375,7 @@ class GuestsMixin(GuestTokensMixin):
         'JOIN guest_invites i ON i.guest_id=p.id '
         'JOIN (' + GUEST_CHATS + ') g ON ('
         'EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=g.project_id) '
-        "OR (g.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=g.task_id))) "
+        "OR (g.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=g.task_id AND gt.grant_mode!='inherit_restriction'))) "
         "WHERE p.kind='guest' AND p.status='admitted' AND p.id!=? ORDER BY LOWER(p.display_name), p.id",
         (viewer['id'], viewer['id']),
       ).fetchall()
@@ -222,7 +398,7 @@ class GuestsMixin(GuestTokensMixin):
       "JOIN principals p ON p.id=i.guest_id AND p.status='admitted' "
       'JOIN (' + GUEST_CHATS + ') g ON ('
       'EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=g.project_id) '
-      "OR (g.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=g.task_id))) "
+      "OR (g.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=g.task_id AND gt.grant_mode!='inherit_restriction'))) "
       'WHERE i.guest_id != ?',
       (guest_id, guest_id),
     ).fetchall():
@@ -242,6 +418,18 @@ class GuestsMixin(GuestTokensMixin):
   def guest_can_message_agents(c, guest_id):
     return guest_can_message_agents(c, guest_id)
 
+  @staticmethod
+  def guest_can_wake(c, guest_id, conversation_id, agent_id, *, check_presence=True):
+    return guest_can_wake(c, guest_id, conversation_id, agent_id, check_presence=check_presence)
+
+  @staticmethod
+  def guest_live_widget_enabled(c, actor):
+    return guest_live_widget_enabled(c, actor)
+
+  @staticmethod
+  def guest_can_create_live_widget(c, actor, conversation_id):
+    return guest_can_create_live_widget(c, actor, conversation_id)
+
   @guest_output
   def guest_conversations(self, guest, *, conv_id=None, conv_ids=None):
     convs = self.conversations_for(guest, conv_id=conv_id, conv_ids=conv_ids)
@@ -249,10 +437,14 @@ class GuestsMixin(GuestTokensMixin):
       return []
     with self.db.lock:
       can_call = self.guest_can_message_agents(self.db.conn, guest['id'])
-    leads = ({r['id']: r['lead'] for r in self.db.all(
-      'SELECT s.id, COALESCE(t.leader_principal_id, p.pm_principal_id) AS lead FROM (' + GUEST_CHATS + ') s '
-      'JOIN projects p ON p.id=s.project_id LEFT JOIN tasks t ON t.id=s.task_id', (guest['id'],))}
-      if can_call else {})
+      leads = ({r['id']: r['lead'] for r in self.db.conn.execute(
+        'SELECT s.id, COALESCE(t.leader_principal_id, p.pm_principal_id) AS lead FROM (' + GUEST_CHATS + ') s '
+        'JOIN projects p ON p.id=s.project_id LEFT JOIN tasks t ON t.id=s.task_id', (guest['id'],))}
+        if can_call else {})
+      allowed_leads = {
+        cid: lid for cid, lid in leads.items()
+        if lid is not None and guest_can_wake(self.db.conn, guest['id'], cid, lid)
+      }
     for conv in convs:
       # Pinning is an owner-only workspace preference; guests never render a Pinned group.
       conv['pinned'] = False
@@ -263,9 +455,10 @@ class GuestsMixin(GuestTokensMixin):
         continue
       conv['members'] = [guest_person(p) for p in conv['members'] if p['status'] == 'admitted']
       conv['guests'] = [guest_person(p) for p in (conv.get('guests') or ())]
+      lead_id = allowed_leads.get(conv['id'])
       conv['default_lead'] = (
-        next((p for p in conv['members'] if p['kind'] == 'agent' and p['id'] == leads.get(conv['id'])), None)
-        if can_call else None
+        next((p for p in conv['members'] if p['kind'] == 'agent' and p['id'] == lead_id), None)
+        if lead_id is not None else None
       )
     return convs
 
@@ -289,7 +482,9 @@ class GuestsMixin(GuestTokensMixin):
       return {
         'viewer': {'role': 'guest', 'principal_id': guest['id'], 'handle': guest['handle'],
                    'display_name': guest['display_name'], 'avatar': loads(guest['avatar']),
-                   'can_message_agents': self.guest_can_message_agents(self.db.conn, guest['id'])},
+                   'can_message_agents': self.guest_can_message_agents(self.db.conn, guest['id']),
+                   'can_create_live_widget': guest_live_widget_enabled(self.db.conn, guest),
+                   **guest_widget_edit_flags(self.db.conn, guest)},
         'guest_faces': self.guest_faces(guest['id']),
         'owner': {'id': owner['id'], 'handle': owner['handle'] or 'owner', 'kind': 'owner',
                   'display_name': owner['display_name'], 'avatar': loads(owner['avatar'])},
@@ -616,13 +811,30 @@ class GuestsMixin(GuestTokensMixin):
               'message': ('id', 'conversation_id', 'sender_id'), 'reaction': ('message_id', 'conversation_id'),
               'comment': ('op', 'thread_id', 'parent_message_id', 'conversation_id', 'dismissed', 'sender_id', 'message_id'),
               'widget': ('conversation_id', 'message_id', 'rev', 'ended', 'summary', 'bundle_sha256',
-                         'acked_actions', 'rejected_actions'),
-              'widget_chat': ('conversation_id', 'message_id', 'chat_id', 'sender', 'body', 'created_at'),
+                         'acked_actions', 'rejected_actions', 'author_principal_id', 'is_guest_author',
+                         'last_edited_by', 'last_edited_at', 'collaborators_changed',
+                         'bot', 'bot_event_seq', 'bot_lifecycle', 'quiet_actions', 'quiet_action_count', 'allow_collab_with_bot',
+                         'allow_guest_audio',
+                         'last_edited_by_kind', 'last_edited_by_bot_label', 'public'),
+              'widget_chat': ('conversation_id', 'message_id', 'chat_id', 'sender', 'sender_kind', 'bot_label', 'body', 'created_at'),
               'widget_action': ('conversation_id', 'message_id', 'action_message_id', 'action_id', 'status', 'rev'),
               'pin': ('action', 'conversation_id', 'message_id'),
               'project': ('id', 'project_id', 'task_id', 'action'), 'task_history': ('project_id', 'task_id'),
               'question': ('op', 'conversation_id', 'message_id', 'card_index', 'project_id')}
     safe = {k: data[k] for k in fields[kind] if k in data}
+    if kind == 'widget':
+      mask = for_viewer(self.db, guest)
+      if safe.get('last_edited_by'):
+        safe['last_edited_by'] = widget_person(self.db.conn, guest, safe['last_edited_by'])
+      if isinstance(safe.get('bot'), dict):
+        blabel = safe['bot'].get('label')
+        if mask is not None and isinstance(blabel, str):
+          blabel = mask.project(blabel, authored=True)
+        safe['bot'] = {'status': safe['bot'].get('status'), 'label': blabel}
+      if safe.get('last_edited_by_bot_label') and mask is not None:
+        safe['last_edited_by_bot_label'] = mask.project(safe['last_edited_by_bot_label'], authored=True)
+      if 'public' in safe and mask is not None and mask.project(safe['public'], authored=True) != safe['public']:
+        safe.pop('public', None)
     if kind == 'widget_chat':
       safe = project_widget_chat(self.db, guest, safe)
     if kind == 'message':
@@ -664,44 +876,240 @@ class GuestsMixin(GuestTokensMixin):
       raise ApiError(422, 'bad_expiry', 'expiry must be a future timestamp')
     return expires
 
+  @staticmethod
+  def _parse_pos_ids(raw, name):
+    if not isinstance(raw, list) or any(type(i) is not int or not 0 < i < 2**63 for i in raw):
+      raise ApiError(422, 'bad_assignment', f'{name} requires a list of positive IDs')
+    return sorted(set(raw))
+
+  @classmethod
+  def _parse_agent_ids(cls, c, raw):
+    ids = cls._parse_pos_ids(raw, 'agent_ids')
+    for aid in ids:
+      row = c.execute("SELECT 1 FROM principals WHERE id=? AND kind='agent' AND status='admitted'", (aid,)).fetchone()
+      if not row:
+        raise ApiError(422, 'bad_assignment', 'agent_ids must reference admitted agents')
+    return ids
+
+  @staticmethod
+  def _set_diff_agents(c, table, id_col, invite_id, scope_id, desired_agents):
+    existing = {r[0] for r in c.execute(
+      f'SELECT agent_id FROM {table} WHERE invite_id=? AND {id_col}=?', (invite_id, scope_id),
+    )}
+    for aid in sorted(existing - desired_agents):
+      c.execute(f'DELETE FROM {table} WHERE invite_id=? AND {id_col}=? AND agent_id=?', (invite_id, scope_id, aid))
+    for aid in sorted(desired_agents - existing):
+      c.execute(f'INSERT INTO {table}(invite_id, {id_col}, agent_id) VALUES (?,?,?)', (invite_id, scope_id, aid))
+
+  @staticmethod
+  def _edit_grant(item, *, task=False):
+    value = item.get('edit_widget_state')
+    if value is None and (task or 'edit_widget_state' not in item):
+      return None
+    if type(value) not in (int, bool) or value not in (0, 1):
+      raise ApiError(422, 'bad_assignment', 'invalid edit_widget_state')
+    return int(value)
+
   def _guest_assignments(self, c, invite_id, data):
-    for key, source, grants, column in (
-        ('project_ids', 'projects', 'guest_projects', 'project_id'),
-        ('task_ids', 'tasks', 'guest_tasks', 'task_id')):
-      if key not in data:
-        continue
-      ids = data[key]
-      if not isinstance(ids, list) or any(type(i) is not int or not 0 < i < 2**63 for i in ids):
-        raise ApiError(422, 'bad_assignment', f'{key} requires a list of IDs')
-      c.execute(f'DELETE FROM {grants} WHERE invite_id=?', (invite_id,))
-      for ident in set(ids):
-        if not c.execute(f'SELECT 1 FROM {source} WHERE id=?', (ident,)).fetchone():
-          raise ApiError(422, 'bad_assignment', f'unknown {column}')
-        c.execute(f'INSERT INTO {grants}(invite_id, {column}) VALUES (?,?)', (invite_id, ident))
+    if 'project_ids' in data and 'project_grants' in data:
+      raise ApiError(422, 'bad_assignment', 'provide project_ids or project_grants, not both')
+    if 'task_ids' in data and 'task_grants' in data:
+      raise ApiError(422, 'bad_assignment', 'provide task_ids or task_grants, not both')
+
+    if 'project_ids' in data:
+      desired = set(self._parse_pos_ids(data['project_ids'], 'project_ids'))
+      existing = {r[0] for r in c.execute('SELECT project_id FROM guest_projects WHERE invite_id=?', (invite_id,))}
+      for pid in sorted(existing - desired):
+        c.execute('DELETE FROM guest_projects WHERE invite_id=? AND project_id=?', (invite_id, pid))
+      for pid in sorted(desired - existing):
+        if not c.execute('SELECT 1 FROM projects WHERE id=?', (pid,)).fetchone():
+          raise ApiError(422, 'bad_assignment', 'unknown project_id')
+        c.execute("INSERT INTO guest_projects(invite_id, project_id, wake) VALUES (?, ?, 'all')", (invite_id, pid))
+    elif 'project_grants' in data:
+      grants = data['project_grants']
+      if not isinstance(grants, list):
+        raise ApiError(422, 'bad_assignment', 'project_grants must be a list')
+      existing = {r['project_id']: r['wake'] for r in c.execute(
+        'SELECT project_id, wake FROM guest_projects WHERE invite_id=?', (invite_id,))}
+      parsed = {}
+      for item in grants:
+        if not isinstance(item, dict) or (set(item) - {'project_id', 'wake', 'edit_widget_state', 'agent_ids'}) or 'project_id' not in item:
+          raise ApiError(422, 'bad_assignment', 'invalid project grant entry')
+        pid = item['project_id']
+        if type(pid) is not int or not 0 < pid < 2**63 or pid in parsed:
+          raise ApiError(422, 'bad_assignment', 'project_grants require unique positive project_id')
+        if not c.execute('SELECT 1 FROM projects WHERE id=?', (pid,)).fetchone():
+          raise ApiError(422, 'bad_assignment', 'unknown project_id')
+        wake = item['wake'] if 'wake' in item else existing.get(pid, 'all')
+        if wake not in ('all', 'listed', 'none'):
+          raise ApiError(422, 'bad_assignment', 'project wake must be all, listed, or none')
+        agents = self._parse_agent_ids(c, item['agent_ids']) if 'agent_ids' in item else None
+        if wake != 'listed' and agents:
+          raise ApiError(422, 'bad_assignment', 'agent_ids may only be set when wake is listed')
+        parsed[pid] = (wake, agents, self._edit_grant(item, task=False), 'edit_widget_state' in item)
+      for pid in sorted(set(existing) - set(parsed)):
+        c.execute('DELETE FROM guest_projects WHERE invite_id=? AND project_id=?', (invite_id, pid))
+      for pid in sorted(parsed):
+        wake, agents, edit, set_edit = parsed[pid]
+        if pid not in existing:
+          c.execute('INSERT INTO guest_projects(invite_id, project_id, wake) VALUES (?, ?, ?)', (invite_id, pid, wake))
+        elif wake != existing[pid]:
+          c.execute('UPDATE guest_projects SET wake=? WHERE invite_id=? AND project_id=?', (wake, invite_id, pid))
+        if set_edit:
+          c.execute('UPDATE guest_projects SET edit_widget_state=? WHERE invite_id=? AND project_id=?',
+                    (edit, invite_id, pid))
+        if wake != 'listed':
+          c.execute('DELETE FROM guest_project_agents WHERE invite_id=? AND project_id=?', (invite_id, pid))
+        elif agents is not None:
+          self._set_diff_agents(c, 'guest_project_agents', 'project_id', invite_id, pid, set(agents))
+
+    granted_projects = {r[0] for r in c.execute('SELECT project_id FROM guest_projects WHERE invite_id=?', (invite_id,))}
+    if 'task_ids' in data:
+      desired = set(self._parse_pos_ids(data['task_ids'], 'task_ids'))
+      existing_direct = {r[0] for r in c.execute(
+        "SELECT task_id FROM guest_tasks WHERE invite_id=? AND grant_mode!='inherit_restriction'", (invite_id,))}
+      existing_restrict = {r[0] for r in c.execute(
+        "SELECT task_id FROM guest_tasks WHERE invite_id=? AND grant_mode='inherit_restriction'", (invite_id,))}
+      for tid in sorted(existing_direct - desired):
+        c.execute('DELETE FROM guest_tasks WHERE invite_id=? AND task_id=?', (invite_id, tid))
+      for tid in sorted(desired - existing_direct):
+        trow = c.execute('SELECT id, project_id FROM tasks WHERE id=?', (tid,)).fetchone()
+        if not trow:
+          raise ApiError(422, 'bad_assignment', 'unknown task_id')
+        if tid in existing_restrict:
+          c.execute("UPDATE guest_tasks SET grant_mode='direct' WHERE invite_id=? AND task_id=?", (invite_id, tid))
+        else:
+          wake = 'inherit' if trow['project_id'] in granted_projects else 'all'
+          c.execute("INSERT INTO guest_tasks(invite_id, task_id, wake, grant_mode) VALUES (?, ?, ?, 'direct')",
+                    (invite_id, tid, wake))
+    elif 'task_grants' in data:
+      grants = data['task_grants']
+      if not isinstance(grants, list):
+        raise ApiError(422, 'bad_assignment', 'task_grants must be a list')
+      existing = {r['task_id']: r for r in c.execute(
+        'SELECT task_id, wake, grant_mode FROM guest_tasks WHERE invite_id=?', (invite_id,))}
+      parsed = {}
+      for item in grants:
+        if not isinstance(item, dict) or (set(item) - {'task_id', 'wake', 'edit_widget_state', 'agent_ids', 'grant_mode'}) or 'task_id' not in item:
+          raise ApiError(422, 'bad_assignment', 'invalid task grant entry')
+        tid = item['task_id']
+        if type(tid) is not int or not 0 < tid < 2**63 or tid in parsed:
+          raise ApiError(422, 'bad_assignment', 'task_grants require unique positive task_id')
+        trow = c.execute('SELECT id, project_id FROM tasks WHERE id=?', (tid,)).fetchone()
+        if not trow:
+          raise ApiError(422, 'bad_assignment', 'unknown task_id')
+        if 'grant_mode' in item:
+          grant_mode = item['grant_mode']
+          if grant_mode not in ('direct', 'inherit_restriction'):
+            raise ApiError(422, 'bad_assignment', 'grant_mode must be direct or inherit_restriction')
+          if grant_mode == 'inherit_restriction' and trow['project_id'] not in granted_projects:
+            raise ApiError(422, 'bad_assignment', 'inherit_restriction requires an active parent project grant')
+        elif tid in existing:
+          prev_mode = existing[tid]['grant_mode']
+          grant_mode = 'direct' if prev_mode == 'legacy_direct' and 'wake' in item else prev_mode
+        else:
+          grant_mode = 'direct'
+        wake = item['wake'] if 'wake' in item else (existing[tid]['wake'] if tid in existing else 'inherit')
+        if wake not in ('inherit', 'all', 'listed', 'none'):
+          raise ApiError(422, 'bad_assignment', 'task wake must be inherit, all, listed, or none')
+        agents = self._parse_agent_ids(c, item['agent_ids']) if 'agent_ids' in item else None
+        if wake != 'listed' and agents:
+          raise ApiError(422, 'bad_assignment', 'agent_ids may only be set when wake is listed')
+        parsed[tid] = (wake, grant_mode, agents, self._edit_grant(item, task=True), 'edit_widget_state' in item)
+      for tid in sorted(set(existing) - set(parsed)):
+        c.execute('DELETE FROM guest_tasks WHERE invite_id=? AND task_id=?', (invite_id, tid))
+      for tid in sorted(parsed):
+        wake, grant_mode, agents, edit, set_edit = parsed[tid]
+        if tid not in existing:
+          c.execute('INSERT INTO guest_tasks(invite_id, task_id, wake, grant_mode) VALUES (?, ?, ?, ?)',
+                    (invite_id, tid, wake, grant_mode))
+        elif wake != existing[tid]['wake'] or grant_mode != existing[tid]['grant_mode']:
+          c.execute('UPDATE guest_tasks SET wake=?, grant_mode=? WHERE invite_id=? AND task_id=?',
+                    (wake, grant_mode, invite_id, tid))
+        if set_edit:
+          c.execute('UPDATE guest_tasks SET edit_widget_state=? WHERE invite_id=? AND task_id=?',
+                    (edit, invite_id, tid))
+        if wake != 'listed':
+          c.execute('DELETE FROM guest_task_agents WHERE invite_id=? AND task_id=?', (invite_id, tid))
+        elif agents is not None:
+          self._set_diff_agents(c, 'guest_task_agents', 'task_id', invite_id, tid, set(agents))
+
+    c.execute(
+      "DELETE FROM guest_tasks WHERE invite_id=? AND grant_mode='inherit_restriction' "
+      'AND task_id NOT IN (SELECT t.id FROM tasks t JOIN guest_projects gp ON gp.project_id=t.project_id WHERE gp.invite_id=?)',
+      (invite_id, invite_id),
+    )
+
+  @staticmethod
+  def _guest_bool_field(data, key):
+    if key not in data:
+      return None
+    val = data[key]
+    if type(val) is not bool:
+      raise ApiError(422, 'bad_permission', f'{key} must be a boolean')
+    return val
 
   def _guest_permission(self, data):
-    if 'can_message_agents' not in data:
-      return None
-    val = data['can_message_agents']
-    if type(val) is not bool:
-      raise ApiError(422, 'bad_permission', 'can_message_agents must be a boolean')
-    return val
+    return self._guest_bool_field(data, 'can_message_agents')
+
+  @staticmethod
+  def _invite_grants_map(c, invite_ids):
+    proj_grants = {iid: [] for iid in invite_ids}
+    task_grants = {iid: [] for iid in invite_ids}
+    if not invite_ids:
+      return proj_grants, task_grants
+    marks = ','.join('?' * len(invite_ids))
+    ids = tuple(invite_ids)
+    p_agents = {}
+    for r in c.execute(
+      f'SELECT invite_id, project_id, agent_id FROM guest_project_agents WHERE invite_id IN ({marks}) '
+      'ORDER BY invite_id, project_id, agent_id', ids,
+    ):
+      p_agents.setdefault((r['invite_id'], r['project_id']), []).append(r['agent_id'])
+    for r in c.execute(
+      f'SELECT invite_id, project_id, wake, edit_widget_state FROM guest_projects WHERE invite_id IN ({marks}) '
+      'ORDER BY invite_id, project_id', ids,
+    ):
+      proj_grants[r['invite_id']].append({
+        'project_id': r['project_id'], 'wake': r['wake'], 'edit_widget_state': r['edit_widget_state'],
+        'agent_ids': p_agents.get((r['invite_id'], r['project_id']), []),
+      })
+    t_agents = {}
+    for r in c.execute(
+      f'SELECT invite_id, task_id, agent_id FROM guest_task_agents WHERE invite_id IN ({marks}) '
+      'ORDER BY invite_id, task_id, agent_id', ids,
+    ):
+      t_agents.setdefault((r['invite_id'], r['task_id']), []).append(r['agent_id'])
+    for r in c.execute(
+      f'SELECT gt.invite_id, gt.task_id, t.project_id, gt.wake, gt.grant_mode, gt.edit_widget_state FROM guest_tasks gt '
+      f'JOIN tasks t ON t.id=gt.task_id WHERE gt.invite_id IN ({marks}) ORDER BY gt.invite_id, gt.task_id', ids,
+    ):
+      task_grants[r['invite_id']].append({
+        'task_id': r['task_id'], 'project_id': r['project_id'], 'wake': r['wake'], 'edit_widget_state': r['edit_widget_state'],
+        'grant_mode': r['grant_mode'], 'agent_ids': t_agents.get((r['invite_id'], r['task_id']), []),
+      })
+    return proj_grants, task_grants
 
   def new_guest_invite(self, data):
     label = data.get('label', '')
     if not isinstance(label, str) or len(label.strip()) > 160:
       raise ApiError(422, 'bad_label', 'label must fit in 160 characters')
     can_message_agents = bool(self._guest_permission(data) or False)
+    can_create_live_widget = bool(self._guest_bool_field(data, 'can_create_live_widget') or False)
+    can_edit = bool(self._guest_bool_field(data, 'can_edit_widget_state'))
     expires = self._guest_expiry(data)
     code = security.new_token('lyra-guest')
     with self.db.tx() as c:
       iid = c.execute(
-        'INSERT INTO guest_invites(code_hash,label,created_at,expires_at,can_message_agents) VALUES (?,?,?,?,?)',
-        (security.token_hash(code), label.strip(), self.now(), expires, int(can_message_agents)),
+        'INSERT INTO guest_invites(code_hash,label,created_at,expires_at,can_message_agents,can_create_live_widget,can_edit_widget_state) '
+        'VALUES (?,?,?,?,?,?,?)',
+        (security.token_hash(code), label.strip(), self.now(), expires,
+         int(can_message_agents), int(can_create_live_widget), int(can_edit)),
       ).lastrowid
       self._guest_assignments(c, iid, data)
     return {'invite_id': iid, 'code': code, 'expires_at': expires,
-            'can_message_agents': can_message_agents}
+            'can_message_agents': can_message_agents, 'can_create_live_widget': can_create_live_widget,
+            'can_edit_widget_state': can_edit}
 
   def cancel_guest_invite(self, invite_id):
     with self.db.tx() as c:
@@ -714,29 +1122,48 @@ class GuestsMixin(GuestTokensMixin):
 
   def guest_accounts(self):
     with self.db.lock:
-      rows = self.db.all(
+      c = self.db.conn
+      rows = c.execute(
         'SELECT i.id AS invite_id,i.label,i.created_at,i.expires_at,i.redeemed_at,i.guest_id,'
-        'i.can_message_agents,u.username,u.status, '
+        'i.can_message_agents,i.can_create_live_widget,i.can_edit_widget_state,u.username,u.status, '
         "CASE WHEN u.status='disabled' THEN p.revoked_at END AS disabled_at "
         'FROM guest_invites i LEFT JOIN users u ON u.principal_id=i.guest_id '
-        'LEFT JOIN principals p ON p.id=i.guest_id ORDER BY i.id DESC')
+        'LEFT JOIN principals p ON p.id=i.guest_id ORDER BY i.id DESC').fetchall()
+      p_grants, t_grants = self._invite_grants_map(c, [r['invite_id'] for r in rows])
       items = {
         r['invite_id']: {
           **dict(r),
           'can_message_agents': bool(r['can_message_agents']),
+          'can_create_live_widget': bool(r['can_create_live_widget']),
+          'can_edit_widget_state': bool(r['can_edit_widget_state']),
           'project_ids': [], 'task_ids': [],
+          'project_grants': p_grants.get(r['invite_id'], []),
+          'task_grants': t_grants.get(r['invite_id'], []),
         }
         for r in rows
       }
-      for r in self.db.all('SELECT i.id, i.guest_id, t.ceiling, t.enabled, t.token_hash, '
-                           't.token_hash IS NOT NULL AS present, t.token_prefix, t.rotated_at, t.last_used_at '
-                           'FROM guest_invites i JOIN guest_tokens t ON t.principal_id=i.guest_id'):
-        items[r['id']].update(api_ceiling=r['ceiling'], token_enabled=bool(r['enabled']), has_token=bool(r['present']),
-                              token_prefix=r['token_prefix'], token_rotated_at=r['rotated_at'],
-                              token_last_used_at=self.guest_last_used_at(r['guest_id'], r['last_used_at'], r['token_hash']))
-      for table, column in (('guest_projects', 'project_id'), ('guest_tasks', 'task_id')):
-        for r in self.db.all(f'SELECT invite_id,{column} FROM {table} ORDER BY invite_id,{column}'):
-          items[r['invite_id']][column + 's'].append(r[column])
+      for r in c.execute('SELECT i.id, i.guest_id, t.ceiling, t.enabled, t.can_create_live_widget, t.can_edit_widget_state, t.token_hash, '
+                         't.token_hash IS NOT NULL AS present, t.token_prefix, t.rotated_at, t.last_used_at '
+                         'FROM guest_invites i JOIN guest_tokens t ON t.principal_id=i.guest_id'):
+        tok_live = bool(r['can_create_live_widget'])
+        items[r['id']].update(
+          api_ceiling=r['ceiling'], token_enabled=bool(r['enabled']), has_token=bool(r['present']),
+          token_can_create_live_widget=tok_live,
+          token_can_edit_widget_state=bool(r['can_edit_widget_state']),
+          effective_token_can_edit_widget_state=bool(
+            items[r['id']]['can_edit_widget_state'] and r['can_edit_widget_state'] and r['ceiling'] == 'read_post'
+          ),
+          effective_token_can_create_live_widget=bool(
+            items[r['id']]['can_create_live_widget'] and tok_live and r['ceiling'] == 'read_post'
+          ),
+          token_prefix=r['token_prefix'], token_rotated_at=r['rotated_at'],
+          token_last_used_at=self.guest_last_used_at(r['guest_id'], r['last_used_at'], r['token_hash']),
+        )
+      for r in c.execute('SELECT invite_id, project_id FROM guest_projects ORDER BY invite_id, project_id'):
+        items[r['invite_id']]['project_ids'].append(r['project_id'])
+      for r in c.execute("SELECT invite_id, task_id FROM guest_tasks WHERE grant_mode!='inherit_restriction' "
+                         'ORDER BY invite_id, task_id'):
+        items[r['invite_id']]['task_ids'].append(r['task_id'])
     return {'invites': [i for i in items.values() if i['guest_id'] is None],
             'guests': [i for i in items.values() if i['guest_id'] is not None]}
 
@@ -748,15 +1175,26 @@ class GuestsMixin(GuestTokensMixin):
     "LEFT JOIN guest_tokens t ON t.principal_id=i.guest_id ")
   _ACCOUNT_FIELDS = (
     "SELECT i.id AS invite_id,i.guest_id,i.label,u.username,u.status,i.can_message_agents, "
+    "i.can_create_live_widget, i.can_edit_widget_state, "
+    "COALESCE(t.can_edit_widget_state, 0) AS token_can_edit_widget_state, "
     "CASE WHEN u.status='disabled' THEN p.revoked_at END AS disabled_at, "
-    "o.origin AS trusted_origin,t.ceiling AS api_ceiling,t.token_hash IS NOT NULL AS has_token")
+    "o.origin AS trusted_origin,t.ceiling AS api_ceiling,t.token_hash IS NOT NULL AS has_token,"
+    "COALESCE(t.can_create_live_widget, 0) AS token_can_create_live_widget")
   _GRANT_COUNTS = (
     "(SELECT count(*) FROM guest_projects WHERE invite_id=i.id) AS project_count, "
-    "(SELECT count(*) FROM guest_tasks WHERE invite_id=i.id) AS task_count")
+    "(SELECT count(*) FROM guest_tasks WHERE invite_id=i.id AND grant_mode!='inherit_restriction') AS task_count")
 
   @staticmethod
   def _account_fields(row):
-    return dict(row, can_message_agents=bool(row['can_message_agents']), has_token=bool(row['has_token']),
+    return dict(row, can_message_agents=bool(row['can_message_agents']),
+                can_create_live_widget=bool(row['can_create_live_widget']),
+                token_can_create_live_widget=bool(row['token_can_create_live_widget']),
+                can_edit_widget_state=bool(row['can_edit_widget_state']),
+                token_can_edit_widget_state=bool(row['token_can_edit_widget_state']),
+                effective_token_can_edit_widget_state=bool(row['can_edit_widget_state'] and
+                                                         row['token_can_edit_widget_state'] and
+                                                         row['api_ceiling'] == 'read_post'),
+                has_token=bool(row['has_token']),
                 has_trusted_origin=row['trusted_origin'] is not None)
 
   def guest_account_page(self, page, limit, status, q):
@@ -778,8 +1216,10 @@ class GuestsMixin(GuestTokensMixin):
       sessions = self._shell_activity(c, {r['guest_id']: r['trusted_origin'] for r in rows})
       guests = [dict(self._account_fields(r), shell_session_count=sessions[r['guest_id']]['active_count'])
                 for r in rows]
-      invites = [dict(r, can_message_agents=bool(r['can_message_agents'])) for r in c.execute(
-        'SELECT i.id AS invite_id,i.label,i.created_at,i.expires_at,i.can_message_agents,' +
+      invites = [dict(r, can_message_agents=bool(r['can_message_agents']),
+                      can_edit_widget_state=bool(r['can_edit_widget_state']),
+                      can_create_live_widget=bool(r['can_create_live_widget'])) for r in c.execute(
+        'SELECT i.id AS invite_id,i.label,i.created_at,i.expires_at,i.can_message_agents,i.can_create_live_widget,i.can_edit_widget_state,' +
         self._GRANT_COUNTS + ' FROM guest_invites i WHERE i.guest_id IS NULL AND i.redeemed_at IS NULL '
         'AND i.expires_at>? ORDER BY i.id DESC', (self.now(),))]
     return {'guests': guests, 'invites': invites, 'page': page, 'limit': limit,
@@ -798,30 +1238,61 @@ class GuestsMixin(GuestTokensMixin):
         raise ApiError(404, 'no_guest', 'unknown guest')
       item = self._account_fields(row)
       item['token_enabled'] = bool(row['token_enabled'])
+      item['effective_token_can_create_live_widget'] = bool(
+        item['can_create_live_widget'] and item['token_can_create_live_widget'] and row['api_ceiling'] == 'read_post'
+      )
       digest = c.execute('SELECT token_hash FROM guest_tokens WHERE principal_id=?', (gid,)).fetchone()
       item['token_last_used_at'] = self.guest_last_used_at(gid, row['token_last_used_at'], digest[0] if digest else None)
       item['shell_sessions'] = self._shell_activity(c, {gid: row['trusted_origin']})[gid]
-      for table, col in (('guest_projects', 'project_id'), ('guest_tasks', 'task_id')):
-        item[col + 's'] = [r[0] for r in c.execute(
-          f'SELECT {col} FROM {table} WHERE invite_id=? ORDER BY {col}', (row['invite_id'],))]
+      item['project_ids'] = [r[0] for r in c.execute(
+        'SELECT project_id FROM guest_projects WHERE invite_id=? ORDER BY project_id', (row['invite_id'],))]
+      item['task_ids'] = [r[0] for r in c.execute(
+        "SELECT task_id FROM guest_tasks WHERE invite_id=? AND grant_mode!='inherit_restriction' ORDER BY task_id",
+        (row['invite_id'],))]
+      p_grants, t_grants = self._invite_grants_map(c, [row['invite_id']])
+      item['project_grants'] = p_grants.get(row['invite_id'], [])
+      item['task_grants'] = t_grants.get(row['invite_id'], [])
       return item
 
-  def _cancel_unclaimed_guest_deliveries(self, c, guest_id, now):
-    mids = [r[0] for r in c.execute(
-      "SELECT DISTINCT md.message_id FROM message_deliveries md "
-      "JOIN messages m ON m.id=md.message_id "
+  def _cancel_unclaimed_guest_deliveries(self, c, guest_id, now, *, only_disallowed=False):
+    rows = c.execute(
+      'SELECT md.id AS deliv_id, md.message_id, md.recipient_id, m.conversation_id, m.message_kind '
+      'FROM message_deliveries md JOIN messages m ON m.id=md.message_id '
       "WHERE m.sender_id=? AND md.state='waiting' AND md.lease_id IS NULL "
-      "ORDER BY md.message_id",
+      'ORDER BY md.message_id, md.id',
       (guest_id,),
-    ).fetchall()]
-    if not mids:
+    ).fetchall()
+    if only_disallowed:
+      rows = [
+        r for r in rows
+        if not self.guest_can_wake(c, guest_id, r['conversation_id'], r['recipient_id'], check_presence=False)
+      ]
+    if not rows:
       return
-    c.execute(
-      "DELETE FROM message_deliveries WHERE state='waiting' AND lease_id IS NULL "
-      "AND message_id IN (SELECT id FROM messages WHERE sender_id=?)",
-      (guest_id,),
-    )
-    for mid in mids:
+    handled_mids = []
+    for r in rows:
+      mid = r['message_id']
+      if r['message_kind'] == 'widget_action':
+        wa = c.execute(
+          "SELECT id, widget_message_id FROM widget_actions WHERE action_message_id=? AND status='pending'",
+          (mid,),
+        ).fetchone()
+        if wa is not None:
+          w = c.execute(
+            'SELECT w.*, m.conversation_id, m.body, p.handle, p.display_name FROM widget_states w '
+            'JOIN messages m ON m.id=w.message_id LEFT JOIN principals p ON p.id=w.controller_principal_id '
+            'WHERE w.message_id=?',
+            (wa['widget_message_id'],),
+          ).fetchone()
+          if w is not None:
+            receipt = self._resolve_widget_action(c, w, wa['id'], 'rejected', now,
+                                                  reason='Agent wakeup permission revoked')
+            self._action_event(c, w, receipt)
+            continue
+      c.execute('DELETE FROM message_deliveries WHERE id=?', (r['deliv_id'],))
+      if mid not in handled_mids:
+        handled_mids.append(mid)
+    for mid in handled_mids:
       rem = c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? LIMIT 1', (mid,)).fetchone()
       if rem:
         self._sync_group_message_state(c, mid, now)
@@ -831,7 +1302,7 @@ class GuestsMixin(GuestTokensMixin):
         continue
       c.execute(
         "UPDATE messages SET state='delivered', state_reason=NULL, delivered_at=COALESCE(delivered_at, ?) "
-        "WHERE id=?",
+        'WHERE id=?',
         (now, mid),
       )
       self.events.append(
@@ -842,36 +1313,92 @@ class GuestsMixin(GuestTokensMixin):
 
   def change_guest_assignments(self, guest_id, data):
     perm = self._guest_permission(data)
+    live_widget = self._guest_bool_field(data, 'can_create_live_widget')
+    token_live_widget = self._guest_bool_field(data, 'token_can_create_live_widget')
+    edit = self._guest_bool_field(data, 'can_edit_widget_state')
+    token_edit = self._guest_bool_field(data, 'token_can_edit_widget_state')
     revoked = None
     transaction = self.guest_origin_transaction if 'trusted_origin' in data else self.db.tx
     with transaction() as c:
-      row = c.execute('SELECT id, can_message_agents FROM guest_invites WHERE guest_id=?', (guest_id,)).fetchone()
+      row = c.execute(
+        'SELECT id, can_message_agents, can_create_live_widget FROM guest_invites WHERE guest_id=?',
+        (guest_id,),
+      ).fetchone()
       if not row:
         raise ApiError(404, 'no_guest', 'unknown guest')
       if 'trusted_origin' in data:
         revoked = self._set_guest_origin(c, guest_id, data['trusted_origin'])
-      scope_changed = ('project_ids' in data) or ('task_ids' in data)
+      scope_changed = any(k in data for k in ('project_ids', 'task_ids', 'project_grants', 'task_grants'))
       before = self._affected_guest_peers(c, guest_id) if scope_changed else set()
+      tok_before = c.execute('SELECT ceiling, can_create_live_widget FROM guest_tokens WHERE principal_id=?',
+                             (guest_id,)).fetchone()
+      prev_token_live = bool(tok_before['can_create_live_widget']) if tok_before else False
+      owner_id = self.owner_principal()['id']
       if 'api_ceiling' in data:
-        self._guest_ceiling(c, guest_id, data['api_ceiling'], self.owner_principal()['id'])
-      if perm is not None:
-        prev = bool(row['can_message_agents'])
-        if perm != prev:
-          c.execute('UPDATE guest_invites SET can_message_agents=? WHERE id=?', (int(perm), row['id']))
-          if prev and not perm:
-            self._cancel_unclaimed_guest_deliveries(c, guest_id, self.now())
+        self._guest_ceiling(c, guest_id, data['api_ceiling'], owner_id)
+      tok_after = c.execute('SELECT ceiling, can_create_live_widget FROM guest_tokens WHERE principal_id=?',
+                            (guest_id,)).fetchone()
+      eff_ceiling = tok_after['ceiling'] if tok_after else 'read_only'
+      if edit is not None:
+        c.execute('UPDATE guest_invites SET can_edit_widget_state=? WHERE id=?', (int(edit), row['id']))
+      if token_edit is not None:
+        if token_edit and (not tok_after or eff_ceiling == 'disabled'):
+          raise ApiError(422, 'bad_permission', 'cannot enable widget edits while API access is disabled')
+        c.execute('UPDATE guest_tokens SET can_edit_widget_state=?, updated_at=?, updated_by_principal_id=? '
+                  'WHERE principal_id=?', (int(token_edit), self.now(), owner_id, guest_id))
+      if token_live_widget is not None:
+        if token_live_widget and eff_ceiling == 'disabled':
+          raise ApiError(422, 'bad_permission', 'cannot enable live widgets while API ceiling is disabled')
+        c.execute(
+          'UPDATE guest_tokens SET can_create_live_widget=?, updated_at=?, updated_by_principal_id=? WHERE principal_id=?',
+          (int(token_live_widget), self.now(), owner_id, guest_id),
+        )
+      prev_perm = bool(row['can_message_agents'])
+      if perm is not None and perm != prev_perm:
+        c.execute('UPDATE guest_invites SET can_message_agents=? WHERE id=?', (int(perm), row['id']))
+      prev_live = bool(row['can_create_live_widget'])
+      if live_widget is not None and live_widget != prev_live:
+        c.execute('UPDATE guest_invites SET can_create_live_widget=? WHERE id=?', (int(live_widget), row['id']))
       self._guest_assignments(c, row['id'], data)
+      now = self.now()
+      lost_perm = prev_perm and perm is False
+      lost_live = prev_live and live_widget is False
+      lost_tok_live = prev_token_live and token_live_widget is False
+      if lost_perm or lost_live:
+        self._end_guest_live_widgets(c, guest_id, now, reason='Guest live widget permission revoked')
+      else:
+        if lost_tok_live:
+          self._end_guest_live_widgets(c, guest_id, now, token_only=True,
+                                       reason='Guest token live widget permission revoked')
+        if scope_changed:
+          self._end_guest_live_widgets(
+            c, guest_id, now,
+            should_end=lambda w: (
+              not guest_chat_allowed(c, guest_id, w['conversation_id'])
+              or w['controller_principal_id'] is None
+              or not self.guest_can_wake(c, guest_id, w['conversation_id'], w['controller_principal_id'],
+                                         check_presence=False)
+            ),
+            reason='Controller wakeup permission revoked',
+          )
+      if lost_perm:
+        self._cancel_unclaimed_guest_deliveries(c, guest_id, now, only_disallowed=False)
+      elif scope_changed:
+        self._cancel_unclaimed_guest_deliveries(c, guest_id, now, only_disallowed=True)
       if scope_changed:
-        c.execute('DELETE FROM widget_private_states WHERE principal_id=? AND message_id IN '
-                  '(SELECT id FROM messages WHERE conversation_id NOT IN (' + GUEST_CONVS + '))',
-                  (guest_id, guest_id, guest_id))
+        lost_scope = ('principal_id=? AND message_id IN '
+                      '(SELECT id FROM messages WHERE conversation_id NOT IN (' + GUEST_CONVS + '))')
+        args = (guest_id, guest_id, guest_id)
+        c.execute('DELETE FROM widget_private_states WHERE ' + lost_scope, args)
+        c.execute("DELETE FROM widget_collaborators WHERE effect='allow' AND " + lost_scope, args)
       after = self._affected_guest_peers(c, guest_id) if scope_changed else set()
       targets = sorted({guest_id} | before | after) if scope_changed else [guest_id]
       for gid in targets:
         self.events.append(c, 'guest_scope', guest_id=gid)
     self._clear_shell_touches(revoked)
     self.events.notify()
-    if revoked is not None or 'api_ceiling' in data:
+    if (revoked is not None or 'api_ceiling' in data or live_widget is not None or token_live_widget is not None
+        or edit is not None or token_edit is not None):
       self.events.notify_sessions()
     return {'updated': True}
 
@@ -894,16 +1421,30 @@ class GuestsMixin(GuestTokensMixin):
       if not u:
         raise ApiError(404, 'no_guest', 'unknown guest')
       before = self._affected_guest_peers(c, guest_id)
+      now = self.now()
+      self._end_guest_live_widgets(c, guest_id, now, reason='Guest disabled')
+      # Keep denies so reactivation cannot grant access through Everyone.
+      c.execute("DELETE FROM widget_collaborators WHERE principal_id=? AND effect='allow'", (guest_id,))
+      for row in c.execute(
+          'SELECT a.id, w.message_id, w.rev, m.conversation_id '
+          'FROM widget_actions a JOIN widget_states w ON w.message_id=a.widget_message_id '
+          'JOIN messages m ON m.id=w.message_id '
+          "WHERE a.actor_principal_id=? AND a.status='pending' ORDER BY a.id",
+          (guest_id,),
+      ).fetchall():
+        receipt = self._resolve_widget_action(c, row, row['id'], 'rejected', now, reason='Guest disabled')
+        self._action_event(c, row, receipt)
       self._clear_guest_token(c, guest_id, self.owner_principal()['id'])
       c.execute("UPDATE users SET status='disabled' WHERE id=?", (u['id'],))
       c.execute("UPDATE principals SET status='revoked',revoked_at=COALESCE(revoked_at,?) WHERE id=?",
-                (self.now(), guest_id))
+                (now, guest_id))
       hashes = [r[0] for r in c.execute('SELECT id_hash FROM web_sessions WHERE user_id=?', (u['id'],)).fetchall()]
       c.execute('DELETE FROM web_sessions WHERE user_id=?', (u['id'],))
       c.execute('DELETE FROM guest_reset_codes WHERE user_id=?', (u['id'],))
       for gid in sorted({guest_id} | before):
         self.events.append(c, 'guest_scope', guest_id=gid)
     self._clear_shell_touches(hashes)
+    self._drop_audio_sessions_for_viewer(guest_id, reason='viewer_revoked')
     self.events.notify()
     self.events.notify_sessions()       # Task #259 B: open streams re-check the session now
     return {'disabled': True}

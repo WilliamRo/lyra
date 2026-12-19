@@ -4,24 +4,56 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
 import tempfile
+import threading
+import time
 import zlib
 
 from .events import ApiError
-from .guest_redact import reject_secrets
+from .guest_redact import for_viewer, mask_credentials, reject_secrets
 from .registry import can_read_all
-from .guests import (guest_one_way, human_dm_peer_status, is_active_human, project_widget_chat,
-                     require_agent_guest_scope)
+from .guests import (guest_one_way, guest_widget_edit_reason, human_dm_peer_status, is_active_human,
+                     project_widget_chat, require_agent_guest_scope, visible_widget_org_ids, widget_person)
+from .progress import GRANTED_CHATS
+from .security import LoginThrottle, new_token, token_hash
 
 HTML_LIMIT = 256 * 1024
 GZIP_LIMIT = 128 * 1024
 DAY = 86400
+EDIT_FIELDS = frozenset(('public', 'summary', 'title', 'chat'))
+CONTROLLER_FIELDS = frozenset(('ended', 'private_states', 'ack_actions', 'reject_actions', 'upload_id', 'html',
+                               'allow_collab_with_bot'))
+EDITOR_COLUMNS = ('ed.handle AS ed_handle,ed.display_name AS ed_display_name,ed.kind AS ed_kind,'
+                  'w.last_edited_by_principal_id,w.last_edited_at,'
+                  'w.last_edited_by_kind,w.last_edited_by_bot_token_id,w.last_edited_by_bot_label,')
 META = ('mode', 'title', 'summary', 'height_hint', 'rev', 'ended_at', 'updated_at')
 RECEIPT = ('id', 'widget_message_id', 'action_message_id', 'action', 'status', 'reason',
            'expected_rev', 'client_action_id', 'applied_rev', 'created_at', 'resolved_at')
+BOT_SCOPES = ('read_state', 'write_public', 'write_private', 'checkpoint', 'consume_actions',
+              'widget_chat', 'wake_agents', 'escalate_actions', 'audio_source')
+BOT_SCOPE_COLS = tuple('scope_' + s for s in BOT_SCOPES)
+BOT_FORBIDDEN_FIELDS = frozenset(('html', 'upload_id', 'bundle_sha256', 'ended', 'allow_guest_audio'))
+BOT_WAKE_REASONS = frozenset(('your_turn', 'input_needed', 'state_changed'))
+BOT_DEFAULT_TTL = 4 * 3600
+BOT_AGENT_MAX_TTL = 24 * 3600
+BOT_OWNER_MAX_TTL = 7 * DAY
+BOT_MIN_TTL = 60
+BOT_OFFLINE_SECONDS = 60.0
+BOT_LEASE_SECONDS = 30.0
+BOT_CLAIM_MAX_WAIT = 25.0
+BOT_CLAIM_BATCH = 16
+BOT_MAX_ORG_POLLS = 20
+BOT_CHECKPOINT_LIMIT = 32 * 1024
+BOT_WAKE_RATE_PER_MIN = 6
+BOT_WRITE_BURST = 5.0
+BOT_WRITE_RATE = 1.0
+BOT_ZERO_POLL_MAX = 60
+BOT_ZERO_POLL_WINDOW = 10.0
+BOT_OFFLINE_REASON = "The widget's bot is offline"
 
 
 def _fields(data, allowed):
@@ -97,15 +129,128 @@ def _write_bundle(path, data):
     Path(tmp.name).unlink(missing_ok=True)
 
 
-def _metadata(w):
+def _person_meta(w, prefix, id_col):
+  pid = w[id_col]
+  if pid is None:
+    return None
+  return {'id': pid, 'handle': w[prefix + '_handle'], 'display_name': w[prefix + '_display_name'],
+          'kind': w[prefix + '_kind']}
+
+
+def _bot_status(bot, w, now):
+  if bot is None:
+    return None
+  if bot['revoked_at'] is not None:
+    return 'expired' if (bot['revoked_reason'] == 'expired' and w is not None and not w['ended']) else None
+  if bot['expires_at'] <= now:
+    return 'expired'
+  ref = bot['last_seen_at'] if bot['last_seen_at'] is not None else bot['created_at']
+  if (bot['scope_consume_actions'] or bot['scope_audio_source']) and (now - ref) > BOT_OFFLINE_SECONDS:
+    return 'offline'
+  return 'active'
+
+
+def _bot_view(bot, w, now, *, admin=False):
+  status = _bot_status(bot, w, now)
+  if status is None:
+    return None
+  if not admin:
+    return {'status': status, 'label': bot['label']}
+  return {
+    'id': bot['id'],
+    'label': bot['label'],
+    'status': status,
+    'delivery_mode': bot['delivery_mode'],
+    'expires_at': bot['expires_at'],
+    'last_seen_at': bot['last_seen_at'],
+    'token_prefix': bot['token_prefix'],
+    'scopes': {s: bool(bot['scope_' + s]) for s in BOT_SCOPES},
+  }
+
+
+def _canonical_json(value):
+  return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'), sort_keys=True)
+
+
+def _widget_editor_fields(w):
+  ed_kind = w['last_edited_by_kind']
+  ed_bot_label = w['last_edited_by_bot_label']
+  if ed_kind == 'bot':
+    bl = ed_bot_label or 'Widget Bot'
+    editor = {'kind': 'bot', 'label': bl, 'display_name': bl}
+  else:
+    editor = _person_meta(w, 'ed', 'last_edited_by_principal_id')
+  return dict(
+    last_edited_by=editor,
+    last_edited_by_kind=ed_kind,
+    last_edited_by_bot_label=ed_bot_label,
+    last_edited_at=w['last_edited_at'],
+  )
+
+
+def _quiet_count_fields(c, w):
+  if not w['quiet_actions']:
+    return {}
+  n = c.execute(
+    "SELECT COUNT(*) FROM widget_actions WHERE widget_message_id=? AND status IN ('pending','applied')",
+    (w['message_id'],),
+  ).fetchone()[0]
+  return {'quiet_action_count': int(n)}
+
+
+def _bot_event_seq(c, mid):
+  return int(c.execute(
+    "SELECT COALESCE(MAX(id), 0) FROM widget_bot_events "
+    "WHERE widget_message_id=? AND event_kind != 'action_provenance'",
+    (mid,),
+  ).fetchone()[0])
+
+
+def _metadata(w, editor):
   controller = None
   if w['controller_principal_id'] is not None:
     controller = dict(id=w['controller_principal_id'], handle=w['handle'], display_name=w['display_name'])
-  return dict({k: w[k] for k in META}, ended=bool(w['ended']), controller=controller)
+  keys = w.keys()
+  oc_id = w['original_creator_principal_id'] if 'original_creator_principal_id' in keys else None
+  au_id = w['author_principal_id'] if 'author_principal_id' in keys else None
+  au_kind = w['au_kind'] if 'au_kind' in keys else None
+  quiet_actions = bool(w['quiet_actions']) if 'quiet_actions' in keys else False
+  allow_collab = bool(w['allow_collab_with_bot']) if 'allow_collab_with_bot' in keys else False
+  allow_guest_audio = bool(w['allow_guest_audio']) if 'allow_guest_audio' in keys else False
+  ed_kind = w['last_edited_by_kind'] if 'last_edited_by_kind' in keys else None
+  ed_bot_label = w['last_edited_by_bot_label'] if 'last_edited_by_bot_label' in keys else None
+  return dict(
+    {k: w[k] for k in META},
+    ended=bool(w['ended']),
+    controller=controller,
+    original_creator_principal_id=oc_id,
+    author_principal_id=au_id,
+    original_creator=_person_meta(w, 'oc', 'original_creator_principal_id') if oc_id is not None else None,
+    author=_person_meta(w, 'au', 'author_principal_id') if au_id is not None else None,
+    is_guest_author=(au_kind == 'guest'),
+    quiet_actions=quiet_actions,
+    allow_collab_with_bot=allow_collab,
+    allow_guest_audio=allow_guest_audio,
+    last_edited_by=editor,
+    last_edited_by_kind=ed_kind,
+    last_edited_by_bot_label=ed_bot_label,
+    last_edited_at=w['last_edited_at'],
+  )
 
 
-def _receipt(row):
-  return {k: row[k] for k in RECEIPT} if row else None
+def _receipt(row, *, bot_label=None):
+  if not row:
+    return None
+  out = {k: row[k] for k in RECEIPT}
+  keys = row.keys()
+  if 'authority' in keys and row['authority'] == 'guest':
+    out['authority'] = 'guest'
+  if 'delivery_target' in keys:
+    waiting_bot = (row['status'] == 'pending' and row['delivery_target'] == 'bot')
+    out['waiting_for_bot'] = waiting_bot
+    if waiting_bot and bot_label:
+      out['bot_label'] = bot_label
+  return out
 
 
 def _expect(w, data):
@@ -128,31 +273,510 @@ def _chat_digest(body):
 
 
 class WidgetsMixin:
+  def _init_widgets(self):
+    self._widget_bot_lock = threading.Lock()
+    self._widget_bot_cv = threading.Condition(self._widget_bot_lock)
+    self._widget_bot_polls = set()
+    self._widget_bot_write_buckets = {}
+    self._widget_bot_zero_polls = {}
+    self._widget_bot_ip_throttle = LoginThrottle(max_failures=12, window_sec=60, clock=self.now)
+    self._widget_bot_stopping = False
+
+  def _widget_bot_notify(self):
+    with self._widget_bot_lock:
+      self._widget_bot_cv.notify_all()
+
+  @staticmethod
+  def _active_bot_for_widget(c, mid):
+    return c.execute(
+      'SELECT * FROM widget_bot_tokens WHERE widget_message_id=? AND revoked_at IS NULL '
+      'ORDER BY id DESC LIMIT 1', (mid,),
+    ).fetchone()
+
+  @staticmethod
+  def _latest_bot_for_widget(c, mid):
+    return c.execute(
+      'SELECT * FROM widget_bot_tokens WHERE widget_message_id=? ORDER BY id DESC LIMIT 1', (mid,),
+    ).fetchone()
+
+  def _widget_row(self, c, mid):
+    return c.execute(
+      'SELECT ' + EDITOR_COLUMNS + 'w.*, m.conversation_id,m.body,p.handle,p.display_name,'
+      'oc.handle AS oc_handle,oc.display_name AS oc_display_name,oc.kind AS oc_kind,'
+      'au.handle AS au_handle,au.display_name AS au_display_name,au.kind AS au_kind '
+      'FROM widget_states w '
+      'JOIN messages m ON m.id=w.message_id '
+      'LEFT JOIN principals p ON p.id=w.controller_principal_id '
+      'LEFT JOIN principals ed ON ed.id=w.last_edited_by_principal_id '
+      'LEFT JOIN principals oc ON oc.id=w.original_creator_principal_id '
+      'LEFT JOIN principals au ON au.id=w.author_principal_id '
+      'WHERE w.message_id=?', (_id(mid),),
+    ).fetchone()
+
+  def _conv_writable_for_bot(self, c, cid):
+    conv = c.execute('SELECT * FROM conversations WHERE id=?', (cid,)).fetchone()
+    if not conv:
+      return False
+    if conv['project_id'] is not None:
+      proj = c.execute('SELECT status FROM projects WHERE id=?', (conv['project_id'],)).fetchone()
+      if not proj or proj['status'] == 'archived':
+        return False
+    if conv['kind'] == 'human_dm':
+      peers = c.execute('SELECT p.* FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id '
+                        'WHERE cm.conversation_id=?', (cid,)).fetchall()
+      if len(peers) != 2 or any(not is_active_human(c, p) for p in peers):
+        return False
+    elif conv['kind'] == 'agent_guest':
+      agent = c.execute("SELECT p.* FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id "
+                        "WHERE cm.conversation_id=? AND p.kind='agent'", (cid,)).fetchone()
+      guest = c.execute("SELECT p.* FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id "
+                        "WHERE cm.conversation_id=? AND p.kind='guest'", (cid,)).fetchone()
+      if not agent or not guest:
+        return False
+      try:
+        require_agent_guest_scope(c, agent, guest, existing=True)
+      except ApiError:
+        return False
+    return True
+
+  @staticmethod
+  def _bot_action_reject_reason(reason):
+    return {
+      'expired': 'Widget bot expired',
+      'widget_ended': 'Widget ended',
+      'bot_offline': BOT_OFFLINE_REASON,
+      'replaced': "The widget's bot was replaced",
+      'revoked_by_owner': "The widget's bot was revoked",
+      'revoked_by_controller': "The widget's bot was revoked",
+      'bundle_swapped': "The widget's bundle changed",
+      'controller_reassigned': 'Widget controller changed',
+      'controller_unavailable': 'Widget controller is unavailable',
+      'controller_removed': 'Widget controller left the conversation',
+      'issuer_revoked': 'Widget bot issuer is no longer admitted',
+      'issuer_removed': 'Widget bot issuer left the conversation',
+      'principal_revoked': "The widget's bot was revoked",
+      'conversation_archived': 'Conversation archived',
+      'conversation_unwritable': 'Conversation is read-only',
+      'guest_authored': 'Widget became Guest-authored',
+      'widget_deleted': 'Widget deleted',
+    }.get(reason, "The widget's bot was revoked")
+
+  def _settle_bot_pending_actions_in_tx(self, c, w, bot_id, now, *, reason):
+    mid = w['message_id']
+    rows = c.execute(
+      "SELECT id FROM widget_actions WHERE widget_message_id=? AND status='pending' "
+      "AND (delivery_target='bot' OR claimed_by_bot_id=?)",
+      (mid, bot_id),
+    ).fetchall()
+    rejected = []
+    for row in rows:
+      receipt = self._resolve_widget_action(c, w, row[0], 'rejected', now, reason=reason)
+      self._action_event(c, w, receipt)
+      rejected.append(row[0])
+    return rejected
+
+  def _cancel_waiting_bot_wakes_in_tx(self, c, bot_id, now, *, reason):
+    wake_mids = [r[0] for r in c.execute(
+      'SELECT wake_message_id FROM widget_bot_wakes WHERE bot_token_id=? AND wake_message_id IS NOT NULL',
+      (bot_id,),
+    ).fetchall()]
+    for wmid in wake_mids:
+      if c.execute(
+          "UPDATE message_deliveries SET state='cancelled', state_reason=?, cancelled_at=?, "
+          "lease_id=NULL, lease_until=NULL WHERE message_id=? AND state='waiting'",
+          (reason, now, wmid),
+      ).rowcount:
+        self._sync_group_message_state(c, wmid, now)
+      else:
+        c.execute(
+          "UPDATE messages SET state='cancelled', state_reason=?, cancelled_at=?, "
+          "lease_id=NULL, lease_until=NULL WHERE id=? AND state='waiting'",
+          (reason, now, wmid),
+        )
+
+  def _revoke_widget_bot_in_tx(self, c, w, bot, now, *, reason, purge_checkpoint=False, emit_event=True):
+    cur = c.execute(
+      'UPDATE widget_bot_tokens SET revoked_at=?, revoked_reason=? WHERE id=? AND revoked_at IS NULL',
+      (now, reason, bot['id']),
+    )
+    if cur.rowcount == 0:
+      return []
+    rejected = []
+    if w is not None:
+      rejected = self._settle_bot_pending_actions_in_tx(
+        c, w, bot['id'], now, reason=self._bot_action_reject_reason(reason),
+      )
+      if purge_checkpoint or reason == 'widget_ended':
+        c.execute('DELETE FROM widget_bot_checkpoints WHERE widget_message_id=?', (w['message_id'],))
+      if reason in ('widget_ended', 'conversation_archived', 'principal_revoked', 'controller_reassigned',
+                    'controller_removed', 'conversation_unwritable', 'guest_authored'):
+        self._cancel_waiting_bot_wakes_in_tx(c, bot['id'], now, reason=self._bot_action_reject_reason(reason))
+      c.execute(
+        'INSERT INTO widget_bot_events(widget_message_id,bot_token_id,bot_label,event_kind,detail_json,created_at) '
+        'VALUES(?,?,?,?,?,?)',
+        (w['message_id'], bot['id'], bot['label'], 'revoked',
+         json.dumps({'reason': reason, 'rejected_actions': rejected}), now),
+      )
+      dropped_audio = self._drop_audio_sessions_for_bot(bot['id'], reason=reason, record=False)
+      if dropped_audio:
+        self._record_audio_audits_in_tx(c, dropped_audio, now)
+      if emit_event:
+        bot_proj = {'status': 'expired', 'label': bot['label']} if (reason == 'expired' and not w['ended']) else None
+        self.events.append(
+          c, 'widget', conversation_id=w['conversation_id'], message_id=w['message_id'],
+          rev=w['rev'], ended=bool(w['ended']), summary=w['summary'], bundle_sha256=w['bundle_sha256'],
+          acked_actions=[], rejected_actions=rejected,
+          author_principal_id=w['author_principal_id'], is_guest_author=(w['au_kind'] == 'guest'),
+          **_widget_editor_fields(w),
+          **_quiet_count_fields(c, w),
+          bot_event_seq=_bot_event_seq(c, w['message_id']),
+          bot_lifecycle=True,
+          bot=bot_proj, quiet_actions=bool(w['quiet_actions']),
+          allow_collab_with_bot=bool(w['allow_collab_with_bot']),
+        )
+    return rejected
+
+  def _revoke_widget_bots_for_principal_in_tx(self, c, pid, now, *, reason='principal_revoked'):
+    bots = c.execute(
+      'SELECT * FROM widget_bot_tokens WHERE revoked_at IS NULL '
+      'AND (controller_principal_id=? OR issued_by=?)',
+      (pid, pid),
+    ).fetchall()
+    for bot in bots:
+      w = self._widget_row(c, bot['widget_message_id'])
+      self._revoke_widget_bot_in_tx(c, w, bot, now, reason=reason)
+
+  def _revoke_widget_bots_for_removed_members_in_tx(self, c, cid, removed_ids, now):
+    if not removed_ids:
+      return
+    marks = ','.join('?' * len(removed_ids))
+    bots = c.execute(
+      'SELECT bt.* FROM widget_bot_tokens bt JOIN messages m ON m.id=bt.widget_message_id '
+      f'WHERE bt.revoked_at IS NULL AND m.conversation_id=? '
+      f'AND (bt.controller_principal_id IN ({marks}) OR bt.issued_by IN ({marks}))',
+      (cid, *removed_ids, *removed_ids),
+    ).fetchall()
+    removed_set = set(removed_ids)
+    for bot in bots:
+      w = self._widget_row(c, bot['widget_message_id'])
+      reason = 'controller_removed' if bot['controller_principal_id'] in removed_set else 'issuer_removed'
+      self._revoke_widget_bot_in_tx(c, w, bot, now, reason=reason)
+
+  def _revoke_widget_bots_for_project_in_tx(self, c, project_id, now, *, reason='conversation_archived'):
+    bots = c.execute(
+      'SELECT bt.* FROM widget_bot_tokens bt '
+      'JOIN messages m ON m.id=bt.widget_message_id '
+      'JOIN conversations cv ON cv.id=m.conversation_id '
+      'WHERE bt.revoked_at IS NULL AND cv.project_id=?',
+      (project_id,),
+    ).fetchall()
+    for bot in bots:
+      w = self._widget_row(c, bot['widget_message_id'])
+      self._revoke_widget_bot_in_tx(c, w, bot, now, reason=reason)
+
+  def _bot_liveness_failure_reason(self, c, bot, w, now):
+    if w is None:
+      return 'widget_deleted'
+    if bot['expires_at'] <= now:
+      return 'expired'
+    if w['mode'] != 'live' or w['ended']:
+      return 'widget_ended'
+    if w['au_kind'] == 'guest':
+      return 'guest_authored'
+    if w['controller_principal_id'] != bot['controller_principal_id']:
+      return 'controller_reassigned'
+    if not self._admitted_agent_member(c, w['conversation_id'], w['controller_principal_id']):
+      return 'controller_unavailable'
+    issuer = self._principal(c, bot['issued_by'])
+    if not issuer or issuer['status'] != 'admitted':
+      return 'issuer_revoked'
+    if issuer['kind'] == 'agent' and not self._is_member(c, w['conversation_id'], issuer['id']):
+      return 'issuer_removed'
+    if not self._conv_writable_for_bot(c, w['conversation_id']):
+      return 'conversation_unwritable'
+    return None
+
+  def _ensure_bot_live(self, bot_id, *, expected_mid=None, require_scope=None):
+    now = self.now()
+    revoked = False
+    err = None
+    bot_dict = None
+    with self.db.tx() as c:
+      bot = c.execute('SELECT * FROM widget_bot_tokens WHERE id=?', (bot_id,)).fetchone()
+      if not bot or bot['revoked_at'] is not None:
+        err = ApiError(401, 'invalid_bot_token', 'invalid or revoked widget bot token')
+      else:
+        w = self._widget_row(c, bot['widget_message_id'])
+        reason = self._bot_liveness_failure_reason(c, bot, w, now)
+        if reason is not None:
+          self._revoke_widget_bot_in_tx(c, w, bot, now, reason=reason, purge_checkpoint=(reason == 'widget_ended'))
+          revoked = True
+          err = ApiError(401, 'invalid_bot_token', 'widget bot token is no longer active')
+        else:
+          bot_dict = dict(bot)
+    if revoked:
+      self.events.notify()
+      self._widget_bot_notify()
+    if err is not None:
+      raise err
+    if expected_mid is not None and int(expected_mid) != bot_dict['widget_message_id']:
+      raise ApiError(403, 'bot_widget_mismatch', 'widget bot credential is bound to a different widget')
+    if require_scope is not None and not bot_dict.get('scope_' + require_scope):
+      raise ApiError(403, 'bot_scope_missing', f'widget bot lacks required scope: {require_scope}',
+                     scope=require_scope)
+    return bot_dict
+
+  def _check_bot_live_in_tx(self, c, bot_id, mid, now):
+    cur_bot = c.execute('SELECT * FROM widget_bot_tokens WHERE id=?', (bot_id,)).fetchone()
+    if not cur_bot or cur_bot['revoked_at'] is not None:
+      return None, None, False
+    w = self._widget_row(c, mid)
+    reason = self._bot_liveness_failure_reason(c, cur_bot, w, now)
+    if reason is not None:
+      self._revoke_widget_bot_in_tx(c, w, cur_bot, now, reason=reason, purge_checkpoint=(reason == 'widget_ended'))
+      return None, None, True
+    return cur_bot, w, False
+
+  def _touch_bot_seen_in_tx(self, c, w, cur_bot, now, *, emit_reconnect=True):
+    was_offline = (_bot_status(cur_bot, w, now) == 'offline')
+    c.execute('UPDATE widget_bot_tokens SET last_seen_at=? WHERE id=?', (now, cur_bot['id']))
+    if was_offline and emit_reconnect:
+      c.execute(
+        'INSERT INTO widget_bot_events(widget_message_id,bot_token_id,bot_label,event_kind,detail_json,created_at) '
+        'VALUES(?,?,?,?,?,?)',
+        (w['message_id'], cur_bot['id'], cur_bot['label'], 'reconnected', '{}', now),
+      )
+      self.events.append(
+        c, 'widget', conversation_id=w['conversation_id'], message_id=w['message_id'],
+        rev=w['rev'], ended=bool(w['ended']), summary=w['summary'], bundle_sha256=w['bundle_sha256'],
+        acked_actions=[], rejected_actions=[],
+        author_principal_id=w['author_principal_id'], is_guest_author=(w['au_kind'] == 'guest'),
+        **_widget_editor_fields(w),
+        **_quiet_count_fields(c, w),
+        bot_event_seq=_bot_event_seq(c, w['message_id']),
+        bot_lifecycle=True,
+        bot={'status': 'active', 'label': cur_bot['label']},
+        quiet_actions=bool(w['quiet_actions']), allow_collab_with_bot=bool(w['allow_collab_with_bot']),
+      )
+      return True
+    return False
+
+  def _charge_bot_write(self, mid):
+    now = self.now()
+    with self._widget_bot_lock:
+      tokens, last_ts = self._widget_bot_write_buckets.get(mid, (BOT_WRITE_BURST, now))
+      tokens = min(BOT_WRITE_BURST, tokens + max(0.0, now - last_ts) * BOT_WRITE_RATE)
+      if tokens < 1.0:
+        raise ApiError(429, 'bot_write_rate', 'widget bot write rate limit exceeded',
+                       retry_after=max(1, math.ceil(1.0 - tokens)))
+      self._widget_bot_write_buckets[mid] = (tokens - 1.0, now)
+
+  def _charge_zero_wait_poll(self, bot_id):
+    now = self.now()
+    with self._widget_bot_lock:
+      hist = [t for t in self._widget_bot_zero_polls.get(bot_id, []) if now - t < BOT_ZERO_POLL_WINDOW]
+      if len(hist) >= BOT_ZERO_POLL_MAX:
+        raise ApiError(429, 'bot_poll_rate', 'too many immediate claim polls', retry_after=2)
+      hist.append(now)
+      self._widget_bot_zero_polls[bot_id] = hist
+
+  def _convert_bot_action_to_controller_in_tx(self, c, w, a, now, *, source='widget_action',
+                                              require_wake=True):
+    mid, cid, ctrl = w['message_id'], w['conversation_id'], w['controller_principal_id']
+    if not self._admitted_agent_member(c, cid, ctrl):
+      if require_wake:
+        raise ApiError(409, 'controller_unavailable')
+      receipt = self._resolve_widget_action(c, w, a['id'], 'rejected', now,
+                                            reason='Widget controller is unavailable')
+      self._action_event(c, w, receipt)
+      return receipt, False
+    guest_authority = (a['authority'] == 'guest' or w['au_kind'] == 'guest')
+    if guest_authority and not self._controller_supports_guest_widgets(c, ctrl, now):
+      if require_wake:
+        raise ApiError(409, 'controller_unavailable')
+      receipt = self._resolve_widget_action(c, w, a['id'], 'rejected', now,
+                                            reason='Widget controller is unavailable')
+      self._action_event(c, w, receipt)
+      return receipt, False
+    actor_p = self._principal(c, a['actor_principal_id'])
+    if not actor_p or actor_p['status'] != 'admitted':
+      if require_wake:
+        raise ApiError(403, 'not_member')
+      receipt = self._resolve_widget_action(c, w, a['id'], 'rejected', now,
+                                            reason='Action actor is unavailable')
+      self._action_event(c, w, receipt)
+      return receipt, False
+    if actor_p['kind'] == 'guest' and not self.guest_can_wake(c, actor_p['id'], cid, ctrl):
+      if require_wake:
+        raise ApiError(403, 'guest_agent_disabled')
+      receipt = self._resolve_widget_action(c, w, a['id'], 'rejected', now,
+                                            reason='Agent wakeup permission revoked')
+      self._action_event(c, w, receipt)
+      return receipt, False
+    if guest_authority:
+      prov = self._load_action_provenance_in_tx(c, mid, a['id'])
+      if prov is None and a['authority'] == 'guest' and actor_p['kind'] != 'guest' and w['au_kind'] != 'guest':
+        if require_wake:
+          raise ApiError(403, 'guest_agent_disabled')
+        receipt = self._resolve_widget_action(c, w, a['id'], 'rejected', now,
+                                              reason='Agent wakeup permission revoked')
+        self._action_event(c, w, receipt)
+        return receipt, False
+      stored_origins = set(prov['guest_origins']) if prov is not None else set()
+      stored_wake_revs = set(prov['wake_revs']) if prov is not None else set()
+      live_origins = self._widget_guest_origins_in_tx(
+        c, w, bot_id=a['claimed_by_bot_id'], revs={w['rev'], a['expected_rev'], *stored_wake_revs},
+      )
+      for gid in sorted(stored_origins | live_origins):
+        if not self.guest_can_wake(c, gid, cid, ctrl):
+          if require_wake:
+            raise ApiError(403, 'guest_agent_disabled')
+          receipt = self._resolve_widget_action(c, w, a['id'], 'rejected', now,
+                                                reason='Agent wakeup permission revoked')
+          self._action_event(c, w, receipt)
+          return receipt, False
+    eff_authority = ('guest' if (actor_p['kind'] == 'guest' or guest_authority) else None)
+    if a['quiet']:
+      body = f"Widget #{mid} quiet action #{a['id']} at rev {a['expected_rev']}"
+    else:
+      body = f"Widget #{mid} action {a['id']} from principal {a['actor_principal_id']} at rev {a['expected_rev']}: {a['action']}"
+    eff_source = 'guest_api' if actor_p['kind'] == 'guest' else 'human'
+    msg = c.execute(
+      'INSERT INTO messages(conversation_id,sender_id,recipient_id,body,mode,priority,state,created_at,'
+      "message_kind,widget_message_id,source) VALUES(?,?,?,?,'queue',0,'waiting',?,'widget_action',?,?)",
+      (cid, a['actor_principal_id'], ctrl, body, now, mid, eff_source),
+    ).lastrowid
+    c.execute(
+      "UPDATE widget_actions SET delivery_target='controller',claimed_by_bot_id=NULL,lease_until=NULL,"
+      'action_message_id=?,authority=? WHERE id=?',
+      (msg, eff_authority, a['id']),
+    )
+    c.execute('INSERT INTO message_deliveries(message_id,recipient_id,created_at) VALUES(?,?,?)', (msg, ctrl, now))
+    updated = c.execute('SELECT * FROM widget_actions WHERE id=?', (a['id'],)).fetchone()
+    receipt = _receipt(updated)
+    self._action_event(c, w, receipt)
+    return receipt, True
+
   def _widget_views(self, rows, viewer, c):
-    """Two bounded queries, neither reads payload_json or state_json."""
+    """Batch widgets, visible guest editors and receipts without reading private state."""
     out = {}
     pid = viewer['id'] if viewer is not None else None
-    for w in self._batched(
-        'SELECT w.message_id,w.bundle_sha256,w.controller_principal_id,w.ended,'
-        + ','.join('w.' + k for k in META) + ',p.handle,p.display_name,s.principal_id AS mine,'
-        + ','.join('a.' + k for k in RECEIPT) + ' FROM widget_states w '
+    is_owner = viewer is not None and (viewer['kind'] if 'kind' in viewer.keys() else None) == 'owner'
+    now = self.now()
+    widgets = self._batched(
+        'SELECT ' + EDITOR_COLUMNS + 'w.message_id,w.bundle_sha256,w.controller_principal_id,w.ended,'
+        'w.original_creator_principal_id,w.author_principal_id,w.quiet_actions,w.allow_collab_with_bot,w.allow_guest_audio,'
+        + ','.join('w.' + k for k in META) + ',p.handle,p.display_name,'
+        'oc.handle AS oc_handle,oc.display_name AS oc_display_name,oc.kind AS oc_kind,'
+        'au.handle AS au_handle,au.display_name AS au_display_name,au.kind AS au_kind,'
+        's.principal_id AS mine,'
+        + ','.join('a.' + k for k in RECEIPT) + ',a.authority,a.delivery_target FROM widget_states w '
         'LEFT JOIN principals p ON p.id=w.controller_principal_id '
+        'LEFT JOIN principals ed ON ed.id=w.last_edited_by_principal_id '
+        'LEFT JOIN principals oc ON oc.id=w.original_creator_principal_id '
+        'LEFT JOIN principals au ON au.id=w.author_principal_id '
         'LEFT JOIN widget_private_states s ON s.message_id=w.message_id AND s.principal_id=? '
         'LEFT JOIN widget_actions a ON a.id=(SELECT id FROM widget_actions '
         'WHERE widget_message_id=w.message_id AND actor_principal_id=? ORDER BY id DESC LIMIT 1) '
         'WHERE w.message_id IN ({marks})',
-        [i for i, m in rows.items() if m['message_kind'] == 'widget'], head=(pid, pid), c=c):
-      out[w['message_id']] = {'widget': dict(_metadata(w), bundle_sha256=w['bundle_sha256'],
-                                             has_private=w['mine'] is not None,
-                                             pending_action=_receipt(w) if w['id'] else None)}
+        [i for i, m in rows.items() if m['message_kind'] == 'widget'], head=(pid, pid), c=c)
+    widget_ids = [w['message_id'] for w in widgets]
+    bot_by_mid = {}
+    for b in self._batched(
+        'SELECT * FROM widget_bot_tokens bt WHERE bt.id IN ('
+        'SELECT MAX(id) FROM widget_bot_tokens WHERE widget_message_id IN ({marks}) GROUP BY widget_message_id)',
+        widget_ids, c=c):
+      bot_by_mid[b['widget_message_id']] = b
+    quiet_counts = {}
+    quiet_mids = [w['message_id'] for w in widgets if w['quiet_actions']]
+    for qrow in self._batched(
+        "SELECT widget_message_id, COUNT(*) AS n FROM widget_actions "
+        "WHERE widget_message_id IN ({marks}) AND status IN ('pending','applied') GROUP BY widget_message_id",
+        quiet_mids, c=c):
+      quiet_counts[qrow['widget_message_id']] = int(qrow['n'])
+    bot_event_seqs = {}
+    for srow in self._batched(
+        'SELECT widget_message_id, MAX(id) AS seq FROM widget_bot_events '
+        "WHERE widget_message_id IN ({marks}) AND event_kind != 'action_provenance' GROUP BY widget_message_id",
+        widget_ids, c=c):
+      bot_event_seqs[srow['widget_message_id']] = int(srow['seq'])
+    guest = for_viewer(self.db, viewer) is not None
+    if guest:
+      # Check current membership once per page, including historical editors.
+      org_ids = [w['last_edited_by_principal_id'] for w in widgets
+                 if w['last_edited_by_kind'] != 'bot' and w['ed_kind'] in ('agent', 'owner')]
+      peers = [w['last_edited_by_principal_id'] for w in widgets
+               if w['last_edited_by_kind'] != 'bot' and w['ed_kind'] == 'guest'
+               and w['last_edited_by_principal_id'] != pid]
+      visible = {pid}
+      if peers or org_ids:
+        with self.db.read() as snapshot:
+          visible.update(visible_widget_org_ids(c or snapshot, pid, org_ids))
+          visible.update(k for k, scopes in self._shared_scopes_map(c or snapshot, viewer, peers).items() if scopes)
+    for w in widgets:
+      mid = w['message_id']
+      if w['last_edited_by_kind'] == 'bot':
+        bl = w['last_edited_by_bot_label'] or 'Widget Bot'
+        editor = {'kind': 'bot', 'label': bl, 'display_name': bl}
+      else:
+        editor = _person_meta(w, 'ed', 'last_edited_by_principal_id')
+        if guest and editor and editor['id'] not in visible:
+          editor = {'display_name': 'Member'}
+      has_private = False if w['au_kind'] == 'guest' else (w['mine'] is not None)
+      bot_row = bot_by_mid.get(mid)
+      admin_view = is_owner or (pid is not None and pid == w['controller_principal_id'])
+      bot_proj = _bot_view(bot_row, w, now, admin=admin_view)
+      bot_label = bot_proj['label'] if bot_proj else None
+      rec = _receipt(w, bot_label=bot_label) if w['id'] else None
+      wv = dict(_metadata(w, editor), bundle_sha256=w['bundle_sha256'],
+                has_private=has_private, pending_action=rec, bot=bot_proj,
+                bot_event_seq=bot_event_seqs.get(mid, 0))
+      if w['quiet_actions']:
+        wv['quiet_action_count'] = quiet_counts.get(mid, 0)
+        wv['my_last_action'] = rec
+      out[mid] = {'widget': wv}
+    action_msg_ids = [i for i, m in rows.items() if m['message_kind'] == 'widget_action']
     for a in self._batched(
         'SELECT a.id,a.action_message_id,a.widget_message_id,a.action,a.status,a.reason,a.created_at,'
-        'p.id AS actor,p.handle,p.display_name FROM widget_actions a JOIN principals p ON p.id=a.actor_principal_id '
+        'a.authority,a.quiet,a.actor_principal_id,ws.controller_principal_id,'
+        'p.id AS actor,p.handle,p.display_name FROM widget_actions a '
+        'JOIN widget_states ws ON ws.message_id=a.widget_message_id '
+        'JOIN principals p ON p.id=a.actor_principal_id '
         'WHERE a.action_message_id IN ({marks})',
-        [i for i, m in rows.items() if m['message_kind'] == 'widget_action'], c=c):
-      audit = {k: a[k] for k in ('id', 'widget_message_id', 'action', 'status', 'reason', 'created_at')}
-      audit['actor'] = dict(id=a['actor'], handle=a['handle'], display_name=a['display_name'])
-      out[a['action_message_id']] = dict(widget_action=audit, widget_message_id=a['widget_message_id'])
+        action_msg_ids, c=c):
+      can_see_detail = (not a['quiet']) or (pid is not None and pid in (a['controller_principal_id'], a['actor_principal_id']))
+      if can_see_detail:
+        audit = {k: a[k] for k in ('id', 'widget_message_id', 'action', 'status', 'reason', 'created_at')}
+        audit['actor'] = dict(id=a['actor'], handle=a['handle'], display_name=a['display_name'])
+      else:
+        audit = dict(id=a['id'], widget_message_id=a['widget_message_id'], status=a['status'],
+                     created_at=a['created_at'], quiet=True)
+      if a['authority'] == 'guest':
+        audit['authority'] = 'guest'
+        out[a['action_message_id']] = dict(widget_action=audit, widget_message_id=a['widget_message_id'],
+                                           authority='guest')
+      else:
+        out[a['action_message_id']] = dict(widget_action=audit, widget_message_id=a['widget_message_id'])
+    for wb in self._batched(
+        'SELECT wb.*, m.conversation_id, ws.summary '
+        'FROM widget_bot_wakes wb JOIN messages m ON m.id=wb.widget_message_id '
+        'JOIN widget_states ws ON ws.message_id=wb.widget_message_id '
+        'WHERE wb.wake_message_id IN ({marks})',
+        action_msg_ids, c=c):
+      out[wb['wake_message_id']] = {
+        'widget_message_id': wb['widget_message_id'],
+        'authority': 'guest',
+        'widget_bot_wake': {
+          'id': wb['id'],
+          'widget_message_id': wb['widget_message_id'],
+          'conversation_id': wb['conversation_id'],
+          'rev': wb['rev'],
+          'bot_id': wb['bot_token_id'],
+          'bot_label': wb['bot_label'],
+          'reason': wb['reason'],
+          'summary': wb['summary'],
+        },
+      }
     return out
 
   def _widget_access(self, c, actor, cid, *, post=False, include_all=False):
@@ -194,8 +818,15 @@ class WidgetsMixin:
     return conv
 
   def _widget(self, c, actor, mid, *, post=False, controller=False, include_all=False):
-    w = c.execute('SELECT w.*, m.conversation_id,m.body,p.handle,p.display_name FROM widget_states w '
-                  'JOIN messages m ON m.id=w.message_id LEFT JOIN principals p ON p.id=w.controller_principal_id '
+    w = c.execute('SELECT ' + EDITOR_COLUMNS + 'w.*, m.conversation_id,m.body,p.handle,p.display_name,'
+                  'oc.handle AS oc_handle,oc.display_name AS oc_display_name,oc.kind AS oc_kind,'
+                  'au.handle AS au_handle,au.display_name AS au_display_name,au.kind AS au_kind '
+                  'FROM widget_states w '
+                  'JOIN messages m ON m.id=w.message_id '
+                  'LEFT JOIN principals p ON p.id=w.controller_principal_id '
+                  'LEFT JOIN principals ed ON ed.id=w.last_edited_by_principal_id '
+                  'LEFT JOIN principals oc ON oc.id=w.original_creator_principal_id '
+                  'LEFT JOIN principals au ON au.id=w.author_principal_id '
                   'WHERE w.message_id=?', (_id(mid),)).fetchone()
     if not w:
       raise ApiError(404, 'no_widget')
@@ -292,15 +923,39 @@ class WidgetsMixin:
     with self.db.read() as c:
       w = self._widget(c, actor, mid, include_all=include_all)
       pid = actor['id']
-      mine = c.execute('SELECT state_json FROM widget_private_states WHERE message_id=? AND principal_id=?',
-                       (mid, pid)).fetchone()
+      now = self.now()
+      mine = None if w['au_kind'] == 'guest' else c.execute(
+        'SELECT state_json FROM widget_private_states WHERE message_id=? AND principal_id=?',
+        (mid, pid)).fetchone()
       last = c.execute('SELECT * FROM widget_actions WHERE widget_message_id=? AND actor_principal_id=? '
                        'ORDER BY id DESC LIMIT 1', (mid, pid)).fetchone()
       viewer = {k: actor[k] for k in ('id', 'handle', 'display_name', 'kind')}
       viewer['is_controller'] = w['controller_principal_id'] == pid
-      return dict(_metadata(w), message_id=mid, bundle_sha256=w['bundle_sha256'], viewer=viewer,
-                  recent_chat=self._chat_page(c, actor, w, None, 20), public=json.loads(w['public_json']),
-                  private=json.loads(mine[0]) if mine else None, my_action=_receipt(last))
+      live = w['mode'] == 'live'
+      manage = (live and (viewer['is_controller'] or actor['kind'] == 'owner')
+                and self._can_chat(c, w['conversation_id'], actor))
+      edit = live and not w['ended'] and self._widget_edit_allowed(c, actor, w)
+      if w['last_edited_by_kind'] == 'bot':
+        bl = w['last_edited_by_bot_label'] or 'Widget Bot'
+        editor = {'kind': 'bot', 'label': bl, 'display_name': bl}
+      else:
+        editor = widget_person(c, actor, _person_meta(w, 'ed', 'last_edited_by_principal_id'))
+      bot_row = self._latest_bot_for_widget(c, mid)
+      admin_view = (actor['kind'] == 'owner') or viewer['is_controller']
+      bot_proj = _bot_view(bot_row, w, now, admin=admin_view)
+      rec = _receipt(last, bot_label=bot_proj['label'] if bot_proj else None)
+      out = dict(_metadata(w, editor), message_id=mid, bundle_sha256=w['bundle_sha256'], viewer=viewer,
+                 can_edit_state=edit, can_manage_collaborators=manage, can_view_audit=live,
+                 recent_chat=self._chat_page(c, actor, w, None, 20), public=json.loads(w['public_json']),
+                 private=json.loads(mine[0]) if mine else None, my_action=rec, bot=bot_proj,
+                 bot_event_seq=_bot_event_seq(c, mid))
+      if w['quiet_actions']:
+        out['quiet_action_count'] = int(c.execute(
+          "SELECT COUNT(*) FROM widget_actions WHERE widget_message_id=? AND status IN ('pending','applied')",
+          (mid,),
+        ).fetchone()[0])
+        out['my_last_action'] = rec
+      return out
 
   def _chat_page(self, c, actor, w, after_id, limit):
     if w['mode'] != 'live':
@@ -308,16 +963,27 @@ class WidgetsMixin:
     # With no cursor, start at the tail. Explicit cursors page forward without skipping rows.
     order = 'DESC' if after_id is None else 'ASC'
     rows = c.execute('SELECT m.*,p.handle,p.display_name,p.kind FROM widget_chat_messages m '
-                     'JOIN principals p ON p.id=m.sender_principal_id WHERE m.widget_message_id=? AND m.id>? '
+                     'LEFT JOIN principals p ON p.id=m.sender_principal_id WHERE m.widget_message_id=? AND m.id>? '
                      f'ORDER BY m.id {order} LIMIT ?', (w['message_id'], after_id or 0, limit)).fetchall()
     if after_id is None:
       rows.reverse()
     messages = []
+    is_guest = actor['kind'] == 'guest'
     for row in rows:
-      sender = dict(id=row['sender_principal_id'], handle=row['handle'], display_name=row['display_name'],
-                    kind=row['kind'])
-      item = dict(id=row['id'], widget_message_id=w['message_id'], sender=sender, body=row['body'],
-                  created_at=row['created_at'])
+      if row['sender_kind'] == 'bot':
+        bl = row['bot_label'] or 'Widget Bot'
+        sender = {'kind': 'bot', 'label': bl, 'display_name': bl}
+        if not is_guest:
+          sender['bot_token_id'] = row['bot_token_id']
+          if row['display_name']:
+            sender['issuer_display_name'] = row['display_name']
+        item = dict(id=row['id'], widget_message_id=w['message_id'], sender=sender,
+                    sender_kind='bot', bot_label=bl, body=row['body'], created_at=row['created_at'])
+      else:
+        sender = dict(id=row['sender_principal_id'], handle=row['handle'], display_name=row['display_name'],
+                      kind=row['kind'])
+        item = dict(id=row['id'], widget_message_id=w['message_id'], sender=sender,
+                    body=row['body'], created_at=row['created_at'])
       messages.append(project_widget_chat(self.db, actor, item))
     return messages
 
@@ -393,20 +1059,108 @@ class WidgetsMixin:
     if size > 32768:
       raise ApiError(413, 'widget_state_too_large')
 
-  def send_widget(self, actor, cid, data):
-    _fields(data, 'upload_id html mode title summary height_hint body controller_principal_id public private_states client_msg_id')
+  def _append_bot_widget_chat(self, c, w, bot, body, now):
+    if w['mode'] != 'live':
+      raise ApiError(409, 'widget_not_live')
+    if w['ended']:
+      raise ApiError(409, 'widget_ended')
+    mid, cid, ctrl = w['message_id'], w['conversation_id'], w['controller_principal_id']
+    chat_id = c.execute(
+      'INSERT INTO widget_chat_messages(widget_message_id,sender_principal_id,body,created_at,'
+      "sender_kind,bot_token_id,bot_label) VALUES(?,?,?,?,'bot',?,?)",
+      (mid, ctrl, body, now, bot['id'], bot['label']),
+    ).lastrowid
+    c.execute('DELETE FROM widget_chat_messages WHERE widget_message_id=? AND id<=('
+              'SELECT id FROM widget_chat_messages WHERE widget_message_id=? ORDER BY id DESC LIMIT 1 OFFSET 100)',
+              (mid, mid))
+    issuer = c.execute('SELECT display_name FROM principals WHERE id=?', (ctrl,)).fetchone()
+    sender = {'kind': 'bot', 'label': bot['label'], 'display_name': bot['label'], 'bot_token_id': bot['id']}
+    if issuer and issuer['display_name']:
+      sender['issuer_display_name'] = issuer['display_name']
+    self.events.append(c, 'widget_chat', conversation_id=cid, message_id=mid, chat_id=chat_id,
+                       sender=sender, sender_kind='bot', bot_label=bot['label'], body=body, created_at=now)
+    return dict(id=chat_id, widget_message_id=mid, sender=sender, sender_kind='bot',
+                bot_label=bot['label'], body=body, created_at=now)
+
+  def _end_guest_live_widgets(self, c, guest_id, now, *, token_only=False, should_end=None,
+                              reason='Guest access revoked'):
+    sql = ('SELECT ' + EDITOR_COLUMNS + 'w.*, m.conversation_id, m.body, p.handle, p.display_name, '
+           'au.kind AS au_kind '
+           'FROM widget_states w JOIN messages m ON m.id=w.message_id '
+           'LEFT JOIN principals p ON p.id=w.controller_principal_id '
+           'LEFT JOIN principals ed ON ed.id=w.last_edited_by_principal_id '
+           'LEFT JOIN principals au ON au.id=w.author_principal_id '
+           "WHERE w.mode='live' AND w.ended=0 AND w.original_creator_principal_id=?")
+    if token_only:
+      sql += ' AND w.created_via_token=1'
+    sql += ' ORDER BY w.message_id'
+    ended_ids = []
+    for w in c.execute(sql, (guest_id,)).fetchall():
+      if should_end is not None and not should_end(w):
+        continue
+      mid, cid = w['message_id'], w['conversation_id']
+      new_rev = w['rev'] + 1
+      c.execute('DELETE FROM widget_private_states WHERE message_id=?', (mid,))
+      c.execute('DELETE FROM widget_bot_checkpoints WHERE widget_message_id=?', (mid,))
+      active_bot = self._active_bot_for_widget(c, mid)
+      if active_bot is not None:
+        self._revoke_widget_bot_in_tx(c, w, active_bot, now, reason='widget_ended',
+                                      purge_checkpoint=True, emit_event=False)
+      rejected = []
+      for row in c.execute("SELECT id FROM widget_actions WHERE widget_message_id=? AND status='pending'", (mid,)).fetchall():
+        receipt = self._resolve_widget_action(c, w, row[0], 'rejected', now, reason=reason)
+        self._action_event(c, w, receipt, rev=new_rev)
+        rejected.append(row[0])
+      if c.execute("DELETE FROM message_deliveries WHERE message_id=? AND state='waiting' AND lease_id IS NULL",
+                   (mid,)).rowcount:
+        if c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? LIMIT 1', (mid,)).fetchone():
+          self._sync_group_message_state(c, mid, now)
+        else:
+          c.execute(
+            "UPDATE messages SET state='delivered', state_reason=NULL, delivered_at=COALESCE(delivered_at, ?) "
+            'WHERE id=?',
+            (now, mid),
+          )
+          self.events.append(
+            c, 'message_state', id=mid, state='delivered', reason=None,
+            conversation_id=cid, recipient_ids=[],
+          )
+      c.execute('UPDATE widget_states SET ended=1,ended_at=?,rev=?,updated_at=? WHERE message_id=?',
+                (now, new_rev, now, mid))
+      self.events.append(c, 'widget', conversation_id=cid, message_id=mid, rev=new_rev, ended=True,
+                         summary=w['summary'], bundle_sha256=w['bundle_sha256'],
+                         acked_actions=[], rejected_actions=rejected,
+                         author_principal_id=w['author_principal_id'],
+                         last_edited_by=_person_meta(w, 'ed', 'last_edited_by_principal_id'),
+                         last_edited_at=w['last_edited_at'],
+                         is_guest_author=(w['au_kind'] == 'guest'),
+                         bot_event_seq=_bot_event_seq(c, mid))
+      ended_ids.append(mid)
+    return ended_ids
+
+  def send_widget(self, actor, cid, data, *, source=None):
+    _fields(data, 'upload_id html mode title summary height_hint body controller_principal_id public '
+                  'private_states client_msg_id quiet_actions allow_collab_with_bot')
     mode = data.get('mode')
     ctrl = data.get('controller_principal_id')
     guest = actor['kind'] == 'guest'
-    if guest and (mode == 'live' or ctrl is not None or 'private_states' in data):
-      raise ApiError(403, 'guest_static_only')
-    if mode == 'static' and data.get('private_states'):
-      raise ApiError(422, 'static_private_states')
-    if mode == 'live':
-      if ctrl is None and actor['kind'] == 'agent':
-        ctrl = actor['id']
-      _id(ctrl)
-    elif mode != 'static' or ctrl is not None:
+    quiet_actions = data.get('quiet_actions', False)
+    allow_collab = data.get('allow_collab_with_bot', False)
+    if type(quiet_actions) is not bool or type(allow_collab) is not bool:
+      raise ApiError(422, 'bad_widget')
+    if guest and 'private_states' in data:
+      raise ApiError(403, 'guest_private_states_forbidden', 'private_states are forbidden on Guest-authored widgets')
+    if mode == 'static':
+      if ctrl is not None:
+        raise ApiError(422, 'bad_widget_mode')
+      if data.get('private_states'):
+        raise ApiError(422, 'static_private_states')
+    elif mode == 'live':
+      if not guest:
+        if ctrl is None and actor['kind'] == 'agent':
+          ctrl = actor['id']
+        _id(ctrl)
+    else:
       raise ApiError(422, 'bad_widget_mode')
     if ('html' in data) == ('upload_id' in data):
       raise ApiError(422, 'choose_widget_bundle')
@@ -423,6 +1177,9 @@ class WidgetsMixin:
     fallback = (body + '\n\n' if body.strip() else '') + summary
     public = _json(data.get('public', {}), 16384)
     key = _text(data['client_msg_id'], 64, 'client_msg_id') if 'client_msg_id' in data else None
+    actor_keys = actor.keys()
+    via_token = int(guest and 'guest_digest' in actor_keys and 'shell_session_hash' not in actor_keys)
+    src = source or ('guest_api' if guest else 'human')
     with self.db.tx() as c:
       self._widget_access(c, actor, cid, post=True)
       now = self.now()
@@ -447,7 +1204,31 @@ class WidgetsMixin:
             if saved != {pid: v for pid, v in private.items() if v is not None}:
               raise ApiError(409, 'client_msg_id_conflict')
           return {'message': self.message_view(dup['id'], c=c, viewer=actor), 'duplicate': True}
-      if ctrl and not self._admitted_agent_member(c, cid, ctrl):
+      ctrl_member = None
+      if guest and mode == 'live':
+        if not self.guest_can_create_live_widget(c, actor, cid):
+          raise ApiError(403, 'guest_live_widget_disabled', 'live widget creation is disabled')
+        if ctrl is None:
+          raise ApiError(422, 'controller_required', 'controller_principal_id is required for live widgets')
+        _id(ctrl)
+        ctrl_row = self._principal(c, ctrl)
+        if ctrl_row and ctrl_row['kind'] == 'guest':
+          raise ApiError(403, 'guest_controller_forbidden', 'a Guest cannot be controller')
+        ctrl_member = self._admitted_agent_member(c, cid, ctrl)
+        if not ctrl_member:
+          raise ApiError(422, 'bad_controller')
+        if not self.guest_can_wake(c, actor['id'], cid, ctrl):
+          raise ApiError(403, 'guest_agent_disabled', 'controller cannot be woken by this Guest')
+        if not self._controller_supports_guest_widgets(c, ctrl, now):
+          raise ApiError(409, 'controller_unavailable', 'controller does not support guest widgets')
+        open_count = c.execute(
+          'SELECT COUNT(*) FROM widget_states w JOIN messages m ON m.id=w.message_id '
+          "WHERE m.conversation_id=? AND w.mode='live' AND w.ended=0 AND w.original_creator_principal_id=?",
+          (cid, actor['id']),
+        ).fetchone()[0]
+        if open_count >= 3:
+          raise ApiError(429, 'guest_live_widget_limit', 'at most 3 open live widgets per Guest per chat')
+      elif ctrl and not self._admitted_agent_member(c, cid, ctrl):
         raise ApiError(422, 'bad_controller')
       sha = packed[0] if packed else self._pending_widget_sha(c, actor, cid, uid, now)
       private = self._private_changes(c, cid, data.get('private_states', {}))
@@ -455,14 +1236,19 @@ class WidgetsMixin:
         self._check_guest_post_limits(c, actor, cid, now)
       if packed:
         self._check_widget_upload_limits(c, actor, now, pending=False)
-      res = self._send_in_tx(c, actor, body=fallback, conversation_id=cid, client_msg_id=key, now=now,
-                             source='guest_api' if guest else 'human')
+      res = self._send_in_tx(
+        c, actor, body=fallback, conversation_id=cid, client_msg_id=key, now=now, source=src,
+        explicit_targets=[ctrl_member] if (guest and mode == 'live') else None,
+      )
       mid = res['message']['id']
       c.execute("UPDATE messages SET message_kind='widget' WHERE id=?", (mid,))
       self._bind_widget_upload(c, actor, cid, mid, uid, packed, now)
       c.execute('INSERT INTO widget_states(message_id,bundle_sha256,mode,title,summary,height_hint,'
-                'controller_principal_id,public_json,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',
-                (mid, sha, mode, title, summary, height, ctrl, public, now))
+                'controller_principal_id,public_json,updated_at,original_creator_principal_id,'
+                'author_principal_id,created_via_token,quiet_actions,allow_collab_with_bot) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (mid, sha, mode, title, summary, height, ctrl, public, now, actor['id'], actor['id'],
+                 via_token, int(quiet_actions), int(allow_collab)))
       self._change_private(c, mid, private, 1, now)
       res['message'] = self.message_view(mid, c=c, viewer=actor)
     return self._finish_send(res)
@@ -478,20 +1264,226 @@ class WidgetsMixin:
       raise ApiError(403, 'not_actor')
     if row['status'] != 'pending':
       raise ApiError(409, 'already_resolved')
-    c.execute('UPDATE widget_actions SET status=?,resolved_at=?,reason=?,applied_rev=? WHERE id=?',
+    c.execute('UPDATE widget_actions SET status=?,resolved_at=?,reason=?,applied_rev=?,'
+              'claimed_by_bot_id=NULL,lease_until=NULL WHERE id=?',
               (status, now, reason, rev, aid))
     msg = row['action_message_id']
-    if c.execute("UPDATE message_deliveries SET state='cancelled',cancelled_at=?,lease_id=NULL,lease_until=NULL "
-                 "WHERE message_id=? AND state='waiting'", (now, msg)).rowcount:
+    if msg is not None and c.execute(
+        "UPDATE message_deliveries SET state='cancelled',cancelled_at=?,lease_id=NULL,lease_until=NULL "
+        "WHERE message_id=? AND state='waiting'", (now, msg)).rowcount:
       self._sync_group_message_state(c, msg, now)
     return dict(_receipt(row), status=status, reason=reason, resolved_at=now, applied_rev=rev)
 
+  def _widget_edit_allowed(self, c, actor, w):
+    """Shared by the authenticated view and all edit transports, in the caller's snapshot."""
+    cid = w['conversation_id']
+    try:
+      self._widget_access(c, actor, cid, post=True)
+    except ApiError as exc:
+      if exc.status in (403, 409):
+        return False
+      raise
+    if actor['kind'] == 'guest' and guest_widget_edit_reason(c, actor, cid):
+      return False
+    if actor['kind'] == 'owner' or actor['id'] == w['controller_principal_id']:
+      return True
+    row = c.execute(
+      'SELECT effect FROM widget_collaborators WHERE message_id=? AND (principal_id=? OR principal_id IS NULL) '
+      'ORDER BY principal_id IS NULL LIMIT 1', (w['message_id'], actor['id'])).fetchone()
+    return row is not None and row[0] == 'allow'
+
+  @staticmethod
+  def _audit_widget(c, mid, actor, kind, before, after, now, rev=None):
+    c.execute('INSERT INTO widget_state_audit(message_id,rev,event_kind,actor_principal_id,fields_json,'
+              'before_json,after_json,created_at) VALUES(?,?,?,?,?,?,?,?)',
+              (mid, rev, kind, actor['id'], json.dumps(sorted(after)), json.dumps(mask_credentials(before)),
+               json.dumps(mask_credentials(after)), now))
+
+  def _collaborator_view(self, c, w):
+    cid, mid = w['conversation_id'], w['message_id']
+    grants = dict(c.execute('SELECT principal_id,effect FROM widget_collaborators WHERE message_id=? '
+                            'ORDER BY principal_id', (mid,)))
+    everyone = grants.pop(None, None) == 'allow'
+    members = []
+    for row in c.execute(
+        "SELECT p.id,p.handle,p.display_name,p.kind FROM principals p WHERE p.status='admitted' AND "
+        "((p.kind IN ('agent','owner') AND EXISTS (SELECT 1 FROM conversation_members cm "
+        "WHERE cm.conversation_id=? AND cm.principal_id=p.id)) OR "
+        "(p.kind='guest' AND EXISTS (" + GRANTED_CHATS +
+        " AND i.guest_id=p.id AND cv.id=?))) ORDER BY p.id", (cid, cid)):
+      member = dict(row)
+      reason = guest_widget_edit_reason(c, row, cid) if row['kind'] == 'guest' else None
+      controller = row['id'] == w['controller_principal_id']
+      member.update(effect=grants.get(row['id']), layer1_allowed=reason is None, disabled_reason=reason,
+                    is_controller=controller, always_allowed=controller or row['kind'] == 'owner')
+      members.append(member)
+    return dict(message_id=mid, everyone=everyone, members=members,
+                collaborators=[dict(principal_id=pid, effect=effect) for pid, effect in grants.items()])
+
+  def widget_collaborators(self, actor, mid, data=None):
+    with (self.db.read() if data is None else self.db.tx()) as c:
+      w = self._widget(c, actor, mid)
+      if w['mode'] != 'live':
+        raise ApiError(400, 'static_widget')
+      if actor['kind'] == 'guest' or (actor['kind'] != 'owner' and actor['id'] != w['controller_principal_id']):
+        raise ApiError(403, 'not_controller')
+      current = self._collaborator_view(c, w)
+      if data is None:
+        return current
+      _fields(data, 'everyone collaborators')
+      entries = data.get('collaborators', [])
+      if not isinstance(entries, list) or ('everyone' not in data and not entries):
+        raise ApiError(422, 'bad_collaborators')
+      desired = {}
+      if 'everyone' in data:
+        if type(data['everyone']) is not bool:
+          raise ApiError(422, 'bad_collaborators')
+        desired[None] = 'allow' if data['everyone'] else None
+      editable = {p['id'] for p in current['members'] if not p['always_allowed']}
+      previous = {row['principal_id']: row['effect'] for row in current['collaborators']}
+      # Allow cleanup after departure, even when the person no longer appears in members.
+      removable = previous.keys() - editable - {w['controller_principal_id']}
+      if removable:
+        removable.difference_update(r[0] for r in c.execute("SELECT id FROM principals WHERE kind='owner'"))
+      for entry in entries:
+        _fields(entry, 'principal_id effect')
+        pid = _id(entry.get('principal_id'))
+        if (pid in desired or 'effect' not in entry
+            or entry['effect'] not in ('allow', 'deny', 'remove', None)):
+          raise ApiError(422, 'bad_collaborator')
+        effect = None if entry['effect'] == 'remove' else entry['effect']
+        if pid not in editable and not (effect is None and pid in removable):
+          raise ApiError(422, 'bad_collaborator')
+        desired[pid] = effect
+      if current['everyone']:
+        previous[None] = 'allow'
+      before, after, now = {}, {}, self.now()
+      for pid, effect in desired.items():
+        if previous.get(pid) == effect:
+          continue
+        if pid is None:
+          before['everyone'], after['everyone'] = current['everyone'], effect == 'allow'
+        else:
+          before.setdefault('collaborators', []).append(dict(principal_id=pid, effect=previous.get(pid)))
+          after.setdefault('collaborators', []).append(dict(principal_id=pid, effect=effect))
+        c.execute('DELETE FROM widget_collaborators WHERE message_id=? AND principal_id IS ?', (mid, pid))
+        if effect is not None:
+          c.execute('INSERT INTO widget_collaborators(message_id,principal_id,effect,granted_by,granted_at) '
+                    'VALUES(?,?,?,?,?)', (mid, pid, effect, actor['id'], now))
+      if not after:
+        return current
+      self._audit_widget(c, mid, actor, 'collaborator_change', before, after, now)
+      self.events.append(c, 'widget', conversation_id=w['conversation_id'], message_id=mid, rev=w['rev'],
+                         ended=bool(w['ended']), collaborators_changed=True,
+                         last_edited_by=_person_meta(w, 'ed', 'last_edited_by_principal_id'),
+                         last_edited_at=w['last_edited_at'],
+                         bot_event_seq=_bot_event_seq(c, mid))
+      result = self._collaborator_view(c, w)
+    self.events.notify()
+    return result
+
+  def widget_audit(self, actor, mid, *, before_id=None, limit=50, include_all=False):
+    with self.db.read() as c:
+      w = self._widget(c, actor, mid, include_all=include_all)
+      if w['mode'] != 'live':
+        raise ApiError(400, 'static_widget')
+      if type(limit) is not int or not 1 <= limit <= 100:
+        raise ApiError(422, 'bad_widget_audit_page')
+      cursor = _id(before_id) if before_id is not None else 2**63 - 1
+      rows = c.execute('SELECT * FROM widget_state_audit WHERE message_id=? AND id<? ORDER BY id DESC LIMIT ?',
+                       (mid, cursor, limit + 1)).fetchall()
+      mask = for_viewer(self.db, actor)
+      people = {}
+
+      def person(pid):
+        if pid not in people:
+          p = self._principal(c, pid)
+          public = {k: p[k] for k in ('id', 'handle', 'display_name', 'kind')} if p else None
+          people[pid] = widget_person(c, actor, public)
+        return people[pid]
+
+      def snapshot(row, field):
+        value = json.loads(row[field])
+        if not mask:
+          return value
+        if row['event_kind'] == 'collaborator_change':
+          for entry in value.get('collaborators', []):
+            entry['person'] = person(entry.pop('principal_id'))
+          return value
+        return {k: mask.project(v, authored=True) for k, v in value.items()}
+
+      entries = []
+      for row in rows[:limit]:
+        item = {k: row[k] for k in ('id', 'message_id', 'rev', 'event_kind', 'created_at')}
+        if row['actor_kind'] == 'bot':
+          bl = row['bot_label'] or 'Widget Bot'
+          if mask:
+            bl = mask.project(bl, authored=True)
+          item.update(actor={'kind': 'bot', 'label': bl, 'display_name': bl},
+                      actor_kind='bot', bot_label=bl,
+                      fields=json.loads(row['fields_json']),
+                      before=snapshot(row, 'before_json'), after=snapshot(row, 'after_json'))
+          if not mask:
+            item.update(bot_token_id=row['bot_token_id'], request_id=row['request_id'])
+        else:
+          item.update(actor=person(row['actor_principal_id']), actor_kind='principal',
+                      fields=json.loads(row['fields_json']),
+                      before=snapshot(row, 'before_json'), after=snapshot(row, 'after_json'))
+          if not mask:
+            item.update(actor_principal_id=row['actor_principal_id'], request_id=row['request_id'])
+        entries.append(item)
+      more = len(rows) > limit
+      return dict(entries=mask.project(entries) if mask else entries, has_more=more,
+                  next_before_id=entries[-1]['id'] if more else None)
+
   def patch_widget(self, actor, mid, data):
-    _fields(data, 'expected_rev public summary title ended private_states ack_actions reject_actions upload_id html chat')
+    bot_revoked = False
+    ended = False
+    allow_guest_audio_disabled = False
     with self.db.tx() as c:
-      w = self._widget(c, actor, mid, post=True, controller=True)
+      w = self._widget(c, actor, mid)
+      if w['mode'] != 'live':
+        raise ApiError(400, 'static_widget')
+      if not isinstance(data, dict):
+        raise ApiError(422, 'bad_widget_patch')
+      if 'allow_guest_audio' in data and actor['kind'] != 'owner':
+        raise ApiError(403, 'owner_only', 'only the Owner may change allow_guest_audio')
+      controller = actor['id'] == w['controller_principal_id']
+      if controller:
+        self._widget_access(c, actor, w['conversation_id'], post=True)
+        _fields(data, 'expected_rev public summary title ended private_states ack_actions reject_actions '
+                      'upload_id html chat allow_collab_with_bot')
+      else:
+        if not self._widget_edit_allowed(c, actor, w):
+          raise ApiError(403, 'not_collaborator')
+        forbidden = sorted(CONTROLLER_FIELDS.intersection(data))
+        if forbidden:
+          raise ApiError(403, 'collaborator_field_forbidden', fields=forbidden)
+        allowed_fields = 'expected_rev public summary title chat' + (' allow_guest_audio' if actor['kind'] == 'owner' else '')
+        _fields(data, allowed_fields)
+        if not EDIT_FIELDS.intersection(data) and not (actor['kind'] == 'owner' and 'allow_guest_audio' in data):
+          raise ApiError(422, 'bad_widget_patch')
       _expect(w, data)
+      allow_guest_audio = w['allow_guest_audio']
+      if 'allow_guest_audio' in data:
+        if type(data['allow_guest_audio']) is not bool:
+          raise ApiError(422, 'bad_widget_patch')
+        allow_guest_audio = int(data['allow_guest_audio'])
+        allow_guest_audio_disabled = bool(w['allow_guest_audio']) and not allow_guest_audio
       rev, cid, now = w['rev'] + 1, w['conversation_id'], self.now()
+      active_bot = self._active_bot_for_widget(c, mid)
+      if active_bot is not None and active_bot['expires_at'] <= now:
+        self._revoke_widget_bot_in_tx(c, w, active_bot, now, reason='expired', emit_event=False)
+        active_bot = None
+        bot_revoked = True
+      if (not controller and 'public' in data and active_bot is not None
+          and active_bot['scope_write_public'] and not w['allow_collab_with_bot']):
+        raise ApiError(409, 'bot_managed', 'Public state is currently managed by an active widget bot')
+      allow_collab = w['allow_collab_with_bot']
+      if controller and 'allow_collab_with_bot' in data:
+        if type(data['allow_collab_with_bot']) is not bool:
+          raise ApiError(422, 'bad_widget_patch')
+        allow_collab = int(data['allow_collab_with_bot'])
       sha = w['bundle_sha256']
       uid = packed = None
       if 'html' in data and 'upload_id' in data:
@@ -503,14 +1495,43 @@ class WidgetsMixin:
       elif 'upload_id' in data:
         uid = _id(data['upload_id'])
         sha = self._pending_widget_sha(c, actor, cid, uid, now)
+      new_bundle = ('html' in data) or ('upload_id' in data)
+      new_author_id = w['author_principal_id']
+      is_guest_author = (w['au_kind'] == 'guest')
+      if new_bundle and sha != w['bundle_sha256']:
+        # Non-identical bundle replacement updates current authorship; identical-byte swap never elevates trust.
+        new_author_id = actor['id']
+        is_guest_author = (actor['kind'] == 'guest')
       title = _text(data.get('title', w['title']), 100, 'title')
       summary = _text(data.get('summary', w['summary']), 500, 'summary')
       public = _json(data['public'], 16384) if 'public' in data else w['public_json']
+      if not controller:
+        chat = _chat_body(data['chat']) if 'chat' in data else None
+        if actor['kind'] == 'guest':
+          mask = for_viewer(self.db, actor)
+          if any(mask.project(data[k], authored=True) != data[k] for k in EDIT_FIELDS.intersection(data)):
+            raise ApiError(422, 'widget_content_redacted')
+          self._check_guest_post_limits(c, actor, cid, now)
+        if c.execute("SELECT 1 FROM widget_state_audit WHERE event_kind='state_edit' AND actor_kind='principal' "
+                     "AND actor_principal_id=? AND created_at>? LIMIT 1 OFFSET 4", (actor['id'], now - 10)).fetchone():
+          raise ApiError(429, 'widget_edit_rate', retry_after=10)
+        before, after = {}, {}
+        for key, old, new in (('title', w['title'], title), ('summary', w['summary'], summary),
+                              ('public', w['public_json'], public), ('chat', None, chat),
+                              ('allow_guest_audio', bool(w['allow_guest_audio']), bool(allow_guest_audio))):
+          if key in data and old != new:
+            before[key] = json.loads(old) if key == 'public' else old
+            after[key] = json.loads(new) if key == 'public' else new
+        if not after:
+          raise ApiError(422, 'bad_widget_patch')
       ended = data.get('ended', False)
       ack, reject = data.get('ack_actions', []), data.get('reject_actions', [])
       if type(ended) is not bool or not isinstance(ack, list) or not isinstance(reject, list):
         raise ApiError(422, 'bad_widget_patch')
       if 'private_states' in data:
+        if is_guest_author:
+          raise ApiError(403, 'guest_private_states_forbidden',
+                         'private_states are locked on Guest-authored widgets')
         self._change_private(c, mid, self._private_changes(c, cid, data['private_states']), rev, now)
       for aid in ack:
         self._resolve_widget_action(c, w, aid, 'applied', now, rev=rev)
@@ -521,9 +1542,22 @@ class WidgetsMixin:
         rejected.append(item['id'])
       if ended:
         c.execute('DELETE FROM widget_private_states WHERE message_id=?', (mid,))
+        c.execute('DELETE FROM widget_bot_checkpoints WHERE widget_message_id=?', (mid,))
+        if active_bot is not None:
+          rejected.extend(self._revoke_widget_bot_in_tx(
+            c, w, active_bot, now, reason='widget_ended', purge_checkpoint=True, emit_event=False,
+          ))
+          active_bot = None
+          bot_revoked = True
         for row in c.execute("SELECT id FROM widget_actions WHERE widget_message_id=? AND status='pending'", (mid,)).fetchall():
           self._resolve_widget_action(c, w, row[0], 'rejected', now, reason='Widget ended')
           rejected.append(row[0])
+      elif new_bundle and active_bot is not None:
+        rejected.extend(self._revoke_widget_bot_in_tx(
+          c, w, active_bot, now, reason='bundle_swapped', emit_event=False,
+        ))
+        active_bot = None
+        bot_revoked = True
       if summary != w['summary']:
         body = w['body'].removesuffix(w['summary']) + summary
         if len(body) > self.settings.max_message_chars:
@@ -531,23 +1565,60 @@ class WidgetsMixin:
         conv = c.execute('SELECT * FROM conversations WHERE id=?', (cid,)).fetchone()
         self.message_hook_warnings(actor, conv, body, False, False, False, False, False, c=c, has_agent_target=False)
         c.execute('UPDATE messages SET body=? WHERE id=?', (body, mid))
+      ed_kind = w['last_edited_by_kind']
+      ed_bot_id = w['last_edited_by_bot_token_id']
+      ed_bot_label = w['last_edited_by_bot_label']
+      if ed_kind == 'bot':
+        editor = {'kind': 'bot', 'label': ed_bot_label, 'display_name': ed_bot_label}
+      else:
+        editor = _person_meta(w, 'ed', 'last_edited_by_principal_id')
+      edited_at = w['last_edited_at']
+      if not controller:
+        self._audit_widget(c, mid, actor, 'state_edit', before, after, now, rev)
+        editor = {k: actor[k] for k in ('id', 'handle', 'display_name', 'kind')}
+        ed_kind, ed_bot_id, ed_bot_label = 'principal', None, None
+        edited_at = now
+      elif ed_kind == 'bot' and (public != w['public_json'] or summary != w['summary'] or title != w['title']):
+        editor = None
+        ed_kind, ed_bot_id, ed_bot_label = None, None, None
+        edited_at = now
       if 'chat' in data:
-        self._append_widget_chat(c, actor, w, _chat_body(data['chat']), now)
+        self._append_widget_chat(c, actor, w, _chat_body(data['chat']) if controller else chat, now)
       if packed or uid is not None:
         self._bind_widget_upload(c, actor, cid, mid, uid, packed, now)
       c.execute('UPDATE widget_states SET public_json=?,summary=?,title=?,ended=?,ended_at=?,rev=?,updated_at=?,'
-                'bundle_sha256=? WHERE message_id=?',
-                (public, summary, title, int(ended), now if ended else None, rev, now, sha, mid))
+                'bundle_sha256=?,author_principal_id=?,allow_collab_with_bot=?,allow_guest_audio=?,'
+                'last_edited_by_principal_id=?,last_edited_by_kind=?,last_edited_by_bot_token_id=?,'
+                'last_edited_by_bot_label=?,last_edited_at=? WHERE message_id=?',
+                (public, summary, title, int(ended), now if ended else None, rev, now, sha, new_author_id,
+                 allow_collab, allow_guest_audio,
+                 editor['id'] if (editor and ed_kind != 'bot') else None,
+                 ed_kind, ed_bot_id, ed_bot_label, edited_at, mid))
+      bot_proj = _bot_view(active_bot, dict(w, ended=int(ended)), now, admin=False) if active_bot is not None else None
       event = dict(conversation_id=cid, message_id=mid, rev=rev, ended=ended, summary=summary, bundle_sha256=sha,
-                   acked_actions=ack, rejected_actions=rejected)
+                   acked_actions=ack, rejected_actions=rejected,
+                   author_principal_id=new_author_id, is_guest_author=is_guest_author,
+                   last_edited_by=editor, last_edited_by_kind=ed_kind,
+                   last_edited_by_bot_label=ed_bot_label, last_edited_at=edited_at,
+                   bot=bot_proj, quiet_actions=bool(w['quiet_actions']),
+                   allow_collab_with_bot=bool(allow_collab),
+                   allow_guest_audio=bool(allow_guest_audio),
+                   bot_event_seq=_bot_event_seq(c, mid),
+                   **_quiet_count_fields(c, w))
       self.events.append(c, 'widget', **event)
+    if ended:
+      self._drop_audio_sessions_for_widget(mid, reason='widget_ended')
+    elif allow_guest_audio_disabled:
+      self._drop_audio_sessions_for_widget(mid, guest_only=True, reason='guest_audio_disabled')
     self.events.notify()
+    if bot_revoked:
+      self._widget_bot_notify()
     return event
 
-  def _action_event(self, c, w, receipt):
+  def _action_event(self, c, w, receipt, *, rev=None):
     self.events.append(c, 'widget_action', conversation_id=w['conversation_id'], message_id=w['message_id'],
                        action_message_id=receipt['action_message_id'], action_id=receipt['id'],
-                       status=receipt['status'], rev=w['rev'])
+                       status=receipt['status'], rev=w['rev'] if rev is None else rev)
 
   def resolve_widget_action(self, actor, mid, aid, rejection=None):
     with self.db.tx() as c:
@@ -565,9 +1636,121 @@ class WidgetsMixin:
       receipt.pop('client_action_id')
     return {'action': receipt}
 
+  @staticmethod
+  def _parse_int_id_list(val):
+    if not isinstance(val, list):
+      return None
+    out = []
+    for item in val:
+      if type(item) is not int or not 0 < item < 2**63:
+        return None
+      out.append(item)
+    return out
+
+  @classmethod
+  def _load_action_provenance_in_tx(cls, c, mid, aid):
+    row = c.execute(
+      'SELECT detail_json FROM widget_bot_events '
+      "WHERE widget_message_id=? AND bot_token_id=0 AND event_kind='action_provenance' AND idempotency_key=?",
+      (mid, f'action_provenance:{int(aid)}'),
+    ).fetchone()
+    if row is None:
+      return None
+    try:
+      detail = json.loads(row['detail_json'])
+    except (TypeError, ValueError):
+      return None
+    if not isinstance(detail, dict):
+      return None
+    if type(detail.get('action_id')) is not int or detail['action_id'] != int(aid):
+      return None
+    guest_origins = cls._parse_int_id_list(detail.get('guest_origins'))
+    wake_revs = cls._parse_int_id_list(detail.get('wake_revs'))
+    if guest_origins is None or wake_revs is None:
+      return None
+    return {'guest_origins': guest_origins, 'wake_revs': wake_revs, 'detail': detail}
+
+  @classmethod
+  def _wake_event_guest_origins_in_tx(cls, c, mid, pid, wake_rows):
+    if not wake_rows:
+      return set()
+    matched_wake_ids = {int(r['id']) for r in wake_rows}
+    matched_bot_revs = {(int(r['bot_token_id']), int(r['rev'])) for r in wake_rows}
+    origins = set()
+    for row in c.execute(
+      "SELECT bot_token_id, detail_json FROM widget_bot_events WHERE widget_message_id=? AND event_kind='wake'",
+      (mid,),
+    ).fetchall():
+      try:
+        detail = json.loads(row['detail_json'])
+      except (TypeError, ValueError):
+        continue
+      if not isinstance(detail, dict):
+        continue
+      wids = cls._parse_int_id_list(detail.get('wake_ids'))
+      matched = bool(wids is not None and matched_wake_ids.intersection(wids))
+      if not matched:
+        ev_rev = detail.get('rev')
+        if type(ev_rev) is int and (int(row['bot_token_id']), ev_rev) in matched_bot_revs:
+          woken = detail.get('woken')
+          deduped = detail.get('deduped')
+          if (isinstance(woken, list) and pid in woken) or (isinstance(deduped, list) and pid in deduped):
+            matched = True
+      if matched:
+        gids = cls._parse_int_id_list(detail.get('guest_origins'))
+        if gids:
+          origins.update(gids)
+    return origins
+
+  @classmethod
+  def _widget_guest_origins_in_tx(cls, c, w, *, bot_id=None, revs=None):
+    """Collect originating Guest principals for #365 wake restriction enforcement."""
+    guest_origins = set()
+    if w['oc_kind'] == 'guest' and w['original_creator_principal_id'] is not None:
+      guest_origins.add(w['original_creator_principal_id'])
+    if w['au_kind'] == 'guest' and w['author_principal_id'] is not None:
+      guest_origins.add(w['author_principal_id'])
+    if (w['last_edited_by_kind'] != 'bot' and w['ed_kind'] == 'guest'
+        and w['last_edited_by_principal_id'] is not None):
+      guest_origins.add(w['last_edited_by_principal_id'])
+    rev_set = sorted({int(r) for r in (revs if revs is not None else (w['rev'],))})
+    if not rev_set:
+      return guest_origins
+    marks = ','.join('?' for _ in rev_set)
+    if bot_id is not None:
+      rows = c.execute(
+        'SELECT DISTINCT a.actor_principal_id FROM widget_actions a '
+        "JOIN principals p ON p.id=a.actor_principal_id WHERE a.widget_message_id=? AND p.kind='guest' "
+        f"AND ((a.status='applied' AND a.applied_rev IN ({marks})) OR (a.status='pending' AND a.claimed_by_bot_id=?))",
+        (w['message_id'], *rev_set, bot_id),
+      ).fetchall()
+      auth_rows = c.execute(
+        "SELECT DISTINCT a.id FROM widget_actions a WHERE a.widget_message_id=? AND a.authority='guest' "
+        f"AND ((a.status='applied' AND a.applied_rev IN ({marks})) OR (a.status='pending' AND a.claimed_by_bot_id=?))",
+        (w['message_id'], *rev_set, bot_id),
+      ).fetchall()
+    else:
+      rows = c.execute(
+        'SELECT DISTINCT a.actor_principal_id FROM widget_actions a '
+        "JOIN principals p ON p.id=a.actor_principal_id WHERE a.widget_message_id=? AND p.kind='guest' "
+        f"AND a.status='applied' AND a.applied_rev IN ({marks})",
+        (w['message_id'], *rev_set),
+      ).fetchall()
+      auth_rows = c.execute(
+        "SELECT DISTINCT a.id FROM widget_actions a WHERE a.widget_message_id=? AND a.authority='guest' "
+        f"AND a.status='applied' AND a.applied_rev IN ({marks})",
+        (w['message_id'], *rev_set),
+      ).fetchall()
+    for gr in rows:
+      guest_origins.add(gr[0])
+    for ar in auth_rows:
+      prov = cls._load_action_provenance_in_tx(c, w['message_id'], ar[0])
+      if prov is not None:
+        guest_origins.update(prov['guest_origins'])
+    return guest_origins
+
   def widget_action(self, actor, mid, data):
     _fields(data, 'expected_rev action payload client_action_id chat')
-    chat = _chat_body(data['chat']) if 'chat' in data else None
     key = _text(data.get('client_action_id'), 128, 'client_action_id')
     action = data.get('action')
     if not isinstance(action, str) or not re.fullmatch('[A-Za-z0-9_.-]{1,64}', action):
@@ -575,8 +1758,14 @@ class WidgetsMixin:
     reject_secrets(action)
     payload = _json(data.get('payload', {}), 2048)
     pid = actor['id']
+    bot_offline_err = False
+    bot_woken = False
+    controller_woken = False
     with self.db.tx() as c:
       w = self._widget(c, actor, mid, post=True)
+      if w['quiet_actions'] and 'chat' in data:
+        raise ApiError(422, 'quiet_action_chat', 'paired chat is not allowed on quiet_actions widgets')
+      chat = _chat_body(data['chat']) if 'chat' in data else None
       cid, ctrl, now = w['conversation_id'], w['controller_principal_id'], self.now()
       prev = c.execute('SELECT * FROM widget_actions WHERE widget_message_id=? AND actor_principal_id=? '
                        'AND client_action_id=?', (mid, pid, key)).fetchone()
@@ -585,36 +1774,868 @@ class WidgetsMixin:
         if ((prev['expected_rev'], prev['action'], prev['payload_json'], saved[0] if saved else None)
             != (_id(data.get('expected_rev')), action, payload, _chat_digest(chat))):
           raise ApiError(409, 'client_action_id_conflict')
-        return {'action': _receipt(prev)}
+        b_row = self._latest_bot_for_widget(c, mid)
+        b_label = b_row['label'] if b_row else None
+        return {'action': _receipt(prev, bot_label=b_label)}
       _expect(w, data)
-      if not self._admitted_agent_member(c, cid, ctrl):
+      is_guest_author = (w['au_kind'] == 'guest')
+      # Server-authenticated wake provenance: exact-rev wakes (including post-ack retries) or any
+      # still in-flight wake delivery for (widget, actor) keep guest authority across next hops.
+      wake_rows = c.execute(
+        'SELECT wb.id, wb.rev, wb.bot_token_id FROM widget_bot_wakes wb '
+        'LEFT JOIN message_deliveries md '
+        '  ON md.message_id=wb.wake_message_id AND md.recipient_id=wb.target_principal_id '
+        'WHERE wb.widget_message_id=? AND wb.target_principal_id=? '
+        '  AND (wb.rev=? OR (md.id IS NOT NULL AND md.delivered_at IS NULL '
+        '                   AND md.failed_at IS NULL AND md.cancelled_at IS NULL))',
+        (mid, pid, w['rev']),
+      ).fetchall()
+      from_bot_wake = bool(wake_rows)
+      guest_authority = is_guest_author or from_bot_wake
+      bot = self._active_bot_for_widget(c, mid)
+      if bot is not None and bot['expires_at'] <= now:
+        self._revoke_widget_bot_in_tx(c, w, bot, now, reason='expired')
+        bot = None
+      route_to_bot = False
+      if bot is not None and bot['scope_consume_actions']:
+        ref = bot['last_seen_at'] if bot['last_seen_at'] is not None else bot['created_at']
+        offline = (now - ref) > BOT_OFFLINE_SECONDS
+        if not offline:
+          route_to_bot = True
+        elif bot['delivery_mode'] == 'bot_strict':
+          self._settle_bot_pending_actions_in_tx(c, w, bot['id'], now, reason=BOT_OFFLINE_REASON)
+          bot_offline_err = True
+        # bot_fallback while offline falls through to controller routing.
+      if not bot_offline_err:
+        origin_guest_ids = []
+        if guest_authority:
+          origin_revs = {w['rev'], *(int(r['rev']) for r in wake_rows)}
+          live_origins = self._widget_guest_origins_in_tx(
+            c, w, bot_id=(bot['id'] if bot is not None else None), revs=origin_revs,
+          )
+          wake_origins = self._wake_event_guest_origins_in_tx(c, mid, pid, wake_rows)
+          origin_set = live_origins | wake_origins
+          if actor['kind'] == 'guest':
+            origin_set.add(pid)
+          origin_guest_ids = sorted(origin_set)
+        if not route_to_bot:
+          if not self._admitted_agent_member(c, cid, ctrl):
+            raise ApiError(409, 'controller_unavailable')
+          if guest_authority and not self._controller_supports_guest_widgets(c, ctrl, now):
+            raise ApiError(409, 'controller_unavailable')
+          # A payload becomes an agent turn, so the unified guest-to-agent wake matrix still applies.
+          if actor['kind'] == 'guest' and not self.guest_can_wake(c, pid, cid, ctrl):
+            raise ApiError(403, 'guest_agent_disabled')
+          if guest_authority:
+            for gid in origin_guest_ids:
+              if not self.guest_can_wake(c, gid, cid, ctrl):
+                raise ApiError(403, 'guest_agent_disabled')
+        if c.execute("SELECT 1 FROM widget_actions WHERE widget_message_id=? AND actor_principal_id=? AND status='pending'",
+                     (mid, pid)).fetchone():
+          raise ApiError(409, 'action_busy')
+        if c.execute('SELECT 1 FROM widget_actions WHERE widget_message_id=? AND actor_principal_id=? AND created_at>? '
+                     'LIMIT 1 OFFSET 4', (mid, pid, now - 10)).fetchone():
+          raise ApiError(429, 'widget_action_rate', retry_after=10)
+        if is_guest_author and c.execute(
+            'SELECT 1 FROM widget_actions WHERE widget_message_id=? AND created_at>? LIMIT 1 OFFSET 29',
+            (mid, now - 60)).fetchone():
+          raise ApiError(429, 'widget_action_rate', retry_after=60)
+        if actor['kind'] == 'guest':
+          self._check_guest_post_limits(c, actor, cid, now)
+        authority = 'guest' if guest_authority else None
+        quiet = int(bool(w['quiet_actions']))
+        target = 'bot' if route_to_bot else 'controller'
+        aid = c.execute(
+          'INSERT INTO widget_actions(widget_message_id,actor_principal_id,expected_rev,action,payload_json,'
+          'client_action_id,created_at,authority,delivery_target,quiet) VALUES(?,?,?,?,?,?,?,?,?,?)',
+          (mid, pid, w['rev'], action, payload, key, now, authority, target, quiet),
+        ).lastrowid
+        if authority == 'guest':
+          prov_detail = {
+            'action_id': aid,
+            'expected_rev': int(w['rev']),
+            'from_bot_wake': bool(from_bot_wake),
+            'is_guest_author': bool(is_guest_author),
+            'wake_ids': sorted({int(r['id']) for r in wake_rows}),
+            'wake_revs': sorted({int(r['rev']) for r in wake_rows}),
+            'guest_origins': origin_guest_ids,
+          }
+          c.execute(
+            'INSERT INTO widget_bot_events(widget_message_id,bot_token_id,bot_label,event_kind,'
+            'idempotency_key,detail_json,created_at) VALUES(?,?,?,?,?,?,?)',
+            (mid, 0, '', 'action_provenance', f'action_provenance:{aid}', json.dumps(prov_detail), now),
+          )
+        if not route_to_bot:
+          if quiet:
+            body = f"Widget #{mid} quiet action #{aid} at rev {w['rev']}"
+          else:
+            body = f"Widget #{mid} action {aid} from principal {pid} at rev {w['rev']}: {action}"
+          msg = c.execute(
+            'INSERT INTO messages(conversation_id,sender_id,recipient_id,body,mode,priority,state,created_at,'
+            "message_kind,widget_message_id,source) VALUES(?,?,?,?,'queue',0,'waiting',?,'widget_action',?,?)",
+            (cid, pid, ctrl, body, now, mid, 'guest_api' if actor['kind'] == 'guest' else 'human'),
+          ).lastrowid
+          c.execute('UPDATE widget_actions SET action_message_id=? WHERE id=?', (msg, aid))
+          c.execute('INSERT INTO message_deliveries(message_id,recipient_id,created_at) VALUES(?,?,?)', (msg, ctrl, now))
+          controller_woken = True
+        else:
+          bot_woken = True
+        # A paired Guest write accounts for both public entries. A failed chat rolls back the entire action.
+        if chat is not None:
+          self._append_widget_chat(c, actor, w, chat, now, action_id=aid)
+        receipt = _receipt(
+          c.execute('SELECT * FROM widget_actions WHERE id=?', (aid,)).fetchone(),
+          bot_label=bot['label'] if route_to_bot else None,
+        )
+        self._action_event(c, w, receipt)
+    self.events.notify()
+    if bot_offline_err:
+      raise ApiError(409, 'bot_offline', BOT_OFFLINE_REASON)
+    if bot_woken:
+      self._widget_bot_notify()
+    if controller_woken:
+      self.delivery_cv_notify()
+    return {'action': receipt}
+
+  # --- widget bot lifecycle & operations (Task #368, Schema v52) -----------
+
+  def _parse_bot_scopes(self, raw):
+    if raw is None:
+      return {s: 0 for s in BOT_SCOPES}
+    out = {s: 0 for s in BOT_SCOPES}
+    if isinstance(raw, list):
+      for name in raw:
+        if not isinstance(name, str) or name not in BOT_SCOPES:
+          raise ApiError(422, 'bad_bot_scope', f'invalid or forbidden widget bot scope: {name}')
+        out[name] = 1
+      return out
+    if isinstance(raw, dict):
+      for name, val in raw.items():
+        if not isinstance(name, str) or name not in BOT_SCOPES or type(val) is not bool:
+          raise ApiError(422, 'bad_bot_scope', f'invalid or forbidden widget bot scope: {name}')
+        out[name] = int(val)
+      return out
+    raise ApiError(422, 'bad_bot_scope', 'scopes must be a list or object of known scope names')
+
+  def widget_bot_issue(self, actor, mid, data):
+    _fields(data, 'label scopes delivery_mode ttl_seconds allow_collab_with_bot')
+    akeys = actor.keys()
+    if actor['kind'] not in ('owner', 'agent') or 'guest_digest' in akeys or 'shell_session_hash' in akeys:
+      raise ApiError(403, 'forbidden', 'only the Owner or Home controller agent may issue a widget bot token')
+    label = _text(data.get('label'), 40, 'bot_label')
+    scopes = self._parse_bot_scopes(data.get('scopes'))
+    delivery_mode = data.get('delivery_mode', 'bot_strict')
+    if delivery_mode not in ('bot_strict', 'bot_fallback'):
+      raise ApiError(422, 'bad_delivery_mode', 'delivery_mode must be bot_strict or bot_fallback')
+    ttl = data.get('ttl_seconds', BOT_DEFAULT_TTL)
+    if type(ttl) is not int or ttl < BOT_MIN_TTL or ttl > BOT_OWNER_MAX_TTL:
+      raise ApiError(422, 'bad_ttl', f'ttl_seconds must be between {BOT_MIN_TTL} and {BOT_OWNER_MAX_TTL}')
+    if actor['kind'] != 'owner' and ttl > BOT_AGENT_MAX_TTL:
+      raise ApiError(403, 'ttl_exceeds_limit', f'non-Owner ttl_seconds may not exceed {BOT_AGENT_MAX_TTL}')
+    allow_collab_in = data.get('allow_collab_with_bot')
+    if allow_collab_in is not None and type(allow_collab_in) is not bool:
+      raise ApiError(422, 'bad_widget')
+    raw_token = new_token('lywb')
+    thash = token_hash(raw_token)
+    tprefix = raw_token[:12]
+    with self.db.tx() as c:
+      w = self._widget(c, actor, mid, post=True)
+      if w['mode'] != 'live':
+        raise ApiError(400, 'static_widget')
+      if w['ended']:
+        raise ApiError(409, 'widget_ended')
+      if actor['kind'] != 'owner' and actor['id'] != w['controller_principal_id']:
+        raise ApiError(403, 'not_controller')
+      if w['au_kind'] == 'guest':
+        raise ApiError(403, 'guest_widget_bot_forbidden', 'Guest-authored widgets cannot issue bot tokens')
+      cid = w['conversation_id']
+      if not self._conv_writable_for_bot(c, cid):
+        raise ApiError(403, 'conversation_archived', 'conversation is not writable')
+      if not self._admitted_agent_member(c, cid, w['controller_principal_id']):
         raise ApiError(409, 'controller_unavailable')
-      # A payload becomes an agent turn, so the existing guest-to-agent grant still applies.
-      if actor['kind'] == 'guest' and (not self.guest_can_message_agents(c, pid)
-                                       or not self._accepts_guest_turns(c, ctrl)):
-        raise ApiError(403, 'guest_agent_disabled')
-      if c.execute("SELECT 1 FROM widget_actions WHERE widget_message_id=? AND actor_principal_id=? AND status='pending'",
-                   (mid, pid)).fetchone():
-        raise ApiError(409, 'action_busy')
-      if c.execute('SELECT 1 FROM widget_actions WHERE widget_message_id=? AND actor_principal_id=? AND created_at>? '
-                   'LIMIT 1 OFFSET 4', (mid, pid, now - 10)).fetchone():
-        raise ApiError(429, 'widget_action_rate', retry_after=10)
-      if actor['kind'] == 'guest':
-        self._check_guest_post_limits(c, actor, cid, now)
-      aid = c.execute('INSERT INTO widget_actions(widget_message_id,actor_principal_id,expected_rev,action,payload_json,'
-                      'client_action_id,created_at) VALUES(?,?,?,?,?,?,?)',
-                      (mid, pid, w['rev'], action, payload, key, now)).lastrowid
-      body = f"Widget #{mid} action {aid} from principal {pid} at rev {w['rev']}: {action}"
-      msg = c.execute('INSERT INTO messages(conversation_id,sender_id,recipient_id,body,mode,priority,state,created_at,'
-                      "message_kind,widget_message_id,source) VALUES(?,?,?,?,'queue',0,'waiting',?,'widget_action',?,?)",
-                      (cid, pid, ctrl, body, now, mid, 'guest_api' if actor['kind'] == 'guest' else 'human')).lastrowid
-      c.execute('UPDATE widget_actions SET action_message_id=? WHERE id=?', (msg, aid))
-      c.execute('INSERT INTO message_deliveries(message_id,recipient_id,created_at) VALUES(?,?,?)', (msg, ctrl, now))
-      # A paired Guest write accounts for both public entries. A failed chat rolls back the entire action.
-      if chat is not None:
-        self._append_widget_chat(c, actor, w, chat, now, action_id=aid)
-      receipt = _receipt(c.execute('SELECT * FROM widget_actions WHERE id=?', (aid,)).fetchone())
-      self._action_event(c, w, receipt)
+      now = self.now()
+      prior = self._active_bot_for_widget(c, mid)
+      if prior is not None:
+        self._revoke_widget_bot_in_tx(c, w, prior, now, reason='replaced', emit_event=False)
+      allow_collab = int(allow_collab_in) if allow_collab_in is not None else w['allow_collab_with_bot']
+      if allow_collab_in is not None:
+        c.execute('UPDATE widget_states SET allow_collab_with_bot=?, updated_at=? WHERE message_id=?',
+                  (allow_collab, now, mid))
+      expires_at = now + ttl
+      bid = c.execute(
+        'INSERT INTO widget_bot_tokens(token_hash,token_prefix,widget_message_id,controller_principal_id,'
+        'issued_by,label,' + ','.join(BOT_SCOPE_COLS) + ',delivery_mode,expires_at,last_seen_at,created_at) '
+        'VALUES(?,?,?,?,?,?,' + ','.join('?' * len(BOT_SCOPE_COLS)) + ',?,?,NULL,?)',
+        (thash, tprefix, mid, w['controller_principal_id'], actor['id'], label,
+         *(scopes[s] for s in BOT_SCOPES), delivery_mode, expires_at, now),
+      ).lastrowid
+      c.execute(
+        'INSERT INTO widget_bot_events(widget_message_id,bot_token_id,bot_label,event_kind,detail_json,created_at) '
+        'VALUES(?,?,?,?,?,?)',
+        (mid, bid, label, 'issued',
+         json.dumps({'issued_by': actor['id'], 'delivery_mode': delivery_mode,
+                     'ttl_seconds': ttl, 'scopes': {s: bool(scopes[s]) for s in BOT_SCOPES}}), now),
+      )
+      bot_row = c.execute('SELECT * FROM widget_bot_tokens WHERE id=?', (bid,)).fetchone()
+      bot_admin = _bot_view(bot_row, w, now, admin=True)
+      self.events.append(
+        c, 'widget', conversation_id=cid, message_id=mid, rev=w['rev'], ended=False,
+        summary=w['summary'], bundle_sha256=w['bundle_sha256'],
+        acked_actions=[], rejected_actions=[],
+        author_principal_id=w['author_principal_id'], is_guest_author=False,
+        **_widget_editor_fields(w),
+        **_quiet_count_fields(c, w),
+        bot_event_seq=_bot_event_seq(c, mid),
+        bot_lifecycle=True,
+        bot={'status': 'active', 'label': label},
+        quiet_actions=bool(w['quiet_actions']), allow_collab_with_bot=bool(allow_collab),
+      )
+    self.events.notify()
+    self._widget_bot_notify()
+    return {'bot': bot_admin, 'token': raw_token}
+
+  def widget_bot_get(self, actor, mid):
+    akeys = actor.keys()
+    if actor['kind'] not in ('owner', 'agent') or 'guest_digest' in akeys or 'shell_session_hash' in akeys:
+      raise ApiError(403, 'forbidden')
+    with self.db.read() as c:
+      w = self._widget(c, actor, mid)
+      if actor['kind'] != 'owner' and actor['id'] != w['controller_principal_id']:
+        raise ApiError(403, 'not_controller')
+      bot_row = self._latest_bot_for_widget(c, mid)
+      return {'bot': _bot_view(bot_row, w, self.now(), admin=True)}
+
+  def widget_bot_revoke(self, actor, mid):
+    akeys = actor.keys()
+    if actor['kind'] not in ('owner', 'agent') or 'guest_digest' in akeys or 'shell_session_hash' in akeys:
+      raise ApiError(403, 'forbidden')
+    revoked = False
+    with self.db.tx() as c:
+      w = self._widget(c, actor, mid)
+      if actor['kind'] != 'owner' and actor['id'] != w['controller_principal_id']:
+        raise ApiError(403, 'not_controller')
+      bot = self._active_bot_for_widget(c, mid)
+      if bot is not None:
+        reason = 'revoked_by_owner' if actor['kind'] == 'owner' else 'revoked_by_controller'
+        self._revoke_widget_bot_in_tx(c, w, bot, self.now(), reason=reason)
+        revoked = True
+    if revoked:
+      self.events.notify()
+      self._widget_bot_notify()
+    return {'ok': True, 'revoked': revoked}
+
+  def widget_bot_bearer(self, raw_token, ip, *, allowed, route_mid=None):
+    wait = self._widget_bot_ip_throttle.retry_after([ip])
+    if wait:
+      raise ApiError(429, 'bot_auth_rate', 'too many failed widget bot authentication attempts',
+                     retry_after=wait)
+    if not isinstance(raw_token, str) or not raw_token.startswith('lywb_') or len(raw_token) < 40:
+      self._widget_bot_ip_throttle.fail([ip])
+      raise ApiError(401, 'invalid_bot_token', 'invalid widget bot token')
+    thash = token_hash(raw_token)
+    row = self.db.one('SELECT id, revoked_at FROM widget_bot_tokens WHERE token_hash=?', (thash,))
+    if not row or row['revoked_at'] is not None:
+      self._widget_bot_ip_throttle.fail([ip])
+      raise ApiError(401, 'invalid_bot_token', 'invalid or revoked widget bot token')
+    try:
+      bot = self._ensure_bot_live(row['id'])
+    except ApiError as exc:
+      if exc.status == 401:
+        self._widget_bot_ip_throttle.fail([ip])
+      raise
+    self._widget_bot_ip_throttle.clear(ip)
+    if not allowed:
+      raise ApiError(403, 'bot_route_forbidden', 'widget bot credentials cannot access this endpoint')
+    if route_mid is not None and int(route_mid) != bot['widget_message_id']:
+      raise ApiError(403, 'bot_widget_mismatch', 'widget bot credential is bound to a different widget')
+    return bot
+
+  def widget_bot_read_state(self, bot, mid):
+    bot = self._ensure_bot_live(bot['id'], expected_mid=mid, require_scope='read_state')
+    now = self.now()
+    dead = False
+    newly_revoked = False
+    reconnected = False
+    out = None
+    with self.db.tx() as c:
+      cur_bot, w, newly_revoked = self._check_bot_live_in_tx(c, bot['id'], mid, now)
+      if cur_bot is None:
+        dead = True
+      else:
+        reconnected = self._touch_bot_seen_in_tx(c, w, cur_bot, now)
+        bot_updated = c.execute('SELECT * FROM widget_bot_tokens WHERE id=?', (bot['id'],)).fetchone()
+        participants = [
+          {'id': r['id'], 'display_name': r['display_name'], 'kind': r['kind']}
+          for r in c.execute(
+            'SELECT p.id, p.display_name, p.kind FROM conversation_members cm '
+            "JOIN principals p ON p.id=cm.principal_id WHERE cm.conversation_id=? AND p.status='admitted' "
+            'ORDER BY p.id', (w['conversation_id'],),
+          ).fetchall()
+        ]
+        out = {
+          'message_id': mid,
+          'conversation_id': w['conversation_id'],
+          'rev': w['rev'],
+          'public': json.loads(w['public_json']),
+          'title': w['title'],
+          'summary': w['summary'],
+          'ended': bool(w['ended']),
+          'quiet_actions': bool(w['quiet_actions']),
+          'allow_collab_with_bot': bool(w['allow_collab_with_bot']),
+          'participants': participants,
+          'bot': _bot_view(bot_updated, w, now, admin=True),
+        }
+        if bot['scope_checkpoint']:
+          cp = c.execute('SELECT state_json, rev, updated_at FROM widget_bot_checkpoints '
+                         'WHERE widget_message_id=?', (mid,)).fetchone()
+          out['checkpoint'] = json.loads(cp['state_json']) if cp else None
+    if newly_revoked:
+      self.events.notify()
+      self._widget_bot_notify()
+    elif reconnected:
+      self.events.notify()
+    if dead:
+      raise ApiError(401, 'invalid_bot_token', 'widget bot token is no longer active')
+    return out
+
+  def widget_bot_patch(self, bot, mid, data):
+    bot = self._ensure_bot_live(bot['id'], expected_mid=mid)
+    if not isinstance(data, dict):
+      raise ApiError(422, 'bad_widget_patch')
+    forbidden = sorted(BOT_FORBIDDEN_FIELDS.intersection(data))
+    if forbidden:
+      raise ApiError(403, 'bot_field_forbidden', 'widget bot cannot modify forbidden fields', fields=forbidden)
+    _fields(data, 'expected_rev public title summary private_states checkpoint '
+                  'ack_actions reject_actions chat idempotency_key')
+    idem_key = _text(data['idempotency_key'], 128, 'idempotency_key') if 'idempotency_key' in data else None
+    req_body = {k: v for k, v in data.items() if k != 'idempotency_key'}
+    try:
+      req_hash = hashlib.sha256(_canonical_json(req_body).encode()).hexdigest()
+    except (ValueError, TypeError, RecursionError):
+      raise ApiError(422, 'bad_widget_json') from None
+    if idem_key is not None:
+      prev_ev = self.db.one(
+        'SELECT detail_json FROM widget_bot_events '
+        'WHERE widget_message_id=? AND bot_token_id=? AND idempotency_key=?',
+        (mid, bot['id'], idem_key),
+      )
+      if prev_ev:
+        detail = json.loads(prev_ev['detail_json'])
+        if detail.get('request_hash') != req_hash:
+          raise ApiError(409, 'idempotency_key_conflict', 'idempotency_key reused with different payload')
+        return detail['response']
+    scope_reqs = (
+      (('public', 'title', 'summary'), 'write_public'),
+      (('private_states',), 'write_private'),
+      (('checkpoint',), 'checkpoint'),
+      (('ack_actions', 'reject_actions'), 'consume_actions'),
+      (('chat',), 'widget_chat'),
+    )
+    for fields, scope in scope_reqs:
+      if any(f in data for f in fields) and not bot['scope_' + scope]:
+        raise ApiError(403, 'bot_scope_missing', f'widget bot lacks required scope: {scope}', scope=scope)
+    mut_fields = {'public', 'title', 'summary', 'private_states', 'checkpoint',
+                  'ack_actions', 'reject_actions', 'chat'}
+    if not mut_fields.intersection(data):
+      raise ApiError(422, 'bad_widget_patch')
+    self._charge_bot_write(mid)
+    now = self.now()
+    dead = False
+    newly_revoked = False
+    with self.db.tx() as c:
+      if idem_key is not None:
+        prev_ev = c.execute(
+          'SELECT detail_json FROM widget_bot_events '
+          'WHERE widget_message_id=? AND bot_token_id=? AND idempotency_key=?',
+          (mid, bot['id'], idem_key),
+        ).fetchone()
+        if prev_ev:
+          detail = json.loads(prev_ev['detail_json'])
+          if detail.get('request_hash') != req_hash:
+            raise ApiError(409, 'idempotency_key_conflict', 'idempotency_key reused with different payload')
+          return detail['response']
+      cur_bot, w, newly_revoked = self._check_bot_live_in_tx(c, bot['id'], mid, now)
+      if cur_bot is None:
+        dead = True
+      else:
+        _expect(w, data)
+        rev, cid = w['rev'] + 1, w['conversation_id']
+        title = _text(data.get('title', w['title']), 100, 'title')
+        summary = _text(data.get('summary', w['summary']), 500, 'summary')
+        public = _json(data['public'], 16384) if 'public' in data else w['public_json']
+        ack, reject = data.get('ack_actions', []), data.get('reject_actions', [])
+        if not isinstance(ack, list) or not isinstance(reject, list):
+          raise ApiError(422, 'bad_widget_patch')
+        if 'private_states' in data:
+          if w['au_kind'] == 'guest':
+            raise ApiError(403, 'guest_private_states_forbidden',
+                           'private_states are locked on Guest-authored widgets')
+          self._change_private(c, mid, self._private_changes(c, cid, data['private_states']), rev, now)
+        if 'checkpoint' in data:
+          if data['checkpoint'] is None:
+            c.execute('DELETE FROM widget_bot_checkpoints WHERE widget_message_id=?', (mid,))
+          else:
+            cp_json = _json(data['checkpoint'], BOT_CHECKPOINT_LIMIT)
+            c.execute(
+              'INSERT INTO widget_bot_checkpoints(widget_message_id,state_json,rev,updated_at) VALUES(?,?,?,?) '
+              'ON CONFLICT(widget_message_id) DO UPDATE SET '
+              'state_json=excluded.state_json, rev=excluded.rev, updated_at=excluded.updated_at',
+              (mid, cp_json, rev, now),
+            )
+        def _require_bot_action(aid_val):
+          arow = c.execute(
+            'SELECT id, status, delivery_target, claimed_by_bot_id FROM widget_actions '
+            'WHERE id=? AND widget_message_id=?', (_id(aid_val), mid),
+          ).fetchone()
+          if not arow:
+            raise ApiError(404, 'no_widget_action')
+          if arow['status'] != 'pending':
+            raise ApiError(409, 'already_resolved')
+          if arow['delivery_target'] != 'bot' or (
+              arow['claimed_by_bot_id'] is not None and arow['claimed_by_bot_id'] != bot['id']):
+            raise ApiError(409, 'action_not_claimed', 'action is not claimed by this bot')
+        acked_ids = []
+        for aid in ack:
+          _require_bot_action(aid)
+          receipt = self._resolve_widget_action(c, w, aid, 'applied', now, rev=rev)
+          self._action_event(c, w, receipt, rev=rev)
+          acked_ids.append(aid)
+        rejected_ids = []
+        for item in reject:
+          _fields(item, 'id reason')
+          _require_bot_action(item.get('id'))
+          receipt = self._resolve_widget_action(c, w, item['id'], 'rejected', now,
+                                                reason=_text(item.get('reason'), 240, 'reason'))
+          self._action_event(c, w, receipt, rev=rev)
+          rejected_ids.append(item['id'])
+        chat_body = _chat_body(data['chat']) if 'chat' in data else None
+        if summary != w['summary']:
+          body = w['body'].removesuffix(w['summary']) + summary
+          if len(body) > self.settings.max_message_chars:
+            raise ApiError(413, 'body_too_long')
+          conv = c.execute('SELECT * FROM conversations WHERE id=?', (cid,)).fetchone()
+          ctrl_p = self._principal(c, w['controller_principal_id'])
+          if ctrl_p:
+            self.message_hook_warnings(ctrl_p, conv, body, False, False, False, False, False, c=c,
+                                       has_agent_target=False)
+          c.execute('UPDATE messages SET body=? WHERE id=?', (body, mid))
+        if chat_body is not None:
+          self._append_bot_widget_chat(c, w, cur_bot, chat_body, now)
+        before, after = {}, {}
+        for key, old, new in (('title', w['title'], title), ('summary', w['summary'], summary),
+                              ('public', w['public_json'], public), ('chat', None, chat_body)):
+          if key in data and old != new:
+            before[key] = json.loads(old) if key == 'public' else old
+            after[key] = json.loads(new) if key == 'public' else new
+        if acked_ids:
+          after['acked_count'] = len(acked_ids)
+        if rejected_ids:
+          after['rejected_count'] = len(rejected_ids)
+        if not after and 'checkpoint' in data:
+          after['checkpoint_updated'] = True
+        if not after and 'private_states' in data:
+          after['private_updated'] = True
+        c.execute(
+          'INSERT INTO widget_state_audit(message_id,rev,event_kind,actor_principal_id,fields_json,'
+          "before_json,after_json,created_at,actor_kind,bot_token_id,bot_label) "
+          "VALUES(?,?,'state_edit',?,?,?,?,?,'bot',?,?)",
+          (mid, rev, w['controller_principal_id'], json.dumps(sorted(after)),
+           json.dumps(mask_credentials(before)), json.dumps(mask_credentials(after)),
+           now, cur_bot['id'], cur_bot['label']),
+        )
+        c.execute(
+          'UPDATE widget_states SET public_json=?,summary=?,title=?,rev=?,updated_at=?,'
+          "last_edited_by_principal_id=NULL,last_edited_by_kind='bot',"
+          'last_edited_by_bot_token_id=?,last_edited_by_bot_label=?,last_edited_at=? WHERE message_id=?',
+          (public, summary, title, rev, now, cur_bot['id'], cur_bot['label'], now, mid),
+        )
+        c.execute('UPDATE widget_bot_tokens SET last_seen_at=? WHERE id=?', (now, cur_bot['id']))
+        editor = {'kind': 'bot', 'label': cur_bot['label'], 'display_name': cur_bot['label']}
+        event = dict(
+          conversation_id=cid, message_id=mid, rev=rev, ended=False, summary=summary,
+          bundle_sha256=w['bundle_sha256'], acked_actions=acked_ids, rejected_actions=rejected_ids,
+          author_principal_id=w['author_principal_id'], is_guest_author=(w['au_kind'] == 'guest'),
+          last_edited_by=editor, last_edited_by_kind='bot',
+          last_edited_by_bot_label=cur_bot['label'], last_edited_at=now,
+          bot={'status': 'active', 'label': cur_bot['label']},
+          quiet_actions=bool(w['quiet_actions']), allow_collab_with_bot=bool(w['allow_collab_with_bot']),
+          **_quiet_count_fields(c, w),
+        )
+        if 'public' in data and len(public.encode('utf-8')) <= 16384:
+          event['public'] = json.loads(public)
+        ev_cur = c.execute(
+          'INSERT INTO widget_bot_events(widget_message_id,bot_token_id,bot_label,event_kind,'
+          'idempotency_key,detail_json,created_at) VALUES(?,?,?,?,?,?,?)',
+          (mid, cur_bot['id'], cur_bot['label'], 'patch', idem_key, '{}', now),
+        )
+        event['bot_event_seq'] = int(ev_cur.lastrowid)
+        c.execute(
+          'UPDATE widget_bot_events SET detail_json=? WHERE id=?',
+          (json.dumps({'rev': rev, 'request_hash': req_hash, 'response': event}), ev_cur.lastrowid),
+        )
+        self.events.append(c, 'widget', **event)
+    if dead:
+      if newly_revoked:
+        self.events.notify()
+        self._widget_bot_notify()
+      raise ApiError(401, 'invalid_bot_token', 'widget bot token is no longer active')
+    self.events.notify()
+    return event
+
+  def widget_bot_chat_send(self, bot, mid, data):
+    bot = self._ensure_bot_live(bot['id'], expected_mid=mid, require_scope='widget_chat')
+    _fields(data, 'body')
+    body = _chat_body(data.get('body'))
+    self._charge_bot_write(mid)
+    now = self.now()
+    dead = False
+    newly_revoked = False
+    item = None
+    with self.db.tx() as c:
+      cur_bot, w, newly_revoked = self._check_bot_live_in_tx(c, bot['id'], mid, now)
+      if cur_bot is None:
+        dead = True
+      else:
+        item = self._append_bot_widget_chat(c, w, cur_bot, body, now)
+        self._touch_bot_seen_in_tx(c, w, cur_bot, now)
+        c.execute(
+          'INSERT INTO widget_bot_events(widget_message_id,bot_token_id,bot_label,event_kind,detail_json,created_at) '
+          'VALUES(?,?,?,?,?,?)',
+          (mid, cur_bot['id'], cur_bot['label'], 'chat', json.dumps({'chat_id': item['id']}), now),
+        )
+    if dead:
+      if newly_revoked:
+        self.events.notify()
+        self._widget_bot_notify()
+      raise ApiError(401, 'invalid_bot_token', 'widget bot token is no longer active')
+    self.events.notify()
+    return {'message': item}
+
+  def widget_bot_claim_actions(self, bot, mid, wait=0):
+    bot = self._ensure_bot_live(bot['id'], expected_mid=mid, require_scope='consume_actions')
+    if type(wait) is bool or not isinstance(wait, (int, float)) or not math.isfinite(wait) or not 0 <= wait <= BOT_CLAIM_MAX_WAIT:
+      raise ApiError(422, 'bad_wait', f'wait must be between 0 and {int(BOT_CLAIM_MAX_WAIT)} seconds')
+    wait = float(wait)
+    if wait == 0.0:
+      self._charge_zero_wait_poll(bot['id'])
+    with self._widget_bot_lock:
+      if bot['id'] in self._widget_bot_polls:
+        raise ApiError(409, 'claim_poll_in_flight', 'another claim long-poll is already open for this bot')
+      if len(self._widget_bot_polls) >= BOT_MAX_ORG_POLLS:
+        raise ApiError(429, 'bot_poll_cap', 'maximum concurrent widget bot claim polls reached', retry_after=5)
+      self._widget_bot_polls.add(bot['id'])
+    try:
+      deadline = time.monotonic() + wait
+      while True:
+        now = self.now()
+        dead = False
+        newly_revoked = False
+        reconnected = False
+        cur_rev = None
+        claimed = None
+        lease_until = now + BOT_LEASE_SECONDS
+        with self.db.tx() as c:
+          cur_bot, w, newly_revoked = self._check_bot_live_in_tx(c, bot['id'], mid, now)
+          if cur_bot is None:
+            dead = True
+          else:
+            cur_rev = w['rev']
+            reconnected = self._touch_bot_seen_in_tx(c, w, cur_bot, now)
+            c.execute(
+              "UPDATE widget_actions SET claimed_by_bot_id=NULL, lease_until=NULL "
+              "WHERE widget_message_id=? AND status='pending' AND delivery_target='bot' "
+              'AND claimed_by_bot_id IS NOT NULL AND lease_until <= ?',
+              (mid, now),
+            )
+            rows = c.execute(
+              'SELECT a.*, p.handle, p.display_name, p.kind AS actor_kind '
+              'FROM widget_actions a JOIN principals p ON p.id=a.actor_principal_id '
+              "WHERE a.widget_message_id=? AND a.status='pending' AND a.delivery_target='bot' "
+              'AND a.claimed_by_bot_id IS NULL ORDER BY a.id ASC LIMIT ?',
+              (mid, BOT_CLAIM_BATCH),
+            ).fetchall()
+            if rows:
+              claimed = []
+              for r in rows:
+                c.execute(
+                  'UPDATE widget_actions SET claimed_by_bot_id=?, lease_until=?, attempts=attempts+1 WHERE id=?',
+                  (bot['id'], lease_until, r['id']),
+                )
+                item = {
+                  'id': r['id'],
+                  'widget_message_id': r['widget_message_id'],
+                  'actor_principal_id': r['actor_principal_id'],
+                  'actor': {'id': r['actor_principal_id'], 'handle': r['handle'],
+                            'display_name': r['display_name'], 'kind': r['actor_kind']},
+                  'expected_rev': r['expected_rev'],
+                  'action': r['action'],
+                  'payload': json.loads(r['payload_json']),
+                  'client_action_id': r['client_action_id'],
+                  'attempts': r['attempts'] + 1,
+                  'lease_until': lease_until,
+                  'quiet': bool(r['quiet']),
+                  'created_at': r['created_at'],
+                }
+                if r['authority'] == 'guest':
+                  item['authority'] = 'guest'
+                claimed.append(item)
+        if dead:
+          if newly_revoked:
+            self.events.notify()
+            self._widget_bot_notify()
+          raise ApiError(401, 'invalid_bot_token', 'widget bot token is no longer active')
+        if reconnected:
+          self.events.notify()
+        if claimed is not None:
+          return {'actions': claimed, 'lease_until': lease_until, 'rev': cur_rev}
+        rem = deadline - time.monotonic()
+        if rem <= 0 or self._widget_bot_stopping:
+          return {'actions': [], 'rev': cur_rev}
+        with self._widget_bot_lock:
+          if self._widget_bot_stopping:
+            return {'actions': [], 'rev': cur_rev}
+          self._widget_bot_cv.wait(timeout=min(rem, 1.0))
+    finally:
+      with self._widget_bot_lock:
+        self._widget_bot_polls.discard(bot['id'])
+
+  def widget_bot_escalate_action(self, bot, mid, aid, data=None):
+    bot = self._ensure_bot_live(bot['id'], expected_mid=mid, require_scope='escalate_actions')
+    payload = {} if data is None else data
+    _fields(payload, 'reason')
+    reason = _text(payload['reason'], 240, 'reason') if 'reason' in payload else None
+    self._charge_bot_write(mid)
+    now = self.now()
+    dead = False
+    newly_revoked = False
+    receipt = None
+    with self.db.tx() as c:
+      cur_bot, w, newly_revoked = self._check_bot_live_in_tx(c, bot['id'], mid, now)
+      if cur_bot is None:
+        dead = True
+      else:
+        a = c.execute('SELECT * FROM widget_actions WHERE id=? AND widget_message_id=?',
+                      (_id(aid), mid)).fetchone()
+        if not a:
+          raise ApiError(404, 'no_widget_action')
+        if (a['status'] != 'pending' or a['delivery_target'] != 'bot'
+            or a['claimed_by_bot_id'] != cur_bot['id']
+            or (a['lease_until'] is not None and a['lease_until'] <= now)):
+          raise ApiError(409, 'action_not_claimed', 'action is not actively claimed by this bot')
+        receipt, _delivered = self._convert_bot_action_to_controller_in_tx(
+          c, w, a, now, source='widget_bot_escalate', require_wake=True,
+        )
+        self._touch_bot_seen_in_tx(c, w, cur_bot, now)
+        c.execute(
+          'INSERT INTO widget_bot_events(widget_message_id,bot_token_id,bot_label,event_kind,detail_json,created_at) '
+          'VALUES(?,?,?,?,?,?)',
+          (mid, cur_bot['id'], cur_bot['label'], 'escalate',
+           json.dumps({'action_id': a['id'], 'reason': reason}), now),
+        )
+    if dead:
+      if newly_revoked:
+        self.events.notify()
+        self._widget_bot_notify()
+      raise ApiError(401, 'invalid_bot_token', 'widget bot token is no longer active')
     self.events.notify()
     self.delivery_cv_notify()
     return {'action': receipt}
+
+  def widget_bot_wake(self, bot, mid, data):
+    bot = self._ensure_bot_live(bot['id'], expected_mid=mid, require_scope='wake_agents')
+    _fields(data, 'targets reason')
+    reason = data.get('reason')
+    if reason not in BOT_WAKE_REASONS:
+      raise ApiError(422, 'bad_wake_reason', 'reason must be your_turn, input_needed, or state_changed')
+    targets = data.get('targets')
+    if (not isinstance(targets, list) or not 1 <= len(targets) <= 16
+        or any(type(t) is not int or not 0 < t < 2**63 for t in targets)
+        or len(set(targets)) != len(targets)):
+      raise ApiError(422, 'bad_wake_targets', 'targets must be 1 to 16 distinct positive principal IDs')
+    self._charge_bot_write(mid)
+    now = self.now()
+    woken = []
+    deduped = []
+    dead = False
+    newly_revoked = False
+    reconnected = False
+    rev = None
+    with self.db.tx() as c:
+      cur_bot, w, newly_revoked = self._check_bot_live_in_tx(c, bot['id'], mid, now)
+      if cur_bot is None:
+        dead = True
+      else:
+        cid, rev = w['conversation_id'], w['rev']
+        reconnected = self._touch_bot_seen_in_tx(c, w, cur_bot, now)
+        # Collect originating Guest principals for #365 wake restriction enforcement.
+        guest_origins = self._widget_guest_origins_in_tx(c, w, bot_id=cur_bot['id'])
+        to_create = []
+        for tid in targets:
+          if not self._admitted_agent_member(c, cid, tid):
+            raise ApiError(403, 'invalid_wake_target', 'wake target must be an admitted Home agent in this chat')
+          if not self._agent_supports_widget_bot_wakes(c, tid, now):
+            raise ApiError(409, 'wake_unsupported', 'target agent does not advertise widget_bot_wakes_v1')
+          for gid in guest_origins:
+            if not self.guest_can_wake(c, gid, cid, tid):
+              raise ApiError(403, 'guest_agent_disabled', 'originating Guest cannot wake target agent')
+          if c.execute(
+              'SELECT 1 FROM widget_bot_wakes WHERE widget_message_id=? AND rev=? AND target_principal_id=?',
+              (mid, rev, tid),
+          ).fetchone():
+            deduped.append(tid)
+            continue
+          recent = c.execute(
+            'SELECT COUNT(*) FROM widget_bot_wakes WHERE target_principal_id=? AND created_at>?',
+            (tid, now - 60),
+          ).fetchone()[0]
+          if recent >= BOT_WAKE_RATE_PER_MIN:
+            raise ApiError(429, 'wake_rate_limit', 'widget bot wake rate limit exceeded for target',
+                           retry_after=60)
+          to_create.append(tid)
+        wake_ids = []
+        for tid in to_create:
+          body = f'Widget #{mid} bot wake at rev {rev}: {reason}'
+          wmid = c.execute(
+            'INSERT INTO messages(conversation_id,sender_id,recipient_id,body,mode,priority,state,created_at,'
+            "message_kind,widget_message_id,source) VALUES(?,?,?,?,'queue',0,'waiting',?,'widget_action',?,'guest_api')",
+            (cid, w['controller_principal_id'], tid, body, now, mid),
+          ).lastrowid
+          c.execute('INSERT INTO message_deliveries(message_id,recipient_id,created_at) VALUES(?,?,?)',
+                    (wmid, tid, now))
+          wb_id = c.execute(
+            'INSERT INTO widget_bot_wakes(widget_message_id,rev,target_principal_id,bot_token_id,bot_label,'
+            'reason,wake_message_id,created_at) VALUES(?,?,?,?,?,?,?,?)',
+            (mid, rev, tid, cur_bot['id'], cur_bot['label'], reason, wmid, now),
+          ).lastrowid
+          wake_ids.append(wb_id)
+          woken.append(tid)
+        c.execute(
+          'INSERT INTO widget_bot_events(widget_message_id,bot_token_id,bot_label,event_kind,detail_json,created_at) '
+          'VALUES(?,?,?,?,?,?)',
+          (mid, cur_bot['id'], cur_bot['label'], 'wake',
+           json.dumps({'rev': rev, 'reason': reason, 'woken': woken, 'deduped': deduped,
+                       'wake_ids': wake_ids, 'guest_origins': sorted(guest_origins)}), now),
+        )
+    if dead:
+      if newly_revoked:
+        self.events.notify()
+        self._widget_bot_notify()
+      raise ApiError(401, 'invalid_bot_token', 'widget bot token is no longer active')
+    if woken or reconnected:
+      self.events.notify()
+    if woken:
+      self.delivery_cv_notify()
+    return {'ok': True, 'rev': rev, 'reason': reason, 'woken': woken, 'deduped': deduped}
+
+  def sweep_widget_bots(self):
+    now = self.now()
+    changed = False
+    delivered = False
+    with self.db.tx() as c:
+      for bot in c.execute('SELECT * FROM widget_bot_tokens WHERE revoked_at IS NULL AND expires_at<=?',
+                           (now,)).fetchall():
+        w = self._widget_row(c, bot['widget_message_id'])
+        self._revoke_widget_bot_in_tx(c, w, bot, now, reason='expired')
+        changed = True
+      c.execute(
+        "UPDATE widget_actions SET claimed_by_bot_id=NULL, lease_until=NULL "
+        "WHERE status='pending' AND delivery_target='bot' AND claimed_by_bot_id IS NOT NULL AND lease_until<=?",
+        (now,),
+      )
+      for bot in c.execute(
+          'SELECT * FROM widget_bot_tokens WHERE revoked_at IS NULL AND scope_consume_actions=1',
+      ).fetchall():
+        ref = bot['last_seen_at'] if bot['last_seen_at'] is not None else bot['created_at']
+        if (now - ref) <= BOT_OFFLINE_SECONDS:
+          continue
+        w = self._widget_row(c, bot['widget_message_id'])
+        if w is None or w['ended']:
+          self._revoke_widget_bot_in_tx(c, w, bot, now, reason='widget_ended', purge_checkpoint=True)
+          changed = True
+          continue
+        if bot['delivery_mode'] == 'bot_strict':
+          rejected = self._settle_bot_pending_actions_in_tx(c, w, bot['id'], now, reason=BOT_OFFLINE_REASON)
+          already_logged = c.execute(
+            "SELECT 1 FROM widget_bot_events WHERE widget_message_id=? AND bot_token_id=? "
+            "AND event_kind='bot_offline' AND created_at>=? LIMIT 1",
+            (w['message_id'], bot['id'], ref),
+          ).fetchone()
+          if rejected or not already_logged:
+            c.execute(
+              'INSERT INTO widget_bot_events(widget_message_id,bot_token_id,bot_label,event_kind,detail_json,created_at) '
+              'VALUES(?,?,?,?,?,?)',
+              (w['message_id'], bot['id'], bot['label'], 'bot_offline',
+               json.dumps({'rejected_actions': rejected}), now),
+            )
+            self.events.append(
+              c, 'widget', conversation_id=w['conversation_id'], message_id=w['message_id'],
+              rev=w['rev'], ended=False, summary=w['summary'], bundle_sha256=w['bundle_sha256'],
+              acked_actions=[], rejected_actions=rejected,
+              author_principal_id=w['author_principal_id'], is_guest_author=(w['au_kind'] == 'guest'),
+              **_widget_editor_fields(w),
+              **_quiet_count_fields(c, w),
+              bot_event_seq=_bot_event_seq(c, w['message_id']),
+              bot_lifecycle=True,
+              bot={'status': 'offline', 'label': bot['label']},
+              quiet_actions=bool(w['quiet_actions']), allow_collab_with_bot=bool(w['allow_collab_with_bot']),
+            )
+            changed = True
+        else:
+          pending = c.execute(
+            "SELECT * FROM widget_actions WHERE widget_message_id=? AND status='pending' "
+            "AND delivery_target='bot' ORDER BY id ASC",
+            (w['message_id'],),
+          ).fetchall()
+          converted_ids = []
+          rejected_fb = []
+          for a in pending:
+            _receipt_out, sent = self._convert_bot_action_to_controller_in_tx(
+              c, w, a, now, source='widget_bot_fallback', require_wake=False,
+            )
+            changed = True
+            if sent:
+              delivered = True
+              converted_ids.append(a['id'])
+            else:
+              rejected_fb.append(a['id'])
+          already_logged = c.execute(
+            "SELECT 1 FROM widget_bot_events WHERE widget_message_id=? AND bot_token_id=? "
+            "AND event_kind='bot_offline' AND created_at>=? LIMIT 1",
+            (w['message_id'], bot['id'], ref),
+          ).fetchone()
+          if converted_ids or rejected_fb or not already_logged:
+            c.execute(
+              'INSERT INTO widget_bot_events(widget_message_id,bot_token_id,bot_label,event_kind,detail_json,created_at) '
+              'VALUES(?,?,?,?,?,?)',
+              (w['message_id'], bot['id'], bot['label'], 'bot_offline',
+               json.dumps({'converted_actions': converted_ids, 'rejected_actions': rejected_fb}), now),
+            )
+            self.events.append(
+              c, 'widget', conversation_id=w['conversation_id'], message_id=w['message_id'],
+              rev=w['rev'], ended=False, summary=w['summary'], bundle_sha256=w['bundle_sha256'],
+              acked_actions=[], rejected_actions=rejected_fb,
+              author_principal_id=w['author_principal_id'], is_guest_author=(w['au_kind'] == 'guest'),
+              **_widget_editor_fields(w),
+              **_quiet_count_fields(c, w),
+              bot_event_seq=_bot_event_seq(c, w['message_id']),
+              bot_lifecycle=True,
+              bot={'status': 'offline', 'label': bot['label']},
+              quiet_actions=bool(w['quiet_actions']), allow_collab_with_bot=bool(w['allow_collab_with_bot']),
+            )
+            changed = True
+      for bot in c.execute(
+          'SELECT * FROM widget_bot_tokens WHERE revoked_at IS NULL AND scope_audio_source=1',
+      ).fetchall():
+        ref = bot['last_seen_at'] if bot['last_seen_at'] is not None else bot['created_at']
+        if (now - ref) <= BOT_OFFLINE_SECONDS:
+          continue
+        dropped_audio = self._drop_audio_sessions_for_bot(bot['id'], reason='source_offline', record=False)
+        if dropped_audio:
+          self._record_audio_audits_in_tx(c, dropped_audio, now)
+          changed = True
+    self.sweep_widget_audio()
+    if changed:
+      self.events.notify()
+      self._widget_bot_notify()
+    if delivered:
+      self.delivery_cv_notify()

@@ -25,6 +25,7 @@ from .billing import (API_ACCOUNT_RE, API_KEY_PREFIX, PROVIDER_NAMES, clean_bill
 from .compaction import CompactionMixin, valid_percentage
 from .db import dumps, loads
 from .events import ApiError
+from .host_config import ingest_host_config
 from .progress import (
   clean_bullet_full_text, clean_bullet_summary, enforce_packet_full_text_budget,
 )
@@ -395,11 +396,16 @@ MCP_SEAT_CAPABILITIES = {'images': True, 'files': True}   # Remote MCP seats can
 
 def clean_capabilities(caps):
   result = {key: isinstance(caps, dict) and caps.get(key) is True for key in ('images', 'files')}
-  for opt in ('compact', 'steer', 'hook_repair', 'system_sender', 'usage_ledger', 'usage_pending'):
+  for opt in ('compact', 'steer', 'hook_repair', 'system_sender', 'usage_ledger', 'usage_pending', 'host_config_v1'):
     if isinstance(caps, dict) and caps.get(opt) is True:
       result[opt] = True
-  if isinstance(caps, dict) and type(caps.get('guest_turns')) is bool:
-    result['guest_turns'] = caps['guest_turns']
+  for bkey in ('guest_turns', 'guest_widget_actions', 'widget_bot_wakes_v1'):
+    if isinstance(caps, dict) and type(caps.get(bkey)) is bool:
+      result[bkey] = caps[bkey]
+  if isinstance(caps, dict) and isinstance(caps.get('guest_tool_mode'), str):
+    mode = caps['guest_tool_mode'].strip()
+    if 1 <= len(mode) <= 32 and re.fullmatch(r'[A-Za-z0-9_.-]+', mode):
+      result['guest_tool_mode'] = mode
   return result
 
 
@@ -1509,10 +1515,12 @@ class RegistryMixin(CompactionMixin):
         c.execute("UPDATE message_deliveries SET state='failed', state_reason='recipient revoked', "
                   'failed_at=?, lease_id=NULL, lease_until=NULL WHERE id=?', (now, d['id']))
         self._sync_group_message_state(c, d['message_id'], now)
+      self._revoke_widget_bots_for_principal_in_tx(c, pid, now, reason='principal_revoked')
       self.events.append(c, 'principal', id=pid, action='revoked')
       self._questions_touch(c, sender_id=pid)
     self.events.notify()
     self.delivery_cv_notify()
+    self._widget_bot_notify()
     return {'revoked': True, 'failed_messages': len(failed) + len(failed_deliv)}
 
   def update_principal(self, pid, data, *, mcp_only=False, actor=None, is_admin=False):
@@ -2199,6 +2207,26 @@ class RegistryMixin(CompactionMixin):
         meter = None if awaiting_measurement else old_status.get('context_pct')
         presence_data = {**data, 'status': {**status, 'context_pct': meter}}
       self._upsert_presence(c, pid, presence_data, now, online=True)
+      c.execute('SAVEPOINT host_config_ingest')
+      try:
+        host_config_needed = ingest_host_config(c, pid, instance, prev['instance_id'] if prev else None, data, now)
+        c.execute('RELEASE SAVEPOINT host_config_ingest')
+      except Exception:
+        log.warning('host_config ingestion failed for principal %s', pid, exc_info=True)
+        host_config_needed = False
+        try:
+          c.execute('ROLLBACK TO SAVEPOINT host_config_ingest')
+          c.execute('RELEASE SAVEPOINT host_config_ingest')
+          if any(data.get(k) is not None for k in ('host_config', 'host_config_fingerprint', 'host_config_host_fingerprint')):
+            c.execute(
+              'INSERT OR REPLACE INTO connector_host_config '
+              '(principal_id, connector_instance_id, fingerprint, host_fingerprint, snapshot_json, '
+              'invalid_reason, loaded_at, changed_since_load, reported_at, updated_at) '
+              "VALUES (?, ?, NULL, NULL, NULL, 'bad_format', NULL, 0, ?, ?)",
+              (pid, instance, now, now),
+            )
+        except Exception:
+          log.warning('host_config fallback write failed for principal %s', pid, exc_info=True)
       if isinstance(data.get('control'), dict):
         self.upsert_agent_control(c, pid, data['control'], now)
       # ii. Omitting model_catalog keeps the stored one for the same instance; a new instance
@@ -2359,6 +2387,7 @@ class RegistryMixin(CompactionMixin):
       'features': {'usage_ledger': 1 if self.settings.billing_ingest else 0, 'api_pools': 1,
                    'guest_read_redaction': 1, 'memory_delta': 1, 'skills': 1, 'legatus_release': 1},
       **({'legatus_release': legatus_rel} if legatus_rel is not None else {}),
+      **({'host_config_needed': True} if host_config_needed else {}),
       **({'account': 'rejected'} if account_rejected else {}),
       **({'model_config_ack': ack_result} if ack_result is not None else {}),
     }
@@ -2522,6 +2551,26 @@ class RegistryMixin(CompactionMixin):
       'last_claim_at': self._last_claim_ts(pid),
       'model_catalog': loads(r['model_catalog']),
     }
+
+  def _controller_supports_guest_widgets(self, c, pid, now):
+    r = c.execute('SELECT * FROM presence WHERE principal_id=?', (pid,)).fetchone()
+    if not r or r['connector'] == 'mcp':
+      return False
+    online, _ = self._is_presence_online(r, now, None)
+    if not online:
+      return False
+    caps = loads(r['capabilities'], {}) or {}
+    return isinstance(caps, dict) and caps.get('guest_widget_actions') is True
+
+  def _agent_supports_widget_bot_wakes(self, c, pid, now):
+    r = c.execute('SELECT * FROM presence WHERE principal_id=?', (pid,)).fetchone()
+    if not r or r['connector'] == 'mcp':
+      return False
+    online, _ = self._is_presence_online(r, now, None)
+    if not online:
+      return False
+    caps = loads(r['capabilities'], {}) or {}
+    return isinstance(caps, dict) and caps.get('widget_bot_wakes_v1') is True
 
   # --- model catalog and desired model (schema v7) --------------------------
 

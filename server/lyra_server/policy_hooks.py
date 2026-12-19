@@ -41,7 +41,7 @@ _KEY_START = r'-----BEGIN (?:[A-Z0-9 -]{1,40} )?PRIVATE KEY-----'
 _PREFIXED = (
   r'(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}'
   r'|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[A-Z0-9]{16}'
-  r'|AIza[A-Za-z0-9_-]{30,}|lygs_[A-Za-z0-9_-]{32,}|lyg_[A-Za-z0-9_-]{32,}|lyra_[a-z0-9]{1,16}_[A-Za-z0-9_-]{12,})'
+  r'|AIza[A-Za-z0-9_-]{30,}|lygs_[A-Za-z0-9_-]{32,}|lyg_[A-Za-z0-9_-]{32,}|lywb_[A-Za-z0-9_-]{32,}|lyra_[a-z0-9]{1,16}_[A-Za-z0-9_-]{12,})'
 )
 # Guest projection and rule names deliberately match more broadly than the mandatory write check.
 SECRET = re.compile(

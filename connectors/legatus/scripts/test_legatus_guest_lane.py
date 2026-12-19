@@ -181,9 +181,11 @@ class LocalBoardTests(local.EndToEndSessionIntegrationTests):
                 self.assertEqual(alert.call_args.args[0], "owner")
             self.assertTrue(worker.guest_lock.exists())
             self.assertFalse(worker.presence(True, False)["capabilities"]["guest_turns"])
+            self.assertFalse(worker.presence(True, False)["capabilities"]["widget_bot_wakes_v1"])
             self.assertEqual(store.ledger_get(worker.handle, mid)["outcome"], "guest_denied")
             fresh = self.worker()
             self.assertFalse(fresh.presence(True, False)["capabilities"]["guest_widget_actions"])
+            self.assertFalse(fresh.presence(True, False)["capabilities"]["widget_bot_wakes_v1"])
             self.server.push({"content": "wrong"}, {"content": "OK"})
             await fresh.verify_guest_lane()
             self.assertTrue(fresh._guest_locked)
@@ -193,8 +195,10 @@ class LocalBoardTests(local.EndToEndSessionIntegrationTests):
             self.assertIs(caps["guest_turns"], True)
             self.assertEqual(caps["guest_tool_mode"], "none")
             self.assertIs(caps["guest_widget_actions"], True)
+            self.assertIs(caps["widget_bot_wakes_v1"], True)
             from lyra_server.registry import clean_capabilities
             self.assertIs(clean_capabilities(caps)["guest_turns"], True)
+            self.assertIs(clean_capabilities(caps)["widget_bot_wakes_v1"], True)
             self.assertEqual(self.replies(mid), [])
 
         asyncio.run(asyncio.wait_for(run(), 20))

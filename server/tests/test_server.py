@@ -675,7 +675,9 @@ class GuestAccountTests(ServerCase):
     board = fetch('/board')
     self.assertEqual(board['projects'], fetch('/projects')['projects'])
     self.assertEqual(board['conversations'], fetch('/conversations')['conversations'])
-    self.assertEqual(board['viewer'], {'principal_id': guest_id, 'display_name': 'task-reader', 'handle': 'task-reader', 'role': 'guest', 'avatar': None, 'can_message_agents': False})
+    self.assertEqual(board['viewer'], {'principal_id': guest_id, 'display_name': 'task-reader', 'handle': 'task-reader', 'role': 'guest', 'avatar': None, 'can_message_agents': False,
+                                        'can_create_live_widget': False, 'can_edit_widget_state': False,
+                                        'token_can_edit_widget_state': False, 'effective_token_can_edit_widget_state': False})
     self.assertEqual(set(board), {'viewer','owner','guest_faces','agents','projects','conversations','settings','favorites','questions_open','hosts','pools','needs','server_storage','last_event_id'})
     self.assertEqual(board['favorites'], [])
     self.assertEqual(board['hosts'] + board['pools'] + board['needs'], [])
@@ -3401,7 +3403,7 @@ class SenateAndConsulTests(ServerCase):
       self.assertEqual(int(ver), SCHEMA_VERSION)
       self.assertIn('worker_ids', [r['name'] for r in db.all('PRAGMA table_info(task_history)')])
       self.assertIn('active_worker_principal_id', [r['name'] for r in db.all('PRAGMA table_info(tasks)')])
-      self.assertEqual(SCHEMA_VERSION, 49)
+      self.assertEqual(SCHEMA_VERSION, 55)
       self.assertIn('name', [r['name'] for r in db.all('PRAGMA table_info(pools)')])
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_memory_revisions'"))
       self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_diary'"))
@@ -6697,7 +6699,7 @@ class ProjectAvatarTests(ServerCase):
       self.assertEqual(v9['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 49)
+        self.assertEqual(SCHEMA_VERSION, 55)
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_mentions'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_message_mentions_principal'"))
         self.assertIsNotNone(db.one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_guest_projects_project'"))
@@ -9442,7 +9444,7 @@ class AccountPoolRenameTests(ServerCase):
       self.assertEqual(pre['integrity'], 'ok')
       db = Database(restored)
       try:
-        self.assertEqual(SCHEMA_VERSION, 49)
+        self.assertEqual(SCHEMA_VERSION, 55)
         self.assertEqual(int(db.one("SELECT value FROM meta WHERE key='schema_version'")[0]), SCHEMA_VERSION)
         cols = [r['name'] for r in db.all('PRAGMA table_info(pools)')]
         self.assertIn('name', cols)
@@ -9615,7 +9617,7 @@ class RosterOrderTests(ServerCase):
   def test_v30_to_v31_migration_owner_prefs_and_backup(self):
     from lyra_server.db import Database
 
-    self.assertEqual(SCHEMA_VERSION, 49)
+    self.assertEqual(SCHEMA_VERSION, 55)
     self.assertIn('owner_prefs', backup.TABLES)
 
     data_dir = Path(tmpdir())

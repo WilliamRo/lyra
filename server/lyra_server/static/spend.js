@@ -11,7 +11,11 @@
   const SOURCES = [['native', 'runtime cost'], ['override', 'rate card'], ['catalog', 'bundled catalog']];
   const TTL = 60000;                                   // Senate sections refetch at most once a minute
   const SP = { dlg: null, shell: null, q: null, period: 'today', task: '', seq: 0, trigger: null };
-  const SEN = { conn: null, connAt: 0, spend: null, spendAt: 0, busy: false };
+  const SEN = {
+    conn: null, connAt: 0, spend: null, spendAt: 0, busy: false, seq: 0,
+    connPage: 1, connAttention: false, expandedHosts: new Set(), spendPage: 1,
+    expandedSpendPools: new Set(),
+  };
 
   // Task #281: an amount is integer nano-units of one currency, and every label names that currency. Amounts come
   // as the server's own text (amount_text, cap_text, ...); fmt() only fills the gaps it leaves (source splits and
@@ -655,14 +659,15 @@
 
   // --- Senate: Connectors and API spend ----------------------------------------------------------------------------
 
-  function senateSection(id, title, lede) {
+  function senateSection(id, title, lede, beforeTitleId) {
     let sec = document.getElementById(id);
     if (!sec) {
       sec = h('section', { id, class: 'admin-section', 'aria-labelledby': id + '-title' },
         h('h2', { id: id + '-title', class: 'pane-title', text: title }), h('p', { class: 'muted lede', text: lede }),
         h('div', { class: 'sp-sen-body' }));
-      const pools = document.getElementById('pools-title')?.closest('section');
-      if (pools) pools.before(sec); else return null;
+      const anchor = (beforeTitleId && document.getElementById(beforeTitleId)?.closest('section'))
+        || document.getElementById('pools-title')?.closest('section');
+      if (anchor) anchor.before(sec); else return null;
     }
     return sec.querySelector('.sp-sen-body');
   }
@@ -671,40 +676,928 @@
     current: ['ok', 'Current'], behind: ['warn', 'Update available'], unreported: ['warn', 'Update available'],
     unknown: ['', 'Unpublished build'], floor: ['bad', 'Update required'],
   };
+  const CFG_DIALOG_ID = 'connector-config-dialog';
+  const CFG_MIN_W = 360;
+  const CFG_MAX_W = 780;
+  const CFG_DEFAULT_W = 520;
+  const CFG_RATIO = 0.92;
+  const CFG_DESKTOP_MIN = 600;
+  const CFG_WIDTH_KEY = 'conn-cfg-width';
+  const CFG_STATE_PILL = {
+    current: ['ok', 'Config current'],
+    stale: ['warn', 'Restart needed'],
+    offline: ['', 'Offline (last known)'],
+    unreported: ['', 'Not reported'],
+    invalid: ['bad', 'Config invalid'],
+  };
+  const INVALID_REASON_TEXT = {
+    oversized: 'Snapshot exceeded the 4,096-byte cap.',
+    bad_format: 'Snapshot was not valid JSON or contained unsupported values.',
+    bad_version: 'Snapshot format version is not supported by this server.',
+    bad_schema: 'Snapshot did not match the allowlisted configuration schema.',
+    bad_fingerprint: 'Snapshot fingerprint was missing, malformed, or mismatched.',
+  };
+  const PERM_TONE = { deny_all: '', read_only: 'info', workspace_write: 'ok', allow_all: 'warn', full_access: 'bad' };
+  const SOURCE_TONE = { session: 'info', host: 'ok', provider: 'hold', default: '' };
+  const POLICY_DEFS = [
+    ['permission_policy', 'Permission policy', false],
+    ['teammate_policy', 'Teammate policy', false],
+    ['guest_policy', 'Guest policy', true],
+    ['allow_bypass', 'Allow bypass', false],
+    ['teammate_unrestricted', 'Teammate unrestricted', false],
+    ['shell_tool', 'Shell tool', false],
+    ['full_access_senders', 'Full-access senders', false],
+  ];
+  const CFG = {
+    dlg: null, handle: null, shell: null, headTitle: null, headSub: null,
+    refreshBtn: null, closeBtn: null, live: null, toasts: null, body: null,
+    sessionId: null, hostKey: null, trigger: null, focusKey: null,
+    width: null, dragging: null, suppressUntil: 0, winWired: false,
+    openSeq: 0, announceTimer: null, copyTimers: {}, copyTokens: {}, skipFocusOnClose: false,
+  };
+
+  function clearCfgTransient() {
+    if (CFG.announceTimer != null) { clearTimeout(CFG.announceTimer); CFG.announceTimer = null; }
+    if (CFG.live) CFG.live.textContent = '';
+    for (const id of Object.values(CFG.copyTimers)) clearTimeout(id);
+    CFG.copyTimers = {};
+    CFG.copyTokens = {};
+    if (CFG.toasts) clear(CFG.toasts);
+  }
+
+  function fmtSeconds(sec) {
+    if (sec == null) return '\u2014';
+    const n = Number(sec);
+    if (!Number.isFinite(n)) return String(sec);
+    if (n >= 86400 && n % 86400 === 0) return `${n} s (${n / 86400}d)`;
+    if (n >= 3600 && n % 3600 === 0) return `${n} s (${n / 3600}h)`;
+    if (n >= 60 && n % 60 === 0) return `${n} s (${n / 60}m)`;
+    return `${n} s`;
+  }
+  const fmtBool = (val) => (val === true ? 'Yes' : val === false ? 'No' : '\u2014');
+  const fmtVal = (val) => (val === null || val === undefined || val === '' ? '\u2014' : String(val));
+  const fmtTime = (ts) => (ts == null ? '\u2014' : when(ts));
+  const fmtPolicyValue = (val) => (Array.isArray(val) ? (val.length ? val.join(', ') : 'None') : val === null || val === undefined ? '\u2014' : String(val));
+
+  function policySnippet(key, entry, sess) {
+    if (!entry || (key !== 'guest_policy' && entry.value === null)) return null;
+    if (key === 'guest_policy' || entry.source === 'host' || !sess || !sess.handle) {
+      const obj = {};
+      obj[key] = entry.value;
+      return { scope: 'host', scopeLabel: 'host-level', json: JSON.stringify(obj, null, 2) };
+    }
+    const row = { handle: sess.handle };
+    row[key] = entry.value;
+    return { scope: 'session', scopeLabel: 'session override', json: JSON.stringify({ sessions: [row] }, null, 2) };
+  }
+
+  function cfgScale() {
+    const sc = typeof viewportScale === 'function' ? Number(viewportScale()) : 1;
+    return sc >= 1 ? sc : 1;
+  }
+  function cfgMaxWidth() {
+    const vw = Number(window.innerWidth) || 1024;
+    return Math.max(CFG_MIN_W, Math.min(CFG_MAX_W, Math.floor(vw * CFG_RATIO)));
+  }
+  function cfgClampWidth(px) {
+    const n = Math.round(Number(px));
+    if (!Number.isFinite(n)) return null;
+    return Math.max(CFG_MIN_W, Math.min(cfgMaxWidth(), n));
+  }
+  function readCfgWidth() {
+    try {
+      const raw = window.localStorage.getItem(CFG_WIDTH_KEY);
+      if (raw == null || raw === '') return null;
+      const n = Math.round(Number(raw));
+      return Number.isFinite(n) && n >= CFG_MIN_W ? n : null;
+    } catch (_e) { return null; }
+  }
+  function saveCfgWidth(px) {
+    try { window.localStorage.setItem(CFG_WIDTH_KEY, String(Math.round(px))); } catch (_e) { /* ignore */ }
+  }
+  function syncCfgResizeAria() {
+    if (!CFG.handle) return;
+    const hi = cfgMaxWidth();
+    const cur = CFG.width != null ? cfgClampWidth(CFG.width) : cfgClampWidth(CFG_DEFAULT_W);
+    CFG.handle.setAttribute('aria-valuemin', String(CFG_MIN_W));
+    CFG.handle.setAttribute('aria-valuemax', String(hi));
+    CFG.handle.setAttribute('aria-valuenow', String(cur));
+  }
+  function applyCfgWidth(rawPx, persist) {
+    const next = cfgClampWidth(rawPx == null ? CFG_DEFAULT_W : rawPx);
+    if (next == null) return;
+    CFG.width = next;
+    if (CFG.dlg) CFG.dlg.style.setProperty('--cfg-drawer-w', next + 'px');
+    syncCfgResizeAria();
+    if (persist) saveCfgWidth(next);
+  }
+  function endCfgDrag(ev) {
+    if (!CFG.dragging || (ev && ev.pointerId != null && ev.pointerId !== CFG.dragging.pointerId)) return;
+    const d = CFG.dragging;
+    CFG.dragging = null;
+    if (CFG.dlg) CFG.dlg.classList.remove('is-resizing');
+    document.documentElement.classList.remove('is-drawer-resizing');
+    try { if (CFG.handle && CFG.handle.releasePointerCapture) CFG.handle.releasePointerCapture(d.pointerId); } catch (_e) { /* ignore */ }
+    window.removeEventListener('pointermove', onCfgDragMove);
+    window.removeEventListener('pointerup', endCfgDrag);
+    window.removeEventListener('pointercancel', endCfgDrag);
+    window.removeEventListener('blur', onCfgDragBlur);
+    CFG.suppressUntil = Date.now() + 300;
+    if (d.moved && CFG.width != null && ev && ev.type === 'pointerup') saveCfgWidth(CFG.width);
+    syncCfgResizeAria();
+  }
+  function onCfgDragMove(ev) {
+    if (!CFG.dragging || ev.pointerId !== CFG.dragging.pointerId) return;
+    CFG.dragging.moved = true;
+    const sc = cfgScale();
+    const raw = CFG.dragging.startW + (CFG.dragging.startX - ev.clientX) / sc;
+    applyCfgWidth(raw, false);
+  }
+  function onCfgDragBlur() {
+    endCfgDrag(null);
+  }
+
+  function announceCfg(text, openSeq, senSeq) {
+    if (!CFG.live) return;
+    if (CFG.announceTimer != null) { clearTimeout(CFG.announceTimer); CFG.announceTimer = null; }
+    CFG.live.textContent = '';
+    CFG.announceTimer = setTimeout(() => {
+      CFG.announceTimer = null;
+      if (!CFG.live || !CFG.dlg || !CFG.dlg.open || openSeq !== CFG.openSeq || senSeq !== SEN.seq) return;
+      CFG.live.textContent = text;
+    }, 10);
+  }
+
+  function flashCopyBtn(key, label, openSeq, senSeq, btn) {
+    const target = btn && btn.isConnected ? btn : CFG.body && CFG.body.querySelector(`.cfg-copy-btn[data-copy-key="${CSS.escape(key)}"]`);
+    if (target) target.textContent = label;
+    if (CFG.copyTimers[key] != null) clearTimeout(CFG.copyTimers[key]);
+    const tok = (CFG.copyTokens[key] || 0) + 1;
+    CFG.copyTokens[key] = tok;
+    CFG.copyTimers[key] = setTimeout(() => {
+      delete CFG.copyTimers[key];
+      if (openSeq !== CFG.openSeq || senSeq !== SEN.seq || CFG.copyTokens[key] !== tok) return;
+      const liveBtn = target && target.isConnected ? target : CFG.body && CFG.body.querySelector(`.cfg-copy-btn[data-copy-key="${CSS.escape(key)}"]`);
+      if (liveBtn) liveBtn.textContent = 'Copy';
+    }, 1600);
+  }
+
+  function syncRefreshButtons() {
+    const label = SEN.busy ? 'Refreshing\u2026' : 'Refresh';
+    const busyStr = String(SEN.busy);
+    const btn = document.querySelector('#connectors .conn-refresh');
+    if (btn) {
+      btn.setAttribute('aria-disabled', busyStr);
+      btn.classList.toggle('is-busy', SEN.busy);
+      btn.textContent = label;
+    }
+    if (CFG.refreshBtn) {
+      CFG.refreshBtn.setAttribute('aria-disabled', busyStr);
+      CFG.refreshBtn.classList.toggle('is-busy', SEN.busy);
+      CFG.refreshBtn.textContent = label;
+    }
+  }
+
+  function syncConfigTriggers() {
+    const activeId = CFG.dlg && CFG.dlg.open && CFG.sessionId != null ? String(CFG.sessionId) : null;
+    document.querySelectorAll('#senate-control .conn-cfg-btn').forEach((btn) => {
+      btn.setAttribute('aria-expanded', String(activeId !== null && btn.dataset.sessionId === activeId));
+    });
+  }
+
+  function findConnectorSession(sessionId) {
+    const hosts = (SEN.conn && Array.isArray(SEN.conn.hosts)) ? SEN.conn.hosts : [];
+    for (const host of hosts) {
+      for (const sess of (host.sessions || [])) {
+        if (sess.id === sessionId) return { host, sess };
+      }
+    }
+    return null;
+  }
+
+  function cfgKv(items) {
+    const dl = h('dl', { class: 'kv cfg-kv' });
+    for (const [k, v, cls] of items) {
+      dl.append(h('dt', { text: k }), h('dd', cls ? { class: cls } : {}, v));
+    }
+    return dl;
+  }
+
+  function cfgSection(title, ...kids) {
+    return h('section', { class: 'cfg-sec' }, h('h3', { text: title }), ...kids);
+  }
+
+  function hostLabel(host) {
+    return (host && (host.display_name || (host.host ? hostName(host.host) : 'Unknown host'))) || 'Unknown host';
+  }
+
+  function ensureConfigDialog() {
+    if (CFG.dlg) return CFG.dlg;
+    CFG.handle = h('div', {
+      class: 'cfg-resize-handle',
+      role: 'separator',
+      'aria-orientation': 'vertical',
+      'aria-label': 'Resize configuration drawer',
+      tabindex: '0',
+    });
+    CFG.handle.addEventListener('click', (ev) => ev.stopPropagation());
+    CFG.handle.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0 || (Number(window.innerWidth) || 0) < CFG_DESKTOP_MIN) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const rect = CFG.dlg.getBoundingClientRect();
+      const startW = Math.round(rect.width / cfgScale()) || CFG.width || CFG_DEFAULT_W;
+      CFG.dragging = { pointerId: ev.pointerId, startX: ev.clientX, startW, moved: false };
+      CFG.dlg.classList.add('is-resizing');
+      document.documentElement.classList.add('is-drawer-resizing');
+      try { if (CFG.handle.setPointerCapture) CFG.handle.setPointerCapture(ev.pointerId); } catch (_e) { /* ignore */ }
+      window.addEventListener('pointermove', onCfgDragMove);
+      window.addEventListener('pointerup', endCfgDrag);
+      window.addEventListener('pointercancel', endCfgDrag);
+      window.addEventListener('blur', onCfgDragBlur);
+    });
+    CFG.handle.addEventListener('dblclick', (ev) => {
+      if ((Number(window.innerWidth) || 0) < CFG_DESKTOP_MIN) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      CFG.suppressUntil = Date.now() + 300;
+      applyCfgWidth(CFG_DEFAULT_W, true);
+    });
+    CFG.handle.addEventListener('keydown', (ev) => {
+      if ((Number(window.innerWidth) || 0) < CFG_DESKTOP_MIN) return;
+      if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+      const step = ev.shiftKey ? 64 : 24;
+      const cur = CFG.width != null ? cfgClampWidth(CFG.width) : cfgClampWidth(CFG_DEFAULT_W);
+      if (ev.key === 'ArrowLeft') { ev.preventDefault(); ev.stopPropagation(); applyCfgWidth(cur + step, true); }
+      else if (ev.key === 'ArrowRight') { ev.preventDefault(); ev.stopPropagation(); applyCfgWidth(cur - step, true); }
+      else if (ev.key === 'Home') { ev.preventDefault(); ev.stopPropagation(); applyCfgWidth(CFG_MIN_W, true); }
+      else if (ev.key === 'End') { ev.preventDefault(); ev.stopPropagation(); applyCfgWidth(cfgMaxWidth(), true); }
+      else if (ev.key === '0') { ev.preventDefault(); ev.stopPropagation(); applyCfgWidth(CFG_DEFAULT_W, true); }
+    });
+
+    CFG.headTitle = h('h2', { id: 'cfg-drawer-title', class: 'pane-title', text: 'Configuration' });
+    CFG.headSub = h('span', { class: 'muted cfg-sub', text: '' });
+    CFG.refreshBtn = h('button', {
+      type: 'button',
+      class: 'ghost cfg-refresh' + (SEN.busy ? ' is-busy' : ''),
+      'data-cfg-focus': 'refresh',
+      'aria-disabled': String(SEN.busy),
+      text: SEN.busy ? 'Refreshing\u2026' : 'Refresh',
+      onclick: () => { if (!SEN.busy) refreshSenate(true); },
+    });
+    CFG.closeBtn = h('button', {
+      type: 'button',
+      class: 'icon-btn cfg-close',
+      'data-cfg-focus': 'close',
+      'aria-label': 'Close configuration drawer',
+      text: '\u00d7',
+      onclick: () => closeConfigDrawer(),
+    });
+    const head = h('header', { class: 'cfg-head' },
+      h('div', { class: 'cfg-head-text' }, CFG.headTitle, CFG.headSub),
+      h('div', { class: 'cfg-head-actions' }, CFG.refreshBtn, CFG.closeBtn));
+    const notice = h('div', { id: 'cfg-readonly-notice', class: 'cfg-readonly-notice', role: 'note' },
+      h('span', { text: 'Reported by the connector (read-only). Edit host.json on the host and restart Legatus to change settings.' }));
+    CFG.live = h('div', { id: 'cfg-live-status', class: 'sr-only', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
+    CFG.toasts = h('div', { class: 'toasts cfg-toasts' });
+    CFG.body = h('div', { class: 'cfg-body' });
+    CFG.shell = h('div', { class: 'cfg-shell' }, head, notice, CFG.live, CFG.body);
+    CFG.dlg = h('dialog', {
+      id: CFG_DIALOG_ID,
+      class: 'cfg-drawer',
+      'aria-labelledby': 'cfg-drawer-title',
+      'aria-describedby': 'cfg-readonly-notice',
+    }, CFG.shell, CFG.handle, CFG.toasts);
+
+    CFG.dlg.addEventListener('click', (ev) => {
+      if (ev.target !== CFG.dlg) return;
+      if (CFG.dragging || Date.now() < CFG.suppressUntil) return;
+      const r = CFG.dlg.getBoundingClientRect();
+      if (ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom) return;
+      closeConfigDrawer();
+    }, true);
+    CFG.dlg.addEventListener('cancel', (ev) => {
+      ev.preventDefault();
+      closeConfigDrawer();
+    });
+    CFG.dlg.addEventListener('close', () => {
+      if (CFG.dlg.open) return;
+      if (CFG.sessionId === null && !CFG.trigger && !CFG.focusKey) return;
+      finalizeConfigClose(false);
+    });
+    if (!CFG.winWired) {
+      CFG.winWired = true;
+      window.addEventListener('resize', () => {
+        if (!CFG.dlg) return;
+        applyCfgWidth(CFG.width != null ? CFG.width : readCfgWidth(), false);
+      });
+    }
+    document.body.append(CFG.dlg);
+    applyCfgWidth(readCfgWidth(), false);
+    return CFG.dlg;
+  }
+
+  function finalizeConfigClose(skipFocus) {
+    CFG.openSeq++;
+    endCfgDrag(null);
+    CFG.suppressUntil = 0;
+    clearCfgTransient();
+    const shouldSkip = Boolean(skipFocus || CFG.skipFocusOnClose);
+    const t = CFG.trigger;
+    const fk = CFG.focusKey;
+    CFG.skipFocusOnClose = false;
+    CFG.sessionId = null;
+    CFG.hostKey = null;
+    CFG.trigger = null;
+    CFG.focusKey = null;
+    syncConfigTriggers();
+    if (shouldSkip) return;
+    const back = (t && t.isConnected)
+      ? t
+      : (fk ? document.querySelector(`[data-focus="${CSS.escape(fk)}"]`) : null)
+        || document.querySelector('#senate-control .conn-cfg-btn')
+        || document.getElementById('ac-search')
+        || document.getElementById('control-title')
+        || document.querySelector('#connectors .conn-refresh');
+    if (back) back.focus({ preventScroll: true });
+  }
+
+  function closeConfigDrawer(opts) {
+    const skipFocus = Boolean(opts && opts.skipFocus);
+    if (skipFocus) CFG.skipFocusOnClose = true;
+    if (CFG.dlg && CFG.dlg.open) CFG.dlg.close();
+    finalizeConfigClose(skipFocus);
+  }
+
+  function copyPolicySnippet(key, snippet, btn) {
+    const openSeq = CFG.openSeq;
+    const senSeq = SEN.seq;
+    copyText(snippet.json).then((ok) => {
+      if (openSeq !== CFG.openSeq || senSeq !== SEN.seq || !CFG.dlg || !CFG.dlg.open) return;
+      if (ok) {
+        const msg = `Copied ${snippet.scopeLabel} JSON snippet for ${key}`;
+        announceCfg(msg, openSeq, senSeq);
+        toast(msg, 'ok', null, CFG.toasts);
+        flashCopyBtn(key, 'Copied', openSeq, senSeq, btn);
+      } else {
+        announceCfg(`Could not copy snippet for ${key}`, openSeq, senSeq);
+        toast('Could not copy', 'bad', null, CFG.toasts);
+        flashCopyBtn(key, 'Failed', openSeq, senSeq, btn);
+      }
+    }, () => {
+      if (openSeq !== CFG.openSeq || senSeq !== SEN.seq || !CFG.dlg || !CFG.dlg.open) return;
+      announceCfg(`Could not copy snippet for ${key}`, openSeq, senSeq);
+      toast('Could not copy', 'bad', null, CFG.toasts);
+      flashCopyBtn(key, 'Failed', openSeq, senSeq, btn);
+    });
+  }
+
+  function paintConfigDrawer(host, sess) {
+    if (!CFG.dlg || !CFG.body) return;
+    const prevFocus = CFG.body.contains(document.activeElement) ? document.activeElement.dataset.cfgFocus : null;
+    clear(CFG.body);
+    syncRefreshButtons();
+
+    if (!sess) {
+      CFG.headTitle.textContent = 'Configuration unavailable';
+      CFG.headSub.textContent = '';
+      const msg = SEN.conn && SEN.conn.error
+        ? `Could not refresh connector configuration: ${SEN.conn.error}`
+        : 'This session is no longer listed in the latest connector check-in data.';
+      CFG.body.append(h('div', { class: 'cfg-callout is-warn', role: 'alert', text: msg }));
+      if (!CFG.dlg.contains(document.activeElement)) CFG.closeBtn.focus();
+      return;
+    }
+
+    const hc = sess.host_config || { state: 'unreported' };
+    const [stTone, stLabel] = CFG_STATE_PILL[hc.state] || CFG_STATE_PILL.unreported;
+    CFG.headTitle.textContent = sess.display_name || sess.handle || 'Session configuration';
+    CFG.headSub.textContent = [
+      sess.handle ? '@' + sess.handle : null,
+      hostLabel(host),
+      sess.online ? 'Online' : 'Offline',
+    ].filter(Boolean).join(' \u00b7 ');
+
+    const chips = h('div', { class: 'cfg-chips' },
+      h('span', { class: 'pill ' + stTone, text: stLabel }),
+      host && host.config_disagreement ? h('span', { class: 'pill warn', text: 'Host config mismatch' }) : null);
+    const metaKids = [chips];
+    if (hc.changed_since_load) {
+      metaKids.push(h('div', { class: 'cfg-callout is-warn', role: 'note',
+        text: 'host.json changed on disk since this session loaded it. Restart Legatus on the host to apply changes.' }));
+    }
+    if (hc.state === 'unreported') {
+      metaKids.push(h('div', { class: 'cfg-callout', role: 'note',
+        text: 'No host.json snapshot has been reported by this connector instance yet.' }));
+    } else if (hc.state === 'invalid') {
+      const reason = hc.invalid_reason || 'bad_format';
+      const detail = INVALID_REASON_TEXT[reason] || INVALID_REASON_TEXT.bad_format;
+      metaKids.push(h('div', { class: 'cfg-callout is-bad', role: 'alert',
+        text: `Invalid configuration snapshot (${reason}). ${detail}` }));
+    }
+    metaKids.push(cfgKv([
+      ['Loaded at', h('span', { class: 'tnum', text: fmtTime(hc.loaded_at) })],
+      ['Reported at', h('span', { class: 'tnum', text: fmtTime(hc.reported_at) })],
+      ['Changed since load', h('span', { text: fmtBool(Boolean(hc.changed_since_load)) })],
+      ['Snapshot fingerprint', h('code', { class: 'tnum', text: hc.fingerprint || '\u2014' })],
+      ['Host fingerprint', h('code', { class: 'tnum', text: hc.host_fingerprint || '\u2014' })],
+      ...(hc.snapshot ? [['Format version', h('span', { class: 'tnum', text: fmtVal(hc.snapshot.format_version) })]] : []),
+    ]));
+    CFG.body.append(cfgSection('Status & metadata', ...metaKids));
+
+    const snap = hc.snapshot;
+    if (snap) {
+      const eff = snap.effective_permissions || {};
+      const effGrid = h('div', { class: 'cfg-eff-grid' });
+      for (const [key, label] of [['owner', 'Owner'], ['agent', 'Agent'], ['system', 'System'], ['guest', 'Guest']]) {
+        const val = eff[key] || 'unknown';
+        effGrid.append(h('div', { class: 'cfg-eff-card' },
+          h('span', { class: 'muted cfg-eff-label', text: label }),
+          h('span', { class: 'pill ' + (PERM_TONE[val] || ''), text: val })));
+      }
+      CFG.body.append(cfgSection('Effective permissions', effGrid));
+
+      const pols = snap.policies || {};
+      const polList = h('div', { class: 'cfg-policy-list' });
+      for (const [key, label, hostOnly] of POLICY_DEFS) {
+        const entry = pols[key] || { value: null, source: 'default' };
+        const snippet = policySnippet(key, entry, sess);
+        const srcTone = SOURCE_TONE[entry.source] || '';
+        polList.append(h('div', { class: 'cfg-policy-row', 'data-policy-key': key },
+          h('div', { class: 'cfg-policy-info' },
+            h('div', { class: 'cfg-policy-head' },
+              h('b', { text: label }),
+              h('code', { class: 'cfg-policy-key', text: key }),
+              hostOnly ? h('span', { class: 'pill info', text: 'Host-level only' }) : null),
+            h('div', { class: 'cfg-policy-meta' },
+              h('span', { class: 'cfg-policy-val tnum', text: fmtPolicyValue(entry.value) }),
+              h('span', { class: 'pill ' + srcTone, text: 'Source: ' + (entry.source || 'default') }))),
+          snippet ? h('button', {
+            type: 'button',
+            class: 'ghost cfg-copy-btn',
+            'data-copy-key': key,
+            'data-copy-scope': snippet.scope,
+            'data-cfg-focus': 'copy-' + key,
+            'aria-label': `Copy ${snippet.scopeLabel} JSON for ${key}`,
+            text: 'Copy',
+            onclick: (ev) => copyPolicySnippet(key, snippet, ev.currentTarget),
+          }) : null));
+      }
+      CFG.body.append(cfgSection('Configured policies & provenance',
+        h('p', { class: 'muted cfg-note',
+          text: 'Copy produces a local host.json snippet matching each key\u2019s hierarchy. guest_policy is host-level only.' }),
+        polList));
+
+      const gi = snap.guest_isolation || {};
+      const giKids = [];
+      if (gi.guest_quarantined) {
+        giKids.push(h('div', { class: 'cfg-callout is-bad', role: 'alert',
+          text: 'Guest lane quarantined on this session after a tool or policy violation check. Reconnect after verifying isolation.' }));
+      }
+      giKids.push(cfgKv([
+        ['Guest turns', h('span', { text: fmtBool(gi.guest_turns) })],
+        ['Guest tool mode', h('code', { text: fmtVal(gi.guest_tool_mode) })],
+        ['Guest backend', h('code', { text: fmtVal(gi.guest_backend) })],
+        ['Guest widget actions', h('span', { text: fmtBool(gi.guest_widget_actions) })],
+        ['Guest quarantined', h('span', { class: 'pill ' + (gi.guest_quarantined ? 'bad' : 'ok'),
+          text: gi.guest_quarantined ? 'Quarantined' : 'Clear' })],
+        ['Enforces read permission', h('span', { text: fmtBool(gi.enforces_read_permission) })],
+      ]));
+      CFG.body.append(cfgSection('Guest isolation', ...giKids));
+
+      const rt = snap.runtime || {};
+      const op = snap.operations || {};
+      CFG.body.append(cfgSection('Runtime & operations', cfgKv([
+        ['Provider', h('code', { text: fmtVal(rt.provider) })],
+        ['Provider kind', h('code', { text: fmtVal(rt.provider_kind) })],
+        ['Command basename', h('code', { text: fmtVal(rt.command_basename) })],
+        ['CLI version', h('code', { class: 'tnum', text: fmtVal(rt.cli_version) })],
+        ['Model', h('code', { text: fmtVal(rt.model) })],
+        ['Effort', h('span', { text: fmtVal(rt.effort) })],
+        ['Attached', h('span', { text: fmtBool(rt.attached) })],
+        ['Auto-upgrade enabled', h('span', { text: fmtBool(op.auto_upgrade_enabled) })],
+        ['Restart mode', h('code', { text: fmtVal(op.restart_mode) })],
+        ['Max turn seconds', h('span', { class: 'tnum', text: fmtSeconds(op.max_turn_seconds) })],
+        ['Request timeout', h('span', { class: 'tnum', text: fmtSeconds(op.request_timeout_seconds) })],
+        ['Auto-compact %', h('span', { class: 'tnum', text: op.auto_compact_pct == null ? '\u2014' : op.auto_compact_pct + '%' })],
+        ['Guardrails enabled', h('span', { text: fmtBool(op.guardrail_enabled) })],
+      ])));
+
+      const ws = snap.workspace || {};
+      CFG.body.append(cfgSection('Workspace guardrails',
+        h('p', { class: 'muted cfg-note',
+          text: 'Only booleans and directory counts are reported; workspace paths, secrets, env, and argv stay on the host.' }),
+        cfgKv([
+          ['Configured', h('span', { text: fmtBool(ws.configured) })],
+          ['Shared workspace', h('span', { text: fmtBool(ws.shared) })],
+          ['Protected dirs count', h('span', { class: 'tnum', text: fmtVal(ws.protected_dirs_count) })],
+          ['Allowed read roots count', h('span', { class: 'tnum', text: fmtVal(ws.allowed_read_roots_count) })],
+        ])));
+    }
+
+    if (prevFocus) {
+      const target = CFG.body.querySelector(`[data-cfg-focus="${CSS.escape(prevFocus)}"]`);
+      if (target) { target.focus({ preventScroll: true }); return; }
+    }
+    if (!CFG.dlg.contains(document.activeElement)) CFG.closeBtn.focus();
+  }
+
+  function syncOpenConfigDrawer() {
+    if (!CFG.dlg || !CFG.dlg.open || CFG.sessionId == null) return;
+    const found = findConnectorSession(CFG.sessionId);
+    paintConfigDrawer(found ? found.host : null, found ? found.sess : null);
+    syncConfigTriggers();
+  }
+
+  function openConfigDrawer(host, sess, trigger) {
+    if (isGuest() || !sess) return;
+    const dlg = ensureConfigDialog();
+    CFG.openSeq++;
+    endCfgDrag(null);
+    CFG.suppressUntil = 0;
+    CFG.skipFocusOnClose = false;
+    clearCfgTransient();
+    CFG.sessionId = sess.id;
+    CFG.hostKey = (host && host.host) || '';
+    CFG.trigger = trigger || null;
+    CFG.focusKey = (trigger && trigger.dataset.focus) || ('conn-cfg-' + sess.id);
+    if (!dlg.open) dlg.showModal();
+    applyCfgWidth(CFG.width != null ? CFG.width : readCfgWidth(), false);
+    paintConfigDrawer(host, sess);
+    syncConfigTriggers();
+    CFG.closeBtn.focus({ preventScroll: true });
+  }
+
+  function hostSummary(host) {
+    if (host && host.host_summary) return host.host_summary;
+    const sessions = (host && host.sessions) || [];
+    const online = sessions.filter((s) => s.online);
+    const byState = (st) => sessions.filter((s) => (s.host_config || { state: 'unreported' }).state === st).length;
+    const cur = byState('current'), stale = byState('stale'), off = byState('offline'), inv = byState('invalid'), unrep = byState('unreported');
+    const relCounts = {};
+    for (const s of sessions) {
+      const tag = (s.release && (s.release.tag || (s.release.legatus_tree || '').slice(0, 8))) || 'unreported';
+      relCounts[tag] = (relCounts[tag] || 0) + 1;
+    }
+    const fps = [...new Set(online.filter((s) => s.host_config && (s.host_config.state === 'current' || s.host_config.state === 'stale') && s.host_config.host_fingerprint)
+      .map((s) => s.host_config.host_fingerprint))];
+    const checkins = sessions.map((s) => s.last_checkin_at).filter((v) => v != null);
+    const reps = sessions.map((s) => s.host_config && s.host_config.reported_at).filter((v) => v != null);
+    return {
+      agents_total: sessions.length,
+      agents_online: online.length,
+      reporting_count: cur + stale + off,
+      current_count: cur,
+      stale_count: stale,
+      invalid_count: inv,
+      unreported_count: unrep,
+      offline_count: off,
+      override_count: sessions.filter((s) => s.host_config && s.host_config.snapshot &&
+        Object.values(s.host_config.snapshot.policies || {}).some((e) => e && e.source === 'session')).length,
+      quarantine_count: sessions.filter((s) => s.host_config && s.host_config.snapshot &&
+        s.host_config.snapshot.guest_isolation && s.host_config.snapshot.guest_isolation.guest_quarantined === true).length,
+      capable_count: sessions.filter((s) => s.host_config_capable === true).length,
+      needs_attention: Boolean(host && (host.state === 'floor' || host.state === 'behind' || host.state === 'unreported' ||
+        host.config_disagreement || stale > 0 || inv > 0 || unrep > 0 || online.length < sessions.length)),
+      release_counts: relCounts,
+      missing_required: [...new Set(sessions.flatMap((s) => s.missing_required || []))],
+      missing_recommended: [...new Set(sessions.flatMap((s) => s.missing_recommended || []))],
+      latest_checkin_at: checkins.length ? Math.max(...checkins) : null,
+      latest_reported_at: reps.length ? Math.max(...reps) : null,
+      host_fingerprint: !host.config_disagreement && fps.length === 1 ? fps[0] : null,
+      config_disagreement: Boolean(host && host.config_disagreement),
+      shared: null,
+    };
+  }
+
+  function hostKeyOf(host) {
+    return (host && host.host) || '';
+  }
+
+  function hasLegacyUnreported(host) {
+    return (host.sessions || []).some((s) => {
+      const st = (s.host_config || { state: 'unreported' }).state;
+      return st === 'unreported' && s.host_config_capable !== true;
+    });
+  }
+
+  function hasCapableUnreported(host) {
+    return (host.sessions || []).some((s) => {
+      const st = (s.host_config || { state: 'unreported' }).state;
+      return st === 'unreported' && s.host_config_capable === true;
+    });
+  }
+
+  function buildSharedStrip(host, hs) {
+    if (host.config_disagreement || hs.config_disagreement) {
+      const fps = [...new Set((host.sessions || [])
+        .filter((s) => s.online && s.host_config && (s.host_config.state === 'current' || s.host_config.state === 'stale') && s.host_config.host_fingerprint)
+        .map((s) => s.host_config.host_fingerprint))];
+      const detail = fps.length ? ` (${fps.join(', ')})` : '';
+      return h('div', { class: 'conn-shared-notice is-mismatch', role: 'note' },
+        h('span', { text: `Host config mismatch across ${fps.length || 'multiple'} online fingerprints${detail} \u2014 shared host settings suppressed.` }));
+    }
+    if (!hs.shared) {
+      let msg;
+      if (hs.agents_online === 0 && hs.offline_count > 0) {
+        msg = 'All sessions offline \u2014 shared host settings pause until an online session checks in. Last known snapshots remain viewable in Agent control.';
+      } else if (hs.invalid_count > 0 && hs.reporting_count === 0) {
+        msg = `Invalid configuration snapshot reported (${plural(hs.invalid_count, 'session')}). Inspect individual sessions in Agent control.`;
+      } else if (hasLegacyUnreported(host) && hs.reporting_count === 0) {
+        msg = 'Runs an older Legatus release predating host_config_v1 reporting. Upgrade and restart Legatus to inspect shared host settings.';
+      } else if (hasCapableUnreported(host)) {
+        msg = 'Reporting-capable Legatus (host_config_v1) has not sent a configuration snapshot yet.';
+      } else {
+        msg = 'No online session has reported host configuration yet.';
+      }
+      return h('div', { class: 'conn-shared-notice', role: 'note' }, h('span', { text: msg }));
+    }
+    const sh = hs.shared;
+    const cell = (label, value, kind) => {
+      let valNode;
+      if (kind === 'fp') {
+        valNode = value ? h('code', { class: 'conn-kv-val conn-kv-mono tnum', text: value })
+          : h('span', { class: 'conn-kv-val is-unavail', text: '\u2014' });
+      } else if (value === null || value === undefined) {
+        valNode = h('span', { class: 'conn-kv-val is-unavail', text: 'Host default unavailable' });
+      } else if (kind === 'bool') {
+        valNode = h('span', { class: 'conn-kv-val', text: value ? 'Enabled' : 'Disabled' });
+      } else {
+        valNode = h('span', { class: 'conn-kv-val', text: String(value) });
+      }
+      return h('div', { class: 'conn-kv-cell' }, h('span', { class: 'conn-kv-k', text: label }), valNode);
+    };
+    return h('div', { class: 'conn-kv-strip' },
+      cell('Permission', sh.permission_policy, 'text'),
+      cell('Teammate', sh.teammate_policy, 'text'),
+      cell('Guest', sh.guest_policy, 'text'),
+      cell('Auto-upgrade', sh.auto_upgrade_enabled, 'bool'),
+      cell('Restart', sh.restart_mode, 'text'),
+      cell('Host config', hs.host_fingerprint, 'fp'));
+  }
+
+  function buildExceptionPills(host, hs) {
+    const strip = h('div', { class: 'conn-exc-strip' });
+    if (host.config_disagreement || hs.config_disagreement) {
+      strip.append(h('span', { class: 'pill bad conn-mismatch', text: 'Host config mismatch' }));
+    }
+    if (hs.unreported_count > 0) {
+      if (hasLegacyUnreported(host) && hs.reporting_count === 0 && !hasCapableUnreported(host)) {
+        strip.append(h('span', { class: 'pill', text: 'Pre-reporting release' }));
+      } else if (hasCapableUnreported(host)) {
+        strip.append(h('span', { class: 'pill warn tnum', text: `${hs.unreported_count} awaiting snapshot` }));
+      } else {
+        strip.append(h('span', { class: 'pill tnum', text: `${hs.unreported_count} unreported` }));
+      }
+    }
+    if (hs.override_count > 0) {
+      strip.append(h('span', { class: 'pill info tnum', text: plural(hs.override_count, 'override') }));
+    }
+    if (hs.stale_count > 0) {
+      strip.append(h('span', { class: 'pill warn tnum', text: `${hs.stale_count} needs restart` }));
+    }
+    if (hs.invalid_count > 0) {
+      strip.append(h('span', { class: 'pill bad tnum', text: `${hs.invalid_count} invalid` }));
+    }
+    if (hs.quarantine_count > 0) {
+      strip.append(h('span', { class: 'pill bad tnum', text: `${hs.quarantine_count} guest quarantine` }));
+    }
+    const offSessions = hs.agents_total - hs.agents_online;
+    if (offSessions > 0) {
+      strip.append(h('span', { class: 'pill tnum', text: `${offSessions} offline` }));
+    }
+    if (!strip.childNodes.length) {
+      strip.append(h('span', { class: 'pill ok', text: 'All sessions aligned' }));
+    }
+    return strip;
+  }
+
+  function buildServiceDetails(host, hs, d) {
+    const relEntries = Object.entries(hs.release_counts || {});
+    const relText = relEntries.length
+      ? relEntries.map(([tag, n]) => `${tag === 'unreported' ? 'version not reported' : tag} (\u00d7${n})`).join(', ')
+      : '\u2014';
+    const missing = [...new Set([...(hs.missing_required || []), ...(hs.missing_recommended || [])])];
+    const capText = `host_config_v1: ${hs.capable_count}/${hs.agents_total}` +
+      (missing.length ? ` \u00b7 missing: ${missing.join(', ')}` : '');
+    const items = [
+      ['Releases', h('span', { class: 'tnum', text: relText })],
+      ['Capabilities', h('span', { class: 'tnum', text: capText })],
+      ['Latest check-in', h('span', { class: 'tnum', text: fmtTime(hs.latest_checkin_at) })],
+      ['Latest snapshot', h('span', { class: 'tnum', text: fmtTime(hs.latest_reported_at) })],
+      ['Session overrides', h('span', { class: 'tnum', text: hs.override_count ? `${hs.override_count} of ${hs.reporting_count} reporting` : 'None' })],
+    ];
+    if (hs.shared) {
+      const sh = hs.shared;
+      if (sh.max_turn_seconds != null) items.push(['Max turn', h('span', { class: 'tnum', text: fmtSeconds(sh.max_turn_seconds) })]);
+      if (sh.guardrail_enabled != null) items.push(['Guardrails', h('span', { text: fmtBool(sh.guardrail_enabled) })]);
+      if (sh.full_access_senders != null) items.push(['Full-access senders', h('span', { text: fmtPolicyValue(sh.full_access_senders) })]);
+      if (sh.watchdog_silence != null) items.push(['Silence watchdog', h('span', { text: fmtBool(sh.watchdog_silence) })]);
+      if (sh.workspaces_count != null) items.push(['Workspaces', h('span', { class: 'tnum', text: String(sh.workspaces_count) })]);
+    }
+    const kids = [cfgKv(items)];
+    if (d && d.update_command && host.state !== 'current' && host.state !== 'unknown') {
+      kids.push(h('div', { class: 'conn-svc-actions' },
+        h('button', {
+          type: 'button',
+          class: 'ghost conn-svc-copy',
+          text: 'Copy update command',
+          onclick: () => copyText(d.update_command).then(() => toast('Update command copied'), () => toast('Could not copy', 'bad')),
+        })));
+    }
+    return h('div', { class: 'conn-svc-details' }, ...kids);
+  }
 
   function paintConnectors(box) {
+    const drawerOpen = Boolean(CFG.dlg && CFG.dlg.open);
+    const activeEl = document.activeElement;
+    const hadFocusInBox = !drawerOpen && Boolean(activeEl && box.contains(activeEl));
+    const activeFocusKey = hadFocusInBox && activeEl.dataset ? activeEl.dataset.focus : null;
+    const activePagerDir = hadFocusInBox && activeEl.dataset ? activeEl.dataset.pagerDir : null;
+    const finish = () => {
+      syncOpenConfigDrawer();
+      syncConfigTriggers();
+      if (hadFocusInBox && !(CFG.dlg && CFG.dlg.open)) {
+        if (activePagerDir) {
+          focusListPager(box.querySelector('#connectors-pager'), activePagerDir, liveControl(box));
+        } else {
+          const target = (activeFocusKey ? box.querySelector(`[data-focus="${CSS.escape(activeFocusKey)}"]`) : null)
+            || box.querySelector('[data-focus="conn-refresh"]');
+          if (target) target.focus({ preventScroll: true });
+        }
+      }
+    };
     clear(box);
     const d = SEN.conn;
-    if (!d) { box.append(h('p', { class: 'muted', text: 'Loading connectors…' })); return; }
-    if (d.error) { box.append(h('p', { class: 'error', text: d.error })); return; }
-    const m = d.manifest;
-    box.append(h('p', { class: 'muted sp-note', text: `Approved release: ${m.target_tag} (protocol ${m.min_protocol}). ` +
-      (m.recommended_capabilities.length ? `Recommended: ${m.recommended_capabilities.join(', ')}.` : '') }));
-    if (!d.hosts.length) { box.append(h('p', { class: 'muted', text: 'No Legatus host has checked in yet.' })); return; }
-    const list = h('div', { class: 'list' });
-    for (const host of d.hosts) {
+    const refreshBtn = h('button', {
+      type: 'button',
+      class: 'ghost conn-refresh' + (SEN.busy ? ' is-busy' : ''),
+      'data-focus': 'conn-refresh',
+      'aria-disabled': String(SEN.busy),
+      text: SEN.busy ? 'Refreshing\u2026' : 'Refresh',
+      onclick: () => { if (!SEN.busy) refreshSenate(true); },
+    });
+    const m = d && !d.error ? d.manifest : null;
+    const topText = !d ? 'Loading connectors\u2026'
+      : d.error ? d.error
+      : `Approved release: ${m.target_tag} (protocol ${m.min_protocol}). ` +
+        (m.recommended_capabilities.length ? `Recommended: ${m.recommended_capabilities.join(', ')}.` : '');
+
+    const summaries = (d && !d.error && Array.isArray(d.hosts)) ? d.hosts.map((host) => [host, hostSummary(host)]) : [];
+    const attentionCount = summaries.filter(([, hs]) => hs.needs_attention).length;
+    const attBtn = summaries.length ? h('button', {
+      type: 'button',
+      class: 'ghost conn-att-toggle' + (SEN.connAttention ? ' is-active' : ''),
+      'data-focus': 'conn-att-toggle',
+      'aria-pressed': String(SEN.connAttention),
+      text: attentionCount ? `Needs attention (${attentionCount})` : 'Needs attention',
+      onclick: () => { SEN.connAttention = !SEN.connAttention; SEN.connPage = 1; paintConnectors(box); },
+    }) : null;
+
+    box.append(h('div', { class: 'conn-toolbar' },
+      h('p', { class: (d && d.error ? 'error' : 'muted') + ' sp-note', text: topText }),
+      h('div', { class: 'conn-toolbar-actions' }, attBtn, refreshBtn)));
+    if (!d || d.error) { finish(); return; }
+    if (!d.hosts.length) {
+      box.append(h('p', { class: 'muted', text: 'No Legatus host has checked in yet.' }));
+      finish();
+      return;
+    }
+
+    // Fleet KPI strip across all hosts
+    const totAgents = summaries.reduce((n, [, hs]) => n + hs.agents_total, 0);
+    const totOnline = summaries.reduce((n, [, hs]) => n + hs.agents_online, 0);
+    const totReporting = summaries.reduce((n, [, hs]) => n + hs.reporting_count, 0);
+    const totOverrides = summaries.reduce((n, [, hs]) => n + hs.override_count, 0);
+    const kpi = (label, val, cls) => h('span', { class: 'conn-kpi' },
+      h('span', { class: 'muted', text: label }),
+      h('b', { class: 'tnum' + (cls ? ' ' + cls : ''), text: val }));
+    box.append(h('div', { class: 'conn-kpi-strip', role: 'region', 'aria-label': 'Fleet summary' },
+      kpi('Hosts', String(d.hosts.length)),
+      kpi('Online', `${totOnline}/${totAgents}`),
+      kpi('Reporting config', String(totReporting)),
+      kpi('Overrides', String(totOverrides)),
+      kpi('Needs attention', String(attentionCount), attentionCount ? 'warn-text' : '')));
+
+    // Single concise pre-reporting / release-upgrade banner (replaces walls of unreported rows)
+    const preUpgradeHosts = summaries.filter(([host]) => hasLegacyUnreported(host));
+    const needUpdateHosts = summaries.filter(([host]) => host.state !== 'current' && host.state !== 'unknown');
+    if (preUpgradeHosts.length || needUpdateHosts.length) {
+      let banText;
+      if (preUpgradeHosts.length === d.hosts.length && totReporting === 0) {
+        banText = `All ${plural(d.hosts.length, 'host')} predate host_config_v1 configuration reporting. Upgrade and restart Legatus from a repository checkout (replace <checkout> with that path) to populate shared host policies.`;
+      } else if (preUpgradeHosts.length) {
+        banText = `${preUpgradeHosts.length} of ${plural(d.hosts.length, 'host')} include sessions predating host_config_v1 configuration reporting. Upgrade and restart Legatus from a repository checkout (replace <checkout> with that path).`;
+      } else {
+        banText = `${plural(needUpdateHosts.length, 'host')} can update to ${m.target_tag}. Run from a checkout of this server\u2019s repository; replace <checkout> with that path.`;
+      }
+      box.append(h('div', { class: 'code-card conn-cmd conn-pre-banner', role: 'note' },
+        h('span', { class: 'muted', text: banText }),
+        h('div', { class: 'conn-cmd-row' },
+          h('code', { text: d.update_command }),
+          h('button', {
+            type: 'button',
+            class: 'ghost conn-cmd-copy',
+            'data-focus': 'conn-cmd-copy',
+            text: 'Copy update cmd',
+            onclick: () => copyText(d.update_command).then(() => toast('Update command copied'), () => toast('Could not copy', 'bad')),
+          }))));
+    }
+
+    const filtered = SEN.connAttention ? summaries.filter(([, hs]) => hs.needs_attention) : summaries;
+    if (!filtered.length) {
+      SEN.connPage = 1;
+      box.append(h('div', { class: 'conn-empty' },
+        h('span', { class: 'muted', text: 'No hosts currently need attention.' }),
+        h('button', {
+          type: 'button',
+          class: 'ghost',
+          'data-focus': 'conn-show-all',
+          text: 'Show all hosts',
+          onclick: () => { SEN.connAttention = false; SEN.connPage = 1; paintConnectors(box); },
+        })));
+      finish();
+      return;
+    }
+
+    const paged = B.paginate(filtered, SEN.connPage || 1, B.LIST_PAGE_SIZE);
+    SEN.connPage = paged.page;
+
+    const grid = h('div', { class: 'conn-cards-grid' });
+    for (const [host, hs] of paged.items) {
+      const hKey = hostKeyOf(host);
       const [tone, label] = STATE_PILL[host.state] || STATE_PILL.unknown;
-      const tags = [...new Set(host.sessions.map((s) => s.release ? s.release.tag || (s.release.legatus_tree || '').slice(0, 8) : 'version not reported'))];
+      const relKeys = Object.keys(hs.release_counts || {});
+      const relSummary = relKeys.length > 1
+        ? `Mixed \u00b7 ${relKeys.length} releases`
+        : (relKeys[0] === 'unreported' ? 'version not reported' : (relKeys[0] || 'version not reported'));
+      const relTip = relKeys.length > 1
+        ? Object.entries(hs.release_counts).map(([k, n]) => `${k === 'unreported' ? 'version not reported' : k} (\u00d7${n})`).join(', ')
+        : null;
       const notes = [];
       if (host.sessions.some((s) => s.state === 'unreported')) notes.push(`Version not reported: a release before ${m.target_tag}, or a source checkout`);
-      const missing = [...new Set(host.sessions.flatMap((s) => s.state === 'floor' ? s.missing_required : s.missing_recommended))];
+      const missing = host.state === 'floor' ? hs.missing_required : hs.missing_recommended;
       if (missing.length && host.state !== 'current') notes.push(`Missing ${missing.join(', ')}` + (missing.includes('usage_ledger') ? ': API spend is not reported' : ''));
-      list.append(h('div', { class: 'list-row conn-row', 'data-state': host.state },
-        h('span', { class: 'grow' }, h('b', { text: host.display_name || (host.host ? hostName(host.host) : 'Unknown host') }),
-          h('span', { class: 'muted', text: ' · ' + host.sessions.map((s) => s.display_name).join(', ') })),
-        h('span', { class: 'tnum muted conn-tag', text: tags.join(', ') }),
-        h('span', { class: 'pill ' + tone, text: label }),
-        notes.length ? h('span', { class: 'muted conn-note', text: notes.join(' · ') }) : null));
+      const sevCls = (host.config_disagreement || hs.invalid_count > 0 || host.state === 'floor') ? ' has-bad'
+        : (host.state === 'behind' || host.state === 'unreported' || hs.stale_count > 0 || hs.quarantine_count > 0) ? ' has-warn' : '';
+      const dotCls = (host.config_disagreement || hs.invalid_count > 0 || host.state === 'floor') ? 'bad'
+        : (host.state === 'behind' || host.state === 'unreported' || hs.stale_count > 0 || hs.quarantine_count > 0) ? 'warn'
+        : hs.agents_online > 0 ? 'ok' : '';
+      const expanded = SEN.expandedHosts.has(hKey);
+
+      const card = h('article', { class: 'conn-host conn-card' + sevCls, 'data-host': hKey },
+        h('div', { class: 'conn-row conn-card-top', 'data-state': host.state },
+          h('div', { class: 'conn-card-id' },
+            h('div', { class: 'conn-card-name-row' },
+              h('span', { class: 'conn-sdot ' + dotCls, 'aria-hidden': 'true' }),
+              h('b', { class: 'conn-card-name clip', text: hostLabel(host) }),
+              h('span', { class: 'pill ' + tone, text: label })),
+            h('span', { class: 'tnum muted conn-tag', text: relSummary, 'data-tip': relTip })),
+          h('div', { class: 'conn-card-meta tnum' },
+            h('b', { text: `${hs.agents_online}/${hs.agents_total} online \u00b7 ${hs.reporting_count} reporting` }),
+            h('span', { class: 'muted', text: hs.latest_checkin_at != null ? `Check-in ${fmtTime(hs.latest_checkin_at)}` : 'No check-in' })),
+          notes.length ? h('span', { class: 'muted conn-note', text: notes.join(' \u00b7 ') }) : null),
+        buildSharedStrip(host, hs),
+        buildExceptionPills(host, hs),
+        expanded ? buildServiceDetails(host, hs, d) : null,
+        h('div', { class: 'conn-card-foot' },
+          h('button', {
+            type: 'button',
+            class: 'ghost conn-details-btn',
+            'data-focus': 'conn-det-' + hKey,
+            'aria-expanded': String(expanded),
+            text: (expanded ? '\u25be ' : '\u25b8 ') + 'Service details',
+            onclick: () => {
+              if (SEN.expandedHosts.has(hKey)) SEN.expandedHosts.delete(hKey);
+              else SEN.expandedHosts.add(hKey);
+              paintConnectors(box);
+            },
+          }),
+          h('button', {
+            type: 'button',
+            class: 'primary conn-view-btn',
+            'data-view-host': hKey,
+            'data-focus': 'conn-view-' + hKey,
+            text: `View ${plural(hs.agents_total, 'agent')} \u2192`,
+            onclick: () => {
+              root.LyraSenate?.filterControlByHost?.(hKey ? 'host:' + hKey : 'type:unknown', hostLabel(host), SEN.connPage);
+            },
+          })));
+      grid.append(card);
     }
-    box.append(list);
-    if (d.hosts.some((x) => x.state !== 'current' && x.state !== 'unknown')) {
-      const code = h('code', { text: d.update_command });
-      box.append(h('div', { class: 'code-card conn-cmd' },
-        h('span', { class: 'muted', text: 'Update command. Run it on the host from a checkout of this server’s repository; ' +
-          'replace <checkout> with that path.' }),
-        h('div', { class: 'conn-cmd-row' }, code, h('button', { type: 'button', class: 'ghost', text: 'Copy',
-          onclick: () => copyText(d.update_command).then(() => toast('Update command copied'), () => toast('Could not copy', 'bad')) }))));
+    box.append(grid);
+
+    const pagerSlot = h('div', { id: 'connectors-pager', class: 'section-pager', hidden: paged.pages <= 1 });
+    if (paged.pages > 1) {
+      pagerSlot.append(listPagerFor(paged.page, paged.pages, filtered.length, B.LIST_PAGE_SIZE, 'Connector host pages',
+        (p, dir) => {
+          SEN.connPage = p;
+          paintConnectors(box);
+          focusListPager(box.querySelector('#connectors-pager'), dir, liveControl(box));
+        }));
     }
+    box.append(pagerSlot);
+    finish();
   }
 
   function poolStatus(pool, month) {
@@ -719,16 +1612,64 @@
   }
 
   function paintSpend(box) {
+    const drawerOpen = Boolean((SP.dlg && SP.dlg.open) || (CFG.dlg && CFG.dlg.open));
+    const ae = document.activeElement;
+    let focusToken = null;
+    if (!drawerOpen && ae && box.contains(ae)) {
+      if (ae.dataset && ae.dataset.pagerDir) {
+        focusToken = { kind: 'pager', dir: ae.dataset.pagerDir };
+      } else {
+        const row = ae.closest('.spend-row');
+        const pid = row && row.dataset ? row.dataset.poolId : null;
+        if (pid) {
+          if (ae.classList.contains('spend-seats-chip') || ae.tagName === 'SUMMARY') {
+            focusToken = { kind: 'pool', poolId: pid, actionKind: 'seats' };
+          } else if (ae.tagName === 'BUTTON') {
+            focusToken = { kind: 'pool', poolId: pid, actionKind: 'sheet' };
+          }
+        }
+      }
+    }
+    const restoreSpendFocus = () => {
+      if (!focusToken || (SP.dlg && SP.dlg.open) || (CFG.dlg && CFG.dlg.open)) return;
+      if (focusToken.kind === 'pager') {
+        focusListPager(box.querySelector('#api-spend-pager'), focusToken.dir, liveControl(box) || $('api-spend-title'));
+        return;
+      }
+      const row = box.querySelector(`.spend-row[data-pool-id="${CSS.escape(focusToken.poolId)}"]`);
+      let target = null;
+      if (row) {
+        target = focusToken.actionKind === 'seats'
+          ? row.querySelector('summary.spend-seats-chip')
+          : row.querySelector(':scope > button');
+      }
+      const finalTarget = (target && target.isConnected && !target.disabled)
+        ? target : (liveControl(box) || $('api-spend-title'));
+      if (finalTarget) finalTarget.focus({ preventScroll: true });
+    };
+    // Snapshot live details.open before clear(box) so synchronous clicks/Enter presses
+    // whose async Chromium toggle task has not fired yet are never reverted on repaint.
+    for (const det of box.querySelectorAll('.spend-row[data-pool-id] details.spend-seats-pop')) {
+      const row = det.closest('.spend-row');
+      const pid = row && row.dataset ? row.dataset.poolId : null;
+      if (!pid) continue;
+      if (det.open) SEN.expandedSpendPools.add(pid);
+      else SEN.expandedSpendPools.delete(pid);
+    }
     clear(box);
     const pools = apiPools();
     if (!pools.length) {
+      SEN.spendPage = 1;
       box.append(h('p', { class: 'muted', text: 'No seat is billed by API key yet. A Legatus seat with billing_mode: api joins its key’s pool.' }));
+      restoreSpendFocus();
       return;
     }
     const d = SEN.spend;
     if (d && d.error) box.append(h('p', { class: 'error', text: d.error }));
+    const paged = B.paginate(pools, SEN.spendPage || 1, B.LIST_PAGE_SIZE);
+    SEN.spendPage = paged.page;
     const list = h('div', { class: 'list' });
-    for (const pool of pools) {
+    for (const pool of paged.items) {
       const cell = (period, label) => {
         const e = d && d[period] && d[period].get(pool.id);
         const gaps = e ? [e.missing_turns && `${e.missing_turns} missing`, e.unpriced_turns && `${e.unpriced_turns} unpriced`].filter(Boolean) : [];
@@ -739,9 +1680,29 @@
       };
       const st = poolStatus(pool, d && d.month && d.month.get(pool.id) && d.month.get(pool.id).month);
       const seats = (S.board.agents || []).filter((a) => a.pool && a.pool.id === pool.id).map((a) => a.display_name);
+      const pidKey = String(pool.id);
+      let seatsNode;
+      if (seats.length) {
+        const det = h('details', { class: 'spend-seats-pop', open: SEN.expandedSpendPools.has(pidKey) },
+          h('summary', {
+            class: 'spend-seats-chip tnum',
+            'data-tip': seats.join(', '),
+            'aria-label': `${plural(seats.length, 'seat')}: ${seats.join(', ')}`,
+            text: plural(seats.length, 'seat'),
+          }),
+          h('div', { class: 'spend-seats-list muted', text: seats.join(', ') }));
+        det.addEventListener('toggle', () => {
+          if (!det.isConnected || !box.contains(det)) return;
+          if (det.open) SEN.expandedSpendPools.add(pidKey);
+          else SEN.expandedSpendPools.delete(pidKey);
+        });
+        seatsNode = det;
+      } else {
+        SEN.expandedSpendPools.delete(pidKey);
+        seatsNode = h('span', { class: 'spend-seats-chip is-empty tnum', text: '0 seats' });
+      }
       list.append(h('div', { class: 'list-row spend-row', 'data-pool-id': pool.id },
-        h('span', { class: 'grow' }, prov(pool.provider, 16), ' ', h('b', { text: pool.name || pool.label }),
-          h('span', { class: 'muted', text: seats.length ? ' · ' + seats.join(', ') : ' · no seats' })),
+        h('span', { class: 'grow spend-who' }, prov(pool.provider, 16), ' ', h('b', { text: pool.name || pool.label }), ' ', seatsNode),
         cell('today', 'Today'), cell('7d', '7 days'), cell('30d', '30 days'), cell('month', 'Month'),
         st ? h('span', { class: 'pill ' + st[0], text: st[1] }) : null,
         h('button', { type: 'button', class: 'ghost', text: 'Spend sheet', 'aria-label': `Open the ${pool.name || pool.label} spend sheet`,
@@ -749,8 +1710,18 @@
           onclick: (ev) => open({ pool: pool.id }, ev.currentTarget) })));
     }
     box.append(list);
+    const pagerSlot = h('div', { id: 'api-spend-pager', class: 'section-pager', hidden: paged.pages <= 1 });
+    if (paged.pages > 1) {
+      pagerSlot.append(listPagerFor(paged.page, paged.pages, pools.length, B.LIST_PAGE_SIZE, 'API spend pool pages',
+        (p, dir) => {
+          SEN.spendPage = p;
+          paintSpend(box);
+          focusListPager(box.querySelector('#api-spend-pager'), dir, liveControl(box));
+        }));
+    }
+    box.append(pagerSlot);
     // Every currency apart: there is no exchange rate, so nothing adds up across them. What a total cannot count
-    // (turns without usage, unpriced turns) stays next to it.
+    // (turns without usage, unpriced turns) stays next to it. Fleet-wide across all pools.
     const all = d && d.monthAll ? groups(d.monthAll).filter((g) => g.priced_rows).map((g) => g.amount_text) : [];
     const gaps = d && d.monthAll ? warnings(d.monthAll) : [];
     if (all.length || gaps.length) {
@@ -758,6 +1729,7 @@
         gaps.length ? h('span', { class: 'warn-text', text: ` Not counted: ${gaps.join(', ')}.` }) : null,
         all.length > 1 ? ' Each currency is kept apart; nothing is converted.' : null));
     }
+    restoreSpendFocus();
   }
 
   async function refreshSenate(force) {
@@ -765,16 +1737,32 @@
     const now = Date.now();
     const wantConn = force || now - SEN.connAt > TTL, wantSpend = (force || now - SEN.spendAt > TTL) && apiPools().length;
     if (!wantConn && !wantSpend) return;
+    const seq = SEN.seq;
+    let updated = false;
+    let connUpdated = false;
     SEN.busy = true;
+    syncRefreshButtons();
     try {
       await Promise.all([
-        wantConn && api('GET', '/api/v1/admin/connectors').then((d) => { SEN.conn = d; },
-          (err) => { if (err.name !== 'AbortError') SEN.conn = { error: errText(err) }; }).finally(() => { SEN.connAt = Date.now(); }),
+        wantConn && api('GET', '/api/v1/admin/connectors').then((d) => {
+          if (seq !== SEN.seq) return;
+          SEN.conn = d;
+          SEN.connAt = Date.now();
+          updated = true;
+          connUpdated = true;
+        }, (err) => {
+          if (seq !== SEN.seq || (err && err.name === 'AbortError')) return;
+          SEN.conn = { error: errText(err) };
+          SEN.connAt = Date.now();
+          updated = true;
+          connUpdated = true;
+        }),
         wantSpend && Promise.all([...['today', '7d', '30d', 'month'].map((p) => api('GET', '/api/v1/billing/usage?period=' + p)
           .catch((err) => (err && err.name === 'AbortError' ? Promise.reject(err) : null))),
           // Prices only supply minor units for empty periods: a failure there never hides the usage.
           Object.keys(CUR).length ? null : api('GET', '/api/v1/billing/prices').then(learn, () => null)])
           .then((all) => {
+            if (seq !== SEN.seq) return;
             SEN.spend = { monthAll: all[3] };
             const lost = [];
             all.slice(0, 4).forEach((d, i) => {
@@ -783,21 +1771,37 @@
               else lost.push(['Today', '7 days', '30 days', 'Month'][i]);
             });
             if (lost.length) SEN.spend.error = `Could not load ${lost.join(', ')}; ${lost.length === 1 ? 'that column shows' : 'those columns show'} \u2014.`;
-          }, (err) => { if (err.name !== 'AbortError') SEN.spend = { error: errText(err) }; })
-          .finally(() => { SEN.spendAt = Date.now(); }),
+            SEN.spendAt = Date.now();
+            updated = true;
+          }, (err) => {
+            if (seq !== SEN.seq || (err && err.name === 'AbortError')) return;
+            SEN.spend = { error: errText(err) };
+            SEN.spendAt = Date.now();
+            updated = true;
+          }),
       ]);
-    } finally { SEN.busy = false; }
+    } finally {
+      if (seq === SEN.seq) {
+        SEN.busy = false;
+        syncRefreshButtons();
+      }
+    }
+    if (seq !== SEN.seq || !updated) return;
     renderSenate(true);
+    // Targeted Agent control repaint reusing the 60s SEN.conn cache (no second fetch, no full Senate loop).
+    if (connUpdated) root.LyraSenate?.renderControl?.();
   }
 
   // Called by senate.js renderBody() before it rebuilds the section index, so both sections join it.
   function renderSenate(fromFetch) {
     if (isGuest() || !S.board) return;
     const conn = senateSection('connectors', 'Connectors',
-      'The Legatus release each host runs, against the release this server approves. Read from check-ins; nothing is fetched from hosts.');
+      'Service-level Legatus health and shared host configuration reported by each host. Inspect individual agent configurations in Agent control.',
+      'storage-title');
     const spend = senateSection('api-spend', 'API spend',
       'Seats billed by API key, grouped by key, each in its own currency. ~ marks an estimate: runtime-reported cost, else a rate card, ' +
-        'else the bundled USD catalog.');
+        'else the bundled USD catalog.',
+      'pools-title');
     if (conn) paintConnectors(conn);
     if (spend) paintSpend(spend);
     if (!fromFetch) refreshSenate(false);
@@ -805,11 +1809,42 @@
 
   function reset() {
     SP.seq++;
+    SEN.seq++;
+    SEN.busy = false;
+    SEN.connPage = 1;
+    SEN.connAttention = false;
+    SEN.expandedHosts.clear();
+    SEN.spendPage = 1;
+    SEN.expandedSpendPools.clear();
     if (SP.dlg && SP.dlg.open) SP.dlg.close();
+    closeConfigDrawer({ skipFocus: true });
+    CFG.sessionId = null;
+    CFG.hostKey = null;
+    CFG.trigger = null;
+    CFG.focusKey = null;
+    if (CFG.body) clear(CFG.body);
+    if (CFG.headTitle) CFG.headTitle.textContent = '';
+    if (CFG.headSub) CFG.headSub.textContent = '';
+    clearCfgTransient();
     SP.period = 'today'; SP.task = ''; SP.q = null;
     SEN.conn = SEN.spend = null; SEN.connAt = SEN.spendAt = 0;
     for (const id of ['connectors', 'api-spend']) document.getElementById(id)?.remove();
   }
 
-  root.LyraSpend = { open, renderSenate, refreshSenate, reset };
+  root.LyraSpend = {
+    open,
+    renderSenate,
+    refreshSenate,
+    reset,
+    openConfigDrawer,
+    syncConfigTriggers,
+    getConnectorsData: () => SEN.conn,
+    getConnectorSession: (id) => findConnectorSession(id),
+    getConnectorsPage: () => SEN.connPage,
+    setConnectorsPage: (p) => {
+      SEN.connPage = Math.max(1, Number(p) || 1);
+      const body = document.querySelector('#connectors .sp-sen-body');
+      if (body) paintConnectors(body);
+    },
+  };
 })(window);

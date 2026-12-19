@@ -148,12 +148,90 @@ window.LyraGuestAdmin = (() => {
     return `${count} active${last}`;
   }
 
+  // Task #365: who a Guest's messages may wake, per project and per task.
+  const PROJECT_WAKES = [['all', 'All agents'], ['listed', 'Listed agents'], ['none', 'No agents']];
+  const DIRECT_TASK_WAKES = [['all', 'All agents'], ['listed', 'Listed agents'], ['none', 'No agents']];
+  const COVERED_TASK_WAKES = [['inherit', 'As project'], ['listed', 'Listed agents'], ['none', 'No agents']];
+
+  function wakeAgents() {
+    try {
+      // eslint-disable-next-line no-undef
+      const agents = (typeof S !== 'undefined' && S.board && S.board.agents) || [];
+      return agents.filter((a) => a && a.status === 'admitted' && a.kind !== 'guest')
+        .map((a) => ({ id: a.id, name: a.display_name || a.handle || `Agent #${a.id}` }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+    } catch (_e) { return []; }
+  }
+
+  function wakeSummaryText(g) {
+    if (!g.can_message_agents) return 'Wakes no agents: messages to agents are off.';
+    const pg = g.project_grants || [], tg = g.task_grants || [];
+    if (!pg.length && !tg.length) {
+      return ((g.project_ids || []).length || (g.task_ids || []).length) ? 'Wakes all agents in shared chats.' : 'No shared chats.';
+    }
+    // Effective wake, as the server decides it: a direct task under a shared project wakes only agents both allow
+    // (project ∩ task). ALL is null; a listed wake is its agent set; none is the empty set.
+    const ALL = null;
+    const projectSet = new Map(pg.map((x) => [x.project_id,
+      x.wake === 'all' ? ALL : new Set(x.wake === 'listed' ? (x.agent_ids || []) : [])]));
+    const own = (x) => {
+      if (x.wake === 'all') return ALL;
+      if (x.wake === 'listed') return new Set(x.agent_ids || []);
+      if (x.wake === 'inherit') return x.grant_mode === 'legacy_direct' || projectSet.has(x.project_id) ? ALL : new Set();
+      return new Set();
+    };
+    const meet = (a, b) => (a === ALL ? b : b === ALL ? a : new Set([...a].filter((id) => b.has(id))));
+    const kindOf = (set) => (set === ALL ? 'all' : set.size ? 'listed' : 'none');
+    const say = { all: 'all agents', listed: 'listed agents', none: 'no agents' };
+    const parts = [];
+    const tally = (sets, word) => {
+      const n = {};
+      for (const set of sets) { const k = kindOf(set); n[k] = (n[k] || 0) + 1; }
+      for (const k of ['all', 'listed', 'none']) if (n[k]) parts.push(`${say[k]} in ${plural(n[k], word)}`);
+    };
+    tally(pg.map((x) => projectSet.get(x.project_id)), 'project');
+    tally(tg.filter((t) => t.grant_mode !== 'inherit_restriction')
+      .map((t) => (projectSet.has(t.project_id) ? meet(projectSet.get(t.project_id), own(t)) : own(t))), 'shared task');
+    const rules = tg.filter((t) => t.grant_mode === 'inherit_restriction');
+    if (rules.length) parts.push(plural(rules.length, 'task restriction'));
+    return 'Wakes ' + parts.join(' · ') + '.';
+  }
+
+  // Task #366: where a Guest may edit live widget state. A task under a shared project edits only when the project
+  // allows it and the task does not turn it off (project ∩ task); a direct task alone needs its own Allow.
+  function editSummaryText(g) {
+    if (!g.can_edit_widget_state) return 'Widget edits: off (the account switch is off).';
+    const pg = g.project_grants || [], tg = g.task_grants || [];
+    const projectEdit = new Map(pg.map((x) => [x.project_id, Number(x.edit_widget_state) === 1]));
+    const projects = pg.filter((x) => projectEdit.get(x.project_id)).length;
+    let tasks = 0, restricted = 0;
+    for (const t of tg) {
+      const own = t.edit_widget_state == null ? null : Number(t.edit_widget_state);
+      if (t.grant_mode === 'inherit_restriction') {
+        if (own === 0 && projectEdit.get(t.project_id)) restricted += 1;
+        continue;
+      }
+      const on = projectEdit.has(t.project_id) ? projectEdit.get(t.project_id) && own !== 0 : own === 1;
+      if (on) tasks += 1;
+    }
+    if (!projects && !tasks) return 'Widget edits: on for the account, but no shared chat allows them.';
+    const parts = [];
+    if (projects) parts.push(plural(projects, 'project'));
+    if (tasks) parts.push(plural(tasks, 'shared task'));
+    const off = restricted ? ` (${plural(restricted, 'task')} turned off)` : '';
+    return 'Widget edits: on in ' + parts.join(' · ') + off + '.';
+  }
+
+  const TASK_EDIT_COVERED = [['inherit', 'As project'], ['1', 'Allow'], ['0', 'Off']];
+  const TASK_EDIT_DIRECT = [['1', 'Allow'], ['0', 'Off']];
+  const editNum = (v) => (v == null ? null : Number(v) === 1 ? 1 : 0);
+
+  let pickerSerial = 0;
   function assignments(projects, current, onChange) {
     const field = el('fieldset', null, 'grant-picker');
+    const pickerId = ++pickerSerial;
     const emitChange = () => {
-      if (typeof onChange === 'function') {
-        onChange({ project_ids: [...selectedProjects], task_ids: [...selectedTasks] });
-      }
+      if (typeof onChange === 'function') onChange(snapshot());       // a full draft, restored by assignments()
     };
     field.append(el('legend', 'Access'));
     const orderedProjects = (projects || []).map((p) => ({
@@ -161,8 +239,33 @@ window.LyraGuestAdmin = (() => {
       name: p.name || `Project #${p.id}`,
       tasks: sortedTasks(p.tasks),
     }));
-    const selectedProjects = new Set(current.project_ids || []);
-    const selectedTasks = new Set(current.task_ids || []);
+    // Wake state per project grant and per task grant (direct, or a restriction under a shared project). Rows
+    // the admin never touched are sent as bare ids, so the server keeps their stored wake and agent lists.
+    const agentsList = wakeAgents();
+    const projectWake = new Map();
+    const taskWake = new Map();
+    const openPickers = new Set();
+    const hasGrants = Array.isArray(current.project_grants) || Array.isArray(current.task_grants);
+    const selectedProjects = new Set();
+    const selectedTasks = new Set();
+    if (hasGrants) {
+      for (const gp of current.project_grants || []) {
+        selectedProjects.add(gp.project_id);
+        projectWake.set(gp.project_id, { wake: gp.wake || 'all', agents: new Set(gp.agent_ids || []),
+          existed: gp._existed !== false, touched: !!gp._touched,
+          edit: editNum(gp.edit_widget_state) || 0, editTouched: !!gp._editTouched });
+      }
+      for (const gt of current.task_grants || []) {
+        const mode = gt.grant_mode || 'direct';
+        if (mode !== 'inherit_restriction') selectedTasks.add(gt.task_id);
+        taskWake.set(gt.task_id, { wake: gt.wake || 'inherit', mode, agents: new Set(gt.agent_ids || []),
+          existed: gt._existed !== false, touched: !!gt._touched,
+          edit: editNum(gt.edit_widget_state), editTouched: !!gt._editTouched });
+      }
+    } else {
+      for (const id of current.project_ids || []) selectedProjects.add(id);
+      for (const id of current.task_ids || []) selectedTasks.add(id);
+    }
     const manualExpanded = new Set();
     const searchOverrides = new Map();
     const taskPages = new Map();
@@ -262,6 +365,8 @@ window.LyraGuestAdmin = (() => {
     function captureFocus() {
       const active = document.activeElement;
       if (!active || !tbody.contains(active)) return null;
+      if (active.closest('.lyra-select')) return null;          // select.js restores its own trigger by data-focus
+      if (active.dataset.grantFocus) return { kind: 'key', key: active.dataset.grantFocus };
       const tp = active.closest('tr.grant-task-pager');
       if (tp && tp.dataset.grantTaskProject) {
         return { kind: 'task-pager', projectId: tp.dataset.grantTaskProject, dir: active.dataset.pagerDir || 'next' };
@@ -284,6 +389,10 @@ window.LyraGuestAdmin = (() => {
     function restoreFocus(saved) {
       if (!saved) return;
       let target = null;
+      if (saved.kind === 'key') {
+        target = [...tbody.querySelectorAll('[data-grant-focus]')].find((n) => n.dataset.grantFocus === saved.key) || null;
+        if (target) { target.focus({ preventScroll: true }); return; }
+      }
       if (saved.kind === 'task-pager') {
         const tp = rowByAttr('grantTaskProject', saved.projectId, 'grant-task-pager');
         if (tp) { window.LyraBoard.restoreListPagerFocus(tp, saved.dir); return; }
@@ -309,6 +418,176 @@ window.LyraGuestAdmin = (() => {
       if (!target) target = selectedBtn;
       if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
     }
+    function setWake(kind, id, wake, covered) {
+      if (kind === 'p') {
+        const st = projectWake.get(id);
+        st.wake = wake; st.touched = true;
+      } else if (covered) {
+        const prev = taskWake.get(id);
+        if (wake === 'inherit' && (!prev || prev.edit == null)) taskWake.delete(id);
+        else {
+          taskWake.set(id, { wake, mode: 'inherit_restriction', agents: prev ? prev.agents : new Set(), existed: !!prev?.existed,
+            touched: true, edit: prev ? prev.edit : null, editTouched: !!prev?.editTouched });
+        }
+      } else {
+        const st = taskWake.get(id) || { mode: 'direct', agents: new Set(), existed: false };
+        st.wake = wake;
+        st.touched = true;
+        if (st.mode !== 'legacy_direct' || wake !== 'inherit') st.mode = 'direct';
+        taskWake.set(id, st);
+      }
+      if (wake === 'listed') openPickers.add(kind + id);
+      emitChange();
+      renderBody();
+    }
+    function wakeControl(kind, id, name, options, st, covered, shownWake) {
+      const wakeNow = shownWake || st.wake;
+      const box = el('span', null, 'grant-wake');
+      const sel = el('select', null, 'grant-wake-select');
+      // select.js puts focus back on the re-rendered select by this key (its trigger replaces the native control).
+      sel.dataset.focus = `grant-wake-${pickerId}-${kind}${id}`;
+      sel.setAttribute('aria-label', 'Wakes for ' + name);
+      for (const [val, txt] of options) {
+        const opt = el('option', txt);
+        opt.value = val;
+        sel.append(opt);
+      }
+      sel.value = wakeNow;
+      sel.onchange = () => setWake(kind, id, sel.value, covered);
+      box.append(sel);
+      if (wakeNow !== 'listed') return box;
+      const picker = el('details', null, 'grant-agents');
+      picker.open = openPickers.has(kind + id);
+      picker.ontoggle = () => { if (picker.open) openPickers.add(kind + id); else openPickers.delete(kind + id); };
+      const sum = el('summary', st.agents.size ? plural(st.agents.size, 'agent') : 'Pick agents', 'grant-agents-sum');
+      sum.dataset.grantFocus = 'agents-' + kind + id;
+      sum.setAttribute('aria-label', `Agents woken for ${name}: ${st.agents.size}`);
+      const list = el('div', null, 'grant-agents-list');
+      list.setAttribute('role', 'group');
+      list.setAttribute('aria-label', 'Agents for ' + name);
+      if (!agentsList.length) list.append(el('span', 'No admitted agents.', 'muted'));
+      for (const a of agentsList) {
+        const lab = el('label', null, 'grant-check');
+        const cb = el('input');
+        cb.type = 'checkbox';
+        cb.checked = st.agents.has(a.id);
+        cb.dataset.grantFocus = `agent-${kind}${id}-${a.id}`;
+        cb.onchange = () => {
+          if (cb.checked) st.agents.add(a.id); else st.agents.delete(a.id);
+          st.touched = true;
+          if (kind === 't' && covered && !taskWake.has(id)) taskWake.set(id, Object.assign(st, { mode: 'inherit_restriction' }));
+          emitChange();
+          renderBody();
+        };
+        lab.append(cb, el('span', a.name));
+        list.append(lab);
+      }
+      picker.append(sum, list);
+      box.append(picker);
+      return box;
+    }
+    function grantItem(key, id, st, mode) {
+      const item = { [key]: id };
+      if (!st) return item;
+      // Untouched fields stay off the wire, so the server keeps what it stored (wake, agents, edit_widget_state).
+      if (!(st.existed && !st.touched)) {
+        item.wake = st.wake;
+        if (mode) item.grant_mode = mode;
+        if (st.wake === 'listed') item.agent_ids = [...st.agents].sort((a, b) => a - b);
+      }
+      if (st.editTouched) item.edit_widget_state = st.edit;
+      return item;
+    }
+    function setEdit(kind, id, raw, covered) {
+      const val = raw === 'inherit' || raw == null ? null : Number(raw) === 1 ? 1 : 0;
+      if (kind === 'p') {
+        const st = projectWake.get(id);
+        st.edit = val ? 1 : 0; st.editTouched = true;
+      } else {
+        let st = taskWake.get(id);
+        if (!selectedTasks.has(id)) {
+          // Only a restriction row under a shared project may go: with wake and edit both "as project" it is redundant.
+          if (val == null && (!st || st.wake === 'inherit')) { taskWake.delete(id); emitChange(); renderBody(); return; }
+          if (!st) st = { wake: 'inherit', mode: 'inherit_restriction', agents: new Set(), existed: false, touched: false };
+        } else if (!st) {
+          st = { wake: covered ? 'inherit' : 'all', mode: 'direct', agents: new Set(), existed: false, touched: true };
+        }
+        // A direct (or legacy) grant keeps its row and its wake; a reset sends edit_widget_state: null.
+        st.edit = val; st.editTouched = true;
+        taskWake.set(id, st);
+      }
+      emitChange();
+      renderBody();
+    }
+    function editControl(kind, id, name, st, opts) {
+      const box = el('span', null, 'grant-edit');
+      if (kind === 'p') {
+        const lab = el('label', null, 'grant-check grant-edit-check');
+        const cb = el('input');
+        cb.type = 'checkbox';
+        cb.checked = !!(st && st.edit);
+        cb.dataset.grantFocus = `edit-p${id}`;
+        cb.setAttribute('aria-label', 'Can edit widget state in ' + name);
+        cb.onchange = () => setEdit('p', id, cb.checked ? 1 : 0);
+        lab.append(cb, el('span', 'Edit widgets'));
+        box.append(lab);
+        return box;
+      }
+      const sel = el('select', null, 'grant-edit-select');
+      sel.dataset.focus = `grant-edit-${pickerId}-t${id}`;
+      sel.setAttribute('aria-label', 'Widget edits for ' + name);
+      for (const [val, txt] of opts.options) {
+        const opt = el('option', 'Edits: ' + txt);
+        opt.value = val;
+        sel.append(opt);
+      }
+      const own = st ? st.edit : null;
+      sel.value = own == null ? (opts.covered ? 'inherit' : '0') : String(own);
+      sel.onchange = () => setEdit('t', id, sel.value, opts.covered);
+      box.append(sel);
+      return box;
+    }
+    function snapshot() {
+      const full = (st) => ({ wake: st.wake, agent_ids: [...st.agents], _existed: !!st.existed, _touched: !!st.touched,
+        edit_widget_state: st.edit === undefined ? null : st.edit, _editTouched: !!st.editTouched });
+      return {
+        project_grants: [...selectedProjects].map((pid) => Object.assign({ project_id: pid },
+          full(projectWake.get(pid) || { wake: 'all', agents: new Set(), existed: false, touched: true }))),
+        task_grants: [...taskWake].filter(([tid, st]) => selectedTasks.has(tid) || st.mode === 'inherit_restriction')
+          .map(([tid, st]) => Object.assign({ task_id: tid, grant_mode: st.mode }, full(st)))
+          .concat([...selectedTasks].filter((tid) => !taskWake.has(tid)).map((tid) => ({
+            task_id: tid, grant_mode: 'direct', wake: 'all', agent_ids: [], _existed: false, _touched: true }))),
+      };
+    }
+    function value() {
+      const projectGrants = [], taskGrants = [];
+      const seenP = new Set(), seenT = new Set();
+      const pushTask = (tid) => {
+        if (seenT.has(tid)) return;
+        const st = taskWake.get(tid);
+        if (selectedTasks.has(tid)) {
+          seenT.add(tid);
+          taskGrants.push(grantItem('task_id', tid, st || { wake: 'all', existed: false }, 'direct'));
+        } else if (st && st.mode === 'inherit_restriction') {
+          seenT.add(tid);
+          taskGrants.push(grantItem('task_id', tid, st, 'inherit_restriction'));
+        }
+      };
+      for (const p of orderedProjects) {
+        if (selectedProjects.has(p.id)) {
+          seenP.add(p.id);
+          projectGrants.push(grantItem('project_id', p.id, projectWake.get(p.id) || { wake: 'all', existed: false }));
+        }
+        for (const t of p.tasks) pushTask(t.id);
+      }
+      for (const pid of selectedProjects) {
+        if (!seenP.has(pid)) projectGrants.push(grantItem('project_id', pid, projectWake.get(pid) || { wake: 'all', existed: false }));
+      }
+      for (const tid of selectedTasks) pushTask(tid);
+      for (const [tid, st] of taskWake) if (st.mode === 'inherit_restriction') pushTask(tid);
+      return { project_grants: projectGrants, task_grants: taskGrants };
+    }
+
     function renderBody() {
       const savedFocus = captureFocus();
       updateSummary();
@@ -362,8 +641,14 @@ window.LyraGuestAdmin = (() => {
         pBox.type = 'checkbox';
         pBox.checked = projectChecked;
         pBox.onchange = () => {
-          if (pBox.checked) selectedProjects.add(p.id);
-          else selectedProjects.delete(p.id);
+          if (pBox.checked) {
+            selectedProjects.add(p.id);
+            if (!projectWake.has(p.id)) projectWake.set(p.id, { wake: 'all', agents: new Set(), existed: false, touched: true });
+          } else {
+            selectedProjects.delete(p.id);
+            projectWake.delete(p.id);
+            for (const t of p.tasks) if (taskWake.get(t.id)?.mode === 'inherit_restriction') taskWake.delete(t.id);
+          }
           emitChange();
           renderBody();
         };
@@ -380,6 +665,10 @@ window.LyraGuestAdmin = (() => {
         const badge = el('span', projectBadgeText(p), 'grant-badge' + (projectChecked ? ' is-all' : ''));
         badge.dataset.tip = badge.textContent + ' tasks shared';
         meta.append(badge);
+        if (projectChecked) {
+          meta.append(wakeControl('p', p.id, p.name, PROJECT_WAKES, projectWake.get(p.id)));
+          meta.append(editControl('p', p.id, p.name, projectWake.get(p.id)));
+        }
         c2.append(meta);
         pRow.append(c1, c2);
         frag.append(pRow);
@@ -401,8 +690,13 @@ window.LyraGuestAdmin = (() => {
           tBox.checked = projectChecked || tChecked;
           tBox.disabled = projectChecked;
           tBox.onchange = () => {
-            if (tBox.checked) selectedTasks.add(t.id);
-            else selectedTasks.delete(t.id);
+            if (tBox.checked) {
+              selectedTasks.add(t.id);
+              taskWake.set(t.id, { wake: 'all', mode: 'direct', agents: new Set(), existed: taskWake.has(t.id), touched: true });
+            } else {
+              selectedTasks.delete(t.id);
+              taskWake.delete(t.id);
+            }
             emitChange();
             renderBody();
           };
@@ -420,6 +714,24 @@ window.LyraGuestAdmin = (() => {
             const cov = el('span', 'Via project', 'grant-covered');
             cov.dataset.tip = 'Covered by project all-tasks grant';
             tMeta.append(cov);
+          }
+          if (tChecked) {
+            // A direct grant keeps its own wake even under a shared project (the server applies it within the project's).
+            if (!taskWake.has(t.id)) taskWake.set(t.id, { wake: 'all', mode: 'direct', agents: new Set(), existed: false, touched: true });
+            const st = taskWake.get(t.id);
+            // 'inherit' on a direct row: a pre-v50 grant woke everyone (legacy_direct); otherwise it follows a shared
+            // project (the same as all) or, alone, wakes no one.
+            const shownWake = st.wake !== 'inherit' ? st.wake : (st.mode === 'legacy_direct' || projectChecked ? 'all' : 'none');
+            tMeta.append(wakeControl('t', t.id, `#${t.id} ${t.title}`, DIRECT_TASK_WAKES, st, false, shownWake));
+            // Under a shared project a direct task may follow the project (null); alone it needs its own Allow.
+            tMeta.append(editControl('t', t.id, `#${t.id} ${t.title}`, st,
+              { options: projectChecked ? TASK_EDIT_COVERED : TASK_EDIT_DIRECT, covered: projectChecked }));
+          } else if (projectChecked) {
+            const rule = taskWake.get(t.id);
+            const shown = rule && rule.mode === 'inherit_restriction' ? rule : { wake: 'inherit', agents: new Set() };
+            tMeta.append(wakeControl('t', t.id, `#${t.id} ${t.title}`, COVERED_TASK_WAKES, shown, true));
+            tMeta.append(editControl('t', t.id, `#${t.id} ${t.title}`, rule && rule.mode === 'inherit_restriction' ? rule : null,
+              { options: TASK_EDIT_COVERED, covered: true }));
           }
           tc2.append(tMeta);
           tRow.append(tc1, tc2);
@@ -510,6 +822,9 @@ window.LyraGuestAdmin = (() => {
       reset() {
         selectedProjects.clear();
         selectedTasks.clear();
+        projectWake.clear();
+        taskWake.clear();
+        openPickers.clear();
         manualExpanded.clear();
         searchOverrides.clear();
         taskPages.clear();
@@ -519,27 +834,7 @@ window.LyraGuestAdmin = (() => {
         selectedOnly = false;
         renderBody();
       },
-      value() {
-        const projectIds = [];
-        const taskIds = [];
-        const seenP = new Set();
-        const seenT = new Set();
-        for (const p of orderedProjects) {
-          if (selectedProjects.has(p.id)) {
-            projectIds.push(p.id);
-            seenP.add(p.id);
-          }
-          for (const t of p.tasks) {
-            if (selectedTasks.has(t.id)) {
-              taskIds.push(t.id);
-              seenT.add(t.id);
-            }
-          }
-        }
-        for (const pid of selectedProjects) if (!seenP.has(pid)) projectIds.push(pid);
-        for (const tid of selectedTasks) if (!seenT.has(tid)) taskIds.push(tid);
-        return { project_ids: projectIds, task_ids: taskIds };
-      },
+      value,
     };
   }
 
@@ -971,6 +1266,17 @@ window.LyraGuestAdmin = (() => {
     invName.setAttribute('aria-keyshortcuts', 'ArrowDown');
     expires.trigger.setAttribute('aria-keyshortcuts', 'ArrowUp');
     fields.append(labelField('Label', invName), expires.field);
+    // Task #365: live widgets are off unless the invite allows them.
+    const liveLabel = el('label', null, 'check guest-live-check');
+    const liveBox = el('input');
+    liveBox.type = 'checkbox';
+    liveBox.className = 'guest-invite-live';
+    liveLabel.append(liveBox, el('span', 'Can create live widgets'));
+    const editLabel = el('label', null, 'check guest-live-check guest-edit-check');
+    const editBox = el('input');
+    editBox.type = 'checkbox';
+    editBox.className = 'guest-invite-edit';
+    editLabel.append(editBox, el('span', 'Can edit widget state'));
     fields.addEventListener('keydown', ev => {
       if (ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
       let target;
@@ -987,6 +1293,8 @@ window.LyraGuestAdmin = (() => {
       invName.value = '';
       expires.reset();
       grant.reset();
+      liveBox.checked = false;
+      editBox.checked = false;
       inviteErr.textContent = '';
       inviteErr.hidden = true;
       inviteFormOpen = false;
@@ -998,7 +1306,7 @@ window.LyraGuestAdmin = (() => {
     const inviteErr = el('p', null, 'error guest-inline-error');
     inviteErr.setAttribute('role', 'alert');
     inviteErr.hidden = true;
-    inviteForm.append(fields, grant.field, inviteActs, inviteErr);
+    inviteForm.append(fields, liveLabel, editLabel, grant.field, inviteActs, inviteErr);
     invitePanel.append(inviteForm);
 
     function syncInviteVisibility() {
@@ -1353,7 +1661,7 @@ window.LyraGuestAdmin = (() => {
       inviteSubmit.disabled = true;
       inviteErr.hidden = true;
       const labelText = invName.value;
-      const body = { label: labelText, ...grant.value() };
+      const body = { label: labelText, can_create_live_widget: liveBox.checked, can_edit_widget_state: editBox.checked, ...grant.value() };
       const exp = expires.expiry();
       if (exp !== null) body.expires_at = exp;
       try {
@@ -1362,6 +1670,8 @@ window.LyraGuestAdmin = (() => {
         invName.value = '';
         expires.reset();
         grant.reset();
+        liveBox.checked = false;
+        editBox.checked = false;
         inviteFormOpen = false;
         syncInviteVisibility();
         if (result && result.code) showCode({ ...result, label: labelText || 'guest' });
@@ -1665,6 +1975,50 @@ window.LyraGuestAdmin = (() => {
       agentsRow.append(agentsCtl);
       frag.append(agentsRow);
 
+      // 2b. Live widgets (Task #365): the Guest-level switch, then the API token's, and the effective summary.
+      const liveSwitch = (cls, label, on, disabledReason, body, okMsg) => {
+        const sw = el('button', null, 'guest-agent-switch ' + cls);
+        sw.type = 'button';
+        sw.setAttribute('role', 'switch');
+        sw.setAttribute('aria-checked', on ? 'true' : 'false');
+        sw.setAttribute('aria-label', label);
+        const knob = el('span', null, 'notify-switch');
+        knob.setAttribute('aria-hidden', 'true');
+        sw.append(knob);
+        if (disabledReason) {
+          sw.disabled = true;
+          sw.dataset.tip = disabledReason;
+        }
+        sw.onclick = () => {
+          if (sw.disabled) return;
+          mutateGuest(sw, 'PATCH', `/${id}`, body(!on), okMsg(!on), {
+            guestId: id,
+            errorScope: panel,
+            after: () => r.querySelector(`[data-guest-id="${id}"] .${cls}`)?.focus({ preventScroll: true }),
+          });
+        };
+        return sw;
+      };
+      const liveRow = el('div', null, 'guest-panel-row');
+      liveRow.append(el('span', 'Live widgets', 'guest-panel-label'),
+        el('span', 'Can create live widgets in shared chats', 'guest-panel-val'));
+      const liveCtl = el('div', null, 'guest-panel-ctl');
+      liveCtl.append(liveSwitch('guest-live-switch', 'Can create live widgets for ' + g.username, !!g.can_create_live_widget, '',
+        (v) => ({ can_create_live_widget: v }),
+        (v) => v ? `${g.username} can now create live widgets.` : `${g.username} can no longer create live widgets.`));
+      liveRow.append(liveCtl);
+      frag.append(liveRow);
+      // Task #366: may this guest edit live widget state (within the chats each grant allows)?
+      const editRow = el('div', null, 'guest-panel-row');
+      editRow.append(el('span', 'Widget edits', 'guest-panel-label'),
+        el('span', 'Can edit widget state in shared chats', 'guest-panel-val'));
+      const editCtl = el('div', null, 'guest-panel-ctl');
+      editCtl.append(liveSwitch('guest-edit-switch', 'Can edit widget state for ' + g.username, !!g.can_edit_widget_state, '',
+        (v) => ({ can_edit_widget_state: v }),
+        (v) => v ? `${g.username} can now edit widget state.` : `${g.username} can no longer edit widget state.`));
+      editRow.append(editCtl);
+      frag.append(editRow);
+
       // 3. API access row
       const apiRow = el('div', null, 'guest-panel-row');
       apiRow.append(el('span', 'API access', 'guest-panel-label'));
@@ -1720,6 +2074,63 @@ window.LyraGuestAdmin = (() => {
       apiCtl.append(ceilingSel, rotateBtn, revokeBtn);
       apiRow.append(apiVal, apiCtl);
       frag.append(apiRow);
+
+      // 3b. The API token's own live-widget switch: only meaningful with the Guest switch on and Read and post.
+      const ceiling = g.api_ceiling || 'read_only';
+      const tokenReason = !g.can_create_live_widget ? 'Turn on Live widgets for this guest first.'
+        : ceiling === 'disabled' ? 'API access is off.'
+        : ceiling !== 'read_post' ? 'API access must be Read and post.' : '';
+      const tokRow = el('div', null, 'guest-panel-row');
+      const tokVal = el('div', null, 'guest-panel-val');
+      tokVal.append(el('span', 'API token can create live widgets'));
+      if (tokenReason) {
+        const why = el('span', tokenReason, 'muted guest-live-reason');
+        why.id = `guest-live-reason-${id}`;
+        tokVal.append(el('br'), why);
+      }
+      const tokCtl = el('div', null, 'guest-panel-ctl');
+      const tokSw = liveSwitch('guest-token-live-switch', 'API token can create live widgets for ' + g.username,
+        !!g.token_can_create_live_widget, tokenReason,
+        (v) => ({ token_can_create_live_widget: v }),
+        (v) => v ? `${g.username}'s API token can now create live widgets.` : `${g.username}'s API token can no longer create live widgets.`);
+      if (tokenReason) tokSw.setAttribute('aria-describedby', `guest-live-reason-${id}`);
+      tokCtl.append(tokSw);
+      tokRow.append(el('span', 'API live widgets', 'guest-panel-label'), tokVal, tokCtl);
+      frag.append(tokRow);
+
+      // 3b'. Task #366: the token's own widget-edit switch, with the same preconditions.
+      const editTokReason = !g.can_edit_widget_state ? 'Turn on Widget edits for this guest first.'
+        : ceiling === 'disabled' ? 'API access is off.'
+        : ceiling !== 'read_post' ? 'API access must be Read and post.' : '';
+      const etRow = el('div', null, 'guest-panel-row');
+      const etVal = el('div', null, 'guest-panel-val');
+      etVal.append(el('span', 'API token can edit widget state'));
+      if (editTokReason) {
+        const why = el('span', editTokReason, 'muted guest-live-reason');
+        why.id = `guest-edit-reason-${id}`;
+        etVal.append(el('br'), why);
+      }
+      const etCtl = el('div', null, 'guest-panel-ctl');
+      const etSw = liveSwitch('guest-token-edit-switch', 'API token can edit widget state for ' + g.username,
+        !!g.token_can_edit_widget_state, editTokReason,
+        (v) => ({ token_can_edit_widget_state: v }),
+        (v) => v ? `${g.username}'s API token can now edit widget state.` : `${g.username}'s API token can no longer edit widget state.`);
+      if (editTokReason) etSw.setAttribute('aria-describedby', `guest-edit-reason-${id}`);
+      etCtl.append(etSw);
+      etRow.append(el('span', 'API widget edits', 'guest-panel-label'), etVal, etCtl);
+      frag.append(etRow);
+
+      // 3c. What this guest can actually do, in one place.
+      const effRow = el('div', null, 'guest-panel-row guest-effective');
+      const effVal = el('ul', null, 'guest-panel-val guest-effective-list');
+      const effLive = g.can_create_live_widget ? 'Live widgets: on in the browser and Guest Shell.' : 'Live widgets: off.';
+      const effTok = g.effective_token_can_create_live_widget ? 'API token live widgets: on.'
+        : 'API token live widgets: off' + (tokenReason ? ` (${tokenReason.replace(/\.$/, '').toLowerCase()}).` : '.');
+      const effEditTok = g.effective_token_can_edit_widget_state ? 'API token widget edits: on.'
+        : 'API token widget edits: off' + (editTokReason ? ` (${editTokReason.replace(/\.$/, '').toLowerCase()}).` : '.');
+      for (const line of [wakeSummaryText(g), effLive, effTok, editSummaryText(g), effEditTok]) effVal.append(el('li', line));
+      effRow.append(el('span', 'Effective', 'guest-panel-label'), effVal);
+      frag.append(effRow);
 
       // 4. Trusted Lyra origin row
       const origRow = el('div', null, 'guest-panel-row');

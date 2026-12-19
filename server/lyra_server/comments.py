@@ -378,6 +378,8 @@ class CommentsMixin:
       if source:
         self._guest_api_scope(c, actor, conv, write=True)
       self._require_comment_conv(c, actor, conv, write=True)
+      if self._is_hidden_quiet_action(c, parent_msg, actor):
+        raise guest_not_found() if source else ApiError(404, 'no_message', 'unknown message')
       if parent_msg['comment_thread_id'] is not None:
         raise ApiError(422, 'nested_comment_unsupported', 'comments cannot be nested inside another comment thread')
 
@@ -409,18 +411,16 @@ class CommentsMixin:
         raise ApiError(409, 'comment_limit_reached',
                        f'a message can have at most {MAX_THREADS_PER_PARENT} comment threads')
 
-      guest_no_agents = actor['kind'] == 'guest' and not self.guest_can_message_agents(c, actor['id'])
-      target_override = (
-        None if guest_no_agents
-        else self._parse_target_override(c, conv, actor, data.get('target_principal_id'))
-      )
+      target_override = self._parse_target_override(c, conv, actor, data.get('target_principal_id'))
+      if actor['kind'] == 'guest' and target_override is not None:
+        if not self.guest_can_wake(c, actor['id'], conv['id'], target_override['id']):
+          target_override = None
       default_target_id = None
       if conv['kind'] in ('project', 'task'):
         mentions = _extract_mentions(body)
-        mention_targets = (
-          self._resolve_group_targets(c, conv, actor, mentions)
-          if mentions and not guest_no_agents else []
-        )
+        mention_targets = self._resolve_group_targets(c, conv, actor, mentions) if mentions else []
+        if actor['kind'] == 'guest' and mention_targets:
+          mention_targets = [t for t in mention_targets if self.guest_can_wake(c, actor['id'], conv['id'], t['id'])]
         if mention_targets:
           default_target_id = mention_targets[0]['id']
         elif target_override is not None:
@@ -502,11 +502,13 @@ class CommentsMixin:
       cmid = data.get('client_msg_id')
       replay = bool(cmid) and c.execute('SELECT 1 FROM messages WHERE sender_id=? AND client_msg_id=?',
                                         (actor['id'], str(cmid)[:64])).fetchone() is not None
-      guest_no_agents = actor['kind'] == 'guest' and not self.guest_can_message_agents(c, actor['id'])
       target_override = (
-        None if guest_no_agents or replay
+        None if replay
         else self._parse_target_override(c, conv, actor, data.get('target_principal_id'))
       )
+      if actor['kind'] == 'guest' and target_override is not None:
+        if not self.guest_can_wake(c, actor['id'], conv['id'], target_override['id']):
+          target_override = None
       if target_override is not None and conv['kind'] in ('project', 'task') and actor['kind'] in ('owner', 'guest'):
         mentions = _extract_mentions(body)
         if not mentions:

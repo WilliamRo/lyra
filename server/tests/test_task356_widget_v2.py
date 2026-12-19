@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from schema_fixtures import as_v48
+from schema_fixtures import as_v48, as_v49
 from test_guest_federation_b1 import _GuestFederationBase, TRUSTED_HOME
 from test_server import Client, PASSWORD
 from lyra_server import backup, cli, config, db
@@ -74,12 +74,12 @@ class StarterTests(unittest.TestCase):
     with tempfile.TemporaryDirectory() as tmp:
       path = Path(tmp) / 'db.sqlite'
       with closing(db.Database(path)) as store:
-        self.assertEqual(store._version(), 49)
+        self.assertEqual(store._version(), 55)
         sql = [tuple(r) for r in store.all("SELECT name,sql FROM sqlite_master WHERE name LIKE '%widget_chat%' ORDER BY name")]
       as_v48(path)
       for _ in range(2):
         with closing(db.Database(path)) as store:
-          self.assertEqual(store._version(), 49)
+          self.assertEqual(store._version(), 55)
           self.assertEqual([tuple(r) for r in store.all(
             "SELECT name,sql FROM sqlite_master WHERE name LIKE '%widget_chat%' ORDER BY name")], sql)
           self.assertIsNone(store.one('PRAGMA foreign_key_check'))
@@ -291,6 +291,7 @@ class WidgetChatTests(_GuestFederationBase):
       result = backup.backup(self.settings.db_path, snap)
       self.assertGreaterEqual(result['rows']['widget_chat_messages'], 1)
       backup.restore(snap, path)
+      as_v49(path)
       script = Path(__file__).resolve().parents[2] / 'scripts' / 'downgrade_v48.py'
       for flag, version in (('--dry-run', '49'), ('--yes', '48')):
         proc = subprocess.run([sys.executable, str(script), str(path), flag], capture_output=True, text=True, timeout=20)
@@ -300,7 +301,7 @@ class WidgetChatTests(_GuestFederationBase):
           table = 'widget_chat_messages' if version == '49' else 'v49_widget_chat_messages'
           self.assertEqual(c.execute(f'SELECT body FROM {table} WHERE id=?', (line['id'],)).fetchone()[0], 'preserved')
       with closing(db.Database(path)) as store:
-        self.assertEqual(store._version(), 49)
+        self.assertEqual(store._version(), 55)
         self.assertEqual(store.one('SELECT body FROM widget_chat_messages WHERE id=?', (line['id'],))[0], 'preserved')
         self.assertIsNotNone(store.one('SELECT 1 FROM widget_chat_receipts WHERE chat_id=?', (line['id'],)))
         self.assertIsNone(store.one('PRAGMA foreign_key_check'))

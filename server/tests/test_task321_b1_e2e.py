@@ -122,7 +122,7 @@ class Task321BatchB1E2E(unittest.TestCase):
         self.assertGreaterEqual(len(nav_info['visiblePanels']), 7)
         self.assertEqual(nav_info['visiblePanels'][0], 'senate-title')
         self.assertEqual(c.eval("document.querySelector('#gov-nav .gov-link[aria-current]').dataset.section"), 'senate-title')
-        self.assertEqual(nav_info['captions'], ['Agent', 'Knowledge', 'Infrastructure', 'Rules'])
+        self.assertEqual(nav_info['captions'], ['Agent', 'Knowledge', 'Infrastructure', 'Spend', 'Rules'])
         self.assertTrue(nav_info['captionsVisible'], 'Group captions stay visible on both desktop and mobile')
         self.assertGreaterEqual(_contrast_ratio(nav_info['fgRgb'], nav_info['bgRgb']), 4.5, nav_info)
         self.assertLessEqual(nav_info['overflow'], 1)
@@ -376,7 +376,9 @@ class Task321BatchB1E2E(unittest.TestCase):
             }};
           }})()""")
           self.assertLessEqual(abs(panel_info['width'] - panel_info['cardWidth']), 4, panel_info)
-          self.assertEqual(panel_info['labels'], ['Access', 'Agents', 'API access', 'Trusted Lyra origin', 'Shell sessions', 'Sign-in code'])
+          self.assertEqual(panel_info['labels'], ['Access', 'Agents', 'Live widgets', 'Widget edits', 'API access', 'API live widgets',
+                                            'API widget edits', 'Effective', 'Trusted Lyra origin', 'Shell sessions',
+                                            'Sign-in code'])   # Task #365 rows, Task #366 widget-edit rows
           self.assertIn('1 active', panel_info['shellText'])
           self.assertEqual(panel_info['footBtns'], ['Message', 'Disable guest'])
 

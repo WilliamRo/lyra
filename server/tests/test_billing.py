@@ -63,7 +63,7 @@ class BillingSchemaTests(unittest.TestCase):
     return path
 
   def test_v37_database_migrates_to_38_and_is_idempotent(self):
-    self.assertEqual(SCHEMA_VERSION, 49)
+    self.assertEqual(SCHEMA_VERSION, 55)
     for table in ('usage_ledger', 'price_overrides', 'billing_reconciliations'):
       self.assertIn(table, backup.TABLES)
     path = self.fresh()
@@ -76,7 +76,7 @@ class BillingSchemaTests(unittest.TestCase):
     for _ in range(2):                                       # the second open is a no-op on a v38 database
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '49')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '55')
         self.assertIn('monthly_cap_nusd', [r[1] for r in db.conn.execute('PRAGMA table_info(pools)')])
         cols = [r[1] for r in db.conn.execute('PRAGMA table_info(presence)')]
         self.assertTrue({'connector_release', 'billing_mode'} <= set(cols))
@@ -148,7 +148,7 @@ class BillingSchemaTests(unittest.TestCase):
     self.assertEqual(script.main([str(path), '--export', str(path.parent / 'again.json'), '--yes']), 2)   # not v38 any more
     db = Database(path)                                     # the current server migrates it again
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '49')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '55')
     finally:
       db.close()
 
@@ -194,7 +194,7 @@ class BillingSchemaTests(unittest.TestCase):
       c.close()
     db = Database(path)
     try:
-      self.assertEqual(db._version(), 49)
+      self.assertEqual(db._version(), 55)
       self.assertEqual(tuple(db.one('SELECT * FROM usage_ledger'))[:len(old)], old)
       self.assertEqual(db.one('SELECT cap_nanos FROM pool_caps')[0], 5000000000)
       self.assertEqual(db.one('SELECT supersedes_id FROM billing_reconciliations WHERE id=2')[0], 1)
@@ -262,19 +262,19 @@ class BillingSchemaTests(unittest.TestCase):
     self.assertRegex(cat['as_of'], r'^\d{4}-\d{2}-\d{2}$')
     self.assertIn('anthropic/claude-opus-5-5', cat['models'])
     m = billing.legatus_manifest()
-    # Task #320 Track A1 promotes live-20261215-319-1 with a soft usage_ledger recommendation only.
+    # Task #371 Part 3 promotes live-20261219-371-2 with a soft usage_ledger recommendation only.
     self.assertEqual((m['target_tag'], m['root_tree'], m['legatus_tree']),
-                     ('live-20261215-319-1', 'ca58f1c7893f54cdad78aef33b72f5b7e1f56982',
-                      'b0c54bef3ce5b928043fbbca6cdd856c85b0b088'))
-    self.assertEqual(m['legatus_epoch'], 78)
+                     ('live-20261219-371-2', 'e351b2c3ef82ff864becf084779606f307eacffa',
+                      'bfa3c276079f9ed3a09527fdb89f96e92e7b31ca'))
+    self.assertEqual(m['legatus_epoch'], 82)
     for older in ('eaac023cadcbd1602ada099e48e13f6662509fad', '295d665925d5ca7a3658506a9b71cb483e0f86c1',
                   '2793b8e704c57555d853ecac75b17a2f2662b070', '390ec92fb686dd88f57aa43d0703947d27dbb8cb',
                   'bdad8fe811b28ba0474b55a2e8e5ad5d57394b30', 'b28e11fff400ad42b72693d4e74af7b7e9359bc6',
                   '01c373469cb654f1040a2c75a9b41ff9de9647fa', '1247cf9c5b32ab93e1701febe2191f5c298f6f3d',
                   '425d395b56681958d150c23631e2b668f214dc52', '31bb8df983c3c07314893f5ba6a22c53c5d9e5fe',
-                  'c9eca85acc0a3a7b7a8e3cc96198968d7cc69f89'):
+                  'c9eca85acc0a3a7b7a8e3cc96198968d7cc69f89', 'b0c54bef3ce5b928043fbbca6cdd856c85b0b088'):
       self.assertLess(m['known'][older]['epoch'], m['legatus_epoch'])
-    self.assertEqual(m['known']['462a6b82aedd18ce6b6e54771fd3adcfd1c5c276']['epoch'], m['legatus_epoch'] - 1)
+    self.assertEqual(m['known']['0358692561b242108924c37afe87859426ef2695']['epoch'], m['legatus_epoch'] - 1)
     self.assertEqual((m['min_protocol'], m['required_capabilities'], m['recommended_capabilities']), (1, [], ['usage_ledger']))
     self.assertEqual(m['legatus_epoch'], max(i['epoch'] for i in m['known'].values()))
     self.assertEqual(len({i['epoch'] for i in m['known'].values()}), len(m['known']))      # epochs are distinct

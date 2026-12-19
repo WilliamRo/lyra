@@ -240,7 +240,98 @@ function ensureWidgets() {
     inWindow: (mid) => S.msgsConvId !== S.conv?.id || S.msgs.some((m) => m.id === mid),
     jump: (mid, convId) => jumpToMessage(mid, { convId }),
     composer: () => document.querySelector('#ext-thread-view:not([hidden]) .ext-composer') || $('composer'),
+    zoomEligible: () => mqViewportZoom.matches,
+    canViewportZoom: () => mqViewportZoom.matches && !zoomBlocked(),
+    viewportScale,
+    viewportState: () => (viewportZoomUI ? viewportZoomUI.getState() : { scale: 1, tx: 0, ty: 0 }),
+    beginExternalPan: (onEnd) => !!(viewportZoomUI && viewportZoomUI.beginExternalPan(onEnd)),
+    moveExternalPan: (dx, dy) => !!(viewportZoomUI && viewportZoomUI.moveExternalPan(dx, dy)),
+    endExternalPan: (cancel) => !!(viewportZoomUI && viewportZoomUI.endExternalPan(cancel)),
+    setZoomArm: (on, opts) => { if (viewportZoomUI) viewportZoomUI.setZoomArm(!!on, opts); else setColdZoomArm(!!on, opts); },
+    resetViewportZoom: () => { if (viewportZoomUI && viewportZoomUI.isZoomed()) viewportZoomUI.reset({ announce: true }); },
+    loadAudio: () => ensureWidgetAudio(),
+    accountGen: () => audioAccountGen,
+    sessionGen: () => widgetSession,
+    stageRoot: () => $('main'),
+    orgKey: () => location.origin,
+    hasAudioHint: (mid) => hasAudioWidgetHint(viewer()?.id, mid),
+    atrium: (k, a, b) => k === 'can' ? !isGuest() : k === 'pin' ? !!atriumUI?.on(k, a) : callAtrium(k === 'rt' ? a.length : 1, k, a, b),
     assetUrl: (rel) => MOD.lazy ? MOD.lazy.assetUrl(rel) : '/static/' + rel })));
+}
+let atriumUI = null;
+const callAtrium = (n, m, a, b) => {
+  if (isGuest() || !(atriumUI || n > 0)) return;
+  if (atriumUI) return atriumUI.on(m, a, b);
+  const g = widgetSession;
+  MOD.lazy.load('atrium').then(() => {
+    if (g !== widgetSession || isGuest()) return;
+    (atriumUI ||= window.LyraAtrium.create({
+      api, toast, isPhone: isPhoneViewport, viewer, ensureWidgets, role: () => S.role,
+      jump: (x, c) => jumpToMessage(x, { convId: c }), getWidgets: () => widgetsUI,
+      vp: () => viewportZoomUI?.getState(), sess: () => widgetSession,
+    })).on(m, a, b);
+  }, () => {});
+};
+// Task #373: lazy P2P audio coordinator & cross-tab sign-out purge.
+let widgetAudioUI = null, widgetAudioPromise = null, audioAccountGen = 0;
+const AP = 'lyra.audio.', AP_PURGE = AP + 'purge.v1', AP_LAST = AP + 'lastPid.v1';
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch (_e) { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (_e) { /* private */ } };
+const lsDel = (k) => { try { localStorage.removeItem(k); } catch (_e) { /* private */ } };
+const audioHintKey = (pid) => AP + 'hints.v1:' + pid, audioDbKey = (pid) => AP + 'db.v1:' + pid;
+const readAudioHints = (pid) => {
+  try { const a = JSON.parse(lsGet(audioHintKey(pid)) || '[]'); return Array.isArray(a) ? a : []; } catch (_e) { return []; }
+};
+const hasAudioWidgetHint = (pid, mid) => pid != null && !!mid && readAudioHints(pid).includes(Number(mid));
+function setAudioWidgetHint(pid, mid, on) {
+  if (pid == null || !mid) return;
+  const s = new Set(readAudioHints(pid).map(Number).filter((x) => Number.isSafeInteger(x) && x > 0));
+  if (on) s.add(Number(mid)); else s.delete(Number(mid));
+  if (s.size) lsSet(audioHintKey(pid), JSON.stringify([...s])); else lsDel(audioHintKey(pid));
+}
+const audioBC = (typeof BroadcastChannel === 'function' && typeof document !== 'undefined') ? new BroadcastChannel('lyra-audio-auth') : null;
+function purgeAudioAccount(pid, broadcast) {
+  if (pid == null || pid === '') return;
+  const p = String(pid), dbName = lsGet(audioDbKey(p));
+  audioAccountGen += 1;
+  widgetAudioUI?.onPurgeSignal?.(p);
+  if (!broadcast) widgetsUI?.onAuthPurge?.(p);
+  if (broadcast) {
+    const m = { type: 'purge', pid: p, n: Date.now() + Math.random() };
+    lsSet(AP_PURGE, JSON.stringify(m));
+    try { audioBC?.postMessage(m); } catch (_e) { /* closed */ }
+  }
+  lsDel(audioHintKey(p)); lsDel(audioDbKey(p)); lsDel(AP + 'ipNotice.v1:' + p);
+  if (lsGet(AP_LAST) === p) lsDel(AP_LAST);
+  if (typeof indexedDB !== 'undefined') {
+    const drop = (n) => { try { indexedDB.deleteDatabase(n); } catch (_e) { /* ignore */ } };
+    if (dbName) drop(dbName);
+    indexedDB.databases?.().then((ds) => ds?.forEach((d) => {
+      if (d?.name?.startsWith('lyra-audio-v1-') && d.name.endsWith('-' + p)) drop(d.name);
+    })).catch(() => {});
+  }
+}
+if (audioBC) audioBC.onmessage = (ev) => { if (ev?.data?.type === 'purge') purgeAudioAccount(ev.data.pid, false); };
+if (typeof window !== 'undefined' && window.addEventListener) {
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === AP_PURGE && ev.newValue) {
+      try { const d = JSON.parse(ev.newValue); if (d?.type === 'purge') purgeAudioAccount(d.pid, false); } catch (_e) { /* ignore */ }
+    } else if (ev.key === null && S.me) purgeAudioAccount(S.me.principal_id, false);
+  });
+}
+function ensureWidgetAudio() {
+  if (widgetAudioUI) return Promise.resolve(widgetAudioUI);
+  return widgetAudioPromise || (widgetAudioPromise = (MOD.lazy ? MOD.lazy.load('widget-p2p') : Promise.resolve()).then(() =>
+    widgetAudioUI || (widgetAudioUI = window.LyraWidgetP2P?.create({
+      api: (m, path, body, signal) => api(m, path, body, {}, { signal }),
+      viewerId: () => viewer()?.id ?? null, convId: () => S.conv?.id ?? null,
+      orgKey: () => location.origin, isGuest: () => isGuest(), accountGen: () => audioAccountGen,
+      needsCspReload: () => bootedSignedOut, reloadForCsp: () => { saveView(); reloadForOwnerCsp(); },
+      onStripResize: (W) => widgetsUI?.syncAudioChrome?.(W),
+      onAudioChange: (k, s) => widgetsUI?.onAudioChange?.(k, s),
+      recordDb: (pid, n) => pid != null && n && lsSet(audioDbKey(pid), String(n)),
+      recordWidgetHint: setAudioWidgetHint,
+    }) || null), (e) => { widgetAudioPromise = null; throw e; }));
 }
 // Task #360 R2: an end clears this viewer's banner pin for that widget at once, even with widgets.js not loaded or another
 // chat open (nothing is loaded or fetched). Same shape and key rules as widgets.js: { viewerId: { convId: mid } }.
@@ -626,6 +717,7 @@ function closeTransientMenusForZoom() {
   if (mm && !mm.hidden) { try { mm.hidePopover?.(); } catch (_e) {} mm.hidden = true; }
   if (pinsUI && pinsUI.isOpen && pinsUI.isOpen()) pinsUI.closePopover(false);
   window.closeProjectGuests?.(false);
+  atriumUI?.on('close', false);
 }
 const closeWorkPop = () => window.LyraWorkPop?.close(document, false);
 
@@ -635,6 +727,7 @@ const zoomBlocked = () => $('main').hidden || !!document.querySelector('#imgpop-
 function ensureViewportZoom() {
   if (viewportZoomUI || window.LyraViewportZoom) {
     if (!viewportZoomUI) {
+      const wasColdArmed = coldZoomArmed;
       viewportZoomUI = window.LyraViewportZoom.create({
         target: $('main'),
         hud: $('zoom-hud'),
@@ -647,6 +740,7 @@ function ensureViewportZoom() {
         onInteractionStart: closeTransientMenusForZoom,
       });
       teardownColdViewportZoom();
+      if (wasColdArmed) viewportZoomUI.setZoomArm(true);
     }
     return Promise.resolve(viewportZoomUI);
   }
@@ -689,12 +783,62 @@ if (/^win/i.test(navigator.userAgentData?.platform || navigator.platform || ''))
 const isMacViewport = IS_MAC || /mac|iphone|ipad|ipod/i.test(navigator.userAgentData?.platform || '');
 const pendingZoomWheels = [];
 let coldAltZoomed = false;
+let coldZoomArmed = false;
+let coldZoomArmTimer = 0;
+let coldArmMoveBound = false;
+const isColdZoomMod = (ev) => !!ev && !ev.ctrlKey && !ev.shiftKey
+  && (isMacViewport ? ((!!ev.metaKey && !ev.altKey) || (!!ev.altKey && !ev.metaKey)) : (!!ev.altKey && !ev.metaKey));
+function clearColdAlt() {
+  coldAltZoomed = false;
+  for (const w of pendingZoomWheels) w.altKey = false;
+}
+function setColdZoomArm(on, opts) {
+  clearTimeout(coldZoomArmTimer);
+  coldZoomArmTimer = 0;
+  if (on && !viewportZoomUI && mqViewportZoom.matches && !zoomBlocked()) {
+    coldZoomArmed = true;
+    document.documentElement.classList.add('lw-zoom-armed');
+    if (!coldArmMoveBound) {
+      coldArmMoveBound = true;
+      window.addEventListener('pointermove', onColdArmPointer, { passive: true, capture: true });
+    }
+    coldZoomArmTimer = setTimeout(() => setColdZoomArm(false), 2000);
+    return true;
+  }
+  coldZoomArmed = false;
+  if (!on && opts && opts.altReleased) clearColdAlt();
+  document.documentElement.classList.remove('lw-zoom-armed');
+  if (coldArmMoveBound) {
+    coldArmMoveBound = false;
+    window.removeEventListener('pointermove', onColdArmPointer, true);
+  }
+  return false;
+}
+function onColdArmPointer(ev) {
+  if (ev.isTrusted && coldAltZoomed && !ev.altKey) clearColdAlt();
+  if (!coldZoomArmed) return;
+  if (isColdZoomMod(ev)) { if (ev.isTrusted) setColdZoomArm(true); }
+  else setColdZoomArm(false);
+}
+function onColdZoomKeyDown(ev) {
+  if (!ev.isTrusted || viewportZoomUI) return;
+  if (coldAltZoomed && ev.key !== 'Alt' && !ev.altKey) clearColdAlt();
+  const k = ev.key;
+  if ((k === 'Alt' || (isMacViewport && k === 'Meta')) && !ev.isComposing && !ev.ctrlKey && !ev.shiftKey
+      && mqViewportZoom.matches && !zoomBlocked()) {
+    const a = !!ev.altKey || k === 'Alt', m = !!ev.metaKey || k === 'Meta';
+    if (isMacViewport ? ((a && !m) || (m && !a)) : (a && !m)) { setColdZoomArm(true); return; }
+  }
+  if (coldZoomArmed && (ev.ctrlKey || ev.shiftKey || (ev.altKey && ev.metaKey))) setColdZoomArm(false);
+}
 function onColdZoomWheel(ev) {
-  if (viewportZoomUI || !mqViewportZoom.matches || zoomBlocked()) return;
-  if (ev.ctrlKey || ev.shiftKey || !ev.deltaY) return;
-  const modOk = isMacViewport ? ((ev.metaKey && !ev.altKey) || (ev.altKey && !ev.metaKey)) : (ev.altKey && !ev.metaKey);
-  if (!modOk) return;
-  if (ev.target && ev.target.closest && ev.target.closest('#imgpop-dialog, dialog.is-gantt, #th-gantt, .tg-root')) return;
+  if (viewportZoomUI) return;
+  if (coldZoomArmed) {
+    if (isColdZoomMod(ev)) { if (ev.isTrusted && mqViewportZoom.matches && !zoomBlocked()) setColdZoomArm(true); }
+    else setColdZoomArm(false);
+  }
+  if (!mqViewportZoom.matches || zoomBlocked() || !isColdZoomMod(ev) || !ev.deltaY) return;
+  if (ev.target && ev.target.closest && ev.target.closest('#imgpop-dialog, dialog.is-gantt, #th-gantt, .tg-root, .lw-card.is-dock')) return;
   ev.preventDefault();
   if (ev.altKey) coldAltZoomed = true;
   pendingZoomWheels.push({ deltaY: ev.deltaY, deltaMode: ev.deltaMode, clientX: ev.clientX, clientY: ev.clientY, altKey: ev.altKey });
@@ -705,17 +849,31 @@ function onColdZoomWheel(ev) {
   }).catch(() => { pendingZoomWheels.length = 0; });
 }
 function onColdZoomKeyUp(ev) {
-  if (coldAltZoomed && ev.key === 'Alt') { coldAltZoomed = false; ev.preventDefault(); }
+  const had = coldAltZoomed;
+  if (ev.isTrusted && coldZoomArmed && (ev.key === 'Alt' || (isMacViewport && ev.key === 'Meta'))) setColdZoomArm(false);
+  if (had && ev.key === 'Alt') { clearColdAlt(); ev.preventDefault(); }
 }
+const onColdZoomBlur = () => { setColdZoomArm(false); clearColdAlt(); };
+const onColdZoomVis = () => { if (document.hidden) { setColdZoomArm(false); clearColdAlt(); } };
 function teardownColdViewportZoom() {
   window.removeEventListener('wheel', onColdZoomWheel, true);
+  window.removeEventListener('keydown', onColdZoomKeyDown, true);
   window.removeEventListener('keyup', onColdZoomKeyUp, true);
+  window.removeEventListener('pointerdown', onColdArmPointer, true);
+  window.removeEventListener('blur', onColdZoomBlur);
+  document.removeEventListener('visibilitychange', onColdZoomVis);
+  setColdZoomArm(false);
   coldAltZoomed = false;
 }
 window.addEventListener('wheel', onColdZoomWheel, { passive: false, capture: true });
+window.addEventListener('keydown', onColdZoomKeyDown, true);
 window.addEventListener('keyup', onColdZoomKeyUp, true);
+window.addEventListener('pointerdown', onColdArmPointer, true);
+window.addEventListener('blur', onColdZoomBlur);
+document.addEventListener('visibilitychange', onColdZoomVis);
 mqViewportZoom.addEventListener('change', () => {
-  if (!mqViewportZoom.matches) viewportZoomUI?.reset({ silent: true });
+  if (!mqViewportZoom.matches) { setColdZoomArm(false); viewportZoomUI?.reset({ silent: true }); }
+  widgetsUI?.syncZoomable?.();
 });
 const TASK_STATES = [['open', 'Open'], ['planning', 'Planning'], ['in_progress', 'In progress'], ['in_review', 'In review'],
   ['blocked', 'Blocked'], ['done', 'Done'], ['cancelled', 'Cancelled']];
@@ -1273,6 +1431,8 @@ function reloadForOwnerCsp(guestsTab) {
 function showLogin(ended = false, error) {
   liveAgents.clear();
   widgetSession += 1;
+  atriumUI?.on('reset');
+  if (S.me) purgeAudioAccount(S.me.principal_id, true);  // Task #373: cancel transfers & purge account audio DB across tabs
   widgetsUI?.dropScope('local');                     // no widget, Escape handler or full view outlives the session
   takeBootPreload()?.controller.abort();
   if (S.me) window.LyraBrand?.bumpAuth?.();          // a session ended (sign-out or 401): other tabs' preloads are stale
@@ -1335,6 +1495,7 @@ function showLogin(ended = false, error) {
   S.focusedAgentId = null;
   S.lastEditable = null;
   rosterReorderUI?.cancelDrag();
+  setColdZoomArm(false);
   viewportZoomUI?.reset({ silent: true }); S.zoomScale = 1;
   Object.assign(S, { rosterDrag: { active: false }, rosterRenderPending: false, rosterReorderMode: false, rosterOrderSaving: 0, rosterOrderPending: null, rosterOrderGen: (S.rosterOrderGen || 0) + 1, rosterOrderConfirmed: null, pendingRosterFocusKey: null });
   $('pane-agents')?.classList.remove('is-reorder-mode');
@@ -1504,8 +1665,13 @@ async function boot(fromSignin = false) {
     if (seq !== loginAttempt) return;
     S.me = identity;
     S.role = S.me.role === 'guest' ? 'guest' : 'owner';
+    if (isGuest()) atriumUI?.on('reset');
     document.body.dataset.role = S.role;
     noteAuthIdentity(S.role + ':' + S.me.principal_id);
+    const prevAudioPid = lsGet(AP_LAST);
+    if (prevAudioPid && prevAudioPid !== String(S.me.principal_id)) purgeAudioAccount(prevAudioPid, true);
+    lsSet(AP_LAST, String(S.me.principal_id));
+    audioAccountGen += 1;
     store = isGuest() && MOD.store ? MOD.store.create(null, { namespace: 'guest-' + S.me.principal_id }) : ownerStore;
     recentViews = isGuest() && MOD.recent ? MOD.recent.create(null, { namespace: 'guest-' + S.me.principal_id }) : ownerRecent;
     chatTabs = isGuest() && MOD.recent && MOD.recent.createChatTabs
@@ -2097,6 +2263,7 @@ function commitBoard(board, seq, questionSeq, dismissedBeforeRead) {
     if (window.LyraFederation) window.LyraFederation.onBoardSync?.();
     else requestAnimationFrame(() => setTimeout(() => { if (!isGuest() && S.board?.has_saved_orgs) ensureFederation().catch(() => {}); }, 0));
   }
+  callAtrium(board.atrium_count, 'board', board.atrium_rev, board.atrium_count);
   if (S.lastEventId == null && board.last_event_id != null) S.lastEventId = String(board.last_event_id);
   pruneChatTabs();
   return true;
@@ -2725,7 +2892,7 @@ function invalidate(flags) {
 
 const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'roster_order', 'project', 'message', 'message_state',
   'message_progress', 'queue_reordered', 'reaction', 'question', 'comment', 'pin', 'conversation', 'server', 'role_badge', 'memory', 'memory_read',
-  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'widget', 'widget_action', 'widget_chat', 'replay_end', 'reset', 'tick'];
+  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'widget', 'widget_action', 'widget_chat', 'atrium', 'replay_end', 'reset', 'tick'];
 
 function stopEvents(keepGrace) {
   if (S.es) { S.es.close(); S.es = null; }
@@ -2909,6 +3076,7 @@ async function finishReplayResume(latestId) {
     if (S.conn.up) S.conn.downSince = null;
     S.lastEventId = S.seenEventId || r.latest || S.lastEventId;
     setConn(S.conn.up);
+    if (S.conn.up) { widgetsUI?.refreshStaged?.(); atriumUI?.on('sync'); }
     finishSyncBanner();
   } catch (e) {
     if (session !== S.session) return;
@@ -2972,6 +3140,7 @@ async function startResync(latest, opts) {
     if (S.conn.up) S.conn.downSince = null;
     S.lastEventId = S.seenEventId || r.latest || S.lastEventId;
     setConn(S.conn.up);
+    if (S.conn.up) { widgetsUI?.refreshStaged?.(); atriumUI?.on('sync'); }
     finishSyncBanner();
   } catch (e) {
     if (session !== S.session) return;
@@ -3141,14 +3310,14 @@ function onEvent(type, ev) {
     case 'widget':
     case 'widget_action':
       if (type === 'widget' && d.ended) clearBannerPin(d.conversation_id, d.message_id);   // Task #360 R2
+      if (type === 'widget') atriumUI?.on('widget', d);
       if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
-      if (inConv) {
-        widgetsUI?.onEvent(type, d, 'local');
-        if (type === 'widget_action') invalidate(d.status === 'pending' ? { convAppend: true } : { convDirtyId: d.action_message_id });
-      }
+      widgetsUI?.onEvent(type, d, 'local');
+      if (inConv && type === 'widget_action') invalidate(d.status === 'pending' ? { convAppend: true } : { convDirtyId: d.action_message_id });
       break;
+    case 'atrium': callAtrium(d.count, 'atrium', d); break;
     case 'widget_chat':                                // Task #356: a silent line for a running widget; the thread never changes
-      if (inConv) widgetsUI?.onEvent(type, d, 'local');
+      widgetsUI?.onEvent(type, d, 'local');
       break;
     case 'pin':
       if (d.conversation_id != null) S.pinsCache.delete(d.conversation_id);
@@ -3165,11 +3334,12 @@ function onEvent(type, ev) {
       if (!syncing) window.historyEvent?.(d);
       break;
     }
-    case 'conversation': invalidate({ convs: true }); break;
+    case 'conversation': invalidate({ convs: true }); widgetsUI?.refreshStaged?.(); break;
     case 'guest_scope':
       if (typeof refreshDrawerGuests === 'function') refreshDrawerGuests();
       invalidate({ convsFull: true, people: true });
       pruneChatTabs();
+      widgetsUI?.refreshStaged?.();
       if (!isGuest() && currentTab() === 'guests' && window.LyraGuestAdmin) window.LyraGuestAdmin.refresh();
       break;
     case 'principal': {
@@ -13992,7 +14162,7 @@ function isPhoneViewport() {
 }
 
 function hasFloatingOverlayOpen() {
-  if (anyDialogOpen() || !!(MOD.senate && MOD.senate.isPopoverOpen())) return true;
+  if (anyDialogOpen() || MOD.senate?.isPopoverOpen() || atriumUI?.on('open')) return true;
   for (const el of document.querySelectorAll('.ctx-menu:not([hidden]), [role="menu"]:not([hidden]), [role="listbox"]:not([hidden]), #project-guests-popover:not([hidden]), #lightbox:not([hidden])')) {
     if (el.getClientRects().length) return true;
   }
@@ -14214,6 +14384,7 @@ document.addEventListener('keydown', (ev) => {
     return;
   }
   if (key === 'Escape') panelSeq++;
+  if (key === 'Escape' && atriumUI?.on('esc')) { ev.preventDefault(); return; }
   if (key === 'Escape' && pgState) { ev.preventDefault(); closeProjectGuests(true); return; }
   if (key === 'Escape' && !$('host-menu').hidden) { closeHostMenu(true); return; }
   if (key === 'Escape' && !$('agent-menu').hidden) { closeAgentMenu(true); return; }

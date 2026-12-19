@@ -150,6 +150,106 @@ def parse_trusted_origins_csv(raw):
   return sorted(out)
 
 
+STUN_URL_CAP = 8
+
+
+def _validate_host_token(raw, *, allow_empty=False, label='host'):
+  val = str(raw or '').strip()
+  if not val:
+    if allow_empty:
+      return ''
+    raise ValueError(f'{label} must not be empty')
+  if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in val):
+    raise ValueError(f'{label} contains invalid characters')
+  if any(ch in val for ch in ('@', '/', '?', '#', ';', '%', '*')):
+    raise ValueError(f'{label} must be a bare IP address or hostname')
+  bare = val[1:-1] if (val.startswith('[') and val.endswith(']')) else val
+  try:
+    ip = ipaddress.ip_address(bare)
+    return f'[{ip}]' if ip.version == 6 else str(ip)
+  except ValueError:
+    low = bare.lower()
+    if not _TRUSTED_HOST_RE.fullmatch(low) or len(low) > 253 or low == 'null':
+      raise ValueError(f'{label} must be a valid DNS hostname or IP address')
+    return low
+
+
+def parse_p2p_stun_urls(raw):
+  """Validate CSV STUN-only URLs (max 8); reject TURN/TURNS, credentials, userinfo, paths, queries, fragments."""
+  out = []
+  seen = set()
+  for part in str(raw or '').split(','):
+    item = part.strip()
+    if not item:
+      continue
+    if len(item) > 275 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in item):
+      raise ValueError('invalid STUN URL characters or length')
+    low = item.lower()
+    if 'username' in low or 'credential' in low:
+      raise ValueError('STUN URL must not include credentials')
+    if any(ch in item for ch in ('@', '/', '?', '#', ';', '*')):
+      raise ValueError('STUN URL must use stun:host[:port] or stuns:host[:port] with no path, query, fragment or userinfo')
+    scheme, sep, rest = item.partition(':')
+    scheme = scheme.lower()
+    if not sep or scheme not in ('stun', 'stuns') or not rest:
+      raise ValueError('only stun: and stuns: URLs are permitted (TURN/TURNS is forbidden)')
+    if rest.startswith('['):
+      end = rest.find(']')
+      if end <= 1:
+        raise ValueError('invalid IPv6 literal in STUN URL')
+      host_raw = rest[1:end]
+      tail = rest[end + 1:]
+      if '%' in host_raw:
+        raise ValueError('IPv6 zone IDs are not permitted in STUN URL')
+      try:
+        ip = ipaddress.ip_address(host_raw)
+        if ip.version != 6:
+          raise ValueError('invalid IPv6 literal in STUN URL')
+      except ValueError:
+        raise ValueError('invalid IPv6 literal in STUN URL') from None
+      host_norm = f'[{ip}]'
+      if tail:
+        if not tail.startswith(':') or not tail[1:].isdecimal():
+          raise ValueError('invalid port in STUN URL')
+        port = int(tail[1:])
+        if not 1 <= port <= 65535:
+          raise ValueError('STUN URL port out of range')
+        norm = f'{scheme}:{host_norm}:{port}'
+      else:
+        norm = f'{scheme}:{host_norm}'
+    else:
+      if rest.count(':') > 1:
+        raise ValueError('IPv6 STUN hosts must be bracketed')
+      host_raw, csep, port_raw = rest.partition(':')
+      if not host_raw:
+        raise ValueError('missing host in STUN URL')
+      try:
+        ip = ipaddress.ip_address(host_raw)
+        if ip.version != 4:
+          raise ValueError('IPv6 STUN hosts must be bracketed')
+        host_norm = str(ip)
+      except ValueError:
+        low_host = host_raw.lower()
+        if not _TRUSTED_HOST_RE.fullmatch(low_host) or len(low_host) > 253 or low_host == 'null':
+          raise ValueError('invalid host in STUN URL')
+        host_norm = low_host
+      if csep:
+        if not port_raw.isdecimal():
+          raise ValueError('invalid port in STUN URL')
+        port = int(port_raw)
+        if not 1 <= port <= 65535:
+          raise ValueError('STUN URL port out of range')
+        norm = f'{scheme}:{host_norm}:{port}'
+      else:
+        norm = f'{scheme}:{host_norm}'
+    if norm not in seen:
+      seen.add(norm)
+      out.append(norm)
+    if len(out) > STUN_URL_CAP:
+      raise ValueError(f'at most {STUN_URL_CAP} STUN URLs are supported')
+  return out
+
+
 @dataclass
 class Settings:
   bind: str = '127.0.0.1'
@@ -262,6 +362,11 @@ class Settings:
   mcp_inline_attachment_bytes: int = 3 * 1024 * 1024
   mcp_max_body_bytes: int = 3 * 1024 * 1024 + 65536
   mcp_upload_max_per_window: int = 20
+  # Task #373: STUN-only WebRTC direct-path config and optional local RFC 5389 UDP STUN responder (0 disables).
+  p2p_stun_urls: str = ''
+  p2p_stun_bind: str = ''
+  p2p_stun_port: int = 0
+  p2p_stun_public_host: str = ''
   extra: dict = field(default_factory=dict)
 
   # --- derived -------------------------------------------------------------
@@ -309,6 +414,32 @@ class Settings:
     if self.tls or self.public_url.lower().startswith('https://'):
       return True
     return False
+
+  def p2p_ice_servers(self, *, stun_port=None):
+    """Return STUN-only RTCIceServer entries; never emits TURN, username, or credential."""
+    urls = list(parse_p2p_stun_urls(self.p2p_stun_urls)) if self.p2p_stun_urls else []
+    port = self.p2p_stun_port if stun_port is None else int(stun_port)
+    if port > 0:
+      host = ''
+      if self.p2p_stun_public_host:
+        host = _validate_host_token(self.p2p_stun_public_host, allow_empty=True, label='p2p_stun_public_host')
+      elif self.public_url:
+        u = urlsplit(self.public_url)
+        if u.hostname:
+          host = _validate_host_token(u.hostname, allow_empty=True, label='public_url')
+      elif self.p2p_stun_bind:
+        bare = self.p2p_stun_bind.strip().strip('[]')
+        try:
+          ip = ipaddress.ip_address(bare)
+          if not ip.is_unspecified:
+            host = f'[{ip}]' if ip.version == 6 else str(ip)
+        except ValueError:
+          host = _validate_host_token(bare, allow_empty=True, label='p2p_stun_bind')
+      if host:
+        local_url = f'stun:{host}:{port}'
+        if local_url not in urls and len(urls) < STUN_URL_CAP:
+          urls.append(local_url)
+    return [{'urls': [u]} for u in urls]
 
 
 _INT_FIELDS = {f.name for f in fields(Settings) if f.type in (int, 'int')}
@@ -417,6 +548,23 @@ def validate(s):
       parse_trusted_origins_csv(s.guest_trusted_origins)
     except ValueError as exc:
       problems.append(f'LYRA_GUEST_TRUSTED_ORIGINS: {exc}')
+  if s.p2p_stun_urls:
+    try:
+      parse_p2p_stun_urls(s.p2p_stun_urls)
+    except ValueError as exc:
+      problems.append(f'LYRA_P2P_STUN_URLS: {exc}')
+  if not 0 <= s.p2p_stun_port <= 65535:
+    problems.append('LYRA_P2P_STUN_PORT must be between 0 and 65535')
+  if s.p2p_stun_bind:
+    try:
+      _validate_host_token(s.p2p_stun_bind, label='LYRA_P2P_STUN_BIND')
+    except ValueError as exc:
+      problems.append(str(exc))
+  if s.p2p_stun_public_host:
+    try:
+      _validate_host_token(s.p2p_stun_public_host, label='LYRA_P2P_STUN_PUBLIC_HOST')
+    except ValueError as exc:
+      problems.append(str(exc))
   if not hasattr(hashlib, 'scrypt'):
     problems.append(
       "Python's hashlib lacks scrypt (common with Apple's LibreSSL /usr/bin/python3 on macOS); "

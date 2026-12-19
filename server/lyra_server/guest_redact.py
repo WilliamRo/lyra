@@ -33,7 +33,7 @@ _NEXT_DIR = re.compile(r"""(?: [^:/\\\s<>"'|,;，。；、（）\[\]{}]+){1,5}[/
 _UNC = re.compile(r'\\\\[a-z0-9_.-]+\\', re.I)
 # Machine values drive client behavior and contain no user-entered prose.
 _ENUMS = frozenset(('kind', 'type', 'role', 'status', 'state', 'stage', 'phase', 'verdict', 'mode', 'access',
-                    'item_type', 'conversation_kind', 'anchor_kind', 'slice', 'mime_type', 'error'))
+                    'item_type', 'conversation_kind', 'anchor_kind', 'slice', 'mime_type', 'error', 'authority'))
 
 
 def _card_text(value, transform):

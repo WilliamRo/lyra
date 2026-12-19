@@ -30,7 +30,8 @@ def guest_message(message):
     data['comment_thread'] = message['comment_thread']
   if 'comment_threads' in message:
     data['comment_threads'] = [guest_comment_thread(t) for t in message['comment_threads']]
-  for field in ('question_states', 'closed_card_indices', 'message_kind', 'widget_message_id', 'widget', 'widget_action'):
+  for field in ('question_states', 'closed_card_indices', 'message_kind', 'widget_message_id',
+                'widget', 'widget_action', 'authority'):
     if field in message:
       data[field] = message[field]
   if 'question_replies' in message:

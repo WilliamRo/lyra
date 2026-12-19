@@ -49,23 +49,38 @@ def guest_shell_session_hash(origin, token):
   return f'gs:{guest_shell_origin_hash(origin)}:{digest}'
 
 
-def guest_identity(guest, *, org_name='Lyra', can_message_agents=False, capabilities=None, avatar=None, shell=False):
+def guest_identity(guest, *, org_name='Lyra', can_message_agents=False, can_create_live_widget=False,
+                   capabilities=None, avatar=None, shell=False, edit_flags=None):
   return {
     'id': guest['id'],
     'name': guest['display_name'],
     'ceiling': 'read_post' if shell else guest['ceiling'],
     'org_name': org_name,
     'can_message_agents': bool(can_message_agents),
+    'can_create_live_widget': bool(can_create_live_widget),
+    **(edit_flags or {}),
     'federation_version': 1,
     'capabilities': dict(capabilities or {}),
     'avatar': avatar,
   }
 
 
-def _metadata(row, *, last_used_at=None):
+def _metadata(row, *, last_used_at=None, invite_can_create_live_widget=None):
+  inv_live = bool(row['invite_can_create_live_widget'] if invite_can_create_live_widget is None
+                  else invite_can_create_live_widget)
+  tok_live = bool(row['can_create_live_widget'])
+  invite_edit = bool(row['invite_can_edit_widget_state'])
+  token_edit = bool(row['can_edit_widget_state'])
+  effective_edit = invite_edit and token_edit and row['ceiling'] == 'read_post'
   return {'enabled': bool(row['enabled']), 'ceiling': row['ceiling'],
           'has_token': row['token_hash'] is not None, 'prefix': row['token_prefix'],
-          'rotated_at': row['rotated_at'], 'last_used_at': last_used_at}
+          'rotated_at': row['rotated_at'], 'last_used_at': last_used_at,
+          'can_create_live_widget': tok_live,
+          'can_edit_widget_state': token_edit, 'invite_can_edit_widget_state': invite_edit,
+          'effective_can_edit_widget_state': effective_edit, 'token_can_edit_widget_state': token_edit,
+          'effective_token_can_edit_widget_state': effective_edit,
+          'invite_can_create_live_widget': inv_live,
+          'effective_can_create_live_widget': bool(inv_live and tok_live and row['ceiling'] == 'read_post')}
 
 
 def legacy_guest_origins(c):
@@ -472,9 +487,11 @@ class GuestTokensMixin:
     return row[0]
 
   def guest_me_view(self, guest, *, shell=False):
-    from .guests import guest_can_message_agents
+    from .guests import guest_can_message_agents, guest_live_widget_enabled, guest_widget_edit_flags
     with self.db.lock:
       can_agents = guest_can_message_agents(self.db.conn, guest['id'])
+      can_live = guest_live_widget_enabled(self.db.conn, guest)
+      edit_flags = guest_widget_edit_flags(self.db.conn, guest)
       org = self.org_name(self.db.conn)
       row = self.db.conn.execute('SELECT avatar FROM principals WHERE id=?', (guest['id'],)).fetchone()
       avatar = loads(row['avatar']) if row else None
@@ -482,6 +499,8 @@ class GuestTokensMixin:
       guest,
       org_name=org,
       can_message_agents=can_agents,
+      can_create_live_widget=can_live,
+      edit_flags=edit_flags,
       capabilities=self.guest_capabilities(shell=shell),
       avatar=avatar,
       shell=shell,
@@ -603,15 +622,21 @@ class GuestTokensMixin:
   def _guest_ceiling(self, c, gid, ceiling, actor_id):
     if ceiling not in ('disabled', 'read_only', 'read_post'):
       raise ApiError(422, 'bad_ceiling', 'invalid Guest API ceiling')
+    prev = c.execute('SELECT ceiling FROM guest_tokens WHERE principal_id=?', (gid,)).fetchone()
     c.execute('UPDATE guest_tokens SET ceiling=?, updated_at=?, updated_by_principal_id=? WHERE principal_id=?',
               (ceiling, self.now(), actor_id, gid))
     if ceiling == 'disabled':
       self._clear_guest_token(c, gid, actor_id)
+    elif prev and prev['ceiling'] == 'read_post' and ceiling != 'read_post':
+      self._end_guest_live_widgets(c, gid, self.now(), token_only=True, reason='Guest API ceiling changed')
 
   def _clear_guest_token(self, c, gid, actor_id):
+    now = self.now()
+    self._end_guest_live_widgets(c, gid, now, token_only=True, reason='Guest token revoked')
     c.execute('DELETE FROM widget_private_states WHERE principal_id=?', (gid,))
-    c.execute('UPDATE guest_tokens SET enabled=0, token_hash=NULL, token_prefix=NULL, updated_at=?, '
-              'updated_by_principal_id=? WHERE principal_id=?', (self.now(), actor_id, gid))
+    c.execute('UPDATE guest_tokens SET enabled=0, token_hash=NULL, token_prefix=NULL, '
+              'can_create_live_widget=0, can_edit_widget_state=0, updated_at=?, updated_by_principal_id=? '
+              'WHERE principal_id=?', (now, actor_id, gid))
     with self._guest_limit_lock:
       self._guest_last_used.pop(gid, None)
 
@@ -621,8 +646,12 @@ class GuestTokensMixin:
       if not (owner or (actor['kind'] == 'guest' and actor['id'] == gid and action != 'revoke')):
         raise ApiError(403, 'forbidden', 'Guest account access denied')
       row = c.execute(
-        "SELECT t.*, u.status AS user_status, p.status FROM guest_tokens t "
+        "SELECT t.*, u.status AS user_status, p.status, "
+        "COALESCE(i.can_edit_widget_state, 0) AS invite_can_edit_widget_state, "
+        "COALESCE(i.can_create_live_widget, 0) AS invite_can_create_live_widget "
+        "FROM guest_tokens t "
         "JOIN principals p ON p.id=t.principal_id JOIN users u ON u.principal_id=p.id "
+        "LEFT JOIN guest_invites i ON i.guest_id=t.principal_id "
         "WHERE t.principal_id=? AND p.kind='guest' AND u.role='guest'", (gid,)).fetchone()
       if not row:
         raise ApiError(404, 'no_guest', 'unknown guest')
@@ -650,9 +679,16 @@ class GuestTokensMixin:
                     (security.token_hash(token), token[:10], now, now, actor['id'], gid))
           with self._guest_limit_lock:
             self._guest_last_used.pop(gid, None)
-      fresh = c.execute('SELECT * FROM guest_tokens WHERE principal_id=?', (gid,)).fetchone()
+      fresh = c.execute(
+        'SELECT t.*, COALESCE(i.can_edit_widget_state, 0) AS invite_can_edit_widget_state, '
+        'COALESCE(i.can_create_live_widget, 0) AS invite_can_create_live_widget '
+        'FROM guest_tokens t LEFT JOIN guest_invites i ON i.guest_id=t.principal_id '
+        'WHERE t.principal_id=?', (gid,),
+      ).fetchone()
       view = _metadata(fresh, last_used_at=self.guest_last_used_at(gid, fresh['last_used_at'], fresh['token_hash']))
       if action == 'rotate':
         view['token'] = token
+    if action == 'revoke':
+      self.events.notify()
     self.events.notify_sessions()
     return view

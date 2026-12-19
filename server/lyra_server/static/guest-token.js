@@ -47,7 +47,31 @@
       prefix: res.prefix || null,
       rotated_at: res.rotated_at ?? null,
       last_used_at: res.last_used_at ?? null,
+      // Task #365: read only here; the host sets both switches.
+      can_create_live_widget: !!res.can_create_live_widget,
+      invite_can_create_live_widget: !!res.invite_can_create_live_widget,
+      effective_can_create_live_widget: !!res.effective_can_create_live_widget,
+      // Task #366: widget state edits, read only here too.
+      can_edit_widget_state: !!res.can_edit_widget_state,
+      invite_can_edit_widget_state: !!res.invite_can_edit_widget_state,
+      effective_can_edit_widget_state: !!res.effective_can_edit_widget_state,
     };
+  }
+
+  function liveWidgetText(st) {
+    if (st.effective_can_create_live_widget) return ['Live widgets: on', 'This token can create live widgets in your shared chats.'];
+    const why = !st.invite_can_create_live_widget ? 'Your host has not allowed live widgets for your account.'
+      : st.ceiling !== 'read_post' ? 'Live widgets need Read and post access.'
+      : !st.can_create_live_widget ? 'Your host has not allowed live widgets for this token.' : '';
+    return ['Live widgets: off', why];
+  }
+
+  function editWidgetText(st) {
+    if (st.effective_can_edit_widget_state) return ['Widget edits: on', 'This token can edit live widget state in chats your host allows.'];
+    const why = !st.invite_can_edit_widget_state ? 'Your host has not allowed widget edits for your account.'
+      : st.ceiling !== 'read_post' ? 'Widget edits need Read and post access.'
+      : !st.can_edit_widget_state ? 'Your host has not allowed widget edits for this token.' : '';
+    return ['Widget edits: off', why];
   }
 
   function wipeSecret() {
@@ -259,6 +283,14 @@
       statusLine = (state.enabled ? 'Token on' : 'Token paused') + prefix + ' · ' + formatAgo(state.last_used_at);
     }
     card.append(el('p', statusLine, 'guest-token-status'));
+    const [liveHead, liveWhy] = liveWidgetText(state);
+    const live = el('p', liveHead, 'guest-token-live' + (state.effective_can_create_live_widget ? ' is-on' : ''));
+    if (liveWhy) live.append(el('small', liveWhy));
+    card.append(live);
+    const [editHead, editWhy] = editWidgetText(state);
+    const edit = el('p', editHead, 'guest-token-live guest-token-edit' + (state.effective_can_edit_widget_state ? ' is-on' : ''));
+    if (editWhy) edit.append(el('small', editWhy));
+    card.append(edit);
     wrap.append(card);
 
     const sw = btn(null, 'av-switch-row guest-token-switch', () => {

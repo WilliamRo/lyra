@@ -312,7 +312,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
 
     # 3. Senate redesign: hidden .senate-tabs, unreachable Servers, 4 muted captions & reordered nav.
     self.board_click(c, '[data-tab="senate"]')
-    c.wait_for("document.querySelectorAll('#gov-nav-list .gov-nav-group').length === 4", timeout=8)
+    c.wait_for("document.querySelectorAll('#gov-nav-list .gov-nav-group').length === 5", timeout=8)
     senate_info = c.eval("""(() => ({
       tabsHidden: !!document.querySelector('#pane-senate .senate-tabs')?.hidden,
       serversTabHidden: !!document.querySelector('#senate-tab-servers')?.hidden,
@@ -321,7 +321,7 @@ class Task310Batch2TwoServerHttpsE2E(unittest.TestCase):
     }))()""")
     self.assertTrue(senate_info['tabsHidden'], senate_info)
     self.assertTrue(senate_info['serversTabHidden'], senate_info)
-    self.assertEqual(senate_info['captions'], ['Agent', 'Knowledge', 'Infrastructure', 'Rules'])
+    self.assertEqual(senate_info['captions'], ['Agent', 'Knowledge', 'Infrastructure', 'Spend', 'Rules'])
     self.assertLess(senate_info['links'].index('Agent control'), senate_info['links'].index('SPQR Knowledge'))
     self.assertLess(senate_info['links'].index('Invites and access'), senate_info['links'].index('SPQR Knowledge'))
 

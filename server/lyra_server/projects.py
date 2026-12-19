@@ -330,15 +330,21 @@ class ProjectsMixin:
     if removed:
       c.executemany('DELETE FROM conversation_members WHERE conversation_id=? AND principal_id=?',
                     ((cid, pid) for pid in removed))
+      removed_marks = ','.join('?' * len(removed))
+      # A rejoin must not restore an individual allow or bypass a deny under Everyone.
+      c.execute("DELETE FROM widget_collaborators WHERE effect='allow' AND message_id IN "
+                f"(SELECT id FROM messages WHERE conversation_id=?) AND principal_id IN ({removed_marks})",
+                (cid, *removed))
       marks = c.execute(
-        f'SELECT md.id, md.message_id FROM message_deliveries md JOIN messages m ON m.id=md.message_id '
-        f"WHERE m.conversation_id=? AND md.state='waiting' AND md.recipient_id IN ({','.join('?' * len(removed))})",
+        'SELECT md.id, md.message_id FROM message_deliveries md JOIN messages m ON m.id=md.message_id '
+        f"WHERE m.conversation_id=? AND md.state='waiting' AND md.recipient_id IN ({removed_marks})",
         (cid, *removed),
       ).fetchall()
       for d in marks:
         c.execute("UPDATE message_deliveries SET state='cancelled', state_reason='removed from chat', "
                   'cancelled_at=?, lease_id=NULL, lease_until=NULL WHERE id=?', (now, d['id']))
         self._sync_group_message_state(c, d['message_id'], now)
+      self._revoke_widget_bots_for_removed_members_in_tx(c, cid, removed, now)
     return (cid, sorted(removed)) if return_removed else cid
 
   def task_now(self, task_chats, board_agents=None, *, guest=False):
@@ -692,6 +698,8 @@ class ProjectsMixin:
       if old:
         c.execute('UPDATE projects SET name=?, description=?, status=?, pm_principal_id=?, avatar=?, watchdog_default=?, '
                   'updated_at=? WHERE id=?', (name, description, status, pm, avatar, wd_default, now, pid))
+        if status == 'archived' and old['status'] != 'archived':
+          self._revoke_widget_bots_for_project_in_tx(c, pid, now, reason='conversation_archived')
       else:
         slug = data.get('slug')
         if slug is None:
@@ -745,6 +753,7 @@ class ProjectsMixin:
       self._questions_touch(c, project_id=pid)
       project = self.projects_view(pid, actor=actor, admin=admin)[0]
     self.events.notify()
+    self._widget_bot_notify()
     return {'project': project}
 
   def _record_task_save(self, c, tid, old, status, blocked_reason, assignees, current, leader_id, note, detail,

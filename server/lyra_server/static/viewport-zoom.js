@@ -24,6 +24,7 @@
     '[role="switch"]',
     '[role="slider"]',
     '[role="spinbutton"]',
+    'iframe',
     '#imgpop-dialog',
     'dialog.is-gantt',
     '#th-gantt',
@@ -40,6 +41,7 @@
     WHEEL_INERTIA_EXTEND_GAP_MS: 60,
     WHEEL_INERTIA_MAX_MS: 800,
     PAN_THRESHOLD_PX: 5,
+    ZOOM_ARM_WATCHDOG_MS: 2000,
 
     initial: function () {
       return { scale: 1, tx: 0, ty: 0 };
@@ -189,10 +191,25 @@
       return false;
     },
 
-    isZoomWheel: function (ev, isMac) {
+    isZoomModifierEvent: function (ev, isMac) {
       if (!ev || ev.ctrlKey || ev.shiftKey) return false;
       if (isMac) return (!!ev.metaKey && !ev.altKey) || (!!ev.altKey && !ev.metaKey);
       return !!ev.altKey && !ev.metaKey;
+    },
+
+    isZoomArmKey: function (ev, isMac) {
+      if (!ev || ev.isComposing || ev.ctrlKey || ev.shiftKey) return false;
+      var isAltKey = ev.key === 'Alt';
+      var isMetaKey = ev.key === 'Meta';
+      if (!isAltKey && !(isMac && isMetaKey)) return false;
+      var alt = !!ev.altKey || isAltKey;
+      var meta = !!ev.metaKey || isMetaKey;
+      if (isMac) return (alt && !meta) || (meta && !alt);
+      return alt && !meta;
+    },
+
+    isZoomWheel: function (ev, isMac) {
+      return math.isZoomModifierEvent(ev, isMac);
     },
 
     isPanWheel: function (ev) {
@@ -239,7 +256,7 @@
   var activeInstance = null;
 
   function isExcludedTarget(el) {
-    return !!(el && el.closest && el.closest('#imgpop-dialog, dialog.is-gantt, #th-gantt, .tg-root'));
+    return !!(el && el.closest && el.closest('#imgpop-dialog, dialog.is-gantt, #th-gantt, .tg-root, .lw-card.is-dock'));
   }
 
   function isExcludedDialog(dlg) {
@@ -304,6 +321,9 @@
     var suppressAuxUntil = 0;
     var suppressClickUntil = 0;
     var altUsedForZoom = false;
+    var zoomArmed = false;
+    var zoomArmTimer = 0;
+    var armMoveBound = false;
     var destroyed = false;
     var syncing = false;
     var transformedEls = typeof Set === 'function' ? new Set() : null;
@@ -311,14 +331,68 @@
     var topObserver = null;
     var resizeObs = null;
 
+    function clearZoomArmTimer() {
+      if (zoomArmTimer) {
+        clearTimeout(zoomArmTimer);
+        zoomArmTimer = 0;
+      }
+    }
+
+    function unbindArmMove() {
+      if (!armMoveBound) return;
+      armMoveBound = false;
+      root.removeEventListener('pointermove', onArmPointerMove, true);
+    }
+
+    function onArmPointerMove(ev) {
+      if (!zoomArmed) return;
+      if (math.isZoomModifierEvent(ev, isMac)) {
+        if (ev.isTrusted) setZoomArm(true);
+      } else {
+        setZoomArm(false);
+      }
+    }
+
+    function setZoomArm(on, armOpts) {
+      clearZoomArmTimer();
+      if (!destroyed && on && isEnabled() && !isBlocked() && !isExcludedModalOpen()) {
+        zoomArmed = true;
+        if (doc && doc.documentElement && doc.documentElement.classList) {
+          doc.documentElement.classList.add('lw-zoom-armed');
+        }
+        if (!armMoveBound) {
+          armMoveBound = true;
+          root.addEventListener('pointermove', onArmPointerMove, { passive: true, capture: true });
+        }
+        zoomArmTimer = setTimeout(function () {
+          zoomArmTimer = 0;
+          setZoomArm(false);
+        }, math.ZOOM_ARM_WATCHDOG_MS);
+        return true;
+      }
+      zoomArmed = false;
+      if (!on && armOpts && armOpts.altReleased) altUsedForZoom = false;
+      unbindArmMove();
+      if (doc && doc.documentElement && doc.documentElement.classList) {
+        doc.documentElement.classList.remove('lw-zoom-armed');
+      }
+      return false;
+    }
+
     function isTopLayerNode(n) {
       return !!(n && n.nodeType === 1 && n !== hud &&
-        (n.tagName === 'DIALOG' || (n.classList && n.classList.contains('work-pop'))));
+        (n.tagName === 'DIALOG' || (n.classList &&
+          (n.classList.contains('work-pop') ||
+           (n.classList.contains('lw-card') &&
+            (n.classList.contains('is-expanded') ||
+             (n.classList.contains('is-floating') && !n.classList.contains('is-dock') &&
+              !n.classList.contains('is-staged') && !n.classList.contains('is-minimized'))))))));
     }
 
     function nodeTouchesTopLayer(n) {
       return isTopLayerNode(n) ||
-        !!(n && n.nodeType === 1 && n !== hud && n.querySelector && n.querySelector('dialog, .work-pop'));
+        !!(n && n.nodeType === 1 && n !== hud && n.querySelector &&
+          n.querySelector('dialog, .work-pop, .lw-card.is-expanded, .lw-card.is-floating:not(.is-dock):not(.is-staged):not(.is-minimized)'));
     }
 
     function syncOpenDialogStack() {
@@ -348,7 +422,7 @@
       var de = doc.documentElement;
       var b = doc.body;
       if (de && de.classList && de.classList.contains('is-drawer-resizing')) return true;
-      if (b && b.classList && (b.classList.contains('is-roster-dragging') || b.classList.contains('is-resizing'))) return true;
+      if (b && b.classList && (b.classList.contains('is-roster-dragging') || b.classList.contains('is-resizing') || b.classList.contains('is-lw-dragging'))) return true;
       return !!(doc.querySelector && doc.querySelector('.chat-tabs-list.is-reordering .chat-tab.is-dragging'));
     }
 
@@ -431,6 +505,15 @@
       var pops = doc.querySelectorAll('.work-pop:not([hidden])');
       for (var j = 0; j < pops.length; j++) {
         if (!isExcludedTarget(pops[j])) list.push(pops[j]);
+      }
+      var widgets = doc.querySelectorAll('.lw-card.is-expanded, .lw-card.is-floating:not(.is-dock):not(.is-staged):not(.is-minimized)');
+      for (var k = 0; k < widgets.length; k++) {
+        var w = widgets[k];
+        var isOpen = false;
+        try {
+          isOpen = !!(w.matches && w.matches(':popover-open'));
+        } catch (_e) { /* ignore synthetic DOM without :popover-open */ }
+        if (isOpen && !isExcludedTarget(w)) list.push(w);
       }
       return list;
     }
@@ -604,6 +687,11 @@
       if (destroyed || syncing) return;
       syncing = true;
       try {
+        if (!isEnabled() || isBlocked() || isExcludedModalOpen()) {
+          setZoomArm(false);
+          if (pan) endPan('cancel');
+          endWheelPan(true);
+        }
         var newlyOpened = syncOpenDialogStack();
         if (st.scale > 1) {
           applyTransform(!!(pan || settleTimer));
@@ -643,6 +731,7 @@
     }
 
     function reset(rOpts) {
+      setZoomArm(false);
       endPan('cancel');
       endWheelPan(true);
       clearDeferredClick();
@@ -677,7 +766,15 @@
     }
 
     function onWheel(ev) {
-      if (destroyed || !isEnabled()) return;
+      if (destroyed) return;
+      if (zoomArmed) {
+        if (math.isZoomWheel(ev, isMac)) {
+          if (ev.isTrusted && isEnabled() && !isBlocked() && !isExcludedModalOpen()) setZoomArm(true);
+        } else {
+          setZoomArm(false);
+        }
+      }
+      if (!isEnabled()) return;
       if (isBlocked() || isExcludedModalOpen() || isExcludedTarget(ev.target)) {
         endWheelPan(true);
         return;
@@ -723,6 +820,7 @@
           if (next.tx !== st.tx || next.ty !== st.ty) {
             st = next;
             applyTransform(true);
+            notifyChange();
           }
           clearWheelPanTimer();
           wheelPanTimer = setTimeout(function () {
@@ -770,12 +868,50 @@
       if (!pan || !pan.moved) return;
       st = math.panBy({ scale: st.scale, tx: pan.startTx, ty: pan.startTy }, pan.lastDx, pan.lastDy, root.innerWidth, root.innerHeight);
       applyTransform(true);
+      notifyChange();
+    }
+
+    var externalPanBound = false;
+
+    function onExternalFallbackPointerUp(ev) {
+      if (!pan || pan.kind !== 'external') return;
+      if (ev && typeof ev.button === 'number' && ev.button !== 1) return;
+      endPan('cancel');
+    }
+
+    function onExternalFallbackCancel() {
+      if (!pan || pan.kind !== 'external') return;
+      endPan('cancel');
+    }
+
+    function onExternalFallbackPointerDown() {
+      if (!pan || pan.kind !== 'external') return;
+      endPan('cancel');
+    }
+
+    function bindExternalPanFallback() {
+      if (externalPanBound) return;
+      externalPanBound = true;
+      root.addEventListener('pointerup', onExternalFallbackPointerUp, true);
+      root.addEventListener('mouseup', onExternalFallbackPointerUp, true);
+      root.addEventListener('pointercancel', onExternalFallbackCancel, true);
+      root.addEventListener('pointerdown', onExternalFallbackPointerDown, true);
+    }
+
+    function unbindExternalPanFallback() {
+      if (!externalPanBound) return;
+      externalPanBound = false;
+      root.removeEventListener('pointerup', onExternalFallbackPointerUp, true);
+      root.removeEventListener('mouseup', onExternalFallbackPointerUp, true);
+      root.removeEventListener('pointercancel', onExternalFallbackCancel, true);
+      root.removeEventListener('pointerdown', onExternalFallbackPointerDown, true);
     }
 
     function unbindPanListeners() {
       root.removeEventListener('pointermove', onPointerMove, true);
       root.removeEventListener('pointerup', onPointerUp, true);
       root.removeEventListener('pointercancel', onPointerCancel, true);
+      unbindExternalPanFallback();
     }
 
     function clearDeferredClick() {
@@ -805,14 +941,19 @@
         cancelAnimationFrame(rafId);
         rafId = 0;
       }
-      if (pan.moved) {
+      if (pan.moved && pan.kind !== 'external') {
         st = math.panBy({ scale: st.scale, tx: pan.startTx, ty: pan.startTy }, pan.lastDx, pan.lastDy, root.innerWidth, root.innerHeight);
         applyTransform(true);
+        notifyChange();
       }
       var wasMoved = pan.moved;
       var kind = pan.kind;
+      var endCb = pan.onEnd;
       pan = null;
       if (doc && doc.body) doc.body.classList.remove('is-viewport-panning');
+      if (endCb) {
+        try { endCb(reason === 'cancel'); } catch (_e) { /* ignore */ }
+      }
       if (reason === 'cancel') {
         pendingClickAfterPan = false;
         suppressClickUntil = 0;
@@ -839,8 +980,66 @@
       if (st.scale > 1) scheduleSettle();
     }
 
+    function beginExternalPan(onEnd) {
+      if (destroyed || !(st.scale > 1)) return false;
+      if (!isEnabled() || isBlocked() || isExcludedModalOpen() || isOtherDragActive()) return false;
+      endPan('cancel');
+      endWheelPan(true);
+      hideHint();
+      pan = {
+        kind: 'external',
+        mask: 0,
+        id: null,
+        startX: 0,
+        startY: 0,
+        startTx: st.tx,
+        startTy: st.ty,
+        moved: false,
+        lastDx: 0,
+        lastDy: 0,
+        onEnd: typeof onEnd === 'function' ? onEnd : null,
+      };
+      bindExternalPanFallback();
+      return true;
+    }
+
+    function moveExternalPan(dx, dy) {
+      if (destroyed || !pan || pan.kind !== 'external') return false;
+      if (!(st.scale > 1) || !isEnabled() || isBlocked() || isExcludedModalOpen() || isOtherDragActive()) {
+        endPan('cancel');
+        return false;
+      }
+      var nx = Number(dx);
+      var ny = Number(dy);
+      if (!isFinite(nx) || !isFinite(ny)) return false;
+      if (!pan.moved) {
+        if (Math.hypot(nx, ny) < math.PAN_THRESHOLD_PX) return false;
+        pan.moved = true;
+        if (doc && doc.body) doc.body.classList.add('is-viewport-panning');
+        if (typeof o.onInteractionStart === 'function') o.onInteractionStart();
+        notifyChange();
+      }
+      pan.lastDx = nx;
+      pan.lastDy = ny;
+      var next = math.panBy({ scale: st.scale, tx: pan.startTx, ty: pan.startTy }, nx, ny, root.innerWidth, root.innerHeight);
+      if (next.tx !== st.tx || next.ty !== st.ty) {
+        st = next;
+        applyTransform(true);
+        notifyChange();
+      }
+      return true;
+    }
+
+    function endExternalPan(cancel) {
+      if (!pan || pan.kind !== 'external') return false;
+      endPan(cancel ? 'cancel' : 'pointerup');
+      return true;
+    }
+
     function onPointerDown(ev) {
       if (destroyed) return;
+      if (ev.isTrusted && altUsedForZoom && !ev.altKey) altUsedForZoom = false;
+      if (zoomArmed && !math.isZoomModifierEvent(ev, isMac)) setZoomArm(false);
       clearWheelInertia();
       if (!(st.scale > 1)) return;
       if (ev.pointerType && ev.pointerType !== 'mouse' && ev.pointerType !== 'pen') return;
@@ -955,6 +1154,14 @@
     function onKeyDown(ev) {
       if (destroyed) return;
       if (ev.code !== 'Space' && ev.key !== ' ') clearWheelInertia();
+      if (ev.isTrusted) {
+        if (altUsedForZoom && ev.key !== 'Alt' && !ev.altKey) altUsedForZoom = false;
+        if (isEnabled() && !isBlocked() && !isExcludedModalOpen() && math.isZoomArmKey(ev, isMac)) {
+          setZoomArm(true);
+        } else if (zoomArmed && (ev.ctrlKey || ev.shiftKey || (ev.altKey && ev.metaKey))) {
+          setZoomArm(false);
+        }
+      }
       if (!(st.scale > 1)) return;
       if (!isEnabled() || isBlocked() || isExcludedModalOpen()) return;
       if (math.isResetKey(ev, isMac)) {
@@ -979,6 +1186,9 @@
     }
 
     function onKeyUp(ev) {
+      if (ev.isTrusted && zoomArmed && (ev.key === 'Alt' || (isMac && ev.key === 'Meta'))) {
+        setZoomArm(false);
+      }
       if (altUsedForZoom && ev.key === 'Alt') {
         altUsedForZoom = false;
         ev.preventDefault();
@@ -1057,6 +1267,7 @@
     function onResize() {
       if (destroyed) return;
       if (!isEnabled()) {
+        setZoomArm(false);
         if (st.scale > 1) reset({ silent: true });
         return;
       }
@@ -1070,6 +1281,7 @@
     }
 
     function onBlur() {
+      setZoomArm(false);
       altUsedForZoom = false;
       pendingClickAfterPan = false;
       suppressClickUntil = 0;
@@ -1085,6 +1297,7 @@
 
     function onVisibilityChange() {
       if (doc && doc.hidden) {
+        setZoomArm(false);
         altUsedForZoom = false;
         pendingClickAfterPan = false;
         suppressClickUntil = 0;
@@ -1195,6 +1408,11 @@
 
     var api = {
       adoptWheel: applyWheelEvent,
+      setZoomArm: setZoomArm,
+      isZoomArmed: function () { return zoomArmed; },
+      beginExternalPan: beginExternalPan,
+      moveExternalPan: moveExternalPan,
+      endExternalPan: endExternalPan,
       reset: reset,
       syncTopLayer: syncTopLayer,
       getState: function () { return { scale: st.scale, tx: st.tx, ty: st.ty }; },
@@ -1203,10 +1421,12 @@
       isSpaceArmed: function () { return spaceArmed; },
       destroy: function () {
         if (destroyed) return;
+        setZoomArm(false);
         destroyed = true;
         clearSettle();
         hideHint();
         endPan('cancel');
+        unbindExternalPanFallback();
         endWheelPan(true);
         clearDeferredClick();
         disarmSpace();

@@ -19,7 +19,8 @@ import time
 
 from .connector import Client, LyraError, model_adapter, store, turnstate
 from . import attachments, config, guest, identity, local_tools, memory_sync
-from .policy import delivery_tier
+from .policy import delivery_tier, turn_policy
+from .host_config_snapshot import HostConfigTracker, workspace_guard_counts
 from .acp import AcpSession
 from .claude import ClaudeSession
 from .codex import CodexSession
@@ -124,27 +125,6 @@ def is_admitted_shared_turn(msgs):
     return bool(msgs) and all(m.get("conversation_kind") in ("agent_agent", "project", "task")
                               and (m.get("sender") or {}).get("kind") in ("owner", "agent", "system")
                               for m in msgs)
-
-
-def turn_policy(cfg, sender_kind, authority=None):
-    levels = ("deny_all", "read_only", "workspace_write", "allow_all", "full_access")
-    if authority is not None and authority != sender_kind:
-        return min(turn_policy(cfg, sender_kind), turn_policy(cfg, authority), key=levels.index)
-    host = cfg["permission_policy"]
-    if sender_kind == "owner":
-        return host
-    if sender_kind in ("agent", "system"):
-        # Lyra's own watchdog messages (kind "system") get teammate authority at most: never the Owner's, and never
-        # the full_access escalation, whatever full_access_senders lists (Task #260).
-        teammate = cfg.get("teammate_policy", "allow_all")
-        if (sender_kind == "agent" and host == "full_access" and teammate == "full_access"
-                and "agent" in cfg.get("full_access_senders", ["owner"])):
-            return "full_access"
-        ceiling = "workspace_write" if host == "full_access" or cfg.get("kind") == "codex" else "allow_all"
-        return min(host, teammate, ceiling, key=levels.index)
-    if sender_kind == "guest":
-        return min(host, cfg.get("guest_policy", "deny_all"), "read_only", key=levels.index)
-    return "deny_all"
 
 
 def turn_scope(msgs, policy, cfg):
@@ -348,6 +328,10 @@ class Session:
         self._last_checkin_ok_at = None
         self._recovered_hooks = []
         self.connector_release = connector_release if isinstance(connector_release, dict) else None
+        self._host_config = HostConfigTracker(cfg)
+        self._acked_host_config_fp = None
+        self._host_config_needed = False
+        self._host_config_last_warn = None
         self.force_due = force_due
         self.metrics_cache = SHARED_CACHE if metrics_cache is None else metrics_cache
         self.local_pool_cache = SHARED_LOCAL_POOL_CACHE if local_pool_cache is None else local_pool_cache
@@ -563,9 +547,13 @@ class Session:
     async def restart_provider(self):
         await self.disconnect()
         old_workspace = self.cfg["workspace"]
-        fresh = config.validate(config.read_host())[self.handle]
+        doc, cfg_path, cfg_stat, loaded_at = config.read_host_with_stat()
+        fresh = config.validate(doc, config_file=cfg_path, config_stat=cfg_stat, loaded_at=loaded_at)[self.handle]
         self.cfg = fresh
         self.pool.cfg = fresh
+        self._host_config = HostConfigTracker(fresh)
+        self._acked_host_config_fp = None
+        self._host_config_needed = False
         if isinstance(self.adapter, ClaudeSession):
             self.adapter.billing_provider = fresh.get("lyra_provider")
         self.argv = config.expand_argv(fresh["argv"], self.directory)
@@ -1851,8 +1839,14 @@ class Session:
         capabilities = dict(self.capabilities)
         capabilities["hook_repair"] = True
         capabilities["system_sender"] = True     # this host handles kind=system turns (Task #260)
+        capabilities["host_config_v1"] = True    # advertises host_shared + host_config v1 (Task #371)
         guest_turns = self._guest_turns_capability(attached)
-        capabilities.update(guest_turns=guest_turns, guest_tool_mode="none", guest_widget_actions=guest_turns)
+        capabilities.update(
+            guest_turns=guest_turns,
+            guest_tool_mode="none",
+            guest_widget_actions=guest_turns,
+            widget_bot_wakes_v1=guest_turns,
+        )
         if self.cfg.get("kind") in USAGE_KINDS or (
                 attached and isinstance(self.adapter, AcpSession) and self.adapter.supports_billing):
             capabilities["usage_ledger"] = True  # this adapter reports per-turn usage rows (Task #264)
@@ -1878,6 +1872,17 @@ class Session:
             payload["connector_release"] = self.connector_release
         if self.cfg.get("billing_mode"):
             payload["billing_mode"] = self.cfg["billing_mode"]
+        try:
+            payload.update(self._host_config_checkin_fields(
+                attached=attached, model=model, effort=effort, guest_turns=guest_turns,
+            ))
+        except Exception as exc:
+            now_mono = time.monotonic()
+            if self._host_config_last_warn is None or (now_mono - self._host_config_last_warn) >= 60.0:
+                self._host_config_last_warn = now_mono
+                logging.getLogger(__name__).warning(
+                    "Host config snapshot failed for %s (%s)", self.handle, type(exc).__name__,
+                )
         if attached and busy:
             if self.active_mid is not None:
                 payload["active_message_id"] = self.active_mid
@@ -2139,6 +2144,14 @@ class Session:
             )
         if self.pool.view != self.status.get("pool_reporting"):
             self.save(pool_reporting=self.pool.view)
+        if isinstance(answer, dict) and answer.get("ok") is not False:
+            if answer.get("host_config_needed") is True:
+                self._host_config_needed = True
+            elif "host_config" in payload:
+                sent_fp = payload.get("host_config_fingerprint")
+                if isinstance(sent_fp, str) and sent_fp:
+                    self._acked_host_config_fp = sent_fp
+                self._host_config_needed = False
         features = answer.get("features") if isinstance(answer, dict) else None
         features = features if isinstance(features, dict) else {}
         # Task #264: post usage only to a server that takes it; an older server never sees the route.
@@ -3021,6 +3034,33 @@ class Session:
     def _can_enforce_deny_all(self):
         return (self.cfg.get("enforces_read_permission") is True
                 or getattr(self.adapter, "enforces_read_permission", False) is True)
+
+    def _host_config_checkin_fields(self, *, attached, model, effort, guest_turns):
+        protected_cnt, read_roots_cnt = workspace_guard_counts(getattr(self, "adapter", None))
+        cli_ver = self.status.get("provider_version") or getattr(self.adapter, "version", None)
+        quarantined = bool(self._guest_locked or self.guest_lock.exists())
+        backend = guest.backend(getattr(self, "adapter", None)) or "none"
+        snapshot, fp, host_fp = self._host_config.build(
+            attached=attached,
+            model=model,
+            effort=effort,
+            cli_version=cli_ver,
+            auto_compact_pct=self.cfg.get("auto_compact_pct"),
+            guest_turns=guest_turns,
+            guest_backend=backend,
+            guest_widget_actions=guest_turns,
+            guest_quarantined=quarantined,
+            enforces_read_permission=self._can_enforce_deny_all(),
+            protected_dirs_count=protected_cnt,
+            allowed_read_roots_count=read_roots_cnt,
+        )
+        fields = {
+            "host_config_fingerprint": fp,
+            "host_config_host_fingerprint": host_fp,
+        }
+        if self._acked_host_config_fp != fp or self._host_config_needed:
+            fields["host_config"] = snapshot
+        return fields
 
     def _guest_turns_capability(self, attached):
         # Local transport enforces in-process even across disconnects. Claude attests on open.
@@ -4821,7 +4861,8 @@ class Session:
         previous = None
         for item in items:
             msg = item[0] if item else {}
-            if is_control_dm(msg) or msg.get("message_kind") == "widget_action" or msg.get("widget_action"):
+            if (is_control_dm(msg) or msg.get("message_kind") == "widget_action"
+                    or msg.get("widget_action") is not None or msg.get("widget_bot_wake") is not None):
                 if current:
                     batches.append(current)
                     current = []
@@ -5002,6 +5043,11 @@ class Session:
                             guest.require(text.strip())
                             if "action_id" in bound:
                                 guest.decision(text, bound)
+                            elif "wake_id" in bound:
+                                if not is_no_reply(text):
+                                    parsed = guest.decision(text, bound)
+                                    if parsed["kind"] == "reply":
+                                        text = parsed["reply"]
                             else:
                                 # Plain chat cannot enlist other agents, issue cards or request a host operation.
                                 guest.require("lyra-widget" not in text.lower() and "lyra-questions" not in text.lower())

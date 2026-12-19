@@ -125,7 +125,7 @@ class Task323E2E(unittest.TestCase):
         self.assertEqual(info['tablists'], 0)
         self.assertEqual(info['hidden'], [])
         self.assertEqual(info['first'], 'Senate Chamber')
-        self.assertEqual(info['captions'], ['Agent', 'Knowledge', 'Infrastructure', 'Rules'])
+        self.assertEqual(info['captions'], ['Agent', 'Knowledge', 'Infrastructure', 'Spend', 'Rules'])
         self.assertTrue(info['icons'])
         self.assertEqual(info['rowH'], 32)
         if theme == 'light':

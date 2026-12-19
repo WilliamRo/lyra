@@ -22,6 +22,7 @@ from .billing_money import (RATE_KEYS, amount, api_pool, cap_at, check_currency,
 from .ci import scrub_text
 from .db import dumps, loads
 from .events import ApiError
+from .host_config import project_host_config, summarize_host_configs
 
 MAX_ROWS = 100
 MAX_TOKENS = 10 ** 10
@@ -926,8 +927,14 @@ class BillingMixin:
   def connector_health(self):
     m = legatus_manifest()
     with self.db.lock:
-      rows = self.db.all("SELECT p.id, p.display_name, p.status, pr.host, pr.connector, pr.connector_release, pr.capabilities, "
-                         "pr.last_checkin_at, pr.online FROM principals p JOIN presence pr ON pr.principal_id=p.id "
+      rows = self.db.all("SELECT p.id, p.handle, p.display_name, p.status, pr.instance_id, pr.host, pr.connector, "
+                         "pr.connector_release, pr.capabilities, pr.last_checkin_at, pr.online, "
+                         "hc.connector_instance_id AS hc_instance_id, hc.fingerprint AS hc_fingerprint, "
+                         "hc.host_fingerprint AS hc_host_fingerprint, hc.snapshot_json AS hc_snapshot_json, "
+                         "hc.invalid_reason AS hc_invalid_reason, hc.loaded_at AS hc_loaded_at, "
+                         "hc.changed_since_load AS hc_changed_since_load, hc.reported_at AS hc_reported_at "
+                         "FROM principals p JOIN presence pr ON pr.principal_id=p.id "
+                         "LEFT JOIN connector_host_config hc ON hc.principal_id=p.id "
                          "WHERE p.kind='agent' AND p.status='admitted' AND (pr.connector='legatus' OR pr.connector_release IS NOT NULL) "
                          'ORDER BY pr.host, p.display_name')
       aliases = {r['host']: r['display_name'] for r in self.db.all('SELECT host, display_name FROM host_aliases')}
@@ -935,13 +942,27 @@ class BillingMixin:
     hosts = {}
     for r in rows:
       release = loads(r['connector_release'])
-      state, req, rec = drift_state(release, loads(r['capabilities'], {}), m)
+      caps = loads(r['capabilities'], {})
+      state, req, rec = drift_state(release, caps, m)
       h = hosts.setdefault(r['host'] or '', {'host': r['host'], 'display_name': aliases.get(r['host']), 'sessions': []})
-      h['sessions'].append({'id': r['id'], 'display_name': r['display_name'], 'online': bool(r['online']),
+      h['sessions'].append({'id': r['id'], 'handle': r['handle'], 'display_name': r['display_name'], 'online': bool(r['online']),
                             'last_checkin_at': r['last_checkin_at'], 'release': release, 'state': state,
-                            'missing_required': req, 'missing_recommended': rec})
+                            'missing_required': req, 'missing_recommended': rec,
+                            'host_config_capable': isinstance(caps, dict) and caps.get('host_config_v1') is True,
+                            'host_config': project_host_config(r)})
     for h in hosts.values():
       h['state'] = min((s['state'] for s in h['sessions']), key=order.get)
+      online_host_fps = {
+        s['host_config']['host_fingerprint']
+        for s in h['sessions']
+        if s['online'] and s['host_config']['state'] in ('current', 'stale') and s['host_config']['host_fingerprint']
+      }
+      h['config_disagreement'] = bool(h['host']) and len(online_host_fps) > 1
+      h['host_summary'] = summarize_host_configs(
+        h['sessions'],
+        host_state=h['state'],
+        config_disagreement=h['config_disagreement'],
+      )
     return {'manifest': {k: m[k] for k in ('target_tag', 'root_tree', 'legatus_tree', 'legatus_epoch', 'min_protocol',
                                            'required_capabilities', 'recommended_capabilities')},
             'update_command': UPDATE_COMMAND.format(tag=m['target_tag'], tree=m['root_tree']),

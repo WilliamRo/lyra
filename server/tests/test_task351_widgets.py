@@ -24,14 +24,15 @@ from lyra_server.widgets import bundle_path
 
 class MigrationTests(unittest.TestCase):
   def test_v47_upgrade_parity_and_restart(self):
-    self.assertEqual(db.SCHEMA_VERSION, 49)
+    self.assertEqual(db.SCHEMA_VERSION, 55)
     with tempfile.TemporaryDirectory() as tmp:
       path = Path(tmp) / 'old.sqlite'
       sql = db._schema_sql()
       before, after = sql.split('-- Widgets v48 begin')
       legacy = '\n'.join(s for s in before.splitlines() if not s.startswith(('  message_kind ', '  widget_message_id ')))
+      tail = after.split('-- Widget chat v49 end')[1].split('-- Widget bots v52 begin')[0]
       with closing(sqlite3.connect(path)) as c:
-        c.executescript(legacy + '\n' + after.split('-- Widget chat v49 end')[1])
+        c.executescript(legacy + '\n' + tail)
         c.execute("INSERT OR REPLACE INTO meta VALUES('schema_version','47')")
         c.execute("INSERT OR REPLACE INTO meta VALUES('account_secret',?)", ('0' * 64,))
         c.execute("INSERT INTO messages(conversation_id,sender_id,recipient_id,body,mode,priority,state,created_at) "
@@ -45,7 +46,7 @@ class MigrationTests(unittest.TestCase):
         for _ in range(2):
           with closing(db.Database(path)) as old:
             self.assertEqual(signature(old), signature(fresh))
-            self.assertEqual(old._version(), 49)
+            self.assertEqual(old._version(), 55)
             self.assertEqual(tuple(old.one('SELECT message_kind,widget_message_id,body FROM messages')),
                              ('text', None, 'history'))
             self.assertIsNone(old.one('PRAGMA foreign_key_check'))
@@ -140,8 +141,9 @@ class WidgetTests(_GuestFederationBase):
     self.assertEqual(shell.last_headers['Cache-Control'], 'private, no-store')
     self.assertEqual(shell.last_headers['X-Content-Type-Options'], 'nosniff')
     self.assertEqual(shell.last_headers.get_content_type(), 'application/json')
-    for viewer in (watcher, self.o, a):
+    for viewer in (watcher, a):
       self.api(viewer, 'PATCH', self.path, {'expected_rev': 1}, 403)
+    self.api(self.o, 'PATCH', self.path, {'expected_rev': 1}, 422)
     r = self.action(shell, 'guest-private-key', payload={'value': 'payload-secret'})
     self.api(shell, 'DELETE', self.path + '/actions/' + str(r['id']))
     self.api(self.ctrl, 'PATCH', self.path, {'expected_rev': 1, 'summary': 'Updated',
@@ -259,9 +261,9 @@ class WidgetTests(_GuestFederationBase):
                                                            'Access-Control-Request-Method': method})
       self.assertEqual(status, 204)
       self.assertEqual(dict(headers)['Access-Control-Allow-Origin'], TRUSTED_HOME)
-      self.assertEqual(rest.call(method, path)[0], 401)
-    self.assertEqual(shell.call('PATCH', '/api/v1/' + self.path, {'expected_rev': 1})[0], 401)
-    self.assertEqual(shell.call('POST', '/api/v1/' + self.conv + '/widgets', self.spec)[0], 401)
+      self.assertEqual(rest.call(method, path)[0], 200 if not suffix else 401)
+    self.assertEqual(shell.call('PATCH', '/api/v1/' + self.path, {'expected_rev': 1})[0], 403)
+    self.assertEqual(shell.call('POST', '/api/v1/' + self.conv + '/widgets', self.spec)[0], 403)
     self.assertEqual(self.api(shell, 'GET', self.path)['private'], private[str(guest.pid)])
     self.api(self.o, 'POST', admin + '/token/revoke')
     self.assertIsNone(self.api(guest, 'GET', self.path)['private'])
@@ -462,9 +464,9 @@ class WidgetTests(_GuestFederationBase):
     publish, upload = self.conv + '/widgets', self.conv + '/widget-bundles'
     static = dict(self.spec, mode='static')
     for extra in (dict(mode='live'), dict(mode='live', controller_principal_id=self.ctrl.pid),
-                  dict(controller_principal_id=self.ctrl.pid), dict(private_states={}),
-                  dict(private_states={str(guest.pid): {}})):
+                  dict(private_states={}), dict(private_states={str(guest.pid): {}})):
       self.api(guest, 'POST', publish, dict(static, **extra), 403)
+    self.api(guest, 'POST', publish, dict(static, controller_principal_id=self.ctrl.pid), 422)
     for batch in range(2):
       for i in range(5):
         item = self.api(guest, 'POST', upload, {'html': f'item {batch}-{i}'}, 201)

@@ -2183,7 +2183,7 @@
     });
     await step('senate: tabs hidden, Governance locked, nav groups shown', async () => {
       ok(q('.senate-tabs').hidden && q('#senate-servers').hidden && !q('#senate-governance').hidden, 'tabs hidden');
-      ok(qa('#gov-nav-list .gov-nav-group').map((el) => el.textContent).join() === 'Agent,Knowledge,Infrastructure,Rules', 'gov groups');
+      ok(qa('#gov-nav-list .gov-nav-group').map((el) => el.textContent).join() === 'Agent,Knowledge,Infrastructure,Spend,Rules', 'gov groups');
     });
   }
 

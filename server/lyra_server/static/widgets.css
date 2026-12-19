@@ -7,7 +7,13 @@
   background: color-mix(in srgb, var(--text) 2.5%, var(--card)); }
 .lw-card.is-collapsed .lw-head { border-bottom: 0; }
 .lw-head > .lw-i { flex: none; color: var(--muted); }
-.lw-title { font-size: .84rem; font-weight: 650; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lw-title { flex: 0 2 auto; font-size: .84rem; font-weight: 650; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Task #365: who authored a Guest widget. The title gives way first; the name may truncate, " · Guest" never does. */
+.lw-author { flex: 0 1 auto; display: inline-flex; min-width: 4.6em; max-width: 45%; overflow: hidden; font-size: .72rem;
+  color: var(--muted); white-space: nowrap; }   /* min-width: just " · Guest", so a long name truncates instead */
+.lw-author-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.lw-author-kind { flex: none; white-space: pre; }
+.lw-author[hidden] { display: none; }
 .lw-badge { flex: none; display: inline-flex; align-items: center; gap: .3rem; font-size: .7rem; font-weight: 650; padding: .05rem .5rem;
   border-radius: 999px; border: 1px solid var(--line-strong); color: var(--muted); line-height: 1.5; }
 .lw-badge.live { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
@@ -15,6 +21,18 @@
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
 .lw-badge.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
 .lw-badge.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, transparent); }
+/* Task #368: the widget's bot, "<label> (bot)", a quiet chip beside the Live badge that shortens before the title does. */
+.lw-bot { flex: 0 1 auto; min-width: 3.2em; max-width: 11em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: .7rem; font-weight: 600; line-height: 1.5; padding: .05rem .5rem; border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line-strong)); color: var(--text); background: var(--bg-2); }
+.lw-bot.is-offline { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+.lw-bot.is-expired { color: var(--muted); }
+.lw-bot[hidden] { display: none; }
+.lw-card.is-floating .lw-head { gap: .25rem; padding: .2rem .2rem .2rem .4rem; }
+.lw-card.is-floating .lw-bot, .lw-card.is-dock .lw-bot { min-width: 0; max-width: 5.5em; padding: .05rem .3rem; }
+.lw-card.is-floating:not(.is-dock) .lw-tool { width: 26px; height: 26px; min-height: 26px; }
+.lw-card.is-floating:not(.is-dock) .lw-tool.float.is-pill { width: auto; padding: 0 .45rem 0 .35rem; gap: .2rem; font-size: .74rem; }
+.lw-quiet { flex: none; font-size: .72rem; color: var(--muted); }
 .lw-private { flex: none; display: inline-flex; align-items: center; gap: .3rem; font-size: .72rem; font-weight: 600; color: var(--text);
   padding: .05rem .5rem .05rem .4rem; border-radius: 999px; background: var(--bg-2); line-height: 1.5; }
 .lw-private .lw-i { color: var(--muted); }
@@ -47,6 +65,11 @@
 .lw-body.is-msg { height: auto !important; min-height: 104px; display: grid; place-items: center; }
 .lw-frame { display: block; width: 100%; border: 0; background: transparent; transition: height 160ms ease; }
 .lw-frame:focus { outline: none; }
+/* Task #364 / #370: gate iframe pointer events while zoom modifier or Space/middle-drag pan is active (keep phone dock and active in-widget pan iframe interactive). */
+html.lw-zoom-armed .lw-card:not(.is-dock) .lw-frame,
+body.is-viewport-pan-ready .lw-card:not(.is-dock) .lw-frame,
+body.is-viewport-panning .lw-card:not(.is-dock):not(.is-lw-panning) .lw-frame,
+body.is-viewport-wheel-panning .lw-card:not(.is-dock) .lw-frame { pointer-events: none; }
 .lw-skel { height: 100%; min-height: 96px; background: linear-gradient(90deg, var(--line) 0 30%, color-mix(in srgb, var(--line) 40%, var(--card)) 50%, var(--line) 70% 100%);
   opacity: .45; }
 .lw-dead, .lw-trust { display: grid; justify-items: center; gap: .45rem; padding: 1rem; text-align: center; font-size: .86rem; max-width: 520px; }
@@ -54,8 +77,9 @@
 .lw-trust-sum { color: var(--text); }
 .lw-btns { display: flex; gap: .4rem; flex-wrap: wrap; justify-content: center; }
 .lw-run { font-weight: 650; }
-.lw-strip { display: flex; align-items: center; gap: .5rem; min-height: 32px; padding: .25rem .65rem; border-top: 1px solid var(--line);
+.lw-strip { flex: none; display: flex; align-items: center; flex-wrap: wrap; row-gap: .2rem; column-gap: .5rem; min-height: 32px; padding: .25rem .65rem; border-top: 1px solid var(--line);
   font-size: .78rem; color: var(--muted); }
+.lw-route { display: inline-flex; align-items: center; gap: .35rem; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .lw-strip .lw-i { flex: none; }
 .lw-strip .r { margin-left: auto; white-space: nowrap; }
 .lw-strip b { color: var(--text); font-weight: 600; }
@@ -83,9 +107,9 @@
 
 /* Full view: the same card in the top layer (Popover API), so its frame is never moved or reloaded. Task #356 Option A:
    a centred tall stage; widgets.js sizes the frame to the stage less the header and the live strip. */
-.lw-card.is-expanded { position: fixed; left: 50%; right: auto; top: 50%; transform: translate(-50%, -50%); z-index: 60; margin: 0;
+.lw-card.is-expanded { position: fixed; inset: 0; margin: auto; transform: none; z-index: 60;
   width: min(1400px, calc(100vw - 44px)); height: calc(100dvh - 48px); max-height: none; border-radius: 14px; box-shadow: var(--shadow-float);
-  inset-block-end: auto; padding: 0; color: var(--text); }
+  padding: 0; color: var(--text); }
 .lw-card.is-expanded::backdrop { background: var(--scrim); }
 .lw-card.is-expanded .lw-head { min-height: 48px; padding-left: .9rem; }
 .lw-card.is-expanded .lw-title { font-size: .98rem; }
@@ -104,7 +128,8 @@
   cursor: nwse-resize; touch-action: none;
   background: linear-gradient(135deg, transparent 52%, var(--line-strong) 52% 60%, transparent 60% 70%, var(--line-strong) 70% 78%, transparent 78%); }
 .lw-card.is-dock { border-width: 0 0 1px; border-radius: 0 0 12px 12px; }
-.lw-card.is-dock.is-min .lw-frame-box, .lw-card.is-dock.is-min .lw-strip, .lw-card.is-dock.is-min .lw-text { display: none; }
+.lw-card.is-dock.is-min .lw-frame-box, .lw-card.is-dock.is-min .lw-strip, .lw-card.is-dock.is-min .lw-text,
+.lw-card.is-dock.is-min .lw-edited { display: none; }
 .lw-card.is-dock.is-min .lw-head { border-bottom: 0; }
 .lw-dock-pad { padding-top: var(--lw-dock-h, 0px) !important; }
 .lw-card.has-menu { overflow: visible; }      /* R3: an open More menu is never clipped by a short card */
@@ -145,4 +170,144 @@
   .lw-tool { width: 36px; height: 36px; }
   .lw-card.is-expanded { inset: 0; transform: none; width: auto; height: auto; max-height: none; border-radius: 0; border: 0; }
   .lw-showall, .lw-act, .lw-jump, .lw-btns button, .lw-pin-unpin { min-height: 44px; }
+}
+
+/* Task #366: who last edited the state (one line, ellipsis, never wider than the card). */
+.lw-edited { flex: none; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: .2rem .65rem;
+  border-top: 1px solid var(--line); font-size: .74rem; color: var(--muted); }
+.lw-edited[hidden] { display: none; }
+.lw-card.is-collapsed .lw-edited { display: none; }
+
+/* Task #366: Collaborators and History dialogs. */
+.lw-dlg { width: min(34rem, calc(100vw - 1.5rem)); max-height: min(80vh, 44rem); padding: 0; border: 1px solid var(--line-strong);
+  border-radius: 12px; background: var(--card); color: var(--text); box-shadow: 0 18px 48px rgba(0,0,0,.35); overflow: hidden; }
+.lw-dlg[open] { display: flex; flex-direction: column; }
+.lw-dlg::backdrop { background: rgba(10, 14, 20, .45); }
+.lw-dlg-head { display: flex; align-items: flex-start; gap: .5rem; padding: .75rem .85rem .55rem; border-bottom: 1px solid var(--line); }
+.lw-dlg-titles { flex: 1; min-width: 0; }
+.lw-dlg-title { margin: 0; font-size: 1.02rem; font-weight: 650; }
+.lw-dlg-sub { margin: .15rem 0 0; font-size: .78rem; color: var(--muted); }
+.lw-dlg-x { flex: none; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px;
+  background: transparent; color: var(--muted); cursor: pointer; }
+.lw-dlg-x:hover { background: var(--hover); color: var(--text); }
+.lw-dlg-body { flex: 1; min-height: 0; overflow: auto; padding: .65rem .85rem; }
+.lw-dlg-foot { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: .5rem; padding: .6rem .85rem;
+  border-top: 1px solid var(--line); }
+.lw-dlg-err { flex: 1 1 100%; margin: 0; font-size: .8rem; color: var(--bad); }
+.lw-dlg-err[hidden], .lw-dlg-empty[hidden] { display: none; }
+.lw-dlg-empty { margin: .4rem 0; font-size: .84rem; color: var(--muted); }
+/* Task #368: Widget Bot dialog. */
+.lw-bot-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .3rem .9rem; margin: 0 0 .7rem; font-size: .85rem; }
+.lw-bot-facts dt { color: var(--muted); }
+.lw-bot-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.lw-bot-scopes { display: flex; flex-wrap: wrap; gap: .35rem; margin: 0 0 .6rem; }
+.lw-bot-scope { font-size: .74rem; font-weight: 600; padding: .1rem .55rem; border-radius: 999px; border: 1px solid var(--line-strong);
+  background: var(--bg-2); }
+.lw-bot-locked { margin: 0; font-size: .78rem; color: var(--muted); }
+.lw-collab-all { display: flex; align-items: center; gap: .5rem; min-height: 36px; font-size: .88rem; font-weight: 600; }
+.lw-dlg .lw-collab-everyone { flex: none; width: 16px; height: 16px; min-height: 0; margin: 0; padding: 0; accent-color: var(--accent); }
+.lw-collab-list { list-style: none; margin: .4rem 0 0; padding: 0; display: grid; gap: 1px; }
+.lw-collab-row { display: flex; align-items: center; gap: .6rem; min-height: 40px; padding: .3rem 0; border-top: 1px solid var(--line); }
+.lw-collab-who { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: .45rem; }
+.lw-collab-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .88rem; font-weight: 600; }
+.lw-collab-kind { font-size: .72rem; color: var(--muted); }
+.lw-collab-why { flex-basis: 100%; font-size: .74rem; color: var(--muted); }
+.lw-collab-row.is-off .lw-collab-name { color: var(--muted); }
+.lw-collab-effect { flex: none; min-height: 30px; font-size: .8rem; }
+.lw-collab-lock { flex: none; font-size: .76rem; color: var(--muted); }
+.lw-hist-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .1rem; }
+.lw-hist-item { padding: .45rem 0; border-top: 1px solid var(--line); }
+.lw-hist-item:first-child { border-top: 0; }
+.lw-hist-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .5rem; font-size: .82rem; }
+.lw-hist-who { font-weight: 650; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.lw-hist-kind { color: var(--muted); }
+.lw-hist-rev { font-size: .7rem; padding: 0 .4rem; border-radius: 999px; border: 1px solid var(--line-strong); color: var(--muted); }
+.lw-hist-when { margin-left: auto; font-size: .74rem; color: var(--muted); white-space: nowrap; }
+.lw-hist-fields { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .25rem; }
+.lw-hist-field { font-size: .7rem; padding: 0 .4rem; border-radius: 6px; background: var(--hover); color: var(--text); }
+.lw-hist-diff { margin: .25rem 0 0; padding-left: 1rem; font-size: .76rem; color: var(--muted); overflow-wrap: anywhere; }
+@media (pointer: coarse), (max-width: 767px) {
+  .lw-dlg-x { width: 44px; height: 44px; }
+  .lw-collab-all, .lw-collab-row { min-height: 44px; }
+  .lw-collab-effect, .lw-dlg .lyra-select .select-trigger, .lw-dlg-foot button, .lw-hist-more { min-height: 44px; }
+  .lw-dlg .lw-collab-everyone { width: 22px; height: 22px; }
+}
+
+/* Task #373: host-managed inline audio strip and per-device cache dialog. */
+.lw-audio-host { flex: none; border-top: 1px solid var(--line); background: color-mix(in srgb, var(--text) 2%, var(--card)); }
+.lw-audio-host[hidden], .lw-card.is-collapsed .lw-audio-host, .lw-card.is-dock.is-min .lw-audio-host { display: none; }
+.lw-audio { display: flex; flex-direction: column; gap: .35rem; padding: .5rem .65rem; min-width: 0; color: var(--text); }
+.lw-audio-top { display: flex; align-items: center; gap: .45rem; min-width: 0; }
+.lw-audio-top > .lw-i { flex: none; color: var(--muted); }
+.lw-audio-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .82rem; font-weight: 600; }
+.lw-audio-size { flex: none; font-size: .74rem; color: var(--muted); white-space: nowrap; }
+.lw-audio-more { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0;
+  border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; }
+.lw-audio-more:hover { background: var(--hover); color: var(--text); }
+.lw-audio-more:focus-visible, .lw-audio-btn:focus-visible, .lw-audio-seek:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.lw-audio-controls { display: flex; align-items: center; gap: .5rem; min-width: 0; flex-wrap: nowrap; }
+.lw-audio-btn { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: .3rem; min-height: 32px; padding: 0 .7rem;
+  border: 1px solid var(--line-strong); border-radius: 8px; background: var(--raised); color: var(--text); font: inherit; font-size: .8rem; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.lw-audio-btn:hover { background: color-mix(in srgb, var(--text) 6%, var(--raised)); }
+.lw-audio-primary { background: var(--btn-primary-bg); border-color: var(--btn-primary-border); color: var(--accent); }
+.lw-audio-play { width: 34px; padding: 0; }
+.lw-audio-seek { flex: 1 1 auto; min-width: 60px; height: 28px; margin: 0; accent-color: var(--accent); cursor: pointer; background: transparent; }
+.lw-audio-time { flex: none; font-size: .74rem; color: var(--muted); white-space: nowrap; }
+.lw-audio-bar { flex: 1 1 auto; min-width: 64px; height: 6px; border-radius: 999px; background: var(--bg-2); overflow: hidden; border: 1px solid var(--line); }
+.lw-audio-bar-fill { height: 100%; width: 0%; background: var(--accent); transition: width .12s linear; }
+.lw-audio-bar.is-indeterminate .lw-audio-bar-fill { width: 38%; animation: lw-audio-slide 1.2s ease-in-out infinite; }
+@keyframes lw-audio-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(280%); } }
+.lw-audio-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .78rem; color: var(--muted); }
+.lw-audio-meta.is-warn { color: var(--warn); }
+.lw-audio-meta.is-bad { color: var(--bad); }
+.lw-audio-notice { margin: 0; font-size: .74rem; color: var(--muted); line-height: 1.35; }
+.lw-audio-sub { font-size: .72rem; color: var(--muted); line-height: 1.3; }
+.lw-audio[data-audio-state="cached"] .lw-audio-sub { color: var(--ok); }
+.lw-audio[data-audio-state="storage_unavailable"] .lw-audio-sub { color: var(--warn); }
+.lw-audio-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .2rem; }
+.lw-audio-row { display: flex; align-items: center; gap: .6rem; min-height: 40px; padding: .35rem 0; border-top: 1px solid var(--line); }
+.lw-audio-row:first-child { border-top: 0; }
+.lw-audio-row-meta { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: .1rem; }
+.lw-audio-row-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .86rem; font-weight: 600; }
+.lw-audio-row-size { font-size: .74rem; color: var(--muted); }
+.lw-audio-rm { flex: none; min-height: 32px; }
+@media (prefers-reduced-motion: reduce) { .lw-audio-bar-fill { transition: none; } .lw-audio-bar.is-indeterminate .lw-audio-bar-fill { animation: none; width: 50%; transform: none; } }
+@media (pointer: coarse), (max-width: 640px) {
+  .lw-audio { padding: .5rem; }
+  .lw-audio-more { width: 44px; height: 44px; }
+  .lw-audio-btn, .lw-audio-play, .lw-audio-seek, .lw-audio-rm, .lw-audio-rm-all { min-height: 44px; }
+  .lw-audio-play { width: 44px; }
+}
+
+/* Task #377 Stage 2: persistent #widget-stage inside #main (inherits #main viewport zoom once), fallback inline anchor,
+   minimized state, and explicit close chooser dialog. */
+.lw-stage { position: fixed; inset: 0; z-index: 40; pointer-events: none; overflow: visible; isolation: isolate; }
+.lw-stage > .lw-card.is-staged { position: absolute; margin: 0; pointer-events: auto; z-index: 1; }
+.lw-stage > .lw-card.is-staged.is-floating { position: absolute; inset: auto; margin: 0; padding: 0; border-radius: 12px;
+  box-shadow: var(--shadow-float); color: var(--text); transform: none; max-height: none; }
+.lw-stage > .lw-card.is-staged.is-dock { border-width: 0 0 1px; border-radius: 0 0 12px 12px; }
+.lw-stage > .lw-card.is-staged.has-menu { z-index: 20 !important; }
+.lw-stage > .lw-card.is-staged.is-expanded { position: fixed; inset: 0; margin: auto; z-index: 60;
+  width: min(1400px, calc(100vw - 44px)); height: calc(100dvh - 48px); max-height: none; border-radius: 14px; }
+.lw-card.is-staged.is-minimized { display: none !important; pointer-events: none !important; }
+.lw-inline-anchor { margin-top: .35rem; min-height: 96px; pointer-events: none; }
+.lw-stage > .lw-card.is-stage-inline { position: absolute; margin: 0; pointer-events: auto; z-index: 1; }
+.lw-card.is-stage-inline.is-clipped-out { visibility: hidden; pointer-events: none; }
+.lw-card.is-stage-inline.has-menu { z-index: 20 !important; }
+.lw-atrium-held { padding: 0 .75rem; }
+.lw-chooser-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .25rem; }
+.lw-chooser-row { display: flex; align-items: center; gap: .6rem; min-height: 44px; padding: .45rem .55rem;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--bg-2); }
+.lw-chooser-meta { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .45rem; }
+.lw-chooser-title { font-size: .88rem; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lw-chooser-chip { flex: none; font-size: .7rem; font-weight: 600; padding: .05rem .45rem; border-radius: 999px;
+  border: 1px solid var(--line-strong); color: var(--muted); background: var(--card); }
+.lw-chooser-chip.is-audio { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+.lw-chooser-close { flex: none; min-height: 32px; }
+@media (max-width: 640px) {
+  .lw-stage > .lw-card.is-staged.is-expanded { inset: 0; width: auto; height: auto; border-radius: 0; }
+}
+@media (pointer: coarse), (max-width: 767px) {
+  .lw-chooser-close { min-height: 44px; }
+  .lw-card.is-floating.is-dock .lw-tool { width: 36px; height: 36px; min-height: 36px; }
 }

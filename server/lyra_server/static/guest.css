@@ -266,3 +266,31 @@
   .guest-token-close, .guest-token-switch, .guest-token-controls button, .guest-token-copy-row button,
   .guest-token-reveal-actions button { height: auto; min-height: 44px; }
 }
+
+/* Task #365: per-project and per-task wake, the invite's live-widget switch, the effective summary. */
+.grant-wake { display: flex; flex-direction: column; align-items: flex-end; gap: .2rem; max-width: 100%; }
+.grant-wake-select { font-size: .74rem; min-height: 28px; padding: .1rem .35rem; max-width: 11rem; }
+.grant-agents { max-width: 14rem; font-size: .74rem; }
+.grant-agents-sum { cursor: pointer; color: var(--accent); text-align: right; list-style-position: inside; }
+.grant-agents-list { display: grid; gap: .15rem; margin-top: .25rem; padding: .35rem .45rem; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--card); max-height: 12rem; overflow: auto; text-align: left; }
+.grant-agents-list .grant-check { display: flex; align-items: center; gap: .35rem; min-width: 0; }
+.grant-agents-list .grant-check span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.guest-live-check { display: inline-flex; align-items: center; gap: .4rem; margin: .1rem 0 .5rem; font-size: .86rem; }
+.guest-live-reason { font-size: .78rem; }
+.guest-effective-list { margin: 0; padding-left: 1.1rem; display: grid; gap: .15rem; }
+/* Task #366: widget edit scope beside the wake control (a project checkbox, a task select). */
+.grant-edit { display: flex; justify-content: flex-end; max-width: 100%; }
+.grant-edit-check { display: inline-flex; align-items: center; gap: .3rem; font-size: .74rem; color: var(--muted); cursor: pointer; }
+.grant-edit-select { font-size: .74rem; min-height: 28px; padding: .1rem .35rem; max-width: 11rem; }
+.guest-token-edit { margin-top: .35rem; }
+@media (pointer: coarse), (max-width: 959px) {
+  .grant-wake-select { min-height: 44px; font-size: .86rem; max-width: 100%; }
+  .grant-agents-sum { min-height: 44px; display: flex; align-items: center; justify-content: flex-end; }
+  .grant-picker .grant-agents-list label.grant-check { min-height: 44px; }
+  .guest-live-check { min-height: 44px; }
+  .grant-edit-select { min-height: 44px; font-size: .86rem; max-width: 100%; }
+  .grant-picker .grant-edit .grant-edit-check { min-height: 44px; font-size: .82rem; }
+}
+.guest-token-live { margin: .15rem 0 0; font-size: .82rem; font-weight: 600; color: var(--text); }
+.guest-token-live small { display: block; font-weight: 400; color: var(--muted); }

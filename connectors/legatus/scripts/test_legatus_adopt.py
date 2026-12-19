@@ -203,8 +203,9 @@ class Adoption(Isolated, fixture.ServerCase):
             self.assertEqual(session.adapter.env["LYRA_LINK_STATE_DIR"], str(identity.cli_root(self.handle)))
             self.assertEqual(session.presence(True, False)["capabilities"],
                              {"images": True, "files": False, "steer": True, "hook_repair": True,
-                              "system_sender": True, "guest_turns": False, "guest_tool_mode": "none",
-                              "guest_widget_actions": False})
+                              "system_sender": True, "host_config_v1": True, "guest_turns": False,
+                              "guest_tool_mode": "none", "guest_widget_actions": False,
+                              "widget_bot_wakes_v1": False})
         asyncio.run(inspect())
         bad = dict(item, sha256="0" * 64)
         self.assertEqual(attachments.receive(Client(self.base, self.agent_client.token), self.workspace, self.handle,

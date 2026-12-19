@@ -3675,6 +3675,13 @@
     ['hooks-admin.js', 'hooks-admin.css'].forEach(file => assert.ok(lazy.assetUrl(file).includes('?v=')));
   });
 
+  test('dom: widget-p2p bundle is versioned and stays off the idle path', function () {
+    const lazy = window.LyraLazy;
+    assert.ok(lazy.BUNDLES.includes('widget-p2p'));
+    assert.eq(lazy.IDLE_PREFETCH.includes('widget-p2p'), false);
+    assert.ok(lazy.assetUrl('widget-p2p.js').includes('?v='));
+  });
+
   test('dom lazy + katex upgradeMath: CSP-safe version-skew guard and in-place math upgrade', function () {
     var LZ = window.LyraLazy;
     var MD = window.LyraMarkdown;
@@ -6745,5 +6752,290 @@
     }
     await runInPlatformFrame('MacIntel');
     await runInPlatformFrame('Linux x86_64');
+  });
+
+  test('dom viewport-zoom Task #370: external pan hooks and floating vs dock top-layer scaling', async function () {
+    var frame = document.createElement('iframe');
+    frame.style.cssText = 'position:fixed;inset:0 auto auto 0;width:1280px;height:800px;border:0';
+    stage().append(frame);
+    var win = frame.contentWindow, doc = frame.contentDocument;
+    var load = function (tag, url) {
+      return new Promise(function (resolve, reject) {
+        var el = doc.createElement(tag);
+        if (tag === 'link') { el.rel = 'stylesheet'; el.href = url; }
+        else { el.src = url; }
+        el.onload = resolve;
+        el.onerror = reject;
+        doc.head.appendChild(el);
+      });
+    };
+    var vz = null;
+    try {
+      await load('link', '/lyra_server/static/viewport-zoom.css');
+      await load('script', '/lyra_server/static/viewport-zoom.js');
+      var main = doc.createElement('main');
+      main.id = 'main';
+      main.style.cssText = 'width:1280px;height:800px;position:relative';
+      var hud = doc.createElement('div'); hud.id = 'zoom-hud'; hud.hidden = true;
+      var pct = doc.createElement('span'); pct.id = 'zoom-hud-pct'; pct.textContent = '100%';
+      var rst = doc.createElement('button'); rst.id = 'zoom-hud-reset'; rst.type = 'button'; rst.textContent = 'Reset';
+      var stEl = doc.createElement('span'); stEl.id = 'zoom-hud-status';
+      hud.append(pct, rst, stEl);
+      var floatCard = doc.createElement('div');
+      floatCard.className = 'lw-card is-floating';
+      floatCard.style.cssText = 'position:fixed;left:400px;top:200px;width:360px;height:240px';
+      floatCard.popover = 'manual';
+      var dockCard = doc.createElement('div');
+      dockCard.className = 'lw-card is-floating is-dock';
+      dockCard.style.cssText = 'position:fixed;left:0;top:0;width:1280px;height:180px';
+      dockCard.popover = 'manual';
+      doc.body.append(main, hud, floatCard, dockCard);
+      if (typeof floatCard.showPopover === 'function') floatCard.showPopover();
+      if (typeof dockCard.showPopover === 'function') dockCard.showPopover();
+
+      var endCalls = [];
+      vz = win.LyraViewportZoom.create({ target: main, hud: hud, pctEl: pct, resetBtn: rst, statusEl: stEl });
+
+      // Cannot start external pan at 100%.
+      assert.eq(vz.beginExternalPan(function (c) { endCalls.push(c); }), false, 'no external pan at 100%');
+
+      // Zoom ~2x around center; desktop floating scales, dock stays untouched.
+      main.dispatchEvent(new win.WheelEvent('wheel', { altKey: true, deltaY: -300, clientX: 640, clientY: 400, bubbles: true, cancelable: true }));
+      assert.ok(vz.isZoomed(), 'zoomed in');
+      assert.ok(!!floatCard.style.transform && floatCard.style.transform !== 'none', 'floating card scaled');
+      assert.eq(dockCard.style.transform, '', 'dock card stays unscaled');
+
+      // Task #377 Stage 2: staged and minimized floating cards inside #main > #widget-stage inherit #main transform once
+      // and MUST be excluded from separate top-layer scaling.
+      var wstage = doc.createElement('div');
+      wstage.id = 'widget-stage';
+      wstage.className = 'lw-stage';
+      var stagedCard = doc.createElement('div');
+      stagedCard.className = 'lw-card is-floating is-staged';
+      stagedCard.style.cssText = 'position:absolute;left:200px;top:160px;width:360px;height:240px';
+      var minCard = doc.createElement('div');
+      minCard.className = 'lw-card is-floating is-staged is-minimized';
+      var expCard = doc.createElement('div');
+      expCard.className = 'lw-card is-expanded is-staged';
+      expCard.style.cssText = 'position:fixed;inset:0;width:600px;height:400px';
+      expCard.popover = 'manual';
+      wstage.append(stagedCard, minCard, expCard);
+      main.append(wstage);
+      if (typeof expCard.showPopover === 'function') expCard.showPopover();
+      vz.syncTopLayer();
+      assert.eq(stagedCard.style.transform, '', 'staged float excluded from top-layer transform');
+      assert.eq(minCard.style.transform, '', 'minimized staged float excluded from top-layer transform');
+      assert.ok(!!expCard.style.transform && expCard.style.transform !== 'none', 'expanded staged popover stays top-layer zoomed');
+      if (typeof expCard.hidePopover === 'function') expCard.hidePopover();
+      wstage.remove();
+      vz.syncTopLayer();
+
+      // Stationary <5px external pan does not set is-viewport-panning or move viewport.
+      var st0 = vz.getState();
+      assert.eq(vz.beginExternalPan(function (c) { endCalls.push(c); }), true);
+      assert.eq(vz.moveExternalPan(2, 2), false, '<5px ignored');
+      assert.eq(doc.body.classList.contains('is-viewport-panning'), false, '<5px no grabbing state');
+      assert.eq(vz.isPanning(), false);
+      assert.eq(vz.endExternalPan(false), true);
+      assert.deep(endCalls, [false]);
+      assert.deep(vz.getState(), st0);
+
+      // >=5px external pan moves viewport, clamps, toggles is-viewport-panning, and settles to 2D after 120ms.
+      endCalls = [];
+      assert.eq(vz.beginExternalPan(function (c) { endCalls.push(c); }), true);
+      assert.eq(vz.moveExternalPan(-40, -30), true);
+      assert.ok(doc.body.classList.contains('is-viewport-panning'));
+      assert.eq(vz.isPanning(), true);
+      var st1 = vz.getState();
+      assert.ok(Math.abs(st1.tx - (st0.tx - 40)) < 0.01 && Math.abs(st1.ty - (st0.ty - 30)) < 0.01, 'external pan delta applied');
+      assert.ok(main.style.transform.indexOf('translate3d(') === 0, '3D while panning');
+      assert.eq(vz.endExternalPan(false), true);
+      assert.deep(endCalls, [false]);
+      assert.eq(doc.body.classList.contains('is-viewport-panning'), false);
+      await new Promise(function (r) { setTimeout(r, 170); });
+      assert.ok(main.style.transform.indexOf('translate(') === 0, 'settled to 2D matrix');
+
+      // Reset cancels active external pan cleanly.
+      endCalls = [];
+      assert.eq(vz.beginExternalPan(function (c) { endCalls.push(c); }), true);
+      assert.eq(vz.moveExternalPan(20, 15), true);
+      vz.reset();
+      assert.deep(endCalls, [true], 'reset cancels external pan');
+      assert.eq(doc.body.classList.contains('is-viewport-panning'), false);
+      assert.eq(floatCard.style.transform, '', 'reset clears floating card transform');
+
+      // Excluded modal (dialog.is-gantt showModal()) cancels active external pan immediately and blocks resume.
+      main.dispatchEvent(new win.WheelEvent('wheel', { altKey: true, deltaY: -300, clientX: 640, clientY: 400, bubbles: true, cancelable: true }));
+      assert.ok(vz.isZoomed(), 're-zoomed for modal cancel test');
+      endCalls = [];
+      assert.eq(vz.beginExternalPan(function (c) { endCalls.push(c); }), true);
+      assert.eq(vz.moveExternalPan(-30, -25), true);
+      assert.ok(doc.body.classList.contains('is-viewport-panning'));
+      var gantt = doc.createElement('dialog');
+      gantt.className = 'is-gantt';
+      doc.body.appendChild(gantt);
+      if (typeof gantt.showModal === 'function') gantt.showModal();
+      else gantt.open = true;
+      vz.syncTopLayer();
+      assert.deep(endCalls, [true], 'excluded modal cancels external pan immediately');
+      assert.eq(doc.body.classList.contains('is-viewport-panning'), false);
+      assert.eq(vz.isPanning(), false);
+      var stModal = vz.getState();
+      assert.eq(vz.moveExternalPan(-60, -50), false, 'no move while excluded modal open');
+      assert.deep(vz.getState(), stModal);
+      if (typeof gantt.close === 'function') gantt.close();
+      gantt.remove();
+      vz.syncTopLayer();
+      assert.eq(vz.moveExternalPan(-60, -50), false, 'no resume after excluded modal closes without new press');
+      assert.deep(vz.getState(), stModal);
+
+      // Parent-window fallback release cleanup for external pan (under-threshold and moved).
+      var assertWheelUnblocked = function (label) {
+        var plain = new win.WheelEvent('wheel', { deltaY: 60, clientX: 640, clientY: 400, bubbles: true, cancelable: true });
+        main.dispatchEvent(plain);
+        assert.eq(plain.defaultPrevented, false, label + ': plain wheel unblocked');
+        var sb = vz.getState();
+        win.dispatchEvent(new win.KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+        var spw = new win.WheelEvent('wheel', { deltaX: 24, deltaY: 24, clientX: 640, clientY: 400, bubbles: true, cancelable: true });
+        main.dispatchEvent(spw);
+        assert.eq(spw.defaultPrevented, true, label + ': Space+wheel captured');
+        var sa = vz.getState();
+        assert.ok(sa.tx !== sb.tx || sa.ty !== sb.ty, label + ': Space+wheel pans');
+        win.dispatchEvent(new win.KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+      };
+
+      // button:0 pointerup must NOT cancel active middle-button external pan.
+      endCalls = [];
+      assert.eq(vz.beginExternalPan(function (c) { endCalls.push(c); }), true);
+      win.dispatchEvent(new win.PointerEvent('pointerup', { button: 0, bubbles: true, cancelable: true }));
+      assert.deep(endCalls, [], 'left pointerup ignores middle external pan');
+      // Under-threshold parent pointerup (button:1) cancels external pan cleanly.
+      win.dispatchEvent(new win.PointerEvent('pointerup', { button: 1, bubbles: true, cancelable: true }));
+      assert.deep(endCalls, [true], 'parent pointerup(button:1) cancels under-threshold external pan');
+      assert.eq(doc.body.classList.contains('is-viewport-panning'), false);
+      assert.eq(vz.isPanning(), false);
+      assertWheelUnblocked('pointerup');
+
+      // Moved external pan cancelled by mouseup(button:1), pointercancel, and pointerdown(button:0).
+      [
+        ['mouseup', function () { win.dispatchEvent(new win.MouseEvent('mouseup', { button: 1, bubbles: true, cancelable: true })); }],
+        ['pointercancel', function () { win.dispatchEvent(new win.PointerEvent('pointercancel', { button: 1, bubbles: true, cancelable: true })); }],
+        ['pointerdown', function () { win.dispatchEvent(new win.PointerEvent('pointerdown', { button: 0, bubbles: true, cancelable: true })); }],
+      ].forEach(function (pair) {
+        endCalls = [];
+        assert.eq(vz.beginExternalPan(function (c) { endCalls.push(c); }), true);
+        assert.eq(vz.moveExternalPan(-20, -15), true);
+        assert.ok(doc.body.classList.contains('is-viewport-panning'));
+        pair[1]();
+        assert.deep(endCalls, [true], pair[0] + ' cancels moved external pan');
+        assert.eq(doc.body.classList.contains('is-viewport-panning'), false);
+        assert.eq(vz.isPanning(), false);
+        assertWheelUnblocked(pair[0]);
+      });
+    } finally {
+      if (vz) vz.destroy();
+    }
+  });
+
+  test('dom atrium: longpress exclusion, CSP-clean tiles, Light/Dark rims and focus-safe unmount', async function () {
+    const frame = document.createElement('iframe');
+    frame.style.cssText = 'position:fixed;inset:0 auto auto 0;width:1280px;height:600px;border:0';
+    stage().append(frame);
+    const win = frame.contentWindow, doc = frame.contentDocument;
+    function load(el) {
+      return new Promise((resolve, reject) => {
+        el.onload = resolve;
+        el.onerror = reject;
+        doc.head.append(el);
+      });
+    }
+    try {
+      const appCss = doc.createElement('link');
+      appCss.rel = 'stylesheet';
+      appCss.href = '/lyra_server/static/app.css';
+      const atCss = doc.createElement('link');
+      atCss.rel = 'stylesheet';
+      atCss.href = '/lyra_server/static/atrium.css';
+      const lpJs = doc.createElement('script');
+      lpJs.src = '/lyra_server/static/longpress.js';
+      const atJs = doc.createElement('script');
+      atJs.src = '/lyra_server/static/atrium.js';
+      await load(appCss);
+      await load(atCss);
+      await load(lpJs);
+      await load(atJs);
+
+      const sel = win.LyraLongPress.EXCLUDED_SELECTOR || '';
+      assert.ok(sel.includes('.atrium-bar') && sel.includes('.atrium-bar *') && sel.includes('.atrium-pop') && sel.includes('.atrium-pop *'), 'longpress excludes Atrium');
+
+      const main = doc.createElement('div');
+      main.id = 'main';
+      const header = doc.createElement('header');
+      header.className = 'topbar';
+      const qs = doc.createElement('button');
+      qs.id = 'qs-open';
+      qs.type = 'button';
+      qs.textContent = 'Search';
+      header.append(qs);
+      main.append(header);
+      doc.body.append(main);
+
+      const cspHits = [];
+      doc.addEventListener('securitypolicyviolation', (e) => cspHits.push(e.violatedDirective));
+
+      const data = {
+        rev: 1,
+        order: [{ kind: 'folder', id: 10 }, { kind: 'item', id: 2 }],
+        folders: [{ id: 10, name: 'Lab', locked: false, created_by: 1, item_ids: [1], item_count: 1 }],
+        items: [
+          { id: 1, widget_message_id: 101, conversation_id: 5, label: 'Notes', effective_label: 'Notes', icon_ref: 'glyph:note:sage', locked: false, folder_id: 10, pinned_by: 1, widget: { mode: 'live', ended: false, guest_written: false, title: 'Notes' } },
+          { id: 2, widget_message_id: 102, conversation_id: 5, label: 'Slate', effective_label: 'Slate', icon_ref: 'glyph:code:ink', locked: false, folder_id: null, pinned_by: 1, widget: { mode: 'live', ended: false, guest_written: true, title: 'Slate' } },
+        ],
+      };
+      const ui = win.LyraAtrium.create({
+        document: doc,
+        api: () => Promise.resolve(data),
+        toast: () => {},
+        isPhone: () => false,
+        viewer: () => ({ id: 1 }),
+        role: () => 'owner',
+        jump: () => {},
+        ensureWidgets: () => Promise.resolve(null),
+        getWidgets: () => null,
+      });
+      await ui.fetchLayout();
+      const bar = doc.getElementById('atrium-bar');
+      assert.ok(bar && bar.nextElementSibling === qs, 'bar inserted before #qs-open');
+      assert.ok(doc.getElementById('atrium-live'), 'live region mounted outside bar');
+      assert.ok(!bar.contains(doc.getElementById('atrium-live')), 'live region is outside bar');
+
+      // Light theme computed colors and rims.
+      doc.documentElement.dataset.theme = 'light';
+      const tile = bar.querySelector('[data-at-item="2"] .atrium-tile');
+      const fTile = bar.querySelector('[data-at-folder="10"] .atrium-tile.is-folder');
+      assert.ok(win.getComputedStyle(tile).boxShadow.includes('0.05'), 'light tile hairline 0.05: ' + win.getComputedStyle(tile).boxShadow);
+      assert.eq(win.getComputedStyle(fTile).backgroundColor, 'rgb(228, 230, 234)', 'light folder shell #E4E6EA');
+      assert.ok(win.getComputedStyle(fTile).boxShadow.includes('0.16'), 'light folder rim 0.16');
+
+      // Dark theme computed colors and rims (disable CSS transition for virtual-time headless check).
+      tile.style.transition = 'none';
+      fTile.style.transition = 'none';
+      doc.documentElement.dataset.theme = 'dark';
+      void tile.offsetWidth;
+      assert.ok(win.getComputedStyle(tile).boxShadow.includes('0.18'), 'dark tile rim 0.18: ' + win.getComputedStyle(tile).boxShadow);
+      assert.eq(win.getComputedStyle(fTile).backgroundColor, 'rgb(58, 61, 68)', 'dark folder shell #3A3D44');
+      assert.ok(win.getComputedStyle(fTile).boxShadow.includes('0.24'), 'dark folder rim 0.24');
+
+      // Reset while focused inside bar restores focus to #qs-open and removes bar + live region.
+      bar.querySelector('[data-at-item="2"]').focus();
+      ui.reset();
+      assert.eq(doc.getElementById('atrium-bar'), null, 'bar removed on reset');
+      assert.eq(doc.getElementById('atrium-live'), null, 'live region removed on reset');
+      assert.eq(doc.activeElement, qs, 'focus restored to #qs-open');
+      assert.deep(cspHits, [], 'zero CSP violations');
+      ui.destroy();
+    } finally {
+      frame.remove();
+    }
   });
 })();

@@ -390,3 +390,78 @@ button.senate-count:hover, .senate-count[aria-expanded="true"] { box-shadow: 0 0
   .connect-prompt { max-height: 9rem; font-size: .75rem; }
   .code-card .invite-actions { gap: .4rem .5rem; }
 }
+
+/* Task #371: Agent control filter bar, cross-link context strip, host chips, and configuration pills */
+.control-ctx { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .45rem .75rem;
+  margin-bottom: .55rem; padding: .45rem .7rem; border-radius: 9px; background: var(--info-wash);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); font-size: .8rem; }
+.control-ctx[hidden] { display: none; }
+.control-ctx-left { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; min-width: 0; }
+.control-filter-chip { display: inline-flex; align-items: center; gap: .25rem; padding: .12rem .25rem .12rem .55rem;
+  border-radius: var(--r-pill); border: 1px solid color-mix(in srgb, var(--accent) 38%, transparent);
+  background: var(--card); color: var(--accent); font-size: .76rem; font-weight: 600; }
+.control-chip-x { min-width: 22px; min-height: 22px; padding: 0 .3rem; border: 0; border-radius: var(--r-pill);
+  background: transparent; color: inherit; font-weight: 700; line-height: 1; cursor: pointer; }
+.control-chip-x:hover { background: var(--hover); }
+.control-back-btn { min-height: 28px; padding: .18rem .6rem; font-size: .78rem; white-space: nowrap; }
+
+.control-filters { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .55rem; margin-bottom: .6rem;
+  padding: .5rem .65rem; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.control-filters[hidden] { display: none; }
+.control-search { flex: 1 1 11rem; min-width: 8rem; min-height: 32px; height: 32px; font-size: .82rem; }
+.control-filters .lyra-select { flex: 0 1 auto; max-width: 13rem; }
+.control-att-btn { flex: none; min-height: 32px; padding: .2rem .65rem; font-size: .8rem; white-space: nowrap; }
+.control-att-btn[aria-pressed="true"] { background: var(--btn-primary-bg); border-color: var(--btn-primary-border); color: var(--accent); }
+.control-count { margin-left: auto; font-size: .78rem; white-space: nowrap; }
+.control-empty { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem;
+  padding: .65rem .75rem; border: 1px solid var(--line); border-radius: 10px; background: var(--card); font-size: .84rem; }
+
+#senate-control .control-row {
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 6.2rem) minmax(0, 7.2rem) minmax(0, 1.05fr) minmax(0, 1.25fr) auto;
+}
+#senate-control.no-cfg .control-row {
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 7rem) minmax(0, 8.5rem) minmax(0, 1.3fr) auto;
+}
+.control-sub { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .4rem; min-width: 0; }
+.control-host-chip { display: inline-flex; align-items: center; padding: 0 .42rem; border-radius: var(--r-pill);
+  border: 1px solid var(--line); background: var(--bg-2); color: var(--muted); font-size: .7rem; font-weight: 600;
+  line-height: 1.5; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.control-host-chip.is-mcp { border-style: dashed; }
+.control-cfg { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .4rem; min-width: 0; }
+.control-cfg-dash { padding: 0 .35rem; font-weight: 600; }
+.control-cfg-loading { font-size: .78rem; }
+#senate-control button.conn-cfg-btn { min-height: 26px; padding: .12rem .55rem; font-size: .74rem; font-weight: 600;
+  cursor: pointer; white-space: nowrap; transition: box-shadow .12s ease; }
+#senate-control button.conn-cfg-btn:hover,
+#senate-control button.conn-cfg-btn[aria-expanded="true"] {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+@media (max-width: 900px) {
+  #senate-control .control-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "who btn" "status status" "consumer consumer" "wake wake" "cfg cfg";
+  }
+  #senate-control.no-cfg .control-row {
+    grid-template-areas: "who btn" "status status" "consumer consumer" "wake wake";
+  }
+  #senate-control .control-who { grid-area: who; }
+  #senate-control .control-act { grid-area: btn; }
+  #senate-control .control-status { grid-area: status; }
+  #senate-control .control-consumer { grid-area: consumer; }
+  #senate-control .control-wake { grid-area: wake; }
+  #senate-control .control-cfg { grid-area: cfg; }
+}
+@media (max-width: 599px) {
+  .control-filters { flex-direction: column; align-items: stretch; }
+  .control-search { flex: 0 0 auto; }
+  .control-search, .control-filters .lyra-select, .control-att-btn, .control-back-btn { width: 100%; max-width: none; min-height: 44px; height: auto; }
+  .control-filters .lyra-select[data-size="compact"] .select-trigger,
+  .control-filters .select-trigger,
+  .control-filters .lyra-select[data-size="compact"] select,
+  .control-filters select { min-height: 44px; height: auto; width: 100%; }
+  .control-chip-x { min-width: 44px; min-height: 44px; }
+  .control-empty button { min-height: 44px; min-width: 44px; }
+  .control-count { margin-left: 0; }
+  #senate-control button.conn-cfg-btn,
+  #senate-control .control-row .wake-btn { min-height: 44px; min-width: 44px; padding: .25rem .75rem; font-size: .8rem; }
+}

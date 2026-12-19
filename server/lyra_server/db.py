@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 49
+SCHEMA_VERSION = 55
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -365,7 +365,7 @@ class Database:
           'BEGIN;' + _schema_sql() + POOLS_ACCOUNT_KEY_INDEX_SQL + ';' +
           DELIVERY_ATTEMPTS_MSG_INDEX_SQL + ';' +
           MESSAGES_COMMENT_INDEXES_SQL + _seed_hooks_sql() + _seed_handoff_rule_sql() +
-          f"INSERT INTO meta VALUES ('schema_version', '{SCHEMA_VERSION}'); COMMIT;"
+          f"PRAGMA user_version={SCHEMA_VERSION}; INSERT INTO meta VALUES ('schema_version', '{SCHEMA_VERSION}'); COMMIT;"
         )
         with self.tx() as c:
           # The Lyra system principal is not created here: on a fresh database it would take id 1, which belongs
@@ -893,6 +893,24 @@ COMMIT;""")
       if v < 49:
         self._migrate_v49()
         v = 49
+      if v < 50:
+        self._migrate_v50()
+        v = 50
+      if v < 51:
+        self._migrate_v51()
+        v = 51
+      if v < 52:
+        self._migrate_v52()
+        v = 52
+      if v < 53:
+        self._migrate_v53()
+        v = 53
+      if v < 54:
+        self._migrate_v54()
+        v = 54
+      if v < 55:
+        self._migrate_v55()
+        v = 55
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1029,6 +1047,167 @@ COMMIT;""")
           c.execute(statement)
       migrate_guest_origins(c, now, shell_days)
       c.execute("UPDATE meta SET value='45' WHERE key='schema_version'")
+
+  def _migrate_v55(self):
+    """Task #377: Atrium widget launcher folders, pinned items, append-only audit, and atrium_rev."""
+    ddl = _schema_sql().split('-- Atrium v55 begin', 1)[1].split('-- Atrium v55 end', 1)[0]
+    steps = [
+      'BEGIN IMMEDIATE;',
+      ddl,
+      "PRAGMA user_version=55; UPDATE meta SET value='55' WHERE key='schema_version'; COMMIT;",
+    ]
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      self.conn.rollback()
+      raise
+
+  def _migrate_v54(self):
+    """Task #373: Widget P2P audio assets, audio_source bot scope, and allow_guest_audio toggle."""
+    ddl = _schema_sql().split('-- Widget audio v54 begin', 1)[1].split('-- Widget audio v54 end', 1)[0]
+    bt_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(widget_bot_tokens)')}
+    ws_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(widget_states)')}
+    steps = ['BEGIN IMMEDIATE;']
+    if 'scope_audio_source' not in bt_cols:
+      steps.append(
+        'ALTER TABLE widget_bot_tokens ADD COLUMN scope_audio_source '
+        'INTEGER NOT NULL DEFAULT 0 CHECK (scope_audio_source IN (0, 1));'
+      )
+    if 'allow_guest_audio' not in ws_cols:
+      steps.append(
+        'ALTER TABLE widget_states ADD COLUMN allow_guest_audio '
+        'INTEGER NOT NULL DEFAULT 0 CHECK (allow_guest_audio IN (0, 1));'
+      )
+    steps.append(ddl)
+    steps.append("PRAGMA user_version=54; UPDATE meta SET value='54' WHERE key='schema_version'; COMMIT;")
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      self.conn.rollback()
+      raise
+
+  def _migrate_v53(self):
+    """Task #369: Read-only connector_host_config table bound to connector_instance_id."""
+    ddl = _schema_sql().split('-- Connector host config v53 begin', 1)[1].split('-- Connector host config v53 end', 1)[0]
+    steps = ['BEGIN IMMEDIATE;', ddl, "PRAGMA user_version=53; UPDATE meta SET value='53' WHERE key='schema_version'; COMMIT;"]
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      self.conn.rollback()
+      raise
+
+  def _migrate_v52(self):
+    """Task #368: Ephemeral widget bot tokens, checkpoints, wakes, events, quiet actions, and bot attribution."""
+    schema = _schema_sql()
+    ddl_tables = schema.split('-- Widget bots v52 begin', 1)[1].split('-- Widget bots v52 end', 1)[0]
+    ddl_indexes = schema.split('-- Widget bots v52 indexes begin', 1)[1].split('-- Widget bots v52 indexes end', 1)[0]
+    steps = ['BEGIN IMMEDIATE;', ddl_tables]
+    alters = (
+      ('widget_states', 'quiet_actions INTEGER NOT NULL DEFAULT 0 CHECK (quiet_actions IN (0, 1))'),
+      ('widget_states', 'allow_collab_with_bot INTEGER NOT NULL DEFAULT 0 CHECK (allow_collab_with_bot IN (0, 1))'),
+      ('widget_states', "last_edited_by_kind TEXT CHECK (last_edited_by_kind IS NULL OR last_edited_by_kind IN ('principal', 'bot'))"),
+      ('widget_states', 'last_edited_by_bot_token_id INTEGER'),
+      ('widget_states', 'last_edited_by_bot_label TEXT'),
+      ('widget_actions', 'claimed_by_bot_id INTEGER REFERENCES widget_bot_tokens(id) ON DELETE SET NULL'),
+      ('widget_actions', 'lease_until REAL'),
+      ('widget_actions', 'attempts INTEGER NOT NULL DEFAULT 0'),
+      ('widget_actions', "delivery_target TEXT NOT NULL DEFAULT 'controller' CHECK (delivery_target IN ('controller', 'bot'))"),
+      ('widget_actions', 'quiet INTEGER NOT NULL DEFAULT 0 CHECK (quiet IN (0, 1))'),
+      ('widget_chat_messages', "sender_kind TEXT NOT NULL DEFAULT 'principal' CHECK (sender_kind IN ('principal', 'bot'))"),
+      ('widget_chat_messages', 'bot_token_id INTEGER'),
+      ('widget_chat_messages', 'bot_label TEXT'),
+      ('widget_state_audit', "actor_kind TEXT NOT NULL DEFAULT 'principal' CHECK (actor_kind IN ('principal', 'bot'))"),
+      ('widget_state_audit', 'bot_token_id INTEGER'),
+      ('widget_state_audit', 'bot_label TEXT'),
+    )
+    existing_map = {}
+    for table, column in alters:
+      if table not in existing_map:
+        existing_map[table] = {r[1] for r in self.conn.execute(f'PRAGMA table_info({table})')}
+      if column.split()[0] not in existing_map[table]:
+        steps.append(f'ALTER TABLE {table} ADD COLUMN {column};')
+    steps.extend((ddl_indexes, "PRAGMA user_version=52; UPDATE meta SET value='52' WHERE key='schema_version'; COMMIT;"))
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      self.conn.rollback()
+      raise
+
+  def _migrate_v51(self):
+    """Enable collaboration only by explicit grant. Historical widgets have no editor or audit entries."""
+    schema = _schema_sql()
+    ddl = schema.split('-- Widget collaboration v51 begin', 1)[1].split('-- Widget collaboration v51 end', 1)[0]
+    steps = ['BEGIN IMMEDIATE;']
+    invite_flag = 'can_edit_widget_state INTEGER NOT NULL DEFAULT 0 CHECK (can_edit_widget_state IN (0, 1))'
+    for table, column in (
+        ('guest_invites', invite_flag),
+        ('guest_tokens', invite_flag),
+        ('guest_projects', 'edit_widget_state INTEGER NOT NULL DEFAULT 0 CHECK (edit_widget_state IN (0, 1))'),
+        ('guest_tasks', 'edit_widget_state INTEGER DEFAULT NULL CHECK '
+                        '(edit_widget_state IS NULL OR edit_widget_state IN (0, 1))'),
+        ('widget_states', 'last_edited_by_principal_id INTEGER REFERENCES principals(id)'),
+        ('widget_states', 'last_edited_at REAL'),
+    ):
+      # Earlier migrations may already have created these tables from the current schema.
+      existing = {r[1] for r in self.conn.execute(f'PRAGMA table_info({table})')}
+      if column.split()[0] not in existing:
+        steps.append(f'ALTER TABLE {table} ADD COLUMN {column};')
+    steps.extend((ddl, "PRAGMA user_version=51; UPDATE meta SET value='51' WHERE key='schema_version'; COMMIT;"))
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      self.conn.rollback()
+      raise
+
+  def _migrate_v50(self):
+    """Task #365: Guest wake matrix, per-Guest/token live widget toggles, and widget authorship provenance."""
+    ddl = _schema_sql().split('-- Guest matrix v50 begin', 1)[1].split('-- Guest matrix v50 end', 1)[0]
+    additions = (
+      ('guest_tokens', (
+        ('can_create_live_widget', 'INTEGER NOT NULL DEFAULT 0 CHECK (can_create_live_widget IN (0, 1))'),
+      )),
+      ('guest_invites', (
+        ('can_create_live_widget', 'INTEGER NOT NULL DEFAULT 0 CHECK (can_create_live_widget IN (0, 1))'),
+      )),
+      ('guest_projects', (
+        ('wake', "TEXT NOT NULL DEFAULT 'all' CHECK (wake IN ('all','listed','none'))"),
+      )),
+      ('guest_tasks', (
+        ('wake', "TEXT NOT NULL DEFAULT 'inherit' CHECK (wake IN ('inherit','all','listed','none'))"),
+        ('grant_mode', "TEXT NOT NULL DEFAULT 'direct' CHECK (grant_mode IN ('direct','inherit_restriction','legacy_direct'))"),
+      )),
+      ('widget_states', (
+        ('original_creator_principal_id', 'INTEGER REFERENCES principals(id)'),
+        ('author_principal_id', 'INTEGER REFERENCES principals(id)'),
+        ('created_via_token', 'INTEGER NOT NULL DEFAULT 0 CHECK (created_via_token IN (0, 1))'),
+      )),
+      ('widget_actions', (
+        ('authority', "TEXT CHECK (authority IS NULL OR authority = 'guest')"),
+      )),
+    )
+    steps = ['BEGIN IMMEDIATE;']
+    had_grant_mode = 'grant_mode' in {r[1] for r in self.conn.execute('PRAGMA table_info(guest_tasks)')}
+    for table, cols in additions:
+      existing = {r[1] for r in self.conn.execute(f'PRAGMA table_info({table})')}
+      for col, col_ddl in cols:
+        if col not in existing:
+          steps.append(f'ALTER TABLE {table} ADD COLUMN {col} {col_ddl};')
+    if not had_grant_mode:
+      # Migrated pre-v50 standalone task rows keep legacy 'all' wakeup when can_message_agents=1.
+      steps.append("UPDATE guest_tasks SET grant_mode='legacy_direct';")
+    steps.append(
+      'UPDATE widget_states SET '
+      'original_creator_principal_id = COALESCE(original_creator_principal_id, '
+      '(SELECT uploader_principal_id FROM widget_uploads WHERE bound_message_id = widget_states.message_id), '
+      '(SELECT sender_id FROM messages WHERE id = widget_states.message_id)), '
+      'author_principal_id = COALESCE(author_principal_id, '
+      '(SELECT uploader_principal_id FROM widget_uploads WHERE bound_message_id = widget_states.message_id), '
+      '(SELECT sender_id FROM messages WHERE id = widget_states.message_id)) '
+      'WHERE original_creator_principal_id IS NULL OR author_principal_id IS NULL;'
+    )
+    steps.append(ddl)
+    steps.append("UPDATE meta SET value='50' WHERE key='schema_version'; COMMIT;")
+    self.conn.executescript(''.join(steps))
 
   def _migrate_v49(self):
     ddl = _schema_sql().split('-- Widget chat v49 begin', 1)[1].split('-- Widget chat v49 end', 1)[0]

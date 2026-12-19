@@ -21,14 +21,17 @@ from .memory import UnknownMemoryIdHigh, damaged_citation_read, memory_id_high
 from .widgets import GZIP_LIMIT, HTML_LIMIT, bundle_path, checked_html
 
 
-TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 'conversations',
+TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 'connector_host_config', 'conversations',
           'conversation_members', 'messages', 'message_mentions', 'message_deliveries', 'delivery_attempts', 'reactions',
-          'widget_bundles', 'widget_uploads', 'widget_states', 'widget_private_states', 'widget_actions',
-          'widget_chat_messages', 'widget_chat_receipts',
+          'widget_bundles', 'widget_uploads', 'widget_states', 'widget_bot_tokens', 'widget_private_states',
+          'widget_actions', 'widget_chat_messages', 'widget_chat_receipts', 'widget_collaborators',
+          'widget_state_audit', 'widget_bot_checkpoints', 'widget_bot_wakes', 'widget_bot_events',
+          'widget_audio_assets', 'atrium_folders', 'atrium_items', 'atrium_audit',
           'events', 'attachments', 'message_attachments', 'conversation_reads', 'message_progress',
           'delivery_progress', 'projects', 'project_members', 'tasks', 'task_assignees', 'task_restore_settings',
           'host_aliases', 'agent_controls', 'infra_nodes', 'task_history', 'task_gantt_corrections', 'agent_model_config', 'role_badges',
-          'guest_tokens', 'guest_shell_origins', 'guest_invites', 'guest_projects', 'guest_tasks', 'guest_reset_codes', 'guest_upload_chats', 'memories',
+          'guest_tokens', 'guest_shell_origins', 'guest_invites', 'guest_projects', 'guest_tasks',
+          'guest_project_agents', 'guest_task_agents', 'guest_reset_codes', 'guest_upload_chats', 'memories',
           'memory_notebooks', 'memory_reads', 'charter_revisions', 'agent_memory_revisions', 'agent_diary',
           'question_withdrawals', 'comment_threads', 'pinned_messages',
           'oauth_clients', 'oauth_pending_authorizations', 'oauth_auth_codes', 'oauth_refresh_tokens',

@@ -141,7 +141,10 @@ class Task360E2E(unittest.TestCase):
     self.open_conv(c)
     self.choose(c, mid, 'Pin to banner')
     self.assertEqual(self.stored(c), {str(self.owner_id): {str(self.conv): mid}})
-    self.assertEqual(self.menu(c, mid)[-2:], ['Unpin from banner', 'Copy link'])
+    m = self.menu(c, mid)
+    self.assertIn('Unpin from banner', m)
+    self.assertNotIn('Pin to banner', m)
+    self.assertEqual(m[-1], 'Copy link')
     self.key(c, 'Escape', 27)
     # i. Scrolled out of view above: the banner names it, with Float, Unpin and Jump (a public widget: no automatic banner).
     self.push(c, 'First')

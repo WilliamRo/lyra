@@ -1,19 +1,142 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>Widget</title>
-<!-- Task #351: the shell a message widget runs in. Lyra serves it with its own CSP (inline code, no network, framed only
-     by the board) inside an iframe sandbox="allow-scripts" (an opaque origin: no cookies, storage or same-origin access).
-     The board hands over the author's HTML, with the LyraWidget bridge in front, once; nothing else is accepted. It
-     never boots unless it really is sandboxed (an opaque origin) and framed. -->
+<!-- Task #351 / #375: the shell a message widget runs in. Lyra serves it with its own CSP (inline code, no network,
+     no plugins/workers/child frames, Trusted Types, framed only by the board) and Permissions-Policy inside an iframe
+     sandbox="allow-scripts" (an opaque origin: no cookies, storage or same-origin access). Before booting author HTML,
+     the shell locks down WebRTC globals, blocks nested-frame creation (including srcdoc and javascript: child realms),
+     and sanitizes static nested-frame markup in an inert document. It never boots unless it really is sandboxed and
+     framed, and accepts lw:boot from parent once. -->
 <script>
-if (origin === 'null' && parent !== window) {
+(function () {
+  'use strict';
+  if (origin !== 'null' || parent === window) return;
+
+  var apply = Reflect.apply;
+  var defineProp = Object.defineProperty;
+  var getOwnNames = Object.getOwnPropertyNames;
+  var getProto = Object.getPrototypeOf;
+  var getOwnDesc = Object.getOwnPropertyDescriptor;
+  var exec = RegExp.prototype.exec;
+  var TypeErr = TypeError;
+  var DOMParserCtor = DOMParser;
+  var parseFromString = DOMParser.prototype.parseFromString;
+  var removeNode = Element.prototype.remove;
+  var queryAll = Document.prototype.querySelectorAll;
+  var fragQueryAll = DocumentFragment.prototype.querySelectorAll;
+  var elOuterHTML = getOwnDesc(Element.prototype, 'outerHTML').get;
+  var tplContent = getOwnDesc(HTMLTemplateElement.prototype, 'content').get;
+  var docElGet = getOwnDesc(Document.prototype, 'documentElement').get;
+  var docOpen = Document.prototype.open;
+  var docWrite = Document.prototype.write;
+  var docClose = Document.prototype.close;
+
+  var RTC_NAME = /^(?:webkit|moz)?RTC/i;
+  var CHILD_FRAME = /<(?:[^\s/>]+:)?(?:i?frame|frameset|object|embed|portal|fencedframe)(?=[\s/>]|$)|<!entity\b/i;
+  var FORBIDDEN_SEL = 'iframe,frame,frameset,object,embed,portal,fencedframe,[srcdoc]';
+
+  function lockDown(name) {
+    try {
+      defineProp(window, name, { value: undefined, configurable: false, writable: false });
+    } catch (_e) {}
+  }
+
+  for (var obj = window; obj && obj !== Object.prototype; obj = getProto(obj)) {
+    var names = getOwnNames(obj);
+    for (var i = 0; i < names.length; i++) {
+      if (apply(exec, RTC_NAME, [names[i]])) lockDown(names[i]);
+    }
+  }
+  var explicit = ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection'];
+  for (var j = 0; j < explicit.length; j++) lockDown(explicit[j]);
+
+  if (typeof HTMLIFrameElement !== 'undefined' && HTMLIFrameElement.prototype) {
+    try {
+      defineProp(HTMLIFrameElement.prototype, 'srcdoc', {
+        configurable: false,
+        get: function () { return ''; },
+        set: function () { throw new TypeErr('Blocked iframe srcdoc'); }
+      });
+    } catch (_e) {}
+  }
+
+  var bootPolicy = null;
+  if (typeof trustedTypes !== 'undefined' && trustedTypes && typeof trustedTypes.createPolicy === 'function') {
+    bootPolicy = trustedTypes.createPolicy('lw-boot', {
+      createHTML: function (s) { return typeof s === 'string' ? s : '' + s; }
+    });
+    trustedTypes.createPolicy('default', {
+      createHTML: function (input, _type, sink) {
+        if (sink === 'HTMLIFrameElement srcdoc' || sink === 'Document write' || sink === 'Document writeln') {
+          throw new TypeErr('Blocked ' + sink);
+        }
+        var s = typeof input === 'string' ? input : '' + input;
+        if (apply(exec, CHILD_FRAME, [s])) {
+          throw new TypeErr('Nested frame markup is blocked in widgets');
+        }
+        return s;
+      },
+      createScript: function (input, _type, sink) {
+        if (sink === 'Location href' || sink === 'HTMLIFrameElement src' || sink === 'HTMLFrameElement src') {
+          throw new TypeErr('Blocked javascript: URL');
+        }
+        return typeof input === 'string' ? input : '' + input;
+      },
+      createScriptURL: function () {
+        throw new TypeErr('Blocked script URL');
+      }
+    });
+  }
+
+  function stripTree(root, isDoc) {
+    var dirty = false;
+    var qa = isDoc ? queryAll : fragQueryAll;
+    var bad = apply(qa, root, [FORBIDDEN_SEL]);
+    for (var k = 0; k < bad.length; k++) {
+      apply(removeNode, bad[k], []);
+      dirty = true;
+    }
+    var templates = apply(qa, root, ['template']);
+    for (var t = 0; t < templates.length; t++) {
+      if (stripTree(apply(tplContent, templates[t], []), false)) dirty = true;
+    }
+    return dirty;
+  }
+
+  function stripNoscriptIfSuspicious(doc, raw) {
+    if (!apply(exec, CHILD_FRAME, [raw])) return false;
+    var ns = apply(queryAll, doc, ['noscript']);
+    var dirty = false;
+    for (var n = 0; n < ns.length; n++) {
+      apply(removeNode, ns[n], []);
+      dirty = true;
+    }
+    return dirty;
+  }
+
+  function sanitizeBootHTML(raw) {
+    var parser = new DOMParserCtor();
+    var cur = raw;
+    for (var pass = 0; pass < 3; pass++) {
+      var trusted = bootPolicy ? bootPolicy.createHTML(cur) : cur;
+      var doc = apply(parseFromString, parser, [trusted, 'text/html']);
+      var d1 = stripTree(doc, true);
+      var d2 = stripNoscriptIfSuspicious(doc, cur);
+      if (!d1 && !d2) return cur;
+      var rootEl = apply(docElGet, doc, []);
+      cur = rootEl ? ('<!doctype html>' + apply(elOuterHTML, rootEl, [])) : '<!doctype html><html><body></body></html>';
+    }
+    return '<!doctype html><html><body></body></html>';
+  }
+
   addEventListener('message', function boot(ev) {
     if (ev.source !== parent || !ev.data || ev.data.type !== 'lw:boot' || typeof ev.data.html !== 'string') return;
     removeEventListener('message', boot);
-    document.open();
-    document.write(ev.data.html);
-    document.close();
+    var safe = sanitizeBootHTML(ev.data.html);
+    apply(docOpen, document, []);
+    apply(docWrite, document, [bootPolicy ? bootPolicy.createHTML(safe) : safe]);
+    apply(docClose, document, []);
   });
   parent.postMessage({ type: 'lw:shell' }, '*');
-}
+})();
 </script>

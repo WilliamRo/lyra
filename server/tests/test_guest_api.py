@@ -74,14 +74,22 @@ class GuestApiTests(ServerCase):
   def test_controls_rotation_pause_revocation_and_account_disable(self):
     def meta():
       result = self.api(self.g, 'GET', 'me/guest-token')
-      self.assertEqual(set(result), {'enabled', 'has_token', 'prefix', 'last_used_at', 'rotated_at', 'ceiling'})
+      self.assertEqual(set(result), {'enabled', 'has_token', 'prefix', 'last_used_at', 'rotated_at', 'ceiling',
+                                     'can_create_live_widget', 'invite_can_create_live_widget',
+                                     'effective_can_create_live_widget', 'can_edit_widget_state',
+                                     'invite_can_edit_widget_state', 'effective_can_edit_widget_state',
+                                     'token_can_edit_widget_state', 'effective_token_can_edit_widget_state'})
       return result
 
     def revoked():
       self.assertEqual(self.api(self.b, 'GET', 'me', expected=401)['error'], 'guest_token_invalid')
 
     self.assertEqual(meta(), dict(ceiling='read_only', enabled=False, has_token=False,
-                                  prefix=None, last_used_at=None, rotated_at=None))
+                                  prefix=None, last_used_at=None, rotated_at=None,
+                                  can_create_live_widget=False, invite_can_create_live_widget=False,
+                                  effective_can_create_live_widget=False, can_edit_widget_state=False,
+                                  invite_can_edit_widget_state=False, effective_can_edit_widget_state=False,
+                                  token_can_edit_widget_state=False, effective_token_can_edit_widget_state=False))
     self.api(self.g, 'PATCH', 'me/guest-token', {'enabled': 1}, 422)
     self.api(self.o, 'PATCH', self.admin, {'api_ceiling': 'other'}, 422)
     self.api(self.g, 'POST', self.admin + '/token/rotate', {}, 403)
@@ -154,8 +162,9 @@ class GuestApiTests(ServerCase):
       self.assertEqual({t['name'] for t in catalog},
                        {'get_me', 'list_conversations', 'read_conversation', 'search_messages',
                         'get_message_location', 'get_task_timeline', 'read_attachment',
-                        'mark_conversation_read', 'send_message'})
-      self.assertEqual(len(catalog), 9)
+                        'mark_conversation_read', 'send_message', 'widget_send',
+                        'widget_state', 'widget_patch', 'widget_audit'})
+      self.assertEqual(len(catalog), 13)
       self.assertTrue(all(not t['inputSchema']['additionalProperties'] for t in catalog))
       for name in ('get_pending_messages', 'pin_message', 'write_diary', 'get_memory_delta', 'get_skill', 'react',
                    'update_avatar', 'ask_owner', 'upload_attachment', 'list_teammates', 'reply_message'):
@@ -165,7 +174,8 @@ class GuestApiTests(ServerCase):
       me = self.tool('get_me')
       self.assertEqual(me, self.api(self.b, 'GET', 'me'))
       self.assertEqual(set(me), {'id', 'name', 'ceiling', 'org_name', 'can_message_agents',
-                                 'federation_version', 'capabilities', 'avatar'})
+                                 'can_create_live_widget', 'can_edit_widget_state', 'token_can_edit_widget_state',
+                                 'effective_token_can_edit_widget_state', 'federation_version', 'capabilities', 'avatar'})
       touched.assert_not_called()
     self.assertIsNone(self.app.db.one('SELECT 1 FROM presence WHERE principal_id=?', (self.g.pid,)))
     self.api(self.o, 'PATCH', self.admin, {'api_ceiling': 'read_post'})
@@ -465,7 +475,7 @@ class GuestApiTests(ServerCase):
     for _ in range(2):
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 49)
+        self.assertEqual(db._version(), 55)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.one("SELECT count(*) FROM messages WHERE source!='human'")[0], 0)
         self.assertEqual(tuple(db.one('SELECT enabled,ceiling,token_hash FROM guest_tokens WHERE principal_id=?',

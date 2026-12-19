@@ -1,0 +1,2893 @@
+// Task #377 Stage 3: Atrium persistent top-bar widget launcher, folders, icon picker & arrange mode (lazy).
+(function (root) {
+  'use strict';
+
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+  var HOLD_MS = 450;
+  var DWELL_MS = 500;
+  var MOVE_PX = 10;
+  var FLIP_MS = 180;
+  var TEXT_MAX = 40;
+
+  var PICKABLE_TONES = [
+    'slate', 'ink', 'dusk', 'plum', 'rose', 'clay',
+    'ochre', 'olive', 'sage', 'teal', 'harbour',
+  ];
+  var FALLBACK_TONE = 'graphite';
+  var TONES = PICKABLE_TONES.concat([FALLBACK_TONE]);
+  var TONE_SET = new Set(TONES);
+  var TONE_LABELS = {
+    slate: 'Slate', ink: 'Ink', dusk: 'Dusk', plum: 'Plum', rose: 'Rose', clay: 'Clay',
+    ochre: 'Ochre', olive: 'Olive', sage: 'Sage', teal: 'Teal', harbour: 'Harbour', graphite: 'Graphite',
+  };
+
+  // Original 24 linear glyphs on a 24x24 grid (round caps & joins, path/shape primitives via createElementNS).
+  var GLYPHS = {
+    cards: [['rect', { x: 4, y: 5, width: 11, height: 15, rx: 2 }], ['path', { d: 'M9 3h9a2 2 0 0 1 2 2v12' }], ['path', { d: 'M9.5 10.5l1.5 2-1.5 2-1.5-2z' }]],
+    dice: [['rect', { x: 4, y: 4, width: 16, height: 16, rx: 3 }], ['circle', { cx: 8.5, cy: 8.5, r: 1 }], ['circle', { cx: 15.5, cy: 8.5, r: 1 }], ['circle', { cx: 12, cy: 12, r: 1 }], ['circle', { cx: 8.5, cy: 15.5, r: 1 }], ['circle', { cx: 15.5, cy: 15.5, r: 1 }]],
+    board: [['rect', { x: 4, y: 4, width: 16, height: 16, rx: 2 }], ['path', { d: 'M4 9.5h16M4 14.5h16M9.5 4v16M14.5 4v16' }]],
+    trophy: [['path', { d: 'M8 4h8v5a4 4 0 0 1-8 0z' }], ['path', { d: 'M8 6H5a2 2 0 0 0 2 4h1M16 6h3a2 2 0 0 1-2 4h-1' }], ['path', { d: 'M12 13v4M8.5 20h7M10 17h4' }]],
+    note: [['path', { d: 'M10 17V6l9-2v11' }], ['circle', { cx: 7.5, cy: 17.5, r: 2.5 }], ['circle', { cx: 16.5, cy: 15.5, r: 2.5 }]],
+    radio: [['circle', { cx: 12, cy: 12, r: 2 }], ['path', { d: 'M8.5 15.5a5 5 0 0 1 0-7M15.5 8.5a5 5 0 0 1 0 7M5.5 18.5a9.2 9.2 0 0 1 0-13M18.5 5.5a9.2 9.2 0 0 1 0 13' }]],
+    camera: [['path', { d: 'M4 8.5a2 2 0 0 1 2-2h2l1.5-2h5L16 6.5h2a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z' }], ['circle', { cx: 12, cy: 12.5, r: 3.5 }]],
+    chart: [['path', { d: 'M4 20h16' }], ['path', { d: 'M7 20v-6M12 20V7M17 20v-10' }]],
+    trend: [['path', { d: 'M4 17l5.5-5.5 4 3.5L20 7' }], ['path', { d: 'M15 7h5v5' }]],
+    pulse: [['path', { d: 'M3 12h4l2.5-6 4 12 2.5-6H21' }]],
+    poll: [['rect', { x: 4, y: 5, width: 10, height: 3.5, rx: 1 }], ['rect', { x: 4, y: 10.25, width: 16, height: 3.5, rx: 1 }], ['rect', { x: 4, y: 15.5, width: 7, height: 3.5, rx: 1 }]],
+    checklist: [['path', { d: 'M4.5 7.5l1.5 1.5 3-3M11.5 7.5h8' }], ['path', { d: 'M4.5 12.5l1.5 1.5 3-3M11.5 12.5h8' }], ['path', { d: 'M4.5 17.5l1.5 1.5 3-3M11.5 17.5h8' }]],
+    calendar: [['rect', { x: 4, y: 5.5, width: 16, height: 14.5, rx: 2 }], ['path', { d: 'M4 10h16M8.5 3.5v4M15.5 3.5v4' }]],
+    timer: [['circle', { cx: 12, cy: 13, r: 7 }], ['path', { d: 'M12 9.5V13l2.5 2M9.5 3.5h5M12 3.5V6' }]],
+    chat: [['path', { d: 'M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 19 17h-8l-4.5 3v-3H5a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 5 5.5z' }]],
+    doc: [['path', { d: 'M6 4h8l4 4v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z' }], ['path', { d: 'M14 4v4h4M8.5 12.5h7M8.5 16h5' }]],
+    book: [['path', { d: 'M4.5 6.5C6.5 5 9.5 5 12 6.5V19c-2.5-1.5-5.5-1.5-7.5 0z' }], ['path', { d: 'M19.5 6.5C17.5 5 14.5 5 12 6.5V19c2.5-1.5 5.5-1.5 7.5 0z' }]],
+    map: [['path', { d: 'M4 6.5l5-2 6 2 5-2v13l-5 2-6-2-5 2z' }], ['path', { d: 'M9 4.5v13M15 6.5v13' }]],
+    globe: [['circle', { cx: 12, cy: 12, r: 8 }], ['path', { d: 'M4 12h16M12 4a12 12 0 0 1 0 16M12 4a12 12 0 0 0 0 16' }]],
+    flask: [['path', { d: 'M9.5 4h5M10.5 4v5.5L5.5 18a1.8 1.8 0 0 0 1.6 2.5h9.8a1.8 1.8 0 0 0 1.6-2.5l-5-8.5V4' }], ['path', { d: 'M8 15h8' }]],
+    code: [['path', { d: 'M8.5 8l-4 4 4 4M15.5 8l4 4-4 4M13 6l-2 12' }]],
+    term: [['rect', { x: 3.5, y: 5, width: 17, height: 14, rx: 2 }], ['path', { d: 'M7.5 10l2.5 2-2.5 2M12.5 14h4' }]],
+    palette: [['path', { d: 'M12 4a8 8 0 1 0 0 16 1.8 1.8 0 0 0 1.6-2.6c-.4-.8.2-1.9 1.1-1.9H16a4 4 0 0 0 4-4C20 7.3 16.4 4 12 4z' }], ['circle', { cx: 8.5, cy: 10.5, r: 1 }], ['circle', { cx: 11.5, cy: 7.5, r: 1 }], ['circle', { cx: 15.5, cy: 9.5, r: 1 }]],
+    spark: [['path', { d: 'M12 3.5l2 6 6 2.5-6 2-2 6.5-2.5-6.5-6-2 6-2.5z' }]],
+  };
+  var GLYPH_IDS = Object.keys(GLYPHS);
+  var GLYPH_SET = new Set(GLYPH_IDS);
+
+  var KEYWORD_RULES = [
+    [['poker', "hold'em", 'card'], 'cards'],
+    [['dice', 'roll'], 'dice'],
+    [['chess', 'board', 'grid'], 'board'],
+    [['score', 'leaderboard'], 'trophy'],
+    [['music', 'audio', 'player', 'playlist', 'song'], 'note'],
+    [['radio', 'stream', 'broadcast'], 'radio'],
+    [['photo', 'image', 'gallery', 'camera'], 'camera'],
+    [['chart', 'stats', 'bar'], 'chart'],
+    [['trend', 'forecast', 'growth'], 'trend'],
+    [['monitor', 'status', 'vitals', 'eeg'], 'pulse'],
+    [['poll', 'vote', 'survey'], 'poll'],
+    [['todo', 'checklist', 'tasks'], 'checklist'],
+    [['calendar', 'schedule'], 'calendar'],
+    [['timer', 'pomodoro', 'countdown', 'clock'], 'timer'],
+    [['chat', 'thread'], 'chat'],
+    [['report', 'doc', 'spec'], 'doc'],
+    [['book', 'reading', 'paper'], 'book'],
+    [['map', 'route', 'location'], 'map'],
+    [['world', 'translate', 'globe'], 'globe'],
+    [['lab', 'experiment'], 'flask'],
+    [['code', 'diff', 'snippet'], 'code'],
+    [['terminal', 'shell', 'log'], 'term'],
+    [['draw', 'design', 'colour', 'palette'], 'palette'],
+  ].map(function (pair) {
+    return [
+      pair[0].map(function (kw) {
+        var esc = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp('(?:^|[^a-z0-9])' + esc + 's?(?=$|[^a-z0-9])');
+      }),
+      pair[1],
+    ];
+  });
+
+  function utf8Bytes(str) {
+    if (typeof TextEncoder === 'function') return new TextEncoder().encode(String(str));
+    var out = [];
+    var s = String(str);
+    for (var i = 0; i < s.length; i++) {
+      var code = s.charCodeAt(i);
+      if (code < 0x80) out.push(code);
+      else if (code < 0x800) out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+        var next = s.charCodeAt(++i);
+        var cp = 0x10000 + (((code & 0x3ff) << 10) | (next & 0x3ff));
+        out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      } else {
+        out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+      }
+    }
+    return out;
+  }
+
+  function fnv1a32(value) {
+    var bytes = utf8Bytes(value);
+    var h = 0x811c9dc5;
+    for (var i = 0; i < bytes.length; i++) {
+      h ^= bytes[i];
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h >>> 0;
+  }
+
+  function resolveAutoIcon(messageId, title) {
+    var text = String(title || '').toLowerCase();
+    var glyph = 'spark';
+    for (var i = 0; i < KEYWORD_RULES.length; i++) {
+      var rxs = KEYWORD_RULES[i][0];
+      var hit = false;
+      for (var j = 0; j < rxs.length; j++) {
+        if (rxs[j].test(text)) { hit = true; break; }
+      }
+      if (hit) { glyph = KEYWORD_RULES[i][1]; break; }
+    }
+    var tone = PICKABLE_TONES[fnv1a32(messageId) % PICKABLE_TONES.length];
+    return { glyph: glyph, tone: tone, ref: 'glyph:' + glyph + ':' + tone };
+  }
+
+  function parseIconRef(ref, messageId, title) {
+    if (typeof ref === 'string') {
+      var m = /^glyph:([a-z][a-z0-9-]{0,31}):([a-z][a-z0-9-]{0,15})$/.exec(ref);
+      if (m && GLYPH_SET.has(m[1]) && TONE_SET.has(m[2])) {
+        return { glyph: m[1], tone: m[2], ref: ref };
+      }
+    }
+    return resolveAutoIcon(messageId, title);
+  }
+
+  function canMutateRole(role) {
+    return role === 'owner' || role === 'consul' || role === 'senator';
+  }
+
+  function permissions(role, info) {
+    var r = role || 'guest';
+    var o = info || {};
+    var isOwner = r === 'owner';
+    var isConsul = r === 'consul';
+    var isSenator = r === 'senator';
+    var allowed = canMutateRole(r);
+    var isFolder = o.kind === 'folder';
+    var itemLocked = !!o.locked;
+    var parentLocked = !!o.parentLocked;
+    var isOwn = o.viewerId != null && o.pinnedBy != null && Number(o.pinnedBy) === Number(o.viewerId);
+    var guestWritten = !!o.guestWritten;
+    var hasLockedChild = !!o.hasLockedChild;
+    var editableItem = isOwner || (!itemLocked && !parentLocked && (isConsul || (isSenator && isOwn)));
+    var editableFolder = isOwner || (!itemLocked && isConsul);
+    return {
+      canPin: allowed && (!guestWritten || isOwner),
+      canEdit: allowed && (isFolder ? editableFolder : editableItem),
+      canRemove: allowed && (isFolder ? (editableFolder && (isOwner || !hasLockedChild)) : editableItem),
+      canMove: allowed && (isFolder ? editableFolder : editableItem),
+      canCreateFolder: isOwner || isConsul,
+      canDeleteFolder: isOwner || (isConsul && !itemLocked && !hasLockedChild),
+      canLock: isOwner,
+      canManageEmptyFolders: isOwner || isConsul,
+      showLockBadge: !isFolder && (itemLocked || parentLocked || (isSenator && !isOwn)) || (isFolder && (itemLocked || isSenator)),
+    };
+  }
+
+  // Middle 50% of tile width enters folder creation / drop zone; outer 25% each side reorders.
+  function classifyDragZone(relX, width) {
+    var w = Number(width) || 0;
+    if (w <= 0) return 'before';
+    var f = relX / w;
+    if (f < 0.25) return 'before';
+    if (f > 0.75) return 'after';
+    return 'center';
+  }
+
+  function maxCellsForWidth(vw) {
+    if (vw >= 1400) return 7;
+    if (vw >= 1200) return 5;
+    return 2;
+  }
+
+  function selectFolderPreviewItems(itemIds, getItem) {
+    var ids = Array.isArray(itemIds) ? itemIds : [];
+    var out = [];
+    for (var i = 0; i < ids.length && out.length < 4; i++) {
+      var it = getItem ? getItem(ids[i]) : null;
+      if (it && !it.hidden) out.push(it);
+    }
+    return out;
+  }
+
+  function filterCreateFolderPeers(items, sourceItem, role, viewerId, getFolder) {
+    if (!Array.isArray(items) || !sourceItem) return [];
+    var out = [];
+    for (var i = 0; i < items.length; i++) {
+      var p = items[i];
+      if (!p || p.id === sourceItem.id || p.folder_id != null) continue;
+      var pf = (p.folder_id != null && typeof getFolder === 'function') ? getFolder(p.folder_id) : null;
+      var pm = permissions(role, {
+        kind: 'item',
+        locked: p.locked,
+        parentLocked: !!(pf && pf.locked),
+        pinnedBy: p.pinned_by,
+        guestWritten: !!(p.widget && p.widget.guest_written),
+        viewerId: viewerId,
+      });
+      if (pm.canMove) out.push(p);
+    }
+    return out;
+  }
+
+  function computeStripLayout(curatedList, tempList, viewportW, availPx, forceOverflow) {
+    var curated = Array.isArray(curatedList) ? curatedList : [];
+    var temps = Array.isArray(tempList) ? tempList : [];
+    var vw = Number(viewportW) || 1280;
+    var phone = vw < 960;
+    var cellW = phone ? 44 : 36;
+    var sepW = 8;
+    var cap = maxCellsForWidth(vw);
+    var total = curated.length + temps.length;
+    if (total === 0) {
+      return { curated: [], temps: [], overflowCurated: [], overflowTemps: [], showOverflow: false, showSep: false, maxCells: cap, cellW: cellW, collapsedAll: false };
+    }
+    var fit = cap;
+    if (typeof availPx === 'number' && Number.isFinite(availPx)) {
+      fit = Math.min(cap, Math.max(1, Math.floor(availPx / cellW)));
+    }
+    if (!forceOverflow && fit >= total) {
+      var needSep = curated.length > 0 && temps.length > 0;
+      if (!needSep || typeof availPx !== 'number' || !Number.isFinite(availPx) || (total * cellW + sepW <= availPx)) {
+        return {
+          curated: curated.slice(),
+          temps: temps.slice(),
+          overflowCurated: [],
+          overflowTemps: [],
+          showOverflow: false,
+          showSep: needSep,
+          maxCells: cap,
+          cellW: cellW,
+          collapsedAll: false,
+        };
+      }
+      fit = Math.max(1, fit - 1);
+    }
+    if (fit <= 1) {
+      return {
+        curated: [],
+        temps: [],
+        overflowCurated: curated.slice(),
+        overflowTemps: temps.slice(),
+        showOverflow: true,
+        showSep: false,
+        maxCells: cap,
+        cellW: cellW,
+        collapsedAll: true,
+      };
+    }
+    // Overflow consumes 1 cell. Under pressure keep the most recent temp widget first (temps[0]).
+    var slots = fit - 1;
+    var keepTemps = [];
+    if (temps.length > 0 && slots > 0) {
+      keepTemps.push(temps[0]);
+      slots -= 1;
+    }
+    var keepCurated = [];
+    while (keepCurated.length < curated.length && slots > 0) {
+      keepCurated.push(curated[keepCurated.length]);
+      slots -= 1;
+    }
+    var showSep = (keepCurated.length > 0 || (curated.length > keepCurated.length) || !!forceOverflow) && keepTemps.length > 0;
+    if (showSep && typeof availPx === 'number' && Number.isFinite(availPx)) {
+      var used = (keepCurated.length + keepTemps.length + 1) * cellW + sepW;
+      if (used > availPx) {
+        if (keepCurated.length > 0) keepCurated.pop();
+        showSep = (keepCurated.length > 0 || (curated.length > keepCurated.length) || !!forceOverflow) && keepTemps.length > 0;
+      }
+    }
+    return {
+      curated: keepCurated,
+      temps: keepTemps,
+      overflowCurated: curated.slice(keepCurated.length),
+      overflowTemps: temps.slice(keepTemps.length),
+      showOverflow: true,
+      showSep: showSep,
+      maxCells: cap,
+      cellW: cellW,
+      collapsedAll: false,
+    };
+  }
+
+  function shouldApplyLayout(state, nextRev, seq, gen, sessGen) {
+    if (!state) return false;
+    if (gen !== state.gen || sessGen !== state.sessGen) return false;
+    if (typeof seq === 'number' && seq < state.appliedSeq) return false;
+    if (state.layout && typeof nextRev === 'number' && nextRev < state.rev) return false;
+    return true;
+  }
+
+  function makeLockSvg(doc, size) {
+    var svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2.5');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    var rect = doc.createElementNS(SVG_NS, 'rect');
+    rect.setAttribute('x', '5'); rect.setAttribute('y', '11'); rect.setAttribute('width', '14'); rect.setAttribute('height', '10'); rect.setAttribute('rx', '2');
+    var sh = doc.createElementNS(SVG_NS, 'path');
+    sh.setAttribute('d', 'M8 11V7a4 4 0 0 1 8 0v4');
+    svg.appendChild(rect);
+    svg.appendChild(sh);
+    return svg;
+  }
+
+  function makeSvg(doc, glyphId, size, strokeWidth, className) {
+    var svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', String(strokeWidth));
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    if (className) svg.setAttribute('class', className);
+    var prims = GLYPHS[glyphId] || GLYPHS.spark;
+    for (var i = 0; i < prims.length; i++) {
+      var node = doc.createElementNS(SVG_NS, prims[i][0]);
+      var attrs = prims[i][1];
+      var keys = Object.keys(attrs);
+      for (var k = 0; k < keys.length; k++) node.setAttribute(keys[k], String(attrs[keys[k]]));
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
+  function makeNode(doc, tag, attrs, kids) {
+    var node = doc.createElement(tag);
+    if (attrs) {
+      var keys = Object.keys(attrs);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        var v = attrs[k];
+        if (v == null || v === false) continue;
+        if (k === 'text') node.textContent = String(v);
+        else if (k === 'class') node.className = String(v);
+        else if (k.slice(0, 2) === 'on' && typeof v === 'function') node.addEventListener(k.slice(2), v);
+        else if (v === true) node.setAttribute(k, '');
+        else node.setAttribute(k, String(v));
+      }
+    }
+    if (kids) {
+      for (var j = 0; j < kids.length; j++) {
+        var c = kids[j];
+        if (c == null || c === false) continue;
+        node.appendChild(typeof c === 'string' ? doc.createTextNode(c) : c);
+      }
+    }
+    return node;
+  }
+
+  function makeClientOpId() {
+    if (typeof root.crypto === 'object' && root.crypto && typeof root.crypto.randomUUID === 'function') {
+      return 'at-' + root.crypto.randomUUID();
+    }
+    return 'at-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  }
+
+  function errCode(err) {
+    return (err && err.data && (err.data.error || err.data.code)) || (err && err.code) || '';
+  }
+
+  function errMessage(err, fallback) {
+    return (err && err.data && err.data.message) || (err && err.message) || fallback;
+  }
+
+  function reducedMotion() {
+    try {
+      return !!(root.matchMedia && root.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function create(host) {
+    var doc = host.document || root.document;
+    var rev = -1;
+    var layout = null;          // { rev, order, folders, items }
+    var runtimes = new Map();   // mid -> runtimeSnapshot
+    var fetchSeq = 0;
+    var appliedSeq = 0;
+    var inflight = null;
+    var refetchQueued = false;
+    var barEl = null;
+    var liveEl = null;
+    var scrimEl = null;
+    var dropLineEl = null;
+    var ro = null;
+    var attachedWidgets = null;
+    var unsubRuntimes = null;
+    var arranging = false;
+    var kbGrab = null;          // { kind, id, folderId, origIdx }
+    var rovingKey = null;
+    var popStack = [];          // [{ kind, el, anchor, returnFocus, data }]
+    var activeDrag = null;
+    var activeHold = null;
+    var clickSuppress = null;
+    var activeFlip = null;
+    var resizeRaf = 0;
+    var lastPhone = isPhone();
+
+    function curRole() {
+      var fn = typeof host.role === 'function' ? host.role : host.viewerRole;
+      var r = typeof fn === 'function' ? (fn() || 'owner') : 'owner';
+      return r === 'admin' ? 'owner' : r;
+    }
+    function curViewerId() { var v = typeof host.viewer === 'function' ? host.viewer() : null; return v && v.id != null ? v.id : null; }
+    function isPhone() { return typeof host.isPhone === 'function' ? !!host.isPhone() : (root.innerWidth || 1280) < 960; }
+    function curGen() {
+      var fn = typeof host.gen === 'function' ? host.gen : host.sess;
+      return typeof fn === 'function' ? fn() : 0;
+    }
+    function curSessionGen() {
+      var fn = typeof host.sess === 'function' ? host.sess : host.sessionGen;
+      return typeof fn === 'function' ? fn() : 0;
+    }
+    function curScale() {
+      var fn = typeof host.vp === 'function' ? host.vp : host.viewportState;
+      var st = typeof fn === 'function' ? fn() : null;
+      return st && st.scale > 0.05 ? st.scale : 1;
+    }
+    function stageHost() {
+      return (typeof host.stageRoot === 'function' && host.stageRoot()) || doc.getElementById('main') || doc.body;
+    }
+    function notifyLive(msg) {
+      if (!liveEl) return;
+      liveEl.textContent = '';
+      if (msg) liveEl.textContent = String(msg);
+    }
+
+    function itemById(id) {
+      if (!layout) return null;
+      for (var i = 0; i < layout.items.length; i++) if (layout.items[i].id === id) return layout.items[i];
+      return null;
+    }
+    function itemByMid(mid) {
+      if (!layout) return null;
+      var num = Number(mid);
+      for (var i = 0; i < layout.items.length; i++) {
+        if (!layout.items[i].hidden && Number(layout.items[i].widget_message_id) === num) return layout.items[i];
+      }
+      return null;
+    }
+    function folderById(id) {
+      if (!layout) return null;
+      for (var i = 0; i < layout.folders.length; i++) if (layout.folders[i].id === id) return layout.folders[i];
+      return null;
+    }
+    function isPinned(mid) { return !!itemByMid(mid); }
+    function itemLabel(item) {
+      if (!item || item.hidden) return 'Restricted widget';
+      return item.label || item.effective_label || (item.widget && item.widget.title) || ('Widget #' + item.widget_message_id);
+    }
+    function itemIcon(item) {
+      if (!item) return { glyph: 'spark', tone: FALLBACK_TONE, ref: 'glyph:spark:graphite' };
+      var title = item.hidden ? '' : (item.widget && item.widget.title) || item.effective_label || '';
+      return parseIconRef(item.icon_ref, item.widget_message_id || item.id, title);
+    }
+    function rtStateOf(mid) {
+      var rt = runtimes.get(Number(mid));
+      if (!rt) return null;
+      if (rt.audioPlaying) return 'playing';
+      if (rt.minimized) return 'minimized';
+      if (rt.visible || rt.staged) return 'visible';
+      return null;
+    }
+    function rtNeedsYou(mid) {
+      var rt = runtimes.get(Number(mid));
+      return !!(rt && rt.needsYou);
+    }
+    function folderActivity(folder) {
+      var ids = folder.item_ids || [];
+      var best = null;
+      var rank = { visible: 1, minimized: 2, playing: 3 };
+      for (var i = 0; i < ids.length; i++) {
+        var it = itemById(ids[i]);
+        if (!it || it.hidden) continue;
+        var st = rtStateOf(it.widget_message_id);
+        if (st && (!best || rank[st] > rank[best])) best = st;
+      }
+      return best;
+    }
+    function folderNeedsYou(folder) {
+      var ids = folder.item_ids || [];
+      for (var i = 0; i < ids.length; i++) {
+        var it = itemById(ids[i]);
+        if (!it || it.hidden) continue;
+        if (rtNeedsYou(it.widget_message_id)) return true;
+      }
+      return false;
+    }
+    function folderHasLockedChild(folder) {
+      var ids = folder.item_ids || [];
+      for (var i = 0; i < ids.length; i++) {
+        var it = itemById(ids[i]);
+        if (it && it.locked) return true;
+      }
+      return false;
+    }
+    function visibleCuratedEntries() {
+      if (!layout) return [];
+      var out = [];
+      for (var i = 0; i < layout.order.length; i++) {
+        var ref = layout.order[i];
+        if (ref.kind === 'folder') {
+          var f = folderById(ref.id);
+          if (f && f.item_count > 0) out.push({ kind: 'folder', id: f.id, folder: f });
+        } else {
+          var it = itemById(ref.id);
+          if (it) out.push({ kind: 'item', id: it.id, item: it });
+        }
+      }
+      return out;
+    }
+    function emptyFoldersList() {
+      if (!layout) return [];
+      return layout.folders.filter(function (f) { return !f.item_count; });
+    }
+    function tempRuntimeEntries() {
+      var list = [];
+      runtimes.forEach(function (rt) {
+        if (!isPinned(rt.mid)) list.push(rt);
+      });
+      // Prioritize most recently minimized/focused temporary widgets nearest Search.
+      list.sort(function (a, b) {
+        if (!!a.minimized !== !!b.minimized) return a.minimized ? -1 : 1;
+        return (b.lastFocusedAt || 0) - (a.lastFocusedAt || 0);
+      });
+      return list.map(function (rt) { return { kind: 'temp', id: rt.mid, rt: rt }; });
+    }
+
+    function attachWidgets(w) {
+      if (!w || w === attachedWidgets) return;
+      if (unsubRuntimes) { try { unsubRuntimes(); } catch (_e) { /* ignored */ } unsubRuntimes = null; }
+      attachedWidgets = w;
+      if (typeof w.subscribeRuntimes === 'function') unsubRuntimes = w.subscribeRuntimes(onRuntimes);
+      if (typeof w.setLauncherHooks === 'function') {
+        w.setLauncherHooks({
+          focusItem: focusItemControl,
+          focusOverflow: focusOverflowControl,
+          onMinimize: handleMinimizeAnim,
+          onRestore: handleRestoreAnim,
+        });
+      }
+    }
+
+    function ensureWidgetsReady() {
+      var w = typeof host.getWidgets === 'function' ? host.getWidgets() : null;
+      if (w) { attachWidgets(w); return Promise.resolve(w); }
+      if (typeof host.ensureWidgets !== 'function') return Promise.resolve(null);
+      return host.ensureWidgets().then(function (loaded) {
+        if (loaded) attachWidgets(loaded);
+        return loaded;
+      });
+    }
+
+    function getDotClass(state) {
+      if (!state) return null;
+      return 'atrium-dot is-' + state;
+    }
+
+    function buildAppTile(iconInfo, size, opts) {
+      var o = opts || {};
+      var lg = size >= 40;
+      var cls = 'atrium-tile' + (lg ? ' is-lg' : '') + (o.ended ? ' is-ended' : '');
+      var kids = [makeSvg(doc, iconInfo.glyph, lg ? 27 : 16, 2, 'atrium-glyph')];
+      if (o.needs && !o.ended) {
+        kids.push(makeNode(doc, 'span', {
+          class: 'atrium-needs-pip',
+          'aria-hidden': 'true',
+        }));
+      }
+      if (o.guest) {
+        kids.push(makeNode(doc, 'span', {
+          class: 'atrium-guest-pip',
+          text: lg ? 'Guest' : 'G',
+          'aria-hidden': 'true',
+        }));
+      }
+      if (o.ended) {
+        kids.push(makeNode(doc, 'span', {
+          class: 'atrium-ended-pip' + (o.guest ? ' is-top' : ''),
+          text: lg ? 'Ended' : '!',
+          'aria-hidden': 'true',
+        }));
+      }
+      return makeNode(doc, 'span', { class: cls, 'data-tone': iconInfo.tone }, kids);
+    }
+
+    function buildFolderTile(folder, size, opts) {
+      var o = opts || {};
+      var lg = size >= 40;
+      var visible = selectFolderPreviewItems(folder.item_ids || [], itemById);
+      var kids = [];
+      for (var i = 0; i < 4; i++) {
+        if (i < visible.length) {
+          var ic = itemIcon(visible[i]);
+          kids.push(makeNode(doc, 'span', {
+            class: 'atrium-mini',
+            'data-tone': ic.tone,
+            'aria-hidden': 'true',
+          }, lg ? [makeSvg(doc, ic.glyph, 10, 2.6, 'atrium-glyph')] : null));
+        } else {
+          kids.push(makeNode(doc, 'span', { class: 'atrium-mini is-ghost', 'aria-hidden': 'true' }));
+        }
+      }
+      if (o.needs) {
+        kids.push(makeNode(doc, 'span', { class: 'atrium-needs-pip', 'aria-hidden': 'true' }));
+      }
+      return makeNode(doc, 'span', { class: 'atrium-tile is-folder' + (lg ? ' is-lg' : '') }, kids);
+    }
+
+    function entryKey(entry) {
+      if (entry.kind === 'folder') return 'f:' + entry.id;
+      if (entry.kind === 'temp') return 't:' + entry.id;
+      return 'i:' + entry.id;
+    }
+
+    function entryTitle(entry) {
+      if (entry.kind === 'folder') {
+        var f = entry.folder;
+        return f.item_count >= 5 ? (f.name + ' \u00b7 ' + f.item_count + ' apps') : f.name;
+      }
+      if (entry.kind === 'temp') {
+        return entry.rt.title || ('Widget #' + entry.rt.mid);
+      }
+      var it = entry.item;
+      var lbl = itemLabel(it);
+      var tags = [];
+      if (it.widget && it.widget.guest_written) tags.push('Guest');
+      if (it.widget && it.widget.ended) tags.push('Ended');
+      return tags.length ? (lbl + ' (' + tags.join(', ') + ')') : lbl;
+    }
+
+    function entryPerms(entry) {
+      var role = curRole();
+      var vid = curViewerId();
+      if (entry.kind === 'temp') {
+        return {
+          canPin: canMutateRole(role) && (!entry.rt.isGuestAuthor || role === 'owner'),
+          canEdit: false,
+          canRemove: false,
+          canMove: false,
+          canCreateFolder: role === 'owner' || role === 'consul',
+          canDeleteFolder: false,
+          canLock: false,
+          showLockBadge: false,
+        };
+      }
+      if (entry.kind === 'folder') {
+        return permissions(role, {
+          kind: 'folder',
+          locked: entry.folder.locked,
+          hasLockedChild: folderHasLockedChild(entry.folder),
+          viewerId: vid,
+        });
+      }
+      var it = entry.item;
+      var pf = it.folder_id != null ? folderById(it.folder_id) : null;
+      return permissions(role, {
+        kind: 'item',
+        locked: it.locked,
+        parentLocked: !!(pf && pf.locked),
+        pinnedBy: it.pinned_by,
+        guestWritten: !!(it.widget && it.widget.guest_written),
+        viewerId: vid,
+      });
+    }
+
+    function focusItemControl(mid) {
+      if (!barEl || !barEl.isConnected) return false;
+      var num = Number(mid);
+      var btn = barEl.querySelector('[data-at-mid="' + num + '"]');
+      if (btn && btn.getClientRects().length) { btn.focus({ preventScroll: true }); return true; }
+      var it = itemByMid(num);
+      if (it && it.folder_id != null) {
+        var fBtn = barEl.querySelector('[data-at-folder="' + it.folder_id + '"]');
+        if (fBtn && fBtn.getClientRects().length) { fBtn.focus({ preventScroll: true }); return true; }
+      }
+      return false;
+    }
+    function focusOverflowControl() {
+      if (!barEl || !barEl.isConnected) return false;
+      var btn = barEl.querySelector('.atrium-cell[data-at-overflow="1"]');
+      if (btn && btn.getClientRects().length) { btn.focus({ preventScroll: true }); return true; }
+      return false;
+    }
+    function findFlipTarget(mid) {
+      if (!barEl || !barEl.isConnected) return null;
+      var num = Number(mid);
+      var direct = barEl.querySelector('[data-at-mid="' + num + '"]');
+      if (direct && direct.getClientRects().length) return direct;
+      var it = itemByMid(num);
+      if (it && it.folder_id != null) {
+        var fBtn = barEl.querySelector('[data-at-folder="' + it.folder_id + '"]');
+        if (fBtn && fBtn.getClientRects().length) return fBtn;
+      }
+      var ov = barEl.querySelector('.atrium-cell[data-at-overflow="1"]');
+      if (ov && ov.getClientRects().length) return ov;
+      return null;
+    }
+
+    function clearFlip() {
+      if (activeFlip) {
+        if (activeFlip.timer) root.clearTimeout(activeFlip.timer);
+        if (activeFlip.el) activeFlip.el.remove();
+        activeFlip = null;
+      }
+    }
+    function canAnimateFlip() {
+      if (reducedMotion()) return false;
+      if (doc.documentElement && doc.documentElement.dataset && doc.documentElement.dataset.kb === '1') return false;
+      var tb = typeof host.topbar === 'function' ? host.topbar() : doc.querySelector('.topbar');
+      if (!tb || !tb.isConnected || !tb.getClientRects().length) return false;
+      return true;
+    }
+    function runFlip(mid, fromRect, toRect, snap, shrinking) {
+      clearFlip();
+      if (!canAnimateFlip() || !fromRect || !toRect) return;
+      if (!(fromRect.width > 0 && fromRect.height > 0 && toRect.width > 0 && toRect.height > 0)) return;
+      var it = itemByMid(mid);
+      var ic = it ? itemIcon(it) : resolveAutoIcon(mid, snap && snap.title);
+      var title = it ? itemLabel(it) : ((snap && snap.title) || ('Widget #' + mid));
+      var proxy = makeNode(doc, 'div', { class: 'atrium-flip-proxy', 'data-at-flip': String(mid), 'aria-hidden': 'true' }, [
+        buildAppTile(ic, 28, { guest: !!(snap && snap.isGuestAuthor) }),
+        makeNode(doc, 'span', { class: 'atrium-flip-title', text: title }),
+      ]);
+      var w = Math.max(88, Math.min(280, Math.round(shrinking ? fromRect.width : toRect.width)));
+      var h = Math.max(40, Math.min(80, Math.round(shrinking ? fromRect.height : toRect.height)));
+      proxy.style.left = Math.round(fromRect.left) + 'px';
+      proxy.style.top = Math.round(fromRect.top) + 'px';
+      proxy.style.width = w + 'px';
+      proxy.style.height = h + 'px';
+      proxy.style.opacity = shrinking ? '0.96' : '0.45';
+      proxy.style.transform = 'translate3d(0px,0px,0px) scale(1,1)';
+      doc.body.appendChild(proxy);
+      void proxy.offsetWidth;
+      var dx = Math.round(toRect.left - fromRect.left);
+      var dy = Math.round(toRect.top - fromRect.top);
+      var sx = Math.max(0.2, Math.min(4, toRect.width / w));
+      var sy = Math.max(0.2, Math.min(4, toRect.height / h));
+      proxy.style.transform = 'translate3d(' + dx + 'px,' + dy + 'px,0px) scale(' + sx.toFixed(3) + ',' + sy.toFixed(3) + ')';
+      proxy.style.opacity = shrinking ? '0.3' : '0.96';
+      var done = function () { clearFlip(); };
+      proxy.addEventListener('transitionend', done, { once: true });
+      activeFlip = { el: proxy, timer: root.setTimeout(done, FLIP_MS + 90) };
+    }
+    function handleMinimizeAnim(mid, fromRect, snap) {
+      clearFlip();
+      var target = findFlipTarget(mid);
+      if (!target) return;
+      runFlip(mid, fromRect, target.getBoundingClientRect(), snap, true);
+    }
+    function handleRestoreAnim(mid, toRect, snap) {
+      clearFlip();
+      var source = findFlipTarget(mid);
+      if (!source) return;
+      runFlip(mid, source.getBoundingClientRect(), toRect, snap, false);
+    }
+
+    function extractFocusKey(el) {
+      if (!el || !el.getAttribute) return null;
+      var fid = el.getAttribute('data-at-folder');
+      if (fid) return 'folder:' + fid;
+      var iid = el.getAttribute('data-at-item');
+      if (iid) return 'item:' + iid;
+      var mid = el.getAttribute('data-at-mid');
+      if (el.getAttribute('data-at-temp') === '1' && mid) return 'temp:' + mid;
+      if (el.getAttribute('data-at-overflow') === '1') return 'more';
+      if (el.classList && el.classList.contains('atrium-done')) return 'done';
+      if (el.getAttribute('data-at-fopts')) return 'folder-opts:' + el.getAttribute('data-at-fopts');
+      if (el.getAttribute('data-at-empty-btn')) return 'empty-folder:' + el.getAttribute('data-at-empty-btn');
+      if (el.getAttribute('data-at-empty-del')) return 'empty-del:' + el.getAttribute('data-at-empty-del');
+      if (el.getAttribute('data-at-pop-act')) return 'pop-act:' + el.getAttribute('data-at-pop-act');
+      if (mid) return 'mid:' + mid;
+      return null;
+    }
+
+    function queryFocusByKey(key) {
+      if (!key) return null;
+      var i = key.indexOf(':');
+      var kind = i === -1 ? key : key.slice(0, i);
+      var id = i === -1 ? '' : key.slice(i + 1);
+      var sel = null;
+      if (kind === 'folder') sel = '[data-at-folder="' + id + '"]';
+      else if (kind === 'item') sel = '[data-at-item="' + id + '"]';
+      else if (kind === 'temp') sel = '[data-at-temp="1"][data-at-mid="' + id + '"]';
+      else if (kind === 'mid') sel = '[data-at-mid="' + id + '"]';
+      else if (kind === 'more') sel = '[data-at-overflow="1"]';
+      else if (kind === 'done') sel = '.atrium-done';
+      else if (kind === 'folder-opts') sel = '[data-at-fopts="' + id + '"]';
+      else if (kind === 'empty-folder') sel = '[data-at-empty-btn="' + id + '"]';
+      else if (kind === 'empty-del') sel = '[data-at-empty-del="' + id + '"]';
+      else if (kind === 'pop-act') sel = '[data-at-pop-act="' + id + '"]';
+      if (!sel) return null;
+      for (var p = popStack.length - 1; p >= 0; p--) {
+        var popEl = popStack[p].el;
+        if (popEl && popEl.isConnected) {
+          var inPop = popEl.querySelector(sel);
+          if (inPop && inPop.getClientRects().length) return inPop;
+        }
+      }
+      if (barEl && barEl.isConnected) {
+        var inBar = barEl.querySelector(sel);
+        if (inBar && inBar.getClientRects().length) return inBar;
+      }
+      if (kind === 'item') {
+        var it = itemById(Number(id));
+        if (it && it.folder_id != null && barEl && barEl.isConnected) {
+          var fb = barEl.querySelector('[data-at-folder="' + it.folder_id + '"]');
+          if (fb && fb.getClientRects().length) return fb;
+        }
+        if (barEl && barEl.isConnected) {
+          var ov = barEl.querySelector('[data-at-overflow="1"]');
+          if (ov && ov.getClientRects().length) return ov;
+        }
+      } else if (kind === 'folder' || kind === 'temp' || kind === 'mid') {
+        if (barEl && barEl.isConnected) {
+          var ov2 = barEl.querySelector('[data-at-overflow="1"]');
+          if (ov2 && ov2.getClientRects().length) return ov2;
+        }
+      }
+      return null;
+    }
+
+    function resolveFocusTarget(spec) {
+      var s = spec || {};
+      var byKey = queryFocusByKey(s.key);
+      if (byKey) return byKey;
+      if (s.el && s.el.isConnected && s.el.getClientRects && s.el.getClientRects().length && typeof s.el.focus === 'function') {
+        return s.el;
+      }
+      if (popStack.length) {
+        var topPop = popStack[popStack.length - 1].el;
+        var pb = topPop && topPop.isConnected && topPop.querySelector('button:not([disabled]):not([hidden])');
+        if (pb) return pb;
+      }
+      if (barEl && barEl.isConnected) {
+        var activeCell = rovingKey && barEl.querySelector('[data-at-key="' + rovingKey + '"]');
+        if (activeCell && activeCell.getClientRects().length) return activeCell;
+        var firstCell = barEl.querySelector('.atrium-cell');
+        if (firstCell && firstCell.getClientRects().length) return firstCell;
+      }
+      var qs = typeof host.anchorBefore === 'function' ? host.anchorBefore() : doc.getElementById('qs-open');
+      if (qs && qs.isConnected && !qs.hidden && typeof qs.focus === 'function') return qs;
+      var tb = typeof host.topbar === 'function' ? host.topbar() : doc.querySelector('.topbar');
+      return (tb && tb.querySelector('button:not([hidden]):not([disabled])')) || null;
+    }
+
+    function focusResolved(spec) {
+      var t = resolveFocusTarget(spec);
+      if (t && typeof t.focus === 'function') t.focus({ preventScroll: true });
+    }
+
+    function syncExpandedAttrs() {
+      if (!barEl || !barEl.isConnected) return;
+      var openOv = popStack.some(function (p) { return p.kind === 'overflow'; });
+      barEl.querySelectorAll('[data-at-overflow="1"]').forEach(function (b) {
+        b.setAttribute('aria-expanded', openOv ? 'true' : 'false');
+      });
+      barEl.querySelectorAll('[data-at-folder]').forEach(function (b) {
+        var fid = Number(b.getAttribute('data-at-folder'));
+        var openF = popStack.some(function (p) { return p.kind === 'folder' && p.data.folderId === fid; });
+        b.setAttribute('aria-expanded', openF ? 'true' : 'false');
+      });
+    }
+
+    function restoreFocusOutsideBar() {
+      var active = doc.activeElement;
+      var inside = (barEl && barEl.contains(active)) || popStack.some(function (p) { return p.el && p.el.contains(active); });
+      if (!inside) return;
+      var qs = typeof host.anchorBefore === 'function' ? host.anchorBefore() : doc.getElementById('qs-open');
+      if (qs && qs.isConnected && !qs.hidden && typeof qs.focus === 'function') {
+        qs.focus({ preventScroll: true });
+        return;
+      }
+      var tb = typeof host.topbar === 'function' ? host.topbar() : doc.querySelector('.topbar');
+      var fallback = tb && tb.querySelector('button:not([hidden]):not([disabled])');
+      if (fallback && typeof fallback.focus === 'function') fallback.focus({ preventScroll: true });
+    }
+
+    function removeBarDom() {
+      clearClickSuppression();
+      cancelDrag(false);
+      cancelHold();
+      restoreFocusOutsideBar();
+      closePopovers(false);
+      if (ro) { ro.disconnect(); ro = null; }
+      if (barEl) { barEl.remove(); barEl = null; }
+      if (liveEl) { liveEl.remove(); liveEl = null; }
+      dropLineEl = null;
+      arranging = false;
+      kbGrab = null;
+      rovingKey = null;
+    }
+
+    function ensureBarDom() {
+      var qs = typeof host.anchorBefore === 'function' ? host.anchorBefore() : doc.getElementById('qs-open');
+      if (!qs || !qs.parentNode) return false;
+      if (!barEl || !barEl.isConnected) {
+        barEl = makeNode(doc, 'div', {
+          id: 'atrium-bar',
+          class: 'atrium-bar',
+          role: 'toolbar',
+          'aria-label': 'Atrium widgets',
+        });
+        barEl.addEventListener('scroll', cancelHold, { passive: true });
+        qs.parentNode.insertBefore(barEl, qs);
+        if (typeof root.ResizeObserver === 'function') {
+          var tb = typeof host.topbar === 'function' ? host.topbar() : qs.parentNode;
+          ro = new root.ResizeObserver(scheduleRender);
+          ro.observe(tb);
+        }
+      }
+      if (!liveEl || !liveEl.isConnected) {
+        liveEl = makeNode(doc, 'div', {
+          id: 'atrium-live',
+          class: 'sr-only',
+          role: 'status',
+          'aria-live': 'polite',
+        });
+        stageHost().appendChild(liveEl);
+      }
+      return true;
+    }
+
+    function measureAvailablePx() {
+      var tb = typeof host.topbar === 'function' ? host.topbar() : (barEl && barEl.parentNode);
+      if (!tb || !tb.getBoundingClientRect) return undefined;
+      var tRect = tb.getBoundingClientRect();
+      if (!(tRect.width > 0)) return undefined;
+      var used = 0;
+      var kids = tb.children;
+      var phone = isPhone();
+      var nav = null;
+      for (var i = 0; i < kids.length; i++) {
+        var ch = kids[i];
+        if (ch === barEl || ch.hidden) continue;
+        var cs = root.getComputedStyle ? root.getComputedStyle(ch) : null;
+        if (cs && (cs.display === 'none' || cs.position === 'absolute' || cs.position === 'fixed')) continue;
+        if (ch.classList && ch.classList.contains('tabs')) { nav = ch; continue; }
+        var r = ch.getBoundingClientRect();
+        if (r.width > 0) used += r.width + 8;
+      }
+      if (!phone && nav) {
+        var navMin = Math.max(240, nav.scrollWidth ? Math.min(nav.scrollWidth, 420) : 280);
+        used += navMin;
+      }
+      if (arranging) used += 60;
+      return Math.max(36, Math.floor(tRect.width - used - 16));
+    }
+
+    function scheduleRender() {
+      if (resizeRaf) return;
+      resizeRaf = (root.requestAnimationFrame || function (fn) { return root.setTimeout(fn, 16); })(function () {
+        resizeRaf = 0;
+        render();
+      });
+    }
+
+    function clearDropIndicator() {
+      if (dropLineEl && dropLineEl.parentNode) dropLineEl.remove();
+      if (barEl) barEl.querySelectorAll('.is-drop-folder').forEach(function (n) { n.classList.remove('is-drop-folder'); });
+      doc.querySelectorAll('.atrium-grid-cell.is-drop-folder').forEach(function (n) { n.classList.remove('is-drop-folder'); });
+    }
+
+    function showDropLine(targetEl, after) {
+      clearDropIndicator();
+      if (!targetEl) return;
+      if (!dropLineEl) dropLineEl = makeNode(doc, 'div', { class: 'atrium-drop-line', 'aria-hidden': 'true' });
+      if (barEl && barEl.contains(targetEl)) {
+        var br = barEl.getBoundingClientRect();
+        var tr = targetEl.getBoundingClientRect();
+        var scale = curScale();
+        var left = ((after ? tr.right : tr.left) - br.left) / scale - 1;
+        dropLineEl.style.left = Math.round(left) + 'px';
+        barEl.appendChild(dropLineEl);
+        return;
+      }
+      var itemWrap = targetEl.closest && targetEl.closest('.atrium-grid-item');
+      if (itemWrap) {
+        dropLineEl.style.left = after ? 'calc(100% + 2px)' : '-4px';
+        itemWrap.appendChild(dropLineEl);
+      }
+    }
+
+    function setArranging(on, announceText) {
+      var next = !!on;
+      if (arranging === next) return;
+      arranging = next;
+      if (!next) {
+        cancelDrag(false);
+        kbGrab = null;
+        clearDropIndicator();
+      }
+      render();
+      if (announceText) notifyLive(announceText);
+      else notifyLive(next ? 'Arrange mode on. Drag icons or press Space to move.' : 'Arrange mode off.');
+    }
+
+    function render() {
+      var curated = visibleCuratedEntries();
+      var temps = tempRuntimeEntries();
+      var empties = emptyFoldersList();
+      if (curated.length === 0 && temps.length === 0) {
+        removeBarDom();
+        return;
+      }
+      if (!ensureBarDom()) return;
+      var showEmptyManage = arranging && empties.length > 0 && (curRole() === 'owner' || curRole() === 'consul');
+      var focusedEl = doc.activeElement;
+      var barFocusSpec = null;
+      if (barEl.contains(focusedEl)) {
+        barFocusSpec = { key: extractFocusKey(focusedEl), el: null };
+      }
+
+      barEl.classList.toggle('is-arranging', arranging);
+      var vw = root.innerWidth || 1280;
+      var availPx = measureAvailablePx();
+      var plan = computeStripLayout(curated, temps, vw, availPx, showEmptyManage);
+      var kids = [];
+      var renderedKeys = [];
+
+      function appendEntry(entry) {
+        var key = entryKey(entry);
+        renderedKeys.push(key);
+        var cell = buildTopCell(entry, key);
+        kids.push(cell);
+      }
+
+      for (var i = 0; i < plan.curated.length; i++) appendEntry(plan.curated[i]);
+      if (plan.showOverflow) {
+        var ovKey = 'overflow';
+        renderedKeys.push(ovKey);
+        kids.push(buildOverflowCell(plan, empties));
+      }
+      if (plan.showSep) kids.push(makeNode(doc, 'span', { class: 'atrium-sep', 'aria-hidden': 'true' }));
+      for (var j = 0; j < plan.temps.length; j++) appendEntry(plan.temps[j]);
+      if (arranging) {
+        kids.push(makeNode(doc, 'button', {
+          type: 'button',
+          class: 'atrium-done',
+          text: 'Done',
+          onclick: function (ev) { ev.stopPropagation(); setArranging(false); },
+        }));
+      }
+
+      if (!rovingKey || renderedKeys.indexOf(rovingKey) === -1) rovingKey = renderedKeys[0] || null;
+      barEl.replaceChildren.apply(barEl, kids);
+      syncRovingTabindex();
+      syncExpandedAttrs();
+
+      if (barFocusSpec) focusResolved(barFocusSpec);
+
+      // Refresh open folder or overflow popover in place when layout updates.
+      for (var p = 0; p < popStack.length; p++) {
+        var entryPop = popStack[p];
+        var hadPopFocus = !!(entryPop.el && entryPop.el.contains(doc.activeElement));
+        var popFocusKey = hadPopFocus ? extractFocusKey(doc.activeElement) : null;
+        if (entryPop.kind === 'folder') {
+          var f = folderById(entryPop.data.folderId);
+          if (!f || !f.item_count) { closePopovers(true); break; }
+          populateFolderPopover(entryPop.el, f);
+          entryPop.el.classList.toggle('is-arranging', arranging);
+          entryPop.el.classList.toggle('is-cols-3', f.item_count >= 5);
+          if (hadPopFocus) focusResolved({ key: popFocusKey, el: null });
+        } else if (entryPop.kind === 'overflow') {
+          populateOverflowPopover(entryPop.el, plan, empties);
+          entryPop.el.classList.toggle('is-arranging', arranging);
+          if (hadPopFocus) focusResolved({ key: popFocusKey, el: null });
+        }
+      }
+    }
+
+    function syncRovingTabindex() {
+      if (!barEl) return;
+      var btns = barEl.querySelectorAll('.atrium-cell');
+      var found = false;
+      for (var i = 0; i < btns.length; i++) {
+        var isActive = btns[i].getAttribute('data-at-key') === rovingKey;
+        if (isActive) found = true;
+        btns[i].setAttribute('tabindex', isActive ? '0' : '-1');
+      }
+      if (!found && btns.length) {
+        rovingKey = btns[0].getAttribute('data-at-key');
+        btns[0].setAttribute('tabindex', '0');
+      }
+    }
+
+    function buildTopCell(entry, key) {
+      var perms = entryPerms(entry);
+      var title = entryTitle(entry);
+      var art;
+      var dotState = null;
+      var attrs = {
+        type: 'button',
+        class: 'atrium-cell' + (perms.canMove && entry.kind !== 'temp' ? ' is-editable' : ''),
+        'data-at-key': key,
+        'data-tip': title,
+        'aria-label': title,
+        tabindex: rovingKey === key ? '0' : '-1',
+      };
+      if (entry.kind === 'folder') {
+        art = buildFolderTile(entry.folder, 28, { needs: folderNeedsYou(entry.folder) });
+        dotState = folderActivity(entry.folder);
+        attrs['data-at-folder'] = String(entry.id);
+        attrs['aria-haspopup'] = 'dialog';
+        attrs['aria-expanded'] = popStack.some(function (p) { return p.kind === 'folder' && p.data.folderId === entry.id; }) ? 'true' : 'false';
+      } else if (entry.kind === 'temp') {
+        art = buildAppTile(resolveAutoIcon(entry.rt.mid, entry.rt.title), 28, {
+          guest: !!entry.rt.isGuestAuthor,
+          needs: !!entry.rt.needsYou,
+        });
+        dotState = rtStateOf(entry.rt.mid);
+        attrs['data-at-mid'] = String(entry.rt.mid);
+        attrs['data-at-temp'] = '1';
+      } else {
+        var it = entry.item;
+        var itEnded = !!(it.widget && it.widget.ended);
+        art = buildAppTile(itemIcon(it), 28, {
+          guest: !!(it.widget && it.widget.guest_written),
+          ended: itEnded,
+          needs: !it.hidden && !itEnded && rtNeedsYou(it.widget_message_id),
+        });
+        dotState = !it.hidden ? rtStateOf(it.widget_message_id) : null;
+        attrs['data-at-item'] = String(it.id);
+        if (!it.hidden) attrs['data-at-mid'] = String(it.widget_message_id);
+      }
+      if (kbGrab && kbGrab.kind === entry.kind && kbGrab.id === entry.id) attrs.class += ' is-kb-grabbed';
+      var dotCls = getDotClass(dotState);
+      var kids = [art];
+      if (dotCls) kids.push(makeNode(doc, 'span', { class: dotCls, 'aria-hidden': 'true' }));
+      if (arranging) {
+        if (entry.kind !== 'temp') {
+          if (perms.canRemove) {
+            kids.push(makeNode(doc, 'span', {
+              class: 'atrium-rm',
+              role: 'button',
+              tabindex: '-1',
+              'aria-label': entry.kind === 'folder' ? ('Delete folder ' + entry.folder.name) : ('Remove ' + itemLabel(entry.item)),
+              text: '\u2212',
+              onclick: function (ev) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (entry.kind === 'folder') confirmDeleteFolder(entry.folder, btn);
+                else unpinItem(entry.item.id);
+              },
+            }));
+          } else if (perms.showLockBadge) {
+            kids.push(makeNode(doc, 'span', { class: 'atrium-lock', 'aria-hidden': 'true' }, [makeLockSvg(doc, 8)]));
+          }
+        }
+      }
+      var btn = makeNode(doc, 'button', attrs, kids);
+      bindTileInteractions(btn, entry, 'bar');
+      return btn;
+    }
+
+    function buildOverflowCell(plan, empties) {
+      var anyActivity = null;
+      var anyNeeds = false;
+      var rank = { visible: 1, minimized: 2, playing: 3 };
+      var checkList = plan.overflowCurated.concat(plan.overflowTemps);
+      for (var i = 0; i < checkList.length; i++) {
+        var e = checkList[i];
+        var st = e.kind === 'folder' ? folderActivity(e.folder) : e.kind === 'temp' ? rtStateOf(e.rt.mid) : (!e.item.hidden ? rtStateOf(e.item.widget_message_id) : null);
+        if (st && (!anyActivity || rank[st] > rank[anyActivity])) anyActivity = st;
+        if (e.kind === 'folder' ? folderNeedsYou(e.folder) : e.kind === 'temp' ? !!e.rt.needsYou : (!e.item.hidden && !(e.item.widget && e.item.widget.ended) && rtNeedsYou(e.item.widget_message_id))) {
+          anyNeeds = true;
+        }
+      }
+      var label = plan.collapsedAll ? 'Atrium widgets' : 'More Atrium widgets';
+      if (empties.length && arranging && (curRole() === 'owner' || curRole() === 'consul')) {
+        label += ' (' + empties.length + ' empty folder' + (empties.length === 1 ? '' : 's') + ')';
+      }
+      var tileKids = [makeNode(doc, 'span', { 'aria-hidden': 'true', text: '\u2026' })];
+      if (anyNeeds) tileKids.push(makeNode(doc, 'span', { class: 'atrium-needs-pip', 'aria-hidden': 'true' }));
+      var dots = makeNode(doc, 'span', { class: 'atrium-tile is-overflow' }, tileKids);
+      var kids = [dots];
+      var dotCls = getDotClass(anyActivity);
+      if (dotCls) kids.push(makeNode(doc, 'span', { class: dotCls, 'aria-hidden': 'true' }));
+      var btn = makeNode(doc, 'button', {
+        type: 'button',
+        class: 'atrium-cell',
+        'data-at-key': 'overflow',
+        'data-at-overflow': '1',
+        'data-tip': label,
+        'aria-label': label,
+        'aria-haspopup': 'dialog',
+        'aria-expanded': popStack.some(function (p) { return p.kind === 'overflow'; }) ? 'true' : 'false',
+        tabindex: rovingKey === 'overflow' ? '0' : '-1',
+        onclick: function (ev) {
+          ev.stopPropagation();
+          toggleOverflowPopover(btn);
+        },
+        onkeydown: function (ev) { handleBarKey(ev, btn, null); },
+        oncontextmenu: function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          openOverflowContextMenu(btn);
+        },
+      }, kids);
+      return btn;
+    }
+
+    function clearClickSuppression() {
+      if (!clickSuppress) return;
+      if (clickSuppress.timer) root.clearTimeout(clickSuppress.timer);
+      doc.removeEventListener('click', clickSuppress.onClick, true);
+      doc.removeEventListener('pointerdown', clickSuppress.onDown, true);
+      doc.removeEventListener('pointerup', clickSuppress.onUp, true);
+      doc.removeEventListener('pointercancel', clickSuppress.onCancel, true);
+      clickSuppress = null;
+    }
+
+    function armClickSuppression(sourceBtn, sourceKey, pointerStillDown, pid) {
+      clearClickSuppression();
+      var s = { timer: 0, onClick: null, onDown: null, onUp: null, onCancel: null };
+      function isSourceTarget(target) {
+        if (!target) return false;
+        if (sourceBtn && sourceBtn.isConnected && (sourceBtn === target || (sourceBtn.contains && sourceBtn.contains(target)))) return true;
+        if (sourceKey && target.closest) {
+          var match = target.closest('[data-at-key="' + sourceKey + '"]');
+          if (match) return true;
+        }
+        return false;
+      }
+      function armExpiry() {
+        if (s.timer) root.clearTimeout(s.timer);
+        s.timer = root.setTimeout(clearClickSuppression, 80);
+      }
+      s.onClick = function (ce) {
+        if (isSourceTarget(ce.target)) {
+          ce.preventDefault();
+          ce.stopPropagation();
+        }
+        clearClickSuppression();
+      };
+      s.onDown = function () {
+        clearClickSuppression();
+      };
+      s.onUp = function (ue) {
+        if (pid == null || ue.pointerId === pid) armExpiry();
+      };
+      s.onCancel = function (ce) {
+        if (pid == null || ce.pointerId === pid) clearClickSuppression();
+      };
+      clickSuppress = s;
+      doc.addEventListener('click', s.onClick, true);
+      if (pointerStillDown) {
+        doc.addEventListener('pointerup', s.onUp, true);
+        doc.addEventListener('pointercancel', s.onCancel, true);
+      } else {
+        armExpiry();
+      }
+      root.setTimeout(function () {
+        if (clickSuppress === s) doc.addEventListener('pointerdown', s.onDown, true);
+      }, 0);
+    }
+
+    function bindTileInteractions(btn, entry, surface) {
+      btn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        if (arranging) {
+          if (entry.kind === 'folder') openFolderPopover(entry.folder.id, btn);
+          else openEntryMenu(entry, btn, true);
+          return;
+        }
+        if (entry.kind === 'folder') {
+          toggleFolderPopover(entry.folder.id, btn);
+        } else {
+          activateEntry(entry, btn);
+        }
+      });
+
+      btn.addEventListener('contextmenu', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openEntryMenu(entry, btn, false);
+      });
+
+      btn.addEventListener('keydown', function (ev) {
+        if (surface === 'bar') handleBarKey(ev, btn, entry);
+        else handleGridKey(ev, btn, entry);
+      });
+
+      btn.addEventListener('pointerdown', function (ev) {
+        if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+        if (ev.target && ev.target.closest && ev.target.closest('.atrium-rm')) return;
+        if (arranging) {
+          if (entry.kind !== 'temp' && entryPerms(entry).canMove) {
+            beginDragCandidate(ev, btn, entry, surface);
+          }
+          return;
+        }
+        startHold(ev, btn, entry);
+      });
+    }
+
+    function startHold(ev, btn, entry) {
+      cancelHold();
+      var startX = ev.clientX;
+      var startY = ev.clientY;
+      var pid = ev.pointerId;
+      var timer = root.setTimeout(function () {
+        cancelHold();
+        armClickSuppression(btn, entryKey(entry), true, pid);
+        if (canMutateRole(curRole())) {
+          setArranging(true);
+          notifyLive('Arrange mode enabled.');
+        } else {
+          openEntryMenu(entry, btn, true);
+        }
+      }, HOLD_MS);
+      var onMove = function (me) {
+        if (me.pointerId !== pid) return;
+        if (Math.hypot(me.clientX - startX, me.clientY - startY) > MOVE_PX) cancelHold();
+      };
+      var onDownExtra = function (de) {
+        if (de.pointerId !== pid) cancelHold();
+      };
+      var onEnd = function () { cancelHold(); };
+      activeHold = { timer: timer, pid: pid, onMove: onMove, onDownExtra: onDownExtra, onEnd: onEnd };
+      doc.addEventListener('pointermove', onMove, true);
+      doc.addEventListener('pointerdown', onDownExtra, true);
+      doc.addEventListener('pointerup', onEnd, true);
+      doc.addEventListener('pointercancel', onEnd, true);
+      root.addEventListener('blur', onEnd);
+    }
+
+    function cancelHold() {
+      if (!activeHold) return;
+      root.clearTimeout(activeHold.timer);
+      doc.removeEventListener('pointermove', activeHold.onMove, true);
+      doc.removeEventListener('pointerdown', activeHold.onDownExtra, true);
+      doc.removeEventListener('pointerup', activeHold.onEnd, true);
+      doc.removeEventListener('pointercancel', activeHold.onEnd, true);
+      root.removeEventListener('blur', activeHold.onEnd);
+      activeHold = null;
+    }
+
+    function beginDragCandidate(ev, btn, entry, surface) {
+      cancelDrag(false);
+      var pid = ev.pointerId;
+      var startX = ev.clientX;
+      var startY = ev.clientY;
+      var moved = false;
+      var captured = false;
+      var finished = false;
+      var dwellTimer = 0;
+      var dwellTarget = null;
+      var dropSpec = null;
+
+      function clearDwell() {
+        if (dwellTimer) { root.clearTimeout(dwellTimer); dwellTimer = 0; }
+        dwellTarget = null;
+      }
+
+      function hitTileAt(x, y) {
+        if (!doc.elementFromPoint) return null;
+        var el = doc.elementFromPoint(x, y);
+        if (!el || !el.closest) return null;
+        var cell = el.closest('.atrium-cell[data-at-key], .atrium-grid-cell[data-at-key]');
+        if (!cell) return null;
+        if (cell.getAttribute('data-at-key') === entryKey(entry)) return null;
+        if (cell.getAttribute('data-at-overflow') === '1' || cell.getAttribute('data-at-temp') === '1') return null;
+        return cell;
+      }
+
+      function readTargetRef(cell) {
+        var fid = cell.getAttribute('data-at-folder');
+        if (fid) return { kind: 'folder', id: Number(fid), folder: folderById(Number(fid)) };
+        var iid = cell.getAttribute('data-at-item');
+        if (iid) return { kind: 'item', id: Number(iid), item: itemById(Number(iid)) };
+        return null;
+      }
+
+      function onMove(me) {
+        if (me.pointerId !== pid) return;
+        if (!moved) {
+          if (Math.hypot(me.clientX - startX, me.clientY - startY) < 6) return;
+          moved = true;
+          btn.classList.add('is-dragging');
+          try {
+            if (btn.setPointerCapture) {
+              btn.setPointerCapture(pid);
+              captured = true;
+            }
+          } catch (_e) { /* ignored */ }
+        }
+        var target = hitTileAt(me.clientX, me.clientY);
+        if (!target) {
+          clearDwell();
+          // Dragging a folder child outside onto #atrium-bar moves it back to top level.
+          if (surface === 'folder' && entry.kind === 'item' && barEl) {
+            var br = barEl.getBoundingClientRect();
+            if (me.clientX >= br.left && me.clientX <= br.right && me.clientY >= br.top && me.clientY <= br.bottom) {
+              dropSpec = { action: 'to_top' };
+              showDropLine(barEl.lastElementChild || barEl, false);
+              return;
+            }
+          }
+          dropSpec = null;
+          clearDropIndicator();
+          return;
+        }
+        var tRef = readTargetRef(target);
+        if (!tRef) { clearDwell(); dropSpec = null; clearDropIndicator(); return; }
+        var rect = target.getBoundingClientRect();
+        var zone = classifyDragZone(me.clientX - rect.left, rect.width);
+        var inFolderGrid = !!target.closest('.atrium-pop.is-folder');
+        if (entry.kind === 'folder' && inFolderGrid) { clearDwell(); clearDropIndicator(); dropSpec = null; return; }
+        var allowFolderDrop = entry.kind === 'item' && !inFolderGrid && (
+          (tRef.kind === 'folder' && (curRole() === 'owner' || !tRef.folder.locked)) ||
+          (tRef.kind === 'item' && tRef.item && tRef.item.folder_id == null && entryPerms(entry).canCreateFolder && entryPerms({ kind: 'item', id: tRef.id, item: tRef.item }).canMove)
+        );
+        if (zone === 'center' && allowFolderDrop) {
+          if (dwellTarget !== target) {
+            clearDwell();
+            clearDropIndicator();
+            dropSpec = null;
+            dwellTarget = target;
+            dwellTimer = root.setTimeout(function () {
+              dwellTimer = 0;
+              if (!activeDrag || dwellTarget !== target) return;
+              target.classList.add('is-drop-folder');
+              dropSpec = tRef.kind === 'folder'
+                ? { action: 'into_folder', folderId: tRef.id }
+                : { action: 'create_folder', otherItemId: tRef.id };
+            }, DWELL_MS);
+          }
+        } else {
+          clearDwell();
+          var beforeTarget = zone === 'after' ? null : tRef;
+          dropSpec = {
+            action: 'reorder',
+            destFolderId: inFolderGrid ? popStack.filter(function (p) { return p.kind === 'folder'; }).slice(-1)[0].data.folderId : null,
+            ref: tRef,
+            after: zone === 'after',
+            beforeTarget: beforeTarget,
+          };
+          showDropLine(target, zone === 'after');
+        }
+      }
+
+      function onDragKeyDown(ke) {
+        if (ke.key !== 'Escape') return;
+        ke.preventDefault();
+        ke.stopPropagation();
+        if (typeof ke.stopImmediatePropagation === 'function') ke.stopImmediatePropagation();
+        cancelDrag(true);
+      }
+
+      function finish(commit, pointerStillDown) {
+        if (finished) return;
+        finished = true;
+        doc.removeEventListener('pointermove', onMove, true);
+        doc.removeEventListener('pointerup', onUp, true);
+        doc.removeEventListener('pointercancel', onCancel, true);
+        btn.removeEventListener('lostpointercapture', onCancel);
+        root.removeEventListener('blur', onCancel);
+        root.removeEventListener('keydown', onDragKeyDown, true);
+        clearDwell();
+        clearDropIndicator();
+        btn.classList.remove('is-dragging');
+        if (btn.releasePointerCapture) {
+          try {
+            if (captured || (btn.hasPointerCapture && btn.hasPointerCapture(pid))) {
+              btn.releasePointerCapture(pid);
+            }
+          } catch (_e) { /* ignored */ }
+        }
+        activeDrag = null;
+        if (moved) armClickSuppression(btn, entryKey(entry), !!pointerStillDown, pid);
+        if (!commit || !moved || !dropSpec) return;
+        commitDrop(entry, dropSpec, btn);
+      }
+
+      function onUp(ue) { if (ue.pointerId === pid) finish(true, false); }
+      function onCancel() { finish(false, false); }
+
+      activeDrag = { cancel: function (stillDown) { finish(false, stillDown !== false); } };
+      doc.addEventListener('pointermove', onMove, true);
+      doc.addEventListener('pointerup', onUp, true);
+      doc.addEventListener('pointercancel', onCancel, true);
+      btn.addEventListener('lostpointercapture', onCancel);
+      root.addEventListener('blur', onCancel);
+      root.addEventListener('keydown', onDragKeyDown, true);
+    }
+
+    function cancelDrag(announceCancel) {
+      if (!activeDrag) return;
+      activeDrag.cancel(true);
+      if (announceCancel) notifyLive('Move canceled.');
+    }
+
+    function computeBeforeRef(containerEntries, draggedKey, targetRef, after) {
+      var list = containerEntries.filter(function (e) { return !(e.kind === draggedKey.kind && e.id === draggedKey.id); });
+      var idx = -1;
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].kind === targetRef.kind && list[i].id === targetRef.id) { idx = i; break; }
+      }
+      if (idx === -1) return null;
+      var ins = after ? idx + 1 : idx;
+      if (ins >= list.length) return null;
+      return { kind: list[ins].kind, id: list[ins].id };
+    }
+
+    function commitDrop(entry, spec, anchorBtn) {
+      if (!layout) return;
+      if (spec.action === 'to_top') {
+        applyOps([{ op: 'move', target: { kind: 'item', id: entry.id }, folder_id: null, before: null }]);
+        return;
+      }
+      if (spec.action === 'into_folder') {
+        applyOps([{ op: 'move', target: { kind: 'item', id: entry.id }, folder_id: spec.folderId, before: null }]);
+        return;
+      }
+      if (spec.action === 'create_folder') {
+        var tempId = 'new-folder-1';
+        var other = itemById(spec.otherItemId);
+        if (!other) return;
+        applyOps([
+          { op: 'folder_create', name: 'New folder', before: { kind: 'item', id: other.id }, temp_id: tempId },
+          { op: 'move', target: { kind: 'item', id: other.id }, folder_id: tempId, before: null },
+          { op: 'move', target: { kind: 'item', id: entry.id }, folder_id: tempId, before: null },
+        ], {
+          onSuccess: function (res) {
+            var created = null;
+            for (var i = 0; i < res.folders.length; i++) {
+              var f = res.folders[i];
+              if (f.item_ids.indexOf(other.id) !== -1 && f.item_ids.indexOf(entry.id) !== -1) { created = f; break; }
+            }
+            if (created) {
+              var fKey = 'folder:' + created.id;
+              openRenameDialog(created, queryFocusByKey(fKey) || anchorBtn, fKey);
+            }
+          },
+        });
+        return;
+      }
+      if (spec.action === 'reorder') {
+        var destFid = spec.destFolderId;
+        var entries = destFid == null
+          ? layout.order.slice()
+          : (folderById(destFid).item_ids || []).map(function (id) { return { kind: 'item', id: id }; });
+        var beforeRef = computeBeforeRef(entries, { kind: entry.kind, id: entry.id }, spec.ref, spec.after);
+        applyOps([{ op: 'move', target: { kind: entry.kind, id: entry.id }, folder_id: destFid, before: beforeRef }]);
+      }
+    }
+
+    function handleBarKey(ev, btn, entry) {
+      if (ev.isComposing) return;
+      var k = ev.key;
+      if ((ev.shiftKey && k === 'F10') || k === 'ContextMenu') {
+        ev.preventDefault();
+        if (entry) openEntryMenu(entry, btn, true);
+        else openOverflowContextMenu(btn);
+        return;
+      }
+      if (k === 'ArrowLeft' || k === 'ArrowRight' || k === 'Home' || k === 'End') {
+        ev.preventDefault();
+        if (kbGrab && entry && (k === 'ArrowLeft' || k === 'ArrowRight')) {
+          stepKbGrab(k === 'ArrowLeft' ? -1 : 1);
+          return;
+        }
+        var btns = Array.prototype.slice.call(barEl.querySelectorAll('.atrium-cell'));
+        var idx = btns.indexOf(btn);
+        if (idx === -1) return;
+        var next = k === 'Home' ? 0 : k === 'End' ? btns.length - 1 : (idx + (k === 'ArrowRight' ? 1 : btns.length - 1)) % btns.length;
+        rovingKey = btns[next].getAttribute('data-at-key');
+        syncRovingTabindex();
+        btns[next].focus({ preventScroll: true });
+        return;
+      }
+      if (k === ' ' && arranging && entry && entry.kind !== 'temp' && entryPerms(entry).canMove) {
+        ev.preventDefault();
+        if (kbGrab && kbGrab.kind === entry.kind && kbGrab.id === entry.id) {
+          commitKbGrab();
+        } else {
+          kbGrab = { kind: entry.kind, id: entry.id, folderId: null, targetIdx: topEntryIndex(entry.kind, entry.id) };
+          render();
+          notifyLive('Grabbed ' + entryTitle(entry) + '. Use Left or Right arrow, Enter to drop, Escape to cancel.');
+        }
+        return;
+      }
+      if (k === 'Enter' && kbGrab) {
+        ev.preventDefault();
+        commitKbGrab();
+      }
+    }
+
+    function handleGridKey(ev, btn, entry) {
+      if (ev.isComposing) return;
+      if ((ev.shiftKey && ev.key === 'F10') || ev.key === 'ContextMenu') {
+        ev.preventDefault();
+        openEntryMenu(entry, btn, true);
+      }
+    }
+
+    function topEntryIndex(kind, id) {
+      var list = visibleCuratedEntries();
+      for (var i = 0; i < list.length; i++) if (list[i].kind === kind && list[i].id === id) return i;
+      return 0;
+    }
+
+    function stepKbGrab(delta) {
+      if (!kbGrab || !layout) return;
+      var list = visibleCuratedEntries();
+      var cur = kbGrab.targetIdx;
+      var next = Math.max(0, Math.min(list.length - 1, cur + delta));
+      if (next === cur) return;
+      kbGrab.targetIdx = next;
+      notifyLive('Position ' + (next + 1) + ' of ' + list.length + '. Press Enter to save or Escape to cancel.');
+    }
+
+    function commitKbGrab() {
+      var g = kbGrab;
+      kbGrab = null;
+      if (!g || !layout) { render(); return; }
+      var list = visibleCuratedEntries();
+      var filtered = list.filter(function (e) { return !(e.kind === g.kind && e.id === g.id); });
+      var beforeRef = g.targetIdx < filtered.length ? { kind: filtered[g.targetIdx].kind, id: filtered[g.targetIdx].id } : null;
+      applyOps([{ op: 'move', target: { kind: g.kind, id: g.id }, folder_id: null, before: beforeRef }], {
+        onSuccess: function () { notifyLive('Order updated.'); },
+      });
+      render();
+    }
+
+    function activateEntry(entry, anchorBtn) {
+      if (entry.kind === 'temp') {
+        ensureWidgetsReady().then(function (w) {
+          if (w) w.openRuntime(entry.rt.mid, { convId: entry.rt.convId, title: entry.rt.title, triggerEl: anchorBtn, focus: true });
+        }).catch(function () {});
+        return;
+      }
+      var it = entry.item;
+      if (!it || it.hidden) {
+        host.toast && host.toast('This widget is in a chat you cannot access.', 'bad');
+        return;
+      }
+      if (it.widget && it.widget.ended) {
+        closePopovers(false);
+        if (typeof host.jump === 'function') host.jump(it.widget_message_id, it.conversation_id);
+        return;
+      }
+      closePopovers(false);
+      ensureWidgetsReady().then(function (w) {
+        if (!w) return;
+        w.openRuntime(it.widget_message_id, {
+          convId: it.conversation_id,
+          title: itemLabel(it),
+          triggerEl: anchorBtn,
+          focus: true,
+        });
+      }).catch(function () {});
+    }
+
+    function closeTopPopover(restoreFocus) {
+      if (!popStack.length) return false;
+      var top = popStack.pop();
+      if (top.el) top.el.remove();
+      if (popStack.length === 0 && scrimEl) { scrimEl.remove(); scrimEl = null; }
+      if (popStack.length === 0) doc.removeEventListener('pointerdown', onOutsidePointer, true);
+      if (top.kind === 'folder' || top.kind === 'overflow') render();
+      else syncExpandedAttrs();
+      if (restoreFocus) focusResolved(top.returnFocusSpec);
+      return true;
+    }
+
+    function closePopovers(restoreFocus) {
+      var retSpec = popStack.length ? popStack[0].returnFocusSpec : null;
+      while (popStack.length) {
+        var p = popStack.pop();
+        if (p.el) p.el.remove();
+      }
+      if (scrimEl) { scrimEl.remove(); scrimEl = null; }
+      doc.removeEventListener('pointerdown', onOutsidePointer, true);
+      syncExpandedAttrs();
+      if (restoreFocus && retSpec) focusResolved(retSpec);
+    }
+
+    function onOutsidePointer(ev) {
+      if (!popStack.length) return;
+      var t = ev.target;
+      if (t && t.closest && (t.closest('.atrium-pop') || t.closest('.atrium-bar'))) return;
+      closePopovers(false);
+    }
+
+    function ensureScrimIfPhone() {
+      if (!isPhone()) return;
+      if (!scrimEl) {
+        scrimEl = makeNode(doc, 'div', {
+          class: 'atrium-scrim',
+          'aria-hidden': 'true',
+          onclick: function () { closePopovers(true); },
+        });
+        doc.body.appendChild(scrimEl);
+      }
+    }
+
+    function positionPopover(pop, anchor) {
+      if (isPhone()) {
+        pop.classList.add('is-sheet');
+        return;
+      }
+      pop.classList.remove('is-sheet');
+      var vw = root.innerWidth || 1280;
+      var vh = root.innerHeight || 800;
+      var r = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : { left: vw - 340, bottom: 56, right: vw - 20, top: 20 };
+      var vpFn = typeof host.vp === 'function' ? host.vp : host.viewportState;
+      var vp = (typeof vpFn === 'function' ? vpFn() : null) || { scale: 1, tx: 0, ty: 0 };
+      if (vp.scale > 1) {
+        r = {
+          left: (r.left - (vp.tx || 0)) / vp.scale,
+          top: (r.top - (vp.ty || 0)) / vp.scale,
+          bottom: (r.bottom - (vp.ty || 0)) / vp.scale,
+        };
+      }
+      var pw = pop.offsetWidth || 216;
+      var ph = pop.offsetHeight || 200;
+      var left = Math.max(8, Math.min(vw - pw - 8, Math.round(r.left)));
+      var top = Math.round(r.bottom + 6);
+      if (top + ph > vh - 8 && r.top > ph + 14) top = Math.round(r.top - ph - 6);
+      pop.style.left = left + 'px';
+      pop.style.top = Math.max(8, Math.min(vh - 64, top)) + 'px';
+    }
+
+    function pushPopover(kind, el, anchor, data, replaceKinds, focusKey) {
+      if (replaceKinds && replaceKinds.length) {
+        for (var i = popStack.length - 1; i >= 0; i--) {
+          if (replaceKinds.indexOf(popStack[i].kind) !== -1) {
+            var old = popStack.splice(i, 1)[0];
+            if (old.el) old.el.remove();
+          }
+        }
+      }
+      var effAnchor = (anchor && anchor.isConnected) ? anchor : (queryFocusByKey(focusKey) || anchor);
+      ensureScrimIfPhone();
+      stageHost().appendChild(el);
+      positionPopover(el, effAnchor);
+      var retEl = effAnchor || doc.activeElement;
+      popStack.push({
+        kind: kind,
+        el: el,
+        anchor: effAnchor,
+        returnFocus: retEl,
+        returnFocusSpec: { key: focusKey || extractFocusKey(retEl), el: retEl },
+        data: data || {},
+      });
+      syncExpandedAttrs();
+      doc.removeEventListener('pointerdown', onOutsidePointer, true);
+      root.setTimeout(function () {
+        if (popStack.length) doc.addEventListener('pointerdown', onOutsidePointer, true);
+      }, 0);
+    }
+
+    function toggleFolderPopover(folderId, anchor) {
+      var open = popStack.find(function (p) { return p.kind === 'folder' && p.data.folderId === folderId; });
+      if (open) { closePopovers(true); return; }
+      openFolderPopover(folderId, anchor);
+    }
+
+    function openFolderPopover(folderId, anchor) {
+      var folder = folderById(folderId);
+      if (!folder) return;
+      var pop = makeNode(doc, 'div', {
+        class: 'atrium-pop is-folder' + (folder.item_count >= 5 ? ' is-cols-3' : '') + (arranging ? ' is-arranging' : ''),
+        role: 'dialog',
+        'aria-label': folder.name,
+        tabindex: '-1',
+      });
+      populateFolderPopover(pop, folder);
+      pushPopover('folder', pop, anchor, { folderId: folderId }, ['folder', 'overflow', 'menu', 'picker', 'rename', 'confirm'], 'folder:' + folderId);
+      var first = pop.querySelector('button');
+      if (first) first.focus({ preventScroll: true });
+    }
+
+    function populateFolderPopover(pop, folder) {
+      var perms = permissions(curRole(), { kind: 'folder', locked: folder.locked, hasLockedChild: folderHasLockedChild(folder) });
+      var moreBtn = makeNode(doc, 'button', {
+        type: 'button',
+        class: 'atrium-pop-btn is-icon',
+        'data-at-fopts': String(folder.id),
+        'aria-label': 'Folder options',
+        text: '\u22ef',
+        onclick: function (ev) {
+          ev.stopPropagation();
+          openEntryMenu({ kind: 'folder', id: folder.id, folder: folder }, moreBtn, false);
+        },
+      });
+      var head = makeNode(doc, 'div', { class: 'atrium-pop-head' }, [
+        makeNode(doc, 'h3', { class: 'atrium-pop-title', text: folder.name + (folder.locked ? ' (locked)' : '') }),
+        makeNode(doc, 'div', { class: 'atrium-pop-head-acts' }, [
+          perms.canEdit ? moreBtn : null,
+          isPhone() ? makeNode(doc, 'button', { type: 'button', class: 'atrium-pop-btn', 'data-at-pop-act': 'f-close:' + folder.id, text: 'Close', onclick: function () { closePopovers(true); } }) : null,
+        ]),
+      ]);
+      var gridKids = [];
+      var ids = folder.item_ids || [];
+      for (var i = 0; i < ids.length; i++) {
+        var it = itemById(ids[i]);
+        if (!it) continue;
+        gridKids.push(buildGridCell({ kind: 'item', id: it.id, item: it }, 'folder'));
+      }
+      pop.replaceChildren(head, makeNode(doc, 'div', { class: 'atrium-grid' }, gridKids));
+    }
+
+    function buildGridCell(entry, surface) {
+      var perms = entryPerms(entry);
+      var lbl = entry.kind === 'temp'
+        ? (entry.rt.title || ('Widget #' + entry.rt.mid))
+        : entry.kind === 'folder'
+          ? entry.folder.name
+          : itemLabel(entry.item);
+      var art = entry.kind === 'folder'
+        ? buildFolderTile(entry.folder, 48, { needs: folderNeedsYou(entry.folder) })
+        : entry.kind === 'temp'
+          ? buildAppTile(resolveAutoIcon(entry.rt.mid, entry.rt.title), 48, {
+              guest: !!entry.rt.isGuestAuthor,
+              needs: !!entry.rt.needsYou,
+            })
+          : buildAppTile(itemIcon(entry.item), 48, {
+              guest: !!(entry.item.widget && entry.item.widget.guest_written),
+              ended: !!(entry.item.widget && entry.item.widget.ended),
+              needs: !entry.item.hidden && !(entry.item.widget && entry.item.widget.ended) && rtNeedsYou(entry.item.widget_message_id),
+            });
+      var dotState = entry.kind === 'folder'
+        ? folderActivity(entry.folder)
+        : entry.kind === 'temp'
+          ? rtStateOf(entry.rt.mid)
+          : (!entry.item.hidden ? rtStateOf(entry.item.widget_message_id) : null);
+      var dotCls = getDotClass(dotState);
+      var btnKids = [art, makeNode(doc, 'span', { class: 'atrium-grid-label', text: lbl })];
+      if (dotCls) btnKids.push(makeNode(doc, 'span', { class: dotCls, 'aria-hidden': 'true' }));
+      if (arranging && entry.kind !== 'temp') {
+        if (perms.canRemove) {
+          btnKids.push(makeNode(doc, 'span', {
+            class: 'atrium-rm',
+            role: 'button',
+            tabindex: '-1',
+            'aria-label': entry.kind === 'folder' ? ('Delete folder ' + entry.folder.name) : ('Remove ' + lbl),
+            text: '\u2212',
+            onclick: function (ev) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (entry.kind === 'folder') confirmDeleteFolder(entry.folder, btn);
+              else unpinItem(entry.item.id);
+            },
+          }));
+        } else if (perms.showLockBadge) {
+          btnKids.push(makeNode(doc, 'span', { class: 'atrium-lock', 'aria-hidden': 'true' }, [makeLockSvg(doc, 10)]));
+        }
+      }
+      var attrs = {
+        type: 'button',
+        class: 'atrium-grid-cell' + (perms.canMove && entry.kind !== 'temp' ? ' is-editable' : ''),
+        'data-at-key': entryKey(entry),
+        'aria-label': entryTitle(entry),
+      };
+      if (entry.kind === 'folder') attrs['data-at-folder'] = String(entry.id);
+      else if (entry.kind === 'temp') attrs['data-at-mid'] = String(entry.rt.mid);
+      else {
+        attrs['data-at-item'] = String(entry.id);
+        if (!entry.item.hidden) attrs['data-at-mid'] = String(entry.item.widget_message_id);
+      }
+      var btn = makeNode(doc, 'button', attrs, btnKids);
+      bindTileInteractions(btn, entry, surface);
+      return makeNode(doc, 'div', { class: 'atrium-grid-item' }, [btn]);
+    }
+
+    function toggleOverflowPopover(anchor) {
+      var open = popStack.find(function (p) { return p.kind === 'overflow'; });
+      if (open) { closePopovers(true); return; }
+      var curated = visibleCuratedEntries();
+      var temps = tempRuntimeEntries();
+      var empties = emptyFoldersList();
+      var showEmptyManage = arranging && empties.length > 0 && (curRole() === 'owner' || curRole() === 'consul');
+      var plan = computeStripLayout(curated, temps, root.innerWidth || 1280, measureAvailablePx(), showEmptyManage);
+      var pop = makeNode(doc, 'div', {
+        class: 'atrium-pop is-overflow' + (arranging ? ' is-arranging' : ''),
+        role: 'dialog',
+        'aria-label': 'More Atrium widgets',
+        tabindex: '-1',
+      });
+      populateOverflowPopover(pop, plan, empties);
+      pushPopover('overflow', pop, anchor, {}, ['folder', 'overflow', 'menu', 'picker', 'rename', 'confirm'], 'more');
+      var first = pop.querySelector('button');
+      if (first) first.focus({ preventScroll: true });
+    }
+
+    function populateOverflowPopover(pop, plan, empties) {
+      var popRev = layout && typeof layout.rev === 'number' ? layout.rev : Math.max(0, rev);
+      var targetArrange = !arranging;
+      var head = makeNode(doc, 'div', { class: 'atrium-pop-head' }, [
+        makeNode(doc, 'h3', { class: 'atrium-pop-title', text: 'Atrium' }),
+        makeNode(doc, 'div', { class: 'atrium-pop-head-acts' }, [
+          canMutateRole(curRole()) ? makeNode(doc, 'button', {
+            type: 'button',
+            class: 'atrium-pop-btn',
+            'data-at-pop-act': 'ov-arrange',
+            text: targetArrange ? 'Arrange' : 'Done',
+            onclick: function () { setArranging(targetArrange); },
+          }) : null,
+          isPhone() ? makeNode(doc, 'button', { type: 'button', class: 'atrium-pop-btn', 'data-at-pop-act': 'ov-close', text: 'Close', onclick: function () { closePopovers(true); } }) : null,
+        ]),
+      ]);
+      var kids = [head];
+      if (plan.overflowCurated.length) {
+        kids.push(makeNode(doc, 'div', { class: 'atrium-grid' }, plan.overflowCurated.map(function (e) { return buildGridCell(e, 'overflow'); })));
+      }
+      if (plan.overflowTemps.length) {
+        kids.push(makeNode(doc, 'div', { class: 'atrium-sec-head', text: 'Running' }));
+        kids.push(makeNode(doc, 'div', { class: 'atrium-grid' }, plan.overflowTemps.map(function (e) { return buildGridCell(e, 'overflow'); })));
+      }
+      if (arranging && (curRole() === 'owner' || curRole() === 'consul') && empties.length) {
+        kids.push(makeNode(doc, 'div', { class: 'atrium-sec-head', text: 'Empty folders' }));
+        var rows = empties.map(function (f) {
+          var fp = permissions(curRole(), { kind: 'folder', locked: f.locked, hasLockedChild: false });
+          return makeNode(doc, 'div', { class: 'atrium-empty-row', 'data-at-empty-folder': String(f.id) }, [
+            makeNode(doc, 'span', { class: 'atrium-empty-name', text: f.name + (f.locked ? ' (locked)' : '') }),
+            fp.canEdit ? makeNode(doc, 'button', { type: 'button', class: 'atrium-pop-btn', 'data-at-empty-btn': String(f.id), text: 'Rename', onclick: function (ev) { openRenameDialog(f.id, ev.currentTarget, 'empty-folder:' + f.id); } }) : null,
+            fp.canDeleteFolder ? makeNode(doc, 'button', { type: 'button', class: 'atrium-pop-btn', 'data-at-empty-del': String(f.id), text: 'Delete', onclick: function () { deleteFolder(f.id, 'move_to_top', popRev); } }) : null,
+          ]);
+        });
+        kids.push(makeNode(doc, 'div', { class: 'atrium-empty-list' }, rows));
+      }
+      pop.replaceChildren.apply(pop, kids);
+    }
+
+    function openOverflowContextMenu(anchor) {
+      var items = [];
+      if (canMutateRole(curRole())) {
+        var targetArrange = !arranging;
+        items.push({ label: targetArrange ? 'Arrange' : 'Done arranging', run: function () { setArranging(targetArrange); } });
+      }
+      if (!items.length) return;
+      openActionMenu('Atrium', items, anchor, false, 'more');
+    }
+
+    function openEntryMenu(entry, anchor, isSheet) {
+      var role = curRole();
+      var perms = entryPerms(entry);
+      var rows = [];
+      var targetArrange = !arranging;
+      if (entry.kind === 'temp') {
+        rows.push({ label: 'Open / Restore', run: function () { activateEntry(entry, anchor); } });
+        if (entry.rt.visible && !entry.rt.minimized) {
+          rows.push({ label: 'Minimize', run: function () { var w = host.getWidgets(); if (w) w.minimizeRuntime(entry.rt.mid); } });
+        }
+        if (perms.canPin) {
+          rows.push({ label: 'Keep in Atrium', run: function () { openPicker({ mode: 'pin', mid: entry.rt.mid, title: entry.rt.title, isGuestAuthor: !!entry.rt.isGuestAuthor, anchor: anchor }); } });
+        }
+        if (entry.rt.convId && typeof host.jump === 'function') {
+          rows.push({ label: 'Go to original', run: function () { closePopovers(false); host.jump(entry.rt.mid, entry.rt.convId); } });
+        }
+        if (canMutateRole(role)) rows.push({ sep: true }, { label: targetArrange ? 'Arrange' : 'Done arranging', run: function () { setArranging(targetArrange); } });
+        rows.push({ sep: true }, { label: 'Close widget', danger: true, run: function () { var w = host.getWidgets(); if (w) w.closeRuntime(entry.rt.mid); } });
+        openActionMenu(entryTitle(entry), rows, anchor, isSheet, 'temp:' + entry.rt.mid);
+        return;
+      }
+
+      if (entry.kind === 'folder') {
+        var f = entry.folder;
+        if (perms.canEdit) rows.push({ label: 'Rename folder\u2026', run: function () { openRenameDialog(f.id, anchor); } });
+        if (perms.canMove) {
+          var fList = visibleCuratedEntries();
+          var fIdx = topEntryIndex('folder', f.id);
+          if (fIdx > 0) rows.push({ label: 'Move earlier', run: function () { moveTopByDelta('folder', f.id, -1); } });
+          if (fIdx < fList.length - 1) rows.push({ label: 'Move later', run: function () { moveTopByDelta('folder', f.id, 1); } });
+        }
+        if (perms.canLock) {
+          var targetFolderLocked = !f.locked;
+          rows.push({
+            label: targetFolderLocked ? 'Lock folder' : 'Unlock folder',
+            run: function () {
+              var lf = folderById(f.id);
+              if (!lf || !!lf.locked === targetFolderLocked) return;
+              setLocked('folder', lf.id, targetFolderLocked);
+            },
+          });
+        }
+        if (canMutateRole(role)) rows.push({ label: targetArrange ? 'Arrange' : 'Done arranging', run: function () { setArranging(targetArrange); } });
+        if (perms.canDeleteFolder) rows.push({ sep: true }, { label: 'Delete folder', danger: true, run: function () { confirmDeleteFolder(f.id, anchor); } });
+        openActionMenu(f.name, rows, anchor, isSheet, 'folder:' + f.id);
+        return;
+      }
+
+      var it = entry.item;
+      var rt = !it.hidden ? runtimes.get(Number(it.widget_message_id)) : null;
+      if (!it.hidden) {
+        if (it.widget && it.widget.ended) {
+          rows.push({ label: 'Go to original', run: function () { closePopovers(false); host.jump(it.widget_message_id, it.conversation_id); } });
+        } else {
+          rows.push({ label: rt ? (rt.minimized ? 'Restore' : 'Focus') : 'Open', run: function () { activateEntry(entry, anchor); } });
+          if (rt && rt.visible && !rt.minimized) {
+            rows.push({ label: 'Minimize', run: function () { var w = host.getWidgets(); if (w) w.minimizeRuntime(it.widget_message_id); } });
+          }
+          if (typeof host.jump === 'function') {
+            rows.push({ label: 'Go to original', run: function () { closePopovers(false); host.jump(it.widget_message_id, it.conversation_id); } });
+          }
+        }
+      }
+      if (perms.canEdit && !it.hidden) {
+        rows.push({ sep: true }, { label: 'Change icon & label\u2026', run: function () { openPicker({ mode: 'edit', itemId: it.id, anchor: anchor }); } });
+      }
+      if (perms.canMove) {
+        if (it.folder_id == null) {
+          var tList = visibleCuratedEntries();
+          var tIdx = topEntryIndex('item', it.id);
+          if (tIdx > 0) rows.push({ label: 'Move earlier', run: function () { moveTopByDelta('item', it.id, -1); } });
+          if (tIdx < tList.length - 1) rows.push({ label: 'Move later', run: function () { moveTopByDelta('item', it.id, 1); } });
+          if (layout && layout.folders.length) {
+            var unlockedFolders = layout.folders.filter(function (fd) { return role === 'owner' || !fd.locked; });
+            if (unlockedFolders.length) {
+              rows.push({ label: 'Move to folder\u2026', run: function () { openMoveToFolderMenu(it.id, anchor); } });
+            }
+          }
+          if (perms.canCreateFolder) {
+            var peers = filterCreateFolderPeers(layout.items, it, role, curViewerId(), folderById);
+            if (peers.length) {
+              rows.push({ label: 'Create folder with\u2026', run: function () { openCreateFolderWithMenu(it.id, anchor); } });
+            }
+          }
+        } else {
+          var pf = folderById(it.folder_id);
+          var fIds = pf ? pf.item_ids : [];
+          var pIdx = fIds.indexOf(it.id);
+          if (pIdx > 0) rows.push({ label: 'Move earlier', run: function () { moveInFolderByDelta(it.id, it.folder_id, -1); } });
+          if (pIdx !== -1 && pIdx < fIds.length - 1) rows.push({ label: 'Move later', run: function () { moveInFolderByDelta(it.id, it.folder_id, 1); } });
+          rows.push({ label: 'Move out of folder', run: function () { applyOps([{ op: 'move', target: { kind: 'item', id: it.id }, folder_id: null, before: null }]); } });
+        }
+      }
+      if (perms.canLock) {
+        var targetItemLocked = !it.locked;
+        rows.push({
+          label: targetItemLocked ? 'Lock item' : 'Unlock item',
+          run: function () {
+            var li = itemById(it.id);
+            if (!li || !!li.locked === targetItemLocked) return;
+            setLocked('item', li.id, targetItemLocked);
+          },
+        });
+      }
+      if (canMutateRole(role)) rows.push({ label: targetArrange ? 'Arrange' : 'Done arranging', run: function () { setArranging(targetArrange); } });
+      if (perms.canRemove) rows.push({ sep: true }, { label: 'Remove from Atrium', danger: true, run: function () { unpinItem(it.id); } });
+      if (rt) rows.push({ label: 'Close widget', danger: true, run: function () { var w = host.getWidgets(); if (w) w.closeRuntime(it.widget_message_id); } });
+      openActionMenu(itemLabel(it), rows, anchor, isSheet, 'item:' + it.id);
+    }
+
+    function openActionMenu(heading, rows, anchor, _isSheet, focusKey) {
+      var kids = [];
+      if (heading) kids.push(makeNode(doc, 'div', { class: 'atrium-menu-title', text: heading }));
+      for (var i = 0; i < rows.length; i++) {
+        var r = rows[i];
+        if (r.sep) { kids.push(makeNode(doc, 'div', { class: 'atrium-menu-sep', role: 'separator' })); continue; }
+        (function (row) {
+          kids.push(makeNode(doc, 'button', {
+            type: 'button',
+            role: 'menuitem',
+            class: 'atrium-menu-item' + (row.danger ? ' is-danger' : ''),
+            text: row.label,
+            onclick: function (ev) {
+              ev.stopPropagation();
+              closeTopPopover(true);
+              row.run();
+            },
+          }));
+        })(r);
+      }
+      var menu = makeNode(doc, 'div', { class: 'atrium-pop is-menu', role: 'menu', 'aria-label': heading || 'Atrium actions' }, kids);
+      menu.addEventListener('keydown', function (ev) {
+        var btns = Array.prototype.slice.call(menu.querySelectorAll('button'));
+        var idx = btns.indexOf(doc.activeElement);
+        if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          var next = (idx + (ev.key === 'ArrowDown' ? 1 : btns.length - 1)) % btns.length;
+          btns[next].focus({ preventScroll: true });
+        }
+      });
+      pushPopover('menu', menu, anchor, {}, ['menu', 'picker', 'rename', 'confirm'], focusKey);
+      var first = menu.querySelector('button');
+      if (first) first.focus({ preventScroll: true });
+    }
+
+    function openMoveToFolderMenu(itemOrId, anchor) {
+      var itemId = (itemOrId && typeof itemOrId === 'object') ? itemOrId.id : Number(itemOrId);
+      var item = itemById(itemId);
+      if (!item || !entryPerms({ kind: 'item', id: item.id, item: item }).canMove) {
+        host.toast && host.toast('This item can no longer be moved.', 'warn');
+        return;
+      }
+      var role = curRole();
+      var folders = (layout && Array.isArray(layout.folders) ? layout.folders : []).filter(function (fd) { return role === 'owner' || !fd.locked; });
+      if (!folders.length) return;
+      var rows = folders.map(function (fd) {
+        return {
+          label: fd.name + ' (' + fd.item_count + ')',
+          run: function () { applyOps([{ op: 'move', target: { kind: 'item', id: item.id }, folder_id: fd.id, before: null }]); },
+        };
+      });
+      openActionMenu('Move to folder', rows, anchor, false, 'item:' + item.id);
+    }
+
+    function openCreateFolderWithMenu(itemOrId, anchor) {
+      var itemId = (itemOrId && typeof itemOrId === 'object') ? itemOrId.id : Number(itemOrId);
+      var item = itemById(itemId);
+      var role = curRole();
+      if (!item || item.folder_id != null || !entryPerms({ kind: 'item', id: item.id, item: item }).canCreateFolder || !entryPerms({ kind: 'item', id: item.id, item: item }).canMove) {
+        host.toast && host.toast('Folder creation is no longer available for this item.', 'warn');
+        return;
+      }
+      var peers = filterCreateFolderPeers(layout ? layout.items : [], item, role, curViewerId(), folderById);
+      if (!peers.length) return;
+      var rows = peers.map(function (peer) {
+        return {
+          label: itemLabel(peer),
+          run: function () {
+            var tempId = 'new-folder-1';
+            applyOps([
+              { op: 'folder_create', name: 'New folder', before: { kind: 'item', id: item.id }, temp_id: tempId },
+              { op: 'move', target: { kind: 'item', id: item.id }, folder_id: tempId, before: null },
+              { op: 'move', target: { kind: 'item', id: peer.id }, folder_id: tempId, before: null },
+            ], {
+              onSuccess: function (res) {
+                var fd = res.folders.find(function (x) { return x.item_ids.indexOf(item.id) !== -1 && x.item_ids.indexOf(peer.id) !== -1; });
+                if (fd) {
+                  var fKey = 'folder:' + fd.id;
+                  openRenameDialog(fd.id, queryFocusByKey(fKey) || anchor, fKey);
+                }
+              },
+            });
+          },
+        };
+      });
+      openActionMenu('Create folder with', rows, anchor, false, 'item:' + item.id);
+    }
+
+    function moveTopByDelta(kind, id, delta) {
+      var list = visibleCuratedEntries();
+      var idx = topEntryIndex(kind, id);
+      var target = idx + delta;
+      if (idx === -1 || target < 0 || target >= list.length) return;
+      var filtered = list.filter(function (e) { return !(e.kind === kind && e.id === id); });
+      var beforeRef = target < filtered.length ? { kind: filtered[target].kind, id: filtered[target].id } : null;
+      applyOps([{ op: 'move', target: { kind: kind, id: id }, folder_id: null, before: beforeRef }]);
+    }
+
+    function moveInFolderByDelta(itemId, folderOrId, delta) {
+      var folderId = (folderOrId && typeof folderOrId === 'object') ? folderOrId.id : Number(folderOrId);
+      var folder = folderById(folderId);
+      if (!folder) return;
+      var ids = (folder.item_ids || []).slice();
+      var idx = ids.indexOf(itemId);
+      var target = idx + delta;
+      if (idx === -1 || target < 0 || target >= ids.length) return;
+      var filtered = ids.filter(function (x) { return x !== itemId; });
+      var beforeRef = target < filtered.length ? { kind: 'item', id: filtered[target] } : null;
+      applyOps([{ op: 'move', target: { kind: 'item', id: itemId }, folder_id: folder.id, before: beforeRef }]);
+    }
+
+    function describeFolderContents(folder) {
+      var ids = folder.item_ids || [];
+      var names = [];
+      var hiddenCount = 0;
+      for (var i = 0; i < ids.length; i++) {
+        var it = itemById(ids[i]);
+        if (!it) continue;
+        if (it.hidden) hiddenCount += 1;
+        else names.push(itemLabel(it));
+      }
+      var count = Number(folder.item_count || ids.length || 0);
+      var parts = names.slice();
+      if (hiddenCount > 0) parts.push(hiddenCount + ' restricted');
+      var head = count + ' app' + (count === 1 ? '' : 's');
+      return parts.length ? (head + ': ' + parts.join(', ')) : head;
+    }
+
+    function confirmDeleteFolder(folderOrId, anchor, focusKey) {
+      var folderId = (folderOrId && typeof folderOrId === 'object') ? folderOrId.id : Number(folderOrId);
+      var openedRev = layout && typeof layout.rev === 'number' ? layout.rev : Math.max(0, rev);
+      var liveFolder = folderById(folderId);
+      if (!liveFolder) {
+        host.toast && host.toast('This folder was already deleted elsewhere.', 'warn');
+        return;
+      }
+      var fp = permissions(curRole(), { kind: 'folder', locked: liveFolder.locked, hasLockedChild: folderHasLockedChild(liveFolder) });
+      if (!fp.canDeleteFolder) {
+        host.toast && host.toast('This folder can no longer be deleted.', 'warn');
+        return;
+      }
+      if (!liveFolder.item_count) { deleteFolder(liveFolder.id, 'move_to_top', openedRev); return; }
+      var curFolder = liveFolder;
+      var busy = false;
+      var titleEl = makeNode(doc, 'div', { class: 'atrium-pop-title' });
+      var descEl = makeNode(doc, 'p', { class: 'atrium-confirm-desc' });
+      var warnEl = makeNode(doc, 'p', { class: 'atrium-picker-warn', hidden: true });
+      var errEl = makeNode(doc, 'p', { class: 'atrium-picker-err', hidden: true });
+      var moveBtn = makeNode(doc, 'button', { type: 'button', class: 'atrium-menu-item', text: 'Move apps to top bar & delete' });
+      var unpinBtn = makeNode(doc, 'button', { type: 'button', class: 'atrium-menu-item is-danger', text: 'Unpin apps & delete folder' });
+
+      function paintConfirm() {
+        titleEl.textContent = 'Delete "' + curFolder.name + '"';
+        descEl.textContent = describeFolderContents(curFolder);
+      }
+      function setDisabled(dis) {
+        moveBtn.disabled = dis;
+        unpinBtn.disabled = dis;
+      }
+      function runDelete(mode) {
+        if (busy) return;
+        busy = true;
+        errEl.hidden = true;
+        warnEl.hidden = true;
+        setDisabled(true);
+        applyOps([{ op: 'folder_delete', folder_id: curFolder.id, items: mode }], {
+          expectedRev: openedRev,
+          onSuccess: function () {
+            busy = false;
+            closeTopPopover(true);
+            notifyLive('Folder deleted.');
+          },
+          onStaleRev: function (freshLayout) {
+            busy = false;
+            var updated = null;
+            if (freshLayout && Array.isArray(freshLayout.folders)) {
+              for (var i = 0; i < freshLayout.folders.length; i++) {
+                if (freshLayout.folders[i].id === curFolder.id) { updated = freshLayout.folders[i]; break; }
+              }
+            }
+            if (!updated) {
+              errEl.textContent = 'This folder was already deleted elsewhere.';
+              errEl.hidden = false;
+              setDisabled(true);
+              return;
+            }
+            curFolder = updated;
+            openedRev = freshLayout.rev;
+            paintConfirm();
+            var fp = permissions(curRole(), { kind: 'folder', locked: updated.locked, hasLockedChild: folderHasLockedChild(updated) });
+            if (!fp.canDeleteFolder) {
+              errEl.textContent = 'This folder can no longer be deleted (locked elsewhere).';
+              errEl.hidden = false;
+              setDisabled(true);
+              return;
+            }
+            setDisabled(false);
+            warnEl.textContent = 'Folder contents changed elsewhere (now ' + describeFolderContents(updated) + '). Review the updated list and choose again to confirm.';
+            warnEl.hidden = false;
+          },
+          onError: function (msg) {
+            busy = false;
+            setDisabled(false);
+            errEl.textContent = msg;
+            errEl.hidden = false;
+          },
+        });
+      }
+      moveBtn.addEventListener('click', function (ev) { ev.stopPropagation(); runDelete('move_to_top'); });
+      unpinBtn.addEventListener('click', function (ev) { ev.stopPropagation(); runDelete('unpin'); });
+
+      paintConfirm();
+      var form = makeNode(doc, 'div', { class: 'atrium-picker-form' }, [
+        titleEl,
+        descEl,
+        warnEl,
+        errEl,
+        makeNode(doc, 'div', { class: 'atrium-confirm-acts' }, [moveBtn, unpinBtn]),
+        makeNode(doc, 'div', { class: 'atrium-picker-foot' }, [
+          makeNode(doc, 'span', { class: 'atrium-spacer' }),
+          makeNode(doc, 'button', { type: 'button', class: 'quiet', text: 'Cancel', onclick: function () { closeTopPopover(true); } }),
+        ]),
+      ]);
+      var pop = makeNode(doc, 'div', { class: 'atrium-pop is-picker', role: 'dialog', 'aria-label': 'Delete folder' }, [form]);
+      pushPopover('confirm', pop, anchor, { folderId: liveFolder.id }, ['menu', 'picker', 'rename', 'confirm'], focusKey || ('folder:' + liveFolder.id));
+      moveBtn.focus({ preventScroll: true });
+    }
+    function deleteFolder(folderId, mode, expectedRev) {
+      applyOps([{ op: 'folder_delete', folder_id: folderId, items: mode }], {
+        expectedRev: expectedRev,
+        onSuccess: function () { notifyLive('Folder deleted.'); },
+      });
+    }
+    function unpinItem(itemId) {
+      applyOps([{ op: 'unpin', item_id: itemId }], {
+        onSuccess: function () { notifyLive('Removed from Atrium.'); },
+      });
+    }
+    function setLocked(kind, id, locked) {
+      applyOps([{ op: 'lock', target: { kind: kind, id: id }, locked: !!locked }]);
+    }
+
+    function openRenameDialog(folderOrId, anchor, focusKey) {
+      var folderId = (folderOrId && typeof folderOrId === 'object') ? folderOrId.id : Number(folderOrId);
+      var openedRev = layout && typeof layout.rev === 'number' ? layout.rev : Math.max(0, rev);
+      var liveFolder = folderById(folderId);
+      if (!liveFolder) {
+        host.toast && host.toast('This folder was deleted elsewhere.', 'warn');
+        return;
+      }
+      var fp = permissions(curRole(), { kind: 'folder', locked: liveFolder.locked, hasLockedChild: folderHasLockedChild(liveFolder) });
+      if (!fp.canEdit) {
+        host.toast && host.toast('This folder can no longer be edited.', 'warn');
+        return;
+      }
+      var curFolder = liveFolder;
+      var busy = false;
+      var input = makeNode(doc, 'input', {
+        type: 'text',
+        class: 'atrium-picker-input',
+        maxlength: String(TEXT_MAX),
+        value: liveFolder.name,
+        'aria-label': 'Folder name',
+      });
+      var warnEl = makeNode(doc, 'p', { class: 'atrium-picker-warn', hidden: true });
+      var errEl = makeNode(doc, 'p', { class: 'atrium-picker-err', hidden: true });
+      var saveBtn = makeNode(doc, 'button', { type: 'submit', class: 'primary', text: 'Save' });
+      var form = makeNode(doc, 'form', {
+        class: 'atrium-picker-form',
+        onsubmit: function (ev) {
+          ev.preventDefault();
+          if (busy) return;
+          var val = input.value.trim();
+          if (!val || val.length > TEXT_MAX) {
+            errEl.textContent = 'Enter 1 to 40 characters.';
+            errEl.hidden = false;
+            return;
+          }
+          errEl.hidden = true;
+          warnEl.hidden = true;
+          busy = true;
+          saveBtn.disabled = true;
+          applyOps([{ op: 'folder_rename', folder_id: curFolder.id, name: val }], {
+            expectedRev: openedRev,
+            onSuccess: function () {
+              busy = false;
+              saveBtn.disabled = false;
+              closeTopPopover(true);
+            },
+            onStaleRev: function (freshLayout) {
+              busy = false;
+              var updated = null;
+              if (freshLayout && Array.isArray(freshLayout.folders)) {
+                for (var i = 0; i < freshLayout.folders.length; i++) {
+                  if (freshLayout.folders[i].id === curFolder.id) { updated = freshLayout.folders[i]; break; }
+                }
+              }
+              if (!updated) {
+                errEl.textContent = 'This folder was deleted elsewhere.';
+                errEl.hidden = false;
+                saveBtn.disabled = true;
+                return;
+              }
+              curFolder = updated;
+              openedRev = freshLayout.rev;
+              saveBtn.disabled = false;
+              warnEl.textContent = 'Atrium changed elsewhere (folder is now "' + updated.name + '"). Your draft is preserved — click Save again to apply.';
+              warnEl.hidden = false;
+            },
+            onError: function (msg) {
+              busy = false;
+              saveBtn.disabled = false;
+              errEl.textContent = msg;
+              errEl.hidden = false;
+            },
+          });
+        },
+      }, [
+        makeNode(doc, 'div', { class: 'atrium-pop-title', text: 'Rename folder' }),
+        input,
+        warnEl,
+        errEl,
+        makeNode(doc, 'div', { class: 'atrium-picker-foot' }, [
+          makeNode(doc, 'span', { class: 'atrium-spacer' }),
+          makeNode(doc, 'button', { type: 'button', class: 'quiet', text: 'Cancel', onclick: function () { closeTopPopover(true); } }),
+          saveBtn,
+        ]),
+      ]);
+      var pop = makeNode(doc, 'div', { class: 'atrium-pop is-picker', role: 'dialog', 'aria-label': 'Rename folder' }, [form]);
+      pushPopover('rename', pop, anchor, { folderId: liveFolder.id }, ['menu', 'picker', 'rename', 'confirm'], focusKey || ('folder:' + liveFolder.id));
+      input.focus({ preventScroll: true });
+      input.select();
+    }
+
+    // Shared ~320px in-place icon + tone + label picker (initial Pin & subsequent Edit).
+    function openPicker(opts) {
+      var mode = opts.mode === 'edit' ? 'edit' : 'pin';
+      var openedRev = layout && typeof layout.rev === 'number' ? layout.rev : Math.max(0, rev);
+      var item = null;
+      if (mode === 'edit') {
+        var itemId = opts.itemId != null ? Number(opts.itemId) : (opts.item ? opts.item.id : null);
+        item = itemId != null ? itemById(itemId) : null;
+        if (!item || item.hidden) {
+          host.toast && host.toast('This item is no longer available.', 'warn');
+          return;
+        }
+        if (!entryPerms({ kind: 'item', id: item.id, item: item }).canEdit) {
+          host.toast && host.toast('This item can no longer be edited.', 'warn');
+          return;
+        }
+      }
+      var mid = mode === 'edit' ? item.widget_message_id : Number(opts.mid);
+      var origTitle = mode === 'edit' ? ((item.widget && item.widget.title) || item.effective_label || '') : (opts.title || '');
+      var isGuestWidget = mode === 'edit' ? !!(item.widget && item.widget.guest_written) : !!opts.isGuestAuthor;
+      var suggested = resolveAutoIcon(mid, origTitle);
+      var current = mode === 'edit' ? itemIcon(item) : suggested;
+
+      var draft = {
+        label: mode === 'edit' ? (item.label || origTitle) : origTitle.slice(0, TEXT_MAX),
+        glyph: current.glyph,
+        tone: PICKABLE_TONES.indexOf(current.tone) !== -1 ? current.tone : suggested.tone,
+        folderId: mode === 'edit' ? (item.folder_id == null ? '' : String(item.folder_id)) : '',
+      };
+
+      var preview28Wrap = makeNode(doc, 'span');
+      var preview48Wrap = makeNode(doc, 'span');
+      var previewName = makeNode(doc, 'span', { class: 'atrium-preview-name' });
+      var countEl = makeNode(doc, 'span', { class: 'tnum' });
+      var input = makeNode(doc, 'input', {
+        type: 'text',
+        class: 'atrium-picker-input',
+        maxlength: String(TEXT_MAX),
+        value: draft.label,
+        'aria-label': 'Label',
+      });
+      var folderSelect = null;
+      if (mode === 'pin' && layout && layout.folders.length) {
+        var optsEls = [makeNode(doc, 'option', { value: '', text: 'Top bar' })];
+        for (var fi = 0; fi < layout.folders.length; fi++) {
+          var fd = layout.folders[fi];
+          if (curRole() !== 'owner' && fd.locked) continue;
+          optsEls.push(makeNode(doc, 'option', { value: String(fd.id), text: fd.name + (fd.item_count ? '' : ' (empty)') }));
+        }
+        folderSelect = makeNode(doc, 'select', { class: 'atrium-picker-select', 'aria-label': 'Folder', onchange: function () { draft.folderId = folderSelect.value; } }, optsEls);
+      }
+
+      var errEl = makeNode(doc, 'p', { class: 'atrium-picker-err', hidden: true });
+      var warnEl = makeNode(doc, 'p', { class: 'atrium-picker-warn', hidden: true });
+      var glyphBtns = [];
+      var swatchBtns = [];
+
+      function paintPicker() {
+        var ic = { glyph: draft.glyph, tone: draft.tone, ref: 'glyph:' + draft.glyph + ':' + draft.tone };
+        preview28Wrap.replaceChildren(buildAppTile(ic, 28, { guest: isGuestWidget }));
+        preview48Wrap.replaceChildren(buildAppTile(ic, 48, { guest: isGuestWidget }));
+        previewName.textContent = (draft.label.trim() || origTitle || ('Widget #' + mid));
+        countEl.textContent = Array.from(draft.label).length + '/' + TEXT_MAX;
+        for (var g = 0; g < glyphBtns.length; g++) {
+          glyphBtns[g].setAttribute('aria-pressed', glyphBtns[g].getAttribute('data-glyph') === draft.glyph ? 'true' : 'false');
+        }
+        for (var s = 0; s < swatchBtns.length; s++) {
+          var sel = swatchBtns[s].getAttribute('data-tone') === draft.tone;
+          swatchBtns[s].setAttribute('aria-pressed', sel ? 'true' : 'false');
+          swatchBtns[s].textContent = sel ? '\u2713' : '';
+        }
+      }
+
+      input.addEventListener('input', function () {
+        draft.label = input.value;
+        paintPicker();
+      });
+
+      var glyphGrid = makeNode(doc, 'div', { class: 'atrium-glyph-grid', role: 'group', 'aria-label': 'Glyph' }, GLYPH_IDS.map(function (gid) {
+        var b = makeNode(doc, 'button', {
+          type: 'button',
+          class: 'atrium-glyph-btn',
+          'data-glyph': gid,
+          'aria-label': gid,
+          'aria-pressed': gid === draft.glyph ? 'true' : 'false',
+          onclick: function () { draft.glyph = gid; paintPicker(); },
+        }, [makeSvg(doc, gid, 18, 2)]);
+        glyphBtns.push(b);
+        return b;
+      }));
+
+      var swatchGrid = makeNode(doc, 'div', { class: 'atrium-swatch-grid', role: 'group', 'aria-label': 'Color tone' }, PICKABLE_TONES.map(function (tone) {
+        var b = makeNode(doc, 'button', {
+          type: 'button',
+          class: 'atrium-swatch-btn',
+          'data-tone': tone,
+          'aria-label': TONE_LABELS[tone],
+          'data-tip': TONE_LABELS[tone],
+          'aria-pressed': tone === draft.tone ? 'true' : 'false',
+          onclick: function () { draft.tone = tone; paintPicker(); },
+        });
+        swatchBtns.push(b);
+        return b;
+      }));
+
+      var busy = false;
+      var saveBtn = makeNode(doc, 'button', { type: 'submit', class: 'primary', text: mode === 'pin' ? 'Pin' : 'Save' });
+      var form = makeNode(doc, 'form', {
+        class: 'atrium-picker-form',
+        onsubmit: function (ev) {
+          ev.preventDefault();
+          if (busy) return;
+          var cleanedLabel = draft.label.trim();
+          if (!cleanedLabel || Array.from(cleanedLabel).length > TEXT_MAX) {
+            errEl.textContent = 'Label must be 1 to 40 characters.';
+            errEl.hidden = false;
+            return;
+          }
+          errEl.hidden = true;
+          warnEl.hidden = true;
+          busy = true;
+          saveBtn.disabled = true;
+          var iconRef = 'glyph:' + draft.glyph + ':' + draft.tone;
+          var ops;
+          if (mode === 'pin') {
+            var fid = draft.folderId ? Number(draft.folderId) : null;
+            ops = [{ op: 'pin', widget_message_id: mid, label: cleanedLabel, icon_ref: iconRef, folder_id: fid, before: null }];
+          } else {
+            ops = [];
+            if (cleanedLabel !== (item.label || origTitle)) ops.push({ op: 'set_label', item_id: item.id, label: cleanedLabel });
+            if (iconRef !== item.icon_ref) ops.push({ op: 'set_icon', item_id: item.id, icon_ref: iconRef });
+          }
+          var handleStale = function (freshLayout) {
+            // Preserve user's draft in-place and let them review/re-save against the new rev.
+            busy = false;
+            if (mode === 'edit') {
+              var updated = null;
+              if (freshLayout && Array.isArray(freshLayout.items)) {
+                for (var i = 0; i < freshLayout.items.length; i++) {
+                  if (freshLayout.items[i].id === item.id) { updated = freshLayout.items[i]; break; }
+                }
+              }
+              if (!updated) {
+                errEl.textContent = 'This item was removed elsewhere.';
+                errEl.hidden = false;
+                saveBtn.disabled = true;
+                return;
+              }
+              item = updated;
+            }
+            if (freshLayout && typeof freshLayout.rev === 'number') openedRev = freshLayout.rev;
+            saveBtn.disabled = false;
+            warnEl.textContent = 'Atrium changed elsewhere. Your draft is preserved — review and click ' + (mode === 'pin' ? 'Pin' : 'Save') + ' again to apply.';
+            warnEl.hidden = false;
+            paintPicker();
+          };
+          var doSave = function () {
+            if (layout && rev > openedRev) {
+              handleStale(layout);
+              return;
+            }
+            if (mode === 'edit' && !ops.length) {
+              busy = false;
+              saveBtn.disabled = false;
+              closeTopPopover(true);
+              return;
+            }
+            applyOps(ops, {
+              expectedRev: openedRev,
+              onSuccess: function () {
+                busy = false;
+                saveBtn.disabled = false;
+                closeTopPopover(true);
+                notifyLive(mode === 'pin' ? 'Pinned to Atrium.' : 'Atrium icon updated.');
+              },
+              onStaleRev: handleStale,
+              onError: function (msg) {
+                busy = false;
+                saveBtn.disabled = false;
+                errEl.textContent = msg;
+                errEl.hidden = false;
+              },
+            });
+          };
+          if (layout === null) {
+            fetchLayout().then(function () {
+              if (layout && typeof layout.rev === 'number') openedRev = layout.rev;
+              doSave();
+            });
+          } else {
+            doSave();
+          }
+        },
+      }, [
+        makeNode(doc, 'div', { class: 'atrium-pop-title', text: mode === 'pin' ? 'Pin to Atrium' : 'Customize icon' }),
+        makeNode(doc, 'div', { class: 'atrium-picker-preview' }, [
+          preview48Wrap,
+          preview28Wrap,
+          makeNode(doc, 'div', { class: 'atrium-preview-meta' }, [
+            previewName,
+            isGuestWidget ? makeNode(doc, 'span', { class: 'atrium-pill-row' }, [makeNode(doc, 'span', { class: 'atrium-badge-pill is-guest', text: 'Guest' })]) : null,
+          ]),
+        ]),
+        makeNode(doc, 'div', null, [
+          makeNode(doc, 'div', { class: 'atrium-field-head' }, [makeNode(doc, 'span', { text: 'Label' }), countEl]),
+          input,
+        ]),
+        folderSelect ? makeNode(doc, 'div', null, [
+          makeNode(doc, 'div', { class: 'atrium-picker-label', text: 'Place in' }),
+          folderSelect,
+        ]) : null,
+        makeNode(doc, 'div', null, [makeNode(doc, 'div', { class: 'atrium-picker-label', text: 'Glyph' }), glyphGrid]),
+        makeNode(doc, 'div', null, [makeNode(doc, 'div', { class: 'atrium-picker-label', text: 'Tone' }), swatchGrid]),
+        warnEl,
+        errEl,
+        makeNode(doc, 'div', { class: 'atrium-picker-foot' }, [
+          makeNode(doc, 'button', {
+            type: 'button',
+            class: 'quiet',
+            text: 'Reset',
+            onclick: function () {
+              draft.label = origTitle.slice(0, TEXT_MAX);
+              draft.glyph = suggested.glyph;
+              draft.tone = suggested.tone;
+              input.value = draft.label;
+              warnEl.hidden = true;
+              errEl.hidden = true;
+              paintPicker();
+            },
+          }),
+          makeNode(doc, 'span', { class: 'atrium-spacer' }),
+          makeNode(doc, 'button', { type: 'button', class: 'quiet', text: 'Cancel', onclick: function () { closeTopPopover(true); } }),
+          saveBtn,
+        ]),
+      ]);
+
+      paintPicker();
+      var pop = makeNode(doc, 'div', { class: 'atrium-pop is-picker', role: 'dialog', 'aria-label': mode === 'pin' ? 'Pin to Atrium' : 'Customize Atrium icon' }, [form]);
+      pushPopover('picker', pop, opts.anchor, { mode: mode, mid: mid }, ['menu', 'picker', 'rename', 'confirm'], mode === 'edit' ? ('item:' + item.id) : ('mid:' + mid));
+      input.focus({ preventScroll: true });
+      input.select();
+    }
+
+    function applyLayout(data, seq, gen, sessGen) {
+      if (!data || typeof data.rev !== 'number') return false;
+      var st = { gen: curGen(), sessGen: curSessionGen(), appliedSeq: appliedSeq, layout: layout, rev: rev };
+      if (!shouldApplyLayout(st, data.rev, seq, gen, sessGen)) return false;
+      if (typeof seq === 'number' && seq > appliedSeq) appliedSeq = seq;
+      layout = data;
+      rev = data.rev;
+      render();
+      return true;
+    }
+
+    function fetchLayout() {
+      if (curRole() === 'guest') return Promise.resolve(null);
+      if (inflight) { refetchQueued = true; return inflight; }
+      var seq = ++fetchSeq;
+      var gen = curGen();
+      var sessGen = curSessionGen();
+      inflight = host.api('GET', '/api/v1/atrium').then(function (data) {
+        applyLayout(data, seq, gen, sessGen);
+        return layout;
+      }, function () {
+        return layout;
+      }).finally(function () {
+        inflight = null;
+        if (refetchQueued) { refetchQueued = false; fetchLayout(); }
+      });
+      return inflight;
+    }
+
+    function applyOps(ops, opts) {
+      var o = opts || {};
+      var gen = curGen();
+      var sessGen = curSessionGen();
+      if (typeof o.expectedRev === 'number' && layout && rev > o.expectedRev) {
+        if (typeof o.onStaleRev === 'function') o.onStaleRev(layout);
+        else host.toast && host.toast('Atrium updated elsewhere. Refreshed.', 'warn');
+        return Promise.resolve(null);
+      }
+      var expected = typeof o.expectedRev === 'number' ? Math.max(0, o.expectedRev) : Math.max(0, rev);
+      return host.api('POST', '/api/v1/atrium/ops', {
+        expected_rev: expected,
+        client_op_id: o.clientOpId || makeClientOpId(),
+        ops: ops,
+      }).then(function (data) {
+        if (gen !== curGen() || sessGen !== curSessionGen()) return null;
+        applyLayout(data, ++fetchSeq, gen, sessGen);
+        if (typeof o.onSuccess === 'function') o.onSuccess(data);
+        return data;
+      }, function (err) {
+        if (gen !== curGen() || sessGen !== curSessionGen()) return null;
+        var code = errCode(err);
+        if ((err && err.status === 409) && code === 'stale_rev') {
+          return fetchLayout().then(function (fresh) {
+            if (typeof o.onStaleRev === 'function') o.onStaleRev(fresh || layout);
+            else host.toast && host.toast('Atrium updated elsewhere. Refreshed.', 'warn');
+            return null;
+          });
+        }
+        var msg = errMessage(err, 'Could not update Atrium.');
+        if (typeof o.onError === 'function') o.onError(msg, code);
+        else host.toast && host.toast(msg, 'bad');
+        return null;
+      });
+    }
+
+    function onRuntimes(list) {
+      var w = typeof host.getWidgets === 'function' ? host.getWidgets() : null;
+      if (w) attachWidgets(w);
+      runtimes.clear();
+      if (Array.isArray(list)) {
+        for (var i = 0; i < list.length; i++) {
+          if (list[i] && list[i].mid != null) runtimes.set(Number(list[i].mid), list[i]);
+        }
+      }
+      render();
+    }
+
+    function onBoard(boardRev, boardCount) {
+      if (curRole() === 'guest') return;
+      var w = typeof host.getWidgets === 'function' ? host.getWidgets() : null;
+      if (w) attachWidgets(w);
+      var bRev = typeof boardRev === 'number' ? boardRev : 0;
+      var bCount = typeof boardCount === 'number' ? boardCount : 0;
+      if (bCount > 0 || (layout && (bRev > rev || layout.items.length > 0))) {
+        if (!layout || bRev > rev) fetchLayout();
+      } else {
+        render();
+      }
+    }
+
+    function onEvent(d) {
+      if (curRole() === 'guest') return;
+      if (d && typeof d.rev === 'number' && layout && d.rev <= rev) return;
+      // Preserve local running instances even when count drops to 0.
+      fetchLayout();
+    }
+
+    function onWidgetEvent(d) {
+      if (!d || !d.ended || !layout) return;
+      var mid = Number(d.message_id);
+      var changed = false;
+      for (var i = 0; i < layout.items.length; i++) {
+        var it = layout.items[i];
+        if (!it.hidden && Number(it.widget_message_id) === mid && it.widget && !it.widget.ended) {
+          it.widget.ended = true;
+          changed = true;
+        }
+      }
+      if (changed) render();
+      fetchLayout();
+    }
+
+    function onReconnect() {
+      if (curRole() === 'guest' || !layout) return;
+      fetchLayout();
+    }
+
+    function fromWidget(action, info) {
+      if (curRole() === 'guest' || !info) return;
+      var run = function () {
+        if (action === 'pin') {
+          openPicker({ mode: 'pin', mid: info.mid, title: info.title, isGuestAuthor: !!info.isGuestAuthor, anchor: info.anchor });
+        } else if (action === 'unpin') {
+          var it = itemByMid(info.mid);
+          if (it) unpinItem(it.id);
+        }
+      };
+      if (!layout) fetchLayout().then(run);
+      else run();
+    }
+
+    function handleEscape() {
+      // 4-layer Escape: (1) drag / kbGrab -> (2) picker / menu / rename -> (3) folder / overflow -> (4) arrange mode.
+      if (activeDrag) { cancelDrag(true); return true; }
+      if (kbGrab) { kbGrab = null; render(); notifyLive('Move canceled.'); return true; }
+      if (popStack.length) {
+        var top = popStack[popStack.length - 1];
+        if (top.kind === 'picker' || top.kind === 'menu' || top.kind === 'rename' || top.kind === 'confirm') {
+          closeTopPopover(true);
+          return true;
+        }
+        closePopovers(true);
+        return true;
+      }
+      if (arranging) { setArranging(false); return true; }
+      return false;
+    }
+
+    function isOverlayOpen() {
+      return popStack.length > 0 || !!activeDrag || !!kbGrab;
+    }
+
+    function reset() {
+      fetchSeq += 1;
+      appliedSeq = fetchSeq;
+      inflight = null;
+      refetchQueued = false;
+      rev = -1;
+      layout = null;
+      runtimes.clear();
+      clearFlip();
+      if (unsubRuntimes) { try { unsubRuntimes(); } catch (_e) { /* ignored */ } unsubRuntimes = null; }
+      attachedWidgets = null;
+      removeBarDom();
+    }
+
+    function onWindowResize() {
+      var phone = isPhone();
+      if (phone !== lastPhone) {
+        lastPhone = phone;
+        cancelDrag(false);
+        for (var i = 0; i < popStack.length; i++) positionPopover(popStack[i].el, popStack[i].anchor);
+      }
+      if (barEl) scheduleRender();
+    }
+    if (root && typeof root.addEventListener === 'function') {
+      root.addEventListener('resize', onWindowResize);
+    }
+
+    var initW = typeof host.getWidgets === 'function' ? host.getWidgets() : null;
+    if (initW) attachWidgets(initW);
+
+    function dispatch(k, a, b) {
+      if (k === 'board') return onBoard(a, b);
+      if (k === 'atrium') return onEvent(a);
+      if (k === 'widget') return onWidgetEvent(a);
+      if (k === 'sync') return onReconnect();
+      if (k === 'rt') return onRuntimes(a);
+      if (k === 'act') return fromWidget(a, b);
+      if (k === 'pin') return isPinned(a);
+      if (k === 'open') return isOverlayOpen();
+      if (k === 'esc') return handleEscape();
+      if (k === 'close') return closePopovers(a);
+      if (k === 'reset') return reset();
+      return undefined;
+    }
+
+    return {
+      on: dispatch,
+      onBoard: onBoard,
+      onEvent: onEvent,
+      onWidgetEvent: onWidgetEvent,
+      onReconnect: onReconnect,
+      onRuntimes: onRuntimes,
+      fromWidget: fromWidget,
+      isPinned: isPinned,
+      isOverlayOpen: isOverlayOpen,
+      handleEscape: handleEscape,
+      closePopovers: closePopovers,
+      reset: reset,
+      getState: function () { return { rev: rev, layout: layout, arranging: arranging, popCount: popStack.length }; },
+      openArrange: function (on) { setArranging(on !== false); },
+      openFolder: openFolderPopover,
+      openPicker: openPicker,
+      fetchLayout: fetchLayout,
+      destroy: function () {
+        reset();
+        if (root && typeof root.removeEventListener === 'function') root.removeEventListener('resize', onWindowResize);
+      },
+    };
+  }
+
+  root.LyraAtrium = {
+    TONES: TONES,
+    PICKABLE_TONES: PICKABLE_TONES,
+    FALLBACK_TONE: FALLBACK_TONE,
+    TONE_LABELS: TONE_LABELS,
+    GLYPHS: GLYPHS,
+    GLYPH_IDS: GLYPH_IDS,
+    fnv1a32: fnv1a32,
+    resolveAutoIcon: resolveAutoIcon,
+    parseIconRef: parseIconRef,
+    permissions: permissions,
+    classifyDragZone: classifyDragZone,
+    computeStripLayout: computeStripLayout,
+    selectFolderPreviewItems: selectFolderPreviewItems,
+    filterCreateFolderPeers: filterCreateFolderPeers,
+    shouldApplyLayout: shouldApplyLayout,
+    create: create,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

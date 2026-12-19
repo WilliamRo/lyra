@@ -15,7 +15,7 @@ _ASSIGNED_CHATS = """SELECT cv.id,cv.project_id,cv.task_id,cv.kind FROM conversa
   WHERE cv.kind IN ('project','task') AND (
     EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=cv.project_id)
     OR (cv.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt
-      WHERE gt.invite_id=i.id AND gt.task_id=cv.task_id)))"""
+      WHERE gt.invite_id=i.id AND gt.task_id=cv.task_id AND gt.grant_mode!='inherit_restriction')))"""
 GRANTED_CHATS = _ASSIGNED_CHATS + " AND u.status='active'"
 ASSIGNED_GUEST_CHATS = _ASSIGNED_CHATS + ' AND i.guest_id=?'
 GUEST_CHATS = GRANTED_CHATS + ' AND i.guest_id=?'
@@ -26,7 +26,8 @@ AGENT_SHARED_GUESTS = """SELECT DISTINCT p.id FROM principals p
   JOIN conversation_members cm ON cm.conversation_id=cv.id AND cm.principal_id=?
   WHERE p.kind='guest' AND p.status='admitted' AND (
     EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=cv.project_id)
-    OR (cv.kind='task' AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=cv.task_id))
+    OR (cv.kind='task' AND EXISTS (
+      SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=cv.task_id AND gt.grant_mode!='inherit_restriction'))
   )"""
 PHASE_LABELS = {'thinking': 'Thinking', 'working': 'Working', 'input_required': 'Needs input', 'done': 'Done'}
 ACTION = re.compile(r'(Ran a command|Read a file|Edited a file|Deleted a file|Moved a file|Used a tool|'

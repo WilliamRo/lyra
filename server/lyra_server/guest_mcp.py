@@ -34,6 +34,17 @@ TOOLS = (
         conversation_id=_ID, last_read_message_id=_CURSOR),
   _tool('send_message', 'Post text in a granted group or task with read_post access.',
         ('conversation_id', 'body'), conversation_id=_ID, body=_TEXT, reply_to=_ID),
+  _tool('widget_state', 'Read your view of a visible widget.', ('message_id',), message_id=_ID),
+  _tool('widget_patch', 'Edit permitted live widget fields at the expected revision.',
+        ('message_id', 'expected_rev'), message_id=_ID, expected_rev=_ID,
+        public={'description': 'JSON state'}, title=_TEXT, summary=_TEXT, chat=_TEXT),
+  _tool('widget_audit', 'Read widget history, newest first.', ('message_id',),
+        message_id=_ID, before_id=_ID, limit={**_ID, 'maximum': 100}),
+  _tool('widget_send', 'Publish an HTML widget in a granted group or task with read_post access.',
+        ('conversation_id', 'mode', 'title', 'summary'), conversation_id=_ID,
+        mode={'type': 'string', 'enum': ['live', 'static']}, title=_TEXT, summary=_TEXT,
+        html=_TEXT, upload_id=_ID, body=_TEXT, height_hint={**_ID, 'minimum': 96, 'maximum': 640},
+        controller_principal_id=_ID, public={'type': 'object'}, client_msg_id=_TEXT),
 )
 _SCHEMAS = {tool['name']: tool['inputSchema'] for tool in TOOLS}
 
@@ -45,10 +56,15 @@ def _valid(schema, args):
     field = schema['properties'].get(key)
     if not field:
       return False
+    if 'type' not in field:  # An unconstrained JSON value, validated by the widget state writer.
+      continue
     if field['type'] == 'integer':
       if type(value) is not int or not field['minimum'] <= value <= field['maximum']:
         return False
-    elif not isinstance(value, str):
+    elif field['type'] == 'object':
+      if not isinstance(value, dict):
+        return False
+    elif not isinstance(value, str) or ('enum' in field and value not in field['enum']):
       return False
   return True
 
@@ -77,6 +93,21 @@ def _call(app, guest, name, args):
   if name == 'send_message':
     data = app.guest_post(guest, cid, {k: v for k, v in args.items() if k != 'conversation_id'}, 'guest_mcp')
     return {'message': guest_message(data['message']), 'duplicate': data['duplicate']}
+  if name == 'widget_state':
+    state = app.widget_state(guest, args['message_id'])
+    mask = guest_redact.for_viewer(app.db, guest)
+    for key in ('public', 'private', 'title', 'summary'):
+      state[key] = mask.project(state[key], authored=True)
+    return state
+  if name in ('widget_patch', 'widget_audit'):
+    data = dict(args)
+    mid = data.pop('message_id')
+    if name == 'widget_patch':
+      return app.patch_widget(guest, mid, data)
+    return app.widget_audit(guest, mid, **data)
+  if name == 'widget_send':
+    data = app.send_widget(guest, cid, {k: v for k, v in args.items() if k != 'conversation_id'}, source='guest_mcp')
+    return {'message': guest_message(data['message']), 'duplicate': data['duplicate']}
   raise AssertionError('unhandled Guest tool')
 
 
@@ -86,8 +117,8 @@ def handle_guest_rpc(app, guest, req, protocol):
   if not isinstance(params, dict):
     raise JsonRpcError(200, -32602, 'params must be an object', rpc_id)
   name = params.get('name')
-  write = method == 'tools/call' and name in ('send_message', 'mark_conversation_read')
-  if method == 'tools/call' and name == 'send_message':
+  write = method == 'tools/call' and name in ('send_message', 'mark_conversation_read', 'widget_send', 'widget_patch')
+  if method == 'tools/call' and name in ('send_message', 'widget_send', 'widget_patch'):
     app.charge_guest_write(guest)
   else:
     app.charge_guest_read(guest)
@@ -105,7 +136,12 @@ def handle_guest_rpc(app, guest, req, protocol):
       result = {'tools': list(TOOLS)}
     elif method == 'tools/call':
       args = params.get('arguments', {})
-      if not isinstance(name, str) or not _valid(_SCHEMAS.get(name), args):
+      if name == 'widget_patch' and isinstance(args, dict):
+        # Let patch_widget authorize before checking fields, nulls or the revision.
+        valid = _valid(_SCHEMAS['widget_state'], {'message_id': args.get('message_id')})
+      else:
+        valid = isinstance(name, str) and _valid(_SCHEMAS.get(name), args)
+      if not valid:
         raise JsonRpcError(200, -32602, 'unknown tool or invalid arguments', rpc_id)
       try:
         if name == 'read_attachment':

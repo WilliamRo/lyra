@@ -517,7 +517,8 @@
   const GOV_GROUPS = [
     ['Agent', new Set(['senate-title', 'control-title', 'invite-title'])],
     ['Knowledge', new Set(['org-memory-title', 'roles-title'])],
-    ['Infrastructure', new Set(['connectors-title', 'api-spend-title', 'pools-title', 'storage-title'])],
+    ['Infrastructure', new Set(['connectors-title', 'storage-title'])],
+    ['Spend', new Set(['api-spend-title', 'pools-title'])],
     ['Rules', new Set(['policy-hooks-title'])],
   ];
   // 16 px glyphs: one stroked path each on a 16-unit grid (the Guests rail's two are in index.html).
@@ -587,48 +588,410 @@
     return true;
   }
 
-  // --- Agent control: wake method, consumer liveness and a Wake action per admitted agent ------
+  // --- Agent control: wake method, consumer liveness, configuration state and filters ---------
+
+  const CTRL_CFG_PILL = {
+    current: ['ok', 'Current'],
+    stale: ['warn', 'Stale'],
+    offline: ['', 'Offline \u00b7 last known'],
+    unreported: ['', 'Not reported'],
+    invalid: ['bad', 'Invalid'],
+  };
+  const CTRL = {
+    search: '',
+    host: 'all',
+    hostLabel: '',
+    state: 'all',
+    attention: false,
+    returnConnPage: null,
+    hostSelKey: '',
+    built: false,
+  };
+
+  function ensureControlTools() {
+    if (CTRL.built && $('control-filters')) return;
+    const box = $('senate-control');
+    if (!box) return;
+    CTRL.built = true;
+    const ctx = h('div', { id: 'control-ctx', class: 'control-ctx', hidden: true });
+    const search = h('input', {
+      id: 'ac-search',
+      type: 'search',
+      class: 'control-search',
+      placeholder: 'Search name or @handle\u2026',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      'aria-label': 'Search agents',
+      oninput: (ev) => { CTRL.search = ev.target.value; S.controlPage = 1; renderControl(); },
+    });
+    const hostSel = h('select', {
+      id: 'ac-host',
+      class: 'control-select',
+      'data-size': 'compact',
+      'aria-label': 'Filter by host',
+      onchange: (ev) => {
+        const opt = ev.target.selectedOptions[0];
+        CTRL.host = ev.target.value || 'all';
+        CTRL.hostLabel = (opt && opt.dataset.hostLabel) || '';
+        S.controlPage = 1;
+        renderControl();
+      },
+    }, h('option', { value: 'all', text: 'All hosts' }));
+    const stateSel = h('select', {
+      id: 'ac-state',
+      class: 'control-select',
+      'data-size': 'compact',
+      'aria-label': 'Filter by configuration state',
+      onchange: (ev) => { CTRL.state = ev.target.value || 'all'; S.controlPage = 1; renderControl(); },
+    }, ...[
+      ['all', 'All config states'],
+      ['current', 'Current'],
+      ['stale', 'Stale'],
+      ['offline', 'Offline \u00b7 last known'],
+      ['unreported', 'Not reported'],
+      ['invalid', 'Invalid'],
+      ['guest_quarantined', 'Guest quarantined'],
+      ['none', 'Non-Legatus (\u2014)'],
+    ].map(([val, text]) => h('option', { value: val, text })));
+    const attBtn = h('button', {
+      type: 'button',
+      id: 'ac-attention',
+      class: 'ghost control-att-btn',
+      'aria-pressed': 'false',
+      text: 'Needs attention',
+      onclick: () => { CTRL.attention = !CTRL.attention; S.controlPage = 1; renderControl(); },
+    });
+    const count = h('span', { id: 'control-count', class: 'muted tnum control-count', 'aria-live': 'polite' });
+    const bar = h('div', { id: 'control-filters', class: 'control-filters', role: 'search', 'aria-label': 'Filter agents' },
+      search, hostSel, stateSel, attBtn, count);
+    box.before(ctx, bar);
+  }
+
+  function hostFilterKey(rawHost) {
+    return rawHost ? 'host:' + rawHost : 'type:unknown';
+  }
+
+  function controlHostMeta(a, connEntry) {
+    if (connEntry && connEntry.host) {
+      const hk = connEntry.host.host || '';
+      const lbl = connEntry.host.display_name || (hk ? hostName(hk) : 'Unknown host');
+      return { key: hostFilterKey(hk), label: lbl, isMcp: false };
+    }
+    const pr = a.presence || {};
+    if (pr.connector === 'mcp') return { key: 'type:mcp', label: 'Remote MCP', isMcp: true };
+    if (pr.host) return { key: hostFilterKey(pr.host), label: hostName(pr.host), isMcp: false };
+    if (pr.connector === 'legatus') return { key: 'type:unknown', label: 'Unknown host', isMcp: false };
+    return { key: '', label: '', isMcp: false };
+  }
+
+  function filterControlByHost(hostKey, label, fromConnPage) {
+    CTRL.host = hostKey || 'all';
+    CTRL.hostLabel = label || '';
+    CTRL.search = '';
+    CTRL.state = 'all';
+    CTRL.attention = false;
+    CTRL.returnConnPage = fromConnPage != null ? fromConnPage : null;
+    S.controlPage = 1;
+    ensureControlTools();
+    const searchEl = $('ac-search');
+    if (searchEl) searchEl.value = '';
+    const stateEl = $('ac-state');
+    if (stateEl) stateEl.value = 'all';
+    renderControl();
+    goToSection('control-title');
+  }
 
   function renderControl() {
-    // A refresh (Wake itself triggers one) keeps keyboard focus on the same agent's control.
-    const ae = document.activeElement;
+    // Preserve keyboard focus across every refresh/exit (context actions, empty-state Clear, pager, and exact row cfg/wake).
+    const box = $('senate-control');
+    if (!box || !S.board) return;
+    ensureControlTools();
+    const ctx = $('control-ctx');
+    const filtersBar = $('control-filters');
     const pagerBox = $('senate-control-pager');
-    const pagerDir = ae && pagerBox && pagerBox.contains(ae) ? ae.dataset.pagerDir : null;
-    const keep = ae && $('senate-control').contains(ae) && ae.closest('.control-row')
-      ? ae.closest('.control-row').dataset.agentId : null;
-    const box = clear($('senate-control'));
-    const agents = stableAgents((S.board.agents || []).filter((a) => a.status === 'admitted'));
-    if (!agents.length) {
+    const ae = document.activeElement;
+    let focusToken = null;
+    if (ae && ae !== document.body) {
+      if (ctx && ctx.contains(ae)) {
+        if (ae.id === 'control-clear-host') focusToken = { kind: 'ctx-clear-host' };
+        else if (ae.id === 'control-back-connectors') focusToken = { kind: 'ctx-back' };
+      } else if (pagerBox && pagerBox.contains(ae) && ae.dataset && ae.dataset.pagerDir) {
+        focusToken = { kind: 'pager', dir: ae.dataset.pagerDir };
+      } else if (box.contains(ae)) {
+        const keepRow = ae.closest('.control-row');
+        if (keepRow && keepRow.dataset.agentId) {
+          const actionKind = ae.classList.contains('conn-cfg-btn') ? 'cfg'
+            : ae.classList.contains('wake-btn') ? 'wake' : null;
+          if (actionKind) focusToken = { kind: 'row', agentId: keepRow.dataset.agentId, actionKind };
+        } else if (ae.closest('.control-empty') && ae.tagName === 'BUTTON') {
+          focusToken = { kind: 'empty-clear' };
+        }
+      } else if (filtersBar && filtersBar.contains(ae)) {
+        focusToken = { kind: 'filter', el: ae };
+      }
+    }
+    const fallbackFocus = () => {
+      const s = $('ac-search');
+      if (s && s.isConnected && !s.closest('[hidden]') && s.getClientRects().length) return s;
+      return $('control-title');
+    };
+    const restoreControlFocus = () => {
+      if (!focusToken || document.getElementById('connector-config-dialog')?.open) return;
+      if (focusToken.kind === 'filter') {
+        const el = focusToken.el;
+        if (el && el.isConnected && !el.closest('[hidden]') && el.getClientRects().length) return;
+        const fb = fallbackFocus();
+        if (fb) fb.focus({ preventScroll: true });
+        return;
+      }
+      const cur = document.activeElement;
+      if (cur && cur !== document.body && cur.isConnected
+          && !box.contains(cur) && !(ctx && ctx.contains(cur)) && !(pagerBox && pagerBox.contains(cur))) {
+        return;
+      }
+      if (focusToken.kind === 'pager') {
+        focusListPager(pagerBox, focusToken.dir, liveControl(box) || fallbackFocus());
+        return;
+      }
+      let target = null;
+      if (focusToken.kind === 'ctx-clear-host') target = $('control-clear-host');
+      else if (focusToken.kind === 'ctx-back') target = $('control-back-connectors');
+      else if (focusToken.kind === 'empty-clear') target = box.querySelector('.control-empty button');
+      else if (focusToken.kind === 'row') {
+        const sel = focusToken.actionKind === 'cfg' ? '.conn-cfg-btn' : '.wake-btn';
+        target = box.querySelector(`.control-row[data-agent-id="${CSS.escape(focusToken.agentId)}"] ${sel}`);
+      }
+      const finalTarget = (target && target.isConnected && !target.disabled && !target.closest('[hidden]'))
+        ? target : fallbackFocus();
+      if (finalTarget) finalTarget.focus({ preventScroll: true });
+    };
+
+    const conn = root.LyraSpend?.getConnectorsData?.() || null;
+    const connErr = Boolean(conn && conn.error);
+    const connOk = Boolean(conn && !conn.error && Array.isArray(conn.hosts));
+    const connMap = new Map();
+    if (connOk) {
+      for (const host of conn.hosts) {
+        for (const sess of (host.sessions || [])) connMap.set(sess.id, { host, sess });
+      }
+    }
+    box.classList.toggle('no-cfg', connErr);
+
+    const allAgents = stableAgents((S.board.agents || []).filter((a) => a.status === 'admitted'));
+    const hostOptions = new Map();
+    let mcpCount = 0;
+    const enriched = allAgents.map((a) => {
+      const connEntry = connOk ? (connMap.get(a.id) || null) : null;
+      const hm = controlHostMeta(a, connEntry);
+      if (hm.key === 'type:mcp') mcpCount++;
+      else if (hm.key) {
+        const prev = hostOptions.get(hm.key);
+        if (prev) prev.count++;
+        else hostOptions.set(hm.key, { key: hm.key, label: hm.label, count: 1 });
+      }
+      const hc = connEntry ? (connEntry.sess.host_config || { state: 'unreported' }) : null;
+      const cfgState = connEntry ? hc.state : (connOk ? 'none' : null);
+      const quarantined = Boolean(hc && hc.snapshot && hc.snapshot.guest_isolation && hc.snapshot.guest_isolation.guest_quarantined === true);
+      const actKey = activity(a).key;
+      const needsAttention = Boolean(
+        quarantined
+        || cfgState === 'stale' || cfgState === 'invalid' || cfgState === 'offline' || cfgState === 'unreported'
+        || actKey === 'offline' || actKey === 'stalled' || actKey === 'needs_input'
+      );
+      return { a, connEntry, hm, hc, cfgState, quarantined, needsAttention };
+    });
+    if (connOk) {
+      for (const host of conn.hosts) {
+        const hk = hostFilterKey(host.host || '');
+        const lbl = host.display_name || (host.host ? hostName(host.host) : 'Unknown host');
+        if (!hostOptions.has(hk)) hostOptions.set(hk, { key: hk, label: lbl, count: (host.sessions || []).length });
+      }
+    }
+
+    // Sync filter toolbar controls without clobbering search focus.
+    const hostList = [...hostOptions.values()].sort((x, y) => x.label.localeCompare(y.label));
+    const hostOpts = [['all', 'All hosts', ''], ...hostList.map((o) => [o.key, `${o.label} (${o.count})`, o.label])];
+    if (mcpCount > 0) hostOpts.push(['type:mcp', `Remote MCP (${mcpCount})`, 'Remote MCP']);
+    if (CTRL.host !== 'all' && !hostOpts.some(([v]) => v === CTRL.host)) {
+      hostOpts.push([CTRL.host, CTRL.hostLabel || CTRL.host, CTRL.hostLabel || CTRL.host]);
+    }
+    const hostKey = JSON.stringify(hostOpts);
+    const hostSel = $('ac-host');
+    if (hostSel) {
+      if (hostKey !== CTRL.hostSelKey) {
+        CTRL.hostSelKey = hostKey;
+        clear(hostSel).append(...hostOpts.map(([val, text, lbl]) => h('option', { value: val, 'data-host-label': lbl, text })));
+      }
+      if (hostSel.value !== CTRL.host) hostSel.value = CTRL.host;
+    }
+    const stateSel = $('ac-state');
+    if (stateSel) {
+      const stateWrap = stateSel.closest('.lyra-select') || stateSel;
+      stateWrap.hidden = connErr;
+      if (stateSel.value !== CTRL.state) stateSel.value = CTRL.state;
+    }
+    const attBtn = $('ac-attention');
+    if (attBtn) {
+      attBtn.setAttribute('aria-pressed', String(CTRL.attention));
+      attBtn.classList.toggle('is-active', CTRL.attention);
+    }
+    if (filtersBar) filtersBar.hidden = !allAgents.length;
+
+    // Cross-link context bar: removable Host chip + Back to Connectors (Page X)
+    if (ctx) {
+      const showCtx = CTRL.host !== 'all' || CTRL.returnConnPage != null;
+      ctx.hidden = !showCtx;
+      clear(ctx);
+      if (showCtx) {
+        const left = h('div', { class: 'control-ctx-left' });
+        if (CTRL.host !== 'all') {
+          const activeOpt = hostOpts.find(([v]) => v === CTRL.host);
+          const chipLabel = (activeOpt && activeOpt[2]) || CTRL.hostLabel || CTRL.host;
+          left.append(h('span', { class: 'control-filter-chip' },
+            h('span', { text: 'Host: ' + chipLabel }),
+            h('button', {
+              type: 'button',
+              id: 'control-clear-host',
+              class: 'control-chip-x',
+              'aria-label': `Remove Host: ${chipLabel} filter`,
+              text: '\u00d7',
+              onclick: () => {
+                CTRL.host = 'all';
+                CTRL.hostLabel = '';
+                S.controlPage = 1;
+                renderControl();
+                const hs = $('ac-host');
+                const target = (hs && (hs.tabIndex >= 0 ? hs : hs.closest('.lyra-select')?.querySelector('.select-trigger'))) || $('ac-search');
+                if (target) target.focus({ preventScroll: true });
+              },
+            })));
+        } else {
+          left.append(h('span', { class: 'muted', text: 'Viewing all hosts' }));
+        }
+        ctx.append(left);
+        if (CTRL.returnConnPage != null) {
+          const retPage = CTRL.returnConnPage;
+          ctx.append(h('button', {
+            type: 'button',
+            id: 'control-back-connectors',
+            class: 'ghost control-back-btn',
+            text: `\u2190 Back to Connectors (Page ${retPage})`,
+            onclick: () => {
+              CTRL.returnConnPage = null;
+              root.LyraSpend?.setConnectorsPage?.(retPage);
+              renderControl();
+              goToSection('connectors-title');
+            },
+          }));
+        }
+      }
+    }
+
+    const q = CTRL.search.trim().toLowerCase();
+    const filtered = enriched.filter((item) => {
+      if (q) {
+        const name = String(item.a.display_name || '').toLowerCase();
+        const handle = String(item.a.handle || '').toLowerCase();
+        if (!name.includes(q) && !handle.includes(q) && !('@' + handle).includes(q)) return false;
+      }
+      if (CTRL.host !== 'all' && item.hm.key !== CTRL.host) return false;
+      if (!connErr && CTRL.state !== 'all') {
+        if (CTRL.state === 'guest_quarantined') { if (!item.quarantined) return false; }
+        else if (item.cfgState !== CTRL.state) return false;
+      }
+      if (CTRL.attention && !item.needsAttention) return false;
+      return true;
+    });
+
+    const countEl = $('control-count');
+    if (countEl) {
+      countEl.textContent = allAgents.length ? `${filtered.length} of ${allAgents.length} agent${allAgents.length === 1 ? '' : 's'}` : '';
+    }
+
+    clear(box);
+    if (!allAgents.length) {
       S.controlPage = 1;
       renderPagerSlot('senate-control-pager', 1, 1, 0, B.LIST_PAGE_SIZE, 'Agent control pages', () => {});
       box.append(h('p', { class: 'list-empty', text: 'No admitted agents.' }));
+      restoreControlFocus();
       return;
     }
-    const paged = B.paginate(agents, S.controlPage || 1, B.LIST_PAGE_SIZE);
+    if (!filtered.length) {
+      S.controlPage = 1;
+      renderPagerSlot('senate-control-pager', 1, 1, 0, B.LIST_PAGE_SIZE, 'Agent control pages', () => {});
+      box.append(h('div', { class: 'control-empty' },
+        h('span', { class: 'muted', text: 'No agents match the active filters.' }),
+        h('button', {
+          type: 'button',
+          class: 'ghost',
+          text: 'Clear filters',
+          onclick: () => {
+            CTRL.search = ''; CTRL.host = 'all'; CTRL.hostLabel = ''; CTRL.state = 'all'; CTRL.attention = false;
+            S.controlPage = 1;
+            const s = $('ac-search'); if (s) s.value = '';
+            renderControl();
+            if (s && s.isConnected) s.focus({ preventScroll: true });
+          },
+        })));
+      restoreControlFocus();
+      return;
+    }
+
+    const paged = B.paginate(filtered, S.controlPage || 1, B.LIST_PAGE_SIZE);
     S.controlPage = paged.page;
-    for (const a of paged.items) {
+    for (const item of paged.items) {
+      const { a, connEntry, hm, hc, quarantined } = item;
       const ctrl = a.control || {};
-      box.append(h('div', { class: 'control-row', role: 'row', 'data-agent-id': a.id },
+      const subRow = h('span', { class: 'control-sub' },
+        h('span', { class: 'muted clip', text: '@' + a.handle }),
+        hm.label ? h('span', { class: 'control-host-chip' + (hm.isMcp ? ' is-mcp' : ''), text: hm.label }) : null);
+      let cfgCell = null;
+      if (!connErr) {
+        const cfgKids = [];
+        if (connEntry) {
+          const [cTone, cLabel] = CTRL_CFG_PILL[hc.state] || CTRL_CFG_PILL.unreported;
+          const tip = hc.state === 'stale' ? 'host.json changed since load \u2014 restart needed'
+            : hc.state === 'invalid' && hc.invalid_reason ? `Invalid snapshot (${hc.invalid_reason})` : null;
+          cfgKids.push(h('button', {
+            type: 'button',
+            class: 'pill conn-cfg-btn' + (cTone ? ' ' + cTone : ''),
+            'data-session-id': String(a.id),
+            'data-config-state': hc.state,
+            'data-focus': 'conn-cfg-' + a.id,
+            'data-tip': tip,
+            'aria-controls': 'connector-config-dialog',
+            'aria-expanded': 'false',
+            'aria-label': `Configuration for ${a.display_name || a.handle}: ${cLabel}`,
+            text: cLabel,
+            onclick: (ev) => root.LyraSpend?.openConfigDrawer?.(connEntry.host, connEntry.sess, ev.currentTarget),
+          }));
+          if (quarantined) {
+            cfgKids.push(h('span', { class: 'pill bad control-quarantine-pill', text: 'Guest quarantined' }));
+          }
+        } else if (connOk || hm.isMcp) {
+          cfgKids.push(h('span', { class: 'control-cfg-dash muted', 'aria-label': 'No Legatus configuration', text: '\u2014' }));
+        } else {
+          cfgKids.push(h('span', { class: 'muted control-cfg-loading', text: '\u2026' }));
+        }
+        cfgCell = h('span', { class: 'control-cfg', role: 'cell' }, ...cfgKids);
+      }
+      box.append(h('div', { class: 'control-row', role: 'row', 'data-agent-id': a.id, 'data-host': hm.key },
         h('span', { class: 'control-who', role: 'cell' }, avatar(a, 'sm', { status: presenceDot(a) }),
-          h('span', { class: 'control-name' }, h('strong', { class: 'clip', text: a.display_name }),
-            h('span', { class: 'muted clip', text: '@' + a.handle }))),
+          h('span', { class: 'control-name' }, h('strong', { class: 'clip', text: a.display_name }), subRow)),
         h('span', { class: 'control-status', role: 'cell' }, statusPill(a)),
         h('span', { class: 'control-consumer', role: 'cell' }, consumerNode(a)),
         h('span', { class: 'control-wake', role: 'cell', 'data-tip': ctrl.wake_target || wakeLabel(ctrl) }, wakeNode(ctrl)),
+        cfgCell,
         h('span', { class: 'control-act', role: 'cell' }, wakeButton(a, 'ghost'))));
     }
-    renderPagerSlot('senate-control-pager', paged.page, paged.pages, agents.length, B.LIST_PAGE_SIZE,
+    root.LyraSpend?.syncConfigTriggers?.();
+    renderPagerSlot('senate-control-pager', paged.page, paged.pages, filtered.length, B.LIST_PAGE_SIZE,
       'Agent control pages', (p, dir) => {
         S.controlPage = p;
         renderControl();
         focusListPager($('senate-control-pager'), dir, liveControl(box));
       });
-    if (keep) {
-      const b = box.querySelector(`.control-row[data-agent-id="${CSS.escape(keep)}"] .wake-btn`);
-      if (b) b.focus({ preventScroll: true });
-    } else if (pagerDir) {
-      focusListPager(pagerBox, pagerDir, liveControl(box));
-    }
+    restoreControlFocus();
   }
 
   // Task #323: the Co-Consul cards stack in the chamber's side column, under the quorum line; a labelled "+" seat
@@ -1847,6 +2210,31 @@
     SB.page = 1;
     SB.q = '';
     SB.open = false;
+    CTRL.search = '';
+    CTRL.host = 'all';
+    CTRL.hostLabel = '';
+    CTRL.state = 'all';
+    CTRL.attention = false;
+    CTRL.returnConnPage = null;
+    CTRL.hostSelKey = '';
+    const acSearch = $('ac-search');
+    if (acSearch) acSearch.value = '';
+    const acHost = $('ac-host');
+    if (acHost) {
+      clear(acHost).append(h('option', { value: 'all', text: 'All hosts' }));
+      acHost.value = 'all';
+    }
+    const acState = $('ac-state');
+    if (acState) acState.value = 'all';
+    const acAtt = $('ac-attention');
+    if (acAtt) {
+      acAtt.setAttribute('aria-pressed', 'false');
+      acAtt.classList.remove('is-active');
+    }
+    const acCtx = $('control-ctx');
+    if (acCtx) { clear(acCtx); acCtx.hidden = true; }
+    const acCnt = $('control-count');
+    if (acCnt) acCnt.textContent = '';
     INV.openPage = 1;
     INV.closedPage = 1;
     INV.closedOpen = false;
@@ -1920,6 +2308,7 @@
     init,
     renderBody,
     renderControl,
+    filterControlByHost,
     renderRoleBadges,
     isPopoverOpen: () => !!POP.open,
     goToSection,

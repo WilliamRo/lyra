@@ -281,13 +281,34 @@ _WIDGET_TOOLS = (
                ('conversation_id', 'mode', 'title', 'summary'), conversation_id=_pos_int_schema(),
                mode={'type': 'string', 'enum': ['live', 'static']}, height_hint={'type': 'integer', 'minimum': 96, 'maximum': 640},
                body={'type': 'string'}, controller_principal_id=_pos_int_schema(), client_msg_id={'type': 'string'},
+               quiet_actions={'type': 'boolean'}, allow_collab_with_bot={'type': 'boolean'},
                **_WIDGET_CONTENT),
-  _tool_schema('widget_state', 'Supply only message_id to read your view and recent chat. Include expected_rev to patch as controller.',
+  _tool_schema('widget_state', 'Supply only message_id to read your view and recent chat. Include expected_rev to patch permitted fields.',
                ('message_id',), message_id=_pos_int_schema(), expected_rev=_pos_int_schema(),
                ack_actions={'type': 'array', 'items': _pos_int_schema()},
                reject_actions={'type': 'array', 'items': {'type': 'object', 'required': ['id', 'reason'],
                                'properties': {'id': _pos_int_schema(), 'reason': _REASON}, 'additionalProperties': False}},
-               ended={'type': 'boolean'}, chat=_CHAT_LINE, **_WIDGET_CONTENT),
+               ended={'type': 'boolean'}, allow_collab_with_bot={'type': 'boolean'}, chat=_CHAT_LINE, **_WIDGET_CONTENT),
+  _tool_schema('widget_bot', 'Inspect, issue, or revoke the ephemeral widget bot token as the widget controller.',
+               ('message_id', 'op'), message_id=_pos_int_schema(),
+               op={'type': 'string', 'enum': ['get', 'issue', 'revoke']},
+               label={'type': 'string', 'minLength': 1, 'maxLength': 40},
+               scopes={'type': 'array', 'items': {'type': 'string', 'enum': [
+                 'read_state', 'write_public', 'write_private', 'checkpoint',
+                 'consume_actions', 'widget_chat', 'wake_agents', 'escalate_actions',
+                 'audio_source',
+               ]}},
+               delivery_mode={'type': 'string', 'enum': ['bot_strict', 'bot_fallback']},
+               ttl_seconds={'type': 'integer', 'minimum': 60, 'maximum': 86400},
+               allow_collab_with_bot={'type': 'boolean'}),
+  _tool_schema('widget_collaborators', 'Read collaborator settings or update everyone and individual effects as controller.',
+               ('message_id',), message_id=_pos_int_schema(), everyone={'type': 'boolean'},
+               collaborators={'type': 'array', 'items': {'type': 'object', 'required': ['principal_id', 'effect'],
+                              'additionalProperties': False, 'properties': {'principal_id': _pos_int_schema(),
+                              'effect': {'type': 'string', 'enum': ['allow', 'deny', 'remove']}}}}),
+  _tool_schema('widget_audit', 'Read visible widget history, newest first.', ('message_id',),
+               message_id=_pos_int_schema(), before_id=_pos_int_schema(),
+               limit={'type': 'integer', 'minimum': 1, 'maximum': 100}),
   _tool_schema('widget_action', 'Submit an idempotent action to the controller, optionally with a public chat line.',
                ('message_id', 'expected_rev', 'action', 'client_action_id'), message_id=_pos_int_schema(),
                expected_rev=_pos_int_schema(), action={'type': 'string', 'pattern': '^[A-Za-z0-9_.-]{1,64}$'},
@@ -301,10 +322,24 @@ _WIDGET_TOOLS = (
                ('message_id', 'body'), message_id=_pos_int_schema(), body=_CHAT_LINE),
 )
 
+_ATRIUM_TOOLS = (
+  _tool_schema(
+    'atrium',
+    'Inspect or atomically update the Atrium widget launcher (Consul and Senator seats only). '
+    'Use op="list" to read rev, folders, and items, or op="apply" with expected_rev and ops.',
+    ('op',),
+    op={'type': 'string', 'enum': ['list', 'apply']},
+    expected_rev={'type': 'integer', 'minimum': 0},
+    client_op_id={'type': 'string', 'minLength': 1, 'maxLength': 128},
+    ops={'type': 'array', 'minItems': 1, 'maxItems': 32, 'items': {'type': 'object'}},
+  ),
+)
+
 
 MCP_TOOLS = (
   *_SKILL_TOOLS,
   *_WIDGET_TOOLS,
+  *_ATRIUM_TOOLS,
   # --- Core conversations, delivery queue & tasks (9) ----------------------
   {
     'name': 'list_conversations',
@@ -1732,12 +1767,28 @@ def _widget_handler(tool):
     key = 'conversation_id' if name == 'widget_send' else 'message_id'
     target = _req_int(args, key)
     data = {k: v for k, v in args.items() if k != key}
-    if name == 'widget_chat_list' or (name == 'widget_state' and 'expected_rev' not in data):
+    if name == 'widget_bot':
+      op = data.pop('op', None)
+      if op == 'get':
+        _check_allowed_args(name, data, frozenset())
+        result = app.widget_bot_get(principal, target)
+      elif op == 'issue':
+        result = app.widget_bot_issue(principal, target, data)
+      elif op == 'revoke':
+        _check_allowed_args(name, data, frozenset())
+        result = app.widget_bot_revoke(principal, target)
+      else:
+        raise ApiError(422, 'bad_widget_bot_op', 'op must be get, issue, or revoke')
+    elif name == 'widget_collaborators':
+      result = app.widget_collaborators(principal, target, data or None)
+    elif name in ('widget_chat_list', 'widget_audit') or (name == 'widget_state' and 'expected_rev' not in data):
       with app.db.lock:
         ra = _read_all(app, principal)
         if name == 'widget_state':
           _check_allowed_args(name, data, frozenset())
           result = app.widget_state(principal, target, include_all=ra)
+        elif name == 'widget_audit':
+          result = app.widget_audit(principal, target, include_all=ra, **data)
         else:
           result = app.widget_chat_list(principal, target, include_all=ra, **data)
         _note_reads(app, principal, ra, _message_convs(app, [target]) if ra else (), name)
@@ -1756,9 +1807,24 @@ def _widget_handler(tool):
   return handle
 
 
+def _h_atrium(app, principal, args):
+  _check_allowed_args('atrium', args, frozenset({'op', 'expected_rev', 'client_op_id', 'ops'}))
+  if principal['kind'] != 'agent':
+    raise ApiError(403, 'atrium_forbidden', 'Atrium MCP access requires a Consul or Senator agent seat')
+  op = _req_str(args, 'op')
+  if op == 'list':
+    _check_allowed_args('atrium', args, frozenset({'op'}))
+    return 200, {}, _tool_ok(app.atrium_list(principal))
+  if op == 'apply':
+    payload = {k: v for k, v in args.items() if k != 'op'}
+    return 200, {}, _tool_ok(app.atrium_apply(principal, payload))
+  raise JsonRpcError(200, -32602, 'op must be list or apply')
+
+
 _HANDLERS = {
   **{t['name']: _widget_handler(t) for t in _WIDGET_TOOLS},
   **{t['name']: _skill_handler(t) for t in _SKILL_TOOLS},
+  'atrium': _h_atrium,
   'list_conversations': _h_list_conversations,
   'read_conversation': _h_read_conversation,
   'read_attachment': _h_read_attachment,
