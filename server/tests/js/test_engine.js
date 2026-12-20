@@ -4222,4 +4222,320 @@
     assert.ok(SK.formatApiError({ data: { error: 'version_conflict', current_version: 9 } }).indexOf('v9') !== -1);
     assert.ok(SK.formatApiError({ data: { error: 'secret_rejected' } }).indexOf('tokens') !== -1);
   });
+
+  test('compact-runs: lazy bundle registration, board end-id queries, and overlap/adjacent merge', function () {
+    var LZ = g.LyraLazy, B = g.LyraBoard, CR = g.LyraCompactRuns;
+    assert.ok(LZ && B && CR);
+    assert.ok(LZ.BUNDLES.indexOf('compact-runs') !== -1);
+    assert.eq(LZ.IDLE_PREFETCH.indexOf('compact-runs'), -1);
+    assert.ok(LZ.CSS_ORDER.indexOf('compact-runs.css') > LZ.CSS_ORDER.indexOf('app.css'));
+    assert.ok(LZ.VERSIONS['compact-runs.js'] && LZ.VERSIONS['compact-runs.css']);
+
+    function mkRun(firstId, lastId, count, opts) {
+      var o = opts || {};
+      var run = {
+        run_id: firstId,
+        first_id: firstId,
+        last_id: lastId,
+        key: o.key || 'holdem.updates',
+        kind: o.kind || 'table_update',
+        title: o.title || 'Holdem',
+        count: count,
+        quiet: o.quiet !== undefined ? o.quiet : true,
+        has_non_quiet: o.has_non_quiet !== undefined ? o.has_non_quiet : (o.quiet === false),
+        unread_count: o.unread_count || 0,
+        first_created_at: o.first_created_at || firstId,
+        last_created_at: o.last_created_at || lastId,
+        widget_message_id: o.widget_message_id !== undefined ? o.widget_message_id : 50,
+        latest_summary: o.latest_summary || ('sum-' + lastId),
+        latest_items: o.latest_items || [{ id: lastId, summary: 'sum-' + lastId }],
+      };
+      if (o._sseIds) run._sseIds = o._sseIds.slice();
+      if (o._sseUnreadIds) run._sseUnreadIds = o._sseUnreadIds.slice();
+      return {
+        id: firstId,
+        message_kind: 'compact_run',
+        created_at: run.last_created_at,
+        sender: { id: o.senderId || 7, display_name: 'Bot' },
+        compact_run: run,
+      };
+    }
+
+    var r1 = mkRun(100, 109, 10);
+    assert.eq(B.msgEndId(r1), 109);
+    assert.eq(B.msgEndId({ id: 42 }), 42);
+    assert.eq(B.msgContainsId(r1, 100), true);
+    assert.eq(B.msgContainsId(r1, 105), true);
+    assert.eq(B.msgContainsId(r1, 109), true);
+    assert.eq(B.msgContainsId(r1, 110), false);
+    assert.eq(B.windowFrom({ messages: [r1], has_more_before: true }).newestId, 109);
+    assert.eq(B.tailQuery([r1]), 'after=99&limit=200');
+    assert.eq(B.windowQuery([r1]), 'before=110&limit=1');
+
+    // Cross-page adjacent merge for same key + sender.
+    var r2 = mkRun(110, 114, 5, { unread_count: 2, latest_items: [{ id: 114, summary: 'new-114' }] });
+    var merged = B.mergeMessages([r1], [r2]);
+    assert.eq(merged.length, 1);
+    assert.eq(merged[0].id, 100);
+    assert.eq(merged[0].compact_run.last_id, 114);
+    assert.eq(merged[0].compact_run.count, 15);
+    assert.eq(merged[0].compact_run.unread_count, 2);
+    assert.eq(merged[0].compact_run.latest_items[0].id, 114);
+
+    // Different key or different sender must NOT merge.
+    var diffKey = B.mergeMessages([r1], [mkRun(110, 112, 3, { key: 'other.key' })]);
+    assert.eq(diffKey.length, 2);
+    var diffSender = B.mergeMessages([r1], [mkRun(110, 112, 3, { senderId: 9 })]);
+    assert.eq(diffSender.length, 2);
+
+    // Comment-thread split overlap replaces stale spanning run cleanly.
+    var spanning = mkRun(100, 120, 21);
+    var split = B.mergeMessages([spanning], [
+      mkRun(100, 111, 12),
+      { id: 112, message_kind: 'text', body: 'with comments', sender: { id: 7 } },
+      mkRun(113, 120, 8),
+    ]);
+    assert.eq(split.length, 3);
+    assert.eq(split[0].compact_run.last_id, 111);
+    assert.eq(split[1].id, 112);
+    assert.eq(split[2].id, 113);
+
+    // Concurrent SSE fold + overlapping after= chunk clamps without double-counting count or unread_count.
+    var liveFolded = mkRun(200, 207, 8, {
+      unread_count: 2,
+      _sseIds: [206, 207],
+      _sseUnreadIds: [206, 207],
+    });
+    var partialChunk = mkRun(206, 209, 4, { unread_count: 4 });
+    var reconciled = B.mergeMessages([liveFolded], [partialChunk]);
+    assert.eq(reconciled.length, 1);
+    assert.eq(reconciled[0].compact_run.first_id, 200);
+    assert.eq(reconciled[0].compact_run.last_id, 209);
+    assert.eq(reconciled[0].compact_run.count, 10);
+    assert.eq(reconciled[0].compact_run.unread_count, 4);
+
+    // Stale partial chunk fully behind SSE fold is dropped without double-counting.
+    var staleBehind = mkRun(206, 207, 2, { unread_count: 2 });
+    var keptAhead = B.mergeMessages([liveFolded], [staleBehind]);
+    assert.eq(keptAhead.length, 1);
+    assert.eq(keptAhead[0].compact_run.count, 8);
+    assert.eq(keptAhead[0].compact_run.unread_count, 2);
+
+    // Fix 2: contiguous overlap [1..5] + [4..7] -> [1..7] with count 7 (not 9).
+    var ovA = mkRun(1, 5, 5);
+    var ovB = mkRun(4, 7, 4);
+    var ovMerged = B.mergeMessages([ovA], [ovB]);
+    assert.eq(ovMerged.length, 1);
+    assert.eq(ovMerged[0].compact_run.first_id, 1);
+    assert.eq(ovMerged[0].compact_run.last_id, 7);
+    assert.eq(ovMerged[0].compact_run.count, 7);
+
+    // R3 Fix 2: all-unread & partial-unread overlap dedupe in BOTH merge orders.
+    var ovAu = mkRun(1, 5, 5, { unread_count: 5 });
+    var ovBu = mkRun(4, 7, 4, { unread_count: 4 });
+    [B.mergeMessages([ovAu], [ovBu]), B.mergeMessages([ovBu], [ovAu])].forEach(function (res) {
+      assert.eq(res.length, 1);
+      assert.eq(res[0].compact_run.count, 7);
+      assert.eq(res[0].compact_run.unread_count, 7);
+      assert.ok(!res[0].compact_run._needsAuthoritative);
+    });
+    // Partial unread: last_read=2 -> [1..5] 5/3, [4..7] 4/4 -> 7/5 both orders.
+    [
+      B.mergeMessages([mkRun(1, 5, 5, { unread_count: 3 })], [mkRun(4, 7, 4, { unread_count: 4 })]),
+      B.mergeMessages([mkRun(4, 7, 4, { unread_count: 4 })], [mkRun(1, 5, 5, { unread_count: 3 })]),
+    ].forEach(function (res) {
+      assert.eq(res[0].compact_run.count, 7);
+      assert.eq(res[0].compact_run.unread_count, 5);
+    });
+    // Partial unread: last_read=4 -> [1..5] 5/1, [4..7] 4/3 -> 7/3 both orders.
+    [
+      B.mergeMessages([mkRun(1, 5, 5, { unread_count: 1 })], [mkRun(4, 7, 4, { unread_count: 3 })]),
+      B.mergeMessages([mkRun(4, 7, 4, { unread_count: 3 })], [mkRun(1, 5, 5, { unread_count: 1 })]),
+    ].forEach(function (res) {
+      assert.eq(res[0].compact_run.count, 7);
+      assert.eq(res[0].compact_run.unread_count, 3);
+    });
+    // Reversed order of [200..207] (8/2) + [206..209] (4/4) -> 10/4.
+    var revRec = B.mergeMessages([partialChunk], [liveFolded]);
+    assert.eq(revRec.length, 1);
+    assert.eq(revRec[0].compact_run.count, 10);
+    assert.eq(revRec[0].compact_run.unread_count, 4);
+
+    // R3 Fix 2: sparse interleaved-ID overlap flags _needsAuthoritative symmetrically both orders.
+    var spA = mkRun(1, 11, 6, { unread_count: 6, latest_items: [{ id: 11, summary: '11' }, { id: 9, summary: '9' }, { id: 7, summary: '7' }] });
+    var spB = mkRun(5, 15, 6, { unread_count: 6, latest_items: [{ id: 15, summary: '15' }, { id: 13, summary: '13' }, { id: 11, summary: '11' }] });
+    var spAB = B.mergeMessages([spA], [spB]);
+    var spBA = B.mergeMessages([spB], [spA]);
+    assert.eq(spAB[0].compact_run.first_id, 1);
+    assert.eq(spAB[0].compact_run.last_id, 15);
+    assert.eq(spAB[0].compact_run.count, spBA[0].compact_run.count);
+    assert.eq(spAB[0].compact_run.unread_count, spBA[0].compact_run.unread_count);
+    assert.eq(spAB[0].compact_run._needsAuthoritative, true);
+    assert.eq(spBA[0].compact_run._needsAuthoritative, true);
+    assert.deep(CR.ambiguousRunIds(spAB), [1]);
+    var spAuth = B.mergeMessages(spAB, [mkRun(1, 15, 8, { unread_count: 8 })]);
+    assert.eq(spAuth[0].compact_run.count, 8);
+    assert.eq(spAuth[0].compact_run.unread_count, 8);
+    assert.deep(CR.ambiguousRunIds(spAuth), []);
+
+    // Fix 2: stale exact-ID reload [1..5] against live SSE-folded [1..7] keeps [1..7] (count 7).
+    var liveExact = mkRun(1, 7, 7, { unread_count: 2, _sseIds: [6, 7], _sseUnreadIds: [6, 7] });
+    var staleExact = mkRun(1, 5, 5, { unread_count: 0 });
+    var exactMerged = B.mergeMessages([liveExact], [staleExact]);
+    assert.eq(exactMerged.length, 1);
+    assert.eq(exactMerged[0].compact_run.last_id, 7);
+    assert.eq(exactMerged[0].compact_run.count, 7);
+    assert.eq(exactMerged[0].compact_run.unread_count, 2);
+
+    // Fix 2: real server comment-thread split on 6 replaces live [1..7] cleanly.
+    var splitExact = B.mergeMessages([liveExact], [
+      mkRun(1, 5, 5),
+      { id: 6, message_kind: 'text', body: 'split', sender: { id: 7 } },
+      mkRun(7, 7, 1),
+    ]);
+    assert.eq(splitExact.length, 3);
+    assert.eq(splitExact[0].compact_run.last_id, 5);
+    assert.eq(splitExact[1].id, 6);
+    assert.eq(splitExact[2].compact_run.first_id, 7);
+
+    // Fix 5: msgContainsId respects convId boundary.
+    var scopedRun = mkRun(100, 110, 11);
+    scopedRun.conversation_id = 42;
+    assert.eq(B.msgContainsId(scopedRun, 105, 42), true);
+    assert.eq(B.msgContainsId(scopedRun, 105, 99), false);
+
+    // Fix 10: _sseIds / _sseUnreadIds bounded to <= 200 and pruned on reconciliation / markRead.
+    var ui = CR.create({ getMessagesBox: function () { return null; }, getViewerId: function () { return 1; }, getNow: function () { return 1000; } });
+    var bigRun = mkRun(300, 300, 1);
+    for (var k = 301; k <= 550; k += 1) {
+      ui.foldEvent({ id: k, sender_id: 7, compact: { key: 'holdem.updates', coalescable: true, quiet: true, summary: 's' + k } }, [bigRun]);
+    }
+    assert.eq(bigRun.compact_run._sseIds.length, 200);
+    assert.eq(bigRun.compact_run._sseUnreadIds.length, 200);
+    assert.eq(bigRun.compact_run._sseIds[0], 351);
+    assert.eq(bigRun.compact_run._sseIds[199], 550);
+    // Duplicate / stale SSE id is ignored.
+    assert.eq(ui.foldEvent({ id: 550, sender_id: 7, compact: { key: 'holdem.updates', coalescable: true, quiet: true, summary: 'dup' } }, [bigRun]), false);
+    // markRead prunes _sseUnreadIds completely when read through end.
+    ui.markRead(550, [bigRun]);
+    assert.eq(bigRun.compact_run.unread_count, 0);
+    assert.eq(bigRun.compact_run._sseUnreadIds, undefined);
+    // Exact-ID catch-up reconciliation prunes _sseIds.
+    var caughtUp = B.mergeMessages([bigRun], [mkRun(300, 550, 251)]);
+    assert.eq(caughtUp[0].compact_run._sseIds, undefined);
+    assert.eq(caughtUp[0].compact_run._sseOverflow, undefined);
+
+    // R3 Fix 3: merging two adjacent runs each carrying 200 SSE IDs stays capped at 200 (not 400).
+    var arrA = [], arrB = [];
+    for (var m = 1; m <= 200; m += 1) { arrA.push(1000 + m); arrB.push(1200 + m); }
+    var capMerged = B.mergeMessages(
+      [mkRun(1000, 1200, 201, { unread_count: 200, _sseIds: arrA, _sseUnreadIds: arrA })],
+      [mkRun(1201, 1400, 200, { unread_count: 200, _sseIds: arrB, _sseUnreadIds: arrB })]
+    );
+    assert.eq(capMerged.length, 1);
+    assert.eq(capMerged[0].compact_run._sseIds.length, 200);
+    assert.eq(capMerged[0].compact_run._sseUnreadIds.length, 200);
+    assert.eq(capMerged[0].compact_run._sseIds[0], 1201);
+    assert.eq(capMerged[0].compact_run._sseIds[199], 1400);
+    assert.eq(capMerged[0].compact_run._sseOverflow, 200);
+
+    // R3 Fix 3: 201-lag snapshot reconciliation (contiguous) preserves exact count 202 / unread 201.
+    var lagRun = mkRun(1, 1, 1, { unread_count: 0 });
+    for (var j = 2; j <= 202; j += 1) {
+      ui.foldEvent({ id: j, sender_id: 7, compact: { key: 'holdem.updates', coalescable: true, quiet: true, summary: 'l' + j } }, [lagRun]);
+    }
+    assert.eq(lagRun.compact_run.count, 202);
+    assert.eq(lagRun.compact_run.unread_count, 201);
+    assert.eq(lagRun.compact_run._sseIds.length, 200);
+    assert.eq(lagRun.compact_run._sseUnreadIds.length, 200);
+    var lagAfter = B.mergeMessages([lagRun], [mkRun(1, 1, 1, { unread_count: 0 })]);
+    assert.eq(lagAfter[0].compact_run.count, 202);
+    assert.eq(lagAfter[0].compact_run.unread_count, 201);
+    assert.eq(lagAfter[0].compact_run._sseIds.length, 200);
+    var lagStep = B.mergeMessages(lagAfter, [mkRun(1, 2, 2, { unread_count: 1 })]);
+    assert.eq(lagStep[0].compact_run.count, 202);
+    assert.eq(lagStep[0].compact_run.unread_count, 201);
+    assert.eq(lagStep[0].compact_run._sseOverflow, undefined);
+    var lagFull = B.mergeMessages(lagStep, [mkRun(1, 202, 202, { unread_count: 201 })]);
+    assert.eq(lagFull[0].compact_run._sseIds, undefined);
+    assert.eq(lagFull[0].compact_run._sseOverflow, undefined);
+
+    // R3 Fix 3: 201-lag snapshot reconciliation (sparse IDs) preserves exact count 202 / unread 201.
+    var spLagRun = mkRun(10, 10, 1, { unread_count: 0 });
+    for (var s = 1; s <= 201; s += 1) {
+      ui.foldEvent({ id: 10 + s * 2, sender_id: 7, compact: { key: 'holdem.updates', coalescable: true, quiet: true, summary: 'sp' + s } }, [spLagRun]);
+    }
+    var spLagAfter = B.mergeMessages([spLagRun], [mkRun(10, 10, 1, { unread_count: 0 })]);
+    assert.eq(spLagAfter[0].compact_run.count, 202);
+    assert.eq(spLagAfter[0].compact_run.unread_count, 201);
+    assert.eq(spLagAfter[0].compact_run._sseIds.length, 200);
+
+    // R4 (#4434): delayed around= sparse-run refetch revalidation & defense-in-depth.
+    var tgts = CR.ambiguousRunTargets(spAB);
+    assert.eq(tgts.length, 1);
+    assert.eq(tgts[0].id, 1);
+    assert.eq(tgts[0].key, 'holdem.updates');
+    assert.eq(tgts[0].senderId, 7);
+    assert.eq(tgts[0].lastId, 15);
+
+    // Delayed refetch (8/8 last=83) after newer authoritative reload (9/9 last=85, !_needsAuthoritative) is discarded.
+    var auth9 = [mkRun(69, 85, 9, { unread_count: 9 })];
+    var late8 = [mkRun(69, 83, 8, { unread_count: 8 })];
+    var tgt83 = { id: 69, key: 'holdem.updates', senderId: 7, lastId: 83, count: 8 };
+    var discarded = CR.reconcileRefetch(auth9, late8, tgt83);
+    assert.eq(discarded.applied, false);
+    assert.eq(discarded.superseded, true);
+    assert.eq(discarded.messages[0].compact_run.count, 9);
+    assert.eq(discarded.messages[0].compact_run.last_id, 85);
+    // Next SSE fold advances cleanly from 9/9 last=85 -> 10/10 last=87.
+    var copyAuth9 = [JSON.parse(JSON.stringify(auth9[0]))];
+    assert.eq(ui.foldEvent({ id: 87, sender_id: 7, compact: { key: 'holdem.updates', coalescable: true, quiet: true, summary: 'u10' } }, copyAuth9), true);
+    assert.eq(copyAuth9[0].compact_run.count, 10);
+    assert.eq(copyAuth9[0].compact_run.unread_count, 10);
+    assert.eq(copyAuth9[0].compact_run.last_id, 87);
+
+    // Defense-in-depth: B.mergeMessages keeps authoritative 9/9 last=85 over older exact-start 8/8 last=83 (no split).
+    var defMerged = B.mergeMessages(auth9, late8);
+    assert.eq(defMerged.length, 1);
+    assert.eq(defMerged[0].compact_run.count, 9);
+    assert.eq(defMerged[0].compact_run.last_id, 85);
+    // Real server split with ordinary 84 still replaces cleanly.
+    var realSplit = B.mergeMessages(auth9, [
+      mkRun(69, 83, 8, { unread_count: 8 }),
+      { id: 84, message_kind: 'text', body: 'split', sender: { id: 7 } },
+      mkRun(85, 85, 1, { unread_count: 1 }),
+    ]);
+    assert.eq(realSplit.length, 3);
+    assert.eq(realSplit[1].id, 84);
+
+    // Valid refetch while still ambiguous resolves 8/8 and clears _needsAuthoritative.
+    var ambig8 = mkRun(69, 83, 9, { unread_count: 9 });
+    ambig8.compact_run._needsAuthoritative = true;
+    var resolved8 = CR.reconcileRefetch([ambig8], late8, tgt83);
+    assert.eq(resolved8.applied, true);
+    assert.eq(resolved8.superseded, false);
+    assert.eq(resolved8.messages[0].compact_run.count, 8);
+    assert.eq(resolved8.messages[0].compact_run.unread_count, 8);
+    assert.ok(!resolved8.messages[0].compact_run._needsAuthoritative);
+
+    // Valid refetch while live SSE 85 folded during flight reconciles to 9/9 last=85 and clears _needsAuthoritative.
+    var ambigSse = mkRun(69, 83, 9, { unread_count: 9 });
+    ambigSse.compact_run._needsAuthoritative = true;
+    ui.foldEvent({ id: 85, sender_id: 7, compact: { key: 'holdem.updates', coalescable: true, quiet: true, summary: 'live9' } }, [ambigSse]);
+    var resolved9 = CR.reconcileRefetch([ambigSse], late8, tgt83);
+    assert.eq(resolved9.applied, true);
+    assert.eq(resolved9.messages[0].compact_run.count, 9);
+    assert.eq(resolved9.messages[0].compact_run.unread_count, 9);
+    assert.eq(resolved9.messages[0].compact_run.last_id, 85);
+    assert.ok(!resolved9.messages[0].compact_run._needsAuthoritative);
+
+    // Identity mismatch, missing run, stale incEnd < target.lastId, and stale incEnd < curEnd without SSE history all supersede.
+    var ambigCur = mkRun(69, 85, 9, { unread_count: 9 });
+    ambigCur.compact_run._needsAuthoritative = true;
+    assert.eq(CR.reconcileRefetch([], late8, tgt83).superseded, true);
+    assert.eq(CR.reconcileRefetch([ambig8], late8, { id: 69, key: 'other.key', senderId: 7, lastId: 83 }).superseded, true);
+    assert.eq(CR.reconcileRefetch([ambig8], late8, { id: 69, key: 'holdem.updates', senderId: 9, lastId: 83 }).superseded, true);
+    assert.eq(CR.reconcileRefetch([ambig8], [mkRun(69, 81, 7)], tgt83).superseded, true);
+    assert.eq(CR.reconcileRefetch([ambigCur], late8, tgt83).superseded, true);
+  });
 })(typeof window !== 'undefined' ? window : globalThis);

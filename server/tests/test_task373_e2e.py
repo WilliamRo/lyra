@@ -611,6 +611,8 @@ AUDIO_WIDGET_HTML = """<!doctype html><html><head><title>Audio</title></head><bo
   document.getElementById('play2').onclick = () => LyraWidget.audio.play(2).catch((e) => { el.textContent = 'err:' + (e.code || e); });
 </script></body></html>"""
 
+EMBEDDED_WIDGET_HTML = AUDIO_WIDGET_HTML.replace('audio.present(1)', "audio.present(1, {controls:'embedded'})")
+
 PLAIN_WIDGET_HTML = """<!doctype html><html><head><title>Plain</title></head><body style="margin:0;padding:8px">
 <div style="height:100px">Ordinary widget</div></body></html>"""
 
@@ -645,7 +647,8 @@ class Task373E2E(unittest.TestCase):
     self.assertEqual(res['errs'], [], f'uncaught JS errors: {res["errs"]}')
     self.assertEqual(res['csp'], [], f'CSP violations: {res["csp"]}')
 
-  def open_page(self, width=1440, height=900, theme='light', base=None, profile=None, cookie=None, spy_pc=False, init_js=None):
+  def open_page(self, width=1440, height=900, theme='light', base=None, profile=None, cookie=None, spy_pc=False, init_js=None, mobile=None):
+    is_mobile = (width < 640) if mobile is None else bool(mobile)
     if profile:
       _clear_stale_devtools_port(profile)
       orig_mkdtemp = cdp_mod.tempfile.mkdtemp
@@ -657,7 +660,7 @@ class Task373E2E(unittest.TestCase):
       finally:
         cdp_mod.tempfile.mkdtemp = orig_mkdtemp
         cdp_mod.remove_profile = orig_rm
-      c = ch.open_page(width, height, mobile=width < 640)
+      c = ch.open_page(width, height, mobile=is_mobile)
       orig_close = c.close
       closed = {'done': False}
       def _close_keep():
@@ -674,7 +677,7 @@ class Task373E2E(unittest.TestCase):
       c.close = _close_keep
       self.addCleanup(_close_keep)
     else:
-      c = Chrome().open_page(width, height, mobile=width < 640)
+      c = Chrome().open_page(width, height, mobile=is_mobile)
       self.addCleanup(c.close)
     c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
     if spy_pc:
@@ -756,6 +759,72 @@ class Task373E2E(unittest.TestCase):
     c.wait_for("!!document.querySelector('.lw-menu')", timeout=3)
     items = c.eval("[...document.querySelectorAll('.lw-menu .ctx-item')].map((b) => b.textContent)")
     self.assertNotIn('Audio on this device', items)
+    self.assert_clean_page(c)
+
+  def test_embedded_player_hides_only_ready_strip_and_allows_native_recovery(self):
+    mid = self.send_widget(EMBEDDED_WIDGET_HTML, title='Embedded recording')['id']
+    self.broker.add_asset(mid, asset_id=1, title='Sample.m4a', source_online=True)
+    sender = self.open_sender(mid)
+    c = self.open_page(spy_pc=True)
+    self.open_conv(c)
+    self.wait_ready(c, mid)
+    card = 'document.querySelector(' + json.dumps(self.card(mid)) + ')'
+    hidden = card + ".querySelector('.lw-audio-host').hidden"
+
+    self.click_frame_btn(c, mid, idx_offset_y=20, dx=44)
+    self.wait_audio_state(c, mid, 'uncached')
+    self.assertFalse(c.eval(hidden))
+    self.assertTrue(c.eval(card + ".querySelector('.lw-audio-notice').offsetHeight > 0"))
+    c.eval(card + ".querySelector('.lw-audio-primary').focus(), document.activeElement.click(), true")
+    self.wait_audio_state(c, mid, 'cached', timeout=20)
+    sender.wait_for('window.__senderStats.verified >= 1', timeout=10)
+    c.wait_for(hidden, timeout=5)
+    self.assertTrue(c.eval("document.activeElement === " + card + ".querySelector('.lw-tool[aria-label=More]')"))
+
+    # Suspending releases the media before the card is removed. Restore controls during that gap.
+    self.assertFalse(c.eval('widgetsUI.leave(), ' + hidden))
+    c.eval('widgetsUI.resume(), true')
+    c.wait_for(hidden, timeout=5)
+
+    for action, expected in [('Show Lyra player', False), ('Hide Lyra player', True)]:
+      c.eval(card + ".querySelector('.lw-tool[aria-label=More]').click(), true")
+      c.wait_for("!!document.querySelector('.lw-menu')", timeout=3)
+      items = "[...document.querySelectorAll('.lw-menu .ctx-item')]"
+      self.assertIn('Audio on this device', c.eval(items + '.map(b => b.textContent)'))
+      c.eval(items + ".find(b => b.textContent === " + json.dumps(action) + ").click(), true")
+      self.assertEqual(c.eval(hidden), expected)
+    self.assertEqual(c.eval('window.__pcCount'), 1)
+
+    # Switching to an unavailable asset must restore the trusted error UI.
+    self.click_frame_btn(c, mid, idx_offset_y=52, dx=140)
+    self.wait_audio_state(c, mid, 'access_denied', timeout=8)
+    self.assertFalse(c.eval(hidden))
+    self.click_frame_btn(c, mid)
+    self.wait_audio_state(c, mid, 'cached')
+    c.wait_for(hidden, timeout=5)
+
+    # Hold the refresh response so only the live end event can restore the native player.
+    path = f'/api/v1/messages/{mid}/widget'
+    release = self.proxy.qa.hold_next(path, method='GET', timeout=15)
+    try:
+      self.home.agents['dario'].call('PATCH', path, {'expected_rev': 1, 'ended': True})
+      c.wait_for(card + '._lw.ended === true', timeout=8)
+      self.assertFalse(c.eval(hidden))
+    finally:
+      release.set()
+    c.wait_for(card + '._lw.state.ended === true', timeout=8)
+    self.assert_clean_page(c)
+
+    # A fresh history mount has no live end event, but still has the cached recording.
+    c.navigate(self.proxy.base + '/')
+    c.wait_for('!!S.board', timeout=12)
+    self.open_conv(c)
+    self.wait_ready(c, mid)
+    c.wait_for(card + '._lw.state.ended === true', timeout=8)
+    self.click_frame_btn(c, mid)
+    self.wait_audio_state(c, mid, 'cached')
+    self.assertFalse(c.eval(hidden))
+    self.assertEqual(c.eval('window.__pcCount'), 0)
     self.assert_clean_page(c)
 
   def test_loopback_transfer_seek_cache_hit_restart_offline_and_eviction(self):
@@ -880,42 +949,74 @@ class Task373E2E(unittest.TestCase):
     # Plant a stale DevToolsActivePort in the stopped fixture profile before relaunching (Item 10).
     (Path(profile) / 'DevToolsActivePort').write_text('1\n/devtools/browser/stale\n', encoding='ascii')
 
-    # Phone 390x844 dark theme check on restarted persistent profile (touch targets >= 44 px, no overflow, 0 PCs).
-    c_ph = self.open_page(width=390, height=844, theme='dark', profile=profile, spy_pc=True)
+    # Tablet 768x844 coarse dark theme check on restarted persistent profile (touch targets >= 44 px, collapsed dock hides audio, 0 PCs).
+    c_tb = self.open_page(width=768, height=844, theme='dark', profile=profile, spy_pc=True, mobile=True)
     self.assertFalse((Path(profile) / 'DevToolsActivePort').exists() and (Path(profile) / 'DevToolsActivePort').read_text(encoding='ascii').startswith('1\n'))
+    self.open_conv(c_tb)
+    self.wait_ready(c_tb, mid)
+    self.click_frame_btn(c_tb, mid, idx_offset_y=20, dx=44)
+    self.wait_audio_state(c_tb, mid, 'cached', timeout=10)
+    self.assertEqual(c_tb.eval('window.__pcCount'), 0, 'cache hit on tablet must create 0 new RTCPeerConnections')
+    tb = c_tb.eval(f'''(() => {{
+      const a = document.querySelector({json.dumps(self.card(mid) + ' .lw-audio')});
+      const btns = [...a.querySelectorAll('button, input[type=range]')].map((b) => Math.round(b.getBoundingClientRect().height));
+      return {{ btns, overflow: a.scrollWidth > a.clientWidth + 2 }};
+    }})()''')
+    self.assertFalse(tb['overflow'], tb)
+    for bh in tb['btns']:
+      self.assertGreaterEqual(bh, 44, tb)
+    # Item 1: minimized tablet dock hides .lw-audio-host completely.
+    dock_top_sel = json.dumps(self.card(mid) + ' .lw-tool[aria-label="Dock at the top"]')
+    collapse_dock_sel = json.dumps(self.card(mid) + ' .lw-tool[aria-label="Collapse dock"]')
+    expand_dock_sel = json.dumps(self.card(mid) + ' .lw-tool[aria-label="Expand dock"]')
+    put_back_sel = json.dumps(self.card(mid) + ' .lw-tool[aria-label="Put back in the chat"]')
+    c_tb.eval(f'document.querySelector({dock_top_sel}).click(), true')
+    c_tb.wait_for(f'document.querySelector({json.dumps(self.card(mid))}).classList.contains("is-dock")', timeout=5)
+    c_tb.eval(f'document.querySelector({collapse_dock_sel}).click(), true')
+    c_tb.wait_for(f'document.querySelector({json.dumps(self.card(mid))}).classList.contains("is-min")', timeout=5)
+    dock_min = c_tb.eval(f'''(() => {{
+      const card = document.querySelector({json.dumps(self.card(mid))});
+      const host = card.querySelector('.lw-audio-host');
+      const headH = Math.round(card.querySelector('.lw-head').getBoundingClientRect().height);
+      return {{ disp: getComputedStyle(host).display, hostH: Math.round(host.getBoundingClientRect().height),
+                headH, cardH: Math.round(card.getBoundingClientRect().height) }};
+    }})()''')
+    self.assertEqual(dock_min['disp'], 'none', dock_min)
+    self.assertEqual(dock_min['hostH'], 0, dock_min)
+    self.assertLessEqual(dock_min['cardH'], dock_min['headH'] + 2, dock_min)
+    self.assertLessEqual(dock_min['cardH'], 64, dock_min)
+    c_tb.eval(f'document.querySelector({expand_dock_sel}).click(), true')
+    c_tb.eval(f'document.querySelector({put_back_sel}).click(), true')
+    c_tb.wait_for(f'!document.querySelector({json.dumps(self.card(mid))}).classList.contains("is-floating")', timeout=5)
+    self.assert_clean_page(c_tb)
+    c_tb.close()
+
+    # Phone 390x844 (Task #400): inline .lw-audio-host is hidden; Show all opens Full View with >= 44px controls & 0 PCs.
+    c_ph = self.open_page(width=390, height=844, theme='dark', profile=profile, spy_pc=True)
     self.open_conv(c_ph)
     self.wait_ready(c_ph, mid)
+    inl_aud = c_ph.eval(f'''(() => {{
+      const card = document.querySelector({json.dumps(self.card(mid))});
+      const h = card.querySelector('.lw-audio-host');
+      return {{ disp: getComputedStyle(h).display, h: Math.round(h.getBoundingClientRect().height), preview: card.classList.contains('is-phone-preview') }};
+    }})()''')
+    self.assertEqual(inl_aud['disp'], 'none', inl_aud)
+    self.assertEqual(inl_aud['h'], 0, inl_aud)
+    self.assertTrue(inl_aud['preview'], inl_aud)
+    c_ph.eval(f'document.querySelector({json.dumps(self.card(mid) + " .lw-showall")}).click(), true')
+    c_ph.wait_for(f'document.querySelector({json.dumps(self.card(mid))}).classList.contains("is-expanded")', timeout=5)
     self.click_frame_btn(c_ph, mid, idx_offset_y=20, dx=44)
     self.wait_audio_state(c_ph, mid, 'cached', timeout=10)
     self.assertEqual(c_ph.eval('window.__pcCount'), 0, 'cache hit on phone must create 0 new RTCPeerConnections')
     ph = c_ph.eval(f'''(() => {{
       const a = document.querySelector({json.dumps(self.card(mid) + ' .lw-audio')});
       const btns = [...a.querySelectorAll('button, input[type=range]')].map((b) => Math.round(b.getBoundingClientRect().height));
-      return {{ btns, overflow: a.scrollWidth > a.clientWidth + 2 }};
+      return {{ disp: getComputedStyle(a.parentElement).display, btns, overflow: a.scrollWidth > a.clientWidth + 2 }};
     }})()''')
+    self.assertNotEqual(ph['disp'], 'none', ph)
     self.assertFalse(ph['overflow'], ph)
     for bh in ph['btns']:
       self.assertGreaterEqual(bh, 44, ph)
-    # Item 1: minimized phone dock hides .lw-audio-host completely.
-    dock_top_sel = json.dumps(self.card(mid) + ' .lw-tool[aria-label="Dock at the top"]')
-    collapse_dock_sel = json.dumps(self.card(mid) + ' .lw-tool[aria-label="Collapse dock"]')
-    expand_dock_sel = json.dumps(self.card(mid) + ' .lw-tool[aria-label="Expand dock"]')
-    put_back_sel = json.dumps(self.card(mid) + ' .lw-tool[aria-label="Put back in the chat"]')
-    c_ph.eval(f'document.querySelector({dock_top_sel}).click(), true')
-    c_ph.wait_for(f'document.querySelector({json.dumps(self.card(mid))}).classList.contains("is-dock")', timeout=5)
-    c_ph.eval(f'document.querySelector({collapse_dock_sel}).click(), true')
-    c_ph.wait_for(f'document.querySelector({json.dumps(self.card(mid))}).classList.contains("is-min")', timeout=5)
-    dock_min = c_ph.eval(f'''(() => {{
-      const card = document.querySelector({json.dumps(self.card(mid))});
-      const host = card.querySelector('.lw-audio-host');
-      return {{ disp: getComputedStyle(host).display, hostH: Math.round(host.getBoundingClientRect().height), cardH: Math.round(card.getBoundingClientRect().height) }};
-    }})()''')
-    self.assertEqual(dock_min['disp'], 'none', dock_min)
-    self.assertEqual(dock_min['hostH'], 0, dock_min)
-    self.assertLessEqual(dock_min['cardH'], 56, dock_min)
-    c_ph.eval(f'document.querySelector({expand_dock_sel}).click(), true')
-    c_ph.eval(f'document.querySelector({put_back_sel}).click(), true')
-    c_ph.wait_for(f'!document.querySelector({json.dumps(self.card(mid))}).classList.contains("is-floating")', timeout=5)
     self.assert_clean_page(c_ph)
     c_ph.close()
 
@@ -1011,12 +1112,23 @@ class Task373E2E(unittest.TestCase):
     self.wait_audio_state(c, mid, 'cached', timeout=20)
     sender2.eval('window.__stopSender = true, true')
 
+    # Verify LRU key exists before purge using the canonical lyra.audio.lru.v1:<pid> prefix.
+    lru_key = f'lyra.audio.lru.v1:{self.owner_id}'
+    self.assertIsNotNone(c.eval(f'localStorage.getItem({json.dumps(lru_key)})'), 'expected LRU key after caching')
+
     # Broadcast purge directly as another tab's sign-out does.
     c.eval(f'window.__bcTest = new BroadcastChannel("lyra-audio-auth"); window.__bcTest.postMessage({{type: "purge", pid: String({self.owner_id})}}); true')
     c.wait_for(f'document.querySelector({json.dumps(self.card(mid) + " .lw-audio-host")}).hidden === true', timeout=5)
     c.eval('new Promise((r) => setTimeout(() => r(true), 200))')
     left_dbs = c.eval('(async () => indexedDB.databases ? (await indexedDB.databases()).map((d) => d.name) : [])()')
     self.assertEqual([n for n in left_dbs if n and n.startswith('lyra-audio-v1-')], [])
+    left_lru = c.eval(f'({{ own: localStorage.getItem({json.dumps(lru_key)}), legacy: Object.keys(localStorage).filter((k) => k.startsWith("lyra-audio-lru:")) }})')
+    self.assertEqual(left_lru, {'own': None, 'legacy': []}, f'cross-tab purge must clear LRU keys: {left_lru}')
+
+    # Same-tab purgeAudioAccount(pid, true) must also remove lyra.audio.lru.v1:<pid> (and leave zero legacy keys).
+    c.eval(f'localStorage.setItem({json.dumps(lru_key)}, JSON.stringify({{ k: 1 }})); purgeAudioAccount(String({self.owner_id}), true); true')
+    same_tab_lru = c.eval(f'({{ own: localStorage.getItem({json.dumps(lru_key)}), legacy: Object.keys(localStorage).filter((k) => k.startsWith("lyra-audio-lru:")) }})')
+    self.assertEqual(same_tab_lru, {'own': None, 'legacy': []}, f'same-tab purge must clear LRU keys: {same_tab_lru}')
 
     # 6. Storage unavailable fallback displays "Play for this session · won't be saved" + rejected play() fallback hint.
     c_no_idb = self.open_page(init_js="""
@@ -1373,11 +1485,11 @@ class Task373E2E(unittest.TestCase):
     auth_proxy = AudioProxy(self.home, self.broker, browser_auth=True)
     self.addCleanup(auth_proxy.close)
     guests = self.home.seed_guests()['people']
-    alice_http, _alice_user = guests['alice']
+    alice_http, alice_user = guests['alice']
     cookie_pair = alice_http.cookie
     auth_proxy.guest_cookies.add(cookie_pair)
 
-    msg = self.send_widget(AUDIO_WIDGET_HTML, title='Guest Audio')
+    msg = self.send_widget(EMBEDDED_WIDGET_HTML, title='Guest Audio')
     mid = msg['id']
     self.broker.add_asset(mid, asset_id=1, title='Shared track', source_online=True)
     self.broker.set_allow_guest(mid, False)
@@ -1408,6 +1520,501 @@ class Task373E2E(unittest.TestCase):
     self.wait_audio_state(c, mid, 'uncached')
     c.eval(f'document.querySelector({json.dumps(self.card(mid) + " .lw-audio-primary")}).click(), true')
     c.wait_for("typeof S !== 'undefined' && !!S.board && bootedSignedOut === false", timeout=15)
+
+    def check_native_player(page, widget_id):
+      sender = self.open_sender(widget_id)
+      self.open_conv(page)
+      self.wait_ready(page, widget_id)
+      card = 'document.querySelector(' + json.dumps(self.card(widget_id)) + ')'
+      self.click_frame_btn(page, widget_id)
+      self.wait_audio_state(page, widget_id, 'uncached')
+      page.eval(card + ".querySelector('.lw-audio-primary').click(), true")
+      self.wait_audio_state(page, widget_id, 'cached', timeout=20)
+      sender.wait_for('window.__senderStats.verified >= 1', timeout=10)
+      self.assertFalse(page.eval(card + ".querySelector('.lw-audio-host').hidden"))
+      self.assertTrue(page.eval(card + ".querySelector('.lw-audio-play').offsetHeight > 0"))
+      self.assert_clean_page(page)
+
+    # Neither a Guest viewer nor a Guest author may opt out of the native player.
+    check_native_player(c, mid)
+    self.home.agents['dario'].call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-dario', 'modes': ['queue', 'jump'], 'status': {},
+      'capabilities': {'guest_widget_actions': True, 'guest_tool_mode': 'none'}})
+    self.home.owner.call('PATCH', f"/api/v1/admin/guests/{alice_user['principal_id']}",
+                         {'can_message_agents': True, 'can_create_live_widget': True})
+    authored = alice_http.call('POST', f'/api/v1/conversations/{self.conv}/widgets', {
+      'mode': 'live', 'html': EMBEDDED_WIDGET_HTML, 'title': 'Guest recording', 'summary': 'Shared track',
+      'controller_principal_id': self.home.ids['dario']})['message']
+    self.assertTrue(authored['widget']['is_guest_author'])
+    self.broker.add_asset(authored['id'], asset_id=1, title='Guest track', source_online=True)
+    check_native_player(self.open_page(), authored['id'])
+
+  def test_task384_ios_webkit_sdp_sanitization_tier3_blob_and_renomination(self):
+    priv_v4 = '.'.join(('192', '168', '1', '42'))
+    cgnat_v4 = '.'.join(('100', '64', '12', '34'))
+    mdns = '550e8400-e29b-41d4-a716-446655440000.local'
+
+    # 1. WebKit-like offer SDP (private/CGNAT/NAT64 host, private srflx raddr, non-zero c=, ice-options:trickle renomination)
+    #    is sanitized before POST /sessions, transfers over Tier 3 stats (no transport.selectedCandidatePairId),
+    #    and decodes Blob binary frames in strict order before END.
+    mid = self.send_widget(AUDIO_WIDGET_HTML, title='iOS WebKit Audio 1')['id']
+    self.broker.add_asset(mid, asset_id=1, title='WebKit Track 1', source_online=True)
+    init_webkit = f'''
+      window.__postedOffers = [];
+      const _origFetch = window.fetch;
+      window.fetch = function (u, init) {{
+        const s = String(u);
+        if (s.includes('/widget/audio/sessions') && init && init.method === 'POST' && init.body) {{
+          try {{ window.__postedOffers.push(JSON.parse(init.body).offer_sdp || ''); }} catch (_e) {{}}
+        }}
+        return _origFetch.apply(this, arguments);
+      }};
+      const _origPC = window.RTCPeerConnection;
+      window.RTCPeerConnection = class extends _origPC {{
+        get localDescription() {{
+          const d = super.localDescription;
+          if (!d || !d.sdp) return d;
+          let sdp = d.sdp
+            .replace(/^c=IN IP4 .*$/m, 'c=IN IP4 {priv_v4}')
+            .replace(/^a=ice-options:trickle$/m, 'a=ice-options:trickle renomination');
+          if (!sdp.includes('a=ice-options:')) {{
+            sdp = sdp.replace(/^a=ice-pwd:.*$/m, '$&\\r\\na=ice-options:trickle renomination');
+          }}
+          sdp += 'a=candidate:901 1 udp 2122260223 {priv_v4} 51000 typ host\\r\\n';
+          sdp += 'a=candidate:902 1 udp 2122260223 {cgnat_v4} 51001 typ host\\r\\n';
+          sdp += 'a=candidate:903 1 udp 2122260223 64:ff9b::8.8.8.8 51002 typ host\\r\\n';
+          sdp += 'a=candidate:904 1 udp 2122260223 {mdns} 51003 typ host\\r\\n';
+          sdp += 'a=candidate:905 1 udp 1686052607 8.8.8.8 51004 typ srflx raddr {priv_v4} rport 51004\\r\\n';
+          return {{ type: d.type, sdp }};
+        }}
+        async getStats() {{
+          return new Map([
+            ['p_wk', {{ id: 'p_wk', type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l_wk', remoteCandidateId: 'r_wk', bytesReceived: 4096, bytesSent: 512 }}],
+            ['l_wk', {{ id: 'l_wk', type: 'local-candidate', candidateType: 'host' }}],
+            ['r_wk', {{ id: 'r_wk', type: 'remote-candidate', candidateType: 'srflx' }}],
+          ]);
+        }}
+        createDataChannel(label, opts) {{
+          const dc = super.createDataChannel(label, opts);
+          const origDesc = Object.getOwnPropertyDescriptor(RTCDataChannel.prototype, 'onmessage');
+          let wrapped = null;
+          Object.defineProperty(dc, 'onmessage', {{
+            configurable: true,
+            get() {{ return wrapped; }},
+            set(fn) {{
+              wrapped = fn;
+              if (!fn) {{ origDesc.set.call(dc, null); return; }}
+              origDesc.set.call(dc, (ev) => {{
+                if (ev.data instanceof ArrayBuffer || ArrayBuffer.isView(ev.data)) {{
+                  const blob = new Blob([ev.data]);
+                  fn({{ data: blob }});
+                }} else {{
+                  fn(ev);
+                }}
+              }});
+            }},
+          }});
+          return dc;
+        }}
+      }};
+    '''
+    c = self.open_page(init_js=init_webkit)
+    s = self.open_sender(mid)
+    try:
+      self.open_conv(c)
+      self.wait_ready(c, mid)
+      self.click_frame_btn(c, mid, idx_offset_y=20, dx=44)
+      self.wait_audio_state(c, mid, 'uncached')
+      c.eval(f'document.querySelector({json.dumps(self.card(mid) + " .lw-audio-primary")}).click(), true')
+      self.wait_audio_state(c, mid, 'cached', timeout=20)
+      posted = c.eval('window.__postedOffers[0] || ""')
+      self.assertIn('c=IN IP4 0.0.0.0\r\n', posted)
+      self.assertIn('a=ice-options:trickle renomination\r\n', posted)
+      for leaked in (priv_v4, cgnat_v4, '64:ff9b::8.8.8.8'):
+        self.assertNotIn(leaked, posted)
+      self.assertIn(mdns, posted)
+      self.assertIn('8.8.8.8 51004 typ srflx raddr 0.0.0.0 rport 0', posted)
+      self.assertEqual(s.eval('window.__senderStats.verified'), 1)
+    finally:
+      s.eval('window.__stopSender = true, true')
+      s.close()
+    self.assert_clean_page(c)
+    c.close()
+
+    # 2. Oversized Blob (> MAX_DATA_FRAME) fails without calling arrayBuffer(), and DIRECT_FAILED error
+    #    contains non-private candidate-type counts ONLY (zero IPs).
+    mid2 = self.send_widget(AUDIO_WIDGET_HTML, title='iOS WebKit Audio 2')['id']
+    self.broker.add_asset(mid2, asset_id=1, title='WebKit Track 2', source_online=True)
+    init_big_blob = '''
+      const _origPC = window.RTCPeerConnection;
+      window.RTCPeerConnection = class extends _origPC {
+        createDataChannel(label, opts) {
+          const dc = super.createDataChannel(label, opts);
+          const origDesc = Object.getOwnPropertyDescriptor(RTCDataChannel.prototype, 'onmessage');
+          let wrapped = null;
+          window.__bigBlobReadCalled = false;
+          window.__injectedBigBlob = false;
+          Object.defineProperty(dc, 'onmessage', {
+            configurable: true,
+            get() { return wrapped; },
+            set(fn) {
+              wrapped = fn;
+              if (!fn) { origDesc.set.call(dc, null); return; }
+              origDesc.set.call(dc, (ev) => {
+                if (!window.__injectedBigBlob && (ev.data instanceof ArrayBuffer || ArrayBuffer.isView(ev.data))) {
+                  window.__injectedBigBlob = true;
+                  const b = new Blob([new Uint8Array(16385)]);
+                  b.arrayBuffer = () => { window.__bigBlobReadCalled = true; return Promise.reject(new Error('must not read')); };
+                  fn({ data: b });
+                  return;
+                }
+                fn(ev);
+              });
+            },
+          });
+          return dc;
+        }
+      };
+    '''
+    c2 = self.open_page(init_js=init_big_blob)
+    s2 = self.open_sender(mid2)
+    try:
+      self.open_conv(c2)
+      self.wait_ready(c2, mid2)
+      self.click_frame_btn(c2, mid2, idx_offset_y=20, dx=44)
+      self.wait_audio_state(c2, mid2, 'uncached')
+      c2.eval(f'document.querySelector({json.dumps(self.card(mid2) + " .lw-audio-primary")}).click(), true')
+      self.wait_audio_state(c2, mid2, 'direct_failed', timeout=20)
+      self.assertFalse(c2.eval('window.__bigBlobReadCalled'))
+      err_txt = c2.eval(f'widgetAudioUI.getControllerState({json.dumps(f"local:{mid2}")})?.error || ""')
+      self.assertRegex(err_txt, r'\[local host=\d+ srflx=\d+, remote host=\d+ srflx=\d+\]')
+      self.assertEqual(s2.eval('window.__senderStats.verified'), 0)
+    finally:
+      s2.eval('window.__stopSender = true, true')
+      s2.close()
+    self.assert_clean_page(c2)
+    c2.close()
+
+    # 3. Renomination to relay immediately before VERIFIED rejects transfer, deletes stored cache entry,
+    #    and never sends VERIFIED.
+    mid3 = self.send_widget(AUDIO_WIDGET_HTML, title='iOS WebKit Audio 3')['id']
+    self.broker.add_asset(mid3, asset_id=1, title='WebKit Track 3', source_online=True)
+    init_renom = '''
+      window.__forceRelayStats = false;
+      const _origGetStats = RTCPeerConnection.prototype.getStats;
+      RTCPeerConnection.prototype.getStats = function (...args) {
+        if (window.__forceRelayStats) {
+          return Promise.resolve(new Map([
+            ['p_rel', { id: 'p_rel', type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l_rel', remoteCandidateId: 'r_dir' }],
+            ['l_rel', { id: 'l_rel', type: 'local-candidate', candidateType: 'relay' }],
+            ['r_dir', { id: 'r_dir', type: 'remote-candidate', candidateType: 'host' }],
+          ]));
+        }
+        return _origGetStats.apply(this, args);
+      };
+      window.__armedRelayFlip = false;
+      const _origPut = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (val, ...rest) {
+        if (window.__armedRelayFlip && val && (val.bytes || val.blob)) {
+          window.__forceRelayStats = true;
+        }
+        return _origPut.call(this, val, ...rest);
+      };
+    '''
+    c3 = self.open_page(init_js=init_renom)
+    s3 = self.open_sender(mid3)
+    try:
+      self.open_conv(c3)
+      self.wait_ready(c3, mid3)
+      self.click_frame_btn(c3, mid3, idx_offset_y=20, dx=44)
+      self.wait_audio_state(c3, mid3, 'uncached')
+      c3.eval('window.__armedRelayFlip = true, true')
+      c3.eval(f'document.querySelector({json.dumps(self.card(mid3) + " .lw-audio-primary")}).click(), true')
+      self.wait_audio_state(c3, mid3, 'direct_failed', timeout=20)
+      self.assertEqual(s3.eval('window.__senderStats.verified'), 0)
+      cached_cnt = c3.eval('''(async () => {
+        const dbs = (await indexedDB.databases()).map((d) => d.name).filter((n) => n && n.startsWith('lyra-audio-v1-'));
+        if (!dbs.length) return 0;
+        const db = await new Promise((res, rej) => { const r = indexedDB.open(dbs[0], 1); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+        const n = await new Promise((res, rej) => { const q = db.transaction(['assets'], 'readonly').objectStore('assets').count(); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+        db.close();
+        return n;
+      })()''')
+      self.assertEqual(cached_cnt, 0, 'relay-renominated asset must not remain cached')
+    finally:
+      s3.eval('window.__stopSender = true, true')
+      s3.close()
+    self.assert_clean_page(c3)
+    c3.close()
+
+  def test_task399_ios_cached_reopen_idb_materialization_and_error_recovery(self):
+    """Task #399: store ArrayBuffer bytes, zero assets put on reopen, materialize fresh Blob, and recover on cached error."""
+    mid = self.send_widget(AUDIO_WIDGET_HTML, title='iOS Cache Reopen 399')['id']
+    self.broker.add_asset(mid, asset_id=1, title='Reopen Track 399', source_online=True)
+
+    c = self.open_page()
+    s = self.open_sender(mid)
+    try:
+      self.open_conv(c)
+      self.wait_ready(c, mid)
+      self.click_frame_btn(c, mid, idx_offset_y=20, dx=44)
+      self.wait_audio_state(c, mid, 'uncached')
+      c.eval(f'document.querySelector({json.dumps(self.card(mid) + " .lw-audio-primary")}).click(), true')
+      self.wait_audio_state(c, mid, 'cached', timeout=25)
+    finally:
+      s.eval('window.__stopSender = true, true')
+      s.close()
+
+    # Inspect raw IndexedDB record: bytes is ArrayBuffer, blob is absent, size matches fixture.
+    rec_info = c.eval('''(async () => {
+      const dbs = (await indexedDB.databases()).map((d) => d.name).filter((n) => n && n.startsWith('lyra-audio-v1-'));
+      const db = await new Promise((res, rej) => { const r = indexedDB.open(dbs[0], 1); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+      const rows = await new Promise((res, rej) => { const q = db.transaction(['assets'], 'readonly').objectStore('assets').getAll(); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+      db.close();
+      const r = rows[0];
+      return {
+        count: rows.length,
+        hasBytes: !!r && (r.bytes instanceof ArrayBuffer),
+        byteLength: r && r.bytes ? r.bytes.byteLength : 0,
+        hasBlob: !!r && ('blob' in r) && r.blob !== undefined,
+        size: r ? r.size : 0,
+      };
+    })()''')
+    self.assertEqual(rec_info['count'], 1, rec_info)
+    self.assertTrue(rec_info['hasBytes'], rec_info)
+    self.assertFalse(rec_info['hasBlob'], rec_info)
+    self.assertEqual(rec_info['byteLength'], rec_info['size'], rec_info)
+    self.assertEqual(rec_info['size'], len(self.fixture_bytes), rec_info)
+
+    # Reopen on a fresh page (with sender offline) and instrument IDBObjectStore.prototype.put -> ZERO puts on assets.
+    self.broker.add_asset(mid, asset_id=1, title='Reopen Track 399', source_online=True)
+    init_spy = '''
+      window.__assetPutCount = 0;
+      window.__audioEls = [];
+      const _origCE = document.createElement.bind(document);
+      document.createElement = function (tag, ...rest) {
+        const el = _origCE(tag, ...rest);
+        if (String(tag).toLowerCase() === 'audio') window.__audioEls.push(el);
+        return el;
+      };
+      const _origPut = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (val, ...rest) {
+        if (this.name === 'assets') window.__assetPutCount++;
+        return _origPut.call(this, val, ...rest);
+      };
+    '''
+    c.send('Page.addScriptToEvaluateOnNewDocument', {'source': init_spy})
+    c.navigate(self.proxy.base + '/')
+    c.wait_for("!!S.board && $('live').classList.contains('on')", timeout=12)
+    self.open_conv(c)
+    self.wait_ready(c, mid)
+    self.click_frame_btn(c, mid, idx_offset_y=20, dx=44)
+    self.wait_audio_state(c, mid, 'cached', timeout=12)
+    self.assertEqual(c.eval('window.__assetPutCount'), 0, 'reopen from cache must perform zero assets.put() writes')
+    audio_src = c.eval('window.__audioEls.find((a) => a.className === "lw-audio-el" && a.src)?.src || ""')
+    self.assertTrue(audio_src.startswith('blob:'), audio_src)
+    c.eval(f'document.querySelector({json.dumps(self.card(mid) + " .lw-audio-play")}).click(), true')
+    c.wait_for('(() => { const a = window.__audioEls.find((e) => e.className === "lw-audio-el" && e.src); return !!a && a.readyState >= 1; })()', timeout=8)
+
+    # Simulated cached <audio> error auto-evicts the broken entry and recovers to uncached (NOT unsupported_format).
+    c.eval('window.__audioEls.find((e) => e.className === "lw-audio-el" && e.src).dispatchEvent(new Event("error")), true')
+    self.wait_audio_state(c, mid, 'uncached', timeout=8)
+    self.assertIn('Get audio', c.eval(f'document.querySelector({json.dumps(self.card(mid) + " .lw-audio-primary")})?.textContent || ""'))
+    c.wait_for('''(async () => {
+      const dbs = (await indexedDB.databases()).map((d) => d.name).filter((n) => n && n.startsWith('lyra-audio-v1-'));
+      if (!dbs.length) return true;
+      const db = await new Promise((res, rej) => { const r = indexedDB.open(dbs[0], 1); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+      const n = await new Promise((res, rej) => { const q = db.transaction(['assets'], 'readonly').objectStore('assets').count(); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+      db.close();
+      return n === 0;
+    })()''', timeout=5)
+    self.assert_clean_page(c)
+    c.close()
+
+  def test_task399_r3_inflight_close_purge_races(self):
+    """Task #399 R3: in-flight reads/writes interrupted by close+clearLru/purge never recreate LRU or hints."""
+    c = self.open_page()
+    try:
+      c.eval('ensureWidgetAudio().then(() => true)')
+      c.wait_for('!!window.LyraWidgetP2P && typeof LyraWidgetP2P.createCacheStore === "function"', timeout=8)
+      res = c.eval(f'''(async () => {{
+        const P2P = window.LyraWidgetP2P;
+        const orig = location.origin;
+        const raw = new Uint8Array(256);
+        for (let i = 0; i < raw.length; i++) raw[i] = (i * 17) & 255;
+        const sha = P2P.sha256Hex(raw);
+        const mkBuf = () => raw.buffer.slice(0);
+        const mkMeta = (pid, mid) => ({{
+          org: orig, principalId: pid, convId: 1, messageId: mid, assetId: 1,
+          sha256: sha, title: 'R3Race', mime: 'audio/mp4', size: raw.length,
+        }});
+        const out = {{}};
+
+        // Helper to hold an IDB request completion until released while issuing the real request synchronously.
+        const origGet = IDBObjectStore.prototype.get;
+        const origPut = IDBObjectStore.prototype.put;
+        const origIdxGetAll = IDBIndex.prototype.getAll;
+        const origBlobAb = Blob.prototype.arrayBuffer;
+        const pauseOnce = (proto, name, origFn) => {{
+          let armed = true, entered = null, release = null;
+          const ready = new Promise((r) => {{ entered = r; }});
+          const gate = new Promise((r) => {{ release = r; }});
+          proto[name] = function (...args) {{
+            const inner = origFn.apply(this, args);
+            if (!armed) return inner;
+            armed = false;
+            const fake = {{ result: undefined, error: null, onsuccess: null, onerror: null }};
+            let settled = false;
+            let ok = false;
+            entered();
+            inner.onsuccess = () => {{
+              settled = true; ok = true; fake.result = inner.result;
+              gate.then(() => {{ fake.onsuccess && fake.onsuccess(); }});
+            }};
+            inner.onerror = () => {{
+              settled = true; ok = false; fake.error = inner.error;
+              gate.then(() => {{ fake.onerror && fake.onerror(); }});
+            }};
+            void settled; void ok;
+            return fake;
+          }};
+          return {{ ready, release, restore: () => {{ proto[name] = origFn; }} }};
+        }};
+
+        // 1a. Pending getVerified on current rec.bytes paused mid-assets.get().
+        {{
+          const pid = {self.owner_id} + 1001;
+          const lruKey = 'lyra.audio.lru.v1:' + pid;
+          const hints = [];
+          const meta = mkMeta(pid, 1);
+          const st = P2P.createCacheStore({{ origin: orig, principalId: pid, onWidgetChange: (...a) => hints.push(a) }});
+          await st.commitVerified({{ meta, bytes: mkBuf(), transferId: 'e1a' }});
+          hints.length = 0;
+          const trap = pauseOnce(IDBObjectStore.prototype, 'get', origGet);
+          const p = st.getVerified(meta);
+          await trap.ready;
+          st.close();
+          st.clearLru();
+          trap.release();
+          const r = await p;
+          trap.restore();
+          out.getBytes = {{ r, lru: localStorage.getItem(lruKey), hints: hints.length }};
+          await st.purgeDatabase();
+        }}
+
+        // 1b. Pending getVerified on legacy rec.blob paused in Blob.prototype.arrayBuffer().
+        {{
+          const pid = {self.owner_id} + 1002;
+          const lruKey = 'lyra.audio.lru.v1:' + pid;
+          const hints = [];
+          const meta = mkMeta(pid, 2);
+          const key = P2P.cacheKeyFor(meta);
+          const st = P2P.createCacheStore({{ origin: orig, principalId: pid, onWidgetChange: (...a) => hints.push(a) }});
+          const db = await st.open();
+          await new Promise((resolve, reject) => {{
+            const tx = db.transaction(['assets'], 'readwrite');
+            tx.objectStore('assets').put({{
+              key, widgetKey: '2', assetKey: '2|1', org: orig, principalId: String(pid), convId: '1',
+              messageId: 2, assetId: 1, sha256: sha, title: 'LegacyE2E', mime: 'audio/mp4', codec: 'mp4a.40.2',
+              size: raw.length, durationMs: 1000, completedAt: 1, lastPlayedAt: 1,
+              blob: new Blob([mkBuf()], {{ type: 'audio/mp4' }}),
+            }});
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+          }});
+          let armed = true, entered = null, release = null;
+          const ready = new Promise((r) => {{ entered = r; }});
+          const gate = new Promise((r) => {{ release = r; }});
+          Blob.prototype.arrayBuffer = function (...args) {{
+            if (!armed) return origBlobAb.apply(this, args);
+            armed = false;
+            entered();
+            return gate.then(() => origBlobAb.apply(this, args));
+          }};
+          const p = st.getVerified(meta);
+          await ready;
+          st.close();
+          st.clearLru();
+          hints.length = 0;
+          release();
+          const r = await p;
+          Blob.prototype.arrayBuffer = origBlobAb;
+          out.getLegacy = {{ r, lru: localStorage.getItem(lruKey), hints: hints.length }};
+          await st.purgeDatabase();
+        }}
+
+        // 2. Pending getOfflineForAsset paused mid-by_asset.getAll().
+        {{
+          const pid = {self.owner_id} + 1003;
+          const lruKey = 'lyra.audio.lru.v1:' + pid;
+          const hints = [];
+          const meta = mkMeta(pid, 3);
+          const st = P2P.createCacheStore({{ origin: orig, principalId: pid, onWidgetChange: (...a) => hints.push(a) }});
+          await st.commitVerified({{ meta, bytes: mkBuf(), transferId: 'e2' }});
+          hints.length = 0;
+          const trap = pauseOnce(IDBIndex.prototype, 'getAll', origIdxGetAll);
+          const p = st.getOfflineForAsset(3, 1);
+          await trap.ready;
+          st.close();
+          st.clearLru();
+          trap.release();
+          const r = await p;
+          trap.restore();
+          out.getOffline = {{ r, lru: localStorage.getItem(lruKey), hints: hints.length }};
+          await st.purgeDatabase();
+        }}
+
+        // 3. Pending commitVerified paused mid-writeAtomic() (assets.put tx completion).
+        {{
+          const pid = {self.owner_id} + 1004;
+          const lruKey = 'lyra.audio.lru.v1:' + pid;
+          const hints = [];
+          const meta = mkMeta(pid, 4);
+          const st = P2P.createCacheStore({{ origin: orig, principalId: pid, onWidgetChange: (...a) => hints.push(a) }});
+          await st.totalBytes();
+          let armedPut = true, entered = null, release = null;
+          const ready = new Promise((r) => {{ entered = r; }});
+          const gate = new Promise((r) => {{ release = r; }});
+          IDBObjectStore.prototype.put = function (...args) {{
+            const req = origPut.apply(this, args);
+            if (armedPut && this.name === 'assets') {{
+              armedPut = false;
+              const tx = this.transaction;
+              let origOnComplete = null;
+              const desc = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete');
+              Object.defineProperty(tx, 'oncomplete', {{
+                configurable: true,
+                get: () => origOnComplete,
+                set: (fn) => {{
+                  origOnComplete = fn;
+                  desc.set.call(tx, (ev) => {{
+                    entered();
+                    gate.then(() => {{ if (origOnComplete) origOnComplete.call(tx, ev); }});
+                  }});
+                }},
+              }});
+            }}
+            return req;
+          }};
+          const p = st.commitVerified({{ meta, bytes: mkBuf(), transferId: 'e3' }});
+          await ready;
+          st.close();
+          st.clearLru();
+          release();
+          const r = await p;
+          IDBObjectStore.prototype.put = origPut;
+          out.commitPut = {{ r, lru: localStorage.getItem(lruKey), hints: hints.length }};
+          await st.purgeDatabase();
+        }}
+        return out;
+      }})()''')
+      self.assertEqual(res['getBytes'], {'r': {'hit': False}, 'lru': None, 'hints': 0}, res)
+      self.assertEqual(res['getLegacy'], {'r': {'hit': False}, 'lru': None, 'hints': 0}, res)
+      self.assertEqual(res['getOffline'], {'r': {'hit': False}, 'lru': None, 'hints': 0}, res)
+      self.assertEqual(res['commitPut'], {'r': {'stored': False, 'cancelled': True}, 'lru': None, 'hints': 0}, res)
+      self.assert_clean_page(c)
+    finally:
+      c.close()
 
 
 if __name__ == '__main__':

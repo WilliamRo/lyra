@@ -1102,8 +1102,8 @@
     var cs = getComputedStyle(opt);
     assert.eq(cs.borderTopLeftRadius, '14px', 'a fixed radius, not a pill');
     assert.ok(/flex$/.test(cs.display), 'a flex box (blockified inside the options row): ' + cs.display);
-    var before = getComputedStyle(opt, '::before');
-    assert.ok(before.content !== 'none' && before.display === 'block' && before.flexShrink === '0', 'the check is its own item');
+    var check = getComputedStyle(opt, '::after');
+    assert.ok(check.content !== 'none' && check.display === 'block' && check.flexShrink === '0' && check.order === '-1', 'the check is its own item');
     var text = Array.prototype.filter.call(opt.childNodes, function (n) { return n.nodeType === 3; })[0];
     var range = document.createRange();
     range.selectNodeContents(text);
@@ -3202,6 +3202,94 @@
       assert.deep(jumped, [101, 102], 'row click jumps to message');
     } finally {
       ctrl.reset();
+      root.replaceChildren();
+    }
+  });
+
+  test('Task #381: LyraPins widget Float button, ended hiding, remote omission, and 3-control roving', function () {
+    assert.ok(window.LyraPins, 'LyraPins exported');
+    var root = stage();
+    var bar = document.createElement('div'); bar.id = 'pinned-bar-381'; bar.className = 'pinned-bar'; bar.hidden = true;
+    var backdrop = document.createElement('div'); backdrop.id = 'pinned-backdrop-381'; backdrop.className = 'pinned-backdrop'; backdrop.hidden = true;
+    var popover = document.createElement('div'); popover.id = 'pinned-popover-381'; popover.className = 'pinned-popover'; popover.hidden = true;
+    root.append(bar, backdrop, popover);
+
+    var floated = [];
+    var ctrl = window.LyraPins.create({
+      document: document, bar: bar, popover: popover, backdrop: backdrop, board: window.LyraBoard,
+      onJump: function () {},
+      onUnpin: function () {},
+      onFloat: function (mid, opts) { floated.push([mid, opts && opts.title]); },
+    });
+    var livePin = {
+      conversation_id: 7, message_id: 501, pinned_at: 2000,
+      pinned_by: { id: 1, display_name: 'Owner', handle: 'owner', kind: 'owner', avatar: null },
+      message: {
+        id: 501, conversation_id: 7, created_at: 1900, message_kind: 'widget', excerpt: 'Raw',
+        widget: { mode: 'live', title: 'Raw Title', custom_name: 'Poker Table', display_name: 'Poker Table', ended: false, floatable: true },
+        sender: { id: 2, display_name: 'Dario', handle: 'dario', kind: 'agent', avatar: null },
+      },
+    };
+    var endedPin = {
+      conversation_id: 7, message_id: 502, pinned_at: 1999,
+      pinned_by: { id: 1, display_name: 'Owner', handle: 'owner', kind: 'owner', avatar: null },
+      message: {
+        id: 502, conversation_id: 7, created_at: 1850, message_kind: 'widget', excerpt: 'Old',
+        widget: { mode: 'live', title: 'Old Game', custom_name: null, display_name: 'Old Game', ended: true, floatable: false },
+        sender: { id: 2, display_name: 'Dario', handle: 'dario', kind: 'agent', avatar: null },
+      },
+    };
+    var staticPin = {
+      conversation_id: 7, message_id: 503, pinned_at: 1998,
+      pinned_by: { id: 1, display_name: 'Owner', handle: 'owner', kind: 'owner', avatar: null },
+      message: {
+        id: 503, conversation_id: 7, created_at: 1840, message_kind: 'widget', excerpt: 'Spec',
+        widget: { mode: 'static', title: 'Static Spec', custom_name: 'Blueprint', display_name: 'Blueprint', ended: false, floatable: true },
+        sender: { id: 2, display_name: 'Dario', handle: 'dario', kind: 'agent', avatar: null },
+      },
+    };
+    try {
+      ctrl.setPins([livePin, endedPin, staticPin], { limit: 20, canPin: true });
+      assert.ok(bar.classList.contains('has-multi'), 'has-multi class set for 2+ pins');
+      assert.ok(bar.textContent.indexOf('Poker Table') !== -1, 'widget display_name shown in bar');
+      var barFloat = bar.querySelector('.pinned-bar-float');
+      assert.ok(!!barFloat && !barFloat.classList.contains('pinned-bar-count'), 'separate sibling Float button');
+      barFloat.click();
+      assert.deep(floated, [[501, 'Poker Table']], 'bar Float triggers onFloat');
+
+      bar.querySelector('.pinned-bar-count').click();
+      assert.ok(ctrl.isOpen(), 'count button opens popover');
+      var rows = popover.querySelectorAll('.pinned-row');
+      assert.eq(rows.length, 3);
+      assert.ok(!!rows[0].querySelector('.pinned-row-float'), 'live w-msg row has Float');
+      assert.ok(!rows[1].querySelector('.pinned-row-float'), 'ended w-msg row hides Float');
+      assert.ok(!!rows[1].querySelector('.pinned-row-ended'), 'ended w-msg row shows Ended marker');
+      assert.ok(!!rows[2].querySelector('.pinned-row-float'), 'static w-msg row keeps Float');
+      assert.ok(!rows[2].querySelector('.pinned-row-ended'), 'static w-msg row never shows Ended');
+
+      var m0 = rows[0].querySelector('.pinned-row-main');
+      var f0 = rows[0].querySelector('.pinned-row-float');
+      var u0 = rows[0].querySelector('.pinned-row-unpin');
+      m0.focus();
+      popover.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+      assert.eq(document.activeElement, f0, 'ArrowRight moves Main -> Float');
+      popover.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+      assert.eq(document.activeElement, u0, 'ArrowRight moves Float -> Unpin');
+      popover.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      assert.eq(document.activeElement, f0, 'ArrowLeft moves Unpin -> Float');
+      f0.click();
+      assert.ok(!ctrl.isOpen(), 'row Float closes popover');
+      assert.eq(floated.length, 2, 'row Float invokes onFloat');
+
+      ctrl.destroy();
+      var remoteCtrl = window.LyraPins.create({ document: document, bar: bar, popover: popover, backdrop: backdrop, board: window.LyraBoard, onJump: function () {} });
+      remoteCtrl.setPins([livePin, endedPin], { limit: 20, canPin: false });
+      assert.ok(!bar.querySelector('.pinned-bar-float'), 'remote thread omits bar Float');
+      bar.querySelector('.pinned-bar-count').click();
+      assert.eq(popover.querySelectorAll('.pinned-row-float').length, 0, 'remote thread omits row Float');
+      remoteCtrl.destroy();
+    } finally {
+      ctrl.destroy();
       root.replaceChildren();
     }
   });
@@ -7013,18 +7101,18 @@
       doc.documentElement.dataset.theme = 'light';
       const tile = bar.querySelector('[data-at-item="2"] .atrium-tile');
       const fTile = bar.querySelector('[data-at-folder="10"] .atrium-tile.is-folder');
-      assert.ok(win.getComputedStyle(tile).boxShadow.includes('0.05'), 'light tile hairline 0.05: ' + win.getComputedStyle(tile).boxShadow);
-      assert.eq(win.getComputedStyle(fTile).backgroundColor, 'rgb(228, 230, 234)', 'light folder shell #E4E6EA');
-      assert.ok(win.getComputedStyle(fTile).boxShadow.includes('0.16'), 'light folder rim 0.16');
+      assert.ok(win.getComputedStyle(tile).boxShadow.includes('inset') && win.getComputedStyle(tile).boxShadow.includes('0.36'), 'light tile bevel 0.36: ' + win.getComputedStyle(tile).boxShadow);
+      assert.eq(win.getComputedStyle(fTile).backgroundColor, 'rgba(255, 255, 255, 0.66)', 'light frosted folder shell');
+      assert.ok(win.getComputedStyle(fTile).boxShadow.includes('0.14'), 'light folder rim 0.14: ' + win.getComputedStyle(fTile).boxShadow);
 
       // Dark theme computed colors and rims (disable CSS transition for virtual-time headless check).
       tile.style.transition = 'none';
       fTile.style.transition = 'none';
       doc.documentElement.dataset.theme = 'dark';
       void tile.offsetWidth;
-      assert.ok(win.getComputedStyle(tile).boxShadow.includes('0.18'), 'dark tile rim 0.18: ' + win.getComputedStyle(tile).boxShadow);
-      assert.eq(win.getComputedStyle(fTile).backgroundColor, 'rgb(58, 61, 68)', 'dark folder shell #3A3D44');
-      assert.ok(win.getComputedStyle(fTile).boxShadow.includes('0.24'), 'dark folder rim 0.24');
+      assert.ok(win.getComputedStyle(tile).boxShadow.includes('inset') && win.getComputedStyle(tile).boxShadow.includes('0.26'), 'dark tile bevel 0.26: ' + win.getComputedStyle(tile).boxShadow);
+      assert.eq(win.getComputedStyle(fTile).backgroundColor, 'rgba(255, 255, 255, 0.09)', 'dark frosted folder shell');
+      assert.ok(win.getComputedStyle(fTile).boxShadow.includes('0.18'), 'dark folder rim 0.18: ' + win.getComputedStyle(fTile).boxShadow);
 
       // Reset while focused inside bar restores focus to #qs-open and removes bar + live region.
       bar.querySelector('[data-at-item="2"]').focus();

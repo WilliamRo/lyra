@@ -404,6 +404,18 @@
   color: var(--text);
   box-shadow: var(--shadow-float);
   box-sizing: border-box;
+  overflow: hidden;
+}
+
+.comment-sheet[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+html[data-kb="1"] .comment-sheet {
+  border-radius: var(--r-card);
+  border-bottom: 1px solid var(--line-strong);
+  padding-bottom: .75rem;
 }
 
 .comment-sheet::backdrop {
@@ -419,6 +431,7 @@
 }
 
 .comment-sheet-head {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -431,10 +444,61 @@
 }
 
 #comment-sheet-form {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
   display: flex;
   flex-direction: column;
   gap: .5rem;
   min-width: 0;
+}
+
+.comment-sheet .comment-reply-actions {
+  flex: none;
+  position: sticky;
+  bottom: 0;
+  background: var(--raised);
+  padding-top: .35rem;
+}
+
+html[data-kb="1"] .comment-sheet .comment-reply-actions {
+  position: static;
+  bottom: auto;
+}
+
+html[data-kb-fit] .comment-sheet[open] {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: .4rem .75rem .45rem;
+}
+
+html[data-kb-fit] .comment-sheet-head {
+  margin-bottom: .25rem;
+}
+
+html[data-kb-fit] #comment-sheet-form {
+  flex: 0 0 auto;
+  overflow: visible;
+  gap: .35rem;
+}
+
+html[data-kb-fit] #comment-sheet-quote {
+  max-height: 2.6em;
+}
+
+html[data-kb-fit="minimal"] .comment-sheet-head {
+  display: none;
+}
+
+html[data-kb-fit="minimal"] #comment-sheet-quote {
+  max-height: 1.8em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+html[data-kb-fit="minimal"] #comment-sheet-body {
+  max-height: 64px;
 }
 
 @media (max-width: 640px) {
@@ -450,17 +514,19 @@
     flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
-    min-height: var(--ctl-h-phone, 34px);
+    min-height: 44px;
   }
   .comment-quote-chip {
     max-width: 110px;
   }
-  button.comment-dismiss-btn,
-  button.comment-dismissed-toggle {
-    min-height: var(--ctl-h-phone, 34px);
-    padding-block: .22rem;
-    line-height: 1.2;
+  .comment-reply-input,
+  .comment-draft-input,
+  .comment-target-select {
+    font-size: max(16px, 1rem);
   }
+}
+
+@media (pointer: coarse) {
   .comment-reply-input,
   .comment-draft-input,
   .comment-target-select {

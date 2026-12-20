@@ -20,7 +20,7 @@ from e2e_helpers import hold
 @unittest.skipUnless(os.environ.get('LYRA_BROWSER_TESTS') == '1', 'set LYRA_BROWSER_TESTS=1 to run Chrome tests')
 class Task338E2E(unittest.TestCase):
   click = board.WiredBoardTests.board_click
-  pencil = '#conv-header .chat-edit'
+  pencil = '#conv-header :is(.task-badge-btn, .conv-face-btn)'
 
   def setUp(self):
     home = self.home = board.SeededBoard()
@@ -46,7 +46,7 @@ class Task338E2E(unittest.TestCase):
   def chat(self, project=False):
     cid = self.home.project_conv if project else self.home.task_conv
     self.c.eval(f"openConv({cid}, {{user:true}})")
-    self.c.wait_for(f"S.msgsConvId === {cid} && !!document.querySelector('{self.pencil}:enabled')", timeout=8)
+    self.c.wait_for(f"S.msgsConvId === {cid} && !!document.querySelector('{self.pencil}')", timeout=8)
 
   def hold(self, path):
     return hold(self, self.qa, path, timeout=30).release
@@ -96,14 +96,30 @@ class Task338E2E(unittest.TestCase):
   def instant(self, selector, kind, title):
     # Sample inside the click stack. Even a very fast response cannot make an async opener pass.
     self.c.wait_for(f"!!document.querySelector({json.dumps(selector)})", timeout=8)
-    visible, elapsed, label, disabled = self.c.eval("""(() => {
-      const button = document.querySelector(%s), dialog = $(%s);
-      const start = performance.now();
-      button.click();
-      return [dialog.matches(':modal') && dialog.getBoundingClientRect().height > 0,
-              performance.now() - start, dialog.querySelector('h2').textContent,
-              dialog.querySelector('button[type=submit]').disabled];
-    })()""" % (json.dumps(selector), json.dumps(kind + '-dialog')))
+    if selector == self.pencil:
+      self.c.eval("""(() => {
+        const face = document.querySelector('#conv-header :is(.task-badge-btn, .conv-face-btn)');
+        face.dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true }));
+        return true;
+      })()""")
+      self.c.wait_for("!$('conv-overflow-menu').hidden && !!document.querySelector('#conv-overflow-menu [data-act=\"edit\"]')", timeout=5)
+      visible, elapsed, label, disabled = self.c.eval("""(() => {
+        const button = document.querySelector('#conv-overflow-menu [data-act="edit"]'), dialog = $(%s);
+        const start = performance.now();
+        button.click();
+        return [dialog.matches(':modal') && dialog.getBoundingClientRect().height > 0,
+                performance.now() - start, dialog.querySelector('h2').textContent,
+                dialog.querySelector('button[type=submit]').disabled];
+      })()""" % (json.dumps(kind + '-dialog')))
+    else:
+      visible, elapsed, label, disabled = self.c.eval("""(() => {
+        const button = document.querySelector(%s), dialog = $(%s);
+        const start = performance.now();
+        button.click();
+        return [dialog.matches(':modal') && dialog.getBoundingClientRect().height > 0,
+                performance.now() - start, dialog.querySelector('h2').textContent,
+                dialog.querySelector('button[type=submit]').disabled];
+      })()""" % (json.dumps(selector), json.dumps(kind + '-dialog')))
     self.assertTrue(visible)
     self.assertLess(elapsed, 250)
     self.assertEqual(label, title)
@@ -111,13 +127,13 @@ class Task338E2E(unittest.TestCase):
 
   def test_cold_parallel_reads_keep_edits_focus_and_single_task_conflict(self):
     c = self.c
-    # The group header starts loading members even before its edit button is pressed.
-    members = self.hold('/static/members.js')
+    # Task #395: group edit lives in #conv-overflow-menu (loaded via members.js); verify cold detail/ui hold keeps opener & edits.
     self.chat()
+    c.wait_for("LyraLazy.isLoaded('members')", timeout=8)
     detail = self.hold(self.path)
     ui = self.hold('/static/projects-ui.js')
     self.instant(self.pencil, 'task', 'Edit task')
-    self.wait_reads(self.path, '/static/projects-ui.js', '/static/members.js')
+    self.wait_reads(self.path, '/static/projects-ui.js')
     self.assertNotIn(self.project, self.reads())
     self.assertEqual(c.eval("""[$('tf-project').dataset.tip, $('tf-title').value, $('tf-status').value,
       $('tf-priority').value, $('tf-blocked').value, $('tf-desc').disabled, $('tf-desc').ariaBusy,
@@ -132,8 +148,6 @@ class Task338E2E(unittest.TestCase):
     c.wait_for("!$('tf-desc').disabled && $('tf-desc').value === 'Full task description'", timeout=8)
     self.assertTrue(c.eval("$('tf-submit').disabled && !$('tf-desc').hasAttribute('aria-busy')"))
     c.eval("$('tf-desc').value = 'Early description'")
-    # Non-async scripts execute in insertion order even though the network reads overlap.
-    members.set()
     ui.set()
     c.wait_for("!$('tf-submit').disabled && !!$('tf-notify')", timeout=8)
     self.assertEqual(c.eval("""[$('tf-title').value, $('tf-status').value, $('tf-priority').value, $('tf-blocked').value,
@@ -178,11 +192,25 @@ class Task338E2E(unittest.TestCase):
       self.qa.fail_held(self.path, method='GET').set()
     else:
       self.delay_detail()
-    self.instant(self.pencil, 'task', 'Edit task')
+    if retry == 'members':
+      visible, elapsed, label, disabled = c.eval("""(() => {
+        const p = projectById(%d), t = findTaskWithProject(%d).task, dialog = $('task-dialog');
+        const start = performance.now();
+        openTaskDialog(p, t);
+        return [dialog.matches(':modal') && dialog.getBoundingClientRect().height > 0,
+                performance.now() - start, dialog.querySelector('h2').textContent,
+                dialog.querySelector('button[type=submit]').disabled];
+      })()""" % (self.home.project_id, self.home.csp_task))
+      self.assertTrue(visible)
+      self.assertLess(elapsed, 250)
+      self.assertEqual(label, 'Edit task')
+      self.assertTrue(disabled)
+    else:
+      self.instant(self.pencil, 'task', 'Edit task')
     if retry == 'detail':
       c.wait_for("!!document.querySelector('#tf-assignees .lazy-error button')", timeout=8)
     else:
-      self.assertTrue(c.eval("typeof window.releaseDetail === 'function'"))
+      c.wait_for("typeof window.releaseDetail === 'function'", timeout=5)
     self.assertEqual(c.eval("$('tf-status').value"), 'open')
     if overlap:
       c.eval("$('tf-status').value = 'planning'; $('tf-status').dispatchEvent(new Event('change', {bubbles:true}))")
@@ -260,8 +288,9 @@ class Task338E2E(unittest.TestCase):
     c = self.c
     release = self.qa.fail_held('/static/members.js', method='GET')
     self.addCleanup(release.set)
-    self.chat(project=True)
-    self.instant(self.pencil, 'project', 'Edit project')
+    self.click(c, '.tab[data-tab=projects]')
+    self.click(c, f'.proj-card[data-project-id="{self.home.project_id}"] .proj-card-main')
+    self.instant(f'[data-focus="edit-project-{self.home.project_id}"]', 'project', 'Edit project')
     self.assertEqual(c.eval("""[$('pf-name').value, $('pf-desc').value, $('pf-status').value,
       $('pf-members').textContent, $('pf-members').ariaBusy]"""),
       ['Route audit', 'Harden **static serving** and CSP for v2.', 'active', 'Loading members…', 'true'])
@@ -431,10 +460,10 @@ class Task338E2E(unittest.TestCase):
     self.instant(self.pencil, 'task', 'Edit task')
     self.wait_reads(self.path)
     # Simulate an SSE repaint replacing the focus target before the picker mounts.
-    c.eval("""const trigger = document.querySelector('#conv-header .chat-edit');
+    c.eval("""const trigger = document.querySelector('#conv-header .task-badge-btn');
       trigger.replaceWith(trigger.cloneNode(true)); true""")
     self.click(c, '#task-form [data-close]')
-    c.wait_for("!$('task-dialog').open && document.activeElement.matches('#conv-header .chat-edit')", timeout=5)
+    c.wait_for("!$('task-dialog').open && document.activeElement.matches('#conv-header .task-badge-btn')", timeout=5)
 
   def test_escape_reopen_and_late_response(self):
     c = self.c
@@ -444,7 +473,7 @@ class Task338E2E(unittest.TestCase):
       window.openTaskDialog = (...args) => (window.lastOpen = originalTaskOpen(...args)); true""")
     self.instant(self.pencil, 'task', 'Edit task')
     self.wait_reads(self.path)
-    self.assertTrue(c.eval("$('task-form')._opener === document.querySelector('#conv-header .chat-edit')"))
+    self.assertTrue(c.eval("$('task-form')._opener === document.querySelector('#conv-header .task-badge-btn')"))
     c.eval("window.firstOpen = window.lastOpen; true")
     board.WiredBoardTests.board_key(c, 'Escape', 27)
     c.wait_for("!$('task-dialog').open", timeout=5)

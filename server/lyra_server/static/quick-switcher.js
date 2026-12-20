@@ -8,6 +8,16 @@ function quickConvLabel(r) {
 }
 
 window.LyraQuickSwitcher = (() => {
+  function qsAuthSnap() {
+    return { sess: widgetSession, acct: audioAccountGen, me: viewer()?.id ?? null };
+  }
+  function qsAuthSame(snap) {
+    return snap.sess === widgetSession && snap.acct === audioAccountGen && snap.me === (viewer()?.id ?? null);
+  }
+  function normWidgetQuery(s) {
+    return String(s || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+  }
+
   // Quick switcher: queries of two characters or more also search message text (newest first).
   function scheduleQuickMessages() {
     const qs = S.qs;
@@ -25,20 +35,111 @@ window.LyraQuickSwitcher = (() => {
   async function runQuickMessages(q) {
     const qs = S.qs;
     const seq = qs.msgSeq = (qs.msgSeq || 0) + 1;
+    const snap = qsAuthSnap();
     if (qs.msgAbort) qs.msgAbort.abort();
     const ac = new AbortController();
     qs.msgAbort = ac;
     try {
       const r = await api('GET', B.searchPath(q, { limit: 8 }), undefined, {}, { signal: ac.signal });
-      if (seq !== qs.msgSeq || !$('qs-dialog').open) return;
+      if (seq !== qs.msgSeq || !$('qs-dialog').open || !qsAuthSame(snap)) return;
       qs.msgs = r.results || [];
       qs.msgQ = q;
     } catch (_e) {
-      if (seq !== qs.msgSeq) return;
+      if (seq !== qs.msgSeq || !qsAuthSame(snap)) return;
       qs.msgs = []; qs.msgQ = q;
     }
     if (qs.msgAbort === ac) qs.msgAbort = null;
-    if ($('qs-input').value.trim() === q) renderQuick();
+    if ($('qs-dialog').open && $('qs-input').value.trim() === q) renderQuick();
+  }
+
+  // Task #381: >= 1 trimmed character searches named widgets (180 ms debounce, independent abort + auth gen guards).
+  function scheduleQuickWidgets() {
+    const qs = S.qs;
+    clearTimeout(qs.widgetTimer);
+    const q = $('qs-input').value.trim();
+    if (quickMode(q) || q.length < 1) {
+      qs.widgetSeq = (qs.widgetSeq || 0) + 1;
+      if (qs.widgetAbort) { qs.widgetAbort.abort(); qs.widgetAbort = null; }
+      qs.widgets = []; qs.widgetQ = '';
+      return;
+    }
+    qs.widgetTimer = setTimeout(() => runQuickWidgets(q), 180);
+  }
+
+  async function runQuickWidgets(q) {
+    const qs = S.qs;
+    const seq = qs.widgetSeq = (qs.widgetSeq || 0) + 1;
+    const snap = qsAuthSnap();
+    if (qs.widgetAbort) qs.widgetAbort.abort();
+    const ac = new AbortController();
+    qs.widgetAbort = ac;
+    try {
+      const path = `/api/v1/widgets/search?q=${encodeURIComponent(q)}&limit=10`;
+      const r = await api('GET', path, undefined, {}, { signal: ac.signal });
+      if (seq !== qs.widgetSeq || !$('qs-dialog').open || !qsAuthSame(snap)) return;
+      qs.widgets = Array.isArray(r && r.results) ? r.results : [];
+      qs.widgetQ = q;
+    } catch (_e) {
+      if (seq !== qs.widgetSeq || !qsAuthSame(snap)) return;
+      qs.widgets = []; qs.widgetQ = q;
+    }
+    if (qs.widgetAbort === ac) qs.widgetAbort = null;
+    if ($('qs-dialog').open && $('qs-input').value.trim() === q) renderQuick();
+  }
+
+  function quickWidgetItems() {
+    const qs = S.qs;
+    const q = $('qs-input').value.trim();
+    if (!q || !qs.widgets || !qs.widgets.length || qs.widgetQ !== q) return [];
+    const nq = normWidgetQuery(q);
+    return qs.widgets.map((w) => {
+      const label = String(w.display_name || w.custom_name || w.title || ('Widget #' + w.message_id)).trim();
+      const where = quickConvLabel(w);
+      const isStatic = w.mode === 'static';
+      const isEnded = !isStatic && !!w.ended;
+      const floatable = typeof w.floatable === 'boolean' ? w.floatable : !isEnded;
+      const status = isEnded ? 'Ended' : (isStatic ? 'Static' : 'Live');
+      const exact = normWidgetQuery(w.custom_name || label) === nq || normWidgetQuery(label) === nq;
+      return {
+        key: 'widget:' + w.message_id,
+        sec: 'widgets',
+        widget: w,
+        floatable,
+        exact,
+        glyph: '⊞',
+        kind: floatable ? 'Float' : (isEnded ? 'Ended' : 'Jump'),
+        label,
+        sub: `${where} · ${status}`,
+        run: () => {
+          if (floatable) {
+            floatWidgetById(w.message_id, { convId: w.conversation_id, title: label, triggerEl: $('qs-open'), focus: true });
+          } else {
+            jumpToMessage(w.message_id, { convId: w.conversation_id });
+          }
+        },
+        runSecondary: () => jumpToMessage(w.message_id, { convId: w.conversation_id }),
+      };
+    });
+  }
+
+  function resetQuick() {
+    const qs = S.qs;
+    clearTimeout(qs.msgTimer);
+    clearTimeout(qs.widgetTimer);
+    qs.msgSeq = (qs.msgSeq || 0) + 1;
+    qs.widgetSeq = (qs.widgetSeq || 0) + 1;
+    if (qs.msgAbort) { qs.msgAbort.abort(); qs.msgAbort = null; }
+    if (qs.widgetAbort) { qs.widgetAbort.abort(); qs.widgetAbort = null; }
+    qs.msgs = []; qs.msgQ = '';
+    qs.widgets = []; qs.widgetQ = '';
+  }
+
+  function refreshWidgets() {
+    const d = $('qs-dialog');
+    if (!d || !d.open) return;
+    const q = $('qs-input').value.trim();
+    if (quickMode(q) || q.length < 1) return;
+    runQuickWidgets(q);
   }
 
   function quickMessageItems() {
@@ -136,6 +237,8 @@ window.LyraQuickSwitcher = (() => {
     let recent = [];
     let local = [];
     let found = null;
+    let strongLocal = [];
+    let weakLocal = [];
     if (mode) {
       const ids = !quickRefs ? null : mode === 'cmd' ? { exact: quickRefs.commands(q), mentions: [] } : quickRefs.ids(q);
       if (!ids) ensureQuickRefs().then(() => { if ($('qs-dialog').open) renderQuick(); }, () => {});
@@ -149,15 +252,27 @@ window.LyraQuickSwitcher = (() => {
     } else {
       const scored = S.qs.all.map((it, i) => ({ it, s: fuzzy(q, it.label), i })).filter((x) => x.s > 0)
         .sort((a, b) => b.s - a.s || a.i - b.i);
-      local = scored.map((x) => x.it);
+      strongLocal = scored.filter((x) => x.s >= 80).map((x) => x.it);
+      weakLocal = scored.filter((x) => x.s < 80).map((x) => x.it);
     }
-    S.qs.items = local.concat(found || quickMessageItems());
+    const wItems = !mode && q ? quickWidgetItems() : [];
+    const exactWidgets = wItems.filter((w) => w.exact);
+    const otherWidgets = wItems.filter((w) => !w.exact);
+    S.qs.items = (!mode && q)
+      ? exactWidgets.concat(strongLocal, otherWidgets, weakLocal, found || quickMessageItems())
+      : local.concat(found || quickMessageItems());
     const total = S.qs.items.length;
     const kept = S.qs.userMoved && S.qs.selKey ? S.qs.items.findIndex((it) => it.key === S.qs.selKey) : -1;
     S.qs.sel = kept >= 0 ? kept : S.qs.userMoved ? S.qs.sel : 0;
     S.qs.sel = total ? Math.max(0, Math.min(S.qs.sel, total - 1)) : 0;
     if (kept >= 0) S.qs.page = B.pageForIndex(S.qs.sel, B.LIST_PAGE_SIZE);
-    $('qs-dialog').querySelector('.qs-hint').textContent = (mode && quickRefs?.hint[mode]) || 'Enter to open, arrows to move, Esc to close';
+    const activeItem = total ? S.qs.items[S.qs.sel] : null;
+    const defaultHint = activeItem && activeItem.widget
+      ? (activeItem.floatable
+        ? 'Enter to float, Shift+Enter to jump to chat, arrows to move, Esc to close'
+        : 'Enter to jump to widget, arrows to move, Esc to close')
+      : 'Enter to open, arrows to move, Esc to close';
+    $('qs-dialog').querySelector('.qs-hint').textContent = (mode && quickRefs?.hint[mode]) || defaultHint;
     const paged = B.paginate(S.qs.items, S.qs.page || 1, B.LIST_PAGE_SIZE);
     S.qs.page = paged.page;
     const start = (paged.page - 1) * B.LIST_PAGE_SIZE;
@@ -171,19 +286,32 @@ window.LyraQuickSwitcher = (() => {
       const sec = it.sec || (it.message ? 'messages' : (!q && recent.length ? (i < recent.length ? 'recent' : 'all') : null));
       if (sec && sec !== lastSec) {
         list.append(h('li', { class: 'qs-section', role: 'presentation', id: 'qs-' + sec,
-          text: { recent: 'Recent', all: 'All', exact: 'Exact ID', mentions: `Messages mentioning ${q}`, commands: 'Senate' }[sec]
+          text: { recent: 'Recent', all: 'All', exact: 'Exact ID', widgets: 'Widgets', mentions: `Messages mentioning ${q}`, commands: 'Senate' }[sec]
             || 'Messages' }));
         lastSec = sec;
       }
-      const li = h('li', { class: 'qs-item' + (it.message ? ' is-message' : ''), role: 'option', id: 'qs-opt-' + i,
-        'aria-selected': String(i === S.qs.sel), 'data-msg-id': it.message ? it.message.id : null,
+      const cls = 'qs-item' + (it.message ? ' is-message' : '') + (it.widget ? ' is-widget' : '');
+      const ariaLabel = it.widget
+        ? (it.floatable
+          ? `${it.label}, ${it.sub}. Press Enter to float, Shift+Enter to jump to chat.`
+          : `${it.label}, ${it.sub}. Press Enter to jump to chat.`)
+        : null;
+      const tail = it.widget && it.floatable
+        ? [h('span', { class: 'qs-kind qs-jump-chip', 'data-qs-act': 'jump', title: 'Jump to chat (Shift+Enter)', text: 'Jump' }),
+           h('span', { class: 'qs-kind is-cmd qs-float-chip', 'data-qs-act': 'float', title: 'Float widget (Enter)', text: 'Float' })]
+        : [h('span', { class: it.code ? 'qs-kind is-cmd' : 'qs-kind', text: it.kind })];
+      const li = h('li', { class: cls, role: 'option', id: 'qs-opt-' + i,
+        'aria-selected': String(i === S.qs.sel),
+        'aria-label': ariaLabel,
+        'data-msg-id': it.message ? it.message.id : (it.widget ? it.widget.message_id : null),
         'data-qs-key': it.key || null,
-        onclick: () => runQuick(i), onmousemove: () => { if (S.qs.sel !== i) quickMoveTo(i); } },
+        onclick: (ev) => runQuick(i, { secondary: !!(ev && ev.target && ev.target.closest && ev.target.closest('[data-qs-act="jump"]')) }),
+        onmousemove: () => { if (S.qs.sel !== i) quickMoveTo(i); } },
         it.avatar ? avatar(it.avatar, 'sm') : h('span', { class: 'qs-icon', 'aria-hidden': 'true',
           text: it.glyph || (it.message ? '#' : it.kind[0]) }),
         h('span', { class: 'conv-text' }, h('span', { class: 'conv-title', text: it.label }),
           it.sub ? (it.message ? snippetNode(it.sub, it.query, 'conv-excerpt') : h('span', { class: 'conv-excerpt', text: it.sub })) : null),
-        h('span', { class: it.code ? 'qs-kind is-cmd' : 'qs-kind', text: it.kind }));
+        ...tail);
       list.append(li);
     });
     if (!total) {
@@ -216,17 +344,26 @@ window.LyraQuickSwitcher = (() => {
     S.qs.userMoved = false;
     ensureQuickRefs().catch(() => {});
     scheduleQuickMessages();
+    scheduleQuickWidgets();
     renderQuick();
     if (!d.open) d.showModal();
     $('qs-input').focus({ preventScroll: true });
   }
 
-  function runQuick(i) {
+  function runQuick(i, opts) {
     const it = S.qs.items[i];
     $('qs-dialog').close();
-    if (it) it.run();
+    if (!it) return;
+    if (opts && opts.secondary && typeof it.runSecondary === 'function') it.runSecondary();
+    else it.run();
   }
 
+  $('qs-dialog').addEventListener('close', () => {
+    clearTimeout(S.qs.msgTimer);
+    clearTimeout(S.qs.widgetTimer);
+    if (S.qs.msgAbort) { S.qs.msgAbort.abort(); S.qs.msgAbort = null; }
+    if (S.qs.widgetAbort) { S.qs.widgetAbort.abort(); S.qs.widgetAbort = null; }
+  });
   $('qs-dialog').addEventListener('click', (ev) => {
     const d = $('qs-dialog');
     if (ev.target !== d) return;
@@ -236,7 +373,12 @@ window.LyraQuickSwitcher = (() => {
       d.close();
     }
   });
-  $('qs-input').addEventListener('input', () => { S.qs.sel = 0; S.qs.page = 1; S.qs.userMoved = false; scheduleQuickMessages(); renderQuick(); });
+  $('qs-input').addEventListener('input', () => {
+    S.qs.sel = 0; S.qs.page = 1; S.qs.userMoved = false;
+    scheduleQuickMessages();
+    scheduleQuickWidgets();
+    renderQuick();
+  });
   // A user move: from now on the highlight follows this item when results change (Task #258 R3).
   function quickMoveTo(i) {
     const total = S.qs.items.length;
@@ -250,13 +392,17 @@ window.LyraQuickSwitcher = (() => {
   }
 
   $('qs-input').addEventListener('keydown', (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     const step = { ArrowDown: 1, ArrowUp: -1, PageDown: B.LIST_PAGE_SIZE, PageUp: -B.LIST_PAGE_SIZE }[ev.key];
     if (step) {
       if (!S.qs.items.length && ev.key.startsWith('Page')) return;
       ev.preventDefault();
       quickMoveTo(S.qs.sel + step);
-    } else if (ev.key === 'Enter') { ev.preventDefault(); runQuick(S.qs.sel); }
+    } else if (ev.key === 'Enter') {
+      ev.preventDefault();
+      runQuick(S.qs.sel, { secondary: ev.shiftKey });
+    }
   });
 
-  return { openQuick, renderQuick, quickItems };
+  return { openQuick, renderQuick, quickItems, resetQuick, refreshWidgets };
 })();

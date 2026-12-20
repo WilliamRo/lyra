@@ -46,7 +46,7 @@
 
   function surface(el, remote) {
     if (!el.closest?.(remote ? REMOTE_SURFACE : LOCAL_SURFACE) ||
-        el.closest('input, textarea, select, [contenteditable], .lw-card, .lw-pin')) return false;    // Task #351: a widget owns its gestures
+        el.closest('input, textarea, select, [contenteditable], .lw-card, .lw-min-tray')) return false;    // Task #351: a widget owns its gestures
     // Even at scrollLeft = 0 the nested scroller owns the entire gesture.
     for (; el && !el.matches('.conv-view'); el = el.parentElement) {
       if (el.scrollWidth > el.clientWidth + 1 && /^(auto|scroll)$/.test(getComputedStyle(el).overflowX)) return false;

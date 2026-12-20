@@ -193,12 +193,12 @@
       pool ? prov(pool.provider, 20) : null,
       h('div', { class: 'sp-head-text' }, h('h2', { id: 'spend-title', class: 'pane-title', text: name }),
         h('span', { class: 'muted', text: sub })),
-      h('button', { type: 'button', class: 'icon-btn sp-close', 'aria-label': 'Close spend details', text: '×',
+      h('button', { type: 'button', class: 'icon-btn ctl-face is-icon sp-close', 'aria-label': 'Close spend details', text: '×',
         onclick: () => SP.dlg.close() }));
   }
 
   function tabs() {
-    const bar = h('div', { class: 'sp-periods', role: 'tablist', 'aria-label': 'Period' });
+    const bar = h('div', { class: 'sp-periods ctl-seg', role: 'tablist', 'aria-label': 'Period' });
     for (const [k, label] of PERIODS) {
       const on = SP.period === k;
       bar.append(h('button', { type: 'button', role: 'tab', class: 'sp-tab' + (on ? ' is-active' : ''), 'data-period': k,
@@ -220,7 +220,7 @@
   function taskForm() {
     const input = num('task', { min: '1', step: '1', value: SP.task, placeholder: 'Task number', 'aria-label': 'Task number' });
     return h('form', { class: 'sp-task', onsubmit: (ev) => { ev.preventDefault(); SP.task = input.value.trim(); load(); } },
-      input, h('button', { type: 'submit', class: 'ghost', text: 'Show' }));
+      input, h('button', { type: 'submit', class: 'ghost ctl-face', text: 'Show' }));
   }
 
   function paint(st) {
@@ -303,7 +303,7 @@
     }
     const err = h('p', { class: 'error', role: 'alert' });
     const confirm = h('p', { class: 'sp-note warn-text sp-confirm', role: 'status', hidden: true });
-    const submit = h('button', { type: 'submit', text: 'Review switch' });
+    const submit = h('button', { type: 'submit', class: 'ctl-face', text: 'Review switch' });
     const reset = () => { confirm.hidden = true; submit.textContent = 'Review switch'; };
     const f = h('form', { class: 'sp-form', hidden: true },
       field('New currency', currencySelect('currency', '', 'New currency')),
@@ -313,7 +313,7 @@
         'set a new cap in the new currency.' }),
       confirm,
       h('div', { class: 'sp-actions' }, submit,
-        h('button', { type: 'button', class: 'ghost', text: 'Cancel', onclick: () => { f.hidden = true; toggle.hidden = false; reset(); } })),
+        h('button', { type: 'button', class: 'ghost ctl-face', text: 'Cancel', onclick: () => { f.hidden = true; toggle.hidden = false; reset(); } })),
       err);
     f.elements.currency.prepend(h('option', { value: '', selected: true, text: 'Choose a currency' }));
     f.addEventListener('input', reset);
@@ -338,7 +338,7 @@
         changed(from ? `${body.currency} scheduled for ${when(body.effective_from)}` : `Pool currency is now ${body.currency}`);
       } catch (e) { err.textContent = errText(e); }
     });
-    const toggle = h('button', { type: 'button', class: 'ghost', text: 'Change currency…',
+    const toggle = h('button', { type: 'button', class: 'ghost ctl-face', text: 'Change currency…',
       onclick: () => { f.hidden = false; toggle.hidden = true; f.elements.currency.focus(); } });
     kids.push(Object.keys(CUR).length ? h('div', {}, h('div', { class: 'sp-actions' }, toggle), f)
       : h('p', { class: 'muted sp-note', text: 'The currency list could not be loaded; reopen the sheet to change the currency.' }));
@@ -397,8 +397,8 @@
       pool ? h('label', { class: 'sp-check' }, h('input', { name: 'pool_only', type: 'checkbox', checked: true }), ' Only for this pool') : null,
       h('label', { class: 'sp-check' }, h('input', { name: 'reprice', type: 'checkbox', checked: true }),
         ' Also price rows still unpriced from that date'),
-      h('div', { class: 'sp-actions' }, h('button', { type: 'submit', text: 'Save rate' }),
-        h('button', { type: 'button', class: 'ghost', text: 'Cancel', onclick: () => { f.hidden = true; toggle.hidden = false; } })),
+      h('div', { class: 'sp-actions' }, h('button', { type: 'submit', class: 'ctl-face', text: 'Save rate' }),
+        h('button', { type: 'button', class: 'ghost ctl-face', text: 'Cancel', onclick: () => { f.hidden = true; toggle.hidden = false; } })),
       err);
     f.addEventListener('submit', async (ev) => {
       ev.preventDefault();
@@ -415,7 +415,7 @@
           (out.repriced ? `, priced ${plural(out.repriced, 'earlier row')}` : ''));
       } catch (e) { err.textContent = errText(e); }
     });
-    const toggle = h('button', { type: 'button', class: 'ghost', text: 'Add rate card…',
+    const toggle = h('button', { type: 'button', class: 'ghost ctl-face', text: 'Add rate card…',
       onclick: () => { f.hidden = false; toggle.hidden = true; f.elements.model.focus(); } });
     return h('div', {}, h('div', { class: 'sp-actions' }, toggle), f);
   }
@@ -482,8 +482,8 @@
       field('Date (UTC, empty for now)', h('input', { name: 'date', type: 'date', max: day(Date.now() / 1000), onchange: sync })),
       field('Reason', h('input', { name: 'reason', required: true, maxlength: '200' })),
       hint,
-      h('div', { class: 'sp-actions' }, h('button', { type: 'submit', text: 'Save adjustment' }),
-        h('button', { type: 'button', class: 'ghost', text: 'Cancel', onclick: () => { f.hidden = true; toggle.hidden = false; } })),
+      h('div', { class: 'sp-actions' }, h('button', { type: 'submit', class: 'ctl-face', text: 'Save adjustment' }),
+        h('button', { type: 'button', class: 'ghost ctl-face', text: 'Cancel', onclick: () => { f.hidden = true; toggle.hidden = false; } })),
       err);
     sync();
     const key = 'adj-' + Math.random().toString(36).slice(2, 12);
@@ -499,7 +499,7 @@
         changed('Adjustment saved');
       } catch (e) { err.textContent = errText(e); }
     });
-    const toggle = h('button', { type: 'button', class: 'ghost', text: 'Add adjustment…',
+    const toggle = h('button', { type: 'button', class: 'ghost ctl-face', text: 'Add adjustment…',
       onclick: () => { f.hidden = false; toggle.hidden = true; f.elements.amount.focus(); } });
     kids.push(h('div', {}, h('div', { class: 'sp-actions' }, toggle), f));
     return section('Adjustments', ...kids);
@@ -610,8 +610,8 @@
       h('label', { class: 'sp-field' }, label, num('official')), field('Official tokens (optional)', num('tokens', { step: '1' })),
       field('Note', h('input', { name: 'note', maxlength: '200', placeholder: 'Invoice or console export' })),
       fixBox,
-      h('div', { class: 'sp-actions' }, h('button', { type: 'submit', text: 'Save reconciliation' }),
-        h('button', { type: 'button', class: 'ghost', text: 'Cancel', onclick: () => { f.hidden = true; toggle.hidden = false; } })),
+      h('div', { class: 'sp-actions' }, h('button', { type: 'submit', class: 'ctl-face', text: 'Save reconciliation' }),
+        h('button', { type: 'button', class: 'ghost ctl-face', text: 'Cancel', onclick: () => { f.hidden = true; toggle.hidden = false; } })),
       err);
     sync();
     const key = 'rc-' + Math.random().toString(36).slice(2, 12);
@@ -632,7 +632,7 @@
         changed('Reconciliation saved');
       } catch (e) { err.textContent = errText(e); }
     });
-    const toggle = h('button', { type: 'button', class: 'ghost', text: 'Reconcile bill…',
+    const toggle = h('button', { type: 'button', class: 'ghost ctl-face', text: 'Reconcile bill…',
       onclick: () => { f.hidden = false; toggle.hidden = true; f.elements.official.focus(); } });
     return h('div', {}, h('div', { class: 'sp-actions' }, toggle), f);
   }
@@ -652,7 +652,7 @@
         await api('PUT', '/api/v1/billing/settings', { timezone: select.value });
         changed('Board time zone saved');
       } catch (e) { err.textContent = errText(e); }
-    } }, select, h('button', { type: 'submit', class: 'ghost', text: 'Save' }));
+    } }, select, h('button', { type: 'submit', class: 'ghost ctl-face', text: 'Save' }));
     return section('Board time zone', h('p', { class: 'muted', text: '"Today" starts at midnight here. Months are always UTC.' }), form, err,
       settings.ingest ? null : h('p', { class: 'error', text: 'Usage ingest is switched off on this server (LYRA_BILLING_INGEST=0).' }));
   }
@@ -939,7 +939,7 @@
     CFG.headSub = h('span', { class: 'muted cfg-sub', text: '' });
     CFG.refreshBtn = h('button', {
       type: 'button',
-      class: 'ghost cfg-refresh' + (SEN.busy ? ' is-busy' : ''),
+      class: 'ghost ctl-face cfg-refresh' + (SEN.busy ? ' is-busy' : ''),
       'data-cfg-focus': 'refresh',
       'aria-disabled': String(SEN.busy),
       text: SEN.busy ? 'Refreshing\u2026' : 'Refresh',
@@ -947,7 +947,7 @@
     });
     CFG.closeBtn = h('button', {
       type: 'button',
-      class: 'icon-btn cfg-close',
+      class: 'icon-btn ctl-face is-icon cfg-close',
       'data-cfg-focus': 'close',
       'aria-label': 'Close configuration drawer',
       text: '\u00d7',
@@ -1134,7 +1134,7 @@
               h('span', { class: 'pill ' + srcTone, text: 'Source: ' + (entry.source || 'default') }))),
           snippet ? h('button', {
             type: 'button',
-            class: 'ghost cfg-copy-btn',
+            class: 'ghost ctl-face cfg-copy-btn',
             'data-copy-key': key,
             'data-copy-scope': snippet.scope,
             'data-cfg-focus': 'copy-' + key,
@@ -1400,7 +1400,7 @@
       kids.push(h('div', { class: 'conn-svc-actions' },
         h('button', {
           type: 'button',
-          class: 'ghost conn-svc-copy',
+          class: 'ghost ctl-face conn-svc-copy',
           text: 'Copy update command',
           onclick: () => copyText(d.update_command).then(() => toast('Update command copied'), () => toast('Could not copy', 'bad')),
         })));
@@ -1431,7 +1431,7 @@
     const d = SEN.conn;
     const refreshBtn = h('button', {
       type: 'button',
-      class: 'ghost conn-refresh' + (SEN.busy ? ' is-busy' : ''),
+      class: 'ghost ctl-face conn-refresh' + (SEN.busy ? ' is-busy' : ''),
       'data-focus': 'conn-refresh',
       'aria-disabled': String(SEN.busy),
       text: SEN.busy ? 'Refreshing\u2026' : 'Refresh',
@@ -1447,7 +1447,7 @@
     const attentionCount = summaries.filter(([, hs]) => hs.needs_attention).length;
     const attBtn = summaries.length ? h('button', {
       type: 'button',
-      class: 'ghost conn-att-toggle' + (SEN.connAttention ? ' is-active' : ''),
+      class: 'ghost ctl-face conn-att-toggle' + (SEN.connAttention ? ' is-active' : ''),
       'data-focus': 'conn-att-toggle',
       'aria-pressed': String(SEN.connAttention),
       text: attentionCount ? `Needs attention (${attentionCount})` : 'Needs attention',
@@ -1497,7 +1497,7 @@
           h('code', { text: d.update_command }),
           h('button', {
             type: 'button',
-            class: 'ghost conn-cmd-copy',
+            class: 'ghost ctl-face conn-cmd-copy',
             'data-focus': 'conn-cmd-copy',
             text: 'Copy update cmd',
             onclick: () => copyText(d.update_command).then(() => toast('Update command copied'), () => toast('Could not copy', 'bad')),
@@ -1511,7 +1511,7 @@
         h('span', { class: 'muted', text: 'No hosts currently need attention.' }),
         h('button', {
           type: 'button',
-          class: 'ghost',
+          class: 'ghost ctl-face',
           'data-focus': 'conn-show-all',
           text: 'Show all hosts',
           onclick: () => { SEN.connAttention = false; SEN.connPage = 1; paintConnectors(box); },
@@ -1563,7 +1563,7 @@
         h('div', { class: 'conn-card-foot' },
           h('button', {
             type: 'button',
-            class: 'ghost conn-details-btn',
+            class: 'ghost ctl-face conn-details-btn',
             'data-focus': 'conn-det-' + hKey,
             'aria-expanded': String(expanded),
             text: (expanded ? '\u25be ' : '\u25b8 ') + 'Service details',
@@ -1575,7 +1575,7 @@
           }),
           h('button', {
             type: 'button',
-            class: 'primary conn-view-btn',
+            class: 'primary ctl-face conn-view-btn',
             'data-view-host': hKey,
             'data-focus': 'conn-view-' + hKey,
             text: `View ${plural(hs.agents_total, 'agent')} \u2192`,
@@ -1685,7 +1685,7 @@
       if (seats.length) {
         const det = h('details', { class: 'spend-seats-pop', open: SEN.expandedSpendPools.has(pidKey) },
           h('summary', {
-            class: 'spend-seats-chip tnum',
+            class: 'spend-seats-chip ctl-face is-compact tnum',
             'data-tip': seats.join(', '),
             'aria-label': `${plural(seats.length, 'seat')}: ${seats.join(', ')}`,
             text: plural(seats.length, 'seat'),
@@ -1702,10 +1702,12 @@
         seatsNode = h('span', { class: 'spend-seats-chip is-empty tnum', text: '0 seats' });
       }
       list.append(h('div', { class: 'list-row spend-row', 'data-pool-id': pool.id },
-        h('span', { class: 'grow spend-who' }, prov(pool.provider, 16), ' ', h('b', { text: pool.name || pool.label }), ' ', seatsNode),
+        h('span', { class: 'grow spend-who' },
+          h('span', { class: 'spend-title' }, prov(pool.provider, 16), ' ', h('b', { text: pool.name || pool.label })),
+          ' ', seatsNode),
         cell('today', 'Today'), cell('7d', '7 days'), cell('30d', '30 days'), cell('month', 'Month'),
         st ? h('span', { class: 'pill ' + st[0], text: st[1] }) : null,
-        h('button', { type: 'button', class: 'ghost', text: 'Spend sheet', 'aria-label': `Open the ${pool.name || pool.label} spend sheet`,
+        h('button', { type: 'button', class: 'ghost ctl-face', text: 'Spend sheet', 'aria-label': `Open the ${pool.name || pool.label} spend sheet`,
           'data-focus': 'spend-pool-' + pool.id,
           onclick: (ev) => open({ pool: pool.id }, ev.currentTarget) })));
     }

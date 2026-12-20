@@ -75,11 +75,8 @@ class PinsMixin:
     if conv is None:
       raise ApiError(404, 'no_conversation', 'unknown conversation')
     if not write:
-      if conv['kind'] == 'human_dm':
-        if viewer['kind'] not in ('owner', 'guest') or not self._is_member(c, conv_id, viewer['id']):
-          raise ApiError(403, 'not_member', 'you are not in this conversation')
-      member = self._can_chat(c, conv_id, viewer)
-      if not member and (not include_all or (conv['kind'] == 'agent_guest' and viewer['kind'] != 'owner')):
+      if not (self._can_chat(c, conv['id'], viewer)
+              or self._can_observe(c, viewer, conv['kind'], include_all)):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
       return conv
     ok, code, msg = self._can_pin_in_conv(c, conv, viewer)
@@ -87,10 +84,12 @@ class PinsMixin:
       raise ApiError(403, code, msg)
     return conv
 
-  def _conversation_pins(self, c, conv_id, mask=None):
+  def _conversation_pins(self, c, conv_id, mask=None, *, viewer=None):
     rows = c.execute(
       """SELECT pm.conversation_id, pm.message_id, pm.pinned_at,
-                m.body AS msg_body, m.created_at AS msg_created_at,
+                m.body AS msg_body, m.created_at AS msg_created_at, m.message_kind AS msg_kind,
+                ws.mode AS ws_mode, ws.title AS ws_title, ws.ended AS ws_ended,
+                wn.name AS wn_name,
                 pb.id AS pb_id, pb.display_name AS pb_display_name, pb.handle AS pb_handle,
                 pb.kind AS pb_kind, pb.role AS pb_role, pb.avatar AS pb_avatar,
                 ms.id AS ms_id, ms.display_name AS ms_display_name, ms.handle AS ms_handle,
@@ -99,43 +98,66 @@ class PinsMixin:
          JOIN messages m ON m.id = pm.message_id AND m.conversation_id = pm.conversation_id
          JOIN principals pb ON pb.id = pm.pinned_by
          JOIN principals ms ON ms.id = m.sender_id
+         LEFT JOIN widget_states ws ON ws.message_id = m.id
+         LEFT JOIN widget_names wn ON wn.message_id = m.id
          WHERE pm.conversation_id = ? AND m.state != 'cancelled'
          ORDER BY pm.pinned_at DESC, pm.message_id DESC""",
       (conv_id,),
     ).fetchall()
     if not rows:
       return []
-    empty_ids = [r['message_id'] for r in rows if not r['msg_body'].strip()]
+    hidden = self._hidden_quiet_ids(c, viewer, [r['message_id'] for r in rows])
+    rows = [r for r in rows if r['message_id'] not in hidden]
+    empty_ids = [r['message_id'] for r in rows if r['msg_kind'] != 'widget' and not r['msg_body'].strip()]
     summaries = self.attachment_excerpts(empty_ids, c=c) if empty_ids else {}
     pins = []
     for row in rows:
       mid = row['message_id']
-      excerpt = self.excerpt(
-        {'id': mid, 'body': row['msg_body']},
-        PIN_EXCERPT_LIMIT, mask=mask,
-        summary=summaries.get(mid, (0, None)),
-      )
+      is_widget = row['msg_kind'] == 'widget' and row['ws_mode'] is not None
+      msg_view = {
+        'id': mid,
+        'conversation_id': row['conversation_id'],
+        'created_at': row['msg_created_at'],
+        'message_kind': row['msg_kind'],
+        'sender': _pin_person(row, 'ms_'),
+      }
+      if is_widget:
+        custom_name = row['wn_name']
+        display_name = custom_name if custom_name is not None else row['ws_title']
+        w_title = mask.text(row['ws_title']) if mask else row['ws_title']
+        w_custom = mask.text(custom_name) if (mask and custom_name is not None) else custom_name
+        w_display = mask.text(display_name) if mask else display_name
+        excerpt = w_display[:PIN_EXCERPT_LIMIT]
+        ended = bool(row['ws_ended'])
+        msg_view['excerpt'] = excerpt
+        msg_view['widget'] = {
+          'mode': row['ws_mode'],
+          'title': w_title,
+          'custom_name': w_custom,
+          'display_name': w_display,
+          'ended': ended,
+          'floatable': not (row['ws_mode'] == 'live' and ended),
+        }
+      else:
+        msg_view['excerpt'] = self.excerpt(
+          {'id': mid, 'body': row['msg_body']},
+          PIN_EXCERPT_LIMIT, mask=mask,
+          summary=summaries.get(mid, (0, None)),
+        )
       pins.append({
         'conversation_id': row['conversation_id'],
         'message_id': mid,
         'pinned_at': row['pinned_at'],
         'pinned_by': _pin_person(row, 'pb_'),
-        'message': {
-          'id': mid,
-          'conversation_id': row['conversation_id'],
-          'created_at': row['msg_created_at'],
-          'excerpt': excerpt,
-          'sender': _pin_person(row, 'ms_'),
-        },
+        'message': msg_view,
       })
     return pins
 
   def conversation_pins(self, viewer, conv_id, include_all=False):
-    with self.db.lock:
-      c = self.db.conn
+    with self.db.read() as c:
       conv = self._require_pin_conv(c, conv_id, viewer, write=False, include_all=include_all)
       can_pin, _, _ = self._can_pin_in_conv(c, conv, viewer)
-      pins = self._conversation_pins(c, conv_id, for_viewer(self.db, viewer))
+      pins = self._conversation_pins(c, conv_id, for_viewer(self.db, viewer), viewer=viewer)
     return {
       'conversation_id': conv_id,
       'pins': pins,
@@ -151,7 +173,7 @@ class PinsMixin:
     with self.db.tx() as c:
       conv = self._require_pin_conv(c, conv_id, actor, write=True)
       msg = c.execute(
-        'SELECT id, conversation_id, state, comment_thread_id, body FROM messages WHERE id=?',
+        'SELECT id, conversation_id, state, comment_thread_id, body, message_kind FROM messages WHERE id=?',
         (message_id,),
       ).fetchone()
       if msg is None:
@@ -162,7 +184,7 @@ class PinsMixin:
         raise ApiError(409, 'message_cancelled', 'cancelled messages cannot be pinned')
       if msg['comment_thread_id'] is not None:
         raise ApiError(422, 'not_timeline_message', 'only top-level conversation messages can be pinned')
-      if not msg['body'].strip():
+      if msg['message_kind'] != 'widget' and not msg['body'].strip():
         has_att = c.execute(
           'SELECT 1 FROM message_attachments WHERE message_id=? LIMIT 1',
           (message_id,),
@@ -200,7 +222,7 @@ class PinsMixin:
           pinned_by=actor['id'],
           **_pin_event_extra(c, conv),
         )
-      pins = self._conversation_pins(c, conv_id)
+      pins = self._conversation_pins(c, conv_id, viewer=actor)
       pin = next((p for p in pins if p['message_id'] == message_id), None)
     if changed:
       self.events.notify()
@@ -242,7 +264,7 @@ class PinsMixin:
           unpinned_by=actor['id'],
           **_pin_event_extra(c, conv),
         )
-      pins = self._conversation_pins(c, conv_id)
+      pins = self._conversation_pins(c, conv_id, viewer=actor)
     if changed:
       self.events.notify()
     return {

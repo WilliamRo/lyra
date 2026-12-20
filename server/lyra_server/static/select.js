@@ -60,7 +60,7 @@
   function enhanceSelect(sel, { size = sel.dataset.size || (sel.closest('.agent-details, .task-side, .pool-edit') ? 'compact' : 'base') } = {}) {
     if (controls.has(sel)) return controls.get(sel);
     if (!sel.parentNode || sel.multiple || sel.size > 1) return;
-    const wrap = node('span', 'lyra-select'), button = node('button', 'select-trigger');
+    const wrap = node('span', 'lyra-select'), button = node('button', 'select-trigger ctl-face');
     const label = node('span', 'select-label'), id = 'lyra-listbox-' + (++serial);
     wrap.dataset.size = size;
     button.type = 'button';

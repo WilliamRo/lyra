@@ -474,7 +474,7 @@ class Task365E2E(unittest.TestCase):
         msg, _ = self.guest_widget(self.LONG)
         mid = msg['id']
         k = json.dumps(self.card(mid))
-        c.eval("sessionStorage.setItem('lyra.widgets.float', JSON.stringify({ x: 400, y: 120, w: 300, h: 200 })); true")
+        c.eval(f"localStorage.setItem('lyra.widgets.floatRect.v1:local:{mid}', JSON.stringify({{ x: 400, y: 120, w: 300, h: 200 }})); true")
         c.navigate(self.proxy.base + '/')
         c.wait_for('!!S.board', timeout=12)
         self.open_conv(c, self.project['conversation_id'])

@@ -1213,6 +1213,7 @@
       cursor = Math.max(cursor, Number(prev.last_read_message_id) || 0);
     } else if (lastId <= cursor) {
       conv.unread_count = 0;
+      conv.unread_quiet = false;
       conv.unread_mention_count = 0;
       conv.first_unread_mention_id = null;
     } else if (serverCursor < cursor) {
@@ -2016,10 +2017,10 @@
     var remChk = el('input', { type: 'checkbox', checked: true });
     var saveChk = el('input', { type: 'checkbox', checked: false });
     var errEl = el('p', { class: 'error', role: 'alert', hidden: !joinErrorText, text: joinErrorText });
-    var submitBtn = el('button', { type: 'submit', class: 'primary solid', text: 'Join org' });
+    var submitBtn = el('button', { type: 'submit', class: 'primary solid ctl-face', text: 'Join org' });
     var cancelBtn = el('button', {
       type: 'button',
-      class: 'quiet fed-join-cancel-btn',
+      class: 'quiet fed-join-cancel-btn ctl-face',
       text: 'Cancel',
       hidden: !savedOrgsOrder.length,
       onclick: function () {
@@ -2172,7 +2173,7 @@
     Object.keys(iconsMap).forEach(function (ik) {
       var btn = el('button', {
         type: 'button',
-        class: 'fed-icon-btn',
+        class: 'fed-icon-btn ctl-face',
         text: iconsMap[ik] || ik,
         'aria-label': 'Icon ' + ik,
         'aria-pressed': String(curIcon === ik),
@@ -2229,8 +2230,8 @@
       });
     });
 
-    var uploadBtn = el('button', { type: 'button', class: 'quiet', text: 'Upload image', onclick: function () { fileIn.click(); } });
-    var closeBtn = el('button', { type: 'button', class: 'quiet', text: 'Done', onclick: function () { avatarEditOrgId = null; scheduleRender(); } });
+    var uploadBtn = el('button', { type: 'button', class: 'quiet ctl-face', text: 'Upload image', onclick: function () { fileIn.click(); } });
+    var closeBtn = el('button', { type: 'button', class: 'quiet ctl-face', text: 'Done', onclick: function () { avatarEditOrgId = null; scheduleRender(); } });
 
     wrap.append(
       swatchesRow,
@@ -2295,10 +2296,10 @@
       var memoForm = el('form', { class: 'fed-org-inline-form fed-memo-form' },
         memoEditIn,
         el('div', { class: 'fed-form-actions' },
-          el('button', { type: 'submit', class: 'primary', text: 'Save' }),
+          el('button', { type: 'submit', class: 'primary ctl-face', text: 'Save' }),
           el('button', {
             type: 'button',
-            class: 'quiet',
+            class: 'quiet ctl-face',
             text: 'Cancel',
             onclick: function () { editMemoOrgId = null; editMemoDraft = ''; scheduleRender(); },
           })
@@ -2328,7 +2329,7 @@
 
     var pencilBtn = el('button', {
       type: 'button',
-      class: 'icon-btn fed-edit-memo-btn',
+      class: 'icon-btn fed-edit-memo-btn ctl-face is-icon',
       'aria-label': 'Rename ' + org.memo_name,
       'data-tip': 'Rename memo',
       onclick: function () { editMemoOrgId = org.id; editMemoDraft = org.memo_name; scheduleRender(); },
@@ -2396,7 +2397,7 @@
       remChk.addEventListener('change', syncInlinePrefs);
       saveChk.addEventListener('change', syncInlinePrefs);
       var signErr = el('p', { class: 'error fed-inline-error', role: 'alert', hidden: !inlineErrMsg, text: inlineErrMsg });
-      var signBtn = el('button', { type: 'submit', class: 'primary solid fed-inline-submit', text: 'Sign in' });
+      var signBtn = el('button', { type: 'submit', class: 'primary solid fed-inline-submit ctl-face', text: 'Sign in' });
       function cancelInlineSignIn() {
         var clickAuthGen = authGen;
         inlineErrors.delete(org.id);
@@ -2416,7 +2417,7 @@
       }
       var cancelSignBtn = el('button', {
         type: 'button',
-        class: 'quiet fed-inline-cancel',
+        class: 'quiet fed-inline-cancel ctl-face',
         text: 'Cancel',
         onclick: cancelInlineSignIn,
       });
@@ -2464,7 +2465,7 @@
       foot.append(
         el('button', {
           type: 'button',
-          class: 'primary fed-open-chats-btn',
+          class: 'primary fed-open-chats-btn ctl-face',
           text: 'Open chats',
           onclick: function () {
             host.setTab('chats', true);
@@ -2475,7 +2476,7 @@
         }),
         el('button', {
           type: 'button',
-          class: 'quiet fed-change-avatar-btn',
+          class: 'quiet fed-change-avatar-btn ctl-face',
           text: avatarEditOrgId === org.id ? 'Close avatar' : 'Change avatar',
           onclick: function () {
             avatarEditOrgId = avatarEditOrgId === org.id ? null : org.id;
@@ -2485,7 +2486,7 @@
         }),
         el('button', {
           type: 'button',
-          class: 'quiet fed-signout-org-btn',
+          class: 'quiet fed-signout-org-btn ctl-face',
           text: 'Sign out',
           onclick: function () { signOutSavedOrg(session); },
         })
@@ -2496,7 +2497,7 @@
       foot.append(
         el('button', {
           type: 'button',
-          class: 'ghost fed-retry-org-btn',
+          class: 'ghost fed-retry-org-btn ctl-face',
           text: 'Retry',
           onclick: function () { retryConnectSavedOrg(session); },
         })
@@ -2507,7 +2508,7 @@
       foot.append(
         el('button', {
           type: 'button',
-          class: 'primary fed-signin-org-btn',
+          class: 'primary fed-signin-org-btn ctl-face',
           text: 'Sign in',
           onclick: function () {
             expandedFormOrgId = org.id;
@@ -2522,7 +2523,7 @@
       foot.append(
         el('button', {
           type: 'button',
-          class: 'quiet fed-retry-cleanup-btn',
+          class: 'quiet fed-retry-cleanup-btn ctl-face',
           text: session.cleanupBusy ? 'Retrying...' : 'Retry cleanup',
           disabled: !!session.cleanupBusy,
           onclick: function () { retryClearHomeQuickSignIn(session); },
@@ -2533,12 +2534,12 @@
     var removeZone = el('div', { class: 'fed-org-card-remove' });
     if (removeConfirmOrgId === org.id) {
       removeZone.append(
-        el('button', { type: 'button', class: 'danger fed-remove-confirm-btn', text: 'Confirm remove', onclick: function () { removeSavedOrg(session); } }),
-        el('button', { type: 'button', class: 'quiet', text: 'Cancel', onclick: function () { removeConfirmOrgId = null; scheduleRender(); } })
+        el('button', { type: 'button', class: 'danger fed-remove-confirm-btn ctl-face', text: 'Confirm remove', onclick: function () { removeSavedOrg(session); } }),
+        el('button', { type: 'button', class: 'quiet ctl-face', text: 'Cancel', onclick: function () { removeConfirmOrgId = null; scheduleRender(); } })
       );
     } else {
       removeZone.append(
-        el('button', { type: 'button', class: 'quiet fed-remove-org-btn', text: 'Remove', onclick: function () { removeConfirmOrgId = org.id; scheduleRender(); } })
+        el('button', { type: 'button', class: 'quiet fed-remove-org-btn ctl-face', text: 'Remove', onclick: function () { removeConfirmOrgId = org.id; scheduleRender(); } })
       );
     }
 
@@ -2556,7 +2557,7 @@
     if (!stack || !joinSec) {
       var addBtn = el('button', {
         type: 'button',
-        class: 'ghost fed-toggle-join-btn',
+        class: 'ghost fed-toggle-join-btn ctl-face',
         text: '+ Join an org',
         'aria-expanded': 'false',
         'aria-controls': 'fed-join-sec',
@@ -2707,8 +2708,10 @@
   }
 
   function extConvQuietUnread(c) {
-    if (!c || !isGroupConv(c)) return 0;
-    return extConvUnread(c) > 0 ? 0 : (Number(c.unread_count) || 0);
+    if (!c) return 0;
+    if (extConvUnread(c) > 0) return 0;
+    if (isGroupConv(c) && (Number(c.unread_count) || 0) > 0) return Number(c.unread_count) || 0;
+    return c.unread_quiet ? 1 : 0;
   }
 
   function totalRemoteUnread() {
@@ -2733,14 +2736,16 @@
   }
 
   function visibleOrgStats(s) {
-    var st = { dm: 0, group: 0, groupQuiet: 0 };
+    var st = { dm: 0, dmQuiet: 0, group: 0, groupQuiet: 0 };
     if (!s || s.status !== 'signed_in' || !Array.isArray(s.convs)) return st;
     var parts = partitionOrgConvs(s, orgActiveConvId(s.org.id), orgTaskPagesFor(s.org.id));
     var seen = {};
     parts.dmItems.forEach(function (c) {
       if (!c || seen[c.id]) return;
       seen[c.id] = true;
-      st.dm += extConvUnread(c);
+      var du = extConvUnread(c);
+      st.dm += du;
+      if (!du && c.unread_quiet) st.dmQuiet += 1;
     });
     parts.groupNodes.forEach(function (n) {
       (n.taskOnly ? [] : [n.conv]).concat(n.tasksAll || n.tasks || []).forEach(function (c) {
@@ -2756,15 +2761,17 @@
 
   function getConvTabUnread() {
     var dm = 0;
+    var dmQuiet = 0;
     var group = 0;
     var groupQuiet = 0;
     sessions.forEach(function (s) {
       var st = visibleOrgStats(s);
       dm += st.dm;
+      dmQuiet += st.dmQuiet;
       group += st.group;
       groupQuiet += st.groupQuiet;
     });
-    return { dm: dm, group: group, groupQuiet: groupQuiet };
+    return { dm: dm, dmQuiet: dmQuiet, group: group, groupQuiet: groupQuiet };
   }
 
   function partitionOrgConvs(s, activeCid, orgTaskPages) {
@@ -2895,7 +2902,7 @@
             el('span', { text: chip.text === 'Signed out' ? 'Signed out' : chip.text }),
             el('button', {
               type: 'button',
-              class: 'quiet',
+              class: 'quiet ctl-face',
               text: 'Sign in',
               onclick: function () {
                 expandedFormOrgId = org.id;
@@ -3278,7 +3285,7 @@
         if (host && host.renderProjects) host.renderProjects();
       },
       buildScopeSeg: function () {
-        var seg = el('div', { class: 'seg proj-seg', role: 'radiogroup', 'aria-label': 'Project source' },
+        var seg = el('div', { class: 'seg proj-seg ctl-seg', role: 'radiogroup', 'aria-label': 'Project source' },
           [['mine', 'My org'], ['joined', 'Joined orgs']].map(function (pair) {
             var id = pair[0];
             var on = id === projectScope;
@@ -3312,7 +3319,7 @@
           states.map(function (pair) {
             return el('button', {
               type: 'button',
-              class: 'filter',
+              class: 'filter ctl-face',
               'aria-pressed': String(activeFilter === pair[0]),
               text: pair[1],
               onclick: function () {
@@ -3525,7 +3532,7 @@
     lightboxDlg.append(
       el('div', { class: 'ext-lightbox-head' },
         el('strong', { text: title || 'Attachment' }),
-        el('button', { type: 'button', class: 'quiet', text: 'Close', onclick: function () { closeLightbox(false); } })
+        el('button', { type: 'button', class: 'quiet ctl-face', text: 'Close', onclick: function () { closeLightbox(false); } })
       ),
       el('img', { class: 'ext-lightbox-img', src: imgUrl, alt: title || 'Attachment' })
     );
@@ -4111,6 +4118,14 @@
       if (root.LyraBoard.messageRef(m)) openExtMenu(ev, session, conv, m, adapter);
     };
     adapter.key = function (ev, m) { extRowKey(ev, session, conv, m, adapter); };
+    if (extCompactRunsSupported(session)) {
+      adapter.compactRun = {
+        scope: 'org:' + session.org.id,
+        convId: conv.id,
+        api: extCompactRunApi(session),
+        jumpToMessage: function (mid) { jumpExtMessage(session, conv.id, mid); },
+      };
+    }
     // Task #351: a joined org's widget reads and acts through that org's worker only (its credentials never leave it).
     adapter.widget = function () {
       var caps = session.me && session.me.capabilities;
@@ -4155,12 +4170,42 @@
 
   // Task #351: a widget row rebuilds only for what it shows (rebuilding reloads its frame). The summary the server
   // appends to the body, the live state and a hot-swapped bundle change inside the card; an action row follows its status.
+  function extCompactRunsSupported(session) {
+    var caps = session && session.me && session.me.capabilities;
+    return !!(caps && caps.compact_runs_v1 === true);
+  }
+
+  function extCompactRunApi(session) {
+    var myAuthGen = authGen;
+    var myWorkerGen = session.workerGen;
+    return function (method, path) {
+      var okPath = method === 'GET' && /^\/api\/v1\/conversations\/\d{1,19}\/compact-runs\/\d{1,19}(?:\?(?:before=\d{1,19}(?:&limit=\d{1,3})?|limit=\d{1,3}))?$/.test(String(path || ''));
+      if (!okPath || !extCompactRunsSupported(session)) {
+        return Promise.reject({ status: 0, data: { error: 'not_allowed', message: 'Not a compact run request.' } });
+      }
+      if (!isSessionCurrent(session, myAuthGen, myWorkerGen)) {
+        return Promise.reject({ status: 0, data: { error: 'session_changed', message: 'Sign in to ' + session.org.memo_name + ' again.' } });
+      }
+      return workerCall(session, { type: 'request', method: 'GET', path: path }).then(function (res) {
+        if (res && res.ok) return res.data;
+        var err = new Error((res && res.data && (res.data.message || res.data.error)) || 'Could not load updates.');
+        err.status = res ? res.status : 0;
+        err.data = (res && res.data) || null;
+        throw err;
+      });
+    };
+  }
+
   function widgetRowSig(m) {
     if (m.message_kind === 'widget' && m.widget) {
       var sum = m.widget.summary || '', body = m.body || '';
       return [sum && body.endsWith(sum) ? body.slice(0, -sum.length).trim() : body, m.widget.mode];
     }
     if (m.message_kind === 'widget_action' && m.widget_action) return [m.body, m.widget_action.status];
+    if (m.message_kind === 'compact_run' && m.compact_run) {
+      return ['compact_run', m.compact_run.first_id, m.compact_run.last_id, m.compact_run.count,
+        !!m.compact_run.quiet, m.compact_run.unread_count, m.compact_run.title, m.compact_run.latest_summary];
+    }
     return m.body;
   }
 
@@ -4185,9 +4230,13 @@
       // Reactions change in place (Task #335), so a reaction never rebuilds the row or moves the keyboard.
       var rxSig = extRxSig(session, conv, m);
       if (!node || node.dataset.msgSig !== sig) {
-        node = host && typeof host.renderMessage === 'function'
-          ? host.renderMessage(m, ext)
-          : el('div', { class: 'msg', 'data-ext-msg-id': key, text: String(m.body || '') });
+        if (node && m.message_kind === 'compact_run' && host && typeof host.compactRunRow === 'function') {
+          host.compactRunRow(m, node, ext);
+        } else {
+          node = host && typeof host.renderMessage === 'function'
+            ? host.renderMessage(m, ext)
+            : el('div', { class: 'msg', 'data-ext-msg-id': key, text: String(m.body || '') });
+        }
         node.dataset.msgSig = sig;
         node.dataset.rxSig = rxSig;
       } else if (node.dataset.rxSig !== rxSig) {
@@ -4261,7 +4310,8 @@
     // Marking read never moves the scroll (Task #336: a step up, a focus or a tab switch must not snap back).
     if (!isRemoteThreadVisiblyReadable(scroller) || st.hasNewer) return;
     if (atBottom(scroller)) st.atTail = true;
-    var lastId = st.messages[st.messages.length - 1].id;
+    var B = root.LyraBoard;
+    var lastId = B && typeof B.msgEndId === 'function' ? B.msgEndId(st.messages[st.messages.length - 1]) : st.messages[st.messages.length - 1].id;
     if (st.newCount > 0) {
       st.newCount = 0;
       var pill = root.document.querySelector('#ext-thread-view .ext-new-pill');
@@ -4270,7 +4320,7 @@
     if ((st.readInFlightId || 0) >= lastId) return;
     var serverCursor = Number(conv.last_read_message_id) || 0;
     var needRead = (st.lastMarkedReadId || 0) < lastId
-      || (serverCursor < lastId && ((Number(conv.unread_count) || 0) > 0 || (Number(conv.unread_mention_count) || 0) > 0));
+      || (serverCursor < lastId && ((Number(conv.unread_count) || 0) > 0 || (Number(conv.unread_mention_count) || 0) > 0 || !!conv.unread_quiet));
     if (needRead) {
       st.lastMarkedReadId = lastId;
       markRemoteConvRead(session, conv.id, lastId);
@@ -4286,7 +4336,8 @@
     var myAuthGen = authGen;
     var gen = session.workerGen;
     var firstId = st.messages[0].id;
-    extRead(session, '/api/v1/conversations/' + convId + '/messages?limit=50&before=' + firstId).then(function (r) {
+    var crParam = extCompactRunsSupported(session) ? '&compact_runs=1' : '';
+    extRead(session, '/api/v1/conversations/' + convId + '/messages?limit=50&before=' + firstId + crParam).then(function (r) {
       var res = r.res;
       if (!isSessionCurrent(session, myAuthGen, gen)) return;
       st.loading = false;
@@ -4294,9 +4345,17 @@
       var older = extFresh(session, res.data.messages || [], r.at);
       var hasMoreBefore = typeof res.data.has_more_before === 'boolean' ? res.data.has_more_before : !!res.data.has_more;
       st.hasMore = hasMoreBefore;
-      var seen = new Set(st.messages.map(function (m) { return m.id; }));
-      var prepended = older.filter(function (m) { return !seen.has(m.id); });
-      st.messages = prepended.concat(st.messages);
+      var B = root.LyraBoard;
+      if (B && typeof B.mergeMessages === 'function') {
+        st.messages = B.mergeMessages(older, st.messages);
+        st.snapRev = (st.snapRev || 0) + 1;
+        refetchExtAmbiguousRuns(session, convId, st, myAuthGen, gen);
+      } else {
+        var seen = new Set(st.messages.map(function (m) { return m.id; }));
+        var prepended = older.filter(function (m) { return !seen.has(m.id); });
+        st.messages = prepended.concat(st.messages);
+        st.snapRev = (st.snapRev || 0) + 1;
+      }
       st.atTail = false;
       if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === convId) {
         var scroller = root.document.querySelector('#ext-thread-view .ext-thread-scroll');
@@ -4422,13 +4481,49 @@
     });
   }
 
+  function refetchExtAmbiguousRuns(session, convId, st, myAuthGen, gen, onlyId) {
+    if (!extCompactRunsSupported(session)) return;
+    var targets = host && typeof host.ambiguousCompactRuns === 'function' ? host.ambiguousCompactRuns(st.messages) : [];
+    if (!st.refetchingRuns || typeof st.refetchingRuns.get !== 'function') st.refetchingRuns = new Map();
+    if (!st.refetchedRev || typeof st.refetchedRev.get !== 'function') st.refetchedRev = new Map();
+    var active = new Set((targets || []).map(function (t) { return t.id; }));
+    st.refetchedRev.forEach(function (_v, k) { if (!active.has(k)) st.refetchedRev.delete(k); });
+    if (!targets || !targets.length) return;
+    var curRev = st.snapRev || 0;
+    targets.forEach(function (target) {
+      if (onlyId != null && target.id !== onlyId) return;
+      if (st.refetchingRuns.has(target.id) || st.refetchedRev.get(target.id) === curRev) return;
+      var flight = Object.assign({}, target, { snapRev: curRev });
+      st.refetchingRuns.set(target.id, flight);
+      st.refetchedRev.set(target.id, curRev);
+      extRead(session, '/api/v1/conversations/' + convId + '/messages?limit=1&around=' + target.id + '&compact_runs=1').then(function (r) {
+        if (!isSessionCurrent(session, myAuthGen, gen) || !r || !r.res || !r.res.ok || !r.res.data) return;
+        if ((st.snapRev || 0) !== flight.snapRev) return;
+        var inc = extFresh(session, r.res.data.messages || [], r.at);
+        var res = host && typeof host.reconcileCompactRefetch === 'function'
+          ? host.reconcileCompactRefetch(st.messages, inc, flight)
+          : null;
+        if (!res || !res.applied) return;
+        st.messages = res.messages;
+        st.snapRev = (st.snapRev || 0) + 1;
+        if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === convId) renderOpenThread();
+      }).catch(function () {}).finally(function () {
+        if (st.refetchingRuns.get(target.id) === flight) st.refetchingRuns.delete(target.id);
+        if (isSessionCurrent(session, myAuthGen, gen) && (st.snapRev || 0) !== flight.snapRev) {
+          refetchExtAmbiguousRuns(session, convId, st, myAuthGen, gen, target.id);
+        }
+      });
+    });
+  }
+
   function refreshOpenThread(session, convId, markReadIfVisible, jumpMid, forceTail) {
     if (signedOut || !session || sessions.get(session.org.id) !== session) return Promise.resolve();
     var myAuthGen = authGen;
     var gen = session.workerGen;
     var key = convKey(session.org.id, convId);
     var st = ensureConvState(key);
-    var path = '/api/v1/conversations/' + convId + '/messages?limit=50' + (jumpMid ? ('&around=' + jumpMid) : '');
+    var crParam = extCompactRunsSupported(session) ? '&compact_runs=1' : '';
+    var path = '/api/v1/conversations/' + convId + '/messages?limit=50' + (jumpMid ? ('&around=' + jumpMid) : '') + crParam;
     st.reading = (st.reading || 0) + 1;
     return extRead(session, path).then(function (r) {
       st.reading = Math.max(0, (st.reading || 1) - 1);
@@ -4440,11 +4535,13 @@
       if (!isSessionCurrent(session, myAuthGen, gen) || !res || !res.ok || !res.data) return;
       // A window read that started before a newer read of a message keeps that message's newer reactions.
       var incoming = extFresh(session, res.data.messages || [], r.at);
-      var prevMax = st.messages.length ? st.messages[st.messages.length - 1].id : 0;
+      var B = root.LyraBoard;
+      var endOf = function (m) { return B && typeof B.msgEndId === 'function' ? B.msgEndId(m) : (m ? m.id : 0); };
+      var prevMax = st.messages.length ? endOf(st.messages[st.messages.length - 1]) : 0;
       var oldestExisting = st.messages.length ? st.messages[0].id : Infinity;
-      var newestExisting = st.messages.length ? st.messages[st.messages.length - 1].id : -Infinity;
+      var newestExisting = st.messages.length ? endOf(st.messages[st.messages.length - 1]) : -Infinity;
       var oldestIncoming = incoming.length ? incoming[0].id : Infinity;
-      var newestIncoming = incoming.length ? incoming[incoming.length - 1].id : -Infinity;
+      var newestIncoming = incoming.length ? endOf(incoming[incoming.length - 1]) : -Infinity;
       var scroller = root.document.querySelector('#ext-thread-view .ext-thread-scroll');
       var canMeasure = !!(scroller && scroller.clientHeight > 0 && scroller.getClientRects().length);
       var wasAtBottom = canMeasure ? atBottom(scroller) : !!st.atTail;
@@ -4454,13 +4551,22 @@
         && Math.max(oldestExisting, oldestIncoming) <= Math.min(newestExisting, newestIncoming);
       if ((jumpMid || st.hasNewer) && !overlaps && incoming.length > 0) {
         st.messages = incoming;
+        st.snapRev = (st.snapRev || 0) + 1;
+        if (st.refetchedRev && typeof st.refetchedRev.clear === 'function') st.refetchedRev.clear();
         st.hasMore = apiHasMoreBefore;
         st.hasNewer = apiHasMoreAfter;
       } else {
-        var byId = new Map();
-        st.messages.forEach(function (m) { byId.set(m.id, m); });
-        incoming.forEach(function (m) { byId.set(m.id, m); });
-        st.messages = Array.from(byId.values()).sort(function (a, b) { return a.id - b.id; });
+        if (B && typeof B.mergeMessages === 'function') {
+          st.messages = B.mergeMessages(st.messages, incoming);
+          st.snapRev = (st.snapRev || 0) + 1;
+          refetchExtAmbiguousRuns(session, convId, st, myAuthGen, gen);
+        } else {
+          var byId = new Map();
+          st.messages.forEach(function (m) { byId.set(m.id, m); });
+          incoming.forEach(function (m) { byId.set(m.id, m); });
+          st.messages = Array.from(byId.values()).sort(function (a, b) { return a.id - b.id; });
+          st.snapRev = (st.snapRev || 0) + 1;
+        }
         if (!(oldestExisting < oldestIncoming)) {
           st.hasMore = apiHasMoreBefore;
         }
@@ -4471,20 +4577,35 @@
         }
       }
       if (forceTail) st.jump = null;
-      if (!canMeasure && wasAtBottom && !jumpMid && st.messages.length && st.messages[st.messages.length - 1].id > prevMax) {
+      if (!canMeasure && wasAtBottom && !jumpMid && st.messages.length && endOf(st.messages[st.messages.length - 1]) > prevMax) {
         st.pendingSnapBottom = true;            // hidden now: shown once when Chats is back on screen
       }
       if (jumpMid || forceTail || wasAtBottom) {
         st.newCount = 0;
       } else if (st.messages.length) {
-        var addedNew = st.messages.filter(function (m) { return m.id > prevMax; }).length;
+        var addedNew = st.messages.filter(function (m) { return endOf(m) > prevMax; }).length;
         if (addedNew > 0) st.newCount += addedNew;
       }
       if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === convId) {
-        renderOpenThread({ stickBottom: !!forceTail || (wasAtBottom && !jumpMid), jumpMid: jumpMid });
+        var focusRunId = res.data.focus_compact_run_id;
+        var focusRunMsgId = res.data.focus_message_id;
+        renderOpenThread({ stickBottom: !!forceTail || (wasAtBottom && !jumpMid), jumpMid: focusRunId != null ? focusRunId : jumpMid });
+        if (focusRunId != null && host && typeof host.ensureCompactRuns === 'function') {
+          host.ensureCompactRuns().then(function (ui) {
+            var runMsg = st.messages.filter(function (m) { return m && m.id === focusRunId && m.compact_run; })[0];
+            var rEl = root.document.querySelector('#ext-thread-view .ext-msg-list [data-ext-msg-id="' + focusRunId + '"]');
+            var convCur = findOrgConv(session, convId);
+            if (ui && runMsg && rEl && convCur && isMountedThread(session, convId)) {
+              ui.open(rEl, runMsg, { targetId: focusRunMsgId != null ? focusRunMsgId : jumpMid, ext: {
+                scope: 'org:' + session.org.id, convId: convId, api: extCompactRunApi(session),
+                jumpToMessage: function (mid) { jumpExtMessage(session, convId, mid); },
+              } });
+            }
+          }, function () {});
+        }
         var postScroller = root.document.querySelector('#ext-thread-view .ext-thread-scroll');
         if (markReadIfVisible && !jumpMid && !st.hasNewer && st.messages.length && isRemoteThreadVisiblyReadable(postScroller)) {
-          var lastId = st.messages[st.messages.length - 1].id;
+          var lastId = endOf(st.messages[st.messages.length - 1]);
           st.lastMarkedReadId = lastId;
           markRemoteConvRead(session, convId, lastId);
         }
@@ -4550,11 +4671,24 @@
   var extPinPop = null;
   var extPinBackdrop = null;
 
-  function extOrgLine(session) {
+  function extOrgLine(session, opts) {
     var org = session.org || {};
-    return el('span', { class: 'ext-org-line', 'data-tip': 'Signed in to ' + (org.memo_name || 'this org') + ' as ' + (org.username || 'a guest') },
-      el('span', { class: 'fed-monogram is-xs', bgColor: orgColor(org.server_url), text: orgMonogram(org.memo_name, org.server_url), 'aria-hidden': 'true' }),
-      ' ', el('span', { class: 'ext-thread-context', text: (org.memo_name || '') + ' · as ' + (org.username || '') }));
+    var name = org.memo_name || '';
+    var tip = 'Signed in to ' + (name || 'this org') + ' as ' + (org.username || 'a guest');
+    if (opts && opts.group) {
+      if (opts.compact) {
+        return el('span', { class: 'ext-org-line is-group', 'data-tip': tip },
+          el('span', { class: 'ext-org-name', text: name }));
+      }
+      return el('span', { class: 'ext-org-line is-group', 'data-tip': tip },
+        el('span', { class: 'ext-thread-context' },
+          el('span', { class: 'ext-org-name', text: name }),
+          ' · as ' + (org.username || '')));
+    }
+    return el('span', { class: 'ext-org-line', 'data-tip': tip },
+      el('span', { class: 'ext-thread-context' },
+        el('span', { class: 'ext-org-name', text: name }),
+        ' · as ' + (org.username || '')));
   }
 
   function extThreadGroup(session, conv) {
@@ -4583,7 +4717,7 @@
     if (head.dataset.sig === sig) return;
     var ae = root.document.activeElement;
     var refocus = ae && head.contains(ae)
-      ? ['.ext-search-btn', '.gs-btn', '.gs-mobile', '.ext-back-btn'].filter(function (s) { return ae.matches(s); })[0] : null;
+      ? ['.ext-search-btn', '.gs-btn', '.gs-mobile', '.ext-back-btn', '.conv-face-btn', '.task-badge-btn'].filter(function (s) { return ae.matches(s); })[0] : null;
     var nodes;
     try {
       nodes = host.threadHeader(conv, {
@@ -4592,7 +4726,7 @@
         projects: session.projects || [],
         resolveAvatar: function (person, size, opts) { return remoteAvatarEl(session, person, size, opts); },
         resolveProjectAvatar: function (proj, size, opts) { return remoteProjectAvatarEl(session, proj, size, opts); },
-        orgLine: function () { return extOrgLine(session); },
+        orgLine: function (opts) { return extOrgLine(session, opts); },
         searchId: 'ext-thread-search',
         searchOpen: !!(ensureConvState(key).search && ensureConvState(key).search.open),
         membersOpen: !!(extMembers && extMembers.key === key),
@@ -4659,6 +4793,7 @@
     closeExtMembers(false, true);
     closeExtMenu(false);
     dropExtComments();                              // Task #353: its comment sheet, pill and caches too
+    if (activeThread && host && typeof host.resetCompactRuns === 'function') host.resetCompactRuns('org:' + activeThread.orgId);
     if (host && typeof host.leaveWidgets === 'function') host.leaveWidgets();   // Task #356: no card floats past its chat
   }
 
@@ -4719,7 +4854,7 @@
       bar.hidden = false;
       bar.classList.add('is-error');
       bar.replaceChildren(el('span', { class: 'muted ext-pins-error', role: 'alert', text: 'Pinned messages could not be loaded.' }),
-        el('button', { type: 'button', class: 'quiet ext-pins-retry', text: 'Retry', onclick: function () { loadExtPins(session, conv.id); } }));
+        el('button', { type: 'button', class: 'quiet ext-pins-retry ctl-face', text: 'Retry', onclick: function () { loadExtPins(session, conv.id); } }));
       return;
     }
     if (bar.classList.contains('is-error')) { bar.classList.remove('is-error'); bar.replaceChildren(); bar.hidden = true; }
@@ -4775,6 +4910,26 @@
 
   function jumpExtMessage(session, convId, mid) {
     if (!isMountedThread(session, convId)) return;
+    var st = convMsgs.get(convKey(session.org.id, convId));
+    var B = root.LyraBoard;
+    var hitRun = (st && B && typeof B.msgContainsId === 'function')
+      ? (st.messages || []).filter(function (m) { return m && m.message_kind === 'compact_run' && B.msgContainsId(m, mid); })[0]
+      : null;
+    if (hitRun) {
+      renderOpenThread({ jumpMid: hitRun.id });
+      if (host && typeof host.ensureCompactRuns === 'function') {
+        host.ensureCompactRuns().then(function (ui) {
+          var rEl = root.document.querySelector('#ext-thread-view .ext-msg-list [data-ext-msg-id="' + hitRun.id + '"]');
+          if (ui && rEl && isMountedThread(session, convId)) {
+            ui.open(rEl, hitRun, { targetId: Number(mid), ext: {
+              scope: 'org:' + session.org.id, convId: convId, api: extCompactRunApi(session),
+              jumpToMessage: function (x) { jumpExtMessage(session, convId, x); },
+            } });
+          }
+        }, function () {});
+      }
+      return;
+    }
     if (extMsg(session, convId, mid)) renderOpenThread({ jumpMid: Number(mid) });
     else openRemoteConv(session.org.id, convId, { jumpMid: Number(mid) });
   }
@@ -4815,7 +4970,7 @@
     var input = el('input', { type: 'search', class: 'ext-ts-input', placeholder: 'Search this chat', autocomplete: 'off', spellcheck: 'false',
       role: 'combobox', 'aria-expanded': 'false', 'aria-autocomplete': 'list', 'aria-controls': 'ext-ts-results', 'aria-label': 'Search this chat' });
     var count = el('span', { class: 'ts-count tnum ext-ts-count', 'aria-live': 'polite' });
-    var close = el('button', { type: 'button', class: 'icon-btn ts-close', 'aria-label': 'Close search', 'data-tip': 'Close search (Esc)',
+    var close = el('button', { type: 'button', class: 'icon-btn ts-close ctl-face is-icon', 'aria-label': 'Close search', 'data-tip': 'Close search (Esc)',
       onclick: function () { closeExtSearch(true, true); } }, host && host.icon ? host.icon('close', 15) : '×');
     var list = el('ul', { id: 'ext-ts-results', class: 'ts-results ext-ts-results', role: 'listbox', 'aria-label': 'Matching messages', hidden: true });
     var bar = el('div', { id: 'ext-thread-search', class: 'thread-search ext-thread-search', role: 'search', 'aria-label': 'Search this chat', hidden: true },
@@ -5227,7 +5382,7 @@
       var viewerId = session.me && (session.me.principal_id != null ? session.me.principal_id : session.me.id);
       var people = (Array.isArray(conv.members) ? conv.members : []).filter(function (p) { return p && (p.status == null || p.status === 'admitted'); });
       people.sort(function (a, b) { return (b.id === leadId) - (a.id === leadId); });
-      var close = el('button', { type: 'button', class: 'icon-btn ext-members-close', 'aria-label': 'Close members and roles', 'data-tip': 'Close', text: '×',
+      var close = el('button', { type: 'button', class: 'icon-btn ext-members-close ctl-face is-icon', 'aria-label': 'Close members and roles', 'data-tip': 'Close', text: '×',
         onclick: function () { closeExtMembers(true); } });
       var rows = people.map(function (p) {
         var line = el('div', { class: 'member-line' }, el('strong', { class: 'member-name', text: p.display_name || p.handle || 'Member', 'data-tip': p.display_name || '' }));
@@ -5389,7 +5544,7 @@
         var olderBar = el('div', { class: 'ext-older-bar', hidden: true },
           el('button', {
             type: 'button',
-            class: 'quiet',
+            class: 'quiet ctl-face',
             text: 'Load older messages',
             onclick: function () { loadOlderRemoteMessages(session, conv.id); },
           })
@@ -5411,7 +5566,7 @@
         });
         var newPill = el('button', {
           type: 'button',
-          class: 'ext-new-pill',
+          class: 'ext-new-pill ctl-face',
           hidden: true,
           onclick: function () {
             var curSt = ensureConvState(key);
@@ -5478,11 +5633,11 @@
               ? 'Remote chat: your messages can wake remote agents here.'
               : 'Remote chat: your messages are saved without waking remote agents.',
           });
-          var sendBtn = el('button', { type: 'submit', class: 'primary solid', 'data-tip': 'Send (Ctrl+Enter)', text: 'Send',
+          var sendBtn = el('button', { type: 'submit', class: 'primary solid ctl-face', 'data-tip': 'Send (Ctrl+Enter)', text: 'Send',
             disabled: extSendBlocked(key, convDrafts.get(key) || '') });
           // Task #341: Home's paperclip, staged strip and short-keyboard summary line, for files sent straight to the org.
           var fileIn = el('input', { type: 'file', class: 'ext-files', accept: EXT_UPLOAD_ACCEPT, multiple: true, hidden: true });
-          var attachBtn = el('button', { type: 'button', class: 'icon-btn attach-btn ext-attach-btn', 'aria-label': 'Attach images or files' },
+          var attachBtn = el('button', { type: 'button', class: 'icon-btn attach-btn ext-attach-btn ctl-face is-icon', 'aria-label': 'Attach images or files' },
             paperclipSvg());
           var attachTip = el('span', { class: 'tip ext-attach-tip', 'data-tip': 'Attach images or files' }, attachBtn);
           var stagedStrip = el('div', { class: 'staged-strip image-strip ext-staged', 'aria-live': 'polite' });
@@ -5749,7 +5904,7 @@
         clearNode(box);
         box.append(el('div', { class: 'ext-thread-error', role: 'alert' },
           el('p', { text: 'This chat could not be shown.' }),
-          el('button', { type: 'button', class: 'quiet', text: 'Try again', onclick: function () { renderOpenThread(); } })));
+          el('button', { type: 'button', class: 'quiet ctl-face', text: 'Try again', onclick: function () { renderOpenThread(); } })));
         return;
       }
       clearNode(box);
@@ -5792,7 +5947,7 @@
         drawerNode.hidden = false;
         drawerNode.append(el('div', { class: 'ext-drawer-head' },
           el('span', { text: 'Execution timeline' }),
-          el('button', { type: 'button', class: 'quiet', text: 'Close', onclick: function () { st.drawer = ''; renderOpenThread(); } })
+          el('button', { type: 'button', class: 'quiet ctl-face', text: 'Close', onclick: function () { st.drawer = ''; renderOpenThread(); } })
         ));
         var entries = (st.timeline && st.timeline.entries) || null;
         if (st.timelineError) {
@@ -5800,7 +5955,7 @@
             el('span', { class: 'muted', role: 'alert', text: st.timelineError }),
             el('button', {
               type: 'button',
-              class: 'quiet',
+              class: 'quiet ctl-face',
               text: 'Retry',
               onclick: function () { if (conv.task_id != null) loadTimelineDrawer(session, conv.task_id, conv.id); },
             })
@@ -5850,7 +6005,7 @@
           replyEl.hidden = false;
           replyEl.append(
             el('span', { text: 'Replying to #' + rTo.id + ' (' + rTo.senderName + ')' }),
-            el('button', { type: 'button', class: 'quiet', 'aria-label': 'Cancel reply', text: 'Cancel', onclick: function () {
+            el('button', { type: 'button', class: 'quiet ctl-face', 'aria-label': 'Cancel reply', text: 'Cancel', onclick: function () {
               setConvReply(key, null);
               renderOpenThread();
               var box2 = root.document.querySelector('#ext-thread-view .ext-composer textarea');

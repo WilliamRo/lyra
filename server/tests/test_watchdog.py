@@ -607,7 +607,7 @@ class SystemPrincipalTests(WatchdogBase):
         conn.close()
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 55)
+        self.assertEqual(db._version(), 60)
         cols = {r['name'] for r in db.all('PRAGMA table_info(tasks)')}
         self.assertTrue(set(FIELDS) <= cols)
         self.assertIn('watchdog_default', {r['name'] for r in db.all('PRAGMA table_info(projects)')})

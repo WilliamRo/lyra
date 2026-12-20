@@ -36,7 +36,7 @@
     CH.built = true;
     const title = $('senate-title');
     const sec = title.closest('section');
-    const seg = h('div', { class: 'seg chamber-seg', role: 'radiogroup', 'aria-label': 'Senate Chamber view' },
+    const seg = h('div', { class: 'seg ctl-seg chamber-seg', role: 'radiogroup', 'aria-label': 'Senate Chamber view' },
       [['chamber', 'Chamber'], ['list', 'List']].map(([view, text]) => h('button', { type: 'button', role: 'radio',
         class: 'seg-btn', 'data-chamber-view': view, 'data-focus': 'view-' + view, text,
         onclick: () => setChamberView(view, true) })));
@@ -45,7 +45,7 @@
       ev.preventDefault();
       setChamberView(CH.view === 'chamber' ? 'list' : 'chamber', true);
     });
-    const add = h('button', { type: 'button', id: 'senator-add', class: 'ghost senator-add', 'data-focus': 'senator-add',
+    const add = h('button', { type: 'button', id: 'senator-add', class: 'ghost ctl-face senator-add', 'data-focus': 'senator-add',
       'aria-expanded': 'false', 'aria-controls': 'senator-form', onclick: () => setSenatorForm(!SB.open, true) },
     h('span', { class: 'plus', 'aria-hidden': 'true' }, icon('plus', 14)), h('span', { text: 'Appoint Senator' }));
     title.after(h('div', { id: 'senate-counts', class: 'senate-counts' }), h('div', { class: 'chamber-tools' }, seg, add));
@@ -550,7 +550,7 @@
   }
 
   function syncGovNav() {
-    if (!GOV.spy) GOV.spy = root.LyraScrollSpy.create($('pane-senate'), $('pane-senate').querySelector('.gov-body'), $('gov-nav'));
+    if (!GOV.spy) GOV.spy = root.LyraScrollSpy.create($('pane-senate'), $('pane-senate').querySelector('.gov-body'), $('gov-nav'), { stickyNav: true });
     const secs = govSections();
     const key = secs.map((sec) => sec.querySelector(':scope > h2').id + '=' + sec.querySelector(':scope > h2').textContent.trim()).join('|');
     if (key === GOV.key && GOV.links.length) { GOV.spy.sync(); return; }
@@ -597,16 +597,114 @@
     unreported: ['', 'Not reported'],
     invalid: ['bad', 'Invalid'],
   };
+  const PHONE_MQ = root.matchMedia ? root.matchMedia('(width < 640px)') : null;
+  const isPhoneView = () => Boolean(PHONE_MQ && PHONE_MQ.matches);
   const CTRL = {
     search: '',
     host: 'all',
     hostLabel: '',
     state: 'all',
     attention: false,
+    drawerOpen: false,
+    expandedWake: new Set(),
+    lastFiltered: 0,
+    lastTotal: 0,
+    lastPhone: isPhoneView(),
+    lastBarFocus: null,
+    barFocusTracked: false,
     returnConnPage: null,
     hostSelKey: '',
     built: false,
   };
+  function syncControlCount() {
+    const countEl = $('control-count');
+    if (!countEl) return;
+    if (!CTRL.lastTotal) {
+      countEl.textContent = '';
+      countEl.removeAttribute('aria-label');
+      return;
+    }
+    const full = `${CTRL.lastFiltered} of ${CTRL.lastTotal} agent${CTRL.lastTotal === 1 ? '' : 's'}`;
+    if (isPhoneView()) {
+      countEl.textContent = `${CTRL.lastFiltered}/${CTRL.lastTotal}`;
+      countEl.setAttribute('aria-label', full);
+    } else {
+      countEl.textContent = full;
+      countEl.removeAttribute('aria-label');
+    }
+  }
+  function syncControlSelectFaces() {
+    const drawer = $('ac-filters-drawer');
+    if (!drawer) return;
+    for (const trig of drawer.querySelectorAll('.select-trigger')) {
+      trig.classList.add('ctl-face');
+    }
+  }
+  function controlActiveFilterCount() {
+    return (CTRL.host !== 'all' ? 1 : 0) + (CTRL.state !== 'all' ? 1 : 0) + (CTRL.attention ? 1 : 0);
+  }
+  function syncControlAria() {
+    const box = $('senate-control');
+    if (!box) return;
+    const phone = isPhoneView();
+    if (box.querySelector('.control-row')) {
+      box.setAttribute('role', phone ? 'list' : 'table');
+      for (const row of box.querySelectorAll('.control-row')) {
+        const aid = row.dataset.agentId;
+        row.setAttribute('role', phone ? 'listitem' : 'row');
+        if (phone && aid) row.setAttribute('aria-labelledby', 'ac-name-' + aid);
+        else row.removeAttribute('aria-labelledby');
+        for (const kid of row.children) {
+          if (phone) kid.removeAttribute('role');
+          else kid.setAttribute('role', 'cell');
+        }
+      }
+    } else {
+      box.removeAttribute('role');
+    }
+  }
+  function syncControlDrawer() {
+    const drawer = $('ac-filters-drawer');
+    const toggle = $('ac-filters-toggle');
+    const lbl = $('ac-filters-label');
+    const n = controlActiveFilterCount();
+    if (lbl) lbl.textContent = n > 0 ? `Filters \u00b7 ${n}` : 'Filters';
+    if (toggle) {
+      toggle.setAttribute('aria-expanded', String(CTRL.drawerOpen));
+      toggle.classList.toggle('is-active', n > 0);
+    }
+    if (drawer) drawer.classList.toggle('is-open', CTRL.drawerOpen);
+    syncControlSelectFaces();
+  }
+  function syncControlResponsive() {
+    if (!CTRL.built) return;
+    const phone = isPhoneView();
+    const drawer = $('ac-filters-drawer');
+    const toggle = $('ac-filters-toggle');
+    const s = $('ac-search');
+    const ae = document.activeElement;
+    const eff = (ae && ae !== document.body && ae !== document.documentElement) ? ae : CTRL.lastBarFocus;
+    let transferTo = null;
+    if (phone && !CTRL.drawerOpen && drawer && eff && drawer.contains(eff)) transferTo = toggle;
+    else if (!phone && toggle && eff && (eff === toggle || toggle.contains(eff))) transferTo = s;
+    if (s) s.placeholder = phone ? 'Search agents' : 'Search name or @handle\u2026';
+    if (!phone && CTRL.drawerOpen) CTRL.drawerOpen = false;
+    syncControlDrawer();
+    syncControlCount();
+    syncControlSelectFaces();
+    const phoneChanged = CTRL.lastPhone !== phone;
+    CTRL.lastPhone = phone;
+    if (phoneChanged && S.board && $('senate-control')) renderControl();
+    else syncControlAria();
+    if (transferTo && transferTo.isConnected) {
+      transferTo.focus({ preventScroll: true });
+      CTRL.lastBarFocus = transferTo;
+    }
+  }
+  if (PHONE_MQ) {
+    if (typeof PHONE_MQ.addEventListener === 'function') PHONE_MQ.addEventListener('change', syncControlResponsive);
+    else if (typeof PHONE_MQ.addListener === 'function') PHONE_MQ.addListener(syncControlResponsive);
+  }
 
   function ensureControlTools() {
     if (CTRL.built && $('control-filters')) return;
@@ -618,12 +716,24 @@
       id: 'ac-search',
       type: 'search',
       class: 'control-search',
-      placeholder: 'Search name or @handle\u2026',
+      placeholder: isPhoneView() ? 'Search agents' : 'Search name or @handle\u2026',
       autocomplete: 'off',
       spellcheck: 'false',
       'aria-label': 'Search agents',
       oninput: (ev) => { CTRL.search = ev.target.value; S.controlPage = 1; renderControl(); },
     });
+    const filterToggle = h('button', {
+      type: 'button',
+      id: 'ac-filters-toggle',
+      class: 'ghost ctl-face control-filters-toggle',
+      'data-focus': 'ac-filters-toggle',
+      'aria-expanded': 'false',
+      'aria-controls': 'ac-filters-drawer',
+      onclick: () => { CTRL.drawerOpen = !CTRL.drawerOpen; syncControlDrawer(); },
+    },
+    svgEl('svg', { viewBox: '0 0 16 16', width: 14, height: 14, 'aria-hidden': 'true', focusable: 'false' },
+      svgEl('path', { d: 'M2.5 4h11M4.5 8h7M6.5 12h3', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6', 'stroke-linecap': 'round' })),
+    h('span', { id: 'ac-filters-label', text: 'Filters' }));
     const hostSel = h('select', {
       id: 'ac-host',
       class: 'control-select',
@@ -656,15 +766,37 @@
     const attBtn = h('button', {
       type: 'button',
       id: 'ac-attention',
-      class: 'ghost control-att-btn',
+      class: 'ghost ctl-face control-att-btn',
       'aria-pressed': 'false',
       text: 'Needs attention',
       onclick: () => { CTRL.attention = !CTRL.attention; S.controlPage = 1; renderControl(); },
     });
+    const drawer = h('div', { id: 'ac-filters-drawer', class: 'control-filters-drawer' }, hostSel, stateSel, attBtn);
     const count = h('span', { id: 'control-count', class: 'muted tnum control-count', 'aria-live': 'polite' });
     const bar = h('div', { id: 'control-filters', class: 'control-filters', role: 'search', 'aria-label': 'Filter agents' },
-      search, hostSel, stateSel, attBtn, count);
+      search, filterToggle, drawer, count);
+    bar.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Escape' || !isPhoneView() || !CTRL.drawerOpen) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      CTRL.drawerOpen = false;
+      syncControlDrawer();
+      const t = $('ac-filters-toggle');
+      if (t && t.isConnected) t.focus({ preventScroll: true });
+    });
+    if (!CTRL.barFocusTracked) {
+      CTRL.barFocusTracked = true;
+      document.addEventListener('focusin', (ev) => {
+        const b = $('control-filters');
+        CTRL.lastBarFocus = (b && b.contains(ev.target)) ? ev.target : null;
+      });
+      document.addEventListener('pointerdown', (ev) => {
+        const b = $('control-filters');
+        if (!b || !b.contains(ev.target)) CTRL.lastBarFocus = null;
+      });
+    }
     box.before(ctx, bar);
+    queueMicrotask(syncControlSelectFaces);
   }
 
   function hostFilterKey(rawHost) {
@@ -721,6 +853,7 @@
         const keepRow = ae.closest('.control-row');
         if (keepRow && keepRow.dataset.agentId) {
           const actionKind = ae.classList.contains('conn-cfg-btn') ? 'cfg'
+            : ae.classList.contains('wake-target-btn') ? 'wake-target'
             : ae.classList.contains('wake-btn') ? 'wake' : null;
           if (actionKind) focusToken = { kind: 'row', agentId: keepRow.dataset.agentId, actionKind };
         } else if (ae.closest('.control-empty') && ae.tagName === 'BUTTON') {
@@ -758,8 +891,15 @@
       else if (focusToken.kind === 'ctx-back') target = $('control-back-connectors');
       else if (focusToken.kind === 'empty-clear') target = box.querySelector('.control-empty button');
       else if (focusToken.kind === 'row') {
-        const sel = focusToken.actionKind === 'cfg' ? '.conn-cfg-btn' : '.wake-btn';
-        target = box.querySelector(`.control-row[data-agent-id="${CSS.escape(focusToken.agentId)}"] ${sel}`);
+        const rowSel = `.control-row[data-agent-id="${CSS.escape(focusToken.agentId)}"]`;
+        if (focusToken.actionKind === 'cfg') {
+          target = box.querySelector(`${rowSel} .conn-cfg-btn`);
+        } else if (focusToken.actionKind === 'wake-target') {
+          target = box.querySelector(`${rowSel} .wake-target-btn`)
+            || box.querySelector(`${rowSel} .wake-btn`);
+        } else {
+          target = box.querySelector(`${rowSel} .wake-btn`);
+        }
       }
       const finalTarget = (target && target.isConnected && !target.disabled && !target.closest('[hidden]'))
         ? target : fallbackFocus();
@@ -836,6 +976,7 @@
       attBtn.classList.toggle('is-active', CTRL.attention);
     }
     if (filtersBar) filtersBar.hidden = !allAgents.length;
+    syncControlResponsive();
 
     // Cross-link context bar: removable Host chip + Back to Connectors (Page X)
     if (ctx) {
@@ -852,7 +993,7 @@
             h('button', {
               type: 'button',
               id: 'control-clear-host',
-              class: 'control-chip-x',
+              class: 'control-chip-x ctl-face is-icon',
               'aria-label': `Remove Host: ${chipLabel} filter`,
               text: '\u00d7',
               onclick: () => {
@@ -861,7 +1002,10 @@
                 S.controlPage = 1;
                 renderControl();
                 const hs = $('ac-host');
-                const target = (hs && (hs.tabIndex >= 0 ? hs : hs.closest('.lyra-select')?.querySelector('.select-trigger'))) || $('ac-search');
+                const hsTarget = hs && (hs.tabIndex >= 0 ? hs : hs.closest('.lyra-select')?.querySelector('.select-trigger'));
+                const target = (hsTarget && hsTarget.getClientRects().length ? hsTarget : null)
+                  || (isPhoneView() ? $('ac-filters-toggle') : null)
+                  || $('ac-search');
                 if (target) target.focus({ preventScroll: true });
               },
             })));
@@ -874,7 +1018,7 @@
           ctx.append(h('button', {
             type: 'button',
             id: 'control-back-connectors',
-            class: 'ghost control-back-btn',
+            class: 'ghost ctl-face control-back-btn',
             text: `\u2190 Back to Connectors (Page ${retPage})`,
             onclick: () => {
               CTRL.returnConnPage = null;
@@ -903,10 +1047,9 @@
       return true;
     });
 
-    const countEl = $('control-count');
-    if (countEl) {
-      countEl.textContent = allAgents.length ? `${filtered.length} of ${allAgents.length} agent${allAgents.length === 1 ? '' : 's'}` : '';
-    }
+    CTRL.lastFiltered = filtered.length;
+    CTRL.lastTotal = allAgents.length;
+    syncControlCount();
 
     clear(box);
     if (!allAgents.length) {
@@ -923,7 +1066,7 @@
         h('span', { class: 'muted', text: 'No agents match the active filters.' }),
         h('button', {
           type: 'button',
-          class: 'ghost',
+          class: 'ghost ctl-face',
           text: 'Clear filters',
           onclick: () => {
             CTRL.search = ''; CTRL.host = 'all'; CTRL.hostLabel = ''; CTRL.state = 'all'; CTRL.attention = false;
@@ -933,12 +1076,15 @@
             if (s && s.isConnected) s.focus({ preventScroll: true });
           },
         })));
+      syncControlAria();
       restoreControlFocus();
       return;
     }
 
     const paged = B.paginate(filtered, S.controlPage || 1, B.LIST_PAGE_SIZE);
     S.controlPage = paged.page;
+    const phone = isPhoneView();
+    const cellRole = phone ? null : 'cell';
     for (const item of paged.items) {
       const { a, connEntry, hm, hc, quarantined } = item;
       const ctrl = a.control || {};
@@ -947,21 +1093,21 @@
         hm.label ? h('span', { class: 'control-host-chip' + (hm.isMcp ? ' is-mcp' : ''), text: hm.label }) : null);
       let cfgCell = null;
       if (!connErr) {
-        const cfgKids = [];
+        const cfgKids = [h('span', { class: 'control-k control-cfg-k', 'aria-hidden': 'true', text: 'Config' })];
         if (connEntry) {
           const [cTone, cLabel] = CTRL_CFG_PILL[hc.state] || CTRL_CFG_PILL.unreported;
           const tip = hc.state === 'stale' ? 'host.json changed since load \u2014 restart needed'
             : hc.state === 'invalid' && hc.invalid_reason ? `Invalid snapshot (${hc.invalid_reason})` : null;
           cfgKids.push(h('button', {
             type: 'button',
-            class: 'pill conn-cfg-btn' + (cTone ? ' ' + cTone : ''),
+            class: 'conn-cfg-btn ctl-face is-compact' + (cTone ? ' ' + cTone : ''),
             'data-session-id': String(a.id),
             'data-config-state': hc.state,
             'data-focus': 'conn-cfg-' + a.id,
             'data-tip': tip,
             'aria-controls': 'connector-config-dialog',
             'aria-expanded': 'false',
-            'aria-label': `Configuration for ${a.display_name || a.handle}: ${cLabel}`,
+            'aria-label': `Configure ${a.display_name || a.handle}: ${cLabel}`,
             text: cLabel,
             onclick: (ev) => root.LyraSpend?.openConfigDrawer?.(connEntry.host, connEntry.sess, ev.currentTarget),
           }));
@@ -973,17 +1119,55 @@
         } else {
           cfgKids.push(h('span', { class: 'muted control-cfg-loading', text: '\u2026' }));
         }
-        cfgCell = h('span', { class: 'control-cfg', role: 'cell' }, ...cfgKids);
+        cfgCell = h('span', { class: 'control-cfg', role: cellRole }, ...cfgKids);
       }
-      box.append(h('div', { class: 'control-row', role: 'row', 'data-agent-id': a.id, 'data-host': hm.key },
-        h('span', { class: 'control-who', role: 'cell' }, avatar(a, 'sm', { status: presenceDot(a) }),
-          h('span', { class: 'control-name' }, h('strong', { class: 'clip', text: a.display_name }), subRow)),
-        h('span', { class: 'control-status', role: 'cell' }, statusPill(a)),
-        h('span', { class: 'control-consumer', role: 'cell' }, consumerNode(a)),
-        h('span', { class: 'control-wake', role: 'cell', 'data-tip': ctrl.wake_target || wakeLabel(ctrl) }, wakeNode(ctrl)),
+      const wn = wakeNode(ctrl);
+      const wakeKey = String(a.id);
+      const wakeOpen = phone && !!ctrl.wake_target && CTRL.expandedWake.has(wakeKey);
+      if (phone && ctrl.wake_target) {
+        const wt = wn.querySelector('.wake-target');
+        if (wt) {
+          const wakeBtn = h('button', {
+            type: 'button',
+            class: 'wake-target-btn',
+            'aria-expanded': String(wakeOpen),
+            'aria-label': (wakeOpen ? 'Collapse wake target: ' : 'Show full wake target: ') + ctrl.wake_target,
+            onclick: (ev) => {
+              ev.stopPropagation();
+              if (CTRL.expandedWake.has(wakeKey)) CTRL.expandedWake.delete(wakeKey);
+              else CTRL.expandedWake.add(wakeKey);
+              const open = CTRL.expandedWake.has(wakeKey);
+              wakeBtn.setAttribute('aria-expanded', String(open));
+              wakeBtn.setAttribute('aria-label', (open ? 'Collapse wake target: ' : 'Show full wake target: ') + ctrl.wake_target);
+              wakeBtn.closest('.control-wake')?.classList.toggle('is-expanded', open);
+            },
+          }, wt);
+          wn.append(wakeBtn);
+        }
+      }
+      const wBtn = wakeButton(a, 'ghost ctl-face');
+      wBtn.setAttribute('aria-label', `Wake ${a.display_name || a.handle}`);
+      const nameId = 'ac-name-' + a.id;
+      box.append(h('div', {
+        class: 'control-row',
+        role: phone ? 'listitem' : 'row',
+        'aria-labelledby': phone ? nameId : null,
+        'data-agent-id': a.id,
+        'data-host': hm.key,
+      },
+        h('span', { class: 'control-who', role: cellRole }, avatar(a, 'sm', { status: presenceDot(a) }),
+          h('span', { id: nameId, class: 'control-name' }, h('strong', { class: 'clip', text: a.display_name }), subRow)),
+        h('span', { class: 'control-status', role: cellRole },
+          h('span', { class: 'control-k', 'aria-hidden': 'true', text: 'Activity' }), statusPill(a)),
+        h('span', { class: 'control-consumer', role: cellRole },
+          h('span', { class: 'control-k', 'aria-hidden': 'true', text: 'Consumer' }), consumerNode(a)),
+        h('span', { class: 'control-wake' + (wakeOpen ? ' is-expanded' : ''), role: cellRole, 'data-tip': ctrl.wake_target || wakeLabel(ctrl) },
+          h('span', { class: 'control-k', 'aria-hidden': 'true', text: 'Wake' }), wn),
         cfgCell,
-        h('span', { class: 'control-act', role: 'cell' }, wakeButton(a, 'ghost'))));
+        h('span', { class: 'control-act', role: cellRole }, wBtn)));
     }
+    syncControlAria();
+    syncControlSelectFaces();
     root.LyraSpend?.syncConfigTriggers?.();
     renderPagerSlot('senate-control-pager', paged.page, paged.pages, filtered.length, B.LIST_PAGE_SIZE,
       'Agent control pages', (p, dir) => {
@@ -1031,11 +1215,11 @@
         avatar(ca, 'lg', { role: 'consul', status: dot }),
         h('div', { class: 'consul-name', text: consul.display_name }),
         h('div', { class: 'consul-meta' }, h('span', { class: 'clip', text: '@' + consul.handle }), statusPill(ca)),
-        h('button', { type: 'button', class: 'danger consul-dismiss', 'data-focus': `dismiss-${consul.id}`, 'aria-label': `Dismiss ${consul.display_name} as Consul`,
+        h('button', { type: 'button', class: 'danger ctl-face consul-dismiss', 'data-focus': `dismiss-${consul.id}`, 'aria-label': `Dismiss ${consul.display_name} as Consul`,
           onclick: () => dismissConsul(consul, multi) }, 'Dismiss'));
     };
     const seatName = consuls.length ? 'Appoint a second Consul' : 'Appoint a Consul';
-    const seatAdd = () => h('button', { type: 'button', id: 'seat-add', class: 'ghost seat-add', 'data-focus': 'seat-add', 'aria-label': seatName,
+    const seatAdd = () => h('button', { type: 'button', id: 'seat-add', class: 'ghost ctl-face seat-add', 'data-focus': 'seat-add', 'aria-label': seatName,
       'aria-haspopup': 'dialog', 'aria-controls': 'seat-pop', 'aria-expanded': String(POP.open === 'seat'),
       onclick: (ev) => togglePop('seat', ev.currentTarget) }, h('span', { class: 'plus', 'aria-hidden': 'true' }, icon('plus', 14)), h('span', { text: seatName }));
     // With the same number of seats filled, a refresh replaces only the plaques: the "+" keeps its node, and with it any
@@ -1310,7 +1494,7 @@
         h('span', { class: 'senator-who' },
           h('span', { class: 'senator-name' }, h('strong', { class: 'clip', text: a.display_name }), roleBadge(sen.role)),
           h('span', { class: 'muted senator-sub clip', text: '@' + a.handle })),
-        consul ? null : h('button', { type: 'button', class: 'danger senator-remove', 'data-focus': `senator-remove-${a.id}`, 'aria-label': `Remove Senator standing from ${a.display_name}`,
+        consul ? null : h('button', { type: 'button', class: 'danger ctl-face senator-remove', 'data-focus': `senator-remove-${a.id}`, 'aria-label': `Remove Senator standing from ${a.display_name}`,
           onclick: () => removeSenator(a) }, 'Remove')));
     }
     box.append(...items);
@@ -1648,7 +1832,7 @@
       low ? h('span', { class: 'pill bad', text: 'Quota low' }) : null,
       h('button', {
         type: 'button',
-        class: 'icon-btn pool-rename-btn',
+        class: 'icon-btn ctl-face is-icon pool-rename-btn',
         'data-focus': `rename-pool-${p.id}`,
         'aria-label': `Rename ${name}`,
         'data-tip': 'Rename pool',
@@ -1733,7 +1917,7 @@
     if (!revoked.length) rev.append(h('p', { class: 'list-empty', text: 'No revoked agents.' }));
     for (const a of pagedRev.items) {
       rev.append(listRow(avatar(a, 'sm'), h('strong', { text: a.display_name }), h('span', { class: 'grow muted', text: '@' + a.handle }),
-        h('button', { type: 'button', class: 'ghost', onclick: () => readmit(a) }, 'Re-admit')));
+        h('button', { type: 'button', class: 'ghost ctl-face', onclick: () => readmit(a) }, 'Re-admit')));
     }
     if (pagedRev.pages > 1) {
       rev.append(h('div', { 'data-pager-scope': 'admin-revoked' },
@@ -1781,7 +1965,7 @@
       const cells = [who, h('td', {}, inviteIssuer(i)), h('td', {}, inviteReason(i))];
       if (open) {
         cells.push(h('td', { class: 'num', 'data-tip': fullTime(i.expires_at), text: inviteExpiry(i.expires_at) }),
-          h('td', { class: 'act' }, h('button', { type: 'button', class: 'danger invite-cancel', 'data-focus': `invite-cancel-${i.id}-${name}`, 'aria-label': `Cancel the invite for ${name}`,
+          h('td', { class: 'act' }, h('button', { type: 'button', class: 'danger ctl-face invite-cancel', 'data-focus': `invite-cancel-${i.id}-${name}`, 'aria-label': `Cancel the invite for ${name}`,
             onclick: () => cancelInvite(i) }, 'Cancel')));
       } else {
         const [label, cls] = INVITE_STATE[i.state] || [i.state, ''];
@@ -1966,7 +2150,7 @@
     const card = h('div', { id: 'cleanup-card', class: 'cleanup-card is-' + kind, 'data-action': action,
       role: kind === 'bad' ? 'alert' : 'status', 'aria-busy': kind === 'run' ? 'true' : null }, ...parts);
     if (kind !== 'run') {
-      card.append(h('button', { type: 'button', class: 'icon-btn cleanup-x', 'aria-label': 'Dismiss cleanup result',
+      card.append(h('button', { type: 'button', class: 'icon-btn ctl-face is-icon cleanup-x', 'aria-label': 'Dismiss cleanup result',
         'data-tip': 'Dismiss', onclick: () => dismissCleanupCard(action) }, icon('close', 14)));
     }
     return card;
@@ -2050,7 +2234,7 @@
     } catch (e) {
       if (seq !== cleanupSeq) return;
       card = cleanupCard('bad', action, [...cardHead('bad', 'Cleanup stopped', e.message),
-        h('button', { type: 'button', class: 'ghost cleanup-retry', onclick: () => runCleanup(action, trigger) }, 'Try again')]);
+        h('button', { type: 'button', class: 'ghost ctl-face cleanup-retry', onclick: () => runCleanup(action, trigger) }, 'Try again')]);
     } finally {
       // The buttons stay disabled for the whole run, so no second run can overlap this one.
       buttons.forEach((x) => { x.disabled = false; });
@@ -2215,8 +2399,15 @@
     CTRL.hostLabel = '';
     CTRL.state = 'all';
     CTRL.attention = false;
+    CTRL.drawerOpen = false;
+    CTRL.expandedWake.clear();
+    CTRL.lastFiltered = 0;
+    CTRL.lastTotal = 0;
+    CTRL.lastBarFocus = null;
     CTRL.returnConnPage = null;
     CTRL.hostSelKey = '';
+    syncControlDrawer();
+    syncControlCount();
     const acSearch = $('ac-search');
     if (acSearch) acSearch.value = '';
     const acHost = $('ac-host');

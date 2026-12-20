@@ -3,7 +3,9 @@
 const memberPickers = new Map();
 
 function memberButton(label, action, attrs = {}, ...children) {
-  return h('button', { type: 'button', 'aria-label': label, 'data-tip': label, onclick: action, ...attrs }, ...children);
+  const cls = String(attrs.class || '');
+  const add = /\b(ctl-face|gs-mobile|gs-btn|drawer-option)\b/.test(cls) ? '' : (/\b(icon-btn|chip-remove)\b/.test(cls) ? ' ctl-face is-icon' : ' ctl-face');
+  return h('button', { type: 'button', 'aria-label': label, 'data-tip': label, onclick: action, ...attrs, class: (cls + add).trim() }, ...children);
 }
 
 function leadRadio(person, task, current, compact, action) {
@@ -352,9 +354,11 @@ function reconcileMemberNodes(parent, nodes) {
       old.setAttribute('aria-expanded', node.getAttribute('aria-expanded'));
       reconcileMemberNodes(old, [...node.children]);
     } else if ((old.matches('.task-badge-btn') && node.matches('.task-badge-btn') && old.dataset.taskId === node.dataset.taskId)
+      || (old.matches('.conv-face-btn') && node.matches('.conv-face-btn') && old.dataset.convId === node.dataset.convId)
       || (old.matches('.task-badge-static') && node.matches('.task-badge-static'))) {
       old.className = node.className;
       if (old.hasAttribute('aria-label') || node.hasAttribute('aria-label')) old.setAttribute('aria-label', node.getAttribute('aria-label') || '');
+      if (old.hasAttribute('aria-controls') || node.hasAttribute('aria-controls')) old.setAttribute('aria-controls', node.getAttribute('aria-controls') || '');
       if (old.hasAttribute('aria-expanded') || node.hasAttribute('aria-expanded')) old.setAttribute('aria-expanded', node.getAttribute('aria-expanded') || 'false');
       if (node.hasAttribute('data-tip-full')) old.setAttribute('data-tip-full', '');
       else old.removeAttribute('data-tip-full');
@@ -399,6 +403,38 @@ function clearMemberSettings() {
   band.hidden = true;
 }
 
+function chatSettings(c, group, existing, { full = false } = {}) {
+  const box = existing || h('div', { class: 'hdr-ctl' });
+  if (!isGuest()) {
+    const label = group?.task && isThread(group.task) ? 'Edit thread' : c.kind === 'task' ? 'Edit task' : 'Edit project';
+    if (!existing) box.append(h('button', { type: 'button', class: 'icon-btn chat-edit ctl-face is-icon',
+      'aria-label': label, 'data-tip': label, 'data-focus': (full ? 'drawer-edit-' : 'chat-edit-') + c.id,
+      onclick: ev => {
+        ev.stopPropagation();
+        const { project, task } = B.groupContext(c, S.board.projects);
+        if (!project || (c.kind === 'task' && !task)) return;
+        if (ev.currentTarget.getClientRects().length) ev.currentTarget.focus({preventScroll:true});
+        if (task) openTaskDialog(project, task); else openProjectDialog(project);
+      } }, icon('edit', 16)));
+    const btn = box.firstChild;
+    btn.setAttribute('aria-label', label);
+    btn.dataset.tip = label;
+    btn.disabled = !group.project || (c.kind === 'task' && !group.task);
+    return box;
+  }
+  let toggle = box.querySelector('button');
+  if (!toggle) {
+    toggle = h('button', { type: 'button', id: full ? 'drawer-notify-toggle' : 'chat-notify-toggle', role: 'switch',
+      onclick: () => updateGroupSetting(c) }, notificationTrack());
+    box.append(h('label', { class: 'hdr-field', for: toggle.id }, h('span', { class: 'hdr-cap', text: 'Notification' }), toggle));
+  }
+  toggle.className = 'mode-toggle';
+  toggle.setAttribute('aria-checked', String(!B.groupMentionsOnly(c, S.view)));
+  toggle.dataset.tip = notificationLabel(c);
+  toggle.setAttribute('aria-label', toggle.dataset.tip);
+  return box;
+}
+
 function renderMembers() {
   const state = memberDrawer;
   if (!state || !$('members-drawer').open) return;
@@ -407,7 +443,7 @@ function renderMembers() {
   const task = !!ctx.task, guest = S.role !== 'owner';
   const focus = document.activeElement;
   const body = $('members-body'), top = body.scrollTop;
-  if (mqPhone.matches) {
+  if (mqPhone.matches || guest) {
     const band = $('members-settings');
     if (state.settingsCid !== ctx.conv.id) {
       clearMemberSettings();
@@ -416,6 +452,8 @@ function renderMembers() {
     const controls = chatSettings(ctx.conv, ctx, band.firstElementChild, {full:true});
     if (!controls.parentElement) band.append(controls);
     band.hidden = false;
+  } else {
+    clearMemberSettings();
   }
   const mid = focus?.closest('[data-member-id]')?.dataset.memberId;
   const action = focus?.getAttribute('aria-label');
@@ -485,7 +523,7 @@ function renderMembers() {
   if (mqPhone.matches && !guest && Number.isInteger(revision)) {
     const admitted = people.map(p => agentById(p.id) || p).filter(a => a.status === 'admitted');
     const behind = admitted.filter(a => a.org_memory_read_revision !== revision).length;
-    if (behind) sections.push(h('button', {type:'button', class:'drawer-memory-summary', onclick:() => (typeof lazyOpenOrgMemory === 'function' ? lazyOpenOrgMemory() : openOrgMemory())},
+    if (behind) sections.push(h('button', {type:'button', class:'drawer-memory-summary ctl-face', onclick:() => (typeof lazyOpenOrgMemory === 'function' ? lazyOpenOrgMemory() : openOrgMemory())},
       h('span', {text:`SPQR memory r${revision}: ${behind} of ${admitted.length} not confirmed`}), h('span', {text:'Open ›'})));
   }
   if (lead && lead.id !== owner?.id) sections.push(heading(task ? 'Leader' : 'Project manager'), drawerPerson(state,ctx,lead));
@@ -590,7 +628,7 @@ function renderMembers() {
   }
   if (!guest && guestFaces.length) {
     sections.push(h('div', { class: 'drawer-footer-link' },
-      h('button', { type: 'button', class: 'quiet', onclick: () => {
+      h('button', { type: 'button', class: 'quiet ctl-face', onclick: () => {
         state.navigating = true;
         $('members-drawer').close();
         setTab('guests');
@@ -989,4 +1027,451 @@ function mountChatNotification(prefix, record, opener) {
       return { only: !(task && conflictTask) && snapshot() === original, apply: () => updateGroupSetting(c, mode) };
     },
   };
+}
+
+// --- Task #395: Group header actions menu, desktop hover submenu controller & mobile inline sheet ---
+const groupWidgetCounts = new Map();
+let groupOvState = null;
+let groupOvBound = false;
+
+window.invalidateGroupWidgetCount = function (cid) {
+  if (cid == null) groupWidgetCounts.clear();
+  else groupWidgetCounts.delete(Number(cid));
+};
+
+function knownLiveWidgetCount(cid) {
+  const id = Number(cid);
+  const cached = groupWidgetCounts.get(id);
+  if (cached && cached.sess === widgetSession && cached.acct === audioAccountGen) return cached.count;
+  const seen = new Set();
+  if (S.msgsConvId === id && Array.isArray(S.msgs)) {
+    for (const m of S.msgs) {
+      if (m?.widget && m.widget.mode === 'live' && !m.widget.ended) seen.add(Number(m.id));
+    }
+  }
+  const rts = widgetsUI?.getRuntimes?.();
+  if (Array.isArray(rts)) {
+    for (const rt of rts) {
+      if (rt && Number(rt.convId) === id && !rt.ended) seen.add(Number(rt.mid));
+    }
+  }
+  return seen.size;
+}
+
+function setLiveWidgetCount(cid, count) {
+  const id = Number(cid), n = Math.max(0, Number(count) || 0);
+  groupWidgetCounts.set(id, { count: n, sess: widgetSession, acct: audioAccountGen });
+  const pill = $('conv-overflow-menu')?.querySelector('[data-act="widgets"] .ctx-count');
+  if (pill && S.convOverflowMenu?.convId === id) {
+    pill.textContent = n > 0 ? String(n) : '';
+    pill.hidden = n <= 0;
+  }
+}
+
+function buildCompactWidgetTile(mid, label) {
+  const pin = atriumUI?.getState?.().layout?.items?.find((x) => !x.hidden && Number(x.widget_message_id) === Number(mid));
+  const LA = window.LyraAtrium;
+  const fallback = () => h('span', { class: 'lw-sub-tile is-default', 'aria-hidden': 'true' }, icon('widget', 13));
+  if (!pin || !LA || typeof LA.parseIconRef !== 'function') return fallback();
+  const info = LA.parseIconRef(pin.icon_ref, mid, label, pin.icon_fit || null);
+  if (info?.kind === 'custom' && typeof info.url === 'string') {
+    const img = h('img', { src: info.url, alt: '', decoding: 'async', draggable: 'false' });
+    const tile = h('span', { class: 'lw-sub-tile is-custom', 'aria-hidden': 'true' }, img);
+    img.addEventListener('error', () => { tile.replaceWith(fallback()); }, { once: true });
+    return tile;
+  }
+  const glyph = (LA.GLYPHS && LA.GLYPHS[info?.glyph]) || (LA.GLYPHS && LA.GLYPHS.spark);
+  if (!glyph) return fallback();
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '13');
+  svg.setAttribute('height', '13');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2.2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const [tag, attrs] of glyph) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    svg.append(node);
+  }
+  return h('span', { class: 'lw-sub-tile', 'data-tone': info?.tone || 'graphite', 'aria-hidden': 'true' }, svg);
+}
+
+function compactWidgetState(w) {
+  const rt = widgetsUI?.getRuntime?.(w.message_id);
+  if (w.ended) return { label: 'Ended', cls: 'ended' };
+  if (rt && rt.minimized) return { label: 'Minimized', cls: 'min' };
+  if (rt) return { label: 'Floating', cls: 'float' };
+  return { label: 'Live', cls: 'live' };
+}
+
+function pointInTri(p, a, b, c) {
+  const sign = (p1, p2, p3) => (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y);
+  const d1 = sign(p, a, b), d2 = sign(p, b, c), d3 = sign(p, c, a);
+  const hasNeg = (d1 < 0) || (d2 < 0) || (d3 < 0);
+  const hasPos = (d1 > 0) || (d2 > 0) || (d3 > 0);
+  return !(hasNeg && hasPos);
+}
+
+function clearGroupOvTimers(st) {
+  if (!st) return;
+  if (st.openTimer) { clearTimeout(st.openTimer); st.openTimer = 0; }
+  if (st.closeTimer) { clearTimeout(st.closeTimer); st.closeTimer = 0; }
+  if (st.onMove) { document.removeEventListener('pointermove', st.onMove, true); st.onMove = null; }
+}
+
+window.cleanupGroupOverflowMenu = function () {
+  const st = groupOvState;
+  groupOvState = null;
+  if (st) {
+    if (st.subPending) { st.subPending = false; liveMenuReq++; }
+    clearGroupOvTimers(st);
+    if (st.abort) { try { st.abort.abort(); } catch (_e) {} st.abort = null; }
+    if (st.scrim) { st.scrim.remove(); st.scrim = null; }
+  }
+  const menu = $('conv-overflow-menu');
+  if (menu) {
+    menu.classList.remove('conv-actions-menu', 'is-sheet');
+    menu.style.left = '';
+    menu.style.top = '';
+    menu.setAttribute('aria-label', 'Chat actions');
+  }
+};
+
+function bindGroupOvGlobalListeners() {
+  if (groupOvBound) return;
+  const menu = $('conv-overflow-menu');
+  if (!menu) return;
+  groupOvBound = true;
+  menu.addEventListener('keydown', (ev) => {
+    if (menu.hidden || !menu.classList.contains('conv-actions-menu') || menu.classList.contains('is-sheet')) return;
+    const subOpen = !!(widgetsUI?.isLiveListSubmenu?.() || groupOvState?.subPending);
+    if (!subOpen) return;
+    if (ev.key === 'Escape' || (ev.key === 'ArrowLeft' && ev.target.closest?.('[data-act="widgets"]'))) {
+      ev.preventDefault(); ev.stopPropagation();
+      if (groupOvState) { clearGroupOvTimers(groupOvState); groupOvState.subPending = false; }
+      liveMenuReq++;
+      if (widgetsUI?.isLiveListSubmenu?.()) widgetsUI.closeLiveListMenu(false);
+      menu.querySelector('[data-act="widgets"]')?.focus({ preventScroll: true });
+    }
+  }, true);
+  menu.addEventListener('focusin', (ev) => {
+    if (menu.hidden || !menu.classList.contains('conv-actions-menu') || menu.classList.contains('is-sheet')) return;
+    if (!groupOvState || ev.target.closest?.('[data-act="widgets"]')) return;
+    clearGroupOvTimers(groupOvState);
+    if (groupOvState.subPending) { groupOvState.subPending = false; liveMenuReq++; }
+    if (widgetsUI?.isLiveListSubmenu?.()) { liveMenuReq++; widgetsUI.closeLiveListMenu(false); }
+  });
+}
+
+function openGroupOverflowMenu(anchor, opts) {
+  const c = S.conv;
+  if (!c || !B.isGroup(c) || !anchor?.getBoundingClientRect) return;
+  const menu = $('conv-overflow-menu');
+  if (!menu) return;
+  bindGroupOvGlobalListeners();
+  closeTransientMenusForZoom();
+  const g = groupInfo() || { project: null, task: null };
+  const kind = c.kind, thread = !!(g.task && isThread(g.task)), guest = isGuest();
+  const sheet = isPhoneViewport();
+  const count = knownLiveWidgetCount(c.id);
+  const idNum = thread || g.task ? g.task.id : (g.project?.id ?? c.project_id);
+  const kindWord = thread ? 'Thread' : kind === 'task' ? 'Task' : 'Project';
+  const headText = idNum != null ? `${convTitle(c)} · ${kindWord} #${idNum}` : `${convTitle(c)} · ${kindWord}`;
+
+  clear(menu);
+  menu.classList.add('conv-actions-menu');
+  menu.classList.toggle('is-sheet', sheet);
+  menu.setAttribute('aria-label', 'Chat options');
+  const st = groupOvState = {
+    cid: c.id, anchor, sheet, openTimer: 0, closeTimer: 0, onMove: null,
+    leavePt: null, lastRowPt: null, abort: null, scrim: null, seq: 0, expanded: false, subPending: false,
+    sess: widgetSession, acct: audioAccountGen,
+  };
+  S.convOverflowMenu = { convId: c.id, anchor, fromFace: !!opts?.fromFace, sheet };
+  anchor.setAttribute('aria-expanded', 'true');
+  if (anchor.classList.contains('task-badge-btn')) anchor.setAttribute('aria-controls', 'conv-overflow-menu');
+
+  menu.append(h('div', { class: 'ctx-head', role: 'none', text: headText }));
+
+  const mkRow = (act, icoName, label, attrs, extraKids) =>
+    h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': act, ...attrs },
+      h('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, icon(icoName, 15)),
+      h('span', { class: 'ctx-label', text: label }),
+      ...(extraKids || []));
+
+  if (!guest) {
+    const editLabel = thread ? 'Edit thread…' : kind === 'task' ? 'Edit task…' : 'Edit project…';
+    const editUnavailable = !g.project || (kind === 'task' && !g.task);
+    menu.append(mkRow('edit', 'edit', editLabel, {
+      'aria-disabled': editUnavailable ? 'true' : null,
+      onclick: (ev) => {
+        if (editUnavailable) { ev.preventDefault(); ev.stopPropagation(); return; }
+        const a = S.convOverflowMenu?.anchor || anchor;
+        const { project, task } = B.groupContext(c, S.board.projects);
+        if (!project || (c.kind === 'task' && !task)) return;
+        closeConvOverflowMenu(false);
+        if (a?.isConnected && a.getClientRects().length) a.focus({ preventScroll: true });
+        if (task) openTaskDialog(project, task); else openProjectDialog(project);
+      },
+    }));
+    const pkUnavailable = !g.project;
+    menu.append(mkRow('project-knowledge', 'book', 'Project knowledge', {
+      'aria-disabled': pkUnavailable ? 'true' : null,
+      onclick: (ev) => {
+        if (pkUnavailable) { ev.preventDefault(); ev.stopPropagation(); return; }
+        const a = S.convOverflowMenu?.anchor || anchor;
+        const pid = g.project.id;
+        closeConvOverflowMenu(false);
+        lazyOpenProjectKnowledge(pid, a);
+      },
+    }));
+  } else {
+    const allMsgs = !B.groupMentionsOnly(c, S.view);
+    menu.append(h('button', {
+      type: 'button', role: 'menuitemcheckbox', 'aria-checked': String(allMsgs),
+      class: 'ctx-item' + (allMsgs ? ' is-active' : ''), 'data-act': 'notifications',
+      onclick: () => updateGroupSetting(c),
+    }, ctxIcon('check', { active: allMsgs }), h('span', { class: 'ctx-label', text: 'Notifications' })));
+  }
+
+  const countPill = h('span', { class: 'ctx-count tnum', hidden: count <= 0, text: count > 0 ? String(count) : '' });
+  const chev = h('span', { class: 'ctx-chev', 'aria-hidden': 'true', text: '▸' });
+  const widgetsRow = mkRow('widgets', 'widget', 'Widgets', {
+    'aria-haspopup': sheet ? null : 'menu',
+    'aria-expanded': 'false',
+    'aria-controls': sheet ? 'conv-ov-widgets-list' : 'lw-widgets-submenu',
+    'aria-keyshortcuts': 'W',
+  }, [countPill, chev]);
+  menu.append(widgetsRow);
+
+  if (sheet) {
+    const inlineList = h('div', { id: 'conv-ov-widgets-list', class: 'conv-ov-inline-widgets', role: 'group', 'aria-label': 'Widgets in this chat', hidden: true });
+    menu.append(inlineList);
+
+    const loadInlineWidgets = async () => {
+      if (groupOvState !== st) return;
+      const seq = ++st.seq;
+      if (st.abort) { try { st.abort.abort(); } catch (_e) {} }
+      const ctl = new AbortController();
+      st.abort = ctl;
+      inlineList.setAttribute('aria-busy', 'true');
+      inlineList.replaceChildren(
+        h('button', { type: 'button', role: 'menuitem', class: 'ctx-item lw-sub-loading', 'aria-disabled': 'true' },
+          h('span', { class: 'lw-sub-spin', 'aria-hidden': 'true' }),
+          h('span', { text: 'Loading widgets…' })));
+      try {
+        const res = await api('GET', `/api/v1/conversations/${c.id}/widgets?page=1&limit=5&mode=live&active=1`, undefined, {}, { signal: ctl.signal });
+        if (groupOvState !== st || seq !== st.seq || widgetSession !== st.sess || audioAccountGen !== st.acct) return;
+        const list = Array.isArray(res?.widgets) ? res.widgets.slice(0, 5) : [];
+        const total = Math.max(list.length, Number(res?.total_count) || 0);
+        setLiveWidgetCount(c.id, total);
+        inlineList.removeAttribute('aria-busy');
+        const kids = [];
+        if (!list.length) {
+          kids.push(h('div', { class: 'lw-sub-empty', role: 'menuitem', 'aria-disabled': 'true' },
+            h('span', { class: 'lw-sub-empty-title', text: 'No widgets in this chat yet' }),
+            h('span', { class: 'lw-sub-empty-sub', text: 'Widgets sent here will appear in this list.' })));
+        } else {
+          for (const w of list) {
+            const label = String(w.display_name || w.custom_name || w.title || ('Widget #' + w.message_id)).trim();
+            const wst = compactWidgetState(w);
+            kids.push(h('button', {
+              type: 'button', role: 'menuitem', class: 'ctx-item lw-sub-item', 'data-mid': String(w.message_id),
+              onclick: () => {
+                const a = S.convOverflowMenu?.anchor || anchor;
+                closeConvOverflowMenu(false);
+                if (w.ended) jumpToMessage(w.message_id, { convId: w.conversation_id || c.id });
+                else floatWidgetById(w.message_id, { convId: w.conversation_id || c.id, title: label, triggerEl: a, focus: true });
+              },
+            }, buildCompactWidgetTile(w.message_id, label),
+              h('span', { class: 'lw-sub-name', text: label }),
+              h('span', { class: 'lw-sub-state is-' + wst.cls }, h('span', { text: wst.label }), h('span', { class: 'lw-sub-dot', 'aria-hidden': 'true' }))));
+          }
+        }
+        kids.push(h('button', {
+          type: 'button', role: 'menuitem', class: 'ctx-item lw-sub-all is-sheet-all', 'data-act': 'all-widgets',
+          onclick: () => {
+            const a = S.convOverflowMenu?.anchor || anchor;
+            closeConvOverflowMenu(false);
+            openLiveWidgets(a, c.id, { triggerEl: a });
+          },
+        }, h('span', { text: total > 5 ? `All live widgets (${total})…` : 'All live widgets' })));
+        inlineList.replaceChildren(...kids);
+      } catch (err) {
+        if (groupOvState !== st || seq !== st.seq || err?.name === 'AbortError') return;
+        inlineList.removeAttribute('aria-busy');
+        inlineList.replaceChildren(
+          h('button', { type: 'button', role: 'menuitem', class: 'ctx-item lw-sub-err-msg', 'aria-disabled': 'true', text: "Couldn't load widgets" }),
+          h('button', {
+            type: 'button', role: 'menuitem', class: 'ctx-item lw-sub-retry', 'data-act': 'retry',
+            onclick: () => { loadInlineWidgets(); },
+          }, h('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, icon('rotateCcw', 14)),
+            h('span', { text: 'Retry loading widgets' })));
+      } finally {
+        if (st.abort === ctl) st.abort = null;
+      }
+    };
+
+    widgetsRow.onclick = (ev) => {
+      ev.stopPropagation();
+      st.expanded = !st.expanded;
+      widgetsRow.setAttribute('aria-expanded', String(st.expanded));
+      chev.textContent = st.expanded ? '▾' : '▸';
+      inlineList.hidden = !st.expanded;
+      if (st.expanded) loadInlineWidgets();
+      else {
+        st.seq++;
+        if (st.abort) { try { st.abort.abort(); } catch (_e) {} st.abort = null; }
+        inlineList.removeAttribute('aria-busy');
+      }
+    };
+
+    const scrim = h('div', {
+      id: 'conv-ov-scrim', class: 'conv-ov-scrim',
+      onclick: (ev) => { ev.preventDefault(); ev.stopPropagation(); closeConvOverflowMenu(true); },
+    });
+    menu.before(scrim);
+    st.scrim = scrim;
+    menu.style.left = '';
+    menu.style.top = '';
+    menu.hidden = false;
+  } else {
+    const showSubmenu = (focusOnLoad) => {
+      if (groupOvState !== st) return;
+      clearGroupOvTimers(st);
+      if (widgetsUI?.isLiveListSubmenu?.()) {
+        st.subPending = false;
+        if (focusOnLoad) widgetsUI.focusLiveListSubmenu?.();
+        return;
+      }
+      st.subPending = true;
+      openLiveWidgets(widgetsRow, c.id, {
+        submenu: true, parentMenu: menu, parentAnchor: anchor, focusOnLoad: !!focusOnLoad,
+        onCount: (n) => { if (groupOvState === st) st.subPending = false; setLiveWidgetCount(c.id, n); },
+        onReturnToParent: () => { if (widgetsRow.isConnected) widgetsRow.focus({ preventScroll: true }); },
+        onCloseAll: (rf) => closeConvOverflowMenu(rf),
+        onSubmenuEnter: () => {
+          if (groupOvState !== st) return;
+          st.subPending = false;
+          if (st.closeTimer) { clearTimeout(st.closeTimer); st.closeTimer = 0; }
+        },
+        onSubmenuLeave: () => { if (groupOvState === st) scheduleCloseSub(); },
+      });
+    };
+
+    const dismissSubmenu = () => {
+      const sub = $('lw-widgets-submenu');
+      const hadFocus = !!(sub && sub.contains(document.activeElement));
+      if (st.subPending) { st.subPending = false; liveMenuReq++; }
+      if (widgetsUI?.isLiveListSubmenu?.()) { liveMenuReq++; widgetsUI.closeLiveListMenu(false); }
+      if (hadFocus && widgetsRow.isConnected && !menu.hidden) widgetsRow.focus({ preventScroll: true });
+    };
+
+    const scheduleCloseSub = () => {
+      if (st.closeTimer) clearTimeout(st.closeTimer);
+      st.closeTimer = setTimeout(() => {
+        st.closeTimer = 0;
+        if (groupOvState !== st) return;
+        const sub = $('lw-widgets-submenu');
+        if (sub && sub.matches(':hover')) return;
+        if (widgetsRow.matches(':hover')) return;
+        dismissSubmenu();
+        if (st.onMove) { document.removeEventListener('pointermove', st.onMove, true); st.onMove = null; }
+      }, 280);
+    };
+
+    const watchSafeTriangle = (leavePt) => {
+      if (st.onMove) document.removeEventListener('pointermove', st.onMove, true);
+      st.leavePt = leavePt;
+      st.onMove = (me) => {
+        if (groupOvState !== st) return;
+        const sub = $('lw-widgets-submenu');
+        if (!sub) { document.removeEventListener('pointermove', st.onMove, true); st.onMove = null; return; }
+        const pt = { x: me.clientX, y: me.clientY };
+        if (sub.contains(me.target) || widgetsRow.contains(me.target)) {
+          if (st.closeTimer) { clearTimeout(st.closeTimer); st.closeTimer = 0; }
+          return;
+        }
+        const sr = sub.getBoundingClientRect();
+        const isLeft = sub.dataset.side === 'left';
+        const c1 = { x: isLeft ? sr.right : sr.left, y: sr.top - 12 };
+        const c2 = { x: isLeft ? sr.right : sr.left, y: sr.bottom + 12 };
+        if (pointInTri(pt, st.leavePt, c1, c2)) {
+          if (st.closeTimer) clearTimeout(st.closeTimer);
+          st.closeTimer = setTimeout(() => {
+            st.closeTimer = 0;
+            if (groupOvState === st && !sub.matches(':hover') && !widgetsRow.matches(':hover')) {
+              dismissSubmenu();
+              if (st.onMove) { document.removeEventListener('pointermove', st.onMove, true); st.onMove = null; }
+            }
+          }, 280);
+        } else if (!st.closeTimer) {
+          scheduleCloseSub();
+        }
+      };
+      document.addEventListener('pointermove', st.onMove, true);
+    };
+
+    widgetsRow.addEventListener('pointerenter', (ev) => {
+      if (ev.pointerType === 'touch' || groupOvState !== st) return;
+      if (st.closeTimer) { clearTimeout(st.closeTimer); st.closeTimer = 0; }
+      if (st.onMove) { document.removeEventListener('pointermove', st.onMove, true); st.onMove = null; }
+      if (widgetsUI?.isLiveListSubmenu?.()) return;
+      if (st.openTimer) clearTimeout(st.openTimer);
+      st.openTimer = setTimeout(() => { st.openTimer = 0; showSubmenu(false); }, 150);
+    });
+    widgetsRow.addEventListener('pointermove', (ev) => {
+      if (ev.pointerType === 'touch' || groupOvState !== st) return;
+      st.lastRowPt = { x: ev.clientX, y: ev.clientY };
+    });
+    widgetsRow.addEventListener('pointerleave', (ev) => {
+      if (ev.pointerType === 'touch' || groupOvState !== st) return;
+      if (st.openTimer) { clearTimeout(st.openTimer); st.openTimer = 0; }
+      if (widgetsUI?.isLiveListSubmenu?.()) {
+        watchSafeTriangle(st.lastRowPt || { x: ev.clientX, y: ev.clientY });
+        scheduleCloseSub();
+      } else if (st.subPending) {
+        st.subPending = false;
+        liveMenuReq++;
+      }
+    });
+    for (const item of menu.querySelectorAll('.ctx-item')) {
+      if (item === widgetsRow) continue;
+      item.addEventListener('pointerenter', (ev) => {
+        if (ev.pointerType === 'touch' || groupOvState !== st) return;
+        const sub = $('lw-widgets-submenu');
+        if (sub && st.leavePt) {
+          const sr = sub.getBoundingClientRect();
+          const isLeft = sub.dataset.side === 'left';
+          const c1 = { x: isLeft ? sr.right : sr.left, y: sr.top - 12 };
+          const c2 = { x: isLeft ? sr.right : sr.left, y: sr.bottom + 12 };
+          if (pointInTri({ x: ev.clientX, y: ev.clientY }, st.leavePt, c1, c2)) return;
+        }
+        clearGroupOvTimers(st);
+        dismissSubmenu();
+      });
+    }
+    widgetsRow.onclick = (ev) => { ev.stopPropagation(); showSubmenu(true); };
+    widgetsRow.addEventListener('keydown', (ev) => {
+      if (ev.key === 'ArrowRight' || ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault(); ev.stopPropagation();
+        showSubmenu(true);
+      }
+    });
+
+    if (opts?.point && Number.isFinite(opts.point.x) && Number.isFinite(opts.point.y)) {
+      menu.hidden = false;
+      const w = menu.offsetWidth || 236, hgt = menu.offsetHeight || 120;
+      menu.style.left = Math.max(8, Math.min(opts.point.x, window.innerWidth - w - 8)) + 'px';
+      menu.style.top = Math.max(8, Math.min(opts.point.y, window.innerHeight - hgt - 8)) + 'px';
+    } else {
+      placeAnchoredMenu(menu, anchor, false, 6);
+    }
+  }
+  const first = menu.querySelector('[role="menuitem"]:not([disabled]), [role="menuitemcheckbox"]:not([disabled])');
+  if (first) first.focus({ preventScroll: true });
 }

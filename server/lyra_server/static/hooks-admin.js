@@ -10,7 +10,7 @@
     forbid_terms: 'Forbidden terms',
   };
   const actions = { warn: 'Warn', repair_or_mark: 'Repair or mark', hard_block: 'Hard block' };
-  const button = (text, onclick) => h('button', { type: 'button', class: 'ghost', onclick }, text);
+  const button = (text, onclick) => h('button', { type: 'button', class: 'ghost ctl-face', onclick }, text);
   const label = (text, control) => h('label', {}, text, control);
   const check = (name, checked) => h('input', { type: 'checkbox', name, checked });
   function select(name, entries, value) {
@@ -28,7 +28,7 @@
     const body = h('div', { class: 'hooks-body' });
     const dialog = h('dialog', { class: 'hooks-dialog', 'aria-labelledby': 'hooks-title' },
       h('header', {}, h('h2', { id: 'hooks-title', class: 'pane-title' }, 'Policy hooks'),
-        h('button', { type: 'button', class: 'icon-btn hooks-close', 'aria-label': 'Close policy hooks',
+        h('button', { type: 'button', class: 'icon-btn hooks-close ctl-face is-icon', 'aria-label': 'Close policy hooks',
           'data-tip': 'Close', onclick: () => dialog.close() }, '×')), body);
     const trigger = document.activeElement;
     const session = S.session;
@@ -105,7 +105,7 @@
       hosts.addEventListener('change', updateFields);
       updateFields();
       const feedback = h('p', { role: 'alert', class: 'error' });
-      const save = h('button', { type: 'submit', class: 'primary' }, 'Save rule');
+      const save = h('button', { type: 'submit', class: 'primary ctl-face' }, 'Save rule');
       const controls = h('div', { class: 'hooks-actions' }, save, button('Cancel', load));
       const form = h('form', {}, h('h3', {}, rule ? 'Edit rule' : 'New rule'), label('Rule name', name),
         label('Rule type', kind), h('div', { class: 'hooks-pair' }, label('Scope', project), label('Action', action)),
@@ -154,7 +154,7 @@
       const comment = check('comment', false);
       const awaiting = check('awaiting_owner', false);
       const result = h('div', { class: 'hooks-result', role: 'status' });
-      const submit = h('button', { type: 'submit', class: 'primary' }, 'Test message');
+      const submit = h('button', { type: 'submit', class: 'primary ctl-face' }, 'Test message');
       const form = h('form', {}, label('Sample message', sample), label('Chat kind', chat), label('Project', project),
         label('Comment', comment), label('Awaiting Owner', awaiting), submit, result);
       form.addEventListener('submit', async ev => {

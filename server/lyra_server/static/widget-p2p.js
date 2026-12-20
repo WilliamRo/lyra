@@ -13,11 +13,14 @@
   var HEADER_BYTES = 16;
   var MAX_DATA_PAYLOAD = MAX_DATA_FRAME - HEADER_BYTES;
   var CONTROL_MAX_BYTES = 4096;
-  var SETUP_TIMEOUT_MS = 20000;
+  var SETUP_TIMEOUT_MS = 24000;
+  var DIRECT_GATHER_TIMEOUT_MS = 8000;
+  var DIRECT_CONNECT_TIMEOUT_MS = 8000;
   var STALL_TIMEOUT_MS = 30000;
   var BUFFERED_HIGH_WATER = 1048576;     // 1 MiB
   var BUFFERED_LOW_WATER = 262144;       // 256 KiB
   var MAX_ICE_URLS = 8;
+  var MAX_TURN_URLS = 4;
   var MAX_SDP_BYTES = 16384;
   var MAX_CANDIDATE_BYTES = 1024;
   var MAX_CANDIDATES = 50;
@@ -59,8 +62,18 @@
   };
   var ALLOWED_SDP_CAND_TYPES = { host: true, srflx: true };
   var ALLOWED_LIVE_CAND_TYPES = { host: true, srflx: true, prflx: true };
+  var RELAY_ELIGIBLE_REASONS = { ice_failed: true, ice_timeout: true };
+  var VIEWER_SIGNAL_REASONS = {
+    ice_failed: true, ice_timeout: true, dtls_failed: true, answer_timeout: true,
+    setup_timeout: true, stall_timeout: true, integrity_failed: true, invalid_mp4: true,
+    bad_offer_sdp: true, bad_answer_sdp: true, unexpected_channel: true, protocol_error: true,
+    data_error: true, pair_non_direct: true, relay_or_unknown_pair: true, viewer_cancelled: true,
+    source_rejected: true, source_offline: true, restart: true, retry: true,
+    denied: true, session_failed: true, transfer_aborted: true, sender_cancelled: true,
+  };
   var SHA256_RE = /^[0-9a-f]{64}$/;
   var STUN_URL_RE = /^stuns?:(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::([1-9][0-9]{0,4}))?$/i;
+  var TURN_URL_RE = /^(turns?):(\[[0-9a-fA-F:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::([1-9][0-9]{0,4}))?(?:\?transport=(udp|tcp))?$/i;
   var MDNS_UUID4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.local$/i;
   var IPV4_RE = /^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$/;
   var IPV6_RE = /^[0-9a-fA-F:]+$/;
@@ -755,18 +768,286 @@
   }
 
   // ---- Direct-path ICE & SDP enforcement ------------------------------------------------------
+  // Explicit RFC 6890 special-purpose + multicast blocks matching widget_audio.py and lyra_audio_sender.py.
+  var IPV4_NON_PUBLIC_NETS = [
+    [0x00000000, 0xff000000], // 0.0.0.0/8
+    [0x0a000000, 0xff000000], // RFC 1918 class A /8
+    [0x64400000, 0xffc00000], // RFC 6598 CGNAT /10
+    [0x7f000000, 0xff000000], // 127.0.0.0/8
+    [0xa9fe0000, 0xffff0000], // 169.254.0.0/16
+    [0xac100000, 0xfff00000], // RFC 1918 class B /12
+    [0xc0000000, 0xffffff00], // 192.0.0.0/24
+    [0xc0000200, 0xffffff00], // 192.0.2.0/24
+    [0xc0a80000, 0xffff0000], // RFC 1918 class C /16
+    [0xc6120000, 0xfffe0000], // 198.18.0.0/15
+    [0xc6336400, 0xffffff00], // 198.51.100.0/24
+    [0xcb007100, 0xffffff00], // 203.0.113.0/24
+    [0xe0000000, 0xf0000000], // 224.0.0.0/4 (multicast)
+    [0xf0000000, 0xf0000000], // 240.0.0.0/4
+  ];
+  var IPV6_GUA_NET = [[0x2000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000], 3];
+  var IPV6_NON_PUBLIC_NETS = [
+    [[0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000], 128], // ::/128
+    [[0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0001], 128], // ::1/128
+    [[0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0xffff, 0x0000, 0x0000], 96],  // ::ffff:0:0/96
+    [[0x0064, 0xff9b, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000], 96],  // 64:ff9b::/96
+    [[0x0064, 0xff9b, 0x0001, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000], 48],  // 64:ff9b:1::/48
+    [[0x0100, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000], 64],  // 100::/64
+    [[0x2001, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000], 23],  // 2001::/23
+    [[0x2001, 0x0db8, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000], 32],  // 2001:db8::/32
+    [[0x2002, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000], 16],  // 2002::/16
+    [[0x3fff, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000], 20],  // 3fff::/20 (RFC 9637)
+    [[0x5f00, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000], 16],  // 5f00::/16 (RFC 9602)
+    [[0xfc00, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000], 7],   // fc00::/7
+    [[0xfe80, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000], 10],  // fe80::/10
+    [[0xff00, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000], 8],   // ff00::/8
+  ];
+
+  function parseIpv4Octets(addr) {
+    if (typeof addr !== 'string' || !IPV4_RE.test(addr)) return null;
+    var parts = addr.split('.');
+    return [Number(parts[0]), Number(parts[1]), Number(parts[2]), Number(parts[3])];
+  }
+
+  function parseIpv6Hextets(addr) {
+    if (typeof addr !== 'string' || !addr || addr.length > 64 || addr.indexOf(':') < 0 || addr.indexOf('%') >= 0) return null;
+    var halves = addr.split('::');
+    if (halves.length > 2) return null;
+    function parseSide(side, allowV4Tail) {
+      if (!side) return [];
+      var toks = side.split(':');
+      var out = [];
+      for (var i = 0; i < toks.length; i++) {
+        var t = toks[i];
+        if (!t) return null;
+        if (t.indexOf('.') >= 0) {
+          if (!allowV4Tail || i !== toks.length - 1) return null;
+          var octs = parseIpv4Octets(t);
+          if (!octs) return null;
+          out.push((octs[0] << 8) | octs[1]);
+          out.push((octs[2] << 8) | octs[3]);
+        } else {
+          if (!/^[0-9a-fA-F]{1,4}$/.test(t)) return null;
+          out.push(parseInt(t, 16));
+        }
+      }
+      return out;
+    }
+    var left = parseSide(halves[0], halves.length === 1);
+    var right = halves.length === 2 ? parseSide(halves[1], true) : [];
+    if (!left || !right) return null;
+    if (halves.length === 1) {
+      return left.length === 8 ? left : null;
+    }
+    var zeros = 8 - (left.length + right.length);
+    if (zeros < 1) return null;
+    var res = left.slice();
+    for (var z = 0; z < zeros; z++) res.push(0);
+    for (var r = 0; r < right.length; r++) res.push(right[r]);
+    return res.length === 8 ? res : null;
+  }
+
+  function matchIpv6Prefix(hextets, prefix, bits) {
+    var rem = bits;
+    for (var i = 0; i < 8 && rem > 0; i++) {
+      if (rem >= 16) {
+        if (hextets[i] !== prefix[i]) return false;
+        rem -= 16;
+      } else {
+        var mask = (0xffff << (16 - rem)) & 0xffff;
+        if ((hextets[i] & mask) !== (prefix[i] & mask)) return false;
+        rem = 0;
+      }
+    }
+    return true;
+  }
+
+  function isIpAddressOrScoped(addr) {
+    if (typeof addr !== 'string' || !addr) return false;
+    if (parseIpv4Octets(addr)) return true;
+    var pct = addr.indexOf('%');
+    var base = pct >= 0 ? addr.slice(0, pct) : addr;
+    return !!parseIpv6Hextets(base);
+  }
+
+  function isPublicUnicastIp(addr) {
+    var octs = parseIpv4Octets(addr);
+    if (octs) {
+      var v4 = (((octs[0] << 24) | (octs[1] << 16) | (octs[2] << 8) | octs[3]) >>> 0);
+      for (var i = 0; i < IPV4_NON_PUBLIC_NETS.length; i++) {
+        var net = IPV4_NON_PUBLIC_NETS[i];
+        if (((v4 & net[1]) >>> 0) === net[0]) return false;
+      }
+      return true;
+    }
+    var hextets = parseIpv6Hextets(addr);
+    if (!hextets) return false;
+    if (!matchIpv6Prefix(hextets, IPV6_GUA_NET[0], IPV6_GUA_NET[1])) return false;
+    for (var j = 0; j < IPV6_NON_PUBLIC_NETS.length; j++) {
+      var n6 = IPV6_NON_PUBLIC_NETS[j];
+      if (matchIpv6Prefix(hextets, n6[0], n6[1])) return false;
+    }
+    return true;
+  }
+
+  function isIpv4MappedHextets(h) {
+    return h && h.length === 8 && h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff;
+  }
+
+  function formatIpv6Canonical(h) {
+    var bestStart = -1, bestLen = 0, curStart = -1, curLen = 0;
+    for (var i = 0; i < 8; i++) {
+      if (h[i] === 0) {
+        if (curStart < 0) { curStart = i; curLen = 1; }
+        else curLen++;
+        if (curLen > bestLen) { bestStart = curStart; bestLen = curLen; }
+      } else {
+        curStart = -1; curLen = 0;
+      }
+    }
+    if (bestLen < 2) bestStart = -1;
+    var parts = [];
+    for (var j = 0; j < 8; j++) {
+      if (j === bestStart) {
+        parts.push('');
+        if (j === 0) parts.push('');
+        j += bestLen - 1;
+        if (j === 7) parts.push('');
+      } else {
+        parts.push(h[j].toString(16));
+      }
+    }
+    return parts.join(':');
+  }
+
+  function canonicalIp(addr, rejectIpv4Mapped) {
+    if (typeof addr !== 'string' || !addr) return null;
+    var trimmed = addr.trim();
+    var octs = parseIpv4Octets(trimmed);
+    if (octs) return octs.join('.');
+    var hextets = parseIpv6Hextets(trimmed);
+    if (!hextets) return null;
+    if (rejectIpv4Mapped && isIpv4MappedHextets(hextets)) return null;
+    return formatIpv6Canonical(hextets);
+  }
+
+  function normalizeRelayIpSet(list) {
+    var out = new Set();
+    if (!list) return out;
+    var arr = list instanceof Set ? Array.from(list) : (Array.isArray(list) ? list : []);
+    for (var i = 0; i < arr.length && out.size < MAX_TURN_URLS; i++) {
+      var c = canonicalIp(arr[i], true);
+      if (c) out.add(c);
+    }
+    return out;
+  }
+
   function isValidAddress(addr) {
     if (typeof addr !== 'string' || !addr || addr.length > 128) return false;
     if (IPV4_RE.test(addr)) return true;
     if (MDNS_UUID4_RE.test(addr)) return true;
-    if (addr.indexOf(':') >= 0 && IPV6_RE.test(addr)) {
-      // Basic IPv6 structural sanity check (avoid matching bare words or colons).
-      var parts = addr.split('::');
-      if (parts.length > 2) return false;
-      var groups = addr.split(':').filter(Boolean);
-      return groups.length >= 1 && groups.length <= 8 && groups.every(function (g) { return g.length <= 4; });
+    return !!parseIpv6Hextets(addr);
+  }
+
+  function sanitizeOfferSdp(sdp, opts) {
+    if (typeof sdp !== 'string' || !sdp) return sdp;
+    if (sdp.replace(/\r\n/g, '\n').indexOf('\r') >= 0) return sdp;
+    var relayMode = !!(opts && opts.mode === 'relay_fallback');
+    var hadTrailing = /\r?\n$/.test(sdp);
+    var lines = sdp.replace(/\r\n/g, '\n').split('\n');
+    if (hadTrailing && lines.length && lines[lines.length - 1] === '') lines.pop();
+    var out = [];
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i];
+      var cm = /^c=IN (IP4|IP6) \S+$/.exec(ln);
+      if (cm) {
+        out.push(cm[1] === 'IP4' ? 'c=IN IP4 0.0.0.0' : 'c=IN IP6 ::');
+        continue;
+      }
+      if (ln.indexOf('a=candidate:') === 0) {
+        var val = ln.slice('a=candidate:'.length);
+        if (/[\t\v\f]/.test(val)) { out.push(ln); continue; }
+        var parts = val.split(' ');
+        if (parts.length < 8 || parts.some(function (p) { return !p; }) || parts[6].toLowerCase() !== 'typ') {
+          out.push(ln);
+          continue;
+        }
+        var addr = parts[4];
+        var ctype = parts[7].toLowerCase();
+        if (relayMode) {
+          if (ctype === 'relay') {
+            if ((parts.length - 8) % 2 === 0) {
+              var rUnspec = addr.indexOf(':') >= 0 ? '::' : '0.0.0.0';
+              var sawRaddr = false, sawRport = false;
+              for (var re = 8; re < parts.length; re += 2) {
+                var rek = parts[re].toLowerCase();
+                if (rek === 'raddr') { parts[re + 1] = rUnspec; sawRaddr = true; }
+                else if (rek === 'rport') { parts[re + 1] = '0'; sawRport = true; }
+              }
+              if (!sawRaddr && !sawRport) {
+                parts.push('raddr', rUnspec, 'rport', '0');
+              }
+              out.push('a=candidate:' + parts.join(' '));
+            } else {
+              out.push(ln);
+            }
+            continue;
+          }
+          // Non-relay candidates in relay_fallback mode stay verbatim so validateSdpForMode / server fails closed.
+          out.push(ln);
+          continue;
+        }
+        if (ctype === 'host') {
+          if (MDNS_UUID4_RE.test(addr) || isPublicUnicastIp(addr)) {
+            out.push(ln);
+          } else if (isIpAddressOrScoped(addr)) {
+            continue; // Drop private/non-public/scoped host IP so LAN topology never leaves the device.
+          } else {
+            out.push(ln); // Unknown hostname: keep verbatim so validateSdp / server fails closed.
+          }
+          continue;
+        }
+        if (ctype === 'srflx') {
+          // Never rewrite the srflx address itself; scrub only raddr/rport if extension pairs are well-formed.
+          if ((parts.length - 8) % 2 === 0) {
+            var unspec = addr.indexOf(':') >= 0 ? '::' : '0.0.0.0';
+            for (var e = 8; e < parts.length; e += 2) {
+              var ek = parts[e].toLowerCase();
+              if (ek === 'raddr') parts[e + 1] = unspec;
+              else if (ek === 'rport') parts[e + 1] = '0';
+            }
+            out.push('a=candidate:' + parts.join(' '));
+          } else {
+            out.push(ln);
+          }
+          continue;
+        }
+        // Keep relay, prflx, and unknown candidate types verbatim so validateSdp / server fails closed.
+        out.push(ln);
+        continue;
+      }
+      out.push(ln);
     }
-    return false;
+    return out.join('\r\n') + (hadTrailing ? '\r\n' : '');
+  }
+
+  function countSdpCandidateTypes(sdp) {
+    var counts = { host: 0, srflx: 0 };
+    var relay = 0;
+    if (typeof sdp !== 'string' || !sdp) return counts;
+    var lines = sdp.replace(/\r\n/g, '\n').split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i];
+      if (ln.indexOf('a=candidate:') !== 0) continue;
+      var parts = ln.slice('a=candidate:'.length).trim().split(/\s+/);
+      if (parts.length < 8 || parts[6].toLowerCase() !== 'typ') continue;
+      var ctype = parts[7].toLowerCase();
+      if (ctype === 'host') counts.host++;
+      else if (ctype === 'srflx') counts.srflx++;
+      else if (ctype === 'relay') relay++;
+    }
+    if (relay > 0) counts.relay = relay;
+    return counts;
   }
 
   function sanitizeIceServers(list) {
@@ -797,7 +1078,64 @@
     return out;
   }
 
-  function validateSdp(sdp) {
+  function sanitizeRelayIceServers(list) {
+    if (!Array.isArray(list)) return [];
+    var out = [];
+    var seen = 0;
+    for (var i = 0; i < list.length && seen < MAX_TURN_URLS; i++) {
+      var item = list[i];
+      if (!item || typeof item !== 'object') continue;
+      var username = typeof item.username === 'string' ? item.username : '';
+      var credential = typeof item.credential === 'string' ? item.credential : '';
+      if (!username || !credential || username.length > 256 || credential.length > 256) continue;
+      if (/[\r\n\x00-\x1f\x7f]/.test(username) || /[\r\n\x00-\x1f\x7f]/.test(credential)) continue;
+      var rawUrls = Array.isArray(item.urls) ? item.urls : (typeof item.urls === 'string' ? [item.urls] : []);
+      var kept = [];
+      for (var j = 0; j < rawUrls.length && seen < MAX_TURN_URLS; j++) {
+        var u = rawUrls[j];
+        if (typeof u !== 'string') continue;
+        u = u.trim();
+        var m = TURN_URL_RE.exec(u);
+        if (!m) continue;
+        var scheme = m[1].toLowerCase();
+        var hostPart = m[2];
+        var portStr = m[3];
+        var transport = m[4] ? m[4].toLowerCase() : '';
+        if (hostPart.charAt(0) === '[') {
+          if (!canonicalIp(hostPart.slice(1, -1), true)) continue;
+        } else if (hostPart.indexOf('..') >= 0) {
+          continue;
+        }
+        if (scheme === 'turns' && transport === 'udp') continue;
+        if (portStr) {
+          var port = Number(portStr);
+          if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
+        }
+        kept.push(u);
+        seen++;
+      }
+      if (kept.length) out.push({ urls: kept, username: username, credential: credential });
+    }
+    return out;
+  }
+
+  function validateSdpForMode(sdp, opts) {
+    if (!opts || (opts.mode !== 'direct' && opts.mode !== 'relay_fallback')) {
+      return { ok: false, reason: 'Missing or invalid SDP mode' };
+    }
+    var mode = opts.mode;
+    var relaySet = null;
+    var portMin = 61000;
+    var portMax = 61031;
+    if (mode === 'relay_fallback') {
+      relaySet = normalizeRelayIpSet(opts.allowedRelayIps);
+      if (!relaySet.size) return { ok: false, reason: 'Relay SDP validation requires allowedRelayIps' };
+      if (opts.relayPortMin != null) portMin = Number(opts.relayPortMin);
+      if (opts.relayPortMax != null) portMax = Number(opts.relayPortMax);
+      if (!Number.isInteger(portMin) || !Number.isInteger(portMax) || portMin < 1 || portMax > 65535 || portMin > portMax) {
+        return { ok: false, reason: 'Invalid relay port range' };
+      }
+    }
     if (typeof sdp !== 'string' || !sdp) return { ok: false, reason: 'SDP is empty' };
     var bytes = utf8Encode(sdp);
     if (bytes.length > MAX_SDP_BYTES) return { ok: false, reason: 'SDP exceeds 16 KiB' };
@@ -805,6 +1143,8 @@
     var hasV = false, hasO = false, hasS = false, hasT = false;
     var hasFp = false, hasSctpPort = false;
     var mLines = 0, candCount = 0;
+    var cLineIp = null;
+    var admittedIps = new Set();
     for (var i = 0; i < lines.length; i++) {
       var ln = lines[i];
       if (!ln) continue;
@@ -812,7 +1152,15 @@
       else if (ln.indexOf('o=') === 0) hasO = true;
       else if (ln.indexOf('s=') === 0) hasS = true;
       else if (ln.indexOf('t=') === 0) hasT = true;
-      else if (ln.indexOf('m=') === 0) {
+      else if (ln.indexOf('c=') === 0) {
+        var cm = /^c=IN (IP4|IP6) (\S+)$/.exec(ln);
+        if (!cm) return { ok: false, reason: 'Invalid c= line' };
+        var cCanon = canonicalIp(cm[2], true);
+        if (!cCanon) return { ok: false, reason: 'Disallowed c= address' };
+        if (cm[1] === 'IP4' && cCanon.indexOf(':') >= 0) return { ok: false, reason: 'c= address family mismatch' };
+        if (cm[1] === 'IP6' && cCanon.indexOf(':') < 0) return { ok: false, reason: 'c= address family mismatch' };
+        cLineIp = cCanon;
+      } else if (ln.indexOf('m=') === 0) {
         mLines++;
         var mm = /^m=application\s+(\d{1,5})\s+UDP\/DTLS\/SCTP\s+webrtc-datachannel$/.exec(ln);
         if (!mm) return { ok: false, reason: 'Only UDP/DTLS/SCTP webrtc-datachannel media section is allowed' };
@@ -833,29 +1181,66 @@
         if (utf8Encode(ln).length > MAX_CANDIDATE_BYTES) return { ok: false, reason: 'ICE candidate line too large' };
         var parts = ln.slice('a=candidate:'.length).trim().split(/\s+/);
         // foundation component protocol priority addr port typ type ...
-        if (parts.length < 8 || parts[6] !== 'typ') return { ok: false, reason: 'Malformed ICE candidate' };
+        if (parts.length < 8 || parts[6].toLowerCase() !== 'typ') return { ok: false, reason: 'Malformed ICE candidate' };
         var addr = parts[4];
         var cPort = Number(parts[5]);
-        var cType = parts[7];
-        if (!ALLOWED_SDP_CAND_TYPES[cType]) return { ok: false, reason: 'Forbidden ICE candidate type: ' + cType };
+        var cType = parts[7].toLowerCase();
         if (!Number.isInteger(cPort) || cPort < 1 || cPort > 65535) return { ok: false, reason: 'Invalid ICE candidate port' };
-        if (!isValidAddress(addr)) return { ok: false, reason: 'Invalid ICE candidate address' };
+        if (mode === 'direct') {
+          if (!ALLOWED_SDP_CAND_TYPES[cType]) return { ok: false, reason: 'Forbidden ICE candidate type: ' + cType };
+          if (!isValidAddress(addr)) return { ok: false, reason: 'Invalid ICE candidate address' };
+          var dc = canonicalIp(addr, true);
+          if (dc) admittedIps.add(dc);
+        } else {
+          if (cType !== 'relay') return { ok: false, reason: 'Relay offer allows only typ relay candidates' };
+          var rc = canonicalIp(addr, true);
+          if (!rc || !relaySet.has(rc)) return { ok: false, reason: 'Relay candidate IP outside allowed set' };
+          if (cPort < portMin || cPort > portMax) return { ok: false, reason: 'Relay candidate port outside allowed range' };
+          var ext = parts.slice(8);
+          if (ext.length % 2 !== 0) return { ok: false, reason: 'Malformed relay candidate attributes' };
+          var expectedUnspec = rc.indexOf(':') >= 0 ? '::' : '0.0.0.0';
+          var gotRaddr = null, gotRport = null;
+          for (var e = 0; e < ext.length; e += 2) {
+            var ek = ext[e].toLowerCase();
+            if (ek === 'raddr') gotRaddr = ext[e + 1];
+            else if (ek === 'rport') gotRport = ext[e + 1];
+          }
+          if (gotRaddr !== expectedUnspec || gotRport !== '0') {
+            return { ok: false, reason: 'Relay candidate must carry zeroed raddr and rport' };
+          }
+          admittedIps.add(rc);
+        }
       }
     }
     if (!hasV || !hasO || !hasS || !hasT) return { ok: false, reason: 'Missing required SDP session lines' };
     if (mLines !== 1) return { ok: false, reason: 'Expected exactly one m=application section' };
     if (!hasFp || !hasSctpPort) return { ok: false, reason: 'Missing DTLS fingerprint or SCTP port' };
+    if (mode === 'relay_fallback') {
+      if (candCount < 1) return { ok: false, reason: 'Relay offer must include at least one relay candidate' };
+      if (cLineIp && cLineIp !== '0.0.0.0' && cLineIp !== '::' && !admittedIps.has(cLineIp)) {
+        return { ok: false, reason: 'Relay offer c= address does not match an admitted relay candidate' };
+      }
+    }
     return { ok: true, candidates: candCount };
   }
 
-  function inspectDirectStats(stats) {
-    if (!stats) return { ok: false, reason: 'Missing WebRTC stats report' };
+  function validateSdp(sdp) {
+    return validateSdpForMode(sdp, { mode: 'direct' });
+  }
+
+  function collectStatsPairs(stats) {
     var byId = new Map();
     var transports = [];
+    var selectedPairs = [];
+    var nominatedPairs = [];
     function ingest(rep) {
       if (!rep || !rep.id) return;
       byId.set(rep.id, rep);
       if (rep.type === 'transport' && rep.selectedCandidatePairId) transports.push(rep);
+      else if (rep.type === 'candidate-pair') {
+        if (rep.selected === true) selectedPairs.push(rep);
+        if (rep.nominated === true && rep.state === 'succeeded') nominatedPairs.push(rep);
+      }
     }
     if (typeof stats.forEach === 'function') {
       stats.forEach(function (v) { ingest(v); });
@@ -864,19 +1249,98 @@
     } else if (typeof stats === 'object') {
       Object.keys(stats).forEach(function (k) { ingest(stats[k]); });
     }
-    if (!transports.length) return { ok: false, reason: 'No transport selected candidate pair found' };
-    var pairId = transports[0].selectedCandidatePairId;
-    var pair = byId.get(pairId);
-    if (!pair) return { ok: false, reason: 'Selected candidate pair missing from stats' };
-    var local = byId.get(pair.localCandidateId);
-    var remote = byId.get(pair.remoteCandidateId);
-    if (!local || !remote) return { ok: false, reason: 'Candidate records missing from stats' };
-    var lt = String(local.candidateType || '');
-    var rt = String(remote.candidateType || '');
-    if (!ALLOWED_LIVE_CAND_TYPES[lt] || !ALLOWED_LIVE_CAND_TYPES[rt]) {
-      return { ok: false, reason: 'Non-direct ICE candidate pair rejected (' + lt + ' / ' + rt + ')', localType: lt, remoteType: rt };
+    return { byId: byId, transports: transports, selectedPairs: selectedPairs, nominatedPairs: nominatedPairs };
+  }
+
+  function evalThreeTierStats(stats, checkPair) {
+    if (!stats) return { ok: false, reason: 'Missing WebRTC stats report' };
+    var col = collectStatsPairs(stats);
+    var byId = col.byId;
+    // Tier 1: transport.selectedCandidatePairId (fail closed immediately if present but broken/disallowed).
+    if (col.transports.length) {
+      var tFirst = null;
+      for (var t = 0; t < col.transports.length; t++) {
+        var tPid = col.transports[t].selectedCandidatePairId;
+        var tRes = checkPair(byId, byId.get(tPid), tPid);
+        if (!tRes.ok) return tRes;
+        if (!tFirst) tFirst = tRes;
+      }
+      return tFirst;
     }
-    return { ok: true, localType: lt, remoteType: rt, pairId: pairId };
+    // Tier 2: WebKit candidate-pair.selected === true fallback (reject if any selected pair is disallowed).
+    if (col.selectedPairs.length) {
+      var sFirst = null;
+      for (var s = 0; s < col.selectedPairs.length; s++) {
+        var sRes = checkPair(byId, col.selectedPairs[s], col.selectedPairs[s].id);
+        if (!sRes.ok) return sRes;
+        if (!sFirst) sFirst = sRes;
+      }
+      return sFirst;
+    }
+    // Tier 3: WebKit nominated && succeeded fallback (reject if ANY pair is disallowed; pick highest traffic).
+    if (col.nominatedPairs.length) {
+      var bestPair = null;
+      var bestRes = null;
+      var bestBytes = -1;
+      var bestTs = -1;
+      for (var n = 0; n < col.nominatedPairs.length; n++) {
+        var np = col.nominatedPairs[n];
+        var nRes = checkPair(byId, np, np.id);
+        if (!nRes.ok) return nRes;
+        var bytes = (Number(np.bytesReceived) || 0) + (Number(np.bytesSent) || 0);
+        var ts = Number(np.lastPacketReceivedTimestamp) || 0;
+        if (!bestPair || bytes > bestBytes || (bytes === bestBytes && ts > bestTs)) {
+          bestPair = np;
+          bestRes = nRes;
+          bestBytes = bytes;
+          bestTs = ts;
+        }
+      }
+      return bestRes;
+    }
+    return { ok: false, reason: 'No transport selected candidate pair found' };
+  }
+
+  function inspectDirectStats(stats) {
+    return evalThreeTierStats(stats, function (byId, pair, pairId) {
+      if (!pair) return { ok: false, reason: 'Selected candidate pair missing from stats' };
+      var local = byId.get(pair.localCandidateId);
+      var remote = byId.get(pair.remoteCandidateId);
+      if (!local || !remote) return { ok: false, reason: 'Candidate records missing from stats' };
+      var lt = String(local.candidateType || '');
+      var rt = String(remote.candidateType || '');
+      if (!ALLOWED_LIVE_CAND_TYPES[lt] || !ALLOWED_LIVE_CAND_TYPES[rt]) {
+        return { ok: false, reason: 'Non-direct ICE candidate pair rejected (' + lt + ' / ' + rt + ')', localType: lt, remoteType: rt };
+      }
+      return { ok: true, localType: lt, remoteType: rt, pairId: pairId };
+    });
+  }
+
+  function inspectRelayStats(stats, allowedRelayIps) {
+    var relaySet = normalizeRelayIpSet(allowedRelayIps);
+    if (!relaySet.size) {
+      return { ok: false, reason: 'No allowed relay IPs configured' };
+    }
+    return evalThreeTierStats(stats, function (byId, pair, pairId) {
+      if (!pair) return { ok: false, reason: 'Selected candidate pair missing from stats' };
+      var local = byId.get(pair.localCandidateId);
+      var remote = byId.get(pair.remoteCandidateId);
+      if (!local || !remote) return { ok: false, reason: 'Candidate records missing from stats' };
+      var lt = String(local.candidateType || '');
+      var rt = String(remote.candidateType || '');
+      if (lt !== 'relay') {
+        return { ok: false, reason: 'Relay fallback requires local relay candidate (got ' + lt + ')', localType: lt, remoteType: rt };
+      }
+      var localRawAddr = local.address || local.ip || '';
+      var localAddr = canonicalIp(localRawAddr, true);
+      if (!localAddr || !relaySet.has(localAddr)) {
+        return { ok: false, reason: 'Local relay candidate IP outside allowed relay set', localType: lt, remoteType: rt };
+      }
+      if (!ALLOWED_LIVE_CAND_TYPES[rt]) {
+        return { ok: false, reason: 'Relay fallback requires direct remote candidate (got ' + rt + ')', localType: lt, remoteType: rt };
+      }
+      return { ok: true, localType: lt, remoteType: rt, localAddress: localAddr, pairId: pairId };
+    });
   }
 
   // ---- LYA1 DataChannel framing & receiver state machine --------------------------------------
@@ -1233,11 +1697,183 @@
     var dbName = dbNameFor(origin, principalId);
     var onDbOpen = opts.onDbOpen || null;
     var onWidgetChange = opts.onWidgetChange || null;
+    var storage = null;
+    if (opts.storage !== undefined) {
+      storage = opts.storage;
+    } else {
+      try { storage = (typeof root !== 'undefined' && root.localStorage) ? root.localStorage : null; }
+      catch (_e) { storage = null; }
+    }
+    var lruStorageKey = 'lyra.audio.lru.v1:' + String(principalId);
+    var lruMap = new Map();
+    var lastLruTs = 0;
     var activeTransfers = new Map();
     var dbPromise = null;
     var openDb = null;
     var closed = false;
     var unavailable = !idb;
+
+    function nextLruTs(ts) {
+      var base = (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) ? ts : Date.now();
+      lastLruTs = Math.max(base, lastLruTs + 1);
+      return lastLruTs;
+    }
+
+    function readLruMap() {
+      var map = new Map();
+      lruMap.forEach(function (v, k) {
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0) map.set(k, v);
+      });
+      if (storage && typeof storage.getItem === 'function') {
+        try {
+          var raw = storage.getItem(lruStorageKey);
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object') {
+              var keys = Object.keys(parsed);
+              for (var i = 0; i < keys.length; i++) {
+                var k = keys[i];
+                var v = Number(parsed[k]);
+                if (Number.isFinite(v) && v > 0) {
+                  var prev = map.get(k) || 0;
+                  if (v > prev) map.set(k, v);
+                  if (v > lastLruTs) lastLruTs = v;
+                }
+              }
+            }
+          }
+        } catch (_e) { /* best effort */ }
+      }
+      return map;
+    }
+
+    function persistLruMap(map) {
+      if (unavailable || closed) return;
+      lruMap = new Map();
+      if (!map || !map.size) {
+        if (storage && typeof storage.removeItem === 'function') {
+          try { storage.removeItem(lruStorageKey); } catch (_e) { /* best effort */ }
+        }
+        return;
+      }
+      var entries = Array.from(map.entries());
+      if (entries.length > 256) {
+        entries.sort(function (a, b) { return b[1] - a[1]; });
+        entries = entries.slice(0, 256);
+      }
+      var obj = {};
+      for (var i = 0; i < entries.length; i++) {
+        lruMap.set(entries[i][0], entries[i][1]);
+        obj[entries[i][0]] = entries[i][1];
+      }
+      if (storage && typeof storage.setItem === 'function') {
+        try { storage.setItem(lruStorageKey, JSON.stringify(obj)); } catch (_e) { /* best effort */ }
+      }
+    }
+
+    function touchLru(key, ts) {
+      if (unavailable || closed) return 0;
+      var now = nextLruTs(ts);
+      var map = readLruMap();
+      map.set(String(key), now);
+      persistLruMap(map);
+      return now;
+    }
+
+    function dropLruKeys(keys) {
+      if (unavailable || closed || !keys || !keys.length) return;
+      var map = readLruMap();
+      var changed = false;
+      for (var i = 0; i < keys.length; i++) {
+        if (map.delete(String(keys[i]))) changed = true;
+      }
+      if (changed) persistLruMap(map);
+    }
+
+    function clearLru() {
+      lruMap = new Map();
+      if (storage && typeof storage.removeItem === 'function') {
+        try { storage.removeItem(lruStorageKey); } catch (_e) { /* best effort */ }
+      }
+    }
+
+    function effectiveLastPlayed(row, map) {
+      var mem = map ? (map.get(row.key) || 0) : 0;
+      var recTs = Number(row.lastPlayedAt) || 0;
+      return mem > recTs ? mem : recTs;
+    }
+
+    function concatChunksToBuffer(chunks) {
+      var total = 0;
+      for (var i = 0; i < chunks.length; i++) total += chunks[i].byteLength;
+      var merged = new Uint8Array(total);
+      var off = 0;
+      for (var j = 0; j < chunks.length; j++) {
+        var part = chunks[j] instanceof Uint8Array
+          ? chunks[j]
+          : new Uint8Array(chunks[j].buffer, chunks[j].byteOffset, chunks[j].byteLength);
+        merged.set(part, off);
+        off += part.byteLength;
+      }
+      return merged.buffer;
+    }
+
+    async function extractArrayBuffer(entry) {
+      if (!entry) return null;
+      if (entry.bytes instanceof ArrayBuffer) return entry.bytes;
+      if (entry.bytes && ArrayBuffer.isView(entry.bytes)) {
+        var v = entry.bytes;
+        if (v.byteOffset === 0 && v.byteLength === v.buffer.byteLength) return v.buffer;
+        return v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength);
+      }
+      if (Array.isArray(entry.chunks)) return concatChunksToBuffer(entry.chunks);
+      if (entry.blob && typeof entry.blob.arrayBuffer === 'function') {
+        return await entry.blob.arrayBuffer();
+      }
+      return null;
+    }
+
+    async function materializeRecord(rec) {
+      if (!rec) return { ok: false };
+      var expectedSize = Number(rec.size);
+      if (!Number.isFinite(expectedSize) || expectedSize <= 0) return { ok: false };
+      var mime = (typeof rec.mime === 'string' && rec.mime.trim()) ? rec.mime.trim() : 'audio/mp4';
+      if (rec.bytes instanceof ArrayBuffer || (rec.bytes && ArrayBuffer.isView(rec.bytes))) {
+        if (rec.bytes.byteLength !== expectedSize) return { ok: false };
+        var fresh = new Blob([rec.bytes], { type: mime });
+        if (fresh.size !== expectedSize) return { ok: false };
+        return { ok: true, blob: fresh };
+      }
+      if (rec.blob && typeof rec.blob.arrayBuffer === 'function') {
+        var legacyBuf;
+        try { legacyBuf = await rec.blob.arrayBuffer(); }
+        catch (_e) { return { ok: false }; }
+        if (!legacyBuf || legacyBuf.byteLength !== expectedSize) return { ok: false };
+        var freshLegacy = new Blob([legacyBuf], { type: mime });
+        if (freshLegacy.size !== expectedSize) return { ok: false };
+        return { ok: true, blob: freshLegacy };
+      }
+      return { ok: false };
+    }
+
+    async function deleteCorruptKey(key, messageId) {
+      if (unavailable || closed) return;
+      await withCacheLock(dbName, async function () {
+        if (unavailable || closed) return;
+        var curDb;
+        try { curDb = await open(); } catch (_e) { return; }
+        if (unavailable || closed) return;
+        var tx = curDb.transaction(['assets'], 'readwrite');
+        tx.objectStore('assets').delete(key);
+        await txDone(tx);
+        if (unavailable || closed) return;
+        dropLruKeys([key]);
+        if (!closed && !unavailable && onWidgetChange && messageId != null) {
+          var left = await listForWidget(String(messageId));
+          if (!closed && !unavailable && onWidgetChange) onWidgetChange(principalId, messageId, left.length > 0);
+        }
+      }, locksApi);
+    }
 
     function stageLockName(transferId) {
       return 'lyra-audio-stage:' + dbName + ':' + String(transferId);
@@ -1503,11 +2139,12 @@
       var target = aggressive ? 0 : (budgetBytes - neededBytes);
       if (!aggressive && total <= target) return true;
       var activeSet = activeKeys || new Set();
+      var lru = readLruMap();
       rows.sort(function (a, b) {
         var aAct = activeSet.has(a.key) ? 1 : 0;
         var bAct = activeSet.has(b.key) ? 1 : 0;
         if (aAct !== bAct) return aAct - bAct;
-        return (Number(a.lastPlayedAt) || 0) - (Number(b.lastPlayedAt) || 0);
+        return effectiveLastPlayed(a, lru) - effectiveLastPlayed(b, lru);
       });
       var toDrop = [];
       for (var j = 0; j < rows.length; j++) {
@@ -1520,14 +2157,20 @@
       if (isStale && isStale()) return false;
       var tx = db.transaction(['assets'], 'readwrite');
       var store = tx.objectStore('assets');
-      for (var k = 0; k < toDrop.length; k++) store.delete(toDrop[k].key);
+      var droppedKeys = [];
+      for (var k = 0; k < toDrop.length; k++) {
+        store.delete(toDrop[k].key);
+        droppedKeys.push(toDrop[k].key);
+      }
       await txDone(tx);
-      if (onWidgetChange) {
+      if (unavailable || closed || (isStale && isStale())) return false;
+      dropLruKeys(droppedKeys);
+      if (!closed && !unavailable && onWidgetChange) {
         var touched = new Set();
         for (var t = 0; t < toDrop.length; t++) touched.add(toDrop[t].messageId);
         touched.forEach(function (mid) {
           listForWidget(String(mid)).then(function (left) {
-            onWidgetChange(principalId, mid, left.length > 0);
+            if (!closed && !unavailable && onWidgetChange) onWidgetChange(principalId, mid, left.length > 0);
           }).catch(function () {});
         });
       }
@@ -1542,9 +2185,14 @@
         if (cancelled()) return { stored: false, cancelled: true };
         return await withCacheLock(dbName, async function () {
           var meta = entry.meta;
-          var blob = entry.blob;
           var transferId = tid;
           var activeKeys = entry.activeKeys || null;
+          if (cancelled()) return { stored: false, cancelled: true };
+          if (unavailable || closed) return { stored: false, quotaFallback: true };
+          var buf;
+          try { buf = await extractArrayBuffer(entry); }
+          catch (_e) { return { stored: false, quotaFallback: true }; }
+          if (!buf) return { stored: false, quotaFallback: true };
           if (cancelled()) return { stored: false, cancelled: true };
           if (unavailable || closed) return { stored: false, quotaFallback: true };
           var db;
@@ -1556,7 +2204,7 @@
           var key = cacheKeyFor(meta);
           var widgetKey = String(meta.messageId);
           var assetKey = String(meta.messageId) + '|' + String(meta.assetId);
-          var now = Date.now();
+          var now = nextLruTs();
           var record = {
             key: key,
             widgetKey: widgetKey,
@@ -1570,11 +2218,11 @@
             title: String(meta.title || 'Audio recording'),
             mime: String(meta.mime || 'audio/mp4'),
             codec: String(meta.codec || 'mp4a.40.2'),
-            size: Number(blob.size),
+            size: Number(buf.byteLength),
             durationMs: Number(meta.durationMs) || 0,
             completedAt: now,
             lastPlayedAt: now,
-            blob: blob,
+            bytes: buf,
           };
 
           async function writeAtomic() {
@@ -1596,27 +2244,29 @@
 
           try {
             if (cancelled()) return { stored: false, cancelled: true };
-            var evicted = await evictForSpace(db, blob.size, activeKeys, false, isStale);
+            var evicted = await evictForSpace(db, buf.byteLength, activeKeys, false, isStale);
             if (evicted === false || cancelled()) return { stored: false, cancelled: true };
             if (unavailable || closed) return { stored: false, quotaFallback: true };
             var wrote = await writeAtomic();
-            if (!wrote) return { stored: false, cancelled: true };
-            if (onWidgetChange) onWidgetChange(principalId, meta.messageId, true);
+            if (!wrote || cancelled() || unavailable || closed) return { stored: false, cancelled: true };
+            touchLru(key, now);
+            if (!closed && !unavailable && onWidgetChange) onWidgetChange(principalId, meta.messageId, true);
             return { stored: true, key: key, record: record };
           } catch (err) {
-            if (cancelled()) return { stored: false, cancelled: true };
+            if (cancelled() || unavailable || closed) return { stored: false, cancelled: true };
             if (isQuotaError(err)) {
               try {
                 if (cancelled() || unavailable || closed) return { stored: false, cancelled: true };
-                var evictedAgg = await evictForSpace(db, blob.size, activeKeys, true, isStale);
+                var evictedAgg = await evictForSpace(db, buf.byteLength, activeKeys, true, isStale);
                 if (evictedAgg === false || cancelled()) return { stored: false, cancelled: true };
                 if (unavailable || closed) return { stored: false, quotaFallback: true };
                 var wroteRetry = await writeAtomic();
-                if (!wroteRetry) return { stored: false, cancelled: true };
-                if (onWidgetChange) onWidgetChange(principalId, meta.messageId, true);
+                if (!wroteRetry || cancelled() || unavailable || closed) return { stored: false, cancelled: true };
+                touchLru(key, now);
+                if (!closed && !unavailable && onWidgetChange) onWidgetChange(principalId, meta.messageId, true);
                 return { stored: true, key: key, record: record };
               } catch (_e2) {
-                if (cancelled()) return { stored: false, cancelled: true };
+                if (cancelled() || unavailable || closed) return { stored: false, cancelled: true };
                 await clearStage(transferId);
                 return { stored: false, quotaFallback: true };
               }
@@ -1634,51 +2284,70 @@
       if (unavailable || closed) return { hit: false };
       var db;
       try { db = await open(); } catch (_e) { return { hit: false }; }
+      if (unavailable || closed) return { hit: false };
       var key = cacheKeyFor(parts);
-      var tx = db.transaction(['assets'], 'readwrite');
-      var store = tx.objectStore('assets');
-      var rec = await reqPromise(store.get(key));
-      if (!rec) { await txDone(tx); return { hit: false }; }
-      var expectedSha = String(parts.sha256 || '').toLowerCase();
-      var validBlob = rec.blob && typeof rec.blob.size === 'number';
-      if (!validBlob || rec.blob.size !== rec.size || rec.sha256 !== expectedSha ||
-          (parts.size != null && rec.size !== Number(parts.size))) {
-        store.delete(key);
+      var rec;
+      try {
+        var tx = db.transaction(['assets'], 'readonly');
+        rec = await reqPromise(tx.objectStore('assets').get(key));
         await txDone(tx);
+      } catch (err) {
+        if (unavailable || closed) return { hit: false };
+        throw err;
+      }
+      if (unavailable || closed) return { hit: false };
+      if (!rec) return { hit: false };
+      var expectedSha = String(parts.sha256 || '').toLowerCase();
+      var metaValid = rec.sha256 === expectedSha &&
+        (parts.size == null || Number(rec.size) === Number(parts.size));
+      var mat = metaValid ? await materializeRecord(rec) : { ok: false };
+      if (unavailable || closed) return { hit: false };
+      if (!mat.ok) {
+        await deleteCorruptKey(key, rec.messageId != null ? rec.messageId : parts.messageId);
         return { hit: false, corrupt: true };
       }
-      rec.lastPlayedAt = Date.now();
-      store.put(rec);
-      await txDone(tx);
-      return { hit: true, record: rec };
+      var now = touchLru(key);
+      var out = Object.assign({}, rec, { lastPlayedAt: now, blob: mat.blob });
+      delete out.bytes;
+      return { hit: true, record: out };
     }
 
     async function getOfflineForAsset(messageId, assetId) {
       if (unavailable || closed) return { hit: false };
       var db;
       try { db = await open(); } catch (_e) { return { hit: false }; }
+      if (unavailable || closed) return { hit: false };
       var assetKey = String(messageId) + '|' + String(assetId);
-      var tx = db.transaction(['assets'], 'readwrite');
-      var store = tx.objectStore('assets');
-      var rows = await reqPromise(store.index('by_asset').getAll(assetKey));
-      if (!rows || !rows.length) { await txDone(tx); return { hit: false }; }
+      var rows;
+      try {
+        var tx = db.transaction(['assets'], 'readonly');
+        rows = await reqPromise(tx.objectStore('assets').index('by_asset').getAll(assetKey));
+        await txDone(tx);
+      } catch (err) {
+        if (unavailable || closed) return { hit: false };
+        throw err;
+      }
+      if (unavailable || closed) return { hit: false };
+      if (!rows || !rows.length) return { hit: false };
       rows.sort(function (a, b) { return (b.completedAt || 0) - (a.completedAt || 0); });
       var rec = rows[0];
-      if (!rec.blob || rec.blob.size !== rec.size) {
-        store.delete(rec.key);
-        await txDone(tx);
+      var mat = await materializeRecord(rec);
+      if (unavailable || closed) return { hit: false };
+      if (!mat.ok) {
+        await deleteCorruptKey(rec.key, rec.messageId != null ? rec.messageId : messageId);
         return { hit: false, corrupt: true };
       }
-      rec.lastPlayedAt = Date.now();
-      store.put(rec);
-      await txDone(tx);
-      return { hit: true, record: rec };
+      var now = touchLru(rec.key);
+      var out = Object.assign({}, rec, { lastPlayedAt: now, blob: mat.blob });
+      delete out.bytes;
+      return { hit: true, record: out };
     }
 
     async function listForWidget(widgetKey) {
       if (unavailable || closed) return [];
       var db;
       try { db = await open(); } catch (_e) { return []; }
+      if (unavailable || closed) return [];
       var tx = db.transaction(['assets'], 'readonly');
       var rows = await reqPromise(tx.objectStore('assets').index('by_widget').getAll(String(widgetKey)));
       return Array.isArray(rows) ? rows : [];
@@ -1688,6 +2357,7 @@
       if (unavailable || closed) return 0;
       var db;
       try { db = await open(); } catch (_e) { return 0; }
+      if (unavailable || closed) return 0;
       var rows = await listAllAssets(db);
       var sum = 0;
       for (var i = 0; i < rows.length; i++) sum += Number(rows[i].size) || 0;
@@ -1696,27 +2366,37 @@
 
     async function deleteByKey(key, messageId) {
       if (unavailable || closed) return;
-      var db;
-      try { db = await open(); } catch (_e) { return; }
-      var tx = db.transaction(['assets'], 'readwrite');
-      tx.objectStore('assets').delete(key);
-      await txDone(tx);
-      if (onWidgetChange && messageId != null) {
-        var left = await listForWidget(String(messageId));
-        onWidgetChange(principalId, messageId, left.length > 0);
-      }
+      await withCacheLock(dbName, async function () {
+        if (unavailable || closed) return;
+        var db;
+        try { db = await open(); } catch (_e) { return; }
+        if (unavailable || closed) return;
+        var tx = db.transaction(['assets'], 'readwrite');
+        tx.objectStore('assets').delete(key);
+        await txDone(tx);
+        if (unavailable || closed) return;
+        dropLruKeys([key]);
+        if (!closed && !unavailable && onWidgetChange && messageId != null) {
+          var left = await listForWidget(String(messageId));
+          if (!closed && !unavailable && onWidgetChange) onWidgetChange(principalId, messageId, left.length > 0);
+        }
+      }, locksApi);
     }
 
     async function deleteForWidget(messageId) {
       if (unavailable || closed) return 0;
       var db;
       try { db = await open(); } catch (_e) { return 0; }
+      if (unavailable || closed) return 0;
       var tx = db.transaction(['assets'], 'readwrite');
       var store = tx.objectStore('assets');
       var keys = await reqPromise(store.index('by_widget').getAllKeys(String(messageId)));
+      if (unavailable || closed) return 0;
       for (var i = 0; i < keys.length; i++) store.delete(keys[i]);
       await txDone(tx);
-      if (onWidgetChange) onWidgetChange(principalId, messageId, false);
+      if (unavailable || closed) return keys.length;
+      dropLruKeys(keys);
+      if (!closed && !unavailable && onWidgetChange) onWidgetChange(principalId, messageId, false);
       return keys.length;
     }
 
@@ -1724,21 +2404,25 @@
       if (unavailable || closed) return 0;
       var db;
       try { db = await open(); } catch (_e) { return 0; }
+      if (unavailable || closed) return 0;
       var tx = db.transaction(['assets'], 'readwrite');
       var store = tx.objectStore('assets');
       var rows = await reqPromise(store.index('by_asset').getAll(String(messageId) + '|' + String(assetId)));
-      var dropped = 0;
+      if (unavailable || closed) return 0;
+      var dropped = [];
       for (var i = 0; i < rows.length; i++) {
         if (keepSha256 && rows[i].sha256 === String(keepSha256).toLowerCase()) continue;
         store.delete(rows[i].key);
-        dropped++;
+        dropped.push(rows[i].key);
       }
       await txDone(tx);
-      if (dropped && onWidgetChange) {
+      if (unavailable || closed) return dropped.length;
+      dropLruKeys(dropped);
+      if (dropped.length && !closed && !unavailable && onWidgetChange) {
         var left = await listForWidget(String(messageId));
-        onWidgetChange(principalId, messageId, left.length > 0);
+        if (!closed && !unavailable && onWidgetChange) onWidgetChange(principalId, messageId, left.length > 0);
       }
-      return dropped;
+      return dropped.length;
     }
 
     function close() {
@@ -1753,6 +2437,7 @@
 
     function purgeDatabase() {
       close();
+      clearLru();
       if (!idb) return Promise.resolve();
       return new Promise(function (resolve) {
         var req;
@@ -1780,6 +2465,7 @@
       deleteByKey: deleteByKey,
       deleteForWidget: deleteForWidget,
       deleteForAsset: deleteForAsset,
+      clearLru: clearLru,
       close: close,
       purgeDatabase: purgeDatabase,
     };
@@ -1904,12 +2590,27 @@
     setup_timeout: 'timeout',
     stall_timeout: 'timeout',
     answer_timeout: 'timeout',
+    ice_timeout: 'timeout',
     dropped: 'dropped',
     failed: 'failed',
+    ice_failed: 'failed',
+    dtls_failed: 'failed',
   };
   function normOutcome(raw) {
     var key = String(raw || '').toLowerCase();
     return Object.prototype.hasOwnProperty.call(OUTCOME_MAP, key) ? OUTCOME_MAP[key] : 'failed';
+  }
+  function normViewerReason(raw) {
+    var key = String(raw || '').toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(VIEWER_SIGNAL_REASONS, key)) return key;
+    if (key === 'pair_changed_non_direct') return 'pair_non_direct';
+    if (key === 'cancelled' || key === 'leave' || key === 'removed' || key === 'replaced' ||
+        key === 'purged' || key === 'sign_out' || key === 'detached' ||
+        key === 'widget_swapped' || key === 'widget_ended') return 'viewer_cancelled';
+    if (key === 'dc_error' || key === 'dc_closed' || key === 'connection_failed' || key === 'exception') {
+      return 'transfer_aborted';
+    }
+    return null;
   }
 
   // ---- Runtime controller factory -------------------------------------------------------------
@@ -2070,6 +2771,9 @@
         iceServers: [],
         allowGuestAudio: false,
         canTransfer: true,
+        relayFallbackAvailable: false,
+        transport: null,
+        lastAttemptMode: null,
         state: STATES.UNCACHED,
         detail: '',
         received: 0,
@@ -2078,6 +2782,9 @@
         blobUrl: null,
         cacheKey: null,
         stored: false,
+        fromCache: false,
+        mediaSeq: 0,
+        onAudioError: null,
         playBlocked: false,
         playing: false,
         wantPlay: false,
@@ -2093,6 +2800,7 @@
         transferId: null,
         sessionId: null,
         setupTimer: 0,
+        directConnectTimer: 0,
         stallTimer: 0,
         statsTimer: 0,
         seeking: false,
@@ -2172,14 +2880,6 @@
         updateTimeDom(c);
         emitState(c);
       });
-      audio.addEventListener('error', function () {
-        if (controllers.get(c.key) !== c) return;
-        if (c.blobUrl) {
-          clearPlayIntent(c);
-          releaseMedia(c);
-          setState(c, STATES.UNSUPPORTED_FORMAT, 'This browser cannot play this recording');
-        }
-      });
       controllers.set(W.key, c);
       return c;
     }
@@ -2197,6 +2897,7 @@
         duration: c.duration || (c.asset && c.asset.duration_ms ? c.asset.duration_ms / 1000 : 0),
         transferred: c.received,
         total: c.total || (c.asset ? c.asset.size : 0),
+        transport: c.transport || null,
         error: c.state === STATES.ACCESS_DENIED || c.state === STATES.DIRECT_FAILED ||
           c.state === STATES.SENDER_UNAVAILABLE || c.state === STATES.UNSUPPORTED_FORMAT ? c.detail : null,
       };
@@ -2222,42 +2923,71 @@
       if (W && typeof host.onStripResize === 'function') host.onStripResize(W);
     }
 
-    function attachStrip(c) {
+    // Never suppress transfer consent, recovery, access or storage messages.
+    function canEmbedPlayer(W) {
+      var c = controllers.get(W.key);
+      return !!(c && c.W === W && W.port && W.frame && W.ready && !c.suspended &&
+        !(W.ended || (W.state ? W.state.ended : W.m && W.m.widget && W.m.widget.ended)) &&
+        W.embeddedAudioId && W.embeddedAudioId === c.assetId && c.loadedAssetId === c.assetId &&
+        c.blobUrl && !c.playBlocked && (c.state === STATES.CACHED || c.state === STATES.READY));
+    }
+
+    function syncPlayer(W, hadFocus) {
+      var c = controllers.get(W.key);
+      if (!c || c.W !== W || !W.audioHost || c.strip.parentNode !== W.audioHost) return;
+      var hidden = !W.showPlayer && canEmbedPlayer(W);
+      if (W.audioHost.hidden === hidden) return;
+      // A render may already have replaced the focused control.
+      if (hidden && (hadFocus || c.strip.contains(document.activeElement))) W.moreBtn?.focus({ preventScroll: true });
+      W.audioHost.hidden = hidden;
+      notifyResize(c);
+    }
+
+    function attachStrip(c, hadFocus) {
       var W = c.W;
       if (!W || !W.audioHost) return;
       if (c.strip.parentNode !== W.audioHost) {
         W.audioHost.replaceChildren(c.strip);
       }
-      if (W.audioHost.hidden) {
-        W.audioHost.hidden = false;
-        notifyResize(c);
-      }
       W.audioPresented = true;
+      syncPlayer(W, hadFocus);
     }
 
-    function releaseMedia(c) {
+    function releaseMedia(c, skipEmptyLoad) {
+      c.mediaSeq = (c.mediaSeq || 0) + 1;
+      if (c.onAudioError && typeof c.audio.removeEventListener === 'function') {
+        try { c.audio.removeEventListener('error', c.onAudioError); } catch (_e) { /* ignored */ }
+      }
+      c.onAudioError = null;
+      var oldUrl = c.blobUrl;
+      c.blobUrl = null;
+      c.cacheKey = null;
+      c.stored = false;
+      c.fromCache = false;
+      c.loadedAssetId = null;
+      c.loadedSha256 = null;
+      c.pendingSeek = null;
       try { c.audio.pause(); } catch (_e) { /* ignored */ }
       c.playing = false;
       c.currentTime = 0;
       c.duration = 0;
       c.playBlocked = false;
-      c.audio.removeAttribute('src');
-      try { c.audio.load(); } catch (_e) { /* ignored */ }
-      if (c.blobUrl) {
-        try { URL.revokeObjectURL(c.blobUrl); } catch (_e) { /* ignored */ }
-        c.blobUrl = null;
+      if (!skipEmptyLoad && (oldUrl || c.audio.src)) {
+        c.audio.removeAttribute('src');
+        try { c.audio.load(); } catch (_e) { /* ignored */ }
       }
-      c.cacheKey = null;
-      c.stored = false;
-      c.loadedAssetId = null;
-      c.loadedSha256 = null;
-      c.pendingSeek = null;
+      if (oldUrl) {
+        try { URL.revokeObjectURL(oldUrl); } catch (_e) { /* ignored */ }
+      }
     }
 
     function clearAssetMeta(c) {
       c.asset = null;
       c.assetId = null;
       c.total = 0;
+      c.relayFallbackAvailable = false;
+      c.transport = null;
+      c.lastAttemptMode = null;
     }
 
     function cardConnected(c) {
@@ -2266,6 +2996,7 @@
 
     function clearTimers(c) {
       if (c.setupTimer) { clearTimeout(c.setupTimer); c.setupTimer = 0; }
+      if (c.directConnectTimer) { clearTimeout(c.directConnectTimer); c.directConnectTimer = 0; }
       if (c.stallTimer) { clearTimeout(c.stallTimer); c.stallTimer = 0; }
       if (c.statsTimer) { clearInterval(c.statsTimer); c.statsTimer = 0; }
     }
@@ -2293,21 +3024,24 @@
       updateTimeDom(c);
     }
 
-    function bestEffortSignalCancel(c, outcome, bytes) {
+    function bestEffortSignalCancel(c, outcome, bytes, reason) {
       var sid = c.sessionId;
       var mid = c.mid;
       if (!sid || !mid) return;
       c.sessionId = null;
+      var body = {
+        type: 'cancel',
+        outcome: normOutcome(outcome || 'cancelled'),
+        bytes_transferred: Number(bytes) || 0,
+      };
+      var cleanReason = normViewerReason(reason || outcome);
+      if (cleanReason) body.reason = cleanReason;
       try {
-        host.api('POST', '/api/v1/messages/' + mid + '/widget/audio/sessions/' + encodeURIComponent(sid) + '/signal', {
-          type: 'cancel',
-          outcome: normOutcome(outcome || 'cancelled'),
-          bytes_transferred: Number(bytes) || 0,
-        }).catch(function () {});
+        host.api('POST', '/api/v1/messages/' + mid + '/widget/audio/sessions/' + encodeURIComponent(sid) + '/signal', body).catch(function () {});
       } catch (_e) { /* ignore */ }
     }
 
-    function disposeTransfer(c, outcome, notifyServer) {
+    function disposeTransfer(c, outcome, notifyServer, reason) {
       clearTimers(c);
       c.transferOp = 0;
       c.transferAssetId = null;
@@ -2322,7 +3056,12 @@
         c.dc = null;
       }
       if (c.pc) {
-        try { c.pc.ondatachannel = null; c.pc.onconnectionstatechange = null; c.pc.close(); } catch (_e) { /* ignored */ }
+        try {
+          c.pc.ondatachannel = null;
+          c.pc.onconnectionstatechange = null;
+          c.pc.oniceconnectionstatechange = null;
+          c.pc.close();
+        } catch (_e) { /* ignored */ }
         c.pc = null;
       }
       var tid = c.transferId;
@@ -2332,7 +3071,7 @@
         var cs = cacheFor(c.pid);
         if (cs) stageDone = cs.clearStage(tid).catch(function () {});
       }
-      if (notifyServer && c.sessionId) bestEffortSignalCancel(c, outcome || 'cancelled', c.received);
+      if (notifyServer && c.sessionId) bestEffortSignalCancel(c, outcome || 'cancelled', c.received, reason || outcome);
       else c.sessionId = null;
       return stageDone;
     }
@@ -2365,12 +3104,12 @@
       c.strip.setAttribute('data-audio-state', nextState);
       if (!skipRender) renderStrip(c);
       var msgMap = {};
-      msgMap[STATES.CONNECTING] = 'Connecting directly to audio source';
+      msgMap[STATES.CONNECTING] = c.transport === 'relay' ? 'Connecting via relay' : 'Connecting directly to audio source';
       msgMap[STATES.VERIFYING] = 'Checking recording integrity';
       msgMap[STATES.READY] = 'Audio ready to play';
       msgMap[STATES.CACHED] = 'Audio cached on this device';
       msgMap[STATES.SENDER_UNAVAILABLE] = 'Sender offline';
-      msgMap[STATES.DIRECT_FAILED] = 'Could not connect directly';
+      msgMap[STATES.DIRECT_FAILED] = c.lastAttemptMode === 'relay_fallback' ? 'Could not connect to audio source' : 'Could not connect directly';
       msgMap[STATES.ACCESS_DENIED] = 'Audio unavailable';
       msgMap[STATES.STORAGE_UNAVAILABLE] = 'Play for this session, will not be saved';
       msgMap[STATES.UNSUPPORTED_FORMAT] = 'This browser cannot play this recording';
@@ -2430,7 +3169,9 @@
         });
         kids.push(mkEl('div', { class: 'lw-audio-controls' }, primaryBtn));
       } else if (st === STATES.CONNECTING || st === STATES.VERIFYING) {
-        var label = st === STATES.CONNECTING ? 'Connecting directly\u2026' : 'Checking recording\u2026';
+        var label = st === STATES.CONNECTING
+          ? (c.transport === 'relay' ? 'Connecting via relay\u2026' : 'Connecting directly\u2026')
+          : 'Checking recording\u2026';
         primaryBtn = mkEl('button', {
           type: 'button',
           class: 'lw-audio-btn',
@@ -2517,7 +3258,7 @@
           onclick: function () { retry(c); },
         });
         kids.push(mkEl('div', { class: 'lw-audio-controls' },
-          mkEl('span', { class: 'lw-audio-meta is-bad', text: 'Couldn\u2019t connect directly' }),
+          mkEl('span', { class: 'lw-audio-meta is-bad', text: c.lastAttemptMode === 'relay_fallback' ? 'Couldn\u2019t connect' : 'Couldn\u2019t connect directly' }),
           primaryBtn
         ));
       } else if (st === STATES.ACCESS_DENIED) {
@@ -2532,8 +3273,8 @@
 
       kids.push(c.liveEl);
       c.strip.replaceChildren.apply(c.strip, kids);
-      attachStrip(c);
-      if (focusIntent) {
+      attachStrip(c, !!focusIntent);
+      if (focusIntent && !c.W.audioHost.hidden) {
         var nextFocus = null;
         if (focusIntent === 'more') nextFocus = moreBtn;
         else if (focusIntent === 'seek') nextFocus = c.seekInput || c.playBtn || primaryBtn || moreBtn;
@@ -2544,17 +3285,44 @@
       notifyResize(c);
     }
 
-    function bindBlobPlayback(c, blob, cacheKey, stored, nextState, assetId, sha256, initialSeek) {
-      releaseMedia(c);
-      c.blobUrl = URL.createObjectURL(blob);
+    function bindBlobPlayback(c, blob, cacheKey, stored, nextState, assetId, sha256, initialSeek, fromCache) {
+      releaseMedia(c, true);
+      var mySeq = ++c.mediaSeq;
+      var mime = (c.asset && c.asset.mime) || 'audio/mp4';
+      var playBlob = (blob && blob.type) ? blob : new Blob([blob], { type: mime });
+      c.blobUrl = URL.createObjectURL(playBlob);
       c.cacheKey = cacheKey || null;
       c.stored = !!stored;
+      c.fromCache = fromCache === undefined ? (!!stored && !!cacheKey) : !!fromCache;
       c.loadedAssetId = assetId != null ? Number(assetId) : c.assetId;
       c.loadedSha256 = sha256 ? String(sha256).toLowerCase() : (c.asset && c.asset.sha256 ? String(c.asset.sha256).toLowerCase() : null);
       if (typeof initialSeek === 'number' && Number.isFinite(initialSeek) && initialSeek >= 0) {
         c.pendingSeek = initialSeek;
         c.currentTime = initialSeek;
       }
+      c.onAudioError = function () {
+        if (controllers.get(c.key) !== c || !c.blobUrl || mySeq !== c.mediaSeq) return;
+        if (c.audio.src && c.audio.src !== c.blobUrl) return;
+        var wasFromCache = !!c.fromCache;
+        var brokenKey = c.cacheKey;
+        var brokenMid = c.mid;
+        var brokenPid = c.pid;
+        var offlineSender = !!(c.asset && c.asset.source_online === false);
+        clearPlayIntent(c);
+        releaseMedia(c);
+        if (wasFromCache && brokenKey) {
+          var cs = cacheFor(brokenPid);
+          if (cs) cs.deleteByKey(brokenKey, brokenMid).catch(function () {});
+          setState(c, offlineSender ? STATES.SENDER_UNAVAILABLE : STATES.UNCACHED);
+        } else {
+          if (brokenKey) {
+            var cs2 = cacheFor(brokenPid);
+            if (cs2) cs2.deleteByKey(brokenKey, brokenMid).catch(function () {});
+          }
+          setState(c, STATES.UNSUPPORTED_FORMAT, 'This browser cannot play this recording');
+        }
+      };
+      c.audio.addEventListener('error', c.onAudioError);
       c.audio.src = c.blobUrl;
       setState(c, nextState || (stored ? STATES.CACHED : STATES.READY));
     }
@@ -2697,7 +3465,7 @@
               title: off.record.title,
               source_online: false,
             };
-            bindBlobPlayback(c, off.record.blob, off.record.key, true, STATES.CACHED, off.record.assetId, off.record.sha256);
+            bindBlobPlayback(c, off.record.blob, off.record.key, true, STATES.CACHED, off.record.assetId, off.record.sha256, undefined, true);
             return okRes();
           }
         }
@@ -2717,12 +3485,16 @@
       for (var i = 0; i < list.length; i++) {
         if (Number(list[i].id) === id) { found = list[i]; break; }
       }
+      var nextRelayAvail = !!(found && found.relay_fallback_available !== undefined
+        ? found.relay_fallback_available
+        : (meta && meta.relay_fallback_available));
       if (!found || (guestViewer && !nextAllowGuest)) {
         var blockOp = ++c.opSeq;
         var blockStale = function () { return myPresent !== c.presentSeq || blockOp !== c.opSeq || currentGen() !== gen || controllers.get(c.key) !== c || c.suspended; };
         c.iceServers = nextIce;
         c.allowGuestAudio = nextAllowGuest;
         c.canTransfer = nextCanTransfer;
+        c.relayFallbackAvailable = false;
         await disposeTransfer(c, 'denied', true);
         clearPlayIntent(c);
         releaseMedia(c);
@@ -2751,6 +3523,7 @@
         c.iceServers = nextIce;
         c.allowGuestAudio = nextAllowGuest;
         c.canTransfer = nextCanTransfer;
+        c.relayFallbackAvailable = nextRelayAvail;
         c.asset = found;
         c.total = Number(found.size) || 0;
         setState(c, STATES.UNSUPPORTED_FORMAT);
@@ -2762,6 +3535,7 @@
         c.iceServers = nextIce;
         c.allowGuestAudio = nextAllowGuest;
         c.canTransfer = nextCanTransfer;
+        c.relayFallbackAvailable = nextRelayAvail;
         c.asset = found;
         c.total = Number(found.size) || 0;
         return okRes();
@@ -2772,6 +3546,7 @@
         c.iceServers = nextIce;
         c.allowGuestAudio = nextAllowGuest;
         c.canTransfer = nextCanTransfer;
+        c.relayFallbackAvailable = nextRelayAvail;
         c.assetId = id;
         c.asset = found;
         c.total = Number(found.size) || 0;
@@ -2790,6 +3565,7 @@
       c.iceServers = nextIce;
       c.allowGuestAudio = nextAllowGuest;
       c.canTransfer = nextCanTransfer;
+      c.relayFallbackAvailable = nextRelayAvail;
       c.asset = found;
       c.total = Number(found.size) || 0;
 
@@ -2805,7 +3581,7 @@
         });
         if (stale()) return failRes('superseded');
         if (cached.hit) {
-          bindBlobPlayback(c, cached.record.blob, cached.record.key, true, STATES.CACHED, id, found.sha256);
+          bindBlobPlayback(c, cached.record.blob, cached.record.key, true, STATES.CACHED, id, found.sha256, undefined, true);
           return okRes();
         }
       }
@@ -2826,38 +3602,69 @@
       return okRes();
     }
 
-    async function waitIceComplete(pc, deadlineMs, signal) {
+    async function waitIceComplete(pc, deadlineMs, signal, minFloorMs) {
       if (pc.iceGatheringState === 'complete') return;
       await new Promise(function (resolve, reject) {
-        var left = Math.max(250, deadlineMs - Date.now());
-        var t = setTimeout(function () { cleanup(); resolve(); }, left);
+        var floor = (typeof minFloorMs === 'number' && minFloorMs > 0) ? minFloorMs : 250;
+        var left = Math.max(floor, deadlineMs - Date.now());
+        var done = false;
+        var t = setTimeout(finish, left);
         function cleanup() {
           clearTimeout(t);
           pc.removeEventListener('icegatheringstatechange', onState);
+          pc.removeEventListener('icecandidate', onCand);
           if (signal) signal.removeEventListener('abort', onAbort);
         }
-        function onState() {
-          if (pc.iceGatheringState === 'complete') { cleanup(); resolve(); }
+        function finish() {
+          if (done) return;
+          done = true;
+          cleanup();
+          resolve();
         }
-        function onAbort() { cleanup(); reject(new Error('Aborted')); }
+        function onState() {
+          if (pc.iceGatheringState === 'complete') finish();
+        }
+        function onCand(ev) {
+          if (!ev || !ev.candidate) finish();
+        }
+        function onAbort() {
+          if (done) return;
+          done = true;
+          cleanup();
+          reject(new Error('Aborted'));
+        }
         pc.addEventListener('icegatheringstatechange', onState);
+        pc.addEventListener('icecandidate', onCand);
         if (signal) signal.addEventListener('abort', onAbort, { once: true });
       });
     }
 
-    async function verifyLiveDirectPair(pc, attempts, shouldStop, signal) {
+    async function verifyLivePair(pc, attempts, shouldStop, signal, mode, allowedRelayIps) {
       var tries = attempts || 1;
       var last = { ok: false, reason: 'No selected candidate pair' };
+      var isRelay = mode === 'relay_fallback';
       for (var i = 0; i < tries; i++) {
         if (shouldStop && shouldStop()) return { ok: false, reason: 'Aborted' };
         var stats = await pc.getStats();
         if (shouldStop && shouldStop()) return { ok: false, reason: 'Aborted' };
-        last = inspectDirectStats(stats);
+        last = isRelay ? inspectRelayStats(stats, allowedRelayIps) : inspectDirectStats(stats);
         if (last.ok) return last;
-        if (last.localType === 'relay' || last.remoteType === 'relay') return last;
+        if (!isRelay && (last.localType === 'relay' || last.remoteType === 'relay')) return last;
+        if (isRelay && last.remoteType === 'relay') return last;
         if (i + 1 < tries) await sleep(50, signal);
       }
       return last;
+    }
+
+    function isDtlsFailure(pc, iceConnected) {
+      if (iceConnected) return true;
+      var ics = pc && pc.iceConnectionState;
+      if (ics === 'connected' || ics === 'completed') return true;
+      var dtlsT = pc && pc.sctp && pc.sctp.transport;
+      if (dtlsT && dtlsT.state === 'failed') return true;
+      var iceT = dtlsT && dtlsT.iceTransport;
+      if (iceT && (iceT.state === 'connected' || iceT.state === 'completed')) return true;
+      return false;
     }
 
     async function retry(c) {
@@ -2924,6 +3731,8 @@
       }
 
       // Revalidate fresh authorization, asset commitment, and STUN-only ICE config before connecting.
+      c.transport = 'direct';
+      c.lastAttemptMode = 'direct';
       setState(c, STATES.CONNECTING);
       c.received = 0;
       var cs = cacheFor(pid);
@@ -2945,6 +3754,7 @@
             if (stale()) return snapshot(c);
             if (off.hit) {
               clearActiveTransferMeta();
+              c.transport = null;
               c.asset = {
                 id: off.record.assetId,
                 sha256: off.record.sha256,
@@ -2955,7 +3765,7 @@
                 title: off.record.title,
                 source_online: false,
               };
-              bindBlobPlayback(c, off.record.blob, off.record.key, true, STATES.CACHED, off.record.assetId, off.record.sha256, initialSeek);
+              bindBlobPlayback(c, off.record.blob, off.record.key, true, STATES.CACHED, off.record.assetId, off.record.sha256, initialSeek, true);
               tryAutoPlayFromTransfer(initialSeek);
               return snapshot(c);
             }
@@ -2977,6 +3787,9 @@
       for (var i = 0; i < assets.length; i++) {
         if (Number(assets[i].id) === c.assetId) { found = assets[i]; break; }
       }
+      c.relayFallbackAvailable = !!(found && found.relay_fallback_available !== undefined
+        ? found.relay_fallback_available
+        : (meta && meta.relay_fallback_available));
       if (!found || (guestViewer2 && !c.allowGuestAudio)) {
         clearPlayIntent(c);
         clearActiveTransferMeta();
@@ -3013,7 +3826,8 @@
         if (stale()) return snapshot(c);
         if (hit.hit) {
           clearActiveTransferMeta();
-          bindBlobPlayback(c, hit.record.blob, hit.record.key, true, STATES.CACHED, found.id, found.sha256, initialSeek);
+          c.transport = null;
+          bindBlobPlayback(c, hit.record.blob, hit.record.key, true, STATES.CACHED, found.id, found.sha256, initialSeek, true);
           tryAutoPlayFromTransfer(initialSeek);
           return snapshot(c);
         }
@@ -3042,333 +3856,680 @@
 
       abortCtl = new AbortController();
       c.abortCtl = abortCtl;
-      var setupDeadline = Date.now() + SETUP_TIMEOUT_MS;
-      var pc = null;
-      var dc = null;
-      var machine = null;
-      var chunks = [];
-      var stagingFailed = false;
-      var completed = false;
-      var reportedFail = false;
 
-      var peerDead = function () {
-        return stale() || reportedFail || completed || c.pc !== pc || c.dc !== dc ||
-          !pc || pc.connectionState === 'closed' || pc.signalingState === 'closed' ||
-          !dc || dc.readyState !== 'open';
-      };
+      var setupTimeoutMs = (typeof host.setupTimeoutMs === 'number' && host.setupTimeoutMs > 0)
+        ? host.setupTimeoutMs : SETUP_TIMEOUT_MS;
+      var directGatherTimeoutMs = (typeof host.directGatherTimeoutMs === 'number' && host.directGatherTimeoutMs > 0)
+        ? host.directGatherTimeoutMs : DIRECT_GATHER_TIMEOUT_MS;
+      var directConnectTimeoutMs = (typeof host.directConnectTimeoutMs === 'number' && host.directConnectTimeoutMs > 0)
+        ? host.directConnectTimeoutMs : DIRECT_CONNECT_TIMEOUT_MS;
 
-      function failTransfer(nextState, outcome, reason) {
-        if (reportedFail || completed || stale()) return;
-        reportedFail = true;
-        clearPlayIntent(c);
-        chunks = [];
-        if (machine) machine.cancel(reason);
-        disposeTransfer(c, normOutcome(outcome || 'failed'), true);
-        if (nextState === STATES.ACCESS_DENIED) clearAssetMeta(c);
-        setState(c, nextState || STATES.DIRECT_FAILED, reason || '');
-      }
+      async function runAttempt(opts) {
+        var attemptMode = opts.mode; // 'direct' | 'relay_fallback'
+        var isRelay = attemptMode === 'relay_fallback';
+        var allowFallback = !isRelay && !!opts.allowFallback;
+        var allowedRelayIps = isRelay ? (opts.allowedRelayIps || []) : null;
+        var relayPortMin = isRelay ? opts.relayPortMin : 61000;
+        var relayPortMax = isRelay ? opts.relayPortMax : 61031;
 
-      function armStall() {
-        if (c.stallTimer) clearTimeout(c.stallTimer);
-        c.stallTimer = setTimeout(function () {
-          failTransfer(STATES.DIRECT_FAILED, 'stall_timeout', 'Transfer stalled');
-        }, STALL_TIMEOUT_MS);
-      }
+        c.transport = isRelay ? 'relay' : 'direct';
+        c.lastAttemptMode = attemptMode;
+        c.received = 0;
 
-      c.setupTimer = setTimeout(function () {
-        failTransfer(STATES.DIRECT_FAILED, 'setup_timeout', 'Connection timed out');
-      }, SETUP_TIMEOUT_MS);
+        var setupDeadline = Date.now() + setupTimeoutMs;
+        var pc = null;
+        var dc = null;
+        var dtlsT = null;
+        var onDtlsState = null;
+        var machine = null;
+        var chunks = [];
+        var stagingFailed = false;
+        var completed = false;
+        var reportedFail = false;
+        var answerApplied = false;
+        var iceConnected = false;
+        var dtlsFailed = false;
+        var dcOpened = false;
+        var candDiag = { local: { host: 0, srflx: 0 }, remote: { host: 0, srflx: 0 } };
+        var msgChain = Promise.resolve();
+        var resolveAttempt = null;
+        var attemptPromise = new Promise(function (resolve) { resolveAttempt = resolve; });
+        var fallbackTrigger = null;
 
-      try {
-        pc = new root.RTCPeerConnection({
-          iceServers: sanitizeIceServers(c.iceServers),
-          iceTransportPolicy: 'all',
-        });
-        c.pc = pc;
-        pc.ondatachannel = function (ev) {
-          // Reject any unexpected sender-created channels.
-          if (ev && ev.channel) { try { ev.channel.close(); } catch (_e) { /* ignored */ } }
-          failTransfer(STATES.DIRECT_FAILED, 'unexpected_channel', 'Unexpected DataChannel');
-        };
-        pc.onconnectionstatechange = function () {
-          if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-            if (!completed) failTransfer(STATES.DIRECT_FAILED, 'connection_failed', 'Connection closed');
-          }
-        };
-        dc = pc.createDataChannel(CHANNEL_LABEL, { ordered: true });
-        dc.binaryType = 'arraybuffer';
-        c.dc = dc;
-
-        var offer = await pc.createOffer();
-        if (stale() || c.pc !== pc) return snapshot(c);
-        await pc.setLocalDescription(offer);
-        if (stale() || c.pc !== pc) return snapshot(c);
-        await waitIceComplete(pc, Math.min(setupDeadline, Date.now() + 8000), abortCtl.signal);
-        if (stale() || c.pc !== pc) return snapshot(c);
-
-        var offerSdp = pc.localDescription && pc.localDescription.sdp || '';
-        var offerCheck = validateSdp(offerSdp);
-        if (!offerCheck.ok) {
-          failTransfer(STATES.DIRECT_FAILED, 'bad_offer_sdp', offerCheck.reason);
-          return snapshot(c);
+        function onAbortAttempt() {
+          settleAttempt({ fallback: false });
+        }
+        if (abortCtl && abortCtl.signal) {
+          abortCtl.signal.addEventListener('abort', onAbortAttempt, { once: true });
         }
 
-        var sess;
-        try {
-          sess = await host.api('POST', '/api/v1/messages/' + c.mid + '/widget/audio/sessions', {
-            asset_id: c.assetId,
-            offer_sdp: offerSdp,
-          }, abortCtl.signal);
-        } catch (err) {
-          if (stale()) return snapshot(c);
-          var st = errStatus(err);
-          var ec = errCode(err);
-          if (st === 409 && ec === 'source_offline') failTransfer(STATES.SENDER_UNAVAILABLE, 'source_offline', 'Sender offline');
-          else if (st === 403 || st === 404) {
-            if (cs) await cs.deleteForWidget(c.mid);
-            if (stale()) return snapshot(c);
-            failTransfer(STATES.ACCESS_DENIED, 'denied', 'Audio unavailable');
+        function settleAttempt(res) {
+          if (abortCtl && abortCtl.signal) {
+            try { abortCtl.signal.removeEventListener('abort', onAbortAttempt); } catch (_e) { /* ignored */ }
+          }
+          if (resolveAttempt) {
+            var fn = resolveAttempt;
+            resolveAttempt = null;
+            fn(res || { fallback: false });
+          }
+        }
+
+        function cleanupAttemptPeersOnly() {
+          clearTimers(c);
+          if (dtlsT && onDtlsState && typeof dtlsT.removeEventListener === 'function') {
+            try { dtlsT.removeEventListener('statechange', onDtlsState); } catch (_e) { /* ignored */ }
+          }
+          dtlsT = null;
+          onDtlsState = null;
+          if (dc) {
+            try { dc.onmessage = null; dc.onopen = null; dc.onclose = null; dc.onerror = null; dc.close(); } catch (_e) { /* ignored */ }
+            if (c.dc === dc) c.dc = null;
+            dc = null;
+          }
+          if (pc) {
+            try {
+              pc.ondatachannel = null;
+              pc.onconnectionstatechange = null;
+              pc.oniceconnectionstatechange = null;
+              pc.close();
+            } catch (_e) { /* ignored */ }
+            if (c.pc === pc) c.pc = null;
+            pc = null;
+          }
+          var oldTid = c.transferId;
+          c.transferId = null;
+          if (oldTid && cs) {
+            cs.clearStage(oldTid).catch(function () {});
+          }
+        }
+
+        var peerDead = function () {
+          return stale() || reportedFail || completed || c.pc !== pc || c.dc !== dc ||
+            !pc || pc.connectionState === 'closed' || pc.signalingState === 'closed' ||
+            !dc || dc.readyState !== 'open';
+        };
+
+        function formatDiag(detailText) {
+          var loc = candDiag.local;
+          var rem = candDiag.remote;
+          var locPart = 'local host=' + loc.host + ' srflx=' + loc.srflx + (loc.relay ? ' relay=' + loc.relay : '');
+          var remPart = 'remote host=' + rem.host + ' srflx=' + rem.srflx + (rem.relay ? ' relay=' + rem.relay : '');
+          var diag = locPart + ', ' + remPart;
+          return { text: (detailText ? detailText + ' ' : '') + '[' + diag + ']', diag: diag };
+        }
+
+        function failAttempt(nextState, outcome, reasonText, signalReason) {
+          if (reportedFail || completed || stale()) {
+            settleAttempt(fallbackTrigger || { fallback: false });
+            return;
+          }
+          var effReason = signalReason || outcome || 'failed';
+          // Automatic viewer-only 1-leg relay fallback triggers ONLY for eligible ICE failures
+          // after direct signaling succeeded (answerApplied) and before DataChannel open.
+          if (allowFallback && !dcOpened && answerApplied && !dtlsFailed &&
+              RELAY_ELIGIBLE_REASONS[effReason] && c.sessionId) {
+            reportedFail = true;
+            chunks = [];
+            if (machine) machine.cancel(reasonText || effReason);
+            var directSid = c.sessionId;
+            c.sessionId = null;
+            cleanupAttemptPeersOnly();
+            fallbackTrigger = {
+              fallback: true,
+              reason: effReason,
+              directSid: directSid,
+              detail: formatDiag(reasonText || effReason).text,
+            };
+            settleAttempt(fallbackTrigger);
+            return;
+          }
+
+          reportedFail = true;
+          clearPlayIntent(c);
+          chunks = [];
+          if (machine) machine.cancel(reasonText || effReason);
+          if (dtlsT && onDtlsState && typeof dtlsT.removeEventListener === 'function') {
+            try { dtlsT.removeEventListener('statechange', onDtlsState); } catch (_e) { /* ignored */ }
+          }
+          dtlsT = null;
+          onDtlsState = null;
+          disposeTransfer(c, normOutcome(outcome || 'failed'), true, effReason);
+          if (nextState === STATES.ACCESS_DENIED) clearAssetMeta(c);
+          var detail = reasonText || '';
+          if ((nextState || STATES.DIRECT_FAILED) === STATES.DIRECT_FAILED) {
+            var fd = formatDiag(detail);
+            detail = fd.text;
+            if (typeof console !== 'undefined' && typeof console.debug === 'function') {
+              try { console.debug('[lyra-audio]', effReason, fd.diag); } catch (_e) { /* ignored */ }
+            }
+          }
+          setState(c, nextState || STATES.DIRECT_FAILED, detail);
+          settleAttempt({ fallback: false });
+        }
+
+        function armStall() {
+          if (c.stallTimer) clearTimeout(c.stallTimer);
+          c.stallTimer = setTimeout(function () {
+            failAttempt(STATES.DIRECT_FAILED, 'stall_timeout', 'Transfer stalled', 'stall_timeout');
+          }, STALL_TIMEOUT_MS);
+        }
+
+        c.setupTimer = setTimeout(function () {
+          if (dtlsFailed || isDtlsFailure(pc, iceConnected)) {
+            failAttempt(STATES.DIRECT_FAILED, 'dtls_failed', 'DTLS handshake failed', 'dtls_failed');
           } else {
-            failTransfer(STATES.DIRECT_FAILED, 'session_failed', 'Could not start session');
+            failAttempt(STATES.DIRECT_FAILED, 'setup_timeout', 'Connection timed out', 'setup_timeout');
           }
-          return snapshot(c);
-        }
-        if (stale() || c.pc !== pc) return snapshot(c);
+        }, setupTimeoutMs);
 
-        c.sessionId = sess.session_id;
-        c.transferId = sess.transfer_id;
-        if (cs && c.transferId) {
-          cs.acquireTransferStage(c.transferId).catch(function () {});
-        }
-
-        machine = createReceiverMachine({
-          expectedTransferId: sess.transfer_id,
-          expectedAsset: {
-            id: found.id,
-            sha256: found.sha256,
-            size: found.size,
-            mime: found.mime,
-            codec: found.codec,
-          },
-          onControl: function (raw) {
-            if (dc && dc.readyState === 'open') dc.send(raw);
-          },
-          onStageBatch: function (idx, batchBytes) {
-            if (stagingFailed || !cs || stale() || reportedFail || completed || !c.transferId) return Promise.resolve();
-            return cs.putStageChunk(c.transferId, idx, batchBytes).catch(function () {
-              stagingFailed = true;
-            });
-          },
-          onProgress: function (recv, total) {
-            if (stale() || reportedFail || completed) return;
-            c.received = recv;
-            c.total = total;
-            armStall();
-            updateProgressDom(c);
-            emitState(c);
-          },
-        });
-
-        var finishedOpen = new Promise(function (resolve, reject) {
-          dc.onopen = async function () {
-            if (peerDead()) { resolve(); return; }
-            if (c.setupTimer) { clearTimeout(c.setupTimer); c.setupTimer = 0; }
-            var check;
-            try { check = await verifyLiveDirectPair(pc, 6, peerDead, abortCtl.signal); }
-            catch (err) {
-              if (stale() || reportedFail || completed || c.pc !== pc) { resolve(); return; }
-              reject(err);
+        try {
+          var pcConfig = isRelay
+            ? { iceServers: sanitizeRelayIceServers(opts.iceServers), iceTransportPolicy: 'relay' }
+            : { iceServers: sanitizeIceServers(opts.iceServers), iceTransportPolicy: 'all' };
+          pc = new root.RTCPeerConnection(pcConfig);
+          c.pc = pc;
+          pc.ondatachannel = function (ev) {
+            if (ev && ev.channel) {
+              try { ev.channel.binaryType = 'arraybuffer'; } catch (_e) { /* ignored */ }
+              try { ev.channel.close(); } catch (_e) { /* ignored */ }
+            }
+            failAttempt(STATES.DIRECT_FAILED, 'unexpected_channel', 'Unexpected DataChannel', 'unexpected_channel');
+          };
+          pc.oniceconnectionstatechange = function () {
+            if (stale() || completed || reportedFail || c.pc !== pc) return;
+            var ics = pc.iceConnectionState;
+            if (ics === 'connected' || ics === 'completed') {
+              iceConnected = true;
               return;
             }
-            if (peerDead()) { resolve(); return; }
+            if (ics === 'failed') {
+              if (dtlsFailed || isDtlsFailure(pc, iceConnected)) {
+                failAttempt(STATES.DIRECT_FAILED, 'dtls_failed', 'DTLS handshake failed', 'dtls_failed');
+              } else if (!dcOpened && answerApplied) {
+                failAttempt(STATES.DIRECT_FAILED, 'ice_failed', 'Direct ICE failed', 'ice_failed');
+              } else {
+                failAttempt(STATES.DIRECT_FAILED, 'connection_failed', 'ICE connection failed', 'transfer_aborted');
+              }
+            }
+          };
+          pc.onconnectionstatechange = function () {
+            if (stale() || completed || reportedFail || c.pc !== pc) return;
+            var csState = pc.connectionState;
+            if (csState === 'failed') {
+              if (dtlsFailed || isDtlsFailure(pc, iceConnected)) {
+                dtlsFailed = true;
+                failAttempt(STATES.DIRECT_FAILED, 'dtls_failed', 'DTLS handshake failed', 'dtls_failed');
+              } else if (!dcOpened && answerApplied && pc.iceConnectionState === 'failed') {
+                failAttempt(STATES.DIRECT_FAILED, 'ice_failed', 'Direct ICE failed', 'ice_failed');
+              } else {
+                failAttempt(STATES.DIRECT_FAILED, 'connection_failed', 'Connection failed', 'transfer_aborted');
+              }
+            } else if (csState === 'closed') {
+              if (!completed) failAttempt(STATES.DIRECT_FAILED, 'connection_failed', 'Connection closed', 'transfer_aborted');
+            }
+          };
+          dc = pc.createDataChannel(CHANNEL_LABEL, { ordered: true });
+          dc.binaryType = 'arraybuffer';
+          c.dc = dc;
+
+          var offer = await pc.createOffer();
+          if (stale() || c.pc !== pc) { settleAttempt({ fallback: false }); return attemptPromise; }
+          await pc.setLocalDescription(offer);
+          if (stale() || c.pc !== pc) { settleAttempt({ fallback: false }); return attemptPromise; }
+          var gatherBudget = isRelay ? 8000 : directGatherTimeoutMs;
+          var gatherFloor = (!isRelay && typeof host.directGatherTimeoutMs === 'number' && host.directGatherTimeoutMs > 0 && host.directGatherTimeoutMs < 250)
+            ? Math.max(20, host.directGatherTimeoutMs) : 250;
+          await waitIceComplete(pc, Math.min(setupDeadline, Date.now() + gatherBudget), abortCtl.signal, gatherFloor);
+          if (stale() || c.pc !== pc) { settleAttempt({ fallback: false }); return attemptPromise; }
+
+          var rawOfferSdp = pc.localDescription && pc.localDescription.sdp || '';
+          var offerSdp = sanitizeOfferSdp(rawOfferSdp, { mode: attemptMode });
+          candDiag.local = countSdpCandidateTypes(offerSdp);
+          var offerCheck = isRelay
+            ? validateSdpForMode(offerSdp, {
+                mode: 'relay_fallback',
+                allowedRelayIps: allowedRelayIps,
+                relayPortMin: relayPortMin,
+                relayPortMax: relayPortMax,
+              })
+            : validateSdpForMode(offerSdp, { mode: 'direct' });
+          if (!offerCheck.ok) {
+            failAttempt(STATES.DIRECT_FAILED, 'bad_offer_sdp', offerCheck.reason, 'bad_offer_sdp');
+            return attemptPromise;
+          }
+
+          var sessPayload = {
+            asset_id: c.assetId,
+            offer_sdp: offerSdp,
+          };
+          if (isRelay) {
+            sessPayload.mode = 'relay_fallback';
+            sessPayload.fallback_token = opts.fallbackToken;
+          }
+          var sess;
+          try {
+            sess = await host.api('POST', '/api/v1/messages/' + c.mid + '/widget/audio/sessions', sessPayload, abortCtl.signal);
+          } catch (err) {
+            if (stale()) { settleAttempt({ fallback: false }); return attemptPromise; }
+            var st = errStatus(err);
+            var ec = errCode(err);
+            if (st === 409 && ec === 'source_offline') {
+              failAttempt(STATES.SENDER_UNAVAILABLE, 'source_offline', 'Sender offline', 'source_offline');
+            } else if (st === 403 || st === 404) {
+              if (cs) await cs.deleteForWidget(c.mid);
+              if (stale()) { settleAttempt({ fallback: false }); return attemptPromise; }
+              failAttempt(STATES.ACCESS_DENIED, 'denied', 'Audio unavailable', 'denied');
+            } else {
+              failAttempt(STATES.DIRECT_FAILED, 'session_failed', 'Could not start session', 'session_failed');
+            }
+            return attemptPromise;
+          }
+          if (stale() || c.pc !== pc) { settleAttempt({ fallback: false }); return attemptPromise; }
+
+          c.sessionId = sess.session_id;
+          c.transferId = sess.transfer_id;
+          if (cs && c.transferId) {
+            cs.acquireTransferStage(c.transferId).catch(function () {});
+          }
+
+          machine = createReceiverMachine({
+            expectedTransferId: sess.transfer_id,
+            expectedAsset: {
+              id: found.id,
+              sha256: found.sha256,
+              size: found.size,
+              mime: found.mime,
+              codec: found.codec,
+            },
+            onControl: function (raw) {
+              if (dc && dc.readyState === 'open') dc.send(raw);
+            },
+            onStageBatch: function (idx, batchBytes) {
+              if (stagingFailed || !cs || stale() || reportedFail || completed || !c.transferId) return Promise.resolve();
+              return cs.putStageChunk(c.transferId, idx, batchBytes).catch(function () {
+                stagingFailed = true;
+              });
+            },
+            onProgress: function (recv, total) {
+              if (stale() || reportedFail || completed) return;
+              c.received = recv;
+              c.total = total;
+              armStall();
+              updateProgressDom(c);
+              emitState(c);
+            },
+          });
+
+          dc.onopen = async function () {
+            if (peerDead()) { settleAttempt({ fallback: false }); return; }
+            dcOpened = true;
+            if (c.setupTimer) { clearTimeout(c.setupTimer); c.setupTimer = 0; }
+            if (c.directConnectTimer) { clearTimeout(c.directConnectTimer); c.directConnectTimer = 0; }
+            var check;
+            try { check = await verifyLivePair(pc, 10, peerDead, abortCtl.signal, attemptMode, allowedRelayIps); }
+            catch (err) {
+              if (!stale() && !reportedFail && !completed && c.pc === pc) {
+                failAttempt(STATES.DIRECT_FAILED, 'exception', String(err && err.message || 'Pair verification error'), 'transfer_aborted');
+              }
+              settleAttempt({ fallback: false });
+              return;
+            }
+            if (peerDead()) { settleAttempt({ fallback: false }); return; }
             if (!check.ok) {
-              failTransfer(STATES.DIRECT_FAILED, 'relay_or_unknown_pair', check.reason);
-              resolve();
+              failAttempt(STATES.DIRECT_FAILED, 'relay_or_unknown_pair', check.reason, 'relay_or_unknown_pair');
               return;
             }
             var iceT = pc.sctp && pc.sctp.transport && pc.sctp.transport.iceTransport;
             if (iceT && typeof iceT.addEventListener === 'function') {
               iceT.addEventListener('selectedcandidatepairchange', function () {
                 if (peerDead()) return;
-                verifyLiveDirectPair(pc, 1, peerDead, abortCtl.signal).then(function (r) {
+                verifyLivePair(pc, 1, peerDead, abortCtl.signal, attemptMode, allowedRelayIps).then(function (r) {
                   if (peerDead()) return;
-                  if (!r.ok) failTransfer(STATES.DIRECT_FAILED, 'pair_changed_non_direct', r.reason);
+                  if (!r.ok) failAttempt(STATES.DIRECT_FAILED, 'pair_changed_non_direct', r.reason, 'pair_non_direct');
                 }).catch(function () {});
               });
             }
             c.statsTimer = setInterval(function () {
               if (peerDead()) return;
-              verifyLiveDirectPair(pc, 1, peerDead, abortCtl.signal).then(function (r) {
+              verifyLivePair(pc, 1, peerDead, abortCtl.signal, attemptMode, allowedRelayIps).then(function (r) {
                 if (peerDead()) return;
-                if (!r.ok) failTransfer(STATES.DIRECT_FAILED, 'pair_non_direct', r.reason);
+                if (!r.ok) failAttempt(STATES.DIRECT_FAILED, 'pair_non_direct', r.reason, 'pair_non_direct');
               }).catch(function () {});
             }, 2000);
             armStall();
             setState(c, STATES.TRANSFERRING);
             var startRes = machine.start();
-            if (!startRes.ok) failTransfer(STATES.DIRECT_FAILED, 'protocol_error', startRes.reason);
-            resolve();
+            if (!startRes.ok) failAttempt(STATES.DIRECT_FAILED, 'protocol_error', startRes.reason, 'protocol_error');
+            settleAttempt({ fallback: false });
           };
           dc.onerror = function () {
-            if (!completed) failTransfer(STATES.DIRECT_FAILED, 'dc_error', 'DataChannel error');
-            resolve();
+            if (!completed) failAttempt(STATES.DIRECT_FAILED, 'dc_error', 'DataChannel error', 'transfer_aborted');
           };
           dc.onclose = function () {
-            if (!completed && !reportedFail) failTransfer(STATES.DIRECT_FAILED, 'dc_closed', 'DataChannel closed');
-            resolve();
+            if (!completed && !reportedFail) failAttempt(STATES.DIRECT_FAILED, 'dc_closed', 'DataChannel closed', 'transfer_aborted');
           };
-          dc.onmessage = async function (ev) {
-            if (stale() || reportedFail || completed) return;
-            var d = ev.data;
-            if (typeof d === 'string') {
-              var cr = machine.handleControl(d);
-              if (!cr.ok) {
-                failTransfer(STATES.DIRECT_FAILED, cr.cancelled ? 'sender_cancelled' : 'protocol_error', cr.reason);
-                return;
-              }
-              if (machine.getState() === 'ended') {
-                clearTimers(c);
-                setState(c, STATES.VERIFYING);
-                var preEndPair = await verifyLiveDirectPair(pc, 1, function () {
-                  return stale() || reportedFail || completed || c.pc !== pc;
-                }, abortCtl.signal);
-                if (stale() || reportedFail || completed || c.pc !== pc) return;
-                if (!preEndPair.ok) {
-                  failTransfer(STATES.DIRECT_FAILED, 'pair_non_direct', preEndPair.reason);
+          dc.onmessage = function (ev) {
+            var d = ev && ev.data;
+            // Serialize all frames/controls (including Blob->ArrayBuffer conversion) so order cannot drift.
+            msgChain = msgChain.then(async function () {
+              if (stale() || reportedFail || completed) return;
+              if (typeof d === 'string') {
+                var cr = machine.handleControl(d);
+                if (!cr.ok) {
+                  failAttempt(STATES.DIRECT_FAILED, cr.cancelled ? 'sender_cancelled' : 'protocol_error',
+                    cr.reason, cr.cancelled ? 'sender_cancelled' : 'protocol_error');
                   return;
                 }
-                var vres = await machine.verify();
-                if (stale() || reportedFail) return;
-                if (!vres.ok) {
-                  failTransfer(STATES.DIRECT_FAILED, 'integrity_failed', vres.reason);
-                  return;
+                if (machine.getState() === 'ended') {
+                  clearTimers(c);
+                  setState(c, STATES.VERIFYING);
+                  var preEndPair = await verifyLivePair(pc, 1, function () {
+                    return stale() || reportedFail || completed || c.pc !== pc;
+                  }, abortCtl.signal, attemptMode, allowedRelayIps);
+                  if (stale() || reportedFail || completed || c.pc !== pc) return;
+                  if (!preEndPair.ok) {
+                    failAttempt(STATES.DIRECT_FAILED, 'pair_non_direct', preEndPair.reason, 'pair_non_direct');
+                    return;
+                  }
+                  var vres = await machine.verify();
+                  if (stale() || reportedFail) return;
+                  if (!vres.ok) {
+                    failAttempt(STATES.DIRECT_FAILED, 'integrity_failed', vres.reason, 'integrity_failed');
+                    return;
+                  }
+                  var totalLen = 0;
+                  for (var ci = 0; ci < chunks.length; ci++) totalLen += chunks[ci].byteLength;
+                  var merged = new Uint8Array(totalLen);
+                  var coff = 0;
+                  for (var cj = 0; cj < chunks.length; cj++) {
+                    merged.set(chunks[cj], coff);
+                    coff += chunks[cj].byteLength;
+                  }
+                  chunks = [];
+                  var mp4 = validateMp4Bytes(merged, { maxBytes: MAX_AUDIO_BYTES });
+                  if (stale() || reportedFail) return;
+                  if (!mp4.ok) {
+                    failAttempt(STATES.UNSUPPORTED_FORMAT, 'invalid_mp4', mp4.reason, 'invalid_mp4');
+                    return;
+                  }
+                  var audioBuf = merged.buffer;
+                  var blob = new Blob([audioBuf], { type: 'audio/mp4' });
+                  var storedRes = { stored: false, quotaFallback: true };
+                  if (cs && !stagingFailed) {
+                    storedRes = await cs.commitVerified({
+                      meta: {
+                        org: currentOrg(),
+                        principalId: pid,
+                        convId: c.convId,
+                        messageId: c.mid,
+                        assetId: c.assetId,
+                        sha256: found.sha256,
+                        title: found.title || 'Audio recording',
+                        mime: 'audio/mp4',
+                        codec: 'mp4a.40.2',
+                        durationMs: mp4.durationMs || Number(found.duration_ms) || 0,
+                      },
+                      bytes: audioBuf,
+                      blob: blob,
+                      transferId: c.transferId,
+                      activeKeys: activeCacheKeys(),
+                      isStale: function () { return stale() || reportedFail || completed; },
+                    });
+                  } else if (cs) {
+                    await cs.clearStage(c.transferId);
+                  }
+                  if (stale() || reportedFail || (storedRes && storedRes.cancelled)) return;
+                  // Final renomination check immediately before VERIFIED / complete.
+                  var preVerifyPair = await verifyLivePair(pc, 1, function () {
+                    return stale() || reportedFail || completed || c.pc !== pc;
+                  }, abortCtl.signal, attemptMode, allowedRelayIps);
+                  if (stale() || reportedFail || completed || c.pc !== pc) return;
+                  if (!preVerifyPair.ok) {
+                    if (storedRes && storedRes.stored && storedRes.key && cs) {
+                      await cs.deleteByKey(storedRes.key, c.mid).catch(function () {});
+                    }
+                    failAttempt(STATES.DIRECT_FAILED, 'pair_non_direct', preVerifyPair.reason, 'pair_non_direct');
+                    return;
+                  }
+                  machine.sendVerified();
+                  completed = true;
+                  var sidDone = c.sessionId;
+                  c.sessionId = null;
+                  if (sidDone) {
+                    host.api('POST', '/api/v1/messages/' + c.mid + '/widget/audio/sessions/' + encodeURIComponent(sidDone) + '/signal', {
+                      type: 'complete',
+                      outcome: 'verified',
+                      bytes_transferred: audioBuf.byteLength,
+                    }).catch(function () {});
+                  }
+                  var finalSeek = c.pendingTransferSeek !== null ? c.pendingTransferSeek : initialSeek;
+                  if (dtlsT && onDtlsState && typeof dtlsT.removeEventListener === 'function') {
+                    try { dtlsT.removeEventListener('statechange', onDtlsState); } catch (_e) { /* ignored */ }
+                  }
+                  dtlsT = null;
+                  onDtlsState = null;
+                  disposeTransfer(c, 'verified', false);
+                  var targetState = storedRes.stored ? STATES.CACHED : STATES.STORAGE_UNAVAILABLE;
+                  bindBlobPlayback(c, blob, storedRes.key || null, !!storedRes.stored, targetState, found.id, found.sha256, finalSeek, false);
+                  tryAutoPlayFromTransfer(finalSeek);
                 }
-                var blob = new Blob(chunks, { type: 'audio/mp4' });
-                chunks = [];
-                var mp4 = await validateMp4Blob(blob, { maxBytes: MAX_AUDIO_BYTES });
-                if (stale() || reportedFail) return;
-                if (!mp4.ok) {
-                  failTransfer(STATES.UNSUPPORTED_FORMAT, 'invalid_mp4', mp4.reason);
-                  return;
+              } else {
+                var bin = d;
+                if (typeof Blob !== 'undefined' && bin instanceof Blob) {
+                  if (typeof bin.size !== 'number' || bin.size < HEADER_BYTES + 1 || bin.size > MAX_DATA_FRAME) {
+                    failAttempt(STATES.DIRECT_FAILED, 'data_error', 'DATA frame length out of bounds', 'data_error');
+                    return;
+                  }
+                  try { bin = await bin.arrayBuffer(); }
+                  catch (_e) {
+                    failAttempt(STATES.DIRECT_FAILED, 'data_error', 'Blob read failed', 'data_error');
+                    return;
+                  }
+                  if (stale() || reportedFail || completed) return;
                 }
-                var storedRes = { stored: false, quotaFallback: true };
-                if (cs && !stagingFailed) {
-                  storedRes = await cs.commitVerified({
-                    meta: {
-                      org: currentOrg(),
-                      principalId: pid,
-                      convId: c.convId,
-                      messageId: c.mid,
-                      assetId: c.assetId,
-                      sha256: found.sha256,
-                      title: found.title || 'Audio recording',
-                      mime: 'audio/mp4',
-                      codec: 'mp4a.40.2',
-                      durationMs: mp4.durationMs || Number(found.duration_ms) || 0,
-                    },
-                    blob: blob,
-                    transferId: c.transferId,
-                    activeKeys: activeCacheKeys(),
-                    isStale: function () { return stale() || reportedFail || completed; },
-                  });
-                } else if (cs) {
-                  await cs.clearStage(c.transferId);
+                if (bin instanceof ArrayBuffer || ArrayBuffer.isView(bin)) {
+                  var dr = machine.handleData(bin);
+                  if (!dr.ok) {
+                    failAttempt(STATES.DIRECT_FAILED, 'data_error', dr.reason, 'data_error');
+                    return;
+                  }
+                  var frame = decodeDataFrame(bin);
+                  if (frame.ok) {
+                    var part = new Uint8Array(frame.len);
+                    part.set(frame.payload);
+                    chunks.push(part);
+                  }
                 }
-                if (stale() || reportedFail || (storedRes && storedRes.cancelled)) return;
-                machine.sendVerified();
-                completed = true;
-                var sidDone = c.sessionId;
-                c.sessionId = null;
-                if (sidDone) {
-                  host.api('POST', '/api/v1/messages/' + c.mid + '/widget/audio/sessions/' + encodeURIComponent(sidDone) + '/signal', {
-                    type: 'complete',
-                    outcome: 'verified',
-                    bytes_transferred: blob.size,
-                  }).catch(function () {});
-                }
-                var finalSeek = c.pendingTransferSeek !== null ? c.pendingTransferSeek : initialSeek;
-                disposeTransfer(c, 'verified', false);
-                var targetState = storedRes.stored ? STATES.CACHED : STATES.STORAGE_UNAVAILABLE;
-                bindBlobPlayback(c, blob, storedRes.key || null, !!storedRes.stored, targetState, found.id, found.sha256, finalSeek);
-                tryAutoPlayFromTransfer(finalSeek);
               }
-            } else if (d instanceof ArrayBuffer || ArrayBuffer.isView(d)) {
-              var dr = machine.handleData(d);
-              if (!dr.ok) {
-                failTransfer(STATES.DIRECT_FAILED, 'data_error', dr.reason);
-                return;
+            }).catch(function (err) {
+              if (!stale() && !completed && !reportedFail) {
+                failAttempt(STATES.DIRECT_FAILED, 'data_error', String(err && err.message || 'Transfer error'), 'data_error');
               }
-              var frame = decodeDataFrame(d);
-              if (frame.ok) {
-                var part = new Uint8Array(frame.len);
-                part.set(frame.payload);
-                chunks.push(part);
-              }
-            }
+            });
           };
-        });
 
-        // Long-poll signaling channel until we receive answer_sdp (or reject/cancel/timeout).
-        var answerSdp = null;
-        while (!answerSdp && !stale() && !reportedFail && Date.now() < setupDeadline) {
-          var waitSec = Math.max(1, Math.min(20, Math.ceil((setupDeadline - Date.now()) / 1000)));
-          var sig;
-          try {
-            sig = await host.api('GET',
-              '/api/v1/messages/' + c.mid + '/widget/audio/sessions/' + encodeURIComponent(c.sessionId) + '/signal?wait=' + waitSec,
-              undefined,
-              abortCtl.signal);
-          } catch (err) {
-            if (stale() || reportedFail) return snapshot(c);
-            var st2 = errStatus(err);
-            var ec2 = errCode(err);
-            if (st2 === 403 || (st2 === 404 && ec2 !== 'no_audio_session')) {
-              if (cs) await cs.deleteForWidget(c.mid);
-              if (stale() || reportedFail) return snapshot(c);
-              failTransfer(STATES.ACCESS_DENIED, 'rejected', 'Audio unavailable');
-            } else {
-              failTransfer(STATES.DIRECT_FAILED, 'failed', 'Signaling failed');
+          // Long-poll signaling channel until we receive answer_sdp (or reject/cancel/timeout).
+          var answerSdp = null;
+          while (!answerSdp && !stale() && !reportedFail && Date.now() < setupDeadline) {
+            var waitSec = Math.max(1, Math.min(20, Math.ceil((setupDeadline - Date.now()) / 1000)));
+            var sig;
+            try {
+              sig = await host.api('GET',
+                '/api/v1/messages/' + c.mid + '/widget/audio/sessions/' + encodeURIComponent(c.sessionId) + '/signal?wait=' + waitSec,
+                undefined,
+                abortCtl.signal);
+            } catch (err) {
+              if (stale() || reportedFail) { settleAttempt({ fallback: false }); return attemptPromise; }
+              var st2 = errStatus(err);
+              var ec2 = errCode(err);
+              if (st2 === 403 || (st2 === 404 && ec2 !== 'no_audio_session')) {
+                if (cs) await cs.deleteForWidget(c.mid);
+                if (stale() || reportedFail) { settleAttempt({ fallback: false }); return attemptPromise; }
+                failAttempt(STATES.ACCESS_DENIED, 'rejected', 'Audio unavailable', 'denied');
+              } else {
+                failAttempt(STATES.DIRECT_FAILED, 'failed', 'Signaling failed', 'session_failed');
+              }
+              return attemptPromise;
             }
-            return snapshot(c);
-          }
-          if (stale() || reportedFail) return snapshot(c);
-          if (!sig) continue;
-          if (sig.status === 'answered' && typeof sig.answer_sdp === 'string') {
-            answerSdp = sig.answer_sdp;
-          } else if (sig.status === 'rejected' || sig.status === 'cancelled' || sig.status === 'expired') {
-            failTransfer(sig.reason === 'source_offline' ? STATES.SENDER_UNAVAILABLE : STATES.DIRECT_FAILED,
-              sig.status === 'expired' ? 'timeout' : (sig.status === 'cancelled' ? 'cancelled' : 'rejected'),
-              'Source rejected session');
-            return snapshot(c);
-          } else if (sig.signal) {
-            var sObj = sig.signal;
-            if (sObj.type === 'answer' && typeof sObj.sdp === 'string') {
-              answerSdp = sObj.sdp;
-            } else if (sObj.type === 'reject' || sObj.type === 'cancel') {
-              failTransfer(sObj.reason === 'source_offline' ? STATES.SENDER_UNAVAILABLE : STATES.DIRECT_FAILED,
-                sObj.type === 'cancel' ? 'cancelled' : 'rejected', 'Source rejected session');
-              return snapshot(c);
+            if (stale() || reportedFail) { settleAttempt({ fallback: false }); return attemptPromise; }
+            if (!sig) continue;
+            if (sig.status === 'answered' && typeof sig.answer_sdp === 'string') {
+              answerSdp = sig.answer_sdp;
+            } else if (sig.status === 'rejected' || sig.status === 'cancelled' || sig.status === 'expired') {
+              failAttempt(sig.reason === 'source_offline' ? STATES.SENDER_UNAVAILABLE : STATES.DIRECT_FAILED,
+                sig.status === 'expired' ? 'timeout' : (sig.status === 'cancelled' ? 'cancelled' : 'rejected'),
+                'Source rejected session',
+                sig.reason === 'source_offline' ? 'source_offline' : 'source_rejected');
+              return attemptPromise;
+            } else if (sig.signal) {
+              var sObj = sig.signal;
+              if (sObj.type === 'answer' && typeof sObj.sdp === 'string') {
+                answerSdp = sObj.sdp;
+              } else if (sObj.type === 'reject' || sObj.type === 'cancel') {
+                failAttempt(sObj.reason === 'source_offline' ? STATES.SENDER_UNAVAILABLE : STATES.DIRECT_FAILED,
+                  sObj.type === 'cancel' ? 'cancelled' : 'rejected',
+                  'Source rejected session',
+                  sObj.reason === 'source_offline' ? 'source_offline' : 'source_rejected');
+                return attemptPromise;
+              }
             }
           }
-        }
-        if (stale() || reportedFail) return snapshot(c);
-        if (!answerSdp) {
-          failTransfer(STATES.DIRECT_FAILED, 'answer_timeout', 'No answer from source');
-          return snapshot(c);
-        }
-        var ansCheck = validateSdp(answerSdp);
-        if (!ansCheck.ok) {
-          failTransfer(STATES.DIRECT_FAILED, 'bad_answer_sdp', ansCheck.reason);
-          return snapshot(c);
-        }
-        await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
-        if (stale() || reportedFail || c.pc !== pc) return snapshot(c);
-        await finishedOpen;
-      } catch (err) {
-        if (!stale() && !completed && !reportedFail) {
-          failTransfer(STATES.DIRECT_FAILED, 'exception', String(err && err.message || 'Transfer error'));
+          if (stale() || reportedFail) { settleAttempt({ fallback: false }); return attemptPromise; }
+          if (!answerSdp) {
+            failAttempt(STATES.DIRECT_FAILED, 'answer_timeout', 'No answer from source', 'answer_timeout');
+            return attemptPromise;
+          }
+          candDiag.remote = countSdpCandidateTypes(answerSdp);
+          // Sender stays strictly direct (host/srflx only) in BOTH direct and relay_fallback modes.
+          var ansCheck = validateSdpForMode(answerSdp, { mode: 'direct' });
+          if (!ansCheck.ok) {
+            failAttempt(STATES.DIRECT_FAILED, 'bad_answer_sdp', ansCheck.reason, 'bad_answer_sdp');
+            return attemptPromise;
+          }
+          await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+          if (stale() || reportedFail || c.pc !== pc) { settleAttempt({ fallback: false }); return attemptPromise; }
+          answerApplied = true;
+          // Measure post-answer connect timeout strictly from answerApplied (never attempt start).
+          if (c.setupTimer) { clearTimeout(c.setupTimer); c.setupTimer = 0; }
+          if (isRelay && !dcOpened && !reportedFail && !completed) {
+            c.setupTimer = setTimeout(function () {
+              if (stale() || completed || reportedFail || dcOpened || c.pc !== pc) return;
+              if (dtlsFailed || isDtlsFailure(pc, iceConnected)) {
+                failAttempt(STATES.DIRECT_FAILED, 'dtls_failed', 'DTLS handshake failed', 'dtls_failed');
+              } else {
+                failAttempt(STATES.DIRECT_FAILED, 'setup_timeout', 'Relay connection timed out', 'setup_timeout');
+              }
+            }, setupTimeoutMs);
+          }
+
+          // Monitor DTLS transport state so fingerprint mismatches fail closed as dtls_failed (zero fallback).
+          dtlsT = pc.sctp && pc.sctp.transport;
+          if (dtlsT) {
+            if (dtlsT.state === 'failed') {
+              dtlsFailed = true;
+              failAttempt(STATES.DIRECT_FAILED, 'dtls_failed', 'DTLS handshake failed', 'dtls_failed');
+              return attemptPromise;
+            }
+            if (typeof dtlsT.addEventListener === 'function') {
+              onDtlsState = function () {
+                if (stale() || completed || reportedFail || c.pc !== pc) return;
+                if (dtlsT && dtlsT.state === 'failed') {
+                  dtlsFailed = true;
+                  failAttempt(STATES.DIRECT_FAILED, 'dtls_failed', 'DTLS handshake failed', 'dtls_failed');
+                }
+              };
+              dtlsT.addEventListener('statechange', onDtlsState);
+            }
+          }
+
+          if (!isRelay && !dcOpened && !reportedFail && !completed) {
+            c.directConnectTimer = setTimeout(function () {
+              if (stale() || completed || reportedFail || dcOpened || c.pc !== pc) return;
+              if (dtlsFailed || isDtlsFailure(pc, iceConnected)) {
+                failAttempt(STATES.DIRECT_FAILED, 'dtls_failed', 'DTLS handshake failed', 'dtls_failed');
+              } else {
+                failAttempt(STATES.DIRECT_FAILED, 'ice_timeout', 'Direct ICE timed out', 'ice_timeout');
+              }
+            }, directConnectTimeoutMs);
+          }
+
+          return await attemptPromise;
+        } catch (err) {
+          if (!stale() && !completed && !reportedFail) {
+            failAttempt(STATES.DIRECT_FAILED, 'exception', String(err && err.message || 'Transfer error'), 'transfer_aborted');
+          } else {
+            settleAttempt({ fallback: false });
+          }
+          return attemptPromise;
         }
       }
+
+      // Attempt 1: unconditional direct P2P first (zero TURN credentials).
+      var firstRes = await runAttempt({
+        mode: 'direct',
+        iceServers: c.iceServers,
+        allowFallback: c.relayFallbackAvailable,
+      });
+      if (stale() || !firstRes || !firstRes.fallback) {
+        return snapshot(c);
+      }
+
+      // Attempt 2 (at most once): mint short-lived viewer-only TURN grant and connect via 1-leg relay.
+      var grant;
+      try {
+        grant = await host.api(
+          'POST',
+          '/api/v1/messages/' + c.mid + '/widget/audio/sessions/' + encodeURIComponent(firstRes.directSid) + '/relay',
+          { reason: firstRes.reason },
+          abortCtl.signal
+        );
+      } catch (err) {
+        if (stale()) return snapshot(c);
+        var mst = errStatus(err);
+        var mec = errCode(err);
+        c.sessionId = firstRes.directSid;
+        clearPlayIntent(c);
+        if (mst === 403 || (mst === 404 && mec !== 'no_audio_session')) {
+          if (cs) await cs.deleteForWidget(c.mid);
+          if (stale()) return snapshot(c);
+          disposeTransfer(c, 'denied', true, 'denied');
+          clearAssetMeta(c);
+          setState(c, STATES.ACCESS_DENIED, 'Audio unavailable');
+        } else if (mst === 409 && mec === 'source_offline') {
+          disposeTransfer(c, 'source_offline', true, 'source_offline');
+          setState(c, STATES.SENDER_UNAVAILABLE, 'Sender offline');
+        } else {
+          disposeTransfer(c, normOutcome(firstRes.reason), mst !== 404, firstRes.reason);
+          setState(c, STATES.DIRECT_FAILED, firstRes.detail || 'Could not connect directly');
+        }
+        return snapshot(c);
+      }
+      if (stale()) return snapshot(c);
+
+      var relayIce = sanitizeRelayIceServers(grant && grant.ice_servers);
+      var allowedIps = Array.from(normalizeRelayIpSet(grant && grant.allowed_relay_ips));
+      var relayToken = (grant && typeof grant.fallback_token === 'string') ? grant.fallback_token : '';
+      var portMin = grant && Number.isInteger(Number(grant.relay_port_min)) ? Number(grant.relay_port_min) : 61000;
+      var portMax = grant && Number.isInteger(Number(grant.relay_port_max)) ? Number(grant.relay_port_max) : 61031;
+      if (!relayIce.length || !allowedIps.length || !relayToken) {
+        clearPlayIntent(c);
+        disposeTransfer(c, 'failed', false, 'session_failed');
+        setState(c, STATES.DIRECT_FAILED, 'Relay configuration invalid');
+        return snapshot(c);
+      }
+
+      c.transport = 'relay';
+      c.lastAttemptMode = 'relay_fallback';
+      setState(c, STATES.CONNECTING);
+      await runAttempt({
+        mode: 'relay_fallback',
+        iceServers: relayIce,
+        fallbackToken: relayToken,
+        allowedRelayIps: allowedIps,
+        relayPortMin: portMin,
+        relayPortMax: portMax,
+        allowFallback: false,
+      });
       return snapshot(c);
     }
 
@@ -3569,6 +4730,8 @@
         seekController(c, seconds);
         return { ok: true, state: snapshot(c) };
       },
+      canEmbedPlayer: canEmbedPlayer,
+      syncPlayer: syncPlayer,
       attachCard: function (W) {
         var dRec = openDialogs.get(W.key);
         if (dRec) dRec.W = W;
@@ -3589,6 +4752,7 @@
         c.opSeq++;
         clearPlayIntent(c);
         disposeTransfer(c, 'widget_ended', true);
+        syncPlayer(c.W);
       },
       detachWidget: function (widgetKey, forget) {
         if (forget) closeTrackedDialog(widgetKey, true);
@@ -3633,6 +4797,7 @@
             } else {
               updatePlayBtn(c);
               updateTimeDom(c);
+              syncPlayer(c.W);
               emitState(c);
             }
           }
@@ -3699,10 +4864,15 @@
         });
         dropped.forEach(function (k) { notifySubs(k, null); });
         if (target === null) {
-          caches.forEach(function (store) { store.close(); });
+          caches.forEach(function (store) {
+            store.close();
+            if (typeof store.clearLru === 'function') store.clearLru();
+          });
           caches.clear();
         } else if (caches.has(target)) {
-          caches.get(target).close();
+          var targetStore = caches.get(target);
+          targetStore.close();
+          if (typeof targetStore.clearLru === 'function') targetStore.clearLru();
           caches.delete(target);
         }
       },
@@ -3759,6 +4929,8 @@
     MAX_DATA_PAYLOAD: MAX_DATA_PAYLOAD,
     CONTROL_MAX_BYTES: CONTROL_MAX_BYTES,
     SETUP_TIMEOUT_MS: SETUP_TIMEOUT_MS,
+    DIRECT_GATHER_TIMEOUT_MS: DIRECT_GATHER_TIMEOUT_MS,
+    DIRECT_CONNECT_TIMEOUT_MS: DIRECT_CONNECT_TIMEOUT_MS,
     STALL_TIMEOUT_MS: STALL_TIMEOUT_MS,
     BUFFERED_HIGH_WATER: BUFFERED_HIGH_WATER,
     BUFFERED_LOW_WATER: BUFFERED_LOW_WATER,
@@ -3772,8 +4944,15 @@
     decodeDataFrame: decodeDataFrame,
     createReceiverMachine: createReceiverMachine,
     sanitizeIceServers: sanitizeIceServers,
+    sanitizeRelayIceServers: sanitizeRelayIceServers,
+    isPublicUnicastIp: isPublicUnicastIp,
+    canonicalIp: canonicalIp,
+    sanitizeOfferSdp: sanitizeOfferSdp,
+    countSdpCandidateTypes: countSdpCandidateTypes,
     validateSdp: validateSdp,
+    validateSdpForMode: validateSdpForMode,
     inspectDirectStats: inspectDirectStats,
+    inspectRelayStats: inspectRelayStats,
     dbNameFor: dbNameFor,
     cacheKeyFor: cacheKeyFor,
     normOutcome: normOutcome,

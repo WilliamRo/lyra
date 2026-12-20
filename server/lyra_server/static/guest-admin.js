@@ -43,7 +43,9 @@ window.LyraGuestAdmin = (() => {
   }
 
   function button(text, cls, action) {
-    const b = el('button', text, cls);
+    const bare = !cls || /\b(seg-btn|guest-date-day|guest-row-toggle|ctl-face)\b/.test(cls);
+    const fullCls = bare ? cls : (cls + (/\bguest-date-nav\b/.test(cls) ? ' ctl-face is-icon' : ' ctl-face'));
+    const b = el('button', text, fullCls);
     b.type = 'button';
     if (action) b.onclick = action;
     return b;
@@ -285,13 +287,13 @@ window.LyraGuestAdmin = (() => {
     summary.setAttribute('aria-live', 'polite');
 
     const actions = el('div', null, 'grant-actions');
-    const expandBtn = el('button', 'Expand all', 'grant-btn');
+    const expandBtn = el('button', 'Expand all', 'grant-btn ctl-face');
     expandBtn.type = 'button';
     expandBtn.dataset.grantAct = 'expand';
-    const collapseBtn = el('button', 'Collapse all', 'grant-btn');
+    const collapseBtn = el('button', 'Collapse all', 'grant-btn ctl-face');
     collapseBtn.type = 'button';
     collapseBtn.dataset.grantAct = 'collapse';
-    const selectedBtn = el('button', 'Selected only', 'filter');
+    const selectedBtn = el('button', 'Selected only', 'filter ctl-face');
     selectedBtn.type = 'button';
     selectedBtn.dataset.grantAct = 'selected';
     selectedBtn.setAttribute('aria-pressed', 'false');
@@ -618,7 +620,7 @@ window.LyraGuestAdmin = (() => {
 
         const c1 = el('td');
         const controls = el('div', null, 'grant-project-controls');
-        const toggle = el('button', null, 'grant-toggle');
+        const toggle = el('button', null, 'grant-toggle ctl-face is-icon');
         toggle.type = 'button';
         toggle.setAttribute('aria-expanded', String(expanded));
         toggle.setAttribute('aria-label', `${expanded ? 'Collapse' : 'Expand'} ${p.name}`);
@@ -1287,7 +1289,7 @@ window.LyraGuestAdmin = (() => {
       target.focus();
     });
     const grant = assignments(latestProjects, {});
-    const inviteSubmit = el('button', 'Create invite', 'primary');
+    const inviteSubmit = el('button', 'Create invite', 'primary ctl-face');
     inviteSubmit.type = 'submit';
     const inviteCancel = button('Cancel', 'quiet', () => {
       invName.value = '';
@@ -1355,7 +1357,7 @@ window.LyraGuestAdmin = (() => {
     pageState.q = searchInput.value.trim();
     searchInput.setAttribute('aria-label', 'Search guests');
 
-    const statusSeg = el('div', null, 'seg guest-status-seg');
+    const statusSeg = el('div', null, 'seg guest-status-seg ctl-seg');
     statusSeg.setAttribute('role', 'radiogroup');
     statusSeg.setAttribute('aria-label', 'Filter guest accounts by status');
     const segActive = button('', 'seg-btn');

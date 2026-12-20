@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 55
+SCHEMA_VERSION = 60
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -34,6 +34,10 @@ MESSAGES_COMMENT_INDEXES_SQL = (
   'ON messages(conversation_id, id) WHERE comment_thread_id IS NULL; '
   'CREATE INDEX IF NOT EXISTS ix_messages_conv_comments '
   'ON messages(conversation_id, id) WHERE comment_thread_id IS NOT NULL;'
+)
+MESSAGES_WIDGET_INDEX_SQL = (
+  'CREATE INDEX IF NOT EXISTS ix_messages_conv_widget '
+  "ON messages(conversation_id, id DESC) WHERE message_kind = 'widget';"
 )
 PINNED_MESSAGES_V27_STMTS = (
   """CREATE TABLE IF NOT EXISTS pinned_messages (
@@ -364,7 +368,7 @@ class Database:
         self.conn.executescript(
           'BEGIN;' + _schema_sql() + POOLS_ACCOUNT_KEY_INDEX_SQL + ';' +
           DELIVERY_ATTEMPTS_MSG_INDEX_SQL + ';' +
-          MESSAGES_COMMENT_INDEXES_SQL + _seed_hooks_sql() + _seed_handoff_rule_sql() +
+          MESSAGES_COMMENT_INDEXES_SQL + MESSAGES_WIDGET_INDEX_SQL + _seed_hooks_sql() + _seed_handoff_rule_sql() +
           f"PRAGMA user_version={SCHEMA_VERSION}; INSERT INTO meta VALUES ('schema_version', '{SCHEMA_VERSION}'); COMMIT;"
         )
         with self.tx() as c:
@@ -911,6 +915,21 @@ COMMIT;""")
       if v < 55:
         self._migrate_v55()
         v = 55
+      if v < 56:
+        self._migrate_v56()
+        v = 56
+      if v < 57:
+        self._migrate_v57()
+        v = 57
+      if v < 58:
+        self._migrate_v58()
+        v = 58
+      if v < 59:
+        self._migrate_v59()
+        v = 59
+      if v < 60:
+        self._migrate_v60()
+        v = 60
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1047,6 +1066,77 @@ COMMIT;""")
           c.execute(statement)
       migrate_guest_origins(c, now, shell_days)
       c.execute("UPDATE meta SET value='45' WHERE key='schema_version'")
+
+  def _migrate_v60(self):
+    """Task #401: Owner-only Atrium remote widget pins side table, atrium_local_rev, and cascade triggers."""
+    ddl = _schema_sql().split('-- Atrium remote items v60 begin', 1)[1].split('-- Atrium remote items v60 end', 1)[0]
+    steps = [
+      'BEGIN IMMEDIATE;',
+      ddl,
+      "PRAGMA user_version=60; UPDATE meta SET value='60' WHERE key='schema_version'; COMMIT;",
+    ]
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      self.conn.rollback()
+      raise
+
+  def _migrate_v59(self):
+    """Task #397: Compact small-message coalescing metadata side table and indexes."""
+    ddl = _schema_sql().split('-- Compact runs v59 begin', 1)[1].split('-- Compact runs v59 end', 1)[0]
+    steps = [
+      'BEGIN IMMEDIATE;',
+      ddl,
+      "PRAGMA user_version=59; UPDATE meta SET value='59' WHERE key='schema_version'; COMMIT;",
+    ]
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      self.conn.rollback()
+      raise
+
+  def _migrate_v58(self):
+    """Task #391: Atrium custom icon library (atrium_custom_icons), append-only audit, and atrium_icons_rev."""
+    ddl = _schema_sql().split('-- Atrium custom icons v58 begin', 1)[1].split('-- Atrium custom icons v58 end', 1)[0]
+    steps = [
+      'BEGIN IMMEDIATE;',
+      ddl,
+      "PRAGMA user_version=58; UPDATE meta SET value='58' WHERE key='schema_version'; COMMIT;",
+    ]
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      self.conn.rollback()
+      raise
+
+  def _migrate_v57(self):
+    """Task #381: Curated globally unique widget_names table, conv widget partial index, and cancel trigger."""
+    ddl = _schema_sql().split('-- Widget UX v57 begin', 1)[1].split('-- Widget UX v57 end', 1)[0]
+    steps = [
+      'BEGIN IMMEDIATE;',
+      ddl,
+      MESSAGES_WIDGET_INDEX_SQL,
+      "PRAGMA user_version=57; UPDATE meta SET value='57' WHERE key='schema_version'; COMMIT;",
+    ]
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      self.conn.rollback()
+      raise
+
+  def _migrate_v56(self):
+    """Task #382: Widget-scoped media attachment bindings (widget_attachments)."""
+    ddl = _schema_sql().split('-- Widget media v56 begin', 1)[1].split('-- Widget media v56 end', 1)[0]
+    steps = [
+      'BEGIN IMMEDIATE;',
+      ddl,
+      "PRAGMA user_version=56; UPDATE meta SET value='56' WHERE key='schema_version'; COMMIT;",
+    ]
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      self.conn.rollback()
+      raise
 
   def _migrate_v55(self):
     """Task #377: Atrium widget launcher folders, pinned items, append-only audit, and atrium_rev."""

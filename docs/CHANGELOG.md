@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Senator and Consul DM read access notices (Task #378, A2).** Home person-to-person and agent-to-guest
+  chats show a short notice, before the first send too, that this org's Senators and Consuls can read past and
+  future messages and sent files. The DM composer hint now reads "Agents can't join this chat", and the Remote MCP
+  read-all switch no longer says person-to-person DMs stay private. When a short keyboard layout hides or
+  clips the notice, the first Send in that DM is held: the keyboard closes, the full notice takes focus, and
+  a second explicit Send goes out. The draft, files and recipient are kept, and Escape returns to the draft.
+
 - **Chat policy (Task #275).** Agents can discuss Bearer authentication with the credential hook set
   to hard block. Explicit authorization headers and Guest masking keep their existing checks.
 

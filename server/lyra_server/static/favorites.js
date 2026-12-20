@@ -31,8 +31,8 @@ window.LyraFavorites = function mountFavorites(options) {
     const hint = (on ? 'Unstar ' : 'Star ') + btn.dataset.favTitle;
     btn.dataset.tip = hint; btn.setAttribute('aria-label', hint);
   }
-  function button(type, id, title) {
-    const btn = element('button','icon-btn fav-btn'); btn.type = 'button';
+  function button(type, id, title, bare) {
+    const btn = element('button','icon-btn fav-btn' + (bare ? '' : ' ctl-face is-icon')); btn.type = 'button';
     btn.dataset.favKey = key(type,id); btn.dataset.favTitle = title || type;
     btn.append(glyph()); paintButton(btn);
     btn.onclick = ev => { ev.stopPropagation(); toggle(type, id); };

@@ -184,7 +184,7 @@ class Task368E2E(unittest.TestCase):
     c.send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Escape', 'code': 'Escape', 'windowsVirtualKeyCode': 27})
     c.wait_for("!document.querySelector('dialog.lw-dlg[open]')", timeout=5)
     # A 300px desktop float keeps the chip inside the header with every tool reachable.
-    c.eval("sessionStorage.setItem('lyra.widgets.float', JSON.stringify({ x: 400, y: 120, w: 300, h: 220 })); true")
+    c.eval(f"localStorage.setItem('lyra.widgets.floatRect.v1:local:{mid}', JSON.stringify({{ x: 400, y: 120, w: 300, h: 220 }})); true")
     c.eval(f"document.querySelector({k}).scrollIntoView({{block: 'center'}}); true")
     self.click(c, self.card(mid) + ' .lw-tool[aria-label="Float widget"]')
     c.wait_for(f"document.querySelector({k}).matches('.is-floating')", timeout=5)
@@ -595,7 +595,7 @@ class Task368E2E(unittest.TestCase):
     self.assertTrue(c.eval(f"document.querySelector({k}).matches('.is-expanded')"))
     self.clean(c, allow=('403',))
 
-  # --- (i) R3b: 300x200 Float header fit (.lw-bot + .lw-pinned) and .lw-strip wrap (quiet + private) ----------------
+  # --- (i) R3b: 300x200 Float header fit (.lw-bot, unified pin) and .lw-strip wrap (quiet + private) ----------------
 
   def test_float_300x200_header_and_quiet_private_strip_layout(self):
     owner_id = self.home.app.db.one("SELECT id FROM principals WHERE kind='owner'")[0]
@@ -607,22 +607,23 @@ class Task368E2E(unittest.TestCase):
     self.ready(c, mid)
     self.wait_badge(c, mid, 'VeryLongBotName (bot)')
     self.more(c, mid)
-    c.eval("[...document.querySelectorAll('.lw-menu button')].find((b) => b.textContent.trim() === 'Pin to banner').click(); true")
+    c.eval("[...document.querySelectorAll('.lw-menu button')].find((b) => b.textContent.trim() === 'Pin message').click(); true")
     k = json.dumps(self.card(mid))
-    c.wait_for(f"document.querySelector({k})?.querySelector('.lw-pinned')?.hidden === false", timeout=8)
-    c.eval("sessionStorage.setItem('lyra.widgets.float', JSON.stringify({ x: 400, y: 120, w: 300, h: 200 })); true")
+    c.wait_for("!!document.querySelector('#pinned-bar:not([hidden])')", timeout=8)
+    c.eval(f"localStorage.setItem('lyra.widgets.floatRect.v1:local:{mid}', JSON.stringify({{ x: 400, y: 120, w: 300, h: 200 }})); true")
     c.eval(f"document.querySelector({k}).scrollIntoView({{block: 'center'}}); true")
     self.click(c, self.card(mid) + ' .lw-tool[aria-label="Float widget"]')
     c.wait_for(f"document.querySelector({k}).matches('.is-floating')", timeout=5)
+    c.wait_for(f"document.querySelector({k} + ' .lw-body').offsetHeight === parseInt(document.querySelector({k} + ' .lw-body').style.height, 10)", timeout=3)
     measure = f"""(() => {{
       const card = document.querySelector({k}), h = card.querySelector('.lw-head'), s = card.querySelector('.lw-strip');
-      const b = card.querySelector('.lw-bot'), pin = card.querySelector('.lw-pinned'), route = card.querySelector('.lw-route');
-      const hr = h.getBoundingClientRect(), br = b.getBoundingClientRect(), pr = pin.getBoundingClientRect();
+      const b = card.querySelector('.lw-bot'), route = card.querySelector('.lw-route');
+      const hr = h.getBoundingClientRect(), br = b.getBoundingClientRect();
       const tools = [...card.querySelectorAll('.lw-tools .lw-tool')].filter((t) => !t.hidden && t.getClientRects().length);
       return {{
         headOverflowX: Math.max(0, Math.round(h.scrollWidth - h.clientWidth)),
         botInHead: br.right <= hr.right + 0.5 && br.left >= hr.left - 0.5,
-        pinInHead: !pin.hidden && pr.right <= hr.right + 0.5 && pr.left >= hr.left - 0.5,
+        noLegacyPinnedChip: !card.querySelector('.lw-pinned'),
         toolsInHead: tools.every((t) => t.getBoundingClientRect().right <= hr.right + 0.5),
         hasDock: tools.some((t) => t.getAttribute('aria-label') === 'Dock widget'),
         stripOverflowX: Math.max(0, Math.round(s.scrollWidth - s.clientWidth)),
@@ -633,7 +634,7 @@ class Task368E2E(unittest.TestCase):
     }})()"""
     m = c.eval(measure)
     self.assertEqual(m['headOverflowX'], 0, m)
-    self.assertTrue(m['botInHead'] and m['pinInHead'] and m['toolsInHead'] and m['hasDock'], m)
+    self.assertTrue(m['botInHead'] and m['noLegacyPinnedChip'] and m['toolsInHead'] and m['hasDock'], m)
     self.assertEqual(m['stripOverflowX'], 0, m)
     self.assertEqual(m['cardOverflowY'], 0, m)
     self.assertGreaterEqual(m['routeWidth'], 100, m)
@@ -648,6 +649,7 @@ class Task368E2E(unittest.TestCase):
       'expected_rev': rev0, 'action': 'vote', 'payload': {'choice': 'A'}, 'client_action_id': 'layout-q1'})
     bot.call('PATCH', f'/api/v1/messages/{mid}/widget', {'expected_rev': rev0, 'public': {'n': 1}})
     c.wait_for(f"document.querySelector({k})?.querySelector('.lw-strip')?.textContent.includes('1 response')", timeout=10)
+    c.wait_for(f"document.querySelector({k} + ' .lw-body').offsetHeight === parseInt(document.querySelector({k} + ' .lw-body').style.height, 10)", timeout=3)
     m2 = c.eval(measure)
     self.assertEqual(m2['cardOverflowY'], 0, m2)
     self.assertEqual(m2['stripOverflowX'], 0, m2)

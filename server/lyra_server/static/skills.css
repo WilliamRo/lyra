@@ -49,13 +49,17 @@
 }
 :is(#project-memory-host, #org-memory-host) .nb-add-btn {
   margin-left: auto;
-  background: transparent;
-  border-color: transparent;
+  --ctl-bg: transparent;
+  --ctl-bd: transparent;
+  background: var(--ctl-host-bg, var(--ctl-bg));
+  border-color: var(--ctl-host-bd, var(--ctl-bd));
   color: var(--accent);
 }
 :is(#project-memory-host, #org-memory-host) .nb-add-btn:hover:not(:disabled) {
-  background: var(--hover);
-  border-color: transparent;
+  --ctl-bg: var(--hover);
+  --ctl-bd: transparent;
+  background: var(--ctl-host-bg, var(--ctl-bg));
+  border-color: var(--ctl-host-bd, var(--ctl-bd));
 }
 @media (pointer: fine) and (min-width: 960px) {
   :is(#project-memory-host, #org-memory-host) .nb-add-btn {
@@ -88,9 +92,12 @@
   display: inline-grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   padding: 2px;
+  --ctl-track-bg: var(--bg);
+  --ctl-track-bd: var(--line);
+  --ctl-track-r: 8px;
   border-radius: 8px;
-  background: var(--bg);
-  border: 1px solid var(--line);
+  background: var(--ctl-host-bg, var(--ctl-track-bg));
+  border: 1px solid var(--ctl-host-bd, var(--ctl-track-bd));
   gap: 2px;
   min-width: 11rem;
 }
@@ -103,15 +110,19 @@
   padding: .15rem .7rem;
   font-size: .82rem;
   color: var(--muted);
+  --ctl-bg: transparent;
+  --ctl-bd: transparent;
+  --ctl-r: 6px;
   border-radius: 6px;
-  background: transparent;
+  background: var(--ctl-host-bg, var(--ctl-bg));
   white-space: nowrap;
 }
 .nb-layer-tab:hover {
   color: var(--text);
 }
 .nb-layer-tab[aria-selected="true"] {
-  background: var(--raised);
+  --ctl-bg: var(--raised);
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--text);
   font-weight: 600;
   box-shadow: var(--shadow-1);
@@ -195,20 +206,26 @@
   gap: .3rem;
   min-height: 28px;
   padding: .16rem .55rem;
+  --ctl-bg: transparent;
+  --ctl-bd: var(--line);
+  --ctl-r: var(--r-pill);
   border-radius: var(--r-pill);
-  border: 1px solid var(--line);
-  background: transparent;
+  border: 1px solid var(--ctl-host-bd, var(--ctl-bd));
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--muted);
   font-size: .78rem;
   white-space: nowrap;
 }
 .skill-status-tab:hover {
+  --ctl-bg: var(--hover);
   color: var(--text);
-  background: var(--hover);
+  background: var(--ctl-host-bg, var(--ctl-bg));
 }
 .skill-status-tab[aria-selected="true"] {
-  background: var(--info-wash);
-  border-color: var(--accent);
+  --ctl-bg: var(--info-wash);
+  --ctl-bd: var(--accent);
+  background: var(--ctl-host-bg, var(--ctl-bg));
+  border-color: var(--ctl-host-bd, var(--ctl-bd));
   color: var(--accent);
   font-weight: 600;
 }
@@ -485,7 +502,7 @@
   }
 }
 
-@media (pointer: coarse), (max-width: 959px) {
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
   .nb-layer-tab,
   .skill-status-tab,
   .skill-new-btn,
@@ -550,7 +567,7 @@
 #project-memory-close {
   flex: none;
 }
-@media (pointer: coarse), (max-width: 959px) {
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
   #project-memory-close {
     min-width: 44px;
     min-height: 44px;
@@ -565,13 +582,6 @@
   }
   #project-memory-dialog .drawer-resize-handle {
     display: none;
-  }
-  #project-memory-close {
-    width: var(--ctl-h-phone, 34px);
-    min-width: var(--ctl-h-phone, 34px);
-    height: var(--ctl-h-phone, 34px);
-    min-height: var(--ctl-h-phone, 34px);
-    padding: 0;
   }
 }
 .pk-spqr-foot {
@@ -676,8 +686,11 @@
 .proj-mem-status, .proj-mem-empty, .proj-mem-hint { padding: .45rem .65rem; margin: 0; border-top: 1px solid var(--line); }
 .proj-mem-status, .proj-mem-empty { font-size: .85rem; }
 @media (pointer: coarse), (max-width: 959px) {
-  .proj-mem-toggle, .proj-memory > p, .proj-mem-retry, .nb-add-btn, .nb-actions button,
-  .nb-composer-btns button, .nb-conflict-btns button, #charter-migration-dismiss { min-height: 44px; }
+  .proj-mem-toggle, #charter-migration-dismiss { min-height: 44px; }
+}
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
+  .proj-mem-retry, .nb-add-btn, .nb-actions button,
+  .nb-composer-btns button, .nb-conflict-btns button { min-height: 44px; }
 }
 @media (max-width: 640px) {
   .proj-mem-list { max-height: 380px; }
@@ -693,9 +706,17 @@
   .proj-mem-row.is-jump-target { animation: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent); }
 }
 @media (width < 640px) {
-  .proj-mem-toggle, .proj-memory > p, .proj-mem-retry, .nb-actions button.quiet {
-    min-height: var(--ctl-h-phone);
-    padding-block: .22rem;
-    line-height: 1.2;
+  .proj-memory > p { min-height: 0; }
+  .nb-layer-tabs.ctl-seg { padding: 0 2px; border: 0 solid transparent; }
+  .nb-layer-tabs.ctl-seg > .nb-layer-tab { min-height: var(--ctl-hit); padding-block: 7px; box-shadow: none; }
+  .skill-status-tab.ctl-face,
+  .skill-new-btn.ctl-face,
+  .skill-actions button.ctl-face,
+  .nb-add-btn.ctl-face,
+  .nb-actions button.ctl-face {
+    min-height: var(--ctl-hit);
+    height: auto;
+    border: 0 solid transparent;
+    padding-block: calc(var(--ctl-inset-y, 5px) + .15rem);
   }
 }

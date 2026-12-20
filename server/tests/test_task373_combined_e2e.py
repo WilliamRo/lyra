@@ -353,6 +353,7 @@ class Task373CombinedE2E(unittest.TestCase):
         self.assertEqual(json.loads(ev[0]), {
           'asset_id': asset_id,
           'viewer_id': self.owner_id,
+          'mode': 'direct',
           'outcome': 'verified',
           'bytes': len(self.fixture_bytes),
         })

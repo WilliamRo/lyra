@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlsplit
 SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
-MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js']
+MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js', 'compact-runs.js']
 SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js', 'scroll-spy.js',
                      'projects-ui.js', 'avatar-editor.js', 'signin-prompt.js', 'quick-switcher.js', 'widgets.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
@@ -219,7 +219,8 @@ class StaticHygieneTests(unittest.TestCase):
                      '/static/viewport-zoom.js', '/static/viewport-zoom.css', '/static/work-pop.js', '/static/agent-menu.js',
                      '/static/skills.js', '/static/skills.css',
                      '/static/chat-swipe.js', '/static/chat-swipe.css',
-                     '/static/federation.js', '/static/federation.css'):
+                     '/static/federation.js', '/static/federation.css',
+                     '/static/compact-runs.js', '/static/compact-runs.css'):
       self.assertNotIn(deferred, stripped, f'{deferred} must be lazy-loaded, not eager in index.html')
 
   def test_static_asset_version_stamps_are_current(self):
@@ -316,6 +317,9 @@ class StaticHygieneTests(unittest.TestCase):
       ('projects-ui.js', 'task-history.js'): {'historyPane', 'prepareHistoryCI', 'renderTaskHistory'},
       ('projects-ui.js', 'task-gantt.js'): {'LyraTaskGantt'},
       ('task-history.js', 'projects-ui.js'): {'historyTask', 'loadTaskHistory'},
+      # Task #395: optional Atrium tile lookup for pinned widgets, guarded when atrium.js is unloaded.
+      ('members.js', 'atrium.js'): {'LyraAtrium'},
+      ('widgets.js', 'atrium.js'): {'LyraAtrium'},
       # ensureQuickRefs is invoked by the switcher, after its label helper is available.
       ('quick-switcher.js', 'quick-refs.js'): {'LyraQuickRefs'},
       ('quick-refs.js', 'quick-switcher.js'): {'quickConvLabel'},

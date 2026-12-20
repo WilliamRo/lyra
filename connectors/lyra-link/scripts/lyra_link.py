@@ -6,6 +6,8 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
+import subprocess
 import sys
 import time
 import uuid
@@ -13,7 +15,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lyralib import activity, daemon, echo, link, questions, store, stream, turnstate  # noqa: E402
-from lyralib.client import _UNSET, LyraError  # noqa: E402
+from lyralib.client import ATTACHMENT_QUERIES, _UNSET, LyraError  # noqa: E402
 
 
 SCRIPT = Path(__file__).resolve()
@@ -211,7 +213,34 @@ def message_parts(args, client):
                 for flag, path in (args.attachments or [])]
 
 
-TURN_READS = {'history', 'conversation-messages', 'search-messages', 'check', 'conversations'}
+def attachment_read(args):
+  """Never pass a remote body, filename or exception text through to the CLI."""
+  try:
+    if args.variant != 'metadata':
+      store.attachment_directory_path(args.handle)  # Reject redirected and synced targets before HTTP.
+    client, cfg, creds = _client_and_meta(args.handle)
+    if creds.get('principal', {}).get('handle') != args.handle:
+      raise ValueError('attachment identity mismatch')
+    images = cfg.get('supports_images', True) is True
+    files = cfg.get('supports_files', images) is True
+    allowed = {mime for mime in stream.ATTACHMENT_EXTS
+               if (images if mime.startswith('image/') else files)}
+    if args.variant != 'metadata' and not allowed:
+      raise ValueError('attachments disabled')
+    result = client.read_attachment(args.id, args.variant, allowed)
+    if args.variant == 'metadata':
+      return result
+    mime, data = result
+    path = store.save_new_attachment(args.handle, stream.ATTACHMENT_EXTS[mime], data)
+    return {'id': args.id, 'variant': args.variant, 'mime_type': mime,
+            'size_bytes': len(data), 'local_path': str(path)}
+  except LyraError as exc:
+    raise LyraError(exc.status, 'attachment_read_failed', 'Attachment read failed') from None
+  except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+    raise ValueError('Cannot read attachment. Check linked identity, capabilities and private storage.') from None
+
+
+TURN_READS = {'history', 'conversation-messages', 'search-messages', 'check', 'conversations', 'attachment-read'}
 TURN_POSTS = {'send', 'reply', 'ask-owner', 'widget-send', 'widget-action', 'widget-chat'}
 
 
@@ -559,6 +588,16 @@ def _resolve_handle_pair(pos, opt):
 
 def _normalize_cli_args(a):
   cmd = a.cmd
+  if cmd == 'attachment-read':
+    store.memory_handle(a.handle)
+    if len(a.id) != 1 or len(a.variant or []) > 1:
+      raise ValueError('supply --id once and --variant at most once')
+    raw = a.id[0]
+    if not (raw.isascii() and raw.isdecimal() and len(raw) <= 19 and 0 < int(raw) < 2**63):
+      raise ValueError('--id must be a positive signed 64-bit integer')
+    a.id = int(raw)
+    a.variant = a.variant[0] if a.variant else 'metadata'
+    return
   if cmd in ('task-timeline', 'task-get', 'task-close'):
     task_id = getattr(a, 'task_opt', None)
     handle = getattr(a, 'handle_opt', None)
@@ -654,6 +693,92 @@ def _comment_body(args):
   if not body.strip():
     raise ValueError('comment body must not be empty')
   return body
+
+
+_ATRIUM_ICON_REF_RE = re.compile(
+  r'^(?:auto|sha256:[0-9a-f]{64}|glyph:[a-z][a-z0-9-]{0,31}:[a-z][a-z0-9-]{0,15})$'
+)
+
+
+def _atrium_error_hint(exc):
+  code = exc.code
+  if code == 'no_atrium_icon':
+    return "That icon was deleted. Run 'atrium icons' to refresh."
+  if code == 'stale_rev':
+    return "Atrium changed since rev was read. Run 'atrium list' to refresh or omit --base-rev to fetch the latest rev."
+  if code == 'owner_locked':
+    return 'This Atrium item or its folder is locked by the Owner and cannot be modified.'
+  if code == 'guest_widget_owner_only':
+    return 'Only the Owner can change icons on Guest-written Atrium widgets.'
+  if code == 'not_readable':
+    return "You must be a member of the widget's conversation to change its Atrium icon."
+  if code == 'atrium_forbidden':
+    return 'Atrium access requires Senator, Consul, or Owner role (Senators may only rename or delete icons they uploaded).'
+  if code == 'icon_in_use':
+    usage = exc.body.get('usage_count') if isinstance(exc.body, dict) else None
+    if isinstance(usage, int) and not isinstance(usage, bool):
+      return f'Icon is currently used by {usage} Atrium app(s). Re-run with --force to delete it and reset those apps to built-in icons.'
+    return 'Icon is currently in use. Re-run with --force to delete it and reset referencing apps to built-in icons.'
+  if code == 'image_processing_unavailable':
+    return 'Icon uploads are unavailable on this server (Pillow with WebP support is required).'
+  if code == 'icon_too_large':
+    return 'That image exceeds the 1 MiB upload limit. Resize it (PNG, JPEG, or WebP) and retry.'
+  if code == 'icon_library_full':
+    return 'The custom icon library or your curator quota is full. Delete an icon first.'
+  if code == 'rate_limited':
+    retry_after = exc.body.get('retry_after') if isinstance(exc.body, dict) else None
+    try:
+      mins = max(1, (int(retry_after or 60) + 59) // 60)
+    except (TypeError, ValueError):
+      mins = 1
+    return f'Too many icon uploads. Try again in {mins} min.'
+  return None
+
+
+def atrium_command(args):
+  client = _client(_resolve(args.handle))
+  try:
+    if args.action == 'list':
+      out(client.atrium_get())
+    elif args.action == 'icons':
+      out(client.atrium_icons_list())
+    elif args.action == 'upload-icon':
+      file_path = args.file if args.file is not None else args.file_opt
+      if not file_path:
+        raise ValueError('an image file path is required')
+      out(client.atrium_icon_upload(file_path, name=args.name))
+    elif args.action == 'rename-icon':
+      icon_id = _require_positive_int(args.icon_id if args.icon_id is not None else args.icon_id_opt, 'icon id')
+      out(client.atrium_icon_rename(icon_id, args.name))
+    elif args.action == 'delete-icon':
+      icon_id = _require_positive_int(args.icon_id if args.icon_id is not None else args.icon_id_opt, 'icon id')
+      out(client.atrium_icon_delete(icon_id, force=bool(args.force)))
+    elif args.action == 'set-icon':
+      item_id = _require_positive_int(args.item_id if args.item_id is not None else args.item_id_opt, 'item id')
+      icon_ref = args.icon_ref if args.icon_ref is not None else args.icon_ref_opt
+      if not isinstance(icon_ref, str) or not _ATRIUM_ICON_REF_RE.fullmatch(icon_ref):
+        raise ValueError('icon_ref must be sha256:<64 lowercase hex>, glyph:<id>:<tone>, or auto')
+      base_rev = args.base_rev
+      if base_rev is None:
+        board = client.atrium_get()
+        base_rev = board.get('rev') if isinstance(board, dict) else None
+      if type(base_rev) is not int or base_rev < 0:
+        raise ValueError('could not determine Atrium base revision; pass --base-rev')
+      out(client.atrium_apply(
+        base_rev,
+        [{'op': 'set_icon', 'item_id': item_id, 'icon_ref': icon_ref}],
+        client_op_id=args.client_op_id,
+      ))
+    else:
+      raise ValueError(f'unknown atrium action: {args.action}')
+  except LyraError as exc:
+    hint = _atrium_error_hint(exc)
+    if hint is not None:
+      body = exc.body if isinstance(exc.body, dict) else {}
+      out({**body, 'error': exc.code, 'status': exc.status, 'message': hint, 'hint': hint})
+      return 1
+    raise
+  return 0
 
 
 def comment_command(args):
@@ -1026,6 +1151,12 @@ def main(argv=None):
   rc.add_argument('--emoji', required=True)
   rc.add_argument('--remove', action='store_true')
 
+  ar = sub.add_parser('attachment-read', help='check availability or download a fresh private attachment copy')
+  ar.add_argument('handle')
+  ar.add_argument('--id', action='append', required=True, metavar='ID', help='attachment ID')
+  ar.add_argument('--variant', action='append', choices=tuple(ATTACHMENT_QUERIES),
+                  help='default: metadata (availability only)')
+
   hs = sub.add_parser('history', help='recent messages with a teammate or the owner')
   hs.add_argument('handle', nargs='?')
   hs.add_argument('--with', dest='with_', default='owner')
@@ -1111,6 +1242,37 @@ def main(argv=None):
   tclose.add_argument('--expected-version', type=int,
                       help='task version to guard the PATCH (auto-fetched when omitted)')
   _add_handle_option(tclose)
+
+  at = sub.add_parser('atrium', help='inspect Atrium board, manage custom icons, and set app icons')
+  asubs = at.add_subparsers(dest='action', required=True)
+  al = asubs.add_parser('list', help='list the Atrium board layout and items')
+  _add_handle_args(al)
+  ai = asubs.add_parser('icons', help='list the shared custom Atrium icon library')
+  _add_handle_args(ai)
+  au = asubs.add_parser('upload-icon', help='upload a PNG, JPEG, or WebP custom Atrium icon (max 1 MiB)')
+  _add_handle_option(au)
+  au.add_argument('file', nargs='?')
+  au.add_argument('--file', dest='file_opt', help='local PNG, JPEG, or WebP image path')
+  au.add_argument('--name', help='optional display name (1-40 chars)')
+  ar_ic = asubs.add_parser('rename-icon', help='rename a custom Atrium icon')
+  _add_handle_option(ar_ic)
+  ar_ic.add_argument('icon_id', nargs='?', type=int)
+  ar_ic.add_argument('--id', dest='icon_id_opt', type=int)
+  ar_ic.add_argument('--name', required=True, help='new icon name (1-40 chars)')
+  ad = asubs.add_parser('delete-icon', help='delete a custom Atrium icon (use --force if in use)')
+  _add_handle_option(ad)
+  ad.add_argument('icon_id', nargs='?', type=int)
+  ad.add_argument('--id', dest='icon_id_opt', type=int)
+  ad.add_argument('--force', action='store_true', help='reset referencing Atrium apps to built-in icons and delete')
+  aset = asubs.add_parser('set-icon', help='set an unlocked Atrium item icon to sha256:<hex>, glyph:<id>:<tone>, or auto')
+  _add_handle_option(aset)
+  aset.add_argument('item_id', nargs='?', type=int)
+  aset.add_argument('icon_ref', nargs='?')
+  aset.add_argument('--item-id', dest='item_id_opt', type=int)
+  aset.add_argument('--icon', dest='icon_ref_opt')
+  aset.add_argument('--base-rev', '--expected-rev', dest='base_rev', type=int,
+                    help='expected Atrium rev (auto-fetched via atrium list when omitted)')
+  aset.add_argument('--client-op-id', help='optional idempotency key')
 
   cm = sub.add_parser('comment', help='read and write inline comment threads on messages')
   csubs = cm.add_subparsers(dest='action', required=True)
@@ -1229,6 +1391,8 @@ def main(argv=None):
       out(link.link(a.handle, SCRIPT))
     elif a.cmd in ('widget-state', 'widget-reject'):
       out(widget_command(a))
+    elif a.cmd == 'attachment-read':
+      out(attachment_read(a))
     elif a.cmd == 'avatar':
       if len(a.target or a.project or []) > 1:
         raise ValueError('supply only one avatar target')
@@ -1320,6 +1484,8 @@ def main(argv=None):
       if a.expected_version is not None and a.expected_version < 1:
         raise ValueError('--expected-version must be a positive integer')
       out(client.task_patch(a.task_id, {'status': a.status, 'expected_version': int(version)}))
+    elif a.cmd == 'atrium':
+      return atrium_command(a)
     elif a.cmd == 'comment':
       comment_command(a)
     elif a.cmd == 'task-event':

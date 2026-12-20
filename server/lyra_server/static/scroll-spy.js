@@ -25,8 +25,9 @@
     return y;
   }
 
-  function create(pane, body, nav) {
+  function create(pane, body, nav, opts) {
     var doc = root.document;
+    var stickyNav = !!(opts && opts.stickyNav);
     var spy = { links: [], current: null };
     var spacer = doc.createElement('div');
     var frame = 0;
@@ -37,8 +38,21 @@
     spacer.className = 'gov-spacer';
     spacer.setAttribute('aria-hidden', 'true');
 
+    function isStackedSticky() {
+      return stickyNav
+        && !!(root.matchMedia && root.matchMedia('(max-width: 959px)').matches)
+        && !!nav && nav.getClientRects().length > 0;
+    }
+    function syncNavVar() {
+      if (!stickyNav) return;
+      if (isStackedSticky()) pane.style.setProperty('--gov-nav-h', (Math.ceil(nav.getBoundingClientRect().height) + 8) + 'px');
+      else pane.style.removeProperty('--gov-nav-h');
+    }
     function topOf(el) { return absTop(el) - absTop(pane); }
-    function land() { return spy.links.length ? topOf(spy.links[0].sec) : 0; }
+    function land() {
+      if (isStackedSticky()) return Math.ceil(nav.getBoundingClientRect().height) + 8;
+      return spy.links.length ? topOf(spy.links[0].sec) : 0;
+    }
 
     function cancelLanding() {
       if (!landing) return;
@@ -54,6 +68,7 @@
     }
 
     function targetFor(link) {
+      if (spy.links.length && link === spy.links[0]) return 0;
       return Math.max(0, topOf(link.sec) - land());
     }
 
@@ -117,6 +132,7 @@
     function size() {
       var n = spy.links.length;
       if (!n || !pane.clientHeight) return;
+      syncNavVar();
       if (body.lastElementChild !== spacer) body.append(spacer);
       var need = Math.ceil(topOf(spy.links[n - 1].sec) - land() + pane.clientHeight - topOf(spacer));
       var h = Math.max(0, need) + 'px';
@@ -141,6 +157,7 @@
 
     spy.sync = function () {
       if (landing && landing.settled && Math.abs(pane.scrollTop - landing.want) >= 4) cancelLanding();
+      syncNavVar();
       size();
       if (landing) {
         if (Date.now() > landing.deadline || !pane.clientHeight || spy.links.indexOf(landing.link) < 0) {
@@ -166,6 +183,7 @@
       if (observer) {
         observer.disconnect();
         observer.observe(pane);
+        if (stickyNav && nav) observer.observe(nav);
         spy.links.forEach(function (l) { observer.observe(l.sec); });
       }
       if (mut) {
@@ -186,6 +204,7 @@
     spy.go = function (link, opts) {
       if (!link) return;
       cancelLanding();
+      syncNavVar();
       size();
       var instant = (opts && opts.instant) || (root.matchMedia && root.matchMedia('(prefers-reduced-motion: reduce)').matches);
       var want = Math.min(targetFor(link), maxScroll());
@@ -201,6 +220,7 @@
       cancelLanding();
       if (observer) observer.disconnect();
       if (mut) mut.disconnect();
+      if (stickyNav) pane.style.removeProperty('--gov-nav-h');
       spy.links.forEach(function (l) { l.a.removeAttribute('aria-current'); });
       spy.links = [];
       spy.current = null;

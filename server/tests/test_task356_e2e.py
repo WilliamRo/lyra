@@ -608,10 +608,16 @@ class Task356E2E(unittest.TestCase):
     p.wait_for("!!document.querySelector('.lw-menu')", timeout=3)
     whole = p.eval("""[...document.querySelectorAll('.lw-menu .ctx-item')].map((b) => { const r = b.getBoundingClientRect();
       return [b.textContent, document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === b]; })""")
-    # Task #357: floating, More holds Reload but never Collapse.
-    self.assertEqual([name for name, _ in whole], ['Reload widget', 'View as text', 'Pin to banner', 'Copy link'], whole)
+    # Task #357/#377/#381: floating, More holds Reload (never Collapse), unified Pin message (never Pin to banner), and Copy link.
+    names = [name for name, _ in whole]
+    self.assertIn('Reload widget', names, whole)
+    self.assertIn('View as text', names, whole)
+    self.assertIn('Pin message', names, whole)
+    self.assertIn('Copy link', names, whole)
+    self.assertNotIn('Collapse widget', names, whole)
+    self.assertNotIn('Pin to banner', names, whole)
     self.assertTrue(all(ok for _, ok in whole), whole)
-    self.click(p, '.lw-menu .ctx-item:nth-child(2)')
+    p.eval("[...document.querySelectorAll('.lw-menu .ctx-item')].find((b) => b.textContent === 'View as text').click(), true")
     p.wait_for(f"!document.querySelector({k} + ' .lw-text').hidden && !document.querySelector('.lw-menu')"
                f" && !document.querySelector({k}).classList.contains('has-menu')", timeout=3)
     p.close()
@@ -622,12 +628,13 @@ class Task356E2E(unittest.TestCase):
       self.home.agents['gem'].call('POST', f'/api/v1/conversations/{self.conv}/messages', {'body': f'Later note {i + 1}, to push the widget up.'})
     c.wait_for("S.msgs.filter((m) => m.body && m.body.startsWith('Later note')).length === 14", timeout=10)
     c.eval("document.getElementById('messages').scrollTop = 1e9, true")
-    c.wait_for("!!document.querySelector('.lw-pin .lw-pin-float')", timeout=6)
-    self.click(c, '.lw-pin .lw-pin-float')
-    c.wait_for(f"document.querySelector({k}).classList.contains('is-floating') && !document.querySelector('.lw-pin')", timeout=1)
+    time.sleep(0.2)
+    self.assertFalse(c.eval("!!document.querySelector('.lw-pin')"))
+    c.eval(f"widgetsUI.openRuntime({mid}, {{ convId: {self.conv} }}), true")
+    c.wait_for(f"document.querySelector({k}).classList.contains('is-floating') && !document.querySelector('.lw-pin')", timeout=3)
     c.eval(f"document.querySelector({k} + ' .lw-tool.float').focus(), true")
     self.key(c, 'Escape', 27)
-    c.wait_for(f"!document.querySelector({k}).classList.contains('is-floating') && !!document.querySelector('.lw-pin')", timeout=1)
+    c.wait_for(f"!document.querySelector({k}).classList.contains('is-floating') && !document.querySelector('.lw-pin')", timeout=3)
     self.clean(c)
 
   # --- R4 regressions ----------------------------------------------------------------------------------------------
@@ -736,7 +743,13 @@ class Task356E2E(unittest.TestCase):
     self.watch_loads(c, mid)
     self.click(c, self.card(mid) + ' .lw-tool[aria-label="More"]')
     c.wait_for("!!document.querySelector('.lw-menu')", timeout=3)
-    self.assertEqual(c.eval("[...document.querySelectorAll('.lw-menu .ctx-item')].map((b) => b.textContent)"), ['Reload widget', 'View as text', 'Pin to banner', 'Copy link'])
+    menu_desk = c.eval("[...document.querySelectorAll('.lw-menu .ctx-item')].map((b) => b.textContent)")
+    self.assertIn('Reload widget', menu_desk)
+    self.assertIn('View as text', menu_desk)
+    self.assertIn('Pin message', menu_desk)
+    self.assertIn('Copy link', menu_desk)
+    self.assertNotIn('Collapse widget', menu_desk)
+    self.assertNotIn('Pin to banner', menu_desk)
     c.eval("[...document.querySelectorAll('.lw-menu .ctx-item')].find((b) => b.textContent === 'Reload widget').click(), true")
     c.wait_for(f"(() => {{ const f = document.querySelector({k} + ' iframe'); return !!f && f !== window.__f; }})()", timeout=6)
     self.ready(c, mid)
@@ -776,7 +789,13 @@ class Task356E2E(unittest.TestCase):
     self.assertEqual(ph['seen'][-2:], ['Collapse dock', 'Put back in the chat'])
     self.click(p, self.card(mid) + ' .lw-tool[aria-label="More"]')
     p.wait_for("!!document.querySelector('.lw-menu')", timeout=3)
-    self.assertEqual(p.eval("[...document.querySelectorAll('.lw-menu .ctx-item')].map((b) => b.textContent)"), ['Reload widget', 'View as text', 'Pin to banner', 'Copy link'])
+    menu_phone = p.eval("[...document.querySelectorAll('.lw-menu .ctx-item')].map((b) => b.textContent)")
+    self.assertIn('Reload widget', menu_phone)
+    self.assertIn('View as text', menu_phone)
+    self.assertIn('Pin message', menu_phone)
+    self.assertIn('Copy link', menu_phone)
+    self.assertNotIn('Collapse widget', menu_phone)
+    self.assertNotIn('Pin to banner', menu_phone)
     self.clean(p)
 
   def test_357_r2_a_menu_action_keeps_the_keyboard_in_the_floating_card(self):

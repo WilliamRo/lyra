@@ -98,21 +98,22 @@ check('fnv1a32 and resolveAutoIcon match atrium.py exactly', () => {
   assert.strictEqual(A.parseIconRef('glyph:note:teal', 99, 'Poker').ref, 'glyph:note:teal');
 });
 
-check('computeStripLayout enforces 1440/1280/1024/390 caps, divider, temp priority and collapse', () => {
+check('computeStripLayout enforces 1440/1280/1024/390/360/320 caps, divider, temp priority and collapse', () => {
   const mk = (prefix, n) => Array.from({ length: n }, (_, i) => ({ kind: prefix, id: i + 1 }));
-  assert.deepStrictEqual(A.computeStripLayout([], [], 1440, 260).showOverflow, false);
-  assert.strictEqual(A.computeStripLayout([], [], 1440, 260).curated.length, 0);
+  assert.deepStrictEqual(A.computeStripLayout([], [], 1440, 302).showOverflow, false);
+  assert.strictEqual(A.computeStripLayout([], [], 1440, 302).curated.length, 0);
 
-  // 1440px: 7 max cells, exact fit with divider.
-  const l1440 = A.computeStripLayout(mk('item', 6), mk('temp', 1), 1440, 260);
+  // 1440px: 7 max cells at 42px each (7*42 + 8 = 302px), exact fit with divider.
+  const l1440 = A.computeStripLayout(mk('item', 6), mk('temp', 1), 1440, 302);
   assert.strictEqual(l1440.maxCells, 7);
+  assert.strictEqual(l1440.cellW, 42);
   assert.strictEqual(l1440.curated.length, 6);
   assert.strictEqual(l1440.temps.length, 1);
   assert.strictEqual(l1440.showSep, true);
   assert.strictEqual(l1440.showOverflow, false);
 
   // 1440px overflow: keeps most recent temp[0], fills remaining 5 with curated, 1 overflow cell.
-  const l1440ov = A.computeStripLayout(mk('item', 7), mk('temp', 2), 1440, 260);
+  const l1440ov = A.computeStripLayout(mk('item', 7), mk('temp', 2), 1440, 302);
   assert.strictEqual(l1440ov.showOverflow, true);
   assert.strictEqual(l1440ov.temps.length, 1);
   assert.strictEqual(l1440ov.temps[0].id, 1);
@@ -121,30 +122,68 @@ check('computeStripLayout enforces 1440/1280/1024/390 caps, divider, temp priori
   assert.strictEqual(l1440ov.overflowCurated.length, 2);
   assert.strictEqual(l1440ov.overflowTemps.length, 1);
 
-  // 1280px: 5 max cells.
-  const l1280 = A.computeStripLayout(mk('item', 6), [], 1280, 188);
+  // 1280px: 5 max cells at 42px each (5*42 = 210px).
+  const l1280 = A.computeStripLayout(mk('item', 6), [], 1280, 210);
   assert.strictEqual(l1280.maxCells, 5);
+  assert.strictEqual(l1280.cellW, 42);
   assert.strictEqual(l1280.curated.length, 4);
   assert.strictEqual(l1280.showOverflow, true);
   assert.strictEqual(l1280.showSep, false);
 
   // 1024px: 2 max cells -> [...] | [temp] (divider separates overflowed curated from temp).
-  const l1024 = A.computeStripLayout(mk('item', 3), mk('temp', 1), 1024, 80);
+  const l1024 = A.computeStripLayout(mk('item', 3), mk('temp', 1), 1024, 92);
   assert.strictEqual(l1024.maxCells, 2);
+  assert.strictEqual(l1024.cellW, 42);
   assert.strictEqual(l1024.temps.length, 1);
   assert.strictEqual(l1024.curated.length, 0);
   assert.strictEqual(l1024.showOverflow, true);
   assert.strictEqual(l1024.showSep, true);
 
-  // 390px: 2 max cells at 44px.
-  const l390 = A.computeStripLayout(mk('item', 2), [], 390, 96);
-  assert.strictEqual(l390.maxCells, 2);
-  assert.strictEqual(l390.cellW, 44);
-  assert.strictEqual(l390.curated.length, 2);
-  assert.strictEqual(l390.showOverflow, false);
+  // 1024px separator clamp: 84px fits 2x42px without sep, collapses to 1 collection button with sep.
+  const l1024sep = A.computeStripLayout(mk('item', 1), mk('temp', 1), 1024, 84);
+  assert.strictEqual(l1024sep.collapsedAll, true);
+  assert.strictEqual(l1024sep.showOverflow, true);
+  assert.strictEqual(l1024sep.showSep, false);
+
+  // Strict < 640px compact predicate (never coupled to isPhone / 960px).
+  assert.strictEqual(A.isCompactAtriumWidth(320), true);
+  assert.strictEqual(A.isCompactAtriumWidth(359), true);
+  assert.strictEqual(A.isCompactAtriumWidth(360), true);
+  assert.strictEqual(A.isCompactAtriumWidth(390), true);
+  assert.strictEqual(A.isCompactAtriumWidth(639), true);
+  assert.strictEqual(A.isCompactAtriumWidth(640), false);
+  assert.strictEqual(A.isCompactAtriumWidth(768), false);
+  assert.strictEqual(A.isCompactAtriumWidth(1280), false);
+
+  // 640px: expands to 2 cells at 44px when measured space permits, else collapses on squeeze/separator.
+  const l640 = A.computeStripLayout(mk('item', 2), [], 640, 96);
+  assert.strictEqual(l640.maxCells, 2);
+  assert.strictEqual(l640.cellW, 44);
+  assert.strictEqual(l640.curated.length, 2);
+  assert.strictEqual(l640.showOverflow, false);
+  const l640sq = A.computeStripLayout(mk('item', 2), [], 640, 80);
+  assert.strictEqual(l640sq.collapsedAll, true);
+  assert.strictEqual(l640sq.showOverflow, true);
+  const l640sep = A.computeStripLayout(mk('item', 1), mk('temp', 1), 640, 90);
+  assert.strictEqual(l640sep.collapsedAll, true);
+  assert.strictEqual(l640sep.showSep, false);
+
+  // 320..639px: always collapse to 1 compact launcher button (even for 1 item).
+  for (const mw of [320, 359, 360, 390, 430, 639]) {
+    const one = A.computeStripLayout(mk('item', 1), [], mw, 120);
+    assert.strictEqual(one.maxCells, 1, mw + ' single item maxCells');
+    assert.strictEqual(one.collapsedAll, true, mw + ' single item collapsedAll');
+    assert.strictEqual(one.showOverflow, true, mw + ' single item showOverflow');
+    assert.strictEqual(one.overflowCurated.length, 1, mw + ' single item overflowCurated');
+    const many = A.computeStripLayout(mk('item', 3), mk('temp', 1), mw, 200);
+    assert.strictEqual(many.collapsedAll, true, mw + ' multi item collapsedAll');
+    assert.strictEqual(many.showSep, false, mw + ' multi item no sep');
+    assert.strictEqual(many.overflowCurated.length, 3, mw + ' multi item curated overflow');
+    assert.strictEqual(many.overflowTemps.length, 1, mw + ' multi item temp overflow');
+  }
 
   // Extreme squeeze: collapses everything into 1 overflow button.
-  const sq = A.computeStripLayout(mk('item', 4), mk('temp', 1), 1280, 40);
+  const sq = A.computeStripLayout(mk('item', 4), mk('temp', 1), 1280, 42);
   assert.strictEqual(sq.collapsedAll, true);
   assert.strictEqual(sq.showOverflow, true);
   assert.strictEqual(sq.curated.length, 0);
@@ -152,11 +191,11 @@ check('computeStripLayout enforces 1440/1280/1024/390 caps, divider, temp priori
   assert.strictEqual(sq.overflowCurated.length, 4);
   assert.strictEqual(sq.overflowTemps.length, 1);
 
-  // forceOverflow (empty-folder management in Arrange mode) reserves More inside 7/5/2/2 cap.
-  const f1440 = A.computeStripLayout(mk('item', 7), [], 1440, 260, true);
+  // forceOverflow (empty-folder management in Arrange mode) reserves More inside 7/5/2/1 cap.
+  const f1440 = A.computeStripLayout(mk('item', 7), [], 1440, 302, true);
   assert.strictEqual(f1440.showOverflow, true);
   assert.strictEqual(f1440.curated.length + f1440.temps.length + 1, 7, '1440px with forceOverflow must stay <= 7 cells');
-  const f1440single = A.computeStripLayout(mk('item', 1), [], 1440, 260, true);
+  const f1440single = A.computeStripLayout(mk('item', 1), [], 1440, 302, true);
   assert.strictEqual(f1440single.showOverflow, true);
   assert.strictEqual(f1440single.curated.length, 1);
   const f1280 = A.computeStripLayout(mk('item', 5), [], 1280, 220, true);
@@ -165,7 +204,7 @@ check('computeStripLayout enforces 1440/1280/1024/390 caps, divider, temp priori
   const f1024 = A.computeStripLayout(mk('item', 2), [], 1024, 120, true);
   assert.strictEqual(f1024.showOverflow, true);
   assert.strictEqual(f1024.curated.length + 1, 2);
-  const fEmpty = A.computeStripLayout([], [], 1440, 260, true);
+  const fEmpty = A.computeStripLayout([], [], 1440, 302, true);
   assert.strictEqual(fEmpty.showOverflow, false, 'empty bar never forces More cell');
 });
 
@@ -198,7 +237,31 @@ check('folder preview skips hidden items and Consul peers filter out locked item
   );
 
   const css = fs.readFileSync(CSS_SRC, 'utf8');
-  assert.ok(css.includes('light-dark(#965466, #895261)'), 'dark rose matches frozen spec #895261');
+  const expectedTones = {
+    slate: ['#8290B3', '#7987AA', '#6F7EA3', '#67759A', '#5B698E', '#536185'],
+    ink: ['#5C8EED', '#5384E2', '#457AE0', '#3C71D5', '#3064CA', '#275BC0'],
+    dusk: ['#8C7FE8', '#8376DD', '#7B6ADA', '#7261D0', '#6754C4', '#5F4BBA'],
+    plum: ['#B772C2', '#AE69B9', '#A75CB3', '#9E53A9', '#92469E', '#883D94'],
+    rose: ['#DB647F', '#D15A76', '#CC4B6C', '#C14163', '#B53258', '#AA274F'],
+    clay: ['#D76F45', '#CD663C', '#C85827', '#BE4F1C', '#B14101', '#A73700'],
+    ochre: ['#C98723', '#BF7E13', '#B97300', '#AF6A00', '#A35D00', '#9A5400'],
+    olive: ['#90A044', '#87973A', '#7E8F22', '#758513', '#6A7900', '#627000'],
+    sage: ['#54A56D', '#4B9B64', '#399358', '#2E8A50', '#1A7E43', '#08753B'],
+    teal: ['#39A49C', '#2C9A92', '#00928A', '#008981', '#007D76', '#00746D'],
+    harbour: ['#1EA0C3', '#0396B9', '#008EB4', '#0085AA', '#00799E', '#007095'],
+    graphite: ['#8F9193', '#86888A', '#7D7F81', '#747678', '#696A6D', '#606264'],
+  };
+  for (const [tone, [l1, d1, l2, d2, l3, d3]] of Object.entries(expectedTones)) {
+    const line = css.split('\n').find((l) => l.includes('[data-tone="' + tone + '"]'));
+    assert.ok(line, 'missing tone line for ' + tone);
+    assert.ok(line.includes('--t1: light-dark(' + l1 + ', ' + d1 + ')'), tone + ' --t1');
+    assert.ok(line.includes('--t2: light-dark(' + l2 + ', ' + d2 + ')'), tone + ' --t2');
+    assert.ok(line.includes('--t3: light-dark(' + l3 + ', ' + d3 + ')'), tone + ' --t3');
+  }
+  assert.ok(/\.atrium-cell\s*\{[^}]*width:\s*42px;[^}]*height:\s*40px;/.test(css), 'desktop cell is 42x40px');
+  assert.ok(/\.atrium-tile\s*\{[^}]*width:\s*34px;[^}]*height:\s*34px;/.test(css), 'topbar tile is 34px');
+  assert.ok(/\.atrium-tile\.is-lg\s*\{[^}]*width:\s*54px;[^}]*height:\s*54px;/.test(css), 'picker tile is 54px');
+  assert.ok(!css.includes('backdrop-filter'), 'zero backdrop-filter in atrium.css');
   assert.ok(/\.atrium-tile\.is-folder\s*\{[^}]*place-items:\s*stretch;/.test(css), 'folder tile sets place-items: stretch');
   assert.ok(/\.atrium-pop\.is-arranging \.atrium-grid-cell\.is-editable[^{]*\{[^}]*touch-action:\s*none;/.test(css), 'editable arrange tiles set touch-action: none');
 });
@@ -233,14 +296,41 @@ check('permissions matrix enforces Owner, Consul, Senator and lock rules', () =>
   assert.strictEqual(seOwn.canDeleteFolder, false);
   const seOther = A.permissions('senator', { kind: 'item', locked: false, pinnedBy: 1, viewerId: 3 });
   assert.strictEqual(seOther.canEdit, false);
+  assert.strictEqual(seOther.canEditLabel, false);
+  assert.strictEqual(seOther.canEditIcon, true);
+  assert.strictEqual(seOther.canUploadIcons, true);
   assert.strictEqual(seOther.showLockBadge, true);
+  const seOtherGuest = A.permissions('senator', { kind: 'item', locked: false, pinnedBy: 1, viewerId: 3, guestWritten: true });
+  assert.strictEqual(seOtherGuest.canEditIcon, false);
+  const coGuest = A.permissions('consul', { kind: 'item', locked: false, pinnedBy: 1, viewerId: 2, guestWritten: true });
+  assert.strictEqual(coGuest.canEditIcon, false);
+  const seOtherLocked = A.permissions('senator', { kind: 'item', locked: true, pinnedBy: 1, viewerId: 3 });
+  assert.strictEqual(seOtherLocked.canEditIcon, false);
   const seParentLocked = A.permissions('senator', { kind: 'item', locked: false, parentLocked: true, pinnedBy: 3, viewerId: 3 });
   assert.strictEqual(seParentLocked.canEdit, false);
+  assert.strictEqual(seParentLocked.canEditIcon, false);
   assert.strictEqual(seParentLocked.showLockBadge, true);
   const seFolder = A.permissions('senator', { kind: 'folder', locked: false });
   assert.strictEqual(seFolder.canEdit, false);
+  assert.strictEqual(seFolder.canEditIcon, false);
   assert.strictEqual(seFolder.canCreateFolder, false);
   assert.strictEqual(seFolder.canDeleteFolder, false);
+  const validSha = 'a'.repeat(64);
+  const customParsed = A.parseIconRef('sha256:' + validSha, 99, 'Poker', 'contain');
+  assert.strictEqual(customParsed.kind, 'custom');
+  assert.strictEqual(customParsed.sha256, validSha);
+  assert.strictEqual(customParsed.url, '/api/v1/atrium/icons/' + validSha);
+  assert.strictEqual(customParsed.fit, 'contain');
+  assert.strictEqual(customParsed.fallback.glyph, 'cards');
+  const customCover = A.parseIconRef('sha256:' + validSha, 99, 'Poker');
+  assert.strictEqual(customCover.fit, 'cover');
+  const upperSha = A.parseIconRef('sha256:' + 'A'.repeat(64), 99, 'Poker');
+  assert.strictEqual(upperSha.kind, 'glyph');
+  const css = fs.readFileSync(CSS_SRC, 'utf8');
+  assert.ok(css.includes('.atrium-tile.is-custom'), 'custom tile CSS present');
+  assert.ok(css.includes('.atrium-art::after'), 'custom art enamel overlay present');
+  assert.ok(css.includes('#f4f5f7'), 'paper backdrop gradient present');
+  assert.ok(/\.atrium-custom-cell\s*\{[^}]*min-height:\s*58px;/.test(css), 'phone custom cell >= 58px');
 });
 
 check('classifyDragZone uses middle 50% for folder creation/drop', () => {
@@ -262,6 +352,46 @@ check('shouldApplyLayout fences stale revisions, sequences and sessions', () => 
   assert.strictEqual(A.shouldApplyLayout(st, 12, 5, 1, 5), false, 'stale gen rejected');
   assert.strictEqual(A.shouldApplyLayout(st, 12, 5, 2, 4), false, 'stale session rejected');
   assert.strictEqual(A.shouldApplyLayout({ gen: 1, sessGen: 1, appliedSeq: 0, layout: null, rev: -1 }, 0, 1, 1, 1), true);
+});
+
+check('resolvePopoverNavIndex handles header, grid rows, empty actions, and wrapping', () => {
+  // Layout: 2 header btns [0, 1], 4 grid items [2, 3, 4, 5], 2 empty-folder btns [6, 7]
+  assert.strictEqual(A.resolvePopoverNavIndex('ArrowDown', 0, 2, 4, 2, false), 2, 'header[0] -> grid[0]');
+  assert.strictEqual(A.resolvePopoverNavIndex('ArrowDown', 1, 2, 4, 2, false), 2, 'header[1] -> grid[0]');
+  assert.strictEqual(A.resolvePopoverNavIndex('ArrowDown', 0, 2, 0, 2, false), 1, 'empty grid falls through to next control');
+  assert.strictEqual(A.resolvePopoverNavIndex('ArrowUp', 2, 2, 4, 2, true), 0, 'grid row1[0] -> header[0]');
+  assert.strictEqual(A.resolvePopoverNavIndex('ArrowUp', 3, 2, 4, 2, true), 0, 'grid row1[1] -> header[0]');
+  assert.strictEqual(A.resolvePopoverNavIndex('ArrowUp', 4, 2, 4, 2, false), 3, 'grid row2 -> previous control');
+  assert.strictEqual(A.resolvePopoverNavIndex('ArrowRight', 1, 2, 4, 2, false), 2, 'right steps header -> grid');
+  assert.strictEqual(A.resolvePopoverNavIndex('ArrowRight', 5, 2, 4, 2, false), 6, 'right steps grid -> empty action');
+  assert.strictEqual(A.resolvePopoverNavIndex('ArrowRight', 7, 2, 4, 2, false), 0, 'right wraps last -> first');
+  assert.strictEqual(A.resolvePopoverNavIndex('ArrowLeft', 0, 2, 4, 2, false), 7, 'left wraps first -> last');
+  assert.strictEqual(A.resolvePopoverNavIndex('ArrowLeft', 2, 2, 4, 2, true), 1, 'left steps grid[0] -> last header');
+  assert.strictEqual(A.resolvePopoverNavIndex('Home', 5, 2, 4, 2, false), 0, 'Home -> first');
+  assert.strictEqual(A.resolvePopoverNavIndex('End', 0, 2, 4, 2, false), 7, 'End -> last');
+  assert.strictEqual(A.resolvePopoverNavIndex('ArrowDown', -1, 2, 4, 2, false), 2, 'unfocused down -> grid[0]');
+  assert.strictEqual(A.resolvePopoverNavIndex('ArrowUp', -1, 2, 4, 2, false), 7, 'unfocused up -> last');
+  assert.strictEqual(A.resolvePopoverNavIndex('Enter', 0, 2, 4, 2, false), -1, 'non-nav key ignored');
+  assert.strictEqual(A.resolvePopoverNavIndex('ArrowDown', 0, 0, 0, 0, false), -1, 'empty set -> -1');
+});
+
+check('computePopoverScrollTop reveals controls within sheet bounds without overshoot', () => {
+  // Non-scrollable popover is a no-op.
+  assert.strictEqual(A.computePopoverScrollTop(0, 1, 100, 500, 480, 560, null, false, 8), 0);
+  // Already visible control is a no-op.
+  assert.strictEqual(A.computePopoverScrollTop(40, 300, 100, 500, 140, 230, null, false, 8), 40);
+  // Below bottom edge scrolls down with 8px breathing pad.
+  assert.strictEqual(A.computePopoverScrollTop(0, 300, 100, 500, 470, 560, null, false, 8), 68);
+  // Below bottom edge clamps at maxScroll.
+  assert.strictEqual(A.computePopoverScrollTop(260, 300, 100, 500, 480, 570, null, false, 8), 300);
+  // Above top edge scrolls up with 8px breathing pad.
+  assert.strictEqual(A.computePopoverScrollTop(120, 300, 100, 500, 80, 170, null, false, 8), 92);
+  // Above top edge clamps at 0.
+  assert.strictEqual(A.computePopoverScrollTop(15, 300, 100, 500, 60, 150, null, false, 8), 0);
+  // Header control clipped above scrolls cleanly to 0.
+  assert.strictEqual(A.computePopoverScrollTop(220, 300, 100, 500, 40, 84, 150, true, 8), 0);
+  // Non-header control behind sticky header clears stickyBottom + 8px pad.
+  assert.strictEqual(A.computePopoverScrollTop(120, 300, 100, 500, 140, 230, 160, false, 8), 92);
 });
 
 console.log('test_atrium_frontend_unit.js: ' + passed + '/' + passed + ' passed');

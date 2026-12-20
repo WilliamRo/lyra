@@ -1,0 +1,47 @@
+# Hardened systemd drop-in for standalone coturn (Task #388)
+# Install at: /etc/systemd/system/coturn.service.d/override.conf
+#
+# Runs as dedicated non-lyra user `turnserver` with zero Linux capabilities
+# (ports 3479, 5349, and 61000-61031 are all > 1024).
+
+[Service]
+Type=simple
+User=turnserver
+Group=turnserver
+UMask=0077
+ExecStart=
+ExecStart=/usr/bin/turnserver -c /etc/turnserver.conf
+
+# Filesystem & privilege isolation
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectHome=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+
+# Minimal read-only paths for config and deployed TLS cert copies (root:turnserver 0640)
+ReadOnlyPaths=/etc/turnserver.conf /etc/coturn/certs
+
+# Network & syscall filtering
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @raw-io @module
+
+# Zero journald stdout/stderr logging of client IPs
+StandardOutput=null
+StandardError=null

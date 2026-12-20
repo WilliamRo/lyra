@@ -22,15 +22,46 @@ from . import store
 
 
 FILE_TYPES = {'.bundle': 'application/x-git-bundle', '.patch': 'text/x-patch', '.txt': 'text/plain'}
+ATTACHMENT_QUERIES = {'metadata': '?metadata=1', 'original': '', 'thumb': '?thumb=1', 'view': '?view=1'}
+ATRIUM_ICON_DEFAULT_MAX_BYTES = 1024 * 1024
+ATRIUM_ICON_ALLOWED_MIMES = frozenset({'image/png', 'image/jpeg', 'image/webp'})
 _UNSET = object()
 CLOCK_JUMP_SECONDS = 5.0
 REQUEST_TIMEOUT_MARGIN_SECONDS = 5
+
+
+def _detect_atrium_icon_mime(data):
+  if data.startswith(b'\x89PNG\r\n\x1a\n'):
+    return 'image/png'
+  if data.startswith(b'\xff\xd8\xff'):
+    return 'image/jpeg'
+  if len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+    return 'image/webp'
+  return None
+
+
+def _require_int64(value, field, *, minimum=1):
+  if not isinstance(value, int) or isinstance(value, bool) or value < minimum or value >= 2**63:
+    bound = 'positive' if minimum == 1 else 'non-negative'
+    raise ValueError(f'{field} must be a {bound} 64-bit signed integer')
+  return value
+
+
+def _validate_compact(compact):
+  if not isinstance(compact, dict):
+    raise ValueError('compact must be a dict')
+  return dict(compact)
 
 
 class _RequestBucket:
   def __init__(self):
     self.sockets = set()
     self.interrupters = []
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+  def redirect_request(self, req, fp, code, msg, headers, newurl):
+    return None
 
 
 class _TrackedConnectionMixin:
@@ -427,8 +458,8 @@ class Client:
         ssl.create_default_context()
     self.opener = self._build_opener()
 
-  def _build_opener(self):
-    handlers = [_TrackedHTTPHandler(self), _TrackedHTTPSHandler(self, self.ctx)]
+  def _build_opener(self, *extra):
+    handlers = [_TrackedHTTPHandler(self), _TrackedHTTPSHandler(self, self.ctx), *extra]
     if _loopback(urlsplit(self.base).hostname or ''):
       handlers.append(urllib.request.ProxyHandler({}))  # never route loopback via a proxy
     return urllib.request.build_opener(*handlers)
@@ -544,7 +575,7 @@ class Client:
       return 0.0
 
   def request(self, method, path, body=None, timeout=None, retries=2, *, raw_body=None,
-              headers=None, binary=False, ensure_ascii=True):
+              headers=None, binary=False, ensure_ascii=True, attachment_types=None):
     self.clock_jump()
     data = json.dumps(body, ensure_ascii=ensure_ascii).encode('utf-8') if body is not None else None
     if raw_body is not None:
@@ -569,18 +600,26 @@ class Client:
         if self.token:
           req.add_header('Authorization', f'Bearer {self.token}')
         try:
-          with self.opener.open(req, timeout=timeout or self.timeout) as r:
+          opener = self.opener if attachment_types is None else self._build_opener(_NoRedirect())
+          with opener.open(req, timeout=timeout or self.timeout) as r:
+            if attachment_types is not None:
+              mime = r.headers.get('Content-Type', '').partition(';')[0].strip().lower()
+              if r.status != 200 or mime not in attachment_types:
+                raise ValueError('unexpected or disabled attachment type')
             raw = r.read()
             self._check_retired(attempt_gen)
             self.clock_jump()
             if binary:
               self._check_retired(attempt_gen)
-              return raw
+              return raw if attachment_types is None else (mime, raw)
             result = json.loads(raw) if raw else {}
             self._check_retired(attempt_gen)
             return result
         except urllib.error.HTTPError as e:
           try:
+            if attachment_types is not None:
+              # An attachment endpoint can return arbitrary content, including on errors.
+              raise LyraError(e.code, 'attachment_read_failed') from None
             raw = e.read()
             self._check_retired(attempt_gen)
           except (ConnectionError, TimeoutError, OSError, http.client.HTTPException):
@@ -720,10 +759,27 @@ class Client:
   def conversations(self):
     return self.request('GET', '/api/v1/conversations')
 
-  def conversation_messages(self, conversation_id, *, after=None, before=None, around=None, limit=None):
+  def conversation_messages(self, conversation_id, *, after=None, before=None, around=None, limit=None,
+                            compact_runs=False):
+    if not isinstance(compact_runs, bool):
+      raise ValueError('compact_runs must be a bool')
     params = {'after': after, 'before': before, 'around': around, 'limit': limit}
+    if compact_runs:
+      params['compact_runs'] = '1'
     query = urlencode({k: v for k, v in params.items() if v is not None})
     path = f'/api/v1/conversations/{int(conversation_id)}/messages'
+    return self.request('GET', path + ('?' + query if query else ''))
+
+  def compact_run(self, cid, run_id, *, before=None, limit=50):
+    cid = _require_int64(cid, 'cid', minimum=1)
+    run_id = _require_int64(run_id, 'run_id', minimum=1)
+    params = {}
+    if before is not None:
+      params['before'] = _require_int64(before, 'before', minimum=1)
+    if limit is not None:
+      params['limit'] = _require_int64(limit, 'limit', minimum=1)
+    query = urlencode(params)
+    path = f'/api/v1/conversations/{cid}/compact-runs/{run_id}'
     return self.request('GET', path + ('?' + query if query else ''))
 
   def search_messages(self, query, *, conversation_id=None, limit=None, before=None):
@@ -985,23 +1041,46 @@ class Client:
     data = self.request('GET', f'/api/v1/attachments/{int(attachment_id)}', binary=True)
     store.atomic_write_bytes(path, data, private_acl=True)
 
-  def send(self, to, body, mode=None, client_msg_id=None, attachment_ids=None, *, timeout=None):
+  def read_attachment(self, attachment_id, variant, allowed_types):
+    """One explicit read, never a delivery or a retry with a different variant."""
+    if type(attachment_id) is not int or not 0 < attachment_id < 2**63:
+      raise ValueError('invalid attachment ID')
+    path = f'/api/v1/attachments/{attachment_id}' + ATTACHMENT_QUERIES[variant]
+    metadata = variant == 'metadata'
+    result = self.request('GET', path, retries=0, binary=not metadata,
+                          headers={'Cache-Control': 'no-cache, no-store'},
+                          attachment_types={'application/json'} if metadata else allowed_types)
+    if not metadata:
+      return result
+    if not isinstance(result, dict) or result.get('available') is not True:
+      raise ValueError('invalid attachment availability response')
+    return {'available': True}
+
+  def send(self, to, body, mode=None, client_msg_id=None, attachment_ids=None, *, timeout=None, compact=None):
     payload = {'to': to, 'body': body, 'mode': mode, 'client_msg_id': client_msg_id,
                'attachment_ids': attachment_ids or []}
+    if compact is not None:
+      payload['compact'] = _validate_compact(compact)
     if timeout is None:
       return self.request('POST', '/api/v1/messages', payload)
     return self.request('POST', '/api/v1/messages', payload, timeout=timeout, retries=0)
 
-  def reply(self, mid, body, mode=None, client_msg_id=None, attachment_ids=None, *, hook_fallback=False):
+  def reply(self, mid, body, mode=None, client_msg_id=None, attachment_ids=None, *, hook_fallback=False,
+            compact=None):
     payload = {'body': body, 'mode': mode, 'client_msg_id': client_msg_id, 'attachment_ids': attachment_ids or []}
     if hook_fallback:
       payload['hook_fallback'] = True
+    if compact is not None:
+      payload['compact'] = _validate_compact(compact)
     return self.request('POST', f'/api/v1/messages/{int(mid)}/reply', payload)
 
-  def conversation_send(self, conversation_id, body, mode=None, client_msg_id=None, attachment_ids=None):
-    return self.request('POST', f'/api/v1/conversations/{int(conversation_id)}/messages',
-                        {'body': body, 'mode': mode, 'client_msg_id': client_msg_id,
-                         'attachment_ids': attachment_ids or []})
+  def conversation_send(self, conversation_id, body, mode=None, client_msg_id=None, attachment_ids=None, *,
+                        compact=None):
+    payload = {'body': body, 'mode': mode, 'client_msg_id': client_msg_id,
+               'attachment_ids': attachment_ids or []}
+    if compact is not None:
+      payload['compact'] = _validate_compact(compact)
+    return self.request('POST', f'/api/v1/conversations/{int(conversation_id)}/messages', payload)
 
   def progress(self, message_id, phase, summary=None, bullets=None, *, owner_progress=None, timeout=None, unless_done=False):
     payload = {'phase': phase, 'summary': summary, 'bullets': bullets}
@@ -1089,3 +1168,80 @@ class Client:
       payload['idempotency_key'] = idempotency_key
     return self.request('POST', f'/api/v1/tasks/{int(task_id)}/history', payload,
                         retries=2 if idempotency_key else 0)
+
+  # --- Atrium board & custom icons (v58+) ----------------------------------
+
+  def atrium_get(self):
+    return self.request('GET', '/api/v1/atrium')
+
+  def atrium_apply(self, expected_rev, ops, *, client_op_id=None):
+    expected_rev = _require_int64(expected_rev, 'expected_rev', minimum=0)
+    if not isinstance(ops, list) or not ops:
+      raise ValueError('ops must be a non-empty list')
+    payload = {'expected_rev': expected_rev, 'ops': ops}
+    if client_op_id is not None:
+      payload['client_op_id'] = client_op_id
+    return self.request('POST', '/api/v1/atrium/ops', payload, retries=2 if client_op_id else 0)
+
+  def atrium_icons_list(self):
+    return self.request('GET', '/api/v1/atrium/icons')
+
+  def atrium_icon_upload(self, source, *, name=None, mime_type=None, filename=None, max_bytes=None):
+    limit = (
+      _require_int64(max_bytes, 'max_bytes', minimum=1)
+      if max_bytes is not None else ATRIUM_ICON_DEFAULT_MAX_BYTES
+    )
+    if isinstance(source, (bytes, bytearray)):
+      data = bytes(source)
+      if not data:
+        raise ValueError('icon file is empty')
+      if len(data) > limit:
+        mb = max(1, round(limit / (1024 * 1024)))
+        raise ValueError(f'icon exceeds the {limit}-byte upload limit (resize to <= {mb} MiB PNG, JPEG, or WebP)')
+    else:
+      picture = Path(source)
+      if not picture.is_file():
+        raise ValueError('choose a regular image file')
+      with picture.open('rb') as src:
+        info = os.fstat(src.fileno())
+        if not stat.S_ISREG(info.st_mode):
+          raise ValueError('choose a regular image file')
+        if info.st_size == 0:
+          raise ValueError('icon file is empty')
+        if info.st_size > limit:
+          mb = max(1, round(limit / (1024 * 1024)))
+          raise ValueError(f'icon exceeds the {limit}-byte upload limit (resize to <= {mb} MiB PNG, JPEG, or WebP)')
+        data = src.read(limit + 1)
+        if len(data) != info.st_size:
+          raise ValueError('icon file changed while reading')
+      if filename is None:
+        filename = picture.name
+    detected = _detect_atrium_icon_mime(data)
+    if detected is None or detected not in ATRIUM_ICON_ALLOWED_MIMES:
+      raise ValueError('unsupported image format; use a PNG, JPEG, or WebP file')
+    if mime_type is not None:
+      norm = str(mime_type).split(';', 1)[0].strip().lower()
+      if norm != detected:
+        raise ValueError(f'Content-Type {norm!r} does not match detected image type {detected!r}')
+    path = '/api/v1/atrium/icons'
+    if name is not None:
+      if not isinstance(name, str) or not name.strip():
+        raise ValueError('name must be a non-empty string')
+      path += '?' + urlencode({'name': name})
+    headers = {'Content-Type': detected}
+    if filename:
+      leaf = Path(str(filename)).name
+      if leaf:
+        headers['X-Filename'] = quote(leaf, safe='')
+    return self.request('POST', path, raw_body=data, retries=0, headers=headers)
+
+  def atrium_icon_rename(self, icon_id, name):
+    icon_id = _require_int64(icon_id, 'icon_id', minimum=1)
+    if not isinstance(name, str) or not name.strip():
+      raise ValueError('name must be a non-empty string')
+    return self.request('PATCH', f'/api/v1/atrium/icons/{icon_id}', {'name': name}, retries=0)
+
+  def atrium_icon_delete(self, icon_id, *, force=False):
+    icon_id = _require_int64(icon_id, 'icon_id', minimum=1)
+    path = f'/api/v1/atrium/icons/{icon_id}' + ('?force=1' if force else '')
+    return self.request('DELETE', path, retries=0)

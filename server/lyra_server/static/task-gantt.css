@@ -141,6 +141,7 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 .tg-zoom-ctl {
   min-height: 26px;
   padding: .15rem .55rem;
+  --ctl-r: 7px;
   border-radius: 7px;
   font-size: .74rem;
   font-weight: 600;
@@ -148,8 +149,9 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 }
 
 .tg-zoom-ctl:hover {
+  --ctl-bg: var(--hover);
   color: var(--text);
-  background: var(--hover);
+  background: var(--ctl-host-bg, var(--ctl-bg));
 }
 
 .tg-tab {
@@ -157,6 +159,7 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
   padding: .22rem .85rem;
   font-size: .84rem;
   color: var(--muted);
+  --ctl-r: 7px;
   border-radius: 7px;
 }
 
@@ -165,7 +168,8 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 }
 
 .tg-tab[aria-selected="true"] {
-  background: var(--raised);
+  --ctl-bg: var(--raised);
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--text);
   font-weight: 600;
   box-shadow: var(--shadow-1);
@@ -1061,6 +1065,10 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
 
   .tg-root {
     gap: .45rem;
+  }
+
+  .tg-tabs.ctl-seg > .tg-tab {
+    box-shadow: none;
   }
 }
 

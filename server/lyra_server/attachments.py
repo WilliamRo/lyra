@@ -17,6 +17,8 @@ IMAGE_TYPES = ('image/png', 'image/jpeg', 'image/gif', 'image/webp')
 SHELL_TYPE_HINT = 'expected PNG, JPEG, GIF, WebP, UTF-8 .txt or .patch'
 SHELL_PENDING_FILES = 16
 SHELL_PENDING_BYTES = 80 * 1024 * 1024
+WIDGET_GUEST_MAX_FILES = 16
+WIDGET_GUEST_MAX_BYTES = 64 * 1024 * 1024
 THUMB_WIDTH = 240
 THUMB_HEIGHT = 144
 THUMB_MAX_PIXELS = 40_000_000
@@ -179,6 +181,8 @@ def shell_attachment_limits(settings):
     'max_attachment_bytes': min(settings.max_attachment_bytes, 10 * 1024 * 1024),
     'max_file_attachment_bytes': min(settings.max_file_attachment_bytes, 2 * 1024 * 1024),
     'max_attachments_per_message': min(settings.max_attachments_per_message, 8),
+    'max_attachments_per_widget': min(settings.max_attachments_per_widget, WIDGET_GUEST_MAX_FILES),
+    'max_widget_media_bytes': min(settings.max_widget_media_bytes, WIDGET_GUEST_MAX_BYTES),
     'max_pending_attachments': SHELL_PENDING_FILES,
     'max_pending_attachment_bytes': SHELL_PENDING_BYTES,
   }
@@ -245,7 +249,8 @@ class AttachmentMixin:
           # Serialize the check with insertion so concurrent uploads cannot overbook.
           count, used = c.execute(
             'SELECT count(*), coalesce(sum(size_bytes), 0) FROM attachments a WHERE uploader_id=? '
-            'AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id)',
+            'AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) '
+            'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id)',
             (uploader['id'],)).fetchone()
           if count >= SHELL_PENDING_FILES or used + len(data) > SHELL_PENDING_BYTES:
             raise ApiError(409, 'pending_attachment_limit', 'too many pending attachments or bytes')
@@ -286,36 +291,54 @@ class AttachmentMixin:
         os.unlink(tmp)
     return attachment_view(row, self.settings.attachments_path)
 
+  def _attachment_row(self, viewer, aid, include_all):
+    # Caller holds a read snapshot or db.lock. Also used to recheck after file / preview I/O.
+    if 'shell_session_hash' in viewer.keys():
+      self.guest_shell_session_now(self.db.conn, viewer)
+    elif 'guest_digest' in viewer.keys():
+      self.guest_ceiling_now(self.db.conn, viewer)
+    row = self.db.one(
+      'WITH resolved AS ('
+      '  SELECT a.*, '
+      '    m.conversation_id AS msg_cid, '
+      '    COALESCE(m.conversation_id, '
+      '      (SELECT wm.conversation_id FROM widget_attachments wa '
+      '       JOIN messages wm ON wm.id=wa.widget_message_id '
+      '       WHERE wa.attachment_id=a.id ORDER BY wa.widget_message_id ASC LIMIT 1)'
+      '    ) AS resolved_cid '
+      '  FROM attachments a '
+      '  LEFT JOIN message_attachments ma ON ma.attachment_id=a.id '
+      '  LEFT JOIN messages m ON m.id=ma.message_id '
+      '  WHERE a.id=?'
+      ') '
+      'SELECT resolved.*, resolved.resolved_cid AS conversation_id, cv.kind AS conversation_kind, '
+      '  (resolved.msg_cid IS NULL AND resolved.resolved_cid IS NOT NULL) AS widget_only '
+      'FROM resolved LEFT JOIN conversations cv ON cv.id=resolved.resolved_cid',
+      (aid,),
+    )
+    if not row:
+      raise ApiError(404, 'no_attachment', 'unknown attachment')
+    cid = row['conversation_id']
+    if cid is None:
+      allowed = (row['uploader_id'] == viewer['id']
+                 and 'guest_digest' not in viewer.keys()
+                 and 'shell_session_hash' not in viewer.keys())
+    else:
+      owner_dm = row['conversation_kind'] == 'agent_guest' and viewer['kind'] == 'owner'
+      allowed = (self._can_chat(self.db.conn, cid, viewer)
+                 or self._can_observe(self.db.conn, viewer, row['conversation_kind'], include_all or owner_dm))
+    if cid is None and allowed and viewer['kind'] == 'guest':
+      staged = self.db.one('SELECT conversation_id FROM guest_upload_chats WHERE attachment_id=?', (aid,))
+      allowed = staged and self._can_chat(self.db.conn, staged[0], viewer)
+    if not allowed:
+      raise ApiError(403, 'attachment_forbidden', 'attachment is private')
+    return row
+
   def read_attachment(self, viewer, aid, include_all=False, *, metadata_only=False):
-    with self.db.lock:
-      if 'shell_session_hash' in viewer.keys():
-        self.guest_shell_session_now(self.db.conn, viewer)
-      elif 'guest_digest' in viewer.keys():
-        self.guest_ceiling_now(self.db.conn, viewer)
-      row = self.db.one('SELECT a.*, m.conversation_id, cv.kind AS conversation_kind FROM attachments a '
-                        'LEFT JOIN message_attachments ma ON ma.attachment_id=a.id '
-                        'LEFT JOIN messages m ON m.id=ma.message_id '
-                        'LEFT JOIN conversations cv ON cv.id=m.conversation_id WHERE a.id=?', (aid,))
-      if not row:
-        raise ApiError(404, 'no_attachment', 'unknown attachment')
-      cid = row['conversation_id']
-      if cid is None:
-        allowed = (row['uploader_id'] == viewer['id']
-                   and 'guest_digest' not in viewer.keys()
-                   and 'shell_session_hash' not in viewer.keys())
-      elif row['conversation_kind'] == 'agent_guest':
-        allowed = viewer['kind'] == 'owner' or self._can_chat(self.db.conn, cid, viewer)
-      elif row['conversation_kind'] == 'human_dm':
-        allowed = viewer['kind'] in ('owner', 'guest') and self._is_member(self.db.conn, cid, viewer['id'])
-      else:
-        allowed = include_all or self._can_chat(self.db.conn, cid, viewer)
-      if cid is None and allowed and viewer['kind'] == 'guest':
-        staged = self.db.one('SELECT conversation_id FROM guest_upload_chats WHERE attachment_id=?', (aid,))
-        allowed = staged and self._can_chat(self.db.conn, staged[0], viewer)
-      if not allowed:
-        raise ApiError(403, 'attachment_forbidden', 'attachment is private')
+    with self.db.read():
+      row = self._attachment_row(viewer, aid, include_all)
       path = self.settings.attachments_path / row['storage_relpath']
-    # Release db.lock before stat/read_bytes so attachment I/O never stalls API or SSE traffic.
+    # Release the snapshot before stat/read_bytes so attachment I/O never stalls API or SSE traffic.
     try:
       if metadata_only:
         path.stat()
@@ -325,8 +348,8 @@ class AttachmentMixin:
       raise ApiError(410, 'attachment_gone', 'No longer available') from None
     return row, data
 
-  def _read_cached_webp(self, viewer, aid, include_all, suffix, renderer, *, require_smaller=False):
-    row, _ = self.read_attachment(viewer, aid, include_all=include_all, metadata_only=True)
+  def _serve_cached_webp_for_row(self, row, suffix, renderer, *, require_smaller=False):
+    """Render/read a content-addressed WebP rendition for an already-authorized attachment row."""
     orig_path = self.settings.attachments_path / row['storage_relpath']
     if row['mime_type'] in FILE_TYPES.values():
       try:
@@ -370,17 +393,23 @@ class AttachmentMixin:
             pass
     return row, rendered, True
 
+  def _serve_attachment_thumbnail_row(self, row):
+    return self._serve_cached_webp_for_row(row, f'{THUMB_WIDTH}x{THUMB_HEIGHT}', _render_webp_thumbnail)
+
+  def _serve_attachment_viewer_row(self, row):
+    return self._serve_cached_webp_for_row(
+      row, f'view_{VIEW_MAX_EDGE}', _render_webp_viewer, require_smaller=True,
+    )
+
   def read_attachment_thumbnail(self, viewer, aid, include_all=False):
     """Return (row, bytes, is_webp_thumb) after exact read_attachment auth/scope & existence checks."""
-    return self._read_cached_webp(
-      viewer, aid, include_all, f'{THUMB_WIDTH}x{THUMB_HEIGHT}', _render_webp_thumbnail,
-    )
+    row, _ = self.read_attachment(viewer, aid, include_all=include_all, metadata_only=True)
+    return self._serve_attachment_thumbnail_row(row)
 
   def read_attachment_viewer(self, viewer, aid, include_all=False):
     """Return (row, bytes, is_webp_view) after exact read_attachment auth/scope & existence checks."""
-    return self._read_cached_webp(
-      viewer, aid, include_all, f'view_{VIEW_MAX_EDGE}', _render_webp_viewer, require_smaller=True,
-    )
+    row, _ = self.read_attachment(viewer, aid, include_all=include_all, metadata_only=True)
+    return self._serve_attachment_viewer_row(row)
 
   def prune_orphan_thumbs(self, c=None):
     """Delete cached thumbnails whose content hash is no longer referenced by any attachment."""
@@ -428,6 +457,8 @@ class AttachmentMixin:
         raise ApiError(403, 'attachment_forbidden', 'attachment belongs to another chat')
       if c.execute('SELECT 1 FROM message_attachments WHERE attachment_id=?', (aid,)).fetchone():
         raise ApiError(409, 'attachment_in_use', 'attachment already belongs to a message')
+      if c.execute('SELECT 1 FROM widget_attachments WHERE attachment_id=? LIMIT 1', (aid,)).fetchone():
+        raise ApiError(409, 'attachment_in_use', 'attachment already belongs to a widget')
       if shell:
         # A guest may also have staged a file via the local cookie client.
         if row['size_bytes'] > shell_upload_limit(self.settings, row['filename'], row['mime_type']):
@@ -474,7 +505,8 @@ class AttachmentMixin:
 
   def sweep_orphan_attachments(self, c, now):
     rows = c.execute('SELECT id, storage_relpath FROM attachments a WHERE created_at < ? '
-                     'AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id)',
+                     'AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) '
+                     'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id)',
                      (now - self.settings.orphan_attachment_ttl_sec,)).fetchall()
     for row in rows:
       try:

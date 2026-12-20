@@ -138,12 +138,6 @@
       }
     }
 
-    function resetOrder() {
-      if (isGuest()) return;
-      saveRosterOrder(B.sanitizeRosterOrder(null), null);
-      announceRosterOrder('Roster order reset to default');
-    }
-
     function cancelTouchBridge() {
       try { root.LyraLongPress && root.LyraLongPress.instance && root.LyraLongPress.instance.cancel && root.LyraLongPress.instance.cancel(); } catch (_e) {}
     }
@@ -606,7 +600,6 @@
       cancelDrag: cancelDrag,
       isActive: isActive,
       keyboardReorder: keyboardReorder,
-      resetOrder: resetOrder,
     };
   }
 

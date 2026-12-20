@@ -291,7 +291,7 @@
     var section = h(doc, 'section', { class: 'skill-root', 'aria-label': 'Managed skills' });
     var usageEl = h(doc, 'span', { class: 'skill-usage' });
     var newBtn = h(doc, 'button', {
-      type: 'button', class: 'primary skill-new-btn', hidden: true,
+      type: 'button', class: 'primary skill-new-btn ctl-face', hidden: true,
       onclick: function () { openCreateForm(); },
     }, '+ New skill');
     var topRow = h(doc, 'div', { class: 'skill-top' }, usageEl, newBtn);
@@ -299,15 +299,15 @@
     var propBadge = h(doc, 'span', { class: 'skill-tab-badge tnum', hidden: true });
     var statusTabs = {
       active: h(doc, 'button', {
-        type: 'button', role: 'tab', class: 'skill-status-tab', 'data-status': 'active', 'aria-selected': 'true',
+        type: 'button', role: 'tab', class: 'skill-status-tab ctl-face is-compact', 'data-status': 'active', 'aria-selected': 'true',
         onclick: function () { setStatusTab('active'); },
       }, 'Active'),
       proposed: h(doc, 'button', {
-        type: 'button', role: 'tab', class: 'skill-status-tab', 'data-status': 'proposed', 'aria-selected': 'false', tabindex: '-1', hidden: true,
+        type: 'button', role: 'tab', class: 'skill-status-tab ctl-face is-compact', 'data-status': 'proposed', 'aria-selected': 'false', tabindex: '-1', hidden: true,
         onclick: function () { setStatusTab('proposed'); },
       }, 'Proposed', propBadge),
       archived: h(doc, 'button', {
-        type: 'button', role: 'tab', class: 'skill-status-tab', 'data-status': 'archived', 'aria-selected': 'false', tabindex: '-1', hidden: true,
+        type: 'button', role: 'tab', class: 'skill-status-tab ctl-face is-compact', 'data-status': 'archived', 'aria-selected': 'false', tabindex: '-1', hidden: true,
         onclick: function () { setStatusTab('archived'); },
       }, 'Archived'),
     };
@@ -842,17 +842,17 @@
       var noticeEl = h(doc, 'p', { class: 'skill-form-notice muted', role: 'status', hidden: true });
       var errEl = h(doc, 'p', { class: 'skill-form-error error', role: 'alert', hidden: true });
       var reloadBtn = h(doc, 'button', {
-        type: 'button', class: 'ghost skill-reload-btn', text: 'Reload latest',
+        type: 'button', class: 'ghost skill-reload-btn ctl-face', text: 'Reload latest',
         onclick: function () { reloadLatestForEdit(); },
       });
       var conflictBox = h(doc, 'div', { class: 'skill-form-conflict nb-conflict', role: 'alert', hidden: true },
         h(doc, 'p', { class: 'skill-conflict-msg nb-conflict-msg' }),
         h(doc, 'div', { class: 'nb-conflict-btns' }, reloadBtn));
       var cancelBtn = h(doc, 'button', {
-        type: 'button', class: 'ghost skill-cancel-btn', text: 'Cancel',
+        type: 'button', class: 'ghost skill-cancel-btn ctl-face', text: 'Cancel',
         onclick: function () { closeForm(); },
       });
-      var saveBtn = h(doc, 'button', { type: 'submit', class: 'primary skill-save-btn' });
+      var saveBtn = h(doc, 'button', { type: 'submit', class: 'primary skill-save-btn ctl-face' });
 
       var formEl = h(doc, 'form', {
         class: 'skill-form',
@@ -1067,7 +1067,7 @@
       if (err && !detail) {
         wrap.append(h(doc, 'p', { class: 'skill-card-error error', role: 'alert', text: err }),
           h(doc, 'button', {
-            type: 'button', class: 'quiet', text: 'Retry',
+            type: 'button', class: 'quiet ctl-face', text: 'Retry',
             onclick: function () { loadDetail(skill.id, { force: true }); },
           }));
         return wrap;
@@ -1094,12 +1094,12 @@
         actions.append(
           h(doc, 'span', { class: 'skill-confirm-label', text: confirming === 'reject' ? 'Reject proposal?' : 'Delete permanently?' }),
           h(doc, 'button', {
-            type: 'button', class: 'danger skill-confirm-yes', disabled: busy,
+            type: 'button', class: 'danger skill-confirm-yes ctl-face is-compact', disabled: busy,
             text: confirming === 'reject' ? 'Reject' : 'Delete',
             onclick: function () { runCardAction(skill, confirming, confirmingVer); },
           }),
           h(doc, 'button', {
-            type: 'button', class: 'ghost skill-confirm-no', disabled: busy, text: 'Cancel',
+            type: 'button', class: 'ghost skill-confirm-no ctl-face is-compact', disabled: busy, text: 'Cancel',
             onclick: function () {
               state.confirmAction = null;
               renderList();
@@ -1111,11 +1111,11 @@
         if (perms.canDecide) {
           actions.append(
             h(doc, 'button', {
-              type: 'button', class: 'primary skill-act-approve', disabled: busy, text: 'Approve',
+              type: 'button', class: 'primary skill-act-approve ctl-face is-compact', disabled: busy, text: 'Approve',
               onclick: function () { runCardAction(skill, 'approve', currentVer); },
             }),
             h(doc, 'button', {
-              type: 'button', class: 'ghost skill-act-reject', disabled: busy, text: 'Reject',
+              type: 'button', class: 'ghost skill-act-reject ctl-face is-compact', disabled: busy, text: 'Reject',
               onclick: function () {
                 state.confirmAction = { id: skill.id, action: 'reject', expectedVersion: currentVer };
                 renderList();
@@ -1126,25 +1126,25 @@
         }
         if (perms.canEdit) {
           actions.append(h(doc, 'button', {
-            type: 'button', class: 'ghost skill-act-edit', disabled: busy, text: 'Edit',
+            type: 'button', class: 'ghost skill-act-edit ctl-face is-compact', disabled: busy, text: 'Edit',
             onclick: function () { openEditForm(detail); },
           }));
         }
         if (perms.canArchive) {
           actions.append(h(doc, 'button', {
-            type: 'button', class: 'ghost skill-act-archive', disabled: busy, text: 'Archive',
+            type: 'button', class: 'ghost skill-act-archive ctl-face is-compact', disabled: busy, text: 'Archive',
             onclick: function () { runCardAction(skill, 'archive', currentVer); },
           }));
         }
         if (perms.canRestore) {
           actions.append(h(doc, 'button', {
-            type: 'button', class: 'ghost skill-act-restore', disabled: busy, text: 'Restore',
+            type: 'button', class: 'ghost skill-act-restore ctl-face is-compact', disabled: busy, text: 'Restore',
             onclick: function () { runCardAction(skill, 'restore', currentVer); },
           }));
         }
         if (perms.canDelete) {
           actions.append(h(doc, 'button', {
-            type: 'button', class: 'ghost skill-act-delete', disabled: busy, text: 'Delete',
+            type: 'button', class: 'ghost skill-act-delete ctl-face is-compact', disabled: busy, text: 'Delete',
             onclick: function () {
               state.confirmAction = { id: skill.id, action: 'delete', expectedVersion: currentVer };
               renderList();
@@ -1341,7 +1341,7 @@
         statusBanner.replaceChildren(
           h(doc, 'span', { text: state.error + ' ' }),
           h(doc, 'button', {
-            type: 'button', class: 'quiet skill-retry-btn', disabled: state.loading, text: 'Retry',
+            type: 'button', class: 'quiet skill-retry-btn ctl-face', disabled: state.loading, text: 'Retry',
             onclick: function () { refresh(); },
           }));
       } else {

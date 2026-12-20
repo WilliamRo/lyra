@@ -162,7 +162,7 @@ class WidgetAudioSignalingTests(_GuestFederationBase):
 
   # 1. Schema v54 migration + backup/restore round-trip
   def test_schema_v54_migration_and_backup_roundtrip(self):
-    self.assertEqual(SCHEMA_VERSION, 55)
+    self.assertEqual(SCHEMA_VERSION, 60)
     self.assertIn('widget_audio_assets', backup.TABLES)
     issued = self.issue_bot()
     bot = self.bot_client(issued['token'])
@@ -174,8 +174,8 @@ class WidgetAudioSignalingTests(_GuestFederationBase):
         pass
       as_v53(v53_db)
       with closing(Database(v53_db)) as upgraded:
-        self.assertEqual(upgraded._version(), 55)
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 55)
+        self.assertEqual(upgraded._version(), 60)
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 60)
         self.assertEqual(upgraded.all('PRAGMA foreign_key_check'), [])
       snap, copy = d / 'snap.sqlite', d / 'copy.sqlite'
       counts = backup.backup(self.settings.db_path, snap)['rows']
@@ -311,9 +311,10 @@ class WidgetAudioSignalingTests(_GuestFederationBase):
     self.assertEqual(len(claimed['sessions']), 1)
     s0 = claimed['sessions'][0]
     self.assertEqual(set(s0.keys()), {
-      'session_id', 'transfer_id', 'asset_id', 'offer_sdp',
+      'session_id', 'transfer_id', 'asset_id', 'mode', 'offer_sdp',
       'viewer_dtls_fingerprint', 'ice_servers', 'expires_at',
     })
+    self.assertEqual(s0['mode'], 'direct')
     self.assertEqual(s0['viewer_dtls_fingerprint'], SAMPLE_FP)
 
     # Bot answers; viewer gets answer_sdp and posts complete.
@@ -598,7 +599,7 @@ class WidgetAudioSignalingTests(_GuestFederationBase):
       (self.mid,),
     )
     self.assertEqual(json.loads(ev[0]), {
-      'asset_id': asset['id'], 'viewer_id': self.o.pid, 'outcome': 'verified', 'bytes': 8192,
+      'asset_id': asset['id'], 'viewer_id': self.o.pid, 'mode': 'direct', 'outcome': 'verified', 'bytes': 8192,
     })
 
   # 5d. Stage 1 R3: clock advance during pre-lock DB tx must never resurrect claim or answer
@@ -964,7 +965,7 @@ class WidgetAudioSignalingTests(_GuestFederationBase):
       self.assertIsNotNone(ev)
       detail = json.loads(ev[0])
       self.assertEqual(detail, {
-        'asset_id': asset['id'], 'viewer_id': self.o.pid, 'outcome': 'verified', 'bytes': 2048,
+        'asset_id': asset['id'], 'viewer_id': self.o.pid, 'mode': 'direct', 'outcome': 'verified', 'bytes': 2048,
       })
       with tempfile.TemporaryDirectory() as tmp:
         snap = Path(tmp) / 'snap.sqlite'
@@ -975,6 +976,162 @@ class WidgetAudioSignalingTests(_GuestFederationBase):
           self.assertFalse(any(secret in rec for rec in log_handler.records))
     finally:
       logging.getLogger('lyra').removeHandler(log_handler)
+
+  # 10. Task #384: ice-options allowlist, shared RFC 6890 IP table, sender SDP sanitizer
+  def test_task384_ice_options_rfc6890_and_sender_sanitizer(self):
+    import importlib.util
+    import ipaddress
+    from lyra_server.widget_audio import _is_public_unicast_ip
+
+    sender_path = Path(__file__).resolve().parents[2] / 'connectors' / 'audio-sender' / 'lyra_audio_sender.py'
+    spec = importlib.util.spec_from_file_location('audio_sender_mod', str(sender_path))
+    sender_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sender_mod)
+
+    mdns = f'{uuid.uuid4()}.local'
+
+    # (a) a=ice-options strict token allowlist & canonical order.
+    for raw_opt, expected_line in (
+      ('trickle', 'a=ice-options:trickle\r\n'),
+      ('renomination', 'a=ice-options:renomination\r\n'),
+      ('trickle renomination', 'a=ice-options:trickle renomination\r\n'),
+      ('renomination trickle', 'a=ice-options:trickle renomination\r\n'),
+    ):
+      out, _fp = validate_sdp(_sdp(
+        candidates=[f'1 1 udp 2122260223 {mdns} 50000 typ host'],
+        extra_lines=[f'a=ice-options:{raw_opt}'],
+      ))
+      self.assertIn(expected_line, out)
+    # Also allowed at session level (singleton across session + media).
+    out_sess, _fp = validate_sdp(_sdp(
+      candidates=[f'1 1 udp 2122260223 {mdns} 50000 typ host'],
+      session_extra=['a=ice-options:renomination trickle'],
+    ))
+    self.assertIn('a=ice-options:trickle renomination\r\n', out_sess)
+    for bad_sdp in (
+      _sdp(candidates=[f'1 1 udp 2122260223 {mdns} 50000 typ host'], extra_lines=['a=ice-options:']),
+      _sdp(candidates=[f'1 1 udp 2122260223 {mdns} 50000 typ host'], extra_lines=['a=ice-options:trickle  renomination']),
+      _sdp(candidates=[f'1 1 udp 2122260223 {mdns} 50000 typ host'], extra_lines=['a=ice-options:trickle\trenomination']),
+      _sdp(candidates=[f'1 1 udp 2122260223 {mdns} 50000 typ host'], extra_lines=['a=ice-options:trickle trickle']),
+      _sdp(candidates=[f'1 1 udp 2122260223 {mdns} 50000 typ host'], extra_lines=['a=ice-options:ice2']),
+      _sdp(candidates=[f'1 1 udp 2122260223 {mdns} 50000 typ host'], extra_lines=['a=ice-options:trickle google-ice']),
+      _sdp(candidates=[f'1 1 udp 2122260223 {mdns} 50000 typ host'], extra_lines=['a=ice-options:trickle', 'a=ice-options:renomination']),
+      _sdp(candidates=[f'1 1 udp 2122260223 {mdns} 50000 typ host'], session_extra=['a=ice-options:trickle'], extra_lines=['a=ice-options:renomination']),
+    ):
+      with self.assertRaises(ApiError) as cm:
+        validate_sdp(bad_sdp)
+      self.assertEqual(cm.exception.status, 422, bad_sdp)
+
+    # (b) Exact shared RFC 6890 + multicast vector table (mirrors test_task373_frontend_unit.js).
+    j4 = lambda *p: '.'.join(str(x) for x in p)
+    vectors = [
+      # Non-public IPv4 (14 CIDRs)
+      (j4(0, 1, 2, 3), False),
+      (j4(10, 0, 0, 5), False),
+      (j4(100, 64, 0, 1), False),
+      (j4(100, 127, 255, 254), False),
+      (j4(127, 0, 0, 1), False),
+      (j4(169, 254, 1, 2), False),
+      (j4(172, 16, 0, 1), False),
+      (j4(172, 31, 255, 254), False),
+      (j4(192, 0, 0, 1), False),
+      (j4(192, 0, 2, 1), False),
+      (j4(192, 168, 1, 42), False),
+      (j4(198, 18, 0, 1), False),
+      (j4(198, 19, 255, 254), False),
+      (j4(198, 51, 100, 1), False),
+      (j4(203, 0, 113, 1), False),
+      (j4(224, 0, 0, 1), False),
+      (j4(239, 255, 255, 250), False),
+      (j4(240, 0, 0, 1), False),
+      (j4(255, 255, 255, 255), False),
+      # Public IPv4 boundaries
+      (j4(1, 1, 1, 1), True),
+      (j4(8, 8, 8, 8), True),
+      (j4(93, 184, 216, 34), True),
+      (j4(100, 63, 255, 255), True),
+      (j4(100, 128, 0, 1), True),
+      (j4(172, 15, 255, 255), True),
+      (j4(172, 32, 0, 1), True),
+      (j4(198, 17, 255, 255), True),
+      (j4(198, 20, 0, 1), True),
+      (j4(223, 255, 255, 254), True),
+      # Non-public IPv6 (12 CIDRs)
+      ('::', False),
+      ('::1', False),
+      ('::ffff:8.8.8.8', False),
+      ('::ffff:' + j4(192, 168, 1, 1), False),
+      ('64:ff9b::8.8.8.8', False),
+      ('64:ff9b:1::1', False),
+      ('100::1', False),
+      ('2001::1', False),
+      ('2001:1ff::1', False),
+      ('2001:db8::1', False),
+      ('2002:c000:0201::1', False),
+      ('fc00::1', False),
+      ('fd12:3456::1', False),
+      ('fe80::1', False),
+      ('ff02::1', False),
+      # Public IPv6 boundaries
+      ('2001:200::1', True),
+      ('2606:4700:4700::1111', True),
+      ('2001:4860:4860::8888', True),
+    ]
+    for addr, expected in vectors:
+      ip_obj = ipaddress.ip_address(addr)
+      self.assertIs(_is_public_unicast_ip(ip_obj), expected, f'widget_audio {addr}')
+      self.assertIs(sender_mod.is_public_unicast_ip(addr), expected, f'sender {addr}')
+
+    # (c) Sender sanitize_outgoing_sdp: drops private/non-public/scoped host, scrubs srflx raddr/rport,
+    #     normalizes c=, keeps relay/unknown hostnames verbatim so validate_sdp rejects them.
+    priv_v4 = j4(192, 168, 1, 42)
+    cgnat_v4 = j4(100, 64, 12, 34)
+    raw_ans = _sdp(
+      c_line=f'c=IN IP4 {priv_v4}',
+      candidates=[
+        f'1 1 udp 2122260223 {priv_v4} 50000 typ host',
+        f'2 1 udp 2122260223 {cgnat_v4} 50001 typ host',
+        '3 1 udp 2122260223 fd12:3456::1 50002 typ host',
+        '4 1 udp 2122260223 64:ff9b::8.8.8.8 50003 typ host',
+        '5 1 udp 2122260223 fe80::1%en0 50004 typ host',
+        f'6 1 udp 2122260223 {mdns} 50005 typ host',
+        '7 1 udp 2122260223 93.184.216.34 50006 typ host',
+        f'8 1 udp 1686052607 8.8.8.8 50007 typ srflx raddr {priv_v4} rport 50007 generation 0',
+      ],
+      extra_lines=['a=ice-options:renomination trickle'],
+      setup='active',
+    )
+    san = sender_mod.sanitize_outgoing_sdp(raw_ans)
+    self.assertIn('c=IN IP4 0.0.0.0\r\n', san)
+    for leaked in (priv_v4, cgnat_v4, 'fd12:3456::1', '64:ff9b::8.8.8.8', 'fe80::1%en0'):
+      self.assertNotIn(leaked, san)
+    self.assertIn(mdns, san)
+    self.assertIn('93.184.216.34', san)
+    self.assertIn('8.8.8.8 50007 typ srflx raddr 0.0.0.0 rport 0 generation 0', san)
+    canon, _fp = validate_sdp(san)
+    self.assertIn('a=ice-options:trickle renomination\r\n', canon)
+
+    # Loopback srflx preserved intact for local tests (never rewritten to public/dropped).
+    loop_ans = _sdp(
+      c_line='c=IN IP4 127.0.0.1',
+      candidates=['1 1 udp 1686052607 127.0.0.1 50007 typ srflx raddr 127.0.0.1 rport 50007'],
+      setup='active',
+    )
+    san_loop = sender_mod.sanitize_outgoing_sdp(loop_ans)
+    self.assertIn('127.0.0.1 50007 typ srflx raddr 0.0.0.0 rport 0', san_loop)
+    validate_sdp(san_loop, allow_loopback_srflx=True)
+    with self.assertRaises(ApiError):
+      validate_sdp(san_loop, allow_loopback_srflx=False)
+
+    # Relay and unknown hostnames remain verbatim -> fail closed at validate_sdp.
+    for fail_sdp in (
+      _sdp(candidates=[f'1 1 udp 100 8.8.8.8 50000 typ relay raddr {priv_v4} rport 50000']),
+      _sdp(candidates=['1 1 udp 2122260223 mybox.local 50000 typ host']),
+    ):
+      san_fail = sender_mod.sanitize_outgoing_sdp(fail_sdp)
+      with self.assertRaises(ApiError) as cm_f:
+        validate_sdp(san_fail)
+      self.assertEqual(cm_f.exception.status, 422)
 
 
 if __name__ == '__main__':

@@ -182,11 +182,11 @@
   }
 
   var ACTIONS = {
-    cancel: ['onCancel', 'Cancel', 'rc-btn'],
-    retry: ['onRetryDelivery', 'Retry', 'rc-btn'],
-    retrySend: ['onRetrySend', 'Retry', 'rc-btn'],
-    discard: ['onDiscard', 'Discard', 'rc-btn rc-quiet'],
-    details: ['onDetails', 'Details', 'rc-btn rc-quiet'],
+    cancel: ['onCancel', 'Cancel', 'rc-btn ctl-face is-compact'],
+    retry: ['onRetryDelivery', 'Retry', 'rc-btn ctl-face is-compact'],
+    retrySend: ['onRetrySend', 'Retry', 'rc-btn ctl-face is-compact'],
+    discard: ['onDiscard', 'Discard', 'rc-btn rc-quiet ctl-face is-compact'],
+    details: ['onDetails', 'Details', 'rc-btn rc-quiet ctl-face is-compact'],
   };
 
   function updateReceipt(el, msg, ctx, handlers) {

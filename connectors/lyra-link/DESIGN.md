@@ -72,6 +72,12 @@ The CLI uploads files as raw bytes, then sends their ordered IDs in a single mes
 
 Before handoff, the stream downloads each attachment into the handle’s `attachments` directory, selects its local extension from its media type, and checks the SHA-256 digest. The emitted attachment includes either an absolute `local_path` or a `download_error`. A failed file does not prevent delivery of text or other images. Duplicate-lease reconciliation runs before downloads.
 
+### 4.1. Explicit reads
+
+`attachment-read HANDLE --id ID [--variant metadata|original|thumb|view]` makes a single authenticated GET against `/api/v1/attachments/ID`. The default `?metadata=1` returns availability only. Original uses no query, thumb uses `?thumb=1`, and view uses `?view=1`. Each invocation checks current server access without validators, redirects, alternate identities or variant retries. Older servers keep their existing access rules. The server may return original bytes for a preview.
+
+The managed handle check and read budget apply before HTTP. The attachment ID carries no conversation ID, so the command counts as one context read, including when the server refuses access. It never claims, acknowledges or settles a delivery. Binary reads check the returned MIME type against local image/file capabilities, then create a new private file in the handle's local `attachments` directory. Only the extension comes from the connector's MIME map. File creation is exclusive, with mode `0600` on POSIX and a user-only ACL before writing on Windows. The CLI reports the path and byte count without printing response bodies or server filenames. An existing local copy cannot establish current access.
+
 ## 5. Telemetry and message progress
 
 The daemon samples CPU count, memory, disk and uptime on check-in. Linux uses procfs, Windows uses system memory and uptime APIs, and macOS uses sysctl and vm_stat. Unavailable measurements are omitted. The `progress` command sends recipient-authenticated updates for a message independently of the stream's delivery ledger.

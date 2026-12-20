@@ -8,6 +8,9 @@
   var MOVE_PX = 10;
   var FLIP_MS = 180;
   var TEXT_MAX = 40;
+  var DESKTOP_CELL_W = 42;
+  var PHONE_CELL_W = 44;
+  var SEP_W = 8;
 
   var PICKABLE_TONES = [
     'slate', 'ink', 'dusk', 'plum', 'rose', 'clay',
@@ -129,14 +132,31 @@
     return { glyph: glyph, tone: tone, ref: 'glyph:' + glyph + ':' + tone };
   }
 
-  function parseIconRef(ref, messageId, title) {
+  var SHA256_REF_RE = /^sha256:([0-9a-f]{64})$/;
+  var ICON_UPLOAD_MIMES = { 'image/png': true, 'image/jpeg': true, 'image/webp': true };
+  var ICON_EXT_MIMES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
+  var DEFAULT_ICON_LIMITS = { max_upload_bytes: 1048576, max_icons: 128, max_out_bytes: 65536, min_dim: 32, max_dim: 4096 };
+
+  function parseIconRef(ref, messageId, title, fit) {
     if (typeof ref === 'string') {
+      var sm = SHA256_REF_RE.exec(ref);
+      if (sm) {
+        return {
+          kind: 'custom',
+          sha256: sm[1],
+          url: '/api/v1/atrium/icons/' + sm[1],
+          fit: fit === 'contain' ? 'contain' : 'cover',
+          ref: ref,
+          fallback: resolveAutoIcon(messageId, title),
+        };
+      }
       var m = /^glyph:([a-z][a-z0-9-]{0,31}):([a-z][a-z0-9-]{0,15})$/.exec(ref);
       if (m && GLYPH_SET.has(m[1]) && TONE_SET.has(m[2])) {
-        return { glyph: m[1], tone: m[2], ref: ref };
+        return { kind: 'glyph', glyph: m[1], tone: m[2], ref: ref };
       }
     }
-    return resolveAutoIcon(messageId, title);
+    var fb = resolveAutoIcon(messageId, title);
+    return { kind: 'glyph', glyph: fb.glyph, tone: fb.tone, ref: fb.ref };
   }
 
   function canMutateRole(role) {
@@ -158,9 +178,13 @@
     var hasLockedChild = !!o.hasLockedChild;
     var editableItem = isOwner || (!itemLocked && !parentLocked && (isConsul || (isSenator && isOwn)));
     var editableFolder = isOwner || (!itemLocked && isConsul);
+    var canEditIcon = allowed && !isFolder && (isOwner || (!itemLocked && !parentLocked && !guestWritten && (isConsul || isSenator)));
     return {
       canPin: allowed && (!guestWritten || isOwner),
       canEdit: allowed && (isFolder ? editableFolder : editableItem),
+      canEditLabel: allowed && (isFolder ? editableFolder : editableItem),
+      canEditIcon: canEditIcon,
+      canUploadIcons: allowed,
       canRemove: allowed && (isFolder ? (editableFolder && (isOwner || !hasLockedChild)) : editableItem),
       canMove: allowed && (isFolder ? editableFolder : editableItem),
       canCreateFolder: isOwner || isConsul,
@@ -181,9 +205,16 @@
     return 'center';
   }
 
+  var DRAWER_SHEET_ID = 'atrium-drawer-sheet';
+
+  function isCompactAtriumWidth(vw) {
+    return (Number(vw) || 1280) < 640;
+  }
+
   function maxCellsForWidth(vw) {
     if (vw >= 1400) return 7;
     if (vw >= 1200) return 5;
+    if (isCompactAtriumWidth(vw)) return 1;
     return 2;
   }
 
@@ -222,12 +253,25 @@
     var temps = Array.isArray(tempList) ? tempList : [];
     var vw = Number(viewportW) || 1280;
     var phone = vw < 960;
-    var cellW = phone ? 44 : 36;
-    var sepW = 8;
+    var cellW = phone ? PHONE_CELL_W : DESKTOP_CELL_W;
+    var sepW = SEP_W;
     var cap = maxCellsForWidth(vw);
     var total = curated.length + temps.length;
     if (total === 0) {
       return { curated: [], temps: [], overflowCurated: [], overflowTemps: [], showOverflow: false, showSep: false, maxCells: cap, cellW: cellW, collapsedAll: false };
+    }
+    if (isCompactAtriumWidth(vw)) {
+      return {
+        curated: [],
+        temps: [],
+        overflowCurated: curated.slice(),
+        overflowTemps: temps.slice(),
+        showOverflow: true,
+        showSep: false,
+        maxCells: 1,
+        cellW: cellW,
+        collapsedAll: true,
+      };
     }
     var fit = cap;
     if (typeof availPx === 'number' && Number.isFinite(availPx)) {
@@ -280,6 +324,19 @@
       var used = (keepCurated.length + keepTemps.length + 1) * cellW + sepW;
       if (used > availPx) {
         if (keepCurated.length > 0) keepCurated.pop();
+        else {
+          return {
+            curated: [],
+            temps: [],
+            overflowCurated: curated.slice(),
+            overflowTemps: temps.slice(),
+            showOverflow: true,
+            showSep: false,
+            maxCells: cap,
+            cellW: cellW,
+            collapsedAll: true,
+          };
+        }
         showSep = (keepCurated.length > 0 || (curated.length > keepCurated.length) || !!forceOverflow) && keepTemps.length > 0;
       }
     }
@@ -322,6 +379,42 @@
     sh.setAttribute('d', 'M8 11V7a4 4 0 0 1 8 0v4');
     svg.appendChild(rect);
     svg.appendChild(sh);
+    return svg;
+  }
+
+  function makeChevronLeftSvg(doc, size) {
+    var svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2.4');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    var p = doc.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', 'M15 18l-6-6 6-6');
+    svg.appendChild(p);
+    return svg;
+  }
+
+  function makeCloseSvg(doc, size) {
+    var svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2.3');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    var p = doc.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', 'M18 6L6 18M6 6l12 12');
+    svg.appendChild(p);
     return svg;
   }
 
@@ -397,10 +490,57 @@
     }
   }
 
+  function resolvePopoverNavIndex(key, curIdx, headCount, gridCount, emptyCount, inFirstGridRow) {
+    var h = Math.max(0, headCount || 0);
+    var g = Math.max(0, gridCount || 0);
+    var e = Math.max(0, emptyCount || 0);
+    var n = h + g + e;
+    if (n <= 0) return -1;
+    if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') {
+      return -1;
+    }
+    if (key === 'Home') return 0;
+    if (key === 'End') return n - 1;
+    if (curIdx < 0 || curIdx >= n) {
+      return (key === 'ArrowUp' || key === 'ArrowLeft') ? n - 1 : (g > 0 ? h : 0);
+    }
+    if (key === 'ArrowRight') return (curIdx + 1) % n;
+    if (key === 'ArrowLeft') return (curIdx + n - 1) % n;
+    if (key === 'ArrowDown') {
+      return (curIdx < h && g > 0) ? h : (curIdx + 1) % n;
+    }
+    if (curIdx >= h && curIdx < h + g && h > 0 && inFirstGridRow) return 0;
+    return (curIdx + n - 1) % n;
+  }
+
+  function computePopoverScrollTop(curTop, maxScroll, popTop, popBottom, elTop, elBottom, stickyBottom, inHeader, pad) {
+    if (!(maxScroll > 1)) return curTop;
+    var p = typeof pad === 'number' ? pad : 8;
+    var topBound = popTop + p;
+    if (!inHeader && typeof stickyBottom === 'number' && stickyBottom > topBound && stickyBottom < popBottom) {
+      topBound = stickyBottom + p;
+    }
+    var botBound = popBottom - p;
+    var nextTop = curTop;
+    if (elTop < topBound) {
+      nextTop = inHeader ? 0 : Math.floor(curTop - (topBound - elTop));
+    } else if (elBottom > botBound) {
+      nextTop = Math.ceil(curTop + (elBottom - botBound));
+    }
+    return Math.max(0, Math.min(maxScroll, nextTop));
+  }
+
   function create(host) {
     var doc = host.document || root.document;
     var rev = -1;
     var layout = null;          // { rev, order, folders, items }
+    var customIcons = null;     // Array of custom icon views once fetched
+    var iconsRev = -1;
+    var iconLimits = Object.assign({}, DEFAULT_ICON_LIMITS);
+    var iconsInflight = null;
+    var iconsFetchSeq = 0;
+    var iconsAppliedSeq = 0;
+    var activePickerHooks = null;
     var runtimes = new Map();   // mid -> runtimeSnapshot
     var fetchSeq = 0;
     var appliedSeq = 0;
@@ -417,12 +557,14 @@
     var kbGrab = null;          // { kind, id, folderId, origIdx }
     var rovingKey = null;
     var popStack = [];          // [{ kind, el, anchor, returnFocus, data }]
+    var popKeyBound = false;
     var activeDrag = null;
     var activeHold = null;
     var clickSuppress = null;
     var activeFlip = null;
     var resizeRaf = 0;
     var lastPhone = isPhone();
+    var lastCompact = isCompactAtrium();
 
     function curRole() {
       var fn = typeof host.role === 'function' ? host.role : host.viewerRole;
@@ -431,6 +573,7 @@
     }
     function curViewerId() { var v = typeof host.viewer === 'function' ? host.viewer() : null; return v && v.id != null ? v.id : null; }
     function isPhone() { return typeof host.isPhone === 'function' ? !!host.isPhone() : (root.innerWidth || 1280) < 960; }
+    function isCompactAtrium() { return isCompactAtriumWidth(root.innerWidth || 1280); }
     function curGen() {
       var fn = typeof host.gen === 'function' ? host.gen : host.sess;
       return typeof fn === 'function' ? fn() : 0;
@@ -474,12 +617,62 @@
     function isPinned(mid) { return !!itemByMid(mid); }
     function itemLabel(item) {
       if (!item || item.hidden) return 'Restricted widget';
-      return item.label || item.effective_label || (item.widget && item.widget.title) || ('Widget #' + item.widget_message_id);
+      return item.label || item.effective_label || (item.widget && (item.widget.display_name || item.widget.custom_name || item.widget.title)) || ('Widget #' + item.widget_message_id);
+    }
+    function customIconBySha(sha) {
+      if (!customIcons || !sha) return null;
+      for (var i = 0; i < customIcons.length; i++) {
+        if (customIcons[i] && customIcons[i].sha256 === sha) return customIcons[i];
+      }
+      return null;
     }
     function itemIcon(item) {
-      if (!item) return { glyph: 'spark', tone: FALLBACK_TONE, ref: 'glyph:spark:graphite' };
+      if (!item) return { kind: 'glyph', glyph: 'spark', tone: FALLBACK_TONE, ref: 'glyph:spark:graphite' };
       var title = item.hidden ? '' : (item.widget && item.widget.title) || item.effective_label || '';
-      return parseIconRef(item.icon_ref, item.widget_message_id || item.id, title);
+      var fit = item.icon_fit || null;
+      if (!fit && typeof item.icon_ref === 'string') {
+        var sm = SHA256_REF_RE.exec(item.icon_ref);
+        var cached = sm ? customIconBySha(sm[1]) : null;
+        if (cached) fit = cached.fit;
+      }
+      return parseIconRef(item.icon_ref, item.widget_message_id || item.id, title, fit);
+    }
+    function resolveUploadMime(file) {
+      if (!file) return '';
+      var t = String(file.type || '').split(';')[0].trim().toLowerCase();
+      if (t && ICON_UPLOAD_MIMES[t]) return t;
+      if (t) return '';
+      var name = String(file.name || '').toLowerCase();
+      var dot = name.lastIndexOf('.');
+      if (dot === -1) return '';
+      return ICON_EXT_MIMES[name.slice(dot + 1)] || '';
+    }
+    function formatMb(bytes) {
+      var n = Number(bytes) || DEFAULT_ICON_LIMITS.max_upload_bytes;
+      return Math.max(1, Math.round(n / (1024 * 1024))) + ' MB';
+    }
+    function formatIconUploadError(err) {
+      var code = errCode(err);
+      var status = err && err.status;
+      if (status === 413 || code === 'icon_too_large') {
+        return 'That image is too large. Use PNG, JPEG or WebP up to ' + formatMb(iconLimits.max_upload_bytes) + '.';
+      }
+      if (status === 415 || code === 'unsupported_media_type') {
+        return 'Use a PNG, JPEG or WebP image.';
+      }
+      if (code === 'icon_animated') return "Animated images aren't supported.";
+      if (code === 'icon_dimensions') return errMessage(err, 'Use an image between 32 \u00d7 32 px and 4096 \u00d7 4096 px.');
+      if (code === 'icon_too_complex') return 'That image is too detailed. Try a simpler one.';
+      if (status === 409 || code === 'icon_library_full') return errMessage(err, 'The icon library is full. Delete an icon first.');
+      if (status === 429 || code === 'rate_limited') {
+        var wait = Number((err && err.data && err.data.retry_after) || 60);
+        var mins = Math.max(1, Math.ceil(wait / 60));
+        return 'Too many uploads. Try again in ' + mins + ' min.';
+      }
+      if (status === 503 || code === 'image_processing_unavailable') {
+        return 'Icon uploads are unavailable on this server.';
+      }
+      return errMessage(err, 'Could not upload that icon.');
     }
     function rtStateOf(mid) {
       var rt = runtimes.get(Number(mid));
@@ -509,7 +702,7 @@
       var ids = folder.item_ids || [];
       for (var i = 0; i < ids.length; i++) {
         var it = itemById(ids[i]);
-        if (!it || it.hidden) continue;
+        if (!it || it.hidden || (it.widget && it.widget.ended)) continue;
         if (rtNeedsYou(it.widget_message_id)) return true;
       }
       return false;
@@ -536,6 +729,13 @@
         }
       }
       return out;
+    }
+    function visibleRootIndexOfFolder(folderId) {
+      var list = visibleCuratedEntries();
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].kind === 'folder' && list[i].id === folderId) return i;
+      }
+      return -1;
     }
     function emptyFoldersList() {
       if (!layout) return [];
@@ -584,11 +784,52 @@
       return 'atrium-dot is-' + state;
     }
 
+    function makeCustomTileArt(iconInfo, size, mini) {
+      var art = makeNode(doc, 'span', { class: 'atrium-art is-loading', 'aria-hidden': 'true' });
+      var img = makeNode(doc, 'img', {
+        class: mini ? 'atrium-mini-img' : 'atrium-custom-img',
+        alt: '',
+        decoding: 'async',
+        draggable: 'false',
+      });
+      img.addEventListener('load', function () {
+        art.classList.remove('is-loading');
+      });
+      img.addEventListener('error', function () {
+        var hostTile = art.parentNode;
+        var fb = iconInfo.fallback || resolveAutoIcon(0, '');
+        if (!hostTile) return;
+        hostTile.classList.remove('is-custom');
+        hostTile.removeAttribute('data-fit');
+        hostTile.setAttribute('data-tone', fb.tone);
+        if (mini) {
+          if (size >= 40) art.replaceWith(makeSvg(doc, fb.glyph, 12, 2.4, 'atrium-glyph'));
+          else art.remove();
+        } else {
+          var lg = size >= 40;
+          art.replaceWith(makeSvg(doc, fb.glyph, lg ? 31 : 20, lg ? 2.1 : 2.2, 'atrium-glyph'));
+        }
+      }, { once: true });
+      img.setAttribute('src', iconInfo.url);
+      if (img.complete && img.naturalWidth > 0) art.classList.remove('is-loading');
+      art.appendChild(img);
+      return art;
+    }
+
     function buildAppTile(iconInfo, size, opts) {
       var o = opts || {};
       var lg = size >= 40;
-      var cls = 'atrium-tile' + (lg ? ' is-lg' : '') + (o.ended ? ' is-ended' : '');
-      var kids = [makeSvg(doc, iconInfo.glyph, lg ? 27 : 16, 2, 'atrium-glyph')];
+      var isCustom = iconInfo && iconInfo.kind === 'custom' && typeof iconInfo.url === 'string';
+      var cls = 'atrium-tile' + (lg ? ' is-lg' : '') + (isCustom ? ' is-custom' : '') + (o.ended ? ' is-ended' : '');
+      var attrs = { class: cls };
+      var kids;
+      if (isCustom) {
+        attrs['data-fit'] = iconInfo.fit === 'contain' ? 'contain' : 'cover';
+        kids = [makeCustomTileArt(iconInfo, size, false)];
+      } else {
+        attrs['data-tone'] = iconInfo.tone;
+        kids = [makeSvg(doc, iconInfo.glyph, lg ? 31 : 20, lg ? 2.1 : 2.2, 'atrium-glyph')];
+      }
       if (o.needs && !o.ended) {
         kids.push(makeNode(doc, 'span', {
           class: 'atrium-needs-pip',
@@ -609,7 +850,7 @@
           'aria-hidden': 'true',
         }));
       }
-      return makeNode(doc, 'span', { class: cls, 'data-tone': iconInfo.tone }, kids);
+      return makeNode(doc, 'span', attrs, kids);
     }
 
     function buildFolderTile(folder, size, opts) {
@@ -620,11 +861,19 @@
       for (var i = 0; i < 4; i++) {
         if (i < visible.length) {
           var ic = itemIcon(visible[i]);
-          kids.push(makeNode(doc, 'span', {
-            class: 'atrium-mini',
-            'data-tone': ic.tone,
-            'aria-hidden': 'true',
-          }, lg ? [makeSvg(doc, ic.glyph, 10, 2.6, 'atrium-glyph')] : null));
+          if (ic && ic.kind === 'custom' && typeof ic.url === 'string') {
+            kids.push(makeNode(doc, 'span', {
+              class: 'atrium-mini is-custom',
+              'data-fit': ic.fit === 'contain' ? 'contain' : 'cover',
+              'aria-hidden': 'true',
+            }, [makeCustomTileArt(ic, size, true)]));
+          } else {
+            kids.push(makeNode(doc, 'span', {
+              class: 'atrium-mini',
+              'data-tone': ic.tone,
+              'aria-hidden': 'true',
+            }, lg ? [makeSvg(doc, ic.glyph, 12, 2.4, 'atrium-glyph')] : null));
+          }
         } else {
           kids.push(makeNode(doc, 'span', { class: 'atrium-mini is-ghost', 'aria-hidden': 'true' }));
         }
@@ -664,6 +913,9 @@
         return {
           canPin: canMutateRole(role) && (!entry.rt.isGuestAuthor || role === 'owner'),
           canEdit: false,
+          canEditLabel: false,
+          canEditIcon: false,
+          canUploadIcons: canMutateRole(role),
           canRemove: false,
           canMove: false,
           canCreateFolder: role === 'owner' || role === 'consul',
@@ -747,7 +999,7 @@
       var ic = it ? itemIcon(it) : resolveAutoIcon(mid, snap && snap.title);
       var title = it ? itemLabel(it) : ((snap && snap.title) || ('Widget #' + mid));
       var proxy = makeNode(doc, 'div', { class: 'atrium-flip-proxy', 'data-at-flip': String(mid), 'aria-hidden': 'true' }, [
-        buildAppTile(ic, 28, { guest: !!(snap && snap.isGuestAuthor) }),
+        buildAppTile(ic, 34, { guest: !!(snap && snap.isGuestAuthor) }),
         makeNode(doc, 'span', { class: 'atrium-flip-title', text: title }),
       ]);
       var w = Math.max(88, Math.min(280, Math.round(shrinking ? fromRect.width : toRect.width)));
@@ -879,15 +1131,26 @@
 
     function syncExpandedAttrs() {
       if (!barEl || !barEl.isConnected) return;
-      var openOv = popStack.some(function (p) { return p.kind === 'overflow'; });
+      var ovPop = popStack.find(function (p) { return p.kind === 'overflow'; });
+      var openOv = !!ovPop;
+      var ovId = ovPop && ovPop.el && ovPop.el.id ? ovPop.el.id : '';
       barEl.querySelectorAll('[data-at-overflow="1"]').forEach(function (b) {
         b.setAttribute('aria-expanded', openOv ? 'true' : 'false');
+        if (ovId) b.setAttribute('aria-controls', ovId);
+        else b.removeAttribute('aria-controls');
       });
       barEl.querySelectorAll('[data-at-folder]').forEach(function (b) {
         var fid = Number(b.getAttribute('data-at-folder'));
         var openF = popStack.some(function (p) { return p.kind === 'folder' && p.data.folderId === fid; });
         b.setAttribute('aria-expanded', openF ? 'true' : 'false');
       });
+    }
+
+    function syncSheetScrollLock() {
+      var lock = isCompactAtrium() && popStack.some(function (p) { return p.el && p.el.classList && p.el.classList.contains('is-sheet'); });
+      if (doc.documentElement && doc.documentElement.classList) {
+        doc.documentElement.classList.toggle('atrium-sheet-open', lock);
+      }
     }
 
     function restoreFocusOutsideBar() {
@@ -954,10 +1217,14 @@
       if (!tb || !tb.getBoundingClientRect) return undefined;
       var tRect = tb.getBoundingClientRect();
       if (!(tRect.width > 0)) return undefined;
-      var used = 0;
+      var tbCs = root.getComputedStyle ? root.getComputedStyle(tb) : null;
+      var padX = tbCs ? ((parseFloat(tbCs.paddingLeft) || 0) + (parseFloat(tbCs.paddingRight) || 0)) : 26;
+      var gap = tbCs ? (parseFloat(tbCs.columnGap || tbCs.gap) || 0) : 8;
+      var used = padX;
       var kids = tb.children;
       var phone = isPhone();
       var nav = null;
+      var row1Count = 0;
       for (var i = 0; i < kids.length; i++) {
         var ch = kids[i];
         if (ch === barEl || ch.hidden) continue;
@@ -965,14 +1232,25 @@
         if (cs && (cs.display === 'none' || cs.position === 'absolute' || cs.position === 'fixed')) continue;
         if (ch.classList && ch.classList.contains('tabs')) { nav = ch; continue; }
         var r = ch.getBoundingClientRect();
-        if (r.width > 0) used += r.width + 8;
+        if (!(r.width > 0)) continue;
+        if (phone && r.top > tRect.top + 48) continue;
+        used += r.width;
+        row1Count += 1;
       }
       if (!phone && nav) {
         var navMin = Math.max(240, nav.scrollWidth ? Math.min(nav.scrollWidth, 420) : 280);
         used += navMin;
+        row1Count += 1;
       }
-      if (arranging) used += 60;
-      return Math.max(36, Math.floor(tRect.width - used - 16));
+      used += 8 + row1Count * gap;
+      var vw = root.innerWidth || 1280;
+      if (arranging && !isCompactAtriumWidth(vw)) {
+        var doneEl = barEl && barEl.querySelector ? barEl.querySelector('.atrium-done') : null;
+        var doneW = doneEl && doneEl.getBoundingClientRect ? doneEl.getBoundingClientRect().width : 0;
+        used += (doneW > 0 ? doneW + 4 : (phone ? 74 : 62));
+      }
+      var minCell = phone ? PHONE_CELL_W : DESKTOP_CELL_W;
+      return Math.max(minCell, Math.floor(tRect.width - used));
     }
 
     function scheduleRender() {
@@ -1061,10 +1339,10 @@
       }
       if (plan.showSep) kids.push(makeNode(doc, 'span', { class: 'atrium-sep', 'aria-hidden': 'true' }));
       for (var j = 0; j < plan.temps.length; j++) appendEntry(plan.temps[j]);
-      if (arranging) {
+      if (arranging && !plan.collapsedAll) {
         kids.push(makeNode(doc, 'button', {
           type: 'button',
-          class: 'atrium-done',
+          class: 'atrium-done ctl-face',
           text: 'Done',
           onclick: function (ev) { ev.stopPropagation(); setArranging(false); },
         }));
@@ -1090,9 +1368,54 @@
           entryPop.el.classList.toggle('is-cols-3', f.item_count >= 5);
           if (hadPopFocus) focusResolved({ key: popFocusKey, el: null });
         } else if (entryPop.kind === 'overflow') {
-          populateOverflowPopover(entryPop.el, plan, empties);
-          entryPop.el.classList.toggle('is-arranging', arranging);
-          if (hadPopFocus) focusResolved({ key: popFocusKey, el: null });
+          if (!isCompactAtrium() && !plan.showOverflow && !(arranging && empties.length)) {
+            var anyPopFocus = hadPopFocus || popStack.some(function (q, qi) { return qi > p && q.el && q.el.contains(doc.activeElement); });
+            closePopovers(anyPopFocus);
+            break;
+          }
+          if (entryPop.data && entryPop.data.folderId != null) {
+            var df = folderById(entryPop.data.folderId);
+            if (!df || !df.item_count) {
+              var hadChildFocus = false;
+              while (popStack.length > p + 1) {
+                var dep = popStack.pop();
+                if (dep.el && dep.el.contains(doc.activeElement)) hadChildFocus = true;
+                if (dep.kind === 'picker') activePickerHooks = null;
+                if (dep.data) dep.data.lockedMinH = 0;
+                if (dep.el) {
+                  dep.el.style.minHeight = '';
+                  dep.el.remove();
+                }
+              }
+              syncPopoverKeyListener();
+              syncSheetScrollLock();
+              syncExpandedAttrs();
+              var savedTop = entryPop.data.rootScrollTop || 0;
+              var priorIdx = typeof entryPop.data.backIndex === 'number' ? entryPop.data.backIndex : -1;
+              entryPop.data.folderId = null;
+              entryPop.data.backFocusKey = null;
+              entryPop.data.backIndex = -1;
+              entryPop.data.lockedMinH = 0;
+              entryPop.el.classList.remove('is-folder');
+              entryPop.el.style.minHeight = '';
+              populateOverflowPopover(entryPop.el, plan, empties, null);
+              entryPop.el.classList.toggle('is-arranging', arranging);
+              var maxSc = Math.max(0, (entryPop.el.scrollHeight || 0) - (entryPop.el.clientHeight || 0));
+              entryPop.el.scrollTop = Math.min(Math.max(0, savedTop), maxSc);
+              if (hadPopFocus || hadChildFocus || (doc.activeElement === doc.body && popStack[popStack.length - 1] === entryPop)) {
+                focusDrawerFallback(entryPop.el, null, priorIdx);
+              }
+              notifyLive('Folder closed.');
+              break;
+            } else {
+              populateCompactFolderView(entryPop.el, df, entryPop, null);
+              if (hadPopFocus) focusResolved({ key: popFocusKey, el: null });
+            }
+          } else {
+            populateOverflowPopover(entryPop.el, plan, empties, null);
+            entryPop.el.classList.toggle('is-arranging', arranging);
+            if (hadPopFocus) focusResolved({ key: popFocusKey, el: null });
+          }
         }
       }
     }
@@ -1126,13 +1449,13 @@
         tabindex: rovingKey === key ? '0' : '-1',
       };
       if (entry.kind === 'folder') {
-        art = buildFolderTile(entry.folder, 28, { needs: folderNeedsYou(entry.folder) });
+        art = buildFolderTile(entry.folder, 34, { needs: folderNeedsYou(entry.folder) });
         dotState = folderActivity(entry.folder);
         attrs['data-at-folder'] = String(entry.id);
         attrs['aria-haspopup'] = 'dialog';
         attrs['aria-expanded'] = popStack.some(function (p) { return p.kind === 'folder' && p.data.folderId === entry.id; }) ? 'true' : 'false';
       } else if (entry.kind === 'temp') {
-        art = buildAppTile(resolveAutoIcon(entry.rt.mid, entry.rt.title), 28, {
+        art = buildAppTile(resolveAutoIcon(entry.rt.mid, entry.rt.title), 34, {
           guest: !!entry.rt.isGuestAuthor,
           needs: !!entry.rt.needsYou,
         });
@@ -1142,7 +1465,7 @@
       } else {
         var it = entry.item;
         var itEnded = !!(it.widget && it.widget.ended);
-        art = buildAppTile(itemIcon(it), 28, {
+        art = buildAppTile(itemIcon(it), 34, {
           guest: !!(it.widget && it.widget.guest_written),
           ended: itEnded,
           needs: !it.hidden && !itEnded && rtNeedsYou(it.widget_message_id),
@@ -1182,29 +1505,104 @@
     }
 
     function buildOverflowCell(plan, empties) {
-      var anyActivity = null;
-      var anyNeeds = false;
       var rank = { visible: 1, minimized: 2, playing: 3 };
+      var seenState = new Map();
+      var seenNeeds = new Map();
       var checkList = plan.overflowCurated.concat(plan.overflowTemps);
+      function noteMid(mid, ended, rtNeeds) {
+        if (mid == null) return;
+        var key = Number(mid);
+        var st = rtStateOf(key);
+        if (st && (!seenState.has(key) || rank[st] > rank[seenState.get(key)])) seenState.set(key, st);
+        if (!ended && (rtNeeds || rtNeedsYou(key))) seenNeeds.set(key, true);
+      }
       for (var i = 0; i < checkList.length; i++) {
         var e = checkList[i];
-        var st = e.kind === 'folder' ? folderActivity(e.folder) : e.kind === 'temp' ? rtStateOf(e.rt.mid) : (!e.item.hidden ? rtStateOf(e.item.widget_message_id) : null);
-        if (st && (!anyActivity || rank[st] > rank[anyActivity])) anyActivity = st;
-        if (e.kind === 'folder' ? folderNeedsYou(e.folder) : e.kind === 'temp' ? !!e.rt.needsYou : (!e.item.hidden && !(e.item.widget && e.item.widget.ended) && rtNeedsYou(e.item.widget_message_id))) {
-          anyNeeds = true;
+        if (e.kind === 'folder') {
+          var fids = e.folder.item_ids || [];
+          for (var j = 0; j < fids.length; j++) {
+            var fit = itemById(fids[j]);
+            if (!fit || fit.hidden) continue;
+            noteMid(fit.widget_message_id, !!(fit.widget && fit.widget.ended), false);
+          }
+        } else if (e.kind === 'temp') {
+          noteMid(e.rt.mid, false, !!e.rt.needsYou);
+        } else if (!e.item.hidden) {
+          noteMid(e.item.widget_message_id, !!(e.item.widget && e.item.widget.ended), false);
         }
       }
-      var label = plan.collapsedAll ? 'Atrium widgets' : 'More Atrium widgets';
+      var anyActivity = null;
+      var runningCount = 0;
+      seenState.forEach(function (st) {
+        runningCount += 1;
+        if (!anyActivity || rank[st] > rank[anyActivity]) anyActivity = st;
+      });
+      var needsCount = seenNeeds.size;
+      var anyNeeds = needsCount > 0;
+      var compact = isCompactAtrium();
+      var label;
+      if (compact) {
+        var parts = ['Atrium'];
+        if (runningCount > 0) parts.push(runningCount + ' running');
+        if (needsCount > 0) parts.push(needsCount + ' needs you');
+        label = parts.join(', ');
+      } else {
+        label = plan.collapsedAll ? 'Atrium widgets' : 'More Atrium widgets';
+      }
       if (empties.length && arranging && (curRole() === 'owner' || curRole() === 'consul')) {
         label += ' (' + empties.length + ' empty folder' + (empties.length === 1 ? '' : 's') + ')';
       }
-      var tileKids = [makeNode(doc, 'span', { 'aria-hidden': 'true', text: '\u2026' })];
+      var glyph;
+      if (compact) {
+        glyph = doc.createElementNS(SVG_NS, 'svg');
+        glyph.setAttribute('viewBox', '0 0 24 24');
+        glyph.setAttribute('width', '18');
+        glyph.setAttribute('height', '18');
+        glyph.setAttribute('aria-hidden', 'true');
+        glyph.setAttribute('focusable', 'false');
+        glyph.setAttribute('class', 'atrium-glyph is-drawer');
+        [[3, 3, 'is-tl'], [13, 3, 'is-tr'], [3, 13, 'is-bl'], [13, 13, 'is-br']].forEach(function (sq) {
+          var rc = doc.createElementNS(SVG_NS, 'rect');
+          rc.setAttribute('x', String(sq[0]));
+          rc.setAttribute('y', String(sq[1]));
+          rc.setAttribute('width', '8');
+          rc.setAttribute('height', '8');
+          rc.setAttribute('rx', '2.2');
+          rc.setAttribute('class', 'atrium-drawer-sq ' + sq[2]);
+          glyph.appendChild(rc);
+        });
+      } else if (plan.collapsedAll) {
+        glyph = doc.createElementNS(SVG_NS, 'svg');
+        glyph.setAttribute('viewBox', '0 0 24 24');
+        glyph.setAttribute('width', '18');
+        glyph.setAttribute('height', '18');
+        glyph.setAttribute('fill', 'none');
+        glyph.setAttribute('stroke', 'currentColor');
+        glyph.setAttribute('stroke-width', '2');
+        glyph.setAttribute('stroke-linejoin', 'round');
+        glyph.setAttribute('aria-hidden', 'true');
+        glyph.setAttribute('focusable', 'false');
+        glyph.setAttribute('class', 'atrium-glyph');
+        [[4, 4], [14, 4], [4, 14], [14, 14]].forEach(function (xy) {
+          var rc = doc.createElementNS(SVG_NS, 'rect');
+          rc.setAttribute('x', String(xy[0]));
+          rc.setAttribute('y', String(xy[1]));
+          rc.setAttribute('width', '6');
+          rc.setAttribute('height', '6');
+          rc.setAttribute('rx', '1.5');
+          glyph.appendChild(rc);
+        });
+      } else {
+        glyph = makeNode(doc, 'span', { 'aria-hidden': 'true', text: '\u2026' });
+      }
+      var tileKids = [glyph];
       if (anyNeeds) tileKids.push(makeNode(doc, 'span', { class: 'atrium-needs-pip', 'aria-hidden': 'true' }));
       var dots = makeNode(doc, 'span', { class: 'atrium-tile is-overflow' }, tileKids);
       var kids = [dots];
       var dotCls = getDotClass(anyActivity);
       if (dotCls) kids.push(makeNode(doc, 'span', { class: dotCls, 'aria-hidden': 'true' }));
-      var btn = makeNode(doc, 'button', {
+      var openOvPop = popStack.find(function (p) { return p.kind === 'overflow'; });
+      var ovAttrs = {
         type: 'button',
         class: 'atrium-cell',
         'data-at-key': 'overflow',
@@ -1212,7 +1610,7 @@
         'data-tip': label,
         'aria-label': label,
         'aria-haspopup': 'dialog',
-        'aria-expanded': popStack.some(function (p) { return p.kind === 'overflow'; }) ? 'true' : 'false',
+        'aria-expanded': openOvPop ? 'true' : 'false',
         tabindex: rovingKey === 'overflow' ? '0' : '-1',
         onclick: function (ev) {
           ev.stopPropagation();
@@ -1224,7 +1622,9 @@
           ev.stopPropagation();
           openOverflowContextMenu(btn);
         },
-      }, kids);
+      };
+      if (openOvPop && openOvPop.el && openOvPop.el.id) ovAttrs['aria-controls'] = openOvPop.el.id;
+      var btn = makeNode(doc, 'button', ovAttrs, kids);
       return btn;
     }
 
@@ -1287,12 +1687,17 @@
       btn.addEventListener('click', function (ev) {
         ev.stopPropagation();
         if (arranging) {
-          if (entry.kind === 'folder') openFolderPopover(entry.folder.id, btn);
-          else openEntryMenu(entry, btn, true);
+          if (entry.kind === 'folder') {
+            if (surface === 'overflow' && isCompactAtrium()) enterDrawerFolder(entry.folder.id, btn);
+            else openFolderPopover(entry.folder.id, btn);
+          } else {
+            openEntryMenu(entry, btn, true);
+          }
           return;
         }
         if (entry.kind === 'folder') {
-          toggleFolderPopover(entry.folder.id, btn);
+          if (surface === 'overflow' && isCompactAtrium()) enterDrawerFolder(entry.folder.id, btn);
+          else toggleFolderPopover(entry.folder.id, btn);
         } else {
           activateEntry(entry, btn);
         }
@@ -1457,9 +1862,12 @@
         } else {
           clearDwell();
           var beforeTarget = zone === 'after' ? null : tRef;
+          var activeFolderPop = inFolderGrid
+            ? popStack.filter(function (p) { return p.kind === 'folder' || (p.kind === 'overflow' && p.data && p.data.folderId != null); }).slice(-1)[0]
+            : null;
           dropSpec = {
             action: 'reorder',
-            destFolderId: inFolderGrid ? popStack.filter(function (p) { return p.kind === 'folder'; }).slice(-1)[0].data.folderId : null,
+            destFolderId: activeFolderPop ? activeFolderPop.data.folderId : null,
             ref: tRef,
             after: zone === 'after',
             beforeTarget: beforeTarget,
@@ -1654,6 +2062,7 @@
 
     function activateEntry(entry, anchorBtn) {
       if (entry.kind === 'temp') {
+        closePopovers(false);
         ensureWidgetsReady().then(function (w) {
           if (w) w.openRuntime(entry.rt.mid, { convId: entry.rt.convId, title: entry.rt.title, triggerEl: anchorBtn, focus: true });
         }).catch(function () {});
@@ -1681,12 +2090,115 @@
       }).catch(function () {});
     }
 
+    function isFocusableVisible(el) {
+      if (!el || el.disabled || el.hidden) return false;
+      if (el.closest && el.closest('[hidden]')) return false;
+      if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
+      return true;
+    }
+
+    function popoverFocusables(pop) {
+      if (!pop || !pop.querySelectorAll) return [];
+      var sel = 'button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
+      return Array.prototype.slice.call(pop.querySelectorAll(sel)).filter(isFocusableVisible);
+    }
+
+    function focusPopoverControl(pop, el) {
+      if (!el || typeof el.focus !== 'function') return;
+      el.focus({ preventScroll: true });
+      if (!pop || typeof pop.getBoundingClientRect !== 'function' || typeof el.getBoundingClientRect !== 'function') return;
+      var maxScroll = (pop.scrollHeight || 0) - (pop.clientHeight || 0);
+      if (maxScroll <= 1) return;
+      var pr = pop.getBoundingClientRect();
+      var er = el.getBoundingClientRect();
+      if (!(pr.height > 0 && er.height > 0)) return;
+      var head = pop.querySelector ? pop.querySelector('.atrium-pop-head') : null;
+      var inHeader = !!(head && (head === el || (head.contains && head.contains(el))));
+      var stickyBottom = null;
+      if (head && !inHeader && root.getComputedStyle) {
+        var hPos = root.getComputedStyle(head).position;
+        if (hPos === 'sticky' || hPos === 'fixed') stickyBottom = head.getBoundingClientRect().bottom;
+      }
+      var curTop = pop.scrollTop || 0;
+      var nextTop = computePopoverScrollTop(curTop, maxScroll, pr.top, pr.bottom, er.top, er.bottom, stickyBottom, inHeader, 8);
+      if (nextTop !== curTop) pop.scrollTop = nextTop;
+    }
+
+    function onPopoverKeyDown(ev) {
+      if (!popStack.length) { syncPopoverKeyListener(); return; }
+      if (!ev || ev.isComposing || ev.keyCode === 229 || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      var top = popStack[popStack.length - 1];
+      var pop = top && top.el;
+      if (!pop || !pop.isConnected) return;
+      var key = ev.key;
+      if (key === 'Tab') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        var list = popoverFocusables(pop);
+        if (!list.length) {
+          if (typeof pop.focus === 'function') pop.focus({ preventScroll: true });
+          return;
+        }
+        var cur = list.indexOf(doc.activeElement);
+        var next = cur === -1
+          ? (ev.shiftKey ? list.length - 1 : 0)
+          : (cur + (ev.shiftKey ? list.length - 1 : 1)) % list.length;
+        focusPopoverControl(pop, list[next]);
+        return;
+      }
+      if (top.kind !== 'overflow' && top.kind !== 'folder') return;
+      if (ev.shiftKey) return;
+      var active = doc.activeElement;
+      if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) return;
+      if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') return;
+      var headBtns = Array.prototype.slice.call(pop.querySelectorAll('.atrium-pop-head button')).filter(isFocusableVisible);
+      var gridBtns = Array.prototype.slice.call(pop.querySelectorAll('.atrium-grid-cell')).filter(isFocusableVisible);
+      var emptyBtns = Array.prototype.slice.call(pop.querySelectorAll('.atrium-empty-list button')).filter(isFocusableVisible);
+      var all = headBtns.concat(gridBtns, emptyBtns);
+      if (!all.length) return;
+      var curIdx = all.indexOf(active);
+      var gIdx = gridBtns.indexOf(active);
+      var inFirstRow = gIdx === 0;
+      if (gIdx > 0 && typeof active.getBoundingClientRect === 'function' && typeof gridBtns[0].getBoundingClientRect === 'function') {
+        var r0 = gridBtns[0].getBoundingClientRect();
+        var rc = active.getBoundingClientRect();
+        inFirstRow = r0.height > 0 && rc.height > 0 && Math.abs(rc.top - r0.top) <= 4;
+      }
+      var targetIdx = resolvePopoverNavIndex(key, curIdx, headBtns.length, gridBtns.length, emptyBtns.length, inFirstRow);
+      if (targetIdx >= 0 && all[targetIdx]) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        focusPopoverControl(pop, all[targetIdx]);
+      }
+    }
+
+    function syncPopoverKeyListener() {
+      if (popStack.length > 0 && !popKeyBound) {
+        if (root && typeof root.addEventListener === 'function') {
+          root.addEventListener('keydown', onPopoverKeyDown, true);
+          popKeyBound = true;
+        }
+      } else if (popStack.length === 0 && popKeyBound) {
+        if (root && typeof root.removeEventListener === 'function') {
+          root.removeEventListener('keydown', onPopoverKeyDown, true);
+        }
+        popKeyBound = false;
+      }
+    }
+
     function closeTopPopover(restoreFocus) {
       if (!popStack.length) return false;
       var top = popStack.pop();
-      if (top.el) top.el.remove();
+      if (top.kind === 'picker') activePickerHooks = null;
+      if (top.data) top.data.lockedMinH = 0;
+      if (top.el) {
+        top.el.style.minHeight = '';
+        top.el.remove();
+      }
       if (popStack.length === 0 && scrimEl) { scrimEl.remove(); scrimEl = null; }
       if (popStack.length === 0) doc.removeEventListener('pointerdown', onOutsidePointer, true);
+      syncPopoverKeyListener();
+      syncSheetScrollLock();
       if (top.kind === 'folder' || top.kind === 'overflow') render();
       else syncExpandedAttrs();
       if (restoreFocus) focusResolved(top.returnFocusSpec);
@@ -1695,12 +2207,19 @@
 
     function closePopovers(restoreFocus) {
       var retSpec = popStack.length ? popStack[0].returnFocusSpec : null;
+      activePickerHooks = null;
       while (popStack.length) {
         var p = popStack.pop();
-        if (p.el) p.el.remove();
+        if (p.data) p.data.lockedMinH = 0;
+        if (p.el) {
+          p.el.style.minHeight = '';
+          p.el.remove();
+        }
       }
       if (scrimEl) { scrimEl.remove(); scrimEl = null; }
       doc.removeEventListener('pointerdown', onOutsidePointer, true);
+      syncPopoverKeyListener();
+      syncSheetScrollLock();
       syncExpandedAttrs();
       if (restoreFocus && retSpec) focusResolved(retSpec);
     }
@@ -1773,6 +2292,8 @@
         returnFocusSpec: { key: focusKey || extractFocusKey(retEl), el: retEl },
         data: data || {},
       });
+      syncPopoverKeyListener();
+      syncSheetScrollLock();
       syncExpandedAttrs();
       doc.removeEventListener('pointerdown', onOutsidePointer, true);
       root.setTimeout(function () {
@@ -1805,7 +2326,7 @@
       var perms = permissions(curRole(), { kind: 'folder', locked: folder.locked, hasLockedChild: folderHasLockedChild(folder) });
       var moreBtn = makeNode(doc, 'button', {
         type: 'button',
-        class: 'atrium-pop-btn is-icon',
+        class: 'atrium-pop-btn ctl-face is-icon',
         'data-at-fopts': String(folder.id),
         'aria-label': 'Folder options',
         text: '\u22ef',
@@ -1818,7 +2339,7 @@
         makeNode(doc, 'h3', { class: 'atrium-pop-title', text: folder.name + (folder.locked ? ' (locked)' : '') }),
         makeNode(doc, 'div', { class: 'atrium-pop-head-acts' }, [
           perms.canEdit ? moreBtn : null,
-          isPhone() ? makeNode(doc, 'button', { type: 'button', class: 'atrium-pop-btn', 'data-at-pop-act': 'f-close:' + folder.id, text: 'Close', onclick: function () { closePopovers(true); } }) : null,
+          isPhone() ? makeNode(doc, 'button', { type: 'button', class: 'atrium-pop-btn ctl-face', 'data-at-pop-act': 'f-close:' + folder.id, text: 'Close', onclick: function () { closePopovers(true); } }) : null,
         ]),
       ]);
       var gridKids = [];
@@ -1839,13 +2360,13 @@
           ? entry.folder.name
           : itemLabel(entry.item);
       var art = entry.kind === 'folder'
-        ? buildFolderTile(entry.folder, 48, { needs: folderNeedsYou(entry.folder) })
+        ? buildFolderTile(entry.folder, 54, { needs: folderNeedsYou(entry.folder) })
         : entry.kind === 'temp'
-          ? buildAppTile(resolveAutoIcon(entry.rt.mid, entry.rt.title), 48, {
+          ? buildAppTile(resolveAutoIcon(entry.rt.mid, entry.rt.title), 54, {
               guest: !!entry.rt.isGuestAuthor,
               needs: !!entry.rt.needsYou,
             })
-          : buildAppTile(itemIcon(entry.item), 48, {
+          : buildAppTile(itemIcon(entry.item), 54, {
               guest: !!(entry.item.widget && entry.item.widget.guest_written),
               ended: !!(entry.item.widget && entry.item.widget.ended),
               needs: !entry.item.hidden && !(entry.item.widget && entry.item.widget.ended) && rtNeedsYou(entry.item.widget_message_id),
@@ -1894,6 +2415,154 @@
       return makeNode(doc, 'div', { class: 'atrium-grid-item' }, [btn]);
     }
 
+    function lockSheetHeight(pop, data) {
+      if (!pop || !data || typeof pop.getBoundingClientRect !== 'function') return;
+      var curH = Math.round(pop.getBoundingClientRect().height || 0);
+      var maxH = Math.floor((root.innerHeight || 800) * 0.72);
+      var nextH = Math.min(curH, maxH);
+      if (nextH > 0) {
+        data.lockedMinH = nextH;
+        pop.style.minHeight = nextH + 'px';
+      }
+    }
+
+    function focusDrawerFallback(pop, preferredKey, preferredIndex) {
+      if (preferredKey) {
+        var byKey = queryFocusByKey(preferredKey);
+        if (byKey && pop.contains(byKey)) {
+          byKey.focus({ preventScroll: true });
+          var pr = pop.getBoundingClientRect ? pop.getBoundingClientRect() : null;
+          var er = byKey.getBoundingClientRect ? byKey.getBoundingClientRect() : null;
+          var fullyVisible = !!(pr && er && pr.height > 0 && er.height > 0 && er.top >= pr.top - 0.5 && er.bottom <= pr.bottom + 0.5);
+          if (!fullyVisible) focusPopoverControl(pop, byKey);
+          return;
+        }
+      }
+      var cells = Array.prototype.slice.call(pop.querySelectorAll('.atrium-grid-cell:not([disabled]):not([hidden])'));
+      if (cells.length > 0) {
+        var idx = (typeof preferredIndex === 'number' && preferredIndex >= 0) ? Math.min(preferredIndex, cells.length - 1) : 0;
+        focusPopoverControl(pop, cells[idx]);
+        return;
+      }
+      var closeBtn = pop.querySelector('[data-at-pop-act="ov-close"]:not([disabled]):not([hidden])');
+      if (closeBtn) { focusPopoverControl(pop, closeBtn); return; }
+      var arrangeBtn = pop.querySelector('[data-at-pop-act="ov-arrange"]:not([disabled]):not([hidden])');
+      if (arrangeBtn) { focusPopoverControl(pop, arrangeBtn); return; }
+      var anyBtn = pop.querySelector('button:not([disabled]):not([hidden])');
+      if (anyBtn) focusPopoverControl(pop, anyBtn);
+    }
+
+    function populateCompactFolderView(pop, folder, entryPop, animDir) {
+      var perms = permissions(curRole(), { kind: 'folder', locked: folder.locked, hasLockedChild: folderHasLockedChild(folder) });
+      var backBtn = makeNode(doc, 'button', {
+        type: 'button',
+        class: 'atrium-pop-btn ctl-face atrium-back-btn',
+        'data-at-pop-act': 'f-back:' + folder.id,
+        'aria-label': 'Back to Atrium',
+        onclick: function (ev) {
+          ev.stopPropagation();
+          exitDrawerFolder(true);
+        },
+      }, [
+        makeChevronLeftSvg(doc, 16),
+        makeNode(doc, 'span', { class: 'atrium-back-label', text: 'Atrium' }),
+      ]);
+      var moreBtn = makeNode(doc, 'button', {
+        type: 'button',
+        class: 'atrium-pop-btn ctl-face is-icon',
+        'data-at-fopts': String(folder.id),
+        'aria-label': 'Folder options',
+        text: '\u22ef',
+        onclick: function (ev) {
+          ev.stopPropagation();
+          openEntryMenu({ kind: 'folder', id: folder.id, folder: folder }, moreBtn, false);
+        },
+      });
+      var closeBtn = makeNode(doc, 'button', {
+        type: 'button',
+        class: 'atrium-pop-btn ctl-face is-icon atrium-close-btn',
+        'data-at-pop-act': 'f-close:' + folder.id,
+        'aria-label': 'Close Atrium',
+        onclick: function () { closePopovers(true); },
+      }, [makeCloseSvg(doc, 16)]);
+      var titleText = folder.name + (folder.locked ? ' (locked)' : '');
+      var titleWrap = makeNode(doc, 'div', { class: 'atrium-pop-title-wrap is-center' }, [
+        makeNode(doc, 'h3', { class: 'atrium-pop-title is-drill-title', text: titleText }),
+        arranging ? makeNode(doc, 'span', { class: 'atrium-arranging-cue', text: 'Arranging' }) : null,
+      ]);
+      var head = makeNode(doc, 'div', { class: 'atrium-pop-head is-drill' }, [
+        backBtn,
+        titleWrap,
+        makeNode(doc, 'div', { class: 'atrium-pop-head-acts' }, [
+          perms.canEdit ? moreBtn : null,
+          closeBtn,
+        ]),
+      ]);
+      var gridKids = [];
+      var ids = folder.item_ids || [];
+      for (var i = 0; i < ids.length; i++) {
+        var it = itemById(ids[i]);
+        if (!it) continue;
+        gridKids.push(buildGridCell({ kind: 'item', id: it.id, item: it }, 'folder'));
+      }
+      pop.classList.add('is-folder');
+      pop.classList.remove('is-cols-3');
+      pop.classList.toggle('is-arranging', arranging);
+      pop.setAttribute('aria-label', titleText + (arranging ? ' (arranging)' : ''));
+      var viewCls = 'atrium-sheet-view' + (animDir === 'in' ? ' is-slide-in' : '');
+      pop.replaceChildren(makeNode(doc, 'div', { class: viewCls }, [head, makeNode(doc, 'div', { class: 'atrium-grid' }, gridKids)]));
+    }
+
+    function enterDrawerFolder(folderId, anchorBtn) {
+      var entryPop = popStack.find(function (p) { return p.kind === 'overflow'; });
+      var folder = folderById(folderId);
+      if (!entryPop || !folder) return;
+      var data = entryPop.data || (entryPop.data = {});
+      data.rootScrollTop = entryPop.el.scrollTop || 0;
+      data.backFocusKey = extractFocusKey(anchorBtn) || ('folder:' + folderId);
+      var rootCells = Array.prototype.slice.call(entryPop.el.querySelectorAll('.atrium-grid-cell'));
+      var originIdx = anchorBtn ? rootCells.indexOf(anchorBtn) : -1;
+      if (originIdx === -1) {
+        var originEl = entryPop.el.querySelector('[data-at-folder="' + folderId + '"]');
+        if (originEl) originIdx = rootCells.indexOf(originEl);
+      }
+      data.backIndex = originIdx;
+      lockSheetHeight(entryPop.el, data);
+      data.folderId = folderId;
+      populateCompactFolderView(entryPop.el, folder, entryPop, reducedMotion() ? null : 'in');
+      entryPop.el.scrollTop = 0;
+      var firstItem = entryPop.el.querySelector('.atrium-grid-cell:not([disabled]):not([hidden])')
+        || entryPop.el.querySelector('[data-at-pop-act="f-back:' + folderId + '"]');
+      if (firstItem && typeof firstItem.focus === 'function') firstItem.focus({ preventScroll: true });
+      notifyLive(folder.name + (arranging ? ', arranging' : ''));
+    }
+
+    function exitDrawerFolder(restoreFocus) {
+      var entryPop = popStack.find(function (p) { return p.kind === 'overflow'; });
+      if (!entryPop || !entryPop.data || entryPop.data.folderId == null) return false;
+      var data = entryPop.data;
+      var backKey = data.backFocusKey;
+      var priorIdx = typeof data.backIndex === 'number' ? data.backIndex : -1;
+      var savedTop = data.rootScrollTop || 0;
+      data.folderId = null;
+      data.backFocusKey = null;
+      data.backIndex = -1;
+      data.lockedMinH = 0;
+      entryPop.el.classList.remove('is-folder');
+      entryPop.el.style.minHeight = '';
+      var curated = visibleCuratedEntries();
+      var temps = tempRuntimeEntries();
+      var empties = emptyFoldersList();
+      var showEmptyManage = arranging && empties.length > 0 && (curRole() === 'owner' || curRole() === 'consul');
+      var plan = computeStripLayout(curated, temps, root.innerWidth || 1280, measureAvailablePx(), showEmptyManage);
+      populateOverflowPopover(entryPop.el, plan, empties, reducedMotion() ? null : 'back');
+      entryPop.el.classList.toggle('is-arranging', arranging);
+      var maxScroll = Math.max(0, (entryPop.el.scrollHeight || 0) - (entryPop.el.clientHeight || 0));
+      entryPop.el.scrollTop = Math.min(Math.max(0, savedTop), maxScroll);
+      if (restoreFocus) focusDrawerFallback(entryPop.el, backKey, priorIdx);
+      return true;
+    }
+
     function toggleOverflowPopover(anchor) {
       var open = popStack.find(function (p) { return p.kind === 'overflow'; });
       if (open) { closePopovers(true); return; }
@@ -1902,55 +2571,92 @@
       var empties = emptyFoldersList();
       var showEmptyManage = arranging && empties.length > 0 && (curRole() === 'owner' || curRole() === 'consul');
       var plan = computeStripLayout(curated, temps, root.innerWidth || 1280, measureAvailablePx(), showEmptyManage);
+      var compact = isCompactAtrium();
       var pop = makeNode(doc, 'div', {
+        id: compact ? DRAWER_SHEET_ID : null,
         class: 'atrium-pop is-overflow' + (arranging ? ' is-arranging' : ''),
         role: 'dialog',
-        'aria-label': 'More Atrium widgets',
+        'aria-label': compact ? (arranging ? 'Atrium (arranging)' : 'Atrium') : 'More Atrium widgets',
         tabindex: '-1',
       });
-      populateOverflowPopover(pop, plan, empties);
-      pushPopover('overflow', pop, anchor, {}, ['folder', 'overflow', 'menu', 'picker', 'rename', 'confirm'], 'more');
+      populateOverflowPopover(pop, plan, empties, null);
+      pushPopover(
+        'overflow',
+        pop,
+        anchor,
+        { folderId: null, rootScrollTop: 0, backFocusKey: null, backIndex: -1, lockedMinH: 0 },
+        ['folder', 'overflow', 'menu', 'picker', 'rename', 'confirm'],
+        'more'
+      );
       var first = pop.querySelector('button');
       if (first) first.focus({ preventScroll: true });
     }
 
-    function populateOverflowPopover(pop, plan, empties) {
+    function populateOverflowPopover(pop, plan, empties, animDir) {
       var popRev = layout && typeof layout.rev === 'number' ? layout.rev : Math.max(0, rev);
       var targetArrange = !arranging;
+      var compact = isCompactAtrium();
+      var titleNode = compact
+        ? makeNode(doc, 'div', { class: 'atrium-pop-title-wrap' }, [
+            makeNode(doc, 'h3', { class: 'atrium-pop-title', text: 'Atrium' }),
+          ])
+        : makeNode(doc, 'h3', { class: 'atrium-pop-title', text: 'Atrium' });
+      var closeBtn = compact
+        ? makeNode(doc, 'button', {
+            type: 'button',
+            class: 'atrium-pop-btn ctl-face is-icon atrium-close-btn',
+            'data-at-pop-act': 'ov-close',
+            'aria-label': 'Close Atrium',
+            onclick: function () { closePopovers(true); },
+          }, [makeCloseSvg(doc, 16)])
+        : (isPhone() ? makeNode(doc, 'button', {
+            type: 'button',
+            class: 'atrium-pop-btn ctl-face',
+            'data-at-pop-act': 'ov-close',
+            text: 'Close',
+            onclick: function () { closePopovers(true); },
+          }) : null);
       var head = makeNode(doc, 'div', { class: 'atrium-pop-head' }, [
-        makeNode(doc, 'h3', { class: 'atrium-pop-title', text: 'Atrium' }),
+        titleNode,
         makeNode(doc, 'div', { class: 'atrium-pop-head-acts' }, [
           canMutateRole(curRole()) ? makeNode(doc, 'button', {
             type: 'button',
-            class: 'atrium-pop-btn',
+            class: 'atrium-pop-btn ctl-face',
             'data-at-pop-act': 'ov-arrange',
             text: targetArrange ? 'Arrange' : 'Done',
             onclick: function () { setArranging(targetArrange); },
           }) : null,
-          isPhone() ? makeNode(doc, 'button', { type: 'button', class: 'atrium-pop-btn', 'data-at-pop-act': 'ov-close', text: 'Close', onclick: function () { closePopovers(true); } }) : null,
+          closeBtn,
         ]),
       ]);
-      var kids = [head];
+      var viewKids = [];
       if (plan.overflowCurated.length) {
-        kids.push(makeNode(doc, 'div', { class: 'atrium-grid' }, plan.overflowCurated.map(function (e) { return buildGridCell(e, 'overflow'); })));
+        viewKids.push(makeNode(doc, 'div', { class: 'atrium-grid' }, plan.overflowCurated.map(function (e) { return buildGridCell(e, 'overflow'); })));
       }
       if (plan.overflowTemps.length) {
-        kids.push(makeNode(doc, 'div', { class: 'atrium-sec-head', text: 'Running' }));
-        kids.push(makeNode(doc, 'div', { class: 'atrium-grid' }, plan.overflowTemps.map(function (e) { return buildGridCell(e, 'overflow'); })));
+        viewKids.push(makeNode(doc, 'div', { class: 'atrium-sec-head', text: 'Running' }));
+        viewKids.push(makeNode(doc, 'div', { class: 'atrium-grid' }, plan.overflowTemps.map(function (e) { return buildGridCell(e, 'overflow'); })));
       }
       if (arranging && (curRole() === 'owner' || curRole() === 'consul') && empties.length) {
-        kids.push(makeNode(doc, 'div', { class: 'atrium-sec-head', text: 'Empty folders' }));
+        viewKids.push(makeNode(doc, 'div', { class: 'atrium-sec-head', text: 'Empty folders' }));
         var rows = empties.map(function (f) {
           var fp = permissions(curRole(), { kind: 'folder', locked: f.locked, hasLockedChild: false });
           return makeNode(doc, 'div', { class: 'atrium-empty-row', 'data-at-empty-folder': String(f.id) }, [
             makeNode(doc, 'span', { class: 'atrium-empty-name', text: f.name + (f.locked ? ' (locked)' : '') }),
-            fp.canEdit ? makeNode(doc, 'button', { type: 'button', class: 'atrium-pop-btn', 'data-at-empty-btn': String(f.id), text: 'Rename', onclick: function (ev) { openRenameDialog(f.id, ev.currentTarget, 'empty-folder:' + f.id); } }) : null,
-            fp.canDeleteFolder ? makeNode(doc, 'button', { type: 'button', class: 'atrium-pop-btn', 'data-at-empty-del': String(f.id), text: 'Delete', onclick: function () { deleteFolder(f.id, 'move_to_top', popRev); } }) : null,
+            fp.canEdit ? makeNode(doc, 'button', { type: 'button', class: 'atrium-pop-btn ctl-face', 'data-at-empty-btn': String(f.id), text: 'Rename', onclick: function (ev) { openRenameDialog(f.id, ev.currentTarget, 'empty-folder:' + f.id); } }) : null,
+            fp.canDeleteFolder ? makeNode(doc, 'button', { type: 'button', class: 'atrium-pop-btn ctl-face', 'data-at-empty-del': String(f.id), text: 'Delete', onclick: function () { deleteFolder(f.id, 'move_to_top', popRev); } }) : null,
           ]);
         });
-        kids.push(makeNode(doc, 'div', { class: 'atrium-empty-list' }, rows));
+        viewKids.push(makeNode(doc, 'div', { class: 'atrium-empty-list' }, rows));
       }
-      pop.replaceChildren.apply(pop, kids);
+      if (compact) {
+        pop.setAttribute('aria-label', arranging ? 'Atrium (arranging)' : 'Atrium');
+        var viewCls = 'atrium-sheet-view' + (animDir === 'back' ? ' is-slide-back' : animDir === 'in' ? ' is-slide-in' : '');
+        pop.replaceChildren(makeNode(doc, 'div', { class: viewCls }, [head].concat(viewKids)));
+      } else {
+        pop.setAttribute('aria-label', 'More Atrium widgets');
+        pop.replaceChildren.apply(pop, [head].concat(viewKids));
+      }
     }
 
     function openOverflowContextMenu(anchor) {
@@ -1987,7 +2693,10 @@
 
       if (entry.kind === 'folder') {
         var f = entry.folder;
-        if (perms.canEdit) rows.push({ label: 'Rename folder\u2026', run: function () { openRenameDialog(f.id, anchor); } });
+        var fFocusKey = (anchor && anchor.getAttribute && anchor.getAttribute('data-at-fopts'))
+          ? ('folder-opts:' + f.id)
+          : ('folder:' + f.id);
+        if (perms.canEdit) rows.push({ label: 'Rename folder\u2026', run: function () { openRenameDialog(f.id, anchor, fFocusKey); } });
         if (perms.canMove) {
           var fList = visibleCuratedEntries();
           var fIdx = topEntryIndex('folder', f.id);
@@ -2006,8 +2715,8 @@
           });
         }
         if (canMutateRole(role)) rows.push({ label: targetArrange ? 'Arrange' : 'Done arranging', run: function () { setArranging(targetArrange); } });
-        if (perms.canDeleteFolder) rows.push({ sep: true }, { label: 'Delete folder', danger: true, run: function () { confirmDeleteFolder(f.id, anchor); } });
-        openActionMenu(f.name, rows, anchor, isSheet, 'folder:' + f.id);
+        if (perms.canDeleteFolder) rows.push({ sep: true }, { label: 'Delete folder', danger: true, run: function () { confirmDeleteFolder(f.id, anchor, fFocusKey); } });
+        openActionMenu(f.name, rows, anchor, isSheet, fFocusKey);
         return;
       }
 
@@ -2026,8 +2735,11 @@
           }
         }
       }
-      if (perms.canEdit && !it.hidden) {
-        rows.push({ sep: true }, { label: 'Change icon & label\u2026', run: function () { openPicker({ mode: 'edit', itemId: it.id, anchor: anchor }); } });
+      if (!it.hidden && (perms.canEditLabel || perms.canEditIcon)) {
+        rows.push({ sep: true }, {
+          label: perms.canEditLabel ? 'Change icon & label\u2026' : 'Change icon\u2026',
+          run: function () { openPicker({ mode: 'edit', itemId: it.id, anchor: anchor }); },
+        });
       }
       if (perms.canMove) {
         if (it.folder_id == null) {
@@ -2293,7 +3005,7 @@
         makeNode(doc, 'div', { class: 'atrium-confirm-acts' }, [moveBtn, unpinBtn]),
         makeNode(doc, 'div', { class: 'atrium-picker-foot' }, [
           makeNode(doc, 'span', { class: 'atrium-spacer' }),
-          makeNode(doc, 'button', { type: 'button', class: 'quiet', text: 'Cancel', onclick: function () { closeTopPopover(true); } }),
+          makeNode(doc, 'button', { type: 'button', class: 'quiet ctl-face', text: 'Cancel', onclick: function () { closeTopPopover(true); } }),
         ]),
       ]);
       var pop = makeNode(doc, 'div', { class: 'atrium-pop is-picker', role: 'dialog', 'aria-label': 'Delete folder' }, [form]);
@@ -2339,7 +3051,7 @@
       });
       var warnEl = makeNode(doc, 'p', { class: 'atrium-picker-warn', hidden: true });
       var errEl = makeNode(doc, 'p', { class: 'atrium-picker-err', hidden: true });
-      var saveBtn = makeNode(doc, 'button', { type: 'submit', class: 'primary', text: 'Save' });
+      var saveBtn = makeNode(doc, 'button', { type: 'submit', class: 'primary ctl-face', text: 'Save' });
       var form = makeNode(doc, 'form', {
         class: 'atrium-picker-form',
         onsubmit: function (ev) {
@@ -2397,7 +3109,7 @@
         errEl,
         makeNode(doc, 'div', { class: 'atrium-picker-foot' }, [
           makeNode(doc, 'span', { class: 'atrium-spacer' }),
-          makeNode(doc, 'button', { type: 'button', class: 'quiet', text: 'Cancel', onclick: function () { closeTopPopover(true); } }),
+          makeNode(doc, 'button', { type: 'button', class: 'quiet ctl-face', text: 'Cancel', onclick: function () { closeTopPopover(true); } }),
           saveBtn,
         ]),
       ]);
@@ -2407,11 +3119,12 @@
       input.select();
     }
 
-    // Shared ~320px in-place icon + tone + label picker (initial Pin & subsequent Edit).
+    // Shared ~320px in-place icon (Built-in + Custom library) + tone + label picker.
     function openPicker(opts) {
       var mode = opts.mode === 'edit' ? 'edit' : 'pin';
       var openedRev = layout && typeof layout.rev === 'number' ? layout.rev : Math.max(0, rev);
       var item = null;
+      var editPerms = null;
       if (mode === 'edit') {
         var itemId = opts.itemId != null ? Number(opts.itemId) : (opts.item ? opts.item.id : null);
         item = itemId != null ? itemById(itemId) : null;
@@ -2419,35 +3132,53 @@
           host.toast && host.toast('This item is no longer available.', 'warn');
           return;
         }
-        if (!entryPerms({ kind: 'item', id: item.id, item: item }).canEdit) {
+        editPerms = entryPerms({ kind: 'item', id: item.id, item: item });
+        if (!editPerms.canEditLabel && !editPerms.canEditIcon) {
           host.toast && host.toast('This item can no longer be edited.', 'warn');
           return;
         }
       }
+      var canEditLabel = mode === 'pin' ? true : !!(editPerms && editPerms.canEditLabel);
+      var canEditIcon = mode === 'pin' ? true : !!(editPerms && editPerms.canEditIcon);
       var mid = mode === 'edit' ? item.widget_message_id : Number(opts.mid);
       var origTitle = mode === 'edit' ? ((item.widget && item.widget.title) || item.effective_label || '') : (opts.title || '');
       var isGuestWidget = mode === 'edit' ? !!(item.widget && item.widget.guest_written) : !!opts.isGuestAuthor;
       var suggested = resolveAutoIcon(mid, origTitle);
-      var current = mode === 'edit' ? itemIcon(item) : suggested;
+      var current = mode === 'edit' ? itemIcon(item) : { kind: 'glyph', glyph: suggested.glyph, tone: suggested.tone, ref: suggested.ref };
+      var isCurrentCustom = current && current.kind === 'custom';
+      var pickerGen = curGen();
+      var pickerSessGen = curSessionGen();
+      var alive = true;
+      var lockedBySse = false;
 
       var draft = {
         label: mode === 'edit' ? (item.label || origTitle) : origTitle.slice(0, TEXT_MAX),
-        glyph: current.glyph,
-        tone: PICKABLE_TONES.indexOf(current.tone) !== -1 ? current.tone : suggested.tone,
+        kind: isCurrentCustom ? 'custom' : 'glyph',
+        glyph: (!isCurrentCustom && GLYPH_SET.has(current.glyph)) ? current.glyph : suggested.glyph,
+        tone: (!isCurrentCustom && PICKABLE_TONES.indexOf(current.tone) !== -1) ? current.tone : suggested.tone,
+        customSha: isCurrentCustom ? current.sha256 : null,
+        customFit: isCurrentCustom ? (current.fit === 'contain' ? 'contain' : 'cover') : 'cover',
         folderId: mode === 'edit' ? (item.folder_id == null ? '' : String(item.folder_id)) : '',
+        tab: isCurrentCustom ? 'custom' : 'builtin',
       };
 
       var preview28Wrap = makeNode(doc, 'span');
       var preview48Wrap = makeNode(doc, 'span');
       var previewName = makeNode(doc, 'span', { class: 'atrium-preview-name' });
       var countEl = makeNode(doc, 'span', { class: 'tnum' });
-      var input = makeNode(doc, 'input', {
-        type: 'text',
-        class: 'atrium-picker-input',
-        maxlength: String(TEXT_MAX),
-        value: draft.label,
-        'aria-label': 'Label',
-      });
+      var input = null;
+      var labelReadonlyEl = null;
+      if (canEditLabel) {
+        input = makeNode(doc, 'input', {
+          type: 'text',
+          class: 'atrium-picker-input',
+          maxlength: String(TEXT_MAX),
+          value: draft.label,
+          'aria-label': 'Label',
+        });
+      } else {
+        labelReadonlyEl = makeNode(doc, 'div', { class: 'atrium-picker-readonly', text: draft.label || origTitle || ('Widget #' + mid) });
+      }
       var folderSelect = null;
       if (mode === 'pin' && layout && layout.folders.length) {
         var optsEls = [makeNode(doc, 'option', { value: '', text: 'Top bar' })];
@@ -2461,29 +3192,117 @@
 
       var errEl = makeNode(doc, 'p', { class: 'atrium-picker-err', hidden: true });
       var warnEl = makeNode(doc, 'p', { class: 'atrium-picker-warn', hidden: true });
+      var liveNote = makeNode(doc, 'span', { class: 'sr-only', 'aria-live': 'polite' });
       var glyphBtns = [];
       var swatchBtns = [];
+      var customCellBtns = [];
+      var uploadState = null; // null | { status: 'uploading'|'done'|'error', fileName, file, errorMsg }
+      var renamingId = null;
+      var renameBusy = false;
+      var renameErrMsg = '';
+      var uploadProgressTimer = null;
 
-      function paintPicker() {
-        var ic = { glyph: draft.glyph, tone: draft.tone, ref: 'glyph:' + draft.glyph + ':' + draft.tone };
-        preview28Wrap.replaceChildren(buildAppTile(ic, 28, { guest: isGuestWidget }));
-        preview48Wrap.replaceChildren(buildAppTile(ic, 48, { guest: isGuestWidget }));
-        previewName.textContent = (draft.label.trim() || origTitle || ('Widget #' + mid));
-        countEl.textContent = Array.from(draft.label).length + '/' + TEXT_MAX;
-        for (var g = 0; g < glyphBtns.length; g++) {
-          glyphBtns[g].setAttribute('aria-pressed', glyphBtns[g].getAttribute('data-glyph') === draft.glyph ? 'true' : 'false');
+      var tabBuiltin = makeNode(doc, 'button', {
+        type: 'button',
+        role: 'tab',
+        class: 'seg-btn',
+        id: 'atrium-tab-builtin',
+        'aria-controls': 'atrium-panel-builtin',
+        'aria-selected': draft.tab === 'builtin' ? 'true' : 'false',
+        tabindex: draft.tab === 'builtin' ? '0' : '-1',
+        text: 'Built-in',
+        onclick: function () { setTab('builtin', false); },
+      });
+      var customTabCount = makeNode(doc, 'span', { class: 'atrium-tab-count' });
+      var tabCustom = makeNode(doc, 'button', {
+        type: 'button',
+        role: 'tab',
+        class: 'seg-btn',
+        id: 'atrium-tab-custom',
+        'aria-controls': 'atrium-panel-custom',
+        'aria-selected': draft.tab === 'custom' ? 'true' : 'false',
+        tabindex: draft.tab === 'custom' ? '0' : '-1',
+        onclick: function () { setTab('custom', false); },
+      }, ['Custom', customTabCount]);
+      var tabBar = makeNode(doc, 'div', {
+        class: 'seg ctl-seg atrium-picker-tabs',
+        role: 'tablist',
+        'aria-label': 'Icon source',
+      }, [tabBuiltin, tabCustom]);
+      tabBar.addEventListener('keydown', function (ev) {
+        if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
+          ev.preventDefault();
+          var next = doc.activeElement === tabBuiltin ? 'custom' : 'builtin';
+          setTab(next, true);
         }
-        for (var s = 0; s < swatchBtns.length; s++) {
-          var sel = swatchBtns[s].getAttribute('data-tone') === draft.tone;
-          swatchBtns[s].setAttribute('aria-pressed', sel ? 'true' : 'false');
-          swatchBtns[s].textContent = sel ? '\u2713' : '';
+      });
+
+      function currentDraftIcon() {
+        if (draft.kind === 'custom' && draft.customSha) {
+          return {
+            kind: 'custom',
+            sha256: draft.customSha,
+            url: '/api/v1/atrium/icons/' + draft.customSha,
+            fit: draft.customFit === 'contain' ? 'contain' : 'cover',
+            ref: 'sha256:' + draft.customSha,
+            fallback: suggested,
+          };
+        }
+        return { kind: 'glyph', glyph: draft.glyph, tone: draft.tone, ref: 'glyph:' + draft.glyph + ':' + draft.tone };
+      }
+
+      function selectedCustomIcon() {
+        if (draft.kind !== 'custom' || !draft.customSha) return null;
+        return customIconBySha(draft.customSha);
+      }
+
+      function setPickerLive(msg) {
+        liveNote.textContent = '';
+        if (msg) liveNote.textContent = String(msg);
+      }
+
+      function setTab(next, focusTab) {
+        draft.tab = next === 'custom' ? 'custom' : 'builtin';
+        builtinPanel.hidden = draft.tab !== 'builtin';
+        customPanel.hidden = draft.tab !== 'custom';
+        tabBuiltin.setAttribute('aria-selected', draft.tab === 'builtin' ? 'true' : 'false');
+        tabBuiltin.setAttribute('tabindex', draft.tab === 'builtin' ? '0' : '-1');
+        tabCustom.setAttribute('aria-selected', draft.tab === 'custom' ? 'true' : 'false');
+        tabCustom.setAttribute('tabindex', draft.tab === 'custom' ? '0' : '-1');
+        if (focusTab) (draft.tab === 'custom' ? tabCustom : tabBuiltin).focus({ preventScroll: true });
+        if (draft.tab === 'custom' && customIcons === null) {
+          fetchIcons().then(function () { if (alive) paintCustomPanel(); });
         }
       }
 
-      input.addEventListener('input', function () {
-        draft.label = input.value;
-        paintPicker();
-      });
+      function paintPicker() {
+        var ic = currentDraftIcon();
+        preview28Wrap.replaceChildren(buildAppTile(ic, 34, { guest: isGuestWidget }));
+        preview48Wrap.replaceChildren(buildAppTile(ic, 54, { guest: isGuestWidget }));
+        previewName.textContent = (draft.label.trim() || origTitle || ('Widget #' + mid));
+        if (canEditLabel) countEl.textContent = Array.from(draft.label).length + '/' + TEXT_MAX;
+        customTabCount.textContent = customIcons && customIcons.length ? (' ' + customIcons.length) : '';
+        for (var g = 0; g < glyphBtns.length; g++) {
+          var gSel = draft.kind === 'glyph' && glyphBtns[g].getAttribute('data-glyph') === draft.glyph;
+          glyphBtns[g].setAttribute('aria-pressed', gSel ? 'true' : 'false');
+        }
+        for (var s = 0; s < swatchBtns.length; s++) {
+          var tSel = draft.kind === 'glyph' && swatchBtns[s].getAttribute('data-tone') === draft.tone;
+          swatchBtns[s].setAttribute('aria-pressed', tSel ? 'true' : 'false');
+          swatchBtns[s].textContent = tSel ? '\u2713' : '';
+        }
+        for (var ci = 0; ci < customCellBtns.length; ci++) {
+          var sha = customCellBtns[ci].getAttribute('data-sha');
+          customCellBtns[ci].setAttribute('aria-pressed', (draft.kind === 'custom' && sha === draft.customSha) ? 'true' : 'false');
+        }
+      }
+
+      if (input) {
+        input.addEventListener('input', function () {
+          draft.label = input.value;
+          paintPicker();
+        });
+      }
 
       var glyphGrid = makeNode(doc, 'div', { class: 'atrium-glyph-grid', role: 'group', 'aria-label': 'Glyph' }, GLYPH_IDS.map(function (gid) {
         var b = makeNode(doc, 'button', {
@@ -2491,8 +3310,8 @@
           class: 'atrium-glyph-btn',
           'data-glyph': gid,
           'aria-label': gid,
-          'aria-pressed': gid === draft.glyph ? 'true' : 'false',
-          onclick: function () { draft.glyph = gid; paintPicker(); },
+          'aria-pressed': (draft.kind === 'glyph' && gid === draft.glyph) ? 'true' : 'false',
+          onclick: function () { draft.kind = 'glyph'; draft.glyph = gid; paintPicker(); paintCustomStrip(); },
         }, [makeSvg(doc, gid, 18, 2)]);
         glyphBtns.push(b);
         return b;
@@ -2505,42 +3324,450 @@
           'data-tone': tone,
           'aria-label': TONE_LABELS[tone],
           'data-tip': TONE_LABELS[tone],
-          'aria-pressed': tone === draft.tone ? 'true' : 'false',
-          onclick: function () { draft.tone = tone; paintPicker(); },
+          'aria-pressed': (draft.kind === 'glyph' && tone === draft.tone) ? 'true' : 'false',
+          onclick: function () { draft.kind = 'glyph'; draft.tone = tone; paintPicker(); paintCustomStrip(); },
         });
         swatchBtns.push(b);
         return b;
       }));
 
+      var builtinPanel = makeNode(doc, 'div', {
+        id: 'atrium-panel-builtin',
+        role: 'tabpanel',
+        'aria-labelledby': 'atrium-tab-builtin',
+        class: 'atrium-tab-panel',
+        hidden: draft.tab !== 'builtin',
+      }, [
+        makeNode(doc, 'div', null, [makeNode(doc, 'div', { class: 'atrium-picker-label', text: 'Glyph' }), glyphGrid]),
+        makeNode(doc, 'div', null, [makeNode(doc, 'div', { class: 'atrium-picker-label', text: 'Tone' }), swatchGrid]),
+      ]);
+
+      var fileInput = makeNode(doc, 'input', {
+        type: 'file',
+        accept: 'image/png,image/jpeg,image/webp',
+        class: 'sr-only',
+        tabindex: '-1',
+        'aria-hidden': 'true',
+      });
+      var customGrid = makeNode(doc, 'div', {
+        class: 'atrium-custom-grid',
+        role: 'group',
+        'aria-label': 'Custom icons',
+      });
+      customGrid.addEventListener('keydown', function (ev) {
+        var cells = Array.prototype.slice.call(customGrid.querySelectorAll('button:not([disabled])'));
+        var idx = cells.indexOf(doc.activeElement);
+        if (idx === -1 || !cells.length) return;
+        var nextIdx = -1;
+        if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % cells.length;
+        else if (ev.key === 'ArrowLeft') nextIdx = (idx + cells.length - 1) % cells.length;
+        else if (ev.key === 'ArrowDown') nextIdx = Math.min(cells.length - 1, idx + 5);
+        else if (ev.key === 'ArrowUp') nextIdx = Math.max(0, idx - 5);
+        if (nextIdx !== -1 && cells[nextIdx]) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          cells[nextIdx].focus({ preventScroll: true });
+        }
+      });
+      var customStrip = makeNode(doc, 'div', { class: 'atrium-custom-strip', hidden: true });
+
+      function showErrWithRetry(msg, file) {
+        errEl.replaceChildren(msg);
+        if (file) {
+          errEl.appendChild(doc.createTextNode(' '));
+          errEl.appendChild(makeNode(doc, 'button', {
+            type: 'button',
+            class: 'quiet atrium-err-retry',
+            text: 'Retry',
+            onclick: function () { startIconUpload(file); },
+          }));
+        }
+        errEl.hidden = false;
+      }
+
+      function clearErr() {
+        errEl.textContent = '';
+        errEl.hidden = true;
+      }
+
+      function startIconUpload(file) {
+        if (!file || (uploadState && uploadState.status === 'uploading')) return;
+        var mime = resolveUploadMime(file);
+        if (!mime) {
+          uploadState = { status: 'error', fileName: file.name || 'image', file: null, errorMsg: 'Use a PNG, JPEG or WebP image.' };
+          showErrWithRetry(uploadState.errorMsg, null);
+          setPickerLive(uploadState.errorMsg);
+          paintCustomPanel();
+          return;
+        }
+        if (file.size > iconLimits.max_upload_bytes) {
+          var tooBig = 'That image is too large. Use PNG, JPEG or WebP up to ' + formatMb(iconLimits.max_upload_bytes) + '.';
+          uploadState = { status: 'error', fileName: file.name || 'image', file: null, errorMsg: tooBig };
+          showErrWithRetry(tooBig, null);
+          setPickerLive(tooBig);
+          paintCustomPanel();
+          return;
+        }
+        if (uploadProgressTimer) { root.clearTimeout(uploadProgressTimer); uploadProgressTimer = null; }
+        clearErr();
+        warnEl.hidden = true;
+        uploadState = { status: 'uploading', fileName: file.name || 'icon', file: file, errorMsg: '' };
+        setPickerLive('Uploading ' + uploadState.fileName + '\u2026');
+        paintCustomPanel();
+        var hdrs = { 'Content-Type': mime };
+        if (file.name) hdrs['X-Filename'] = encodeURIComponent(file.name);
+        host.api('POST', '/api/v1/atrium/icons', file, hdrs).then(function (data) {
+          if (!alive || pickerGen !== curGen() || pickerSessGen !== curSessionGen()) return;
+          var icon = data && data.icon;
+          if (typeof data.icons_rev === 'number' && data.icons_rev > iconsRev) iconsRev = data.icons_rev;
+          if (!Array.isArray(customIcons)) customIcons = [];
+          if (icon) {
+            var foundIdx = -1;
+            for (var i = 0; i < customIcons.length; i++) {
+              if (customIcons[i].id === icon.id || customIcons[i].sha256 === icon.sha256) { foundIdx = i; break; }
+            }
+            if (foundIdx === -1) customIcons.unshift(icon);
+            else customIcons[foundIdx] = icon;
+          }
+          uploadState = { status: 'done', fileName: file.name || 'icon', file: null, errorMsg: '' };
+          setPickerLive(data && data.deduplicated ? 'Icon already in library and selected.' : 'Icon added.');
+          paintCustomPanel();
+          uploadProgressTimer = root.setTimeout(function () {
+            uploadProgressTimer = null;
+            if (!alive) return;
+            uploadState = null;
+            if (icon) {
+              draft.kind = 'custom';
+              draft.customSha = icon.sha256;
+              draft.customFit = icon.fit === 'contain' ? 'contain' : 'cover';
+            }
+            paintPicker();
+            paintCustomPanel();
+            if (icon) {
+              var chosen = customGrid.querySelector('[data-sha="' + icon.sha256 + '"]');
+              if (chosen && typeof chosen.focus === 'function') chosen.focus({ preventScroll: true });
+            }
+          }, reducedMotion() ? 0 : 150);
+        }, function (err) {
+          if (!alive || pickerGen !== curGen() || pickerSessGen !== curSessionGen()) return;
+          var msg = formatIconUploadError(err);
+          uploadState = { status: 'error', fileName: file.name || 'icon', file: file, errorMsg: msg };
+          showErrWithRetry(msg, err && err.status === 413 ? null : file);
+          setPickerLive(msg);
+          paintCustomPanel();
+        });
+      }
+
+      fileInput.addEventListener('change', function () {
+        var f = fileInput.files && fileInput.files[0];
+        fileInput.value = '';
+        if (f) startIconUpload(f);
+      });
+
+      function openDeleteIconConfirm(icon, anchorBtn) {
+        var deleting = false;
+        var dErr = makeNode(doc, 'p', { class: 'atrium-picker-err', hidden: true });
+        var confirmBtn = makeNode(doc, 'button', { type: 'button', class: 'atrium-menu-item is-danger', text: 'Delete icon' });
+        var usage = Number(icon.usage_count || 0);
+        var copy = usage > 0
+          ? ('Used by ' + usage + ' Atrium ' + (usage === 1 ? 'app. It switches back to its built-in icon.' : 'apps. They switch back to their built-in icons.') + " This can't be undone.")
+          : "Remove this custom icon from the shared library. This can't be undone.";
+        var fbPreview = makeNode(doc, 'div', { class: 'atrium-del-preview' }, [
+          buildAppTile({ kind: 'custom', sha256: icon.sha256, url: icon.url, fit: icon.fit, ref: icon.icon_ref, fallback: suggested }, 34, {}),
+          makeNode(doc, 'span', { class: 'atrium-del-arrow', 'aria-hidden': 'true', text: '\u2192' }),
+          buildAppTile(suggested, 34, {}),
+        ]);
+        confirmBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          if (deleting) return;
+          deleting = true;
+          confirmBtn.disabled = true;
+          dErr.hidden = true;
+          var q = usage > 0 ? '?force=1' : '';
+          host.api('DELETE', '/api/v1/atrium/icons/' + icon.id + q).then(function (res) {
+            if (pickerGen !== curGen() || pickerSessGen !== curSessionGen()) return;
+            if (res && typeof res.icons_rev === 'number' && res.icons_rev > iconsRev) iconsRev = res.icons_rev;
+            if (Array.isArray(customIcons)) {
+              customIcons = customIcons.filter(function (x) { return x.id !== icon.id; });
+            }
+            if (usage > 0) fetchLayout();
+            closeTopPopover(true);
+            if (!alive) return;
+            if (draft.kind === 'custom' && draft.customSha === icon.sha256) {
+              draft.kind = 'glyph';
+              draft.customSha = null;
+              draft.glyph = suggested.glyph;
+              draft.tone = suggested.tone;
+            }
+            if (renamingId === icon.id) renamingId = null;
+            paintPicker();
+            paintCustomPanel();
+            setPickerLive('Icon deleted.');
+            var uploadBtn = customGrid.querySelector('.atrium-upload-cell');
+            if (uploadBtn && typeof uploadBtn.focus === 'function') uploadBtn.focus({ preventScroll: true });
+          }, function (err) {
+            deleting = false;
+            confirmBtn.disabled = false;
+            dErr.textContent = errMessage(err, 'Could not delete icon.');
+            dErr.hidden = false;
+          });
+        });
+        var box = makeNode(doc, 'div', { class: 'atrium-picker-form' }, [
+          makeNode(doc, 'div', { class: 'atrium-pop-title', text: 'Delete "' + icon.name + '"' }),
+          usage > 0 ? fbPreview : null,
+          makeNode(doc, 'p', { class: 'atrium-confirm-desc', text: copy }),
+          dErr,
+          makeNode(doc, 'div', { class: 'atrium-confirm-acts' }, [confirmBtn]),
+          makeNode(doc, 'div', { class: 'atrium-picker-foot' }, [
+            makeNode(doc, 'span', { class: 'atrium-spacer' }),
+            makeNode(doc, 'button', { type: 'button', class: 'quiet', text: 'Cancel', onclick: function () { closeTopPopover(true); } }),
+          ]),
+        ]);
+        var dPop = makeNode(doc, 'div', { class: 'atrium-pop is-picker', role: 'dialog', 'aria-label': 'Delete custom icon' }, [box]);
+        pushPopover('confirm', dPop, anchorBtn, { iconId: icon.id }, ['confirm'], 'icon-del:' + icon.id);
+        confirmBtn.focus({ preventScroll: true });
+      }
+
+      function paintCustomStrip() {
+        var sel = selectedCustomIcon();
+        if (!sel || draft.tab !== 'custom') {
+          customStrip.replaceChildren();
+          customStrip.hidden = true;
+          return;
+        }
+        customStrip.hidden = false;
+        if (renamingId === sel.id) {
+          var rInput = makeNode(doc, 'input', {
+            type: 'text',
+            class: 'atrium-picker-input',
+            maxlength: String(TEXT_MAX),
+            value: sel.name,
+            'aria-label': 'Icon name',
+          });
+          var rErr = makeNode(doc, 'p', { class: 'atrium-picker-err', hidden: !renameErrMsg, text: renameErrMsg });
+          var rSave = makeNode(doc, 'button', { type: 'button', class: 'primary atrium-strip-btn', text: 'Save', disabled: renameBusy });
+          var doRename = function () {
+            if (renameBusy) return;
+            var nm = rInput.value.trim();
+            if (!nm || Array.from(nm).length > TEXT_MAX) {
+              renameErrMsg = 'Enter 1 to 40 characters.';
+              rErr.textContent = renameErrMsg;
+              rErr.hidden = false;
+              return;
+            }
+            renameBusy = true;
+            renameErrMsg = '';
+            rSave.disabled = true;
+            host.api('PATCH', '/api/v1/atrium/icons/' + sel.id, { name: nm }).then(function (data) {
+              renameBusy = false;
+              if (!alive || pickerGen !== curGen() || pickerSessGen !== curSessionGen()) return;
+              if (data && typeof data.icons_rev === 'number' && data.icons_rev > iconsRev) iconsRev = data.icons_rev;
+              if (data && data.icon && Array.isArray(customIcons)) {
+                for (var i = 0; i < customIcons.length; i++) {
+                  if (customIcons[i].id === data.icon.id) customIcons[i] = data.icon;
+                }
+              }
+              renamingId = null;
+              paintCustomPanel();
+              setPickerLive('Icon renamed.');
+            }, function (err) {
+              renameBusy = false;
+              rSave.disabled = false;
+              renameErrMsg = errMessage(err, 'Could not rename icon.');
+              rErr.textContent = renameErrMsg;
+              rErr.hidden = false;
+            });
+          };
+          rSave.addEventListener('click', doRename);
+          rInput.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); doRename(); }
+            if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); renamingId = null; renameErrMsg = ''; paintCustomStrip(); }
+          });
+          customStrip.replaceChildren(
+            makeNode(doc, 'div', { class: 'atrium-strip-rename' }, [
+              rInput,
+              makeNode(doc, 'div', { class: 'atrium-strip-acts' }, [
+                makeNode(doc, 'button', {
+                  type: 'button',
+                  class: 'quiet atrium-strip-btn',
+                  text: 'Cancel',
+                  onclick: function () { renamingId = null; renameErrMsg = ''; paintCustomStrip(); },
+                }),
+                rSave,
+              ]),
+              rErr,
+            ])
+          );
+          rInput.focus({ preventScroll: true });
+          rInput.select();
+          return;
+        }
+        var viewerId = curViewerId();
+        var byWho = (viewerId != null && Number(sel.uploaded_by) === Number(viewerId))
+          ? 'By you'
+          : (sel.uploaded_by_handle ? ('By @' + sel.uploaded_by_handle) : 'Shared');
+        var usedTxt = sel.usage_count > 0 ? (' \u00b7 in ' + sel.usage_count + ' ' + (sel.usage_count === 1 ? 'app' : 'apps')) : '';
+        var acts = null;
+        if (sel.can_manage) {
+          acts = makeNode(doc, 'div', { class: 'atrium-strip-acts' }, [
+            makeNode(doc, 'button', {
+              type: 'button',
+              class: 'quiet atrium-strip-btn',
+              text: 'Rename',
+              onclick: function () { renamingId = sel.id; renameErrMsg = ''; paintCustomStrip(); },
+            }),
+            makeNode(doc, 'button', {
+              type: 'button',
+              class: 'quiet atrium-strip-btn is-danger',
+              'data-at-pop-act': 'icon-del:' + sel.id,
+              text: 'Delete',
+              onclick: function (ev) { openDeleteIconConfirm(sel, ev.currentTarget); },
+            }),
+          ]);
+        }
+        customStrip.replaceChildren(
+          makeNode(doc, 'div', { class: 'atrium-strip-row' }, [
+            makeNode(doc, 'div', { class: 'atrium-strip-meta' }, [
+              makeNode(doc, 'span', { class: 'atrium-strip-name', text: sel.name }),
+              makeNode(doc, 'span', { class: 'atrium-strip-sub', text: byWho + usedTxt }),
+            ]),
+            acts,
+          ])
+        );
+      }
+
+      function paintCustomPanel() {
+        customCellBtns = [];
+        var kids = [];
+        var uploadBtn = makeNode(doc, 'button', {
+          type: 'button',
+          class: 'atrium-custom-cell atrium-upload-cell',
+          'aria-label': 'Upload custom icon',
+          disabled: !!(uploadState && uploadState.status === 'uploading'),
+          onclick: function () { fileInput.click(); },
+        }, [
+          makeNode(doc, 'span', { class: 'atrium-upload-ico', 'aria-hidden': 'true', text: '\u2191' }),
+          makeNode(doc, 'span', { class: 'atrium-upload-lbl', text: 'Upload' }),
+        ]);
+        kids.push(uploadBtn);
+        if (uploadState) {
+          var progCls = 'atrium-upload-prog' + (uploadState.status === 'done' ? ' is-done' : (uploadState.status === 'error' ? ' is-error' : ''));
+          var pCellCls = 'atrium-custom-cell atrium-upload-slot' + (uploadState.status === 'error' ? ' is-error' : '');
+          kids.push(makeNode(doc, 'div', { class: pCellCls, 'aria-hidden': 'true' }, [
+            makeNode(doc, 'span', { class: 'atrium-tile is-custom is-slot-tile' }, [
+              uploadState.status === 'error'
+                ? makeNode(doc, 'span', { class: 'atrium-slot-bang', text: '!' })
+                : makeNode(doc, 'span', { class: 'atrium-art is-loading' }),
+            ]),
+            makeNode(doc, 'span', { class: progCls }),
+          ]));
+        }
+        var list = Array.isArray(customIcons) ? customIcons : [];
+        if (list.length === 0 && !uploadState) {
+          kids.push(makeNode(doc, 'div', {
+            class: 'atrium-custom-empty',
+            text: customIcons === null ? 'Loading\u2026' : 'No custom icons yet',
+          }));
+        }
+        for (var i = 0; i < list.length; i++) {
+          (function (ic) {
+            var isSel = draft.kind === 'custom' && draft.customSha === ic.sha256;
+            var cellKids = [
+              buildAppTile({
+                kind: 'custom',
+                sha256: ic.sha256,
+                url: ic.url,
+                fit: ic.fit,
+                ref: ic.icon_ref,
+                fallback: suggested,
+              }, 36, {}),
+            ];
+            if (ic.usage_count > 0) {
+              cellKids.push(makeNode(doc, 'span', { class: 'atrium-usage-badge tnum', text: String(ic.usage_count), 'aria-hidden': 'true' }));
+            }
+            var btn = makeNode(doc, 'button', {
+              type: 'button',
+              class: 'atrium-custom-cell',
+              'data-sha': ic.sha256,
+              'aria-label': ic.name + (ic.usage_count > 0 ? (', in ' + ic.usage_count + ' ' + (ic.usage_count === 1 ? 'app' : 'apps')) : ''),
+              'aria-pressed': isSel ? 'true' : 'false',
+              onclick: function () {
+                draft.kind = 'custom';
+                draft.customSha = ic.sha256;
+                draft.customFit = ic.fit === 'contain' ? 'contain' : 'cover';
+                paintPicker();
+                paintCustomStrip();
+              },
+            }, cellKids);
+            customCellBtns.push(btn);
+            kids.push(btn);
+          })(list[i]);
+        }
+        customGrid.replaceChildren.apply(customGrid, kids);
+        customTabCount.textContent = list.length ? (' ' + list.length) : '';
+        paintCustomStrip();
+      }
+
+      var customPanel = makeNode(doc, 'div', {
+        id: 'atrium-panel-custom',
+        role: 'tabpanel',
+        'aria-labelledby': 'atrium-tab-custom',
+        class: 'atrium-tab-panel',
+        hidden: draft.tab !== 'custom',
+      }, [
+        makeNode(doc, 'div', { class: 'atrium-custom-head' }, [
+          makeNode(doc, 'span', { text: 'Shared library' }),
+          makeNode(doc, 'span', { class: 'atrium-custom-types', text: 'PNG \u00b7 JPEG \u00b7 WebP' }),
+        ]),
+        fileInput,
+        customGrid,
+        customStrip,
+      ]);
+      customPanel.addEventListener('dragover', function (ev) {
+        if (!ev.dataTransfer || !ev.dataTransfer.types || Array.prototype.indexOf.call(ev.dataTransfer.types, 'Files') === -1) return;
+        ev.preventDefault();
+        customPanel.classList.add('is-dragover');
+      });
+      customPanel.addEventListener('dragleave', function (ev) {
+        if (!customPanel.contains(ev.relatedTarget)) customPanel.classList.remove('is-dragover');
+      });
+      customPanel.addEventListener('drop', function (ev) {
+        ev.preventDefault();
+        customPanel.classList.remove('is-dragover');
+        var f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+        if (f) startIconUpload(f);
+      });
+
       var busy = false;
-      var saveBtn = makeNode(doc, 'button', { type: 'submit', class: 'primary', text: mode === 'pin' ? 'Pin' : 'Save' });
+      var saveBtn = makeNode(doc, 'button', { type: 'submit', class: 'primary ctl-face', text: mode === 'pin' ? 'Pin' : 'Save' });
       var form = makeNode(doc, 'form', {
         class: 'atrium-picker-form',
         onsubmit: function (ev) {
           ev.preventDefault();
-          if (busy) return;
-          var cleanedLabel = draft.label.trim();
-          if (!cleanedLabel || Array.from(cleanedLabel).length > TEXT_MAX) {
+          if (busy || lockedBySse) return;
+          var cleanedLabel = canEditLabel ? draft.label.trim() : (item.label || origTitle);
+          if (canEditLabel && (!cleanedLabel || Array.from(cleanedLabel).length > TEXT_MAX)) {
             errEl.textContent = 'Label must be 1 to 40 characters.';
             errEl.hidden = false;
             return;
           }
-          errEl.hidden = true;
+          clearErr();
           warnEl.hidden = true;
           busy = true;
           saveBtn.disabled = true;
-          var iconRef = 'glyph:' + draft.glyph + ':' + draft.tone;
+          var iconRef = (draft.kind === 'custom' && draft.customSha)
+            ? ('sha256:' + draft.customSha)
+            : ('glyph:' + draft.glyph + ':' + draft.tone);
           var ops;
           if (mode === 'pin') {
             var fid = draft.folderId ? Number(draft.folderId) : null;
             ops = [{ op: 'pin', widget_message_id: mid, label: cleanedLabel, icon_ref: iconRef, folder_id: fid, before: null }];
           } else {
             ops = [];
-            if (cleanedLabel !== (item.label || origTitle)) ops.push({ op: 'set_label', item_id: item.id, label: cleanedLabel });
-            if (iconRef !== item.icon_ref) ops.push({ op: 'set_icon', item_id: item.id, icon_ref: iconRef });
+            if (canEditLabel && cleanedLabel !== (item.label || origTitle)) ops.push({ op: 'set_label', item_id: item.id, label: cleanedLabel });
+            if (canEditIcon && iconRef !== item.icon_ref) ops.push({ op: 'set_icon', item_id: item.id, icon_ref: iconRef });
           }
           var handleStale = function (freshLayout) {
-            // Preserve user's draft in-place and let them review/re-save against the new rev.
             busy = false;
             if (mode === 'edit') {
               var updated = null;
@@ -2556,10 +3783,18 @@
                 return;
               }
               item = updated;
+              var np = entryPerms({ kind: 'item', id: item.id, item: item });
+              if (!np.canEditIcon && !np.canEditLabel) {
+                lockedBySse = true;
+                saveBtn.disabled = true;
+                warnEl.textContent = 'Locked by the Owner';
+                warnEl.hidden = false;
+                return;
+              }
             }
             if (freshLayout && typeof freshLayout.rev === 'number') openedRev = freshLayout.rev;
             saveBtn.disabled = false;
-            warnEl.textContent = 'Atrium changed elsewhere. Your draft is preserved — review and click ' + (mode === 'pin' ? 'Pin' : 'Save') + ' again to apply.';
+            warnEl.textContent = 'Atrium changed elsewhere. Your draft is preserved \u2014 review and click ' + (mode === 'pin' ? 'Pin' : 'Save') + ' again to apply.';
             warnEl.hidden = false;
             paintPicker();
           };
@@ -2585,7 +3820,7 @@
               onStaleRev: handleStale,
               onError: function (msg) {
                 busy = false;
-                saveBtn.disabled = false;
+                saveBtn.disabled = lockedBySse;
                 errEl.textContent = msg;
                 errEl.hidden = false;
               },
@@ -2611,43 +3846,102 @@
           ]),
         ]),
         makeNode(doc, 'div', null, [
-          makeNode(doc, 'div', { class: 'atrium-field-head' }, [makeNode(doc, 'span', { text: 'Label' }), countEl]),
-          input,
+          makeNode(doc, 'div', { class: 'atrium-field-head' }, [
+            makeNode(doc, 'span', { text: 'Label' }),
+            canEditLabel ? countEl : makeNode(doc, 'span', { class: 'atrium-readonly-hint', text: 'Only the pinner or Owner can rename' }),
+          ]),
+          canEditLabel ? input : labelReadonlyEl,
         ]),
         folderSelect ? makeNode(doc, 'div', null, [
           makeNode(doc, 'div', { class: 'atrium-picker-label', text: 'Place in' }),
           folderSelect,
         ]) : null,
-        makeNode(doc, 'div', null, [makeNode(doc, 'div', { class: 'atrium-picker-label', text: 'Glyph' }), glyphGrid]),
-        makeNode(doc, 'div', null, [makeNode(doc, 'div', { class: 'atrium-picker-label', text: 'Tone' }), swatchGrid]),
+        tabBar,
+        builtinPanel,
+        customPanel,
         warnEl,
         errEl,
+        liveNote,
         makeNode(doc, 'div', { class: 'atrium-picker-foot' }, [
           makeNode(doc, 'button', {
             type: 'button',
-            class: 'quiet',
+            class: 'quiet ctl-face',
             text: 'Reset',
             onclick: function () {
-              draft.label = origTitle.slice(0, TEXT_MAX);
+              if (canEditLabel) {
+                draft.label = origTitle.slice(0, TEXT_MAX);
+                if (input) input.value = draft.label;
+              }
+              draft.kind = 'glyph';
               draft.glyph = suggested.glyph;
               draft.tone = suggested.tone;
-              input.value = draft.label;
+              draft.customSha = null;
               warnEl.hidden = true;
-              errEl.hidden = true;
+              clearErr();
+              setTab('builtin', false);
               paintPicker();
+              paintCustomStrip();
             },
           }),
           makeNode(doc, 'span', { class: 'atrium-spacer' }),
-          makeNode(doc, 'button', { type: 'button', class: 'quiet', text: 'Cancel', onclick: function () { closeTopPopover(true); } }),
+          makeNode(doc, 'button', { type: 'button', class: 'quiet ctl-face', text: 'Cancel', onclick: function () { closeTopPopover(true); } }),
           saveBtn,
         ]),
       ]);
 
+      activePickerHooks = {
+        onLayoutRefresh: function () {
+          if (!alive || mode !== 'edit') return;
+          var freshItem = itemById(item.id);
+          if (!freshItem) {
+            lockedBySse = true;
+            saveBtn.disabled = true;
+            warnEl.textContent = 'This item was removed elsewhere.';
+            warnEl.hidden = false;
+            return;
+          }
+          var np = entryPerms({ kind: 'item', id: freshItem.id, item: freshItem });
+          if (!np.canEditIcon && !np.canEditLabel) {
+            lockedBySse = true;
+            saveBtn.disabled = true;
+            warnEl.textContent = 'Locked by the Owner';
+            warnEl.hidden = false;
+          }
+        },
+        onIconsRefresh: function () {
+          if (!alive) return;
+          if (draft.kind === 'custom' && draft.customSha && Array.isArray(customIcons) && !customIconBySha(draft.customSha)) {
+            draft.kind = 'glyph';
+            draft.customSha = null;
+            draft.glyph = suggested.glyph;
+            draft.tone = suggested.tone;
+            warnEl.textContent = 'This icon was deleted';
+            warnEl.hidden = false;
+          }
+          paintPicker();
+          paintCustomPanel();
+        },
+      };
+
+      paintCustomPanel();
       paintPicker();
       var pop = makeNode(doc, 'div', { class: 'atrium-pop is-picker', role: 'dialog', 'aria-label': mode === 'pin' ? 'Pin to Atrium' : 'Customize Atrium icon' }, [form]);
       pushPopover('picker', pop, opts.anchor, { mode: mode, mid: mid }, ['menu', 'picker', 'rename', 'confirm'], mode === 'edit' ? ('item:' + item.id) : ('mid:' + mid));
-      input.focus({ preventScroll: true });
-      input.select();
+      var origRemove = pop.remove.bind(pop);
+      pop.remove = function () {
+        alive = false;
+        if (uploadProgressTimer) { root.clearTimeout(uploadProgressTimer); uploadProgressTimer = null; }
+        origRemove();
+      };
+      if (draft.tab === 'custom') {
+        fetchIcons().then(function () { if (alive) paintCustomPanel(); });
+      }
+      if (input) {
+        input.focus({ preventScroll: true });
+        input.select();
+      } else {
+        (draft.tab === 'custom' ? tabCustom : tabBuiltin).focus({ preventScroll: true });
+      }
     }
 
     function applyLayout(data, seq, gen, sessGen) {
@@ -2658,7 +3952,36 @@
       layout = data;
       rev = data.rev;
       render();
+      if (activePickerHooks && typeof activePickerHooks.onLayoutRefresh === 'function') {
+        activePickerHooks.onLayoutRefresh();
+      }
       return true;
+    }
+
+    function fetchIcons() {
+      if (curRole() === 'guest') return Promise.resolve(null);
+      var seq = ++iconsFetchSeq;
+      var gen = curGen();
+      var sessGen = curSessionGen();
+      iconsInflight = host.api('GET', '/api/v1/atrium/icons').then(function (data) {
+        if (gen !== curGen() || sessGen !== curSessionGen()) return customIcons;
+        if (seq < iconsAppliedSeq) return customIcons;
+        if (data && Array.isArray(data.icons)) {
+          iconsAppliedSeq = seq;
+          customIcons = data.icons;
+          if (typeof data.icons_rev === 'number') iconsRev = data.icons_rev;
+          if (data.limits && typeof data.limits === 'object') iconLimits = Object.assign({}, DEFAULT_ICON_LIMITS, data.limits);
+          if (activePickerHooks && typeof activePickerHooks.onIconsRefresh === 'function') {
+            activePickerHooks.onIconsRefresh();
+          }
+        }
+        return customIcons;
+      }, function () {
+        return customIcons;
+      }).finally(function () {
+        if (seq === iconsFetchSeq) iconsInflight = null;
+      });
+      return iconsInflight;
     }
 
     function fetchLayout() {
@@ -2742,14 +4065,24 @@
 
     function onEvent(d) {
       if (curRole() === 'guest') return;
-      if (d && typeof d.rev === 'number' && layout && d.rev <= rev) return;
-      // Preserve local running instances even when count drops to 0.
-      fetchLayout();
+      var needLayout = !d || typeof d.rev !== 'number' || !layout || d.rev > rev;
+      var needIcons = d && typeof d.icons_rev === 'number' && d.icons_rev > iconsRev;
+      if (needIcons) {
+        if (activePickerHooks) fetchIcons();
+        else customIcons = null;
+      }
+      if (needLayout) fetchLayout();
     }
 
     function onWidgetEvent(d) {
-      if (!d || !d.ended || !layout) return;
+      if (!d || !layout || curRole() === 'guest') return;
       var mid = Number(d.message_id);
+      if (d.renamed) {
+        var hasItem = layout.items.some(function (it) { return !it.hidden && Number(it.widget_message_id) === mid; });
+        if (hasItem) fetchLayout();
+        if (!d.ended) return;
+      }
+      if (!d.ended) return;
       var changed = false;
       for (var i = 0; i < layout.items.length; i++) {
         var it = layout.items[i];
@@ -2782,13 +4115,17 @@
     }
 
     function handleEscape() {
-      // 4-layer Escape: (1) drag / kbGrab -> (2) picker / menu / rename -> (3) folder / overflow -> (4) arrange mode.
+      // 5-layer Escape: (1) drag / kbGrab -> (2) picker / menu / rename / confirm -> (3) compact folder back -> (4) folder / overflow -> (5) arrange mode.
       if (activeDrag) { cancelDrag(true); return true; }
       if (kbGrab) { kbGrab = null; render(); notifyLive('Move canceled.'); return true; }
       if (popStack.length) {
         var top = popStack[popStack.length - 1];
         if (top.kind === 'picker' || top.kind === 'menu' || top.kind === 'rename' || top.kind === 'confirm') {
           closeTopPopover(true);
+          return true;
+        }
+        if (top.kind === 'overflow' && top.data && top.data.folderId != null) {
+          exitDrawerFolder(true);
           return true;
         }
         closePopovers(true);
@@ -2807,6 +4144,13 @@
       appliedSeq = fetchSeq;
       inflight = null;
       refetchQueued = false;
+      iconsFetchSeq += 1;
+      iconsAppliedSeq = iconsFetchSeq;
+      iconsInflight = null;
+      customIcons = null;
+      iconsRev = -1;
+      iconLimits = Object.assign({}, DEFAULT_ICON_LIMITS);
+      activePickerHooks = null;
       rev = -1;
       layout = null;
       runtimes.clear();
@@ -2814,14 +4158,126 @@
       if (unsubRuntimes) { try { unsubRuntimes(); } catch (_e) { /* ignored */ } unsubRuntimes = null; }
       attachedWidgets = null;
       removeBarDom();
+      syncPopoverKeyListener();
     }
 
     function onWindowResize() {
       var phone = isPhone();
-      if (phone !== lastPhone) {
+      var compact = isCompactAtrium();
+      var crossedPhone = phone !== lastPhone;
+      var crossedCompact = compact !== lastCompact;
+      if (crossedPhone || crossedCompact) {
+        var activeBefore = doc.activeElement;
+        var hadOverlayFocus = popStack.some(function (p) { return p.el && p.el.contains(activeBefore); });
+        var hadBarFocus = !!(barEl && barEl.contains(activeBefore));
         lastPhone = phone;
+        lastCompact = compact;
         cancelDrag(false);
-        for (var i = 0; i < popStack.length; i++) positionPopover(popStack[i].el, popStack[i].anchor);
+        if (crossedCompact && compact) {
+          var legFolder = popStack.find(function (p) { return p.kind === 'folder'; });
+          if (legFolder) {
+            var legFid = legFolder.data && legFolder.data.folderId;
+            var legValid = legFid != null && folderById(legFid) && folderById(legFid).item_count > 0;
+            closePopovers(false);
+            var upPop = makeNode(doc, 'div', {
+              id: DRAWER_SHEET_ID,
+              class: 'atrium-pop is-overflow' + (arranging ? ' is-arranging' : ''),
+              role: 'dialog',
+              'aria-label': arranging ? 'Atrium (arranging)' : 'Atrium',
+              tabindex: '-1',
+            });
+            pushPopover(
+              'overflow',
+              upPop,
+              barEl && barEl.querySelector('[data-at-overflow="1"]'),
+              {
+                folderId: legValid ? legFid : null,
+                rootScrollTop: 0,
+                backFocusKey: legValid ? ('folder:' + legFid) : null,
+                backIndex: legValid ? visibleRootIndexOfFolder(legFid) : -1,
+                lockedMinH: 0,
+              },
+              ['folder', 'overflow', 'menu', 'picker', 'rename', 'confirm'],
+              'more'
+            );
+          } else {
+            for (var cIdx = 0; cIdx < popStack.length; cIdx++) {
+              if (popStack[cIdx].kind === 'overflow') {
+                while (popStack.length > cIdx + 1) {
+                  var cChild = popStack.pop();
+                  if (cChild.kind === 'picker') activePickerHooks = null;
+                  if (cChild.data) cChild.data.lockedMinH = 0;
+                  if (cChild.el) {
+                    cChild.el.style.minHeight = '';
+                    cChild.el.remove();
+                  }
+                }
+                break;
+              }
+            }
+          }
+        }
+        if (crossedCompact && !compact) {
+          for (var j = 0; j < popStack.length; j++) {
+            var op = popStack[j];
+            if (op.kind === 'overflow') {
+              while (popStack.length > j + 1) {
+                var child = popStack.pop();
+                if (child.kind === 'picker') activePickerHooks = null;
+                if (child.data) child.data.lockedMinH = 0;
+                if (child.el) {
+                  child.el.style.minHeight = '';
+                  child.el.remove();
+                }
+              }
+              if (op.data) {
+                op.data.folderId = null;
+                op.data.backFocusKey = null;
+                op.data.backIndex = -1;
+                op.data.lockedMinH = 0;
+              }
+              if (op.el) {
+                op.el.classList.remove('is-folder');
+                op.el.style.minHeight = '';
+                op.el.removeAttribute('id');
+                op.el.setAttribute('aria-label', 'More Atrium widgets');
+              }
+              break;
+            }
+          }
+        }
+        for (var i = 0; i < popStack.length; i++) {
+          var p = popStack[i];
+          if (p.data) p.data.lockedMinH = 0;
+          if (p.el) p.el.style.minHeight = '';
+          if (p.kind === 'overflow' && p.el) {
+            if (compact) p.el.id = DRAWER_SHEET_ID;
+            else p.el.removeAttribute('id');
+          }
+          positionPopover(p.el, p.anchor);
+        }
+        syncPopoverKeyListener();
+        syncExpandedAttrs();
+        syncSheetScrollLock();
+        if (barEl) render();
+        if (hadOverlayFocus || hadBarFocus) {
+          var curAct = doc.activeElement;
+          var topSurv = popStack.length ? popStack[popStack.length - 1] : null;
+          var lostFocus = !curAct || curAct === doc.body || curAct === doc.documentElement || !curAct.isConnected
+            || (topSurv && topSurv.el && !topSurv.el.contains(curAct));
+          if (lostFocus) {
+            if (topSurv && topSurv.el) focusDrawerFallback(topSurv.el, null, -1);
+            else focusResolved({ key: 'more', el: null });
+          }
+        }
+        return;
+      }
+      for (var k = 0; k < popStack.length; k++) {
+        var pk = popStack[k];
+        if (pk.data && pk.data.lockedMinH) {
+          pk.data.lockedMinH = 0;
+          if (pk.el) pk.el.style.minHeight = '';
+        }
       }
       if (barEl) scheduleRender();
     }
@@ -2865,6 +4321,7 @@
       openFolder: openFolderPopover,
       openPicker: openPicker,
       fetchLayout: fetchLayout,
+      fetchIcons: fetchIcons,
       destroy: function () {
         reset();
         if (root && typeof root.removeEventListener === 'function') root.removeEventListener('resize', onWindowResize);
@@ -2884,10 +4341,13 @@
     parseIconRef: parseIconRef,
     permissions: permissions,
     classifyDragZone: classifyDragZone,
+    isCompactAtriumWidth: isCompactAtriumWidth,
     computeStripLayout: computeStripLayout,
     selectFolderPreviewItems: selectFolderPreviewItems,
     filterCreateFolderPeers: filterCreateFolderPeers,
     shouldApplyLayout: shouldApplyLayout,
+    resolvePopoverNavIndex: resolvePopoverNavIndex,
+    computePopoverScrollTop: computePopoverScrollTop,
     create: create,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

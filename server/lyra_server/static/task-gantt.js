@@ -1493,7 +1493,7 @@
     hLeft.appendChild(titleEl);
     hLeft.appendChild(htmlEl(doc, 'span', 'tg-sheet-elapsed muted tnum', 'Elapsed ' + formatDuration(lane.elapsed_sec)));
 
-    var closeBtn = htmlEl(doc, 'button', 'quiet tg-sheet-close', '×');
+    var closeBtn = htmlEl(doc, 'button', 'quiet tg-sheet-close ctl-face is-icon', '×');
     closeBtn.type = 'button';
     closeBtn.setAttribute('aria-label', 'Close lane details');
     hd.appendChild(hLeft);
@@ -1515,7 +1515,7 @@
         info.appendChild(htmlEl(doc, 'div', 'tg-sheet-sub muted tnum', formatShortTime(d.at, opts.utc) + ' · #' + d.mid));
         row.appendChild(info);
         if (d.mid != null) {
-          var jBtn = htmlEl(doc, 'button', 'primary tg-sheet-jump', 'Jump');
+          var jBtn = htmlEl(doc, 'button', 'primary tg-sheet-jump ctl-face', 'Jump');
           jBtn.type = 'button';
           jBtn.addEventListener('click', function () {
             if (opts.onJump) opts.onJump(d.mid, convId);
@@ -1551,7 +1551,7 @@
         row.appendChild(info);
         var jumpMid = sp.to_mid != null ? sp.to_mid : sp.from_mid;
         if (jumpMid != null) {
-          var jBtn = htmlEl(doc, 'button', 'primary tg-sheet-jump', 'Jump');
+          var jBtn = htmlEl(doc, 'button', 'primary tg-sheet-jump ctl-face', 'Jump');
           jBtn.type = 'button';
           jBtn.addEventListener('click', function () {
             if (opts.onJump) opts.onJump(jumpMid, convId);
@@ -1624,7 +1624,7 @@
       li.appendChild(info);
       var jumpMid = sp.to_mid != null ? sp.to_mid : sp.from_mid;
       if (jumpMid != null) {
-        var jump = htmlEl(doc, 'button', 'primary tg-coord-jump', 'Jump');
+        var jump = htmlEl(doc, 'button', 'primary tg-coord-jump ctl-face is-compact', 'Jump');
         jump.type = 'button';
         jump.addEventListener('click', function () { if (cb.onJump) cb.onJump(jumpMid, convId); });
         li.appendChild(jump);
@@ -1657,7 +1657,7 @@
       existing._onReset = onReset;
       return existing;
     }
-    var btn = htmlEl(doc, 'button', 'quiet tg-zoom-ctl tnum', 'Reset zoom');
+    var btn = htmlEl(doc, 'button', 'quiet tg-zoom-ctl tnum ctl-face is-compact', 'Reset zoom');
     btn.id = 'th-zoom-ctl';
     btn.type = 'button';
     btn.hidden = true;

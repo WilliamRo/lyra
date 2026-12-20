@@ -92,12 +92,21 @@ def validate_message_ref(c, app, caller, admin, value, field='source_message_id'
 
 def _validate_attachment_ref(c, app, caller, admin, aid):
   row = c.execute(
-    'SELECT a.id, a.uploader_id, m.conversation_id, cv.kind AS conversation_kind '
-    'FROM attachments a '
-    'LEFT JOIN message_attachments ma ON ma.attachment_id=a.id '
-    'LEFT JOIN messages m ON m.id=ma.message_id '
-    'LEFT JOIN conversations cv ON cv.id=m.conversation_id '
-    'WHERE a.id=?',
+    'WITH resolved AS ('
+    '  SELECT a.id, a.uploader_id, '
+    '    COALESCE(m.conversation_id, '
+    '      (SELECT wm.conversation_id FROM widget_attachments wa '
+    '       JOIN messages wm ON wm.id=wa.widget_message_id '
+    '       WHERE wa.attachment_id=a.id ORDER BY wa.widget_message_id ASC LIMIT 1)'
+    '    ) AS resolved_cid '
+    '  FROM attachments a '
+    '  LEFT JOIN message_attachments ma ON ma.attachment_id=a.id '
+    '  LEFT JOIN messages m ON m.id=ma.message_id '
+    '  WHERE a.id=?'
+    ') '
+    'SELECT resolved.id, resolved.uploader_id, resolved.resolved_cid AS conversation_id, '
+    'cv.kind AS conversation_kind '
+    'FROM resolved LEFT JOIN conversations cv ON cv.id=resolved.resolved_cid',
     (aid,),
   ).fetchone()
   if not row:

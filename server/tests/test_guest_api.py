@@ -335,22 +335,29 @@ class GuestApiTests(ServerCase):
     self.api(self.o, 'POST', f'conversations/{cid}/messages', {'body': 'auditor'}, 403)
     self.assertEqual(self.api(self.o, 'GET', f'attachments/{aid}'), data)
     self.assertIn(cid, {r['id'] for r in self.api(self.a, 'GET', 'conversations')['conversations']})
-    self.assertNotIn(cid, {r['id'] for r in self.api(other, 'GET', 'conversations')['conversations']})
-    self.assertEqual(self.api(other, 'GET', 'messages/search?q=UniqueParcelD34')['results'], [])
+    ordinary = self.agent(self.o, 'ordinary' + str(self.serial))
+    self.assertNotIn(cid, {r['id'] for r in self.api(ordinary, 'GET', 'conversations')['conversations']})
+    listing = {r['id']: r for r in self.api(other, 'GET', 'conversations')['conversations']}
+    self.assertTrue(listing[cid]['read_only'])
+    self.assertEqual(self.api(other, 'GET', f'attachments/{aid}'), data)
+    self.assertEqual(self.api(ordinary, 'GET', 'messages/search?q=UniqueParcelD34')['results'], [])
+    self.assertEqual(self.api(other, 'GET', 'messages/search?q=UniqueParcelD34')['results'][0]['id'], mid)
     for path in (f'conversations/{cid}', f'conversations/{cid}/messages', f'conversations/{cid}/pins',
                  f'messages/{mid}/location', f'messages/{mid}/lifecycle', f'attachments/{aid}',
                  f'messages/search?q=UniqueParcelD34&conversation_id={cid}'):
-      self.api(other, 'GET', path, expected=403)
+      self.api(ordinary, 'GET', path, expected=403)
+      self.api(other, 'GET', path)
+    self.api(other, 'POST', f'conversations/{cid}/messages', {'body': 'no'}, 403)
     self.assertIn(other.call('POST', '/api/v1/favorites', {'item_type': 'message', 'item_id': mid})[0], (403, 404))
     self.api(other, 'POST', 'diary', {'body': 'reference', 'message_id': mid}, 404)
-    with mock.patch.object(self.app, 'mcp_read_all_effective', return_value=True):
-      for name, args in [('read_conversation', {'conversation_id': cid}), ('read_attachment', {'attachment_id': aid}),
-                         ('get_message_location', {'message_id': mid})]:
-        st, rpc = other.call('POST', '/mcp', {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
-                                              'params': {'name': name, 'arguments': args}})
-        self.assertEqual(st, 200, rpc)
-        self.assertTrue(rpc['result']['isError'], rpc)
-        self.assertEqual(rpc['result']['structuredContent']['status'], 403)
+    # A local Consul's native bearer carries no Remote MCP opt-in.
+    for name, args in [('read_conversation', {'conversation_id': cid}), ('read_attachment', {'attachment_id': aid}),
+                       ('get_message_location', {'message_id': mid})]:
+      st, rpc = other.call('POST', '/mcp', {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                                            'params': {'name': name, 'arguments': args}})
+      self.assertEqual(st, 200, rpc)
+      self.assertTrue(rpc['result']['isError'], rpc)
+      self.assertEqual(rpc['result']['structuredContent']['status'], 403)
 
     outsider = self.signup('different' + str(self.serial), project_ids=[self.proj['id']])
     for path in ('conversations/{}', 'conversations/{}/messages', 'messages/{}/location'):
@@ -475,7 +482,7 @@ class GuestApiTests(ServerCase):
     for _ in range(2):
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 55)
+        self.assertEqual(db._version(), 60)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.one("SELECT count(*) FROM messages WHERE source!='human'")[0], 0)
         self.assertEqual(tuple(db.one('SELECT enabled,ceiling,token_hash FROM guest_tokens WHERE principal_id=?',

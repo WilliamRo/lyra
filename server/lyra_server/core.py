@@ -149,6 +149,10 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     return out
 
   def start(self, interval=2.0, maintenance_interval=60.0):
+    try:
+      self.sweep_orphan_atrium_icons()
+    except Exception:  # noqa: BLE001 - startup icon cleanup must not block serve
+      log.exception('atrium icon startup sweep failed')
     def loop():
       next_maintenance = time.monotonic() + maintenance_interval      # not at start: a fresh server sweeps first
       while not self._stop.wait(interval):
@@ -265,6 +269,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       orphan_row = c.execute("""
         SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM attachments a
         WHERE NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id)
+          AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id)
       """).fetchone()
     total_bytes = db_bytes + att_bytes + thumbs_bytes + bk_bytes
     quota_bytes = max(1, int(float(self.settings.storage_quota_gb) * (1024 ** 3)))
@@ -311,7 +316,8 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       with self.db.tx() as c:
         rows = c.execute(
           'SELECT id, storage_relpath FROM attachments a WHERE created_at < ? '
-          'AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id)',
+          'AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) '
+          'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id)',
           (cutoff,),
         ).fetchall()
         for row in rows:

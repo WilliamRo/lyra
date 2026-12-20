@@ -185,11 +185,12 @@ class Task336E2E(unittest.TestCase):
         if phone:
           self.assertGreaterEqual(p['toggleH'], 44, (where, p))
       if not phone:
-        # The thread's stripe keeps the org's monogram.
+        # Task #395: joined-org group headers drop the monogram and style the org name bold.
         self.board_click(c, '.tab[data-tab="chats"]')
         sel = f'{SIDEBAR} .conv-row[data-ext-org="{org_id}"][data-ext-conv="{cid}"] .conv-main'
         self.board_click(c, sel)
-        c.wait_for("!!document.querySelector('#ext-thread-view .ext-thread-head .fed-monogram')", timeout=8)
+        c.wait_for("!!document.querySelector('#ext-thread-view .ext-thread-head .ext-org-name')", timeout=8)
+        self.assertFalse(c.eval("!!document.querySelector('#ext-thread-view .ext-thread-head .fed-monogram')"))
       self.clean_console(c)
       c.close()
 

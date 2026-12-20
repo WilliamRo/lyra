@@ -8,6 +8,7 @@ import ipaddress
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 from typing import Optional
 from urllib.parse import urlsplit
@@ -250,6 +251,177 @@ def parse_p2p_stun_urls(raw):
   return out
 
 
+TURN_URL_CAP = 4
+TURN_RELAY_IP_CAP = 4
+TURN_SECRET_MIN_BYTES = 32
+
+IPV4_NON_PUBLIC_NETS = (
+  ipaddress.IPv4Network('0.0.0.0/8'),
+  ipaddress.IPv4Network((10 << 24, 8)),                 # RFC 1918 /8
+  ipaddress.IPv4Network(((100 << 24) | (64 << 16), 10)),  # RFC 6598 CGNAT /10
+  ipaddress.IPv4Network('127.0.0.0/8'),
+  ipaddress.IPv4Network('169.254.0.0/16'),
+  ipaddress.IPv4Network(((172 << 24) | (16 << 16), 12)),  # RFC 1918 /12
+  ipaddress.IPv4Network('192.0.0.0/24'),
+  ipaddress.IPv4Network('192.0.2.0/24'),
+  ipaddress.IPv4Network(((192 << 24) | (168 << 16), 16)),  # RFC 1918 /16
+  ipaddress.IPv4Network('198.18.0.0/15'),
+  ipaddress.IPv4Network('198.51.100.0/24'),
+  ipaddress.IPv4Network('203.0.113.0/24'),
+  ipaddress.IPv4Network('224.0.0.0/4'),
+  ipaddress.IPv4Network('240.0.0.0/4'),
+)
+IPV6_GUA_NET = ipaddress.IPv6Network('2000::/3')
+IPV6_NON_PUBLIC_NETS = (
+  ipaddress.IPv6Network('::/128'),
+  ipaddress.IPv6Network('::1/128'),
+  ipaddress.IPv6Network('::ffff:0:0/96'),
+  ipaddress.IPv6Network('64:ff9b::/96'),
+  ipaddress.IPv6Network('64:ff9b:1::/48'),
+  ipaddress.IPv6Network('100::/64'),
+  ipaddress.IPv6Network('2001::/23'),
+  ipaddress.IPv6Network('2001:db8::/32'),
+  ipaddress.IPv6Network('2002::/16'),
+  ipaddress.IPv6Network('3fff::/20'),   # RFC 9637 documentation
+  ipaddress.IPv6Network('5f00::/16'),   # RFC 9602 SRv6 SIDs
+  ipaddress.IPv6Network('fc00::/7'),
+  ipaddress.IPv6Network('fe80::/10'),
+  ipaddress.IPv6Network('ff00::/8'),
+)
+
+
+def is_public_unicast_ip(ip):
+  """Return True only for globally routable unicast IPv4/IPv6 addresses (RFC 6890 + RFC 9637/9602)."""
+  if isinstance(ip, ipaddress.IPv6Address):
+    if ip.ipv4_mapped is not None or ip not in IPV6_GUA_NET:
+      return False
+    return not any(ip in net for net in IPV6_NON_PUBLIC_NETS)
+  if isinstance(ip, ipaddress.IPv4Address):
+    return not any(ip in net for net in IPV4_NON_PUBLIC_NETS)
+  return False
+
+
+def parse_p2p_turn_urls(raw):
+  """Validate CSV TURN/TURNS URLs (max 4); allow optional ?transport=udp|tcp only, no credentials/userinfo/path."""
+  out = []
+  seen = set()
+  for part in str(raw or '').split(','):
+    item = part.strip()
+    if not item:
+      continue
+    if len(item) > 275 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in item):
+      raise ValueError('invalid TURN URL characters or length')
+    low = item.lower()
+    if 'username' in low or 'credential' in low:
+      raise ValueError('TURN URL must not include credentials')
+    if any(ch in item for ch in ('@', '/', '#', ';', '*')):
+      raise ValueError('TURN URL must use turn:host[:port][?transport=udp|tcp] or turns:host[:port][?transport=tcp]')
+    scheme, sep, rest = item.partition(':')
+    scheme = scheme.lower()
+    if not sep or scheme not in ('turn', 'turns') or not rest:
+      raise ValueError('only turn: and turns: URLs are permitted')
+    hostport, qsep, query = rest.partition('?')
+    if '?' in query:
+      raise ValueError('malformed query in TURN URL')
+    transport = None
+    if qsep:
+      qlow = query.lower()
+      if qlow == 'transport=udp':
+        if scheme == 'turns':
+          raise ValueError('turns: URLs must use TCP transport')
+        transport = 'udp'
+      elif qlow == 'transport=tcp':
+        transport = 'tcp'
+      else:
+        raise ValueError('TURN URL query may only specify transport=udp or transport=tcp')
+    if not hostport:
+      raise ValueError('missing host in TURN URL')
+    if hostport.startswith('['):
+      end = hostport.find(']')
+      if end <= 1:
+        raise ValueError('invalid IPv6 literal in TURN URL')
+      host_raw = hostport[1:end]
+      tail = hostport[end + 1:]
+      if '%' in host_raw:
+        raise ValueError('IPv6 zone IDs are not permitted in TURN URL')
+      try:
+        ip = ipaddress.ip_address(host_raw)
+        if ip.version != 6 or ip.ipv4_mapped is not None:
+          raise ValueError('invalid IPv6 literal in TURN URL')
+      except ValueError:
+        raise ValueError('invalid IPv6 literal in TURN URL') from None
+      host_norm = f'[{ip}]'
+      if tail:
+        if not tail.startswith(':') or not tail[1:].isdecimal():
+          raise ValueError('invalid port in TURN URL')
+        port = int(tail[1:])
+        if not 1 <= port <= 65535:
+          raise ValueError('TURN URL port out of range')
+        norm = f'{scheme}:{host_norm}:{port}'
+      else:
+        norm = f'{scheme}:{host_norm}'
+    else:
+      if hostport.count(':') > 1:
+        raise ValueError('IPv6 TURN hosts must be bracketed')
+      host_raw, csep, port_raw = hostport.partition(':')
+      if not host_raw:
+        raise ValueError('missing host in TURN URL')
+      try:
+        ip = ipaddress.ip_address(host_raw)
+        if ip.version != 4:
+          raise ValueError('IPv6 TURN hosts must be bracketed')
+        host_norm = str(ip)
+      except ValueError:
+        low_host = host_raw.lower()
+        if not _TRUSTED_HOST_RE.fullmatch(low_host) or len(low_host) > 253 or low_host == 'null':
+          raise ValueError('invalid host in TURN URL')
+        host_norm = low_host
+      if csep:
+        if not port_raw.isdecimal():
+          raise ValueError('invalid port in TURN URL')
+        port = int(port_raw)
+        if not 1 <= port <= 65535:
+          raise ValueError('TURN URL port out of range')
+        norm = f'{scheme}:{host_norm}:{port}'
+      else:
+        norm = f'{scheme}:{host_norm}'
+    if transport:
+      norm = f'{norm}?transport={transport}'
+    if norm not in seen:
+      seen.add(norm)
+      out.append(norm)
+    if len(out) > TURN_URL_CAP:
+      raise ValueError(f'at most {TURN_URL_CAP} TURN URLs are supported')
+  return out
+
+
+def parse_p2p_turn_relay_ips(raw, *, allow_loopback=False):
+  """Validate CSV canonical self-hosted TURN relay IPs (max 4; public unicast, never IPv4-mapped)."""
+  out = []
+  seen = set()
+  for part in str(raw or '').split(','):
+    item = part.strip()
+    if not item:
+      continue
+    if '%' in item or len(item) > 64 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in item):
+      raise ValueError('invalid relay IP address')
+    bare = item[1:-1] if (item.startswith('[') and item.endswith(']')) else item
+    try:
+      ip = ipaddress.ip_address(bare)
+    except ValueError:
+      raise ValueError('relay IP must be a valid IPv4 or IPv6 address') from None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+      raise ValueError('IPv4-mapped IPv6 addresses are not permitted as relay IPs')
+    if not (is_public_unicast_ip(ip) or (allow_loopback and ip.is_loopback)):
+      raise ValueError('relay IP must be a public unicast address')
+    if ip not in seen:
+      seen.add(ip)
+      out.append(ip)
+    if len(out) > TURN_RELAY_IP_CAP:
+      raise ValueError(f'at most {TURN_RELAY_IP_CAP} relay IPs are supported')
+  return tuple(out)
+
+
 @dataclass
 class Settings:
   bind: str = '127.0.0.1'
@@ -296,7 +468,16 @@ class Settings:
   max_attachment_bytes: int = 10 * 1024 * 1024
   max_file_attachment_bytes: int = 2 * 1024 * 1024
   max_avatar_bytes: int = 512 * 1024
+  atrium_icon_max_upload_bytes: int = 1024 * 1024
+  atrium_icon_max_count: int = 128
+  atrium_icon_max_total_bytes: int = 8 * 1024 * 1024
+  atrium_icon_max_per_curator: int = 32
+  atrium_icon_owner_rate_per_hour: int = 30
+  atrium_icon_curator_rate_per_hour: int = 10
+  atrium_icon_curators_global_rate_per_hour: int = 30
   max_attachments_per_message: int = 8
+  max_attachments_per_widget: int = 32
+  max_widget_media_bytes: int = 128 * 1024 * 1024
   orphan_attachment_ttl_sec: int = 86400
   recent_conversation_days: int = 14
   max_message_chars: int = 16000
@@ -367,6 +548,19 @@ class Settings:
   p2p_stun_bind: str = ''
   p2p_stun_port: int = 0
   p2p_stun_public_host: str = ''
+  # Task #388: opt-in self-hosted TURN relay fallback (disabled unless URLs + relay IPs + secret are all set).
+  p2p_turn_urls: str = ''
+  p2p_turn_secret_file: str = ''
+  p2p_turn_shared_secret: str = field(default='', repr=False)
+  p2p_turn_relay_ips: str = ''
+  p2p_turn_relay_port_min: int = 61000
+  p2p_turn_relay_port_max: int = 61031
+  p2p_turn_r_min_bps: int = 1_000_000
+  p2p_turn_max_active_per_viewer: int = 1
+  p2p_turn_max_active_per_asset: int = 2
+  p2p_turn_max_active_org: int = 4
+  p2p_turn_max_mints_per_viewer_per_hour: int = 3
+  p2p_turn_max_fallbacks_org_per_day: int = 20
   extra: dict = field(default_factory=dict)
 
   # --- derived -------------------------------------------------------------
@@ -390,6 +584,10 @@ class Settings:
   @property
   def avatars_path(self):
     return self.data_path / 'avatars'
+
+  @property
+  def atrium_icons_path(self):
+    return self.data_path / 'atrium_icons'
 
   @property
   def tls(self):
@@ -440,6 +638,82 @@ class Settings:
         if local_url not in urls and len(urls) < STUN_URL_CAP:
           urls.append(local_url)
     return [{'urls': [u]} for u in urls]
+
+  def p2p_turn_allow_loopback(self):
+    if not is_loopback(self.bind):
+      return False
+    pub = (self.public_url or '').strip()
+    if not pub:
+      return True
+    host = (urlsplit(pub).hostname or '').strip()
+    return bool(host) and is_loopback(host)
+
+  def p2p_turn_configured_any(self):
+    return bool(
+      (self.p2p_turn_urls or '').strip()
+      or (self.p2p_turn_secret_file or '').strip()
+      or (self.p2p_turn_shared_secret or '')
+      or (self.p2p_turn_relay_ips or '').strip()
+    )
+
+  def p2p_turn_secret_bytes(self):
+    """Load validated >=32-byte TURN shared secret bytes, or None when TURN is unconfigured."""
+    has_file = bool((self.p2p_turn_secret_file or '').strip())
+    has_env = bool(self.p2p_turn_shared_secret)
+    if has_file and has_env:
+      raise ValueError('set either LYRA_P2P_TURN_SECRET_FILE or LYRA_P2P_TURN_SHARED_SECRET, not both')
+    if has_file:
+      p = Path(self.p2p_turn_secret_file).expanduser()
+      try:
+        st = os.stat(p)
+      except OSError as exc:
+        raise ValueError(f'LYRA_P2P_TURN_SECRET_FILE is unreadable: {exc.strerror or exc}') from None
+      if not stat.S_ISREG(st.st_mode):
+        raise ValueError('LYRA_P2P_TURN_SECRET_FILE must be a regular file')
+      if os.name == 'posix' and (stat.S_IMODE(st.st_mode) & 0o077):
+        raise ValueError('LYRA_P2P_TURN_SECRET_FILE must not be group- or world-accessible (use chmod 600)')
+      try:
+        raw = p.read_text(encoding='utf-8')
+      except (OSError, UnicodeDecodeError):
+        raise ValueError('LYRA_P2P_TURN_SECRET_FILE must contain valid UTF-8') from None
+      secret = raw.rstrip('\r\n')
+    elif has_env:
+      if not self.p2p_turn_allow_loopback():
+        raise ValueError(
+          'LYRA_P2P_TURN_SHARED_SECRET is only permitted on loopback binds; '
+          'use a mode-0600 LYRA_P2P_TURN_SECRET_FILE off loopback'
+        )
+      secret = self.p2p_turn_shared_secret
+    else:
+      return None
+    if not secret or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in secret):
+      raise ValueError('TURN shared secret must be a single non-empty token without whitespace or control characters')
+    encoded = secret.encode('utf-8')
+    if len(encoded) < TURN_SECRET_MIN_BYTES:
+      raise ValueError(f'TURN shared secret must be at least {TURN_SECRET_MIN_BYTES} bytes')
+    return encoded
+
+  def p2p_turn_enabled(self):
+    """Return True only when TURN URLs, relay IPs, and >=32-byte secret are all configured and valid."""
+    if not self.p2p_turn_configured_any():
+      return False
+    try:
+      urls = parse_p2p_turn_urls(self.p2p_turn_urls)
+      ips = parse_p2p_turn_relay_ips(self.p2p_turn_relay_ips, allow_loopback=self.p2p_turn_allow_loopback())
+      sec = self.p2p_turn_secret_bytes()
+    except ValueError:
+      return False
+    return bool(urls and ips and sec)
+
+  def p2p_turn_relay_ip_set(self):
+    if not (self.p2p_turn_relay_ips or '').strip():
+      return ()
+    return parse_p2p_turn_relay_ips(self.p2p_turn_relay_ips, allow_loopback=self.p2p_turn_allow_loopback())
+
+  def p2p_turn_url_list(self):
+    if not (self.p2p_turn_urls or '').strip():
+      return []
+    return parse_p2p_turn_urls(self.p2p_turn_urls)
 
 
 _INT_FIELDS = {f.name for f in fields(Settings) if f.type in (int, 'int')}
@@ -565,6 +839,46 @@ def validate(s):
       _validate_host_token(s.p2p_stun_public_host, label='LYRA_P2P_STUN_PUBLIC_HOST')
     except ValueError as exc:
       problems.append(str(exc))
+  if not (1024 <= s.p2p_turn_relay_port_min <= s.p2p_turn_relay_port_max <= 65535):
+    problems.append('LYRA_P2P_TURN_RELAY_PORT_MIN/MAX must satisfy 1024 <= min <= max <= 65535')
+  if not (64_000 <= s.p2p_turn_r_min_bps <= 100_000_000):
+    problems.append('LYRA_P2P_TURN_R_MIN_BPS must be between 64000 and 100000000')
+  if min(
+      s.p2p_turn_max_active_per_viewer, s.p2p_turn_max_active_per_asset, s.p2p_turn_max_active_org,
+      s.p2p_turn_max_mints_per_viewer_per_hour, s.p2p_turn_max_fallbacks_org_per_day,
+  ) <= 0:
+    problems.append('LYRA_P2P_TURN_* quota caps must be positive integers')
+  if s.p2p_turn_configured_any():
+    turn_urls = []
+    turn_ips = ()
+    turn_sec = None
+    if not (s.p2p_turn_urls or '').strip():
+      problems.append('LYRA_P2P_TURN_URLS is required when TURN fallback is configured')
+    else:
+      try:
+        turn_urls = parse_p2p_turn_urls(s.p2p_turn_urls)
+      except ValueError as exc:
+        problems.append(f'LYRA_P2P_TURN_URLS: {exc}')
+      else:
+        if not turn_urls:
+          problems.append('LYRA_P2P_TURN_URLS must contain at least one turn: or turns: URL')
+    if not (s.p2p_turn_relay_ips or '').strip():
+      problems.append('LYRA_P2P_TURN_RELAY_IPS is required when TURN fallback is configured')
+    else:
+      try:
+        turn_ips = parse_p2p_turn_relay_ips(s.p2p_turn_relay_ips, allow_loopback=s.p2p_turn_allow_loopback())
+      except ValueError as exc:
+        problems.append(f'LYRA_P2P_TURN_RELAY_IPS: {exc}')
+      else:
+        if not turn_ips:
+          problems.append('LYRA_P2P_TURN_RELAY_IPS must contain at least one valid relay IP')
+    try:
+      turn_sec = s.p2p_turn_secret_bytes()
+    except ValueError as exc:
+      problems.append(str(exc))
+    else:
+      if turn_sec is None:
+        problems.append('LYRA_P2P_TURN_SECRET_FILE or LYRA_P2P_TURN_SHARED_SECRET is required when TURN fallback is configured')
   if not hasattr(hashlib, 'scrypt'):
     problems.append(
       "Python's hashlib lacks scrypt (common with Apple's LibreSSL /usr/bin/python3 on macOS); "

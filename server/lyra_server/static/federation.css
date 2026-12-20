@@ -47,9 +47,11 @@
 .fed-swatch { width: 26px; height: 26px; min-height: 26px; padding: 0; border-radius: 50%; border: 2px solid transparent; cursor: pointer; }
 .fed-swatch[aria-pressed="true"] { border-color: var(--text); box-shadow: 0 0 0 2px var(--card); }
 .fed-icons { display: flex; flex-wrap: wrap; gap: .3rem; align-items: center; }
-.fed-icon-btn { min-width: 30px; height: 30px; min-height: 30px; padding: 0 .45rem; border-radius: 7px; border: 1px solid var(--line);
-  background: var(--bg-2); color: var(--text); cursor: pointer; }
-.fed-icon-btn[aria-pressed="true"] { border-color: var(--accent); background: var(--info-wash); color: var(--accent); }
+.fed-icon-btn { min-width: 30px; height: 30px; min-height: 30px; padding: 0 .45rem;
+  --ctl-bg: var(--bg-2); --ctl-bd: var(--line); --ctl-r: 7px; border-radius: 7px;
+  border: 1px solid var(--ctl-host-bd, var(--ctl-bd)); background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--text); cursor: pointer; }
+.fed-icon-btn[aria-pressed="true"] { --ctl-bd: var(--accent); --ctl-bg: var(--info-wash);
+  border-color: var(--ctl-host-bd, var(--ctl-bd)); background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--accent); }
 
 /* Sidebar extension in Chats & shared org headers in unified Projects */
 .fed-monogram.is-xs { width: 16px; height: 16px; border-radius: 4px; font-size: .56rem; }
@@ -98,6 +100,7 @@
    (monogram, name, the account it is signed in as) leads its subtitle. Task strip, pinned bar and search are Home's. */
 .ext-thread-head { background: var(--card); min-width: 0; }
 .ext-org-line .fed-monogram { display: inline-grid; vertical-align: -3px; }
+.ext-org-name { color: var(--text); font-weight: 600; }
 .ext-back-btn { display: none; }
 @media (max-width: 1199px) { .ext-back-btn { display: inline-flex; align-items: center; } }
 .ext-pinned-bar.is-error { gap: .6rem; }
@@ -116,12 +119,13 @@
 .ext-msg-list { display: flex; flex-direction: column; gap: .7rem; }
 .ext-thread-scroll .image-strip img { cursor: pointer; }
 
-.ext-new-pill { position: sticky; bottom: .6rem; align-self: center; z-index: 4; padding: .35rem .85rem; border-radius: var(--r-pill);
-  border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text); font-size: .8rem; font-weight: 600; box-shadow: var(--shadow-float); }
+.ext-new-pill { position: sticky; bottom: .6rem; align-self: center; z-index: 4; padding: .35rem .85rem;
+  --ctl-bg: var(--accent); --ctl-bd: var(--accent); --ctl-r: var(--r-pill); border-radius: var(--r-pill);
+  border: 1px solid var(--ctl-host-bd, var(--ctl-bd)); background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--accent-text); font-size: .8rem; font-weight: 600; box-shadow: var(--shadow-float); }
 
 /* Task #335: the joined-org composer uses the local .composer, .reply-to, .mention-pop and .composer-row rules; only
    what the local rules key to #compose-send is repeated here for its Send button. */
-.ext-composer .composer-right .primary { border-radius: var(--r-pill); padding-left: 1.1rem; padding-right: 1.1rem; }
+.ext-composer .composer-right .primary { --ctl-r: var(--r-pill); border-radius: var(--r-pill); padding-left: 1.1rem; padding-right: 1.1rem; }
 .ext-warn-banner { font-size: .8rem; padding: .3rem .55rem; border-radius: 7px; background: var(--warn-wash); color: var(--warn); }
 .ext-composer > .error { margin: 0; }
 .ext-composer { grid-template-columns: minmax(0, 1fr); }
@@ -131,8 +135,11 @@
   .ext-composer .composer-right .primary { padding-left: .95rem; padding-right: .95rem; }
 }
 @media (width < 640px) {
-  .ext-composer .composer-right .primary { position: relative; min-height: 34px; padding: 0 1rem; font-size: .9rem; }
-  .ext-composer .composer-right .primary::after { content: ""; position: absolute; inset: -6px 0; }
+  .ext-composer .composer-right .primary.ctl-face { padding: 5px 1rem; font-size: .9rem; }
+  .ext-new-pill.ctl-face { position: sticky; border: 0 solid transparent; box-shadow: none; }
+  .ext-new-pill.ctl-face::before { box-shadow: var(--shadow-float); }
+  .fed-edit-memo-btn.icon-btn.ctl-face.is-icon { width: var(--ctl-hit); min-width: var(--ctl-hit); height: var(--ctl-hit); min-height: var(--ctl-hit); }
+  .fed-icon-btn.ctl-face { min-height: var(--ctl-hit); height: auto; border: 0 solid transparent; }
 }
 
 /* Task #341: files go straight to the remote org. The strip, chips and paperclip reuse Home's rules. */
@@ -181,15 +188,17 @@ html[data-kb-fit="minimal"] .ext-thread-head { display: none; }
   .fed-join-form .fed-form-actions button[type="submit"] { width: 100%; }
 }
 @media (pointer: coarse), (max-width: 959px) {
-  .fed-edit-memo-btn.icon-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
-  .fed-org-card-foot button,
-  .fed-org-inline-form button,
   .fed-org-inline-form input:not([type="checkbox"]),
-  .fed-join-form button,
   .fed-join-form input:not([type="checkbox"]),
-  .fed-toggle-join-btn,
   .fed-check-stack label.check,
   .ext-org-group-toggle,
   .ext-offline-toggle,
   .fed-proj-org-toggle { min-height: 44px; }
+}
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
+  .fed-edit-memo-btn.icon-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+  .fed-org-card-foot button,
+  .fed-org-inline-form button,
+  .fed-join-form button,
+  .fed-toggle-join-btn { min-height: 44px; }
 }

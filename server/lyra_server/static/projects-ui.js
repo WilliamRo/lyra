@@ -227,7 +227,7 @@ function projectsFocusRestore(root, mark) {
 // A disabled one says why in its tooltip.
 function addButton(label, onclick, disabledWhy) {
   if (isGuest()) return null;
-  return h('button', { type: 'button', class: 'add-btn', 'aria-label': label, 'data-tip': disabledWhy || label,
+  return h('button', { type: 'button', class: 'add-btn ctl-face is-icon', 'aria-label': label, 'data-tip': disabledWhy || label,
     disabled: !!disabledWhy, onclick }, icon('plus', 18));
 }
 
@@ -272,13 +272,13 @@ function projectTaskPager(project, filter, page, pages, total, ctx) {
     const forward = next > page, label = forward ? 'Next' : 'Previous', key = forward ? 'next' : 'prev';
     const arrow = icon(forward ? 'chevron' : 'back', 16);
     const words = h('span', { class: 'task-pager-step-text', text: label });
-    return h('button', { type: 'button', class: 'filter task-pager-step',
+    return h('button', { type: 'button', class: 'filter task-pager-step ctl-face',
       disabled: next < 1 || next > pages, 'aria-label': label + ' page', 'data-task-page-control': key,
       'data-pager-dir': key, 'data-tip': mqFineDesktop.matches ? label + ' page (' + (forward ? 'D' : 'A') + ')' : null,
       onclick: () => change(next, key) }, ...(forward ? [words, arrow] : [arrow, words]));
   }
   const numbers = B.pagerSlots(page, pages).map(n => n
-    ? h('button', { type: 'button', class: 'filter task-pager-num', 'aria-label': 'Page ' + n,
+    ? h('button', { type: 'button', class: 'filter task-pager-num ctl-face', 'aria-label': 'Page ' + n,
         'aria-current': n === page ? 'page' : null, 'data-task-page-control': n, text: n, onclick: () => change(n, String(n)) })
     : h('span', { class: 'task-pager-gap', 'aria-hidden': 'true', text: '…' }));
   const pick = h('select', { 'aria-label': 'Page', onchange: ev => change(Number(ev.target.value), 'pick') },
@@ -387,7 +387,7 @@ function openProjectGuests(project, guests, anchor, focus = true) {
     h('div', { class: 'pinned-pop-head' },
       h('h3', { id: 'project-guests-title', class: 'pinned-pop-title', text: 'Project guests' }),
       h('span', { class: 'pinned-pop-meta muted tnum', text: String(guests.length) }),
-      h('button', { type: 'button', class: 'icon-btn pinned-pop-close', 'aria-label': 'Close',
+      h('button', { type: 'button', class: 'icon-btn pinned-pop-close ctl-face is-icon', 'aria-label': 'Close',
         onclick: () => closeProjectGuests(true) }, icon('close', 15))),
     h('ul', { class: 'pg-list' }, guests.map(({ person, access }) => {
       const label = person.display_name || person.handle || 'Guest';
@@ -399,7 +399,7 @@ function openProjectGuests(project, guests, anchor, focus = true) {
             h('span', { class: 'pill pg-access', text: access })),
           person.handle ? h('span', { class: 'pg-handle muted', text: '@' + person.handle }) : null),
         h('span', { class: 'pg-actions' }, (() => {
-          const act = (kind, text, fn) => h('button', { type: 'button', class: 'quiet', 'data-act': kind,
+          const act = (kind, text, fn) => h('button', { type: 'button', class: 'quiet ctl-face', 'data-act': kind,
             'aria-label': `${text} ${label}`, onclick: fn }, text);
           return [
             act('message', 'Message', () => { closeProjectGuests(false); openWithHuman(person); }),
@@ -548,7 +548,7 @@ function paintProjects(passive = false) {
   } else {
     list.append(
       h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter projects by status' },
-        [['all', 'All']].concat(PROJECT_STATES).map(([k, label]) => h('button', { type: 'button', class: 'filter',
+        [['all', 'All']].concat(PROJECT_STATES).map(([k, label]) => h('button', { type: 'button', class: 'filter ctl-face',
           'aria-pressed': String(filter === k), onclick: () => { S.view.projectStatusFilter = k; S.projectsPage = 1; saveView(); renderProjects(); } }, label))));
     const shown = projects.filter((proj) => filter === 'all' || proj.status === filter);
     const pagedProjects = B.paginate(shown, S.projectsPage || 1, B.LIST_PAGE_SIZE);
@@ -664,7 +664,7 @@ function renderProjectDetail(p, detail, ctx) {
   const frag = document.createDocumentFragment();
   frag.append(h('div', { class: 'proj-head' },
     h('div', { class: 'proj-head-top' },
-      h('button', { type: 'button', class: 'proj-back conv-back quiet', 'aria-label': 'Back to projects',
+      h('button', { type: 'button', class: 'proj-back conv-back quiet ctl-face is-icon', 'aria-label': 'Back to projects',
         onclick: () => {
           if (ctx?.onBackToList) { ctx.onBackToList(); return; }
           S.view.projectView = 'list'; saveView(); renderTabs(); trackRecentView();
@@ -672,7 +672,7 @@ function renderProjectDetail(p, detail, ctx) {
       projAv, h('h2', { class: 'pane-title', text: p.name }), orgBadge, projectPill(p.status),
       chatButton(p.conversation_id, `${p.name} project`, joinedChatOpts(ctx, p.conversation_id, 'ghost', 'Project chat')),
       joined || (isGuest() && p.access === 'task') ? null : favorites.button('project', p.id, p.name),
-      readOnly ? null : h('button', { type: 'button', class: 'ghost', 'data-focus': 'edit-project-' + p.id, onclick: ev => { ev.currentTarget.focus(); openProjectDialog(p); } }, 'Edit project')),
+      readOnly ? null : h('button', { type: 'button', class: 'ghost ctl-face', 'data-focus': 'edit-project-' + p.id, onclick: ev => { ev.currentTarget.focus(); openProjectDialog(p); } }, 'Edit project')),
     guestTaskNote(p, joined), descNode,
     h('div', { class: 'people' },
       h('span', { class: 'project-manager' }, p.pm ? 'Manager' : null, projectManager(p.pm, avFn)),
@@ -684,7 +684,7 @@ function renderProjectDetail(p, detail, ctx) {
           avatar(humans.owner, 'xs', { status: null }),
           h('span', { class: 'person-name', text: humans.owner.display_name }))) : null,
       humans.guests.length ? h('button', {
-        type: 'button', class: 'project-guests-btn',
+        type: 'button', class: 'project-guests-btn ctl-face',
         'aria-haspopup': 'dialog', 'aria-controls': 'project-guests-popover',
         'aria-expanded': String(!!(pgState && pgState.pid === p.id)),
         'data-project-id': String(p.id),
@@ -704,7 +704,7 @@ function renderProjectDetail(p, detail, ctx) {
   if (!joined && S.role === 'owner') frag.append(lazyProjectMemorySection(p));
   frag.append(h('div', { class: 'proj-toolbar' },
     h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter tasks by status' },
-      [['all', 'All']].concat(TASK_STATES).map(([k, label]) => h('button', { type: 'button', class: 'filter',
+      [['all', 'All']].concat(TASK_STATES).map(([k, label]) => h('button', { type: 'button', class: 'filter ctl-face',
         'aria-pressed': String(tf === k), 'data-task-filter': k,
         onclick: () => {
           if (ctx?.onTaskStatusFilter) { ctx.onTaskStatusFilter(k); return; }
@@ -727,7 +727,7 @@ function renderProjectDetail(p, detail, ctx) {
   const list = h('div', { class: 'tasks' });
   // A joined project's detail is read from its org (Task #353); Retry reads it again there.
   if (detail?.error) list.append(h('p', { class: 'muted' }, detail.error + ' ',
-    h('button', { type: 'button', class: 'quiet', onclick: () => {
+    h('button', { type: 'button', class: 'quiet ctl-face', onclick: () => {
       if (joined) ctx.onRetryDetail?.(); else projectDetails = null;
       renderProjects();
     } }, 'Retry')));
@@ -752,7 +752,7 @@ function renderProjectDetail(p, detail, ctx) {
         chatButton(t.conversation_id, `${t.title} ${thread ? 'thread' : 'task'}`, joinedChatOpts(ctx, t.conversation_id, 'icon-btn task-chat')),
         statusSel,
         historyButton(p, t, ctx),
-        readOnly ? null : h('button', { type: 'button', class: 'quiet', 'data-focus': 'edit-task-' + t.id, onclick: ev => { ev.currentTarget.focus(); openTaskDialog(p, t); } }, 'Edit')),
+        readOnly ? null : h('button', { type: 'button', class: 'quiet ctl-face', 'data-focus': 'edit-task-' + t.id, onclick: ev => { ev.currentTarget.focus(); openTaskDialog(p, t); } }, 'Edit')),
       currentWorkLine(t, ctx),
       t.description || (!thread && t.status === 'blocked' && t.blocked_reason) ? h('span', { class: 'task-desc' },
         !thread && t.status === 'blocked' && t.blocked_reason ? h('span', { class: 'task-blocked', text: `Blocked: ${t.blocked_reason}` }) : null,
@@ -1394,7 +1394,7 @@ function historyButton(p, t, ctx) {
   ctx = asCtx(ctx);
   if (ctx?.onOpenHistory && t.conversation_id == null) return null;
   const b = B.historyButton(t.history_count, t.title);
-  return h('button', { type: 'button', class: 'quiet task-history', 'data-act': 'history', 'aria-label': b.label,
+  return h('button', { type: 'button', class: 'quiet task-history ctl-face', 'data-act': 'history', 'aria-label': b.label,
     'data-tip': b.label, onclick: () => (ctx?.onOpenHistory ? ctx.onOpenHistory(p, t) : openTaskHistory(p, t)) },
   h('span', { text: 'History' }), b.count ? h('span', { class: 'count-badge is-muted tnum', 'aria-hidden': 'true', text: String(b.count) }) : null);
 }
@@ -1553,7 +1553,7 @@ async function showTaskConflict(seq, notice = '') {
     } else {
       const prefix = notice ? 'Converted to Task, and the latest version could not be loaded' : 'This task changed elsewhere and the latest version could not be loaded';
       taskError(`${prefix}: ${e.message} `);
-      $('tf-error').append(h('button', { type: 'button', class: 'ghost', text: 'Retry', onclick: () => {
+      $('tf-error').append(h('button', { type: 'button', class: 'ghost ctl-face', text: 'Retry', onclick: () => {
         if (seq === taskDialogSeq && $('task-dialog').open) showTaskConflict(seq, notice);
       }}));
       restoreFocus($('tf-error').querySelector('button'));
@@ -1720,7 +1720,7 @@ function runConvertTaskFlow(current, taskOrIntent, opener) {
       ? `This item is already a Task (${taskStatusLabel(latest)}). Close to review the latest state before taking another action.`
       : `This item is already a Thread ∞ (${taskStatusLabel(latest)}). Close to review the latest state before taking another action.`;
     clear($('tcd-body')).append(h('p', { class: 'tf-convert-note', text: msg }));
-    const closeBtn = h('button', { type: 'button', class: 'primary', text: 'Close', onclick: () => dlg.close() });
+    const closeBtn = h('button', { type: 'button', class: 'primary ctl-face', text: 'Close', onclick: () => dlg.close() });
     clear($('tcd-actions')).append(closeBtn);
     closeBtn.focus({ preventScroll: true });
   }
@@ -1794,9 +1794,9 @@ function runConvertTaskFlow(current, taskOrIntent, opener) {
       $('tcd-error').textContent = e.status === 403 ? 'You do not have permission to convert this item.' : e.message;
       if (!btn) {
         clear($('tcd-body')).append(h('p', { class: 'muted', text: 'Conversion did not complete.' }));
-        const closeBtn = h('button', { type: 'button', class: 'ghost', text: 'Close', onclick: () => dlg.close() });
+        const closeBtn = h('button', { type: 'button', class: 'ghost ctl-face', text: 'Close', onclick: () => dlg.close() });
         const retryBtn = e.status !== 403 && e.status !== 404
-          ? h('button', { type: 'button', class: 'primary', text: 'Retry', onclick: () => loadDetail(null, { fromRetry: true }) })
+          ? h('button', { type: 'button', class: 'primary ctl-face', text: 'Retry', onclick: () => loadDetail(null, { fromRetry: true }) })
           : null;
         clear($('tcd-actions')).append(...[retryBtn, closeBtn].filter(Boolean));
         (retryBtn || closeBtn).focus({ preventScroll: true });
@@ -1824,7 +1824,7 @@ function runConvertTaskFlow(current, taskOrIntent, opener) {
     $('tcd-title').textContent = sourceKind === 'thread' ? `Convert Thread #${sourceId} to Task` : `Convert Task #${sourceId} to Thread ∞`;
     $('tcd-error').textContent = '';
     clear($('tcd-body')).append(h('p', { class: 'muted', text: 'Loading details…' }));
-    const cancelBtn = h('button', { type: 'button', class: 'ghost', text: 'Cancel', onclick: () => dlg.close() });
+    const cancelBtn = h('button', { type: 'button', class: 'ghost ctl-face', text: 'Cancel', onclick: () => dlg.close() });
     clear($('tcd-actions')).append(cancelBtn);
     if (!dlg.open) dlg.showModal();
     cancelBtn.focus({ preventScroll: true });
@@ -1839,9 +1839,9 @@ function runConvertTaskFlow(current, taskOrIntent, opener) {
       $('tcd-error').textContent = e.status === 403
         ? 'You do not have permission to convert this item.'
         : `Could not load details: ${e.message}`;
-      const closeBtn = h('button', { type: 'button', class: 'ghost', text: 'Close', onclick: () => dlg.close() });
+      const closeBtn = h('button', { type: 'button', class: 'ghost ctl-face', text: 'Close', onclick: () => dlg.close() });
       const retryBtn = e.status !== 403 && e.status !== 404
-        ? h('button', { type: 'button', class: 'primary', text: 'Retry', onclick: () => loadDetail(bannerMsg, { fromRetry: true }) })
+        ? h('button', { type: 'button', class: 'primary ctl-face', text: 'Retry', onclick: () => loadDetail(bannerMsg, { fromRetry: true }) })
         : null;
       clear($('tcd-actions')).append(...[retryBtn, closeBtn].filter(Boolean));
       (retryBtn || closeBtn).focus({ preventScroll: true });
@@ -1894,7 +1894,7 @@ function runConvertTaskFlow(current, taskOrIntent, opener) {
       const shift = B.isActiveTask(full) !== (nextStatus === 'open');
       if (!effectiveBanner && !active.any && !shift) {
         bodyEl.append(h('p', { class: 'muted', text: 'Converting to Thread ∞…' }));
-        actionsEl.append(h('button', { type: 'button', class: 'ghost', text: 'Cancel', onclick: () => dlg.close() }));
+        actionsEl.append(h('button', { type: 'button', class: 'ghost ctl-face', text: 'Cancel', onclick: () => dlg.close() }));
         await submitConvert({ kind: 'thread', status: nextStatus, expected_version: full.version }, full, null, false);
         return;
       }
@@ -1911,11 +1911,11 @@ function runConvertTaskFlow(current, taskOrIntent, opener) {
         h('p', { text: `Target status: ${nextStatus === 'open' ? 'Open' : 'Closed'}. Priority, blocked reason, and idle reminders are saved for restore. Existing replies finish uninterrupted.` }),
         items.length ? h('ul', { class: 'tf-convert-list' }, items.map((t) => h('li', { text: t }))) : null,
       ].filter(Boolean));
-      const confirmBtn = h('button', { type: 'button', class: 'primary', text: 'Convert to Thread ∞',
+      const confirmBtn = h('button', { type: 'button', class: 'primary ctl-face', text: 'Convert to Thread ∞',
         onclick: (ev) => submitConvert({ kind: 'thread', status: nextStatus, expected_version: full.version }, full, ev.currentTarget, active.liveReply) });
       actionsEl.append(...[
-        h('button', { type: 'button', class: 'ghost', text: 'Cancel', onclick: () => dlg.close() }),
-        project ? h('button', { type: 'button', class: 'ghost', text: 'Edit first…', onclick: () => {
+        h('button', { type: 'button', class: 'ghost ctl-face', text: 'Cancel', onclick: () => dlg.close() }),
+        project ? h('button', { type: 'button', class: 'ghost ctl-face', text: 'Edit first…', onclick: () => {
           dlg.close();
           openTaskDialog(project, full, { kind: 'thread' });
         } }) : null,
@@ -1935,12 +1935,12 @@ function runConvertTaskFlow(current, taskOrIntent, opener) {
       }
       $('tcd-title').textContent = `Convert Thread #${full.id} to Task`;
       bodyEl.append(h('p', { text: 'This Thread was created directly and has no saved Task settings. Use Edit first… to choose Task fields and save.' }));
-      const editBtn = project ? h('button', { type: 'button', class: 'primary', text: 'Edit first…', onclick: () => {
+      const editBtn = project ? h('button', { type: 'button', class: 'primary ctl-face', text: 'Edit first…', onclick: () => {
         dlg.close();
         openTaskDialog(project, full, { kind: 'task' });
       } }) : null;
       actionsEl.append(...[
-        h('button', { type: 'button', class: 'ghost', text: 'Cancel', onclick: () => dlg.close() }),
+        h('button', { type: 'button', class: 'ghost ctl-face', text: 'Cancel', onclick: () => dlg.close() }),
         editBtn,
       ].filter(Boolean));
       (editBtn || actionsEl.firstChild).focus({ preventScroll: true });
@@ -1967,11 +1967,11 @@ function runConvertTaskFlow(current, taskOrIntent, opener) {
       h('p', { text: 'No stale worker handoff is re-attached. Existing replies finish uninterrupted.' }),
       items.length ? h('ul', { class: 'tf-convert-list' }, items.map((t) => h('li', { text: t }))) : null,
     ].filter(Boolean));
-    const confirmBtn = h('button', { type: 'button', class: 'primary', text: 'Convert to Task',
+    const confirmBtn = h('button', { type: 'button', class: 'primary ctl-face', text: 'Convert to Task',
       onclick: (ev) => submitConvert({ kind: 'task', expected_version: full.version }, full, ev.currentTarget, active.liveReply) });
     actionsEl.append(...[
-      h('button', { type: 'button', class: 'ghost', text: 'Cancel', onclick: () => dlg.close() }),
-      project ? h('button', { type: 'button', class: 'ghost', text: 'Edit first…', onclick: () => {
+      h('button', { type: 'button', class: 'ghost ctl-face', text: 'Cancel', onclick: () => dlg.close() }),
+      project ? h('button', { type: 'button', class: 'ghost ctl-face', text: 'Edit first…', onclick: () => {
         dlg.close();
         openTaskDialog(project, full, { kind: 'task' });
       } }) : null,

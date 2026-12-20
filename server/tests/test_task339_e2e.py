@@ -995,7 +995,7 @@ class Task339E2E(unittest.TestCase):
     }}))()""")
     self.assertEqual(guest_chats, {'closedInProjHidden': True, 'sharedClosedHidden': True, 'sharedOpenShown': True})
     cg.eval(f"openConv({th_shared_open['conversation_id']}, {{user:true}})")
-    cg.wait_for(f"S.msgsConvId === {th_shared_open['conversation_id']} && !!document.querySelector('#conv-header .task-badge-static.is-thread')", timeout=8)
+    cg.wait_for(f"S.msgsConvId === {th_shared_open['conversation_id']} && !!document.querySelector('#conv-header .conv-face-btn.is-badge-face .task-badge.is-thread')", timeout=8)
     self.assertFalse(cg.eval("!!document.querySelector('#conv-header .task-badge-btn') || !!document.querySelector('#conv-header .chat-edit')"))
     cg.eval("document.querySelector('.tab[data-tab=\"projects\"]').click()")
     cg.wait_for(f"!!document.querySelector('.proj-card[data-project-id=\"{other_pid}\"]')", timeout=8)
@@ -1169,7 +1169,10 @@ class Task339E2E(unittest.TestCase):
         return orig(url, opts);
       }};
     }})()""")
-    self.click(c, '#conv-header .chat-edit')
+    c.wait_for("!!document.querySelector('#conv-header .task-badge-btn')", timeout=8)
+    c.eval("""document.querySelector('#conv-header .task-badge-btn').dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true })); true""")
+    c.wait_for("!$('conv-overflow-menu').hidden && !!document.querySelector('#conv-overflow-menu [data-act=\"edit\"]')", timeout=5)
+    self.click(c, '#conv-overflow-menu [data-act="edit"]')
     c.wait_for("$('task-dialog').open && $('tf-title').value === 'Direct created thread' && $('tf-kind').value === 'thread' && $('tf-priority-wrap').hidden", timeout=4)
     c.eval("$('tf-title').value = 'Edited thread title'")
     proxy.qa.fail_held  # confirm attribute access safe; advance upstream version externally to induce 409.
@@ -1624,8 +1627,10 @@ class Task339E2E(unittest.TestCase):
     path = f"/api/v1/tasks/{t['id']}"
     c = self._open_owner(proxy)
     c.eval(f"openConv({t['conversation_id']}, {{user:true}})")
-    c.wait_for(f"S.msgsConvId === {t['conversation_id']} && !!document.querySelector('#conv-header .chat-edit')", timeout=8)
-    self.click(c, '#conv-header .chat-edit')
+    c.wait_for(f"S.msgsConvId === {t['conversation_id']} && !!document.querySelector('#conv-header .task-badge-btn')", timeout=8)
+    c.eval("""document.querySelector('#conv-header .task-badge-btn').dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true })); true""")
+    c.wait_for("!$('conv-overflow-menu').hidden && !!document.querySelector('#conv-overflow-menu [data-act=\"edit\"]')", timeout=5)
+    self.click(c, '#conv-overflow-menu [data-act="edit"]')
     c.wait_for("$('task-dialog').open && !$('tf-submit').disabled", timeout=8)
     c.eval("$('tf-kind').value = 'thread'; $('tf-kind').dispatchEvent(new Event('change', {bubbles:true}));")
     c.wait_for("!!$('tf-convert-confirm') && !$('tf-convert-confirm').checked", timeout=4)

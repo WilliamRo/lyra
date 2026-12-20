@@ -22,12 +22,13 @@ from .widgets import GZIP_LIMIT, HTML_LIMIT, bundle_path, checked_html
 
 
 TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 'connector_host_config', 'conversations',
-          'conversation_members', 'messages', 'message_mentions', 'message_deliveries', 'delivery_attempts', 'reactions',
+          'conversation_members', 'messages', 'message_compact_meta', 'message_mentions', 'message_deliveries', 'delivery_attempts', 'reactions',
           'widget_bundles', 'widget_uploads', 'widget_states', 'widget_bot_tokens', 'widget_private_states',
           'widget_actions', 'widget_chat_messages', 'widget_chat_receipts', 'widget_collaborators',
           'widget_state_audit', 'widget_bot_checkpoints', 'widget_bot_wakes', 'widget_bot_events',
           'widget_audio_assets', 'atrium_folders', 'atrium_items', 'atrium_audit',
-          'events', 'attachments', 'message_attachments', 'conversation_reads', 'message_progress',
+          'atrium_custom_icons', 'atrium_icon_audit',
+          'events', 'attachments', 'message_attachments', 'widget_attachments', 'widget_names', 'conversation_reads', 'message_progress',
           'delivery_progress', 'projects', 'project_members', 'tasks', 'task_assignees', 'task_restore_settings',
           'host_aliases', 'agent_controls', 'infra_nodes', 'task_history', 'task_gantt_corrections', 'agent_model_config', 'role_badges',
           'guest_tokens', 'guest_shell_origins', 'guest_invites', 'guest_projects', 'guest_tasks',
@@ -39,7 +40,8 @@ TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 
           'policy_hooks', 'policy_hook_audit', 'policy_wait_dismissals', 'mcp_read_all_audit',
           'mcp_event_subscriptions', 'mcp_event_outbox', 'ci_reporters', 'ci_runs',
           'usage_ledger', 'price_overrides', 'billing_reconciliations', 'pool_currencies', 'pool_caps',
-          'rate_cards', 'billing_adjustments', 'skills', 'skill_revisions', 'skill_reads', 'saved_guest_orgs')
+          'rate_cards', 'billing_adjustments', 'skills', 'skill_revisions', 'skill_reads', 'saved_guest_orgs',
+          'atrium_remote_items')
 
 
 def row_counts(path):
@@ -97,6 +99,33 @@ def _check_avatar(name, data):
   hashed = AVATAR_HASHED_RE.fullmatch(name)
   if hashed and hashlib.sha256(data).hexdigest()[:16] != hashed.group(1):
     raise ValueError('avatar backup checksum mismatch')
+
+
+ATRIUM_ICON_SHA_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
+def _atrium_icon_rows(conn):
+  if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='atrium_custom_icons'").fetchone():
+    return list(conn.execute('SELECT sha256, storage_relpath FROM atrium_custom_icons ORDER BY id'))
+  return []
+
+
+def _check_atrium_icon(sha, data):
+  if not isinstance(sha, str) or not ATRIUM_ICON_SHA_RE.fullmatch(sha):
+    raise ValueError('invalid atrium icon digest in backup')
+  if not (isinstance(data, (bytes, bytearray)) and data[:4] == b'RIFF' and data[8:12] == b'WEBP'):
+    raise ValueError('atrium icon backup is not a WebP image')
+  if hashlib.sha256(data).hexdigest() != sha:
+    raise ValueError('atrium icon backup checksum mismatch')
+
+
+def _atrium_icon_path(root, sha, rel):
+  expected = f'{sha[:2]}/{sha}.webp'
+  if not ATRIUM_ICON_SHA_RE.fullmatch(sha or '') or rel != expected:
+    raise ValueError('invalid atrium icon storage path in backup')
+  path = (root / expected).resolve()
+  path.relative_to(root.resolve())
+  return path
 
 
 def _verify(data, digest):
@@ -196,6 +225,8 @@ def backup(db_path, out=None, keep=14):
       dst.execute('CREATE TABLE backup_image_bytes (id INTEGER PRIMARY KEY, content BLOB NOT NULL)')
       _pack_widgets(dst, db_path.parent / 'attachments', widget_temp)
       assets = list(_assets(dst))
+      # Only message_attachments are immutable; widget-only attachments may be unbound/swept
+      # concurrently, so keep them outside `bound` and copy them while holding BEGIN IMMEDIATE.
       bound = {r[0] for r in dst.execute('SELECT attachment_id FROM message_attachments')} if assets else set()
       def pack(aid, rel, digest):
         data = _asset_path(db_path.parent / 'attachments', rel).read_bytes()
@@ -204,6 +235,17 @@ def backup(db_path, out=None, keep=14):
       for asset in assets:
         if asset[0] not in bound:
           pack(*asset)
+      # Pack custom Atrium icons while holding BEGIN IMMEDIATE so concurrent deletes cannot race.
+      icon_rows = _atrium_icon_rows(dst)
+      if icon_rows:
+        dst.execute('CREATE TABLE backup_atrium_icon_bytes (sha256 TEXT PRIMARY KEY, content BLOB NOT NULL)')
+        icons_root = db_path.parent / 'atrium_icons'
+        for sha, rel in icon_rows:
+          path = _atrium_icon_path(icons_root, sha, rel)
+          if path.is_file():
+            data = path.read_bytes()
+            _check_atrium_icon(sha, data)
+            dst.execute('INSERT INTO backup_atrium_icon_bytes VALUES (?, ?)', (sha, data))
     finally:
       guard.close()
     # Bound images are immutable. Copy them without blocking live writers.
@@ -464,8 +506,29 @@ def restore(src, db_path, force=False, *, memory_id_floor=None):
           with tempfile.NamedTemporaryFile(dir=work, delete=False) as image:
             image.write(content)
           staged_avatars.append((Path(image.name), root / name))
-      if packed or avatars:
-        for table, present in (('backup_image_bytes', packed), ('backup_avatar_bytes', avatars)):
+      atrium_icons_tbl = staged_db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_atrium_icon_bytes'").fetchone()
+      staged_atrium_icons = []
+      icon_rows = _atrium_icon_rows(staged_db)
+      packed_shas = set()
+      if atrium_icons_tbl:
+        icons_root = db_path.parent / 'atrium_icons'
+        for sha, content in staged_db.execute('SELECT sha256, content FROM backup_atrium_icon_bytes'):
+          _check_atrium_icon(sha, content)
+          target = _atrium_icon_path(icons_root, sha, f'{sha[:2]}/{sha}.webp')
+          with tempfile.NamedTemporaryFile(dir=work, delete=False) as image:
+            image.write(content)
+          staged_atrium_icons.append((Path(image.name), target))
+          packed_shas.add(sha)
+      if icon_rows:
+        missing_icons = sorted(sha for sha, _rel in icon_rows if sha not in packed_shas)
+        if missing_icons:
+          recovery['missing_atrium_icons'] = missing_icons
+      if packed or avatars or atrium_icons_tbl:
+        for table, present in (
+          ('backup_image_bytes', packed),
+          ('backup_avatar_bytes', avatars),
+          ('backup_atrium_icon_bytes', atrium_icons_tbl),
+        ):
           if present:
             staged_db.execute(f'DROP TABLE {table}')
         staged_db.commit()
@@ -473,7 +536,7 @@ def restore(src, db_path, force=False, *, memory_id_floor=None):
     finally:
       staged_db.close()
     try:
-      _install_with_assets(staged, db_path, staged_avatars + widgets, Path(work))
+      _install_with_assets(staged, db_path, staged_avatars + staged_atrium_icons + widgets, Path(work))
     except RollbackIncomplete:
       keep_work = True                   # it holds the only copies of the files not put back
       raise

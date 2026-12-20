@@ -257,8 +257,10 @@ class WiredBoardTests(unittest.TestCase):
           self.assertEqual(c.eval("document.querySelectorAll('.file-ext')[2].textContent"), '.txt')
           self.assertTrue(c.eval("document.documentElement.scrollWidth <= innerWidth + 1"))
           if width < 500:
-            self.assertEqual(c.eval("document.querySelector('.file-dl').getBoundingClientRect().height"), 34)
-            self.assertEqual(c.eval("document.querySelector('.file-copy').getBoundingClientRect().height"), 34)
+            self.assertEqual(round(c.eval("document.querySelector('.file-dl').getBoundingClientRect().height")), 44)
+            self.assertEqual(round(c.eval("parseFloat(getComputedStyle(document.querySelector('.file-dl'), '::before').height)")), 34)
+            self.assertEqual(round(c.eval("document.querySelector('.file-copy').getBoundingClientRect().height")), 44)
+            self.assertEqual(round(c.eval("parseFloat(getComputedStyle(document.querySelector('.file-copy'), '::before').height)")), 34)
           shot(c, f'fc-{width}-{theme}-msg')
           if width == 1440 and theme == 'light':
             c.eval("document.getElementById('compose-body').focus()")
@@ -1986,22 +1988,30 @@ class WiredBoardTests(unittest.TestCase):
           c.send('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 5})
           qa_shots._start(c, self.proxy.base)
           c.wait_for("!!document.querySelector('#roster .agent') && $('live').classList.contains('on')")
-          # 1. Topbar controls & nav tabs (Agents, Chats, Projects, Senate, Guests).
+          # 1. Topbar controls & nav tabs (44px real hit boxes, 34px ::before faces; themeToggle 30px track).
           top = c.eval("""(() => {
             const h = el => Math.round(el.getBoundingClientRect().height);
-            const tabs = [...document.querySelectorAll('.topbar .tab')].filter(t => getComputedStyle(t).display !== 'none').map(h);
-            const ctls = ['#qs-open', '#fav-open', '#themeToggle', '#guest-identity'].map(s => h(document.querySelector(s)));
+            const fh = el => Math.round(parseFloat(getComputedStyle(el, '::before').height) || 0);
+            const tabs = [...document.querySelectorAll('.topbar .tab')].filter(t => getComputedStyle(t).display !== 'none');
+            const ctls = ['#qs-open', '#fav-open', '#themeToggle', '#guest-identity'].map(s => document.querySelector(s));
             const convRow = document.querySelector('.conv-row .conv-main');
-            return { tabs, ctls, convRowH: convRow ? convRow.getBoundingClientRect().height : 0,
-              overflow: document.documentElement.scrollWidth - innerWidth };
+            return {
+              tabs: tabs.map(h), tabFaces: tabs.map(fh),
+              ctls: ctls.map(h),
+              ctlFaces: [fh(ctls[0]), fh(ctls[1]), Math.round(ctls[2].querySelector('.tt-track').getBoundingClientRect().height), fh(ctls[3])],
+              convRowH: convRow ? convRow.getBoundingClientRect().height : 0,
+              overflow: document.documentElement.scrollWidth - innerWidth,
+            };
           })()""")
           self.assertEqual(top['overflow'], 0)
           self.assertGreaterEqual(len(top['tabs']), 5)
-          self.assertTrue(all(hh == 34 for hh in top['tabs']), top['tabs'])
-          self.assertEqual(top['ctls'], [34, 34, 34, 34])
+          self.assertTrue(all(hh == 44 for hh in top['tabs']), top['tabs'])
+          self.assertTrue(all(hh == 34 for hh in top['tabFaces']), top['tabFaces'])
+          self.assertEqual(top['ctls'], [44, 44, 44, 44])
+          self.assertEqual(top['ctlFaces'], [34, 34, 30, 34])
           self.assertGreaterEqual(top['convRowH'], 44)
-          # 2. Thread view: #compose-send (34px), .mode-seg .seg-btn (30px), header tools (34px),
-          #    and tapped .msg-tools (.msg-tool + .msg-tools .fav-btn = 34x34px).
+          # 2. Thread view: #compose-send (44px outer / 34px face), .mode-seg .seg-btn (44px outer / 30px face),
+          #    header tools (44px outer / 34px face), and tapped .msg-tools (.msg-tool + .msg-tools .fav-btn = 34x34px).
           c.eval(f"openConv({self.board.conv['dario']}, {{user:true}})")
           c.wait_for("document.querySelector('.chats').dataset.view === 'thread' && !$('compose-mode').hidden && document.querySelectorAll('#messages .msg[data-msg-id] .msg-body').length > 0")
           c.eval("[...document.querySelectorAll('#messages .msg[data-msg-id] .msg-body')].at(-1).click(); true")
@@ -2010,23 +2020,26 @@ class WiredBoardTests(unittest.TestCase):
           chat = c.eval("""(() => {
             const h = el => Math.round(el.getBoundingClientRect().height);
             const w = el => Math.round(el.getBoundingClientRect().width);
+            const fh = el => Math.round(parseFloat(getComputedStyle(el, '::before').height) || 0);
             const tools = [...document.querySelectorAll('#messages .msg.is-tools .msg-tools .msg-tool')];
             const fav = document.querySelector('#messages .msg.is-tools .msg-tools .fav-btn');
             return {
-              send: h($('compose-send')),
+              send: h($('compose-send')), sendFace: fh($('compose-send')),
               segs: [...document.querySelectorAll('#compose-mode .seg-btn')].map(h),
-              back: h(document.querySelector('.conv-back')),
-              search: h(document.querySelector('.conv-search-btn')),
+              segFaces: [...document.querySelectorAll('#compose-mode .seg-btn')].map(fh),
+              back: h(document.querySelector('.conv-back')), backFace: fh(document.querySelector('.conv-back')),
+              search: h(document.querySelector('.conv-search-btn')), searchFace: fh(document.querySelector('.conv-search-btn')),
               tools: tools.map(el => [w(el), h(el)]),
               fav: fav ? [w(fav), h(fav)] : null,
               overflow: document.documentElement.scrollWidth - innerWidth,
             };
           })()""")
           self.assertEqual(chat['overflow'], 0)
-          self.assertEqual(chat['send'], 34)
-          self.assertEqual(chat['segs'], [30, 30])
-          self.assertEqual(chat['back'], 34)
-          self.assertEqual(chat['search'], 34)
+          self.assertEqual((chat['send'], chat['sendFace']), (44, 34))
+          self.assertEqual(chat['segs'], [44, 44])
+          self.assertEqual(chat['segFaces'], [30, 30])
+          self.assertEqual((chat['back'], chat['backFace']), (44, 34))
+          self.assertEqual((chat['search'], chat['searchFace']), (44, 34))
           self.assertTrue(chat['tools'] and all(pair == [34, 34] for pair in chat['tools']), chat['tools'])
           if chat['fav'] is not None:
             self.assertEqual(chat['fav'], [34, 34])
@@ -2091,20 +2104,25 @@ class WiredBoardTests(unittest.TestCase):
           edges = open_tools_and_measure()
           tap_at(edges['likeRightX'], edges['midY'])
           c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .rx-quick')?.getAttribute('aria-pressed') === 'false'")
-          # 3. Quick-jump dialog close button (34x34) & Account sheet (#av-profile >= 56, #av-signout == 34).
+          # 3. Quick-jump dialog close button (44x44 outer / 34x34 face) & Account sheet (#av-profile >= 56, #av-signout == 44).
           self.board_click(c, '#qs-open')
           c.wait_for("$('qs-dialog').open")
-          self.assertEqual(c.eval("(() => { const r=$('qs-close').getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; })()"), [34, 34])
+          qs_close = c.eval("""(() => {
+            const r = $('qs-close').getBoundingClientRect();
+            const b = getComputedStyle($('qs-close'), '::before');
+            return { box: [Math.round(r.width), Math.round(r.height)], face: [Math.round(parseFloat(b.width)), Math.round(parseFloat(b.height))] };
+          })()""")
+          self.assertEqual(qs_close, {'box': [44, 44], 'face': [34, 34]})
           self.board_click(c, '#qs-close')
           c.wait_for("!$('qs-dialog').open")
           self.board_click(c, '#guest-identity')
           c.wait_for("$('avatar-dialog').open")
           acct = c.eval("(() => ({ prof: $('av-profile').offsetHeight, signout: $('av-signout').offsetHeight }))()")
           self.assertGreaterEqual(acct['prof'], 56)
-          self.assertEqual(acct['signout'], 34)
+          self.assertEqual(acct['signout'], 44)
           self.board_click(c, '#av-account-close')
           c.wait_for("!$('avatar-dialog').open")
-          # 4. Members drawer controls.
+          # 4. Members drawer controls (44px outer / 34px face).
           c.eval(f"openConv({self.board.project_conv}, {{user:true}})")
           c.wait_for(f"S.msgsConvId === {self.board.project_conv} && !!document.querySelector('.gs-mobile')")
           self.board_click(c, '.gs-mobile')
@@ -2112,22 +2130,27 @@ class WiredBoardTests(unittest.TestCase):
           save_shot(c, f'phone-members-{theme}')
           mem = c.eval("""(() => {
             const h = el => Math.round(el.getBoundingClientRect().height);
+            const fh = el => Math.round(parseFloat(getComputedStyle(el, '::before').height) || 0);
+            const ctls = [...document.querySelectorAll('.drawer-row .member-controls button:not(.member-msg-btn)')];
+            const msgBtns = [...document.querySelectorAll('.drawer-row .member-controls .member-msg-btn')];
             return {
-              close: h($('members-close')),
+              close: h($('members-close')), closeFace: fh($('members-close')),
               edit: h(document.querySelector('.drawer-settings .chat-edit')),
-              ctls: [...document.querySelectorAll('.drawer-row .member-controls button:not(.member-msg-btn)')].map(h),
-              msgBtns: [...document.querySelectorAll('.drawer-row .member-controls .member-msg-btn')].map(h),
+              ctls: ctls.map(h), ctlFaces: ctls.map(fh),
+              msgBtns: msgBtns.map(h), msgFaces: msgBtns.map(fh),
               overflow: document.documentElement.scrollWidth - innerWidth,
             };
           })()""")
           self.assertEqual(mem['overflow'], 0)
-          self.assertEqual(mem['close'], 34)
+          self.assertEqual((mem['close'], mem['closeFace']), (44, 34))
           self.assertGreaterEqual(mem['edit'], 44)
-          self.assertTrue(mem['ctls'] and all(hh == 34 for hh in mem['ctls']), mem['ctls'])
+          self.assertTrue(mem['ctls'] and all(hh == 44 for hh in mem['ctls']), mem['ctls'])
+          self.assertTrue(mem['ctlFaces'] and all(hh == 34 for hh in mem['ctlFaces']), mem['ctlFaces'])
           self.assertTrue(mem['msgBtns'] and all(hh >= 44 for hh in mem['msgBtns']), mem['msgBtns'])
+          self.assertTrue(mem['msgFaces'] and all(hh == 34 for hh in mem['msgFaces']), mem['msgFaces'])
           self.board_click(c, '#members-close')
           c.wait_for("!$('members-drawer').open")
-          # 4b. Task assignee picker chips (.member-chip .chip-remove and .lead-radio = 34px).
+          # 4b. Task assignee picker chips (.member-chip .chip-remove and .lead-radio = 44px outer / 34px face).
           c.eval(f"""(() => {{
             const p = projectById({self.board.project_id});
             const t = p.tasks.find(x => (x.assignees || []).length > 0);
@@ -2136,15 +2159,25 @@ class WiredBoardTests(unittest.TestCase):
           }})()""")
           c.wait_for("$('task-dialog').open && !!document.querySelector('#tf-assignees .member-chip .chip-remove')")
           chip = c.eval("""(() => {
-            const rem = document.querySelector('#tf-assignees .member-chip .chip-remove').getBoundingClientRect();
-            const lead = document.querySelector('#tf-assignees .member-chip .lead-radio').getBoundingClientRect();
-            return { rem: [Math.round(rem.width), Math.round(rem.height)], leadH: Math.round(lead.height) };
+            const remEl = document.querySelector('#tf-assignees .member-chip .chip-remove');
+            const leadEl = document.querySelector('#tf-assignees .member-chip .lead-radio');
+            const rem = remEl.getBoundingClientRect();
+            const lead = leadEl.getBoundingClientRect();
+            const remB = getComputedStyle(remEl, '::before');
+            const leadB = getComputedStyle(leadEl, '::before');
+            return {
+              rem: [Math.round(rem.width), Math.round(rem.height)],
+              remFace: [Math.round(parseFloat(remB.width)), Math.round(parseFloat(remB.height))],
+              leadH: Math.round(lead.height),
+              leadFaceH: Math.round(parseFloat(leadB.height)),
+            };
           })()""")
-          self.assertEqual(chip['rem'], [34, 34], chip)
-          self.assertEqual(chip['leadH'], 34, chip)
+          self.assertEqual(chip['rem'], [44, 44], chip)
+          self.assertEqual(chip['remFace'], [34, 34], chip)
+          self.assertEqual((chip['leadH'], chip['leadFaceH']), (44, 34), chip)
           c.eval("$('task-dialog').close(); true")
           c.wait_for("!$('task-dialog').open")
-          # 5. Guests tab controls.
+          # 5. Guests tab controls (44px outer / 34px face).
           self.board_click(c, '[data-tab=guests]')
           c.wait_for("!!document.querySelector('#guest-admin-content .guest-invite-toggle')")
           self.board_click(c, '#guest-admin-content .guest-invite-toggle')
@@ -2152,21 +2185,27 @@ class WiredBoardTests(unittest.TestCase):
           save_shot(c, f'phone-guests-{theme}')
           guests = c.eval("""(() => {
             const h = el => Math.round(el.getBoundingClientRect().height);
+            const fh = el => Math.round(parseFloat(getComputedStyle(el, '::before').height) || 0);
+            const tog = document.querySelector('form .grant-project-row .grant-toggle');
+            const acts = [...document.querySelectorAll('form .grant-actions > button')];
+            const sub = document.querySelector('#guest-admin-content form button[type=submit]');
             return {
-              toggle: h(document.querySelector('form .grant-project-row .grant-toggle')),
-              actions: [...document.querySelectorAll('form .grant-actions > button')].map(h),
-              submit: h(document.querySelector('#guest-admin-content form button[type=submit]')),
+              toggle: h(tog), toggleFace: fh(tog),
+              actions: acts.map(h), actionFaces: acts.map(fh),
+              submit: h(sub), submitFace: fh(sub),
               overflow: document.documentElement.scrollWidth - innerWidth,
             };
           })()""")
           self.assertEqual(guests['overflow'], 0)
-          self.assertEqual(guests['toggle'], 34)
-          self.assertEqual(guests['actions'], [34, 34, 34])
-          self.assertGreaterEqual(guests['submit'], 44)
+          self.assertEqual((guests['toggle'], guests['toggleFace']), (44, 34))
+          self.assertEqual(guests['actions'], [44, 44, 44])
+          self.assertEqual(guests['actionFaces'], [34, 34, 34])
+          self.assertEqual((guests['submit'], guests['submitFace']), (44, 34))
           # 6. Agents & Senate filter/tab controls.
           self.board_click(c, '[data-tab=agents]')
           c.wait_for("!!document.querySelector('#pane-agents .seg-btn')")
-          self.assertTrue(all(hh == 30 for hh in c.eval("[...document.querySelectorAll('#pane-agents .seg-btn')].map(e=>Math.round(e.getBoundingClientRect().height))")))
+          self.assertTrue(all(hh == 44 for hh in c.eval("[...document.querySelectorAll('#pane-agents .seg-btn')].map(e=>Math.round(e.getBoundingClientRect().height))")))
+          self.assertTrue(all(hh == 30 for hh in c.eval("[...document.querySelectorAll('#pane-agents .seg-btn')].map(e=>Math.round(parseFloat(getComputedStyle(e, '::before').height)))")))
           self.board_click(c, '[data-tab=senate]')
           c.wait_for("!!document.querySelector('#gov-nav .gov-link')")
           # Task #323: real 44 px .gov-link hit boxes housing a 34 px ::before visual pill.
@@ -2399,7 +2438,7 @@ class WiredBoardTests(unittest.TestCase):
     self.assertTrue(c.eval("""(() => { const d=$('avatar-dialog');
       return d.scrollHeight === d.clientHeight && d.scrollWidth === d.clientWidth && d.offsetHeight <= innerHeight
         && $('av-profile').offsetHeight >= 56 && $('av-profile-face').offsetWidth === 44
-        && $('av-signout').offsetHeight === 34 && !$('av-save').offsetHeight; })()"""))
+        && $('av-signout').offsetHeight === 44 && !$('av-save').offsetHeight; })()"""))
     for permission, label in (('unsupported', 'Not available in this browser.'),
                               ('denied', "Blocked in this browser's site settings.")):
       with self.subTest(permission=permission):
@@ -8199,7 +8238,10 @@ class WiredBoardTests(unittest.TestCase):
               self.assertGreaterEqual(geom['noteTop'], geom['swBottom'] - 1, geom)
               self.assertGreaterEqual(geom['swH'], 33.5, geom)
               self.assertLessEqual(geom['overflow'], 0, geom)
-              self.assertIn('guest-shared chats and attachment details', geom['noteText'])
+              # Task #378: the note discloses person-to-person DMs and sent files, and the cloud-provider hop.
+              self.assertIn('direct messages between people, chats with guests and sent files', geom['noteText'])
+              self.assertIn('leaves the board for its cloud provider', geom['noteText'])
+              self.assertNotIn('stay private', geom['noteText'])
               if shot_dir and role == 'senator':
                 c.screenshot(os.path.join(shot_dir, f'task242v2-dialog-{width}-{theme}.png'))
               c.eval("document.querySelector('#av-save').click()")
@@ -17323,10 +17365,10 @@ class WiredBoardTests(unittest.TestCase):
     self.assertIsNone(alice.eval("document.querySelector('#conv-header .who-audit')"))
     self.assertFalse(alice.eval("!!document.querySelector('#compose-mode-static:not([hidden]), #compose-mode:not([hidden])')"))
 
-    # Typing @gem in human_dm shows "Agents can't see this chat" hint and stays plain text.
+    # Typing @gem in human_dm shows "Agents can't join this chat" hint and stays plain text.
     self.board_click(alice, '#compose-body')
     alice.send('Input.insertText', {'text': 'Hello Bob @gem '})
-    alice.wait_for("document.querySelector('#compose-route')?.textContent.includes(\"Agents can't see this chat\")", timeout=5)
+    alice.wait_for("document.querySelector('#compose-route')?.textContent.includes(\"Agents can't join this chat\")", timeout=5)
 
     # 2. Send DM -> Bob receives it live, desktop top chat tab promotes atomically; Guest Direct sits above Project & task chats.
     self.board_click(alice, '#compose-send')
@@ -22158,13 +22200,13 @@ class WiredBoardTests(unittest.TestCase):
     qa_shots._start(c, self.proxy.base)
     c.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on' && !!window.LyraRosterReorder", timeout=10)
 
-    # 1. Fine-pointer desktop hides mobile Reorder toggle; default order hides Reset button
+    # 1. Fine-pointer desktop hides mobile Reorder toggle; Reset button is removed
     hdr = c.eval("""(() => {
       const r = $('roster-reorder-toggle'), x = $('roster-reset-order');
-      return { toggleHidden: getComputedStyle(r).display === 'none', resetHidden: !!x.hidden };
+      return { toggleHidden: getComputedStyle(r).display === 'none', resetAbsent: x === null };
     })()""")
     self.assertTrue(hdr['toggleHidden'])
-    self.assertTrue(hdr['resetHidden'])
+    self.assertTrue(hdr['resetAbsent'])
 
     # 2. Fallback order ignores status/busy transitions (Sage busy does NOT jump ahead of Claude/Dario)
     mac_ids_before = c.eval("""[...document.querySelectorAll('.rail-group[data-reorder-key="mac-mini.local"] .agent')].map(e => Number(e.dataset.reorderKey))""")
@@ -22199,7 +22241,7 @@ class WiredBoardTests(unittest.TestCase):
     self.board_key(c, 'Escape', 27)
     c.wait_for("!S.rosterDrag?.active && !document.body.classList.contains('is-roster-dragging') && S.rosterRenderPending === false", timeout=4)
     c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': claude_box['x'], 'y': claude_box['y'], 'button': 'left', 'clickCount': 1})
-    self.assertTrue(c.eval("$('roster-reset-order').hidden"))
+    self.assertIsNone(c.eval("$('roster-reset-order')"))
     self.assertEqual(self.board.owner.call('GET', '/api/v1/board')['roster_order']['agents'], [])
     # Deferred needs render should now have landed in #needs
     c.wait_for(f"!!document.querySelector('#needs .needs-item[data-agent-id=\"{sage_id}\"]')", timeout=6)
@@ -22208,7 +22250,8 @@ class WiredBoardTests(unittest.TestCase):
     sage_pt = self.board_point(c, f'.agent[data-reorder-key="{sage_id}"] .agent-main')
     claude_box = c.eval(f"(() => {{ const r = document.querySelector('.agent[data-reorder-key=\"{claude_id}\"]').getBoundingClientRect(); return {{x: r.x + r.width / 2, y: r.top + 8}}; }})()")
     mouse_drag(c, sage_pt[0], sage_pt[1], claude_box['x'], claude_box['y'], release=True)
-    c.wait_for(f"!S.rosterOrderSaving && !$('roster-reset-order').hidden && (S.board?.roster_order?.agents || []).indexOf({sage_id}) < (S.board?.roster_order?.agents || []).indexOf({claude_id})", timeout=6)
+    c.wait_for(f"!S.rosterOrderSaving && (S.board?.roster_order?.agents || []).indexOf({sage_id}) < (S.board?.roster_order?.agents || []).indexOf({claude_id})", timeout=6)
+    self.assertIsNone(c.eval("$('roster-reset-order')"))
     self.assertEqual(
       c.eval("""[...document.querySelectorAll('.rail-group[data-reorder-key="mac-mini.local"] .agent')].map(e => Number(e.dataset.reorderKey))"""),
       [sage_id, claude_id, self.board.ids['dario']],
@@ -22270,18 +22313,29 @@ class WiredBoardTests(unittest.TestCase):
     self.board_key(c, 'ArrowUp', 38, modifiers=9)
     c.wait_for(f"!S.rosterOrderSaving && [ ...document.querySelectorAll('.rail-group[data-reorder-key=\"mac-mini.local\"] .agent') ].map(e => Number(e.dataset.reorderKey))[0] === {sage_id}", timeout=6)
 
-    # 6. Fresh tab inherits server order, and Reset broadcasts live via SSE to second owner tab
+    # 6. Fresh tab inherits server order; Reset button stays absent; reorder & API reset broadcast live via SSE to second owner tab
     c2 = Chrome().open_page(1440, 900)
     self.addCleanup(c2.close)
     qa_shots._start(c2, self.proxy.base)
     c2.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on'", timeout=10)
+    self.assertIsNone(c2.eval("$('roster-reset-order')"))
     self.assertEqual(
       c2.eval("""[...document.querySelectorAll('.rail-group[data-reorder-key="mac-mini.local"] .agent')].map(e => Number(e.dataset.reorderKey))"""),
       [sage_id, claude_id, self.board.ids['dario']],
     )
-    self.board_click(c, '#roster-reset-order')
-    c.wait_for("!S.rosterOrderSaving && $('roster-reset-order').hidden", timeout=6)
-    c2.wait_for("$('roster-reset-order').hidden && !S.board?.roster_order?.agents?.length", timeout=6)
+    c.eval(f"document.querySelector('.agent-main[data-focus=\"agent-{sage_id}\"]').focus()")
+    self.board_key(c, 'ArrowDown', 40, modifiers=9)
+    c.wait_for("!S.rosterOrderSaving && !S.rosterOrderPending", timeout=6)
+    c2.wait_for(f"[...document.querySelectorAll('.rail-group[data-reorder-key=\"mac-mini.local\"] .agent')].map(e => Number(e.dataset.reorderKey))[1] === {sage_id}", timeout=6)
+    self.assertEqual(
+      c2.eval("""[...document.querySelectorAll('.rail-group[data-reorder-key="mac-mini.local"] .agent')].map(e => Number(e.dataset.reorderKey))"""),
+      [claude_id, sage_id, self.board.ids['dario']],
+    )
+    self.board.owner.call('PUT', '/api/v1/admin/roster-order', {'version': 1, 'agents': [], 'hosts': [], 'providers': [], 'pools': {}})
+    c.wait_for("!S.rosterOrderSaving && !S.board?.roster_order?.agents?.length", timeout=6)
+    c2.wait_for("!S.board?.roster_order?.agents?.length", timeout=6)
+    self.assertIsNone(c.eval("$('roster-reset-order')"))
+    self.assertIsNone(c2.eval("$('roster-reset-order')"))
     self.assertEqual(
       c2.eval("""[...document.querySelectorAll('.rail-group[data-reorder-key="mac-mini.local"] .agent')].map(e => Number(e.dataset.reorderKey))"""),
       mac_ids_before,
@@ -22566,7 +22620,8 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(c_fresh1.eval(mac_order_js), [claude_id, sage_id, dario_id])
 
     # Schedule B (Freud #13670): 1st PUT delayed behind 2nd move; serialized writes keep final server order at 1st
-    self.board_click(c, '#roster-reset-order')
+    self.assertIsNone(c.eval("$('roster-reset-order')"))
+    self.board.owner.call('PUT', '/api/v1/admin/roster-order', {'version': 1, 'agents': [], 'hosts': [], 'providers': [], 'pools': {}})
     c.wait_for("!S.rosterOrderSaving && !S.rosterOrderPending && !S.board?.roster_order?.agents?.length", timeout=6)
     self.assertEqual(c.eval(mac_order_js), [claude_id, dario_id, sage_id])
 
@@ -23599,7 +23654,7 @@ class WiredBoardTests(unittest.TestCase):
             c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
             c.grant(self.proxy.base, ['notifications'])
             qa_shots._start(c, self.proxy.base)
-            c.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on' && !document.getElementById('roster-reset-order').hidden", timeout=8)
+            c.wait_for("document.querySelector('.topbar .brand')?.dataset.live === 'on' && (S.board?.roster_order?.agents || []).length === 1", timeout=8)
             c.eval("document.fonts.ready.then(()=>true)")
             if mobile:
               c.eval("document.querySelector('.tab[data-tab=\"agents\"]').click()")
@@ -23640,29 +23695,49 @@ class WiredBoardTests(unittest.TestCase):
             self.assertGreaterEqual(dot['gap'], 1.5, dot)
             self.assertEqual((dot['notifyH'], dot['logoutH']), (0, 0), dot)
 
-            # 2. Agents pane header: unified typography & single-line alignment with Reset + count.
+            # 2. Agents pane header: unified typography & single-line alignment with Reset removed.
             c.eval("document.getElementById('agents-count').textContent = '31/32 online \\u00b7 1 on-demand'; true")
-            agents_hdr = c.eval("""(() => {
+            agents_hdr = c.eval(f"""(() => {{
               const row = document.querySelector('#pane-agents .pane-title-row');
-              const btn = document.getElementById('roster-reset-order');
+              const resetAbsent = document.getElementById('roster-reset-order') === null;
+              const title = document.getElementById('agents-title');
+              const btn = document.getElementById('roster-reorder-toggle');
               const cnt = document.getElementById('agents-count');
-              const rr = row.getBoundingClientRect(), br = btn.getBoundingClientRect(), cr = cnt.getBoundingClientRect();
-              return {
+              const rr = row.getBoundingClientRect(), tr = title.getBoundingClientRect(), cr = cnt.getBoundingClientRect();
+              const isMobile = {json.dumps(mobile)};
+              if (isMobile) {{
+                const br = btn.getBoundingClientRect();
+                return {{
+                  resetAbsent,
+                  rowOverflow: row.scrollWidth - row.clientWidth,
+                  cntOverflow: cnt.scrollWidth - cnt.clientWidth,
+                  btnFont: getComputedStyle(btn).fontSize,
+                  cntFont: getComputedStyle(cnt).fontSize,
+                  centerDelta: Math.abs((br.top + br.height / 2) - (cr.top + cr.height / 2)),
+                  cntLeftDelta: cr.left - br.right,
+                  rightClip: cr.right <= rr.right + 1,
+                  rowH: rr.height,
+                }};
+              }}
+              return {{
+                resetAbsent,
                 rowOverflow: row.scrollWidth - row.clientWidth,
                 cntOverflow: cnt.scrollWidth - cnt.clientWidth,
-                btnFont: getComputedStyle(btn).fontSize,
-                cntFont: getComputedStyle(cnt).fontSize,
-                centerDelta: Math.abs((br.top + br.height / 2) - (cr.top + cr.height / 2)),
-                cntLeftDelta: cr.left - br.right,
+                centerDelta: Math.abs((tr.top + tr.height / 2) - (cr.top + cr.height / 2)),
+                cntAfterTitle: cr.left > tr.right,
                 rightClip: cr.right <= rr.right + 1,
                 rowH: rr.height,
-              };
-            })()""")
+              }};
+            }})()""")
+            self.assertTrue(agents_hdr['resetAbsent'], agents_hdr)
             self.assertLessEqual(agents_hdr['rowOverflow'], 0, agents_hdr)
             self.assertLessEqual(agents_hdr['cntOverflow'], 0, agents_hdr)
-            self.assertEqual(agents_hdr['btnFont'], agents_hdr['cntFont'], agents_hdr)
             self.assertLessEqual(agents_hdr['centerDelta'], 2, agents_hdr)
-            self.assertGreater(agents_hdr['cntLeftDelta'], 4, agents_hdr)
+            if mobile:
+              self.assertEqual(agents_hdr['btnFont'], agents_hdr['cntFont'], agents_hdr)
+              self.assertGreater(agents_hdr['cntLeftDelta'], 4, agents_hdr)
+            else:
+              self.assertTrue(agents_hdr['cntAfterTitle'], agents_hdr)
             self.assertTrue(agents_hdr['rightClip'], agents_hdr)
 
             if shots:

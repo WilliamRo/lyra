@@ -102,7 +102,7 @@ class Task352JoinedOrgE2E(unittest.TestCase):
         stack: h.querySelector('.gs-btn .tnum').textContent, search: !!h.querySelector('.conv-search-btn'),
         back: getComputedStyle(h.querySelector('.ext-back-btn')).display }}; }})()""")
     self.assertEqual(head, {'conv': True, 'title': 'Federation Suite', 'tag': 'Project', 'org': 'Partner Org · as guest_par',
-                            'facts': ' · Project #1, managed by RelayBot, 2 members', 'mono': True, 'stack': '2',
+                            'facts': ' · Project #1, managed by RelayBot, 2 members', 'mono': False, 'stack': '2',
                             'search': True, 'back': 'none'}, head)
     # ii. The pinned bar shows the pinned message and jumps to it.
     self.assertIn('Kickoff', c.eval(f"document.querySelector('{VIEW} .ext-pinned-bar .pinned-bar-excerpt').textContent"))
@@ -159,7 +159,7 @@ class Task352JoinedOrgE2E(unittest.TestCase):
     got = c.eval(f"""(() => {{ const h = document.querySelector('{HEAD}'), shown = (n) => !!n && n.getClientRects().length > 0;
       return {{ back: shown(h.querySelector('.ext-back-btn')), stack: shown(h.querySelector('.gs-btn')),
         sub: h.querySelector('.gs-mobile .ext-who-facts').textContent, wide: document.documentElement.scrollWidth > innerWidth }}; }})()""")
-    self.assertEqual(got, {'back': True, 'stack': False, 'sub': ' · Project #1, 2 members ›', 'wide': False}, got)
+    self.assertEqual(got, {'back': True, 'stack': False, 'sub': ' · 2 members ›', 'wide': False}, got)
     self.board_click(c, f'{HEAD} .gs-mobile')
     c.wait_for("!!document.querySelector('.ext-members-drawer[open]')", timeout=6)
     self.board_click(c, '.ext-members-drawer .ext-members-close')

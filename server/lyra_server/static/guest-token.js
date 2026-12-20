@@ -23,7 +23,9 @@
   }
 
   function btn(text, cls, handler) {
-    const node = el('button', text, cls);
+    const skip = !cls || /\b(guest-token-switch|ctl-face)\b/.test(cls);
+    const full = skip ? cls : (cls + (/\bguest-token-close\b/.test(cls) ? ' ctl-face is-icon' : ' ctl-face'));
+    const node = el('button', text, full);
     node.type = 'button';
     node.onclick = handler;
     return node;

@@ -55,13 +55,14 @@ class GuestShellAttachmentsTests(_GuestFederationBase):
     return task['conversation_id']
 
   def test_limits_capability_and_credential_isolation(self):
-    self.assertEqual(SCHEMA_VERSION, 55)
+    self.assertEqual(SCHEMA_VERSION, 60)
     self.assertEqual(self.app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
     for result in (self.login, self.api(self.sh, 'GET', 'me')):
       self.assertIs(result['capabilities']['attachment_upload_v1'], True)
     limits = self.api(self.sh, 'GET', 'attachments/limits')
     self.assertEqual(limits, {
       'max_attachment_bytes': 10 * MIB, 'max_file_attachment_bytes': 2 * MIB, 'max_attachments_per_message': 8,
+      'max_attachments_per_widget': 16, 'max_widget_media_bytes': 64 * MIB,
       'max_pending_attachments': 16, 'max_pending_attachment_bytes': 80 * MIB,
     })
     with mock.patch.object(self.settings, 'max_attachment_bytes', 12 * MIB), \

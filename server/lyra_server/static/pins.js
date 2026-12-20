@@ -90,6 +90,48 @@
     return svg;
   }
 
+  function defaultFloatSvg(doc, size) {
+    var svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', String(size || 13));
+    svg.setAttribute('height', String(size || 13));
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    ['M9.5 2.5h4v4M13.25 2.75 7.5 8.5', 'M7.25 2.75H4a1.5 1.5 0 0 0-1.5 1.5v7.5A1.5 1.5 0 0 0 4 13.25h7.5a1.5 1.5 0 0 0 1.5-1.5V8.75'].forEach(function (d) {
+      var p = doc.createElementNS(SVG_NS, 'path');
+      p.setAttribute('d', d);
+      p.setAttribute('fill', 'none');
+      p.setAttribute('stroke', 'currentColor');
+      p.setAttribute('stroke-width', '1.5');
+      p.setAttribute('stroke-linecap', 'round');
+      p.setAttribute('stroke-linejoin', 'round');
+      svg.appendChild(p);
+    });
+    return svg;
+  }
+
+  function pinWidget(pin) {
+    var msg = pin && pin.message;
+    if (!msg || !msg.widget || typeof msg.widget !== 'object') return null;
+    if (msg.message_kind && msg.message_kind !== 'widget') return null;
+    return msg.widget;
+  }
+
+  function pinWidgetLabel(w) {
+    if (!w) return '';
+    return String(w.display_name || w.custom_name || w.title || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function pinWidgetEnded(w) {
+    return !!(w && w.mode === 'live' && w.ended);
+  }
+
+  function pinWidgetFloatable(w) {
+    if (!w) return false;
+    if (typeof w.floatable === 'boolean') return w.floatable;
+    return !pinWidgetEnded(w);
+  }
+
   function el(doc, tag, cls, text) {
     var node = doc.createElement(tag);
     if (cls) node.className = cls;
@@ -120,6 +162,9 @@
     }
 
     function getPlainExcerpt(pin) {
+      var w = pinWidget(pin);
+      var wLabel = pinWidgetLabel(w);
+      if (wLabel) return wLabel;
       var raw = pin && pin.message ? pin.message.excerpt : '';
       var fn = o.plainExcerpt || (B && B.plainExcerpt) || defaultPlainExcerpt;
       return fn(raw) || (pin ? ('Message #' + pin.message_id) : '');
@@ -271,7 +316,7 @@
       var title = el(doc, 'h3', 'pinned-pop-title', 'Pinned messages');
       title.id = o.titleId || 'pinned-popover-title';   // a second bar (a joined org's chat) names its own
       var countMeta = el(doc, 'span', 'pinned-pop-meta tnum muted', pins.length + '/' + limit);
-      var closeBtn = el(doc, 'button', 'icon-btn pinned-pop-close');
+      var closeBtn = el(doc, 'button', 'icon-btn pinned-pop-close ctl-face is-icon');
       closeBtn.type = 'button';
       closeBtn.setAttribute('aria-label', 'Close pinned messages');
       closeBtn.appendChild(getIcon('close', 15));
@@ -280,13 +325,25 @@
       head.appendChild(countMeta);
       head.appendChild(closeBtn);
 
+      var ae = doc && doc.activeElement;
+      var prevList = popover.querySelector('.pinned-pop-list');
+      var prevScrollTop = prevList ? prevList.scrollTop : 0;
+      var prevRows = prevList ? Array.prototype.slice.call(prevList.querySelectorAll('.pinned-row')) : [];
+      var prevRowEl = (ro.preserveUnpin && ae && popover.contains(ae) && ae.closest) ? ae.closest('.pinned-row') : null;
+      var prevMid = prevRowEl ? prevRowEl.dataset.pinMsgId : null;
+      var prevRowIdx = prevRowEl ? prevRows.indexOf(prevRowEl) : -1;
+      var prevRole = prevRowEl ? (ae.classList.contains('pinned-row-float') ? 'float'
+        : ae.classList.contains('pinned-row-unpin') ? 'unpin' : 'main') : null;
+
       var list = el(doc, 'ul', 'pinned-pop-list');
       list.setAttribute('aria-label', 'Pinned messages list');
       paged.items.forEach(function (pin) {
-        var li = el(doc, 'li', 'pinned-row');
+        var li = el(doc, 'li', 'pinned-row' + (canPin ? ' has-unpin' : ''));
         li.dataset.pinMsgId = String(pin.message_id);
         var sender = (pin.message && pin.message.sender) || {};
         var senderName = sender.display_name || sender.handle || 'Unknown';
+        var w = pinWidget(pin);
+        var wLabel = pinWidgetLabel(w);
         var excerpt = getPlainExcerpt(pin);
 
         var main = el(doc, 'button', 'pinned-row-main');
@@ -309,6 +366,9 @@
         if (pby) {
           meta.appendChild(el(doc, 'span', 'pinned-row-by muted', '\u00b7 pinned by ' + pby));
         }
+        if (pinWidgetEnded(w)) {
+          meta.appendChild(el(doc, 'span', 'pinned-row-ended muted', '\u00b7 Ended'));
+        }
         body.appendChild(meta);
         body.appendChild(el(doc, 'p', 'pinned-row-excerpt', excerpt));
         main.appendChild(body);
@@ -318,8 +378,26 @@
         });
         li.appendChild(main);
 
+        if (w && pinWidgetFloatable(w) && typeof o.onFloat === 'function') {
+          var floatLabel = wLabel || excerpt || ('widget #' + pin.message_id);
+          var flt = el(doc, 'button', 'quiet pinned-row-float ctl-face is-compact');
+          flt.type = 'button';
+          flt.dataset.pinFloat = String(pin.message_id);
+          flt.setAttribute('aria-label', 'Float ' + floatLabel);
+          flt.setAttribute('title', 'Float');
+          flt.appendChild(defaultFloatSvg(doc, 13));
+          flt.appendChild(el(doc, 'span', 'pinned-float-lbl', 'Float'));
+          flt.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            var backEl = (bar && (bar.querySelector('.pinned-bar-count') || bar.querySelector('.pinned-bar-jump'))) || null;
+            closePopover(false);
+            o.onFloat(pin.message_id, { title: floatLabel, triggerEl: backEl });
+          });
+          li.appendChild(flt);
+        }
+
         if (canPin) {
-          var unpin = el(doc, 'button', 'quiet pinned-row-unpin', 'Unpin');
+          var unpin = el(doc, 'button', 'quiet pinned-row-unpin ctl-face is-compact', 'Unpin');
           unpin.type = 'button';
           unpin.dataset.pinUnpin = String(pin.message_id);
           unpin.setAttribute('aria-label', 'Unpin message from ' + senderName);
@@ -347,10 +425,19 @@
       popover.hidden = false;
       updateExpanded();
       positionPopover();
+      if (prevScrollTop > 0) list.scrollTop = prevScrollTop;
+
+      function focusVisible(target) {
+        if (!target || typeof target.focus !== 'function') return;
+        target.focus({ preventScroll: true });
+        if (typeof target.scrollIntoView === 'function') {
+          try { target.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (_e) {}
+        }
+      }
 
       if (ro.focusFirst) {
         var firstMain = popover.querySelector('.pinned-row-main');
-        if (firstMain) firstMain.focus({ preventScroll: true });
+        if (firstMain) focusVisible(firstMain);
       } else if (ro.pagerDir && foot) {
         var restorer = B && B.restoreListPagerFocus;
         var fallback = popover.querySelector('.pinned-row-main') || closeBtn;
@@ -359,11 +446,22 @@
         } else {
           var dirSel = '.pager-btn[data-pager-dir="' + ro.pagerDir + '"]:not(:disabled)';
           var targetBtn = foot.querySelector(dirSel) || foot.querySelector('.pager-btn:not(:disabled)') || fallback;
-          if (targetBtn) targetBtn.focus({ preventScroll: true });
+          if (targetBtn) focusVisible(targetBtn);
         }
       } else if (ro.preserveUnpin && !popover.contains(doc.activeElement)) {
-        var fallbackMain = popover.querySelector('.pinned-row-main') || closeBtn;
-        if (fallbackMain) fallbackMain.focus({ preventScroll: true });
+        var restored = null;
+        var wantSel = prevRole === 'float' ? '.pinned-row-float' : prevRole === 'unpin' ? '.pinned-row-unpin' : '.pinned-row-main';
+        if (prevMid) {
+          var sameRow = popover.querySelector('.pinned-row[data-pin-msg-id="' + prevMid + '"]');
+          if (sameRow) restored = sameRow.querySelector(wantSel) || sameRow.querySelector('.pinned-row-main');
+        }
+        if (!restored && prevRowIdx >= 0) {
+          var nextRows = popover.querySelectorAll('.pinned-row');
+          var nearRow = nextRows.length ? nextRows[Math.min(prevRowIdx, nextRows.length - 1)] : null;
+          if (nearRow) restored = nearRow.querySelector(wantSel) || nearRow.querySelector('.pinned-row-main');
+        }
+        var fallbackMain = restored || popover.querySelector('.pinned-row-main') || closeBtn;
+        if (fallbackMain) focusVisible(fallbackMain);
       }
     }
 
@@ -379,9 +477,11 @@
       if (!bar) return;
       var ae = doc && doc.activeElement;
       var hadBarFocus = !!(ae && bar.contains(ae));
+      var focusFloat = !!(hadBarFocus && ae.closest && ae.closest('.pinned-bar-float'));
       var focusCount = !!(hadBarFocus && ae.closest && ae.closest('.pinned-bar-count'));
       if (!pins.length) {
         bar.hidden = true;
+        bar.classList.remove('has-multi');
         bar.replaceChildren();
         if (open) closePopover(false);
         return;
@@ -389,6 +489,8 @@
       var latest = pins[0];
       var sender = (latest.message && latest.message.sender) || {};
       var senderName = sender.display_name || sender.handle || 'Unknown';
+      var w = pinWidget(latest);
+      var wLabel = pinWidgetLabel(w);
       var excerpt = getPlainExcerpt(latest);
 
       var jumpBtn = el(doc, 'button', 'pinned-bar-jump');
@@ -406,6 +508,23 @@
       });
 
       var kids = [jumpBtn];
+      var floatBtn = null;
+      if (w && pinWidgetFloatable(w) && typeof o.onFloat === 'function') {
+        var floatLabel = wLabel || excerpt || ('widget #' + latest.message_id);
+        floatBtn = el(doc, 'button', 'pinned-bar-float');
+        floatBtn.type = 'button';
+        floatBtn.dataset.pinFloat = String(latest.message_id);
+        floatBtn.setAttribute('aria-label', 'Float ' + floatLabel);
+        floatBtn.setAttribute('title', 'Float');
+        floatBtn.appendChild(defaultFloatSvg(doc, 13));
+        floatBtn.appendChild(el(doc, 'span', 'pinned-float-lbl', 'Float'));
+        floatBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          o.onFloat(latest.message_id, { title: floatLabel, triggerEl: floatBtn });
+        });
+        kids.push(floatBtn);
+      }
+
       var countBtn = null;
       if (pins.length >= 2) {
         countBtn = el(doc, 'button', 'pinned-bar-count');
@@ -424,10 +543,11 @@
         kids.push(countBtn);
       }
 
+      bar.classList.toggle('has-multi', pins.length >= 2);
       bar.replaceChildren.apply(bar, kids);
       bar.hidden = false;
       if (hadBarFocus) {
-        var restoreBtn = (focusCount && countBtn) ? countBtn : jumpBtn;
+        var restoreBtn = (focusFloat && floatBtn) ? floatBtn : (focusCount && countBtn) ? countBtn : jumpBtn;
         restoreBtn.focus({ preventScroll: true });
       }
     }
@@ -479,7 +599,10 @@
         var ae = doc.activeElement;
         var rowEl = ae && ae.closest ? ae.closest('.pinned-row') : null;
         var rowMain = rowEl ? rowEl.querySelector('.pinned-row-main') : null;
+        var rowFloat = rowEl ? rowEl.querySelector('.pinned-row-float') : null;
         var rowUnpin = rowEl ? rowEl.querySelector('.pinned-row-unpin') : null;
+        var rowBtns = [rowMain, rowFloat, rowUnpin].filter(Boolean);
+        var rowPos = rowBtns.indexOf(ae);
         var idx = rowMain ? rows.indexOf(rowMain) : -1;
         if (ev.key === 'ArrowDown') {
           ev.preventDefault();
@@ -495,12 +618,12 @@
         } else if (ev.key === 'End') {
           ev.preventDefault();
           rows[rows.length - 1].focus();
-        } else if (ev.key === 'ArrowRight' && ae === rowMain && rowUnpin) {
+        } else if (ev.key === 'ArrowRight' && rowPos >= 0 && rowPos < rowBtns.length - 1) {
           ev.preventDefault();
-          rowUnpin.focus();
-        } else if (ev.key === 'ArrowLeft' && ae === rowUnpin && rowMain) {
+          rowBtns[rowPos + 1].focus();
+        } else if (ev.key === 'ArrowLeft' && rowPos > 0) {
           ev.preventDefault();
-          rowMain.focus();
+          rowBtns[rowPos - 1].focus();
         }
       });
     }

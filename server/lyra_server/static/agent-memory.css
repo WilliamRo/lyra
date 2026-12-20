@@ -60,9 +60,12 @@
   grid-auto-columns: minmax(0, 1fr);
   width: 100%;
   padding: 3px;
+  --ctl-track-bg: var(--bg);
+  --ctl-track-bd: var(--line);
+  --ctl-track-r: 10px;
   border-radius: 10px;
-  background: var(--bg);
-  border: 1px solid var(--line);
+  background: var(--ctl-host-bg, var(--ctl-track-bg));
+  border: 1px solid var(--ctl-host-bd, var(--ctl-track-bd));
   gap: 2px;
 }
 .am-tab {
@@ -74,6 +77,9 @@
   padding: .25rem .75rem;
   font-size: .86rem;
   color: var(--muted);
+  --ctl-bg: transparent;
+  --ctl-bd: transparent;
+  --ctl-r: 7px;
   border-radius: 7px;
   text-align: center;
   white-space: nowrap;
@@ -82,7 +88,8 @@
   color: var(--text);
 }
 .am-tab[aria-selected="true"] {
-  background: var(--raised);
+  --ctl-bg: var(--raised);
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--text);
   font-weight: 600;
   box-shadow: var(--shadow-1);
@@ -208,8 +215,11 @@
   min-height: 28px;
   padding: .15rem .35rem;
   border: 0;
+  --ctl-bg: transparent;
+  --ctl-bd: transparent;
+  --ctl-r: 6px;
   border-radius: 6px;
-  background: transparent;
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--text);
   font: inherit;
   font-size: .8rem;
@@ -227,7 +237,8 @@
 .am-date-btn:hover,
 .am-date-btn:focus-visible,
 .am-date-btn[aria-expanded="true"] {
-  background: var(--hover);
+  --ctl-bg: var(--hover);
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--text);
 }
 .am-date-sep {
@@ -241,8 +252,11 @@
   min-height: 24px;
   padding: 0 .25rem;
   border: 0;
+  --ctl-bg: transparent;
+  --ctl-bd: transparent;
+  --ctl-r: var(--r-pill);
   border-radius: var(--r-pill);
-  background: transparent;
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--muted);
   font-size: .9rem;
   line-height: 1;
@@ -250,7 +264,8 @@
 }
 .am-date-clear-btn:hover,
 .am-date-clear-btn:focus-visible {
-  background: var(--hover);
+  --ctl-bg: var(--hover);
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--text);
 }
 .am-diary-clear {
@@ -284,9 +299,12 @@
   gap: .28rem;
   min-height: 28px;
   padding: .15rem .55rem;
+  --ctl-bg: var(--bg-2);
+  --ctl-bd: var(--line-strong);
+  --ctl-r: var(--r-pill);
   border-radius: var(--r-pill);
-  border: 1px solid var(--line-strong);
-  background: var(--bg-2);
+  border: 1px solid var(--ctl-host-bd, var(--ctl-bd));
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--muted);
   font-size: .78rem;
   line-height: 1.2;
@@ -294,12 +312,15 @@
   cursor: pointer;
 }
 .am-tag-chip:hover {
+  --ctl-bd: color-mix(in srgb, var(--accent) 45%, var(--line-strong));
   color: var(--text);
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong));
+  border-color: var(--ctl-host-bd, var(--ctl-bd));
 }
 .am-tag-chip[aria-pressed="true"] {
-  background: var(--info-wash);
-  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  --ctl-bg: var(--info-wash);
+  --ctl-bd: color-mix(in srgb, var(--accent) 50%, transparent);
+  background: var(--ctl-host-bg, var(--ctl-bg));
+  border-color: var(--ctl-host-bd, var(--ctl-bd));
   color: var(--accent);
   font-weight: 600;
 }
@@ -314,9 +335,12 @@
   gap: .25rem;
   min-height: 28px;
   padding: .15rem .55rem;
+  --ctl-bg: var(--bg);
+  --ctl-bd: var(--line-strong);
+  --ctl-r: var(--r-pill);
   border-radius: var(--r-pill);
-  border: 1px solid var(--line-strong);
-  background: var(--bg);
+  border: 1px solid var(--ctl-host-bd, var(--ctl-bd));
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--text);
   font: inherit;
   font-size: .78rem;
@@ -326,8 +350,10 @@
 }
 .am-tags-trigger:hover,
 .am-tags-trigger[aria-expanded="true"] {
-  background: var(--hover);
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong));
+  --ctl-bg: var(--hover);
+  --ctl-bd: color-mix(in srgb, var(--accent) 45%, var(--line-strong));
+  background: var(--ctl-host-bg, var(--ctl-bg));
+  border-color: var(--ctl-host-bd, var(--ctl-bd));
 }
 .am-tags-chev {
   transition: transform .12s ease;
@@ -366,9 +392,12 @@
 .am-preset-btn {
   min-height: 26px;
   padding: .12rem .5rem;
+  --ctl-bg: var(--bg-2);
+  --ctl-bd: var(--line);
+  --ctl-r: var(--r-pill);
   border-radius: var(--r-pill);
-  border: 1px solid var(--line);
-  background: var(--bg-2);
+  border: 1px solid var(--ctl-host-bd, var(--ctl-bd));
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--muted);
   font: inherit;
   font-size: .75rem;
@@ -377,12 +406,15 @@
 }
 .am-preset-btn:hover,
 .am-preset-btn:focus-visible {
+  --ctl-bg: var(--hover);
   color: var(--text);
-  background: var(--hover);
+  background: var(--ctl-host-bg, var(--ctl-bg));
 }
 .am-preset-btn[aria-pressed="true"] {
-  background: var(--info-wash);
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  --ctl-bg: var(--info-wash);
+  --ctl-bd: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--ctl-host-bg, var(--ctl-bg));
+  border-color: var(--ctl-host-bd, var(--ctl-bd));
   color: var(--accent);
   font-weight: 600;
 }
@@ -548,9 +580,12 @@
   align-items: center;
   gap: .25rem;
   padding: .1rem .5rem;
+  --ctl-bg: var(--info-wash);
+  --ctl-bd: color-mix(in srgb, var(--accent) 40%, transparent);
+  --ctl-r: var(--r-pill);
   border-radius: var(--r-pill);
-  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
-  background: var(--info-wash);
+  border: 1px solid var(--ctl-host-bd, var(--ctl-bd));
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--accent);
   font-size: .78rem;
 }
@@ -654,9 +689,12 @@
   align-items: center;
   min-height: 26px;
   padding: .1rem .5rem;
+  --ctl-bg: var(--bg-2);
+  --ctl-bd: var(--line-strong);
+  --ctl-r: var(--r-pill);
   border-radius: var(--r-pill);
-  border: 1px solid var(--line-strong);
-  background: var(--bg-2);
+  border: 1px solid var(--ctl-host-bd, var(--ctl-bd));
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--accent);
   font-size: .76rem;
   font-weight: 500;
@@ -666,8 +704,10 @@
   white-space: nowrap;
 }
 .am-diary-link:hover {
-  background: var(--hover);
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong));
+  --ctl-bg: var(--hover);
+  --ctl-bd: color-mix(in srgb, var(--accent) 45%, var(--line-strong));
+  background: var(--ctl-host-bg, var(--ctl-bg));
+  border-color: var(--ctl-host-bd, var(--ctl-bd));
 }
 .am-diary-empty {
   margin: .35rem 0;
@@ -678,19 +718,21 @@
 }
 
 @media (pointer: coarse), (max-width: 959px) {
+  .am-tag-pop-item { min-height: 44px; }
+  .am-cal-day { min-height: 36px; }
+}
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
   .am-tab,
   .am-date-btn,
   .am-diary-clear,
   .am-tags-trigger,
   .am-tag-chip,
-  .am-tag-pop-item,
   .am-diary-del-btn,
   .am-diary-confirm button,
   .am-diary-link {
     min-height: 44px;
   }
   .am-date-clear-btn,
-  .am-cal-day,
   .am-preset-btn,
   .am-cal-nav {
     min-height: 36px;
@@ -698,6 +740,34 @@
   .am-date-clear-btn,
   .am-cal-nav {
     min-width: 36px;
+  }
+}
+@media (width < 640px) {
+  .am-tabs.ctl-seg { padding: 0 2px; border: 0 solid transparent; }
+  .am-tabs.ctl-seg > .am-tab { min-height: var(--ctl-hit); padding-block: 7px; box-shadow: none; }
+  .am-date-btn.ctl-face,
+  .am-tag-chip.ctl-face,
+  .am-tags-trigger.ctl-face,
+  .am-preset-btn.ctl-face,
+  .am-task-filter.ctl-face,
+  .am-diary-link.ctl-face,
+  .am-cal-foot-actions button.ctl-face,
+  .am-tag-pop-clear.ctl-face,
+  .am-diary-confirm button.ctl-face,
+  .am-diary-del-btn.ctl-face {
+    min-height: var(--ctl-hit);
+    height: auto;
+    border: 0 solid transparent;
+    padding-block: calc(var(--ctl-inset-y, 5px) + .15rem);
+  }
+  .am-date-clear-btn.ctl-face.is-icon,
+  .am-cal-nav.ctl-face.is-icon {
+    width: var(--ctl-hit);
+    min-width: var(--ctl-hit);
+    height: var(--ctl-hit);
+    min-height: var(--ctl-hit);
+    border: 0 solid transparent;
+    padding: 0;
   }
 }
 

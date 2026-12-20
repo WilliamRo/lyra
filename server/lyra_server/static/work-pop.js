@@ -64,7 +64,7 @@
   }
 
   function iconButton(doc, name, label) {
-    var button = node(doc, 'button', 'work-pop-btn work-pop-' + name, null, { type: 'button' });
+    var button = node(doc, 'button', 'work-pop-btn work-pop-' + name + ' ctl-face is-icon', null, { type: 'button' });
     var ns = 'http://www.w3.org/2000/svg';
     var svg = doc.createElementNS(ns, 'svg');
     svg.setAttribute('viewBox', '0 0 24 24');

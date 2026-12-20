@@ -3,7 +3,94 @@ from contextlib import closing
 import sqlite3
 
 
+def as_v59(path):
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '60':
+      raise AssertionError('fixture must be schema 60')
+    if c.execute('SELECT 1 FROM atrium_remote_items LIMIT 1').fetchone():
+      raise AssertionError('fixture must contain no v60 atrium_remote_items data')
+    c.execute('BEGIN')
+    c.execute('DROP TRIGGER IF EXISTS atrium_item_cascade_local_rev')
+    c.execute('DROP TRIGGER IF EXISTS atrium_remote_item_cascade_audit')
+    c.execute('DROP INDEX IF EXISTS ix_atrium_remote_items_container')
+    c.execute('DROP INDEX IF EXISTS ix_atrium_remote_items_org')
+    c.execute('DROP TABLE IF EXISTS atrium_remote_items')
+    c.execute("DELETE FROM meta WHERE key='atrium_local_rev'")
+    c.execute("UPDATE meta SET value='59' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=59')
+
+
+def as_v58(path):
+  as_v59(path)
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '59':
+      raise AssertionError('fixture must be schema 59')
+    if c.execute('SELECT 1 FROM message_compact_meta LIMIT 1').fetchone():
+      raise AssertionError('fixture must contain no v59 message_compact_meta data')
+    c.execute('BEGIN')
+    c.execute('DROP INDEX IF EXISTS ix_msg_compact_run')
+    c.execute('DROP INDEX IF EXISTS ix_msg_compact_conv_quiet')
+    c.execute('DROP TABLE IF EXISTS message_compact_meta')
+    c.execute("UPDATE meta SET value='58' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=58')
+
+
+def as_v57(path):
+  as_v58(path)
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '58':
+      raise AssertionError('fixture must be schema 58')
+    if any(c.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
+           for table in ('atrium_custom_icons', 'atrium_icon_audit')):
+      raise AssertionError('fixture must contain no v58 atrium custom icon data')
+    if c.execute("SELECT 1 FROM atrium_items WHERE icon_ref LIKE 'sha256:%' LIMIT 1").fetchone():
+      raise AssertionError('fixture must contain no v58 sha256 icon_ref data')
+    c.execute('BEGIN')
+    c.execute('DROP TRIGGER IF EXISTS atrium_icon_audit_append_only')
+    c.execute('DROP INDEX IF EXISTS ix_atrium_icon_audit_rev')
+    c.execute('DROP TABLE IF EXISTS atrium_icon_audit')
+    c.execute('DROP INDEX IF EXISTS ix_atrium_custom_icons_uploader')
+    c.execute('DROP INDEX IF EXISTS ix_atrium_custom_icons_created')
+    c.execute('DROP TABLE IF EXISTS atrium_custom_icons')
+    c.execute("DELETE FROM meta WHERE key='atrium_icons_rev'")
+    c.execute("UPDATE meta SET value='57' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=57')
+
+
+def as_v56(path):
+  as_v57(path)
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '57':
+      raise AssertionError('fixture must be schema 57')
+    if c.execute('SELECT 1 FROM widget_names LIMIT 1').fetchone():
+      raise AssertionError('fixture must contain no v57 widget_names data')
+    c.execute('BEGIN')
+    c.execute('DROP TRIGGER IF EXISTS tr_widget_names_msg_cancelled')
+    c.execute('DROP INDEX IF EXISTS ix_messages_conv_widget')
+    c.execute('DROP INDEX IF EXISTS ix_widget_names_conv')
+    c.execute('DROP INDEX IF EXISTS uq_widget_names_norm')
+    c.execute('DROP TABLE IF EXISTS widget_names')
+    c.execute("UPDATE meta SET value='56' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=56')
+
+
+def as_v55(path):
+  as_v56(path)
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '56':
+      raise AssertionError('fixture must be schema 56')
+    if c.execute('SELECT 1 FROM widget_attachments LIMIT 1').fetchone():
+      raise AssertionError('fixture must contain no v56 widget_attachments data')
+    c.execute('BEGIN')
+    c.execute('DROP INDEX IF EXISTS ix_widget_attachments_att')
+    c.execute('DROP INDEX IF EXISTS ix_widget_attachments_order')
+    c.execute('DROP TABLE IF EXISTS widget_attachments')
+    c.execute("UPDATE meta SET value='55' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=55')
+
+
 def as_v54(path):
+  as_v55(path)
   with closing(sqlite3.connect(path)) as c, c:
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '55':
       raise AssertionError('fixture must be schema 55')

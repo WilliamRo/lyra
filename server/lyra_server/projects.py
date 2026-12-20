@@ -843,18 +843,18 @@ class ProjectsMixin:
     if conv_kind is None:
       row = c.execute('SELECT kind FROM conversations WHERE id=?', (cid,)).fetchone()
       conv_kind = row['kind'] if row else None
-    if conv_kind is None or conv_kind in ('human_dm', 'agent_guest'):
+    if conv_kind is None:
       return False
     read_all = (
       False if not allow_read_all
       else (can_read_all(viewer, False) if include_all is None else bool(include_all))
     )
-    return bool(read_all or self._can_chat(c, cid, viewer))
+    return self._agent_spectator(c, viewer, read_all) or (
+      conv_kind not in ('human_dm', 'agent_guest') and self._can_chat(c, cid, viewer))
 
   def task_history(self, tid, include_people=True, viewer=None):
     """The full timeline of one task, oldest first."""
-    with self.db.lock:
-      c = self.db.conn
+    with self.db.read() as c:
       if not c.execute('SELECT 1 FROM tasks WHERE id=?', (tid,)).fetchone():
         raise ApiError(404, 'no_task', 'unknown task')
       rows = c.execute(HISTORY_SELECT + ' WHERE h.task_id=? ORDER BY h.id', (tid,)).fetchall()
@@ -900,9 +900,13 @@ class ProjectsMixin:
     if uniq:
       rows = c.execute(f"SELECT id, kind FROM conversations WHERE id IN ({','.join('?' * len(uniq))})", uniq).fetchall()
       conv_kinds = {r['id']: r['kind'] for r in rows}
-    if origin and not self._agent_can_view_conv(
+    refs = [e.get('source_message_id') for e in entries]
+    if origin:
+      refs.append(origin.get('message_id'))
+    hidden = self._hidden_quiet_ids(c, viewer, refs)
+    if origin and (origin.get('message_id') in hidden or not self._agent_can_view_conv(
         c, viewer, origin.get('conversation_id'), conv_kinds.get(origin.get('conversation_id')),
-        include_all=read_all, allow_read_all=allow_read_all):
+        include_all=read_all, allow_read_all=allow_read_all)):
       origin = None
       if task_meta is not None:
         task_meta['origin_message_id'] = None
@@ -921,11 +925,22 @@ class ProjectsMixin:
           aids.add(att['id'])
     allowed_att = set()
     if aids:
+      read_all = self._agent_spectator(c, viewer, read_all)
       rows = c.execute(
-        f'SELECT a.id, a.uploader_id, m.conversation_id, cv.kind AS conv_kind FROM attachments a '
-        f'LEFT JOIN message_attachments ma ON ma.attachment_id=a.id '
-        f'LEFT JOIN messages m ON m.id=ma.message_id '
-        f'LEFT JOIN conversations cv ON cv.id=m.conversation_id WHERE a.id IN ({",".join("?" * len(aids))})',
+        f'WITH resolved AS ('
+        f'  SELECT a.id, a.uploader_id, '
+        f'    COALESCE(m.conversation_id, '
+        f'      (SELECT wm.conversation_id FROM widget_attachments wa '
+        f'       JOIN messages wm ON wm.id=wa.widget_message_id '
+        f'       WHERE wa.attachment_id=a.id ORDER BY wa.widget_message_id ASC LIMIT 1)'
+        f'    ) AS resolved_cid '
+        f'  FROM attachments a '
+        f'  LEFT JOIN message_attachments ma ON ma.attachment_id=a.id '
+        f'  LEFT JOIN messages m ON m.id=ma.message_id '
+        f'  WHERE a.id IN ({",".join("?" * len(aids))})'
+        f') '
+        f'SELECT resolved.id, resolved.uploader_id, resolved.resolved_cid AS conversation_id, '
+        f'cv.kind AS conv_kind FROM resolved LEFT JOIN conversations cv ON cv.id=resolved.resolved_cid',
         tuple(aids),
       ).fetchall()
       by_id = {}
@@ -936,15 +951,15 @@ class ProjectsMixin:
         if not attached:
           if group[0]['uploader_id'] == viewer['id']:
             allowed_att.add(aid)
-        elif all(r['conv_kind'] not in ('human_dm', 'agent_guest') for r in attached):
-          if read_all or any(self._can_chat(c, r['conversation_id'], viewer) for r in attached):
-            allowed_att.add(aid)
+        elif read_all or (all(r['conv_kind'] not in ('human_dm', 'agent_guest') for r in attached)
+                          and any(self._can_chat(c, r['conversation_id'], viewer) for r in attached)):
+          allowed_att.add(aid)
     out = []
     for e in entries:
       src_cid = e.get('source_conversation_id')
       src_mid = e.get('source_message_id')
-      if (src_cid is not None or (not allow_read_all and src_mid is not None)) and not self._agent_can_view_conv(
-          c, viewer, src_cid, conv_kinds.get(src_cid), include_all=read_all, allow_read_all=allow_read_all):
+      if src_mid in hidden or ((src_cid is not None or src_mid is not None) and not self._agent_can_view_conv(
+          c, viewer, src_cid, conv_kinds.get(src_cid), include_all=read_all, allow_read_all=allow_read_all)):
         src_cid = None
         src_mid = None
       art = e.get('artifact_refs')
@@ -991,16 +1006,17 @@ class ProjectsMixin:
           include_all=read_all, allow_read_all=allow_read_all,
         )
       }
+      readable_origins.difference_update(self._hidden_quiet_ids(c, viewer, readable_origins))
     for t in tasks:
       oid = t.get('origin_message_id')
       if type(oid) is int and ((oid in seen_rows or not allow_read_all) and oid not in readable_origins):
         t['origin_message_id'] = None
-      cw = t.get('current_work')
-      if isinstance(cw, dict):
-        _, [scrubbed] = self._scrub_agent_timeline(
-          c, viewer, [cw], include_all=read_all, allow_read_all=allow_read_all,
-        )
-        t['current_work'] = scrubbed
+      for key in ('current_work', 'blocked_update'):
+        update = t.get(key)
+        if isinstance(update, dict):
+          _, [t[key]] = self._scrub_agent_timeline(
+            c, viewer, [update], include_all=read_all, allow_read_all=allow_read_all,
+          )
     return tasks
 
   def task_timeline(self, tid, viewer=None, *, include_all=None, require_membership=False, allow_read_all=True,
@@ -1079,6 +1095,7 @@ class ProjectsMixin:
           if self._agent_can_view_conv(c, viewer, e['conversation_id'], e['kind'],
                                        include_all=eff_read_all, allow_read_all=scrub_allow):
             permitted.add(e['id'])
+        permitted.difference_update(self._hidden_quiet_ids(c, viewer, permitted))
         for entry in gantt['corrections']:
           if entry.get('evidence_message_id') not in permitted:
             entry.pop('evidence_message_id', None)

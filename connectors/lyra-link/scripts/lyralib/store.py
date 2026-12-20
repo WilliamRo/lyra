@@ -42,7 +42,8 @@ def atomic_write(path, text, mode=0o600):
   atomic_write_bytes(path, text.encode('utf-8'), mode)
 
 
-def _attachments_directory(handle):
+def attachment_directory_path(handle):
+  """Validate the local handle directory without creating a download."""
   root = state_root().resolve()
   directory = root / memory_handle(handle) / 'attachments'
   if directory.resolve() != directory or _synced_directory(directory):
@@ -56,17 +57,22 @@ def _attachments_directory(handle):
 
 
 def attachments_dir(handle):
-  directory = _attachments_directory(handle)
+  directory = attachment_directory_path(handle)
   directory.mkdir(mode=0o700, parents=True, exist_ok=True)
   return directory
 
 
 def private_attachment_path(dest_path):
   dest = Path(dest_path).absolute()
-  directory = _attachments_directory(dest.parent.parent.name)
+  directory = attachment_directory_path(dest.parent.parent.name)
   path = directory / dest.name
   if dest.parent.resolve() != directory or path.resolve() != path or dest.resolve() != path:
     raise ValueError('download destination must be in the private handle attachment directory')
+  _secure_attachments_dir(directory)
+  return path
+
+
+def _secure_attachments_dir(directory):
   directory.mkdir(mode=0o700, parents=True, exist_ok=True)
   if os.name == 'nt':
     # Replace inherited and explicit grants on the dedicated download folder.
@@ -93,7 +99,21 @@ $acl.AddAccessRule($rule)
     if directory.stat().st_uid != os.getuid():
       raise ValueError('unexpected attachment directory owner')
     directory.chmod(0o700)
-  return path
+
+
+def save_new_attachment(handle, extension, data):
+  """Create a fresh private file. Never replace a delivery or a prior read."""
+  if not re.fullmatch(r'[a-z0-9]+', extension):
+    raise ValueError('invalid attachment extension')
+  directory = attachment_directory_path(handle)
+  _secure_attachments_dir(directory)
+  fd, name = tempfile.mkstemp(dir=directory, prefix='read-', suffix='.' + extension)
+  try:
+    _write_bytes(fd, name, data, private_acl=True)
+  except BaseException:
+    Path(name).unlink(missing_ok=True)
+    raise
+  return Path(name)
 
 
 def _private_windows_file(path):
@@ -106,17 +126,21 @@ def _private_windows_file(path):
                  capture_output=True, **flags)
 
 
+def _write_bytes(fd, name, data, *, private_acl):
+  with os.fdopen(fd, 'wb') as fh:
+    if private_acl and os.name == 'nt':
+      _private_windows_file(name)
+    fh.write(data)
+    fh.flush()
+    os.fsync(fh.fileno())
+
+
 def atomic_write_bytes(path, data, mode=0o600, *, private_acl=False):
   path = Path(path)
   path.parent.mkdir(parents=True, exist_ok=True)
   fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix='.tmp-')
   try:
-    with os.fdopen(fd, 'wb') as fh:
-      if private_acl and os.name == 'nt':
-        _private_windows_file(tmp)
-      fh.write(data)
-      fh.flush()
-      os.fsync(fh.fileno())
+    _write_bytes(fd, tmp, data, private_acl=private_acl)
     os.chmod(tmp, mode)
     os.replace(tmp, path)
   except BaseException:

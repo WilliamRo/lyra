@@ -92,7 +92,10 @@
 .wi-open-btn {
   flex: none;
   border: 0;
-  background: transparent;
+  --ctl-bg: transparent;
+  --ctl-bd: transparent;
+  --ctl-r: 6px;
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--accent);
   font: inherit;
   font-size: .84rem;
@@ -102,7 +105,8 @@
   cursor: pointer;
 }
 .wi-open-btn:hover {
-  background: var(--hover);
+  --ctl-bg: var(--hover);
+  background: var(--ctl-host-bg, var(--ctl-bg));
 }
 .wi-open-btn:focus-visible {
   outline: 2px solid var(--accent);
@@ -385,8 +389,11 @@
   font-size: .75rem;
 }
 .wi-batch-link {
-  border: 1px solid var(--line);
-  background: var(--raised);
+  --ctl-bg: var(--raised);
+  --ctl-bd: var(--line);
+  --ctl-r: 999px;
+  border: 1px solid var(--ctl-host-bd, var(--ctl-bd));
+  background: var(--ctl-host-bg, var(--ctl-bg));
   color: var(--accent);
   font: inherit;
   font-size: .75rem;
@@ -396,8 +403,10 @@
   cursor: pointer;
 }
 .wi-batch-link:hover {
-  background: var(--hover);
-  border-color: var(--accent);
+  --ctl-bg: var(--hover);
+  --ctl-bd: var(--accent);
+  background: var(--ctl-host-bg, var(--ctl-bg));
+  border-color: var(--ctl-host-bd, var(--ctl-bd));
 }
 .wi-batch-link:focus-visible {
   outline: 2px solid var(--accent);
@@ -426,10 +435,22 @@
   text-decoration: underline;
 }
 
-@media (pointer: coarse), (max-width: 959px) {
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
   .wi-batch-link {
     min-height: 36px;
     padding: .2rem .55rem;
+  }
+}
+@media (width < 640px) {
+  .wi-batch-link.ctl-face,
+  .wi-open-btn.ctl-face {
+    min-height: var(--ctl-hit);
+    height: auto;
+    border: 0 solid transparent;
+  }
+  .wi-batch-link.ctl-face:focus-visible,
+  .wi-open-btn.ctl-face:focus-visible {
+    outline: none;
   }
 }
 .wi-age {
@@ -530,6 +551,7 @@ html.is-drawer-resizing { cursor: ew-resize; }
   }
   .drawer-resize-handle { display: none; }
 }
+html[data-kb="1"] .drawer-sheet { padding-bottom: 0; }
 @media (prefers-reduced-motion: reduce) {
   .drawer-sheet[open] { animation: drawer-fade 120ms ease; }
   .drawer-sheet[open].closing { animation: drawer-fade 120ms ease reverse both; }

@@ -71,8 +71,8 @@ function setAvatarDraft(name, av, mcp) {
       h('input', { id: 'av-client', maxlength: '64', value: mcp.runtime || '' })));
     if (mcp.eligible) {
       const note = h('p', { id: 'av-readall-note', class: 'av-readall-note', hidden: !mcp.read_all },
-        'This seat can then read every chat it is not in, including guest-shared chats and attachment details, '
-        + 'and what it reads leaves the board for its cloud provider. Person-to-person DMs stay private.');
+        'This seat can then read every chat in this org it is not in, including direct messages between people, '
+        + 'chats with guests and sent files. What it reads leaves the board for its cloud provider.');
       const sw = h('button', { type: 'button', role: 'switch', id: 'av-readall', class: 'control-switch-row av-readall',
         'aria-checked': String(!!mcp.read_all), 'aria-describedby': 'av-readall-note',
         onclick: () => { const on = sw.getAttribute('aria-checked') !== 'true'; sw.setAttribute('aria-checked', String(on)); note.hidden = !on; renderAvatarDialog(); } },

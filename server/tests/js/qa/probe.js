@@ -3232,11 +3232,12 @@
       ok(getComputedStyle(sendBtn).boxShadow === 'none', 'solid Send has no shadow');
       const sendRect = sendBtn.getBoundingClientRect();
       if (matchMedia('(width < 640px)').matches) {
-        ok(sendRect.height === 34 && parseFloat(getComputedStyle(sendBtn, '::after').height) >= 44, 'compact Send with full tap target');
+        ok(Math.round(sendRect.height) === 44 && Math.round(parseFloat(getComputedStyle(sendBtn, '::before').height)) === 34, 'compact Send face with 44px tap target');
       } else {
         ok(sendRect.height >= (mob ? 43.5 : 35.5) && parseFloat(getComputedStyle(sendBtn).fontSize) < 14.5, 'Send size ok');
       }
-      const crSend = contrast(rgb(getComputedStyle(sendBtn).color), effectiveBg(sendBtn));
+      const sendBg = matchMedia('(width < 640px)').matches ? over(rgb(getComputedStyle(sendBtn, '::before').backgroundColor), effectiveBg(sendBtn)) : effectiveBg(sendBtn);
+      const crSend = contrast(rgb(getComputedStyle(sendBtn).color), sendBg);
       ok(crSend >= 4.5, `solid Send contrast ${crSend.toFixed(2)} < 4.5`);
       const prevTab = state().convTab || 'dm';
       await ensureConvTab('group');
@@ -3253,7 +3254,8 @@
 
       // Solid Sign in contrast check on resolved style
       const loginBtn = q('#login-form button[type="submit"]');
-      const crLogin = contrast(rgb(getComputedStyle(loginBtn).color), rgb(getComputedStyle(loginBtn).backgroundColor));
+      const loginBg = matchMedia('(width < 640px)').matches ? getComputedStyle(loginBtn, '::before').backgroundColor : getComputedStyle(loginBtn).backgroundColor;
+      const crLogin = contrast(rgb(getComputedStyle(loginBtn).color), rgb(loginBg));
       ok(crLogin >= 4.5, `solid Sign in contrast ${crLogin.toFixed(2)} < 4.5`);
 
       // Dialog neighbor parity (#project-dialog)

@@ -763,7 +763,7 @@
       var fromBtn = el(doc, 'button', {
         type: 'button',
         id: 'am-diary-from',
-        class: 'am-date-btn is-placeholder',
+        class: 'am-date-btn is-placeholder ctl-face is-compact',
         'aria-haspopup': 'dialog',
         'aria-expanded': 'false',
         'aria-label': 'Start date',
@@ -772,7 +772,7 @@
       var toBtn = el(doc, 'button', {
         type: 'button',
         id: 'am-diary-to',
-        class: 'am-date-btn is-placeholder',
+        class: 'am-date-btn is-placeholder ctl-face is-compact',
         'aria-haspopup': 'dialog',
         'aria-expanded': 'false',
         'aria-label': 'End date',
@@ -781,7 +781,7 @@
       var dateClearBtn = el(doc, 'button', {
         type: 'button',
         id: 'am-diary-date-clear',
-        class: 'am-date-clear-btn',
+        class: 'am-date-clear-btn ctl-face is-icon',
         'aria-label': 'Clear date range',
         hidden: true,
         text: '\u00D7',
@@ -796,7 +796,7 @@
       var clearBtn = el(doc, 'button', {
         type: 'button',
         id: 'am-diary-clear',
-        class: 'ghost am-diary-clear',
+        class: 'ghost am-diary-clear ctl-face',
         hidden: true,
         text: 'Clear',
       });
@@ -823,7 +823,7 @@
       presetDefs.forEach(function (def) {
         presetsRow.appendChild(el(doc, 'button', {
           type: 'button',
-          class: 'am-preset-btn',
+          class: 'am-preset-btn ctl-face is-compact',
           'data-preset': def.k,
           onclick: function () {
             if (!state) return;
@@ -838,7 +838,7 @@
       var calHead = el(doc, 'div', { class: 'am-cal-head' },
         el(doc, 'button', {
           type: 'button',
-          class: 'ghost am-cal-nav',
+          class: 'ghost am-cal-nav ctl-face is-icon',
           'data-cal-nav': '-1',
           'aria-label': 'Previous month',
           onclick: function () {
@@ -853,7 +853,7 @@
         calTitle,
         el(doc, 'button', {
           type: 'button',
-          class: 'ghost am-cal-nav',
+          class: 'ghost am-cal-nav ctl-face is-icon',
           'data-cal-nav': '1',
           'aria-label': 'Next month',
           onclick: function () {
@@ -873,7 +873,7 @@
       var calApplyBtn = el(doc, 'button', {
         type: 'button',
         id: 'am-cal-apply',
-        class: 'primary am-cal-apply',
+        class: 'primary am-cal-apply ctl-face',
         onclick: function () {
           if (!state || !state.dateDraft) return;
           var d = state.dateDraft;
@@ -884,7 +884,7 @@
       });
       var calCloseBtn = el(doc, 'button', {
         type: 'button',
-        class: 'ghost am-cal-close',
+        class: 'ghost am-cal-close ctl-face',
         onclick: function () { closeDatePopover((state && state.dateDraft && state.dateDraft.anchor) || 'from'); },
         text: 'Close',
       });
@@ -908,7 +908,7 @@
       var tagPopClear = el(doc, 'button', {
         type: 'button',
         id: 'am-tag-pop-clear',
-        class: 'ghost am-tag-pop-clear',
+        class: 'ghost am-tag-pop-clear ctl-face',
         hidden: true,
         onclick: function () {
           if (!state) return;
@@ -1071,7 +1071,7 @@
       if (s.filters.taskId != null) {
         diaryUi.summaryRow.appendChild(el(doc, 'button', {
           type: 'button',
-          class: 'am-task-filter',
+          class: 'am-task-filter ctl-face is-compact',
           'aria-label': 'Clear Task #' + s.filters.taskId + ' filter',
           onclick: function () {
             s.filters.taskId = null;
@@ -1111,7 +1111,7 @@
         var on = s.filters.tag === item.tag;
         rail.appendChild(el(doc, 'button', {
           type: 'button',
-          class: 'am-tag-chip',
+          class: 'am-tag-chip ctl-face is-compact',
           'data-tag': item.tag,
           'aria-pressed': String(on),
           onclick: function () {
@@ -1127,7 +1127,7 @@
       var moreBtn = el(doc, 'button', {
         type: 'button',
         id: 'am-tags-more',
-        class: 'am-tags-trigger',
+        class: 'am-tags-trigger ctl-face is-compact',
         'aria-haspopup': 'dialog',
         'aria-expanded': String(!diaryUi.tagPopover.hidden),
         onclick: openTagPopover,
@@ -1151,7 +1151,7 @@
           el(doc, 'span', { text: s.diaryError }),
           el(doc, 'button', {
             type: 'button',
-            class: 'ghost',
+            class: 'ghost ctl-face',
             onclick: function () { fetchDiary(s); },
             text: 'Retry',
           })
@@ -1201,7 +1201,7 @@
             el(doc, 'span', { text: 'Delete ' + refText + '?' }),
             el(doc, 'button', {
               type: 'button',
-              class: 'danger',
+              class: 'danger ctl-face',
               'data-act': 'confirm-delete',
               disabled: busy,
               onclick: function () { deleteDiaryEntry(s, entry); },
@@ -1209,7 +1209,7 @@
             }),
             el(doc, 'button', {
               type: 'button',
-              class: 'ghost',
+              class: 'ghost ctl-face',
               'data-act': 'cancel-delete',
               disabled: busy,
               onclick: function () {
@@ -1222,7 +1222,7 @@
         } else {
           actionsEl.appendChild(el(doc, 'button', {
             type: 'button',
-            class: 'quiet danger am-diary-del-btn',
+            class: 'quiet danger am-diary-del-btn ctl-face',
             'data-act': 'delete-diary',
             'aria-label': 'Delete ' + refText,
             disabled: busy,
@@ -1261,7 +1261,7 @@
             var active = s.filters.tag === t;
             metaEl.appendChild(el(doc, 'button', {
               type: 'button',
-              class: 'am-tag-chip',
+              class: 'am-tag-chip ctl-face is-compact',
               'data-tag': t,
               'aria-pressed': String(active),
               onclick: function () {
@@ -1275,7 +1275,7 @@
           if (entry.task_id != null) {
             metaEl.appendChild(el(doc, 'button', {
               type: 'button',
-              class: 'am-diary-link is-task',
+              class: 'am-diary-link is-task ctl-face is-compact',
               'data-task-id': String(entry.task_id),
               'data-tip': entry.task_title ? ('Task #' + entry.task_id + ': ' + entry.task_title) : ('Open Task #' + entry.task_id),
               onclick: function () {
@@ -1290,7 +1290,7 @@
           if (entry.message_id != null) {
             metaEl.appendChild(el(doc, 'button', {
               type: 'button',
-              class: 'am-diary-link is-msg',
+              class: 'am-diary-link is-msg ctl-face is-compact',
               'data-msg-id': String(entry.message_id),
               'data-tip': 'Jump to message #' + entry.message_id,
               onclick: function () {

@@ -72,7 +72,7 @@ class CollaborativeWidgets(_GuestFederationBase):
     return result['result']['structuredContent']
 
   def test_upgrade_downgrade_backup_restore_and_cascade(self):
-    self.assertEqual(SCHEMA_VERSION, 55)
+    self.assertEqual(SCHEMA_VERSION, 60)
     self.grants(everyone=True, collaborators=[dict(principal_id=self.peer.pid, effect='deny')])
     self.api(self.g, 'PATCH', self.path, dict(expected_rev=1, title='Changed'))
     script = load_script('downgrade_v50')
@@ -86,8 +86,8 @@ class CollaborativeWidgets(_GuestFederationBase):
         tables = ('guest_invites', 'guest_tokens', 'guest_projects', 'guest_tasks', 'widget_states',
                   'widget_collaborators', 'widget_state_audit')
         columns = {name: [tuple(r) for r in db.all(f'PRAGMA table_info({name})')] for name in tables}
-        self.assertEqual(db._version(), 55)
-        self.assertEqual(db.one('PRAGMA user_version')[0], 55)
+        self.assertEqual(db._version(), 60)
+        self.assertEqual(db.one('PRAGMA user_version')[0], 60)
         with db.tx() as c:
           for pid in (None, self.peer.pid):
             with self.assertRaises(sqlite3.IntegrityError):
@@ -99,6 +99,11 @@ class CollaborativeWidgets(_GuestFederationBase):
             c.execute("INSERT INTO widget_state_audit(message_id,rev,event_kind,actor_principal_id,fields_json,"
                       "before_json,after_json,created_at) VALUES(?,2,'state_edit',?,'[]','{}','{}',1)",
                       (self.mid, self.ctrl.pid))
+      self.assertEqual(load_script('downgrade_v59').main([str(copy), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v58').main([str(copy), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v57').main([str(copy), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v56').main([str(copy), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v55').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v54').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v53').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v52').main([str(copy), '--yes']), 0)
@@ -125,7 +130,7 @@ class CollaborativeWidgets(_GuestFederationBase):
         self.assertIsNone(c.execute("SELECT 1 FROM sqlite_master WHERE name='widget_state_audit'").fetchone())
       for _ in range(2):
         with closing(Database(copy)) as db:
-          self.assertEqual(db._version(), 55)
+          self.assertEqual(db._version(), 60)
           for table in tables:
             self.assertEqual([tuple(r) for r in db.all(f'PRAGMA table_info({table})')], columns[table])
           self.assertEqual(tuple(db.one('SELECT title,rev,last_edited_at,last_edited_by_principal_id '

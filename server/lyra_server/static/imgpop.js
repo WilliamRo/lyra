@@ -175,14 +175,14 @@
 
     var prevBtn = doc.createElement('button');
     prevBtn.type = 'button';
-    prevBtn.className = 'lyra-imgpop-nav is-prev';
+    prevBtn.className = 'lyra-imgpop-nav is-prev ctl-face is-icon';
     prevBtn.setAttribute('aria-label', 'Previous image');
     prevBtn.dataset.tip = 'Previous image (A)';
     prevBtn.hidden = true;
     prevBtn.appendChild(icon(doc, 'M15 18l-6-6 6-6'));
     var nextBtn = doc.createElement('button');
     nextBtn.type = 'button';
-    nextBtn.className = 'lyra-imgpop-nav is-next';
+    nextBtn.className = 'lyra-imgpop-nav is-next ctl-face is-icon';
     nextBtn.setAttribute('aria-label', 'Next image');
     nextBtn.dataset.tip = 'Next image (D)';
     nextBtn.hidden = true;
@@ -201,12 +201,12 @@
     readout.textContent = '100%';
     var reset = doc.createElement('button');
     reset.type = 'button';
-    reset.className = 'lyra-imgpop-btn lyra-imgpop-reset';
+    reset.className = 'lyra-imgpop-btn lyra-imgpop-reset ctl-face';
     reset.textContent = '1:1';
     reset.setAttribute('aria-label', 'Reset zoom to fit');
     reset.dataset.tip = 'Reset zoom (0)';
     var open = doc.createElement('a');
-    open.className = 'lyra-imgpop-btn';
+    open.className = 'lyra-imgpop-btn ctl-face is-icon';
     open.setAttribute('target', '_blank');
     open.setAttribute('rel', 'noopener noreferrer');
     open.setAttribute('aria-label', 'Open original image');
@@ -214,7 +214,7 @@
     open.appendChild(icon(doc, 'M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5'));
     var close = doc.createElement('button');
     close.type = 'button';
-    close.className = 'lyra-imgpop-btn lyra-imgpop-close';
+    close.className = 'lyra-imgpop-btn lyra-imgpop-close ctl-face is-icon';
     close.setAttribute('aria-label', 'Close image viewer');
     close.dataset.tip = 'Close (Esc)';
     close.appendChild(icon(doc, 'M6 6l12 12M18 6L6 18'));
@@ -525,7 +525,7 @@
     setState(st);
     ui.error.hidden = true;
     ui.img.setAttribute('alt', item.alt || '');
-    var href = safeHref(item.href || item.src);
+    var href = item.href === false ? null : safeHref(item.href || item.src);
     if (href) { ui.open.setAttribute('href', href); ui.open.hidden = false; }
     else { ui.open.removeAttribute('href'); ui.open.hidden = true; }
     var multi = gallery.length > 1;
@@ -624,19 +624,19 @@
       gallery = o.items.map(function (it) {
         return {
           src: it.src, thumbSrc: it.thumbSrc || '', thumbEl: it.thumbEl || null,
-          alt: it.alt || '', href: it.href || it.src, trigger: it.trigger || null,
+          alt: it.alt || '', href: it.href === false ? false : (it.href || it.src), trigger: it.trigger || null,
         };
       });
       galleryIndex = Math.max(0, Math.min(gallery.length - 1, Number(o.index) || 0));
     } else {
       gallery = [{
         src: src, thumbSrc: o.thumbSrc || '', thumbEl: o.thumbEl || null,
-        alt: o.alt || '', href: o.href || src, trigger: o.trigger || null,
+        alt: o.alt || '', href: o.href === false ? false : (o.href || src), trigger: o.trigger || null,
       }];
       galleryIndex = 0;
     }
     var cur = gallery[galleryIndex];
-    var href = safeHref(cur.href || cur.src);
+    var href = cur.href === false ? null : safeHref(cur.href || cur.src);
     if (typeof u.dialog.showModal !== 'function') {
       if (href) (doc.defaultView || root).open(href, '_blank', 'noopener');
       return false;

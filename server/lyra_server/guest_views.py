@@ -31,7 +31,7 @@ def guest_message(message):
   if 'comment_threads' in message:
     data['comment_threads'] = [guest_comment_thread(t) for t in message['comment_threads']]
   for field in ('question_states', 'closed_card_indices', 'message_kind', 'widget_message_id',
-                'widget', 'widget_action', 'authority'):
+                'widget', 'widget_action', 'authority', 'compact'):
     if field in message:
       data[field] = message[field]
   if 'question_replies' in message:
@@ -42,18 +42,64 @@ def guest_message(message):
 
 
 @guest_redact.guest_fragment
+def guest_run(message):
+  run = message['compact_run']
+  return {
+    'id': message['id'],
+    'conversation_id': message['conversation_id'],
+    'message_kind': 'compact_run',
+    'sender': guest_person(message['sender']),
+    'created_at': message['created_at'],
+    'compact_run': {
+      'run_id': run['run_id'],
+      'first_id': run['first_id'],
+      'last_id': run['last_id'],
+      'key': run['key'],
+      'kind': run['kind'],
+      'title': run['title'],
+      'count': run['count'],
+      'quiet': bool(run['quiet']),
+      'has_non_quiet': bool(run['has_non_quiet']),
+      'unread_count': int(run['unread_count']),
+      'first_created_at': run['first_created_at'],
+      'last_created_at': run['last_created_at'],
+      'widget_message_id': run['widget_message_id'],
+      'latest_widget_rev': run['latest_widget_rev'],
+      'latest_summary': run['latest_summary'],
+      'latest_items': [
+        {
+          'id': item['id'],
+          'sender': guest_person(item['sender']),
+          'summary': item['summary'],
+          'kind': item['kind'],
+          'quiet': bool(item['quiet']),
+          'widget_rev': item['widget_rev'],
+          'created_at': item['created_at'],
+        }
+        for item in run.get('latest_items') or ()
+      ],
+    },
+  }
+
+
+@guest_redact.guest_fragment
 def guest_pin(pin):
   msg = pin.get('message') or {}
+  msg_out = {
+    'id': msg['id'],
+    'conversation_id': msg['conversation_id'],
+    'created_at': msg['created_at'],
+    'excerpt': msg['excerpt'],
+    'sender': guest_person(msg['sender']),
+  }
+  if 'message_kind' in msg:
+    msg_out['message_kind'] = msg['message_kind']
+  if 'widget' in msg:
+    msg_out['widget'] = msg['widget']
   return {
     'conversation_id': pin['conversation_id'],
     'message_id': pin['message_id'],
     'pinned_at': pin['pinned_at'],
     'pinned_by': guest_person(pin['pinned_by']),
-    'message': {
-      'id': msg['id'],
-      'conversation_id': msg['conversation_id'],
-      'created_at': msg['created_at'],
-      'excerpt': msg['excerpt'],
-      'sender': guest_person(msg['sender']),
-    },
+    'message': msg_out,
   }

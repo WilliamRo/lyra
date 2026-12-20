@@ -332,10 +332,26 @@ class FederationMixin:
   def delete_saved_org(self, org_id):
     if not isinstance(org_id, int) or org_id <= 0:
       raise ApiError(422, 'bad_org_id', 'org_id must be a positive integer')
+    notify_atrium = False
     with self.db.tx() as c:
+      rev_before = self._atrium_rev(c)
+      had_remote = bool(
+        c.execute('SELECT 1 FROM atrium_remote_items WHERE saved_guest_org_id=? LIMIT 1', (org_id,)).fetchone()
+      )
       cur = c.execute('DELETE FROM saved_guest_orgs WHERE id=?', (org_id,))
+      if cur.rowcount > 0 and had_remote:
+        new_rev = self._atrium_rev(c)
+        if new_rev <= rev_before:
+          new_rev = rev_before + 1
+          c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('atrium_rev', ?)", (str(new_rev),))
+        self.events.append(
+          c, 'atrium', rev=new_rev, count=self._atrium_total_item_count(c), icons_rev=self._atrium_icons_rev(c),
+        )
+        notify_atrium = True
     if cur.rowcount == 0:
       raise ApiError(404, 'no_saved_org', 'saved org not found')
+    if notify_atrium:
+      self.events.notify()
     return {'ok': True, 'id': org_id}
 
   def unlock_saved_org(self, org_id):

@@ -1,84 +1,5 @@
 // Lyra board.js: pure board rules shared by app.js and the tests (no rendering, no network).
-//
-//   LyraBoard.quotaBars(pool)            -> remaining-quota bars per pool (or per named group when multi-group)
-//   LyraBoard.convGroups(convs, opts)    -> { pinned, dm, group (project nodes), team, page, pages } for the list
-//   LyraBoard.projectTree(convs, projects, opts) -> { nodes, pinned, elsewhere, suppressed }: project chats over task chats
-//   LyraBoard.ownerUnread(conv)          -> unread count that may alert the owner (0 for agent-to-agent)
-//   LyraBoard.teamDmsWith(convs, agentId)-> agent-to-agent DMs involving one agent, newest first
-//   LyraBoard.paginate(list, page, size) -> { items, page, pages }
-//   LyraBoard.attachmentRef(image)       -> "[Attachment #12: plot.png]"
-//   LyraBoard.insertAtSelection(textarea, text) inserts at the caret or over the selection
-//   LyraBoard.bindMiddleClick(el, fn)    -> middle-click gesture without the browser's autoscroll
-//   LyraBoard.growTextarea(el, maxPx)    -> auto-grow that never collapses a hidden textarea
-//   LyraBoard.attachmentLimit(settings), mbLabel(bytes), ATTACHMENT_CAP (10 MB)
-//
-// Wave 2 (schema v6):
-//   LyraBoard.isGroup(conv)              -> project or task group chat
-//   LyraBoard.groupContext(conv, projects) -> { project, task, leaderId } behind a group chat
-//   LyraBoard.extractMentions(body)      -> lowercase @handles, same rule as the server
-//   LyraBoard.mentionQuery(text, caret)  -> { start, end, query } while typing "@par", else null
-//   LyraBoard.mentionCandidates(members, query, limit, opts) / applyMention(text, q, handle)
-//   LyraBoard.agentLoad(agent) / compareAgentLoad(a, b) / sortByLoad(people, resolveAgent)
-//   LyraBoard.groupRoute(body, members, leaderId) -> who a group message reaches
-//   LyraBoard.deliveryBadges(deliveries) -> [{ handle, state, label, cls, title }]
-//   LyraBoard.questionsAnswered(msg, msgs, ownerId) -> a later owner reply to that message exists
-//   LyraBoard.filterServers(list, { text, status }), serverCounts(list), serverErrors(form)
-//
-// Stage 4F (windowed transcripts, message search, jumps, no Tab cycling):
-//   LyraBoard.WINDOW                     -> { initial: 25, page: 30, around: 30, edge: 80, keep: 25, tail: 200 }
-//   LyraBoard.windowFrom(response)       -> { hasBefore, hasAfter, oldestId, newestId, total }
-//   LyraBoard.mergeMessages(a, b)        -> one ascending list by id; b's copy wins for the same id
-//   LyraBoard.tailQuery(msgs) / windowQuery(msgs) -> the query that refreshes the live tail / an older window
-//   LyraBoard.cacheEntry(msgs, win, view), lruGet(map, key), lruPut(map, key, value, size) -> transcript cache rules
-//   LyraBoard.avatarFileProblem(file), refreshPeople(list, people) -> avatar upload guard, live name/avatar refresh
-//   LyraBoard.modelCatalog / modelControl / pickEffort / modelSelection / modelStatus -> Stage 5D model selector
-//   LyraBoard.earlierQuery(oldestId), laterQuery(newestId), aroundQuery(id), latestQuery()
-//   LyraBoard.prependScrollTop(beforeTop, beforeHeight, afterHeight) -> keeps the reader's place
-//   LyraBoard.atTop(box, edge) / atBottom(box, edge) -> scroll edges for lazy loading (80 px)
-//   LyraBoard.jumpPlan(id, loadedIds, convId, knownConvId) -> 'scroll' | 'around' | 'open' | 'locate'
-//   LyraBoard.searchPath(q, { convId, limit }) / searchable(q, min) / highlightParts(text, q)
-//   LyraBoard.tabAction({ mentionOpen, inComposer, shift, typing, inMenu, dialogOpen, modifier, modeSwitch })
-//     -> 'mention' (Tab picks the @handle), 'mode' (Task #258 R4: in the desktop composer with two or more
-//     delivery modes, Tab / Shift+Tab cycles the mode), 'unread' (Tab opens the Unread quick list, Task #26:
-//     plain Tab outside text fields, menus and dialogs) or 'block'; Tab never moves focus
-//   LyraBoard.unreadQuickList(convs)     -> the chats for the Unread quick list (Task #26): ownerUnread > 0 (the
-//     badge rule), those with unread mentions of the owner first, then the newest message first
-//   LyraBoard.unreadRowLabel(title, unread, mentions) -> "Route audit, 3 unread, 1 mention of you"
-//
-// Stage 5E (message reactions):
-//   LyraBoard.QUICK_EMOJI                -> the one quick reaction, a thumbs up
-//   LyraBoard.reactionPills(reactions, viewerId) -> [{ emoji, count, mine, names, title, label }] in first-reacted order
-//   LyraBoard.hasReacted(reactions, viewerId, emoji) / toggledReactions(reactions, viewer, emoji, add)
-//   LyraBoard.overlayReactions(reactions, pending, viewer) -> what to show while a toggle is in flight
-//   LyraBoard.rxWant(entry, desired) / rxDone(entry) -> one write in flight per (message, emoji), coalesced
-//   LyraBoard.staleRead(shown, id, startedAt) / reconcileReactions(rows, shown, startedAt, opts) -> every read
-//     of a message (single-message, tail, window, page, reconnect) is ordered by its start; older ones lose
-//   LyraBoard.pruneShown(shown, inflight, now, keepMs) -> forget old records, never one an older read still needs
-//   LyraBoard.rowStep(count, index, key) / controlStep(count, index, key) -> the thread's keyboard route
-//
-// Stage 5F (task timeline):
-//   LyraBoard.historyKindLabel(kind)     -> "Milestone", "Status", ... (never a prototype key)
-//   LyraBoard.timeline(entries)          -> [{ entry, current }] oldest first; the newest is current
-//   LyraBoard.historyButton(count, title) -> { count, label } for a task card's History button
-//   LyraBoard.currentWork(task)          -> { summary, at, kind } from task.current_work, or null
-//   LyraBoard.entryPeople(entry)         -> { workers, poster, showPoster }: who did the work (older rows: the
-//     poster) and whether "Posted by" is needed (not when the poster alone did it) (Task #21)
-//   LyraBoard.peopleNames(people)        -> "Dario", "Dario and Kimi", "Dario, Kimi and Gem"
-//   LyraBoard.activeWorker(task)         -> the person working on the task right now, or null
-//   LyraBoard.handoffLine(entry)         -> "Handoff: Dev → QA" from the row's handoff data ("nobody" on an empty
-//     side), or null when the row records none or its summary already says exactly that
-//   LyraBoard.patchReactions(msgs, messageId, reactions) -> a new list with that message's reactions replaced
-//   LyraBoard.canReact(conv, msg)        -> the viewer may add or remove reactions on this message
-//   LyraBoard.messageRef(msg)            -> "#1033" for a message the server has stored, else null (Task #17)
-//   LyraBoard.reactionPath(messageId, emoji) / reactionProbeQuery(messageId)
-//
-// Stage 5H / Task #175 / Task #184 (Senators and leadership charter):
-//   LyraBoard.ROLE_TIERS                 -> ['senator']
-//   LyraBoard.roleTag(role)              -> { cls, text } for the Consul (gold) or a Senator (neutral), else null
-//   LyraBoard.tierLabel(role)            -> "Senator" ('' for anything else)
-//   LyraBoard.textLength(s)              -> length in code points, as the server counts it
-//   LyraBoard.senatorRoster(senators) / senatorCandidates(agents) -> the Senators block's lists
-//   LyraBoard.readOnlyNote(conv)         -> why the composer is closed, or ''
+// Exported symbols are listed at the bottom of this file.
 (function (root) {
   'use strict';
 
@@ -366,7 +287,7 @@
     function mkBtn(dir, text, targetPage, disabled) {
       var btn = doc.createElement('button');
       btn.type = 'button';
-      btn.className = 'pager-btn';
+      btn.className = 'pager-btn ctl-face is-icon';
       btn.setAttribute('data-pager-dir', dir);
       btn.setAttribute('aria-label', text);
       if (o.hoverKeys !== false && isFineDesktop(doc) && (dir === 'prev' || dir === 'next')) {
@@ -866,11 +787,25 @@
 
   function idOf(m) { return m && m.id != null ? m.id : null; }
 
+  function msgEndId(m) {
+    if (m && m.compact_run && m.compact_run.last_id != null) return Number(m.compact_run.last_id) || 0;
+    return m && m.id != null ? Number(m.id) || 0 : 0;
+  }
+
+  function msgContainsId(m, id, convId) {
+    var n = Number(id);
+    if (!m || !Number.isFinite(n)) return false;
+    if (convId != null && m.conversation_id != null && Number(m.conversation_id) !== Number(convId)) return false;
+    if (Number(m.id) === n) return true;
+    var r = m.compact_run;
+    return !!(r && n >= Number(r.first_id) && n <= Number(r.last_id));
+  }
+
   function windowFrom(r) {
     var o = r || {};
     var msgs = o.messages || [];
     var first = msgs.length ? idOf(msgs[0]) : null;
-    var last = msgs.length ? idOf(msgs[msgs.length - 1]) : null;
+    var last = msgs.length ? msgEndId(msgs[msgs.length - 1]) : null;
     return {
       hasBefore: !!o.has_more_before, hasAfter: !!o.has_more_after,
       oldestId: o.oldest_id != null ? o.oldest_id : first,
@@ -880,6 +815,9 @@
   }
 
   function mergeMessages(current, incoming) {
+    if (root.LyraCompactRuns && root.LyraCompactRuns.mergeMessages) {
+      return root.LyraCompactRuns.mergeMessages(current, incoming);
+    }
     var byId = {};
     var keys = [];
     [current || [], incoming || []].forEach(function (list) {
@@ -903,10 +841,10 @@
   function tailQuery(msgs, opts) {
     var o = opts || {};
     var keep = o.keep || WINDOW.keep;
-    var ids = loadedIds(msgs);
-    if (!ids.length) return latestQuery();
-    var i = Math.max(0, ids.length - keep);
-    var anchor = i > 0 ? ids[i - 1] : ids[0] - 1;
+    var valid = (msgs || []).filter(function (m) { return idOf(m) != null; });
+    if (!valid.length) return latestQuery();
+    var i = Math.max(0, valid.length - keep);
+    var anchor = i > 0 ? msgEndId(valid[i - 1]) : valid[0].id - 1;
     return 'after=' + anchor + '&limit=' + (o.limit || WINDOW.tail);
   }
 
@@ -1276,11 +1214,11 @@
     return map;
   }
 
-  // Viewing an older window: refresh exactly the loaded ids (before = newest + 1).
+  // Viewing an older window: refresh exactly the loaded ids (before = newest end + 1).
   function windowQuery(msgs) {
-    var ids = loadedIds(msgs);
-    if (!ids.length) return latestQuery();
-    return 'before=' + (ids[ids.length - 1] + 1) + '&limit=' + Math.min(500, ids.length);
+    var valid = (msgs || []).filter(function (m) { return idOf(m) != null; });
+    if (!valid.length) return latestQuery();
+    return 'before=' + (msgEndId(valid[valid.length - 1]) + 1) + '&limit=' + Math.min(500, valid.length);
   }
 
   function latestQuery() { return 'limit=' + WINDOW.initial; }
@@ -1987,6 +1925,8 @@
     lruGet: lruGet,
     lruPut: lruPut,
     windowQuery: windowQuery,
+    msgEndId: msgEndId,
+    msgContainsId: msgContainsId,
     latestQuery: latestQuery,
     earlierQuery: earlierQuery,
     laterQuery: laterQuery,

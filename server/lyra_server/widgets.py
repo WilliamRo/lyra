@@ -8,15 +8,22 @@ import math
 import os
 from pathlib import Path
 import re
+import sqlite3
+import stat
 import tempfile
 import threading
 import time
+import unicodedata
 import zlib
 
+from .attachments import (
+  IMAGE_TYPES,
+  WIDGET_GUEST_MAX_BYTES, WIDGET_GUEST_MAX_FILES,
+  shell_upload_limit,
+)
 from .events import ApiError
-from .guest_redact import for_viewer, mask_credentials, reject_secrets
-from .registry import can_read_all
-from .guests import (guest_one_way, guest_widget_edit_reason, human_dm_peer_status, is_active_human,
+from .guest_redact import MASK, for_viewer, mask_credentials, reject_secrets
+from .guests import (GUEST_CONVS, guest_one_way, guest_widget_edit_reason, human_dm_peer_status, is_active_human,
                      project_widget_chat, require_agent_guest_scope, visible_widget_org_ids, widget_person)
 from .progress import GRANTED_CHATS
 from .security import LoginThrottle, new_token, token_hash
@@ -26,7 +33,7 @@ GZIP_LIMIT = 128 * 1024
 DAY = 86400
 EDIT_FIELDS = frozenset(('public', 'summary', 'title', 'chat'))
 CONTROLLER_FIELDS = frozenset(('ended', 'private_states', 'ack_actions', 'reject_actions', 'upload_id', 'html',
-                               'allow_collab_with_bot'))
+                               'allow_collab_with_bot', 'media_attachment_ids'))
 EDITOR_COLUMNS = ('ed.handle AS ed_handle,ed.display_name AS ed_display_name,ed.kind AS ed_kind,'
                   'w.last_edited_by_principal_id,w.last_edited_at,'
                   'w.last_edited_by_kind,w.last_edited_by_bot_token_id,w.last_edited_by_bot_label,')
@@ -36,7 +43,8 @@ RECEIPT = ('id', 'widget_message_id', 'action_message_id', 'action', 'status', '
 BOT_SCOPES = ('read_state', 'write_public', 'write_private', 'checkpoint', 'consume_actions',
               'widget_chat', 'wake_agents', 'escalate_actions', 'audio_source')
 BOT_SCOPE_COLS = tuple('scope_' + s for s in BOT_SCOPES)
-BOT_FORBIDDEN_FIELDS = frozenset(('html', 'upload_id', 'bundle_sha256', 'ended', 'allow_guest_audio'))
+BOT_FORBIDDEN_FIELDS = frozenset(('html', 'upload_id', 'bundle_sha256', 'ended', 'allow_guest_audio',
+                                  'media_attachment_ids'))
 BOT_WAKE_REASONS = frozenset(('your_turn', 'input_needed', 'state_changed'))
 BOT_DEFAULT_TTL = 4 * 3600
 BOT_AGENT_MAX_TTL = 24 * 3600
@@ -54,6 +62,43 @@ BOT_WRITE_RATE = 1.0
 BOT_ZERO_POLL_MAX = 60
 BOT_ZERO_POLL_WINDOW = 10.0
 BOT_OFFLINE_REASON = "The widget's bot is offline"
+WIDGET_NAME_MAX = 80
+WIDGET_RENAME_RATE_PER_MIN = 30
+_WIDGET_BIDI_CHARS = frozenset({
+  '\u061c', '\u200e', '\u200f',
+  '\u202a', '\u202b', '\u202c', '\u202d', '\u202e',
+  '\u2066', '\u2067', '\u2068', '\u2069',
+})
+
+
+def _has_forbidden_name_chars(text):
+  for ch in text:
+    if ch in _WIDGET_BIDI_CHARS or unicodedata.category(ch) in ('Cc', 'Cf', 'Cs'):
+      return True
+  return False
+
+
+def _widget_name_norm(text):
+  """Idempotent NFKC(casefold(NFKC(s))) normalization with collapsed whitespace."""
+  step1 = unicodedata.normalize('NFKC', text).casefold()
+  return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', step1)).strip()
+
+
+def _clean_widget_name(raw):
+  if raw is None:
+    return None, None
+  if not isinstance(raw, str):
+    raise ApiError(422, 'bad_widget_name', 'widget name must be a string or null')
+  if _has_forbidden_name_chars(raw):
+    raise ApiError(422, 'bad_widget_name', 'widget name contains forbidden control or format characters')
+  nfkc = unicodedata.normalize('NFKC', raw)
+  if _has_forbidden_name_chars(nfkc):
+    raise ApiError(422, 'bad_widget_name', 'widget name contains forbidden control or format characters')
+  name = re.sub(r'\s+', ' ', nfkc).strip()
+  if not (1 <= len(name) <= WIDGET_NAME_MAX):
+    raise ApiError(422, 'bad_widget_name', 'widget name must be 1 to 80 characters')
+  reject_secrets(name)
+  return name, _widget_name_norm(name)
 
 
 def _fields(data, allowed):
@@ -219,8 +264,11 @@ def _metadata(w, editor):
   allow_guest_audio = bool(w['allow_guest_audio']) if 'allow_guest_audio' in keys else False
   ed_kind = w['last_edited_by_kind'] if 'last_edited_by_kind' in keys else None
   ed_bot_label = w['last_edited_by_bot_label'] if 'last_edited_by_bot_label' in keys else None
+  custom_name = w['custom_name'] if 'custom_name' in keys else None
   return dict(
     {k: w[k] for k in META},
+    custom_name=custom_name,
+    display_name=(custom_name if custom_name is not None else w['title']),
     ended=bool(w['ended']),
     controller=controller,
     original_creator_principal_id=oc_id,
@@ -280,6 +328,9 @@ class WidgetsMixin:
     self._widget_bot_write_buckets = {}
     self._widget_bot_zero_polls = {}
     self._widget_bot_ip_throttle = LoginThrottle(max_failures=12, window_sec=60, clock=self.now)
+    self._widget_rename_rl = LoginThrottle(
+      max_failures=WIDGET_RENAME_RATE_PER_MIN, window_sec=60, clock=self.now,
+    )
     self._widget_bot_stopping = False
 
   def _widget_bot_notify(self):
@@ -302,10 +353,12 @@ class WidgetsMixin:
   def _widget_row(self, c, mid):
     return c.execute(
       'SELECT ' + EDITOR_COLUMNS + 'w.*, m.conversation_id,m.body,p.handle,p.display_name,'
+      'wn.name AS custom_name,'
       'oc.handle AS oc_handle,oc.display_name AS oc_display_name,oc.kind AS oc_kind,'
       'au.handle AS au_handle,au.display_name AS au_display_name,au.kind AS au_kind '
       'FROM widget_states w '
       'JOIN messages m ON m.id=w.message_id '
+      'LEFT JOIN widget_names wn ON wn.message_id=w.message_id '
       'LEFT JOIN principals p ON p.id=w.controller_principal_id '
       'LEFT JOIN principals ed ON ed.id=w.last_edited_by_principal_id '
       'LEFT JOIN principals oc ON oc.id=w.original_creator_principal_id '
@@ -666,11 +719,15 @@ class WidgetsMixin:
     widgets = self._batched(
         'SELECT ' + EDITOR_COLUMNS + 'w.message_id,w.bundle_sha256,w.controller_principal_id,w.ended,'
         'w.original_creator_principal_id,w.author_principal_id,w.quiet_actions,w.allow_collab_with_bot,w.allow_guest_audio,'
-        + ','.join('w.' + k for k in META) + ',p.handle,p.display_name,'
+        + ','.join('w.' + k for k in META) + ',m.conversation_id,cv.kind AS conv_kind,wn.name AS custom_name,'
+        'p.handle,p.display_name,'
         'oc.handle AS oc_handle,oc.display_name AS oc_display_name,oc.kind AS oc_kind,'
         'au.handle AS au_handle,au.display_name AS au_display_name,au.kind AS au_kind,'
         's.principal_id AS mine,'
         + ','.join('a.' + k for k in RECEIPT) + ',a.authority,a.delivery_target FROM widget_states w '
+        'JOIN messages m ON m.id=w.message_id '
+        'JOIN conversations cv ON cv.id=m.conversation_id '
+        'LEFT JOIN widget_names wn ON wn.message_id=w.message_id '
         'LEFT JOIN principals p ON p.id=w.controller_principal_id '
         'LEFT JOIN principals ed ON ed.id=w.last_edited_by_principal_id '
         'LEFT JOIN principals oc ON oc.id=w.original_creator_principal_id '
@@ -700,6 +757,12 @@ class WidgetsMixin:
         "WHERE widget_message_id IN ({marks}) AND event_kind != 'action_provenance' GROUP BY widget_message_id",
         widget_ids, c=c):
       bot_event_seqs[srow['widget_message_id']] = int(srow['seq'])
+    media_ids_by_mid = {}
+    for mrow in self._batched(
+        'SELECT widget_message_id, attachment_id FROM widget_attachments '
+        'WHERE widget_message_id IN ({marks}) ORDER BY widget_message_id, position, attachment_id',
+        widget_ids, c=c):
+      media_ids_by_mid.setdefault(mrow['widget_message_id'], []).append(int(mrow['attachment_id']))
     guest = for_viewer(self.db, viewer) is not None
     if guest:
       # Check current membership once per page, including historical editors.
@@ -713,8 +776,26 @@ class WidgetsMixin:
         with self.db.read() as snapshot:
           visible.update(visible_widget_org_ids(c or snapshot, pid, org_ids))
           visible.update(k for k, scopes in self._shared_scopes_map(c or snapshot, viewer, peers).items() if scopes)
+    agent = viewer is not None and 'kind' in viewer.keys() and viewer['kind'] == 'agent'
+    joined = set()
+    if agent and widget_ids:
+      joined = {r[0] for r in self._batched(
+        'SELECT m.id FROM messages m JOIN conversation_members cm ON cm.conversation_id=m.conversation_id '
+        "JOIN conversations cv ON cv.id=m.conversation_id AND cv.kind!='human_dm' "
+        'WHERE cm.principal_id=? AND m.id IN ({marks})', widget_ids, head=(pid,), c=c)}
+    rename_cache = {}
+    if pid is not None and widgets:
+      with self.db.read() as snapshot:
+        conn = c or snapshot
+        live_viewer = self._principal(conn, pid)
+        for w in widgets:
+          cid = w['conversation_id']
+          if cid not in rename_cache:
+            rename_cache[cid] = self._can_rename_widget_in_conv(conn, live_viewer, cid, w['conv_kind'])
     for w in widgets:
       mid = w['message_id']
+      cid = w['conversation_id']
+      spectator = agent and mid not in joined
       if w['last_edited_by_kind'] == 'bot':
         bl = w['last_edited_by_bot_label'] or 'Widget Bot'
         editor = {'kind': 'bot', 'label': bl, 'display_name': bl}
@@ -722,15 +803,17 @@ class WidgetsMixin:
         editor = _person_meta(w, 'ed', 'last_edited_by_principal_id')
         if guest and editor and editor['id'] not in visible:
           editor = {'display_name': 'Member'}
-      has_private = False if w['au_kind'] == 'guest' else (w['mine'] is not None)
+      has_private = not spectator and w['au_kind'] != 'guest' and w['mine'] is not None
       bot_row = bot_by_mid.get(mid)
-      admin_view = is_owner or (pid is not None and pid == w['controller_principal_id'])
+      admin_view = is_owner or (not spectator and pid is not None and pid == w['controller_principal_id'])
       bot_proj = _bot_view(bot_row, w, now, admin=admin_view)
       bot_label = bot_proj['label'] if bot_proj else None
-      rec = _receipt(w, bot_label=bot_label) if w['id'] else None
+      rec = _receipt(w, bot_label=bot_label) if w['id'] and not spectator else None
       wv = dict(_metadata(w, editor), bundle_sha256=w['bundle_sha256'],
                 has_private=has_private, pending_action=rec, bot=bot_proj,
-                bot_event_seq=bot_event_seqs.get(mid, 0))
+                bot_event_seq=bot_event_seqs.get(mid, 0),
+                media_ids=media_ids_by_mid.get(mid, []),
+                can_rename=rename_cache.get(cid, False))
       if w['quiet_actions']:
         wv['quiet_action_count'] = quiet_counts.get(mid, 0)
         wv['my_last_action'] = rec
@@ -791,17 +874,8 @@ class WidgetsMixin:
     elif 'guest_digest' in actor.keys():
       self.guest_ceiling_now(c, actor)
     conv = c.execute('SELECT * FROM conversations WHERE id=?', (cid,)).fetchone()
-    # Match list_messages. Recheck the spectator's current role in this snapshot.
-    spectator = include_all and not post and can_read_all(user, user['kind'] == 'owner')
-    if not conv:
-      raise ApiError(403, 'not_member')
-    if conv['kind'] == 'human_dm':
-      allowed = user['kind'] in ('owner', 'guest') and self._is_member(c, cid, user['id'])
-    elif conv['kind'] == 'agent_guest':
-      allowed = (spectator and user['kind'] == 'owner') or self._can_chat(c, cid, user)
-    else:
-      allowed = spectator or self._can_chat(c, cid, user)
-    if not allowed:
+    if not conv or not (self._can_chat(c, cid, user)
+                        or self._can_observe(c, user, conv['kind'], include_all and not post)):
       raise ApiError(403, 'not_member')
     if post:
       if user['kind'] == 'guest' and conv['kind'] == 'agent_guest':
@@ -817,12 +891,24 @@ class WidgetsMixin:
         require_agent_guest_scope(c, user, other, existing=True)
     return conv
 
+  def _can_rename_widget_in_conv(self, c, live_viewer, cid, conv_kind):
+    if not live_viewer or live_viewer['status'] != 'admitted':
+      return False
+    if live_viewer['kind'] == 'owner':
+      return conv_kind != 'human_dm' or self._is_member(c, cid, live_viewer['id'])
+    if live_viewer['kind'] == 'agent' and live_viewer['role'] in ('consul', 'senator'):
+      return bool(self._can_chat(c, cid, live_viewer))
+    return False
+
   def _widget(self, c, actor, mid, *, post=False, controller=False, include_all=False):
-    w = c.execute('SELECT ' + EDITOR_COLUMNS + 'w.*, m.conversation_id,m.body,p.handle,p.display_name,'
+    w = c.execute('SELECT ' + EDITOR_COLUMNS + 'w.*, m.conversation_id,m.body,cv.kind AS conv_kind,'
+                  'wn.name AS custom_name,p.handle,p.display_name,'
                   'oc.handle AS oc_handle,oc.display_name AS oc_display_name,oc.kind AS oc_kind,'
                   'au.handle AS au_handle,au.display_name AS au_display_name,au.kind AS au_kind '
                   'FROM widget_states w '
                   'JOIN messages m ON m.id=w.message_id '
+                  'JOIN conversations cv ON cv.id=m.conversation_id '
+                  'LEFT JOIN widget_names wn ON wn.message_id=w.message_id '
                   'LEFT JOIN principals p ON p.id=w.controller_principal_id '
                   'LEFT JOIN principals ed ON ed.id=w.last_edited_by_principal_id '
                   'LEFT JOIN principals oc ON oc.id=w.original_creator_principal_id '
@@ -924,17 +1010,18 @@ class WidgetsMixin:
       w = self._widget(c, actor, mid, include_all=include_all)
       pid = actor['id']
       now = self.now()
-      mine = None if w['au_kind'] == 'guest' else c.execute(
+      member = self._can_chat(c, w['conversation_id'], actor)
+      spectator = actor['kind'] == 'agent' and not member
+      mine = None if spectator or w['au_kind'] == 'guest' else c.execute(
         'SELECT state_json FROM widget_private_states WHERE message_id=? AND principal_id=?',
         (mid, pid)).fetchone()
-      last = c.execute('SELECT * FROM widget_actions WHERE widget_message_id=? AND actor_principal_id=? '
+      last = None if spectator else c.execute('SELECT * FROM widget_actions WHERE widget_message_id=? AND actor_principal_id=? '
                        'ORDER BY id DESC LIMIT 1', (mid, pid)).fetchone()
       viewer = {k: actor[k] for k in ('id', 'handle', 'display_name', 'kind')}
-      viewer['is_controller'] = w['controller_principal_id'] == pid
+      viewer['is_controller'] = not spectator and w['controller_principal_id'] == pid
       live = w['mode'] == 'live'
-      manage = (live and (viewer['is_controller'] or actor['kind'] == 'owner')
-                and self._can_chat(c, w['conversation_id'], actor))
-      edit = live and not w['ended'] and self._widget_edit_allowed(c, actor, w)
+      manage = live and member and (viewer['is_controller'] or actor['kind'] == 'owner')
+      edit = live and member and not w['ended'] and self._widget_edit_allowed(c, actor, w)
       if w['last_edited_by_kind'] == 'bot':
         bl = w['last_edited_by_bot_label'] or 'Widget Bot'
         editor = {'kind': 'bot', 'label': bl, 'display_name': bl}
@@ -944,11 +1031,16 @@ class WidgetsMixin:
       admin_view = (actor['kind'] == 'owner') or viewer['is_controller']
       bot_proj = _bot_view(bot_row, w, now, admin=admin_view)
       rec = _receipt(last, bot_label=bot_proj['label'] if bot_proj else None)
+      live_actor = self._principal(c, pid)
+      can_rename = self._can_rename_widget_in_conv(c, live_actor, w['conversation_id'], w['conv_kind'])
+      media_list = self._widget_media_manifest(c, mid, viewer=actor)
       out = dict(_metadata(w, editor), message_id=mid, bundle_sha256=w['bundle_sha256'], viewer=viewer,
                  can_edit_state=edit, can_manage_collaborators=manage, can_view_audit=live,
+                 can_rename=can_rename,
                  recent_chat=self._chat_page(c, actor, w, None, 20), public=json.loads(w['public_json']),
                  private=json.loads(mine[0]) if mine else None, my_action=rec, bot=bot_proj,
-                 bot_event_seq=_bot_event_seq(c, mid))
+                 bot_event_seq=_bot_event_seq(c, mid),
+                 media=media_list, media_ids=[m['id'] for m in media_list])
       if w['quiet_actions']:
         out['quiet_action_count'] = int(c.execute(
           "SELECT COUNT(*) FROM widget_actions WHERE widget_message_id=? AND status IN ('pending','applied')",
@@ -1138,9 +1230,242 @@ class WidgetsMixin:
       ended_ids.append(mid)
     return ended_ids
 
+  def _widget_media_caps(self, actor):
+    if actor['kind'] == 'guest':
+      return (
+        min(self.settings.max_attachments_per_widget, WIDGET_GUEST_MAX_FILES),
+        min(self.settings.max_widget_media_bytes, WIDGET_GUEST_MAX_BYTES),
+      )
+    return self.settings.max_attachments_per_widget, self.settings.max_widget_media_bytes
+
+  def _validate_widget_media_ids(self, actor, raw_ids):
+    if raw_ids is None:
+      return []
+    max_items, _max_bytes = self._widget_media_caps(actor)
+    if (not isinstance(raw_ids, list) or len(raw_ids) > max_items
+        or any(type(i) is not int or not 0 < i < 2**63 for i in raw_ids)
+        or len(set(raw_ids)) != len(raw_ids)):
+      raise ApiError(
+        422, 'bad_media_attachment_ids',
+        f'expected an ordered list of up to {max_items} unique positive attachment IDs',
+      )
+    return raw_ids
+
+  def _widget_media_manifest(self, c, mid, *, viewer=None):
+    rows = c.execute(
+      'SELECT wa.position, a.id, a.mime_type, a.filename, a.size_bytes, a.sha256, a.created_at '
+      'FROM widget_attachments wa JOIN attachments a ON a.id=wa.attachment_id '
+      'WHERE wa.widget_message_id=? ORDER BY wa.position ASC, wa.attachment_id ASC',
+      (mid,),
+    ).fetchall()
+    mask = for_viewer(self.db, viewer) if viewer is not None else None
+    out = []
+    for r in rows:
+      fname = mask.text(r['filename']) if mask is not None else r['filename']
+      out.append({
+        'id': r['id'],
+        'position': r['position'],
+        'mime_type': r['mime_type'],
+        'filename': fname,
+        'size_bytes': r['size_bytes'],
+        'sha256': r['sha256'],
+        'created_at': r['created_at'],
+        'url': f'/api/v1/messages/{mid}/widget/media/{r["id"]}',
+      })
+    return out
+
+  @staticmethod
+  def _widget_media_ids(c, mid):
+    return [
+      int(r[0]) for r in c.execute(
+        'SELECT attachment_id FROM widget_attachments WHERE widget_message_id=? '
+        'ORDER BY position ASC, attachment_id ASC',
+        (mid,),
+      ).fetchall()
+    ]
+
+  def _check_and_bind_widget_media(self, c, actor, cid, mid, ids, now, *, existing_ids=None):
+    """Enforce bind-time origin lock, MIME/size/stat checks, and atomic widget_attachments sync."""
+    _max_items, max_bytes = self._widget_media_caps(actor)
+    existing = set(existing_ids) if existing_ids is not None else set(self._widget_media_ids(c, mid))
+    shell = 'shell_session_hash' in actor.keys()
+    is_guest = actor['kind'] == 'guest'
+    is_owner = actor['kind'] == 'owner'
+    total_bytes = 0
+
+    # Strict validation order: (1) caller/origin auth & existence (uniform 403 for non-Owners),
+    # (2) MIME allowlist, (3) per-file + cumulative byte caps & shell TTL, (4) disk stat.
+    for aid in ids:
+      row = c.execute(
+        'SELECT id, uploader_id, sha256, mime_type, filename, size_bytes, storage_relpath, created_at '
+        'FROM attachments WHERE id=?',
+        (aid,),
+      ).fetchone()
+      if row is None:
+        if is_owner:
+          raise ApiError(404, 'no_attachment', 'unknown attachment')
+        raise ApiError(403, 'attachment_forbidden', 'attachment is not available for this widget')
+
+      already_here = aid in existing
+      msg_row = c.execute(
+        'SELECT m.conversation_id FROM message_attachments ma '
+        'JOIN messages m ON m.id=ma.message_id WHERE ma.attachment_id=?',
+        (aid,),
+      ).fetchone()
+      wid_rows = c.execute(
+        'SELECT DISTINCT m.conversation_id FROM widget_attachments wa '
+        'JOIN messages m ON m.id=wa.widget_message_id WHERE wa.attachment_id=?',
+        (aid,),
+      ).fetchall()
+      staged_row = c.execute(
+        'SELECT conversation_id FROM guest_upload_chats WHERE attachment_id=?',
+        (aid,),
+      ).fetchone()
+
+      is_pending = (not already_here) and (msg_row is None) and (not wid_rows)
+      bind_denied = 'attachment is not available for this widget'
+      if not already_here:
+        if msg_row is not None:
+          if msg_row['conversation_id'] != cid or any(r['conversation_id'] != cid for r in wid_rows):
+            raise ApiError(403, 'attachment_forbidden', bind_denied)
+          if staged_row is not None and staged_row['conversation_id'] != cid:
+            raise ApiError(403, 'attachment_forbidden', bind_denied)
+          # Normal non-spectator read required (include_all=False; never mcp_read_all widening).
+          self._widget_access(c, actor, cid, post=False, include_all=False)
+        elif wid_rows:
+          if any(r['conversation_id'] != cid for r in wid_rows):
+            raise ApiError(403, 'attachment_forbidden', bind_denied)
+          if staged_row is not None and staged_row['conversation_id'] != cid:
+            raise ApiError(403, 'attachment_forbidden', bind_denied)
+          self._widget_access(c, actor, cid, post=False, include_all=False)
+        else:
+          if row['uploader_id'] != actor['id']:
+            raise ApiError(403, 'attachment_forbidden', bind_denied)
+          if is_guest or shell:
+            if not staged_row or staged_row['conversation_id'] != cid:
+              raise ApiError(403, 'attachment_forbidden', bind_denied)
+          elif staged_row is not None and staged_row['conversation_id'] != cid:
+            raise ApiError(403, 'attachment_forbidden', bind_denied)
+
+      if row['mime_type'] not in IMAGE_TYPES:
+        raise ApiError(415, 'unsupported_media_type', 'widget media supports PNG, JPEG, GIF, or WebP images only')
+
+      per_file_limit = (
+        shell_upload_limit(self.settings, row['filename'], row['mime_type'])
+        if shell else self.settings.max_attachment_bytes
+      )
+      if row['size_bytes'] > per_file_limit:
+        raise ApiError(413, 'attachment_too_large', 'attachment exceeds the upload limit')
+      if shell and is_pending and row['created_at'] < now - self.settings.orphan_attachment_ttl_sec:
+        raise ApiError(410, 'attachment_gone', 'No longer available')
+      total_bytes += row['size_bytes']
+      if total_bytes > max_bytes:
+        raise ApiError(413, 'widget_media_too_large', 'widget media exceeds the per-widget size limit')
+      try:
+        info = (self.settings.attachments_path / row['storage_relpath']).stat()
+      except FileNotFoundError:
+        raise ApiError(410, 'attachment_gone', 'No longer available') from None
+      if shell and (not stat.S_ISREG(info.st_mode) or info.st_size != row['size_bytes']):
+        raise ApiError(410, 'attachment_gone', 'No longer available')
+
+    # Atomic replace preserving original created_at/bound_by on retained bindings.
+    if not ids:
+      c.execute('DELETE FROM widget_attachments WHERE widget_message_id=?', (mid,))
+    else:
+      keep_marks = ','.join('?' * len(ids))
+      c.execute(
+        f'DELETE FROM widget_attachments WHERE widget_message_id=? AND attachment_id NOT IN ({keep_marks})',
+        (mid, *ids),
+      )
+      for pos, aid in enumerate(ids):
+        if aid in existing:
+          c.execute(
+            'UPDATE widget_attachments SET position=? WHERE widget_message_id=? AND attachment_id=?',
+            (pos, mid, aid),
+          )
+        else:
+          c.execute(
+            'INSERT INTO widget_attachments(widget_message_id, attachment_id, position, created_at, bound_by) '
+            'VALUES (?, ?, ?, ?, ?)',
+            (mid, aid, pos, now, actor['id']),
+          )
+
+  def widget_media_list(self, actor, mid, *, include_all=False):
+    with self.db.read() as c:
+      w = self._widget(c, actor, mid, include_all=include_all)
+      return {
+        'widget_message_id': mid,
+        'rev': w['rev'],
+        'media': self._widget_media_manifest(c, mid, viewer=actor),
+      }
+
+  def widget_bot_media_list(self, bot, mid):
+    bot = self._ensure_bot_live(bot['id'], expected_mid=mid, require_scope='read_state')
+    now = self.now()
+    dead = False
+    newly_revoked = False
+    reconnected = False
+    out = None
+    with self.db.tx() as c:
+      cur_bot, w, newly_revoked = self._check_bot_live_in_tx(c, bot['id'], mid, now)
+      if cur_bot is None:
+        dead = True
+      else:
+        reconnected = self._touch_bot_seen_in_tx(c, w, cur_bot, now)
+        out = {
+          'widget_message_id': mid,
+          'rev': w['rev'],
+          'media': self._widget_media_manifest(c, mid),
+        }
+    if newly_revoked:
+      self.events.notify()
+      self._widget_bot_notify()
+    elif reconnected:
+      self.events.notify()
+    if dead:
+      raise ApiError(401, 'invalid_bot_token', 'widget bot token is no longer active')
+    return out
+
+  def _widget_media_row(self, c, viewer, mid, aid, *, include_all=False):
+    # Caller holds a read snapshot or db.lock. Also used to recheck after file / preview I/O.
+    w = self._widget(c, viewer, mid, include_all=include_all)
+    row = c.execute(
+      'SELECT a.*, ? AS conversation_id FROM widget_attachments wa '
+      'JOIN attachments a ON a.id=wa.attachment_id '
+      'WHERE wa.widget_message_id=? AND wa.attachment_id=?',
+      (w['conversation_id'], _id(mid), _id(aid)),
+    ).fetchone()
+    if row is None:
+      raise ApiError(404, 'no_widget_media', 'attachment is not bound to this widget')
+    if row['mime_type'] not in IMAGE_TYPES:
+      raise ApiError(415, 'unsupported_media_type', 'unsupported widget media type')
+    return row
+
+  def read_widget_media(self, viewer, mid, aid, *, include_all=False, variant='orig', metadata_only=False):
+    """Authorize viewer + strict (mid, aid) widget binding under db.read(), then serve off-lock."""
+    with self.db.read() as c:
+      row = self._widget_media_row(c, viewer, mid, aid, include_all=include_all)
+    # Release db.read() snapshot before disk I/O or Pillow transcoding.
+    if variant == 'thumb':
+      return self._serve_attachment_thumbnail_row(row)
+    if variant == 'view':
+      return self._serve_attachment_viewer_row(row)
+    path = self.settings.attachments_path / row['storage_relpath']
+    try:
+      if metadata_only:
+        path.stat()
+        return row, None, False
+      return row, path.read_bytes(), False
+    except FileNotFoundError:
+      raise ApiError(410, 'attachment_gone', 'No longer available') from None
+
   def send_widget(self, actor, cid, data, *, source=None):
     _fields(data, 'upload_id html mode title summary height_hint body controller_principal_id public '
-                  'private_states client_msg_id quiet_actions allow_collab_with_bot')
+                  'private_states client_msg_id quiet_actions allow_collab_with_bot media_attachment_ids')
+    media_ids = (
+      self._validate_widget_media_ids(actor, data['media_attachment_ids'])
+      if 'media_attachment_ids' in data else []
+    )
     mode = data.get('mode')
     ctrl = data.get('controller_principal_id')
     guest = actor['kind'] == 'guest'
@@ -1203,6 +1528,8 @@ class WidgetsMixin:
                                    (dup['id'],)))
             if saved != {pid: v for pid, v in private.items() if v is not None}:
               raise ApiError(409, 'client_msg_id_conflict')
+            if self._widget_media_ids(c, dup['id']) != media_ids:
+              raise ApiError(409, 'client_msg_id_conflict')
           return {'message': self.message_view(dup['id'], c=c, viewer=actor), 'duplicate': True}
       ctrl_member = None
       if guest and mode == 'live':
@@ -1250,6 +1577,8 @@ class WidgetsMixin:
                 (mid, sha, mode, title, summary, height, ctrl, public, now, actor['id'], actor['id'],
                  via_token, int(quiet_actions), int(allow_collab)))
       self._change_private(c, mid, private, 1, now)
+      if media_ids:
+        self._check_and_bind_widget_media(c, actor, cid, mid, media_ids, now, existing_ids=())
       res['message'] = self.message_view(mid, c=c, viewer=actor)
     return self._finish_send(res)
 
@@ -1452,18 +1781,28 @@ class WidgetsMixin:
       if controller:
         self._widget_access(c, actor, w['conversation_id'], post=True)
         _fields(data, 'expected_rev public summary title ended private_states ack_actions reject_actions '
-                      'upload_id html chat allow_collab_with_bot')
+                      'upload_id html chat allow_collab_with_bot media_attachment_ids')
       else:
         if not self._widget_edit_allowed(c, actor, w):
           raise ApiError(403, 'not_collaborator')
-        forbidden = sorted(CONTROLLER_FIELDS.intersection(data))
+        owner_allowed_ctrl = {'media_attachment_ids'} if actor['kind'] == 'owner' else set()
+        forbidden = sorted((CONTROLLER_FIELDS - owner_allowed_ctrl).intersection(data))
         if forbidden:
           raise ApiError(403, 'collaborator_field_forbidden', fields=forbidden)
-        allowed_fields = 'expected_rev public summary title chat' + (' allow_guest_audio' if actor['kind'] == 'owner' else '')
+        allowed_fields = (
+          'expected_rev public summary title chat'
+          + (' allow_guest_audio media_attachment_ids' if actor['kind'] == 'owner' else '')
+        )
         _fields(data, allowed_fields)
-        if not EDIT_FIELDS.intersection(data) and not (actor['kind'] == 'owner' and 'allow_guest_audio' in data):
+        if not EDIT_FIELDS.intersection(data) and not (
+            actor['kind'] == 'owner' and ({'allow_guest_audio', 'media_attachment_ids'} & set(data))):
           raise ApiError(422, 'bad_widget_patch')
       _expect(w, data)
+      old_media_ids = self._widget_media_ids(c, mid)
+      new_media_ids = (
+        self._validate_widget_media_ids(actor, data['media_attachment_ids'])
+        if 'media_attachment_ids' in data else old_media_ids
+      )
       allow_guest_audio = w['allow_guest_audio']
       if 'allow_guest_audio' in data:
         if type(data['allow_guest_audio']) is not bool:
@@ -1513,12 +1852,14 @@ class WidgetsMixin:
             raise ApiError(422, 'widget_content_redacted')
           self._check_guest_post_limits(c, actor, cid, now)
         if c.execute("SELECT 1 FROM widget_state_audit WHERE event_kind='state_edit' AND actor_kind='principal' "
+                     "AND rev IS NOT NULL "
                      "AND actor_principal_id=? AND created_at>? LIMIT 1 OFFSET 4", (actor['id'], now - 10)).fetchone():
           raise ApiError(429, 'widget_edit_rate', retry_after=10)
         before, after = {}, {}
         for key, old, new in (('title', w['title'], title), ('summary', w['summary'], summary),
                               ('public', w['public_json'], public), ('chat', None, chat),
-                              ('allow_guest_audio', bool(w['allow_guest_audio']), bool(allow_guest_audio))):
+                              ('allow_guest_audio', bool(w['allow_guest_audio']), bool(allow_guest_audio)),
+                              ('media_attachment_ids', old_media_ids, new_media_ids)):
           if key in data and old != new:
             before[key] = json.loads(old) if key == 'public' else old
             after[key] = json.loads(new) if key == 'public' else new
@@ -1574,14 +1915,21 @@ class WidgetsMixin:
         editor = _person_meta(w, 'ed', 'last_edited_by_principal_id')
       edited_at = w['last_edited_at']
       if not controller:
+        if 'media_attachment_ids' in data:
+          self._check_and_bind_widget_media(c, actor, cid, mid, new_media_ids, now, existing_ids=old_media_ids)
         self._audit_widget(c, mid, actor, 'state_edit', before, after, now, rev)
         editor = {k: actor[k] for k in ('id', 'handle', 'display_name', 'kind')}
         ed_kind, ed_bot_id, ed_bot_label = 'principal', None, None
         edited_at = now
-      elif ed_kind == 'bot' and (public != w['public_json'] or summary != w['summary'] or title != w['title']):
-        editor = None
-        ed_kind, ed_bot_id, ed_bot_label = None, None, None
-        edited_at = now
+      else:
+        if 'media_attachment_ids' in data:
+          self._check_and_bind_widget_media(c, actor, cid, mid, new_media_ids, now, existing_ids=old_media_ids)
+        if ed_kind == 'bot' and (
+            public != w['public_json'] or summary != w['summary'] or title != w['title']
+            or new_media_ids != old_media_ids):
+          editor = None
+          ed_kind, ed_bot_id, ed_bot_label = None, None, None
+          edited_at = now
       if 'chat' in data:
         self._append_widget_chat(c, actor, w, _chat_body(data['chat']) if controller else chat, now)
       if packed or uid is not None:
@@ -1604,6 +1952,7 @@ class WidgetsMixin:
                    allow_collab_with_bot=bool(allow_collab),
                    allow_guest_audio=bool(allow_guest_audio),
                    bot_event_seq=_bot_event_seq(c, mid),
+                   media_ids=new_media_ids,
                    **_quiet_count_fields(c, w))
       self.events.append(c, 'widget', **event)
     if ended:
@@ -2072,6 +2421,7 @@ class WidgetsMixin:
             'ORDER BY p.id', (w['conversation_id'],),
           ).fetchall()
         ]
+        media_list = self._widget_media_manifest(c, mid)
         out = {
           'message_id': mid,
           'conversation_id': w['conversation_id'],
@@ -2084,6 +2434,9 @@ class WidgetsMixin:
           'allow_collab_with_bot': bool(w['allow_collab_with_bot']),
           'participants': participants,
           'bot': _bot_view(bot_updated, w, now, admin=True),
+          'media': media_list,
+          'media_ids': [m['id'] for m in media_list],
+          'can_rename': False,
         }
         if bot['scope_checkpoint']:
           cp = c.execute('SELECT state_json, rev, updated_at FROM widget_bot_checkpoints '
@@ -2259,6 +2612,7 @@ class WidgetsMixin:
           last_edited_by_bot_label=cur_bot['label'], last_edited_at=now,
           bot={'status': 'active', 'label': cur_bot['label']},
           quiet_actions=bool(w['quiet_actions']), allow_collab_with_bot=bool(w['allow_collab_with_bot']),
+          media_ids=self._widget_media_ids(c, mid),
           **_quiet_count_fields(c, w),
         )
         if 'public' in data and len(public.encode('utf-8')) <= 16384:
@@ -2639,3 +2993,285 @@ class WidgetsMixin:
       self._widget_bot_notify()
     if delivered:
       self.delivery_cv_notify()
+
+  # --- Task #381: curated unique widget names, conv list & Ctrl+K search ---
+
+  def rename_widget(self, actor, mid, data):
+    _id(mid)
+    now = None
+    with self.db.tx() as c:
+      # 1. Live role check first (prevents ordinary agents probing global namespace).
+      live = self._principal(c, actor['id']) if actor and 'id' in actor.keys() else None
+      if (not live or live['status'] != 'admitted'
+          or not (live['kind'] == 'owner' or (live['kind'] == 'agent' and live['role'] in ('consul', 'senator')))):
+        raise ApiError(403, 'rename_forbidden', 'only Owner, Consul, or Senator may rename widgets')
+      # 2. Load widget and enforce live conversation membership (blocks #378 A spectators before any 409).
+      w = c.execute(
+        'SELECT w.message_id, w.mode, w.title, w.rev, w.ended, '
+        'm.conversation_id, m.state AS msg_state, cv.kind AS conv_kind, '
+        'wn.name AS custom_name, wn.renamed_by, wn.renamed_at '
+        'FROM widget_states w '
+        'JOIN messages m ON m.id=w.message_id '
+        'JOIN conversations cv ON cv.id=m.conversation_id '
+        'LEFT JOIN widget_names wn ON wn.message_id=w.message_id '
+        'WHERE w.message_id=?', (mid,),
+      ).fetchone()
+      if not w:
+        raise ApiError(404, 'no_widget')
+      if not self._can_rename_widget_in_conv(c, live, w['conversation_id'], w['conv_kind']):
+        raise ApiError(403, 'not_member', 'you are not a member of this conversation')
+      # 3. Cancelled check (live, static, and ended widgets are all renameable / clearable).
+      if w['msg_state'] == 'cancelled':
+        raise ApiError(404, 'no_widget')
+      # 4. Validate and normalize payload.
+      _fields(data, 'name expected_name')
+      if 'name' not in data:
+        raise ApiError(422, 'bad_widget_fields', 'name is required')
+      name, name_norm = _clean_widget_name(data['name'])
+      if 'expected_name' in data:
+        exp = data['expected_name']
+        if exp is not None and not isinstance(exp, str):
+          raise ApiError(422, 'bad_widget_name', 'expected_name must be a string or null')
+      # 5. Optimistic concurrency check.
+      current_name = w['custom_name']
+      if 'expected_name' in data and data['expected_name'] != current_name:
+        raise ApiError(409, 'widget_name_conflict', 'Widget name changed since you opened it.',
+                       current_name=current_name)
+      # 6. No-op short-circuit.
+      if name == current_name:
+        return {
+          'ok': True,
+          'changed': False,
+          'message_id': mid,
+          'conversation_id': w['conversation_id'],
+          'title': w['title'],
+          'custom_name': current_name,
+          'display_name': current_name if current_name is not None else w['title'],
+          'renamed_by': w['renamed_by'],
+          'renamed_at': w['renamed_at'],
+        }
+      # 7. Per-actor 30/min rename rate limit.
+      rl_key = f'widget_rename:{live["id"]}'
+      wait = self._widget_rename_rl.retry_after([rl_key])
+      if wait:
+        raise ApiError(429, 'widget_rename_rate', 'Too many widget renames. Try again shortly.',
+                       retry_after=wait)
+      self._widget_rename_rl.fail([rl_key])
+      # 8. Global uniqueness check and write.
+      now = self.now()
+      if name is None:
+        c.execute('DELETE FROM widget_names WHERE message_id=?', (mid,))
+      else:
+        if c.execute('SELECT 1 FROM widget_names WHERE name_norm=? AND message_id!=?', (name_norm, mid)).fetchone():
+          raise ApiError(409, 'widget_name_taken', 'That widget name is already in use.')
+        try:
+          c.execute(
+            'INSERT INTO widget_names(message_id, conversation_id, name, name_norm, renamed_by, renamed_at) '
+            'VALUES(?,?,?,?,?,?) '
+            'ON CONFLICT(message_id) DO UPDATE SET '
+            'name=excluded.name, name_norm=excluded.name_norm, '
+            'renamed_by=excluded.renamed_by, renamed_at=excluded.renamed_at',
+            (mid, w['conversation_id'], name, name_norm, live['id'], now),
+          )
+        except sqlite3.IntegrityError:
+          raise ApiError(409, 'widget_name_taken', 'That widget name is already in use.') from None
+      # 9. Immutable audit row (rev=NULL so state_edit rev uniqueness and 5/10s collab throttle stay untouched).
+      self._audit_widget(c, mid, live, 'state_edit', {'name': current_name}, {'name': name}, now, rev=None)
+      # 10. IDs-only rename SSE (zero custom_name/display_name/title in payload).
+      extra = {}
+      if w['conv_kind'] == 'human_dm':
+        extra['conversation_kind'] = 'human_dm'
+        extra['member_ids'] = [
+          r[0] for r in c.execute(
+            'SELECT principal_id FROM conversation_members WHERE conversation_id=? ORDER BY principal_id',
+            (w['conversation_id'],),
+          ).fetchall()
+        ]
+      self.events.append(
+        c, 'widget', conversation_id=w['conversation_id'], message_id=mid,
+        rev=w['rev'], ended=bool(w['ended']), renamed=True, **extra,
+      )
+    self.events.notify()
+    return {
+      'ok': True,
+      'changed': True,
+      'message_id': mid,
+      'conversation_id': w['conversation_id'],
+      'title': w['title'],
+      'custom_name': name,
+      'display_name': name if name is not None else w['title'],
+      'renamed_by': live['id'] if name is not None else None,
+      'renamed_at': now if name is not None else None,
+    }
+
+  def list_conversation_widgets(self, actor, cid, *, page=1, limit=5, mode='live', active=True, include_all=False):
+    _id(cid)
+    if (type(page) is not int or not 1 <= page <= 100000
+        or type(limit) is not int or not 1 <= limit <= 20
+        or mode not in ('live', 'static', 'all')
+        or type(active) is not bool):
+      raise ApiError(422, 'bad_widget_list_query', 'invalid widget list query parameters')
+    with self.db.read() as c:
+      conv = self._widget_access(c, actor, cid, post=False, include_all=include_all)
+      live_actor = self._principal(c, actor['id'])
+      can_rename = self._can_rename_widget_in_conv(c, live_actor, cid, conv['kind'])
+      where = ["m.conversation_id=?", "m.message_kind='widget'", "m.state!='cancelled'"]
+      params = [cid]
+      if mode != 'all':
+        where.append('w.mode=?')
+        params.append(mode)
+      if active:
+        where.append('w.ended=0')
+      clause = ' AND '.join(where)
+      total_count = int(c.execute(
+        f'SELECT COUNT(*) FROM messages m JOIN widget_states w ON w.message_id=m.id WHERE {clause}',
+        tuple(params),
+      ).fetchone()[0])
+      total_pages = (total_count + limit - 1) // limit if total_count else 0
+      offset = (page - 1) * limit
+      has_more = (page * limit) < total_count
+      rows = c.execute(
+        'SELECT m.id AS message_id, m.conversation_id, m.created_at, '
+        'w.mode, w.title, w.summary, w.ended, w.rev, w.updated_at, w.author_principal_id, '
+        'wn.name AS custom_name, '
+        'au.handle AS au_handle, au.display_name AS au_display_name, au.kind AS au_kind, '
+        '(pm.message_id IS NOT NULL) AS is_pinned '
+        'FROM messages m '
+        'JOIN widget_states w ON w.message_id=m.id '
+        'LEFT JOIN widget_names wn ON wn.message_id=w.message_id '
+        'LEFT JOIN principals au ON au.id=w.author_principal_id '
+        'LEFT JOIN pinned_messages pm ON pm.conversation_id=m.conversation_id AND pm.message_id=m.id '
+        f'WHERE {clause} '
+        'ORDER BY m.id DESC LIMIT ? OFFSET ?',
+        (*params, limit, offset),
+      ).fetchall()
+      items = []
+      for r in rows:
+        custom_name = r['custom_name']
+        display_name = custom_name if custom_name is not None else r['title']
+        author = widget_person(c, actor, _person_meta(r, 'au', 'author_principal_id')) if r['author_principal_id'] is not None else None
+        ended = bool(r['ended'])
+        items.append({
+          'message_id': r['message_id'],
+          'conversation_id': r['conversation_id'],
+          'mode': r['mode'],
+          'title': r['title'],
+          'custom_name': custom_name,
+          'display_name': display_name,
+          'summary': r['summary'],
+          'ended': ended,
+          'floatable': not (r['mode'] == 'live' and ended),
+          'rev': r['rev'],
+          'created_at': r['created_at'],
+          'updated_at': r['updated_at'],
+          'can_rename': can_rename,
+          'is_pinned': bool(r['is_pinned']),
+          'author': author,
+        })
+      out = {
+        'conversation_id': cid,
+        'page': page,
+        'limit': limit,
+        'total_count': total_count,
+        'total_pages': total_pages,
+        'has_more': has_more,
+        'widgets': items,
+      }
+    mask = for_viewer(self.db, actor)
+    return mask.project(out) if mask else out
+
+  def search_widgets(self, actor, query, *, limit=8, floatable_only=False, include_all=False):
+    if (query is not None and (not isinstance(query, str) or len(query) > 100)
+        or type(limit) is not int or not 1 <= limit <= 25
+        or type(floatable_only) is not bool):
+      raise ApiError(422, 'bad_widget_search_query', 'invalid widget search query parameters')
+    q_raw = (query or '').strip()
+    q_norm = _widget_name_norm(q_raw) if q_raw else ''
+    with self.db.read() as c:
+      live = self._principal(c, actor['id']) if actor and 'id' in actor.keys() else None
+      if not live or live['status'] != 'admitted' or (live['kind'] == 'guest' and not is_active_human(c, live)):
+        raise ApiError(403, 'not_member')
+      if 'shell_session_hash' in actor.keys():
+        self.guest_shell_session_now(c, actor)
+      elif 'guest_digest' in actor.keys():
+        self.guest_ceiling_now(c, actor)
+      if not q_norm:
+        return {'query': '', 'results': []}
+      where = ["m.message_kind='widget'", "m.state!='cancelled'"]
+      params = []
+      if floatable_only:
+        where.append("NOT (w.mode='live' AND w.ended=1)")
+      if live['kind'] == 'guest':
+        where.append('wn.conversation_id IN (' + GUEST_CONVS + ')')
+        params.extend((live['id'], live['id']))
+      elif live['kind'] == 'agent':
+        if not self._agent_spectator(c, live, include_all):
+          where.append("cv.kind != 'human_dm'")
+          where.append('EXISTS (SELECT 1 FROM conversation_members cm '
+                       'WHERE cm.conversation_id=wn.conversation_id AND cm.principal_id=?)')
+          params.append(live['id'])
+      elif live['kind'] == 'owner':
+        where.append("(cv.kind != 'human_dm' OR EXISTS (SELECT 1 FROM conversation_members cm "
+                     'WHERE cm.conversation_id=cv.id AND cm.principal_id=?))')
+        params.append(live['id'])
+      elif not include_all:
+        where.append('EXISTS (SELECT 1 FROM conversation_members cm '
+                     'WHERE cm.conversation_id=wn.conversation_id AND cm.principal_id=?)')
+        params.append(live['id'])
+      rows = c.execute(
+        'SELECT wn.message_id, wn.conversation_id, wn.name AS custom_name, wn.name_norm, wn.renamed_at, '
+        'w.mode, w.title, w.summary, w.ended, '
+        'cv.kind AS conversation_kind, '
+        "CASE WHEN cv.kind='task' THEN tk.title WHEN cv.kind='project' THEN pr.name ELSE NULL END AS conversation_title "
+        'FROM widget_names wn '
+        'JOIN widget_states w ON w.message_id=wn.message_id '
+        'JOIN messages m ON m.id=wn.message_id '
+        'JOIN conversations cv ON cv.id=wn.conversation_id '
+        'LEFT JOIN projects pr ON pr.id=cv.project_id '
+        'LEFT JOIN tasks tk ON tk.id=cv.task_id '
+        f"WHERE {' AND '.join(where)}",
+        tuple(params),
+      ).fetchall()
+    mask = for_viewer(self.db, actor)
+    matched = []
+    for r in rows:
+      if mask is not None:
+        visible_name = mask.text(r['custom_name'])
+        seg_norms = [_widget_name_norm(s) for s in visible_name.split(MASK)]
+        if not any(q_norm in sn for sn in seg_norms if sn):
+          continue
+        if MASK not in visible_name:
+          rank = 0 if seg_norms[0] == q_norm else (1 if seg_norms[0].startswith(q_norm) else 2)
+        else:
+          rank = 1 if seg_norms[0].startswith(q_norm) else 2
+      else:
+        nn = r['name_norm']
+        if nn == q_norm:
+          rank = 0
+        elif nn.startswith(q_norm):
+          rank = 1
+        elif q_norm in nn:
+          rank = 2
+        else:
+          continue
+      matched.append((rank, -r['renamed_at'], -r['message_id'], r))
+    matched.sort(key=lambda t: (t[0], t[1], t[2]))
+    results = []
+    for _rank, _neg_ts, _neg_mid, r in matched[:limit]:
+      ended = bool(r['ended'])
+      results.append({
+        'message_id': r['message_id'],
+        'conversation_id': r['conversation_id'],
+        'conversation_kind': r['conversation_kind'],
+        'conversation_title': r['conversation_title'],
+        'mode': r['mode'],
+        'ended': ended,
+        'floatable': not (r['mode'] == 'live' and ended),
+        'title': r['title'],
+        'custom_name': r['custom_name'],
+        'display_name': r['custom_name'],
+        'summary': r['summary'],
+        'renamed_at': r['renamed_at'],
+      })
+    page = {'query': '' if mask else q_raw, 'results': results}
+    return mask.project(page) if mask else page

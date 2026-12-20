@@ -314,15 +314,20 @@ class Task351E2E(unittest.TestCase):
     c.wait_for("document.activeElement.classList.contains('lw-frame-box')", timeout=3)
     key(c, 'ArrowLeft', 37)
     c.wait_for("document.activeElement.getAttribute('aria-label') === 'More'", timeout=3)
-    # ii. Scrolled out of view above the reader, a live widget with this viewer's private part pins a bar; Jump returns.
+    # ii. Task #381: automatic .lw-pin banner is removed; pinning via unified Pin message shows #pinned-bar and Jump returns.
+    self.click(c, self.card(mid) + ' .lw-tool[aria-label="More"]')
+    c.wait_for("!!document.querySelector('.lw-menu')", timeout=3)
+    c.eval("[...document.querySelectorAll('.lw-menu .ctx-item')].find((b) => b.textContent === 'Pin message').click(), true")
+    c.wait_for("!!document.querySelector('#pinned-bar:not([hidden]) .pinned-bar-jump')", timeout=6)
     for i in range(14):
       self.home.agents['gem'].call('POST', f'/api/v1/conversations/{self.conv}/messages', {'body': f'Later note {i + 1}, to push the widget up.'})
     c.wait_for(f"S.msgs.filter((m) => m.body && m.body.startsWith('Later note')).length === 14", timeout=10)
     c.eval("document.getElementById('messages').scrollTop = 1e9, true")
-    c.wait_for("!!document.querySelector('.lw-pin') && document.querySelector('.lw-pin .lw-pin-title').textContent === 'Probe'", timeout=6)
-    self.click(c, '.lw-pin .lw-jump')
+    time.sleep(0.2)
+    self.assertFalse(c.eval("!!document.querySelector('.lw-pin')"))
+    self.click(c, '#pinned-bar .pinned-bar-jump')
     c.wait_for(f"(() => {{ const r = document.querySelector({json.dumps(self.card(mid))}).getBoundingClientRect(), b = document.getElementById('messages').getBoundingClientRect();"
-               " return r.top < b.bottom && r.bottom > b.top; })() && !document.querySelector('.lw-pin')", timeout=6)
+               " return r.top < b.bottom && r.bottom > b.top; })()", timeout=6)
     self.clean(c)
 
   # --- R3 security --------------------------------------------------------------------------------------------------

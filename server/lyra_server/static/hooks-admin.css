@@ -41,10 +41,15 @@
 .hooks-dialog :is(button, input:not([type=checkbox]), select), .hooks-dialog summary { min-height: 36px; }
 .hooks-dialog summary { cursor: pointer; font-weight: 600; }
 @media (pointer: coarse), (max-width: 959px) {
-  .hooks-dialog :is(button, input:not([type=checkbox]), select), .hooks-dialog summary,
+  .hooks-dialog :is(input:not([type=checkbox]), select), .hooks-dialog summary,
   .hooks-body label:has(input[type=checkbox]) { min-height: 44px; }
+  .hooks-dialog :is(input:not([type="checkbox"]):not([type="radio"]), textarea, select) { font-size: max(16px, .9rem); }
+}
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
+  .hooks-dialog button { min-height: 44px; }
   .hooks-dialog .hooks-close.icon-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
 }
-@media (max-width: 599px) {
+html[data-kb="1"] .hooks-actions { padding-bottom: .65rem; }
+@media (width < 640px) {
   .hooks-dialog { width: 100%; border-left: 0; }
 }

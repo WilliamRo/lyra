@@ -1518,7 +1518,7 @@
       if (q.required && single) group.setAttribute('aria-required', 'true');
       var buttons = [];
       var makeOpt = function (label, key) {
-        var btn = el(doc, 'button', 'md-q-opt');
+        var btn = el(doc, 'button', 'md-q-opt ctl-face');
         btn.setAttribute('type', 'button');
         btn.setAttribute('role', single ? 'radio' : 'checkbox');
         btn.setAttribute('data-focus', q.id + ':' + key);
@@ -1605,14 +1605,14 @@
     }
     var withdrawButton = null;
     if (cfg && cfg.onWithdraw) {
-      withdrawButton = el(doc, 'button', 'md-q-withdraw');
+      withdrawButton = el(doc, 'button', 'md-q-withdraw ctl-face');
       withdrawButton.type = 'button';
       withdrawButton.textContent = 'Withdraw';
       withdrawButton.setAttribute('data-focus', 'withdraw');
     }
     if (active) {
       err.setAttribute('role', 'alert');
-      submit = el(doc, 'button', 'md-q-submit');
+      submit = el(doc, 'button', 'md-q-submit ctl-face');
       submit.setAttribute('type', 'button');
       submit.setAttribute('data-focus', 'submit');
       var busy = cfg.busy;
@@ -1624,7 +1624,7 @@
       deferInput.setAttribute('maxlength', '500');
       deferInput.setAttribute('data-focus', 'defer:text');
       deferInput.value = cfg.draft || '';
-      var deferButton = el(doc, 'button', 'md-q-defer-btn');
+      var deferButton = el(doc, 'button', 'md-q-defer-btn ctl-face');
       deferButton.type = 'button';
       deferButton.setAttribute('data-focus', 'defer:submit');
       function syncActions() {
@@ -1747,7 +1747,7 @@
           var lang = safeLang(b.lang);
           var tag = el(doc, 'span', 'md-code-lang');
           tag.textContent = lang || 'text';
-          var btn = el(doc, 'button', 'md-code-copy');
+          var btn = el(doc, 'button', 'md-code-copy ctl-face is-compact');
           btn.setAttribute('type', 'button');
           btn.setAttribute('aria-label', 'Copy code' + (lang ? ' (' + lang + ')' : ''));
           btn.textContent = 'Copy';

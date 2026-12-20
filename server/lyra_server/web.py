@@ -17,19 +17,21 @@ import time
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .attachments import (
-  FILE_TYPES, _SHA256_RE, file_upload, shell_attachment_limits, shell_upload_limit, thumbnail_filename,
+  FILE_TYPES, WIDGET_GUEST_MAX_BYTES, WIDGET_GUEST_MAX_FILES, _SHA256_RE, file_upload,
+  shell_attachment_limits, shell_upload_limit, thumbnail_filename,
 )
 from .accounts import COOKIE_NAME
 from .config import is_loopback
 from .events import ApiError
 from .widgets import HTML_LIMIT
 from .favorites import favorite_audience
+from . import read_scope
 from .mcp import JsonRpcError, OAuthError
 from .ci import MAX_BODY_BYTES as CI_MAX_BODY_BYTES
 from .security import token_hash
 from .guest_stream import GuestStream
 from . import guest_redact
-from .guest_views import guest_comment_thread, guest_message, guest_pin
+from .guest_views import guest_comment_thread, guest_message, guest_pin, guest_run
 from .guest_tokens import guest_api_error, guest_identity, guest_sse_slot_cancelled, invalid_guest_token
 from .progress import strip_owner_bullet_fields
 from .registry import AVATAR_HASHED_RE, ROLE_TIERS, can_read_all
@@ -673,7 +675,11 @@ def h_bootstrap(ctx):
       convs, _archived, archive_meta = ctx.app.partition_recent_conversations(
         ctx.principal, convs, active_ids=active_ids, favorites=board.get('favorites'),
       )
-    active = (conversation_window(ctx, cid, limit=25)
+    active = (conversation_window(ctx, cid, limit=25, compact_runs=(
+                q.get('compact_runs') == '1' and (
+                  ctx.principal['kind'] == 'owner'
+                  or (ctx.principal['kind'] == 'guest' and (not ctx.guest_api or ctx.guest_shell))
+                )))
               if cid and any(c['id'] == cid for c in convs) else None)
     cursor = board.pop('last_event_id')
     user = ctx.app._user_view(ctx.user)
@@ -1360,7 +1366,10 @@ def h_people(ctx):
 def conversation_window(ctx, cid, **page):
   out = ctx.app.conversation_messages(ctx.principal, cid, include_all=ctx.can_read_all, **page)
   if ctx.is_guest:
-    out['messages'] = [guest_message(m) for m in out['messages']]
+    out['messages'] = [
+      guest_run(m) if m.get('message_kind') == 'compact_run' else guest_message(m)
+      for m in out['messages']
+    ]
     out['pins'] = [guest_pin(p) for p in out.get('pins') or ()]
   return out
 
@@ -1371,10 +1380,31 @@ def h_conv_msgs(ctx, cid):
   limit = _int(q.get('limit')) or 200
   if ctx.guest_api:
     limit = min(limit, 50)
+  allow_compact = (
+    ctx.principal['kind'] == 'owner'
+    or (ctx.principal['kind'] == 'guest' and (not ctx.guest_api or ctx.guest_shell))
+  )
+  compact_runs = (q.get('compact_runs') == '1') and allow_compact
   out = conversation_window(ctx, int(cid), after=_int(q.get('after')) or 0, before=_int(q.get('before')),
-                            around=_int(q.get('around')), limit=limit)
+                            around=_int(q.get('around')), limit=limit, compact_runs=compact_runs)
   if not ctx.is_guest:
     out['last_event_id'] = ctx.app.events.latest_id()
+  return out
+
+
+@route('GET', r'/api/v1/conversations/(\d+)/compact-runs/(\d+)', SHARED)
+def h_conv_compact_run(ctx, cid, run_id):
+  q = ctx.query()
+  limit = _int(q.get('limit')) or 50
+  out = ctx.app.compact_run_items(
+    ctx.principal, int(cid), int(run_id),
+    before=_int(q.get('before')),
+    limit=limit,
+    include_all=ctx.can_read_all,
+    guest_api=ctx.guest_api,
+  )
+  if ctx.is_guest:
+    out['items'] = [guest_message(m) for m in out['items']]
   return out
 
 
@@ -1597,8 +1627,18 @@ def h_msg_loc(ctx, mid):
 def h_attachment_limits(ctx):
   if ctx.guest_shell:
     return shell_attachment_limits(ctx.settings)
-  limits = {'max_file_attachment_bytes': ctx.settings.max_file_attachment_bytes,
-            'max_attachment_bytes': ctx.settings.max_attachment_bytes}
+  if ctx.is_guest:
+    max_widget_files = min(ctx.settings.max_attachments_per_widget, WIDGET_GUEST_MAX_FILES)
+    max_widget_bytes = min(ctx.settings.max_widget_media_bytes, WIDGET_GUEST_MAX_BYTES)
+  else:
+    max_widget_files = ctx.settings.max_attachments_per_widget
+    max_widget_bytes = ctx.settings.max_widget_media_bytes
+  limits = {
+    'max_file_attachment_bytes': ctx.settings.max_file_attachment_bytes,
+    'max_attachment_bytes': ctx.settings.max_attachment_bytes,
+    'max_attachments_per_widget': max_widget_files,
+    'max_widget_media_bytes': max_widget_bytes,
+  }
   if ctx.principal['kind'] == 'agent':
     limits['max_avatar_bytes'] = ctx.settings.max_avatar_bytes
   return limits
@@ -1653,7 +1693,16 @@ def h_image(ctx, aid):
   metadata_only = q.get('metadata') == '1'
   want_thumb = q.get('thumb') == '1' and not metadata_only
   want_view = q.get('view') == '1' and not metadata_only and not want_thumb
-  inm = None if ctx.is_guest else ctx.h.headers.get('If-None-Match')
+  owner_cache = ctx.principal['kind'] == 'owner'
+  inm = ctx.h.headers.get('If-None-Match') if owner_cache else None
+  agent = ctx.principal['kind'] == 'agent'
+  if agent:
+    # Capture the original binding and membership without pinning a reader
+    # during disk access or preview generation.
+    with ctx.app.db.read():
+      _refresh_agent(ctx)
+      original = ctx.app._attachment_row(ctx.principal, int(aid), ctx.can_read_all)
+      scope = read_scope.membership(ctx.app, ctx.principal, [original['conversation_id']])
   raw = None
   if want_thumb:
     row, raw, is_webp = ctx.app.read_attachment_thumbnail(ctx.principal, int(aid), include_all=ctx.can_read_all)
@@ -1666,6 +1715,10 @@ def h_image(ctx, aid):
     row, raw = ctx.app.read_attachment(ctx.principal, int(aid), include_all=ctx.can_read_all,
                                        metadata_only=metadata_only)
     is_webp = False
+  if agent:
+    if _attachment_binding(row) != _attachment_binding(original):
+      raise ApiError(403, 'attachment_forbidden')
+    _finish_agent_read(ctx, scope, 'read_attachment', attachment=row)
   if metadata_only:
     return {'available': True}
   name = thumbnail_filename(row['filename']) if is_webp else row['filename']
@@ -1682,14 +1735,16 @@ def h_image(ctx, aid):
     variant = 'view-webp' if is_webp else 'view-fallback'
   else:
     variant = 'orig'
-  if ctx.is_guest:
+  if not owner_cache:
     cache = 'private, no-store'
+  elif row['widget_only']:
+    cache = 'private, no-cache'
   elif variant in ('orig', 'thumb-webp', 'view-webp'):
     cache = 'private, max-age=31536000, immutable'
   else:
     cache = 'private, max-age=3600'
   extra = {'Content-Disposition': disposition, 'Vary': 'Cookie, Authorization'}
-  if not ctx.is_guest:
+  if owner_cache:
     digest = row['sha256'] or ''
     if _SHA256_RE.fullmatch(digest):
       etag = f'"{digest}-{variant}"'
@@ -1747,6 +1802,76 @@ def h_widget_state(ctx, mid):
   return ctx.app.widget_state(ctx.principal, int(mid), include_all=ctx.can_read_all)
 
 
+@route('GET', r'/api/v1/messages/(\d{1,19})/widget/media', SHARED)
+def h_widget_media_list(ctx, mid):
+  q = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True)
+  if set(q) - {'passive'} or any(len(vals) != 1 or vals[0] != '1' for vals in q.values()):
+    raise ApiError(422, 'bad_query', 'invalid widget media query parameters')
+  if ctx.is_widget_bot:
+    return ctx.app.widget_bot_media_list(ctx.widget_bot, int(mid))
+  return ctx.app.widget_media_list(ctx.principal, int(mid), include_all=ctx.can_read_all)
+
+
+@route('GET', r'/api/v1/messages/(\d{1,19})/widget/media/(\d{1,19})', SHARED)
+def h_widget_media_get(ctx, mid, aid):
+  q = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True)
+  if set(q) - {'thumb', 'view', 'passive'} or any(len(vals) != 1 or vals[0] != '1' for vals in q.values()):
+    raise ApiError(422, 'bad_query', 'invalid widget media query parameters')
+  want_thumb = 'thumb' in q
+  want_view = 'view' in q
+  if want_thumb and want_view:
+    raise ApiError(422, 'bad_query', 'thumb and view cannot be combined')
+  variant = 'thumb' if want_thumb else ('view' if want_view else 'orig')
+  owner_cache = ctx.principal['kind'] == 'owner'
+  inm = ctx.h.headers.get('If-None-Match') if owner_cache else None
+  agent = ctx.principal['kind'] == 'agent'
+  if agent:
+    # Capture initial membership and (mid, aid) binding without pinning a reader during I/O.
+    with ctx.app.db.read() as c:
+      _refresh_agent(ctx)
+      original = ctx.app._widget_media_row(c, ctx.principal, int(mid), int(aid), include_all=ctx.can_read_all)
+      scope = read_scope.membership(ctx.app, ctx.principal, [original['conversation_id']])
+  row, raw, is_webp = ctx.app.read_widget_media(
+    ctx.principal, int(mid), int(aid),
+    include_all=ctx.can_read_all,
+    variant=variant,
+    metadata_only=(variant == 'orig' and bool(inm)),
+  )
+  if agent:
+    if _attachment_binding(row) != _attachment_binding(original):
+      raise ApiError(403, 'attachment_forbidden')
+    _finish_agent_read(ctx, scope, 'widget_media_get', widget_media=(int(mid), row))
+  name = thumbnail_filename(row['filename']) if is_webp else row['filename']
+  mime = 'image/webp' if is_webp else row['mime_type']
+  if ctx.is_guest:
+    name = guest_redact.for_viewer(ctx.app.db, ctx.principal).text(name)
+  fallback = name.encode('ascii', 'replace').decode('ascii')
+  disposition = f'inline; filename="{fallback}"; filename*=UTF-8\'\'{quote(name)}'
+  if want_thumb:
+    etag_variant = 'thumb-webp' if is_webp else 'thumb-fallback'
+  elif want_view:
+    etag_variant = 'view-webp' if is_webp else 'view-fallback'
+  else:
+    etag_variant = 'orig'
+  cache = 'private, no-cache' if owner_cache else 'private, no-store'
+  extra = {'Content-Disposition': disposition, 'Vary': 'Cookie, Authorization'}
+  if owner_cache:
+    digest = row['sha256'] or ''
+    if _SHA256_RE.fullmatch(digest):
+      etag = f'"{digest}-{etag_variant}"'
+      extra['ETag'] = etag
+      if etag_matches(inm, etag):
+        ctx.h._headers(304, mime, None, extra, cache=cache)
+        return
+  if raw is None:
+    try:
+      raw = (ctx.app.settings.attachments_path / row['storage_relpath']).read_bytes()
+    except FileNotFoundError:
+      raise ApiError(410, 'attachment_gone', 'No longer available') from None
+  ctx.h._headers(200, mime, len(raw), extra, cache=cache)
+  ctx.h.wfile.write(raw)
+
+
 @route('GET', r'/api/v1/messages/(\d{1,19})/widget/chat', SHARED)
 def h_widget_chat_list(ctx, mid):
   q = ctx.query(keep_blank_values=True)
@@ -1789,6 +1914,60 @@ def h_widget_patch(ctx, mid):
   if ctx.is_widget_bot:
     return ctx.app.widget_bot_patch(ctx.widget_bot, int(mid), data)
   return ctx.app.patch_widget(ctx.principal, int(mid), data)
+
+
+@route('PUT', r'/api/v1/messages/(\d{1,19})/widget/name', EITHER)
+def h_widget_rename(ctx, mid):
+  return ctx.app.rename_widget(ctx.principal, int(mid), ctx.body(unique_fields=True))
+
+
+@route('GET', r'/api/v1/conversations/(\d{1,19})/widgets', SHARED)
+def h_conv_widgets_list(ctx, cid):
+  q = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True)
+  if set(q) - {'page', 'limit', 'mode', 'active', 'passive'} or any(len(vals) != 1 for vals in q.values()):
+    raise ApiError(422, 'bad_widget_list_query', 'invalid widget list query parameters')
+  if 'passive' in q and q['passive'][0] != '1':
+    raise ApiError(422, 'bad_widget_list_query', 'passive must be 1')
+  raw_page = q.get('page', ['1'])[0]
+  if not re.fullmatch(r'[1-9][0-9]{0,5}', raw_page):
+    raise ApiError(422, 'bad_widget_list_query', 'page must be a positive integer')
+  page = int(raw_page)
+  raw_limit = q.get('limit', ['5'])[0]
+  if not re.fullmatch(r'[0-9]{1,2}', raw_limit) or not 1 <= int(raw_limit) <= 20:
+    raise ApiError(422, 'bad_widget_list_query', 'limit must be between 1 and 20')
+  limit = int(raw_limit)
+  mode = q.get('mode', ['live'])[0]
+  if mode not in ('live', 'static', 'all'):
+    raise ApiError(422, 'bad_widget_list_query', 'mode must be live, static, or all')
+  active = q.get('active', ['1'])[0]
+  if active not in ('0', '1'):
+    raise ApiError(422, 'bad_widget_list_query', 'active must be 0 or 1')
+  return ctx.app.list_conversation_widgets(
+    ctx.principal, int(cid), page=page, limit=limit, mode=mode,
+    active=(active == '1'), include_all=ctx.can_read_all,
+  )
+
+
+@route('GET', r'/api/v1/widgets/search', SHARED)
+def h_widgets_search(ctx):
+  q = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True)
+  if set(q) - {'q', 'limit', 'floatable_only', 'passive'} or any(len(vals) != 1 for vals in q.values()):
+    raise ApiError(422, 'bad_widget_search_query', 'invalid widget search query parameters')
+  if 'passive' in q and q['passive'][0] != '1':
+    raise ApiError(422, 'bad_widget_search_query', 'passive must be 1')
+  q_val = q.get('q', [''])[0]
+  if len(q_val) > 100:
+    raise ApiError(422, 'bad_widget_search_query', 'q must be at most 100 characters')
+  raw_limit = q.get('limit', ['8'])[0]
+  if not re.fullmatch(r'[0-9]{1,2}', raw_limit) or not 1 <= int(raw_limit) <= 25:
+    raise ApiError(422, 'bad_widget_search_query', 'limit must be between 1 and 25')
+  limit = int(raw_limit)
+  fo = q.get('floatable_only', ['0'])[0]
+  if fo not in ('0', '1'):
+    raise ApiError(422, 'bad_widget_search_query', 'floatable_only must be 0 or 1')
+  return ctx.app.search_widgets(
+    ctx.principal, q_val, limit=limit, floatable_only=(fo == '1'), include_all=ctx.can_read_all,
+  )
 
 
 @route('POST', r'/api/v1/messages/(\d{1,19})/widget/bot', EITHER)
@@ -1866,10 +2045,21 @@ def h_widget_audio_session_create(ctx, mid):
   )
 
 
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/audio/sessions/([A-Za-z0-9_-]{16,64})/relay', BROWSER)
+def h_widget_audio_relay_mint(ctx, mid, sid):
+  ctx.response_status = 201
+  return ctx.app.widget_audio_relay_mint(
+    ctx.principal, int(mid), sid, ctx.body(unique_fields=True), include_all=ctx.can_read_all,
+  )
+
+
 @route('POST', r'/api/v1/messages/(\d{1,19})/widget/audio/claim', WIDGET_BOT)
 def h_widget_audio_claim(ctx, mid):
   q = ctx.query(keep_blank_values=True)
-  if set(q) - {'wait'}:
+  if set(q) - {'wait', 'fallback_of', 'limit'}:
+    raise ApiError(422, 'bad_widget_fields')
+  data = ctx.body(unique_fields=True)
+  if set(data) - {'wait', 'fallback_of', 'limit'}:
     raise ApiError(422, 'bad_widget_fields')
   wait = 0
   if 'wait' in q:
@@ -1877,13 +2067,21 @@ def h_widget_audio_claim(ctx, mid):
       wait = float(q['wait'])
     except ValueError:
       raise ApiError(422, 'bad_wait', 'wait must be a number between 0 and 25') from None
-  else:
-    data = ctx.body(unique_fields=True)
-    if set(data) - {'wait'}:
-      raise ApiError(422, 'bad_widget_fields')
-    if 'wait' in data:
-      wait = data['wait']
-  return ctx.app.widget_bot_audio_claim(ctx.widget_bot, int(mid), wait=wait)
+  elif 'wait' in data:
+    wait = data['wait']
+  fallback_of = q['fallback_of'] if 'fallback_of' in q else data.get('fallback_of')
+  limit = None
+  if 'limit' in q:
+    try:
+      limit = int(q['limit'])
+    except ValueError:
+      raise ApiError(422, 'bad_widget_fields', 'limit must be an integer between 1 and 16') from None
+  elif 'limit' in data:
+    limit = data['limit']
+  caps = ctx.h.headers.get('X-Lyra-Audio-Caps', '')
+  return ctx.app.widget_bot_audio_claim(
+    ctx.widget_bot, int(mid), wait=wait, caps=caps, fallback_of=fallback_of, limit=limit,
+  )
 
 
 @route('GET', r'/api/v1/messages/(\d{1,19})/widget/audio/sessions/([A-Za-z0-9_-]{16,64})/signal', BROWSER)
@@ -1891,6 +2089,10 @@ def h_widget_audio_signal_get(ctx, mid, sid):
   q = ctx.query(keep_blank_values=True)
   if set(q) - {'wait'}:
     raise ApiError(422, 'bad_widget_fields')
+  if ctx.is_widget_bot:
+    if 'wait' in q and q['wait'] not in ('0', '0.0', ''):
+      raise ApiError(422, 'bad_wait', 'bot signal status checks must use wait=0')
+    return ctx.app.widget_bot_audio_signal_get(ctx.widget_bot, int(mid), sid)
   wait = 0
   if 'wait' in q:
     try:
@@ -1924,14 +2126,75 @@ def h_widget_withdraw(ctx, mid, aid):
   return ctx.app.resolve_widget_action(ctx.principal, int(mid), int(aid))
 
 
-@route('GET', r'/api/v1/atrium', ADMIN_API)
+@route('GET', r'/api/v1/atrium', EITHER)
 def h_atrium_get(ctx):
   return ctx.app.atrium_list(ctx.principal)
 
 
-@route('POST', r'/api/v1/atrium/ops', ADMIN_API)
+@route('POST', r'/api/v1/atrium/ops', EITHER)
 def h_atrium_ops(ctx):
   return ctx.app.atrium_apply(ctx.principal, ctx.body(unique_fields=True))
+
+
+@route('GET', r'/api/v1/atrium/icons', EITHER)
+def h_atrium_icons_list(ctx):
+  return ctx.app.atrium_icons_list(ctx.principal)
+
+
+@route('POST', r'/api/v1/atrium/icons', EITHER)
+def h_atrium_icon_upload(ctx):
+  with ctx.app.db.read() as c:
+    ctx.app._atrium_actor_role(c, ctx.principal)
+  q = ctx.query(keep_blank_values=True)
+  if set(q) - {'name'}:
+    raise ApiError(422, 'bad_atrium_icon_query', 'only the name query parameter is allowed')
+  raw = ctx.read_bytes(ctx.settings.atrium_icon_max_upload_bytes, 'icon_too_large')
+  explicit_name = q.get('name') if 'name' in q else None
+  raw_fn = ctx.h.headers.get('X-Filename')
+  filename = unquote(raw_fn) if raw_fn else None
+  status, body = ctx.app.atrium_icon_upload(
+    ctx.principal,
+    raw,
+    declared_mime=ctx.h.headers.get('Content-Type') or '',
+    explicit_name=explicit_name,
+    filename=filename,
+  )
+  ctx.response_status = status
+  return body
+
+
+@route('GET', r'/api/v1/atrium/icons/([^/]+)', SHARED)
+def h_atrium_icon_get(ctx, raw_sha):
+  if ctx.is_guest:
+    raise ApiError(404, 'no_atrium_icon', 'icon not found')
+  mime, raw = ctx.app.atrium_icon_read(ctx.principal, unquote(raw_sha))
+  ctx.h._headers(
+    200, mime, len(raw),
+    extra={'Vary': 'Cookie, Authorization'},
+    cache='private, max-age=31536000, immutable',
+    csp="default-src 'none'",
+  )
+  ctx.h.wfile.write(raw)
+
+
+@route('PATCH', r'/api/v1/atrium/icons/(\d{1,19})', EITHER)
+def h_atrium_icon_rename(ctx, iid):
+  return ctx.app.atrium_icon_rename(ctx.principal, int(iid), ctx.body(unique_fields=True))
+
+
+@route('DELETE', r'/api/v1/atrium/icons/(\d{1,19})', EITHER)
+def h_atrium_icon_delete(ctx, iid):
+  q = ctx.query(keep_blank_values=True)
+  if set(q) - {'force'}:
+    raise ApiError(422, 'bad_atrium_icon_query', 'only the force query parameter is allowed')
+  raw_force = q.get('force', '').lower()
+  if raw_force in ('', '0', 'false'):
+    force = False
+  elif raw_force in ('1', 'true'):
+    force = True
+  else:
+    raise ApiError(422, 'bad_atrium_icon_query', 'force must be 1/true or 0/false')
+  return ctx.app.atrium_icon_delete(ctx.principal, int(iid), force=force)
 
 
 @route('GET', r'/api/v1/atrium/audit', ADMIN_API)
@@ -1963,7 +2226,7 @@ def h_send(ctx):
                       awaiting_owner=b.get('awaiting_owner', False), hook_fallback=b.get('hook_fallback', False),
                       client_msg_id=b.get('client_msg_id'), attachment_ids=b.get('attachment_ids'),
                       client_sent_at=b.get('client_sent_at'),
-                      conversation_id=_int(b.get('conversation_id')))
+                      conversation_id=_int(b.get('conversation_id')), compact=b.get('compact'))
 
 
 @route('POST', r'/api/v1/conversations/(\d+)/messages', SHARED)
@@ -1976,7 +2239,7 @@ def h_conv_send(ctx, cid):
   return ctx.app.send(ctx.principal, None, b.get('body'), mode=b.get('mode'),
                       awaiting_owner=b.get('awaiting_owner', False), hook_fallback=b.get('hook_fallback', False),
                       client_msg_id=b.get('client_msg_id'), attachment_ids=b.get('attachment_ids'),
-                      client_sent_at=b.get('client_sent_at'), conversation_id=int(cid))
+                      client_sent_at=b.get('client_sent_at'), conversation_id=int(cid), compact=b.get('compact'))
 
 
 @route('POST', r'/api/v1/messages/(\d+)/reply', SHARED)
@@ -1985,7 +2248,7 @@ def h_reply(ctx, mid):
   return ctx.app.reply(ctx.principal, int(mid), b.get('body'), mode=b.get('mode'),
                        awaiting_owner=b.get('awaiting_owner', False), hook_fallback=b.get('hook_fallback', False),
                        client_msg_id=b.get('client_msg_id'), attachment_ids=b.get('attachment_ids'),
-                       client_sent_at=b.get('client_sent_at'))
+                       client_sent_at=b.get('client_sent_at'), compact=b.get('compact'))
 
 
 @route('POST', r'/api/v1/messages/(\d+)/comments', SHARED)
@@ -2226,6 +2489,94 @@ def _int(v):
 # Request context and handler
 # =============================================================================
 
+# Fixed operation names, never paths, query text or caller-provided labels.
+_AGENT_READS = {
+  h_convs: 'list_conversations', h_conv_get: 'get_conversation', h_conv_msgs: 'read_conversation',
+  h_conv_pins_list: 'list_pins', h_msg_search: 'search_messages', h_msg_loc: 'get_message_location',
+  h_lifecycle: 'message_lifecycle', h_comment_get: 'get_comment_thread',
+  h_widget_state: 'widget_state', h_widget_chat_list: 'widget_chat', h_widget_audit: 'widget_audit',
+  h_widget_bundle: 'widget_bundle', h_widget_media_list: 'widget_media_list',
+  h_conv_widgets_list: 'list_conversation_widgets', h_widgets_search: 'search_widgets',
+  h_task_timeline: 'get_task_timeline', h_projects: 'list_projects',
+}
+
+
+def _refresh_agent(ctx):
+  live = ctx.app.principal_for_token(ctx.h.headers['Authorization'][7:].strip())
+  if not live or live['id'] != ctx.principal['id']:
+    raise ApiError(401, 'bad_token', 'agent credential is invalid or revoked')
+  ctx.principal = live
+
+
+def _read_conversations(ctx, fn, args, out):
+  if fn is h_convs:
+    return [row['id'] for row in out['conversations']]
+  if fn in (h_conv_get, h_conv_msgs, h_conv_pins_list, h_conv_widgets_list):
+    return [int(args[0])]
+  if fn is h_widgets_search:
+    return [r['conversation_id'] for r in out['results']]
+  if fn is h_msg_loc:
+    return [out['conversation_id']]
+  if fn is h_msg_search:
+    ids = [r['conversation_id'] for r in out['results']]
+    if out['query']:
+      ids.append(_int(ctx.query().get('conversation_id')))
+    return ids
+  if fn is h_comment_get:
+    row = ctx.app.db.one('SELECT conversation_id FROM comment_threads WHERE id=?', (int(args[0]),))
+    return [row[0]] if row else []
+  if fn is h_task_timeline:
+    return read_scope.timeline_refs(ctx.app, out)
+  if fn is h_projects:
+    return read_scope.task_refs(ctx.app, (t for p in out['projects'] for t in p['tasks']))
+  return read_scope.message_convs(ctx.app, [int(args[0])])
+
+
+def _attachment_binding(row):
+  return row['conversation_id'], row['storage_relpath'], row['sha256']
+
+
+def _finish_agent_read(ctx, scope, operation, *, attachment=None, widget_media=None):
+  """Revalidate on a fresh snapshot before any validator, response bytes or audit."""
+  joined, unjoined = scope
+  read_all = ctx.can_read_all
+  audit = read_all and bool(unjoined)
+  # Ordinary polls and joined-only Senate reads never need the writer. For
+  # exceptional reads serialize only the final checks and the audit upsert.
+  with ctx.app.db.lock if audit else ctx.app.db.read():
+    _refresh_agent(ctx)
+    if read_all and not ctx.can_read_all:
+      raise ApiError(403, 'not_member', 'read access changed')
+    if attachment is not None:
+      current = ctx.app._attachment_row(ctx.principal, attachment['id'], ctx.can_read_all)
+      if _attachment_binding(current) != _attachment_binding(attachment):
+        raise ApiError(403, 'attachment_forbidden')
+    if widget_media is not None:
+      wmid, wrow = widget_media
+      current = ctx.app._widget_media_row(ctx.app.db.conn, ctx.principal, wmid, wrow['id'], include_all=ctx.can_read_all)
+      if _attachment_binding(current) != _attachment_binding(wrow):
+        raise ApiError(403, 'attachment_forbidden')
+    # A joined projection can contain member-only data. Never downgrade it
+    # to a spectator response after a removal. Conversely, a new membership
+    # cannot erase an exceptional read made before the join.
+    if joined:
+      _, removed = read_scope.membership(ctx.app, ctx.principal, joined)
+      if removed:
+        raise ApiError(403, 'not_member', 'conversation membership changed')
+    if audit:
+      ctx.app.note_mcp_read_all(ctx.principal['id'], unjoined, 'rest:' + operation)
+
+
+def _agent_read(ctx, fn, args):
+  with ctx.app.db.read():
+    _refresh_agent(ctx)
+    out = fn(ctx, *args)
+    ids = _read_conversations(ctx, fn, args, out)
+    scope = read_scope.membership(ctx.app, ctx.principal, ids)
+  _finish_agent_read(ctx, scope, _AGENT_READS[fn])
+  return out
+
+
 class Ctx:
   def __init__(self, handler):
     self.h = handler
@@ -2378,17 +2729,19 @@ class Ctx:
 
 # Match resolved handlers (including HTTP method), never just a URL prefix.
 GUEST_API = frozenset((
-  h_agent_me, h_projects, h_project_detail, h_avatar, h_convs, h_conv_get, h_conv_msgs,
+  h_agent_me, h_projects, h_project_detail, h_avatar, h_convs, h_conv_get, h_conv_msgs, h_conv_compact_run,
   h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline, h_image, h_attachment_limits,
   h_read, h_conv_send, h_widget_upload, h_widget_send, h_widget_chat_list, h_widget_chat_send,
-  h_widget_state, h_widget_patch, h_widget_audit,
+  h_widget_state, h_widget_patch, h_widget_audit, h_widget_media_list, h_widget_media_get,
+  h_conv_widgets_list, h_widgets_search,
 ))
 GUEST_SHELL_API = frozenset((
   h_agent_me, h_self_avatar, h_self_picture, h_projects, h_project_detail, h_avatar, h_convs,
-  h_conv_get, h_conv_msgs, h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline,
+  h_conv_get, h_conv_msgs, h_conv_compact_run, h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline,
   h_image, h_attachment_limits, h_upload, h_read, h_conv_send, h_guest_shell_logout,
   h_widget_upload, h_widget_send, h_widget_bundle, h_widget_state, h_widget_action,
   h_widget_withdraw, h_widget_chat_list, h_widget_chat_send, h_widget_patch, h_widget_audit,
+  h_widget_media_list, h_widget_media_get, h_conv_widgets_list, h_widgets_search,
   h_react_add, h_react_del,           # Task #335: joined-org reactions from a trusted Home
   # Task #353: joined-org quoted comment threads (create, read, reply, dismiss or reopen one's own)
   h_comment_create, h_comment_get, h_comment_post, h_comment_patch,
@@ -2397,11 +2750,13 @@ GUEST_SHELL_CORS_HANDLERS = GUEST_SHELL_API | frozenset((h_guest_shell_login,))
 WIDGET_BOT_API = frozenset((
   h_widget_state, h_widget_patch, h_widget_action_claim,
   h_widget_action_escalate, h_widget_chat_send, h_widget_wake,
+  h_widget_media_list,
   h_widget_audio_assets_list, h_widget_audio_asset_register,
-  h_widget_audio_asset_delete, h_widget_audio_claim, h_widget_audio_signal_post,
+  h_widget_audio_asset_delete, h_widget_audio_claim,
+  h_widget_audio_signal_get, h_widget_audio_signal_post,
 ))
 AUDIO_BROWSER_ROUTES = frozenset((
-  h_widget_audio_assets_list, h_widget_audio_session_create,
+  h_widget_audio_assets_list, h_widget_audio_session_create, h_widget_audio_relay_mint,
   h_widget_audio_signal_get, h_widget_audio_signal_post,
 ))
 
@@ -2700,7 +3055,11 @@ class Handler(BaseHTTPRequestHandler):
       # JSON-RPC 2.0 notifications return 202 with empty body and no Mcp-Session-Id.
       self._headers(202, 'application/json; charset=utf-8', 0)
       return None
-    http_st, extra_hdrs, resp = ctx.app.mcp_handle_rpc(principal, req)
+    binding = read_scope.mcp_digest.set(None if ctx.guest_api else token_hash(token))
+    try:
+      http_st, extra_hdrs, resp = ctx.app.mcp_handle_rpc(principal, req)
+    finally:
+      read_scope.mcp_digest.reset(binding)
     if avatar and not resp['result']['isError']:
       ctx.app.touch_mcp_presence(principal['id'])
     return self._json(http_st, resp, extra=extra_hdrs)
@@ -2801,8 +3160,9 @@ class Handler(BaseHTTPRequestHandler):
                  ((path == '/api/v1/events' and method == 'GET') or
                   any(m == method and fn in GUEST_SHELL_API and rx.match(path) for m, rx, auth, fn in ROUTES)))
       try:
+        shell_passive = method == 'GET' and ctx.query().get('passive') == '1'
         ctx.principal = ctx.app.guest_shell_bearer(
-          shell_auth[0], approved, ctx.client_ip(), allowed=allowed)
+          shell_auth[0], approved, ctx.client_ip(), allowed=allowed, touch=not shell_passive)
         if path == '/api/v1/events':
           ctx.app.charge_guest_sse_connect(ctx.principal)
         elif path != '/api/v1/auth/guest/shell-logout':
@@ -2878,7 +3238,7 @@ class Handler(BaseHTTPRequestHandler):
         # Keep the grant check and the JSON read in one snapshot. Image and avatar reads manage locking internally.
         guard = (
           ctx.app.db.lock
-          if ctx.is_guest and method == 'GET' and fn not in (h_image, h_avatar, h_widget_audio_signal_get)
+          if ctx.is_guest and method == 'GET' and fn not in (h_image, h_avatar, h_widget_audio_signal_get, h_widget_media_get)
           else nullcontext()
         )
         if ctx.is_guest and fn is h_task_detail:
@@ -2886,13 +3246,16 @@ class Handler(BaseHTTPRequestHandler):
           guard = ctx.app.db.read()
         guest = ctx.is_guest or fn in (h_guest_login, h_guest_signup, h_guest_reset, h_guest_shell_login)
         with guard, guest_redact.projection(ctx.app.db) if guest else nullcontext() as mask:
-          if ctx.guest_api and method == 'GET' and fn not in (h_image, h_avatar):
+          if ctx.guest_api and method == 'GET' and fn not in (h_image, h_avatar, h_widget_media_get):
             if ctx.guest_shell:
               ctx.app.guest_shell_session_now(ctx.app.db.conn, ctx.principal)
             else:
               ceiling = ctx.app.guest_ceiling_now(ctx.app.db.conn, ctx.principal)
               ctx.principal = dict(ctx.principal, ceiling=ceiling)
-          out = fn(ctx, *hit.groups())
+          if fn in _AGENT_READS and ctx.principal is not None and ctx.principal['kind'] == 'agent':
+            out = _agent_read(ctx, fn, hit.groups())
+          else:
+            out = fn(ctx, *hit.groups())
           if ctx.is_guest and fn is not h_widget_chat_send and isinstance(out, dict) and 'message' in out:
             out['message'] = guest_message(out['message'])
           # Final copy after shaping, including compact snapshots, write echoes and nested card replies.
@@ -2906,6 +3269,11 @@ class Handler(BaseHTTPRequestHandler):
               projected = mask.project(out)
               if raw_answer_sdp is not None:
                 projected['answer_sdp'] = raw_answer_sdp
+            elif fn is h_widget_audio_relay_mint:
+              # Preserve freshly minted ephemeral TURN relay credentials & public relay IP allowlist for audio-enabled Guests.
+              relay_fields = {k: out.pop(k) for k in ('fallback_token', 'ice_servers', 'allowed_relay_ips') if k in out}
+              projected = mask.project(out)
+              projected.update(relay_fields)
             elif fn is h_widget_state:
               authored = {'public', 'private', 'title', 'summary'}
               projected = mask.project({k: v for k, v in out.items() if k not in authored})
@@ -2920,15 +3288,19 @@ class Handler(BaseHTTPRequestHandler):
         if out is not None:
           if ctx.revalidate and not ctx.is_guest:
             self._revalidated_json(out, ctx.cookie_out)
-          elif fn is h_widget_bundle:
-            cache = 'private, max-age=3600, immutable' if 'sha256' in ctx.query() else 'private, no-store'
+          elif fn in (h_widget_bundle, h_image):
+            immutable = fn is h_widget_bundle and ctx.principal['kind'] == 'owner' and 'sha256' in ctx.query()
+            cache = 'private, max-age=3600, immutable' if immutable else 'private, no-store'
             self._json(ctx.response_status, out, ctx.cookie_out, {'Vary': 'Cookie, Authorization'}, cache=cache)
           elif fn in (h_widget_state, h_widget_chat_list, h_widget_audit, h_widget_collaborators_get,
+                        h_widget_media_list, h_widget_rename, h_conv_widgets_list, h_widgets_search,
                         h_widget_bot_issue, h_widget_bot_get,
                         h_widget_audio_assets_list, h_widget_audio_asset_register,
                         h_widget_audio_asset_delete, h_widget_audio_session_create,
+                        h_widget_audio_relay_mint,
                         h_widget_audio_claim, h_widget_audio_signal_get, h_widget_audio_signal_post,
-                        h_atrium_get, h_atrium_ops, h_atrium_audit):
+                        h_atrium_get, h_atrium_ops, h_atrium_audit,
+                        h_atrium_icons_list, h_atrium_icon_upload, h_atrium_icon_rename, h_atrium_icon_delete):
             self._json(ctx.response_status, out, ctx.cookie_out, cache='private, no-store')
           else:
             self._json(ctx.response_status, out, ctx.cookie_out)
@@ -2944,7 +3316,7 @@ class Handler(BaseHTTPRequestHandler):
       return self._json(exc.status, exc.body(), ctx.cookie_out, extra=exc.headers)
     except ApiError as exc:
       if ctx.guest_api or (ctx.is_guest and exc.code in (
-          'not_member', 'no_message', 'no_conversation', 'no_widget', 'no_widget_action')):
+          'not_member', 'no_message', 'no_conversation', 'no_widget', 'no_widget_action', 'no_widget_media')):
         exc = guest_api_error(exc)
       error = exc.body()
       if ctx.is_guest:

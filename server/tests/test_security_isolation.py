@@ -267,7 +267,11 @@ class SecurityIsolationTests(ServerCase):
     self.assertEqual(owner.call('GET', f'/api/v1/conversations/{gg_cid}/pins')[0], 403)
     self.assertEqual(owner.call('POST', f"/api/v1/messages/{gg_msg['id']}/cancel", {})[0], 403)
     self.assertEqual(reg_agent.call('GET', f'/api/v1/conversations/{gg_cid}/messages')[0], 403)
-    self.assertEqual(consul.call('GET', f'/api/v1/conversations/{gg_cid}/messages')[0], 403)
+    observed = self.api(consul, 'GET', f'conversations/{gg_cid}/messages')
+    self.assertTrue(observed['read_only'])
+    self.assertFalse(observed['can_pin'])
+    self.assertEqual(observed['messages'][0]['id'], gg_msg['id'])
+    self.assertEqual(consul.call('POST', f"/api/v1/messages/{gg_msg['id']}/cancel", {})[0], 403)
     # Owner <-> Guest human_dm remains accessible to Owner.
     self.assertEqual(owner.call('GET', f"/api/v1/conversations/{owner_alpha_dm['conversation_id']}/messages")[0], 200)
 
@@ -292,7 +296,7 @@ class SecurityIsolationTests(ServerCase):
     self.assertEqual(self._fetch_raw(reg_agent, f'/api/v1/avatars/{beta_av}')[0], 404)
     self.assertEqual(self._fetch_raw(reg_agent, f'/api/v1/avatars/{revoked_av}')[0], 404)
 
-    # 6. S4 & S7: Regular non-member agent vs Senator/Consul oversight + human_dm block.
+    # 6. S4 & S7: Regular non-member agent vs Senator/Consul oversight including human DM references.
     reg_projs = self.api(reg_agent, 'GET', 'projects')['projects']
     reg_beta = next(p for p in reg_projs if p['id'] == proj_beta['id'])
     self.assertIsNone(reg_beta['tasks'][0]['origin_message_id'])
@@ -307,24 +311,29 @@ class SecurityIsolationTests(ServerCase):
     reg_mids = {s.get('to_mid') for ln in reg_beta_tl['gantt'].get('lanes', []) for s in ln.get('spans', [])}
     self.assertNotIn(msg_beta_secret_chat['id'], reg_mids)
 
-    # Senator and Consul retain intentional read oversight across non-human_dm task/comment surfaces,
-    # while human_dm remains blocked.
+    # Task #378 extends oversight to human DMs without changing ordinary agent or Owner scope.
     for overseer in (senator, consul):
       over_tl = self.api(overseer, 'GET', f"tasks/{task_beta['id']}/timeline")
-      self.assertIsNone(over_tl['origin'])  # owner_alpha_dm is human_dm -> still scrubbed
+      self.assertEqual(over_tl['origin']['message_id'], owner_alpha_dm['id'])
+      self.assertEqual(self.app.db.one(
+        "SELECT reads FROM mcp_read_all_audit WHERE principal_id=? AND conversation_id=? AND tool='rest:get_task_timeline'",
+        (overseer.pid, owner_alpha_dm['conversation_id']))[0], 1)
       self.assertIn(priv_dm_msg['id'], {e.get('source_message_id') for e in over_tl['entries']})
       # S7: Senator/Consul can read non-human_dm comment thread while non-member reg_agent gets 403.
       th = self.api(overseer, 'GET', f"comments/{beta_thread['id']}")
       self.assertEqual(th['thread']['id'], beta_thread['id'])
     self.assertEqual(reg_agent.call('GET', f"/api/v1/comments/{beta_thread['id']}")[0], 403)
 
-    # Comment thread on human_dm stays 403 for Senator/Consul & Owner-in-guest-guest.
+    # A Guest-Guest thread remains out of scope for Owner and non-Senate agents.
     gg_thread = self.api(alpha, 'POST', f"messages/{gg_msg['id']}/comments", {
       'body': 'Guest DM comment', 'quote_text': 'Strictly private',
     })['thread']
     self.assertEqual(owner.call('GET', f"/api/v1/comments/{gg_thread['id']}")[0], 403)
-    self.assertEqual(senator.call('GET', f"/api/v1/comments/{gg_thread['id']}")[0], 403)
-    self.assertEqual(consul.call('GET', f"/api/v1/comments/{gg_thread['id']}")[0], 403)
+    self.assertEqual(reg_agent.call('GET', f"/api/v1/comments/{gg_thread['id']}")[0], 403)
+    for overseer in (senator, consul):
+      observed = self.api(overseer, 'GET', f"comments/{gg_thread['id']}")
+      self.assertEqual(observed['thread']['id'], gg_thread['id'])
+      self.api(overseer, 'POST', f"comments/{gg_thread['id']}/messages", {'body': 'no'}, 403)
 
     # 7. S5: conversations/delta does not leak unrelated private conversation IDs in removed_ids.
     since_id = self.app.events.latest_id()

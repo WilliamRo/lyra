@@ -452,12 +452,37 @@ class Task371SenateRedesignE2E(unittest.TestCase):
       'search': '', 'host': 'all', 'hostOpts': 1, 'state': 'all', 'attPressed': 'false', 'attActive': False,
     })
 
-    # Mobile 390x844 Agent control search height (44..56px), all touch targets (>= 44px), and zero horizontal overflow.
+    # Mobile 390x844 Agent control search height (44..56px), collapsed Filters drawer, all touch targets (>= 44px), and zero horizontal overflow.
     m = self._open_senate(390, 844, 'dark')
     m.wait_for("document.querySelectorAll('#senate-control .conn-cfg-btn').length >= 1", timeout=10)
     # Cross-link from Connectors to populate #control-ctx (Host chip + Back to Connectors) on phone.
     self.board_click(m, '#connectors .conn-card[data-host="node-06"] .conn-view-btn')
     m.wait_for("!document.getElementById('control-ctx').hidden && !!document.getElementById('control-clear-host')", timeout=6)
+    mob_closed = m.eval("""(() => {
+      const boxH = (el) => Math.round(el.getBoundingClientRect().height);
+      const tog = document.getElementById('ac-filters-toggle');
+      const drw = document.getElementById('ac-filters-drawer');
+      const cnt = document.getElementById('control-count');
+      return {
+        placeholder: document.getElementById('ac-search').placeholder,
+        togH: boxH(tog),
+        togText: tog.textContent.trim(),
+        togExp: tog.getAttribute('aria-expanded'),
+        drawerOpen: drw.classList.contains('is-open'),
+        countVisible: cnt.getBoundingClientRect().width > 0 && cnt.getBoundingClientRect().height > 0,
+        filtersOverflow: document.getElementById('control-filters').scrollWidth > document.getElementById('control-filters').clientWidth + 1,
+      };
+    })()""")
+    self.assertEqual(mob_closed['placeholder'], 'Search agents', mob_closed)
+    self.assertGreaterEqual(mob_closed['togH'], 44, mob_closed)
+    self.assertEqual(mob_closed['togExp'], 'false', mob_closed)
+    self.assertIn('Filters', mob_closed['togText'], mob_closed)
+    self.assertFalse(mob_closed['drawerOpen'], mob_closed)
+    self.assertTrue(mob_closed['countVisible'], mob_closed)
+    self.assertFalse(mob_closed['filtersOverflow'], mob_closed)
+    # Open Filters drawer so host/state/attention controls are measured at full >= 44px touch targets.
+    self.board_click(m, '#ac-filters-toggle')
+    m.wait_for("document.getElementById('ac-filters-drawer').classList.contains('is-open')", timeout=4)
     mob = m.eval("""(() => {
       const boxH = (el) => Math.round(el.getBoundingClientRect().height);
       const boxW = (el) => Math.round(el.getBoundingClientRect().width);

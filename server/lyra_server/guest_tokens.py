@@ -169,7 +169,7 @@ class GuestTokensMixin:
       'guest_sse': True,
       'avatars': True,
       'self_avatar': bool(shell),
-      **({'attachment_upload_v1': True, 'widget_v1': True, 'widget_v2': True, 'comments_v1': True} if shell else {}),
+      **({'attachment_upload_v1': True, 'widget_v1': True, 'widget_v2': True, 'comments_v1': True, 'compact_runs_v1': True} if shell else {}),
       'shell_remember_days': int(self.settings.guest_shell_remember_days),
     }
 
@@ -401,7 +401,7 @@ class GuestTokensMixin:
     self._note_guest_token_use(row['id'], row['guest_digest'], row['last_used_at'], self.now())
     return row
 
-  def guest_shell_bearer(self, token, origin, ip, *, allowed=True):
+  def guest_shell_bearer(self, token, origin, ip, *, allowed=True, touch=True):
     approved = self.is_trusted_guest_origin(origin)
     if not approved:
       raise ApiError(403, 'origin_not_allowed', 'origin is not allowed for guest shell access')
@@ -424,16 +424,16 @@ class GuestTokensMixin:
       eff_expires = min(row['session_expires_at'], hard_cap)
       # Keep validation and touch under db.lock so a revocation cannot leave a late dirty entry.
       with self._guest_limit_lock:
-        touch = self._shell_session_touches.get(sid_hash)
-        if touch is not None:
-          eff_expires = max(eff_expires, min(touch[1], hard_cap))
-        prev_seen = touch[0] if touch is not None else row['session_last_seen_at']
-        if eff_expires >= now and now - prev_seen >= GUEST_LAST_USED_STEP_SEC:
+        seen = self._shell_session_touches.get(sid_hash)
+        if seen is not None:
+          eff_expires = max(eff_expires, min(seen[1], hard_cap))
+        prev_seen = seen[0] if seen is not None else row['session_last_seen_at']
+        if touch and eff_expires >= now and now - prev_seen >= GUEST_LAST_USED_STEP_SEC:
           # Remembered sessions report activity too, but must never extend their expiry.
           if not row['persistent']:
             eff_expires = min(now + self.settings.session_idle_hours * 3600, hard_cap)
-          first_dirty = touch[2] if touch is not None else now
-          prev_db_exp = touch[3] if touch is not None else row['session_expires_at']
+          first_dirty = seen[2] if seen is not None else now
+          prev_db_exp = seen[3] if seen is not None else row['session_expires_at']
           self._shell_session_touches[sid_hash] = [now, eff_expires, first_dirty, prev_db_exp]
       if eff_expires < now:
         self._charge_guest_invalid(ip)

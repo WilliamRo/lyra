@@ -376,21 +376,23 @@ class Task364E2ETests(unittest.TestCase):
       time.sleep(0.15)
     self.assertEqual(full_h_css, f"{info['frameOffsetH']}px")
 
-    # Zoomed openMore() menu on Full View aligns cleanly with More button.
+    # Zoomed openMore() menu on Full View aligns cleanly with More button (focus pans top-left trigger into view).
+    c.eval(f"document.querySelector({k} + ' .lw-tool[aria-label=\"More\"]').focus(), true")
     self.click(c, self.card(mid) + ' .lw-tool[aria-label="More"]')
     c.wait_for(f"!!document.querySelector({k} + ' .lw-menu')", timeout=3)
     m_full = c.eval(f"""(() => {{
       const card = document.querySelector({k});
       const btn = card.querySelector('.lw-tool[aria-label="More"]').getBoundingClientRect();
       const menu = card.querySelector('.lw-menu').getBoundingClientRect();
-      return {{ dy: menu.top - btn.bottom, dr: Math.abs(menu.right - btn.right), scale: viewportScale() }};
+      return {{ dy: menu.top - btn.bottom, dl: Math.abs(menu.left - btn.left), scale: viewportScale() }};
     }})()""")
     self.assertTrue(-2 <= m_full['dy'] <= 18, m_full)
-    self.assertLessEqual(m_full['dr'], 6, m_full)
+    self.assertLessEqual(m_full['dl'], 6, m_full)
     self.key(c, 'Escape', 27)
     c.wait_for(f"!document.querySelector({k} + ' .lw-menu')", timeout=3)
 
     # Close Full View while still zoomed -> transform clears cleanly, iframe & draft preserved!
+    c.eval(f"document.querySelector({k} + ' .lw-tool[aria-label=\"Close full view\"]').focus(), true")
     self.click(c, self.card(mid) + ' .lw-tool[aria-label="Close full view"]')
     c.wait_for(f"!document.querySelector({k}).classList.contains('is-expanded')", timeout=4)
     self.assertEqual(self.same_frame(c, mid), [True, 0])
@@ -404,10 +406,10 @@ class Task364E2ETests(unittest.TestCase):
       const card = document.querySelector({k});
       const btn = card.querySelector('.lw-tool[aria-label="More"]').getBoundingClientRect();
       const menu = card.querySelector('.lw-menu').getBoundingClientRect();
-      return {{ dy: menu.top - btn.bottom, dr: Math.abs(menu.right - btn.right) }};
+      return {{ dy: menu.top - btn.bottom, dl: Math.abs(menu.left - btn.left) }};
     }})()""")
     self.assertTrue(-2 <= m_inline['dy'] <= 18, m_inline)
-    self.assertLessEqual(m_inline['dr'], 6, m_inline)
+    self.assertLessEqual(m_inline['dl'], 6, m_inline)
     self.key(c, 'Escape', 27)
     c.wait_for(f"!document.querySelector({k} + ' .lw-menu')", timeout=3)
 
@@ -497,7 +499,8 @@ class Task364E2ETests(unittest.TestCase):
 
     # Drag & resize track 1:1 in screen px on Float while board is zoomed, using unscaled composerTop clamp.
     r0 = c.eval(f"(() => {{ const r = document.querySelector({k}).getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]; }})()")
-    self.drag(c, r0[0] + 60, r0[1] + 18, -220, -220)
+    t0 = c.eval(f"(() => {{ const r = document.querySelector({k} + ' .lw-title').getBoundingClientRect(); return [r.left + Math.min(20, r.width / 2), r.top + r.height / 2]; }})()")
+    self.drag(c, t0[0], t0[1], -220, -220)
     r1 = c.eval(f"(() => {{ const r = document.querySelector({k}).getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]; }})()")
     self.assertTrue(abs((r1[0] - r0[0]) - (-220)) <= 4 and abs((r1[1] - r0[1]) - (-220)) <= 4, (r0, r1))
 

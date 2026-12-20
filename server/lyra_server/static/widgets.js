@@ -14,12 +14,20 @@
   const UPDATING = 'This widget is updating. Try again in a moment.';          // saveLocal bytes kept per widget, in memory only
   const COLLAPSE_KEY = 'lyra.widgets.collapsed';
   // Task #356: float (desktop picture-in-picture, phone top dock), the Option A stage and the bridge's v2 parts.
-  const FLOAT_KEY = 'lyra.widgets.float';     // the floating rect, for this tab's session only
+  const FLOAT_RECT_PREFIX = 'lyra.widgets.floatRect.v1:'; // Task #396: per-widget floating rects in localStorage
+  const FLOAT_RECT_LOCK = 'lyra.widgets.floatRect.v1';    // exclusive cross-tab lock & BroadcastChannel name
+  const FLOAT_RECT_SEQ_KEY = 'lyra.widgets.floatRectSeq.v1'; // StorageArea visibility fence (not under FLOAT_RECT_PREFIX)
+  const FLOAT_RECTS_MAX = 200;                            // bounded MRU entries across tabs
   const FLOAT_MIN = { w: 300, h: 200 };
   const DOCK_SHARE = 0.44;                    // the phone dock's share of the screen height
   const STAGE_GAP = 48;                       // desktop full view: 24 px above and below the stage
   const AV_PX = 64;                           // avatars reach a frame as 64 x 64 data: URIs only
   const CHAT_MAX = 300;                       // characters in one silent chat line
+  // Task #382: host-proxied widget media transfer limits (aligned with settings.max_attachment_bytes).
+  const MEDIA_MAX_ITEM = 10 * 1024 * 1024;
+  const MEDIA_CONC = 4;
+  const MEDIA_QUEUE_MAX = 32;
+  const MEDIA_MIMES = new Set(['image/webp', 'image/png', 'image/jpeg', 'image/gif']);
   const FRAME_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; " +
     "font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
   // Chart tokens (validated: blue/red diverging pair against Lyra's card surface, both themes).
@@ -115,8 +123,29 @@
     const ua = navigator.userActivation || null;
     const uaGet = ua && (desc(Object.getPrototypeOf(ua), 'isActive') || {}).get;
     const RO = ResizeObserver, raf = requestAnimationFrame.bind(window), caf = cancelAnimationFrame.bind(window);
-    const isFiniteNum = Number.isFinite, freeze = Object.freeze, parse = JSON.parse;
+    const isFiniteNum = Number.isFinite, isSafeInt = Number.isSafeInteger, freeze = Object.freeze, parse = JSON.parse;
     const nowMs = Date.now;
+    const BlobCtor = window.Blob;
+    const createObjUrl = URL.createObjectURL.bind(URL), revokeObjUrl = URL.revokeObjectURL.bind(URL);
+    const ArrayBuf = ArrayBuffer;
+    const abByteLen = (desc(ArrayBuf.prototype, 'byteLength') || {}).get;
+    const docActiveEl = (desc(Document.prototype, 'activeElement') || {}).get;
+    const elFocus = HTMLElement.prototype.focus;
+    const mapGet = Map.prototype.get, mapSet = Map.prototype.set, mapDel = Map.prototype.delete;
+    const mapKeys = Map.prototype.keys, mapClear = Map.prototype.clear;
+    const mapSize = (desc(Map.prototype, 'size') || {}).get;
+    const iterNext = Object.getPrototypeOf(new Map().keys()).next;
+    const arrIsArray = Array.isArray, reTest = RegExp.prototype.test;
+    const arrPush = Array.prototype.push, arrShift = Array.prototype.shift;
+    const arrIndexOf = Array.prototype.indexOf, arrSplice = Array.prototype.splice;
+    const Prom = Promise, promThen = Prom.prototype.then;
+    const promResolve = Prom.resolve.bind(Prom), promReject = Prom.reject.bind(Prom);
+    const setTimer = typeof window.setTimeout === 'function' ? window.setTimeout.bind(window) : null;
+    const clearTimer = typeof window.clearTimeout === 'function' ? window.clearTimeout.bind(window) : null;
+    const PRE_MEDIA_CAP = 16, PRE_MEDIA_TIMEOUT_MS = 5000;
+    const MEDIA_ID_RE = /^[1-9][0-9]{0,15}$/;
+    const MEDIA_MIMES_OK = freeze(Object.assign(Object.create(null), { 'image/webp': 1, 'image/png': 1, 'image/jpeg': 1, 'image/gif': 1 }));
+    const MEDIA_MAX_ENTRIES = 32, MEDIA_MAX_BYTES = 32 * 1024 * 1024, MEDIA_MAX_ITEM_BYTES = 10 * 1024 * 1024;
     const nav = navigator;
     const isMac = /mac|iphone|ipad|ipod/i.test((nav.userAgentData && nav.userAgentData.platform) || nav.platform || nav.userAgent || '');
     const active = () => !ua || !uaGet || apply(uaGet, ua, []);
@@ -126,11 +155,17 @@
     if (me) me.remove();
     const subs = { state: [], theme: [], viewport: [], restore: [], chat: [], avatars: [], audio: [] };
     const pending = new Map();
-    const calls = new Map();                     // chat and avatar requests waiting for the host's answer
+    const calls = new Map();                     // chat, avatar, audio and media requests waiting for the host's answer
     const faces = Object.create(null);           // principal id -> data: URI (or null) the host has given
+    const mediaCache = new Map();                // "<id>:<size>" -> { url, bytes, id, size } (LRU order)
+    const mediaInflight = new Map();             // "<id>:<size>" -> Promise<string|null>
+    const mediaKeyGen = new Map();               // "<id>:<size>" -> revocation counter
+    let mediaBytes = 0, mediaGlobalGen = 0, lastLightboxFocus = null;
+    const preMediaQueue = [];
+    let bridgeClosed = false;
     let port = null, ctx = null, seq = 0, cseq = 0, lastH = -1, zoomArmed = false, altArmed = false, lastArmAt = 0, zoomable = false, zoomed = false, zoomScale = 1;
     let panActive = false, panPid = null, panType = '', panStartX = 0, panStartY = 0, panStartCX = 0, panStartCY = 0, panScaleMode = 0, panMoved = false, panCapEl = null, panDx = 0, panDy = 0, panDirty = false, panRaf = 0, suppressAuxUntil = 0, pendingCancelledAux = false, cancelReleaseBound = false;
-    const feat = freeze({ avatars: !!(FEAT && FEAT.avatars), chat: !!(FEAT && FEAT.chat), float: !!(FEAT && FEAT.float), audio: !!(FEAT && FEAT.audio) });
+    const feat = freeze({ avatars: !!(FEAT && FEAT.avatars), chat: !!(FEAT && FEAT.chat), float: !!(FEAT && FEAT.float), audio: !!(FEAT && FEAT.audio), media: !!(FEAT && FEAT.media) });
     const send = (msg) => { if (port) apply(post, port, [msg]); };
     const onCancelledRelease = (ev) => {
       if (!ev || ev.isTrusted !== true) return;
@@ -287,12 +322,39 @@
       if (v.mode === 'minimized' && panActive) stopPan(true, true);
       r.style.setProperty('--lw-full-h', typeof v.availableHeight === 'number' ? v.availableHeight + 'px' : 'auto');
     }
-    const call = (type, data) => new Promise((resolve, reject) => {
+    const call = (type, data) => new Prom((resolve, reject) => {
       if (!port) { reject({ code: 'not_ready', message: 'The widget is still starting.' }); return; }
       const id = 'c' + (++cseq);
-      calls.set(id, { resolve, reject });
+      apply(mapSet, calls, [id, { resolve, reject }]);
       send(Object.assign({ type, id }, data));
     });
+    const clearPreMedia = (message) => {
+      const err = { code: 'not_ready', message: message || 'The widget is closing.' };
+      while (preMediaQueue.length) {
+        const entry = apply(arrShift, preMediaQueue, []);
+        if (entry.timer != null && clearTimer) clearTimer(entry.timer);
+        entry.reject(err);
+      }
+    };
+    const callMedia = (type, data) => {
+      if (port) return call(type, data);
+      if (bridgeClosed) return promReject({ code: 'not_ready', message: 'The widget is closing.' });
+      if (preMediaQueue.length >= PRE_MEDIA_CAP) {
+        return promReject({ code: 'not_ready', message: 'Too many media requests before startup finished.' });
+      }
+      return new Prom((resolve, reject) => {
+        const entry = { type, data, resolve, reject, timer: null };
+        if (setTimer) {
+          entry.timer = setTimer(() => {
+            entry.timer = null;
+            const idx = apply(arrIndexOf, preMediaQueue, [entry]);
+            if (idx >= 0) apply(arrSplice, preMediaQueue, [idx, 1]);
+            reject({ code: 'not_ready', message: 'The widget did not finish starting in time.' });
+          }, PRE_MEDIA_TIMEOUT_MS);
+        }
+        apply(arrPush, preMediaQueue, [entry]);
+      });
+    };
     const keepFaces = (map) => {
       const out = {};
       for (const k of Object.keys(map || {})) { const v = map[k]; faces[k] = out[k] = typeof v === 'string' ? v : null; }
@@ -470,9 +532,9 @@
     if (feat.audio) {
       const okAsset = (id) => typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
       api.audio = freeze({
-        present(assetId) {
+        present(assetId, opts) {
           if (!okAsset(assetId)) return Promise.reject({ code: 'bad_asset_id', message: 'Asset ID must be a positive integer.' });
-          return call('lw:audio-present', { assetId });
+          return call('lw:audio-present', { assetId, embedded: !!opts && opts.controls === 'embedded' });
         },
         play(assetId, opts) {
           if (!okAsset(assetId)) return Promise.reject({ code: 'bad_asset_id', message: 'Asset ID must be a positive integer.' });
@@ -497,6 +559,162 @@
             const idx = subs.audio.indexOf(cb);
             if (idx >= 0) subs.audio.splice(idx, 1);
           };
+        },
+      });
+    }
+    // Task #382: host-proxied image media bridge. Bytes transfer zero-copy over MessagePort; frame owns blob:null URLs.
+    const normMediaId = (id) => {
+      if (typeof id === 'number') return isSafeInt(id) && id > 0 ? id : null;
+      if (typeof id === 'string' && apply(reTest, MEDIA_ID_RE, [id])) {
+        const n = Number(id);
+        return isSafeInt(n) && n > 0 ? n : null;
+      }
+      return null;
+    };
+    const normMediaSize = (opts) => {
+      if (opts === undefined || opts === null) return 'view';
+      if (typeof opts === 'object' && !arrIsArray(opts)) {
+        const s = opts.size;
+        return s === undefined ? 'view' : (s === 'thumb' || s === 'view' ? s : null);
+      }
+      return null;
+    };
+    const normUrlSize = (opts) => {
+      if (opts === undefined || opts === null) return 'view';
+      if (typeof opts === 'string') return opts === 'thumb' || opts === 'view' ? opts : null;
+      return normMediaSize(opts);
+    };
+    const mediaTouch = (k) => {
+      const e = apply(mapGet, mediaCache, [k]);
+      if (!e) return null;
+      apply(mapDel, mediaCache, [k]);
+      apply(mapSet, mediaCache, [k, e]);
+      return e;
+    };
+    const mediaEvictOne = (k) => {
+      const prevGen = apply(mapGet, mediaKeyGen, [k]) || 0;
+      apply(mapSet, mediaKeyGen, [k, prevGen + 1]);
+      apply(mapDel, mediaInflight, [k]);
+      const e = apply(mapGet, mediaCache, [k]);
+      if (!e) return;
+      apply(mapDel, mediaCache, [k]);
+      mediaBytes -= e.bytes;
+      try { revokeObjUrl(e.url); } catch (_e) { /* ignore */ }
+    };
+    const mediaEvictId = (nid, size) => {
+      if (size === 'thumb' || size === 'view') mediaEvictOne(nid + ':' + size);
+      else { mediaEvictOne(nid + ':thumb'); mediaEvictOne(nid + ':view'); }
+    };
+    const mediaClearAll = () => {
+      mediaGlobalGen += 1;
+      apply(mapClear, mediaInflight, []);
+      const it = apply(mapKeys, mediaCache, []);
+      for (;;) {
+        const step = apply(iterNext, it, []);
+        if (step.done) break;
+        const e = apply(mapGet, mediaCache, [step.value]);
+        if (e) { try { revokeObjUrl(e.url); } catch (_e) { /* ignore */ } }
+      }
+      apply(mapClear, mediaCache, []);
+      mediaBytes = 0;
+    };
+    const mediaPut = (k, id, size, url, bytes) => {
+      const existing = apply(mapGet, mediaCache, [k]);
+      if (existing) {
+        apply(mapDel, mediaCache, [k]);
+        mediaBytes -= existing.bytes;
+        try { revokeObjUrl(existing.url); } catch (_e) { /* ignore */ }
+      }
+      while (apply(mapSize, mediaCache, []) >= MEDIA_MAX_ENTRIES || (apply(mapSize, mediaCache, []) > 0 && mediaBytes + bytes > MEDIA_MAX_BYTES)) {
+        const first = apply(iterNext, apply(mapKeys, mediaCache, []), []);
+        if (first.done) break;
+        const victim = apply(mapGet, mediaCache, [first.value]);
+        apply(mapDel, mediaCache, [first.value]);
+        if (victim) {
+          mediaBytes -= victim.bytes;
+          try { revokeObjUrl(victim.url); } catch (_e) { /* ignore */ }
+        }
+      }
+      apply(mapSet, mediaCache, [k, { url, bytes, id, size }]);
+      mediaBytes += bytes;
+      return url;
+    };
+    if (feat.media) {
+      listen(window, 'pagehide', () => {
+        bridgeClosed = true;
+        clearPreMedia('The widget is closing.');
+        mediaClearAll();
+      }, false);
+      api.media = freeze({
+        get(id, opts) {
+          const size = normMediaSize(opts);
+          if (!size) return promReject({ code: 'bad_size', message: 'Media size must be "thumb" or "view".' });
+          const nid = normMediaId(id);
+          if (!nid) return promResolve(null);
+          const k = nid + ':' + size;
+          const hit = mediaTouch(k);
+          if (hit) return promResolve(hit.url);
+          const inf = apply(mapGet, mediaInflight, [k]);
+          if (inf) return inf;
+          const g0 = mediaGlobalGen, kg0 = apply(mapGet, mediaKeyGen, [k]) || 0;
+          const p = callMedia('lw:media-get', { mediaId: nid, size }).then((res) => {
+            if (apply(mapGet, mediaInflight, [k]) === p) apply(mapDel, mediaInflight, [k]);
+            if (mediaGlobalGen !== g0 || (apply(mapGet, mediaKeyGen, [k]) || 0) !== kg0) return null;
+            if (!res || typeof res !== 'object' || !(res.buf instanceof ArrayBuf)) return null;
+            const mime = typeof res.mime === 'string' && MEDIA_MIMES_OK[res.mime] ? res.mime : null;
+            const bytes = abByteLen ? apply(abByteLen, res.buf, []) : res.buf.byteLength;
+            if (!mime || !(bytes > 0 && bytes <= MEDIA_MAX_ITEM_BYTES)) return null;
+            const url = createObjUrl(new BlobCtor([res.buf], { type: mime }));
+            return mediaPut(k, nid, size, url, bytes);
+          }, (err) => {
+            if (apply(mapGet, mediaInflight, [k]) === p) apply(mapDel, mediaInflight, [k]);
+            throw err;
+          });
+          apply(mapSet, mediaInflight, [k, p]);
+          return p;
+        },
+        url(id, opts) {
+          const nid = normMediaId(id);
+          if (!nid) return null;
+          const size = normUrlSize(opts);
+          if (!size) return null;
+          const hit = mediaTouch(nid + ':' + size);
+          return hit ? hit.url : null;
+        },
+        list() {
+          return callMedia('lw:media-list', {});
+        },
+        revoke(id, size) {
+          const nid = normMediaId(id);
+          if (!nid) return;
+          if (size === undefined || size === null) { mediaEvictId(nid); return; }
+          const s = typeof size === 'string' ? size : (size && typeof size === 'object' ? size.size : null);
+          if (s === 'thumb' || s === 'view') mediaEvictId(nid, s);
+        },
+        open(id, opts) {
+          const nid = normMediaId(id);
+          if (!nid) return promReject({ code: 'bad_id', message: 'Media ID must be a positive integer.' });
+          if (!active()) return promReject({ code: 'no_gesture', message: 'Opening an image needs a click or a key press.' });
+          const o = opts && typeof opts === 'object' && !arrIsArray(opts) ? opts : {};
+          const alt = typeof o.alt === 'string' ? o.alt.slice(0, 300) : '';
+          let gallery = null;
+          if (o.gallery === true) {
+            gallery = true;
+          } else if (arrIsArray(o.gallery)) {
+            gallery = [];
+            for (let i = 0; i < o.gallery.length && gallery.length < 32; i++) {
+              const raw = o.gallery[i];
+              if (raw && typeof raw === 'object') {
+                const gid = normMediaId(raw.id);
+                if (gid) gallery.push({ id: gid, alt: typeof raw.alt === 'string' ? raw.alt.slice(0, 300) : '' });
+              } else {
+                const gid = normMediaId(raw);
+                if (gid) gallery.push({ id: gid, alt: '' });
+              }
+            }
+          }
+          lastLightboxFocus = docActiveEl ? apply(docActiveEl, document, []) : document.activeElement;
+          return call('lw:media-open', { mediaId: nid, alt, gallery });
         },
       });
     }
@@ -525,9 +743,9 @@
         if (p.el && p.el.isConnected) { p.el.removeAttribute('aria-busy'); p.el.disabled = false; }
         if (m.ok) p.resolve(m.result); else p.reject(m.error);
       } else if (m.type === 'lw:call-result') {
-        const c = calls.get(m.id);
+        const c = apply(mapGet, calls, [m.id]);
         if (!c) return;
-        calls.delete(m.id);
+        apply(mapDel, calls, [m.id]);
         if (m.ok) c.resolve(m.result); else c.reject(m.error);
       } else if (m.type === 'lw:chat') {
         if (feat.chat && m.message) emit('chat', m.message);
@@ -535,12 +753,31 @@
         if (feat.avatars) emit('avatars', keepFaces(m.avatars));
       } else if (m.type === 'lw:audio-state') {
         if (feat.audio && m.state) emit('audio', m.state);
+      } else if (m.type === 'lw:media-revoke') {
+        if (feat.media) {
+          if (m.all === true) mediaClearAll();
+          else if (arrIsArray(m.ids)) {
+            for (let i = 0; i < m.ids.length; i++) {
+              const nid = normMediaId(m.ids[i]);
+              if (nid) mediaEvictId(nid);
+            }
+          }
+        }
+      } else if (m.type === 'lw:media-lightbox-closed') {
+        if (feat.media) {
+          const t = lastLightboxFocus;
+          lastLightboxFocus = null;
+          if (t && t.isConnected && elFocus) {
+            try { apply(elFocus, t, [{ preventScroll: true }]); } catch (_e) { try { apply(elFocus, t, []); } catch (_e2) { /* ignore */ } }
+          }
+        }
       } else if (m.type === 'lw:focus') {
         const t = document.querySelector('[autofocus], [data-lw-act]:not(:disabled), button:not(:disabled), input, select, textarea');
         (t || document.body).focus();
       }
     }
     function init(ev) {
+      if (bridgeClosed) return;
       const data = apply(evData, ev, []);
       if (apply(evSource, ev, []) !== up || !data || data.type !== 'lw:init' || data.nonce !== NONCE) return;
       const ports = apply(evPorts, ev, []);
@@ -550,6 +787,11 @@
       port = ports[0];
       apply(on, port, ['message', onPort, false]);
       apply(start, port, []);
+      while (preMediaQueue.length) {
+        const entry = apply(arrShift, preMediaQueue, []);
+        if (entry.timer != null && clearTimer) clearTimer(entry.timer);
+        apply(promThen, call(entry.type, entry.data), [entry.resolve, entry.reject]);
+      }
       ctx = data;
       applyZoomable(ctx.zoomable);
       applyZoomed(ctx.zoomed, ctx.zoomScale);
@@ -602,6 +844,15 @@
     warn: ['M8 2 15 14H1zM8 6.5V10M8 12v.2'],
     err: ['M8 1.8a6.2 6.2 0 1 1 0 12.4A6.2 6.2 0 0 1 8 1.8zM8 4.8v4M8 11v.2'],
     clock: ['M8 1.8a6.2 6.2 0 1 1 0 12.4A6.2 6.2 0 0 1 8 1.8zM8 4.5V8l2.5 1.5'],
+    text: ['M3 4.25h10M3 8h10M3 11.75h6.5'],
+    atrium: ['M2.75 2.75h4.25v4.25H2.75z', 'M9 2.75h4.25v4.25H9z', 'M2.75 9h4.25v4.25H2.75z', 'M9 9h4.25v4.25H9z'],
+    rename: ['M11.2 2.6 13.4 4.8 5.6 12.6 2.8 13.2 3.4 10.4 11.2 2.6z', 'M9.6 4.2 11.8 6.4'],
+    link: ['M6.5 9.5 9.5 6.5', 'M5.5 6.5 4.1 7.9a2.5 2.5 0 0 0 3.5 3.5L9 10', 'M10.5 9.5 11.9 8.1a2.5 2.5 0 0 0-3.5-3.5L7 6'],
+    users: ['M6 7.5a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5z', 'M2.25 13.25a3.75 3.75 0 0 1 7.5 0', 'M11.25 7.25a1.75 1.75 0 1 0 0-3.5', 'M11.5 9.75a3 3 0 0 1 2.25 3.5'],
+    bot: ['M8 2.5v2', 'M3.25 5.25h9.5a1.25 1.25 0 0 1 1.25 1.25v5a1.25 1.25 0 0 1-1.25 1.25h-9.5A1.25 1.25 0 0 1 2 11.5v-5a1.25 1.25 0 0 1 1.25-1.25z', 'M5.75 8.75h.01M10.25 8.75h.01'],
+    audio: ['M2.75 6.5h2.5l3.25-2.75v8.5L5.25 9.5h-2.5z', 'M10.75 6a3 3 0 0 1 0 4', 'M12.5 4.25a5.5 5.5 0 0 1 0 7.5'],
+    prev: ['M10 3.5 5.5 8 10 12.5'],
+    next: ['M6 3.5 10.5 8 6 12.5'],
   };
   function ico(name, size) {
     const s = document.createElementNS(SVG, 'svg');
@@ -613,6 +864,32 @@
       p.setAttribute('fill', 'none'); p.setAttribute('stroke', 'currentColor');
       p.setAttribute('stroke-width', name === 'more' ? '2.6' : '1.5');
       p.setAttribute('stroke-linecap', 'round'); p.setAttribute('stroke-linejoin', 'round');
+      s.append(p);
+    }
+    return s;
+  }
+  const TL_PATHS = {
+    close: { stroke: true, d: ['M1.8 1.8 6.2 6.2', 'M6.2 1.8 1.8 6.2'] },
+    dock: { stroke: true, d: ['M4 1.2v3.6', 'M2.4 3.4 4 5.0 5.6 3.4', 'M1.4 5.6v1.1h5.2V5.6'] },
+    min: { stroke: true, d: ['M1.5 4h5'] },
+    expand: { stroke: false, d: ['M3.2 1.3h3.5v3.5z', 'M4.8 6.7H1.3V3.2z'] },
+    unexpand: { stroke: false, d: ['M4.4 3.6V0.9L7.1 3.6z', 'M3.6 4.4V7.1L0.9 4.4z'] },
+  };
+  function tlIco(name) {
+    const spec = TL_PATHS[name];
+    const s = document.createElementNS(SVG, 'svg');
+    s.setAttribute('viewBox', '0 0 8 8'); s.setAttribute('width', '8'); s.setAttribute('height', '8');
+    s.setAttribute('aria-hidden', 'true'); s.setAttribute('class', 'lw-tl-g'); s.setAttribute('data-tl-glyph', name);
+    for (const d of spec.d) {
+      const p = document.createElementNS(SVG, 'path');
+      p.setAttribute('d', d);
+      if (spec.stroke) {
+        p.setAttribute('fill', 'none'); p.setAttribute('stroke', 'currentColor');
+        p.setAttribute('stroke-width', '1.4'); p.setAttribute('stroke-linecap', 'round');
+        p.setAttribute('stroke-linejoin', 'round'); p.setAttribute('vector-effect', 'non-scaling-stroke');
+      } else {
+        p.setAttribute('fill', 'currentColor'); p.setAttribute('stroke', 'none');
+      }
       s.append(p);
     }
     return s;
@@ -734,40 +1011,180 @@
   function writeCollapsed(set) {
     try { root.localStorage.setItem(COLLAPSE_KEY, JSON.stringify(Array.from(set).slice(-300))); } catch (_e) { /* private mode */ }
   }
-  // Task #360: a personal "pin to banner", per viewer and chat: { "<viewerId>": { "<convId>": <message id> } }. Ids only
-  // (no title, summary or content), validated on every read; storage errors leave it unpinned.
-  const BANNER_KEY = 'lyra.widget.bannerPin.v1';
-  const ID_RE = /^[1-9][0-9]{0,15}$/;
+  // Task #381: scrub legacy personal localStorage banner key once; never migrate into shared conversation pins.
   function posInt(v) { return Number.isSafeInteger(v) && v > 0 ? v : null; }
-  // R2 (#3163): a key is a safe positive integer written canonically (9007199254740992 and up are dropped).
-  function idKey(k) { return ID_RE.test(k) && !!posInt(Number(k)) && String(Number(k)) === k; }
-  function readBanner() {
-    try {
-      const raw = JSON.parse(root.localStorage.getItem(BANNER_KEY) || '{}'), out = {};
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-      for (const [v, per] of Object.entries(raw)) {
-        if (!idKey(v) || !per || typeof per !== 'object' || Array.isArray(per)) continue;
-        for (const [c, mid] of Object.entries(per)) if (idKey(c) && posInt(mid)) (out[v] || (out[v] = {}))[c] = mid;
+  function scrubLegacyBannerPin() {
+    try { root.localStorage.removeItem('lyra.widget.bannerPin.v1'); } catch (_e) { /* private mode */ }
+  }
+  let lastFloatRectTs = 0, floatRectGen = 0, knownFloatRectSeq = 0, floatRectBc = null;
+  const pendingFloatRects = new Map();
+  try {
+    if (typeof root.BroadcastChannel === 'function') {
+      floatRectBc = new root.BroadcastChannel(FLOAT_RECT_LOCK);
+      floatRectBc.onmessage = (ev) => {
+        const d = ev && ev.data;
+        const seq = typeof d === 'number' ? d : (d && typeof d.seq === 'number' ? d.seq : 0);
+        if (Number.isSafeInteger(seq) && seq > knownFloatRectSeq) knownFloatRectSeq = seq;
+        if (d && typeof d.ts === 'number' && Number.isFinite(d.ts) && d.ts > lastFloatRectTs) lastFloatRectTs = d.ts;
+      };
+    }
+  } catch (_e) { floatRectBc = null; }
+  try {
+    root.addEventListener('storage', (ev) => {
+      if (!ev) return;
+      if (ev.key === null) { knownFloatRectSeq = 0; return; }
+      if (ev.key === FLOAT_RECT_SEQ_KEY && ev.newValue) {
+        const n = Number(ev.newValue);
+        if (Number.isSafeInteger(n) && n > knownFloatRectSeq) knownFloatRectSeq = n;
       }
-      return out;
-    } catch (_e) { return {}; }
+    });
+  } catch (_e) { /* non-window env */ }
+  function validFloatRect(r) {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) return null;
+    const { x, y, w, h } = r;
+    if (![x, y, w, h].every((v) => typeof v === 'number' && Number.isFinite(v))) return null;
+    if (!(w > 0 && h > 0)) return null;
+    return { x, y, w, h };
   }
-  // Task #361: says whether the write happened, so a failed write never shows a pin or a toast.
-  function writeBanner(all) {
+  function readFloatRectSeq() {
     try {
-      if (Object.keys(all).length) root.localStorage.setItem(BANNER_KEY, JSON.stringify(all));
-      else root.localStorage.removeItem(BANNER_KEY);               // nothing pinned: nothing kept
-      return true;
-    } catch (_e) { return false; }                                 // private mode or full: nothing changed
+      const raw = root.localStorage.getItem(FLOAT_RECT_SEQ_KEY);
+      if (!raw) return 0;
+      const n = Number(raw);
+      return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+    } catch (_e) {
+      return knownFloatRectSeq;
+    }
   }
-  function readFloatRect() {
+  function waitFloatRectSeq(target) {
+    if (readFloatRectSeq() >= target) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      let timer = 0;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        try { root.removeEventListener('storage', onStorage); } catch (_e) { /* non-window */ }
+        resolve();
+      };
+      const onStorage = (ev) => {
+        if (!ev || ev.key === null || ev.key === FLOAT_RECT_SEQ_KEY) {
+          if (readFloatRectSeq() >= target) finish();
+        }
+      };
+      try {
+        root.addEventListener('storage', onStorage);
+      } catch (_e) {
+        finish();
+        return;
+      }
+      if (readFloatRectSeq() >= target) { finish(); return; }
+      timer = setTimeout(finish, 100);
+    });
+  }
+  function readFloatRect(widgetKey) {
+    if (!widgetKey) return null;
+    const k = String(widgetKey);
+    const pend = pendingFloatRects.get(k);
+    if (pend) return { ...pend.rect };
     try {
-      const r = JSON.parse(root.sessionStorage.getItem(FLOAT_KEY) || 'null');
-      return r && ['x', 'y', 'w', 'h'].every((k) => Number.isFinite(r[k])) ? { x: r.x, y: r.y, w: r.w, h: r.h } : null;
+      const raw = root.localStorage.getItem(FLOAT_RECT_PREFIX + k);
+      if (!raw) return null;
+      return validFloatRect(JSON.parse(raw));
     } catch (_e) { return null; }
   }
-  function writeFloatRect(r) {
-    try { root.sessionStorage.setItem(FLOAT_KEY, JSON.stringify(r)); } catch (_e) { /* private mode */ }
+  function evictFloatRects(keepKey) {
+    let storage;
+    const matching = [];
+    try {
+      storage = root.localStorage;
+      const n = storage.length;
+      for (let i = 0; i < n; i++) {
+        const ek = storage.key(i);
+        if (typeof ek === 'string' && ek.startsWith(FLOAT_RECT_PREFIX)) matching.push(ek);
+      }
+    } catch (_e) { return; }
+    if (matching.length <= FLOAT_RECTS_MAX) return;
+    const keepFull = FLOAT_RECT_PREFIX + keepKey;
+    const candidates = [];
+    for (const ek of matching) {
+      if (ek === keepFull) continue;
+      let raw;
+      try {
+        raw = storage.getItem(ek);
+      } catch (_e) {
+        // Storage access error: abort eviction immediately without removing anything.
+        return;
+      }
+      if (raw === null) continue;
+      let t = -1;
+      try {
+        const parsed = JSON.parse(raw);
+        if (validFloatRect(parsed)) {
+          t = (typeof parsed.t === 'number' && Number.isFinite(parsed.t) && parsed.t >= 0) ? parsed.t : 0;
+        }
+      } catch (_e) {
+        t = -1;
+      }
+      candidates.push({ ek, t });
+    }
+    const keptCount = matching.includes(keepFull) ? 1 : 0;
+    const toDrop = candidates.length + keptCount - FLOAT_RECTS_MAX;
+    if (toDrop <= 0) return;
+    candidates.sort((a, b) => (a.t - b.t) || (a.ek < b.ek ? -1 : a.ek > b.ek ? 1 : 0));
+    for (let i = 0; i < toDrop && i < candidates.length; i++) {
+      try { storage.removeItem(candidates[i].ek); } catch (_e) { return; }
+    }
+  }
+  function commitFloatRect(k, clean) {
+    const t = lastFloatRectTs = Math.max(Date.now(), lastFloatRectTs + 1);
+    try {
+      root.localStorage.setItem(FLOAT_RECT_PREFIX + k, JSON.stringify({ ...clean, t }));
+    } catch (_e) {
+      return false;
+    }
+    evictFloatRects(k);
+    return true;
+  }
+  function writeFloatRect(widgetKey, r) {
+    const clean = validFloatRect(r);
+    if (!widgetKey || !clean) return;
+    const k = String(widgetKey);
+    const gen = ++floatRectGen;
+    pendingFloatRects.set(k, { rect: clean, gen });
+    const clearPending = () => {
+      const cur = pendingFloatRects.get(k);
+      if (cur && cur.gen === gen) pendingFloatRects.delete(k);
+    };
+    const locks = root.navigator && root.navigator.locks;
+    if (locks && typeof locks.request === 'function') {
+      try {
+        const p = locks.request(FLOAT_RECT_LOCK, async () => {
+          try {
+            if (knownFloatRectSeq > 0) await waitFloatRectSeq(knownFloatRectSeq);
+            const curSeq = readFloatRectSeq();
+            if (commitFloatRect(k, clean)) {
+              const nextSeq = Math.max(curSeq, knownFloatRectSeq) + 1;
+              try { root.localStorage.setItem(FLOAT_RECT_SEQ_KEY, String(nextSeq)); } catch (_e) { /* private mode or quota */ }
+              knownFloatRectSeq = nextSeq;
+              if (floatRectBc) {
+                try { floatRectBc.postMessage({ seq: nextSeq, ts: lastFloatRectTs }); } catch (_e) { /* closed */ }
+              }
+            }
+          } finally {
+            clearPending();
+          }
+        });
+        if (p && typeof p.catch === 'function') p.catch(() => { clearPending(); });
+        return;
+      } catch (_e) { /* fall through to sync commit */ }
+    }
+    try {
+      commitFloatRect(k, clean);
+    } finally {
+      clearPending();
+    }
   }
 
   // --- the manager ------------------------------------------------------------------------------
@@ -779,23 +1196,54 @@
     const bundles = new Map();          // sha256 -> verified html (content addressed, so shared across scopes)
     const trusted = new Set();          // remote widget keys the viewer chose to run this session
     const collapsed = readCollapsed();
+    scrubLegacyBannerPin();
     const faceCache = new Map();        // scope -> Map(picture path or preset -> Promise<data: URI>), dropped with the scope
     let theme = resolveTheme();
     let mountedOrder = [];
-    let pin = null;
-    let rec = null, recSeq = 0, recAbort = null;   // Task #363: the unloaded pin's record (see pinRecord)
+    let minTrayEl = null;               // Task #381: reachable Restore tray for minimized Guest widgets (no Atrium launcher)
+    let liveMenu = null;                // Task #381: blank-space / keyboard live-widget list popover state
+    let activeMenuW = null;             // Task #381: card owning the open More overflow menu
+    let activeMenuAnchor = null;        // Task #392: trigger button owning aria-expanded for open More menu
+    let activeMenuCleanup = null;       // Task #385 R2/R3: wheel/resize listeners closing top-layer More menu
+    let lastFloatFocusW = null;         // Task #385 R3: inline card whose Float/Dock tool last owned focus
+    document.addEventListener('focusin', (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest('.lw-tool.float') : null;
+      const card = btn && btn.closest('.lw-card');
+      lastFloatFocusW = (card && card._lw && !card._lw.floating && !card._lw.expanded && card._lw.floatBtn === btn) ? card._lw : null;
+    }, true);
+    document.addEventListener('pointerdown', (ev) => {
+      if (!ev.target || !ev.target.closest || !ev.target.closest('.lw-tool.float')) lastFloatFocusW = null;
+    }, true);
+    root.addEventListener('resize', () => {
+      const W = lastFloatFocusW;
+      if (!W) return;
+      if (!W.card || !W.card.isConnected || W.floating || W.expanded) { lastFloatFocusW = null; return; }
+      const ae = document.activeElement;
+      const floatHidden = !W.floatBtn || W.floatBtn.hidden || !W.floatBtn.getClientRects().length;
+      if (floatHidden && (ae === document.body || ae === W.floatBtn)) {
+        lastFloatFocusW = null;
+        focusInlineReturn(W);
+      }
+    });
     let floatW = null;                  // the one floating card
     let panW = null;                    // the one card driving an external middle-drag pan
     let activeTrack = null;             // the active drag/resize cancel handler across all floating cards
-    let floatRect = readFloatRect();
     let audioMod = null;                // Task #373: lazy P2P audio controller, loaded only on interaction
     let audioLoadPromise = null;
+    let imgPopMod = null;               // Task #382: lazy native lightbox, loaded only on interaction
+    let imgPopLoadPromise = null;
+    let lightboxOwner = null;           // { W, port, ids: Set<number>, seq, dlg, onClose }
+    let lightboxSeq = 0;
+    let leaveEpoch = 0;                 // monotonic counter bumped on leave() to cancel pending inline media.open()
     // Task #377 Stage 2: persistent #widget-stage inside #main, caps, focus z-order, fallback inline anchors, and Stage 3 hooks.
     let stageEl = null;
     let focusSeq = 0;
     let stageSessionGen = 0;
     let chooserDlg = null;
+    const mqNarrowPhone = typeof root.matchMedia === 'function' ? root.matchMedia('(width < 640px)') : null;
+    const isNarrowPhone = () => (mqNarrowPhone ? mqNarrowPhone.matches : (root.innerWidth || document.documentElement.clientWidth || 1024) < 640);
     let lastPhone = host.isPhone();
+    let lastNarrow = isNarrowPhone();
     const pendingLaunches = new Map();  // mid -> slot reservation token
     const runtimeSubs = new Set();      // Stage 3 subscribers
     let launcherHooks = {};
@@ -834,7 +1282,7 @@
       return out;
     }
     function visibleStagedCards() {
-      return stagedCards().filter((W) => !W.minimized && W.floating);
+      return stagedCards().filter((W) => !W.minimized && (W.floating || (isNarrowPhone() && W.expanded)));
     }
     function stagedKeys() {
       const s = new Set();
@@ -854,16 +1302,82 @@
       list.sort((a, b) => (a.lastFocusedAt || 0) - (b.lastFocusedAt || 0));
       return list[0];
     }
+    function widgetCustomName(W) {
+      if (!W) return null;
+      if (W.state && 'custom_name' in W.state) return W.state.custom_name || null;
+      if (W.m && W.m.widget && 'custom_name' in W.m.widget) return W.m.widget.custom_name || null;
+      return null;
+    }
+    function widgetAuthoredTitle(W) {
+      if (!W) return '';
+      return String((W.state && W.state.title) || (W.m && W.m.widget && W.m.widget.title) || '').trim();
+    }
+    function widgetDisplayName(W) {
+      if (!W) return '';
+      const raw = (W.state && (W.state.display_name || W.state.custom_name || W.state.title))
+        || (W.m && W.m.widget && (W.m.widget.display_name || W.m.widget.custom_name || W.m.widget.title)) || '';
+      return String(raw).trim();
+    }
+    function syncWidgetDisplayName(W) {
+      if (!W) return;
+      const shown = widgetDisplayName(W);
+      const authored = widgetAuthoredTitle(W);
+      if (W.title && W.title.textContent !== shown) W.title.textContent = shown;
+      if (W.title) {
+        if (shown && authored && shown !== authored) W.title.title = `${shown} (original title: ${authored})`;
+        else W.title.removeAttribute('title');
+      }
+      if (W.box) W.box.setAttribute('aria-label', `${shown || authored || 'Widget'}. Enter to use the widget, Escape to leave it.`);
+    }
+    function hasAtriumLauncher() {
+      return Boolean(typeof host.atrium === 'function' && host.atrium('can'));
+    }
+    function syncGuestMinTray() {
+      const mins = hasAtriumLauncher() ? []
+        : stagedCards().filter((W) => W.minimized && !isEnded(W)).sort((a, b) => (a.launchedAt || 0) - (b.launchedAt || 0));
+      if (!mins.length) {
+        if (minTrayEl) { minTrayEl.remove(); minTrayEl = null; }
+        return;
+      }
+      const rootStage = ensureStage();
+      const prevFocused = minTrayEl && document.activeElement && minTrayEl.contains(document.activeElement)
+        ? { mid: document.activeElement.dataset.mid, kind: document.activeElement.classList.contains('lw-min-close') ? 'close' : 'restore' }
+        : null;
+      if (!minTrayEl || !minTrayEl.isConnected) {
+        minTrayEl = el('div', { class: 'lw-min-tray', role: 'region', 'aria-label': 'Minimized widgets' });
+        rootStage.append(minTrayEl);
+      }
+      const pills = mins.map((W) => {
+        const label = widgetDisplayName(W) || ('Widget #' + W.mid);
+        const restoreBtn = el('button', {
+          type: 'button', class: 'lw-min-restore', 'data-mid': String(W.mid),
+          'aria-label': `Restore ${label}`, title: `Restore ${label}`,
+          onclick: () => restoreRuntime(W.mid, { focus: true }),
+        }, ico('float', 13), el('span', { class: 'lw-min-name', text: label }), el('span', { class: 'lw-min-act', text: 'Restore' }));
+        const closeBtn = el('button', {
+          type: 'button', class: 'lw-min-close', 'data-mid': String(W.mid),
+          'aria-label': `Close ${label}`, title: `Close ${label}`,
+          onclick: () => closeRuntime(W.mid),
+        }, ico('close', 12));
+        return el('div', { class: 'lw-min-pill', 'data-mid': String(W.mid) }, restoreBtn, closeBtn);
+      });
+      minTrayEl.replaceChildren(...pills);
+      if (prevFocused) {
+        const sel = `.lw-min-${prevFocused.kind}[data-mid="${prevFocused.mid}"]`;
+        const target = minTrayEl.querySelector(sel) || minTrayEl.querySelector('.lw-min-restore');
+        if (target) target.focus({ preventScroll: true });
+      }
+    }
     function runtimeSnapshot(W) {
       const aSnap = audioMod && typeof audioMod.getControllerState === 'function' ? audioMod.getControllerState(W.key) : null;
       return {
         key: W.key,
         mid: W.mid,
         convId: convOf(W),
-        title: (W.state && W.state.title) || (W.m && W.m.widget && W.m.widget.title) || '',
+        title: widgetDisplayName(W),
         mode: (W.m && W.m.widget && W.m.widget.mode) || 'static',
         staged: !!W.staged,
-        visible: !!(W.staged && W.floating && !W.minimized),
+        visible: !!(W.staged && !W.minimized && (W.floating || W.expanded)),
         minimized: !!W.minimized,
         expanded: !!W.expanded,
         ended: isEnded(W),
@@ -891,27 +1405,124 @@
       return W && W.staged ? runtimeSnapshot(W) : null;
     }
     function notifyRuntimes() {
+      syncGuestMinTray();
       const list = getRuntimes();
       runtimeSubs.forEach((cb) => { try { cb(list); } catch (_e) { /* ignored */ } });
       if (typeof host.atrium === 'function') { try { host.atrium('rt', list); } catch (_e) { /* ignored */ } }
     }
-    function focusRuntime(W) {
+    function syncTopStageCard() {
+      const all = stagedCards();
+      const vis = all.filter((W) => W.floating && !W.minimized && !W.expanded && !W.dockMode);
+      const multi = vis.length > 1;
+      const top = multi ? vis.slice().sort((a, b) => (a.lastFocusedAt || 0) - (b.lastFocusedAt || 0))[vis.length - 1] : (vis[0] || null);
+      for (const W of all) {
+        if (!W.card) continue;
+        const isVis = vis.includes(W);
+        const isTop = isVis && W === top;
+        W.card.classList.toggle('is-top-card', isTop);
+        W.card.classList.toggle('is-unfocused', multi && isVis && !isTop);
+      }
+    }
+    function reducedMotion() {
+      return typeof root.matchMedia === 'function' && root.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    }
+    function floatAnimOrigin(W) {
+      if (!W || !W.card || document.documentElement.dataset.kb === '1') return 'top center';
+      const bar = document.getElementById('atrium-bar');
+      if (!bar || !bar.isConnected || !bar.getClientRects().length) return 'top center';
+      const target = bar.querySelector(`[data-at-mid="${W.mid}"]`) || bar.querySelector('[data-at-overflow="1"]') || bar;
+      const lr = target.getBoundingClientRect();
+      const cr = W.card.getBoundingClientRect();
+      if (!(lr.width > 0 && lr.height > 0 && cr.width > 0 && cr.height > 0)) return 'top center';
+      const lx = lr.left + lr.width / 2;
+      const ly = lr.top + lr.height / 2;
+      const px = Math.max(0, Math.min(100, Math.round(((lx - cr.left) / cr.width) * 100)));
+      const py = Math.max(0, Math.min(100, Math.round(((ly - cr.top) / cr.height) * 100)));
+      return `${px}% ${py}%`;
+    }
+    function cancelFloatAnim(W) {
+      if (!W) return;
+      const a = W.floatAnim;
+      W.floatAnim = null;
+      W.floatAnimKind = null;
+      if (a) { try { a.cancel(); } catch (_e) {} }
+      if (W.card) {
+        W.card.classList.remove('is-minimizing');
+        W.card.style.transformOrigin = '';
+      }
+    }
+    function finishFloatAnim(W) {
+      if (!W || !W.floatAnim) return;
+      const a = W.floatAnim;
+      const kind = W.floatAnimKind;
+      W.floatAnim = null;
+      W.floatAnimKind = null;
+      if (kind === 'enter') {
+        try { a.finish(); } catch (_e) { try { a.cancel(); } catch (_e2) {} }
+        if (W.card) W.card.style.transformOrigin = '';
+      } else {
+        try { a.cancel(); } catch (_e) {}
+        if (W.card) {
+          W.card.classList.remove('is-minimizing');
+          W.card.style.transformOrigin = '';
+        }
+      }
+    }
+    function playFloatEnter(W) {
+      if (!W || !W.card || !W.floating || W.dockMode || W.minimized || W.expanded) return;
+      cancelFloatAnim(W);
+      if (reducedMotion() || typeof W.card.animate !== 'function') return;
+      W.card.style.transformOrigin = floatAnimOrigin(W);
+      const anim = W.card.animate(
+        [
+          { opacity: 0, transform: 'translateY(6px) scale(.97)' },
+          { opacity: 1, transform: 'none' },
+        ],
+        { duration: 200, easing: 'cubic-bezier(.2,.8,.2,1)', fill: 'none' }
+      );
+      W.floatAnim = anim;
+      W.floatAnimKind = 'enter';
+      const clear = () => {
+        if (W.floatAnim === anim) {
+          W.floatAnim = null;
+          W.floatAnimKind = null;
+          if (W.card) W.card.style.transformOrigin = '';
+        }
+      };
+      anim.onfinish = clear;
+      anim.oncancel = clear;
+    }
+    function focusRuntime(W, opts) {
+      cancelDeferredFocusRestore();
       if (typeof W === 'number' || typeof W === 'string') W = cards.get(key('local', Number(W)));
       if (!W || !W.staged) return false;
+      const vis = visibleStagedCards();
+      const alreadyTop = !W.minimized && (vis.length === 1
+        ? (vis[0] === W && W.lastFocusedAt > 0 && (!W.card || W.expanded || W.card.style.zIndex === '1'))
+        : (vis.length > 1 && vis.includes(W) && W.card && W.card.style.zIndex === String(vis.length)
+            && vis.every((x) => x === W || (W.lastFocusedAt || 0) > (x.lastFocusedAt || 0))));
+      if (alreadyTop) { syncTopStageCard(); return true; }
       W.lastFocusedAt = ++focusSeq;
-      const list = visibleStagedCards().sort((a, b) => (a.lastFocusedAt || 0) - (b.lastFocusedAt || 0));
+      const list = vis.sort((a, b) => (a.lastFocusedAt || 0) - (b.lastFocusedAt || 0));
       for (let i = 0; i < list.length; i++) {
-        if (list[i].card && !list[i].expanded) list[i].card.style.zIndex = String(i + 1);
+        const nextZ = String(i + 1);
+        if (list[i].card && !list[i].expanded && list[i].card.style.zIndex !== nextZ) {
+          list[i].card.style.zIndex = nextZ;
+        }
       }
-      notifyRuntimes();
+      syncTopStageCard();
+      // Never synchronously mutate Atrium DOM inside a tap's pointerdown/focusin (iOS Safari cancels click synthesis).
+      if (opts && opts.fromPointer) setTimeout(() => notifyRuntimes(), 0);
+      else notifyRuntimes();
       return true;
     }
     function buildAtriumPlaceholder(W) {
       const h = W.heldH || heightHint(W.m && W.m.widget && W.m.widget.height_hint);
+      const label = hasAtriumLauncher() ? 'Active in Atrium' : (W.minimized ? 'Minimized widget' : 'Floating widget');
       return el('div', { class: 'lw-held lw-atrium-held', 'data-widget-held': String(W.mid), style: `height:${h}px` },
         ico('float', 14),
-        el('span', { text: 'Active in Atrium' }),
-        el('button', { type: 'button', class: 'lw-act', onclick: () => restoreRuntime(W.mid) }, 'Restore'));
+        el('span', { text: label }),
+        el('button', { type: 'button', class: 'lw-act ctl-face', onclick: () => restoreRuntime(W.mid, { focus: true }) }, 'Restore'));
     }
     function screenToStageWorld(rect) {
       const st = ensureStage().getBoundingClientRect();
@@ -1010,8 +1621,8 @@
       try { target.focus({ preventScroll: true }); } catch (_e) { return false; }
       return focusLandedOutside(W);
     }
-    function rescueFocusFrom(W, explicitTarget) {
-      if (!W || !W.card || !W.card.contains(document.activeElement)) return;
+    function rescueFocusFrom(W, explicitTarget, force) {
+      if (!W || (!force && (!W.card || !W.card.contains(document.activeElement)))) return;
       if (tryFocusOutside(W, explicitTarget, false)) return;
       try {
         if (typeof launcherHooks.focusItem === 'function' && launcherHooks.focusItem(W.mid) && focusLandedOutside(W)) return;
@@ -1034,12 +1645,13 @@
       if (chooserDlg) { chooserDlg.remove(); chooserDlg = null; }
     }
     function openCloseChooser(opts) {
+      cancelDeferredFocusRestore();
       closeChooser();
       const o = opts || {};
       const back = o.triggerEl || document.activeElement;
       const list = stagedCards().sort((a, b) => (a.lastFocusedAt || 0) - (b.lastFocusedAt || 0));
       const dlg = el('dialog', { class: 'lw-dlg lw-chooser-dlg', 'aria-labelledby': 'lw-chooser-title' });
-      const closeX = el('button', { type: 'button', class: 'lw-dlg-x', 'aria-label': 'Close', onclick: () => dlg.close() }, ico('close'));
+      const closeX = el('button', { type: 'button', class: 'lw-dlg-x ctl-face is-icon', 'aria-label': 'Close', onclick: () => dlg.close() }, ico('close'));
       const ul = el('ul', { class: 'lw-chooser-list', 'aria-label': 'Open Atrium widgets' });
       for (const item of list) {
         const snap = runtimeSnapshot(item);
@@ -1049,7 +1661,7 @@
             el('span', { class: 'lw-chooser-title', text: snap.title || ('Widget #' + mid) }),
             el('span', { class: 'lw-chooser-chip', text: snap.minimized ? 'Minimized' : 'Visible' }),
             snap.audioPlaying ? el('span', { class: 'lw-chooser-chip is-audio', text: 'Playing' }) : null),
-          el('button', { type: 'button', class: 'danger lw-chooser-close', onclick: () => {
+          el('button', { type: 'button', class: 'danger lw-chooser-close ctl-face', onclick: () => {
             closeRuntime(mid, { reason: 'chooser' });
             dlg.close();
             if (typeof o.onFreed === 'function') o.onFreed();
@@ -1060,7 +1672,7 @@
         ? `At most ${persistentCap()} widgets can stay open. Close one to open "${o.targetTitle}".`
         : `At most ${persistentCap()} widgets can stay open. Close one to continue.`;
       const body = el('div', { class: 'lw-dlg-body' }, ul);
-      const cancelBtn = el('button', { type: 'button', class: 'quiet', text: 'Cancel', onclick: () => dlg.close() });
+      const cancelBtn = el('button', { type: 'button', class: 'quiet ctl-face', text: 'Cancel', onclick: () => dlg.close() });
       const foot = el('div', { class: 'lw-dlg-foot' }, cancelBtn);
       dlg.append(el('div', { class: 'lw-dlg-head' },
         el('div', { class: 'lw-dlg-titles' },
@@ -1172,7 +1784,6 @@
             W.visible = en.isIntersecting;
             if (W.visible) { touch(W); if (W.want && !W.frame && !W.failed) load(W); }
           }
-          paintPin();
         }, { root: rootEl, threshold: 0.15 }),
       };
       observers.set(rootEl, o);
@@ -1196,7 +1807,6 @@
       o.near.observe(target); o.far.observe(target); o.seen.observe(target);
       if (W.stageInline) startStageInline(W);
       watchThread(target.closest('#ext-thread-view, #messages'));
-      schedulePin();
     }
     // R4: a card whose thread goes away (a chat switch, a joined thread closed or rebuilt) gives up its frame, its port and
     // any load or swap still out, at once. What it knew (local UI state, receipt, state, dismissals) stays on W for its next
@@ -1302,7 +1912,8 @@
       const victims = order(inlineCards.filter((x) => !seen.get(x))).concat(order(inlineCards.filter((x) => seen.get(x))));
       for (; over > 0 && victims.length; over--) unload(victims.shift());
     }
-    function heightCap() { return Math.min(640, Math.round(innerHeight * (host.isPhone() ? 0.6 : 0.7))); }
+    function layoutHeight() { return Math.max(innerHeight, document.documentElement.clientHeight || 0); }
+    function heightCap() { return Math.min(640, Math.round(layoutHeight() * (host.isPhone() ? 0.6 : 0.7))); }
 
     // Retheme every mounted frame when the board's theme changes.
     const retheme = () => {
@@ -1362,7 +1973,6 @@
       if (wasUnknown && W.card && W.card.dataset.state === 'trust') showTrust(W);
       else if (W.trustSum) W.trustSum.textContent = text;
       paintText(W);
-      schedulePin();
     }
     function unknownSummary(W) {
       W.summaryUnknown = true;
@@ -1417,17 +2027,25 @@
         if (!behind(prev, w.rev, w.bundle_sha256)) {
           prev.knownRev = Math.max(prev.knownRev || 0, w.rev);
           noteSummary(prev, w.summary, w.rev);
+          syncMediaManifest(prev, w.media_ids, w.media, w.rev);
         }
         prev.placeholder = buildAtriumPlaceholder(prev);
         slot.replaceWith(prev.placeholder);
         watchThread(prev.placeholder.closest('#ext-thread-view, #messages'));
         if (prev.card && prev.floating) floatLabel(prev, true);
         if (w.mode === 'live' && (w.ended || isEnded(prev))) {
-          bannerClearIf(canonicalConv, m.id);
           closeRuntime(m.id, { ended: true, reason: 'ended' });
           return null;
         }
-        schedulePin();
+        if ('custom_name' in w || 'display_name' in w || 'can_rename' in w) {
+          prev.m = m;
+          if (prev.state) {
+            if ('custom_name' in w) prev.state.custom_name = w.custom_name;
+            if ('display_name' in w) prev.state.display_name = w.display_name;
+            if ('can_rename' in w) prev.state.can_rename = w.can_rename;
+          }
+          syncWidgetDisplayName(prev);
+        }
         return prev.placeholder;
       }
       const dialogs = prev && prev.dialogs;
@@ -1436,22 +2054,22 @@
         contentH: prev.contentH, audioPresented: prev.audioPresented, bot: prev.bot, botId: prev.botId, botRev: prev.botRev, botSeq: prev.botSeq,
         botEventSeq: prev.botEventSeq, botLifeSeq: prev.botLifeSeq, botSeqFloor: prev.botSeqFloor, quietEvent: prev.quietEvent } : {}, {
         key: k, scope, mid: m.id, convId: canonicalConv, m, env: env || {}, remote: !!(env && env.remote), want: true,
-        runtimeId: { org: curOrgKey(), principal: bannerViewer(), sessionGen: curSessionGen(), mid: m.id },
+        runtimeId: { org: curOrgKey(), principal: viewerIdNow(), sessionGen: curSessionGen(), mid: m.id },
       });
       // A joined org's widget talks to its own org through that org's worker; a Home widget through the board.
       W.api = (method, path, body) => (W.env.api || host.api)(method, path, body);
       applyBotMeta(W, prev, w);
       if (prev && behind(prev, w.rev, w.bundle_sha256)) {
-        for (const f of ['sha', 'shaAhead', 'knownRev', 'summaryRev', 'summaryNow', 'summaryUnknown']) W[f] = prev[f];
+        for (const f of ['sha', 'shaAhead', 'knownRev', 'summaryRev', 'summaryNow', 'summaryUnknown',
+          'mediaIds', 'mediaIdSet', 'mediaRev', 'mediaManifest', 'mediaRevokeSeq']) W[f] = prev[f];
       } else {
         W.sha = w.bundle_sha256;
         W.shaAhead = false;
         W.knownRev = W.summaryRev = w.rev;
         W.summaryNow = w.summary || '';
         W.summaryUnknown = false;
+        syncMediaManifest(W, w.media_ids, w.media, w.rev);
       }
-      // Task #360: an ended Home widget is unpinned (R2: a joined org's widget never touches Home's pins).
-      if (scope === 'local' && !(env && env.remote) && w.mode === 'live' && w.ended) bannerClearIf(canonicalConv, m.id);
       cards.set(k, W);
       if (dialogs) W.dialogs = dialogs;
       W.card = build(W);
@@ -1482,41 +2100,65 @@
       W.badge = el('span', { class: 'lw-badge' });
       W.priv = el('span', { class: 'lw-private', 'data-tip': 'Part of this widget is sent only to you', hidden: true },
         ico('lock', 11), el('span', { text: 'Private to you' }));
-      W.title = el('span', { class: 'lw-title', text: w.title });
-      const tool = (name, label, fn, cls) => el('button', { type: 'button', class: 'lw-tool' + (cls ? ' ' + cls : ''), 'aria-label': label,
+      W.title = el('span', { class: 'lw-title', text: widgetDisplayName(W) });
+      const tool = (name, label, fn, cls) => el('button', { type: 'button', class: 'lw-tool ctl-face is-icon' + (cls ? ' ' + cls : ''), 'aria-label': label,
         'data-tip': label, onclick: fn }, ico(name));
-      W.expandBtn = tool('expand', 'Open full view', () => expand(W));
+      W.expandBtn = tool('expand', 'Open full view', () => (W.expanded ? collapseFull(W) : expand(W)));
       W.reloadBtn = tool('reload', 'Reload widget', () => reload(W), 'desk');
       W.collapseBtn = tool(collapsed.has(W.key) ? 'open' : 'collapse', collapsed.has(W.key) ? 'Expand widget' : 'Collapse widget',
         () => toggleCollapse(W), 'desk');
-      W.moreBtn = tool('more', 'More', (ev) => openMore(W, ev.currentTarget));
-      W.closeBtn = tool('close', 'Close full view', () => collapseFull(W), 'close');
+      W.moreBtn = tool('more', 'More', (ev) => {
+        if (activeMenuW === W) { closeMenus(); return; }
+        openMore(W, ev.currentTarget);
+      });
+      W.moreBtn.setAttribute('aria-haspopup', 'menu');
+      W.moreBtn.setAttribute('aria-expanded', 'false');
+      W.moreBtn.addEventListener('keydown', (ev) => {
+        if (ev.key === 'ArrowDown' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+          ev.preventDefault();
+          if (activeMenuW !== W) openMore(W, W.moreBtn);
+        }
+      });
+      W.closeBtn = tool('close', 'Close full view', () => closeFromFullView(W), 'close');
       W.closeBtn.hidden = true;
-      // Task #356: Float (desktop picture-in-picture, phone top dock); the dock's own one-tap collapse.
-      W.minBtn = tool('minimize', 'Minimize widget', () => minimizeRuntime(W), 'min');
+      // Task #356 / #392: Float (desktop picture-in-picture, phone top dock); macOS traffic lights on desktop float/full view.
+      W.minBtn = tool('minimize', 'Minimize widget', () => {
+        if (W.minBtn.getAttribute('aria-disabled') === 'true') return;
+        if (W.expanded) minimizeFromFullView(W);
+        else if (W.staged) minimizeRuntime(W);
+      }, 'min');
       W.minBtn.hidden = true;
       W.floatBtn = tool('float', 'Float widget', () => {
-        if (W.staged && W.floating && !W.dockMode && (!W.placeholder || !W.placeholder.isConnected)) closeRuntime(W.mid);
-        else toggleFloat(W);
+        const hasAnchor = !!(W.placeholder && W.placeholder.isConnected);
+        if (W.staged && W.expanded) {
+          if (host.isPhone()) { collapseFull(W); return; }
+          if (hasAnchor) { collapseFull(W, false); dock(W); }
+          else closeRuntime(W.mid);
+        } else if (W.staged && W.floating && !hasAnchor) {
+          closeRuntime(W.mid);
+        } else {
+          toggleFloat(W);
+        }
       }, 'float');
       W.floatBtn.setAttribute('aria-pressed', 'false');
       W.dockBtn = tool('collapse', 'Collapse dock', () => toggleDockMin(W), 'dockt');
       W.dockBtn.hidden = true;
-      W.tools = el('div', { class: 'lw-tools' }, W.dockBtn, W.minBtn, W.expandBtn, W.floatBtn, W.reloadBtn, W.collapseBtn, W.moreBtn, W.closeBtn);
-      // Task #361: a quiet "Pinned" chip for this viewer's banner pin (a span outside the tools: keyboard and drag unchanged).
-      W.pinned = el('span', { class: 'lw-pinned', 'data-tip': 'Pinned to banner — shows when scrolled past', hidden: true },
-        ico('pin', 11), el('span', { class: 'lw-pinned-txt', text: 'Pinned' }));
+      W.tl = el('div', { class: 'lw-tl', hidden: true });
+      W.tools = el('div', { class: 'lw-tools' }, W.dockBtn, W.minBtn, W.expandBtn, W.floatBtn, W.reloadBtn, W.collapseBtn, W.moreBtn, W.closeBtn, W.tl);
       // Task #365: "by <name> · Guest" on a widget a Guest authored (text only; it follows swaps live).
       W.authorName = el('span', { class: 'lw-author-name' });
       W.author = el('span', { class: 'lw-author', hidden: true }, W.authorName, el('span', { class: 'lw-author-kind', text: ' · Guest' }));
       // Task #368: the widget's bot, "<label> (bot)" while it runs (text only, never markup).
       W.botBadge = el('span', { class: 'lw-bot', role: 'note', hidden: true });
-      W.head = el('div', { class: 'lw-head' }, ico('widget'), W.title, W.author, W.badge, W.botBadge, W.pinned, W.priv, W.tools);
+      W.headIco = ico('widget');
+      W.headIco.classList.add('lw-head-ico');
+      W.head = el('div', { class: 'lw-head' }, W.headIco, W.title, W.author, W.badge, W.botBadge, W.priv, W.tools);
       W.head.addEventListener('pointerdown', (ev) => startDrag(W, ev));
+      W.head.addEventListener('dragstart', (ev) => { if (W.floating && !W.dockMode) ev.preventDefault(); });
       W.body = el('div', { class: 'lw-body' });
       W.body.style.height = heightHint(w.height_hint) + 'px';
       W.box = el('div', { class: 'lw-frame-box', tabindex: '-1', role: 'group',
-        'aria-label': `${w.title}. Enter to use the widget, Escape to leave it.` });
+        'aria-label': `${widgetDisplayName(W) || w.title}. Enter to use the widget, Escape to leave it.` });
       W.hint = el('span', { class: 'lw-hint', text: live ? 'Enter to play · Esc to leave' : 'Enter to use · Esc to leave' });
       W.box.append(W.body, W.hint);
       // Task #373: host-owned audio strip sits directly below the sandboxed widget frame.
@@ -1528,13 +2170,21 @@
       W.summary = el('div', { class: 'lw-summary', hidden: true });
       W.grip = el('div', { class: 'lw-grip', 'aria-hidden': 'true' });
       W.grip.addEventListener('pointerdown', (ev) => startResize(W, ev));
+      W.grip.addEventListener('dragstart', (ev) => ev.preventDefault());
       const card = el('div', { class: 'lw-card' + (live ? ' is-live' : ''), 'data-widget-mid': W.mid },
         W.head, W.summary, W.box, W.audioHost, W.edited, W.text, W.strip, W.grip);
-      card.addEventListener('pointerdown', () => { if (W.staged && W.floating && !W.minimized) focusRuntime(W); }, true);
-      card.addEventListener('focusin', () => { if (W.staged && W.floating && !W.minimized) focusRuntime(W); }, true);
+      card.addEventListener('pointerdown', () => {
+        if (W.floatAnimKind === 'enter') finishFloatAnim(W);
+        if (W.staged && W.floating && !W.minimized && visibleStagedCards().length > 1) focusRuntime(W, { fromPointer: true });
+      }, true);
+      card.addEventListener('focusin', () => { if (W.staged && W.floating && !W.minimized && visibleStagedCards().length > 1) focusRuntime(W, { fromPointer: true }); }, true);
       card.addEventListener('keydown', (ev) => onKey(W, ev));
       W.box.addEventListener('keydown', (ev) => {
-        if ((ev.key === 'Enter' || ev.key === ' ') && ev.target === W.box) { ev.preventDefault(); enterFrame(W); }
+        if ((ev.key === 'Enter' || ev.key === ' ') && ev.target === W.box) {
+          ev.preventDefault();
+          if (isInlinePreview(W)) return;
+          enterFrame(W);
+        }
       });
       W.card = card;
       card.dataset.state = collapsed.has(W.key) ? 'collapsed' : 'waiting';
@@ -1551,14 +2201,18 @@
       else if (live && ended) { cls += ' ended'; label = 'Ended'; }
       else if (offline) { cls += ' warn'; label = 'Reconnecting'; }
       else if (live) { cls += ' live'; label = 'Live'; }
-      W.badge.className = cls; W.badge.textContent = label;
+      const isLiveDot = host.isPhone() && (!!W.floating || !!W.expanded) && cls === 'lw-badge live';
+      const badgeCls = isLiveDot ? cls + ' is-dot' : cls;
+      const badgeTxt = isLiveDot ? '' : label;
+      if (W.badge.className !== badgeCls) W.badge.className = badgeCls;
+      if (W.badge.textContent !== badgeTxt) W.badge.textContent = badgeTxt;
       W.title.textContent = (st && st.title) || w.title;
       paintAuthor(W);
       paintEdited(W);
       paintBot(W, ended);
       const mine = st ? st.private != null : !!w.has_private;
       W.priv.hidden = !mine || !!ended || host.isPhone() || !!W.floating;   // Task #357: a floating header has no room for it
-      W.pinned.hidden = !isPinned(W);
+      syncWidgetDisplayName(W);
       const isCollapsed = collapsed.has(W.key);
       W.card.classList.toggle('is-collapsed', isCollapsed);
       W.box.hidden = isCollapsed;
@@ -1568,8 +2222,8 @@
       W.collapseBtn.setAttribute('aria-label', isCollapsed ? 'Expand widget' : 'Collapse widget');
       W.collapseBtn.dataset.tip = isCollapsed ? 'Expand widget' : 'Collapse widget';
       floatLabel(W, !!W.floating);                   // Task #356: 'Float widget' on a desktop, 'Dock at the top' on a phone
+      syncInlinePreview(W);
       if (W.strip) paintStrip(W, offline, ended, mine);
-      schedulePin();
     }
 
     // The newest of the message, the last state read and the last event decides who authored the current bundle. An
@@ -1721,7 +2375,7 @@
         s.classList.add('warn');
         const to = r.waiting_for_bot ? `${r.bot_label || botLabel(W)} (bot)` : who;
         parts.push(ico('clock', 13), el('span', { text: `Delivered to ${to}, no answer yet` }),
-          el('button', { type: 'button', class: 'lw-act r', onclick: () => withdraw(W) }, 'Withdraw'));
+          el('button', { type: 'button', class: 'lw-act r ctl-face', onclick: () => withdraw(W) }, 'Withdraw'));
       } else if (r && r.status === 'pending') {
         s.classList.add('pending');
         const to = r.waiting_for_bot ? `${r.bot_label || botLabel(W)} (bot)` : who;
@@ -1733,11 +2387,11 @@
       } else if (r && r.status === 'rejected' && W.dismissed !== r.id) {
         s.classList.add('error');
         parts.push(ico('err', 13), el('span', { text: `${who} didn't apply it${r.reason ? ': ' + r.reason : '.'}` }),
-          el('button', { type: 'button', class: 'lw-act r', onclick: () => { W.dismissed = r.id; paint(W); } }, 'Dismiss'));
+          el('button', { type: 'button', class: 'lw-act r ctl-face', onclick: () => { W.dismissed = r.id; paint(W); } }, 'Dismiss'));
       } else if (W.problem) {
         s.classList.add('error');
         parts.push(ico('err', 13), el('span', { text: W.problem }),
-          el('button', { type: 'button', class: 'lw-act r', onclick: () => { W.problem = null; paint(W); } }, 'Dismiss'));
+          el('button', { type: 'button', class: 'lw-act r ctl-face', onclick: () => { W.problem = null; paint(W); } }, 'Dismiss'));
       } else {
         // Task #368: quiet actions show only this viewer's own receipt; the count is an aggregate, never anyone's choice.
         const st = W.state, qe = W.quietEvent;
@@ -1828,11 +2482,11 @@
       }
       W.state = newest(W.state, state);
       if (W.staged && isEnded(W)) {
-        if (W.scope === 'local' && !W.remote) bannerClearIf(convOf(W), W.mid);
         closeRuntime(W.mid, { ended: true, reason: 'ended' });
         return;
       }
       W.updatedAt = state.updated_at;
+      syncMediaManifest(W, state.media_ids, state.media, state.rev);
       mergeReceipt(W, state.my_action);
       armSlow(W);
       paint(W);
@@ -1924,6 +2578,7 @@
       const boot = W.state && (!W.state.bundle_sha256 || W.state.bundle_sha256 === sha) ? W.state : st;
       seenRev(W, st.rev);
       noteSummary(W, st.summary, st.rev);
+      syncMediaManifest(W, boot.media_ids, boot.media, boot.rev);
       mergeReceipt(W, st.my_action);
       const keepH = W.body.style.height;
       teardownFrame(W, true);
@@ -1954,6 +2609,7 @@
       W.frame.src = host.assetUrl('widget-frame.html');
       clearTimeout(W.readyTimer);
       W.readyTimer = setTimeout(() => { if (!W.ready) showFailure(W, "This widget didn't start.", true); }, READY_MS);
+      syncInlinePreview(W);
       touch(W);
       makeRoom(W);
     }
@@ -1994,7 +2650,9 @@
     }
     function chatOn(W) { return W.m.widget.mode === 'live' && (!W.remote || W.env.v2 === true); }
     function faceSource(W) { return typeof (W.env.person || host.person) === 'function'; }
-    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W) }; }
+    function viewerIsGuest() { return typeof host.isGuest === 'function' && !!host.isGuest(); }
+    function mediaEligible(W) { return !!(W && !W.remote); }
+    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W) }; }
     // A frame only ever hears state for the bundle it runs: the newest such state, else the state it booted with.
     function frameState(W) {
       const s = W.state;
@@ -2262,6 +2920,456 @@
       }
     }
 
+    // ---- Task #382: host-proxied widget media bridge & native lightbox ----
+    function normMediaId(v) {
+      if (typeof v === 'number') return posInt(v);
+      if (typeof v === 'string' && ID_RE.test(v)) return posInt(Number(v));
+      return null;
+    }
+    function normMediaIdList(list) {
+      if (!Array.isArray(list)) return null;
+      const out = [], seen = new Set();
+      for (const x of list) {
+        const n = normMediaId(x);
+        if (n && !seen.has(n)) { seen.add(n); out.push(n); }
+      }
+      return out;
+    }
+    function projectMediaList(items) {
+      if (!Array.isArray(items)) return null;
+      const out = [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const id = normMediaId(it && it.id);
+        if (!id) continue;
+        const pos = Number(it.position);
+        const sz = Number(it.size_bytes);
+        out.push({
+          id,
+          position: Number.isSafeInteger(pos) && pos >= 0 ? pos : i,
+          filename: typeof it.filename === 'string' ? it.filename : '',
+          mime_type: typeof it.mime_type === 'string' ? it.mime_type : '',
+          size_bytes: Number.isFinite(sz) && sz >= 0 ? sz : 0,
+        });
+      }
+      return out;
+    }
+    function loadImgPop() {
+      if (imgPopMod) return Promise.resolve(imgPopMod);
+      if (typeof host.loadImgPop !== 'function') return Promise.resolve(null);
+      if (!imgPopLoadPromise) {
+        imgPopLoadPromise = Promise.resolve(host.loadImgPop()).then((m) => {
+          imgPopMod = m || null;
+          imgPopLoadPromise = null;
+          return imgPopMod;
+        }, (e) => {
+          imgPopLoadPromise = null;
+          throw e;
+        });
+      }
+      return imgPopLoadPromise;
+    }
+    function closeWidgetLightbox(W, onlyIfIds) {
+      if (!lightboxOwner) return;
+      if (W && lightboxOwner.W !== W) return;
+      if (onlyIfIds && !onlyIfIds.some((id) => lightboxOwner.ids.has(id))) return;
+      const owner = lightboxOwner;
+      lightboxOwner = null;
+      if (owner.dlg && owner.onClose) owner.dlg.removeEventListener('close', owner.onClose);
+      if (imgPopMod && typeof imgPopMod.close === 'function') {
+        try { imgPopMod.close(); } catch (_e) { /* ignore */ }
+      } else if (owner.dlg && owner.dlg.open) {
+        try { owner.dlg.close(); } catch (_e) { /* ignore */ }
+      }
+    }
+    function resolveMediaWaiters(W, waiters, ok, extra, transfer) {
+      for (const w of waiters) {
+        if (!w.port || W.port !== w.port) continue;
+        if (transfer) w.port.postMessage(Object.assign({ type: 'lw:call-result', id: w.callId, ok }, extra), transfer);
+        else w.port.postMessage(Object.assign({ type: 'lw:call-result', id: w.callId, ok }, extra));
+      }
+    }
+    function abortMediaIds(W, idSet) {
+      if (!W || !idSet || !idSet.size) return;
+      if (W.mediaQueue && W.mediaQueue.length) {
+        const kept = [];
+        for (const job of W.mediaQueue) {
+          if (idSet.has(job.mediaId)) {
+            job.aborted = true;
+            if (W.mediaJobs && W.mediaJobs.get(job.key) === job) W.mediaJobs.delete(job.key);
+            const ws = job.waiters.splice(0);
+            resolveMediaWaiters(W, ws, true, { result: null });
+          } else kept.push(job);
+        }
+        W.mediaQueue = kept;
+      }
+      if (W.mediaJobs && W.mediaJobs.size) {
+        for (const [k, job] of Array.from(W.mediaJobs.entries())) {
+          if (!idSet.has(job.mediaId)) continue;
+          job.aborted = true;
+          W.mediaJobs.delete(k);
+          const ws = job.waiters.splice(0);
+          resolveMediaWaiters(W, ws, true, { result: null });
+          try { job.ac.abort(); } catch (_e) { /* ignore */ }
+        }
+      }
+    }
+    function abortAllMedia(W) {
+      if (!W) return;
+      W.mediaGen = (W.mediaGen || 0) + 1;
+      if (W.mediaQueue) {
+        for (const job of W.mediaQueue) { job.aborted = true; job.waiters.length = 0; }
+        W.mediaQueue = [];
+      }
+      if (W.mediaJobs) {
+        for (const job of W.mediaJobs.values()) {
+          job.aborted = true;
+          job.waiters.length = 0;
+          try { job.ac.abort(); } catch (_e) { /* ignore */ }
+        }
+        W.mediaJobs.clear();
+      }
+      W.mediaActive = 0;
+    }
+    function syncMediaManifest(W, rawIds, rawItems, rawRev) {
+      if (!W || !mediaEligible(W)) return;
+      const rev = Number.isFinite(Number(rawRev)) ? Number(rawRev) : 0;
+      if (W.mediaRev != null && rev > 0 && rev < W.mediaRev) return;
+      const items = projectMediaList(rawItems);
+      const ids = normMediaIdList(rawIds) || (items ? items.map((x) => x.id) : null);
+      if (!ids) return;
+      const nextSet = new Set(ids);
+      const removed = [];
+      const checkPrev = new Set();
+      if (W.mediaIdSet) for (const id of W.mediaIdSet) checkPrev.add(id);
+      if (W.mediaSeenIds) for (const id of W.mediaSeenIds) checkPrev.add(id);
+      for (const oldId of checkPrev) {
+        if (!nextSet.has(oldId)) removed.push(oldId);
+      }
+      const changed = !W.mediaIds || W.mediaIds.length !== ids.length || ids.some((x, i) => W.mediaIds[i] !== x);
+      W.mediaIds = ids;
+      W.mediaIdSet = nextSet;
+      if (rev >= (W.mediaRev || 0)) W.mediaRev = rev;
+      if (items) W.mediaManifest = { rev: W.mediaRev || rev, items };
+      else if (changed) W.mediaManifest = null;
+      if (removed.length) {
+        if (!W.mediaRevokeSeq) W.mediaRevokeSeq = new Map();
+        const remSet = new Set(removed);
+        for (const id of removed) {
+          W.mediaRevokeSeq.set(id, (W.mediaRevokeSeq.get(id) || 0) + 1);
+          if (W.mediaSeenIds) W.mediaSeenIds.delete(id);
+        }
+        abortMediaIds(W, remSet);
+        if (W.port) W.port.postMessage({ type: 'lw:media-revoke', ids: removed, rev: W.mediaRev || 0 });
+        closeWidgetLightbox(W, removed);
+      }
+    }
+    function latestMediaRev(W) {
+      return Math.max(W.state ? (Number(W.state.rev) || 0) : 0, W.knownRev || 0, W.mediaRev || 0);
+    }
+    function filterByActiveMedia(W, items) {
+      if (!Array.isArray(items)) return [];
+      if (!W.mediaIdSet) return items;
+      return items.filter((it) => it && W.mediaIdSet.has(it.id));
+    }
+    function cardVisible(W) {
+      if (!W || !W.card || !W.card.isConnected || W.failed || W.minimized) return false;
+      if (W.card.inert || W.card.hidden || W.card.closest('[hidden]')) return false;
+      if (typeof W.card.getClientRects === 'function' && W.card.getClientRects().length === 0) return false;
+      return true;
+    }
+    function cancelPendingOpens(W, code, message) {
+      if (!W || !W.pendingOpens || !W.pendingOpens.size) return;
+      for (const req of Array.from(W.pendingOpens)) req.cancel(code, message);
+      W.pendingOpens.clear();
+    }
+    async function ensureMediaManifest(W, forceRefresh) {
+      if (!mediaEligible(W)) return null;
+      const gen = W.gen, sessGen = curSessionGen();
+      let lastItems = [];
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const curRev = latestMediaRev(W);
+        if (!forceRefresh && attempt === 0 && W.mediaManifest && W.mediaManifest.rev >= curRev) {
+          return filterByActiveMedia(W, W.mediaManifest.items);
+        }
+        if (!forceRefresh && attempt === 0 && W.state && Array.isArray(W.state.media) && (Number(W.state.rev) || 0) >= curRev) {
+          syncMediaManifest(W, W.state.media_ids, W.state.media, W.state.rev);
+          if (W.mediaManifest && W.mediaManifest.rev >= latestMediaRev(W)) {
+            return filterByActiveMedia(W, W.mediaManifest.items);
+          }
+        }
+        const path = `/api/v1/messages/${W.mid}/widget/media` + (viewerIsGuest() ? '?passive=1' : '');
+        const res = await W.api('GET', path);
+        if (W.gen !== gen || curSessionGen() !== sessGen || cards.get(W.key) !== W) return null;
+        const items = projectMediaList(res && res.media) || [];
+        lastItems = items;
+        const hasResRev = res && res.rev != null && Number.isFinite(Number(res.rev));
+        const rev = hasResRev ? Number(res.rev) : curRev;
+        const latestRev = latestMediaRev(W);
+        if (rev >= latestRev) {
+          syncMediaManifest(W, items.map((x) => x.id), items, rev);
+          return filterByActiveMedia(W, items);
+        }
+        // Delayed response carried an older rev than a newer SSE/state revision: never return stale items.
+        if (W.mediaManifest && W.mediaManifest.rev >= latestRev) {
+          return filterByActiveMedia(W, W.mediaManifest.items);
+        }
+      }
+      const latestRev = latestMediaRev(W);
+      if (W.mediaManifest && W.mediaManifest.rev >= latestRev) {
+        return filterByActiveMedia(W, W.mediaManifest.items);
+      }
+      return filterByActiveMedia(W, lastItems);
+    }
+    async function mediaList(W, port, m) {
+      if (!mediaEligible(W)) return answer(W, port, m.id, false, { error: { code: 'not_allowed', message: 'Widget media is not available.' } });
+      const gen = W.gen, sessGen = curSessionGen();
+      try {
+        const items = await ensureMediaManifest(W, false);
+        if (!port || W.port !== port || W.gen !== gen || curSessionGen() !== sessGen || cards.get(W.key) !== W) return;
+        answer(W, port, m.id, true, { result: filterByActiveMedia(W, items) });
+      } catch (e) {
+        if (!port || W.port !== port || W.gen !== gen || curSessionGen() !== sessGen || cards.get(W.key) !== W) return;
+        if (!host.connected()) return answer(W, port, m.id, false, { error: { code: 'offline', message: 'Lyra is offline.' } });
+        answer(W, port, m.id, true, { result: [] });
+      }
+    }
+    function drainMediaQueue(W) {
+      if (!W || !W.mediaQueue) return;
+      while ((W.mediaActive || 0) < MEDIA_CONC && W.mediaQueue.length) {
+        const job = W.mediaQueue.shift();
+        if (job.aborted) continue;
+        runMediaJob(W, job);
+      }
+    }
+    async function runMediaJob(W, job) {
+      job.started = true;
+      W.mediaActive = (W.mediaActive || 0) + 1;
+      const guest = viewerIsGuest();
+      const qs = (job.size === 'thumb' ? 'thumb=1' : 'view=1') + (guest ? '&passive=1' : '');
+      const url = `/api/v1/messages/${W.mid}/widget/media/${job.mediaId}?${qs}`;
+      const stale = () => job.aborted || W.gen !== job.gen || (W.mediaGen || 0) !== job.mediaGen
+        || curSessionGen() !== job.sessGen || cards.get(W.key) !== W
+        || ((W.mediaRevokeSeq && W.mediaRevokeSeq.get(job.mediaId)) || 0) !== job.revokeSeq
+        || ((W.mediaRev || 0) > job.startRev && W.mediaIdSet && !W.mediaIdSet.has(job.mediaId));
+      try {
+        const res = await fetch(url, { credentials: 'same-origin', cache: guest ? 'no-store' : 'default', signal: job.ac.signal });
+        if (stale()) {
+          resolveMediaWaiters(W, job.waiters.splice(0), true, { result: null });
+          return;
+        }
+        if (!res.ok) {
+          if (res.status === 429) {
+            resolveMediaWaiters(W, job.waiters.splice(0), false, { error: { code: 'rate_limited', message: 'Too many media requests.' } });
+          } else if (res.status >= 500) {
+            resolveMediaWaiters(W, job.waiters.splice(0), false, { error: { code: 'fetch_failed', message: 'Media could not be loaded.' } });
+          } else {
+            // Strict non-oracle null for 401/403/404/413/415/422.
+            resolveMediaWaiters(W, job.waiters.splice(0), true, { result: null });
+          }
+          return;
+        }
+        const mime = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        const cl = Number(res.headers.get('content-length'));
+        if (!MEDIA_MIMES.has(mime) || (Number.isFinite(cl) && cl > MEDIA_MAX_ITEM)) {
+          try { job.ac.abort(); } catch (_e) { /* ignore */ }
+          resolveMediaWaiters(W, job.waiters.splice(0), true, { result: null });
+          return;
+        }
+        const buf = await res.arrayBuffer();
+        if (stale() || !buf || buf.byteLength <= 0 || buf.byteLength > MEDIA_MAX_ITEM) {
+          resolveMediaWaiters(W, job.waiters.splice(0), true, { result: null });
+          return;
+        }
+        if (!W.mediaSeenIds) W.mediaSeenIds = new Set();
+        W.mediaSeenIds.add(job.mediaId);
+        const liveWaiters = job.waiters.splice(0).filter((w) => w.port && W.port === w.port);
+        for (let i = 0; i < liveWaiters.length; i++) {
+          const w = liveWaiters[i];
+          const outBuf = i === liveWaiters.length - 1 ? buf : buf.slice(0);
+          w.port.postMessage({ type: 'lw:call-result', id: w.callId, ok: true, result: { buf: outBuf, mime } }, [outBuf]);
+        }
+      } catch (e) {
+        if (job.aborted || (e && e.name === 'AbortError')) {
+          resolveMediaWaiters(W, job.waiters.splice(0), true, { result: null });
+        } else {
+          const code = !host.connected() ? 'offline' : 'fetch_failed';
+          const msg = code === 'offline' ? 'Lyra is offline.' : 'Media could not be loaded.';
+          resolveMediaWaiters(W, job.waiters.splice(0), false, { error: { code, message: msg } });
+        }
+      } finally {
+        if (W.mediaJobs && W.mediaJobs.get(job.key) === job) W.mediaJobs.delete(job.key);
+        if ((W.mediaGen || 0) === job.mediaGen) {
+          W.mediaActive = Math.max(0, (W.mediaActive || 0) - 1);
+          drainMediaQueue(W);
+        }
+      }
+    }
+    function mediaGet(W, port, m) {
+      if (!mediaEligible(W)) return answer(W, port, m.id, false, { error: { code: 'not_allowed', message: 'Widget media is not available.' } });
+      const size = m.size === 'thumb' || m.size === 'view' ? m.size : null;
+      if (!size) return answer(W, port, m.id, false, { error: { code: 'bad_size', message: 'Media size must be "thumb" or "view".' } });
+      const mediaId = normMediaId(m.mediaId);
+      if (!mediaId) return answer(W, port, m.id, true, { result: null });
+      if (!host.connected()) return answer(W, port, m.id, false, { error: { code: 'offline', message: 'Lyra is offline.' } });
+      if (!W.mediaJobs) W.mediaJobs = new Map();
+      if (!W.mediaQueue) W.mediaQueue = [];
+      const k = mediaId + ':' + size;
+      const existing = W.mediaJobs.get(k);
+      if (existing && !existing.aborted) {
+        existing.waiters.push({ port, callId: m.id });
+        return;
+      }
+      if ((W.mediaActive || 0) >= MEDIA_CONC && W.mediaQueue.length >= MEDIA_QUEUE_MAX) {
+        return answer(W, port, m.id, false, { error: { code: 'busy', message: 'Too many media requests in flight.' } });
+      }
+      const job = {
+        key: k, mediaId, size,
+        ac: new AbortController(),
+        gen: W.gen, mediaGen: W.mediaGen || 0, sessGen: curSessionGen(),
+        startRev: W.mediaRev || 0,
+        revokeSeq: (W.mediaRevokeSeq && W.mediaRevokeSeq.get(mediaId)) || 0,
+        started: false, aborted: false,
+        waiters: [{ port, callId: m.id }],
+      };
+      W.mediaJobs.set(k, job);
+      if ((W.mediaActive || 0) < MEDIA_CONC) runMediaJob(W, job);
+      else W.mediaQueue.push(job);
+    }
+    async function mediaOpen(W, port, m) {
+      let settled = false;
+      const settleOk = () => {
+        if (settled) return;
+        settled = true;
+        answer(W, port, m.id, true, { result: true });
+      };
+      const fail = (code, message) => {
+        if (settled) return;
+        settled = true;
+        answer(W, port, m.id, false, { error: { code, message } });
+      };
+      if (!mediaEligible(W)) return fail('not_allowed', 'Widget media is not available.');
+      if (W.minimized) return fail('minimized', 'Restore the widget to open images.');
+      if (!cardVisible(W)) return fail('cancelled', 'Widget is no longer visible.');
+      if (document.activeElement !== W.frame || !gesture()) {
+        return fail('no_gesture', 'Opening an image needs a click or a key press.');
+      }
+      const mediaId = normMediaId(m.mediaId);
+      if (!mediaId) return fail('bad_id', 'Invalid media ID.');
+      const gen = W.gen, sessGen = curSessionGen();
+      const openEpoch = W.openEpoch || 0, leaveGen = leaveEpoch;
+      const transportGone = () => !port || W.port !== port || W.gen !== gen || curSessionGen() !== sessGen || cards.get(W.key) !== W;
+      const cancelReason = () => {
+        if (W.minimized) return ['minimized', 'Restore the widget to open images.'];
+        if ((W.openEpoch || 0) !== openEpoch || (!W.staged && leaveEpoch !== leaveGen) || !cardVisible(W)) {
+          return ['cancelled', 'Image viewer request was cancelled.'];
+        }
+        return null;
+      };
+      const abortIfNeeded = () => {
+        if (settled || transportGone()) return true;
+        const cr = cancelReason();
+        if (cr) { fail(cr[0], cr[1]); return true; }
+        return false;
+      };
+      const req = {
+        cancel(code, message) {
+          if (transportGone()) { settled = true; return; }
+          fail(code, message);
+        },
+      };
+      if (!W.pendingOpens) W.pendingOpens = new Set();
+      W.pendingOpens.add(req);
+      try {
+        let manifest;
+        try {
+          manifest = await ensureMediaManifest(W, false);
+          if (abortIfNeeded()) return;
+          if (!manifest || !manifest.some((it) => it.id === mediaId)) {
+            manifest = await ensureMediaManifest(W, true);
+            if (abortIfNeeded()) return;
+          }
+        } catch (_e) {
+          if (!abortIfNeeded()) fail('not_found', 'Image is not attached to this widget.');
+          return;
+        }
+        const byId = new Map((manifest || []).map((it) => [it.id, it]));
+        if (!byId.has(mediaId)) return fail('not_found', 'Image is not attached to this widget.');
+        const alt0 = typeof m.alt === 'string' ? m.alt.slice(0, 300) : '';
+        const rawEntries = [];
+        const seenIds = new Set();
+        if (m.gallery === true) {
+          for (const it of manifest) {
+            if (rawEntries.length >= 32) break;
+            if (!seenIds.has(it.id)) {
+              seenIds.add(it.id);
+              rawEntries.push({ id: it.id, alt: it.id === mediaId && alt0 ? alt0 : '' });
+            }
+          }
+        } else if (Array.isArray(m.gallery) && m.gallery.length) {
+          for (const g of m.gallery) {
+            if (rawEntries.length >= 32) break;
+            const gid = g && typeof g === 'object' ? normMediaId(g.id) : normMediaId(g);
+            if (!gid || !byId.has(gid) || seenIds.has(gid)) continue;
+            seenIds.add(gid);
+            const ga = g && typeof g === 'object' && typeof g.alt === 'string' ? g.alt.slice(0, 300) : '';
+            rawEntries.push({ id: gid, alt: ga || (gid === mediaId ? alt0 : '') });
+          }
+          if (!seenIds.has(mediaId)) rawEntries.unshift({ id: mediaId, alt: alt0 });
+        } else {
+          rawEntries.push({ id: mediaId, alt: alt0 });
+        }
+        let pop;
+        try { pop = await loadImgPop(); } catch (_e) { pop = null; }
+        if (abortIfNeeded()) return;
+        if (!pop || typeof pop.open !== 'function') return fail('load_failed', 'Image viewer is unavailable.');
+        // Re-check against latest manifest in case a revoke arrived while loading imgpop.
+        const activeEntries = rawEntries.filter((e) => !W.mediaIdSet || W.mediaIdSet.has(e.id));
+        const startIndex = activeEntries.findIndex((e) => e.id === mediaId);
+        if (startIndex < 0) return fail('not_found', 'Image is no longer attached to this widget.');
+        const guest = viewerIsGuest();
+        const qView = 'view=1' + (guest ? '&passive=1' : '');
+        const qThumb = 'thumb=1' + (guest ? '&passive=1' : '');
+        const items = activeEntries.map((e) => {
+          const meta = byId.get(e.id);
+          const base = `/api/v1/messages/${W.mid}/widget/media/${e.id}`;
+          return {
+            src: `${base}?${qView}`,
+            thumbSrc: `${base}?${qThumb}`,
+            alt: e.alt || (meta && meta.filename) || '',
+            href: guest ? false : base,
+            trigger: W.frame,
+          };
+        });
+        if (abortIfNeeded()) return;
+        if (lightboxOwner && lightboxOwner.dlg && lightboxOwner.onClose) {
+          lightboxOwner.dlg.removeEventListener('close', lightboxOwner.onClose);
+        }
+        lightboxOwner = null;
+        const opened = pop.open(items[startIndex].src, { items, index: startIndex, trigger: W.frame });
+        if (!opened) return fail('load_failed', 'Could not open image viewer.');
+        const dlg = document.getElementById('imgpop-dialog');
+        const seq = ++lightboxSeq;
+        const onClose = () => {
+          if (!lightboxOwner || lightboxOwner.seq !== seq) return;
+          const owner = lightboxOwner;
+          lightboxOwner = null;
+          if (owner.W.port === owner.port && owner.W.frame && owner.W.frame.isConnected && cardVisible(owner.W)) {
+            try { owner.W.frame.focus({ preventScroll: true }); } catch (_e) { try { owner.W.frame.focus(); } catch (_e2) { /* ignore */ } }
+            try { owner.port.postMessage({ type: 'lw:media-lightbox-closed' }); } catch (_e) { /* closed */ }
+          } else if (cardVisible(owner.W)) {
+            const fb = owner.W.expanded ? fullViewFocusTarget(owner.W) : owner.W.box;
+            if (fb && typeof fb.focus === 'function') fb.focus({ preventScroll: true });
+          }
+        };
+        lightboxOwner = { W, port, ids: new Set(activeEntries.map((e) => e.id)), seq, dlg, onClose };
+        if (dlg) dlg.addEventListener('close', onClose, { once: true });
+        settleOk();
+      } finally {
+        if (W.pendingOpens) W.pendingOpens.delete(req);
+      }
+    }
+
     function allowZoomMsg(W) {
       const t = Date.now(), q = (W.zoomHits || (W.zoomHits = []));
       while (q.length && t - q[0] >= 1000) q.shift();
@@ -2279,6 +3387,7 @@
         W.follows = 0;
         if (W.problem === UPDATING) W.problem = null;      // the new version is running: act again
         W.card.dataset.state = 'ready';
+        if (W.embeddedAudioId) audioMod?.syncPlayer(W);
         paint(W);
       } else if (m.type === 'lw:resize') {
         if (!W.minimized) size(W, Number(m.height) || 0);
@@ -2294,13 +3403,20 @@
       } else if (m.type === 'lw:audio-present' || m.type === 'lw:audio-play' || m.type === 'lw:audio-pause' || m.type === 'lw:audio-seek') {
         if (W.minimized && m.type === 'lw:audio-play') { answer(W, port, m.id, false, { error: { code: 'minimized', message: 'Restore the widget to play audio.' } }); return; }
         audioCall(W, port, m);
+      } else if (m.type === 'lw:media-get') {
+        mediaGet(W, port, m);
+      } else if (m.type === 'lw:media-list') {
+        mediaList(W, port, m);
+      } else if (m.type === 'lw:media-open') {
+        mediaOpen(W, port, m);
       } else if (m.type === 'lw:escape') {
+        if (document.querySelector('#imgpop-dialog[open]')) return;
         if (activeTrack) { activeTrack(true); return; }
         if (W.minimized) return;
         if (W.staged && W.floating) {
           if (W.placeholder && W.placeholder.isConnected) dock(W);
           else minimizeRuntime(W);
-        } else if (W.floating) dock(W); else if (W.expanded) W.closeBtn.focus(); else W.box.focus();
+        } else if (W.floating) dock(W); else if (W.expanded) fullViewFocusTarget(W).focus(); else W.box.focus();
       } else if (m.type === 'lw:expand') {
         if (!W.minimized && document.activeElement === W.frame && gesture()) expand(W);
       } else if (m.type === 'lw:zoom-arm' || m.type === 'lw:zoom-reset') {
@@ -2346,6 +3462,52 @@
       }
     }
 
+    function isInlineCard(W) {
+      return !!(W && W.card && !W.expanded && !W.floating && !W.staged && !W.minimized);
+    }
+    function isInlinePreview(W) {
+      return isInlineCard(W) && isNarrowPhone() && !collapsed.has(W.key) && !W.failed
+        && W.card.dataset.state !== 'trust' && W.card.dataset.state !== 'error';
+    }
+    function syncInlinePreview(W) {
+      if (!W || !W.card || !W.box) return;
+      const preview = isInlinePreview(W);
+      W.card.classList.toggle('is-phone-preview', preview);
+      if (W.frame) {
+        if (preview) {
+          W.frame.tabIndex = -1;
+          W.frame.setAttribute('aria-hidden', 'true');
+          W.frame.inert = true;
+        } else {
+          W.frame.removeAttribute('tabindex');
+          W.frame.removeAttribute('aria-hidden');
+          W.frame.inert = false;
+        }
+      }
+      const wantMore = isInlineCard(W) && !collapsed.has(W.key) && !W.failed
+        && W.card.dataset.state !== 'trust' && W.card.dataset.state !== 'error'
+        && (!!W.capped || isNarrowPhone());
+      if (wantMore) {
+        if (!W.more || !W.more.isConnected) {
+          W.showAllBtn = el('button', { type: 'button', class: 'lw-showall ctl-face', onclick: () => expand(W) },
+            ico('expand', 14), 'Show all');
+          W.more = el('div', { class: 'lw-more' }, W.showAllBtn);
+          W.box.append(W.more);
+        }
+        W.more.classList.toggle('is-uncapped-preview', isNarrowPhone() && !W.capped);
+      } else if (W.more) {
+        const hadMoreFocus = !!(document.activeElement && W.more.contains(document.activeElement));
+        W.more.remove();
+        W.more = null;
+        W.showAllBtn = null;
+        if (hadMoreFocus && W.card && W.card.isConnected && !W.expanded) {
+          syncHeaderChrome(W);
+          const fb = isFocusableVisible(W.expandBtn) ? W.expandBtn : (isFocusableVisible(W.moreBtn) ? W.moreBtn : null);
+          if (fb) fb.focus({ preventScroll: true });
+        }
+      }
+    }
+
     function size(W, h) {
       if (!W.frame || h <= 0) return;
       // R5 (#3216): a stage height (full view, float) never becomes the inline content height snapInline() returns to.
@@ -2360,11 +3522,8 @@
       if (capped !== !!W.capped) {
         W.capped = capped;
         postViewport(W);
-        W.more && W.more.remove();
-        W.more = capped ? el('div', { class: 'lw-more' }, el('button', { type: 'button', class: 'lw-showall', onclick: () => expand(W) },
-          ico('expand', 14), 'Show all')) : null;
-        if (W.more) W.box.append(W.more);
       }
+      syncInlinePreview(W);
       // Keep the reader in place when a widget above them changes height (browsers without scroll anchoring).
       const box = host.messagesBox();
       if (box && !CSS.supports('overflow-anchor', 'auto')) {
@@ -2389,7 +3548,15 @@
         if (typeof host.setZoomArm === 'function') host.setZoomArm(false);
       }
       W.zoomHits = null;
+      abortAllMedia(W);
+      if (W.pendingOpens) W.pendingOpens.clear();
+      closeWidgetLightbox(W);
+      W.mediaSeenIds = null;
       if (W.port) { try { W.port.close(); } catch (_e) { /* closed */ } }
+      if (W.embeddedAudioId) {
+        W.embeddedAudioId = null;
+        audioMod?.syncPlayer(W);
+      }
       W.port = null; W.ready = false; W.booted = false; W.html = null; W.swapToken = null; W.faces = null; W.faceIds = null;
       W.chatRecovering = false;
       W.chatRecoverAgain = false;
@@ -2424,7 +3591,12 @@
       if (stale() || !mod) return;
       try {
         let res;
-        if (m.type === 'lw:audio-present') res = await mod.present(W, assetId);
+        if (m.type === 'lw:audio-present') {
+          // This is a display preference for one loaded asset. The host still owns the audio.
+          W.embeddedAudioId = m.embedded === true && W.state?.viewer?.kind === 'owner'
+            && !W.state.is_guest_author && !W.m.widget.is_guest_author ? assetId : null;
+          res = await mod.present(W, assetId);
+        }
         else if (m.type === 'lw:audio-play') res = await mod.play(W, assetId, { at: m.at });
         else if (m.type === 'lw:audio-pause') res = mod.pause(W, assetId);
         else res = mod.seek(W, assetId, Number(m.seconds));
@@ -2445,6 +3617,8 @@
     }
 
     function teardown(W, forget) {
+      if (W.renameAbort) { try { W.renameAbort.abort(); } catch (_e) {} W.renameAbort = null; }
+      if (activeMenuW === W) closeMenus();
       if (W.dialogs) closeDialogs(W);
       if (W.stopTrack) W.stopTrack(true);
       if (W.expanded) collapseFull(W, false);
@@ -2465,6 +3639,7 @@
       if (W.card) W.card._lw = null;
       if (forget) {
         if (audioMod) audioMod.detachWidget(W.key, true);
+        W.mediaManifest = null; W.mediaIds = null; W.mediaIdSet = null; W.mediaRevokeSeq = null;
         cards.delete(W.key);
       }
     }
@@ -2484,8 +3659,9 @@
       W.card.dataset.state = 'error';
       W.body.classList.add('is-msg');
       W.body.replaceChildren(el('div', { class: 'lw-dead' }, el('span', { text }),
-        el('span', { class: 'lw-btns' }, retry ? el('button', { type: 'button', class: 'quiet', onclick: () => reload(W) }, 'Reload') : null,
-          el('button', { type: 'button', class: 'quiet', onclick: () => toggleText(W, true) }, 'View as text'))));
+        el('span', { class: 'lw-btns' }, retry ? el('button', { type: 'button', class: 'quiet ctl-face', onclick: () => reload(W) }, 'Reload') : null,
+          el('button', { type: 'button', class: 'quiet ctl-face', onclick: () => toggleText(W, true) }, 'View as text'))));
+      syncInlinePreview(W);
       paint(W);
     }
 
@@ -2499,9 +3675,10 @@
         (W.trustSum = el('span', { class: 'lw-trust-sum' + (W.summaryUnknown ? ' muted' : ''),
           text: shownSummary(W) })),
         el('span', { class: 'muted', text: 'It runs sandboxed: no network, no access to your Lyra session.' }),
-        el('span', { class: 'lw-btns' }, el('button', { type: 'button', class: 'lw-run', onclick: () => { trusted.add(trustKey(W)); W.body.replaceChildren(); load(W); } }, 'Run widget'),
-          W.summaryUnknown ? el('button', { type: 'button', class: 'quiet lw-retry', onclick: () => retrySummary(W) }, 'Retry') : null,
-          el('button', { type: 'button', class: 'quiet', onclick: () => toggleText(W, true) }, 'View as text'))));
+        el('span', { class: 'lw-btns' }, el('button', { type: 'button', class: 'lw-run ctl-face', onclick: () => { trusted.add(trustKey(W)); W.body.replaceChildren(); load(W); } }, 'Run widget'),
+          W.summaryUnknown ? el('button', { type: 'button', class: 'quiet lw-retry ctl-face', onclick: () => retrySummary(W) }, 'Retry') : null,
+          el('button', { type: 'button', class: 'quiet ctl-face', onclick: () => toggleText(W, true) }, 'View as text'))));
+      syncInlinePreview(W);
     }
 
     async function retrySummary(W) {
@@ -2534,7 +3711,8 @@
 
     // ---- actions ----
     async function act(W, m) {
-      const reply = (ok, extra) => W.port && W.port.postMessage(Object.assign({ type: 'lw:act-result', id: m.id, ok }, extra));
+      const port = W.port;
+      const reply = (ok, extra) => port && W.port === port && port.postMessage(Object.assign({ type: 'lw:act-result', id: m.id, ok }, extra));
       const fail = (code, message) => reply(false, { error: { code, message } });
       const st = frameState(W);                       // the revision this frame has shown, not one it has not seen
       if (!st || W.m.widget.mode !== 'live') return fail('static', 'This widget takes no actions.');
@@ -2566,8 +3744,8 @@
       } catch (e) {
         W.sending = null;
         const cur = cards.get(W.key);
-        if (cur === W && W.port === port && W.staged && isRevokedError(e)) { closeRuntime(W.mid, { purgeAudio: true, revoked: true, reason: 'revoked' }); return fail('revoked', 'Access to this widget was revoked.'); }
-        if (cur && cur.staged && isRevokedError(e)) { refresh(cur); return; }
+        if (cur === W && W.port === port && W.staged && isRevokedError(e)) { fail('revoked', 'Access to this widget was revoked.'); closeRuntime(W.mid, { purgeAudio: true, revoked: true, reason: 'revoked' }); return; }
+        if (cur && cur.staged && isRevokedError(e)) { fail('revoked', 'Access to this widget was revoked.'); refresh(cur); return; }
         const code = errorCode(e);
         const map = { stale_rev: ['stale_rev', 'The widget changed. Try again.'], action_busy: ['busy', 'Your last action is still pending.'],
           widget_ended: ['ended', 'This widget has ended.'], widget_action_rate: ['rate_limited', 'Too many actions. Wait a few seconds.'],
@@ -2577,6 +3755,8 @@
           bot_managed: ['not_allowed', 'Public state is currently managed by an active widget bot.'],
           widget_state_too_large: ['too_large', 'That action is too large.'] };
         const [c, text] = map[code] || ['rejected', errorText(e, 'The action was not sent.')];
+        W.fresh = false;
+        clearTimeout(W.freshTimer);
         W.problem = text;
         paint(W);
         fail(c, text);
@@ -2657,7 +3837,8 @@
           if (!W.state || st.rev >= W.state.rev) {                  // never step back to an older revision
             W.state = st;
             W.updatedAt = st.updated_at;
-            if (st.ended && W.scope === 'local' && !W.remote) bannerClearIf(convOf(W), W.mid);
+            syncMediaManifest(W, st.media_ids, st.media, st.rev);
+            if (st.ended) audioMod?.syncPlayer(W);
             if (st.ended && W.staged) {
               closeRuntime(W.mid, { ended: true, reason: 'ended' });
               return;
@@ -2673,10 +3854,40 @@
       }
     }
 
+    async function refetchWidgetName(W) {
+      if (!W || W.scope !== 'local' || W.remote) return;
+      const seq = (W.renameSeq = (W.renameSeq || 0) + 1);
+      if (W.renameAbort) { try { W.renameAbort.abort(); } catch (_e) {} }
+      const ctl = new AbortController();
+      W.renameAbort = ctl;
+      const sess0 = curSessionGen(), acct0 = curAccountGen();
+      try {
+        const st = await host.api('GET', `/api/v1/messages/${W.mid}/widget`, undefined, ctl.signal);
+        if (!st || seq !== W.renameSeq || curSessionGen() !== sess0 || curAccountGen() !== acct0 || cards.get(W.key) !== W) return;
+        const custom = 'custom_name' in st ? (st.custom_name || null) : null;
+        const shown = st.display_name || custom || widgetAuthoredTitle(W);
+        const canRen = 'can_rename' in st ? Boolean(st.can_rename) : Boolean(W.m && W.m.widget && W.m.widget.can_rename);
+        if (W.m && W.m.widget) {
+          W.m.widget.custom_name = custom;
+          W.m.widget.display_name = shown;
+          W.m.widget.can_rename = canRen;
+        }
+        if (W.state) {
+          W.state = Object.assign({}, W.state, { custom_name: custom, display_name: shown, can_rename: canRen });
+        }
+        syncWidgetDisplayName(W);
+        notifyRuntimes();
+        if (W.dialogs && W.dialogs.hist && W.dialogs.hist.dlg && W.dialogs.hist.dlg.open) W.dialogs.hist.restart();
+        if (typeof host.onWidgetMetaChange === 'function') {
+          host.onWidgetMetaChange(convOf(W), W.mid, { custom_name: custom, display_name: shown, can_rename: canRen, fromEvent: true });
+        }
+      } catch (_e) { /* ignored: reconciled on next load */ } finally {
+        if (W.renameAbort === ctl) W.renameAbort = null;
+      }
+    }
+
     function onEvent(type, d, scope) {
-      // Task #360: an end unpins the widget from this viewer's banner even when its card is not mounted.
       if (type === 'widget' && d.ended && (scope || 'local') === 'local') {
-        bannerClearIf(d.conversation_id, d.message_id);
         const endedId = posInt(Number(d.message_id));
         const tok = endedId ? pendingLaunches.get(endedId) : null;
         if (tok) {
@@ -2684,17 +3895,6 @@
           pendingLaunches.delete(endedId);
           notifyRuntimes();
         }
-      }
-      // Task #363: the unloaded pin's banner follows its widget too. An end voids any read still out (it never brings the
-      // banner back); a newer revision brings its summary.
-      if (type === 'widget' && rec && rec.mid === d.message_id && (scope || 'local') === 'local') {
-        if (d.ended) {
-          const r = rec;
-          recStop();
-          rec = bannerGet(r.c) === r.mid ? (suppress(r), r) : null;   // R2: storage refused the clear: suppressed
-        }
-        else if (typeof d.summary === 'string' && !(rec.rev > d.rev)) { rec.summary = d.summary; rec.rev = d.rev; }
-        schedulePin();
       }
       const W = cards.get(key(scope || 'local', d.message_id));
       if (!W) return;
@@ -2744,16 +3944,21 @@
             return;
           }
           if (audioMod) audioMod.onWidgetEnded(W.key);
-          if (W.card && W.card.querySelector('.lw-menu')) closeMenus();   // R2: its items (Pin to banner) are stale now
+          if (activeMenuW === W) closeMenus();
           if (W.dialogs && W.dialogs.bot && W.dialogs.bot.dlg.open) W.dialogs.bot.dlg.close();   // Task #368: no bot to manage
-          syncPinned();
         }
-        schedulePin();
+        // Task #381 (Claude Lock #4 / Peter #5): rename SSE carries IDs + rev only (no name) and does not bump rev.
+        // Handle BEFORE the same-rev drop below and refetch masked projections without remounting the frame.
+        if (d.renamed && W.scope === 'local' && !W.remote) {
+          refetchWidgetName(W);
+          if (!d.ended) return;
+        }
         // An event older than what the card knows (a replay after a newer read, or before a digest a 409 named)
         // changes neither the summary nor the digest: a swap never adopts a digest without its own summary.
         const old = behind(W, d.rev, d.bundle_sha256);
         seenRev(W, d.rev);
         if (!old) noteSummary(W, d.summary, d.rev);
+        if (!old && Array.isArray(d.media_ids)) syncMediaManifest(W, d.media_ids, null, d.rev);
         if (!old && d.bundle_sha256 && d.bundle_sha256 !== W.sha) {
           swap(W, d.bundle_sha256);
           if (W.swapToken || W.remote) return;       // the swap reads the state itself (a second read would chase 409s)
@@ -2788,6 +3993,7 @@
       if (typeof d.quiet_actions === 'boolean') next.quiet_actions = d.quiet_actions;
       if (typeof d.allow_collab_with_bot === 'boolean') next.allow_collab_with_bot = d.allow_collab_with_bot;
       if (Number.isSafeInteger(d.quiet_action_count)) next.quiet_action_count = d.quiet_action_count;
+      if (Array.isArray(d.media_ids)) { next.media_ids = d.media_ids; delete next.media; }
       for (const f of ['last_edited_by', 'last_edited_by_kind', 'last_edited_by_bot_label', 'last_edited_at']) if (f in d) next[f] = d[f];
       W.state = next;
       W.updatedAt = next.updated_at;
@@ -2824,13 +4030,25 @@
           if (W.dialogs && W.dialogs.bot && W.dialogs.bot.dlg.open) W.dialogs.bot.reload(true, true);
         }
       }
-      if (up && rec) { rec.stale = true; rec.failed = 0; schedulePin(); }   // Task #363: read the unloaded pin again
     }
 
     // Leaving a thread: staged runtimes & their audio survive intact; only non-staged cards/popovers leave.
     function leave() {
+      cancelDeferredFocusRestore();
+      leaveEpoch += 1;
+      for (const W of cards.values()) {
+        if (!W.staged) {
+          W.openEpoch = (W.openEpoch || 0) + 1;
+          cancelPendingOpens(W, 'cancelled', 'Image viewer request was cancelled.');
+        }
+      }
+      if (lightboxOwner && !lightboxOwner.W.staged) closeWidgetLightbox(lightboxOwner.W);
       if (panW && !panW.staged) endCardPan(panW, true);
-      for (const W of cards.values()) if (W.expanded) collapseFull(W, false);
+      for (const W of cards.values()) {
+        if (!W.expanded) continue;
+        if (W.staged && isNarrowPhone()) minimizeRuntime(W, { auto: true, skipAnim: true });
+        else collapseFull(W, false);
+      }
       if (floatW && !floatW.staged) dock(floatW, false);
       const exempt = stagedKeys();
       if (audioMod) audioMod.stopAllPlayback('leave', exempt);
@@ -2839,12 +4057,10 @@
       }
       clearToasts();                                 // R2: no widget toast outlives the thread
       closeMenus();
-      recStop();                                     // Task #363: a read still out for the unloaded pin is void
-      if (pin) { pin.remove(); pin = null; }
+      closeLiveListMenu(false);
     }
-    // Task #363: the thread is on screen again (back from another tab, the phone's list or a joined chat).
+    // The thread is on screen again (back from another tab, the phone's list or a joined chat).
     function resume() {
-      schedulePin();
       if (audioMod && typeof audioMod.resumeCards === 'function') audioMod.resumeCards(stagedKeys());
       for (const W of cards.values()) {
         if (W.stageInline) syncStageInline(W);
@@ -2853,37 +4069,44 @@
     }
 
     function dropScope(scope) {
+      if (lightboxOwner && lightboxOwner.W.scope === scope) closeWidgetLightbox(lightboxOwner.W);
       if (scope === 'local') {
         stageSessionGen += 1;
         pendingLaunches.clear();
+        pinFetches.clear();
         closeChooser();
+        closeMenus();
+        closeLiveListMenu(false);
         if (audioMod) audioMod.dropAccount();
       }
       for (const W of Array.from(cards.values())) {
         if (W.scope !== scope) continue;
+        if (W.renameAbort) { try { W.renameAbort.abort(); } catch (_e) {} W.renameAbort = null; }
         if (W.staged) closeRuntime(W.mid, { silent: true, fromTeardown: true });
         else teardown(W, true);
       }
       if (scope === 'local') {
+        if (minTrayEl) { minTrayEl.remove(); minTrayEl = null; }
         maybeRemoveStage();
         notifyRuntimes();
       }
       for (const k of Array.from(trusted)) if (k.startsWith(scope + ':')) trusted.delete(k);
       faceCache.delete(scope);                     // Task #356: no avatar copy outlives its scope (sign-out, removal)
-      if (scope === 'local' && pin) { pin.remove(); pin = null; }   // Task #360: no banner outlives the account
-      if (scope === 'local') { recStop(); rec = null; }             // Task #363: nor its unloaded pin, nor a read for it
       if (scope === 'local') clearToasts();          // R2: nor a widget toast
-      // Task #363: no repaint once the account goes (it would start a read for a pin with the session already over);
-      // the next thread shown repaints through resume().
-      if (scope !== 'local') paintPin();
     }
     function onAuthPurge(pid) {
-      const me = bannerViewer();
+      cancelDeferredFocusRestore();
+      const me = viewerIdNow();
       if (pid != null && me != null && String(pid) !== String(me)) return;
+      if (lightboxOwner && lightboxOwner.W.scope === 'local') closeWidgetLightbox(lightboxOwner.W);
       stageSessionGen += 1;
       pendingLaunches.clear();
+      pinFetches.clear();
       closeChooser();
+      closeMenus();
+      closeLiveListMenu(false);
       for (const W of stagedCards()) closeRuntime(W.mid, { silent: true, fromTeardown: true });
+      if (minTrayEl) { minTrayEl.remove(); minTrayEl = null; }
       maybeRemoveStage();
       notifyRuntimes();
     }
@@ -2903,33 +4126,194 @@
       if (collapsed.has(W.key)) W.card.dataset.state = 'collapsed';
       paint(W);
       if (!collapsed.has(W.key)) load(W);
-      paintPin();
       (host.isPhone() ? W.moreBtn : W.collapseBtn).focus();
     }
 
-    function expand(W) {
+    function fullViewFocusTarget(W) {
+      if (W.tl && !W.tl.hidden) return (W.returnToStage && W.staged) ? W.expandBtn : W.closeBtn;
+      if (isNarrowPhone() && W.minBtn && !W.minBtn.hidden) return W.minBtn;
+      return W.closeBtn;
+    }
+    function fullViewFocusables(W) {
+      if (!W || !W.card) return [];
+      const sel = 'button:not([disabled]):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), iframe:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
+      return Array.from(W.card.querySelectorAll(sel)).filter((n) => isFocusableVisible(n) && !n.closest('.lw-menu'));
+    }
+    let focusRestoreGen = 0;
+    let pendingFocusRaf = 0;
+    function cancelDeferredFocusRestore() {
+      focusRestoreGen += 1;
+      if (pendingFocusRaf) {
+        cancelAnimationFrame(pendingFocusRaf);
+        pendingFocusRaf = 0;
+      }
+    }
+    function scheduleDeferredFocusRestore(fn) {
+      cancelDeferredFocusRestore();
+      const gen = focusRestoreGen;
+      pendingFocusRaf = requestAnimationFrame(() => {
+        pendingFocusRaf = 0;
+        if (gen !== focusRestoreGen) return;
+        if (activeMenuW || document.querySelector('dialog[open], #imgpop-dialog[open]')) return;
+        for (const c of cards.values()) if (c.expanded) return;
+        fn();
+      });
+    }
+    function syncFullFocusEnd(W) {
+      if (!W) return;
+      const want = !!(W.expanded && isNarrowPhone() && W.card && W.card.isConnected);
+      if (want) {
+        if (!W.fullFocusEnd || W.fullFocusEnd.parentNode !== W.card) {
+          if (W.fullFocusEnd) W.fullFocusEnd.remove();
+          W.fullFocusEnd = el('span', { class: 'sr-only', tabindex: '0', 'aria-hidden': 'true' });
+          W.card.append(W.fullFocusEnd);
+        } else if (W.card.lastElementChild !== W.fullFocusEnd) {
+          W.card.append(W.fullFocusEnd);
+        }
+      } else if (W.fullFocusEnd) {
+        W.fullFocusEnd.remove();
+        W.fullFocusEnd = null;
+      }
+    }
+    function exitFullLayer(W) {
+      W.expanded = false;
+      W.autoPromotedFull = false;
+      W.fullFocusArmed = false;
+      syncFullFocusEnd(W);
+      if (W.onDocKey) { document.removeEventListener('keydown', W.onDocKey, true); W.onDocKey = null; }
+      if (W.onFullTab) { root.removeEventListener('keydown', W.onFullTab, true); W.onFullTab = null; }
+      if (W.onFullFocusIn) { document.removeEventListener('focusin', W.onFullFocusIn, true); W.onFullFocusIn = null; }
+      if (W.onStageResize) {
+        root.removeEventListener('resize', W.onStageResize);
+        root.removeEventListener('lyra:kb', W.onStageResize);
+        if (root.visualViewport) root.visualViewport.removeEventListener('resize', W.onStageResize);
+        W.onStageResize = null;
+      }
+      if (W.card.matches(':popover-open')) W.card.hidePopover();
+      W.card.removeAttribute('popover');
+      W.card.classList.remove('is-expanded');
+      W.card.style.transform = '';
+      W.card.style.transformOrigin = '';
+      W.held && W.held.remove();
+      W.held = null;
+    }
+    function promoteExpandedToStaged(W, opts) {
+      if (!W || W.staged || !canStage(W)) return false;
+      if (reservedPersistentCount(W.mid) >= persistentCap()) {
+        openCloseChooser({
+          targetTitle: widgetDisplayName(W) || ('Widget #' + W.mid),
+          triggerEl: W.minBtn,
+          onFreed: () => minimizeFromFullView(W, opts),
+        });
+        return false;
+      }
+      W.heldH = (W.held && W.held.offsetHeight) || heightHint(W.m && W.m.widget && W.m.widget.height_hint);
+      W.placeholder = buildAtriumPlaceholder(W);
+      if (W.stageInline) {
+        stopStageInline(W);
+        if (W.inlineAnchor && W.inlineAnchor.isConnected) {
+          if (W.obs) { W.obs.near.unobserve(W.inlineAnchor); W.obs.far.unobserve(W.inlineAnchor); W.obs.seen.unobserve(W.inlineAnchor); W.obs = null; }
+          W.inlineAnchor._lw = null;
+          W.inlineAnchor.replaceWith(W.placeholder);
+          W.inlineAnchor = null;
+        } else if (W.held && W.held.isConnected) {
+          W.held.replaceWith(W.placeholder);
+          W.held = null;
+        }
+        W.stageInline = false;
+        W.card.classList.remove('is-stage-inline', 'is-clipped-out');
+        for (const p of ['left', 'top', 'width', 'clip-path']) W.card.style.removeProperty(p);
+        if (W.held && W.held.isConnected) W.held.remove();
+        W.held = null;
+      } else {
+        if (W.obs) { W.obs.near.unobserve(W.card); W.obs.far.unobserve(W.card); W.obs.seen.unobserve(W.card); W.obs = null; }
+        const held = W.held;
+        W.held = null;
+        if (W.card.matches(':popover-open')) W.card.hidePopover();
+        W.card.removeAttribute('popover');
+        if (held && held.isConnected) held.replaceWith(W.placeholder);
+        else if (W.card.isConnected) W.card.after(W.placeholder);
+        ensureStage().moveBefore(W.card, null);
+      }
+      pendingLaunches.delete(W.mid);
+      W.staged = true;
+      W.floating = false;
+      W.dockMode = false;
+      W.dockMin = false;
+      W.minimized = false;
+      W.grandfathered = false;
+      W.launchedAt = Date.now() + Math.random();
+      if (!W.floatRect) W.floatRect = initialFloatRect(W);
+      W.card.classList.add('is-staged');
+      trimInlineToCap();
+      ensureConvPins(convOf(W));
+      return true;
+    }
+    function minimizeFromFullView(W, opts) {
+      if (!W) return false;
+      if (!W.staged) {
+        if (!canStage(W)) return false;
+        if (!promoteExpandedToStaged(W, opts)) return false;
+      }
+      return minimizeRuntime(W, opts);
+    }
+    function closeFromFullView(W) {
+      if (!W) return;
+      if (isNarrowPhone() && W.staged) {
+        const hadFocus = !!(W.card && W.card.contains(document.activeElement));
+        const mid = W.mid;
+        const hadPh = !!(W.placeholder && W.placeholder.isConnected);
+        closeRuntime(mid, { reason: 'close' });
+        if (hadFocus) {
+          const focusBack = () => {
+            const remounted = cards.get(key('local', mid));
+            if (hadPh && remounted && remounted.showAllBtn && isFocusableVisible(remounted.showAllBtn)) {
+              remounted.showAllBtn.focus({ preventScroll: true });
+              return;
+            }
+            if (typeof launcherHooks.focusItem === 'function' && launcherHooks.focusItem(mid)) return;
+            if (typeof launcherHooks.focusOverflow === 'function' && launcherHooks.focusOverflow()) return;
+          };
+          focusBack();
+          scheduleDeferredFocusRestore(focusBack);
+        }
+        return;
+      }
+      if (isNarrowPhone() && !W.staged) {
+        if (audioMod && typeof audioMod.pause === 'function') audioMod.pause(W);
+      }
+      collapseFull(W, true);
+    }
+
+    function expand(W, opts) {
+      const o = opts || {};
       if (W.expanded || collapsed.has(W.key)) return;
+      cancelDeferredFocusRestore();
+      cancelFloatAnim(W);
       if (!W.frame && !W.staged && stagedMountedCount(W) >= cap()) {
         if (stagedCards().length) {
           openCloseChooser({
             targetTitle: (W.state && W.state.title) || W.m.widget.title,
-            triggerEl: W.expandBtn,
-            onFreed: () => { if (cardLiveConnected(W) && !W.expanded && !collapsed.has(W.key)) expand(W); },
+            triggerEl: o.triggerEl || W.showAllBtn || W.expandBtn,
+            onFreed: () => { if (cardLiveConnected(W) && !W.expanded && !collapsed.has(W.key)) expand(W, o); },
           });
         } else if (typeof host.toast === 'function') {
           host.toast('Close a running widget to open full view.');
         }
         return;
       }
-      if (W.staged && W.minimized) restoreRuntime(W.mid);
+      if (W.staged && W.minimized) {
+        restoreRuntime(W.mid, { skipAnim: true, focus: false });
+        if (W.expanded) return;
+      }
       // Full view and float never both: no reload either way. Staged cards return to the stage on close.
       const fromStage = !!W.staged;
       if (fromStage) {
-        W.returnToStage = true;
+        W.returnToStage = !isNarrowPhone() || !!o.returnToStage;
         if (W.stopTrack) W.stopTrack(true);
         if (panW === W) endCardPan(W, true);
         W.floating = false;
-        W.card.classList.remove('is-floating', 'is-dock', 'is-min');
+        W.card.classList.remove('is-floating', 'is-dock', 'is-min', 'is-top-card', 'is-unfocused');
         for (const p of ['left', 'top', 'width', 'height', 'z-index']) W.card.style.removeProperty(p);
         unwatchComposer(W);
         if (W.dockBox) { W.dockBox.classList.remove('lw-dock-pad'); W.dockBox.style.removeProperty('--lw-dock-h'); }
@@ -2943,9 +4327,11 @@
           for (const p of ['left', 'top', 'width', 'clip-path']) W.card.style.removeProperty(p);
         }
       }
+      const ae0 = document.activeElement;
+      W.returnToKind = (!fromStage && isNarrowPhone() && (ae0 === W.showAllBtn || !W.expandBtn || W.expandBtn.hidden)) ? 'showall' : null;
+      W.returnTo = o.triggerEl || (ae0 && W.card.contains(ae0) ? ae0 : (isNarrowPhone() && W.showAllBtn && !W.showAllBtn.hidden ? W.showAllBtn : W.expandBtn));
       W.expanded = true;                             // R5 (#3217): first, so the load below always has room (as float)
       if (!W.frame) { makeRoom(W, true); load(W); }
-      W.returnTo = document.activeElement && W.card.contains(document.activeElement) ? document.activeElement : W.expandBtn;
       if (!fromStage) {
         const heldH = Math.round(W.card.offsetHeight);
         W.held = el('div', { class: 'lw-held', style: `height:${heldH}px` }, ico('expand', 14), el('span', { text: 'Open in full view' }));
@@ -2953,27 +4339,78 @@
         if (anchor && anchor.isConnected) anchor.after(W.held);
       }
       W.card.classList.add('is-expanded');
-      W.closeBtn.hidden = false;
-      W.expandBtn.hidden = true;
-      if (W.minBtn) W.minBtn.hidden = true;
+      syncInlinePreview(W);
+      syncHeaderChrome(W);
+      paintDockBtn(W);
+      syncTopStageCard();
       // The same element goes to the top layer: the frame is never moved, so it never reloads.
       if (typeof W.card.showPopover === 'function') {
         W.card.popover = 'manual';
         W.card.showPopover();
       }
+      const otherPopoverOpen = () => {
+        if (activeMenuW || document.querySelector('dialog[open], #imgpop-dialog[open]')) return true;
+        for (const p of document.querySelectorAll(':popover-open')) if (p !== W.card) return true;
+        return false;
+      };
       W.onDocKey = (ev) => {
-        if (ev.key !== 'Escape' || ev.defaultPrevented || activeTrack || ev.target.closest?.('.lw-menu, .lw-dlg') || document.querySelector('dialog.lw-dlg[open]')) return;
+        if (ev.defaultPrevented || activeTrack || otherPopoverOpen() || ev.target.closest?.('.lw-menu, .lw-dlg') || document.querySelector('dialog.lw-dlg[open], #imgpop-dialog[open]')) return;
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (isNarrowPhone()) {
+            if (W.staged || canStage(W)) minimizeFromFullView(W);
+            else closeFromFullView(W);
+          } else {
+            collapseFull(W);
+          }
+        }
+      };
+      W.onFullTab = (ev) => {
+        if (!W.expanded || !isNarrowPhone()) return;
+        if (ev.key !== 'Tab' || ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing || ev.keyCode === 229) return;
+        if (activeTrack || otherPopoverOpen()) return;
+        if (ev.target && ev.target.closest?.('.lw-menu, .lw-dlg, [role="menu"], [role="listbox"]')) return;
+        const stops = fullViewFocusables(W);
+        if (!stops.length) { ev.preventDefault(); ev.stopPropagation(); return; }
         ev.preventDefault();
         ev.stopPropagation();
-        collapseFull(W);
+        const cur = stops.indexOf(document.activeElement);
+        const next = cur < 0
+          ? (ev.shiftKey ? stops.length - 1 : 0)
+          : (cur + (ev.shiftKey ? -1 : 1) + stops.length) % stops.length;
+        W.fullFocusArmed = true;
+        stops[next].focus({ preventScroll: true });
       };
+      W.fullFocusArmed = o.focus !== false;
+      syncFullFocusEnd(W);
+      W.onFullFocusIn = (ev) => {
+        if (!W.expanded || !isNarrowPhone() || otherPopoverOpen()) return;
+        if (!ev.target || ev.target.closest?.('.lw-menu, .lw-dlg, .lw-toasts, #imgpop-dialog')) return;
+        if (W.fullFocusEnd && ev.target === W.fullFocusEnd) {
+          W.fullFocusArmed = true;
+          const target = fullViewFocusables(W)[0] || fullViewFocusTarget(W);
+          if (target && isFocusableVisible(target)) target.focus({ preventScroll: true });
+          return;
+        }
+        if (W.card && W.card.contains(ev.target)) { W.fullFocusArmed = true; return; }
+        if (!W.fullFocusArmed) return;
+        if (W.card && !W.card.contains(ev.target)) {
+          const target = fullViewFocusables(W)[0] || fullViewFocusTarget(W);
+          if (target && isFocusableVisible(target)) target.focus({ preventScroll: true });
+        }
+      };
+      root.addEventListener('keydown', W.onFullTab, true);
       document.addEventListener('keydown', W.onDocKey, true);
+      document.addEventListener('focusin', W.onFullFocusIn, true);
       W.onStageResize = () => requestAnimationFrame(() => { if (W.expanded) fit(W); });
       root.addEventListener('resize', W.onStageResize);
+      root.addEventListener('lyra:kb', W.onStageResize);
+      if (root.visualViewport) root.visualViewport.addEventListener('resize', W.onStageResize);
       fit(W, true);
       root.dispatchEvent(new Event('lyra:top-layer-sync'));
-      W.closeBtn.focus();
-      paintPin();                                    // R4: no pinned bar for a card shown in full view
+      if (o.focus !== false) fullViewFocusTarget(W).focus();
+      if (fromStage) notifyRuntimes();
     }
 
     // R4 (#3203): back inline at once, without the 160 ms height transition. Shrinking from the stage over 160 ms moved the
@@ -2991,24 +4428,17 @@
       void W.card.offsetHeight;                      // apply the height before the transition comes back
       W.body.style.transition = '';
       if (W.frame) W.frame.style.transition = '';
+      syncInlinePreview(W);
     }
 
     function collapseFull(W, refocus = true) {
       if (!W.expanded) return;
+      cancelFloatAnim(W);
       if (panW === W) endCardPan(W, true);
-      W.expanded = false;
-      document.removeEventListener('keydown', W.onDocKey, true);
-      root.removeEventListener('resize', W.onStageResize);
-      if (W.card.matches(':popover-open')) W.card.hidePopover();
-      W.card.removeAttribute('popover');
-      W.card.classList.remove('is-expanded');
-      W.card.style.transform = '';
-      W.card.style.transformOrigin = '';
-      W.closeBtn.hidden = true;
-      W.expandBtn.hidden = false;
-      W.held && W.held.remove();
-      W.held = null;
-      if (W.returnToStage && W.staged) {
+      const returnKind = W.returnToKind;
+      W.returnToKind = null;
+      exitFullLayer(W);
+      if (W.returnToStage && W.staged && !isNarrowPhone()) {
         W.returnToStage = false;
         W.floating = true;
         W.dockMode = host.isPhone();
@@ -3016,21 +4446,27 @@
         W.card.classList.toggle('is-dock', W.dockMode);
         paint(W);
         paintDockBtn(W);
-        document.addEventListener('keydown', W.onFloatKey, true);
-        root.addEventListener('resize', W.onFloatResize);
+        bindFloatListeners(W);
         watchComposer(W);
         focusRuntime(W);
         placeFloat(W);
         fit(W, true);
         root.dispatchEvent(new Event('lyra:top-layer-sync'));
         if (refocus && W.card.isConnected) {
-          const ret = W.returnTo && W.returnTo.isConnected && !W.returnTo.hidden ? W.returnTo : W.expandBtn;
-          ret.focus({ preventScroll: true });
+          const ret = (W.returnTo && W.card.contains(W.returnTo) && isFocusableVisible(W.returnTo)) ? W.returnTo
+            : (isFocusableVisible(W.expandBtn) ? W.expandBtn : W.moreBtn);
+          if (ret && typeof ret.focus === 'function') ret.focus({ preventScroll: true });
         }
-        paintPin();
+        return;
+      }
+      if (W.staged && isNarrowPhone()) {
+        minimizeRuntime(W, { focusTarget: W.returnTo });
         return;
       }
       W.returnToStage = false;
+      syncInlinePreview(W);
+      syncHeaderChrome(W);
+      syncTopStageCard();
       if (W.stageInline) {
         W.card.classList.add('is-stage-inline');
         startStageInline(W);
@@ -3039,14 +4475,20 @@
       // Back to the inline size of its content (a fixed-height widget reports no new height), Show all recomputed.
       snapInline(W);
       root.dispatchEvent(new Event('lyra:top-layer-sync'));
-      if (!refocus) { paintPin(); return; }
-      const ret = W.returnTo && W.returnTo.isConnected && !W.returnTo.hidden ? W.returnTo : W.expandBtn;
-      ret.focus({ preventScroll: true });
+      if (!refocus) return;
+      const cand = returnKind === 'showall' && W.showAllBtn && isFocusableVisible(W.showAllBtn) ? W.showAllBtn
+        : (W.returnTo && isFocusableVisible(W.returnTo) ? W.returnTo
+        : (W.showAllBtn && isFocusableVisible(W.showAllBtn) ? W.showAllBtn
+        : (W.expandBtn && isFocusableVisible(W.expandBtn) ? W.expandBtn : W.moreBtn)));
+      if (cand && typeof cand.focus === 'function') cand.focus({ preventScroll: true });
       // Closing a popover may restore focus on its own afterwards; the keyboard goes back to where full view began.
-      requestAnimationFrame(() => { if (!W.expanded && ret.isConnected && document.activeElement !== ret) ret.focus({ preventScroll: true }); });
+      scheduleDeferredFocusRestore(() => {
+        if (!W.expanded && cand && cand.isConnected && isFocusableVisible(cand) && document.activeElement !== cand) {
+          cand.focus({ preventScroll: true });
+        }
+      });
       W.keepUntil = Date.now() + 2000;               // R6: just back inline, it gives up its frame last
       settle(W);                                     // R4: back inline, the distance and cap rules apply again
-      paintPin();
     }
 
     // ---- Task #356: the Option A stage and float ----
@@ -3057,15 +4499,17 @@
         + (W.strip ? W.strip.offsetHeight : 0) + (W.text.hidden ? 0 : W.text.offsetHeight)
         + (W.edited && !W.edited.hidden ? W.edited.offsetHeight : 0);
     }
-    function dockHeight() { return Math.round(innerHeight * DOCK_SHARE); }
+    function dockHeight() { return Math.round(layoutHeight() * DOCK_SHARE); }
     function fit(W, force) {
       if ((!W.expanded && !W.floating) || W.minimized) return;
       const phone = host.isPhone();
+      const kbOpen = document.documentElement.dataset.kb === '1';
+      const kbH = parseFloat(document.documentElement.style.getPropertyValue('--app-h')) || (root.visualViewport ? root.visualViewport.height : layoutHeight());
       let stage, border = 2;
       if (W.floating && W.dockMode) { stage = dockHeight(); border = 1; }
-      else if (W.floating) stage = (W.placedRect || W.floatRect || floatRect) ? (W.placedRect || W.floatRect || floatRect).h : FLOAT_MIN.h;
-      else if (phone) { stage = innerHeight; border = 0; }
-      else stage = innerHeight - STAGE_GAP;
+      else if (W.floating) stage = (W.placedRect || W.floatRect) ? (W.placedRect || W.floatRect).h : FLOAT_MIN.h;
+      else if (phone) { stage = kbOpen ? kbH : ((W.card && W.card.clientHeight) || layoutHeight()); border = 0; }
+      else stage = kbOpen ? kbH : (layoutHeight() - STAGE_GAP);
       const avail = Math.max(0, Math.round(stage - border - chrome(W)));
       if (W.frame) W.frame.style.height = avail + 'px';
       W.body.style.height = avail + 'px';
@@ -3086,11 +4530,15 @@
       if (typeof x === 'number' && typeof w === 'number' && (r.right <= x || r.left >= x + w)) return innerHeight;
       return Math.min(innerHeight, r.top);
     }
+    function floatMinW() {
+      return (typeof root.matchMedia === 'function' && root.matchMedia('(width >= 640px) and (pointer: coarse)').matches) ? 360 : FLOAT_MIN.w;
+    }
     // Inside the window and above the composer; a resize keeps the corner it started from, a drag keeps the size.
     function clampRect(r, resize) {
+      const minW = floatMinW();
       let { x, y, w, h } = r;
       if (resize) w = Math.min(w, innerWidth - 8 - x);
-      w = Math.max(FLOAT_MIN.w, Math.min(w, innerWidth - 16));
+      w = Math.max(minW, Math.min(w, innerWidth - 16));
       x = Math.min(Math.max(8, x), Math.max(8, innerWidth - w - 8));
       const floor = composerTop(x, w) - 8;
       if (resize) h = Math.min(h, floor - y);
@@ -3099,20 +4547,25 @@
       return { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) };
     }
     function defaultRect() {
-      const w = Math.min(480, Math.max(FLOAT_MIN.w, Math.round(innerWidth * 0.34)));
+      const w = Math.min(480, Math.max(floatMinW(), Math.round(innerWidth * 0.34)));
       const h = Math.min(400, Math.max(FLOAT_MIN.h, Math.round(innerHeight * 0.42)));
       const x = innerWidth - w - 24;
       return { x, y: composerTop(x, w) - h - 16, w, h };
     }
     function cascadeRect(forW) {
+      const def = defaultRect();
       const peers = visibleStagedCards().filter((x) => x !== forW && (x.placedRect || x.floatRect));
-      if (!peers.length) return Object.assign({}, floatRect || defaultRect());
+      if (!peers.length) return clampRect(def);
       const top = peers[peers.length - 1];
-      const base = top.placedRect || top.floatRect || defaultRect();
-      return clampRect({ x: base.x + 28, y: base.y + 28, w: base.w, h: base.h });
+      const base = top.placedRect || top.floatRect || def;
+      return clampRect({ x: base.x + 28, y: base.y + 28, w: def.w, h: def.h });
+    }
+    function initialFloatRect(W) {
+      const saved = readFloatRect(W.key);
+      return saved ? clampRect(saved) : (W.staged ? cascadeRect(W) : clampRect(defaultRect()));
     }
     function placeFloat(W) {
-      if (!W.floating || W.minimized) return;
+      if (!W.floating || W.minimized || isNarrowPhone()) return;
       if (host.isPhone() !== W.dockMode) switchMode(W);       // R3: crossing 640 px moves between the dock and the float
       const s = W.card.style;
       if (W.dockMode) {
@@ -3142,47 +4595,227 @@
           box.style.setProperty('--lw-dock-h', (W.dockMin ? W.head.offsetHeight + 1 : dockHeight()) + 'px');
         }
       } else {
-        if (W.staged) {
-          if (!W.floatRect) W.floatRect = cascadeRect(W);
-          const rect = clampRect(W.floatRect);
-          W.placedRect = rect;
-          s.left = rect.x + 'px'; s.top = rect.y + 'px'; s.width = rect.w + 'px'; s.height = rect.h + 'px';
-        } else {
-          if (!floatRect) floatRect = defaultRect();
-          const rect = clampRect(floatRect);
-          W.placedRect = rect;
-          s.left = rect.x + 'px'; s.top = rect.y + 'px'; s.width = rect.w + 'px'; s.height = rect.h + 'px';
-        }
+        if (!W.floatRect) W.floatRect = initialFloatRect(W);
+        const rect = clampRect(W.floatRect);
+        W.placedRect = rect;
+        s.left = rect.x + 'px'; s.top = rect.y + 'px'; s.width = rect.w + 'px'; s.height = rect.h + 'px';
       }
       fit(W);
       if (!W.dockMode && !W.staged) root.dispatchEvent(new Event('lyra:top-layer-sync'));
     }
     function toggleFloat(W) { if (W.floating) dock(W); else if (!isEnded(W)) float(W); }
-    // Task #357 (Option A): floating on a desktop, the Float button becomes a labelled Dock pill (or Close when off-chat);
-    // in the phone top dock it is the dock icon alone, beside the dock's collapse button.
-    function floatLabel(W, on) {
-      const hasAnchor = !!(W.placeholder && W.placeholder.isConnected);
-      const face = !on ? 'float' : W.dockMode ? 'dock' : (W.staged && !hasAnchor) ? 'close-stage' : 'pill';
-      const label = face === 'pill' ? 'Dock widget'
-        : face === 'close-stage' ? 'Close widget'
-        : face === 'dock' ? (W.staged && !hasAnchor ? 'Close widget' : 'Put back in the chat')
-        : host.isPhone() ? 'Dock at the top' : 'Float widget';
-      const hideFloat = !on && isEnded(W);
-      W.floatBtn.hidden = hideFloat;
-      W.floatBtn.disabled = hideFloat;
-      W.floatBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
-      W.floatBtn.setAttribute('aria-label', label);
-      W.floatBtn.dataset.tip = face === 'pill' ? 'Dock back into the chat (Esc)' : label;
-      if (W.floatFace !== face) {
-        W.floatFace = face;
-        W.floatBtn.classList.toggle('is-pill', face === 'pill' || face === 'close-stage');
-        const ic = face === 'float' ? 'float' : face === 'close-stage' ? 'close' : 'dock';
-        const txt = face === 'pill' ? 'Dock' : face === 'close-stage' ? 'Close' : null;
-        W.floatBtn.replaceChildren(...[ico(ic), txt ? el('span', { text: txt }) : null].filter(Boolean));
+    function moveNode(parent, node, before) {
+      if (node.parentNode === parent && node.nextSibling === (before || null)) return;
+      if (typeof parent.moveBefore === 'function' && node.isConnected && parent.isConnected) {
+        try { parent.moveBefore(node, before || null); return; } catch (_e) {}
       }
-      if (W.minBtn) W.minBtn.hidden = !(on && W.staged && !W.dockMode);
-      W.reloadBtn.hidden = W.collapseBtn.hidden = !!on;
+      parent.insertBefore(node, before || null);
     }
+    function syncChildrenOrder(parent, desired) {
+      for (let i = 0; i < desired.length; i++) {
+        const node = desired[i];
+        const ref = parent.children[i] || null;
+        if (ref !== node) moveNode(parent, node, ref);
+      }
+      while (parent.children.length > desired.length) parent.lastElementChild.remove();
+    }
+    function setTlGlyph(btn, keyName, glyph) {
+      const prev = btn.dataset.tlState || '';
+      if (prev === keyName) return;
+      btn.dataset.tlState = keyName;
+      if (glyph) btn.replaceChildren(tlIco(glyph));
+      else btn.replaceChildren();
+    }
+    // Task #392 / #394: single-node header chrome sync (desktop macOS traffic lights + phone Proposal A).
+    function syncHeaderChrome(W) {
+      if (!W || !W.head || !W.tools) return;
+      const ae = document.activeElement;
+      const keepFocus = !!(ae && W.head.contains(ae));
+      const phone = host.isPhone();
+      const isDesk = !phone;
+      const on = !!W.floating;
+      const isTL = isDesk && ((on && !W.dockMode) || !!W.expanded);
+      const hasAnchor = !!(W.placeholder && W.placeholder.isConnected);
+
+      W.head.classList.toggle('has-left-menu', isDesk);
+      W.head.classList.toggle('has-phone-menu', phone);
+      W.headIco.classList.add('is-hidden');
+      W.moreBtn.classList.toggle('is-head-left', isDesk);
+      W.moreBtn.classList.toggle('is-phone-menu', phone);
+      W.moreBtn.setAttribute('aria-label', 'More');
+      W.moreBtn.dataset.tip = isDesk ? 'Widget menu' : 'More';
+      W.moreBtn.setAttribute('aria-expanded', activeMenuW === W ? 'true' : 'false');
+      const wantMoreIcon = isDesk ? 'widget:15' : 'widget:16';
+      if (W.moreIcon !== wantMoreIcon) {
+        W.moreIcon = wantMoreIcon;
+        W.moreBtn.replaceChildren(ico('widget', isDesk ? 15 : 16));
+      }
+      if (W.moreBtn.parentNode !== W.head || W.head.firstChild !== W.moreBtn) moveNode(W.head, W.moreBtn, W.head.firstChild);
+
+      if (W.badge) {
+        const isLive = W.badge.classList.contains('live');
+        const isLiveDot = phone && (on || !!W.expanded) && isLive;
+        W.badge.classList.toggle('is-dot', isLiveDot);
+        if (isLiveDot) {
+          if (W.badge.textContent) W.badge.textContent = '';
+          W.badge.setAttribute('role', 'img');
+          W.badge.setAttribute('aria-label', 'Live');
+        } else {
+          if (isLive && !W.badge.textContent) W.badge.textContent = 'Live';
+          W.badge.removeAttribute('role');
+          W.badge.removeAttribute('aria-label');
+        }
+      }
+
+      const clearTL = (btn) => {
+        btn.classList.remove('is-tl', 'is-tl-red', 'is-tl-yellow', 'is-tl-green');
+        btn.removeAttribute('aria-disabled');
+        btn.removeAttribute('aria-keyshortcuts');
+        delete btn.dataset.tlState;
+      };
+
+      if (isTL) {
+        W.tl.hidden = false;
+        W.dockBtn.hidden = true;
+        W.reloadBtn.hidden = true;
+        W.collapseBtn.hidden = true;
+        let redBtn;
+        if (W.expanded && !(W.returnToStage && W.staged)) {
+          redBtn = W.closeBtn;
+          clearTL(W.floatBtn);
+          W.floatBtn.hidden = true;
+          W.floatBtn.classList.remove('is-pill');
+          W.floatFace = null;
+          W.closeBtn.hidden = false;
+          W.closeBtn.disabled = false;
+          W.closeBtn.classList.add('is-tl', 'is-tl-red');
+          W.closeBtn.classList.remove('is-tl-yellow', 'is-tl-green');
+          W.closeBtn.removeAttribute('aria-disabled');
+          W.closeBtn.setAttribute('aria-label', 'Close full view');
+          W.closeBtn.dataset.tip = 'Exit full view';
+          W.closeBtn.setAttribute('aria-keyshortcuts', 'Escape');
+          setTlGlyph(W.closeBtn, 'tl:close', 'close');
+          W.closeFace = null;
+        } else {
+          redBtn = W.floatBtn;
+          clearTL(W.closeBtn);
+          W.closeBtn.hidden = true;
+          W.closeFace = null;
+          const isClose = W.staged && !hasAnchor;
+          const isDockEsc = on && !W.expanded && !isClose;
+          W.floatBtn.hidden = false;
+          W.floatBtn.disabled = false;
+          W.floatBtn.classList.remove('is-pill', 'is-tl-yellow', 'is-tl-green');
+          W.floatBtn.classList.add('is-tl', 'is-tl-red');
+          W.floatBtn.removeAttribute('aria-disabled');
+          W.floatBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+          W.floatBtn.setAttribute('aria-label', isClose ? 'Close widget' : 'Dock widget');
+          W.floatBtn.dataset.tip = isClose ? 'Close widget' : (isDockEsc ? 'Dock back into the chat (Esc)' : 'Dock back into the chat');
+          if (isDockEsc) W.floatBtn.setAttribute('aria-keyshortcuts', 'Escape');
+          else W.floatBtn.removeAttribute('aria-keyshortcuts');
+          setTlGlyph(W.floatBtn, isClose ? 'tl:close' : 'tl:dock', isClose ? 'close' : 'dock');
+          W.floatFace = null;
+        }
+
+        W.minBtn.hidden = false;
+        W.minBtn.disabled = false;
+        W.minBtn.classList.add('is-tl', 'is-tl-yellow');
+        W.minBtn.classList.remove('is-tl-red', 'is-tl-green');
+        W.minBtn.setAttribute('aria-label', 'Minimize widget');
+        W.minBtn.removeAttribute('aria-keyshortcuts');
+        if (W.staged) {
+          W.minBtn.removeAttribute('aria-disabled');
+          W.minBtn.dataset.tip = 'Minimize';
+          setTlGlyph(W.minBtn, 'tl:min', 'min');
+        } else {
+          W.minBtn.setAttribute('aria-disabled', 'true');
+          W.minBtn.dataset.tip = 'Minimize is unavailable here';
+          setTlGlyph(W.minBtn, 'tl:min-off', '');
+        }
+        W.minFace = null;
+
+        W.expandBtn.hidden = false;
+        W.expandBtn.disabled = false;
+        W.expandBtn.classList.add('is-tl', 'is-tl-green');
+        W.expandBtn.classList.remove('is-tl-red', 'is-tl-yellow');
+        W.expandBtn.removeAttribute('aria-disabled');
+        if (W.expanded) {
+          W.expandBtn.setAttribute('aria-label', 'Exit full view');
+          W.expandBtn.dataset.tip = 'Exit full view';
+          W.expandBtn.setAttribute('aria-keyshortcuts', 'Escape');
+          setTlGlyph(W.expandBtn, 'tl:unexpand', 'unexpand');
+        } else {
+          W.expandBtn.setAttribute('aria-label', 'Open full view');
+          W.expandBtn.dataset.tip = 'Open full view';
+          W.expandBtn.removeAttribute('aria-keyshortcuts');
+          setTlGlyph(W.expandBtn, 'tl:expand', 'expand');
+        }
+        W.expandFace = null;
+
+        syncChildrenOrder(W.tl, [redBtn, W.minBtn, W.expandBtn]);
+        const rest = [W.dockBtn, W.reloadBtn, W.collapseBtn, redBtn === W.floatBtn ? W.closeBtn : W.floatBtn, W.tl];
+        syncChildrenOrder(W.tools, rest);
+      } else {
+        W.tl.hidden = true;
+        clearTL(W.floatBtn);
+        clearTL(W.closeBtn);
+        clearTL(W.minBtn);
+        clearTL(W.expandBtn);
+        const toolOrder = phone
+          ? [W.dockBtn, W.minBtn, W.floatBtn, W.expandBtn, W.reloadBtn, W.collapseBtn, W.closeBtn, W.tl]
+          : [W.dockBtn, W.minBtn, W.expandBtn, W.floatBtn, W.reloadBtn, W.collapseBtn, W.closeBtn, W.tl];
+        syncChildrenOrder(W.tools, toolOrder);
+
+        W.expandBtn.hidden = !!W.expanded || (phone && on) || (isNarrowPhone() && !W.expanded);
+        W.expandBtn.setAttribute('aria-label', 'Open full view');
+        W.expandBtn.dataset.tip = 'Open full view';
+        if (W.expandFace !== 'expand') { W.expandFace = 'expand'; W.expandBtn.replaceChildren(ico('expand')); }
+
+        const isNarrowFull = isNarrowPhone() && !!W.expanded;
+        W.closeBtn.hidden = !W.expanded;
+        const closeLbl = (isNarrowFull && W.staged) ? 'Close widget' : 'Close full view';
+        W.closeBtn.setAttribute('aria-label', closeLbl);
+        W.closeBtn.dataset.tip = closeLbl;
+        if (W.closeFace !== 'close') { W.closeFace = 'close'; W.closeBtn.replaceChildren(ico('close')); }
+
+        W.minBtn.hidden = isNarrowFull ? !(W.staged || canStage(W)) : !(on && W.staged && !W.dockMode && !W.expanded);
+        W.minBtn.setAttribute('aria-label', 'Minimize widget');
+        W.minBtn.dataset.tip = 'Minimize widget';
+        if (W.minFace !== 'minimize') { W.minFace = 'minimize'; W.minBtn.replaceChildren(ico('minimize')); }
+
+        const face = !on ? 'float'
+          : W.dockMode ? (W.staged && !hasAnchor ? 'close-dock' : 'dock')
+          : (W.staged && !hasAnchor) ? 'close-stage' : 'pill';
+        const label = face === 'pill' ? 'Dock widget'
+          : (face === 'close-stage' || face === 'close-dock') ? 'Close widget'
+          : face === 'dock' ? 'Put back in the chat'
+          : phone ? 'Dock at the top' : 'Float widget';
+        const hideFloat = isNarrowPhone() || (phone && !!W.expanded) || (!on && isEnded(W));
+        W.floatBtn.hidden = hideFloat;
+        W.floatBtn.disabled = hideFloat;
+        W.floatBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        W.floatBtn.setAttribute('aria-label', label);
+        W.floatBtn.dataset.tip = face === 'pill' ? 'Dock back into the chat (Esc)' : label;
+        if (W.floatFace !== face) {
+          W.floatFace = face;
+          W.floatBtn.classList.toggle('is-pill', face === 'pill' || face === 'close-stage');
+          const ic = face === 'float' ? 'float' : (face === 'close-stage' || face === 'close-dock') ? 'close' : 'dock';
+          const txt = face === 'pill' ? 'Dock' : face === 'close-stage' ? 'Close' : null;
+          W.floatBtn.replaceChildren(...[ico(ic), txt ? el('span', { text: txt }) : null].filter(Boolean));
+        }
+        W.reloadBtn.hidden = W.collapseBtn.hidden = phone || on || !!W.expanded;
+      }
+      if (keepFocus && ae) {
+        const aeGone = !ae.isConnected || ae.hidden || !ae.getClientRects().length;
+        if (aeGone) {
+          const fb = W.expanded ? fullViewFocusTarget(W) : W.moreBtn;
+          if (fb && fb.isConnected && !fb.hidden && fb.getClientRects().length) fb.focus({ preventScroll: true });
+        } else if (document.activeElement !== ae && (!W.floating || W.dockMode || W.placedRect)) {
+          ae.focus({ preventScroll: true });
+        }
+      }
+    }
+    function floatLabel(W) { syncHeaderChrome(W); }
     // One painter for the dock's collapse button, from float, dock, a collapse and a breakpoint switch.
     function paintDockBtn(W) {
       const label = W.dockMin ? 'Expand dock' : 'Collapse dock';
@@ -3208,6 +4841,7 @@
       if (W.heldBtn) W.heldBtn.textContent = W.dockMode ? 'Put back here' : 'Dock here';
     }
     function switchMode(W) {
+      cancelFloatAnim(W);
       if (panW === W) endCardPan(W, true);
       W.dockMode = host.isPhone();
       W.dockMin = false;
@@ -3217,6 +4851,7 @@
       if (W.dockMode) {
         W.card.style.transform = '';
         W.card.style.transformOrigin = '';
+        W.card.classList.remove('is-top-card', 'is-unfocused');
       }
       if (W.dockBox) {
         W.dockBox.classList.toggle('lw-dock-pad', W.dockMode);
@@ -3225,6 +4860,7 @@
       heldLabels(W);
       floatLabel(W, true);
       paintDockBtn(W);
+      syncTopStageCard();
       watchComposer(W);
       postViewport(W);
       root.dispatchEvent(new Event('lyra:top-layer-sync'));
@@ -3233,7 +4869,7 @@
       if (W.onFloatKey) document.removeEventListener('keydown', W.onFloatKey, true);
       if (W.onFloatResize) root.removeEventListener('resize', W.onFloatResize);
       W.onFloatKey = (ev) => {
-        if (ev.key !== 'Escape' || ev.defaultPrevented || activeTrack || !W.card.contains(ev.target) || ev.target.closest?.('.lw-menu') || document.querySelector('dialog.lw-dlg[open]')) return;
+        if (ev.key !== 'Escape' || ev.defaultPrevented || activeTrack || !W.card.contains(ev.target) || ev.target.closest?.('.lw-menu') || document.querySelector('dialog.lw-dlg[open], #imgpop-dialog[open]')) return;
         ev.preventDefault();
         ev.stopPropagation();
         if (W.staged && (!W.placeholder || !W.placeholder.isConnected)) minimizeRuntime(W);
@@ -3245,20 +4881,89 @@
     }
     // Promote Home widgets into the persistent #widget-stage (zero iframe reload via moveBefore or stable stage parent).
     // Joined-org (remote) widgets keep the legacy manual-popover isolation lifecycle.
-    function float(W) {
-      if (collapsed.has(W.key) || isEnded(W)) return;
+    function float(W, opts) {
+      if (!W || isEnded(W)) return;
+      cancelDeferredFocusRestore();
+      const o = opts || {};
       if (W.staged) {
-        if (W.minimized) restoreRuntime(W.mid);
+        if (W.minimized) restoreRuntime(W.mid, { focus: o.focus, skipAnim: o.skipAnim });
+        else if (isNarrowPhone() && !W.expanded) expand(W, { triggerEl: o.triggerEl, focus: o.focus !== false });
         else focusRuntime(W);
         return;
       }
+      if (isNarrowPhone()) {
+        if (!cardLiveConnected(W)) return;
+        if (collapsed.has(W.key)) {
+          collapsed.delete(W.key);
+          writeCollapsed(collapsed);
+          teardownFrame(W);
+          W.body.replaceChildren();
+          delete W.card.dataset.state;
+          paint(W);
+        }
+        if (canStage(W)) {
+          if (reservedPersistentCount(W.mid) >= persistentCap()) {
+            openCloseChooser({
+              targetTitle: widgetDisplayName(W) || ('Widget #' + W.mid),
+              triggerEl: o.triggerEl || W.showAllBtn || W.expandBtn,
+              onFreed: () => float(W, o),
+            });
+            return;
+          }
+          while (visibleStagedCards().length >= visibleCap()) {
+            const victim = lruVisibleStaged(W);
+            if (!victim) break;
+            minimizeRuntime(victim, { auto: true, skipAnim: true });
+          }
+          W.heldH = Math.round(W.card.offsetHeight) || heightHint(W.m.widget.height_hint);
+          W.placeholder = buildAtriumPlaceholder(W);
+          if (W.stageInline) {
+            stopStageInline(W);
+            if (W.obs) { W.obs.near.unobserve(W.inlineAnchor); W.obs.far.unobserve(W.inlineAnchor); W.obs.seen.unobserve(W.inlineAnchor); W.obs = null; }
+            W.inlineAnchor._lw = null;
+            W.inlineAnchor.replaceWith(W.placeholder);
+            W.inlineAnchor = null;
+            W.stageInline = false;
+            W.card.classList.remove('is-stage-inline', 'is-clipped-out');
+            for (const p of ['left', 'top', 'width', 'clip-path']) W.card.style.removeProperty(p);
+          } else {
+            if (W.obs) { W.obs.near.unobserve(W.card); W.obs.far.unobserve(W.card); W.obs.seen.unobserve(W.card); W.obs = null; }
+            W.card.after(W.placeholder);
+            ensureStage().moveBefore(W.card, null);
+          }
+          pendingLaunches.delete(W.mid);
+          W.staged = true;
+          W.floating = false;
+          W.minimized = false;
+          W.grandfathered = false;
+          W.launchedAt = Date.now() + Math.random();
+          W.dockMode = false;
+          W.dockMin = false;
+          W.floatRect = initialFloatRect(W);
+          W.card.classList.add('is-staged');
+          trimInlineToCap();
+          paint(W);
+          ensureConvPins(convOf(W));
+        }
+        expand(W, { triggerEl: o.triggerEl, focus: o.focus !== false });
+        return;
+      }
       if (W.floating || !cardLiveConnected(W)) return;
+      // Task #381 (Peter #22781): expand collapsed cards before promotion instead of bailing out.
+      if (collapsed.has(W.key)) {
+        collapsed.delete(W.key);
+        writeCollapsed(collapsed);
+        teardownFrame(W);
+        W.body.replaceChildren();
+        delete W.card.dataset.state;
+        paint(W);
+      }
       if (canStage(W)) {
         if (reservedPersistentCount(W.mid) >= persistentCap()) {
           openCloseChooser({
-            targetTitle: (W.state && W.state.title) || W.m.widget.title,
-            triggerEl: W.floatBtn,
-            onFreed: () => float(W),
+            targetTitle: widgetDisplayName(W) || ('Widget #' + W.mid),
+            triggerEl: o.triggerEl || W.floatBtn,
+            onFreed: () => float(W, o),
           });
           return;
         }
@@ -3295,11 +5000,11 @@
         W.launchedAt = Date.now() + Math.random();
         W.dockMode = host.isPhone();
         W.dockMin = false;
-        W.floatRect = floatRect && visibleStagedCards().length === 1 ? clampRect(floatRect) : cascadeRect(W);
+        W.floatRect = initialFloatRect(W);
         W.card.classList.add('is-staged', 'is-floating');
         W.card.classList.toggle('is-dock', W.dockMode);
         if (W.dockMode && W.dockBox) W.dockBox.classList.add('lw-dock-pad');
-        if (!W.frame) load(W);
+        if (!W.frame) { makeRoom(W, true); load(W); }
         trimInlineToCap();
         paint(W);
         paintDockBtn(W);
@@ -3308,7 +5013,8 @@
         focusRuntime(W);
         placeFloat(W);
         if (W.floating && !W.minimized) fit(W, true);
-        paintPin();
+        if (o.animateEnter && !o.skipAnim && !W.dockMode) playFloatEnter(W);
+        ensureConvPins(convOf(W));
         notifyRuntimes();
         return;
       }
@@ -3321,8 +5027,9 @@
       if (!W.frame) load(W);                                   // a floating card always has room for its frame
       W.dockMode = host.isPhone();
       W.dockMin = false;
+      W.floatRect = initialFloatRect(W);
       W.heldText = el('span');
-      W.heldBtn = el('button', { type: 'button', class: 'lw-act', onclick: () => dock(W) });
+      W.heldBtn = el('button', { type: 'button', class: 'lw-act ctl-face', onclick: () => dock(W) });
       W.held = el('div', { class: 'lw-held', style: `height:${heldH}px` }, ico('float', 14), W.heldText, W.heldBtn);
       heldLabels(W);
       W.card.after(W.held);
@@ -3339,11 +5046,11 @@
       placeFloat(W);
       if (W.floating) fit(W, true);
       if (W.floating && !W.dockMode) root.dispatchEvent(new Event('lyra:top-layer-sync'));
-      paintPin();                                              // R3: the pinned bar for this card goes at once
     }
     // settle false: the card is being torn down (no distance or cap check for a frame that goes anyway).
     function dock(W, refocus = true, settleAfter = true) {
       if (!W.floating) return;
+      cancelFloatAnim(W);
       if (panW === W) endCardPan(W, true);
       if (W.staged && (!W.placeholder || !W.placeholder.isConnected)) {
         closeRuntime(W.mid, { reason: 'close' });
@@ -3362,13 +5069,14 @@
       if (W.staged) {
         W.card.inert = false;
         W.card.removeAttribute('aria-hidden');
-        W.card.classList.remove('is-staged', 'is-floating', 'is-dock', 'is-min', 'is-minimized');
+        W.card.classList.remove('is-staged', 'is-floating', 'is-dock', 'is-min', 'is-minimized', 'is-minimizing', 'is-top-card', 'is-unfocused');
         for (const p of ['left', 'top', 'width', 'height', 'z-index']) W.card.style.removeProperty(p);
         W.card.style.transform = '';
         W.card.style.transformOrigin = '';
         W.staged = false;
         W.minimized = false;
         W.grandfathered = false;
+        syncTopStageCard();
         const ph = W.placeholder;
         W.placeholder = null;
         if (useStageInlineFallback(W.scope, W.remote)) {
@@ -3388,13 +5096,12 @@
         postViewport(W);
         snapInline(W);
         if (W.stageInline) syncStageInline(W);
-        if (refocus && W.card.isConnected) W.floatBtn.focus({ preventScroll: true });
+        if (refocus && W.card.isConnected) focusInlineReturn(W);
         if (settleAfter) {
           W.keepUntil = Date.now() + 2000;
           settle(W);
         }
         if (W.chatGapPending && W.port && chatOn(W)) recoverChat(W);
-        paintPin();
         notifyRuntimes();
         return;
       }
@@ -3406,17 +5113,26 @@
       W.card.style.transformOrigin = '';
       paintDockBtn(W);
       paint(W);                                                // back to Float, with Reload and Collapse
+      syncInlinePreview(W);
       W.held && W.held.remove();
       W.held = W.heldText = W.heldBtn = null;
       postViewport(W);
       snapInline(W);
       root.dispatchEvent(new Event('lyra:top-layer-sync'));
-      if (refocus && W.card.isConnected) W.floatBtn.focus({ preventScroll: true });
+      if (refocus && W.card.isConnected) focusInlineReturn(W);
       if (settleAfter) {
         W.keepUntil = Date.now() + 2000;             // R6: just back inline, it gives up its frame last
         settle(W);
       }
-      paintPin();
+    }
+    function focusInlineReturn(W) {
+      const ft = (W.floatBtn && !W.floatBtn.hidden && W.floatBtn.getClientRects().length) ? W.floatBtn
+        : ((W.moreBtn && !W.moreBtn.hidden && W.moreBtn.getClientRects().length) ? W.moreBtn : W.expandBtn);
+      if (!ft || !ft.isConnected) return;
+      ft.focus({ preventScroll: true });
+      requestAnimationFrame(() => {
+        if (!W.floating && ft.isConnected && document.activeElement === document.body) ft.focus({ preventScroll: true });
+      });
     }
     // R3: back inline, a docked card follows the frame rules again: beyond three screens from the reader it unloads
     // (unless the keyboard is inside its frame), and it never keeps a frame past the cap.
@@ -3444,14 +5160,20 @@
       placeFloat(W);
     }
     function track(W, ev, move, onCancel) {
-      if (activeTrack) activeTrack(true);
+      if (activeTrack) activeTrack(false);
       const t = ev.currentTarget;
       const pid = ev.pointerId;
       try { t.setPointerCapture(pid); } catch (_e) { /* the pointer is gone */ }
       if (W.frame) W.frame.style.pointerEvents = 'none';     // the frame never swallows the drag
       document.body.classList.add('is-lw-dragging');
-      let raf = 0, last = null, finished = false;
-      const onMove = (e) => { last = e; if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (last && W.floating && !W.minimized) move(last); }); };
+      let raf = 0, lostTimer = 0, last = null, finished = false;
+      const onMove = (e) => {
+        if (e.pointerId !== pid) return;
+        if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) { done(false); return; }
+        if (lostTimer) { clearTimeout(lostTimer); lostTimer = 0; }
+        last = e;
+        if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (!finished && last && W.floating && !W.minimized) move(last); });
+      };
       const onEsc = (e) => {
         if (e.key !== 'Escape') return;
         e.preventDefault();
@@ -3459,15 +5181,28 @@
         e.stopImmediatePropagation();
         done(true);
       };
-      const onBlur = () => done(true);
-      const onLost = () => done(true);
-      const onUp = () => done(false);
+      const onBlur = () => done(false);
+      const onCancelEv = (e) => {
+        if (e.pointerId !== pid) return;
+        done(false);
+      };
+      const onLost = (e) => {
+        if (e.pointerId !== pid) return;
+        if ((e.buttons & 1) !== 0) return;
+        if (!lostTimer) lostTimer = root.setTimeout(() => { lostTimer = 0; done(false); }, 0);
+      };
+      const onUp = (e) => {
+        if (e.pointerId !== pid) return;
+        last = e;
+        done(false);
+      };
       const done = (cancelled) => {
         if (finished) return;
         finished = true;
-        t.removeEventListener('pointermove', onMove);
-        t.removeEventListener('pointerup', onUp);
-        t.removeEventListener('pointercancel', onLost);
+        if (lostTimer) { clearTimeout(lostTimer); lostTimer = 0; }
+        root.removeEventListener('pointermove', onMove, true);
+        root.removeEventListener('pointerup', onUp, true);
+        root.removeEventListener('pointercancel', onCancelEv, true);
         t.removeEventListener('lostpointercapture', onLost);
         root.removeEventListener('blur', onBlur);
         document.removeEventListener('keydown', onEsc, true);
@@ -3486,13 +5221,13 @@
         document.body.classList.remove('is-lw-dragging');
         if (W.stopTrack === done) W.stopTrack = null;
         if (activeTrack === done) activeTrack = null;
-        if (!cancelled && W.floating && !W.dockMode) writeFloatRect(W.staged ? W.floatRect : floatRect);
+        if (!cancelled && W.floating && !W.dockMode && W.floatRect) writeFloatRect(W.key, W.floatRect);
       };
       W.stopTrack = done;
       activeTrack = done;
-      t.addEventListener('pointermove', onMove);
-      t.addEventListener('pointerup', onUp);
-      t.addEventListener('pointercancel', onLost);
+      root.addEventListener('pointermove', onMove, true);
+      root.addEventListener('pointerup', onUp, true);
+      root.addEventListener('pointercancel', onCancelEv, true);
       t.addEventListener('lostpointercapture', onLost);
       root.addEventListener('blur', onBlur);
       document.addEventListener('keydown', onEsc, true);
@@ -3502,16 +5237,13 @@
       if (document.body.classList.contains('is-viewport-pan-ready') || document.body.classList.contains('is-viewport-panning')) return;
       ev.preventDefault();
       if (W.staged) focusRuntime(W);
-      const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, W.placedRect || (W.staged ? W.floatRect : floatRect) || defaultRect());
+      const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, W.placedRect || W.floatRect || defaultRect());
       track(W, ev, (e) => {
         const sc = zoomScale();
-        const next = clampRect({ x: r0.x + (e.clientX - sx) / sc, y: r0.y + (e.clientY - sy) / sc, w: r0.w, h: r0.h });
-        if (W.staged) W.floatRect = next;
-        floatRect = next;
+        W.floatRect = clampRect({ x: r0.x + (e.clientX - sx) / sc, y: r0.y + (e.clientY - sy) / sc, w: r0.w, h: r0.h });
         placeFloat(W);
       }, () => {
-        if (W.staged) W.floatRect = r0;
-        floatRect = r0;
+        W.floatRect = r0;
         if (W.floating && !W.minimized) placeFloat(W);
       });
     }
@@ -3521,56 +5253,131 @@
       ev.preventDefault();
       ev.stopPropagation();
       if (W.staged) focusRuntime(W);
-      const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, W.placedRect || (W.staged ? W.floatRect : floatRect) || defaultRect());
+      const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, W.placedRect || W.floatRect || defaultRect());
       track(W, ev, (e) => {
         const sc = zoomScale();
-        const next = clampRect({ x: r0.x, y: r0.y, w: r0.w + (e.clientX - sx) / sc, h: r0.h + (e.clientY - sy) / sc }, true);
-        if (W.staged) W.floatRect = next;
-        floatRect = next;
+        W.floatRect = clampRect({ x: r0.x, y: r0.y, w: r0.w + (e.clientX - sx) / sc, h: r0.h + (e.clientY - sy) / sc }, true);
         placeFloat(W);
       }, () => {
-        if (W.staged) W.floatRect = r0;
-        floatRect = r0;
+        W.floatRect = r0;
         if (W.floating && !W.minimized) placeFloat(W);
       });
     }
     function minimizeRuntime(W, opts) {
       if (typeof W === 'number' || typeof W === 'string') W = cards.get(key('local', Number(W)));
       if (!W || !W.staged || W.minimized) return false;
-      const fromRect = (!opts || !opts.skipAnim) && W.card && W.card.isConnected && !W.minimized ? W.card.getBoundingClientRect() : null;
-      const snap = fromRect ? runtimeSnapshot(W) : null;
+      const hadFocus = !!(W.card && W.card.contains(document.activeElement));
+      const wasExpanded = !!W.expanded;
+      const wantFade = !W.dockMode && !wasExpanded && !isNarrowPhone() && !(opts && (opts.auto || opts.skipAnim))
+        && !reducedMotion() && W.card && W.card.isConnected && typeof W.card.animate === 'function';
+      cancelFloatAnim(W);
       if (W.stopTrack) W.stopTrack(true);
       if (panW === W) endCardPan(W, true);
-      if (W.expanded) collapseFull(W, false);
-      if (W.card && W.card.querySelector('.lw-menu')) closeMenus();
-      rescueFocusFrom(W, opts && opts.focusTarget);
+      if (W.expanded) {
+        if (isNarrowPhone()) { exitFullLayer(W); W.returnToStage = false; }
+        else collapseFull(W, false);
+      }
+      if (isNarrowPhone()) {
+        W.floating = false;
+        W.dockMode = false;
+        W.dockMin = false;
+        W.card.classList.remove('is-floating', 'is-dock', 'is-min');
+        for (const p of ['left', 'top', 'width', 'height', 'z-index']) W.card.style.removeProperty(p);
+      }
+      W.openEpoch = (W.openEpoch || 0) + 1;
+      cancelPendingOpens(W, 'minimized', 'Restore the widget to open images.');
+      closeWidgetLightbox(W);
+      if (activeMenuW === W) closeMenus();
+      if (W.onFloatKey) document.removeEventListener('keydown', W.onFloatKey, true);
       unwatchComposer(W);
       if (W.onFloatResize) root.removeEventListener('resize', W.onFloatResize);
       if (W.dockBox) { W.dockBox.classList.remove('lw-dock-pad'); W.dockBox.style.removeProperty('--lw-dock-h'); }
       W.minimized = true;
-      W.card.classList.add('is-minimized');
       W.card.inert = true;
       W.card.setAttribute('aria-hidden', 'true');
+      syncTopStageCard();
       postViewport(W);
       notifyRuntimes();
-      if (fromRect && typeof launcherHooks.onMinimize === 'function') {
-        try { launcherHooks.onMinimize(W.mid, fromRect, snap); } catch (_e) { /* ignored */ }
+      if (hadFocus) rescueFocusFrom(W, opts && opts.focusTarget, true);
+      if (wantFade) {
+        W.card.classList.add('is-minimizing');
+        W.card.style.transformOrigin = floatAnimOrigin(W);
+        const anim = W.card.animate(
+          [
+            { opacity: 1, transform: 'none' },
+            { opacity: 0, transform: 'translateY(4px) scale(.98)' },
+          ],
+          { duration: 140, easing: 'cubic-bezier(.4,0,1,1)', fill: 'forwards' }
+        );
+        W.floatAnim = anim;
+        W.floatAnimKind = 'exit';
+        anim.onfinish = () => {
+          if (W.floatAnim !== anim) return;
+          W.floatAnim = null;
+          W.floatAnimKind = null;
+          if (W.card) {
+            W.card.classList.remove('is-minimizing');
+            if (W.minimized) W.card.classList.add('is-minimized');
+            W.card.style.transformOrigin = '';
+          }
+          try { anim.cancel(); } catch (_e) {}
+        };
+        anim.oncancel = () => {
+          if (W.floatAnim === anim) {
+            W.floatAnim = null;
+            W.floatAnimKind = null;
+            if (W.card) {
+              W.card.classList.remove('is-minimizing');
+              W.card.style.transformOrigin = '';
+            }
+          }
+        };
+      } else {
+        W.card.classList.add('is-minimized');
       }
       return true;
     }
     function restoreRuntime(mid, opts) {
+      cancelDeferredFocusRestore();
       const W = typeof mid === 'object' ? mid : cards.get(key('local', Number(mid)));
       if (!W || !W.staged || isEnded(W)) return false;
-      if (!W.minimized) { focusRuntime(W); return true; }
+      const narrow = isNarrowPhone();
+      if (!W.minimized) {
+        if (narrow && !W.expanded) { expand(W, { focus: !(opts && opts.focus === false) }); return true; }
+        focusRuntime(W);
+        return true;
+      }
+      cancelFloatAnim(W);
       while (visibleStagedCards().length >= visibleCap()) {
         const victim = lruVisibleStaged(W);
         if (!victim) break;
-        minimizeRuntime(victim, { auto: true });
+        minimizeRuntime(victim, { auto: true, skipAnim: true });
       }
       W.minimized = false;
       W.card.inert = false;
       W.card.removeAttribute('aria-hidden');
-      W.card.classList.remove('is-minimized');
+      W.card.classList.remove('is-minimized', 'is-minimizing');
+      if (narrow) {
+        W.floating = false;
+        W.dockMode = false;
+        W.dockMin = false;
+        W.card.classList.remove('is-floating', 'is-dock', 'is-min');
+        for (const p of ['left', 'top', 'width', 'height', 'z-index']) W.card.style.removeProperty(p);
+        expand(W, { focus: !(opts && opts.focus === false) });
+        return true;
+      }
+      const wantDock = host.isPhone();
+      if (!W.floating || W.dockMode !== wantDock) {
+        W.floating = true;
+        W.dockMode = wantDock;
+        W.dockMin = false;
+        W.card.classList.add('is-floating');
+        W.card.classList.toggle('is-dock', W.dockMode);
+        W.card.classList.remove('is-min');
+        for (const p of ['left', 'top', 'width', 'height']) W.card.style.removeProperty(p);
+      }
+      paint(W);
+      paintDockBtn(W);
       bindFloatListeners(W);
       watchComposer(W);
       focusRuntime(W);
@@ -3578,28 +5385,34 @@
       fit(W, true);
       postViewport(W);
       if (opts && opts.focus && W.card.isConnected) {
-        const target = (W.minBtn && !W.minBtn.hidden) ? W.minBtn : W.floatBtn;
+        const target = isFocusableVisible(W.minBtn) ? W.minBtn
+          : (isFocusableVisible(W.floatBtn) ? W.floatBtn : W.moreBtn);
         if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
       }
       notifyRuntimes();
-      if ((!opts || !opts.skipAnim) && W.card && W.card.isConnected && typeof launcherHooks.onRestore === 'function') {
-        try { launcherHooks.onRestore(W.mid, W.card.getBoundingClientRect(), runtimeSnapshot(W)); } catch (_e) { /* ignored */ }
-      }
+      if (!(opts && opts.skipAnim) && !W.dockMode) playFloatEnter(W);
       return true;
     }
     function closeRuntime(mid, opts) {
       const id = Number(mid);
       const W = cards.get(key('local', id));
       if (!W) return false;
+      cancelFloatAnim(W);
       const o = opts || {};
-      if (!o.silent) rescueFocusFrom(W, o.focusTarget);
+      const hadFocus = !o.silent && !!(W.card && W.card.contains(document.activeElement));
       if (W.stopTrack) W.stopTrack(true);
+      if (W.renameAbort) { try { W.renameAbort.abort(); } catch (_e) {} W.renameAbort = null; }
+      if (activeMenuW === W) closeMenus();
       if (W.dialogs) closeDialogs(W);
-      if (W.expanded) collapseFull(W, false);
+      if (W.expanded) { exitFullLayer(W); W.returnToStage = false; }
+      if (hadFocus) rescueFocusFrom(W, o.focusTarget, true);
       if (panW === W) endCardPan(W, true);
       if (W.onFloatKey) document.removeEventListener('keydown', W.onFloatKey, true);
       if (W.onFloatResize) root.removeEventListener('resize', W.onFloatResize);
       if (W.onDocKey) document.removeEventListener('keydown', W.onDocKey, true);
+      if (W.onFullTab) { root.removeEventListener('keydown', W.onFullTab, true); W.onFullTab = null; }
+      if (W.fullFocusEnd) { W.fullFocusEnd.remove(); W.fullFocusEnd = null; }
+      if (W.onFullFocusIn) document.removeEventListener('focusin', W.onFullFocusIn, true);
       if (W.onStageResize) root.removeEventListener('resize', W.onStageResize);
       unwatchComposer(W);
       stopStageInline(W);
@@ -3621,6 +5434,7 @@
       W.grandfathered = false;
       if (floatW === W) floatW = null;
       cards.delete(W.key);
+      syncTopStageCard();
       maybeRemoveStage();
       if (ph && ph.isConnected) {
         if (o.revoked || o.reason === 'revoked' || o.fromTeardown) {
@@ -3636,11 +5450,11 @@
           ph.remove();
         }
       }
-      paintPin();
       if (!o.silent) notifyRuntimes();
       return true;
     }
     async function openRuntime(mid, opts) {
+      cancelDeferredFocusRestore();
       const o = opts || {};
       const id = posInt(Number(mid));
       if (!id) return { ok: false, reason: 'invalid_id' };
@@ -3651,13 +5465,13 @@
         return { ok: false, reason: 'ended' };
       }
       if (existing && existing.staged) {
-        if (existing.minimized) restoreRuntime(id, { focus: o.focus });
+        if (existing.minimized) restoreRuntime(id, { focus: o.focus, skipAnim: o.skipAnim });
         else focusRuntime(existing);
         return { ok: true, reused: true, key: k };
       }
       if (existing && existing.remote) return { ok: false, reason: 'remote_not_supported' };
       if (existing && cardLiveConnected(existing)) {
-        float(existing);
+        float(existing, Object.assign({}, o, { animateEnter: !o.skipAnim }));
         const chooser = !existing.staged && reservedPersistentCount(id) >= persistentCap();
         return { ok: !!existing.staged, promoted: !!existing.staged, chooser, key: k };
       }
@@ -3686,7 +5500,7 @@
         }
         if (token.ended) return { ok: false, reason: 'ended' };
         if (staleLaunch()) return { ok: false, reason: 'cancelled' };
-        if (!st || st.ended) return { ok: false, reason: 'ended' };
+        if (!st || (st.mode !== 'static' && st.ended)) return { ok: false, reason: 'ended' };
         let convId = posInt(o.convId) || posInt(st.conversation_id) || null;
         if (!convId) {
           try {
@@ -3710,13 +5524,13 @@
           return { ok: false, reason: 'ended' };
         }
         if (raced && raced.staged) {
-          if (raced.minimized) restoreRuntime(id);
+          if (raced.minimized) restoreRuntime(id, { skipAnim: o.skipAnim });
           else focusRuntime(raced);
           return { ok: true, reused: true, key: k };
         }
         if (raced && cardLiveConnected(raced)) {
           if (pendingLaunches.get(id) === token) pendingLaunches.delete(id);
-          float(raced);
+          float(raced, Object.assign({}, o, { animateEnter: !o.skipAnim }));
           const chooser = !raced.staged && reservedPersistentCount(id) >= persistentCap();
           return { ok: !!raced.staged, promoted: !!raced.staged, chooser, key: k };
         }
@@ -3735,8 +5549,11 @@
             rev: st.rev || 0,
             bundle_sha256: st.bundle_sha256,
             title: st.title || o.title || ('Widget #' + id),
+            custom_name: 'custom_name' in st ? (st.custom_name || null) : null,
+            display_name: st.display_name || st.custom_name || st.title || o.title || ('Widget #' + id),
+            can_rename: Boolean(st.can_rename),
             summary: st.summary || '',
-            ended: !!st.ended,
+            ended: st.mode === 'static' ? false : !!st.ended,
             height_hint: st.height_hint || 280,
             has_private: st.private != null,
             has_audio: !!st.has_audio,
@@ -3750,6 +5567,7 @@
             allow_collab_with_bot: st.allow_collab_with_bot,
           },
         };
+        const narrow = isNarrowPhone();
         const W = {
           key: k,
           scope: 'local',
@@ -3760,11 +5578,11 @@
           remote: false,
           want: true,
           staged: true,
-          floating: true,
+          floating: !narrow,
           minimized: false,
           grandfathered: false,
           launchedAt: Date.now() + Math.random(),
-          dockMode: host.isPhone(),
+          dockMode: !narrow && host.isPhone(),
           dockMin: false,
           sha: m.widget.bundle_sha256,
           shaAhead: false,
@@ -3774,16 +5592,26 @@
           summaryUnknown: false,
           state: st,
           updatedAt: st.updated_at,
-          runtimeId: { org: curOrgKey(), principal: bannerViewer(), sessionGen: sess0, mid: id },
+          runtimeId: { org: curOrgKey(), principal: viewerIdNow(), sessionGen: sess0, mid: id },
         };
         W.api = (method, path, body) => host.api(method, path, body);
         if (token.ended) return { ok: false, reason: 'ended' };
         if (staleLaunch()) return { ok: false, reason: 'cancelled' };
         applyBotMeta(W, null, m.widget);
+        syncMediaManifest(W, st.media_ids, st.media, st.rev);
         cards.set(k, W);
         W.card = build(W);
         W.card._lw = W;
-        W.floatRect = floatRect && visibleStagedCards().length === 1 ? clampRect(floatRect) : cascadeRect(W);
+        W.floatRect = initialFloatRect(W);
+        if (narrow) {
+          W.card.classList.add('is-staged');
+          ensureStage().append(W.card);
+          if (audioMod) audioMod.attachCard(W);
+          paint(W);
+          expand(W, { triggerEl: o.triggerEl, focus: o.focus !== false });
+          ensureConvPins(convId);
+          return { ok: true, key: k };
+        }
         W.card.classList.add('is-staged', 'is-floating');
         W.card.classList.toggle('is-dock', W.dockMode);
         ensureStage().append(W.card);
@@ -3795,8 +5623,10 @@
         fit(W, true);
         paint(W);
         paintDockBtn(W);
+        if (!o.skipAnim && !W.dockMode) playFloatEnter(W);
         makeRoom(W, true);
         load(W);
+        ensureConvPins(convId);
         return { ok: true, key: k };
       } finally {
         if (pendingLaunches.get(id) === token) {
@@ -3807,83 +5637,592 @@
     }
     function onViewportBreakpoint() {
       const nowPhone = host.isPhone();
-      if (nowPhone === lastPhone) return;
+      const nowNarrow = isNarrowPhone();
+      if (nowPhone === lastPhone && nowNarrow === lastNarrow) return;
+      const wasPhone = lastPhone;
+      const wasNarrow = lastNarrow;
       lastPhone = nowPhone;
+      lastNarrow = nowNarrow;
       const all = stagedCards();
       for (const W of all) if (W.stopTrack) W.stopTrack(true);
-      if (nowPhone) {
+      if (nowNarrow && !wasNarrow) {
+        if (floatW && !floatW.staged) dock(floatW, false);
         const vis = visibleStagedCards().sort((a, b) => (b.lastFocusedAt || 0) - (a.lastFocusedAt || 0));
-        for (let i = 1; i < vis.length; i++) minimizeRuntime(vis[i], { auto: true });
-        if (vis[0]) { switchMode(vis[0]); placeFloat(vis[0]); }
+        for (let i = 1; i < vis.length; i++) minimizeRuntime(vis[i], { auto: true, skipAnim: true });
+        if (vis[0]) {
+          if (vis[0].floating && !vis[0].expanded) {
+            vis[0].autoPromotedFull = true;
+            expand(vis[0], { focus: !!(vis[0].card && vis[0].card.contains(document.activeElement)) });
+          } else if (vis[0].expanded) {
+            fit(vis[0], true);
+          }
+        }
         const byFocus = all.slice().sort((a, b) => (b.lastFocusedAt || 0) - (a.lastFocusedAt || 0));
         const pCap = persistentCap();
         for (let i = 0; i < byFocus.length; i++) byFocus[i].grandfathered = i >= pCap;
         trimInlineToCap();
-      } else {
+        for (const W of cards.values()) {
+          if (!W.staged && !W.expanded && W.card) {
+            const ae = document.activeElement;
+            const inHiddenAudio = !!(W.audioHost && ae && W.audioHost.contains(ae));
+            const inPreviewFrame = !!(W.frame && ae === W.frame);
+            syncInlinePreview(W);
+            if ((inHiddenAudio || inPreviewFrame) && W.showAllBtn && isFocusableVisible(W.showAllBtn)) {
+              W.showAllBtn.focus({ preventScroll: true });
+            } else if (inHiddenAudio || inPreviewFrame) {
+              W.moreBtn?.focus({ preventScroll: true });
+            }
+          }
+        }
+      } else if (!nowNarrow && wasNarrow) {
         for (const W of all) {
           W.grandfathered = false;
-          if (W.floating && !W.minimized) { switchMode(W); placeFloat(W); }
+          if (W.expanded && W.autoPromotedFull) {
+            exitFullLayer(W);
+            W.returnToStage = false;
+            W.floating = true;
+            W.dockMode = nowPhone;
+            W.dockMin = false;
+            W.card.classList.add('is-floating');
+            W.card.classList.toggle('is-dock', W.dockMode);
+            paint(W);
+            paintDockBtn(W);
+            bindFloatListeners(W);
+            watchComposer(W);
+            focusRuntime(W);
+            placeFloat(W);
+            fit(W, true);
+            postViewport(W);
+          } else if (W.expanded) {
+            W.returnToStage = true;
+            fit(W, true);
+            postViewport(W);
+          } else if (W.floating && !W.minimized) {
+            switchMode(W);
+            placeFloat(W);
+          }
         }
         for (const W of cards.values()) {
-          if (!W.staged && !W.frame && !W.loading && !W.failed && W.want && !collapsed.has(W.key) && cardLiveConnected(W) && inView(W)) {
+          if (!W.staged && W.card) {
+            syncInlinePreview(W);
+            if (audioMod && W.audioHost) audioMod.syncPlayer(W);
+          }
+          if (!nowPhone && !W.staged && !W.frame && !W.loading && !W.failed && W.want && !collapsed.has(W.key) && cardLiveConnected(W) && inView(W)) {
             load(W);
           }
         }
+      } else if (nowPhone !== wasPhone) {
+        if (nowPhone) {
+          const vis = visibleStagedCards().sort((a, b) => (b.lastFocusedAt || 0) - (a.lastFocusedAt || 0));
+          for (let i = 1; i < vis.length; i++) minimizeRuntime(vis[i], { auto: true });
+          if (vis[0] && vis[0].floating && !vis[0].expanded) { switchMode(vis[0]); placeFloat(vis[0]); }
+          const byFocus = all.slice().sort((a, b) => (b.lastFocusedAt || 0) - (a.lastFocusedAt || 0));
+          const pCap = persistentCap();
+          for (let i = 0; i < byFocus.length; i++) byFocus[i].grandfathered = i >= pCap;
+          trimInlineToCap();
+        } else {
+          for (const W of all) {
+            W.grandfathered = false;
+            if (W.floating && !W.minimized) { switchMode(W); placeFloat(W); }
+          }
+          for (const W of cards.values()) {
+            if (!W.staged && !W.frame && !W.loading && !W.failed && W.want && !collapsed.has(W.key) && cardLiveConnected(W) && inView(W)) {
+              load(W);
+            }
+          }
+        }
       }
+      for (const W of cards.values()) if (W.card) {
+        syncInlinePreview(W);
+        syncHeaderChrome(W);
+        syncFullFocusEnd(W);
+        if (nowNarrow !== wasNarrow && W.expanded) fit(W, true);
+      }
+      syncTopStageCard();
       notifyRuntimes();
     }
     root.addEventListener('resize', onViewportBreakpoint);
+    if (mqNarrowPhone && typeof mqNarrowPhone.addEventListener === 'function') mqNarrowPhone.addEventListener('change', onViewportBreakpoint);
+    for (const evName of ['pointerdown', 'keydown']) {
+      document.addEventListener(evName, () => { if (pendingFocusRaf) cancelDeferredFocusRestore(); }, true);
+    }
+
+    const pinFetches = new Map();
+    function canPinIn(cid) {
+      if (cid == null) return false;
+      if (typeof host.pins === 'function') return !!host.pins('can', cid);
+      return typeof host.canPin === 'function' && !!host.canPin(cid);
+    }
+    function isConvReadOnlyIn(cid) {
+      if (typeof host.pins === 'function') return !!host.pins('ro', cid);
+      return typeof host.convReadOnly === 'function' && !!host.convReadOnly(cid);
+    }
+    function pinsEntryOf(cid) {
+      if (cid == null) return null;
+      if (typeof host.pins === 'function') return host.pins('get', cid);
+      return typeof host.pinsOf === 'function' ? host.pinsOf(cid) : null;
+    }
+    function isMsgPinnedIn(mid, cid) {
+      if (typeof host.isPinned === 'function') return !!host.isPinned(mid, cid);
+      const e = pinsEntryOf(cid);
+      return !!(e && Array.isArray(e.pins) && e.pins.some((p) => Number(p.message_id) === Number(mid)));
+    }
+    function isPinsAtCapIn(cid) {
+      if (typeof host.pinAtCap === 'function') return !!host.pinAtCap(cid);
+      const e = pinsEntryOf(cid);
+      return !!(e && Array.isArray(e.pins) && e.pins.length >= (Number(e.limit) > 0 ? Number(e.limit) : 20));
+    }
+    function hasCachedPins(cid) {
+      if (typeof host.hasPins === 'function') return !!host.hasPins(cid);
+      return (typeof host.pins === 'function' || typeof host.pinsOf === 'function') ? !!pinsEntryOf(cid) : true;
+    }
+    function setMsgPinnedIn(mid, on, cid) {
+      if (typeof host.pins === 'function') host.pins('set', cid, mid, on);
+      else if (typeof host.setPinned === 'function') host.setPinned(mid, on, cid);
+    }
+    function ensureConvPins(cid) {
+      const id = posInt(cid);
+      if (!id || (typeof host.isGuest === 'function' && host.isGuest())) return Promise.resolve(false);
+      if (hasCachedPins(id)) return Promise.resolve(true);
+      if (pinFetches.has(id)) return pinFetches.get(id);
+      const sess0 = curSessionGen(), acct0 = curAccountGen();
+      const p = host.api('GET', `/api/v1/conversations/${id}/pins`).then((r) => {
+        if (curSessionGen() !== sess0 || curAccountGen() !== acct0) return false;
+        if (r) {
+          if (typeof host.pins === 'function') host.pins('put', id, r);
+          else if (typeof host.cachePins === 'function') host.cachePins(id, r);
+        }
+        return true;
+      }, () => false).finally(() => { if (pinFetches.get(id) === p) pinFetches.delete(id); });
+      pinFetches.set(id, p);
+      return p;
+    }
+
+    function canRenameWidget(W) {
+      if (!W || W.scope !== 'local' || W.remote) return false;
+      if (typeof host.isGuest === 'function' && host.isGuest()) return false;
+      const cid = convOf(W);
+      if (isConvReadOnlyIn(cid)) return false;
+      if (W.state && 'can_rename' in W.state) return Boolean(W.state.can_rename);
+      return Boolean(W.m && W.m.widget && W.m.widget.can_rename);
+    }
+
+    function positionViewportMenu(menu, rectOrPt, preferRight) {
+      const vw = root.innerWidth || document.documentElement.clientWidth || 1024;
+      const vh = root.innerHeight || document.documentElement.clientHeight || 768;
+      const pad = 8;
+      menu.style.maxHeight = Math.max(120, vh - pad * 2) + 'px';
+      const w = Math.min(menu.offsetWidth || 240, vw - pad * 2);
+      const h = Math.min(menu.offsetHeight || 160, vh - pad * 2);
+      let left, top;
+      if (rectOrPt && typeof rectOrPt.bottom === 'number') {
+        left = preferRight ? (rectOrPt.right - w) : rectOrPt.left;
+        const spaceBelow = vh - rectOrPt.bottom - pad - 4;
+        const spaceAbove = rectOrPt.top - pad - 4;
+        if (spaceBelow >= h || spaceBelow >= spaceAbove) {
+          top = rectOrPt.bottom + 4;
+        } else {
+          top = rectOrPt.top - h - 4;
+        }
+      } else {
+        const px = rectOrPt && Number.isFinite(rectOrPt.x) ? rectOrPt.x : pad;
+        const py = rectOrPt && Number.isFinite(rectOrPt.y) ? rectOrPt.y : pad;
+        left = px;
+        top = py;
+      }
+      left = Math.max(pad, Math.min(left, vw - w - pad));
+      top = Math.max(pad, Math.min(top, vh - h - pad));
+      menu.style.left = Math.round(left) + 'px';
+      menu.style.top = Math.round(top) + 'px';
+    }
 
     function openMore(W, anchor) {
+      cancelDeferredFocusRestore();
       closeMenus();
+      closeLiveListMenu(false);
       // R2 (#3136): the item goes with the menu, so the keyboard returns to More first (inside the card: Escape still docks).
-      const item = (label, fn) => el('button', { type: 'button', role: 'menuitem', class: 'ctx-item', onclick: () => {
-        closeMenus();
-        if (anchor && anchor.isConnected) anchor.focus({ preventScroll: true });
-        fn();
-      } }, label);
+      const item = (iconName, label, fn, opts) => {
+        const o = opts || {};
+        const cls = 'ctx-item' + (o.danger ? ' is-danger' : '') + (o.active ? ' is-active' : '');
+        const iconSpan = el('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, ico(iconName, 15));
+        const labelSpan = el('span', { class: 'ctx-label', text: label });
+        if (o.disabled) {
+          return el('span', { class: 'ctx-disabled-tip', 'data-tip': o.tip || null },
+            el('button', { type: 'button', role: 'menuitem', class: cls, disabled: true,
+              'aria-disabled': 'true', 'aria-label': o.tip ? `${label}. ${o.tip}` : label }, iconSpan, labelSpan));
+        }
+        return el('button', { type: 'button', role: 'menuitem', class: cls, 'data-lw-act': o.act || null, onclick: () => {
+          closeMenus();
+          if (anchor && anchor.isConnected) anchor.focus({ preventScroll: true });
+          fn();
+        } }, iconSpan, labelSpan);
+      };
+      const cid = convOf(W);
       const atriumOk = W.scope === 'local' && !W.remote && typeof host.atrium === 'function' && host.atrium('can');
       const inAtrium = atriumOk && !!host.atrium('pin', W.mid);
-      const menu = el('div', { class: 'lw-menu', role: 'menu' },
-        host.isPhone() || W.floating ? item('Reload widget', () => reload(W)) : null,
-        host.isPhone() && !W.floating ? item(collapsed.has(W.key) ? 'Expand widget' : 'Collapse widget', () => toggleCollapse(W)) : null,
-        W.staged && !W.minimized ? item('Minimize', () => minimizeRuntime(W)) : null,
-        W.staged && convOf(W) && (!W.placeholder || !W.placeholder.isConnected) && typeof host.jump === 'function'
-          ? item('Jump to chat', () => host.jump(W.mid, convOf(W))) : null,
-        item(W.text.hidden ? 'View as text' : 'Hide text', () => toggleText(W)),
-        bannerable(W) ? item(bannerGet(convOf(W)) === W.mid ? 'Unpin from banner' : 'Pin to banner', () => toggleBanner(W)) : null,
+      const buildPinItem = (loadingPins) => {
+        const canPinMsg = W.scope === 'local' && !W.remote && cid != null && canPinIn(cid);
+        if (!canPinMsg) return null;
+        if (loadingPins) return item('pin', 'Pin message', null, { disabled: true, tip: 'Checking pins…' });
+        const isMsgPinned = isMsgPinnedIn(W.mid, cid);
+        const pinAtCap = !isMsgPinned && isPinsAtCapIn(cid);
+        return pinAtCap
+          ? item('pin', 'Pin message', null, { disabled: true, tip: '20 messages are pinned here. Unpin one first.' })
+          : item('pin', isMsgPinned ? 'Unpin message' : 'Pin message', () => setMsgPinnedIn(W.mid, !isMsgPinned, cid), { active: isMsgPinned });
+      };
+      const needPinFetch = W.scope === 'local' && !W.remote && cid != null
+        && !(typeof host.isGuest === 'function' && host.isGuest())
+        && !hasCachedPins(cid);
+      let pinNode = buildPinItem(needPinFetch);
+
+      const phone = host.isPhone();
+      const narrow = isNarrowPhone();
+      const hasAnchor = !!(W.placeholder && W.placeholder.isConnected);
+      const canDockInChat = (W.floating && !W.dockMode && (!W.staged || hasAnchor))
+        || (W.expanded && W.returnToStage && W.staged && hasAnchor);
+      const viewGroup = narrow ? [
+        W.expanded && (W.staged || canStage(W)) ? item('minimize', 'Minimize', () => minimizeFromFullView(W), { act: 'minimize' }) : null,
+        item('reload', 'Reload widget', () => reload(W)),
+        !W.floating && !W.expanded ? item(collapsed.has(W.key) ? 'open' : 'collapse',
+          collapsed.has(W.key) ? 'Expand widget' : 'Collapse widget', () => toggleCollapse(W)) : null,
+        W.staged && cid && !hasAnchor && typeof host.jump === 'function'
+          ? item('route', 'Jump to chat', () => host.jump(W.mid, cid)) : null,
+        item('text', W.text.hidden ? 'View as text' : 'Hide text', () => toggleText(W)),
+      ].filter(Boolean) : phone ? [
+        !W.floating && !W.expanded && W.floatBtn && !W.floatBtn.hidden && !W.floatBtn.offsetWidth
+          ? item('float', 'Dock at the top', () => toggleFloat(W), { act: 'float' }) : null,
+        W.floating && !W.expanded && !collapsed.has(W.key)
+          ? item('expand', 'Open full view', () => expand(W), { act: 'expand' }) : null,
+        W.expanded && W.returnToStage && W.staged
+          ? item('expand', 'Exit full view', () => collapseFull(W), { act: 'unexpand' }) : null,
+        W.expanded && !W.returnToStage && !W.staged && !isEnded(W)
+          ? item('float', 'Dock at the top', () => { collapseFull(W, false); float(W); }, { act: 'float' }) : null,
+        W.expanded && W.returnToStage && W.staged && hasAnchor
+          ? item('dock', 'Put back in the chat', () => { collapseFull(W, false); dock(W); }, { act: 'dock' }) : null,
+        item('reload', 'Reload widget', () => reload(W)),
+        !W.floating && !W.expanded ? item(collapsed.has(W.key) ? 'open' : 'collapse',
+          collapsed.has(W.key) ? 'Expand widget' : 'Collapse widget', () => toggleCollapse(W)) : null,
+        W.staged && !W.minimized ? item('minimize', 'Minimize', () => minimizeRuntime(W)) : null,
+        W.staged && cid && !hasAnchor && typeof host.jump === 'function'
+          ? item('route', 'Jump to chat', () => host.jump(W.mid, cid)) : null,
+        item('text', W.text.hidden ? 'View as text' : 'Hide text', () => toggleText(W)),
+      ].filter(Boolean) : [
+        W.expanded
+          ? item('expand', 'Exit full view', () => collapseFull(W), { act: 'unexpand' })
+          : (!collapsed.has(W.key) ? item('expand', 'Open full view', () => expand(W), { act: 'expand' }) : null),
+        canDockInChat
+          ? item('dock', 'Dock in chat', () => { if (W.expanded) collapseFull(W, false); dock(W); }, { act: 'dock' }) : null,
+        !W.floating && !W.expanded && !isEnded(W)
+          ? item('float', 'Float widget', () => toggleFloat(W), { act: 'float' }) : null,
+        W.staged && !W.minimized ? item('minimize', 'Minimize', () => minimizeRuntime(W), { act: 'minimize' }) : null,
+        item('reload', 'Reload widget', () => reload(W), { act: 'reload' }),
+        W.staged && cid && !hasAnchor && typeof host.jump === 'function'
+          ? item('route', 'Jump to chat', () => host.jump(W.mid, cid)) : null,
+        item('text', W.text.hidden ? 'View as text' : 'Hide text', () => toggleText(W)),
+      ].filter(Boolean);
+
+      const organizeGroup = [
+        pinNode,
         atriumOk && (inAtrium || !isEnded(W))
-          ? item(inAtrium ? 'Remove from Atrium' : 'Pin to Atrium', () => host.atrium('act', inAtrium ? 'unpin' : 'pin', {
+          ? item('atrium', inAtrium ? 'Remove from Atrium' : 'Pin to Atrium', () => host.atrium('act', inAtrium ? 'unpin' : 'pin', {
             mid: W.mid,
-            convId: convOf(W),
-            title: (W.state && W.state.title) || W.m.widget.title,
+            convId: cid,
+            title: widgetDisplayName(W) || widgetAuthoredTitle(W),
             isGuestAuthor: Boolean((W.state && 'is_guest_author' in W.state) ? W.state.is_guest_author : W.m.widget.is_guest_author),
             anchor,
-          })) : null,
-        // Task #366: the Home Owner or controller manages who may edit; History for anyone the server lets read it.
-        canManageCollab(W) ? item('Collaborators…', () => openCollaborators(W)) : null,
-        W.state && W.state.can_view_audit ? item('History', () => openHistory(W)) : null,
-        canManageBot(W) ? item('Widget Bot…', () => openBot(W)) : null,
-        hasWidgetAudio(W) ? item('Audio on this device', () => openAudioStorage(W)) : null,
-        item('Copy link', () => host.copyText('#' + W.mid)),
-        W.staged ? item('Close widget', () => closeRuntime(W.mid)) : null);
+          }), { danger: inAtrium }) : null,
+        canRenameWidget(W) ? item('rename', 'Rename…', () => openRename(W)) : null,
+        item('link', 'Copy link', () => host.copyText('#' + W.mid)),
+      ].filter(Boolean);
+
+      const manageGroup = [
+        canManageCollab(W) ? item('users', 'Collaborators…', () => openCollaborators(W)) : null,
+        W.state && W.state.can_view_audit ? item('clock', 'History', () => openHistory(W)) : null,
+        canManageBot(W) ? item('bot', 'Widget Bot…', () => openBot(W)) : null,
+        W.embeddedAudioId && audioMod?.canEmbedPlayer(W)
+          ? item('audio', W.showPlayer ? 'Hide Lyra player' : 'Show Lyra player', () => {
+            W.showPlayer = !W.showPlayer;
+            audioMod.syncPlayer(W);
+          }) : null,
+        hasWidgetAudio(W) ? item('audio', 'Audio on this device', () => openAudioStorage(W)) : null,
+      ].filter(Boolean);
+
+      const closeGroup = [
+        W.staged ? item('close', 'Close widget', () => closeRuntime(W.mid), { danger: true }) : null,
+      ].filter(Boolean);
+
+      const groups = [viewGroup, organizeGroup, manageGroup, closeGroup].filter((g) => g.length);
+      const children = [];
+      groups.forEach((g, idx) => {
+        if (idx > 0) children.push(el('div', { class: 'ctx-sep', role: 'separator' }));
+        children.push(...g);
+      });
+
+      const menu = el('div', { class: 'lw-menu ctx-menu', role: 'menu', 'aria-label': 'Widget actions' }, children);
+      activeMenuW = W;
+      activeMenuAnchor = anchor || null;
+      if (activeMenuAnchor && activeMenuAnchor.setAttribute) activeMenuAnchor.setAttribute('aria-expanded', 'true');
       W.card.append(menu);
-      W.card.classList.add('has-menu');              // R3: a short card (the collapsed phone dock) never clips its menu
+      W.card.classList.add('has-menu');
+      const useTop = typeof menu.showPopover === 'function';
+      if (useTop) {
+        menu.popover = 'manual';
+        menu.classList.add('is-top');
+        menu.showPopover();
+      }
       const r = anchor.getBoundingClientRect(), c = W.card.getBoundingClientRect();
       const rawScale = W.card.offsetWidth > 0 ? (c.width / W.card.offsetWidth) : 1;
-      const scale = rawScale > 0.05 ? rawScale : 1;
-      menu.style.top = Math.round((r.bottom - c.top) / scale + 4) + 'px';
-      menu.style.right = Math.round((c.right - r.right) / scale) + 'px';
-      menu.querySelector('button').focus();
+      const scale = useTop ? 1 : (rawScale > 0.05 ? rawScale : 1);
+      const vw = root.innerWidth || document.documentElement.clientWidth || 1024;
+      const vh = root.innerHeight || document.documentElement.clientHeight || 768;
+      const pad = 8;
+      const spaceBelow = vh - r.bottom - pad - 4;
+      const spaceAbove = r.top - pad - 4;
+      const naturalH = menu.scrollHeight || menu.offsetHeight || 200;
+      const flipUp = spaceBelow < naturalH && spaceAbove > spaceBelow;
+      const availH = Math.max(120, Math.floor((flipUp ? spaceAbove : spaceBelow) / scale));
+      menu.style.maxHeight = availH + 'px';
+      const renderedH = Math.min(naturalH, availH) * scale;
+      let topPx = flipUp ? (r.top - 4 - renderedH) : (r.bottom + 4);
+      topPx = Math.max(pad, Math.min(topPx, vh - renderedH - pad));
+      const leftAligned = !!(anchor && anchor.parentNode === W.head);
+      const menuW = (menu.offsetWidth || 210) * scale;
+      if (leftAligned) {
+        let leftEdge = r.left;
+        if (leftEdge + menuW > vw - pad) leftEdge = Math.max(pad, vw - pad - menuW);
+        if (leftEdge < pad) leftEdge = pad;
+        if (useTop) {
+          menu.style.top = Math.round(topPx) + 'px';
+          menu.style.left = Math.round(leftEdge) + 'px';
+        } else {
+          menu.style.top = Math.round((topPx - c.top) / scale) + 'px';
+          menu.style.left = Math.round((leftEdge - c.left) / scale) + 'px';
+        }
+      } else {
+        let rightEdge = r.right;
+        if (rightEdge - menuW < pad) rightEdge = Math.min(vw - pad, pad + menuW);
+        if (rightEdge > vw - pad) rightEdge = vw - pad;
+        if (useTop) {
+          menu.style.top = Math.round(topPx) + 'px';
+          menu.style.left = Math.round(Math.max(pad, rightEdge - menuW)) + 'px';
+        } else {
+          menu.style.top = Math.round((topPx - c.top) / scale) + 'px';
+          menu.style.right = Math.round((c.right - rightEdge) / scale) + 'px';
+        }
+      }
+      const scrollHosts = [...new Set([
+        W.card.closest('#messages, .ext-messages, .lw-stage'),
+        W.inlineAnchor && W.inlineAnchor.closest('#messages, .ext-messages'),
+        W.placeholder && W.placeholder.closest('#messages, .ext-messages'),
+      ].filter(Boolean))];
+      const restoreMenuFocus = (preferDock) => {
+        if (!W.card || !W.card.isConnected) return;
+        const canFloat = !!(preferDock && W.floatBtn && !W.floatBtn.hidden && W.floatBtn.getClientRects().length);
+        const target = canFloat ? W.floatBtn
+          : (anchor && anchor.isConnected && !anchor.hidden && anchor.getClientRects().length ? anchor
+            : (W.moreBtn && W.moreBtn.isConnected && !W.moreBtn.hidden && W.moreBtn.getClientRects().length ? W.moreBtn : W.expandBtn));
+        if (!target || !target.isConnected) return;
+        target.focus({ preventScroll: true });
+        requestAnimationFrame(() => {
+          if (target.isConnected && document.activeElement === document.body) target.focus({ preventScroll: true });
+        });
+      };
+      const onDrop = (ev) => {
+        if (ev && ev.type === 'wheel' && menu.contains(ev.target)) return;
+        const ae = document.activeElement;
+        const hadFocus = menu.contains(ae);
+        const dockFocused = !!(hadFocus && ae && ae.closest && ae.closest('[data-lw-act="float"]'));
+        closeMenus();
+        if (hadFocus) restoreMenuFocus(ev && ev.type === 'resize' && dockFocused);
+      };
+      root.addEventListener('resize', onDrop);
+      for (const sh of scrollHosts) sh.addEventListener('wheel', onDrop, { passive: true });
+      activeMenuCleanup = () => {
+        root.removeEventListener('resize', onDrop);
+        for (const sh of scrollHosts) sh.removeEventListener('wheel', onDrop);
+      };
+      const firstBtn = menu.querySelector('button:not(:disabled)');
+      if (firstBtn) firstBtn.focus({ preventScroll: true });
       menu.addEventListener('keydown', (ev) => {
-        const items = Array.from(menu.querySelectorAll('button'));
+        const items = Array.from(menu.querySelectorAll('button:not(:disabled)'));
+        if (!items.length) return;
         const i = items.indexOf(document.activeElement);
         if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
           ev.preventDefault();
-          items[(i + (ev.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length].focus();
-        } else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeMenus(); anchor.focus(); }
+          const next = i < 0 ? 0 : (i + (ev.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
+          items[next].focus();
+        } else if (ev.key === 'Home') {
+          ev.preventDefault(); items[0].focus();
+        } else if (ev.key === 'End') {
+          ev.preventDefault(); items[items.length - 1].focus();
+        } else if (ev.key === 'Escape') {
+          ev.preventDefault(); ev.stopPropagation(); closeMenus();
+          if (anchor && anchor.isConnected) anchor.focus({ preventScroll: true });
+        }
       });
       setTimeout(() => document.addEventListener('pointerdown', closeOnOutside, true), 0);
+      if (needPinFetch) {
+        ensureConvPins(cid).then((ok) => {
+          if (!ok || activeMenuW !== W || !menu.isConnected) return;
+          const nextPin = buildPinItem(false);
+          const hadFocus = !!(pinNode && pinNode.contains(document.activeElement));
+          if (pinNode && pinNode.isConnected) {
+            if (nextPin) pinNode.replaceWith(nextPin);
+            else pinNode.remove();
+          } else if (nextPin) {
+            const firstOrg = organizeGroup.find((n) => n && n.isConnected);
+            if (firstOrg) firstOrg.before(nextPin);
+            else menu.append(nextPin);
+          }
+          pinNode = nextPin;
+          if (hadFocus) {
+            const target = (pinNode && pinNode.matches('button:not(:disabled)') ? pinNode : null)
+              || menu.querySelector('button:not(:disabled)');
+            if (target) target.focus({ preventScroll: true });
+          }
+        });
+      }
+    }
+
+    function openRename(W) {
+      if (!canRenameWidget(W)) return;
+      const authored = widgetAuthoredTitle(W);
+      const expectedName = widgetCustomName(W);
+      const sub = authored
+        ? `Unique across Lyra. Original title: "${authored}".`
+        : 'Unique across Lyra. Shown in chat, pins, Atrium and Ctrl+K.';
+      const d = widgetDialog(W, 'Rename widget', sub, 'rename');
+      d.dlg.classList.add('lw-rename-dlg');
+      const inputId = 'lw-rename-in-' + dlgSerial;
+      const errId = 'lw-rename-err-' + dlgSerial;
+      const form = el('form', { class: 'lw-rename-form', novalidate: true });
+      const label = el('label', { class: 'lw-rename-label', for: inputId, text: 'Widget name' });
+      const input = el('input', {
+        type: 'text', id: inputId, class: 'lw-input lw-rename-input', maxlength: '80',
+        autocomplete: 'off', spellcheck: 'false',
+        placeholder: authored || 'Enter a unique widget name',
+        value: expectedName || '',
+      });
+      const count = el('span', { class: 'lw-rename-count tnum', text: `${(expectedName || '').length}/80` });
+      const meta = el('div', { class: 'lw-rename-meta' }, label, count);
+      const err = el('p', { id: errId, class: 'lw-dlg-err', role: 'alert', hidden: true });
+      form.append(meta, input, err);
+      d.body.append(form);
+
+      let busy = false;
+      const saveBtn = el('button', { type: 'submit', class: 'primary lw-rename-save ctl-face', text: 'Save' });
+      const cancelBtn = el('button', { type: 'button', class: 'quiet ctl-face', text: 'Cancel', onclick: () => d.dlg.close() });
+      const clearBtn = expectedName != null
+        ? el('button', { type: 'button', class: 'quiet lw-rename-clear ctl-face', text: 'Clear name' })
+        : null;
+      if (clearBtn) d.foot.append(clearBtn);
+      d.foot.append(cancelBtn, saveBtn);
+
+      const showErr = (msg) => {
+        err.textContent = msg;
+        err.hidden = false;
+        input.setAttribute('aria-invalid', 'true');
+        input.setAttribute('aria-describedby', errId);
+      };
+      const clearErr = () => {
+        err.textContent = '';
+        err.hidden = true;
+        input.removeAttribute('aria-invalid');
+        input.removeAttribute('aria-describedby');
+      };
+      const setBusy = (on) => {
+        busy = on;
+        input.disabled = on;
+        saveBtn.disabled = on;
+        saveBtn.setAttribute('aria-busy', on ? 'true' : 'false');
+        if (clearBtn) clearBtn.disabled = on;
+      };
+      const submitName = async (nextName) => {
+        if (busy) return;
+        clearErr();
+        if (nextName === expectedName) { d.dlg.close(); return; }
+        setBusy(true);
+        const sess0 = curSessionGen(), acct0 = curAccountGen();
+        try {
+          const res = await host.api('PUT', `/api/v1/messages/${W.mid}/widget/name`, {
+            name: nextName,
+            expected_name: expectedName,
+          });
+          if (curSessionGen() !== sess0 || curAccountGen() !== acct0) return;
+          const custom = res && 'custom_name' in res ? (res.custom_name || null) : nextName;
+          const shown = (res && res.display_name) || custom || authored;
+          const cur = liveCard(W.key) || W;
+          if (cur.m && cur.m.widget) {
+            cur.m.widget.custom_name = custom;
+            cur.m.widget.display_name = shown;
+          }
+          if (cur.state) {
+            cur.state = Object.assign({}, cur.state, { custom_name: custom, display_name: shown });
+          }
+          syncWidgetDisplayName(cur);
+          notifyRuntimes();
+          if (typeof host.onWidgetMetaChange === 'function') {
+            host.onWidgetMetaChange(convOf(cur), cur.mid, { custom_name: custom, display_name: shown, title: authored });
+          }
+          d.dlg.close();
+          showToast(cur, custom ? 'Widget renamed' : 'Custom name cleared');
+        } catch (e) {
+          if (curSessionGen() !== sess0 || curAccountGen() !== acct0) return;
+          setBusy(false);
+          const code = errorCode(e);
+          const msg = code === 'widget_name_taken'
+            ? (errorText(e, 'That widget name is already in use.'))
+            : code === 'widget_name_conflict'
+              ? (errorText(e, 'This widget was renamed elsewhere. Close and reopen Rename to refresh.'))
+              : errorText(e, 'Could not rename widget.');
+          showErr(msg);
+          input.focus({ preventScroll: true });
+          input.select();
+        }
+      };
+
+      input.addEventListener('input', () => {
+        count.textContent = `${input.value.length}/80`;
+        if (!err.hidden) clearErr();
+      });
+      form.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        const norm = input.value.trim().replace(/\s+/g, ' ');
+        if (!norm) {
+          showErr(expectedName != null ? 'Enter a widget name, or choose Clear name.' : 'Widget name cannot be empty.');
+          input.focus({ preventScroll: true });
+          return;
+        }
+        if (norm.length > 80) {
+          showErr('Widget name must be 80 characters or fewer.');
+          input.focus({ preventScroll: true });
+          return;
+        }
+        submitName(norm);
+      });
+      saveBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        form.requestSubmit();
+      });
+      if (clearBtn) {
+        clearBtn.addEventListener('click', () => submitName(null));
+      }
+      // Capture before app.js's global document Tab blocker so Tab / Shift+Tab reach Clear name, Cancel, Save & Close.
+      const onRenameTab = (ev) => {
+        if (!d.dlg.open || !d.dlg.isConnected) { root.removeEventListener('keydown', onRenameTab, true); return; }
+        if (ev.key !== 'Tab' || ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing || ev.keyCode === 229) return;
+        const stops = Array.from(d.dlg.querySelectorAll('button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])')).filter(visible);
+        if (!stops.length) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const cur = stops.indexOf(document.activeElement);
+        const next = cur < 0 ? (ev.shiftKey ? stops.length - 1 : 0) : (cur + (ev.shiftKey ? -1 : 1) + stops.length) % stops.length;
+        stops[next].focus({ preventScroll: true });
+      };
+      root.addEventListener('keydown', onRenameTab, true);
+      d.dlg.addEventListener('close', () => root.removeEventListener('keydown', onRenameTab, true), { once: true });
+      input.focus({ preventScroll: true });
+      input.select();
     }
     // ---- Task #366: Collaborators and History dialogs (native modal dialogs: focus stays inside, Escape closes) ----
     function canManageCollab(W) {
@@ -3905,7 +6244,7 @@
       const back = document.activeElement, key = W.key;
       const id = 'lw-dlg-' + (++dlgSerial);
       const dlg = el('dialog', { class: 'lw-dlg', 'aria-labelledby': id + '-t' });
-      const close = el('button', { type: 'button', class: 'lw-dlg-x', 'aria-label': 'Close', onclick: () => dlg.close() }, ico('close'));
+      const close = el('button', { type: 'button', class: 'lw-dlg-x ctl-face is-icon', 'aria-label': 'Close', onclick: () => dlg.close() }, ico('close'));
       const body = el('div', { class: 'lw-dlg-body' });
       const foot = el('div', { class: 'lw-dlg-foot' });
       dlg.append(el('div', { class: 'lw-dlg-head' },
@@ -3946,8 +6285,8 @@
       const key = W.key, mid = W.mid;
       let seq = 0, everyoneTouched = false;
       const err = el('p', { class: 'lw-dlg-err', role: 'alert', hidden: true });
-      const save = el('button', { type: 'button', class: 'primary', text: 'Save' });
-      const cancel = el('button', { type: 'button', class: 'quiet', text: 'Cancel', onclick: () => d.dlg.close() });
+      const save = el('button', { type: 'button', class: 'primary ctl-face', text: 'Save' });
+      const cancel = el('button', { type: 'button', class: 'quiet ctl-face', text: 'Cancel', onclick: () => d.dlg.close() });
       d.foot.append(err, cancel, save);
       let data = null, draftEveryone = false;
       const draft = new Map();                       // principal_id -> 'allow' | 'deny' | null (Default)
@@ -4054,11 +6393,11 @@
       const d = widgetDialog(W, 'History', 'State edits and collaborator changes, newest first.', 'hist');
       const key = W.key, mid = W.mid;
       const list = el('ol', { class: 'lw-hist-list', 'aria-label': 'Widget history' });
-      const more = el('button', { type: 'button', class: 'quiet lw-hist-more', text: 'Load more', hidden: true });
+      const more = el('button', { type: 'button', class: 'quiet lw-hist-more ctl-face', text: 'Load more', hidden: true });
       const err = el('p', { class: 'lw-dlg-err', role: 'alert', hidden: true });
       const empty = el('p', { class: 'lw-dlg-empty', text: 'Loading…' });
       d.body.append(empty, list, err);
-      d.foot.append(more, el('button', { type: 'button', class: 'quiet', text: 'Close', onclick: () => d.dlg.close() }));
+      d.foot.append(more, el('button', { type: 'button', class: 'quiet ctl-face', text: 'Close', onclick: () => d.dlg.close() }));
       let next = null, busy = false, count = 0, seq = 0;
       const collabLine = (x) => {
         const who = personName(liveCard(key) || W, x.person, x.principal_id);
@@ -4068,7 +6407,8 @@
         const li = el('li', { class: 'lw-hist-item' });
         const when = e.created_at ? new Date(Number(e.created_at) * 1000).toLocaleString('en-GB',
           { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
-        const kind = e.event_kind === 'collaborator_change' ? 'Collaborators' : 'State edit';
+        const isRename = e.event_kind === 'state_edit' && e.rev == null && Array.isArray(e.fields) && e.fields.includes('name');
+        const kind = e.event_kind === 'collaborator_change' ? 'Collaborators' : (isRename ? 'Renamed' : 'State edit');
         // Task #368: a bot's edit is the bot's, never its issuer's or the controller's.
         const isBot = e.actor_kind === 'bot' || !!(e.actor && e.actor.kind === 'bot');
         const who = isBot ? `${e.bot_label || (e.actor && (e.actor.label || e.actor.display_name)) || 'Widget Bot'} (bot)`
@@ -4091,7 +6431,8 @@
         } else {
           for (const f of fields.slice(0, 8)) {
             if (!(f in before) && !(f in after)) continue;
-            lines.append(el('li', { text: `${f}: ${f in before ? shortValue(before[f]) : '—'} → ${f in after ? shortValue(after[f]) : '—'}` }));
+            const fmtVal = (has, val) => (isRename && f === 'name' && (val == null || val === '')) ? 'Original title' : (has ? shortValue(val) : '—');
+            lines.append(el('li', { text: `${f}: ${fmtVal(f in before, before[f])} → ${fmtVal(f in after, after[f])}` }));
           }
         }
         if (lines.childElementCount) li.append(lines);
@@ -4152,8 +6493,8 @@
       const key = W.key, mid = W.mid;
       let seq = 0, data = null, busy = false, syncing = false, loadedSeq = -1, loading = false, loadingLife = -1;
       const err = el('p', { class: 'lw-dlg-err', role: 'alert', hidden: true });
-      const revoke = el('button', { type: 'button', class: 'danger lw-bot-revoke', text: 'Revoke bot', hidden: true });
-      const closeBtn = el('button', { type: 'button', class: 'quiet', text: 'Close', onclick: () => d.dlg.close() });
+      const revoke = el('button', { type: 'button', class: 'danger lw-bot-revoke ctl-face', text: 'Revoke bot', hidden: true });
+      const closeBtn = el('button', { type: 'button', class: 'quiet ctl-face', text: 'Close', onclick: () => d.dlg.close() });
       d.foot.append(err, revoke, closeBtn);
       const rescueFocus = () => {
         if (d.dlg.open && (revoke.hidden || revoke.disabled) && (document.activeElement === revoke || !d.dlg.contains(document.activeElement))) {
@@ -4277,22 +6618,433 @@
       load();
     }
 
-    function closeOnOutside(ev) { if (!ev.target.closest('.lw-menu')) closeMenus(); }
+    function closeOnOutside(ev) {
+      if (ev.target.closest('.lw-menu')) return;
+      if (activeMenuAnchor && activeMenuAnchor.contains(ev.target)) return;
+      closeMenus();
+    }
     function closeMenus() {
       document.removeEventListener('pointerdown', closeOnOutside, true);
-      for (const m of document.querySelectorAll('.lw-menu')) m.remove();
+      if (activeMenuCleanup) { activeMenuCleanup(); activeMenuCleanup = null; }
+      if (activeMenuAnchor && activeMenuAnchor.setAttribute) activeMenuAnchor.setAttribute('aria-expanded', 'false');
+      activeMenuAnchor = null;
+      activeMenuW = null;
+      for (const m of document.querySelectorAll('.lw-menu')) {
+        if (m.matches && m.matches(':popover-open')) { try { m.hidePopover(); } catch (_e) {} }
+        m.remove();
+      }
       for (const c of document.querySelectorAll('.lw-card.has-menu')) c.classList.remove('has-menu');
+    }
+
+    function liveRowTile(w, label) {
+      const pin = typeof host.atrium === 'function' ? host.atrium('icon', w.message_id) : null;
+      const LA = root.LyraAtrium;
+      const fallback = () => el('span', { class: 'lw-sub-tile is-default', 'aria-hidden': 'true' }, ico('widget', 13));
+      if (!pin || !LA || typeof LA.parseIconRef !== 'function') return fallback();
+      const info = LA.parseIconRef(pin.icon_ref, w.message_id, label, pin.icon_fit || null);
+      if (info && info.kind === 'custom' && typeof info.url === 'string') {
+        const img = el('img', { src: info.url, alt: '', decoding: 'async', draggable: 'false' });
+        const tile = el('span', { class: 'lw-sub-tile is-custom', 'aria-hidden': 'true' }, img);
+        img.addEventListener('error', () => { tile.replaceWith(fallback()); }, { once: true });
+        return tile;
+      }
+      const glyph = (LA.GLYPHS && LA.GLYPHS[info && info.glyph]) || (LA.GLYPHS && LA.GLYPHS.spark);
+      if (!glyph) return fallback();
+      const s = document.createElementNS(SVG, 'svg');
+      s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('width', '13'); s.setAttribute('height', '13');
+      s.setAttribute('fill', 'none'); s.setAttribute('stroke', 'currentColor');
+      s.setAttribute('stroke-width', '2.2'); s.setAttribute('stroke-linecap', 'round');
+      s.setAttribute('stroke-linejoin', 'round'); s.setAttribute('aria-hidden', 'true');
+      for (const [tag, attrs] of glyph) {
+        const n = document.createElementNS(SVG, tag);
+        for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+        s.append(n);
+      }
+      return el('span', { class: 'lw-sub-tile', 'data-tone': (info && info.tone) || 'graphite', 'aria-hidden': 'true' }, s);
+    }
+
+    function liveRowState(w) {
+      const rt = getRuntime(w.message_id);
+      if (w.ended) return { label: 'Ended', cls: 'ended' };
+      if (rt && rt.minimized) return { label: 'Minimized', cls: 'min' };
+      if (rt) return { label: 'Floating', cls: 'float' };
+      return { label: 'Live', cls: 'live' };
+    }
+
+    function positionSubmenu(menu, anchorEl, parentMenu) {
+      const vw = root.innerWidth || document.documentElement.clientWidth || 1024;
+      const vh = root.innerHeight || document.documentElement.clientHeight || 768;
+      const pad = 8;
+      const ar = anchorEl && anchorEl.getBoundingClientRect ? anchorEl.getBoundingClientRect() : { top: pad, left: pad, right: pad };
+      const pr = parentMenu && parentMenu.getBoundingClientRect ? parentMenu.getBoundingClientRect() : ar;
+      const w = menu.offsetWidth || 250;
+      const h = menu.offsetHeight || 120;
+      let left = pr.right - 2;
+      let side = 'right';
+      if (left + w + pad > vw) {
+        left = Math.max(pad, pr.left - w + 2);
+        side = 'left';
+      }
+      const top = Math.max(pad, Math.min(ar.top - 4, vh - h - pad));
+      menu.style.left = Math.round(left) + 'px';
+      menu.style.top = Math.round(top) + 'px';
+      menu.dataset.side = side;
+    }
+
+    function focusLiveListSubmenu() {
+      if (!liveMenu || !liveMenu.submenu || !liveMenu.el) return false;
+      liveMenu.focusOnLoad = true;
+      const target = liveMenu.el.querySelector('[role="menuitem"]:not([disabled]):not([aria-disabled="true"])')
+        || liveMenu.el.querySelector('[role="menuitem"]:not([disabled])');
+      if (target) { target.focus({ preventScroll: true }); return true; }
+      return false;
+    }
+
+    function closeLiveListMenu(restoreFocus) {
+      if (!liveMenu) return;
+      const m = liveMenu;
+      liveMenu = null;
+      if (m.abort) { try { m.abort.abort(); } catch (_e) {} }
+      if (m.onOutside) document.removeEventListener('pointerdown', m.onOutside, true);
+      if (m.onResize) root.removeEventListener('resize', m.onResize);
+      if (m.scrollBox && m.onWheel) m.scrollBox.removeEventListener('wheel', m.onWheel);
+      if (m.el) m.el.remove();
+      if (m.anchor && (m.submenu || (m.anchor.classList && m.anchor.classList.contains('conv-widgets-btn')))) {
+        m.anchor.setAttribute('aria-expanded', 'false');
+      }
+      if (restoreFocus && m.back && m.back.isConnected && typeof m.back.focus === 'function') {
+        m.back.focus({ preventScroll: true });
+      }
+    }
+
+    function openLiveListMenu(target, convId, opts) {
+      const cid = posInt(Number(convId));
+      if (!cid) return;
+      const o = opts || {};
+      const isSub = !!o.submenu;
+      const anchorEl = target instanceof Element ? target : (o.anchor instanceof Element ? o.anchor : null);
+      if (liveMenu && anchorEl && liveMenu.anchor === anchorEl && liveMenu.convId === cid && o.toggle) {
+        closeLiveListMenu(true);
+        return;
+      }
+      closeMenus();
+      closeLiveListMenu(false);
+      const back = o.triggerEl || anchorEl || (document.activeElement && document.activeElement !== document.body ? document.activeElement : null);
+      const box = host.messagesBox();
+      const menu = el('div', isSub
+        ? { id: 'lw-widgets-submenu', class: 'lw-live-menu ctx-menu is-submenu', role: 'menu', 'aria-label': 'Widgets in this chat', 'aria-busy': 'true' }
+        : { class: 'lw-live-menu ctx-menu', role: 'dialog', 'aria-label': 'Live widgets in this chat', tabindex: '-1' });
+      const headCount = el('span', { class: 'lw-live-count tnum muted' });
+      const head = el('div', { class: 'lw-live-head' }, el('span', { class: 'lw-live-title', text: 'Live widgets' }), headCount);
+      const body = el('div', { class: 'lw-live-body' }, el('p', { class: 'lw-live-empty', role: 'status', text: 'Loading live widgets…' }));
+      const foot = el('div', { class: 'lw-live-foot', hidden: true });
+      const setSubLoading = () => menu.replaceChildren(
+        el('button', { type: 'button', role: 'menuitem', class: 'ctx-item lw-sub-loading', 'aria-disabled': 'true' },
+          el('span', { class: 'lw-sub-spin', 'aria-hidden': 'true' }),
+          el('span', { text: 'Loading widgets…' })));
+      if (isSub) setSubLoading();
+      else menu.append(head, body, foot);
+      document.body.append(menu);
+
+      const m = liveMenu = {
+        el: menu, convId: cid, page: 1, totalPages: 1, totalCount: 0,
+        anchor: anchorEl, pt: anchorEl ? null : target, back,
+        submenu: isSub, focusOnLoad: !!o.focusOnLoad, parentMenu: o.parentMenu || null,
+        parentAnchor: o.parentAnchor || null, onCount: o.onCount || null,
+        onReturnToParent: o.onReturnToParent || null, onCloseAll: o.onCloseAll || null,
+        abort: null, seq: 0, sess: curSessionGen(), acct: curAccountGen(), org: curOrgKey(),
+        scrollBox: box, scrollTop: box ? box.scrollTop : 0, scrollLeft: box ? box.scrollLeft : 0,
+      };
+      if (anchorEl && (isSub || (anchorEl.classList && anchorEl.classList.contains('conv-widgets-btn')))) {
+        anchorEl.setAttribute('aria-expanded', 'true');
+      }
+
+      const reposition = () => {
+        if (liveMenu !== m || !menu.isConnected) return;
+        if (isSub) { positionSubmenu(menu, m.anchor, m.parentMenu); return; }
+        const posTarget = m.anchor && m.anchor.isConnected ? m.anchor.getBoundingClientRect() : m.pt;
+        positionViewportMenu(menu, posTarget, !!m.anchor);
+      };
+      reposition();
+
+      const loadPage = async (nextPage, focusHint) => {
+        if (liveMenu !== m) return;
+        const seq = ++m.seq;
+        if (m.abort) { try { m.abort.abort(); } catch (_e) {} }
+        const ctl = new AbortController();
+        m.abort = ctl;
+        m.page = Math.max(1, Number(nextPage) || 1);
+        try {
+          const path = `/api/v1/conversations/${cid}/widgets?page=${m.page}&limit=5&mode=live&active=1`;
+          const res = await host.api('GET', path, undefined, ctl.signal);
+          if (liveMenu !== m || seq !== m.seq || curSessionGen() !== m.sess || curAccountGen() !== m.acct || curOrgKey() !== m.org) return;
+          const list = Array.isArray(res && res.widgets) ? res.widgets : [];
+          m.page = Math.max(1, Number(res && res.page) || m.page);
+          m.totalCount = Math.max(list.length, Number(res && res.total_count) || 0);
+          m.totalPages = Math.max(1, Number(res && res.total_pages) || 1);
+
+          if (isSub) {
+            menu.removeAttribute('aria-busy');
+            if (typeof m.onCount === 'function') m.onCount(m.totalCount);
+            const kids = [];
+            if (!list.length) {
+              kids.push(el('div', { class: 'lw-sub-empty', role: 'menuitem', 'aria-disabled': 'true' },
+                el('span', { class: 'lw-sub-empty-title', text: 'No widgets in this chat yet' }),
+                el('span', { class: 'lw-sub-empty-sub', text: 'Widgets sent here will appear in this list.' })));
+            } else {
+              list.slice(0, 5).forEach((w) => {
+                const label = String(w.display_name || w.custom_name || w.title || ('Widget #' + w.message_id)).trim();
+                const st = liveRowState(w);
+                const row = el('button', {
+                  type: 'button', role: 'menuitem', class: 'ctx-item lw-sub-item', 'data-mid': String(w.message_id),
+                  title: label,
+                  onclick: () => {
+                    const pa = m.parentAnchor || m.back;
+                    if (typeof m.onCloseAll === 'function') m.onCloseAll(false);
+                    else closeLiveListMenu(false);
+                    if (w.ended && typeof host.jump === 'function') host.jump(w.message_id, w.conversation_id || cid);
+                    else openRuntime(w.message_id, { convId: w.conversation_id || cid, title: label, triggerEl: pa, focus: true });
+                  },
+                }, liveRowTile(w, label),
+                  el('span', { class: 'lw-sub-name', text: label }),
+                  el('span', { class: 'lw-sub-state is-' + st.cls },
+                    el('span', { text: st.label }),
+                    el('span', { class: 'lw-sub-dot', 'aria-hidden': 'true' })));
+                row.addEventListener('keydown', (ev) => {
+                  if (ev.key === 'Enter' && ev.shiftKey && typeof host.jump === 'function') {
+                    ev.preventDefault(); ev.stopPropagation();
+                    if (typeof m.onCloseAll === 'function') m.onCloseAll(false);
+                    else closeLiveListMenu(false);
+                    host.jump(w.message_id, w.conversation_id || cid);
+                  }
+                });
+                kids.push(row);
+              });
+            }
+            kids.push(el('div', { class: 'ctx-sep', role: 'separator' }));
+            kids.push(el('button', {
+              type: 'button', role: 'menuitem', class: 'ctx-item lw-sub-all', 'data-act': 'all-widgets',
+              onclick: () => {
+                const pa = m.parentAnchor || m.back;
+                if (typeof m.onCloseAll === 'function') m.onCloseAll(false);
+                else closeLiveListMenu(false);
+                openLiveListMenu(pa, cid, { triggerEl: pa });
+              },
+            }, el('span', { text: m.totalCount > 5 ? `All live widgets (${m.totalCount})…` : 'All live widgets' }),
+              el('kbd', { class: 'ctx-hint', text: 'W' })));
+            menu.replaceChildren(...kids);
+            reposition();
+            if (m.focusOnLoad || menu.contains(document.activeElement)) {
+              const first = menu.querySelector('[role="menuitem"]:not([disabled]):not([aria-disabled="true"])');
+              if (first) first.focus({ preventScroll: true });
+            }
+            return;
+          }
+
+          headCount.textContent = m.totalCount ? String(m.totalCount) : '';
+
+          if (!list.length) {
+            body.replaceChildren(el('p', { class: 'lw-live-empty', role: 'status', text: 'No live widgets in this chat' }));
+            foot.hidden = true;
+            foot.replaceChildren();
+            reposition();
+            if (!menu.contains(document.activeElement)) menu.focus({ preventScroll: true });
+            return;
+          }
+
+          const ul = el('ul', { class: 'lw-live-list', 'aria-label': 'Live widgets' });
+          list.forEach((w) => {
+            const label = String(w.display_name || w.custom_name || w.title || ('Widget #' + w.message_id)).trim();
+            const rt = getRuntime(w.message_id);
+            const authorName = w.author && (w.author.display_name || w.author.handle);
+            const subParts = [];
+            if (authorName) subParts.push(authorName);
+            if (rt) subParts.push(rt.minimized ? 'Minimized' : 'Floating');
+            const floatBtn = el('button', {
+              type: 'button', class: 'ctx-item lw-live-item', 'data-mid': String(w.message_id),
+              title: label,
+              onclick: () => {
+                closeLiveListMenu(false);
+                openRuntime(w.message_id, { convId: w.conversation_id || cid, title: label, triggerEl: m.back, focus: true });
+              },
+            },
+              el('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, ico(rt ? 'float' : 'widget', 15)),
+              el('span', { class: 'lw-live-text' },
+                el('span', { class: 'lw-live-name', text: label }),
+                subParts.length ? el('span', { class: 'lw-live-sub', text: subParts.join(' · ') }) : null));
+            floatBtn.addEventListener('keydown', (ev) => {
+              if (ev.key === 'Enter' && ev.shiftKey && typeof host.jump === 'function') {
+                ev.preventDefault(); ev.stopPropagation();
+                closeLiveListMenu(false);
+                host.jump(w.message_id, w.conversation_id || cid);
+              }
+            });
+            const jumpBtn = typeof host.jump === 'function' ? el('button', {
+              type: 'button', class: 'lw-live-jump ctl-face is-icon', 'data-mid': String(w.message_id),
+              'aria-label': `Jump to ${label} in chat`, title: 'Jump to chat',
+              onclick: (ev) => {
+                ev.stopPropagation();
+                closeLiveListMenu(false);
+                host.jump(w.message_id, w.conversation_id || cid);
+              },
+            }, ico('route', 14)) : null;
+            ul.append(el('li', { class: 'lw-live-row' }, floatBtn, jumpBtn));
+          });
+          body.replaceChildren(ul);
+
+          if (m.totalPages > 1) {
+            const prevBtn = el('button', {
+              type: 'button', class: 'quiet lw-live-pg ctl-face', 'data-dir': 'prev',
+              disabled: m.page <= 1, 'aria-label': 'Previous page',
+              onclick: () => loadPage(m.page - 1, 'prev'),
+            }, ico('prev', 14), el('span', { text: 'Prev' }));
+            const nextBtn = el('button', {
+              type: 'button', class: 'quiet lw-live-pg ctl-face', 'data-dir': 'next',
+              disabled: m.page >= m.totalPages, 'aria-label': 'Next page',
+              onclick: () => loadPage(m.page + 1, 'next'),
+            }, el('span', { text: 'Next' }), ico('next', 14));
+            const info = el('span', { class: 'lw-live-page tnum', text: `${m.page} / ${m.totalPages}` });
+            foot.replaceChildren(prevBtn, info, nextBtn);
+            foot.hidden = false;
+          } else {
+            foot.hidden = true;
+            foot.replaceChildren();
+          }
+          reposition();
+          if (focusHint === 'prev' || focusHint === 'next') {
+            const want = foot.querySelector(`.lw-live-pg[data-dir="${focusHint}"]:not(:disabled)`)
+              || foot.querySelector('.lw-live-pg:not(:disabled)')
+              || ul.querySelector('.lw-live-item');
+            if (want) want.focus({ preventScroll: true });
+          } else {
+            const first = ul.querySelector('.lw-live-item');
+            if (first) first.focus({ preventScroll: true });
+          }
+        } catch (e) {
+          if (liveMenu !== m || seq !== m.seq || (e && e.name === 'AbortError')) return;
+          if (curSessionGen() !== m.sess || curAccountGen() !== m.acct || curOrgKey() !== m.org) return;
+          if (isSub) {
+            menu.removeAttribute('aria-busy');
+            const retryBtn = el('button', {
+              type: 'button', role: 'menuitem', class: 'ctx-item lw-sub-retry', 'data-act': 'retry',
+              onclick: () => {
+                m.focusOnLoad = true;
+                menu.setAttribute('aria-busy', 'true');
+                setSubLoading();
+                loadPage(1);
+              },
+            }, el('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, ico('reload', 14)),
+              el('span', { text: 'Retry loading widgets' }));
+            menu.replaceChildren(
+              el('button', { type: 'button', role: 'menuitem', class: 'ctx-item lw-sub-err-msg', 'aria-disabled': 'true', text: "Couldn't load widgets" }),
+              retryBtn);
+            reposition();
+            if (m.focusOnLoad || menu.contains(document.activeElement)) retryBtn.focus({ preventScroll: true });
+            return;
+          }
+          const retryBtn = el('button', { type: 'button', class: 'quiet lw-live-retry ctl-face', text: 'Retry', onclick: () => loadPage(m.page) });
+          body.replaceChildren(el('div', { class: 'lw-live-err', role: 'alert' }, el('span', { text: 'Could not load live widgets.' }), retryBtn));
+          foot.hidden = true;
+          reposition();
+          retryBtn.focus({ preventScroll: true });
+        } finally {
+          if (m.abort === ctl) m.abort = null;
+        }
+      };
+
+      menu.addEventListener('keydown', (ev) => {
+        if (isSub) {
+          if (ev.key === 'Escape' || ev.key === 'ArrowLeft') {
+            ev.preventDefault(); ev.stopPropagation();
+            closeLiveListMenu(false);
+            if (typeof m.onReturnToParent === 'function') m.onReturnToParent();
+            return;
+          }
+          if (ev.key === 'Tab') {
+            closeLiveListMenu(false);
+            if (typeof m.onCloseAll === 'function') m.onCloseAll(false);
+            return;
+          }
+          const items = Array.from(menu.querySelectorAll('[role="menuitem"]:not([disabled]):not([aria-disabled="true"])'));
+          if (!items.length) return;
+          const idx = items.indexOf(document.activeElement);
+          if (ev.key === 'ArrowDown') { ev.preventDefault(); ev.stopPropagation(); items[idx < 0 ? 0 : (idx + 1) % items.length].focus({ preventScroll: true }); }
+          else if (ev.key === 'ArrowUp') { ev.preventDefault(); ev.stopPropagation(); items[idx < 0 ? items.length - 1 : (idx - 1 + items.length) % items.length].focus({ preventScroll: true }); }
+          else if (ev.key === 'Home') { ev.preventDefault(); ev.stopPropagation(); items[0].focus({ preventScroll: true }); }
+          else if (ev.key === 'End') { ev.preventDefault(); ev.stopPropagation(); items[items.length - 1].focus({ preventScroll: true }); }
+          return;
+        }
+        if (ev.key === 'Escape') {
+          ev.preventDefault(); ev.stopPropagation();
+          closeLiveListMenu(true);
+          return;
+        }
+        const rows = Array.from(menu.querySelectorAll('.lw-live-item'));
+        const ae = document.activeElement;
+        const rowEl = ae && ae.closest ? ae.closest('.lw-live-row') : null;
+        const rowMain = rowEl ? rowEl.querySelector('.lw-live-item') : null;
+        const rowJump = rowEl ? rowEl.querySelector('.lw-live-jump') : null;
+        const idx = rowMain ? rows.indexOf(rowMain) : -1;
+        if (ev.key === 'ArrowDown' && rows.length) {
+          ev.preventDefault();
+          rows[idx < 0 ? 0 : (idx + 1) % rows.length].focus();
+        } else if (ev.key === 'ArrowUp' && rows.length) {
+          ev.preventDefault();
+          rows[idx < 0 ? rows.length - 1 : (idx - 1 + rows.length) % rows.length].focus();
+        } else if (ev.key === 'Home' && rows.length) {
+          ev.preventDefault(); rows[0].focus();
+        } else if (ev.key === 'End' && rows.length) {
+          ev.preventDefault(); rows[rows.length - 1].focus();
+        } else if (ev.key === 'ArrowRight' && ae === rowMain && rowJump) {
+          ev.preventDefault(); rowJump.focus();
+        } else if (ev.key === 'ArrowLeft' && ae === rowJump && rowMain) {
+          ev.preventDefault(); rowMain.focus();
+        } else if (ev.key === 'PageDown' && m.page < m.totalPages) {
+          ev.preventDefault(); loadPage(m.page + 1, 'next');
+        } else if (ev.key === 'PageUp' && m.page > 1) {
+          ev.preventDefault(); loadPage(m.page - 1, 'prev');
+        }
+      });
+
+      m.onOutside = (ev) => {
+        if (menu.contains(ev.target)) return;
+        if (m.anchor && m.anchor.contains(ev.target)) return;
+        if (isSub && m.parentMenu && m.parentMenu.contains(ev.target)) return;
+        closeLiveListMenu(false);
+      };
+      m.onResize = () => closeLiveListMenu(false);
+      m.onWheel = () => {
+        const hadFocus = isSub && menu.contains(document.activeElement);
+        closeLiveListMenu(false);
+        if (hadFocus && typeof m.onReturnToParent === 'function') m.onReturnToParent();
+      };
+      setTimeout(() => { if (liveMenu === m) document.addEventListener('pointerdown', m.onOutside, true); }, 0);
+      root.addEventListener('resize', m.onResize);
+      if (box) box.addEventListener('wheel', m.onWheel, { passive: true });
+      if (isSub) {
+        menu.addEventListener('pointerenter', () => {
+          if (typeof o.onSubmenuEnter === 'function') o.onSubmenuEnter();
+        });
+        menu.addEventListener('pointerleave', (ev) => {
+          if (ev.pointerType !== 'touch' && typeof o.onSubmenuLeave === 'function') o.onSubmenuLeave();
+        });
+      }
+      if (!isSub) menu.focus({ preventScroll: true });
+      loadPage(1);
     }
 
     // ---- keyboard: the board's row keys reach the header tools (they are bubble buttons); the arrows go on from the
     // last tool to the frame and back. Enter on the frame goes in, Esc inside it comes back out to the frame. ----
     function tools(W) { return [...W.tools.querySelectorAll('button')].filter((b) => !b.hidden && b.getClientRects().length > 0); }
     function stops(W) {
+      if (isInlinePreview(W)) {
+        return tools(W).concat(W.showAllBtn && isFocusableVisible(W.showAllBtn) ? [W.showAllBtn] : []);
+      }
       return tools(W).concat(W.box.hidden || W.body.classList.contains('is-msg') ? [...W.body.querySelectorAll('button')] : [W.box]);
     }
     function onKey(W, ev) {
       if (ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey || ev.target.closest('.lw-menu')) return;
-      const list = tools(W), canEnter = !W.box.hidden && !W.body.classList.contains('is-msg');
+      const list = tools(W), canEnter = !isInlinePreview(W) && !W.box.hidden && !W.body.classList.contains('is-msg');
       if (ev.target === list[list.length - 1] && ev.key === 'ArrowRight' && canEnter) {
         ev.preventDefault(); ev.stopPropagation(); W.box.focus();
       } else if (ev.target === W.box && (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') && list.length) {
@@ -4304,7 +7056,7 @@
       }
     }
     function enterFrame(W) {
-      if (!W.frame || !W.port) return;
+      if (!W.frame || !W.port || isInlinePreview(W)) return;
       W.frame.focus();
       W.port.postMessage({ type: 'lw:focus' });
     }
@@ -4317,58 +7069,14 @@
       return true;
     }
 
-    // ---- pinned bar: a live widget you take part in, scrolled out of view ----
-    // ---- Task #360: this viewer's banner pin for a chat (Home live widgets only; message pins are untouched) ----
-    function bannerViewer() { return posInt(typeof host.viewerId === 'function' ? host.viewerId() : null); }
-    function bannerConv() { return posInt(typeof host.convId === 'function' ? host.convId() : null); }
-    function bannerGet(cid) {
-      const v = bannerViewer(), c = posInt(cid);
-      if (!v || !c) return null;
-      const per = readBanner()[v];
-      return per ? posInt(per[c]) : null;
+    function viewerIdNow() { return posInt(typeof host.viewerId === 'function' ? host.viewerId() : null); }
+    function currentConvId() { return posInt(typeof host.convId === 'function' ? host.convId() : null); }
+    function isEnded(W) {
+      if (W && W.m && W.m.widget && W.m.widget.mode === 'static') return false;
+      return Boolean(W.ended || (W.state ? W.state.ended : W.m && W.m.widget && W.m.widget.ended));
     }
-    function bannerSet(cid, mid) {
-      const v = bannerViewer(), c = posInt(cid);
-      if (!v || !c) return false;
-      const all = readBanner(), per = all[v] || {};
-      if (posInt(mid)) per[c] = mid; else delete per[c];      // one widget per viewer and chat: a new pin replaces the old
-      if (Object.keys(per).length) all[v] = per; else delete all[v];
-      return writeBanner(all);
-    }
-    function bannerClearIf(cid, mid) { return !!posInt(mid) && bannerGet(cid) === mid && bannerSet(cid, null); }
-    function isEnded(W) { return Boolean(W.ended || (W.state ? W.state.ended : W.m && W.m.widget && W.m.widget.ended)); }
     function convOf(W) {
-      return posInt(W && W.convId) || posInt(W && W.m && W.m.conversation_id) || (W && W.staged ? null : bannerConv());
-    }
-    function isPinned(W) { return bannerable(W) && bannerGet(convOf(W)) === W.mid; }
-    function syncPinned() { for (const W of cards.values()) if (W.pinned) W.pinned.hidden = !isPinned(W); }
-    function bannerable(W) {
-      return W.scope === 'local' && W.m.widget.mode === 'live' && !isEnded(W) && !!bannerViewer() && !!posInt(convOf(W));
-    }
-    function toggleBanner(W) {
-      const cid = convOf(W), on = bannerGet(cid) !== W.mid;
-      // R2 (#3163): a menu opened before the widget ended (or was replaced) never pins it or drops the pin before it.
-      if (on && !(bannerable(W) && cards.get(W.key) === W && W.card && W.card.isConnected)) { closeMenus(); return; }
-      if (!bannerSet(cid, on ? W.mid : null)) return;            // Task #361: storage refused: no chip, no toast
-      paintPin();
-      showToast(W, on ? 'Pinned to banner — shows when scrolled past' : 'Unpinned from banner');
-      announce(on ? 'Pinned to the banner. It shows while the widget is scrolled out of view.' : 'Unpinned from the banner.');
-    }
-    function unpinBanner(cid, mid) {
-      // R2 (#3179): a refused write changes nothing: no repaint (the button keeps focus), no toast, no announcement.
-      if (!bannerClearIf(cid, mid)) {
-        if (bannerGet(cid) !== mid) paintPin();
-        return;
-      }
-      paintPin();
-      showToast(null, 'Unpinned from banner');
-      announce('Unpinned from the banner.');
-      const next = pin && pin.querySelector('.lw-jump'), box = host.messagesBox();
-      if (next) next.focus({ preventScroll: true });
-      else if (box) {
-        if (!box.hasAttribute('tabindex')) box.setAttribute('tabindex', '-1');
-        box.focus({ preventScroll: true });
-      }
+      return posInt(W && W.convId) || posInt(W && W.m && W.m.conversation_id) || (W && W.staged ? null : currentConvId());
     }
     // R2 (#3179): a card in full view or floating sits in the top layer, above the board's toasts. Its confirmation goes to
     // a top-layer stack of its own, raised above the card (no aria-live: announce() already speaks it). Inline, it is the
@@ -4391,129 +7099,13 @@
         document.body.append(toastLayer);
       }
       const t = el('div', { class: 'toast' }, el('span', { class: 'toast-text', text }),
-        el('button', { type: 'button', class: 'toast-close', 'aria-label': 'Dismiss', onclick: () => dropToast(t) }, '×'));
+        el('button', { type: 'button', class: 'toast-close ctl-face is-icon', 'aria-label': 'Dismiss', onclick: () => dropToast(t) }, '×'));
       toastLayer.append(t);
       while (toastLayer.children.length > 3) toastLayer.firstChild.remove();
       if (toastLayer.matches(':popover-open')) toastLayer.hidePopover();
       toastLayer.showPopover();                      // shown last: above the card in the top layer
       setTimeout(() => { t.classList.add('is-leaving'); setTimeout(() => dropToast(t), 200); }, 3200);
     }
-    let pinRaf = 0;
-    function schedulePin() { if (!pinRaf) pinRaf = requestAnimationFrame(() => { pinRaf = 0; paintPin(); }); }
-
-    // ---- pinned bar: this viewer's pinned widget, else a live widget they take part in, scrolled out of view above ----
-    function paintPin() {
-      const box = host.messagesBox();
-      if (!box) return;
-      // Task #363: a hidden thread (another tab, the phone's list) shows no bar and reads nothing; resume() repaints it.
-      if (!box.clientHeight) { if (pin) { pin.remove(); pin = null; } return; }
-      const bottom = box.getBoundingClientRect().bottom, cid = bannerConv(), saved = bannerGet(cid);
-      let manual = null, auto = null;
-      for (const W of cards.values()) {
-        if (W.scope !== 'local' || W.m.widget.mode !== 'live') continue;
-        const target = anchorNodeOf(W);
-        if (!target || !target.isConnected || !box.contains(target)) continue;
-        if (isEnded(W)) { if (saved === W.mid) bannerClearIf(convOf(W), W.mid); continue; }
-        // Task #363: where the card is now, not the observer's last word (it says off screen while the thread was hidden).
-        if (inView(W) || W.floating || W.expanded || W.staged || collapsed.has(W.key)) continue;
-        if (target.getBoundingClientRect().top > bottom) continue;     // only above the reader
-        if (saved === W.mid) manual = W;
-        const st = W.state;
-        if (st && st.mode === 'live' && (st.private != null || (W.receipt && W.receipt.status === 'pending')) && (!auto || W.mid > auto.mid)) auto = W;
-      }
-      syncPinned();                                  // Task #361: the header chip follows every pin, unpin, end and switch
-      const r = manual ? null : pinRecord(box, cid, saved);
-      const best = manual || r || auto;
-      if (!best) { if (pin) { pin.remove(); pin = null; } return; }
-      if (!pin || !pin.isConnected) {
-        pin = el('div', { class: 'lw-pin', role: 'region', 'aria-label': 'Live widget' });
-        box.parentElement.insertBefore(pin, box);
-      }
-      // The unloaded pin has no card to float: Jump to widget and Unpin only, until its card mounts.
-      // R2 (#3254): the optional buttons that do not apply are left out, never a literal "null" text node.
-      pin.replaceChildren(...[el('span', { class: 'lw-badge live', text: 'Live' }),
-        el('b', { class: 'lw-pin-title', text: r ? r.title : (best.state && best.state.title) || best.m.widget.title }),
-        el('span', { class: 'lw-pin-sum', text: r ? r.summary : liveSummary(best) }),
-        host.isPhone() || r ? null : el('button', { type: 'button', class: 'lw-pin-float', onclick: () => { float(best); if (best.floating) best.floatBtn.focus({ preventScroll: true }); } },
-          ico('float', 14), 'Float'),
-        best === manual || r ? el('button', { type: 'button', class: 'lw-pin-unpin', 'aria-label': 'Unpin widget from banner', onclick: () => unpinBanner(r ? r.c : convOf(best), best.mid) }, 'Unpin') : null,
-        el('button', { type: 'button', class: 'lw-jump', onclick: () => {
-          if (r) { jumpToPin(r); return; }
-          best.card.scrollIntoView({ block: 'center' }); best.box.focus({ preventScroll: true }); } }, 'Jump to widget')].filter(Boolean));
-    }
-
-    // Task #363: the viewer's pin whose card is outside the loaded window (a cold open under newer messages, a trimmed
-    // window, a jump away). Its banner comes from a record of its own, never a card: the frame cap, detach cleanup and the
-    // automatic banner never see it. It keeps only what the bar shows (title, summary, revision), never a private part,
-    // receipt or chat. Seeded from the card when one was mounted, else read once (location first, then state).
-    function recStop() {                             // voids any read still out; a record already read stays
-      recSeq++;
-      if (recAbort) { recAbort.abort(); recAbort = null; }
-      if (rec && !rec.ready) rec = null;
-    }
-    function pinRecord(box, cid, mid) {
-      const v = bannerViewer(), W = mid ? cards.get(key('local', mid)) : null;
-      if (!v || !mid) { if (rec) { recStop(); rec = null; } return null; }
-      // Its card shows it, or will: the row is in the loaded window (or the window is still loading).
-      if ((W && W.card && box.contains(W.card)) || !host.inWindow || host.inWindow(mid)) return null;
-      if (!(rec && rec.v === v && rec.c === cid && rec.mid === mid)) {
-        recStop();
-        rec = { v, c: cid, mid, rev: -1, title: '', summary: '' };
-        if (W && convOf(W) === cid && !isEnded(W)) {
-          Object.assign(rec, { ready: true, title: (W.state && W.state.title) || W.m.widget.title, summary: liveSummary(W) });
-          if (typeof W.knownRev === 'number') rec.rev = W.knownRev;
-        }
-      }
-      // R2 (#3254): a failed read waits 10 s, a warm one too (a reconnect clears failed and reads at once).
-      if (!rec.busy && !rec.bad && !(rec.failed > Date.now() - 10000) && (!rec.ready || rec.stale)) readPin(rec);
-      return rec.ready ? rec : null;
-    }
-    function suppress(r) { Object.assign(r, { bad: true, ready: false, stale: false, failed: 0 }); }
-    async function readPin(r) {
-      const seq = ++recSeq, ctl = new AbortController();
-      if (recAbort) recAbort.abort();
-      recAbort = ctl;
-      r.busy = true;
-      // Still this viewer's pin, in this chat, and no switch, unpin, end or newer read since.
-      const current = () => seq === recSeq && rec === r && bannerViewer() === r.v && bannerConv() === r.c && bannerGet(r.c) === r.mid;
-      // R2 (#3254): confirmed gone. A storage write that fails keeps the record, suppressed: never shown, never read again.
-      const gone = () => {
-        if (bannerClearIf(r.c, r.mid) || bannerGet(r.c) !== r.mid) rec = null;
-        else suppress(r);
-        paintPin();
-      };
-      try {
-        const loc = await host.api('GET', `/api/v1/messages/${r.mid}/location`, undefined, ctl.signal);
-        if (!current()) return;
-        // Another chat's message: the pin is kept but never shown (R2 #3254: nor the text a warm record had).
-        if (!loc || loc.conversation_id !== r.c) { suppress(r); paintPin(); return; }
-        const st = await host.api('GET', `/api/v1/messages/${r.mid}/widget`, undefined, ctl.signal);
-        if (!current()) return;
-        if (!st || st.ended || st.mode !== 'live') { gone(); return; }
-        r.title = String(st.title || '');
-        if (!(r.rev > st.rev)) { r.summary = String(st.summary || ''); r.rev = st.rev; }
-        Object.assign(r, { ready: true, stale: false, failed: 0 });
-        paintPin();
-      } catch (e) {
-        if (!current()) return;
-        if (e && (e.status === 404 || e.status === 403)) { gone(); return; }
-        r.failed = Date.now();                       // 401, 429, 5xx, offline: the pin stays; read again later
-      } finally {
-        r.busy = false;
-        if (recAbort === ctl) recAbort = null;
-      }
-    }
-    async function jumpToPin(r) {
-      const { c, mid } = r;
-      try { await host.jump(mid, c); } catch (_e) { return; }
-      for (let i = 0; i < 120 && bannerConv() === c && bannerViewer() === r.v; i++) {   // the card mounts after the window renders
-        const W = cards.get(key('local', mid)), box = host.messagesBox();
-        const target = W && anchorNodeOf(W);
-        if (W && target && box && box.contains(target)) { W.box.focus({ preventScroll: true }); return; }
-        await new Promise((res) => requestAnimationFrame(res));
-      }
-    }
-    host.messagesBox()?.addEventListener('scroll', () => { if (pin || cards.size) requestAnimationFrame(paintPin); }, { passive: true });
 
     let live = null;
     function announce(text) {
@@ -4521,9 +7113,29 @@
       live.textContent = text;
     }
 
+    async function floatById(mid, opts) {
+      const o = opts || {};
+      const res = await openRuntime(mid, o);
+      if (res && !res.ok && !res.chooser && res.reason !== 'launching' && res.reason !== 'cancelled') {
+        if (res.reason === 'ended') {
+          showToast(null, 'This widget has ended.');
+          if (o.convId != null && typeof host.onWidgetMetaChange === 'function') host.onWidgetMetaChange(o.convId, Number(mid), { ended: true, fromEvent: true });
+        } else if (res.reason === 'revoked') {
+          if (typeof host.toast === 'function') host.toast('You no longer have access to this widget.', 'bad');
+        } else if (res.reason === 'error' || res.reason === 'no_conversation') {
+          if (typeof host.toast === 'function') host.toast('Could not float this widget.', 'bad');
+        }
+      }
+      return res;
+    }
+
     return { mount, onEvent, connection, dropScope, leave, resume, focusFirst, retheme, avatarsChanged, syncZoomable,
       syncAudioChrome: (W) => { if (W && (W.expanded || W.floating)) fit(W); },
-      openRuntime, minimizeRuntime, restoreRuntime, closeRuntime, focusRuntime,
+      openRuntime, floatById, minimizeRuntime, restoreRuntime, closeRuntime, focusRuntime,
+      openLiveListMenu, closeLiveListMenu, closeMenus,
+      isLiveListOpen: () => !!(liveMenu && liveMenu.el && liveMenu.el.isConnected),
+      isLiveListSubmenu: () => !!(liveMenu && liveMenu.submenu && liveMenu.el && liveMenu.el.isConnected),
+      focusLiveListSubmenu,
       getRuntimes, getRuntime,
       subscribeRuntimes: (cb) => { if (typeof cb !== 'function') return () => {}; runtimeSubs.add(cb); return () => runtimeSubs.delete(cb); },
       setLauncherHooks: (h) => { launcherHooks = h && typeof h === 'object' ? h : {}; },
@@ -4532,5 +7144,5 @@
       frames: () => Array.from(cards.values()).filter((W) => W.frame).length };
   }
 
-  root.LyraWidgets = { create, sha256Hex, _sha256Bytes: sha256Bytes };
+  root.LyraWidgets = { create, sha256Hex, _sha256Bytes: sha256Bytes, _bridge: bridge };
 })(window);

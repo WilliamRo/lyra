@@ -34,7 +34,7 @@ function taskLoadCues(person) {
 }
 
 function segment(label, cls, options, selected, onSelect) {
-  const group = h('div', {class:'seg ' + cls, role:'radiogroup', 'aria-label':label});
+  const group = h('div', {class:'seg ' + cls + ' ctl-seg', role:'radiogroup', 'aria-label':label});
   function choose(value) {
     for (const b of group.children) {
       const active = b.value === value;
@@ -261,7 +261,7 @@ function showIntakeEmpty(s, matched, reasons) {
   const refocus = s.preview.contains(document.activeElement);
   s.ready = false; $('tf-submit').disabled = true;
   s.preview.replaceChildren(h('div', {class:'auto-empty'}, h('strong', {text:'No one can take this task right now'}),
-    h('p', {text:details}), h('button', {type:'button', class:'ghost', text:'Choose members instead', onclick:() => {
+    h('p', {text:details}), h('button', {type:'button', class:'ghost ctl-face', text:'Choose members instead', onclick:() => {
       const b = s.modes.querySelector('[value="manual"]'); b.click(); b.focus();
     }})));
   if (refocus) s.preview.querySelector('button').focus({preventScroll:true});

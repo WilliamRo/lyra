@@ -1,0 +1,95 @@
+# Hardened coturn reference configuration (Task #388 — Viewer-Only 1-Leg TURN Fallback)
+#
+# DO NOT edit placeholders manually into git or commit real secrets/IPs.
+# Generate the live /etc/turnserver.conf (root:turnserver, mode 0640) on the host using:
+#   python3 deploy/coturn/render_turnserver_conf.py \
+#     --realm turn.example.invalid \
+#     --listening-ip <PRIMARY_NIC_IPV4> \
+#     --external-ip <PUBLIC_IPV4> \
+#     --cert /etc/coturn/certs/fullchain.pem \
+#     --pkey /etc/coturn/certs/privkey.pem \
+#     --secret-file /etc/lyra/turn-shared-secret \
+#     --output /etc/turnserver.conf
+
+# --- Listeners (IPv4 only; UDP 3478 remains with lyra-server in-process STUN) ---
+# Bind ONLY the primary egress NIC IPv4 address (never the overlay/VPN interface).
+listening-port=3479
+tls-listening-port=5349
+listening-ip=<PRIMARY_NIC_IPV4>
+relay-ip=<PRIMARY_NIC_IPV4>
+external-ip=<PUBLIC_IPV4>
+
+# --- Relay port range (IPv4 UDP only) ---
+min-port=61000
+max-port=61031
+
+# --- Authentication (short-lived HMAC-SHA1 REST credentials; secret outside git) ---
+use-auth-secret
+static-auth-secret=<TURN_SHARED_SECRET_32B_MIN>
+realm=<TURN_REALM>
+stale-nonce=600
+fingerprint
+
+# --- TLS hardening (TCP 5349 TURNS, TLS 1.2+ only; DataChannel stays E2E DTLS) ---
+cert=/etc/coturn/certs/fullchain.pem
+pkey=/etc/coturn/certs/privkey.pem
+no-tlsv1
+no-tlsv1_1
+no-tcp
+no-dtls
+
+# --- Disable unused / risky features ---
+no-cli
+no-tcp-relay
+no-multicast-peers
+no-rfc5780
+no-stun-backward-compatibility
+no-loopback-peers
+
+# --- Quotas & bandwidth caps (Owner-locked: 4 Mbps/session, 4 org allocations, <=900s) ---
+user-quota=2
+total-quota=4
+max-bps=500000
+bps-capacity=2000000
+max-allocate-lifetime=900
+
+# --- Privacy: zero client-IP or session logging ---
+# simple-log prevents coturn from appending a date suffix and falling back to /tmp.
+simple-log
+no-stdout-log
+log-file=/dev/null
+
+# --- Denied peer destinations (RFC 6890, CVE-2020-26262, RFC 9637, RFC 9602, own IP) ---
+# Note: render_turnserver_conf.py expands ALL IPv4 RFC 1918 and CGNAT ranges here in
+# addition to the explicit blocks below.
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=<RFC1918_CLASS_A_RANGE>
+denied-peer-ip=<CGNAT_RFC6598_RANGE>
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=<RFC1918_CLASS_B_RANGE>
+denied-peer-ip=192.0.0.0-192.0.0.255
+denied-peer-ip=192.0.2.0-192.0.2.255
+denied-peer-ip=<RFC1918_CLASS_C_RANGE>
+denied-peer-ip=198.18.0.0-198.19.255.255
+denied-peer-ip=198.51.100.0-198.51.100.255
+denied-peer-ip=203.0.113.0-203.0.113.255
+denied-peer-ip=224.0.0.0-239.255.255.255
+denied-peer-ip=240.0.0.0-255.255.255.255
+denied-peer-ip=<PUBLIC_IPV4>
+denied-peer-ip=<PRIMARY_NIC_IPV4>
+
+# IPv6 denials: ::1, ::ffff:0:0/96, ::1-1fff::/3 and other non-2000::/3 blocks, plus RFC 6890/9637/9602
+# (IPv6 peers on IPv4-only allocations are also rejected by coturn 4.6.1 with 443 Peer Address Family Mismatch)
+denied-peer-ip=::1
+denied-peer-ip=::ffff:0.0.0.0-::ffff:255.255.255.255
+denied-peer-ip=::1-1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=2001::-2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=2001:db8::-2001:db8:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=2002::-2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=3fff::-3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=4000::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=5f00::-5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=ff00::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff

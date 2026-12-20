@@ -319,9 +319,10 @@ class Task215E2ETests(unittest.TestCase):
         try:
           qa_shots._start(cm, self.proxy.base)
           cm.eval("document.querySelector('.tab[data-tab=agents]').click()")
-          cm.wait_for("!document.getElementById('roster-reset-order').hidden && "
+          cm.wait_for("(S.board?.roster_order?.agents || []).length === 1 && "
                       "document.getElementById('agents-count').textContent.includes('1 on-demand')")
           cm.wait_for(f"!!document.querySelector('.hook-wait [data-needs-key=\"w:{mid}\"] .avatar')")
+          self.assertIsNone(cm.eval("document.getElementById('roster-reset-order')"))
           self.assertFalse(cm.eval("document.getElementById('roster-reorder-toggle').hidden"))
           # The seeded count, then a realistic busy board's (M23): one line, nothing wrapped or clipped.
           for count in (None, '30/30 online \u00b7 1 on-demand'):
@@ -337,7 +338,7 @@ class Task215E2ETests(unittest.TestCase):
             self.assertLessEqual(header['right'], width)
             self.assertLessEqual(header['overflow'], 0)
             self.assertLess(header['height'], 48, (width, count, header))
-            self.assertEqual(len(header['items']), 4)
+            self.assertEqual(len(header['items']), 3)
             middle = header['items'][0]['top'] + header['items'][0]['height'] / 2
             for prev, item in zip([None] + header['items'], header['items']):
               self.assertGreater(item['height'], 0)

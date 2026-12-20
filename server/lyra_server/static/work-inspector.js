@@ -358,7 +358,7 @@
           s.nowBatchEl.appendChild(el(doc, 'span', 'wi-batch-label muted', 'Batch:'));
           for (var bi = 0; bi < nowWork.batch.length; bi++) {
             (function (item) {
-              var b = el(doc, 'button', 'wi-batch-link tnum', '#' + item.message_id);
+              var b = el(doc, 'button', 'wi-batch-link tnum ctl-face is-compact', '#' + item.message_id);
               b.type = 'button';
               b.setAttribute('aria-label', 'Open message #' + item.message_id + ' in chat');
               if (item.snippet) b.setAttribute('data-tip', item.snippet);
@@ -495,7 +495,7 @@
       metaLeft.appendChild(s.nowBadgesEl);
       meta.appendChild(metaLeft);
 
-      var openBtn = el(doc, 'button', 'wi-open-btn', 'Open ›');
+      var openBtn = el(doc, 'button', 'wi-open-btn ctl-face', 'Open ›');
       openBtn.type = 'button';
       openBtn.setAttribute('aria-label', 'Open active message in chat');
       openBtn.addEventListener('click', function () {
@@ -617,7 +617,7 @@
       var anyCap = !isDelivering && caps && (caps.can_front || caps.can_priority || caps.can_cancel);
       if (anyCap) {
         slot.removeAttribute('aria-hidden');
-        var more = el(doc, 'button', 'icon-btn wi-more-btn', '⋯');
+        var more = el(doc, 'button', 'icon-btn wi-more-btn ctl-face is-icon', '⋯');
         more.type = 'button';
         more.setAttribute('aria-label', 'Queue item actions');
         slot.appendChild(more);

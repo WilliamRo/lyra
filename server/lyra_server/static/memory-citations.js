@@ -328,7 +328,7 @@ function ensureProjectMemoryDialog() {
   if (existing) return existing;
   const title = h('h2', { id: 'project-memory-heading', class: 'pane-title', text: 'Knowledge' });
   const closeBtn = h('button', {
-    id: 'project-memory-close', type: 'button', class: 'icon-btn',
+    id: 'project-memory-close', type: 'button', class: 'icon-btn ctl-face is-icon',
     'aria-label': 'Close project knowledge', 'data-tip': 'Close', text: '×',
     onclick: () => dlg.close(),
   });

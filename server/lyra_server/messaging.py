@@ -35,6 +35,10 @@ PRIORITY = {'queue': 0, 'jump': 1}
 _TTL_FAILED_SQL = "{col} LIKE 'not delivered within %'"
 COALESCE_MAX_ITEMS = 10
 COALESCE_MAX_BODY_BYTES = 32 * 1024
+_COMPACT_KEY_RE = re.compile(r'^[a-z0-9][a-z0-9_.:-]{0,63}$')
+_COMPACT_FIELDS = frozenset(('key', 'kind', 'title', 'summary', 'quiet', 'important', 'widget_message_id', 'widget_rev'))
+_COMPACT_CTRL_RE = re.compile(r'[\x00-\x1f\x7f]')
+_COMPACT_MAX_BODY_CHARS = 500
 _WAITING_CANDIDATES_SQL = """
   SELECT 0 AS is_deliv, m.id AS msg_id, NULL AS deliv_id, m.conversation_id,
          m.comment_thread_id, m.sender_id, p.kind AS sender_kind, m.message_kind,
@@ -272,6 +276,81 @@ def valid_emoji(emoji):
   return e
 
 
+def _compact_clean_str(val, field, max_len):
+  if val is None:
+    return None
+  if not isinstance(val, str):
+    raise ApiError(422, 'bad_compact', f'compact.{field} must be a string')
+  s = val.strip()
+  if not s or len(s) > max_len or _COMPACT_CTRL_RE.search(s):
+    raise ApiError(422, 'bad_compact', f'compact.{field} must be 1..{max_len} printable characters')
+  return s
+
+
+def _parse_compact_input(raw, sender, *, comment_thread_id=None):
+  if raw is None:
+    return None
+  if sender['kind'] != 'agent':
+    raise ApiError(403, 'compact_agent_only', 'only agents may send compact messages')
+  if comment_thread_id is not None:
+    raise ApiError(422, 'compact_top_level_only', 'compact metadata is not allowed in comment threads')
+  if not isinstance(raw, dict):
+    raise ApiError(422, 'bad_compact', 'compact must be an object')
+  extra = set(raw.keys()) - _COMPACT_FIELDS
+  if extra:
+    raise ApiError(422, 'bad_compact', f'unexpected compact field(s): {", ".join(sorted(extra))}')
+  key = raw.get('key')
+  if not isinstance(key, str) or not _COMPACT_KEY_RE.fullmatch(key):
+    raise ApiError(422, 'bad_compact_key', 'compact.key must match ^[a-z0-9][a-z0-9_.:-]{0,63}$')
+  kind = _compact_clean_str(raw.get('kind'), 'kind', 32)
+  title = _compact_clean_str(raw.get('title'), 'title', 80)
+  summary = _compact_clean_str(raw.get('summary'), 'summary', 160)
+  if title is not None:
+    reject_secrets(title)
+  if summary is not None:
+    reject_secrets(summary)
+  quiet = raw.get('quiet', False)
+  if type(quiet) is not bool:
+    raise ApiError(422, 'bad_compact', 'compact.quiet must be a boolean')
+  important = raw.get('important', False)
+  if type(important) is not bool:
+    raise ApiError(422, 'bad_compact', 'compact.important must be a boolean')
+  wmid = raw.get('widget_message_id')
+  if wmid is not None and (type(wmid) is not int or not 1 <= wmid < 2**63):
+    raise ApiError(422, 'bad_compact_widget', 'compact.widget_message_id must be a positive integer')
+  wrev = raw.get('widget_rev')
+  if wrev is not None and (type(wrev) is not int or not 1 <= wrev < 2**63):
+    raise ApiError(422, 'bad_compact', 'compact.widget_rev must be a positive integer')
+  return {
+    'key': key,
+    'kind': kind,
+    'title': title,
+    'summary': summary,
+    'quiet': quiet,
+    'important': important,
+    'widget_message_id': wmid,
+    'widget_rev': wrev,
+  }
+
+
+def _compact_fallback_summary(body):
+  flat = re.sub(r'\s+', ' ', str(body or '')).strip()
+  return flat if len(flat) <= 160 else flat[:157] + '...'
+
+
+def _assert_compact_edit_eligible(body, *, has_attachments=False, reply_to_id=None,
+                                  has_human_mention=False, mentions=(), compact_row=None):
+  """Defensive guard for any future text-message edit path touching coalescable compact rows."""
+  if compact_row is None or not compact_row['coalescable']:
+    return
+  quiet = bool(compact_row['quiet'])
+  if (has_attachments or next(_question_cards(body), None) is not None or reply_to_id is not None
+      or len(str(body or '')) > _COMPACT_MAX_BODY_CHARS or has_human_mention
+      or (not quiet and bool(mentions))):
+    raise ApiError(422, 'compact_edit_ineligible',
+                   'cannot edit a coalescable compact message into an ineligible state')
+
+
 class MessagingMixin:
 
   def _init_messaging(self):
@@ -328,6 +407,20 @@ class MessagingMixin:
       if cv and cv['kind'] == 'human_dm':
         return False
     return self._is_member(c, conv_id, viewer['id'])
+
+  def _agent_spectator(self, c, viewer, include_all):
+    # include_all requests the exception (and for MCP carries the seat opt-in).
+    # It is never itself authority. Check current standing in the read snapshot.
+    if not include_all or viewer['kind'] != 'agent':
+      return False
+    live = self._principal(c, viewer['id'])
+    return is_senator(live) and live['kind'] == 'agent'
+
+  def _can_observe(self, c, viewer, kind, include_all):
+    """Additional read access only. Never use for participation or delivery."""
+    if viewer['kind'] == 'owner':
+      return include_all and kind != 'human_dm'
+    return self._agent_spectator(c, viewer, include_all)
 
   def _lookup_principal(self, c, to, allow_revoked=False):
     if type(to) is int or (isinstance(to, str) and to.isdigit()):
@@ -506,6 +599,8 @@ class MessagingMixin:
     """Only the REST, Shell and MCP Guest allowlists call this. Never route to a DM or comment thread."""
     with self.db.tx() as c:
       self.require_guest_post_chat(c, guest, cid)
+      if isinstance(data, dict) and 'compact' in data and data['compact'] is not None:
+        raise ApiError(403, 'compact_agent_only', 'only agents may send compact messages')
       fields = {'body', 'reply_to'}
       ids = []
       if 'attachment_ids' in data and 'shell_session_hash' in guest.keys():
@@ -644,7 +739,7 @@ class MessagingMixin:
 
   def send(self, sender, to=None, body=None, mode=None, client_msg_id=None, reply_to_id=None,
            attachment_ids=None, client_sent_at=None, conversation_id=None, *, steer_target_id=None,
-           awaiting_owner=False, hook_fallback=False, legatus_transport=False):
+           awaiting_owner=False, hook_fallback=False, legatus_transport=False, compact=None):
     """Sender always comes from the credential, never from the request body."""
     with self.db.tx() as c:
       res = self._send_in_tx(
@@ -652,7 +747,7 @@ class MessagingMixin:
         reply_to_id=reply_to_id, attachment_ids=attachment_ids,
         client_sent_at=client_sent_at, conversation_id=conversation_id,
         steer_target_id=steer_target_id, awaiting_owner=awaiting_owner, hook_fallback=hook_fallback,
-        legatus_transport=legatus_transport,
+        legatus_transport=legatus_transport, compact=compact,
       )
     return self._finish_send(res)
 
@@ -715,22 +810,79 @@ class MessagingMixin:
     caps = loads(row['capabilities'], {}) if row else {}
     return not (isinstance(caps, dict) and caps.get('guest_turns') is False)
 
+  def _hidden_quiet_ids(self, c, viewer, mids):
+    """A visible reply, pin or task reference does not confer access to its target."""
+    if viewer is None:
+      return set()
+    return {r[0] for r in self._batched(
+      'SELECT wa.action_message_id FROM widget_actions wa JOIN widget_states ws '
+      'ON ws.message_id=wa.widget_message_id WHERE wa.action_message_id IN ({marks}) '
+      'AND wa.quiet=1 AND ws.controller_principal_id != ? AND wa.actor_principal_id != ?',
+      [mid for mid in mids if mid is not None], tail=(viewer['id'], viewer['id']), c=c)}
+
   def _is_hidden_quiet_action(self, c, m, viewer):
     if m is None or m['message_kind'] != 'widget_action' or viewer is None:
       return False
-    return c.execute(
-      'SELECT 1 FROM widget_actions wa JOIN widget_states ws ON ws.message_id=wa.widget_message_id '
-      'WHERE wa.action_message_id=? AND wa.quiet=1 '
-      'AND ws.controller_principal_id != ? AND wa.actor_principal_id != ? LIMIT 1',
-      (m['id'], viewer['id'], viewer['id']),
-    ).fetchone() is not None
+    return bool(self._hidden_quiet_ids(c, viewer, [m['id']]))
+
+  def _compact_run_anchor_in_tx(self, c, conv_id, sender_id, compact_key, new_mid, coalescable):
+    if not coalescable:
+      return new_mid
+    prev = c.execute(
+      'SELECT messages.id, messages.sender_id, '
+      'cm.run_anchor_id, cm.compact_key, cm.coalescable '
+      'FROM messages LEFT JOIN message_compact_meta cm ON cm.message_id = messages.id '
+      'WHERE messages.conversation_id = ? AND messages.comment_thread_id IS NULL AND messages.id < ? '
+      "AND NOT (messages.message_kind = 'widget_action' AND EXISTS ("
+      'SELECT 1 FROM widget_actions wa WHERE wa.action_message_id = messages.id AND wa.quiet = 1)) '
+      'ORDER BY messages.id DESC LIMIT 1',
+      (conv_id, new_mid),
+    ).fetchone()
+    if (prev is not None and prev['coalescable'] == 1
+        and prev['sender_id'] == sender_id
+        and prev['compact_key'] == compact_key
+        and not c.execute('SELECT 1 FROM comment_threads WHERE parent_message_id=? LIMIT 1',
+                          (prev['id'],)).fetchone()):
+      return prev['run_anchor_id']
+    return new_mid
+
+  def _insert_compact_meta_in_tx(self, c, conv_id, sender_id, new_mid, compact_norm, *,
+                                 effective_quiet, coalescable):
+    run_anchor_id = self._compact_run_anchor_in_tx(
+      c, conv_id, sender_id, compact_norm['key'], new_mid, coalescable,
+    )
+    c.execute(
+      'INSERT INTO message_compact_meta('
+      'message_id, conversation_id, sender_id, run_anchor_id, compact_key, compact_kind, '
+      'compact_title, compact_summary, quiet, important, coalescable, widget_message_id, widget_rev) '
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      (
+        new_mid, conv_id, sender_id, run_anchor_id, compact_norm['key'], compact_norm['kind'],
+        compact_norm['title'], compact_norm['summary'], int(bool(effective_quiet)),
+        int(bool(compact_norm['important'])), int(bool(coalescable)),
+        compact_norm['widget_message_id'], compact_norm['widget_rev'],
+      ),
+    )
+    return {
+      'run_id': run_anchor_id,
+      'key': compact_norm['key'],
+      'kind': compact_norm['kind'],
+      'title': compact_norm['title'],
+      'summary': compact_norm['summary'],
+      'quiet': bool(effective_quiet),
+      'important': bool(compact_norm['important']),
+      'coalescable': bool(coalescable),
+      'widget_message_id': compact_norm['widget_message_id'],
+      'widget_rev': compact_norm['widget_rev'],
+    }
 
   def _send_in_tx(self, c, sender, to=None, body=None, mode=None, client_msg_id=None, reply_to_id=None,
                   attachment_ids=None, client_sent_at=None, conversation_id=None, *,
                   conv=None, recipient=None, comment_thread_id=None, comment_op=None,
                   comment_target_override=None, parent_msg=None, thread_row=None, now=None,
                   steer_target_id=None, awaiting_owner=False, hook_fallback=False, legatus_transport=False,
-                  source='human', explicit_targets=None):
+                  source='human', explicit_targets=None, compact=None):
+    compact_norm = _parse_compact_input(compact, sender, comment_thread_id=comment_thread_id)
     body = str(body or '')
     ids = self.validate_attachment_ids(attachment_ids)
     if not body.strip() and not ids:
@@ -828,6 +980,14 @@ class MessagingMixin:
         return {'message': None, 'duplicate': False, 'suppressed': True, 'silent_ack': True,
                 'reason': 'no_reply_sentinel', 'to_owner': True}
 
+      if compact_norm is not None and comment_thread_id is not None:
+        raise ApiError(422, 'compact_top_level_only', 'compact metadata is not allowed in comment threads')
+      if compact_norm is not None and compact_norm['widget_message_id'] is not None:
+        if not c.execute(
+          "SELECT 1 FROM messages WHERE id=? AND conversation_id=? AND message_kind='widget'",
+          (compact_norm['widget_message_id'], conv['id']),
+        ).fetchone():
+          raise ApiError(422, 'bad_compact_widget', 'widget_message_id must reference a widget in this conversation')
       notify_steer_targets = []
       steer_row_out = None
       group_chat = conv['kind'] in ('project', 'task')
@@ -835,9 +995,52 @@ class MessagingMixin:
         dup = c.execute('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?',
                         (sender['id'], client_msg_id)).fetchone()
         if dup:
+          dup_cm = c.execute('SELECT * FROM message_compact_meta WHERE message_id=?', (dup['id'],)).fetchone()
+          compact_match = False
+          if compact_norm is None and dup_cm is None:
+            compact_match = True
+          elif compact_norm is not None and dup_cm is not None:
+            # Compute human-mention quiet override consistently with initial insert so replays succeed.
+            dup_has_human = False
+            if group_chat:
+              dup_mentions = _extract_mentions(body)
+              owner_replied = orig is not None and bool(c.execute(
+                "SELECT 1 FROM principals WHERE id=? AND kind='owner' AND status='admitted'",
+                (orig['sender_id'],)).fetchone())
+              if dup_mentions or owner_replied:
+                dup_hrows = c.execute(
+                  "SELECT id, 'owner' AS handle FROM principals WHERE kind='owner' AND status='admitted' "
+                  "UNION SELECT DISTINCT p.id, LOWER(p.handle) AS handle FROM guest_invites i "
+                  "JOIN users u ON u.principal_id=i.guest_id AND u.role='guest' AND u.status='active' "
+                  "JOIN principals p ON p.id=i.guest_id AND p.status='admitted' "
+                  "WHERE EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=?) "
+                  "OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=? AND gt.grant_mode!='inherit_restriction'))",
+                  (conv['project_id'], conv['task_id'], conv['task_id']),
+                ).fetchall()
+                dup_handles = {r['handle'] for r in dup_hrows if r['id'] != sender['id'] and r['handle']}
+                dup_check_mentions = list(dup_mentions) + (['owner'] if owner_replied else [])
+                dup_has_human = any(h in dup_handles for h in dup_check_mentions)
+            else:
+              dm_m = _extract_mentions(body)
+              dup_has_human = ('owner' in dm_m) or (
+                recipient is not None and recipient['kind'] == 'guest'
+                and recipient['handle'] and recipient['handle'].lower() in dm_m
+              )
+            eff_quiet_cmp = int(False if dup_has_human else compact_norm['quiet'])
+            compact_match = (
+              dup_cm['compact_key'] == compact_norm['key']
+              and dup_cm['compact_kind'] == compact_norm['kind']
+              and dup_cm['compact_title'] == compact_norm['title']
+              and dup_cm['compact_summary'] == compact_norm['summary']
+              and dup_cm['quiet'] == eff_quiet_cmp
+              and dup_cm['important'] == int(compact_norm['important'])
+              and dup_cm['widget_message_id'] == compact_norm['widget_message_id']
+              and dup_cm['widget_rev'] == compact_norm['widget_rev']
+            )
           if (dup['message_kind'] != 'text' or dup['body'] != body or dup['conversation_id'] != conv['id']
               or (not group_chat and dup['recipient_id'] != recipient['id'])
-              or dup['reply_to_id'] != reply_to_id or dup['comment_thread_id'] != comment_thread_id):
+              or dup['reply_to_id'] != reply_to_id or dup['comment_thread_id'] != comment_thread_id
+              or not compact_match):
             raise ApiError(409, 'client_msg_id_conflict',
                            'client_msg_id already used with different message content')
           return {'message': self.message_view(dup['id'], c=c, viewer=sender), 'duplicate': True, 'to_owner': True}
@@ -954,6 +1157,19 @@ class MessagingMixin:
           c.execute('INSERT OR IGNORE INTO message_mentions(message_id, principal_id) VALUES (?, ?)',
                     (cur.lastrowid, pid))
         self.bind_attachments(c, ids, cur.lastrowid, sender['id'], shell='shell_session_hash' in sender.keys())
+        compact_ev = None
+        if compact_norm is not None:
+          has_human_mention = bool(mentioned_human_ids)
+          effective_quiet = False if has_human_mention else compact_norm['quiet']
+          coalescable = int(
+            not compact_norm['important'] and not ids and next(_question_cards(body), None) is None
+            and reply_to_id is None and len(body) <= _COMPACT_MAX_BODY_CHARS
+            and not has_human_mention and not (not effective_quiet and bool(mentions))
+          )
+          compact_ev = self._insert_compact_meta_in_tx(
+            c, conv['id'], sender['id'], cur.lastrowid, compact_norm,
+            effective_quiet=effective_quiet, coalescable=coalescable,
+          )
         if comment_thread_id is None:
           self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
         self._mcp_events_enqueue(c, conv['id'], cur.lastrowid, sender['id'], now, comment_thread_id)
@@ -977,11 +1193,13 @@ class MessagingMixin:
             dismissed=False,
           )
         else:
+          msg_ev_extra = {'compact': compact_ev} if compact_ev is not None else {}
           self.events.append(c, 'message', id=cur.lastrowid, conversation_id=conv['id'],
                              conversation_kind=conv['kind'],
                              state='waiting' if has_targets else 'delivered', sender_id=sender['id'],
                              recipient_ids=[t['id'] for t in targets],
-                             mentions_owner=bool(owner and owner['id'] in mentioned_human_ids))
+                             mentions_owner=bool(owner and owner['id'] in mentioned_human_ids),
+                             **msg_ev_extra)
         view = self.message_view(cur.lastrowid, c=c, viewer=sender)
         to_owner = not has_targets
       else:
@@ -1042,6 +1260,23 @@ class MessagingMixin:
           if srow['status'] == 'queued':
             notify_steer_targets.append(recipient['id'])
         self.bind_attachments(c, ids, cur.lastrowid, sender['id'])
+        compact_ev = None
+        if compact_norm is not None:
+          dm_mentions = _extract_mentions(body)
+          has_human_mention = ('owner' in dm_mentions) or (
+            recipient['kind'] == 'guest' and bool(recipient['handle'])
+            and recipient['handle'].lower() in dm_mentions
+          )
+          effective_quiet = False if has_human_mention else compact_norm['quiet']
+          coalescable = int(
+            not compact_norm['important'] and not ids and next(_question_cards(body), None) is None
+            and reply_to_id is None and len(body) <= _COMPACT_MAX_BODY_CHARS
+            and not has_human_mention and not (not effective_quiet and bool(dm_mentions))
+          )
+          compact_ev = self._insert_compact_meta_in_tx(
+            c, conv['id'], sender['id'], cur.lastrowid, compact_norm,
+            effective_quiet=effective_quiet, coalescable=coalescable,
+          )
         if not immediate_dm and comment_thread_id is None:
           self._questions_on_insert(c, cur.lastrowid)       # Task #67: open, answer or supersede cards
         self._mcp_events_enqueue(c, conv['id'], cur.lastrowid, sender['id'], now, comment_thread_id)
@@ -1066,9 +1301,10 @@ class MessagingMixin:
             **(dm_extra or {'conversation_kind': conv['kind']}),
           )
         else:
+          msg_ev_extra = {'compact': compact_ev} if compact_ev is not None else {}
           self.events.append(c, 'message', id=cur.lastrowid, conversation_id=conv['id'],
                              state='delivered' if to_owner else 'waiting', sender_id=sender['id'],
-                             recipient_id=recipient['id'], **dm_extra)
+                             recipient_id=recipient['id'], **dm_extra, **msg_ev_extra)
         view = self.message_view(cur.lastrowid, c=c, viewer=sender)
       if sender['kind'] == 'agent':
         self._settle_mcp_deliveries_in_tx(c, sender['id'], conv['id'], view['id'] - 1, now)
@@ -1076,11 +1312,11 @@ class MessagingMixin:
               'notify_steer_targets': notify_steer_targets, 'steer': steer_row_out}
 
   def reply(self, sender, message_id, body, mode=None, client_msg_id=None, attachment_ids=None,
-            client_sent_at=None, *, awaiting_owner=False, hook_fallback=False, legatus_transport=True):
+            client_sent_at=None, *, awaiting_owner=False, hook_fallback=False, legatus_transport=True, compact=None):
     return self.send(sender, None, body, mode=mode, client_msg_id=client_msg_id,
                      reply_to_id=int(message_id), attachment_ids=attachment_ids,
                      client_sent_at=client_sent_at, awaiting_owner=awaiting_owner, hook_fallback=hook_fallback,
-                     legatus_transport=legatus_transport)
+                     legatus_transport=legatus_transport, compact=compact)
 
   def _close_conversation_progress(self, c, pid, conv_id, comment_thread_id, now, *, up_to_id=None):
     bound_msg = ' AND m.id<=?' if up_to_id is not None else ''
@@ -1522,6 +1758,8 @@ class MessagingMixin:
     quoted = {o['id']: o for o in batched(
       'SELECT m.id, m.conversation_id, m.body, p.display_name FROM messages m JOIN principals p '
       'ON p.id = m.sender_id WHERE m.id IN ({marks})', reply_ids)} if reply_ids else {}
+    for hidden in self._hidden_quiet_ids(c, viewer, quoted):
+      del quoted[hidden]
     empty = [o['id'] for o in quoted.values() if not o['body'].strip()]
     summaries = self.attachment_excerpts(empty, c=c)
     progress = self._progress_views(found, rows, batched, viewer=viewer)
@@ -1548,6 +1786,10 @@ class MessagingMixin:
       for r in batched('SELECT message_id, sender_tier, status, did_interrupt FROM agent_steer WHERE message_id IN ({marks})',
                        steer_ids)
     } if steer_ids else {})
+    compact_rows = {
+      r['message_id']: r
+      for r in batched('SELECT * FROM message_compact_meta WHERE message_id IN ({marks})', found)
+    }
     mask = for_viewer(self.db, viewer)
     out = []
     widgets = self._widget_views(rows, viewer, c)
@@ -1561,9 +1803,25 @@ class MessagingMixin:
                     'excerpt': self.excerpt(o, 160, mask=mask, summary=summaries.get(o['id'], (0, None)))}
       ct_id = m['comment_thread_id']
       st_row = steers.get(mid)
+      cm_row = compact_rows.get(mid)
+      compact_view = None
+      if cm_row is not None:
+        compact_view = {
+          'run_id': cm_row['run_anchor_id'],
+          'key': cm_row['compact_key'],
+          'kind': mask.text(cm_row['compact_kind']) if (mask and cm_row['compact_kind']) else cm_row['compact_kind'],
+          'title': mask.text(cm_row['compact_title']) if (mask and cm_row['compact_title']) else cm_row['compact_title'],
+          'summary': mask.text(cm_row['compact_summary']) if (mask and cm_row['compact_summary']) else cm_row['compact_summary'],
+          'quiet': bool(cm_row['quiet']),
+          'important': bool(cm_row['important']),
+          'coalescable': bool(cm_row['coalescable']),
+          'widget_message_id': cm_row['widget_message_id'],
+          'widget_rev': cm_row['widget_rev'],
+        }
       out.append({
         'id': m['id'], 'conversation_id': m['conversation_id'],
         'message_kind': m['message_kind'], **widgets.get(mid, {}),
+        **({'compact': compact_view} if compact_view is not None else {}),
         'conversation_kind': m['conversation_kind'],
         'conversation_title': m['conversation_title'],
         'project_id': m['project_id'], 'task_id': m['task_id'],
@@ -1719,7 +1977,7 @@ class MessagingMixin:
     return out
 
   def conversations_for(self, viewer, include_all=False, *, conv_id=None, conv_ids=None):
-    """One-way DMs are visible to the pair and Owner. Human DMs are visible to the pair only."""
+    """List joined conversations plus any authorized read-only conversations."""
     wanted = {int(cid) for cid in conv_ids} if conv_ids is not None else None
     if wanted is not None and not wanted:
       return []
@@ -1740,12 +1998,9 @@ class MessagingMixin:
           f'SELECT 1 FROM conversation_members cm WHERE cm.conversation_id=cv.id AND cm.principal_id=?)){id_filter} ORDER BY cv.id',
           (viewer['id'], *id_arg),
         )
-      elif include_all:
-        rows = self.db.all(
-          f'SELECT cv.*, {title_expr} FROM conversations cv {joins} '
-          "WHERE cv.kind != 'human_dm' AND (cv.kind != 'agent_guest' OR EXISTS ("
-          f'SELECT 1 FROM conversation_members cm WHERE cm.conversation_id=cv.id AND cm.principal_id=?)){id_filter} ORDER BY cv.id',
-          (viewer['id'], *id_arg))
+      elif self._agent_spectator(self.db.conn, viewer, include_all):
+        rows = self.db.all(f'SELECT cv.*, {title_expr} FROM conversations cv {joins} '
+                           f'WHERE 1=1{id_filter} ORDER BY cv.id', id_arg)
       else:
         rows = self.db.all(
           f'SELECT cv.*, {title_expr} FROM conversations cv {joins} '
@@ -1785,7 +2040,7 @@ class MessagingMixin:
           })
       human_peers = {}
       for cv in rows:
-        if cv['kind'] == 'human_dm':
+        if cv['kind'] == 'human_dm' and viewer['kind'] in ('owner', 'guest'):
           peer = next((m for m in members.get(cv['id'], ()) if m['id'] != viewer['id']), None)
           if peer is not None:
             human_peers[cv['id']] = peer
@@ -1810,14 +2065,30 @@ class MessagingMixin:
       empty = [r['id'] for r in lasts.values() if not r['body'].strip()]
       summaries = self.attachment_excerpts(empty)
       # Keep both badges on the same read cursor if another client reads or posts concurrently.
-      reads = {r['conversation_id']: r for r in self._batched(
-        'SELECT cv.id AS conversation_id, COALESCE(r.last_read_message_id, 0) AS cursor, '
-        '(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = cv.id '
-        "AND m.message_kind!='widget_action' AND m.comment_thread_id IS NULL "
-        'AND m.id > COALESCE(r.last_read_message_id, 0) AND m.sender_id != ?) AS unread '
-        'FROM conversations cv LEFT JOIN conversation_reads r '
-        'ON r.conversation_id = cv.id AND r.principal_id = ? WHERE cv.id IN ({marks})',
-        conv_ids, head=(viewer['id'], viewer['id']))}
+      if viewer['kind'] in ('owner', 'guest'):
+        reads = {r['conversation_id']: r for r in self._batched(
+          'SELECT cv.id AS conversation_id, COALESCE(r.last_read_message_id, 0) AS cursor, '
+          '(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = cv.id '
+          "AND m.message_kind!='widget_action' AND m.comment_thread_id IS NULL "
+          'AND m.id > COALESCE(r.last_read_message_id, 0) AND m.sender_id != ? '
+          'AND NOT EXISTS (SELECT 1 FROM message_compact_meta cm '
+          'WHERE cm.message_id = m.id AND cm.quiet = 1 AND cm.coalescable = 1)) AS unread, '
+          'EXISTS (SELECT 1 FROM message_compact_meta cm '
+          'WHERE cm.conversation_id = cv.id AND cm.quiet = 1 AND cm.coalescable = 1 '
+          'AND cm.message_id > COALESCE(r.last_read_message_id, 0) AND cm.sender_id != ?) AS unread_quiet '
+          'FROM conversations cv LEFT JOIN conversation_reads r '
+          'ON r.conversation_id = cv.id AND r.principal_id = ? WHERE cv.id IN ({marks})',
+          conv_ids, head=(viewer['id'], viewer['id'], viewer['id']))}
+      else:
+        reads = {r['conversation_id']: r for r in self._batched(
+          'SELECT cv.id AS conversation_id, COALESCE(r.last_read_message_id, 0) AS cursor, '
+          '(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = cv.id '
+          "AND m.message_kind!='widget_action' AND m.comment_thread_id IS NULL "
+          'AND m.id > COALESCE(r.last_read_message_id, 0) AND m.sender_id != ?) AS unread, '
+          '0 AS unread_quiet '
+          'FROM conversations cv LEFT JOIN conversation_reads r '
+          'ON r.conversation_id = cv.id AND r.principal_id = ? WHERE cv.id IN ({marks})',
+          conv_ids, head=(viewer['id'], viewer['id']))}
       comment_unread = self.unread_comments_map(self.db.conn, viewer['id'], conv_ids)
       mentions = {}
       last_mentioned = set()
@@ -1844,29 +2115,34 @@ class MessagingMixin:
       rd = reads.get(cv['id'])
       cu = comment_unread.get(cv['id'])
       mention = mentions.get(cv['id'])
-      mid = rd['cursor'] if rd else 0
       is_human_dm = cv['kind'] == 'human_dm'
+      spectator = viewer['kind'] == 'agent' and (is_human_dm or viewer['id'] not in member_ids)
+      if spectator:
+        rd = cu = mention = None
+      mid = rd['cursor'] if rd else 0
       peer = human_peers.get(cv['id'])
       ro, ro_reason = human_ro[cv['id']] if is_human_dm and cv['id'] in human_ro else (
-        viewer['kind'] != 'guest' and viewer['id'] not in member_ids, None)
+        spectator or (viewer['kind'] != 'guest' and viewer['id'] not in member_ids), None)
       entry = {
         'id': cv['id'], 'kind': cv['kind'], 'title': cv['title'],
         'project_id': cv['project_id'], 'task_id': cv['task_id'],
         'pinned': bool(cv['pinned']), 'pinned_at': cv['pinned_at'],
-        'unread_count': rd['unread'] if rd else 0, 'last_read_message_id': mid,
+        'unread_count': rd['unread'] if rd else 0,
+        'unread_quiet': bool(rd['unread_quiet']) if (rd and viewer['kind'] in ('owner', 'guest')) else False,
+        'last_read_message_id': mid,
         'unread_mention_count': mention['n'] if mention else 0,
         'first_unread_mention_id': mention['first_id'] if mention else None,
         'unread_comment_count': cu['count'] if cu else 0,
         'first_unread_comment_thread_id': cu['thread_id'] if cu else None,
         'first_unread_comment_parent_id': cu['parent_id'] if cu else None,
-        'open_questions': open_questions.get(cv['id'], 0),
+        'open_questions': 0 if spectator else open_questions.get(cv['id'], 0),
         'members': [{'id': m['id'], 'display_name': m['display_name'], 'handle': m['handle'],
                      'kind': m['kind'], 'status': m['status'], 'role': m['role'],
                      'avatar': loads(m['avatar'])} for m in mem],
         'read_only': ro,
         'last': ({'id': last['id'], 'excerpt': self.excerpt(last, 120, mask=mask, summary=summaries.get(last['id'], (0, None))),
                   'created_at': last['created_at'], 'sender_id': last['sender_id'],
-                  'mentions_me': last['id'] in last_mentioned} if last else None),
+                  'mentions_me': not spectator and last['id'] in last_mentioned} if last else None),
       }
       if viewer['kind'] == 'guest':
         if cu:
@@ -1878,7 +2154,7 @@ class MessagingMixin:
         entry['guests'] = group_guests.get(cv['id'], [])
       if cv['kind'] == 'agent_guest' and viewer['kind'] == 'guest':
         entry.update(read_only=True, read_only_reason='guest_dm_one_way')
-      if is_human_dm:
+      if is_human_dm and not spectator:
         entry['read_only_reason'] = ro_reason
         entry['shared'] = shared_scopes.get(peer['id'], []) if peer and not ro else []
         entry['audit_notice'] = False
@@ -1889,7 +2165,7 @@ class MessagingMixin:
 
   def conversation_for(self, viewer, conv_id, include_all=False):
     """Fetch a single conversation after verifying existence and viewer scope."""
-    with self.db.lock:
+    with self.db.read():
       exists = self.db.one('SELECT id FROM conversations WHERE id=?', (conv_id,))
       if not exists:
         raise ApiError(404, 'no_conversation', 'unknown conversation')
@@ -1988,6 +2264,9 @@ class MessagingMixin:
       raise ApiError(422, 'bad_scope', 'expected scope all or recent')
     is_guest = viewer['kind'] == 'guest'
     with self.db.read():        # Task #329: a read snapshot, not db.lock
+      spectator = self._agent_spectator(self.db.conn, viewer, include_all)
+      if viewer['kind'] == 'agent':
+        include_all = spectator
       oldest = self.events.oldest_id()
       latest = self.events.latest_id()
 
@@ -2059,7 +2338,7 @@ class MessagingMixin:
             return full_response()
           if not self.guest_event_visible(viewer, ev):
             continue
-        elif payload.get('conversation_kind') == 'human_dm':
+        elif payload.get('conversation_kind') == 'human_dm' and not spectator:
           if viewer['kind'] != 'owner' or viewer['id'] not in (payload.get('member_ids') or ()):
             continue
 
@@ -2153,8 +2432,324 @@ class MessagingMixin:
             )
       return out
 
+  def _resolve_compact_segment(self, c, conv_id, run_anchor_id, mid, quiet_sql, quiet_args,
+                               *, min_id=None, max_id=None):
+    lo_bound = min_id if min_id is not None else 0
+    hi_bound = max_id if max_id is not None else (2**63 - 1)
+    bounds = c.execute(
+      'SELECT MIN(message_id), MAX(message_id) FROM message_compact_meta '
+      'WHERE conversation_id=? AND run_anchor_id=? AND coalescable=1 '
+      'AND message_id >= ? AND message_id <= ?',
+      (conv_id, run_anchor_id, lo_bound, hi_bound),
+    ).fetchone()
+    if not bounds or bounds[0] is None:
+      return mid, mid
+    raw_min, raw_max = bounds[0], bounds[1]
+    prev_row = c.execute(
+      'SELECT MAX(messages.id) FROM messages '
+      'LEFT JOIN message_compact_meta cm ON cm.message_id = messages.id '
+      'WHERE messages.conversation_id = ? AND messages.comment_thread_id IS NULL' + quiet_sql +
+      ' AND messages.id >= ? AND messages.id < ? '
+      'AND (cm.message_id IS NULL OR cm.run_anchor_id != ? OR cm.coalescable != 1)',
+      (conv_id, *quiet_args, raw_min, mid, run_anchor_id),
+    ).fetchone()
+    next_row = c.execute(
+      'SELECT MIN(messages.id) FROM messages '
+      'LEFT JOIN message_compact_meta cm ON cm.message_id = messages.id '
+      'WHERE messages.conversation_id = ? AND messages.comment_thread_id IS NULL' + quiet_sql +
+      ' AND messages.id > ? AND messages.id <= ? '
+      'AND (cm.message_id IS NULL OR cm.run_anchor_id != ? OR cm.coalescable != 1)',
+      (conv_id, *quiet_args, mid, raw_max, run_anchor_id),
+    ).fetchone()
+    if (prev_row is None or prev_row[0] is None) and (next_row is None or next_row[0] is None):
+      return raw_min, raw_max
+    seg_lo = (prev_row[0] + 1) if (prev_row and prev_row[0] is not None) else raw_min
+    seg_hi = (next_row[0] - 1) if (next_row and next_row[0] is not None) else raw_max
+    seg_bounds = c.execute(
+      'SELECT MIN(message_id), MAX(message_id) FROM message_compact_meta '
+      'WHERE conversation_id=? AND run_anchor_id=? AND coalescable=1 '
+      'AND message_id >= ? AND message_id <= ?',
+      (conv_id, run_anchor_id, seg_lo, seg_hi),
+    ).fetchone()
+    return (seg_bounds[0], seg_bounds[1]) if (seg_bounds and seg_bounds[0] is not None) else (mid, mid)
+
+  def _collect_compact_slots_desc(self, c, conv_id, quiet_sql, quiet_args, *, upper_exclusive=None, limit=200):
+    slots = []
+    cursor_hi = upper_exclusive
+    while len(slots) < limit:
+      need = limit - len(slots)
+      if cursor_hi is None:
+        batch = c.execute(
+          'SELECT messages.id, cm.run_anchor_id, cm.coalescable '
+          'FROM messages LEFT JOIN message_compact_meta cm ON cm.message_id = messages.id '
+          'WHERE messages.conversation_id = ? AND messages.comment_thread_id IS NULL' + quiet_sql +
+          ' ORDER BY messages.id DESC LIMIT ?',
+          (conv_id, *quiet_args, need),
+        ).fetchall()
+      else:
+        batch = c.execute(
+          'SELECT messages.id, cm.run_anchor_id, cm.coalescable '
+          'FROM messages LEFT JOIN message_compact_meta cm ON cm.message_id = messages.id '
+          'WHERE messages.conversation_id = ? AND messages.comment_thread_id IS NULL' + quiet_sql +
+          ' AND messages.id < ? ORDER BY messages.id DESC LIMIT ?',
+          (conv_id, *quiet_args, cursor_hi, need),
+        ).fetchall()
+      if not batch:
+        break
+      jumped = False
+      for row in batch:
+        if len(slots) >= limit:
+          break
+        mid = row['id']
+        if row['coalescable'] == 1:
+          seg_first, seg_last = self._resolve_compact_segment(
+            c, conv_id, row['run_anchor_id'], mid, quiet_sql, quiet_args,
+            max_id=(cursor_hi - 1 if cursor_hi is not None else None),
+          )
+          slots.append({'slot': 'run', 'first_id': seg_first, 'last_id': seg_last, 'run_anchor_id': row['run_anchor_id']})
+          cursor_hi = seg_first
+          jumped = True
+          break
+        slots.append({'slot': 'msg', 'id': mid})
+        cursor_hi = mid
+      if not jumped and len(batch) < need:
+        break
+    slots.reverse()
+    return slots
+
+  def _collect_compact_slots_asc(self, c, conv_id, quiet_sql, quiet_args, *, lower_exclusive=0, limit=200):
+    slots = []
+    cursor_lo = int(lower_exclusive or 0)
+    while len(slots) < limit:
+      need = limit - len(slots)
+      batch = c.execute(
+        'SELECT messages.id, cm.run_anchor_id, cm.coalescable '
+        'FROM messages LEFT JOIN message_compact_meta cm ON cm.message_id = messages.id '
+        'WHERE messages.conversation_id = ? AND messages.comment_thread_id IS NULL' + quiet_sql +
+        ' AND messages.id > ? ORDER BY messages.id ASC LIMIT ?',
+        (conv_id, *quiet_args, cursor_lo, need),
+      ).fetchall()
+      if not batch:
+        break
+      jumped = False
+      for row in batch:
+        if len(slots) >= limit:
+          break
+        mid = row['id']
+        if row['coalescable'] == 1:
+          seg_first, seg_last = self._resolve_compact_segment(
+            c, conv_id, row['run_anchor_id'], mid, quiet_sql, quiet_args,
+            min_id=cursor_lo + 1,
+          )
+          slots.append({'slot': 'run', 'first_id': seg_first, 'last_id': seg_last, 'run_anchor_id': row['run_anchor_id']})
+          cursor_lo = seg_last
+          jumped = True
+          break
+        slots.append({'slot': 'msg', 'id': mid})
+        cursor_lo = mid
+      if not jumped and len(batch) < need:
+        break
+    return slots
+
+  def _compact_run_latest_col(self, c, conv_id, run_anchor_id, seg_first, seg_last, col):
+    row = c.execute(
+      f'SELECT {col} FROM message_compact_meta '
+      f'WHERE conversation_id=? AND run_anchor_id=? AND coalescable=1 '
+      f'AND message_id BETWEEN ? AND ? AND {col} IS NOT NULL '
+      'ORDER BY message_id DESC LIMIT 1',
+      (conv_id, run_anchor_id, seg_first, seg_last),
+    ).fetchone()
+    return row[0] if row else None
+
+  def _hydrate_compact_slots(self, c, viewer, conv_id, slots):
+    normal_ids = [s['id'] for s in slots if s['slot'] == 'msg']
+    msg_views = {}
+    if normal_ids:
+      for v in self.question_page(self.message_views(normal_ids, c=c, viewer=viewer), conv_id):
+        msg_views[v['id']] = v
+    run_slots = [s for s in slots if s['slot'] == 'run']
+    if not run_slots:
+      return [msg_views[s['id']] for s in slots if s['id'] in msg_views]
+
+    rd_row = c.execute(
+      'SELECT last_read_message_id FROM conversation_reads WHERE principal_id=? AND conversation_id=?',
+      (viewer['id'], conv_id),
+    ).fetchone()
+    last_read_id = int(rd_row[0]) if rd_row else 0
+    mask = for_viewer(self.db, viewer)
+
+    run_meta = []
+    all_tail_ids = []
+    for s in run_slots:
+      r_anc = s['run_anchor_id']
+      s0, s1 = s['first_id'], s['last_id']
+      agg = c.execute(
+        'SELECT COUNT(*) AS cnt, MIN(messages.created_at) AS min_ts, MAX(messages.created_at) AS max_ts, '
+        'MAX(1 - cm.quiet) AS has_non_quiet, '
+        'COALESCE(SUM(CASE WHEN cm.message_id > ? AND cm.sender_id != ? THEN 1 ELSE 0 END), 0) AS unread_cnt '
+        'FROM message_compact_meta cm JOIN messages ON messages.id = cm.message_id '
+        'WHERE cm.conversation_id=? AND cm.run_anchor_id=? AND cm.coalescable=1 '
+        'AND cm.message_id BETWEEN ? AND ?',
+        (last_read_id, viewer['id'], conv_id, r_anc, s0, s1),
+      ).fetchone()
+      tail_rows = c.execute(
+        'SELECT message_id, compact_key FROM message_compact_meta '
+        'WHERE conversation_id=? AND run_anchor_id=? AND coalescable=1 '
+        'AND message_id BETWEEN ? AND ? ORDER BY message_id DESC LIMIT 3',
+        (conv_id, r_anc, s0, s1),
+      ).fetchall()
+      tail_ids = [tr['message_id'] for tr in tail_rows]
+      all_tail_ids.extend(tail_ids)
+      key = tail_rows[0]['compact_key'] if tail_rows else ''
+      kind = self._compact_run_latest_col(c, conv_id, r_anc, s0, s1, 'compact_kind')
+      title = self._compact_run_latest_col(c, conv_id, r_anc, s0, s1, 'compact_title')
+      wmid = self._compact_run_latest_col(c, conv_id, r_anc, s0, s1, 'widget_message_id')
+      wrev = self._compact_run_latest_col(c, conv_id, r_anc, s0, s1, 'widget_rev')
+      if mask and kind:
+        kind = mask.text(kind)
+      if mask and title:
+        title = mask.text(title)
+      run_meta.append((s0, s1, key, kind, title, wmid, wrev, agg, tail_ids))
+
+    tail_views = {v['id']: v for v in self.message_views(all_tail_ids, c=c, viewer=viewer)}
+    run_envelopes = {}
+    for s0, s1, key, kind, title, wmid, wrev, agg, tail_ids in run_meta:
+      latest_items = []
+      for tid in tail_ids:
+        tv = tail_views.get(tid)
+        if tv is None:
+          continue
+        cm_v = tv.get('compact') or {}
+        raw_body = mask.text(tv.get('body')) if (mask and tv.get('body')) else tv.get('body')
+        summary = cm_v.get('summary') or _compact_fallback_summary(raw_body)
+        latest_items.append({
+          'id': tv['id'],
+          'sender': tv['sender'],
+          'summary': summary,
+          'kind': cm_v.get('kind'),
+          'quiet': bool(cm_v.get('quiet')),
+          'widget_rev': cm_v.get('widget_rev'),
+          'created_at': tv['created_at'],
+        })
+      head_tv = tail_views.get(tail_ids[0]) if tail_ids else None
+      has_non_quiet = bool(agg['has_non_quiet'])
+      run_envelopes[s0] = {
+        'id': s0,
+        'conversation_id': conv_id,
+        'message_kind': 'compact_run',
+        'sender': head_tv['sender'] if head_tv else None,
+        'created_at': agg['max_ts'],
+        'compact_run': {
+          'run_id': s0,
+          'first_id': s0,
+          'last_id': s1,
+          'key': key,
+          'kind': kind,
+          'title': title,
+          'count': int(agg['cnt']),
+          'quiet': not has_non_quiet,
+          'has_non_quiet': has_non_quiet,
+          'unread_count': int(agg['unread_cnt']),
+          'first_created_at': agg['min_ts'],
+          'last_created_at': agg['max_ts'],
+          'widget_message_id': wmid,
+          'latest_widget_rev': wrev,
+          'latest_summary': latest_items[0]['summary'] if latest_items else '',
+          'latest_items': latest_items,
+        },
+      }
+    out = []
+    for s in slots:
+      if s['slot'] == 'msg':
+        if s['id'] in msg_views:
+          out.append(msg_views[s['id']])
+      else:
+        if s['first_id'] in run_envelopes:
+          out.append(run_envelopes[s['first_id']])
+    return out
+
+  def compact_run_items(self, viewer, conv_id, run_id, *, before=None, limit=50,
+                        include_all=False, guest_api=False):
+    conv = self.db.one('SELECT id, kind FROM conversations WHERE id=?', (conv_id,))
+    if not conv:
+      raise ApiError(404, 'no_conversation', 'unknown conversation')
+    max_lim = 50 if (guest_api or viewer['kind'] == 'guest') else 100
+    lim = max(1, min(int(limit or 50), max_lim))
+    quiet_sql = (
+      " AND NOT (messages.message_kind='widget_action' AND EXISTS ("
+      'SELECT 1 FROM widget_actions wa JOIN widget_states ws ON ws.message_id=wa.widget_message_id '
+      'WHERE wa.action_message_id=messages.id AND wa.quiet=1 '
+      'AND ws.controller_principal_id != ? AND wa.actor_principal_id != ?))'
+    )
+    quiet_args = (viewer['id'], viewer['id'])
+    with self.db.read() as c:
+      if not (self._can_chat(c, conv_id, viewer)
+              or self._can_observe(c, viewer, conv['kind'], include_all)):
+        raise ApiError(403, 'not_member', 'you are not in this conversation')
+      anchor = c.execute(
+        'SELECT messages.id, cm.run_anchor_id, cm.compact_key '
+        'FROM messages JOIN message_compact_meta cm ON cm.message_id = messages.id '
+        'WHERE messages.conversation_id = ? AND messages.id = ? '
+        'AND messages.comment_thread_id IS NULL AND cm.coalescable = 1' + quiet_sql,
+        (conv_id, int(run_id), *quiet_args),
+      ).fetchone()
+      if not anchor:
+        raise ApiError(404, 'no_compact_run', 'unknown compact run')
+      r_anc = anchor['run_anchor_id']
+      seg_first, seg_last = self._resolve_compact_segment(
+        c, conv_id, r_anc, anchor['id'], quiet_sql, quiet_args,
+      )
+      total_count = int(c.execute(
+        'SELECT COUNT(*) FROM message_compact_meta '
+        'WHERE conversation_id=? AND run_anchor_id=? AND coalescable=1 '
+        'AND message_id BETWEEN ? AND ?',
+        (conv_id, r_anc, seg_first, seg_last),
+      ).fetchone()[0])
+      kind = self._compact_run_latest_col(c, conv_id, r_anc, seg_first, seg_last, 'compact_kind')
+      title = self._compact_run_latest_col(c, conv_id, r_anc, seg_first, seg_last, 'compact_title')
+      wmid = self._compact_run_latest_col(c, conv_id, r_anc, seg_first, seg_last, 'widget_message_id')
+      mask = for_viewer(self.db, viewer)
+      if mask and kind:
+        kind = mask.text(kind)
+      if mask and title:
+        title = mask.text(title)
+      if before is not None:
+        id_rows = c.execute(
+          'SELECT message_id FROM message_compact_meta '
+          'WHERE conversation_id=? AND run_anchor_id=? AND coalescable=1 '
+          'AND message_id BETWEEN ? AND ? AND message_id < ? '
+          'ORDER BY message_id DESC LIMIT ?',
+          (conv_id, r_anc, seg_first, seg_last, int(before), lim + 1),
+        ).fetchall()
+      else:
+        id_rows = c.execute(
+          'SELECT message_id FROM message_compact_meta '
+          'WHERE conversation_id=? AND run_anchor_id=? AND coalescable=1 '
+          'AND message_id BETWEEN ? AND ? '
+          'ORDER BY message_id DESC LIMIT ?',
+          (conv_id, r_anc, seg_first, seg_last, lim + 1),
+        ).fetchall()
+      has_more = len(id_rows) > lim
+      page_ids = [r['message_id'] for r in id_rows[:lim]]
+      items = self.message_views(page_ids, c=c, viewer=viewer)
+    return {
+      'conversation_id': conv_id,
+      'run_id': seg_first,
+      'first_id': seg_first,
+      'last_id': seg_last,
+      'key': anchor['compact_key'],
+      'kind': kind,
+      'title': title,
+      'widget_message_id': wmid,
+      'total_count': total_count,
+      'items': items,
+      'has_more': has_more,
+      'next_before': page_ids[-1] if (has_more and page_ids) else None,
+    }
+
   def conversation_messages(self, viewer, conv_id, after=0, before=None, around=None,
-                            limit=200, include_all=False, *, settle_mcp=False, settled_out=None):
+                            limit=200, include_all=False, *, settle_mcp=False, settled_out=None,
+                            compact_runs=False):
     conv = self.db.one(
       "SELECT cv.*, CASE WHEN cv.kind='task' THEN tk.title WHEN cv.kind='project' THEN pr.name "
       'ELSE NULL END AS title FROM conversations cv '
@@ -2167,23 +2762,20 @@ class MessagingMixin:
     read_only_reason = None
     audit_notice = False
     with self.db.read():        # Task #329: a read snapshot, not db.lock
-      if conv['kind'] == 'human_dm':
-        if viewer['kind'] not in ('owner', 'guest') or not self._is_member(self.db.conn, conv_id, viewer['id']):
-          raise ApiError(403, 'not_member', 'you are not in this conversation')
       member = self._can_chat(self.db.conn, conv_id, viewer)
-      if not member and (not include_all or (conv['kind'] == 'agent_guest' and viewer['kind'] != 'owner')):
+      if not member and not self._can_observe(self.db.conn, viewer, conv['kind'], include_all):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
       read_only = not member
       if conv['kind'] == 'agent_guest' and viewer['kind'] == 'guest':
         read_only, read_only_reason = True, 'guest_dm_one_way'
-      if conv['kind'] == 'human_dm':
+      if member and conv['kind'] == 'human_dm':
         other = self.db.one('SELECT principal_id FROM conversation_members WHERE conversation_id=? AND principal_id != ?',
                             (conv_id, viewer['id']))
         peer = self._principal(self.db.conn, other['principal_id']) if other else None
         ok, read_only_reason = human_dm_peer_status(self.db.conn, viewer, peer)
         read_only = not ok
       can_pin, _, _ = self._can_pin_in_conv(self.db.conn, conv, viewer)
-      pins = self._conversation_pins(self.db.conn, conv_id, for_viewer(self.db, viewer))
+      pins = self._conversation_pins(self.db.conn, conv_id, for_viewer(self.db, viewer), viewer=viewer)
     lim = max(1, min(int(limit or 200), 500))
     quiet_sql = (
       " AND NOT (messages.message_kind='widget_action' AND EXISTS ("
@@ -2192,6 +2784,91 @@ class MessagingMixin:
       'AND ws.controller_principal_id != ? AND wa.actor_principal_id != ?))'
     )
     quiet_args = (viewer['id'], viewer['id'])
+    use_compact = bool(compact_runs) and viewer['kind'] in ('owner', 'guest') and not settle_mcp
+    if use_compact:
+      after_id = int(after or 0)
+      focus_comment_thread_id = None
+      focus_comment_message_id = None
+      focus_compact_run_id = None
+      focus_message_id = None
+      with self.db.read() as c:
+        total_count = int(c.execute(
+          'SELECT COUNT(*) FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL' + quiet_sql,
+          (conv_id, *quiet_args)).fetchone()[0])
+        if around is not None:
+          mid = int(around)
+          arow = c.execute(
+            'SELECT id, comment_thread_id FROM messages WHERE conversation_id=? AND id=?' + quiet_sql,
+            (conv_id, mid, *quiet_args)).fetchone()
+          if not arow:
+            raise ApiError(404, 'no_message', 'unknown message')
+          anchor_mid = mid
+          if arow['comment_thread_id'] is not None:
+            focus_comment_thread_id = arow['comment_thread_id']
+            focus_comment_message_id = mid
+            ct = c.execute('SELECT parent_message_id FROM comment_threads WHERE id=?',
+                           (focus_comment_thread_id,)).fetchone()
+            if ct:
+              anchor_mid = ct['parent_message_id']
+          cm_anchor = c.execute(
+            'SELECT run_anchor_id, coalescable FROM message_compact_meta WHERE message_id=?',
+            (anchor_mid,),
+          ).fetchone()
+          if cm_anchor is not None and cm_anchor['coalescable'] == 1:
+            seg_first, seg_last = self._resolve_compact_segment(
+              c, conv_id, cm_anchor['run_anchor_id'], anchor_mid, quiet_sql, quiet_args,
+            )
+            focus_compact_run_id = seg_first
+            focus_message_id = mid
+            center_slot = {'slot': 'run', 'first_id': seg_first, 'last_id': seg_last,
+                           'run_anchor_id': cm_anchor['run_anchor_id']}
+            older_bound, newer_bound = seg_first, seg_last
+          else:
+            center_slot = {'slot': 'msg', 'id': anchor_mid}
+            older_bound = newer_bound = anchor_mid
+          half = max(0, (lim - 1) // 2)
+          older = self._collect_compact_slots_desc(
+            c, conv_id, quiet_sql, quiet_args, upper_exclusive=older_bound, limit=half,
+          )
+          newer = self._collect_compact_slots_asc(
+            c, conv_id, quiet_sql, quiet_args, lower_exclusive=newer_bound, limit=lim - len(older) - 1,
+          )
+          slots = older + [center_slot] + newer
+        elif before is not None:
+          slots = self._collect_compact_slots_desc(
+            c, conv_id, quiet_sql, quiet_args, upper_exclusive=int(before), limit=lim,
+          )
+        elif after_id > 0:
+          slots = self._collect_compact_slots_asc(
+            c, conv_id, quiet_sql, quiet_args, lower_exclusive=after_id, limit=lim,
+          )
+        else:
+          slots = self._collect_compact_slots_desc(
+            c, conv_id, quiet_sql, quiet_args, upper_exclusive=None, limit=lim,
+          )
+        oldest_id = (slots[0]['first_id'] if slots[0]['slot'] == 'run' else slots[0]['id']) if slots else None
+        newest_id = (slots[-1]['last_id'] if slots[-1]['slot'] == 'run' else slots[-1]['id']) if slots else None
+        has_more_before = bool(oldest_id and c.execute(
+          'SELECT 1 FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL' + quiet_sql +
+          ' AND id < ? LIMIT 1',
+          (conv_id, *quiet_args, oldest_id)).fetchone())
+        has_more_after = bool(newest_id and c.execute(
+          'SELECT 1 FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL' + quiet_sql +
+          ' AND id > ? LIMIT 1',
+          (conv_id, *quiet_args, newest_id)).fetchone())
+        hydrated = self._hydrate_compact_slots(c, viewer, conv_id, slots)
+      return {'conversation_id': conv_id, 'kind': conv['kind'], 'title': conv['title'],
+              'project_id': conv['project_id'], 'task_id': conv['task_id'],
+              'read_only': read_only, 'read_only_reason': read_only_reason,
+              **({'audit_notice': audit_notice} if conv['kind'] == 'human_dm' else {}),
+              'has_more_before': has_more_before, 'has_more_after': has_more_after,
+              'oldest_id': oldest_id, 'newest_id': newest_id, 'total_count': total_count,
+              'focus_comment_thread_id': focus_comment_thread_id,
+              'focus_comment_message_id': focus_comment_message_id,
+              'focus_compact_run_id': focus_compact_run_id,
+              'focus_message_id': focus_message_id,
+              'pins': pins, 'pin_limit': MAX_PINS_PER_CONVERSATION, 'can_pin': can_pin,
+              'messages': hydrated}
     total_count = int(self.db.one(
       'SELECT COUNT(*) FROM messages WHERE conversation_id=? AND comment_thread_id IS NULL' + quiet_sql,
       (conv_id, *quiet_args))[0])
@@ -2245,7 +2922,7 @@ class MessagingMixin:
       )))
     oldest_id = ids[0]['id'] if ids else None
     newest_id = ids[-1]['id'] if ids else None
-    if settle_mcp and newest_id is not None:
+    if settle_mcp and member and newest_id is not None:
       # settled_out: the caller notifies after releasing the database lock (Task #242).
       changed = self.settle_mcp_deliveries(viewer, conv_id, newest_id, notify=settled_out is None)
       if settled_out is not None:
@@ -2281,12 +2958,9 @@ class MessagingMixin:
       conv = self.db.one('SELECT id, kind FROM conversations WHERE id=?', (cid,))
       if not conv:
         raise ApiError(404, 'no_conversation', 'unknown conversation')
-      with self.db.lock:
-        if conv['kind'] == 'human_dm':
-          if viewer['kind'] not in ('owner', 'guest') or not self._is_member(self.db.conn, cid, viewer['id']):
-            raise ApiError(403, 'not_member', 'you are not in this conversation')
-        require_member = not include_all or (conv['kind'] == 'agent_guest' and viewer['kind'] != 'owner')
-        if require_member and not self._can_chat(self.db.conn, cid, viewer):
+      with self.db.read():
+        if not (self._can_chat(self.db.conn, cid, viewer)
+                or self._can_observe(self.db.conn, viewer, conv['kind'], include_all)):
           raise ApiError(403, 'not_member', 'you are not in this conversation')
       where.append('m.conversation_id = ?')
       args.append(cid)
@@ -2294,12 +2968,10 @@ class MessagingMixin:
       where.append('m.conversation_id IN (' + GUEST_CONVS + ')')
       args.extend((viewer['id'], viewer['id']))
     elif viewer['kind'] == 'agent':
-      where.append("cv.kind != 'human_dm'")
-      if include_all:
-        where.append("(cv.kind != 'agent_guest' OR EXISTS (SELECT 1 FROM conversation_members cm "
-                     "WHERE cm.conversation_id=m.conversation_id AND cm.principal_id=?))")
-        args.append(viewer['id'])
-      if not include_all:
+      with self.db.read() as c:
+        spectator = self._agent_spectator(c, viewer, include_all)
+      if not spectator:
+        where.append("cv.kind != 'human_dm'")
         where.append('EXISTS (SELECT 1 FROM conversation_members cm '
                      'WHERE cm.conversation_id=m.conversation_id AND cm.principal_id=?)')
         args.append(viewer['id'])
@@ -2407,12 +3079,9 @@ class MessagingMixin:
                     'JOIN conversations cv ON cv.id=m.conversation_id WHERE m.id=?', (int(mid),))
     if not m:
       raise ApiError(404, 'no_message', 'unknown message')
-    with self.db.lock:
-      if m['kind'] == 'human_dm':
-        if viewer['kind'] == 'agent' or not self._can_chat(self.db.conn, m['conversation_id'], viewer):
-          raise ApiError(403, 'not_member', 'you are not in this conversation')
-      elif (not include_all or (m['kind'] == 'agent_guest' and viewer['kind'] != 'owner')) and not self._can_chat(
-          self.db.conn, m['conversation_id'], viewer):
+    with self.db.read():
+      if not (self._can_chat(self.db.conn, m['conversation_id'], viewer)
+              or self._can_observe(self.db.conn, viewer, m['kind'], include_all)):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
       if self._is_hidden_quiet_action(self.db.conn, m, viewer):
         raise ApiError(404, 'no_message', 'unknown message')
@@ -2804,17 +3473,13 @@ class MessagingMixin:
     return {'message': self.message_view(mid, viewer=actor)}
 
   def message_lifecycle(self, viewer, mid, include_all=False):
-    with self.db.lock:
-      c = self.db.conn
+    with self.db.read() as c:
       m = c.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
       conv = c.execute('SELECT kind FROM conversations WHERE id=?', (m['conversation_id'],)).fetchone()
-      if conv and conv['kind'] == 'human_dm':
-        if viewer['kind'] not in ('owner', 'guest') or not self._is_member(c, m['conversation_id'], viewer['id']):
-          raise ApiError(403, 'not_member', 'you are not in this conversation')
-      elif (not include_all or (conv and conv['kind'] == 'agent_guest' and viewer['kind'] != 'owner')) and not self._is_member(
-          c, m['conversation_id'], viewer['id']):
+      if not conv or not (self._can_chat(c, m['conversation_id'], viewer)
+                          or self._can_observe(c, viewer, conv['kind'], include_all)):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
       if self._is_hidden_quiet_action(c, m, viewer):
         raise ApiError(404, 'no_message', 'unknown message')

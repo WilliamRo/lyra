@@ -274,7 +274,7 @@
     var count = h(doc, 'span', { class: 'proj-mem-count nb-count' });
     var usage = h(doc, 'span', { class: 'proj-mem-usage nb-usage' });
     var addBtn = o.mode === 'curate'
-      ? h(doc, 'button', { type: 'button', class: 'primary nb-add-btn', hidden: true, onclick: function () { openAddComposer(); } }, '+ Add entry')
+      ? h(doc, 'button', { type: 'button', class: 'primary nb-add-btn ctl-face', hidden: true, onclick: function () { openAddComposer(); } }, '+ Add entry')
       : null;
 
     var toggle = null;
@@ -308,7 +308,7 @@
       o.statusId ? { id: o.statusId } : {}));
     var statusText = doc.createTextNode('');
     var retry = h(doc, 'button', {
-      type: 'button', class: 'quiet proj-mem-retry nb-retry', text: 'Retry',
+      type: 'button', class: 'quiet proj-mem-retry nb-retry ctl-face', text: 'Retry',
       onclick: function () { if (o.onRetry) o.onRetry(); else if (!state.request) refresh(); },
     });
 
@@ -339,7 +339,7 @@
         type: 'button', role: 'tab', class: 'nb-layer-tab', 'data-layer': 'skills', 'aria-selected': 'false', tabindex: '-1',
         onclick: function () { setLayer('skills'); },
       }, 'Skills', skillsBadge);
-      var layerTabs = h(doc, 'div', { class: 'nb-layer-tabs', role: 'tablist', 'aria-label': 'Memory and skills' }, tabMem, tabSkills);
+      var layerTabs = h(doc, 'div', { class: 'nb-layer-tabs ctl-seg', role: 'tablist', 'aria-label': 'Memory and skills' }, tabMem, tabSkills);
       layerTabs.addEventListener('keydown', function (ev) {
         if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'Home' || ev.key === 'End') {
           ev.preventDefault();
@@ -508,7 +508,7 @@
       var errEl = h(doc, 'p', { class: 'nb-error error', role: 'alert', hidden: true });
       var splitPreviewList = h(doc, 'ol', { class: 'nb-split-preview' });
       var splitBtn = h(doc, 'button', {
-        type: 'button', class: 'ghost nb-split-toggle',
+        type: 'button', class: 'ghost nb-split-toggle ctl-face',
         onclick: function () {
           var d = getDraft(dKey);
           if (!d || d.mode !== 'add') return;
@@ -525,14 +525,14 @@
         splitPreviewList);
 
       var cancelBtn = h(doc, 'button', {
-        type: 'button', class: 'ghost nb-cancel', text: 'Cancel',
+        type: 'button', class: 'ghost nb-cancel ctl-face', text: 'Cancel',
         onclick: function () {
           clearDraft(dKey);
           render();
           if (addBtn && !addBtn.hidden) addBtn.focus({ preventScroll: true });
         },
       });
-      var saveBtn = h(doc, 'button', { type: 'submit', class: 'primary nb-save' });
+      var saveBtn = h(doc, 'button', { type: 'submit', class: 'primary nb-save ctl-face' });
       var form = h(doc, 'form', {
         class: 'nb-composer nb-add-form',
         onsubmit: function (ev) {
@@ -762,7 +762,7 @@
       var serverBody = h(doc, 'p', { class: 'nb-server-copy' });
       var staleMsg = h(doc, 'p', { class: 'nb-conflict-msg' });
       var replaceBtn = h(doc, 'button', {
-        type: 'button', class: 'primary nb-conflict-replace', text: 'Replace with mine',
+        type: 'button', class: 'primary nb-conflict-replace ctl-face', text: 'Replace with mine',
         onclick: function () {
           var d = getDraft(dKey);
           if (!d || d.mode !== 'edit' || !d.conflict || !d.conflict.latest) return;
@@ -775,7 +775,7 @@
         },
       });
       var reloadBtn = h(doc, 'button', {
-        type: 'button', class: 'ghost nb-conflict-reload', text: 'Reload latest',
+        type: 'button', class: 'ghost nb-conflict-reload ctl-face', text: 'Reload latest',
         onclick: function () {
           var d = getDraft(dKey);
           if (!d || d.mode !== 'edit' || !d.conflict || !d.conflict.latest) return;
@@ -790,7 +790,7 @@
         },
       });
       var discardBtn = h(doc, 'button', {
-        type: 'button', class: 'ghost nb-conflict-discard', text: 'Discard mine',
+        type: 'button', class: 'ghost nb-conflict-discard ctl-face', text: 'Discard mine',
         onclick: function () {
           clearDraft(dKey);
           render();
@@ -800,13 +800,13 @@
         staleMsg, serverBody, h(doc, 'div', { class: 'nb-conflict-btns' }, replaceBtn, reloadBtn, discardBtn));
 
       var cancelBtn = h(doc, 'button', {
-        type: 'button', class: 'ghost nb-cancel', text: 'Cancel',
+        type: 'button', class: 'ghost nb-cancel ctl-face', text: 'Cancel',
         onclick: function () {
           clearDraft(dKey);
           render();
         },
       });
-      var saveBtn = h(doc, 'button', { type: 'submit', class: 'primary nb-save', text: 'Save' });
+      var saveBtn = h(doc, 'button', { type: 'submit', class: 'primary nb-save ctl-face', text: 'Save' });
       var form = h(doc, 'form', {
         class: 'nb-composer nb-edit-form',
         onsubmit: function (ev) {
@@ -1030,7 +1030,7 @@
       if (proposed && canCurate) {
         actions.append(
           h(doc, 'button', {
-            type: 'button', class: 'ghost nb-approve-btn', disabled: busy, text: 'Approve',
+            type: 'button', class: 'ghost nb-approve-btn ctl-face is-compact', disabled: busy, text: 'Approve',
             onclick: function (ev) {
               ev.stopPropagation();
               runRowAction(function () {
@@ -1039,7 +1039,7 @@
             },
           }),
           h(doc, 'button', {
-            type: 'button', class: 'ghost nb-reject-btn', disabled: busy, text: 'Reject',
+            type: 'button', class: 'ghost nb-reject-btn ctl-face is-compact', disabled: busy, text: 'Reject',
             onclick: function (ev) {
               ev.stopPropagation();
               runRowAction(function () {
@@ -1054,7 +1054,7 @@
           actions.append(
             h(doc, 'span', { class: 'nb-del-prompt', text: 'Delete this entry?' }),
             h(doc, 'button', {
-              type: 'button', class: 'danger nb-del-confirm', disabled: busy, text: 'Delete',
+              type: 'button', class: 'danger nb-del-confirm ctl-face is-compact', disabled: busy, text: 'Delete',
               onclick: function (ev) {
                 ev.stopPropagation();
                 runRowAction(function () {
@@ -1063,7 +1063,7 @@
               },
             }),
             h(doc, 'button', {
-              type: 'button', class: 'ghost nb-del-cancel', disabled: busy, text: 'Cancel',
+              type: 'button', class: 'ghost nb-del-cancel ctl-face is-compact', disabled: busy, text: 'Cancel',
               onclick: function (ev) {
                 ev.stopPropagation();
                 state.confirmDeleteId = null;
@@ -1074,11 +1074,11 @@
         } else {
           actions.append(
             h(doc, 'button', {
-              type: 'button', class: 'quiet nb-edit-btn', disabled: busy, text: 'Edit',
+              type: 'button', class: 'quiet nb-edit-btn ctl-face is-compact', disabled: busy, text: 'Edit',
               onclick: function (ev) { ev.stopPropagation(); openEditComposer(entry); },
             }),
             h(doc, 'button', {
-              type: 'button', class: 'quiet nb-del-btn', disabled: busy, text: 'Delete',
+              type: 'button', class: 'quiet nb-del-btn ctl-face is-compact', disabled: busy, text: 'Delete',
               onclick: function (ev) { ev.stopPropagation(); state.confirmDeleteId = entry.id; renderRows(); },
             })
           );
@@ -1205,10 +1205,10 @@
         return;
       }
       var bar = h(doc, 'div', { class: 'list-pager is-compact' },
-        h(doc, 'button', { type: 'button', class: 'pager-btn', 'data-pager-dir': 'prev', disabled: paged.page <= 1,
+        h(doc, 'button', { type: 'button', class: 'pager-btn ctl-face is-icon', 'data-pager-dir': 'prev', disabled: paged.page <= 1,
           onclick: function () { state.page = paged.page - 1; render(); } }, '<'),
         h(doc, 'span', { class: 'pager-pos tnum', text: paged.page + '/' + paged.pages }),
-        h(doc, 'button', { type: 'button', class: 'pager-btn', 'data-pager-dir': 'next', disabled: paged.page >= paged.pages,
+        h(doc, 'button', { type: 'button', class: 'pager-btn ctl-face is-icon', 'data-pager-dir': 'next', disabled: paged.page >= paged.pages,
           onclick: function () { state.page = paged.page + 1; render(); } }, '>'));
       pagerSlot.replaceChildren(bar);
       pagerSlot.hidden = false;

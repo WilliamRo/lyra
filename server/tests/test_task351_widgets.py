@@ -24,7 +24,7 @@ from lyra_server.widgets import bundle_path
 
 class MigrationTests(unittest.TestCase):
   def test_v47_upgrade_parity_and_restart(self):
-    self.assertEqual(db.SCHEMA_VERSION, 55)
+    self.assertEqual(db.SCHEMA_VERSION, 60)
     with tempfile.TemporaryDirectory() as tmp:
       path = Path(tmp) / 'old.sqlite'
       sql = db._schema_sql()
@@ -46,7 +46,7 @@ class MigrationTests(unittest.TestCase):
         for _ in range(2):
           with closing(db.Database(path)) as old:
             self.assertEqual(signature(old), signature(fresh))
-            self.assertEqual(old._version(), 55)
+            self.assertEqual(old._version(), 60)
             self.assertEqual(tuple(old.one('SELECT message_kind,widget_message_id,body FROM messages')),
                              ('text', None, 'history'))
             self.assertIsNone(old.one('PRAGMA foreign_key_check'))
@@ -449,15 +449,17 @@ class WidgetTests(_GuestFederationBase):
     self.send(mode='static')
     self.api(self.o, 'GET', self.path)
     for viewer in observers[1:]:
-      self.api(viewer, 'GET', self.path, expected=403)
-      self.api(viewer, 'GET', self.path + '/bundle', expected=403)
+      self.assertIsNone(self.api(viewer, 'GET', self.path)['private'])
+      self.assertEqual(self.api(viewer, 'GET', self.path + '/bundle')['html'], self.spec['html'])
+    self.api(outsider, 'GET', self.path, expected=403)
     other = self._signup(self.o, 'otherdmwidget', project_ids=[self.p['id']])
     dm = self.api(guest, 'POST', 'messages', {'to': other.pid, 'body': 'Hi'})['message']
     sent = self.api(guest, 'POST', f"conversations/{dm['conversation_id']}/widgets",
                     dict(self.spec, mode='static'), 201)['message']
-    for viewer in observers:
-      self.api(viewer, 'GET', f"messages/{sent['id']}/widget", expected=403)
-      self.api(viewer, 'GET', f"messages/{sent['id']}/widget/bundle", expected=403)
+    for viewer in observers + [outsider]:
+      expected = 200 if viewer in observers[1:] else 403
+      self.api(viewer, 'GET', f"messages/{sent['id']}/widget", expected=expected)
+      self.api(viewer, 'GET', f"messages/{sent['id']}/widget/bundle", expected=expected)
 
   def test_guest_widget_publish_and_pending_upload_limits(self):
     guest = self._signup(self.o, 'uploadwidget', project_ids=[self.p['id']], can_message_agents=True)
@@ -595,7 +597,7 @@ class WidgetTests(_GuestFederationBase):
     self.assertEqual(old['bundle_sha256'], original)
     url = self.path + '/bundle'
     self.assertEqual(self.api(shell, 'GET', url + '?sha256=' + original)['html'], self.spec['html'])
-    self.assertEqual(shell.last_headers['Cache-Control'], 'private, max-age=3600, immutable')
+    self.assertEqual(shell.last_headers['Cache-Control'], 'private, no-store')
     start = self.app.events.latest_id()
     new_html = '<article>second version</article>'
     digest = hashlib.sha256(new_html.encode()).hexdigest()
@@ -617,7 +619,9 @@ class WidgetTests(_GuestFederationBase):
       self.assertNotIn('html', mismatch)
       self.assertIn('no-store', viewer.last_headers['Cache-Control'])
       self.assertEqual(self.api(viewer, 'GET', url + '?sha256=' + digest)['html'], new_html)
-      self.assertEqual(viewer.last_headers['Cache-Control'], 'private, max-age=3600, immutable')
+      expected = 'private, max-age=3600, immutable' if viewer is self.o else 'private, no-store'
+      self.assertEqual(viewer.last_headers['Cache-Control'], expected)
+      self.assertIn('Cookie', viewer.last_headers['Vary'])
       self.assertIn('Authorization', viewer.last_headers['Vary'])
     for stamp in ('', 'Z' * 64, digest + '&sha256=' + original):
       self.api(self.ctrl, 'GET', url + '?sha256=' + stamp, expected=422)

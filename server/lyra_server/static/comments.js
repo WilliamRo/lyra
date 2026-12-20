@@ -472,7 +472,7 @@
       if (!discBtn) {
         discBtn = el('button', {
           type: 'button',
-          class: 'comment-dismissed-toggle quiet',
+          class: 'comment-dismissed-toggle quiet ctl-face is-compact',
           'aria-expanded': String(discOpen),
         }, discLabel);
         discWrap.appendChild(discBtn);
@@ -594,7 +594,7 @@
     var actBtn = head.querySelector(':scope > .comment-dismiss-btn');
     if (canDismiss) {
       if (!actBtn) {
-        actBtn = el('button', { type: 'button', class: 'comment-dismiss-btn quiet' });
+        actBtn = el('button', { type: 'button', class: 'comment-dismiss-btn quiet ctl-face is-compact' });
         head.appendChild(actBtn);
       }
       actBtn.textContent = isDismissed ? 'Reopen' : 'Dismiss';
@@ -824,7 +824,7 @@
     ta.value = draft.body || '';
 
     var errEl = el('div', { class: 'comment-form-error', role: 'alert', hidden: true });
-    var sendBtn = el('button', { type: 'submit', class: 'primary comment-send-btn', text: 'Send' });
+    var sendBtn = el('button', { type: 'submit', class: 'primary comment-send-btn ctl-face', text: 'Send' });
 
     ta.addEventListener('input', function () {
       if (o.onDraftChange) o.onDraftChange(tid, { body: ta.value });
@@ -868,11 +868,11 @@
     var errEl = el('div', { class: 'comment-form-error', role: 'alert', hidden: !pending.error, text: pending.error || '' });
     var cancelBtn = el('button', {
       type: 'button',
-      class: 'quiet',
+      class: 'quiet ctl-face',
       text: 'Cancel',
       onclick: function () { if (o.onCancelCreate) o.onCancelCreate(); }
     });
-    var sendBtn = el('button', { type: 'submit', class: 'primary comment-send-btn', text: 'Comment' });
+    var sendBtn = el('button', { type: 'submit', class: 'primary comment-send-btn ctl-face', text: 'Comment' });
 
     ta.addEventListener('input', function () {
       pending.body = ta.value;

@@ -8,25 +8,25 @@
 <meta name="theme-color" content="#18191c" media="(prefers-color-scheme: dark)">
 <title>Lyra</title>
 <link rel="icon" href="/static/favicon.svg?v=8fdc0856" type="image/svg+xml">
-<script src="/static/brand.js?v=58836481"></script>
-<link rel="stylesheet" href="/static/markdown.css?v=973e5250">
+<script src="/static/brand.js?v=0d5aad1f"></script>
+<link rel="stylesheet" href="/static/markdown.css?v=609a6e68">
 <link rel="stylesheet" href="/static/avatar.css?v=dc1b801d">
-<link rel="stylesheet" href="/static/lifecycle.css?v=bdd0d6ad">
+<link rel="stylesheet" href="/static/lifecycle.css?v=9e511fdd">
 <link rel="stylesheet" href="/static/reactions.css?v=f3b1bdec">
-<link rel="stylesheet" href="/static/app.css?v=e9dd9724">
-<script src="/static/lazy.js?v=9842f988" defer></script>
-<script src="/static/markdown.js?v=feeee5e8" defer></script>
+<link rel="stylesheet" href="/static/app.css?v=f7884fd5">
+<script src="/static/lazy.js?v=de21062b" defer></script>
+<script src="/static/markdown.js?v=835d7130" defer></script>
 <script src="/static/store.js?v=910884ae" defer></script>
 <script src="/static/avatar.js?v=90051284" defer></script>
-<script src="/static/lifecycle.js?v=4d4ba0ae" defer></script>
-<script src="/static/board.js?v=3625fbd1" defer></script>
+<script src="/static/lifecycle.js?v=50b35ede" defer></script>
+<script src="/static/board.js?v=205b8038" defer></script>
 <script src="/static/reactions.js?v=0fac4c55" defer></script>
-<script src="/static/favorites.js?v=a8656b02" defer></script>
-<script src="/static/select.js?v=ca871d8b" defer></script>
+<script src="/static/favorites.js?v=26b2b487" defer></script>
+<script src="/static/select.js?v=9e5ccc42" defer></script>
 <script src="/static/hash-chips.js?v=9f9f22ed" defer></script>
 <script src="/static/recent-views.js?v=447f96e6" defer></script>
 <script src="/static/tooltip.js?v=0342dc13" defer></script>
-<script src="/static/app.js?v=e56084f0" defer></script>
+<script src="/static/app.js?v=e767b2c9" defer></script>
 </head>
 <body>
 <div id="app">
@@ -44,7 +44,7 @@
     <div class="login-layout">
       <form id="login-form" class="login-card" autocomplete="on">
         <div class="login-brand"><span class="logo-slot" data-size="52"></span><h1 class="wordmark">Lyra</h1></div>
-        <div class="seg login-as" role="radiogroup" aria-label="Sign in as">
+        <div class="seg login-as ctl-seg" role="radiogroup" aria-label="Sign in as">
           <button type="button" class="seg-btn" role="radio" data-login-role="owner" aria-checked="true">Owner</button>
           <button type="button" class="seg-btn" role="radio" data-login-role="guest" aria-checked="false" tabindex="-1">Guest</button>
         </div>
@@ -56,11 +56,11 @@
           <small id="login-pass-hint" class="muted" hidden>At least 10 characters.</small></label>
         <label id="login-remember-field" class="check"><input id="login-remember" type="checkbox"> Remember me for 30 days</label>
         <p id="login-error" role="alert" hidden></p>
-        <button id="login-submit" type="submit" class="primary solid">Sign in</button>
+        <button id="login-submit" type="submit" class="primary solid ctl-face">Sign in</button>
         <div id="login-links" hidden>
-          <button type="button" class="link-btn" data-login-state="invite">Use an invite code</button>
-          <button type="button" class="link-btn" data-login-state="reset">Forgot password?</button>
-          <button type="button" class="link-btn" data-login-state="login" hidden>Back to guest sign-in</button>
+          <button type="button" class="link-btn ctl-face" data-login-state="invite">Use an invite code</button>
+          <button type="button" class="link-btn ctl-face" data-login-state="reset">Forgot password?</button>
+          <button type="button" class="link-btn ctl-face" data-login-state="login" hidden>Back to guest sign-in</button>
         </div>
         <div class="login-providers"><span class="muted">One board for your agents on</span><span id="login-providers" class="prov-row"></span></div>
       </form>
@@ -87,7 +87,7 @@
 To use the board from other devices on your LAN or the web later, follow deploy/README.md.</pre>
         <div class="selfhost-actions">
           <span id="selfhost-status" class="selfhost-status" role="status" aria-live="polite"></span>
-          <button id="selfhost-copy" type="button" class="primary selfhost-copy">Copy prompt</button>
+          <button id="selfhost-copy" type="button" class="primary selfhost-copy ctl-face">Copy prompt</button>
         </div>
       </section>
     </div>
@@ -102,19 +102,19 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       </button>
       <span class="brand" data-live=""><span class="logo-slot" data-size="28"></span><strong class="wordmark">Lyr<span class="wm-a" data-tip="Live connection">a<span class="wm-live" aria-hidden="true"></span></span></strong></span>
       <nav class="tabs" aria-label="Sections">
-        <button type="button" data-tab="agents" class="tab tab-agents">Agents <span id="tab-needs" class="count-badge is-needs" hidden></span></button>
-        <button type="button" data-tab="chats" class="tab">Chats <span id="tab-unread" class="count-badge" hidden></span> <span id="tab-mentions" class="count-badge mention-badge" role="img" hidden></span> <span id="tab-questions" class="count-badge is-needs question-badge" role="img" hidden></span><span id="tab-ext-unread" class="tab-ext-dot" hidden aria-hidden="true"></span></button>
-        <button type="button" data-tab="projects" class="tab">Projects</button>
-        <button type="button" data-tab="senate" class="tab">Senate</button>
-        <button type="button" data-tab="guests" class="tab">Guests</button>
+        <button type="button" data-tab="agents" class="tab tab-agents ctl-face">Agents <span id="tab-needs" class="count-badge is-needs" hidden></span></button>
+        <button type="button" data-tab="chats" class="tab ctl-face">Chats <span id="tab-unread" class="count-badge" hidden></span> <span id="tab-mentions" class="count-badge mention-badge" role="img" hidden></span> <span id="tab-questions" class="count-badge is-needs question-badge" role="img" hidden></span><span id="tab-ext-unread" class="tab-ext-dot" hidden aria-hidden="true"></span></button>
+        <button type="button" data-tab="projects" class="tab ctl-face">Projects</button>
+        <button type="button" data-tab="senate" class="tab ctl-face">Senate</button>
+        <button type="button" data-tab="guests" class="tab ctl-face">Guests</button>
       </nav>
-      <button id="qs-open" type="button" class="search-trigger" aria-keyshortcuts="Control+K Meta+K"
+      <button id="qs-open" type="button" class="search-trigger ctl-face is-icon" aria-keyshortcuts="Control+K Meta+K"
               aria-label="Search agents, conversations and messages">
         <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M10.5 4a6.5 6.5 0 104.1 11.55L20 21M10.5 4a6.5 6.5 0 010 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         <span class="search-label">Search</span><kbd id="qs-kbd">Ctrl K</kbd>
       </button>
       <span id="live" class="live" role="status"><span class="live-text">connecting…</span></span>
-      <button type="button" class="icon-btn" id="fav-open" aria-label="Favorites" aria-haspopup="dialog" data-tip="Favorites"></button>
+      <button type="button" class="icon-btn ctl-face is-icon" id="fav-open" aria-label="Favorites" aria-haspopup="dialog" data-tip="Favorites"></button>
       <button id="notifyToggle" type="button" class="icon-btn" aria-haspopup="menu" aria-controls="notify-menu" aria-expanded="false" data-tip="Desktop notifications are off">
         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M6 16V11a6 6 0 0112 0v5l1.5 2h-15L6 16zM10 20.5a2.2 2.2 0 004 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><path class="bell-off" d="M4 4l16 16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         <span class="sr-only">Desktop notifications</span>
@@ -127,16 +127,16 @@ To use the board from other devices on your LAN or the web later, follow deploy/
         </span>
         <span class="sr-only">Dark theme</span>
       </button>
-      <button id="guest-identity" type="button" class="me-chip" aria-haspopup="dialog" hidden></button>
+      <button id="guest-identity" type="button" class="me-chip ctl-face is-icon" aria-haspopup="dialog" hidden></button>
       <button id="logout" type="button" class="ghost" aria-label="Sign out" data-tip="Sign out"><span>Sign out</span><svg class="logout-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M10 4H5v16h5m-1-8h11m-4-4 4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     </header>
     <div id="conn-banner" class="conn-banner" role="status" aria-live="polite" hidden>
       <span id="conn-text"></span>
-      <button id="conn-retry" type="button" class="ghost">Retry now</button>
+      <button id="conn-retry" type="button" class="ghost ctl-face">Retry now</button>
     </div>
     <div id="build-skew-banner" class="conn-banner" role="status" aria-live="polite" hidden>
       <span id="build-skew-text">Lyra was updated. Reload to continue.</span>
-      <button id="build-skew-reload" type="button" class="ghost">Reload</button>
+      <button id="build-skew-reload" type="button" class="ghost ctl-face">Reload</button>
     </div>
 
     <div class="layout" id="layout">
@@ -145,12 +145,11 @@ To use the board from other devices on your LAN or the web later, follow deploy/
           <div class="pane-title-row">
             <h2 id="agents-title" class="pane-title">Agents</h2>
             <div class="pane-head-actions">
-              <button id="roster-reset-order" type="button" class="quiet roster-head-btn" aria-label="Reset roster order" data-tip="Reset custom roster order" hidden>Reset</button>
-              <button id="roster-reorder-toggle" type="button" class="quiet roster-head-btn roster-reorder-btn" aria-pressed="false" hidden>Reorder</button>
+              <button id="roster-reorder-toggle" type="button" class="quiet roster-head-btn roster-reorder-btn ctl-face is-compact" aria-pressed="false" hidden>Reorder</button>
               <span id="agents-count" class="muted tnum"></span>
             </div>
           </div>
-          <div class="seg" role="radiogroup" aria-label="Group agents by">
+          <div class="seg ctl-seg" role="radiogroup" aria-label="Group agents by">
             <button type="button" role="radio" class="seg-btn" data-group="machine">By machine</button>
             <button type="button" role="radio" class="seg-btn" data-group="provider">By provider</button>
           </div>
@@ -195,13 +194,14 @@ To use the board from other devices on your LAN or the web later, follow deploy/
             <header id="conv-header" class="conv-header"></header>
             <button id="task-strip" class="task-now task-strip" type="button" aria-haspopup="dialog" aria-controls="task-history-dialog" data-tip-full hidden></button>
             <div id="pinned-bar" class="pinned-bar" role="region" aria-label="Pinned messages" hidden></div>
+            <p id="dm-notice" class="dm-notice" role="note" hidden></p>
             <div id="thread-search" class="thread-search" role="search" aria-label="Search this chat" hidden>
               <div class="ts-bar">
                 <svg class="ts-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M11 18a7 7 0 100-14 7 7 0 000 14zM20 20l-4.2-4.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
                 <input id="ts-input" type="search" placeholder="Search this chat" autocomplete="off" spellcheck="false"
                        role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="ts-results" aria-label="Search this chat">
                 <span id="ts-count" class="ts-count tnum" aria-live="polite"></span>
-                <button id="ts-close" type="button" class="icon-btn ts-close" aria-label="Close search" data-tip="Close search (Esc)">
+                <button id="ts-close" type="button" class="icon-btn ts-close ctl-face is-icon" aria-label="Close search" data-tip="Close search (Esc)">
                   <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
                 </button>
               </div>
@@ -209,8 +209,8 @@ To use the board from other devices on your LAN or the web later, follow deploy/
               <div id="ts-pager" class="ts-pager" hidden></div>
             </div>
             <div id="messages" class="messages scroll" aria-live="polite"></div>
-            <button id="new-pill" type="button" class="new-pill" hidden>New messages</button>
-            <button id="latest-pill" type="button" class="new-pill latest-pill" data-tip="Jump to the newest messages" hidden>
+            <button id="new-pill" type="button" class="new-pill ctl-face" hidden>New messages</button>
+            <button id="latest-pill" type="button" class="new-pill latest-pill ctl-face" data-tip="Jump to the newest messages" hidden>
               <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M12 5v14M6 13l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
               <span>Back to latest</span>
             </button>
@@ -226,24 +226,24 @@ To use the board from other devices on your LAN or the web later, follow deploy/
               <div class="composer-row">
                 <div class="composer-left">
                   <span class="tip" id="compose-attach-tip" data-tip="Attach image">
-                    <button id="compose-attach" type="button" class="icon-btn attach-btn" aria-label="Attach image">
+                    <button id="compose-attach" type="button" class="icon-btn attach-btn ctl-face is-icon" aria-label="Attach image">
                       <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" focusable="false"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
                     </button>
                   </span>
-                  <div id="compose-mode" class="seg mode-seg" role="radiogroup" aria-label="Delivery mode" hidden></div>
+                  <div id="compose-mode" class="seg mode-seg ctl-seg" role="radiogroup" aria-label="Delivery mode" hidden></div>
                   <span id="compose-mode-static" class="chip" hidden>Queue</span>
                   <span id="compose-mode-status" class="sr-only" role="status" aria-live="polite"></span>
                   <span id="compose-route" class="route-hint" aria-live="polite" hidden></span>
                 </div>
                 <div class="composer-right">
                   <span id="draft-hint" class="draft-hint muted" aria-live="polite"></span>
-                  <button id="compose-send" type="submit" class="primary solid" data-tip="Send (Ctrl+Enter)">Send</button>
+                  <button id="compose-send" type="submit" class="primary solid ctl-face" data-tip="Send (Ctrl+Enter)">Send</button>
                 </div>
               </div>
               <p id="compose-image-note" class="muted note" role="status" hidden></p>
               <div id="compose-error-wrap" class="compose-error-wrap" hidden>
                 <p id="compose-error" class="error" role="alert"></p>
-                <button id="compose-error-dismiss" type="button" class="icon-btn compose-error-dismiss" aria-label="Dismiss notice" data-tip="Dismiss notice">
+                <button id="compose-error-dismiss" type="button" class="icon-btn compose-error-dismiss ctl-face is-icon" aria-label="Dismiss notice" data-tip="Dismiss notice">
                   <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
                 </button>
               </div>
@@ -451,6 +451,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
   </div>
   <div id="ref-choice-menu" class="ctx-menu ref-choice-menu" role="menu" aria-label="Open reference" hidden></div>
   <div id="task-prio-menu" class="ctx-menu task-prio-menu" role="menu" aria-label="Task priority" hidden></div>
+  <div id="conv-overflow-menu" class="ctx-menu" role="menu" aria-label="Chat actions" hidden></div>
   <div id="unread-menu" class="ctx-menu unread-menu" role="menu" aria-label="Unread chats" hidden></div>
   <div id="pinned-backdrop" class="pinned-backdrop" hidden></div>
   <div id="pinned-popover" class="pinned-popover" role="dialog" aria-labelledby="pinned-popover-title" hidden></div>
@@ -466,8 +467,8 @@ To use the board from other devices on your LAN or the web later, follow deploy/
   </div>
 
   <dialog id="fav-dialog" class="sheet" aria-labelledby="fav-title">
-    <header class="fav-head"><h2 id="fav-title" class="pane-title">Favorites</h2><button id="fav-close" type="button" class="ghost">Close</button></header>
-    <div id="fav-filters" class="seg" role="radiogroup" aria-label="Favorite type"></div>
+    <header class="fav-head"><h2 id="fav-title" class="pane-title">Favorites</h2><button id="fav-close" type="button" class="ghost ctl-face">Close</button></header>
+    <div id="fav-filters" class="seg ctl-seg" role="radiogroup" aria-label="Favorite type"></div>
     <div id="fav-list"></div><div id="fav-pager" class="section-pager" hidden></div><p id="fav-empty" class="list-empty" role="status"></p>
   </dialog>
   <dialog id="qs-dialog" class="sheet qs" aria-label="Quick switcher">
@@ -475,7 +476,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       <input id="qs-input" type="search" placeholder="Jump to an agent, chat, section or message…" autocomplete="off"
              spellcheck="false" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-haspopup="listbox"
              aria-controls="qs-list" aria-label="Search agents, conversations, sections and messages">
-      <button id="qs-close" type="button" class="icon-btn qs-close" data-close aria-label="Close">×</button>
+      <button id="qs-close" type="button" class="icon-btn qs-close ctl-face is-icon" data-close aria-label="Close">×</button>
     </form>
     <ul id="qs-list" class="qs-list" role="listbox" aria-label="Results"></ul>
     <div class="qs-foot">
@@ -507,14 +508,14 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       <dt><kbd>Alt</kbd> / <kbd>Cmd</kbd> <kbd>0</kbd></dt><dd>Reset board zoom to 100%</dd>
       <dt><kbd>?</kbd></dt><dd>Show this list</dd>
     </dl>
-    <form method="dialog"><button class="ghost">Close</button></form>
+    <form method="dialog"><button class="ghost ctl-face">Close</button></form>
   </dialog>
 
   <dialog id="lifecycle-dialog" class="sheet" aria-labelledby="lifecycle-title">
     <div class="sheet-form">
       <h2 id="lifecycle-title" class="pane-title">Delivery details</h2>
       <div id="lifecycle-body" class="lifecycle-body" aria-live="polite"></div>
-      <div class="sheet-actions"><button type="button" class="ghost" data-close>Close</button></div>
+      <div class="sheet-actions"><button type="button" class="ghost ctl-face" data-close>Close</button></div>
     </div>
   </dialog>
 
@@ -526,8 +527,8 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       <p class="muted note">Leave it empty to show the host name again.</p>
       <p id="host-error" class="error" role="alert"></p>
       <div class="sheet-actions">
-        <button type="button" class="ghost" data-close>Cancel</button>
-        <button type="submit" class="primary">Save name</button>
+        <button type="button" class="ghost ctl-face" data-close>Cancel</button>
+        <button type="submit" class="primary ctl-face">Save name</button>
       </div>
     </form>
   </dialog>
@@ -540,8 +541,8 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       <p class="muted note">Leave empty to use the detected name.</p>
       <p id="pool-dialog-error" class="error" role="alert"></p>
       <div class="sheet-actions">
-        <button type="button" class="ghost" data-close>Cancel</button>
-        <button type="submit" class="primary">Save name</button>
+        <button type="button" class="ghost ctl-face" data-close>Cancel</button>
+        <button type="submit" class="primary ctl-face">Save name</button>
       </div>
     </form>
   </dialog>
@@ -549,7 +550,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
   <dialog id="org-memory-dialog" class="drawer-sheet" aria-labelledby="org-memory-heading">
     <header class="members-heading">
       <div><h2 id="org-memory-heading" class="pane-title">SPQR Knowledge</h2><p class="muted drawer-sub">Org-wide knowledge</p></div>
-      <button id="org-memory-close" type="button" class="icon-btn" aria-label="Close SPQR knowledge">×</button>
+      <button id="org-memory-close" type="button" class="icon-btn ctl-face is-icon" aria-label="Close SPQR knowledge">×</button>
     </header>
     <div id="org-memory-host" class="org-memory-host"></div>
     <div class="toasts" aria-live="polite"></div>
@@ -559,8 +560,8 @@ To use the board from other devices on your LAN or the web later, follow deploy/
   <dialog id="members-drawer" class="drawer-sheet" aria-labelledby="members-heading">
     <header class="members-heading">
       <div><h2 id="members-heading" class="pane-title"></h2><p id="members-subtitle"></p></div>
-      <button id="members-add" type="button" class="primary" aria-controls="members-add-tray">+ Add</button>
-      <button id="members-close" type="button" class="icon-btn" aria-label="Close members and roles" data-tip="Close">×</button>
+      <button id="members-add" type="button" class="primary ctl-face" aria-controls="members-add-tray">+ Add</button>
+      <button id="members-close" type="button" class="icon-btn ctl-face is-icon" aria-label="Close members and roles" data-tip="Close">×</button>
     </header>
     <div id="members-settings" class="drawer-settings" hidden></div>
     <div id="members-add-tray" hidden>
@@ -582,7 +583,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
           <span id="work-status"></span>
         </div>
       </div>
-      <button id="work-close" type="button" class="icon-btn" aria-label="Close work and queue" data-tip="Close">×</button>
+      <button id="work-close" type="button" class="icon-btn ctl-face is-icon" aria-label="Close work and queue" data-tip="Close">×</button>
     </header>
     <div id="work-body"></div>
     <p id="work-live" class="sr-only" role="status" aria-live="polite"></p>
@@ -601,10 +602,10 @@ To use the board from other devices on your LAN or the web later, follow deploy/
           <span id="agent-memory-handle" class="muted" hidden></span>
         </div>
       </div>
-      <button id="agent-memory-close" type="button" class="icon-btn" aria-label="Close agent knowledge and diary" data-tip="Close">×</button>
+      <button id="agent-memory-close" type="button" class="icon-btn ctl-face is-icon" aria-label="Close agent knowledge and diary" data-tip="Close">×</button>
     </header>
     <div class="am-tabbar">
-      <div class="am-tabs" role="tablist" aria-label="Agent knowledge and diary sections">
+      <div class="am-tabs ctl-seg" role="tablist" aria-label="Agent knowledge and diary sections">
         <button type="button" role="tab" id="am-tab-memory" class="am-tab" aria-controls="am-panel-memory" aria-selected="true">Memory</button>
         <button type="button" role="tab" id="am-tab-diary" class="am-tab" aria-controls="am-panel-diary" aria-selected="false" tabindex="-1">Diary</button>
       </div>
@@ -622,7 +623,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
     <form id="project-form" class="sheet-form">
       <header class="tf-head">
         <div class="tf-head-top"><h2 id="project-dialog-title" class="pane-title">New project</h2></div>
-        <div class="seg tf-tabs" role="tablist" aria-label="Editor sections">
+        <div class="seg tf-tabs ctl-seg" role="tablist" aria-label="Editor sections">
           <button type="button" class="seg-btn" role="tab" id="pf-tab-details" aria-controls="pf-panel-details" aria-selected="true">Details</button>
           <button type="button" class="seg-btn" role="tab" id="pf-tab-agents" aria-controls="pf-panel-agents" aria-selected="false" tabindex="-1">Agents <span id="pf-agent-count" class="tf-count" aria-hidden="true"></span><span id="pf-agent-sr" class="sr-only"></span></button>
         </div>
@@ -637,7 +638,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
             <span id="pf-avatar-face" class="pf-avatar-face" aria-hidden="true"></span>
             <span class="pf-avatar-text"><span class="pf-avatar-label">Avatar</span>
               <span id="pf-avatar-note" class="muted note">Saved on its own, apart from this form.</span></span>
-            <button id="pf-avatar" type="button" class="ghost" aria-describedby="pf-avatar-note">Change avatar…</button>
+            <button id="pf-avatar" type="button" class="ghost ctl-face" aria-describedby="pf-avatar-note">Change avatar…</button>
           </div>
           <label>Description <textarea id="pf-desc" rows="3"></textarea></label>
           <section id="pf-watchdog" class="wd-section" hidden></section>
@@ -649,8 +650,8 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       <div class="tf-foot">
         <p id="pf-error" class="error" role="alert"></p>
         <div class="sheet-actions">
-          <button type="button" class="ghost" data-close>Cancel</button>
-          <button type="submit" class="primary" id="pf-submit">Create project</button>
+          <button type="button" class="ghost ctl-face" data-close>Cancel</button>
+          <button type="submit" class="primary ctl-face" id="pf-submit">Create project</button>
         </div>
       </div>
     </form>
@@ -663,7 +664,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
           <h2 id="task-dialog-title" class="pane-title">New task</h2>
           <p id="tf-project" class="tf-proj"></p>
         </div>
-        <div class="seg tf-tabs" role="tablist" aria-label="Editor sections">
+        <div class="seg tf-tabs ctl-seg" role="tablist" aria-label="Editor sections">
           <button type="button" class="seg-btn" role="tab" id="tf-tab-details" aria-controls="tf-panel-details" aria-selected="true">Details</button>
           <button type="button" class="seg-btn" role="tab" id="tf-tab-agents" aria-controls="tf-panel-agents" aria-selected="false" tabindex="-1">Agents <span id="tf-agent-count" class="tf-count" aria-hidden="true"></span><span id="tf-agent-sr" class="sr-only"></span></button>
         </div>
@@ -675,7 +676,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
           <div class="tf-meta">
             <div class="tf-typecell"><span id="tf-type-label">Type</span>
               <input type="hidden" id="tf-kind" value="task">
-              <div id="tf-type" class="seg tf-type" role="group" aria-labelledby="tf-type-label">
+              <div id="tf-type" class="seg tf-type ctl-seg" role="group" aria-labelledby="tf-type-label">
                 <button type="button" class="seg-btn" data-kind="task" aria-pressed="true">Task</button>
                 <button type="button" class="seg-btn" data-kind="thread" aria-pressed="false">Thread</button>
               </div>
@@ -696,13 +697,13 @@ To use the board from other devices on your LAN or the web later, follow deploy/
         <h3 id="tf-conflict-title">Someone else changed this task</h3>
         <p class="muted note">Your edits are still in the form. Their latest version is below. Save again to replace it with yours, or use theirs.</p>
         <dl id="tf-conflict-fields" class="kv"></dl>
-        <button id="tf-use-latest" type="button" class="ghost">Use their version</button>
+        <button id="tf-use-latest" type="button" class="ghost ctl-face">Use their version</button>
       </section>
       <div class="tf-foot">
         <p id="tf-error" class="error" role="alert"></p>
         <div class="sheet-actions">
-          <button type="button" class="ghost" data-close>Cancel</button>
-          <button type="submit" class="primary" id="tf-submit">Create task</button>
+          <button type="button" class="ghost ctl-face" data-close>Cancel</button>
+          <button type="submit" class="primary ctl-face" id="tf-submit">Create task</button>
         </div>
       </div>
     </form>
@@ -718,13 +719,13 @@ To use the board from other devices on your LAN or the web later, follow deploy/
         </div>
         <div id="th-meta" class="th-meta" hidden></div>
         <div class="th-head-actions">
-          <button id="th-download-svg" type="button" class="quiet icon-btn th-download-svg" aria-label="Download SVG" data-tip="Download SVG" hidden><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-          <button id="th-copy-m21" type="button" class="ghost" hidden>Copy M21 timeline</button>
-          <button type="button" class="quiet th-close-x" data-close aria-label="Close">×</button>
+          <button id="th-download-svg" type="button" class="quiet icon-btn th-download-svg ctl-face is-icon" aria-label="Download SVG" data-tip="Download SVG" hidden><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+          <button id="th-copy-m21" type="button" class="ghost ctl-face" hidden>Copy M21 timeline</button>
+          <button type="button" class="quiet th-close-x ctl-face is-icon" data-close aria-label="Close">×</button>
         </div>
       </div>
       <div id="th-view-bar" class="tg-view-bar" hidden>
-        <div class="senate-tabs" role="tablist" aria-label="Timeline view">
+        <div class="senate-tabs ctl-seg" role="tablist" aria-label="Timeline view">
           <button type="button" class="tg-tab" data-th-view="timeline" role="tab" aria-selected="false">Timeline</button>
           <button type="button" class="tg-tab" data-th-view="log" role="tab" aria-selected="true">Log</button>
         </div>
@@ -735,7 +736,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       <ol id="th-list" class="th-list" tabindex="0" aria-label="Timeline, oldest first" aria-busy="false"></ol>
       <div id="th-pager" class="section-pager" hidden></div>
       <p id="th-status" class="muted note" role="status" aria-live="polite"></p>
-      <div class="sheet-actions"><button type="button" class="ghost" data-close>Close</button></div>
+      <div class="sheet-actions"><button type="button" class="ghost ctl-face" data-close>Close</button></div>
     </div>
   </dialog>
 
@@ -743,7 +744,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
     <div class="av-overview">
       <header class="av-phone-bar">
         <h2 id="av-account-title" class="pane-title" tabindex="-1" autofocus>Account</h2>
-        <button id="av-account-close" type="button" class="quiet av-nav" aria-label="Close">×</button>
+        <button id="av-account-close" type="button" class="quiet av-nav ctl-face is-icon" aria-label="Close">×</button>
       </header>
       <button id="av-profile" type="button" class="av-card">
         <span id="av-profile-face" aria-hidden="true"></span>
@@ -759,9 +760,9 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       <div id="av-exit-group" class="av-card"></div>
     </div>
     <header id="av-edit-head" class="av-phone-bar">
-      <button id="av-back" type="button" class="quiet av-nav" aria-label="Back to Account">‹</button>
+      <button id="av-back" type="button" class="quiet av-nav ctl-face is-icon" aria-label="Back to Account">‹</button>
       <h2 id="av-edit-title" class="pane-title"></h2>
-      <button id="av-edit-close" type="button" class="quiet av-nav" aria-label="Close">×</button>
+      <button id="av-edit-close" type="button" class="quiet av-nav ctl-face is-icon" aria-label="Close">×</button>
     </header>
   </template>
   <dialog id="avatar-dialog" class="sheet form-sheet avatar-sheet" aria-labelledby="avatar-dialog-title">
@@ -787,16 +788,16 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       <fieldset class="av-field"><legend>Color</legend><div id="av-colors" class="av-swatches" role="radiogroup" aria-label="Color"></div></fieldset>
       <fieldset class="av-field"><legend>Picture</legend>
         <div class="av-image-row">
-          <button id="av-upload" type="button" class="ghost">Upload image…</button>
-          <button id="av-remove" type="button" class="quiet" hidden>Use icon instead</button>
+          <button id="av-upload" type="button" class="ghost ctl-face">Upload image…</button>
+          <button id="av-remove" type="button" class="quiet ctl-face" hidden>Use icon instead</button>
           <span id="av-image-note" class="muted note">PNG, JPEG or WebP, up to 512 KB. Applies right away.</span>
         </div>
         <input id="av-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
       </fieldset>
       <p id="av-error" class="error" role="alert"></p>
       <div class="sheet-actions">
-        <button type="button" class="ghost" data-close>Cancel</button>
-        <button type="submit" class="primary" id="av-save">Save</button>
+        <button type="button" class="ghost ctl-face" data-close>Cancel</button>
+        <button type="submit" class="primary ctl-face" id="av-save">Save</button>
       </div>
     </form>
   </dialog>
@@ -829,8 +830,8 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       <label>Notes <textarea id="sv-notes" rows="2" maxlength="1000"></textarea></label>
       <p id="sv-error" class="error" role="alert"></p>
       <div class="sheet-actions">
-        <button type="button" class="ghost" data-close>Cancel</button>
-        <button type="submit" class="primary" id="sv-submit">Add server</button>
+        <button type="button" class="ghost ctl-face" data-close>Cancel</button>
+        <button type="submit" class="primary ctl-face" id="sv-submit">Add server</button>
       </div>
     </form>
   </dialog>
@@ -848,8 +849,8 @@ To use the board from other devices on your LAN or the web later, follow deploy/
       <textarea id="comment-sheet-body" class="comment-draft-input" rows="1" placeholder="Add a comment…" aria-label="Comment on selection"></textarea>
       <div id="comment-sheet-error" class="comment-form-error" role="alert" hidden></div>
       <div class="comment-reply-actions">
-        <button type="button" id="comment-sheet-cancel" class="quiet">Cancel</button>
-        <button type="submit" id="comment-sheet-send" class="primary">Comment</button>
+        <button type="button" id="comment-sheet-cancel" class="quiet ctl-face">Cancel</button>
+        <button type="submit" id="comment-sheet-send" class="primary ctl-face">Comment</button>
       </div>
     </form>
   </dialog>

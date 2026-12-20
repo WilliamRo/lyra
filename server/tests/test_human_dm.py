@@ -296,26 +296,30 @@ class HumanDmAndMentionsTests(ServerCase):
     self.assertEqual(guest_a.call('POST', '/api/v1/messages', {'to': 'rbac-helper', 'body': 'nope'})[0], 403)
     self.assertEqual(guest_a.call('POST', '/api/v1/messages', {'to': helper.pid, 'body': 'nope'})[0], 403)
 
-    # Regular Agent (shares project -> 200) & unshared Consul (anti-enumeration -> 404), and BOTH
-    # (including Consul can_read_all=True) are strictly 403 on ALL direct human_dm endpoints.
+    # Standing enables observation only. Contact discovery and every write remain scoped.
     self.assertEqual(helper.call('POST', '/api/v1/messages', {'to': 'iso-a', 'body': 'agent to guest'})[0], 200)
     st_con, err_con = consul.call('POST', '/api/v1/messages', {'to': 'iso-a', 'body': 'consul to guest'})
     self.assertEqual((st_con, err_con.get('error')), (404, 'no_recipient'))
     for actor, label in ((helper, 'agent'), (consul, 'consul')):
-      self.assertEqual(actor.call('GET', f'/api/v1/conversations/{cid}/messages')[0], 403, label)
+      expected = 200 if actor is consul else 403
+      self.assertEqual(actor.call('GET', f'/api/v1/conversations/{cid}/messages')[0], expected, label)
       self.assertEqual(actor.call('POST', f'/api/v1/conversations/{cid}/messages', {'body': 'forged'})[0], 403, label)
-      self.assertEqual(actor.call('GET', f'/api/v1/messages/{mid}/location')[0], 403, label)
+      self.assertEqual(actor.call('GET', f'/api/v1/messages/{mid}/location')[0], expected, label)
       st_lc, err_lc = actor.call('GET', f'/api/v1/messages/{mid}/lifecycle')
-      self.assertEqual((st_lc, err_lc.get('error')), (403, 'not_member'), label)
+      self.assertEqual(st_lc, expected, label)
+      if actor is helper:
+        self.assertEqual(err_lc.get('error'), 'not_member')
       self.assertEqual(actor.call('PUT', f'/api/v1/messages/{mid}/reactions/%F0%9F%91%8D', {})[0], 403, label)
       self.assertEqual(actor.call('POST', f'/api/v1/conversations/{cid}/read', {'last_read_message_id': mid})[0], 403, label)
-      self.assertEqual(actor.call('GET', '/api/v1/messages/search?q=SecretGuestToken')[1]['results'], [], label)
-      self.assertNotIn(cid, [c['id'] for c in actor.call('GET', '/api/v1/conversations')[1]['conversations']], label)
+      hits = actor.call('GET', '/api/v1/messages/search?q=SecretGuestToken')[1]['results']
+      self.assertEqual([m['id'] for m in hits], [mid] if actor is consul else [], label)
+      ids = [c['id'] for c in actor.call('GET', '/api/v1/conversations')[1]['conversations']]
+      self.assertEqual(cid in ids, actor is consul, label)
       st_up, err_up = self.upload_bytes(actor, TINY_PNG, filename='leak.png', content_type='image/png', conversation_id=cid)
       self.assertEqual((st_up, err_up.get('error')), (403, 'attachment_forbidden'), label)
 
     # Fix #1 & #2 & #4: Owner cannot read lifecycle, upload attachments, or pin Guest<->Guest DM,
-    # nor can Consul/Agent bypass Owner<->Guest DM lifecycle or upload oracle even after guest disable.
+    # and the additional read grant never authorizes uploads.
     self.assertEqual((owner.call('GET', f'/api/v1/messages/{mid}/lifecycle')[0],
                       owner.call('GET', f'/api/v1/messages/{mid}/lifecycle')[1].get('error')), (403, 'not_member'))
     st_oup, err_oup = self.upload_bytes(owner, TINY_PNG, filename='own_leak.png', content_type='image/png', conversation_id=cid)
@@ -330,7 +334,9 @@ class HumanDmAndMentionsTests(ServerCase):
     self.assertEqual(guest_a.call('GET', f'/api/v1/messages/{mid}/lifecycle')[0], 403)
     for actor, label in ((helper, 'agent'), (consul, 'consul')):
       st_og, err_og = actor.call('GET', f'/api/v1/messages/{og_mid}/lifecycle')
-      self.assertEqual((st_og, err_og.get('error')), (403, 'not_member'), label)
+      self.assertEqual(st_og, 200 if actor is consul else 403, label)
+      if actor is helper:
+        self.assertEqual(err_og.get('error'), 'not_member')
       st_up2, err_up2 = self.upload_bytes(actor, TINY_PNG, filename='og_leak.png', content_type='image/png', conversation_id=og_cid)
       self.assertEqual((st_up2, err_up2.get('error')), (403, 'attachment_forbidden'), label)
 
@@ -553,7 +559,7 @@ class HumanDmAndMentionsTests(ServerCase):
 
   def test_v22_to_v23_migration_and_restart_persistence(self):
     self.assertIn('message_mentions', backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 55)
+    self.assertEqual(SCHEMA_VERSION, 60)
 
     data_dir = Path(tmpdir())
     try:

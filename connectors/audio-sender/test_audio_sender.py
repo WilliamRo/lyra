@@ -1,6 +1,7 @@
 """Task #373 Stage 3: unit tests + live loopback WebRTC transfer E2E against Stage 1 Lyra."""
 import hashlib
 import io
+import ipaddress
 import json
 import logging
 import os
@@ -924,6 +925,536 @@ class AudioSenderUnitTests(unittest.TestCase):
       for item in result['silentBpCases']:
         self.assertEqual((item['rejected'], item['sent']), (True, 0), item)
 
+  def test_task388_relay_pinning_caps_header_offer_and_pair_validation(self):
+    relay_v4 = '93.184.216.34'
+    relay_alt = '93.184.216.35'
+    relay_v6 = '2606:2800:220:1:248:1893:25c8:1946'
+    priv_a = str(ipaddress.IPv4Address((10 << 24) | 1))
+    priv_cgnat = str(ipaddress.IPv4Address((100 << 24) | (64 << 16) | 1))
+
+    # RFC 9637 (3fff::/20), RFC 9602 (5f00::/16), outside 2000::/3, IPv4-mapped all rejected.
+    self.assertTrue(sender_mod.is_public_unicast_ip(relay_v4))
+    self.assertTrue(sender_mod.is_public_unicast_ip(relay_v6))
+    for bad in ('3fff::1', '5f00::1', '8000::1', '1000::1', f'::ffff:{relay_v4}', priv_a, priv_cgnat, '127.0.0.1'):
+      self.assertFalse(sender_mod.is_public_unicast_ip(bad), bad)
+      with self.assertRaises(sender_mod.SenderError):
+        sender_mod.parse_allowed_relay_ips([bad], allow_loopback=False)
+    self.assertEqual(sender_mod.parse_allowed_relay_ips(f'{relay_v4}, {relay_v6}'), (relay_v4, relay_v6))
+
+    fp = 'sha-256 ' + ':'.join(f'{i:02x}' for i in range(32))
+    good_relay_offer = (
+      'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n'
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n'
+      f'a=candidate:r1 1 udp 16777215 {relay_v4} 61005 typ relay raddr 0.0.0.0 rport 0\r\n'
+      f'a=fingerprint:{fp}\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n'
+    )
+
+    # Default sender (empty allow_relay_ips) omits X-Lyra-Audio-Caps and rejects relay with relay_not_configured.
+    s_default = sender_mod.LyraAudioSender(
+      server_url='http://127.0.0.1:8740', widget_id=1, file_path=self.m4a_path,
+      token='lywb_' + ('x' * 43), title='NoRelay', revoke_on_exit=False,
+    )
+    s_default.asset_id = 7
+    self.assertIsNone(s_default._claim_headers())
+    posted = []
+    s_default.client.call = lambda m, p, b=None, timeout=35.0: (posted.append((m, p, b)) or (200, {}))
+    try:
+      res = s_default.serve_session({
+        'session_id': 'sid_norelay_0123456789', 'transfer_id': 'tid_nr', 'asset_id': 7,
+        'mode': 'relay_fallback', 'ice_servers': [], 'offer_sdp': good_relay_offer,
+        'viewer_dtls_fingerprint': fp, 'allowed_relay_ips': [relay_v4],
+        'relay_port_min': 61000, 'relay_port_max': 61031,
+      })
+      self.assertEqual(res, {'outcome': 'rejected', 'reason': 'relay_not_configured', 'bytes': 0})
+      self.assertEqual(posted[-1][2], {'type': 'reject', 'reason': 'relay_not_configured'})
+      self.assertIsNone(s_default.cdp)
+    finally:
+      s_default.close()
+
+    # Pinned sender advertises X-Lyra-Audio-Caps: relay_fallback_v1, rejects unpinned IP & non-zero raddr & TURN creds.
+    s_pin = sender_mod.LyraAudioSender(
+      server_url='http://127.0.0.1:8740', widget_id=1, file_path=self.m4a_path,
+      token='lywb_' + ('x' * 43), title='PinnedRelay', revoke_on_exit=False,
+      allow_relay_ips=[relay_v4],
+    )
+    s_pin.asset_id = 7
+    self.assertEqual(s_pin._claim_headers(), {'X-Lyra-Audio-Caps': 'relay_fallback_v1'})
+    posted2 = []
+    s_pin.client.call = lambda m, p, b=None, timeout=35.0: (posted2.append((m, p, b)) or (200, {}))
+    try:
+      # Unpinned relay IP in offer -> relay_ip_disallowed.
+      bad_ip_offer = good_relay_offer.replace(relay_v4, relay_alt)
+      r_bad = s_pin.serve_session({
+        'session_id': 'sid_badip_0123456789', 'transfer_id': 'tid_bi', 'asset_id': 7,
+        'mode': 'relay_fallback', 'ice_servers': [], 'offer_sdp': bad_ip_offer,
+        'viewer_dtls_fingerprint': fp, 'allowed_relay_ips': [relay_alt],
+        'relay_port_min': 61000, 'relay_port_max': 61031,
+      })
+      self.assertEqual(r_bad['reason'], 'relay_ip_disallowed')
+      self.assertEqual(posted2[-1][2], {'type': 'reject', 'reason': 'relay_ip_disallowed'})
+
+      # Non-zero raddr in offer -> relay_ip_disallowed.
+      bad_raddr = good_relay_offer.replace('raddr 0.0.0.0', f'raddr {relay_v4}')
+      r_ra = s_pin.serve_session({
+        'session_id': 'sid_badra_0123456789', 'transfer_id': 'tid_ra', 'asset_id': 7,
+        'mode': 'relay_fallback', 'ice_servers': [], 'offer_sdp': bad_raddr,
+        'viewer_dtls_fingerprint': fp, 'allowed_relay_ips': [relay_v4],
+        'relay_port_min': 61000, 'relay_port_max': 61031,
+      })
+      self.assertEqual(r_ra['reason'], 'relay_ip_disallowed')
+
+      # Sender MUST still refuse TURN entries in ice_servers even in relay_fallback mode.
+      with self.assertRaisesRegex(sender_mod.SenderError, 'TURN|credential'):
+        s_pin.serve_session({
+          'session_id': 'sid_turn_0123456789', 'transfer_id': 'tid_tn', 'asset_id': 7,
+          'mode': 'relay_fallback',
+          'ice_servers': [{'urls': ['turn:turn.example.invalid:3479'], 'username': 'u', 'credential': 'c'}],
+          'offer_sdp': good_relay_offer, 'viewer_dtls_fingerprint': fp,
+          'allowed_relay_ips': [relay_v4], 'relay_port_min': 61000, 'relay_port_max': 61031,
+        })
+    finally:
+      s_pin.close()
+
+    # validate_selected_pair in relay_fallback mode (viewer-only 1-leg).
+    self.assertEqual(
+      sender_mod.validate_selected_pair(
+        {'localType': 'srflx', 'remoteType': 'relay', 'remoteAddress': relay_v4},
+        mode='relay_fallback', allowed_relay_ips=(relay_v4,),
+      ),
+      ('srflx', 'relay'),
+    )
+    self.assertEqual(
+      sender_mod.validate_selected_pair(
+        {'localType': 'host', 'remoteType': 'relay', 'remoteAddress': relay_v4},
+        mode='relay_fallback', allowed_relay_ips=(relay_v4,),
+      ),
+      ('host', 'relay'),
+    )
+    for bad_pair in (
+      {'localType': 'relay', 'remoteType': 'relay', 'remoteAddress': relay_v4},
+      {'localType': 'host', 'remoteType': 'host', 'remoteAddress': relay_v4},
+      {'localType': 'srflx', 'remoteType': 'relay', 'remoteAddress': relay_alt},
+      {'localType': 'srflx', 'remoteType': 'relay', 'remoteAddress': f'::ffff:{relay_v4}'},
+      {'localType': 'srflx', 'remoteType': 'relay'},
+    ):
+      with self.subTest(bad_pair=bad_pair):
+        with self.assertRaises(sender_mod.SenderError):
+          sender_mod.validate_selected_pair(bad_pair, mode='relay_fallback', allowed_relay_ips=(relay_v4,))
+
+  def test_task388_cli_survival_after_failed_direct_in_normal_and_once_modes(self):
+    relay_v4 = '93.184.216.34'
+    s_direct = {'session_id': 'sid_d1_0123456789abcd', 'transfer_id': 'tid_d1', 'asset_id': 7, 'mode': 'direct'}
+    s_relay = {
+      'session_id': 'sid_r1_0123456789abcd', 'transfer_id': 'tid_r1', 'asset_id': 7,
+      'mode': 'relay_fallback', 'fallback_of': 'tid_d1',
+    }
+
+    # 1. Normal mode (once=False): survives failed direct session and claims + verifies relay fallback.
+    s1 = sender_mod.LyraAudioSender(
+      server_url='http://127.0.0.1:8740', widget_id=1, file_path=self.m4a_path,
+      token='lywb_' + ('x' * 43), title='SurviveNormal', revoke_on_exit=False,
+      allow_relay_ips=[relay_v4],
+    )
+    claim_seq = [[s_direct], [s_relay]]
+    claim_hdrs = []
+    served = []
+
+    def fake_call_1(method, path, body=None, timeout=35.0, extra_headers=None):  # noqa: ARG001
+      if path.endswith('/audio/assets'):
+        return 201, {'asset': {'id': 7}}
+      if '/audio/claim' in path:
+        claim_hdrs.append(extra_headers)
+        return 200, {'sessions': claim_seq.pop(0) if claim_seq else []}
+      return 200, {}
+
+    def fake_serve_1(sess):
+      served.append(sess['mode'])
+      if sess['mode'] == 'direct':
+        raise sender_mod.SenderError('ice connection failed')
+      s1.stop()
+      return {'outcome': 'verified', 'mode': 'relay_fallback', 'bytes': 100}
+
+    s1.client.call = fake_call_1
+    s1.serve_session = fake_serve_1
+    s1.run(once=False)
+    self.assertEqual(served, ['direct', 'relay_fallback'])
+    self.assertTrue(all(h == {'X-Lyra-Audio-Caps': 'relay_fallback_v1'} for h in claim_hdrs))
+
+    # 2. --once mode (once=True) with relay pin: survives failed direct and finishes on linked relay fallback (exit 0).
+    s2 = sender_mod.LyraAudioSender(
+      server_url='http://127.0.0.1:8740', widget_id=1, file_path=self.m4a_path,
+      token='lywb_' + ('x' * 43), title='SurviveOnce', revoke_on_exit=False,
+      allow_relay_ips=[relay_v4],
+    )
+    claim_seq2 = [[s_direct], [s_relay]]
+    served2 = []
+
+    def fake_call_2(method, path, body=None, timeout=35.0, extra_headers=None):  # noqa: ARG001
+      if path.endswith('/audio/assets'):
+        return 201, {'asset': {'id': 7}}
+      if '/audio/claim' in path:
+        return 200, {'sessions': claim_seq2.pop(0) if claim_seq2 else []}
+      return 200, {}
+
+    def fake_serve_2(sess):
+      served2.append(sess['mode'])
+      if sess['mode'] == 'direct':
+        raise sender_mod.SenderError('ice connection failed')
+      return {'outcome': 'verified', 'mode': 'relay_fallback', 'bytes': 100}
+
+    s2.client.call = fake_call_2
+    s2.serve_session = fake_serve_2
+    s2.run(once=True)
+    self.assertEqual(served2, ['direct', 'relay_fallback'])
+
+    # 3. --once mode grace expiry with no fallback -> raises original direct SenderError.
+    s3 = sender_mod.LyraAudioSender(
+      server_url='http://127.0.0.1:8740', widget_id=1, file_path=self.m4a_path,
+      token='lywb_' + ('x' * 43), title='OnceTimeout', revoke_on_exit=False,
+      allow_relay_ips=[relay_v4],
+    )
+    s3.fallback_claim_grace_sec = 0.05
+    claim_seq3 = [[s_direct]]
+
+    def fake_call_3(method, path, body=None, timeout=35.0, extra_headers=None):  # noqa: ARG001
+      if path.endswith('/audio/assets'):
+        return 201, {'asset': {'id': 7}}
+      if '/audio/claim' in path:
+        if not claim_seq3:
+          time.sleep(0.03)
+          return 200, {'sessions': []}
+        return 200, {'sessions': claim_seq3.pop(0)}
+      return 200, {}
+
+    s3.client.call = fake_call_3
+    s3.serve_session = lambda _sess: (_ for _ in ()).throw(sender_mod.SenderError('ice connection failed'))
+    with self.assertRaisesRegex(sender_mod.SenderError, 'ice connection failed'):
+      s3.run(once=True)
+
+    # 4. --once mode FileModifiedError exits immediately (never waits for fallback).
+    s4 = sender_mod.LyraAudioSender(
+      server_url='http://127.0.0.1:8740', widget_id=1, file_path=self.m4a_path,
+      token='lywb_' + ('x' * 43), title='TamperFatal', revoke_on_exit=False,
+      allow_relay_ips=[relay_v4],
+    )
+    claims4 = []
+
+    def fake_call_4(method, path, body=None, timeout=35.0, extra_headers=None):  # noqa: ARG001
+      if path.endswith('/audio/assets'):
+        return 201, {'asset': {'id': 7}}
+      if '/audio/claim' in path:
+        claims4.append(1)
+        return 200, {'sessions': [s_direct]}
+      return 200, {}
+
+    s4.client.call = fake_call_4
+    s4.serve_session = lambda _sess: (_ for _ in ()).throw(sender_mod.FileModifiedError('file changed'))
+    with self.assertRaises(sender_mod.FileModifiedError):
+      s4.run(once=True)
+    self.assertEqual(len(claims4), 1)
+
+  def test_task388_cdp_bootstrap_relay_mode_pair_gating(self):
+    if not sender_mod.find_browser():
+      self.skipTest('No Chrome/Chromium/Edge binary available')
+    relay_v4 = '93.184.216.34'
+    relay_alt = '93.184.216.35'
+    fp = 'sha-256 ' + ':'.join(f'{i:02x}' for i in range(32))
+    offer_sdp = f'v=0\r\na=fingerprint:{fp}\r\n'
+    with sender_mod.CDPSession() as cdp:
+      cdp.eval_js(sender_mod._SENDER_BOOTSTRAP_JS)
+      res = cdp.eval_js(
+        f"""(async () => {{
+          const fp = {json.dumps(fp)};
+          const offer = {json.dumps(offer_sdp)};
+          let curPair = {{ lt: 'srflx', la: '198.51.101.9', rt: 'relay', ra: {json.dumps(relay_v4)} }};
+          let lastPc = null;
+          class FakeDC {{
+            constructor() {{
+              this.label = 'lyra-audio-v1'; this.ordered = true;
+              this.maxRetransmits = null; this.maxPacketLifeTime = null;
+              this.readyState = 'open'; this.bufferedAmount = 0; this.sent = 0;
+              this._ls = {{}};
+            }}
+            addEventListener(t, fn) {{ (this._ls[t] = this._ls[t] || []).push(fn); }}
+            removeEventListener() {{}}
+            send() {{ this.sent++; }}
+            close() {{ this.readyState = 'closed'; if (this.onclose) this.onclose(); }}
+          }}
+          class FakePC {{
+            constructor() {{
+              lastPc = this;
+              this.iceGatheringState = 'complete';
+              this.iceConnectionState = 'connected';
+              this.connectionState = 'connected';
+              this.localDescription = {{ type: 'answer', sdp: 'v=0\\r\\na=candidate:1 1 udp 1 198.51.101.9 5000 typ host\\r\\n' }};
+              this._iceLs = [];
+              this.sctp = {{ transport: {{ iceTransport: {{ addEventListener: (t, fn) => {{ if (t === 'selectedcandidatepairchange') this._iceLs.push(fn); }} }} }} }};
+            }}
+            addEventListener() {{}}
+            removeEventListener() {{}}
+            async setRemoteDescription() {{}}
+            async createAnswer() {{ return this.localDescription; }}
+            async setLocalDescription(a) {{ this.localDescription = a; }}
+            async getStats() {{
+              return new Map([
+                ['t1', {{ type: 'transport', selectedCandidatePairId: 'p1' }}],
+                ['p1', {{ type: 'candidate-pair', localCandidateId: 'l1', remoteCandidateId: 'r1' }}],
+                ['l1', {{ type: 'local-candidate', candidateType: curPair.lt, address: curPair.la }}],
+                ['r1', {{ type: 'remote-candidate', candidateType: curPair.rt, address: curPair.ra }}],
+              ]);
+            }}
+            firePairChange() {{ this._iceLs.forEach((fn) => fn()); }}
+            close() {{ this.connectionState = 'closed'; }}
+          }}
+          window.RTCPeerConnection = FakePC;
+
+          // 1. Valid 1-leg relay pair (local srflx + remote relay@pinned IP) passes and sends.
+          await window.__lyraSender.acceptOffer('rel_ok', offer, fp, [], 'relay_fallback', [{json.dumps(relay_v4)}]);
+          const dc1 = new FakeDC();
+          lastPc.ondatachannel({{ channel: dc1 }});
+          const p1 = await window.__lyraSender.verifyPair('rel_ok', 1000);
+          await window.__lyraSender.sendBinary('rel_ok', btoa('ok'), 500);
+          const sentOk = dc1.sent;
+
+          // 2. Mid-transfer pair switch to unpinned relay IP MUST abort with zero subsequent frames.
+          curPair = {{ lt: 'srflx', la: '198.51.101.9', rt: 'relay', ra: {json.dumps(relay_alt)} }};
+          lastPc.firePairChange();
+          await new Promise((r) => setTimeout(r, 40));
+          let switchedRejected = false;
+          try {{ await window.__lyraSender.sendBinary('rel_ok', btoa('bad'), 500); }} catch (_) {{ switchedRejected = true; }}
+          const sentAfterSwitch = dc1.sent;
+          window.__lyraSender.close('rel_ok');
+
+          // 3. Local relay candidate in relay_fallback mode MUST fail closed.
+          curPair = {{ lt: 'relay', la: {json.dumps(relay_v4)}, rt: 'relay', ra: {json.dumps(relay_v4)} }};
+          await window.__lyraSender.acceptOffer('rel_bad_loc', offer, fp, [], 'relay_fallback', [{json.dumps(relay_v4)}]);
+          const dc2 = new FakeDC();
+          lastPc.ondatachannel({{ channel: dc2 }});
+          let localRelayRejected = false;
+          try {{ await window.__lyraSender.verifyPair('rel_bad_loc', 500); }} catch (_) {{ localRelayRejected = true; }}
+          window.__lyraSender.close('rel_bad_loc');
+
+          return {{ p1, sentOk, switchedRejected, sentAfterSwitch, localRelayRejected }};
+        }})()""",
+        timeout=15.0,
+      )
+      self.assertEqual(res['p1']['localType'], 'srflx')
+      self.assertEqual(res['p1']['remoteType'], 'relay')
+      self.assertEqual(res['p1']['remoteAddress'], relay_v4)
+      self.assertEqual((res['sentOk'], res['switchedRejected'], res['sentAfterSwitch']), (1, True, 1))
+      self.assertTrue(res['localRelayRejected'])
+
+  def test_task388_r2_once_isolation_waitopen_unblock_malformed_json_and_local_pins(self):
+    relay_v4 = '93.184.216.34'
+    fp = 'sha-256 ' + ':'.join(f'{i:02x}' for i in range(32))
+
+    # 1. Parser rejections: hostname, CIDR, IPv6 zone IDs.
+    for bad_pin in ('turn.example.invalid', f'{relay_v4}/32', 'fe80::1%en0', '2606:2800:220:1::1%eth0'):
+      with self.subTest(bad_pin=bad_pin):
+        with self.assertRaises(sender_mod.SenderError):
+          sender_mod.parse_allowed_relay_ips([bad_pin])
+
+    # 2. Local relay pin enforces UDP-only and 61000-61031 EVEN if server passes widened 1..65535.
+    base_rel = (
+      'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n'
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n'
+      '{cand}\r\n'
+      f'a=fingerprint:{fp}\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n'
+    )
+    ok_udp, _ = sender_mod.validate_relay_offer_sdp(
+      base_rel.format(cand=f'a=candidate:r1 1 udp 16777215 {relay_v4} 61005 typ relay raddr 0.0.0.0 rport 0'),
+      allowed_relay_ips=(relay_v4,), port_min=1, port_max=65535,
+    )
+    self.assertTrue(ok_udp)
+    for bad_cand in (
+      f'a=candidate:r1 1 tcp 16777215 {relay_v4} 61005 typ relay raddr 0.0.0.0 rport 0',
+      f'a=candidate:r1 1 udp 16777215 {relay_v4} 60999 typ relay raddr 0.0.0.0 rport 0',
+      f'a=candidate:r1 1 udp 16777215 {relay_v4} 61032 typ relay raddr 0.0.0.0 rport 0',
+    ):
+      ok_c, reason_c = sender_mod.validate_relay_offer_sdp(
+        base_rel.format(cand=bad_cand), allowed_relay_ips=(relay_v4,), port_min=1, port_max=65535,
+      )
+      self.assertFalse(ok_c, bad_cand)
+      self.assertEqual(reason_c, 'relay_ip_disallowed')
+
+    # 3. Viewer abort text control-char stripping & NEVER classified as ice_failed / dtls_failed.
+    s_ctl = sender_mod.LyraAudioSender(
+      server_url='http://127.0.0.1:8740', widget_id=1, file_path=self.m4a_path,
+      token='lywb_' + ('x' * 43), title='SanitizeAbort', revoke_on_exit=False,
+    )
+    try:
+      win = sender_mod.UnackedWindow()
+      with self.assertRaises(sender_mod.ViewerAbortError) as ctx_ab:
+        s_ctl._handle_control({
+          'type': 'CANCEL', 'v': 1, 'transfer_id': 'tid_x',
+          'reason': 'ice connection failed\r\n\x1b[31mFAKE_LOG',
+        }, win, 'tid_x')
+      self.assertNotIn('\r', str(ctx_ab.exception))
+      self.assertNotIn('\n', str(ctx_ab.exception))
+      self.assertNotIn('\x1b', str(ctx_ab.exception))
+      self.assertEqual(sender_mod._classify_bot_cancel_reason(ctx_ab.exception), ('cancelled', 'viewer_cancelled'))
+    finally:
+      s_ctl.close()
+
+    # 4. Must-Fix #5: Malformed DataChannel JSON wrapped into SenderError and survived in run(once=False).
+    for bad_raw in ('{not valid json', '[1, 2, 3]', '42', '"just-a-string"'):
+      with self.subTest(bad_json=bad_raw):
+        with self.assertRaises(sender_mod.SenderError) as ctx_j:
+          sender_mod._parse_control_json(bad_raw)
+        self.assertEqual(sender_mod._classify_bot_cancel_reason(ctx_j.exception), ('failed', 'protocol_error'))
+
+    class MalformedJsonCDP:
+      def __init__(self):
+        self.closed = []
+      def eval_js(self, expr, timeout=25.0):  # noqa: ARG002
+        if 'acceptOffer(' in expr:
+          return 'v=0\r\nc=IN IP4 0.0.0.0\r\n'
+        if 'waitOpen(' in expr:
+          return True
+        if 'pollMessages(' in expr:
+          return {'closed': False, 'msgs': ['{broken-json']}
+        if 'close(' in expr:
+          self.closed.append(expr)
+          return None
+        return None
+      def close(self):
+        pass
+
+    s_json = sender_mod.LyraAudioSender(
+      server_url='http://127.0.0.1:8740', widget_id=1, file_path=self.m4a_path,
+      token='lywb_' + ('x' * 43), title='MalformedJsonSurvive', revoke_on_exit=False,
+    )
+    s_json.cdp = MalformedJsonCDP()
+    s_json_signals = []
+    json_claims = [[{
+      'session_id': 'sid_badjson_0123456789', 'transfer_id': 'tid_bj', 'asset_id': 7,
+      'mode': 'direct', 'ice_servers': [], 'offer_sdp': 'v=0\r\n', 'viewer_dtls_fingerprint': fp,
+    }]]
+
+    def fake_json_call(method, path, body=None, timeout=35.0, extra_headers=None):  # noqa: ARG001
+      if path.endswith('/audio/assets'):
+        return 201, {'asset': {'id': 7}}
+      if '/audio/claim' in path:
+        if json_claims:
+          return 200, {'sessions': json_claims.pop(0)}
+        s_json.stop()
+        return 200, {'sessions': []}
+      if path.endswith('/signal'):
+        s_json_signals.append(body)
+        return 200, {}
+      return 200, {}
+
+    s_json.client.call = fake_json_call
+    s_json.run(once=False)  # MUST survive malformed JSON without crashing!
+    self.assertTrue(any(b.get('type') == 'cancel' and b.get('reason') == 'protocol_error' for b in s_json_signals))
+
+    # 5. Must-Fix #1: Prompt waitOpen unblock when server reports superseded_by_fallback=True.
+    class SlowOpenCDP:
+      def __init__(self):
+        self.wait_calls = 0
+      def eval_js(self, expr, timeout=25.0):  # noqa: ARG002
+        if 'acceptOffer(' in expr:
+          return 'v=0\r\nc=IN IP4 0.0.0.0\r\n'
+        if 'waitOpen(' in expr:
+          self.wait_calls += 1
+          raise sender_mod.SenderError('WebRTC worker JS error: Error: datachannel open timeout')
+        return None
+      def close(self):
+        pass
+
+    s_unblk = sender_mod.LyraAudioSender(
+      server_url='http://127.0.0.1:8740', widget_id=1, file_path=self.m4a_path,
+      token='lywb_' + ('x' * 43), title='UnblockWaitOpen', revoke_on_exit=False,
+      allow_relay_ips=[relay_v4],
+    )
+    s_unblk.asset_id = 7
+    s_unblk.cdp = SlowOpenCDP()
+    unblk_calls = []
+
+    def fake_unblk_call(method, path, body=None, timeout=35.0, extra_headers=None):  # noqa: ARG001
+      unblk_calls.append((method, path, body))
+      if method == 'GET' and '/signal?wait=0' in path:
+        return 200, {'session_id': 'sid_u1_0123456789abcd', 'status': 'cancelled', 'superseded_by_fallback': True, 'reason': 'ice_timeout'}
+      return 200, {}
+
+    s_unblk.client.call = fake_unblk_call
+    try:
+      with self.assertRaisesRegex(sender_mod.SenderError, 'superseded by fallback'):
+        s_unblk.serve_session({
+          'session_id': 'sid_u1_0123456789abcd', 'transfer_id': 'tid_u1', 'asset_id': 7,
+          'mode': 'direct', 'ice_servers': [], 'offer_sdp': 'v=0\r\n', 'viewer_dtls_fingerprint': fp,
+        })
+      # Unblocked on the VERY FIRST slice (1 call, NOT 20s!), and skipped redundant cancel POST!
+      self.assertEqual(s_unblk.cdp.wait_calls, 1)
+      self.assertFalse(any(m == 'POST' and b and b.get('type') == 'cancel' for m, _p, b in unblk_calls))
+    finally:
+      s_unblk.close()
+
+    # 6. Must-Fix #1: --once linked-fallback isolation across BOTH claim orders AND split batches!
+    s_a_dir = {'session_id': 'sid_a_dir_0123456789', 'transfer_id': 'tid_a', 'asset_id': 7, 'mode': 'direct'}
+    s_b_dir = {'session_id': 'sid_b_dir_0123456789', 'transfer_id': 'tid_b', 'asset_id': 7, 'mode': 'direct'}
+    s_a_rel = {'session_id': 'sid_a_rel_0123456789', 'transfer_id': 'tid_a_rel', 'asset_id': 7, 'mode': 'relay_fallback', 'fallback_of': 'tid_a'}
+    s_c_rel = {'session_id': 'sid_c_rel_0123456789', 'transfer_id': 'tid_c_rel', 'asset_id': 7, 'mode': 'relay_fallback', 'fallback_of': 'tid_other'}
+
+    for case_name, batches in (
+      ('order_B_then_A_rel', [[s_a_dir], [s_b_dir, s_a_rel]]),
+      ('order_A_rel_then_B', [[s_a_dir], [s_a_rel, s_b_dir]]),
+      ('split_batches_B_and_other_relay_then_A_rel', [[s_a_dir], [s_b_dir, s_c_rel], [s_a_rel]]),
+      ('same_batch_A_dir_B_dir_A_rel', [[s_a_dir, s_b_dir, s_a_rel]]),
+    ):
+      with self.subTest(once_isolation=case_name):
+        sc = sender_mod.LyraAudioSender(
+          server_url='http://127.0.0.1:8740', widget_id=1, file_path=self.m4a_path,
+          token='lywb_' + ('x' * 43), title='OnceIso', revoke_on_exit=False,
+          allow_relay_ips=[relay_v4],
+        )
+        queue = [list(b) for b in batches]
+        claim_paths = []
+        served_ids = []
+
+        def mk_call(q, paths):
+          def _call(method, path, body=None, timeout=35.0, extra_headers=None):  # noqa: ARG001
+            if path.endswith('/audio/assets'):
+              return 201, {'asset': {'id': 7}}
+            if '/audio/claim' in path:
+              paths.append(path)
+              return 200, {'sessions': q.pop(0) if q else []}
+            return 200, {}
+          return _call
+
+        def mk_serve(sids):
+          def _serve(sess):
+            sids.append(sess['session_id'])
+            if sess['session_id'] == s_a_dir['session_id']:
+              raise sender_mod.SenderError('ice connection failed')
+            return {'outcome': 'verified', 'mode': sess.get('mode'), 'bytes': 100}
+          return _serve
+
+        sc.client.call = mk_call(queue, claim_paths)
+        sc.serve_session = mk_serve(served_ids)
+        sc.run(once=True)
+        # MUST serve ONLY Viewer A's direct + Viewer A's linked fallback; NEVER Viewer B or unrelated Viewer C!
+        self.assertEqual(served_ids, [s_a_dir['session_id'], s_a_rel['session_id']], case_name)
+        self.assertTrue(all('limit=1' in p for p in claim_paths), claim_paths)
+        if len(claim_paths) > 1:
+          self.assertTrue(all('fallback_of=tid_a' in p for p in claim_paths[1:]), claim_paths)
+
+    # 7. Claude test gap: relay claim with NO prior direct failure succeeds cleanly when pinned.
+    s_rel_only = sender_mod.LyraAudioSender(
+      server_url='http://127.0.0.1:8740', widget_id=1, file_path=self.m4a_path,
+      token='lywb_' + ('x' * 43), title='RelayDirectClaim', revoke_on_exit=False,
+      allow_relay_ips=[relay_v4],
+    )
+    served_ro = []
+    q_ro = [[s_a_rel]]
+    s_rel_only.client.call = lambda m, p, b=None, timeout=35.0, extra_headers=None: (
+      (201, {'asset': {'id': 7}}) if p.endswith('/audio/assets')
+      else (200, {'sessions': q_ro.pop(0) if q_ro else []})
+    )
+    s_rel_only.serve_session = lambda sess: (served_ro.append(sess['session_id']) or {'outcome': 'verified', 'mode': 'relay_fallback', 'bytes': 100})
+    s_rel_only.run(once=True)
+    self.assertEqual(served_ro, [s_a_rel['session_id']])
+
 
 class AudioSenderLoopbackE2ETests(_GuestFederationBase):
   def test_live_loopback_webrtc_transfer_against_stage1_server(self):
@@ -1068,7 +1599,7 @@ class AudioSenderLoopbackE2ETests(_GuestFederationBase):
         )
         self.assertIsNotNone(ev)
         self.assertEqual(json.loads(ev[0]), {
-          'asset_id': asset_id, 'viewer_id': o.pid, 'outcome': 'verified', 'bytes': info['size'],
+          'asset_id': asset_id, 'viewer_id': o.pid, 'mode': 'direct', 'outcome': 'verified', 'bytes': info['size'],
         })
         snap = d / 'snap.sqlite'
         backup.backup(self.settings.db_path, snap)

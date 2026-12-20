@@ -1531,3 +1531,162 @@ BEGIN
   );
 END;
 -- Atrium v55 end
+
+-- Widget media v56 begin
+CREATE TABLE IF NOT EXISTS widget_attachments (
+  widget_message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  attachment_id     INTEGER NOT NULL REFERENCES attachments(id) ON DELETE RESTRICT,
+  position          INTEGER NOT NULL CHECK (position >= 0),
+  created_at        REAL NOT NULL,
+  bound_by          INTEGER NOT NULL REFERENCES principals(id),
+  PRIMARY KEY (widget_message_id, attachment_id)
+);
+CREATE INDEX IF NOT EXISTS ix_widget_attachments_order
+  ON widget_attachments(widget_message_id, position, attachment_id);
+CREATE INDEX IF NOT EXISTS ix_widget_attachments_att
+  ON widget_attachments(attachment_id, widget_message_id);
+-- Widget media v56 end
+
+-- Widget UX v57 begin
+CREATE TABLE IF NOT EXISTS widget_names (
+  message_id      INTEGER PRIMARY KEY REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  name            TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
+  name_norm       TEXT NOT NULL,
+  renamed_by      INTEGER NOT NULL REFERENCES principals(id),
+  renamed_at      REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_widget_names_norm ON widget_names(name_norm);
+CREATE INDEX IF NOT EXISTS ix_widget_names_conv ON widget_names(conversation_id, message_id DESC);
+CREATE TRIGGER IF NOT EXISTS tr_widget_names_msg_cancelled
+AFTER UPDATE OF state ON messages
+WHEN NEW.state = 'cancelled'
+BEGIN
+  DELETE FROM widget_names WHERE message_id = NEW.id;
+END;
+-- Widget UX v57 end
+
+-- Atrium custom icons v58 begin
+INSERT OR IGNORE INTO meta(key, value) VALUES ('atrium_icons_rev', '0');
+
+CREATE TABLE IF NOT EXISTS atrium_custom_icons (
+  id INTEGER PRIMARY KEY,
+  sha256 TEXT NOT NULL UNIQUE CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+  name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 40),
+  mime_type TEXT NOT NULL CHECK (mime_type = 'image/webp'),
+  fit TEXT NOT NULL CHECK (fit IN ('cover', 'contain')),
+  width INTEGER NOT NULL CHECK (width = 256),
+  height INTEGER NOT NULL CHECK (height = 256),
+  size_bytes INTEGER NOT NULL CHECK (size_bytes BETWEEN 1 AND 65536),
+  storage_relpath TEXT NOT NULL UNIQUE CHECK (storage_relpath = substr(sha256, 1, 2) || '/' || sha256 || '.webp'),
+  uploaded_by INTEGER NOT NULL REFERENCES principals(id),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_atrium_custom_icons_created
+  ON atrium_custom_icons(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS ix_atrium_custom_icons_uploader
+  ON atrium_custom_icons(uploaded_by, id);
+
+CREATE TABLE IF NOT EXISTS atrium_icon_audit (
+  id INTEGER PRIMARY KEY,
+  icons_rev INTEGER NOT NULL,
+  actor_principal_id INTEGER REFERENCES principals(id),
+  op TEXT NOT NULL CHECK (op IN ('icon_upload', 'icon_rename', 'icon_delete')),
+  icon_id INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  before_json TEXT,
+  after_json TEXT,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_atrium_icon_audit_rev
+  ON atrium_icon_audit(icons_rev DESC, id DESC);
+CREATE TRIGGER IF NOT EXISTS atrium_icon_audit_append_only BEFORE UPDATE ON atrium_icon_audit
+BEGIN
+  SELECT RAISE(ABORT, 'atrium_icon_audit is append-only');
+END;
+-- Atrium custom icons v58 end
+
+-- Compact runs v59 begin
+CREATE TABLE IF NOT EXISTS message_compact_meta (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  sender_id INTEGER NOT NULL REFERENCES principals(id),
+  run_anchor_id INTEGER NOT NULL,
+  compact_key TEXT NOT NULL,
+  compact_kind TEXT,
+  compact_title TEXT,
+  compact_summary TEXT,
+  quiet INTEGER NOT NULL DEFAULT 0 CHECK (quiet IN (0, 1)),
+  important INTEGER NOT NULL DEFAULT 0 CHECK (important IN (0, 1)),
+  coalescable INTEGER NOT NULL DEFAULT 1 CHECK (coalescable IN (0, 1)),
+  widget_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+  widget_rev INTEGER CHECK (widget_rev IS NULL OR widget_rev >= 1)
+);
+CREATE INDEX IF NOT EXISTS ix_msg_compact_run
+  ON message_compact_meta(conversation_id, run_anchor_id, message_id DESC);
+CREATE INDEX IF NOT EXISTS ix_msg_compact_conv_quiet
+  ON message_compact_meta(conversation_id, message_id)
+  WHERE quiet = 1 AND coalescable = 1;
+-- Compact runs v59 end
+
+-- Atrium remote items v60 begin
+INSERT OR IGNORE INTO meta(key, value)
+VALUES ('atrium_local_rev', COALESCE((SELECT value FROM meta WHERE key = 'atrium_rev'), '0'));
+
+CREATE TABLE IF NOT EXISTS atrium_remote_items (
+  id INTEGER PRIMARY KEY,
+  saved_guest_org_id INTEGER NOT NULL REFERENCES saved_guest_orgs(id) ON DELETE CASCADE,
+  remote_conv_id INTEGER NOT NULL CHECK (remote_conv_id >= 1),
+  remote_message_id INTEGER NOT NULL CHECK (remote_message_id >= 1),
+  folder_id INTEGER REFERENCES atrium_folders(id) ON DELETE RESTRICT,
+  label TEXT CHECK (label IS NULL OR length(label) BETWEEN 1 AND 40),
+  cached_title TEXT CHECK (cached_title IS NULL OR length(cached_title) BETWEEN 1 AND 80),
+  icon_ref TEXT NOT NULL CHECK (length(icon_ref) BETWEEN 1 AND 96),
+  sort_key INTEGER NOT NULL,
+  locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
+  pinned_by INTEGER NOT NULL REFERENCES principals(id),
+  pinned_at REAL NOT NULL,
+  updated_by INTEGER NOT NULL REFERENCES principals(id),
+  updated_at REAL NOT NULL,
+  UNIQUE(saved_guest_org_id, remote_message_id)
+);
+CREATE INDEX IF NOT EXISTS ix_atrium_remote_items_container
+  ON atrium_remote_items(folder_id, sort_key, id);
+CREATE INDEX IF NOT EXISTS ix_atrium_remote_items_org
+  ON atrium_remote_items(saved_guest_org_id, id);
+
+CREATE TRIGGER IF NOT EXISTS atrium_remote_item_cascade_audit AFTER DELETE ON atrium_remote_items
+WHEN NOT EXISTS (SELECT 1 FROM saved_guest_orgs WHERE id = OLD.saved_guest_org_id)
+BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'atrium_rev';
+  INSERT INTO atrium_audit(
+    rev, actor_principal_id, op, target_kind, target_id, widget_message_id,
+    before_json, after_json, created_at
+  )
+  VALUES (
+    (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'atrium_rev'),
+    NULL, 'remote_cascade_removed', 'item', OLD.id, NULL,
+    json_object(
+      'remote', 1,
+      'saved_guest_org_id', OLD.saved_guest_org_id,
+      'remote_conv_id', OLD.remote_conv_id,
+      'remote_message_id', OLD.remote_message_id,
+      'label', OLD.label,
+      'cached_title', OLD.cached_title,
+      'icon_ref', OLD.icon_ref,
+      'folder_id', OLD.folder_id,
+      'locked', OLD.locked,
+      'pinned_by', OLD.pinned_by
+    ),
+    NULL,
+    (julianday('now') - 2440587.5) * 86400.0
+  );
+END;
+
+CREATE TRIGGER IF NOT EXISTS atrium_item_cascade_local_rev AFTER DELETE ON atrium_items
+WHEN NOT EXISTS (SELECT 1 FROM widget_states WHERE message_id = OLD.widget_message_id)
+BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'atrium_local_rev';
+END;
+-- Atrium remote items v60 end

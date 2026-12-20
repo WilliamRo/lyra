@@ -73,7 +73,7 @@ class _AtriumBase(ServerCase):
 # 1. Schema v55, backup/restore, v54 -> v55 -> v54 -> v55 downgrade & 0600 private export
 class AtriumSchemaAndDowngradeTests(_AtriumBase):
   def test_schema_v55_backup_restore_and_downgrade_v54(self):
-    self.assertEqual(SCHEMA_VERSION, 55)
+    self.assertEqual(SCHEMA_VERSION, 60)
     self.assertIn('atrium_folders', backup.TABLES)
     self.assertIn('atrium_items', backup.TABLES)
     self.assertIn('atrium_audit', backup.TABLES)
@@ -112,18 +112,23 @@ class AtriumSchemaAndDowngradeTests(_AtriumBase):
         self.assertNotIn('atrium_items', tables)
         self.assertIsNone(raw.execute("SELECT value FROM meta WHERE key='atrium_rev'").fetchone())
       with closing(Database(v54_db)) as upgraded:
-        self.assertEqual(upgraded._version(), 55)
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 55)
+        self.assertEqual(upgraded._version(), 60)
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 60)
         self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='atrium_rev'")[0], '0')
         self.assertEqual(upgraded.all('PRAGMA foreign_key_check'), [])
 
-      # (b) Backup live v55 DB and verify exact row preservation on restore.
+      # (b) Backup live v56 DB and verify exact row preservation on restore.
       snap, copy = d / 'snap.sqlite', d / 'restored/copy.sqlite'
       counts = backup.backup(self.settings.db_path, snap)['rows']
       self.assertEqual(counts['atrium_folders'], 1)
       self.assertEqual(counts['atrium_items'], 1)
       self.assertEqual(counts['atrium_audit'], 2)
       self.assertEqual(backup.restore(snap, copy)['rows'], counts)
+      self.assertEqual(load_script('downgrade_v59').main([str(copy), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v58').main([str(copy), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v57').main([str(copy), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v56').main([str(copy), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v55').main([str(copy), '--yes']), 0)
 
       # (c) Downgrade v55 -> v54 under denied TMPDIR/SQLITE_TMPDIR with private 0600 export.
       denied_tmp = d / 'no_tmp'
@@ -194,11 +199,11 @@ class AtriumSchemaAndDowngradeTests(_AtriumBase):
                         'atrium_audit_append_only', 'atrium_item_cascade_audit'):
           self.assertNotIn(dropped, names)
 
-      # (d) Idempotent re-migration v54 -> v55 (twice).
+      # (d) Idempotent re-migration v54 -> v56 (twice).
       for _ in range(2):
         with closing(Database(copy)) as reopened:
-          self.assertEqual(reopened._version(), 55)
-          self.assertEqual(reopened.one('PRAGMA user_version')[0], 55)
+          self.assertEqual(reopened._version(), 60)
+          self.assertEqual(reopened.one('PRAGMA user_version')[0], 60)
           self.assertEqual(reopened.one("SELECT value FROM meta WHERE key='atrium_rev'")[0], '0')
           self.assertEqual(reopened.all('PRAGMA foreign_key_check'), [])
           self.assertEqual(reopened.one('SELECT COUNT(*) FROM atrium_items')[0], 0)
@@ -339,14 +344,20 @@ class AtriumIconAndTextTests(_AtriumBase):
     cid = proj['conversation_id']
     mid = self._make_widget(a, cid, 'Poker Night')
 
-    # sha256: rejected 422 icon_ref_unsupported.
+    # Malformed sha256: refs rejected 422 bad_icon_ref; unknown valid sha256: returns 404 no_atrium_icon.
     for bad_v2 in ('sha256:' + 'a' * 64 + ':slate', 'sha256:' + 'b' * 64 + ':-', 'sha256:abc'):
       st, err = o.call('POST', '/api/v1/atrium/ops', {
         'expected_rev': 0,
         'ops': [{'op': 'pin', 'widget_message_id': mid, 'icon_ref': bad_v2}],
       })
       self.assertEqual(st, 422, bad_v2)
-      self.assertEqual(err['error'], 'icon_ref_unsupported')
+      self.assertEqual(err['error'], 'bad_icon_ref')
+    st, err = o.call('POST', '/api/v1/atrium/ops', {
+      'expected_rev': 0,
+      'ops': [{'op': 'pin', 'widget_message_id': mid, 'icon_ref': 'sha256:' + 'c' * 64}],
+    })
+    self.assertEqual(st, 404)
+    self.assertEqual(err['error'], 'no_atrium_icon')
 
     # Unknown glyph / tone / malformed rejected 422 bad_icon_ref.
     for bad_ref in ('glyph:rocket:slate', 'glyph:cards:neon', 'emoji:star', '', 'glyph:cards:slate:extra'):
@@ -427,7 +438,7 @@ class AtriumAtomicBatchTests(_AtriumBase):
     st, body = o.call('GET', '/api/v1/atrium')
     self.assertEqual(st, 200)
     self.assertEqual(o.last_headers.get('Cache-Control'), 'private, no-store')
-    self.assertEqual(body, {'rev': 0, 'order': [], 'folders': [], 'items': []})
+    self.assertEqual(body, {'rev': 0, 'order': [], 'folders': [], 'items': [], 'remote_items': []})
 
     # Atomic rollback: op 1 succeeds, op 2 fails -> nothing committed, rev stays 0.
     st, err = o.call('POST', '/api/v1/atrium/ops', {
@@ -565,14 +576,28 @@ class AtriumAclMatrixTests(_AtriumBase):
     lywb_client = Client(self.base, origin=None)
     lywb_client.token = bot_issued['token']
 
-    # REST isolation: unauth, agent, guest cookie, lyg_, lygs_, lywb_ ALL rejected on GET/POST/audit!
+    # REST isolation: unauth -> 401; plain/guest/lyg_/lygs_/lywb_ rejected on GET/POST/audit & icons;
+    # Consul & Senator can reach EITHER /api/v1/atrium & /ops, while /audit stays Owner-only ADMIN_API (403).
     anon = Client(self.base)
     self.assertEqual(anon.call('GET', '/api/v1/atrium')[0], 401)
     self.assertEqual(anon.call('POST', '/api/v1/atrium/ops', {'expected_rev': 0, 'ops': []})[0], 401)
     self.assertEqual(anon.call('GET', '/api/v1/atrium/audit')[0], 401)
+    self.assertEqual(anon.call('GET', '/api/v1/atrium/icons')[0], 401)
+    for curator in (consul, sen1):
+      self.assertEqual(curator.call('GET', '/api/v1/atrium')[0], 200)
+      self.assertEqual(curator.call('GET', '/api/v1/atrium/icons')[0], 200)
+      self.assertEqual(curator.call('GET', '/api/v1/atrium/audit')[0], 403)
+    # REST ops enforce the same role checks as MCP without bumping rev from 0:
+    # Senator cannot folder_create; Consul cannot lock (owner_only).
+    st_fc, err_fc = sen1.call('POST', '/api/v1/atrium/ops', {
+      'expected_rev': 0, 'ops': [{'op': 'folder_create', 'name': 'X'}],
+    })
+    self.assertEqual((st_fc, err_fc.get('error')), (403, 'atrium_forbidden'))
+    st_lk, err_lk = consul.call('POST', '/api/v1/atrium/ops', {
+      'expected_rev': 0, 'ops': [{'op': 'lock', 'target': {'kind': 'item', 'id': 1}, 'locked': True}],
+    })
+    self.assertEqual((st_lk, err_lk.get('error')), (403, 'owner_only'))
     for blocked, want_statuses in (
-        (consul, (403,)),
-        (sen1, (403,)),
         (plain, (403,)),
         (guest, (403,)),
         (lyg_client, (401, 403)),
@@ -583,6 +608,7 @@ class AtriumAclMatrixTests(_AtriumBase):
           ('GET', '/api/v1/atrium', None),
           ('POST', '/api/v1/atrium/ops', {'expected_rev': 0, 'ops': [{'op': 'folder_create', 'name': 'X'}]}),
           ('GET', '/api/v1/atrium/audit', None),
+          ('GET', '/api/v1/atrium/icons', None),
       ):
         st, _ = blocked.call(method, path, body)
         self.assertIn(st, want_statuses, (method, path, st))
@@ -1042,7 +1068,7 @@ class AtriumCuratorRedactionTests(_AtriumBase):
       self.assertEqual(k, 'ok', sc)
       self.assertEqual(sc['rev'], rev)
       self.assertEqual(sc['order'], owner_list['order'])
-      self.assertEqual(sc['folders'], owner_list['folders'])
+      self.assertEqual(sc['folders'], [{k: v for k, v in f.items() if k != 'entries'} for f in owner_list['folders']])
       by_id = {it['id']: it for it in sc['items']}
       self._assert_redacted_item(by_id[secret_top_item['id']], secret_top_item)
       self._assert_redacted_item(by_id[secret_guest_item['id']], secret_guest_item)
@@ -1147,7 +1173,7 @@ class AtriumCuratorRedactionTests(_AtriumBase):
     self.assertEqual(k, 'ok', sc_list_revoked)
     self.assertEqual(sc_list_revoked['rev'], owner_now['rev'])
     self.assertEqual(sc_list_revoked['order'], owner_now['order'])
-    self.assertEqual(sc_list_revoked['folders'], owner_now['folders'])
+    self.assertEqual(sc_list_revoked['folders'], [{k: v for k, v in f.items() if k != 'entries'} for f in owner_now['folders']])
     owner_now_by_id = {it['id']: it for it in owner_now['items']}
     for it in sc_list_revoked['items']:
       self._assert_redacted_item(it, owner_now_by_id[it['id']])

@@ -153,19 +153,30 @@ function buildMp4({
 function createMockIDB({ quotaBytes = Infinity, failOpen = false } = {}) {
   const dbs = new Map();
   let deleted = [];
+  let txLog = [];
+  let putLog = [];
   function makeReq(run) {
     const req = { result: undefined, error: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
     queueMicrotask(() => run(req));
     return req;
   }
+  function entrySize(v) {
+    if (!v) return 0;
+    if (v.bytes && typeof v.bytes.byteLength === 'number') return v.bytes.byteLength;
+    if (v.blob && typeof v.blob.size === 'number') return v.blob.size;
+    return v.size || 0;
+  }
   function totalStored(dbState) {
     let sum = 0;
-    for (const v of dbState.stores.get('assets').data.values()) sum += (v.blob && v.blob.size) || v.size || 0;
+    for (const v of dbState.stores.get('assets').data.values()) sum += entrySize(v);
     return sum;
   }
   return {
     deleted: () => deleted,
     hasDb: (name) => dbs.has(name),
+    txLog: () => txLog,
+    putLog: () => putLog,
+    clearLogs: () => { txLog = []; putLog = []; },
     open(name) {
       return makeReq((req) => {
         if (failOpen) { req.error = new Error('IDB blocked'); req.onerror && req.onerror(); return; }
@@ -184,7 +195,8 @@ function createMockIDB({ quotaBytes = Infinity, failOpen = false } = {}) {
               createIndex(iname, ipath) { st.indexes.set(iname, ipath); },
             };
           },
-          transaction(names, _mode) {
+          transaction(names, mode) {
+            txLog.push({ names: [...names], mode: mode || 'readonly' });
             const tx = { oncomplete: null, onabort: null, onerror: null, error: null };
             const snapshots = new Map();
             for (const n of names) snapshots.set(n, new Map(dbState.stores.get(n).data));
@@ -231,10 +243,11 @@ function createMockIDB({ quotaBytes = Infinity, failOpen = false } = {}) {
               return {
                 put(val) {
                   return wrap(() => {
+                    putLog.push({ store: sname, key: val && val[st.keyPath] });
                     if (sname === 'assets') {
                       const prev = st.data.get(val[st.keyPath]);
-                      const prevSz = prev ? ((prev.blob && prev.blob.size) || prev.size || 0) : 0;
-                      const nextSz = (val.blob && val.blob.size) || val.size || 0;
+                      const prevSz = entrySize(prev);
+                      const nextSz = entrySize(val);
                       if (totalStored(dbState) - prevSz + nextSz > quotaBytes) {
                         const err = new Error('Quota exceeded');
                         err.name = 'QuotaExceededError';
@@ -1171,6 +1184,1614 @@ test('Task #377 Stage 2: scoped stopAllPlayback/resumeCards, single audible play
     globalThis.URL = prevUrl;
     globalThis.location = prevLoc;
     globalThis.indexedDB = origIndexedDB;
+  }
+});
+
+test('Task #384: shared RFC 6890 IP classifier, offer SDP sanitizer, 3-tier fail-closed inspectDirectStats & candidate counts', () => {
+  assert.strictEqual(P2P.SETUP_TIMEOUT_MS, 24000);
+
+  // Exact shared RFC 6890 + multicast vector table (mirrors test_task373_audio_signaling.py).
+  const j4 = (...p) => p.join('.');
+  const vectors = [
+    [j4(0, 1, 2, 3), false],
+    [j4(10, 0, 0, 5), false],
+    [j4(100, 64, 0, 1), false],
+    [j4(100, 127, 255, 254), false],
+    [j4(127, 0, 0, 1), false],
+    [j4(169, 254, 1, 2), false],
+    [j4(172, 16, 0, 1), false],
+    [j4(172, 31, 255, 254), false],
+    [j4(192, 0, 0, 1), false],
+    [j4(192, 0, 2, 1), false],
+    [j4(192, 168, 1, 42), false],
+    [j4(198, 18, 0, 1), false],
+    [j4(198, 19, 255, 254), false],
+    [j4(198, 51, 100, 1), false],
+    [j4(203, 0, 113, 1), false],
+    [j4(224, 0, 0, 1), false],
+    [j4(239, 255, 255, 250), false],
+    [j4(240, 0, 0, 1), false],
+    [j4(255, 255, 255, 255), false],
+    [j4(1, 1, 1, 1), true],
+    [j4(8, 8, 8, 8), true],
+    [j4(93, 184, 216, 34), true],
+    [j4(100, 63, 255, 255), true],
+    [j4(100, 128, 0, 1), true],
+    [j4(172, 15, 255, 255), true],
+    [j4(172, 32, 0, 1), true],
+    [j4(198, 17, 255, 255), true],
+    [j4(198, 20, 0, 1), true],
+    [j4(223, 255, 255, 254), true],
+    ['::', false],
+    ['::1', false],
+    ['::ffff:8.8.8.8', false],
+    ['::ffff:' + j4(192, 168, 1, 1), false],
+    ['64:ff9b::8.8.8.8', false],
+    ['64:ff9b:1::1', false],
+    ['100::1', false],
+    ['2001::1', false],
+    ['2001:1ff::1', false],
+    ['2001:db8::1', false],
+    ['2002:c000:0201::1', false],
+    ['fc00::1', false],
+    ['fd12:3456::1', false],
+    ['fe80::1', false],
+    ['ff02::1', false],
+    ['2001:200::1', true],
+    ['2606:4700:4700::1111', true],
+    ['2001:4860:4860::8888', true],
+  ];
+  for (const [addr, expected] of vectors) {
+    assert.strictEqual(P2P.isPublicUnicastIp(addr), expected, `isPublicUnicastIp(${addr})`);
+  }
+
+  // sanitizeOfferSdp: drops private/non-public/scoped host, keeps .local & public host,
+  // scrubs srflx raddr/rport, normalizes c=, keeps relay/prflx/unknown hostnames verbatim.
+  const fp = Array(32).fill('AB').join(':');
+  const uuidLocal = '550e8400-e29b-41d4-a716-446655440000.local';
+  const privV4 = j4(192, 168, 1, 42);
+  const cgnatV4 = j4(100, 64, 12, 34);
+  const rawOffer = [
+    'v=0',
+    'o=- 1 2 IN IP4 127.0.0.1',
+    's=-',
+    't=0 0',
+    'm=application 50000 UDP/DTLS/SCTP webrtc-datachannel',
+    'c=IN IP4 ' + privV4,
+    'a=candidate:1 1 udp 2122260223 ' + privV4 + ' 50000 typ host',
+    'a=candidate:2 1 udp 2122260223 ' + cgnatV4 + ' 50001 typ host',
+    'a=candidate:3 1 udp 2122260223 fd12:3456::1 50002 typ host',
+    'a=candidate:4 1 udp 2122260223 64:ff9b::8.8.8.8 50003 typ host',
+    'a=candidate:5 1 udp 2122260223 fe80::1%en0 50004 typ host',
+    'a=candidate:6 1 udp 2122260223 ' + uuidLocal + ' 50005 typ host',
+    'a=candidate:7 1 udp 2122260223 93.184.216.34 50006 typ host',
+    'a=candidate:8 1 udp 1686052607 8.8.8.8 50007 typ srflx raddr ' + privV4 + ' rport 50007 generation 0',
+    'a=candidate:9 1 udp 1686052607 2606:4700:4700::1111 50008 typ srflx raddr fe80::1 rport 50008',
+    'a=ice-options:trickle renomination',
+    'a=fingerprint:sha-256 ' + fp,
+    'a=sctp-port:5000',
+  ].join('\r\n') + '\r\n';
+  const sanOffer = P2P.sanitizeOfferSdp(rawOffer);
+  assert.ok(sanOffer.includes('c=IN IP4 0.0.0.0\r\n'));
+  for (const leaked of [privV4, cgnatV4, 'fd12:3456::1', '64:ff9b::8.8.8.8', 'fe80::1%en0', 'raddr fe80::1']) {
+    assert.ok(!sanOffer.includes(leaked), `leaked ${leaked}`);
+  }
+  assert.ok(sanOffer.includes(uuidLocal));
+  assert.ok(sanOffer.includes('93.184.216.34'));
+  assert.ok(sanOffer.includes('8.8.8.8 50007 typ srflx raddr 0.0.0.0 rport 0 generation 0'));
+  assert.ok(sanOffer.includes('2606:4700:4700::1111 50008 typ srflx raddr :: rport 0'));
+  assert.ok(sanOffer.includes('a=ice-options:trickle renomination\r\n'));
+  assert.strictEqual(P2P.validateSdp(sanOffer).ok, true);
+  assert.deepStrictEqual(P2P.countSdpCandidateTypes(sanOffer), { host: 2, srflx: 2 });
+
+  // Relay, prflx, unknown hostname, and malformed lines MUST remain verbatim so validateSdp fails closed.
+  for (const badCand of [
+    'a=candidate:1 1 udp 100 8.8.8.8 50000 typ relay raddr ' + privV4 + ' rport 50000',
+    'a=candidate:1 1 udp 100 8.8.8.8 50000 typ prflx',
+    'a=candidate:1 1 udp 2122260223 mybox.local 50000 typ host',
+    'a=candidate:1 1 udp bad',
+  ]) {
+    const s = [
+      'v=0', 'o=- 1 2 IN IP4 127.0.0.1', 's=-', 't=0 0',
+      'm=application 50000 UDP/DTLS/SCTP webrtc-datachannel',
+      'c=IN IP4 0.0.0.0', badCand, 'a=fingerprint:sha-256 ' + fp, 'a=sctp-port:5000',
+    ].join('\r\n') + '\r\n';
+    const san = P2P.sanitizeOfferSdp(s);
+    assert.ok(san.includes(badCand), `must not strip ${badCand}`);
+    assert.strictEqual(P2P.validateSdp(san).ok, false, `must reject ${badCand}`);
+  }
+
+  // 3-tier fail-closed inspectDirectStats:
+  // Tier 1 present but broken MUST NOT fall through to Tier 2/3.
+  const brokenT1WithValidT2T3 = new Map([
+    ['t1', { id: 't1', type: 'transport', selectedCandidatePairId: 'missing-pair' }],
+    ['p2', { id: 'p2', type: 'candidate-pair', selected: true, nominated: true, state: 'succeeded', localCandidateId: 'l1', remoteCandidateId: 'r1', bytesReceived: 100, bytesSent: 50 }],
+    ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'host' }],
+    ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'host' }],
+  ]);
+  assert.strictEqual(P2P.inspectDirectStats(brokenT1WithValidT2T3).ok, false, 'Tier 1 missing pair must not fall through');
+
+  const brokenT1MissingCand = new Map([
+    ['t1', { id: 't1', type: 'transport', selectedCandidatePairId: 'p_bad' }],
+    ['p_bad', { id: 'p_bad', type: 'candidate-pair', localCandidateId: 'missing_l', remoteCandidateId: 'r1' }],
+    ['p2', { id: 'p2', type: 'candidate-pair', selected: true, nominated: true, state: 'succeeded', localCandidateId: 'l1', remoteCandidateId: 'r1' }],
+    ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'host' }],
+    ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'host' }],
+  ]);
+  assert.strictEqual(P2P.inspectDirectStats(brokenT1MissingCand).ok, false, 'Tier 1 missing candidate must not fall through');
+
+  // Tier 2: candidate-pair.selected === true (accept direct; reject if ANY selected is relay).
+  const t2Ok = new Map([
+    ['p1', { id: 'p1', type: 'candidate-pair', selected: true, localCandidateId: 'l1', remoteCandidateId: 'r1' }],
+    ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'host' }],
+    ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'srflx' }],
+  ]);
+  assert.strictEqual(P2P.inspectDirectStats(t2Ok).pairId, 'p1');
+  const t2Relay = new Map([
+    ['p1', { id: 'p1', type: 'candidate-pair', selected: true, localCandidateId: 'l1', remoteCandidateId: 'r1' }],
+    ['p2', { id: 'p2', type: 'candidate-pair', selected: true, localCandidateId: 'l2', remoteCandidateId: 'r1' }],
+    ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'host' }],
+    ['l2', { id: 'l2', type: 'local-candidate', candidateType: 'relay' }],
+    ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'host' }],
+  ]);
+  assert.strictEqual(P2P.inspectDirectStats(t2Relay).ok, false, 'Tier 2 must reject if any selected pair is relay');
+
+  // Tier 3 (WebKit 26.4 shape: no transport.selectedCandidatePairId, no .selected):
+  // picks highest bytesReceived + bytesSent (tie-break lastPacketReceivedTimestamp).
+  const t3Pick = new Map([
+    ['p_low', { id: 'p_low', type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l1', remoteCandidateId: 'r1', bytesReceived: 100, bytesSent: 100, lastPacketReceivedTimestamp: 10 }],
+    ['p_tie_old', { id: 'p_tie_old', type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l1', remoteCandidateId: 'r2', bytesReceived: 300, bytesSent: 200, lastPacketReceivedTimestamp: 20 }],
+    ['p_tie_new', { id: 'p_tie_new', type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l1', remoteCandidateId: 'r2', bytesReceived: 300, bytesSent: 200, lastPacketReceivedTimestamp: 50 }],
+    ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'host' }],
+    ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'host' }],
+    ['r2', { id: 'r2', type: 'remote-candidate', candidateType: 'srflx' }],
+  ]);
+  assert.strictEqual(P2P.inspectDirectStats(t3Pick).pairId, 'p_tie_new');
+
+  // Tier 3: a coexisting relay nominated+succeeded pair MUST reject even with higher-traffic direct pair.
+  const t3Relay = new Map([
+    ['p_dir', { id: 'p_dir', type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l1', remoteCandidateId: 'r1', bytesReceived: 9999, bytesSent: 9999 }],
+    ['p_rel', { id: 'p_rel', type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l_rel', remoteCandidateId: 'r1', bytesReceived: 1, bytesSent: 0 }],
+    ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'host' }],
+    ['l_rel', { id: 'l_rel', type: 'local-candidate', candidateType: 'relay' }],
+    ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'host' }],
+  ]);
+  assert.strictEqual(P2P.inspectDirectStats(t3Relay).ok, false, 'Tier 3 must reject if any nominated+succeeded pair is relay');
+});
+
+test('Task #388: RFC 9637/9602 IPv6, relay ICE sanitizer, explicit-mode SDP validator, and 3-tier inspectRelayStats', () => {
+  const RELAY_V4 = '93.184.216.34';
+  const RELAY_V4_ALT = '93.184.216.35';
+  const RELAY_V6 = '2606:2800:220:1:248:1893:25c8:1946';
+
+  // IPv6 RFC 9637 (3fff::/20), RFC 9602 (5f00::/16), and outside 2000::/3 MUST be non-public.
+  assert.strictEqual(P2P.isPublicUnicastIp(RELAY_V4), true);
+  assert.strictEqual(P2P.isPublicUnicastIp(RELAY_V6), true);
+  for (const badV6 of ['3fff::1', '3fff:fff::1', '5f00::1', '8000::1', '1000::1', '::ffff:' + RELAY_V4]) {
+    assert.strictEqual(P2P.isPublicUnicastIp(badV6), false, `must reject non-public IPv6 ${badV6}`);
+  }
+  assert.strictEqual(P2P.canonicalIp('2606:2800:0220:0001:0248:1893:25c8:1946', true), RELAY_V6);
+  assert.strictEqual(P2P.canonicalIp('::ffff:' + RELAY_V4, true), null, 'must reject IPv4-mapped');
+
+  // sanitizeRelayIceServers: allows valid turn/turns with credentials; rejects stun, turns+udp, @, >4 URLs.
+  const relIce = P2P.sanitizeRelayIceServers([
+    { urls: ['stun:stun.example.invalid:3478'], username: 'u', credential: 'c' },
+    { urls: ['turns:turn.example.invalid:5349?transport=udp'], username: 'u', credential: 'c' },
+    { urls: ['turn:u:p@turn.example.invalid:3479'], username: 'u', credential: 'c' },
+    { urls: ['turn:turn.example.invalid:3479?transport=udp'] }, // missing creds
+    { urls: ['turn:turn.example.invalid:3479?transport=udp', 'turns:turn.example.invalid:5349?transport=tcp'], username: '1700000120:abcdef', credential: 'sig123=' },
+  ]);
+  assert.deepStrictEqual(relIce, [{
+    urls: ['turn:turn.example.invalid:3479?transport=udp', 'turns:turn.example.invalid:5349?transport=tcp'],
+    username: '1700000120:abcdef',
+    credential: 'sig123=',
+  }]);
+  // Direct STUN sanitizer still strips TURN entries completely.
+  assert.deepStrictEqual(P2P.sanitizeIceServers(relIce), []);
+
+  // sanitizeOfferSdp in relay_fallback mode zeros raddr/rport and c=, keeping non-relay lines verbatim to fail closed.
+  const fp = 'sha-256 ' + Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, '0')).join(':');
+  const mkRelaySdp = (cands, cLine = 'c=IN IP4 198.51.101.9') => [
+    'v=0',
+    'o=- 1 2 IN IP4 127.0.0.1',
+    's=-',
+    't=0 0',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+    cLine,
+    ...cands,
+    'a=ice-ufrag:ufrag1',
+    'a=ice-pwd:SecretIcePwdToken123456',
+    'a=fingerprint:' + fp,
+    'a=setup:actpass',
+    'a=mid:0',
+    'a=sctp-port:5000',
+  ].join('\r\n') + '\r\n';
+
+  const rawRelay = mkRelaySdp([
+    `a=candidate:r1 1 udp 16777215 ${RELAY_V4} 61005 typ relay raddr 198.51.101.9 rport 54321`,
+  ]);
+  const sanRelay = P2P.sanitizeOfferSdp(rawRelay, { mode: 'relay_fallback' });
+  assert.ok(sanRelay.includes('c=IN IP4 0.0.0.0'));
+  assert.ok(sanRelay.includes(`${RELAY_V4} 61005 typ relay raddr 0.0.0.0 rport 0`));
+  assert.ok(!sanRelay.includes('198.51.101.9'));
+  assert.ok(!sanRelay.includes('54321'));
+
+  // Explicit mode required (no default).
+  assert.strictEqual(P2P.validateSdpForMode(sanRelay).ok, false);
+  assert.strictEqual(P2P.validateSdpForMode(sanRelay, { mode: 'direct' }).ok, false);
+  assert.strictEqual(P2P.validateSdpForMode(sanRelay, {
+    mode: 'relay_fallback', allowedRelayIps: [RELAY_V4], relayPortMin: 61000, relayPortMax: 61031,
+  }).ok, true);
+
+  // Rejects host/srflx, wrong IP, out-of-range port, non-zero raddr, empty candidates.
+  const badRelayOffers = [
+    mkRelaySdp([], 'c=IN IP4 0.0.0.0'),
+    mkRelaySdp([
+      `a=candidate:r1 1 udp 16777215 ${RELAY_V4} 61005 typ relay raddr 0.0.0.0 rport 0`,
+      `a=candidate:h1 1 udp 2122260223 11111111-1111-4111-8111-111111111111.local 50000 typ host`,
+    ], 'c=IN IP4 0.0.0.0'),
+    mkRelaySdp([`a=candidate:r1 1 udp 16777215 ${RELAY_V4_ALT} 61005 typ relay raddr 0.0.0.0 rport 0`], 'c=IN IP4 0.0.0.0'),
+    mkRelaySdp([`a=candidate:r1 1 udp 16777215 ${RELAY_V4} 60999 typ relay raddr 0.0.0.0 rport 0`], 'c=IN IP4 0.0.0.0'),
+    mkRelaySdp([`a=candidate:r1 1 udp 16777215 ${RELAY_V4} 61032 typ relay raddr 0.0.0.0 rport 0`], 'c=IN IP4 0.0.0.0'),
+    mkRelaySdp([`a=candidate:r1 1 udp 16777215 ${RELAY_V4} 61005 typ relay raddr ${RELAY_V4} rport 0`], 'c=IN IP4 0.0.0.0'),
+    mkRelaySdp([`a=candidate:r1 1 udp 16777215 ::ffff:${RELAY_V4} 61005 typ relay raddr :: rport 0`], 'c=IN IP6 ::'),
+  ];
+  for (const bad of badRelayOffers) {
+    assert.strictEqual(P2P.validateSdpForMode(bad, {
+      mode: 'relay_fallback', allowedRelayIps: [RELAY_V4], relayPortMin: 61000, relayPortMax: 61031,
+    }).ok, false);
+  }
+
+  // inspectRelayStats: local MUST be relay@allowedIP, remote MUST be host/srflx/prflx (NEVER relay).
+  const mkRelayStats = (lt, lAddr, rt) => new Map([
+    ['t1', { id: 't1', type: 'transport', selectedCandidatePairId: 'p1' }],
+    ['p1', { id: 'p1', type: 'candidate-pair', localCandidateId: 'l1', remoteCandidateId: 'r1' }],
+    ['l1', { id: 'l1', type: 'local-candidate', candidateType: lt, address: lAddr }],
+    ['r1', { id: 'r1', type: 'remote-candidate', candidateType: rt }],
+  ]);
+  assert.strictEqual(P2P.inspectRelayStats(mkRelayStats('relay', RELAY_V4, 'srflx'), [RELAY_V4]).ok, true);
+  assert.strictEqual(P2P.inspectRelayStats(mkRelayStats('relay', RELAY_V4, 'prflx'), [RELAY_V4]).ok, true);
+  assert.strictEqual(P2P.inspectRelayStats(mkRelayStats('relay', RELAY_V4, 'host'), [RELAY_V4]).ok, true);
+  assert.strictEqual(P2P.inspectRelayStats(mkRelayStats('relay', RELAY_V4_ALT, 'srflx'), [RELAY_V4]).ok, false, 'wrong relay IP');
+  assert.strictEqual(P2P.inspectRelayStats(mkRelayStats('relay', RELAY_V4, 'relay'), [RELAY_V4]).ok, false, 'remote relay forbidden');
+  assert.strictEqual(P2P.inspectRelayStats(mkRelayStats('host', RELAY_V4, 'srflx'), [RELAY_V4]).ok, false, 'local host forbidden in relay mode');
+  assert.strictEqual(P2P.inspectRelayStats(mkRelayStats('relay', RELAY_V4, 'srflx'), []).ok, false, 'empty allowlist fails closed');
+
+  // R2: Relay stats Tiers 2 (candidate-pair.selected) and 3 (WebKit nominated && succeeded).
+  assert.strictEqual(P2P.DIRECT_GATHER_TIMEOUT_MS, 8000);
+  assert.strictEqual(P2P.DIRECT_CONNECT_TIMEOUT_MS, 8000);
+  const t2RelOk = new Map([
+    ['p1', { id: 'p1', type: 'candidate-pair', selected: true, localCandidateId: 'l1', remoteCandidateId: 'r1' }],
+    ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'relay', address: RELAY_V4 }],
+    ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'prflx' }],
+  ]);
+  assert.strictEqual(P2P.inspectRelayStats(t2RelOk, [RELAY_V4]).pairId, 'p1');
+  const t2RelBad = new Map([
+    ['p1', { id: 'p1', type: 'candidate-pair', selected: true, localCandidateId: 'l1', remoteCandidateId: 'r1' }],
+    ['p2', { id: 'p2', type: 'candidate-pair', selected: true, localCandidateId: 'l2', remoteCandidateId: 'r1' }],
+    ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'relay', address: RELAY_V4 }],
+    ['l2', { id: 'l2', type: 'local-candidate', candidateType: 'relay', address: RELAY_V4_ALT }],
+    ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'srflx' }],
+  ]);
+  assert.strictEqual(P2P.inspectRelayStats(t2RelBad, [RELAY_V4]).ok, false, 'Tier 2 must reject unpinned relay IP');
+  const t3RelPick = new Map([
+    ['p_low', { id: 'p_low', type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l1', remoteCandidateId: 'r1', bytesReceived: 50, bytesSent: 50, lastPacketReceivedTimestamp: 10 }],
+    ['p_hi', { id: 'p_hi', type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l1', remoteCandidateId: 'r2', bytesReceived: 500, bytesSent: 200, lastPacketReceivedTimestamp: 20 }],
+    ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'relay', address: RELAY_V4 }],
+    ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'host' }],
+    ['r2', { id: 'r2', type: 'remote-candidate', candidateType: 'prflx' }],
+  ]);
+  assert.strictEqual(P2P.inspectRelayStats(t3RelPick, [RELAY_V4]).pairId, 'p_hi');
+  const t3RelBad = new Map([
+    ['p_ok', { id: 'p_ok', type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l1', remoteCandidateId: 'r1', bytesReceived: 9999, bytesSent: 9999 }],
+    ['p_rem_rel', { id: 'p_rem_rel', type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l1', remoteCandidateId: 'r_rel', bytesReceived: 1, bytesSent: 0 }],
+    ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'relay', address: RELAY_V4 }],
+    ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'srflx' }],
+    ['r_rel', { id: 'r_rel', type: 'remote-candidate', candidateType: 'relay' }],
+  ]);
+  assert.strictEqual(P2P.inspectRelayStats(t3RelBad, [RELAY_V4]).ok, false, 'Tier 3 must reject coexisting remote relay');
+});
+
+test('Task #388: controller direct-first, auto 1-leg relay on ice_failed/ice_timeout, zero fallback on dtls_failed/denied, cache + seek preservation', async () => {
+  const RELAY_V4 = '93.184.216.34';
+  const m4aBytes = buildMp4({ durationMs: 30000 });
+  const m4aSha = P2P.sha256Hex(m4aBytes);
+  const fp = 'sha-256 ' + Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, '0')).join(':');
+  const directOfferSdp = [
+    'v=0', 'o=- 1 2 IN IP4 127.0.0.1', 's=-', 't=0 0',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0',
+    'a=candidate:h1 1 udp 2122260223 11111111-1111-4111-8111-111111111111.local 50000 typ host',
+    'a=ice-ufrag:u1', 'a=ice-pwd:SecretIcePwdToken123456', 'a=fingerprint:' + fp, 'a=setup:actpass', 'a=mid:0', 'a=sctp-port:5000',
+  ].join('\r\n') + '\r\n';
+  const relayOfferSdp = [
+    'v=0', 'o=- 1 2 IN IP4 127.0.0.1', 's=-', 't=0 0',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0',
+    `a=candidate:r1 1 udp 16777215 ${RELAY_V4} 61005 typ relay raddr 198.51.101.9 rport 44444`,
+    'a=ice-ufrag:u2', 'a=ice-pwd:SecretIcePwdToken654321', 'a=fingerprint:' + fp, 'a=setup:actpass', 'a=mid:0', 'a=sctp-port:5000',
+  ].join('\r\n') + '\r\n';
+  const directAnswerSdp = [
+    'v=0', 'o=- 2 2 IN IP4 127.0.0.1', 's=-', 't=0 0',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0',
+    'a=candidate:h2 1 udp 2122260223 22222222-2222-4222-8222-222222222222.local 51000 typ host',
+    'a=ice-ufrag:a1', 'a=ice-pwd:AnswerIcePwdToken123456', 'a=fingerprint:' + fp, 'a=setup:active', 'a=mid:0', 'a=sctp-port:5000',
+  ].join('\r\n') + '\r\n';
+
+  const mkEl = (tag) => {
+    const kids = [];
+    const listeners = new Map();
+    const attrs = {};
+    const node = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      isConnected: true, hidden: false, disabled: false, dataset: {}, style: {},
+      classList: { _s: new Set(), add(...xs) { xs.forEach((x) => this._s.add(x)); }, remove(...xs) { xs.forEach((x) => this._s.delete(x)); }, contains(x) { return this._s.has(x); } },
+      className: '', textContent: '', parentNode: null, paused: true, currentTime: 0, duration: 30, readyState: 2, preload: '', src: '',
+      append(...xs) { xs.forEach((x) => { if (x) { x.parentNode = node; kids.push(x); } }); },
+      replaceChildren(...xs) { kids.length = 0; this.append(...xs); },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k]; },
+      removeAttribute(k) { delete attrs[k]; if (k === 'src') node.src = ''; },
+      addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, []); listeners.get(t).push(fn); },
+      removeEventListener() {},
+      dispatchEvent(ev) { (listeners.get(ev.type) || []).forEach((fn) => fn(ev)); },
+      contains(target) { return target === node || kids.some((k) => k && k.contains && k.contains(target)); },
+      querySelector() { return null; },
+      canPlayType() { return 'probably'; },
+      load() {},
+      play() { node.paused = false; node.dispatchEvent({ type: 'play' }); return Promise.resolve(); },
+      pause() { const was = !node.paused; node.paused = true; if (was) node.dispatchEvent({ type: 'pause' }); },
+      getClientRects() { return [{ width: 10, height: 10 }]; },
+    };
+    return node;
+  };
+
+  async function runScenario(scenario) {
+    const prevDoc = globalThis.document;
+    const prevUrl = globalThis.URL;
+    const prevLoc = globalThis.location;
+    const prevIdb = globalThis.indexedDB;
+    const prevPc = globalThis.RTCPeerConnection;
+    const mockIdb = createMockIDB();
+    const apiLog = [];
+    const pcConfigs = [];
+    let blobSeq = 0;
+    let sessSeq = 0;
+    let offline = false;
+
+    globalThis.document = { activeElement: null, createElement: (t) => mkEl(t), createElementNS: (_ns, t) => mkEl(t) };
+    globalThis.location = { origin: 'http://127.0.0.1:8080' };
+    globalThis.URL = { createObjectURL: () => 'blob:mock388/' + (++blobSeq), revokeObjectURL: () => {} };
+    globalThis.indexedDB = mockIdb;
+
+    class MockPC {
+      constructor(cfg) {
+        this.cfg = cfg;
+        pcConfigs.push(cfg);
+        this.iceGatheringState = 'complete';
+        this.iceConnectionState = 'new';
+        this.connectionState = 'new';
+        this.signalingState = 'stable';
+        this.localDescription = null;
+        this.sctp = { transport: { state: 'new', _l: [], addEventListener(t, fn) { this._l.push([t, fn]); }, removeEventListener() {}, iceTransport: { state: 'new', addEventListener() {} } } };
+        this._dc = null;
+      }
+      addEventListener() {}
+      removeEventListener() {}
+      createDataChannel(label) {
+        const dc = {
+          label, readyState: 'connecting', binaryType: 'arraybuffer',
+          send: (raw) => {
+            const msg = JSON.parse(raw);
+            if (msg.type === 'READY') {
+              dc.onmessage({ data: JSON.stringify({
+                type: 'MANIFEST', v: 1, transfer_id: msg.transfer_id, asset_id: 1,
+                sha256: m4aSha, size: m4aBytes.length, mime: 'audio/mp4', codec: 'mp4a.40.2',
+                chunk_size: P2P.MAX_DATA_PAYLOAD, chunk_count: 1,
+              }) });
+            } else if (msg.type === 'ACCEPT') {
+              const frame = P2P.encodeDataFrame(0, 0, m4aBytes);
+              dc.onmessage({ data: frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength) });
+              dc.onmessage({ data: JSON.stringify({
+                type: 'END', v: 1, transfer_id: msg.transfer_id, sha256: m4aSha, size: m4aBytes.length, chunk_count: 1,
+              }) });
+            }
+          },
+          close() { dc.readyState = 'closed'; },
+        };
+        this._dc = dc;
+        return dc;
+      }
+      async createOffer() { return { type: 'offer', sdp: this.cfg.iceTransportPolicy === 'relay' ? relayOfferSdp : directOfferSdp }; }
+      async setLocalDescription(d) { this.localDescription = d; }
+      async getStats() {
+        if (this.cfg.iceTransportPolicy === 'relay') {
+          return new Map([
+            ['t1', { id: 't1', type: 'transport', selectedCandidatePairId: 'p1' }],
+            ['p1', { id: 'p1', type: 'candidate-pair', localCandidateId: 'l1', remoteCandidateId: 'r1' }],
+            ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'relay', address: RELAY_V4 }],
+            ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'srflx' }],
+          ]);
+        }
+        return new Map([
+          ['t1', { id: 't1', type: 'transport', selectedCandidatePairId: 'p1' }],
+          ['p1', { id: 'p1', type: 'candidate-pair', localCandidateId: 'l1', remoteCandidateId: 'r1' }],
+          ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'host' }],
+          ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'host' }],
+        ]);
+      }
+      async setRemoteDescription() {
+        const isRelay = this.cfg.iceTransportPolicy === 'relay';
+        setTimeout(() => {
+          if (this.connectionState === 'closed') return;
+          if (!isRelay && (scenario === 'ice_failed' || scenario === 'ice_failed_no_relay' || scenario === 'both_fail')) {
+            this.iceConnectionState = 'failed';
+            if (this.oniceconnectionstatechange) this.oniceconnectionstatechange();
+            return;
+          }
+          if (!isRelay && scenario === 'ice_timeout') {
+            // Stay checking until directConnectTimeoutMs triggers ice_timeout.
+            this.iceConnectionState = 'checking';
+            return;
+          }
+          if (!isRelay && scenario === 'dtls_failed') {
+            this.iceConnectionState = 'connected';
+            if (this.oniceconnectionstatechange) this.oniceconnectionstatechange();
+            this.sctp.transport.state = 'failed';
+            this.connectionState = 'failed';
+            if (this.onconnectionstatechange) this.onconnectionstatechange();
+            return;
+          }
+          if (isRelay && scenario === 'both_fail') {
+            this.iceConnectionState = 'failed';
+            if (this.oniceconnectionstatechange) this.oniceconnectionstatechange();
+            return;
+          }
+          this.iceConnectionState = 'connected';
+          this.connectionState = 'connected';
+          this._dc.readyState = 'open';
+          if (this._dc.onopen) this._dc.onopen();
+        }, 5);
+      }
+      close() { this.connectionState = 'closed'; }
+    }
+    globalThis.RTCPeerConnection = MockPC;
+
+    try {
+      const ui = P2P.create({
+        viewerId: () => 9,
+        convId: () => 50,
+        orgKey: () => 'http://127.0.0.1:8080',
+        isGuest: () => false,
+        accountGen: () => 1,
+        directGatherTimeoutMs: 50,
+        directConnectTimeoutMs: 40,
+        setupTimeoutMs: 2000,
+        api: async (method, path, body) => {
+          apiLog.push({ method, path, body });
+          if (offline) throw new Error('network offline');
+          if (path.endsWith('/audio/assets')) {
+            return {
+              ice_servers: [{ urls: ['stun:stun.example.invalid:3478'] }],
+              allow_guest_audio: false,
+              can_transfer: true,
+              relay_fallback_available: scenario !== 'ice_failed_no_relay',
+              assets: [{
+                id: 1, sha256: m4aSha, size: m4aBytes.length, mime: 'audio/mp4', codec: 'mp4a.40.2',
+                duration_ms: 30000, title: 'Fallback Fixture', source_online: true,
+                relay_fallback_available: scenario !== 'ice_failed_no_relay',
+              }],
+            };
+          }
+          if (path.endsWith('/audio/sessions')) {
+            sessSeq++;
+            return { session_id: 'sid_' + sessSeq + '_0123456789abcdef', transfer_id: 'tid_' + sessSeq, mode: (body && body.mode) || 'direct' };
+          }
+          if (path.endsWith('/relay')) {
+            return {
+              fallback_token: 'ftok_single_use_388',
+              mode: 'relay_fallback',
+              fallback_of: 'tid_1',
+              cred_ttl_sec: 120,
+              ice_servers: [{ urls: ['turn:turn.example.invalid:3479?transport=udp'], username: '1700000120:aabbccddeeff001122334455', credential: 'hmacsig=' }],
+              allowed_relay_ips: [RELAY_V4],
+              relay_port_min: 61000,
+              relay_port_max: 61031,
+            };
+          }
+          if (path.includes('/signal?wait=')) {
+            return { status: 'answered', answer_sdp: directAnswerSdp };
+          }
+          if (path.endsWith('/signal')) {
+            return { ok: true };
+          }
+          throw new Error('unexpected api call ' + method + ' ' + path);
+        },
+      });
+      const W = { key: 'local:88', mid: 88, convId: 50, staged: false, m: { conversation_id: 50 }, card: mkEl('div'), audioHost: mkEl('div') };
+      await ui.present(W, 1);
+      await ui.play(W, 1, { at: 7.5 });
+      // Wait for async dc.onmessage / commitVerified / fallback settle.
+      for (let i = 0; i < 60; i++) {
+        const s = ui.getControllerState(W.key);
+        if (s && (s.state === P2P.STATES.CACHED || s.state === P2P.STATES.DIRECT_FAILED)) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const stateAfter = ui.getControllerState(W.key);
+      let offlineState = null;
+      if (stateAfter && stateAfter.state === P2P.STATES.CACHED) {
+        // Prove cached offline replay works after relay fallback!
+        offline = true;
+        const W2 = { key: 'local:88', mid: 88, convId: 50, staged: false, m: { conversation_id: 50 }, card: mkEl('div'), audioHost: mkEl('div') };
+        ui.detachWidget(W.key, true);
+        await ui.present(W2, 1);
+        offlineState = ui.getControllerState(W2.key);
+      }
+      return { apiLog, pcConfigs, stateAfter, offlineState };
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.URL = prevUrl;
+      globalThis.location = prevLoc;
+      globalThis.indexedDB = prevIdb;
+      globalThis.RTCPeerConnection = prevPc;
+    }
+  }
+
+  // 1. Working direct path -> ZERO /relay call, cached & verified.
+  const rDirect = await runScenario('direct_ok');
+  assert.strictEqual(rDirect.stateAfter.state, P2P.STATES.CACHED);
+  assert.strictEqual(rDirect.stateAfter.transport, 'direct');
+  assert.strictEqual(rDirect.apiLog.filter((a) => a.path.endsWith('/relay')).length, 0);
+  assert.strictEqual(rDirect.pcConfigs.length, 1);
+  assert.strictEqual(rDirect.pcConfigs[0].iceTransportPolicy, 'all');
+
+  // 2. Direct ice_failed -> 1 automatic /relay mint + relay PC, preserves playing & seek (7.5s), commits cache & replays offline!
+  const rFail = await runScenario('ice_failed');
+  const relayCallsFail = rFail.apiLog.filter((a) => a.path.endsWith('/relay'));
+  assert.strictEqual(relayCallsFail.length, 1);
+  assert.deepStrictEqual(relayCallsFail[0].body, { reason: 'ice_failed' });
+  assert.strictEqual(rFail.pcConfigs.length, 2);
+  assert.strictEqual(rFail.pcConfigs[0].iceTransportPolicy, 'all');
+  assert.strictEqual(rFail.pcConfigs[1].iceTransportPolicy, 'relay');
+  assert.strictEqual(rFail.stateAfter.state, P2P.STATES.CACHED);
+  assert.strictEqual(rFail.stateAfter.transport, 'relay');
+  assert.strictEqual(rFail.stateAfter.playing, true, 'must preserve autoPlay across fallback');
+  assert.strictEqual(rFail.stateAfter.currentTime, 7.5, 'must preserve seek across fallback');
+  assert.strictEqual(rFail.offlineState.state, P2P.STATES.CACHED, 'must replay offline from IDB cache');
+
+  // 3. Direct ice_timeout -> 1 automatic /relay mint with reason='ice_timeout' -> completes & caches!
+  const rTimeout = await runScenario('ice_timeout');
+  const relayCallsTo = rTimeout.apiLog.filter((a) => a.path.endsWith('/relay'));
+  assert.strictEqual(relayCallsTo.length, 1);
+  assert.deepStrictEqual(relayCallsTo[0].body, { reason: 'ice_timeout' });
+  assert.strictEqual(rTimeout.stateAfter.state, P2P.STATES.CACHED);
+  assert.strictEqual(rTimeout.stateAfter.transport, 'relay');
+
+  // 4. DTLS failure (dtls_failed) -> ZERO /relay call, lands in DIRECT_FAILED!
+  const rDtls = await runScenario('dtls_failed');
+  assert.strictEqual(rDtls.apiLog.filter((a) => a.path.endsWith('/relay')).length, 0, 'dtls_failed MUST NEVER trigger relay');
+  assert.strictEqual(rDtls.stateAfter.state, P2P.STATES.DIRECT_FAILED);
+  const dtlsCancel = rDtls.apiLog.find((a) => a.method === 'POST' && a.path.endsWith('/signal') && a.body && a.body.type === 'cancel');
+  assert.ok(dtlsCancel && dtlsCancel.body.reason === 'dtls_failed', 'must report closed dtls_failed reason');
+
+  // 5. relay_fallback_available === false on ice_failed -> ZERO /relay call, lands in DIRECT_FAILED.
+  const rUnavail = await runScenario('ice_failed_no_relay');
+  assert.strictEqual(rUnavail.apiLog.filter((a) => a.path.endsWith('/relay')).length, 0);
+  assert.strictEqual(rUnavail.pcConfigs.length, 1);
+  assert.strictEqual(rUnavail.stateAfter.state, P2P.STATES.DIRECT_FAILED);
+
+  // 6. Direct fails AND relay fallback also fails -> at most ONE /relay call (never loops), lands in DIRECT_FAILED.
+  const rDouble = await runScenario('both_fail');
+  assert.strictEqual(rDouble.apiLog.filter((a) => a.path.endsWith('/relay')).length, 1);
+  assert.strictEqual(rDouble.pcConfigs.length, 2);
+  assert.strictEqual(rDouble.stateAfter.state, P2P.STATES.DIRECT_FAILED);
+});
+
+test('Task #388 R2: /relay 404 no_audio_session preserves cache, late answer timer, no-fallback guards, and mid-transfer relay pair change', async () => {
+  const RELAY_V4 = '93.184.216.34';
+  const RELAY_V4_ALT = '93.184.216.35';
+  const m4aBytes = buildMp4({ durationMs: 30000 });
+  const m4aSha = P2P.sha256Hex(m4aBytes);
+  const m4aSha2 = P2P.sha256Hex(new Uint8Array([...m4aBytes, 1]));
+  const fp = 'sha-256 ' + Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, '0')).join(':');
+  const directOfferSdp = [
+    'v=0', 'o=- 1 2 IN IP4 127.0.0.1', 's=-', 't=0 0',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0',
+    'a=candidate:h1 1 udp 2122260223 11111111-1111-4111-8111-111111111111.local 50000 typ host',
+    'a=ice-ufrag:u1', 'a=ice-pwd:SecretIcePwdToken123456', 'a=fingerprint:' + fp, 'a=setup:actpass', 'a=mid:0', 'a=sctp-port:5000',
+  ].join('\r\n') + '\r\n';
+  const relayOfferSdp = [
+    'v=0', 'o=- 1 2 IN IP4 127.0.0.1', 's=-', 't=0 0',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0',
+    `a=candidate:r1 1 udp 16777215 ${RELAY_V4} 61005 typ relay raddr 198.51.101.9 rport 44444`,
+    'a=ice-ufrag:u2', 'a=ice-pwd:SecretIcePwdToken654321', 'a=fingerprint:' + fp, 'a=setup:actpass', 'a=mid:0', 'a=sctp-port:5000',
+  ].join('\r\n') + '\r\n';
+  const directAnswerSdp = [
+    'v=0', 'o=- 2 2 IN IP4 127.0.0.1', 's=-', 't=0 0',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0',
+    'a=candidate:h2 1 udp 2122260223 22222222-2222-4222-8222-222222222222.local 51000 typ host',
+    'a=ice-ufrag:a1', 'a=ice-pwd:AnswerIcePwdToken123456', 'a=fingerprint:' + fp, 'a=setup:active', 'a=mid:0', 'a=sctp-port:5000',
+  ].join('\r\n') + '\r\n';
+
+  const mkEl = (tag) => {
+    const kids = [];
+    const listeners = new Map();
+    const attrs = {};
+    const node = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      isConnected: true, hidden: false, disabled: false, dataset: {}, style: {},
+      classList: { _s: new Set(), add(...xs) { xs.forEach((x) => this._s.add(x)); }, remove(...xs) { xs.forEach((x) => this._s.delete(x)); }, contains(x) { return this._s.has(x); } },
+      className: '', textContent: '', parentNode: null, paused: true, currentTime: 0, duration: 30, readyState: 2, preload: '', src: '',
+      append(...xs) { xs.forEach((x) => { if (x) { x.parentNode = node; kids.push(x); } }); },
+      replaceChildren(...xs) { kids.length = 0; this.append(...xs); },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k]; },
+      removeAttribute(k) { delete attrs[k]; if (k === 'src') node.src = ''; },
+      addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, []); listeners.get(t).push(fn); },
+      removeEventListener() {},
+      dispatchEvent(ev) { (listeners.get(ev.type) || []).forEach((fn) => fn(ev)); },
+      contains(target) { return target === node || kids.some((k) => k && k.contains && k.contains(target)); },
+      querySelector() { return null; },
+      canPlayType() { return 'probably'; },
+      load() {},
+      play() { node.paused = false; node.dispatchEvent({ type: 'play' }); return Promise.resolve(); },
+      pause() { const was = !node.paused; node.paused = true; if (was) node.dispatchEvent({ type: 'pause' }); },
+      getClientRects() { return [{ width: 10, height: 10 }]; },
+    };
+    return node;
+  };
+  const apiErr = (status, code) => { const e = new Error(code); e.status = status; e.data = { error: code }; return e; };
+
+  async function runCase(kind) {
+    const prevDoc = globalThis.document, prevUrl = globalThis.URL, prevLoc = globalThis.location;
+    const prevIdb = globalThis.indexedDB, prevPc = globalThis.RTCPeerConnection;
+    const mockIdb = createMockIDB();
+    const apiLog = [];
+    const pcConfigs = [];
+    let blobSeq = 0, sessSeq = 0;
+
+    globalThis.document = { activeElement: null, createElement: (t) => mkEl(t), createElementNS: (_ns, t) => mkEl(t) };
+    globalThis.location = { origin: 'http://127.0.0.1:8080' };
+    globalThis.URL = { createObjectURL: () => 'blob:mock388r2/' + (++blobSeq), revokeObjectURL: () => {} };
+    globalThis.indexedDB = mockIdb;
+
+    // Pre-seed a verified cached sibling asset (#2) on widget #88 to verify cache survival vs wipe!
+    const seedStore = P2P.createCacheStore({ indexedDB: mockIdb, origin: 'http://127.0.0.1:8080', principalId: 9 });
+    await seedStore.commitVerified({
+      meta: { org: 'http://127.0.0.1:8080', principalId: 9, convId: 50, messageId: 88, assetId: 2, sha256: m4aSha2, title: 'Verified Track 2' },
+      blob: new Blob([m4aBytes], { type: 'audio/mp4' }), transferId: 'seed-t2',
+    });
+
+    let relayAddr = RELAY_V4;
+    let lastIceT = null;
+
+    class MockPC {
+      constructor(cfg) {
+        this.cfg = cfg;
+        pcConfigs.push(cfg);
+        this.iceGatheringState = 'complete';
+        this.iceConnectionState = 'new';
+        this.connectionState = 'new';
+        this.signalingState = 'stable';
+        this.localDescription = null;
+        this._iceLs = [];
+        const iceT = {
+          state: 'new',
+          addEventListener: (t, fn) => { if (t === 'selectedcandidatepairchange') this._iceLs.push(fn); },
+          firePairChange: () => { this._iceLs.forEach((fn) => fn()); },
+        };
+        lastIceT = iceT;
+        this.sctp = { transport: { state: 'new', addEventListener() {}, removeEventListener() {}, iceTransport: iceT } };
+        this._dc = null;
+      }
+      addEventListener() {}
+      removeEventListener() {}
+      createDataChannel(label) {
+        const dc = {
+          label, readyState: 'connecting', binaryType: 'arraybuffer',
+          send: (raw) => {
+            const msg = JSON.parse(raw);
+            if (msg.type === 'READY') {
+              if (kind === 'error_after_open') {
+                setTimeout(() => { if (dc.onerror) dc.onerror(); }, 5);
+                return;
+              }
+              dc.onmessage({ data: JSON.stringify({
+                type: 'MANIFEST', v: 1, transfer_id: msg.transfer_id, asset_id: 1,
+                sha256: m4aSha, size: m4aBytes.length, mime: 'audio/mp4', codec: 'mp4a.40.2',
+                chunk_size: P2P.MAX_DATA_PAYLOAD, chunk_count: 1,
+              }) });
+            } else if (msg.type === 'ACCEPT') {
+              if (kind === 'relay_pair_change') {
+                relayAddr = RELAY_V4_ALT;
+                if (lastIceT) lastIceT.firePairChange();
+                return;
+              }
+              const payload = kind === 'integrity_failed'
+                ? new Uint8Array(m4aBytes.map((b, idx) => (idx === 0 ? b ^ 0xff : b)))
+                : m4aBytes;
+              const frame = P2P.encodeDataFrame(0, 0, payload);
+              dc.onmessage({ data: frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength) });
+              dc.onmessage({ data: JSON.stringify({
+                type: 'END', v: 1, transfer_id: msg.transfer_id, sha256: m4aSha, size: m4aBytes.length, chunk_count: 1,
+              }) });
+            }
+          },
+          close() { dc.readyState = 'closed'; },
+        };
+        this._dc = dc;
+        return dc;
+      }
+      async createOffer() { return { type: 'offer', sdp: this.cfg.iceTransportPolicy === 'relay' ? relayOfferSdp : directOfferSdp }; }
+      async setLocalDescription(d) { this.localDescription = d; }
+      async getStats() {
+        if (this.cfg.iceTransportPolicy === 'relay') {
+          return new Map([
+            ['t1', { id: 't1', type: 'transport', selectedCandidatePairId: 'p1' }],
+            ['p1', { id: 'p1', type: 'candidate-pair', localCandidateId: 'l1', remoteCandidateId: 'r1' }],
+            ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'relay', address: relayAddr }],
+            ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'srflx' }],
+          ]);
+        }
+        return new Map([
+          ['t1', { id: 't1', type: 'transport', selectedCandidatePairId: 'p1' }],
+          ['p1', { id: 'p1', type: 'candidate-pair', localCandidateId: 'l1', remoteCandidateId: 'r1' }],
+          ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'host' }],
+          ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'host' }],
+        ]);
+      }
+      async setRemoteDescription() {
+        const isRelay = this.cfg.iceTransportPolicy === 'relay';
+        const delay = kind === 'late_answer_connect' ? 60 : 5;
+        setTimeout(() => {
+          if (this.connectionState === 'closed') return;
+          if (!isRelay && (kind === 'relay_404_no_session' || kind === 'relay_403_denied' || kind === 'relay_429_quota' || kind === 'relay_bad_grant' || kind === 'relay_pair_change')) {
+            this.iceConnectionState = 'failed';
+            if (this.oniceconnectionstatechange) this.oniceconnectionstatechange();
+            return;
+          }
+          this.iceConnectionState = 'connected';
+          this.connectionState = 'connected';
+          this._dc.readyState = 'open';
+          if (this._dc.onopen) this._dc.onopen();
+        }, delay);
+      }
+      close() { this.connectionState = 'closed'; }
+    }
+    globalThis.RTCPeerConnection = MockPC;
+
+    try {
+      const ui = P2P.create({
+        viewerId: () => 9, convId: () => 50, orgKey: () => 'http://127.0.0.1:8080',
+        isGuest: () => false, accountGen: () => 1,
+        directGatherTimeoutMs: 40,
+        directConnectTimeoutMs: kind === 'late_answer_connect' ? 140 : 60,
+        setupTimeoutMs: kind === 'answer_timeout' ? 60 : (kind === 'late_answer_connect' ? 120 : 2000),
+        api: async (method, path, body) => {
+          apiLog.push({ method, path, body });
+          if (path.endsWith('/audio/assets')) {
+            return {
+              ice_servers: [{ urls: ['stun:stun.example.invalid:3478'] }],
+              allow_guest_audio: false, can_transfer: true, relay_fallback_available: true,
+              assets: [{
+                id: 1, sha256: m4aSha, size: m4aBytes.length, mime: 'audio/mp4', codec: 'mp4a.40.2',
+                duration_ms: 30000, title: 'R2 Track', source_online: true, relay_fallback_available: true,
+              }],
+            };
+          }
+          if (path.endsWith('/audio/sessions')) {
+            if (kind === 'sessions_403') throw apiErr(403, 'guest_audio_disabled');
+            if (kind === 'sessions_409_offline') throw apiErr(409, 'source_offline');
+            sessSeq++;
+            return { session_id: 'sid_' + sessSeq + '_0123456789abcdef', transfer_id: 'tid_' + sessSeq, mode: (body && body.mode) || 'direct' };
+          }
+          if (path.endsWith('/relay')) {
+            if (kind === 'relay_404_no_session') throw apiErr(404, 'no_audio_session');
+            if (kind === 'relay_403_denied') throw apiErr(403, 'viewer_revoked');
+            if (kind === 'relay_429_quota') throw apiErr(429, 'audio_relay_viewer_busy');
+            if (kind === 'relay_bad_grant') return { fallback_token: '', ice_servers: [], allowed_relay_ips: [] };
+            return {
+              fallback_token: 'ftok_r2_388', mode: 'relay_fallback', fallback_of: 'tid_1', cred_ttl_sec: 120,
+              ice_servers: [{ urls: ['turn:turn.example.invalid:3479?transport=udp'], username: '1700000120:aabbccddeeff001122334455', credential: 'hmacsig=' }],
+              allowed_relay_ips: [RELAY_V4], relay_port_min: 61000, relay_port_max: 61031,
+            };
+          }
+          if (path.includes('/signal?wait=')) {
+            if (kind === 'answer_timeout') {
+              await new Promise((r) => setTimeout(r, 15));
+              return { status: 'pending' };
+            }
+            if (kind === 'late_answer_connect') {
+              await new Promise((r) => setTimeout(r, 90)); // arrives 30ms before 120ms setupTimeout!
+            }
+            return { status: 'answered', answer_sdp: directAnswerSdp };
+          }
+          if (path.endsWith('/signal')) return { ok: true };
+          throw new Error('unexpected api call ' + method + ' ' + path);
+        },
+      });
+      const W = { key: 'local:88', mid: 88, convId: 50, staged: false, m: { conversation_id: 50 }, card: mkEl('div'), audioHost: mkEl('div') };
+      await ui.present(W, 1);
+      await ui.play(W, 1);
+      for (let i = 0; i < 80; i++) {
+        const s = ui.getControllerState(W.key);
+        if (s && (s.state === P2P.STATES.CACHED || s.state === P2P.STATES.DIRECT_FAILED ||
+                  s.state === P2P.STATES.ACCESS_DENIED || s.state === P2P.STATES.SENDER_UNAVAILABLE)) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const stateAfter = ui.getControllerState(W.key);
+      const cachedTrack2 = await seedStore.getOfflineForAsset(88, 2);
+      return { apiLog, pcConfigs, stateAfter, track2StillCached: !!cachedTrack2.hit };
+    } finally {
+      globalThis.document = prevDoc; globalThis.URL = prevUrl; globalThis.location = prevLoc;
+      globalThis.indexedDB = prevIdb; globalThis.RTCPeerConnection = prevPc;
+    }
+  }
+
+  // Must-Fix #4: /relay 404 no_audio_session MUST land in DIRECT_FAILED and PRESERVE verified cache!
+  const r404 = await runCase('relay_404_no_session');
+  assert.strictEqual(r404.stateAfter.state, P2P.STATES.DIRECT_FAILED);
+  assert.strictEqual(r404.track2StillCached, true, '404 no_audio_session must NOT wipe widget verified cache');
+
+  // Contrast: /relay 403 viewer_revoked lands in ACCESS_DENIED and DOES wipe widget cache.
+  const r403 = await runCase('relay_403_denied');
+  assert.strictEqual(r403.stateAfter.state, P2P.STATES.ACCESS_DENIED);
+  assert.strictEqual(r403.track2StillCached, false, '403 revocation must wipe widget cache');
+
+  // /relay 429 quota & invalid grant land in DIRECT_FAILED, preserve cache, zero relay PC.
+  const r429 = await runCase('relay_429_quota');
+  assert.strictEqual(r429.stateAfter.state, P2P.STATES.DIRECT_FAILED);
+  assert.strictEqual(r429.track2StillCached, true);
+  assert.strictEqual(r429.pcConfigs.length, 1);
+
+  const rBadGrant = await runCase('relay_bad_grant');
+  assert.strictEqual(rBadGrant.stateAfter.state, P2P.STATES.DIRECT_FAILED);
+  assert.strictEqual(rBadGrant.track2StillCached, true);
+  assert.strictEqual(rBadGrant.pcConfigs.length, 1);
+
+  // Late answer arriving near setupTimeoutMs gets full post-answer directConnectTimeoutMs and succeeds directly!
+  const rLate = await runCase('late_answer_connect');
+  assert.strictEqual(rLate.stateAfter.state, P2P.STATES.CACHED, 'late answer must get full connect budget from answerApplied');
+  assert.strictEqual(rLate.apiLog.filter((a) => a.path.endsWith('/relay')).length, 0);
+
+  // No-fallback guards even when relay_fallback_available === true:
+  for (const [kind, expState] of [
+    ['answer_timeout', P2P.STATES.DIRECT_FAILED],
+    ['sessions_403', P2P.STATES.ACCESS_DENIED],
+    ['sessions_409_offline', P2P.STATES.SENDER_UNAVAILABLE],
+    ['error_after_open', P2P.STATES.DIRECT_FAILED],
+    ['integrity_failed', P2P.STATES.DIRECT_FAILED],
+  ]) {
+    const res = await runCase(kind);
+    assert.strictEqual(res.stateAfter.state, expState, `unexpected state for ${kind}`);
+    assert.strictEqual(res.apiLog.filter((a) => a.path.endsWith('/relay')).length, 0, `${kind} must NEVER trigger /relay`);
+  }
+
+  // Mid-transfer relay pair switch to unpinned IP aborts to DIRECT_FAILED with strictly 1 /relay call.
+  const rPairChg = await runCase('relay_pair_change');
+  assert.strictEqual(rPairChg.apiLog.filter((a) => a.path.endsWith('/relay')).length, 1);
+  assert.strictEqual(rPairChg.stateAfter.state, P2P.STATES.DIRECT_FAILED);
+});
+
+test('Task #399: ArrayBuffer IDB storage, readonly reads with zero put, out-of-band LRU & legacy Blob compatibility', async () => {
+  const mkStorage = () => {
+    const m = new Map();
+    return {
+      _map: m,
+      getItem: (k) => (m.has(k) ? m.get(k) : null),
+      setItem: (k, v) => { m.set(String(k), String(v)); },
+      removeItem: (k) => { m.delete(String(k)); },
+    };
+  };
+  const idb = createMockIDB();
+  const storage = mkStorage();
+  const store1 = P2P.createCacheStore({
+    indexedDB: idb, storage, origin: 'http://127.0.0.1:8080', principalId: 77, budgetBytes: 2200,
+  });
+  const payloadA = crypto.randomBytes(1000);
+  const payloadB = crypto.randomBytes(1000);
+  const payloadC = crypto.randomBytes(1000);
+  const mkMeta = (mid, id, bytes) => ({
+    org: 'o', principalId: 77, convId: 5, messageId: mid, assetId: id,
+    sha256: P2P.sha256Hex(new Uint8Array(bytes)), title: 'T' + mid, mime: 'audio/mp4',
+  });
+  const mA = mkMeta(101, 1, payloadA);
+  const mB = mkMeta(102, 2, payloadB);
+  const mC = mkMeta(103, 3, payloadC);
+
+  // Commit A from Blob (verifies Blob -> ArrayBuffer before tx) and B from raw bytes.
+  const cA = await store1.commitVerified({ meta: mA, blob: new Blob([payloadA], { type: 'audio/mp4' }), transferId: 'tA' });
+  const cB = await store1.commitVerified({ meta: mB, bytes: payloadB.buffer.slice(payloadB.byteOffset, payloadB.byteOffset + payloadB.byteLength), transferId: 'tB' });
+  assert.strictEqual(cA.stored, true);
+  assert.strictEqual(cB.stored, true);
+  const rawAssets = idb.getRawStore(store1.dbName, 'assets');
+  assert.ok(rawAssets.get(cA.key).bytes instanceof ArrayBuffer, 'must store ArrayBuffer bytes');
+  assert.strictEqual(rawAssets.get(cA.key).blob, undefined, 'must not store Blob on new records');
+  assert.ok(rawAssets.get(cB.key).bytes instanceof ArrayBuffer);
+  assert.strictEqual(rawAssets.get(cB.key).blob, undefined);
+
+  // getVerified and getOfflineForAsset MUST use readonly tx and zero put calls, returning fresh Blob instances.
+  idb.clearLogs();
+  const h1 = await store1.getVerified({ ...mA, size: 1000 });
+  const h2 = await store1.getOfflineForAsset(101, 1);
+  assert.strictEqual(h1.hit, true);
+  assert.strictEqual(h2.hit, true);
+  assert.strictEqual(idb.putLog().filter((p) => p.store === 'assets').length, 0, 'reads must never put to assets');
+  assert.ok(idb.txLog().every((t) => t.mode === 'readonly'), 'reads must open readonly tx only');
+  assert.ok(h1.record.blob instanceof Blob && h1.record.blob.type === 'audio/mp4');
+  assert.ok(h2.record.blob instanceof Blob && h2.record.blob.type === 'audio/mp4');
+  assert.notStrictEqual(h1.record.blob, h2.record.blob, 'each read must materialize a fresh Blob');
+  assert.strictEqual(h1.record.bytes, undefined, 'returned record exposes blob, not raw bytes');
+  assert.deepStrictEqual(Buffer.from(await h1.record.blob.arrayBuffer()), payloadA);
+
+  // Reopen fresh store sharing storage -> LRU remembers A was played after B, so committing C evicts B and keeps A.
+  const store2 = P2P.createCacheStore({
+    indexedDB: idb, storage, origin: 'http://127.0.0.1:8080', principalId: 77, budgetBytes: 2200,
+  });
+  const cC = await store2.commitVerified({ meta: mC, blob: new Blob([payloadC], { type: 'audio/mp4' }), transferId: 'tC' });
+  assert.strictEqual(cC.stored, true);
+  assert.strictEqual((await store2.getVerified(mA)).hit, true, 'recently read A must survive LRU eviction');
+  assert.strictEqual((await store2.getVerified(mB)).hit, false, 'older B must be evicted');
+  assert.strictEqual((await store2.getVerified(mC)).hit, true);
+
+  // Delete cleans out-of-band LRU key.
+  const lruKey = 'lyra.audio.lru.v1:77';
+  await store2.deleteByKey(cC.key, 103);
+  const parsedAfterDel = JSON.parse(storage.getItem(lruKey) || '{}');
+  assert.strictEqual(parsedAfterDel[cC.key], undefined, 'deleteByKey must clear LRU entry');
+
+  // Legacy rec.blob record materializes via arrayBuffer() with zero put on assets.
+  const legacyBytes = crypto.randomBytes(512);
+  const legacyMeta = mkMeta(201, 1, legacyBytes);
+  const legacyKey = P2P.cacheKeyFor(legacyMeta);
+  rawAssets.set(legacyKey, {
+    key: legacyKey, widgetKey: '201', assetKey: '201|1', org: 'o', principalId: '77', convId: '5',
+    messageId: 201, assetId: 1, sha256: legacyMeta.sha256, title: 'Legacy', mime: 'audio/mp4', codec: 'mp4a.40.2',
+    size: 512, durationMs: 1000, completedAt: 1, lastPlayedAt: 1, blob: new Blob([legacyBytes]),
+  });
+  idb.clearLogs();
+  const legHit = await store2.getVerified(legacyMeta);
+  const legOff = await store2.getOfflineForAsset(201, 1);
+  assert.strictEqual(legHit.hit, true);
+  assert.strictEqual(legOff.hit, true);
+  assert.strictEqual(legHit.record.blob.type, 'audio/mp4');
+  assert.strictEqual(idb.putLog().filter((p) => p.store === 'assets').length, 0);
+  assert.deepStrictEqual(Buffer.from(await legHit.record.blob.arrayBuffer()), legacyBytes);
+
+  // Legacy blob whose arrayBuffer() rejects -> auto-evict in separate readwrite tx and return { hit: false, corrupt: true }.
+  rawAssets.get(legacyKey).blob = { size: 512, arrayBuffer: () => Promise.reject(new Error('NotReadableError')) };
+  const badRej = await store2.getVerified(legacyMeta);
+  assert.deepStrictEqual(badRej, { hit: false, corrupt: true });
+  assert.strictEqual(rawAssets.has(legacyKey), false);
+
+  // Legacy blob with mismatched byteLength -> auto-evict via getOfflineForAsset.
+  rawAssets.set(legacyKey, {
+    key: legacyKey, widgetKey: '201', assetKey: '201|1', org: 'o', principalId: '77', convId: '5',
+    messageId: 201, assetId: 1, sha256: legacyMeta.sha256, title: 'LegacyBad', mime: 'audio/mp4', codec: 'mp4a.40.2',
+    size: 512, durationMs: 1000, completedAt: 1, lastPlayedAt: 1, blob: new Blob([new Uint8Array(100)]),
+  });
+  const badLen = await store2.getOfflineForAsset(201, 1);
+  assert.deepStrictEqual(badLen, { hit: false, corrupt: true });
+  assert.strictEqual(rawAssets.has(legacyKey), false);
+
+  await store2.purgeDatabase();
+  assert.strictEqual(storage.getItem(lruKey), null, 'purgeDatabase must clear LRU storage');
+});
+
+test('Task #399 R2: throwing localStorage getter safe, clearLru & onPurgeSignal clear LRU, deletes hold cache lock', async () => {
+  // 1. Throwing localStorage getter (SecurityError) never throws in createCacheStore.
+  const prevLsDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    get() {
+      const err = new Error('Storage denied');
+      err.name = 'SecurityError';
+      throw err;
+    },
+  });
+  try {
+    const idb = createMockIDB();
+    const lockCalls = [];
+    const locks = {
+      request: async (name, opts, fn) => {
+        lockCalls.push({ name, mode: opts && opts.mode });
+        return await fn();
+      },
+    };
+    const st = P2P.createCacheStore({
+      indexedDB: idb, locks, origin: 'http://127.0.0.1:8080', principalId: 55, budgetBytes: 4000,
+    });
+    const b1 = crypto.randomBytes(256);
+    const m1 = { org: 'o', principalId: 55, convId: 1, messageId: 1, assetId: 1, sha256: P2P.sha256Hex(new Uint8Array(b1)), title: 'S1', mime: 'audio/mp4' };
+    const r1 = await st.commitVerified({ meta: m1, bytes: b1.buffer.slice(b1.byteOffset, b1.byteOffset + b1.byteLength), transferId: 'ls1' });
+    assert.strictEqual(r1.stored, true);
+    assert.strictEqual((await st.getVerified(m1)).hit, true);
+
+    // deleteByKey acquires the exclusive cache lock.
+    lockCalls.length = 0;
+    await st.deleteByKey(r1.key, 1);
+    assert.deepStrictEqual(lockCalls, [{ name: 'lyra-audio-cache-' + st.dbName, mode: 'exclusive' }]);
+
+    // Corrupt record eviction (deleteCorruptKey) acquires the exclusive cache lock.
+    const rawAssets = idb.getRawStore(st.dbName, 'assets');
+    rawAssets.set(r1.key, {
+      key: r1.key, widgetKey: '1', assetKey: '1|1', org: 'o', principalId: '55', convId: '1',
+      messageId: 1, assetId: 1, sha256: m1.sha256, title: 'Bad', mime: 'audio/mp4', codec: 'mp4a.40.2',
+      size: 256, durationMs: 1000, completedAt: 1, lastPlayedAt: 1,
+      blob: { size: 256, arrayBuffer: () => Promise.reject(new Error('corrupt')) },
+    });
+    lockCalls.length = 0;
+    assert.deepStrictEqual(await st.getVerified(m1), { hit: false, corrupt: true });
+    assert.deepStrictEqual(lockCalls, [{ name: 'lyra-audio-cache-' + st.dbName, mode: 'exclusive' }]);
+    assert.strictEqual(rawAssets.has(r1.key), false);
+    await st.purgeDatabase();
+  } finally {
+    if (prevLsDesc) Object.defineProperty(globalThis, 'localStorage', prevLsDesc);
+    else delete globalThis.localStorage;
+  }
+
+  // 2. clearLru() and onPurgeSignal(pid) clear persisted lyra.audio.lru.v1:<pid> and in-memory LRU.
+  const prevDoc = globalThis.document;
+  const prevLoc = globalThis.location;
+  const prevIdb = globalThis.indexedDB;
+  const lsMap = new Map();
+  const mockLs = {
+    getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+    setItem: (k, v) => { lsMap.set(String(k), String(v)); },
+    removeItem: (k) => { lsMap.delete(String(k)); },
+  };
+  const prevLsDesc2 = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: mockLs });
+  const idb2 = createMockIDB();
+  const mkEl = (tag) => ({
+    tagName: String(tag).toUpperCase(), isConnected: true, hidden: false, disabled: false, dataset: {}, style: {},
+    classList: { add() {}, remove() {}, contains() { return false; } },
+    className: '', textContent: '', parentNode: null, paused: true, currentTime: 0, duration: 10, readyState: 2, preload: '', src: '',
+    append() {}, replaceChildren() {}, setAttribute() {}, getAttribute() {}, removeAttribute() {},
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() {}, contains() { return false; },
+    querySelector() { return null; }, canPlayType() { return 'probably'; }, load() {}, play() { return Promise.resolve(); }, pause() {},
+  });
+  globalThis.document = { createElement: mkEl, createElementNS: (_n, t) => mkEl(t), activeElement: null, body: mkEl('body'), getElementById: () => null, addEventListener() {}, removeEventListener() {} };
+  globalThis.location = { origin: 'http://127.0.0.1:8080' };
+  globalThis.indexedDB = idb2;
+  try {
+    const st2 = P2P.createCacheStore({ indexedDB: idb2, storage: mockLs, origin: 'http://127.0.0.1:8080', principalId: 88, budgetBytes: 4000 });
+    const b2 = crypto.randomBytes(128);
+    const m2 = { org: 'o', principalId: 88, convId: 1, messageId: 10, assetId: 1, sha256: P2P.sha256Hex(new Uint8Array(b2)), title: 'P2', mime: 'audio/mp4' };
+    await st2.commitVerified({ meta: m2, bytes: b2.buffer.slice(b2.byteOffset, b2.byteOffset + b2.byteLength), transferId: 'p2' });
+    assert.ok(lsMap.has('lyra.audio.lru.v1:88'));
+    st2.clearLru();
+    assert.strictEqual(lsMap.has('lyra.audio.lru.v1:88'), false);
+    await st2.getVerified(m2);
+    assert.ok(lsMap.has('lyra.audio.lru.v1:88'));
+    // ui.onPurgeSignal clears both persisted and in-memory LRU before closing.
+    const ui = P2P.create({
+      viewerId: () => 88, convId: () => 1, orgKey: () => 'http://127.0.0.1:8080',
+      isGuest: () => false, accountGen: () => 1, api: async () => ({ assets: [] }),
+    });
+    const W = { key: 'local:10', mid: 10, convId: 1, staged: false, m: { conversation_id: 1 }, card: mkEl('div'), audioHost: mkEl('div') };
+    await ui.present(W, 1);
+    ui.onPurgeSignal(88);
+    assert.strictEqual(lsMap.has('lyra.audio.lru.v1:88'), false, 'onPurgeSignal must clear lyra.audio.lru.v1:<pid>');
+  } finally {
+    if (prevLsDesc2) Object.defineProperty(globalThis, 'localStorage', prevLsDesc2);
+    else delete globalThis.localStorage;
+    globalThis.document = prevDoc; globalThis.location = prevLoc; globalThis.indexedDB = prevIdb;
+  }
+});
+
+test('Task #399: cached <audio> error evicts & recovers, fresh error stays UNSUPPORTED_FORMAT, stale releaseMedia ignored', async () => {
+  const prevDoc = globalThis.document;
+  const prevUrl = globalThis.URL;
+  const prevLoc = globalThis.location;
+  const prevIdb = globalThis.indexedDB;
+  const prevPc = globalThis.RTCPeerConnection;
+
+  const createdAudios = [];
+  const revokedUrls = [];
+  let urlSeq = 0;
+  let fireErrorOnLoad = false;
+
+  const mkEl = (tag) => {
+    const attrs = {};
+    const kids = [];
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      isConnected: true, hidden: false, disabled: false, dataset: {}, style: {},
+      classList: { _s: new Set(), add(...xs) { xs.forEach((x) => this._s.add(x)); }, remove(...xs) { xs.forEach((x) => this._s.delete(x)); }, contains(x) { return this._s.has(x); } },
+      className: '', textContent: '', parentNode: null, paused: true, currentTime: 0, duration: 30, readyState: 2, preload: '', src: '',
+      append(...xs) { xs.forEach((x) => { if (x) { x.parentNode = node; kids.push(x); } }); },
+      replaceChildren(...xs) { kids.length = 0; this.append(...xs); },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k]; },
+      removeAttribute(k) { delete attrs[k]; if (k === 'src') node.src = ''; },
+      addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, []); listeners.get(t).push(fn); },
+      removeEventListener(t, fn) { if (!listeners.has(t)) return; listeners.set(t, listeners.get(t).filter((x) => x !== fn)); },
+      dispatchEvent(ev) { [...(listeners.get(ev.type) || [])].forEach((fn) => fn(ev)); },
+      getListeners(t) { return [...(listeners.get(t) || [])]; },
+      contains(target) { return target === node || kids.some((k) => k && k.contains && k.contains(target)); },
+      querySelector() { return null; },
+      canPlayType() { return 'probably'; },
+      load() { if (fireErrorOnLoad) node.dispatchEvent({ type: 'error' }); },
+      play() { node.paused = false; node.dispatchEvent({ type: 'play' }); return Promise.resolve(); },
+      pause() { node.paused = true; },
+    };
+    if (tag === 'audio') createdAudios.push(node);
+    return node;
+  };
+
+  const m4aBytes = buildMp4();
+  const m4aSha = P2P.sha256Hex(new Uint8Array(m4aBytes));
+  const idb = createMockIDB();
+  let sourceOnline = true;
+  const directOfferSdp = 'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 ' + Array(32).fill('AA').join(':') + '\r\na=sctp-port:5000\r\na=candidate:1 1 udp 2122260223 192.0.2.10 50000 typ host\r\n';
+  const directAnswerSdp = 'v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 ' + Array(32).fill('BB').join(':') + '\r\na=sctp-port:5000\r\na=candidate:1 1 udp 2122260223 192.0.2.20 50001 typ host\r\n';
+
+  class MockPC {
+    constructor() { this.connectionState = 'new'; this.iceConnectionState = 'new'; this.iceGatheringState = 'complete'; }
+    createDataChannel() {
+      const dc = {
+        readyState: 'connecting', bufferedAmount: 0, onopen: null, onmessage: null, onerror: null, onclose: null,
+        send(raw) {
+          const msg = JSON.parse(raw);
+          if (msg.type === 'READY') {
+            dc.onmessage({ data: JSON.stringify({ type: 'MANIFEST', v: 1, transfer_id: msg.transfer_id, asset_id: 1, sha256: m4aSha, size: m4aBytes.length, mime: 'audio/mp4', codec: 'mp4a.40.2', chunk_size: m4aBytes.length, chunk_count: 1 }) });
+          } else if (msg.type === 'ACCEPT') {
+            dc.onmessage({ data: P2P.encodeDataFrame(0, 0, new Uint8Array(m4aBytes)) });
+            dc.onmessage({ data: JSON.stringify({ type: 'END', v: 1, transfer_id: msg.transfer_id, sha256: m4aSha, size: m4aBytes.length, chunk_count: 1 }) });
+          }
+        },
+        close() { dc.readyState = 'closed'; },
+      };
+      this._dc = dc;
+      return dc;
+    }
+    async createOffer() { return { type: 'offer', sdp: directOfferSdp }; }
+    async setLocalDescription(d) { this.localDescription = d; }
+    async setRemoteDescription() {
+      setTimeout(() => {
+        if (this.connectionState === 'closed') return;
+        this.iceConnectionState = 'connected';
+        this.connectionState = 'connected';
+        this._dc.readyState = 'open';
+        this._dc.onopen && this._dc.onopen();
+      }, 5);
+    }
+    async getStats() {
+      return new Map([
+        ['t1', { id: 't1', type: 'transport', selectedCandidatePairId: 'p1' }],
+        ['p1', { id: 'p1', type: 'candidate-pair', localCandidateId: 'l1', remoteCandidateId: 'r1' }],
+        ['l1', { id: 'l1', type: 'local-candidate', candidateType: 'host' }],
+        ['r1', { id: 'r1', type: 'remote-candidate', candidateType: 'host' }],
+      ]);
+    }
+    close() { this.connectionState = 'closed'; }
+  }
+
+  globalThis.document = { createElement: mkEl, createElementNS: (_ns, t) => mkEl(t), activeElement: null, body: mkEl('body'), getElementById: () => null, addEventListener() {}, removeEventListener() {} };
+  globalThis.URL = { createObjectURL: () => 'blob:http://127.0.0.1:8080/u-' + (++urlSeq), revokeObjectURL: (u) => revokedUrls.push(u) };
+  globalThis.location = { origin: 'http://127.0.0.1:8080' };
+  globalThis.indexedDB = idb;
+  globalThis.RTCPeerConnection = MockPC;
+
+  try {
+    const seedStore = P2P.createCacheStore({ indexedDB: idb, origin: 'http://127.0.0.1:8080', principalId: 12 });
+    const seedMeta = { org: 'http://127.0.0.1:8080', principalId: 12, convId: 60, messageId: 91, assetId: 1, sha256: m4aSha, title: 'Cached Track', mime: 'audio/mp4' };
+    await seedStore.commitVerified({ meta: seedMeta, blob: new Blob([m4aBytes], { type: 'audio/mp4' }), transferId: 'seed1' });
+
+    const ui = P2P.create({
+      viewerId: () => 12, convId: () => 60, orgKey: () => 'http://127.0.0.1:8080',
+      isGuest: () => false, accountGen: () => 1,
+      api: async (_m, path) => {
+        if (path.endsWith('/audio/assets')) {
+          return {
+            ice_servers: [{ urls: ['stun:stun.example.invalid:3478'] }], allow_guest_audio: false, can_transfer: true,
+            assets: [{ id: 1, sha256: m4aSha, size: m4aBytes.length, mime: 'audio/mp4', codec: 'mp4a.40.2', duration_ms: 1000, title: 'Cached Track', source_online: sourceOnline }],
+          };
+        }
+        if (path.endsWith('/audio/sessions')) return { session_id: 'sid_fresh_0123456789abcdef', transfer_id: 'tid_fresh', mode: 'direct' };
+        if (path.includes('/signal?wait=')) return { status: 'answered', answer_sdp: directAnswerSdp };
+        return { ok: true };
+      },
+    });
+
+    // 1. Cached playback error (sender online) -> evicts broken key & recovers to UNCACHED.
+    const W1 = { key: 'local:91', mid: 91, convId: 60, staged: false, m: { conversation_id: 60 }, card: mkEl('div'), audioHost: mkEl('div') };
+    await ui.present(W1, 1);
+    assert.strictEqual(ui.getControllerState(W1.key).state, P2P.STATES.CACHED);
+    const a1 = createdAudios.find((a) => a.src);
+    assert.ok(a1, 'expected W1 audio element with bound blob src');
+    const staleErrFn = a1.getListeners('error')[0];
+    a1.dispatchEvent({ type: 'error' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(ui.getControllerState(W1.key).state, P2P.STATES.UNCACHED, 'cached error must recover to UNCACHED');
+    assert.strictEqual(idb.getRawStore(seedStore.dbName, 'assets').size, 0, 'cached error must evict broken IDB entry');
+
+    // 2. Cached playback error (sender offline) -> evicts & recovers to SENDER_UNAVAILABLE.
+    await seedStore.commitVerified({ meta: seedMeta, blob: new Blob([m4aBytes], { type: 'audio/mp4' }), transferId: 'seed2' });
+    sourceOnline = false;
+    await ui.present(W1, 1);
+    assert.strictEqual(ui.getControllerState(W1.key).state, P2P.STATES.CACHED);
+    a1.dispatchEvent({ type: 'error' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(ui.getControllerState(W1.key).state, P2P.STATES.SENDER_UNAVAILABLE);
+    assert.strictEqual(idb.getRawStore(seedStore.dbName, 'assets').size, 0);
+
+    // 3. Stale releaseMedia (audio.load() fires synchronous error + old listener invoked) NEVER triggers UNSUPPORTED_FORMAT.
+    sourceOnline = true;
+    await seedStore.commitVerified({ meta: seedMeta, blob: new Blob([m4aBytes], { type: 'audio/mp4' }), transferId: 'seed3' });
+    await ui.present(W1, 1);
+    assert.strictEqual(ui.getControllerState(W1.key).state, P2P.STATES.CACHED);
+    fireErrorOnLoad = true;
+    ui.detachWidget(W1.key, true);
+    staleErrFn({ type: 'error' });
+    fireErrorOnLoad = false;
+    assert.notStrictEqual(ui.getControllerState(W1.key)?.state, P2P.STATES.UNSUPPORTED_FORMAT);
+
+    // 4. Fresh P2P transfer playback error -> still reports UNSUPPORTED_FORMAT.
+    const W2 = { key: 'local:92', mid: 92, convId: 60, staged: false, m: { conversation_id: 60 }, card: mkEl('div'), audioHost: mkEl('div') };
+    await ui.present(W2, 1);
+    await ui.play(W2, 1);
+    for (let i = 0; i < 60; i++) {
+      if (ui.getControllerState(W2.key)?.state === P2P.STATES.CACHED) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.strictEqual(ui.getControllerState(W2.key).state, P2P.STATES.CACHED);
+    const a2 = [...createdAudios].reverse().find((a) => a.src && a !== a1);
+    assert.ok(a2, 'expected W2 audio element with bound blob src');
+    a2.dispatchEvent({ type: 'error' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(ui.getControllerState(W2.key).state, P2P.STATES.UNSUPPORTED_FORMAT, 'fresh transfer error must stay UNSUPPORTED_FORMAT');
+  } finally {
+    globalThis.document = prevDoc; globalThis.URL = prevUrl; globalThis.location = prevLoc;
+    globalThis.indexedDB = prevIdb; globalThis.RTCPeerConnection = prevPc;
+  }
+});
+
+test('Task #399 R3: closed/purged store blocks post-await LRU recreation and widget hints', async () => {
+  const mkStorage = () => {
+    const m = new Map();
+    return {
+      getItem: (k) => (m.has(k) ? m.get(k) : null),
+      setItem: (k, v) => { m.set(String(k), String(v)); },
+      removeItem: (k) => { m.delete(String(k)); },
+      has: (k) => m.has(k),
+    };
+  };
+  const attachOnSuccess = (req, wrapFn) => {
+    let userFn = null;
+    Object.defineProperty(req, 'onsuccess', {
+      configurable: true,
+      get: () => (userFn ? () => wrapFn(req, userFn) : null),
+      set: (fn) => { userFn = fn; },
+    });
+  };
+  const mkPausedIdb = (baseIdb, hook) => ({
+    ...baseIdb,
+    open(name) {
+      const req = baseIdb.open(name);
+      attachOnSuccess(req, (rq, userFn) => {
+        const db = rq.result;
+        const origTx = db.transaction.bind(db);
+        db.transaction = (names, mode) => {
+          const tx = origTx(names, mode);
+          const origStore = tx.objectStore.bind(tx);
+          tx.objectStore = (sname) => {
+            const st = origStore(sname);
+            if (hook && hook.store === sname) {
+              if (hook.op === 'get') {
+                const orig = st.get.bind(st);
+                st.get = (...args) => hook.intercept(orig, args);
+              } else if (hook.op === 'put') {
+                const orig = st.put.bind(st);
+                st.put = (...args) => hook.intercept(orig, args);
+              } else if (hook.op === 'indexGetAll') {
+                const origIndex = st.index.bind(st);
+                st.index = (iname) => {
+                  const idx = origIndex(iname);
+                  const orig = idx.getAll.bind(idx);
+                  idx.getAll = (...args) => hook.intercept(orig, args);
+                  return idx;
+                };
+              }
+            }
+            return st;
+          };
+          return tx;
+        };
+        userFn && userFn();
+      });
+      return req;
+    },
+  });
+  const mkDeferredReq = (orig, args, onEnter, gate) => {
+    const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+    onEnter();
+    gate.then(() => {
+      const inner = orig(...args);
+      inner.onsuccess = () => { r.result = inner.result; r.onsuccess && r.onsuccess(); };
+      inner.onerror = () => { r.error = inner.error; r.onerror && r.onerror(); };
+    });
+    return r;
+  };
+  const bytes = crypto.randomBytes(256);
+  const bytesAb = () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  const sha = P2P.sha256Hex(new Uint8Array(bytes));
+  const mkRecMeta = (pid, mid) => ({
+    org: 'http://127.0.0.1:8080', principalId: pid, convId: 1, messageId: mid,
+    assetId: 1, sha256: sha, title: 'Race', mime: 'audio/mp4', size: bytes.length,
+  });
+
+  // 1a. Pending getVerified on legacy rec.blob (deferred arrayBuffer resolves valid) interrupted by close+clearLru.
+  {
+    const idb = createMockIDB();
+    const storage = mkStorage();
+    const hints = [];
+    const lruKey = 'lyra.audio.lru.v1:901';
+    const meta = mkRecMeta(901, 1);
+    const st = P2P.createCacheStore({
+      indexedDB: idb, storage, origin: meta.org, principalId: 901,
+      onWidgetChange: (...a) => hints.push(a),
+    });
+    const key = P2P.cacheKeyFor(meta);
+    await st.open();
+    let resAb;
+    idb.getRawStore(st.dbName, 'assets').set(key, {
+      key, widgetKey: '1', assetKey: '1|1', org: meta.org, principalId: '901', convId: '1',
+      messageId: 1, assetId: 1, sha256: sha, title: 'LegacyValid', mime: 'audio/mp4', codec: 'mp4a.40.2',
+      size: bytes.length, durationMs: 1000, completedAt: 1, lastPlayedAt: 1,
+      blob: { size: bytes.length, arrayBuffer: () => new Promise((r) => { resAb = r; }) },
+    });
+    const p = st.getVerified(meta);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(typeof resAb, 'function');
+    st.close();
+    st.clearLru();
+    hints.length = 0;
+    resAb(bytesAb());
+    assert.deepStrictEqual(await p, { hit: false });
+    assert.strictEqual(storage.getItem(lruKey), null);
+    assert.strictEqual(hints.length, 0);
+  }
+
+  // 1b. Pending getVerified on legacy rec.blob (deferred arrayBuffer rejects) must NOT deleteCorruptKey or emit hints.
+  {
+    const idb = createMockIDB();
+    const storage = mkStorage();
+    const hints = [];
+    const lruKey = 'lyra.audio.lru.v1:902';
+    const meta = mkRecMeta(902, 2);
+    const st = P2P.createCacheStore({
+      indexedDB: idb, storage, origin: meta.org, principalId: 902,
+      onWidgetChange: (...a) => hints.push(a),
+    });
+    const key = P2P.cacheKeyFor(meta);
+    await st.open();
+    let rejAb;
+    const rawAssets = idb.getRawStore(st.dbName, 'assets');
+    rawAssets.set(key, {
+      key, widgetKey: '2', assetKey: '2|1', org: meta.org, principalId: '902', convId: '1',
+      messageId: 2, assetId: 1, sha256: sha, title: 'LegacyRej', mime: 'audio/mp4', codec: 'mp4a.40.2',
+      size: bytes.length, durationMs: 1000, completedAt: 1, lastPlayedAt: 1,
+      blob: { size: bytes.length, arrayBuffer: () => new Promise((_r, rej) => { rejAb = rej; }) },
+    });
+    const p = st.getVerified(meta);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(typeof rejAb, 'function');
+    st.close();
+    st.clearLru();
+    hints.length = 0;
+    rejAb(new Error('NotReadableError'));
+    assert.deepStrictEqual(await p, { hit: false });
+    assert.strictEqual(rawAssets.has(key), true, 'closed store must not run deleteCorruptKey');
+    assert.strictEqual(storage.getItem(lruKey), null);
+    assert.strictEqual(hints.length, 0);
+  }
+
+  // 2. Pending getVerified on current rec.bytes paused on assets.get() interrupted by close+clearLru.
+  {
+    const baseIdb = createMockIDB();
+    let armed = false, entered, release;
+    const ready = new Promise((r) => { entered = r; });
+    const gate = new Promise((r) => { release = r; });
+    const idb = mkPausedIdb(baseIdb, {
+      store: 'assets', op: 'get',
+      intercept(orig, args) {
+        if (armed) { armed = false; return mkDeferredReq(orig, args, entered, gate); }
+        return orig(...args);
+      },
+    });
+    const storage = mkStorage();
+    const hints = [];
+    const lruKey = 'lyra.audio.lru.v1:903';
+    const meta = mkRecMeta(903, 3);
+    const st = P2P.createCacheStore({
+      indexedDB: idb, storage, origin: meta.org, principalId: 903,
+      onWidgetChange: (...a) => hints.push(a),
+    });
+    assert.strictEqual((await st.commitVerified({ meta, bytes: bytesAb(), transferId: 'r903' })).stored, true);
+    hints.length = 0;
+    armed = true;
+    const p = st.getVerified(meta);
+    await ready;
+    st.close();
+    st.clearLru();
+    release();
+    assert.deepStrictEqual(await p, { hit: false });
+    assert.strictEqual(storage.getItem(lruKey), null);
+    assert.strictEqual(hints.length, 0);
+  }
+
+  // 3a. Pending getOfflineForAsset on current rec.bytes paused on by_asset.getAll().
+  {
+    const baseIdb = createMockIDB();
+    let armed = false, entered, release;
+    const ready = new Promise((r) => { entered = r; });
+    const gate = new Promise((r) => { release = r; });
+    const idb = mkPausedIdb(baseIdb, {
+      store: 'assets', op: 'indexGetAll',
+      intercept(orig, args) {
+        if (armed) { armed = false; return mkDeferredReq(orig, args, entered, gate); }
+        return orig(...args);
+      },
+    });
+    const storage = mkStorage();
+    const hints = [];
+    const lruKey = 'lyra.audio.lru.v1:904';
+    const meta = mkRecMeta(904, 4);
+    const st = P2P.createCacheStore({
+      indexedDB: idb, storage, origin: meta.org, principalId: 904,
+      onWidgetChange: (...a) => hints.push(a),
+    });
+    assert.strictEqual((await st.commitVerified({ meta, bytes: bytesAb(), transferId: 'r904' })).stored, true);
+    hints.length = 0;
+    armed = true;
+    const p = st.getOfflineForAsset(4, 1);
+    await ready;
+    st.close();
+    st.clearLru();
+    release();
+    assert.deepStrictEqual(await p, { hit: false });
+    assert.strictEqual(storage.getItem(lruKey), null);
+    assert.strictEqual(hints.length, 0);
+  }
+
+  // 3b. Pending getOfflineForAsset on legacy rec.blob paused on arrayBuffer().
+  {
+    const idb = createMockIDB();
+    const storage = mkStorage();
+    const hints = [];
+    const lruKey = 'lyra.audio.lru.v1:905';
+    const meta = mkRecMeta(905, 5);
+    const st = P2P.createCacheStore({
+      indexedDB: idb, storage, origin: meta.org, principalId: 905,
+      onWidgetChange: (...a) => hints.push(a),
+    });
+    const key = P2P.cacheKeyFor(meta);
+    await st.open();
+    let resAb;
+    idb.getRawStore(st.dbName, 'assets').set(key, {
+      key, widgetKey: '5', assetKey: '5|1', org: meta.org, principalId: '905', convId: '1',
+      messageId: 5, assetId: 1, sha256: sha, title: 'OffLegacy', mime: 'audio/mp4', codec: 'mp4a.40.2',
+      size: bytes.length, durationMs: 1000, completedAt: 1, lastPlayedAt: 1,
+      blob: { size: bytes.length, arrayBuffer: () => new Promise((r) => { resAb = r; }) },
+    });
+    const p = st.getOfflineForAsset(5, 1);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(typeof resAb, 'function');
+    st.close();
+    st.clearLru();
+    hints.length = 0;
+    resAb(bytesAb());
+    assert.deepStrictEqual(await p, { hit: false });
+    assert.strictEqual(storage.getItem(lruKey), null);
+    assert.strictEqual(hints.length, 0);
+  }
+
+  // 4. Pending commitVerified paused mid-writeAtomic() (assets.put) interrupted by close+clearLru.
+  {
+    const baseIdb = createMockIDB();
+    let armed = false, entered, release;
+    const ready = new Promise((r) => { entered = r; });
+    const gate = new Promise((r) => { release = r; });
+    const idb = mkPausedIdb(baseIdb, {
+      store: 'assets', op: 'put',
+      intercept(orig, args) {
+        if (armed) { armed = false; return mkDeferredReq(orig, args, entered, gate); }
+        return orig(...args);
+      },
+    });
+    const storage = mkStorage();
+    const hints = [];
+    const lruKey = 'lyra.audio.lru.v1:906';
+    const meta = mkRecMeta(906, 6);
+    const st = P2P.createCacheStore({
+      indexedDB: idb, storage, origin: meta.org, principalId: 906,
+      onWidgetChange: (...a) => hints.push(a),
+    });
+    await st.totalBytes();
+    armed = true;
+    const p = st.commitVerified({ meta, bytes: bytesAb(), transferId: 'r906' });
+    await ready;
+    st.close();
+    st.clearLru();
+    release();
+    assert.deepStrictEqual(await p, { stored: false, cancelled: true });
+    assert.strictEqual(storage.getItem(lruKey), null);
+    assert.strictEqual(hints.length, 0);
+  }
+
+  // 5. onPurgeSignal(pid) closes store synchronously before clearing LRU and blocks in-flight getVerified.
+  {
+    const prevDoc = globalThis.document;
+    const prevLoc = globalThis.location;
+    const prevIdb = globalThis.indexedDB;
+    const prevLsDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const lsMap = new Map();
+    const mockLs = {
+      getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+      setItem: (k, v) => { lsMap.set(String(k), String(v)); },
+      removeItem: (k) => { lsMap.delete(String(k)); },
+    };
+    const idb = createMockIDB();
+    const mkEl = (tag) => ({
+      tagName: String(tag).toUpperCase(), isConnected: true, hidden: false, disabled: false, dataset: {}, style: {},
+      classList: { add() {}, remove() {}, contains() { return false; } },
+      className: '', textContent: '', parentNode: null, paused: true, currentTime: 0, duration: 10, readyState: 2, preload: '', src: '',
+      append() {}, replaceChildren() {}, setAttribute() {}, getAttribute() {}, removeAttribute() {},
+      addEventListener() {}, removeEventListener() {}, dispatchEvent() {}, contains() { return false; },
+      querySelector() { return null; }, canPlayType() { return 'probably'; }, load() {}, play() { return Promise.resolve(); }, pause() {},
+    });
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: mockLs });
+    globalThis.document = { createElement: mkEl, createElementNS: (_n, t) => mkEl(t), activeElement: null, body: mkEl('body'), getElementById: () => null, addEventListener() {}, removeEventListener() {} };
+    globalThis.location = { origin: 'http://127.0.0.1:8080' };
+    globalThis.indexedDB = idb;
+    try {
+      const meta = mkRecMeta(907, 7);
+      const lruKey = 'lyra.audio.lru.v1:907';
+      const dbName = P2P.dbNameFor(meta.org, 907);
+      const key = P2P.cacheKeyFor(meta);
+      const seed = P2P.createCacheStore({ indexedDB: idb, storage: mockLs, origin: meta.org, principalId: 907 });
+      await seed.open();
+      let resAb;
+      idb.getRawStore(dbName, 'assets').set(key, {
+        key, widgetKey: '7', assetKey: '7|1', org: meta.org, principalId: '907', convId: '1',
+        messageId: 7, assetId: 1, sha256: sha, title: 'PurgeRace', mime: 'audio/mp4', codec: 'mp4a.40.2',
+        size: bytes.length, durationMs: 1000, completedAt: 1, lastPlayedAt: 1,
+        blob: { size: bytes.length, arrayBuffer: () => new Promise((r) => { resAb = r; }) },
+      });
+      // Seed LRU key to verify removeItem happens during onPurgeSignal while store is already closed.
+      let sawSetAfterRemove = false;
+      const origSet = mockLs.setItem;
+      mockLs.setItem = (k, v) => { if (k === lruKey && !lsMap.has(lruKey)) sawSetAfterRemove = true; return origSet(k, v); };
+      const ui = P2P.create({
+        viewerId: () => 907, convId: () => 1, orgKey: () => meta.org,
+        isGuest: () => false, accountGen: () => 1,
+        api: async () => ({
+          allow_guest_audio: false, can_transfer: true,
+          assets: [{ id: 1, sha256: sha, size: bytes.length, mime: 'audio/mp4', codec: 'mp4a.40.2', duration_ms: 1000, title: 'PurgeRace', source_online: false }],
+        }),
+      });
+      const W = { key: 'local:7', mid: 7, convId: 1, staged: false, m: { conversation_id: 1 }, card: mkEl('div'), audioHost: mkEl('div') };
+      const pres = ui.present(W, 1);
+      for (let i = 0; i < 30 && typeof resAb !== 'function'; i++) await new Promise((r) => setTimeout(r, 5));
+      assert.strictEqual(typeof resAb, 'function', 'present must reach legacy blob arrayBuffer()');
+      const liveStore = P2P.createCacheStore({ indexedDB: idb, storage: mockLs, origin: meta.org, principalId: 907 });
+      assert.strictEqual(liveStore.dbName, dbName);
+      // Confirm removeItem happens on purge and resuming the deferred read never writes LRU.
+      let removeOrder = 0;
+      mockLs.removeItem = (k) => { if (k === lruKey) removeOrder++; lsMap.delete(String(k)); };
+      ui.onPurgeSignal(907);
+      resAb(bytesAb());
+      await pres.catch(() => {});
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(removeOrder >= 1, 'onPurgeSignal must clear LRU key');
+      assert.strictEqual(lsMap.has(lruKey), false, 'in-flight read must not recreate LRU key after onPurgeSignal');
+      assert.strictEqual(sawSetAfterRemove, false, 'no LRU setItem may occur after purge removeItem');
+    } finally {
+      if (prevLsDesc) Object.defineProperty(globalThis, 'localStorage', prevLsDesc);
+      else delete globalThis.localStorage;
+      globalThis.document = prevDoc; globalThis.location = prevLoc; globalThis.indexedDB = prevIdb;
+    }
   }
 });
 

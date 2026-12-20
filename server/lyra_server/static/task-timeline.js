@@ -312,7 +312,7 @@
     var legend = el(doc, 'div', 'tl-legend');
     phases.forEach(function (p) {
       var selected = stage === p.stage;
-      var btn = el(doc, 'button', 'tl-leg-btn' + (selected ? ' is-selected' : ''));
+      var btn = el(doc, 'button', 'tl-leg-btn ctl-face is-compact' + (selected ? ' is-selected' : ''));
       btn.type = 'button';
       btn.setAttribute('data-stage', p.stage);
       btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
@@ -323,7 +323,7 @@
       legend.appendChild(btn);
     });
     if (stage !== 'all') {
-      var reset = el(doc, 'button', 'quiet tl-leg-reset', 'All stages');
+      var reset = el(doc, 'button', 'quiet tl-leg-reset ctl-face is-compact', 'All stages');
       reset.type = 'button';
       reset.addEventListener('click', function () {
         if (typeof onSelectStage === 'function') onSelectStage('all');
@@ -341,7 +341,7 @@
     var box = el(doc, 'div', 'tl-origin');
     box.appendChild(el(doc, 'span', 'pill tl-stage-pill is-request', 'Origin Request'));
     if (origin.message_id != null) {
-      var chip = el(doc, 'button', 'tl-chip is-msg', 'Origin #' + origin.message_id);
+      var chip = el(doc, 'button', 'tl-chip is-msg ctl-face is-compact', 'Origin #' + origin.message_id);
       chip.type = 'button';
       chip.setAttribute('data-jump-message', String(origin.message_id));
       chip.setAttribute('aria-label', 'Jump to origin message #' + origin.message_id);
@@ -370,7 +370,7 @@
     var count = 0;
 
     if (entry.source_message_id != null) {
-      var msgBtn = el(doc, 'button', 'tl-chip is-msg', '#' + entry.source_message_id);
+      var msgBtn = el(doc, 'button', 'tl-chip is-msg ctl-face is-compact', '#' + entry.source_message_id);
       msgBtn.type = 'button';
       msgBtn.setAttribute('data-jump-message', String(entry.source_message_id));
       msgBtn.setAttribute('aria-label', 'Jump to message #' + entry.source_message_id);
@@ -385,7 +385,7 @@
 
     if (!guest && art && art.commit) {
       var shortSha = String(art.commit).slice(0, 7);
-      var cBtn = el(doc, 'button', 'tl-chip is-commit', 'commit ' + shortSha);
+      var cBtn = el(doc, 'button', 'tl-chip is-commit ctl-face is-compact', 'commit ' + shortSha);
       cBtn.type = 'button';
       cBtn.setAttribute('data-commit', String(art.commit));
       cBtn.setAttribute('aria-label', 'Copy commit hash ' + art.commit);
@@ -413,7 +413,7 @@
       if (!att || att.id == null) return;
       var url = '/api/v1/attachments/' + Number(att.id) + (guest ? '?passive=1' : '');
       if (att.kind === 'file') {
-        var link = el(doc, 'a', 'tl-chip is-file', att.filename || ('Attachment #' + att.id));
+        var link = el(doc, 'a', 'tl-chip is-file ctl-face is-compact', att.filename || ('Attachment #' + att.id));
         link.href = url;
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
@@ -438,7 +438,7 @@
 
     if (!guest && !atts.length && art && Array.isArray(art.attachment_ids)) {
       art.attachment_ids.forEach(function (aid) {
-        var aChip = el(doc, 'a', 'tl-chip is-file', 'Attachment #' + aid);
+        var aChip = el(doc, 'a', 'tl-chip is-file ctl-face is-compact', 'Attachment #' + aid);
         aChip.href = '/api/v1/attachments/' + Number(aid);
         aChip.target = '_blank';
         aChip.rel = 'noopener noreferrer';

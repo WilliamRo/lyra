@@ -1,7 +1,7 @@
 """Task #242: Owner opt-in read-all for Remote MCP Senator seats.
 
 Covers the grant rules (Owner only, Remote MCP Senator/Consul seats only), the 56-tool classification,
-behaviour with the flag off and on, the locks that stay in place (person-to-person DMs, other agents'
+behaviour with the flag off and on, the locks that stay in place (other agents'
 diaries, every write), zero unread/receipt side effects, the hourly read log, and fail-closed
 clearing on demotion and revocation.
 """
@@ -32,6 +32,7 @@ PNG_1X1 = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlE
 # keep their member/own scope whatever the flag says. A new tool must be added here deliberately.
 TOOL_SCOPE = {
   'widget_state': 'read_all', 'widget_audit': 'read_all', 'widget_collaborators': 'own', 'widget_bot': 'own', 'widget_chat_list': 'read_all', 'widget_send': 'own',
+  'widget_rename': 'own', 'widget_list': 'read_all', 'widget_search': 'read_all',
   'widget_action': 'own', 'widget_reject': 'own', 'widget_chat_send': 'own',
   'atrium': 'own',
   'list_skills': 'read_all', 'get_skill': 'read_all', 'propose_skill': 'own', 'edit_skill': 'own',
@@ -128,7 +129,7 @@ class McpReadAllTests(unittest.TestCase):
                          {'body': 'COMMENT_SECRET_TEXT', 'quote_text': 'PROJ_SECRET_TEXT'})
     self.assertEqual(st, 200, th)
     self.thread_id = th['thread']['id']
-    # Guest-shared project chat (in scope by Owner decision #14607) and a person-to-person DM (never).
+    # Guest-shared project chat (in scope by Owner decision #14607) and a person-to-person DM (Task #378).
     st, gproj = self._owner('POST', '/api/v1/projects', {
       'name': 'Guest Proj', 'pm_principal_id': self.legacy['id'], 'member_ids': [self.legacy['id']]})
     self.gproj_cid = gproj['project']['conversation_id']
@@ -136,6 +137,7 @@ class McpReadAllTests(unittest.TestCase):
     self.gproj_id = gproj['project']['id']
     self.guest_jar, _gpid, ghandle = self._enroll_guest(self.base, self.jar, PUBLIC_URL, username='g_ra',
                                                         project_ids=[gproj['project']['id']])
+    self.guest_handle = ghandle
     st, hdm = self._owner('POST', '/api/v1/messages', {'to': ghandle, 'body': 'HUMAN_DM_SECRET'})
     self.assertEqual(st, 200, hdm)
     self.hdm_cid = hdm['message']['conversation_id']
@@ -163,7 +165,7 @@ class McpReadAllTests(unittest.TestCase):
   # --- tests -----------------------------------------------------------------
 
   def test_all_56_tools_are_classified(self):
-    self.assertEqual(len(_HANDLERS), 58)
+    self.assertEqual(len(_HANDLERS), 61)
     self.assertEqual(set(TOOL_SCOPE), set(_HANDLERS))
 
   def test_memory_delta_member_scope_project_ack_and_behind_only_hints(self):
@@ -247,7 +249,7 @@ class McpReadAllTests(unittest.TestCase):
     self.assertNotIn('memory_sync_hint', self._ok('get_pending_messages'))
 
   def test_schema_v33_migration_and_backup_allowlist(self):
-    self.assertEqual(SCHEMA_VERSION, 55)
+    self.assertEqual(SCHEMA_VERSION, 60)
     self.assertIn('mcp_read_all_audit', backup.TABLES)
     cols = {r[1] for r in self.app.db.conn.execute('PRAGMA table_info(principals)')}
     self.assertTrue({'mcp_read_all', 'mcp_read_all_granted_at', 'mcp_read_all_granted_by'} <= cols)
@@ -262,7 +264,7 @@ class McpReadAllTests(unittest.TestCase):
     conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '55')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '60')
       self.assertIsNotNone(db.one("SELECT name FROM sqlite_master WHERE name='mcp_read_all_audit'"))
     finally:
       db.close()
@@ -338,10 +340,13 @@ class McpReadAllTests(unittest.TestCase):
     self.assertEqual(st, 201, sent)
     mid = sent['message']['id']
     self.assertEqual(self._owner('POST', f'/api/v1/messages/{mid}/widget/chat', {'body': 'hidden line'})[0], 201)
+    self.assertEqual(self._owner('PUT', f'/api/v1/messages/{mid}/widget/name', {'name': 'HIDDEN_WIDGET_NAME'})[0], 200)
     sec = {
       'widget_state': ({'message_id': mid}, lambda r: r['title'] == 'Test' and r['private'] is None),
-      'widget_audit': ({'message_id': mid}, lambda r: r['entries'] == []),
+      'widget_audit': ({'message_id': mid}, lambda r: bool(r['entries'])),
       'widget_chat_list': ({'message_id': mid}, lambda r: r['messages'][0]['body'] == 'hidden line'),
+      'widget_list': ({'conversation_id': self.proj_cid}, lambda r: any(w['message_id'] == mid for w in r['widgets'])),
+      'widget_search': ({'q': 'HIDDEN_WIDGET_NAME'}, lambda r: any(w['message_id'] == mid for w in r['results'])),
       'list_skills': (project, lambda r: 'Hidden project guide' in json.dumps(r)),
       'get_skill': ({'skill_id': skill['id']}, lambda r: r['skill']['body'] == 'Manual'),
       'list_conversations': ({}, lambda r: str(self.proj_cid) in json.dumps([c['id'] for c in r['conversations']])),
@@ -367,6 +372,7 @@ class McpReadAllTests(unittest.TestCase):
       'widget_action': dict(message_id=mid, expected_rev=1, action='mark', client_action_id='one'),
       'widget_reject': dict(message_id=mid, action_id=1, reason='test'),
       'widget_chat_send': dict(message_id=mid, body='own-chat'),
+      'widget_rename': dict(message_id=mid, name='SenatorProbeName'),
       'atrium': dict(op='apply', expected_rev=0, ops=[dict(op='pin', widget_message_id=mid)]),
       'propose_skill': {**project, **fields, 'slug': 'own-guide'},
       'edit_skill': {**target, 'title': 'Own title'},
@@ -432,7 +438,7 @@ class McpReadAllTests(unittest.TestCase):
     self.assertEqual(self.app.db.one('SELECT status FROM tasks WHERE id=?', (self.task['id'],))[0],
                      self.task['status'])
 
-  def test_read_attachment_is_audited_beyond_membership_and_never_opens_a_people_chat(self):
+  def test_read_attachment_is_audited_beyond_membership_including_human_dm(self):
     self._appoint()
     self.assertEqual(self._err('read_attachment', {'attachment_id': self.proj_att['id']})['error'], 'attachment_forbidden')
     self.assertEqual(self._grant(True)[0], 200)
@@ -444,13 +450,19 @@ class McpReadAllTests(unittest.TestCase):
     secret = self.app.upload_attachment(self.app.owner_principal(), PNG_1X1, filename='dm.png', declared_type='image/png')
     with self.app.db.tx() as c:
       c.execute('INSERT INTO message_attachments(message_id, attachment_id, position) VALUES (?, ?, 0)', (mid, secret['id']))
-    self._denied('read_attachment', {'attachment_id': secret['id']})                # read-all never opens a people-to-people chat
+    self.assertEqual(self._ok('read_attachment', {'attachment_id': secret['id']})['kind'], 'image')
+    self.assertEqual(self._grant(False)[0], 200)
+    self._denied('read_attachment', {'attachment_id': secret['id']})
+    self.assertEqual(self.app.db.one(
+      "SELECT reads FROM mcp_read_all_audit WHERE principal_id=? AND conversation_id=? AND tool='read_attachment'",
+      (self.seat['id'], self.hdm_cid))[0], 1)
 
   def test_flag_off_keeps_member_scope_then_on_opens_reads(self):
     self._appoint()
     # Flag off: a Senator over /mcp still reads only its own chats.
     ids = {c['id'] for c in self._ok('list_conversations')['conversations']}
     self.assertNotIn(self.proj_cid, ids)
+    self.assertNotIn(self.hdm_cid, ids)
     self.assertEqual(self._err('read_conversation', {'conversation_id': self.proj_cid})['error'], 'not_member')
     self.assertEqual(self._ok('search_messages', {'query': 'PROJ_SECRET_TEXT'})['results'], [])
     self._err('list_pins', {'conversation_id': self.proj_cid})
@@ -462,7 +474,7 @@ class McpReadAllTests(unittest.TestCase):
     self.assertEqual(self._grant(True)[0], 200)
     ids = {c['id'] for c in self._ok('list_conversations')['conversations']}
     self.assertTrue({self.proj_cid, self.task['conversation_id'], self.gproj_cid} <= ids)
-    self.assertNotIn(self.hdm_cid, ids)
+    self.assertIn(self.hdm_cid, ids)
     rc = self._ok('read_conversation', {'conversation_id': self.proj_cid})
     self.assertIn('PROJ_SECRET_TEXT alpha', json.dumps(rc))
     self.assertIn('GUEST_SHARED_TEXT', json.dumps(self._ok('read_conversation', {'conversation_id': self.gproj_cid})))
@@ -531,10 +543,14 @@ class McpReadAllTests(unittest.TestCase):
   def test_locks_hold_with_flag_on(self):
     self._appoint()
     self.assertEqual(self._grant(True)[0], 200)
-    # Person-to-person DMs stay locked.
-    self._denied('read_conversation', {'conversation_id': self.hdm_cid})
-    self.assertEqual(self._ok('search_messages', {'query': 'HUMAN_DM_SECRET'})['results'], [])
-    self._denied('list_pins', {'conversation_id': self.hdm_cid})
+    # DM reads inherit the opt-in. They never make the seat a participant.
+    dm = self._ok('read_conversation', {'conversation_id': self.hdm_cid})
+    self.assertTrue(dm['read_only'])
+    self.assertFalse(dm['can_pin'])
+    self.assertEqual(len(self._ok('search_messages', {'query': 'HUMAN_DM_SECRET'})['results']), 1)
+    self._ok('list_pins', {'conversation_id': self.hdm_cid})
+    self._denied('mark_conversation_read', {'conversation_id': self.hdm_cid,
+                                           'last_read_message_id': dm['messages'][0]['id']})
     # Other agents' diaries stay locked.
     self.assertNotIn('LEGACY_DIARY_SECRET', json.dumps(self._ok('read_diary')))
     # Every write stays scoped to joined chats and projects.
@@ -706,6 +722,56 @@ class McpReadAllTests(unittest.TestCase):
     new = [json.loads(r[0]).get('action') for r in self.app.db.all(
       "SELECT payload FROM events WHERE type='principal' AND id>?", (last,))]
     self.assertEqual(new, ['mcp_read_all'])
+
+  def test_one_way_dm_and_attachment_require_current_opt_in(self):
+    self._appoint()
+    sender = self.app.principal_for_token(self.legacy_tok)
+    att = self.app.upload_attachment(sender, PNG_1X1, filename='example.png', declared_type='image/png')
+    st, _, sent = self._json_req(self.base, 'POST', '/api/v1/messages',
+                                 {'to': self.guest_handle, 'body': 'FixtureParcel', 'attachment_ids': [att['id']]},
+                                 headers={'Authorization': f'Bearer {self.legacy_tok}'})
+    self.assertEqual(st, 200, sent)
+    mid, cid = sent['message']['id'], sent['message']['conversation_id']
+    calls = [('get_message_location', {'message_id': mid}), ('read_conversation', {'conversation_id': cid}),
+             ('read_attachment', {'attachment_id': att['id']})]
+    for enabled in (False, True, False):
+      self.assertEqual(self._grant(enabled)[0], 200)
+      for name, args in calls:
+        if enabled:
+          response = self._ok(name, args)
+          if name == 'read_conversation':
+            self.assertTrue(response['read_only'])
+          self.assertEqual(response['conversation_id'], cid)
+        else:
+          self._denied(name, args)
+    self.assertEqual({r['tool']: r['reads'] for r in self.app.db.all(
+      'SELECT * FROM mcp_read_all_audit WHERE principal_id=? AND conversation_id=?',
+      (self.seat['id'], cid))}, {name: 1 for name, _ in calls})
+
+  def test_dm_rechecks_opt_in_and_current_credential_before_auditing(self):
+    self._appoint()
+    pid = self.seat['id']
+    args = {'conversation_id': self.hdm_cid}
+    self._denied('read_conversation', args)
+    self.assertEqual(self._grant(True)[0], 200)
+    original = self.app.conversation_messages
+
+    def change_after_projection(*a, **kw):
+      result = original(*a, **kw)
+      with self.app.db.tx() as c:
+        c.execute(change, (pid,))
+      return result
+
+    self.app.conversation_messages = change_after_projection
+    try:
+      change = 'UPDATE principals SET mcp_read_all=0 WHERE id=?'
+      self._denied('read_conversation', args)
+      self.assertEqual(self._grant(True)[0], 200)
+      change = "UPDATE credentials SET status='revoked' WHERE principal_id=?"
+      self.assertEqual(self._err('read_conversation', args)['status'], 401)
+    finally:
+      self.app.conversation_messages = original
+    self.assertIsNone(self.app.db.one('SELECT 1 FROM mcp_read_all_audit WHERE principal_id=?', (pid,)))
 
   def test_demotion_and_revocation_clear_the_flag_on_the_next_call(self):
     self._appoint()

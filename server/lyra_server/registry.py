@@ -1451,6 +1451,9 @@ class RegistryMixin(CompactionMixin):
   def principal_for_token(self, token, *, allow_mcp=False):
     if not token:
       return None
+    return self.principal_for_digest(security.token_hash(token), allow_mcp=allow_mcp)
+
+  def principal_for_digest(self, digest, *, allow_mcp=False):
     aud_clause = "(c.audience IS NULL OR c.audience='mcp')" if allow_mcp else 'c.audience IS NULL'
     now = self.now()
     return self.db.one(
@@ -1458,7 +1461,7 @@ class RegistryMixin(CompactionMixin):
       f"WHERE c.token_hash=? AND c.status='active' AND {aud_clause} "
       'AND (c.expires_at IS NULL OR c.expires_at >= ?) '
       "AND p.status='admitted' AND p.kind='agent'",
-      (security.token_hash(token), now),
+      (digest, now),
     )
 
   # --- revocation ----------------------------------------------------------

@@ -111,6 +111,20 @@ class Task296E2ETests(unittest.TestCase):
       chrome.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': nx, 'y': y0, 'button': 'left', 'buttons': 1})
     chrome.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': x0 + dx - 3, 'y': y0, 'button': 'left', 'buttons': 0, 'clickCount': 1})
 
+  def _open_pk(self, c):
+    c.wait_for("!!document.querySelector('#conv-header :is(.conv-face-btn, .task-badge-btn, .conv-overflow-btn)')", timeout=8)
+    c.eval("""(() => {
+      const ov = document.querySelector('#conv-header .conv-overflow-btn');
+      if (ov && getComputedStyle(ov).display !== 'none') { ov.click(); return true; }
+      const face = document.querySelector('#conv-header .conv-face-btn');
+      if (face && getComputedStyle(face).display !== 'none') { face.click(); return true; }
+      const badge = document.querySelector('#conv-header .task-badge-btn');
+      badge.dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true }));
+      return true;
+    })()""")
+    c.wait_for("!$('conv-overflow-menu').hidden && !!document.querySelector('#conv-overflow-menu [data-act=\"project-knowledge\"]')", timeout=5)
+    self.board_click(c, '#conv-overflow-menu [data-act="project-knowledge"]')
+
   # --- Item 1: Group-chat Knowledge drawer -----------------------------------------------------------------------
 
   def test_item1_group_knowledge_drawer_lifecycle_and_guest_isolation(self):
@@ -152,41 +166,29 @@ class Task296E2ETests(unittest.TestCase):
     # Lazy host must not exist in DOM before first click.
     self.assertFalse(c.eval("!!document.getElementById('project-memory-dialog')"))
 
-    # Open Task chat first (must resolve parent Project "Atlas Release") and inspect header order.
+    # Open Task chat first (must resolve parent Project "Atlas Release") and inspect clean Task #395 header order.
     c.eval(f"openConv({t1['conversation_id']}, {{ user: true }})")
-    c.wait_for(f"S.conv?.id === {t1['conversation_id']} && !!document.querySelector('#conv-header [data-act=\"project-knowledge\"]')", timeout=8)
+    c.wait_for(f"S.conv?.id === {t1['conversation_id']} && !!document.querySelector('#conv-header .task-badge-btn')", timeout=8)
     hdr = c.eval("""(() => {
       const head = document.getElementById('conv-header');
       const btns = [...head.querySelectorAll('button')].filter(b => b.getClientRects().length).map(b => b.dataset.act || b.className);
-      const book = head.querySelector('[data-act="project-knowledge"]');
       return {
         order: btns,
-        label: book.getAttribute('aria-label'),
-        tip: book.dataset.tip,
-        popup: book.getAttribute('aria-haspopup'),
-        expanded: book.getAttribute('aria-expanded'),
-        disabled: book.disabled,
-        hasSvg: !!book.querySelector('svg'),
+        hasBookBtn: !!head.querySelector('[data-act="project-knowledge"]'),
         overflow: head.scrollWidth - head.clientWidth,
       };
     })()""")
-    self.assertEqual(hdr['label'], 'Project knowledge')
-    self.assertEqual(hdr['tip'], 'Project knowledge')
-    self.assertEqual(hdr['popup'], 'dialog')
-    self.assertEqual(hdr['expanded'], 'false')
-    self.assertFalse(hdr['disabled'])
-    self.assertTrue(hdr['hasSvg'])
+    self.assertFalse(hdr['hasBookBtn'], hdr)
     self.assertLessEqual(hdr['overflow'], 1)
-    # Book icon sits directly left of Search and to the right of the members pill.
-    book_i = hdr['order'].index('project-knowledge')
-    self.assertEqual(hdr['order'][book_i + 1], 'icon-btn conv-search-btn')
+    # Task #395: clean desktop group header = [task-badge-btn, group-stack, conv-search-btn].
+    self.assertIn('conv-search-btn', hdr['order'][-1])
 
-    # Click Knowledge book -> opens lazy #project-memory-dialog in curate mode.
-    self.board_click(c, '#conv-header [data-act="project-knowledge"]')
+    # Open Project knowledge via badge Shift+F10 -> #conv-overflow-menu [data-act="project-knowledge"].
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog')?.open && !!document.querySelector('#project-memory-drawer-list li')", timeout=8)
     info = c.eval("""(() => {
       const d = document.getElementById('project-memory-dialog');
-      const bk = document.querySelector('#conv-header [data-act="project-knowledge"]');
+      const bk = document.querySelector('#conv-header .task-badge-btn');
       const bar = d.querySelector('.nb-layer-bar');
       const head = d.querySelector('.nb-head');
       const right = d.querySelector('.nb-head-right');
@@ -224,7 +226,7 @@ class Task296E2ETests(unittest.TestCase):
     self.assertEqual(info['heading'], 'Knowledge \u00b7 Atlas Release')
     self.assertTrue(info['curateAdd'])
     self.assertEqual(info['footer'], 'Org-wide rules live in SPQR memory')
-    self.assertEqual(info['expanded'], 'true')
+    self.assertEqual(info['expanded'], 'false')
     self.assertTrue(info['handle'])
     self.assertIn('Keep static bundle gzip under 358400 B.', ''.join(info['rows']))
     self.assertEqual(info['barBg'], 'rgba(0, 0, 0, 0)')
@@ -259,13 +261,12 @@ class Task296E2ETests(unittest.TestCase):
     c.wait_for("document.getElementById('project-memory-dialog').textContent.includes('Bundle verification checklist')", timeout=8)
     self.board_key(c, 'Escape', 27)
     c.wait_for("!document.getElementById('project-memory-dialog').open"
-               " && document.querySelector('#conv-header [data-act=\"project-knowledge\"]')?.getAttribute('aria-expanded') === 'false'", timeout=5)
-    self.assertTrue(c.eval("document.activeElement?.matches('#conv-header [data-act=\"project-knowledge\"]')"))
+               " && document.activeElement?.matches('#conv-header .task-badge-btn')", timeout=5)
 
     # Switch to second Project chat -> reopen -> remembers Skills tab and shows p2's skills.
     c.eval(f"openConv({p2['conversation_id']}, {{ user: true }})")
     c.wait_for(f"S.conv?.id === {p2['conversation_id']}", timeout=6)
-    self.board_click(c, '#conv-header [data-act="project-knowledge"]')
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog').open && document.getElementById('project-memory-dialog').textContent.includes('Runtime smoke suite')", timeout=8)
     self.assertEqual(c.eval("document.getElementById('project-memory-heading').textContent"), 'Knowledge \u00b7 Core Runtime')
 
@@ -274,7 +275,8 @@ class Task296E2ETests(unittest.TestCase):
     c.wait_for("document.getElementById('project-memory-dialog').textContent.includes('Keep schema immutable in Tier 0.')", timeout=6)
     c.eval("[...document.querySelectorAll('#conv-header [aria-controls=\"members-drawer\"]')].find(el => el.getClientRects().length).click()")
     c.wait_for("document.getElementById('members-drawer').open && !document.getElementById('project-memory-dialog').open", timeout=6)
-    c.eval("document.querySelector('#conv-header [data-act=\"project-knowledge\"]').click()")
+    c.eval("$('members-drawer').close(), true")
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog').open && !document.getElementById('members-drawer').open", timeout=6)
 
     # Dark desktop shot + footer link swaps cleanly to #org-memory-dialog.
@@ -289,9 +291,9 @@ class Task296E2ETests(unittest.TestCase):
     # Phone 390x844 (Light & Dark): full width drawer & no header overflow.
     cm = self._page(390, 844, 'light')
     cm.eval(f"openConv({p1['conversation_id']}, {{ user: true }})")
-    cm.wait_for(f"S.conv?.id === {p1['conversation_id']} && !!document.querySelector('#conv-header [data-act=\"project-knowledge\"]')", timeout=8)
+    cm.wait_for(f"S.conv?.id === {p1['conversation_id']} && !!document.querySelector('#conv-header .conv-overflow-btn')", timeout=8)
     self.assertLessEqual(cm.eval("document.getElementById('conv-header').scrollWidth - document.getElementById('conv-header').clientWidth"), 1)
-    self.board_click(cm, '#conv-header [data-act="project-knowledge"]')
+    self._open_pk(cm)
     cm.wait_for("document.getElementById('project-memory-dialog')?.open && !!document.querySelector('#project-memory-drawer-list li')", timeout=8)
     self.assertAlmostEqual(cm.eval("Math.round(document.getElementById('project-memory-dialog').getBoundingClientRect().width)"), 390, delta=2)
     self.assertEqual(cm.eval("getComputedStyle(document.querySelector('#project-memory-dialog .drawer-resize-handle')).display"), 'none')
@@ -947,8 +949,8 @@ class Task296E2ETests(unittest.TestCase):
 
     # 1. P1 Cross-project 2-paragraph split save: hold first POST in A, switch drawer to B, release -> both land in A only.
     c.eval(f"openConv({p1['conversation_id']}, {{ user: true }})")
-    c.wait_for(f"S.conv?.id === {p1['conversation_id']} && !!document.querySelector('#conv-header [data-act=\"project-knowledge\"]')", timeout=8)
-    self.board_click(c, '#conv-header [data-act="project-knowledge"]')
+    c.wait_for(f"S.conv?.id === {p1['conversation_id']} && !!document.querySelector('#conv-header :is(.conv-face-btn, .task-badge-btn, .conv-overflow-btn)')", timeout=8)
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog')?.open && !!document.querySelector('#project-memory-dialog .nb-add-btn')", timeout=8)
 
     self.board_click(c, '#project-memory-dialog .nb-add-btn')
@@ -970,7 +972,7 @@ class Task296E2ETests(unittest.TestCase):
     c.wait_for("!document.getElementById('project-memory-dialog').open", timeout=5)
     c.eval(f"openConv({p2['conversation_id']}, {{ user: true }})")
     c.wait_for(f"S.conv?.id === {p2['conversation_id']}", timeout=6)
-    self.board_click(c, '#conv-header [data-act="project-knowledge"]')
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog')?.open"
                " && document.getElementById('project-memory-heading')?.textContent === 'Knowledge \\u00b7 Core Runtime'", timeout=8)
     self.assertFalse(c.eval("document.querySelector('#project-memory-dialog .nb-add-btn').disabled"))
@@ -996,7 +998,7 @@ class Task296E2ETests(unittest.TestCase):
     c.wait_for("!document.getElementById('project-memory-dialog').open", timeout=5)
     c.eval(f"openConv({p1['conversation_id']}, {{ user: true }})")
     c.wait_for(f"S.conv?.id === {p1['conversation_id']}", timeout=6)
-    self.board_click(c, '#conv-header [data-act="project-knowledge"]')
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog')?.open", timeout=6)
     self.board_click(c, '#project-memory-dialog .nb-layer-tab[data-layer="skills"]')
     c.wait_for("!!document.querySelector('#project-memory-dialog .skill-new-btn') && !document.querySelector('#project-memory-dialog .skill-new-btn').hidden", timeout=8)
@@ -1016,7 +1018,7 @@ class Task296E2ETests(unittest.TestCase):
     # Visit B: no leaked draft form from A.
     c.eval(f"openConv({p2['conversation_id']}, {{ user: true }})")
     c.wait_for(f"S.conv?.id === {p2['conversation_id']}", timeout=6)
-    self.board_click(c, '#conv-header [data-act="project-knowledge"]')
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog')?.open"
                " && document.getElementById('project-memory-heading')?.textContent === 'Knowledge \\u00b7 Core Runtime'", timeout=8)
     self.assertFalse(c.eval("!!document.querySelector('#project-memory-dialog .skill-form')"))
@@ -1026,7 +1028,7 @@ class Task296E2ETests(unittest.TestCase):
     # Return to A: unsaved Skills draft is restored intact.
     c.eval(f"openConv({p1['conversation_id']}, {{ user: true }})")
     c.wait_for(f"S.conv?.id === {p1['conversation_id']}", timeout=6)
-    self.board_click(c, '#conv-header [data-act="project-knowledge"]')
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog')?.open"
                " && document.getElementById('project-memory-heading')?.textContent === 'Knowledge \\u00b7 Atlas Release'"
                " && !!document.querySelector('#project-memory-dialog .skill-in-title')", timeout=8)
@@ -1060,8 +1062,8 @@ class Task296E2ETests(unittest.TestCase):
     cm = self._page(620, 900, 'light')
     cm.eval("localStorage.setItem('lyra_drawer_width_px', '360'); document.documentElement.style.setProperty('--drawer-width', '360px');")
     cm.eval(f"openConv({p1['conversation_id']}, {{ user: true }})")
-    cm.wait_for(f"S.conv?.id === {p1['conversation_id']} && !!document.querySelector('#conv-header [data-act=\"project-knowledge\"]')", timeout=8)
-    self.board_click(cm, '#conv-header [data-act="project-knowledge"]')
+    cm.wait_for(f"S.conv?.id === {p1['conversation_id']} && !!document.querySelector('#conv-header :is(.conv-face-btn, .task-badge-btn, .conv-overflow-btn)')", timeout=8)
+    self._open_pk(cm)
     cm.wait_for("document.getElementById('project-memory-dialog')?.open", timeout=8)
     box620 = cm.eval("""(() => {
       const d = document.getElementById('project-memory-dialog');
@@ -1096,8 +1098,8 @@ class Task296E2ETests(unittest.TestCase):
 
     # 1a. Held POST -> close drawer -> sign out -> release -> draft remains cleared.
     gc.eval(f"openConv({p1['conversation_id']}, {{ user: true }})")
-    gc.wait_for(f"S.conv?.id === {p1['conversation_id']} && !!document.querySelector('#conv-header [data-act=\"project-knowledge\"]')", timeout=8)
-    self.board_click(gc, '#conv-header [data-act="project-knowledge"]')
+    gc.wait_for(f"S.conv?.id === {p1['conversation_id']} && !!document.querySelector('#conv-header :is(.conv-face-btn, .task-badge-btn, .conv-overflow-btn)')", timeout=8)
+    self._open_pk(gc)
     gc.wait_for("document.getElementById('project-memory-dialog')?.open && !!document.querySelector('#project-memory-dialog .nb-add-btn')", timeout=8)
     self.board_click(gc, '#project-memory-dialog .nb-add-btn')
     gc.wait_for("!!document.querySelector('#project-memory-dialog .nb-add-form .nb-textarea')", timeout=5)
@@ -1125,8 +1127,8 @@ class Task296E2ETests(unittest.TestCase):
     self.board_click(gc, '#login-submit')
     gc.wait_for("document.body?.dataset?.role === 'owner' && !document.querySelector('#main')?.hidden && !!S.board?.projects", timeout=8)
     gc.eval(f"openConv({p1['conversation_id']}, {{ user: true }})")
-    gc.wait_for(f"S.conv?.id === {p1['conversation_id']} && !!document.querySelector('#conv-header [data-act=\"project-knowledge\"]')", timeout=8)
-    self.board_click(gc, '#conv-header [data-act="project-knowledge"]')
+    gc.wait_for(f"S.conv?.id === {p1['conversation_id']} && !!document.querySelector('#conv-header :is(.conv-face-btn, .task-badge-btn, .conv-overflow-btn)')", timeout=8)
+    self._open_pk(gc)
     gc.wait_for(f"document.getElementById('project-memory-dialog')?.open && !!document.querySelector('#project-memory-dialog [data-memory-id=\"{e1['id']}\"] .nb-edit-btn')", timeout=8)
     self.board_click(gc, f'#project-memory-dialog [data-memory-id="{e1["id"]}"] .nb-edit-btn')
     gc.wait_for("!!document.querySelector('#project-memory-dialog .nb-edit-form .nb-textarea')", timeout=5)
@@ -1153,8 +1155,8 @@ class Task296E2ETests(unittest.TestCase):
     # 2. P2: Late Skill save clears only its original draftToken; newer edits after A->B->A survive!
     c = self._page(1440, 900, 'light')
     c.eval(f"openConv({p1['conversation_id']}, {{ user: true }})")
-    c.wait_for(f"S.conv?.id === {p1['conversation_id']} && !!document.querySelector('#conv-header [data-act=\"project-knowledge\"]')", timeout=8)
-    self.board_click(c, '#conv-header [data-act="project-knowledge"]')
+    c.wait_for(f"S.conv?.id === {p1['conversation_id']} && !!document.querySelector('#conv-header :is(.conv-face-btn, .task-badge-btn, .conv-overflow-btn)')", timeout=8)
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog')?.open", timeout=8)
     self.board_click(c, '#project-memory-dialog .nb-layer-tab[data-layer="skills"]')
     c.wait_for("!!document.querySelector('#project-memory-dialog .skill-new-btn') && !document.querySelector('#project-memory-dialog .skill-new-btn').hidden", timeout=8)
@@ -1177,14 +1179,14 @@ class Task296E2ETests(unittest.TestCase):
     c.wait_for("!document.getElementById('project-memory-dialog').open", timeout=5)
     c.eval(f"openConv({p2['conversation_id']}, {{ user: true }})")
     c.wait_for(f"S.conv?.id === {p2['conversation_id']}", timeout=6)
-    self.board_click(c, '#conv-header [data-act="project-knowledge"]')
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog')?.open && document.getElementById('project-memory-heading')?.textContent === 'Knowledge \\u00b7 Core Runtime'", timeout=8)
     self.board_click(c, '#project-memory-close')
     c.wait_for("!document.getElementById('project-memory-dialog').open", timeout=5)
 
     c.eval(f"openConv({p1['conversation_id']}, {{ user: true }})")
     c.wait_for(f"S.conv?.id === {p1['conversation_id']}", timeout=6)
-    self.board_click(c, '#conv-header [data-act="project-knowledge"]')
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog')?.open && document.querySelector('#project-memory-dialog .skill-in-title')?.value === 'Draft V1'", timeout=8)
     c.eval("""(() => {
       const d = document.getElementById('project-memory-dialog');
@@ -1199,7 +1201,7 @@ class Task296E2ETests(unittest.TestCase):
 
     c.eval(f"openConv({p2['conversation_id']}, {{ user: true }})")
     c.wait_for(f"S.conv?.id === {p2['conversation_id']}", timeout=6)
-    self.board_click(c, '#conv-header [data-act="project-knowledge"]')
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog')?.open && document.getElementById('project-memory-heading')?.textContent === 'Knowledge \\u00b7 Core Runtime'", timeout=8)
 
     release_sk1.set()
@@ -1216,7 +1218,7 @@ class Task296E2ETests(unittest.TestCase):
     c.wait_for("!document.getElementById('project-memory-dialog').open", timeout=5)
     c.eval(f"openConv({p1['conversation_id']}, {{ user: true }})")
     c.wait_for(f"S.conv?.id === {p1['conversation_id']}", timeout=6)
-    self.board_click(c, '#conv-header [data-act="project-knowledge"]')
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog')?.open && !!document.querySelector('#project-memory-dialog .skill-in-title')", timeout=8)
     self.assertEqual(c.eval("document.querySelector('#project-memory-dialog .skill-in-title').value"), 'Draft V2')
     self.assertEqual(c.eval("document.querySelector('#project-memory-dialog .skill-in-body').value"), 'Body V2 edited')
@@ -1241,7 +1243,7 @@ class Task296E2ETests(unittest.TestCase):
     c.wait_for("!document.getElementById('project-memory-dialog').open", timeout=5)
     c.eval(f"openConv({p2['conversation_id']}, {{ user: true }})")
     c.wait_for(f"S.conv?.id === {p2['conversation_id']}", timeout=6)
-    self.board_click(c, '#conv-header [data-act="project-knowledge"]')
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog')?.open && document.getElementById('project-memory-heading')?.textContent === 'Knowledge \\u00b7 Core Runtime'", timeout=8)
     release_sk2.set()
     deadline = time.time() + 8
@@ -1256,7 +1258,7 @@ class Task296E2ETests(unittest.TestCase):
     c.wait_for("!document.getElementById('project-memory-dialog').open", timeout=5)
     c.eval(f"openConv({p1['conversation_id']}, {{ user: true }})")
     c.wait_for(f"S.conv?.id === {p1['conversation_id']}", timeout=6)
-    self.board_click(c, '#conv-header [data-act="project-knowledge"]')
+    self._open_pk(c)
     c.wait_for("document.getElementById('project-memory-dialog')?.open && document.getElementById('project-memory-dialog').textContent.includes('Draft Clean')", timeout=8)
     self.assertFalse(c.eval("!!document.querySelector('#project-memory-dialog .skill-form')"))
     self.assertEqual(c.console_problems(), [])
@@ -1301,8 +1303,8 @@ class Task296E2ETests(unittest.TestCase):
     for vw, vh in ((1440, 900), (390, 844), (320, 640)):
       page = self._page(vw, vh, 'light')
       page.eval(f"openConv({p['conversation_id']}, {{ user: true }})")
-      page.wait_for(f"S.conv?.id === {p['conversation_id']} && !!document.querySelector('#conv-header [data-act=\"project-knowledge\"]')", timeout=8)
-      self.board_click(page, '#conv-header [data-act="project-knowledge"]')
+      page.wait_for(f"S.conv?.id === {p['conversation_id']} && !!document.querySelector('#conv-header :is(.conv-face-btn, .task-badge-btn, .conv-overflow-btn)')", timeout=8)
+      self._open_pk(page)
       page.wait_for("document.getElementById('project-memory-dialog')?.open && (document.querySelector('#project-memory-dialog .proj-mem-usage .val')?.textContent || '').includes('1,191')", timeout=8)
       pm = _measure_knowledge(page, 'project-memory-dialog', '1,191')
       self.assertTrue(pm['hasCount'], (vw, pm))

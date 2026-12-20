@@ -239,7 +239,7 @@
   function bootPreload(v, path) {
     if (!root.fetch || !root.AbortController || !root.performance) return;
     var q = '', conv = path !== '/guest' && v && v.selectedConvId != null ? v.selectedConvId : null, ids = [];
-    if (conv != null) q = '&conv_id=' + encodeURIComponent(conv);
+    if (conv != null) q = '&conv_id=' + encodeURIComponent(conv) + '&compact_runs=1';
     if (path !== '/guest') {
       try {
         var tabs = JSON.parse(root.localStorage.getItem('lyra.ui.v2.chatTabs') || '[]'), seen = {}, n = 0;

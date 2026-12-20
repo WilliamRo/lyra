@@ -46,7 +46,17 @@ LOW_WATER_BYTES = 256 * 1024
 UNACKED_CAP_BYTES = 4 * 1024 * 1024
 SETUP_TIMEOUT_SEC = 20.0
 STALL_TIMEOUT_SEC = 30.0
+WAIT_OPEN_SLICE_SEC = 1.0
+FALLBACK_CLAIM_GRACE_SEC = 75.0
+RELAY_PORT_MIN = 61000
+RELAY_PORT_MAX = 61031
 ALLOWED_PAIR_TYPES = frozenset(('host', 'srflx', 'prflx'))
+ALLOWED_LOCAL_RELAY_MODE_TYPES = frozenset(('host', 'srflx'))
+ALLOWED_MODES = frozenset(('direct', 'relay_fallback'))
+RELAY_CAP_TOKEN = 'relay_fallback_v1'
+RELAY_CAP_HEADER = 'X-Lyra-Audio-Caps'
+MAX_ALLOWED_RELAY_IPS = 4
+_CTRL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f-\x9f]+')
 
 _FORBIDDEN_CLI_FLAGS = frozenset((
   '--token', '-t', '--bearer', '--secret', '--password', '--bot-token',
@@ -59,6 +69,25 @@ class SenderError(RuntimeError):
 
 class FileModifiedError(SenderError):
   """Raised if the pinned audio file changes or is replaced mid-transfer."""
+
+
+class ViewerAbortError(SenderError):
+  """Raised when the viewer sends a CANCEL or ERROR DataChannel control message."""
+
+
+def _sanitize_log_text(raw, limit=120):
+  clean = _CTRL_CHARS_RE.sub(' ', str(raw or '')).strip()
+  return clean[:limit] if len(clean) > limit else clean
+
+
+def _parse_control_json(raw):
+  try:
+    msg = json.loads(raw)
+  except (TypeError, ValueError) as exc:
+    raise SenderError('malformed control JSON from viewer') from exc
+  if not isinstance(msg, dict):
+    raise SenderError('invalid control message')
+  return msg
 
 
 # --- framing & backpressure --------------------------------------------------
@@ -117,16 +146,132 @@ class UnackedWindow:
     self.acked = val
 
 
-def validate_selected_pair(stats):
-  """Verify getStats() selectedCandidatePairId uses strictly non-relay candidates."""
+def _is_ipv4_mapped(ip):
+  return isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None
+
+
+def parse_allowed_relay_ips(raw_items, *, allow_loopback=False):
+  """Parse and canonicalize locally pinned relay IPs (public unicast unless allow_loopback)."""
+  if raw_items is None:
+    return ()
+  if isinstance(raw_items, str):
+    tokens = [tok.strip() for tok in re.split(r'[\s,]+', raw_items) if tok.strip()]
+  else:
+    tokens = []
+    for item in raw_items:
+      if isinstance(item, str):
+        tokens.extend(tok.strip() for tok in re.split(r'[\s,]+', item) if tok.strip())
+      elif isinstance(item, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+        tokens.append(str(item))
+      else:
+        raise SenderError('invalid relay IP entry')
+  out = []
+  seen = set()
+  for tok in tokens:
+    ip = _parse_ip_no_zone(tok)
+    if ip is None or _is_ipv4_mapped(ip):
+      raise SenderError('disallowed relay IP address')
+    if not (is_public_unicast_ip(ip) or (allow_loopback and ip.is_loopback)):
+      raise SenderError('relay IP must be a public unicast address')
+    canon = str(ip)
+    if canon not in seen:
+      seen.add(canon)
+      out.append(canon)
+  if len(out) > MAX_ALLOWED_RELAY_IPS:
+    raise SenderError(f'too many pinned relay IPs (max {MAX_ALLOWED_RELAY_IPS})')
+  return tuple(out)
+
+
+def validate_relay_offer_sdp(offer_sdp, *, allowed_relay_ips, port_min=RELAY_PORT_MIN, port_max=RELAY_PORT_MAX):
+  """Validate viewer offer SDP for relay_fallback mode against pinned relay IPs, UDP transport, and local 61000-61031 pin."""
+  if not allowed_relay_ips:
+    return False, 'relay_not_configured'
+  if not isinstance(offer_sdp, str) or not offer_sdp:
+    return False, 'relay_ip_disallowed'
+  try:
+    req_min = int(port_min)
+    req_max = int(port_max)
+  except (TypeError, ValueError):
+    return False, 'relay_ip_disallowed'
+  if req_min < 1 or req_max > 65535 or req_min > req_max:
+    return False, 'relay_ip_disallowed'
+  # Locally pin to RELAY_PORT_MIN..RELAY_PORT_MAX (61000-61031) regardless of wider server range.
+  pmin = max(RELAY_PORT_MIN, req_min)
+  pmax = min(RELAY_PORT_MAX, req_max)
+  if pmin > pmax:
+    return False, 'relay_ip_disallowed'
+  allowed_set = set(allowed_relay_ips)
+  norm = offer_sdp.replace('\r\n', '\n')
+  if '\r' in norm:
+    return False, 'relay_ip_disallowed'
+  cand_count = 0
+  for ln in norm.split('\n'):
+    if not ln.startswith('a=candidate:'):
+      continue
+    cand_count += 1
+    val = ln[len('a=candidate:'):]
+    if any(ch in val for ch in ('\t', '\v', '\f')):
+      return False, 'relay_ip_disallowed'
+    parts = val.split(' ')
+    if len(parts) < 8 or any(not p for p in parts) or parts[6].lower() != 'typ':
+      return False, 'relay_ip_disallowed'
+    if parts[2].lower() != 'udp':
+      return False, 'relay_ip_disallowed'
+    if parts[7].lower() != 'relay':
+      return False, 'relay_ip_disallowed'
+    ip = _parse_ip_no_zone(parts[4])
+    if ip is None or _is_ipv4_mapped(ip) or str(ip) not in allowed_set:
+      return False, 'relay_ip_disallowed'
+    try:
+      port = int(parts[5])
+    except ValueError:
+      return False, 'relay_ip_disallowed'
+    if not (pmin <= port <= pmax):
+      return False, 'relay_ip_disallowed'
+    ext = parts[8:]
+    if len(ext) % 2 != 0:
+      return False, 'relay_ip_disallowed'
+    expected_raddr = '0.0.0.0' if ip.version == 4 else '::'
+    got_raddr = None
+    got_rport = None
+    for i in range(0, len(ext), 2):
+      k = ext[i].lower()
+      if k == 'raddr':
+        got_raddr = ext[i + 1]
+      elif k == 'rport':
+        got_rport = ext[i + 1]
+    if got_raddr != expected_raddr or got_rport != '0':
+      return False, 'relay_ip_disallowed'
+  if cand_count < 1:
+    return False, 'relay_ip_disallowed'
+  return True, None
+
+
+def validate_selected_pair(stats, *, mode='direct', allowed_relay_ips=None):
+  """Verify getStats() selectedCandidatePairId matches direct or 1-leg relay_fallback policy."""
+  if mode not in ALLOWED_MODES:
+    raise SenderError('invalid session mode for candidate pair check')
   if not isinstance(stats, dict):
     raise SenderError('missing WebRTC stats for candidate pair check')
   local_type = stats.get('localType')
   remote_type = stats.get('remoteType')
-  if local_type == 'relay' or remote_type == 'relay':
-    raise SenderError('relay candidate pair detected and rejected (no-TURN policy)')
-  if local_type not in ALLOWED_PAIR_TYPES or remote_type not in ALLOWED_PAIR_TYPES:
-    raise SenderError('unknown or unverified ICE candidate pair type')
+  if mode == 'direct':
+    if local_type == 'relay' or remote_type == 'relay':
+      raise SenderError('relay candidate pair detected and rejected (no-TURN policy)')
+    if local_type not in ALLOWED_PAIR_TYPES or remote_type not in ALLOWED_PAIR_TYPES:
+      raise SenderError('unknown or unverified ICE candidate pair type')
+    return local_type, remote_type
+  # relay_fallback (viewer-only 1-leg relay): sender stays direct (host/srflx), remote MUST be pinned relay IP.
+  if not allowed_relay_ips:
+    raise SenderError('relay fallback candidate pair rejected: no pinned relay IPs')
+  if local_type not in ALLOWED_LOCAL_RELAY_MODE_TYPES:
+    raise SenderError('sender local candidate must be host or srflx in relay_fallback mode')
+  if remote_type != 'relay':
+    raise SenderError('remote candidate must be relay in relay_fallback mode')
+  raw_rem = stats.get('remoteAddress')
+  rem_ip = _parse_ip_no_zone(raw_rem) if isinstance(raw_rem, str) else None
+  if rem_ip is None or _is_ipv4_mapped(rem_ip) or str(rem_ip) not in set(allowed_relay_ips):
+    raise SenderError('remote relay IP does not match pinned relay IP set')
   return local_type, remote_type
 
 
@@ -151,6 +296,137 @@ def validate_ice_servers_no_turn(ice_servers):
     if clean:
       out.append({'urls': clean})
   return out
+
+
+# Explicit RFC 6890 special-purpose + multicast blocks matching widget_audio.py and widget-p2p.js.
+_UUID4_LOCAL_RE = re.compile(
+  r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.local\Z',
+  re.I | re.ASCII,
+)
+_IPV4_NON_PUBLIC_NETS = (
+  ipaddress.IPv4Network('0.0.0.0/8'),
+  ipaddress.IPv4Network((10 << 24, 8)),                 # RFC 1918 /8
+  ipaddress.IPv4Network(((100 << 24) | (64 << 16), 10)),  # RFC 6598 CGNAT /10
+  ipaddress.IPv4Network('127.0.0.0/8'),
+  ipaddress.IPv4Network('169.254.0.0/16'),
+  ipaddress.IPv4Network(((172 << 24) | (16 << 16), 12)),  # RFC 1918 /12
+  ipaddress.IPv4Network('192.0.0.0/24'),
+  ipaddress.IPv4Network('192.0.2.0/24'),
+  ipaddress.IPv4Network(((192 << 24) | (168 << 16), 16)),  # RFC 1918 /16
+  ipaddress.IPv4Network('198.18.0.0/15'),
+  ipaddress.IPv4Network('198.51.100.0/24'),
+  ipaddress.IPv4Network('203.0.113.0/24'),
+  ipaddress.IPv4Network('224.0.0.0/4'),
+  ipaddress.IPv4Network('240.0.0.0/4'),
+)
+_IPV6_GUA_NET = ipaddress.IPv6Network('2000::/3')
+_IPV6_NON_PUBLIC_NETS = (
+  ipaddress.IPv6Network('::/128'),
+  ipaddress.IPv6Network('::1/128'),
+  ipaddress.IPv6Network('::ffff:0:0/96'),
+  ipaddress.IPv6Network('64:ff9b::/96'),
+  ipaddress.IPv6Network('64:ff9b:1::/48'),
+  ipaddress.IPv6Network('100::/64'),
+  ipaddress.IPv6Network('2001::/23'),
+  ipaddress.IPv6Network('2001:db8::/32'),
+  ipaddress.IPv6Network('2002::/16'),
+  ipaddress.IPv6Network('3fff::/20'),  # RFC 9637 documentation
+  ipaddress.IPv6Network('5f00::/16'),  # RFC 9602 SRv6 SIDs
+  ipaddress.IPv6Network('fc00::/7'),
+  ipaddress.IPv6Network('fe80::/10'),
+  ipaddress.IPv6Network('ff00::/8'),
+)
+_SDP_C_LINE_RE = re.compile(r'^c=IN (IP4|IP6) \S+\Z')
+
+
+def _parse_ip_no_zone(addr):
+  if not isinstance(addr, str) or not addr or '%' in addr or len(addr) > 64:
+    return None
+  try:
+    return ipaddress.ip_address(addr)
+  except ValueError:
+    return None
+
+
+def _is_ip_or_scoped(addr):
+  if not isinstance(addr, str) or not addr:
+    return False
+  base = addr.split('%', 1)[0]
+  try:
+    ipaddress.ip_address(base)
+    return True
+  except ValueError:
+    return False
+
+
+def is_public_unicast_ip(addr):
+  """Return True only for globally routable unicast IPv4/IPv6 addresses (RFC 6890/9637/9602)."""
+  ip = addr if isinstance(addr, (ipaddress.IPv4Address, ipaddress.IPv6Address)) else _parse_ip_no_zone(addr)
+  if ip is None:
+    return False
+  if isinstance(ip, ipaddress.IPv6Address):
+    if ip.ipv4_mapped is not None or ip not in _IPV6_GUA_NET:
+      return False
+    return not any(ip in net for net in _IPV6_NON_PUBLIC_NETS)
+  return not any(ip in net for net in _IPV4_NON_PUBLIC_NETS)
+
+
+def sanitize_outgoing_sdp(sdp):
+  """Scrub private/non-public host IPs, srflx raddr/rport, and c= before signaling.
+
+  Never rewrites srflx addresses, invents candidates, or removes relay/unknown/malformed lines.
+  """
+  if not isinstance(sdp, str) or not sdp:
+    return sdp
+  norm = sdp.replace('\r\n', '\n')
+  if '\r' in norm:
+    return sdp
+  had_trailing = norm.endswith('\n')
+  lines = norm.split('\n')
+  if had_trailing and lines and lines[-1] == '':
+    lines.pop()
+  out = []
+  for ln in lines:
+    cm = _SDP_C_LINE_RE.match(ln)
+    if cm:
+      out.append('c=IN IP4 0.0.0.0' if cm.group(1) == 'IP4' else 'c=IN IP6 ::')
+      continue
+    if ln.startswith('a=candidate:'):
+      val = ln[len('a=candidate:'):]
+      if any(ch in val for ch in ('\t', '\v', '\f')):
+        out.append(ln)
+        continue
+      parts = val.split(' ')
+      if len(parts) < 8 or any(not p for p in parts) or parts[6].lower() != 'typ':
+        out.append(ln)
+        continue
+      addr = parts[4]
+      ctype = parts[7].lower()
+      if ctype == 'host':
+        if _UUID4_LOCAL_RE.fullmatch(addr) or is_public_unicast_ip(addr):
+          out.append(ln)
+        elif _is_ip_or_scoped(addr):
+          continue
+        else:
+          out.append(ln)
+        continue
+      if ctype == 'srflx':
+        if (len(parts) - 8) % 2 == 0:
+          unspec = '::' if ':' in addr else '0.0.0.0'
+          for i in range(8, len(parts), 2):
+            ek = parts[i].lower()
+            if ek == 'raddr':
+              parts[i + 1] = unspec
+            elif ek == 'rport':
+              parts[i + 1] = '0'
+          out.append('a=candidate:' + ' '.join(parts))
+        else:
+          out.append(ln)
+        continue
+      out.append(ln)
+      continue
+    out.append(ln)
+  return '\r\n'.join(out) + ('\r\n' if had_trailing else '')
 
 
 # --- URL & token safety ------------------------------------------------------
@@ -771,6 +1047,87 @@ _SENDER_BOOTSTRAP_JS = r"""
   const LOW_WATER = 262144;
   const PROTOCOL = 'lyra-audio-v1';
   const ALLOWED_PAIR = new Set(['host', 'srflx', 'prflx']);
+  const ALLOWED_LOCAL_RELAY = new Set(['host', 'srflx']);
+  const IPV4_RE = /^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$/;
+
+  function canonicalIp(addr) {
+    if (typeof addr !== 'string' || !addr) return null;
+    const trimmed = addr.trim();
+    if (!trimmed || trimmed.length > 64 || trimmed.includes('%')) return null;
+    if (IPV4_RE.test(trimmed)) {
+      return trimmed.split('.').map((p) => String(Number(p))).join('.');
+    }
+    if (!trimmed.includes(':')) return null;
+    const halves = trimmed.split('::');
+    if (halves.length > 2) return null;
+    const parseSide = (side, allowV4Tail) => {
+      if (!side) return [];
+      const toks = side.split(':');
+      const out = [];
+      for (let i = 0; i < toks.length; i++) {
+        const t = toks[i];
+        if (!t) return null;
+        if (t.includes('.')) {
+          if (!allowV4Tail || i !== toks.length - 1 || !IPV4_RE.test(t)) return null;
+          const o = t.split('.').map(Number);
+          out.push((o[0] << 8) | o[1], (o[2] << 8) | o[3]);
+        } else {
+          if (!/^[0-9a-fA-F]{1,4}$/.test(t)) return null;
+          out.push(parseInt(t, 16));
+        }
+      }
+      return out;
+    };
+    const left = parseSide(halves[0], halves.length === 1);
+    const right = halves.length === 2 ? parseSide(halves[1], true) : [];
+    if (!left || !right) return null;
+    let h;
+    if (halves.length === 1) {
+      if (left.length !== 8) return null;
+      h = left;
+    } else {
+      const zeros = 8 - (left.length + right.length);
+      if (zeros < 1) return null;
+      h = left.concat(new Array(zeros).fill(0), right);
+    }
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+      return null; // Reject IPv4-mapped IPv6 addresses.
+    }
+    let bestStart = -1, bestLen = 0, curStart = -1, curLen = 0;
+    for (let i = 0; i < 8; i++) {
+      if (h[i] === 0) {
+        if (curStart < 0) { curStart = i; curLen = 1; } else curLen++;
+        if (curLen > bestLen) { bestStart = curStart; bestLen = curLen; }
+      } else { curStart = -1; curLen = 0; }
+    }
+    if (bestLen < 2) bestStart = -1;
+    const parts = [];
+    for (let j = 0; j < 8; j++) {
+      if (j === bestStart) {
+        parts.push('');
+        if (j === 0) parts.push('');
+        j += bestLen - 1;
+        if (j === 7) parts.push('');
+      } else {
+        parts.push(h[j].toString(16));
+      }
+    }
+    return parts.join(':');
+  }
+
+  function isPairAllowed(info, mode, allowedRelaySet) {
+    if (!info) return false;
+    if (mode === 'relay_fallback') {
+      return (
+        ALLOWED_LOCAL_RELAY.has(info.localType) &&
+        info.remoteType === 'relay' &&
+        !!info.remoteAddress &&
+        !!allowedRelaySet &&
+        allowedRelaySet.has(info.remoteAddress)
+      );
+    }
+    return ALLOWED_PAIR.has(info.localType) && ALLOWED_PAIR.has(info.remoteType);
+  }
 
   function extractFp(sdp) {
     const m = /^a=fingerprint:sha-256\s+([0-9a-fA-F:]+)\s*$/m.exec(sdp || '');
@@ -783,16 +1140,28 @@ _SENDER_BOOTSTRAP_JS = r"""
 
   function waitIceComplete(pc, timeoutMs) {
     if (pc.iceGatheringState === 'complete') return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      const t = setTimeout(() => { cleanup(); resolve(); }, timeoutMs);
-      function onState() {
-        if (pc.iceGatheringState === 'complete') { cleanup(); resolve(); }
-      }
+    return new Promise((resolve) => {
+      let done = false;
+      const t = setTimeout(finish, timeoutMs);
       function cleanup() {
         clearTimeout(t);
         pc.removeEventListener('icegatheringstatechange', onState);
+        pc.removeEventListener('icecandidate', onCand);
+      }
+      function finish() {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve();
+      }
+      function onState() {
+        if (pc.iceGatheringState === 'complete') finish();
+      }
+      function onCand(ev) {
+        if (!ev || !ev.candidate) finish();
       }
       pc.addEventListener('icegatheringstatechange', onState);
+      pc.addEventListener('icecandidate', onCand);
     });
   }
 
@@ -803,28 +1172,83 @@ _SENDER_BOOTSTRAP_JS = r"""
     return out;
   }
 
-  async function selectedPair(pc) {
+  async function selectedPair(pc, mode, allowedRelaySet) {
     const stats = await pc.getStats();
-    let transport = null;
-    stats.forEach((s) => { if (s.type === 'transport' && s.selectedCandidatePairId) transport = s; });
-    if (!transport) {
-      stats.forEach((s) => { if (s.type === 'candidate-pair' && s.selected) transport = { selectedCandidatePairId: s.id }; });
-    }
-    if (!transport || !transport.selectedCandidatePairId) return null;
-    const pair = stats.get(transport.selectedCandidatePairId);
-    if (!pair) return null;
-    const loc = stats.get(pair.localCandidateId);
-    const rem = stats.get(pair.remoteCandidateId);
-    return {
-      localType: loc ? loc.candidateType : null,
-      remoteType: rem ? rem.candidateType : null,
+    const transports = [];
+    const selectedPairs = [];
+    const nominatedPairs = [];
+    stats.forEach((s) => {
+      if (!s) return;
+      if (s.type === 'transport' && s.selectedCandidatePairId) transports.push(s);
+      else if (s.type === 'candidate-pair') {
+        if (s.selected === true) selectedPairs.push(s);
+        if (s.nominated === true && s.state === 'succeeded') nominatedPairs.push(s);
+      }
+    });
+    const inspectPair = (pair) => {
+      if (!pair) return { missing: true };
+      const loc = stats.get(pair.localCandidateId);
+      const rem = stats.get(pair.remoteCandidateId);
+      if (!loc || !rem) return { missing: true };
+      const info = {
+        localType: loc.candidateType || null,
+        remoteType: rem.candidateType || null,
+      };
+      const locAddr = canonicalIp(loc.address || loc.ip || '');
+      const remAddr = canonicalIp(rem.address || rem.ip || '');
+      if (locAddr) info.localAddress = locAddr;
+      if (remAddr) info.remoteAddress = remAddr;
+      return {
+        missing: false,
+        allowed: isPairAllowed(info, mode || 'direct', allowedRelaySet),
+        info,
+      };
     };
+    const evalTier = (pairs, pickBest) => {
+      let missing = false;
+      let firstOk = null;
+      let bestBytes = -1;
+      let bestTs = -1;
+      for (const p of pairs) {
+        const res = inspectPair(p);
+        if (res.missing) { missing = true; continue; }
+        if (!res.allowed) return res.info;
+        if (pickBest) {
+          const bytes = (Number(p.bytesReceived) || 0) + (Number(p.bytesSent) || 0);
+          const ts = Number(p.lastPacketReceivedTimestamp) || 0;
+          if (!firstOk || bytes > bestBytes || (bytes === bestBytes && ts > bestTs)) {
+            firstOk = res.info;
+            bestBytes = bytes;
+            bestTs = ts;
+          }
+        } else if (!firstOk) {
+          firstOk = res.info;
+        }
+      }
+      return missing ? null : firstOk;
+    };
+    if (transports.length) return evalTier(transports.map((t) => stats.get(t.selectedCandidatePairId)), false);
+    if (selectedPairs.length) return evalTier(selectedPairs, false);
+    if (nominatedPairs.length) return evalTier(nominatedPairs, true);
+    return null;
   }
 
   const sessions = new Map();
 
   window.__lyraSender = {
-    async acceptOffer(sid, offerSdp, expectedFp, iceServers) {
+    async acceptOffer(sid, offerSdp, expectedFp, iceServers, mode, allowedRelayIps) {
+      const sessMode = mode === 'relay_fallback' ? 'relay_fallback' : 'direct';
+      let allowedRelaySet = null;
+      if (sessMode === 'relay_fallback') {
+        allowedRelaySet = new Set();
+        for (const rawIp of (allowedRelayIps || [])) {
+          const c = canonicalIp(rawIp);
+          if (c) allowedRelaySet.add(c);
+        }
+        if (allowedRelaySet.size === 0) {
+          throw new Error('relay fallback requires pinned relay IPs');
+        }
+      }
       const offerFp = extractFp(offerSdp);
       if (!offerFp || offerFp !== String(expectedFp || '').toLowerCase()) {
         throw new Error('offer DTLS fingerprint mismatch');
@@ -832,6 +1256,7 @@ _SENDER_BOOTSTRAP_JS = r"""
       const pc = new RTCPeerConnection({ iceServers: iceServers || [] });
       const st = {
         pc, dc: null, msgs: [], dcOpen: false, closed: false, pairError: null,
+        iceConnected: false, mode: sessMode, allowedRelaySet,
         pairHooked: false, pairVerified: false, pairGen: 0, verifiedGen: -1,
         lastPair: null, pairCheckPromise: null, openWaiters: [], bpWaiters: [],
       };
@@ -856,14 +1281,16 @@ _SENDER_BOOTSTRAP_JS = r"""
             if (st.closed || st.pairError) return null;
             let pair = null;
             try {
-              pair = await selectedPair(pc);
+              pair = await selectedPair(pc, st.mode, st.allowedRelaySet);
             } catch (_) {
               pair = null;
             }
             if (st.closed || st.pairError) return null;
             if (pair !== null) {
-              if (!ALLOWED_PAIR.has(pair.localType) || !ALLOWED_PAIR.has(pair.remoteType)) {
-                failSession('disallowed or relay candidate pair detected');
+              if (!isPairAllowed(pair, st.mode, st.allowedRelaySet)) {
+                failSession(st.mode === 'relay_fallback'
+                  ? 'disallowed relay candidate pair detected'
+                  : 'disallowed or relay candidate pair detected');
                 return null;
               }
               if (gen === st.pairGen) {
@@ -934,7 +1361,22 @@ _SENDER_BOOTSTRAP_JS = r"""
 
       pc.addEventListener('iceconnectionstatechange', () => {
         hookPairChange();
-        if (!st.closed && !st.pairError && pc.iceConnectionState !== 'failed' && pc.iceConnectionState !== 'closed') {
+        if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+          st.iceConnected = true;
+        }
+        if (pc.iceConnectionState === 'failed') {
+          if (!st.closed && !st.dcOpen) {
+            st.pairVerified = false;
+            st.closed = true;
+            const dtlsState = pc.sctp && pc.sctp.transport && pc.sctp.transport.state;
+            const reason = (st.iceConnected || dtlsState === 'failed') ? 'dtls handshake failed' : 'ice connection failed';
+            const err = new Error(st.pairError || reason);
+            while (st.openWaiters.length) st.openWaiters.shift().reject(err);
+            while (st.bpWaiters.length) st.bpWaiters.shift().reject(err);
+          }
+          return;
+        }
+        if (!st.closed && !st.pairError && pc.iceConnectionState !== 'closed') {
           startPairCheck(10, 50);
         }
       });
@@ -943,7 +1385,13 @@ _SENDER_BOOTSTRAP_JS = r"""
         if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
           st.pairVerified = false;
           st.closed = true;
-          const err = new Error(st.pairError || 'datachannel closed');
+          const dtlsState = pc.sctp && pc.sctp.transport && pc.sctp.transport.state;
+          let fallbackMsg = 'datachannel closed';
+          if (pc.connectionState === 'failed') {
+            if (st.iceConnected || dtlsState === 'failed') fallbackMsg = 'dtls handshake failed';
+            else if (pc.iceConnectionState === 'failed') fallbackMsg = 'ice connection failed';
+          }
+          const err = new Error(st.pairError || fallbackMsg);
           while (st.openWaiters.length) st.openWaiters.shift().reject(err);
           while (st.bpWaiters.length) st.bpWaiters.shift().reject(err);
           return;
@@ -996,7 +1444,7 @@ _SENDER_BOOTSTRAP_JS = r"""
       await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      await waitIceComplete(pc, 15000);
+      await waitIceComplete(pc, 8000);
       const localSdp = pc.localDescription.sdp;
       if (hasRelayCandidate(localSdp)) {
         try { pc.close(); } catch (_) {}
@@ -1084,7 +1532,7 @@ _SENDER_BOOTSTRAP_JS = r"""
     async getPair(sid) {
       const st = sessions.get(sid);
       if (!st) return null;
-      return selectedPair(st.pc);
+      return selectedPair(st.pc, st.mode, st.allowedRelaySet);
     },
 
     close(sid) {
@@ -1112,10 +1560,12 @@ class LyraAudioClient:
     self.base = validate_server_url(server_url)
     self._token = token
 
-  def call(self, method, path, body=None, timeout=35.0):
+  def call(self, method, path, body=None, timeout=35.0, extra_headers=None):
     url = self.base + path
     data = None if body is None else json.dumps(body).encode('utf-8')
     headers = {'Authorization': f'Bearer {self._token}'}
+    if extra_headers:
+      headers.update(extra_headers)
     if data is not None:
       headers['Content-Type'] = 'application/json'
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -1132,15 +1582,46 @@ class LyraAudioClient:
       return exc.code, payload
 
 
+def _classify_bot_cancel_reason(exc):
+  # Viewer-supplied abort text must NEVER be misclassified as ice_failed / dtls_failed.
+  if isinstance(exc, ViewerAbortError):
+    return 'cancelled', 'viewer_cancelled'
+  msg = str(exc or '').lower()
+  if 'stopped' in msg:
+    return 'cancelled', 'viewer_cancelled'
+  if 'dtls handshake failed' in msg or 'fingerprint' in msg:
+    return 'failed', 'dtls_failed'
+  if 'ice connection failed' in msg:
+    return 'failed', 'ice_failed'
+  if 'datachannel open timeout' in msg or 'superseded by fallback' in msg:
+    return 'timeout', 'ice_timeout'
+  if 'stall timeout' in msg:
+    return 'timeout', 'stall_timeout'
+  if 'setup timeout' in msg:
+    return 'timeout', 'setup_timeout'
+  if 'relay' in msg and ('pair' in msg or 'candidate' in msg):
+    return 'failed', 'relay_or_unknown_pair'
+  if 'pair' in msg:
+    return 'failed', 'pair_non_direct'
+  if 'protocol' in msg or 'ack' in msg or 'control' in msg or 'malformed' in msg:
+    return 'failed', 'protocol_error'
+  return 'failed', 'transfer_aborted'
+
+
 # --- sender orchestrator -----------------------------------------------------
 
 class LyraAudioSender:
   def __init__(self, *, server_url, widget_id, file_path, token, title=None, browser_path=None,
-               revoke_on_exit=False):
+               revoke_on_exit=False, allow_relay_ips=None, allow_loopback_relay=False):
     self.widget_id = int(widget_id)
     if self.widget_id <= 0:
       raise SenderError('widget ID must be positive')
     self.client = LyraAudioClient(server_url, token)
+    if allow_loopback_relay and not _is_loopback_host(urlsplit(self.client.base).hostname):
+      raise SenderError('loopback relay IPs are only permitted against loopback servers')
+    self.allow_loopback_relay = bool(allow_loopback_relay)
+    self.allow_relay_ips = parse_allowed_relay_ips(allow_relay_ips, allow_loopback=self.allow_loopback_relay)
+    self.fallback_claim_grace_sec = FALLBACK_CLAIM_GRACE_SEC
     self.file_guard = FileGuard(file_path)
     self.title = title or self.file_guard.path.name
     self.revoke_on_exit = bool(revoke_on_exit)
@@ -1195,7 +1676,8 @@ class LyraAudioSender:
         raise SenderError('invalid ACK fields')
       window.apply_ack(ack_bytes, ack_seq=ack_seq)
     elif mtype in ('CANCEL', 'ERROR'):
-      raise SenderError(f'receiver aborted transfer: {msg.get("reason") or mtype}')
+      safe_reason = _sanitize_log_text(msg.get('reason') or mtype, limit=80) or mtype
+      raise ViewerAbortError(f'receiver aborted transfer: {safe_reason}')
     return mtype
 
   def serve_session(self, sess):
@@ -1204,17 +1686,54 @@ class LyraAudioSender:
     asset_id = int(sess['asset_id'])
     if asset_id != self.asset_id:
       self._signal(sid, {'type': 'reject', 'reason': 'unknown_asset'})
-      return {'outcome': 'rejected', 'bytes': 0}
+      return {'outcome': 'rejected', 'reason': 'unknown_asset', 'bytes': 0}
+
+    mode = sess.get('mode') or 'direct'
+    if mode not in ALLOWED_MODES:
+      self._signal(sid, {'type': 'reject', 'reason': 'source_rejected'})
+      return {'outcome': 'rejected', 'reason': 'source_rejected', 'bytes': 0}
+
+    # Sender stays strictly direct (host/srflx) and NEVER accepts TURN credentials in any mode.
+    ice_servers = validate_ice_servers_no_turn(sess.get('ice_servers'))
+    effective_relay_ips = ()
+    if mode == 'relay_fallback':
+      if not self.allow_relay_ips:
+        self._signal(sid, {'type': 'reject', 'reason': 'relay_not_configured'})
+        return {'outcome': 'rejected', 'reason': 'relay_not_configured', 'bytes': 0}
+      try:
+        server_relay_ips = parse_allowed_relay_ips(
+          sess.get('allowed_relay_ips'), allow_loopback=self.allow_loopback_relay,
+        )
+      except SenderError:
+        server_relay_ips = ()
+      effective_relay_ips = tuple(ip for ip in server_relay_ips if ip in self.allow_relay_ips)
+      if not effective_relay_ips:
+        self._signal(sid, {'type': 'reject', 'reason': 'relay_ip_disallowed'})
+        return {'outcome': 'rejected', 'reason': 'relay_ip_disallowed', 'bytes': 0}
+      port_min = sess.get('relay_port_min', 61000)
+      port_max = sess.get('relay_port_max', 61031)
+      ok_offer, offer_reason = validate_relay_offer_sdp(
+        sess.get('offer_sdp'),
+        allowed_relay_ips=effective_relay_ips,
+        port_min=port_min,
+        port_max=port_max,
+      )
+      if not ok_offer:
+        rej = offer_reason or 'relay_ip_disallowed'
+        self._signal(sid, {'type': 'reject', 'reason': rej})
+        return {'outcome': 'rejected', 'reason': rej, 'bytes': 0}
 
     chunk_count = (self.file_guard.size + CHUNK_SIZE - 1) // CHUNK_SIZE
-    ice_servers = validate_ice_servers_no_turn(sess.get('ice_servers'))
     cdp = self._ensure_cdp()
+    server_already_closed = False
     try:
       answer_sdp = cdp.eval_js(
         f'window.__lyraSender.acceptOffer({json.dumps(sid)}, {json.dumps(sess["offer_sdp"])}, '
-        f'{json.dumps(sess["viewer_dtls_fingerprint"])}, {json.dumps(ice_servers)})',
+        f'{json.dumps(sess["viewer_dtls_fingerprint"])}, {json.dumps(ice_servers)}, '
+        f'{json.dumps(mode)}, {json.dumps(list(effective_relay_ips))})',
         timeout=SETUP_TIMEOUT_SEC + 5.0,
       )
+      answer_sdp = sanitize_outgoing_sdp(answer_sdp)
       st, res = self.client.call(
         'POST', f'/api/v1/messages/{self.widget_id}/widget/audio/sessions/{sid}/signal',
         {'type': 'answer', 'sdp': answer_sdp},
@@ -1222,9 +1741,44 @@ class LyraAudioSender:
       if st != 200:
         raise SenderError(f'failed to post answer ({st}): {res.get("error", "error")}')
 
-      # Setup handshake: wait DC open -> READY -> MANIFEST -> ACCEPT
-      cdp.eval_js(f'window.__lyraSender.waitOpen({json.dumps(sid)}, {int(SETUP_TIMEOUT_SEC * 1000)})',
-                  timeout=SETUP_TIMEOUT_SEC + 5.0)
+      # Setup handshake: wait DC open in short slices so a server-side cancel / fallback unblocks promptly.
+      open_deadline = time.monotonic() + SETUP_TIMEOUT_SEC
+      while True:
+        if self._stop.is_set():
+          raise SenderError('sender stopped')
+        rem_open = open_deadline - time.monotonic()
+        if rem_open <= 0:
+          raise SenderError('datachannel open timeout')
+        slice_sec = min(WAIT_OPEN_SLICE_SEC, rem_open)
+        try:
+          cdp.eval_js(
+            f'window.__lyraSender.waitOpen({json.dumps(sid)}, {max(50, int(slice_sec * 1000))})',
+            timeout=slice_sec + 5.0,
+          )
+          break
+        except SenderError as open_exc:
+          if 'datachannel open timeout' not in str(open_exc).lower():
+            raise
+          if time.monotonic() >= open_deadline:
+            raise
+          # Check whether viewer cancelled or superseded this direct session with relay fallback.
+          try:
+            st_sig, sig_info = self.client.call(
+              'GET', f'/api/v1/messages/{self.widget_id}/widget/audio/sessions/{sid}/signal?wait=0',
+              timeout=5.0,
+            )
+          except Exception:  # noqa: BLE001
+            st_sig, sig_info = 0, {}
+          if st_sig == 404:
+            server_already_closed = True
+            raise SenderError('direct session expired on server') from None
+          if st_sig == 200 and isinstance(sig_info, dict):
+            if mode == 'direct' and sig_info.get('superseded_by_fallback'):
+              server_already_closed = True
+              raise SenderError('direct session superseded by fallback') from None
+            if sig_info.get('status') in ('cancelled', 'rejected', 'expired'):
+              server_already_closed = True
+              raise SenderError('direct session cancelled on server') from None
       setup_deadline = time.monotonic() + SETUP_TIMEOUT_SEC
       got_ready = False
       got_accept = False
@@ -1238,7 +1792,7 @@ class LyraAudioSender:
         if polled.get('closed'):
           raise SenderError('datachannel closed during setup')
         for raw in polled.get('msgs', []):
-          msg = json.loads(raw)
+          msg = _parse_control_json(raw)
           mtype = self._handle_control(msg, window, tid, chunk_count=chunk_count)
           if mtype == 'READY':
             if got_ready:
@@ -1274,9 +1828,9 @@ class LyraAudioSender:
       if not got_accept:
         raise SenderError('setup timeout waiting for READY/ACCEPT')
 
-      # Enforce no-relay selected candidate pair BEFORE streaming a single audio byte.
+      # Enforce selected candidate pair BEFORE streaming a single audio byte.
       pair = cdp.eval_js(f'window.__lyraSender.verifyPair({json.dumps(sid)}, 5000)')
-      validate_selected_pair(pair)
+      validate_selected_pair(pair, mode=mode, allowed_relay_ips=effective_relay_ips)
 
       # Drain any control/close/pairError arriving during verifyPair before sending frame 0.
       if self._stop.is_set():
@@ -1285,7 +1839,7 @@ class LyraAudioSender:
       if polled.get('pairError'):
         raise SenderError(polled['pairError'])
       for raw in polled.get('msgs', []):
-        msg = json.loads(raw)
+        msg = _parse_control_json(raw)
         mtype = self._handle_control(msg, window, tid, chunk_count=chunk_count)
         raise SenderError(f'unexpected control message before transfer: {mtype}')
       if polled.get('closed'):
@@ -1308,7 +1862,7 @@ class LyraAudioSender:
           progressed = False
           for raw in polled.get('msgs', []):
             before = window.acked
-            self._handle_control(json.loads(raw), window, tid, chunk_count=chunk_count)
+            self._handle_control(_parse_control_json(raw), window, tid, chunk_count=chunk_count)
             if window.acked > before:
               progressed = True
           if progressed:
@@ -1330,13 +1884,19 @@ class LyraAudioSender:
         if polled.get('pairError'):
           raise SenderError(polled['pairError'])
         for raw in polled.get('msgs', []):
-          self._handle_control(json.loads(raw), window, tid, chunk_count=chunk_count)
+          self._handle_control(_parse_control_json(raw), window, tid, chunk_count=chunk_count)
         if time.monotonic() - last_pair_check >= 1.0:
-          validate_selected_pair(cdp.eval_js(f'window.__lyraSender.verifyPair({json.dumps(sid)}, 5000)'))
+          validate_selected_pair(
+            cdp.eval_js(f'window.__lyraSender.verifyPair({json.dumps(sid)}, 5000)'),
+            mode=mode, allowed_relay_ips=effective_relay_ips,
+          )
           last_pair_check = time.monotonic()
 
       # Final pair check + END -> wait VERIFIED.
-      validate_selected_pair(cdp.eval_js(f'window.__lyraSender.verifyPair({json.dumps(sid)}, 5000)'))
+      validate_selected_pair(
+        cdp.eval_js(f'window.__lyraSender.verifyPair({json.dumps(sid)}, 5000)'),
+        mode=mode, allowed_relay_ips=effective_relay_ips,
+      )
       end_msg = {
         'type': 'END',
         'v': PROTOCOL_VERSION,
@@ -1354,7 +1914,7 @@ class LyraAudioSender:
         if polled.get('pairError'):
           raise SenderError(polled['pairError'])
         for raw in polled.get('msgs', []):
-          msg = json.loads(raw)
+          msg = _parse_control_json(raw)
           mtype = self._handle_control(msg, window, tid, chunk_count=chunk_count)
           if mtype == 'VERIFIED':
             if (
@@ -1375,18 +1935,19 @@ class LyraAudioSender:
         raise SenderError('timeout waiting for VERIFIED')
 
       self._signal(sid, {'type': 'complete', 'outcome': 'verified', 'bytes_transferred': self.file_guard.size})
-      return {'outcome': 'verified', 'bytes': self.file_guard.size, 'acked': window.acked, 'pair': pair}
+      return {'outcome': 'verified', 'mode': mode, 'bytes': self.file_guard.size, 'acked': window.acked, 'pair': pair}
     except Exception as exc:
       try:
         err_msg = {'type': 'ERROR', 'v': PROTOCOL_VERSION, 'transfer_id': tid, 'reason': 'transfer_aborted'}
         cdp.eval_js(f'window.__lyraSender.sendControl({json.dumps(sid)}, {json.dumps(err_msg)})')
       except Exception:  # noqa: BLE001
         pass
-      outcome = 'cancelled' if 'stopped' in str(exc) else 'failed'
-      try:
-        self._signal(sid, {'type': 'cancel', 'outcome': outcome, 'reason': 'transfer_aborted'})
-      except Exception:  # noqa: BLE001
-        pass
+      if not server_already_closed:
+        outcome, cancel_reason = _classify_bot_cancel_reason(exc)
+        try:
+          self._signal(sid, {'type': 'cancel', 'outcome': outcome, 'reason': cancel_reason})
+        except Exception:  # noqa: BLE001
+          pass
       raise
     finally:
       try:
@@ -1394,23 +1955,93 @@ class LyraAudioSender:
       except Exception:  # noqa: BLE001
         pass
 
+  def _claim_headers(self):
+    if self.allow_relay_ips:
+      return {RELAY_CAP_HEADER: RELAY_CAP_TOKEN}
+    return None
+
   def run(self, *, once=False):
+    pending_fallback_tid = None
+    fallback_deadline = None
+    last_direct_exc = None
     try:
       self.register_asset()
       while not self._stop.is_set():
-        st, res = self.client.call(
-          'POST', f'/api/v1/messages/{self.widget_id}/widget/audio/claim?wait=25', {}, timeout=35.0,
-        )
+        wait_sec = 25
+        if once and fallback_deadline is not None:
+          rem = fallback_deadline - time.monotonic()
+          if rem <= 0:
+            raise last_direct_exc or SenderError('direct session failed and no relay fallback arrived')
+          wait_sec = max(1, min(25, int(rem) + (1 if rem > int(rem) else 0)))
+        q_parts = [f'wait={wait_sec}']
+        if once:
+          q_parts.append('limit=1')
+          if pending_fallback_tid:
+            q_parts.append(f'fallback_of={pending_fallback_tid}')
+        claim_path = f'/api/v1/messages/{self.widget_id}/widget/audio/claim?' + '&'.join(q_parts)
+        claim_headers = self._claim_headers()
+        if claim_headers:
+          st, res = self.client.call(
+            'POST', claim_path, {}, timeout=wait_sec + 10.0, extra_headers=claim_headers,
+          )
+        else:
+          st, res = self.client.call('POST', claim_path, {}, timeout=wait_sec + 10.0)
         if st == 401:
           raise SenderError('widget bot token expired or revoked')
         if st != 200:
           time.sleep(0.5)
           continue
-        sessions = res.get('sessions', [])
-        for sess in sessions:
-          self.serve_session(sess)
+        sessions = list(res.get('sessions', []))
+        if once and pending_fallback_tid is not None:
+          # Defense-in-depth: during --once fallback grace, serve ONLY the exact linked fallback session.
+          sessions = [
+            s for s in sessions
+            if (s.get('mode') == 'relay_fallback' and s.get('fallback_of') == pending_fallback_tid)
+          ]
+        for idx, sess in enumerate(sessions):
+          sess_mode = sess.get('mode') or 'direct'
+          try:
+            outcome = self.serve_session(sess)
+          except FileModifiedError:
+            raise
+          except SenderError as exc:
+            print(f'warning: audio session failed ({sess_mode}): {_sanitize_log_text(exc)}', file=sys.stderr)
+            if once:
+              if sess_mode == 'direct' and self.allow_relay_ips and pending_fallback_tid is None:
+                pending_fallback_tid = sess.get('transfer_id') or ''
+                fallback_deadline = time.monotonic() + float(self.fallback_claim_grace_sec)
+                last_direct_exc = exc
+                # If a batch already contained the exact linked fallback, serve ONLY it next; skip unrelated peers.
+                linked = [
+                  s for s in sessions[idx + 1:]
+                  if s.get('mode') == 'relay_fallback' and s.get('fallback_of') == pending_fallback_tid
+                ]
+                if linked:
+                  try:
+                    fb_out = self.serve_session(linked[0])
+                  except FileModifiedError:
+                    raise
+                  except SenderError as fb_exc:
+                    print(f'warning: audio session failed (relay_fallback): {_sanitize_log_text(fb_exc)}', file=sys.stderr)
+                    raise
+                  if fb_out.get('outcome') == 'verified':
+                    return
+                  raise SenderError(
+                    f'relay fallback session rejected: {fb_out.get("reason") or fb_out.get("outcome")}'
+                  )
+                break
+              raise
+            continue
           if once:
+            if pending_fallback_tid is not None:
+              if outcome.get('outcome') == 'verified':
+                return
+              raise SenderError(
+                f'relay fallback session rejected: {outcome.get("reason") or outcome.get("outcome")}'
+              )
             return
+      if once and last_direct_exc is not None:
+        raise last_direct_exc
     finally:
       self.close()
 
@@ -1443,10 +2074,15 @@ def main(argv=None):
   p.add_argument('--token-stdin', action='store_true', help='Read lywb_ token from stdin')
   p.add_argument('--chrome', default=None, help='Optional Chrome/Chromium/Edge binary path')
   p.add_argument('--revoke-on-exit', action='store_true', help='DELETE asset registration on exit')
+  p.add_argument('--allow-relay-ip', action='append', default=None,
+                 help='Pin self-hosted TURN relay IP(s) allowed for fallback (repeatable or CSV; env LYRA_AUDIO_ALLOW_RELAY_IPS)')
+  p.add_argument('--allow-loopback-relay', action='store_true',
+                 help='Allow loopback relay IPs for local loopback tests only')
   p.add_argument('--once', action='store_true', help='Serve one transfer session and exit')
   args = p.parse_args(raw_argv)
   try:
     token = load_token(token_file=args.token_file, token_stdin=args.token_stdin)
+    raw_relay_ips = args.allow_relay_ip if args.allow_relay_ip is not None else os.environ.get('LYRA_AUDIO_ALLOW_RELAY_IPS')
     sender = LyraAudioSender(
       server_url=args.server,
       widget_id=args.widget,
@@ -1455,6 +2091,8 @@ def main(argv=None):
       title=args.title,
       browser_path=args.chrome,
       revoke_on_exit=args.revoke_on_exit,
+      allow_relay_ips=raw_relay_ips,
+      allow_loopback_relay=args.allow_loopback_relay,
     )
     sender.run(once=args.once)
   except KeyboardInterrupt:

@@ -1,7 +1,7 @@
 """Headless Chromium combined E2E tests for Task #377 Stage 3 (Atrium).
 Covers:
   - Zero-footprint empty state at 1440 / 1280 / 1024 / 390 (Light & Dark), 0 Atrium fetches when empty, Guest zero-leak
-  - First pin via More -> Pin to Atrium (separate from Pin to banner), Cancel no-op, Light/Dark rims & folder shells,
+  - First pin via More -> Pin to Atrium (separate from Pin message), Cancel no-op, Light/Dark rims & folder shells,
     zero CSP violations, 409 stale_rev picker draft preservation & zero widget iframe reload
   - 2x2 folder thumbnails (1/2/3/4/6 apps), ghost quadrants, 216px / 3-col / phone bottom-sheet popovers,
     inherited running dot from 5th+ member, responsive header budgets (7/5/2/2, 56px desktop, 44x44 phone row 1)
@@ -209,10 +209,10 @@ class Task377AtriumE2E(unittest.TestCase):
     # Wait for frame ready so __loads is recorded.
     c.wait_for(f'document.querySelector(\'{sel}\').dataset.state === "ready"', timeout=12)
 
-    # Open More menu: confirm Pin to Atrium is separate from Pin to banner.
+    # Open More menu: confirm Pin to Atrium is separate from Pin message.
     c.eval(f'document.querySelector(\'{sel} .lw-tool[aria-label="More"]\').click()')
     menu_labels = c.eval('Array.from(document.querySelectorAll(".lw-menu button")).map((b) => b.textContent)')
-    self.assertIn('Pin to banner', menu_labels)
+    self.assertIn('Pin message', menu_labels)
     self.assertIn('Pin to Atrium', menu_labels)
 
     # Click Pin to Atrium -> Cancel leaves header empty.
@@ -238,13 +238,14 @@ class Task377AtriumE2E(unittest.TestCase):
     })()""")
     c.wait_for('!!document.querySelector(\'#atrium-bar [data-at-mid="' + str(w['id']) + '"]\')', timeout=10)
 
-    # Verify Light & Dark computed tile rims.
+    # Verify Light & Dark computed multi-layer bevel + drop shadow on Direction B tiles.
     rim_light = c.eval('getComputedStyle(document.querySelector("#atrium-bar .atrium-tile")).boxShadow')
-    self.assertIn('0.05', rim_light)
+    self.assertIn('inset', rim_light)
+    self.assertIn('0.36', rim_light)
     c.eval('document.documentElement.dataset.theme = "dark"')
-    c.wait_for('getComputedStyle(document.querySelector("#atrium-bar .atrium-tile")).boxShadow.includes("0.18")', timeout=3)
+    c.wait_for('getComputedStyle(document.querySelector("#atrium-bar .atrium-tile")).boxShadow.includes("0.26")', timeout=3)
     c.eval('document.documentElement.dataset.theme = "light"')
-    c.wait_for('getComputedStyle(document.querySelector("#atrium-bar .atrium-tile")).boxShadow.includes("0.05")', timeout=3)
+    c.wait_for('getComputedStyle(document.querySelector("#atrium-bar .atrium-tile")).boxShadow.includes("0.36")', timeout=3)
 
     # Launch widget into persistent stage, confirm iframe loads count stays 1 across edit + 409 stale_rev.
     c.eval(f'document.querySelector(\'#atrium-bar [data-at-mid="{w["id"]}"]\').click()')
@@ -330,8 +331,8 @@ class Task377AtriumE2E(unittest.TestCase):
         minis,
       };
     })()""")
-    self.assertEqual(f_info['bg'], 'rgb(58, 61, 68)')
-    self.assertIn('0.24', f_info['shadow'])
+    self.assertEqual(f_info['bg'], 'rgba(255, 255, 255, 0.09)')
+    self.assertIn('inset', f_info['shadow'])
     self.assertEqual(f_info['filled'], 1)
     self.assertEqual(f_info['ghosts'], 3)
     self.assertEqual(f_info['miniSvgs'], 0, '28px folder minis must not draw glyphs')
@@ -382,7 +383,7 @@ class Task377AtriumE2E(unittest.TestCase):
     self.api_ops([{'op': 'pin', 'widget_message_id': m['id'], 'label': f'T{i}', 'icon_ref': 'auto', 'folder_id': None, 'before': None} for i, m in enumerate(extra_ws)])
     c.wait_for('!!document.querySelector("#atrium-bar [data-at-overflow]")', timeout=10)
 
-    for w, h, max_cells in ((1440, 900, 7), (1280, 800, 5), (1024, 768, 2), (390, 844, 2)):
+    for w, h, max_cells in ((1440, 900, 7), (1280, 800, 5), (1024, 768, 2), (390, 844, 1)):
       c.send('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': 1, 'mobile': w < 640})
       time.sleep(0.25)
       m = c.eval("""(() => {

@@ -239,7 +239,7 @@ async function showInviteCode(code, who, handle) {
   const codeNode = h('code', { text: code });
 
   const modeEntries = [];
-  const toggle = h('div', { class: 'seg invite-mode', role: 'radiogroup', 'aria-label': 'Connect prompt style' });
+  const toggle = h('div', { class: 'seg ctl-seg invite-mode', role: 'radiogroup', 'aria-label': 'Connect prompt style' });
   CP.MODES.forEach((m) => {
     const on = m.id === mode;
     const btn = h('button', {
@@ -301,8 +301,8 @@ async function showInviteCode(code, who, handle) {
     codeNode,
     toggle, pre,
     h('div', { class: 'invite-actions' },
-      h('button', { type: 'button', class: 'primary', onclick: () => copyOrFail(promptText(mode), pre) }, 'Copy connect prompt'),
-      h('button', { type: 'button', class: 'ghost', onclick: () => copyOrFail(code, codeNode) }, 'Copy code'),
+      h('button', { type: 'button', class: 'primary ctl-face', onclick: () => copyOrFail(promptText(mode), pre) }, 'Copy connect prompt'),
+      h('button', { type: 'button', class: 'ghost ctl-face', onclick: () => copyOrFail(code, codeNode) }, 'Copy code'),
       status),
     h('span', { class: 'muted', text: 'Paste into an AI agent on the target host to connect via Legatus (recommended; see docs/QUICK_CONNECT.md). For an open Claude Code session, /lyra-link join also works.' }));
   box.scrollIntoView({ block: 'nearest' });
@@ -334,7 +334,7 @@ function renderServers() {
   $('servers-error').textContent = sv.error;
   const chips = clear($('servers-status'));
   [['all', 'All', counts.total]].concat(B.SERVER_STATUSES.map((s) => [s, SERVER_STATUS_LABEL[s], counts[s]])).forEach(([k, label, n]) =>
-    chips.append(h('button', { type: 'button', class: 'filter', 'aria-pressed': String(sv.status === k), 'data-status': k,
+    chips.append(h('button', { type: 'button', class: 'filter ctl-face is-compact', 'aria-pressed': String(sv.status === k), 'data-status': k,
       onclick: () => { sv.status = k; sv.page = 1; renderServers(); } },
     k === 'all' ? null : h('span', { class: 'sv-dot is-' + k, 'aria-hidden': 'true' }), label,
     h('span', { class: 'filter-n tnum', text: String(n) }))));
@@ -424,8 +424,8 @@ function renderServerDetail() {
     h('h3', { class: 'sv-detail-name', text: n.name || n.slug }), serverPill(n.status)),
   kv,
   h('div', { class: 'rail-actions' },
-    h('button', { type: 'button', class: 'ghost', onclick: () => openServerDialog(n) }, 'Edit server'),
-    h('button', { type: 'button', class: 'danger', onclick: () => deleteServer(n) }, 'Delete')));
+    h('button', { type: 'button', class: 'ghost ctl-face', onclick: () => openServerDialog(n) }, 'Edit server'),
+    h('button', { type: 'button', class: 'danger ctl-face', onclick: () => deleteServer(n) }, 'Delete')));
 }
 
 function selectServer(id, opts) {

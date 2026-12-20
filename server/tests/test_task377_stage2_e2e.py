@@ -524,8 +524,8 @@ class Task377Stage2E2E(unittest.TestCase):
     self.assertAlmostEqual(zinfo['ratio'], zinfo['scale'], delta=0.05)
 
     # Drag head -> Escape cancels cleanly and reverts rect; zero stuck is-lw-dragging.
-    r0 = c.eval(f'(() => {{ const r = document.querySelector({k} + " .lw-head").getBoundingClientRect(); return [r.left, r.top]; }})()')
-    _drag(c, r0[0] + 60, r0[1] + 16, -60, -40, release=False)
+    r0 = c.eval(f'(() => {{ const r = document.querySelector({k} + " .lw-title").getBoundingClientRect(); return [r.left + Math.min(20, r.width / 2), r.top + r.height / 2]; }})()')
+    _drag(c, r0[0], r0[1], -60, -40, release=False)
     self.assertTrue(c.eval('document.body.classList.contains("is-lw-dragging")'))
     _key(c, 'rawKeyDown', 'Escape', 'Escape', 27)
     _key(c, 'keyUp', 'Escape', 'Escape', 27)
@@ -533,14 +533,14 @@ class Task377Stage2E2E(unittest.TestCase):
     self.assertEqual(c.eval(f'getComputedStyle(document.querySelector({k} + " iframe")).pointerEvents'), 'auto')
 
     # Blur mid-drag recovers cleanly.
-    _drag(c, r0[0] + 60, r0[1] + 16, -50, -30, release=False)
+    _drag(c, r0[0], r0[1], -50, -30, release=False)
     c.eval('window.dispatchEvent(new Event("blur")), true')
     c.wait_for('!document.body.classList.contains("is-lw-dragging")', timeout=3)
 
     # Full View (.is-expanded) pops into top layer and returns cleanly to stage.
     c.eval(f'document.querySelector({k} + " .lw-tool[aria-label=\'Open full view\']").click(), true')
     c.wait_for(f'document.querySelector({k}).matches(".is-expanded:popover-open")', timeout=4)
-    c.eval(f'document.querySelector({k} + " .lw-tool[aria-label=\'Close full view\']").click(), true')
+    c.eval(f'document.querySelector({k} + " .lw-tool[aria-label=\'Exit full view\']").click(), true')
     c.wait_for(f'document.querySelector({k}).matches(".is-staged.is-floating") && !document.querySelector({k}).classList.contains("is-expanded")', timeout=4)
 
     # 5. Desktop -> Phone resize (390x844): leaves 1 visible, grandfathers 4 persistent without destroying any, blocks new admission.
@@ -1066,8 +1066,8 @@ class Task377Stage2E2E(unittest.TestCase):
       h.addEventListener('pointermove', () => {{ window.__capMoves++; }});
       return true;
     }})()''')
-    r0 = c3.eval(f'(() => {{ const r = document.querySelector({kv} + " .lw-head").getBoundingClientRect(); return [r.left, r.top]; }})()')
-    _drag(c3, r0[0] + 60, r0[1] + 16, -62, -38, release=False)
+    r0 = c3.eval(f'(() => {{ const r = document.querySelector({kv} + " .lw-title").getBoundingClientRect(); return [r.left + Math.min(20, r.width / 2), r.top + r.height / 2]; }})()')
+    _drag(c3, r0[0], r0[1], -62, -38, release=False)
     self.assertTrue(c3.eval('document.body.classList.contains("is-lw-dragging")'))
     _key(c3, 'rawKeyDown', 'Escape', 'Escape', 27)
     _key(c3, 'keyUp', 'Escape', 'Escape', 27)

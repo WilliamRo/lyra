@@ -563,10 +563,14 @@ class GuestsMixin(GuestTokensMixin):
     ))
     if not aids:
       return set()
+    marks = ','.join('?' * len(aids))
     rows = c.execute(
       f'SELECT ma.attachment_id, m.conversation_id FROM message_attachments ma '
-      f'JOIN messages m ON m.id=ma.message_id WHERE ma.attachment_id IN ({",".join("?" * len(aids))})',
-      aids,
+      f'JOIN messages m ON m.id=ma.message_id WHERE ma.attachment_id IN ({marks}) '
+      f'UNION '
+      f'SELECT wa.attachment_id, wm.conversation_id FROM widget_attachments wa '
+      f'JOIN messages wm ON wm.id=wa.widget_message_id WHERE wa.attachment_id IN ({marks})',
+      aids + aids,
     ).fetchall()
     conv_ok = {}
     allowed = set()
@@ -808,13 +812,13 @@ class GuestsMixin(GuestTokensMixin):
     if kind == 'principal':
       return [('principal', {'id': data['id']})]
     fields = {'conversation': ('id', 'conversation_id', 'project_id', 'task_id'),
-              'message': ('id', 'conversation_id', 'sender_id'), 'reaction': ('message_id', 'conversation_id'),
+              'message': ('id', 'conversation_id', 'sender_id', 'compact'), 'reaction': ('message_id', 'conversation_id'),
               'comment': ('op', 'thread_id', 'parent_message_id', 'conversation_id', 'dismissed', 'sender_id', 'message_id'),
               'widget': ('conversation_id', 'message_id', 'rev', 'ended', 'summary', 'bundle_sha256',
                          'acked_actions', 'rejected_actions', 'author_principal_id', 'is_guest_author',
                          'last_edited_by', 'last_edited_at', 'collaborators_changed',
                          'bot', 'bot_event_seq', 'bot_lifecycle', 'quiet_actions', 'quiet_action_count', 'allow_collab_with_bot',
-                         'allow_guest_audio',
+                         'allow_guest_audio', 'renamed',
                          'last_edited_by_kind', 'last_edited_by_bot_label', 'public'),
               'widget_chat': ('conversation_id', 'message_id', 'chat_id', 'sender', 'sender_kind', 'bot_label', 'body', 'created_at'),
               'widget_action': ('conversation_id', 'message_id', 'action_message_id', 'action_id', 'status', 'rev'),

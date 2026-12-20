@@ -189,7 +189,8 @@ Polling, streaming and replay are not offered.
   `presence_view` now reads them for MCP seats even though they are never "online"), so people and agents can attach to
   messages for them.
 - `read_attachment {attachment_id, max_bytes}`: the board's access rule (`read_attachment`: chat membership, people-to-people
-  chats closed to agents, a staged upload readable by its uploader), inside the same lock as `mcp_read_all` and its audit
+  and agent-to-guest chats readable only by members and read-all Senator or Consul seats (Task #378), a staged upload
+  readable by its uploader), inside the same lock as `mcp_read_all` and its audit
   row. Images come back as MCP image content (a small WebP preview if the original exceeds `mcp_inline_attachment_bytes`
   and Pillow is installed, otherwise a note); `.txt` and `.patch` as UTF-8 up to `max_bytes` (default 64 KiB, at most
   256 KiB, cut on a character boundary, `truncated`); `.bundle` as metadata and SHA-256 only.

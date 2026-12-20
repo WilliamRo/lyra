@@ -8,6 +8,7 @@ import json
 import math
 import re
 
+from . import read_scope
 from .attachments import FILE_TYPES, file_extension
 from .db import loads
 from .diary import DIARY_ENTRY_MAX, DIARY_MAX_TAGS
@@ -268,11 +269,18 @@ _SKILL_TOOLS = (
 )
 
 
+_WIDGET_MEDIA_IDS = {
+  'type': 'array',
+  'maxItems': 32,
+  'items': _pos_int_schema(),
+  'description': 'Ordered unique image attachment IDs (max 32) from upload_attachment or existing messages in this same conversation.',
+}
 _WIDGET_CONTENT = {
   'html': {'type': 'string'}, 'upload_id': _pos_int_schema(),
   'summary': {'type': 'string', 'maxLength': 500}, 'title': {'type': 'string', 'maxLength': 100},
   'public': {'description': 'Public JSON state visible to every reader.'},
   'private_states': {'type': 'object', 'description': 'Map readable principal IDs to their own JSON state.'},
+  'media_attachment_ids': _WIDGET_MEDIA_IDS,
 }
 _CHAT_LINE = {'type': 'string', 'minLength': 1, 'maxLength': 300}
 _REASON = {'type': 'string', 'maxLength': 240}
@@ -320,15 +328,40 @@ _WIDGET_TOOLS = (
                limit={'type': 'integer', 'minimum': 1, 'maximum': 100}),
   _tool_schema('widget_chat_send', 'Post a public chat line inside a live widget without waking an agent.',
                ('message_id', 'body'), message_id=_pos_int_schema(), body=_CHAT_LINE),
+  {
+    'name': 'widget_rename',
+    'description': 'Set or clear a globally unique custom name for a widget (member Consul/Senator only).',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'message_id': _pos_int_schema(),
+        'name': {'type': ['string', 'null'], 'maxLength': 80},
+        'expected_name': {'type': ['string', 'null'], 'maxLength': 80},
+      },
+      'required': ['message_id', 'name'],
+      'additionalProperties': False,
+    },
+  },
+  _tool_schema('widget_list', 'List widgets in a readable conversation, newest first.',
+               ('conversation_id',), conversation_id=_pos_int_schema(),
+               page={'type': 'integer', 'minimum': 1, 'default': 1},
+               limit={'type': 'integer', 'minimum': 1, 'maximum': 20, 'default': 5},
+               mode={'type': 'string', 'enum': ['live', 'static', 'all'], 'default': 'live'},
+               active={'type': 'boolean', 'default': True}),
+  _tool_schema('widget_search', 'Search named widgets across readable conversations.',
+               ('q',), q={'type': 'string', 'maxLength': 100},
+               limit={'type': 'integer', 'minimum': 1, 'maximum': 25, 'default': 8},
+               floatable_only={'type': 'boolean', 'default': False}),
 )
 
 _ATRIUM_TOOLS = (
   _tool_schema(
     'atrium',
     'Inspect or atomically update the Atrium widget launcher (Consul and Senator seats only). '
-    'Use op="list" to read rev, folders, and items, or op="apply" with expected_rev and ops.',
+    'Use op="list" to read rev, folders, and items, op="list_icons" to list custom icons, '
+    'or op="apply" with expected_rev and ops.',
     ('op',),
-    op={'type': 'string', 'enum': ['list', 'apply']},
+    op={'type': 'string', 'enum': ['list', 'list_icons', 'apply']},
     expected_rev={'type': 'integer', 'minimum': 0},
     client_op_id={'type': 'string', 'minLength': 1, 'maxLength': 128},
     ops={'type': 'array', 'minItems': 1, 'maxItems': 32, 'items': {'type': 'object'}},
@@ -382,8 +415,9 @@ MCP_TOOLS = (
     'name': 'upload_attachment',
     'description': 'Stage an image (PNG, JPEG, GIF or WebP) or a .txt, .patch or .bundle file, then send it by passing '
                    'the returned id in attachment_ids of send_message, reply_message, create_comment_thread or '
-                   'reply_comment_thread. Give the content as data_base64, or as text for .txt and .patch. Uploads '
-                   'that are not sent within an hour are removed.',
+                   'reply_comment_thread, or in media_attachment_ids of widget_send or widget_state (images only). '
+                   'Give the content as data_base64, or as text for .txt and .patch. Uploads '
+                   'that are not bound within the retention window are removed.',
     'inputSchema': {
       'type': 'object',
       'properties': {
@@ -422,6 +456,21 @@ MCP_TOOLS = (
         'mode': {'type': 'string', 'enum': ['queue', 'jump']},
         'client_msg_id': {'type': 'string'},
         'attachment_ids': _attachment_ids_schema(),
+        'compact': {
+          'type': 'object',
+          'properties': {
+            'key': {'type': 'string'},
+            'kind': {'type': ['string', 'null']},
+            'title': {'type': ['string', 'null']},
+            'summary': {'type': ['string', 'null']},
+            'quiet': {'type': 'boolean'},
+            'important': {'type': 'boolean'},
+            'widget_message_id': _pos_int_schema(),
+            'widget_rev': _pos_int_schema(),
+          },
+          'required': ['key'],
+          'additionalProperties': False,
+        },
       },
       'required': ['body'],
       'additionalProperties': False,
@@ -439,6 +488,21 @@ MCP_TOOLS = (
         'mode': {'type': 'string', 'enum': ['queue', 'jump']},
         'client_msg_id': {'type': 'string'},
         'attachment_ids': _attachment_ids_schema(),
+        'compact': {
+          'type': 'object',
+          'properties': {
+            'key': {'type': 'string'},
+            'kind': {'type': ['string', 'null']},
+            'title': {'type': ['string', 'null']},
+            'summary': {'type': ['string', 'null']},
+            'quiet': {'type': 'boolean'},
+            'important': {'type': 'boolean'},
+            'widget_message_id': _pos_int_schema(),
+            'widget_rev': _pos_int_schema(),
+          },
+          'required': ['key'],
+          'additionalProperties': False,
+        },
       },
       'required': ['message_id', 'body'],
       'additionalProperties': False,
@@ -963,63 +1027,18 @@ MCP_TOOL_NAMES = frozenset(t['name'] for t in MCP_TOOLS)
 
 def _read_all(app, principal):
   """Evaluated live from the database on every call, never from the token, so a revoke applies at once."""
+  read_scope.check_mcp_credential(app, principal)
   return app.mcp_read_all_effective(principal['id'])
 
 
 def _note_reads(app, principal, read_all, conversation_ids, tool):
-  """Log every unjoined chat represented in a response (per seat, chat, tool and hour).
-
-  Callers hold app.db.lock across the read and this call, so membership is judged in the same state that
-  authorized the read. Joined chats are not logged.
-  """
-  if not read_all:
+  if principal['kind'] != 'agent':
     return
-  unjoined = [cid for cid in dict.fromkeys(c for c in conversation_ids if isinstance(c, int))
-              if not app._can_chat(app.db.conn, cid, principal)]
-  app.note_mcp_read_all(principal['id'], unjoined, tool)
-
-
-def _message_convs(app, message_ids):
-  ids = [m for m in dict.fromkeys(message_ids) if isinstance(m, int)]
-  if not ids:
-    return []
-  marks = ','.join('?' * len(ids))
-  return [r[0] for r in app.db.conn.execute(f'SELECT DISTINCT conversation_id FROM messages WHERE id IN ({marks})', ids)]
-
-
-def _task_refs(app, tasks):
-  """Chats a task summary draws on: live work in its chat, its current or blocked update's source, its origin."""
-  cids, origins = [], []
-  for t in tasks:
-    if t.get('now'):
-      cids.append(t.get('conversation_id'))
-    for key in ('current_work', 'blocked_update'):
-      item = t.get(key)
-      if isinstance(item, dict):
-        cids.append(item.get('source_conversation_id'))
-        origins.append(item.get('source_message_id'))
-    origins.append(t.get('origin_message_id'))
-  return cids + _message_convs(app, origins)
-
-
-def _timeline_refs(app, res):
-  """Chats used for a task timeline, including correction evidence visible to this reader."""
-  cids = [(res.get('task') or {}).get('conversation_id'), (res.get('origin') or {}).get('conversation_id')]
-  att_ids = []
-  src_mids = [r.get('evidence_message_id') for r in (res.get('gantt') or {}).get('corrections') or ()]
-  for e in res.get('entries') or ():
-    cids.append(e.get('source_conversation_id'))
-    src_mids.append(e.get('source_message_id'))
-    refs = e.get('artifact_refs')
-    if isinstance(refs, dict):
-      att_ids.extend(a.get('id') for a in refs.get('attachments') or () if isinstance(a, dict))
-  att_ids = [a for a in dict.fromkeys(att_ids) if isinstance(a, int)]
-  if att_ids:
-    marks = ','.join('?' * len(att_ids))
-    cids.extend(r[0] for r in app.db.conn.execute(
-      'SELECT DISTINCT m.conversation_id FROM message_attachments ma JOIN messages m ON m.id=ma.message_id '
-      f'WHERE ma.attachment_id IN ({marks})', att_ids))
-  return cids + _message_convs(app, src_mids)
+  read_scope.check_mcp_credential(app, principal)
+  if read_all:
+    if not app.mcp_read_all_effective(principal['id']):
+      raise ApiError(403, 'not_member', 'read access changed')
+    read_scope.note_reads(app, principal, conversation_ids, tool)
 
 
 # --- Tool handlers ---------------------------------------------------------
@@ -1077,11 +1096,11 @@ def _h_read_attachment(app, principal, args, *, guest_mask=None):
   with app.db.lock:  # one boundary: eligibility, the read and its audit, as for read_conversation (Task #242)
     ra = guest_mask is None and _read_all(app, principal)
     row, data = app.read_attachment(principal, aid, include_all=ra)
-    _note_reads(app, principal, ra, [row['conversation_id']], 'read_attachment')
     thumb = None
     if row['mime_type'] in _IMAGE_MIMES and len(data) > inline_cap:
       _row, thumb_bytes, is_thumb = app.read_attachment_thumbnail(principal, aid, include_all=ra)
       thumb = thumb_bytes if is_thumb and len(thumb_bytes) <= inline_cap else None
+    _note_reads(app, principal, ra, [row['conversation_id']], 'read_attachment')
   meta = {'id': row['id'], 'filename': row['filename'], 'mime_type': row['mime_type'], 'size_bytes': row['size_bytes'],
           'sha256': row['sha256'], 'conversation_id': row['conversation_id'], 'created_at': row['created_at']}
   if guest_mask:
@@ -1192,7 +1211,7 @@ def _h_get_pending_messages(app, principal, args):
 
 def _h_send_message(app, principal, args):
   _check_allowed_args('send_message', args, frozenset({'awaiting_owner', 'to', 'conversation_id', 'body', 'mode',
-                                                       'client_msg_id', 'attachment_ids'}))
+                                                       'client_msg_id', 'attachment_ids', 'compact'}))
   attachment_ids = _opt_attachment_ids(args)
   body = _req_str(args, 'body')
   to = _opt_str(args, 'to')
@@ -1203,20 +1222,21 @@ def _h_send_message(app, principal, args):
   client_msg_id = _opt_str(args, 'client_msg_id')
   res = app.send(principal, to=to, body=body, mode=mode, awaiting_owner=_opt_bool(args, 'awaiting_owner', False),
                  legatus_transport=False, client_msg_id=client_msg_id, conversation_id=cid,
-                 attachment_ids=attachment_ids)
+                 attachment_ids=attachment_ids, compact=args.get('compact'))
   return 200, {}, _tool_ok(res)
 
 
 def _h_reply_message(app, principal, args):
   _check_allowed_args('reply_message', args, frozenset({'awaiting_owner', 'message_id', 'body', 'mode', 'client_msg_id',
-                                                        'attachment_ids'}))
+                                                        'attachment_ids', 'compact'}))
   attachment_ids = _opt_attachment_ids(args)
   mid = _req_int(args, 'message_id')
   body = _req_str(args, 'body')
   mode = _opt_str(args, 'mode')
   client_msg_id = _opt_str(args, 'client_msg_id')
   res = app.reply(principal, mid, body, mode=mode, client_msg_id=client_msg_id, attachment_ids=attachment_ids,
-                  awaiting_owner=_opt_bool(args, 'awaiting_owner', False), legatus_transport=False)
+                  awaiting_owner=_opt_bool(args, 'awaiting_owner', False), legatus_transport=False,
+                  compact=args.get('compact'))
   return 200, {}, _tool_ok(res)
 
 
@@ -1255,7 +1275,7 @@ def _h_list_tasks(app, principal, args):
       tasks = [t for t in tasks if t.get('status') == status]
     if assigned_to_me:
       tasks = [t for t in tasks if any(a.get('id') == principal['id'] for a in (t.get('assignees') or ()))]
-    _note_reads(app, principal, ra, _task_refs(app, tasks) if ra else (), 'list_tasks')
+    _note_reads(app, principal, ra, read_scope.task_refs(app, tasks) if ra else (), 'list_tasks')
   return 200, {}, _tool_ok({'tasks': tasks})
 
 
@@ -1279,7 +1299,7 @@ def _h_get_task(app, principal, args):
     if not found:
       return 200, {}, _tool_err('no_task', 'unknown task', status=404)
     app._scrub_agent_task_views(app.db.conn, principal, [found], allow_read_all=ra)
-    _note_reads(app, principal, ra, _task_refs(app, [found]) if ra else (), 'get_task')
+    _note_reads(app, principal, ra, read_scope.task_refs(app, [found]) if ra else (), 'get_task')
   return 200, {}, _tool_ok({'task': found})
 
 
@@ -1498,7 +1518,7 @@ def _h_list_pins(app, principal, args):
     res = app.conversation_pins(principal, cid, include_all=ra)
     pin_mids = [(p.get('message') or {}).get('id', p.get('message_id')) for p in res.get('pins') or ()
                 if isinstance(p, dict)] if ra else []
-    _note_reads(app, principal, ra, [cid] + _message_convs(app, pin_mids), 'list_pins')
+    _note_reads(app, principal, ra, [cid] + read_scope.message_convs(app, pin_mids), 'list_pins')
   return 200, {}, _tool_ok(res)
 
 
@@ -1671,7 +1691,7 @@ def _h_get_task_timeline(app, principal, args):
     if not ra:
       return 200, {}, _tool_ok(app.task_timeline(tid, viewer=principal, require_membership=True, allow_read_all=False))
     res = app.task_timeline(tid, viewer=principal, require_membership=False, allow_read_all=False, mcp_read_all=True)
-    _note_reads(app, principal, ra, _timeline_refs(app, res), 'get_task_timeline')
+    _note_reads(app, principal, ra, read_scope.timeline_refs(app, res), 'get_task_timeline')
   return 200, {}, _tool_ok(res)
 
 
@@ -1764,6 +1784,41 @@ def _widget_handler(tool):
     _check_allowed_args(name, args, allowed)
     if principal['kind'] != 'agent':
       raise ApiError(403, 'agent_required')
+    if name == 'widget_rename':
+      mid = _req_int(args, 'message_id')
+      if 'name' not in args or (args['name'] is not None and not isinstance(args['name'], str)):
+        raise JsonRpcError(200, -32602, 'name must be a string or null')
+      if 'expected_name' in args and args['expected_name'] is not None and not isinstance(args['expected_name'], str):
+        raise JsonRpcError(200, -32602, 'expected_name must be a string or null')
+      data = {k: v for k, v in args.items() if k != 'message_id'}
+      read_scope.check_mcp_credential(app, principal)
+      return 200, {}, _tool_ok(app.rename_widget(principal, mid, data))
+    if name == 'widget_list':
+      cid = _req_int(args, 'conversation_id')
+      page = _opt_int(args, 'page', minimum=1) or 1
+      limit = _opt_int(args, 'limit', minimum=1, maximum=20)
+      mode = 'live' if args.get('mode') is None else _req_str(args, 'mode')
+      active = _opt_bool(args, 'active', True)
+      with app.db.lock:
+        ra = _read_all(app, principal)
+        result = app.list_conversation_widgets(
+          principal, cid, page=page, limit=5 if limit is None else limit,
+          mode=mode, active=active, include_all=ra,
+        )
+        _note_reads(app, principal, ra, [cid], 'widget_list')
+      return 200, {}, _tool_ok(result)
+    if name == 'widget_search':
+      q = _req_str(args, 'q')
+      limit = _opt_int(args, 'limit', minimum=1, maximum=25)
+      floatable_only = _opt_bool(args, 'floatable_only', False)
+      with app.db.lock:
+        ra = _read_all(app, principal)
+        result = app.search_widgets(
+          principal, q, limit=8 if limit is None else limit,
+          floatable_only=floatable_only, include_all=ra,
+        )
+        _note_reads(app, principal, ra, [r['conversation_id'] for r in result.get('results') or ()], 'widget_search')
+      return 200, {}, _tool_ok(result)
     key = 'conversation_id' if name == 'widget_send' else 'message_id'
     target = _req_int(args, key)
     data = {k: v for k, v in args.items() if k != key}
@@ -1791,7 +1846,7 @@ def _widget_handler(tool):
           result = app.widget_audit(principal, target, include_all=ra, **data)
         else:
           result = app.widget_chat_list(principal, target, include_all=ra, **data)
-        _note_reads(app, principal, ra, _message_convs(app, [target]) if ra else (), name)
+        _note_reads(app, principal, ra, read_scope.message_convs(app, [target]) if ra else (), name)
     elif name == 'widget_send':
       result = app.send_widget(principal, target, data)
     elif name == 'widget_state':
@@ -1815,10 +1870,13 @@ def _h_atrium(app, principal, args):
   if op == 'list':
     _check_allowed_args('atrium', args, frozenset({'op'}))
     return 200, {}, _tool_ok(app.atrium_list(principal))
+  if op == 'list_icons':
+    _check_allowed_args('atrium', args, frozenset({'op'}))
+    return 200, {}, _tool_ok(app.atrium_icons_list(principal))
   if op == 'apply':
     payload = {k: v for k, v in args.items() if k != 'op'}
     return 200, {}, _tool_ok(app.atrium_apply(principal, payload))
-  raise JsonRpcError(200, -32602, 'op must be list or apply')
+  raise JsonRpcError(200, -32602, 'op must be list, list_icons, or apply')
 
 
 _HANDLERS = {

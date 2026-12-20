@@ -76,13 +76,8 @@ class CommentsMixin:
         raise guest_one_way()
       raise ApiError(403, 'read_only', 'comments unavailable in this chat')
     if not write:
-      if conv['kind'] == 'human_dm':
-        if actor['kind'] not in ('owner', 'guest') or not self._is_member(c, conv['id'], actor['id']):
-          raise ApiError(403, 'forbidden', 'you do not have access to this conversation')
-        return
-      if actor['kind'] == 'owner' or include_all:
-        return
-      if not self._can_chat(c, conv['id'], actor):
+      if not (self._can_chat(c, conv['id'], actor)
+              or self._can_observe(c, actor, conv['kind'], include_all or actor['kind'] == 'owner')):
         raise ApiError(403, 'forbidden', 'you do not have access to this conversation')
       return
 
@@ -445,6 +440,28 @@ class CommentsMixin:
         (conv['id'], parent_mid, quote_text, anchor_kind, actor['id'], default_target_id, now, now),
       )
       tid = cur.lastrowid
+      cm_parent = c.execute(
+        'SELECT run_anchor_id, coalescable FROM message_compact_meta WHERE message_id=?',
+        (parent_mid,),
+      ).fetchone()
+      if cm_parent is not None and cm_parent['coalescable']:
+        old_anchor = cm_parent['run_anchor_id']
+        c.execute(
+          'UPDATE message_compact_meta SET coalescable=0, run_anchor_id=? WHERE message_id=?',
+          (parent_mid, parent_mid),
+        )
+        next_row = c.execute(
+          'SELECT message_id FROM message_compact_meta '
+          'WHERE conversation_id=? AND run_anchor_id=? AND coalescable=1 AND message_id>? '
+          'ORDER BY message_id ASC LIMIT 1',
+          (conv['id'], old_anchor, parent_mid),
+        ).fetchone()
+        if next_row is not None:
+          c.execute(
+            'UPDATE message_compact_meta SET run_anchor_id=? '
+            'WHERE conversation_id=? AND run_anchor_id=? AND coalescable=1 AND message_id>?',
+            (next_row['message_id'], conv['id'], old_anchor, parent_mid),
+          )
       thread_row = c.execute('SELECT * FROM comment_threads WHERE id=?', (tid,)).fetchone()
       res = self._send_in_tx(
         c, actor, body=body, mode='queue' if source else data.get('mode'), client_msg_id=client_msg_id,
@@ -458,8 +475,7 @@ class CommentsMixin:
     return {'thread': summary, **self._finish_send(res)}
 
   def get_comment_thread(self, actor, tid, *, include_all=False, guest_api=False):
-    with self.db.lock:
-      c = self.db.conn
+    with self.db.read() as c:
       thread_row = c.execute('SELECT * FROM comment_threads WHERE id=?', (tid,)).fetchone()
       if not thread_row:
         raise guest_not_found() if guest_api else ApiError(404, 'no_comment_thread', 'unknown comment thread')
@@ -467,6 +483,8 @@ class CommentsMixin:
       if guest_api:
         self._guest_api_scope(c, actor, conv, write=False)
       self._require_comment_conv(c, actor, conv, write=False, include_all=include_all)
+      if self._hidden_quiet_ids(c, actor, [thread_row['parent_message_id']]):
+        raise guest_not_found() if guest_api else ApiError(404, 'no_comment_thread', 'unknown comment thread')
       summary = self.comment_thread_summary(c, tid)
       mids = [r[0] for r in c.execute('SELECT id FROM messages WHERE comment_thread_id=? ORDER BY id ASC',
                                       (tid,)).fetchall()]
