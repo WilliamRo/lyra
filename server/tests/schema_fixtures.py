@@ -3,7 +3,23 @@ from contextlib import closing
 import sqlite3
 
 
+def as_v61(path):
+  with closing(sqlite3.connect(path)) as c, c:
+    c.execute('PRAGMA temp_store=MEMORY')
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '62':
+      raise AssertionError('fixture must be schema 62')
+    if c.execute('SELECT 1 FROM comment_thread_participants LIMIT 1').fetchone():
+      raise AssertionError('unexpected comment grant')
+    c.execute('BEGIN')
+    c.execute('DROP TABLE comment_thread_participants')
+    for col in ('highlight_color', 'quote_prefix', 'quote_suffix', 'quote_occurrence', 'parent_body_sha'):
+      c.execute('ALTER TABLE comment_threads DROP COLUMN ' + col)
+    c.execute("UPDATE meta SET value='61' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=61')
+
+
 def as_v60(path):
+  as_v61(path)
   with closing(sqlite3.connect(path)) as c, c:
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '61':
       raise AssertionError('fixture must be schema 61')

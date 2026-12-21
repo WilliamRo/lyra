@@ -8,7 +8,7 @@ from .guests import guest_person
 def guest_comment_thread(thread):
   if thread is None:
     return None
-  fields = ('id', 'conversation_id', 'parent_message_id', 'quote_text', 'anchor_kind',
+  fields = ('id', 'conversation_id', 'parent_message_id', 'quote_text', 'anchor_kind', 'highlight_color', 'quote_prefix', 'quote_suffix', 'quote_occurrence',
             'dismissed_at', 'created_at', 'updated_at', 'message_count', 'latest_message_id',
             'latest_body', 'latest_created_at')
   data = {k: thread[k] for k in fields if k in thread}

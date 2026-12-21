@@ -933,7 +933,9 @@ class MessagingMixin:
             raise ApiError(422, 'bad_reply_target', 'reply_to_id does not belong to this conversation')
           conv = c.execute('SELECT * FROM conversations WHERE id=?',
                            (orig['conversation_id'],)).fetchone()
-          if not self._can_chat(c, conv['id'], sender):
+          if orig['comment_thread_id'] is not None:
+            self._require_comment_conv(c, sender, conv, write=True, reply_tid=orig['comment_thread_id'])
+          elif not self._can_chat(c, conv['id'], sender):
             if sender['kind'] == 'owner' and conv['kind'] in ('agent_agent', 'agent_guest'):
               raise ApiError(403, 'read_only',
                              'this conversation is read-only for the owner')
@@ -968,8 +970,9 @@ class MessagingMixin:
       if conv['kind'] == 'agent_guest' and sender['kind'] == 'guest':
         raise guest_one_way()
       if recipient is None and conv['kind'] in ('owner_agent', 'agent_agent', 'human_dm', 'agent_guest'):
-        other = c.execute('SELECT principal_id FROM conversation_members WHERE conversation_id=? '
-                          'AND principal_id != ?', (conv['id'], sender['id'])).fetchone()
+        other = c.execute("SELECT cm.principal_id FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id "
+                          "WHERE cm.conversation_id=? AND cm.principal_id != ? ORDER BY (p.kind='owner') DESC LIMIT 1",
+                          (conv['id'], sender['id'])).fetchone()
         recipient = self._principal(c, other['principal_id'])
         if conv['kind'] == 'agent_guest':
           require_agent_guest_scope(c, sender, recipient, existing=True)
@@ -1006,7 +1009,11 @@ class MessagingMixin:
           raise ApiError(422, 'bad_compact_widget', 'widget_message_id must reference a widget in this conversation')
       notify_steer_targets = []
       steer_row_out = None
-      group_chat = conv['kind'] in ('project', 'task')
+      # Only explicit comment mentions use fan-out in a DM. Plain DM replies retain their original routing.
+      comment_mentions = _extract_mentions(body) if comment_thread_id is not None else []
+      dm_mentions = bool(comment_mentions and (conv['kind'] == 'agent_agent' or
+                         (conv['kind'] == 'owner_agent' and sender['kind'] == 'owner')))
+      group_chat = conv['kind'] in ('project', 'task') or dm_mentions
       if client_msg_id:
         dup = c.execute('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?',
                         (sender['id'], client_msg_id)).fetchone()
@@ -1078,8 +1085,8 @@ class MessagingMixin:
         mode = (mode or 'queue').lower()
         msg_priority, sender_tier = self._authorize_steer_mode(sender, mode)
         self._check_group_limits(c, conv, sender, now, comment_thread_id=comment_thread_id)
-        mentions = _extract_mentions(body)
-        if source != 'human':
+        mentions = comment_mentions if comment_thread_id is not None else _extract_mentions(body)
+        if source != 'human' and comment_thread_id is None:
           mentions = self._guest_post_mentions(c, conv, mentions)
         if explicit_targets is not None:
           targets = list(explicit_targets)
@@ -1096,8 +1103,15 @@ class MessagingMixin:
           targets = [tgt]
         else:
           if comment_thread_id is not None:
-            if mentions:
-              targets = self._resolve_group_targets(c, conv, sender, mentions, reply_to_id=None)
+            if comment_mentions:
+              targets = self._comment_targets(c, conv, sender, mentions)
+              if source != 'human' and (len(targets) > 2 or {'all', 'everyone'}.intersection(mentions)):
+                raise ApiError(422, 'too_many_mentions', 'mention at most two agents and no broadcast groups')
+              for target in targets:
+                if target['relation'] == 'observer':
+                  c.execute("INSERT OR IGNORE INTO comment_thread_participants "
+                            "(thread_id, principal_id, via, granted_by, granted_at) VALUES (?, ?, 'mention', ?, ?)",
+                            (comment_thread_id, target['id'], sender['id'], now))
             elif comment_target_override is not None:
               targets = [comment_target_override]
             elif sender['kind'] == 'agent':
@@ -1134,6 +1148,22 @@ class MessagingMixin:
         owner = c.execute("SELECT id FROM principals WHERE kind='owner' LIMIT 1").fetchone()
         nom_recipient = (targets[0]['id'] if len(targets) == 1
                          else (owner['id'] if owner else sender['id']))
+        human_members = c.execute(
+          "SELECT id, 'owner' AS handle FROM principals WHERE kind='owner' AND status='admitted' "
+          "UNION SELECT DISTINCT p.id, LOWER(p.handle) AS handle FROM guest_invites i "
+          "JOIN users u ON u.principal_id=i.guest_id AND u.role='guest' AND u.status='active' "
+          "JOIN principals p ON p.id=i.guest_id AND p.status='admitted' "
+          "WHERE EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=?) "
+          "OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=? AND gt.grant_mode!='inherit_restriction'))",
+          (conv['project_id'], conv['task_id'], conv['task_id']),
+        ).fetchall()
+        human_by_handle = {r['handle']: r['id'] for r in human_members if r['id'] != sender['id'] and r['handle']}
+        if comment_thread_id is not None:
+          # The text is preserved. Only eligible people are projected as mentions.
+          if dm_mentions:
+            human_by_handle = {}
+          allowed = set(human_by_handle).union(t['handle'].lower() for t in targets)
+          mentions = [h for h in comment_mentions if h in allowed]
         has_targets = bool(targets)
         cur = c.execute(
           'INSERT INTO messages(conversation_id, sender_id, recipient_id, body, reply_to_id, '
@@ -1154,16 +1184,6 @@ class MessagingMixin:
           steer_row_out = dict(srow)
           if srow['status'] == 'queued':
             notify_steer_targets.append(targets[0]['id'])
-        human_members = c.execute(
-          "SELECT id, 'owner' AS handle FROM principals WHERE kind='owner' AND status='admitted' "
-          "UNION SELECT DISTINCT p.id, LOWER(p.handle) AS handle FROM guest_invites i "
-          "JOIN users u ON u.principal_id=i.guest_id AND u.role='guest' AND u.status='active' "
-          "JOIN principals p ON p.id=i.guest_id AND p.status='admitted' "
-          "WHERE EXISTS (SELECT 1 FROM guest_projects gp WHERE gp.invite_id=i.id AND gp.project_id=?) "
-          "OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM guest_tasks gt WHERE gt.invite_id=i.id AND gt.task_id=? AND gt.grant_mode!='inherit_restriction'))",
-          (conv['project_id'], conv['task_id'], conv['task_id']),
-        ).fetchall()
-        human_by_handle = {r['handle']: r['id'] for r in human_members if r['id'] != sender['id'] and r['handle']}
         # A direct group reply notifies the Owner without changing text mentions or agent routing.
         human_mentions = mentions
         if comment_thread_id is None and orig is not None and owner and orig['sender_id'] == owner['id']:
@@ -1788,17 +1808,23 @@ class MessagingMixin:
       [rows[mid] for mid in found if rows[mid]['state'] == 'waiting' and not delivs.get(mid)], c=c)
     thread_ids = sorted({rows[mid]['comment_thread_id'] for mid in found
                          if rows[mid]['comment_thread_id'] is not None})
-    thread_meta = ({
-      r['id']: {
-        'id': r['id'],
-        'parent_message_id': r['parent_message_id'],
-        'quote_text': r['quote_text'],
-        'anchor_kind': r['anchor_kind'],
-        'dismissed_at': r['dismissed_at'],
-      }
-      for r in batched('SELECT id, parent_message_id, quote_text, anchor_kind, dismissed_at '
-                       'FROM comment_threads WHERE id IN ({marks})', thread_ids)
-    } if thread_ids else {})
+    thread_meta = {}
+    mask = for_viewer(self.db, viewer)
+    if thread_ids:
+      threads = batched('SELECT id, parent_message_id, quote_text, anchor_kind, dismissed_at, highlight_color '
+                        'FROM comment_threads WHERE id IN ({marks})', thread_ids)
+      thread_meta = {r['id']: dict(r) for r in threads}
+      parents = {t['parent_message_id'] for t in thread_meta.values()}
+      parents -= self._hidden_quiet_ids(c, viewer, parents)
+      excerpts = {}
+      for row in batched('SELECT id, body FROM messages WHERE id IN ({marks})', sorted(parents)):
+        # Apply viewer policy to the entire value so clipping cannot expose a fragment of a masked term.
+        text = mask.text(row['body']) if mask else mask_credentials(row['body'])
+        if len(text) > 160 and not text[160].isspace():
+          text = re.sub(r'[^\s\u3400-\u9fff，。！？；]+$', '', text[:160]).rstrip()
+        excerpts[row['id']] = text[:160]
+      for thread in thread_meta.values():
+        thread['parent_excerpt'] = excerpts.get(thread['parent_message_id'])
     top_ids = [mid for mid in found if rows[mid]['comment_thread_id'] is None]
     threads_by_parent = self.comment_threads_for_parents(c or self.db.conn, top_ids) if top_ids else {}
     steer_ids = [mid for mid in found if rows[mid]['mode'] == 'steer']
@@ -1811,7 +1837,6 @@ class MessagingMixin:
       r['message_id']: r
       for r in batched('SELECT * FROM message_compact_meta WHERE message_id IN ({marks})', found)
     }
-    mask = for_viewer(self.db, viewer)
     out = []
     widgets = self._widget_views(rows, viewer, c)
     for mid in found:
@@ -3227,15 +3252,27 @@ class MessagingMixin:
       self._emit_unpins(c, mid, pin_convs)
       self._questions_on_cancel(c, mid)
 
-  def _fail_exhausted_candidate(self, c, cand, now):
+  def _skip_candidate(self, c, agent, cand, now, limit):
+    if cand['is_deliv'] and cand['comment_thread_id'] is not None:
+      conv = c.execute('SELECT * FROM conversations WHERE id=?', (cand['conversation_id'],)).fetchone()
+      if not self._can_chat(c, conv['id'], agent) and not self._comment_participant(
+          c, agent, conv, cand['comment_thread_id']):
+        self._fail_exhausted_candidate(c, cand, now, 'comment access ended')
+        return True
+    if cand['attempts'] >= limit:
+      self._fail_exhausted_candidate(c, cand, now)
+      return True
+    return False
+
+  def _fail_exhausted_candidate(self, c, cand, now, reason='delivery attempts exhausted'):
     if cand['is_deliv']:
-      c.execute("UPDATE message_deliveries SET state='failed', state_reason='delivery attempts exhausted', "
-                'failed_at=?, lease_id=NULL, lease_until=NULL WHERE id=?', (now, cand['deliv_id']))
+      c.execute("UPDATE message_deliveries SET state='failed', state_reason=?, "
+                'failed_at=?, lease_id=NULL, lease_until=NULL WHERE id=?', (reason, now, cand['deliv_id']))
       self._sync_group_message_state(c, cand['msg_id'], now)
     else:
-      self._set_state(c, cand['msg_id'], 'failed', 'delivery attempts exhausted', now)
+      self._set_state(c, cand['msg_id'], 'failed', reason, now)
     self._expire_open_steers_for_msg(c, cand['msg_id'], now, status='expired',
-                                     reason='delivery attempts exhausted')
+                                     reason=reason)
 
   def _claim_candidate(self, c, agent, cand, now, until):
     lease_id = 'ls_' + secrets.token_urlsafe(18)
@@ -3335,8 +3372,7 @@ class MessagingMixin:
         ).fetchone()
         if not cand:
           break
-        if cand['attempts'] >= s.max_attempts:
-          self._fail_exhausted_candidate(c, cand, now)
+        if self._skip_candidate(c, agent, cand, now, s.max_attempts):
           continue
         head = cand
         body_bytes = len((cand['body'] or '').encode('utf-8'))
@@ -3361,8 +3397,7 @@ class MessagingMixin:
               ).fetchone()
               if not cand:
                 break
-              if cand['attempts'] >= s.max_attempts:
-                self._fail_exhausted_candidate(c, cand, now)
+              if self._skip_candidate(c, agent, cand, now, s.max_attempts):
                 continue
               if (cand['effective_tier'] != head_tier or cand['message_kind'] != head_msg_kind
                   or head_bot_wake or cand['is_bot_wake']):
@@ -3380,8 +3415,7 @@ class MessagingMixin:
             ).fetchone()
             if not cand:
               break
-            if cand['attempts'] >= s.max_attempts:
-              self._fail_exhausted_candidate(c, cand, now)
+            if self._skip_candidate(c, agent, cand, now, s.max_attempts):
               continue
             items.append(self._claim_candidate(c, agent, cand, now, now + s.lease_sec))
       rem = 0

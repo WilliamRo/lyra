@@ -72,7 +72,7 @@ class CollaborativeWidgets(_GuestFederationBase):
     return result['result']['structuredContent']
 
   def test_upgrade_downgrade_backup_restore_and_cascade(self):
-    self.assertEqual(SCHEMA_VERSION, 61)
+    self.assertEqual(SCHEMA_VERSION, 62)
     self.grants(everyone=True, collaborators=[dict(principal_id=self.peer.pid, effect='deny')])
     self.api(self.g, 'PATCH', self.path, dict(expected_rev=1, title='Changed'))
     script = load_script('downgrade_v50')
@@ -86,8 +86,8 @@ class CollaborativeWidgets(_GuestFederationBase):
         tables = ('guest_invites', 'guest_tokens', 'guest_projects', 'guest_tasks', 'widget_states',
                   'widget_collaborators', 'widget_state_audit')
         columns = {name: [tuple(r) for r in db.all(f'PRAGMA table_info({name})')] for name in tables}
-        self.assertEqual(db._version(), 61)
-        self.assertEqual(db.one('PRAGMA user_version')[0], 61)
+        self.assertEqual(db._version(), 62)
+        self.assertEqual(db.one('PRAGMA user_version')[0], 62)
         with db.tx() as c:
           for pid in (None, self.peer.pid):
             with self.assertRaises(sqlite3.IntegrityError):
@@ -100,6 +100,7 @@ class CollaborativeWidgets(_GuestFederationBase):
                       "before_json,after_json,created_at) VALUES(?,2,'state_edit',?,'[]','{}','{}',1)",
                       (self.mid, self.ctrl.pid))
       v61_export = Path(tmp) / 'v61_dropped.json'
+      self.assertEqual(load_script('downgrade_v61').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v60').main([str(copy), '--yes', '--force', '--export', str(v61_export)]), 0)
       self.assertEqual(v61_export.stat().st_mode & 0o777, 0o600)
       self.assertEqual(load_script('downgrade_v59').main([str(copy), '--yes']), 0)
@@ -133,7 +134,7 @@ class CollaborativeWidgets(_GuestFederationBase):
         self.assertIsNone(c.execute("SELECT 1 FROM sqlite_master WHERE name='widget_state_audit'").fetchone())
       for _ in range(2):
         with closing(Database(copy)) as db:
-          self.assertEqual(db._version(), 61)
+          self.assertEqual(db._version(), 62)
           for table in tables:
             self.assertEqual([tuple(r) for r in db.all(f'PRAGMA table_info({table})')], columns[table])
           self.assertEqual(tuple(db.one('SELECT title,rev,last_edited_at,last_edited_by_principal_id '

@@ -8480,10 +8480,10 @@ class WiredBoardTests(unittest.TestCase):
       chrome.close()
 
   @staticmethod
-  def press(chrome, key, code, vk, text):
+  def press(chrome, key, code, vk, text, modifiers=0):
     # keyDown with text: the browser's own activation (Enter clicks on keydown, Space on keyup).
     chrome.send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk,
-                                           'text': text, 'unmodifiedText': text})
+                                           'text': text, 'unmodifiedText': text, 'modifiers': modifiers})
     chrome.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk})
 
   def test_reaction_pills_toggle_with_trusted_enter_and_space_and_match_the_server_after_a_reload(self):
@@ -10966,9 +10966,9 @@ class WiredBoardTests(unittest.TestCase):
     self.addCleanup(d.close)
     qa_shots._start(d, self.proxy.base)
     self.open_chat(d, 'Kimi', f'!!document.querySelector({json.dumps(row_sel + " .md-q-opt")})')
-    d.wait_for(f"!!document.querySelector({json.dumps(row_sel + ' .comment-toggle')})", timeout=6)
-    self.board_click(d, f'{row_sel} .comment-toggle')
-    d.wait_for(f"!!document.querySelector({json.dumps(row_sel + ' .comment-msg-body')})", timeout=6)
+    d.wait_for(f"!!document.querySelector({json.dumps(row_sel + ' .comment-count')})", timeout=6)
+    self.board_click(d, f'{row_sel} .comment-count')
+    d.wait_for(f"!!document.querySelector({json.dumps('.float-shell .comment-msg-body')})", timeout=6)
     d.eval(f"document.querySelector({json.dumps(row_sel)}).scrollIntoView({{block: 'center', behavior: 'instant'}}); true")
 
     css_ok = d.eval("""(async () => {
@@ -11009,7 +11009,7 @@ class WiredBoardTests(unittest.TestCase):
         {json.dumps(row_sel + ' .msg-tools button')}, {json.dumps(row_sel + ' .md-code-head')},
         {json.dumps(row_sel + ' .md-code-copy')}, {json.dumps(row_sel + ' .md-q-opt')},
         {json.dumps(row_sel + ' .md-q-submit')}, {json.dumps(row_sel + ' .md-q-num')},
-        {json.dumps(row_sel + ' .md-q-meta')}, {json.dumps(row_sel + ' .comment-toggle')},
+        {json.dumps(row_sel + ' .md-q-meta')}, {json.dumps(row_sel + ' .comment-count')},
         '#selfhost-copy',
       ];
       return sels.map(s => {{
@@ -11027,7 +11027,7 @@ class WiredBoardTests(unittest.TestCase):
         {json.dumps(row_sel + ' .msg-body .md-pre')}, {json.dumps(row_sel + ' .msg-body .md-q-label')},
         {json.dumps(row_sel + ' .msg-body .md-hash')},
         {json.dumps(row_sel + ' .msg-body .md-msg-ref:not(.md-att-ref)')},
-        {json.dumps(row_sel + ' .comment-msg-body')},
+        {json.dumps('.float-shell .comment-msg-body')},
         '#compose-body', '#qs-input', {json.dumps(row_sel + ' .md-q-defer-input')}, '#selfhost-prompt',
       ];
       return sels.map(s => {{
@@ -11168,9 +11168,9 @@ class WiredBoardTests(unittest.TestCase):
 
     # Mobile chat: #messages .md-hash and .md-msg-ref are none (coarse override beats desktop :where()), prose & comments are text.
     self.open_chat(m, 'Kimi', f'!!document.querySelector({json.dumps(row_sel + " .md-q-opt")})')
-    m.wait_for(f"!!document.querySelector({json.dumps(row_sel + ' .comment-toggle')})", timeout=6)
-    self.board_click(m, f'{row_sel} .comment-toggle')
-    m.wait_for(f"!!document.querySelector({json.dumps(row_sel + ' .comment-msg-body')})", timeout=6)
+    m.wait_for(f"!!document.querySelector({json.dumps(row_sel + ' .comment-count')})", timeout=6)
+    self.board_click(m, f'{row_sel} .comment-count')
+    m.wait_for(f"!!document.querySelector({json.dumps('.float-shell .comment-msg-body')})", timeout=6)
 
     mob_chat_none = m.eval(f"""(() => {{
       const sels = [
@@ -11190,7 +11190,7 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual((us, wus), ('none', 'none'), (sel, us, wus))
 
     mob_chat_text = m.eval(f"""(() => {{
-      const sels = [{json.dumps(row_sel + ' .msg-body p')}, {json.dumps(row_sel + ' .comment-msg-body')}, '#compose-body'];
+      const sels = [{json.dumps(row_sel + ' .msg-body p')}, {json.dumps('.float-shell .comment-msg-body')}, '#compose-body'];
       return sels.map(s => {{
         const el = document.querySelector(s);
         const cs = el && getComputedStyle(el);
@@ -17770,9 +17770,9 @@ class WiredBoardTests(unittest.TestCase):
           if theme == 'dark':
             # Check dark mode renders comment stack, expanded thread, and composer cleanly with zero console problems.
             self.assertEqual(c.eval("matchMedia('(prefers-color-scheme: dark)').matches"), True)
-            c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{dm_mid}\"] .comment-card .comment-toggle')", timeout=6)
-            self.board_click(c, f'#messages .msg[data-msg-id="{dm_mid}"] .comment-card .comment-toggle')
-            c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{dm_mid}\"] .comment-card.is-expanded .comment-reply-input')", timeout=6)
+            c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{dm_mid}\"] .comment-count')", timeout=6)
+            self.board_click(c, f'#messages .msg[data-msg-id="{dm_mid}"] .comment-count')
+            c.wait_for(f"!!document.querySelector('.float-shell .comment-card.is-expanded .comment-reply-input')", timeout=6)
             self._assert_desktop_comment_layout(c, dm_mid)
             self.assertTrue(c.eval("document.documentElement.scrollWidth <= innerWidth + 1"))
             self.assertEqual(c.console_problems(), [])
@@ -17814,41 +17814,43 @@ class WiredBoardTests(unittest.TestCase):
           }})()""")
 
           self.board_click(c, '#msg-menu [data-act="comment-selection"]')
-          c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{dm_mid}\"] .comment-draft-input')", timeout=4)
+          c.wait_for(f"!!document.querySelector('.float-shell .comment-draft-input')", timeout=4)
           c.eval(f"""(() => {{
-            const box = document.querySelector('#messages .msg[data-msg-id="{dm_mid}"] .comment-draft-input');
+            const box = document.querySelector('.float-shell .comment-draft-input');
             box.value = 'Clarify alpha bravo';
             box.dispatchEvent(new Event('input', {{ bubbles: true }}));
           }})()""")
-          self.board_click(c, f'#messages .msg[data-msg-id="{dm_mid}"] .comment-draft-box button[type="submit"]')
-          c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{dm_mid}\"] .comment-card[data-thread-id] .comment-reply-input')", timeout=6)
-          tid = int(c.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{dm_mid}\"] .comment-card').dataset.threadId"))
+          self.board_click(c, f'.float-shell .comment-draft-box button[type="submit"]')
+          c.wait_for(f"!!document.querySelector('.float-shell .comment-card[data-thread-id] .comment-reply-input')", timeout=6)
+          tid = int(c.eval(f"document.querySelector('.float-shell .comment-card').dataset.threadId"))
           self._assert_desktop_comment_layout(c, dm_mid)
 
           # Type unsent reply in .comment-reply-input, focus it, then push agent SSE reply!
           c.eval(f"""(() => {{
-            const ta = document.querySelector('#messages .msg[data-msg-id="{dm_mid}"] .comment-reply-input');
+            const ta = document.querySelector('.float-shell .comment-reply-input');
             ta.focus();
             ta.value = 'Unsent owner followup';
             ta.dispatchEvent(new Event('input', {{ bubbles: true }}));
           }})()""")
           dario.call('POST', f'/api/v1/comments/{tid}/messages', {'body': 'Dario agent response'})
-          c.wait_for(f"document.querySelectorAll('#messages .msg[data-msg-id=\"{dm_mid}\"] .comment-msg').length === 2", timeout=6)
-          self.assertEqual(c.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{dm_mid}\"] .comment-reply-input').value"), 'Unsent owner followup')
+          c.wait_for(f"document.querySelectorAll('.float-shell .comment-msg').length === 2", timeout=6)
+          self.assertEqual(c.eval(f"document.querySelector('.float-shell .comment-reply-input').value"), 'Unsent owner followup')
           self.assertEqual(c.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{dm_mid}\"] .md-q-input').value"), 'Keep my card draft')
 
-          # 6. Quote hover triggers active highlight; Tab inside comment textarea stays inside textarea (global Tab invariant)
-          self.board_click(c, f'#messages .msg[data-msg-id="{dm_mid}"] .comment-reply-input')
+          # 6. Tab cycles inside comment window (global Tab invariant)
+          self.board_click(c, f'.float-shell .comment-reply-input')
           self.press_tab(c)
-          self.assertTrue(c.eval("document.activeElement?.classList.contains('comment-reply-input') && document.getElementById('unread-menu').hidden"))
+          self.assertTrue(c.eval("document.activeElement?.closest('.float-shell') && document.getElementById('unread-menu').hidden"))
 
           # 7. Dismiss -> quiet '1 dismissed' disclosure -> Reopen
-          self.board_click(c, f'#messages .msg[data-msg-id="{dm_mid}"] .comment-dismiss-btn')
-          c.wait_for(f"!document.querySelector('#messages .msg[data-msg-id=\"{dm_mid}\"] .comment-card:not(.is-dismissed)') && document.querySelector('#messages .msg[data-msg-id=\"{dm_mid}\"] .comment-dismissed-toggle')?.textContent === '1 dismissed'", timeout=6)
-          self.board_click(c, f'#messages .msg[data-msg-id="{dm_mid}"] .comment-dismissed-toggle')
-          c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{dm_mid}\"] .comment-card.is-dismissed .comment-dismiss-btn')", timeout=4)
-          self.board_click(c, f'#messages .msg[data-msg-id="{dm_mid}"] .comment-card.is-dismissed .comment-dismiss-btn')
-          c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{dm_mid}\"] .comment-card:not(.is-dismissed)')", timeout=6)
+          self.board_click(c, f'.float-shell .comment-dismiss-btn')
+          c.wait_for(f"!document.querySelector('.float-shell .comment-card:not(.is-dismissed)') && document.querySelector('#messages .msg[data-msg-id=\"{dm_mid}\"] .comment-count')?.textContent === 'Dismissed (1)'", timeout=6)
+          self.board_click(c, f'#messages .msg[data-msg-id="{dm_mid}"] .comment-count')
+          self.board_click(c, '.float-shell summary')
+          self.board_click(c, '.float-shell details .comment-choice')
+          c.wait_for(f"!!document.querySelector('.float-shell .comment-card.is-dismissed .comment-dismiss-btn')", timeout=4)
+          self.board_click(c, f'.float-shell .comment-card.is-dismissed .comment-dismiss-btn')
+          c.wait_for(f"!!document.querySelector('.float-shell .comment-card:not(.is-dismissed)')", timeout=6)
 
           # 8. Off-tab SSE must NOT advance read cursor; Needs You comment click jumps back and marks read!
           board.owner.call('POST', f'/api/v1/conversations/{dm_cid}/read', {})
@@ -17867,7 +17869,7 @@ class WiredBoardTests(unittest.TestCase):
           self.assertGreaterEqual(dm_off['unread_comment_count'], 1, dm_off)
 
           self.board_click(c, f'#needs .needs-comment[data-thread-id="{tid}"]')
-          c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{dm_mid}\"] .comment-card.is-expanded .comment-msg[data-comment-msg-id=\"{bg_comment['id']}\"]')", timeout=6)
+          c.wait_for(f"!!document.querySelector('.float-shell .comment-card.is-expanded .comment-msg[data-comment-msg-id=\"{bg_comment['id']}\"]')", timeout=6)
 
           # 9. agent_agent read-only selection menu omits Comment... (still offers Copy)
           c.eval("""(() => {
@@ -17903,36 +17905,40 @@ class WiredBoardTests(unittest.TestCase):
     desk_geom = c.eval(f"""(() => {{
       const msg = document.querySelector('#messages .msg[data-msg-id="{msg_id}"]');
       const bubble = msg.querySelector(':scope > .bubble');
-      const stack = msg.querySelector(':scope > .comment-stack');
+      const stack = document.querySelector('.float-shell');
       const card = stack.querySelector('.comment-card.is-expanded');
       const toggle = card.querySelector('.comment-toggle');
       const dismiss = card.querySelector('.comment-dismiss-btn');
       return {{
-        gridCol: getComputedStyle(stack).gridColumnStart,
+        inline: !!msg.querySelector('.comment-stack'),
         bubble: bubble.getBoundingClientRect().toJSON(),
         stack: stack.getBoundingClientRect().toJSON(),
         toggle: toggle.getBoundingClientRect().toJSON(),
         dismiss: dismiss.getBoundingClientRect().toJSON(),
       }};
     }})()""")
-    self.assertEqual(desk_geom['gridCol'], '2', desk_geom)
+    self.assertFalse(desk_geom['inline'], desk_geom)
     self.assertGreaterEqual(desk_geom['bubble']['width'], 250, desk_geom)
-    self.assertLessEqual(abs(desk_geom['stack']['width'] - desk_geom['bubble']['width']), 2, desk_geom)
-    self.assertGreaterEqual(desk_geom['stack']['top'], desk_geom['bubble']['bottom'] - 1, desk_geom)
-    self.assertLessEqual(abs(desk_geom['stack']['left'] - desk_geom['bubble']['left']), 2, desk_geom)
+    self.assertEqual(desk_geom['stack']['width'], 380, desk_geom)
+    self.assertGreaterEqual(desk_geom['stack']['left'], 0, desk_geom)
     self.assertLessEqual(desk_geom['toggle']['right'], desk_geom['dismiss']['left'] + 1, desk_geom)
     t_mid = (desk_geom['toggle']['top'] + desk_geom['toggle']['bottom']) / 2
     d_mid = (desk_geom['dismiss']['top'] + desk_geom['dismiss']['bottom']) / 2
     self.assertLessEqual(abs(t_mid - d_mid), 2, desk_geom)
 
   def _assert_mobile_comment_layout(self, c, msg_id, vw, *, expect_avatar, expect_expanded, card_selector='.comment-card'):
+    row = f'#messages .msg[data-msg-id="{msg_id}"]'
+    self.assertFalse(c.eval(f"!!document.querySelector('{row} .comment-stack')"))
+    if not expect_expanded:
+      self.assertTrue(c.eval(f"!!document.querySelector('{row} .comment-count')"))
+      return
     geom = c.eval(f"""(() => {{
       const msg = document.querySelector('#messages .msg[data-msg-id="{msg_id}"]');
       if (!msg) return null;
       msg.scrollIntoView({{ block: 'center', behavior: 'instant' }});
       const bubble = msg.querySelector(':scope > .bubble');
       const avatar = msg.querySelector(':scope > .avatar, :scope > .msg-avatar-btn');
-      const stack = msg.querySelector(':scope > .comment-stack');
+      const stack = document.querySelector('.float-shell');
       const card = stack ? stack.querySelector({json.dumps(card_selector)}) : null;
       const head = card ? card.querySelector('.comment-card-head') : null;
       const toggle = head ? head.querySelector('.comment-toggle') : null;
@@ -17963,7 +17969,7 @@ class WiredBoardTests(unittest.TestCase):
     self.assertIsNotNone(geom, f'missing msg {msg_id}')
     self.assertEqual(geom['innerW'], vw, geom)
     self.assertLessEqual(geom['scrollW'], vw + 1, geom)
-    self.assertEqual(geom['stackGridCol'], '1', geom)
+    self.assertEqual(geom['stack']['width'], vw if vw < 640 else 380, geom)
     self.assertEqual(geom['headFlexWrap'], 'nowrap', geom)
     self.assertIsNotNone(geom['bubble'], geom)
     self.assertIsNotNone(geom['stack'], geom)
@@ -17972,12 +17978,9 @@ class WiredBoardTests(unittest.TestCase):
     self.assertIsNotNone(geom['toggle'], geom)
     self.assertIsNotNone(geom['dismiss'], geom)
     self.assertGreaterEqual(geom['bubble']['width'], 260, geom)
-    self.assertGreaterEqual(geom['stack']['top'], geom['bubble']['bottom'] - 1, geom)
-    self.assertLessEqual(abs(geom['stack']['left'] - geom['bubble']['left']), 2, geom)
     self.assertLessEqual(geom['stack']['right'], vw + 1, geom)
     if expect_avatar:
       self.assertIsNotNone(geom['avatar'], geom)
-      self.assertGreaterEqual(geom['stack']['top'], geom['avatar']['bottom'], geom)
     self.assertGreaterEqual(geom['toggle']['height'], 34, geom)
     self.assertGreaterEqual(geom['dismiss']['height'], 34, geom)
     self.assertLessEqual(geom['toggle']['right'], geom['dismiss']['left'] + 1, geom)
@@ -18054,21 +18057,21 @@ class WiredBoardTests(unittest.TestCase):
             ta.dispatchEvent(new Event('input', { bubbles: true }));
           })()""")
           self.board_click(c, '#comment-sheet-send')
-          c.wait_for(f"!document.getElementById('comment-sheet').open && !!document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .comment-card.is-expanded .comment-reply-input')", timeout=6)
-          tid = int(c.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .comment-card.is-expanded').dataset.threadId"))
+          c.wait_for(f"!document.getElementById('comment-sheet').open && !!document.querySelector('.float-shell .comment-card.is-expanded .comment-reply-input')", timeout=6)
+          tid = int(c.eval(f"document.querySelector('.float-shell .comment-card.is-expanded').dataset.threadId"))
           self._assert_mobile_comment_layout(
             c, mid, 390, expect_avatar=True, expect_expanded=True,
             card_selector=f'.comment-card[data-thread-id="{tid}"]',
           )
-          self.board_click(c, f'#messages .msg[data-msg-id="{mid}"] .comment-card[data-thread-id="{tid}"] .comment-toggle')
-          c.wait_for(f"!document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .comment-card[data-thread-id=\"{tid}\"]').classList.contains('is-expanded') && !!document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .comment-card[data-thread-id=\"{tid}\"] .comment-preview')", timeout=6)
+          self.board_click(c, '.float-shell .float-close')
+          c.wait_for("!document.querySelector('.float-shell')", timeout=6)
           self._assert_mobile_comment_layout(
             c, mid, 390, expect_avatar=True, expect_expanded=False,
             card_selector=f'.comment-card[data-thread-id="{tid}"]',
           )
           self._assert_mobile_comment_layout(c, mine_mid, 390, expect_avatar=False, expect_expanded=False)
-          self.board_click(c, f'#messages .msg[data-msg-id="{mine_mid}"] .comment-card .comment-toggle')
-          c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{mine_mid}\"] .comment-card.is-expanded .comment-reply-input')", timeout=6)
+          self.board_click(c, f'#messages .msg[data-msg-id="{mine_mid}"] .comment-count')
+          c.wait_for(f"!!document.querySelector('.float-shell .comment-card.is-expanded .comment-reply-input')", timeout=6)
           self._assert_mobile_comment_layout(
             c, mine_mid, 390, expect_avatar=False, expect_expanded=True,
             card_selector='.comment-card.is-expanded',
@@ -18082,20 +18085,23 @@ class WiredBoardTests(unittest.TestCase):
           c640.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
           qa_shots._start(c640, self.proxy.base)
           c640.eval("__qa.open('Dario')")
-          c640.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .comment-card .comment-toggle')", timeout=8)
+          c640.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .comment-count')", timeout=8)
           self._assert_mobile_comment_layout(
             c640, mid, 640, expect_avatar=True, expect_expanded=False,
             card_selector=f'.comment-card[data-thread-id="{tid}"]',
           )
-          self.board_click(c640, f'#messages .msg[data-msg-id="{mid}"] .comment-card[data-thread-id="{tid}"] .comment-toggle')
-          c640.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .comment-card[data-thread-id=\"{tid}\"].is-expanded .comment-reply-input')", timeout=6)
+          self.board_click(c640, f'#messages .msg[data-msg-id="{mid}"] .comment-count')
+          if c640.eval("!!document.querySelector('.float-shell .comment-choice')"):
+            self.board_click(c640, '.float-shell .comment-choice:last-child')
+          c640.wait_for(f"!!document.querySelector('.float-shell .comment-card[data-thread-id=\"{tid}\"].is-expanded .comment-reply-input')", timeout=6)
           self._assert_mobile_comment_layout(
             c640, mid, 640, expect_avatar=True, expect_expanded=True,
             card_selector=f'.comment-card[data-thread-id="{tid}"]',
           )
+          self.board_click(c640, '.float-shell .float-close')
           self._assert_mobile_comment_layout(c640, mine_mid, 640, expect_avatar=False, expect_expanded=False)
-          self.board_click(c640, f'#messages .msg[data-msg-id="{mine_mid}"] .comment-card .comment-toggle')
-          c640.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{mine_mid}\"] .comment-card.is-expanded .comment-reply-input')", timeout=6)
+          self.board_click(c640, f'#messages .msg[data-msg-id="{mine_mid}"] .comment-count')
+          c640.wait_for(f"!!document.querySelector('.float-shell .comment-card.is-expanded .comment-reply-input')", timeout=6)
           self._assert_mobile_comment_layout(
             c640, mine_mid, 640, expect_avatar=False, expect_expanded=True,
             card_selector='.comment-card.is-expanded',
@@ -18600,10 +18606,10 @@ class WiredBoardTests(unittest.TestCase):
       c.send('Input.dispatchMouseEvent', {'type': kind, 'x': sel_xy[0], 'y': sel_xy[1], 'button': 'right', 'clickCount': 1})
     c.wait_for("!document.getElementById('msg-menu').hidden", timeout=4)
     self.board_click(c, '#msg-menu [data-act="comment-selection"]')
-    c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{pmid}\"] .comment-draft-input')", timeout=4)
+    c.wait_for(f"!!document.querySelector('.float-shell .comment-draft-input')", timeout=4)
 
     draft_init = c.eval(f"""(() => {{
-      const ta = document.querySelector('#messages .msg[data-msg-id="{pmid}"] .comment-draft-input');
+      const ta = document.querySelector('.float-shell .comment-draft-input');
       const cs = getComputedStyle(ta);
       return {{ rows: ta.rows, resize: cs.resize, overflowY: cs.overflowY, h: ta.getBoundingClientRect().height }};
     }})()""")
@@ -18612,15 +18618,15 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(draft_init['overflowY'], 'hidden', draft_init)
     self.assertTrue(34 <= draft_init['h'] <= 44, draft_init)
 
-    # Plain Enter adds newline & grows line by line
-    self.board_click(c, f'#messages .msg[data-msg-id="{pmid}"] .comment-draft-input')
+    # Enter adds newline & grows line by line
+    self.board_click(c, f'.float-shell .comment-draft-input')
     c.send('Input.insertText', {'text': 'Line 1'})
     self.press(c, 'Enter', 'Enter', 13, '\r')
     c.send('Input.insertText', {'text': 'Line 2'})
     self.press(c, 'Enter', 'Enter', 13, '\r')
     c.send('Input.insertText', {'text': 'Line 3'})
     draft_multi = c.eval(f"""(() => {{
-      const ta = document.querySelector('#messages .msg[data-msg-id="{pmid}"] .comment-draft-input');
+      const ta = document.querySelector('.float-shell .comment-draft-input');
       return {{ val: ta.value, h: ta.getBoundingClientRect().height, overflowY: ta.style.overflowY }};
     }})()""")
     self.assertEqual(draft_multi['val'], 'Line 1\nLine 2\nLine 3')
@@ -18629,12 +18635,12 @@ class WiredBoardTests(unittest.TestCase):
 
     # Overflowing many lines caps <= 180px and enables vertical scrollbar
     c.eval(f"""(() => {{
-      const ta = document.querySelector('#messages .msg[data-msg-id="{pmid}"] .comment-draft-input');
+      const ta = document.querySelector('.float-shell .comment-draft-input');
       ta.value = Array.from({{ length: 18 }}, (_, i) => 'Cap line ' + (i + 1)).join('\\n');
       ta.dispatchEvent(new Event('input', {{ bubbles: true }}));
     }})()""")
     draft_capped = c.eval(f"""(() => {{
-      const ta = document.querySelector('#messages .msg[data-msg-id="{pmid}"] .comment-draft-input');
+      const ta = document.querySelector('.float-shell .comment-draft-input');
       return {{ h: ta.getBoundingClientRect().height, overflowY: ta.style.overflowY, scrollH: ta.scrollHeight, clientH: ta.clientHeight }};
     }})()""")
     self.assertLessEqual(draft_capped['h'], 182, draft_capped)
@@ -18643,16 +18649,16 @@ class WiredBoardTests(unittest.TestCase):
 
     # Submit via Ctrl+Enter
     self.board_key(c, 'Enter', 13, modifiers=2)
-    c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{pmid}\"] .comment-card[data-thread-id] .comment-reply-input')", timeout=6)
-    tid = int(c.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{pmid}\"] .comment-card').dataset.threadId"))
+    c.wait_for(f"!!document.querySelector('.float-shell .comment-card[data-thread-id] .comment-reply-input')", timeout=6)
+    tid = int(c.eval(f"document.querySelector('.float-shell .comment-card').dataset.threadId"))
 
     # Dario agent and Guest Alice reply in the same thread
     dario.call('POST', f'/api/v1/comments/{tid}/messages', {'body': 'Dario inspected selection.'})
     alice_cli.call('POST', f'/api/v1/comments/{tid}/messages', {'body': 'Alice guest note.'})
-    c.wait_for(f"document.querySelectorAll('#messages .msg[data-msg-id=\"{pmid}\"] .comment-msg').length === 3", timeout=8)
+    c.wait_for(f"document.querySelectorAll('.float-shell .comment-msg').length === 3", timeout=8)
 
     # Verify Owner, Agent, and Guest avatars in .comment-msg-head
-    heads = c.eval(f"""Array.from(document.querySelectorAll('#messages .msg[data-msg-id="{pmid}"] .comment-msg-head')).map(h => {{
+    heads = c.eval(f"""Array.from(document.querySelectorAll('.float-shell .comment-msg-head')).map(h => {{
       const first = h.firstElementChild;
       const cs = first ? getComputedStyle(first) : null;
       return {{
@@ -18687,7 +18693,7 @@ class WiredBoardTests(unittest.TestCase):
     self.assertTrue(heads[2]['hasGuestPill'])
 
     # Reply textarea auto-grow via Enter, preserve draft across live principal avatar update, then shrink on Ctrl+Enter
-    reply_sel = f'#messages .msg[data-msg-id="{pmid}"] .comment-reply-input'
+    reply_sel = f'.float-shell .comment-reply-input'
     reply_init = c.eval(f"(() => {{ const ta = document.querySelector({json.dumps(reply_sel)}); return {{ rows: ta.rows, resize: getComputedStyle(ta).resize, h: ta.getBoundingClientRect().height, oy: getComputedStyle(ta).overflowY }}; }})()")
     self.assertEqual(reply_init['rows'], 1)
     self.assertEqual(reply_init['resize'], 'none')
@@ -18703,13 +18709,13 @@ class WiredBoardTests(unittest.TestCase):
 
     # Live principal update on Dario updates open comment avatar glyph to 'ϟ' while keeping unsent draft & height
     board.owner.call('PATCH', f'/api/v1/admin/principals/{dario_pid}', {'avatar': {'icon': 'bolt', 'color': 'rose'}})
-    c.wait_for(f"document.querySelectorAll('#messages .msg[data-msg-id=\"{pmid}\"] .comment-msg-head')[1]?.textContent.includes('\u03df')", timeout=8)
+    c.wait_for(f"document.querySelectorAll('.float-shell .comment-msg-head')[1]?.textContent.includes('\u03df')", timeout=8)
     self.assertEqual(c.eval(f"document.querySelector({json.dumps(reply_sel)}).value"), 'Reply 1\nReply 2\nReply 3')
     self.assertGreater(c.eval(f"document.querySelector({json.dumps(reply_sel)}).getBoundingClientRect().height"), reply_init['h'] + 20)
 
     # Ctrl+Enter submits reply and shrinks textarea back to 1-line hidden overflow
     self.board_key(c, 'Enter', 13, modifiers=2)
-    c.wait_for(f"document.querySelectorAll('#messages .msg[data-msg-id=\"{pmid}\"] .comment-msg').length === 4", timeout=6)
+    c.wait_for(f"document.querySelectorAll('.float-shell .comment-msg').length === 4", timeout=6)
     reply_reset = c.eval(f"(() => {{ const ta = document.querySelector({json.dumps(reply_sel)}); return {{ v: ta.value, h: ta.getBoundingClientRect().height, oy: getComputedStyle(ta).overflowY }}; }})()")
     self.assertEqual(reply_reset['v'], '')
     self.assertEqual(reply_reset['oy'], 'hidden')
@@ -18727,10 +18733,10 @@ class WiredBoardTests(unittest.TestCase):
     self.board_signin(cg, 'alice')
     cg.wait_for(f"!!document.querySelector('.conv-row[data-conv-id=\"{board.project_conv}\"]')", timeout=8)
     self.board_click(cg, f'.conv-row[data-conv-id="{board.project_conv}"] .conv-main')
-    cg.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{pmid}\"] .comment-card .comment-toggle')", timeout=8)
-    self.board_click(cg, f'#messages .msg[data-msg-id="{pmid}"] .comment-card .comment-toggle')
-    cg.wait_for(f"document.querySelectorAll('#messages .msg[data-msg-id=\"{pmid}\"] .comment-msg-head .avatar.avatar-xs').length === 4", timeout=6)
-    guest_heads = cg.eval(f"""Array.from(document.querySelectorAll('#messages .msg[data-msg-id="{pmid}"] .comment-msg-head')).map(h => ({{
+    cg.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{pmid}\"] .comment-count')", timeout=8)
+    self.board_click(cg, f'#messages .msg[data-msg-id="{pmid}"] .comment-count')
+    cg.wait_for(f"document.querySelectorAll('.float-shell .comment-msg-head .avatar.avatar-xs').length === 4", timeout=6)
+    guest_heads = cg.eval(f"""Array.from(document.querySelectorAll('.float-shell .comment-msg-head')).map(h => ({{
       strong: h.querySelector('strong')?.textContent || '',
       hasAvatar: !!h.firstElementChild?.classList.contains('avatar-xs'),
       text: h.querySelector('.avatar-text')?.dataset?.glyph || h.querySelector('.avatar-text')?.textContent || '',
@@ -18793,11 +18799,11 @@ class WiredBoardTests(unittest.TestCase):
           self.assertGreater(s_cap['sh'], s_cap['ch'], s_cap)
           self.assertEqual(s_cap['oy'], 'auto', s_cap)
           self.assertTrue(cm.eval("document.documentElement.scrollWidth <= 391"))
-          self.board_click(cm, '#comment-sheet-cancel')
+          self.board_key(cm, 'Escape', 27)
           cm.wait_for("!document.getElementById('comment-sheet').open", timeout=4)
 
-          self.board_click(cm, f'#messages .msg[data-msg-id="{pmid}"] .comment-card[data-thread-id="{tid}"] .comment-toggle')
-          cm.wait_for(f"document.querySelectorAll('#messages .msg[data-msg-id=\"{pmid}\"] .comment-card[data-thread-id=\"{tid}\"].is-expanded .comment-msg-head .avatar.avatar-xs').length === 4", timeout=6)
+          self.board_click(cm, f'#messages .msg[data-msg-id="{pmid}"] .comment-count')
+          cm.wait_for(f"document.querySelectorAll('.float-shell .comment-card[data-thread-id=\"{tid}\"].is-expanded .comment-msg-head .avatar.avatar-xs').length === 4", timeout=6)
           self._assert_mobile_comment_layout(
             cm, pmid, 390, expect_avatar=True, expect_expanded=True,
             card_selector=f'.comment-card[data-thread-id="{tid}"]',
@@ -20624,15 +20630,12 @@ class WiredBoardTests(unittest.TestCase):
         )
         c.eval("__qa.bottom()")
 
-        # Item 1: Collapsed card has quoted truncated chip; expanded card has 0 .comment-quote-banner & full 3-line header.
-        collapsed_quote = c.eval(
-          f"document.querySelector('#messages .msg[data-msg-id=\"{dm_cite_msg['id']}\"] .comment-quote-chip')?.textContent"
-        )
-        self.assertTrue(collapsed_quote.startswith('"') and collapsed_quote.endswith('"'), collapsed_quote)
-        self.board_click(c, f'#messages .msg[data-msg-id="{dm_cite_msg["id"]}"] .comment-card .comment-toggle')
-        c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{dm_cite_msg['id']}\"] .comment-card.is-expanded .comment-reply-input')", timeout=6)
+        # A single footer badge opens the expanded quote in the window.
+        self.assertFalse(c.eval("!!document.querySelector('#messages .comment-card')"))
+        self.board_click(c, f'#messages .msg[data-msg-id="{dm_cite_msg["id"]}"] .comment-count')
+        c.wait_for(f"!!document.querySelector('.float-shell .comment-card.is-expanded .comment-reply-input')", timeout=6)
         exp_state = c.eval(f"""(() => {{
-          const card = document.querySelector('#messages .msg[data-msg-id="{dm_cite_msg['id']}"] .comment-card.is-expanded');
+          const card = document.querySelector('.float-shell .comment-card.is-expanded');
           const chip = card.querySelector('.comment-quote-chip');
           const cs = getComputedStyle(chip);
           return {{
@@ -20644,7 +20647,7 @@ class WiredBoardTests(unittest.TestCase):
           }};
         }})()""")
         self.assertEqual(exp_state['banners'], 0, exp_state)
-        self.assertEqual(exp_state['text'], dm_long_quote, exp_state)
+        self.assertEqual(exp_state['text'], dm_long_quote + ' · unanchored', exp_state)
         self.assertEqual(exp_state['tip'], dm_long_quote, exp_state)
         self.assertTrue(exp_state['fullTip'] and exp_state['borderLeft'] == '3px', exp_state)
 
@@ -20664,6 +20667,7 @@ class WiredBoardTests(unittest.TestCase):
         self.assertTrue(chip_info['hasIcon'] and chip_info['arrows'] == 0, chip_info)
         self.assertIn('train_loss_curve_v3.png', chip_info['tip'])
         self.assertIn(f'Attachment #{dm_att}', chip_info['tip'])
+        self.board_click(c, '.float-shell .float-close')
         self.board_click(c, f'#messages .msg[data-msg-id="{dm_cite_msg["id"]}"] .md-att-ref[data-att-id="{dm_att}"]')
         c.wait_for("!!document.querySelector('#imgpop-dialog[open]')", timeout=4)
         self.board_key(c, 'Escape', 27)
@@ -20683,9 +20687,9 @@ class WiredBoardTests(unittest.TestCase):
             c.send('Input.dispatchMouseEvent', {'type': kind, 'x': sel_xy[0], 'y': sel_xy[1], 'button': 'right', 'clickCount': 1})
           c.wait_for("!document.getElementById('msg-menu').hidden", timeout=4)
           self.board_click(c, '#msg-menu [data-act="comment-selection"]')
-          c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{dm_img_msg['id']}\"] .comment-draft-box .comment-quote-banner')", timeout=4)
-          self.board_click(c, f'#messages .msg[data-msg-id="{dm_img_msg["id"]}"] .comment-draft-box button.quiet')
-          c.wait_for(f"!document.querySelector('#messages .msg[data-msg-id=\"{dm_img_msg['id']}\"] .comment-draft-box')", timeout=4)
+          c.wait_for(f"!!document.querySelector('.float-shell .comment-draft-box .comment-quote-banner')", timeout=4)
+          self.board_click(c, f'.float-shell .comment-draft-box button.quiet')
+          c.wait_for(f"!document.querySelector('.float-shell .comment-draft-box')", timeout=4)
 
           # Posted thumbnail Shift+right-click preserves browser native menu; normal right-click opens #msg-menu.is-attach-menu
           c.eval("window.__shiftCtx = null; window.addEventListener('contextmenu', e => { window.__shiftCtx = { defaultPrevented: e.defaultPrevented, shiftKey: e.shiftKey }; }, { once: true });")
@@ -20738,13 +20742,14 @@ class WiredBoardTests(unittest.TestCase):
           expected_ref = f'[Attachment #{dm_att}: train_loss_curve_v3.png]'
           c.wait_for(f"navigator.clipboard.readText().then(t => t === {json.dumps(expected_ref)})", timeout=4)
 
+          self.board_click(c, f'#messages .msg[data-msg-id="{dm_cite_msg["id"]}"] .comment-count')
           # Chip Shift+F10 opens menu & Insert reference inserts into active comment reply input, and later into #compose-body
-          c.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{dm_cite_msg['id']}\"] .comment-reply-input').focus()")
+          c.eval(f"document.querySelector('.float-shell .comment-reply-input').focus()")
           c.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{dm_cite_msg['id']}\"] .md-att-ref[data-att-id=\"{dm_att}\"]').focus()")
           self.board_key(c, 'F10', 121, modifiers=8)
           c.wait_for("!document.getElementById('msg-menu').hidden && document.getElementById('msg-menu').classList.contains('is-attach-menu')", timeout=4)
           self.board_click(c, '#msg-menu [data-act="attach-insert"]')
-          c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{dm_cite_msg['id']}\"] .comment-reply-input').value.includes({json.dumps(expected_ref)})", timeout=4)
+          c.wait_for(f"document.querySelector('.float-shell .comment-reply-input').value.includes({json.dumps(expected_ref)})", timeout=4)
 
           c.eval("document.getElementById('compose-body').focus(); document.getElementById('compose-body').value = 'Prefix ';")
           self.board_click(c, f'#messages .msg[data-msg-id="{dm_cite_msg["id"]}"] .md-att-ref[data-att-id="{dm_att}"]', button='right')
@@ -20788,11 +20793,13 @@ class WiredBoardTests(unittest.TestCase):
 
         # Item 3: Group task comment renders per-recipient .dlv pills + Cancel reloads cleanly; agent_agent renders .dlv pill & hides Insert
         c.eval(f"openConv({board.task_conv}, {{user: true}})")
-        c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{task_parent['id']}\"] .comment-card[data-thread-id=\"{task_tid}\"] .comment-toggle')", timeout=8)
-        self.board_click(c, f'#messages .msg[data-msg-id="{task_parent["id"]}"] .comment-card[data-thread-id="{task_tid}"] .comment-toggle')
-        c.wait_for(f"!!document.querySelector('#messages .comment-msg[data-comment-msg-id=\"{task_cm_id}\"] .comment-msg-status .dlv')", timeout=6)
+        c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{task_parent['id']}\"] .comment-count')", timeout=8)
+        self.board_click(c, f'#messages .msg[data-msg-id="{task_parent["id"]}"] .comment-count')
+        if theme == 'dark':
+          self.board_click(c, '.float-shell .comment-choice:last-child')
+        c.wait_for(f"!!document.querySelector('.float-shell .comment-msg[data-comment-msg-id=\"{task_cm_id}\"] .comment-msg-status .dlv')", timeout=6)
         dlv_info = c.eval(f"""(() => {{
-          const st = document.querySelector('#messages .comment-msg[data-comment-msg-id="{task_cm_id}"] .comment-msg-status');
+          const st = document.querySelector('.float-shell .comment-msg[data-comment-msg-id="{task_cm_id}"] .comment-msg-status');
           const pills = [...st.querySelectorAll('.dlv')].map(p => [p.dataset.handle, p.dataset.state, p.textContent]);
           const btns = [...st.querySelectorAll('button.quiet')].map(b => b.textContent);
           return {{ text: st.textContent, pills, btns }};
@@ -20801,13 +20808,13 @@ class WiredBoardTests(unittest.TestCase):
         self.assertEqual([(h, s) for h, s, _t in dlv_info['pills']], [('gem', 'waiting'), ('dario', 'waiting')], dlv_info)
         if theme == 'light':
           self.assertIn('Cancel', dlv_info['btns'], dlv_info)
-          self.board_click(c, f'#messages .comment-msg[data-comment-msg-id="{task_cm_id}"] .comment-msg-status button.quiet')
+          self.board_click(c, f'.float-shell .comment-msg[data-comment-msg-id="{task_cm_id}"] .comment-msg-status button.quiet')
           c.wait_for(
-            f"[...document.querySelectorAll('#messages .comment-msg[data-comment-msg-id=\"{task_cm_id}\"] .comment-msg-status .dlv')].every(p => p.dataset.state === 'cancelled')",
+            f"[...document.querySelectorAll('.float-shell .comment-msg[data-comment-msg-id=\"{task_cm_id}\"] .comment-msg-status .dlv')].every(p => p.dataset.state === 'cancelled')",
             timeout=6,
           )
           self.assertEqual(
-            c.eval(f"document.querySelectorAll('#messages .comment-msg[data-comment-msg-id=\"{task_cm_id}\"] .comment-msg-status button.quiet').length"),
+            c.eval(f"document.querySelectorAll('.float-shell .comment-msg[data-comment-msg-id=\"{task_cm_id}\"] .comment-msg-status button.quiet').length"),
             0,
           )
 

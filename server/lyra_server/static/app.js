@@ -36,9 +36,9 @@ function initCommentsUI() {
     hasModalOpen: () => anyDialogOpen() || !!(commentsUI && commentsUI.isSheetOpen()),
     formatTime: (ts) => shortTime(ts),
     mentionQuery: (val, pos) => B.mentionQuery(val, pos),
-    mentionCandidates: (q) => inGroup() ? groupMentions(q) : [],
-    renderMarkdown: (text, cm) => renderBody(text, {
-      mentions: cm && cm.mentions && inGroup() ? memberHandles().filter((h) => cm.mentions.includes(h)) : null,
+    mentionCandidates: q => B.mentionCandidates([], q, Infinity, { humans: groupHumans(S.conv) }),
+    renderMarkdown: (text, cm, mentions) => renderBody(text, {
+      mentions,
       onJumpMessage: (id, ev) => handleMessageRefClick(id, ev),
       ...chipCtx(),
       onOpenAttachment: openAttachmentCitation,
@@ -1618,7 +1618,7 @@ function showLogin(ended = false, error) {
   resetRefTipCaches();
   closeRefChoiceMenu(false);
   hashChips.reset();
-  if (commentsUI) commentsUI.resetConv();
+  if (commentsUI) commentsUI.resetConv(true);
   if (pinsUI) pinsUI.reset();
   S.pinsCache.clear();
   S.pinsSeq += 1;
@@ -2005,7 +2005,7 @@ function currentTab() {
 function setTab(tab, readThread = false) {
   if (isGuest() && !['chats','projects'].includes(tab)) return;
   if (tab !== 'chats' && pinsUI) pinsUI.closePopover(false);
-  if (tab !== 'chats') closeWorkPop();
+  if (tab !== 'chats') { closeWorkPop(); commentsUI?.hide(); }
   if (tab !== 'chats') {                          // the comment pill speaks for a chat selection, Home's or a joined one
     liveMenuReq++;
     widgetsUI?.leave();                            // Task #356 R3: no widget floats or stays in full view over another tab
@@ -3404,6 +3404,7 @@ function onEvent(type, ev) {
       }
       break;
     case 'project': {
+      commentsUI?.invalidate();
       if (typeof memberProjectRevision !== 'undefined') memberProjectRevision++;
       const thMatch = TH.taskId != null && $('task-history-dialog').open && d.task_id === TH.taskId;
       invalidate({ board: true, convs: true, taskHistory: syncing && thMatch });
@@ -3411,7 +3412,7 @@ function onEvent(type, ev) {
       if (!syncing) window.historyEvent?.(d);
       break;
     }
-    case 'conversation': invalidate({ convs: true }); widgetsUI?.refreshStaged?.(); widgetsUI?.onArchiveChange?.(); break;
+    case 'conversation': commentsUI?.invalidate(); invalidate({ convs: true }); widgetsUI?.refreshStaged?.(); widgetsUI?.onArchiveChange?.(); break;
     case 'guest_scope':
       if (typeof refreshDrawerGuests === 'function') refreshDrawerGuests();
       invalidate({ convsFull: true, people: true });
@@ -3420,6 +3421,7 @@ function onEvent(type, ev) {
       if (!isGuest() && currentTab() === 'guests' && window.LyraGuestAdmin) window.LyraGuestAdmin.refresh();
       break;
     case 'principal': {
+      commentsUI?.invalidate();
       clearRefTipMemoryCache();
   if (typeof invalidateProjectMemory === 'function') invalidateProjectMemory();
       window.invalidateOrgNotebooks?.();
@@ -11121,22 +11123,12 @@ function thumb(image, opts) {
   return img;
 }
 
-// A re-render (any refresh) must not steal focus from a question card or inline comment input.
+// A re-render (any refresh) must not steal focus from a question card during updates.
 function focusMark(box) {
   const ae = document.activeElement;
   if (!ae || !box.contains(ae)) return null;
   const host = ae.closest('.msg[data-msg-id]');
   if (!host) return null;
-  if (ae.matches('.comment-reply-input')) {
-    const tid = ae.closest('.comment-card[data-thread-id]')?.dataset.threadId;
-    if (!tid) return null;
-    return { mid: host.getAttribute('data-msg-id'), commentKind: 'reply', tid,
-      start: typeof ae.selectionStart === 'number' ? ae.selectionStart : null, end: ae.selectionEnd, direction: ae.selectionDirection };
-  }
-  if (ae.matches('.comment-draft-input')) {
-    return { mid: host.getAttribute('data-msg-id'), commentKind: 'draft',
-      start: typeof ae.selectionStart === 'number' ? ae.selectionStart : null, end: ae.selectionEnd, direction: ae.selectionDirection };
-  }
   const card = ae.closest('.md-q');
   if (!card) return null;
   if (ae === card) return { mid: host.getAttribute('data-msg-id'), qi: card.getAttribute('data-q-index'), card: true };
@@ -11148,15 +11140,8 @@ function focusMark(box) {
 function focusRestore(box, mark) {
   if (!mark) return;
   const msgSel = `.msg[data-msg-id="${CSS.escape(mark.mid)}"]`;
-  let el = null;
-  if (mark.commentKind === 'reply') {
-    el = box.querySelector(`${msgSel} .comment-card[data-thread-id="${CSS.escape(String(mark.tid))}"] .comment-reply-input`);
-  } else if (mark.commentKind === 'draft') {
-    el = box.querySelector(`${msgSel} .comment-draft-input`);
-  } else {
-    const cardSel = `${msgSel} .md-q[data-q-index="${CSS.escape(String(mark.qi))}"]`;
-    el = mark.card ? box.querySelector(cardSel) : box.querySelector(`${cardSel} [data-focus="${CSS.escape(mark.key)}"]`);
-  }
+  const cardSel = `${msgSel} .md-q[data-q-index="${CSS.escape(String(mark.qi))}"]`;
+  const el = mark.card ? box.querySelector(cardSel) : box.querySelector(`${cardSel} [data-focus="${CSS.escape(mark.key)}"]`);
   if (!el || el.disabled || el.hidden) return;
   el.focus({ preventScroll: true });
   if (mark.start != null && el.setSelectionRange) { try { el.setSelectionRange(mark.start, mark.end, mark.direction); } catch (_e) { /* ignore */ } }

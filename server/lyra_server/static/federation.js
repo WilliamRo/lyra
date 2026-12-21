@@ -1087,6 +1087,7 @@
       }
     } else if (kind === 'workspace' || kind === 'conversation' || kind === 'project') {
       if (kind === 'workspace') refreshOrgMe(session);
+      if (extComments?.session === session) extComments.ui.invalidate();
       debounceRefreshOrgData(session, true);
       if (activeThread && activeThread.orgId === session.org.id && data.conversation_id === activeThread.convId) {
         refreshOpenThread(session, activeThread.convId, kind === 'workspace');
@@ -5706,7 +5707,7 @@
     };
     var api = extCommentsApi(session);
     var ui = root.LyraComments.create({
-      api: api,
+      api: api, scope: session.org.id, composer: () => listEl()?.parentElement?.querySelector('form'),
       passiveRead: function (path, passive) { return passive ? path + (path.indexOf('?') >= 0 ? '&' : '?') + 'passive=1' : path; },
       threadReadable: function () { return isMountedThread(session, convId) && !root.document.hidden; },
       getConv: function () { return isMountedThread(session, convId) ? findOrgConv(session, convId) : null; },
@@ -5733,13 +5734,13 @@
         var st = ensureConvState(key);
         var needle = String(q || '').toLowerCase();
         return remoteHandlesForConv(cur, st.messages || []).filter(function (p) {
-          return p && p.handle && (String(p.handle).toLowerCase().indexOf(needle) === 0
+          return p && p.kind !== 'agent' && p.handle && (String(p.handle).toLowerCase().indexOf(needle) === 0
             || String(p.display_name || '').toLowerCase().indexOf(needle) !== -1);
         }).slice(0, 8);
       },
-      renderMarkdown: function (text) {
+      renderMarkdown: function (text, cm, mentions) {
         return host && host.renderMarkdown
-          ? host.renderMarkdown(text || '', { onJumpMessage: function (id) { jumpRemoteMessage(session, id); } })
+          ? host.renderMarkdown(text || '', { mentions: mentions, onJumpMessage: function (id) { jumpRemoteMessage(session, id); } })
           : el('p', { text: String(text || '') });
       },
       renderDeliveries: function () { return null; },       // a guest sees no delivery details
@@ -5768,7 +5769,7 @@
     return ui;
   }
 
-  // Every row of the open chat takes its comment stack (rows kept across renders are patched in place).
+  // Every row of the open chat takes its comment count (rows kept across renders are patched in place).
   function syncExtComments(box, session, conv, key) {
     var ui = extCommentsUi(session, conv.id);
     if (!ui) return;
@@ -5783,7 +5784,7 @@
     ui.syncVisibleThreads();
   }
 
-  // Loads Home's comments code once for a chat whose org supports comments, then draws the stacks. When the code
+  // Loads Home's comments code once for a chat whose org supports comments, then draws the counts. When the code
   // arrives later, the controller is mounted on the chat already on screen (same chat, same sign-in); the thread
   // is never drawn again for it, so nothing typed in its message box is touched (Task #353 R2, #3077).
   function ensureExtComments(box, session, conv, key) {
@@ -6430,7 +6431,7 @@
     var listNode = box.querySelector('.ext-msg-list');
     var scrollerNode = box.querySelector('.ext-thread-scroll');
     if (o.jumpMid) st.jump = { id: Number(o.jumpMid), at: Date.now(), cardIndex: null };
-    // Task #353: the chat's comments controller exists before rows are drawn, so new rows get their stacks.
+    // Task #353: the chat's comments controller exists before rows are drawn, so new rows get their counts.
     if (root.LyraComments && extCommentsSupported(session)) extCommentsFor(session, conv, key);
     if (listNode) patchMessageListDom(listNode, session, conv, st);
     if (listNode) ensureExtComments(box, session, conv, key);

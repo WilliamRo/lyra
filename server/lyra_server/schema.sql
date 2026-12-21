@@ -708,8 +708,23 @@ CREATE TABLE IF NOT EXISTS comment_threads (
   dismissed_at REAL,
   dismissed_by INTEGER REFERENCES principals(id),
   created_at REAL NOT NULL,
-  updated_at REAL NOT NULL
+  updated_at REAL NOT NULL,
+  highlight_color TEXT NOT NULL DEFAULT 'amber' CHECK (highlight_color IN ('amber','peach','rose','lilac','sky','mint')),
+  quote_prefix TEXT CHECK (length(quote_prefix)<=32),
+  quote_suffix TEXT CHECK (length(quote_suffix)<=32),
+  quote_occurrence INTEGER CHECK (quote_occurrence>=0),
+  parent_body_sha TEXT
 );
+-- Comment grants begin
+CREATE TABLE IF NOT EXISTS comment_thread_participants (
+  thread_id INTEGER NOT NULL REFERENCES comment_threads(id) ON DELETE CASCADE,
+  principal_id INTEGER NOT NULL REFERENCES principals(id),
+  via TEXT NOT NULL CHECK (via='mention'),
+  granted_by INTEGER NOT NULL REFERENCES principals(id),
+  granted_at REAL NOT NULL,
+  PRIMARY KEY(thread_id, principal_id)
+);
+-- Comment grants end
 CREATE INDEX IF NOT EXISTS ix_comment_threads_parent ON comment_threads(parent_message_id, id);
 CREATE INDEX IF NOT EXISTS ix_comment_threads_conv ON comment_threads(conversation_id, parent_message_id, id);
 

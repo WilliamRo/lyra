@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlsplit
 SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
-MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js', 'compact-runs.js']
+MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'float-shell.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js', 'compact-runs.js']
 SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js', 'scroll-spy.js',
                      'projects-ui.js', 'avatar-editor.js', 'signin-prompt.js', 'quick-switcher.js', 'widgets.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
@@ -213,7 +213,7 @@ class StaticHygieneTests(unittest.TestCase):
     for deferred in ('/static/worldmap.js', '/static/vendor/katex/katex.min.js', '/static/guest-admin.js',
                      '/static/work-inspector.js', '/static/agent-memory.js', '/static/task-timeline.js',
                      '/static/task-gantt.js', '/static/memory-notebook.js', '/static/connect-prompt.js',
-                     '/static/members.js', '/static/imgpop.js', '/static/comments.js',
+                     '/static/members.js', '/static/imgpop.js', '/static/float-shell.js', '/static/comments.js',
                      '/static/memory-citations.js', '/static/task-load.js', '/static/pins.js',
                      '/static/longpress.js', '/static/senate.js', '/static/roster-reorder.js',
                      '/static/viewport-zoom.js', '/static/viewport-zoom.css', '/static/work-pop.js', '/static/agent-menu.js',
@@ -301,6 +301,7 @@ class StaticHygieneTests(unittest.TestCase):
       ('federation.js', 'pins.js'): {'LyraPins'},
       # Task #353: a joined chat's comments controller is made only after host.ensureComments() loaded the bundle.
       ('federation.js', 'comments.js'): {'LyraComments'},
+      ('comments.js', 'float-shell.js'): {'LyraFloatShell'},
       ('projects-ui.js', 'guest-admin.js'): {'LyraGuestAdmin'},  # optional, falls back to the Guests tab
       ('projects-ui.js', 'task-watchdog.js'): {'LyraTaskWatchdog'},  # after load('task-watchdog')
       # ensureMembers loads both files before the editor opens. Reverse reads require an open editor.

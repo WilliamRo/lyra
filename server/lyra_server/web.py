@@ -2273,6 +2273,11 @@ def h_reply(ctx, mid):
                        question_card_index=b.get('question_card_index'))
 
 
+@route('GET', r'/api/v1/conversations/(\d+)/comment-mention-candidates', SHARED)
+def h_comment_candidates(ctx, cid):
+  return ctx.app.comment_mention_candidates(ctx.principal, int(cid), guest_api=ctx.guest_api)
+
+
 @route('POST', r'/api/v1/messages/(\d+)/comments', SHARED)
 def h_comment_create(ctx, mid):
   # Task #353: a Home's guest shell writes comments as it posts messages (source 'guest_api': its limits apply).
@@ -2299,13 +2304,17 @@ def h_comment_post(ctx, tid):
   return res
 
 
+@route('PATCH', r'/api/v1/comment-threads/(\d+)', SHARED)
 @route('PATCH', r'/api/v1/comments/(\d+)', SHARED)
 def h_comment_patch(ctx, tid):
   b = ctx.body()
-  if 'dismissed' not in b:
-    raise ApiError(422, 'bad_dismissed', 'dismissed is required')
-  res = ctx.app.set_comment_thread_dismissed(ctx.principal, int(tid), b.get('dismissed'),
-                                             source='guest_api' if ctx.guest_api else None)
+  if set(b) == {'highlight_color'}:
+    res = ctx.app.set_comment_color(ctx.principal, int(tid), b['highlight_color'], guest_api=ctx.guest_api)
+  elif 'dismissed' in b and 'highlight_color' not in b:
+    res = ctx.app.set_comment_thread_dismissed(ctx.principal, int(tid), b.get('dismissed'),
+                                               source='guest_api' if ctx.guest_api else None)
+  else:
+    raise ApiError(422, 'bad_dismissed', 'send dismissed or highlight_color')
   if ctx.is_guest:
     res = {**res, 'thread': guest_comment_thread(res['thread'])}
   return res
@@ -2768,7 +2777,7 @@ GUEST_SHELL_API = frozenset((
   h_widget_media_list, h_widget_media_get, h_conv_widgets_list, h_widgets_search,
   h_react_add, h_react_del,           # Task #335: joined-org reactions from a trusted Home
   # Task #353: joined-org quoted comment threads (create, read, reply, dismiss or reopen one's own)
-  h_comment_create, h_comment_get, h_comment_post, h_comment_patch,
+  h_comment_create, h_comment_get, h_comment_post, h_comment_patch, h_comment_candidates,
 ))
 GUEST_SHELL_CORS_HANDLERS = GUEST_SHELL_API | frozenset((h_guest_shell_login,))
 WIDGET_BOT_API = frozenset((

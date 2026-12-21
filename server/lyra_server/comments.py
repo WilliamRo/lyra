@@ -1,11 +1,36 @@
 """Quote-anchored inline comment follow-up threads (Task #172)."""
 
+import hashlib
+
 from .db import loads
+from .registry import is_senator
 from .events import ApiError
 from .guest_redact import reject_secrets
 from .guest_tokens import guest_not_found
 from .guests import guest_conv_allowed, guest_one_way, human_dm_peer_status
 from .messaging import _extract_mentions
+
+COLORS = ('amber', 'peach', 'rose', 'lilac', 'sky', 'mint')
+
+
+def _color(value):
+  if value not in COLORS:
+    raise ApiError(422, 'bad_highlight_color', 'unknown comment color')
+  return value
+
+
+def _coordinates(data):
+  prefix, suffix = data.get('quote_prefix'), data.get('quote_suffix')
+  for text in (prefix, suffix):
+    if text is not None:
+      if not isinstance(text, str) or len(text) > 32 or '\0' in text:
+        raise ApiError(422, 'bad_anchor', 'quote context must be at most 32 characters')
+      reject_secrets(text)
+  occurrence = data.get('quote_occurrence')
+  if occurrence is not None and (type(occurrence) is not int or not 0 <= occurrence < 2**31):
+    raise ApiError(422, 'bad_anchor', 'invalid quote occurrence')
+  return prefix, suffix, occurrence
+
 
 MAX_QUOTE_CHARS = 500
 MAX_THREADS_PER_PARENT = 50
@@ -14,7 +39,8 @@ ALLOWED_ANCHOR_KINDS = ('body', 'question_card')
 _THREAD_BASE_SQL = """
   SELECT ct.id, ct.conversation_id, ct.parent_message_id, ct.quote_text, ct.anchor_kind,
          ct.created_by, ct.default_target_id, ct.dismissed_at, ct.dismissed_by,
-         ct.created_at, ct.updated_at,
+         ct.created_at, ct.updated_at, ct.highlight_color,
+         ct.quote_prefix, ct.quote_suffix, ct.quote_occurrence, ct.parent_body_sha,
          cb.id AS cb_id, cb.display_name AS cb_display_name, cb.handle AS cb_handle,
          cb.kind AS cb_kind, cb.role AS cb_role, cb.avatar AS cb_avatar,
          dt.id AS dt_id, dt.display_name AS dt_display_name, dt.handle AS dt_handle,
@@ -66,7 +92,59 @@ def _clean_anchor_kind(raw):
 class CommentsMixin:
   """Backend CRUD, routing, unread tracking, and hydration for inline comment threads."""
 
-  def _require_comment_conv(self, c, actor, conv, *, write=False, include_all=False):
+  def _comment_observer(self, c, principal):
+    if not is_senator(principal) or principal['kind'] != 'agent':
+      return False
+    seat = c.execute('SELECT connector FROM presence WHERE principal_id=?', (principal['id'],)).fetchone()
+    return not seat or seat[0] != 'mcp' or self.mcp_read_all_effective(principal['id'], c)
+
+  def _comment_writable(self, c, conv):
+    if conv['kind'] not in ('project', 'task'):
+      return True
+    row = c.execute("SELECT status FROM projects WHERE id=COALESCE(?, (SELECT project_id FROM tasks WHERE id=?))",
+                    (conv['project_id'], conv['task_id'])).fetchone()
+    return row is not None and row[0] != 'archived'
+
+  def _comment_participant(self, c, actor, conv, tid):
+    if not tid or actor['kind'] != 'agent' or conv['kind'] not in ('project', 'task', 'owner_agent'):
+      return False
+    return bool(self._comment_observer(c, self._principal(c, actor['id'])) and self._comment_writable(c, conv)
+                and c.execute('SELECT 1 FROM comment_thread_participants cp JOIN comment_threads ct ON ct.id=cp.thread_id '
+                              'WHERE cp.thread_id=? AND cp.principal_id=? AND ct.conversation_id=? AND ct.dismissed_at IS NULL',
+                              (tid, actor['id'], conv['id'])).fetchone())
+
+  def _comment_candidates(self, c, actor, conv):
+    """Single live audience projection for discovery, mention resolution and delivery."""
+    if conv['kind'] not in ('project', 'task', 'owner_agent', 'agent_agent') or not self._comment_writable(c, conv):
+      return []
+    if actor['kind'] == 'owner' and conv['kind'] == 'agent_agent':
+      return []
+    observers = (actor['kind'] == 'owner' and conv['kind'] in ('owner_agent', 'project', 'task')
+                 or actor['kind'] == 'agent' and conv['kind'] in ('project', 'task')
+                 and self._is_member(c, conv['id'], actor['id']))
+    rows = c.execute(
+      "SELECT p.*, CASE WHEN cm.principal_id IS NULL THEN 'observer' ELSE 'member' END AS relation "
+      "FROM principals p LEFT JOIN conversation_members cm ON cm.principal_id=p.id AND cm.conversation_id=? "
+      "WHERE p.status='admitted' AND p.kind='agent' AND p.id!=? AND p.handle IS NOT NULL "
+      "AND (cm.principal_id IS NOT NULL OR (? AND p.role IN ('senator','consul'))) ORDER BY relation, p.handle",
+      (conv['id'], actor['id'], observers))
+    return [r for r in rows if (r['relation'] == 'member' or self._comment_observer(c, r))
+            and (actor['kind'] != 'guest' or self.guest_can_wake(c, actor['id'], conv['id'], r['id']))]
+
+  def comment_mention_candidates(self, actor, cid, *, guest_api=False):
+    with self.db.read() as c:
+      conv = c.execute('SELECT * FROM conversations WHERE id=?', (cid,)).fetchone()
+      if guest_api:
+        self._guest_api_scope(c, actor, conv, write=False)
+      self._require_comment_conv(c, actor, conv)
+      return [{**{k: r[k] for k in ('id', 'handle', 'display_name', 'relation')}, 'avatar': loads(r['avatar'])}
+              for r in self._comment_candidates(c, actor, conv)]
+
+  def _comment_targets(self, c, conv, actor, handles):
+    by_handle = {r['handle'].lower(): r for r in self._comment_candidates(c, actor, conv)}
+    return [by_handle[h] for h in handles if h in by_handle]
+
+  def _require_comment_conv(self, c, actor, conv, *, write=False, include_all=False, reply_tid=None):
     if conv is None:
       raise ApiError(404, 'no_conversation', 'unknown conversation')
     if conv['kind'] == 'agent_guest':
@@ -81,7 +159,13 @@ class CommentsMixin:
         raise ApiError(403, 'forbidden', 'you do not have access to this conversation')
       return
 
+    if actor['kind'] == 'agent' and self._principal(c, actor['id'])['status'] != 'admitted':
+      raise ApiError(403, 'forbidden', 'inactive sender')
+    if not self._comment_writable(c, conv):
+      raise ApiError(403, 'conversation_archived', 'conversation is not writable')
     if not self._can_chat(c, conv['id'], actor):
+      if self._comment_participant(c, actor, conv, reply_tid):
+        return
       if actor['kind'] == 'owner' and conv['kind'] == 'agent_agent':
         raise ApiError(403, 'read_only', 'agent-to-agent conversations are read-only for the owner')
       raise ApiError(403, 'forbidden', 'you cannot post in this conversation')
@@ -199,6 +283,9 @@ class CommentsMixin:
         'parent_message_id': r['parent_message_id'],
         'quote_text': r['quote_text'],
         'anchor_kind': r['anchor_kind'],
+        'highlight_color': r['highlight_color'],
+        'quote_prefix': r['quote_prefix'], 'quote_suffix': r['quote_suffix'],
+        'quote_occurrence': r['quote_occurrence'], 'parent_body_sha': r['parent_body_sha'],
         'created_by': _comment_person(r, 'cb_'),
         'default_target': _comment_person(r, 'dt_'),
         'dismissed_at': r['dismissed_at'],
@@ -357,6 +444,8 @@ class CommentsMixin:
     quote_text = _clean_quote(data.get('quote_text'))
     reject_secrets(quote_text)
     anchor_kind = _clean_anchor_kind(data.get('anchor_kind'))
+    color = _color(data.get('highlight_color', 'amber'))
+    prefix, suffix, occurrence = _coordinates(data)
     body = str(data.get('body') or '')
     attachment_ids = self.validate_attachment_ids(data.get('attachment_ids'))
     if not body.strip() and not attachment_ids:
@@ -389,6 +478,7 @@ class CommentsMixin:
                               (dup['comment_thread_id'],)).fetchone()
           if (not dthread or dthread['parent_message_id'] != parent_mid
               or dthread['quote_text'] != quote_text or dthread['anchor_kind'] != anchor_kind
+              or (prefix, suffix, occurrence) != (dthread['quote_prefix'], dthread['quote_suffix'], dthread['quote_occurrence'])
               or dup['body'] != body):
             raise ApiError(409, 'client_msg_id_conflict',
                            'client_msg_id already used with different message content')
@@ -413,10 +503,10 @@ class CommentsMixin:
       default_target_id = None
       if conv['kind'] in ('project', 'task'):
         mentions = _extract_mentions(body)
-        mention_targets = self._resolve_group_targets(c, conv, actor, mentions) if mentions else []
+        mention_targets = self._comment_targets(c, conv, actor, mentions) if mentions else []
         if actor['kind'] == 'guest' and mention_targets:
           mention_targets = [t for t in mention_targets if self.guest_can_wake(c, actor['id'], conv['id'], t['id'])]
-        if mention_targets:
+        if mention_targets and mention_targets[0]['relation'] == 'member':
           default_target_id = mention_targets[0]['id']
         elif target_override is not None:
           default_target_id = target_override['id']
@@ -435,9 +525,10 @@ class CommentsMixin:
 
       cur = c.execute(
         'INSERT INTO comment_threads(conversation_id, parent_message_id, quote_text, anchor_kind, '
-        'created_by, default_target_id, created_at, updated_at) '
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        (conv['id'], parent_mid, quote_text, anchor_kind, actor['id'], default_target_id, now, now),
+        'created_by, default_target_id, created_at, updated_at, highlight_color, quote_prefix, quote_suffix, '
+        'quote_occurrence, parent_body_sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (conv['id'], parent_mid, quote_text, anchor_kind, actor['id'], default_target_id, now, now,
+         color, prefix, suffix, occurrence, hashlib.sha256(parent_msg['body'].encode('utf8')).hexdigest()),
       )
       tid = cur.lastrowid
       cm_parent = c.execute(
@@ -505,7 +596,7 @@ class CommentsMixin:
       conv = c.execute('SELECT * FROM conversations WHERE id=?', (thread_row['conversation_id'],)).fetchone()
       if source:
         self._guest_api_scope(c, actor, conv, write=True)
-      self._require_comment_conv(c, actor, conv, write=True)
+      self._require_comment_conv(c, actor, conv, write=True, reply_tid=tid)
       parent_msg = c.execute('SELECT * FROM messages WHERE id=?',
                              (thread_row['parent_message_id'],)).fetchone()
       if raw_reply is not None:
@@ -548,6 +639,34 @@ class CommentsMixin:
     result = self._finish_send(res)
     return result if result.get('suppressed') else {'thread': summary, **result}
 
+  def set_comment_color(self, actor, tid, value, *, guest_api=False):
+    color = _color(value)
+    changed = False
+    with self.db.tx() as c:
+      row = c.execute('SELECT * FROM comment_threads WHERE id=?', (tid,)).fetchone()
+      if not row:
+        raise guest_not_found() if guest_api else ApiError(404, 'no_comment_thread', 'unknown comment thread')
+      conv = c.execute('SELECT * FROM conversations WHERE id=?', (row['conversation_id'],)).fetchone()
+      if guest_api:
+        self._guest_api_scope(c, actor, conv, write=True)
+      self._require_comment_conv(c, actor, conv, write=True)
+      if actor['kind'] != 'owner' and actor['id'] != row['created_by']:
+        raise ApiError(403, 'forbidden', 'only the creator or Owner can change the highlight')
+      if row['highlight_color'] != color:
+        changed = True
+        c.execute('UPDATE comment_threads SET highlight_color=?, updated_at=? WHERE id=?', (color, self.now(), tid))
+        extra = {}
+        if conv['kind'] == 'human_dm':
+          extra['member_ids'] = [r[0] for r in c.execute(
+            'SELECT principal_id FROM conversation_members WHERE conversation_id=?', (conv['id'],))]
+        self.events.append(c, 'comment', op='update', thread_id=tid, parent_message_id=row['parent_message_id'],
+                           conversation_id=conv['id'], conversation_kind=conv['kind'], sender_id=actor['id'],
+                           actor_id=actor['id'], highlight_color=color, **extra)
+      view = self.comment_thread_summary(c, tid)
+    if changed:
+      self.events.notify()
+    return {'thread': view}
+
   def set_comment_thread_dismissed(self, actor, tid, dismissed, *, source=None):
     if type(dismissed) is not bool:
       raise ApiError(422, 'bad_dismissed', 'dismissed must be a boolean')
@@ -566,6 +685,7 @@ class CommentsMixin:
 
       currently_dismissed = thread_row['dismissed_at'] is not None
       if dismissed and not currently_dismissed:
+        c.execute('DELETE FROM comment_thread_participants WHERE thread_id=?', (tid,))
         c.execute(
           'UPDATE comment_threads SET dismissed_at=?, dismissed_by=?, updated_at=? WHERE id=?',
           (now, actor['id'], now, tid),

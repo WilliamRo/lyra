@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 61
+SCHEMA_VERSION = 62
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -933,6 +933,9 @@ COMMIT;""")
       if v < 61:
         self._migrate_v61()
         v = 61
+      if v < 62:
+        self._migrate_v62()
+        v = 62
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1069,6 +1072,20 @@ COMMIT;""")
           c.execute(statement)
       migrate_guest_origins(c, now, shell_days)
       c.execute("UPDATE meta SET value='45' WHERE key='schema_version'")
+
+  def _migrate_v62(self):
+    """Existing comments use amber and have no invented selection coordinates."""
+    schema = _schema_sql()
+    cols = schema.split('CREATE TABLE IF NOT EXISTS comment_threads (', 1)[1].split('\n);', 1)[0]
+    grants = schema.split('-- Comment grants begin', 1)[1].split('-- Comment grants end', 1)[0]
+    with self.tx() as c:
+      current = {r[1] for r in c.execute('PRAGMA table_info(comment_threads)')}
+      for spec in cols.splitlines():
+        if spec.strip() and spec.split()[0] not in current:
+          c.execute('ALTER TABLE comment_threads ADD COLUMN ' + spec.strip().rstrip(','))
+      c.execute(grants)
+      c.execute("UPDATE meta SET value='62' WHERE key='schema_version'")
+      c.execute('PRAGMA user_version=62')
 
   def _migrate_v61(self):
     """Task #413: scoped widget collaborators, edit leases, end metadata, and lifecycle audit."""

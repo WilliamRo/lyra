@@ -1,30 +1,110 @@
-/* Task #172: Quote-anchored inline comment follow-up threads (Light + Dark, Desktop + 390px Phone). */
-
-::highlight(lyra-comment-quote) {
-  background-color: light-dark(rgba(250, 204, 21, .42), rgba(250, 204, 21, .28));
-  color: inherit;
+:root {
+  --comment-amber: light-dark(#FFEDAF, #51411B);
+  --comment-peach: light-dark(#FFDDC2, #5B3924);
+  --comment-rose: light-dark(#FAD8E4, #593044);
+  --comment-lilac: light-dark(#E5DEFF, #43355E);
+  --comment-sky: light-dark(#D0E9FF, #234463);
+  --comment-mint: light-dark(#CAEFDD, #1E483D);
 }
-
-.msg.is-comment-quote-active > .bubble {
-  border-color: var(--accent);
+.msg-body::highlight(lyra-comment-amber),
+.msg-body ::highlight(lyra-comment-amber),
+::highlight(lyra-comment-amber-hover),
+::highlight(lyra-comment-amber-active),
+:is(.comment-panel, .comment-sheet) [data-color="amber"] {
+  background-color: var(--comment-amber); color: var(--text);
 }
-
-.comment-stack {
-  grid-column: 2;
-  min-width: 0;
-  margin-top: .25rem;
-  display: flex;
-  flex-direction: column;
-  gap: .35rem;
+.msg-body::highlight(lyra-comment-peach),
+.msg-body ::highlight(lyra-comment-peach),
+::highlight(lyra-comment-peach-hover),
+::highlight(lyra-comment-peach-active),
+:is(.comment-panel, .comment-sheet) [data-color="peach"] {
+  background-color: var(--comment-peach); color: var(--text);
 }
-
-.msg.mine > .comment-stack {
-  grid-column: 1;
+.msg-body::highlight(lyra-comment-rose),
+.msg-body ::highlight(lyra-comment-rose),
+::highlight(lyra-comment-rose-hover),
+::highlight(lyra-comment-rose-active),
+:is(.comment-panel, .comment-sheet) [data-color="rose"] {
+  background-color: var(--comment-rose); color: var(--text);
 }
-
-.comment-stack:empty {
-  display: none;
+.msg-body::highlight(lyra-comment-lilac),
+.msg-body ::highlight(lyra-comment-lilac),
+::highlight(lyra-comment-lilac-hover),
+::highlight(lyra-comment-lilac-active),
+:is(.comment-panel, .comment-sheet) [data-color="lilac"] {
+  background-color: var(--comment-lilac); color: var(--text);
 }
+.msg-body::highlight(lyra-comment-sky),
+.msg-body ::highlight(lyra-comment-sky),
+::highlight(lyra-comment-sky-hover),
+::highlight(lyra-comment-sky-active),
+:is(.comment-panel, .comment-sheet) [data-color="sky"] {
+  background-color: var(--comment-sky); color: var(--text);
+}
+.msg-body::highlight(lyra-comment-mint),
+.msg-body ::highlight(lyra-comment-mint),
+::highlight(lyra-comment-mint-hover),
+::highlight(lyra-comment-mint-active),
+:is(.comment-panel, .comment-sheet) [data-color="mint"] {
+  background-color: var(--comment-mint); color: var(--text);
+}
+::highlight(lyra-comment-amber-hover),
+::highlight(lyra-comment-peach-hover),
+::highlight(lyra-comment-rose-hover),
+::highlight(lyra-comment-lilac-hover),
+::highlight(lyra-comment-sky-hover),
+::highlight(lyra-comment-mint-hover) { text-decoration: underline solid; }
+::highlight(lyra-comment-amber-active),
+::highlight(lyra-comment-peach-active),
+::highlight(lyra-comment-rose-active),
+::highlight(lyra-comment-lilac-active),
+::highlight(lyra-comment-sky-active),
+::highlight(lyra-comment-mint-active) { text-decoration: underline double; }
+.msg-body a::highlight(lyra-comment-amber),
+.msg-body a::highlight(lyra-comment-amber-hover),
+.msg-body a::highlight(lyra-comment-amber-active),
+.msg-body a::highlight(lyra-comment-peach),
+.msg-body a::highlight(lyra-comment-peach-hover),
+.msg-body a::highlight(lyra-comment-peach-active),
+.msg-body a::highlight(lyra-comment-rose),
+.msg-body a::highlight(lyra-comment-rose-hover),
+.msg-body a::highlight(lyra-comment-rose-active),
+.msg-body a::highlight(lyra-comment-lilac),
+.msg-body a::highlight(lyra-comment-lilac-hover),
+.msg-body a::highlight(lyra-comment-lilac-active),
+.msg-body a::highlight(lyra-comment-sky),
+.msg-body a::highlight(lyra-comment-sky-hover),
+.msg-body a::highlight(lyra-comment-sky-active),
+.msg-body a::highlight(lyra-comment-mint),
+.msg-body a::highlight(lyra-comment-mint-hover),
+.msg-body a::highlight(lyra-comment-mint-active) { color: var(--link); text-decoration: underline; }
+.comment-count { gap: 5px; }
+.comment-panel {
+  min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain;
+  padding: 8px; display: flex; flex-direction: column; gap: 6px;
+}
+.comment-panel .comment-card, .comment-panel .comment-body {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  padding: 0; border: 0; gap: 6px;
+}
+.comment-panel .comment-body { overflow: auto; }
+.comment-panel .comment-messages { flex: 1 0 56px; overflow: auto; overscroll-behavior: contain; }
+.comment-panel .comment-card-head { flex: none; align-items: center; gap: 5px; padding: 0; }
+.comment-panel .comment-toggle { flex: 1; min-width: 0; }
+.comment-panel .comment-card .comment-quote-chip {
+  padding: 3px 5px; white-space: normal; max-height: 3em; overflow: hidden; overflow-wrap: anywhere;
+}
+.comment-panel .comment-reply-form { flex: none; }
+.comment-panel .comment-reply-actions { padding-right: 22px; }
+.comment-panel .comment-draft-box { flex: 1; border: none; padding: 4px; }
+.comment-panel .comment-draft-input, #comment-sheet-body { margin-top: auto; flex: none; }
+.comment-color { padding: 4px; font: inherit; font-size: .8rem; border-radius: 6px; border: 1px solid var(--line); max-width: 100%; }
+.comment-panel .comment-choice { display: flex; flex-direction: column; align-items: start; gap: 4px; width: 100%; }
+.comment-choice span { padding: 2px 5px; border-radius: 5px; overflow-wrap: anywhere; text-align: left; }
+.comment-choice small, .comment-group, .comment-notify { font-size: .78rem; overflow-wrap: anywhere; }
+.comment-panel summary { padding: 8px; cursor: pointer; }
+.comment-group { padding: 5px; }
+.comment-target-wrap[hidden] { display: none; }
 
 .comment-card {
   min-width: 0;
@@ -150,26 +230,6 @@
   min-height: 26px;
   padding: .1rem .45rem;
   white-space: nowrap;
-}
-
-.comment-dismissed-group {
-  display: flex;
-  flex-direction: column;
-  gap: .3rem;
-}
-
-.comment-dismissed-toggle {
-  align-self: flex-start;
-  font-size: .78rem;
-  min-height: 26px;
-  padding: .1rem .45rem;
-  color: var(--muted);
-}
-
-.comment-dismissed-list {
-  display: flex;
-  flex-direction: column;
-  gap: .3rem;
 }
 
 .comment-body {
@@ -502,10 +562,6 @@ html[data-kb-fit="minimal"] #comment-sheet-body {
 }
 
 @media (max-width: 640px) {
-  .comment-stack {
-    grid-column: 1;
-    width: 100%;
-  }
   .comment-card-head {
     flex-wrap: nowrap;
     align-items: center;
@@ -532,4 +588,34 @@ html[data-kb-fit="minimal"] #comment-sheet-body {
   .comment-target-select {
     font-size: max(16px, 1rem);
   }
+}
+
+@media (pointer: coarse), (width < 640px) {
+  .comment-panel .comment-reply-actions { padding-right: 44px; }
+  .comment-panel :is(.comment-msg-status button.quiet, .comment-dismiss-btn).ctl-face {
+    --ctl-inset-y: calc((var(--ctl-hit) - var(--ctl-h-phone)) / 2);
+    min-height: var(--ctl-hit); height: var(--ctl-hit); min-width: var(--ctl-hit);
+    padding-block: 0;
+  }
+  .float-shell button, .comment-panel select, .comment-count.ctl-face, .comment-sheet select,
+  .comment-panel summary, .comment-mention-list .mention-item { min-height: 44px; min-width: 44px; }
+  .comment-panel select, .comment-sheet select { font-size: 16px; }
+}
+/* Tablet touch uses the same inset as the shared phone-only face. */
+@media (pointer: coarse) and (width >= 640px) {
+  .comment-panel :is(.comment-msg-status button.quiet, .comment-dismiss-btn).ctl-face {
+    position: relative; isolation: isolate; --ctl-host-bg: transparent;
+    background: transparent; border: 0;
+  }
+  .comment-panel :is(.comment-msg-status button.quiet, .comment-dismiss-btn).ctl-face::before {
+    content: ""; position: absolute; inset: var(--ctl-inset-y) 0; z-index: -1; pointer-events: none;
+    background: var(--ctl-bg); border-radius: var(--r-ctl);
+  }
+}
+@media (width < 640px) {
+  .comment-sheet[open] {
+    width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0;
+    padding-top: env(safe-area-inset-top, 0px); margin: 0;
+  }
+  .comment-sheet-head { min-height: 46px; }
 }

@@ -92,8 +92,8 @@
     if (!Number.isFinite(msgId) || msgId <= 0) return null;
     if (expectedMsgId != null && Number(expectedMsgId) !== msgId) return null;
 
-    if ((typeof startEl.closest === 'function' && startEl.closest('.comment-stack, .msg-head, .msg-foot, .rx-row, .msg-tools, input, textarea, select'))
-        || (typeof endEl.closest === 'function' && endEl.closest('.comment-stack, .msg-head, .msg-foot, .rx-row, .msg-tools, input, textarea, select'))) {
+    if ((typeof startEl.closest === 'function' && startEl.closest('.comment-count, .msg-head, .msg-foot, .rx-row, .msg-tools, input, textarea, select'))
+        || (typeof endEl.closest === 'function' && endEl.closest('.comment-count, .msg-head, .msg-foot, .rx-row, .msg-tools, input, textarea, select'))) {
       return null;
     }
     var startBody = typeof startEl.closest === 'function' ? startEl.closest('.msg-body, .md-q') : null;
@@ -122,7 +122,7 @@
     var filter = {
       acceptNode: function (node) {
         var parent = node.parentElement;
-        if (parent && typeof parent.closest === 'function' && parent.closest('.katex-mathml, .comment-stack')) {
+        if (parent && typeof parent.closest === 'function' && parent.closest('.katex-mathml, script, style')) {
           return 2; // NodeFilter.FILTER_REJECT
         }
         return node.nodeValue ? 1 : 3;
@@ -140,7 +140,7 @@
       if (!node) return;
       if (node.nodeType === 3 && node.nodeValue) {
         var p = node.parentElement;
-        if (!p || typeof p.closest !== 'function' || !p.closest('.katex-mathml, .comment-stack')) {
+        if (!p || typeof p.closest !== 'function' || !p.closest('.katex-mathml, script, style')) {
           out.push(node);
         }
         return;
@@ -151,7 +151,7 @@
     return out;
   }
 
-  function findQuoteRange(msgEl, quoteText) {
+  function findQuoteRange(msgEl, quoteText, data) {
     if (!msgEl || !quoteText) return null;
     var bodyEl = typeof msgEl.querySelector === 'function' ? msgEl.querySelector('.msg-body') : null;
     if (!bodyEl) return null;
@@ -168,7 +168,7 @@
       spans.push({ node: nodes[i], start: full.length, end: full.length + val.length });
       full += val;
     }
-    var idx = full.indexOf(clean);
+    var idx = anchorIndex(full, clean, data);
     var matchLen = clean.length;
     if (idx === -1) {
       // Fallback: match ignoring collapsed whitespace differences.
@@ -190,7 +190,7 @@
         }
       }
       var normNeedle = clean.replace(/\s+/g, ' ').trim();
-      var nIdx = normFull.indexOf(normNeedle);
+      var nIdx = anchorIndex(normFull, normNeedle, data);
       if (nIdx === -1) return null;
       idx = normMap[nIdx];
       var lastNorm = nIdx + normNeedle.length - 1;
@@ -429,93 +429,65 @@
     return node;
   }
 
-  // Reconciles the .comment-stack inside a .msg element in place without touching .bubble or open reply drafts.
-  function syncCommentStack(msgEl, msg, opts) {
-    if (!msgEl || !msg) return null;
-    var o = opts || {};
-    var threads = Array.isArray(msg.comment_threads) ? msg.comment_threads : [];
-    var hasPending = !!(o.pending && !o.pending.sheet && Number(o.pending.parentMsgId) === Number(msg.id));
-    var stack = msgEl.querySelector(':scope > .comment-stack');
-    if (!threads.length && !hasPending) {
-      if (stack) stack.remove();
-      return null;
+  const COLORS = ['amber', 'peach', 'rose', 'lilac', 'sky', 'mint'];
+  const notebooks = new Map();
+  let currentWindow;
+  function anchorIndex(full, quote, data = {}) {
+    if (!quote) return -1;
+    let best = -1, hits = [], nth = 0;
+    const before = data.quote_prefix || '', after = data.quote_suffix || '';
+    for (let i = full.indexOf(quote); i >= 0; i = full.indexOf(quote, i + 1)) {
+      let l = 0, r = 0;
+      while (l < before.length && before[before.length - 1 - l] === full[i - 1 - l]) l++;
+      while (r < after.length && after[r] === full[i + quote.length + r]) r++;
+      if (l + r > best) { best = l + r; hits = []; }
+      if (l + r === best) hits.push({i, nth});
+      nth++;
     }
-    if (!stack) {
-      stack = el('div', { class: 'comment-stack', 'data-parent-msg-id': String(msg.id) });
-      msgEl.appendChild(stack);
-    }
+    if (hits.length === 1) return hits[0].i;
+    return hits.find(h => h.nth === data.quote_occurrence)?.i ?? -1;
+  }
 
-    var active = [];
-    var dismissed = [];
-    for (var i = 0; i < threads.length; i++) {
-      if (threads[i].dismissed_at != null) dismissed.push(threads[i]);
-      else active.push(threads[i]);
-    }
+  function coordinates(ctx) {
+    const body = ctx.msgEl?.querySelector('.msg-body');
+    if (!body || !ctx.range?.cloneRange || !body.contains(ctx.range.startContainer)) return {};
+    const prior = ctx.range.cloneRange();
+    prior.selectNodeContents(body);
+    prior.setEnd(ctx.range.startContainer, ctx.range.startOffset);
+    const frag = prior.cloneContents();
+    frag.querySelectorAll('.katex-mathml, script, style').forEach(e => e.remove());
+    const full = collectVisibleTextNodes(body).map(n => n.nodeValue).join('');
+    const quote = ctx.quoteText.replace(/…$/, '').trimEnd();
+    const at = full.indexOf(quote, frag.textContent.length);
+    if (at < 0 || !quote) return {};
+    let occurrence = 0;
+    for (let i = full.indexOf(quote); i >= 0 && i < at; i = full.indexOf(quote, i + 1)) occurrence++;
+    return {
+      quote_prefix: Array.from(full.slice(0, at)).slice(-32).join(''),
+      quote_suffix: Array.from(full.slice(at + quote.length)).slice(0, 32).join(''),
+      quote_occurrence: occurrence,
+    };
+  }
 
-    var existingCards = Object.create(null);
-    var curChildren = Array.prototype.slice.call(stack.children);
-    for (var k = 0; k < curChildren.length; k++) {
-      var ch = curChildren[k];
-      if (ch.dataset && ch.dataset.threadId) existingCards[ch.dataset.threadId] = ch;
+  function syncCommentBadge(msgEl, msg, o) {
+    if (!msgEl || !msg) return;
+    const threads = msg.comment_threads || [];
+    let badge = msgEl.querySelector('.comment-count');
+    if (!threads.length) { badge?.remove(); return; }
+    if (!badge) {
+      badge = el('button', {class: 'comment-count quiet ctl-face', type: 'button',
+        'data-parent-msg-id': msg.id, 'aria-haspopup': 'dialog'});
+      (msgEl.querySelector('.msg-foot') || msgEl.querySelector('.bubble') || msgEl).appendChild(badge);
     }
-
-    var desiredNodes = [];
-    for (var a = 0; a < active.length; a++) {
-      desiredNodes.push(reconcileThreadCard(existingCards[String(active[a].id)], active[a], msg, msgEl, false, o));
-    }
-
-    if (dismissed.length) {
-      var discOpen = !!(o.dismissedOpen && o.dismissedOpen.has(msg.id));
-      var discWrap = stack.querySelector(':scope > .comment-dismissed-group') || el('div', { class: 'comment-dismissed-group' });
-      var discBtn = discWrap.querySelector(':scope > .comment-dismissed-toggle');
-      var discLabel = dismissed.length + ' dismissed';
-      if (!discBtn) {
-        discBtn = el('button', {
-          type: 'button',
-          class: 'comment-dismissed-toggle quiet ctl-face is-compact',
-          'aria-expanded': String(discOpen),
-        }, discLabel);
-        discWrap.appendChild(discBtn);
-      } else {
-        discBtn.textContent = discLabel;
-        discBtn.setAttribute('aria-expanded', String(discOpen));
-      }
-      discBtn.onclick = function () {
-        var curOpen = !!(o.dismissedOpen && o.dismissedOpen.has(msg.id));
-        if (o.onToggleDismissedGroup) o.onToggleDismissedGroup(msg.id, !curOpen);
-      };
-      var discList = discWrap.querySelector(':scope > .comment-dismissed-list');
-      if (discOpen) {
-        if (!discList) {
-          discList = el('div', { class: 'comment-dismissed-list' });
-          discWrap.appendChild(discList);
-        }
-        var dNodes = [];
-        for (var d = 0; d < dismissed.length; d++) {
-          dNodes.push(reconcileThreadCard(existingCards[String(dismissed[d].id)] || discList.querySelector('.comment-card[data-thread-id="' + dismissed[d].id + '"]'), dismissed[d], msg, msgEl, true, o));
-        }
-        syncOrderedChildren(discList, dNodes);
-      } else if (discList) {
-        discList.remove();
-      }
-      desiredNodes.push(discWrap);
-    }
-
-    if (hasPending) {
-      var draftCard = stack.querySelector(':scope > .comment-draft-box');
-      if (!draftCard || Number(draftCard.dataset.quoteEpoch || 0) !== Number(o.pending.epoch || 0)) {
-        if (draftCard) draftCard.remove();
-        draftCard = buildDraftBox(o.pending, o);
-      } else {
-        var draftTarget = resolveCommentTarget(o.conv, msg, null, null, o.projects, !!o.guestNoAgents);
-        syncDraftBoxMeta(draftCard, o.pending, draftTarget, o);
-      }
-      desiredNodes.push(draftCard);
-    }
-
-    syncOrderedChildren(stack, desiredNodes);
-    growCommentInputsIn(stack, o.growTextarea, root);
-    return stack;
+    const unread = threads.some(t => isThreadUnread(t, o.convLastRead, o.viewerId));
+    const closed = threads.filter(t => t.dismissed_at != null).length;
+    const n = threads.length - closed;
+    badge.textContent = n ? n + (n === 1 ? ' comment' : ' comments') : 'Dismissed (' + closed + ')';
+    badge.setAttribute('aria-label', badge.textContent + (closed && n ? ', Dismissed (' + closed + ')' : '')
+      + (unread ? ', unread' : ''));
+    if (unread) badge.prepend(el('span', {class: 'comment-unread-dot'}));
+    badge.onclick = () => o.openList(msg, threads, badge, null);
+    return badge;
   }
 
   function syncOrderedChildren(parent, nodes) {
@@ -562,11 +534,6 @@
       toggle = el('button', { type: 'button', class: 'comment-toggle' });
       head.appendChild(toggle);
     }
-    toggle.setAttribute('aria-expanded', String(expanded));
-    toggle.onmouseenter = function () { if (o.onQuoteHover) o.onQuoteHover(msgEl, thread.quote_text); };
-    toggle.onmouseleave = function () { if (o.onQuoteLeave) o.onQuoteLeave(msgEl); };
-    toggle.onfocus = function () { if (o.onQuoteHover) o.onQuoteHover(msgEl, thread.quote_text); };
-    toggle.onblur = function () { if (o.onQuoteLeave) o.onQuoteLeave(msgEl); };
     toggle.onclick = function () { if (o.onToggleThread) o.onToggleThread(msgEl, parentMsg, tid); };
 
     var quoteFull = thread.quote_text || '';
@@ -673,10 +640,6 @@
         bodyWrap.appendChild(replyForm);
       } else {
         syncReplyFormMeta(replyForm, tid, targetInfo, o);
-        var replyTa = replyForm.querySelector('.comment-reply-input');
-        if (replyTa) {
-          replyTa.placeholder = targetInfo.showSelector ? 'Reply (@ to mention, Ctrl+Enter to send)' : 'Reply (Ctrl+Enter to send)';
-        }
       }
     } else if (replyForm) {
       replyForm.remove();
@@ -701,7 +664,7 @@
   function reconcileCommentMsg(existing, cm, o) {
     var resolvedSender = o.resolveSender ? o.resolveSender(cm.sender) : cm.sender;
     var senderSig = o.senderSignature ? o.senderSignature(resolvedSender) : defaultSenderSignature(resolvedSender);
-    var stateKey = JSON.stringify([cm.id, cm.body, cm.state, cm.state_reason || '', cm.progress, cm.deliveries, cm.reactions, senderSig]);
+    var stateKey = JSON.stringify([cm.id, cm.body, cm.state, cm.state_reason || '', cm.progress, cm.deliveries, cm.reactions, senderSig, o.handles]);
     if (existing && existing.dataset.stateKey === stateKey) return existing;
 
     var node = existing || el('div', { class: 'comment-msg', 'data-comment-msg-id': String(cm.id) });
@@ -720,7 +683,7 @@
 
     var bodyEl = el('div', { class: 'comment-msg-body' });
     if (o.renderMarkdown) {
-      bodyEl.appendChild(o.renderMarkdown(cm.body || '', cm));
+      bodyEl.appendChild(o.renderMarkdown(cm.body || '', cm, o.handles));
     } else {
       bodyEl.textContent = cm.body || '';
     }
@@ -776,11 +739,11 @@
     } else {
       if (targetWrap) targetWrap.remove();
       var stale = o.drafts && o.drafts.get(tid);
-      if (stale) stale.targetId = null;
+      if (stale && !o.fetching) stale.targetId = null;
     }
     var replyTa = form.querySelector('.comment-reply-input');
     if (replyTa) {
-      replyTa.placeholder = targetInfo.showSelector ? 'Reply (@ to mention, Ctrl+Enter to send)' : 'Reply (Ctrl+Enter to send)';
+      replyTa.placeholder = composerPlaceholder('Reply', targetInfo);
     }
   }
 
@@ -802,11 +765,31 @@
       populateTargetSelect(sel, targetInfo, pending.targetId);
       sel.onchange = function () { pending.targetId = Number(sel.value) || null; };
     } else {
-      pending.targetId = null;
+      if (!o.fetching) pending.targetId = null;
       if (targetWrap) targetWrap.remove();
     }
     if (ta) {
-      ta.placeholder = targetInfo.showSelector ? 'Add comment (@ to mention, Ctrl+Enter to send)' : 'Add comment (Ctrl+Enter to send)';
+      ta.placeholder = composerPlaceholder('Add comment', targetInfo);
+    }
+  }
+
+  function composerPlaceholder(label, targetInfo) {
+    const mention = targetInfo.showSelector ? '@ to mention, ' : '';
+    return label + ' (' + mention + 'Ctrl/Cmd+Enter to send)';
+  }
+
+  // Let the textarea handle line breaks natively, including selection replacement and undo.
+  function composerKey(ev, ta, mention, send, cancel) {
+    if (ev.isComposing || ev.keyCode === 229) return;
+    const sendCombo = ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey);
+    if (sendCombo && ev.repeat) { ev.preventDefault(); return; }
+    if (mention?.(ev, ta)) return;
+    if (sendCombo) {
+      ev.preventDefault();
+      send();
+    } else if (ev.key === 'Escape' && cancel) {
+      ev.preventDefault();
+      cancel();
     }
   }
 
@@ -818,10 +801,15 @@
     var ta = el('textarea', {
       class: 'comment-reply-input',
       rows: '1',
-      placeholder: targetInfo.showSelector ? 'Reply (@ to mention, Ctrl+Enter to send)' : 'Reply (Ctrl+Enter to send)',
+      placeholder: composerPlaceholder('Reply', targetInfo),
       'aria-label': 'Reply to comment on ' + clipQuoteText(thread.quote_text, 40),
     });
     ta.value = draft.body || '';
+    if (draft.caret) ta.setSelectionRange(...draft.caret);
+    ta.onselectionchange = () => {
+      const saved = o.drafts?.get(tid);
+      if (saved && ta.isConnected) saved.caret = [ta.selectionStart, ta.selectionEnd];
+    };
 
     var errEl = el('div', { class: 'comment-form-error', role: 'alert', hidden: true });
     var sendBtn = el('button', { type: 'submit', class: 'primary comment-send-btn ctl-face', text: 'Send' });
@@ -831,13 +819,8 @@
       growCommentTextarea(ta, o.growTextarea, root);
       if (o.attachMention) o.attachMention(ta, form);
     });
-    ta.addEventListener('keydown', function (ev) {
-      if (o.handleMentionKey && o.handleMentionKey(ev, ta)) return;
-      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
-        ev.preventDefault();
-        if (o.onSubmitReply) o.onSubmitReply(tid, form, ta, sendBtn, errEl);
-      }
-    });
+    ta.addEventListener('keydown', ev => composerKey(ev, ta, o.handleMentionKey,
+      () => o.onSubmitReply?.(tid, form, ta, sendBtn, errEl)));
     form.addEventListener('submit', function (ev) {
       ev.preventDefault();
       if (o.onSubmitReply) o.onSubmitReply(tid, form, ta, sendBtn, errEl);
@@ -861,10 +844,12 @@
     var ta = el('textarea', {
       class: 'comment-draft-input',
       rows: '1',
-      placeholder: targetInfo.showSelector ? 'Add comment (@ to mention, Ctrl+Enter to send)' : 'Add comment (Ctrl+Enter to send)',
+      placeholder: composerPlaceholder('Add comment', targetInfo),
       'aria-label': 'New comment on selection',
     });
     ta.value = pending.body || '';
+    if (pending.caret) ta.setSelectionRange(...pending.caret);
+    ta.onselectionchange = () => { pending.caret = [ta.selectionStart, ta.selectionEnd]; };
     var errEl = el('div', { class: 'comment-form-error', role: 'alert', hidden: !pending.error, text: pending.error || '' });
     var cancelBtn = el('button', {
       type: 'button',
@@ -879,16 +864,8 @@
       growCommentTextarea(ta, o.growTextarea, root);
       if (o.attachMention) o.attachMention(ta, box);
     });
-    ta.addEventListener('keydown', function (ev) {
-      if (o.handleMentionKey && o.handleMentionKey(ev, ta)) return;
-      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
-        ev.preventDefault();
-        if (o.onSubmitCreate) o.onSubmitCreate(ta, sendBtn, errEl);
-      } else if (ev.key === 'Escape') {
-        ev.preventDefault();
-        if (o.onCancelCreate) o.onCancelCreate();
-      }
-    });
+    ta.addEventListener('keydown', ev => composerKey(ev, ta, o.handleMentionKey,
+      () => o.onSubmitCreate?.(ta, sendBtn, errEl), o.onCancelCreate));
     box.addEventListener('submit', function (ev) {
       ev.preventDefault();
       if (o.onSubmitCreate) o.onSubmitCreate(ta, sendBtn, errEl);
@@ -921,6 +898,139 @@
       return typeof d.messagesBox === 'function' ? d.messagesBox() : (root.document && root.document.getElementById('messages'));
     }
 
+    let panel, win, activeMid, activeTid, subset, hoverId, scope, candidates, candidateKey, fetching = false, fetchSeq = 0;
+    const anchors = new Map();
+    const bound = new WeakSet();
+    const hasHighlights = root.CSS?.highlights && root.Highlight;
+    let queued;
+    function paint() {
+      if (!hasHighlights || queued) return;
+      queued = root.requestAnimationFrame(() => {
+        queued = null;
+        const groups = new Map();
+        for (const [mid, entries] of anchors) {
+          if (!entries[0]?.node.isConnected) { anchors.delete(mid); continue; }
+          for (const {thread: t, range} of entries) {
+            if (t.dismissed_at != null || !range || range.collapsed) continue;
+            const state = t.id === activeTid ? '-active' : t.id === hoverId ? '-hover' : '';
+            const name = 'lyra-comment-' + (t.highlight_color || 'amber') + state;
+            if (!groups.has(name)) {
+              const h = new root.Highlight();
+              h.priority = state === '-active' ? 2 : state ? 1 : 0;
+              groups.set(name, h);
+            }
+            groups.get(name).add(range);
+          }
+        }
+        for (const color of COLORS) for (const state of ['', '-hover', '-active']) {
+          const key = 'lyra-comment-' + color + state;
+          if (groups.has(key)) root.CSS.highlights.set(key, groups.get(key));
+          else root.CSS.highlights.delete(key);
+        }
+      });
+    }
+    function hits(ev, mid) {
+      const doc = ev.target.ownerDocument, x = ev.clientX, y = ev.clientY;
+      const pos = doc.caretPositionFromPoint?.(x, y) || doc.caretRangeFromPoint?.(x, y);
+      if (!pos) return [];
+      return (anchors.get(mid) || []).filter(({thread, range}) =>
+        thread.dismissed_at == null && range && range.isPointInRange(pos.offsetNode || pos.startContainer,
+          pos.offset ?? pos.startOffset) && Array.from(range.getClientRects()).some(r =>
+          x >= r.left && x < r.right && y >= r.top && y < r.bottom)).map(a => a.thread);
+    }
+    function syncMessageEl(node, msg) {
+      const mid = msg.id, threads = msg.comment_threads || [];
+      const button = syncCommentBadge(node, msg, threads.length ? syncOpts(msg) : null);
+      const removed = !threads.length && anchors.delete(mid);
+      if (threads.length) anchors.set(mid, threads.map(t => ({node, thread: t, range: findQuoteRange(node, t.quote_text, t)})));
+      if (button && hasHighlights && !bound.has(node)) {
+        bound.add(node);
+        node.addEventListener('click', ev => {
+          if (ev.button || ev.ctrlKey || ev.metaKey || !ev.target.closest('.msg-body') ||
+              root.getSelection()?.isCollapsed === false) return;
+          const list = hits(ev, mid);
+          if (!list.length) return;
+          ev.preventDefault(); ev.stopPropagation();
+          openList(d.getMsg(mid), list, node.querySelector('.comment-count'), {
+            left: ev.clientX, right: ev.clientX, top: ev.clientY, bottom: ev.clientY
+          });
+        }, true);
+        node.addEventListener('pointermove', ev => {
+          const id = hits(ev, mid)[0]?.id;
+          if (id !== hoverId) { hoverId = id; paint(); }
+        });
+        node.addEventListener('pointerleave', () => { hoverId = null; paint(); });
+      }
+      if (mid === activeMid) renderPanel(msg);
+      if (threads.length || removed) paint();
+      return button;
+    }
+
+    function notebook() {
+      scope = JSON.stringify([d.scope || 'home', d.getViewer?.()?.id, d.getConv?.()?.id]);
+      if (!notebooks.has(scope)) notebooks.set(scope, new Map());
+      drafts = notebooks.get(scope);
+    }
+
+    function projectedConv() {
+      const conv = d.getConv?.();
+      if (!conv || !candidates) return conv;
+      return {...conv, members: candidates.filter(a => a.relation === 'member').map(a => ({...a, kind: 'agent'}))};
+    }
+    function getCandidates(force) {
+      const conv = d.getConv?.();
+      if (!canWrite(conv)) return;
+      const key = JSON.stringify([conv.id, conv.members, isGuestNoAgents()]);
+      if (!force && key === candidateKey) return;
+      candidateKey = key;
+      const seq = ++fetchSeq;
+      fetching = true;
+      candidates = [];
+      closeMention();
+      d.api('GET', '/api/v1/conversations/' + conv.id + '/comment-mention-candidates').then(rows => {
+        if (seq !== fetchSeq || d.getConv?.()?.id !== conv.id) return;
+        fetching = false;
+        candidates = Array.isArray(rows) ? rows : [];
+        if (activeMid) patchParentById(activeMid);
+        syncMobileSheet();
+        refreshOpenMention();
+      }).catch(() => {
+        if (seq === fetchSeq) { candidateKey = null; fetching = false; }
+      });
+    }
+
+    function people(q) {
+      const needle = String(q || '').toLowerCase();
+      const agents = (candidates || []).filter(a => a.handle.startsWith(needle)
+        || a.display_name?.toLowerCase().includes(needle));
+      return [...(d.mentionCandidates?.(q) || []), ...agents.filter(a => a.relation === 'member'),
+        ...agents.filter(a => a.relation === 'observer')];
+    }
+    const explicit = text => root.LyraBoard?.extractMentions(text) || [];
+    function preview(form) {
+      if (!form) return;
+      let note = form.querySelector('.comment-notify');
+      if (!note) {
+        note = el('div', {class: 'comment-notify muted', role: 'status'});
+        const hint = el('small', {class: 'comment-key-hint muted', text: 'Ctrl/Cmd+Enter send · Enter newline'});
+        const ta = form.querySelector('textarea');
+        ta.setAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter');
+        ta.setAttribute('aria-description', hint.textContent);
+        form.insertBefore(hint, form.querySelector('.comment-reply-actions'));
+        form.insertBefore(note, hint);
+        form.onchange = () => preview(form);
+      }
+      const names = explicit(form.querySelector('textarea')?.value);
+      const sel = form.querySelector('.comment-target-select, #comment-sheet-target');
+      const guests = candidates || [];
+      const dm = d.getConv?.()?.kind === 'owner_agent';
+      const list = names.length ? people('').filter(p => names.includes(p.handle))
+        : guests.filter(p => p.relation === 'member' && (dm || p.id === Number(sel?.value)));
+      const wrap = form.querySelector('.comment-target-wrap');
+      if (wrap) wrap.hidden = names.length > 0 || !sel?.options.length;
+      note.textContent = 'Notify · ' + (list.map(p => '@' + p.handle).join(', ') || 'No agents');
+    }
+
     function closeMention() {
       if (mentionState.listEl && mentionState.listEl.parentNode) {
         mentionState.listEl.remove();
@@ -933,13 +1043,14 @@
     }
 
     function attachMention(ta, container) {
+      preview(container);
       var conv = d.getConv ? d.getConv() : null;
-      if (!conv || !d.isGroup || !d.isGroup(conv) || ta.selectionStart !== ta.selectionEnd || !d.mentionCandidates) {
+      if (!conv || ta.selectionStart !== ta.selectionEnd) {
         closeMention();
         return;
       }
       var q = d.mentionQuery ? d.mentionQuery(ta.value, ta.selectionStart) : null;
-      var items = q ? d.mentionCandidates(q.query) : [];
+      var items = q ? people(q.query) : [];
       if (!q || !items.length) {
         closeMention();
         return;
@@ -1006,19 +1117,35 @@
       var list = mentionState.listEl;
       list.textContent = '';
       mentionState.items.forEach(function (p, i) {
+        const observer = p.relation === 'observer';
+        if (!i || observer !== (mentionState.items[i - 1].relation === 'observer')) {
+          list.append(el('li', {class: 'comment-group muted', role: 'presentation',
+            text: observer ? 'Observers · Can view this chat · replies here' : 'Members'}));
+        }
         var opt = el('li', {
           id: 'comment-mention-opt-' + i,
           role: 'option',
           class: 'mention-item',
           'data-handle': p.handle,
           'aria-selected': String(i === mentionState.sel),
-          onpointerdown: function (ev) { ev.preventDefault(); pickMention(i); },
+          // A touch scroll starts with pointerdown too. Only a completed click commits.
+          onmousedown: ev => ev.preventDefault(),
+          onclick: () => pickMention(i),
         }, el('span', { class: 'mention-name', text: p.display_name || p.handle }),
           el('span', { class: 'mention-handle', text: '@' + p.handle }));
         list.appendChild(opt);
       });
       mentionState.ta.setAttribute('aria-controls', 'comment-mention-list');
       mentionState.ta.setAttribute('aria-activedescendant', 'comment-mention-opt-' + mentionState.sel);
+      // Reveal within the list and its panel, without moving the board behind it.
+      const item = list.querySelector('[aria-selected="true"]');
+      if (!item) return;
+      for (let box = list; box && box !== root.document.body; box = box.parentElement) {
+        if (box.scrollHeight <= box.clientHeight || !/auto|scroll/.test(root.getComputedStyle(box).overflowY)) continue;
+        const row = item.getBoundingClientRect(), top = box.getBoundingClientRect().top + box.clientTop;
+        if (row.top < top) box.scrollTop += Math.floor(row.top - top);
+        else if (row.bottom > top + box.clientHeight) box.scrollTop += Math.ceil(row.bottom - top - box.clientHeight);
+      }
     }
 
     function handleMentionKey(ev, ta) {
@@ -1056,11 +1183,12 @@
     }
 
     function syncOpts(parentMsg) {
-      var conv = d.getConv ? d.getConv() : null;
+      var conv = projectedConv();
       var convMeta = conv && d.getConvMeta ? d.getConvMeta(conv.id) : null;
       var viewer = d.getViewer ? d.getViewer() : {};
       var canChat = canWrite(conv);
       return {
+        fetching,
         expanded: expanded,
         dismissedOpen: dismissedOpen,
         loaded: loaded,
@@ -1083,20 +1211,15 @@
           return true;
         },
         formatTime: d.formatTime,
+        openList: openList,
+        handles: people('').map(p => p.handle),
         renderMarkdown: d.renderMarkdown,
         renderDeliveries: d.renderDeliveries,
         growTextarea: d.growTextarea,
         resolveSender: d.resolveSender,
         renderAvatar: d.renderAvatar,
         senderSignature: d.senderSignature,
-        onQuoteHover: function (msgEl, quoteText) { highlightQuote(msgEl, quoteText, root); },
-        onQuoteLeave: function (msgEl) { clearQuoteHighlight(msgEl && msgEl.ownerDocument, root); },
-        onToggleThread: function (msgEl, pMsg, tid) { toggleThread(msgEl, pMsg, tid); },
-        onToggleDismissedGroup: function (parentMid, nextOpen) {
-          if (nextOpen) dismissedOpen.add(parentMid);
-          else dismissedOpen.delete(parentMid);
-          patchParentById(parentMid);
-        },
+        onToggleThread: node => node?.scrollIntoView({block: 'nearest'}),
         onSetDismissed: function (tid, dismissed) { setDismissed(tid, dismissed); },
         onDraftChange: function (tid, patch) {
           var prev = drafts.get(tid) || {};
@@ -1114,7 +1237,8 @@
       if (parentMid == null || !d.getMsg || !d.getMsgNode) return;
       var msg = d.getMsg(parentMid);
       var node = d.getMsgNode(parentMid);
-      if (msg && node) syncCommentStack(node, msg, syncOpts(msg));
+      if (msg && node) syncMessageEl(node, msg);
+      else if (msg && activeMid === parentMid) renderPanel(msg);
     }
 
     function maybeMarkCommentRead(thread) {
@@ -1166,7 +1290,7 @@
           patchParentById(r.thread.parent_message_id);
         }
         if (settledOpts.focusMsgId) {
-          var box0 = messagesBox();
+          var box0 = panel;
           var elMsg = box0 && box0.querySelector('.comment-msg[data-comment-msg-id="' + settledOpts.focusMsgId + '"]');
           if (elMsg && typeof elMsg.scrollIntoView === 'function') elMsg.scrollIntoView({ block: 'nearest' });
         }
@@ -1184,77 +1308,183 @@
       });
     }
 
-    function toggleThread(msgEl, parentMsg, tid) {
-      if (expanded.has(tid)) {
-        expanded.delete(tid);
-        closeMention();
-        syncCommentStack(msgEl, parentMsg, syncOpts(parentMsg));
-        return;
+    function removeColor(select) {
+      if (select) (select.closest('.lyra-select') || select).remove();
+    }
+    function colors(parent, obj, thread) {
+      const viewer = d.getViewer?.() || {};
+      const editable = !thread || (canWrite(d.getConv()) && (viewer.kind === 'owner' || viewer.id === obj.created_by?.id));
+      let select = parent.querySelector('.comment-color');
+      if (!editable) { removeColor(select); return; }
+      if (!select) {
+        select = el('select', {class: 'comment-color', 'aria-label': 'Highlight color'},
+          COLORS.map(v => el('option', {value: v, text: v[0].toUpperCase() + v.slice(1)})));
+        parent.prepend(select);
       }
-      expanded.add(tid);
-      var threads = parentMsg.comment_threads || [];
-      var found = threads.find(function (t) { return t.id === tid; });
-      if (found && found.dismissed_at != null) dismissedOpen.add(parentMsg.id);
-      syncCommentStack(msgEl, parentMsg, syncOpts(parentMsg));
-      ensureLoaded(tid, { force: true, passive: false, markRead: true });
+      select.value = obj.highlight_color || 'amber';
+      select.dataset.color = select.value;
+      select.onchange = () => {
+        const prev = obj.highlight_color || 'amber', next = select.value;
+        select.dataset.color = obj.highlight_color = next;
+        if (!thread) return;
+        const version = convEpoch;
+        select.disabled = true;
+        paint();
+        d.api('PATCH', '/api/v1/comment-threads/' + obj.id, {highlight_color: next}).then(r => {
+          if (version !== convEpoch) return;
+          d.updateParentThread(obj.parent_message_id, r.thread);
+          patchParentById(obj.parent_message_id);
+        }).catch(e => {
+          if (version !== convEpoch) return;
+          obj.highlight_color = prev;
+          patchParentById(obj.parent_message_id);
+          d.toast?.(e.message || 'Color update failed.', 'bad');
+        }).finally(() => { select.disabled = false; });
+      };
     }
 
-    function openThreadById(parentMid, tid, opts) {
+    function hideWindow() {
+      win?.close(false);
+      closeMention();
+      closeMobileSheet();
+      pending = null;
+      activeMid = activeTid = subset = null;
+      expanded.clear();
+      if (currentWindow === hideWindow) currentWindow = null;
+      paint();
+    }
+    function begin(mid, tid, ids, rect, trigger) {
+      if (currentWindow && currentWindow !== hideWindow) currentWindow();
+      currentWindow = hideWindow;
+      closeMention();
+      notebook();
+      if (!win) {
+        panel = el('div', {class: 'comment-panel'});
+        win = root.LyraFloatShell.createFloat({
+          title: 'Comments', body: panel, minW: 300, minH: 240, persistKey: 'lyra.comment.size',
+          composer: d.composer, stepOut: () => {
+            if (!mentionState.open) return false;
+            closeMention(); return true;
+          },
+          onClose: () => { panel = win = null; hideWindow(); },
+        });
+      }
+      expanded.clear();
+      if (tid) expanded.add(tid);
+      activeMid = mid; activeTid = tid; subset = ids;
+      panel.replaceChildren();
+      const node = d.getMsgNode?.(mid);
+      // When several threads overlap, use a hit range for the chooser too.
+      const anchorId = tid ?? (rect ? ids?.[0] : null);
+      const anchor = anchors.get(mid)?.find(a => a.thread.id === anchorId)?.range;
+      win.show(anchor?.getBoundingClientRect?.() || rect || node?.getBoundingClientRect(),
+        trigger || node?.querySelector('.comment-count') || root.document.activeElement);
+      getCandidates(true);
+      patchParentById(mid);
+      paint();
+    }
+    function choose(t, trigger, rect) {
+      pending = null;
+      begin(t.parent_message_id, t.id, null, rect, trigger);
+      ensureLoaded(t.id, { force: true, markRead: true });
+    }
+    function openList(msg, threads, trigger, rect) {
+      if (!msg) return;
+      pending = null;
+      if (threads.length === 1 && !threads[0].dismissed_at) {
+        choose({...threads[0], parent_message_id: msg.id}, trigger, rect);
+      } else {
+        begin(msg.id, null, threads.map(t => t.id), rect, trigger);
+      }
+    }
+    function renderPanel(msg) {
+      if (!panel || !msg) return;
+      const o = syncOpts(msg);
+      if (pending) {
+        let box = panel.querySelector('.comment-draft-box');
+        if (!box) {
+          box = buildDraftBox(pending, o);
+          panel.replaceChildren(box);
+        }
+        syncDraftBoxMeta(box, pending, resolveCommentTarget(o.conv, msg, null, null, o.projects, o.guestNoAgents), o);
+        colors(box, pending, false);
+        preview(box);
+        return;
+      }
+      const threads = msg.comment_threads || [];
+      const unanchored = t => !anchors.get(msg.id)?.find(a => a.thread.id === t.id)?.range;
+      if (!activeTid) {
+        const rows = threads.filter(t => !subset || subset.includes(t.id));
+        const live = rows.filter(t => !t.dismissed_at), old = rows.filter(t => t.dismissed_at);
+        const button = t => el('button', {class: 'comment-choice quiet ctl-face', type: 'button',
+          onclick: () => choose({...t, parent_message_id: msg.id}, msgButton(msg))},
+          el('span', {'data-color': t.highlight_color || 'amber', text: clipQuoteText(t.quote_text, 64)}),
+          el('small', {text: (t.created_by?.display_name || t.created_by?.handle || 'Comment') +
+            ' · ' + Math.max(0, t.message_count - 1) + ' replies' + (unanchored(t) ? ' · unanchored' : '')}));
+        const reveal = panel.querySelector('details')?.open;
+        panel.replaceChildren(...live.map(button));
+        if (old.length) panel.append(el('details', {open: reveal},
+          el('summary', {text: 'Dismissed (' + old.length + ')'}), old.map(button)));
+        return;
+      }
+      const thread = threads.find(t => t.id === activeTid) || loaded.get(activeTid)?.thread;
+      if (!thread) {
+        panel.textContent = loaded.get(activeTid)?.error || 'Loading comments…';
+        return;
+      }
+      o.canReply = o.canReply && !thread.dismissed_at;
+      const old = panel.querySelector('.comment-card');
+      const card = reconcileThreadCard(old, thread, msg, d.getMsgNode(msg.id), !!thread.dismissed_at, o);
+      if (!old) panel.replaceChildren(card);
+      const chip = card.querySelector('.comment-quote-chip');
+      chip.dataset.color = thread.highlight_color || 'amber';
+      if (unanchored(thread)) chip.append(' · unanchored');
+      colors(card.querySelector('.comment-card-head'), thread, true);
+      preview(card.querySelector('form'));
+      growVisibleInputs();
+    }
+    function msgButton(msg) { return d.getMsgNode(msg.id)?.querySelector('.comment-count'); }
+    function openThreadById(mid, tid, opts) {
       if (tid == null) return;
       focusThreadId = tid;
-      expanded.add(tid);
-      var parentMsg = d.getMsg ? d.getMsg(parentMid) : null;
-      if (parentMsg) {
-        var found = (parentMsg.comment_threads || []).find(function (t) { return t.id === tid; });
-        if (found && found.dismissed_at != null) dismissedOpen.add(parentMid);
-        patchParentById(parentMid);
-      }
-      ensureLoaded(tid, Object.assign({ force: true, passive: false, markRead: true }, opts || {}));
+      pending = null;
+      begin(mid, tid);
+      ensureLoaded(tid, Object.assign({force: true, passive: false, markRead: true}, opts || {}));
     }
 
     function openCreate(ctx) {
-      var conv = d.getConv ? d.getConv() : null;
+      const conv = d.getConv?.();
       if (!ctx || !canWrite(conv)) return;
       hidePill();
-      var prevParent = pending ? pending.parentMsgId : null;
-      epoch += 1;
-      var parentMsg = d.getMsg ? d.getMsg(ctx.messageId) : null;
-      var targetInfo = resolveCommentTarget(conv, parentMsg, null, null, d.getProjects ? d.getProjects() : [], isGuestNoAgents());
-      pending = {
-        parentMsgId: ctx.messageId,
-        quoteText: ctx.quoteText,
-        anchorKind: ctx.anchorKind || 'body',
-        targetId: targetInfo.showSelector && targetInfo.defaultTarget ? targetInfo.defaultTarget.id : null,
-        body: '',
-        error: '',
-        sending: false,
-        epoch: epoch,
-        clientMsgId: 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
-      };
-      if (prevParent != null && prevParent !== ctx.messageId) patchParentById(prevParent);
-
-      if (d.isPhoneViewport && d.isPhoneViewport()) {
+      notebook();
+      const coords = coordinates(ctx);
+      const key = JSON.stringify([ctx.messageId, ctx.quoteText, coords]);
+      const draft = drafts.get(key) || {key, parentMsgId: ctx.messageId, quoteText: ctx.quoteText,
+        anchorKind: ctx.anchorKind || 'body', coords, highlight_color: 'amber', body: '', error: '',
+        clientMsgId: 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)};
+      draft.epoch = ++epoch;
+      drafts.set(key, draft);
+      if ((d.viewportWidth?.() ?? root.innerWidth) < 640) {
+        currentWindow?.();
+        currentWindow = hideWindow;
+        pending = draft;
         pending.sheet = true;
-        openMobileSheet(pending, targetInfo);
+        getCandidates(true);
+        openMobileSheet(draft, resolveCommentTarget(projectedConv(), d.getMsg(ctx.messageId), null, null,
+          d.getProjects?.() || [], isGuestNoAgents()));
       } else {
-        patchParentById(ctx.messageId);
-        var node = d.getMsgNode ? d.getMsgNode(ctx.messageId) : null;
-        if (node) {
-          highlightQuote(node, pending.quoteText, root);
-          var ta = node.querySelector('.comment-draft-input');
-          if (ta) ta.focus();
-        }
+        pending = draft;
+        pending.sheet = false;
+        begin(ctx.messageId, null, null, ctx.range?.getBoundingClientRect?.());
+        const ta = panel.querySelector('textarea');
+        if (ta) { ta.focus({preventScroll: true}); growVisibleInputs(); }
       }
     }
 
     function cancelCreate() {
-      closeMention();
-      closeMobileSheet();
-      if (!pending) return;
-      var mid = pending.parentMsgId;
-      pending = null;
-      clearQuoteHighlight(root.document, root);
-      patchParentById(mid);
+      if (pending?.body?.trim() && !root.confirm('Discard this unsent comment?')) return;
+      if (pending) drafts.delete(pending.key);
+      hideWindow();
     }
 
     function submitCreate(ta, sendBtn, errEl) {
@@ -1269,28 +1499,31 @@
       if (sendBtn) sendBtn.disabled = true;
       if (errEl) errEl.hidden = true;
       var payload = {
+        ...pending.coords, highlight_color: pending.highlight_color,
         quote_text: pending.quoteText,
         anchor_kind: pending.anchorKind,
         body: bodyText,
         client_msg_id: pending.clientMsgId,
       };
-      if (pending.targetId != null) payload.target_principal_id = pending.targetId;
+      if (!explicit(bodyText).length && pending.targetId != null) payload.target_principal_id = pending.targetId;
       var mid = pending.parentMsgId;
+      var sentDrafts = drafts;
       var mine = pending;                         // this draft: a newer one started meanwhile is left alone
       var myEpoch = convEpoch;
       var curConv = d.getConv ? d.getConv() : null;
       var myConvId = curConv ? curConv.id : null;
       d.api('POST', '/api/v1/messages/' + mid + '/comments', payload).then(function (r) {
+        sentDrafts.delete(mine.key);
+        mine.sending = false;
         var nowConv = d.getConv ? d.getConv() : null;
         if (convEpoch !== myEpoch || !nowConv || nowConv.id !== myConvId) return;
         if (pending === mine) {
           closeMention();
           closeMobileSheet();
           pending = null;
-          clearQuoteHighlight(root.document, root);
+          if (r.thread) begin(mid, r.thread.id);
         }
         if (r && r.thread) {
-          expanded.add(r.thread.id);
           loaded.set(r.thread.id, {
             thread: r.thread,
             messages: r.message ? [r.message] : [],
@@ -1302,9 +1535,9 @@
         patchParentById(mid);
         if (d.scheduleRefresh) d.scheduleRefresh({ convs: true, board: true });
       }).catch(function (e) {
+        mine.sending = false;
         var nowConv = d.getConv ? d.getConv() : null;
         if (convEpoch !== myEpoch || !nowConv || nowConv.id !== myConvId) return;
-        mine.sending = false;
         if (pending !== mine) return;             // cancelled or replaced: its error is nobody's now
         if (sendBtn) sendBtn.disabled = false;
         if (errEl) {
@@ -1321,6 +1554,7 @@
         if (ta) ta.focus();
         return;
       }
+      if (sendBtn?.disabled) return;
       if (sendBtn) sendBtn.disabled = true;
       if (errEl) errEl.hidden = true;
       var sel = form ? form.querySelector('.comment-target-select') : null;
@@ -1328,16 +1562,17 @@
         body: bodyText,
         client_msg_id: 'cr_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
       };
-      if (sel && sel.value) payload.target_principal_id = Number(sel.value);
+      if (!explicit(bodyText).length && sel && sel.value) payload.target_principal_id = Number(sel.value);
       var myEpoch = convEpoch;
       var curConv = d.getConv ? d.getConv() : null;
       var myConvId = curConv ? curConv.id : null;
+      const sent = drafts, draftAtSend = sent.get(tid);
       d.api('POST', '/api/v1/comments/' + tid + '/messages', payload).then(function (r) {
+        if (sent.get(tid) === draftAtSend) sent.delete(tid);
         var nowConv = d.getConv ? d.getConv() : null;
         if (convEpoch !== myEpoch || !nowConv || nowConv.id !== myConvId) return;
-        closeMention();
-        drafts.delete(tid);
-        if (ta) {
+        if (mentionState.ta === ta) closeMention();
+        if (ta && ta.value.trim() === bodyText) {
           ta.value = '';
           growCommentTextarea(ta, d.growTextarea, root);
         }
@@ -1374,7 +1609,7 @@
         if (!r || !r.thread) return;
         var prev = loaded.get(tid);
         if (prev) loaded.set(tid, Object.assign({}, prev, { thread: r.thread }));
-        if (dismissed) expanded.delete(tid);
+        if (dismissed && activeTid === tid) win?.close();
         if (d.updateParentThread) d.updateParentThread(r.thread.parent_message_id, r.thread);
         patchParentById(r.thread.parent_message_id);
         if (d.scheduleRefresh) d.scheduleRefresh({ convs: true, board: true });
@@ -1398,13 +1633,13 @@
           populateTargetSelect(targetSel, targetInfo, pend.targetId);
           targetSel.onchange = function () { pend.targetId = Number(targetSel.value) || null; };
         } else {
-          pend.targetId = null;
+          if (!fetching) pend.targetId = null;
           targetSel.onchange = null;
           targetSel.replaceChildren();
         }
       }
       if (ta) {
-        ta.placeholder = targetInfo.showSelector ? 'Add comment (@ to mention, Ctrl+Enter to send)' : 'Add comment (Ctrl+Enter to send)';
+        ta.placeholder = composerPlaceholder('Add comment', targetInfo);
       }
     }
 
@@ -1412,11 +1647,17 @@
       if (!pending || !pending.sheet || !isSheetOpen()) return;
       var conv = d.getConv ? d.getConv() : null;
       var parentMsg = d.getMsg ? d.getMsg(pending.parentMsgId) : null;
-      var targetInfo = resolveCommentTarget(conv, parentMsg, null, null, d.getProjects ? d.getProjects() : [], isGuestNoAgents());
+      var targetInfo = resolveCommentTarget(projectedConv(), parentMsg, null, null, d.getProjects ? d.getProjects() : [], isGuestNoAgents());
       applyMobileSheetMeta(pending, targetInfo);
+      preview(root.document.getElementById('comment-sheet-form'));
     }
 
     // Mobile sheet & floating pill
+    function sheetTab(ev) {
+      if (ev.key !== 'Tab') return;
+      const sheet = ev.target.closest?.('#comment-sheet[open]');
+      if (sheet && sheet._lcOwner === me) root.LyraFloatShell.cycleTab(sheet, ev);
+    }
     function openMobileSheet(pend, targetInfo) {
       var sheet = root.document && root.document.getElementById('comment-sheet');
       if (!sheet) return;
@@ -1428,23 +1669,21 @@
       var form = sheet.querySelector('#comment-sheet-form');
 
       sheet._lcOwner = me;
+      root.addEventListener('keydown', sheetTab, true);
       if (quoteEl) quoteEl.textContent = pend.quoteText;
       applyMobileSheetMeta(pend, targetInfo);
       if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
       if (ta) {
         ta.value = pend.body || '';
+        if (pend.caret) ta.setSelectionRange(...pend.caret);
+        ta.onselectionchange = () => { pend.caret = [ta.selectionStart, ta.selectionEnd]; };
         ta.oninput = function () {
           pend.body = ta.value;
           growCommentTextarea(ta, d.growTextarea, root);
           if (form) attachMention(ta, form);
         };
-        ta.onkeydown = function (ev) {
-          if (handleMentionKey(ev, ta)) return;
-          if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
-            ev.preventDefault();
-            submitCreate(ta, sendBtn, errEl);
-          }
-        };
+        ta.onkeydown = ev => composerKey(ev, ta, handleMentionKey,
+          () => submitCreate(ta, sendBtn, errEl));
       }
       if (sendBtn) sendBtn.disabled = false;
       if (cancelBtn) cancelBtn.onclick = function () { cancelCreate(); };
@@ -1454,9 +1693,10 @@
           submitCreate(ta, sendBtn, errEl);
         };
       }
+      if (form) { colors(form, pend, false); preview(form); }
       sheet.oncancel = function (ev) {
         ev.preventDefault();
-        cancelCreate();
+        if (mentionState.open) closeMention(); else hideWindow();
       };
       sheet.onclick = function (ev) {
         if (ev.target === sheet) cancelCreate();
@@ -1474,13 +1714,19 @@
     function closeMobileSheet() {
       var sheet = root.document && root.document.getElementById('comment-sheet');
       if (!sheet || (sheet._lcOwner && sheet._lcOwner !== me)) return;
+      root.removeEventListener('keydown', sheetTab, true);
       sheet._lcOwner = null;
       var sform = sheet.querySelector('#comment-sheet-form');
       var scancel = sheet.querySelector('#comment-sheet-cancel');
       var sbody = sheet.querySelector('#comment-sheet-body');
-      if (sform) sform.onsubmit = null;
+      if (sform) {
+        sform.onsubmit = sform.onchange = null;
+        removeColor(sform.querySelector('.comment-color'));
+        sform.querySelectorAll('.comment-notify,.comment-key-hint').forEach(n => n.remove());
+      }
       if (scancel) scancel.onclick = null;
       if (sbody) { sbody.oninput = null; sbody.onkeydown = null; }
+      if (sbody) sbody.onselectionchange = null;
       sheet.oncancel = null;
       sheet.onclick = null;
       var quoteEl = sheet.querySelector('#comment-sheet-quote');
@@ -1565,7 +1811,7 @@
             var curT = pMsg && (pMsg.comment_threads || []).find(function (t) { return t.id === payload.thread_id; });
             if (curT) {
               curT.dismissed_at = payload.op === 'dismissed' ? (Date.now() / 1000) : null;
-              if (payload.op === 'dismissed') expanded.delete(payload.thread_id);
+              if (payload.op === 'dismissed' && activeTid === payload.thread_id) win?.close();
               patchParentById(payload.parent_message_id);
             }
           }
@@ -1618,8 +1864,14 @@
       return false;
     }
 
-    function resetConv() {
+    function resetConv(purge) {
       convEpoch += 1;
+      ++fetchSeq;
+      fetching = false;
+      candidateKey = candidates = null;
+      hideWindow();
+      anchors.clear();
+      if (purge) notebooks.clear();
       closeMention();
       closeMobileSheet();
       hidePill();
@@ -1630,7 +1882,7 @@
       expanded.clear();
       dismissedOpen.clear();
       loaded.clear();
-      drafts.clear();
+      drafts = new Map();
       clearQuoteHighlight(root.document, root);
     }
 
@@ -1642,7 +1894,7 @@
     function growVisibleInputs() {
       var doc = root.document;
       if (!doc) return;
-      var box = messagesBox();
+      var box = panel;
       if (box) growCommentInputsIn(box, d.growTextarea, root);
       if (isSheetOpen()) {
         var sheetTa = doc.getElementById('comment-sheet-body');
@@ -1651,11 +1903,11 @@
     }
 
     function syncVisibleThreads() {
+      if (win || pending) getCandidates(false);
       var seen = new Set();
-      var doc = root.document;
       var box1 = messagesBox();
       if (box1 && typeof box1.querySelectorAll === 'function') {
-        var stacks = box1.querySelectorAll('.comment-stack[data-parent-msg-id]');
+        var stacks = box1.querySelectorAll('.comment-count[data-parent-msg-id]');
         for (var i = 0; i < stacks.length; i++) {
           var raw = Number(stacks[i].dataset && stacks[i].dataset.parentMsgId);
           if (Number.isFinite(raw) && raw > 0) seen.add(raw);
@@ -1673,7 +1925,9 @@
     }
 
     return {
-      syncMessageEl: function (msgEl, m) { return syncCommentStack(msgEl, m, syncOpts(m)); },
+      syncMessageEl: syncMessageEl,
+      hide: hideWindow,
+      invalidate: () => { if (win || pending) getCandidates(true); },
       openCreate: openCreate,
       cancelCreate: cancelCreate,
       openThreadById: openThreadById,
@@ -1725,7 +1979,7 @@
     isThreadUnread: isThreadUnread,
     patchThreadList: patchThreadList,
     formatProgressText: formatProgressText,
-    syncCommentStack: syncCommentStack,
+    syncCommentBadge, reconcileThreadCard, anchorIndex,
     create: create,
   };
 

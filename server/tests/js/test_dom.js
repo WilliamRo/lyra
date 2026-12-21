@@ -2543,6 +2543,22 @@
     }
   });
 
+  test('Task #414 quote resolution and bounded float placement', function () {
+    const {anchorIndex} = window.LyraComments;
+    assert.eq(anchorIndex('a x b x', 'x'), -1);
+    assert.eq(anchorIndex('a x b x', 'x', {quote_occurrence: 1}), 6);
+    assert.eq(anchorIndex('a x b x', 'x', {quote_prefix: 'a ', quote_occurrence: 1}), 2);
+    assert.eq(anchorIndex('a x b x', 'x', {quote_suffix: ' b'}), 2);
+    assert.eq(anchorIndex('unique', 'uniq'), 0);
+    assert.eq(anchorIndex('changed', 'missing', {quote_occurrence: 0}), -1);
+    const bounds = {left: 0, top: 0, right: 960, bottom: 640};
+    const anchor = {left: 100, top: 20, right: 120, bottom: 60};
+    const place = window.LyraFloatShell.place;
+    assert.eq(place(bounds, anchor, 380, 420).x, 132);
+    assert.eq(place(bounds, {...anchor, left: 800, right: 900}, 380, 420).x, 408);
+    assert.eq(place(bounds, {...anchor, top: 450, bottom: 480}, 380, 420).y, 220);
+  });
+
   test('dom comments: selection context, KaTeX copy strip, highlight fallback, and keyed sync preserving .md-q & reply drafts', function () {
     var CM = window.LyraComments;
     assert.ok(CM, 'LyraComments available in DOM');
@@ -2649,9 +2665,12 @@
       viewerId: 1,
       onDraftChange: function (tid, patch) { drafts.set(tid, Object.assign({}, drafts.get(tid) || {}, patch)); },
     };
-    CM.syncCommentStack(msgEl1, msgData, syncOpts);
-    var ta = msgEl1.querySelector('.comment-reply-input');
-    assert.ok(ta, 'reply textarea mounted inside .comment-stack');
+    CM.syncCommentBadge(msgEl1, msgData, syncOpts);
+    assert.eq(msgEl1.querySelector('.comment-stack'), null);
+    var panel = CM.reconcileThreadCard(null, thread, msgData, msgEl1, false, syncOpts);
+    root.appendChild(panel);
+    var ta = panel.querySelector('.comment-reply-input');
+    assert.ok(ta, 'reply textarea mounted inside the comment window');
     ta.focus();
     ta.value = 'Draft reply in progress';
     ta.dispatchEvent(new Event('input', { bubbles: true }));
@@ -2660,17 +2679,18 @@
     loaded.get(10).messages.push({ id: 202, body: 'Agent response arrived', sender: { id: 2, kind: 'agent', display_name: 'Gem' } });
     thread.message_count = 2;
     thread.latest_message_id = 202;
-    CM.syncCommentStack(msgEl1, msgData, syncOpts);
+    CM.syncCommentBadge(msgEl1, msgData, syncOpts);
+    CM.reconcileThreadCard(panel, thread, msgData, msgEl1, false, syncOpts);
 
-    assert.eq(msgEl1.querySelectorAll('.comment-msg').length, 2, 'new comment message added in place');
-    assert.eq(msgEl1.querySelector('.comment-reply-input'), ta, 'same reply textarea element preserved');
+    assert.eq(panel.querySelectorAll('.comment-msg').length, 2, 'new comment message added in place');
+    assert.eq(panel.querySelector('.comment-reply-input'), ta, 'same reply textarea element preserved');
     assert.eq(ta.value, 'Draft reply in progress', 'unsent comment reply preserved');
     assert.eq(document.activeElement, ta, 'reply textarea keeps focus');
     assert.eq(msgEl1.querySelector('.md-q-input'), qInput, 'same .md-q input element preserved');
     assert.eq(qInput.value, 'staging-eu', '.md-q input value preserved');
 
-    // Selection inside .comment-stack itself is rejected
-    var cmBody = msgEl1.querySelector('.comment-msg-body');
+    // Selection inside the comment window itself is rejected
+    var cmBody = panel.querySelector('.comment-msg-body');
     var rInComment = document.createRange();
     rInComment.selectNodeContents(cmBody);
     sel.removeAllRanges();
@@ -2719,6 +2739,7 @@
     var resolves = [];
     var ui = CM.create({
       api: function (method, url) {
+        if (url.endsWith('comment-mention-candidates')) return Promise.resolve([]);
         fetchedUrls.push([method, url]);
         return new Promise(function (resolve) { resolves.push(resolve); });
       },
@@ -2727,6 +2748,7 @@
       getConv: function () { return conv; },
       getConvMeta: function () { return convMeta; },
       getViewer: function () { return { id: 1, kind: 'owner' }; },
+      viewportWidth: () => 390,
       getMsg: function (id) { return id === 70 ? parentMsg : null; },
       getMsgNode: function (id) { return id === 70 ? msgEl : null; },
       isPhoneViewport: function () { return true; },
@@ -2752,14 +2774,14 @@
 
       // 2. Expand thread -> markRead:true, passive:false
       ui.syncMessageEl(msgEl, parentMsg);
-      msgEl.querySelector('.comment-toggle').click();
+      msgEl.querySelector('.comment-count').click();
       assert.eq(fetchedUrls[0][1], '/api/v1/comments/11');
       resolves.shift()({ thread: parentMsg.comment_threads[0], messages: serverThreadMsgs });
       return Promise.resolve().then(function () {
         assert.eq(markReadCalls.length, 1, 'explicit open marks read');
-        assert.eq(msgEl.querySelectorAll('.comment-body > .comment-quote-banner').length, 0, 'redundant quote banner removed from expanded card');
-        assert.eq(msgEl.querySelector('.comment-card.is-expanded .comment-quote-chip').textContent, 'Check queue', 'expanded header shows full unquoted text');
-        var waitPill = msgEl.querySelector('.comment-msg-status .dlv[data-state="waiting"]');
+        assert.eq(document.querySelectorAll('.float-shell .comment-body > .comment-quote-banner').length, 0, 'redundant quote banner removed from expanded card');
+        assert.eq(document.querySelector('.float-shell .comment-card.is-expanded .comment-quote-chip').textContent, 'Check queue · unanchored', 'expanded header shows full unquoted text');
+        var waitPill = document.querySelector('.float-shell .comment-msg-status .dlv[data-state="waiting"]');
         assert.ok(waitPill && waitPill.textContent.indexOf('waiting') !== -1, 'initial waiting delivery shown as pill');
 
         // 3. Background SSE 'comment' arrives -> uses passive=1 AND does NOT call markConvRead!
@@ -2773,7 +2795,8 @@
 
         // 4. message_state 'delivered' updates group comment status out of waiting immediately
         ui.onEvent('message_state', { conversation_id: 9, comment_thread_id: 11, parent_message_id: 70, message_id: 71, state: 'delivered' });
-        assert.eq(msgEl.querySelectorAll('.comment-msg-status').length, 0, 'delivered state clears delivery pills immediately');
+        assert.eq(document.querySelectorAll('.float-shell .comment-msg-status').length, 0, 'delivered state clears delivery pills immediately');
+        ui.resetConv();
       });
     } finally {
       sheet.remove();
@@ -3013,6 +3036,7 @@
       getConv: function () { return conv; },
       getConvMeta: function () { return { id: 12, last_read_message_id: 82 }; },
       getViewer: function () { return owner; },
+      viewportWidth: () => phoneMode ? 390 : 1440,
       getMsg: function (id) { return id === 80 ? parentMsg : null; },
       getMsgNode: function (id) { return id === 80 ? msgEl : null; },
       isPhoneViewport: function () { return phoneMode; },
@@ -3028,7 +3052,7 @@
     try {
       // Desktop draft textarea starts single-line (rows="1") and grows post-mount on multiline input
       ui.openCreate({ messageId: 80, quoteText: 'Check sizing', anchorKind: 'body' });
-      var draftTa = msgEl.querySelector('.comment-draft-input');
+      var draftTa = document.querySelector('.float-shell .comment-draft-input');
       assert.ok(draftTa, 'draft textarea mounted');
       assert.eq(draftTa.getAttribute('rows'), '1');
       var hDraftSingle = parseFloat(draftTa.style.height);
@@ -3040,13 +3064,13 @@
       draftTa.dispatchEvent(new Event('input', { bubbles: true }));
       assert.eq(draftTa.style.overflowY, 'auto', 'overflow-y switches to auto at cap');
       assert.ok(parseFloat(draftTa.style.height) <= 180, 'capped <= 180px');
-      ui.cancelCreate();
+      document.querySelector('.float-shell .float-close').click();
 
       // Expand reply thread: check rows="1", multiline auto-grow, cap, submit reset, and collapse/re-expand restore
       ui.syncMessageEl(msgEl, parentMsg);
-      msgEl.querySelector('.comment-toggle').click();
+      msgEl.querySelector('.comment-count').click();
       await Promise.resolve();
-      var heads = msgEl.querySelectorAll('.comment-msg-head');
+      var heads = document.querySelectorAll('.float-shell .comment-msg-head');
       assert.eq(heads.length, 2, 'both comment headers rendered');
       assert.ok(heads[0].firstElementChild.classList.contains('avatar-xs'), 'owner avatar-xs precedes <strong>');
       assert.eq(heads[0].firstElementChild.nextElementSibling.tagName, 'STRONG');
@@ -3054,7 +3078,7 @@
       assert.eq(heads[1].querySelector('strong').textContent, 'Gem');
       assert.ok(heads[1].textContent.indexOf('\u25c6') !== -1, 'custom agent icon rendered');
 
-      var replyTa = msgEl.querySelector('.comment-reply-input');
+      var replyTa = document.querySelector('.float-shell .comment-reply-input');
       assert.eq(replyTa.getAttribute('rows'), '1');
       var h1 = parseFloat(replyTa.style.height);
       replyTa.value = 'r1\nr2\nr3\nr4';
@@ -3063,43 +3087,43 @@
       assert.ok(hMulti > h1, 'reply textarea grows on multiline input');
       assert.eq(replyTa.style.overflowY, 'hidden');
 
-      // Collapse & re-expand must keep/restore multiline draft height after mounting (offsetParent !== null)
-      msgEl.querySelector('.comment-toggle').click();
-      assert.eq(msgEl.querySelector('.comment-reply-input'), null);
-      msgEl.querySelector('.comment-toggle').click();
+      // Close and reopen the floating thread.
+      document.querySelector('.float-shell .float-close').click();
+      assert.eq(document.querySelector('.float-shell .comment-reply-input'), null);
+      msgEl.querySelector('.comment-count').click();
       await Promise.resolve();
-      var reopenedTa = msgEl.querySelector('.comment-reply-input');
+      var reopenedTa = document.querySelector('.float-shell .comment-reply-input');
       assert.ok(parseFloat(reopenedTa.style.height) >= 60, 'restored draft re-measures after expand');
 
       // Live principal avatar/name refresh updates .comment-msg-head without touching unsent reply draft
       agent = { id: 3, kind: 'agent', role: 'consul', display_name: 'Gem Star', handle: 'gem', status: 'admitted', avatar: { icon: 'star', color: 'teal' } };
       ui.syncVisibleThreads();
-      var updatedHead = msgEl.querySelectorAll('.comment-msg-head')[1];
+      var updatedHead = document.querySelectorAll('.float-shell .comment-msg-head')[1];
       assert.eq(updatedHead.querySelector('strong').textContent, 'Gem Star');
       assert.ok(updatedHead.textContent.indexOf('\u2605') !== -1, 'updated avatar glyph rendered in comment header');
-      assert.eq(msgEl.querySelector('.comment-reply-input').value, 'r1\nr2\nr3\nr4', 'draft text preserved across live avatar sync');
+      assert.eq(document.querySelector('.float-shell .comment-reply-input').value, 'r1\nr2\nr3\nr4', 'draft text preserved across live avatar sync');
 
       // Submit reply clears and shrinks textarea back to 1-line hidden overflow
-      msgEl.querySelector('.comment-reply-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      document.querySelector('.float-shell .comment-reply-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
       replyResolves.shift()({
         thread: parentMsg.comment_threads[0],
         message: { id: 83, body: 'r1\nr2\nr3\nr4', sender: owner, created_at: 102 },
       });
       await Promise.resolve();
-      var clearedTa = msgEl.querySelector('.comment-reply-input');
+      var clearedTa = document.querySelector('.float-shell .comment-reply-input');
       assert.eq(clearedTa.value, '');
       assert.eq(clearedTa.style.overflowY, 'hidden');
       assert.eq(parseFloat(clearedTa.style.height), 36, 'reply textarea resets to 36px min height after submit');
 
       // Phone #comment-sheet-body grows when sheet is open and resets inline height on close
       phoneMode = true;
-      ui.openCreate({ messageId: 80, quoteText: 'Check sizing', anchorKind: 'body' });
+      ui.openCreate({ messageId: 80, quoteText: 'Phone sizing', anchorKind: 'body' });
       assert.eq(sheetTa.getAttribute('rows'), '1');
       var hSheet1 = parseFloat(sheetTa.style.height);
       sheetTa.value = 'p1\np2\np3\np4';
       sheetTa.dispatchEvent(new Event('input', { bubbles: true }));
       assert.ok(parseFloat(sheetTa.style.height) > hSheet1, 'mobile sheet textarea grows on input');
-      ui.cancelCreate();
+      ui.resetConv(true);
       assert.eq(sheetTa.style.height, '', 'closing sheet clears inline height');
     } finally {
       sheet.remove();
@@ -4023,6 +4047,7 @@
                   'avatar.css',
                   'app.css',
                   'work-inspector.css',
+                  'float-shell.css',
                   'comments.css',
                 ], 'lazy CSS inserted in exact original index.html cascade order');
               });

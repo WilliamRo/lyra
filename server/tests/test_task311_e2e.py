@@ -314,14 +314,14 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
       gc.send('Input.dispatchMouseEvent', {'type': kind, 'x': sel_xy[0], 'y': sel_xy[1], 'button': 'right', 'clickCount': 1})
     gc.wait_for("!document.getElementById('msg-menu').hidden", timeout=4)
     self.board_click(gc, '#msg-menu [data-act="comment-selection"]')
-    gc.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{agent_mid}\"] .comment-draft-input')", timeout=5)
-    self.assertIsNone(gc.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{agent_mid}\"] .comment-draft-box .comment-target-select')"))
+    gc.wait_for(f"!!document.querySelector('.float-shell .comment-draft-input')", timeout=5)
+    self.assertIsNone(gc.eval(f"document.querySelector('.float-shell .comment-draft-box .comment-target-select')"))
 
-    self.board_click(gc, f'#messages .msg[data-msg-id="{agent_mid}"] .comment-draft-input')
+    self.board_click(gc, f'.float-shell .comment-draft-input')
     gc.send('Input.insertText', {'text': 'Guest comment while OFF'})
-    self.board_click(gc, f'#messages .msg[data-msg-id="{agent_mid}"] .comment-draft-box button[type="submit"]')
-    gc.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{agent_mid}\"] .comment-card[data-thread-id] .comment-reply-input')", timeout=6)
-    self.assertIsNone(gc.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{agent_mid}\"] .comment-card .comment-target-select')"))
+    self.board_click(gc, f'.float-shell .comment-draft-box button[type="submit"]')
+    gc.wait_for(f"!!document.querySelector('.float-shell .comment-card[data-thread-id] .comment-reply-input')", timeout=6)
+    self.assertIsNone(gc.eval(f"document.querySelector('.float-shell .comment-card .comment-target-select')"))
 
     # Guest posts message while OFF -> visible in Guest & Owner views, zero delivery pills, zero DB deliveries.
     self.board_click(gc, '#compose-body')
@@ -346,7 +346,7 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
       " && document.querySelector('#compose-route')?.textContent.includes('Default:')",
       timeout=8,
     )
-    gc.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{agent_mid}\"] .comment-card .comment-target-select')", timeout=8)
+    gc.wait_for(f"!!document.querySelector('.float-shell .comment-card .comment-target-select')", timeout=8)
 
     self.board_click(gc, '#compose-body')
     gc.send('Input.insertText', {'text': '@'})
@@ -408,7 +408,7 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
     mgc.wait_for("!document.getElementById('comment-pill').hidden", timeout=5)
     self.board_click(mgc, '#comment-pill')
     mgc.wait_for("document.getElementById('comment-sheet').open", timeout=5)
-    self.assertFalse(mgc.eval("document.getElementById('comment-sheet-target-wrap').hidden"))
+    mgc.wait_for("!document.getElementById('comment-sheet-target-wrap').hidden", timeout=5)
     opts = mgc.eval("Array.from(document.getElementById('comment-sheet-target').options).map(o => Number(o.value))")
     self.assertIn(gem_pid, opts)
     if dario_pid in opts and dario_pid != gem_pid:
@@ -429,7 +429,7 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
     mgc.wait_for(
       "document.getElementById('comment-sheet-target-wrap').hidden === true"
       " && document.getElementById('comment-sheet-target').options.length === 0"
-      " && document.getElementById('comment-sheet-body').placeholder === 'Add comment (Ctrl+Enter to send)'"
+      " && document.getElementById('comment-sheet-body').placeholder === 'Add comment (Ctrl/Cmd+Enter to send)'"
       " && (() => { const items = [...document.querySelectorAll('#comment-sheet-form #comment-mention-list .mention-item')].map(li => li.dataset.handle); return items.includes('bob') && !items.includes('gem') && !items.includes('dario'); })()",
       timeout=8,
     )
@@ -458,13 +458,14 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
     self.assertIsNotNone(off_comment)
     self.assertEqual(self.board.app.db.all('SELECT * FROM message_deliveries WHERE message_id=?', (off_comment['id'],)), [])
 
+    self.board_click(mgc, '.float-shell .float-close')
     # Direction B: OFF -> ON on open mobile comment sheet with draft, focus & open @mention list.
     select_agent_quote(mgc)
     mgc.wait_for("!document.getElementById('comment-pill').hidden", timeout=5)
     self.board_click(mgc, '#comment-pill')
     mgc.wait_for("document.getElementById('comment-sheet').open", timeout=5)
     self.assertTrue(mgc.eval("document.getElementById('comment-sheet-target-wrap').hidden"))
-    self.assertEqual(mgc.eval("document.getElementById('comment-sheet-body').placeholder"), 'Add comment (Ctrl+Enter to send)')
+    self.assertEqual(mgc.eval("document.getElementById('comment-sheet-body').placeholder"), 'Add comment (Ctrl/Cmd+Enter to send)')
 
     self.board_click(mgc, '#comment-sheet-body')
     mgc.send('Input.insertText', {'text': 'Mobile draft on @'})
@@ -478,7 +479,7 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
     mgc.wait_for(
       "document.getElementById('comment-sheet-target-wrap').hidden === false"
       f" && document.getElementById('comment-sheet-target').value === {json.dumps(str(gem_pid))}"
-      " && document.getElementById('comment-sheet-body').placeholder === 'Add comment (@ to mention, Ctrl+Enter to send)'"
+      " && document.getElementById('comment-sheet-body').placeholder === 'Add comment (@ to mention, Ctrl/Cmd+Enter to send)'"
       " && (() => { const items = [...document.querySelectorAll('#comment-sheet-form #comment-mention-list .mention-item')].map(li => li.dataset.handle); return items.includes('gem') && items.includes('dario'); })()",
       timeout=8,
     )
@@ -521,7 +522,7 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
       dgc.send('Input.dispatchMouseEvent', {'type': kind, 'x': sel_xy[0], 'y': sel_xy[1], 'button': 'right', 'clickCount': 1})
     dgc.wait_for("!document.getElementById('msg-menu').hidden", timeout=4)
     self.board_click(dgc, '#msg-menu [data-act="comment-selection"]')
-    draft_box_sel = f'#messages .msg[data-msg-id="{agent_mid}"] .comment-draft-box'
+    draft_box_sel = f'.float-shell .comment-draft-box'
     draft_ta_sel = f'{draft_box_sel} .comment-draft-input'
     dgc.wait_for(f"!!document.querySelector({json.dumps(draft_ta_sel)})", timeout=5)
     if dario_pid != gem_pid:
@@ -557,7 +558,7 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
       const ta = document.querySelector({json.dumps(draft_ta_sel)});
       return ta === window._deskTa && document.activeElement === ta && ta.value === 'Desktop draft @' && ta.selectionStart === 15;
     }})()"""))
-    self.board_click(dgc, f'{draft_box_sel} button.quiet')
+    self.board_click(dgc, '.float-shell .float-close')
     dgc.wait_for(f"!document.querySelector({json.dumps(draft_box_sel)})", timeout=4)
 
     # Main composer open @mention menu across ON -> OFF -> ON (in-place filter + zero-match close/reopen).

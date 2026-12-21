@@ -86,8 +86,8 @@ class Task353E2E(unittest.TestCase):
     self.right_click(c, *at)
     c.wait_for("!!document.querySelector('.ext-msg-menu [data-act=\"comment-selection\"]')", timeout=6)
     self.board_click(c, '.ext-msg-menu [data-act="comment-selection"]')
-    c.wait_for(f"!!document.querySelector({json.dumps(self.row(mid) + ' .comment-draft-input')})", timeout=8)
-    c.eval(f"document.querySelector({json.dumps(self.row(mid) + ' .comment-draft-input')}).focus(), true")
+    c.wait_for(f"!!document.querySelector({json.dumps('.float-shell .comment-draft-input')})", timeout=8)
+    c.eval(f"document.querySelector({json.dumps('.float-shell .comment-draft-input')}).focus(), true")
     c.send('Input.insertText', {'text': text})
 
   def threads(self, partner, mid):
@@ -107,24 +107,29 @@ class Task353E2E(unittest.TestCase):
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(mid) + ' .msg-body')})", timeout=8)
     # i. Select words, right-click: Home's "Comment…" item opens the draft under the message; it sends to that org.
     self.start_comment(c, mid, 'renderer ships', 'Is Friday realistic?')
-    self.board_click(c, self.row(mid) + ' .comment-send-btn')
-    c.wait_for(f"!!document.querySelector({json.dumps(self.row(mid) + ' .comment-card')})"
-               f" && !document.querySelector({json.dumps(self.row(mid) + ' .comment-draft-input')})", timeout=10)
+    self.board_click(c, '.float-shell .comment-send-btn')
+    c.wait_for(f"!!document.querySelector({json.dumps(self.row(mid) + ' .comment-count')})"
+               f" && !document.querySelector({json.dumps('.float-shell .comment-draft-input')})", timeout=10)
     made = self.threads(partner, mid)
     self.assertEqual([(t['quote_text'], t['created_by'], t['source']) for t in made],
                      [('renderer ships', partner['guest_pid'], 'guest_api')])
     tid = made[0]['id']
-    card = self.row(mid) + f' .comment-card[data-thread-id="{tid}"]'
+    card = f'.float-shell .comment-card[data-thread-id="{tid}"]'
     # ii. A reply on that org arrives live in the open thread.
-    if c.eval(f"document.querySelector({json.dumps(card + ' .comment-toggle')}).getAttribute('aria-expanded')") != 'true':
-      self.board_click(c, card + ' .comment-toggle')
     partner['e_owner'].call('POST', f'/api/v1/comments/{tid}/messages', {'body': 'Yes, Friday works.'})
     c.wait_for(f"document.querySelector({json.dumps(card)})?.textContent.includes('Yes, Friday works.')", timeout=10)
     # iii. Its own thread: dismiss and reopen, on that org. Someone else's: no dismiss control at all.
     other = partner['e_owner'].call('POST', f'/api/v1/messages/{mid}/comments', {'quote_text': 'this week', 'body': 'Owner thread'})[1]['thread']['id']
-    other_card = self.row(mid) + f' .comment-card[data-thread-id="{other}"]'
+    self.board_click(c, '.float-shell .float-close')
+    c.wait_for(f"document.querySelector({json.dumps(self.row(mid) + ' .comment-count')})?.textContent.includes('2 comments')", timeout=10)
+    self.board_click(c, self.row(mid) + ' .comment-count')
+    self.board_click(c, '.float-shell .comment-choice:last-child')
+    other_card = f'.float-shell .comment-card[data-thread-id="{other}"]'
     c.wait_for(f"!!document.querySelector({json.dumps(other_card)})", timeout=10)
     self.assertFalse(c.eval(f"!!document.querySelector({json.dumps(other_card + ' .comment-dismiss-btn')})"))
+    self.board_click(c, '.float-shell .float-close')
+    self.board_click(c, self.row(mid) + ' .comment-count')
+    self.board_click(c, '.float-shell .comment-choice:first-child')
     self.board_click(c, card + ' .comment-dismiss-btn')
     c.wait_for(f"document.querySelector({json.dumps(card)})?.classList.contains('is-dismissed')"
                f" || !document.querySelector({json.dumps(card)})", timeout=8)
@@ -149,38 +154,38 @@ class Task353E2E(unittest.TestCase):
     a['e_owner'].call('POST', f'/api/v1/messages/{ma}/comments', {'quote_text': 'Alpha plan', 'body': 'Org A only'})
     c = self.page(home)
     self.open_thread(c, org_a, cid_a)
-    c.wait_for(f"!!document.querySelector({json.dumps(self.row(ma) + ' .comment-card')})", timeout=10)
+    c.wait_for(f"!!document.querySelector({json.dumps(self.row(ma) + ' .comment-count')})", timeout=10)
     # i. A draft open in Org A, then Org B: B's message with the same id shows no stack and no draft.
     self.start_comment(c, ma, 'release', 'Draft in A')
     c.eval(f"window.LyraFederation.openRemoteConv({org_b}, {cid_b}), true")
     c.wait_for(f"document.querySelector('{VIEW}').dataset.threadKey === '{org_b}:{cid_b}'"
                f" && !!document.querySelector({json.dumps(self.row(mb) + ' .msg-body')})", timeout=10)
     time.sleep(0.6)
-    self.assertEqual(c.eval(f"[!!document.querySelector('{VIEW} .comment-card'), !!document.querySelector('{VIEW} .comment-draft-input'),"
+    self.assertEqual(c.eval(f"[!!document.querySelector('{VIEW} .comment-count'), !!document.querySelector('.float-shell .comment-draft-input'),"
                             " !!document.querySelector('.comment-mention-list')]"), [False, False, False])
     # ii. Back in A with a draft, the next switch fails to build: neither the error nor B after Try again keeps it.
     self.open_thread(c, org_a, cid_a)
-    c.wait_for(f"!!document.querySelector({json.dumps(self.row(ma) + ' .comment-card')})", timeout=10)
+    c.wait_for(f"!!document.querySelector({json.dumps(self.row(ma) + ' .comment-count')})", timeout=10)
     self.start_comment(c, ma, 'release', 'Second draft')
     c.eval("""(() => { const make = Document.prototype.createElement; window.__boom = true;
       Document.prototype.createElement = function (tag, opts) {
-        if (window.__boom && String(tag).toLowerCase() === 'textarea' && !(this.activeElement?.closest?.('.comment-stack'))) {
+        if (window.__boom && String(tag).toLowerCase() === 'textarea' && !(this.activeElement?.closest?.('.float-shell'))) {
           window.__boom = false; throw new Error('simulated partial rejoin'); }
         return make.call(this, tag, opts); };
       return true; })()""")
     c.eval(f"window.LyraFederation.openRemoteConv({org_b}, {cid_b}), true")
     c.wait_for(f"!!document.querySelector('{VIEW} .ext-thread-error') || document.querySelector('{VIEW}').dataset.threadKey === '{org_b}:{cid_b}'", timeout=8)
-    self.assertFalse(c.eval(f"!!document.querySelector('{VIEW} .comment-draft-input, {VIEW} .comment-card')"))
+    self.assertFalse(c.eval(f"!!document.querySelector('.float-shell .comment-draft-input, {VIEW} .comment-count')"))
     c.eval(f"document.querySelector('{VIEW} .ext-thread-error button')?.click(), true")
     c.wait_for(f"document.querySelector('{VIEW}').dataset.threadKey === '{org_b}:{cid_b}' && !!document.querySelector({json.dumps(TA)})", timeout=8)
-    self.assertFalse(c.eval(f"!!document.querySelector('{VIEW} .comment-draft-input, {VIEW} .comment-card')"))
+    self.assertFalse(c.eval(f"!!document.querySelector('.float-shell .comment-draft-input, {VIEW} .comment-count')"))
     # iii. A draft open, then signing out: no comment draft, sheet or pill stays over the sign-in screen.
     self.open_thread(c, org_a, cid_a)
-    c.wait_for(f"!!document.querySelector({json.dumps(self.row(ma) + ' .comment-card')})", timeout=10)
+    c.wait_for(f"!!document.querySelector({json.dumps(self.row(ma) + ' .comment-count')})", timeout=10)
     self.start_comment(c, ma, 'release', 'Third draft')
     c.eval("showLogin(true), true")
     c.wait_for("!document.querySelector('#login').hidden", timeout=6)
-    self.assertEqual(c.eval(f"[!!document.querySelector('{VIEW} .comment-draft-input, {VIEW} .comment-card'), !!document.querySelector('#comment-sheet')?.open,"
+    self.assertEqual(c.eval(f"[!!document.querySelector('.float-shell .comment-draft-input, {VIEW} .comment-count'), !!document.querySelector('#comment-sheet')?.open,"
                             " !document.querySelector('#comment-pill')?.hidden]"), [False, False, False])
     self.clean(c, extra=('could not be drawn', 'simulated partial rejoin'))
 
@@ -243,11 +248,16 @@ class Task353E2E(unittest.TestCase):
     tid = partner['e_owner'].call('POST', f'/api/v1/messages/{m1}/comments', {'quote_text': 'First note', 'body': 'Thread under one'})[1]['thread']['id']
     c = self.page(home)
     self.open_thread(c, org_id, cid)
-    card = self.row(m1) + f' .comment-card[data-thread-id="{tid}"]'
+    card = f'.float-shell .comment-card[data-thread-id="{tid}"]'
+    self.board_click(c, self.row(m1) + ' .comment-count')
     c.wait_for(f"!!document.querySelector({json.dumps(card)})", timeout=10)
-    if c.eval(f"document.querySelector({json.dumps(card + ' .comment-toggle')}).getAttribute('aria-expanded')") != 'true':
-      self.board_click(c, card + ' .comment-toggle')
     c.wait_for(f"!!document.querySelector({json.dumps(card + ' .comment-reply-input')})", timeout=8)
+    # Move the independent window clear of the second message, leaving it open.
+    hx, hy = self.board_point(c, '.float-shell > header')
+    for kind, x, y in [('mousePressed', hx, hy), ('mouseMoved', 190, 24), ('mouseReleased', 190, 24)]:
+      c.send('Input.dispatchMouseEvent', {'type': kind, 'x': x, 'y': y, 'button': 'left',
+                                          'buttons': int(kind != 'mouseReleased'), 'clickCount': 1})
+    self.assertTrue(c.eval("!!document.querySelector('.float-shell:popover-open')"))
     x, y = self.board_point(c, self.row(m2) + ' .msg-body')
     self.right_click(c, x, y)
     c.wait_for("!!document.querySelector('.ext-msg-menu [data-act=\"reply\"]')", timeout=5)
@@ -277,19 +287,19 @@ class Task353E2E(unittest.TestCase):
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(mid) + ' .msg-body')})", timeout=8)
     self.start_comment(c, mid, 'Alpha plan', 'First draft')
     gate.mode = 'after'
-    self.board_click(c, self.row(mid) + ' .comment-send-btn')
+    self.board_click(c, '.float-shell .comment-send-btn')
     self.assertTrue(gate.seen.wait(10))
     # Cancelled while it is sending, then a newer draft on other words of the same message.
-    c.eval(f"[...document.querySelectorAll({json.dumps(self.row(mid) + ' .comment-draft-box button')})].find((b) => b.textContent === 'Cancel').click(), true")
-    c.wait_for(f"!document.querySelector({json.dumps(self.row(mid) + ' .comment-draft-input')})", timeout=5)
+    self.board_click(c, '.float-shell .float-close')
+    c.wait_for(f"!document.querySelector({json.dumps('.float-shell .comment-draft-input')})", timeout=5)
     self.start_comment(c, mid, 'beta plan', 'Newer draft')
     gate.mode = None
     gate.release.set()
     # The first comment lands (its thread shows); the newer draft stays open with its text.
-    c.wait_for(f"!!document.querySelector({json.dumps(self.row(mid) + ' .comment-card')})", timeout=10)
+    c.wait_for(f"!!document.querySelector({json.dumps(self.row(mid) + ' .comment-count')})", timeout=10)
     time.sleep(0.4)
-    self.assertEqual(c.eval(f"[document.querySelector({json.dumps(self.row(mid) + ' .comment-draft-input')})?.value,"
-                            f" document.querySelector({json.dumps(self.row(mid) + ' .comment-quote-banner')})?.textContent]"),
+    self.assertEqual(c.eval(f"[document.querySelector({json.dumps('.float-shell .comment-draft-input')})?.value,"
+                            f" document.querySelector({json.dumps('.float-shell .comment-quote-banner')})?.textContent]"),
                      ['Newer draft', 'beta plan'])
     self.assertEqual([t['quote_text'] for t in self.threads(partner, mid)], ['Alpha plan'])
     self.clean(c)
@@ -336,10 +346,9 @@ class Task353E2E(unittest.TestCase):
     tid = partner['e_owner'].call('POST', f'/api/v1/messages/{mid}/comments', {'quote_text': 'owner side', 'body': 'A note on it'})[1]['thread']['id']
     c = self.page(home)
     self.open_thread(c, org_id, dcid, tab='dm')
-    card = self.row(mid) + f' .comment-card[data-thread-id="{tid}"]'
+    card = f'.float-shell .comment-card[data-thread-id="{tid}"]'
+    self.board_click(c, self.row(mid) + ' .comment-count')
     c.wait_for(f"!!document.querySelector({json.dumps(card)})", timeout=10)
-    if c.eval(f"document.querySelector({json.dumps(card + ' .comment-toggle')}).getAttribute('aria-expanded')") != 'true':
-      self.board_click(c, card + ' .comment-toggle')
     c.wait_for(f"document.querySelector({json.dumps(card)}).textContent.includes('A note on it')", timeout=8)
     self.assertEqual(c.eval(f"[!!document.querySelector({json.dumps(card + ' .comment-reply-input')}),"
                             f" !!document.querySelector({json.dumps(card + ' .comment-dismiss-btn')})]"), [False, False])

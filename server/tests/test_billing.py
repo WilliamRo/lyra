@@ -63,7 +63,7 @@ class BillingSchemaTests(unittest.TestCase):
     return path
 
   def test_v37_database_migrates_to_38_and_is_idempotent(self):
-    self.assertEqual(SCHEMA_VERSION, 61)
+    self.assertEqual(SCHEMA_VERSION, 62)
     for table in ('usage_ledger', 'price_overrides', 'billing_reconciliations'):
       self.assertIn(table, backup.TABLES)
     path = self.fresh()
@@ -76,7 +76,7 @@ class BillingSchemaTests(unittest.TestCase):
     for _ in range(2):                                       # the second open is a no-op on a v38 database
       db = Database(path)
       try:
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '61')
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '62')
         self.assertIn('monthly_cap_nusd', [r[1] for r in db.conn.execute('PRAGMA table_info(pools)')])
         cols = [r[1] for r in db.conn.execute('PRAGMA table_info(presence)')]
         self.assertTrue({'connector_release', 'billing_mode'} <= set(cols))
@@ -148,7 +148,7 @@ class BillingSchemaTests(unittest.TestCase):
     self.assertEqual(script.main([str(path), '--export', str(path.parent / 'again.json'), '--yes']), 2)   # not v38 any more
     db = Database(path)                                     # the current server migrates it again
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '61')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '62')
     finally:
       db.close()
 
@@ -194,7 +194,7 @@ class BillingSchemaTests(unittest.TestCase):
       c.close()
     db = Database(path)
     try:
-      self.assertEqual(db._version(), 61)
+      self.assertEqual(db._version(), 62)
       self.assertEqual(tuple(db.one('SELECT * FROM usage_ledger'))[:len(old)], old)
       self.assertEqual(db.one('SELECT cap_nanos FROM pool_caps')[0], 5000000000)
       self.assertEqual(db.one('SELECT supersedes_id FROM billing_reconciliations WHERE id=2')[0], 1)

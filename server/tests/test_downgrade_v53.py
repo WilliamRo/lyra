@@ -22,7 +22,7 @@ from test_task365_guest_matrix import _signup_grants  # noqa: E402
 
 class DowngradeV53Tests(_GuestFederationBase):
   def test_downgrade_v54_to_v53_and_remigrate_with_denied_tmp(self):
-    self.assertEqual(SCHEMA_VERSION, 61)
+    self.assertEqual(SCHEMA_VERSION, 62)
     script = load_script('downgrade_v53')
     self.clock.advance(3601)
     o = self.owner()
@@ -62,8 +62,8 @@ class DowngradeV53Tests(_GuestFederationBase):
         tables = {r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertNotIn('widget_audio_assets', tables)
       with closing(Database(v53_db)) as upgraded:
-        self.assertEqual(upgraded._version(), 61)
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 61)
+        self.assertEqual(upgraded._version(), 62)
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 62)
         self.assertEqual(upgraded.all('PRAGMA foreign_key_check'), [])
 
       # 2) Backup live v55 DB, step down v55 -> v54, and test v54 -> v53 downgrade under denied TMPDIR / SQLITE_TMPDIR.
@@ -71,6 +71,7 @@ class DowngradeV53Tests(_GuestFederationBase):
       snap, copy = d / 'snap.sqlite', d / 'copy.sqlite'
       backup.backup(self.settings.db_path, snap)
       backup.restore(snap, copy)
+      self.assertEqual(load_script('downgrade_v61').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v60').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v59').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v58').main([str(copy), '--yes']), 0)
@@ -139,8 +140,8 @@ class DowngradeV53Tests(_GuestFederationBase):
       # 3) Idempotent re-migration v53 -> v55.
       for _ in range(2):
         with closing(Database(copy)) as reopened:
-          self.assertEqual(reopened._version(), 61)
-          self.assertEqual(reopened.one('PRAGMA user_version')[0], 61)
+          self.assertEqual(reopened._version(), 62)
+          self.assertEqual(reopened.one('PRAGMA user_version')[0], 62)
           self.assertEqual(reopened.all('PRAGMA foreign_key_check'), [])
           self.assertEqual(reopened.one('SELECT COUNT(*) FROM widget_audio_assets')[0], 0)
           self.assertEqual(reopened.one('SELECT allow_guest_audio FROM widget_states WHERE message_id=?', (mid,))[0], 0)

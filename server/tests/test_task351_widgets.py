@@ -24,7 +24,7 @@ from lyra_server.widgets import bundle_path
 
 class MigrationTests(unittest.TestCase):
   def test_v47_upgrade_parity_and_restart(self):
-    self.assertEqual(db.SCHEMA_VERSION, 61)
+    self.assertEqual(db.SCHEMA_VERSION, 62)
     with tempfile.TemporaryDirectory() as tmp:
       path = Path(tmp) / 'old.sqlite'
       sql = db._schema_sql()
@@ -46,7 +46,7 @@ class MigrationTests(unittest.TestCase):
         for _ in range(2):
           with closing(db.Database(path)) as old:
             self.assertEqual(signature(old), signature(fresh))
-            self.assertEqual(old._version(), 61)
+            self.assertEqual(old._version(), 62)
             self.assertEqual(tuple(old.one('SELECT message_kind,widget_message_id,body FROM messages')),
                              ('text', None, 'history'))
             self.assertIsNone(old.one('PRAGMA foreign_key_check'))
