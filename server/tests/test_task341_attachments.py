@@ -55,7 +55,7 @@ class GuestShellAttachmentsTests(_GuestFederationBase):
     return task['conversation_id']
 
   def test_limits_capability_and_credential_isolation(self):
-    self.assertEqual(SCHEMA_VERSION, 60)
+    self.assertEqual(SCHEMA_VERSION, 61)
     self.assertEqual(self.app.db.one("SELECT value FROM meta WHERE key='schema_version'")[0], str(SCHEMA_VERSION))
     for result in (self.login, self.api(self.sh, 'GET', 'me')):
       self.assertIs(result['capabilities']['attachment_upload_v1'], True)

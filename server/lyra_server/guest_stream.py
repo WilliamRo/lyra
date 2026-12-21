@@ -24,8 +24,10 @@ TASK_NOW_TYPES = frozenset(('presence', 'message', 'message_state', 'message_pro
                             'principal'))
 # Event kinds that guest_event_updates can turn into something for a guest; every other kind gives nothing.
 UPDATE_TYPES = frozenset(('favorite', 'principal', 'guest_scope', 'question', 'message', 'reaction', 'conversation',
-                          'comment', 'pin', 'widget', 'widget_action', 'widget_chat', 'project', 'task_history'))
-CONV_TYPES = frozenset(('message', 'reaction', 'comment', 'pin', 'widget', 'widget_action', 'widget_chat'))
+                          'comment', 'pin', 'widget', 'widget_action', 'widget_chat', 'widget_lease',
+                          'project', 'task_history'))
+CONV_TYPES = frozenset(('message', 'reaction', 'comment', 'pin', 'widget', 'widget_action', 'widget_chat',
+                        'widget_lease'))
 VISIBLE_PRINCIPAL_ACTIONS = (None, 'updated', 'admitted', 'revoked')
 
 

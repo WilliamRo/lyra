@@ -24,7 +24,7 @@ from lyra_server.widgets import bundle_path
 
 class MigrationTests(unittest.TestCase):
   def test_v47_upgrade_parity_and_restart(self):
-    self.assertEqual(db.SCHEMA_VERSION, 60)
+    self.assertEqual(db.SCHEMA_VERSION, 61)
     with tempfile.TemporaryDirectory() as tmp:
       path = Path(tmp) / 'old.sqlite'
       sql = db._schema_sql()
@@ -46,7 +46,7 @@ class MigrationTests(unittest.TestCase):
         for _ in range(2):
           with closing(db.Database(path)) as old:
             self.assertEqual(signature(old), signature(fresh))
-            self.assertEqual(old._version(), 60)
+            self.assertEqual(old._version(), 61)
             self.assertEqual(tuple(old.one('SELECT message_kind,widget_message_id,body FROM messages')),
                              ('text', None, 'history'))
             self.assertIsNone(old.one('PRAGMA foreign_key_check'))
@@ -141,9 +141,9 @@ class WidgetTests(_GuestFederationBase):
     self.assertEqual(shell.last_headers['Cache-Control'], 'private, no-store')
     self.assertEqual(shell.last_headers['X-Content-Type-Options'], 'nosniff')
     self.assertEqual(shell.last_headers.get_content_type(), 'application/json')
-    for viewer in (watcher, a):
-      self.api(viewer, 'PATCH', self.path, {'expected_rev': 1}, 403)
-    self.api(self.o, 'PATCH', self.path, {'expected_rev': 1}, 422)
+    self.api(a, 'PATCH', self.path, {'expected_rev': 1}, 403)
+    for viewer in (self.o, watcher):
+      self.api(viewer, 'PATCH', self.path, {'expected_rev': 1}, 422)
     r = self.action(shell, 'guest-private-key', payload={'value': 'payload-secret'})
     self.api(shell, 'DELETE', self.path + '/actions/' + str(r['id']))
     self.api(self.ctrl, 'PATCH', self.path, {'expected_rev': 1, 'summary': 'Updated',
@@ -241,7 +241,8 @@ class WidgetTests(_GuestFederationBase):
     self.send(413, public={'v': '界' * 6000})
     self.send(413, private_states={str(self.ctrl.pid): {'v': 'a'*8192}})
     self.send(mode='static')
-    self.api(self.ctrl, 'PATCH', self.path, {'expected_rev': 1}, 400)
+    self.api(self.ctrl, 'PATCH', self.path, {'expected_rev': 1, 'public': {}}, 400)
+    self.api(self.ctrl, 'PATCH', self.path, {'expected_rev': 1}, 422)
     self.action(self.o, 'x', 400)
     self.send()
     self.action(self.o, 'x', 422, action='multi word')
@@ -683,10 +684,14 @@ class WidgetTests(_GuestFederationBase):
     self.assertEqual(self.api(self.ctrl, 'GET', self.path)['rev'], 3)
 
   def test_swap_requires_current_controller_and_valid_html(self):
+    outsider = self.agent(self.o, 'outsider351')
+    self.api(self.o, 'PATCH', f"projects/{self.p['id']}", {'member_ids': [self.ctrl.pid, outsider.pid]})
     self.send(mode='static')
-    self.api(self.ctrl, 'PATCH', self.path, dict(expected_rev=1, html='changed'), 400)
+    self.api(outsider, 'PATCH', self.path, dict(expected_rev=1, html='changed'), 403)
+    static_upd = self.api(self.ctrl, 'PATCH', self.path, dict(expected_rev=1, html='changed'))
+    self.assertEqual(static_upd['rev'], 2)
     self.send()
-    self.api(self.o, 'PATCH', self.path, dict(expected_rev=1, html='changed'), 403)
+    self.api(outsider, 'PATCH', self.path, dict(expected_rev=1, html='changed'), 403)
     self.assertEqual(self.api(self.ctrl, 'PATCH', self.path, dict(expected_rev=2, html='changed'), 409)['current_rev'], 1)
     for data, status in (('', 422), ('\ud800', 422), ('x' * (256 * 1024 + 1), 413),
                          (''.join(random.Random(35).choices('abcdefghijklmnopqrstuvwxyz', k=240000)), 413)):

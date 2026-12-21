@@ -320,6 +320,8 @@ class StaticHygieneTests(unittest.TestCase):
       # Task #395: optional Atrium tile lookup for pinned widgets, guarded when atrium.js is unloaded.
       ('members.js', 'atrium.js'): {'LyraAtrium'},
       ('widgets.js', 'atrium.js'): {'LyraAtrium'},
+      # Task #413: lazy widget editor loaded on Edit/Reopen click and guarded when unloaded.
+      ('widgets.js', 'widget-editor.js'): {'LyraWidgetEditor'},
       # ensureQuickRefs is invoked by the switcher, after its label helper is available.
       ('quick-switcher.js', 'quick-refs.js'): {'LyraQuickRefs'},
       ('quick-refs.js', 'quick-switcher.js'): {'quickConvLabel'},

@@ -3,7 +3,49 @@ from contextlib import closing
 import sqlite3
 
 
+def as_v60(path):
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '61':
+      raise AssertionError('fixture must be schema 61')
+    for table in ('widget_edit_leases',):
+      if c.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone():
+        raise AssertionError(f'fixture must contain no v61 {table} data')
+    if c.execute("SELECT 1 FROM widget_collaborators WHERE scope != 'state' LIMIT 1").fetchone():
+      raise AssertionError('fixture must contain no v61 code-scoped collaborator data')
+    c.execute('BEGIN')
+    c.execute('DROP TRIGGER IF EXISTS widget_lifecycle_audit_immutable')
+    c.execute('DROP INDEX IF EXISTS ix_widget_lifecycle_audit_msg')
+    c.execute('DROP INDEX IF EXISTS ix_widget_edit_leases_expires')
+    c.execute('DROP TABLE IF EXISTS widget_lifecycle_audit')
+    c.execute('DROP TABLE IF EXISTS widget_edit_leases')
+    c.execute(
+      'CREATE TABLE widget_collaborators_v60 ('
+      'id INTEGER PRIMARY KEY,'
+      'message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,'
+      'principal_id INTEGER REFERENCES principals(id) ON DELETE CASCADE,'
+      "effect TEXT NOT NULL CHECK (effect IN ('allow','deny')),"
+      'granted_by INTEGER NOT NULL REFERENCES principals(id),'
+      'granted_at REAL NOT NULL)'
+    )
+    c.execute(
+      'INSERT INTO widget_collaborators_v60(id,message_id,principal_id,effect,granted_by,granted_at) '
+      'SELECT id,message_id,principal_id,effect,granted_by,granted_at FROM widget_collaborators'
+    )
+    c.execute('DROP TABLE widget_collaborators')
+    c.execute('ALTER TABLE widget_collaborators_v60 RENAME TO widget_collaborators')
+    c.execute('CREATE UNIQUE INDEX IF NOT EXISTS ix_widget_collaborator_person '
+              'ON widget_collaborators(message_id, principal_id) WHERE principal_id IS NOT NULL')
+    c.execute('CREATE UNIQUE INDEX IF NOT EXISTS ix_widget_collaborator_everyone '
+              'ON widget_collaborators(message_id) WHERE principal_id IS NULL')
+    c.execute('UPDATE widget_states SET ended_reason=NULL, ended_by_principal_id=NULL')
+    c.execute('ALTER TABLE widget_states DROP COLUMN ended_reason')
+    c.execute('ALTER TABLE widget_states DROP COLUMN ended_by_principal_id')
+    c.execute("UPDATE meta SET value='60' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=60')
+
+
 def as_v59(path):
+  as_v60(path)
   with closing(sqlite3.connect(path)) as c, c:
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '60':
       raise AssertionError('fixture must be schema 60')

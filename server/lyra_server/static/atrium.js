@@ -5275,7 +5275,20 @@
       if (d.renamed) {
         var hasItem = layout.items.some(function (it) { return !it.hidden && Number(it.widget_message_id) === mid; });
         if (hasItem) fetchLayout();
-        if (!d.ended) return;
+        if (!d.ended && !d.reopened) return;
+      }
+      if (d.reopened) {
+        var reopenedAny = false;
+        for (var r = 0; r < layout.items.length; r++) {
+          var rit = layout.items[r];
+          if (!rit.hidden && Number(rit.widget_message_id) === mid && rit.widget && rit.widget.ended) {
+            rit.widget.ended = false;
+            reopenedAny = true;
+          }
+        }
+        if (reopenedAny) render();
+        fetchLayout();
+        return;
       }
       if (!d.ended) return;
       var changed = false;

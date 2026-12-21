@@ -31,7 +31,14 @@ from .security import LoginThrottle, new_token, token_hash
 HTML_LIMIT = 256 * 1024
 GZIP_LIMIT = 128 * 1024
 DAY = 86400
+WIDGET_LEASE_TTL = 180.0
 EDIT_FIELDS = frozenset(('public', 'summary', 'title', 'chat'))
+EDITOR_LOCK_FIELDS = frozenset(('html', 'upload_id', 'title', 'summary'))
+LIVE_ONLY_FIELDS = frozenset((
+  'public', 'private_states', 'ended', 'ack_actions', 'reject_actions',
+  'chat', 'allow_collab_with_bot', 'allow_guest_audio', 'media_attachment_ids',
+))
+CTRL_ONLY_FIELDS = frozenset(('ended', 'private_states', 'ack_actions', 'reject_actions', 'allow_collab_with_bot'))
 CONTROLLER_FIELDS = frozenset(('ended', 'private_states', 'ack_actions', 'reject_actions', 'upload_id', 'html',
                                'allow_collab_with_bot', 'media_attachment_ids'))
 EDITOR_COLUMNS = ('ed.handle AS ed_handle,ed.display_name AS ed_display_name,ed.kind AS ed_kind,'
@@ -265,11 +272,13 @@ def _metadata(w, editor):
   ed_kind = w['last_edited_by_kind'] if 'last_edited_by_kind' in keys else None
   ed_bot_label = w['last_edited_by_bot_label'] if 'last_edited_by_bot_label' in keys else None
   custom_name = w['custom_name'] if 'custom_name' in keys else None
+  ended_reason = w['ended_reason'] if 'ended_reason' in keys else None
   return dict(
     {k: w[k] for k in META},
     custom_name=custom_name,
     display_name=(custom_name if custom_name is not None else w['title']),
     ended=bool(w['ended']),
+    ended_reason=ended_reason,
     controller=controller,
     original_creator_principal_id=oc_id,
     author_principal_id=au_id,
@@ -717,8 +726,8 @@ class WidgetsMixin:
     is_owner = viewer is not None and (viewer['kind'] if 'kind' in viewer.keys() else None) == 'owner'
     now = self.now()
     widgets = self._batched(
-        'SELECT ' + EDITOR_COLUMNS + 'w.message_id,w.bundle_sha256,w.controller_principal_id,w.ended,'
-        'w.original_creator_principal_id,w.author_principal_id,w.quiet_actions,w.allow_collab_with_bot,w.allow_guest_audio,'
+        'SELECT ' + EDITOR_COLUMNS + 'w.message_id,w.bundle_sha256,w.controller_principal_id,w.ended,w.ended_reason,'
+        'w.original_creator_principal_id,w.author_principal_id,w.created_via_token,w.quiet_actions,w.allow_collab_with_bot,w.allow_guest_audio,'
         + ','.join('w.' + k for k in META) + ',m.conversation_id,cv.kind AS conv_kind,wn.name AS custom_name,'
         'p.handle,p.display_name,'
         'oc.handle AS oc_handle,oc.display_name AS oc_display_name,oc.kind AS oc_kind,'
@@ -784,14 +793,69 @@ class WidgetsMixin:
         "JOIN conversations cv ON cv.id=m.conversation_id AND cv.kind!='human_dm' "
         'WHERE cm.principal_id=? AND m.id IN ({marks})', widget_ids, head=(pid,), c=c)}
     rename_cache = {}
+    caps_cache = {}
     if pid is not None and widgets:
       with self.db.read() as snapshot:
         conn = c or snapshot
         live_viewer = self._principal(conn, pid)
+        viewer_ok = bool(live_viewer and live_viewer['status'] == 'admitted')
+        viewer_default = viewer_ok and self._is_default_widget_editor(live_viewer)
+        access_cache = {}
+        guest_reason_cache = {}
+        collab_by_mid = {}
+        if viewer_ok and not viewer_default:
+          for crow in self._batched(
+              'SELECT message_id, principal_id, effect, scope FROM widget_collaborators '
+              'WHERE message_id IN ({marks}) AND (principal_id=? OR principal_id IS NULL) '
+              'ORDER BY principal_id IS NULL',
+              widget_ids, tail=(pid,), c=conn):
+            collab_by_mid.setdefault(crow['message_id'], crow)
         for w in widgets:
           cid = w['conversation_id']
+          mid = w['message_id']
           if cid not in rename_cache:
             rename_cache[cid] = self._can_rename_widget_in_conv(conn, live_viewer, cid, w['conv_kind'])
+          if not viewer_ok:
+            caps_cache[mid] = (False, False, False)
+            continue
+          if cid not in access_cache:
+            try:
+              self._widget_access(conn, viewer, cid, post=True)
+              access_cache[cid] = True
+            except ApiError as exc:
+              if exc.status in (403, 409):
+                access_cache[cid] = False
+              else:
+                raise
+          if not access_cache[cid]:
+            can_s, can_c = False, False
+          elif w['mode'] == 'static':
+            if live_viewer['kind'] == 'guest':
+              can_s, can_c = False, False
+            elif viewer_default or (live_viewer['kind'] in ('owner', 'agent') and w['original_creator_principal_id'] == pid):
+              can_s, can_c = False, True
+            else:
+              can_s, can_c = False, False
+          elif w['ended']:
+            can_s, can_c = False, False
+          elif viewer_default or pid == w['controller_principal_id']:
+            can_s, can_c = True, True
+          else:
+            if live_viewer['kind'] == 'guest':
+              if cid not in guest_reason_cache:
+                guest_reason_cache[cid] = guest_widget_edit_reason(conn, viewer, cid)
+              blocked = bool(guest_reason_cache[cid])
+            else:
+              blocked = False
+            crow = None if blocked else collab_by_mid.get(mid)
+            if crow is None or crow['effect'] != 'allow':
+              can_s, can_c = False, False
+            elif live_viewer['kind'] == 'guest':
+              can_s, can_c = True, False
+            else:
+              can_s, can_c = True, (crow['scope'] == 'code' and crow['principal_id'] is not None)
+          can_r = self._widget_reopen_check(conn, viewer, w, raise_err=False)[0] if (w['mode'] == 'live' and w['ended']) else False
+          caps_cache[mid] = (can_s, can_c, can_r)
     for w in widgets:
       mid = w['message_id']
       cid = w['conversation_id']
@@ -809,11 +873,14 @@ class WidgetsMixin:
       bot_proj = _bot_view(bot_row, w, now, admin=admin_view)
       bot_label = bot_proj['label'] if bot_proj else None
       rec = _receipt(w, bot_label=bot_label) if w['id'] and not spectator else None
+      can_s, can_c, can_r = caps_cache.get(mid, (False, False, False))
       wv = dict(_metadata(w, editor), bundle_sha256=w['bundle_sha256'],
                 has_private=has_private, pending_action=rec, bot=bot_proj,
                 bot_event_seq=bot_event_seqs.get(mid, 0),
                 media_ids=media_ids_by_mid.get(mid, []),
-                can_rename=rename_cache.get(cid, False))
+                can_rename=rename_cache.get(cid, False),
+                can_edit_state=can_s, can_edit_code=can_c,
+                can_edit=(can_s or can_c), can_reopen=can_r)
       if w['quiet_actions']:
         wv['quiet_action_count'] = quiet_counts.get(mid, 0)
         wv['my_last_action'] = rec
@@ -878,6 +945,10 @@ class WidgetsMixin:
                         or self._can_observe(c, user, conv['kind'], include_all and not post)):
       raise ApiError(403, 'not_member')
     if post:
+      if conv['project_id'] is not None:
+        proj = c.execute('SELECT status FROM projects WHERE id=?', (conv['project_id'],)).fetchone()
+        if not proj or proj['status'] == 'archived':
+          raise ApiError(403, 'conversation_archived', 'conversation is archived')
       if user['kind'] == 'guest' and conv['kind'] == 'agent_guest':
         raise guest_one_way()
       if conv['kind'] == 'human_dm':
@@ -1020,8 +1091,11 @@ class WidgetsMixin:
       viewer = {k: actor[k] for k in ('id', 'handle', 'display_name', 'kind')}
       viewer['is_controller'] = not spectator and w['controller_principal_id'] == pid
       live = w['mode'] == 'live'
-      manage = live and member and (viewer['is_controller'] or actor['kind'] == 'owner')
-      edit = live and member and not w['ended'] and self._widget_edit_allowed(c, actor, w)
+      live_actor = self._principal(c, pid)
+      manage = self._is_collab_manager(c, actor, w)
+      can_state, can_code = self._widget_edit_caps(c, actor, w)
+      can_reopen = self._widget_reopen_check(c, actor, w, raise_err=False)[0] if (live and w['ended']) else False
+      can_takeover = bool(member and (not live or not w['ended']) and self._is_default_widget_editor(live_actor))
       if w['last_edited_by_kind'] == 'bot':
         bl = w['last_edited_by_bot_label'] or 'Widget Bot'
         editor = {'kind': 'bot', 'label': bl, 'display_name': bl}
@@ -1031,12 +1105,13 @@ class WidgetsMixin:
       admin_view = (actor['kind'] == 'owner') or viewer['is_controller']
       bot_proj = _bot_view(bot_row, w, now, admin=admin_view)
       rec = _receipt(last, bot_label=bot_proj['label'] if bot_proj else None)
-      live_actor = self._principal(c, pid)
       can_rename = self._can_rename_widget_in_conv(c, live_actor, w['conversation_id'], w['conv_kind'])
       media_list = self._widget_media_manifest(c, mid, viewer=actor)
       out = dict(_metadata(w, editor), message_id=mid, bundle_sha256=w['bundle_sha256'], viewer=viewer,
-                 can_edit_state=edit, can_manage_collaborators=manage, can_view_audit=live,
-                 can_rename=can_rename,
+                 can_edit_state=can_state, can_edit_code=can_code, can_edit=(can_state or can_code),
+                 can_reopen=can_reopen, can_takeover_lease=can_takeover,
+                 can_manage_collaborators=manage, can_view_audit=(live or w['mode'] == 'static'),
+                 can_rename=can_rename, edit_lease=self._active_lease_view(c, actor, mid, now),
                  recent_chat=self._chat_page(c, actor, w, None, 20), public=json.loads(w['public_json']),
                  private=json.loads(mine[0]) if mine else None, my_action=rec, bot=bot_proj,
                  bot_event_seq=_bot_event_seq(c, mid),
@@ -1175,7 +1250,8 @@ class WidgetsMixin:
                 bot_label=bot['label'], body=body, created_at=now)
 
   def _end_guest_live_widgets(self, c, guest_id, now, *, token_only=False, should_end=None,
-                              reason='Guest access revoked'):
+                              reason='Guest access revoked', ended_reason='guest_revoked',
+                              ended_by_principal_id=None):
     sql = ('SELECT ' + EDITOR_COLUMNS + 'w.*, m.conversation_id, m.body, p.handle, p.display_name, '
            'au.kind AS au_kind '
            'FROM widget_states w JOIN messages m ON m.id=w.message_id '
@@ -1217,9 +1293,14 @@ class WidgetsMixin:
             c, 'message_state', id=mid, state='delivered', reason=None,
             conversation_id=cid, recipient_ids=[],
           )
-      c.execute('UPDATE widget_states SET ended=1,ended_at=?,rev=?,updated_at=? WHERE message_id=?',
-                (now, new_rev, now, mid))
+      c.execute('DELETE FROM widget_edit_leases WHERE message_id=?', (mid,))
+      c.execute('UPDATE widget_states SET ended=1,ended_at=?,ended_reason=?,ended_by_principal_id=?,rev=?,updated_at=? '
+                'WHERE message_id=?',
+                (now, ended_reason, ended_by_principal_id, new_rev, now, mid))
+      audit_actor = ended_by_principal_id if ended_by_principal_id is not None else guest_id
+      self._audit_lifecycle(c, mid, audit_actor, 'end', {'reason': reason, 'ended_reason': ended_reason}, now, rev=new_rev)
       self.events.append(c, 'widget', conversation_id=cid, message_id=mid, rev=new_rev, ended=True,
+                         ended_reason=ended_reason,
                          summary=w['summary'], bundle_sha256=w['bundle_sha256'],
                          acked_actions=[], rejected_actions=rejected,
                          author_principal_id=w['author_principal_id'],
@@ -1603,23 +1684,74 @@ class WidgetsMixin:
       self._sync_group_message_state(c, msg, now)
     return dict(_receipt(row), status=status, reason=reason, resolved_at=now, applied_rev=rev)
 
-  def _widget_edit_allowed(self, c, actor, w):
-    """Shared by the authenticated view and all edit transports, in the caller's snapshot."""
+  @staticmethod
+  def _is_default_widget_editor(user):
+    return bool(
+      user and user['status'] == 'admitted'
+      and (user['kind'] == 'owner' or (user['kind'] == 'agent' and user['role'] in ('consul', 'senator')))
+    )
+
+  def _is_collab_manager(self, c, actor, w, *, post=False):
+    if w['mode'] != 'live':
+      return False
+    live_actor = self._principal(c, actor['id'])
+    if not live_actor or live_actor['status'] != 'admitted' or live_actor['kind'] == 'guest':
+      return False
+    if post:
+      try:
+        self._widget_access(c, actor, w['conversation_id'], post=True)
+      except ApiError as exc:
+        if exc.status in (403, 409):
+          return False
+        raise
+    elif not self._can_chat(c, w['conversation_id'], live_actor):
+      return False
+    return (
+      live_actor['kind'] == 'owner'
+      or (live_actor['kind'] == 'agent' and live_actor['role'] == 'consul')
+      or actor['id'] == w['controller_principal_id']
+    )
+
+  def _widget_edit_caps(self, c, actor, w, *, ignore_ended=False):
+    """Return (can_edit_state, can_edit_code) in caller's snapshot."""
     cid = w['conversation_id']
     try:
       self._widget_access(c, actor, cid, post=True)
     except ApiError as exc:
       if exc.status in (403, 409):
-        return False
+        return False, False
       raise
-    if actor['kind'] == 'guest' and guest_widget_edit_reason(c, actor, cid):
-      return False
-    if actor['kind'] == 'owner' or actor['id'] == w['controller_principal_id']:
-      return True
+    live_actor = self._principal(c, actor['id'])
+    if not live_actor or live_actor['status'] != 'admitted':
+      return False, False
+    if w['mode'] == 'static':
+      if live_actor['kind'] == 'guest':
+        return False, False
+      if self._is_default_widget_editor(live_actor):
+        return False, True
+      if live_actor['kind'] in ('owner', 'agent') and w['original_creator_principal_id'] == live_actor['id']:
+        return False, True
+      return False, False
+    if w['ended'] and not ignore_ended:
+      return False, False
+    if live_actor['id'] == w['controller_principal_id'] or self._is_default_widget_editor(live_actor):
+      return True, True
+    if live_actor['kind'] == 'guest' and guest_widget_edit_reason(c, actor, cid):
+      return False, False
     row = c.execute(
-      'SELECT effect FROM widget_collaborators WHERE message_id=? AND (principal_id=? OR principal_id IS NULL) '
-      'ORDER BY principal_id IS NULL LIMIT 1', (w['message_id'], actor['id'])).fetchone()
-    return row is not None and row[0] == 'allow'
+      'SELECT principal_id, effect, scope FROM widget_collaborators '
+      'WHERE message_id=? AND (principal_id=? OR principal_id IS NULL) '
+      'ORDER BY principal_id IS NULL LIMIT 1', (w['message_id'], live_actor['id'])).fetchone()
+    if row is None or row['effect'] != 'allow':
+      return False, False
+    if live_actor['kind'] == 'guest':
+      return True, False
+    return True, (row['scope'] == 'code' and row['principal_id'] is not None)
+
+  def _widget_edit_allowed(self, c, actor, w):
+    """Shared by the authenticated view and all edit transports, in the caller's snapshot."""
+    can_state, can_code = self._widget_edit_caps(c, actor, w)
+    return can_state or can_code
 
   @staticmethod
   def _audit_widget(c, mid, actor, kind, before, after, now, rev=None):
@@ -1628,33 +1760,355 @@ class WidgetsMixin:
               (mid, rev, kind, actor['id'], json.dumps(sorted(after)), json.dumps(mask_credentials(before)),
                json.dumps(mask_credentials(after)), now))
 
+  @staticmethod
+  def _audit_lifecycle(c, mid, actor_id, kind, detail, now, rev=None):
+    c.execute('INSERT INTO widget_lifecycle_audit(message_id,rev,event_kind,actor_principal_id,detail_json,created_at) '
+              'VALUES(?,?,?,?,?,?)',
+              (mid, rev, kind, actor_id, json.dumps(mask_credentials(detail or {})), now))
+
+  @staticmethod
+  def _active_lease_row(c, mid, now):
+    return c.execute(
+      'SELECT l.*, p.handle AS holder_handle, p.display_name AS holder_display_name, p.kind AS holder_kind '
+      'FROM widget_edit_leases l JOIN principals p ON p.id=l.holder_principal_id '
+      'WHERE l.message_id=? AND l.expires_at>?', (mid, now),
+    ).fetchone()
+
+  def _active_lease_view(self, c, viewer, mid, now):
+    row = self._active_lease_row(c, mid, now)
+    if not row:
+      return None
+    holder = widget_person(c, viewer, {
+      'id': row['holder_principal_id'],
+      'handle': row['holder_handle'],
+      'display_name': row['holder_display_name'],
+      'kind': row['holder_kind'],
+    })
+    return {'holder': holder, 'expires_at': row['expires_at'], 'scope': row['scope']}
+
+  def _emit_lease_event(self, c, w, action, row, *, actor=None, taken_from_id=None):
+    holder = None
+    if row is not None:
+      hp = self._principal(c, row['holder_principal_id'])
+      holder = {k: hp[k] for k in ('id', 'handle', 'display_name', 'kind')} if hp else None
+    elif actor is not None:
+      holder = {k: actor[k] for k in ('id', 'handle', 'display_name', 'kind')}
+    taken_from = None
+    if taken_from_id is not None:
+      tp = self._principal(c, taken_from_id)
+      taken_from = {k: tp[k] for k in ('id', 'handle', 'display_name', 'kind')} if tp else None
+    self.events.append(
+      c, 'widget_lease',
+      conversation_id=w['conversation_id'],
+      message_id=w['message_id'],
+      action=action,
+      holder=holder,
+      taken_from=taken_from,
+      scope=row['scope'] if row is not None else None,
+      expires_at=row['expires_at'] if row is not None else None,
+    )
+
+  def _wake_widget_controller_in_tx(self, c, w, actor, now, *, kind, rev):
+    ctrl = w['controller_principal_id']
+    cid, mid = w['conversation_id'], w['message_id']
+    if ctrl is None or ctrl == actor['id']:
+      return False
+    if not self._admitted_agent_member(c, cid, ctrl):
+      return False
+    verb = 'reopened' if kind == 'reopen' else 'HTML updated'
+    body = f'Widget #{mid} {verb} at rev {rev}'
+    msg = c.execute(
+      'INSERT INTO messages(conversation_id,sender_id,recipient_id,body,mode,priority,state,created_at,'
+      "message_kind,widget_message_id,source) VALUES(?,?,?,?,'queue',0,'waiting',?,'widget_action',?,'human')",
+      (cid, actor['id'], ctrl, body, now, mid),
+    ).lastrowid
+    c.execute('INSERT INTO message_deliveries(message_id,recipient_id,created_at) VALUES(?,?,?)', (msg, ctrl, now))
+    return True
+
+  def _widget_reopen_check(self, c, actor, w, *, raise_err=False):
+    """Return (allowed, permanent, code, message)."""
+    def refuse(status, permanent, code, msg):
+      if raise_err:
+        raise ApiError(status, code, msg)
+      return False, permanent, code, msg
+
+    if w['mode'] != 'live':
+      return refuse(400, True, 'static_widget', 'Static widgets cannot be reopened')
+    if not w['ended']:
+      return refuse(409, True, 'not_ended', 'Widget is already active')
+    live_actor = self._principal(c, actor['id'])
+    if not live_actor or live_actor['status'] != 'admitted' or live_actor['kind'] == 'guest':
+      return refuse(403, True, 'reopen_forbidden', 'Not allowed to reopen this widget')
+    cid = w['conversation_id']
+    if not self._can_chat(c, cid, live_actor):
+      return refuse(403, True, 'reopen_forbidden', 'Not a member of this conversation')
+    if not (live_actor['id'] == w['controller_principal_id'] or self._is_default_widget_editor(live_actor)):
+      return refuse(403, True, 'reopen_forbidden', 'Not allowed to reopen this widget')
+
+    conv = c.execute('SELECT * FROM conversations WHERE id=?', (cid,)).fetchone()
+    if not conv:
+      return refuse(409, True, 'conversation_archived', 'Conversation is unavailable')
+    if conv['project_id'] is not None:
+      proj = c.execute('SELECT status FROM projects WHERE id=?', (conv['project_id'],)).fetchone()
+      if not proj or proj['status'] == 'archived':
+        return refuse(409, True, 'conversation_archived', 'Conversation is archived')
+    if conv['kind'] == 'human_dm':
+      peer = c.execute('SELECT p.* FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id '
+                       'WHERE cm.conversation_id=? AND p.id!=?', (cid, live_actor['id'])).fetchone()
+      if not peer or not human_dm_peer_status(c, live_actor, peer)[0]:
+        return refuse(409, True, 'peer_inactive', 'Other member is no longer active')
+    elif conv['kind'] == 'agent_guest':
+      agent = c.execute("SELECT p.* FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id "
+                        "WHERE cm.conversation_id=? AND p.kind='agent'", (cid,)).fetchone()
+      guest = c.execute("SELECT p.* FROM conversation_members cm JOIN principals p ON p.id=cm.principal_id "
+                        "WHERE cm.conversation_id=? AND p.kind='guest'", (cid,)).fetchone()
+      if not agent or not guest:
+        return refuse(409, True, 'guest_scope_denied', 'Guest conversation scope is unavailable')
+      try:
+        require_agent_guest_scope(c, agent, guest, existing=True)
+      except ApiError:
+        return refuse(409, True, 'guest_scope_denied', 'Guest conversation scope is revoked')
+
+    ctrl = w['controller_principal_id']
+    if ctrl is None or not self._admitted_agent_member(c, cid, ctrl):
+      return refuse(409, True, 'controller_unavailable', 'Controller agent is no longer active in this chat')
+
+    if w['oc_kind'] == 'guest':
+      oc_id = w['original_creator_principal_id']
+      if w['ended_reason'] is None:
+        return refuse(409, True, 'legacy_guest_widget_permanent',
+                      'Legacy ended Guest-originated widgets cannot be reopened')
+      oc = self._principal(c, oc_id)
+      if not oc or oc['status'] != 'admitted' or not is_active_human(c, oc):
+        return refuse(409, True, 'guest_inactive', 'Originating Guest is no longer active')
+      if not self.guest_can_create_live_widget(c, oc, cid):
+        return refuse(409, True, 'guest_live_widget_disabled', 'Guest no longer has live widget permission here')
+      if w['created_via_token']:
+        tok = c.execute(
+          'SELECT enabled, ceiling, can_create_live_widget FROM guest_tokens WHERE principal_id=?', (oc_id,),
+        ).fetchone()
+        if not tok or not tok['enabled'] or tok['ceiling'] != 'read_post' or not tok['can_create_live_widget']:
+          return refuse(409, True, 'guest_live_widget_disabled',
+                        'Guest token no longer permits live widgets')
+      if not self.guest_can_wake(c, oc_id, cid, ctrl, check_presence=False):
+        return refuse(409, True, 'guest_agent_disabled', 'Guest can no longer wake this controller agent')
+      now = self.now()
+      if not self._controller_supports_guest_widgets(c, ctrl, now):
+        return refuse(409, False, 'controller_unavailable', 'Controller does not currently support guest widgets')
+      open_count = c.execute(
+        'SELECT COUNT(*) FROM widget_states ws JOIN messages m ON m.id=ws.message_id '
+        "WHERE m.conversation_id=? AND ws.mode='live' AND ws.ended=0 AND ws.original_creator_principal_id=?",
+        (cid, oc_id),
+      ).fetchone()[0]
+      if open_count >= 3:
+        return refuse(409, False, 'guest_live_widget_limit',
+                      'At most 3 open live widgets per Guest per chat')
+    return True, False, None, None
+
+  def widget_lease_acquire(self, actor, mid, data):
+    if not isinstance(data, dict):
+      raise ApiError(422, 'bad_lease_request')
+    _fields(data, 'scope lease_token takeover')
+    req_scope = data.get('scope')
+    if req_scope is not None and req_scope not in ('state', 'code'):
+      raise ApiError(422, 'bad_lease_scope')
+    takeover = data.get('takeover', False)
+    if type(takeover) is not bool:
+      raise ApiError(422, 'bad_lease_request')
+    tok_arg = data.get('lease_token')
+    if tok_arg is not None and not isinstance(tok_arg, str):
+      raise ApiError(422, 'bad_lease_request')
+    taken_from_id = None
+    event_action = None
+    with self.db.tx() as c:
+      w = self._widget(c, actor, mid, post=True)
+      if w['mode'] == 'live' and w['ended']:
+        raise ApiError(409, 'widget_ended')
+      can_state, can_code = self._widget_edit_caps(c, actor, w)
+      if not (can_state or can_code):
+        raise ApiError(403, 'not_collaborator')
+      if req_scope == 'code' and not can_code:
+        raise ApiError(403, 'code_edit_forbidden', 'Code edit permission is required')
+      if req_scope == 'state' and not can_state:
+        eff_scope = 'code' if can_code else 'state'
+      else:
+        eff_scope = req_scope or ('code' if can_code else 'state')
+      now = self.now()
+      expires = now + WIDGET_LEASE_TTL
+      cur = self._active_lease_row(c, mid, now)
+      live_actor = self._principal(c, actor['id'])
+      if cur is not None and cur['holder_principal_id'] == actor['id']:
+        if tok_arg is not None and tok_arg != cur['lease_token']:
+          raise ApiError(409, 'edit_locked', 'Edit session was replaced',
+                         **self._active_lease_view(c, actor, mid, now))
+        token = cur['lease_token']
+        c.execute('UPDATE widget_edit_leases SET scope=?, expires_at=? WHERE message_id=?',
+                  (eff_scope, expires, mid))
+        row = self._active_lease_row(c, mid, now)
+        event_action = 'renewed'
+      elif cur is not None:
+        if takeover:
+          if not self._is_default_widget_editor(live_actor):
+            raise ApiError(403, 'takeover_forbidden', 'Only Owner, Consuls, or Senators may take over an edit lease')
+          taken_from_id = cur['holder_principal_id']
+          token = new_token('lywl')
+          c.execute('DELETE FROM widget_edit_leases WHERE message_id=?', (mid,))
+          c.execute(
+            'INSERT INTO widget_edit_leases(message_id,holder_principal_id,lease_token,scope,acquired_at,expires_at,taken_from_principal_id) '
+            'VALUES(?,?,?,?,?,?,?)',
+            (mid, actor['id'], token, eff_scope, now, expires, taken_from_id),
+          )
+          self._audit_lifecycle(
+            c, mid, actor['id'], 'lease_takeover',
+            {'taken_from_principal_id': taken_from_id, 'scope': eff_scope}, now, rev=w['rev'],
+          )
+          row = self._active_lease_row(c, mid, now)
+          event_action = 'takeover'
+          self._emit_lease_event(c, w, event_action, row, taken_from_id=taken_from_id)
+        else:
+          lv = self._active_lease_view(c, actor, mid, now)
+          raise ApiError(409, 'edit_locked', 'This widget is currently being edited by someone else.',
+                         holder=lv['holder'], expires_at=lv['expires_at'], scope=lv['scope'])
+      else:
+        token = new_token('lywl')
+        c.execute('DELETE FROM widget_edit_leases WHERE message_id=?', (mid,))
+        c.execute(
+          'INSERT INTO widget_edit_leases(message_id,holder_principal_id,lease_token,scope,acquired_at,expires_at,taken_from_principal_id) '
+          'VALUES(?,?,?,?,?,?,NULL)',
+          (mid, actor['id'], token, eff_scope, now, expires),
+        )
+        row = self._active_lease_row(c, mid, now)
+        event_action = 'acquired'
+        self._emit_lease_event(c, w, event_action, row)
+      lv = self._active_lease_view(c, actor, mid, now)
+    if event_action in ('acquired', 'takeover'):
+      self.events.notify()
+    return dict(lease_token=token, holder=lv['holder'], scope=lv['scope'], expires_at=lv['expires_at'],
+                ttl_seconds=int(WIDGET_LEASE_TTL), taken_over=(event_action == 'takeover'))
+
+  def widget_lease_release(self, actor, mid, data=None):
+    tok_arg = None
+    if data is not None:
+      if not isinstance(data, dict):
+        raise ApiError(422, 'bad_lease_request')
+      _fields(data, 'lease_token')
+      tok_arg = data.get('lease_token')
+      if tok_arg is not None and not isinstance(tok_arg, str):
+        raise ApiError(422, 'bad_lease_request')
+    released = False
+    with self.db.tx() as c:
+      w = self._widget(c, actor, mid)
+      cur = c.execute('SELECT * FROM widget_edit_leases WHERE message_id=?', (mid,)).fetchone()
+      if cur is not None and cur['holder_principal_id'] == actor['id']:
+        if tok_arg is None or tok_arg == cur['lease_token']:
+          now = self.now()
+          c.execute('DELETE FROM widget_edit_leases WHERE message_id=?', (mid,))
+          if cur['expires_at'] > now:
+            self._emit_lease_event(c, w, 'released', None, actor=actor)
+            released = True
+    if released:
+      self.events.notify()
+    return {'released': released}
+
+  def reopen_widget(self, actor, mid, data):
+    if not isinstance(data, dict):
+      raise ApiError(422, 'bad_reopen_payload')
+    _fields(data, 'expected_rev reset_public')
+    if type(data.get('expected_rev')) is not int:
+      raise ApiError(422, 'bad_expected_rev')
+    reset_public = data.get('reset_public', False)
+    if type(reset_public) is not bool:
+      raise ApiError(422, 'bad_reopen_payload')
+    woken = False
+    with self.db.tx() as c:
+      w = self._widget(c, actor, mid)
+      if w['mode'] != 'live':
+        raise ApiError(400, 'static_widget', 'Static widgets cannot be reopened')
+      if not w['ended']:
+        raise ApiError(409, 'not_ended', 'Widget is already active')
+      self._widget_reopen_check(c, actor, w, raise_err=True)
+      if data['expected_rev'] != w['rev']:
+        raise ApiError(409, 'stale_rev', current_rev=w['rev'])
+      now = self.now()
+      rev = w['rev'] + 1
+      public = '{}' if reset_public else w['public_json']
+      prev_reason = w['ended_reason']
+      c.execute('DELETE FROM widget_edit_leases WHERE message_id=?', (mid,))
+      editor = {k: actor[k] for k in ('id', 'handle', 'display_name', 'kind')}
+      c.execute(
+        'UPDATE widget_states SET ended=0,ended_at=NULL,ended_reason=NULL,ended_by_principal_id=NULL,'
+        'public_json=?,rev=?,updated_at=?,last_edited_by_principal_id=?,last_edited_by_kind=?,'
+        'last_edited_by_bot_token_id=NULL,last_edited_by_bot_label=NULL,last_edited_at=? WHERE message_id=?',
+        (public, rev, now, actor['id'], 'principal', now, mid),
+      )
+      self._audit_lifecycle(
+        c, mid, actor['id'], 'reopen',
+        {'reset_public': reset_public, 'prev_ended_reason': prev_reason}, now, rev=rev,
+      )
+      woken = self._wake_widget_controller_in_tx(c, w, actor, now, kind='reopen', rev=rev)
+      event = dict(
+        conversation_id=w['conversation_id'], message_id=mid, rev=rev, ended=False,
+        ended_reason=None, reopened=True, summary=w['summary'], bundle_sha256=w['bundle_sha256'],
+        acked_actions=[], rejected_actions=[],
+        author_principal_id=w['author_principal_id'],
+        is_guest_author=(w['au_kind'] == 'guest'),
+        last_edited_by=editor, last_edited_by_kind='principal',
+        last_edited_by_bot_label=None, last_edited_at=now,
+        bot=None, quiet_actions=bool(w['quiet_actions']),
+        allow_collab_with_bot=bool(w['allow_collab_with_bot']),
+        allow_guest_audio=bool(w['allow_guest_audio']),
+        bot_event_seq=_bot_event_seq(c, mid),
+        media_ids=self._widget_media_ids(c, mid),
+        **_quiet_count_fields(c, w),
+      )
+      self.events.append(c, 'widget', **event)
+    self.events.notify()
+    if woken:
+      self.delivery_cv_notify()
+    return event
+
   def _collaborator_view(self, c, w):
     cid, mid = w['conversation_id'], w['message_id']
-    grants = dict(c.execute('SELECT principal_id,effect FROM widget_collaborators WHERE message_id=? '
-                            'ORDER BY principal_id', (mid,)))
-    everyone = grants.pop(None, None) == 'allow'
+    raw_grants = list(c.execute('SELECT principal_id,effect,scope FROM widget_collaborators WHERE message_id=? '
+                                'ORDER BY principal_id', (mid,)))
+    everyone = any(r['principal_id'] is None and r['effect'] == 'allow' for r in raw_grants)
+    grants = {r['principal_id']: (r['effect'], r['scope'] or 'state') for r in raw_grants if r['principal_id'] is not None}
     members = []
     for row in c.execute(
-        "SELECT p.id,p.handle,p.display_name,p.kind FROM principals p WHERE p.status='admitted' AND "
+        "SELECT p.id,p.handle,p.display_name,p.kind,p.role FROM principals p WHERE p.status='admitted' AND "
         "((p.kind IN ('agent','owner') AND EXISTS (SELECT 1 FROM conversation_members cm "
         "WHERE cm.conversation_id=? AND cm.principal_id=p.id)) OR "
         "(p.kind='guest' AND EXISTS (" + GRANTED_CHATS +
         " AND i.guest_id=p.id AND cv.id=?))) ORDER BY p.id", (cid, cid)):
       member = dict(row)
-      reason = guest_widget_edit_reason(c, row, cid) if row['kind'] == 'guest' else None
+      is_guest = row['kind'] == 'guest'
+      reason = guest_widget_edit_reason(c, row, cid) if is_guest else None
       controller = row['id'] == w['controller_principal_id']
-      member.update(effect=grants.get(row['id']), layer1_allowed=reason is None, disabled_reason=reason,
-                    is_controller=controller, always_allowed=controller or row['kind'] == 'owner')
+      is_default = (row['kind'] == 'owner') or (row['kind'] == 'agent' and row['role'] in ('consul', 'senator'))
+      always = controller or is_default
+      g = grants.get(row['id'])
+      eff = g[0] if g else None
+      sc = ('state' if is_guest else g[1]) if (g and eff == 'allow') else None
+      member.update(
+        effect=eff, scope=sc, layer1_allowed=reason is None, disabled_reason=reason,
+        is_controller=controller, is_default_editor=is_default, always_allowed=always,
+        can_grant_code=(not always and not is_guest),
+      )
       members.append(member)
-    return dict(message_id=mid, everyone=everyone, members=members,
-                collaborators=[dict(principal_id=pid, effect=effect) for pid, effect in grants.items()])
+    collabs_out = []
+    for pid, (eff, sc) in grants.items():
+      entry = dict(principal_id=pid, effect=eff)
+      if eff == 'allow':
+        entry['scope'] = sc
+      collabs_out.append(entry)
+    return dict(message_id=mid, everyone=everyone, members=members, collaborators=collabs_out)
 
   def widget_collaborators(self, actor, mid, data=None):
     with (self.db.read() if data is None else self.db.tx()) as c:
       w = self._widget(c, actor, mid)
       if w['mode'] != 'live':
         raise ApiError(400, 'static_widget')
-      if actor['kind'] == 'guest' or (actor['kind'] != 'owner' and actor['id'] != w['controller_principal_id']):
+      if not self._is_collab_manager(c, actor, w):
         raise ApiError(403, 'not_controller')
       current = self._collaborator_view(c, w)
       if data is None:
@@ -1667,38 +2121,58 @@ class WidgetsMixin:
       if 'everyone' in data:
         if type(data['everyone']) is not bool:
           raise ApiError(422, 'bad_collaborators')
-        desired[None] = 'allow' if data['everyone'] else None
+        desired[None] = ('allow', 'state') if data['everyone'] else None
+      member_by_id = {p['id']: p for p in current['members']}
       editable = {p['id'] for p in current['members'] if not p['always_allowed']}
-      previous = {row['principal_id']: row['effect'] for row in current['collaborators']}
+      previous = {row['principal_id']: (row['effect'], row.get('scope') or 'state') for row in current['collaborators']}
       # Allow cleanup after departure, even when the person no longer appears in members.
       removable = previous.keys() - editable - {w['controller_principal_id']}
       if removable:
-        removable.difference_update(r[0] for r in c.execute("SELECT id FROM principals WHERE kind='owner'"))
+        removable.difference_update(
+          r[0] for r in c.execute("SELECT id FROM principals WHERE kind='owner' OR (kind='agent' AND role IN ('consul','senator'))")
+        )
       for entry in entries:
-        _fields(entry, 'principal_id effect')
+        _fields(entry, 'principal_id effect scope')
         pid = _id(entry.get('principal_id'))
         if (pid in desired or 'effect' not in entry
             or entry['effect'] not in ('allow', 'deny', 'remove', None)):
           raise ApiError(422, 'bad_collaborator')
         effect = None if entry['effect'] == 'remove' else entry['effect']
+        scope_raw = entry.get('scope')
+        if scope_raw is not None and scope_raw not in ('state', 'code'):
+          raise ApiError(422, 'bad_collaborator')
+        if effect == 'allow':
+          scope = scope_raw or 'state'
+        else:
+          if scope_raw == 'code':
+            raise ApiError(422, 'bad_collaborator')
+          scope = 'state'
         if pid not in editable and not (effect is None and pid in removable):
           raise ApiError(422, 'bad_collaborator')
-        desired[pid] = effect
+        mem = member_by_id.get(pid)
+        if effect == 'allow' and scope == 'code' and mem and mem['kind'] == 'guest':
+          raise ApiError(422, 'guest_code_edit_forbidden', 'Guests cannot be granted code edit access')
+        desired[pid] = (effect, scope) if effect is not None else None
       if current['everyone']:
-        previous[None] = 'allow'
+        previous[None] = ('allow', 'state')
       before, after, now = {}, {}, self.now()
-      for pid, effect in desired.items():
-        if previous.get(pid) == effect:
+      for pid, spec in desired.items():
+        if previous.get(pid) == spec:
           continue
         if pid is None:
-          before['everyone'], after['everyone'] = current['everyone'], effect == 'allow'
+          before['everyone'], after['everyone'] = current['everyone'], spec is not None
         else:
-          before.setdefault('collaborators', []).append(dict(principal_id=pid, effect=previous.get(pid)))
-          after.setdefault('collaborators', []).append(dict(principal_id=pid, effect=effect))
+          pv = previous.get(pid)
+          before.setdefault('collaborators', []).append(
+            dict(principal_id=pid, effect=pv[0] if pv else None, scope=(pv[1] if pv and pv[0] == 'allow' else None))
+          )
+          after.setdefault('collaborators', []).append(
+            dict(principal_id=pid, effect=spec[0] if spec else None, scope=(spec[1] if spec and spec[0] == 'allow' else None))
+          )
         c.execute('DELETE FROM widget_collaborators WHERE message_id=? AND principal_id IS ?', (mid, pid))
-        if effect is not None:
-          c.execute('INSERT INTO widget_collaborators(message_id,principal_id,effect,granted_by,granted_at) '
-                    'VALUES(?,?,?,?,?)', (mid, pid, effect, actor['id'], now))
+        if spec is not None:
+          c.execute('INSERT INTO widget_collaborators(message_id,principal_id,effect,scope,granted_by,granted_at) '
+                    'VALUES(?,?,?,?,?,?)', (mid, pid, spec[0], spec[1], actor['id'], now))
       if not after:
         return current
       self._audit_widget(c, mid, actor, 'collaborator_change', before, after, now)
@@ -1714,8 +2188,6 @@ class WidgetsMixin:
   def widget_audit(self, actor, mid, *, before_id=None, limit=50, include_all=False):
     with self.db.read() as c:
       w = self._widget(c, actor, mid, include_all=include_all)
-      if w['mode'] != 'live':
-        raise ApiError(400, 'static_widget')
       if type(limit) is not int or not 1 <= limit <= 100:
         raise ApiError(422, 'bad_widget_audit_page')
       cursor = _id(before_id) if before_id is not None else 2**63 - 1
@@ -1761,43 +2233,173 @@ class WidgetsMixin:
           if not mask:
             item.update(actor_principal_id=row['actor_principal_id'], request_id=row['request_id'])
         entries.append(item)
+      lc_rows = c.execute('SELECT * FROM widget_lifecycle_audit WHERE message_id=? ORDER BY id DESC LIMIT 50',
+                          (mid,)).fetchall()
+      lifecycle_events = []
+      for lr in lc_rows:
+        detail = json.loads(lr['detail_json'] or '{}')
+        if mask and isinstance(detail, dict):
+          detail = dict(detail)
+          if 'taken_from_principal_id' in detail:
+            detail['taken_from'] = person(detail.pop('taken_from_principal_id'))
+          if 'reason' in detail:
+            detail['reason'] = mask.project(detail['reason'], authored=True)
+        lifecycle_events.append({
+          'id': lr['id'], 'message_id': lr['message_id'], 'rev': lr['rev'],
+          'event_kind': lr['event_kind'], 'actor': person(lr['actor_principal_id']),
+          'detail': detail, 'created_at': lr['created_at'],
+        })
       more = len(rows) > limit
       return dict(entries=mask.project(entries) if mask else entries, has_more=more,
-                  next_before_id=entries[-1]['id'] if more else None)
+                  next_before_id=entries[-1]['id'] if more else None,
+                  lifecycle_events=mask.project(lifecycle_events) if mask else lifecycle_events)
 
   def patch_widget(self, actor, mid, data):
     bot_revoked = False
     ended = False
     allow_guest_audio_disabled = False
+    woke_controller = False
+    lease_released = False
+    static_event = None
     with self.db.tx() as c:
       w = self._widget(c, actor, mid)
-      if w['mode'] != 'live':
-        raise ApiError(400, 'static_widget')
       if not isinstance(data, dict):
         raise ApiError(422, 'bad_widget_patch')
+      if w['mode'] == 'static':
+        can_state, can_code = self._widget_edit_caps(c, actor, w)
+        if not can_code:
+          raise ApiError(403, 'not_collaborator')
+        if LIVE_ONLY_FIELDS.intersection(data):
+          raise ApiError(400, 'static_widget')
+        _fields(data, 'expected_rev title summary html upload_id lease_token')
+        if type(data.get('expected_rev')) is not int:
+          raise ApiError(422, 'bad_expected_rev')
+        if data['expected_rev'] != w['rev']:
+          raise ApiError(409, 'stale_rev', current_rev=w['rev'])
+        if 'html' in data and 'upload_id' in data:
+          raise ApiError(422, 'choose_widget_bundle')
+        now, cid = self.now(), w['conversation_id']
+        lease_token = data.get('lease_token')
+        if lease_token is not None and not isinstance(lease_token, str):
+          raise ApiError(422, 'bad_widget_patch')
+        cur_lease = self._active_lease_row(c, mid, now)
+        if cur_lease is not None and cur_lease['holder_principal_id'] != actor['id']:
+          lv = self._active_lease_view(c, actor, mid, now)
+          raise ApiError(409, 'edit_locked', 'This widget is currently being edited by someone else.',
+                         holder=lv['holder'], expires_at=lv['expires_at'], scope=lv['scope'])
+        if cur_lease is not None and lease_token is not None and lease_token != cur_lease['lease_token']:
+          lv = self._active_lease_view(c, actor, mid, now)
+          raise ApiError(409, 'edit_locked', 'Edit lease token mismatch.',
+                         holder=lv['holder'], expires_at=lv['expires_at'], scope=lv['scope'])
+        if c.execute("SELECT 1 FROM widget_state_audit WHERE event_kind='state_edit' AND actor_kind='principal' "
+                     "AND rev IS NOT NULL AND actor_principal_id=? AND created_at>? LIMIT 1 OFFSET 4",
+                     (actor['id'], now - 10)).fetchone():
+          raise ApiError(429, 'widget_edit_rate', retry_after=10)
+        sha = w['bundle_sha256']
+        uid = packed = None
+        if 'html' in data:
+          self._check_widget_upload_limits(c, actor, now, pending=False)
+          packed = _pack(data['html'])
+          sha = packed[0]
+        elif 'upload_id' in data:
+          uid = _id(data['upload_id'])
+          sha = self._pending_widget_sha(c, actor, cid, uid, now)
+        title = _text(data.get('title', w['title']), 100, 'title')
+        summary = _text(data.get('summary', w['summary']), 500, 'summary')
+        before, after = {}, {}
+        for key, old, new in (('title', w['title'], title), ('summary', w['summary'], summary),
+                              ('bundle_sha256', w['bundle_sha256'], sha)):
+          if old != new:
+            before[key] = old
+            after[key] = new
+        if not after:
+          raise ApiError(422, 'bad_widget_patch')
+        if summary != w['summary']:
+          body = w['body'].removesuffix(w['summary']) + summary
+          if len(body) > self.settings.max_message_chars:
+            raise ApiError(413, 'body_too_long')
+          conv = c.execute('SELECT * FROM conversations WHERE id=?', (cid,)).fetchone()
+          self.message_hook_warnings(actor, conv, body, False, False, False, False, False, c=c, has_agent_target=False)
+          c.execute('UPDATE messages SET body=? WHERE id=?', (body, mid))
+        new_bundle = ('html' in data) or ('upload_id' in data)
+        new_author_id = w['author_principal_id']
+        is_guest_author = (w['au_kind'] == 'guest')
+        if new_bundle and sha != w['bundle_sha256']:
+          new_author_id = actor['id']
+          is_guest_author = False
+        if packed or uid is not None:
+          self._bind_widget_upload(c, actor, cid, mid, uid, packed, now)
+        rev = w['rev'] + 1
+        editor = {k: actor[k] for k in ('id', 'handle', 'display_name', 'kind')}
+        self._audit_widget(c, mid, actor, 'state_edit', before, after, now, rev)
+        c.execute('UPDATE widget_states SET title=?,summary=?,bundle_sha256=?,author_principal_id=?,rev=?,updated_at=?,'
+                  'last_edited_by_principal_id=?,last_edited_by_kind=?,last_edited_by_bot_token_id=NULL,'
+                  'last_edited_by_bot_label=NULL,last_edited_at=? WHERE message_id=?',
+                  (title, summary, sha, new_author_id, rev, now, actor['id'], 'principal', now, mid))
+        if cur_lease is not None and lease_token == cur_lease['lease_token']:
+          c.execute('DELETE FROM widget_edit_leases WHERE message_id=?', (mid,))
+          self._emit_lease_event(c, w, 'released', None, actor=actor)
+          lease_released = True
+        event = dict(conversation_id=cid, message_id=mid, rev=rev, ended=False, summary=summary, bundle_sha256=sha,
+                     acked_actions=[], rejected_actions=[],
+                     author_principal_id=new_author_id, is_guest_author=is_guest_author,
+                     last_edited_by=editor, last_edited_by_kind='principal',
+                     last_edited_by_bot_label=None, last_edited_at=now,
+                     bot=None, quiet_actions=False, allow_collab_with_bot=False,
+                     allow_guest_audio=False, bot_event_seq=0,
+                     media_ids=self._widget_media_ids(c, mid))
+        self.events.append(c, 'widget', **event)
+        static_event = event
+    if static_event is not None:
+      self.events.notify()
+      return static_event
+    with self.db.tx() as c:
+      w = self._widget(c, actor, mid)
       if 'allow_guest_audio' in data and actor['kind'] != 'owner':
         raise ApiError(403, 'owner_only', 'only the Owner may change allow_guest_audio')
       controller = actor['id'] == w['controller_principal_id']
+      can_state, can_code = self._widget_edit_caps(c, actor, w, ignore_ended=True)
       if controller:
         self._widget_access(c, actor, w['conversation_id'], post=True)
         _fields(data, 'expected_rev public summary title ended private_states ack_actions reject_actions '
-                      'upload_id html chat allow_collab_with_bot media_attachment_ids')
+                      'upload_id html chat allow_collab_with_bot media_attachment_ids lease_token')
       else:
-        if not self._widget_edit_allowed(c, actor, w):
+        if not (can_state or can_code):
           raise ApiError(403, 'not_collaborator')
         owner_allowed_ctrl = {'media_attachment_ids'} if actor['kind'] == 'owner' else set()
-        forbidden = sorted((CONTROLLER_FIELDS - owner_allowed_ctrl).intersection(data))
+        forbidden_set = set(CTRL_ONLY_FIELDS - owner_allowed_ctrl)
+        if actor['kind'] != 'owner':
+          forbidden_set.add('media_attachment_ids')
+        if not can_code:
+          forbidden_set.update(('html', 'upload_id'))
+        forbidden = sorted(forbidden_set.intersection(data))
         if forbidden:
           raise ApiError(403, 'collaborator_field_forbidden', fields=forbidden)
         allowed_fields = (
-          'expected_rev public summary title chat'
+          'expected_rev public summary title chat lease_token'
+          + (' html upload_id' if can_code else '')
           + (' allow_guest_audio media_attachment_ids' if actor['kind'] == 'owner' else '')
         )
         _fields(data, allowed_fields)
-        if not EDIT_FIELDS.intersection(data) and not (
+        if not (EDIT_FIELDS | {'html', 'upload_id'}).intersection(data) and not (
             actor['kind'] == 'owner' and ({'allow_guest_audio', 'media_attachment_ids'} & set(data))):
           raise ApiError(422, 'bad_widget_patch')
       _expect(w, data)
+      now = self.now()
+      lease_token = data.get('lease_token')
+      if lease_token is not None and not isinstance(lease_token, str):
+        raise ApiError(422, 'bad_widget_patch')
+      cur_lease = self._active_lease_row(c, mid, now)
+      bypass_lease = controller and actor['kind'] == 'agent'
+      if EDITOR_LOCK_FIELDS.intersection(data) and not bypass_lease:
+        if cur_lease is not None and cur_lease['holder_principal_id'] != actor['id']:
+          lv = self._active_lease_view(c, actor, mid, now)
+          raise ApiError(409, 'edit_locked', 'This widget is currently being edited by someone else.',
+                         holder=lv['holder'], expires_at=lv['expires_at'], scope=lv['scope'])
+        if cur_lease is not None and lease_token is not None and lease_token != cur_lease['lease_token']:
+          lv = self._active_lease_view(c, actor, mid, now)
+          raise ApiError(409, 'edit_locked', 'Edit lease token mismatch.',
+                         holder=lv['holder'], expires_at=lv['expires_at'], scope=lv['scope'])
       old_media_ids = self._widget_media_ids(c, mid)
       new_media_ids = (
         self._validate_widget_media_ids(actor, data['media_attachment_ids'])
@@ -1809,7 +2411,7 @@ class WidgetsMixin:
           raise ApiError(422, 'bad_widget_patch')
         allow_guest_audio = int(data['allow_guest_audio'])
         allow_guest_audio_disabled = bool(w['allow_guest_audio']) and not allow_guest_audio
-      rev, cid, now = w['rev'] + 1, w['conversation_id'], self.now()
+      rev, cid = w['rev'] + 1, w['conversation_id']
       active_bot = self._active_bot_for_widget(c, mid)
       if active_bot is not None and active_bot['expires_at'] <= now:
         self._revoke_widget_bot_in_tx(c, w, active_bot, now, reason='expired', emit_event=False)
@@ -1858,11 +2460,15 @@ class WidgetsMixin:
         before, after = {}, {}
         for key, old, new in (('title', w['title'], title), ('summary', w['summary'], summary),
                               ('public', w['public_json'], public), ('chat', None, chat),
+                              ('bundle_sha256', w['bundle_sha256'], sha),
                               ('allow_guest_audio', bool(w['allow_guest_audio']), bool(allow_guest_audio)),
                               ('media_attachment_ids', old_media_ids, new_media_ids)):
           if key in data and old != new:
             before[key] = json.loads(old) if key == 'public' else old
             after[key] = json.loads(new) if key == 'public' else new
+        if new_bundle and sha != w['bundle_sha256']:
+          before['bundle_sha256'] = w['bundle_sha256']
+          after['bundle_sha256'] = sha
         if not after:
           raise ApiError(422, 'bad_widget_patch')
       ended = data.get('ended', False)
@@ -1881,9 +2487,14 @@ class WidgetsMixin:
         _fields(item, 'id reason')
         self._resolve_widget_action(c, w, item.get('id'), 'rejected', now, reason=_text(item.get('reason'), 240, 'reason'))
         rejected.append(item['id'])
+      ended_reason = w['ended_reason'] if 'ended_reason' in w.keys() else None
+      ended_by = w['ended_by_principal_id'] if 'ended_by_principal_id' in w.keys() else None
       if ended:
+        ended_reason = 'owner' if actor['kind'] == 'owner' else 'controller'
+        ended_by = actor['id']
         c.execute('DELETE FROM widget_private_states WHERE message_id=?', (mid,))
         c.execute('DELETE FROM widget_bot_checkpoints WHERE widget_message_id=?', (mid,))
+        c.execute('DELETE FROM widget_edit_leases WHERE message_id=?', (mid,))
         if active_bot is not None:
           rejected.extend(self._revoke_widget_bot_in_tx(
             c, w, active_bot, now, reason='widget_ended', purge_checkpoint=True, emit_event=False,
@@ -1893,7 +2504,8 @@ class WidgetsMixin:
         for row in c.execute("SELECT id FROM widget_actions WHERE widget_message_id=? AND status='pending'", (mid,)).fetchall():
           self._resolve_widget_action(c, w, row[0], 'rejected', now, reason='Widget ended')
           rejected.append(row[0])
-      elif new_bundle and active_bot is not None:
+        self._audit_lifecycle(c, mid, actor['id'], 'end', {'ended_reason': ended_reason}, now, rev=rev)
+      elif new_bundle and sha != w['bundle_sha256'] and active_bot is not None:
         rejected.extend(self._revoke_widget_bot_in_tx(
           c, w, active_bot, now, reason='bundle_swapped', emit_event=False,
         ))
@@ -1926,7 +2538,7 @@ class WidgetsMixin:
           self._check_and_bind_widget_media(c, actor, cid, mid, new_media_ids, now, existing_ids=old_media_ids)
         if ed_kind == 'bot' and (
             public != w['public_json'] or summary != w['summary'] or title != w['title']
-            or new_media_ids != old_media_ids):
+            or new_media_ids != old_media_ids or sha != w['bundle_sha256']):
           editor = None
           ed_kind, ed_bot_id, ed_bot_label = None, None, None
           edited_at = now
@@ -1934,16 +2546,26 @@ class WidgetsMixin:
         self._append_widget_chat(c, actor, w, _chat_body(data['chat']) if controller else chat, now)
       if packed or uid is not None:
         self._bind_widget_upload(c, actor, cid, mid, uid, packed, now)
-      c.execute('UPDATE widget_states SET public_json=?,summary=?,title=?,ended=?,ended_at=?,rev=?,updated_at=?,'
+      c.execute('UPDATE widget_states SET public_json=?,summary=?,title=?,ended=?,ended_at=?,ended_reason=?,'
+                'ended_by_principal_id=?,rev=?,updated_at=?,'
                 'bundle_sha256=?,author_principal_id=?,allow_collab_with_bot=?,allow_guest_audio=?,'
                 'last_edited_by_principal_id=?,last_edited_by_kind=?,last_edited_by_bot_token_id=?,'
                 'last_edited_by_bot_label=?,last_edited_at=? WHERE message_id=?',
-                (public, summary, title, int(ended), now if ended else None, rev, now, sha, new_author_id,
+                (public, summary, title, int(ended), now if ended else None,
+                 ended_reason if ended else None, ended_by if ended else None,
+                 rev, now, sha, new_author_id,
                  allow_collab, allow_guest_audio,
                  editor['id'] if (editor and ed_kind != 'bot') else None,
                  ed_kind, ed_bot_id, ed_bot_label, edited_at, mid))
+      if not ended and cur_lease is not None and lease_token == cur_lease['lease_token'] and cur_lease['holder_principal_id'] == actor['id']:
+        c.execute('DELETE FROM widget_edit_leases WHERE message_id=?', (mid,))
+        self._emit_lease_event(c, w, 'released', None, actor=actor)
+        lease_released = True
+      if new_bundle and sha != w['bundle_sha256'] and not controller and actor['kind'] != 'guest':
+        woke_controller = self._wake_widget_controller_in_tx(c, w, actor, now, kind='bundle', rev=rev)
       bot_proj = _bot_view(active_bot, dict(w, ended=int(ended)), now, admin=False) if active_bot is not None else None
-      event = dict(conversation_id=cid, message_id=mid, rev=rev, ended=ended, summary=summary, bundle_sha256=sha,
+      event = dict(conversation_id=cid, message_id=mid, rev=rev, ended=ended,
+                   ended_reason=(ended_reason if ended else None), summary=summary, bundle_sha256=sha,
                    acked_actions=ack, rejected_actions=rejected,
                    author_principal_id=new_author_id, is_guest_author=is_guest_author,
                    last_edited_by=editor, last_edited_by_kind=ed_kind,
@@ -1960,6 +2582,8 @@ class WidgetsMixin:
     elif allow_guest_audio_disabled:
       self._drop_audio_sessions_for_widget(mid, guest_only=True, reason='guest_audio_disabled')
     self.events.notify()
+    if woke_controller:
+      self.delivery_cv_notify()
     if bot_revoked:
       self._widget_bot_notify()
     return event

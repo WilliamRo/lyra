@@ -298,7 +298,9 @@ CREATE TABLE IF NOT EXISTS widget_states (
   last_edited_by_kind TEXT CHECK (last_edited_by_kind IS NULL OR last_edited_by_kind IN ('principal', 'bot')),
   last_edited_by_bot_token_id INTEGER,
   last_edited_by_bot_label TEXT,
-  allow_guest_audio INTEGER NOT NULL DEFAULT 0 CHECK (allow_guest_audio IN (0, 1))
+  allow_guest_audio INTEGER NOT NULL DEFAULT 0 CHECK (allow_guest_audio IN (0, 1)),
+  ended_reason TEXT CHECK (ended_reason IS NULL OR ended_reason IN ('controller','guest_revoked','guest_removed','owner')),
+  ended_by_principal_id INTEGER REFERENCES principals(id)
 );
 CREATE INDEX IF NOT EXISTS ix_widget_state_bundle ON widget_states(bundle_sha256);
 CREATE TABLE IF NOT EXISTS widget_private_states (
@@ -1314,8 +1316,10 @@ CREATE TABLE IF NOT EXISTS widget_collaborators (
   message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
   principal_id INTEGER REFERENCES principals(id) ON DELETE CASCADE,
   effect TEXT NOT NULL CHECK (effect IN ('allow','deny')),
+  scope TEXT NOT NULL DEFAULT 'state' CHECK (scope IN ('state','code')),
   granted_by INTEGER NOT NULL REFERENCES principals(id),
-  granted_at REAL NOT NULL
+  granted_at REAL NOT NULL,
+  CHECK (principal_id IS NOT NULL OR scope = 'state')
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ix_widget_collaborator_person
   ON widget_collaborators(message_id, principal_id) WHERE principal_id IS NOT NULL;
@@ -1690,3 +1694,30 @@ BEGIN
   UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'atrium_local_rev';
 END;
 -- Atrium remote items v60 end
+
+-- Widget edit reopen v61 begin
+CREATE TABLE IF NOT EXISTS widget_edit_leases (
+  message_id INTEGER PRIMARY KEY REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  holder_principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  lease_token TEXT NOT NULL,
+  scope TEXT NOT NULL CHECK (scope IN ('state','code')),
+  acquired_at REAL NOT NULL,
+  expires_at REAL NOT NULL,
+  taken_from_principal_id INTEGER REFERENCES principals(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS ix_widget_edit_leases_expires ON widget_edit_leases(expires_at);
+
+CREATE TABLE IF NOT EXISTS widget_lifecycle_audit (
+  id INTEGER PRIMARY KEY,
+  message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  rev INTEGER,
+  event_kind TEXT NOT NULL CHECK (event_kind IN ('reopen','lease_takeover','end')),
+  actor_principal_id INTEGER NOT NULL REFERENCES principals(id),
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_widget_lifecycle_audit_msg ON widget_lifecycle_audit(message_id, id DESC);
+CREATE TRIGGER IF NOT EXISTS widget_lifecycle_audit_immutable BEFORE UPDATE ON widget_lifecycle_audit BEGIN
+  SELECT RAISE(ABORT, 'widget_lifecycle_audit is immutable');
+END;
+-- Widget edit reopen v61 end

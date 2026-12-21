@@ -778,7 +778,8 @@ class GuestsMixin(GuestTokensMixin):
                                           (guest['id'], pid)) is not None
       return (guest_chat_allowed(self.db.conn, guest['id'], payload.get('conversation_id'))
               and audience_allows(payload.get('audience'), guest))
-    if kind in ('message', 'reaction', 'conversation', 'comment', 'pin', 'widget', 'widget_action', 'widget_chat'):
+    if kind in ('message', 'reaction', 'conversation', 'comment', 'pin', 'widget', 'widget_action', 'widget_chat',
+                'widget_lease'):
       return guest_conv_allowed(self.db.conn, guest['id'], payload.get('conversation_id'))
     if kind in ('project', 'task_history') and payload.get('visibility') == 'internal':
       return False
@@ -814,12 +815,14 @@ class GuestsMixin(GuestTokensMixin):
     fields = {'conversation': ('id', 'conversation_id', 'project_id', 'task_id'),
               'message': ('id', 'conversation_id', 'sender_id', 'compact'), 'reaction': ('message_id', 'conversation_id'),
               'comment': ('op', 'thread_id', 'parent_message_id', 'conversation_id', 'dismissed', 'sender_id', 'message_id'),
-              'widget': ('conversation_id', 'message_id', 'rev', 'ended', 'summary', 'bundle_sha256',
+              'widget': ('conversation_id', 'message_id', 'rev', 'ended', 'ended_reason', 'reopened', 'summary',
+                         'bundle_sha256',
                          'acked_actions', 'rejected_actions', 'author_principal_id', 'is_guest_author',
                          'last_edited_by', 'last_edited_at', 'collaborators_changed',
                          'bot', 'bot_event_seq', 'bot_lifecycle', 'quiet_actions', 'quiet_action_count', 'allow_collab_with_bot',
                          'allow_guest_audio', 'renamed',
                          'last_edited_by_kind', 'last_edited_by_bot_label', 'public'),
+              'widget_lease': ('conversation_id', 'message_id', 'action', 'holder', 'taken_from', 'scope', 'expires_at'),
               'widget_chat': ('conversation_id', 'message_id', 'chat_id', 'sender', 'sender_kind', 'bot_label', 'body', 'created_at'),
               'widget_action': ('conversation_id', 'message_id', 'action_message_id', 'action_id', 'status', 'rev'),
               'pin': ('action', 'conversation_id', 'message_id'),
@@ -839,6 +842,11 @@ class GuestsMixin(GuestTokensMixin):
         safe['last_edited_by_bot_label'] = mask.project(safe['last_edited_by_bot_label'], authored=True)
       if 'public' in safe and mask is not None and mask.project(safe['public'], authored=True) != safe['public']:
         safe.pop('public', None)
+    if kind == 'widget_lease':
+      if safe.get('holder'):
+        safe['holder'] = widget_person(self.db.conn, guest, safe['holder'])
+      if safe.get('taken_from'):
+        safe['taken_from'] = widget_person(self.db.conn, guest, safe['taken_from'])
     if kind == 'widget_chat':
       safe = project_widget_chat(self.db, guest, safe)
     if kind == 'message':
@@ -1369,11 +1377,13 @@ class GuestsMixin(GuestTokensMixin):
       lost_live = prev_live and live_widget is False
       lost_tok_live = prev_token_live and token_live_widget is False
       if lost_perm or lost_live:
-        self._end_guest_live_widgets(c, guest_id, now, reason='Guest live widget permission revoked')
+        self._end_guest_live_widgets(c, guest_id, now, reason='Guest live widget permission revoked',
+                                     ended_reason='guest_revoked', ended_by_principal_id=owner_id)
       else:
         if lost_tok_live:
           self._end_guest_live_widgets(c, guest_id, now, token_only=True,
-                                       reason='Guest token live widget permission revoked')
+                                       reason='Guest token live widget permission revoked',
+                                       ended_reason='guest_revoked', ended_by_principal_id=owner_id)
         if scope_changed:
           self._end_guest_live_widgets(
             c, guest_id, now,
@@ -1384,6 +1394,7 @@ class GuestsMixin(GuestTokensMixin):
                                          check_presence=False)
             ),
             reason='Controller wakeup permission revoked',
+            ended_reason='guest_revoked', ended_by_principal_id=owner_id,
           )
       if lost_perm:
         self._cancel_unclaimed_guest_deliveries(c, guest_id, now, only_disallowed=False)
@@ -1426,7 +1437,8 @@ class GuestsMixin(GuestTokensMixin):
         raise ApiError(404, 'no_guest', 'unknown guest')
       before = self._affected_guest_peers(c, guest_id)
       now = self.now()
-      self._end_guest_live_widgets(c, guest_id, now, reason='Guest disabled')
+      self._end_guest_live_widgets(c, guest_id, now, reason='Guest disabled',
+                                   ended_reason='guest_removed', ended_by_principal_id=self.owner_principal()['id'])
       # Keep denies so reactivation cannot grant access through Everyone.
       c.execute("DELETE FROM widget_collaborators WHERE principal_id=? AND effect='allow'", (guest_id,))
       for row in c.execute(

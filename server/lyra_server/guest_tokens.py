@@ -628,11 +628,13 @@ class GuestTokensMixin:
     if ceiling == 'disabled':
       self._clear_guest_token(c, gid, actor_id)
     elif prev and prev['ceiling'] == 'read_post' and ceiling != 'read_post':
-      self._end_guest_live_widgets(c, gid, self.now(), token_only=True, reason='Guest API ceiling changed')
+      self._end_guest_live_widgets(c, gid, self.now(), token_only=True, reason='Guest API ceiling changed',
+                                   ended_reason='guest_revoked', ended_by_principal_id=actor_id)
 
   def _clear_guest_token(self, c, gid, actor_id):
     now = self.now()
-    self._end_guest_live_widgets(c, gid, now, token_only=True, reason='Guest token revoked')
+    self._end_guest_live_widgets(c, gid, now, token_only=True, reason='Guest token revoked',
+                                 ended_reason='guest_revoked', ended_by_principal_id=actor_id)
     c.execute('DELETE FROM widget_private_states WHERE principal_id=?', (gid,))
     c.execute('UPDATE guest_tokens SET enabled=0, token_hash=NULL, token_prefix=NULL, '
               'can_create_live_widget=0, can_edit_widget_state=0, updated_at=?, updated_by_principal_id=? '

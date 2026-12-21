@@ -1921,6 +1921,27 @@ def h_widget_rename(ctx, mid):
   return ctx.app.rename_widget(ctx.principal, int(mid), ctx.body(unique_fields=True))
 
 
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/lease', SHARED)
+def h_widget_lease_acquire(ctx, mid):
+  if ctx.is_widget_bot:
+    raise ApiError(403, 'bot_lease_forbidden', 'Widget bots cannot hold edit leases')
+  return ctx.app.widget_lease_acquire(ctx.principal, int(mid), ctx.body(unique_fields=True))
+
+
+@route('DELETE', r'/api/v1/messages/(\d{1,19})/widget/lease', SHARED)
+def h_widget_lease_release(ctx, mid):
+  if ctx.is_widget_bot:
+    raise ApiError(403, 'bot_lease_forbidden', 'Widget bots cannot hold edit leases')
+  raw_len = ctx.h.headers.get('Content-Length')
+  data = ctx.body(unique_fields=True) if (raw_len and int(raw_len) > 0) else None
+  return ctx.app.widget_lease_release(ctx.principal, int(mid), data)
+
+
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/reopen', EITHER)
+def h_widget_reopen(ctx, mid):
+  return ctx.app.reopen_widget(ctx.principal, int(mid), ctx.body(unique_fields=True))
+
+
 @route('GET', r'/api/v1/conversations/(\d{1,19})/widgets', SHARED)
 def h_conv_widgets_list(ctx, cid):
   q = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True)
@@ -2734,6 +2755,7 @@ GUEST_API = frozenset((
   h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline, h_image, h_attachment_limits,
   h_read, h_conv_send, h_widget_upload, h_widget_send, h_widget_chat_list, h_widget_chat_send,
   h_widget_state, h_widget_patch, h_widget_audit, h_widget_media_list, h_widget_media_get,
+  h_widget_lease_acquire, h_widget_lease_release,
   h_conv_widgets_list, h_widgets_search,
 ))
 GUEST_SHELL_API = frozenset((
@@ -2742,6 +2764,7 @@ GUEST_SHELL_API = frozenset((
   h_image, h_attachment_limits, h_upload, h_read, h_conv_send, h_guest_shell_logout,
   h_widget_upload, h_widget_send, h_widget_bundle, h_widget_state, h_widget_action,
   h_widget_withdraw, h_widget_chat_list, h_widget_chat_send, h_widget_patch, h_widget_audit,
+  h_widget_lease_acquire, h_widget_lease_release,
   h_widget_media_list, h_widget_media_get, h_conv_widgets_list, h_widgets_search,
   h_react_add, h_react_del,           # Task #335: joined-org reactions from a trusted Home
   # Task #353: joined-org quoted comment threads (create, read, reply, dismiss or reopen one's own)
@@ -3294,7 +3317,8 @@ class Handler(BaseHTTPRequestHandler):
             cache = 'private, max-age=3600, immutable' if immutable else 'private, no-store'
             self._json(ctx.response_status, out, ctx.cookie_out, {'Vary': 'Cookie, Authorization'}, cache=cache)
           elif fn in (h_widget_state, h_widget_chat_list, h_widget_audit, h_widget_collaborators_get,
-                        h_widget_media_list, h_widget_rename, h_conv_widgets_list, h_widgets_search,
+                        h_widget_media_list, h_widget_rename, h_widget_lease_acquire,
+                        h_widget_lease_release, h_widget_reopen, h_conv_widgets_list, h_widgets_search,
                         h_widget_bot_issue, h_widget_bot_get,
                         h_widget_audio_assets_list, h_widget_audio_asset_register,
                         h_widget_audio_asset_delete, h_widget_audio_session_create,

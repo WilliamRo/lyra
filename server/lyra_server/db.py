@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 60
+SCHEMA_VERSION = 61
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -930,6 +930,9 @@ COMMIT;""")
       if v < 60:
         self._migrate_v60()
         v = 60
+      if v < 61:
+        self._migrate_v61()
+        v = 61
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1066,6 +1069,50 @@ COMMIT;""")
           c.execute(statement)
       migrate_guest_origins(c, now, shell_days)
       c.execute("UPDATE meta SET value='45' WHERE key='schema_version'")
+
+  def _migrate_v61(self):
+    """Task #413: scoped widget collaborators, edit leases, end metadata, and lifecycle audit."""
+    ddl = _schema_sql().split('-- Widget edit reopen v61 begin', 1)[1].split('-- Widget edit reopen v61 end', 1)[0]
+    ws_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(widget_states)')}
+    wc_cols = {r[1] for r in self.conn.execute('PRAGMA table_info(widget_collaborators)')}
+    steps = ['BEGIN IMMEDIATE;']
+    if 'ended_reason' not in ws_cols:
+      steps.append(
+        'ALTER TABLE widget_states ADD COLUMN ended_reason TEXT '
+        "CHECK (ended_reason IS NULL OR ended_reason IN ('controller','guest_revoked','guest_removed','owner'));"
+      )
+    if 'ended_by_principal_id' not in ws_cols:
+      steps.append(
+        'ALTER TABLE widget_states ADD COLUMN ended_by_principal_id INTEGER REFERENCES principals(id);'
+      )
+    if 'scope' not in wc_cols:
+      steps.append(
+        'CREATE TABLE widget_collaborators_v61 ('
+        'id INTEGER PRIMARY KEY,'
+        'message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,'
+        'principal_id INTEGER REFERENCES principals(id) ON DELETE CASCADE,'
+        "effect TEXT NOT NULL CHECK (effect IN ('allow','deny')),"
+        "scope TEXT NOT NULL DEFAULT 'state' CHECK (scope IN ('state','code')),"
+        'granted_by INTEGER NOT NULL REFERENCES principals(id),'
+        'granted_at REAL NOT NULL,'
+        "CHECK (principal_id IS NOT NULL OR scope = 'state'));"
+        'INSERT INTO widget_collaborators_v61(id,message_id,principal_id,effect,scope,granted_by,granted_at) '
+        "SELECT id,message_id,principal_id,effect,'state',granted_by,granted_at FROM widget_collaborators;"
+        'DROP TABLE widget_collaborators;'
+        'ALTER TABLE widget_collaborators_v61 RENAME TO widget_collaborators;'
+        'CREATE UNIQUE INDEX IF NOT EXISTS ix_widget_collaborator_person '
+        'ON widget_collaborators(message_id, principal_id) WHERE principal_id IS NOT NULL;'
+        'CREATE UNIQUE INDEX IF NOT EXISTS ix_widget_collaborator_everyone '
+        'ON widget_collaborators(message_id) WHERE principal_id IS NULL;'
+      )
+    steps.append(ddl)
+    steps.append("PRAGMA user_version=61; UPDATE meta SET value='61' WHERE key='schema_version'; COMMIT;")
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      if self.conn.in_transaction:
+        self.conn.rollback()
+      raise
 
   def _migrate_v60(self):
     """Task #401: Owner-only Atrium remote widget pins side table, atrium_local_rev, and cascade triggers."""

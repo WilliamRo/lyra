@@ -1365,6 +1365,8 @@
     text: ['M3 4.25h10M3 8h10M3 11.75h6.5'],
     atrium: ['M2.75 2.75h4.25v4.25H2.75z', 'M9 2.75h4.25v4.25H9z', 'M2.75 9h4.25v4.25H2.75z', 'M9 9h4.25v4.25H9z'],
     rename: ['M11.2 2.6 13.4 4.8 5.6 12.6 2.8 13.2 3.4 10.4 11.2 2.6z', 'M9.6 4.2 11.8 6.4'],
+    edit: ['M2.75 13.25h10.5', 'M9.9 2.6 12.4 5.1 6.1 11.4 3 12l.6-3.1z'],
+    reopen: ['M3 8a5 5 0 1 1 1.5 3.6M3 13V9.5h3.5'],
     link: ['M6.5 9.5 9.5 6.5', 'M5.5 6.5 4.1 7.9a2.5 2.5 0 0 0 3.5 3.5L9 10', 'M10.5 9.5 11.9 8.1a2.5 2.5 0 0 0-3.5-3.5L7 6'],
     users: ['M6 7.5a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5z', 'M2.25 13.25a3.75 3.75 0 0 1 7.5 0', 'M11.25 7.25a1.75 1.75 0 1 0 0-3.5', 'M11.5 9.75a3 3 0 0 1 2.25 3.5'],
     audio: ['M2.75 6.5h2.5l3.25-2.75v8.5L5.25 9.5h-2.5z', 'M10.75 6a3 3 0 0 1 0 4', 'M12.5 4.25a5.5 5.5 0 0 1 0 7.5'],
@@ -1737,6 +1739,7 @@
     let activeMenuW = null;             // Task #381: card owning the open More overflow menu
     let activeMenuAnchor = null;        // Task #392: trigger button owning aria-expanded for open More menu
     let activeMenuCleanup = null;       // Task #385 R2/R3: wheel/resize listeners closing top-layer More menu
+    let activeMenuSync = null;          // Task #413 R3: update open More menu when parent archive state changes
     let lastFloatFocusW = null;         // Task #385 R3: inline card whose Float/Dock tool last owned focus
     document.addEventListener('focusin', (ev) => {
       const btn = ev.target && ev.target.closest ? ev.target.closest('.lw-tool.float') : null;
@@ -4627,6 +4630,7 @@
           armSlow(W);
           if (!W.state || st.rev >= W.state.rev) {                  // never step back to an older revision
             W.state = st;
+            if (W.m && W.m.widget && 'can_reopen' in st) W.m.widget.can_reopen = Boolean(st.can_reopen);
             W.updatedAt = st.updated_at;
             syncMediaManifest(W, st.media_ids, st.media, st.rev);
             if (st.ended) audioMod?.syncPlayer(W);
@@ -4639,6 +4643,7 @@
             else if (gen === W.gen) postState(W);
           }
           paint(W);
+          if (activeMenuW === W && activeMenuSync) activeMenuSync(st);
         } while (W.again);
       } finally {
         W.refreshing = false;
@@ -4681,6 +4686,20 @@
       const evScope = scope || 'local';
       const evId = posInt(Number(d.message_id));
       const evKey = evId ? key(evScope, evId) : null;
+      if (type === 'widget_lease') {
+        if (evScope === 'local' && root.LyraWidgetEditor && typeof root.LyraWidgetEditor.onLeaseEvent === 'function') {
+          root.LyraWidgetEditor.onLeaseEvent(d);
+        }
+        const Wl = evKey ? cards.get(evKey) : null;
+        if (Wl && Wl.state) {
+          Wl.state.edit_lease = d.action === 'released' ? null
+            : { holder: d.holder || null, expires_at: d.expires_at || null, scope: d.scope || null };
+        }
+        return;
+      }
+      if (type === 'widget' && evScope === 'local' && root.LyraWidgetEditor && typeof root.LyraWidgetEditor.onWidgetUpdate === 'function') {
+        root.LyraWidgetEditor.onWidgetUpdate(d);
+      }
       if (type === 'widget' && d.ended && evKey) {
         const tok = pendingLaunches.get(evKey);
         if (tok) {
@@ -4729,6 +4748,20 @@
               W.dialogs.bot.reload(true);
             }
           }
+        }
+        if (d.reopened) {
+          const wasEnded = isEnded(W);
+          W.ended = false;
+          if (W.m && W.m.widget) W.m.widget.ended = false;
+          if (W.state) { W.state.ended = false; W.state.can_reopen = false; }
+          W.failed = false;
+          seenRev(W, d.rev);
+          if (wasEnded && !collapsed.has(W.key)) reload(W);
+          else {
+            if (W.card) paint(W);
+            refresh(W);
+          }
+          return;
         }
         if (d.ended) {
           W.ended = true;
@@ -4813,7 +4846,18 @@
         if (W.dialogs && W.dialogs.bot && W.dialogs.bot.dlg.open) W.dialogs.bot.reload(true, true);
       }
     }
+    function onArchiveChange() {
+      if (activeMenuW && activeMenuSync) activeMenuSync();
+      for (const W of Array.from(cards.values())) {
+        if (W.scope === 'local' && !W.remote && W.m && W.m.widget && W.m.widget.mode === 'live' && isEnded(W)) {
+          refresh(W);
+        }
+      }
+    }
     function connection(up) {
+      if (root.LyraWidgetEditor && typeof root.LyraWidgetEditor.onConnectionChange === 'function') {
+        root.LyraWidgetEditor.onConnectionChange(up);
+      }
       for (const W of cards.values()) {
         if (W.remote) continue;
         if (W.staged) {
@@ -4873,9 +4917,31 @@
       }
     }
 
+    function clearWidgetEditorDrafts(pid) {
+      if (root.LyraWidgetEditor && typeof root.LyraWidgetEditor.clearDraftsForSignOut === 'function') {
+        root.LyraWidgetEditor.clearDraftsForSignOut(pid);
+        return;
+      }
+      try {
+        const pref = 'lyra.widgetEditorDraft.v1:';
+        const want = pid == null ? null : encodeURIComponent(String(pid));
+        const drop = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (!k || !k.startsWith(pref)) continue;
+          if (want == null) drop.push(k);
+          else {
+            const parts = k.slice(pref.length).split(':');
+            if (parts.length >= 4 && parts[1] === want) drop.push(k);
+          }
+        }
+        for (const k of drop) localStorage.removeItem(k);
+      } catch (_e) { /* private */ }
+    }
     function dropScope(scope) {
       if (lightboxOwner && lightboxOwner.W.scope === scope) closeWidgetLightbox(lightboxOwner.W);
       if (scope === 'local') {
+        clearWidgetEditorDrafts(viewerIdNow());
         stageSessionGen += 1;
         pendingLaunches.clear();
         pinFetches.clear();
@@ -4911,6 +4977,7 @@
       if (scope === 'local') clearToasts();          // R2: nor a widget toast
     }
     function onAuthPurge(pid) {
+      clearWidgetEditorDrafts(pid);
       cancelDeferredFocusRestore();
       const me = viewerIdNow();
       if (pid != null && me != null && String(pid) !== String(me)) return;
@@ -6911,6 +6978,75 @@
       return p;
     }
 
+    function canEditWidget(W) {
+      if (!W || W.scope !== 'local' || W.remote || isEnded(W) || isConvReadOnlyIn(convOf(W))) return false;
+      if (W.state && 'can_edit' in W.state) return Boolean(W.state.can_edit);
+      return Boolean(W.m && W.m.widget && W.m.widget.can_edit);
+    }
+    function canReopenWidget(W) {
+      if (!W || W.scope !== 'local' || W.remote || !W.m || !W.m.widget || W.m.widget.mode !== 'live' || !isEnded(W)) return false;
+      if (isConvReadOnlyIn(convOf(W))) return false;
+      if (W.state && 'can_reopen' in W.state) return Boolean(W.state.can_reopen);
+      return Boolean(W.m.widget.can_reopen);
+    }
+    function loadWidgetEditor(W, fn) {
+      const run = () => {
+        if (root.LyraWidgetEditor) fn(root.LyraWidgetEditor);
+      };
+      if (root.LyraWidgetEditor) { run(); return; }
+      if (root.LyraLazy && typeof root.LyraLazy.load === 'function') {
+        root.LyraLazy.load('widget-editor').then(run, () => showToast(W, 'Could not load editor.'));
+      }
+    }
+    function editorCtx() {
+      return {
+        ico,
+        orgKey: curOrgKey,
+        viewerId: viewerIdNow,
+        isConnected: () => !!host.connected(),
+        copyText: (t) => host.copyText(t),
+        toast: (t) => host.toast(t),
+        openCollaborators: (w) => openCollaborators(w),
+        afterSave: (w, res) => {
+          if (!w || !res) return;
+          seenRev(w, res.rev);
+          noteSummary(w, res.summary, res.rev);
+          if (res.bundle_sha256 && res.bundle_sha256 !== w.sha) {
+            swap(w, res.bundle_sha256);
+          } else {
+            refresh(w);
+          }
+        },
+        afterReopen: (w, res) => {
+          if (!w || !res) return;
+          const wasEnded = isEnded(w);
+          w.ended = false;
+          if (w.m && w.m.widget) w.m.widget.ended = false;
+          if (w.state) { w.state.ended = false; w.state.can_reopen = false; w.state.rev = res.rev; }
+          w.failed = false;
+          seenRev(w, res.rev);
+          if (wasEnded && !collapsed.has(w.key)) reload(w);
+          else {
+            if (w.card) paint(w);
+            refresh(w);
+          }
+          if (typeof host.atrium === 'function') {
+            try { host.atrium('on', 'widget', { message_id: w.mid, reopened: true, ended: false, rev: res.rev }); } catch (_e) { /* ignore */ }
+          }
+        },
+        onReopenError: (w, e) => {
+          if (e && e.data && (e.data.error === 'stale_rev' || e.data.error === 'legacy_guest_widget_permanent' || e.data.error === 'conversation_archived')) {
+            refresh(w);
+          }
+        },
+      };
+    }
+    function openEdit(W) {
+      loadWidgetEditor(W, (ed) => ed.openEdit(W, editorCtx()));
+    }
+    function openReopen(W) {
+      loadWidgetEditor(W, (ed) => ed.openReopen(W, editorCtx()));
+    }
     function canRenameWidget(W) {
       if (!W || W.scope !== 'local' || W.remote) return false;
       if (typeof host.isGuest === 'function' && host.isGuest()) return false;
@@ -7007,6 +7143,13 @@
       const mine = W.state ? W.state.private != null : !!W.m.widget.has_private;
       const canDockInChat = (W.floating && !W.dockMode && (!W.staged || hasAnchor))
         || (W.expanded && W.returnToStage && W.staged && hasAnchor);
+      const showReopen = canReopenWidget(W);
+      let reopenNode = showReopen ? item('reopen', 'Reopen widget…', () => openReopen(W)) : null;
+      const audioNode = W.embeddedAudioId && audioMod?.canEmbedPlayer(W)
+        ? item('audio', W.showPlayer ? 'Hide Lyra player' : 'Show Lyra player', () => {
+          W.showPlayer = !W.showPlayer;
+          audioMod.syncPlayer(W);
+        }) : null;
       const primaryGroup = [
         ...(narrow ? [
           W.expanded && (W.staged || canStage(W)) ? item('minimize', 'Minimize', () => minimizeFromFullView(W), { act: 'minimize' }) : null,
@@ -7054,11 +7197,9 @@
             anchor,
           }), { danger: inAtrium }) : null,
         canRenameWidget(W) ? item('rename', 'Rename…', () => openRename(W)) : null,
-        W.embeddedAudioId && audioMod?.canEmbedPlayer(W)
-          ? item('audio', W.showPlayer ? 'Hide Lyra player' : 'Show Lyra player', () => {
-            W.showPlayer = !W.showPlayer;
-            audioMod.syncPlayer(W);
-          }) : null,
+        canEditWidget(W) ? item('edit', 'Edit…', () => openEdit(W)) : null,
+        reopenNode,
+        audioNode,
       ].filter(Boolean);
 
       const who = controllerName(W);
@@ -7112,8 +7253,9 @@
 
       const closeItem = W.staged ? item('close', 'Close widget', () => closeRuntime(W.key), { danger: true }) : null;
 
+      let primarySep = primaryGroup.length ? el('div', { class: 'ctx-sep', role: 'separator' }) : null;
       const children = [];
-      if (primaryGroup.length) children.push(...primaryGroup, el('div', { class: 'ctx-sep', role: 'separator' }));
+      if (primaryGroup.length) children.push(...primaryGroup, primarySep);
       children.push(detailsBtn, detailsPanel);
       if (closeItem) children.push(el('div', { class: 'ctx-sep', role: 'separator' }), closeItem);
 
@@ -7240,6 +7382,42 @@
       };
       const navItems = () => Array.from(menu.querySelectorAll('button[role="menuitem"]:not(:disabled)'))
         .filter((b) => !b.closest('[hidden]'));
+      const syncOpenMenuReopen = (freshState) => {
+        if (activeMenuW !== W || !menu.isConnected) return;
+        const localEndedLive = !!(W.scope === 'local' && !W.remote && W.m && W.m.widget && W.m.widget.mode === 'live' && isEnded(W));
+        const allow = (freshState && 'can_reopen' in freshState)
+          ? Boolean(localEndedLive && freshState.can_reopen)
+          : canReopenWidget(W);
+        if (!allow && reopenNode && reopenNode.isConnected) {
+          const hadFocus = reopenNode.contains(document.activeElement);
+          const items = navItems();
+          const idx = items.indexOf(reopenNode);
+          const nextTarget = idx >= 0 ? (items[idx + 1] || items[idx - 1] || null) : (items[0] || null);
+          reopenNode.remove();
+          reopenNode = null;
+          if (primarySep && !primarySep.previousElementSibling) primarySep.hidden = true;
+          placeMenu();
+          if (hadFocus) {
+            const target = nextTarget || (anchor && anchor.isConnected ? anchor : W.moreBtn);
+            if (target && target.isConnected) {
+              target.focus({ preventScroll: true });
+              if (menu.contains(target)) revealMenuItem(target);
+            }
+          }
+        } else if (allow && (!reopenNode || !reopenNode.isConnected)) {
+          reopenNode = item('reopen', 'Reopen widget…', () => openReopen(W));
+          if (!primarySep) {
+            primarySep = el('div', { class: 'ctx-sep', role: 'separator' });
+            detailsBtn.before(reopenNode, primarySep);
+          } else {
+            primarySep.hidden = false;
+            const beforeNode = (audioNode && audioNode.isConnected) ? audioNode : primarySep;
+            beforeNode.before(reopenNode);
+          }
+          placeMenu();
+        }
+      };
+      activeMenuSync = syncOpenMenuReopen;
       const firstBtn = navItems()[0];
       if (firstBtn) firstBtn.focus({ preventScroll: true });
       menu.addEventListener('keydown', (ev) => {
@@ -7282,6 +7460,15 @@
         }
       });
       setTimeout(() => document.addEventListener('pointerdown', closeOnOutside, true), 0);
+      if (showReopen || (W.scope === 'local' && !W.remote && W.m && W.m.widget && W.m.widget.mode === 'live' && isEnded(W) && !W.failed)) {
+        fetchState(W).then((st) => {
+          if (!st || cards.get(W.key) !== W) return;
+          if (!W.state || st.rev >= W.state.rev) W.state = st;
+          else if ('can_reopen' in st) W.state.can_reopen = !!st.can_reopen;
+          if (W.m && W.m.widget && 'can_reopen' in st) W.m.widget.can_reopen = Boolean(st.can_reopen);
+          syncOpenMenuReopen(st);
+        }, () => {});
+      }
       if (needPinFetch) {
         ensureConvPins(cid).then((ok) => {
           if (!ok || activeMenuW !== W || !menu.isConnected) return;
@@ -7506,7 +7693,7 @@
     };
 
     function openCollaborators(W) {
-      const d = widgetDialog(W, 'Collaborators', 'Who may edit this widget’s state. The Owner and the controller always can.', 'collab');
+      const d = widgetDialog(W, 'Collaborators', 'Who may edit this widget. Owner, Consuls, Senators, and the controller can always edit.', 'collab');
       const key = W.key, mid = W.mid;
       let seq = 0, everyoneTouched = false;
       const err = el('p', { class: 'lw-dlg-err', role: 'alert', hidden: true });
@@ -7514,7 +7701,8 @@
       const cancel = el('button', { type: 'button', class: 'quiet ctl-face', text: 'Cancel', onclick: () => d.dlg.close() });
       d.foot.append(err, cancel, save);
       let data = null, draftEveryone = false;
-      const draft = new Map();                       // principal_id -> 'allow' | 'deny' | null (Default)
+      const draft = new Map();                       // principal_id -> '' | 'deny' | 'allow' | 'allow:code'
+      const grantKey = (eff, sc) => (eff === 'allow' ? (sc === 'code' ? 'allow:code' : 'allow') : (eff === 'deny' ? 'deny' : ''));
       const render = () => {
         d.body.replaceChildren();
         if (!data) { d.body.append(el('p', { class: 'lw-dlg-empty', text: 'Loading…' })); save.disabled = true; return; }
@@ -7527,29 +7715,33 @@
             everyoneTouched = draftEveryone !== !!data.everyone;
             sync();
           },
-        }, el('span', { class: 'lw-collab-all-label', text: 'Everyone in this chat can edit' }),
+        }, el('span', { class: 'lw-collab-all-label', text: 'Everyone in this chat can edit state' }),
           el('span', { class: 'notify-switch', 'aria-hidden': 'true' }));
         d.body.append(everyone);
         const list = el('ul', { class: 'lw-collab-list', 'aria-label': 'People' });
         for (const m of data.members || []) {
           const name = personName(liveCard(key) || W, m);
           const row = el('li', { class: 'lw-collab-row' + (m.always_allowed ? ' is-locked' : '') + (m.layer1_allowed === false ? ' is-off' : '') });
+          const roleLbl = m.is_controller ? 'Controller' : m.kind === 'owner' ? 'Owner'
+            : m.role === 'consul' ? 'Consul' : m.role === 'senator' ? 'Senator'
+              : m.kind === 'guest' ? 'Guest' : m.kind === 'agent' ? 'Agent' : 'Member';
           const who = el('div', { class: 'lw-collab-who' }, el('span', { class: 'lw-collab-name', text: name }),
-            el('span', { class: 'lw-collab-kind', text: m.is_controller ? 'Controller' : m.kind === 'owner' ? 'Owner'
-              : m.kind === 'guest' ? 'Guest' : m.kind === 'agent' ? 'Agent' : 'Member' }));
+            el('span', { class: 'lw-collab-kind', text: roleLbl }));
           if (m.layer1_allowed === false && m.disabled_reason) who.append(el('span', { class: 'lw-collab-why', text: GUEST_REASONS[m.disabled_reason] || 'Cannot edit here.' }));
           row.append(who);
           if (m.always_allowed) {
-            row.append(el('span', { class: 'lw-collab-lock', text: 'Always allowed' }));
+            row.append(el('span', { class: 'lw-collab-lock', text: roleLbl === 'Controller' || roleLbl === 'Owner' ? 'Always allowed' : `${roleLbl} · Always allowed` }));
           } else {
             const sel = el('select', { class: 'lw-collab-effect', 'aria-label': 'Edit access for ' + name });
-            for (const [v, t] of [['', 'Default'], ['allow', 'Allow'], ['deny', 'Deny']]) sel.append(el('option', { value: v, text: t }));
-            const cur = draft.has(m.id) ? draft.get(m.id) : (m.effect || null);
-            sel.value = cur || '';
+            const opts = [['', 'Default'], ['deny', 'None'], ['allow', 'State']];
+            if (m.kind !== 'guest' && m.can_grant_code !== false) opts.push(['allow:code', 'Code + State']);
+            for (const [v, t] of opts) sel.append(el('option', { value: v, text: t }));
+            const baseVal = grantKey(m.effect, m.scope);
+            sel.value = draft.has(m.id) ? draft.get(m.id) : baseVal;
             sel.disabled = m.layer1_allowed === false;
-            sel.onchange = () => {                   // back to the baseline is not a draft
-              const v = sel.value || null;
-              if (v === (m.effect || null)) draft.delete(m.id); else draft.set(m.id, v);
+            sel.onchange = () => {
+              const v = sel.value || '';
+              if (v === baseVal) draft.delete(m.id); else draft.set(m.id, v);
               sync();
             };
             row.append(sel);
@@ -7566,15 +7758,17 @@
         const out = [];
         for (const m of (data && data.members) || []) {
           if (m.always_allowed || !draft.has(m.id)) continue;
-          const want = draft.get(m.id), had = m.effect || null;
-          if (want !== had) out.push({ principal_id: m.id, effect: want || 'remove' });
+          const want = draft.get(m.id), had = grantKey(m.effect, m.scope);
+          if (want === had) continue;
+          if (!want) out.push({ principal_id: m.id, effect: 'remove' });
+          else if (want === 'deny') out.push({ principal_id: m.id, effect: 'deny' });
+          else if (want === 'allow:code') out.push({ principal_id: m.id, effect: 'allow', scope: 'code' });
+          else out.push({ principal_id: m.id, effect: 'allow' });
         }
         if (out.length) body.collaborators = out;
         return body;
       };
       const sync = () => { save.disabled = !data || !Object.keys(changes()).length; };
-      // Reads are sequenced: only the newest answer lands. A newer baseline keeps what the user changed and is not
-      // yet saved (Everyone, per-person picks); Save compares the drafts against the new baseline.
       const load = async () => {
         const my = ++seq, w = liveCard(key);
         if (!w) return;
@@ -7586,11 +7780,10 @@
         }
         if (my !== seq || !d.dlg.open) return;
         data = got; err.hidden = true;
-        // A draft the new baseline already matches is spent, so a later change by someone else is not undone.
         if (everyoneTouched && draftEveryone === !!data.everyone) everyoneTouched = false;
         if (!everyoneTouched) draftEveryone = !!data.everyone;
         const editable = new Map((data.members || []).filter((m) => !m.always_allowed && m.layer1_allowed !== false)
-          .map((m) => [m.id, m.effect || null]));
+          .map((m) => [m.id, grantKey(m.effect, m.scope)]));
         for (const [id, v] of Array.from(draft)) if (!editable.has(id) || editable.get(id) === v) draft.delete(id);
         render();
       };
@@ -7600,7 +7793,7 @@
         save.disabled = true;
         const w = liveCard(key);
         if (!w) { d.dlg.close(); return; }
-        seq += 1;                                    // a read still out is older than this save
+        seq += 1;
         try {
           data = await w.api('PUT', `/api/v1/messages/${mid}/widget/collaborators`, body);
           d.dlg.close();
@@ -7610,6 +7803,28 @@
           err.textContent = (e && e.message) || 'Could not save collaborators.'; err.hidden = false; sync();
         }
       };
+      const onCollabTab = (ev) => {
+        if (!d.dlg.open || !d.dlg.isConnected) { root.removeEventListener('keydown', onCollabTab, true); return; }
+        const openDlgs = document.querySelectorAll('dialog[open]');
+        if (!openDlgs.length || openDlgs[openDlgs.length - 1] !== d.dlg) return;
+        if (ev.key !== 'Tab' || ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing || ev.keyCode === 229) return;
+        const isTabbable = (n) => visible(n)
+          && !n.disabled
+          && n.getAttribute('aria-disabled') !== 'true'
+          && n.getAttribute('aria-hidden') !== 'true'
+          && !n.closest('[aria-hidden="true"], [inert], [hidden]')
+          && n.tabIndex >= 0
+          && getComputedStyle(n).visibility !== 'hidden';
+        const stops = Array.from(d.dlg.querySelectorAll('button, input, select, textarea, [tabindex]')).filter(isTabbable);
+        if (!stops.length) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const cur = stops.indexOf(document.activeElement);
+        const next = cur < 0 ? (ev.shiftKey ? stops.length - 1 : 0) : (cur + (ev.shiftKey ? -1 : 1) + stops.length) % stops.length;
+        stops[next].focus({ preventScroll: true });
+      };
+      root.addEventListener('keydown', onCollabTab, true);
+      d.dlg.addEventListener('close', () => root.removeEventListener('keydown', onCollabTab, true), { once: true });
       d.reload = () => { if (d.dlg.open) load(); };
       render();
       load();
@@ -7627,8 +7842,9 @@
       const list = el('ol', { class: 'lw-hist-list', 'aria-label': 'Widget history' });
       const more = el('button', { type: 'button', class: 'quiet lw-hist-more ctl-face', text: 'Load more', hidden: true });
       const err = el('p', { class: 'lw-dlg-err', role: 'alert', hidden: true });
+      const lcBox = el('ol', { class: 'lw-hist-list lw-hist-lc', 'aria-label': 'Lifecycle events', hidden: true });
       const empty = el('p', { class: 'lw-dlg-empty', text: 'Loading…' });
-      d.body.append(empty, list, err);
+      d.body.append(empty, list, lcBox, err);
       d.foot.append(more, el('button', { type: 'button', class: 'quiet ctl-face', text: 'Close', onclick: () => d.dlg.close() }));
       let next = null, busy = false, count = 0, seq = 0;
       const collabLine = (x) => {
@@ -7681,6 +7897,23 @@
           const res = await w.api('GET', `/api/v1/messages/${mid}/widget/audit?${q}`);
           if (my !== seq || !d.dlg.open) return;     // superseded by a restart (a scope change), or closed
           for (const e of res.entries || []) { list.append(entry(e)); count += 1; }
+          if (Array.isArray(res.lifecycle_events) && !lcBox.childElementCount && res.lifecycle_events.length) {
+            for (const le of res.lifecycle_events) {
+              const when = le.created_at ? new Date(Number(le.created_at) * 1000).toLocaleString('en-GB',
+                { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+              const label = le.event_kind === 'reopen' ? 'Reopened'
+                : le.event_kind === 'lease_takeover' ? 'Lease taken over'
+                  : le.event_kind === 'end' ? 'Ended' : String(le.event_kind);
+              lcBox.append(el('li', { class: 'lw-hist-item' },
+                el('div', { class: 'lw-hist-head' },
+                  el('span', { class: 'lw-hist-who', text: personName(liveCard(key) || W, le.actor) }),
+                  el('span', { class: 'lw-hist-kind', text: label }),
+                  le.rev != null ? el('span', { class: 'lw-hist-rev tnum', text: 'rev ' + le.rev }) : null,
+                  el('span', { class: 'lw-hist-when', text: when }))));
+              count += 1;
+            }
+            lcBox.hidden = false;
+          }
           next = res.has_more ? res.next_before_id : null;
           more.hidden = next == null;
           empty.hidden = count > 0;
@@ -7697,7 +7930,7 @@
       d.restart = () => {
         if (!d.dlg.open) return;
         seq += 1; busy = false; next = null; count = 0;
-        list.replaceChildren(); more.hidden = true; err.hidden = true;
+        list.replaceChildren(); lcBox.replaceChildren(); lcBox.hidden = true; more.hidden = true; err.hidden = true;
         empty.hidden = false; empty.textContent = 'Loading…';
         page();
       };
@@ -7858,6 +8091,7 @@
     function closeMenus(skipPopoverFocus) {
       document.removeEventListener('pointerdown', closeOnOutside, true);
       if (activeMenuCleanup) { activeMenuCleanup(); activeMenuCleanup = null; }
+      activeMenuSync = null;
       if (activeMenuAnchor && activeMenuAnchor.setAttribute) activeMenuAnchor.setAttribute('aria-expanded', 'false');
       activeMenuAnchor = null;
       activeMenuW = null;
@@ -8387,7 +8621,7 @@
       getRuntimes, getRuntime,
       subscribeRuntimes: (cb) => { if (typeof cb !== 'function') return () => {}; runtimeSubs.add(cb); return () => runtimeSubs.delete(cb); },
       setLauncherHooks: (h) => { launcherHooks = h && typeof h === 'object' ? h : {}; },
-      refreshStaged, refreshScope, onAuthPurge, onAudioChange, stagedKeys,
+      refreshStaged, refreshScope, onArchiveChange, onAuthPurge, onAudioChange, stagedKeys,
       count: () => cards.size,
       frames: () => Array.from(cards.values()).filter((W) => W.frame).length };
   }

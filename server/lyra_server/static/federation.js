@@ -1059,7 +1059,7 @@
         // A page or window read is out and may bring this message with its reactions as they were: re-read after.
         (rst.pendingRxIds || (rst.pendingRxIds = new Set())).add(Number(data.message_id));
       }
-    } else if ((kind === 'widget' || kind === 'widget_action' || kind === 'widget_chat') && data.message_id != null) {
+    } else if ((kind === 'widget' || kind === 'widget_action' || kind === 'widget_chat' || kind === 'widget_lease') && data.message_id != null) {
       // Task #351: revision-only events; the widget re-reads its own state (with only our private part) through this worker.
       // Task #356: widget_chat carries one silent line (already redacted for us by that org); it goes to the running frame only.
       // Task #401 Part 2: always forward to mounted/staged remote widgets even when another chat is open.

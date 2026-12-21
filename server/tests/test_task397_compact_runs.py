@@ -31,7 +31,7 @@ SAMPLE_SECRET_PATH = str(PurePosixPath('/', 'home', 'maskfixture', 'secret.txt')
 
 class CompactRunsSchemaAndDowngradeTests(ServerCase):
   def test_schema_v59_backup_idempotent_migrate_and_downgrade_v58(self):
-    self.assertEqual(SCHEMA_VERSION, 60)
+    self.assertEqual(SCHEMA_VERSION, 61)
     self.assertIn('message_compact_meta', backup.TABLES)
     self.assertEqual(
       backup.TABLES.index('message_compact_meta'),
@@ -51,11 +51,11 @@ class CompactRunsSchemaAndDowngradeTests(ServerCase):
       with closing(sqlite3.connect(empty_db)) as dst:
         self.app.db.conn.backup(dst)
       as_v58(empty_db)
-      # Idempotent v58 -> v59 migration twice, then open migrates to current v60.
+      # Idempotent v58 -> v59 migration twice, then open migrates to current v61.
       upgraded = Database(empty_db)
       try:
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 60)
-        self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], '60')
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 61)
+        self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], '61')
         upgraded._migrate_v59()
         self.assertEqual(upgraded.one('PRAGMA user_version')[0], 59)
         self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], '59')
@@ -64,6 +64,9 @@ class CompactRunsSchemaAndDowngradeTests(ServerCase):
         upgraded._migrate_v60()
         self.assertEqual(upgraded.one('PRAGMA user_version')[0], 60)
         self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], '60')
+        upgraded._migrate_v61()
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 61)
+        self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], '61')
       finally:
         upgraded.close()
 
@@ -87,6 +90,7 @@ class CompactRunsSchemaAndDowngradeTests(ServerCase):
       counts = backup.row_counts(populated_db)
       self.assertEqual(counts['message_compact_meta'], 2)
 
+      self.assertEqual(load_script('downgrade_v60').main([str(populated_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v59').main([str(populated_db), '--yes']), 0)
       mod = load_script('downgrade_v58')
       export_path = Path(td) / 'compact_export.json'
@@ -124,11 +128,11 @@ class CompactRunsSchemaAndDowngradeTests(ServerCase):
         bodies = [r[0] for r in c.execute('SELECT body FROM messages WHERE conversation_id=? ORDER BY id', (cid,)).fetchall()]
         self.assertEqual(bodies, ['Hand 1 complete', 'Hand 2 complete'])
 
-      # Re-opening on v60 cleanly re-migrates.
+      # Re-opening on v61 cleanly re-migrates.
       reopened = Database(populated_db)
       try:
-        self.assertEqual(reopened.one('PRAGMA user_version')[0], 60)
-        self.assertEqual(reopened.one("SELECT value FROM meta WHERE key='schema_version'")[0], '60')
+        self.assertEqual(reopened.one('PRAGMA user_version')[0], 61)
+        self.assertEqual(reopened.one("SELECT value FROM meta WHERE key='schema_version'")[0], '61')
         self.assertEqual(reopened.one('SELECT COUNT(*) FROM message_compact_meta')[0], 0)
       finally:
         reopened.close()

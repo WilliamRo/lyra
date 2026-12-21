@@ -237,7 +237,7 @@ function ensureWidgets() {
     person: (id, convId) => widgetPerson(id, convId),
     viewerId: () => viewer()?.id ?? null, convId: () => S.conv?.id ?? null,
     pins: (k, cid, a, b) => k === 'can' ? canPinInConv(cid)
-      : k === 'ro' ? !!convById(cid)?.read_only
+      : k === 'ro' ? (!!convById(cid)?.read_only || (convById(cid)?.project_id != null && !!S.board?.projects?.some((p) => p.id === convById(cid).project_id && p.status === 'archived')))
       : k === 'get' ? S.pinsCache.get(cid)
       : k === 'put' ? (a && applyConvPins(cid, a.pins, a.limit, a.can_pin))
       : (cid != null && setMessagePinned(cid, a, b)),
@@ -305,10 +305,19 @@ function setAudioWidgetHint(pid, mid, on) {
   if (s.size) lsSet(audioHintKey(pid), JSON.stringify([...s])); else lsDel(audioHintKey(pid));
 }
 const audioBC = (typeof BroadcastChannel === 'function' && typeof document !== 'undefined') ? new BroadcastChannel('lyra-audio-auth') : null;
+function clearWidgetEditorDrafts(pid) {
+  try {
+    const pref = 'lyra.widgetEditorDraft.v1:', want = pid == null ? null : encodeURIComponent(String(pid));
+    for (const k of Object.keys(localStorage)) {
+      if (k.startsWith(pref) && (want == null || k.slice(pref.length).split(':')[1] === want)) localStorage.removeItem(k);
+    }
+  } catch (_) {}
+}
 function purgeAudioAccount(pid, broadcast) {
   if (pid == null || pid === '') return;
   const p = String(pid), dbName = lsGet(audioDbKey(p));
   audioAccountGen += 1;
+  clearWidgetEditorDrafts(p);
   widgetAudioUI?.onPurgeSignal?.(p);
   if (!broadcast) widgetsUI?.onAuthPurge?.(p);
   if (broadcast) {
@@ -368,10 +377,7 @@ function openLiveWidgets(target, cid, opts) {
   const req = ++liveMenuReq;
   ensureWidgets().then((u) => { if (s === widgetSession && req === liveMenuReq && (opts?.anyConv || S.conv?.id === id)) u.openLiveListMenu(target, id, opts); }, () => {});
 }
-// Task #356: a widget's avatar request resolves only people this viewer already sees (that chat's members and senders,
-// the board's faces and people). Anyone else is null, like an id that does not exist: no new read, no oracle.
-// R3: only that chat's participants (members, guests, senders loaded for it) pass; their newest face then comes from
-// the board's lists. A private guest or an agent outside the chat is null.
+// Resolve widget avatars only for visible participants of convId.
 function widgetPerson(id, convId) {
   if (!Number.isSafeInteger(id)) return null;
   const pick = (p) => ({ id: p.id, display_name: p.display_name, handle: p.handle, avatar: p.avatar });
@@ -412,8 +418,6 @@ function widgetSlot(m, ext) {
     .catch(() => slot.replaceWith(h('div', { class: 'msg-state failed', text: 'This widget could not load.' })));
   return slot;
 }
-// Consecutive widget actions fold into one row; each names who did what and whether it was applied. It is a thread row
-// like any other: Up and Down move between rows, Right reaches its button, Enter or Space opens the list.
 function widgetAuditRow(run, previous, ext) {
   const sig = JSON.stringify(run.map((m) => [m.id, m.widget_action?.status]));
   if (previous && previous.dataset.lwAudit === sig) return previous;
@@ -1527,7 +1531,7 @@ function showLogin(ended = false, error) {
   cancelDetails();
   if (typeof clearMemberSettings === 'function') clearMemberSettings();
   if (typeof memberDrawer !== 'undefined') memberDrawer = null;
-  if (S.me) clearQuestionDrafts();
+  if (S.me) { clearQuestionDrafts(); clearWidgetEditorDrafts(S.me.principal_id); }
   S.role = null; S.me = null; delete document.body.dataset.role;
   S.lastEventId = S.seenEventId = S.convsEventId = null; S.board = S.conv = S.msgsConvId = S.replyTo = null;
   Object.assign(S.conn, { up: false, attempt: 0, retryAt: 0, wasDown: false, quiet: false, downSince: null, lastBeat: 0, replayEnds: 0 });
@@ -2950,7 +2954,7 @@ function invalidate(flags) {
 
 const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'roster_order', 'project', 'message', 'message_state',
   'message_progress', 'queue_reordered', 'reaction', 'question', 'comment', 'pin', 'conversation', 'server', 'role_badge', 'memory', 'memory_read',
-  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'widget', 'widget_action', 'widget_chat', 'atrium', 'replay_end', 'reset', 'tick'];
+  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'widget', 'widget_action', 'widget_chat', 'widget_lease', 'atrium', 'replay_end', 'reset', 'tick'];
 
 function stopEvents(keepGrace) {
   if (S.es) { S.es.close(); S.es = null; }
@@ -3380,14 +3384,15 @@ function onEvent(type, ev) {
       break;
     case 'widget':
     case 'widget_action':
-      if (type === 'widget' && (d.ended || d.renamed)) refreshWidgetRefs(d.conversation_id, syncing);
+      if (type === 'widget' && (d.ended || d.reopened || d.renamed)) refreshWidgetRefs(d.conversation_id, syncing);
       if (type === 'widget') { atriumUI?.on('widget', d); window.invalidateGroupWidgetCount?.(d.conversation_id); }
       if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
       widgetsUI?.onEvent(type, d, 'local');
       if (inConv && type === 'widget_action') invalidate(d.status === 'pending' ? { convAppend: true } : { convDirtyId: d.action_message_id });
       break;
     case 'atrium': callAtrium(d.count, 'atrium', d); break;
-    case 'widget_chat':                                // Task #356: a silent line for a running widget; the thread never changes
+    case 'widget_chat':
+    case 'widget_lease':
       widgetsUI?.onEvent(type, d, 'local');
       break;
     case 'pin':
@@ -3401,11 +3406,12 @@ function onEvent(type, ev) {
     case 'project': {
       if (typeof memberProjectRevision !== 'undefined') memberProjectRevision++;
       const thMatch = TH.taskId != null && $('task-history-dialog').open && d.task_id === TH.taskId;
-      invalidate({ board: true, taskHistory: syncing && thMatch });
+      invalidate({ board: true, convs: true, taskHistory: syncing && thMatch });
+      widgetsUI?.onArchiveChange?.();
       if (!syncing) window.historyEvent?.(d);
       break;
     }
-    case 'conversation': invalidate({ convs: true }); widgetsUI?.refreshStaged?.(); break;
+    case 'conversation': invalidate({ convs: true }); widgetsUI?.refreshStaged?.(); widgetsUI?.onArchiveChange?.(); break;
     case 'guest_scope':
       if (typeof refreshDrawerGuests === 'function') refreshDrawerGuests();
       invalidate({ convsFull: true, people: true });
