@@ -450,7 +450,7 @@ window.LyraGuestAdmin = (() => {
       sel.dataset.focus = `grant-wake-${pickerId}-${kind}${id}`;
       sel.setAttribute('aria-label', 'Wakes for ' + name);
       for (const [val, txt] of options) {
-        const opt = el('option', txt);
+        const opt = el('option', 'Wake: ' + txt);
         opt.value = val;
         sel.append(opt);
       }
@@ -664,13 +664,13 @@ window.LyraGuestAdmin = (() => {
 
         const c2 = el('td');
         const meta = el('div', null, 'grant-meta');
-        const badge = el('span', projectBadgeText(p), 'grant-badge' + (projectChecked ? ' is-all' : ''));
-        badge.dataset.tip = badge.textContent + ' tasks shared';
-        meta.append(badge);
         if (projectChecked) {
           meta.append(wakeControl('p', p.id, p.name, PROJECT_WAKES, projectWake.get(p.id)));
           meta.append(editControl('p', p.id, p.name, projectWake.get(p.id)));
         }
+        const badge = el('span', projectBadgeText(p), 'grant-badge' + (projectChecked ? ' is-all' : ''));
+        badge.dataset.tip = badge.textContent + ' tasks shared';
+        meta.append(badge);
         c2.append(meta);
         pRow.append(c1, c2);
         frag.append(pRow);
@@ -710,13 +710,6 @@ window.LyraGuestAdmin = (() => {
 
           const tc2 = el('td');
           const tMeta = el('div', null, 'grant-meta');
-          const stPill = el('span', statusLabel(t.status), 'grant-status is-' + statusClass(t.status));
-          tMeta.append(stPill);
-          if (projectChecked) {
-            const cov = el('span', 'Via project', 'grant-covered');
-            cov.dataset.tip = 'Covered by project all-tasks grant';
-            tMeta.append(cov);
-          }
           if (tChecked) {
             // A direct grant keeps its own wake even under a shared project (the server applies it within the project's).
             if (!taskWake.has(t.id)) taskWake.set(t.id, { wake: 'all', mode: 'direct', agents: new Set(), existed: false, touched: true });
@@ -735,6 +728,13 @@ window.LyraGuestAdmin = (() => {
             tMeta.append(editControl('t', t.id, `#${t.id} ${t.title}`, rule && rule.mode === 'inherit_restriction' ? rule : null,
               { options: TASK_EDIT_COVERED, covered: true }));
           }
+          if (projectChecked) {
+            const cov = el('span', 'Via project', 'grant-covered');
+            cov.dataset.tip = 'Covered by project all-tasks grant';
+            tMeta.append(cov);
+          }
+          const stPill = el('span', statusLabel(t.status), 'grant-status is-' + statusClass(t.status));
+          tMeta.append(stPill);
           tc2.append(tMeta);
           tRow.append(tc1, tc2);
           frag.append(tRow);
