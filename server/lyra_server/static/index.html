@@ -14,7 +14,7 @@
 <link rel="stylesheet" href="/static/lifecycle.css?v=9e511fdd">
 <link rel="stylesheet" href="/static/reactions.css?v=f3b1bdec">
 <link rel="stylesheet" href="/static/app.css?v=d16daa93">
-<script src="/static/lazy.js?v=38fa1290" defer></script>
+<script src="/static/lazy.js?v=ba9962fd" defer></script>
 <script src="/static/markdown.js?v=4c4b2558" defer></script>
 <script src="/static/store.js?v=910884ae" defer></script>
 <script src="/static/avatar.js?v=90051284" defer></script>
@@ -838,19 +838,24 @@ To use the board from other devices on your LAN or the web later, follow deploy/
   <button type="button" id="comment-pill" class="comment-pill" hidden>Comment on selection</button>
   <dialog id="comment-sheet" class="comment-sheet" aria-labelledby="comment-sheet-title">
     <div class="comment-sheet-head">
-      <h3 id="comment-sheet-title">Comment on selection</h3>
+      <div class="float-head-left">
+        <h3 id="comment-sheet-title">New comment</h3>
+      </div>
+      <div class="float-head-actions">
+        <button type="button" id="comment-sheet-cancel" class="quiet ctl-face float-close" aria-label="Close comments">×</button>
+      </div>
     </div>
     <form id="comment-sheet-form" method="dialog">
-      <div id="comment-sheet-quote" class="comment-quote-banner"></div>
-      <label id="comment-sheet-target-wrap" class="comment-target-wrap" hidden>
-        <span class="muted">To</span>
-        <select id="comment-sheet-target" class="comment-target-select" aria-label="Target agent"></select>
-      </label>
-      <textarea id="comment-sheet-body" class="comment-draft-input" rows="1" placeholder="Add a comment…" aria-label="Comment on selection"></textarea>
-      <div id="comment-sheet-error" class="comment-form-error" role="alert" hidden></div>
-      <div class="comment-reply-actions">
-        <button type="button" id="comment-sheet-cancel" class="quiet ctl-face">Cancel</button>
-        <button type="submit" id="comment-sheet-send" class="primary ctl-face">Comment</button>
+      <div id="comment-sheet-quote" class="comment-quote" data-color="amber"></div>
+      <div class="comment-composer">
+        <textarea id="comment-sheet-body" class="comment-draft-input" rows="1" placeholder="Add comment…" aria-label="Comment on selection"></textarea>
+        <div id="comment-sheet-error" class="comment-form-error" role="alert" hidden></div>
+        <span class="sr-only comment-recipient-live" aria-live="polite"></span>
+        <div class="comment-composer-bar">
+          <div class="comment-composer-end">
+            <button type="submit" id="comment-sheet-send" class="primary solid comment-send-btn ctl-face">Send</button>
+          </div>
+        </div>
       </div>
     </form>
   </dialog>

@@ -478,7 +478,7 @@ class Task386MobileKbAndMediaE2E(unittest.TestCase):
       'document.getElementById("comment-sheet").showModal();',
       '#comment-sheet',
       input_sel='#comment-sheet-body',
-      footer_sel='.comment-reply-actions button',
+      footer_sel='.comment-composer-bar button',
     )
 
     # 5. Real Members Drawer (#members-drawer)
@@ -853,7 +853,7 @@ class Task386MobileKbAndMediaE2E(unittest.TestCase):
       const sheet = document.getElementById('comment-sheet');
       const quote = document.getElementById('comment-sheet-quote');
       const ta = document.getElementById('comment-sheet-body');
-      const actions = sheet.querySelector('.comment-reply-actions');
+      const actions = sheet.querySelector('.comment-composer-bar');
       quote.textContent = 'Synthetic quoted passage line one. Synthetic quoted passage line two. Synthetic quoted passage line three.';
       ta.value = '';
       sheet.showModal();

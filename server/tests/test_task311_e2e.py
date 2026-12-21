@@ -315,13 +315,13 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
     gc.wait_for("!document.getElementById('msg-menu').hidden", timeout=4)
     self.board_click(gc, '#msg-menu [data-act="comment-selection"]')
     gc.wait_for(f"!!document.querySelector('.float-shell .comment-draft-input')", timeout=5)
-    self.assertIsNone(gc.eval(f"document.querySelector('.float-shell .comment-draft-box .comment-target-select')"))
+    self.assertIsNone(gc.eval("document.querySelector('.float-shell .comment-draft-box button.comment-recipient')"))
 
     self.board_click(gc, f'.float-shell .comment-draft-input')
     gc.send('Input.insertText', {'text': 'Guest comment while OFF'})
     self.board_click(gc, f'.float-shell .comment-draft-box button[type="submit"]')
     gc.wait_for(f"!!document.querySelector('.float-shell .comment-card[data-thread-id] .comment-reply-input')", timeout=6)
-    self.assertIsNone(gc.eval(f"document.querySelector('.float-shell .comment-card .comment-target-select')"))
+    self.assertIsNone(gc.eval("document.querySelector('.float-shell .comment-card button.comment-recipient')"))
 
     # Guest posts message while OFF -> visible in Guest & Owner views, zero delivery pills, zero DB deliveries.
     self.board_click(gc, '#compose-body')
@@ -346,7 +346,7 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
       " && document.querySelector('#compose-route')?.textContent.includes('Default:')",
       timeout=8,
     )
-    gc.wait_for(f"!!document.querySelector('.float-shell .comment-card .comment-target-select')", timeout=8)
+    gc.wait_for("!!document.querySelector('.float-shell .comment-card button.comment-recipient')", timeout=8)
 
     self.board_click(gc, '#compose-body')
     gc.send('Input.insertText', {'text': '@'})
@@ -408,15 +408,15 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
     mgc.wait_for("!document.getElementById('comment-pill').hidden", timeout=5)
     self.board_click(mgc, '#comment-pill')
     mgc.wait_for("document.getElementById('comment-sheet').open", timeout=5)
-    mgc.wait_for("!document.getElementById('comment-sheet-target-wrap').hidden", timeout=5)
-    opts = mgc.eval("Array.from(document.getElementById('comment-sheet-target').options).map(o => Number(o.value))")
+    mgc.wait_for("!!document.querySelector('#comment-sheet button.comment-recipient')", timeout=5)
+    self.board_click(mgc, '#comment-sheet button.comment-recipient')
+    mgc.wait_for("!!document.querySelector('#comment-sheet .comment-recipient-menu')", timeout=4)
+    opts = mgc.eval("Array.from(document.querySelectorAll('#comment-sheet .comment-recipient-menu [role=option]')).map(o => Number(o.dataset.targetId))")
     self.assertIn(gem_pid, opts)
     if dario_pid in opts and dario_pid != gem_pid:
-      mgc.eval(f"""(() => {{
-        const sel = document.getElementById('comment-sheet-target');
-        sel.value = {json.dumps(str(dario_pid))};
-        sel.dispatchEvent(new Event('change', {{ bubbles: true }}));
-      }})()""")
+      self.board_click(mgc, f'#comment-sheet .comment-recipient-menu [role=option][data-target-id="{dario_pid}"]')
+    else:
+      self.board_key(mgc, 'Escape', 27)
     self.board_click(mgc, '#comment-sheet-body')
     mgc.send('Input.insertText', {'text': 'Mobile draft off @'})
     mgc.wait_for("!document.querySelector('#comment-sheet-form #comment-mention-list')?.hidden", timeout=5)
@@ -427,9 +427,8 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
 
     owner.call('PATCH', f'/api/v1/admin/guests/{alice_pid}', {'can_message_agents': False})
     mgc.wait_for(
-      "document.getElementById('comment-sheet-target-wrap').hidden === true"
-      " && document.getElementById('comment-sheet-target').options.length === 0"
-      " && document.getElementById('comment-sheet-body').placeholder === 'Add comment (Ctrl/Cmd+Enter to send)'"
+      "!document.querySelector('#comment-sheet button.comment-recipient')"
+      " && document.getElementById('comment-sheet-body').placeholder === 'Add comment\u2026'"
       " && (() => { const items = [...document.querySelectorAll('#comment-sheet-form #comment-mention-list .mention-item')].map(li => li.dataset.handle); return items.includes('bob') && !items.includes('gem') && !items.includes('dario'); })()",
       timeout=8,
     )
@@ -464,8 +463,8 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
     mgc.wait_for("!document.getElementById('comment-pill').hidden", timeout=5)
     self.board_click(mgc, '#comment-pill')
     mgc.wait_for("document.getElementById('comment-sheet').open", timeout=5)
-    self.assertTrue(mgc.eval("document.getElementById('comment-sheet-target-wrap').hidden"))
-    self.assertEqual(mgc.eval("document.getElementById('comment-sheet-body').placeholder"), 'Add comment (Ctrl/Cmd+Enter to send)')
+    self.assertFalse(mgc.eval("!!document.querySelector('#comment-sheet button.comment-recipient')"))
+    self.assertEqual(mgc.eval("document.getElementById('comment-sheet-body').placeholder"), 'Add comment\u2026')
 
     self.board_click(mgc, '#comment-sheet-body')
     mgc.send('Input.insertText', {'text': 'Mobile draft on @'})
@@ -477,9 +476,8 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
 
     owner.call('PATCH', f'/api/v1/admin/guests/{alice_pid}', {'can_message_agents': True})
     mgc.wait_for(
-      "document.getElementById('comment-sheet-target-wrap').hidden === false"
-      f" && document.getElementById('comment-sheet-target').value === {json.dumps(str(gem_pid))}"
-      " && document.getElementById('comment-sheet-body').placeholder === 'Add comment (@ to mention, Ctrl/Cmd+Enter to send)'"
+      f"document.querySelector('#comment-sheet button.comment-recipient')?.dataset.targetId === {json.dumps(str(gem_pid))}"
+      " && document.getElementById('comment-sheet-body').placeholder === 'Add comment\u2026'"
       " && (() => { const items = [...document.querySelectorAll('#comment-sheet-form #comment-mention-list .mention-item')].map(li => li.dataset.handle); return items.includes('gem') && items.includes('dario'); })()",
       timeout=8,
     )
@@ -526,19 +524,19 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
     draft_ta_sel = f'{draft_box_sel} .comment-draft-input'
     dgc.wait_for(f"!!document.querySelector({json.dumps(draft_ta_sel)})", timeout=5)
     if dario_pid != gem_pid:
-      dgc.eval(f"""(() => {{
-        const sel = document.querySelector({json.dumps(draft_box_sel + ' .comment-target-select')});
-        if (sel) {{ sel.value = {json.dumps(str(dario_pid))}; sel.dispatchEvent(new Event('change', {{ bubbles: true }})); }}
-      }})()""")
+      dgc.wait_for(f"!!document.querySelector({json.dumps(draft_box_sel + ' button.comment-recipient')})", timeout=5)
+      self.board_click(dgc, f'{draft_box_sel} button.comment-recipient')
+      dgc.wait_for("!!document.querySelector('.float-shell .comment-recipient-menu')", timeout=4)
+      self.board_click(dgc, f'.float-shell .comment-recipient-menu [role=option][data-target-id="{dario_pid}"]')
     self.board_click(dgc, draft_ta_sel)
     dgc.send('Input.insertText', {'text': 'Desktop draft @'})
     dgc.wait_for(f"!document.querySelector({json.dumps(draft_box_sel + ' #comment-mention-list')})?.hidden", timeout=5)
     dgc.eval(f"window._deskTa = document.querySelector({json.dumps(draft_ta_sel)});")
 
-    # Desktop ON -> OFF: target selector removed in place, agents drop from mention menu, textarea node & focus stay.
+    # Desktop ON -> OFF: target chip removed in place, agents drop from mention menu, textarea node & focus stay.
     owner.call('PATCH', f'/api/v1/admin/guests/{alice_pid}', {'can_message_agents': False})
     dgc.wait_for(
-      f"!document.querySelector({json.dumps(draft_box_sel + ' .comment-target-select')})"
+      f"!document.querySelector({json.dumps(draft_box_sel + ' button.comment-recipient')})"
       f" && (() => {{ const items = [...document.querySelectorAll({json.dumps(draft_box_sel + ' #comment-mention-list .mention-item')})].map(li => li.dataset.handle); return items.includes('bob') && !items.includes('gem'); }})()",
       timeout=8,
     )
@@ -547,10 +545,10 @@ class Task311GuestAgentPermissionE2E(unittest.TestCase):
       return ta === window._deskTa && document.activeElement === ta && ta.value === 'Desktop draft @' && ta.selectionStart === 15;
     }})()"""))
 
-    # Desktop OFF -> ON: target selector restored to default gem (NOT stale dario), agents return, textarea & focus stay.
+    # Desktop OFF -> ON: target chip restored to default gem (NOT stale dario), agents return, textarea & focus stay.
     owner.call('PATCH', f'/api/v1/admin/guests/{alice_pid}', {'can_message_agents': True})
     dgc.wait_for(
-      f"document.querySelector({json.dumps(draft_box_sel + ' .comment-target-select')})?.value === {json.dumps(str(gem_pid))}"
+      f"document.querySelector({json.dumps(draft_box_sel + ' button.comment-recipient')})?.dataset.targetId === {json.dumps(str(gem_pid))}"
       f" && (() => {{ const items = [...document.querySelectorAll({json.dumps(draft_box_sel + ' #comment-mention-list .mention-item')})].map(li => li.dataset.handle); return items.includes('gem') && items.includes('dario'); }})()",
       timeout=8,
     )

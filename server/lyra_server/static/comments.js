@@ -1,4 +1,4 @@
-// Lyra comments.js: quote-anchored inline comment follow-up threads (Task #172).
+// Lyra comments.js: quote-anchored inline comment follow-up threads (Task #172 / #418).
 // Works in browser UI and exports pure helpers on window.LyraComments and module.exports.
 (function (root) {
   'use strict';
@@ -9,6 +9,44 @@
   var COMMENT_TA_MIN = 36;
   var COMMENT_TA_MAX = 180;
   var COMMENT_TA_VH_RATIO = 0.28;
+  var NEAR_BOTTOM_PX = 48;
+  var COLORS = ['amber', 'peach', 'rose', 'lilac', 'sky', 'mint'];
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+  var ICON_PATHS = {
+    back: ['M19 12H5', 'M11 18l-6-6 6-6'],
+    check: ['M5 13l4 4L19 7'],
+    reopen: ['M3 12a9 9 0 1 0 3-6.7L3 8', 'M3 3v5h5'],
+    jump: ['M7 17L17 7', 'M9 7h8v8'],
+  };
+  var IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test((navigator.platform || '') + ' ' + (navigator.userAgent || ''));
+  var KEYCAP_TEXT = IS_MAC ? '\u2318\u21b5' : 'Ctrl\u21b5';
+
+  function colorLabel(c) {
+    var s = String(c || 'amber');
+    return s[0].toUpperCase() + s.slice(1);
+  }
+
+  function svgIcon(name, size) {
+    var paths = ICON_PATHS[name];
+    if (!paths || !root.document || typeof root.document.createElementNS !== 'function') return null;
+    var s = root.document.createElementNS(SVG_NS, 'svg');
+    var px = String(size || 15);
+    s.setAttribute('viewBox', '0 0 24 24');
+    s.setAttribute('width', px);
+    s.setAttribute('height', px);
+    s.setAttribute('fill', 'none');
+    s.setAttribute('stroke', 'currentColor');
+    s.setAttribute('stroke-width', '2');
+    s.setAttribute('stroke-linecap', 'round');
+    s.setAttribute('stroke-linejoin', 'round');
+    s.setAttribute('aria-hidden', 'true');
+    for (var i = 0; i < paths.length; i++) {
+      var p = root.document.createElementNS(SVG_NS, 'path');
+      p.setAttribute('d', paths[i]);
+      s.appendChild(p);
+    }
+    return s;
+  }
 
   function commentTextareaCap(env) {
     var win = env || root;
@@ -18,15 +56,68 @@
     return Math.max(COMMENT_TA_MIN, Math.min(COMMENT_TA_MAX, Math.floor(rawH * COMMENT_TA_VH_RATIO)));
   }
 
+  function textareaMinHeight(ta, win) {
+    if (ta && win && typeof win.getComputedStyle === 'function') {
+      var mh = parseFloat(win.getComputedStyle(ta).minHeight);
+      if (Number.isFinite(mh) && mh > 0) return Math.min(COMMENT_TA_MIN, mh);
+    }
+    return COMMENT_TA_MIN;
+  }
+
+  function commentTextareaAvailableCap(ta, win, baseCap, minH) {
+    var cap = baseCap;
+    if (!ta || !win || typeof win.getComputedStyle !== 'function') return cap;
+    var cs = function (node) { return node ? win.getComputedStyle(node) : null; };
+    var num = function (v) { var n = parseFloat(v); return Number.isFinite(n) ? n : 0; };
+    var taCs = cs(ta);
+    var taMax = taCs ? parseFloat(taCs.maxHeight) : NaN;
+    if (Number.isFinite(taMax) && taMax > 0) cap = Math.min(cap, Math.floor(taMax));
+    var host = typeof ta.closest === 'function' ? ta.closest('.float-shell, .comment-sheet') : null;
+    if (!host) return Math.max(minH, cap);
+    var hostCs = cs(host);
+    var maxH = hostCs ? num(hostCs.maxHeight) : 0;
+    var clientH = host.clientHeight || 0;
+    var ceiling = (host.classList && host.classList.contains('comment-sheet') && maxH > 0)
+      ? maxH
+      : (clientH > 0 ? ((maxH > 0 && maxH < clientH) ? maxH : clientH) : 0);
+    if (!(ceiling > 0)) return Math.max(minH, cap);
+    var hostPad = hostCs ? (num(hostCs.paddingTop) + num(hostCs.paddingBottom)) : 0;
+    var headEl = host.querySelector(':scope > header, :scope > .comment-sheet-head');
+    var headH = headEl ? headEl.offsetHeight : 0;
+    var quoteEl = host.querySelector('.comment-quote');
+    var quoteCs = cs(quoteEl);
+    var quoteH = (quoteEl && quoteEl.offsetHeight)
+      ? (quoteEl.offsetHeight + num(quoteCs.marginTop) + num(quoteCs.marginBottom))
+      : 0;
+    var compEl = typeof ta.closest === 'function' ? ta.closest('.comment-composer') : null;
+    var compCs = cs(compEl);
+    var compChrome = compEl
+      ? (Math.min(num(compCs.marginTop), 8) + num(compCs.marginBottom)
+        + num(compCs.borderTopWidth) + num(compCs.borderBottomWidth)
+        + num(compCs.paddingTop) + num(compCs.paddingBottom))
+      : 0;
+    var barEl = compEl && compEl.querySelector('.comment-composer-bar');
+    var barH = barEl ? barEl.offsetHeight : 0;
+    var errEl = compEl && compEl.querySelector('.comment-form-error');
+    var errH = (errEl && !errEl.hidden) ? errEl.offsetHeight : 0;
+    var avail = ceiling - hostPad - headH - quoteH - compChrome - barH - errH - 2;
+    var streamReserve = host.querySelector('.comment-messages')
+      ? Math.min(48, Math.max(0, Math.floor((avail - minH) * 0.5)))
+      : 0;
+    var room = Math.floor(avail - streamReserve);
+    return Math.max(minH, Math.min(cap, room));
+  }
+
   function growCommentTextarea(ta, growFn, env) {
     if (!ta) return false;
     var win = env || root;
-    var cap = commentTextareaCap(win);
+    var minH = textareaMinHeight(ta, win);
+    var cap = commentTextareaAvailableCap(ta, win, commentTextareaCap(win), minH);
     var fn = typeof growFn === 'function' ? growFn : (win && win.LyraBoard && win.LyraBoard.growTextarea);
-    if (typeof fn === 'function') return !!fn(ta, cap, COMMENT_TA_MIN);
+    if (typeof fn === 'function') return !!fn(ta, cap, minH);
     if (ta.offsetParent === null) return false;
     ta.style.height = 'auto';
-    var next = Math.min(Math.max(ta.scrollHeight, COMMENT_TA_MIN), cap);
+    var next = Math.min(Math.max(ta.scrollHeight, minH), cap);
     ta.style.height = next + 'px';
     ta.style.overflowY = ta.scrollHeight > next ? 'auto' : 'hidden';
     return true;
@@ -171,7 +262,6 @@
     var idx = anchorIndex(full, clean, data);
     var matchLen = clean.length;
     if (idx === -1) {
-      // Fallback: match ignoring collapsed whitespace differences.
       var normMap = [];
       var normFull = '';
       var inSpace = false;
@@ -429,7 +519,6 @@
     return node;
   }
 
-  const COLORS = ['amber', 'peach', 'rose', 'lilac', 'sky', 'mint'];
   const notebooks = new Map();
   let currentWindow;
   function anchorIndex(full, quote, data = {}) {
@@ -457,7 +546,7 @@
     const frag = prior.cloneContents();
     frag.querySelectorAll('.katex-mathml, script, style').forEach(e => e.remove());
     const full = collectVisibleTextNodes(body).map(n => n.nodeValue).join('');
-    const quote = ctx.quoteText.replace(/…$/, '').trimEnd();
+    const quote = ctx.quoteText.replace(/\u2026$/, '').trimEnd();
     const at = full.indexOf(quote, frag.textContent.length);
     if (at < 0 || !quote) return {};
     let occurrence = 0;
@@ -508,86 +597,95 @@
     return sender.display_name || sender.handle || 'User';
   }
 
+  function syncStreamScrollable(listEl) {
+    if (!listEl || !listEl.classList) return;
+    listEl.classList.toggle('is-scrollable', listEl.scrollHeight > listEl.clientHeight + 1);
+  }
+
+  function makeQuoteStrip(color, quoteText, isUnanchored, onJump) {
+    var full = quoteText || '';
+    var textAttrs = { class: 'comment-quote-text', text: full + (isUnanchored ? ' \u00b7 unanchored' : '') };
+    if (full.length > 64) {
+      textAttrs['data-tip'] = full;
+      textAttrs['data-tip-full'] = '';
+    }
+    var jumpBtn = onJump
+      ? el('button', {
+        type: 'button',
+        class: 'comment-jump quiet ctl-face',
+        'aria-label': 'Show in message',
+        title: 'Show in message',
+        onclick: onJump,
+      }, svgIcon('jump', 13))
+      : null;
+    return el('div', { class: 'comment-quote', 'data-color': color || 'amber' },
+      el('span', textAttrs),
+      jumpBtn);
+  }
+
+  function syncQuoteStrip(quoteEl, color, quoteText, isUnanchored, onJump) {
+    if (!quoteEl) return;
+    quoteEl.dataset.color = color || 'amber';
+    var full = quoteText || '';
+    var textEl = quoteEl.querySelector('.comment-quote-text');
+    if (!textEl) {
+      textEl = el('span', { class: 'comment-quote-text' });
+      quoteEl.prepend(textEl);
+    }
+    textEl.textContent = full + (isUnanchored ? ' \u00b7 unanchored' : '');
+    if (full.length > 64) {
+      textEl.setAttribute('data-tip', full);
+      textEl.setAttribute('data-tip-full', '');
+    } else {
+      textEl.removeAttribute('data-tip');
+      textEl.removeAttribute('data-tip-full');
+    }
+    var jumpBtn = quoteEl.querySelector('.comment-jump');
+    if (onJump) {
+      if (!jumpBtn) {
+        jumpBtn = el('button', {
+          type: 'button',
+          class: 'comment-jump quiet ctl-face',
+          'aria-label': 'Show in message',
+          title: 'Show in message',
+        }, svgIcon('jump', 13));
+        quoteEl.appendChild(jumpBtn);
+      }
+      jumpBtn.onclick = onJump;
+    } else if (jumpBtn) {
+      jumpBtn.remove();
+    }
+  }
+
   function reconcileThreadCard(existing, thread, parentMsg, msgEl, isDismissed, o) {
     var tid = thread.id;
-    var expanded = !!(o.expanded && o.expanded.has(tid));
     var unread = isThreadUnread(thread, o.convLastRead, o.viewerId);
     var focused = o.focusThreadId != null && Number(o.focusThreadId) === Number(tid);
     var card = existing || el('div', {
       class: 'comment-card',
       'data-thread-id': String(tid),
     });
-    card.className = 'comment-card'
-      + (expanded ? ' is-expanded' : '')
+    card.dataset.threadId = String(tid);
+    card.className = 'comment-card is-expanded'
       + (isDismissed ? ' is-dismissed' : '')
       + (unread ? ' is-unread' : '')
       + (focused ? ' is-focused' : '');
 
-    // Header bar (preserved or updated in place)
-    var head = card.querySelector(':scope > .comment-card-head');
-    if (!head) {
-      head = el('div', { class: 'comment-card-head' });
-      card.appendChild(head);
-    }
-    var toggle = head.querySelector(':scope > .comment-toggle');
-    if (!toggle) {
-      toggle = el('button', { type: 'button', class: 'comment-toggle' });
-      head.appendChild(toggle);
-    }
-    toggle.onclick = function () { if (o.onToggleThread) o.onToggleThread(msgEl, parentMsg, tid); };
-
-    var quoteFull = thread.quote_text || '';
-    var quoteShort = clipQuoteText(quoteFull, 64);
-    var count = Number(thread.message_count || 0);
-    var countText = count === 1 ? '1 comment' : count + ' comments';
-    var latestPreview = thread.latest_body ? clipQuoteText(thread.latest_body, 72) : '';
-    var latestSender = thread.latest_sender && o.resolveSender ? o.resolveSender(thread.latest_sender) : thread.latest_sender;
-    var latestWho = latestSender ? renderPersonLabel(latestSender, o.viewerId) + ': ' : '';
-    toggle.textContent = '';
-    if (unread) toggle.appendChild(el('span', { class: 'comment-unread-dot', 'aria-label': 'Unread comments' }));
-    var quoteChipAttrs = { class: 'comment-quote-chip', text: expanded ? quoteFull : '"' + quoteShort + '"' };
-    if (expanded && quoteFull.length > 64) {
-      quoteChipAttrs['data-tip'] = quoteFull;
-      quoteChipAttrs['data-tip-full'] = '';
-    }
-    toggle.appendChild(el('span', quoteChipAttrs));
-    toggle.appendChild(el('span', { class: 'comment-count-pill tnum', text: String(count) }));
-    if (!expanded && latestPreview) {
-      toggle.appendChild(el('span', { class: 'comment-preview', text: latestWho + latestPreview }));
-    }
-    toggle.setAttribute('aria-label', 'Comment on "' + quoteShort + '", ' + countText + (unread ? ', unread' : ''));
-
-    var canDismiss = o.canToggleDismiss ? !!o.canToggleDismiss(thread) : false;
-    var actBtn = head.querySelector(':scope > .comment-dismiss-btn');
-    if (canDismiss) {
-      if (!actBtn) {
-        actBtn = el('button', { type: 'button', class: 'comment-dismiss-btn quiet ctl-face is-compact' });
-        head.appendChild(actBtn);
-      }
-      actBtn.textContent = isDismissed ? 'Reopen' : 'Dismiss';
-      actBtn.onclick = function (ev) {
-        ev.stopPropagation();
-        if (o.onSetDismissed) o.onSetDismissed(tid, !isDismissed);
-      };
-    } else if (actBtn) {
-      actBtn.remove();
+    var quoteEl = card.querySelector(':scope > .comment-quote');
+    var onJump = typeof o.onJumpQuote === 'function' ? function () { o.onJumpQuote(parentMsg, thread); } : null;
+    if (!quoteEl) {
+      quoteEl = makeQuoteStrip(thread.highlight_color || 'amber', thread.quote_text, !!o.isUnanchored, onJump);
+      card.insertBefore(quoteEl, card.firstChild);
+    } else {
+      syncQuoteStrip(quoteEl, thread.highlight_color || 'amber', thread.quote_text, !!o.isUnanchored, onJump);
     }
 
     var bodyWrap = card.querySelector(':scope > .comment-body');
-    if (!expanded) {
-      if (bodyWrap) bodyWrap.remove();
-      return card;
-    }
-
     if (!bodyWrap) {
       bodyWrap = el('div', { class: 'comment-body' });
       card.appendChild(bodyWrap);
     }
 
-    var oldBanner = bodyWrap.querySelector(':scope > .comment-quote-banner');
-    if (oldBanner) oldBanner.remove();
-
-    // Loaded state / messages list
     var stateEntry = o.loaded && o.loaded.get ? o.loaded.get(tid) : null;
     var statusEl = bodyWrap.querySelector(':scope > .comment-load-status');
     var listEl = bodyWrap.querySelector(':scope > .comment-messages');
@@ -595,7 +693,7 @@
     if (!stateEntry || stateEntry.loading) {
       if (!statusEl) {
         statusEl = el('div', { class: 'comment-load-status muted', role: 'status', text: 'Loading comments\u2026' });
-        bodyWrap.appendChild(statusEl);
+        bodyWrap.insertBefore(statusEl, bodyWrap.querySelector(':scope > .comment-reply-form'));
       } else {
         statusEl.className = 'comment-load-status muted';
         statusEl.textContent = 'Loading comments\u2026';
@@ -604,17 +702,24 @@
     } else if (stateEntry.error) {
       if (!statusEl) {
         statusEl = el('div', { class: 'comment-load-status bad', role: 'alert' });
-        bodyWrap.appendChild(statusEl);
+        bodyWrap.insertBefore(statusEl, bodyWrap.querySelector(':scope > .comment-reply-form'));
       } else {
         statusEl.className = 'comment-load-status bad';
       }
       statusEl.textContent = stateEntry.error;
+      if (listEl) listEl.remove();
     } else {
       if (statusEl) statusEl.remove();
+      var hadList = !!listEl;
       if (!listEl) {
         listEl = el('div', { class: 'comment-messages' });
-        bodyWrap.appendChild(listEl);
+        listEl._stickBottom = true;
+        bodyWrap.insertBefore(listEl, bodyWrap.querySelector(':scope > .comment-reply-form'));
+        if (typeof o.bindStream === 'function') o.bindStream(listEl);
       }
+      var prevScrollTop = listEl.scrollTop || 0;
+      var prevScrollHeight = listEl.scrollHeight || 0;
+      var wasNearBottom = !hadList || (listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight <= NEAR_BOTTOM_PX);
       var msgs = Array.isArray(stateEntry.messages) ? stateEntry.messages : [];
       var prevMsgEls = Object.create(null);
       var existingM = Array.prototype.slice.call(listEl.children);
@@ -628,9 +733,29 @@
         mNodes.push(reconcileCommentMsg(prevMsgEls[String(msgs[mIdx].id)], msgs[mIdx], o));
       }
       syncOrderedChildren(listEl, mNodes);
+      syncStreamScrollable(listEl);
+      var forceBottom = !!(o.shouldScrollBottom && o.shouldScrollBottom(tid));
+      var shouldStick = forceBottom || (wasNearBottom && listEl.scrollHeight !== prevScrollHeight);
+      if (shouldStick) {
+        listEl._stickBottom = true;
+        listEl.scrollTop = listEl.scrollHeight;
+        if (typeof root.requestAnimationFrame === 'function') {
+          var targetList = listEl;
+          root.requestAnimationFrame(function () {
+            if (!targetList.isConnected) return;
+            if (forceBottom || (targetList.scrollHeight - targetList.scrollTop - targetList.clientHeight <= NEAR_BOTTOM_PX + 120)) {
+              targetList._stickBottom = true;
+              targetList.scrollTop = targetList.scrollHeight;
+            }
+            syncStreamScrollable(targetList);
+          });
+        }
+      } else {
+        listEl.scrollTop = prevScrollTop;
+        listEl._stickBottom = (listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight <= NEAR_BOTTOM_PX);
+      }
     }
 
-    // Reply box: KEEP EXISTING FORM/TEXTAREA INTACT IF ALREADY PRESENT!
     var replyForm = bodyWrap.querySelector(':scope > .comment-reply-form');
     if (o.canReply) {
       var msgsForRoute = stateEntry && stateEntry.messages ? stateEntry.messages : [];
@@ -698,17 +823,6 @@
     return node;
   }
 
-  function populateTargetSelect(selectEl, targetInfo, selectedId) {
-    selectEl.textContent = '';
-    var opts = targetInfo.options || [];
-    for (var i = 0; i < opts.length; i++) {
-      var opt = el('option', { value: String(opts[i].id), text: opts[i].display_name });
-      if (selectedId != null && Number(selectedId) === Number(opts[i].id)) opt.selected = true;
-      else if (selectedId == null && targetInfo.defaultTarget && Number(targetInfo.defaultTarget.id) === Number(opts[i].id)) opt.selected = true;
-      selectEl.appendChild(opt);
-    }
-  }
-
   function resolveTargetId(targetInfo, currentId) {
     if (!targetInfo || !targetInfo.showSelector) return null;
     var opts = targetInfo.options || [];
@@ -719,63 +833,42 @@
   }
 
   function syncReplyFormMeta(form, tid, targetInfo, o) {
-    var sel = form.querySelector('.comment-target-select');
-    var targetWrap = form.querySelector('.comment-target-wrap');
-    if (targetInfo.showSelector) {
-      if (!targetWrap) {
-        sel = el('select', { class: 'comment-target-select', 'aria-label': 'Target agent' });
-        targetWrap = el('label', { class: 'comment-target-wrap' },
-          el('span', { class: 'muted', text: 'To ' }),
-          sel
-        );
-        form.insertBefore(targetWrap, form.firstChild);
-      }
-      var draft = o.drafts && o.drafts.get(tid);
-      var nextVal = resolveTargetId(targetInfo, draft && draft.targetId);
-      populateTargetSelect(sel, targetInfo, nextVal);
-      sel.onchange = function () {
-        if (o.onDraftChange) o.onDraftChange(tid, { targetId: Number(sel.value) || null });
-      };
-    } else {
-      if (targetWrap) targetWrap.remove();
-      var stale = o.drafts && o.drafts.get(tid);
-      if (stale && !o.fetching) stale.targetId = null;
-    }
+    var draft = o.drafts && o.drafts.get(tid);
+    var nextVal = resolveTargetId(targetInfo, draft && draft.targetId);
+    if (!targetInfo.showSelector && draft && !o.fetching) draft.targetId = null;
+    form.dataset.targetId = nextVal != null ? String(nextVal) : '';
     var replyTa = form.querySelector('.comment-reply-input');
     if (replyTa) {
-      replyTa.placeholder = composerPlaceholder('Reply', targetInfo);
+      replyTa.placeholder = 'Reply\u2026';
+      replyTa.setAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter');
+    }
+    if (typeof o.syncRecipient === 'function') {
+      o.syncRecipient(form, targetInfo, nextVal, function (pickedId) {
+        form.dataset.targetId = pickedId != null ? String(pickedId) : '';
+        if (o.onDraftChange) o.onDraftChange(tid, { targetId: pickedId });
+      });
     }
   }
 
   function syncDraftBoxMeta(box, pending, targetInfo, o) {
     box.dataset.guestNoAgents = o.guestNoAgents ? '1' : '0';
-    var targetWrap = box.querySelector('.comment-target-wrap');
-    var sel = box.querySelector('.comment-target-select');
-    var ta = box.querySelector('.comment-draft-input');
     if (targetInfo.showSelector) {
       pending.targetId = resolveTargetId(targetInfo, pending.targetId);
-      if (!targetWrap) {
-        sel = el('select', { class: 'comment-target-select', 'aria-label': 'Target agent' });
-        targetWrap = el('label', { class: 'comment-target-wrap' },
-          el('span', { class: 'muted', text: 'To ' }),
-          sel
-        );
-        box.insertBefore(targetWrap, ta || null);
-      }
-      populateTargetSelect(sel, targetInfo, pending.targetId);
-      sel.onchange = function () { pending.targetId = Number(sel.value) || null; };
-    } else {
-      if (!o.fetching) pending.targetId = null;
-      if (targetWrap) targetWrap.remove();
+    } else if (!o.fetching) {
+      pending.targetId = null;
     }
+    box.dataset.targetId = pending.targetId != null ? String(pending.targetId) : '';
+    var ta = box.querySelector('.comment-draft-input');
     if (ta) {
-      ta.placeholder = composerPlaceholder('Add comment', targetInfo);
+      ta.placeholder = 'Add comment\u2026';
+      ta.setAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter');
     }
-  }
-
-  function composerPlaceholder(label, targetInfo) {
-    const mention = targetInfo.showSelector ? '@ to mention, ' : '';
-    return label + ' (' + mention + 'Ctrl/Cmd+Enter to send)';
+    if (typeof o.syncRecipient === 'function') {
+      o.syncRecipient(box, targetInfo, pending.targetId, function (pickedId) {
+        pending.targetId = pickedId != null ? Number(pickedId) : null;
+        box.dataset.targetId = pending.targetId != null ? String(pending.targetId) : '';
+      });
+    }
   }
 
   // Let the textarea handle line breaks natively, including selection replacement and undo.
@@ -793,15 +886,22 @@
     }
   }
 
-  function buildReplyForm(tid, thread, targetInfo, o) {
-    var draft = (o.drafts && o.drafts.get(tid)) || {};
-    var form = el('form', { class: 'comment-reply-form' });
-    syncReplyFormMeta(form, tid, targetInfo, o);
+  function buildComposerChrome(ta, errEl, sendBtn) {
+    var liveEl = el('span', { class: 'sr-only comment-recipient-live', 'aria-live': 'polite' });
+    var keycap = el('kbd', { class: 'comment-keycap', 'aria-hidden': 'true', text: KEYCAP_TEXT });
+    var end = el('div', { class: 'comment-composer-end' }, keycap, sendBtn);
+    var bar = el('div', { class: 'comment-composer-bar' }, end);
+    return el('div', { class: 'comment-composer' }, ta, errEl, liveEl, bar);
+  }
 
+  function buildReplyForm(tid, thread, targetInfo, o) {
+    var form = el('form', { class: 'comment-reply-form' });
+    var draft = (o.drafts && o.drafts.get(tid)) || {};
     var ta = el('textarea', {
       class: 'comment-reply-input',
       rows: '1',
-      placeholder: composerPlaceholder('Reply', targetInfo),
+      placeholder: 'Reply\u2026',
+      'aria-keyshortcuts': 'Control+Enter Meta+Enter',
       'aria-label': 'Reply to comment on ' + clipQuoteText(thread.quote_text, 40),
     });
     ta.value = draft.body || '';
@@ -812,12 +912,17 @@
     };
 
     var errEl = el('div', { class: 'comment-form-error', role: 'alert', hidden: true });
-    var sendBtn = el('button', { type: 'submit', class: 'primary comment-send-btn ctl-face', text: 'Send' });
+    var sendBtn = el('button', { type: 'submit', class: 'primary solid comment-send-btn ctl-face', text: 'Send' });
 
     ta.addEventListener('input', function () {
       if (o.onDraftChange) o.onDraftChange(tid, { body: ta.value });
       growCommentTextarea(ta, o.growTextarea, root);
       if (o.attachMention) o.attachMention(ta, form);
+      var listEl = form.closest && form.closest('.comment-body')?.querySelector('.comment-messages');
+      if (listEl) {
+        syncStreamScrollable(listEl);
+        if (listEl._stickBottom) listEl.scrollTop = listEl.scrollHeight;
+      }
     });
     ta.addEventListener('keydown', ev => composerKey(ev, ta, o.handleMentionKey,
       () => o.onSubmitReply?.(tid, form, ta, sendBtn, errEl)));
@@ -826,8 +931,8 @@
       if (o.onSubmitReply) o.onSubmitReply(tid, form, ta, sendBtn, errEl);
     });
 
-    form.appendChild(ta);
-    form.appendChild(el('div', { class: 'comment-reply-actions' }, errEl, sendBtn));
+    form.appendChild(buildComposerChrome(ta, errEl, sendBtn));
+    syncReplyFormMeta(form, tid, targetInfo, o);
     return form;
   }
 
@@ -837,27 +942,22 @@
       'data-quote-epoch': String(pending.epoch || 0),
       'data-guest-no-agents': o.guestNoAgents ? '1' : '0',
     });
-    var quoteBanner = el('div', { class: 'comment-quote-banner', text: pending.quoteText });
-    box.appendChild(quoteBanner);
+    var quoteStrip = makeQuoteStrip(pending.highlight_color || 'amber', pending.quoteText, false, null);
+    box.appendChild(quoteStrip);
 
     var targetInfo = resolveCommentTarget(o.conv, o.parentMsgForPending, null, null, o.projects, !!o.guestNoAgents);
     var ta = el('textarea', {
       class: 'comment-draft-input',
       rows: '1',
-      placeholder: composerPlaceholder('Add comment', targetInfo),
+      placeholder: 'Add comment\u2026',
+      'aria-keyshortcuts': 'Control+Enter Meta+Enter',
       'aria-label': 'New comment on selection',
     });
     ta.value = pending.body || '';
     if (pending.caret) ta.setSelectionRange(...pending.caret);
     ta.onselectionchange = () => { pending.caret = [ta.selectionStart, ta.selectionEnd]; };
     var errEl = el('div', { class: 'comment-form-error', role: 'alert', hidden: !pending.error, text: pending.error || '' });
-    var cancelBtn = el('button', {
-      type: 'button',
-      class: 'quiet ctl-face',
-      text: 'Cancel',
-      onclick: function () { if (o.onCancelCreate) o.onCancelCreate(); }
-    });
-    var sendBtn = el('button', { type: 'submit', class: 'primary comment-send-btn ctl-face', text: 'Comment' });
+    var sendBtn = el('button', { type: 'submit', class: 'primary solid comment-send-btn ctl-face', text: 'Send' });
 
     ta.addEventListener('input', function () {
       pending.body = ta.value;
@@ -871,8 +971,7 @@
       if (o.onSubmitCreate) o.onSubmitCreate(ta, sendBtn, errEl);
     });
 
-    box.appendChild(ta);
-    box.appendChild(el('div', { class: 'comment-reply-actions' }, errEl, cancelBtn, sendBtn));
+    box.appendChild(buildComposerChrome(ta, errEl, sendBtn));
     syncDraftBoxMeta(box, pending, targetInfo, o);
     return box;
   }
@@ -889,11 +988,15 @@
     var loadSeqs = new Map();
     var pendingLoadOpts = new Map();
     var focusThreadId = null;
-    var mentionState = { open: false, ta: null, items: [], sel: 0, q: null, listEl: null };
-    // The shared phone sheet and pill belong to the controller that opened them (Home's or a joined chat's): only
-    // it closes or hides them, and closing drops every handler it set (Task #353 R2).
+    var mentionState = { open: false, ta: null, items: [], sel: 0, q: null, listEl: null, cleanup: null };
+    var activePopover = null;
+    var fromChooser = false;
+    var chooserContext = null;
+    var scrollBottomTid = null;
+    var streamRO = null;
+    var observedStreams = new WeakSet();
     var me = {};
-    // The message list this controller serves: Home's #messages, or a joined org's thread list (Task #353).
+
     function messagesBox() {
       return typeof d.messagesBox === 'function' ? d.messagesBox() : (root.document && root.document.getElementById('messages'));
     }
@@ -903,6 +1006,7 @@
     const bound = new WeakSet();
     const hasHighlights = root.CSS?.highlights && root.Highlight;
     let queued;
+
     function paint() {
       if (!hasHighlights || queued) return;
       queued = root.requestAnimationFrame(() => {
@@ -929,6 +1033,7 @@
         }
       });
     }
+
     function hits(ev, mid) {
       const doc = ev.target.ownerDocument, x = ev.clientX, y = ev.clientY;
       const pos = doc.caretPositionFromPoint?.(x, y) || doc.caretRangeFromPoint?.(x, y);
@@ -938,6 +1043,7 @@
           pos.offset ?? pos.startOffset) && Array.from(range.getClientRects()).some(r =>
           x >= r.left && x < r.right && y >= r.top && y < r.bottom)).map(a => a.thread);
     }
+
     function syncMessageEl(node, msg) {
       const mid = msg.id, threads = msg.comment_threads || [];
       const button = syncCommentBadge(node, msg, threads.length ? syncOpts(msg) : null);
@@ -977,6 +1083,7 @@
       if (!conv || !candidates) return conv;
       return {...conv, members: candidates.filter(a => a.relation === 'member').map(a => ({...a, kind: 'agent'}))};
     }
+
     function getCandidates(force) {
       const conv = d.getConv?.();
       if (!canWrite(conv)) return;
@@ -1006,32 +1113,393 @@
       return [...(d.mentionCandidates?.(q) || []), ...agents.filter(a => a.relation === 'member'),
         ...agents.filter(a => a.relation === 'observer')];
     }
+
     const explicit = text => root.LyraBoard?.extractMentions(text) || [];
-    function preview(form) {
-      if (!form) return;
-      let note = form.querySelector('.comment-notify');
-      if (!note) {
-        note = el('div', {class: 'comment-notify muted', role: 'status'});
-        const hint = el('small', {class: 'comment-key-hint muted', text: 'Ctrl/Cmd+Enter send · Enter newline'});
-        const ta = form.querySelector('textarea');
-        ta.setAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter');
-        ta.setAttribute('aria-description', hint.textContent);
-        form.insertBefore(hint, form.querySelector('.comment-reply-actions'));
-        form.insertBefore(note, hint);
-        form.onchange = () => preview(form);
+
+    function closePopover(restoreFocus) {
+      if (!activePopover) return;
+      var p = activePopover;
+      activePopover = null;
+      try { p.cleanup(); } catch (_e) {}
+      try {
+        if (p.el && p.el.matches && p.el.matches(':popover-open') && typeof p.el.hidePopover === 'function') {
+          p.el.hidePopover();
+        }
+      } catch (_e) {}
+      if (p.el && p.el.parentNode) p.el.remove();
+      if (p.trigger && p.trigger.setAttribute) p.trigger.setAttribute('aria-expanded', 'false');
+      if (restoreFocus && p.trigger && p.trigger.isConnected && typeof p.trigger.focus === 'function') {
+        p.trigger.focus({ preventScroll: true });
       }
-      const names = explicit(form.querySelector('textarea')?.value);
-      const sel = form.querySelector('.comment-target-select, #comment-sheet-target');
-      const guests = candidates || [];
-      const dm = d.getConv?.()?.kind === 'owner_agent';
-      const list = names.length ? people('').filter(p => names.includes(p.handle))
-        : guests.filter(p => p.relation === 'member' && (dm || p.id === Number(sel?.value)));
-      const wrap = form.querySelector('.comment-target-wrap');
-      if (wrap) wrap.hidden = names.length > 0 || !sel?.options.length;
-      note.textContent = 'Notify · ' + (list.map(p => '@' + p.handle).join(', ') || 'No agents');
+    }
+
+    function positionPopover(trigger, pop, preferAbove) {
+      if (typeof pop.showPopover === 'function') {
+        try { pop.showPopover(); } catch (_e) {}
+      }
+      var tr = trigger.getBoundingClientRect ? trigger.getBoundingClientRect() : { left: 8, top: 8, bottom: 36, right: 36 };
+      var pr = pop.getBoundingClientRect ? pop.getBoundingClientRect() : { width: 156, height: 180 };
+      var vw = root.innerWidth || (root.document && root.document.documentElement.clientWidth) || 1024;
+      var vh = root.innerHeight || (root.document && root.document.documentElement.clientHeight) || 768;
+      var pad = 8, gap = 4;
+      var w = pr.width || 156;
+      var h = pr.height || 180;
+      var left = Math.max(pad, Math.min(tr.left, vw - w - pad));
+      var top;
+      if (preferAbove) {
+        top = (tr.top - gap - h >= pad) ? (tr.top - gap - h) : (tr.bottom + gap);
+      } else {
+        top = (tr.bottom + gap + h <= vh - pad) ? (tr.bottom + gap) : (tr.top - gap - h);
+      }
+      top = Math.max(pad, Math.min(top, Math.max(pad, vh - h - pad)));
+      pop.style.left = Math.round(left) + 'px';
+      pop.style.top = Math.round(top) + 'px';
+    }
+
+    function mountPopover(container, trigger, pop, kind, preferAbove, opts) {
+      closePopover(false);
+      closeMention();
+      container.appendChild(pop);
+      trigger.setAttribute('aria-expanded', 'true');
+      positionPopover(trigger, pop, preferAbove);
+
+      var items = Array.from(pop.querySelectorAll(opts.itemSelector));
+      var initial = Math.max(0, opts.initialIndex || 0);
+      var moveFocus = function (idx) {
+        if (!items.length) return;
+        var next = (idx + items.length) % items.length;
+        items[next].focus({ preventScroll: true });
+        if (typeof items[next].scrollIntoView === 'function') {
+          items[next].scrollIntoView({ block: 'nearest' });
+        }
+      };
+
+      var onPointerDown = function (ev) {
+        if (pop.contains(ev.target) || trigger.contains(ev.target)) return;
+        closePopover(false);
+      };
+      var onScroll = function (ev) {
+        if (pop.contains(ev.target)) return;
+        closePopover(false);
+      };
+      var onResize = function () { closePopover(false); };
+      var onKeyDown = function (ev) {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        var cur = items.indexOf(root.document && root.document.activeElement);
+        if (ev.key === 'Escape') {
+          ev.preventDefault(); ev.stopImmediatePropagation();
+          closePopover(true);
+        } else if (ev.key === 'Tab') {
+          ev.preventDefault(); ev.stopImmediatePropagation();
+          closePopover(true);
+        } else if (ev.key === 'ArrowDown') {
+          ev.preventDefault(); ev.stopImmediatePropagation();
+          moveFocus(cur < 0 ? 0 : cur + 1);
+        } else if (ev.key === 'ArrowUp') {
+          ev.preventDefault(); ev.stopImmediatePropagation();
+          moveFocus(cur < 0 ? items.length - 1 : cur - 1);
+        } else if (ev.key === 'Home') {
+          ev.preventDefault(); ev.stopImmediatePropagation();
+          moveFocus(0);
+        } else if (ev.key === 'End') {
+          ev.preventDefault(); ev.stopImmediatePropagation();
+          moveFocus(items.length - 1);
+        } else if ((ev.key === 'Enter' || ev.key === ' ') && cur >= 0) {
+          ev.preventDefault(); ev.stopImmediatePropagation();
+          items[cur].click();
+        }
+      };
+      var doc = root.document;
+      if (doc) {
+        doc.addEventListener('pointerdown', onPointerDown, true);
+        doc.addEventListener('scroll', onScroll, true);
+      }
+      root.addEventListener('resize', onResize);
+      root.addEventListener('keydown', onKeyDown, true);
+      activePopover = {
+        el: pop,
+        trigger: trigger,
+        kind: kind,
+        container: container,
+        cleanup: function () {
+          if (doc) {
+            doc.removeEventListener('pointerdown', onPointerDown, true);
+            doc.removeEventListener('scroll', onScroll, true);
+          }
+          root.removeEventListener('resize', onResize);
+          root.removeEventListener('keydown', onKeyDown, true);
+        },
+      };
+      moveFocus(initial);
+    }
+
+    function applyColorSelection(obj, isThread, next, trigger) {
+      var prev = obj.highlight_color || 'amber';
+      obj.highlight_color = next;
+      if (trigger) {
+        trigger.dataset.color = next;
+        trigger.setAttribute('aria-label', 'Highlight color: ' + colorLabel(next));
+        var dot = trigger.querySelector('.comment-swatch-dot');
+        if (dot) dot.dataset.color = next;
+      }
+      var quoteEl = isThread
+        ? (panel && panel.querySelector('.comment-quote'))
+        : (pending && pending.sheet
+          ? (root.document && root.document.getElementById('comment-sheet-quote'))
+          : (panel && panel.querySelector('.comment-quote')));
+      if (quoteEl) quoteEl.dataset.color = next;
+      if (!isThread) return;
+      var version = convEpoch;
+      paint();
+      d.api('PATCH', '/api/v1/comment-threads/' + obj.id, { highlight_color: next }).then(function (r) {
+        if (version !== convEpoch) return;
+        if (r && r.thread && d.updateParentThread) d.updateParentThread(obj.parent_message_id, r.thread);
+        patchParentById(obj.parent_message_id);
+      }).catch(function (e) {
+        if (version !== convEpoch) return;
+        obj.highlight_color = prev;
+        if (trigger && trigger.isConnected) {
+          trigger.dataset.color = prev;
+          trigger.setAttribute('aria-label', 'Highlight color: ' + colorLabel(prev));
+          var dot2 = trigger.querySelector('.comment-swatch-dot');
+          if (dot2) dot2.dataset.color = prev;
+        }
+        patchParentById(obj.parent_message_id);
+        d.toast?.((e && e.message) || 'Color update failed.', 'bad');
+      });
+    }
+
+    function openSwatchMenu(container, trigger, obj, isThread) {
+      if (activePopover && activePopover.kind === 'swatch' && activePopover.trigger === trigger) {
+        closePopover(true);
+        return;
+      }
+      var current = obj.highlight_color || 'amber';
+      var pop = el('div', {
+        class: 'comment-swatch-menu',
+        popover: 'manual',
+        role: 'menu',
+        'aria-label': 'Highlight color',
+      }, COLORS.map(function (c) {
+        var checked = c === current;
+        return el('button', {
+          type: 'button',
+          class: 'comment-swatch-opt',
+          role: 'menuitemradio',
+          'data-color': c,
+          'aria-checked': String(checked),
+          onclick: function (ev) {
+            ev.stopPropagation();
+            closePopover(true);
+            if (c !== (obj.highlight_color || 'amber')) {
+              applyColorSelection(obj, isThread, c, trigger);
+            }
+          },
+        },
+        el('span', { class: 'comment-swatch-dot', 'data-color': c, 'aria-hidden': 'true' }),
+        el('span', { class: 'comment-opt-label', text: colorLabel(c) }),
+        el('span', { class: 'comment-opt-check', 'aria-hidden': 'true', text: checked ? '\u2713' : '' }));
+      }));
+      mountPopover(container, trigger, pop, 'swatch', false, {
+        itemSelector: '[role="menuitemradio"]',
+        initialIndex: Math.max(0, COLORS.indexOf(current)),
+      });
+    }
+
+    function openRecipientMenu(container, trigger, targetInfo, selectedId, onPick) {
+      if (activePopover && activePopover.kind === 'recipient' && activePopover.trigger === trigger) {
+        closePopover(true);
+        return;
+      }
+      var opts = (targetInfo && targetInfo.options) || [];
+      if (!opts.length) return;
+      var curIdx = opts.findIndex(function (opt) { return Number(opt.id) === Number(selectedId); });
+      var pop = el('div', {
+        class: 'comment-recipient-menu',
+        popover: 'manual',
+        role: 'listbox',
+        'aria-label': 'Target agent',
+      }, opts.map(function (opt) {
+        var isSel = Number(opt.id) === Number(selectedId);
+        var av = typeof d.renderAvatar === 'function' ? d.renderAvatar(opt) : null;
+        return el('button', {
+          type: 'button',
+          class: 'comment-recipient-opt' + (isSel ? ' is-active' : ''),
+          role: 'option',
+          'data-target-id': String(opt.id),
+          'aria-selected': String(isSel),
+          onclick: function (ev) {
+            ev.stopPropagation();
+            closePopover(true);
+            if (onPick) onPick(Number(opt.id));
+            var ownerForm = trigger.closest && trigger.closest('form');
+            if (ownerForm) syncRecipient(ownerForm, targetInfo, Number(opt.id), onPick);
+          },
+        },
+        av,
+        el('span', { class: 'comment-opt-label', text: opt.display_name || opt.handle }),
+        opt.handle ? el('span', { class: 'comment-opt-handle', text: '@' + opt.handle }) : null,
+        el('span', { class: 'comment-opt-check', 'aria-hidden': 'true', text: isSel ? '\u2713' : '' }));
+      }));
+      mountPopover(container, trigger, pop, 'recipient', true, {
+        itemSelector: '[role="option"]',
+        initialIndex: curIdx >= 0 ? curIdx : 0,
+      });
+    }
+
+    function computeRecipientDisplay(form, targetInfo, selectedId) {
+      var ta = form.querySelector('textarea');
+      var names = explicit(ta ? ta.value : '');
+      if (names.length) {
+        var known = people('');
+        var labels = names.map(function (h) {
+          var hit = known.find(function (p) { return p.handle === h; });
+          return '@' + (hit ? hit.handle : h);
+        });
+        var text = 'Notify ' + labels.join(', ');
+        return {
+          show: true,
+          interactive: !!(targetInfo && targetInfo.showSelector),
+          text: text,
+          aria: 'Recipients: ' + text,
+          avatar: null,
+          targetId: selectedId,
+          liveText: text,
+        };
+      }
+      if (targetInfo && targetInfo.showSelector) {
+        var opts = targetInfo.options || [];
+        var chosen = opts.find(function (x) { return Number(x.id) === Number(selectedId); }) || targetInfo.defaultTarget || opts[0];
+        if (!chosen) return { show: false, liveText: 'No agents' };
+        var lbl = 'To ' + (chosen.display_name || chosen.handle || 'Agent');
+        return {
+          show: true,
+          interactive: true,
+          text: lbl,
+          aria: 'Recipients: ' + lbl,
+          avatar: chosen,
+          targetId: Number(chosen.id),
+          liveText: lbl,
+        };
+      }
+      if (targetInfo && targetInfo.defaultTarget) {
+        var dm = targetInfo.defaultTarget;
+        var dmLbl = 'To ' + (dm.display_name || dm.handle || 'Agent');
+        return {
+          show: true,
+          interactive: false,
+          text: dmLbl,
+          aria: 'Recipients: ' + dmLbl,
+          avatar: dm,
+          targetId: null,
+          liveText: dmLbl,
+        };
+      }
+      return { show: false, liveText: 'No agents' };
+    }
+
+    function syncRecipient(form, targetInfo, selectedId, onPick) {
+      if (!form) return;
+      var bar = form.querySelector('.comment-composer-bar');
+      var liveEl = form.querySelector('.comment-recipient-live');
+      var info = computeRecipientDisplay(form, targetInfo, selectedId);
+      if (liveEl && liveEl.textContent !== info.liveText) liveEl.textContent = info.liveText;
+      if (!bar) return;
+
+      var existing = bar.querySelector('.comment-recipient');
+      if (!info.show) {
+        if (existing) {
+          if (activePopover && activePopover.trigger === existing) closePopover(false);
+          existing.remove();
+        }
+        return;
+      }
+      var wantTag = info.interactive ? 'BUTTON' : 'SPAN';
+      var chip = existing;
+      if (!chip || chip.tagName !== wantTag) {
+        if (existing) {
+          if (activePopover && activePopover.trigger === existing) closePopover(false);
+          existing.remove();
+        }
+        chip = info.interactive
+          ? el('button', {
+            type: 'button',
+            class: 'comment-recipient ctl-face',
+            'aria-haspopup': 'listbox',
+            'aria-expanded': 'false',
+          })
+          : el('span', { class: 'comment-recipient is-static' });
+        bar.insertBefore(chip, bar.firstChild);
+      }
+      chip.setAttribute('aria-label', info.aria);
+      chip.dataset.targetId = info.targetId != null ? String(info.targetId) : '';
+      var avSig = info.avatar ? (info.avatar.id + ':' + (info.avatar.display_name || '')) : '';
+      if (chip.dataset.renderSig !== info.text + '|' + avSig + '|' + (info.interactive ? '1' : '0')) {
+        chip.dataset.renderSig = info.text + '|' + avSig + '|' + (info.interactive ? '1' : '0');
+        chip.textContent = '';
+        if (info.avatar && typeof d.renderAvatar === 'function') {
+          var av = d.renderAvatar(info.avatar);
+          if (av) chip.appendChild(av);
+        }
+        chip.appendChild(el('span', { class: 'comment-recipient-text', text: info.text }));
+        if (info.interactive) {
+          chip.appendChild(el('span', { class: 'comment-recipient-chev', 'aria-hidden': 'true', text: '\u25be' }));
+        }
+      }
+      if (info.interactive) {
+        chip.onclick = function () {
+          var hostDialog = (form.closest && form.closest('dialog')) || (win && win.shell) || root.document.body;
+          var curSel = chip.dataset.targetId ? Number(chip.dataset.targetId) : info.targetId;
+          openRecipientMenu(hostDialog, chip, targetInfo, curSel, onPick);
+        };
+      }
+    }
+
+    function refreshFormRecipient(form) {
+      if (!form) return;
+      var conv = projectedConv();
+      var projects = d.getProjects ? d.getProjects() : [];
+      var noAgents = isGuestNoAgents();
+      if (form.id === 'comment-sheet-form') {
+        if (!pending) return;
+        var pmSheet = d.getMsg ? d.getMsg(pending.parentMsgId) : null;
+        var tiSheet = resolveCommentTarget(conv, pmSheet, null, null, projects, noAgents);
+        syncRecipient(form, tiSheet, pending.targetId, function (pickedId) { pending.targetId = pickedId; });
+        return;
+      }
+      if (form.classList && form.classList.contains('comment-draft-box')) {
+        if (!pending) return;
+        var pmDraft = d.getMsg ? d.getMsg(pending.parentMsgId) : null;
+        var tiDraft = resolveCommentTarget(conv, pmDraft, null, null, projects, noAgents);
+        syncRecipient(form, tiDraft, pending.targetId, function (pickedId) {
+          pending.targetId = pickedId;
+          form.dataset.targetId = pickedId != null ? String(pickedId) : '';
+        });
+        return;
+      }
+      if (activeTid != null) {
+        var entry = loaded.get(activeTid);
+        var pmReply = activeMid != null && d.getMsg ? d.getMsg(activeMid) : null;
+        var th = (pmReply && (pmReply.comment_threads || []).find(function (t) { return t.id === activeTid; })) || (entry && entry.thread);
+        var tiReply = resolveCommentTarget(conv, pmReply, th, (entry && entry.messages) || [], projects, noAgents);
+        var saved = drafts.get(activeTid);
+        var curId = resolveTargetId(tiReply, saved && saved.targetId);
+        syncRecipient(form, tiReply, curId, function (pickedId) {
+          form.dataset.targetId = pickedId != null ? String(pickedId) : '';
+          var prev = drafts.get(activeTid) || {};
+          drafts.set(activeTid, Object.assign({}, prev, { targetId: pickedId }));
+        });
+      }
     }
 
     function closeMention() {
+      try { if (mentionState.cleanup) mentionState.cleanup(); } catch (_e) {}
+      try {
+        if (mentionState.listEl && mentionState.listEl.matches && mentionState.listEl.matches(':popover-open')
+            && typeof mentionState.listEl.hidePopover === 'function') {
+          mentionState.listEl.hidePopover();
+        }
+      } catch (_e) {}
       if (mentionState.listEl && mentionState.listEl.parentNode) {
         mentionState.listEl.remove();
       }
@@ -1039,11 +1507,46 @@
         mentionState.ta.removeAttribute('aria-activedescendant');
         mentionState.ta.removeAttribute('aria-controls');
       }
-      mentionState = { open: false, ta: null, items: [], sel: 0, q: null, listEl: null };
+      mentionState = { open: false, ta: null, items: [], sel: 0, q: null, listEl: null, cleanup: null };
+    }
+
+    function positionMentionList() {
+      if (!mentionState.open || !mentionState.listEl || !mentionState.ta || !mentionState.ta.isConnected) return;
+      var list = mentionState.listEl;
+      var ta = mentionState.ta;
+      if (typeof list.showPopover === 'function') {
+        try {
+          if (!list.matches || !list.matches(':popover-open')) list.showPopover();
+        } catch (_e) {}
+      }
+      var anchorEl = (ta.closest && ta.closest('.comment-composer')) || ta;
+      var ar = anchorEl.getBoundingClientRect ? anchorEl.getBoundingClientRect() : null;
+      if (!ar || (!ar.width && !ar.height)) return;
+      var vv = root.visualViewport;
+      var vx = vv ? (vv.offsetLeft || 0) : 0;
+      var vy = vv ? (vv.offsetTop || 0) : 0;
+      var vw = (vv && vv.width) || root.innerWidth || (root.document && root.document.documentElement.clientWidth) || 1024;
+      var vh = (vv && vv.height) || root.innerHeight || (root.document && root.document.documentElement.clientHeight) || 768;
+      var pad = 6, gap = 4;
+      var width = Math.min(Math.max(ar.width, 180), Math.max(120, vw - pad * 2));
+      var left = Math.max(vx + pad, Math.min(ar.left, vx + vw - width - pad));
+      var spaceAbove = Math.max(0, ar.top - (vy + pad) - gap);
+      var spaceBelow = Math.max(0, (vy + vh - pad) - ar.bottom - gap);
+      var placeAbove = spaceAbove >= 96 || spaceAbove >= spaceBelow;
+      var availSpace = placeAbove ? spaceAbove : spaceBelow;
+      var maxH = Math.max(44, Math.min(168, Math.floor(availSpace)));
+      list.style.width = Math.round(width) + 'px';
+      list.style.left = Math.round(left) + 'px';
+      list.style.maxHeight = maxH + 'px';
+      var measuredH = list.getBoundingClientRect ? list.getBoundingClientRect().height : 0;
+      var h = Math.min(measuredH || maxH, maxH);
+      var rawTop = placeAbove ? (ar.top - gap - h) : (ar.bottom + gap);
+      var top = Math.max(vy + pad, Math.min(rawTop, Math.max(vy + pad, vy + vh - pad - h)));
+      list.style.top = Math.round(top) + 'px';
     }
 
     function attachMention(ta, container) {
-      preview(container);
+      refreshFormRecipient(container);
       var conv = d.getConv ? d.getConv() : null;
       if (!conv || ta.selectionStart !== ta.selectionEnd) {
         closeMention();
@@ -1055,17 +1558,31 @@
         closeMention();
         return;
       }
+      if (activePopover) closePopover(false);
       var prevHandle = mentionState.open && mentionState.ta === ta && mentionState.items[mentionState.sel]
         ? mentionState.items[mentionState.sel].handle : null;
       if (!mentionState.listEl || mentionState.ta !== ta) {
         closeMention();
-        mentionState.listEl = el('ul', {
+        var list = el('ul', {
           id: 'comment-mention-list',
           class: 'mention-list comment-mention-list',
+          popover: 'manual',
           role: 'listbox',
           'aria-label': 'Mention member',
         });
-        container.appendChild(mentionState.listEl);
+        var comp = container.querySelector('.comment-composer');
+        if (comp) container.insertBefore(list, comp);
+        else container.appendChild(list);
+        var doc = root.document;
+        var onOutside = function (ev) {
+          if (list.contains(ev.target) || ev.target === ta) return;
+          closeMention();
+        };
+        if (doc) doc.addEventListener('pointerdown', onOutside, true);
+        mentionState.listEl = list;
+        mentionState.cleanup = function () {
+          if (doc) doc.removeEventListener('pointerdown', onOutside, true);
+        };
       }
       mentionState.open = true;
       mentionState.ta = ta;
@@ -1120,7 +1637,7 @@
         const observer = p.relation === 'observer';
         if (!i || observer !== (mentionState.items[i - 1].relation === 'observer')) {
           list.append(el('li', {class: 'comment-group muted', role: 'presentation',
-            text: observer ? 'Observers · Can view this chat · replies here' : 'Members'}));
+            text: observer ? 'Observers \u00b7 Can view this chat \u00b7 replies here' : 'Members'}));
         }
         var opt = el('li', {
           id: 'comment-mention-opt-' + i,
@@ -1128,7 +1645,6 @@
           class: 'mention-item',
           'data-handle': p.handle,
           'aria-selected': String(i === mentionState.sel),
-          // A touch scroll starts with pointerdown too. Only a completed click commits.
           onmousedown: ev => ev.preventDefault(),
           onclick: () => pickMention(i),
         }, el('span', { class: 'mention-name', text: p.display_name || p.handle }),
@@ -1137,14 +1653,15 @@
       });
       mentionState.ta.setAttribute('aria-controls', 'comment-mention-list');
       mentionState.ta.setAttribute('aria-activedescendant', 'comment-mention-opt-' + mentionState.sel);
-      // Reveal within the list and its panel, without moving the board behind it.
+      positionMentionList();
       const item = list.querySelector('[aria-selected="true"]');
       if (!item) return;
-      for (let box = list; box && box !== root.document.body; box = box.parentElement) {
-        if (box.scrollHeight <= box.clientHeight || !/auto|scroll/.test(root.getComputedStyle(box).overflowY)) continue;
-        const row = item.getBoundingClientRect(), top = box.getBoundingClientRect().top + box.clientTop;
-        if (row.top < top) box.scrollTop += Math.floor(row.top - top);
-        else if (row.bottom > top + box.clientHeight) box.scrollTop += Math.ceil(row.bottom - top - box.clientHeight);
+      if (mentionState.sel === 0) {
+        list.scrollTop = 0;
+      } else if (list.scrollHeight > list.clientHeight) {
+        const row = item.getBoundingClientRect(), top = list.getBoundingClientRect().top + list.clientTop;
+        if (row.top < top) list.scrollTop += Math.floor(row.top - top);
+        else if (row.bottom > top + list.clientHeight) list.scrollTop += Math.ceil(row.bottom - top - list.clientHeight);
       }
     }
 
@@ -1176,10 +1693,48 @@
       return !!(d.isGuest && d.isGuest() && !curViewer.can_message_agents);
     }
 
-    // Whether comments can be written here: never read-only or agent-to-agent chats, and only where the host says
-    // so (a joined org's one-way DM shows its threads without any way to write, Task #353 R2).
     function canWrite(conv) {
       return !!(conv && !conv.read_only && conv.kind !== 'agent_agent' && (!d.canWrite || d.canWrite(conv)));
+    }
+
+    function bindStream(listEl) {
+      if (!listEl || observedStreams.has(listEl)) return;
+      observedStreams.add(listEl);
+      listEl.addEventListener('scroll', function () {
+        listEl._stickBottom = (listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight <= NEAR_BOTTOM_PX);
+        syncStreamScrollable(listEl);
+        if (activePopover) closePopover(false);
+      }, { passive: true });
+      if (typeof root.ResizeObserver === 'function') {
+        if (!streamRO) {
+          streamRO = new root.ResizeObserver(function (entries) {
+            for (var i = 0; i < entries.length; i++) syncStreamScrollable(entries[i].target);
+          });
+        }
+        streamRO.observe(listEl);
+      }
+    }
+
+    function syncStreamAfterLayout() {
+      var listEl = panel && panel.querySelector('.comment-messages');
+      if (!listEl) return;
+      syncStreamScrollable(listEl);
+      if (listEl._stickBottom) listEl.scrollTop = listEl.scrollHeight;
+    }
+
+    function jumpToMessageQuote(parentMsg, thread) {
+      var node = parentMsg && d.getMsgNode ? d.getMsgNode(parentMsg.id) : null;
+      if (!node) return;
+      if (typeof node.scrollIntoView === 'function') {
+        node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
+      hoverId = thread && thread.id;
+      paint();
+      node.classList.add('is-comment-quote-active');
+      setTimeout(function () {
+        if (hoverId === (thread && thread.id)) { hoverId = null; paint(); }
+        node.classList.remove('is-comment-quote-active');
+      }, 1400);
     }
 
     function syncOpts(parentMsg) {
@@ -1230,7 +1785,155 @@
         onSubmitCreate: function (ta, sendBtn, errEl) { submitCreate(ta, sendBtn, errEl); },
         attachMention: attachMention,
         handleMentionKey: handleMentionKey,
+        syncRecipient: syncRecipient,
+        bindStream: bindStream,
+        onJumpQuote: jumpToMessageQuote,
+        shouldScrollBottom: function (tid) {
+          if (scrollBottomTid === tid) {
+            scrollBottomTid = null;
+            return true;
+          }
+          return false;
+        },
       };
+    }
+
+    function ensureSwatchControl(parent, obj, isThread, editable, hostDialog) {
+      var color = obj.highlight_color || 'amber';
+      var existing = parent.querySelector('.comment-swatch, .comment-swatch-static');
+      if (!editable) {
+        if (existing && existing.classList.contains('comment-swatch-static')) {
+          existing.dataset.color = color;
+          var sDot = existing.querySelector('.comment-swatch-dot');
+          if (sDot) sDot.dataset.color = color;
+          return existing;
+        }
+        if (existing) existing.remove();
+        var staticEl = el('span', { class: 'comment-swatch-static', 'data-color': color, 'aria-hidden': 'true' },
+          el('span', { class: 'comment-swatch-dot', 'data-color': color }));
+        return staticEl;
+      }
+      var btn = existing && existing.classList.contains('comment-swatch') ? existing : null;
+      if (!btn) {
+        if (existing) existing.remove();
+        btn = el('button', {
+          type: 'button',
+          class: 'comment-head-btn comment-swatch ctl-face',
+          'aria-haspopup': 'menu',
+          'aria-expanded': 'false',
+          'data-color': color,
+          'aria-label': 'Highlight color: ' + colorLabel(color),
+          title: 'Highlight color: ' + colorLabel(color),
+        }, el('span', { class: 'comment-swatch-dot', 'data-color': color, 'aria-hidden': 'true' }));
+      } else {
+        btn.dataset.color = color;
+        btn.setAttribute('aria-label', 'Highlight color: ' + colorLabel(color));
+        btn.setAttribute('title', 'Highlight color: ' + colorLabel(color));
+        var dot = btn.querySelector('.comment-swatch-dot');
+        if (dot) dot.dataset.color = color;
+      }
+      btn.onclick = function (ev) {
+        ev.stopPropagation();
+        openSwatchMenu(hostDialog, btn, obj, isThread);
+      };
+      return btn;
+    }
+
+    function syncHeader(mode, msg, thread, o, chooserCount) {
+      if (!win || !win.headerLeft || !win.headerActions) return;
+      var left = win.headerLeft;
+      var actions = win.headerActions;
+      var closeBtn = win.closeBtn;
+      var viewer = d.getViewer ? d.getViewer() : {};
+
+      if (mode === 'create' && pending) {
+        var swC = ensureSwatchControl(left, pending, false, true, win.shell);
+        var titleC = el('span', { class: 'comment-head-title' }, el('strong', { text: 'New comment' }));
+        syncOrderedChildren(left, [swC, titleC]);
+        syncOrderedChildren(actions, [closeBtn]);
+        win.shell.setAttribute('aria-label', 'New comment');
+        return;
+      }
+      if (mode === 'chooser') {
+        var nThreads = chooserCount || 0;
+        var titleCh = el('span', { class: 'comment-head-title' },
+          el('strong', { text: 'Comments' }),
+          el('span', { class: 'comment-head-sep', 'aria-hidden': 'true', text: '\u00b7' }),
+          el('span', { class: 'comment-head-count tnum', text: nThreads + (nThreads === 1 ? ' thread' : ' threads') }));
+        syncOrderedChildren(left, [titleCh]);
+        syncOrderedChildren(actions, [closeBtn]);
+        win.shell.setAttribute('aria-label', 'Comments');
+        return;
+      }
+      // Thread mode
+      var leftNodes = [];
+      if (fromChooser && msg) {
+        var backBtn = left.querySelector('.comment-back') || el('button', {
+          type: 'button',
+          class: 'comment-head-btn comment-back ctl-face',
+          'aria-label': 'Back to threads',
+          title: 'Back',
+        }, svgIcon('back', 15));
+        backBtn.onclick = function () {
+          closePopover(false);
+          closeMention();
+          var prevSubset = chooserContext && chooserContext.mid === msg.id ? chooserContext.subset : null;
+          fromChooser = false;
+          activeTid = null;
+          subset = prevSubset;
+          expanded.clear();
+          renderPanel(msg);
+          win.header.focus({ preventScroll: true });
+        };
+        leftNodes.push(backBtn);
+      }
+      if (thread) {
+        var editable = canWrite(d.getConv()) && (viewer.kind === 'owner' || viewer.id === (thread.created_by && thread.created_by.id));
+        leftNodes.push(ensureSwatchControl(left, thread, true, editable, win.shell));
+        var count = Number(thread.message_count || 0);
+        var titleT = left.querySelector('.comment-head-title');
+        if (!titleT || !titleT.querySelector('.comment-head-count') || titleT.dataset.mode !== 'thread') {
+          titleT = el('span', { class: 'comment-head-title', 'data-mode': 'thread' },
+            el('strong', { text: 'Comments' }),
+            el('span', { class: 'comment-head-sep', 'aria-hidden': 'true', text: '\u00b7' }),
+            el('span', { class: 'comment-head-count tnum', text: String(count) }));
+        } else {
+          titleT.querySelector('.comment-head-count').textContent = String(count);
+        }
+        leftNodes.push(titleT);
+        if (thread.dismissed_at != null) {
+          leftNodes.push(left.querySelector('.comment-dismissed-pill') || el('span', { class: 'comment-dismissed-pill', text: 'Dismissed' }));
+        }
+      } else {
+        leftNodes.push(el('span', { class: 'comment-head-title' }, el('strong', { text: 'Comments' })));
+      }
+      syncOrderedChildren(left, leftNodes);
+
+      var actNodes = [];
+      if (thread && o && o.canToggleDismiss && o.canToggleDismiss(thread)) {
+        var isDismissed = thread.dismissed_at != null;
+        var dBtn = actions.querySelector('.comment-dismiss');
+        if (!dBtn) {
+          dBtn = el('button', { type: 'button', class: 'comment-head-btn comment-dismiss ctl-face' });
+        }
+        var dState = isDismissed ? 'reopen' : 'dismiss';
+        if (dBtn.dataset.state !== dState) {
+          dBtn.dataset.state = dState;
+          dBtn.textContent = '';
+          dBtn.appendChild(svgIcon(isDismissed ? 'reopen' : 'check', 15));
+        }
+        dBtn.setAttribute('aria-label', isDismissed ? 'Reopen thread' : 'Dismiss thread');
+        dBtn.setAttribute('title', isDismissed ? 'Reopen' : 'Dismiss');
+        dBtn.onclick = function (ev) {
+          ev.stopPropagation();
+          closePopover(false);
+          if (o.onSetDismissed) o.onSetDismissed(thread.id, !isDismissed);
+        };
+        actNodes.push(dBtn);
+      }
+      actNodes.push(closeBtn);
+      syncOrderedChildren(actions, actNodes);
+      win.shell.setAttribute('aria-label', 'Comments');
     }
 
     function patchParentById(parentMid) {
@@ -1256,6 +1959,7 @@
     function ensureLoaded(tid, opts) {
       var o = opts || {};
       var cur = loaded.get(tid);
+      var wasLoaded = !!(cur && !cur.loading && Array.isArray(cur.messages));
       var merged = pendingLoadOpts.get(tid) || { markRead: false, focusMsgId: null };
       if (o.markRead) merged.markRead = true;
       if (o.focusMsgId) merged.focusMsgId = o.focusMsgId;
@@ -1283,6 +1987,9 @@
         if (loadSeqs.get(tid) !== seq) return;
         var settledOpts = pendingLoadOpts.get(tid) || {};
         pendingLoadOpts.delete(tid);
+        if (!o.passive && (!wasLoaded || o.scrollBottom) && activeTid === tid) {
+          scrollBottomTid = tid;
+        }
         loaded.set(tid, { thread: r.thread, messages: r.messages || [], loading: false, error: '' });
         if (r.thread && d.updateParentThread) {
           d.updateParentThread(r.thread.parent_message_id, r.thread);
@@ -1308,73 +2015,57 @@
       });
     }
 
-    function removeColor(select) {
-      if (select) (select.closest('.lyra-select') || select).remove();
-    }
-    function colors(parent, obj, thread) {
-      const viewer = d.getViewer?.() || {};
-      const editable = !thread || (canWrite(d.getConv()) && (viewer.kind === 'owner' || viewer.id === obj.created_by?.id));
-      let select = parent.querySelector('.comment-color');
-      if (!editable) { removeColor(select); return; }
-      if (!select) {
-        select = el('select', {class: 'comment-color', 'aria-label': 'Highlight color'},
-          COLORS.map(v => el('option', {value: v, text: v[0].toUpperCase() + v.slice(1)})));
-        parent.prepend(select);
-      }
-      select.value = obj.highlight_color || 'amber';
-      select.dataset.color = select.value;
-      select.onchange = () => {
-        const prev = obj.highlight_color || 'amber', next = select.value;
-        select.dataset.color = obj.highlight_color = next;
-        if (!thread) return;
-        const version = convEpoch;
-        select.disabled = true;
-        paint();
-        d.api('PATCH', '/api/v1/comment-threads/' + obj.id, {highlight_color: next}).then(r => {
-          if (version !== convEpoch) return;
-          d.updateParentThread(obj.parent_message_id, r.thread);
-          patchParentById(obj.parent_message_id);
-        }).catch(e => {
-          if (version !== convEpoch) return;
-          obj.highlight_color = prev;
-          patchParentById(obj.parent_message_id);
-          d.toast?.(e.message || 'Color update failed.', 'bad');
-        }).finally(() => { select.disabled = false; });
-      };
-    }
-
     function hideWindow() {
+      closePopover(false);
+      if (streamRO) {
+        streamRO.disconnect();
+        streamRO = null;
+        observedStreams = new WeakSet();
+      }
       win?.close(false);
       closeMention();
       closeMobileSheet();
       pending = null;
       activeMid = activeTid = subset = null;
+      fromChooser = false;
+      chooserContext = null;
+      scrollBottomTid = null;
       expanded.clear();
       if (currentWindow === hideWindow) currentWindow = null;
       paint();
     }
+
     function begin(mid, tid, ids, rect, trigger) {
       if (currentWindow && currentWindow !== hideWindow) currentWindow();
       currentWindow = hideWindow;
+      closePopover(false);
       closeMention();
       notebook();
       if (!win) {
         panel = el('div', {class: 'comment-panel'});
         win = root.LyraFloatShell.createFloat({
           title: 'Comments', body: panel, minW: 300, minH: 240, persistKey: 'lyra.comment.size',
-          composer: d.composer, stepOut: () => {
-            if (!mentionState.open) return false;
-            closeMention(); return true;
+          composer: d.composer,
+          onMove: () => closePopover(false),
+          onLayout: () => { growVisibleInputs(); if (mentionState.open) positionMentionList(); },
+          stepOut: () => {
+            if (activePopover) { closePopover(true); return true; }
+            if (mentionState.open) { closeMention(); return true; }
+            return false;
           },
           onClose: () => { panel = win = null; hideWindow(); },
         });
       }
       expanded.clear();
-      if (tid) expanded.add(tid);
+      if (tid) {
+        expanded.add(tid);
+        scrollBottomTid = tid;
+      } else {
+        scrollBottomTid = null;
+      }
       activeMid = mid; activeTid = tid; subset = ids;
       panel.replaceChildren();
       const node = d.getMsgNode?.(mid);
-      // When several threads overlap, use a hit range for the chooser too.
       const anchorId = tid ?? (rect ? ids?.[0] : null);
       const anchor = anchors.get(mid)?.find(a => a.thread.id === anchorId)?.range;
       win.show(anchor?.getBoundingClientRect?.() || rect || node?.getBoundingClientRect(),
@@ -1383,73 +2074,100 @@
       patchParentById(mid);
       paint();
     }
-    function choose(t, trigger, rect) {
+
+    function choose(t, trigger, rect, fromList) {
       pending = null;
+      if (fromList) {
+        fromChooser = true;
+        chooserContext = { mid: t.parent_message_id, subset: subset };
+      } else {
+        fromChooser = false;
+        chooserContext = null;
+      }
       begin(t.parent_message_id, t.id, null, rect, trigger);
-      ensureLoaded(t.id, { force: true, markRead: true });
+      ensureLoaded(t.id, { force: true, markRead: true, scrollBottom: true });
     }
+
     function openList(msg, threads, trigger, rect) {
       if (!msg) return;
       pending = null;
       if (threads.length === 1 && !threads[0].dismissed_at) {
-        choose({...threads[0], parent_message_id: msg.id}, trigger, rect);
+        choose({...threads[0], parent_message_id: msg.id}, trigger, rect, false);
       } else {
+        fromChooser = false;
+        chooserContext = { mid: msg.id, subset: threads.map(t => t.id) };
         begin(msg.id, null, threads.map(t => t.id), rect, trigger);
       }
     }
+
     function renderPanel(msg) {
       if (!panel || !msg) return;
       const o = syncOpts(msg);
       if (pending) {
+        panel.classList.remove('is-chooser');
+        syncHeader('create', msg, null, o);
         let box = panel.querySelector('.comment-draft-box');
         if (!box) {
           box = buildDraftBox(pending, o);
           panel.replaceChildren(box);
         }
+        syncQuoteStrip(box.querySelector('.comment-quote'), pending.highlight_color || 'amber', pending.quoteText, false, null);
         syncDraftBoxMeta(box, pending, resolveCommentTarget(o.conv, msg, null, null, o.projects, o.guestNoAgents), o);
-        colors(box, pending, false);
-        preview(box);
         return;
       }
       const threads = msg.comment_threads || [];
       const unanchored = t => !anchors.get(msg.id)?.find(a => a.thread.id === t.id)?.range;
       if (!activeTid) {
+        panel.classList.add('is-chooser');
         const rows = threads.filter(t => !subset || subset.includes(t.id));
         const live = rows.filter(t => !t.dismissed_at), old = rows.filter(t => t.dismissed_at);
-        const button = t => el('button', {class: 'comment-choice quiet ctl-face', type: 'button',
-          onclick: () => choose({...t, parent_message_id: msg.id}, msgButton(msg))},
-          el('span', {'data-color': t.highlight_color || 'amber', text: clipQuoteText(t.quote_text, 64)}),
-          el('small', {text: (t.created_by?.display_name || t.created_by?.handle || 'Comment') +
-            ' · ' + Math.max(0, t.message_count - 1) + ' replies' + (unanchored(t) ? ' · unanchored' : '')}));
+        syncHeader('chooser', msg, null, o, rows.length);
+        const button = t => {
+          const replies = Math.max(0, t.message_count - 1);
+          const who = (t.created_by && (t.created_by.display_name || t.created_by.handle)) || 'Comment';
+          const when = d.formatTime && t.updated_at ? ' \u00b7 ' + d.formatTime(t.updated_at) : '';
+          return el('button', {
+            class: 'comment-choice',
+            type: 'button',
+            onclick: () => choose({...t, parent_message_id: msg.id}, msgButton(msg), null, true),
+          },
+          el('span', { class: 'comment-choice-dot', 'data-color': t.highlight_color || 'amber', 'aria-hidden': 'true' }),
+          el('span', { class: 'comment-choice-main' },
+            el('span', { class: 'comment-choice-quote', text: clipQuoteText(t.quote_text, 80) }),
+            el('span', { class: 'comment-choice-meta', text: who + ' \u00b7 ' + replies + (replies === 1 ? ' reply' : ' replies') + when + (unanchored(t) ? ' \u00b7 unanchored' : '') })));
+        };
         const reveal = panel.querySelector('details')?.open;
         panel.replaceChildren(...live.map(button));
         if (old.length) panel.append(el('details', {open: reveal},
           el('summary', {text: 'Dismissed (' + old.length + ')'}), old.map(button)));
         return;
       }
+      panel.classList.remove('is-chooser');
       const thread = threads.find(t => t.id === activeTid) || loaded.get(activeTid)?.thread;
       if (!thread) {
-        panel.textContent = loaded.get(activeTid)?.error || 'Loading comments…';
+        syncHeader('thread', msg, null, o);
+        panel.replaceChildren(el('div', { class: 'comment-load-status muted', role: 'status', text: loaded.get(activeTid)?.error || 'Loading comments\u2026' }));
         return;
       }
+      syncHeader('thread', msg, thread, o);
       o.canReply = o.canReply && !thread.dismissed_at;
+      o.isUnanchored = unanchored(thread);
       const old = panel.querySelector('.comment-card');
       const card = reconcileThreadCard(old, thread, msg, d.getMsgNode(msg.id), !!thread.dismissed_at, o);
       if (!old) panel.replaceChildren(card);
-      const chip = card.querySelector('.comment-quote-chip');
-      chip.dataset.color = thread.highlight_color || 'amber';
-      if (unanchored(thread)) chip.append(' · unanchored');
-      colors(card.querySelector('.comment-card-head'), thread, true);
-      preview(card.querySelector('form'));
       growVisibleInputs();
     }
+
     function msgButton(msg) { return d.getMsgNode(msg.id)?.querySelector('.comment-count'); }
+
     function openThreadById(mid, tid, opts) {
       if (tid == null) return;
       focusThreadId = tid;
       pending = null;
+      fromChooser = false;
+      chooserContext = null;
       begin(mid, tid);
-      ensureLoaded(tid, Object.assign({force: true, passive: false, markRead: true}, opts || {}));
+      ensureLoaded(tid, Object.assign({force: true, passive: false, markRead: true, scrollBottom: true}, opts || {}));
     }
 
     function openCreate(ctx) {
@@ -1475,6 +2193,8 @@
       } else {
         pending = draft;
         pending.sheet = false;
+        fromChooser = false;
+        chooserContext = null;
         begin(ctx.messageId, null, null, ctx.range?.getBoundingClientRect?.());
         const ta = panel.querySelector('textarea');
         if (ta) { ta.focus({preventScroll: true}); growVisibleInputs(); }
@@ -1508,7 +2228,7 @@
       if (!explicit(bodyText).length && pending.targetId != null) payload.target_principal_id = pending.targetId;
       var mid = pending.parentMsgId;
       var sentDrafts = drafts;
-      var mine = pending;                         // this draft: a newer one started meanwhile is left alone
+      var mine = pending;
       var myEpoch = convEpoch;
       var curConv = d.getConv ? d.getConv() : null;
       var myConvId = curConv ? curConv.id : null;
@@ -1518,9 +2238,12 @@
         var nowConv = d.getConv ? d.getConv() : null;
         if (convEpoch !== myEpoch || !nowConv || nowConv.id !== myConvId) return;
         if (pending === mine) {
+          closePopover(false);
           closeMention();
           closeMobileSheet();
           pending = null;
+          fromChooser = false;
+          chooserContext = null;
           if (r.thread) begin(mid, r.thread.id);
         }
         if (r && r.thread) {
@@ -1538,7 +2261,7 @@
         mine.sending = false;
         var nowConv = d.getConv ? d.getConv() : null;
         if (convEpoch !== myEpoch || !nowConv || nowConv.id !== myConvId) return;
-        if (pending !== mine) return;             // cancelled or replaced: its error is nobody's now
+        if (pending !== mine) return;
         if (sendBtn) sendBtn.disabled = false;
         if (errEl) {
           errEl.textContent = (e && e.message) || 'Could not post comment.';
@@ -1557,12 +2280,12 @@
       if (sendBtn?.disabled) return;
       if (sendBtn) sendBtn.disabled = true;
       if (errEl) errEl.hidden = true;
-      var sel = form ? form.querySelector('.comment-target-select') : null;
+      var targetIdRaw = form && form.dataset ? form.dataset.targetId : '';
       var payload = {
         body: bodyText,
         client_msg_id: 'cr_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
       };
-      if (!explicit(bodyText).length && sel && sel.value) payload.target_principal_id = Number(sel.value);
+      if (!explicit(bodyText).length && targetIdRaw) payload.target_principal_id = Number(targetIdRaw);
       var myEpoch = convEpoch;
       var curConv = d.getConv ? d.getConv() : null;
       var myConvId = curConv ? curConv.id : null;
@@ -1585,6 +2308,7 @@
         if (r.thread && d.updateParentThread) {
           d.updateParentThread(r.thread.parent_message_id, r.thread);
           dismissedOpen.delete(r.thread.parent_message_id);
+          scrollBottomTid = tid;
           patchParentById(r.thread.parent_message_id);
         }
         if (d.scheduleRefresh) d.scheduleRefresh({ convs: true, board: true });
@@ -1623,41 +2347,46 @@
     function applyMobileSheetMeta(pend, targetInfo) {
       var sheet = root.document && root.document.getElementById('comment-sheet');
       if (!sheet) return;
-      var targetWrap = sheet.querySelector('#comment-sheet-target-wrap');
-      var targetSel = sheet.querySelector('#comment-sheet-target');
+      var form = sheet.querySelector('#comment-sheet-form');
       var ta = sheet.querySelector('#comment-sheet-body');
-      if (targetWrap && targetSel) {
-        targetWrap.hidden = !targetInfo.showSelector;
-        if (targetInfo.showSelector) {
-          pend.targetId = resolveTargetId(targetInfo, pend.targetId);
-          populateTargetSelect(targetSel, targetInfo, pend.targetId);
-          targetSel.onchange = function () { pend.targetId = Number(targetSel.value) || null; };
-        } else {
-          if (!fetching) pend.targetId = null;
-          targetSel.onchange = null;
-          targetSel.replaceChildren();
-        }
+      var headLeft = sheet.querySelector('.float-head-left');
+      if (headLeft) {
+        var sw = ensureSwatchControl(headLeft, pend, false, true, sheet);
+        if (!sw.parentNode) headLeft.insertBefore(sw, headLeft.firstChild);
+      }
+      if (targetInfo.showSelector) {
+        pend.targetId = resolveTargetId(targetInfo, pend.targetId);
+      } else if (!fetching) {
+        pend.targetId = null;
       }
       if (ta) {
-        ta.placeholder = composerPlaceholder('Add comment', targetInfo);
+        ta.placeholder = 'Add comment\u2026';
+        ta.setAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter');
+      }
+      if (form) {
+        syncRecipient(form, targetInfo, pend.targetId, function (pickedId) { pend.targetId = pickedId; });
       }
     }
 
     function syncMobileSheet() {
       if (!pending || !pending.sheet || !isSheetOpen()) return;
-      var conv = d.getConv ? d.getConv() : null;
       var parentMsg = d.getMsg ? d.getMsg(pending.parentMsgId) : null;
       var targetInfo = resolveCommentTarget(projectedConv(), parentMsg, null, null, d.getProjects ? d.getProjects() : [], isGuestNoAgents());
       applyMobileSheetMeta(pending, targetInfo);
-      preview(root.document.getElementById('comment-sheet-form'));
     }
 
-    // Mobile sheet & floating pill
     function sheetTab(ev) {
       if (ev.key !== 'Tab') return;
       const sheet = ev.target.closest?.('#comment-sheet[open]');
-      if (sheet && sheet._lcOwner === me) root.LyraFloatShell.cycleTab(sheet, ev);
+      if (!sheet || sheet._lcOwner !== me) return;
+      if (activePopover) {
+        ev.preventDefault(); ev.stopImmediatePropagation();
+        closePopover(true);
+        return;
+      }
+      root.LyraFloatShell.cycleTab(sheet, ev);
     }
+
     function openMobileSheet(pend, targetInfo) {
       var sheet = root.document && root.document.getElementById('comment-sheet');
       if (!sheet) return;
@@ -1670,7 +2399,7 @@
 
       sheet._lcOwner = me;
       root.addEventListener('keydown', sheetTab, true);
-      if (quoteEl) quoteEl.textContent = pend.quoteText;
+      if (quoteEl) syncQuoteStrip(quoteEl, pend.highlight_color || 'amber', pend.quoteText, false, null);
       applyMobileSheetMeta(pend, targetInfo);
       if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
       if (ta) {
@@ -1693,10 +2422,11 @@
           submitCreate(ta, sendBtn, errEl);
         };
       }
-      if (form) { colors(form, pend, false); preview(form); }
       sheet.oncancel = function (ev) {
         ev.preventDefault();
-        if (mentionState.open) closeMention(); else hideWindow();
+        if (activePopover) closePopover(true);
+        else if (mentionState.open) closeMention();
+        else hideWindow();
       };
       sheet.onclick = function (ev) {
         if (ev.target === sheet) cancelCreate();
@@ -1714,31 +2444,31 @@
     function closeMobileSheet() {
       var sheet = root.document && root.document.getElementById('comment-sheet');
       if (!sheet || (sheet._lcOwner && sheet._lcOwner !== me)) return;
+      if (activePopover && sheet.contains(activePopover.el)) closePopover(false);
       root.removeEventListener('keydown', sheetTab, true);
       sheet._lcOwner = null;
       var sform = sheet.querySelector('#comment-sheet-form');
       var scancel = sheet.querySelector('#comment-sheet-cancel');
       var sbody = sheet.querySelector('#comment-sheet-body');
+      var sw = sheet.querySelector('.comment-swatch, .comment-swatch-static');
+      if (sw) sw.remove();
       if (sform) {
-        sform.onsubmit = sform.onchange = null;
-        removeColor(sform.querySelector('.comment-color'));
-        sform.querySelectorAll('.comment-notify,.comment-key-hint').forEach(n => n.remove());
+        sform.onsubmit = null;
+        var chip = sform.querySelector('.comment-recipient');
+        if (chip) chip.remove();
+        var live = sform.querySelector('.comment-recipient-live');
+        if (live) live.textContent = '';
       }
       if (scancel) scancel.onclick = null;
-      if (sbody) { sbody.oninput = null; sbody.onkeydown = null; }
-      if (sbody) sbody.onselectionchange = null;
+      if (sbody) { sbody.oninput = null; sbody.onkeydown = null; sbody.onselectionchange = null; }
       sheet.oncancel = null;
       sheet.onclick = null;
       var quoteEl = sheet.querySelector('#comment-sheet-quote');
-      var targetWrap = sheet.querySelector('#comment-sheet-target-wrap');
-      var targetSel = sheet.querySelector('#comment-sheet-target');
       var ta = sheet.querySelector('#comment-sheet-body');
       var errEl = sheet.querySelector('#comment-sheet-error');
-      if (quoteEl) quoteEl.textContent = '';
-      if (targetWrap) targetWrap.hidden = true;
-      if (targetSel) {
-        targetSel.onchange = null;
-        targetSel.replaceChildren();
+      if (quoteEl) {
+        quoteEl.textContent = '';
+        quoteEl.dataset.color = 'amber';
       }
       if (ta) {
         ta.value = '';
@@ -1768,7 +2498,6 @@
     }
 
     function updateMobilePill() {
-      // Task #328: a caret moving in a text box is no selection in the thread; leave before any viewport read.
       var ae = root.document && root.document.activeElement;
       var s0 = ae && /^(TEXTAREA|INPUT)$/.test(ae.tagName) && root.getSelection && root.getSelection();
       var msgs = s0 && messagesBox();
@@ -1785,7 +2514,6 @@
       }
       var sel = root.getSelection && root.getSelection();
       var box = messagesBox();
-      // The list must be on screen: a selection left in a chat behind another tab offers nothing.
       var ctx = box && box.getClientRects().length ? resolveSelectionContext(sel, box, null) : null;
       if (!ctx) {
         hidePill();
@@ -1869,6 +2597,7 @@
       ++fetchSeq;
       fetching = false;
       candidateKey = candidates = null;
+      closePopover(false);
       hideWindow();
       anchors.clear();
       if (purge) notebooks.clear();
@@ -1877,6 +2606,9 @@
       hidePill();
       pending = null;
       focusThreadId = null;
+      fromChooser = false;
+      chooserContext = null;
+      scrollBottomTid = null;
       loadSeqs.clear();
       pendingLoadOpts.clear();
       expanded.clear();
@@ -1895,11 +2627,15 @@
       var doc = root.document;
       if (!doc) return;
       var box = panel;
-      if (box) growCommentInputsIn(box, d.growTextarea, root);
+      if (box) {
+        growCommentInputsIn(box, d.growTextarea, root);
+        syncStreamAfterLayout();
+      }
       if (isSheetOpen()) {
         var sheetTa = doc.getElementById('comment-sheet-body');
         if (sheetTa) growCommentTextarea(sheetTa, d.growTextarea, root);
       }
+      if (mentionState.open) positionMentionList();
     }
 
     function syncVisibleThreads() {

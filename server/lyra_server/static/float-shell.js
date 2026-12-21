@@ -33,21 +33,31 @@
     all[next].scrollIntoView({block: 'nearest', inline: 'nearest'});
   }
 
-  function createFloat({title, body, minW = 300, minH = 240, persistKey, onClose, stepOut, composer}) {
+  function createFloat({title, body, minW = 300, minH = 240, persistKey, onClose, stepOut, composer, onMove, onLayout}) {
     const doc = body.ownerDocument;
     const shell = doc.createElement('dialog');
     shell.className = 'float-shell';
     shell.setAttribute('aria-label', title);
-    const header = doc.createElement('header'), label = doc.createElement('strong');
+    const header = doc.createElement('header');
+    const headerLeft = doc.createElement('div');
+    headerLeft.className = 'float-head-left';
+    const label = doc.createElement('strong');
     label.textContent = title;
+    headerLeft.append(label);
+    const headerActions = doc.createElement('div');
+    headerActions.className = 'float-head-actions';
     const close = doc.createElement('button'), grip = doc.createElement('button');
+    close.type = 'button';
     close.className = 'quiet ctl-face float-close';
     close.setAttribute('aria-label', 'Close comments');
-    close.textContent = '×';
+    close.setAttribute('title', 'Close');
+    close.textContent = '\u00d7';
+    headerActions.append(close);
+    grip.type = 'button';
     grip.className = 'float-grip';
     grip.setAttribute('aria-label', 'Resize with arrow keys');
     header.tabIndex = -1;
-    header.append(label, close);
+    header.append(headerLeft, headerActions);
     shell.append(header, body, grip);
     doc.body.append(shell);
     // Let native board overlays keep their own positioning and keyboard handlers.
@@ -101,6 +111,7 @@
     }
     function layout() {
       if (!opened) return;
+      onMove?.();
       const narrow = root.innerWidth < 640;
       const blocked = narrow && !!doc.querySelector('.lw-card.is-expanded');
       if (phone !== narrow || suspended !== blocked) {
@@ -130,10 +141,12 @@
         r = rect;
       }
       Object.assign(shell.style, {left: r.x + 'px', top: r.y + 'px', width: r.w + 'px', height: r.h + 'px'});
+      onLayout?.();
     }
     function closeWindow(restore = true) {
       if (!opened) return;
       opened = false;
+      onMove?.();
       ac.abort();
       observer.disconnect();
       promoted.forEach(demote);
@@ -147,6 +160,7 @@
       listen(el, 'pointerdown', e => {
         if (phone || !e.isPrimary || e.button !== 0 || (!resize && e.target.closest('button,input,select,a'))) return;
         e.preventDefault();
+        onMove?.();
         el.setPointerCapture(e.pointerId);
         drag = {...rect, id: e.pointerId, sx: e.clientX, sy: e.clientY};
       });
@@ -170,11 +184,12 @@
       const v = moves[e.key];
       if (!v) return;
       e.preventDefault();
+      onMove?.();
       rect.w += v[0]; rect.h += v[1]; manual = true;
       layout(); remember();
     });
     listen(shell, 'pointerdown', () => {
-      if (phone || !shell.matches(':popover-open') || shell.querySelector('[role=listbox], [role=menu]')) return;
+      if (phone || !shell.matches(':popover-open') || shell.querySelector('[role=listbox]:popover-open, [role=menu]:popover-open, #comment-mention-list')) return;
       const ae = doc.activeElement;
       shell.hidePopover();
       shell.showPopover();
@@ -190,11 +205,14 @@
       if (e.key === 'Escape') {
         e.preventDefault(); e.stopImmediatePropagation();
         if (!stepOut?.()) closeWindow();
-      } else cycleTab(shell, e);
+      } else if (!shell.querySelector('[role="menu"]:popover-open, [role="listbox"]:popover-open')) {
+        cycleTab(shell, e);
+      }
     }, true);
     listen(root, 'resize', layout);
     listen(vv, 'resize', layout);
     listen(vv, 'scroll', layout);
+    listen(root, 'lyra:kb', layout);
     const ro = root.ResizeObserver && new ResizeObserver(layout);
     const bar = composer?.() || doc.getElementById('composer');
     if (bar) ro?.observe(bar);
@@ -206,7 +224,7 @@
           Array.from(promoted).some(n => !n.isConnected)) keepOverlaysAbove();
     });
     observer.observe(doc.body, {subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'hidden']});
-    return {shell, header, close: closeWindow, show(at, back) {
+    return {shell, header, headerLeft, headerActions, closeBtn: close, close: closeWindow, show(at, back) {
       trigger = back || trigger; anchor = at;
       if (!manual) rect.x = null;
       opened = true; layout(); keepOverlaysAbove(true);

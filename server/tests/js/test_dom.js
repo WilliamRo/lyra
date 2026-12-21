@@ -2704,14 +2704,18 @@
     var root = stage();
     var sheet = document.createElement('dialog');
     sheet.id = 'comment-sheet';
-    sheet.appendChild(Object.assign(document.createElement('div'), { id: 'comment-sheet-quote' }));
+    var qEl = Object.assign(document.createElement('div'), { id: 'comment-sheet-quote', className: 'comment-quote' });
+    sheet.appendChild(qEl);
     var form = document.createElement('form');
     form.id = 'comment-sheet-form';
+    var comp = Object.assign(document.createElement('div'), { className: 'comment-composer' });
     var ta = document.createElement('textarea');
     ta.id = 'comment-sheet-body';
-    form.appendChild(ta);
-    form.appendChild(Object.assign(document.createElement('button'), { id: 'comment-sheet-send', type: 'submit', textContent: 'Send' }));
-    form.appendChild(Object.assign(document.createElement('button'), { id: 'comment-sheet-cancel', type: 'button', textContent: 'Cancel' }));
+    var bar = Object.assign(document.createElement('div'), { className: 'comment-composer-bar' });
+    bar.appendChild(Object.assign(document.createElement('button'), { id: 'comment-sheet-send', type: 'submit', textContent: 'Send' }));
+    comp.append(ta, bar);
+    form.appendChild(comp);
+    sheet.appendChild(Object.assign(document.createElement('button'), { id: 'comment-sheet-cancel', type: 'button', textContent: 'Cancel' }));
     sheet.appendChild(form);
     document.body.appendChild(sheet);
 
@@ -2780,7 +2784,7 @@
       return Promise.resolve().then(function () {
         assert.eq(markReadCalls.length, 1, 'explicit open marks read');
         assert.eq(document.querySelectorAll('.float-shell .comment-body > .comment-quote-banner').length, 0, 'redundant quote banner removed from expanded card');
-        assert.eq(document.querySelector('.float-shell .comment-card.is-expanded .comment-quote-chip').textContent, 'Check queue · unanchored', 'expanded header shows full unquoted text');
+        assert.eq(document.querySelector('.float-shell .comment-card.is-expanded .comment-quote-text').textContent, 'Check queue · unanchored', 'quote strip shows full unquoted text');
         var waitPill = document.querySelector('.float-shell .comment-msg-status .dlv[data-state="waiting"]');
         assert.ok(waitPill && waitPill.textContent.indexOf('waiting') !== -1, 'initial waiting delivery shown as pill');
 
@@ -2983,16 +2987,19 @@
 
     var sheet = document.createElement('dialog');
     sheet.id = 'comment-sheet';
-    sheet.appendChild(Object.assign(document.createElement('div'), { id: 'comment-sheet-quote' }));
+    sheet.appendChild(Object.assign(document.createElement('div'), { id: 'comment-sheet-quote', className: 'comment-quote' }));
     var form = document.createElement('form');
     form.id = 'comment-sheet-form';
+    var comp = Object.assign(document.createElement('div'), { className: 'comment-composer' });
     var sheetTa = document.createElement('textarea');
     sheetTa.id = 'comment-sheet-body';
     sheetTa.className = 'comment-draft-input';
     sheetTa.rows = 1;
-    form.appendChild(sheetTa);
-    form.appendChild(Object.assign(document.createElement('button'), { id: 'comment-sheet-send', type: 'submit', textContent: 'Comment' }));
-    form.appendChild(Object.assign(document.createElement('button'), { id: 'comment-sheet-cancel', type: 'button', textContent: 'Cancel' }));
+    var bar = Object.assign(document.createElement('div'), { className: 'comment-composer-bar' });
+    bar.appendChild(Object.assign(document.createElement('button'), { id: 'comment-sheet-send', type: 'submit', textContent: 'Send' }));
+    comp.append(sheetTa, bar);
+    form.appendChild(comp);
+    sheet.appendChild(Object.assign(document.createElement('button'), { id: 'comment-sheet-cancel', type: 'button', textContent: 'Cancel' }));
     sheet.appendChild(form);
     document.body.appendChild(sheet);
 
@@ -5684,15 +5691,13 @@
 
     var sheet = document.createElement('dialog');
     sheet.id = 'comment-sheet';
-    var quoteEl = Object.assign(document.createElement('div'), { id: 'comment-sheet-quote', textContent: 'Secret quote' });
-    var targetWrap = Object.assign(document.createElement('div'), { id: 'comment-sheet-target-wrap', hidden: false });
-    var targetSel = document.createElement('select');
-    targetSel.id = 'comment-sheet-target';
-    targetSel.appendChild(Object.assign(document.createElement('option'), { value: '1', textContent: 'Thread 1' }));
-    targetWrap.appendChild(targetSel);
+    var quoteEl = Object.assign(document.createElement('div'), { id: 'comment-sheet-quote', className: 'comment-quote', textContent: 'Secret quote' });
+    var form = document.createElement('form');
+    form.id = 'comment-sheet-form';
     var sheetBody = Object.assign(document.createElement('textarea'), { id: 'comment-sheet-body', value: 'Sensitive draft reply' });
     var sheetErr = Object.assign(document.createElement('p'), { id: 'comment-sheet-error', textContent: 'Temporary error', hidden: false });
-    sheet.append(quoteEl, targetWrap, sheetBody, sheetErr);
+    form.append(sheetBody, sheetErr);
+    sheet.append(quoteEl, form);
     document.body.appendChild(sheet);
     if (typeof sheet.showModal === 'function') sheet.showModal();
 
@@ -5750,8 +5755,6 @@
       commentsUI.resetConv();
       assert.eq(sheet.open, false, 'comment sheet closed on resetConv');
       assert.eq(quoteEl.textContent, '');
-      assert.eq(targetWrap.hidden, true);
-      assert.eq(targetSel.childElementCount, 0);
       assert.eq(sheetBody.value, '');
       assert.eq(sheetErr.textContent, '');
       assert.eq(sheetErr.hidden, true);

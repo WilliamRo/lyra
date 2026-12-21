@@ -5,31 +5,71 @@
   --float-left: env(safe-area-inset-left, 0px);
   position: fixed; inset: auto; margin: 0; padding: 0; max-width: none; max-height: none;
   box-sizing: border-box; overflow: hidden; flex-direction: column; isolation: isolate;
-  color: var(--text); background: var(--card); border: 1px solid var(--line);
-  border-radius: 14px; box-shadow: var(--shadow-float);
+  color: var(--text); background: var(--raised);
+  border: 1px solid color-mix(in srgb, var(--line-strong) 70%, transparent);
+  border-radius: 12px;
+  box-shadow:
+    inset 0 1px 0 light-dark(rgba(255,255,255,.9), rgba(255,255,255,.05)),
+    light-dark(0 0 0 1px rgba(32,33,36,.06), 0 0 0 1px rgba(0,0,0,.45)),
+    light-dark(0 2px 6px rgba(32,33,36,.08), 0 2px 6px rgba(0,0,0,.35)),
+    light-dark(0 16px 40px rgba(32,33,36,.18), 0 18px 48px rgba(0,0,0,.6));
 }
 .float-shell:popover-open, .float-shell[open] { display: flex; }
 .float-shell > header {
-  flex: 0 0 36px; display: flex; gap: 8px; align-items: center; justify-content: space-between;
-  padding: 0 6px 0 14px; cursor: grab; touch-action: none; user-select: none;
-  border-bottom: 1px solid var(--line); font-size: .9rem;
+  flex: 0 0 36px; display: flex; gap: 6px; align-items: center; justify-content: space-between;
+  padding: 0 6px 0 8px; cursor: grab; touch-action: none; user-select: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 75%, transparent); font-size: .85rem;
+  min-width: 0;
 }
 .float-shell > header:active { cursor: grabbing; }
-.float-shell > header:focus { outline: none; }
-.float-shell .float-close { width: 30px; min-height: 30px; padding: 0; font-size: 20px; }
+.float-shell > header:focus,
+.float-shell > header:focus-visible { outline: none; }
+.float-shell > header button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.float-head-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; }
+.float-head-actions { display: flex; align-items: center; gap: 2px; flex: none; }
+.float-shell .float-close,
+.comment-sheet .float-close {
+  width: 28px; height: 28px; min-width: 28px; min-height: 28px; padding: 0;
+  border: 0; border-radius: 7px; background: transparent; color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 17px; line-height: 1; font-weight: 400; flex: none;
+}
+.float-shell .float-close:hover:not(:disabled),
+.comment-sheet .float-close:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .float-shell .float-grip {
   position: absolute; right: 0; bottom: 0; cursor: nwse-resize; touch-action: none;
-  background: transparent; border: none; padding: 0; width: 22px; min-height: 22px;
+  background: transparent; border: 0; padding: 0;
+  width: 16px; height: 16px; min-width: 16px; min-height: 16px;
 }
 .float-grip::after {
-  content: ""; position: absolute; right: 6px; bottom: 6px; width: 7px; height: 7px;
-  border: solid var(--muted); border-width: 0 2px 2px 0; border-radius: 0 0 3px 0;
+  content: ""; position: absolute; right: 3px; bottom: 3px; width: 6px; height: 6px;
+  border: solid color-mix(in srgb, var(--muted) 60%, transparent);
+  border-width: 0 1.5px 1.5px 0; border-radius: 0 0 2px 0;
 }
-.float-shell[data-phone] { border-radius: 0; border: 0; }
+.float-shell[data-phone] { border-radius: 0; border: 0; box-shadow: none; }
 .float-shell[data-phone] .float-grip { display: none; }
 @media (pointer: coarse), (width < 640px) {
-  .float-shell > header { flex-basis: 46px; }
-  .float-shell .float-close, .float-shell .float-grip { width: 44px; min-height: 44px; }
+  .float-shell > header { flex-basis: 46px; padding: 0 4px 0 6px; }
+  .float-shell .float-close,
+  .comment-sheet .float-close {
+    --ctl-inset-y: calc((var(--ctl-hit) - var(--ctl-h-phone)) / 2);
+    --ctl-inset-x: calc((var(--ctl-hit) - var(--ctl-h-phone)) / 2);
+    width: var(--ctl-hit); height: var(--ctl-hit);
+    min-width: var(--ctl-hit); min-height: var(--ctl-hit);
+    padding: 0;
+  }
+}
+@media (pointer: coarse) and (width >= 640px) {
+  .float-shell .float-close.ctl-face,
+  .comment-sheet .float-close.ctl-face {
+    position: relative; isolation: isolate; --ctl-host-bg: transparent;
+    background: transparent; border: 0;
+  }
+  .float-shell .float-close.ctl-face::before,
+  .comment-sheet .float-close.ctl-face::before {
+    content: ""; position: absolute; inset: 5px; z-index: -1; pointer-events: none;
+    background: var(--ctl-bg); border-radius: 8px;
+  }
 }
 
 .ctx-menu.float-overlay { margin: 0; inset: auto; color: var(--text); }

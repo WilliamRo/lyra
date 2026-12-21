@@ -912,10 +912,10 @@ class Task385Phase3ButtonsE2E(unittest.TestCase):
       const rb = document.querySelector('#pane-agents .roster-head-btn');
       const rbCs = getComputedStyle(rb);
       const probe = document.createElement('div');
-      probe.innerHTML = '<div class="comment-reply-actions"><button class="primary ctl-face">Post</button></div>'
+      probe.innerHTML = '<div class="comment-composer-bar"><button class="primary solid comment-send-btn ctl-face">Send</button></div>'
         + '<div class="lw-min-bar"><button class="lw-min-close ctl-face is-icon">x</button></div>';
       document.body.append(probe);
-      const cBtn = probe.querySelector('.comment-reply-actions button');
+      const cBtn = probe.querySelector('.comment-composer-bar button');
       const mClose = probe.querySelector('.lw-min-close');
       const out = {
         segMinH: segCs.minHeight, segPadT: segCs.paddingTop, segFont: segCs.fontSize,
@@ -933,7 +933,7 @@ class Task385Phase3ButtonsE2E(unittest.TestCase):
     self.assertEqual(m640['segBefore'], 'none', m640)
     self.assertEqual(m640['rbBefore'], 'none', m640)
     self.assertAlmostEqual(float(m640['rbPadL'].rstrip('px')), 4.8, delta=0.6, msg=m640)
-    self.assertEqual((m640['commentBtnH'], m640['commentBtnBefore']), (44, 'none'), m640)
+    self.assertEqual((m640['commentBtnH'], m640['commentBtnBefore']), (28, 'none'), m640)
     self.assertEqual((m640['minCloseH'], m640['minCloseBefore']), (44, 'none'), m640)
     self.assert_clean(c640)
 
@@ -956,10 +956,10 @@ class Task385Phase3ButtonsE2E(unittest.TestCase):
       const dr = dis.getBoundingClientRect();
       const db = getComputedStyle(dis, '::before');
       const probe = document.createElement('div');
-      probe.innerHTML = '<div class="comment-reply-actions"><button class="primary ctl-face">Post</button></div>'
+      probe.innerHTML = '<div class="comment-composer-bar"><button class="primary solid comment-send-btn ctl-face">Send</button></div>'
         + '<div class="lw-min-bar"><button class="lw-min-close ctl-face is-icon">x</button></div>';
       document.body.append(probe);
-      const cBtn = probe.querySelector('.comment-reply-actions button');
+      const cBtn = probe.querySelector('.comment-composer-bar button');
       const mClose = probe.querySelector('.lw-min-close');
       const out = {
         segH: Math.round(segBtn.getBoundingClientRect().height),

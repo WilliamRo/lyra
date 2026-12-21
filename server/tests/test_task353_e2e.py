@@ -126,11 +126,11 @@ class Task353E2E(unittest.TestCase):
     self.board_click(c, '.float-shell .comment-choice:last-child')
     other_card = f'.float-shell .comment-card[data-thread-id="{other}"]'
     c.wait_for(f"!!document.querySelector({json.dumps(other_card)})", timeout=10)
-    self.assertFalse(c.eval(f"!!document.querySelector({json.dumps(other_card + ' .comment-dismiss-btn')})"))
+    self.assertFalse(c.eval("!!document.querySelector('.float-shell .comment-dismiss')"))
     self.board_click(c, '.float-shell .float-close')
     self.board_click(c, self.row(mid) + ' .comment-count')
     self.board_click(c, '.float-shell .comment-choice:first-child')
-    self.board_click(c, card + ' .comment-dismiss-btn')
+    self.board_click(c, '.float-shell .comment-dismiss')
     c.wait_for(f"document.querySelector({json.dumps(card)})?.classList.contains('is-dismissed')"
                f" || !document.querySelector({json.dumps(card)})", timeout=8)
     deadline = time.time() + 6
@@ -299,7 +299,7 @@ class Task353E2E(unittest.TestCase):
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(mid) + ' .comment-count')})", timeout=10)
     time.sleep(0.4)
     self.assertEqual(c.eval(f"[document.querySelector({json.dumps('.float-shell .comment-draft-input')})?.value,"
-                            f" document.querySelector({json.dumps('.float-shell .comment-quote-banner')})?.textContent]"),
+                            f" document.querySelector({json.dumps('.float-shell .comment-quote-text')})?.textContent]"),
                      ['Newer draft', 'beta plan'])
     self.assertEqual([t['quote_text'] for t in self.threads(partner, mid)], ['Alpha plan'])
     self.clean(c)
@@ -351,7 +351,7 @@ class Task353E2E(unittest.TestCase):
     c.wait_for(f"!!document.querySelector({json.dumps(card)})", timeout=10)
     c.wait_for(f"document.querySelector({json.dumps(card)}).textContent.includes('A note on it')", timeout=8)
     self.assertEqual(c.eval(f"[!!document.querySelector({json.dumps(card + ' .comment-reply-input')}),"
-                            f" !!document.querySelector({json.dumps(card + ' .comment-dismiss-btn')})]"), [False, False])
+                            f" !!document.querySelector('.float-shell .comment-dismiss')]"), [False, False])
     at = self.select_words(c, mid, 'owner side')
     self.right_click(c, *at)
     c.wait_for("!!document.querySelector('.ext-msg-menu [data-act=\"copy-selection\"]')", timeout=5)
