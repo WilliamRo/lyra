@@ -232,13 +232,26 @@ class Task351E2E(unittest.TestCase):
            " f.addEventListener('load', () => f.__loads++); return true; })()")
     self.click(c, self.card(probe['id']) + ' .lw-tool[aria-label="Open full view"]')
     c.wait_for(f"document.querySelector({json.dumps(self.card(probe['id']))}).matches(':popover-open')", timeout=3)
-    # Task #356 Option A: the frame fills the tall stage (100dvh less 48 px) less the header and the live strip.
+    # Task #402: edge-to-edge full view — the frame fills 100% of the viewport less the header and the live strip.
     k = json.dumps(self.card(probe['id']))
     c.wait_for(f"(() => {{ const k = document.querySelector({k}); return Math.round(parseFloat(k.querySelector('iframe').style.height))"
-               " === Math.round(innerHeight - 50 - k.querySelector('.lw-head').offsetHeight - k.querySelector('.lw-strip').offsetHeight); })()", timeout=8)
+               " === Math.round(innerHeight - k.querySelector('.lw-head').offsetHeight - k.querySelector('.lw-strip').offsetHeight); })()", timeout=8)
     same = c.eval(f"(() => {{ const f = document.querySelector({json.dumps(self.card(probe['id']) + ' iframe')});"
-                  " return [f === window.__probeFrame, f.__loads, document.activeElement.getAttribute('aria-label')]; })()")
-    self.assertEqual(same, [True, 0, 'Close full view'])
+                  " return [f === window.__probeFrame, f.__loads, document.activeElement.tagName]; })()")
+    self.assertEqual(same, [True, 0, 'IFRAME'])
+    # PROBE has no <title>; locate its iframe via #go and confirm focus landed on document.body (not #go).
+    probe_body_focused = False
+    for t in c.send('Target.getTargets', {}, session=False)['targetInfos']:
+      if t['type'] != 'iframe' or 'widget-frame.html' not in t['url']:
+        continue
+      sid = c.send('Target.attachToTarget', {'targetId': t['targetId'], 'flatten': True}, session=False)['sessionId']
+      got = c._browser.send('Runtime.evaluate', {'expression': '!!document.getElementById("go") && document.activeElement === document.body', 'returnByValue': True}, session_id=sid)
+      if got.get('result', {}).get('value') is True:
+        probe_body_focused = True
+        break
+    self.assertTrue(probe_body_focused)
+    board.WiredBoardTests.board_key(c, 'Escape', 27)
+    c.wait_for("document.activeElement.classList.contains('lw-frame-box')", timeout=3)
     board.WiredBoardTests.board_key(c, 'Escape', 27)
     c.wait_for(f"!document.querySelector({json.dumps(self.card(probe['id']))}).matches(':popover-open')", timeout=3)
     self.wait_h(c, probe['id'], 111)

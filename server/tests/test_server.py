@@ -1033,6 +1033,32 @@ class GuestAccountTests(ServerCase):
     mixed = thread(card(['alice']) + '\n' + other_card)
     self.assertIn('message', call(alice, 'POST', mixed, {'body':'**Answers: Decision**\n- **Choice:** A'}))
     self.assertEqual(call(alice, 'POST', mixed, {'body':'**Answers: Private**\n- **Owner choice:** A'}, 403)['error'], 'question_card_forbidden')
+    # Task #407: multi-card guest ACL with trailing Additional notes + exact-length tie-break
+    guest_slot = '\x60\x60\x60lyra-questions\n' + json.dumps({
+      'title': 'Slot', 'can_answer': 'guests', 'questions': [{'id': 'slot', 'label': 'Slot?', 'type': 'text'}]
+    }) + '\n\x60\x60\x60'
+    owner_notes = '\x60\x60\x60lyra-questions\n' + json.dumps({
+      'title': 'Approve', 'can_answer': 'owner',
+      'questions': [{'id': 'ok', 'label': 'Approve?', 'type': 'text'}, {'id': 'n', 'label': 'Additional notes', 'type': 'text'}]
+    }) + '\n\x60\x60\x60'
+    mixed_notes = thread(guest_slot + '\n' + owner_notes)
+    self.assertIn('message', call(alice, 'POST', mixed_notes, {
+      'body': '**Answers: Slot**\n- **Slot?** 3pm\n- **Additional notes:** 5m late'
+    }))
+    self.assertEqual(call(alice, 'POST', mixed_notes, {
+      'body': '**Answers: Approve**\n- **Approve?** yes\n- **Additional notes:** ok'
+    }, 403)['error'], 'question_card_forbidden')
+    untitled_guest = '\x60\x60\x60lyra-questions\n' + json.dumps({
+      'can_answer': 'guests', 'questions': [{'id': 'p', 'label': 'Pick', 'type': 'text'}]
+    }) + '\n\x60\x60\x60'
+    untitled_owner = '\x60\x60\x60lyra-questions\n' + json.dumps({
+      'can_answer': 'owner',
+      'questions': [{'id': 'p', 'label': 'Pick', 'type': 'text'}, {'id': 'n', 'label': 'Additional notes', 'type': 'text'}]
+    }) + '\n\x60\x60\x60'
+    tie_acl = thread(untitled_guest + '\n' + untitled_owner)
+    self.assertEqual(call(alice, 'POST', tie_acl, {
+      'body': '**Answers**\n- **Pick:** A\n- **Additional notes:** hi'
+    }, 403)['error'], 'question_card_forbidden')
     shared = call(alice, 'GET', f'/conversations/{cid}/messages')['messages']
     self.assertTrue(all('deliveries' not in m and 'progress' not in m and 'state' not in m for m in shared))
 
@@ -7445,6 +7471,163 @@ class PendingQuestionTests(ServerCase):
     self.assertIn((lone['id'], 0), self.keys(owner))
     self.assert_rebuild_matches()
 
+  def test_additional_notes_qmax_and_sibling_tiebreak(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'pq-notes')
+    # Q_MAX = 12 questions + trailing built-in Additional notes closes the card and rebuilds cleanly.
+    labels12 = tuple(f'Item {i}?' for i in range(1, 13))
+    max_card = self.say(agent, self.card('Max12', labels12))
+    self.assertIn((max_card['id'], 0), self.keys(owner))
+    body12 = '\n'.join(['**Answers: Max12**'] + [f'- **{lbl}** ok' for lbl in labels12] + ['- **Additional notes:** ship Friday'])
+    self.reply(owner, max_card['id'], body12)
+    self.assertNotIn((max_card['id'], 0), self.keys(owner))
+    self.assert_rebuild_matches()
+
+    # Sibling-card tie-break (titled and untitled): exact-length match beats +1 Additional notes match across still-open cards.
+    for title, heading in (('Same', '**Answers: Same**'), ('', '**Answers**')):
+      with self.subTest(title=title):
+        ask = self.say(agent, self.card(title, ('Pick',)) + '\n\n' + self.card(title, ('Pick', 'Additional notes')))
+        cursor = self.app.events.latest_id()
+        ans = f'{heading}\n- **Pick:** A\n- **Additional notes:** hi'
+        self.reply(owner, ask['id'], ans)
+        self.assertEqual([(e['card_index'], e['reason']) for e in self.events(cursor)], [(1, 'answered')])
+        if title:
+          # Same non-empty title from the same agent supersedes card 0 on insert; card 0 must not gain the reply.
+          self.assertNotIn((ask['id'], 0), self.keys(owner))
+          self.assertEqual(self.app._question_entries[(ask['id'], 0)]['spec'].get('close_reason'), 'superseded')
+        else:
+          self.assertIn((ask['id'], 0), self.keys(owner))
+          # Reply 2 with trailing Additional notes unambiguously closes the remaining still-open card 0.
+          cursor2 = self.app.events.latest_id()
+          self.reply(owner, ask['id'], f'{heading}\n- **Pick:** B\n- **Additional notes:** for card 0')
+          self.assertEqual([(e['card_index'], e['reason']) for e in self.events(cursor2)], [(0, 'answered')])
+          self.assertNotIn((ask['id'], 0), self.keys(owner))
+        self.assertNotIn((ask['id'], 1), self.keys(owner))
+        self.assert_rebuild_matches()
+
+    # Reversed identically titled sibling cards: card 0 superseded on insert, reply closes still-open card 1 via +1 notes.
+    rev = self.say(agent, self.card('Same', ('Pick', 'Additional notes')) + '\n\n' + self.card('Same', ('Pick',)))
+    self.assertEqual(self.app._question_entries[(rev['id'], 0)]['spec'].get('close_reason'), 'superseded')
+    cursor_rev = self.app.events.latest_id()
+    self.reply(owner, rev['id'], '**Answers: Same**\n- **Pick:** A\n- **Additional notes:** hi')
+    self.assertEqual([(e['card_index'], e['reason']) for e in self.events(cursor_rev)], [(1, 'answered')])
+    self.assertNotIn((rev['id'], 1), self.keys(owner))
+    self.assert_rebuild_matches()
+
+    # Cancel-replay parity: cancelling m1 on card 0 leaves card 0 open rather than letting m2 (exact match on card 1) hijack it.
+    canc = self.say(agent, self.card('', ('Pick',)) + '\n\n' + self.card('', ('Pick', 'Additional notes')))
+    m1 = self.reply(owner, canc['id'], '**Answers**\n- **Pick:** first')
+    m2 = self.reply(owner, canc['id'], '**Answers**\n- **Pick:** A\n- **Additional notes:** hi')
+    self.assertNotIn((canc['id'], 0), self.keys(owner))
+    self.assertNotIn((canc['id'], 1), self.keys(owner))
+    status, _ = owner.call('POST', f"/api/v1/messages/{m1['id']}/cancel", {'reason': 'reset'})
+    self.assertEqual(status, 200)
+    self.assertIn((canc['id'], 0), self.keys(owner))
+    self.assertNotIn((canc['id'], 1), self.keys(owner))
+    self.assertEqual(self.app._question_msgs[canc['id']][1].get('closing_reply_id'), m2['id'])
+    self.assert_rebuild_matches()
+
+  def test_question_card_index_guards_and_409_ambiguous_reply(self):
+    owner = self.owner()
+    agent = self.agent(owner, 'pq-idx')
+    plain = self.say(agent, 'No card here.')
+    pair = self.say(agent, self.card('', ('Question',)) + '\n\n' + self.card('', ('Question', 'Additional notes')))
+    cid = pair['conversation_id']
+    before = len(owner.call('GET', f'/api/v1/conversations/{cid}/messages')[1]['messages'])
+
+    # Invalid question_card_index values -> 422 with zero message inserted.
+    for target, bad in ((pair['id'], -1), (pair['id'], True), (pair['id'], '0'), (pair['id'], 99), (plain['id'], 0)):
+      with self.subTest(target=target, bad=bad):
+        status, data = owner.call('POST', f'/api/v1/messages/{target}/reply', {
+          'body': '**Answers**\n- **Question:** ok', 'question_card_index': bad,
+        })
+        self.assertEqual(status, 422, data)
+        self.assertEqual(data['error'], 'invalid_question_card_index')
+    self.assertEqual(len(owner.call('GET', f'/api/v1/conversations/{cid}/messages')[1]['messages']), before)
+
+    # Ambiguous reply targeting Card 0 with built-in notes -> 409 pre-insert, both cards stay open.
+    status, data = owner.call('POST', f"/api/v1/messages/{pair['id']}/reply", {
+      'body': '**Answers**\n- **Question:** A\n- **Additional notes:** extra', 'question_card_index': 0,
+    })
+    self.assertEqual(status, 409, data)
+    self.assertEqual(data['error'], 'ambiguous_question_reply')
+    self.assertIn('Another card in this message', data['message'])
+    self.assertEqual(len(owner.call('GET', f'/api/v1/conversations/{cid}/messages')[1]['messages']), before)
+    self.assertIn((pair['id'], 0), self.keys(owner))
+    self.assertIn((pair['id'], 1), self.keys(owner))
+
+    # Card 0 without notes -> 200, closes Card 0 only; retry with same client_msg_id -> 200 duplicate: True.
+    ok_payload = {'body': '**Answers**\n- **Question:** A', 'question_card_index': 0, 'client_msg_id': 't407-idemp-0'}
+    status, first = owner.call('POST', f"/api/v1/messages/{pair['id']}/reply", ok_payload)
+    self.assertEqual(status, 200, first)
+    self.assertNotIn((pair['id'], 0), self.keys(owner))
+    self.assertIn((pair['id'], 1), self.keys(owner))
+    status, dup = owner.call('POST', f"/api/v1/messages/{pair['id']}/reply", ok_payload)
+    self.assertEqual(status, 200, dup)
+    self.assertTrue(dup['duplicate'])
+    self.assert_rebuild_matches()
+
+    # Peter #4640 exact repro: Card 1 required Approve/Reject answered Reject -> Card 0 with note "Approve" gets 409
+    # pre-insert (even though Card 1 is closed!) -> Card 0 without notes gets 200 -> cancel Card 1 reply reopens ONLY Card 1.
+    p_card0 = '```lyra-questions\n' + json.dumps({'questions': [{'id': 'q', 'label': 'Question', 'type': 'text'}]}) + '\n```'
+    p_card1 = '```lyra-questions\n' + json.dumps({
+      'questions': [
+        {'id': 'q', 'label': 'Question', 'type': 'text'},
+        {'id': 'n', 'label': 'Additional notes', 'type': 'choice', 'options': ['Approve', 'Reject'], 'required': True},
+      ],
+    }) + '\n```'
+    repro = self.say(agent, p_card0 + '\n\n' + p_card1)
+    status, rej = owner.call('POST', f"/api/v1/messages/{repro['id']}/reply", {
+      'body': '**Answers**\n- **Question:** Q\n- **Additional notes:** Reject', 'question_card_index': 1,
+    })
+    self.assertEqual(status, 200, rej)
+    rej_id = rej['message']['id']
+    repro_before = len(owner.call('GET', f'/api/v1/conversations/{cid}/messages')[1]['messages'])
+    status, blocked = owner.call('POST', f"/api/v1/messages/{repro['id']}/reply", {
+      'body': '**Answers**\n- **Question:** Q\n- **Additional notes:** Approve', 'question_card_index': 0,
+    })
+    self.assertEqual(status, 409, blocked)
+    self.assertEqual(blocked['error'], 'ambiguous_question_reply')
+    self.assertIn('Another card in this message', blocked['message'])
+    self.assertEqual(len(owner.call('GET', f'/api/v1/conversations/{cid}/messages')[1]['messages']), repro_before)
+    status, c0_ok = owner.call('POST', f"/api/v1/messages/{repro['id']}/reply", {
+      'body': '**Answers**\n- **Question:** Q', 'question_card_index': 0,
+    })
+    self.assertEqual(status, 200, c0_ok)
+    self.assertNotIn((repro['id'], 0), self.keys(owner))
+    self.assertNotIn((repro['id'], 1), self.keys(owner))
+    status, _ = owner.call('POST', f'/api/v1/messages/{rej_id}/cancel', {'reason': 'mistake'})
+    self.assertEqual(status, 200)
+    self.assertIn((repro['id'], 1), self.keys(owner))
+    self.assertNotIn((repro['id'], 0), self.keys(owner))
+    self.assertEqual(self.app._question_msgs[repro['id']][0].get('closing_reply_id'), c0_ok['message']['id'])
+    self.assert_rebuild_matches()
+
+    # Withdrawn Card 1 does not shadow Card 0 with built-in notes (200 + rebuild matches).
+    wd_pair = self.say(agent, self.card('', ('Question',)) + '\n\n' + self.card('', ('Question', 'Additional notes')))
+    status, _ = owner.call('POST', f"/api/v1/questions/{wd_pair['id']}/1/withdraw", {})
+    self.assertEqual(status, 200)
+    status, wd_ok = owner.call('POST', f"/api/v1/messages/{wd_pair['id']}/reply", {
+      'body': '**Answers**\n- **Question:** Z\n- **Additional notes:** after withdraw', 'question_card_index': 0,
+    })
+    self.assertEqual(status, 200, wd_ok)
+    self.assertNotIn((wd_pair['id'], 0), self.keys(owner))
+    self.assertNotIn((wd_pair['id'], 1), self.keys(owner))
+    self.assert_rebuild_matches()
+
+    # Manual raw reply without question_card_index + cancelling Card 1's earlier reply preserves rebuild parity.
+    raw_pair = self.say(agent, self.card('', ('Question',)) + '\n\n' + self.card('', ('Question', 'Additional notes')))
+    raw_m1 = self.reply(owner, raw_pair['id'], '**Answers**\n- **Question:** Q\n- **Additional notes:** Reject')
+    raw_m2 = self.reply(owner, raw_pair['id'], '**Answers**\n- **Question:** X\n- **Additional notes:** Approve')
+    self.assertNotIn((raw_pair['id'], 0), self.keys(owner))
+    self.assertNotIn((raw_pair['id'], 1), self.keys(owner))
+    status, _ = owner.call('POST', f"/api/v1/messages/{raw_m1['id']}/cancel", {'reason': 'replay'})
+    self.assertEqual(status, 200)
+    self.assertIn((raw_pair['id'], 0), self.keys(owner))
+    self.assertNotIn((raw_pair['id'], 1), self.keys(owner))
+    self.assertEqual(self.app._question_msgs[raw_pair['id']][1].get('closing_reply_id'), raw_m2['id'])
+    self.assert_rebuild_matches()
+
   def test_cancelled_closing_reply_reopens_card_and_next_answer_closes_it(self):
     owner = self.owner()
     asker = self.agent(owner, 'pq-reopen')
@@ -7541,6 +7724,7 @@ class PendingQuestionTests(ServerCase):
                       {'title': 'CSP style-src-attr', 'assignee_ids': [agent.pid]})[1]['task']
     cid = task['conversation_id']
     guest = self.guest_for(owner, task['id'], 'pq-reader')
+    cursor_open = self.app.events.latest_id()
     private = self.say(agent, self.card('Owner only'), conversation_id=cid)
     shared = self.say(agent, self.card('Anyone', can_answer='all'), conversation_id=cid)
     item = next(q for q in owner.call('GET', '/api/v1/questions/open')[1]['questions'] if q['message_id'] == shared['id'])
@@ -7552,7 +7736,7 @@ class PendingQuestionTests(ServerCase):
     gp = self.app.db.one('SELECT * FROM principals WHERE id=?', (guest.pid,))
     def guest_sees(payload):
       return self.app.guest_event_updates(gp, {'type': 'question', 'payload': payload})
-    ev = {e['message_id']: e for e in self.events(0) if e['op'] == 'open' and e['conversation_id'] == cid}
+    ev = {e['message_id']: e for e in self.events(cursor_open) if e['op'] == 'open' and e['conversation_id'] == cid}
     self.assertEqual(guest_sees(ev[private['id']]), [])
     seen = guest_sees(ev[shared['id']])
     self.assertEqual(seen[0][1], {'type': 'question', 'op': 'open', 'conversation_id': cid,

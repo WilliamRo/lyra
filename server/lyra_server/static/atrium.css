@@ -95,6 +95,22 @@
 }
 .atrium-tile.is-ended { filter: saturate(.3); opacity: .8; }
 
+/* Task #401 Part 2: remote org artwork wrapper isolates dimming from opaque corner badges/focus rings. */
+.atrium-tile.is-remote:not(.is-custom) {
+  background: transparent;
+  box-shadow: none;
+}
+.atrium-art.is-enamel {
+  background: linear-gradient(162deg, var(--t1, light-dark(#8F9193, #86888A)) 0%, var(--t2, light-dark(#7D7F81, #747678)) 50%, var(--t3, light-dark(#696A6D, #606264)) 100%);
+  box-shadow: inset 0 1px 0 var(--at-top-hi), inset 0 -1px 0 var(--at-bot-sh), inset 0 0 0 .5px var(--at-hairline), 0 1.5px 3px var(--at-drop), 0 3px 6px -1px color-mix(in srgb, var(--t3, light-dark(#696A6D, #606264)) 22%, transparent);
+}
+.atrium-tile.is-lg > .atrium-art.is-enamel {
+  box-shadow: inset 0 1px 0 var(--at-top-hi), inset 0 -1px 0 var(--at-bot-sh), inset 0 0 0 .5px var(--at-hairline), 0 2px 5px var(--at-drop), 0 5px 10px -2px color-mix(in srgb, var(--t3, light-dark(#696A6D, #606264)) 22%, transparent);
+}
+.atrium-art.is-enamel::after { content: none; }
+.atrium-tile.is-dimmed > .atrium-art { opacity: .55; filter: saturate(.35); }
+.atrium-mini.is-dimmed { opacity: .55; filter: saturate(.35); }
+
 /* Task #391: custom uploaded icon tiles (cover/contain inside clipped .atrium-art; badges stay unclipped). */
 .atrium-tile.is-custom {
   background: transparent;
@@ -307,6 +323,44 @@
   top: -4px;
   bottom: auto;
 }
+
+/* Task #401 Part 2: persistent bottom-left external-org corner badge (always opaque, mirrors pip tokens). */
+.atrium-org-pip {
+  position: absolute;
+  bottom: -2px;
+  left: -2px;
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  background: var(--at-badge-bg);
+  color: var(--at-badge-ink);
+  box-shadow: 0 0 0 2px var(--bg-2);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  z-index: 2;
+}
+.atrium-tile.is-lg .atrium-org-pip {
+  bottom: -4px;
+  left: -4px;
+  width: 16px;
+  height: 16px;
+  box-shadow: 0 0 0 2px var(--raised);
+}
+.atrium-org-glyph { display: block; flex: none; }
+.atrium-org-ring { display: block; flex: none; animation: at-org-spin .85s linear infinite; }
+@keyframes at-org-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+.atrium-badge-pill.is-org {
+  background: var(--at-badge-bg);
+  color: var(--at-badge-ink);
+  border-color: transparent;
+}
+.atrium-pop.is-remote-fallback .atrium-picker-foot {
+  flex-wrap: wrap;
+}
 .atrium-pill-row { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; justify-content: center; }
 .atrium-badge-pill {
   display: inline-flex;
@@ -430,7 +484,8 @@
   flex: none;
   min-height: 26px;
   height: 26px;
-  margin-left: 4px;
+  margin-left: 0;
+  margin-right: 4px;
   padding: 0 9px;
   --ctl-bg: var(--btn-primary-bg);
   --ctl-bd: var(--btn-primary-border);
@@ -452,6 +507,16 @@
   inset: 0;
   z-index: 64;
   background: var(--scrim);
+}
+.atrium-modal-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 68;
+  background: var(--scrim);
+  touch-action: none;
+}
+.atrium-pop.is-remote-fallback {
+  z-index: 69;
 }
 .atrium-pop {
   position: fixed;
@@ -1090,6 +1155,7 @@
   .atrium-sheet-view.is-slide-in,
   .atrium-sheet-view.is-slide-back { animation: none; }
   .atrium-art.is-loading { animation: none; background: light-dark(#e3e5e9, #3a3d43); }
+  .atrium-org-ring { animation: none; }
   .atrium-upload-prog::after { animation: none; width: 40%; }
   .atrium-upload-prog.is-done::after,
   .atrium-upload-prog.is-error::after { width: 100%; }

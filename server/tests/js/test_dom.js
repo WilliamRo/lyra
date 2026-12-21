@@ -1317,6 +1317,113 @@
     assert.eq(M.readAnswers({ questions: [{ id: 'x', label: 'X' }] }, '- **constructor** bad'), null);
   });
 
+  test('dom question card: auto Additional notes, dedup, keyboard, busy readOnly and states (Task #407)', function () {
+    var sent = null;
+    var answers = null;
+    var spec = { title: 'Ship', questions: [
+      { id: 'env', label: 'Environment?', type: 'text' }
+    ] };
+    var r = card(spec, function (s) {
+      answers = answers || M.initialAnswers(s);
+      return { state: 'active', answers: answers, onChange: function () {},
+        onSubmit: function (a, md) { sent = md; return new Promise(function () {}); } };
+    });
+    var c = r.card;
+    var list = c.querySelector('.md-q-list');
+    var notesBox = c.querySelector('.md-q-notes');
+    var foot = c.querySelector('.md-q-foot');
+    assert.ok(notesBox && list.nextElementSibling === notesBox && notesBox.nextElementSibling === foot, 'placed after list and before foot');
+    assert.eq(c.querySelectorAll('.md-q-row').length, 1, 'unnumbered outside md-q-list');
+    var lab = notesBox.querySelector('label.md-q-notes-label');
+    var inp = notesBox.querySelector('input.md-q-notes-input');
+    assert.ok(lab && inp && lab.getAttribute('for') === inp.id, 'visible native label wired via for/id');
+    assert.eq(lab.textContent, 'Additional notes (optional)');
+    assert.eq(inp.getAttribute('placeholder'), 'Anything else?');
+    assert.eq(inp.getAttribute('data-focus'), '$note:text');
+    assert.ok(!inp.hasAttribute('autofocus') && document.activeElement !== inp, 'no autofocus');
+
+    var qInput = c.querySelector('.md-q-input[data-focus="env:text"]');
+    qInput.value = 'staging';
+    qInput.dispatchEvent(new Event('input', { bubbles: true }));
+    key(qInput, 'Enter');
+    assert.eq(document.activeElement, inp, 'Enter moves from last question input to notes');
+    inp.value = 'Hold until tests pass';
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }));
+    assert.eq(document.activeElement, inp, 'IME composition Enter ignored');
+    inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true }));
+    assert.eq(document.activeElement, inp, 'keyCode 229 Enter ignored');
+    key(inp, 'Enter');
+    assert.eq(document.activeElement, c.querySelector('.md-q-submit'), 'Enter moves from notes to Submit without auto-submit');
+    assert.eq(sent, null);
+    c.querySelector('.md-q-submit').click();
+    return wait(0).then(function () {
+      assert.eq(sent, '**Answers: Ship**\n- **Environment?** staging\n- **Additional notes:** Hold until tests pass');
+      assert.eq(inp.readOnly, true, 'readOnly while busy');
+
+      var dedupSpec = { questions: [{ id: 'a', label: 'Which?' }, { id: 'r', label: '5. \u8865\u5145\u8bf4\u660e\uff08\u9009\u586b\uff09' }] };
+      var d = card(dedupSpec, function (s) { return { state: 'active', answers: M.initialAnswers(s), onSubmit: function () {} }; }).card;
+      assert.eq(d.querySelector('.md-q-notes'), null, 'deduped legacy card omits auto notes box');
+
+      var ansCard = card(spec, function () { return { state: 'answered', shown: { env: 'prod', $note: '<b>Safe</b>' } }; }).card;
+      assert.eq(ansCard.querySelectorAll('input').length, 0, 'answered renders zero inputs');
+      assert.eq(ansCard.querySelectorAll('b').length, 0, 'answered escapes HTML');
+      assert.eq(ansCard.querySelector('.md-q-notes .md-q-answer').textContent, '<b>Safe</b>');
+
+      var subCard = card(spec, function () { return { state: 'submitted', answers: { env: { picks: [], other: '', otherOn: false, text: 'prod' }, $note: 'Optimistic' } }; }).card;
+      assert.eq(subCard.querySelector('.md-q-notes .md-q-answer').textContent, 'Optimistic');
+
+      var blankCard = card(spec, function () { return { state: 'answered', shown: { env: 'prod' } }; }).card;
+      assert.eq(blankCard.querySelector('.md-q-notes'), null, 'blank answered omits notes block');
+
+      ['readonly', 'deferred', 'withdrawn', 'replied', 'superseded'].forEach(function (st) {
+        var rc = card(spec, function () { return { state: st, deferNote: 'Wait', shown: { env: 'x', $note: 'hidden' } }; }).card;
+        assert.eq(rc.querySelector('.md-q-notes'), null, st + ' omits notes block');
+      });
+
+      // R2: IME keyCode 229 on last text & Other inputs, plus held Enter/Space repeat guard on submit.
+      var imeCount = 0;
+      var imeSpec = { questions: [
+        { id: 'c', label: 'Choice', type: 'choice', options: ['A'], allow_other: true },
+        { id: 't', label: 'Text', type: 'text' }
+      ] };
+      var r2 = card(imeSpec, function (s) {
+        return { state: 'active', answers: M.initialAnswers(s), onSubmit: function () { imeCount += 1; } };
+      }).card;
+      var tInp = r2.querySelector('[data-focus="t:text"]');
+      tInp.focus();
+      tInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true, cancelable: true }));
+      assert.eq(document.activeElement, tInp, 'IME 229 Enter in last text input does not advance');
+      r2.querySelector('[data-focus="c:other"]').click();
+      var oInp = r2.querySelector('.md-q-other');
+      oInp.focus();
+      oInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true, cancelable: true }));
+      assert.eq(document.activeElement, oInp, 'IME 229 Enter in Other input does not advance');
+
+      var nInp = r2.querySelector('.md-q-notes-input');
+      var subBtn = r2.querySelector('.md-q-submit');
+      nInp.focus();
+      nInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }));
+      assert.eq(document.activeElement, nInp, 'repeat Enter on notes does not move focus');
+      nInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      assert.eq(document.activeElement, subBtn, 'fresh Enter on notes moves focus to submit');
+      var heldEv = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      subBtn.dispatchEvent(heldEv);
+      assert.eq(heldEv.defaultPrevented, true, 'pre-keyup Enter on submit is prevented');
+      var repEnter = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true });
+      subBtn.dispatchEvent(repEnter);
+      assert.eq(repEnter.defaultPrevented, true, 'repeat Enter on submit is prevented');
+      var repSpace = new KeyboardEvent('keydown', { key: ' ', repeat: true, bubbles: true, cancelable: true });
+      subBtn.dispatchEvent(repSpace);
+      assert.eq(repSpace.defaultPrevented, true, 'repeat Space on submit is prevented');
+      subBtn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+      var freshEv = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      subBtn.dispatchEvent(freshEv);
+      assert.eq(freshEv.defaultPrevented, false, 'keyup clears Enter guard on submit');
+      assert.eq(imeCount, 0, 'no accidental submit fired');
+    });
+  });
+
   test('dom avatar: a detached agent gets a hollow amber ring, not the online dot', function () {
     var el = stage();
     var av = A.el({ handle: 'iris', display_name: 'Iris' }, 'md', { status: 'detached' });
@@ -7078,8 +7185,15 @@
         items: [
           { id: 1, widget_message_id: 101, conversation_id: 5, label: 'Notes', effective_label: 'Notes', icon_ref: 'glyph:note:sage', locked: false, folder_id: 10, pinned_by: 1, widget: { mode: 'live', ended: false, guest_written: false, title: 'Notes' } },
           { id: 2, widget_message_id: 102, conversation_id: 5, label: 'Slate', effective_label: 'Slate', icon_ref: 'glyph:code:ink', locked: false, folder_id: null, pinned_by: 1, widget: { mode: 'live', ended: false, guest_written: true, title: 'Slate' } },
+          { id: 3, widget_message_id: 103, conversation_id: 5, label: 'Hidden', effective_label: 'Hidden', icon_ref: 'glyph:spark:dusk', locked: false, hidden: true, folder_id: null, pinned_by: 1, widget: null },
+        ],
+        remote_items: [
+          { id: 21, saved_guest_org_id: 7, remote_conv_id: 9, remote_message_id: 102, cached_title: 'Remote102', label: 'Remote102', effective_label: 'Remote102', icon_ref: 'glyph:spark:dusk', locked: false, folder_id: null, pinned_by: 1 },
         ],
       };
+      let layoutEvents = 0;
+      const onLayoutEv = () => { layoutEvents += 1; };
+      win.addEventListener('lyra:atrium-layout', onLayoutEv);
       const ui = win.LyraAtrium.create({
         document: doc,
         api: () => Promise.resolve(data),
@@ -7092,6 +7206,12 @@
         getWidgets: () => null,
       });
       await ui.fetchLayout();
+      assert.ok(layoutEvents >= 1, 'lyra:atrium-layout dispatched on fetchLayout');
+      const localIcon = ui.on('iconFor', 'local:102');
+      const remoteIcon = ui.on('iconFor', 'org:7:102');
+      assert.ok(localIcon && localIcon.glyph === 'code' && localIcon.tone === 'ink', 'local:102 iconFor');
+      assert.ok(remoteIcon && remoteIcon.glyph === 'spark' && remoteIcon.tone === 'dusk', 'org:7:102 iconFor does not collide with local:102');
+      assert.eq(ui.on('iconFor', 'local:103'), null, 'hidden item skipped by iconFor');
       const bar = doc.getElementById('atrium-bar');
       assert.ok(bar && bar.nextElementSibling === qs, 'bar inserted before #qs-open');
       assert.ok(doc.getElementById('atrium-live'), 'live region mounted outside bar');
@@ -7115,8 +7235,12 @@
       assert.ok(win.getComputedStyle(fTile).boxShadow.includes('0.18'), 'dark folder rim 0.18: ' + win.getComputedStyle(fTile).boxShadow);
 
       // Reset while focused inside bar restores focus to #qs-open and removes bar + live region.
+      const beforeResetEvs = layoutEvents;
       bar.querySelector('[data-at-item="2"]').focus();
       ui.reset();
+      assert.ok(layoutEvents > beforeResetEvs, 'lyra:atrium-layout dispatched on reset');
+      assert.eq(ui.on('iconFor', 'local:102'), null, 'iconFor cleared after reset');
+      win.removeEventListener('lyra:atrium-layout', onLayoutEv);
       assert.eq(doc.getElementById('atrium-bar'), null, 'bar removed on reset');
       assert.eq(doc.getElementById('atrium-live'), null, 'live region removed on reset');
       assert.eq(doc.activeElement, qs, 'focus restored to #qs-open');

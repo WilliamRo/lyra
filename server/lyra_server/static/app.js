@@ -268,8 +268,8 @@ function ensureWidgets() {
     stageRoot: () => $('main'),
     orgKey: () => location.origin,
     hasAudioHint: (mid) => hasAudioWidgetHint(viewer()?.id, mid),
-    atrium: (k, a, b) => k === 'can' ? !isGuest() : k === 'pin' ? !!atriumUI?.on(k, a)
-      : k === 'icon' ? (atriumUI?.getState?.().layout?.items?.find((x) => !x.hidden && Number(x.widget_message_id) === Number(a)) || null)
+    atrium: (k, a, b) => k === 'can' ? (a ? S.role === 'owner' : !isGuest()) : k === 'pin' ? !!atriumUI?.on(k, a)
+      : k === 'icon' ? (atriumUI?.on('iconFor', a) || null)
       : callAtrium(k === 'rt' ? a.length : 1, k, a, b),
     assetUrl: (rel) => MOD.lazy ? MOD.lazy.assetUrl(rel) : '/static/' + rel })));
 }
@@ -281,7 +281,7 @@ const callAtrium = (n, m, a, b) => {
   MOD.lazy.load('atrium').then(() => {
     if (g !== widgetSession || isGuest()) return;
     (atriumUI ||= window.LyraAtrium.create({
-      api, toast, isPhone: isPhoneViewport, viewer, ensureWidgets, role: () => S.role,
+      api, toast, isPhone: isPhoneViewport, viewer, ensureWidgets, ensureFederation, role: () => S.role,
       jump: (x, c) => jumpToMessage(x, { convId: c }), getWidgets: () => widgetsUI,
       vp: () => viewportZoomUI?.getState(), sess: () => widgetSession,
     })).on(m, a, b);
@@ -896,7 +896,7 @@ function onColdZoomKeyDown(ev) {
     const a = !!ev.altKey || k === 'Alt', m = !!ev.metaKey || k === 'Meta';
     if (isMacViewport ? ((a && !m) || (m && !a)) : (a && !m)) { setColdZoomArm(true); return; }
   }
-  if (coldZoomArmed && (ev.ctrlKey || ev.shiftKey || (ev.altKey && ev.metaKey))) setColdZoomArm(false);
+  if (coldZoomArmed) setColdZoomArm(false);
 }
 function onColdZoomWheel(ev) {
   if (viewportZoomUI) return;
@@ -1016,9 +1016,8 @@ const S = {
   questionMessages: new Map(), questionNotices: new Map(),
   audio: null, menuHost: null, seenEventId: null, session: new AbortController(), pendingUploads: new Map(),
   resync: { pending: false, inflight: false, again: false, attempt: 0, timer: null, replayTimer: null, mode: null, latest: null, dirty: null },
-  // Snapshot versions: a read takes a number when it starts and commits only if no newer read of
-  // the same resource has committed, so a late, older response can never overwrite newer state.
-  snap: { board: { started: 0, committed: 0 }, people: { started: 0, committed: 0 }, convs: { started: 0, committed: 0 }, msgs: { started: 0, committed: 0 } },
+  // Snapshot seqs: monotonic per resource; board tracks full vs slice commits.
+  snap: { board: { started: 0, committed: 0, fullCommitted: 0, presenceCommitted: 0 }, people: { started: 0, committed: 0 }, convs: { started: 0, committed: 0 }, msgs: { started: 0, committed: 0 } },
   // Question cards: per "messageId:blockIndex", the owner's answers and submit state survive re-renders.
   qcards: new Map(),
   // @mention autocomplete in group chats.
@@ -2298,8 +2297,11 @@ async function loadBoard(passive = false) {
 
 function commitBoard(board, seq, questionSeq, dismissedBeforeRead) {
   const v = S.snap.board;
-  if (seq <= v.committed) return false;
-  v.committed = seq;
+  if (seq <= v.fullCommitted) return false;
+  const raced = v.presenceCommitted > seq ? { presence: !isGuest() } : v.committed > seq ? { activity: true } : null;
+  v.fullCommitted = seq;
+  if (seq > v.committed) v.committed = seq;
+  if (seq > v.presenceCommitted) v.presenceCommitted = seq;
   const prevProjectIds = new Set((S.board?.projects || []).map(p => p.id));
   const permChanged = isGuest() && !!S.board?.viewer?.can_message_agents !== !!board?.viewer?.can_message_agents;
   S.board = board;
@@ -2331,12 +2333,13 @@ function commitBoard(board, seq, questionSeq, dismissedBeforeRead) {
   }
   if (!isGuest() && board.has_saved_orgs) {
     if (bootedSignedOut) { reloadForOwnerCsp(); return false; }
-    if (window.LyraFederation) window.LyraFederation.onBoardSync?.();
-    else requestAnimationFrame(() => setTimeout(() => { if (!isGuest() && S.board?.has_saved_orgs) ensureFederation().catch(() => {}); }, 0));
+    if (!window.LyraFederation) requestAnimationFrame(() => setTimeout(() => { if (!isGuest() && S.board?.has_saved_orgs) ensureFederation().catch(() => {}); }, 0));
   }
+  if (!isGuest()) window.LyraFederation?.onBoardSync?.(board.has_saved_orgs);
   callAtrium(board.atrium_count, 'board', board.atrium_rev, board.atrium_count);
   if (S.lastEventId == null && board.last_event_id != null) S.lastEventId = String(board.last_event_id);
   pruneChatTabs();
+  if (raced) invalidate(raced);
   return true;
 }
 
@@ -2409,56 +2412,40 @@ function sortConvs(list) {
 
 async function loadBoardSlice(kind = 'activity', passive = true) {
   if (!S.board) return loadBoard(passive);
-  const sliceKind = isGuest() ? 'activity' : (kind === 'presence' ? 'presence' : 'activity');
-  const seq = ++S.snap.board.started;
-  const dismissedBeforeRead = !isGuest() && sliceKind === 'presence' && quotaPreferences();
-  const data = await api('GET', passiveRead(`/api/v1/board?slice=${sliceKind}&compact=1`, passive));
-  if (seq <= S.snap.board.committed || !S.board) return false;
+  const isPres = !isGuest() && kind === 'presence', v = S.snap.board, seq = ++v.started;
+  const dismissedBeforeRead = isPres && quotaPreferences();
+  const data = await api('GET', passiveRead(`/api/v1/board?slice=${isPres ? 'presence' : 'activity'}&compact=1`, passive));
+  const bd = S.board;
+  if (seq <= v.committed || !bd) return false;
+  const miss = (o, arr) => { const ids = new Set(arr.map((x) => String(x.id))); return Object.keys(o || {}).some((id) => !ids.has(id)); };
+  const tw = data.task_work || {}, tasks = (bd.projects || []).flatMap((p) => p.tasks || []);
+  if (miss(data.agents, bd.agents || []) || miss(tw, tasks)) return loadBoard(passive);
+  v.committed = seq;
+  if (isPres) v.presenceCommitted = seq;
   if (data.agents) {
-    const existingIds = new Set((S.board.agents || []).map((a) => String(a.id)));
-    for (const id of Object.keys(data.agents)) {
-      if (!existingIds.has(id)) return loadBoard(passive);
-    }
-  }
-  S.snap.board.committed = seq;
-  if (data.agents) {
-    for (const a of S.board.agents || []) {
+    const keys = ['waiting', 'unconfirmed', 'active_tasks', 'current_work', ...(isPres ? ['pool', 'legatus'] : [])];
+    for (const a of bd.agents || []) {
       const patch = data.agents[String(a.id)];
       if (!patch) continue;
-      if ('waiting' in patch) a.waiting = patch.waiting;
-      if ('unconfirmed' in patch) a.unconfirmed = patch.unconfirmed;
-      if ('active_tasks' in patch) a.active_tasks = patch.active_tasks;
-      if ('current_work' in patch) a.current_work = patch.current_work;
-      if (sliceKind === 'presence') {
-        if ('pool' in patch) a.pool = patch.pool;
-        if ('legatus' in patch) a.legatus = patch.legatus;
+      for (const k of keys) if (k in patch) a[k] = patch[k];
+      if (isPres) {
         if ('presence' in patch) a.presence = hydratePresence(patch.presence, data.model_catalogs);
-      } else if (patch.presence) {
-        a.presence = { ...(a.presence || {}), ...patch.presence };
-      }
+      } else if (patch.presence) a.presence = { ...(a.presence || {}), ...patch.presence };
     }
   }
-  const tw = data.task_work || {};
   const principals = data.principals || {};
-  const fallback = new Map();
-  for (const a of (S.board.agents || [])) fallback.set(a.id, a);
-  for (const p of (S.people || [])) if (!fallback.has(p.id)) fallback.set(p.id, p);
+  const fallback = new Map([...(S.people || []), ...(bd.agents || [])].map((p) => [p.id, p]));
   const person = (id) => principals[id] || fallback.get(id) || null;
-  for (const proj of (S.board.projects || [])) {
-    for (const t of (proj.tasks || [])) {
-      const entry = tw[String(t.id)];
-      t.now = entry ? (entry.now || []).map((w) => ({ ...w, agent: person(w.agent_id) })) : [];
-    }
+  for (const t of tasks) {
+    const entry = tw[String(t.id)];
+    t.now = entry ? (entry.now || []).map((w) => ({ ...w, agent: person(w.agent_id) })) : [];
   }
-  if (Array.isArray(data.needs_you)) S.board.needs_you = data.needs_you;
-  if (Array.isArray(data.comment_needs)) S.board.comment_needs = data.comment_needs;
-  if (sliceKind === 'presence') {
-    if (Array.isArray(data.hosts)) S.board.hosts = data.hosts;
-    if (Array.isArray(data.pools)) S.board.pools = data.pools;
-    if (dismissedBeforeRead) reconcileQuotaDismissals(S.board, dismissedBeforeRead);
+  for (const k of ['needs_you', 'comment_needs', ...(isPres ? ['hosts', 'pools'] : [])]) {
+    if (Array.isArray(data[k])) bd[k] = data[k];
   }
+  if (isPres && dismissedBeforeRead) reconcileQuotaDismissals(bd, dismissedBeforeRead);
   if (data.last_event_id != null) {
-    S.board.last_event_id = data.last_event_id;
+    bd.last_event_id = data.last_event_id;
     if (S.lastEventId == null) S.lastEventId = String(data.last_event_id);
   }
   if (!pendingEditor && typeof refreshTaskAssignment === 'function') refreshTaskAssignment();
@@ -9930,12 +9917,20 @@ async function withdrawCard(mid, index) {
 
 function questionsFor(m) {
   if (!MOD.md || m.id == null || m.local) return null;
+  let allSpecs = null;
+  const getSpecs = () => {
+    if (allSpecs) return allSpecs;
+    allSpecs = [];
+    const walk = (bs, d) => { for (const b of bs || []) { if (b.type === 'questions') allSpecs.push(d ? null : b.spec); else if (b.children) walk(b.children, d + 1); } };
+    if (m.body && m.body.toLowerCase().includes('lyra-questions')) walk(MOD.md.parse(m.body), 0);
+    return allSpecs;
+  };
   return (spec, index) => {
     if (m.sender?.kind !== 'agent') return { state: 'readonly' };
     const state = m.question_states?.[index];
     if (state === 'withdrawn' || state === 'superseded' || state === 'replied') return { state, inert: true };
     const matched = B.firstQuestionReply(m, S.msgs, ownerId(), spec, MOD.md.readQuestionReply, index,
-      S.board?.settings?.question_legacy_cutoff_id);
+      S.board?.settings?.question_legacy_cutoff_id, getSpecs());
     if (matched?.shown.state === 'replied') return { state: 'replied', inert: true };
     if (matched) return matched.shown.state === 'deferred'
       ? { state: 'deferred', deferNote: matched.shown.note, inert: true }
@@ -9964,14 +9959,14 @@ function questionsFor(m) {
     return { state: 'active', note, onWithdraw, answers: q.answers, busy: q.busy, error: q.error, draft: q.draft,
       onChange: () => { q.error = ''; },
       onDraft: (draft) => { q.draft = draft; q.error = ''; },
-      onDefer: (summary) => sendQuestionReply(m, spec, q, summary, 'defer', index),
-      onSubmit: (answers, summary) => sendQuestionReply(m, spec, q, summary, 'answer') };
+      onDefer: (summary, hadFocus) => sendQuestionReply(m, spec, q, summary, 'defer', index, hadFocus),
+      onSubmit: (answers, summary, hadFocus) => sendQuestionReply(m, spec, q, summary, 'answer', index, hadFocus) };
   };
 }
 
 // Answers go back as a reply to the question message, so reply_to marks the card answered after a
 // reload. In a group chat the reply @mentions the asking agent: replies route by mention there.
-async function sendQuestionReply(m, spec, q, summary, action, index) {
+async function sendQuestionReply(m, spec, q, summary, action, index, fromCardFocus) {
   if (q.busy) return;
   allowDisplayedThreadRead();
   const thread = S.conv, readLimit = thread?.mentionReadLimit;
@@ -9983,16 +9978,26 @@ async function sendQuestionReply(m, spec, q, summary, action, index) {
   const modes = (agent && agent.presence && agent.presence.modes) || ['queue'];
   if (!q.clientMsgId || q.lastBody !== body) q.clientMsgId = clientId();
   q.lastBody = body;
+  const cardSel = index != null
+    ? `.msg[data-msg-id="${CSS.escape(String(m.id))}"] .md-q[data-q-index="${CSS.escape(String(index))}"]` : null;
+  const aeCard = document.activeElement?.closest?.('.md-q');
+  const hadCardFocus = !!fromCardFocus || !!(aeCard && cardSel && aeCard.matches(cardSel));
   q.busy = action;
   q.error = '';
   let sent;
   try {
-    sent = await api('POST', `/api/v1/messages/${m.id}/reply`, { body, mode: modes.includes('queue') ? 'queue' : modes[0],
-      client_msg_id: q.clientMsgId, client_sent_at: now() });
+    const payload = { body, mode: modes.includes('queue') ? 'queue' : modes[0],
+      client_msg_id: q.clientMsgId, client_sent_at: now() };
+    if (action === 'answer' && index != null) payload.question_card_index = index;
+    sent = await api('POST', `/api/v1/messages/${m.id}/reply`, payload);
   } catch (e) {
     q.busy = false;
     q.error = `Not sent: ${e.status ? e.message : 'network error'}. ${action === 'defer' ? 'Your note is kept.' : 'Your answers are kept.'}`;
     renderMessages({});
+    if (hadCardFocus && cardSel && (!document.activeElement || document.activeElement === document.body)) {
+      const btn = document.querySelector(`${cardSel} [data-focus="${action === 'defer' ? 'defer:submit' : 'submit'}"]`);
+      if (btn && !btn.disabled) btn.focus({ preventScroll: true });
+    }
     throw e;
   }
   q.replyId = sent?.message?.id ?? null;
@@ -10150,6 +10155,7 @@ function draftCardConfig(message, spec, index, config) {
           return question.options.includes(pick) ? [pick] : [];
         });
       }
+      if (typeof stored?.answers?.$note === 'string') card.answers.$note = stored.answers.$note.slice(0, 500);
       if (typeof stored?.draft === 'string') card.draft = config.draft = stored.draft.slice(0, 500);
     } catch (_) {}
   }
@@ -14674,10 +14680,13 @@ document.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Tab' || ev.isComposing || ev.keyCode === 229) return;
   if (pgState && stepPgFocus(ev, $('project-guests-popover'))) return;
   const t = ev.target && ev.target.closest ? ev.target : null;
-  const action = B.tabAction({ mentionOpen: S.mention.open || !!(commentsUI && commentsUI.isMentionOpen()), inComposer: ev.target === $('compose-body'), shift: ev.shiftKey,
+  const mentionOpen = S.mention.open || !!(commentsUI && commentsUI.isMentionOpen());
+  const dialogOpen = anyDialogOpen() || !!(MOD.senate && MOD.senate.isPopoverOpen()) || !!(t && t.closest('#senator-form')) || !!(pinsUI && pinsUI.isOpen()) || !!pgState;
+  const qc = t && t.closest('.md-q.is-active');
+  if (qc && t !== qc && !mentionOpen && !dialogOpen && !ev.ctrlKey && !ev.metaKey && !ev.altKey) return;
+  const action = B.tabAction({ mentionOpen, inComposer: ev.target === $('compose-body'), shift: ev.shiftKey,
     typing: isTyping(t) || t?.matches('.guest-date-trigger'), inMenu: !!(t && t.closest('[role="menu"], [role="listbox"]')),
-    dialogOpen: anyDialogOpen() || !!(MOD.senate && MOD.senate.isPopoverOpen()) || !!(t && t.closest('#senator-form')) || !!(pinsUI && pinsUI.isOpen()) || !!pgState,
-    modifier: ev.ctrlKey || ev.metaKey || ev.altKey, modeSwitch: canTabSwitchMode() });
+    dialogOpen, modifier: ev.ctrlKey || ev.metaKey || ev.altKey, modeSwitch: canTabSwitchMode() });
   if (action === 'mention') return;
   ev.preventDefault();
   if (action === 'mode') { cycleComposeMode(ev.shiftKey ? -1 : 1); return; }

@@ -146,7 +146,9 @@ class Task366E2E(unittest.TestCase):
 
   def more(self, c, mid):
     self.click(c, self.card(mid) + ' .lw-tool[aria-label="More"]')
-    c.wait_for("!!document.querySelector('.lw-menu')", timeout=5)
+    c.wait_for("!!document.querySelector('.lw-menu .lw-menu-details-btn')", timeout=5)
+    c.eval("document.querySelector('.lw-menu .lw-menu-details-btn').click(), true")
+    c.wait_for("document.querySelector('.lw-menu .lw-menu-details-btn')?.getAttribute('aria-expanded') === 'true'", timeout=5)
     return c.eval("[...document.querySelectorAll('.lw-menu .ctx-item')].map((b) => b.textContent)")
 
   def menu_pick(self, c, label):
@@ -350,7 +352,7 @@ class Task366E2E(unittest.TestCase):
     self.assertTrue(by['Bob']['off'])
     self.assertEqual(by['Bob']['sel']['disabled'], True)
     self.assertEqual(by['Bob']['why'], "Widget edits are off for this guest's account.")
-    self.assertTrue(c.eval("document.querySelector('dialog.lw-dlg .lw-collab-everyone').checked"))
+    self.assertEqual(c.eval("document.querySelector('dialog.lw-dlg .lw-collab-everyone').getAttribute('aria-checked')"), 'true')
     self.assertTrue(c.eval("document.querySelector('dialog.lw-dlg .lw-dlg-foot .primary').disabled"))
     # Everyone off, Alice explicitly allowed; one atomic PUT of only what changed.
     c.eval("document.querySelector('dialog.lw-dlg .lw-collab-everyone').click(); true")
@@ -628,16 +630,16 @@ class Task366E2E(unittest.TestCase):
     self.more(c, mid)
     self.menu_pick(c, 'Collaborators…')
     self.owner.call('PUT', f'/api/v1/messages/{mid}/widget/collaborators', {'everyone': False})
-    c.wait_for("window.__collabGets >= 2 && document.querySelector('dialog.lw-dlg .lw-collab-everyone')?.checked === false", timeout=8)
+    c.wait_for("window.__collabGets >= 2 && document.querySelector('dialog.lw-dlg .lw-collab-everyone')?.getAttribute('aria-checked') === 'false'", timeout=8)
     time.sleep(3.0)                                # the slow first answer has arrived by now
-    self.assertFalse(c.eval("document.querySelector('dialog.lw-dlg .lw-collab-everyone').checked"))
+    self.assertEqual(c.eval("document.querySelector('dialog.lw-dlg .lw-collab-everyone').getAttribute('aria-checked')"), 'false')
     # An unsaved pick survives a newer baseline (another change lands meanwhile), and Save still sees it.
     alice = "[...document.querySelectorAll('dialog.lw-dlg .lw-collab-row')].find((r) => r.querySelector('.lw-collab-name').textContent === 'Alice').querySelector('select')"
     c.eval(f"(() => {{ const s = {alice}; s.value = 'deny'; s.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }})()")
     self.assertFalse(c.eval("document.querySelector('dialog.lw-dlg .lw-dlg-foot .primary').disabled"))
     n = c.eval('window.__collabGets')
     self.owner.call('PUT', f'/api/v1/messages/{mid}/widget/collaborators', {'everyone': True})
-    c.wait_for(f"window.__collabGets > {n} && document.querySelector('dialog.lw-dlg .lw-collab-everyone')?.checked === true", timeout=8)
+    c.wait_for(f"window.__collabGets > {n} && document.querySelector('dialog.lw-dlg .lw-collab-everyone')?.getAttribute('aria-checked') === 'true'", timeout=8)
     time.sleep(0.4)
     self.assertEqual(c.eval(f"{alice}.value"), 'deny')
     self.assertFalse(c.eval("document.querySelector('dialog.lw-dlg .lw-dlg-foot .primary').disabled"))
@@ -680,7 +682,7 @@ class Task366E2E(unittest.TestCase):
     n = c.eval('window.__collabGets')
     self.owner.call('PUT', f'/api/v1/messages/{mid}/widget/collaborators', {'everyone': False, 'collaborators': [
       {'principal_id': self.gid(), 'effect': 'deny'}, {'principal_id': bob, 'effect': 'deny'}]})
-    c.wait_for(f"window.__collabGets > {n} && {every}.checked === false && {row('Alice')}.value === 'deny'", timeout=8)
+    c.wait_for(f"window.__collabGets > {n} && {every}.getAttribute('aria-checked') === 'false' && {row('Alice')}.value === 'deny'", timeout=8)
     self.assertEqual(c.eval(f"{row('Bob')}.value"), 'deny')
     self.assertTrue(c.eval(save_off))
     # The other admin clears Bob again: the spent Deny does not come back.

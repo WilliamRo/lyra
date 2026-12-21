@@ -444,11 +444,18 @@ class Task387AtriumIconsE2E(unittest.TestCase):
         const tile = ov.querySelector('.atrium-tile.is-overflow');
         const tr = tile.getBoundingClientRect();
         const cr = ov.getBoundingClientRect();
+        const minis = Array.from(tile.querySelectorAll('.atrium-mini'));
         return {
           count: cells.length,
           hasOverflowAttr: ov.getAttribute('data-at-overflow'),
           hasDoneInBar: !!document.querySelector('#atrium-bar .atrium-done'),
           hasCollectionSvg: !!tile.querySelector('svg.atrium-glyph.is-drawer'),
+          hasPreviewCls: tile.classList.contains('is-folder') && tile.classList.contains('is-preview'),
+          miniCount: minis.length,
+          filledCount: tile.querySelectorAll('.atrium-mini:not(.is-ghost)').length,
+          ghostCount: tile.querySelectorAll('.atrium-mini.is-ghost').length,
+          miniSvgCount: tile.querySelectorAll('.atrium-mini svg').length,
+          minMiniSize: minis.length ? Math.min(...minis.map((m) => Math.min(m.getBoundingClientRect().width, m.getBoundingClientRect().height))) : 0,
           cw: cr.width, ch: cr.height, tw: tr.width, th: tr.height,
           docOverflow: document.documentElement.scrollWidth - window.innerWidth,
           tbOverflow: tb.scrollWidth - tb.clientWidth,
@@ -457,7 +464,11 @@ class Task387AtriumIconsE2E(unittest.TestCase):
       self.assertEqual(info['count'], 1, f'{vw}px: {info}')
       self.assertEqual(info['hasOverflowAttr'], '1', f'{vw}px: {info}')
       self.assertFalse(info['hasDoneInBar'], f'{vw}px: {info}')
-      self.assertTrue(info['hasCollectionSvg'], f'{vw}px: {info}')
+      self.assertFalse(info['hasCollectionSvg'], f'{vw}px: {info}')
+      self.assertTrue(info['hasPreviewCls'], f'{vw}px: {info}')
+      self.assertEqual((info['miniCount'], info['filledCount'], info['ghostCount']), (4, 3, 1), f'{vw}px: {info}')
+      self.assertEqual(info['miniSvgCount'], 0, f'{vw}px: {info}')
+      self.assertGreaterEqual(info['minMiniSize'], 8.0, f'{vw}px: {info}')
       self.assertAlmostEqual(info['cw'], 44.0, delta=0.5, msg=info)
       self.assertAlmostEqual(info['ch'], 44.0, delta=0.5, msg=info)
       self.assertAlmostEqual(info['tw'], 34.0, delta=0.5, msg=info)
@@ -498,6 +509,7 @@ class Task387AtriumIconsE2E(unittest.TestCase):
           count: bar.querySelectorAll('.atrium-cell').length,
           hasOv: !!ov,
           hasDrawerSvg: !!(ov && ov.querySelector('svg.atrium-glyph.is-drawer')),
+          hasPreview: !!(ov && ov.querySelector('.atrium-tile.is-overflow.is-preview')),
           barRight: Math.round(bar.getBoundingClientRect().right),
           qsLeft: Math.round(qs.getBoundingClientRect().left),
           tbOverflow: tb.scrollWidth - tb.clientWidth,
@@ -506,6 +518,7 @@ class Task387AtriumIconsE2E(unittest.TestCase):
       })()""")
       self.assertLessEqual(mw['count'], 2, f'{vw}px coarse: {mw}')
       self.assertFalse(mw['hasDrawerSvg'], f'{vw}px coarse must not render compact drawer SVG: {mw}')
+      self.assertFalse(mw['hasPreview'], f'{vw}px coarse must not render compact 2x2 preview: {mw}')
       self.assertLessEqual(mw['barRight'], mw['qsLeft'] + 2, mw)
       self.assertLessEqual(mw['tbOverflow'], 1, mw)
       self.assertLessEqual(mw['docOverflow'], 1, mw)
@@ -877,12 +890,19 @@ class Task387AtriumIconsE2E(unittest.TestCase):
         c.wait_for('!document.getElementById("atrium-drawer-sheet")', timeout=5)
     c.send('Emulation.setDeviceMetricsOverride', {'width': 390, 'height': 844, 'deviceScaleFactor': 1, 'mobile': True})
     time.sleep(0.15)
-    light_fills = c.eval("""['is-tl','is-tr','is-bl','is-br'].map(cls => getComputedStyle(document.querySelector('#atrium-bar svg.is-drawer .' + cls)).fill)""")
-    self.assertEqual(light_fills, ['rgb(69, 122, 224)', 'rgb(215, 111, 69)', 'rgb(57, 147, 88)', 'rgb(123, 106, 218)'], light_fills)
+    light_preview = c.eval("""(() => {
+      const t = document.querySelector('#atrium-bar .atrium-tile.is-overflow.is-folder.is-preview');
+      return {
+        bg: getComputedStyle(t).backgroundColor,
+        minis: t.querySelectorAll('.atrium-mini').length,
+        filled: t.querySelectorAll('.atrium-mini:not(.is-ghost)').length,
+        ghosts: t.querySelectorAll('.atrium-mini.is-ghost').length,
+        hasDrawerSvg: !!t.querySelector('svg.atrium-glyph.is-drawer'),
+      };
+    })()""")
+    self.assertEqual(light_preview, {'bg': 'rgba(255, 255, 255, 0.66)', 'minis': 4, 'filled': 4, 'ghosts': 0, 'hasDrawerSvg': False}, light_preview)
     c.eval('document.documentElement.dataset.theme = "dark"')
-    c.wait_for('getComputedStyle(document.querySelector("#atrium-bar svg.is-drawer .is-tl")).fill === "rgb(92, 142, 237)"', timeout=3)
-    dark_fills = c.eval("""['is-tl','is-tr','is-bl','is-br'].map(cls => getComputedStyle(document.querySelector('#atrium-bar svg.is-drawer .' + cls)).fill)""")
-    self.assertEqual(dark_fills, ['rgb(92, 142, 237)', 'rgb(224, 125, 85)', 'rgb(84, 165, 109)', 'rgb(140, 127, 232)'], dark_fills)
+    c.wait_for('getComputedStyle(document.querySelector("#atrium-bar .atrium-tile.is-overflow.is-folder.is-preview")).backgroundColor === "rgba(255, 255, 255, 0.09)"', timeout=3)
     c.eval('document.documentElement.dataset.theme = "light"')
 
     # Deduplicate same mid across folder child + temp runtime list; verify minimized-only hollow dot + aria-label.
@@ -1097,6 +1117,7 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     r640 = c.eval("""({
       controls: document.querySelector('#atrium-bar [data-at-overflow]')?.getAttribute('aria-controls') || null,
       hasDrawerSvg: !!document.querySelector('#atrium-bar svg.atrium-glyph.is-drawer'),
+      hasPreview: !!document.querySelector('#atrium-bar .atrium-tile.is-overflow.is-preview'),
       sheetLock: document.documentElement.classList.contains('atrium-sheet-open'),
       bodyOv: getComputedStyle(document.body).overflow,
       actTag: document.activeElement?.tagName,
@@ -1104,6 +1125,7 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     })""")
     self.assertIsNone(r640['controls'], r640)
     self.assertFalse(r640['hasDrawerSvg'], r640)
+    self.assertFalse(r640['hasPreview'], r640)
     self.assertFalse(r640['sheetLock'], r640)
     self.assertNotEqual(r640['bodyOv'], 'hidden', r640)
     self.assertNotEqual(r640['actTag'], 'BODY', r640)
@@ -1133,6 +1155,7 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     c768 = self._open_page(768, 1024, theme='light', coarse=True)
     c768.wait_for('!!document.querySelector("#atrium-bar [data-at-overflow]")', timeout=12)
     self.assertFalse(c768.eval('!!document.querySelector("#atrium-bar svg.atrium-glyph.is-drawer")'))
+    self.assertFalse(c768.eval('!!document.querySelector("#atrium-bar .atrium-tile.is-overflow.is-preview")'))
     c768.eval('document.querySelector("#atrium-bar [data-at-overflow]").click()')
     c768.wait_for('!!document.querySelector(".atrium-pop.is-overflow")', timeout=6)
     self.assertIsNone(c768.eval('document.getElementById("atrium-drawer-sheet")'))

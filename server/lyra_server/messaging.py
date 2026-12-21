@@ -146,18 +146,31 @@ def _check_guest_card_reply(source, answer, handle):
   if not cards:
     return  # A reference to the syntax in prose or a literal code sample is not a card.
   if len(cards) > 1:
-    def plain(text):
-      return re.sub(r'\\(.)', r'\1', text).strip().rstrip(':').casefold()
-    heading = re.match(r'\s*(?:@\S+\s+)?\*\*Answers(?:\s*:\s*(.*?))?\*\*', answer, re.I)
-    title = plain(heading.group(1) or '') if heading else None
-    labels = {plain(m[1]) for m in re.finditer(r'^\s*-\s+\*\*(.+?)\*\*', answer, re.M)}
-    def matches(card):
-      card_title = card.get('title', '')
-      questions = card.get('questions')
-      return ((isinstance(card_title, str) and title == plain(card_title) and (title or not labels)) or
-              (isinstance(questions, list) and any(isinstance(q, dict) and isinstance(q.get('label'), str)
-                and plain(q['label']) in labels for q in questions)))
-    cards = [card for card in cards if matches(card)]
+    from .questions import _answers_match_kind, parse_question_spec
+    scored = []
+    for card in cards:
+      try:
+        spec = parse_question_spec(json.dumps(card, allow_nan=False))
+      except (TypeError, ValueError):
+        spec = None
+      if spec:
+        scored.append((card, _answers_match_kind(spec, answer)))
+    best = max((score for _, score in scored), default=0)
+    if best:
+      cards = [card for card, score in scored if score == best]
+    else:
+      def plain(text):
+        return re.sub(r'\\(.)', r'\1', text).strip().rstrip(':').casefold()
+      heading = re.match(r'\s*(?:@\S+\s+)?\*\*Answers(?:\s*:\s*(.*?))?\*\*', answer, re.I)
+      title = plain(heading.group(1) or '') if heading else None
+      labels = {plain(m[1]) for m in re.finditer(r'^\s*-\s+\*\*(.+?)\*\*', answer, re.M)}
+      def matches(card):
+        card_title = card.get('title', '')
+        questions = card.get('questions')
+        return ((isinstance(card_title, str) and title == plain(card_title) and (title or not labels)) or
+                (isinstance(questions, list) and any(isinstance(q, dict) and isinstance(q.get('label'), str)
+                  and plain(q['label']) in labels for q in questions)))
+      cards = [card for card in cards if matches(card)]
   if not cards or not all(_allows_guest_answer(card.get('can_answer'), handle) for card in cards):
     raise ApiError(403, 'question_card_forbidden', 'this guest cannot answer the card')
 
@@ -739,7 +752,8 @@ class MessagingMixin:
 
   def send(self, sender, to=None, body=None, mode=None, client_msg_id=None, reply_to_id=None,
            attachment_ids=None, client_sent_at=None, conversation_id=None, *, steer_target_id=None,
-           awaiting_owner=False, hook_fallback=False, legatus_transport=False, compact=None):
+           awaiting_owner=False, hook_fallback=False, legatus_transport=False, compact=None,
+           question_card_index=None):
     """Sender always comes from the credential, never from the request body."""
     with self.db.tx() as c:
       res = self._send_in_tx(
@@ -747,7 +761,7 @@ class MessagingMixin:
         reply_to_id=reply_to_id, attachment_ids=attachment_ids,
         client_sent_at=client_sent_at, conversation_id=conversation_id,
         steer_target_id=steer_target_id, awaiting_owner=awaiting_owner, hook_fallback=hook_fallback,
-        legatus_transport=legatus_transport, compact=compact,
+        legatus_transport=legatus_transport, compact=compact, question_card_index=question_card_index,
       )
     return self._finish_send(res)
 
@@ -881,9 +895,11 @@ class MessagingMixin:
                   conv=None, recipient=None, comment_thread_id=None, comment_op=None,
                   comment_target_override=None, parent_msg=None, thread_row=None, now=None,
                   steer_target_id=None, awaiting_owner=False, hook_fallback=False, legatus_transport=False,
-                  source='human', explicit_targets=None, compact=None):
+                  source='human', explicit_targets=None, compact=None, question_card_index=None):
     compact_norm = _parse_compact_input(compact, sender, comment_thread_id=comment_thread_id)
     body = str(body or '')
+    if question_card_index is not None and (type(question_card_index) is not int or question_card_index < 0):
+      raise ApiError(422, 'invalid_question_card_index', 'question_card_index must be a non-negative integer')
     ids = self.validate_attachment_ids(attachment_ids)
     if not body.strip() and not ids:
       raise ApiError(422, 'empty_body', 'message body is empty')
@@ -1044,6 +1060,10 @@ class MessagingMixin:
             raise ApiError(409, 'client_msg_id_conflict',
                            'client_msg_id already used with different message content')
           return {'message': self.message_view(dup['id'], c=c, viewer=sender), 'duplicate': True, 'to_owner': True}
+      if question_card_index is not None:
+        if orig is None or comment_thread_id is not None:
+          raise ApiError(422, 'invalid_question_card_index', 'question_card_index requires a top-level reply to a question card')
+        self._check_question_card_target(orig['id'], sender, body, question_card_index)
       if group_chat and contains_group_dump(body):
         raise ApiError(422, 'dump_in_group_chat', GROUP_DUMP_HINT)
       if len(body) > self.settings.max_message_chars:
@@ -1312,11 +1332,12 @@ class MessagingMixin:
               'notify_steer_targets': notify_steer_targets, 'steer': steer_row_out}
 
   def reply(self, sender, message_id, body, mode=None, client_msg_id=None, attachment_ids=None,
-            client_sent_at=None, *, awaiting_owner=False, hook_fallback=False, legatus_transport=True, compact=None):
+            client_sent_at=None, *, awaiting_owner=False, hook_fallback=False, legatus_transport=True, compact=None,
+            question_card_index=None):
     return self.send(sender, None, body, mode=mode, client_msg_id=client_msg_id,
                      reply_to_id=int(message_id), attachment_ids=attachment_ids,
                      client_sent_at=client_sent_at, awaiting_owner=awaiting_owner, hook_fallback=hook_fallback,
-                     legatus_transport=legatus_transport, compact=compact)
+                     legatus_transport=legatus_transport, compact=compact, question_card_index=question_card_index)
 
   def _close_conversation_progress(self, c, pid, conv_id, comment_thread_id, now, *, up_to_id=None):
     bound_msg = ' AND m.id<=?' if up_to_id is not None else ''

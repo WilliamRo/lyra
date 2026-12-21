@@ -1924,7 +1924,7 @@ class WiredBoardTests(unittest.TestCase):
         c.send('Emulation.setEmulatedMedia', {'features':[{'name':'prefers-color-scheme','value':theme}]})
         c.wait_for(f"effectiveTheme() === '{theme}'")
         self.assertEqual(c.eval("""[...document.querySelectorAll('.topbar > button')]
-          .filter(b=>b.getClientRects().length).map(b=>b.id)"""), ['qs-open','fav-open','themeToggle','guest-identity'])
+          .filter(b=>b.getClientRects().length).map(b=>b.id)"""), ['qs-open','themeToggle','guest-identity'])
         self.assertEqual(c.eval("""[document.querySelector('.topbar .wordmark').textContent,
           $('live').getAttribute('role'), $('live').textContent, $('live').offsetWidth]"""), ['Lyra','status','live',1])
         self.assertTrue(c.eval("""(() => {
@@ -1993,12 +1993,12 @@ class WiredBoardTests(unittest.TestCase):
             const h = el => Math.round(el.getBoundingClientRect().height);
             const fh = el => Math.round(parseFloat(getComputedStyle(el, '::before').height) || 0);
             const tabs = [...document.querySelectorAll('.topbar .tab')].filter(t => getComputedStyle(t).display !== 'none');
-            const ctls = ['#qs-open', '#fav-open', '#themeToggle', '#guest-identity'].map(s => document.querySelector(s));
+            const ctls = ['#qs-open', '#themeToggle', '#guest-identity'].map(s => document.querySelector(s));
             const convRow = document.querySelector('.conv-row .conv-main');
             return {
               tabs: tabs.map(h), tabFaces: tabs.map(fh),
               ctls: ctls.map(h),
-              ctlFaces: [fh(ctls[0]), fh(ctls[1]), Math.round(ctls[2].querySelector('.tt-track').getBoundingClientRect().height), fh(ctls[3])],
+              ctlFaces: [fh(ctls[0]), Math.round(ctls[1].querySelector('.tt-track').getBoundingClientRect().height), fh(ctls[2])],
               convRowH: convRow ? convRow.getBoundingClientRect().height : 0,
               overflow: document.documentElement.scrollWidth - innerWidth,
             };
@@ -2007,8 +2007,8 @@ class WiredBoardTests(unittest.TestCase):
           self.assertGreaterEqual(len(top['tabs']), 5)
           self.assertTrue(all(hh == 44 for hh in top['tabs']), top['tabs'])
           self.assertTrue(all(hh == 34 for hh in top['tabFaces']), top['tabFaces'])
-          self.assertEqual(top['ctls'], [44, 44, 44, 44])
-          self.assertEqual(top['ctlFaces'], [34, 34, 30, 34])
+          self.assertEqual(top['ctls'], [44, 44, 44])
+          self.assertEqual(top['ctlFaces'], [34, 30, 34])
           self.assertGreaterEqual(top['convRowH'], 44)
           # 2. Thread view: #compose-send (44px outer / 34px face), .mode-seg .seg-btn (44px outer / 30px face),
           #    header tools (44px outer / 34px face), and tapped .msg-tools (.msg-tool + .msg-tools .fav-btn = 34x34px).
@@ -2392,7 +2392,7 @@ class WiredBoardTests(unittest.TestCase):
           self.assertNotIn('av-name', c.eval("editorFocus"))
           self.press_tab(c)
           self.assertEqual(c.eval("document.activeElement.id"), 'av-account-title')
-          for field in ('av-account-close', 'av-profile'):
+          for field in ('av-account-close', 'av-profile', 'fav-open'):
             self.board_key(c,'ArrowDown',40)
             self.assertEqual(c.eval("document.activeElement.id"), field)
           if guest:
@@ -2774,6 +2774,8 @@ class WiredBoardTests(unittest.TestCase):
                 "{bubbles:true,cancelable:true})),true")
     self.board_click(chrome, '#msg-menu [data-act=favorite]')
     chrome.wait_for("document.querySelector('.fav-count').textContent==='3'")
+    self.board_click(chrome, '#guest-identity')
+    chrome.wait_for("$('avatar-dialog').open && !$('fav-open').hidden")
     self.board_click(chrome, '#fav-open')
     chrome.wait_for("document.querySelectorAll('#fav-dialog .fav-row').length===3")
     # An unstarred row remains available for Undo until its underlying grant goes away.
@@ -3833,8 +3835,12 @@ class WiredBoardTests(unittest.TestCase):
             self.board.owner.call('DELETE',f"/api/v1/favorites/{f['item_type']}/{f['item_id']}")
           browser.send('Emulation.setEmulatedMedia', {'features':[{'name':'prefers-color-scheme','value':theme}]})
           qa_shots._start(browser,self.proxy.base)
+          def open_fav():
+            click('#guest-identity')
+            browser.wait_for("$('avatar-dialog').open && !$('fav-open').hidden")
+            click('#fav-open')
           browser.eval("__qa.tab('projects')")
-          click('#fav-open')
+          open_fav()
           browser.wait_for("document.querySelector('#fav-empty').textContent==='Nothing starred yet.'")
           for kind, expected in [('all','Nothing starred yet.'),('project','No starred projects yet. Star one from its card.'),
                                   ('task','No starred tasks yet. Star one from its row.'),('message','No starred messages yet. Star one from its actions row.')]:
@@ -3843,7 +3849,7 @@ class WiredBoardTests(unittest.TestCase):
             capture('empty-'+kind)
           self.assertTrue(browser.eval("document.querySelector('#fav-dialog').scrollWidth<=document.querySelector('#fav-dialog').clientWidth"))
           self.raw(browser,'Escape','Escape',27)
-          browser.wait_for("document.activeElement.id==='fav-open'")
+          browser.wait_for("document.activeElement.id==='guest-identity'")
           project = browser.eval("S.board.projects.find(p=>p.tasks.length).id")
           card = f'.proj-card[data-project-id="{project}"]'
           click(card+' > .fav-btn')
@@ -3882,7 +3888,7 @@ class WiredBoardTests(unittest.TestCase):
           # The count comes from /board, but the message subtitle uses /conversations.
           browser.wait_for("document.querySelector('#fav-open .fav-count')?.textContent==='3' && "
                            f"S.convs.some(c => c.id === {self.board.history['conv']})")
-          click('#fav-open')
+          open_fav()
           browser.wait_for("document.querySelectorAll('.fav-row').length===3")
           subtitle = browser.eval("document.querySelector('.fav-row[data-type=message] .fav-sub').textContent")
           self.assertTrue(subtitle.startswith('Kimi, '),subtitle)
@@ -3892,14 +3898,14 @@ class WiredBoardTests(unittest.TestCase):
             click('[data-filter="'+kind+'"][role=radio]')
             self.assertEqual(browser.eval("[...document.querySelectorAll('.fav-row')].map(n=>n.dataset.type)"),[kind])
             click('.fav-row .fav-main')
-            browser.wait_for("!document.querySelector('#fav-dialog').open && document.activeElement.id==='fav-open'")
+            browser.wait_for("!document.querySelector('#fav-dialog').open && document.activeElement !== document.body && document.activeElement.id !== 'fav-open'")
             if kind=='project':
               self.assertEqual(browser.eval('S.view.activeProjectId'),project)
             else:
               target = task_row if kind=='task' else msg
               browser.wait_for(f"document.querySelector({json.dumps(target)})?.classList.contains('is-jump-target')")
             if kind!='message':
-              click('#fav-open')
+              open_fav()
               browser.wait_for("document.querySelectorAll('.fav-row').length===3")
           self.assertLessEqual(browser.eval('document.documentElement.scrollWidth'),width)
           self.assertEqual(browser.console_problems(),[])
@@ -13937,6 +13943,8 @@ class WiredBoardTests(unittest.TestCase):
         c.wait_for("!$('avatar-dialog').open")
 
         # Favorites dialog (full-width <= 390px sheet) stays symmetrically centered with zero overflow.
+        self.board_click(c, '#guest-identity')
+        c.wait_for("$('avatar-dialog').open && !$('fav-open').hidden")
         self.board_click(c, '#fav-open')
         c.wait_for("$('fav-dialog').open")
         assert_centered(c, 'fav-dialog', min_gap=0)
@@ -18210,6 +18218,8 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for("$('unread-menu').hidden", timeout=3)
 
     # 3. Favorites spot-check (<= 10 per page + #fav-pager) + B5 live sync focus preservation.
+    self.board_click(c, '#guest-identity')
+    c.wait_for("$('avatar-dialog').open && !$('fav-open').hidden")
     self.board_click(c, '#fav-open')
     c.wait_for("$('fav-dialog').open && !$('fav-pager').hidden", timeout=4)
     self.assertLessEqual(c.eval("document.querySelectorAll('#fav-list > *').length"), 10)
@@ -22011,6 +22021,8 @@ class WiredBoardTests(unittest.TestCase):
     cg.wait_for(f"S.msgsConvId === {g_proj_cid}", timeout=6)
     cg.eval(f"openConv({extra_p['conversation_id']}, {{user:true}})")
     cg.wait_for(f"S.msgsConvId === {extra_p['conversation_id']} && S.cache.has({g_proj_cid})", timeout=6)
+    self.board_click(cg, '#guest-identity')
+    cg.wait_for("$('avatar-dialog').open && !$('fav-open').hidden", timeout=6)
     self.board_click(cg, '#fav-open')
     cg.wait_for("document.querySelectorAll('#fav-dialog .fav-row').length === 2", timeout=6)
     self.board_click(cg, f'#fav-list [data-fav-row="project:{g_proj}"] .fav-btn')

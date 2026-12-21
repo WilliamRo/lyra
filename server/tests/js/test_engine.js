@@ -1079,6 +1079,88 @@
     assert.deep(types(blocks), ['paragraph', 'list'], 'the summary renders as a heading line and a list');
   });
 
+  test('question cards: built-in Additional notes parity, clipping, Q_MAX and dedup matrix (Task #407)', function () {
+    var spec = M.parseQuestions(JSON.stringify({ title: 'Rollout', questions: [
+      { id: 'slot', label: 'Which slot?', type: 'choice', options: ['AM', 'PM'] }
+    ] }));
+    var a = M.initialAnswers(spec);
+    assert.eq(Object.prototype.hasOwnProperty.call(a, '$note'), false, 'initialAnswers omits $note');
+    a.slot.picks = ['PM'];
+    assert.eq(M.formatAnswers(spec, a), '**Answers: Rollout**\n- **Which slot?** PM', 'blank note unchanged');
+    assert.deep(M.readAnswers(spec, M.formatAnswers(spec, a)), { slot: 'PM' }, 'readAnswers omits absent $note');
+
+    a.$note = '   Keep  \n  canary   ' + 'x'.repeat(520);
+    var expectedNote = ('Keep canary ' + 'x'.repeat(520)).slice(0, 500);
+    var md = M.formatAnswers(spec, a);
+    assert.eq(md, '**Answers: Rollout**\n- **Which slot?** PM\n- **Additional notes:** ' + expectedNote);
+    assert.deep(M.readAnswers(spec, '@asker ' + md), { slot: 'PM', $note: expectedNote });
+    assert.deep(M.readAnswers(spec, '**Answers: Rollout**\n- **Which slot?** PM\n- **Additional notes:** _No answer_'),
+      { slot: 'PM', $note: '_No answer_' }, 'literal _No answer_ preserved in $note');
+    assert.deep(M.readAnswers(spec, '**Answers: Rollout**\n- **Which slot?** PM\n- **Additional notes:** '),
+      { slot: 'PM' }, 'blank trailing note omits $note');
+
+    var twelve = M.parseQuestions(JSON.stringify({ title: 'Max', questions: Array.from({ length: 12 }, function (_, i) {
+      return { id: 'q' + (i + 1), label: 'Item ' + (i + 1) };
+    }) }));
+    var twelveAns = M.initialAnswers(twelve);
+    twelveAns.q1.text = 'one';
+    twelveAns.$note = 'Final check';
+    var twelveMd = M.formatAnswers(twelve, twelveAns);
+    assert.eq(twelveMd.split('\n').length, 14, 'heading + 12 answers + notes line');
+    assert.eq(M.readAnswers(twelve, twelveMd).$note, 'Final check');
+
+    var exactSet = ['note', 'notes', 'remark', 'remarks', 'additional note', 'additional notes',
+      'additional remark', 'additional remarks', 'additional notes or preferences',
+      'any notes', 'anything else', 'anything to add', 'other comments',
+      '\u5907\u6ce8', '\u8865\u5145', '\u8865\u5145\u8bf4\u660e', '\u5176\u4ed6\u8865\u5145',
+      '\u8865\u5145\u610f\u89c1', '\u5176\u4ed6\u610f\u89c1', '\u9644\u6ce8'];
+    exactSet.concat(['5. \u8865\u5145\u8bf4\u660e\uff08\u9009\u586b\uff09', '5\u3001\u8865\u5145\u8bf4\u660e\uff08\u53ef\u9009\uff09\u3002', 'Additional notes or preferences (optional)',
+      'Anything else?', 'Notes', 'REMARKS:']).forEach(function (label) {
+      var s = M.parseQuestions(JSON.stringify({ questions: [{ id: 'pick', label: 'Pick?' }, { id: 'r', label: label }] }));
+      assert.eq(M.hasNotesQuestion(s), true, 'dedup positive: ' + label);
+      var ans = M.initialAnswers(s);
+      ans.$note = 'ignored';
+      assert.eq(M.formatAnswers(s, ans).indexOf('Additional notes:**'), -1, 'dedup suppresses $note emit: ' + label);
+    });
+
+    ['Note for the changelog.', 'Release notes summary', 'Notes_for_me'].forEach(function (label) {
+      var s = M.parseQuestions(JSON.stringify({ questions: [{ id: 'x', label: label }] }));
+      assert.eq(M.hasNotesQuestion(s), false, 'dedup false-positive guard: ' + label);
+    });
+    assert.eq(M.hasNotesQuestion(M.parseQuestions(JSON.stringify({ questions: [{ id: 'remark', label: 'Deployment target' }] }))), false, 'no id-only match');
+    assert.eq(M.hasNotesQuestion(M.parseQuestions(JSON.stringify({ questions: [{ id: 'n', label: 'Additional notes', required: true }] }))), false, 'required never dedups');
+    assert.eq(M.hasNotesQuestion(M.parseQuestions(JSON.stringify({ questions: [{ id: 'n', label: 'Notes', type: 'choice', options: ['None'] }] }))), false, 'non-text never dedups');
+    assert.eq(M.hasNotesQuestion(M.parseQuestions(JSON.stringify({ questions: [{ id: 'n', label: 'Notes' }, { id: 'p', label: 'Target?' }] }))), false, 'non-last never dedups');
+
+    // Sibling-card still-open tie-break in board.js:firstQuestionReply (no closed_card_indices).
+    var owner = { id: 1, kind: 'owner' };
+    ['Same', ''].forEach(function (title) {
+      var heading = title ? '**Answers: ' + title + '**' : '**Answers**';
+      var s0 = M.parseQuestions(JSON.stringify({ title: title, questions: [{ id: 'q1', label: 'Q1' }] }));
+      var s1 = M.parseQuestions(JSON.stringify({ title: title, questions: [{ id: 'q1', label: 'Q1' }, { id: 'n', label: 'Additional notes' }] }));
+      var card = { id: 100 };
+      var r1 = { id: 101, sender: owner, reply_to: card, body: heading + '\n- **Q1:** A\n- **Additional notes:** hi' };
+      var r2 = { id: 102, sender: owner, reply_to: card, body: heading + '\n- **Q1:** B\n- **Additional notes:** for 0' };
+      assert.eq(LB.firstQuestionReply(card, [r1], 1, s0, M.readQuestionReply, 0, null, [s0, s1]), null, title + ' r1 skips card 0');
+      assert.eq(LB.firstQuestionReply(card, [r1], 1, s1, M.readQuestionReply, 1, null, [s0, s1]).reply.id, 101, title + ' r1 matches exact card 1');
+      assert.eq(LB.firstQuestionReply(card, [r1, r2], 1, s0, M.readQuestionReply, 0, null, [s0, s1]).reply.id, 102, title + ' r2 closes still-open card 0');
+      assert.eq(LB.firstQuestionReply(card, [r1, r2], 1, s1, M.readQuestionReply, 1, null, [s0, s1]).reply.id, 101, title + ' card 1 keeps r1');
+
+      // Reversed with card 0 superseded: open card 1 matches via +1 notes.
+      var revCard = { id: 200, question_states: { 0: 'superseded' } };
+      var rr1 = { id: 201, sender: owner, reply_to: revCard, body: heading + '\n- **Q1:** A\n- **Additional notes:** hi' };
+      assert.eq(LB.firstQuestionReply(revCard, [rr1], 1, s0, M.readQuestionReply, 1, null, [s1, s0]).reply.id, 201, title + ' superseded card 0 does not steal');
+    });
+
+    // Single matching sibling with trailing Additional notes matches unambiguously.
+    var u0 = M.parseQuestions(JSON.stringify({ questions: [{ id: 'q1', label: 'Q1' }] }));
+    var u1 = M.parseQuestions(JSON.stringify({ questions: [{ id: 'q2', label: 'Q2' }] }));
+    var uCard = { id: 300 };
+    var ur1 = { id: 301, sender: owner, reply_to: uCard, body: '**Answers**\n- **Q1:** A\n- **Additional notes:** note' };
+    assert.eq(LB.firstQuestionReply(uCard, [ur1], 1, u0, M.readQuestionReply, 0, null, [u0, u1]).reply.id, 301, 'single sibling +1 matches');
+    assert.eq(LB.firstQuestionReply(uCard, [ur1], 1, u1, M.readQuestionReply, 1, null, [u0, u1]), null, 'non-matching sibling stays null');
+  });
+
   test('board: project and task chats group, page and count for the owner', function () {
     var convs = [
       { id: 1, kind: 'owner_agent', unread_count: 1, last: { created_at: 10 } },

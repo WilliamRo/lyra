@@ -112,10 +112,10 @@ const [accountContent, editHeader] = $('av-phone-layout').content.children;
 function mountPhoneAvatar(phone) {
   const form = $('avatar-form'), account = $('av-account');
   if (phone === (account.parentElement === $('avatar-dialog'))) return;
-  const desktop = $('av-desktop-notify'), group = $('av-group-mentions'), exit = $('av-signout'), apiBtn = $('av-guest-api');
+  const desktop = $('av-desktop-notify'), group = $('av-group-mentions'), exit = $('av-signout'), apiBtn = $('av-guest-api'), fav = $('fav-open');
   if (phone) {
     accountContent.querySelector('#av-notify-rows').prepend(group, desktop);
-    accountContent.querySelector('#av-profile').after(apiBtn);
+    accountContent.querySelector('#av-profile').after(fav, apiBtn);
     accountContent.querySelector('#av-exit-group').append(exit);
     account.append(accountContent);
     form.before(account, editHeader);
@@ -128,7 +128,7 @@ function mountPhoneAvatar(phone) {
     account.append(exit);
     accountContent.remove();
     editHeader.remove();
-    form.querySelector('.av-preview').after(apiBtn, account);
+    form.querySelector('.av-preview').after(fav, apiBtn, account);
   }
 }
 
@@ -161,6 +161,7 @@ function syncAvatarLayout() {
   }
   form.hidden = overview;
   $('av-account').hidden = !overview;
+  $('fav-open').hidden = !(selfView && overview && AV.target);
   $('av-guest-api').hidden = !(AV.kind === 'self' && !!AV.target && isGuest());
   dialog.setAttribute('aria-labelledby', selfView ? (overview ? 'av-account-title' : 'av-edit-title') : title.id);
   if (!selfView) { delete dialog.dataset.view; return; }

@@ -394,4 +394,162 @@ check('computePopoverScrollTop reveals controls within sheet bounds without over
   assert.strictEqual(A.computePopoverScrollTop(120, 300, 100, 500, 140, 230, 160, false, 8), 92);
 });
 
+check('remoteAutoIconSeed matches atrium.py and filterCreateFolderPeers isolates local vs remote IDs and roles', () => {
+  const cases = [
+    [1, 42, 'Partner Poll'],
+    [7, 42, 'Lab Report'],
+    [12, 999, 'Unknown Remote App'],
+  ];
+  const py = resolvePython(
+    'import json, sys; sys.path.insert(0, "server"); from lyra_server import atrium as m; ' +
+    'cases = json.loads(sys.argv[1]); ' +
+    'print(json.dumps([[m._remote_auto_icon_seed(oid, mid), m.resolve_auto_icon_ref(m._remote_auto_icon_seed(oid, mid), t)] for oid, mid, t in cases]))',
+    [JSON.stringify(cases)],
+  );
+  const expected = JSON.parse(py);
+  for (let i = 0; i < cases.length; i++) {
+    const [oid, mid, title] = cases[i];
+    const seed = A.remoteAutoIconSeed(oid, mid);
+    assert.strictEqual(seed, expected[i][0], 'seed mismatch for ' + oid + ':' + mid);
+    assert.strictEqual(A.resolveAutoIcon(seed, title).ref, expected[i][1], 'remote auto icon mismatch for ' + title);
+  }
+
+  const localItem1 = { id: 1, folder_id: null, locked: false, pinned_by: 1, widget: {} };
+  const remoteItem1 = { id: 1, remote: true, saved_guest_org_id: 7, remote_message_id: 42, folder_id: null, locked: false, pinned_by: 1 };
+  const remoteItem2 = { id: 2, remote: true, saved_guest_org_id: 8, remote_message_id: 42, folder_id: null, locked: true, pinned_by: 1 };
+  const all = [localItem1, remoteItem1, remoteItem2];
+  const ownerPeersFromLocal = A.filterCreateFolderPeers(all, localItem1, 'owner', 1, () => null);
+  assert.strictEqual(ownerPeersFromLocal.length, 2, 'Owner sees remote items even when numeric id collides with local #1');
+  const ownerPeersFromRemote = A.filterCreateFolderPeers(all, remoteItem1, 'owner', 1, () => null);
+  assert.ok(ownerPeersFromRemote.includes(localItem1), 'Owner remote peer list retains local #1');
+  assert.ok(!ownerPeersFromRemote.includes(remoteItem1), 'source remote item excluded');
+  const consulPeers = A.filterCreateFolderPeers(all, localItem1, 'consul', 2, () => null);
+  assert.strictEqual(consulPeers.length, 0, 'Consul sees zero remote peers');
+  const consulFromRemote = A.filterCreateFolderPeers(all, remoteItem1, 'consul', 2, () => null);
+  assert.strictEqual(consulFromRemote.length, 0, 'Consul cannot create folder from remote item');
+});
+
+check('atrium.css defines persistent bottom-left external-org corner badge and isolated dimming', () => {
+  const css = fs.readFileSync(CSS_SRC, 'utf8');
+  assert.ok(!css.includes('backdrop-filter'), 'zero backdrop-filter in atrium.css');
+  assert.ok(/\.atrium-org-pip\s*\{[^}]*bottom:\s*-2px;[^}]*left:\s*-2px;[^}]*width:\s*11px;[^}]*height:\s*11px;/.test(css), 'desktop 11px bottom-left badge');
+  assert.ok(/\.atrium-org-pip\s*\{[^}]*background:\s*var\(--at-badge-bg\);[^}]*color:\s*var\(--at-badge-ink\);/.test(css), 'reuses --at-badge-* tokens');
+  assert.ok(/\.atrium-org-pip\s*\{[^}]*box-shadow:\s*0 0 0 2px var\(--bg-2\);/.test(css), '2px --bg-2 halo on desktop');
+  assert.ok(/\.atrium-tile\.is-lg \.atrium-org-pip\s*\{[^}]*bottom:\s*-4px;[^}]*left:\s*-4px;[^}]*width:\s*16px;[^}]*height:\s*16px;[^}]*box-shadow:\s*0 0 0 2px var\(--raised\);/.test(css), 'drawer 16px badge with --raised halo');
+  assert.ok(/\.atrium-tile\.is-dimmed > \.atrium-art\s*\{[^}]*opacity:\s*\.55;[^}]*filter:\s*saturate\(\.35\);/.test(css), 'dimming isolates .atrium-art only');
+  assert.ok(/\.atrium-modal-scrim\s*\{[^}]*z-index:\s*68;[^}]*touch-action:\s*none;/.test(css), 'modal fallback scrim sits above drawer');
+  assert.ok(/\.atrium-pop\.is-remote-fallback\s*\{[^}]*z-index:\s*69;/.test(css), 'fallback alertdialog sits above modal scrim');
+  assert.ok(/prefers-reduced-motion:\s*reduce[\s\S]*\.atrium-org-ring\s*\{[^}]*animation:\s*none;/.test(css), 'reduced motion stops spinner ring');
+});
+
+check('selectCompactPreviewEntries flattens folders, skips hidden/remote for non-owners, deduplicates, and caps at 4', () => {
+  assert.deepStrictEqual(A.selectCompactPreviewEntries([]), []);
+  assert.deepStrictEqual(A.selectCompactPreviewEntries([
+    { kind: 'item', item: { id: 1, hidden: true, widget_message_id: null } },
+  ]), []);
+
+  const emptyFolder = { id: 10, item_ids: [], entries: [] };
+  const hiddenOnlyFolder = { id: 11, item_ids: [2], entries: [{ kind: 'item', id: 2 }] };
+  const itemsById = {
+    1: { id: 1, hidden: true },
+    2: { id: 2, hidden: true },
+    3: { id: 3, widget_message_id: 103 },
+    4: { id: 4, widget_message_id: 104 },
+    5: { id: 5, widget_message_id: 105 },
+    6: { id: 6, widget_message_id: 106 },
+    7: { id: 7, widget_message_id: 107 },
+    8: { id: 8, widget_message_id: 108 },
+  };
+  const remoteById = {
+    1: { id: 1, remote: true, saved_guest_org_id: 7, remote_message_id: 501 },
+    2: { id: 2, remote: true, saved_guest_org_id: 7, remote_message_id: 502 },
+  };
+  const getItem = (ref) => {
+    if (ref && typeof ref === 'object') {
+      return ref.kind === 'remote_item' ? remoteById[ref.id] || null : itemsById[ref.id] || null;
+    }
+    return itemsById[ref] || null;
+  };
+  const getFolderEntries = (f) => (f && Array.isArray(f.entries) ? f.entries : []);
+
+  assert.deepStrictEqual(
+    A.selectCompactPreviewEntries([
+      { kind: 'folder', folder: emptyFolder },
+      { kind: 'folder', folder: hiddenOnlyFolder },
+    ], { getFolderEntries, getItem, isOwner: true }),
+    [],
+    'empty and hidden-only folders produce empty preview',
+  );
+
+  // 1, 2, 3, 4, and 6 root items preserve order and cap at 4.
+  for (const n of [1, 2, 3, 4, 6]) {
+    const entries = [3, 4, 5, 6, 7, 8].slice(0, n).map((id) => ({ kind: 'item', item: itemsById[id] }));
+    const res = A.selectCompactPreviewEntries(entries, { getFolderEntries, getItem, isOwner: true });
+    assert.deepStrictEqual(res.map((x) => x.item.id), [3, 4, 5, 6, 7, 8].slice(0, Math.min(n, 4)));
+  }
+
+  // Folder flattening in drawer display order (skips hidden child, stops at 4).
+  const mixedFolder = {
+    id: 12,
+    entries: [{ kind: 'item', id: 4 }, { kind: 'item', id: 2 }, { kind: 'item', id: 5 }],
+  };
+  const flatRes = A.selectCompactPreviewEntries([
+    { kind: 'item', item: itemsById[3] },
+    { kind: 'folder', folder: mixedFolder },
+    { kind: 'item', item: itemsById[6] },
+    { kind: 'item', item: itemsById[7] },
+  ], { getFolderEntries, getItem, isOwner: true });
+  assert.deepStrictEqual(flatRes.map((x) => x.item.id), [3, 4, 5, 6]);
+
+  // Non-Owner excludes remote root, folder-nested remote (without wasting a 4-item folder slot), and remote temp.
+  const remoteFrontFolder = {
+    id: 13,
+    entries: [
+      { kind: 'remote_item', id: 1 },
+      { kind: 'remote_item', id: 2 },
+      { kind: 'item', id: 3 },
+      { kind: 'item', id: 4 },
+      { kind: 'item', id: 5 },
+      { kind: 'item', id: 6 },
+    ],
+  };
+  const nonOwnerRes = A.selectCompactPreviewEntries([
+    { kind: 'remote_item', item: remoteById[1] },
+    { kind: 'folder', folder: remoteFrontFolder },
+    { kind: 'temp', rt: { key: 'org:7:900', remote: true, orgId: 7, mid: 900, title: 'Rem Temp' } },
+  ], { getFolderEntries, getItem, isOwner: false });
+  assert.deepStrictEqual(nonOwnerRes.map((x) => x.kind + ':' + x.item.id), ['item:3', 'item:4', 'item:5', 'item:6']);
+
+  // Owner retains remote items and remote temps in order.
+  const ownerRemoteRes = A.selectCompactPreviewEntries([
+    { kind: 'remote_item', item: remoteById[1] },
+    { kind: 'item', item: itemsById[3] },
+    { kind: 'temp', rt: { key: 'org:7:900', remote: true, orgId: 7, mid: 900, title: 'Rem Temp' } },
+    { kind: 'temp', rt: { key: 'local:200', remote: false, mid: 200, title: 'Loc Temp' } },
+  ], { getFolderEntries, getItem, isOwner: true });
+  assert.deepStrictEqual(
+    ownerRemoteRes.map((x) => (x.kind === 'temp' ? 'temp:' + x.rt.key : x.kind + ':' + x.item.id)),
+    ['remote_item:1', 'item:3', 'temp:org:7:900', 'temp:local:200'],
+  );
+
+  // Deduplication across folder child, root item, and temp runtime (local + remote).
+  const dupFolder = {
+    id: 14,
+    entries: [{ kind: 'remote_item', id: 1 }, { kind: 'item', id: 3 }],
+  };
+  const dedupRes = A.selectCompactPreviewEntries([
+    { kind: 'folder', folder: dupFolder },
+    { kind: 'remote_item', item: remoteById[1] },
+    { kind: 'item', item: itemsById[3] },
+    { kind: 'item', item: { id: 99, widget_message_id: 103 } },
+    { kind: 'temp', rt: { key: 'local:103', remote: false, mid: 103, title: 'Dup Local' } },
+    { kind: 'temp', rt: { key: 'org:7:501', remote: true, orgId: 7, mid: 501, title: 'Dup Remote' } },
+    { kind: 'temp', rt: { key: 'local:300', remote: false, mid: 300, title: 'Fresh Temp' } },
+  ], { getFolderEntries, getItem, isOwner: true });
+  assert.deepStrictEqual(
+    dedupRes.map((x) => (x.kind === 'temp' ? 'temp:' + x.rt.key : x.kind + ':' + x.item.id)),
+    ['remote_item:1', 'item:3', 'temp:local:300'],
+  );
+});
+
 console.log('test_atrium_frontend_unit.js: ' + passed + '/' + passed + ' passed');

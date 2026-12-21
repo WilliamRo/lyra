@@ -25,6 +25,8 @@
     '[role="slider"]',
     '[role="spinbutton"]',
     'iframe',
+    '.lw-card.is-floating',
+    '.lw-card.is-expanded',
     '#imgpop-dialog',
     'dialog.is-gantt',
     '#th-gantt',
@@ -1158,7 +1160,7 @@
         if (altUsedForZoom && ev.key !== 'Alt' && !ev.altKey) altUsedForZoom = false;
         if (isEnabled() && !isBlocked() && !isExcludedModalOpen() && math.isZoomArmKey(ev, isMac)) {
           setZoomArm(true);
-        } else if (zoomArmed && (ev.ctrlKey || ev.shiftKey || (ev.altKey && ev.metaKey))) {
+        } else if (zoomArmed) {
           setZoomArm(false);
         }
       }

@@ -9,24 +9,24 @@
 <title>Lyra</title>
 <link rel="icon" href="/static/favicon.svg?v=8fdc0856" type="image/svg+xml">
 <script src="/static/brand.js?v=0d5aad1f"></script>
-<link rel="stylesheet" href="/static/markdown.css?v=609a6e68">
+<link rel="stylesheet" href="/static/markdown.css?v=561b8bac">
 <link rel="stylesheet" href="/static/avatar.css?v=dc1b801d">
 <link rel="stylesheet" href="/static/lifecycle.css?v=9e511fdd">
 <link rel="stylesheet" href="/static/reactions.css?v=f3b1bdec">
-<link rel="stylesheet" href="/static/app.css?v=f7884fd5">
-<script src="/static/lazy.js?v=de21062b" defer></script>
-<script src="/static/markdown.js?v=835d7130" defer></script>
+<link rel="stylesheet" href="/static/app.css?v=d16daa93">
+<script src="/static/lazy.js?v=f5c227b5" defer></script>
+<script src="/static/markdown.js?v=4c4b2558" defer></script>
 <script src="/static/store.js?v=910884ae" defer></script>
 <script src="/static/avatar.js?v=90051284" defer></script>
 <script src="/static/lifecycle.js?v=50b35ede" defer></script>
-<script src="/static/board.js?v=205b8038" defer></script>
+<script src="/static/board.js?v=6dfbf217" defer></script>
 <script src="/static/reactions.js?v=0fac4c55" defer></script>
-<script src="/static/favorites.js?v=26b2b487" defer></script>
+<script src="/static/favorites.js?v=341ab78c" defer></script>
 <script src="/static/select.js?v=9e5ccc42" defer></script>
 <script src="/static/hash-chips.js?v=9f9f22ed" defer></script>
 <script src="/static/recent-views.js?v=447f96e6" defer></script>
 <script src="/static/tooltip.js?v=0342dc13" defer></script>
-<script src="/static/app.js?v=e767b2c9" defer></script>
+<script src="/static/app.js?v=29c495cd" defer></script>
 </head>
 <body>
 <div id="app">
@@ -114,7 +114,6 @@ To use the board from other devices on your LAN or the web later, follow deploy/
         <span class="search-label">Search</span><kbd id="qs-kbd">Ctrl K</kbd>
       </button>
       <span id="live" class="live" role="status"><span class="live-text">connecting…</span></span>
-      <button type="button" class="icon-btn ctl-face is-icon" id="fav-open" aria-label="Favorites" aria-haspopup="dialog" data-tip="Favorites"></button>
       <button id="notifyToggle" type="button" class="icon-btn" aria-haspopup="menu" aria-controls="notify-menu" aria-expanded="false" data-tip="Desktop notifications are off">
         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M6 16V11a6 6 0 0112 0v5l1.5 2h-15L6 16zM10 20.5a2.2 2.2 0 004 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><path class="bell-off" d="M4 4l16 16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         <span class="sr-only">Desktop notifications</span>
@@ -772,6 +771,7 @@ To use the board from other devices on your LAN or the web later, follow deploy/
         <span id="av-preview-face" class="av-preview-face"></span>
         <span class="av-preview-text"><strong id="av-preview-name"></strong><span id="av-preview-handle" class="muted"></span></span>
       </div>
+      <button id="fav-open" type="button" class="av-card" aria-label="Favorites" aria-haspopup="dialog" hidden><span class="av-profile-copy"><strong>Favorites</strong></span><span id="fav-count" class="fav-count tnum" aria-hidden="true" hidden></span><span class="av-chevron" aria-hidden="true">›</span></button>
       <button id="av-guest-api" type="button" class="av-card" hidden><span class="av-profile-copy"><strong>API access</strong><small>Token, MCP &amp; API setup</small></span><span class="av-chevron" aria-hidden="true">›</span></button>
       <section id="av-account" class="av-account" aria-label="Notifications and account" hidden>
         <button type="button" id="av-desktop-notify" disabled class="av-switch-row" role="switch" aria-checked="false">

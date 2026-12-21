@@ -413,13 +413,13 @@ class Task364E2ETests(unittest.TestCase):
     self.key(c, 'Escape', 27)
     c.wait_for(f"!document.querySelector({k} + ' .lw-menu')", timeout=3)
 
-    # At 100%, opening Full View preserves centered desktop geometry with transform-free layout.
+    # At 100%, opening Full View fills the viewport edge-to-edge with transform-free layout.
     self.click(c, '#zoom-hud-reset')
     c.wait_for("viewportScale() === 1 && $('zoom-hud').hidden", timeout=4)
     self.click(c, self.card(mid) + ' .lw-tool[aria-label="Open full view"]')
     c.wait_for(f"document.querySelector({k}).matches('.is-expanded:popover-open')", timeout=4)
     rect_1x = c.eval(f"(() => {{ const r = document.querySelector({k}).getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]; }})()")
-    self.assertEqual(rect_1x, [22, 24, 1396, 852], rect_1x)
+    self.assertEqual(rect_1x, [0, 0, 1440, 900], rect_1x)
     # Alt+wheel while Full View is open at 100% scales Full View smoothly too.
     cx, cy = self._center(c, self.card(mid) + ' iframe')
     self._arm_alt(c)

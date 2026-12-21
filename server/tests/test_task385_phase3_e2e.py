@@ -171,7 +171,7 @@ class Task385Phase3ButtonsE2E(unittest.TestCase):
           c = self.open_page(width, 844, theme=theme)
           # Topbar Row 1 (0 demotions) + Row 2 (.tabs 44px hit / 34px face, 0px Row 1 overlap)
           top = c.eval("""(() => {
-            const row1Ids = ['#qs-open', '#fav-open', '#themeToggle', '#guest-identity'];
+            const row1Ids = ['#qs-open', '#themeToggle', '#guest-identity'];
             const row1 = row1Ids.map((sel) => {
               const el = document.querySelector(sel);
               const r = el.getBoundingClientRect();
@@ -209,7 +209,7 @@ class Task385Phase3ButtonsE2E(unittest.TestCase):
             };
           })()""")
           self.assertEqual(top['overflow'], 0, top)
-          self.assertEqual(len(top['row1']), 4, top['row1'])
+          self.assertEqual(len(top['row1']), 3, top['row1'])
           self.assertEqual(len(top['tabs']), 5, top['tabs'])
           for b in top['row1']:
             self.assertGreaterEqual(b['w'], 43.5, b)

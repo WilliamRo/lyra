@@ -113,7 +113,18 @@ class Task368E2E(unittest.TestCase):
     if text is None:
       c.wait_for(f"(() => {{ const b = document.querySelector({sel}); return !b || b.hidden; }})()", timeout=timeout)
     else:
-      c.wait_for(f"document.querySelector({sel})?.hidden === false && document.querySelector({sel}).textContent === {json.dumps(text)}", timeout=timeout)
+      if text.endswith(' · offline'):
+        aria = text[:-len(' · offline')] + ' (bot · offline)'
+      elif text.endswith(' · expired'):
+        aria = text[:-len(' · expired')] + ' (bot · expired)'
+      else:
+        aria = text + ' (bot)'
+      c.wait_for(
+        f"(() => {{ const b = document.querySelector({sel}); return b && b.hidden === false"
+        f" && b.textContent === {json.dumps(text)}"
+        f" && b.getAttribute('aria-label') === {json.dumps(aria)}"
+        f" && !!b.querySelector('svg.lw-bot-ico[data-icon=\"bot\"][aria-hidden=\"true\"]'); }})()",
+        timeout=timeout)
 
   def go_offline(self, mid):
     with self.home.app.db.tx() as conn:
@@ -152,7 +163,7 @@ class Task368E2E(unittest.TestCase):
     c = self.page()
     self.open_conv(c, self.conv)
     self.ready(c, mid)
-    self.wait_badge(c, mid, 'RefBot (bot)')
+    self.wait_badge(c, mid, 'RefBot')
     self.assertTrue(all(self.fits(c, mid).values()), self.fits(c, mid))
     c.eval(GETS)
     rev0 = self.rev(mid)
@@ -172,7 +183,7 @@ class Task368E2E(unittest.TestCase):
     c.wait_for('!!S.board', timeout=12)
     self.open_conv(c, self.conv)
     c.wait_for(f"document.querySelector({k} + ' .lw-edited')?.textContent === 'Updated by RefBot (bot)'", timeout=12)
-    self.wait_badge(c, mid, 'RefBot (bot)')
+    self.wait_badge(c, mid, 'RefBot')
     # History names the bot, never the controller who issued it.
     self.assertIn('History', self.more(c, mid))
     self.menu_pick(c, 'History')
@@ -209,7 +220,7 @@ class Task368E2E(unittest.TestCase):
     self.assertEqual(self.dialog_facts(c)['revoke'], 'hidden')
     # Issued while the dialog is open: the badge and the dialog follow the same-revision event.
     issued, bot = self.issue(agent, mid)
-    self.wait_badge(c, mid, 'RefBot (bot)')
+    self.wait_badge(c, mid, 'RefBot')
     c.wait_for("!!document.querySelector('dialog.lw-dlg[open] .lw-bot-facts')", timeout=8)
     f = self.dialog_facts(c)
     self.assertEqual((f['facts']['Bot'], f['facts']['Status'], f['facts']['Delivery']), ('RefBot (bot)', 'Active', 'Strict'))
@@ -221,10 +232,10 @@ class Task368E2E(unittest.TestCase):
     self.assertEqual(f['revoke'], 'enabled')
     # Offline sweep, then the bot calls back in: both at the same revision, both reach the card and the open dialog.
     self.go_offline(mid)
-    self.wait_badge(c, mid, 'RefBot (bot · offline)')
+    self.wait_badge(c, mid, 'RefBot · offline')
     c.wait_for("document.querySelector('dialog.lw-dlg[open] .lw-bot-facts')?.textContent.includes('Offline')", timeout=8)
     bot.call('GET', f'/api/v1/messages/{mid}/widget')
-    self.wait_badge(c, mid, 'RefBot (bot)')
+    self.wait_badge(c, mid, 'RefBot')
     c.wait_for("document.querySelector('dialog.lw-dlg[open] .lw-bot-facts')?.textContent.includes('Active')", timeout=8)
     self.assertEqual(self.rev(mid), rev0)
     # One click revokes: the card and the dialog update at once, with a toast; the revision does not move.
@@ -241,7 +252,7 @@ class Task368E2E(unittest.TestCase):
     self.assertEqual(c.eval("document.activeElement && document.activeElement.getAttribute('aria-label')"), 'More')
     # The dialog closes by itself when the widget ends.
     self.issue(agent, mid, label='Second', delivery_mode='bot_fallback')
-    self.wait_badge(c, mid, 'Second (bot)')
+    self.wait_badge(c, mid, 'Second')
     self.more(c, mid)
     self.menu_pick(c, 'Widget Bot…')
     c.wait_for("!!document.querySelector('dialog.lw-dlg[open] .lw-bot-facts')", timeout=8)
@@ -283,7 +294,7 @@ class Task368E2E(unittest.TestCase):
     p = self.guest_page('bob', 1440, 900)
     self.open_conv(p, self.conv)
     self.ready(p, mid)
-    self.wait_badge(p, mid, 'RefBot (bot)')
+    self.wait_badge(p, mid, 'RefBot')
     g_recent = json.loads(self.frame_eval(p, 'Bot368', "JSON.stringify(LyraWidget.state.recent_chat.map((m) => [m.body, m.sender.display_name]))"))
     self.assertIn(['first from the bot', 'RefBot (bot)'], g_recent)
     self.assertNotIn(issuer, json.dumps([x for x in g_recent if x[0] != 'a person']))
@@ -318,7 +329,7 @@ class Task368E2E(unittest.TestCase):
     self.assertTrue(c.eval(f"!![...document.querySelector({sel}).querySelectorAll('button')].find((b) => b.textContent === 'Withdraw')"))
     # The strict bot goes offline: its pending action is rejected, and a new click is refused with bot_offline.
     self.go_offline(mid)
-    self.wait_badge(c, mid, 'RefBot (bot · offline)')
+    self.wait_badge(c, mid, 'RefBot · offline')
     c.wait_for(f"document.querySelector({sel})?.classList.contains('error')", timeout=10)
     self.click(c, self.card(mid) + ' .lw-strip button')
     self.ready(c, mid)
@@ -335,13 +346,13 @@ class Task368E2E(unittest.TestCase):
     c = self.page()
     self.open_conv(c, self.conv)
     self.ready(c, mid)
-    self.wait_badge(c, mid, 'RefBot (bot)')
+    self.wait_badge(c, mid, 'RefBot')
     rev0 = self.rev(mid)
     # The fallback bot misses its heartbeat: the same-revision event marks it offline at once; it calls back in: active.
     self.go_offline(mid)
-    self.wait_badge(c, mid, 'RefBot (bot · offline)')
+    self.wait_badge(c, mid, 'RefBot · offline')
     bot.call('GET', f'/api/v1/messages/{mid}/widget')
-    self.wait_badge(c, mid, 'RefBot (bot)')
+    self.wait_badge(c, mid, 'RefBot')
     self.assertEqual(self.rev(mid), rev0)
     # Someone votes (no widget event carries that), then the bot writes public state: the inline event brings the new
     # aggregate count, and the strip shows it with no state read.
@@ -424,7 +435,7 @@ class Task368E2E(unittest.TestCase):
     board.qa_shots._start(c, self.proxy.base)
     self.open_conv(c, self.conv)
     self.ready(c, mid)
-    self.wait_badge(c, mid, 'RefBot (bot)')
+    self.wait_badge(c, mid, 'RefBot')
     sel = json.dumps(self.card(mid) + ' .lw-strip')
     c.wait_for(f"document.querySelector({sel})?.textContent.includes('0 responses')", timeout=10)
     # Count both GET /widget and GET /widget/bot.
@@ -499,7 +510,7 @@ class Task368E2E(unittest.TestCase):
     time.sleep(0.5)
     self.assertIn('1 response', c.eval(f"document.querySelector({sel}).textContent"))
     self.assertNotIn('1 responses', c.eval(f"document.querySelector({sel}).textContent"))
-    self.wait_badge(c, mid, 'RefBot (bot)')
+    self.wait_badge(c, mid, 'RefBot')
     # Capture the active same-rev SSE event right before revoke, then replay it after revoke: badge stays gone and count stays 1.
     captured_same_rev = c.eval(f"window.__esWidgetEvents.filter((e) => JSON.parse(e.data).bot?.status === 'active' && JSON.parse(e.data).message_id === {mid} && JSON.parse(e.data).rev === {rev0 + 2}).at(-1)")
     self.assertIsNotNone(captured_same_rev)
@@ -524,7 +535,7 @@ class Task368E2E(unittest.TestCase):
     c = self.page()
     self.open_conv(c, self.conv)
     self.ready(c, mid)
-    self.wait_badge(c, mid, 'Alpha (bot)')
+    self.wait_badge(c, mid, 'Alpha')
     # 1) Delayed DELETE /widget/bot where Alpha revoke + Beta issue SSE arrive before DELETE resolves.
     c.eval("""(() => {
       window.__holdDelete = true;
@@ -552,12 +563,12 @@ class Task368E2E(unittest.TestCase):
     c.wait_for('!!window.__releaseDelete', timeout=8)
     # Issue Beta while Alpha's DELETE response is still held.
     self.issue(agent, mid, label='Beta', delivery_mode='bot_fallback')
-    self.wait_badge(c, mid, 'Beta (bot)')
+    self.wait_badge(c, mid, 'Beta')
     c.wait_for("document.querySelector('dialog.lw-dlg[open] .lw-bot-facts')?.textContent.includes('Beta (bot)')", timeout=10)
     # Release delayed DELETE 200: Beta must stay active on both badge and dialog.
     c.eval('window.__releaseDelete(); window.__releaseDelete = null; true')
     time.sleep(0.5)
-    self.wait_badge(c, mid, 'Beta (bot)')
+    self.wait_badge(c, mid, 'Beta')
     self.assertEqual(self.dialog_facts(c)['facts']['Bot'], 'Beta (bot)')
     self.assertEqual(self.dialog_facts(c)['revoke'], 'enabled')
     c.send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Escape', 'code': 'Escape', 'windowsVirtualKeyCode': 27})
@@ -605,7 +616,7 @@ class Task368E2E(unittest.TestCase):
     c = self.page(1440, 900)
     self.open_conv(c, self.conv)
     self.ready(c, mid)
-    self.wait_badge(c, mid, 'VeryLongBotName (bot)')
+    self.wait_badge(c, mid, 'VeryLongBotName')
     self.more(c, mid)
     c.eval("[...document.querySelectorAll('.lw-menu button')].find((b) => b.textContent.trim() === 'Pin message').click(); true")
     k = json.dumps(self.card(mid))
@@ -659,7 +670,7 @@ class Task368E2E(unittest.TestCase):
     p = self.page(390, 844)
     self.open_conv(p, self.conv)
     self.ready(p, mid)
-    self.wait_badge(p, mid, 'VeryLongBotName (bot)')
+    self.wait_badge(p, mid, 'VeryLongBotName')
     pm = p.eval(f"""(() => {{
       const card = document.querySelector({k}), s = card.querySelector('.lw-strip'), route = card.querySelector('.lw-route');
       return {{
@@ -686,7 +697,7 @@ class Task368E2E(unittest.TestCase):
     c = self.page()
     self.open_conv(c, self.conv)
     self.ready(c, mid)
-    self.wait_badge(c, mid, 'RefBot (bot)')
+    self.wait_badge(c, mid, 'RefBot')
     self.more(c, mid)
     self.menu_pick(c, 'Widget Bot…')
     c.wait_for("!!document.querySelector('dialog.lw-dlg[open] .lw-bot-facts')", timeout=8)
@@ -764,7 +775,7 @@ class Task368E2E(unittest.TestCase):
     board.qa_shots._start(c, self.proxy.base)
     self.open_conv(c, self.conv)
     self.ready(c, mid)
-    self.wait_badge(c, mid, 'Alpha (bot)')
+    self.wait_badge(c, mid, 'Alpha')
     self.more(c, mid)
     self.menu_pick(c, 'Widget Bot…')
     c.wait_for("!!document.querySelector('dialog.lw-dlg[open] .lw-bot-facts')", timeout=8)
@@ -831,7 +842,7 @@ class Task368E2E(unittest.TestCase):
     issued_beta, _bot_beta = self.issue(agent, mid, label='Beta', delivery_mode='bot_strict')
     c.eval("window.__holdWidgetSse = true; window.__heldWidgetSse = []; window.__failBotGet = true; window.__botGetFailures = 0; window.__stateGetCount = 0; connectEvents(); true")
     c.wait_for("window.__stateGetCount >= 1 && window.__botGetFailures >= 1 && window.__heldWidgetSse.some((e) => JSON.parse(e.ev.data).bot_lifecycle === true) && !document.querySelector('dialog.lw-dlg[open] .lw-dlg-err').hidden", timeout=10)
-    self.wait_badge(c, mid, 'Beta (bot)')
+    self.wait_badge(c, mid, 'Beta')
     self.assertEqual(self.dialog_facts(c)['revoke'], 'disabled')
     # Clear transient failure and replay the already-adopted lifecycle SSE seq: onEvent must reload via loadedSeq() check.
     c.eval("window.__failBotGet = false; window.__holdBotGet = true; window.__heldBotGets = []; window.__flushWidgetSse(); window.__holdWidgetSse = false; true")
@@ -865,7 +876,7 @@ class Task368E2E(unittest.TestCase):
     c = self.page()
     self.open_conv(c, self.conv)
     self.ready(c, mid)
-    self.wait_badge(c, mid, 'RefBot (bot)')
+    self.wait_badge(c, mid, 'RefBot')
     rev0 = self.rev(mid)
     c.eval("""(() => {
       window.__gets = 0; window.__getsDone = 0; window.__botGets = 0;

@@ -756,12 +756,73 @@
       && policy.some(function (v) { return v.replace(/^@/, '').toLowerCase() === person.handle.toLowerCase(); });
   }
 
-  function firstQuestionReply(msg, msgs, ownerId, spec, readAnswers, cardIndex, legacyCutoff) {
+  function firstQuestionReply(msg, msgs, ownerId, spec, readAnswers, cardIndex, legacyCutoff, siblingSpecs) {
     if (!msg || msg.id == null) return null;
     var first = null;
     var candidates = msgs || [];
     var known = msg.question_replies && msg.question_replies[cardIndex];
     if (known && known.state !== 'cancelled') candidates = [known];
+    else if (siblingSpecs && siblingSpecs.length > 1 && cardIndex != null) {
+      var list = candidates.filter(function (reply) {
+        return reply && reply.state !== 'cancelled' && reply.reply_to && reply.reply_to.id === msg.id && reply.id > msg.id;
+      }).sort(function (a, b) { return a.id - b.id; });
+      var inList = Object.create(null);
+      list.forEach(function (r) { inList[r.id] = true; });
+      var closed = Object.create(null);
+      var knownOff = [];
+      for (var s = 0; s < siblingSpecs.length; s++) {
+        var st = msg.question_states && msg.question_states[s];
+        if (!siblingSpecs[s] || st === 'withdrawn' || st === 'superseded') closed[s] = true;
+        else {
+          var kr = msg.question_replies && msg.question_replies[s];
+          if (kr && kr.state !== 'cancelled' && !inList[kr.id]) knownOff.push({ j: s, id: kr.id });
+        }
+      }
+      for (var i = 0; i < list.length; i++) {
+        var reply = list[i];
+        knownOff.forEach(function (k) { if (k.id <= reply.id) closed[k.j] = true; });
+        if (reply.closed_card_indices) {
+          reply.closed_card_indices.forEach(function (idx) { closed[idx] = true; });
+          if (reply.closed_card_indices.indexOf(cardIndex) >= 0 && canAnswerQuestions(spec, reply.sender, ownerId)) {
+            var s0 = spec && readAnswers(spec, reply.body, reply.id, legacyCutoff);
+            if (!spec || s0) return { reply: reply, shown: s0 };
+          }
+          continue;
+        }
+        var nLines = String(reply.body || '').trim().replace(/^@[a-z0-9][a-z0-9_-]{0,31}\s+/i, '').split(/\r?\n/).length - 1;
+        var anyAns = false, openAns = [], openDef = [], openRep = null;
+        for (var j = 0; j < siblingSpecs.length; j++) {
+          var sp = siblingSpecs[j];
+          if (!sp || !canAnswerQuestions(sp, reply.sender, ownerId)) continue;
+          var r = readAnswers(sp, reply.body, reply.id, legacyCutoff);
+          if (!r) continue;
+          if (!r.state || r.state === 'answered') {
+            anyAns = true;
+            if (!closed[j]) openAns.push({ j: j, r: r, score: nLines === sp.questions.length ? 2 : 1 });
+          } else if (r.state === 'deferred' && !closed[j]) {
+            openDef.push({ j: j, r: r });
+          } else if (r.state === 'replied' && j === cardIndex && !closed[j]) {
+            openRep = r;
+          }
+        }
+        if (openAns.length) {
+          var best = openAns.reduce(function (m, x) { return x.score > m ? x.score : m; }, 0);
+          for (var w = 0; w < openAns.length; w++) {
+            if (openAns[w].score === best) {
+              closed[openAns[w].j] = true;
+              if (openAns[w].j === cardIndex) return { reply: reply, shown: openAns[w].r };
+            }
+          }
+        } else if (!anyAns) {
+          if (openRep) return { reply: reply, shown: openRep };
+          if (openDef.length === 1) {
+            closed[openDef[0].j] = true;
+            if (openDef[0].j === cardIndex) return { reply: reply, shown: openDef[0].r };
+          }
+        }
+      }
+      return null;
+    }
     candidates.forEach(function (reply) {
       if (!reply || reply.state === 'cancelled' || !reply.reply_to || reply.reply_to.id !== msg.id || reply.id <= msg.id) return;
       if (cardIndex != null && reply.closed_card_indices && reply.closed_card_indices.indexOf(cardIndex) < 0) return;

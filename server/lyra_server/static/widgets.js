@@ -20,7 +20,7 @@
   const FLOAT_RECTS_MAX = 200;                            // bounded MRU entries across tabs
   const FLOAT_MIN = { w: 300, h: 200 };
   const DOCK_SHARE = 0.44;                    // the phone dock's share of the screen height
-  const STAGE_GAP = 48;                       // desktop full view: 24 px above and below the stage
+  const HEAD_INTERACTIVE_SEL = 'button, a, input, select, textarea, [role="button"], [role="menu"], [role="menuitem"], .lw-menu';
   const AV_PX = 64;                           // avatars reach a frame as 64 x 64 data: URIs only
   const CHAT_MAX = 300;                       // characters in one silent chat line
   // Task #382: host-proxied widget media transfer limits (aligned with settings.max_attachment_bytes).
@@ -48,7 +48,7 @@
     ':root{color-scheme:light dark}:root[data-capped="1"]{overflow:hidden}',
     '*,*::before,*::after{box-sizing:border-box}html,body{margin:0;background:transparent}',
     'body{font:14px/1.4 var(--lw-font);color:var(--lw-text);-webkit-font-smoothing:antialiased}',
-    ':focus-visible{outline:2px solid var(--lw-focus);outline-offset:2px}.tnum{font-variant-numeric:tabular-nums}.muted{color:var(--lw-muted)}',
+    ':focus-visible,.lw-kbd-focus:focus{outline:2px solid var(--lw-focus);outline-offset:2px}body:focus,body:focus-visible{outline:none}.tnum{font-variant-numeric:tabular-nums}.muted{color:var(--lw-muted)}',
     '.lw-btn{font:inherit;font-size:.84rem;font-weight:600;min-height:32px;padding:0 .8rem;border-radius:var(--lw-radius);border:1px solid var(--lw-line-strong);',
     'background:var(--lw-raised);color:var(--lw-text);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:.35rem;white-space:nowrap}',
     '.lw-btn:hover{background:color-mix(in srgb,var(--lw-text) 6%,var(--lw-raised))}',
@@ -116,6 +116,7 @@
     const nodeType = (desc(Node.prototype, 'nodeType') || {}).get;
     const parentEl = (desc(Node.prototype, 'parentElement') || {}).get;
     const clAdd = DOMTokenList.prototype.add, clRem = DOMTokenList.prototype.remove;
+    const elClassList = (desc(Element.prototype, 'classList') || {}).get;
     const docHidden = (desc(Document.prototype, 'hidden') || {}).get;
     const evPrevented = desc(Event.prototype, 'defaultPrevented').get;
     const post = MessagePort.prototype.postMessage, start = MessagePort.prototype.start;
@@ -130,7 +131,66 @@
     const ArrayBuf = ArrayBuffer;
     const abByteLen = (desc(ArrayBuf.prototype, 'byteLength') || {}).get;
     const docActiveEl = (desc(Document.prototype, 'activeElement') || {}).get;
-    const elFocus = HTMLElement.prototype.focus;
+    const isProtoOf = Object.prototype.isPrototypeOf;
+    const htmlProto = typeof HTMLElement === 'function' ? HTMLElement.prototype : null;
+    const svgProto = typeof SVGElement === 'function' ? SVGElement.prototype : null;
+    const mathProto = typeof MathMLElement === 'function' ? MathMLElement.prototype : null;
+    const htmlFocus = htmlProto ? htmlProto.focus : null;
+    const htmlBlur = htmlProto ? htmlProto.blur : null;
+    const svgFocus = svgProto ? svgProto.focus : null;
+    const mathFocus = mathProto ? mathProto.focus : null;
+    const winFocus = typeof window.focus === 'function' ? window.focus.bind(window) : null;
+    const elClosest = Element.prototype.closest;
+    const docQuery = Document.prototype.querySelector;
+    const docQueryAll = Document.prototype.querySelectorAll;
+    const getCS = typeof window.getComputedStyle === 'function' ? window.getComputedStyle.bind(window) : null;
+    const elRects = Element.prototype.getClientRects;
+    const elGetAttr = Element.prototype.getAttribute;
+    const elMatches = Element.prototype.matches;
+    const docCreateEl = Document.prototype.createElement;
+    const nodeAppend = Node.prototype.appendChild;
+    const nodeRemoveChild = Node.prototype.removeChild;
+    const nodeTextDesc = desc(Node.prototype, 'textContent');
+    const nodeTextGet = nodeTextDesc && nodeTextDesc.get;
+    const nodeTextSet = nodeTextDesc && nodeTextDesc.set;
+    const nodeParentGet = (desc(Node.prototype, 'parentNode') || {}).get;
+    const elLastChildGet = (desc(Element.prototype, 'lastElementChild') || {}).get;
+    const elSetAttr = Element.prototype.setAttribute;
+    const elRemAttr = Element.prototype.removeAttribute;
+    const elRemove = Element.prototype.remove;
+    const htmlStyleGet = htmlProto ? (desc(htmlProto, 'style') || {}).get : null;
+    const svgStyleGet = svgProto ? (desc(svgProto, 'style') || {}).get : null;
+    const mathStyleGet = mathProto ? (desc(mathProto, 'style') || {}).get : null;
+    const styleProto = typeof HTMLStyleElement === 'function' ? HTMLStyleElement.prototype : null;
+    const styleDisDesc = styleProto ? desc(styleProto, 'disabled') : null;
+    const styleDisGet = styleDisDesc && styleDisDesc.get, styleDisSet = styleDisDesc && styleDisDesc.set;
+    const cssProto = typeof CSSStyleDeclaration === 'function' ? CSSStyleDeclaration.prototype : null;
+    const cssGetVal = cssProto ? cssProto.getPropertyValue : null;
+    const cssGetPri = cssProto ? cssProto.getPropertyPriority : null;
+    const cssSetProp = cssProto ? cssProto.setProperty : null;
+    const cssRemProp = cssProto ? cssProto.removeProperty : null;
+    const cssItem = cssProto ? cssProto.item : null;
+    const cssLenGet = cssProto ? (desc(cssProto, 'length') || {}).get : null;
+    const MO = typeof MutationObserver === 'function' ? MutationObserver : null;
+    const moObserve = MO ? MO.prototype.observe : null;
+    const moDisconnect = MO ? MO.prototype.disconnect : null;
+    const moTakeRecords = MO ? MO.prototype.takeRecords : null;
+    const mrProto = typeof MutationRecord === 'function' ? MutationRecord.prototype : null;
+    const mrTypeGet = mrProto ? (desc(mrProto, 'type') || {}).get : null;
+    const mrTargetGet = mrProto ? (desc(mrProto, 'target') || {}).get : null;
+    const arrSort = Array.prototype.sort;
+    const docCmpPos = Node.prototype.compareDocumentPosition;
+    const inputProto = typeof HTMLInputElement === 'function' ? HTMLInputElement.prototype : null;
+    const inputFormGet = inputProto ? (desc(inputProto, 'form') || {}).get : null;
+    const inputCheckedGet = inputProto ? (desc(inputProto, 'checked') || {}).get : null;
+    const htmlTabDesc = htmlProto ? desc(htmlProto, 'tabIndex') : null;
+    const htmlTabGet = htmlTabDesc && htmlTabDesc.get, htmlTabSet = htmlTabDesc && htmlTabDesc.set;
+    const svgTabDesc = svgProto ? desc(svgProto, 'tabIndex') : null;
+    const svgTabGet = svgTabDesc && svgTabDesc.get;
+    const mathTabDesc = mathProto ? desc(mathProto, 'tabIndex') : null;
+    const mathTabGet = mathTabDesc && mathTabDesc.get;
+    const htmlEditableGet = htmlProto ? (desc(htmlProto, 'isContentEditable') || {}).get : null;
+    const INT_RE = /^\s*[+-]?\d+/;
     const mapGet = Map.prototype.get, mapSet = Map.prototype.set, mapDel = Map.prototype.delete;
     const mapKeys = Map.prototype.keys, mapClear = Map.prototype.clear;
     const mapSize = (desc(Map.prototype, 'size') || {}).get;
@@ -163,8 +223,18 @@
     let mediaBytes = 0, mediaGlobalGen = 0, lastLightboxFocus = null;
     const preMediaQueue = [];
     let bridgeClosed = false;
-    let port = null, ctx = null, seq = 0, cseq = 0, lastH = -1, zoomArmed = false, altArmed = false, lastArmAt = 0, zoomable = false, zoomed = false, zoomScale = 1;
+    let port = null, ctx = null, seq = 0, cseq = 0, lastH = -1, trapTab = false, lastInnerFocus = null, kbdFocusEl = null, zoomArmed = false, altArmed = false, lastArmAt = 0, zoomable = false, zoomed = false, zoomScale = 1;
     let panActive = false, panPid = null, panType = '', panStartX = 0, panStartY = 0, panStartCX = 0, panStartCY = 0, panScaleMode = 0, panMoved = false, panCapEl = null, panDx = 0, panDy = 0, panDirty = false, panRaf = 0, suppressAuxUntil = 0, pendingCancelledAux = false, cancelReleaseBound = false;
+    const PREVIEW_LOCK_CSS = [
+      'style[data-lw-preview-lock="1"]{display:none!important}',
+      ':root[data-preview="1"],:root[data-preview="1"] body{overflow:hidden!important;overscroll-behavior:auto!important;touch-action:pan-y pinch-zoom!important;pointer-events:none!important;-webkit-overflow-scrolling:auto!important}',
+      ':root[data-preview="1"] *{overscroll-behavior:auto!important;touch-action:pan-y pinch-zoom!important;pointer-events:none!important;-webkit-overflow-scrolling:auto!important}',
+      ':root[data-preview="1"] [data-lw-scroll-lock="1"]{overflow:hidden!important}',
+    ].join('');
+    const SCROLL_OV_RE = /^(?:auto|scroll|overlay)$/;
+    const lockedScrollEls = new Map();
+    const pendingOverflow = new Map();
+    let isPreview = false, previewStyleEl = null, previewMO = null, previewLockRaf = 0;
     const feat = freeze({ avatars: !!(FEAT && FEAT.avatars), chat: !!(FEAT && FEAT.chat), float: !!(FEAT && FEAT.float), audio: !!(FEAT && FEAT.audio), media: !!(FEAT && FEAT.media) });
     const send = (msg) => { if (port) apply(post, port, [msg]); };
     const onCancelledRelease = (ev) => {
@@ -318,7 +388,9 @@
       r.dataset.mode = v.mode;
       r.dataset.pointer = v.pointer;
       r.dataset.capped = v.capped ? '1' : '0';
+      r.dataset.preview = v.preview ? '1' : '0';
       r.dataset.minimized = v.mode === 'minimized' ? '1' : '0';
+      syncPreviewScrollLocks(!!v.preview);
       if (v.mode === 'minimized' && panActive) stopPan(true, true);
       r.style.setProperty('--lw-full-h', typeof v.availableHeight === 'number' ? v.availableHeight + 'px' : 'auto');
     }
@@ -362,9 +434,14 @@
     };
     function measure() {
       if (ctx && ctx.viewport && ctx.viewport.mode === 'minimized') return;
+      if (isPreview) reconcilePreviewLocks();
       const h = Math.ceil(document.documentElement.getBoundingClientRect().height);
       if (h !== lastH) { lastH = h; send({ type: 'lw:resize', height: h }); }
     }
+    listen(document, 'focusin', (ev) => {
+      const t = apply(evTarget, ev, []);
+      lastInnerFocus = (t && t !== document.body && t !== document.documentElement) ? t : null;
+    }, true);
     listen(document, 'click', (ev) => {
       const t = apply(evTarget, ev, []);
       const el = t && t.closest && t.closest('[data-lw-act]');
@@ -373,8 +450,391 @@
       try { payload = parse(el.dataset.lwPayload || '{}'); } catch (_e) { payload = {}; }
       api.act(el.dataset.lwAct, payload, el).catch(() => {});
     }, true);
-    listen(document, 'keydown', (ev) => {
-      if (apply(evKey, ev, []) === 'Escape' && !apply(evPrevented, ev, [])) { apply(prevent, ev, []); send({ type: 'lw:escape' }); }
+    const focusNode = (n) => {
+      if (!n) return;
+      const fn = (htmlProto && apply(isProtoOf, htmlProto, [n])) ? htmlFocus
+        : (svgProto && apply(isProtoOf, svgProto, [n])) ? svgFocus
+        : (mathProto && apply(isProtoOf, mathProto, [n])) ? mathFocus : null;
+      if (!fn) return;
+      try { apply(fn, n, [{ preventScroll: true }]); } catch (_e) { try { apply(fn, n, []); } catch (_e2) { /* ignore */ } }
+    };
+    const clearInnerKbdFocus = (el) => {
+      const t = el || kbdFocusEl;
+      if (!t) return;
+      try {
+        const cl = elClassList ? apply(elClassList, t, []) : t.classList;
+        if (cl) apply(clRem, cl, ['lw-kbd-focus']);
+      } catch (_e) { /* ignore */ }
+      if (t === kbdFocusEl) kbdFocusEl = null;
+    };
+    const markInnerKbdFocus = (t) => {
+      clearInnerKbdFocus();
+      if (!t || t === document.body || t === document.documentElement) return;
+      const cur = docActiveEl ? apply(docActiveEl, document, []) : document.activeElement;
+      if (cur !== t) return;
+      try {
+        const cl = elClassList ? apply(elClassList, t, []) : t.classList;
+        if (cl) apply(clAdd, cl, ['lw-kbd-focus']);
+        kbdFocusEl = t;
+      } catch (_e) { /* ignore */ }
+    };
+    listen(document, 'blur', (ev) => {
+      const t = apply(evTarget, ev, []);
+      if (t && t === kbdFocusEl) clearInnerKbdFocus(t);
+    }, true);
+    listen(window, 'blur', () => clearInnerKbdFocus(), false);
+    listen(document, 'pointerdown', () => clearInnerKbdFocus(), true);
+    const isEditable = (n) => !!(n && htmlProto && apply(isProtoOf, htmlProto, [n]) && htmlEditableGet && apply(htmlEditableGet, n, []));
+    const isEditingHost = (n) => {
+      if (!isEditable(n) || n === document.body || n === document.documentElement) return false;
+      const p = parentEl ? apply(parentEl, n, []) : n.parentElement;
+      return !isEditable(p);
+    };
+    const getElStyle = (n) => {
+      if (!n) return null;
+      if (htmlProto && apply(isProtoOf, htmlProto, [n])) return htmlStyleGet ? apply(htmlStyleGet, n, []) : n.style;
+      if (svgProto && apply(isProtoOf, svgProto, [n])) return svgStyleGet ? apply(svgStyleGet, n, []) : n.style;
+      if (mathProto && apply(isProtoOf, mathProto, [n])) return mathStyleGet ? apply(mathStyleGet, n, []) : n.style;
+      return null;
+    };
+    const isSentinel = (st, prop) => !!(st && cssGetVal && cssGetPri
+      && apply(cssGetVal, st, [prop]) === 'hidden' && apply(cssGetPri, st, [prop]) === 'important');
+    const hasDecl = (st, prop) => {
+      if (!st || !cssItem) return false;
+      const len = cssLenGet ? apply(cssLenGet, st, []) : st.length;
+      for (let i = 0; i < len; i++) if (apply(cssItem, st, [i]) === prop) return true;
+      return false;
+    };
+    const restoreAxis = (st, prop, val, pri) => {
+      if (!st || !cssGetVal || !cssGetPri || !cssSetProp || !cssRemProp) return;
+      // Only revert axes that still hold our sentinel lock; preserve any author mutation made while locked.
+      if (!isSentinel(st, prop)) return;
+      if (val) apply(cssSetProp, st, [prop, val, pri || '']);
+      else apply(cssRemProp, st, [prop]);
+    };
+    const unlockScrollEl = (n, saved) => {
+      if (!n) return;
+      if (elRemAttr) apply(elRemAttr, n, ['data-lw-scroll-lock']);
+      if (!saved) return;
+      const st = getElStyle(n);
+      if (!st) { apply(mapDel, pendingOverflow, [n]); return; }
+      const xSent = isSentinel(st, 'overflow-x');
+      const ySent = isSentinel(st, 'overflow-y');
+      if (!xSent && !ySent) {
+        // Author overwrote both axes or set a new shorthand while locked; preserve verbatim and drop carried state.
+        apply(mapDel, pendingOverflow, [n]);
+        return;
+      }
+      const nextXPending = !!(xSent && saved.xPending);
+      const nextYPending = !!(ySent && saved.yPending);
+      if ((nextXPending || nextYPending) && saved.shVal && cssSetProp && cssRemProp) {
+        const expXVal = nextXPending ? '' : (xSent ? saved.xVal : (cssGetVal ? apply(cssGetVal, st, ['overflow-x']) : ''));
+        const expXPri = nextXPending ? '' : (xSent ? saved.xPri : (cssGetPri ? apply(cssGetPri, st, ['overflow-x']) : ''));
+        const expYVal = nextYPending ? '' : (ySent ? saved.yVal : (cssGetVal ? apply(cssGetVal, st, ['overflow-y']) : ''));
+        const expYPri = nextYPending ? '' : (ySent ? saved.yPri : (cssGetPri ? apply(cssGetPri, st, ['overflow-y']) : ''));
+        apply(cssRemProp, st, ['overflow-x']);
+        apply(cssRemProp, st, ['overflow-y']);
+        apply(cssSetProp, st, ['overflow', saved.shVal, saved.shPri || '']);
+        if (!nextXPending) {
+          if (expXVal) apply(cssSetProp, st, ['overflow-x', expXVal, expXPri || '']);
+          else apply(cssRemProp, st, ['overflow-x']);
+        }
+        if (!nextYPending) {
+          if (expYVal) apply(cssSetProp, st, ['overflow-y', expYVal, expYPri || '']);
+          else apply(cssRemProp, st, ['overflow-y']);
+        }
+        apply(mapSet, pendingOverflow, [n, { shVal: saved.shVal, shPri: saved.shPri, xPending: nextXPending, yPending: nextYPending }]);
+        return;
+      }
+      apply(mapDel, pendingOverflow, [n]);
+      restoreAxis(st, 'overflow-x', saved.xVal, saved.xPri);
+      restoreAxis(st, 'overflow-y', saved.yVal, saved.yPri);
+      if (!saved.hadStyleAttr && elRemAttr) {
+        const len = cssLenGet ? apply(cssLenGet, st, []) : st.length;
+        if (len === 0) {
+          // Synchronize Blink's style_attribute_is_dirty_ flag before removing the empty attribute.
+          if (elGetAttr) apply(elGetAttr, n, ['style']);
+          apply(elRemAttr, n, ['style']);
+        }
+      }
+    };
+    const restoreAllLocked = () => {
+      const it = apply(mapKeys, lockedScrollEls, []);
+      for (let step = apply(iterNext, it, []); !step.done; step = apply(iterNext, it, [])) {
+        const n = step.value;
+        unlockScrollEl(n, apply(mapGet, lockedScrollEls, [n]));
+      }
+      apply(mapClear, lockedScrollEls, []);
+      if (docQueryAll && elRemAttr) {
+        const stray = apply(docQueryAll, document, ['[data-lw-scroll-lock]']);
+        for (let i = 0; i < stray.length; i++) apply(elRemAttr, stray[i], ['data-lw-scroll-lock']);
+      }
+    };
+    const detachPreviewLockStyle = () => {
+      if (!previewStyleEl) return;
+      const p = nodeParentGet ? apply(nodeParentGet, previewStyleEl, []) : previewStyleEl.parentNode;
+      if (p && nodeRemoveChild) apply(nodeRemoveChild, p, [previewStyleEl]);
+      else if (elRemove && p) apply(elRemove, previewStyleEl, []);
+    };
+    const ensurePreviewLockStyle = () => {
+      const r = document.documentElement;
+      if (!r || !docCreateEl || !nodeAppend || !elSetAttr) return;
+      if (elGetAttr && apply(elGetAttr, r, ['data-preview']) !== '1') apply(elSetAttr, r, ['data-preview', '1']);
+      if (!previewStyleEl) previewStyleEl = apply(docCreateEl, document, ['style']);
+      if (!elGetAttr || apply(elGetAttr, previewStyleEl, ['data-lw-preview-lock']) !== '1') {
+        apply(elSetAttr, previewStyleEl, ['data-lw-preview-lock', '1']);
+      }
+      const curText = nodeTextGet ? apply(nodeTextGet, previewStyleEl, []) : previewStyleEl.textContent;
+      if (curText !== PREVIEW_LOCK_CSS) {
+        if (nodeTextSet) apply(nodeTextSet, previewStyleEl, [PREVIEW_LOCK_CSS]);
+        else previewStyleEl.textContent = PREVIEW_LOCK_CSS;
+      }
+      if (styleDisGet && styleDisSet && apply(styleDisGet, previewStyleEl, [])) {
+        apply(styleDisSet, previewStyleEl, [false]);
+      }
+      const curParent = nodeParentGet ? apply(nodeParentGet, previewStyleEl, []) : previewStyleEl.parentNode;
+      const lastChild = elLastChildGet ? apply(elLastChildGet, r, []) : r.lastElementChild;
+      if (curParent !== r || lastChild !== previewStyleEl) apply(nodeAppend, r, [previewStyleEl]);
+    };
+    const needsScrollLock = (n) => {
+      if (!n || n === document.documentElement || n === document.body || n === previewStyleEl) return false;
+      if (elMatches && apply(elMatches, n, ['textarea, select[multiple], select[size]:not([size="1"])'])) return true;
+      if (isEditingHost(n)) return true;
+      if (!getCS) return false;
+      const cs = getCS(n);
+      return !!(cs && (apply(reTest, SCROLL_OV_RE, [cs.overflowX || '']) || apply(reTest, SCROLL_OV_RE, [cs.overflowY || ''])));
+    };
+    // Note: stylesheet and querySelectorAll('*') lock scope excludes shadow-DOM descendants;
+    // for shadow roots, the host .lw-preview-shield boundary remains the input shield.
+    const reconcilePreviewLocks = () => {
+      if (!isPreview) return;
+      restoreAllLocked();
+      const pit = apply(mapKeys, pendingOverflow, []);
+      const stalePend = [];
+      for (let step = apply(iterNext, pit, []); !step.done; step = apply(iterNext, pit, [])) {
+        const pn = step.value;
+        if (!pn || !pn.isConnected || (elGetAttr && apply(elGetAttr, pn, ['style']) === null)) apply(arrPush, stalePend, [pn]);
+      }
+      for (let i = 0; i < stalePend.length; i++) apply(mapDel, pendingOverflow, [stalePend[i]]);
+      ensurePreviewLockStyle();
+      if (docQueryAll && elSetAttr) {
+        const nodes = apply(docQueryAll, document, ['*']);
+        for (let i = 0; i < nodes.length; i++) {
+          const n = nodes[i];
+          if (!needsScrollLock(n)) continue;
+          const st = getElStyle(n);
+          const hadStyleAttr = !!(elGetAttr && apply(elGetAttr, n, ['style']) !== null);
+          const shVal = st && cssGetVal ? apply(cssGetVal, st, ['overflow']) : '';
+          const shPri = st && cssGetPri ? apply(cssGetPri, st, ['overflow']) : '';
+          const xVal = st && cssGetVal ? apply(cssGetVal, st, ['overflow-x']) : '';
+          const xPri = st && cssGetPri ? apply(cssGetPri, st, ['overflow-x']) : '';
+          const yVal = st && cssGetVal ? apply(cssGetVal, st, ['overflow-y']) : '';
+          const yPri = st && cssGetPri ? apply(cssGetPri, st, ['overflow-y']) : '';
+          const prevPend = hadStyleAttr ? apply(mapGet, pendingOverflow, [n]) : null;
+          let lockShVal = shVal, lockShPri = shPri;
+          let xPending = !!(shVal && !xVal && !yVal);
+          let yPending = xPending;
+          if (!shVal && prevPend) {
+            const px = !!(prevPend.xPending && !xVal && hasDecl(st, 'overflow-x'));
+            const py = !!(prevPend.yPending && !yVal && hasDecl(st, 'overflow-y'));
+            if (px || py) {
+              lockShVal = prevPend.shVal;
+              lockShPri = prevPend.shPri;
+              xPending = px;
+              yPending = py;
+            }
+          }
+          if (xPending || yPending) {
+            apply(mapSet, pendingOverflow, [n, { shVal: lockShVal, shPri: lockShPri, xPending, yPending }]);
+          } else if (prevPend) {
+            apply(mapDel, pendingOverflow, [n]);
+          }
+          apply(mapSet, lockedScrollEls, [n, { hadStyleAttr, shVal: lockShVal, shPri: lockShPri, xPending, yPending, xVal, xPri, yVal, yPri }]);
+          apply(elSetAttr, n, ['data-lw-scroll-lock', '1']);
+          if (st && cssSetProp) {
+            apply(cssSetProp, st, ['overflow-x', 'hidden', 'important']);
+            apply(cssSetProp, st, ['overflow-y', 'hidden', 'important']);
+          }
+        }
+      }
+      if (previewMO && moTakeRecords) apply(moTakeRecords, previewMO, []);
+    };
+    const schedulePreviewLock = () => {
+      if (!isPreview || previewLockRaf) return;
+      previewLockRaf = raf(() => { previewLockRaf = 0; reconcilePreviewLocks(); });
+    };
+    const syncPreviewScrollLocks = (on) => {
+      isPreview = !!on;
+      if (isPreview) {
+        reconcilePreviewLocks();
+        if (MO && moObserve && !previewMO && document.documentElement) {
+          previewMO = new MO((recs) => {
+            let urgent = false, needReconcile = false;
+            for (let i = 0; i < recs.length; i++) {
+              const rec = recs[i];
+              const rt = mrTypeGet ? apply(mrTypeGet, rec, []) : rec.type;
+              const tg = mrTargetGet ? apply(mrTargetGet, rec, []) : rec.target;
+              if (rt === 'characterData') {
+                const p = tg && (nodeParentGet ? apply(nodeParentGet, tg, []) : tg.parentNode);
+                if (p === previewStyleEl) { urgent = true; break; }
+                continue;
+              }
+              needReconcile = true;
+              if (tg === previewStyleEl || (rt === 'attributes' && tg === document.documentElement)) {
+                urgent = true;
+                break;
+              }
+              if (rt === 'childList' && previewStyleEl) {
+                const p = nodeParentGet ? apply(nodeParentGet, previewStyleEl, []) : previewStyleEl.parentNode;
+                const r = document.documentElement;
+                const last = r && (elLastChildGet ? apply(elLastChildGet, r, []) : r.lastElementChild);
+                if (p !== r || last !== previewStyleEl) { urgent = true; break; }
+              }
+            }
+            if (urgent) {
+              ensurePreviewLockStyle();
+              if (previewMO && moTakeRecords) apply(moTakeRecords, previewMO, []);
+            }
+            if (urgent || needReconcile) schedulePreviewLock();
+          });
+          apply(moObserve, previewMO, [document.documentElement, {
+            childList: true, subtree: true, characterData: true, attributes: true,
+            attributeFilter: ['style', 'class', 'contenteditable', 'data-lw-preview-lock', 'data-preview'],
+          }]);
+          if (moTakeRecords) apply(moTakeRecords, previewMO, []);
+        }
+      } else {
+        if (previewMO) {
+          if (moDisconnect) apply(moDisconnect, previewMO, []);
+          previewMO = null;
+        }
+        if (previewLockRaf) { caf(previewLockRaf); previewLockRaf = 0; }
+        restoreAllLocked();
+        detachPreviewLockStyle();
+      }
+    };
+    const getRawTabIndex = (n) => {
+      if (!n) return -1;
+      if (htmlProto && apply(isProtoOf, htmlProto, [n])) return htmlTabGet ? apply(htmlTabGet, n, []) : n.tabIndex;
+      if (svgProto && apply(isProtoOf, svgProto, [n])) return svgTabGet ? apply(svgTabGet, n, []) : n.tabIndex;
+      if (mathProto && apply(isProtoOf, mathProto, [n])) return mathTabGet ? apply(mathTabGet, n, []) : n.tabIndex;
+      return -1;
+    };
+    const getEffectiveTabIndex = (n) => {
+      const ti = getRawTabIndex(n);
+      if (typeof ti === 'number' && ti >= 0) return ti;
+      if (!isEditingHost(n)) return -1;
+      const raw = elGetAttr ? apply(elGetAttr, n, ['tabindex']) : null;
+      if (raw !== null && apply(reTest, INT_RE, [raw])) return -1;
+      return 0;
+    };
+    const TAB_SEL = 'a[href], area[href], button, input, select, textarea, iframe, summary, [tabindex], [contenteditable]';
+    const isTabbable = (n) => {
+      if (!n || !n.isConnected) return false;
+      if (elMatches) {
+        try {
+          if (apply(elMatches, n, ['input[type="hidden"], details, [hidden], [inert], :disabled'])) return false;
+          const hasTi = elGetAttr && apply(elGetAttr, n, ['tabindex']) !== null;
+          if (apply(elMatches, n, ['summary']) && !hasTi) {
+            const p = parentEl ? apply(parentEl, n, []) : n.parentElement;
+            if (!p || !apply(elMatches, p, ['details']) || !apply(elMatches, n, ['summary:first-of-type'])) return false;
+          }
+        } catch (_e) { /* ignore invalid selector */ }
+      }
+      if (elClosest && apply(elClosest, n, ['[hidden], [inert]'])) return false;
+      const ti = getEffectiveTabIndex(n);
+      if (typeof ti !== 'number' || ti < 0) return false;
+      if (elRects && !apply(elRects, n, []).length) return false;
+      if (getCS) {
+        const cs = getCS(n);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+      }
+      return true;
+    };
+    const tabbables = () => {
+      const nodes = docQueryAll ? apply(docQueryAll, document, [TAB_SEL]) : [];
+      const activeEl = docActiveEl ? apply(docActiveEl, document, []) : document.activeElement;
+      const items = [];
+      const radioByForm = new Map();
+      const radioGroups = [];
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (!isTabbable(n)) continue;
+        const isNamedRadio = elMatches && elGetAttr && apply(elMatches, n, ['input[type="radio"][name]']);
+        const rName = isNamedRadio ? apply(elGetAttr, n, ['name']) : '';
+        if (isNamedRadio && rName) {
+          const fm = inputFormGet ? apply(inputFormGet, n, []) : null;
+          let gm = apply(mapGet, radioByForm, [fm]);
+          if (!gm) { gm = new Map(); apply(mapSet, radioByForm, [fm, gm]); }
+          let grp = apply(mapGet, gm, [rName]);
+          if (!grp) { grp = []; apply(mapSet, gm, [rName, grp]); apply(arrPush, radioGroups, [grp]); }
+          apply(arrPush, grp, [n]);
+          continue;
+        }
+        const ti = getEffectiveTabIndex(n);
+        apply(arrPush, items, [{ el: n, ti: ti > 0 ? ti : 0, i }]);
+      }
+      for (let g = 0; g < radioGroups.length; g++) {
+        const grp = radioGroups[g];
+        let pick = null, act = null;
+        for (let j = 0; j < grp.length; j++) {
+          const r = grp[j];
+          if (inputCheckedGet ? apply(inputCheckedGet, r, []) : r.checked) { pick = r; break; }
+          if (r === activeEl) act = r;
+        }
+        const chosen = pick || act || grp[0];
+        const ti = getEffectiveTabIndex(chosen);
+        const idx = apply(arrIndexOf, nodes, [chosen]);
+        apply(arrPush, items, [{ el: chosen, ti: ti > 0 ? ti : 0, i: idx >= 0 ? idx : nodes.length + g }]);
+      }
+      apply(arrSort, items, [(a, b) => (a.ti > 0 ? a.ti : 1e9) - (b.ti > 0 ? b.ti : 1e9) || a.i - b.i]);
+      const out = [];
+      for (let i = 0; i < items.length; i++) apply(arrPush, out, [items[i].el]);
+      return out;
+    };
+    listen(window, 'keydown', (ev) => {
+      if (apply(evKey, ev, []) === 'Escape' && !apply(evPrevented, ev, [])) {
+        const check = () => { if (!apply(evPrevented, ev, [])) send({ type: 'lw:escape' }); };
+        if (setTimer) setTimer(check, 0);
+        else apply(promThen, promResolve(), [check]);
+      }
+    });
+    listen(window, 'keydown', (ev) => {
+      if (!trapTab || !ev || apply(evPrevented, ev, [])) return;
+      if (apply(evKey, ev, []) !== 'Tab') return;
+      if (apply(evAlt, ev, []) || apply(evCtrl, ev, []) || apply(evMeta, ev, []) || apply(evComp, ev, [])) return;
+      const shift = !!apply(evShift, ev, []);
+      const list = tabbables();
+      const activeEl = docActiveEl ? apply(docActiveEl, document, []) : document.activeElement;
+      if (!list.length) {
+        apply(prevent, ev, []);
+        send({ type: 'lw:tab-out', dir: shift ? -1 : 1 });
+        return;
+      }
+      const idx = apply(arrIndexOf, list, [activeEl]);
+      if (!shift) {
+        let atEnd = idx === list.length - 1;
+        if (!atEnd && idx < 0 && activeEl && activeEl !== document.body && activeEl !== document.documentElement && docCmpPos) {
+          const last = list[list.length - 1];
+          const lastTi = getEffectiveTabIndex(last);
+          if (!lastTi && (apply(docCmpPos, last, [activeEl]) & 4)) atEnd = true;
+        }
+        if (atEnd) {
+          apply(prevent, ev, []);
+          send({ type: 'lw:tab-out', dir: 1 });
+        }
+      } else {
+        let atStart = !activeEl || activeEl === document.body || activeEl === document.documentElement || idx === 0;
+        if (!atStart && idx < 0 && activeEl && docCmpPos) {
+          const first = list[0];
+          const firstTi = getEffectiveTabIndex(first);
+          if (!firstTi && (apply(docCmpPos, activeEl, [first]) & 4)) atStart = true;
+        }
+        if (atStart) {
+          apply(prevent, ev, []);
+          send({ type: 'lw:tab-out', dir: -1 });
+        }
+      }
     });
     listen(window, 'keydown', (ev) => {
       if (!ev || ev.isTrusted !== true || !zoomable) return;
@@ -403,7 +863,8 @@
         } else {
           setZoomArm(false);
         }
-      } else if (zoomArmed && (ctrl || shift || (alt && meta))) {
+      } else if (zoomArmed || altArmed) {
+        altArmed = false;
         setZoomArm(false);
       }
     }, true);
@@ -426,7 +887,19 @@
       }
     }, true);
     listen(window, 'pointerdown', (ev) => {
-      if (!ev || ev.isTrusted !== true || apply(evButton, ev, []) !== 1) return;
+      if (!ev || ev.isTrusted !== true) return;
+      const btn = apply(evButton, ev, []);
+      if (btn !== 1) {
+        if (btn === 0 && winFocus) {
+          const raw = apply(evTarget, ev, []);
+          const el = raw && nodeType && apply(nodeType, raw, []) === 1 ? raw : (raw && parentEl ? apply(parentEl, raw, []) : null);
+          if (!el || !elClosest || !apply(elClosest, el, ['input, textarea, select, button, a, [contenteditable], [tabindex]'])) {
+            lastInnerFocus = null;
+            try { winFocus(); } catch (_e) { /* ignore */ }
+          }
+        }
+        return;
+      }
       clearCancelledAux();
       suppressAuxUntil = 0;
       if (!zoomed || !zoomable) return;
@@ -722,11 +1195,12 @@
     function onPort(ev) {
       const m = apply(evData, ev, []);
       if (!m || typeof m !== 'object') return;
-      if (m.type === 'lw:state') { ctx.state = m.state; emit('state', m.state); }
+      if (m.type === 'lw:state') { ctx.state = m.state; emit('state', m.state); if (isPreview) reconcilePreviewLocks(); }
       else if (m.type === 'lw:theme') { ctx.theme = m.theme; applyTheme(m.theme); emit('theme', m.theme); }
       else if (m.type === 'lw:viewport') {
         const prevMode = ctx.viewport && ctx.viewport.mode;
         ctx.viewport = m.viewport;
+        if (typeof m.trapTab === 'boolean') trapTab = m.trapTab;
         if (m.viewport && prevMode && prevMode !== m.viewport.mode && panActive) stopPan(true, true);
         applyZoomable(m.zoomable);
         if (typeof m.zoomed === 'boolean') applyZoomed(m.zoomed, m.zoomScale);
@@ -767,13 +1241,36 @@
         if (feat.media) {
           const t = lastLightboxFocus;
           lastLightboxFocus = null;
-          if (t && t.isConnected && elFocus) {
-            try { apply(elFocus, t, [{ preventScroll: true }]); } catch (_e) { try { apply(elFocus, t, []); } catch (_e2) { /* ignore */ } }
-          }
+          if (t && t.isConnected) focusNode(t);
         }
       } else if (m.type === 'lw:focus') {
-        const t = document.querySelector('[autofocus], [data-lw-act]:not(:disabled), button:not(:disabled), input, select, textarea');
-        (t || document.body).focus();
+        const focusBody = () => {
+          if (!document.body) return;
+          if (htmlTabGet && htmlTabSet && apply(htmlTabGet, document.body, []) < 0) apply(htmlTabSet, document.body, [-1]);
+          focusNode(document.body);
+        };
+        if (m.edge === 'first' || m.edge === 'last') {
+          const list = tabbables();
+          const t = list.length ? (m.edge === 'last' ? list[list.length - 1] : list[0]) : null;
+          if (t) { focusNode(t); markInnerKbdFocus(t); }
+          else { clearInnerKbdFocus(); focusBody(); }
+        } else if (m.preserve) {
+          clearInnerKbdFocus();
+          const cur = docActiveEl ? apply(docActiveEl, document, []) : document.activeElement;
+          if (!cur || !cur.isConnected || cur === document.body || cur === document.documentElement) {
+            const lf = lastInnerFocus;
+            const lfOk = !!(lf && lf.isConnected && lf !== document.body && lf !== document.documentElement
+              && (!elMatches || !apply(elMatches, lf, [':disabled']))
+              && (!elClosest || !apply(elClosest, lf, ['[hidden], [inert]'])));
+            if (lfOk) focusNode(lf);
+            else focusBody();
+          }
+        } else {
+          clearInnerKbdFocus();
+          lastInnerFocus = null;
+          focusBody();
+        }
+        if (winFocus) { try { winFocus(); } catch (_e) { /* ignore */ } }
       }
     }
     function init(ev) {
@@ -793,20 +1290,40 @@
         apply(promThen, call(entry.type, entry.data), [entry.resolve, entry.reject]);
       }
       ctx = data;
+      trapTab = data.trapTab === true;
       applyZoomable(ctx.zoomable);
       applyZoomed(ctx.zoomed, ctx.zoomScale);
       applyTheme(ctx.theme);
       applyViewport(ctx.viewport);
       const go = () => {
+        stripAutofocus();
         emit('theme', ctx.theme); emit('viewport', ctx.viewport); emit('state', ctx.state);
         if (ctx.local) emit('restore', ctx.local);
+        if (isPreview) syncPreviewScrollLocks(true);
         new RO(measure).observe(document.documentElement);
         send({ type: 'lw:ready' });
         raf(measure);
       };
       if (document.readyState === 'loading') apply(on, document, ['DOMContentLoaded', go, { once: true }]); else go();
     }
+    function stripAutofocus() {
+      const afNodes = docQueryAll ? apply(docQueryAll, document, ['[autofocus]']) : [];
+      const curAf = docActiveEl ? apply(docActiveEl, document, []) : document.activeElement;
+      let blurAf = false;
+      for (let i = 0; i < afNodes.length; i++) {
+        const an = afNodes[i];
+        if (an === curAf) blurAf = true;
+        if (elRemAttr) apply(elRemAttr, an, ['autofocus']);
+      }
+      if (blurAf && curAf && htmlBlur && htmlProto && apply(isProtoOf, htmlProto, [curAf])) {
+        lastInnerFocus = null;
+        try { apply(htmlBlur, curAf, []); } catch (_e) { /* ignore */ }
+      }
+    }
+    if (document.readyState === 'loading') apply(on, document, ['DOMContentLoaded', stripAutofocus, { once: true }]);
+    else stripAutofocus();
     listen(window, 'message', init, true);
+    listen(window, 'resize', schedulePreviewLock);
     listen(window, 'error', (e) => report(e.error || e.message));
     upPost({ type: 'lw:hello', nonce: NONCE }, '*');
   }
@@ -841,6 +1358,7 @@
     minimize: ['M3.5 11.5h9'],
     route: ['M2.5 8h9M8.5 4.5 12 8l-3.5 3.5'],
     ok: ['m3 8.5 3 3 7-7'],
+    info: ['M8 1.8a6.2 6.2 0 1 1 0 12.4A6.2 6.2 0 0 1 8 1.8zM8 7.2v3.6M8 5v.2'],
     warn: ['M8 2 15 14H1zM8 6.5V10M8 12v.2'],
     err: ['M8 1.8a6.2 6.2 0 1 1 0 12.4A6.2 6.2 0 0 1 8 1.8zM8 4.8v4M8 11v.2'],
     clock: ['M8 1.8a6.2 6.2 0 1 1 0 12.4A6.2 6.2 0 0 1 8 1.8zM8 4.5V8l2.5 1.5'],
@@ -849,7 +1367,6 @@
     rename: ['M11.2 2.6 13.4 4.8 5.6 12.6 2.8 13.2 3.4 10.4 11.2 2.6z', 'M9.6 4.2 11.8 6.4'],
     link: ['M6.5 9.5 9.5 6.5', 'M5.5 6.5 4.1 7.9a2.5 2.5 0 0 0 3.5 3.5L9 10', 'M10.5 9.5 11.9 8.1a2.5 2.5 0 0 0-3.5-3.5L7 6'],
     users: ['M6 7.5a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5z', 'M2.25 13.25a3.75 3.75 0 0 1 7.5 0', 'M11.25 7.25a1.75 1.75 0 1 0 0-3.5', 'M11.5 9.75a3 3 0 0 1 2.25 3.5'],
-    bot: ['M8 2.5v2', 'M3.25 5.25h9.5a1.25 1.25 0 0 1 1.25 1.25v5a1.25 1.25 0 0 1-1.25 1.25h-9.5A1.25 1.25 0 0 1 2 11.5v-5a1.25 1.25 0 0 1 1.25-1.25z', 'M5.75 8.75h.01M10.25 8.75h.01'],
     audio: ['M2.75 6.5h2.5l3.25-2.75v8.5L5.25 9.5h-2.5z', 'M10.75 6a3 3 0 0 1 0 4', 'M12.5 4.25a5.5 5.5 0 0 1 0 7.5'],
     prev: ['M10 3.5 5.5 8 10 12.5'],
     next: ['M6 3.5 10.5 8 6 12.5'],
@@ -858,6 +1375,21 @@
     const s = document.createElementNS(SVG, 'svg');
     s.setAttribute('viewBox', '0 0 16 16'); s.setAttribute('width', size || 16); s.setAttribute('height', size || 16);
     s.setAttribute('aria-hidden', 'true'); s.setAttribute('class', 'lw-i'); s.setAttribute('data-icon', name);
+    if (name === 'bot') {
+      const add = (tag, attrs) => {
+        const n = document.createElementNS(SVG, tag);
+        for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+        s.append(n);
+      };
+      add('circle', { cx: '8', cy: '2', r: '1.05', fill: 'currentColor' });
+      add('path', { d: 'M8 2.9v1.85', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.4', 'stroke-linecap': 'round' });
+      add('rect', { x: '2.75', y: '4.75', width: '10.5', height: '8.5', rx: '2.25', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.4' });
+      add('path', { d: 'M1.4 8v2M14.6 8v2', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.4', 'stroke-linecap': 'round' });
+      add('circle', { cx: '6.1', cy: '8.6', r: '1.05', fill: 'currentColor' });
+      add('circle', { cx: '9.9', cy: '8.6', r: '1.05', fill: 'currentColor' });
+      add('path', { d: 'M6.25 11.15h3.5', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.3', 'stroke-linecap': 'round' });
+      return s;
+    }
     for (const d of PATHS[name]) {
       const p = document.createElementNS(SVG, 'path');
       p.setAttribute('d', d);
@@ -1244,7 +1776,8 @@
     const isNarrowPhone = () => (mqNarrowPhone ? mqNarrowPhone.matches : (root.innerWidth || document.documentElement.clientWidth || 1024) < 640);
     let lastPhone = host.isPhone();
     let lastNarrow = isNarrowPhone();
-    const pendingLaunches = new Map();  // mid -> slot reservation token
+    const pendingLaunches = new Map();  // runtime key ('local:<mid>' | 'org:<orgId>:<mid>') -> slot reservation token
+    const isPendingLive = (tok) => !!(tok && !tok.ended && !(typeof tok.isCancelled === 'function' && tok.isCancelled()));
     const runtimeSubs = new Set();      // Stage 3 subscribers
     let launcherHooks = {};
     const curSessionGen = () => (typeof host.sessionGen === 'function' ? host.sessionGen() : 0);
@@ -1253,7 +1786,22 @@
     const supportsMoveBefore = () => !(root.__LYRA_FORCE_NO_MOVE_BEFORE || host.disableMoveBefore)
       && typeof Element !== 'undefined' && typeof Element.prototype.moveBefore === 'function';
     const useStageInlineFallback = (scope, remote) => scope === 'local' && !remote && !supportsMoveBefore();
-    const canStage = (W) => !!(W && W.scope === 'local' && !W.remote && !isEnded(W));
+    const canStage = (W) => !!(W && !isEnded(W) && ((W.scope === 'local' && !W.remote)
+      || (W.remote && typeof host.atrium === 'function' && host.atrium('can', true))));
+    const cssEsc = (s) => (root.CSS && typeof root.CSS.escape === 'function' ? root.CSS.escape(String(s)) : String(s).replace(/["\\]/g, '\\$&'));
+    const resolveRuntimeKey = (idOrKey, scope) => {
+      if (idOrKey && typeof idOrKey === 'object') return idOrKey.key || null;
+      if (typeof idOrKey === 'string' && (idOrKey.startsWith('local:') || idOrKey.startsWith('org:'))) return idOrKey;
+      const num = posInt(Number(idOrKey));
+      return num ? key(scope || 'local', num) : null;
+    };
+    const cardOfRuntime = (idOrKey) => {
+      if (idOrKey && typeof idOrKey === 'object') return idOrKey;
+      const k = resolveRuntimeKey(idOrKey);
+      return k ? (cards.get(k) || null) : null;
+    };
+    const isWidgetConnected = (W) => (W && W.remote && W.env && typeof W.env.connected === 'function'
+      ? !!W.env.connected() : !!host.connected());
     const visibleCap = () => (host.isPhone() ? 1 : 3);
     const persistentCap = () => (host.isPhone() ? 2 : 4);
     const mountedCap = () => (host.isPhone() ? 3 : 6);
@@ -1289,10 +1837,13 @@
       for (const W of cards.values()) if (W.staged) s.add(W.key);
       return s;
     }
-    function reservedPersistentCount(excludeMid) {
-      let n = stagedCards().length;
-      for (const pid of pendingLaunches.keys()) {
-        if (excludeMid == null || pid !== excludeMid) n++;
+    function reservedPersistentCount(excludeKey) {
+      const staged = stagedKeys();
+      let n = staged.size;
+      const ex = excludeKey == null ? null : (typeof excludeKey === 'string' ? excludeKey : key('local', Number(excludeKey)));
+      for (const [pk, tok] of pendingLaunches.entries()) {
+        if (!isPendingLive(tok)) continue;
+        if ((!ex || pk !== ex) && !staged.has(pk)) n++;
       }
       return n;
     }
@@ -1352,12 +1903,12 @@
         const restoreBtn = el('button', {
           type: 'button', class: 'lw-min-restore', 'data-mid': String(W.mid),
           'aria-label': `Restore ${label}`, title: `Restore ${label}`,
-          onclick: () => restoreRuntime(W.mid, { focus: true }),
+          onclick: () => restoreRuntime(W.key, { focus: true }),
         }, ico('float', 13), el('span', { class: 'lw-min-name', text: label }), el('span', { class: 'lw-min-act', text: 'Restore' }));
         const closeBtn = el('button', {
           type: 'button', class: 'lw-min-close', 'data-mid': String(W.mid),
           'aria-label': `Close ${label}`, title: `Close ${label}`,
-          onclick: () => closeRuntime(W.mid),
+          onclick: () => closeRuntime(W.key),
         }, ico('close', 12));
         return el('div', { class: 'lw-min-pill', 'data-mid': String(W.mid) }, restoreBtn, closeBtn);
       });
@@ -1372,6 +1923,10 @@
       const aSnap = audioMod && typeof audioMod.getControllerState === 'function' ? audioMod.getControllerState(W.key) : null;
       return {
         key: W.key,
+        scope: W.scope,
+        remote: !!W.remote,
+        orgId: (W.remote && W.env && W.env.orgId != null) ? Number(W.env.orgId) : null,
+        orgName: (W.remote && W.env && W.env.orgName) || null,
         mid: W.mid,
         convId: convOf(W),
         title: widgetDisplayName(W),
@@ -1400,8 +1955,9 @@
         .sort((a, b) => (a.launchedAt || 0) - (b.launchedAt || 0))
         .map(runtimeSnapshot);
     }
-    function getRuntime(mid) {
-      const W = cards.get(key('local', Number(mid)));
+    function getRuntime(midOrKey) {
+      const k = resolveRuntimeKey(midOrKey);
+      const W = k ? cards.get(k) : null;
       return W && W.staged ? runtimeSnapshot(W) : null;
     }
     function notifyRuntimes() {
@@ -1422,6 +1978,7 @@
         W.card.classList.toggle('is-top-card', isTop);
         W.card.classList.toggle('is-unfocused', multi && isVis && !isTop);
       }
+      syncWidgetKeyShield();
     }
     function reducedMotion() {
       return typeof root.matchMedia === 'function' && root.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -1430,7 +1987,9 @@
       if (!W || !W.card || document.documentElement.dataset.kb === '1') return 'top center';
       const bar = document.getElementById('atrium-bar');
       if (!bar || !bar.isConnected || !bar.getClientRects().length) return 'top center';
-      const target = bar.querySelector(`[data-at-mid="${W.mid}"]`) || bar.querySelector('[data-at-overflow="1"]') || bar;
+      const target = bar.querySelector(`[data-at-rtkey="${cssEsc(W.key)}"]`)
+        || (!W.remote ? bar.querySelector(`[data-at-mid="${W.mid}"]`) : null)
+        || bar.querySelector('[data-at-overflow="1"]') || bar;
       const lr = target.getBoundingClientRect();
       const cr = W.card.getBoundingClientRect();
       if (!(lr.width > 0 && lr.height > 0 && cr.width > 0 && cr.height > 0)) return 'top center';
@@ -1492,16 +2051,108 @@
       anim.onfinish = clear;
       anim.oncancel = clear;
     }
+    function trustFocusTarget(W) {
+      if (!W || !W.card || W.card.dataset.state !== 'trust') return null;
+      const run = W.card.querySelector('.lw-trust .lw-run');
+      if (isFocusableVisible(run)) return run;
+      const btn = W.card.querySelector('.lw-trust button');
+      return isFocusableVisible(btn) ? btn : null;
+    }
+    function captureBoxFocus(W) {
+      if (!W || !W.card || !W.card.isConnected || W.minimized) return null;
+      const ae = document.activeElement;
+      const inBox = !!((W.box && W.box.contains(ae)) || (W.frame && ae === W.frame));
+      if (!inBox) return null;
+      if (ae && ae.matches?.('.lw-trust .lw-run')) return 'run';
+      if (ae && ae.matches?.('.lw-trust .lw-retry')) return 'retry';
+      if (ae && ae.matches?.('.lw-trust .lw-text-btn')) return 'text';
+      if (ae && ae.matches?.('.lw-trust')) return 'trust';
+      return 'run';
+    }
+    function restoreTrustFocus(W, kind) {
+      if (!kind || !W || !W.card || !W.card.isConnected || W.minimized || W.card.dataset.state !== 'trust') return false;
+      if (kind === 'trust') {
+        const box = W.card.querySelector('.lw-trust');
+        const t = isFocusableVisible(box) ? box : W.card;
+        if (t && typeof t.focus === 'function') { t.focus({ preventScroll: true }); return true; }
+        return false;
+      }
+      const sel = kind === 'retry' ? '.lw-trust .lw-retry'
+        : kind === 'text' ? '.lw-trust .lw-text-btn'
+        : '.lw-trust .lw-run';
+      let target = W.card.querySelector(sel);
+      if (!isFocusableVisible(target)) target = trustFocusTarget(W);
+      if (target && typeof target.focus === 'function') { target.focus({ preventScroll: true }); return true; }
+      return false;
+    }
+    let kbdFocusEl = null;
+    function clearKbdFocus(el) {
+      const target = el || kbdFocusEl;
+      if (target) {
+        target.classList.remove('lw-kbd-focus');
+        if (target === kbdFocusEl) kbdFocusEl = null;
+      }
+    }
+    function focusFromKeyboard(el) {
+      clearKbdFocus();
+      if (!el || typeof el.focus !== 'function') return;
+      el.focus({ preventScroll: true });
+      if (document.activeElement === el) {
+        el.classList.add('lw-kbd-focus');
+        kbdFocusEl = el;
+        el.addEventListener('blur', () => clearKbdFocus(el), { once: true });
+      }
+    }
+    function focusOverlaySurface(W) {
+      clearKbdFocus();
+      if (!W || !W.card || !W.card.isConnected || W.minimized) return false;
+      const st = W.card.dataset.state;
+      const target = st === 'trust' ? W.card.querySelector('.lw-trust')
+        : st === 'error' ? W.card.querySelector('.lw-dead') : null;
+      if (target && isFocusableVisible(target) && typeof target.focus === 'function') {
+        target.focus({ preventScroll: true });
+        return true;
+      }
+      return false;
+    }
+    function focusCardSurface(W) {
+      clearKbdFocus();
+      if (!W || !W.card || !W.card.isConnected || W.minimized) return false;
+      if (focusOverlaySurface(W)) return true;
+      if (typeof W.card.focus === 'function') { W.card.focus({ preventScroll: true }); return true; }
+      return false;
+    }
+    function focusWidgetNeutral(W, opts) {
+      clearKbdFocus();
+      if (!W || !W.card || !W.card.isConnected || W.minimized) return false;
+      if (focusOverlaySurface(W)) {
+        W.pendingFrameFocus = false;
+        return true;
+      }
+      if (!isInlinePreview(W) && W.frame && W.port && W.ready) {
+        W.pendingFrameFocus = false;
+        enterFrame(W, opts && opts.preserve ? { preserve: true } : { body: true });
+        return true;
+      }
+      const st = W.card.dataset.state;
+      W.pendingFrameFocus = !isInlinePreview(W) && !collapsed.has(W.key) && st !== 'trust' && st !== 'error';
+      if (typeof W.card.focus === 'function') { W.card.focus({ preventScroll: true }); return true; }
+      return false;
+    }
     function focusRuntime(W, opts) {
       cancelDeferredFocusRestore();
-      if (typeof W === 'number' || typeof W === 'string') W = cards.get(key('local', Number(W)));
+      if (typeof W === 'number' || typeof W === 'string') W = cardOfRuntime(W);
       if (!W || !W.staged) return false;
       const vis = visibleStagedCards();
       const alreadyTop = !W.minimized && (vis.length === 1
         ? (vis[0] === W && W.lastFocusedAt > 0 && (!W.card || W.expanded || W.card.style.zIndex === '1'))
         : (vis.length > 1 && vis.includes(W) && W.card && W.card.style.zIndex === String(vis.length)
             && vis.every((x) => x === W || (W.lastFocusedAt || 0) > (x.lastFocusedAt || 0))));
-      if (alreadyTop) { syncTopStageCard(); return true; }
+      if (alreadyTop) {
+        syncTopStageCard();
+        if (opts && opts.focus && !W.minimized) focusWidgetNeutral(W);
+        return true;
+      }
       W.lastFocusedAt = ++focusSeq;
       const list = vis.sort((a, b) => (a.lastFocusedAt || 0) - (b.lastFocusedAt || 0));
       for (let i = 0; i < list.length; i++) {
@@ -1511,6 +2162,7 @@
         }
       }
       syncTopStageCard();
+      if (opts && opts.focus && !W.minimized) focusWidgetNeutral(W);
       // Never synchronously mutate Atrium DOM inside a tap's pointerdown/focusin (iOS Safari cancels click synthesis).
       if (opts && opts.fromPointer) setTimeout(() => notifyRuntimes(), 0);
       else notifyRuntimes();
@@ -1519,10 +2171,10 @@
     function buildAtriumPlaceholder(W) {
       const h = W.heldH || heightHint(W.m && W.m.widget && W.m.widget.height_hint);
       const label = hasAtriumLauncher() ? 'Active in Atrium' : (W.minimized ? 'Minimized widget' : 'Floating widget');
-      return el('div', { class: 'lw-held lw-atrium-held', 'data-widget-held': String(W.mid), style: `height:${h}px` },
+      return el('div', { class: 'lw-held lw-atrium-held', 'data-widget-held': String(W.mid), 'data-widget-scope': W.scope, style: `height:${h}px` },
         ico('float', 14),
         el('span', { text: label }),
-        el('button', { type: 'button', class: 'lw-act ctl-face', onclick: () => restoreRuntime(W.mid, { focus: true }) }, 'Restore'));
+        el('button', { type: 'button', class: 'lw-act ctl-face', onclick: () => restoreRuntime(W.key, { focus: true }) }, 'Restore'));
     }
     function screenToStageWorld(rect) {
       const st = ensureStage().getBoundingClientRect();
@@ -1557,9 +2209,10 @@
       st.top = Math.round(wa.top * 100) / 100 + 'px';
       st.width = Math.round(wa.width * 100) / 100 + 'px';
       const cardH = Math.round(W.card.offsetHeight);
+      let anchorResized = false;
       if (cardH > 0) {
         const curH = parseFloat(W.inlineAnchor.style.height) || 0;
-        if (Math.abs(curH - cardH) >= 1) W.inlineAnchor.style.height = cardH + 'px';
+        if (Math.abs(curH - cardH) >= 1) { W.inlineAnchor.style.height = cardH + 'px'; anchorResized = true; }
       }
       const clipTop = Math.max(0, Math.ceil((br.top - ar.top) / s));
       const clipBottom = Math.max(0, Math.ceil((ar.bottom - br.bottom) / s));
@@ -1568,6 +2221,20 @@
       st.clipPath = (clipTop || clipBottom || clipLeft || clipRight)
         ? `inset(${clipTop}px ${clipRight}px ${clipBottom}px ${clipLeft}px)` : '';
       W.card.classList.remove('is-clipped-out');
+      if (anchorResized) scheduleStageInlineSync();
+    }
+    let stageInlineRaf = 0;
+    function syncAllStageInline(exceptW) {
+      for (const x of cards.values()) {
+        if (x !== exceptW && x.stageInline && !x.staged && !x.expanded) syncStageInline(x);
+      }
+    }
+    function scheduleStageInlineSync() {
+      if (stageInlineRaf) return;
+      stageInlineRaf = requestAnimationFrame(() => {
+        stageInlineRaf = 0;
+        syncAllStageInline(null);
+      });
     }
     function stopStageInline(W) {
       if (!W) return;
@@ -1625,7 +2292,7 @@
       if (!W || (!force && (!W.card || !W.card.contains(document.activeElement)))) return;
       if (tryFocusOutside(W, explicitTarget, false)) return;
       try {
-        if (typeof launcherHooks.focusItem === 'function' && launcherHooks.focusItem(W.mid) && focusLandedOutside(W)) return;
+        if (typeof launcherHooks.focusItem === 'function' && launcherHooks.focusItem(W.key) && focusLandedOutside(W)) return;
         if (typeof launcherHooks.focusOverflow === 'function' && launcherHooks.focusOverflow() && focusLandedOutside(W)) return;
       } catch (_e) { /* ignored */ }
       const restoreBtn = W.placeholder && W.placeholder.isConnected ? W.placeholder.querySelector('button') : null;
@@ -1650,19 +2317,23 @@
       const o = opts || {};
       const back = o.triggerEl || document.activeElement;
       const list = stagedCards().sort((a, b) => (a.lastFocusedAt || 0) - (b.lastFocusedAt || 0));
+      let freed = false;
       const dlg = el('dialog', { class: 'lw-dlg lw-chooser-dlg', 'aria-labelledby': 'lw-chooser-title' });
       const closeX = el('button', { type: 'button', class: 'lw-dlg-x ctl-face is-icon', 'aria-label': 'Close', onclick: () => dlg.close() }, ico('close'));
       const ul = el('ul', { class: 'lw-chooser-list', 'aria-label': 'Open Atrium widgets' });
       for (const item of list) {
         const snap = runtimeSnapshot(item);
         const mid = item.mid;
-        const row = el('li', { class: 'lw-chooser-row', 'data-chooser-mid': String(mid) },
+        const rKey = item.key;
+        const row = el('li', { class: 'lw-chooser-row', 'data-chooser-mid': String(mid), 'data-chooser-key': rKey },
           el('div', { class: 'lw-chooser-meta' },
             el('span', { class: 'lw-chooser-title', text: snap.title || ('Widget #' + mid) }),
+            snap.orgName ? el('span', { class: 'lw-chooser-chip', text: snap.orgName }) : null,
             el('span', { class: 'lw-chooser-chip', text: snap.minimized ? 'Minimized' : 'Visible' }),
             snap.audioPlaying ? el('span', { class: 'lw-chooser-chip is-audio', text: 'Playing' }) : null),
           el('button', { type: 'button', class: 'danger lw-chooser-close ctl-face', onclick: () => {
-            closeRuntime(mid, { reason: 'chooser' });
+            freed = true;
+            closeRuntime(rKey, { reason: 'chooser' });
             dlg.close();
             if (typeof o.onFreed === 'function') o.onFreed();
           } }, 'Close'));
@@ -1682,6 +2353,7 @@
       dlg.addEventListener('close', () => {
         if (chooserDlg === dlg) chooserDlg = null;
         dlg.remove();
+        if (!freed && typeof o.onCancel === 'function') o.onCancel();
         if (back && back.isConnected && typeof back.focus === 'function' && (!document.activeElement || document.activeElement === document.body)) {
           back.focus({ preventScroll: true });
         }
@@ -1859,9 +2531,13 @@
     function cap() { return mountedCap(); }
     function stagedMountedCount(excludeW) {
       let n = 0;
-      const exMid = excludeW ? excludeW.mid : null;
-      for (const pid of pendingLaunches.keys()) {
-        if (exMid == null || pid !== exMid) n++;
+      const exKey = excludeW ? excludeW.key : null;
+      for (const [pk, tok] of pendingLaunches.entries()) {
+        if (!isPendingLive(tok)) continue;
+        if (exKey != null && pk === exKey) continue;
+        const existing = cards.get(pk);
+        if (existing && existing.staged && (existing.frame || existing.loading)) continue;
+        n++;
       }
       for (const x of cards.values()) {
         if (x !== excludeW && x.staged && (x.frame || x.loading)) n++;
@@ -1959,7 +2635,7 @@
     // since (a 409 carries no revision, so W.shaAhead marks a digest newer than W.knownRev).
     function behind(W, rev, sha) { return W.knownRev > rev || (!!W.shaAhead && W.knownRev === rev && sha !== W.sha); }
     // A summary only ever moves forward by revision: a late read never brings back an older description.
-    function noteSummary(W, text, rev) {
+    function noteSummary(W, text, rev, opts) {
       if (typeof text !== 'string' || !text) return;
       if (typeof rev === 'number') {
         if (W.summaryRev > rev) return;
@@ -1970,7 +2646,7 @@
       if (text === W.summaryNow && !wasUnknown) return;
       W.summaryNow = text;
       if (W.summary) W.summary.textContent = text;
-      if (wasUnknown && W.card && W.card.dataset.state === 'trust') showTrust(W);
+      if (wasUnknown && W.card && W.card.dataset.state === 'trust' && !(opts && opts.skipTrustRender)) showTrust(W);
       else if (W.trustSum) W.trustSum.textContent = text;
       paintText(W);
     }
@@ -2019,8 +2695,8 @@
       const prev = cards.get(k);
       const w = m.widget;
       const canonicalConv = posInt(m.conversation_id) || posInt(env && env.convId) || (prev && prev.convId) || null;
-      // Task #377 Stage 2: single-instance invariant — never tear down an active staged runtime when its transcript remounts.
-      if (prev && prev.staged && scope === 'local' && !(env && env.remote)) {
+      // Task #377 Stage 2 / #401 Part 2: single-instance invariant — never tear down an active staged runtime when its transcript remounts.
+      if (prev && prev.staged && prev.scope === scope) {
         prev.m = m;
         if (canonicalConv) prev.convId = canonicalConv;
         applyBotMeta(prev, prev, w);
@@ -2034,7 +2710,7 @@
         watchThread(prev.placeholder.closest('#ext-thread-view, #messages'));
         if (prev.card && prev.floating) floatLabel(prev, true);
         if (w.mode === 'live' && (w.ended || isEnded(prev))) {
-          closeRuntime(m.id, { ended: true, reason: 'ended' });
+          closeRuntime(prev.key, { ended: true, reason: 'ended' });
           return null;
         }
         if ('custom_name' in w || 'display_name' in w || 'can_rename' in w) {
@@ -2054,7 +2730,12 @@
         contentH: prev.contentH, audioPresented: prev.audioPresented, bot: prev.bot, botId: prev.botId, botRev: prev.botRev, botSeq: prev.botSeq,
         botEventSeq: prev.botEventSeq, botLifeSeq: prev.botLifeSeq, botSeqFloor: prev.botSeqFloor, quietEvent: prev.quietEvent } : {}, {
         key: k, scope, mid: m.id, convId: canonicalConv, m, env: env || {}, remote: !!(env && env.remote), want: true,
-        runtimeId: { org: curOrgKey(), principal: viewerIdNow(), sessionGen: curSessionGen(), mid: m.id },
+        runtimeId: {
+          org: (env && env.remote) ? scope : curOrgKey(),
+          principal: (env && env.remote) ? (env.viewerId ?? null) : viewerIdNow(),
+          sessionGen: curSessionGen(),
+          mid: m.id,
+        },
       });
       // A joined org's widget talks to its own org through that org's worker; a Home widget through the board.
       W.api = (method, path, body) => (W.env.api || host.api)(method, path, body);
@@ -2098,8 +2779,8 @@
     function build(W) {
       const w = W.m.widget, live = w.mode === 'live';
       W.badge = el('span', { class: 'lw-badge' });
-      W.priv = el('span', { class: 'lw-private', 'data-tip': 'Part of this widget is sent only to you', hidden: true },
-        ico('lock', 11), el('span', { text: 'Private to you' }));
+      W.priv = el('span', { class: 'lw-private', role: 'img', 'aria-label': 'Private to you',
+        'data-tip': 'Part of this widget is sent only to you', hidden: true }, ico('lock', 12));
       W.title = el('span', { class: 'lw-title', text: widgetDisplayName(W) });
       const tool = (name, label, fn, cls) => el('button', { type: 'button', class: 'lw-tool ctl-face is-icon' + (cls ? ' ' + cls : ''), 'aria-label': label,
         'data-tip': label, onclick: fn }, ico(name));
@@ -2133,9 +2814,9 @@
         if (W.staged && W.expanded) {
           if (host.isPhone()) { collapseFull(W); return; }
           if (hasAnchor) { collapseFull(W, false); dock(W); }
-          else closeRuntime(W.mid);
+          else closeRuntime(W.key);
         } else if (W.staged && W.floating && !hasAnchor) {
-          closeRuntime(W.mid);
+          closeRuntime(W.key);
         } else {
           toggleFloat(W);
         }
@@ -2148,31 +2829,37 @@
       // Task #365: "by <name> · Guest" on a widget a Guest authored (text only; it follows swaps live).
       W.authorName = el('span', { class: 'lw-author-name' });
       W.author = el('span', { class: 'lw-author', hidden: true }, W.authorName, el('span', { class: 'lw-author-kind', text: ' · Guest' }));
-      // Task #368: the widget's bot, "<label> (bot)" while it runs (text only, never markup).
-      W.botBadge = el('span', { class: 'lw-bot', role: 'note', hidden: true });
+      // Task #368 / #402: the widget's bot pill — robot glyph + compact label (full semantics in aria-label / tooltip).
+      W.botIco = ico('bot', 12);
+      W.botIco.classList.add('lw-bot-ico');
+      W.botName = el('span', { class: 'lw-bot-name' });
+      W.botBadge = el('span', { class: 'lw-bot', role: 'note', hidden: true }, W.botIco, W.botName);
       W.headIco = ico('widget');
       W.headIco.classList.add('lw-head-ico');
       W.head = el('div', { class: 'lw-head' }, W.headIco, W.title, W.author, W.badge, W.botBadge, W.priv, W.tools);
       W.head.addEventListener('pointerdown', (ev) => startDrag(W, ev));
+      W.head.addEventListener('dblclick', (ev) => onHeadDblClick(W, ev));
       W.head.addEventListener('dragstart', (ev) => { if (W.floating && !W.dockMode) ev.preventDefault(); });
       W.body = el('div', { class: 'lw-body' });
       W.body.style.height = heightHint(w.height_hint) + 'px';
       W.box = el('div', { class: 'lw-frame-box', tabindex: '-1', role: 'group',
         'aria-label': `${widgetDisplayName(W) || w.title}. Enter to use the widget, Escape to leave it.` });
+      W.previewShield = el('div', { class: 'lw-preview-shield', 'aria-hidden': 'true' });
       W.hint = el('span', { class: 'lw-hint', text: live ? 'Enter to play · Esc to leave' : 'Enter to use · Esc to leave' });
-      W.box.append(W.body, W.hint);
+      W.box.append(W.body, W.previewShield, W.hint);
       // Task #373: host-owned audio strip sits directly below the sandboxed widget frame.
       W.audioHost = el('div', { class: 'lw-audio-host', hidden: true });
       W.text = el('div', { class: 'lw-text', hidden: true });
       // Task #366: who last edited the state (text only, never markup), so a collaborator cannot pass as the controller.
       W.edited = el('div', { class: 'lw-edited', hidden: true });
-      W.strip = live ? el('div', { class: 'lw-strip', role: 'status' }) : null;
+      W.strip = live ? el('div', { class: 'lw-strip', role: 'status', hidden: true }) : null;
+      W.statusLive = live ? el('span', { class: 'sr-only lw-status-live', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' }) : null;
       W.summary = el('div', { class: 'lw-summary', hidden: true });
       W.grip = el('div', { class: 'lw-grip', 'aria-hidden': 'true' });
       W.grip.addEventListener('pointerdown', (ev) => startResize(W, ev));
       W.grip.addEventListener('dragstart', (ev) => ev.preventDefault());
-      const card = el('div', { class: 'lw-card' + (live ? ' is-live' : ''), 'data-widget-mid': W.mid },
-        W.head, W.summary, W.box, W.audioHost, W.edited, W.text, W.strip, W.grip);
+      const card = el('div', { class: 'lw-card' + (live ? ' is-live' : ''), 'data-widget-mid': W.mid, 'data-lw-scope': W.scope, tabindex: '-1' },
+        W.head, W.summary, W.box, W.audioHost, W.edited, W.text, W.strip, W.statusLive, W.grip);
       card.addEventListener('pointerdown', () => {
         if (W.floatAnimKind === 'enter') finishFloatAnim(W);
         if (W.staged && W.floating && !W.minimized && visibleStagedCards().length > 1) focusRuntime(W, { fromPointer: true });
@@ -2192,10 +2879,10 @@
       return card;
     }
 
-    function paint(W) {
+    function paint(W, opts) {
       const w = W.m.widget, st = W.state, live = w.mode === 'live';
       const ended = st ? st.ended : w.ended;
-      const offline = live && !ended && (!host.connected() || !!W.reconnecting);
+      const offline = live && !ended && (!isWidgetConnected(W) || !!W.reconnecting);
       let cls = 'lw-badge', label = 'Static';
       if (W.failed) { cls += ' bad'; label = 'Error'; }
       else if (live && ended) { cls += ' ended'; label = 'Ended'; }
@@ -2211,7 +2898,7 @@
       paintEdited(W);
       paintBot(W, ended);
       const mine = st ? st.private != null : !!w.has_private;
-      W.priv.hidden = !mine || !!ended || host.isPhone() || !!W.floating;   // Task #357: a floating header has no room for it
+      W.priv.hidden = !mine || !!ended;
       syncWidgetDisplayName(W);
       const isCollapsed = collapsed.has(W.key);
       W.card.classList.toggle('is-collapsed', isCollapsed);
@@ -2221,7 +2908,7 @@
       W.collapseBtn.replaceChildren(ico(isCollapsed ? 'open' : 'collapse'));
       W.collapseBtn.setAttribute('aria-label', isCollapsed ? 'Expand widget' : 'Collapse widget');
       W.collapseBtn.dataset.tip = isCollapsed ? 'Expand widget' : 'Collapse widget';
-      floatLabel(W, !!W.floating);                   // Task #356: 'Float widget' on a desktop, 'Dock at the top' on a phone
+      floatLabel(W, (opts && typeof opts === 'object') ? opts : !!W.floating);                   // Task #356: 'Float widget' on a desktop, 'Dock at the top' on a phone
       syncInlinePreview(W);
       if (W.strip) paintStrip(W, offline, ended, mine);
     }
@@ -2321,18 +3008,22 @@
       if (!W.botBadge) return;
       const b = botOf(W);
       const show = !!b && !ended && b.status in BOT_STATUS_TEXT;
-      const text = show ? `${botLabel(W)} (bot${BOT_STATUS_TEXT[b.status]})` : '';
+      const label = show ? botLabel(W) : '';
+      const text = show ? `${label}${BOT_STATUS_TEXT[b.status]}` : '';
       W.botBadge.hidden = !show;
-      if (W.botBadge.textContent !== text) W.botBadge.textContent = text;
+      if (W.botName.textContent !== text) W.botName.textContent = text;
       W.botBadge.className = 'lw-bot' + (show && b.status !== 'active' ? ' is-' + b.status : '');
-      if (show) W.botBadge.dataset.tip = b.status === 'active' ? `${botLabel(W)} is this widget's bot`
-        : b.status === 'offline' ? `${botLabel(W)} (this widget's bot) is offline` : `${botLabel(W)} (this widget's bot) has expired`;
-      else delete W.botBadge.dataset.tip;
+      if (show) {
+        W.botBadge.setAttribute('aria-label', `${label} (bot${BOT_STATUS_TEXT[b.status]})`);
+        W.botBadge.dataset.tip = b.status === 'active' ? `${label} is this widget's bot`
+          : b.status === 'offline' ? `${label} (this widget's bot) is offline` : `${label} (this widget's bot) has expired`;
+      } else {
+        W.botBadge.removeAttribute('aria-label');
+        delete W.botBadge.dataset.tip;
+      }
     }
 
-    // The newer of the last state read and the last event names the last editor (an event may name only a masked "Member").
-    function paintEdited(W) {
-      if (!W.edited) return;
+    function editedInfoOf(W) {
       const st = W.state, ev = W.editEvent;
       let by = st && 'last_edited_by' in st ? st.last_edited_by : null, at = st ? st.last_edited_at : null;
       const stRev = st ? Number(st.rev) || 0 : -1;
@@ -2340,6 +3031,22 @@
       const isBot = !!by && by.kind === 'bot';
       const name = by && (isBot ? (by.label || by.display_name || 'Widget Bot') : (by.display_name || by.handle));
       const text = !name ? '' : isBot ? `Updated by ${name} (bot)` : 'Edited by ' + name;
+      return { text, at };
+    }
+    function quietCountOf(W) {
+      const st = W.state, qe = W.quietEvent;
+      const qOn = st && typeof st.quiet_actions === 'boolean' ? st.quiet_actions
+        : qe && typeof qe.quiet_actions === 'boolean' ? qe.quiet_actions : !!W.m.widget.quiet_actions;
+      const qCount = st && Number.isSafeInteger(st.quiet_action_count) ? st.quiet_action_count
+        : qe && Number.isSafeInteger(qe.quiet_action_count) ? qe.quiet_action_count
+        : Number.isSafeInteger(W.m.widget.quiet_action_count) ? W.m.widget.quiet_action_count : null;
+      return qOn && qCount != null ? qCount : null;
+    }
+
+    // The newer of the last state read and the last event names the last editor (an event may name only a masked "Member").
+    function paintEdited(W) {
+      if (!W.edited) return;
+      const { text, at } = editedInfoOf(W);
       const flip = W.edited.hidden !== !text, renamed = W.edited.textContent !== text;
       W.edited.hidden = !text;
       if (renamed) W.edited.textContent = text;
@@ -2356,58 +3063,75 @@
       return c ? (c.display_name || c.handle || 'the controller') : 'the controller';
     }
 
-    function paintStrip(W, offline, ended, mine) {
-      const s = W.strip, who = controllerName(W), r = W.receipt;
-      const prevH = s.offsetHeight;
-      s.className = 'lw-strip';
-      const parts = [];
-      const lock = (host.isPhone() || W.floating) && mine && !ended
-        ? el('span', { class: 'lw-private' }, ico('lock', 11), el('span', { text: 'Private to you' })) : null;
-      if (ended) {
-        parts.push(ico('ok', 13), el('span', { text: `${who} ended this widget` }));
-      } else if (offline) {
-        s.classList.add('warn');
-        parts.push(ico('warn', 13), el('span', { text: 'Offline · actions are paused until Lyra reconnects' }));
-      } else if (W.sending) {
-        s.classList.add('pending');
-        parts.push(el('span', { class: 'lw-spin' }), el('span', {}, el('b', { text: W.sending }), ` sent · waiting for ${who}`));
-      } else if (r && r.status === 'pending' && W.slow) {
-        s.classList.add('warn');
-        const to = r.waiting_for_bot ? `${r.bot_label || botLabel(W)} (bot)` : who;
-        parts.push(ico('clock', 13), el('span', { text: `Delivered to ${to}, no answer yet` }),
-          el('button', { type: 'button', class: 'lw-act r ctl-face', onclick: () => withdraw(W) }, 'Withdraw'));
-      } else if (r && r.status === 'pending') {
-        s.classList.add('pending');
-        const to = r.waiting_for_bot ? `${r.bot_label || botLabel(W)} (bot)` : who;
-        parts.push(el('span', { class: 'lw-spin' }), el('span', {}, el('b', { text: r.action }), ` delivered · waiting for ${to}`));
-      } else if (r && r.status === 'applied' && W.fresh) {
-        s.classList.add('done');
-        parts.push(ico('ok', 13), el('span', { text: `Your ${r.action} was applied` }),
-          r.applied_rev ? el('span', { class: 'r tnum', text: 'rev ' + r.applied_rev }) : null);
-      } else if (r && r.status === 'rejected' && W.dismissed !== r.id) {
-        s.classList.add('error');
-        parts.push(ico('err', 13), el('span', { text: `${who} didn't apply it${r.reason ? ': ' + r.reason : '.'}` }),
-          el('button', { type: 'button', class: 'lw-act r ctl-face', onclick: () => { W.dismissed = r.id; paint(W); } }, 'Dismiss'));
-      } else if (W.problem) {
-        s.classList.add('error');
-        parts.push(ico('err', 13), el('span', { text: W.problem }),
-          el('button', { type: 'button', class: 'lw-act r ctl-face', onclick: () => { W.problem = null; paint(W); } }, 'Dismiss'));
-      } else {
-        // Task #368: quiet actions show only this viewer's own receipt; the count is an aggregate, never anyone's choice.
-        const st = W.state, qe = W.quietEvent;
-        const qOn = st && typeof st.quiet_actions === 'boolean' ? st.quiet_actions
-          : qe && typeof qe.quiet_actions === 'boolean' ? qe.quiet_actions : !!W.m.widget.quiet_actions;
-        const qCount = st && Number.isSafeInteger(st.quiet_action_count) ? st.quiet_action_count
-          : qe && Number.isSafeInteger(qe.quiet_action_count) ? qe.quiet_action_count
-          : Number.isSafeInteger(W.m.widget.quiet_action_count) ? W.m.widget.quiet_action_count : null;
-        const quiet = qOn && qCount != null ? qCount : null;
-        parts.push(el('span', { class: 'lw-route' }, ico('route', 13), el('span', {}, 'Actions go to ', el('b', { text: who }))),
-          quiet != null ? el('span', { class: 'lw-quiet tnum', 'data-tip': 'Responses stay private; only the total shows',
-            text: `${quiet} response${quiet === 1 ? '' : 's'}` }) : null,
-          W.updatedAt ? el('span', { class: 'r tnum lw-ago', 'data-at': W.updatedAt, text: ago(W.updatedAt) }) : null);
+    function syncStripPlacement(W) {
+      if (!W || !W.card || !W.strip) return;
+      const s = W.strip;
+      const isInline = !W.expanded && !W.floating && !collapsed.has(W.key) && !W.card.classList.contains('is-collapsed');
+      if (s.hidden || !isInline) {
+        W.card.classList.remove('is-strip-flow');
+        W.card.style.removeProperty('--lw-strip-top');
+        return;
       }
-      s.replaceChildren(...[lock, ...parts].filter(Boolean));
-      if ((W.expanded || W.floating) && s.offsetHeight !== prevH) fit(W);
+      const headH = W.head ? W.head.offsetHeight : 0;
+      W.card.style.setProperty('--lw-strip-top', headH + 'px');
+      const bodyVisible = !!(W.box && !W.box.hidden && W.body && !W.body.hidden && !W.body.classList.contains('is-msg'));
+      const targetBodyH = W.body && W.body.style.height ? parseFloat(W.body.style.height) : NaN;
+      const measBodyH = bodyVisible ? W.body.offsetHeight : 0;
+      const bodyH = bodyVisible
+        ? (Number.isFinite(targetBodyH) && targetBodyH > 0 ? Math.min(measBodyH || targetBodyH, targetBodyH) : measBodyH)
+        : 0;
+      const hasShowAll = !!(W.more && W.more.isConnected && !W.more.hidden && W.showAllBtn && W.showAllBtn.getClientRects().length);
+      const stripH = s.offsetHeight;
+      const minNeed = hasShowAll ? (stripH + Math.max(56, (W.showAllBtn.offsetHeight || 34) + 16)) : (stripH + 8);
+      W.card.classList.toggle('is-strip-flow', !bodyVisible || bodyH < minNeed);
+    }
+
+    function paintStrip(W, offline, ended) {
+      const s = W.strip, who = controllerName(W), r = W.receipt;
+      const prevH = s.hidden ? 0 : s.offsetHeight;
+      let cls = 'lw-strip', parts = [], liveMsg = '';
+      if (!ended && offline) {
+        cls = 'lw-strip warn';
+        parts = [ico('warn', 13), el('span', { text: `Offline · actions to ${who} are paused until Lyra reconnects` })];
+      } else if (!ended && r && r.status === 'pending' && W.slow) {
+        cls = 'lw-strip warn';
+        const to = r.waiting_for_bot ? `${r.bot_label || botLabel(W)} (bot)` : who;
+        parts = [ico('clock', 13), el('span', { text: `Delivered to ${to}, no answer yet` }),
+          el('button', { type: 'button', class: 'lw-act r ctl-face', onclick: () => withdraw(W) }, 'Withdraw')];
+      } else if (!ended && r && r.status === 'rejected' && W.dismissed !== r.id) {
+        cls = 'lw-strip error';
+        parts = [ico('err', 13), el('span', { text: `${who} didn't apply it${r.reason ? ': ' + r.reason : '.'}` }),
+          el('button', { type: 'button', class: 'lw-act r ctl-face', onclick: () => { W.dismissed = r.id; paint(W); } }, 'Dismiss')];
+      } else if (!ended && W.problem) {
+        cls = 'lw-strip error';
+        parts = [ico('err', 13), el('span', { text: `${W.problem} · ${who}` }),
+          el('button', { type: 'button', class: 'lw-act r ctl-face', onclick: () => { W.problem = null; paint(W); } }, 'Dismiss')];
+      } else {
+        if (W.sending) liveMsg = `Sent ${W.sending} to ${who}`;
+        else if (r && r.status === 'pending') {
+          const to = r.waiting_for_bot ? `${r.bot_label || botLabel(W)} (bot)` : who;
+          liveMsg = `Sent ${r.action} to ${to}`;
+        } else if (r && r.status === 'applied' && W.fresh) {
+          liveMsg = `Your ${r.action} was applied${r.applied_rev ? ', rev ' + r.applied_rev : ''}`;
+        }
+      }
+      s.className = cls;
+      if (parts.length) {
+        s.hidden = false;
+        s.replaceChildren(...parts);
+        W.lastLiveStatus = '';
+        if (W.statusLive) W.statusLive.textContent = '';
+      } else {
+        s.hidden = true;
+        s.replaceChildren();
+        if (W.statusLive && liveMsg !== (W.lastLiveStatus || '')) {
+          W.lastLiveStatus = liveMsg;
+          W.statusLive.textContent = liveMsg;
+        }
+      }
+      syncStripPlacement(W);
+      const nextH = s.hidden ? 0 : s.offsetHeight;
+      if ((W.expanded || W.floating) && nextH !== prevH) fit(W);
     }
     function ago(at) {
       const s = Math.max(0, Math.round(Date.now() / 1000 - at));
@@ -2465,7 +3189,7 @@
       }
       if (failure) {
         if (W.staged && isRevokedError(failure)) {
-          closeRuntime(W.mid, { purgeAudio: true, reason: 'revoked' });
+          closeRuntime(W.key, { purgeAudio: !W.remote, reason: 'revoked' });
           return;
         }
         showFailure(W, failure.integrity ? 'This widget failed its integrity check and was not run.'
@@ -2482,7 +3206,7 @@
       }
       W.state = newest(W.state, state);
       if (W.staged && isEnded(W)) {
-        closeRuntime(W.mid, { ended: true, reason: 'ended' });
+        closeRuntime(W.key, { ended: true, reason: 'ended' });
         return;
       }
       W.updatedAt = state.updated_at;
@@ -2542,10 +3266,18 @@
       if (W.remote) {
         // Its callers note the summary that came with this digest first; a digest from a 409 comes without one.
         if (ahead) unknownSummary(W);
+        if (W.staged) {
+          const prevFocus = captureBoxFocus(W);
+          teardownFrame(W);
+          if (!collapsed.has(W.key)) showTrust(W, prevFocus);
+          if (W.floating && !W.minimized) fit(W, true);
+          return;
+        }
         if (W.expanded) collapseFull(W);
         if (W.floating) dock(W, false);
+        const prevFocus = captureBoxFocus(W);
         teardownFrame(W);
-        if (!collapsed.has(W.key)) showTrust(W);
+        if (!collapsed.has(W.key)) showTrust(W, prevFocus);
         return;
       }
       if (!W.frame || collapsed.has(W.key)) return;           // the next mount reads the new digest
@@ -2557,7 +3289,7 @@
         if (W.swapToken !== token || W.gen !== gen) return;
         W.swapToken = null;
         if (e && e.changed && spend(W)) { swap(W, e.changed, true); return; }
-        if (W.staged && isRevokedError(e)) { closeRuntime(W.mid, { purgeAudio: true, reason: 'revoked' }); return; }
+        if (W.staged && isRevokedError(e)) { closeRuntime(W.key, { purgeAudio: !W.remote, reason: 'revoked' }); return; }
         showFailure(W, e && e.integrity ? 'This widget failed its integrity check and was not run.' : "This widget didn't start.", true);
         return;
       }
@@ -2601,11 +3333,11 @@
         '<style>' + KIT_CSS + '</style><script>(' + bridge.toString() + ')(' + JSON.stringify(W.nonce) + ',' +
         JSON.stringify(features(W)) + ');</' + 'script></head>' +
         html;
+      W.body.classList.remove('is-msg');
       W.frame = el('iframe', { class: 'lw-frame', sandbox: 'allow-scripts', title: W.m.widget.title,
-        referrerpolicy: 'no-referrer', loading: 'eager' });
+        referrerpolicy: 'no-referrer', loading: 'eager', scrolling: isInlinePreview(W) ? 'no' : null });
       W.frame.style.height = W.body.style.height;
       W.body.replaceChildren(W.frame);
-      W.body.classList.remove('is-msg');
       W.frame.src = host.assetUrl('widget-frame.html');
       clearTimeout(W.readyTimer);
       W.readyTimer = setTimeout(() => { if (!W.ready) showFailure(W, "This widget didn't start.", true); }, READY_MS);
@@ -2619,6 +3351,7 @@
     function viewport(W) {
       const mode = W.minimized ? 'minimized' : W.floating ? 'float' : W.expanded ? 'expanded' : 'inline';
       return { mode, pointer: host.isPhone() ? 'coarse' : 'fine', capped: !!W.capped && mode === 'inline',
+        preview: isInlinePreview(W),
         visible: W.minimized ? false : (!!W.visible || !!W.floating),
         availableHeight: (mode === 'inline' || mode === 'minimized') ? null : (W.availH || null) };
     }
@@ -2629,10 +3362,13 @@
     }
     function postViewport(W) {
       const z = isZoomable(W), zs = zoomScale(), zd = zs > 1;
+      const tt = !!((W.expanded && !W.fullFocusEnd) || (W.floating && !W.minimized));
       W.zoomable = z;
       W.zoomed = zd;
       W.zoomScale = zs;
-      if (W.port) W.port.postMessage({ type: 'lw:viewport', viewport: viewport(W), zoomable: z, zoomed: zd, zoomScale: zs });
+      const vp = viewport(W);
+      W.inPreview = !!vp.preview;
+      if (W.port) W.port.postMessage({ type: 'lw:viewport', viewport: vp, zoomable: z, zoomed: zd, zoomScale: zs, trapTab: tt });
     }
     function syncZoomable() {
       for (const W of cards.values()) {
@@ -2694,9 +3430,11 @@
       W.zoomable = z;
       W.zoomed = zd;
       W.zoomScale = zs;
+      const vp = viewport(W);
+      W.inPreview = !!vp.preview;
       W.frame.contentWindow.postMessage({ type: 'lw:init', version: 1, nonce: W.nonce,
         viewer: { id: v.id, name: v.display_name || v.handle, kind: v.kind, isController: !!v.is_controller },
-        theme, viewport: viewport(W), zoomable: z, zoomed: zd, zoomScale: zs, state, local: W.local || null }, '*', [ch.port2]);
+        theme, viewport: vp, zoomable: z, zoomed: zd, zoomScale: zs, trapTab: !!((W.expanded && !W.fullFocusEnd) || (W.floating && !W.minimized)), state, local: W.local || null }, '*', [ch.port2]);
       // Chat lines the boot state already holds are not sent again; lines that came while the frame started follow it.
       W.chatIds = new Set(state.recent_chat.map((x) => x.id));
       W.chatFloor = state.recent_chat.reduce((a, x) => Math.max(a, x.id), 0);
@@ -2754,7 +3492,7 @@
       const st = frameState(W);
       if (!chatOn(W)) return fail('not_allowed', 'This widget takes no chat.');
       if (st && st.ended) return fail('ended', 'This widget has ended.');
-      if (!host.connected()) return fail('offline', 'Lyra is offline.');
+      if (!isWidgetConnected(W)) return fail('offline', W.remote ? `${W.env.orgName || 'This org'} is offline.` : 'Lyra is offline.');
       // Like an action: the click or key happened in this frame, which holds focus.
       if (document.activeElement !== W.frame || !gesture()) return fail('no_gesture', 'Sending needs a click or a key press.');
       const body = typeof m.body === 'string' ? m.body.trim() : '';
@@ -2768,7 +3506,7 @@
         if (W.port === port) pushChat(W, line);
       } catch (e) {
         const cur = cards.get(W.key);
-        if (cur === W && W.port === port && W.staged && isRevokedError(e)) { closeRuntime(W.mid, { purgeAudio: true, revoked: true, reason: 'revoked' }); return; }
+        if (cur === W && W.port === port && W.staged && isRevokedError(e)) { closeRuntime(W.key, { purgeAudio: !W.remote, revoked: true, reason: 'revoked' }); return; }
         if (cur && cur.staged && isRevokedError(e)) { refresh(cur); return; }
         const [code, text] = CHAT_ERRORS[errorCode(e)] || ['rejected', errorText(e, 'The line was not sent.')];
         fail(code, text);
@@ -2788,7 +3526,7 @@
         answer(W, port, m.id, true, { result: (res && Array.isArray(res.messages) ? res.messages : []).map((x) => chatLine(W, x)).filter(Boolean) });
       } catch (e) {
         const cur = cards.get(W.key);
-        if (cur === W && W.port === port && W.staged && isRevokedError(e)) { closeRuntime(W.mid, { purgeAudio: true, revoked: true, reason: 'revoked' }); return; }
+        if (cur === W && W.port === port && W.staged && isRevokedError(e)) { closeRuntime(W.key, { purgeAudio: !W.remote, revoked: true, reason: 'revoked' }); return; }
         if (cur && cur.staged && isRevokedError(e)) { refresh(cur); return; }
         answer(W, port, m.id, false, { error: { code: 'rejected', message: errorText(e, 'The chat could not be read.') } });
       } finally {
@@ -2833,7 +3571,7 @@
           return;
         }
         if (W.staged && isRevokedError(e)) {
-          closeRuntime(W.mid, { purgeAudio: true, revoked: true, reason: 'revoked' });
+          closeRuntime(W.key, { purgeAudio: !W.remote, revoked: true, reason: 'revoked' });
           return;
         }
       } finally {
@@ -3130,7 +3868,7 @@
         answer(W, port, m.id, true, { result: filterByActiveMedia(W, items) });
       } catch (e) {
         if (!port || W.port !== port || W.gen !== gen || curSessionGen() !== sessGen || cards.get(W.key) !== W) return;
-        if (!host.connected()) return answer(W, port, m.id, false, { error: { code: 'offline', message: 'Lyra is offline.' } });
+        if (!isWidgetConnected(W)) return answer(W, port, m.id, false, { error: { code: 'offline', message: W.remote ? `${W.env.orgName || 'This org'} is offline.` : 'Lyra is offline.' } });
         answer(W, port, m.id, true, { result: [] });
       }
     }
@@ -3193,7 +3931,7 @@
         if (job.aborted || (e && e.name === 'AbortError')) {
           resolveMediaWaiters(W, job.waiters.splice(0), true, { result: null });
         } else {
-          const code = !host.connected() ? 'offline' : 'fetch_failed';
+          const code = !isWidgetConnected(W) ? 'offline' : 'fetch_failed';
           const msg = code === 'offline' ? 'Lyra is offline.' : 'Media could not be loaded.';
           resolveMediaWaiters(W, job.waiters.splice(0), false, { error: { code, message: msg } });
         }
@@ -3389,6 +4127,14 @@
         W.card.dataset.state = 'ready';
         if (W.embeddedAudioId) audioMod?.syncPlayer(W);
         paint(W);
+        if (W.pendingFrameFocus) {
+          W.pendingFrameFocus = false;
+          if ((W.expanded || W.floating) && !W.minimized && !isInlinePreview(W) && !activeMenuW
+              && document.activeElement === W.card
+              && !document.querySelector('dialog[open], #imgpop-dialog[open], .atrium-pop')) {
+            enterFrame(W, { body: true });
+          }
+        }
       } else if (m.type === 'lw:resize') {
         if (!W.minimized) size(W, Number(m.height) || 0);
       } else if (m.type === 'lw:act') {
@@ -3413,10 +4159,29 @@
         if (document.querySelector('#imgpop-dialog[open]')) return;
         if (activeTrack) { activeTrack(true); return; }
         if (W.minimized) return;
-        if (W.staged && W.floating) {
-          if (W.placeholder && W.placeholder.isConnected) dock(W);
-          else minimizeRuntime(W);
-        } else if (W.floating) dock(W); else if (W.expanded) fullViewFocusTarget(W).focus(); else W.box.focus();
+        if (W.floating) {
+          const t = (!W.box.hidden && W.box.isConnected && !W.dockMin) ? W.box
+            : ((W.floatBtn && !W.floatBtn.hidden && isFocusableVisible(W.floatBtn)) ? W.floatBtn
+            : (W.moreBtn && isFocusableVisible(W.moreBtn) ? W.moreBtn : W.box));
+          if (t && typeof t.focus === 'function') t.focus({ preventScroll: true });
+        } else if (W.expanded) {
+          if (W.box && !W.box.hidden && W.box.isConnected && !W.body.classList.contains('is-msg')) W.box.focus({ preventScroll: true });
+          else focusCardSurface(W);
+        } else {
+          W.box.focus();
+        }
+      } else if (m.type === 'lw:tab-out') {
+        if ((!W.expanded && !W.floating) || W.minimized || otherPopoverOpen(W)) return;
+        const dir = m.dir === -1 ? -1 : 1;
+        const stops = fullViewFocusables(W);
+        if (!stops.length) return;
+        const idx = stops.indexOf(W.frame);
+        const next = idx < 0
+          ? (dir > 0 ? 0 : stops.length - 1)
+          : (idx + dir + stops.length) % stops.length;
+        if (W.expanded) W.fullFocusArmed = true;
+        if (stops[next] === W.frame) enterFrame(W, { edge: dir > 0 ? 'first' : 'last' });
+        else focusFromKeyboard(stops[next]);
       } else if (m.type === 'lw:expand') {
         if (!W.minimized && document.activeElement === W.frame && gesture()) expand(W);
       } else if (m.type === 'lw:zoom-arm' || m.type === 'lw:zoom-reset') {
@@ -3467,23 +4232,29 @@
     }
     function isInlinePreview(W) {
       return isInlineCard(W) && isNarrowPhone() && !collapsed.has(W.key) && !W.failed
-        && W.card.dataset.state !== 'trust' && W.card.dataset.state !== 'error';
+        && W.card.dataset.state !== 'trust' && W.card.dataset.state !== 'error'
+        && !(W.body && W.body.classList.contains('is-msg'));
     }
     function syncInlinePreview(W) {
       if (!W || !W.card || !W.box) return;
       const preview = isInlinePreview(W);
+      const prevPreview = W.inPreview;
+      W.inPreview = preview;
       W.card.classList.toggle('is-phone-preview', preview);
       if (W.frame) {
         if (preview) {
           W.frame.tabIndex = -1;
           W.frame.setAttribute('aria-hidden', 'true');
+          W.frame.setAttribute('scrolling', 'no');
           W.frame.inert = true;
         } else {
           W.frame.removeAttribute('tabindex');
           W.frame.removeAttribute('aria-hidden');
+          W.frame.removeAttribute('scrolling');
           W.frame.inert = false;
         }
       }
+      if (W.port && prevPreview !== preview) postViewport(W);
       const wantMore = isInlineCard(W) && !collapsed.has(W.key) && !W.failed
         && W.card.dataset.state !== 'trust' && W.card.dataset.state !== 'error'
         && (!!W.capped || isNarrowPhone());
@@ -3506,6 +4277,7 @@
           if (fb) fb.focus({ preventScroll: true });
         }
       }
+      syncStripPlacement(W);
     }
 
     function size(W, h) {
@@ -3542,6 +4314,7 @@
     // keepChat: a hot swap hands the lines that came while it staged to the frame it builds next.
     function teardownFrame(W, keepChat) {
       clearTimeout(W.readyTimer); clearTimeout(W.slowTimer);
+      W.pendingFrameFocus = false;
       if (panW === W) endCardPan(W, true);
       if (W.zoomArmed) {
         W.zoomArmed = false;
@@ -3621,8 +4394,8 @@
       if (activeMenuW === W) closeMenus();
       if (W.dialogs) closeDialogs(W);
       if (W.stopTrack) W.stopTrack(true);
-      if (W.expanded) collapseFull(W, false);
-      if (W.staged && forget) { closeRuntime(W.mid, { silent: true, fromTeardown: true }); return; }
+      if (W.expanded) { W.returnToFloat = false; collapseFull(W, false); }
+      if (W.staged && forget) { closeRuntime(W.key, { silent: true, fromTeardown: true }); return; }
       if (W.floating) dock(W, false, false);
       if (W.stageInline) {
         stopStageInline(W);
@@ -3653,32 +4426,49 @@
       load(W);
     }
 
+    let overlayA11ySeq = 0;
     function showFailure(W, text, retry) {
+      const wasCardFocus = !!(W.card && document.activeElement === W.card);
       teardownFrame(W);
       W.failed = true;
       W.card.dataset.state = 'error';
       W.body.classList.add('is-msg');
-      W.body.replaceChildren(el('div', { class: 'lw-dead' }, el('span', { text }),
+      const msgId = 'lw-dead-msg-' + (++overlayA11ySeq);
+      W.body.replaceChildren(el('div', { class: 'lw-dead', tabindex: '-1', role: 'region', 'aria-label': 'Widget error', 'aria-describedby': msgId }, el('span', { id: msgId, text }),
         el('span', { class: 'lw-btns' }, retry ? el('button', { type: 'button', class: 'quiet ctl-face', onclick: () => reload(W) }, 'Reload') : null,
           el('button', { type: 'button', class: 'quiet ctl-face', onclick: () => toggleText(W, true) }, 'View as text'))));
       syncInlinePreview(W);
       paint(W);
+      if (wasCardFocus) focusOverlaySurface(W);
     }
 
-    function showTrust(W) {
+    function showTrust(W, savedFocus) {
+      const wasCardFocus = !!(W.card && document.activeElement === W.card);
+      const wantFocus = savedFocus !== undefined ? savedFocus : captureBoxFocus(W);
+      W.pendingFrameFocus = false;
       W.card.dataset.state = 'trust';
       W.body.style.height = '';
       W.body.classList.add('is-msg');
       const org = W.env.orgName || 'a joined org';
-      W.body.replaceChildren(el('div', { class: 'lw-trust' },
-        el('b', { text: `Widget from ${org}` }),
-        (W.trustSum = el('span', { class: 'lw-trust-sum' + (W.summaryUnknown ? ' muted' : ''),
+      const tid = 'lw-trust-' + (++overlayA11ySeq);
+      const titleId = tid + '-h', sumId = tid + '-s', noteId = tid + '-n';
+      W.body.replaceChildren(el('div', { class: 'lw-trust', tabindex: '-1', role: 'region', 'aria-labelledby': titleId, 'aria-describedby': `${sumId} ${noteId}` },
+        el('b', { id: titleId, text: `Widget from ${org}` }),
+        (W.trustSum = el('span', { id: sumId, class: 'lw-trust-sum' + (W.summaryUnknown ? ' muted' : ''),
           text: shownSummary(W) })),
-        el('span', { class: 'muted', text: 'It runs sandboxed: no network, no access to your Lyra session.' }),
-        el('span', { class: 'lw-btns' }, el('button', { type: 'button', class: 'lw-run ctl-face', onclick: () => { trusted.add(trustKey(W)); W.body.replaceChildren(); load(W); } }, 'Run widget'),
+        el('span', { id: noteId, class: 'muted', text: 'It runs sandboxed: no network, no access to your Lyra session.' }),
+        el('span', { class: 'lw-btns' }, el('button', { type: 'button', class: 'lw-run ctl-face', onclick: () => {
+          const hadFocus = !!(document.activeElement && W.box && W.box.contains(document.activeElement));
+          trusted.add(trustKey(W));
+          if (hadFocus && W.box && typeof W.box.focus === 'function') W.box.focus({ preventScroll: true });
+          W.body.replaceChildren();
+          load(W);
+        } }, 'Run widget'),
           W.summaryUnknown ? el('button', { type: 'button', class: 'quiet lw-retry ctl-face', onclick: () => retrySummary(W) }, 'Retry') : null,
-          el('button', { type: 'button', class: 'quiet ctl-face', onclick: () => toggleText(W, true) }, 'View as text'))));
+          el('button', { type: 'button', class: 'quiet lw-text-btn ctl-face', onclick: () => toggleText(W, true) }, 'View as text'))));
       syncInlinePreview(W);
+      if (wantFocus) restoreTrustFocus(W, wantFocus);
+      else if (wasCardFocus) focusOverlaySurface(W);
     }
 
     async function retrySummary(W) {
@@ -3687,10 +4477,11 @@
       try { st = await fetchState(W); } catch (_e) { st = null; }
       if (cards.get(W.key) !== W || gen !== W.gen || W.card.dataset.state !== 'trust') return;
       if (!st) { if (W.trustSum) W.trustSum.textContent = 'Still unavailable. Try again later.'; return; }
+      const prevFocus = captureBoxFocus(W);
       seenRev(W, st.rev);
       if (st.bundle_sha256 && st.bundle_sha256 !== W.sha) adopt(W, st.bundle_sha256);    // moved on again: still gated
-      noteSummary(W, st.summary, st.rev);
-      showTrust(W);
+      noteSummary(W, st.summary, st.rev, { skipTrustRender: true });
+      showTrust(W, prevFocus);
     }
 
     function toggleText(W, show) {
@@ -3722,7 +4513,7 @@
         return fail('updating', UPDATING);
       }
       if (st.ended) return fail('ended', 'This widget has ended.');
-      if (!host.connected()) return fail('offline', 'Lyra is offline.');
+      if (!isWidgetConnected(W)) return fail('offline', W.remote ? `${W.env.orgName || 'This org'} is offline.` : 'Lyra is offline.');
       // The click happened in this frame: it holds focus. (The bridge also checks the frame's own user activation.)
       if (document.activeElement !== W.frame || !gesture()) return fail('no_gesture', 'Actions need a click or a key press.');
       if (W.sending || (W.receipt && W.receipt.status === 'pending')) return fail('busy', 'The last action is still on its way.');
@@ -3744,7 +4535,7 @@
       } catch (e) {
         W.sending = null;
         const cur = cards.get(W.key);
-        if (cur === W && W.port === port && W.staged && isRevokedError(e)) { fail('revoked', 'Access to this widget was revoked.'); closeRuntime(W.mid, { purgeAudio: true, revoked: true, reason: 'revoked' }); return; }
+        if (cur === W && W.port === port && W.staged && isRevokedError(e)) { fail('revoked', 'Access to this widget was revoked.'); closeRuntime(W.key, { purgeAudio: !W.remote, revoked: true, reason: 'revoked' }); return; }
         if (cur && cur.staged && isRevokedError(e)) { fail('revoked', 'Access to this widget was revoked.'); refresh(cur); return; }
         const code = errorCode(e);
         const map = { stale_rev: ['stale_rev', 'The widget changed. Try again.'], action_busy: ['busy', 'Your last action is still pending.'],
@@ -3808,7 +4599,7 @@
             }
             if (W.staged) {
               if (isRevokedError(e)) {
-                closeRuntime(W.mid, { purgeAudio: true, revoked: true, reason: 'revoked' });
+                closeRuntime(W.key, { purgeAudio: !W.remote, revoked: true, reason: 'revoked' });
                 return;
               }
               W.reconnecting = true;
@@ -3840,7 +4631,7 @@
             syncMediaManifest(W, st.media_ids, st.media, st.rev);
             if (st.ended) audioMod?.syncPlayer(W);
             if (st.ended && W.staged) {
-              closeRuntime(W.mid, { ended: true, reason: 'ended' });
+              closeRuntime(W.key, { ended: true, reason: 'ended' });
               return;
             }
             // New HTML: the swap stages it with its own state. The running frame only hears state for its bundle.
@@ -3887,16 +4678,18 @@
     }
 
     function onEvent(type, d, scope) {
-      if (type === 'widget' && d.ended && (scope || 'local') === 'local') {
-        const endedId = posInt(Number(d.message_id));
-        const tok = endedId ? pendingLaunches.get(endedId) : null;
+      const evScope = scope || 'local';
+      const evId = posInt(Number(d.message_id));
+      const evKey = evId ? key(evScope, evId) : null;
+      if (type === 'widget' && d.ended && evKey) {
+        const tok = pendingLaunches.get(evKey);
         if (tok) {
           tok.ended = true;
-          pendingLaunches.delete(endedId);
+          pendingLaunches.delete(evKey);
           notifyRuntimes();
         }
       }
-      const W = cards.get(key(scope || 'local', d.message_id));
+      const W = evKey ? cards.get(evKey) : cards.get(key(evScope, d.message_id));
       if (!W) return;
       if (type === 'widget') {
         if (typeof d.is_guest_author === 'boolean') {
@@ -3940,7 +4733,7 @@
         if (d.ended) {
           W.ended = true;
           if (W.staged) {
-            closeRuntime(W.mid, { ended: true, reason: 'ended' });
+            closeRuntime(W.key, { ended: true, reason: 'ended' });
             return;
           }
           if (audioMod) audioMod.onWidgetEnded(W.key);
@@ -3957,7 +4750,7 @@
         // changes neither the summary nor the digest: a swap never adopts a digest without its own summary.
         const old = behind(W, d.rev, d.bundle_sha256);
         seenRev(W, d.rev);
-        if (!old) noteSummary(W, d.summary, d.rev);
+        if (!old) noteSummary(W, d.summary, d.rev, { skipTrustRender: !!(W.remote && d.bundle_sha256 && d.bundle_sha256 !== W.sha) });
         if (!old && Array.isArray(d.media_ids)) syncMediaManifest(W, d.media_ids, null, d.rev);
         if (!old && d.bundle_sha256 && d.bundle_sha256 !== W.sha) {
           swap(W, d.bundle_sha256);
@@ -4002,9 +4795,18 @@
       return true;
     }
 
+    function refreshScope(scope) {
+      if (!scope) return;
+      for (const W of Array.from(cards.values())) {
+        if (!W.staged || W.scope !== scope) continue;
+        if (W.card) paint(W);
+        refresh(W);
+        if (W.port && chatOn(W)) recoverChat(W);
+      }
+    }
     function refreshStaged() {
       for (const W of Array.from(cards.values())) {
-        if (!W.staged) continue;
+        if (!W.staged || W.remote) continue;
         if (W.card) paint(W);
         refresh(W);
         if (W.port && chatOn(W)) recoverChat(W);
@@ -4013,6 +4815,7 @@
     }
     function connection(up) {
       for (const W of cards.values()) {
+        if (W.remote) continue;
         if (W.staged) {
           paint(W);
           if (up) {
@@ -4046,6 +4849,7 @@
       if (panW && !panW.staged) endCardPan(panW, true);
       for (const W of cards.values()) {
         if (!W.expanded) continue;
+        W.returnToFloat = false;
         if (W.staged && isNarrowPhone()) minimizeRuntime(W, { auto: true, skipAnim: true });
         else collapseFull(W, false);
       }
@@ -4058,6 +4862,7 @@
       clearToasts();                                 // R2: no widget toast outlives the thread
       closeMenus();
       closeLiveListMenu(false);
+      syncWidgetKeyShield();
     }
     // The thread is on screen again (back from another tab, the phone's list or a joined chat).
     function resume() {
@@ -4078,15 +4883,26 @@
         closeMenus();
         closeLiveListMenu(false);
         if (audioMod) audioMod.dropAccount();
+      } else {
+        const prefix = scope + ':';
+        for (const pk of Array.from(pendingLaunches.keys())) {
+          if (pk.startsWith(prefix)) pendingLaunches.delete(pk);
+        }
       }
+      let closedAnyStaged = false;
       for (const W of Array.from(cards.values())) {
         if (W.scope !== scope) continue;
         if (W.renameAbort) { try { W.renameAbort.abort(); } catch (_e) {} W.renameAbort = null; }
-        if (W.staged) closeRuntime(W.mid, { silent: true, fromTeardown: true });
-        else teardown(W, true);
+        if (W.staged) {
+          closedAnyStaged = true;
+          closeRuntime(W.key, { silent: true, fromTeardown: true });
+        } else teardown(W, true);
       }
       if (scope === 'local') {
         if (minTrayEl) { minTrayEl.remove(); minTrayEl = null; }
+        maybeRemoveStage();
+        notifyRuntimes();
+      } else if (closedAnyStaged) {
         maybeRemoveStage();
         notifyRuntimes();
       }
@@ -4105,9 +4921,10 @@
       closeChooser();
       closeMenus();
       closeLiveListMenu(false);
-      for (const W of stagedCards()) closeRuntime(W.mid, { silent: true, fromTeardown: true });
+      for (const W of stagedCards()) closeRuntime(W.key, { silent: true, fromTeardown: true });
       if (minTrayEl) { minTrayEl.remove(); minTrayEl = null; }
       maybeRemoveStage();
+      syncWidgetKeyShield();
       notifyRuntimes();
     }
     function onAudioChange() {
@@ -4116,7 +4933,7 @@
 
     // ---- collapse, full view, more ----
     function toggleCollapse(W) {
-      if (W.expanded) collapseFull(W, false);
+      if (W.expanded) { W.returnToFloat = false; collapseFull(W, false); }
       if (W.floating) dock(W, false);
       if (collapsed.has(W.key)) collapsed.delete(W.key); else collapsed.add(W.key);
       writeCollapsed(collapsed);
@@ -4130,6 +4947,8 @@
     }
 
     function fullViewFocusTarget(W) {
+      const tf = trustFocusTarget(W);
+      if (tf) return tf;
       if (W.tl && !W.tl.hidden) return (W.returnToStage && W.staged) ? W.expandBtn : W.closeBtn;
       if (isNarrowPhone() && W.minBtn && !W.minBtn.hidden) return W.minBtn;
       return W.closeBtn;
@@ -4161,6 +4980,7 @@
     }
     function syncFullFocusEnd(W) {
       if (!W) return;
+      const hadEnd = !!W.fullFocusEnd;
       const want = !!(W.expanded && isNarrowPhone() && W.card && W.card.isConnected);
       if (want) {
         if (!W.fullFocusEnd || W.fullFocusEnd.parentNode !== W.card) {
@@ -4174,14 +4994,110 @@
         W.fullFocusEnd.remove();
         W.fullFocusEnd = null;
       }
+      if (hadEnd !== !!W.fullFocusEnd && W.port) postViewport(W);
+    }
+    function otherPopoverOpen(W) {
+      if (activeMenuW || document.querySelector('dialog[open], #imgpop-dialog[open], .atrium-pop')) return true;
+      for (const p of document.querySelectorAll(':popover-open')) {
+        if (p === (W && W.card) || p.id === 'zoom-hud' || p.id === 'lyra-tip' || p.getAttribute('role') === 'tooltip' || p.classList.contains('lw-toasts')) continue;
+        if (p.classList.contains('lw-card') && p.classList.contains('is-floating') && !p.classList.contains('is-expanded')) continue;
+        return true;
+      }
+      return false;
+    }
+    function nextFocusStop(stops, ae, shift) {
+      if (!stops.length) return -1;
+      const cur = stops.indexOf(ae);
+      if (cur >= 0) return (cur + (shift ? -1 : 1) + stops.length) % stops.length;
+      if (ae && typeof ae.compareDocumentPosition === 'function') {
+        if (!shift) {
+          for (let i = 0; i < stops.length; i++) {
+            if (ae.compareDocumentPosition(stops[i]) & 4) return i;
+          }
+        } else {
+          for (let i = stops.length - 1; i >= 0; i--) {
+            const pos = ae.compareDocumentPosition(stops[i]);
+            if ((pos & 2) && !(pos & 16)) return i;
+          }
+        }
+      }
+      return shift ? stops.length - 1 : 0;
+    }
+    let widgetKeyShieldOn = false;
+    function onWidgetKeyShield(ev) {
+      if (ev.isComposing || ev.keyCode === 229 || activeTrack || document.querySelector('dialog[open], #imgpop-dialog[open]')) return;
+      let expW = null;
+      for (const W of cards.values()) {
+        if (W.expanded && W.card && W.card.isConnected) { expW = W; break; }
+      }
+      if (expW) {
+        if (otherPopoverOpen(expW)) return;
+        if (ev.target && ev.target.closest?.('.lw-menu, .lw-dlg, [role="menu"], [role="listbox"]')) return;
+        if (ev.key === 'Tab' && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.defaultPrevented) {
+          const stops = fullViewFocusables(expW);
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (!stops.length) return;
+          const next = nextFocusStop(stops, document.activeElement, ev.shiftKey);
+          expW.fullFocusArmed = true;
+          if (stops[next] === expW.frame && !expW.fullFocusEnd) {
+            enterFrame(expW, { edge: ev.shiftKey ? 'last' : 'first' });
+          } else if (stops[next] === expW.frame) {
+            stops[next].focus({ preventScroll: true });
+          } else {
+            focusFromKeyboard(stops[next]);
+          }
+          return;
+        }
+        if (!expW.card.contains(ev.target) && !ev.target?.closest?.('#zoom-hud, .lw-toasts') && ev.key !== 'Escape') {
+          const isZoomKey = ev.key === 'Alt' || ev.key === 'Meta'
+            || ((ev.key === '0' || ev.code === 'Digit0' || ev.code === 'Numpad0') && (ev.altKey || ev.metaKey) && !ev.ctrlKey && !ev.shiftKey);
+          if (!isZoomKey) {
+            ev.preventDefault();
+            ev.stopPropagation();
+          }
+        }
+        return;
+      }
+      if (ev.key === 'Tab' && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.defaultPrevented) {
+        const fc = ev.target && ev.target.closest ? ev.target.closest('.lw-card.is-floating') : null;
+        if (fc && !ev.target.closest('.lw-menu, .lw-dlg, [role="menu"], [role="listbox"]')) {
+          const floatCardW = fc._lw;
+          if (floatCardW && floatCardW.card === fc && floatCardW.floating && !floatCardW.minimized && !otherPopoverOpen(floatCardW)) {
+            const stops = fullViewFocusables(floatCardW);
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!stops.length) return;
+            const next = nextFocusStop(stops, document.activeElement, ev.shiftKey);
+            if (stops[next] === floatCardW.frame) {
+              enterFrame(floatCardW, { edge: ev.shiftKey ? 'last' : 'first' });
+            } else {
+              focusFromKeyboard(stops[next]);
+            }
+          }
+        }
+      }
+    }
+    function syncWidgetKeyShield() {
+      let want = false;
+      for (const W of cards.values()) {
+        if (W.expanded || (W.floating && !W.minimized)) { want = true; break; }
+      }
+      if (want && !widgetKeyShieldOn) {
+        widgetKeyShieldOn = true;
+        root.addEventListener('keydown', onWidgetKeyShield, true);
+      } else if (!want && widgetKeyShieldOn) {
+        widgetKeyShieldOn = false;
+        root.removeEventListener('keydown', onWidgetKeyShield, true);
+      }
     }
     function exitFullLayer(W) {
       W.expanded = false;
       W.autoPromotedFull = false;
       W.fullFocusArmed = false;
+      W.pendingFrameFocus = false;
       syncFullFocusEnd(W);
       if (W.onDocKey) { document.removeEventListener('keydown', W.onDocKey, true); W.onDocKey = null; }
-      if (W.onFullTab) { root.removeEventListener('keydown', W.onFullTab, true); W.onFullTab = null; }
       if (W.onFullFocusIn) { document.removeEventListener('focusin', W.onFullFocusIn, true); W.onFullFocusIn = null; }
       if (W.onStageResize) {
         root.removeEventListener('resize', W.onStageResize);
@@ -4196,10 +5112,11 @@
       W.card.style.transformOrigin = '';
       W.held && W.held.remove();
       W.held = null;
+      syncWidgetKeyShield();
     }
     function promoteExpandedToStaged(W, opts) {
       if (!W || W.staged || !canStage(W)) return false;
-      if (reservedPersistentCount(W.mid) >= persistentCap()) {
+      if (reservedPersistentCount(W.key) >= persistentCap()) {
         openCloseChooser({
           targetTitle: widgetDisplayName(W) || ('Widget #' + W.mid),
           triggerEl: W.minBtn,
@@ -4235,7 +5152,9 @@
         else if (W.card.isConnected) W.card.after(W.placeholder);
         ensureStage().moveBefore(W.card, null);
       }
-      pendingLaunches.delete(W.mid);
+      syncAllStageInline(W);
+      scheduleStageInlineSync();
+      pendingLaunches.delete(W.key);
       W.staged = true;
       W.floating = false;
       W.dockMode = false;
@@ -4246,7 +5165,7 @@
       if (!W.floatRect) W.floatRect = initialFloatRect(W);
       W.card.classList.add('is-staged');
       trimInlineToCap();
-      ensureConvPins(convOf(W));
+      if (!W.remote) ensureConvPins(convOf(W));
       return true;
     }
     function minimizeFromFullView(W, opts) {
@@ -4261,17 +5180,17 @@
       if (!W) return;
       if (isNarrowPhone() && W.staged) {
         const hadFocus = !!(W.card && W.card.contains(document.activeElement));
-        const mid = W.mid;
+        const rtKey = W.key;
         const hadPh = !!(W.placeholder && W.placeholder.isConnected);
-        closeRuntime(mid, { reason: 'close' });
+        closeRuntime(rtKey, { reason: 'close' });
         if (hadFocus) {
           const focusBack = () => {
-            const remounted = cards.get(key('local', mid));
+            const remounted = cards.get(rtKey);
             if (hadPh && remounted && remounted.showAllBtn && isFocusableVisible(remounted.showAllBtn)) {
               remounted.showAllBtn.focus({ preventScroll: true });
               return;
             }
-            if (typeof launcherHooks.focusItem === 'function' && launcherHooks.focusItem(mid)) return;
+            if (typeof launcherHooks.focusItem === 'function' && launcherHooks.focusItem(rtKey)) return;
             if (typeof launcherHooks.focusOverflow === 'function' && launcherHooks.focusOverflow()) return;
           };
           focusBack();
@@ -4303,12 +5222,14 @@
         return;
       }
       if (W.staged && W.minimized) {
-        restoreRuntime(W.mid, { skipAnim: true, focus: false });
+        restoreRuntime(W.key, { skipAnim: true, focus: false });
         if (W.expanded) return;
       }
       // Full view and float never both: no reload either way. Staged cards return to the stage on close.
       const fromStage = !!W.staged;
+      const fromFloat = !fromStage && !!W.floating;
       if (fromStage) {
+        W.returnToFloat = false;
         W.returnToStage = !isNarrowPhone() || !!o.returnToStage;
         if (W.stopTrack) W.stopTrack(true);
         if (panW === W) endCardPan(W, true);
@@ -4320,6 +5241,7 @@
         document.removeEventListener('keydown', W.onFloatKey, true);
         root.removeEventListener('resize', W.onFloatResize);
       } else {
+        W.returnToFloat = fromFloat && !isNarrowPhone();
         if (W.floating) dock(W, false, false);
         if (W.stageInline) {
           stopStageInline(W);
@@ -4336,25 +5258,25 @@
         const heldH = Math.round(W.card.offsetHeight);
         W.held = el('div', { class: 'lw-held', style: `height:${heldH}px` }, ico('expand', 14), el('span', { text: 'Open in full view' }));
         const anchor = W.stageInline ? W.inlineAnchor : W.card;
-        if (anchor && anchor.isConnected) anchor.after(W.held);
+        if (anchor && anchor.isConnected) { anchor.after(W.held); syncAllStageInline(W); scheduleStageInlineSync(); }
       }
       W.card.classList.add('is-expanded');
       syncInlinePreview(W);
-      syncHeaderChrome(W);
+      syncHeaderChrome(W, { skipFocusKeep: true });
       paintDockBtn(W);
       syncTopStageCard();
       // The same element goes to the top layer: the frame is never moved, so it never reloads.
+      closeMenus();
+      closeLiveListMenu(false);
+      if (!o.keepAtriumOpen && document.querySelector('.atrium-pop') && typeof host.atrium === 'function') {
+        try { host.atrium('close', false); } catch (_e) { /* ignored */ }
+      }
       if (typeof W.card.showPopover === 'function') {
         W.card.popover = 'manual';
         W.card.showPopover();
       }
-      const otherPopoverOpen = () => {
-        if (activeMenuW || document.querySelector('dialog[open], #imgpop-dialog[open]')) return true;
-        for (const p of document.querySelectorAll(':popover-open')) if (p !== W.card) return true;
-        return false;
-      };
       W.onDocKey = (ev) => {
-        if (ev.defaultPrevented || activeTrack || otherPopoverOpen() || ev.target.closest?.('.lw-menu, .lw-dlg') || document.querySelector('dialog.lw-dlg[open], #imgpop-dialog[open]')) return;
+        if (ev.defaultPrevented || activeTrack || otherPopoverOpen(W) || ev.target.closest?.('.lw-menu, .lw-dlg') || document.querySelector('dialog.lw-dlg[open], #imgpop-dialog[open]')) return;
         if (ev.key === 'Escape') {
           ev.preventDefault();
           ev.stopPropagation();
@@ -4366,27 +5288,11 @@
           }
         }
       };
-      W.onFullTab = (ev) => {
-        if (!W.expanded || !isNarrowPhone()) return;
-        if (ev.key !== 'Tab' || ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing || ev.keyCode === 229) return;
-        if (activeTrack || otherPopoverOpen()) return;
-        if (ev.target && ev.target.closest?.('.lw-menu, .lw-dlg, [role="menu"], [role="listbox"]')) return;
-        const stops = fullViewFocusables(W);
-        if (!stops.length) { ev.preventDefault(); ev.stopPropagation(); return; }
-        ev.preventDefault();
-        ev.stopPropagation();
-        const cur = stops.indexOf(document.activeElement);
-        const next = cur < 0
-          ? (ev.shiftKey ? stops.length - 1 : 0)
-          : (cur + (ev.shiftKey ? -1 : 1) + stops.length) % stops.length;
-        W.fullFocusArmed = true;
-        stops[next].focus({ preventScroll: true });
-      };
       W.fullFocusArmed = o.focus !== false;
       syncFullFocusEnd(W);
       W.onFullFocusIn = (ev) => {
-        if (!W.expanded || !isNarrowPhone() || otherPopoverOpen()) return;
-        if (!ev.target || ev.target.closest?.('.lw-menu, .lw-dlg, .lw-toasts, #imgpop-dialog')) return;
+        if (!W.expanded || otherPopoverOpen(W)) return;
+        if (!ev.target || ev.target.closest?.('.lw-menu, .lw-dlg, .lw-toasts, #imgpop-dialog, #zoom-hud')) return;
         if (W.fullFocusEnd && ev.target === W.fullFocusEnd) {
           W.fullFocusArmed = true;
           const target = fullViewFocusables(W)[0] || fullViewFocusTarget(W);
@@ -4400,7 +5306,7 @@
           if (target && isFocusableVisible(target)) target.focus({ preventScroll: true });
         }
       };
-      root.addEventListener('keydown', W.onFullTab, true);
+      syncWidgetKeyShield();
       document.addEventListener('keydown', W.onDocKey, true);
       document.addEventListener('focusin', W.onFullFocusIn, true);
       W.onStageResize = () => requestAnimationFrame(() => { if (W.expanded) fit(W); });
@@ -4409,7 +5315,17 @@
       if (root.visualViewport) root.visualViewport.addEventListener('resize', W.onStageResize);
       fit(W, true);
       root.dispatchEvent(new Event('lyra:top-layer-sync'));
-      if (o.focus !== false) fullViewFocusTarget(W).focus();
+      if (o.focus !== false) {
+        if (o.preserveFrame && W.frame && W.port && W.ready) {
+          W.pendingFrameFocus = false;
+          enterFrame(W, { preserve: true });
+        } else if (o.surfaceOnly) {
+          W.pendingFrameFocus = false;
+          focusCardSurface(W);
+        } else {
+          focusWidgetNeutral(W);
+        }
+      }
       if (fromStage) notifyRuntimes();
     }
 
@@ -4437,6 +5353,8 @@
       if (panW === W) endCardPan(W, true);
       const returnKind = W.returnToKind;
       W.returnToKind = null;
+      const returnFloat = !!W.returnToFloat;
+      W.returnToFloat = false;
       exitFullLayer(W);
       if (W.returnToStage && W.staged && !isNarrowPhone()) {
         W.returnToStage = false;
@@ -4451,11 +5369,23 @@
         focusRuntime(W);
         placeFloat(W);
         fit(W, true);
+        syncWidgetKeyShield();
         root.dispatchEvent(new Event('lyra:top-layer-sync'));
         if (refocus && W.card.isConnected) {
           const ret = (W.returnTo && W.card.contains(W.returnTo) && isFocusableVisible(W.returnTo)) ? W.returnTo
             : (isFocusableVisible(W.expandBtn) ? W.expandBtn : W.moreBtn);
-          if (ret && typeof ret.focus === 'function') ret.focus({ preventScroll: true });
+          if (ret === W.frame) enterFrame(W, { preserve: true });
+          else if (ret && typeof ret.focus === 'function') ret.focus({ preventScroll: true });
+        }
+        return;
+      }
+      if (returnFloat && !W.staged && !isNarrowPhone() && !isEnded(W) && cardLiveConnected(W)) {
+        float(W, { focus: false });
+        if (refocus && W.card.isConnected) {
+          const ret = (W.returnTo && W.card.contains(W.returnTo) && isFocusableVisible(W.returnTo)) ? W.returnTo
+            : (isFocusableVisible(W.expandBtn) ? W.expandBtn : W.moreBtn);
+          if (ret === W.frame) enterFrame(W, { preserve: true });
+          else if (ret && typeof ret.focus === 'function') ret.focus({ preventScroll: true });
         }
         return;
       }
@@ -4474,13 +5404,16 @@
       postViewport(W);
       // Back to the inline size of its content (a fixed-height widget reports no new height), Show all recomputed.
       snapInline(W);
+      syncAllStageInline(W);
+      scheduleStageInlineSync();
       root.dispatchEvent(new Event('lyra:top-layer-sync'));
       if (!refocus) return;
       const cand = returnKind === 'showall' && W.showAllBtn && isFocusableVisible(W.showAllBtn) ? W.showAllBtn
         : (W.returnTo && isFocusableVisible(W.returnTo) ? W.returnTo
         : (W.showAllBtn && isFocusableVisible(W.showAllBtn) ? W.showAllBtn
         : (W.expandBtn && isFocusableVisible(W.expandBtn) ? W.expandBtn : W.moreBtn)));
-      if (cand && typeof cand.focus === 'function') cand.focus({ preventScroll: true });
+      if (cand === W.frame && !isInlinePreview(W)) enterFrame(W, { preserve: true });
+      else if (cand && typeof cand.focus === 'function') cand.focus({ preventScroll: true });
       // Closing a popover may restore focus on its own afterwards; the keyboard goes back to where full view began.
       scheduleDeferredFocusRestore(() => {
         if (!W.expanded && cand && cand.isConnected && isFocusableVisible(cand) && document.activeElement !== cand) {
@@ -4496,20 +5429,18 @@
     // a widget at height: 100vh (or var(--lw-full-h)) never runs under the strip.
     function chrome(W) {
       return W.head.offsetHeight + (W.audioHost && !W.audioHost.hidden ? W.audioHost.offsetHeight : 0)
-        + (W.strip ? W.strip.offsetHeight : 0) + (W.text.hidden ? 0 : W.text.offsetHeight)
+        + (W.strip && !W.strip.hidden ? W.strip.offsetHeight : 0) + (W.text.hidden ? 0 : W.text.offsetHeight)
         + (W.edited && !W.edited.hidden ? W.edited.offsetHeight : 0);
     }
     function dockHeight() { return Math.round(layoutHeight() * DOCK_SHARE); }
     function fit(W, force) {
       if ((!W.expanded && !W.floating) || W.minimized) return;
-      const phone = host.isPhone();
       const kbOpen = document.documentElement.dataset.kb === '1';
       const kbH = parseFloat(document.documentElement.style.getPropertyValue('--app-h')) || (root.visualViewport ? root.visualViewport.height : layoutHeight());
       let stage, border = 2;
       if (W.floating && W.dockMode) { stage = dockHeight(); border = 1; }
       else if (W.floating) stage = (W.placedRect || W.floatRect) ? (W.placedRect || W.floatRect).h : FLOAT_MIN.h;
-      else if (phone) { stage = kbOpen ? kbH : ((W.card && W.card.clientHeight) || layoutHeight()); border = 0; }
-      else stage = kbOpen ? kbH : (layoutHeight() - STAGE_GAP);
+      else { stage = kbOpen ? kbH : ((W.card && W.card.clientHeight) || layoutHeight()); border = 0; }
       const avail = Math.max(0, Math.round(stage - border - chrome(W)));
       if (W.frame) W.frame.style.height = avail + 'px';
       W.body.style.height = avail + 'px';
@@ -4603,7 +5534,7 @@
       fit(W);
       if (!W.dockMode && !W.staged) root.dispatchEvent(new Event('lyra:top-layer-sync'));
     }
-    function toggleFloat(W) { if (W.floating) dock(W); else if (!isEnded(W)) float(W); }
+    function toggleFloat(W, opts) { if (W.floating) dock(W); else if (!isEnded(W)) float(W, opts); }
     function moveNode(parent, node, before) {
       if (node.parentNode === parent && node.nextSibling === (before || null)) return;
       if (typeof parent.moveBefore === 'function' && node.isConnected && parent.isConnected) {
@@ -4626,11 +5557,60 @@
       if (glyph) btn.replaceChildren(tlIco(glyph));
       else btn.replaceChildren();
     }
-    // Task #392 / #394: single-node header chrome sync (desktop macOS traffic lights + phone Proposal A).
-    function syncHeaderChrome(W) {
+    function syncMoreIcon(W, isDesk) {
+      if (!W || !W.moreBtn) return;
+      const defSize = isDesk ? 15 : 16;
+      const defKey = 'def:' + defSize;
+      const showDefault = () => {
+        if (W.moreIconKey !== defKey || W.moreBtn.querySelector('.lw-more-icon')) {
+          W.moreIconKey = defKey;
+          W.moreBtn.replaceChildren(ico('widget', defSize));
+        }
+      };
+      const canAtrium = typeof host.atrium === 'function'
+        && (W.remote ? host.atrium('can', true) : host.atrium('can'));
+      const pin = canAtrium ? host.atrium('icon', W.key) : null;
+      let info = pin && pin.kind === 'custom' && typeof pin.url === 'string' ? pin : null;
+      if (!info && pin && pin.icon_ref && root.LyraAtrium && typeof root.LyraAtrium.parseIconRef === 'function') {
+        const parsed = root.LyraAtrium.parseIconRef(pin.icon_ref, W.mid, widgetDisplayName(W), pin.icon_fit || null);
+        if (parsed && parsed.kind === 'custom' && typeof parsed.url === 'string') info = parsed;
+      }
+      if (!info) {
+        W.moreIconSeq = (W.moreIconSeq || 0) + 1;
+        W.moreIconPending = null;
+        showDefault();
+        return;
+      }
+      const fitMode = info.fit === 'contain' ? 'contain' : 'cover';
+      const customKey = `${info.ref || info.icon_ref || info.url}|${fitMode}`;
+      if (W.moreIconKey === customKey && W.moreBtn.querySelector('.lw-more-icon')) return;
+      if (W.moreIconPending === customKey) {
+        if (!W.moreBtn.querySelector('svg[data-icon="widget"]')) showDefault();
+        return;
+      }
+      const seq = (W.moreIconSeq = (W.moreIconSeq || 0) + 1);
+      W.moreIconPending = customKey;
+      showDefault();
+      const img = el('img', { class: 'lw-more-icon-img', src: info.url, alt: '', decoding: 'async', draggable: 'false' });
+      const mount = () => {
+        if (W.moreIconSeq !== seq || !W.moreBtn || !W.moreBtn.isConnected) return;
+        W.moreIconPending = null;
+        W.moreIconKey = customKey;
+        W.moreBtn.replaceChildren(el('span', { class: 'lw-more-icon', 'data-fit': fitMode, 'aria-hidden': 'true' }, img));
+      };
+      img.addEventListener('load', mount, { once: true });
+      img.addEventListener('error', () => {
+        if (W.moreIconSeq !== seq) return;
+        W.moreIconPending = null;
+        showDefault();
+      }, { once: true });
+      if (img.complete && img.naturalWidth > 0) mount();
+    }
+    // Task #392 / #394 / #409: single-node header chrome sync (desktop macOS traffic lights + phone Proposal A + Atrium icon).
+    function syncHeaderChrome(W, opts) {
       if (!W || !W.head || !W.tools) return;
       const ae = document.activeElement;
-      const keepFocus = !!(ae && W.head.contains(ae));
+      const keepFocus = !(opts && opts.skipFocusKeep) && !!(ae && W.head.contains(ae));
       const phone = host.isPhone();
       const isDesk = !phone;
       const on = !!W.floating;
@@ -4645,11 +5625,7 @@
       W.moreBtn.setAttribute('aria-label', 'More');
       W.moreBtn.dataset.tip = isDesk ? 'Widget menu' : 'More';
       W.moreBtn.setAttribute('aria-expanded', activeMenuW === W ? 'true' : 'false');
-      const wantMoreIcon = isDesk ? 'widget:15' : 'widget:16';
-      if (W.moreIcon !== wantMoreIcon) {
-        W.moreIcon = wantMoreIcon;
-        W.moreBtn.replaceChildren(ico('widget', isDesk ? 15 : 16));
-      }
+      syncMoreIcon(W, isDesk);
       if (W.moreBtn.parentNode !== W.head || W.head.firstChild !== W.moreBtn) moveNode(W.head, W.moreBtn, W.head.firstChild);
 
       if (W.badge) {
@@ -4815,7 +5791,7 @@
         }
       }
     }
-    function floatLabel(W) { syncHeaderChrome(W); }
+    function floatLabel(W, opts) { syncHeaderChrome(W, (opts && typeof opts === 'object') ? opts : undefined); }
     // One painter for the dock's collapse button, from float, dock, a collapse and a breakpoint switch.
     function paintDockBtn(W) {
       const label = W.dockMin ? 'Expand dock' : 'Collapse dock';
@@ -4886,9 +5862,9 @@
       cancelDeferredFocusRestore();
       const o = opts || {};
       if (W.staged) {
-        if (W.minimized) restoreRuntime(W.mid, { focus: o.focus, skipAnim: o.skipAnim });
-        else if (isNarrowPhone() && !W.expanded) expand(W, { triggerEl: o.triggerEl, focus: o.focus !== false });
-        else focusRuntime(W);
+        if (W.minimized) restoreRuntime(W.key, { focus: o.focus, skipAnim: o.skipAnim, keepAtriumOpen: !!o.remote });
+        else if (isNarrowPhone() && !W.expanded) expand(W, { triggerEl: o.triggerEl, focus: o.focus !== false, keepAtriumOpen: !!o.remote });
+        else focusRuntime(W, { focus: o.focus === true });
         return;
       }
       if (isNarrowPhone()) {
@@ -4902,11 +5878,12 @@
           paint(W);
         }
         if (canStage(W)) {
-          if (reservedPersistentCount(W.mid) >= persistentCap()) {
+          if (reservedPersistentCount(W.key) >= persistentCap()) {
             openCloseChooser({
               targetTitle: widgetDisplayName(W) || ('Widget #' + W.mid),
               triggerEl: o.triggerEl || W.showAllBtn || W.expandBtn,
-              onFreed: () => float(W, o),
+              onFreed: () => (typeof o.onChooserFreed === 'function' ? o.onChooserFreed() : float(W, o)),
+              onCancel: typeof o.onChooserCancel === 'function' ? o.onChooserCancel : null,
             });
             return;
           }
@@ -4931,7 +5908,9 @@
             W.card.after(W.placeholder);
             ensureStage().moveBefore(W.card, null);
           }
-          pendingLaunches.delete(W.mid);
+          syncAllStageInline(W);
+          scheduleStageInlineSync();
+          pendingLaunches.delete(W.key);
           W.staged = true;
           W.floating = false;
           W.minimized = false;
@@ -4945,7 +5924,7 @@
           paint(W);
           ensureConvPins(convOf(W));
         }
-        expand(W, { triggerEl: o.triggerEl, focus: o.focus !== false });
+        expand(W, { triggerEl: o.triggerEl, focus: o.focus !== false, keepAtriumOpen: !!o.remote });
         return;
       }
       if (W.floating || !cardLiveConnected(W)) return;
@@ -4959,11 +5938,12 @@
         paint(W);
       }
       if (canStage(W)) {
-        if (reservedPersistentCount(W.mid) >= persistentCap()) {
+        if (reservedPersistentCount(W.key) >= persistentCap()) {
           openCloseChooser({
             targetTitle: widgetDisplayName(W) || ('Widget #' + W.mid),
             triggerEl: o.triggerEl || W.floatBtn,
-            onFreed: () => float(W, o),
+            onFreed: () => (typeof o.onChooserFreed === 'function' ? o.onChooserFreed() : float(W, o)),
+            onCancel: typeof o.onChooserCancel === 'function' ? o.onChooserCancel : null,
           });
           return;
         }
@@ -4990,9 +5970,12 @@
           W.dockBox = W.card.closest('#messages, .ext-thread-scroll');
           if (W.obs) { W.obs.near.unobserve(W.card); W.obs.far.unobserve(W.card); W.obs.seen.unobserve(W.card); W.obs = null; }
           W.card.after(W.placeholder);
-          ensureStage().moveBefore(W.card, null);
+          if (supportsMoveBefore()) ensureStage().moveBefore(W.card, null);
+          else ensureStage().append(W.card);
         }
-        pendingLaunches.delete(W.mid);
+        syncAllStageInline(W);
+        scheduleStageInlineSync();
+        pendingLaunches.delete(W.key);
         W.staged = true;
         W.floating = true;
         W.minimized = false;
@@ -5006,21 +5989,23 @@
         if (W.dockMode && W.dockBox) W.dockBox.classList.add('lw-dock-pad');
         if (!W.frame) { makeRoom(W, true); load(W); }
         trimInlineToCap();
-        paint(W);
+        paint(W, { skipFocusKeep: true });
         paintDockBtn(W);
         bindFloatListeners(W);
         watchComposer(W);
         focusRuntime(W);
         placeFloat(W);
         if (W.floating && !W.minimized) fit(W, true);
+        if (o.focus !== false && W.floating && !W.minimized) focusWidgetNeutral(W);
         if (o.animateEnter && !o.skipAnim && !W.dockMode) playFloatEnter(W);
-        ensureConvPins(convOf(W));
+        if (!W.remote) ensureConvPins(convOf(W));
+        syncWidgetKeyShield();
         notifyRuntimes();
         return;
       }
       if (typeof W.card.showPopover !== 'function') return;
       if (floatW && floatW !== W) dock(floatW, false);
-      if (W.expanded) collapseFull(W, false);
+      if (W.expanded) { W.returnToFloat = false; collapseFull(W, false); }
       const heldH = Math.round(W.card.offsetHeight);
       W.floating = true;
       floatW = W;
@@ -5039,12 +6024,14 @@
       if (W.dockMode && W.dockBox) W.dockBox.classList.add('lw-dock-pad');
       W.card.popover = 'manual';
       W.card.showPopover();
-      paint(W);                                                // the Dock face, and the private chip moves into the strip
+      paint(W, { skipFocusKeep: true });                                                // the Dock face, and the private chip moves into the strip
       paintDockBtn(W);
       bindFloatListeners(W);
       watchComposer(W);
       placeFloat(W);
       if (W.floating) fit(W, true);
+      if (o.focus !== false && W.floating) focusWidgetNeutral(W);
+      syncWidgetKeyShield();
       if (W.floating && !W.dockMode) root.dispatchEvent(new Event('lyra:top-layer-sync'));
     }
     // settle false: the card is being torn down (no distance or cap check for a frame that goes anyway).
@@ -5053,10 +6040,11 @@
       cancelFloatAnim(W);
       if (panW === W) endCardPan(W, true);
       if (W.staged && (!W.placeholder || !W.placeholder.isConnected)) {
-        closeRuntime(W.mid, { reason: 'close' });
+        closeRuntime(W.key, { reason: 'close' });
         return;
       }
       W.floating = false;
+      W.pendingFrameFocus = false;
       if (W.stopTrack) W.stopTrack(true);
       if (floatW === W) floatW = null;
       document.removeEventListener('keydown', W.onFloatKey, true);
@@ -5095,7 +6083,9 @@
         paint(W);
         postViewport(W);
         snapInline(W);
-        if (W.stageInline) syncStageInline(W);
+        if (W.stageInline) startStageInline(W);
+        syncAllStageInline(W);
+        scheduleStageInlineSync();
         if (refocus && W.card.isConnected) focusInlineReturn(W);
         if (settleAfter) {
           W.keepUntil = Date.now() + 2000;
@@ -5116,8 +6106,11 @@
       syncInlinePreview(W);
       W.held && W.held.remove();
       W.held = W.heldText = W.heldBtn = null;
+      syncWidgetKeyShield();
       postViewport(W);
       snapInline(W);
+      syncAllStageInline(W);
+      scheduleStageInlineSync();
       root.dispatchEvent(new Event('lyra:top-layer-sync'));
       if (refocus && W.card.isConnected) focusInlineReturn(W);
       if (settleAfter) {
@@ -5159,18 +6152,46 @@
       paintDockBtn(W);
       placeFloat(W);
     }
-    function track(W, ev, move, onCancel) {
+    function onHeadDblClick(W, ev) {
+      if (ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
+      if (ev.sourceCapabilities && ev.sourceCapabilities.firesTouchEvents) return;
+      const isCoarse = typeof root.matchMedia === 'function' && root.matchMedia('(hover: none), (pointer: coarse)').matches;
+      if (isNarrowPhone() || isCoarse || W.dockMode) return;
+      if (ev.target && ev.target.closest && ev.target.closest(HEAD_INTERACTIVE_SEL)) return;
+      if (collapsed.has(W.key) || W.minimized || activeMenuW === W || document.querySelector('dialog[open]')) return;
+      ev.preventDefault();
+      if (W.expanded) collapseFull(W);
+      else expand(W);
+    }
+    function track(W, ev, move, onCancel, opts) {
       if (activeTrack) activeTrack(false);
+      const o = opts || {};
+      const deadzone = Number(o.deadzone) || 0;
+      const requireMove = !!o.requireMove || deadzone > 0;
+      const sx = typeof o.startX === 'number' ? o.startX : ev.clientX;
+      const sy = typeof o.startY === 'number' ? o.startY : ev.clientY;
       const t = ev.currentTarget;
       const pid = ev.pointerId;
-      try { t.setPointerCapture(pid); } catch (_e) { /* the pointer is gone */ }
-      if (W.frame) W.frame.style.pointerEvents = 'none';     // the frame never swallows the drag
-      document.body.classList.add('is-lw-dragging');
+      let captured = false, moved = !requireMove;
+      const beginCapture = () => {
+        if (captured) return;
+        captured = true;
+        try { t.setPointerCapture(pid); } catch (_e) { /* the pointer is gone */ }
+        if (W.frame) W.frame.style.pointerEvents = 'none';     // the frame never swallows the drag
+        document.body.classList.add('is-lw-dragging');
+      };
+      if (!requireMove) beginCapture();
       let raf = 0, lostTimer = 0, last = null, finished = false;
       const onMove = (e) => {
         if (e.pointerId !== pid) return;
         if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) { done(false); return; }
         if (lostTimer) { clearTimeout(lostTimer); lostTimer = 0; }
+        if (!moved) {
+          const dist = Math.hypot(e.clientX - sx, e.clientY - sy);
+          if (deadzone > 0 ? dist < deadzone : dist <= 0) return;
+          moved = true;
+          beginCapture();
+        }
         last = e;
         if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (!finished && last && W.floating && !W.minimized) move(last); });
       };
@@ -5193,7 +6214,7 @@
       };
       const onUp = (e) => {
         if (e.pointerId !== pid) return;
-        last = e;
+        if (moved) last = e;
         done(false);
       };
       const done = (cancelled) => {
@@ -5206,22 +6227,27 @@
         t.removeEventListener('lostpointercapture', onLost);
         root.removeEventListener('blur', onBlur);
         document.removeEventListener('keydown', onEsc, true);
-        try {
-          if (typeof t.releasePointerCapture === 'function' && (typeof t.hasPointerCapture !== 'function' || t.hasPointerCapture(pid))) {
-            t.releasePointerCapture(pid);
-          }
-        } catch (_e) { /* already released */ }
+        if (captured) {
+          try {
+            if (typeof t.releasePointerCapture === 'function' && (typeof t.hasPointerCapture !== 'function' || t.hasPointerCapture(pid))) {
+              t.releasePointerCapture(pid);
+            }
+          } catch (_e) { /* already released */ }
+        }
         cancelAnimationFrame(raf);
         if (cancelled) {
-          if (typeof onCancel === 'function') onCancel();
-        } else if (last && W.floating && !W.minimized) {
+          if (moved && typeof onCancel === 'function') onCancel();
+        } else if (moved && last && W.floating && !W.minimized) {
           move(last);
         }
-        if (W.frame) W.frame.style.pointerEvents = '';
-        document.body.classList.remove('is-lw-dragging');
+        if (captured) {
+          if (W.frame) W.frame.style.pointerEvents = '';
+          document.body.classList.remove('is-lw-dragging');
+        }
         if (W.stopTrack === done) W.stopTrack = null;
         if (activeTrack === done) activeTrack = null;
-        if (!cancelled && W.floating && !W.dockMode && W.floatRect) writeFloatRect(W.key, W.floatRect);
+        if (!cancelled && moved && W.floating && !W.dockMode && W.floatRect) writeFloatRect(W.key, W.floatRect);
+        if (typeof o.onEnd === 'function') o.onEnd(cancelled, moved);
       };
       W.stopTrack = done;
       activeTrack = done;
@@ -5233,9 +6259,10 @@
       document.addEventListener('keydown', onEsc, true);
     }
     function startDrag(W, ev) {
-      if (!W.floating || W.dockMode || W.minimized || ev.button !== 0 || ev.target.closest('button, a, input, .lw-menu')) return;
+      if (!W.floating || W.dockMode || W.minimized || ev.button !== 0 || ev.target.closest(HEAD_INTERACTIVE_SEL)) return;
       if (document.body.classList.contains('is-viewport-pan-ready') || document.body.classList.contains('is-viewport-panning')) return;
       ev.preventDefault();
+      const hadFrameFocus = !!(W.frame && document.activeElement === W.frame);
       if (W.staged) focusRuntime(W);
       const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, W.placedRect || W.floatRect || defaultRect());
       track(W, ev, (e) => {
@@ -5245,6 +6272,15 @@
       }, () => {
         W.floatRect = r0;
         if (W.floating && !W.minimized) placeFloat(W);
+      }, {
+        deadzone: 4,
+        startX: sx,
+        startY: sy,
+        onEnd: (cancelled, moved) => {
+          if (!cancelled && moved && hadFrameFocus && W.floating && !W.minimized && !W.expanded && W.frame && W.frame.isConnected) {
+            enterFrame(W, { preserve: true });
+          }
+        },
       });
     }
     function startResize(W, ev) {
@@ -5261,19 +6297,21 @@
       }, () => {
         W.floatRect = r0;
         if (W.floating && !W.minimized) placeFloat(W);
-      });
+      }, { deadzone: 0, requireMove: true, startX: sx, startY: sy });
     }
     function minimizeRuntime(W, opts) {
-      if (typeof W === 'number' || typeof W === 'string') W = cards.get(key('local', Number(W)));
+      if (typeof W === 'number' || typeof W === 'string') W = cardOfRuntime(W);
       if (!W || !W.staged || W.minimized) return false;
       const hadFocus = !!(W.card && W.card.contains(document.activeElement));
       const wasExpanded = !!W.expanded;
       const wantFade = !W.dockMode && !wasExpanded && !isNarrowPhone() && !(opts && (opts.auto || opts.skipAnim))
         && !reducedMotion() && W.card && W.card.isConnected && typeof W.card.animate === 'function';
       cancelFloatAnim(W);
+      W.pendingFrameFocus = false;
       if (W.stopTrack) W.stopTrack(true);
       if (panW === W) endCardPan(W, true);
       if (W.expanded) {
+        W.returnToFloat = false;
         if (isNarrowPhone()) { exitFullLayer(W); W.returnToStage = false; }
         else collapseFull(W, false);
       }
@@ -5337,13 +6375,13 @@
       }
       return true;
     }
-    function restoreRuntime(mid, opts) {
+    function restoreRuntime(midOrKey, opts) {
       cancelDeferredFocusRestore();
-      const W = typeof mid === 'object' ? mid : cards.get(key('local', Number(mid)));
+      const W = cardOfRuntime(midOrKey);
       if (!W || !W.staged || isEnded(W)) return false;
       const narrow = isNarrowPhone();
       if (!W.minimized) {
-        if (narrow && !W.expanded) { expand(W, { focus: !(opts && opts.focus === false) }); return true; }
+        if (narrow && !W.expanded) { expand(W, { focus: !(opts && opts.focus === false), keepAtriumOpen: !!(opts && opts.keepAtriumOpen) }); return true; }
         focusRuntime(W);
         return true;
       }
@@ -5363,7 +6401,7 @@
         W.dockMin = false;
         W.card.classList.remove('is-floating', 'is-dock', 'is-min');
         for (const p of ['left', 'top', 'width', 'height', 'z-index']) W.card.style.removeProperty(p);
-        expand(W, { focus: !(opts && opts.focus === false) });
+        expand(W, { focus: !(opts && opts.focus === false), keepAtriumOpen: !!(opts && opts.keepAtriumOpen) });
         return true;
       }
       const wantDock = host.isPhone();
@@ -5385,32 +6423,29 @@
       fit(W, true);
       postViewport(W);
       if (opts && opts.focus && W.card.isConnected) {
-        const target = isFocusableVisible(W.minBtn) ? W.minBtn
-          : (isFocusableVisible(W.floatBtn) ? W.floatBtn : W.moreBtn);
-        if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+        focusWidgetNeutral(W);
       }
       notifyRuntimes();
       if (!(opts && opts.skipAnim) && !W.dockMode) playFloatEnter(W);
       return true;
     }
-    function closeRuntime(mid, opts) {
-      const id = Number(mid);
-      const W = cards.get(key('local', id));
+    function closeRuntime(midOrKey, opts) {
+      const W = cardOfRuntime(midOrKey);
       if (!W) return false;
       cancelFloatAnim(W);
+      W.pendingFrameFocus = false;
       const o = opts || {};
       const hadFocus = !o.silent && !!(W.card && W.card.contains(document.activeElement));
       if (W.stopTrack) W.stopTrack(true);
       if (W.renameAbort) { try { W.renameAbort.abort(); } catch (_e) {} W.renameAbort = null; }
       if (activeMenuW === W) closeMenus();
       if (W.dialogs) closeDialogs(W);
-      if (W.expanded) { exitFullLayer(W); W.returnToStage = false; }
+      if (W.expanded) { W.returnToFloat = false; exitFullLayer(W); W.returnToStage = false; }
       if (hadFocus) rescueFocusFrom(W, o.focusTarget, true);
       if (panW === W) endCardPan(W, true);
       if (W.onFloatKey) document.removeEventListener('keydown', W.onFloatKey, true);
       if (W.onFloatResize) root.removeEventListener('resize', W.onFloatResize);
       if (W.onDocKey) document.removeEventListener('keydown', W.onDocKey, true);
-      if (W.onFullTab) { root.removeEventListener('keydown', W.onFullTab, true); W.onFullTab = null; }
       if (W.fullFocusEnd) { W.fullFocusEnd.remove(); W.fullFocusEnd = null; }
       if (W.onFullFocusIn) document.removeEventListener('focusin', W.onFullFocusIn, true);
       if (W.onStageResize) root.removeEventListener('resize', W.onStageResize);
@@ -5422,8 +6457,8 @@
       const obsNode = anchorNodeOf(W);
       if (obsNode && W.obs) { W.obs.near.unobserve(obsNode); W.obs.far.unobserve(obsNode); W.obs.seen.unobserve(obsNode); }
       if (W.card) { W.card._lw = null; W.card.remove(); }
-      if (audioMod) audioMod.detachWidget(W.key, true);
-      if (o.purgeAudio) purgeRevokedAudioCache(W.mid);
+      if (audioMod && !W.remote) audioMod.detachWidget(W.key, true);
+      if (o.purgeAudio && !W.remote && W.scope === 'local') purgeRevokedAudioCache(W.mid);
       const ph = W.placeholder;
       const savedM = W.m;
       const savedEnv = W.env;
@@ -5439,6 +6474,8 @@
       if (ph && ph.isConnected) {
         if (o.revoked || o.reason === 'revoked' || o.fromTeardown) {
           ph.remove();
+          syncAllStageInline(null);
+          scheduleStageInlineSync();
         } else if (savedM) {
           const freshSlot = el('div', { class: 'lw-slot' });
           ph.replaceWith(freshSlot);
@@ -5446,92 +6483,132 @@
             ? Object.assign({}, savedM, { widget: Object.assign({}, savedM.widget, { ended: true }) })
             : savedM;
           mount(freshSlot, nextM, savedEnv);
+          syncAllStageInline(null);
+          scheduleStageInlineSync();
         } else {
           ph.remove();
+          syncAllStageInline(null);
+          scheduleStageInlineSync();
         }
       }
       if (!o.silent) notifyRuntimes();
       return true;
     }
-    async function openRuntime(mid, opts) {
+    async function openRuntime(midOrKey, opts) {
       cancelDeferredFocusRestore();
       const o = opts || {};
-      const id = posInt(Number(mid));
-      if (!id) return { ok: false, reason: 'invalid_id' };
-      const k = key('local', id);
+      const cancelled = () => typeof o.isCancelled === 'function' && !!o.isCancelled();
+      const isRemote = !!o.remote;
+      let scope = 'local';
+      let orgId = null;
+      let id = null;
+      if (isRemote) {
+        orgId = posInt(Number(o.orgId));
+        if (typeof midOrKey === 'string' && midOrKey.startsWith('org:')) {
+          const parts = midOrKey.split(':');
+          if (!orgId) orgId = posInt(Number(parts[1]));
+          id = posInt(Number(parts[2]));
+        } else {
+          id = posInt(Number(midOrKey));
+        }
+        if (!orgId || !id) return { ok: false, reason: 'invalid_id' };
+        if (!o.env || typeof o.env.api !== 'function') return { ok: false, reason: 'missing_env' };
+        if (!(typeof host.atrium === 'function' && host.atrium('can', true))) return { ok: false, reason: 'owner_only' };
+        scope = 'org:' + orgId;
+      } else {
+        id = posInt(Number(midOrKey));
+        if (!id) return { ok: false, reason: 'invalid_id' };
+      }
+      const k = key(scope, id);
+      if (cancelled()) return { ok: false, reason: 'cancelled', key: k };
       const existing = cards.get(k);
       if (existing && isEnded(existing)) {
-        if (existing.staged) closeRuntime(id, { ended: true, reason: 'ended' });
-        return { ok: false, reason: 'ended' };
+        if (existing.staged) closeRuntime(k, { ended: true, reason: 'ended' });
+        return { ok: false, reason: 'ended', key: k };
       }
       if (existing && existing.staged) {
-        if (existing.minimized) restoreRuntime(id, { focus: o.focus, skipAnim: o.skipAnim });
-        else focusRuntime(existing);
+        if (existing.minimized) restoreRuntime(k, { focus: o.focus !== false, skipAnim: o.skipAnim, keepAtriumOpen: isRemote });
+        else focusRuntime(existing, { focus: o.focus !== false });
         return { ok: true, reused: true, key: k };
       }
-      if (existing && existing.remote) return { ok: false, reason: 'remote_not_supported' };
       if (existing && cardLiveConnected(existing)) {
         float(existing, Object.assign({}, o, { animateEnter: !o.skipAnim }));
-        const chooser = !existing.staged && reservedPersistentCount(id) >= persistentCap();
+        const chooser = !existing.staged && reservedPersistentCount(k) >= persistentCap();
         return { ok: !!existing.staged, promoted: !!existing.staged, chooser, key: k };
       }
-      if (pendingLaunches.has(id)) return { ok: false, reason: 'launching', key: k };
-      if (reservedPersistentCount(id) >= persistentCap()) {
-        openCloseChooser({ targetTitle: o.title || ('Widget #' + id), triggerEl: o.triggerEl, onFreed: () => openRuntime(id, o) });
-        return { ok: false, reason: 'capacity', chooser: true };
+      const prevTok = pendingLaunches.get(k);
+      if (prevTok) {
+        if (isPendingLive(prevTok)) return { ok: false, reason: 'launching', key: k };
+        pendingLaunches.delete(k);
       }
-      const token = {};
+      if (reservedPersistentCount(k) >= persistentCap()) {
+        openCloseChooser({
+          targetTitle: o.title || ('Widget #' + id),
+          triggerEl: o.triggerEl,
+          onFreed: () => (typeof o.onChooserFreed === 'function' ? o.onChooserFreed() : openRuntime(isRemote ? k : id, o)),
+          onCancel: typeof o.onChooserCancel === 'function' ? o.onChooserCancel : null,
+        });
+        return { ok: false, reason: 'capacity', chooser: true, key: k };
+      }
+      const token = { isCancelled: cancelled, ended: false };
       const sess0 = curSessionGen(), stage0 = stageSessionGen, acct0 = curAccountGen();
-      const staleLaunch = () => pendingLaunches.get(id) !== token || curSessionGen() !== sess0 ||
+      const staleLaunch = () => cancelled() || pendingLaunches.get(k) !== token || curSessionGen() !== sess0 ||
         stageSessionGen !== stage0 || curAccountGen() !== acct0;
-      pendingLaunches.set(id, token);
+      const stateApi = isRemote ? o.env.api : host.api;
+      pendingLaunches.set(k, token);
       notifyRuntimes();
       try {
         let st;
-        try { st = await host.api('GET', `/api/v1/messages/${id}/widget`); }
+        try { st = await stateApi('GET', `/api/v1/messages/${id}/widget`); }
         catch (e) {
-          if (token.ended) return { ok: false, reason: 'ended' };
-          if (staleLaunch()) return { ok: false, reason: 'cancelled' };
+          if (token.ended) return { ok: false, reason: 'ended', key: k };
+          if (staleLaunch()) return { ok: false, reason: 'cancelled', key: k };
           if (isRevokedError(e)) {
-            await purgeRevokedAudioCache(id);
-            return { ok: false, reason: 'revoked' };
+            if (!isRemote) await purgeRevokedAudioCache(id);
+            return { ok: false, reason: 'revoked', code: errorCode(e), status: e && e.status, key: k };
           }
-          return { ok: false, reason: 'error' };
+          if (isRemote && (e && (e.status === 401 || errorCode(e) === 'session_changed'))) {
+            return { ok: false, reason: 'unauthorized', key: k };
+          }
+          if (isRemote && e && e.status === 0) {
+            return { ok: false, reason: 'unreachable', key: k };
+          }
+          return { ok: false, reason: 'error', key: k };
         }
-        if (token.ended) return { ok: false, reason: 'ended' };
-        if (staleLaunch()) return { ok: false, reason: 'cancelled' };
-        if (!st || (st.mode !== 'static' && st.ended)) return { ok: false, reason: 'ended' };
-        let convId = posInt(o.convId) || posInt(st.conversation_id) || null;
-        if (!convId) {
+        if (token.ended) return { ok: false, reason: 'ended', key: k };
+        if (staleLaunch()) return { ok: false, reason: 'cancelled', key: k };
+        if (!st || (st.mode !== 'static' && st.ended)) return { ok: false, reason: 'ended', key: k };
+        let convId = posInt(o.convId) || posInt(st.conversation_id) || posInt(isRemote && o.env.convId) || null;
+        if (!convId && !isRemote) {
           try {
             const loc = await host.api('GET', `/api/v1/messages/${id}/location`);
-            if (token.ended) return { ok: false, reason: 'ended' };
-            if (staleLaunch()) return { ok: false, reason: 'cancelled' };
+            if (token.ended) return { ok: false, reason: 'ended', key: k };
+            if (staleLaunch()) return { ok: false, reason: 'cancelled', key: k };
             convId = posInt(loc && loc.conversation_id);
           } catch (e) {
-            if (token.ended) return { ok: false, reason: 'ended' };
-            if (staleLaunch()) return { ok: false, reason: 'cancelled' };
+            if (token.ended) return { ok: false, reason: 'ended', key: k };
+            if (staleLaunch()) return { ok: false, reason: 'cancelled', key: k };
             if (isRevokedError(e)) {
               await purgeRevokedAudioCache(id);
-              return { ok: false, reason: 'revoked' };
+              return { ok: false, reason: 'revoked', key: k };
             }
           }
         }
-        if (!convId) return { ok: false, reason: 'no_conversation' };
+        if (!convId) return { ok: false, reason: 'no_conversation', key: k };
         const raced = cards.get(k);
         if (raced && isEnded(raced)) {
-          if (raced.staged) closeRuntime(id, { ended: true, reason: 'ended' });
-          return { ok: false, reason: 'ended' };
+          if (raced.staged) closeRuntime(k, { ended: true, reason: 'ended' });
+          return { ok: false, reason: 'ended', key: k };
         }
         if (raced && raced.staged) {
-          if (raced.minimized) restoreRuntime(id, { skipAnim: o.skipAnim });
-          else focusRuntime(raced);
+          if (raced.minimized) restoreRuntime(k, { focus: o.focus !== false, skipAnim: o.skipAnim, keepAtriumOpen: isRemote });
+          else focusRuntime(raced, { focus: o.focus !== false });
           return { ok: true, reused: true, key: k };
         }
         if (raced && cardLiveConnected(raced)) {
-          if (pendingLaunches.get(id) === token) pendingLaunches.delete(id);
+          if (pendingLaunches.get(k) === token) pendingLaunches.delete(k);
           float(raced, Object.assign({}, o, { animateEnter: !o.skipAnim }));
-          const chooser = !raced.staged && reservedPersistentCount(id) >= persistentCap();
+          const chooser = !raced.staged && reservedPersistentCount(k) >= persistentCap();
           return { ok: !!raced.staged, promoted: !!raced.staged, chooser, key: k };
         }
         if (raced) teardown(raced, false);
@@ -5551,12 +6628,12 @@
             title: st.title || o.title || ('Widget #' + id),
             custom_name: 'custom_name' in st ? (st.custom_name || null) : null,
             display_name: st.display_name || st.custom_name || st.title || o.title || ('Widget #' + id),
-            can_rename: Boolean(st.can_rename),
+            can_rename: isRemote ? false : Boolean(st.can_rename),
             summary: st.summary || '',
             ended: st.mode === 'static' ? false : !!st.ended,
             height_hint: st.height_hint || 280,
             has_private: st.private != null,
-            has_audio: !!st.has_audio,
+            has_audio: isRemote ? false : !!st.has_audio,
             is_guest_author: !!st.is_guest_author,
             author: st.author || null,
             controller: st.controller || null,
@@ -5570,12 +6647,12 @@
         const narrow = isNarrowPhone();
         const W = {
           key: k,
-          scope: 'local',
+          scope,
           mid: id,
           convId,
           m,
-          env: { scope: 'local', convId },
-          remote: false,
+          env: isRemote ? o.env : { scope: 'local', convId },
+          remote: isRemote,
           want: true,
           staged: true,
           floating: !narrow,
@@ -5592,11 +6669,16 @@
           summaryUnknown: false,
           state: st,
           updatedAt: st.updated_at,
-          runtimeId: { org: curOrgKey(), principal: viewerIdNow(), sessionGen: sess0, mid: id },
+          runtimeId: {
+            org: isRemote ? scope : curOrgKey(),
+            principal: isRemote ? (o.env.viewerId ?? null) : viewerIdNow(),
+            sessionGen: sess0,
+            mid: id,
+          },
         };
-        W.api = (method, path, body) => host.api(method, path, body);
-        if (token.ended) return { ok: false, reason: 'ended' };
-        if (staleLaunch()) return { ok: false, reason: 'cancelled' };
+        W.api = (method, path, body) => (isRemote ? W.env.api(method, path, body) : host.api(method, path, body));
+        if (token.ended) return { ok: false, reason: 'ended', key: k };
+        if (staleLaunch()) return { ok: false, reason: 'cancelled', key: k };
         applyBotMeta(W, null, m.widget);
         syncMediaManifest(W, st.media_ids, st.media, st.rev);
         cards.set(k, W);
@@ -5606,16 +6688,16 @@
         if (narrow) {
           W.card.classList.add('is-staged');
           ensureStage().append(W.card);
-          if (audioMod) audioMod.attachCard(W);
+          if (audioMod && !isRemote) audioMod.attachCard(W);
           paint(W);
-          expand(W, { triggerEl: o.triggerEl, focus: o.focus !== false });
-          ensureConvPins(convId);
+          expand(W, { triggerEl: o.triggerEl, focus: o.focus !== false, keepAtriumOpen: isRemote });
+          if (!isRemote) ensureConvPins(convId);
           return { ok: true, key: k };
         }
         W.card.classList.add('is-staged', 'is-floating');
         W.card.classList.toggle('is-dock', W.dockMode);
         ensureStage().append(W.card);
-        if (audioMod) audioMod.attachCard(W);
+        if (audioMod && !isRemote) audioMod.attachCard(W);
         bindFloatListeners(W);
         watchComposer(W);
         focusRuntime(W);
@@ -5626,11 +6708,12 @@
         if (!o.skipAnim && !W.dockMode) playFloatEnter(W);
         makeRoom(W, true);
         load(W);
-        ensureConvPins(convId);
+        if (o.focus !== false) focusWidgetNeutral(W);
+        if (!isRemote) ensureConvPins(convId);
         return { ok: true, key: k };
       } finally {
-        if (pendingLaunches.get(id) === token) {
-          pendingLaunches.delete(id);
+        if (pendingLaunches.get(k) === token) {
+          pendingLaunches.delete(k);
           notifyRuntimes();
         }
       }
@@ -5651,8 +6734,14 @@
         for (let i = 1; i < vis.length; i++) minimizeRuntime(vis[i], { auto: true, skipAnim: true });
         if (vis[0]) {
           if (vis[0].floating && !vis[0].expanded) {
+            const ae0 = document.activeElement;
+            const hadFocus = !!(vis[0].card && vis[0].card.contains(ae0));
             vis[0].autoPromotedFull = true;
-            expand(vis[0], { focus: !!(vis[0].card && vis[0].card.contains(document.activeElement)) });
+            expand(vis[0], {
+              focus: hadFocus,
+              preserveFrame: hadFocus && ae0 === vis[0].frame,
+              surfaceOnly: hadFocus && ae0 !== vis[0].frame,
+            });
           } else if (vis[0].expanded) {
             fit(vis[0], true);
           }
@@ -5742,10 +6831,34 @@
       notifyRuntimes();
     }
     root.addEventListener('resize', onViewportBreakpoint);
+    // Capture before app.js's document-capture Tab blocker so desktop/inline trust prompts can Tab across Run widget, Retry, View as text & header controls.
+    root.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Tab' || ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing || ev.keyCode === 229) return;
+      if (ev.defaultPrevented || activeTrack || activeMenuW || document.querySelector('dialog[open], #imgpop-dialog[open], .atrium-pop')) return;
+      const t = ev.target && ev.target.closest ? ev.target : null;
+      if (!t || t.closest('.lw-menu, .lw-dlg, [role="menu"], [role="listbox"]')) return;
+      const card = t.closest('.lw-card[data-state="trust"]');
+      const W = card && card._lw;
+      if (!W || (W.expanded && isNarrowPhone())) return;
+      if (otherPopoverOpen(W)) return;
+      const stops = fullViewFocusables(W);
+      if (!stops.length) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const next = nextFocusStop(stops, document.activeElement, ev.shiftKey);
+      focusFromKeyboard(stops[next]);
+    }, true);
     if (mqNarrowPhone && typeof mqNarrowPhone.addEventListener === 'function') mqNarrowPhone.addEventListener('change', onViewportBreakpoint);
-    for (const evName of ['pointerdown', 'keydown']) {
-      document.addEventListener(evName, () => { if (pendingFocusRaf) cancelDeferredFocusRestore(); }, true);
-    }
+    document.addEventListener('pointerdown', () => { clearKbdFocus(); if (pendingFocusRaf) cancelDeferredFocusRestore(); }, true);
+    document.addEventListener('keydown', () => { if (pendingFocusRaf) cancelDeferredFocusRestore(); }, true);
+    root.addEventListener('lyra:fed-org-state', (ev) => {
+      const det = ev && ev.detail;
+      if (det && det.orgId != null && det.status === 'signed_in') refreshScope('org:' + det.orgId);
+    });
+    root.addEventListener('lyra:atrium-layout', () => {
+      const isDesk = !host.isPhone();
+      for (const W of cards.values()) if (W.card && W.moreBtn) syncMoreIcon(W, isDesk);
+    });
 
     const pinFetches = new Map();
     function canPinIn(cid) {
@@ -5836,6 +6949,7 @@
       menu.style.top = Math.round(top) + 'px';
     }
 
+    let menuDetailSeq = 0;
     function openMore(W, anchor) {
       cancelDeferredFocusRestore();
       closeMenus();
@@ -5847,19 +6961,31 @@
         const iconSpan = el('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, ico(iconName, 15));
         const labelSpan = el('span', { class: 'ctx-label', text: label });
         if (o.disabled) {
-          return el('span', { class: 'ctx-disabled-tip', 'data-tip': o.tip || null },
+          return el('span', { class: 'ctx-disabled-tip', role: 'none', 'data-tip': o.tip || null },
             el('button', { type: 'button', role: 'menuitem', class: cls, disabled: true,
               'aria-disabled': 'true', 'aria-label': o.tip ? `${label}. ${o.tip}` : label }, iconSpan, labelSpan));
         }
         return el('button', { type: 'button', role: 'menuitem', class: cls, 'data-lw-act': o.act || null, onclick: () => {
-          closeMenus();
-          if (anchor && anchor.isConnected) anchor.focus({ preventScroll: true });
+          closeMenus(!!o.noAnchorFocus);
+          if (!o.noAnchorFocus && anchor && anchor.isConnected) anchor.focus({ preventScroll: true });
           fn();
+          if (o.noAnchorFocus && anchor && anchor.isConnected && !W.expanded && !W.floating && (!document.activeElement || document.activeElement === document.body)) {
+            anchor.focus({ preventScroll: true });
+          }
         } }, iconSpan, labelSpan);
       };
       const cid = convOf(W);
-      const atriumOk = W.scope === 'local' && !W.remote && typeof host.atrium === 'function' && host.atrium('can');
-      const inAtrium = atriumOk && !!host.atrium('pin', W.mid);
+      const atriumOk = typeof host.atrium === 'function' && (W.remote
+        ? Boolean(W.env && W.env.orgId && cid != null && host.atrium('can', true))
+        : (W.scope === 'local' && host.atrium('can')));
+      const atriumPinArg = W.remote ? { orgId: W.env.orgId, convId: cid, mid: W.mid } : W.mid;
+      const inAtrium = atriumOk && !!host.atrium('pin', atriumPinArg);
+      const jumpToChat = () => {
+        if (W.remote) { if (W.env && typeof W.env.jump === 'function') W.env.jump(W.mid, cid); }
+        else if (typeof host.jump === 'function') host.jump(W.mid, cid);
+      };
+      const hasAnchor = !!(W.placeholder && W.placeholder.isConnected);
+      const canJumpChat = W.staged && cid && !hasAnchor && (W.remote ? (W.env && typeof W.env.jump === 'function') : (typeof host.jump === 'function'));
       const buildPinItem = (loadingPins) => {
         const canPinMsg = W.scope === 'local' && !W.remote && cid != null && canPinIn(cid);
         if (!canPinMsg) return null;
@@ -5877,54 +7003,50 @@
 
       const phone = host.isPhone();
       const narrow = isNarrowPhone();
-      const hasAnchor = !!(W.placeholder && W.placeholder.isConnected);
+      const ended = isEnded(W);
+      const mine = W.state ? W.state.private != null : !!W.m.widget.has_private;
       const canDockInChat = (W.floating && !W.dockMode && (!W.staged || hasAnchor))
         || (W.expanded && W.returnToStage && W.staged && hasAnchor);
-      const viewGroup = narrow ? [
-        W.expanded && (W.staged || canStage(W)) ? item('minimize', 'Minimize', () => minimizeFromFullView(W), { act: 'minimize' }) : null,
-        item('reload', 'Reload widget', () => reload(W)),
-        !W.floating && !W.expanded ? item(collapsed.has(W.key) ? 'open' : 'collapse',
-          collapsed.has(W.key) ? 'Expand widget' : 'Collapse widget', () => toggleCollapse(W)) : null,
-        W.staged && cid && !hasAnchor && typeof host.jump === 'function'
-          ? item('route', 'Jump to chat', () => host.jump(W.mid, cid)) : null,
-        item('text', W.text.hidden ? 'View as text' : 'Hide text', () => toggleText(W)),
-      ].filter(Boolean) : phone ? [
-        !W.floating && !W.expanded && W.floatBtn && !W.floatBtn.hidden && !W.floatBtn.offsetWidth
-          ? item('float', 'Dock at the top', () => toggleFloat(W), { act: 'float' }) : null,
-        W.floating && !W.expanded && !collapsed.has(W.key)
-          ? item('expand', 'Open full view', () => expand(W), { act: 'expand' }) : null,
-        W.expanded && W.returnToStage && W.staged
-          ? item('expand', 'Exit full view', () => collapseFull(W), { act: 'unexpand' }) : null,
-        W.expanded && !W.returnToStage && !W.staged && !isEnded(W)
-          ? item('float', 'Dock at the top', () => { collapseFull(W, false); float(W); }, { act: 'float' }) : null,
-        W.expanded && W.returnToStage && W.staged && hasAnchor
-          ? item('dock', 'Put back in the chat', () => { collapseFull(W, false); dock(W); }, { act: 'dock' }) : null,
-        item('reload', 'Reload widget', () => reload(W)),
-        !W.floating && !W.expanded ? item(collapsed.has(W.key) ? 'open' : 'collapse',
-          collapsed.has(W.key) ? 'Expand widget' : 'Collapse widget', () => toggleCollapse(W)) : null,
-        W.staged && !W.minimized ? item('minimize', 'Minimize', () => minimizeRuntime(W)) : null,
-        W.staged && cid && !hasAnchor && typeof host.jump === 'function'
-          ? item('route', 'Jump to chat', () => host.jump(W.mid, cid)) : null,
-        item('text', W.text.hidden ? 'View as text' : 'Hide text', () => toggleText(W)),
-      ].filter(Boolean) : [
-        W.expanded
-          ? item('expand', 'Exit full view', () => collapseFull(W), { act: 'unexpand' })
-          : (!collapsed.has(W.key) ? item('expand', 'Open full view', () => expand(W), { act: 'expand' }) : null),
-        canDockInChat
-          ? item('dock', 'Dock in chat', () => { if (W.expanded) collapseFull(W, false); dock(W); }, { act: 'dock' }) : null,
-        !W.floating && !W.expanded && !isEnded(W)
-          ? item('float', 'Float widget', () => toggleFloat(W), { act: 'float' }) : null,
-        W.staged && !W.minimized ? item('minimize', 'Minimize', () => minimizeRuntime(W), { act: 'minimize' }) : null,
-        item('reload', 'Reload widget', () => reload(W), { act: 'reload' }),
-        W.staged && cid && !hasAnchor && typeof host.jump === 'function'
-          ? item('route', 'Jump to chat', () => host.jump(W.mid, cid)) : null,
-        item('text', W.text.hidden ? 'View as text' : 'Hide text', () => toggleText(W)),
-      ].filter(Boolean);
-
-      const organizeGroup = [
-        pinNode,
-        atriumOk && (inAtrium || !isEnded(W))
-          ? item('atrium', inAtrium ? 'Remove from Atrium' : 'Pin to Atrium', () => host.atrium('act', inAtrium ? 'unpin' : 'pin', {
+      const primaryGroup = [
+        ...(narrow ? [
+          W.expanded && (W.staged || canStage(W)) ? item('minimize', 'Minimize', () => minimizeFromFullView(W), { act: 'minimize' }) : null,
+          !W.floating && !W.expanded ? item(collapsed.has(W.key) ? 'open' : 'collapse',
+            collapsed.has(W.key) ? 'Expand widget' : 'Collapse widget', () => toggleCollapse(W)) : null,
+        ] : phone ? [
+          !W.floating && !W.expanded && W.floatBtn && !W.floatBtn.hidden && !W.floatBtn.offsetWidth
+            ? item('float', 'Dock at the top', () => toggleFloat(W, { triggerEl: anchor }), { act: 'float', noAnchorFocus: true }) : null,
+          W.floating && !W.expanded && !collapsed.has(W.key)
+            ? item('expand', 'Open full view', () => expand(W, { triggerEl: anchor }), { act: 'expand', noAnchorFocus: true }) : null,
+          W.expanded && W.returnToStage && W.staged
+            ? item('expand', 'Exit full view', () => collapseFull(W), { act: 'unexpand' }) : null,
+          W.expanded && !W.returnToStage && !W.staged && !ended
+            ? item('float', 'Dock at the top', () => { collapseFull(W, false); float(W, { triggerEl: anchor }); }, { act: 'float', noAnchorFocus: true }) : null,
+          W.expanded && W.returnToStage && W.staged && hasAnchor
+            ? item('dock', 'Put back in the chat', () => { collapseFull(W, false); dock(W); }, { act: 'dock' }) : null,
+          !W.floating && !W.expanded ? item(collapsed.has(W.key) ? 'open' : 'collapse',
+            collapsed.has(W.key) ? 'Expand widget' : 'Collapse widget', () => toggleCollapse(W)) : null,
+          W.staged && !W.minimized ? item('minimize', 'Minimize', () => minimizeRuntime(W)) : null,
+        ] : [
+          W.expanded
+            ? item('expand', 'Exit full view', () => collapseFull(W), { act: 'unexpand' })
+            : (!collapsed.has(W.key) ? item('expand', 'Open full view', () => expand(W, { triggerEl: anchor }), { act: 'expand', noAnchorFocus: true }) : null),
+          canDockInChat
+            ? item('dock', 'Dock in chat', () => { if (W.expanded) collapseFull(W, false); dock(W); }, { act: 'dock' }) : null,
+          !W.floating && !W.expanded && !ended
+            ? item('float', 'Float widget', () => toggleFloat(W, { triggerEl: anchor }), { act: 'float', noAnchorFocus: true }) : null,
+          W.staged && !W.minimized ? item('minimize', 'Minimize', () => minimizeRuntime(W), { act: 'minimize' }) : null,
+        ]),
+        canJumpChat ? item('route', 'Jump to chat', jumpToChat) : null,
+        atriumOk && (inAtrium || !ended)
+          ? item('atrium', inAtrium ? 'Remove from Atrium' : 'Pin to Atrium', () => host.atrium('act', inAtrium ? 'unpin' : 'pin', W.remote ? {
+            remote: true,
+            orgId: W.env.orgId,
+            orgName: W.env.orgName || '',
+            convId: cid,
+            mid: W.mid,
+            title: widgetDisplayName(W) || widgetAuthoredTitle(W),
+            anchor,
+          } : {
             mid: W.mid,
             convId: cid,
             title: widgetDisplayName(W) || widgetAuthoredTitle(W),
@@ -5932,31 +7054,68 @@
             anchor,
           }), { danger: inAtrium }) : null,
         canRenameWidget(W) ? item('rename', 'Rename…', () => openRename(W)) : null,
-        item('link', 'Copy link', () => host.copyText('#' + W.mid)),
-      ].filter(Boolean);
-
-      const manageGroup = [
-        canManageCollab(W) ? item('users', 'Collaborators…', () => openCollaborators(W)) : null,
-        W.state && W.state.can_view_audit ? item('clock', 'History', () => openHistory(W)) : null,
-        canManageBot(W) ? item('bot', 'Widget Bot…', () => openBot(W)) : null,
         W.embeddedAudioId && audioMod?.canEmbedPlayer(W)
           ? item('audio', W.showPlayer ? 'Hide Lyra player' : 'Show Lyra player', () => {
             W.showPlayer = !W.showPlayer;
             audioMod.syncPlayer(W);
           }) : null,
+      ].filter(Boolean);
+
+      const who = controllerName(W);
+      const quiet = quietCountOf(W);
+      const edInfo = editedInfoOf(W);
+      const metaRows = [];
+      if (W.m.widget.mode === 'live') {
+        metaRows.push(ended
+          ? el('div', { class: 'lw-menu-meta-row', text: `${who} ended this widget` })
+          : el('div', { class: 'lw-menu-meta-row' }, 'Actions go to ', el('b', { text: who })));
+      }
+      if (mine && !ended) {
+        metaRows.push(el('div', { class: 'lw-menu-meta-row', text: 'Private to you · part of this widget is sent only to you' }));
+      }
+      if (W.updatedAt) {
+        metaRows.push(el('div', { class: 'lw-menu-meta-row' },
+          el('span', { class: 'lw-ago tnum', 'data-at': W.updatedAt, text: ago(W.updatedAt) })));
+      }
+      if (quiet != null) {
+        metaRows.push(el('div', { class: 'lw-menu-meta-row tnum',
+          text: `${quiet} response${quiet === 1 ? '' : 's'} · responses stay private` }));
+      }
+      if (edInfo.text) {
+        metaRows.push(el('div', { class: 'lw-menu-meta-row', text: edInfo.text }));
+      }
+
+      const secItems = [
+        item('reload', 'Reload widget', () => reload(W), { act: 'reload' }),
+        pinNode,
+        item('link', 'Copy link', () => host.copyText('#' + W.mid)),
+        canManageCollab(W) ? item('users', 'Collaborators…', () => openCollaborators(W)) : null,
+        canManageBot(W) ? item('bot', 'Widget Bot…', () => openBot(W)) : null,
+        W.state && W.state.can_view_audit ? item('clock', 'History', () => openHistory(W)) : null,
+        item('text', W.text.hidden ? 'View as text' : 'Hide text', () => toggleText(W)),
         hasWidgetAudio(W) ? item('audio', 'Audio on this device', () => openAudioStorage(W)) : null,
       ].filter(Boolean);
 
-      const closeGroup = [
-        W.staged ? item('close', 'Close widget', () => closeRuntime(W.mid), { danger: true }) : null,
-      ].filter(Boolean);
+      const detailsId = 'lw-menu-details-' + (++menuDetailSeq);
+      const metaId = detailsId + '-meta';
+      let detailsOpen = false;
+      const metaBox = metaRows.length ? el('div', { id: metaId, class: 'lw-menu-meta', 'aria-hidden': 'true' }, metaRows) : null;
+      const secBox = el('div', { class: 'lw-menu-sec', role: 'none' }, secItems);
+      const detailsPanel = el('div', { id: detailsId, class: 'lw-menu-details', role: 'group', 'aria-label': 'Details', hidden: true }, metaBox, secBox);
+      const detailsBtn = el('button', {
+        type: 'button', role: 'menuitem', class: 'ctx-item lw-menu-details-btn',
+        'data-lw-act': 'details', 'aria-expanded': 'false', 'aria-controls': detailsId,
+        'aria-describedby': metaBox ? metaId : null,
+      }, el('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, ico('info', 15)),
+        el('span', { class: 'ctx-label', text: 'Details' }),
+        el('span', { class: 'lw-menu-chev', 'aria-hidden': 'true', text: '▸' }));
 
-      const groups = [viewGroup, organizeGroup, manageGroup, closeGroup].filter((g) => g.length);
+      const closeItem = W.staged ? item('close', 'Close widget', () => closeRuntime(W.key), { danger: true }) : null;
+
       const children = [];
-      groups.forEach((g, idx) => {
-        if (idx > 0) children.push(el('div', { class: 'ctx-sep', role: 'separator' }));
-        children.push(...g);
-      });
+      if (primaryGroup.length) children.push(...primaryGroup, el('div', { class: 'ctx-sep', role: 'separator' }));
+      children.push(detailsBtn, detailsPanel);
+      if (closeItem) children.push(el('div', { class: 'ctx-sep', role: 'separator' }), closeItem);
 
       const menu = el('div', { class: 'lw-menu ctx-menu', role: 'menu', 'aria-label': 'Widget actions' }, children);
       activeMenuW = W;
@@ -5970,46 +7129,84 @@
         menu.classList.add('is-top');
         menu.showPopover();
       }
-      const r = anchor.getBoundingClientRect(), c = W.card.getBoundingClientRect();
-      const rawScale = W.card.offsetWidth > 0 ? (c.width / W.card.offsetWidth) : 1;
-      const scale = useTop ? 1 : (rawScale > 0.05 ? rawScale : 1);
-      const vw = root.innerWidth || document.documentElement.clientWidth || 1024;
-      const vh = root.innerHeight || document.documentElement.clientHeight || 768;
-      const pad = 8;
-      const spaceBelow = vh - r.bottom - pad - 4;
-      const spaceAbove = r.top - pad - 4;
-      const naturalH = menu.scrollHeight || menu.offsetHeight || 200;
-      const flipUp = spaceBelow < naturalH && spaceAbove > spaceBelow;
-      const availH = Math.max(120, Math.floor((flipUp ? spaceAbove : spaceBelow) / scale));
-      menu.style.maxHeight = availH + 'px';
-      const renderedH = Math.min(naturalH, availH) * scale;
-      let topPx = flipUp ? (r.top - 4 - renderedH) : (r.bottom + 4);
-      topPx = Math.max(pad, Math.min(topPx, vh - renderedH - pad));
-      const leftAligned = !!(anchor && anchor.parentNode === W.head);
-      const menuW = (menu.offsetWidth || 210) * scale;
-      if (leftAligned) {
-        let leftEdge = r.left;
-        if (leftEdge + menuW > vw - pad) leftEdge = Math.max(pad, vw - pad - menuW);
-        if (leftEdge < pad) leftEdge = pad;
-        if (useTop) {
-          menu.style.top = Math.round(topPx) + 'px';
-          menu.style.left = Math.round(leftEdge) + 'px';
+      const placeMenu = () => {
+        menu.style.maxHeight = '';
+        const r = anchor.getBoundingClientRect(), c = W.card.getBoundingClientRect();
+        const rawScale = W.card.offsetWidth > 0 ? (c.width / W.card.offsetWidth) : 1;
+        const scale = useTop ? 1 : (rawScale > 0.05 ? rawScale : 1);
+        const vw = root.innerWidth || document.documentElement.clientWidth || 1024;
+        const vh = root.innerHeight || document.documentElement.clientHeight || 768;
+        const pad = 8;
+        const spaceBelow = vh - r.bottom - pad - 4;
+        const spaceAbove = r.top - pad - 4;
+        const naturalH = menu.scrollHeight || menu.offsetHeight || 200;
+        const flipUp = spaceBelow < naturalH && spaceAbove > spaceBelow;
+        const availH = Math.max(120, Math.floor((flipUp ? spaceAbove : spaceBelow) / scale));
+        menu.style.maxHeight = availH + 'px';
+        const renderedH = Math.min(naturalH, availH) * scale;
+        let topPx = flipUp ? (r.top - 4 - renderedH) : (r.bottom + 4);
+        topPx = Math.max(pad, Math.min(topPx, vh - renderedH - pad));
+        const leftAligned = !!(anchor && anchor.parentNode === W.head);
+        const menuW = (menu.offsetWidth || 264) * scale;
+        if (leftAligned) {
+          let leftEdge = r.left;
+          if (leftEdge + menuW > vw - pad) leftEdge = Math.max(pad, vw - pad - menuW);
+          if (leftEdge < pad) leftEdge = pad;
+          if (useTop) {
+            menu.style.top = Math.round(topPx) + 'px';
+            menu.style.left = Math.round(leftEdge) + 'px';
+          } else {
+            menu.style.top = Math.round((topPx - c.top) / scale) + 'px';
+            menu.style.left = Math.round((leftEdge - c.left) / scale) + 'px';
+          }
         } else {
-          menu.style.top = Math.round((topPx - c.top) / scale) + 'px';
-          menu.style.left = Math.round((leftEdge - c.left) / scale) + 'px';
+          let rightEdge = r.right;
+          if (rightEdge - menuW < pad) rightEdge = Math.min(vw - pad, pad + menuW);
+          if (rightEdge > vw - pad) rightEdge = vw - pad;
+          if (useTop) {
+            menu.style.top = Math.round(topPx) + 'px';
+            menu.style.left = Math.round(Math.max(pad, rightEdge - menuW)) + 'px';
+          } else {
+            menu.style.top = Math.round((topPx - c.top) / scale) + 'px';
+            menu.style.right = Math.round((c.right - rightEdge) / scale) + 'px';
+          }
         }
-      } else {
-        let rightEdge = r.right;
-        if (rightEdge - menuW < pad) rightEdge = Math.min(vw - pad, pad + menuW);
-        if (rightEdge > vw - pad) rightEdge = vw - pad;
-        if (useTop) {
-          menu.style.top = Math.round(topPx) + 'px';
-          menu.style.left = Math.round(Math.max(pad, rightEdge - menuW)) + 'px';
-        } else {
-          menu.style.top = Math.round((topPx - c.top) / scale) + 'px';
-          menu.style.right = Math.round((c.right - rightEdge) / scale) + 'px';
+      };
+      const revealMenuItem = (targetEl) => {
+        if (!targetEl || !menu.contains(targetEl)) return;
+        const margin = 4;
+        const mr = menu.getBoundingClientRect();
+        const er = targetEl.getBoundingClientRect();
+        const scale = menu.offsetHeight > 0 && mr.height > 0 ? (mr.height / menu.offsetHeight) : 1;
+        if (er.top < mr.top + margin) {
+          menu.scrollTop = Math.max(0, menu.scrollTop - Math.ceil((mr.top + margin - er.top) / scale));
+        } else if (er.bottom > mr.bottom - margin) {
+          menu.scrollTop += Math.ceil((er.bottom - (mr.bottom - margin)) / scale);
         }
-      }
+      };
+      const setDetails = (open) => {
+        detailsOpen = !!open;
+        detailsBtn.setAttribute('aria-expanded', String(detailsOpen));
+        detailsPanel.hidden = !detailsOpen;
+        placeMenu();
+        if (detailsOpen) {
+          revealMenuItem(detailsBtn);
+          const peek = (metaBox && metaBox.firstElementChild) || secBox.firstElementChild;
+          if (peek) {
+            const mr = menu.getBoundingClientRect();
+            const dr = detailsBtn.getBoundingClientRect();
+            const pr = peek.getBoundingClientRect();
+            const scale = menu.offsetHeight > 0 && mr.height > 0 ? (mr.height / menu.offsetHeight) : 1;
+            if (pr.bottom > mr.bottom - 4) {
+              const need = Math.ceil((pr.bottom - (mr.bottom - 4)) / scale);
+              const room = Math.max(0, Math.floor((dr.top - (mr.top + 4)) / scale));
+              if (need > 0 && room > 0) menu.scrollTop += Math.min(need, room);
+            }
+          }
+        }
+      };
+      detailsBtn.onclick = () => setDetails(!detailsOpen);
+      placeMenu();
       const scrollHosts = [...new Set([
         W.card.closest('#messages, .ext-messages, .lw-stage'),
         W.inlineAnchor && W.inlineAnchor.closest('#messages, .ext-messages'),
@@ -6041,23 +7238,47 @@
         root.removeEventListener('resize', onDrop);
         for (const sh of scrollHosts) sh.removeEventListener('wheel', onDrop);
       };
-      const firstBtn = menu.querySelector('button:not(:disabled)');
+      const navItems = () => Array.from(menu.querySelectorAll('button[role="menuitem"]:not(:disabled)'))
+        .filter((b) => !b.closest('[hidden]'));
+      const firstBtn = navItems()[0];
       if (firstBtn) firstBtn.focus({ preventScroll: true });
       menu.addEventListener('keydown', (ev) => {
-        const items = Array.from(menu.querySelectorAll('button:not(:disabled)'));
+        const items = navItems();
         if (!items.length) return;
         const i = items.indexOf(document.activeElement);
-        if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
-          ev.preventDefault();
+        if (ev.key === 'ArrowRight') {
+          ev.preventDefault(); ev.stopPropagation();
+          if (document.activeElement === detailsBtn && !detailsOpen) setDetails(true);
+        } else if (ev.key === 'ArrowLeft') {
+          ev.preventDefault(); ev.stopPropagation();
+          if (detailsOpen && (document.activeElement === detailsBtn || detailsPanel.contains(document.activeElement))) {
+            setDetails(false);
+            detailsBtn.focus({ preventScroll: true });
+            revealMenuItem(detailsBtn);
+          }
+        } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+          ev.preventDefault(); ev.stopPropagation();
           const next = i < 0 ? 0 : (i + (ev.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
-          items[next].focus();
+          items[next].focus({ preventScroll: true });
+          revealMenuItem(items[next]);
         } else if (ev.key === 'Home') {
-          ev.preventDefault(); items[0].focus();
+          ev.preventDefault(); ev.stopPropagation();
+          items[0].focus({ preventScroll: true });
+          revealMenuItem(items[0]);
         } else if (ev.key === 'End') {
-          ev.preventDefault(); items[items.length - 1].focus();
+          ev.preventDefault(); ev.stopPropagation();
+          items[items.length - 1].focus({ preventScroll: true });
+          revealMenuItem(items[items.length - 1]);
         } else if (ev.key === 'Escape') {
-          ev.preventDefault(); ev.stopPropagation(); closeMenus();
-          if (anchor && anchor.isConnected) anchor.focus({ preventScroll: true });
+          ev.preventDefault(); ev.stopPropagation();
+          if (detailsOpen) {
+            setDetails(false);
+            detailsBtn.focus({ preventScroll: true });
+            revealMenuItem(detailsBtn);
+          } else {
+            closeMenus();
+            if (anchor && anchor.isConnected) anchor.focus({ preventScroll: true });
+          }
         }
       });
       setTimeout(() => document.addEventListener('pointerdown', closeOnOutside, true), 0);
@@ -6070,15 +7291,19 @@
             if (nextPin) pinNode.replaceWith(nextPin);
             else pinNode.remove();
           } else if (nextPin) {
-            const firstOrg = organizeGroup.find((n) => n && n.isConnected);
-            if (firstOrg) firstOrg.before(nextPin);
-            else menu.append(nextPin);
+            const firstSec = secBox.firstElementChild;
+            if (firstSec) firstSec.before(nextPin);
+            else secBox.append(nextPin);
           }
           pinNode = nextPin;
+          if (detailsOpen) placeMenu();
           if (hadFocus) {
             const target = (pinNode && pinNode.matches('button:not(:disabled)') ? pinNode : null)
-              || menu.querySelector('button:not(:disabled)');
-            if (target) target.focus({ preventScroll: true });
+              || navItems()[0];
+            if (target) {
+              target.focus({ preventScroll: true });
+              revealMenuItem(target);
+            }
           }
         });
       }
@@ -6293,11 +7518,18 @@
       const render = () => {
         d.body.replaceChildren();
         if (!data) { d.body.append(el('p', { class: 'lw-dlg-empty', text: 'Loading…' })); save.disabled = true; return; }
-        const everyone = el('input', { type: 'checkbox', class: 'lw-collab-everyone' });
-        everyone.checked = draftEveryone;
-        everyone.onchange = () => { draftEveryone = everyone.checked; everyoneTouched = draftEveryone !== !!data.everyone; sync(); };
-        d.body.append(el('label', { class: 'lw-collab-all' }, everyone,
-          el('span', { text: 'Everyone in this chat can edit' })));
+        const everyone = el('button', {
+          type: 'button', role: 'switch', class: 'lw-collab-all lw-collab-everyone',
+          'aria-checked': String(!!draftEveryone),
+          onclick: () => {
+            draftEveryone = !draftEveryone;
+            everyone.setAttribute('aria-checked', String(draftEveryone));
+            everyoneTouched = draftEveryone !== !!data.everyone;
+            sync();
+          },
+        }, el('span', { class: 'lw-collab-all-label', text: 'Everyone in this chat can edit' }),
+          el('span', { class: 'notify-switch', 'aria-hidden': 'true' }));
+        d.body.append(everyone);
         const list = el('ul', { class: 'lw-collab-list', 'aria-label': 'People' });
         for (const m of data.members || []) {
           const name = personName(liveCard(key) || W, m);
@@ -6623,28 +7855,31 @@
       if (activeMenuAnchor && activeMenuAnchor.contains(ev.target)) return;
       closeMenus();
     }
-    function closeMenus() {
+    function closeMenus(skipPopoverFocus) {
       document.removeEventListener('pointerdown', closeOnOutside, true);
       if (activeMenuCleanup) { activeMenuCleanup(); activeMenuCleanup = null; }
       if (activeMenuAnchor && activeMenuAnchor.setAttribute) activeMenuAnchor.setAttribute('aria-expanded', 'false');
       activeMenuAnchor = null;
       activeMenuW = null;
       for (const m of document.querySelectorAll('.lw-menu')) {
-        if (m.matches && m.matches(':popover-open')) { try { m.hidePopover(); } catch (_e) {} }
+        if (!skipPopoverFocus && m.matches && m.matches(':popover-open')) { try { m.hidePopover(); } catch (_e) {} }
         m.remove();
       }
       for (const c of document.querySelectorAll('.lw-card.has-menu')) c.classList.remove('has-menu');
     }
 
     function liveRowTile(w, label) {
-      const pin = typeof host.atrium === 'function' ? host.atrium('icon', w.message_id) : null;
+      const canAtrium = typeof host.atrium === 'function' && !!host.atrium('can');
+      const pin = canAtrium ? host.atrium('icon', 'local:' + w.message_id) : null;
       const LA = root.LyraAtrium;
       const fallback = () => el('span', { class: 'lw-sub-tile is-default', 'aria-hidden': 'true' }, ico('widget', 13));
-      if (!pin || !LA || typeof LA.parseIconRef !== 'function') return fallback();
-      const info = LA.parseIconRef(pin.icon_ref, w.message_id, label, pin.icon_fit || null);
-      if (info && info.kind === 'custom' && typeof info.url === 'string') {
+      if (!pin) return fallback();
+      const info = pin.kind ? pin : (LA && typeof LA.parseIconRef === 'function'
+        ? LA.parseIconRef(pin.icon_ref, w.message_id, label, pin.icon_fit || null) : null);
+      if (!info) return fallback();
+      if (info.kind === 'custom' && typeof info.url === 'string') {
         const img = el('img', { src: info.url, alt: '', decoding: 'async', draggable: 'false' });
-        const tile = el('span', { class: 'lw-sub-tile is-custom', 'aria-hidden': 'true' }, img);
+        const tile = el('span', { class: 'lw-sub-tile is-custom', 'data-fit': info.fit === 'contain' ? 'contain' : 'cover', 'aria-hidden': 'true' }, img);
         img.addEventListener('error', () => { tile.replaceWith(fallback()); }, { once: true });
         return tile;
       }
@@ -7043,22 +8278,35 @@
       return tools(W).concat(W.box.hidden || W.body.classList.contains('is-msg') ? [...W.body.querySelectorAll('button')] : [W.box]);
     }
     function onKey(W, ev) {
-      if (ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey || ev.target.closest('.lw-menu')) return;
-      const list = tools(W), canEnter = !isInlinePreview(W) && !W.box.hidden && !W.body.classList.contains('is-msg');
-      if (ev.target === list[list.length - 1] && ev.key === 'ArrowRight' && canEnter) {
-        ev.preventDefault(); ev.stopPropagation(); W.box.focus();
-      } else if (ev.target === W.box && (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') && list.length) {
-        ev.preventDefault(); ev.stopPropagation(); list[list.length - 1].focus();
-      } else if (ev.target === W.box && ev.key === 'Escape') {
-        const anchor = anchorNodeOf(W);
-        const row = anchor && anchor.closest ? anchor.closest('.msg') : null;
-        if (row) { ev.preventDefault(); ev.stopPropagation(); row.focus(); }
+      const inMenuOrDlg = !!ev.target.closest?.('.lw-menu, dialog.lw-dlg');
+      const shield = (W.floating || W.expanded) && !inMenuOrDlg;
+      if (!ev.defaultPrevented && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !inMenuOrDlg) {
+        const list = tools(W), canEnter = !isInlinePreview(W) && !W.box.hidden && !W.body.classList.contains('is-msg');
+        if (ev.target === list[list.length - 1] && ev.key === 'ArrowRight' && canEnter) {
+          ev.preventDefault(); ev.stopPropagation(); W.box.focus();
+        } else if (ev.target === W.box && (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') && list.length) {
+          ev.preventDefault(); ev.stopPropagation(); list[list.length - 1].focus();
+        } else if (ev.target === W.box && ev.key === 'Escape') {
+          const anchor = anchorNodeOf(W);
+          const row = anchor && anchor.closest ? anchor.closest('.msg') : null;
+          if (row) { ev.preventDefault(); ev.stopPropagation(); row.focus(); }
+        }
+      }
+      if (shield && !ev.isComposing && ev.keyCode !== 229 && (ev.key !== 'Escape' || ev.defaultPrevented)) {
+        ev.stopPropagation();
       }
     }
-    function enterFrame(W) {
-      if (!W.frame || !W.port || isInlinePreview(W)) return;
-      W.frame.focus();
-      W.port.postMessage({ type: 'lw:focus' });
+    function enterFrame(W, opts) {
+      clearKbdFocus();
+      if (!W.frame || isInlinePreview(W)) return;
+      W.frame.focus({ preventScroll: true });
+      if (!W.port) return;
+      const o = opts || {};
+      const msg = { type: 'lw:focus' };
+      if (o.preserve) msg.preserve = true;
+      if (o.body) msg.body = true;
+      if (o.edge === 'first' || o.edge === 'last') msg.edge = o.edge;
+      W.port.postMessage(msg);
     }
     function focusFirst(cardEl) {
       const W = cardEl && cardEl._lw;
@@ -7139,7 +8387,7 @@
       getRuntimes, getRuntime,
       subscribeRuntimes: (cb) => { if (typeof cb !== 'function') return () => {}; runtimeSubs.add(cb); return () => runtimeSubs.delete(cb); },
       setLauncherHooks: (h) => { launcherHooks = h && typeof h === 'object' ? h : {}; },
-      refreshStaged, onAuthPurge, onAudioChange, stagedKeys,
+      refreshStaged, refreshScope, onAuthPurge, onAudioChange, stagedKeys,
       count: () => cards.size,
       frames: () => Array.from(cards.values()).filter((W) => W.frame).length };
   }

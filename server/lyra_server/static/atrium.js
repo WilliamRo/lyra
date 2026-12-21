@@ -136,6 +136,36 @@
   var ICON_UPLOAD_MIMES = { 'image/png': true, 'image/jpeg': true, 'image/webp': true };
   var ICON_EXT_MIMES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
   var DEFAULT_ICON_LIMITS = { max_upload_bytes: 1048576, max_icons: 128, max_out_bytes: 65536, min_dim: 32, max_dim: 4096 };
+  var REMOTE_SPINNER_DELAY_MS = 150;
+  var REMOTE_RECONNECT_TIMEOUT_MS = 8000;
+
+  function remoteAutoIconSeed(orgId, remoteMid) {
+    return 'org:' + String(orgId) + ':msg:' + String(remoteMid);
+  }
+
+  function isRemoteItemObj(x) {
+    return !!(x && (x.remote === true || (x.saved_guest_org_id != null && x.remote_message_id != null)));
+  }
+
+  function runtimeKeyOfItem(it) {
+    if (!it) return null;
+    if (isRemoteItemObj(it)) return 'org:' + String(it.saved_guest_org_id) + ':' + String(it.remote_message_id);
+    if (it.hidden || it.widget_message_id == null) return null;
+    return 'local:' + String(it.widget_message_id);
+  }
+
+  function normalizeRtKey(idOrKey) {
+    if (idOrKey == null) return null;
+    if (typeof idOrKey === 'string' && (idOrKey.startsWith('local:') || idOrKey.startsWith('org:'))) return idOrKey;
+    var n = Number(idOrKey);
+    return Number.isFinite(n) && n > 0 ? ('local:' + String(n)) : null;
+  }
+
+  function cssEsc(s) {
+    return (root.CSS && typeof root.CSS.escape === 'function')
+      ? root.CSS.escape(String(s))
+      : String(s).replace(/["\\]/g, '\\$&');
+  }
 
   function parseIconRef(ref, messageId, title, fit) {
     if (typeof ref === 'string') {
@@ -228,19 +258,78 @@
     return out;
   }
 
+  function selectCompactPreviewEntries(entries, opts) {
+    var list = Array.isArray(entries) ? entries : [];
+    var o = opts || {};
+    var getFolderEntries = typeof o.getFolderEntries === 'function' ? o.getFolderEntries : null;
+    var getItem = typeof o.getItem === 'function' ? o.getItem : null;
+    var isOwner = !!o.isOwner;
+    var lim = Number(o.limit);
+    var max = (o.limit == null || !Number.isFinite(lim)) ? 4 : Math.max(0, lim);
+    var out = [];
+    var seen = new Set();
+
+    function pushItem(it) {
+      if (out.length >= max || !it || it.hidden) return;
+      var isRem = isRemoteItemObj(it);
+      if (isRem && !isOwner) return;
+      var k = runtimeKeyOfItem(it) || ((isRem ? 'remote_item:' : 'item:') + String(it.id));
+      if (k && seen.has(k)) return;
+      if (k) seen.add(k);
+      out.push({ kind: isRem ? 'remote_item' : 'item', item: it });
+    }
+
+    function folderGetItem(ref) {
+      if (!isOwner && ref && typeof ref === 'object' && ref.kind === 'remote_item') return null;
+      var it = getItem ? getItem(ref) : null;
+      if (!it || it.hidden) return null;
+      if (!isOwner && isRemoteItemObj(it)) return null;
+      return it;
+    }
+
+    for (var i = 0; i < list.length && out.length < max; i++) {
+      var e = list[i];
+      if (!e) continue;
+      if (e.kind === 'folder') {
+        var fRefs = getFolderEntries ? getFolderEntries(e.folder) : [];
+        var fItems = selectFolderPreviewItems(fRefs, folderGetItem);
+        for (var j = 0; j < fItems.length && out.length < max; j++) {
+          pushItem(fItems[j]);
+        }
+      } else if (e.kind === 'item' || e.kind === 'remote_item') {
+        if (e.kind === 'remote_item' && !isOwner) continue;
+        pushItem(e.item);
+      } else if (e.kind === 'temp') {
+        var rt = e.rt;
+        if (!rt || (rt.remote && !isOwner)) continue;
+        var tk = normalizeRtKey(rt.key)
+          || (rt.remote ? ('org:' + String(rt.orgId) + ':' + String(rt.mid)) : (normalizeRtKey(rt.mid) || ('temp:' + String(rt.mid))));
+        if (tk && seen.has(tk)) continue;
+        if (tk) seen.add(tk);
+        out.push({ kind: 'temp', rt: rt });
+      }
+    }
+    return out;
+  }
+
   function filterCreateFolderPeers(items, sourceItem, role, viewerId, getFolder) {
     if (!Array.isArray(items) || !sourceItem) return [];
+    var srcRemote = isRemoteItemObj(sourceItem);
+    if (srcRemote && role !== 'owner') return [];
     var out = [];
     for (var i = 0; i < items.length; i++) {
       var p = items[i];
-      if (!p || p.id === sourceItem.id || p.folder_id != null) continue;
+      if (!p || p.folder_id != null) continue;
+      var pRemote = isRemoteItemObj(p);
+      if (pRemote && role !== 'owner') continue;
+      if (pRemote === srcRemote && p.id === sourceItem.id) continue;
       var pf = (p.folder_id != null && typeof getFolder === 'function') ? getFolder(p.folder_id) : null;
       var pm = permissions(role, {
         kind: 'item',
         locked: p.locked,
         parentLocked: !!(pf && pf.locked),
         pinnedBy: p.pinned_by,
-        guestWritten: !!(p.widget && p.widget.guest_written),
+        guestWritten: !pRemote && !!(p.widget && p.widget.guest_written),
         viewerId: viewerId,
       });
       if (pm.canMove) out.push(p);
@@ -418,6 +507,76 @@
     return svg;
   }
 
+  function makeChainSvg(doc, size) {
+    var svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2.8');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    svg.setAttribute('class', 'atrium-org-glyph');
+    var p1 = doc.createElementNS(SVG_NS, 'path');
+    p1.setAttribute('d', 'M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.8 5.1');
+    var p2 = doc.createElementNS(SVG_NS, 'path');
+    p2.setAttribute('d', 'M14 11a5 5 0 0 0-7.07 0L4.8 13.12a5 5 0 0 0 7.07 7.07L13.2 18.9');
+    svg.appendChild(p1);
+    svg.appendChild(p2);
+    return svg;
+  }
+
+  function makeBrokenChainSvg(doc, size) {
+    var svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2.8');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    svg.setAttribute('class', 'atrium-org-glyph');
+    var p1 = doc.createElementNS(SVG_NS, 'path');
+    p1.setAttribute('d', 'M9 17H7A5 5 0 0 1 7 7h2M15 7h2a5 5 0 1 1 0 10h-2');
+    var p2 = doc.createElementNS(SVG_NS, 'path');
+    p2.setAttribute('d', 'M4 4l16 16');
+    svg.appendChild(p1);
+    svg.appendChild(p2);
+    return svg;
+  }
+
+  function makeSpinnerRingSvg(doc, size) {
+    var svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    svg.setAttribute('class', 'atrium-org-ring');
+    var track = doc.createElementNS(SVG_NS, 'circle');
+    track.setAttribute('cx', '12');
+    track.setAttribute('cy', '12');
+    track.setAttribute('r', '8.5');
+    track.setAttribute('stroke', 'currentColor');
+    track.setAttribute('stroke-opacity', '0.3');
+    track.setAttribute('stroke-width', '3.2');
+    var arc = doc.createElementNS(SVG_NS, 'path');
+    arc.setAttribute('d', 'M12 3.5a8.5 8.5 0 0 1 8.5 8.5');
+    arc.setAttribute('stroke', 'currentColor');
+    arc.setAttribute('stroke-width', '3.2');
+    arc.setAttribute('stroke-linecap', 'round');
+    svg.appendChild(track);
+    svg.appendChild(arc);
+    return svg;
+  }
+
   function makeSvg(doc, glyphId, size, strokeWidth, className) {
     var svg = doc.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('viewBox', '0 0 24 24');
@@ -541,7 +700,16 @@
     var iconsFetchSeq = 0;
     var iconsAppliedSeq = 0;
     var activePickerHooks = null;
-    var runtimes = new Map();   // mid -> runtimeSnapshot
+    var runtimes = new Map();   // runtime key ('local:<mid>' | 'org:<orgId>:<mid>') -> runtimeSnapshot
+    var remoteUnavailable = new Map(); // '<orgId>:<remoteMid>' -> { reason, message, orgId }
+    var activeRemoteLaunch = null;     // { seq, gen, sessGen, remoteItemId, orgId, convId, mid, mode, reconnecting, wasReconnect, cancelled }
+    var remoteLaunchSeq = 0;
+    var orgConnectSpin = new Map();    // orgId -> { spinning: boolean, timer: number }
+    var modalScrimEl = null;
+    var modalInertSaved = [];
+    var modalFocusBound = false;
+    var fedMod = null;
+    var fedBootRequested = false;
     var fetchSeq = 0;
     var appliedSeq = 0;
     var inflight = null;
@@ -596,6 +764,54 @@
       if (msg) liveEl.textContent = String(msg);
     }
 
+    function isOwnerRole() { return curRole() === 'owner'; }
+    function remoteItemsList() {
+      if (!layout || !isOwnerRole() || !Array.isArray(layout.remote_items)) return [];
+      return layout.remote_items;
+    }
+    function remoteItemById(id) {
+      var list = remoteItemsList();
+      var num = Number(id);
+      for (var i = 0; i < list.length; i++) if (list[i].id === num) return list[i];
+      return null;
+    }
+    function remoteItemByRef(orgId, _convId, mid) {
+      if (!isOwnerRole()) return null;
+      var list = remoteItemsList();
+      var oid = Number(orgId);
+      var rmid = Number(mid);
+      for (var i = 0; i < list.length; i++) {
+        if (Number(list[i].saved_guest_org_id) === oid && Number(list[i].remote_message_id) === rmid) return list[i];
+      }
+      return null;
+    }
+    function itemByKindAndId(kind, id) {
+      return kind === 'remote_item' ? remoteItemById(id) : itemById(id);
+    }
+    function itemByEntryRef(ref) {
+      if (ref && typeof ref === 'object') return itemByKindAndId(ref.kind, ref.id);
+      return itemById(ref);
+    }
+    function folderEntriesOf(folder) {
+      if (!folder) return [];
+      if (isOwnerRole() && Array.isArray(folder.entries)) return folder.entries.slice();
+      var ids = folder.item_ids || [];
+      var out = [];
+      for (var i = 0; i < ids.length; i++) out.push({ kind: 'item', id: ids[i] });
+      return out;
+    }
+    function folderHasEntry(folder, kind, id) {
+      var entries = folderEntriesOf(folder);
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i].kind === kind && entries[i].id === id) return true;
+      }
+      return false;
+    }
+    function allEditableItemsForPeers() {
+      var list = (layout && Array.isArray(layout.items)) ? layout.items.slice() : [];
+      if (isOwnerRole()) list = list.concat(remoteItemsList());
+      return list;
+    }
     function itemById(id) {
       if (!layout) return null;
       for (var i = 0; i < layout.items.length; i++) if (layout.items[i].id === id) return layout.items[i];
@@ -609,15 +825,151 @@
       }
       return null;
     }
+    function itemKey(item) {
+      if (!item) return null;
+      if (isRemoteItemObj(item)) {
+        if (item.saved_guest_org_id == null || item.remote_message_id == null) return null;
+        return 'org:' + Number(item.saved_guest_org_id) + ':' + Number(item.remote_message_id);
+      }
+      if (item.hidden || item.widget_message_id == null) return null;
+      return 'local:' + Number(item.widget_message_id);
+    }
+    function iconFor(arg) {
+      if (!layout || arg == null) return null;
+      var want = null;
+      if (typeof arg === 'string') {
+        if (arg.startsWith('local:') || arg.startsWith('org:')) want = arg;
+        else if (/^\d+$/.test(arg)) want = 'local:' + Number(arg);
+      } else if (typeof arg === 'number' && Number.isFinite(arg)) {
+        want = 'local:' + Number(arg);
+      } else if (typeof arg === 'object') {
+        if (arg.orgId != null && arg.mid != null) want = 'org:' + Number(arg.orgId) + ':' + Number(arg.mid);
+        else if (arg.mid != null) want = 'local:' + Number(arg.mid);
+      }
+      if (!want) return null;
+      var matched = null;
+      if (want.startsWith('org:')) {
+        var rlist = remoteItemsList();
+        for (var ri = 0; ri < rlist.length; ri++) {
+          if (itemKey(rlist[ri]) === want) { matched = rlist[ri]; break; }
+        }
+      } else {
+        var list = Array.isArray(layout.items) ? layout.items : [];
+        for (var i = 0; i < list.length; i++) {
+          if (itemKey(list[i]) === want) { matched = list[i]; break; }
+        }
+      }
+      if (!matched) return null;
+      var parsed = itemIcon(matched);
+      return Object.assign({ icon_ref: matched.icon_ref || null, icon_fit: parsed.fit || matched.icon_fit || null }, parsed);
+    }
+    function emitLayout() {
+      if (!root || typeof root.dispatchEvent !== 'function') return;
+      try {
+        if (typeof root.CustomEvent === 'function') root.dispatchEvent(new root.CustomEvent('lyra:atrium-layout', { detail: { rev: rev } }));
+        else if (typeof root.Event === 'function') root.dispatchEvent(new root.Event('lyra:atrium-layout'));
+      } catch (_e) { /* ignored */ }
+    }
     function folderById(id) {
       if (!layout) return null;
       for (var i = 0; i < layout.folders.length; i++) if (layout.folders[i].id === id) return layout.folders[i];
       return null;
     }
-    function isPinned(mid) { return !!itemByMid(mid); }
+    function isPinned(arg) {
+      if (arg && typeof arg === 'object') return !!remoteItemByRef(arg.orgId, arg.convId, arg.mid);
+      if (typeof arg === 'string' && arg.startsWith('org:')) {
+        var parts = arg.split(':');
+        return !!remoteItemByRef(parts[1], null, parts[2]);
+      }
+      if (typeof arg === 'string' && arg.startsWith('local:')) {
+        return !!itemByMid(arg.slice(6));
+      }
+      return !!itemByMid(arg);
+    }
     function itemLabel(item) {
-      if (!item || item.hidden) return 'Restricted widget';
+      if (!item) return 'Restricted widget';
+      if (isRemoteItemObj(item)) {
+        return item.label || item.effective_label || item.cached_title || ('Widget #' + item.remote_message_id);
+      }
+      if (item.hidden) return 'Restricted widget';
       return item.label || item.effective_label || (item.widget && (item.widget.display_name || item.widget.custom_name || item.widget.title)) || ('Widget #' + item.widget_message_id);
+    }
+    function remoteOrgDisplayName(item) {
+      if (!item) return 'Joined org';
+      var fed = fedMod;
+      var st = (fed && typeof fed.getOrgState === 'function') ? fed.getOrgState(item.saved_guest_org_id) : null;
+      return (st && st.memoName) || item.org_name || ('Org #' + item.saved_guest_org_id);
+    }
+    function hasAnyRemoteRuntime() {
+      var found = false;
+      runtimes.forEach(function (rt) { if (rt && rt.remote) found = true; });
+      return found;
+    }
+    function clearOrgConnectSpin(orgId) {
+      var oid = Number(orgId);
+      var entry = orgConnectSpin.get(oid);
+      if (!entry) return;
+      if (entry.timer) { root.clearTimeout(entry.timer); entry.timer = 0; }
+      orgConnectSpin.delete(oid);
+    }
+    function isOrgActivelyConnecting(orgId) {
+      var oid = Number(orgId);
+      if (activeRemoteLaunch && activeRemoteLaunch.reconnecting && !activeRemoteLaunch.cancelled && activeRemoteLaunch.orgId === oid) {
+        return true;
+      }
+      var fed = fedMod;
+      var st = (fed && typeof fed.getOrgState === 'function') ? fed.getOrgState(oid) : null;
+      return !!(st && st.ready && st.status === 'connecting');
+    }
+    function pruneOrgConnectSpin() {
+      Array.from(orgConnectSpin.keys()).forEach(function (oid) {
+        if (!isOrgActivelyConnecting(oid)) clearOrgConnectSpin(oid);
+      });
+    }
+    function ensureOrgConnectSpin(orgId) {
+      var oid = Number(orgId);
+      var existing = orgConnectSpin.get(oid);
+      if (existing) return !!existing.spinning;
+      var entry = { spinning: false, timer: 0 };
+      entry.timer = root.setTimeout(function () {
+        entry.timer = 0;
+        if (orgConnectSpin.get(oid) === entry && isOrgActivelyConnecting(oid)) {
+          entry.spinning = true;
+          render();
+        } else {
+          clearOrgConnectSpin(oid);
+        }
+      }, REMOTE_SPINNER_DELAY_MS);
+      orgConnectSpin.set(oid, entry);
+      return false;
+    }
+    function isRemoteLaunchValid(tok) {
+      if (!tok || activeRemoteLaunch !== tok || tok.cancelled || !isOwnerRole()) return false;
+      if (tok.gen !== curGen() || tok.sessGen !== curSessionGen()) return false;
+      var live = remoteItemById(tok.remoteItemId);
+      return !!live && Number(live.saved_guest_org_id) === tok.orgId
+        && Number(live.remote_conv_id) === tok.convId && Number(live.remote_message_id) === tok.mid;
+    }
+    function remoteVisualState(item) {
+      var orgId = Number(item.saved_guest_org_id);
+      var orgName = remoteOrgDisplayName(item);
+      if (isOrgActivelyConnecting(orgId)) {
+        return { state: 'reconnecting', spinning: ensureOrgConnectSpin(orgId), dimmed: true, busy: true, orgName: orgName, label: 'Reconnecting' };
+      }
+      var fed = fedMod;
+      var st = (fed && typeof fed.getOrgState === 'function') ? fed.getOrgState(orgId) : null;
+      var uKey = String(orgId) + ':' + String(item.remote_message_id);
+      var unavail = remoteUnavailable.get(uKey) || null;
+      if (st && st.status === 'signed_in') {
+        if (st.widgetSupported === false) {
+          return { state: 'unavailable', spinning: false, dimmed: true, busy: false, orgName: orgName, label: 'Widget unavailable' };
+        }
+        if (unavail) {
+          return { state: 'unavailable', spinning: false, dimmed: true, busy: false, orgName: orgName, label: unavail.reason === 'ended' ? 'Ended' : 'Widget unavailable' };
+        }
+        return { state: 'connected', spinning: false, dimmed: false, busy: false, orgName: orgName, label: 'Connected' };
+      }
+      return { state: 'disconnected', spinning: false, dimmed: true, busy: false, orgName: orgName, label: 'Disconnected' };
     }
     function customIconBySha(sha) {
       if (!customIcons || !sha) return null;
@@ -628,14 +980,16 @@
     }
     function itemIcon(item) {
       if (!item) return { kind: 'glyph', glyph: 'spark', tone: FALLBACK_TONE, ref: 'glyph:spark:graphite' };
-      var title = item.hidden ? '' : (item.widget && item.widget.title) || item.effective_label || '';
+      var isRem = isRemoteItemObj(item);
+      var seed = isRem ? remoteAutoIconSeed(item.saved_guest_org_id, item.remote_message_id) : (item.widget_message_id || item.id);
+      var title = isRem ? (item.cached_title || item.effective_label || '') : (item.hidden ? '' : (item.widget && item.widget.title) || item.effective_label || '');
       var fit = item.icon_fit || null;
       if (!fit && typeof item.icon_ref === 'string') {
         var sm = SHA256_REF_RE.exec(item.icon_ref);
         var cached = sm ? customIconBySha(sm[1]) : null;
         if (cached) fit = cached.fit;
       }
-      return parseIconRef(item.icon_ref, item.widget_message_id || item.id, title, fit);
+      return parseIconRef(item.icon_ref, seed, title, fit);
     }
     function resolveUploadMime(file) {
       if (!file) return '';
@@ -674,43 +1028,45 @@
       }
       return errMessage(err, 'Could not upload that icon.');
     }
-    function rtStateOf(mid) {
-      var rt = runtimes.get(Number(mid));
+    function rtStateOf(idOrKey) {
+      var rk = normalizeRtKey(idOrKey);
+      var rt = rk ? runtimes.get(rk) : null;
       if (!rt) return null;
       if (rt.audioPlaying) return 'playing';
       if (rt.minimized) return 'minimized';
       if (rt.visible || rt.staged) return 'visible';
       return null;
     }
-    function rtNeedsYou(mid) {
-      var rt = runtimes.get(Number(mid));
+    function rtNeedsYou(idOrKey) {
+      var rk = normalizeRtKey(idOrKey);
+      var rt = rk ? runtimes.get(rk) : null;
       return !!(rt && rt.needsYou);
     }
     function folderActivity(folder) {
-      var ids = folder.item_ids || [];
+      var entries = folderEntriesOf(folder);
       var best = null;
       var rank = { visible: 1, minimized: 2, playing: 3 };
-      for (var i = 0; i < ids.length; i++) {
-        var it = itemById(ids[i]);
+      for (var i = 0; i < entries.length; i++) {
+        var it = itemByEntryRef(entries[i]);
         if (!it || it.hidden) continue;
-        var st = rtStateOf(it.widget_message_id);
+        var st = rtStateOf(runtimeKeyOfItem(it));
         if (st && (!best || rank[st] > rank[best])) best = st;
       }
       return best;
     }
     function folderNeedsYou(folder) {
-      var ids = folder.item_ids || [];
-      for (var i = 0; i < ids.length; i++) {
-        var it = itemById(ids[i]);
-        if (!it || it.hidden || (it.widget && it.widget.ended)) continue;
-        if (rtNeedsYou(it.widget_message_id)) return true;
+      var entries = folderEntriesOf(folder);
+      for (var i = 0; i < entries.length; i++) {
+        var it = itemByEntryRef(entries[i]);
+        if (!it || it.hidden || (!isRemoteItemObj(it) && it.widget && it.widget.ended)) continue;
+        if (rtNeedsYou(runtimeKeyOfItem(it))) return true;
       }
       return false;
     }
     function folderHasLockedChild(folder) {
-      var ids = folder.item_ids || [];
-      for (var i = 0; i < ids.length; i++) {
-        var it = itemById(ids[i]);
+      var entries = folderEntriesOf(folder);
+      for (var i = 0; i < entries.length; i++) {
+        var it = itemByEntryRef(entries[i]);
         if (it && it.locked) return true;
       }
       return false;
@@ -723,6 +1079,10 @@
         if (ref.kind === 'folder') {
           var f = folderById(ref.id);
           if (f && f.item_count > 0) out.push({ kind: 'folder', id: f.id, folder: f });
+        } else if (ref.kind === 'remote_item') {
+          if (!isOwnerRole()) continue;
+          var rit = remoteItemById(ref.id);
+          if (rit) out.push({ kind: 'remote_item', id: rit.id, item: rit });
         } else {
           var it = itemById(ref.id);
           if (it) out.push({ kind: 'item', id: it.id, item: it });
@@ -744,6 +1104,13 @@
     function tempRuntimeEntries() {
       var list = [];
       runtimes.forEach(function (rt) {
+        if (rt.remote) {
+          if (!isOwnerRole()) return;
+          var ost = (fedMod && typeof fedMod.getOrgState === 'function') ? fedMod.getOrgState(rt.orgId) : null;
+          if (ost && ost.ready && ost.exists === false) return;
+          if (!isPinned({ orgId: rt.orgId, convId: rt.convId, mid: rt.mid })) list.push(rt);
+          return;
+        }
         if (!isPinned(rt.mid)) list.push(rt);
       });
       // Prioritize most recently minimized/focused temporary widgets nearest Search.
@@ -751,7 +1118,7 @@
         if (!!a.minimized !== !!b.minimized) return a.minimized ? -1 : 1;
         return (b.lastFocusedAt || 0) - (a.lastFocusedAt || 0);
       });
-      return list.map(function (rt) { return { kind: 'temp', id: rt.mid, rt: rt }; });
+      return list.map(function (rt) { return { kind: 'temp', id: rt.key || ('local:' + rt.mid), rt: rt }; });
     }
 
     function attachWidgets(w) {
@@ -777,6 +1144,15 @@
         if (loaded) attachWidgets(loaded);
         return loaded;
       });
+    }
+
+    function ensureFederationReady() {
+      if (fedMod) return Promise.resolve(fedMod);
+      if (typeof host.ensureFederation !== 'function') return Promise.resolve(null);
+      return host.ensureFederation().then(function (mod) {
+        if (mod) fedMod = mod;
+        return fedMod || null;
+      }).catch(function () { return null; });
     }
 
     function getDotClass(state) {
@@ -807,7 +1183,15 @@
           else art.remove();
         } else {
           var lg = size >= 40;
-          art.replaceWith(makeSvg(doc, fb.glyph, lg ? 31 : 20, lg ? 2.1 : 2.2, 'atrium-glyph'));
+          if (hostTile.classList.contains('is-remote')) {
+            art.replaceWith(makeNode(doc, 'span', {
+              class: 'atrium-art is-enamel',
+              'data-tone': fb.tone,
+              'aria-hidden': 'true',
+            }, [makeSvg(doc, fb.glyph, lg ? 31 : 20, lg ? 2.1 : 2.2, 'atrium-glyph')]));
+          } else {
+            art.replaceWith(makeSvg(doc, fb.glyph, lg ? 31 : 20, lg ? 2.1 : 2.2, 'atrium-glyph'));
+          }
         }
       }, { once: true });
       img.setAttribute('src', iconInfo.url);
@@ -820,12 +1204,21 @@
       var o = opts || {};
       var lg = size >= 40;
       var isCustom = iconInfo && iconInfo.kind === 'custom' && typeof iconInfo.url === 'string';
-      var cls = 'atrium-tile' + (lg ? ' is-lg' : '') + (isCustom ? ' is-custom' : '') + (o.ended ? ' is-ended' : '');
+      var isRem = !!o.remote;
+      var cls = 'atrium-tile' + (lg ? ' is-lg' : '') + (isCustom ? ' is-custom' : '')
+        + (isRem ? ' is-remote' : '') + (isRem && o.orgDimmed ? ' is-dimmed' : '') + (o.ended ? ' is-ended' : '');
       var attrs = { class: cls };
       var kids;
       if (isCustom) {
         attrs['data-fit'] = iconInfo.fit === 'contain' ? 'contain' : 'cover';
         kids = [makeCustomTileArt(iconInfo, size, false)];
+      } else if (isRem) {
+        attrs['data-tone'] = iconInfo.tone;
+        kids = [makeNode(doc, 'span', {
+          class: 'atrium-art is-enamel',
+          'data-tone': iconInfo.tone,
+          'aria-hidden': 'true',
+        }, [makeSvg(doc, iconInfo.glyph, lg ? 31 : 20, lg ? 2.1 : 2.2, 'atrium-glyph')])];
       } else {
         attrs['data-tone'] = iconInfo.tone;
         kids = [makeSvg(doc, iconInfo.glyph, lg ? 31 : 20, lg ? 2.1 : 2.2, 'atrium-glyph')];
@@ -850,30 +1243,48 @@
           'aria-hidden': 'true',
         }));
       }
+      if (isRem) {
+        var oState = o.orgState || 'disconnected';
+        var pipSize = lg ? 10 : 7;
+        var pipGlyph = o.orgSpinning
+          ? makeSpinnerRingSvg(doc, pipSize)
+          : (oState === 'connected' ? makeChainSvg(doc, pipSize) : makeBrokenChainSvg(doc, pipSize));
+        kids.push(makeNode(doc, 'span', {
+          class: 'atrium-org-pip is-' + oState + (o.orgSpinning ? ' is-spinning' : ''),
+          'data-org-state': oState,
+          'aria-hidden': 'true',
+        }, [pipGlyph]));
+      }
       return makeNode(doc, 'span', attrs, kids);
+    }
+
+    function buildMiniCell(ic, size, dimmed) {
+      var lg = size >= 40;
+      if (ic && ic.kind === 'custom' && typeof ic.url === 'string') {
+        return makeNode(doc, 'span', {
+          class: 'atrium-mini is-custom' + (dimmed ? ' is-dimmed' : ''),
+          'data-fit': ic.fit === 'contain' ? 'contain' : 'cover',
+          'aria-hidden': 'true',
+        }, [makeCustomTileArt(ic, size, true)]);
+      }
+      return makeNode(doc, 'span', {
+        class: 'atrium-mini' + (dimmed ? ' is-dimmed' : ''),
+        'data-tone': ic.tone,
+        'aria-hidden': 'true',
+      }, lg ? [makeSvg(doc, ic.glyph, 12, 2.4, 'atrium-glyph')] : null);
     }
 
     function buildFolderTile(folder, size, opts) {
       var o = opts || {};
       var lg = size >= 40;
-      var visible = selectFolderPreviewItems(folder.item_ids || [], itemById);
+      var visible = selectFolderPreviewItems(folderEntriesOf(folder), itemByEntryRef);
       var kids = [];
       for (var i = 0; i < 4; i++) {
         if (i < visible.length) {
-          var ic = itemIcon(visible[i]);
-          if (ic && ic.kind === 'custom' && typeof ic.url === 'string') {
-            kids.push(makeNode(doc, 'span', {
-              class: 'atrium-mini is-custom',
-              'data-fit': ic.fit === 'contain' ? 'contain' : 'cover',
-              'aria-hidden': 'true',
-            }, [makeCustomTileArt(ic, size, true)]));
-          } else {
-            kids.push(makeNode(doc, 'span', {
-              class: 'atrium-mini',
-              'data-tone': ic.tone,
-              'aria-hidden': 'true',
-            }, lg ? [makeSvg(doc, ic.glyph, 12, 2.4, 'atrium-glyph')] : null));
-          }
+          var vItem = visible[i];
+          var ic = itemIcon(vItem);
+          var miniDim = isRemoteItemObj(vItem) && remoteVisualState(vItem).dimmed;
+          kids.push(buildMiniCell(ic, size, miniDim));
         } else {
           kids.push(makeNode(doc, 'span', { class: 'atrium-mini is-ghost', 'aria-hidden': 'true' }));
         }
@@ -886,6 +1297,7 @@
 
     function entryKey(entry) {
       if (entry.kind === 'folder') return 'f:' + entry.id;
+      if (entry.kind === 'remote_item') return 'r:' + entry.id;
       if (entry.kind === 'temp') return 't:' + entry.id;
       return 'i:' + entry.id;
     }
@@ -896,7 +1308,14 @@
         return f.item_count >= 5 ? (f.name + ' \u00b7 ' + f.item_count + ' apps') : f.name;
       }
       if (entry.kind === 'temp') {
-        return entry.rt.title || ('Widget #' + entry.rt.mid);
+        var base = entry.rt.title || ('Widget #' + entry.rt.mid);
+        return entry.rt.remote && entry.rt.orgName ? (base + ' \u00b7 ' + entry.rt.orgName) : base;
+      }
+      if (entry.kind === 'remote_item') {
+        var rit = entry.item;
+        var rLbl = itemLabel(rit);
+        var rVis = remoteVisualState(rit);
+        return rLbl + ' \u00b7 ' + rVis.orgName + ' \u00b7 ' + rVis.label;
       }
       var it = entry.item;
       var lbl = itemLabel(it);
@@ -911,7 +1330,7 @@
       var vid = curViewerId();
       if (entry.kind === 'temp') {
         return {
-          canPin: canMutateRole(role) && (!entry.rt.isGuestAuthor || role === 'owner'),
+          canPin: entry.rt.remote ? role === 'owner' : (canMutateRole(role) && (!entry.rt.isGuestAuthor || role === 'owner')),
           canEdit: false,
           canEditLabel: false,
           canEditIcon: false,
@@ -932,6 +1351,23 @@
           viewerId: vid,
         });
       }
+      if (entry.kind === 'remote_item') {
+        var isOwn = role === 'owner';
+        return {
+          canPin: isOwn,
+          canEdit: isOwn,
+          canEditLabel: isOwn,
+          canEditIcon: isOwn,
+          canUploadIcons: isOwn,
+          canRemove: isOwn,
+          canMove: isOwn,
+          canCreateFolder: isOwn,
+          canDeleteFolder: false,
+          canLock: isOwn,
+          canManageEmptyFolders: isOwn,
+          showLockBadge: false,
+        };
+      }
       var it = entry.item;
       var pf = it.folder_id != null ? folderById(it.folder_id) : null;
       return permissions(role, {
@@ -944,9 +1380,23 @@
       });
     }
 
-    function focusItemControl(mid) {
+    function focusItemControl(midOrKey) {
       if (!barEl || !barEl.isConnected) return false;
-      var num = Number(mid);
+      var rk = normalizeRtKey(midOrKey);
+      if (rk) {
+        var byRt = barEl.querySelector('[data-at-rtkey="' + cssEsc(rk) + '"]');
+        if (byRt && byRt.getClientRects().length) { byRt.focus({ preventScroll: true }); return true; }
+        if (rk.startsWith('org:')) {
+          var rp = rk.split(':');
+          var rit = remoteItemByRef(rp[1], null, rp[2]);
+          if (rit && rit.folder_id != null) {
+            var rfBtn = barEl.querySelector('[data-at-folder="' + rit.folder_id + '"]');
+            if (rfBtn && rfBtn.getClientRects().length) { rfBtn.focus({ preventScroll: true }); return true; }
+          }
+          return false;
+        }
+      }
+      var num = Number(rk ? rk.slice(6) : midOrKey);
       var btn = barEl.querySelector('[data-at-mid="' + num + '"]');
       if (btn && btn.getClientRects().length) { btn.focus({ preventScroll: true }); return true; }
       var it = itemByMid(num);
@@ -962,9 +1412,25 @@
       if (btn && btn.getClientRects().length) { btn.focus({ preventScroll: true }); return true; }
       return false;
     }
-    function findFlipTarget(mid) {
+    function findFlipTarget(midOrKey) {
       if (!barEl || !barEl.isConnected) return null;
-      var num = Number(mid);
+      var rk = normalizeRtKey(midOrKey);
+      if (rk) {
+        var byRt = barEl.querySelector('[data-at-rtkey="' + cssEsc(rk) + '"]');
+        if (byRt && byRt.getClientRects().length) return byRt;
+        if (rk.startsWith('org:')) {
+          var rp = rk.split(':');
+          var rit = remoteItemByRef(rp[1], null, rp[2]);
+          if (rit && rit.folder_id != null) {
+            var rfBtn = barEl.querySelector('[data-at-folder="' + rit.folder_id + '"]');
+            if (rfBtn && rfBtn.getClientRects().length) return rfBtn;
+          }
+          var ovR = barEl.querySelector('.atrium-cell[data-at-overflow="1"]');
+          if (ovR && ovR.getClientRects().length) return ovR;
+          return null;
+        }
+      }
+      var num = Number(rk ? rk.slice(6) : midOrKey);
       var direct = barEl.querySelector('[data-at-mid="' + num + '"]');
       if (direct && direct.getClientRects().length) return direct;
       var it = itemByMid(num);
@@ -991,15 +1457,23 @@
       if (!tb || !tb.isConnected || !tb.getClientRects().length) return false;
       return true;
     }
-    function runFlip(mid, fromRect, toRect, snap, shrinking) {
+    function runFlip(midOrKey, fromRect, toRect, snap, shrinking) {
       clearFlip();
       if (!canAnimateFlip() || !fromRect || !toRect) return;
       if (!(fromRect.width > 0 && fromRect.height > 0 && toRect.width > 0 && toRect.height > 0)) return;
-      var it = itemByMid(mid);
-      var ic = it ? itemIcon(it) : resolveAutoIcon(mid, snap && snap.title);
-      var title = it ? itemLabel(it) : ((snap && snap.title) || ('Widget #' + mid));
-      var proxy = makeNode(doc, 'div', { class: 'atrium-flip-proxy', 'data-at-flip': String(mid), 'aria-hidden': 'true' }, [
-        buildAppTile(ic, 34, { guest: !!(snap && snap.isGuestAuthor) }),
+      var rk = normalizeRtKey(midOrKey);
+      var isRemRt = !!(rk && rk.startsWith('org:'));
+      var it = null;
+      if (isRemRt) {
+        var rp = rk.split(':');
+        it = remoteItemByRef(rp[1], null, rp[2]);
+      } else {
+        it = itemByMid(rk ? rk.slice(6) : midOrKey);
+      }
+      var ic = it ? itemIcon(it) : resolveAutoIcon(isRemRt ? remoteAutoIconSeed(rk.split(':')[1], rk.split(':')[2]) : midOrKey, snap && snap.title);
+      var title = it ? itemLabel(it) : ((snap && snap.title) || ('Widget #' + midOrKey));
+      var proxy = makeNode(doc, 'div', { class: 'atrium-flip-proxy', 'data-at-flip': String(rk || midOrKey), 'aria-hidden': 'true' }, [
+        buildAppTile(ic, 34, { guest: !!(snap && snap.isGuestAuthor), remote: isRemRt, orgState: 'connected' }),
         makeNode(doc, 'span', { class: 'atrium-flip-title', text: title }),
       ]);
       var w = Math.max(88, Math.min(280, Math.round(shrinking ? fromRect.width : toRect.width)));
@@ -1039,8 +1513,12 @@
       if (!el || !el.getAttribute) return null;
       var fid = el.getAttribute('data-at-folder');
       if (fid) return 'folder:' + fid;
+      var riid = el.getAttribute('data-at-remote-item');
+      if (riid) return 'remote_item:' + riid;
       var iid = el.getAttribute('data-at-item');
       if (iid) return 'item:' + iid;
+      var rtkey = el.getAttribute('data-at-rtkey');
+      if (el.getAttribute('data-at-temp') === '1' && rtkey) return 'temp:' + rtkey;
       var mid = el.getAttribute('data-at-mid');
       if (el.getAttribute('data-at-temp') === '1' && mid) return 'temp:' + mid;
       if (el.getAttribute('data-at-overflow') === '1') return 'more';
@@ -1059,16 +1537,19 @@
       var kind = i === -1 ? key : key.slice(0, i);
       var id = i === -1 ? '' : key.slice(i + 1);
       var sel = null;
-      if (kind === 'folder') sel = '[data-at-folder="' + id + '"]';
-      else if (kind === 'item') sel = '[data-at-item="' + id + '"]';
-      else if (kind === 'temp') sel = '[data-at-temp="1"][data-at-mid="' + id + '"]';
-      else if (kind === 'mid') sel = '[data-at-mid="' + id + '"]';
+      if (kind === 'folder') sel = '[data-at-folder="' + cssEsc(id) + '"]';
+      else if (kind === 'remote_item') sel = '[data-at-remote-item="' + cssEsc(id) + '"]';
+      else if (kind === 'item') sel = '[data-at-item="' + cssEsc(id) + '"]';
+      else if (kind === 'temp') sel = (id.startsWith('org:') || id.startsWith('local:'))
+        ? ('[data-at-temp="1"][data-at-rtkey="' + cssEsc(id) + '"]')
+        : ('[data-at-temp="1"][data-at-mid="' + cssEsc(id) + '"]');
+      else if (kind === 'mid') sel = '[data-at-mid="' + cssEsc(id) + '"]';
       else if (kind === 'more') sel = '[data-at-overflow="1"]';
       else if (kind === 'done') sel = '.atrium-done';
-      else if (kind === 'folder-opts') sel = '[data-at-fopts="' + id + '"]';
-      else if (kind === 'empty-folder') sel = '[data-at-empty-btn="' + id + '"]';
-      else if (kind === 'empty-del') sel = '[data-at-empty-del="' + id + '"]';
-      else if (kind === 'pop-act') sel = '[data-at-pop-act="' + id + '"]';
+      else if (kind === 'folder-opts') sel = '[data-at-fopts="' + cssEsc(id) + '"]';
+      else if (kind === 'empty-folder') sel = '[data-at-empty-btn="' + cssEsc(id) + '"]';
+      else if (kind === 'empty-del') sel = '[data-at-empty-del="' + cssEsc(id) + '"]';
+      else if (kind === 'pop-act') sel = '[data-at-pop-act="' + cssEsc(id) + '"]';
       if (!sel) return null;
       for (var p = popStack.length - 1; p >= 0; p--) {
         var popEl = popStack[p].el;
@@ -1081,8 +1562,8 @@
         var inBar = barEl.querySelector(sel);
         if (inBar && inBar.getClientRects().length) return inBar;
       }
-      if (kind === 'item') {
-        var it = itemById(Number(id));
+      if (kind === 'item' || kind === 'remote_item') {
+        var it = kind === 'remote_item' ? remoteItemById(Number(id)) : itemById(Number(id));
         if (it && it.folder_id != null && barEl && barEl.isConnected) {
           var fb = barEl.querySelector('[data-at-folder="' + it.folder_id + '"]');
           if (fb && fb.getClientRects().length) return fb;
@@ -1302,6 +1783,7 @@
     }
 
     function render() {
+      pruneOrgConnectSpin();
       var curated = visibleCuratedEntries();
       var temps = tempRuntimeEntries();
       var empties = emptyFoldersList();
@@ -1331,14 +1813,11 @@
         kids.push(cell);
       }
 
-      for (var i = 0; i < plan.curated.length; i++) appendEntry(plan.curated[i]);
-      if (plan.showOverflow) {
-        var ovKey = 'overflow';
-        renderedKeys.push(ovKey);
-        kids.push(buildOverflowCell(plan, empties));
-      }
-      if (plan.showSep) kids.push(makeNode(doc, 'span', { class: 'atrium-sep', 'aria-hidden': 'true' }));
-      for (var j = 0; j < plan.temps.length; j++) appendEntry(plan.temps[j]);
+      // Keep empty-folder-only More after Done so pinned/temp icons keep 0px shift.
+      var emptyManageOnLeft = !!(
+        plan.showOverflow && !plan.collapsedAll && showEmptyManage
+        && plan.overflowCurated.length === 0 && plan.overflowTemps.length === 0
+      );
       if (arranging && !plan.collapsedAll) {
         kids.push(makeNode(doc, 'button', {
           type: 'button',
@@ -1347,6 +1826,17 @@
           onclick: function (ev) { ev.stopPropagation(); setArranging(false); },
         }));
       }
+      if (emptyManageOnLeft) {
+        renderedKeys.push('overflow');
+        kids.push(buildOverflowCell(plan, empties));
+      }
+      for (var i = 0; i < plan.curated.length; i++) appendEntry(plan.curated[i]);
+      if (plan.showOverflow && !emptyManageOnLeft) {
+        renderedKeys.push('overflow');
+        kids.push(buildOverflowCell(plan, empties));
+      }
+      if (plan.showSep) kids.push(makeNode(doc, 'span', { class: 'atrium-sep', 'aria-hidden': 'true' }));
+      for (var j = 0; j < plan.temps.length; j++) appendEntry(plan.temps[j]);
 
       if (!rovingKey || renderedKeys.indexOf(rovingKey) === -1) rovingKey = renderedKeys[0] || null;
       barEl.replaceChildren.apply(barEl, kids);
@@ -1355,17 +1845,20 @@
 
       if (barFocusSpec) focusResolved(barFocusSpec);
 
-      // Refresh open folder or overflow popover in place when layout updates.
+      // Refresh open folder or overflow popover in place when layout updates (preserving scrollTop).
       for (var p = 0; p < popStack.length; p++) {
         var entryPop = popStack[p];
         var hadPopFocus = !!(entryPop.el && entryPop.el.contains(doc.activeElement));
         var popFocusKey = hadPopFocus ? extractFocusKey(doc.activeElement) : null;
+        var savedPopScroll = entryPop.el ? (entryPop.el.scrollTop || 0) : 0;
         if (entryPop.kind === 'folder') {
           var f = folderById(entryPop.data.folderId);
           if (!f || !f.item_count) { closePopovers(true); break; }
           populateFolderPopover(entryPop.el, f);
           entryPop.el.classList.toggle('is-arranging', arranging);
           entryPop.el.classList.toggle('is-cols-3', f.item_count >= 5);
+          var maxFSc = Math.max(0, (entryPop.el.scrollHeight || 0) - (entryPop.el.clientHeight || 0));
+          entryPop.el.scrollTop = Math.min(savedPopScroll, maxFSc);
           if (hadPopFocus) focusResolved({ key: popFocusKey, el: null });
         } else if (entryPop.kind === 'overflow') {
           if (!isCompactAtrium() && !plan.showOverflow && !(arranging && empties.length)) {
@@ -1373,6 +1866,7 @@
             closePopovers(anyPopFocus);
             break;
           }
+          var ovDone = false;
           if (entryPop.data && entryPop.data.folderId != null) {
             var df = folderById(entryPop.data.folderId);
             if (!df || !df.item_count) {
@@ -1406,16 +1900,26 @@
                 focusDrawerFallback(entryPop.el, null, priorIdx);
               }
               notifyLive('Folder closed.');
-              break;
+              ovDone = true;
             } else {
               populateCompactFolderView(entryPop.el, df, entryPop, null);
+              var maxDfSc = Math.max(0, (entryPop.el.scrollHeight || 0) - (entryPop.el.clientHeight || 0));
+              entryPop.el.scrollTop = Math.min(savedPopScroll, maxDfSc);
               if (hadPopFocus) focusResolved({ key: popFocusKey, el: null });
             }
           } else {
             populateOverflowPopover(entryPop.el, plan, empties, null);
             entryPop.el.classList.toggle('is-arranging', arranging);
+            var maxOvSc = Math.max(0, (entryPop.el.scrollHeight || 0) - (entryPop.el.clientHeight || 0));
+            entryPop.el.scrollTop = Math.min(savedPopScroll, maxOvSc);
             if (hadPopFocus) focusResolved({ key: popFocusKey, el: null });
           }
+          var liveOv = barEl && barEl.querySelector('[data-at-overflow="1"]');
+          if (liveOv) entryPop.anchor = liveOv;
+          if (!isPhone() && entryPop.el && entryPop.anchor && entryPop.anchor.isConnected) {
+            positionPopover(entryPop.el, entryPop.anchor);
+          }
+          if (ovDone) break;
         }
       }
     }
@@ -1455,24 +1959,51 @@
         attrs['aria-haspopup'] = 'dialog';
         attrs['aria-expanded'] = popStack.some(function (p) { return p.kind === 'folder' && p.data.folderId === entry.id; }) ? 'true' : 'false';
       } else if (entry.kind === 'temp') {
-        art = buildAppTile(resolveAutoIcon(entry.rt.mid, entry.rt.title), 34, {
+        var trk = entry.rt.key || ('local:' + entry.rt.mid);
+        art = buildAppTile(resolveAutoIcon(entry.rt.remote ? remoteAutoIconSeed(entry.rt.orgId, entry.rt.mid) : entry.rt.mid, entry.rt.title), 34, {
           guest: !!entry.rt.isGuestAuthor,
           needs: !!entry.rt.needsYou,
+          remote: !!entry.rt.remote,
+          orgState: 'connected',
         });
-        dotState = rtStateOf(entry.rt.mid);
-        attrs['data-at-mid'] = String(entry.rt.mid);
+        dotState = rtStateOf(trk);
+        attrs['data-at-rtkey'] = trk;
+        if (!entry.rt.remote) attrs['data-at-mid'] = String(entry.rt.mid);
+        else attrs['data-at-remote'] = '1';
         attrs['data-at-temp'] = '1';
+      } else if (entry.kind === 'remote_item') {
+        var rit = entry.item;
+        var rVis = remoteVisualState(rit);
+        var rKey = runtimeKeyOfItem(rit);
+        art = buildAppTile(itemIcon(rit), 34, {
+          remote: true,
+          orgState: rVis.state,
+          orgSpinning: rVis.spinning,
+          orgDimmed: rVis.dimmed,
+          needs: rVis.state === 'connected' && rtNeedsYou(rKey),
+        });
+        dotState = rtStateOf(rKey);
+        attrs['data-at-remote-item'] = String(rit.id);
+        attrs['data-at-remote'] = '1';
+        attrs['data-at-org'] = String(rit.saved_guest_org_id);
+        attrs['data-at-rtkey'] = rKey;
+        attrs['data-org-state'] = rVis.state;
+        if (rVis.busy) attrs['aria-busy'] = 'true';
       } else {
         var it = entry.item;
         var itEnded = !!(it.widget && it.widget.ended);
+        var lKey = runtimeKeyOfItem(it);
         art = buildAppTile(itemIcon(it), 34, {
           guest: !!(it.widget && it.widget.guest_written),
           ended: itEnded,
-          needs: !it.hidden && !itEnded && rtNeedsYou(it.widget_message_id),
+          needs: !it.hidden && !itEnded && rtNeedsYou(lKey),
         });
-        dotState = !it.hidden ? rtStateOf(it.widget_message_id) : null;
+        dotState = !it.hidden ? rtStateOf(lKey) : null;
         attrs['data-at-item'] = String(it.id);
-        if (!it.hidden) attrs['data-at-mid'] = String(it.widget_message_id);
+        if (!it.hidden) {
+          attrs['data-at-mid'] = String(it.widget_message_id);
+          attrs['data-at-rtkey'] = lKey;
+        }
       }
       if (kbGrab && kbGrab.kind === entry.kind && kbGrab.id === entry.id) attrs.class += ' is-kb-grabbed';
       var dotCls = getDotClass(dotState);
@@ -1491,7 +2022,7 @@
                 ev.preventDefault();
                 ev.stopPropagation();
                 if (entry.kind === 'folder') confirmDeleteFolder(entry.folder, btn);
-                else unpinItem(entry.item.id);
+                else unpinItem(entry.item.id, entry.kind === 'remote_item');
               },
             }));
           } else if (perms.showLockBadge) {
@@ -1509,26 +2040,28 @@
       var seenState = new Map();
       var seenNeeds = new Map();
       var checkList = plan.overflowCurated.concat(plan.overflowTemps);
-      function noteMid(mid, ended, rtNeeds) {
-        if (mid == null) return;
-        var key = Number(mid);
-        var st = rtStateOf(key);
-        if (st && (!seenState.has(key) || rank[st] > rank[seenState.get(key)])) seenState.set(key, st);
-        if (!ended && (rtNeeds || rtNeedsYou(key))) seenNeeds.set(key, true);
+      function noteRtKey(rtKey, ended, rtNeeds) {
+        var rk = normalizeRtKey(rtKey);
+        if (!rk) return;
+        var st = rtStateOf(rk);
+        if (st && (!seenState.has(rk) || rank[st] > rank[seenState.get(rk)])) seenState.set(rk, st);
+        if (!ended && (rtNeeds || rtNeedsYou(rk))) seenNeeds.set(rk, true);
       }
       for (var i = 0; i < checkList.length; i++) {
         var e = checkList[i];
         if (e.kind === 'folder') {
-          var fids = e.folder.item_ids || [];
-          for (var j = 0; j < fids.length; j++) {
-            var fit = itemById(fids[j]);
+          var fents = folderEntriesOf(e.folder);
+          for (var j = 0; j < fents.length; j++) {
+            var fit = itemByEntryRef(fents[j]);
             if (!fit || fit.hidden) continue;
-            noteMid(fit.widget_message_id, !!(fit.widget && fit.widget.ended), false);
+            noteRtKey(runtimeKeyOfItem(fit), !isRemoteItemObj(fit) && !!(fit.widget && fit.widget.ended), false);
           }
         } else if (e.kind === 'temp') {
-          noteMid(e.rt.mid, false, !!e.rt.needsYou);
+          noteRtKey(e.rt.key || ('local:' + e.rt.mid), false, !!e.rt.needsYou);
+        } else if (e.kind === 'remote_item') {
+          noteRtKey(runtimeKeyOfItem(e.item), false, false);
         } else if (!e.item.hidden) {
-          noteMid(e.item.widget_message_id, !!(e.item.widget && e.item.widget.ended), false);
+          noteRtKey(runtimeKeyOfItem(e.item), !!(e.item.widget && e.item.widget.ended), false);
         }
       }
       var anyActivity = null;
@@ -1552,25 +2085,54 @@
       if (empties.length && arranging && (curRole() === 'owner' || curRole() === 'consul')) {
         label += ' (' + empties.length + ' empty folder' + (empties.length === 1 ? '' : 's') + ')';
       }
+      var tileClass = 'atrium-tile is-overflow';
+      var tileKids;
       var glyph;
       if (compact) {
-        glyph = doc.createElementNS(SVG_NS, 'svg');
-        glyph.setAttribute('viewBox', '0 0 24 24');
-        glyph.setAttribute('width', '18');
-        glyph.setAttribute('height', '18');
-        glyph.setAttribute('aria-hidden', 'true');
-        glyph.setAttribute('focusable', 'false');
-        glyph.setAttribute('class', 'atrium-glyph is-drawer');
-        [[3, 3, 'is-tl'], [13, 3, 'is-tr'], [3, 13, 'is-bl'], [13, 13, 'is-br']].forEach(function (sq) {
-          var rc = doc.createElementNS(SVG_NS, 'rect');
-          rc.setAttribute('x', String(sq[0]));
-          rc.setAttribute('y', String(sq[1]));
-          rc.setAttribute('width', '8');
-          rc.setAttribute('height', '8');
-          rc.setAttribute('rx', '2.2');
-          rc.setAttribute('class', 'atrium-drawer-sq ' + sq[2]);
-          glyph.appendChild(rc);
+        var previewItems = selectCompactPreviewEntries(checkList, {
+          getFolderEntries: folderEntriesOf,
+          getItem: itemByEntryRef,
+          isOwner: isOwnerRole(),
+          limit: 4,
         });
+        if (previewItems.length > 0) {
+          tileClass = 'atrium-tile is-overflow is-folder is-preview';
+          tileKids = [];
+          for (var pi = 0; pi < 4; pi++) {
+            if (pi < previewItems.length) {
+              var pe = previewItems[pi];
+              if (pe.kind === 'temp') {
+                var tPic = resolveAutoIcon(pe.rt.remote ? remoteAutoIconSeed(pe.rt.orgId, pe.rt.mid) : pe.rt.mid, pe.rt.title);
+                tileKids.push(buildMiniCell(tPic, 34, false));
+              } else {
+                var pPic = itemIcon(pe.item);
+                var pDim = pe.kind === 'remote_item' && remoteVisualState(pe.item).dimmed;
+                tileKids.push(buildMiniCell(pPic, 34, pDim));
+              }
+            } else {
+              tileKids.push(makeNode(doc, 'span', { class: 'atrium-mini is-ghost', 'aria-hidden': 'true' }));
+            }
+          }
+        } else {
+          glyph = doc.createElementNS(SVG_NS, 'svg');
+          glyph.setAttribute('viewBox', '0 0 24 24');
+          glyph.setAttribute('width', '18');
+          glyph.setAttribute('height', '18');
+          glyph.setAttribute('aria-hidden', 'true');
+          glyph.setAttribute('focusable', 'false');
+          glyph.setAttribute('class', 'atrium-glyph is-drawer');
+          [[3, 3, 'is-tl'], [13, 3, 'is-tr'], [3, 13, 'is-bl'], [13, 13, 'is-br']].forEach(function (sq) {
+            var rc = doc.createElementNS(SVG_NS, 'rect');
+            rc.setAttribute('x', String(sq[0]));
+            rc.setAttribute('y', String(sq[1]));
+            rc.setAttribute('width', '8');
+            rc.setAttribute('height', '8');
+            rc.setAttribute('rx', '2.2');
+            rc.setAttribute('class', 'atrium-drawer-sq ' + sq[2]);
+            glyph.appendChild(rc);
+          });
+          tileKids = [glyph];
+        }
       } else if (plan.collapsedAll) {
         glyph = doc.createElementNS(SVG_NS, 'svg');
         glyph.setAttribute('viewBox', '0 0 24 24');
@@ -1592,12 +2154,13 @@
           rc.setAttribute('rx', '1.5');
           glyph.appendChild(rc);
         });
+        tileKids = [glyph];
       } else {
         glyph = makeNode(doc, 'span', { 'aria-hidden': 'true', text: '\u2026' });
+        tileKids = [glyph];
       }
-      var tileKids = [glyph];
       if (anyNeeds) tileKids.push(makeNode(doc, 'span', { class: 'atrium-needs-pip', 'aria-hidden': 'true' }));
-      var dots = makeNode(doc, 'span', { class: 'atrium-tile is-overflow' }, tileKids);
+      var dots = makeNode(doc, 'span', { class: tileClass }, tileKids);
       var kids = [dots];
       var dotCls = getDotClass(anyActivity);
       if (dotCls) kids.push(makeNode(doc, 'span', { class: dotCls, 'aria-hidden': 'true' }));
@@ -1800,6 +2363,8 @@
       function readTargetRef(cell) {
         var fid = cell.getAttribute('data-at-folder');
         if (fid) return { kind: 'folder', id: Number(fid), folder: folderById(Number(fid)) };
+        var riid = cell.getAttribute('data-at-remote-item');
+        if (riid) return { kind: 'remote_item', id: Number(riid), item: remoteItemById(Number(riid)) };
         var iid = cell.getAttribute('data-at-item');
         if (iid) return { kind: 'item', id: Number(iid), item: itemById(Number(iid)) };
         return null;
@@ -1822,11 +2387,13 @@
         if (!target) {
           clearDwell();
           // Dragging a folder child outside onto #atrium-bar moves it back to top level.
-          if (surface === 'folder' && entry.kind === 'item' && barEl) {
+          if (surface === 'folder' && (entry.kind === 'item' || entry.kind === 'remote_item') && barEl) {
             var br = barEl.getBoundingClientRect();
             if (me.clientX >= br.left && me.clientX <= br.right && me.clientY >= br.top && me.clientY <= br.bottom) {
               dropSpec = { action: 'to_top' };
-              showDropLine(barEl.lastElementChild || barEl, false);
+              var curatedCells = barEl.querySelectorAll('.atrium-cell:not([data-at-temp="1"]):not([data-at-overflow="1"])');
+              var dropAnchor = curatedCells.length ? curatedCells[curatedCells.length - 1] : barEl.querySelector('.atrium-cell');
+              showDropLine(dropAnchor || barEl, true);
               return;
             }
           }
@@ -1840,9 +2407,11 @@
         var zone = classifyDragZone(me.clientX - rect.left, rect.width);
         var inFolderGrid = !!target.closest('.atrium-pop.is-folder');
         if (entry.kind === 'folder' && inFolderGrid) { clearDwell(); clearDropIndicator(); dropSpec = null; return; }
-        var allowFolderDrop = entry.kind === 'item' && !inFolderGrid && (
+        var isEntryItem = entry.kind === 'item' || entry.kind === 'remote_item';
+        var isTargetItem = tRef.kind === 'item' || tRef.kind === 'remote_item';
+        var allowFolderDrop = isEntryItem && !inFolderGrid && (
           (tRef.kind === 'folder' && (curRole() === 'owner' || !tRef.folder.locked)) ||
-          (tRef.kind === 'item' && tRef.item && tRef.item.folder_id == null && entryPerms(entry).canCreateFolder && entryPerms({ kind: 'item', id: tRef.id, item: tRef.item }).canMove)
+          (isTargetItem && tRef.item && tRef.item.folder_id == null && entryPerms(entry).canCreateFolder && entryPerms({ kind: tRef.kind, id: tRef.id, item: tRef.item }).canMove)
         );
         if (zone === 'center' && allowFolderDrop) {
           if (dwellTarget !== target) {
@@ -1856,7 +2425,7 @@
               target.classList.add('is-drop-folder');
               dropSpec = tRef.kind === 'folder'
                 ? { action: 'into_folder', folderId: tRef.id }
-                : { action: 'create_folder', otherItemId: tRef.id };
+                : { action: 'create_folder', otherKind: tRef.kind, otherItemId: tRef.id };
             }, DWELL_MS);
           }
         } else {
@@ -1942,27 +2511,28 @@
     function commitDrop(entry, spec, anchorBtn) {
       if (!layout) return;
       if (spec.action === 'to_top') {
-        applyOps([{ op: 'move', target: { kind: 'item', id: entry.id }, folder_id: null, before: null }]);
+        applyOps([{ op: 'move', target: { kind: entry.kind, id: entry.id }, folder_id: null, before: null }]);
         return;
       }
       if (spec.action === 'into_folder') {
-        applyOps([{ op: 'move', target: { kind: 'item', id: entry.id }, folder_id: spec.folderId, before: null }]);
+        applyOps([{ op: 'move', target: { kind: entry.kind, id: entry.id }, folder_id: spec.folderId, before: null }]);
         return;
       }
       if (spec.action === 'create_folder') {
         var tempId = 'new-folder-1';
-        var other = itemById(spec.otherItemId);
+        var otherKind = spec.otherKind || 'item';
+        var other = itemByKindAndId(otherKind, spec.otherItemId);
         if (!other) return;
         applyOps([
-          { op: 'folder_create', name: 'New folder', before: { kind: 'item', id: other.id }, temp_id: tempId },
-          { op: 'move', target: { kind: 'item', id: other.id }, folder_id: tempId, before: null },
-          { op: 'move', target: { kind: 'item', id: entry.id }, folder_id: tempId, before: null },
+          { op: 'folder_create', name: 'New folder', before: { kind: otherKind, id: other.id }, temp_id: tempId },
+          { op: 'move', target: { kind: otherKind, id: other.id }, folder_id: tempId, before: null },
+          { op: 'move', target: { kind: entry.kind, id: entry.id }, folder_id: tempId, before: null },
         ], {
           onSuccess: function (res) {
             var created = null;
             for (var i = 0; i < res.folders.length; i++) {
               var f = res.folders[i];
-              if (f.item_ids.indexOf(other.id) !== -1 && f.item_ids.indexOf(entry.id) !== -1) { created = f; break; }
+              if (folderHasEntry(f, otherKind, other.id) && folderHasEntry(f, entry.kind, entry.id)) { created = f; break; }
             }
             if (created) {
               var fKey = 'folder:' + created.id;
@@ -1976,7 +2546,7 @@
         var destFid = spec.destFolderId;
         var entries = destFid == null
           ? layout.order.slice()
-          : (folderById(destFid).item_ids || []).map(function (id) { return { kind: 'item', id: id }; });
+          : folderEntriesOf(folderById(destFid));
         var beforeRef = computeBeforeRef(entries, { kind: entry.kind, id: entry.id }, spec.ref, spec.after);
         applyOps([{ op: 'move', target: { kind: entry.kind, id: entry.id }, folder_id: destFid, before: beforeRef }]);
       }
@@ -2060,9 +2630,426 @@
       render();
     }
 
+    function cancelRemoteLaunch(shouldRender) {
+      remoteLaunchSeq += 1;
+      if (!activeRemoteLaunch) return;
+      var cur = activeRemoteLaunch;
+      cur.cancelled = true;
+      cur.reconnecting = false;
+      activeRemoteLaunch = null;
+      pruneOrgConnectSpin();
+      if (shouldRender !== false) render();
+    }
+
+    function onModalScrimBlock(ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
+    function onModalFocusIn(ev) {
+      var top = popStack.length ? popStack[popStack.length - 1] : null;
+      if (!top || top.kind !== 'fallback' || !top.el || !top.el.isConnected) return;
+      if (top.el.contains(ev.target)) return;
+      var list = popoverFocusables(top.el);
+      if (list.length) list[0].focus({ preventScroll: true });
+      else if (typeof top.el.focus === 'function') top.el.focus({ preventScroll: true });
+    }
+    function restoreModalInert() {
+      for (var i = 0; i < modalInertSaved.length; i++) {
+        var rec = modalInertSaved[i];
+        if (!rec || !rec.el) continue;
+        rec.el.inert = rec.inert;
+        if (rec.ariaHidden == null) rec.el.removeAttribute('aria-hidden');
+        else rec.el.setAttribute('aria-hidden', rec.ariaHidden);
+      }
+      modalInertSaved = [];
+    }
+    function saveAndInert(el, seen) {
+      if (!el || seen.has(el)) return;
+      seen.add(el);
+      modalInertSaved.push({
+        el: el,
+        inert: !!el.inert,
+        ariaHidden: el.getAttribute ? el.getAttribute('aria-hidden') : null,
+      });
+      el.inert = true;
+      if (el.setAttribute) el.setAttribute('aria-hidden', 'true');
+    }
+    function syncModalFallbackIsolation() {
+      restoreModalInert();
+      var top = popStack.length ? popStack[popStack.length - 1] : null;
+      var topFallback = (top && top.kind === 'fallback' && top.el && top.el.isConnected) ? top : null;
+      if (!topFallback) {
+        if (modalScrimEl) { modalScrimEl.remove(); modalScrimEl = null; }
+        if (modalFocusBound) {
+          doc.removeEventListener('focusin', onModalFocusIn, true);
+          modalFocusBound = false;
+        }
+        return;
+      }
+      if (!modalScrimEl) {
+        modalScrimEl = makeNode(doc, 'div', {
+          class: 'atrium-modal-scrim',
+          'aria-hidden': 'true',
+        });
+        ['pointerdown', 'mousedown', 'touchstart', 'click'].forEach(function (evName) {
+          modalScrimEl.addEventListener(evName, onModalScrimBlock, true);
+          modalScrimEl.addEventListener(evName, onModalScrimBlock, false);
+        });
+      }
+      var hostEl = topFallback.el.parentNode || stageHost();
+      if (hostEl && (modalScrimEl.parentNode !== hostEl || modalScrimEl.nextSibling !== topFallback.el)) {
+        hostEl.insertBefore(modalScrimEl, topFallback.el);
+      }
+      var seen = new Set();
+      for (var i = 0; i < popStack.length - 1; i++) {
+        if (popStack[i] && popStack[i].el) saveAndInert(popStack[i].el, seen);
+      }
+      if (scrimEl) saveAndInert(scrimEl, seen);
+      if (barEl) saveAndInert(barEl, seen);
+      if (hostEl && hostEl.children) {
+        for (var c = 0; c < hostEl.children.length; c++) {
+          var ch = hostEl.children[c];
+          if (ch === topFallback.el || ch === modalScrimEl || ch === liveEl) continue;
+          if (ch.contains && (ch.contains(topFallback.el) || (liveEl && ch.contains(liveEl)))) continue;
+          saveAndInert(ch, seen);
+        }
+      }
+      if (!modalFocusBound) {
+        doc.addEventListener('focusin', onModalFocusIn, true);
+        modalFocusBound = true;
+      }
+    }
+
+    function remoteFallbackCopy(reason, orgName, errInfo) {
+      var oName = orgName || 'this joined org';
+      if (reason === 'missing' || reason === 'no_widget' || reason === 'no_message' || reason === 'widget_bundle_unavailable') {
+        return {
+          title: 'Widget unavailable',
+          desc: 'This widget could not be found or you no longer have access to it in ' + oName + '. Its Atrium pin was kept.',
+          canJump: false,
+        };
+      }
+      if (reason === 'ended') {
+        return {
+          title: 'Widget ended',
+          desc: 'This live widget has ended in ' + oName + '.',
+          canJump: true,
+        };
+      }
+      if (reason === 'locked') {
+        return {
+          title: 'Sign-in locked',
+          desc: 'Saved quick sign-in for ' + oName + " couldn\u2019t be unlocked on this server. Open Joined orgs to sign in again.",
+          canJump: false,
+        };
+      }
+      if (reason === 'expired' || reason === 'unauthorized') {
+        return {
+          title: 'Sign-in expired',
+          desc: 'Your session for ' + oName + ' has signed out or expired. Open Joined orgs to sign in again.',
+          canJump: false,
+        };
+      }
+      if (reason === 'revoked') {
+        return {
+          title: 'Access revoked',
+          desc: 'Your access to ' + oName + ' was revoked or ended. Open Joined orgs to check your connection.',
+          canJump: false,
+        };
+      }
+      if (reason === 'not_supported') {
+        return {
+          title: 'Widgets unsupported',
+          desc: oName + ' runs an older Lyra release without widgets.',
+          canJump: false,
+        };
+      }
+      if (reason === 'missing_org') {
+        return {
+          title: 'Joined org removed',
+          desc: 'This joined org is no longer saved. Open Joined orgs to manage your connections.',
+          canJump: false,
+        };
+      }
+      return {
+        title: "Couldn\u2019t reach " + oName,
+        desc: (errInfo && errInfo.message) || ("The remote server didn\u2019t respond in time. Check your connection in Joined orgs."),
+        canJump: false,
+      };
+    }
+
+    function openRemoteFallbackDialog(it, errInfo, anchor, focusKey) {
+      if (!it || !isOwnerRole()) return;
+      var orgId = Number(it.saved_guest_org_id);
+      var orgName = remoteOrgDisplayName(it);
+      var reason = (errInfo && errInfo.reason) || 'unreachable';
+      var copy = remoteFallbackCopy(reason, orgName, errInfo);
+      var titleId = 'atrium-fallback-title';
+      var descId = 'atrium-fallback-desc';
+      var openBtn = makeNode(doc, 'button', {
+        type: 'button',
+        class: 'primary ctl-face',
+        'data-at-pop-act': 'rf-open-orgs',
+        text: 'Open Joined Orgs',
+        onclick: function (ev) {
+          ev.stopPropagation();
+          closePopovers(false);
+          ensureFederationReady().then(function (fed) {
+            if (fed && typeof fed.openJoinedOrgs === 'function') fed.openJoinedOrgs(orgId);
+          });
+        },
+      });
+      var jumpBtn = copy.canJump ? makeNode(doc, 'button', {
+        type: 'button',
+        class: 'quiet ctl-face',
+        'data-at-pop-act': 'rf-jump',
+        text: 'Go to original',
+        onclick: function (ev) {
+          ev.stopPropagation();
+          closePopovers(false);
+          ensureFederationReady().then(function (fed) {
+            if (fed && typeof fed.openRemoteConv === 'function') {
+              fed.openRemoteConv(orgId, it.remote_conv_id, { focusMessageId: it.remote_message_id, activateChats: true });
+            }
+          });
+        },
+      }) : null;
+      var cancelBtn = makeNode(doc, 'button', {
+        type: 'button',
+        class: 'quiet ctl-face',
+        'data-at-pop-act': 'rf-cancel',
+        text: 'Cancel',
+        onclick: function (ev) {
+          ev.stopPropagation();
+          closeTopPopover(true);
+        },
+      });
+      var form = makeNode(doc, 'div', { class: 'atrium-picker-form' }, [
+        makeNode(doc, 'div', { id: titleId, class: 'atrium-pop-title', text: copy.title }),
+        makeNode(doc, 'p', { id: descId, class: 'atrium-confirm-desc', text: copy.desc }),
+        makeNode(doc, 'div', { class: 'atrium-picker-foot' }, [
+          jumpBtn,
+          makeNode(doc, 'span', { class: 'atrium-spacer' }),
+          cancelBtn,
+          openBtn,
+        ]),
+      ]);
+      var pop = makeNode(doc, 'div', {
+        class: 'atrium-pop is-picker is-remote-fallback',
+        role: 'alertdialog',
+        'aria-modal': 'true',
+        'aria-labelledby': titleId,
+        'aria-describedby': descId,
+      }, [form]);
+      pushPopover('fallback', pop, anchor, { remoteItemId: it.id, orgId: orgId }, ['menu', 'picker', 'rename', 'confirm', 'fallback'], focusKey || ('remote_item:' + it.id));
+      openBtn.focus({ preventScroll: true });
+    }
+
+    function launchConnectedRemoteItem(it, anchorBtn, mode, launchToken) {
+      if (!isOwnerRole()) return;
+      var fed = fedMod;
+      var orgId = Number(it.saved_guest_org_id);
+      var convId = Number(it.remote_conv_id);
+      var rmid = Number(it.remote_message_id);
+      var rtKey = runtimeKeyOfItem(it);
+      var isStale = function () {
+        return !isRemoteLaunchValid(launchToken);
+      };
+      if (isStale()) return;
+      var clearTok = function () {
+        if (launchToken && activeRemoteLaunch === launchToken) {
+          activeRemoteLaunch = null;
+          pruneOrgConnectSpin();
+        }
+      };
+      if (!fed || typeof fed.getWidgetEnv !== 'function') {
+        clearTok();
+        render();
+        openRemoteFallbackDialog(it, { reason: 'unreachable' }, queryFocusByKey('remote_item:' + it.id) || anchorBtn, 'remote_item:' + it.id);
+        return;
+      }
+      if (mode === 'jump') {
+        clearTok();
+        closePopovers(false);
+        if (typeof fed.openRemoteConv === 'function') {
+          fed.openRemoteConv(orgId, convId, { focusMessageId: rmid, activateChats: true });
+        }
+        return;
+      }
+      var env = fed.getWidgetEnv(orgId, convId);
+      if (!env) {
+        clearTok();
+        render();
+        openRemoteFallbackDialog(it, { reason: 'expired' }, queryFocusByKey('remote_item:' + it.id) || anchorBtn, 'remote_item:' + it.id);
+        return;
+      }
+      if (env.supported === false) {
+        clearTok();
+        render();
+        openRemoteFallbackDialog(it, { reason: 'not_supported' }, queryFocusByKey('remote_item:' + it.id) || anchorBtn, 'remote_item:' + it.id);
+        return;
+      }
+      ensureWidgetsReady().then(function (w) {
+        if (!w || isStale()) {
+          clearTok();
+          render();
+          return;
+        }
+        w.openRuntime(rtKey, {
+          remote: true,
+          orgId: orgId,
+          convId: convId,
+          env: env,
+          title: itemLabel(it),
+          triggerEl: anchorBtn,
+          focus: true,
+          isCancelled: isStale,
+          onChooserFreed: function () {
+            if (remoteLaunchSeq !== launchToken.seq || curGen() !== launchToken.gen || curSessionGen() !== launchToken.sessGen || !isOwnerRole()) return;
+            var freshIt = remoteItemById(it.id);
+            if (!freshIt || Number(freshIt.saved_guest_org_id) !== orgId || Number(freshIt.remote_conv_id) !== convId || Number(freshIt.remote_message_id) !== rmid) return;
+            activateRemoteItem(freshIt, queryFocusByKey('remote_item:' + freshIt.id) || anchorBtn, mode);
+          },
+          onChooserCancel: function () {
+            if (remoteLaunchSeq === launchToken.seq) remoteLaunchSeq += 1;
+          },
+        }).then(function (res) {
+          if (isStale()) {
+            if (res && res.ok && !res.reused && !res.promoted && res.key && typeof w.closeRuntime === 'function') {
+              w.closeRuntime(res.key, { silent: true });
+            }
+            return;
+          }
+          var wasReconn = !!(launchToken && launchToken.wasReconnect);
+          var liveIt = remoteItemById(it.id) || it;
+          clearTok();
+          if (res && res.ok) {
+            remoteUnavailable.delete(String(orgId) + ':' + String(rmid));
+            closePopovers(false);
+            render();
+            if (res.key && typeof w.focusRuntime === 'function') {
+              w.focusRuntime(res.key, { focus: true });
+            }
+            if (wasReconn) notifyLive(itemLabel(liveIt) + ' opened.');
+            return;
+          }
+          if (res && (res.chooser || res.reason === 'launching' || res.reason === 'cancelled')) {
+            render();
+            return;
+          }
+          var reason = (res && res.reason) || 'error';
+          if (reason === 'revoked' || reason === 'ended') {
+            remoteUnavailable.set(String(orgId) + ':' + String(rmid), {
+              reason: reason === 'ended' ? 'ended' : 'missing',
+              orgId: orgId,
+            });
+            render();
+            openRemoteFallbackDialog(liveIt, { reason: reason === 'ended' ? 'ended' : 'missing' }, queryFocusByKey('remote_item:' + liveIt.id) || anchorBtn, 'remote_item:' + liveIt.id);
+            notifyLive(reason === 'ended' ? (itemLabel(liveIt) + ' has ended.') : (itemLabel(liveIt) + ' is unavailable.'));
+            return;
+          }
+          render();
+          openRemoteFallbackDialog(liveIt, { reason: reason === 'unauthorized' ? 'expired' : 'unreachable' }, queryFocusByKey('remote_item:' + liveIt.id) || anchorBtn, 'remote_item:' + liveIt.id);
+        }).catch(function () {
+          clearTok();
+          render();
+        });
+      }).catch(function () {
+        clearTok();
+        render();
+      });
+    }
+
+    function activateRemoteItem(it, anchorBtn, mode) {
+      if (!it || !isOwnerRole()) return;
+      var effMode = mode === 'jump' ? 'jump' : 'launch';
+      if (activeRemoteLaunch && isRemoteLaunchValid(activeRemoteLaunch) && activeRemoteLaunch.remoteItemId === it.id && activeRemoteLaunch.mode === effMode) {
+        return; // idempotent repeated tap on the same remote widget
+      }
+      cancelRemoteLaunch(false);
+      var vis = remoteVisualState(it);
+      var fed = fedMod;
+      var seq = ++remoteLaunchSeq;
+      var tok = {
+        seq: seq,
+        gen: curGen(),
+        sessGen: curSessionGen(),
+        remoteItemId: it.id,
+        orgId: Number(it.saved_guest_org_id),
+        convId: Number(it.remote_conv_id),
+        mid: Number(it.remote_message_id),
+        mode: effMode,
+        reconnecting: false,
+        wasReconnect: false,
+        cancelled: false,
+      };
+      activeRemoteLaunch = tok;
+      if (vis.state === 'connected' && fed && typeof fed.getWidgetEnv === 'function') {
+        launchConnectedRemoteItem(it, anchorBtn, effMode, tok);
+        return;
+      }
+      tok.reconnecting = true;
+      tok.wasReconnect = true;
+      ensureOrgConnectSpin(tok.orgId);
+      render();
+      notifyLive('Reconnecting to ' + vis.orgName + '\u2026');
+      ensureFederationReady().then(function (f) {
+        if (!isRemoteLaunchValid(tok)) return;
+        if (!f || typeof f.silentReconnectOrg !== 'function') {
+          var missIt = remoteItemById(tok.remoteItemId) || it;
+          tok.reconnecting = false;
+          activeRemoteLaunch = null;
+          pruneOrgConnectSpin();
+          render();
+          openRemoteFallbackDialog(missIt, { reason: 'unreachable' }, queryFocusByKey('remote_item:' + missIt.id) || anchorBtn, 'remote_item:' + missIt.id);
+          return;
+        }
+        return f.silentReconnectOrg(tok.orgId, { timeoutMs: REMOTE_RECONNECT_TIMEOUT_MS }).then(function (res) {
+          if (!isRemoteLaunchValid(tok)) return;
+          var liveIt = remoteItemById(tok.remoteItemId);
+          if (!res || !res.ok) {
+            tok.reconnecting = false;
+            activeRemoteLaunch = null;
+            pruneOrgConnectSpin();
+            render();
+            openRemoteFallbackDialog(liveIt, res || { reason: 'unreachable' }, queryFocusByKey('remote_item:' + liveIt.id) || anchorBtn, 'remote_item:' + liveIt.id);
+            notifyLive('Could not reconnect to ' + vis.orgName + '.');
+            return;
+          }
+          tok.reconnecting = false;
+          pruneOrgConnectSpin();
+          remoteUnavailable.delete(String(tok.orgId) + ':' + String(tok.mid));
+          launchConnectedRemoteItem(liveIt, queryFocusByKey('remote_item:' + liveIt.id) || anchorBtn, effMode, tok);
+        });
+      }).catch(function () {
+        if (isRemoteLaunchValid(tok)) {
+          tok.reconnecting = false;
+          activeRemoteLaunch = null;
+          pruneOrgConnectSpin();
+          render();
+          var liveIt = remoteItemById(tok.remoteItemId);
+          if (liveIt) openRemoteFallbackDialog(liveIt, { reason: 'unreachable' }, queryFocusByKey('remote_item:' + liveIt.id) || anchorBtn, 'remote_item:' + liveIt.id);
+        }
+      });
+    }
+
     function activateEntry(entry, anchorBtn) {
+      if (entry.kind === 'remote_item') {
+        activateRemoteItem(entry.item, anchorBtn, 'launch');
+        return;
+      }
+      cancelRemoteLaunch(false);
       if (entry.kind === 'temp') {
         closePopovers(false);
+        if (entry.rt.remote) {
+          if (!isOwnerRole()) return;
+          ensureWidgetsReady().then(function (w) {
+            if (!w) return;
+            if (entry.rt.minimized) w.restoreRuntime(entry.rt.key, { focus: true });
+            else w.focusRuntime(entry.rt.key, { focus: true });
+          }).catch(function () {});
+          return;
+        }
         ensureWidgetsReady().then(function (w) {
           if (w) w.openRuntime(entry.rt.mid, { convId: entry.rt.convId, title: entry.rt.title, triggerEl: anchorBtn, focus: true });
         }).catch(function () {});
@@ -2130,6 +3117,7 @@
       var top = popStack[popStack.length - 1];
       var pop = top && top.el;
       if (!pop || !pop.isConnected) return;
+      if (doc.querySelector && doc.querySelector('dialog.lw-chooser-dlg[open]')) return;
       var key = ev.key;
       if (key === 'Tab') {
         ev.preventDefault();
@@ -2190,6 +3178,7 @@
       if (!popStack.length) return false;
       var top = popStack.pop();
       if (top.kind === 'picker') activePickerHooks = null;
+      if (top.kind === 'overflow' || top.kind === 'folder') cancelRemoteLaunch(false);
       if (top.data) top.data.lockedMinH = 0;
       if (top.el) {
         top.el.style.minHeight = '';
@@ -2198,6 +3187,7 @@
       if (popStack.length === 0 && scrimEl) { scrimEl.remove(); scrimEl = null; }
       if (popStack.length === 0) doc.removeEventListener('pointerdown', onOutsidePointer, true);
       syncPopoverKeyListener();
+      syncModalFallbackIsolation();
       syncSheetScrollLock();
       if (top.kind === 'folder' || top.kind === 'overflow') render();
       else syncExpandedAttrs();
@@ -2208,6 +3198,7 @@
     function closePopovers(restoreFocus) {
       var retSpec = popStack.length ? popStack[0].returnFocusSpec : null;
       activePickerHooks = null;
+      cancelRemoteLaunch(false);
       while (popStack.length) {
         var p = popStack.pop();
         if (p.data) p.data.lockedMinH = 0;
@@ -2219,6 +3210,7 @@
       if (scrimEl) { scrimEl.remove(); scrimEl = null; }
       doc.removeEventListener('pointerdown', onOutsidePointer, true);
       syncPopoverKeyListener();
+      syncModalFallbackIsolation();
       syncSheetScrollLock();
       syncExpandedAttrs();
       if (restoreFocus && retSpec) focusResolved(retSpec);
@@ -2227,7 +3219,15 @@
     function onOutsidePointer(ev) {
       if (!popStack.length) return;
       var t = ev.target;
-      if (t && t.closest && (t.closest('.atrium-pop') || t.closest('.atrium-bar'))) return;
+      var top = popStack[popStack.length - 1];
+      if (top && top.kind === 'fallback') {
+        if (!top.el || !top.el.contains(t)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+        return;
+      }
+      if (t && t.closest && (t.closest('.atrium-pop') || t.closest('.atrium-bar') || t.closest('dialog.lw-chooser-dlg'))) return;
       closePopovers(false);
     }
 
@@ -2293,6 +3293,7 @@
         data: data || {},
       });
       syncPopoverKeyListener();
+      syncModalFallbackIsolation();
       syncSheetScrollLock();
       syncExpandedAttrs();
       doc.removeEventListener('pointerdown', onOutsidePointer, true);
@@ -2343,11 +3344,12 @@
         ]),
       ]);
       var gridKids = [];
-      var ids = folder.item_ids || [];
-      for (var i = 0; i < ids.length; i++) {
-        var it = itemById(ids[i]);
+      var entries = folderEntriesOf(folder);
+      for (var i = 0; i < entries.length; i++) {
+        var ref = entries[i];
+        var it = itemByEntryRef(ref);
         if (!it) continue;
-        gridKids.push(buildGridCell({ kind: 'item', id: it.id, item: it }, 'folder'));
+        gridKids.push(buildGridCell({ kind: ref.kind, id: it.id, item: it }, 'folder'));
       }
       pop.replaceChildren(head, makeNode(doc, 'div', { class: 'atrium-grid' }, gridKids));
     }
@@ -2359,23 +3361,37 @@
         : entry.kind === 'folder'
           ? entry.folder.name
           : itemLabel(entry.item);
+      var rVis = entry.kind === 'remote_item' ? remoteVisualState(entry.item) : null;
+      var rKey = entry.kind === 'remote_item' ? runtimeKeyOfItem(entry.item) : null;
       var art = entry.kind === 'folder'
         ? buildFolderTile(entry.folder, 54, { needs: folderNeedsYou(entry.folder) })
         : entry.kind === 'temp'
-          ? buildAppTile(resolveAutoIcon(entry.rt.mid, entry.rt.title), 54, {
+          ? buildAppTile(resolveAutoIcon(entry.rt.remote ? remoteAutoIconSeed(entry.rt.orgId, entry.rt.mid) : entry.rt.mid, entry.rt.title), 54, {
               guest: !!entry.rt.isGuestAuthor,
               needs: !!entry.rt.needsYou,
+              remote: !!entry.rt.remote,
+              orgState: 'connected',
             })
-          : buildAppTile(itemIcon(entry.item), 54, {
-              guest: !!(entry.item.widget && entry.item.widget.guest_written),
-              ended: !!(entry.item.widget && entry.item.widget.ended),
-              needs: !entry.item.hidden && !(entry.item.widget && entry.item.widget.ended) && rtNeedsYou(entry.item.widget_message_id),
-            });
+          : entry.kind === 'remote_item'
+            ? buildAppTile(itemIcon(entry.item), 54, {
+                remote: true,
+                orgState: rVis.state,
+                orgSpinning: rVis.spinning,
+                orgDimmed: rVis.dimmed,
+                needs: rVis.state === 'connected' && rtNeedsYou(rKey),
+              })
+            : buildAppTile(itemIcon(entry.item), 54, {
+                guest: !!(entry.item.widget && entry.item.widget.guest_written),
+                ended: !!(entry.item.widget && entry.item.widget.ended),
+                needs: !entry.item.hidden && !(entry.item.widget && entry.item.widget.ended) && rtNeedsYou(runtimeKeyOfItem(entry.item)),
+              });
       var dotState = entry.kind === 'folder'
         ? folderActivity(entry.folder)
         : entry.kind === 'temp'
-          ? rtStateOf(entry.rt.mid)
-          : (!entry.item.hidden ? rtStateOf(entry.item.widget_message_id) : null);
+          ? rtStateOf(entry.rt.key || ('local:' + entry.rt.mid))
+          : entry.kind === 'remote_item'
+            ? rtStateOf(rKey)
+            : (!entry.item.hidden ? rtStateOf(runtimeKeyOfItem(entry.item)) : null);
       var dotCls = getDotClass(dotState);
       var btnKids = [art, makeNode(doc, 'span', { class: 'atrium-grid-label', text: lbl })];
       if (dotCls) btnKids.push(makeNode(doc, 'span', { class: dotCls, 'aria-hidden': 'true' }));
@@ -2391,7 +3407,7 @@
               ev.preventDefault();
               ev.stopPropagation();
               if (entry.kind === 'folder') confirmDeleteFolder(entry.folder, btn);
-              else unpinItem(entry.item.id);
+              else unpinItem(entry.item.id, entry.kind === 'remote_item');
             },
           }));
         } else if (perms.showLockBadge) {
@@ -2405,10 +3421,25 @@
         'aria-label': entryTitle(entry),
       };
       if (entry.kind === 'folder') attrs['data-at-folder'] = String(entry.id);
-      else if (entry.kind === 'temp') attrs['data-at-mid'] = String(entry.rt.mid);
-      else {
+      else if (entry.kind === 'temp') {
+        var trk = entry.rt.key || ('local:' + entry.rt.mid);
+        attrs['data-at-rtkey'] = trk;
+        attrs['data-at-temp'] = '1';
+        if (!entry.rt.remote) attrs['data-at-mid'] = String(entry.rt.mid);
+        else attrs['data-at-remote'] = '1';
+      } else if (entry.kind === 'remote_item') {
+        attrs['data-at-remote-item'] = String(entry.id);
+        attrs['data-at-remote'] = '1';
+        attrs['data-at-org'] = String(entry.item.saved_guest_org_id);
+        attrs['data-at-rtkey'] = rKey;
+        attrs['data-org-state'] = rVis.state;
+        if (rVis.busy) attrs['aria-busy'] = 'true';
+      } else {
         attrs['data-at-item'] = String(entry.id);
-        if (!entry.item.hidden) attrs['data-at-mid'] = String(entry.item.widget_message_id);
+        if (!entry.item.hidden) {
+          attrs['data-at-mid'] = String(entry.item.widget_message_id);
+          attrs['data-at-rtkey'] = runtimeKeyOfItem(entry.item);
+        }
       }
       var btn = makeNode(doc, 'button', attrs, btnKids);
       bindTileInteractions(btn, entry, surface);
@@ -2499,11 +3530,12 @@
         ]),
       ]);
       var gridKids = [];
-      var ids = folder.item_ids || [];
-      for (var i = 0; i < ids.length; i++) {
-        var it = itemById(ids[i]);
+      var fEntries = folderEntriesOf(folder);
+      for (var i = 0; i < fEntries.length; i++) {
+        var fRef = fEntries[i];
+        var it = itemByEntryRef(fRef);
         if (!it) continue;
-        gridKids.push(buildGridCell({ kind: 'item', id: it.id, item: it }, 'folder'));
+        gridKids.push(buildGridCell({ kind: fRef.kind, id: it.id, item: it }, 'folder'));
       }
       pop.classList.add('is-folder');
       pop.classList.remove('is-cols-3');
@@ -2540,6 +3572,7 @@
     function exitDrawerFolder(restoreFocus) {
       var entryPop = popStack.find(function (p) { return p.kind === 'overflow'; });
       if (!entryPop || !entryPop.data || entryPop.data.folderId == null) return false;
+      cancelRemoteLaunch(false);
       var data = entryPop.data;
       var backKey = data.backFocusKey;
       var priorIdx = typeof data.backIndex === 'number' ? data.backIndex : -1;
@@ -2675,19 +3708,22 @@
       var rows = [];
       var targetArrange = !arranging;
       if (entry.kind === 'temp') {
+        var trk = entry.rt.key || ('local:' + entry.rt.mid);
         rows.push({ label: 'Open / Restore', run: function () { activateEntry(entry, anchor); } });
         if (entry.rt.visible && !entry.rt.minimized) {
-          rows.push({ label: 'Minimize', run: function () { var w = host.getWidgets(); if (w) w.minimizeRuntime(entry.rt.mid); } });
+          rows.push({ label: 'Minimize', run: function () { var w = host.getWidgets(); if (w) w.minimizeRuntime(trk); } });
         }
-        if (perms.canPin) {
+        if (perms.canPin && !entry.rt.remote) {
           rows.push({ label: 'Keep in Atrium', run: function () { openPicker({ mode: 'pin', mid: entry.rt.mid, title: entry.rt.title, isGuestAuthor: !!entry.rt.isGuestAuthor, anchor: anchor }); } });
+        } else if (perms.canPin && entry.rt.remote && entry.rt.orgId && entry.rt.convId) {
+          rows.push({ label: 'Keep in Atrium', run: function () { openPicker({ mode: 'pin', remote: true, orgId: entry.rt.orgId, orgName: entry.rt.orgName || '', convId: entry.rt.convId, mid: entry.rt.mid, title: entry.rt.title, anchor: anchor }); } });
         }
-        if (entry.rt.convId && typeof host.jump === 'function') {
+        if (!entry.rt.remote && entry.rt.convId && typeof host.jump === 'function') {
           rows.push({ label: 'Go to original', run: function () { closePopovers(false); host.jump(entry.rt.mid, entry.rt.convId); } });
         }
         if (canMutateRole(role)) rows.push({ sep: true }, { label: targetArrange ? 'Arrange' : 'Done arranging', run: function () { setArranging(targetArrange); } });
-        rows.push({ sep: true }, { label: 'Close widget', danger: true, run: function () { var w = host.getWidgets(); if (w) w.closeRuntime(entry.rt.mid); } });
-        openActionMenu(entryTitle(entry), rows, anchor, isSheet, 'temp:' + entry.rt.mid);
+        rows.push({ sep: true }, { label: 'Close widget', danger: true, run: function () { var w = host.getWidgets(); if (w) w.closeRuntime(trk); } });
+        openActionMenu(entryTitle(entry), rows, anchor, isSheet, 'temp:' + trk);
         return;
       }
 
@@ -2720,8 +3756,78 @@
         return;
       }
 
+      if (entry.kind === 'remote_item') {
+        var rit = entry.item;
+        var rVis = remoteVisualState(rit);
+        var rKey = runtimeKeyOfItem(rit);
+        var rRt = runtimes.get(rKey) || null;
+        if (rVis.state === 'connected') {
+          rows.push({ label: rRt ? (rRt.minimized ? 'Restore' : 'Focus') : 'Open', run: function () { activateRemoteItem(rit, anchor, 'launch'); } });
+          if (rRt && rRt.visible && !rRt.minimized) {
+            rows.push({ label: 'Minimize', run: function () { var w = host.getWidgets(); if (w) w.minimizeRuntime(rKey); } });
+          }
+        } else {
+          rows.push({ label: 'Reconnect & open', run: function () { activateRemoteItem(rit, anchor, 'launch'); } });
+        }
+        rows.push({ label: 'Go to original', run: function () { activateRemoteItem(rit, anchor, 'jump'); } });
+        if (rVis.state !== 'connected') {
+          rows.push({ label: 'Open Joined Orgs', run: function () {
+            closePopovers(false);
+            ensureFederationReady().then(function (fed) {
+              if (fed && typeof fed.openJoinedOrgs === 'function') fed.openJoinedOrgs(rit.saved_guest_org_id);
+            });
+          } });
+        }
+        if (perms.canEditLabel || perms.canEditIcon) {
+          rows.push({ sep: true }, {
+            label: 'Change icon & label\u2026',
+            run: function () { openPicker({ mode: 'edit', remote: true, itemId: rit.id, anchor: anchor }); },
+          });
+        }
+        if (perms.canMove) {
+          if (rit.folder_id == null) {
+            var rtList = visibleCuratedEntries();
+            var rtIdx = topEntryIndex('remote_item', rit.id);
+            if (rtIdx > 0) rows.push({ label: 'Move earlier', run: function () { moveTopByDelta('remote_item', rit.id, -1); } });
+            if (rtIdx < rtList.length - 1) rows.push({ label: 'Move later', run: function () { moveTopByDelta('remote_item', rit.id, 1); } });
+            if (layout && layout.folders.length) {
+              rows.push({ label: 'Move to folder\u2026', run: function () { openMoveToFolderMenu(rit.id, anchor, 'remote_item'); } });
+            }
+            if (perms.canCreateFolder) {
+              var rPeers = filterCreateFolderPeers(allEditableItemsForPeers(), rit, role, curViewerId(), folderById);
+              if (rPeers.length) {
+                rows.push({ label: 'Create folder with\u2026', run: function () { openCreateFolderWithMenu(rit.id, anchor, 'remote_item'); } });
+              }
+            }
+          } else {
+            var rpf = folderById(rit.folder_id);
+            var rEntries = folderEntriesOf(rpf);
+            var rpIdx = rEntries.findIndex(function (e) { return e.kind === 'remote_item' && e.id === rit.id; });
+            if (rpIdx > 0) rows.push({ label: 'Move earlier', run: function () { moveInFolderByDelta(rit.id, rit.folder_id, -1, 'remote_item'); } });
+            if (rpIdx !== -1 && rpIdx < rEntries.length - 1) rows.push({ label: 'Move later', run: function () { moveInFolderByDelta(rit.id, rit.folder_id, 1, 'remote_item'); } });
+            rows.push({ label: 'Move out of folder', run: function () { applyOps([{ op: 'move', target: { kind: 'remote_item', id: rit.id }, folder_id: null, before: null }]); } });
+          }
+        }
+        if (perms.canLock) {
+          var targetRemLocked = !rit.locked;
+          rows.push({
+            label: targetRemLocked ? 'Lock item' : 'Unlock item',
+            run: function () {
+              var lr = remoteItemById(rit.id);
+              if (!lr || !!lr.locked === targetRemLocked) return;
+              setLocked('remote_item', lr.id, targetRemLocked);
+            },
+          });
+        }
+        if (canMutateRole(role)) rows.push({ label: targetArrange ? 'Arrange' : 'Done arranging', run: function () { setArranging(targetArrange); } });
+        if (perms.canRemove) rows.push({ sep: true }, { label: 'Remove from Atrium', danger: true, run: function () { unpinItem(rit.id, true); } });
+        if (rRt) rows.push({ label: 'Close widget', danger: true, run: function () { var w = host.getWidgets(); if (w) w.closeRuntime(rKey); } });
+        openActionMenu(itemLabel(rit) + ' \u00b7 ' + rVis.orgName, rows, anchor, isSheet, 'remote_item:' + rit.id);
+        return;
+      }
+
       var it = entry.item;
-      var rt = !it.hidden ? runtimes.get(Number(it.widget_message_id)) : null;
+      var rt = !it.hidden ? runtimes.get(runtimeKeyOfItem(it)) : null;
       if (!it.hidden) {
         if (it.widget && it.widget.ended) {
           rows.push({ label: 'Go to original', run: function () { closePopovers(false); host.jump(it.widget_message_id, it.conversation_id); } });
@@ -2754,17 +3860,17 @@
             }
           }
           if (perms.canCreateFolder) {
-            var peers = filterCreateFolderPeers(layout.items, it, role, curViewerId(), folderById);
+            var peers = filterCreateFolderPeers(allEditableItemsForPeers(), it, role, curViewerId(), folderById);
             if (peers.length) {
-              rows.push({ label: 'Create folder with\u2026', run: function () { openCreateFolderWithMenu(it.id, anchor); } });
+              rows.push({ label: 'Create folder with\u2026', run: function () { openCreateFolderWithMenu(it.id, anchor, 'item'); } });
             }
           }
         } else {
           var pf = folderById(it.folder_id);
-          var fIds = pf ? pf.item_ids : [];
-          var pIdx = fIds.indexOf(it.id);
-          if (pIdx > 0) rows.push({ label: 'Move earlier', run: function () { moveInFolderByDelta(it.id, it.folder_id, -1); } });
-          if (pIdx !== -1 && pIdx < fIds.length - 1) rows.push({ label: 'Move later', run: function () { moveInFolderByDelta(it.id, it.folder_id, 1); } });
+          var fEntries = folderEntriesOf(pf);
+          var pIdx = fEntries.findIndex(function (e) { return e.kind === 'item' && e.id === it.id; });
+          if (pIdx > 0) rows.push({ label: 'Move earlier', run: function () { moveInFolderByDelta(it.id, it.folder_id, -1, 'item'); } });
+          if (pIdx !== -1 && pIdx < fEntries.length - 1) rows.push({ label: 'Move later', run: function () { moveInFolderByDelta(it.id, it.folder_id, 1, 'item'); } });
           rows.push({ label: 'Move out of folder', run: function () { applyOps([{ op: 'move', target: { kind: 'item', id: it.id }, folder_id: null, before: null }]); } });
         }
       }
@@ -2820,10 +3926,11 @@
       if (first) first.focus({ preventScroll: true });
     }
 
-    function openMoveToFolderMenu(itemOrId, anchor) {
+    function openMoveToFolderMenu(itemOrId, anchor, kindOpt) {
+      var kind = kindOpt === 'remote_item' ? 'remote_item' : 'item';
       var itemId = (itemOrId && typeof itemOrId === 'object') ? itemOrId.id : Number(itemOrId);
-      var item = itemById(itemId);
-      if (!item || !entryPerms({ kind: 'item', id: item.id, item: item }).canMove) {
+      var item = itemByKindAndId(kind, itemId);
+      if (!item || !entryPerms({ kind: kind, id: item.id, item: item }).canMove) {
         host.toast && host.toast('This item can no longer be moved.', 'warn');
         return;
       }
@@ -2833,34 +3940,37 @@
       var rows = folders.map(function (fd) {
         return {
           label: fd.name + ' (' + fd.item_count + ')',
-          run: function () { applyOps([{ op: 'move', target: { kind: 'item', id: item.id }, folder_id: fd.id, before: null }]); },
+          run: function () { applyOps([{ op: 'move', target: { kind: kind, id: item.id }, folder_id: fd.id, before: null }]); },
         };
       });
-      openActionMenu('Move to folder', rows, anchor, false, 'item:' + item.id);
+      openActionMenu('Move to folder', rows, anchor, false, kind + ':' + item.id);
     }
 
-    function openCreateFolderWithMenu(itemOrId, anchor) {
+    function openCreateFolderWithMenu(itemOrId, anchor, kindOpt) {
+      var kind = kindOpt === 'remote_item' ? 'remote_item' : 'item';
       var itemId = (itemOrId && typeof itemOrId === 'object') ? itemOrId.id : Number(itemOrId);
-      var item = itemById(itemId);
+      var item = itemByKindAndId(kind, itemId);
       var role = curRole();
-      if (!item || item.folder_id != null || !entryPerms({ kind: 'item', id: item.id, item: item }).canCreateFolder || !entryPerms({ kind: 'item', id: item.id, item: item }).canMove) {
+      if (!item || item.folder_id != null || !entryPerms({ kind: kind, id: item.id, item: item }).canCreateFolder || !entryPerms({ kind: kind, id: item.id, item: item }).canMove) {
         host.toast && host.toast('Folder creation is no longer available for this item.', 'warn');
         return;
       }
-      var peers = filterCreateFolderPeers(layout ? layout.items : [], item, role, curViewerId(), folderById);
+      var peers = filterCreateFolderPeers(allEditableItemsForPeers(), item, role, curViewerId(), folderById);
       if (!peers.length) return;
       var rows = peers.map(function (peer) {
+        var peerKind = isRemoteItemObj(peer) ? 'remote_item' : 'item';
+        var peerLbl = peerKind === 'remote_item' ? (itemLabel(peer) + ' \u00b7 ' + remoteOrgDisplayName(peer)) : itemLabel(peer);
         return {
-          label: itemLabel(peer),
+          label: peerLbl,
           run: function () {
             var tempId = 'new-folder-1';
             applyOps([
-              { op: 'folder_create', name: 'New folder', before: { kind: 'item', id: item.id }, temp_id: tempId },
-              { op: 'move', target: { kind: 'item', id: item.id }, folder_id: tempId, before: null },
-              { op: 'move', target: { kind: 'item', id: peer.id }, folder_id: tempId, before: null },
+              { op: 'folder_create', name: 'New folder', before: { kind: kind, id: item.id }, temp_id: tempId },
+              { op: 'move', target: { kind: kind, id: item.id }, folder_id: tempId, before: null },
+              { op: 'move', target: { kind: peerKind, id: peer.id }, folder_id: tempId, before: null },
             ], {
               onSuccess: function (res) {
-                var fd = res.folders.find(function (x) { return x.item_ids.indexOf(item.id) !== -1 && x.item_ids.indexOf(peer.id) !== -1; });
+                var fd = res.folders.find(function (x) { return folderHasEntry(x, kind, item.id) && folderHasEntry(x, peerKind, peer.id); });
                 if (fd) {
                   var fKey = 'folder:' + fd.id;
                   openRenameDialog(fd.id, queryFocusByKey(fKey) || anchor, fKey);
@@ -2870,7 +3980,7 @@
           },
         };
       });
-      openActionMenu('Create folder with', rows, anchor, false, 'item:' + item.id);
+      openActionMenu('Create folder with', rows, anchor, false, kind + ':' + item.id);
     }
 
     function moveTopByDelta(kind, id, delta) {
@@ -2883,30 +3993,31 @@
       applyOps([{ op: 'move', target: { kind: kind, id: id }, folder_id: null, before: beforeRef }]);
     }
 
-    function moveInFolderByDelta(itemId, folderOrId, delta) {
+    function moveInFolderByDelta(itemId, folderOrId, delta, kindOpt) {
+      var kind = kindOpt === 'remote_item' ? 'remote_item' : 'item';
       var folderId = (folderOrId && typeof folderOrId === 'object') ? folderOrId.id : Number(folderOrId);
       var folder = folderById(folderId);
       if (!folder) return;
-      var ids = (folder.item_ids || []).slice();
-      var idx = ids.indexOf(itemId);
+      var entries = folderEntriesOf(folder);
+      var idx = entries.findIndex(function (e) { return e.kind === kind && e.id === itemId; });
       var target = idx + delta;
-      if (idx === -1 || target < 0 || target >= ids.length) return;
-      var filtered = ids.filter(function (x) { return x !== itemId; });
-      var beforeRef = target < filtered.length ? { kind: 'item', id: filtered[target] } : null;
-      applyOps([{ op: 'move', target: { kind: 'item', id: itemId }, folder_id: folder.id, before: beforeRef }]);
+      if (idx === -1 || target < 0 || target >= entries.length) return;
+      var filtered = entries.filter(function (e) { return !(e.kind === kind && e.id === itemId); });
+      var beforeRef = target < filtered.length ? { kind: filtered[target].kind, id: filtered[target].id } : null;
+      applyOps([{ op: 'move', target: { kind: kind, id: itemId }, folder_id: folder.id, before: beforeRef }]);
     }
 
     function describeFolderContents(folder) {
-      var ids = folder.item_ids || [];
+      var entries = folderEntriesOf(folder);
       var names = [];
       var hiddenCount = 0;
-      for (var i = 0; i < ids.length; i++) {
-        var it = itemById(ids[i]);
+      for (var i = 0; i < entries.length; i++) {
+        var it = itemByEntryRef(entries[i]);
         if (!it) continue;
         if (it.hidden) hiddenCount += 1;
         else names.push(itemLabel(it));
       }
-      var count = Number(folder.item_count || ids.length || 0);
+      var count = Number(folder.item_count || entries.length || 0);
       var parts = names.slice();
       if (hiddenCount > 0) parts.push(hiddenCount + ' restricted');
       var head = count + ' app' + (count === 1 ? '' : 's');
@@ -3018,8 +4129,14 @@
         onSuccess: function () { notifyLive('Folder deleted.'); },
       });
     }
-    function unpinItem(itemId) {
-      applyOps([{ op: 'unpin', item_id: itemId }], {
+    function unpinItem(itemId, isRemote) {
+      if (isRemote && activeRemoteLaunch && activeRemoteLaunch.remoteItemId === Number(itemId)) {
+        cancelRemoteLaunch(false);
+      }
+      var op = isRemote
+        ? { op: 'remote_unpin', remote_item_id: Number(itemId) }
+        : { op: 'unpin', item_id: Number(itemId) };
+      applyOps([op], {
         onSuccess: function () { notifyLive('Removed from Atrium.'); },
       });
     }
@@ -3122,28 +4239,38 @@
     // Shared ~320px in-place icon (Built-in + Custom library) + tone + label picker.
     function openPicker(opts) {
       var mode = opts.mode === 'edit' ? 'edit' : 'pin';
+      var isRemPicker = !!opts.remote;
+      if (isRemPicker && !isOwnerRole()) {
+        host.toast && host.toast('Only the Owner may manage remote Atrium pins.', 'warn');
+        return;
+      }
       var openedRev = layout && typeof layout.rev === 'number' ? layout.rev : Math.max(0, rev);
       var item = null;
       var editPerms = null;
       if (mode === 'edit') {
         var itemId = opts.itemId != null ? Number(opts.itemId) : (opts.item ? opts.item.id : null);
-        item = itemId != null ? itemById(itemId) : null;
-        if (!item || item.hidden) {
+        item = itemId != null ? (isRemPicker ? remoteItemById(itemId) : itemById(itemId)) : null;
+        if (!item || (!isRemPicker && item.hidden)) {
           host.toast && host.toast('This item is no longer available.', 'warn');
           return;
         }
-        editPerms = entryPerms({ kind: 'item', id: item.id, item: item });
+        editPerms = entryPerms({ kind: isRemPicker ? 'remote_item' : 'item', id: item.id, item: item });
         if (!editPerms.canEditLabel && !editPerms.canEditIcon) {
           host.toast && host.toast('This item can no longer be edited.', 'warn');
           return;
         }
       }
+      var remOrgId = isRemPicker ? Number(mode === 'edit' ? item.saved_guest_org_id : opts.orgId) : null;
+      var remConvId = isRemPicker ? Number(mode === 'edit' ? item.remote_conv_id : opts.convId) : null;
+      var remOrgName = isRemPicker ? (mode === 'edit' ? remoteOrgDisplayName(item) : String(opts.orgName || ('Org #' + remOrgId))) : '';
       var canEditLabel = mode === 'pin' ? true : !!(editPerms && editPerms.canEditLabel);
       var canEditIcon = mode === 'pin' ? true : !!(editPerms && editPerms.canEditIcon);
-      var mid = mode === 'edit' ? item.widget_message_id : Number(opts.mid);
-      var origTitle = mode === 'edit' ? ((item.widget && item.widget.title) || item.effective_label || '') : (opts.title || '');
-      var isGuestWidget = mode === 'edit' ? !!(item.widget && item.widget.guest_written) : !!opts.isGuestAuthor;
-      var suggested = resolveAutoIcon(mid, origTitle);
+      var mid = mode === 'edit' ? (isRemPicker ? item.remote_message_id : item.widget_message_id) : Number(opts.mid);
+      var origTitle = mode === 'edit'
+        ? (isRemPicker ? (item.cached_title || item.effective_label || '') : ((item.widget && item.widget.title) || item.effective_label || ''))
+        : String(opts.title || '');
+      var isGuestWidget = !isRemPicker && (mode === 'edit' ? !!(item.widget && item.widget.guest_written) : !!opts.isGuestAuthor);
+      var suggested = resolveAutoIcon(isRemPicker ? remoteAutoIconSeed(remOrgId, mid) : mid, origTitle);
       var current = mode === 'edit' ? itemIcon(item) : { kind: 'glyph', glyph: suggested.glyph, tone: suggested.tone, ref: suggested.ref };
       var isCurrentCustom = current && current.kind === 'custom';
       var pickerGen = curGen();
@@ -3277,8 +4404,8 @@
 
       function paintPicker() {
         var ic = currentDraftIcon();
-        preview28Wrap.replaceChildren(buildAppTile(ic, 34, { guest: isGuestWidget }));
-        preview48Wrap.replaceChildren(buildAppTile(ic, 54, { guest: isGuestWidget }));
+        preview28Wrap.replaceChildren(buildAppTile(ic, 34, { guest: isGuestWidget, remote: isRemPicker, orgState: 'connected' }));
+        preview48Wrap.replaceChildren(buildAppTile(ic, 54, { guest: isGuestWidget, remote: isRemPicker, orgState: 'connected' }));
         previewName.textContent = (draft.label.trim() || origTitle || ('Widget #' + mid));
         if (canEditLabel) countEl.textContent = Array.from(draft.label).length + '/' + TEXT_MAX;
         customTabCount.textContent = customIcons && customIcons.length ? (' ' + customIcons.length) : '';
@@ -3761,19 +4888,40 @@
           var ops;
           if (mode === 'pin') {
             var fid = draft.folderId ? Number(draft.folderId) : null;
-            ops = [{ op: 'pin', widget_message_id: mid, label: cleanedLabel, icon_ref: iconRef, folder_id: fid, before: null }];
+            if (isRemPicker) {
+              var cleanCached = origTitle.trim().slice(0, 80);
+              ops = [{
+                op: 'remote_pin',
+                saved_guest_org_id: remOrgId,
+                remote_conv_id: remConvId,
+                remote_message_id: mid,
+                cached_title: cleanCached || null,
+                label: cleanedLabel,
+                icon_ref: iconRef,
+                folder_id: fid,
+                before: null,
+              }];
+            } else {
+              ops = [{ op: 'pin', widget_message_id: mid, label: cleanedLabel, icon_ref: iconRef, folder_id: fid, before: null }];
+            }
           } else {
             ops = [];
-            if (canEditLabel && cleanedLabel !== (item.label || origTitle)) ops.push({ op: 'set_label', item_id: item.id, label: cleanedLabel });
-            if (canEditIcon && iconRef !== item.icon_ref) ops.push({ op: 'set_icon', item_id: item.id, icon_ref: iconRef });
+            if (isRemPicker) {
+              if (canEditLabel && cleanedLabel !== (item.label || origTitle)) ops.push({ op: 'remote_set_label', remote_item_id: item.id, label: cleanedLabel });
+              if (canEditIcon && iconRef !== item.icon_ref) ops.push({ op: 'remote_set_icon', remote_item_id: item.id, icon_ref: iconRef });
+            } else {
+              if (canEditLabel && cleanedLabel !== (item.label || origTitle)) ops.push({ op: 'set_label', item_id: item.id, label: cleanedLabel });
+              if (canEditIcon && iconRef !== item.icon_ref) ops.push({ op: 'set_icon', item_id: item.id, icon_ref: iconRef });
+            }
           }
           var handleStale = function (freshLayout) {
             busy = false;
             if (mode === 'edit') {
               var updated = null;
-              if (freshLayout && Array.isArray(freshLayout.items)) {
-                for (var i = 0; i < freshLayout.items.length; i++) {
-                  if (freshLayout.items[i].id === item.id) { updated = freshLayout.items[i]; break; }
+              var pool = freshLayout && (isRemPicker ? freshLayout.remote_items : freshLayout.items);
+              if (Array.isArray(pool)) {
+                for (var i = 0; i < pool.length; i++) {
+                  if (pool[i].id === item.id) { updated = pool[i]; break; }
                 }
               }
               if (!updated) {
@@ -3783,7 +4931,7 @@
                 return;
               }
               item = updated;
-              var np = entryPerms({ kind: 'item', id: item.id, item: item });
+              var np = entryPerms({ kind: isRemPicker ? 'remote_item' : 'item', id: item.id, item: item });
               if (!np.canEditIcon && !np.canEditLabel) {
                 lockedBySse = true;
                 saveBtn.disabled = true;
@@ -3842,7 +4990,10 @@
           preview28Wrap,
           makeNode(doc, 'div', { class: 'atrium-preview-meta' }, [
             previewName,
-            isGuestWidget ? makeNode(doc, 'span', { class: 'atrium-pill-row' }, [makeNode(doc, 'span', { class: 'atrium-badge-pill is-guest', text: 'Guest' })]) : null,
+            (isGuestWidget || (isRemPicker && remOrgName)) ? makeNode(doc, 'span', { class: 'atrium-pill-row' }, [
+              isGuestWidget ? makeNode(doc, 'span', { class: 'atrium-badge-pill is-guest', text: 'Guest' }) : null,
+              isRemPicker && remOrgName ? makeNode(doc, 'span', { class: 'atrium-badge-pill is-org', text: remOrgName }) : null,
+            ]) : null,
           ]),
         ]),
         makeNode(doc, 'div', null, [
@@ -3892,7 +5043,7 @@
       activePickerHooks = {
         onLayoutRefresh: function () {
           if (!alive || mode !== 'edit') return;
-          var freshItem = itemById(item.id);
+          var freshItem = isRemPicker ? remoteItemById(item.id) : itemById(item.id);
           if (!freshItem) {
             lockedBySse = true;
             saveBtn.disabled = true;
@@ -3900,7 +5051,7 @@
             warnEl.hidden = false;
             return;
           }
-          var np = entryPerms({ kind: 'item', id: freshItem.id, item: freshItem });
+          var np = entryPerms({ kind: isRemPicker ? 'remote_item' : 'item', id: freshItem.id, item: freshItem });
           if (!np.canEditIcon && !np.canEditLabel) {
             lockedBySse = true;
             saveBtn.disabled = true;
@@ -3926,7 +5077,10 @@
       paintCustomPanel();
       paintPicker();
       var pop = makeNode(doc, 'div', { class: 'atrium-pop is-picker', role: 'dialog', 'aria-label': mode === 'pin' ? 'Pin to Atrium' : 'Customize Atrium icon' }, [form]);
-      pushPopover('picker', pop, opts.anchor, { mode: mode, mid: mid }, ['menu', 'picker', 'rename', 'confirm'], mode === 'edit' ? ('item:' + item.id) : ('mid:' + mid));
+      var pickerFocusKey = isRemPicker
+        ? (mode === 'edit' ? ('remote_item:' + item.id) : ('remote_pin:' + remOrgId + ':' + mid))
+        : (mode === 'edit' ? ('item:' + item.id) : ('mid:' + mid));
+      pushPopover('picker', pop, opts.anchor, { mode: mode, mid: mid, remote: isRemPicker }, ['menu', 'picker', 'rename', 'confirm', 'fallback'], pickerFocusKey);
       var origRemove = pop.remove.bind(pop);
       pop.remove = function () {
         alive = false;
@@ -3949,12 +5103,49 @@
       var st = { gen: curGen(), sessGen: curSessionGen(), appliedSeq: appliedSeq, layout: layout, rev: rev };
       if (!shouldApplyLayout(st, data.rev, seq, gen, sessGen)) return false;
       if (typeof seq === 'number' && seq > appliedSeq) appliedSeq = seq;
+      var prevRemoteOrgs = new Set();
+      if (layout && Array.isArray(layout.remote_items)) {
+        for (var pi = 0; pi < layout.remote_items.length; pi++) {
+          if (layout.remote_items[pi] && layout.remote_items[pi].saved_guest_org_id != null) {
+            prevRemoteOrgs.add(Number(layout.remote_items[pi].saved_guest_org_id));
+          }
+        }
+      }
+      runtimes.forEach(function (rt) {
+        if (rt && rt.remote && rt.orgId != null) prevRemoteOrgs.add(Number(rt.orgId));
+      });
       layout = data;
       rev = data.rev;
+      if (activeRemoteLaunch && !isRemoteLaunchValid(activeRemoteLaunch)) {
+        cancelRemoteLaunch(false);
+      }
+      var nextRemoteOrgs = new Set();
+      var nextRem = remoteItemsList();
+      for (var ni = 0; ni < nextRem.length; ni++) {
+        if (nextRem[ni] && nextRem[ni].saved_guest_org_id != null) {
+          nextRemoteOrgs.add(Number(nextRem[ni].saved_guest_org_id));
+        }
+      }
+      var lostOrg = false;
+      prevRemoteOrgs.forEach(function (oid) { if (!nextRemoteOrgs.has(oid)) lostOrg = true; });
+      if (isOwnerRole() && lostOrg) {
+        if (fedMod && typeof fedMod.onBoardSync === 'function') {
+          fedMod.onBoardSync();
+        } else if (hasAnyRemoteRuntime() && typeof host.ensureFederation === 'function') {
+          ensureFederationReady().then(function (f) {
+            if (f && typeof f.onBoardSync === 'function') f.onBoardSync();
+          });
+        }
+      }
+      if (isOwnerRole() && remoteItemsList().length > 0 && !fedMod && !fedBootRequested && typeof host.ensureFederation === 'function') {
+        fedBootRequested = true;
+        ensureFederationReady().then(function () { if (isOwnerRole() && remoteItemsList().length > 0) render(); });
+      }
       render();
       if (activePickerHooks && typeof activePickerHooks.onLayoutRefresh === 'function') {
         activePickerHooks.onLayoutRefresh();
       }
+      emitLayout();
       return true;
     }
 
@@ -4044,7 +5235,11 @@
       runtimes.clear();
       if (Array.isArray(list)) {
         for (var i = 0; i < list.length; i++) {
-          if (list[i] && list[i].mid != null) runtimes.set(Number(list[i].mid), list[i]);
+          var rt = list[i];
+          if (!rt || rt.mid == null) continue;
+          if (rt.remote && !isOwnerRole()) continue;
+          var rk = rt.key || (rt.remote && rt.orgId != null ? ('org:' + rt.orgId + ':' + rt.mid) : ('local:' + Number(rt.mid)));
+          runtimes.set(rk, rt);
         }
       }
       render();
@@ -4056,7 +5251,7 @@
       if (w) attachWidgets(w);
       var bRev = typeof boardRev === 'number' ? boardRev : 0;
       var bCount = typeof boardCount === 'number' ? boardCount : 0;
-      if (bCount > 0 || (layout && (bRev > rev || layout.items.length > 0))) {
+      if (bCount > 0 || (layout && (bRev > rev || layout.items.length > 0 || remoteItemsList().length > 0))) {
         if (!layout || bRev > rev) fetchLayout();
       } else {
         render();
@@ -4102,12 +5297,31 @@
 
     function fromWidget(action, info) {
       if (curRole() === 'guest' || !info) return;
+      if (info.remote && !isOwnerRole()) return;
       var run = function () {
         if (action === 'pin') {
-          openPicker({ mode: 'pin', mid: info.mid, title: info.title, isGuestAuthor: !!info.isGuestAuthor, anchor: info.anchor });
+          if (info.remote) {
+            openPicker({
+              mode: 'pin',
+              remote: true,
+              orgId: info.orgId,
+              orgName: info.orgName || '',
+              convId: info.convId,
+              mid: info.mid,
+              title: info.title,
+              anchor: info.anchor,
+            });
+          } else {
+            openPicker({ mode: 'pin', mid: info.mid, title: info.title, isGuestAuthor: !!info.isGuestAuthor, anchor: info.anchor });
+          }
         } else if (action === 'unpin') {
-          var it = itemByMid(info.mid);
-          if (it) unpinItem(it.id);
+          if (info.remote) {
+            var rit = remoteItemByRef(info.orgId, info.convId, info.mid);
+            if (rit) unpinItem(rit.id, true);
+          } else {
+            var it = itemByMid(info.mid);
+            if (it) unpinItem(it.id, false);
+          }
         }
       };
       if (!layout) fetchLayout().then(run);
@@ -4115,12 +5329,23 @@
     }
 
     function handleEscape() {
-      // 5-layer Escape: (1) drag / kbGrab -> (2) picker / menu / rename / confirm -> (3) compact folder back -> (4) folder / overflow -> (5) arrange mode.
+      // 5-layer Escape: (1) drag / kbGrab / pending reconnect -> (2) picker / menu / rename / confirm / fallback -> (3) compact folder back -> (4) folder / overflow -> (5) arrange mode.
+      if (doc.querySelector && doc.querySelector('dialog.lw-chooser-dlg[open]')) return false;
       if (activeDrag) { cancelDrag(true); return true; }
       if (kbGrab) { kbGrab = null; render(); notifyLive('Move canceled.'); return true; }
+      if (activeRemoteLaunch) {
+        if (!isRemoteLaunchValid(activeRemoteLaunch)) {
+          cancelRemoteLaunch(false);
+        } else {
+          var wasReconn = !!activeRemoteLaunch.wasReconnect;
+          cancelRemoteLaunch(true);
+          notifyLive(wasReconn ? 'Reconnect canceled.' : 'Launch canceled.');
+          return true;
+        }
+      }
       if (popStack.length) {
         var top = popStack[popStack.length - 1];
-        if (top.kind === 'picker' || top.kind === 'menu' || top.kind === 'rename' || top.kind === 'confirm') {
+        if (top.kind === 'picker' || top.kind === 'menu' || top.kind === 'rename' || top.kind === 'confirm' || top.kind === 'fallback') {
           closeTopPopover(true);
           return true;
         }
@@ -4140,6 +5365,20 @@
     }
 
     function reset() {
+      cancelRemoteLaunch(false);
+      orgConnectSpin.forEach(function (entry) {
+        if (entry && entry.timer) root.clearTimeout(entry.timer);
+      });
+      orgConnectSpin.clear();
+      remoteUnavailable.clear();
+      restoreModalInert();
+      if (modalScrimEl) { modalScrimEl.remove(); modalScrimEl = null; }
+      if (modalFocusBound) {
+        doc.removeEventListener('focusin', onModalFocusIn, true);
+        modalFocusBound = false;
+      }
+      fedMod = null;
+      fedBootRequested = false;
       fetchSeq += 1;
       appliedSeq = fetchSeq;
       inflight = null;
@@ -4159,6 +5398,7 @@
       attachedWidgets = null;
       removeBarDom();
       syncPopoverKeyListener();
+      emitLayout();
     }
 
     function onWindowResize() {
@@ -4257,6 +5497,7 @@
           positionPopover(p.el, p.anchor);
         }
         syncPopoverKeyListener();
+        syncModalFallbackIsolation();
         syncExpandedAttrs();
         syncSheetScrollLock();
         if (barEl) render();
@@ -4281,8 +5522,28 @@
       }
       if (barEl) scheduleRender();
     }
+    function onFedOrgState(ev) {
+      var det = ev && ev.detail;
+      if (det && det.orgId != null) {
+        var oid = Number(det.orgId);
+        if (det.status === 'signed_in') {
+          var prefix = String(oid) + ':';
+          remoteUnavailable.forEach(function (_v, k) {
+            if (k.startsWith(prefix)) remoteUnavailable.delete(k);
+          });
+        } else if (fedMod && typeof fedMod.getOrgState === 'function') {
+          var ost = fedMod.getOrgState(oid);
+          if (ost && ost.ready && ost.exists === false && activeRemoteLaunch && activeRemoteLaunch.orgId === oid) {
+            cancelRemoteLaunch(false);
+          }
+        }
+      }
+      pruneOrgConnectSpin();
+      if (isOwnerRole() && (remoteItemsList().length > 0 || hasAnyRemoteRuntime())) render();
+    }
     if (root && typeof root.addEventListener === 'function') {
       root.addEventListener('resize', onWindowResize);
+      root.addEventListener('lyra:fed-org-state', onFedOrgState);
     }
 
     var initW = typeof host.getWidgets === 'function' ? host.getWidgets() : null;
@@ -4296,6 +5557,7 @@
       if (k === 'rt') return onRuntimes(a);
       if (k === 'act') return fromWidget(a, b);
       if (k === 'pin') return isPinned(a);
+      if (k === 'iconFor') return iconFor(a);
       if (k === 'open') return isOverlayOpen();
       if (k === 'esc') return handleEscape();
       if (k === 'close') return closePopovers(a);
@@ -4312,6 +5574,7 @@
       onRuntimes: onRuntimes,
       fromWidget: fromWidget,
       isPinned: isPinned,
+      iconFor: iconFor,
       isOverlayOpen: isOverlayOpen,
       handleEscape: handleEscape,
       closePopovers: closePopovers,
@@ -4324,7 +5587,10 @@
       fetchIcons: fetchIcons,
       destroy: function () {
         reset();
-        if (root && typeof root.removeEventListener === 'function') root.removeEventListener('resize', onWindowResize);
+        if (root && typeof root.removeEventListener === 'function') {
+          root.removeEventListener('resize', onWindowResize);
+          root.removeEventListener('lyra:fed-org-state', onFedOrgState);
+        }
       },
     };
   }
@@ -4337,6 +5603,7 @@
     GLYPHS: GLYPHS,
     GLYPH_IDS: GLYPH_IDS,
     fnv1a32: fnv1a32,
+    remoteAutoIconSeed: remoteAutoIconSeed,
     resolveAutoIcon: resolveAutoIcon,
     parseIconRef: parseIconRef,
     permissions: permissions,
@@ -4344,6 +5611,7 @@
     isCompactAtriumWidth: isCompactAtriumWidth,
     computeStripLayout: computeStripLayout,
     selectFolderPreviewItems: selectFolderPreviewItems,
+    selectCompactPreviewEntries: selectCompactPreviewEntries,
     filterCreateFolderPeers: filterCreateFolderPeers,
     shouldApplyLayout: shouldApplyLayout,
     resolvePopoverNavIndex: resolvePopoverNavIndex,

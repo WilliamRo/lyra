@@ -42,6 +42,8 @@
   var idleTimer = null;
   var lastActivityAt = Date.now();
   var syncInFlight = null;
+  var syncAbort = null;
+  var syncSeq = 0;
   var authGen = 0;
   var signedOut = false;
   var sessionSeq = 0;
@@ -50,6 +52,11 @@
   var expandedFormOrgId = null;
   var dismissedLockedOrgIds = new Set();
   var pendingFocusPassOrgId = null;
+  var pendingFocusCardOrgId = null;
+  var orgStateSubs = new Set();
+  var initialSyncDone = false;
+  var lastOrgStatesSig = '';
+  var silentReconnectInflight = new Map();
   var inlineErrors = new Map();
   var inlineSignInPrefs = new Map();
   var inlineSignInDrafts = new Map();
@@ -882,6 +889,10 @@
   function terminateSessionWorker(session) {
     if (!session) return;
     session.workerGen += 1;
+    session.hydrateGen = (session.hydrateGen || 0) + 1;
+    session.meFlight = null;
+    session.hydrateFlight = null;
+    session.autoUnlockPromise = null;
     if (session.sseDebounce) {
       clearTimeout(session.sseDebounce);
       session.sseDebounce = null;
@@ -1051,9 +1062,10 @@
     } else if ((kind === 'widget' || kind === 'widget_action' || kind === 'widget_chat') && data.message_id != null) {
       // Task #351: revision-only events; the widget re-reads its own state (with only our private part) through this worker.
       // Task #356: widget_chat carries one silent line (already redacted for us by that org); it goes to the running frame only.
-      if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === data.conversation_id) {
-        if (host && typeof host.widgetEvent === 'function') host.widgetEvent(kind, data, 'org:' + session.org.id);
-        if (kind === 'widget_action') refreshOpenThread(session, data.conversation_id, false);
+      // Task #401 Part 2: always forward to mounted/staged remote widgets even when another chat is open.
+      if (host && typeof host.widgetEvent === 'function') host.widgetEvent(kind, data, 'org:' + session.org.id);
+      if (kind === 'widget_action' && activeThread && activeThread.orgId === session.org.id && activeThread.convId === data.conversation_id) {
+        refreshOpenThread(session, data.conversation_id, false);
       }
     } else if (kind === 'comment') {
       // Task #353: a thread made, answered, dismissed or reopened in the open chat; counts refresh for the list.
@@ -1113,12 +1125,23 @@
     }
   }
 
+  function hasStagedRemoteWidget(orgId) {
+    if (!root.document || !root.document.querySelector) return false;
+    return !!root.document.querySelector('#widget-stage .lw-card[data-lw-scope="org:' + String(orgId) + '"]');
+  }
+
   function checkIdleSse() {
     if (signedOut) return;
-    var shouldDisconnect = root.document.hidden || ((Date.now() - lastActivityAt >= IDLE_SSE_MS) && !activeThread);
-    if (!shouldDisconnect) return;
+    var idleLong = Date.now() - lastActivityAt >= IDLE_SSE_MS;
+    var hidden = !!root.document.hidden;
     sessions.forEach(function (s) {
-      if (s.sseOpen && s.worker && s.workerNotify) {
+      if (!s.sseOpen || !s.worker || !s.workerNotify) return;
+      var keepOpen = !hidden && (
+        !idleLong
+        || (activeThread && activeThread.orgId === s.org.id)
+        || hasStagedRemoteWidget(s.org.id)
+      );
+      if (!keepOpen) {
         s.sseOpen = false;
         s.workerNotify({ type: 'sse_close' });
       }
@@ -1178,24 +1201,61 @@
     return null;
   }
 
-  function refreshOrgMe(session) {
-    if (!session || session.status !== 'signed_in' || signedOut) return Promise.resolve(null);
+  function fetchOrgMe(session, opts) {
+    var allowConn = !!(opts && opts.allowConnecting);
+    if (!session || signedOut || sessions.get(session.org && session.org.id) !== session) {
+      return Promise.resolve({ ok: false, status: 0, data: null, stale: true });
+    }
+    if (session.status !== 'signed_in' && !(allowConn && session.status === 'connecting')) {
+      return Promise.resolve({ ok: false, status: 0, data: null, stale: true });
+    }
     var myAuthGen = authGen;
     var gen = session.workerGen;
-    return workerCall(session, { type: 'request', method: 'GET', path: '/api/v1/me' }).then(function (res) {
-      if (!isSessionCurrent(session, myAuthGen, gen)) return null;
+    var hGen = session.hydrateGen || 0;
+    var sSeq = session.signInSeq || 0;
+    var force = !!(opts && opts.force);
+    var curFlight = session.meFlight;
+    if (!force && curFlight && curFlight.authGen === myAuthGen && curFlight.workerGen === gen
+        && curFlight.hydrateGen === hGen && curFlight.signInSeq === sSeq) {
+      return curFlight.promise;
+    }
+    var entry = { authGen: myAuthGen, workerGen: gen, hydrateGen: hGen, signInSeq: sSeq, promise: null };
+    entry.promise = workerCall(session, { type: 'request', method: 'GET', path: '/api/v1/me', probe: true }).then(function (res) {
+      if (session.meFlight === entry) session.meFlight = null;
+      if (!isSessionCurrent(session, myAuthGen, gen) || (session.hydrateGen || 0) !== hGen || (session.signInSeq || 0) !== sSeq) {
+        return { ok: false, status: 0, data: null, stale: true };
+      }
       if (!res || !res.ok || !res.data) {
-        if (res && res.status === 0) {
+        if (res && res.status === 401) {
+          handleSessionInvalidated(session, 'revoked', '');
+        } else if (res && res.status === 403) {
+          session.status = 'signed_out';
+          scheduleRender();
+        } else if (res && res.status === 0) {
           session.status = 'unreachable';
           session.errorMsg = 'Could not reach the remote server.';
           scheduleRender();
         }
-        return null;
+        return { ok: false, status: res ? res.status : 0, data: res ? res.data : null, stale: false };
       }
       session.me = res.data;
       scheduleRender();
-      return session.me;
-    }).catch(function () { return null; });
+      return { ok: true, status: res.status || 200, data: res.data, stale: false };
+    }).catch(function () {
+      if (session.meFlight === entry) session.meFlight = null;
+      if (!isSessionCurrent(session, myAuthGen, gen) || (session.hydrateGen || 0) !== hGen || (session.signInSeq || 0) !== sSeq) {
+        return { ok: false, status: 0, data: null, stale: true };
+      }
+      return { ok: false, status: 0, data: null, stale: false };
+    });
+    session.meFlight = entry;
+    return entry.promise;
+  }
+
+  function refreshOrgMe(session) {
+    return fetchOrgMe(session).then(function (res) {
+      return res && res.ok ? res.data : null;
+    });
   }
 
   function applyReadWatermark(conv, cursor, prev, st) {
@@ -1314,24 +1374,132 @@
     }).catch(function () {});
   }
 
+  function computeOrgStatesSig() {
+    var parts = [signedOut ? '1' : '0', initialSyncDone ? '1' : '0'];
+    savedOrgsOrder.forEach(function (id) {
+      var s = sessions.get(id);
+      if (!s || !s.org) return;
+      var caps = s.me && s.me.capabilities;
+      var effStatus = (s.status === 'signed_in' && !s.me) ? 'connecting' : s.status;
+      var wFlag = caps ? (caps.widget_v1 === true ? '1' : '0') : '-1';
+      parts.push(String(id) + ':' + effStatus + ':' + (s.org.memo_name || '') + ':' + wFlag + ':' + (s.errorMsg || ''));
+    });
+    return parts.join('|');
+  }
+
+  function getOrgState(orgId) {
+    var id = Number(orgId);
+    if (signedOut) {
+      return { ready: false, exists: false, status: 'signed_out', memoName: '', widgetSupported: null, canSilentReconnect: false, errorMsg: '' };
+    }
+    var s = id > 0 ? sessions.get(id) : null;
+    if (!s || !s.org) {
+      var readyMissing = initialSyncDone && !syncInFlight;
+      return {
+        ready: readyMissing,
+        exists: false,
+        status: readyMissing ? 'missing' : 'connecting',
+        memoName: '',
+        widgetSupported: null,
+        canSilentReconnect: false,
+        errorMsg: '',
+      };
+    }
+    var caps = s.me && s.me.capabilities;
+    var effStatus = (s.status === 'signed_in' && !s.me) ? 'connecting' : s.status;
+    var canSilent = !s.org.token_locked && s.status !== 'locked' && s.status !== 'revoked' && s.status !== 'not_supported';
+    return {
+      ready: true,
+      exists: true,
+      status: effStatus,
+      memoName: s.org.memo_name || hostDisplay(s.org.server_url),
+      widgetSupported: caps ? (caps.widget_v1 === true) : null,
+      canSilentReconnect: canSilent,
+      errorMsg: s.errorMsg || '',
+    };
+  }
+
+  function emitOrgState(orgId, statusOverride) {
+    var oid = orgId != null ? Number(orgId) : null;
+    var detail = {
+      orgId: oid,
+      status: statusOverride || (oid != null ? getOrgState(oid).status : null),
+    };
+    orgStateSubs.forEach(function (cb) {
+      try { cb(detail); } catch (_e) { /* ignored */ }
+    });
+    if (typeof root.CustomEvent === 'function' && typeof root.dispatchEvent === 'function') {
+      try { root.dispatchEvent(new root.CustomEvent('lyra:fed-org-state', { detail: detail })); } catch (_e) { /* ignored */ }
+    }
+  }
+
+  function emitOrgStateIfChanged(changedOrgId) {
+    var nextSig = computeOrgStatesSig();
+    if (nextSig !== lastOrgStatesSig) {
+      lastOrgStatesSig = nextSig;
+      emitOrgState(changedOrgId);
+    } else if (changedOrgId != null) {
+      emitOrgState(changedOrgId);
+    }
+  }
+
+  function subscribeOrgState(cb) {
+    if (typeof cb !== 'function') return function () {};
+    orgStateSubs.add(cb);
+    return function () { orgStateSubs.delete(cb); };
+  }
+
+  function classifyReconnectFailure(session, fallbackReason, fallbackMsg) {
+    if (!session || !session.org) {
+      return { ok: false, reason: fallbackReason || 'missing_org', status: 'missing', message: fallbackMsg || 'This joined org is no longer saved.' };
+    }
+    var st = session.status;
+    if (session.org.token_locked || st === 'locked') {
+      return { ok: false, reason: 'locked', status: 'locked', message: session.errorMsg || 'Saved sign-in key mismatch on this Home server. Sign in again.' };
+    }
+    if (st === 'revoked') {
+      return { ok: false, reason: 'revoked', status: 'revoked', message: session.errorMsg || 'Access to this joined org was revoked or your session expired.' };
+    }
+    if (st === 'not_supported') {
+      return { ok: false, reason: 'not_supported', status: 'not_supported', message: session.errorMsg || 'This remote server does not support widgets.' };
+    }
+    if (st === 'unreachable') {
+      return { ok: false, reason: fallbackReason || 'unreachable', status: 'unreachable', message: fallbackMsg || session.errorMsg || 'Could not reach the remote server.' };
+    }
+    return { ok: false, reason: fallbackReason || 'expired', status: st || 'signed_out', message: fallbackMsg || 'Sign in again in Joined orgs to reconnect.' };
+  }
+
   function hydrateSignedInSession(session, openStream) {
     if (signedOut || !session || sessions.get(session.org.id) !== session) return Promise.resolve();
     var myAuthGen = authGen;
     var gen = session.workerGen;
+    var sSeq = session.signInSeq || 0;
+    var curH = session.hydrateFlight;
+    if (curH && curH.authGen === myAuthGen && curH.workerGen === gen && curH.signInSeq === sSeq) {
+      return curH.promise;
+    }
+    var hGen = (session.hydrateGen || 0) + 1;
+    session.hydrateGen = hGen;
     session.status = 'signed_in';
     session.errorMsg = '';
-    return Promise.all([
-      refreshOrgMe(session),
+    var flight = { authGen: myAuthGen, workerGen: gen, hydrateGen: hGen, signInSeq: sSeq, promise: null };
+    flight.promise = Promise.all([
+      fetchOrgMe(session),
       refreshOrgConversations(session),
       refreshOrgProjects(session),
     ]).then(function () {
-      if (!isSessionCurrent(session, myAuthGen, gen)) return;
+      if (!isSessionCurrent(session, myAuthGen, gen) || (session.hydrateGen || 0) !== hGen || (session.signInSeq || 0) !== sSeq) return;
       if (openStream && session.status === 'signed_in' && session.workerNotify && !root.document.hidden) {
         session.sseOpen = true;
         session.workerNotify({ type: 'sse_open' });
       }
+      if (session.status === 'signed_in') emitOrgStateIfChanged(session.org.id);
       scheduleRender();
-    }).catch(function () {});
+    }).catch(function () {}).finally(function () {
+      if (session.hydrateFlight === flight) session.hydrateFlight = null;
+    });
+    session.hydrateFlight = flight;
+    return flight.promise;
   }
 
   function tryAutoUnlockSession(session) {
@@ -1364,7 +1532,7 @@
       }
       scheduleRender();
     }
-    return openVaultToken(session.org.id).then(function (vault) {
+    var p = openVaultToken(session.org.id).then(function (vault) {
       if (!isSessionCurrent(session, myAuthGen, gen)) return;
       if (vault && vault.token) {
         session.status = 'connecting';
@@ -1401,7 +1569,235 @@
       }
       session.status = 'signed_out';
       scheduleRender();
-    }).catch(failAutoUnlock);
+    }).catch(failAutoUnlock).finally(function () {
+      if (session.autoUnlockPromise === p) session.autoUnlockPromise = null;
+    });
+    session.autoUnlockPromise = p;
+    return p;
+  }
+
+  // Task #401 Part 2: single-flight background reconnect bounded by timeoutMs (default 8s).
+  // Never mutates expandedFormOrgId or pendingFocusPassOrgId.
+  function silentReconnectOrg(orgId, opts) {
+    var id = Number(orgId);
+    if (!id || id <= 0) {
+      return Promise.resolve({ ok: false, reason: 'missing_org', status: 'missing', message: 'This joined org is no longer saved.' });
+    }
+    if (signedOut) {
+      return Promise.resolve({ ok: false, reason: 'cancelled', status: 'signed_out', message: 'Signed out.' });
+    }
+    var existingFlight = silentReconnectInflight.get(id);
+    if (existingFlight) return existingFlight;
+
+    var myAuthGen = authGen;
+    var timeoutMs = (opts && typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0) ? opts.timeoutMs : 8000;
+    var timer = null;
+    var timedOut = false;
+    var ownerSession = null;
+    var ownerSignInSeq = -1;
+
+    function verifySignedIn(s) {
+      if (signedOut || myAuthGen !== authGen || sessions.get(id) !== s) {
+        return Promise.resolve({ ok: false, reason: 'cancelled', status: 'signed_out', message: 'Session changed.' });
+      }
+      if (ownerSignInSeq < 0) {
+        ownerSession = s;
+        ownerSignInSeq = s.signInSeq || 0;
+      }
+      var gen = s.workerGen;
+      var readyP = (s.me && s.me.capabilities)
+        ? Promise.resolve({ ok: true, data: s.me })
+        : fetchOrgMe(s);
+      return readyP.then(function (res) {
+        if (timedOut || signedOut || !isSessionCurrent(s, myAuthGen, gen) || (s.signInSeq || 0) !== ownerSignInSeq) {
+          return { ok: false, reason: timedOut ? 'timeout' : 'cancelled', status: 'unreachable', message: 'Timed out connecting to the remote server.' };
+        }
+        if (res && res.stale) {
+          return { ok: false, reason: timedOut ? 'timeout' : 'cancelled', status: 'unreachable', message: 'Session changed.' };
+        }
+        if (!res || !res.ok || !res.data) {
+          if (res && res.status === 401) {
+            return classifyReconnectFailure(s);
+          }
+          if (res && res.status === 403) {
+            return classifyReconnectFailure(s, 'expired');
+          }
+          s.status = 'unreachable';
+          s.errorMsg = 'Could not reach the remote server.';
+          scheduleRender();
+          return classifyReconnectFailure(s, 'unreachable');
+        }
+        if (s.status !== 'signed_in') {
+          return { ok: false, reason: 'expired', status: s.status, message: 'Sign in again in Joined orgs to reconnect.' };
+        }
+        var caps = s.me && s.me.capabilities;
+        if (caps && caps.widget_v1 !== true) {
+          return { ok: false, reason: 'not_supported', status: 'not_supported', message: (s.org.memo_name || 'This org') + ' runs an older Lyra without widgets.' };
+        }
+        if (!root.document.hidden && !s.sseOpen && s.worker && s.workerNotify) {
+          s.sseOpen = true;
+          s.workerNotify({ type: 'sse_open' });
+        }
+        emitOrgStateIfChanged(id);
+        return { ok: true, status: 'signed_in', orgName: s.org.memo_name || hostDisplay(s.org.server_url) };
+      });
+    }
+
+    function waitForLatestSync(p) {
+      return Promise.resolve(p).then(function () {
+        if (timedOut || signedOut || myAuthGen !== authGen) return;
+        if (syncInFlight) return waitForLatestSync(syncInFlight);
+      });
+    }
+
+    var attempt = Promise.resolve().then(function () {
+      var cur = sessions.get(id);
+      var needsSync = !initialSyncDone || syncInFlight || !cur
+        || (cur.status !== 'signed_in' && cur.status !== 'connecting'
+            && !(cur.org && cur.org.cred_kind === 'shell_token' && cur.org.has_secret));
+      if (needsSync) {
+        return waitForLatestSync(syncSavedOrgsFromHome({ forceFresh: true }));
+      }
+      return null;
+    }).then(function () {
+      if (timedOut || signedOut || myAuthGen !== authGen) {
+        return { ok: false, reason: timedOut ? 'timeout' : 'cancelled', status: 'unreachable', message: 'Timed out connecting to the remote server.' };
+      }
+      var s = sessions.get(id);
+      if (!s || !s.org) {
+        return { ok: false, reason: 'missing_org', status: 'missing', message: 'This joined org is no longer saved.' };
+      }
+      ownerSession = s;
+      ownerSignInSeq = s.signInSeq || 0;
+      if (s.status === 'signed_in') return verifySignedIn(s);
+      if (s.org.token_locked || s.status === 'locked' || s.status === 'revoked' || s.status === 'not_supported') {
+        return classifyReconnectFailure(s);
+      }
+      if (s.status === 'connecting' && s.autoUnlockPromise) {
+        return s.autoUnlockPromise.then(function () {
+          if (timedOut || signedOut || myAuthGen !== authGen || sessions.get(id) !== s || (s.signInSeq || 0) !== ownerSignInSeq) {
+            return { ok: false, reason: timedOut ? 'timeout' : 'cancelled', status: 'unreachable', message: 'Timed out connecting to the remote server.' };
+          }
+          return s.status === 'signed_in' ? verifySignedIn(s) : classifyReconnectFailure(s);
+        });
+      }
+      var hasHomeSecret = (s.org.cred_kind === 'shell_token' && s.org.has_secret);
+      return openVaultToken(id).then(function (vault) {
+        if (timedOut || signedOut || myAuthGen !== authGen || sessions.get(id) !== s || (s.signInSeq || 0) !== ownerSignInSeq) {
+          return { ok: false, reason: timedOut ? 'timeout' : 'cancelled', status: 'unreachable', message: 'Timed out connecting to the remote server.' };
+        }
+        if ((vault && vault.token) || hasHomeSecret) {
+          s.status = 'connecting';
+          s.errorMsg = '';
+          s.autoTried = false;
+          scheduleRender();
+          return tryAutoUnlockSession(s).then(function () {
+            if (timedOut || signedOut || myAuthGen !== authGen || sessions.get(id) !== s || (s.signInSeq || 0) !== ownerSignInSeq) {
+              return { ok: false, reason: timedOut ? 'timeout' : 'cancelled', status: 'unreachable', message: 'Timed out connecting to the remote server.' };
+            }
+            return s.status === 'signed_in' ? verifySignedIn(s) : classifyReconnectFailure(s);
+          });
+        }
+        if (s.worker) {
+          var gen = s.workerGen;
+          s.status = 'connecting';
+          s.errorMsg = '';
+          scheduleRender();
+          return fetchOrgMe(s, { allowConnecting: true }).then(function (res) {
+            if (timedOut || signedOut || !isSessionCurrent(s, myAuthGen, gen) || (s.signInSeq || 0) !== ownerSignInSeq) {
+              return { ok: false, reason: timedOut ? 'timeout' : 'cancelled', status: 'unreachable', message: 'Timed out connecting to the remote server.' };
+            }
+            if (res && res.ok && res.data) {
+              return hydrateSignedInSession(s, true).then(function () {
+                return verifySignedIn(s);
+              });
+            }
+            if (res && res.status === 401) {
+              return classifyReconnectFailure(s);
+            }
+            if (res && res.status === 403) {
+              return classifyReconnectFailure(s, 'expired');
+            }
+            s.status = 'unreachable';
+            s.errorMsg = 'Could not reach the remote server.';
+            scheduleRender();
+            return classifyReconnectFailure(s, 'unreachable');
+          });
+        }
+        return classifyReconnectFailure(s, s.status === 'unreachable' ? 'unreachable' : 'expired');
+      });
+    }).catch(function () {
+      if (timedOut || signedOut || myAuthGen !== authGen) {
+        return { ok: false, reason: timedOut ? 'timeout' : 'cancelled', status: 'unreachable', message: 'Timed out connecting to the remote server.' };
+      }
+      var cur = sessions.get(id);
+      if (cur && (!ownerSession || cur === ownerSession) && (ownerSignInSeq < 0 || (cur.signInSeq || 0) === ownerSignInSeq)
+          && (cur.status === 'connecting' || (cur.status === 'signed_in' && !cur.me))) {
+        cur.status = 'unreachable';
+        cur.errorMsg = 'Could not reach the remote server.';
+        scheduleRender();
+      }
+      return classifyReconnectFailure(cur, 'unreachable');
+    });
+
+    var timeoutPromise = new Promise(function (resolve) {
+      timer = root.setTimeout(function () {
+        timedOut = true;
+        var cur = sessions.get(id);
+        var sameAttempt = cur && myAuthGen === authGen && !signedOut
+          && (!ownerSession || cur === ownerSession)
+          && (ownerSignInSeq < 0 || (cur.signInSeq || 0) === ownerSignInSeq);
+        if (sameAttempt && (cur.status === 'connecting' || (cur.status === 'signed_in' && !cur.me))) {
+          terminateSessionWorker(cur);
+          cur.status = 'unreachable';
+          cur.errorMsg = 'Timed out connecting to the remote server.';
+          scheduleRender();
+        }
+        resolve({ ok: false, reason: 'timeout', status: 'unreachable', message: 'Timed out connecting to the remote server.' });
+      }, timeoutMs);
+    });
+
+    var race = Promise.race([attempt, timeoutPromise]).finally(function () {
+      if (timer != null) { root.clearTimeout(timer); timer = null; }
+      if (silentReconnectInflight.get(id) === race) silentReconnectInflight.delete(id);
+    });
+    silentReconnectInflight.set(id, race);
+    return race;
+  }
+
+  function focusJoinedOrgCard(targetOrgId) {
+    if (signedOut || !targetOrgId) return;
+    var myAuthGen = authGen;
+    root.requestAnimationFrame(function () {
+      root.requestAnimationFrame(function () {
+        if (myAuthGen !== authGen || signedOut) return;
+        var box = root.document.getElementById('guest-joined-orgs');
+        if (!box) return;
+        var cardEl = box.querySelector('.fed-org-card[data-org-id="' + String(targetOrgId) + '"]');
+        if (!cardEl) return;
+        if (typeof cardEl.scrollIntoView === 'function') {
+          try { cardEl.scrollIntoView({ block: 'nearest' }); } catch (_e) { /* ignored */ }
+        }
+        var target = cardEl.querySelector('.fed-retry-org-btn, .fed-signin-org-btn, .fed-pass-input, .fed-inline-submit');
+        if (!target) {
+          target = cardEl.querySelector('.fed-org-memo') || cardEl;
+          if (target && !target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
+        }
+        if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+      });
+    });
+  }
+
+  function openJoinedOrgs(orgId) {
+    if (signedOut) return;
+    var id = Number(orgId);
+    pendingFocusCardOrgId = (id > 0) ? id : null;
+    if (host && typeof host.setTab === 'function') host.setTab('guests', false);
+    if (host && typeof host.setGuestsTab === 'function') host.setGuestsTab('orgs', { focus: false, openPanel: true });
+    var box = root.document.getElementById('guest-joined-orgs');
+    if (box && !box.hidden && pendingFocusCardOrgId != null && box.querySelector('.fed-org-card[data-org-id="' + String(pendingFocusCardOrgId) + '"]')) {
+      focusJoinedOrgCard(pendingFocusCardOrgId);
+    }
   }
 
   function retryConnectSavedOrg(session) {
@@ -1425,13 +1821,15 @@
         return tryAutoUnlockSession(session);
       }
       if (session.worker) {
-        return workerCall(session, { type: 'request', method: 'GET', path: '/api/v1/me', probe: true }).then(function (res) {
+        return fetchOrgMe(session, { allowConnecting: true }).then(function (res) {
           if (!isSessionCurrent(session, myAuthGen, gen)) return;
           if (res && res.ok) return hydrateSignedInSession(session, true);
           if (res && res.status === 0) {
-            session.status = 'unreachable';
-            session.errorMsg = 'Could not reach the remote server.';
-            scheduleRender();
+            if (!res.stale) {
+              session.status = 'unreachable';
+              session.errorMsg = 'Could not reach the remote server.';
+              scheduleRender();
+            }
             return;
           }
           session.status = 'signed_out';
@@ -1452,13 +1850,22 @@
     });
   }
 
-  function syncSavedOrgsFromHome() {
+  function syncSavedOrgsFromHome(opts) {
     if (signedOut || !host || !host.api) return Promise.resolve();
-    if (syncInFlight) return syncInFlight;
+    var forceFresh = !!(opts && opts.forceFresh);
+    if (syncInFlight && !forceFresh) return syncInFlight;
+    if (forceFresh && syncAbort) {
+      try { syncAbort.abort(); } catch (_e) {}
+      syncAbort = null;
+    }
     var myAuthGen = authGen;
-    var req = host.api('GET', '/api/v1/federation/saved-orgs').then(function (res) {
-      if (syncInFlight === req) syncInFlight = null;
+    var mySyncSeq = ++syncSeq;
+    var ac = typeof AbortController === 'function' ? new AbortController() : null;
+    syncAbort = ac;
+    var req = host.api('GET', '/api/v1/federation/saved-orgs', undefined, {}, ac ? { signal: ac.signal } : {}).then(function (res) {
+      if (syncInFlight === req) { syncInFlight = null; syncAbort = null; }
       if (myAuthGen !== authGen || signedOut) return;
+      if (mySyncSeq !== syncSeq) return (syncInFlight && syncInFlight !== req) ? syncInFlight : undefined;
       var orgs = (res && Array.isArray(res.orgs)) ? res.orgs : [];
       var nextIds = [];
       var present = new Set();
@@ -1487,6 +1894,9 @@
             cleanupBusy: false,
             sessionInstanceId: ++sessionSeq,
             signInSeq: 0,
+            hydrateGen: 0,
+            meFlight: null,
+            hydrateFlight: null,
             convReqSeq: 0,
             convAppliedSeq: 0,
             convReadFloors: new Map(),
@@ -1523,9 +1933,15 @@
         }
       });
       savedOrgsOrder = nextIds;
+      initialSyncDone = true;
+      emitOrgStateIfChanged();
       scheduleRender();
     }).catch(function () {
-      if (syncInFlight === req) syncInFlight = null;
+      if (syncInFlight === req) { syncInFlight = null; syncAbort = null; }
+      if (myAuthGen !== authGen || signedOut) return;
+      if (mySyncSeq !== syncSeq) return (syncInFlight && syncInFlight !== req) ? syncInFlight : undefined;
+      initialSyncDone = true;
+      emitOrgStateIfChanged();
     });
     syncInFlight = req;
     return req;
@@ -1654,6 +2070,9 @@
           cleanupBusy: false,
           sessionInstanceId: ++sessionSeq,
           signInSeq: 0,
+          hydrateGen: 0,
+          meFlight: null,
+          hydrateFlight: null,
           workerGen: existing ? existing.workerGen + 1 : 1,
           worker: null,
           workerPromise: null,
@@ -2690,6 +3109,11 @@
     } else {
       clearNode(cards);
       orderedCards.forEach(function (node) { cards.appendChild(node); });
+    }
+    if (pendingFocusCardOrgId != null) {
+      var targetCardId = pendingFocusCardOrgId;
+      pendingFocusCardOrgId = null;
+      focusJoinedOrgCard(targetCardId);
     }
   }
 
@@ -4041,6 +4465,67 @@
     extTaRo.observe(row);
   }
 
+  // Task #351 / #401 Part 2: shared worker-bound widget env (credentials never leave the worker).
+  function buildWidgetEnv(session, convId) {
+    var caps = session.me && session.me.capabilities;
+    var viewerId = session.me && (session.me.principal_id != null ? session.me.principal_id : session.me.id);
+    var myAuthGen = authGen, myWorkerGen = session.workerGen;
+    var cid = convId != null ? Number(convId) : null;
+    return {
+      scope: 'org:' + session.org.id,
+      orgId: session.org.id,
+      remote: true,
+      viewerId: viewerId,
+      orgName: session.org.memo_name,
+      supported: !!(caps && caps.widget_v1 === true),
+      // Task #356: silent chat only where that org serves it; avatars only for people this chat already shows.
+      v2: !!(caps && caps.widget_v2 === true),
+      convId: cid,
+      connected: function () {
+        return !signedOut && isSessionCurrent(session, myAuthGen, myWorkerGen) && session.status === 'signed_in';
+      },
+      jump: function (mid, targetConvId) {
+        var dest = targetConvId != null ? Number(targetConvId) : cid;
+        if (dest != null && dest > 0) openRemoteConv(session.org.id, dest, { jumpMid: mid, activateChats: true });
+      },
+      person: function (id) {
+        if (!isSessionCurrent(session, myAuthGen, myWorkerGen)) return null;
+        return extWidgetPerson(session, cid, id);
+      },
+      resolveImage: function (path) {
+        if (!isSessionCurrent(session, myAuthGen, myWorkerGen)) return null;
+        return makeAvatarResolver(session)(path);
+      },
+      api: function (method, path, body) {
+        var chat = /^\/api\/v1\/messages\/\d{1,19}\/widget\/chat(?:\?(?:after_id=\d{1,19}(?:&limit=\d{1,3})?|limit=\d{1,3}))?$/.test(path);
+        if (chat ? !(caps && caps.widget_v2 === true) :
+          !/^\/api\/v1\/messages\/\d{1,19}\/widget(?:\/bundle\?sha256=[0-9a-f]{64}|\/actions(?:\/\d{1,19})?)?$/.test(path)) {
+          return Promise.reject({ status: 0, data: { error: 'not_allowed', message: 'Not a widget request.' } });
+        }
+        if (!isSessionCurrent(session, myAuthGen, myWorkerGen)) {
+          return Promise.reject({ status: 0, data: { error: 'session_changed', message: 'Sign in to ' + session.org.memo_name + ' again.' } });
+        }
+        var req = { type: 'request', method: method, path: path };
+        if (body !== undefined) req.body = body;
+        return workerCall(session, req).then(function (res) {
+          if (res && res.ok) return res.data;
+          throw { status: res ? res.status : 0, data: (res && res.data) || { error: 'remote_error', message: session.org.memo_name + ' did not answer.' } };
+        });
+      },
+    };
+  }
+
+  function getWidgetEnv(orgId, convId) {
+    var id = Number(orgId);
+    var session = id > 0 ? sessions.get(id) : null;
+    if (signedOut || !session || session.status !== 'signed_in') return null;
+    if (!session.sseOpen && session.worker && session.workerNotify && !root.document.hidden) {
+      session.sseOpen = true;
+      session.workerNotify({ type: 'sse_open' });
+    }
+    return buildWidgetEnv(session, convId);
+  }
+
   function extMessageAdapter(session, conv, st) {
     var pins = Array.isArray(st.pins) ? st.pins : [];
     var pinMap = new Map();
@@ -4128,42 +4613,7 @@
     }
     // Task #351: a joined org's widget reads and acts through that org's worker only (its credentials never leave it).
     adapter.widget = function () {
-      var caps = session.me && session.me.capabilities;
-      var myAuthGen = authGen, myWorkerGen = session.workerGen;
-      return {
-        scope: 'org:' + session.org.id,
-        remote: true,
-        viewerId: viewerId,
-        orgName: session.org.memo_name,
-        supported: !!(caps && caps.widget_v1 === true),
-        // Task #356: silent chat only where that org serves it; avatars only for people this chat already shows.
-        v2: !!(caps && caps.widget_v2 === true),
-        convId: conv.id,
-        person: function (id) {
-          if (!isSessionCurrent(session, myAuthGen, myWorkerGen)) return null;
-          return extWidgetPerson(session, conv.id, id);
-        },
-        resolveImage: function (path) {
-          if (!isSessionCurrent(session, myAuthGen, myWorkerGen)) return null;
-          return makeAvatarResolver(session)(path);
-        },
-        api: function (method, path, body) {
-          var chat = /^\/api\/v1\/messages\/\d{1,19}\/widget\/chat(?:\?(?:after_id=\d{1,19}(?:&limit=\d{1,3})?|limit=\d{1,3}))?$/.test(path);
-          if (chat ? !(caps && caps.widget_v2 === true) :
-            !/^\/api\/v1\/messages\/\d{1,19}\/widget(?:\/bundle\?sha256=[0-9a-f]{64}|\/actions(?:\/\d{1,19})?)?$/.test(path)) {
-            return Promise.reject({ status: 0, data: { error: 'not_allowed', message: 'Not a widget request.' } });
-          }
-          if (!isSessionCurrent(session, myAuthGen, myWorkerGen)) {
-            return Promise.reject({ status: 0, data: { error: 'session_changed', message: 'Sign in to ' + session.org.memo_name + ' again.' } });
-          }
-          var req = { type: 'request', method: method, path: path };
-          if (body !== undefined) req.body = body;
-          return workerCall(session, req).then(function (res) {
-            if (res && res.ok) return res.data;
-            throw { status: res ? res.status : 0, data: (res && res.data) || { error: 'remote_error', message: session.org.memo_name + ' did not answer.' } };
-          });
-        },
-      };
+      return buildWidgetEnv(session, conv.id);
     };
     return adapter;
   }
@@ -6057,9 +6507,9 @@
 
   function openRemoteConv(orgId, convId, opts) {
     var session = sessions.get(orgId);
-    if (!session || session.status !== 'signed_in') return;
+    if (!session || session.status !== 'signed_in') return false;
     var openLoaded = function () {
-      var jumpMid = opts && opts.jumpMid;
+      var jumpMid = opts && (opts.jumpMid != null ? opts.jumpMid : opts.focusMessageId);
       var tlTaskId = opts && opts.openTimelineTaskId;
       var box = root.document.getElementById('ext-thread-view');
       var key = convKey(orgId, convId);
@@ -6132,9 +6582,10 @@
       refreshOrgConversations(session).then(function () {
         if (isSessionCurrent(session, myAuthGen, gen) && findOrgConv(session, convId)) openLoaded();
       }).catch(function () {});
-      return;
+      return true;
     }
     openLoaded();
+    return true;
   }
 
   // Task #341: a swipe captures which thread it started on and closes only that one, through the Back path. Drafts,
@@ -6196,16 +6647,19 @@
   }
 
   function scheduleRender() {
+    emitOrgStateIfChanged();
     if (renderPending || signedOut) return;
     renderPending = true;
     renderRafId = root.requestAnimationFrame(renderAll);
   }
 
-  function onBoardSync() {
+  function onBoardSync(hasSaved) {
     signedOut = false;
     ensureIdleTimer();
     syncHideOfflinePref();
-    syncSavedOrgsFromHome();
+    if (hasSaved === false && initialSyncDone && sessions.size === 0 && savedOrgsOrder.length === 0 && !syncInFlight) return;
+    var forceFresh = (hasSaved === false) || (hasSaved === undefined) || initialSyncDone;
+    syncSavedOrgsFromHome({ forceFresh: forceFresh });
   }
 
   function onSignOut() {
@@ -6213,6 +6667,8 @@
     signedOut = true;
     hideOfflineOrgs = false;
     hideOfflineViewerId = null;
+    syncSeq += 1;
+    if (syncAbort) { try { syncAbort.abort(); } catch (_e) {} syncAbort = null; }
     syncInFlight = null;
     if (renderRafId != null && typeof root.cancelAnimationFrame === 'function') {
       root.cancelAnimationFrame(renderRafId);
@@ -6256,6 +6712,11 @@
     expandedFormOrgId = null;
     dismissedLockedOrgIds.clear();
     pendingFocusPassOrgId = null;
+    pendingFocusCardOrgId = null;
+    initialSyncDone = false;
+    lastOrgStatesSig = '';
+    silentReconnectInflight.clear();
+    emitOrgStateIfChanged();
     inlineErrors.clear();
     inlineSignInPrefs.clear();
     inlineSignInDrafts.clear();
@@ -6354,11 +6815,11 @@
         if (signedOut) return;
         var msg = ev.data || {};
         if (!msg || msg.sender === tabId) return;
-        if (msg.type === 'orgs') syncSavedOrgsFromHome();
+        if (msg.type === 'orgs') syncSavedOrgsFromHome({ forceFresh: true });
         else if (msg.type === 'read' && msg.orgId && sessions.has(msg.orgId)) {
           refreshOrgConversations(sessions.get(msg.orgId));
         } else if (msg.type === 'session' && msg.orgId) {
-          syncSavedOrgsFromHome();
+          syncSavedOrgsFromHome({ forceFresh: true });
         }
       };
     }
@@ -6390,6 +6851,11 @@
     hasSavedOrgs: function () { return savedOrgsOrder.length > 0; },
     syncProjectsScope: syncProjectsScope,
     openRemoteConv: openRemoteConv,
+    getOrgState: getOrgState,
+    subscribeOrgState: subscribeOrgState,
+    getWidgetEnv: getWidgetEnv,
+    silentReconnectOrg: silentReconnectOrg,
+    openJoinedOrgs: openJoinedOrgs,
     closeRemoteThread: closeRemoteThread,
     swipeThreadToken: swipeThreadToken,
     sameThreadToken: sameThreadToken,

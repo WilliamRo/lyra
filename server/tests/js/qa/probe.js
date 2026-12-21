@@ -3454,6 +3454,8 @@
       const projectPath = '/api/v1/favorites/project/' + pid;
       star.click(); ok(star.classList.contains('on') && star.getAttribute('aria-pressed') === 'true','optimistic on');
       await untilAsync(async () => (await api('GET','/api/v1/board')).data.favorites.some(f => f.item_type === 'project' && f.item_id === pid),4000,'persisted');
+      q('#guest-identity').click();
+      await until(() => q('#avatar-dialog').open && !q('#fav-open').hidden, 4000, 'account menu');
       q('#fav-open').click();
       const row = await until(() => q('.fav-row[data-type="project"]'),4000,'sheet item');
       ok(qa('#fav-filters [role=radio]').length === 4,'four filters');
@@ -3467,7 +3469,7 @@
       btn.click();
       await until(() => +q('.fav-count').textContent === before + 1,2000,'undo count');
       ok(q('#fav-dialog').scrollWidth <= q('#fav-dialog').clientWidth,'sheet fits');
-      q('#fav-close').click(); await until(() => document.activeElement === q('#fav-open'),1500,'focus restored');
+      q('#fav-close').click(); await until(() => document.activeElement === q('#guest-identity'),1500,'focus restored');
       await untilAsync(async () => (await api('GET','/api/v1/favorites')).data.favorites.length === 1,3000,'undo persisted');
       await hook('fail?path=' + encodeURIComponent(projectPath) + '&status=503&count=1');
       q('.proj-head-top .fav-btn').click(); await until(() => q('#toasts .toast.is-bad') && q('.proj-head-top .fav-btn').classList.contains('on'),4000,'failure rollback');

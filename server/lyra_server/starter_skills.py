@@ -8,7 +8,7 @@ STARTER_SKILLS = (
 - Present every Owner decision as a valid `lyra-questions` card (`"can_answer": "owner"`), preceded by concise evidence/context.
 - Put the recommended option **first** and mark it `(Recommended)` / `（推荐）`.
 - Set `"allow_other": true` on every `choice` and `multi` question.
-- **ALWAYS end the card with an optional free-text remark question** (`"type": "text"`, `"required": false`) so the Owner can add notes or nuances without fighting fixed choices.
+- Lyra **automatically renders an optional `Additional notes` free-text box** at the bottom of every interactive card (and deduplicates legacy cards that already end with an optional remark question), so you do not need to append a manual remark question unless you want a custom-labeled question.
 - When re-asking an unanswered or revised decision, reuse the **exact same `title`** in the same chat (so Lyra supersedes the older card). `Deferred` means revise the proposal first, then re-ask.
 
 ## Exact JSON Template
@@ -28,12 +28,6 @@ Wrap the JSON below in a `lyra-questions` fenced block (three backticks + `lyra-
         "Option A — concise explanation (Recommended)",
         "Option B — concise alternative"
       ]
-    },
-    {
-      "id": "remark",
-      "label": "Additional notes or preferences (optional)",
-      "type": "text",
-      "required": false
     }
   ]
 }
@@ -41,13 +35,13 @@ Wrap the JSON below in a `lyra-questions` fenced block (three backticks + `lyra-
 
 ## Allowed Keys & Limits
 - Top-level: `title` (<= 160 chars), `can_answer` (`"owner"` for Owner decisions), `questions` (1 to 12 items).
-- Question keys: `id`, `label` (required, <= 300 chars), `type` (`"choice"`, `"multi"`, or `"text"`), `options` (1 to 12 plain strings/numbers for `choice`/`multi`), `allow_other` (`true` on `choice`/`multi`), `default`, `placeholder`, `required` (`false` on the trailing remark).
+- Question keys: `id`, `label` (required, <= 300 chars), `type` (`"choice"`, `"multi"`, or `"text"`), `options` (1 to 12 plain strings/numbers for `choice`/`multi`), `allow_other` (`true` on `choice`/`multi`), `default`, `placeholder`, `required`.
 
 ## Common Mistakes to Avoid
 1. **Wrong `type`:** NEVER write `"single"`, `"radio"`, `"select"`, or `"checkbox"`. Only `"choice"`, `"multi"`, and `"text"` render as interactive cards—anything else degrades into a raw code block!
 2. **Wrong label key:** ALWAYS use `"label"`, NEVER `"prompt"`, `"question"`, or `"text"`.
 3. **Dict options:** Elements of `"options"` MUST be plain strings (or finite numbers), NEVER `{"label": ..., "value": ...}` objects.
-4. **Missing remark box:** Do NOT stop after the choice questions—always append the trailing `"type": "text", "required": false` remark field.
+4. **Unneeded manual remark box:** Skip generic trailing remark questions—Lyra auto-renders an optional `Additional notes` field on every interactive card (and deduplicates legacy cards that already end with one).
 5. **Unbalanced fences or extra prose questions:** Make sure any code fences in your evidence above the card are properly closed, and keep the decision questions inside the card rather than scattering extra questions in prose.
 6. **Pre-flight check:** When sending via REST API or scripting, dry-run `POST /api/v1/hooks/test` with `{"body": message_text, "chat_kind": "<kind>"}` and confirm `"matches": []` before sending."""),
   dict(slug="lyra-html-widgets",

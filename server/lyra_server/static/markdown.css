@@ -275,11 +275,15 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
 .md-q-opt:focus-visible, .md-q-submit:focus-visible, :is(.md-q-defer-btn, .md-q-withdraw):focus-visible { outline: 2px solid var(--focus, #155ec4); outline-offset: 2px; }
 .md-q-input { font: inherit; font-size: .92em; width: 100%; min-height: 34px; padding: .3em .6em; border-radius: 8px;
   border: 1px solid var(--line-strong, #cdd1d6); background: var(--card, #fff); color: var(--text, #1f2328); }
+.md-q-input::placeholder { color: var(--muted, #5d6577); opacity: 1; }
 .md-q-input:focus { outline: none; border-color: var(--accent, #155ec4);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, #155ec4) 22%, transparent); }
 .md-q-row.is-invalid .md-q-input, .md-q-row.is-invalid .md-q-opt:not([aria-checked="true"]) {
   --ctl-bd: color-mix(in srgb, var(--bad, #c5221f) 70%, var(--line-strong, #cdd1d6));
   border-color: var(--ctl-host-bd, var(--ctl-bd)); }
+.md-q-notes { display: grid; gap: .35em; padding: .55em .8em .65em; border-top: 1px solid var(--line, #e2e5ea); }
+.md-q-notes-label { display: block; font-size: .88em; font-weight: 560; line-height: 1.38; color: var(--text, #1f2328); }
+.md-q-notes-opt { font-weight: 400; color: var(--muted, #5d6577); white-space: nowrap; }
 .md-q-foot { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: .5em .8em; padding: .5em .8em;
   border-top: 1px solid var(--line, #e2e5ea); }
 .md-q-defer { display: flex; flex-wrap: wrap; align-items: center; gap: .5em; padding: .5em .8em; border-top: 1px solid var(--line, #e2e5ea); }
@@ -315,7 +319,7 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
 }
 @media (max-width: 640px) {
   .md-q-row { grid-template-columns: 1.4em minmax(0, 1fr); gap: .5em; padding: .55em .6em .6em; }
-  .md-q-foot, .md-q-defer { padding: .5em .6em; }
+  .md-q-notes, .md-q-foot, .md-q-defer { padding: .5em .6em; }
 }
 @media (width < 640px) {
   .md-q-opt.ctl-face { align-items: flex-start; justify-content: flex-start; min-height: var(--ctl-hit); border: 0 solid transparent; padding-inline: .8em; }

@@ -2124,15 +2124,14 @@ dialog.sheet .sheet-form .sheet-actions {
 
 /* Favorites */
 :root { --star: light-dark(#b7791f, #f5c451); }
-#fav-open, .fav-btn, .fav-foot { display: inline-flex; align-items: center; justify-content: center; }
-#fav-open { position: relative; flex-shrink: 0; }
+.fav-btn, .fav-foot { display: inline-flex; align-items: center; justify-content: center; }
 #fav-open svg, .fav-btn svg, .fav-foot svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; flex: none; }
-.fav-count { position: absolute; inset: -3px -4px auto auto; font-size: 10px; line-height: 15px;
-  min-width: 15px; border-radius: 9px; padding-inline: 3px; background: var(--star); color: #0b0d12; font-weight: 700; }
+.fav-count { font-size: .85rem; color: var(--muted); flex: none; }
 .fav-btn.icon-btn { width: 32px; height: 32px; min-width: 32px; min-height: 32px; padding: 0; color: var(--muted); font-size: 12px; flex: none; }
 .fav-btn:hover { color: var(--text); }
 .fav-btn.on, .fav-foot { color: var(--star); }
-.fav-btn.on svg, .fav-foot svg { fill: currentColor; }
+.fav-btn.on svg, .fav-foot svg, #fav-open svg { fill: currentColor; }
+#fav-open svg { color: var(--warn); }
 .fav-foot { gap: 3px; font-size: 11px; }
 .fav-foot svg { width: 12px; height: 12px; }
 .msg-tools .fav-btn { width: 28px; min-width: 28px; height: 28px; min-height: 28px; }
@@ -2159,7 +2158,7 @@ dialog.sheet .sheet-form .sheet-actions {
   .msg-tools .fav-btn { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
 }
 @media (width >= 640px) and (pointer: coarse) {
-  .fav-btn.icon-btn, #fav-open { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
+  .fav-btn.icon-btn { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
 }
 @media (max-width: 440px) {
   .topbar { column-gap: 2px; padding-inline: max(6px, env(safe-area-inset-left)) max(6px, env(safe-area-inset-right)); }
@@ -2207,8 +2206,11 @@ dialog.sheet .sheet-form .sheet-actions {
   font-size: 1.55rem; line-height: 1; }
 #av-edit-head { position: sticky; top: 0; z-index: 2; background: var(--card); padding: .4rem .6rem; border-bottom: 1px solid var(--line); }
 .av-card { border: 1px solid var(--line); border-radius: 12px; background: var(--bg-2); }
-#av-profile { display: flex; align-items: center; gap: .7rem; width: 100%;
-  min-height: 60px; padding: .5rem .75rem; color: var(--text); text-align: left; }
+#av-profile, #fav-open { display: flex; align-items: center; gap: .7rem; width: 100%;
+  padding: .5rem .75rem; color: var(--text); text-align: left; }
+#av-profile { min-height: 60px; }
+#fav-open { min-height: 44px; }
+#fav-open .av-profile-copy { flex: 1; }
 #av-profile-face, #av-profile-face .avatar { width: 44px; height: 44px; flex: none; }
 .av-profile-copy { display: grid; min-width: 0; }
 .av-profile-copy strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2225,7 +2227,7 @@ dialog.sheet .sheet-form .sheet-actions {
 #av-exit-group { margin-top: .35rem; }
 #av-exit-group button { width: 100%; min-height: 44px; color: var(--bad); text-align: left; padding-inline: .75rem;
   border: 0; background: transparent; border-radius: inherit; }
-#av-profile:hover, #av-notify-rows button:hover, #av-exit-group button:hover { background: var(--hover); }
+#av-profile:hover, #fav-open:hover, #av-notify-rows button:hover, #av-exit-group button:hover { background: var(--hover); }
 #av-exit-group button:hover { border-color: transparent; }
 #av-notify-rows button:focus-visible, #av-exit-group button:focus-visible { outline-offset: -2px; }
 #avatar-dialog[data-view="edit"] { scroll-padding-top: 9rem; }
@@ -2320,7 +2322,7 @@ dialog.sheet .sheet-form .sheet-actions {
 
 /* Task #385 Phase 3: phone (< 640px) layout & legacy fallback */
 @media (width < 640px) {
-  button:where(:not(.ctl-face, .md-hash, .md-msg-ref, .md-att-ref, .rx-pill, .senate-count, .msg-tool, .fav-main, #av-profile, #av-guest-api, #av-notify-rows button, #av-exit-group button, .proj-card, .proj-card-main, .conv-main, .agent-main, .agent-head, .needs-item, .qs-item, .um-row, .gs-mobile, .drawer-row-top, .server-row, .mention-item, .wmap-pin, .conv-face-btn, .task-badge-btn, .pinned-bar-jump, .pinned-bar-count, .pinned-bar-float, .pinned-row-main, .guest-row-toggle, .seg-btn, .tg-tab, .theme-toggle, .staged-image .remove, .control-switch-row, .ctx-menu button)),
+  button:where(:not(.ctl-face, .md-hash, .md-msg-ref, .md-att-ref, .rx-pill, .senate-count, .msg-tool, .fav-main, .av-card, #av-notify-rows button, #av-exit-group button, .proj-card, .proj-card-main, .conv-main, .agent-main, .agent-head, .needs-item, .qs-item, .um-row, .gs-mobile, .drawer-row-top, .server-row, .mention-item, .wmap-pin, .conv-face-btn, .task-badge-btn, .pinned-bar-jump, .pinned-bar-count, .pinned-bar-float, .pinned-row-main, .guest-row-toggle, .seg-btn, .tg-tab, .theme-toggle, .staged-image .remove, .control-switch-row, .ctx-menu button)),
   button.quiet:where(:not(.ctl-face, .md-hash, .md-msg-ref, .md-att-ref, .rx-pill, .senate-count, .msg-tool, .guest-row-toggle)) {
     min-height: var(--ctl-h-phone); padding-block: .22rem; line-height: 1.2;
   }
@@ -2336,7 +2338,6 @@ dialog.sheet .sheet-form .sheet-actions {
   .tab.ctl-face { min-width: max-content; height: var(--ctl-hit); min-height: var(--ctl-hit);
     padding: 0 .36rem; gap: .2rem; font-size: .88rem; --ctl-inset-x: 0; }
   .tab.active.ctl-face::before { box-shadow: var(--shadow-1); }
-  #fav-open.ctl-face .fav-count { inset: 2px 1px auto auto; }
   .theme-toggle { min-width: var(--ctl-hit); height: var(--ctl-hit); min-height: var(--ctl-hit); padding: 0; display: inline-grid; place-items: center; }
   #pane-agents .roster-head-btn.ctl-face { padding: calc(var(--ctl-inset-y, 5px) + .25rem) .35rem; font-size: inherit; }
   .composer { padding-top: .3rem; padding-bottom: max(.3rem, env(safe-area-inset-bottom)); gap: .25rem; }

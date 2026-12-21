@@ -43,7 +43,11 @@ var QUESTION_REPLY_CASES = [
   {"title":"","body":"**Deferred: Which branch?**\nMissing context.","state":"deferred","note":"Missing context."},
   {"title":"Stage_1","body":"@asker\n**Deferred: Stage\\_1**\nA_B is missing.","state":"deferred","note":"A_B is missing."},
   {"title":"Straße","body":"**Deferred: STRASSE**\nPlease clarify.","state":"deferred","note":"Please clarify."},
-  {"title":"I","body":"**Deferred: ı**\nPlease clarify.","state":null,"note":null}
+  {"title":"I","body":"**Deferred: ı**\nPlease clarify.","state":null,"note":null},
+  {"title":"Release","body":"**Answers: Release**\n- **Which branch?** main\n- **Additional notes:** Prefer Friday","state":"answered","note":null},
+  {"title":"Release","body":"@asker **Answers: Release**\n- **Which branch?** main\n- **Additional notes:** Prefer Friday","state":"answered","note":null},
+  {"title":"Release","body":"**Answers: Release**\n- **Which branch?** main\n- **Extra line:** nope","state":null,"note":null},
+  {"title":"Release","body":"**Answers: Release**\n- **Which branch?** main\n- **Additional notes:** a\n- **Additional notes:** b","state":null,"note":null}
 ];
 
 var QUESTION_REPLY_ORDER_CASES = [

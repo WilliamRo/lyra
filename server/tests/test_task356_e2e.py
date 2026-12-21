@@ -149,13 +149,13 @@ class Task356E2E(unittest.TestCase):
       return c.eval(f"""(() => {{ const k = document.querySelector({k}), r = k.getBoundingClientRect(), s = k.querySelector('.lw-strip').getBoundingClientRect();
         const f = k.querySelector('iframe').getBoundingClientRect();
         return {{ card: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)], vw: innerWidth, vh: innerHeight,
-          frame: Math.round(f.height), want: Math.round(innerHeight - 50 - k.querySelector('.lw-head').offsetHeight - k.querySelector('.lw-strip').offsetHeight),
+          frame: Math.round(f.height), want: Math.round(innerHeight - k.querySelector('.lw-head').offsetHeight - k.querySelector('.lw-strip').offsetHeight),
           strip: [Math.round(s.top), Math.round(s.bottom)], frameBottom: Math.round(f.bottom) }}; }})()""")
     c.wait_for(f"(() => {{ const k = document.querySelector({k}); return Math.round(k.querySelector('iframe').getBoundingClientRect().height)"
-               " === Math.round(innerHeight - 50 - k.querySelector('.lw-head').offsetHeight - k.querySelector('.lw-strip').offsetHeight); })()", timeout=6)
+               " === Math.round(innerHeight - k.querySelector('.lw-head').offsetHeight - k.querySelector('.lw-strip').offsetHeight); })()", timeout=6)
     st = stage()
-    # i. A centred stage: min(1400px, 100vw - 44px) wide and 100dvh - 48px tall; the strip sits under the frame, inside it.
-    self.assertEqual(st['card'], [22, 24, 1396, 852], st)
+    # i. Task #402: edge-to-edge full view (inset: 0, width/height: auto, border: 0); the strip sits under the frame, inside it.
+    self.assertEqual(st['card'], [0, 0, 1440, 900], st)
     self.assertEqual(st['frame'], st['want'], st)
     self.assertLessEqual(st['frameBottom'], st['strip'][0], st)
     self.assertLessEqual(st['strip'][1], st['card'][1] + st['card'][3], st)
@@ -168,14 +168,16 @@ class Task356E2E(unittest.TestCase):
     # iii. A smaller window: the stage and the frame follow; the same frame, never reloaded.
     c.send('Emulation.setDeviceMetricsOverride', {'width': 1200, 'height': 760, 'deviceScaleFactor': 1, 'mobile': False})
     c.wait_for(f"(() => {{ const k = document.querySelector({k}); return innerHeight === 760 && Math.round(k.querySelector('iframe').getBoundingClientRect().height)"
-               " === Math.round(innerHeight - 50 - k.querySelector('.lw-head').offsetHeight - k.querySelector('.lw-strip').offsetHeight); })()", timeout=6)
+               " === Math.round(innerHeight - k.querySelector('.lw-head').offsetHeight - k.querySelector('.lw-strip').offsetHeight); })()", timeout=6)
     st2 = stage()
-    self.assertEqual(st2['card'], [22, 24, 1156, 712], st2)
+    self.assertEqual(st2['card'], [0, 0, 1200, 760], st2)
     deadline = time.time() + 6
     while self.frame_eval(c, 'Probe356', FRAME_VALUE)[1] != st2['frame'] and time.time() < deadline:
       time.sleep(0.2)
     self.assertEqual(self.frame_eval(c, 'Probe356', FRAME_VALUE), ['expanded', st2['frame'], f"{st2['frame']}px"])
     self.assertEqual(self.same_frame(c, mid), [True, 0])
+    self.key(c, 'Escape', 27)
+    c.wait_for("document.activeElement.classList.contains('lw-frame-box')", timeout=3)
     self.key(c, 'Escape', 27)
     c.wait_for(f"!document.querySelector({k}).matches(':popover-open')", timeout=3)
     deadline = time.time() + 6
@@ -545,7 +547,7 @@ class Task356E2E(unittest.TestCase):
     self.click(c, self.card(mid) + ' .lw-tool[aria-label="Open full view"]')
     c.wait_for(f"document.querySelector({k}).matches(':popover-open')", timeout=3)
     fill = (f"(() => {{ const k = document.querySelector({k}), t = k.querySelector('.lw-text'), s = k.querySelector('.lw-strip').getBoundingClientRect();"
-            " const want = Math.round(innerHeight - 50 - k.querySelector('.lw-head').offsetHeight - k.querySelector('.lw-strip').offsetHeight - (t.hidden ? 0 : t.offsetHeight));"
+            " const want = Math.round(innerHeight - k.querySelector('.lw-head').offsetHeight - k.querySelector('.lw-strip').offsetHeight - (t.hidden ? 0 : t.offsetHeight));"
             " return Math.round(k.querySelector('iframe').getBoundingClientRect().height) === want && s.bottom <= k.getBoundingClientRect().bottom + 0.5; })()")
     c.wait_for(fill, timeout=4)
     for label in ('View as text', 'Hide text'):
@@ -765,9 +767,13 @@ class Task356E2E(unittest.TestCase):
         chip: k.querySelector('.lw-head .lw-private').hidden,
         strip: !!k.querySelector('.lw-strip .lw-private') }}; }})()""")
     self.assertEqual(fit, {'overflow': False, 'inside': True, 'title': True, 'chip': True, 'strip': True})
-    # iv. Escape inside the frame docks it: back to the Float icon, Reload and Collapse return, focus on the Float button.
+    # iv. Task #402 Option B 2-step Escape inside a floating iframe: first Escape moves focus out to chrome (still floating);
+    #     second Escape docks it back to the Float icon with focus on the Float button.
     self.click_frame(c, mid, 40, 18)
     c.wait_for("document.activeElement.tagName === 'IFRAME'", timeout=3)
+    self.key(c, 'Escape', 27)
+    c.wait_for(f"document.querySelector({k}).classList.contains('is-floating') && document.activeElement.tagName !== 'IFRAME'"
+               f" && document.querySelector({k}).contains(document.activeElement)", timeout=3)
     self.key(c, 'Escape', 27)
     c.wait_for(f"!document.querySelector({k}).classList.contains('is-floating')", timeout=3)
     back = c.eval(face)

@@ -170,18 +170,28 @@ def deferred_note(spec, body):
   return '\n'.join(lines[1:]).strip() or None
 
 
-def reads_answers(spec, body):
-  """markdown.js readAnswers: True only when body is exactly the board's answer summary for this card
-  (its own titled heading, then one "- **label** value" line per question, in order)."""
+def _answers_match_kind(spec, body):
+  """Return 2 for an exact-length answer match, 1 when a trailing Additional notes line is present, else 0."""
   lines = _reply_lines(body)
+  n = len(spec['questions'])
   heading = '**' + ('Answers: ' + _md_label(spec['title']) if spec['title'] else 'Answers') + '**'
-  if len(lines) - 1 != len(spec['questions']) or lines[0] != heading:
-    return False
-  for line, question in zip(lines[1:], spec['questions']):
+  if len(lines) - 1 not in (n, n + 1) or lines[0] != heading:
+    return 0
+  for line, question in zip(lines[1:1 + n], spec['questions']):
     match = re.match(r'^\s*-\s+\*\*(.+?)\*\*\s?(.*)$', line)
     if not match or _label_key(match.group(1)) != _label_key(question['label']):
-      return False
-  return True
+      return 0
+  if len(lines) - 1 == n + 1:
+    match = re.match(r'^\s*-\s+\*\*(.+?)\*\*\s?(.*)$', lines[1 + n])
+    if not match or _label_key(match.group(1)) != 'additional notes':
+      return 0
+    return 1
+  return 2
+
+
+def reads_answers(spec, body):
+  """markdown.js readAnswers: True when body matches this card's answers (optionally with trailing Additional notes)."""
+  return _answers_match_kind(spec, body) > 0
 
 
 def may_answer(policy, person):
@@ -250,29 +260,52 @@ class QuestionsMixin:
         if key in self._questions:
           self._questions_close(key, self._questions[key], 'withdrawn', None)
 
-  def _questions_apply_reply(self, row, emit, only_indices=None):
+  def _check_question_card_target(self, reply_to, sender, body, card_index):
+    cards = self._question_msgs.get(reply_to)
+    if not cards or card_index not in cards:
+      raise ApiError(422, 'invalid_question_card_index', 'question_card_index is out of range for this message')
+    if sender['kind'] == 'agent':
+      raise ApiError(403, 'question_card_forbidden', 'agents cannot answer question cards')
+    replier = {'kind': sender['kind'], 'role': dict(sender).get('role'), 'handle': sender['handle']}
+    all_allowed = [i for i, spec in cards.items() if may_answer(spec['can_answer'], replier)]
+    if card_index not in all_allowed:
+      raise ApiError(403, 'question_card_forbidden', 'you cannot answer this question card')
+    my_score = _answers_match_kind(cards[card_index], body)
+    if (reply_to, card_index) not in self._questions or my_score <= 0:
+      raise ApiError(409, 'ambiguous_question_reply', 'This question card is no longer open or does not match this reply.')
+    for i in all_allowed:
+      if i != card_index and cards[i].get('close_reason') != 'withdrawn' and _answers_match_kind(cards[i], body) > my_score:
+        raise ApiError(
+          409, 'ambiguous_question_reply',
+          'Another card in this message matches this reply. Submit without additional notes, or reply directly in chat.',
+        )
+
+  def _questions_apply_reply(self, row, emit):
     """Apply a single non-agent reply against open cards on its reply_to target."""
     reply_to = row['reply_to_id']
     cards = self._question_msgs.get(reply_to) if reply_to is not None else None
     if not cards or row['sender_kind'] == 'agent' or row['state'] == 'cancelled':
       return
     replier = {'kind': row['sender_kind'], 'role': row['sender_role'], 'handle': row['sender_handle']}
-    all_allowed = [i for i, spec in cards.items() if may_answer(spec['can_answer'], replier)]
-    allowed = [i for i in all_allowed if only_indices is None or i in only_indices]
+    allowed = [i for i, spec in cards.items() if may_answer(spec['can_answer'], replier)]
     if not allowed:
       return
-    hits = [i for i in allowed if reads_answers(cards[i], row['body'])]
+    all_hits = [(i, _answers_match_kind(cards[i], row['body'])) for i in allowed]
+    open_scored = [(i, s) for i, s in all_hits if s and (reply_to, i) in self._questions]
+    if open_scored:
+      best = max(s for _, s in open_scored)
+      hits = [i for i, s in open_scored if s == best]
+    else:
+      hits = [i for i, s in all_hits if s]
     cutoff = self.settings.question_legacy_cutoff_id
     legacy = cutoff is not None and row['id'] <= cutoff
     if hits or legacy:
       # A repeat answer to an already-closed card must never close its siblings.
       closures = [(i, 'answered' if hits else 'replied') for i in (hits or allowed)]
-    elif only_indices is not None and any(spec.get('closing_reply_id') == row['id'] for spec in cards.values()):
-      closures = []
     else:
-      deferrals = [i for i in all_allowed if (reply_to, i) in self._questions
+      deferrals = [i for i in allowed if (reply_to, i) in self._questions
                    and deferred_note(cards[i], row['body']) is not None]
-      closures = [(deferrals[0], 'deferred')] if len(deferrals) == 1 and (only_indices is None or deferrals[0] in only_indices) else []
+      closures = [(deferrals[0], 'deferred')] if len(deferrals) == 1 else []
     for index, reason in closures:
       key = (reply_to, index)
       if key in self._questions:
@@ -347,45 +380,63 @@ class QuestionsMixin:
       cards = self._question_msgs.get(parent_id)
       reopened = [idx for idx, spec in (cards or {}).items() if spec.get('closing_reply_id') == mid]
       if reopened:
-        for idx in reopened:
+        before_open = {idx for idx in cards if (parent_id, idx) in self._questions}
+        before_closers = {idx: (spec.get('close_reason'), spec.get('closing_reply_id')) for idx, spec in cards.items()}
+        for idx in sorted(cards):
           spec = cards[idx]
           spec.pop('closing_reply_id', None)
           spec.pop('close_reason', None)
           entry = self._question_entries.get((parent_id, idx))
-          if entry is not None:
-            self._questions[(parent_id, idx)] = entry
-        later_replies = {r['id']: r for r in c.execute(
-          ROW_SQL + " WHERE m.comment_thread_id IS NULL AND m.reply_to_id=? AND m.id>? "
-                    "AND m.state!='cancelled' ORDER BY m.id",
-          (parent_id, mid))}
+          if entry is None:
+            continue
+          if entry['norm_title']:
+            for prev_idx in sorted(cards):
+              if prev_idx >= idx:
+                break
+              prev_key = (parent_id, prev_idx)
+              if prev_key in self._questions and self._questions[prev_key]['norm_title'] == entry['norm_title']:
+                self._questions_close(prev_key, self._questions[prev_key], 'superseded', None)
+          self._questions[(parent_id, idx)] = entry
+        replies = {r['id']: r for r in c.execute(
+          ROW_SQL + " WHERE m.comment_thread_id IS NULL AND m.reply_to_id=? AND m.state!='cancelled' ORDER BY m.id",
+          (parent_id,))}
+        withdrawals = {}
+        for record in c.execute(
+          'SELECT after_message_id,message_id,card_index FROM question_withdrawals WHERE message_id=?',
+          (parent_id,)):
+          withdrawals.setdefault(record['after_message_id'], []).append((record['message_id'], record['card_index']))
         supersedes = {}
-        for idx in reopened:
+        for idx in cards:
           entry = self._question_entries.get((parent_id, idx))
           if not entry or not entry['norm_title']:
             continue
           for other in self._question_entries.values():
-            if (other['message_id'] > mid and other['sender_id'] == entry['sender_id']
+            if (other['message_id'] > parent_id and other['sender_id'] == entry['sender_id']
                 and other['conversation_id'] == entry['conversation_id']
                 and other['norm_title'] == entry['norm_title']):
               supersedes.setdefault(other['message_id'], []).append(idx)
-        only = set(reopened)
-        for event_mid in sorted(later_replies.keys() | supersedes.keys()):
-          if event_mid in later_replies:
-            self._questions_apply_reply(later_replies[event_mid], None, only_indices=only)
+        for event_mid in sorted(replies.keys() | supersedes.keys() | withdrawals.keys()):
+          if event_mid in replies:
+            self._questions_apply_reply(replies[event_mid], None)
           for idx in supersedes.get(event_mid, ()):
             key = (parent_id, idx)
             if key in self._questions:
               self._questions_close(key, self._questions[key], 'superseded', None)
+          for key in withdrawals.get(event_mid, ()):
+            if key in self._questions:
+              self._questions_close(key, self._questions[key], 'withdrawn', None)
+        after_open = {idx for idx in cards if (parent_id, idx) in self._questions}
+        after_closers = {idx: (spec.get('close_reason'), spec.get('closing_reply_id')) for idx, spec in cards.items()}
         emit = self._questions_emitter(c)
-        refreshed = False
-        for idx in reopened:
-          key = (parent_id, idx)
-          if key in self._questions:
-            emit('open', self._questions[key])
-          elif not refreshed:
-            entry = self._question_entries.get(key)
-            self.events.append(c, 'question', op='refresh', project_id=entry['project_id'] if entry else None)
-            refreshed = True
+        for idx in sorted(after_open - before_open):
+          emit('open', self._questions[(parent_id, idx)])
+        for idx in sorted(before_open - after_open):
+          emit('closed', self._question_entries[(parent_id, idx)], cards[idx].get('close_reason'))
+        changed_closed = [idx for idx in sorted(cards)
+                          if idx not in before_open and idx not in after_open and after_closers[idx] != before_closers[idx]]
+        if changed_closed:
+          entry = self._question_entries.get((parent_id, changed_closed[0]))
+          self.events.append(c, 'question', op='refresh', project_id=entry['project_id'] if entry else None)
     self._questions_touch(c, message_id=mid)
 
   def withdraw_question(self, actor, mid, index):

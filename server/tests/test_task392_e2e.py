@@ -213,7 +213,7 @@ class Task392MacOSWidgetHeaderE2E(unittest.TestCase):
         self.assertLessEqual(menu_info['dl'], 3, menu_info)
         self.assertTrue(menu_info['inView'], menu_info)
         self.assertTrue(menu_info['firstFocused'], menu_info)
-        self.assertEqual(menu_info['items'][:3], ['Open full view', 'Float widget', 'Reload widget'], menu_info)
+        self.assertEqual(menu_info['items'][:3], ['Open full view', 'Float widget', 'Pin to Atrium'], menu_info)
 
         # Toggle-close on second click of W.moreBtn.
         pt_more = c.eval(f'(() => {{ const r = document.querySelector({k} + \' .lw-tool[aria-label="More"]\').getBoundingClientRect(); return [r.left + r.width/2, r.top + r.height/2]; }})()')
@@ -266,20 +266,21 @@ class Task392MacOSWidgetHeaderE2E(unittest.TestCase):
             red: {{ lbl: red.getAttribute('aria-label'), tip: red.dataset.tip, key: red.getAttribute('aria-keyshortcuts'), g: red.querySelector('svg')?.dataset.tlGlyph }},
             yel: {{ lbl: yel.getAttribute('aria-label'), tip: yel.dataset.tip, dis: yel.getAttribute('aria-disabled'), hasSvg: !!yel.querySelector('svg') }},
             grn: {{ lbl: grn.getAttribute('aria-label'), tip: grn.dataset.tip, key: grn.getAttribute('aria-keyshortcuts'), g: grn.querySelector('svg')?.dataset.tlGlyph }},
+            focusedTag: document.activeElement?.tagName,
             focusedLbl: document.activeElement?.getAttribute('aria-label'),
           }};
         }})()""")
-        self.assertGreaterEqual(fv_inline['headH'], 48, fv_inline)
+        self.assertEqual(fv_inline['headH'], 36, fv_inline)
         self.assertEqual(fv_inline['moreSize'], [32, 32], fv_inline)
         self.assertEqual(fv_inline['count'], 3, fv_inline)
         self.assertTrue(fv_inline['orderOk'] and fv_inline['contiguous'], fv_inline)
         self.assertAlmostEqual(fv_inline['rightInset'], 6, delta=2, msg=fv_inline)
-        self.assertEqual(fv_inline['sizes'], [[22, 30], [22, 30], [22, 30]], fv_inline)
+        self.assertEqual(fv_inline['sizes'], [[24, 30], [24, 30], [24, 30]], fv_inline)
         self.assertEqual([d['w'] for d in fv_inline['dots']], ['14px', '14px', '14px'], fv_inline)
         self.assertEqual(fv_inline['red'], {'lbl': 'Close full view', 'tip': 'Exit full view', 'key': 'Escape', 'g': 'close'}, fv_inline)
         self.assertEqual(fv_inline['yel'], {'lbl': 'Minimize widget', 'tip': 'Minimize is unavailable here', 'dis': 'true', 'hasSvg': False}, fv_inline)
         self.assertEqual(fv_inline['grn'], {'lbl': 'Exit full view', 'tip': 'Exit full view', 'key': 'Escape', 'g': 'unexpand'}, fv_inline)
-        self.assertEqual(fv_inline['focusedLbl'], 'Close full view', fv_inline)
+        self.assertEqual((fv_inline['focusedTag'], fv_inline['focusedLbl']), ('IFRAME', None), fv_inline)
         # Clicking disabled Yellow is a safe no-op.
         c.eval(f'document.querySelector({k} + \' .lw-tl .is-tl-yellow\').click(), true')
         self.assertTrue(c.eval(f'document.querySelector({k}).classList.contains("is-expanded")'))
@@ -332,11 +333,12 @@ class Task392MacOSWidgetHeaderE2E(unittest.TestCase):
         _move(c, fl['hoverPt'][0], fl['hoverPt'][1])
         c.wait_for(f'[...document.querySelectorAll({k} + " .lw-tl svg")].every((s) => parseFloat(getComputedStyle(s).opacity) > 0.9)', timeout=3)
 
-        # Float menu has both Dock in chat and Close widget (plus Open full view, Minimize, Reload widget).
+        # Float menu keeps primary presentation controls + Details + Close widget last.
         c.eval(f'document.querySelector({k} + \' .lw-tool[aria-label="More"]\').click(), true')
         c.wait_for(f'!!document.querySelector({k} + " .lw-menu")', timeout=3)
-        fl_items = c.eval(f'[...document.querySelectorAll({k} + " .lw-menu [role=menuitem]")].map((b) => b.textContent.trim())')
-        self.assertEqual(fl_items[:5], ['Open full view', 'Dock in chat', 'Minimize', 'Reload widget', 'View as text'], fl_items)
+        fl_items = c.eval(f'[...document.querySelectorAll({k} + " .lw-menu [role=menuitem]")].filter((b) => !b.closest("[hidden]")).map((b) => b.textContent.replace("▸", "").trim())')
+        self.assertEqual(fl_items[:3], ['Open full view', 'Dock in chat', 'Minimize'], fl_items)
+        self.assertIn('Details', fl_items, fl_items)
         self.assertEqual(fl_items[-1], 'Close widget', fl_items)
         _key(c, 'rawKeyDown', 'Escape', 'Escape', 27)
         _key(c, 'keyUp', 'Escape', 'Escape', 27)

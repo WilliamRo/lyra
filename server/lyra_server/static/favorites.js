@@ -2,19 +2,20 @@
 'use strict';
 window.LyraFavorites = function mountFavorites(options) {
   const byId = id => document.getElementById(id);
-  const opener = byId('fav-open'), dialog = byId('fav-dialog'), list = byId('fav-list');
-  const B = window.LyraBoard;
-  const key = B.favoriteKey;
+  const opener = byId('fav-open'), dialog = byId('fav-dialog'), list = byId('fav-list'),
+    hint = byId('fav-empty'), closeBtn = byId('fav-close'), pager = byId('fav-pager'),
+    badge = byId('fav-count'), B = window.LyraBoard, key = B.favoriteKey;
   const filters = ['all', 'project', 'task', 'message'];
   const empty = {all:'Nothing starred yet.', project:'No starred projects yet. Star one from its card.',
     task:'No starred tasks yet. Star one from its row.', message:'No starred messages yet. Star one from its actions row.'};
   let active = new Set(), items = new Map(), pending = new Map(), undo = new Set();
-  let filter = 'all', page = 1, reads = 0, session = 0;
+  let filter = 'all', page = 1, reads = 0, session = 0, jumping = false;
   const element = (tag, cls, text) => {
     const node = document.createElement(tag); node.className = cls;
     if (text != null) node.textContent = text;
     return node;
   };
+  const focus = el => el?.focus({preventScroll:true});
   function glyph() {
     const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
     svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('width','16'); svg.setAttribute('height','16');
@@ -23,13 +24,13 @@ window.LyraFavorites = function mountFavorites(options) {
     path.setAttribute('d','m12 2.8 2.85 5.77 6.37.93-4.61 4.49 1.09 6.34-5.7-3-5.7 3 1.09-6.34L2.78 9.5l6.37-.93Z');
     svg.append(path); return svg;
   }
-  const badge = element('span','fav-count'); badge.hidden = true; opener.append(glyph(), badge);
+  opener.insertBefore(glyph(), opener.firstChild);
   function isOn(k) { return pending.has(k) ? pending.get(k).desired : active.has(k); }
   function paintButton(btn) {
     const on = isOn(btn.dataset.favKey);
     btn.classList.toggle('on', on); btn.setAttribute('aria-pressed', String(on));
-    const hint = (on ? 'Unstar ' : 'Star ') + btn.dataset.favTitle;
-    btn.dataset.tip = hint; btn.setAttribute('aria-label', hint);
+    const tip = (on ? 'Unstar ' : 'Star ') + btn.dataset.favTitle;
+    btn.dataset.tip = tip; btn.setAttribute('aria-label', tip);
   }
   function button(type, id, title, bare) {
     const btn = element('button','icon-btn fav-btn' + (bare ? '' : ' ctl-face is-icon')); btn.type = 'button';
@@ -47,23 +48,23 @@ window.LyraFavorites = function mountFavorites(options) {
     badgeEl.hidden = !n;
     badgeEl.textContent = '';
     if (!n) { badgeEl.removeAttribute('aria-label'); badgeEl.removeAttribute('data-tip'); return; }
-    const label = window.LyraBoard.questionBadgeLabel(n);
+    const label = B.questionBadgeLabel(n);
     badgeEl.setAttribute('aria-label', label);
     badgeEl.dataset.tip = label;
-    badgeEl.append(element('span', '', window.LyraBoard.questionBadgeText(n)));
+    badgeEl.append(element('span', '', B.questionBadgeText(n)));
     badgeEl.firstChild.setAttribute('aria-hidden', 'true');
   }
   function paint() {
     const displayed = new Set(active);
     pending.forEach((write,k) => write.desired ? displayed.add(k) : displayed.delete(k));
-    badge.textContent = String(displayed.size); badge.hidden = !displayed.size;
-    opener.setAttribute('aria-label', displayed.size ? 'Favorites (' + displayed.size + ')' : 'Favorites');
+    const n = displayed.size;
+    badge.textContent = n > 99 ? '99+' : n ? String(n) : ''; badge.hidden = !n;
+    opener.setAttribute('aria-label', n ? 'Favorites (' + n + ')' : 'Favorites');
     document.querySelectorAll('.fav-btn').forEach(paintButton);
     document.querySelectorAll('[data-fav-foot]').forEach(n => { n.hidden = !isOn(n.dataset.favFoot); });
     if (options.openQuestions) {
       for (const row of list.children) {
-        const qb = row.querySelector('[data-fav-q]');
-        const entry = items.get(row.dataset.favRow);
+        const qb = row.querySelector('[data-fav-q]'), entry = items.get(row.dataset.favRow);
         if (qb && entry) paintQuestionBadge(qb, options.openQuestions(entry));
       }
     }
@@ -72,8 +73,7 @@ window.LyraFavorites = function mountFavorites(options) {
     options.error((err.status === 404 ? '404 · ' : '') + (err.message || 'Favorites unavailable.'));
   }
   async function toggle(type, id) {
-    const k = key(type,id), epoch = session;
-    const queued = pending.get(k);
+    const k = key(type,id), epoch = session, queued = pending.get(k);
     if (queued) { queued.desired = !queued.desired; paint(); return; }
     const write = {desired: !active.has(k)};
     pending.set(k,write);
@@ -121,7 +121,11 @@ window.LyraFavorites = function mountFavorites(options) {
       });
       items = next; paint();
       if (dialog.open) render();
-    } catch (err) { if (seq === reads) report(err); }
+    } catch (err) {
+      if (seq !== reads) return;
+      if (dialog.open && !list.children.length) { hint.textContent = 'Favorites unavailable.'; hint.hidden = false; }
+      report(err);
+    }
   }
   function rowFor(f) {
     const i = f.item, type = f.item_type, id = f.item_id;
@@ -129,7 +133,7 @@ window.LyraFavorites = function mountFavorites(options) {
     const status = String(i.status || '').replaceAll('_',' ');
     const sub = type === 'project' ? 'Project, ' + status : type === 'task' ? i.project_title + ', ' + status :
       [(options.conversationTitle ? options.conversationTitle(i) : i.conversation_title) || 'Conversation',
-        window.LyraBoard.shortTime(i.created_at)].join(', ');
+        B.shortTime(i.created_at)].join(', ');
     const row = element('div','fav-row'), main = element('button','fav-main'); main.type = 'button';
     row.dataset.favRow = key(type,id); row.dataset.type = type;
     const tile = options.tile && options.tile(type,i);
@@ -137,8 +141,8 @@ window.LyraFavorites = function mountFavorites(options) {
     copy.append(element('strong','fav-name',title),element('span','fav-sub',sub));
     main.append(tile || element('span','fav-tile',type === 'task' ? '#' : (type === 'project' ? title : i.sender.display_name).slice(0,1)),copy);
     main.onclick = async () => {
-      try { dialog.close(); await options.jump(f); requestAnimationFrame(() => opener.focus({preventScroll:true})); }
-      catch (err) { report(err); }
+      jumping = true;
+      try { dialog.close(); await options.jump(f); } catch (err) { jumping = false; report(err); }
     };
     const qb = element('span', 'count-badge is-needs question-badge');
     qb.setAttribute('role', 'img');
@@ -157,26 +161,16 @@ window.LyraFavorites = function mountFavorites(options) {
     shown.forEach((f, position) => {
       const k = key(f.item_type, f.item_id);
       let node = [...list.children].find(n => n.dataset.favRow === k);
-      // Preserve the focused row and scroll on repeated SSE snapshots.
       if (!node) node = rowFor(f);
       if (list.children[position] !== node) list.insertBefore(node, list.children[position] || null);
     });
-    const pagerHost = byId('fav-pager');
-    const fallbackEl = list.querySelector('button') || byId('fav-close');
-    B.syncListPager(pagerHost, document, {
-      page: paged.page,
-      pages: paged.pages,
-      total: rows.length,
-      pageSize: B.LIST_PAGE_SIZE,
-      label: 'Favorites pages',
-      fallback: fallbackEl,
-      onPage: (nextPage, dir) => {
-        page = nextPage;
-        render();
-        B.restoreListPagerFocus(pagerHost, dir, fallbackEl);
-      },
+    const fallbackEl = list.querySelector('button') || closeBtn;
+    B.syncListPager(pager, document, {
+      page: paged.page, pages: paged.pages, total: rows.length, pageSize: B.LIST_PAGE_SIZE,
+      label: 'Favorites pages', fallback: fallbackEl,
+      onPage: (nextPage, dir) => { page = nextPage; render(); B.restoreListPagerFocus(pager, dir, fallbackEl); },
     });
-    const hint = byId('fav-empty'); hint.textContent = empty[filter]; hint.hidden = !!rows.length;
+    hint.textContent = empty[filter]; hint.hidden = !!rows.length;
     for (const b of byId('fav-filters').children) {
       const current = filter === b.dataset.filter;
       b.setAttribute('aria-checked', String(current)); b.tabIndex = current ? 0 : -1;
@@ -196,26 +190,30 @@ window.LyraFavorites = function mountFavorites(options) {
     };
     byId('fav-filters').append(radio);
   });
-  opener.onclick = () => { filter = 'all'; page = 1; undo.clear(); items.clear(); list.replaceChildren(); dialog.showModal();
-    render(); byId('fav-empty').textContent = 'Loading…'; refresh(); };
-  byId('fav-close').onclick = () => dialog.close();
+  opener.onclick = () => {
+    opener.closest('dialog')?.close(); focus(byId('guest-identity'));
+    jumping = false; filter = 'all'; page = 1; undo.clear(); items.clear(); list.replaceChildren();
+    dialog.showModal(); focus(closeBtn);
+    render(); hint.textContent = 'Loading…'; refresh();
+  };
+  closeBtn.onclick = () => dialog.close();
   dialog.addEventListener('click', ev => {
     if (ev.target !== dialog) return;
     const r = dialog.getBoundingClientRect();
     if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom) dialog.close();
   });
   dialog.addEventListener('close', () => {
-    if (dialog.open) return; // A queued close event can arrive after the sheet reopens.
-    ++reads; undo.clear(); items.clear(); list.replaceChildren(); opener.focus({preventScroll:true});
+    if (dialog.open) return;
+    const skip = jumping; jumping = false;
+    ++reads; undo.clear(); items.clear(); list.replaceChildren();
+    if (!skip) focus(byId('guest-identity'));
   });
   function reset() {
-    ++session; ++reads; filter = 'all'; page = 1;
+    jumping = false; ++session; ++reads; filter = 'all'; page = 1;
     active.clear(); pending.clear(); undo.clear(); items.clear();
     if (dialog.open) dialog.close();
     list.replaceChildren();
-    const pagerHost = byId('fav-pager');
-    if (pagerHost) { pagerHost.replaceChildren(); pagerHost.hidden = true; }
-    const hint = byId('fav-empty');
+    if (pager) { pager.replaceChildren(); pager.hidden = true; }
     if (hint) { hint.textContent = ''; hint.hidden = true; }
     paint();
   }

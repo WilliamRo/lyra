@@ -350,12 +350,13 @@ class Task394PartAE2E(unittest.TestCase):
                 closeBox: [Math.round(closeBtn.getBoundingClientRect().width), Math.round(closeBtn.getBoundingClientRect().height)],
                 closeFace: [Math.round(parseFloat(cf.width)), Math.round(parseFloat(cf.height))],
                 badgeIsDot: badge.classList.contains('is-dot'),
+                focusedTag: document.activeElement?.tagName,
                 focusedLbl: document.activeElement?.getAttribute('aria-label'),
               }};
             }})()""")
             self.assertEqual(fv['rightLabels'], ['Minimize widget', 'Close full view'], fv)
             self.assertEqual((fv['minBox'], fv['minFace'], fv['closeBox'], fv['closeFace']), ([44, 44], [34, 34], [44, 44], [34, 34]), fv)
-            self.assertTrue(fv['badgeIsDot'] and fv['focusedLbl'] == 'Minimize widget', fv)
+            self.assertTrue(fv['badgeIsDot'] and fv['focusedTag'] == 'IFRAME' and fv['focusedLbl'] is None, fv)
             # Close non-staged inline Full View returns to inline preview cleanly.
             c.eval(f'document.querySelector({k_live} + " .lw-tool.close").click(), true')
             c.wait_for(f'!document.querySelector({k_live}).classList.contains("is-expanded") && document.querySelector({k_live}).classList.contains("is-phone-preview")', timeout=4)

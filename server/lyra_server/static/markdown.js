@@ -1,8 +1,4 @@
-// Lyra markdown.js: DOM-safe Markdown subset for chat bubbles (zero dependencies).
-//   parse(text)  -> block AST (pure data, no DOM; testable in any JS engine)
-//   render(text) -> DocumentFragment built via DOM APIs only (no HTML string parsing).
-// Supports KaTeX math, allow-listed colour tokens, callouts, lyra-questions cards,
-// entity reference chips (#id, Task/Project/Conv/M/Attachment), and file:// path chips.
+// DOM-safe Markdown subset (zero deps). parse(text) -> AST; render(text) -> DocumentFragment.
 (function (root) {
   'use strict';
 
@@ -19,25 +15,15 @@
   var Q_TYPES = ['choice', 'multi', 'text'];
   var Q_MAX = 12;             // questions per card
   var OPT_MAX = 12;           // options per question
-  // Same rule as the server (messaging.MENTION_RE): not preceded by a word, dot or dash character.
   var MENTION_RE = /(^|[^A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_-]{0,31})/g;
-  // Message references: "#" plus a positive id of 1 to 6 digits, not followed by a word character
-  // (so "#2563eb" and "#1st" stay text), and not preceded by a word character, "/", "&" or "#"
-  // (URL fragments, HTML entities, "##"). Checked by hand, so no regex lookbehind is needed.
+  // Message references: "#<id>" (1-6 digits).
   var MSG_REF_RE = /^#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/;
   var MSG_REF_BEFORE = /[A-Za-z0-9_\/&#]/;
-  // Task references: "Task #12", "Tasks #12" (any case) or CJK "task #12" (\u4efb\u52a1).
-  // Never inside an @handle or a dotted or hyphenated word: "@task #3" and "@qa-task #3" keep the whole
-  // mention, and their "#3" stays a message reference (the same boundary as MENTION_RE, plus "@").
-  // After a task head, contiguous "#M" tokens joined only by list/range connectors continue the task run.
-  // Horizontal Unicode whitespace (spaces, tabs, NBSP, ideographic space \u3000, etc.) is accepted,
-  // while line breaks always stop a task head or task run.
+  // Task references: "Task #12" / CJK head plus contiguous runs.
   var TASK_REF_RE = /^tasks?[^\S\r\n\v\f\u2028\u2029]+#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/i;
   var TASK_REF_ZH_RE = /^\u4efb\u52a1[^\S\r\n\v\f\u2028\u2029]*#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/;
   var PROJECT_REF_RE = /^projects?[^\S\r\n\v\f\u2028\u2029]+#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/i;
   var PROJECT_REF_ZH_RE = /^\u9879\u76ee[^\S\r\n\v\f\u2028\u2029]*#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/;
-  // Conversation references (Task #258 R1): "Conv #10", "Conversation #333", "Chat #5", CJK session head (\u4f1a\u8bdd #10).
-  // Consumed as plain literal text (with any contiguous list/range run) so they never become message chips.
   var CONV_GUARD_RE = /^(?:conv(?:ersation)?s?|chats?)[^\S\r\n\v\f\u2028\u2029]+#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/i;
   var CONV_GUARD_ZH_RE = /^\u4f1a\u8bdd[^\S\r\n\v\f\u2028\u2029]*#([1-9][0-9]{0,5})(?![0-9A-Za-z_])/;
   var ATT_REF_RE = /^\[Attachment #([1-9][0-9]{0,8})(?:: ([^\]\r\n]+))?\]/;
@@ -187,7 +173,6 @@
       if (QUOTE_RE.test(line)) {
         var inner = [];
         while (i < lines.length && (m = QUOTE_RE.exec(lines[i]))) { inner.push(m[1]); i += 1; }
-        // GitHub callout: the first quoted line is "[!NOTE]" (text after the marker starts the body).
         var cm = CALLOUT_RE.exec(inner[0] || '');
         if (cm) {
           var rest = inner.slice(1);
@@ -215,7 +200,6 @@
         continue;
       }
 
-      // viii. Paragraph: lines joined with line breaks until a blank line or a new block.
       var para = [line];
       i += 1;
       while (i < lines.length && lines[i].trim() && !startsBlock(lines, i)) { para.push(lines[i]); i += 1; }
@@ -234,7 +218,6 @@
     return { task: false, checked: false, text: text, sub: null };
   }
 
-  // Items at `base` indent; deeper items (2+ spaces) nest up to two levels.
   function parseList(lines, start, base, level) {
     var first = ITEM_RE.exec(lines[start]);
     var kind = markerKind(first[2]);
@@ -277,7 +260,6 @@
     return { list: list, next: i };
   }
 
-  // Split a table row on unescaped pipes, keeping pipes inside `code` and $math$.
   function splitRow(line) {
     var s = line.trim();
     if (s[0] === '|') s = s.slice(1);
@@ -352,7 +334,6 @@
     return -1;
   }
 
-  // Mask code with punctuation so offsets, line breaks and handle boundaries survive.
   function maskInlineCode(s) {
     if (s.indexOf('`') === -1) return s;
     var tokens = /\\[\\`\[]|`+|\[/g, parts = [], from = 0, missing = new Set(), m;
@@ -372,8 +353,7 @@
     return parts.length ? parts.join('') + s.slice(from) : s;
   }
 
-  // Source used by the composer's routing preview. Keep the same block and
-  // exact-length code-span boundaries as messaging._extract_mentions.
+  // Matches messaging._extract_mentions boundaries for composer routing preview.
   function mentionProse(text) {
     var parts = [], paragraph = [], close = null, itemIndent = null, table = false;
     function flush() {
@@ -382,7 +362,6 @@
       paragraph = [];
     }
     var lines = String(text || '').split(/\r\n?|\n/), mathEnd = -1;
-    // Avoid rescanning the rest of the message for each unmatched "$$" opener.
     var lastMathClose = lines.length - 1;
     while (lastMathClose >= 0 && !lines[lastMathClose].trimEnd().endsWith('$$')) lastMathClose--;
     lines.forEach(function (line, index) {
@@ -410,9 +389,7 @@
     return parts.join('\n');
   }
 
-  // Inline math guard (currency-safe): opener not followed by whitespace; the first
-  // later "$" on the line must not follow whitespace or a backslash and must not be
-  // followed by a digit. "$5 to $10" therefore stays text.
+  // Currency-safe inline math close lookup.
   function findMathClose(s, i) {
     var next = s[i + 1];
     if (next === undefined || /\s/.test(next) || next === '$') return -1;
@@ -479,13 +456,11 @@
   function trimUrl(url) {
     var u = url;
     while (/[.,;:!?'"*_~]$/.test(u)) u = u.slice(0, -1);
-    // Drop an unbalanced trailing ")" (common when a URL sits inside parentheses).
     while (u[u.length - 1] === ')' && (u.split('(').length - 1) < (u.split(')').length - 1)) u = u.slice(0, -1);
     return u;
   }
 
-  // Locate a scheme:// run without repeatedly matching a scheme against long words.
-  // Only HTTP(S) gets a link. Other schemes stay literal through inline parsing.
+  // Find scheme:// runs; only HTTP(S) becomes a link.
   function nextSchemeUrl(text, from) {
     var colon = text.indexOf('://', from);
     while (colon !== -1) {
@@ -494,7 +469,6 @@
       while (start < colon && !/[a-z]/i.test(text[start])) start++;
       if (start < colon) {
         var end = colon + 3;
-        // Match the bare-link delimiters in URL_RE so a neighbouring link is parsed on its own.
         while (end < text.length && !/[\s<>"'`]/.test(text[end])) end++;
         return { start: start, end: end };
       }
@@ -602,7 +576,6 @@
         }
       }
 
-      // v. Links: [label](https://...), [label](file://...), attachment citations, and bare http(s) URLs.
       if (ch === '[') {
         var line = s.slice(i, lineEnd(s, i));
         var lm = LINK_RE.exec(line);
@@ -628,7 +601,6 @@
         }
       }
 
-      // Keep other scheme URLs together so a fragment cannot expose a hash as a separate text token.
       if (literalUrl && i > literalUrl.start) literalUrl = nextSchemeUrl(s, i);
       if (literalUrl && i === literalUrl.start) {
         buf += s.slice(i, literalUrl.end);
@@ -681,8 +653,6 @@
         continue;
       }
 
-      // vi-c. Conversation references: "Conv #10" / "Conversation #333" / "Chat #5" / CJK session head, plus
-      // contiguous list/range runs, so they never parse as message refs (Task #258 R1: convref tokens).
       var rcg = null;
       if ((ch === 'C' || ch === 'c') && !(i > 0 && TASK_REF_BEFORE.test(s[i - 1]))) {
         runEnd = lineEnd(s, i);
@@ -724,8 +694,6 @@
     return out;
   }
 
-  // Message ids referenced as "#123" in the rendered places of a text (not in code, links,
-  // headings or question cards), unique and in order of appearance.
   function messageRefs(text) {
     var ids = [];
     function walkInline(tokens) {
@@ -779,18 +747,7 @@
     return null;
   }
 
-  // ===========================================================================
-  // Question cards: pure spec and answer rules (no DOM)
-  // ===========================================================================
-  //
-  // ```lyra-questions
-  // {"title": "Ablation setup", "questions": [
-  //   {"id": "split", "label": "Which split?", "type": "choice", "options": ["Validation", "Test"],
-  //    "allow_other": true, "required": true},
-  //   {"id": "metrics", "label": "Metrics", "type": "multi", "options": ["Accuracy", "F1"]},
-  //   {"id": "notes", "label": "Anything else?", "placeholder": "Optional"}]}
-  // ```
-  // An answer is { picks: [option...], other: '', otherOn: false, text: '' } for every type.
+  // Question cards: pure spec and answer rules.
 
   function normalizedText(v) {
     return typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '';
@@ -809,7 +766,6 @@
     return text.length <= 200 ? text : Array.from(text).slice(0, 200).join('');
   }
 
-  // Returns a normalized spec, or null when the JSON is malformed (the fence then stays code).
   function parseQuestions(text) {
     var data;
     try { data = JSON.parse(String(text == null ? '' : text)); } catch (_e) { return null; }
@@ -859,9 +815,36 @@
     return { title: clipText(data.title || '', 160), questions: questions, can_answer: permitted };
   }
 
+  var NOTE_KEY = '$note';
+  var NOTE_LABEL = 'Additional notes';
+  var NOTE_LABELS = Object.create(null);
+  ['note', 'notes', 'remark', 'remarks', 'additional note', 'additional notes',
+   'additional remark', 'additional remarks', 'additional notes or preferences',
+   'any notes', 'anything else', 'anything to add', 'other comments',
+   '\u5907\u6ce8', '\u8865\u5145', '\u8865\u5145\u8bf4\u660e', '\u5176\u4ed6\u8865\u5145',
+   '\u8865\u5145\u610f\u89c1', '\u5176\u4ed6\u610f\u89c1', '\u9644\u6ce8'
+  ].forEach(function (k) { NOTE_LABELS[k] = true; });
+
+  function hasNotesQuestion(spec) {
+    var qs = spec && spec.questions;
+    if (!qs || !qs.length) return false;
+    var q = qs[qs.length - 1];
+    if (q.type !== 'text' || q.required) return false;
+    var s = String(q.label || '').normalize('NFKC')
+      .replace(/^\s*\d+[.)\u3001]\s*/, '')
+      .toLowerCase().replace(/\s+/g, ' ').trim()
+      .replace(/[?:.!\u3002\uff1f\uff01\uff1a\u2026]+$/g, '').trim()
+      .replace(/\s*\(\s*(?:optional|\u53ef\u9009|\u9009\u586b)\s*\)\s*$/, '').trim()
+      .replace(/[?:.!\u3002\uff1f\uff01\uff1a\u2026]+$/g, '').trim();
+    return !!NOTE_LABELS[s];
+  }
+
+  function noteText(answers) {
+    return clipText(answers && answers[NOTE_KEY], 500);
+  }
+
   function emptyAnswer() { return { picks: [], other: '', otherOn: false, text: '' }; }
 
-  // Defaults: a matching option is picked; anything else goes to "Other" when allowed.
   function initialAnswers(spec) {
     var out = Object.create(null);
     ((spec && spec.questions) || []).forEach(function (q) {
@@ -912,8 +895,6 @@
 
   function mdLabel(label) { return String(label).replace(/([\\*_`])/g, '\\$1'); }
 
-  // "**Which split?** Test" or "**Metrics:** Accuracy, F1": the label carries its own colon
-  // unless it already ends in punctuation.
   function answerLine(q, text) {
     var lab = mdLabel(q.label);
     var head = /[?:.!]$/.test(q.label) ? '**' + lab + '**' : '**' + lab + ':**';
@@ -924,6 +905,8 @@
     var title = spec && spec.title ? 'Answers: ' + mdLabel(spec.title) : 'Answers';
     var lines = ['**' + title + '**'];
     ((spec && spec.questions) || []).forEach(function (q) { lines.push(answerLine(q, answerText(q, answers && answers[q.id]))); });
+    var note = hasNotesQuestion(spec) ? '' : noteText(answers);
+    if (note) lines.push(answerLine({ label: NOTE_LABEL }, note));
     return lines.join('\n');
   }
 
@@ -960,20 +943,26 @@
     return key && key === deferTitleKey(deferTitle(spec)) ? { state: 'deferred', note: note } : null;
   }
 
-  // Inverse of formatAnswers for a reply already sent: { id: text } or null when nothing matches.
   function readAnswers(spec, body) {
     if (!spec || typeof body !== 'string') return null;
     var lines = replyLines(body);
     var heading = '**' + (spec.title ? 'Answers: ' + mdLabel(spec.title) : 'Answers') + '**';
     if (lines.shift() !== heading) return null;
-    if (lines.length !== spec.questions.length) return null;
+    var n = spec.questions.length;
+    if (lines.length !== n && lines.length !== n + 1) return null;
     var out = Object.create(null);
-    for (var i = 0; i < lines.length; i++) {
+    for (var i = 0; i < n; i++) {
       var q = spec.questions[i];
       var match = /^\s*-\s+\*\*(.+?)\*\*\s?(.*)$/.exec(lines[i]);
       if (!match || labelKey(match[1]) !== labelKey(q.label)) return null;
       var value = match[2].trim();
       out[q.id] = value === '_No answer_' ? '' : value;
+    }
+    if (lines.length === n + 1) {
+      var nm = /^\s*-\s+\*\*(.+?)\*\*\s?(.*)$/.exec(lines[n]);
+      if (!nm || labelKey(nm[1]) !== 'additional notes') return null;
+      var nv = nm[2].trim();
+      if (nv) out[NOTE_KEY] = nv;
     }
     return out;
   }
@@ -1049,7 +1038,6 @@
     done('Copy failed');
   }
 
-  // Text runs, with known @handles wrapped in a quiet highlight (only when ctx.mentions is given).
   function appendText(parent, text, ctx) {
     var doc = ctx.doc;
     if (!ctx.mentions || text.indexOf('@') === -1) { parent.appendChild(doc.createTextNode(text)); return; }
@@ -1079,8 +1067,7 @@
   var REF_IMAGE_ICON = 'M4 5.5h16a1.5 1.5 0 011.5 1.5v10a1.5 1.5 0 01-1.5 1.5H4A1.5 1.5 0 012.5 17V7A1.5 1.5 0 014 5.5zM8.5 10a1.25 1.25 0 100-2.5 1.25 1.25 0 000 2.5zM3 16l4.8-4.5 3.6 3.3 3-2.6L21 17';
   var REF_FILE_ICON = 'M6.5 3.5h7.5l4 4v13h-11.5zM14 3.5v4h4';
 
-  // Hashes are display controls in transcript bodies. Preserve links (also inside code),
-  // other lengths and identifiers. Consume entire hex runs so a prefix can never fold.
+  // Display hash chips; consume full hex runs so prefixes never fold.
   function appendHashRuns(parent, text, ctx, code) {
     var dest = code ? el(ctx.doc, 'code', 'md-code') : parent;
     function literal(s) {
@@ -1110,7 +1097,6 @@
     if (code) parent.appendChild(dest);
   }
 
-  // An understated inline message ref: speech-bubble icon, "#123", and a tiny arrow.
   function refChip(tok, ctx) {
     var doc = ctx.doc;
     var btn = el(doc, 'button', 'md-msg-ref');
@@ -1151,7 +1137,6 @@
     return o;
   }
 
-  // Task and memory chips have distinct micro-icons and pill styling while keeping the arrow.
   function entityChip(tok, ctx, kind, label, open, opts) {
     var o = opts || {};
     var doc = ctx.doc;
@@ -1374,16 +1359,7 @@
     return n;
   }
 
-  // --- question card -----------------------------------------------------------
-  //
-  // ctx.questions(spec, index) returns the card's configuration, or null for a static preview:
-  //   { state: 'active' | 'submitted' | 'answered' | 'readonly',
-  //     answers,            // mutable answer state kept by the caller across re-renders
-  //     shown,              // { id: text } shown in the read-only states
-  //     busy, error,        // a submission in flight, or the last one's error
-  //     onChange(answers), onSubmit(answers, markdownSummary) -> Promise }
-  // Focusable parts carry data-focus keys so a caller can restore focus after a re-render.
-
+  // Question card DOM renderer.
   var qSeq = 0;
 
   function renderQuestions(b, ctx) {
@@ -1426,6 +1402,8 @@
     var rows = [];
     var err = el(doc, 'p', 'md-q-error');
     var submit = null;
+    var notesInput = null;
+    var holdEnterOnSubmit = false;
 
     function changed(row) {
       if (row && row.classList.contains('is-invalid')) {
@@ -1439,10 +1417,17 @@
       return row.querySelector('.md-q-opt[tabindex="0"], .md-q-opt, .md-q-input');
     }
 
+    function focusSubmitFromEnter() {
+      if (!submit) return;
+      holdEnterOnSubmit = true;
+      submit.focus();
+    }
+
     function focusNext(qi) {
       var next = rows[qi + 1];
-      var target = next ? firstControl(next.row) : submit;
-      if (target) target.focus();
+      var target = next ? firstControl(next.row) : (notesInput || submit);
+      if (target === submit) focusSubmitFromEnter();
+      else if (target) target.focus();
     }
 
     spec.questions.forEach(function (q, qi) {
@@ -1505,7 +1490,7 @@
         input.value = a.text;
         input.addEventListener('input', function () { a.text = input.value; changed(row); });
         input.addEventListener('keydown', function (ev) {
-          if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); focusNext(qi); }
+          if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) { ev.preventDefault(); if (!ev.repeat) focusNext(qi); }
         });
         main.appendChild(input);
         return;
@@ -1556,7 +1541,6 @@
           changed(row);
           if (a.otherOn) otherInput.focus();
         });
-        // Native maxlength counts UTF-16 units. Apply the code-point limit after composition.
         var updateOther = function (ev) {
           if (ev.isComposing) return;
           var value = limitOtherAnswer(otherInput.value);
@@ -1566,10 +1550,9 @@
         otherInput.addEventListener('input', updateOther);
         otherInput.addEventListener('compositionend', updateOther);
         otherInput.addEventListener('keydown', function (ev) {
-          if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); focusNext(qi); }
+          if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) { ev.preventDefault(); if (!ev.repeat) focusNext(qi); }
         });
       }
-      // Radio groups: arrows move and select (one tab stop); checkbox groups: arrows only move.
       group.addEventListener('keydown', function (ev) {
         var keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
         if (!keys[ev.key]) return;
@@ -1597,6 +1580,44 @@
     });
     card.appendChild(list);
 
+    if (active && !hasNotesQuestion(spec)) {
+      var nBox = el(doc, 'div', 'md-q-notes');
+      var nLab = el(doc, 'label', 'md-q-notes-label');
+      nLab.setAttribute('for', 'mdq-' + seq + '-note');
+      nLab.textContent = NOTE_LABEL + ' ';
+      var nOpt = el(doc, 'span', 'md-q-notes-opt');
+      nOpt.textContent = '(optional)';
+      nLab.appendChild(nOpt);
+      notesInput = el(doc, 'input', 'md-q-input md-q-notes-input');
+      notesInput.id = 'mdq-' + seq + '-note';
+      notesInput.type = 'text';
+      notesInput.setAttribute('maxlength', '500');
+      notesInput.setAttribute('autocomplete', 'off');
+      notesInput.setAttribute('placeholder', 'Anything else?');
+      notesInput.setAttribute('data-focus', '$note:text');
+      notesInput.value = typeof answers[NOTE_KEY] === 'string' ? answers[NOTE_KEY] : '';
+      notesInput.addEventListener('input', function () { answers[NOTE_KEY] = notesInput.value; changed(null); });
+      notesInput.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) { ev.preventDefault(); if (!ev.repeat) focusSubmitFromEnter(); }
+      });
+      nBox.appendChild(nLab);
+      nBox.appendChild(notesInput);
+      card.appendChild(nBox);
+    } else if (!active) {
+      var shownNote = state === 'answered' ? (shown && Object.prototype.hasOwnProperty.call(shown, NOTE_KEY) ? shown[NOTE_KEY] : '')
+        : state === 'submitted' ? (shown && Object.prototype.hasOwnProperty.call(shown, NOTE_KEY) ? shown[NOTE_KEY] : (hasNotesQuestion(spec) ? '' : noteText(answers))) : '';
+      if (shownNote) {
+        var nView = el(doc, 'div', 'md-q-notes');
+        var nTitle = el(doc, 'div', 'md-q-label');
+        nTitle.textContent = NOTE_LABEL;
+        var nAns = el(doc, 'div', 'md-q-answer');
+        nAns.textContent = shownNote;
+        nView.appendChild(nTitle);
+        nView.appendChild(nAns);
+        card.appendChild(nView);
+      }
+    }
+
     var foot = el(doc, 'div', 'md-q-foot');
     if (cfg && cfg.note) {
       var note = el(doc, 'span', 'md-q-permission');
@@ -1615,6 +1636,14 @@
       submit = el(doc, 'button', 'md-q-submit ctl-face');
       submit.setAttribute('type', 'button');
       submit.setAttribute('data-focus', 'submit');
+      submit.addEventListener('keydown', function (ev) {
+        if ((ev.key === 'Enter' && (ev.repeat || holdEnterOnSubmit)) || (ev.key === ' ' && ev.repeat)) {
+          ev.preventDefault();
+        }
+      });
+      submit.addEventListener('keyup', function (ev) { if (ev.key === 'Enter') holdEnterOnSubmit = false; });
+      submit.addEventListener('blur', function () { holdEnterOnSubmit = false; });
+      submit.addEventListener('pointerdown', function () { holdEnterOnSubmit = false; });
       var busy = cfg.busy;
       var deferRow = el(doc, 'div', 'md-q-defer');
       var deferInput = el(doc, 'input', 'md-q-input md-q-defer-input');
@@ -1633,40 +1662,46 @@
         deferButton.textContent = busy === 'defer' ? 'Deferring...' : 'Defer';
         deferButton.disabled = !!busy || !cfg.onDefer || !deferInput.value.trim();
         deferInput.readOnly = !!busy;
+        if (notesInput) notesInput.readOnly = !!busy;
         if (withdrawButton) withdrawButton.disabled = !!busy;
         if (busy) card.setAttribute('aria-busy', 'true');
         else card.removeAttribute('aria-busy');
       }
       function send(action, callback) {
         if (busy) return;
+        var hadFocus = !!doc.activeElement && card.contains(doc.activeElement);
         busy = action;
         err.textContent = '';
         syncActions();
-        Promise.resolve().then(callback).catch(function (e) {
+        Promise.resolve().then(function () { return callback(hadFocus); }).catch(function (e) {
           busy = false;
           syncActions();
           var reason = (e && e.message) || 'network error';
           err.textContent = action === 'withdraw' ? 'Could not withdraw: ' + reason
             : 'Not sent: ' + reason + (action === 'defer' ? '. Your note is kept.' : '. Your answers are kept.');
+          if (hadFocus && card.isConnected && (!doc.activeElement || doc.activeElement === doc.body)) {
+            var btn = action === 'defer' ? deferButton : action === 'answer' ? submit : withdrawButton;
+            if (btn && !btn.disabled) btn.focus({ preventScroll: true });
+          }
         });
       }
       function defer() {
         if (deferButton.disabled) return;
         var summary = '**Deferred: ' + deferTitle(spec) + '**\n' + deferInput.value.trim();
-        send('defer', function () { return cfg.onDefer(summary); });
+        send('defer', function (hadFocus) { return cfg.onDefer(summary, hadFocus); });
       }
       deferInput.addEventListener('input', function () {
         if (cfg.onDraft) cfg.onDraft(deferInput.value);
         syncActions();
       });
       deferInput.addEventListener('keydown', function (event) {
-        if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+        if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || event.repeat) return;
         event.preventDefault();
         event.stopPropagation();
         defer();
       });
       deferButton.addEventListener('click', defer);
-      if (withdrawButton) withdrawButton.addEventListener('click', function () { send('withdraw', cfg.onWithdraw); });
+      if (withdrawButton) withdrawButton.addEventListener('click', function () { send('withdraw', function () { return cfg.onWithdraw(); }); });
       deferRow.appendChild(deferInput);
       deferRow.appendChild(deferButton);
       syncActions();
@@ -1683,7 +1718,7 @@
           if (target) target.focus();
           return;
         }
-        send('answer', function () { return cfg.onSubmit(answers, formatAnswers(spec, answers)); });
+        send('answer', function (hadFocus) { return cfg.onSubmit(answers, formatAnswers(spec, answers), hadFocus); });
       });
       foot.appendChild(err);
       foot.appendChild(submit);
@@ -1710,7 +1745,6 @@
     blocks.forEach(function (b) {
       var n;
       var mentions = ctx.mentions;
-      // Quoted callouts and fenced question cards can themselves contain rich text.
       if (b.type === 'quote' || b.type === 'callout' || b.type === 'questions') ctx.mentions = null;
       switch (b.type) {
         case 'callout':
@@ -1869,6 +1903,7 @@
     renderKatex: renderKatex,
     upgradeMath: upgradeMath,
     parseQuestions: parseQuestions,
+    hasNotesQuestion: hasNotesQuestion,
     initialAnswers: initialAnswers,
     limitOtherAnswer: limitOtherAnswer,
     answerText: answerText,

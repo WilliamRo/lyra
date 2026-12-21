@@ -321,7 +321,7 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
     c.wait_for(f'document.querySelector({k_off})?.matches(".is-staged.is-expanded:not(.is-dock):not(.is-floating)")', timeout=10)
     self._wait_ready(c, w_off['id'])
 
-    # 4-corner hit test on Minimize and Close (44x44 tap / 34x34 face) & initial focus on Minimize.
+    # 4-corner hit test on Minimize and Close (44x44 tap / 34x34 face) & initial neutral focus on iframe (not header button).
     hdr = c.eval(f"""(() => {{
       const card = document.querySelector({k_off});
       const minBtn = card.querySelector('.lw-tool.min');
@@ -332,6 +332,7 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
           .every(([x,y]) => {{ const h = document.elementFromPoint(x,y); return h && (h === el || el.contains(h)); }});
       }};
       return {{
+        focusTag: document.activeElement?.tagName,
         focusLbl: document.activeElement?.getAttribute('aria-label'),
         minCorners: checkCorners(minBtn), closeCorners: checkCorners(closeBtn),
         minSize: [Math.round(minBtn.getBoundingClientRect().width), Math.round(minBtn.getBoundingClientRect().height)],
@@ -340,7 +341,7 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
         closeFace: [Math.round(parseFloat(getComputedStyle(closeBtn, '::before').width)), Math.round(parseFloat(getComputedStyle(closeBtn, '::before').height))],
       }};
     }})()""")
-    self.assertEqual(hdr['focusLbl'], 'Minimize widget', hdr)
+    self.assertEqual((hdr['focusTag'], hdr['focusLbl']), ('IFRAME', None), hdr)
     self.assertTrue(hdr['minCorners'] and hdr['closeCorners'], hdr)
     self.assertEqual((hdr['minSize'], hdr['closeSize'], hdr['minFace'], hdr['closeFace']), ([44, 44], [44, 44], [34, 34], [34, 34]), hdr)
 
@@ -420,11 +421,13 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
     self.assertTrue(c.eval(f'document.activeElement === document.querySelector({k_live} + " .lw-showall")'),
                     c.eval('document.activeElement?.outerHTML?.slice(0, 120)'))
 
-    # Ended widget via Show all -> Minimize hidden, initial focus on Close full view, Escape closes.
+    # Ended widget via Show all -> Minimize hidden, initial neutral focus on iframe, 2-step Escape closes.
     self._wait_ready(c, w_end['id'])
     c.eval(f'document.querySelector({k_end} + " .lw-showall").click(), true')
     c.wait_for(f'document.querySelector({k_end}).classList.contains("is-expanded")', timeout=4)
-    self.assertEqual(c.eval('document.activeElement?.getAttribute("aria-label")'), 'Close full view')
+    self.assertEqual(c.eval('[document.activeElement?.tagName, document.activeElement?.getAttribute("aria-label")]'), ['IFRAME', None])
+    _key(c, 'Escape', 'Escape', 27)
+    c.wait_for(f'document.activeElement === document.querySelector({k_end} + " .lw-frame-box")', timeout=4)
     _key(c, 'Escape', 'Escape', 27)
     c.wait_for(f'!document.querySelector({k_end}).classList.contains("is-expanded")', timeout=4)
 
@@ -437,13 +440,13 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
     c.wait_for(f'document.querySelector({k_live}).matches(".is-staged.is-expanded:not(.is-minimized)")', timeout=4)
     c.eval(f'document.querySelector({k_live} + " .lw-tool.close").click(); document.querySelector({k_end} + " .lw-showall").click(); true')
     c.eval('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))')
-    self.assertTrue(c.eval(f'document.querySelector({k_end}).classList.contains("is-expanded") && document.querySelector({k_end}).contains(document.activeElement) && document.activeElement?.getAttribute("aria-label") === "Close full view"'),
-                    c.eval('({ cls: document.querySelector(' + k_end + ')?.className, lbl: document.activeElement?.getAttribute("aria-label"), mid: document.activeElement?.closest(".lw-card")?.dataset.widgetMid })'))
+    self.assertTrue(c.eval(f'document.querySelector({k_end}).classList.contains("is-expanded") && document.querySelector({k_end}).contains(document.activeElement) && (document.activeElement === document.querySelector({k_end}) || document.activeElement?.tagName === "IFRAME")'),
+                    c.eval('({ cls: document.querySelector(' + k_end + ')?.className, tag: document.activeElement?.tagName, lbl: document.activeElement?.getAttribute("aria-label"), mid: document.activeElement?.closest(".lw-card")?.dataset.widgetMid })'))
 
     c.eval(f'document.querySelector({k_end} + " .lw-tool.close").click(); document.querySelector({k_live} + " .lw-showall").click(); true')
     c.eval('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))')
-    self.assertTrue(c.eval(f'document.querySelector({k_live}).classList.contains("is-expanded") && document.querySelector({k_live}).contains(document.activeElement) && document.activeElement?.getAttribute("aria-label") === "Minimize widget"'),
-                    c.eval('({ cls: document.querySelector(' + k_live + ')?.className, lbl: document.activeElement?.getAttribute("aria-label"), mid: document.activeElement?.closest(".lw-card")?.dataset.widgetMid })'))
+    self.assertTrue(c.eval(f'document.querySelector({k_live}).classList.contains("is-expanded") && document.querySelector({k_live}).contains(document.activeElement) && (document.activeElement === document.querySelector({k_live}) || document.activeElement?.tagName === "IFRAME")'),
+                    c.eval('({ cls: document.querySelector(' + k_live + ')?.className, tag: document.activeElement?.tagName, lbl: document.activeElement?.getAttribute("aria-label"), mid: document.activeElement?.closest(".lw-card")?.dataset.widgetMid })'))
     c.eval(f'document.querySelector({k_live} + " .lw-tool.close").click(), true')
     c.wait_for(f'!document.querySelector({k_live}).classList.contains("is-expanded")', timeout=4)
     self._assert_clean(c)
@@ -697,7 +700,7 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
         c.eval('window.dispatchEvent(new Event("resize")), true')
         c.wait_for(f'document.querySelectorAll({k_off} + " .sr-only[tabindex=\\"0\\"]").length === 1', timeout=5)
         self.assertTrue(c.eval(f'document.querySelector({k_off}).contains(document.activeElement)'))
-        for step in range(3):
+        for step in range(2):
           _key(c, 'Tab', 'Tab', 9)
           st = c.eval(f"""(() => {{
             const card = document.querySelector({k_off});
@@ -710,7 +713,7 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
             }};
           }})()""")
           self.assertTrue(st['inside'] and st['hasFocus'] and st['unreadHidden'], (step, st))
-          if step == 2:
+          if step == 1:
             self.assertEqual(st['lbl'], 'More', st)
         c.send('Emulation.setDeviceMetricsOverride', {'width': 844, 'height': 390, 'deviceScaleFactor': 2, 'mobile': True})
         c.eval('window.dispatchEvent(new Event("resize")), true')
@@ -731,7 +734,7 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
         ci.eval('window.dispatchEvent(new Event("resize")), true')
         ci.wait_for(f'document.querySelectorAll({ks} + " .sr-only[tabindex=\\"0\\"]").length === 1', timeout=5)
         self.assertTrue(ci.eval(f'document.querySelector({ks}).contains(document.activeElement)'))
-        for step in range(3):
+        for step in range(2):
           _key(ci, 'Tab', 'Tab', 9)
           st = ci.eval(f"""(() => {{
             const card = document.querySelector({ks});
@@ -744,7 +747,7 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
             }};
           }})()""")
           self.assertTrue(st['inside'] and st['hasFocus'] and st['unreadHidden'], (step, st))
-          if step == 2:
+          if step == 1:
             self.assertEqual(st['lbl'], 'More', st)
         ci.send('Emulation.setDeviceMetricsOverride', {'width': 640, 'height': 844, 'deviceScaleFactor': 2, 'mobile': True})
         ci.eval('window.dispatchEvent(new Event("resize")), true')

@@ -2248,7 +2248,8 @@ def h_reply(ctx, mid):
   return ctx.app.reply(ctx.principal, int(mid), b.get('body'), mode=b.get('mode'),
                        awaiting_owner=b.get('awaiting_owner', False), hook_fallback=b.get('hook_fallback', False),
                        client_msg_id=b.get('client_msg_id'), attachment_ids=b.get('attachment_ids'),
-                       client_sent_at=b.get('client_sent_at'), compact=b.get('compact'))
+                       client_sent_at=b.get('client_sent_at'), compact=b.get('compact'),
+                       question_card_index=b.get('question_card_index'))
 
 
 @route('POST', r'/api/v1/messages/(\d+)/comments', SHARED)
