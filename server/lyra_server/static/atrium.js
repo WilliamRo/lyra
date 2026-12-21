@@ -3702,6 +3702,34 @@
       openActionMenu('Atrium', items, anchor, false, 'more');
     }
 
+    function copyWidgetRef(mid) {
+      var n = Number(mid);
+      if (!Number.isSafeInteger(n) || n <= 0) return Promise.resolve(false);
+      var ref = '#' + n;
+      var p;
+      try {
+        if (typeof host.copyText === 'function') {
+          p = Promise.resolve(host.copyText(ref)).then(function (ok) { return !!ok; });
+        } else if (root.navigator && root.navigator.clipboard && typeof root.navigator.clipboard.writeText === 'function') {
+          p = Promise.resolve(root.navigator.clipboard.writeText(ref)).then(function () { return true; });
+        } else {
+          p = Promise.resolve(false);
+        }
+      } catch (_e) {
+        p = Promise.resolve(false);
+      }
+      return p.catch(function () { return false; }).then(function (ok) {
+        if (ok) {
+          if (typeof host.toast === 'function') host.toast('Copied ' + ref, 'ok');
+          notifyLive('Copied ' + ref);
+        } else {
+          if (typeof host.toast === 'function') host.toast('Could not copy reference', 'bad');
+          notifyLive('Could not copy reference');
+        }
+        return ok;
+      });
+    }
+
     function openEntryMenu(entry, anchor, isSheet) {
       var role = curRole();
       var perms = entryPerms(entry);
@@ -3720,6 +3748,9 @@
         }
         if (!entry.rt.remote && entry.rt.convId && typeof host.jump === 'function') {
           rows.push({ label: 'Go to original', run: function () { closePopovers(false); host.jump(entry.rt.mid, entry.rt.convId); } });
+        }
+        if (!entry.rt.remote && entry.rt.mid != null && Number.isSafeInteger(Number(entry.rt.mid)) && Number(entry.rt.mid) > 0) {
+          rows.push({ label: 'Copy reference', run: function () { copyWidgetRef(entry.rt.mid); } });
         }
         if (canMutateRole(role)) rows.push({ sep: true }, { label: targetArrange ? 'Arrange' : 'Done arranging', run: function () { setArranging(targetArrange); } });
         rows.push({ sep: true }, { label: 'Close widget', danger: true, run: function () { var w = host.getWidgets(); if (w) w.closeRuntime(trk); } });
@@ -3794,6 +3825,7 @@
               rows.push({ label: 'Move to folder\u2026', run: function () { openMoveToFolderMenu(rit.id, anchor, 'remote_item'); } });
             }
             if (perms.canCreateFolder) {
+              rows.push({ label: 'Put in new folder', run: function () { createFolderForSingleItem('remote_item', rit.id, anchor); } });
               var rPeers = filterCreateFolderPeers(allEditableItemsForPeers(), rit, role, curViewerId(), folderById);
               if (rPeers.length) {
                 rows.push({ label: 'Create folder with\u2026', run: function () { openCreateFolderWithMenu(rit.id, anchor, 'remote_item'); } });
@@ -3840,6 +3872,9 @@
             rows.push({ label: 'Go to original', run: function () { closePopovers(false); host.jump(it.widget_message_id, it.conversation_id); } });
           }
         }
+        if (it.widget_message_id != null && Number.isSafeInteger(Number(it.widget_message_id)) && Number(it.widget_message_id) > 0) {
+          rows.push({ label: 'Copy reference', run: function () { copyWidgetRef(it.widget_message_id); } });
+        }
       }
       if (!it.hidden && (perms.canEditLabel || perms.canEditIcon)) {
         rows.push({ sep: true }, {
@@ -3860,6 +3895,7 @@
             }
           }
           if (perms.canCreateFolder) {
+            rows.push({ label: 'Put in new folder', run: function () { createFolderForSingleItem('item', it.id, anchor); } });
             var peers = filterCreateFolderPeers(allEditableItemsForPeers(), it, role, curViewerId(), folderById);
             if (peers.length) {
               rows.push({ label: 'Create folder with\u2026', run: function () { openCreateFolderWithMenu(it.id, anchor, 'item'); } });
@@ -3944,6 +3980,32 @@
         };
       });
       openActionMenu('Move to folder', rows, anchor, false, kind + ':' + item.id);
+    }
+
+    function createFolderForSingleItem(kindOpt, itemOrId, anchor) {
+      var kind = kindOpt === 'remote_item' ? 'remote_item' : 'item';
+      var itemId = (itemOrId && typeof itemOrId === 'object') ? itemOrId.id : Number(itemOrId);
+      var item = itemByKindAndId(kind, itemId);
+      var perms = item ? entryPerms({ kind: kind, id: item.id, item: item }) : null;
+      if (!item || item.folder_id != null || !perms || !perms.canCreateFolder || !perms.canMove) {
+        host.toast && host.toast('Folder creation is no longer available for this item.', 'warn');
+        return;
+      }
+      var tempId = 'new-folder-1';
+      applyOps([
+        { op: 'folder_create', name: 'New folder', before: { kind: kind, id: item.id }, temp_id: tempId },
+        { op: 'move', target: { kind: kind, id: item.id }, folder_id: tempId, before: null },
+      ], {
+        onSuccess: function (res) {
+          var fd = res && Array.isArray(res.folders)
+            ? res.folders.find(function (x) { return folderHasEntry(x, kind, item.id); })
+            : null;
+          if (fd) {
+            var fKey = 'folder:' + fd.id;
+            openRenameDialog(fd.id, queryFocusByKey(fKey) || anchor, fKey);
+          }
+        },
+      });
     }
 
     function openCreateFolderWithMenu(itemOrId, anchor, kindOpt) {

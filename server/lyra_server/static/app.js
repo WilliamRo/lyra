@@ -281,7 +281,7 @@ const callAtrium = (n, m, a, b) => {
   MOD.lazy.load('atrium').then(() => {
     if (g !== widgetSession || isGuest()) return;
     (atriumUI ||= window.LyraAtrium.create({
-      api, toast, isPhone: isPhoneViewport, viewer, ensureWidgets, ensureFederation, role: () => S.role,
+      api, toast, copyText, isPhone: isPhoneViewport, viewer, ensureWidgets, ensureFederation, role: () => S.role,
       jump: (x, c) => jumpToMessage(x, { convId: c }), getWidgets: () => widgetsUI,
       vp: () => viewportZoomUI?.getState(), sess: () => widgetSession,
     })).on(m, a, b);

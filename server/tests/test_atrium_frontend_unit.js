@@ -552,4 +552,57 @@ check('selectCompactPreviewEntries flattens folders, skips hidden/remote for non
   );
 });
 
+check('Task #416: app.js bridges copyText, atrium.js guards Copy reference and exposes single-app Put in new folder', () => {
+  const appSrc = fs.readFileSync(path.resolve(__dirname, '../lyra_server/static/app.js'), 'utf8');
+  const createMatch = appSrc.match(/window\.LyraAtrium\.create\(\{([\s\S]*?)\}\)/);
+  assert.ok(createMatch, 'LyraAtrium.create call present in app.js');
+  assert.ok(/\bcopyText\b/.test(createMatch[1]), 'app.js passes copyText into LyraAtrium.create');
+
+  const atriumSrc = fs.readFileSync(SRC, 'utf8');
+  assert.ok(atriumSrc.includes('function copyWidgetRef(mid)'), 'copyWidgetRef helper defined');
+  assert.ok(atriumSrc.includes("typeof host.copyText === 'function'"), 'prefers host.copyText');
+  assert.ok(atriumSrc.includes('root.navigator.clipboard.writeText(ref)'), 'clipboard writeText fallback present');
+  assert.ok(atriumSrc.includes("'Copied ' + ref"), 'success toast/announcement text');
+  assert.ok(atriumSrc.includes("'Could not copy reference'"), 'failure toast/announcement text');
+
+  const fnStart = atriumSrc.indexOf('function openEntryMenu(');
+  const tempStart = atriumSrc.indexOf("if (entry.kind === 'temp') {", fnStart);
+  const folderStart = atriumSrc.indexOf("if (entry.kind === 'folder') {", tempStart);
+  const remoteStart = atriumSrc.indexOf("if (entry.kind === 'remote_item') {", folderStart);
+  const itemStart = atriumSrc.indexOf('var it = entry.item;', remoteStart);
+  const menuEnd = atriumSrc.indexOf('function openActionMenu(', itemStart);
+  assert.ok(fnStart > 0 && tempStart > fnStart && folderStart > tempStart && remoteStart > folderStart && itemStart > remoteStart && menuEnd > itemStart);
+
+  const tempBlock = atriumSrc.slice(tempStart, folderStart);
+  assert.ok(tempBlock.includes("!entry.rt.remote && entry.rt.mid != null"), 'temp Copy reference guarded to non-remote items');
+  assert.ok(tempBlock.indexOf("label: 'Go to original'") < tempBlock.indexOf("label: 'Copy reference'"), 'temp Copy reference follows Go to original');
+
+  const remoteBlock = atriumSrc.slice(remoteStart, itemStart);
+  assert.ok(!remoteBlock.includes("label: 'Copy reference'"), 'remote_item omits Copy reference');
+  const remPut = remoteBlock.indexOf("label: 'Put in new folder'");
+  const remPeers = remoteBlock.indexOf('if (rPeers.length)');
+  const remWith = remoteBlock.indexOf("label: 'Create folder with\\u2026'");
+  assert.ok(remPut > 0 && remPut < remPeers && remPeers < remWith, 'remote_item puts Put in new folder unconditionally before Create folder with…');
+
+  const itemBlock = atriumSrc.slice(itemStart, menuEnd);
+  const hiddenGuard = itemBlock.indexOf('if (!it.hidden) {');
+  const copyIdx = itemBlock.indexOf("label: 'Copy reference'");
+  const editGuard = itemBlock.indexOf('if (!it.hidden && (perms.canEditLabel || perms.canEditIcon))');
+  assert.ok(hiddenGuard >= 0 && copyIdx > hiddenGuard && copyIdx < editGuard, 'item Copy reference strictly inside !it.hidden guard');
+  assert.ok(itemBlock.indexOf("label: 'Go to original'") < copyIdx, 'item Copy reference follows Go to original');
+  const itemPut = itemBlock.indexOf("label: 'Put in new folder'");
+  const itemPeers = itemBlock.indexOf('if (peers.length)');
+  const itemWith = itemBlock.indexOf("label: 'Create folder with\\u2026'");
+  assert.ok(itemPut > 0 && itemPut < itemPeers && itemPeers < itemWith, 'item puts Put in new folder unconditionally before Create folder with…');
+
+  assert.ok(atriumSrc.includes('function createFolderForSingleItem(kindOpt, itemOrId, anchor)'), 'single-app folder helper defined');
+  const singleFn = atriumSrc.slice(
+    atriumSrc.indexOf('function createFolderForSingleItem('),
+    atriumSrc.indexOf('function openCreateFolderWithMenu('),
+  );
+  assert.ok(singleFn.includes("op: 'folder_create'"), 'single-app helper creates folder');
+  assert.ok(singleFn.includes("op: 'move'"), 'single-app helper moves item into temp folder');
+  assert.ok(singleFn.includes('openRenameDialog(fd.id,'), 'single-app helper opens rename dialog');
+});
+
 console.log('test_atrium_frontend_unit.js: ' + passed + '/' + passed + ' passed');
