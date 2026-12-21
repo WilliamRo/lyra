@@ -270,6 +270,7 @@ function ensureWidgets() {
     hasAudioHint: (mid) => hasAudioWidgetHint(viewer()?.id, mid),
     atrium: (k, a, b) => k === 'can' ? (a ? S.role === 'owner' : !isGuest()) : k === 'pin' ? !!atriumUI?.on(k, a)
       : k === 'icon' ? (atriumUI?.on('iconFor', a) || null)
+      : k === 'hotkey' ? !!(mqFineDesktop.matches && !isPhoneViewport() && atriumUI?.on('hotkey', a, hoverPt))
       : callAtrium(k === 'rt' ? a.length : 1, k, a, b),
     assetUrl: (rel) => MOD.lazy ? MOD.lazy.assetUrl(rel) : '/static/' + rel })));
 }
@@ -14766,6 +14767,9 @@ document.addEventListener('keydown', (ev) => {
     return;
   }
   if (isTyping(ev.target) || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if (key >= '0' && key <= '9' && !ev.defaultPrevented && !ev.shiftKey && !ev.repeat && !ev.isComposing && ev.keyCode !== 229
+      && mqFineDesktop.matches && !isPhoneViewport() && !isTyping(document.activeElement)
+      && atriumUI?.on('key', ev, hoverPt)) return;
   if (['j', 'k'].includes(key) && currentTab() === 'chats' && !ev.target.closest('[role="menu"], [role="listbox"], [role="combobox"]')) {
     ev.preventDefault(); stepConversation(key === 'j' ? 1 : -1);
   } else if (key.toLowerCase() === 'm' && currentTab() === 'chats' && S.conv && B.isGroup(S.conv)) {

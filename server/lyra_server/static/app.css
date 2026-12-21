@@ -1794,6 +1794,10 @@ html[data-kb="1"] dialog.qs .qs-list { max-height: none; }
 .qs-item .conv-text { flex: 1; min-width: 0; }
 .qs-item.is-message .qs-kind { flex: none; font-variant-numeric: tabular-nums; }
 dialog.help { padding: 1.1rem 1.2rem; }
+dialog.help .keys { margin: .5rem 0 0; }
+#help-title { margin: 0; }
+#help-close { --ctl-bg: transparent; --ctl-bd: transparent; color: var(--muted); }
+#help-close:hover { --ctl-bg: var(--hover); --ctl-bd: transparent; color: var(--text); }
 .keys { display: grid; grid-template-columns: auto 1fr; gap: .5rem 1rem; margin: .9rem 0 1.1rem; font-size: .9rem; }
 .keys dt { white-space: nowrap; }
 .keys dd { margin: 0; color: var(--muted); }
@@ -2136,7 +2140,7 @@ dialog.sheet .sheet-form .sheet-actions {
 .fav-foot svg { width: 12px; height: 12px; }
 .msg-tools .fav-btn { width: 28px; min-width: 28px; height: 28px; min-height: 28px; }
 #fav-dialog { box-sizing: border-box; width: min(560px, 100vw); max-width: 100vw; padding: 16px; }
-.fav-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.fav-head, .help-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 #fav-title { margin: 0; font: 650 1rem/1.4 var(--font-ui, system-ui); }
 #fav-filters { max-width: 100%; grid-template-columns: repeat(4,minmax(0,1fr)); }
 #fav-empty { margin: 10px 0 0; padding: 18px 8px; border: 1px dashed var(--line); border-radius: 8px; text-align: center; }

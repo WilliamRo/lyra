@@ -793,8 +793,19 @@
       return out;
     };
     listen(window, 'keydown', (ev) => {
-      if (apply(evKey, ev, []) === 'Escape' && !apply(evPrevented, ev, [])) {
+      const k = apply(evKey, ev, []);
+      if (k === 'Escape' && !apply(evPrevented, ev, [])) {
         const check = () => { if (!apply(evPrevented, ev, [])) send({ type: 'lw:escape' }); };
+        if (setTimer) setTimer(check, 0);
+        else apply(promThen, promResolve(), [check]);
+        return;
+      }
+      if (k >= '0' && k <= '9' && ev.isTrusted === true && !apply(evPrevented, ev, [])
+          && !apply(evAlt, ev, []) && !apply(evCtrl, ev, []) && !apply(evMeta, ev, [])
+          && !apply(evShift, ev, []) && !apply(evComp, ev, []) && !apply(evRep, ev, [])) {
+        const ae = docActiveEl ? apply(docActiveEl, document, []) : document.activeElement;
+        if (ae && (isEditable(ae) || (elMatches && apply(elMatches, ae, ['input,textarea,select,[role="menu"],[role="listbox"],[role="combobox"]'])))) return;
+        const check = () => { if (!apply(evPrevented, ev, [])) send({ type: 'lw:hotkey', key: k }); };
         if (setTimer) setTimer(check, 0);
         else apply(promThen, promResolve(), [check]);
       }
@@ -2142,15 +2153,20 @@
       if (typeof W.card.focus === 'function') { W.card.focus({ preventScroll: true }); return true; }
       return false;
     }
+    function isRuntimeTopmost(W) {
+      if (typeof W === 'number' || typeof W === 'string') W = cardOfRuntime(W);
+      if (!W || !W.staged || W.minimized) return false;
+      const vis = visibleStagedCards();
+      return vis.length === 1
+        ? (vis[0] === W && W.lastFocusedAt > 0)
+        : (vis.length > 1 && vis.includes(W) && vis.every((x) => x === W || (W.lastFocusedAt || 0) > (x.lastFocusedAt || 0)));
+    }
     function focusRuntime(W, opts) {
       cancelDeferredFocusRestore();
       if (typeof W === 'number' || typeof W === 'string') W = cardOfRuntime(W);
       if (!W || !W.staged) return false;
       const vis = visibleStagedCards();
-      const alreadyTop = !W.minimized && (vis.length === 1
-        ? (vis[0] === W && W.lastFocusedAt > 0 && (!W.card || W.expanded || W.card.style.zIndex === '1'))
-        : (vis.length > 1 && vis.includes(W) && W.card && W.card.style.zIndex === String(vis.length)
-            && vis.every((x) => x === W || (W.lastFocusedAt || 0) > (x.lastFocusedAt || 0))));
+      const alreadyTop = isRuntimeTopmost(W) && (!W.card || W.expanded || W.card.style.zIndex === String(vis.length));
       if (alreadyTop) {
         syncTopStageCard();
         if (opts && opts.focus && !W.minimized) focusWidgetNeutral(W);
@@ -4158,6 +4174,8 @@
         mediaList(W, port, m);
       } else if (m.type === 'lw:media-open') {
         mediaOpen(W, port, m);
+      } else if (m.type === 'lw:hotkey' && typeof m.key === 'string' && /^[0-9]$/.test(m.key)) {
+        if (W.floating && !W.expanded && !W.minimized && document.activeElement === W.frame && gesture() && typeof host.atrium === 'function') host.atrium('hotkey', m.key);
       } else if (m.type === 'lw:escape') {
         if (document.querySelector('#imgpop-dialog[open]')) return;
         if (activeTrack) { activeTrack(true); return; }
@@ -8526,7 +8544,10 @@
           if (row) { ev.preventDefault(); ev.stopPropagation(); row.focus(); }
         }
       }
-      if (shield && !ev.isComposing && ev.keyCode !== 229 && (ev.key !== 'Escape' || ev.defaultPrevented)) {
+      const isAtriumDigit = W.floating && !W.expanded && !ev.defaultPrevented
+        && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && !ev.repeat
+        && ev.key >= '0' && ev.key <= '9';
+      if (shield && !ev.isComposing && ev.keyCode !== 229 && (ev.key !== 'Escape' || ev.defaultPrevented) && !isAtriumDigit) {
         ev.stopPropagation();
       }
     }
@@ -8613,7 +8634,7 @@
 
     return { mount, onEvent, connection, dropScope, leave, resume, focusFirst, retheme, avatarsChanged, syncZoomable,
       syncAudioChrome: (W) => { if (W && (W.expanded || W.floating)) fit(W); },
-      openRuntime, floatById, minimizeRuntime, restoreRuntime, closeRuntime, focusRuntime,
+      openRuntime, floatById, minimizeRuntime, restoreRuntime, closeRuntime, focusRuntime, isRuntimeTopmost,
       openLiveListMenu, closeLiveListMenu, closeMenus,
       isLiveListOpen: () => !!(liveMenu && liveMenu.el && liveMenu.el.isConnected),
       isLiveListSubmenu: () => !!(liveMenu && liveMenu.submenu && liveMenu.el && liveMenu.el.isConnected),

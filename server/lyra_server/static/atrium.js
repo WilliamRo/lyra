@@ -11,6 +11,7 @@
   var DESKTOP_CELL_W = 42;
   var PHONE_CELL_W = 44;
   var SEP_W = 8;
+  var HOTKEY_STORAGE_KEY = 'lyra.atrium.hotkeys.v1';
 
   var PICKABLE_TONES = [
     'slate', 'ink', 'dusk', 'plum', 'rose', 'clay',
@@ -689,6 +690,165 @@
     return Math.max(0, Math.min(maxScroll, nextTop));
   }
 
+  function parseHotkeyRtKey(rk) {
+    if (typeof rk !== 'string') return null;
+    var lm = /^local:(\d+)$/.exec(rk);
+    if (lm) {
+      var lmid = Number(lm[1]);
+      return Number.isSafeInteger(lmid) && lmid > 0 ? { kind: 'item', mid: lmid } : null;
+    }
+    var om = /^org:(\d+):(\d+)$/.exec(rk);
+    if (om) {
+      var oid = Number(om[1]);
+      var omid = Number(om[2]);
+      return (Number.isSafeInteger(oid) && oid > 0 && Number.isSafeInteger(omid) && omid > 0)
+        ? { kind: 'remote_item', orgId: oid, mid: omid }
+        : null;
+    }
+    return null;
+  }
+
+  function canonicalHotkeyTarget(t) {
+    if (!t || typeof t !== 'object') return null;
+    if (t.kind === 'item') {
+      var m = Number(t.mid);
+      return Number.isSafeInteger(m) && m > 0 ? { kind: 'item', mid: m } : null;
+    }
+    if (t.kind === 'remote_item') {
+      var oid = Number(t.orgId), rm = Number(t.mid);
+      return (Number.isSafeInteger(oid) && oid > 0 && Number.isSafeInteger(rm) && rm > 0)
+        ? { kind: 'remote_item', orgId: oid, mid: rm }
+        : null;
+    }
+    if (t.kind === 'temp' && typeof t.rtKey === 'string') {
+      return parseHotkeyRtKey(t.rtKey);
+    }
+    return null;
+  }
+
+  function hotkeyTargetOfEntry(entry) {
+    if (!entry || entry.kind === 'folder') return null;
+    if (entry.kind === 'item') {
+      var it = entry.item;
+      if (!it || it.hidden) return null;
+      var mid = Number(it.widget_message_id);
+      return Number.isSafeInteger(mid) && mid > 0 ? { kind: 'item', mid: mid } : null;
+    }
+    if (entry.kind === 'remote_item') {
+      var rit = entry.item;
+      if (!rit) return null;
+      var oid = Number(rit.saved_guest_org_id);
+      var rmid = Number(rit.remote_message_id);
+      return (Number.isSafeInteger(oid) && oid > 0 && Number.isSafeInteger(rmid) && rmid > 0)
+        ? { kind: 'remote_item', orgId: oid, mid: rmid }
+        : null;
+    }
+    if (entry.kind === 'temp') {
+      var rt = entry.rt;
+      if (!rt) return null;
+      if (rt.remote) {
+        var toid = Number(rt.orgId);
+        var trmid = Number(rt.mid);
+        if (Number.isSafeInteger(toid) && toid > 0 && Number.isSafeInteger(trmid) && trmid > 0) {
+          return { kind: 'remote_item', orgId: toid, mid: trmid };
+        }
+        var parsedRem = parseHotkeyRtKey(rt.key);
+        return (parsedRem && parsedRem.kind === 'remote_item') ? parsedRem : null;
+      }
+      var tmid = Number(rt.mid);
+      if (Number.isSafeInteger(tmid) && tmid > 0) return { kind: 'item', mid: tmid };
+      return parseHotkeyRtKey(rt.key);
+    }
+    return null;
+  }
+
+  function hotkeyTargetSig(t) {
+    var c = canonicalHotkeyTarget(t);
+    if (!c) return null;
+    if (c.kind === 'item') return 'item:' + c.mid;
+    if (c.kind === 'remote_item') return 'remote_item:' + c.orgId + ':' + c.mid;
+    return null;
+  }
+
+  function normalizeHotkeyMap(raw) {
+    var out = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    var seen = new Set();
+    for (var d = 1; d <= 9; d++) {
+      var k = String(d);
+      var c = canonicalHotkeyTarget(raw[k]);
+      var sig = hotkeyTargetSig(c);
+      if (!sig || seen.has(sig)) continue;
+      seen.add(sig);
+      out[k] = c;
+    }
+    return out;
+  }
+
+  function readHotkeysFromStorage(storage) {
+    try {
+      var st = storage || root.localStorage;
+      if (!st || typeof st.getItem !== 'function') return {};
+      var raw = st.getItem(HOTKEY_STORAGE_KEY);
+      if (!raw) return {};
+      return normalizeHotkeyMap(JSON.parse(raw));
+    } catch (_e) {
+      return {};
+    }
+  }
+
+  function writeHotkeysToStorage(map, storage) {
+    try {
+      var st = storage || root.localStorage;
+      if (!st) return false;
+      var norm = normalizeHotkeyMap(map);
+      if (Object.keys(norm).length === 0) {
+        if (typeof st.removeItem === 'function') st.removeItem(HOTKEY_STORAGE_KEY);
+        else if (typeof st.setItem === 'function') st.setItem(HOTKEY_STORAGE_KEY, '{}');
+      } else if (typeof st.setItem === 'function') {
+        st.setItem(HOTKEY_STORAGE_KEY, JSON.stringify(norm));
+      }
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function bindHotkeyInMap(map, digit, entry) {
+    var k = String(digit || '');
+    var target = hotkeyTargetOfEntry(entry);
+    var sig = hotkeyTargetSig(target);
+    var next = normalizeHotkeyMap(map);
+    if (!/^[1-9]$/.test(k) || !sig) return { map: next, prevDigit: null, overwritten: null, changed: false };
+    var prevDigit = null;
+    for (var d = 1; d <= 9; d++) {
+      var dk = String(d);
+      if (next[dk] && hotkeyTargetSig(next[dk]) === sig) {
+        prevDigit = dk;
+        delete next[dk];
+      }
+    }
+    var overwritten = next[k] || null;
+    next[k] = target;
+    return { map: next, prevDigit: prevDigit, overwritten: overwritten, changed: prevDigit !== k || !!overwritten || true };
+  }
+
+  function unbindHotkeyInMap(map, entry) {
+    var target = hotkeyTargetOfEntry(entry);
+    var sig = hotkeyTargetSig(target);
+    var next = normalizeHotkeyMap(map);
+    if (!sig) return { map: next, prevDigit: null, changed: false };
+    var prevDigit = null;
+    for (var d = 1; d <= 9; d++) {
+      var dk = String(d);
+      if (next[dk] && hotkeyTargetSig(next[dk]) === sig) {
+        prevDigit = dk;
+        delete next[dk];
+      }
+    }
+    return { map: next, prevDigit: prevDigit, changed: prevDigit !== null };
+  }
+
   function create(host) {
     var doc = host.document || root.document;
     var rev = -1;
@@ -733,6 +893,7 @@
     var resizeRaf = 0;
     var lastPhone = isPhone();
     var lastCompact = isCompactAtrium();
+    var hoveredTileEl = null;
 
     function curRole() {
       var fn = typeof host.role === 'function' ? host.role : host.viewerRole;
@@ -2247,6 +2408,13 @@
     }
 
     function bindTileInteractions(btn, entry, surface) {
+      btn.addEventListener('pointerenter', function (ev) {
+        if (ev && ev.pointerType === 'touch') return;
+        hoveredTileEl = btn;
+      });
+      btn.addEventListener('pointerleave', function () {
+        if (hoveredTileEl === btn) hoveredTileEl = null;
+      });
       btn.addEventListener('click', function (ev) {
         ev.stopPropagation();
         if (arranging) {
@@ -3730,6 +3898,179 @@
       });
     }
 
+    function hotkeyDigitForEntry(entry) {
+      var target = hotkeyTargetOfEntry(entry);
+      var sig = hotkeyTargetSig(target);
+      if (!sig) return null;
+      var map = readHotkeysFromStorage();
+      for (var d = 1; d <= 9; d++) {
+        var dk = String(d);
+        if (map[dk] && hotkeyTargetSig(map[dk]) === sig) return dk;
+      }
+      return null;
+    }
+
+    function bindHotkey(digit, entry) {
+      var res = bindHotkeyInMap(readHotkeysFromStorage(), digit, entry);
+      if (!res.changed) return false;
+      if (!writeHotkeysToStorage(res.map)) {
+        if (typeof host.toast === 'function') host.toast('Could not save shortcut', 'bad');
+        notifyLive('Could not save shortcut');
+        return false;
+      }
+      var msg = 'Shortcut ' + digit + ' set for ' + entryTitle(entry);
+      if (typeof host.toast === 'function') host.toast(msg, 'ok');
+      notifyLive(msg);
+      return true;
+    }
+
+    function unbindHotkey(entry) {
+      var res = unbindHotkeyInMap(readHotkeysFromStorage(), entry);
+      if (!res.prevDigit) return false;
+      if (!writeHotkeysToStorage(res.map)) {
+        if (typeof host.toast === 'function') host.toast('Could not save shortcut', 'bad');
+        notifyLive('Could not save shortcut');
+        return false;
+      }
+      var msg = 'Shortcut ' + res.prevDigit + ' cleared for ' + entryTitle(entry);
+      if (typeof host.toast === 'function') host.toast(msg, 'ok');
+      notifyLive(msg);
+      return true;
+    }
+
+    function entryFromTileEl(btn) {
+      if (!btn || !btn.getAttribute) return null;
+      if (btn.getAttribute('data-at-folder') != null || btn.getAttribute('data-at-overflow') === '1') return null;
+      if (btn.getAttribute('data-at-temp') === '1') {
+        var rk = normalizeRtKey(btn.getAttribute('data-at-rtkey'));
+        var rt = rk ? runtimes.get(rk) : null;
+        return rt ? { kind: 'temp', id: rk, rt: rt } : null;
+      }
+      var riid = btn.getAttribute('data-at-remote-item');
+      if (riid != null) {
+        if (!isOwnerRole()) return null;
+        var rit = remoteItemById(Number(riid));
+        return rit ? { kind: 'remote_item', id: rit.id, item: rit } : null;
+      }
+      var iid = btn.getAttribute('data-at-item');
+      if (iid != null) {
+        var it = itemById(Number(iid));
+        return (it && !it.hidden) ? { kind: 'item', id: it.id, item: it } : null;
+      }
+      return null;
+    }
+
+    function hoveredAppEntry(hoverPt) {
+      var hit = null;
+      if (hoverPt != null) {
+        if (!hoverPt.ok || typeof doc.elementFromPoint !== 'function') return null;
+        hit = doc.elementFromPoint(hoverPt.x, hoverPt.y);
+      } else if (hoveredTileEl && hoveredTileEl.isConnected) {
+        hit = hoveredTileEl;
+      }
+      if (!hit || !hit.closest) return null;
+      if (hit.closest('.atrium-rm')) return null;
+      var btn = hit.closest('[data-at-item], [data-at-remote-item], [data-at-temp="1"]');
+      if (!btn) return null;
+      if (barEl && barEl.contains(btn)) return entryFromTileEl(btn);
+      if (btn.closest('.atrium-pop.is-folder, .atrium-pop.is-overflow')) return entryFromTileEl(btn);
+      return null;
+    }
+
+    function resolveHotkeyEntry(desc) {
+      var c = canonicalHotkeyTarget(desc);
+      if (!c) return null;
+      if (c.kind === 'item') {
+        var it = itemByMid(c.mid);
+        if (it) return it.hidden ? null : { kind: 'item', id: it.id, item: it };
+        if (layout && Array.isArray(layout.items)) {
+          for (var i = 0; i < layout.items.length; i++) {
+            if (layout.items[i].hidden && Number(layout.items[i].widget_message_id) === c.mid) return null;
+          }
+        }
+        var lk = 'local:' + c.mid;
+        var lrt = runtimes.get(lk);
+        return (lrt && !lrt.remote) ? { kind: 'temp', id: lk, rt: lrt } : null;
+      }
+      if (c.kind === 'remote_item') {
+        if (!isOwnerRole()) return null;
+        var rit = remoteItemByRef(c.orgId, null, c.mid);
+        if (rit) return { kind: 'remote_item', id: rit.id, item: rit };
+        var rk = 'org:' + c.orgId + ':' + c.mid;
+        var rrt = runtimes.get(rk);
+        return (rrt && rrt.remote) ? { kind: 'temp', id: rk, rt: rrt } : null;
+      }
+      return null;
+    }
+
+    function hasBlockingHotkeyOverlay(ev) {
+      if (doc.querySelector && doc.querySelector('dialog[open]')) return true;
+      var t = ev && ev.target;
+      var ae = doc.activeElement;
+      var menuSel = '[role="menu"],[role="listbox"],[role="combobox"]';
+      if ((t && t.closest && t.closest(menuSel)) || (ae && ae.closest && ae.closest(menuSel))) return true;
+      if (popStack.some(function (p) { return p.kind !== 'folder' && p.kind !== 'overflow'; })) return true;
+      if (doc.querySelectorAll) {
+        var ovs = doc.querySelectorAll('.ctx-menu:not([hidden]),[role="menu"]:not([hidden]),[role="listbox"]:not([hidden]),[role="combobox"][aria-expanded="true"],#project-guests-popover:not([hidden]),#lightbox:not([hidden])');
+        for (var i = 0; i < ovs.length; i++) {
+          if (ovs[i].getClientRects && ovs[i].getClientRects().length) return true;
+        }
+      }
+      return false;
+    }
+
+    function triggerHotkeyDigit(digit, ev) {
+      var map = readHotkeysFromStorage();
+      var desc = map[digit];
+      var entry = resolveHotkeyEntry(desc);
+      if (!entry) return false;
+      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+      var rtKey = entry.kind === 'temp'
+        ? (entry.rt.key || ('local:' + entry.rt.mid))
+        : runtimeKeyOfItem(entry.item);
+      var w = typeof host.getWidgets === 'function' ? host.getWidgets() : null;
+      var rt = runtimes.get(rtKey) || (w && typeof w.getRuntime === 'function' ? w.getRuntime(rtKey) : null);
+      if (!rt || rt.minimized || !rt.visible) {
+        if (rt && rt.minimized && w && typeof w.restoreRuntime === 'function') {
+          closePopovers(false);
+          w.restoreRuntime(rtKey, { focus: true });
+        } else {
+          activateEntry(entry, queryFocusByKey(entryKey(entry)) || null);
+        }
+      } else if (w && typeof w.isRuntimeTopmost === 'function' && !w.isRuntimeTopmost(rtKey)) {
+        closePopovers(false);
+        w.focusRuntime(rtKey, { focus: true });
+      } else if (w && typeof w.isRuntimeTopmost === 'function' && w.isRuntimeTopmost(rtKey)) {
+        closePopovers(false);
+        w.minimizeRuntime(rtKey);
+      } else {
+        activateEntry(entry, queryFocusByKey(entryKey(entry)) || null);
+      }
+      return true;
+    }
+
+    function handleHotkey(digit, hoverPt, ev) {
+      if (isPhone() || typeof digit !== 'string' || !/^[0-9]$/.test(digit)) return false;
+      if (hasBlockingHotkeyOverlay(ev)) return false;
+      var hovered = hoveredAppEntry(hoverPt);
+      if (hovered) {
+        if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+        if (digit === '0') unbindHotkey(hovered);
+        else bindHotkey(digit, hovered);
+        return true;
+      }
+      if (digit === '0') return false;
+      return triggerHotkeyDigit(digit, ev);
+    }
+
+    function handleKey(ev, hoverPt) {
+      return handleHotkey(ev && ev.key, hoverPt, ev);
+    }
+
+    function handleIframeHotkey(digit, hoverPt) {
+      return handleHotkey(digit, hoverPt, null);
+    }
+
     function openEntryMenu(entry, anchor, isSheet) {
       var role = curRole();
       var perms = entryPerms(entry);
@@ -3754,7 +4095,7 @@
         }
         if (canMutateRole(role)) rows.push({ sep: true }, { label: targetArrange ? 'Arrange' : 'Done arranging', run: function () { setArranging(targetArrange); } });
         rows.push({ sep: true }, { label: 'Close widget', danger: true, run: function () { var w = host.getWidgets(); if (w) w.closeRuntime(trk); } });
-        openActionMenu(entryTitle(entry), rows, anchor, isSheet, 'temp:' + trk);
+        openActionMenu(entryTitle(entry), rows, anchor, isSheet, 'temp:' + trk, hotkeyDigitForEntry(entry));
         return;
       }
 
@@ -3854,7 +4195,7 @@
         if (canMutateRole(role)) rows.push({ label: targetArrange ? 'Arrange' : 'Done arranging', run: function () { setArranging(targetArrange); } });
         if (perms.canRemove) rows.push({ sep: true }, { label: 'Remove from Atrium', danger: true, run: function () { unpinItem(rit.id, true); } });
         if (rRt) rows.push({ label: 'Close widget', danger: true, run: function () { var w = host.getWidgets(); if (w) w.closeRuntime(rKey); } });
-        openActionMenu(itemLabel(rit) + ' \u00b7 ' + rVis.orgName, rows, anchor, isSheet, 'remote_item:' + rit.id);
+        openActionMenu(itemLabel(rit) + ' \u00b7 ' + rVis.orgName, rows, anchor, isSheet, 'remote_item:' + rit.id, hotkeyDigitForEntry(entry));
         return;
       }
 
@@ -3924,12 +4265,18 @@
       if (canMutateRole(role)) rows.push({ label: targetArrange ? 'Arrange' : 'Done arranging', run: function () { setArranging(targetArrange); } });
       if (perms.canRemove) rows.push({ sep: true }, { label: 'Remove from Atrium', danger: true, run: function () { unpinItem(it.id); } });
       if (rt) rows.push({ label: 'Close widget', danger: true, run: function () { var w = host.getWidgets(); if (w) w.closeRuntime(it.widget_message_id); } });
-      openActionMenu(itemLabel(it), rows, anchor, isSheet, 'item:' + it.id);
+      openActionMenu(itemLabel(it), rows, anchor, isSheet, 'item:' + it.id, !it.hidden ? hotkeyDigitForEntry(entry) : null);
     }
 
-    function openActionMenu(heading, rows, anchor, _isSheet, focusKey) {
+    function openActionMenu(heading, rows, anchor, _isSheet, focusKey, badgeKey) {
       var kids = [];
-      if (heading) kids.push(makeNode(doc, 'div', { class: 'atrium-menu-title', text: heading }));
+      if (heading) {
+        var titleKids = [makeNode(doc, 'span', { class: 'atrium-menu-title-text', text: heading })];
+        if (badgeKey && /^[1-9]$/.test(String(badgeKey))) {
+          titleKids.push(makeNode(doc, 'kbd', { class: 'atrium-menu-key', 'aria-label': 'Shortcut ' + badgeKey, text: String(badgeKey) }));
+        }
+        kids.push(makeNode(doc, 'div', { class: 'atrium-menu-title' }, titleKids));
+      }
       for (var i = 0; i < rows.length; i++) {
         var r = rows[i];
         if (r.sep) { kids.push(makeNode(doc, 'div', { class: 'atrium-menu-sep', role: 'separator' })); continue; }
@@ -5637,6 +5984,8 @@
       if (k === 'esc') return handleEscape();
       if (k === 'close') return closePopovers(a);
       if (k === 'reset') return reset();
+      if (k === 'key') return handleKey(a, b);
+      if (k === 'hotkey') return handleIframeHotkey(a, b);
       return undefined;
     }
 
@@ -5691,6 +6040,14 @@
     shouldApplyLayout: shouldApplyLayout,
     resolvePopoverNavIndex: resolvePopoverNavIndex,
     computePopoverScrollTop: computePopoverScrollTop,
+    HOTKEY_STORAGE_KEY: HOTKEY_STORAGE_KEY,
+    hotkeyTargetOfEntry: hotkeyTargetOfEntry,
+    hotkeyTargetSig: hotkeyTargetSig,
+    normalizeHotkeyMap: normalizeHotkeyMap,
+    readHotkeysFromStorage: readHotkeysFromStorage,
+    writeHotkeysToStorage: writeHotkeysToStorage,
+    bindHotkeyInMap: bindHotkeyInMap,
+    unbindHotkeyInMap: unbindHotkeyInMap,
     create: create,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

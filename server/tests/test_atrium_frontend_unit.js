@@ -605,4 +605,97 @@ check('Task #416: app.js bridges copyText, atrium.js guards Copy reference and e
   assert.ok(singleFn.includes('openRenameDialog(fd.id,'), 'single-app helper opens rename dialog');
 });
 
+check('Task #419: canonical hotkey identity, legacy migration, dedupe & storage errors', () => {
+  assert.strictEqual(A.HOTKEY_STORAGE_KEY, 'lyra.atrium.hotkeys.v1');
+  const localItem = { kind: 'item', id: 10, item: { id: 10, widget_message_id: 501, hidden: false } };
+  const hiddenItem = { kind: 'item', id: 11, item: { id: 11, widget_message_id: 502, hidden: true } };
+  const remoteItem = { kind: 'remote_item', id: 20, item: { id: 20, saved_guest_org_id: 3, remote_conv_id: 9, remote_message_id: 77 } };
+  const localTempMid = { kind: 'temp', id: 'local:501', rt: { key: 'local:501', mid: 501 } };
+  const localTempKeyOnly = { kind: 'temp', id: 'local:612', rt: { key: 'local:612' } };
+  const remoteTemp = { kind: 'temp', id: 'org:3:77', rt: { key: 'org:3:77', remote: true, orgId: 3, mid: 77 } };
+  const remoteTempKeyOnly = { kind: 'temp', id: 'org:4:88', rt: { key: 'org:4:88', remote: true } };
+  const folder = { kind: 'folder', id: 5, folder: { id: 5, name: 'Work' } };
+
+  // Local pinned and local temp canonicalize to { kind: 'item', mid }.
+  assert.deepStrictEqual(A.hotkeyTargetOfEntry(localItem), { kind: 'item', mid: 501 });
+  assert.deepStrictEqual(A.hotkeyTargetOfEntry(localTempMid), { kind: 'item', mid: 501 });
+  assert.deepStrictEqual(A.hotkeyTargetOfEntry(localTempKeyOnly), { kind: 'item', mid: 612 });
+  assert.strictEqual(A.hotkeyTargetOfEntry(hiddenItem), null);
+
+  // Remote pinned and remote temp canonicalize to { kind: 'remote_item', orgId, mid } (convId non-identifying).
+  assert.deepStrictEqual(A.hotkeyTargetOfEntry(remoteItem), { kind: 'remote_item', orgId: 3, mid: 77 });
+  assert.deepStrictEqual(A.hotkeyTargetOfEntry(remoteTemp), { kind: 'remote_item', orgId: 3, mid: 77 });
+  assert.deepStrictEqual(A.hotkeyTargetOfEntry(remoteTempKeyOnly), { kind: 'remote_item', orgId: 4, mid: 88 });
+  assert.strictEqual(A.hotkeyTargetOfEntry(folder), null);
+
+  assert.strictEqual(A.hotkeyTargetSig(A.hotkeyTargetOfEntry(localItem)), 'item:501');
+  assert.strictEqual(A.hotkeyTargetSig(A.hotkeyTargetOfEntry(localTempMid)), 'item:501');
+  assert.strictEqual(A.hotkeyTargetSig(A.hotkeyTargetOfEntry(remoteItem)), 'remote_item:3:77');
+  assert.strictEqual(A.hotkeyTargetSig(A.hotkeyTargetOfEntry(remoteTemp)), 'remote_item:3:77');
+
+  // Bind temp -> rebind pinned version moves slot without duplicate.
+  let m = {};
+  const b1 = A.bindHotkeyInMap(m, '1', localTempMid);
+  assert.strictEqual(b1.changed, true);
+  assert.deepStrictEqual(b1.map['1'], { kind: 'item', mid: 501 });
+
+  const b2 = A.bindHotkeyInMap(b1.map, '4', localItem);
+  assert.strictEqual(b2.prevDigit, '1');
+  assert.strictEqual(b2.map['1'], undefined);
+  assert.deepStrictEqual(b2.map['4'], { kind: 'item', mid: 501 });
+
+  // Overwriting slot 4 with remote temp replaces cleanly; unbinding pinned remoteItem clears it.
+  const b3 = A.bindHotkeyInMap(b2.map, '4', remoteTemp);
+  assert.deepStrictEqual(b3.overwritten, { kind: 'item', mid: 501 });
+  assert.deepStrictEqual(b3.map['4'], { kind: 'remote_item', orgId: 3, mid: 77 });
+
+  assert.strictEqual(A.bindHotkeyInMap(b3.map, '0', localItem).changed, false);
+  assert.strictEqual(A.bindHotkeyInMap(b3.map, 'x', localItem).changed, false);
+
+  const u1 = A.unbindHotkeyInMap(b3.map, remoteItem);
+  assert.strictEqual(u1.prevDigit, '4');
+  assert.strictEqual(u1.changed, true);
+  assert.deepStrictEqual(u1.map, {});
+  assert.strictEqual(A.unbindHotkeyInMap(u1.map, remoteItem).changed, false);
+
+  // Legacy migration & deduplication in normalizeHotkeyMap.
+  assert.deepStrictEqual(
+    A.normalizeHotkeyMap({
+      0: { kind: 'item', mid: 999 },
+      1: { kind: 'temp', rtKey: 'local:501' },
+      2: { kind: 'item', mid: 501 },
+      3: { kind: 'temp', rtKey: 'org:3:77' },
+      4: { kind: 'remote_item', orgId: 3, convId: 9, mid: 77 },
+      5: { kind: 'temp', rtKey: 'invalid:key' },
+    }),
+    {
+      1: { kind: 'item', mid: 501 },
+      3: { kind: 'remote_item', orgId: 3, mid: 77 },
+    },
+  );
+
+  // Storage resilience (throwing storage and malformed JSON).
+  const badStore = {
+    getItem() { throw new Error('denied'); },
+    setItem() { throw new Error('quota'); },
+    removeItem() { throw new Error('denied'); },
+  };
+  assert.deepStrictEqual(A.readHotkeysFromStorage(badStore), {});
+  assert.strictEqual(A.writeHotkeysToStorage(b3.map, badStore), false);
+  const corruptStore = { getItem() { return '{not-json'; } };
+  assert.deepStrictEqual(A.readHotkeysFromStorage(corruptStore), {});
+
+  // Valid storage round-trip + dedupe.
+  const data = new Map();
+  const memStore = {
+    getItem: (k) => (data.has(k) ? data.get(k) : null),
+    setItem: (k, v) => { data.set(k, v); },
+    removeItem: (k) => { data.delete(k); },
+  };
+  assert.strictEqual(A.writeHotkeysToStorage({ 1: { kind: 'temp', rtKey: 'local:501' }, 2: { kind: 'item', mid: 501 }, 0: { kind: 'item', mid: 999 } }, memStore), true);
+  assert.deepStrictEqual(A.readHotkeysFromStorage(memStore), { 1: { kind: 'item', mid: 501 } });
+  assert.strictEqual(A.writeHotkeysToStorage({}, memStore), true);
+  assert.strictEqual(data.has(A.HOTKEY_STORAGE_KEY), false);
+});
+
 console.log('test_atrium_frontend_unit.js: ' + passed + '/' + passed + ' passed');
