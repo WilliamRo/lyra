@@ -6,6 +6,7 @@ strictly scoped to focusedWidget, and Alt+W / Option+W close shortcut.
 
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -571,6 +572,7 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
           weight: getComputedStyle(b.querySelector('.lw-title')).fontWeight,
           dot: getComputedStyle(b.querySelector('.lw-tl .is-tl-red'), '::before').backgroundColor,
           bd: getComputedStyle(b).borderColor,
+          sh: getComputedStyle(b).boxShadow,
         }};
       }})()""")
       self.assertTrue(foc_style['foc'] and not foc_style['unf'], (theme, foc_style))
@@ -586,11 +588,23 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
           weight: getComputedStyle(b.querySelector('.lw-title')).fontWeight,
           dot: getComputedStyle(b.querySelector('.lw-tl .is-tl-red'), '::before').backgroundColor,
           bd: getComputedStyle(b).borderColor,
+          sh: getComputedStyle(b).boxShadow,
         }};
       }})()""")
       self.assertEqual(unf_style['weight'], '500', (theme, unf_style))
       self.assertEqual(unf_style['dot'], grey_rgb, (theme, unf_style))
       self.assertNotEqual(unf_style['bd'], foc_style['bd'], (theme, foc_style, unf_style))
+      # Task #431: neutral rim plus elevation, no accent ring. An invalid shadow falls back silently, so pin the drawn layers.
+      rim, foc_sh, unf_sh = {
+        'light': ('rgba(31, 35, 40, 0.2)', ['rgba(255, 255, 255, 0.85) 0px 1px 0px 0px inset', 'rgba(32, 33, 36, 0.22) 0px 20px 46px 0px',
+                                            'rgba(32, 33, 36, 0.12) 0px 4px 12px 0px'], ['rgba(32, 33, 36, 0.09) 0px 6px 18px 0px']),
+        'dark': ('rgba(255, 255, 255, 0.22)', ['rgba(255, 255, 255, 0.12) 0px 1px 0px 0px inset', 'rgba(0, 0, 0, 0.72) 0px 22px 54px 0px',
+                                               'rgba(0, 0, 0, 0.48) 0px 4px 14px 0px'], ['rgba(0, 0, 0, 0.34) 0px 6px 20px 0px']),
+      }[theme]
+      drawn = lambda sh: [x for x in re.split(r', (?=rgb)', sh) if not x.startswith('rgba(0, 0, 0, 0) ')]
+      self.assertEqual(foc_style['bd'], rim, theme)
+      self.assertEqual(drawn(foc_style['sh']), foc_sh, theme)
+      self.assertEqual(drawn(unf_style['sh']), unf_sh, theme)
 
       _press(c, 'w', 'KeyW', 87, modifiers=1)
       time.sleep(0.2)
