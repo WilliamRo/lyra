@@ -55,6 +55,7 @@ WIDGET_FRAME_CSP = (
   "frame-ancestors 'self'; require-trusted-types-for 'script'; trusted-types lw-boot default"
 )
 WIDGET_FRAME_PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), display-capture=()"
+WIDGET_FRAME_CONNECTION_ALLOWLIST = '()'
 
 
 OWNER_INDEX_CSP = (
@@ -3008,6 +3009,8 @@ class Handler(BaseHTTPRequestHandler):
     if name == 'widget-frame.html':
       csp, framing = WIDGET_FRAME_CSP, 'SAMEORIGIN'
       extra['Permissions-Policy'] = WIDGET_FRAME_PERMISSIONS_POLICY
+      extra['Connection-Allowlist'] = WIDGET_FRAME_CONNECTION_ALLOWLIST
+      extra['X-DNS-Prefetch-Control'] = 'off'
     if name == 'index.html':
       extra['Vary'] = 'Cookie'
       lazy_entry = static_asset('lazy.js')

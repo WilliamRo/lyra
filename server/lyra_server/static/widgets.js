@@ -1333,6 +1333,10 @@
     }
     if (document.readyState === 'loading') apply(on, document, ['DOMContentLoaded', stripAutofocus, { once: true }]);
     else stripAutofocus();
+    listen(window, 'message', (ev) => {
+      const src = apply(evSource, ev, []);
+      if (src !== up && src !== window) apply(stopNow, ev, []);
+    }, true);
     listen(window, 'message', init, true);
     listen(window, 'resize', schedulePreviewLock);
     listen(window, 'error', (e) => report(e.error || e.message));

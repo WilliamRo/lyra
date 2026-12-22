@@ -13,10 +13,13 @@
   if (origin !== 'null' || parent === window) return;
 
   var apply = Reflect.apply;
+  var createObj = Object.create;
+  var freezeObj = Object.freeze;
   var defineProp = Object.defineProperty;
   var getOwnNames = Object.getOwnPropertyNames;
   var getProto = Object.getPrototypeOf;
   var getOwnDesc = Object.getOwnPropertyDescriptor;
+  var isProtoOf = Object.prototype.isPrototypeOf;
   var exec = RegExp.prototype.exec;
   var TypeErr = TypeError;
   var DOMParserCtor = DOMParser;
@@ -30,10 +33,104 @@
   var docOpen = Document.prototype.open;
   var docWrite = Document.prototype.write;
   var docClose = Document.prototype.close;
+  var origCreateEl = Document.prototype.createElement;
+  var origCreateElNS = Document.prototype.createElementNS;
+  var origSetAttr = Element.prototype.setAttribute;
+  var origSetAttrNS = Element.prototype.setAttributeNS;
+  var origSetAttrNode = Element.prototype.setAttributeNode;
+  var origSetAttrNodeNS = Element.prototype.setAttributeNodeNS;
+  var attrsDesc = getOwnDesc(Element.prototype, 'attributes');
+  var origAttrsGet = attrsDesc && attrsDesc.get;
+  var linkProto = typeof HTMLLinkElement !== 'undefined' && HTMLLinkElement.prototype ? HTMLLinkElement.prototype : null;
+  var scriptProto = typeof HTMLScriptElement !== 'undefined' && HTMLScriptElement.prototype ? HTMLScriptElement.prototype : null;
+  var attrProto = typeof Attr !== 'undefined' && Attr.prototype ? Attr.prototype : null;
+  var attrNameGet = attrProto && (getOwnDesc(attrProto, 'name') || {}).get;
+  var attrLocalGet = attrProto && (getOwnDesc(attrProto, 'localName') || {}).get;
+  var attrValDesc = attrProto ? getOwnDesc(attrProto, 'value') : null;
+  var attrValGet = attrValDesc && attrValDesc.get;
+  var attrValSet = attrValDesc && attrValDesc.set;
+  var attrOwnerGet = attrProto && (getOwnDesc(attrProto, 'ownerElement') || {}).get;
+  var nodeValDesc = getOwnDesc(Node.prototype, 'nodeValue');
+  var nodeValGet = nodeValDesc && nodeValDesc.get;
+  var nodeValSet = nodeValDesc && nodeValDesc.set;
+  var textContentDesc = getOwnDesc(Node.prototype, 'textContent');
+  var textContentGet = textContentDesc && textContentDesc.get;
+  var textContentSet = textContentDesc && textContentDesc.set;
+  var namedMapProto = typeof NamedNodeMap !== 'undefined' && NamedNodeMap.prototype ? NamedNodeMap.prototype : null;
+  var origSetNamedItem = namedMapProto ? namedMapProto.setNamedItem : null;
+  var origSetNamedItemNS = namedMapProto ? namedMapProto.setNamedItemNS : null;
+  var scriptTypeDesc = scriptProto ? getOwnDesc(scriptProto, 'type') : null;
+  var origScriptTypeGet = scriptTypeDesc && scriptTypeDesc.get;
+  var origScriptTypeSet = scriptTypeDesc && scriptTypeDesc.set;
+  var WM = typeof WeakMap === 'function' ? WeakMap : null;
+  var wmGet = WM ? WM.prototype.get : null;
+  var wmSet = WM ? WM.prototype.set : null;
+  var mapOwner = WM ? new WM() : null;
 
   var RTC_NAME = /^(?:webkit|moz)?RTC/i;
-  var CHILD_FRAME = /<(?:[^\s/>]+:)?(?:i?frame|frameset|object|embed|portal|fencedframe)(?=[\s/>]|$)|<!entity\b/i;
-  var FORBIDDEN_SEL = 'iframe,frame,frameset,object,embed,portal,fencedframe,[srcdoc]';
+  var CHILD_FRAME = /<(?:[^\s/>]+:)?(?:i?frame|frameset|object|embed|portal|fencedframe|link)(?=[\s/>]|$)|<!entity\b/i;
+  var SPEC_RULES = /speculationrules/i;
+  var SCRIPT_ENTITY_TYPE = /<script\b[^>]*\btype\s*=\s*[^>]*(?:&#|%)/i;
+  var LINK_TAG = /^link$/i;
+  var LINK_QNAME = /^(?:[^:]*:)?link$/i;
+  var TYPE_ATTR = /^type$/i;
+  var TYPE_ATTR_NS = /^(?:[^:]*:)?type$/i;
+  var FORBIDDEN_SEL = 'iframe,frame,frameset,object,embed,portal,fencedframe,link,[srcdoc],script[type*="speculationrules" i]';
+  var DOC_IO_NAMES = ['open', 'write', 'writeln', 'close'];
+
+  function throwLink() {
+    throw new TypeErr('Blocked <link> in widgets');
+  }
+  function throwSpec() {
+    throw new TypeErr('Blocked speculationrules in widgets');
+  }
+  function blockedDocIO() {
+    throw new TypeErr('Blocked document I/O in widgets');
+  }
+  var docIODesc = createObj(null);
+  docIODesc.value = blockedDocIO;
+  docIODesc.configurable = false;
+  docIODesc.writable = false;
+
+  function lockDocIO(target) {
+    if (!target) return;
+    for (var d = 0; d < DOC_IO_NAMES.length; d++) {
+      try {
+        defineProp(target, DOC_IO_NAMES[d], docIODesc);
+      } catch (_e) {}
+    }
+  }
+  function isLink(el) {
+    return !!(linkProto && el && apply(isProtoOf, linkProto, [el]));
+  }
+  function isScript(el) {
+    return !!(scriptProto && el && apply(isProtoOf, scriptProto, [el]));
+  }
+  function isAttr(node) {
+    return !!(attrProto && node && apply(isProtoOf, attrProto, [node]));
+  }
+  function attrMatchesType(attr) {
+    if (!isAttr(attr)) return false;
+    var ln = attrLocalGet ? apply(attrLocalGet, attr, []) : '';
+    var nm = attrNameGet ? apply(attrNameGet, attr, []) : '';
+    return !!(apply(exec, TYPE_ATTR, ['' + ln]) || apply(exec, TYPE_ATTR_NS, ['' + nm]));
+  }
+  function checkAttrForEl(el, attr) {
+    if (isLink(el)) throwLink();
+    if (!isAttr(attr)) return;
+    if (attrMatchesType(attr)) {
+      var val = attrValGet ? apply(attrValGet, attr, []) : '';
+      if (apply(exec, SPEC_RULES, ['' + val])) {
+        if (!el || isScript(el)) throwSpec();
+      }
+    }
+  }
+  function checkAttrValueMutation(attr, raw) {
+    if (!isAttr(attr)) return;
+    var owner = attrOwnerGet ? apply(attrOwnerGet, attr, []) : null;
+    if (isLink(owner)) throwLink();
+    if (isScript(owner) && attrMatchesType(attr) && apply(exec, SPEC_RULES, ['' + raw])) throwSpec();
+  }
 
   function lockDown(name) {
     try {
@@ -60,6 +157,218 @@
     } catch (_e) {}
   }
 
+  if (linkProto) {
+    var linkStrProps = ['rel', 'href', 'as', 'imageSrcset'];
+    for (var lp = 0; lp < linkStrProps.length; lp++) {
+      try {
+        defineProp(linkProto, linkStrProps[lp], {
+          configurable: false,
+          get: function () { return ''; },
+          set: throwLink
+        });
+      } catch (_e) {}
+    }
+    var emptyRelList = freezeObj({
+      length: 0,
+      value: '',
+      contains: function () { return false; },
+      item: function () { return null; },
+      add: throwLink,
+      remove: throwLink,
+      toggle: throwLink,
+      replace: throwLink,
+      toString: function () { return ''; }
+    });
+    try {
+      defineProp(linkProto, 'relList', {
+        configurable: false,
+        get: function () { return emptyRelList; },
+        set: throwLink
+      });
+    } catch (_e) {}
+  }
+
+  if (scriptProto && origScriptTypeGet && origScriptTypeSet) {
+    try {
+      defineProp(scriptProto, 'type', {
+        configurable: false,
+        get: function () { return apply(origScriptTypeGet, this, []); },
+        set: function (v) {
+          var sv = '' + v;
+          if (apply(exec, SPEC_RULES, [sv])) throwSpec();
+          return apply(origScriptTypeSet, this, [sv]);
+        }
+      });
+    } catch (_e) {}
+  }
+
+  try {
+    defineProp(Document.prototype, 'createElement', {
+      configurable: false,
+      writable: false,
+      value: function createElement(name, opts) {
+        if (arguments.length < 1) return apply(origCreateEl, this, []);
+        var tag = '' + name;
+        if (apply(exec, LINK_TAG, [tag])) throwLink();
+        return arguments.length >= 2 ? apply(origCreateEl, this, [tag, opts]) : apply(origCreateEl, this, [tag]);
+      }
+    });
+  } catch (_e) {}
+
+  try {
+    defineProp(Document.prototype, 'createElementNS', {
+      configurable: false,
+      writable: false,
+      value: function createElementNS(ns, qname, opts) {
+        if (arguments.length < 2) return apply(origCreateElNS, this, arguments);
+        var q = '' + qname;
+        if (apply(exec, LINK_QNAME, [q])) throwLink();
+        return arguments.length >= 3 ? apply(origCreateElNS, this, [ns, q, opts]) : apply(origCreateElNS, this, [ns, q]);
+      }
+    });
+  } catch (_e) {}
+
+  try {
+    defineProp(Element.prototype, 'setAttribute', {
+      configurable: false,
+      writable: false,
+      value: function setAttribute(name, value) {
+        if (isLink(this)) throwLink();
+        if (arguments.length < 2) return apply(origSetAttr, this, arguments);
+        var n = '' + name;
+        var v = '' + value;
+        if (isScript(this) && apply(exec, TYPE_ATTR, [n]) && apply(exec, SPEC_RULES, [v])) throwSpec();
+        return apply(origSetAttr, this, [n, v]);
+      }
+    });
+  } catch (_e) {}
+
+  try {
+    defineProp(Element.prototype, 'setAttributeNS', {
+      configurable: false,
+      writable: false,
+      value: function setAttributeNS(ns, name, value) {
+        if (isLink(this)) throwLink();
+        if (arguments.length < 3) return apply(origSetAttrNS, this, arguments);
+        var n = '' + name;
+        var v = '' + value;
+        if (isScript(this) && apply(exec, TYPE_ATTR_NS, [n]) && apply(exec, SPEC_RULES, [v])) throwSpec();
+        return apply(origSetAttrNS, this, [ns, n, v]);
+      }
+    });
+  } catch (_e) {}
+
+  try {
+    defineProp(Element.prototype, 'setAttributeNode', {
+      configurable: false,
+      writable: false,
+      value: function setAttributeNode(attr) {
+        checkAttrForEl(this, attr);
+        return apply(origSetAttrNode, this, arguments);
+      }
+    });
+  } catch (_e) {}
+
+  try {
+    defineProp(Element.prototype, 'setAttributeNodeNS', {
+      configurable: false,
+      writable: false,
+      value: function setAttributeNodeNS(attr) {
+        checkAttrForEl(this, attr);
+        return apply(origSetAttrNodeNS, this, arguments);
+      }
+    });
+  } catch (_e) {}
+
+  if (origAttrsGet && mapOwner) {
+    try {
+      defineProp(Element.prototype, 'attributes', {
+        configurable: false,
+        get: function attributes() {
+          var map = apply(origAttrsGet, this, []);
+          if (map && (isLink(this) || isScript(this))) apply(wmSet, mapOwner, [map, this]);
+          return map;
+        }
+      });
+    } catch (_e) {}
+  }
+
+  if (namedMapProto && origSetNamedItem) {
+    try {
+      defineProp(namedMapProto, 'setNamedItem', {
+        configurable: false,
+        writable: false,
+        value: function setNamedItem(attr) {
+          var owner = mapOwner ? apply(wmGet, mapOwner, [this]) : null;
+          checkAttrForEl(owner, attr);
+          return apply(origSetNamedItem, this, arguments);
+        }
+      });
+    } catch (_e) {}
+  }
+
+  if (namedMapProto && origSetNamedItemNS) {
+    try {
+      defineProp(namedMapProto, 'setNamedItemNS', {
+        configurable: false,
+        writable: false,
+        value: function setNamedItemNS(attr) {
+          var owner = mapOwner ? apply(wmGet, mapOwner, [this]) : null;
+          checkAttrForEl(owner, attr);
+          return apply(origSetNamedItemNS, this, arguments);
+        }
+      });
+    } catch (_e) {}
+  }
+
+  if (attrProto && attrValGet && attrValSet) {
+    try {
+      defineProp(attrProto, 'value', {
+        configurable: false,
+        get: function () { return apply(attrValGet, this, []); },
+        set: function (v) {
+          var sv = '' + v;
+          checkAttrValueMutation(this, sv);
+          return apply(attrValSet, this, [sv]);
+        }
+      });
+    } catch (_e) {}
+  }
+
+  if (nodeValGet && nodeValSet) {
+    try {
+      defineProp(Node.prototype, 'nodeValue', {
+        configurable: false,
+        get: function () { return apply(nodeValGet, this, []); },
+        set: function (v) {
+          if (isAttr(this)) {
+            var sv = '' + v;
+            checkAttrValueMutation(this, sv);
+            return apply(nodeValSet, this, [sv]);
+          }
+          return apply(nodeValSet, this, [v]);
+        }
+      });
+    } catch (_e) {}
+  }
+
+  if (textContentGet && textContentSet) {
+    try {
+      defineProp(Node.prototype, 'textContent', {
+        configurable: false,
+        get: function () { return apply(textContentGet, this, []); },
+        set: function (v) {
+          if (isAttr(this)) {
+            var sv = '' + v;
+            checkAttrValueMutation(this, sv);
+            return apply(textContentSet, this, [sv]);
+          }
+          return apply(textContentSet, this, [v]);
+        }
+      });
+    } catch (_e) {}
+  }
+
   var bootPolicy = null;
   if (typeof trustedTypes !== 'undefined' && trustedTypes && typeof trustedTypes.createPolicy === 'function') {
     bootPolicy = trustedTypes.createPolicy('lw-boot', {
@@ -71,8 +380,8 @@
           throw new TypeErr('Blocked ' + sink);
         }
         var s = typeof input === 'string' ? input : '' + input;
-        if (apply(exec, CHILD_FRAME, [s])) {
-          throw new TypeErr('Nested frame markup is blocked in widgets');
+        if (apply(exec, CHILD_FRAME, [s]) || apply(exec, SPEC_RULES, [s]) || apply(exec, SCRIPT_ENTITY_TYPE, [s])) {
+          throw new TypeErr('Blocked markup in widgets');
         }
         return s;
       },
@@ -104,7 +413,7 @@
   }
 
   function stripNoscriptIfSuspicious(doc, raw) {
-    if (!apply(exec, CHILD_FRAME, [raw])) return false;
+    if (!apply(exec, CHILD_FRAME, [raw]) && !apply(exec, SPEC_RULES, [raw])) return false;
     var ns = apply(queryAll, doc, ['noscript']);
     var dirty = false;
     for (var n = 0; n < ns.length; n++) {
@@ -133,9 +442,15 @@
     if (ev.source !== parent || !ev.data || ev.data.type !== 'lw:boot' || typeof ev.data.html !== 'string') return;
     removeEventListener('message', boot);
     var safe = sanitizeBootHTML(ev.data.html);
-    apply(docOpen, document, []);
-    apply(docWrite, document, [bootPolicy ? bootPolicy.createHTML(safe) : safe]);
-    apply(docClose, document, []);
+    lockDocIO(Document.prototype);
+    lockDocIO(document);
+    try {
+      apply(docOpen, document, []);
+      apply(docWrite, document, [bootPolicy ? bootPolicy.createHTML(safe) : safe]);
+    } finally {
+      try { apply(docClose, document, []); } catch (_e) {}
+      lockDocIO(document);
+    }
   });
   parent.postMessage({ type: 'lw:shell' }, '*');
 })();

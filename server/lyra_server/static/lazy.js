@@ -84,7 +84,7 @@
     "widget-editor.js": "435c89f1",
     "widget-p2p.js": "fe09f3bc",
     "widgets.css": "311a352e",
-    "widgets.js": "8526ef2a",
+    "widgets.js": "14ba9e20",
     "work-inspector.css": "4670a4c9",
     "work-inspector.js": "11bccc8c",
     "work-pop.css": "5dc6085b",
