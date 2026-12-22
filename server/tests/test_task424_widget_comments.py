@@ -72,7 +72,7 @@ class Task424WidgetCommentsTests(ServerCase):
     return owner, pm, worker, obs, proj, cid
 
   def test_locked_widget_frame_csp_and_capability_and_mcp_enum(self):
-    self.assertEqual(SCHEMA_VERSION, 63)
+    self.assertEqual(SCHEMA_VERSION, 64)
     self.assertEqual(WIDGET_FRAME_CSP, EXPECTED_WIDGET_FRAME_CSP)
     self.assertTrue(self.app.guest_capabilities(shell=True).get('comments_widget_v1'))
     self.assertNotIn('comments_widget_v1', self.app.guest_capabilities(shell=False))
@@ -83,16 +83,17 @@ class Task424WidgetCommentsTests(ServerCase):
     self.assertIn('anchor_section', props)
 
   def test_empty_db_v62_v63_roundtrip_and_populated_migration(self):
-    script = _load_script('downgrade_v62')
+    script, v63 = _load_script('downgrade_v62'), _load_script('downgrade_v63')
     with tempfile.TemporaryDirectory() as tmp:
-      # 1. Empty DB rehearsal: v63 -> v62 -> v63 -> v62 -> v63.
+      # 1. Empty DB rehearsal: current -> v63 -> v62 -> current, twice.
       empty = Path(tmp) / 'empty.sqlite'
       with closing(Database(empty)) as db:
-        self.assertEqual(db._version(), 63)
-        self.assertEqual(db.one('PRAGMA user_version')[0], 63)
-        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '63')
+        self.assertEqual(db._version(), 64)
+        self.assertEqual(db.one('PRAGMA user_version')[0], 64)
+        self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '64')
         self.assertEqual(_comment_indexes(db.conn), {'ix_comment_threads_parent', 'ix_comment_threads_conv'})
       for _ in range(2):
+        self.assertEqual(v63.main([str(empty), '--yes']), 0)
         self.assertEqual(script.main([str(empty), '--dry-run']), 0)
         self.assertEqual(script.main([str(empty), '--yes']), 0)
         with closing(sqlite3.connect(empty)) as raw:
@@ -101,8 +102,8 @@ class Task424WidgetCommentsTests(ServerCase):
           self.assertEqual(_comment_indexes(raw), {'ix_comment_threads_parent', 'ix_comment_threads_conv'})
           self.assertEqual(raw.execute('PRAGMA foreign_key_check').fetchall(), [])
         with closing(Database(empty)) as upgraded:
-          self.assertEqual(upgraded._version(), 63)
-          self.assertEqual(upgraded.one('PRAGMA user_version')[0], 63)
+          self.assertEqual(upgraded._version(), 64)
+          self.assertEqual(upgraded.one('PRAGMA user_version')[0], 64)
           self.assertEqual(_comment_indexes(upgraded.conn), {'ix_comment_threads_parent', 'ix_comment_threads_conv'})
           self.assertEqual(upgraded.all('PRAGMA foreign_key_check'), [])
 
@@ -121,8 +122,8 @@ class Task424WidgetCommentsTests(ServerCase):
           self.app.db.conn.backup(dest)
       as_v62(mig)
       with closing(Database(mig)) as db:
-        self.assertEqual(db._version(), 63)
-        self.assertEqual(db.one('PRAGMA user_version')[0], 63)
+        self.assertEqual(db._version(), 64)
+        self.assertEqual(db.one('PRAGMA user_version')[0], 64)
         self.assertEqual(_comment_indexes(db.conn), {'ix_comment_threads_parent', 'ix_comment_threads_conv'})
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.one('PRAGMA integrity_check')[0], 'ok')
@@ -145,6 +146,7 @@ class Task424WidgetCommentsTests(ServerCase):
       with closing(sqlite3.connect(pop)) as dest:
         with self.app.db.lock:
           self.app.db.conn.backup(dest)
+      self.assertEqual(v63.main([str(pop), '--yes']), 0)
       self.assertEqual(script.main([str(pop), '--dry-run']), 0)
       self.assertEqual(script.main([str(pop), '--yes']), 2)
       exp = Path(tmp) / 'export_v63.json'
@@ -164,8 +166,8 @@ class Task424WidgetCommentsTests(ServerCase):
         self.assertEqual(raw.execute('SELECT COUNT(*) FROM comment_thread_participants WHERE thread_id=?', (w_tid,)).fetchone()[0], 1)
         self.assertEqual(raw.execute('SELECT COUNT(*) FROM messages WHERE comment_thread_id=?', (w_tid,)).fetchone()[0], 1)
       with closing(Database(pop)) as reup:
-        self.assertEqual(reup._version(), 63)
-        self.assertEqual(reup.one('PRAGMA user_version')[0], 63)
+        self.assertEqual(reup._version(), 64)
+        self.assertEqual(reup.one('PRAGMA user_version')[0], 64)
         self.assertEqual(_comment_indexes(reup.conn), {'ix_comment_threads_parent', 'ix_comment_threads_conv'})
         self.assertEqual(reup.all('PRAGMA foreign_key_check'), [])
 

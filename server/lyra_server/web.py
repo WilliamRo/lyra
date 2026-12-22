@@ -1921,6 +1921,11 @@ def h_widget_patch(ctx, mid):
   return ctx.app.patch_widget(ctx.principal, int(mid), data)
 
 
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/code', EITHER)
+def h_widget_code(ctx, mid):
+  return ctx.app.widget_code(ctx.principal, int(mid), ctx.body(unique_fields=True))
+
+
 @route('PUT', r'/api/v1/messages/(\d{1,19})/widget/name', EITHER)
 def h_widget_rename(ctx, mid):
   return ctx.app.rename_widget(ctx.principal, int(mid), ctx.body(unique_fields=True))
@@ -3335,7 +3340,7 @@ class Handler(BaseHTTPRequestHandler):
             cache = 'private, max-age=3600, immutable' if immutable else 'private, no-store'
             self._json(ctx.response_status, out, ctx.cookie_out, {'Vary': 'Cookie, Authorization'}, cache=cache)
           elif fn in (h_widget_state, h_widget_chat_list, h_widget_audit, h_widget_collaborators_get,
-                        h_widget_media_list, h_widget_rename, h_widget_lease_acquire,
+                        h_widget_media_list, h_widget_code, h_widget_rename, h_widget_lease_acquire,
                         h_widget_lease_release, h_widget_reopen, h_conv_widgets_list, h_widgets_search,
                         h_widget_bot_issue, h_widget_bot_get,
                         h_widget_audio_assets_list, h_widget_audio_asset_register,

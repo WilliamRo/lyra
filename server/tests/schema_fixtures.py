@@ -3,7 +3,23 @@ from contextlib import closing
 import sqlite3
 
 
+def as_v63(path):
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '64':
+      raise AssertionError('fixture must be schema 64')
+    if c.execute('SELECT 1 FROM widget_code_audit LIMIT 1').fetchone():
+      raise AssertionError('unexpected v64 shared widget code')
+    c.execute('BEGIN')
+    c.execute('DROP TRIGGER widget_code_msg_cancelled')
+    c.execute('DROP TABLE widget_code_audit')
+    c.execute('DROP TABLE widget_code_links')
+    c.execute('DROP TABLE widget_code_groups')
+    c.execute("UPDATE meta SET value='63' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=63')
+
+
 def as_v62(path):
+  as_v63(path)
   with closing(sqlite3.connect(path, isolation_level=None)) as c:
     c.execute('PRAGMA temp_store=MEMORY')
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '63':

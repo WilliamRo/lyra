@@ -938,11 +938,11 @@ class McpPhase1Tests(unittest.TestCase):
       'get_me', 'list_teammates', 'get_task_timeline', 'add_task_event', 'update_task',
       'read_attachment', 'upload_attachment', 'update_avatar',
       'widget_send', 'widget_state', 'widget_collaborators', 'widget_bot', 'widget_audit', 'widget_action', 'widget_reject', 'widget_chat_list', 'widget_chat_send',
-      'widget_rename', 'widget_list', 'widget_search',
+      'widget_rename', 'widget_list', 'widget_search', 'widget_code',
       'atrium',
     }
-    self.assertEqual(len(expected_tools), 61)
-    self.assertEqual(len(d_tl['result']['tools']), 61)
+    self.assertEqual(len(expected_tools), 62)
+    self.assertEqual(len(d_tl['result']['tools']), 62)
     self.assertEqual(set(tools_by_name), expected_tools)
     for tname, tdef in tools_by_name.items():
       self.assertIs(tdef['inputSchema']['additionalProperties'], False, tname)
@@ -1618,7 +1618,7 @@ class McpPhase1Tests(unittest.TestCase):
   def test_v28_to_v29_migration_and_backup_allowlist(self):
     for tbl in ('oauth_clients', 'oauth_pending_authorizations', 'oauth_auth_codes', 'oauth_refresh_tokens'):
       self.assertIn(tbl, backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 63)
+    self.assertEqual(SCHEMA_VERSION, 64)
 
     data_dir = Path(tmpdir())
     self.addCleanup(shutil.rmtree, data_dir, True)

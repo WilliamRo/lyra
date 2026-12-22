@@ -1368,6 +1368,24 @@ class WidgetCommandTests(Base):
         api.widget_state(9, dict(expected_rev=1, html='v2', upload_id=10))
       request.assert_not_called()
 
+  def test_linked_widget_code(self):
+    call = self.command('widget-send', '--conversation 4 --link 9 --controller-principal-id 3 --client-msg-id k')
+    self.assertEqual(call.args, ('POST', '/api/v1/conversations/4/widgets',
+                                 dict(link_widget_message_id=9, controller_principal_id=3, client_msg_id='k')))
+    call = self.command('widget-state', '--message 9 --expected-rev 5 --upload-id 17 --code-scope this')
+    self.assertEqual(call.args[2], dict(expected_rev=5, upload_id=17, code_scope='this'))
+    for op in ('detach', 'detach_all', 'sync'):
+      call = self.command('widget-code', f'--message 9 --op {op}')
+      self.assertEqual((call.args, call.kwargs), (('POST', '/api/v1/messages/9/widget/code', {'op': op}), {'retries': 0}))
+    api = client.Client('http://127.0.0.1')
+    with contextlib.redirect_stderr(io.StringIO()), patch.object(lyra_link, '_client', return_value=api), \
+         patch.object(api, 'request') as request, patch.object(sys, 'stdin', io.StringIO('{"html":"v2"}')):
+      self.assertEqual(lyra_link.main(['widget-send', 'writer', '--conversation', '4', '--link', '9', '--stdin']), 1)
+      self.assertEqual(lyra_link.main(['widget-state', 'writer', '--message', '9', '--mine', '--code-scope', 'this']), 1)
+      with self.assertRaises(SystemExit):
+        lyra_link.main(['widget-code', 'writer', '--message', '9', '--op', 'merge'])
+      request.assert_not_called()
+
   def test_submit_and_reject(self):
     call = self.command('widget-action', '--message 9 --expected-rev 4 --action save --client-action-id x --stdin', {'n': 2})
     self.assertEqual(call.args, ('POST', '/api/v1/messages/9/widget/actions',

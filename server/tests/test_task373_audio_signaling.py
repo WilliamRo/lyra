@@ -162,7 +162,7 @@ class WidgetAudioSignalingTests(_GuestFederationBase):
 
   # 1. Schema v54 migration + backup/restore round-trip
   def test_schema_v54_migration_and_backup_roundtrip(self):
-    self.assertEqual(SCHEMA_VERSION, 63)
+    self.assertEqual(SCHEMA_VERSION, 64)
     self.assertIn('widget_audio_assets', backup.TABLES)
     issued = self.issue_bot()
     bot = self.bot_client(issued['token'])
@@ -174,8 +174,8 @@ class WidgetAudioSignalingTests(_GuestFederationBase):
         pass
       as_v53(v53_db)
       with closing(Database(v53_db)) as upgraded:
-        self.assertEqual(upgraded._version(), 63)
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 63)
+        self.assertEqual(upgraded._version(), 64)
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 64)
         self.assertEqual(upgraded.all('PRAGMA foreign_key_check'), [])
       snap, copy = d / 'snap.sqlite', d / 'copy.sqlite'
       counts = backup.backup(self.settings.db_path, snap)['rows']

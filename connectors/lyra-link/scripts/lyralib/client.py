@@ -677,6 +677,9 @@ class Client:
       raise ValueError('provide only one bundle source')
     return self.request('PATCH', path, patch, retries=0)
 
+  def widget_code(self, mid, op):
+    return self.request('POST', f'/api/v1/messages/{int(mid)}/widget/code', {'op': op}, retries=0)
+
   def widget_action(self, mid, data):
     return self.request('POST', f'/api/v1/messages/{int(mid)}/widget/actions', data, retries=0)
 

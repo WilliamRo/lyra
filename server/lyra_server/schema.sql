@@ -1737,3 +1737,60 @@ CREATE TRIGGER IF NOT EXISTS widget_lifecycle_audit_immutable BEFORE UPDATE ON w
   SELECT RAISE(ABORT, 'widget_lifecycle_audit is immutable');
 END;
 -- Widget edit reopen v61 end
+
+-- Shared widget code v64 begin
+-- Every linked widget keeps its own widget_states row (code, rev, state). These tables only record which rows
+-- follow the same code. widget_code_audit rows without hashes record shared images rather than code. A new copy's
+-- link row keeps the exact source_message_id for client_msg_id retries, even after a detach or a deleted source.
+CREATE TABLE IF NOT EXISTS widget_code_groups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  mode TEXT NOT NULL CHECK (mode IN ('static','live')),
+  lead_message_id INTEGER UNIQUE REFERENCES widget_states(message_id) ON DELETE SET NULL,
+  bundle_sha256 TEXT NOT NULL REFERENCES widget_bundles(sha256),
+  code_rev INTEGER NOT NULL DEFAULT 1 CHECK (code_rev >= 1),
+  created_by INTEGER NOT NULL REFERENCES principals(id),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_widget_code_groups_bundle ON widget_code_groups(bundle_sha256);
+
+CREATE TABLE IF NOT EXISTS widget_code_links (
+  message_id INTEGER PRIMARY KEY REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  code_group_id INTEGER NOT NULL REFERENCES widget_code_groups(id) ON DELETE CASCADE,
+  linked_by INTEGER NOT NULL REFERENCES principals(id),
+  linked_at REAL NOT NULL,
+  media_customized INTEGER NOT NULL DEFAULT 0 CHECK (media_customized IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS ix_widget_code_links_group ON widget_code_links(code_group_id, message_id);
+
+CREATE TABLE IF NOT EXISTS widget_code_audit (
+  id INTEGER PRIMARY KEY,
+  code_group_id INTEGER NOT NULL,
+  message_id INTEGER REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  source_message_id INTEGER,
+  event_kind TEXT NOT NULL CHECK (event_kind IN ('link','publish','update','sync','detach')),
+  actor_principal_id INTEGER NOT NULL REFERENCES principals(id),
+  rev INTEGER,
+  code_rev INTEGER NOT NULL,
+  before_sha256 TEXT,
+  after_sha256 TEXT,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_widget_code_audit_msg ON widget_code_audit(message_id, id);
+CREATE TRIGGER IF NOT EXISTS widget_code_audit_immutable BEFORE UPDATE ON widget_code_audit BEGIN
+  SELECT RAISE(ABORT, 'widget_code_audit is immutable');
+END;
+
+-- A group with fewer than two widgets shares nothing. Dropping it lets its bundle be collected.
+CREATE TRIGGER IF NOT EXISTS widget_code_link_removed AFTER DELETE ON widget_code_links
+WHEN (SELECT COUNT(*) FROM widget_code_links WHERE code_group_id = OLD.code_group_id) <= 1
+BEGIN
+  DELETE FROM widget_code_groups WHERE id = OLD.code_group_id;
+END;
+CREATE TRIGGER IF NOT EXISTS widget_code_msg_cancelled AFTER UPDATE OF state ON messages
+WHEN NEW.state = 'cancelled'
+BEGIN
+  UPDATE widget_code_groups SET lead_message_id = NULL WHERE lead_message_id = NEW.id;
+  DELETE FROM widget_code_links WHERE message_id = NEW.id;
+END;
+-- Shared widget code v64 end

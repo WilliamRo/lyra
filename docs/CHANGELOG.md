@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Widgets that share code (Task #433 Part 1, schema 64, server, MCP and CLI).** A widget can be linked into other
+  chats. Every copy has its own state, chat, bot and images, and follows code updates from people who can edit the
+  original. A code edit can also change one copy only, which stops sharing it. Other chats never learn who edited,
+  or where else the widget is used. `scripts/downgrade_v63.py` turns every copy back into an ordinary widget.
+
 - **Senator and Consul DM read access notices (Task #378, A2).** Home person-to-person and agent-to-guest
   chats show a short notice, before the first send too, that this org's Senators and Consuls can read past and
   future messages and sent files. The DM composer hint now reads "Agents can't join this chat", and the Remote MCP

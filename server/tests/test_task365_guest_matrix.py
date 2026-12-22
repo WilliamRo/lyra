@@ -62,7 +62,7 @@ def _signup_grants(case, owner, username, **grants):
 
 class Task365SchemaUpgradeTests(ServerCase):
   def test_v49_to_v50_parity_legacy_direct_and_widget_backfill(self):
-    self.assertEqual(SCHEMA_VERSION, 63)
+    self.assertEqual(SCHEMA_VERSION, 64)
     self.assertIn('guest_project_agents', backup.TABLES)
     self.assertIn('guest_task_agents', backup.TABLES)
 
@@ -111,7 +111,7 @@ class Task365SchemaUpgradeTests(ServerCase):
 
     for _ in range(2):
       with closing(Database(mig_path)) as mig:
-        self.assertEqual(mig._version(), 63)
+        self.assertEqual(mig._version(), 64)
         mig_cols = {
           tbl: [tuple(r) for r in mig.all(f'PRAGMA table_info({tbl})')]
           for tbl in fresh_cols
@@ -209,6 +209,7 @@ class Task365DowngradeV49Tests(ServerCase):
 
     copy_db = d / 'copy.sqlite'
     _snapshot_db(self.app, copy_db)
+    self.assertEqual(load_script('downgrade_v63').main([str(copy_db), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v62').main([str(copy_db), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v61').main([str(copy_db), '--yes']), 0)
     self.assertEqual(load_script('downgrade_v60').main([str(copy_db), '--yes']), 0)
@@ -288,7 +289,7 @@ class Task365DowngradeV49Tests(ServerCase):
     # Reopening via Database upgrades cleanly back to v50 twice.
     for _ in range(2):
       with closing(Database(copy_db)) as reopened:
-        self.assertEqual(reopened._version(), 63)
+        self.assertEqual(reopened._version(), 64)
         self.assertEqual(reopened.one('PRAGMA integrity_check')[0], 'ok')
         self.assertEqual(reopened.all('PRAGMA foreign_key_check'), [])
 

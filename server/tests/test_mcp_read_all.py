@@ -32,7 +32,7 @@ PNG_1X1 = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlE
 # keep their member/own scope whatever the flag says. A new tool must be added here deliberately.
 TOOL_SCOPE = {
   'widget_state': 'read_all', 'widget_audit': 'read_all', 'widget_collaborators': 'own', 'widget_bot': 'own', 'widget_chat_list': 'read_all', 'widget_send': 'own',
-  'widget_rename': 'own', 'widget_list': 'read_all', 'widget_search': 'read_all',
+  'widget_rename': 'own', 'widget_code': 'own', 'widget_list': 'read_all', 'widget_search': 'read_all',
   'widget_action': 'own', 'widget_reject': 'own', 'widget_chat_send': 'own',
   'atrium': 'own',
   'list_skills': 'read_all', 'get_skill': 'read_all', 'propose_skill': 'own', 'edit_skill': 'own',
@@ -165,7 +165,7 @@ class McpReadAllTests(unittest.TestCase):
   # --- tests -----------------------------------------------------------------
 
   def test_all_56_tools_are_classified(self):
-    self.assertEqual(len(_HANDLERS), 61)
+    self.assertEqual(len(_HANDLERS), 62)
     self.assertEqual(set(TOOL_SCOPE), set(_HANDLERS))
 
   def test_memory_delta_member_scope_project_ack_and_behind_only_hints(self):
@@ -249,7 +249,7 @@ class McpReadAllTests(unittest.TestCase):
     self.assertNotIn('memory_sync_hint', self._ok('get_pending_messages'))
 
   def test_schema_v33_migration_and_backup_allowlist(self):
-    self.assertEqual(SCHEMA_VERSION, 63)
+    self.assertEqual(SCHEMA_VERSION, 64)
     self.assertIn('mcp_read_all_audit', backup.TABLES)
     cols = {r[1] for r in self.app.db.conn.execute('PRAGMA table_info(principals)')}
     self.assertTrue({'mcp_read_all', 'mcp_read_all_granted_at', 'mcp_read_all_granted_by'} <= cols)
@@ -264,7 +264,7 @@ class McpReadAllTests(unittest.TestCase):
     conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '63')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '64')
       self.assertIsNotNone(db.one("SELECT name FROM sqlite_master WHERE name='mcp_read_all_audit'"))
     finally:
       db.close()
@@ -373,6 +373,7 @@ class McpReadAllTests(unittest.TestCase):
       'widget_reject': dict(message_id=mid, action_id=1, reason='test'),
       'widget_chat_send': dict(message_id=mid, body='own-chat'),
       'widget_rename': dict(message_id=mid, name='SenatorProbeName'),
+      'widget_code': dict(message_id=mid, op='detach'),
       'atrium': dict(op='apply', expected_rev=0, ops=[dict(op='pin', widget_message_id=mid)]),
       'propose_skill': {**project, **fields, 'slug': 'own-guide'},
       'edit_skill': {**target, 'title': 'Own title'},

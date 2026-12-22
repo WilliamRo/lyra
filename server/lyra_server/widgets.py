@@ -50,7 +50,7 @@ RECEIPT = ('id', 'widget_message_id', 'action_message_id', 'action', 'status', '
 BOT_SCOPES = ('read_state', 'write_public', 'write_private', 'checkpoint', 'consume_actions',
               'widget_chat', 'wake_agents', 'escalate_actions', 'audio_source')
 BOT_SCOPE_COLS = tuple('scope_' + s for s in BOT_SCOPES)
-BOT_FORBIDDEN_FIELDS = frozenset(('html', 'upload_id', 'bundle_sha256', 'ended', 'allow_guest_audio',
+BOT_FORBIDDEN_FIELDS = frozenset(('html', 'upload_id', 'code_scope', 'bundle_sha256', 'ended', 'allow_guest_audio',
                                   'media_attachment_ids'))
 BOT_WAKE_REASONS = frozenset(('your_turn', 'input_needed', 'state_changed'))
 BOT_DEFAULT_TTL = 4 * 3600
@@ -1056,7 +1056,8 @@ class WidgetsMixin:
               (now, now - 60))
     for row in c.execute('SELECT sha256 FROM widget_bundles b WHERE created_at<=? '
                          'AND NOT EXISTS (SELECT 1 FROM widget_uploads WHERE sha256=b.sha256) '
-                         'AND NOT EXISTS (SELECT 1 FROM widget_states WHERE bundle_sha256=b.sha256) LIMIT 100',
+                         'AND NOT EXISTS (SELECT 1 FROM widget_states WHERE bundle_sha256=b.sha256) '
+                         'AND NOT EXISTS (SELECT 1 FROM widget_code_groups WHERE bundle_sha256=b.sha256) LIMIT 100',
                          (now - DAY,)).fetchall():
       (self.settings.attachments_path / bundle_path(row[0])).unlink(missing_ok=True)
       c.execute('DELETE FROM widget_bundles WHERE sha256=?', (row[0],))
@@ -1122,6 +1123,8 @@ class WidgetsMixin:
           (mid,),
         ).fetchone()[0])
         out['my_last_action'] = rec
+      if can_code:
+        out['shared_code'] = self._shared_code_view(c, actor, w, include_all=include_all)
       return out
 
   def _chat_page(self, c, actor, w, after_id, limit):
@@ -1541,6 +1544,8 @@ class WidgetsMixin:
       raise ApiError(410, 'attachment_gone', 'No longer available') from None
 
   def send_widget(self, actor, cid, data, *, source=None):
+    if isinstance(data, dict) and 'link_widget_message_id' in data:
+      return self._link_widget(actor, cid, data, source=source)
     _fields(data, 'upload_id html mode title summary height_hint body controller_principal_id public '
                   'private_states client_msg_id quiet_actions allow_collab_with_bot media_attachment_ids')
     media_ids = (
@@ -1591,13 +1596,15 @@ class WidgetsMixin:
       now = self.now()
       if key:
         dup = c.execute('SELECT m.id,m.conversation_id,m.body,w.mode,w.controller_principal_id,w.rev,'
-                        'w.title,w.height_hint,w.public_json,u.id AS uid,u.sha256 '
+                        'w.title,w.height_hint,w.public_json,u.id AS uid,u.sha256,'
+                        "EXISTS (SELECT 1 FROM widget_code_audit a WHERE a.message_id=m.id AND a.event_kind='link' "
+                        'AND a.before_sha256 IS NULL) AS was_linked '
                         'FROM messages m LEFT JOIN widget_states w ON w.message_id=m.id '
                         'LEFT JOIN widget_uploads u ON u.bound_message_id=m.id '
                         'WHERE sender_id=? AND client_msg_id=?', (actor['id'], key)).fetchone()
         if dup:
           if (dup['conversation_id'] != cid or dup['mode'] != mode or dup['controller_principal_id'] != ctrl
-              or dup['height_hint'] != height):
+              or dup['height_hint'] != height or dup['was_linked']):
             raise ApiError(409, 'client_msg_id_conflict')
           # The bundle, like the summary and state, can change after publication.
           if dup['rev'] == 1:
@@ -2252,7 +2259,8 @@ class WidgetsMixin:
       more = len(rows) > limit
       return dict(entries=mask.project(entries) if mask else entries, has_more=more,
                   next_before_id=entries[-1]['id'] if more else None,
-                  lifecycle_events=mask.project(lifecycle_events) if mask else lifecycle_events)
+                  lifecycle_events=mask.project(lifecycle_events) if mask else lifecycle_events,
+                  code_events=self._code_events(c, actor, w, person))
 
   def patch_widget(self, actor, mid, data):
     bot_revoked = False
@@ -2261,7 +2269,7 @@ class WidgetsMixin:
     woke_controller = False
     lease_released = False
     static_event = None
-    with self.db.tx() as c:
+    with self._cloned_files() as files, self.db.tx() as c:
       w = self._widget(c, actor, mid)
       if not isinstance(data, dict):
         raise ApiError(422, 'bad_widget_patch')
@@ -2271,7 +2279,7 @@ class WidgetsMixin:
           raise ApiError(403, 'not_collaborator')
         if LIVE_ONLY_FIELDS.intersection(data):
           raise ApiError(400, 'static_widget')
-        _fields(data, 'expected_rev title summary html upload_id lease_token')
+        _fields(data, 'expected_rev title summary html upload_id code_scope lease_token')
         if type(data.get('expected_rev')) is not int:
           raise ApiError(422, 'bad_expected_rev')
         if data['expected_rev'] != w['rev']:
@@ -2304,6 +2312,7 @@ class WidgetsMixin:
         elif 'upload_id' in data:
           uid = _id(data['upload_id'])
           sha = self._pending_widget_sha(c, actor, cid, uid, now)
+        link, plan = self._plan_code_edit(c, actor, w, data, sha)
         title = _text(data.get('title', w['title']), 100, 'title')
         summary = _text(data.get('summary', w['summary']), 500, 'summary')
         before, after = {}, {}
@@ -2349,11 +2358,12 @@ class WidgetsMixin:
                      allow_guest_audio=False, bot_event_seq=0,
                      media_ids=self._widget_media_ids(c, mid))
         self.events.append(c, 'widget', **event)
+        self._finish_code_edit(c, actor, w, link, plan, sha, rev, now, files, media_sent=False, media_changed=False)
         static_event = event
     if static_event is not None:
       self.events.notify()
       return static_event
-    with self.db.tx() as c:
+    with self._cloned_files() as files, self.db.tx() as c:
       w = self._widget(c, actor, mid)
       if 'allow_guest_audio' in data and actor['kind'] != 'owner':
         raise ApiError(403, 'owner_only', 'only the Owner may change allow_guest_audio')
@@ -2362,7 +2372,7 @@ class WidgetsMixin:
       if controller:
         self._widget_access(c, actor, w['conversation_id'], post=True)
         _fields(data, 'expected_rev public summary title ended private_states ack_actions reject_actions '
-                      'upload_id html chat allow_collab_with_bot media_attachment_ids lease_token')
+                      'upload_id html code_scope chat allow_collab_with_bot media_attachment_ids lease_token')
       else:
         if not (can_state or can_code):
           raise ApiError(403, 'not_collaborator')
@@ -2371,13 +2381,13 @@ class WidgetsMixin:
         if actor['kind'] != 'owner':
           forbidden_set.add('media_attachment_ids')
         if not can_code:
-          forbidden_set.update(('html', 'upload_id'))
+          forbidden_set.update(('html', 'upload_id', 'code_scope'))
         forbidden = sorted(forbidden_set.intersection(data))
         if forbidden:
           raise ApiError(403, 'collaborator_field_forbidden', fields=forbidden)
         allowed_fields = (
           'expected_rev public summary title chat lease_token'
-          + (' html upload_id' if can_code else '')
+          + (' html upload_id code_scope' if can_code else '')
           + (' allow_guest_audio media_attachment_ids' if actor['kind'] == 'owner' else '')
         )
         _fields(data, allowed_fields)
@@ -2436,6 +2446,7 @@ class WidgetsMixin:
       elif 'upload_id' in data:
         uid = _id(data['upload_id'])
         sha = self._pending_widget_sha(c, actor, cid, uid, now)
+      link, plan = self._plan_code_edit(c, actor, w, data, sha)
       new_bundle = ('html' in data) or ('upload_id' in data)
       new_author_id = w['author_principal_id']
       is_guest_author = (w['au_kind'] == 'guest')
@@ -2577,6 +2588,12 @@ class WidgetsMixin:
                    media_ids=new_media_ids,
                    **_quiet_count_fields(c, w))
       self.events.append(c, 'widget', **event)
+      copy_bot_stopped, copy_controller_woken = self._finish_code_edit(
+        c, actor, w, link, plan, sha, rev, now, files,
+        media_sent='media_attachment_ids' in data, media_changed=new_media_ids != old_media_ids,
+      )
+      bot_revoked = bot_revoked or copy_bot_stopped
+      woke_controller = woke_controller or copy_controller_woken
     if ended:
       self._drop_audio_sessions_for_widget(mid, reason='widget_ended')
     elif allow_guest_audio_disabled:

@@ -525,6 +525,52 @@ Each conversation can have up to **20** pinned top-level messages (`pinned_messa
 
 `GET /api/v1/conversations/{id}/messages` includes `pins`, `pin_limit` (`20`), and `can_pin` so initial conversation loads render pinned chrome immediately. Pin and unpin mutations emit a scoped `pin` stream event (`{action, conversation_id, message_id}`) filtered by guest conversation grants and `human_dm` membership.
 
+## Widgets that share code (schema v64, Task #433)
+
+A widget can be used in several chats at once. Each copy is its own widget message with its own state, chat, actions, bot, audio, comments, images and Atrium pin. Only the code is shared, so new code must accept the older state each chat already has.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| POST | `/api/v1/conversations/{cid}/widgets` | Send `{link_widget_message_id}` instead of `html` or `upload_id` to add a copy. Needs code-edit rights on that widget and post access in `cid`; if the widget already shares its code, also the right to update every copy. The mode comes from the original. `title`, `height_hint` and `quiet_actions` default to it. `summary` defaults to the original's for a static widget and to the copy's title for a live one, because a live summary describes the state in the original's chat. If the original's title holds state too, pass a `title`. `body`, `controller_principal_id`, `allow_collab_with_bot` and `client_msg_id` work as usual. `public`, `private_states` and `media_attachment_ids` are refused: a copy starts empty, with its own copies of the original's images. |
+| PATCH | `/api/v1/messages/{mid}/widget` | New code on a shared widget takes `code_scope`: `"shared"` (default) updates every active copy, `"this"` stops sharing this copy and changes only it. Needs `html` or `upload_id`. |
+| POST | `/api/v1/messages/{mid}/widget/code` | `{op: "detach" \| "detach_all" \| "sync"}`. Returns `{message_id, op, changed, rev, bundle_sha256, media_ids, shared_code}`. |
+
+MCP has the same fields on `widget_send` and `widget_state`, plus the `widget_code` tool. Guests, joined orgs and widget bots cannot link or manage shared code, and code a Guest wrote cannot be linked.
+
+- **Who can update every copy.** Someone with code-edit rights on the edited copy who is also the Owner or can edit the original's code. If the original was deleted, ended or detached, they need code-edit rights on every active copy. An original in an archived project still counts, so only the Owner can update until it is unarchived. `detach` and `sync` need code-edit rights on that copy; `detach_all` needs the right to update every copy.
+- **Active copies** are not ended and sit in a writable chat. Each one gets the new `bundle_sha256`, a new `rev` and its own `widget` event, and a running bot stops there. Its author, title, summary and state stay. A stopped bot's controller is woken; other controllers are not. If the editor is not in that chat, the last editor stays as it was and the wake comes from Lyra.
+- **Frozen copies** (ended or archived) keep their code. Reopening or unarchiving one changes nothing in it. If the shared code moved on, it reports `behind: true`: state edits work, code edits return `409 shared_code_behind`, and `sync` brings it up to date. It is active again, so the next shared code update reaches it as well.
+- **Images.** `media_attachment_ids` sent with a shared code update also go to active copies whose images were not changed in their own chat, as new attachments with new ids. Widgets should therefore find images by position in `media`. An image change without new code stays in its chat. To share images without a code change, resend the same `html` with `code_scope: "shared"`.
+- A group ends when fewer than two widgets are left in it.
+
+`GET /messages/{mid}/widget` adds `shared_code` for people who can edit the widget's code, and leaves the key out for everyone else. It is `null` when the code is not shared:
+
+```json
+{"code_rev": 3, "is_original": false, "behind": false, "media_customized": false, "can_update_shared": false,
+ "chats": [{"message_id": 812, "conversation_id": 44, "conversation_kind": "project", "conversation_title": "Lab",
+            "is_original": true, "active": true, "behind": false}],
+ "hidden_copies": true}
+```
+
+`chats` lists the other copies in chats the caller can read. `hidden_copies` says whether there are more; their number, chats and members are never given. `conversation_title` is null for direct chats.
+
+`GET /messages/{mid}/widget/audit` adds `code_events`, newest first: `{id, message_id, rev, event_kind, change, actor, created_at}`. `event_kind` is `link`, `publish`, `update`, `sync` or `detach` (people who cannot edit the code see only `update` and `sync`) and `change` is `code` or `images`. A null `actor` is someone outside this chat: show "Code updated from the original".
+
+| Error | Meaning |
+| --- | --- |
+| `403 widget_link_forbidden` | Guests and joined orgs cannot link widgets. |
+| `403 code_edit_forbidden` | No code-edit rights on the widget. |
+| `403 shared_code_forbidden` | The caller cannot update every copy, so cannot link onward from one either. Use `code_scope: "this"`, or detach first. |
+| `409 guest_code_not_linkable` | A Guest wrote the current code. |
+| `409 shared_code_behind` | Sync this copy first. |
+| `409 shared_code_limit` | The code is already in 20 active widgets. |
+| `409 code_not_shared` | The widget has no other copies. |
+| `409 widget_ended` | The widget has ended. |
+| `422 bad_code_scope` | `code_scope` is not `shared` or `this`, or came without new code. |
+| `429 widget_link_rate` | More than 5 links in a minute. |
+
+`scripts/downgrade_v63.py` returns to schema 63. Every copy keeps its current code and becomes an ordinary widget. Sharing records need `--force --export <path>`.
+
 ## Fast CI reports (schema v37, Task #262)
 
 A runner on a build host reports each push's checks here. The server only stores and shows them: a report posts no chat

@@ -285,8 +285,13 @@ _WIDGET_CONTENT = {
 _CHAT_LINE = {'type': 'string', 'minLength': 1, 'maxLength': 300}
 _REASON = {'type': 'string', 'maxLength': 240}
 _WIDGET_TOOLS = (
-  _tool_schema('widget_send', 'Publish an HTML widget with either html or upload_id. Live widgets need an agent controller.',
-               ('conversation_id', 'mode', 'title', 'summary'), conversation_id=_pos_int_schema(),
+  _tool_schema('widget_send', 'Publish an HTML widget with either html or upload_id; mode, title and summary are then '
+               'required. Or use link_widget_message_id to put an existing widget in another conversation: the copy keeps '
+               'the mode, code and images, starts with empty state, and follows later code updates. '
+               'Live widgets need an agent controller.',
+               ('conversation_id',), conversation_id=_pos_int_schema(),
+               link_widget_message_id={**_pos_int_schema(), 'description': 'Widget whose code you can edit. Replaces html '
+                                       'and upload_id; public, private_states and media_attachment_ids are not accepted.'},
                mode={'type': 'string', 'enum': ['live', 'static']}, height_hint={'type': 'integer', 'minimum': 96, 'maximum': 640},
                body={'type': 'string'}, controller_principal_id=_pos_int_schema(), client_msg_id={'type': 'string'},
                quiet_actions={'type': 'boolean'}, allow_collab_with_bot={'type': 'boolean'},
@@ -296,7 +301,15 @@ _WIDGET_TOOLS = (
                ack_actions={'type': 'array', 'items': _pos_int_schema()},
                reject_actions={'type': 'array', 'items': {'type': 'object', 'required': ['id', 'reason'],
                                'properties': {'id': _pos_int_schema(), 'reason': _REASON}, 'additionalProperties': False}},
-               ended={'type': 'boolean'}, allow_collab_with_bot={'type': 'boolean'}, chat=_CHAT_LINE, **_WIDGET_CONTENT),
+               ended={'type': 'boolean'}, allow_collab_with_bot={'type': 'boolean'}, chat=_CHAT_LINE,
+               code_scope={'type': 'string', 'enum': ['shared', 'this'],
+                           'description': 'For html or upload_id on a widget that shares its code: shared (default) updates '
+                                          'every active copy, this stops sharing and changes only this widget.'},
+               **_WIDGET_CONTENT),
+  _tool_schema('widget_code', 'Manage a widget whose code is used in several conversations: detach stops sharing this '
+               'copy, detach_all stops sharing every copy, sync brings a copy that fell behind to the current code.',
+               ('message_id', 'op'), message_id=_pos_int_schema(),
+               op={'type': 'string', 'enum': ['detach', 'detach_all', 'sync']}),
   _tool_schema('widget_bot', 'Inspect, issue, or revoke the ephemeral widget bot token as the widget controller.',
                ('message_id', 'op'), message_id=_pos_int_schema(),
                op={'type': 'string', 'enum': ['get', 'issue', 'revoke']},
@@ -1856,6 +1869,8 @@ def _widget_handler(tool):
       result = app.send_widget(principal, target, data)
     elif name == 'widget_state':
       result = app.patch_widget(principal, target, data)
+    elif name == 'widget_code':
+      result = app.widget_code(principal, target, data)
     elif name == 'widget_action':
       result = app.widget_action(principal, target, data)
     elif name == 'widget_reject':

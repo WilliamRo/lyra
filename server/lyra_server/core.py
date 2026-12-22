@@ -24,6 +24,7 @@ from .messaging import MessagingMixin
 from .stun import StunResponder
 from .widget_audio import WidgetAudioMixin
 from .widgets import WidgetsMixin
+from .widget_sharing import WidgetSharingMixin
 from .registry import RegistryMixin, ROLE_TIERS
 from .projects import ProjectsMixin
 from .comments import CommentsMixin
@@ -42,7 +43,7 @@ log = logging.getLogger('lyra')
 
 
 class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, FederationMixin, QuestionsMixin, MemoryMixin, SkillsMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, AtriumMixin, WidgetAudioMixin, WidgetsMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
+           RegistryMixin, AtriumMixin, WidgetAudioMixin, WidgetsMixin, WidgetSharingMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):

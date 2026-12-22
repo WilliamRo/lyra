@@ -41,7 +41,7 @@ TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 
           'mcp_event_subscriptions', 'mcp_event_outbox', 'ci_reporters', 'ci_runs',
           'usage_ledger', 'price_overrides', 'billing_reconciliations', 'pool_currencies', 'pool_caps',
           'rate_cards', 'billing_adjustments', 'skills', 'skill_revisions', 'skill_reads', 'saved_guest_orgs',
-          'atrium_remote_items')
+          'atrium_remote_items', 'widget_code_groups', 'widget_code_links', 'widget_code_audit')
 
 
 def row_counts(path):

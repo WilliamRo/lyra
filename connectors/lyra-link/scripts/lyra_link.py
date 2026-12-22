@@ -819,7 +819,7 @@ def comment_command(args):
 
 
 def widget_commands(sub):
-  for command in ('widget-send', 'widget-state', 'widget-action', 'widget-reject', 'widget-chat'):
+  for command in ('widget-send', 'widget-state', 'widget-code', 'widget-action', 'widget-reject', 'widget-chat'):
     p = sub.add_parser(command)
     p.add_argument('pos_handle', nargs='?')
     p.add_argument('--handle', dest='handle_opt', help='linked identity (defaults to this session)')
@@ -834,11 +834,13 @@ def widget_commands(sub):
       continue
     if command in ('widget-state', 'widget-action'):
       p.add_argument('--chat', help='include one silent chat line in this write')
-    if command != 'widget-reject':
+    if command not in ('widget-reject', 'widget-code'):
       p.add_argument('--stdin', action='store_true', help='read JSON from stdin (the only input for private states)')
     if command == 'widget-send':
       p.add_argument('--conversation', '--conversation-id', type=int, required=True)
       p.add_argument('--html-file', type=Path, help='UTF-8 HTML bundle, or supply html/upload_id in stdin JSON')
+      p.add_argument('--link', type=int, metavar='MESSAGE_ID',
+                     help="use this widget's code here, with empty state; later code updates reach both")
       p.add_argument('--mode', choices=('live', 'static'))
       p.add_argument('--title')
       p.add_argument('--summary')
@@ -855,10 +857,15 @@ def widget_commands(sub):
       bundle.add_argument('--html', '--html-file', dest='html_file', type=Path, metavar='FILE',
                           help='replace this live widget with a UTF-8 HTML file')
       bundle.add_argument('--upload-id', type=int, help='bind a pending bundle upload for this conversation')
+      p.add_argument('--code-scope', choices=('shared', 'this'),
+                     help='for new code on a linked widget: update every copy (default), or only this one and stop sharing')
       p.add_argument('--ack-action', type=int, action='append', metavar='ID')
       p.add_argument('--reject-action', action='append', metavar='ID:REASON')
       p.add_argument('--end', action='store_true')
       p.add_argument('--summary')
+    elif command == 'widget-code':
+      p.add_argument('--op', choices=('detach', 'detach_all', 'sync'), required=True,
+                     help='stop sharing this copy, stop sharing every copy, or fetch the current shared code')
     elif command == 'widget-action':
       p.add_argument('--expected-rev', type=int, required=True)
       p.add_argument('--action', required=True)
@@ -881,9 +888,11 @@ def widget_command(a, access=None):
     return client.widget_chat(a.message, body)
   if a.cmd == 'widget-reject':
     return client.widget_reject(a.message, a.action_id, a.reason)
+  if a.cmd == 'widget-code':
+    return client.widget_code(a.message, a.op)
   if a.cmd == 'widget-state' and a.mine:
     if (a.chat is not None or a.stdin or a.ack_action or a.reject_action or a.end or a.summary is not None
-        or a.html_file is not None or a.upload_id is not None):
+        or a.html_file is not None or a.upload_id is not None or a.code_scope is not None):
       raise ValueError('--mine is read-only')
     return client.widget_state(a.message)
   data = json.load(sys.stdin) if a.stdin else {}
@@ -902,6 +911,10 @@ def widget_command(a, access=None):
       raise ValueError('provide only one bundle source')
     data['html'] = a.html_file.read_bytes().decode('utf-8')
   if a.cmd == 'widget-send':
+    if a.link is not None:
+      data['link_widget_message_id'] = a.link
+    if 'link_widget_message_id' in data and ('html' in data or 'upload_id' in data):
+      raise ValueError('provide only one bundle source')
     for key in ('mode', 'title', 'summary', 'height_hint', 'controller_principal_id', 'client_msg_id'):
       if getattr(a, key) is not None:
         data[key] = getattr(a, key)
@@ -912,6 +925,8 @@ def widget_command(a, access=None):
     if 'html' in data or 'upload_id' in data:
       raise ValueError('provide only one bundle source')
     data['upload_id'] = a.upload_id
+  if a.code_scope is not None:
+    data['code_scope'] = a.code_scope
   if a.chat is not None:
     if 'chat' in data:
       raise ValueError('provide chat once')
@@ -1389,7 +1404,7 @@ def main(argv=None):
                                  clear_account_id=a.clear_account_id, runtime=a.runtime))
     elif a.cmd == 'link':
       out(link.link(a.handle, SCRIPT))
-    elif a.cmd in ('widget-state', 'widget-reject'):
+    elif a.cmd in ('widget-state', 'widget-code', 'widget-reject'):
       out(widget_command(a))
     elif a.cmd == 'attachment-read':
       out(attachment_read(a))
