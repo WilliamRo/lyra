@@ -558,7 +558,7 @@ async function ensureConnectPrompt() {
 
 let fedHostPromise = null;
 const fedHost = {
-  api, toast, copyText, setTab, renderTabs, setGuestsTab,
+  api, toast, copyText, setTab, renderTabs, setGuestsTab, syncBackUnread,
   getConvTab: activeConvTab, setConvTab, renderConvList,
   icon, convRow, projectBranch, renderProjects, renderProjectCard: (...args) => renderProjectCard(...args),
   setMentionBadge, applyJumpMark,
@@ -2053,6 +2053,7 @@ function renderTabs() {
   syncChatsTabPopup();
   document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.dataset.pane === tab));
   chatsGrid.dataset.view = S.view.mobileChatView === 'thread' && (S.conv || window.LyraFederation?.hasActiveThread?.()) ? 'thread' : 'list';
+  document.documentElement.dataset.chatThread = tab === 'chats' && chatsGrid.dataset.view === 'thread' ? '1' : '';
   if (tab === 'chats' && chatsGrid.dataset.view === 'thread' && !mqWide.matches && matchMedia('(any-pointer: coarse)').matches) {
     MOD.lazy?.load('chat-swipe').then(() => window.LyraChatSwipe.install()).catch(() => {});
   }
@@ -3607,6 +3608,7 @@ mqPhone.addEventListener('change', () => {
   if (!S.view) return;
   if (!mqPhone.matches && !isGuest() && typeof clearMemberSettings === 'function') clearMemberSettings();
   renderThreadHeader();
+  syncBackUnread();
   if (typeof renderMembers === 'function') renderMembers();
 });
 
@@ -5462,10 +5464,11 @@ function renderByProvider(root, admitted) {
   for (const [key, group] of B.sortWithOrder(Array.from(byProvider.entries()), currentRosterOrder().providers,
     (e) => e[0], (x, y) => x[0].localeCompare(y[0]))) {
     const isCollapsed = collapsed.includes(key);
+    const singlePool = group.pools.length === 1 && group.unpooled.length === 0 && !isCollapsed;
     const mcpCount = group.unpooled.filter(a => onDemand(a.presence)).length;
     const activeCount = admitted.filter((a) => (a.pool ? group.pools.some((p) => p.id === a.pool.id) : group.unpooled.includes(a))
       && a.presence.online && !onDemand(a.presence)).length;
-    const section = h('section', { class: 'provider-section', 'data-provider': key,
+    const section = h('section', { class: 'provider-section' + (singlePool ? ' is-single-pool' : ''), 'data-provider': key,
       'data-reorder-scope': 'provider', 'data-reorder-key': key },
       h('button', { type: 'button', class: 'provider-head quiet', 'data-focus': 'provider:' + key, 'aria-expanded': String(!isCollapsed),
         onclick: () => { toggleIn(S.view.expandedProviderIds, key); renderAgents(); } },
@@ -5478,7 +5481,7 @@ function renderByProvider(root, admitted) {
       const pagedPools = B.paginate(poolItems, S.agentPages.pools[key] || 1, B.LIST_PAGE_SIZE);
       S.agentPages.pools[key] = pagedPools.page;
       for (const item of pagedPools.items) {
-        section.append(item.pool ? poolGroup(item.pool, item.agents) : unpooledRail(item));
+        section.append(item.pool ? poolGroup(item.pool, item.agents, { singlePool }) : unpooledRail(item));
       }
       if (pagedPools.pages > 1) {
         const pScope = 'pools:' + key;
@@ -5691,7 +5694,7 @@ function poolRuntimeSummary(agents) {
   return out.join(', ');
 }
 
-function poolGroup(pool, agents) {
+function poolGroup(pool, agents, opts) {
   const expanded = S.view.expandedPoolIds.includes(pool.id);
   const detailsId = 'pool-details-' + pool.id;
   const displayName = poolDisplayName(pool);
@@ -5720,7 +5723,9 @@ function poolGroup(pool, agents) {
     'data-pool-id': pool.id, 'data-focus': 'pool-' + pool.id, 'data-tip': tipParts.filter(Boolean)
       .filter((v, i, arr) => arr.findIndex((x) => norm(x) === norm(v)) === i).join(', '),
     onclick: (ev) => api ? openSpend({ pool: pool.id }, ev.currentTarget) : (toggleIn(S.view.expandedPoolIds, pool.id), renderAgents()) },
-    h('span', { class: 'rail-title' }, rosterGrip(), h('span', { class: 'rail-name', text: displayName }),
+    h('span', { class: 'rail-title' }, rosterGrip(),
+      opts && opts.singlePool ? h('span', { class: 'pool-prov-ico', 'aria-hidden': 'true' }, prov(pool.provider, 16)) : null,
+      h('span', { class: 'rail-name', text: displayName }),
       railChev(expanded && !api)),
     runtimeSub ? h('span', { class: 'rail-sub', text: runtimeSub }) : null,
     local ? h('span', { class: 'pill ok local-badge', text: 'Local · Unlimited' })
@@ -6191,8 +6196,10 @@ function renderAgents() {
   const admitted = agents.filter((a) => a.status === 'admitted');
   const connected = admitted.filter(a => !onDemand(a.presence));
   const pull = admitted.length - connected.length;
-  $('agents-count').textContent = [connected.length || !pull ? `${connected.filter(a => a.presence?.online).length}/${connected.length} online` : '',
+  const cntEl = $('agents-count');
+  cntEl.textContent = [connected.length || !pull ? `${connected.filter(a => a.presence?.online).length}/${connected.length} online` : '',
     pull ? `${pull} on-demand` : ''].filter(Boolean).join(' · ');
+  if (pull > 0) cntEl.dataset.tip = cntEl.textContent; else delete cntEl.dataset.tip;
   if (!admitted.length && S.rosterReorderMode) S.rosterReorderMode = false;
   const rb = $('roster-reorder-toggle');
   const rbHidden = !admitted.length;
@@ -6200,7 +6207,11 @@ function renderAgents() {
   const rbPressed = String(!!S.rosterReorderMode);
   if (rb.getAttribute('aria-pressed') !== rbPressed) rb.setAttribute('aria-pressed', rbPressed);
   const rbLabel = S.rosterReorderMode ? 'Done' : 'Reorder';
-  if (rb.textContent !== rbLabel) rb.textContent = rbLabel;
+  const rbLbl = rb.querySelector('.roster-reorder-lbl');
+  if (rbLbl) { if (rbLbl.textContent !== rbLabel) rbLbl.textContent = rbLabel; }
+  else if (rb.textContent !== rbLabel) rb.textContent = rbLabel;
+  rb.setAttribute('aria-label', S.rosterReorderMode ? 'Done reordering' : 'Reorder agents');
+  rb.dataset.tip = S.rosterReorderMode ? 'Done reordering' : 'Reorder';
   $('pane-agents').classList.toggle('is-reorder-mode', !!S.rosterReorderMode && admitted.length > 0 && mqTouchReorder.matches);
   document.querySelectorAll('.seg-btn[data-group]').forEach((b) => {     // the grouping control only
     const on = b.dataset.group === S.view.agentGroupMode;
@@ -6604,6 +6615,21 @@ function setQuestionBadge(el, count) {
   return el;
 }
 
+function otherUnreadCount() {
+  const cur = S.conv?.id;
+  return S.convs.reduce((n, c) => n + (c.id === cur ? 0 : B.ownerUnread(c, S.view)), 0)
+    + (window.LyraFederation?.otherUnreadCount?.() || 0);
+}
+function syncBackUnread(btn) {
+  const n = mqPhone.matches ? otherUnreadCount() : 0;
+  const list = btn ? [btn] : document.querySelectorAll('.conv-back:not(.proj-back)');
+  for (const el of list) {
+    el.classList.toggle('has-unread', n > 0);
+    el.setAttribute('aria-label', n ? `Back to conversations (${n} unread)` : 'Back to conversations');
+    const b = el.querySelector('.conv-back-badge');
+    if (b) { b.hidden = !n; b.textContent = n > 99 ? '99+' : n ? String(n) : ''; }
+  }
+}
 function renderTitle() {
   const unread = S.convs.reduce((n, c) => n + B.ownerUnread(c, S.view), 0);     // agent-to-agent never counts
   const openQ = isGuest() ? 0 : (S.questions || []).length;
@@ -6620,6 +6646,7 @@ function renderTitle() {
   nb.setAttribute('aria-label', `${needs} need you`);
   const total = unread + needs;      // everything waiting on the viewer
   document.title = total ? `(${total > 99 ? '99+' : total}) Lyra` : 'Lyra';
+  syncBackUnread();
 }
 
 // Group rows: name the sender of the last message, since several members talk there.
@@ -8309,7 +8336,7 @@ function transcriptGone(e) {
   if (isGuest()) { closeUnsharedChat(); return true; }
   closeWorkPop();
   resetTyping();
-  S.conv = null; S.view.selectedConvId = null; saveView(); renderThread();
+  S.conv = null; S.view.selectedConvId = null; S.view.mobileChatView = 'list'; saveView(); renderThread(); renderTabs();
   return true;
 }
 
@@ -9445,7 +9472,10 @@ function extThreadHeader(c, ctx) {
   const projects = ctx.projects || [];
   const phone = mqPhone.matches;
   const back = h('button', { type: 'button', class: 'conv-back quiet ext-back-btn ctl-face is-icon', 'aria-label': 'Back to conversations',
-    onclick: ctx.onBack }, icon('back', 18), h('span', { class: 'sr-only', text: 'Conversations' }));
+    onclick: ctx.onBack }, icon('back', 18),
+    h('span', { class: 'count-badge conv-back-badge', hidden: true, 'aria-hidden': 'true' }),
+    h('span', { class: 'sr-only', text: 'Conversations' }));
+  syncBackUnread(back);
   const search = h('button', { type: 'button', class: 'icon-btn conv-search-btn ext-search-btn ctl-face is-icon', 'aria-label': 'Search this chat',
     'data-tip': 'Search this chat (F)', 'aria-expanded': String(!!ctx.searchOpen), 'aria-controls': ctx.searchId,
     onclick: ctx.onSearch }, icon('search', 17));
@@ -9687,8 +9717,11 @@ function renderThreadHeader() {
   head.className = group ? 'conv-header is-group' : 'conv-header';
   if (S.convOverflowMenu && S.convOverflowMenu.convId !== S.conv?.id) closeConvOverflowMenu(false);
   renderTaskStrip(group?.task);
-  const back = h('button', { type: 'button', class: 'conv-back quiet ctl-face is-icon', 'aria-label': 'Back to conversations',
-    onclick: goBackToList }, icon('back', 18), h('span', { class: 'sr-only', text: 'Conversations' }));
+  const back = h('button', { id: 'conv-back', type: 'button', class: 'conv-back quiet ctl-face is-icon', 'aria-label': 'Back to conversations',
+    onclick: goBackToList }, icon('back', 18),
+    h('span', { class: 'count-badge conv-back-badge', hidden: true, 'aria-hidden': 'true' }),
+    h('span', { class: 'sr-only', text: 'Conversations' }));
+  syncBackUnread(back);
   if (!S.conv) {
     head.append(h('span', { class: 'muted', text: 'Select a conversation.' }));
     return;
@@ -14932,6 +14965,7 @@ applySidebar();
 renderNotifyToggle();
 if (MOD.pop) { MOD.pop.bind(document.body); popBound = true; }
 const favorites = window.LyraFavorites({
+  loadCss: () => MOD.lazy?.loadCss?.('favorites.css'),
   conversationTitle: item => {
     const c = S.convs.find(row => row.id === item.conversation_id);
     return c ? convTitle(c) : item.conversation_title;

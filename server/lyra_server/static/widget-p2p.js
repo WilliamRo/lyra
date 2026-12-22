@@ -3163,7 +3163,7 @@
         }
         primaryBtn = mkEl('button', {
           type: 'button',
-          class: 'lw-audio-btn lw-audio-primary',
+          class: 'lw-audio-btn lw-audio-primary ctl-face',
           text: sizeTxt ? ('Get audio \u00b7 ' + sizeTxt) : 'Get audio',
           onclick: function () { startTransfer(c, true); },
         });
@@ -3174,7 +3174,7 @@
           : 'Checking recording\u2026';
         primaryBtn = mkEl('button', {
           type: 'button',
-          class: 'lw-audio-btn',
+          class: 'lw-audio-btn ctl-face',
           text: 'Cancel',
           onclick: function () { cancelTransfer(c); },
         });
@@ -3191,7 +3191,7 @@
         c.progText = mkEl('span', { class: 'lw-audio-meta tnum', text: fmtBytes(c.received) + ' / ' + fmtBytes(c.total) });
         primaryBtn = mkEl('button', {
           type: 'button',
-          class: 'lw-audio-btn',
+          class: 'lw-audio-btn ctl-face',
           text: 'Cancel',
           onclick: function () { cancelTransfer(c); },
         });
@@ -3210,7 +3210,7 @@
       } else if (st === STATES.READY || st === STATES.CACHED || st === STATES.STORAGE_UNAVAILABLE) {
         c.playBtn = mkEl('button', {
           type: 'button',
-          class: 'lw-audio-btn lw-audio-play',
+          class: 'lw-audio-btn lw-audio-play ctl-face is-icon',
           'aria-label': c.playing ? 'Pause audio' : 'Play audio',
           onclick: function () { togglePlay(c); },
         }, svgIcon(c.playing ? ICONS.pause : ICONS.play, 15));
@@ -3242,7 +3242,7 @@
       } else if (st === STATES.SENDER_UNAVAILABLE) {
         primaryBtn = mkEl('button', {
           type: 'button',
-          class: 'lw-audio-btn',
+          class: 'lw-audio-btn ctl-face',
           text: 'Retry',
           onclick: function () { retry(c); },
         });
@@ -3253,7 +3253,7 @@
       } else if (st === STATES.DIRECT_FAILED) {
         primaryBtn = mkEl('button', {
           type: 'button',
-          class: 'lw-audio-btn',
+          class: 'lw-audio-btn ctl-face',
           text: 'Retry',
           onclick: function () { retry(c); },
         });
@@ -4553,7 +4553,7 @@
         svgIcon(ICONS.close, 16));
       var summaryEl = mkEl('p', { class: 'lw-dlg-sub', text: 'Loading\u2026' });
       var body = mkEl('div', { class: 'lw-dlg-body' });
-      var removeAllBtn = mkEl('button', { type: 'button', class: 'danger lw-audio-rm-all', text: 'Remove all for this widget', disabled: true });
+      var removeAllBtn = mkEl('button', { type: 'button', class: 'danger lw-audio-rm-all ctl-face', text: 'Remove all for this widget', disabled: true });
       var doneBtn = mkEl('button', { type: 'button', class: 'quiet', text: 'Close', onclick: function () { dlg.close(); } });
       var foot = mkEl('div', { class: 'lw-dlg-foot' }, removeAllBtn, doneBtn);
       var dlg = mkEl('dialog', { class: 'lw-dlg lw-audio-dlg', tabindex: '-1', 'aria-labelledby': id + '-t' },
@@ -4610,7 +4610,7 @@
           (function (row) {
             var rm = mkEl('button', {
               type: 'button',
-              class: 'quiet lw-audio-rm',
+              class: 'quiet lw-audio-rm ctl-face',
               text: 'Remove',
               onclick: async function () {
                 await cs.deleteByKey(row.key, W.mid);

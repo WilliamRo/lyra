@@ -321,7 +321,7 @@ class Task353E2E(unittest.TestCase):
     # i. A selection shows the pill; Projects hides it, handlers gone.
     self.select_words(c, mid, 'Alpha plan')
     c.wait_for(f"!{pill}.hidden", timeout=5)
-    self.board_click(c, '.tab[data-tab="projects"]')
+    c.eval("setTab('projects'); true")
     c.wait_for(f"{pill}.hidden", timeout=5)
     self.assertEqual(c.eval(handlers), 0)
     # ii. Back in the chat: the pill opens the sheet; signing out closes it and leaves no handler behind.

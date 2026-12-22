@@ -383,7 +383,7 @@ class Task386MobileKbAndMediaE2E(unittest.TestCase):
 
     # Load all lazy CSS stylesheets relevant to modal dialogs and drawers.
     c.eval("""(async () => {
-      for (const href of ['/static/guest.css', '/static/hooks-admin.css', '/static/comments.css', '/static/spend.css', '/static/members.css', '/static/work-inspector.css']) {
+      for (const href of ['/static/guest.css', '/static/hooks-admin.css', '/static/comments.css', '/static/spend.css', '/static/members.css', '/static/work-inspector.css', '/static/quick-switcher.css']) {
         if (document.querySelector(`link[href^="${href}"]`)) continue;
         await new Promise((res, rej) => {
           const l = document.createElement('link');

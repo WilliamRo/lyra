@@ -686,15 +686,15 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     c1280.wait_for(f'!!document.querySelector(\'#widget-stage .lw-card[data-widget-mid="{w1["id"]}"]\')', timeout=12)
     self._assert_clean(c1280)
 
-  def _check_pop_focus_visible(self, c, label, base_win_y, base_msg_top):
-    st = c.eval("""(() => {
+  def _check_pop_focus_visible(self, c, label, base_win_y, base_msg_top, scroller_id='messages'):
+    st = c.eval(f"""(() => {{
       const pop = document.querySelector('.atrium-pop.is-overflow.is-sheet');
       const el = document.activeElement;
       const pr = pop ? pop.getBoundingClientRect() : null;
       const er = el ? el.getBoundingClientRect() : null;
       const um = document.getElementById('unread-menu');
-      const msgs = document.getElementById('messages');
-      return {
+      const msgs = { 'document.querySelector(".conv-list-scroll")' if scroller_id == 'conv-list-scroll' else 'document.getElementById("messages")' };
+      return {{
         hasPop: !!pop,
         inPop: !!(pop && el && pop.contains(el)),
         act: el ? el.getAttribute('data-at-pop-act') : null,
@@ -708,8 +708,8 @@ class Task387AtriumIconsE2E(unittest.TestCase):
         winY: window.scrollY,
         msgTop: msgs ? msgs.scrollTop : 0,
         unreadHidden: !um || um.hidden,
-      };
-    })()""")
+      }};
+    }})()""")
     self.assertTrue(st['hasPop'] and st['inPop'], f'{label}: focus left popover: {st}')
     self.assertTrue(st['unreadHidden'], f'{label}: #unread-menu opened: {st}')
     self.assertGreaterEqual(st['elTop'], st['popTop'] - 0.5, f'{label}: clipped above pop: {st}')
@@ -737,14 +737,18 @@ class Task387AtriumIconsE2E(unittest.TestCase):
       lbl = f'{vw}x{vh}-{theme}'
       c = self._open_page(vw, vh, theme=theme, coarse=True)
       c.wait_for('!!document.querySelector("#atrium-bar [data-at-overflow]")', timeout=12)
-      c.eval(f'setTab("chats"); openConv({int(self.conv)}); true')
-      c.wait_for('document.querySelectorAll("#messages .msg").length >= 25', timeout=10)
+      c.eval('setTab("chats"); goBackToList(); true')
+      c.wait_for('document.documentElement.dataset.chatThread === ""', timeout=6)
       base = c.eval("""(() => {
-        const m = document.getElementById('messages');
-        if (m && m.scrollHeight > m.clientHeight + 2) {
-          m.scrollTop = Math.min(120, m.scrollHeight - m.clientHeight);
+        const list = document.querySelector('.conv-list-scroll');
+        if (list) {
+          const sp = document.createElement('div');
+          sp.id = 't387-scroll-spacer';
+          sp.style.height = '1200px';
+          list.append(sp);
+          list.scrollTop = Math.min(120, list.scrollHeight - list.clientHeight);
         }
-        return { winY: window.scrollY, msgTop: m ? m.scrollTop : 0 };
+        return { winY: window.scrollY, msgTop: list ? list.scrollTop : 0 };
       })()""")
       base_win_y, base_msg_top = base['winY'], base['msgTop']
 
@@ -757,26 +761,26 @@ class Task387AtriumIconsE2E(unittest.TestCase):
 
       # End -> reveals 25th tile & scrolls sheet down.
       _press(c, 'End', 'End', 35)
-      s_end = self._check_pop_focus_visible(c, f'{lbl}-End', base_win_y, base_msg_top)
+      s_end = self._check_pop_focus_visible(c, f'{lbl}-End', base_win_y, base_msg_top, 'conv-list-scroll')
       self.assertEqual(s_end['mid'], last_mid, f'{lbl}-End: {s_end}')
       self.assertGreater(s_end['popScrollTop'], 0, f'{lbl}-End did not scroll sheet: {s_end}')
 
       # Home -> returns to Arrange & scrolls back up.
       _press(c, 'Home', 'Home', 36)
-      s_home = self._check_pop_focus_visible(c, f'{lbl}-Home', base_win_y, base_msg_top)
+      s_home = self._check_pop_focus_visible(c, f'{lbl}-Home', base_win_y, base_msg_top, 'conv-list-scroll')
       self.assertEqual(s_home['act'], 'ov-arrange', f'{lbl}-Home: {s_home}')
       self.assertLess(s_home['popScrollTop'], s_end['popScrollTop'], f'{lbl}-Home did not scroll back up: {s_home}')
       self.assertEqual(s_home['popScrollTop'], 0, f'{lbl}-Home: {s_home}')
 
       # Shift+Tab wraps to last tile & scrolls down.
       _press(c, 'Tab', 'Tab', 9, modifiers=8)
-      s_stab = self._check_pop_focus_visible(c, f'{lbl}-ShiftTab', base_win_y, base_msg_top)
+      s_stab = self._check_pop_focus_visible(c, f'{lbl}-ShiftTab', base_win_y, base_msg_top, 'conv-list-scroll')
       self.assertEqual(s_stab['mid'], last_mid, f'{lbl}-ShiftTab: {s_stab}')
       self.assertGreater(s_stab['popScrollTop'], 0, f'{lbl}-ShiftTab did not scroll sheet: {s_stab}')
 
       # Tab wraps back to Arrange & scrolls back to top.
       _press(c, 'Tab', 'Tab', 9)
-      s_wrap = self._check_pop_focus_visible(c, f'{lbl}-TabWrap', base_win_y, base_msg_top)
+      s_wrap = self._check_pop_focus_visible(c, f'{lbl}-TabWrap', base_win_y, base_msg_top, 'conv-list-scroll')
       self.assertEqual(s_wrap['act'], 'ov-arrange', f'{lbl}-TabWrap: {s_wrap}')
       self.assertEqual(s_wrap['popScrollTop'], 0, f'{lbl}-TabWrap: {s_wrap}')
 
@@ -784,42 +788,42 @@ class Task387AtriumIconsE2E(unittest.TestCase):
       max_tab_scroll = 0
       for i in range(27):
         _press(c, 'Tab', 'Tab', 9)
-        st = self._check_pop_focus_visible(c, f'{lbl}-Tab{i + 1}', base_win_y, base_msg_top)
+        st = self._check_pop_focus_visible(c, f'{lbl}-Tab{i + 1}', base_win_y, base_msg_top, 'conv-list-scroll')
         max_tab_scroll = max(max_tab_scroll, st['popScrollTop'])
       self.assertGreater(max_tab_scroll, 0, f'{lbl}: Tab sweep never scrolled sheet')
 
       # ArrowDown / ArrowRight down to the bottom, then ArrowLeft / ArrowUp back up.
       _press(c, 'Home', 'Home', 36)
-      self._check_pop_focus_visible(c, f'{lbl}-HomeBeforeArrows', base_win_y, base_msg_top)
+      self._check_pop_focus_visible(c, f'{lbl}-HomeBeforeArrows', base_win_y, base_msg_top, 'conv-list-scroll')
       _press(c, 'ArrowDown', 'ArrowDown', 40)
-      self._check_pop_focus_visible(c, f'{lbl}-ArrowDown0', base_win_y, base_msg_top)
+      self._check_pop_focus_visible(c, f'{lbl}-ArrowDown0', base_win_y, base_msg_top, 'conv-list-scroll')
       peak_arrow = 0
       for i in range(24):
         _press(c, 'ArrowRight', 'ArrowRight', 39)
-        st = self._check_pop_focus_visible(c, f'{lbl}-ArrowRight{i + 1}', base_win_y, base_msg_top)
+        st = self._check_pop_focus_visible(c, f'{lbl}-ArrowRight{i + 1}', base_win_y, base_msg_top, 'conv-list-scroll')
         peak_arrow = max(peak_arrow, st['popScrollTop'])
       self.assertEqual(st['mid'], last_mid, f'{lbl}: ArrowRight sweep should reach last item: {st}')
       self.assertGreater(peak_arrow, 0, f'{lbl}: ArrowRight sweep never scrolled sheet')
 
       for i in range(24):
         _press(c, 'ArrowLeft', 'ArrowLeft', 37)
-        st = self._check_pop_focus_visible(c, f'{lbl}-ArrowLeft{i + 1}', base_win_y, base_msg_top)
+        st = self._check_pop_focus_visible(c, f'{lbl}-ArrowLeft{i + 1}', base_win_y, base_msg_top, 'conv-list-scroll')
       self.assertLess(st['popScrollTop'], peak_arrow, f'{lbl}: ArrowLeft did not scroll back up: {st} vs {peak_arrow}')
       _press(c, 'ArrowUp', 'ArrowUp', 38)
-      s_up = self._check_pop_focus_visible(c, f'{lbl}-ArrowUpHeader', base_win_y, base_msg_top)
+      s_up = self._check_pop_focus_visible(c, f'{lbl}-ArrowUpHeader', base_win_y, base_msg_top, 'conv-list-scroll')
       self.assertEqual(s_up['act'], 'ov-arrange', f'{lbl}-ArrowUpHeader: {s_up}')
       self.assertEqual(s_up['popScrollTop'], 0, f'{lbl}-ArrowUpHeader: {s_up}')
 
       # End -> Enter launches the revealed last tile with 0 board drift.
       _press(c, 'End', 'End', 35)
-      s_launch = self._check_pop_focus_visible(c, f'{lbl}-EndLaunch', base_win_y, base_msg_top)
+      s_launch = self._check_pop_focus_visible(c, f'{lbl}-EndLaunch', base_win_y, base_msg_top, 'conv-list-scroll')
       self.assertEqual(s_launch['mid'], last_mid)
       _press(c, 'Enter', 'Enter', 13)
       c.wait_for(f'!!document.querySelector(\'#widget-stage .lw-card[data-widget-mid="{last_mid}"]\')', timeout=12)
       self.assertIsNone(c.eval('document.querySelector(".atrium-pop.is-overflow")'), f'{lbl}: sheet stayed open after launch')
-      after_launch = c.eval('({ winY: window.scrollY, msgTop: document.getElementById("messages")?.scrollTop || 0 })')
+      after_launch = c.eval('({ winY: window.scrollY, msgTop: document.querySelector(".conv-list-scroll")?.scrollTop || 0 })')
       self.assertEqual(after_launch['winY'], base_win_y, f'{lbl}: post-launch window.scrollY drifted: {after_launch}')
-      self.assertEqual(after_launch['msgTop'], base_msg_top, f'{lbl}: post-launch #messages.scrollTop drifted: {after_launch}')
+      self.assertEqual(after_launch['msgTop'], base_msg_top, f'{lbl}: post-launch .conv-list-scroll.scrollTop drifted: {after_launch}')
       self._assert_clean(c)
 
   def test_mobile_compact_drawer_folder_back_sse_and_639_640_parity(self):

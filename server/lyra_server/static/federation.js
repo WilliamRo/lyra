@@ -1022,7 +1022,7 @@
     dropJoinedDetail(session.org.id);               // Task #353: its project detail read is void
     if (lightboxOrgId === session.org.id) closeLightbox(false);
     if (activeThread && activeThread.orgId === session.org.id) {
-      closeRemoteThread();
+      dropRemoteThread();
     }
     broadcastInvalidate('session', session.org.id);
     scheduleRender();
@@ -1929,7 +1929,7 @@
           if (s.convReadFloors) s.convReadFloors.clear();
           deleteVaultToken(id);
           if (lightboxOrgId === id) closeLightbox(false);
-          if (activeThread && activeThread.orgId === id) closeRemoteThread();
+          if (activeThread && activeThread.orgId === id) dropRemoteThread();
           sessions.delete(id);
         }
       });
@@ -2307,7 +2307,7 @@
       inlineDraftVer.delete(session.org.id);
       pendingClearPass.delete(session.org.id);
       if (lightboxOrgId === session.org.id) closeLightbox(false);
-      if (activeThread && activeThread.orgId === session.org.id) closeRemoteThread();
+      if (activeThread && activeThread.orgId === session.org.id) dropRemoteThread();
       if (homeRes && !homeRes.ok) {
         session.cleanupPending = true;
         session.cleanupError = 'Signed out locally, but failed to clear saved quick sign-in on Home: ' + homeRes.message;
@@ -2361,7 +2361,7 @@
         activeJoinedProject = null;
         joinedProjectView = 'list';
       }
-      if (activeThread && activeThread.orgId === orgId) closeRemoteThread();
+      if (activeThread && activeThread.orgId === orgId) dropRemoteThread();
       removeConfirmOrgId = null;
       broadcastInvalidate('orgs', orgId);
       scheduleRender();
@@ -3144,6 +3144,27 @@
     return t.dm + t.group;
   }
 
+  function otherRemoteUnread() {
+    var total = 0;
+    sessions.forEach(function (s) {
+      if (!s || s.status !== 'signed_in' || !Array.isArray(s.convs)) return;
+      var activeCid = orgActiveConvId(s.org.id);
+      var parts = partitionOrgConvs(s, activeCid, orgTaskPagesFor(s.org.id));
+      var seen = {};
+      var add = function (c) {
+        if (!c || seen[c.id]) return;
+        seen[c.id] = true;
+        if (activeCid != null && c.id === activeCid) return;
+        total += extConvUnread(c);
+      };
+      parts.dmItems.forEach(add);
+      parts.groupNodes.forEach(function (n) {
+        (n.taskOnly ? [] : [n.conv]).concat(n.tasksAll || n.tasks || []).forEach(add);
+      });
+    });
+    return total;
+  }
+
   // Task #352: an org's totals count only the chats its sidebar lists (the partitioned tree: DMs, project chats and
   // every active task chat under them, collapsed or on another page), as the Home tabs do (convTabStats). Chats of
   // paused projects or finished tasks are reached from Projects and never light a dot no row explains.
@@ -3248,6 +3269,7 @@
     if (tabDot) {
       tabDot.hidden = totalRemoteUnread() <= 0;
     }
+    if (host && host.syncBackUnread) host.syncBackUnread();
     var convTab = (host && typeof host.getConvTab === 'function') ? host.getConvTab() : 'dm';
     if (!box) return;
     if (!savedOrgsOrder.length) {
@@ -5945,7 +5967,7 @@
     var conv = session ? findOrgConv(session, activeThread.convId) : null;
     // A rejoin can leave a session without its org or a chat without its id for a moment: nothing is drawn from it.
     if (!session || session.status !== 'signed_in' || !session.org || !conv || conv.id == null) {
-      closeRemoteThread();
+      dropRemoteThread();
       return;
     }
     var key = convKey(session.org.id, conv.id);
@@ -6635,6 +6657,11 @@
     renderChatsSidebar();
   }
 
+  function dropRemoteThread() {
+    closeRemoteThread();
+    if (host && host.exitRemoteThread) host.exitRemoteThread();
+  }
+
   // --- Coordinated Render & Sign Out ---
   function renderAll() {
     renderRafId = null;
@@ -6753,6 +6780,7 @@
     }
     var dot = root.document.getElementById('tab-ext-unread');
     if (dot) dot.hidden = true;
+    if (host && host.syncBackUnread) host.syncBackUnread();
     var side = root.document.getElementById('ext-orgs-sidebar');
     if (side) { side.hidden = true; clearNode(side); }
     syncProjectsScope();
@@ -6849,6 +6877,7 @@
     getProjectsState: getProjectsState,
     renderChatsSidebar: renderChatsSidebar,
     getConvTabUnread: getConvTabUnread,
+    otherUnreadCount: otherRemoteUnread,
     hasSavedOrgs: function () { return savedOrgsOrder.length > 0; },
     syncProjectsScope: syncProjectsScope,
     openRemoteConv: openRemoteConv,

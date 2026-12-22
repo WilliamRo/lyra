@@ -322,7 +322,8 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
   .md-q-notes, .md-q-foot, .md-q-defer { padding: .5em .6em; }
 }
 @media (width < 640px) {
-  .md-q-opt.ctl-face { align-items: flex-start; justify-content: flex-start; min-height: var(--ctl-hit); border: 0 solid transparent; padding-inline: .8em; }
+  .md-q-opt.ctl-face { align-items: center; justify-content: flex-start; min-height: var(--ctl-hit); border: 0 solid transparent; padding-inline: .8em; }
+  .md-q-opt.ctl-face[role="checkbox"][aria-checked="true"]::after { margin-top: -.12em; }
   .md-q-submit.ctl-face, .md-q-defer-btn.ctl-face, .md-q-withdraw.ctl-face { min-height: var(--ctl-hit); border: 0 solid transparent; padding-inline: .95rem; }
   .md-code-copy.ctl-face:focus-visible, .md-q-opt.ctl-face:focus-visible,
   .md-q-submit.ctl-face:focus-visible, :is(.md-q-defer-btn, .md-q-withdraw).ctl-face:focus-visible { outline: none; }

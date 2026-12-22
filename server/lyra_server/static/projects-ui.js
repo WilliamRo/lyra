@@ -497,6 +497,24 @@ function renderProjectCard(p, ctx) {
   return card;
 }
 
+function restoreFiltersScroll(pane, prevScroll, ensureActive) {
+  const bar = pane?.querySelector('.filters');
+  if (!bar) return;
+  if (prevScroll > 0) bar.scrollLeft = prevScroll;
+  if (!ensureActive) return;
+  const active = bar.querySelector('.filter[aria-pressed="true"]');
+  if (!active || bar.scrollWidth <= bar.clientWidth + 1) return;
+  const br = bar.getBoundingClientRect();
+  const ar = active.getBoundingClientRect();
+  if (!br.width || !ar.width) return;
+  const pad = 4;
+  if (ar.left < br.left + pad) {
+    bar.scrollLeft = Math.max(0, bar.scrollLeft - (br.left + pad - ar.left));
+  } else if (ar.right > br.right - pad) {
+    bar.scrollLeft += (ar.right - (br.right - pad));
+  }
+}
+
 function paintProjects(passive = false) {
   if (!S.board) return;
   const root = $('projects');
@@ -588,6 +606,16 @@ function paintProjects(passive = false) {
     });
   }
   const detailPane = root.querySelector('.proj-detail') || h('div', { class: 'proj-detail' });
+  const prevListBar = listPane.querySelector('.filters');
+  const prevDetailBar = detailPane.querySelector('.filters');
+  const prevListFilterScroll = prevListBar?.scrollLeft || 0;
+  const prevDetailFilterScroll = prevDetailBar?.scrollLeft || 0;
+  const prevListBarVisible = !!(prevListBar && prevListBar.getBoundingClientRect().width > 0);
+  const prevDetailBarVisible = !!(prevDetailBar && prevDetailBar.getBoundingClientRect().width > 0);
+  const prevScope = listPane.dataset.scope;
+  const prevListFilter = listPane.dataset.filter;
+  const prevDetailProj = detailPane.dataset.projKey;
+  const prevDetailViewKey = detailPane.dataset.viewKey;
   let renderedGuests = [];
   B.preserveScroll(root, () => {
     B.preserveScroll(listPane, () => listPane.replaceChildren(list));
@@ -633,6 +661,14 @@ function paintProjects(passive = false) {
   const pageStatus = $('task-page-status'), announcement = detailPane.querySelector('.task-pager')?.dataset.pageStatus || '';
   if (pageStatus.textContent !== announcement) pageStatus.textContent = announcement;
   root.dataset.view = projectViewMode(fed);
+  const curProjKey = isJoined ? `joined:${detailCtx?.orgId ?? ''}:${activeProj?.id ?? ''}` : String(activeProj?.id ?? '');
+  const sameListScope = prevScope === curScope;
+  const sameDetailProj = prevDetailProj === curProjKey;
+  restoreFiltersScroll(listPane, sameListScope ? prevListFilterScroll : 0,
+    !sameListScope || prevListFilter !== activeFilter || !prevListBarVisible);
+  restoreFiltersScroll(detailPane, sameDetailProj ? prevDetailFilterScroll : 0,
+    !sameDetailProj || prevDetailViewKey !== detailKey || !prevDetailBarVisible);
+  detailPane.dataset.projKey = curProjKey;
   if (!isJoined && oldPanel?.section.isConnected) {
     oldPanel.list.scrollTop = memoryScroll;
     if (memoryFocus?.isConnected) memoryFocus.focus({ preventScroll: true });

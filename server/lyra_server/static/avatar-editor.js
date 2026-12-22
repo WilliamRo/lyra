@@ -321,7 +321,7 @@ function renderAvatarDialog() {
       const b = h('button', { type: 'button', role: 'radio', class: 'av-swatch av-color' + (c.bg ? '' : ' is-auto') + (c.custom ? ' is-custom' : ''),
         'data-key': c.key, 'data-color': c.custom ? 'custom' : c.name, 'data-tip': c.label, 'aria-label': c.label,
         onclick: () => { if (AV.draft && !avatarSaving()) { AV.draft.color = c.bg ? c.name : null; renderAvatarDialog(); } } });
-      if (c.bg) b.style.backgroundColor = c.bg;          // CSSOM, never a style attribute in markup
+      if (c.bg) b.style.setProperty('--av-sw', c.bg);    // CSSOM, never a style attribute in markup
       return b;
     },
     (el, c) => (d.color || 'auto') === c.name);

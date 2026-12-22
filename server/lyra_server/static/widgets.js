@@ -1919,12 +1919,12 @@
       const pills = mins.map((W) => {
         const label = widgetDisplayName(W) || ('Widget #' + W.mid);
         const restoreBtn = el('button', {
-          type: 'button', class: 'lw-min-restore', 'data-mid': String(W.mid),
+          type: 'button', class: 'lw-min-restore ctl-face', 'data-mid': String(W.mid),
           'aria-label': `Restore ${label}`, title: `Restore ${label}`,
           onclick: () => restoreRuntime(W.key, { focus: true }),
         }, ico('float', 13), el('span', { class: 'lw-min-name', text: label }), el('span', { class: 'lw-min-act', text: 'Restore' }));
         const closeBtn = el('button', {
-          type: 'button', class: 'lw-min-close', 'data-mid': String(W.mid),
+          type: 'button', class: 'lw-min-close ctl-face is-icon', 'data-mid': String(W.mid),
           'aria-label': `Close ${label}`, title: `Close ${label}`,
           onclick: () => closeRuntime(W.key),
         }, ico('close', 12));

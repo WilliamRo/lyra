@@ -190,8 +190,17 @@ window.LyraFavorites = function mountFavorites(options) {
     };
     byId('fav-filters').append(radio);
   });
-  opener.onclick = () => {
-    opener.closest('dialog')?.close(); focus(byId('guest-identity'));
+  let openSeq = 0;
+  const owner = opener.closest('dialog');
+  owner?.addEventListener('close', () => { ++openSeq; });
+  opener.onclick = async () => {
+    const seq = ++openSeq, view = owner?.dataset.view;
+    const loader = options.loadCss ? options.loadCss() : window.LyraLazy?.loadCss?.('favorites.css');
+    if (loader && typeof loader.then === 'function') {
+      try { await loader; } catch (_e) { /* open even if lazy stylesheet failed */ }
+    }
+    if (seq !== openSeq || !dialog.isConnected || byId('main')?.hidden || opener.hidden || (owner && (!owner.open || owner.dataset.view !== view))) return;
+    owner?.close(); focus(byId('guest-identity'));
     jumping = false; filter = 'all'; page = 1; undo.clear(); items.clear(); list.replaceChildren();
     dialog.showModal(); focus(closeBtn);
     render(); hint.textContent = 'Loading…'; refresh();
@@ -209,7 +218,7 @@ window.LyraFavorites = function mountFavorites(options) {
     if (!skip) focus(byId('guest-identity'));
   });
   function reset() {
-    jumping = false; ++session; ++reads; filter = 'all'; page = 1;
+    ++openSeq; jumping = false; ++session; ++reads; filter = 'all'; page = 1;
     active.clear(); pending.clear(); undo.clear(); items.clear();
     if (dialog.open) dialog.close();
     list.replaceChildren();

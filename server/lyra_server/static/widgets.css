@@ -246,11 +246,13 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
 @media (prefers-reduced-motion: reduce) { .lw-body, .lw-frame { transition: none; } .lw-spin { animation: none; } .lw-menu-details-btn .lw-menu-chev { transition: none; } }
 @media (max-width: 640px), (hover: none), (pointer: coarse) {
   .lw-rename-input, .lw-dlg :is(input:not([type="checkbox"]):not([type="radio"]), textarea, select) { font-size: max(16px, .9rem); min-height: 44px; }
-  .lw-min-restore { min-height: 44px; padding: .25rem .75rem; }
-  .lw-min-close { width: 44px; height: 44px; }
   .lw-strip { min-height: 44px; }
   .lw-strip .lw-act { min-height: 44px; padding: 0 .5rem; }
   .lw-menu .ctx-item { min-height: 44px; }
+}
+@media (width >= 640px) and (hover: none), (width >= 640px) and (pointer: coarse) {
+  .lw-min-restore { min-height: 44px; padding: .25rem .75rem; }
+  .lw-min-close { width: 44px; height: 44px; }
 }
 @media (width >= 640px) and ((hover: none) or (pointer: coarse)), (width: 640px) {
   .lw-live-jump { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
@@ -267,6 +269,15 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
   .lw-showall, .lw-act, .lw-btns button { min-height: 44px; }
 }
 @media (width < 640px) {
+  .lw-min-pill { position: relative; isolation: isolate; background: transparent; border: 0; box-shadow: none; overflow: visible; border-radius: 0; }
+  .lw-min-pill::before { content: ""; position: absolute; inset: 5px 0; z-index: -1; box-sizing: border-box;
+    border-radius: 999px; background: var(--raised); border: 1px solid var(--line-strong); box-shadow: var(--shadow-float); pointer-events: none; }
+  .lw-min-restore.ctl-face { min-height: var(--ctl-hit); padding: 0 .65rem; --ctl-inset-y: 5px; --ctl-inset-x: 0; --ctl-r: 999px 0 0 999px; }
+  .lw-min-restore.ctl-face:hover::before, .lw-min-restore.ctl-face:focus-visible::before { background: var(--hover); }
+  .lw-min-pill .lw-min-close.ctl-face.is-icon { width: var(--ctl-hit); height: var(--ctl-hit); border-left: 0;
+    --ctl-inset-y: 5px; --ctl-inset-x: 0; --ctl-r: 0 999px 999px 0; }
+  .lw-min-pill .lw-min-close.ctl-face::before { border-left: 1px solid var(--line); }
+  .lw-min-pill .lw-min-close.ctl-face:hover::before, .lw-min-pill .lw-min-close.ctl-face:focus-visible::before { background: var(--bad-wash); }
   .lw-head { gap: .3rem; padding: .15rem 2px .15rem .5rem; }
   .lw-tools { gap: 0; }
   .lw-card.is-floating.is-dock .lw-head { gap: 2px; padding: .15rem 2px .15rem .45rem; }
@@ -397,9 +408,11 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
 .lw-audio-more:focus-visible, .lw-audio-btn:focus-visible, .lw-audio-seek:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .lw-audio-controls { display: flex; align-items: center; gap: .5rem; min-width: 0; flex-wrap: nowrap; }
 .lw-audio-btn { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: .3rem; min-height: 32px; padding: 0 .7rem;
-  border: 1px solid var(--line-strong); border-radius: 8px; background: var(--raised); color: var(--text); font: inherit; font-size: .8rem; font-weight: 600; cursor: pointer; white-space: nowrap; touch-action: manipulation; }
-.lw-audio-btn:hover { background: color-mix(in srgb, var(--text) 6%, var(--raised)); }
-.lw-audio-primary { background: var(--btn-primary-bg); border-color: var(--btn-primary-border); color: var(--accent); }
+  --ctl-bg: var(--raised); --ctl-bd: var(--line-strong); --ctl-r: 8px;
+  border: 1px solid var(--ctl-host-bd, var(--ctl-bd)); border-radius: var(--ctl-r); background: var(--ctl-host-bg, var(--ctl-bg));
+  color: var(--text); font: inherit; font-size: .8rem; font-weight: 600; cursor: pointer; white-space: nowrap; touch-action: manipulation; }
+.lw-audio-btn:hover { --ctl-bg: color-mix(in srgb, var(--text) 6%, var(--raised)); background: var(--ctl-host-bg, var(--ctl-bg)); }
+.lw-audio-primary { --ctl-bg: var(--btn-primary-bg); --ctl-bd: var(--btn-primary-border); color: var(--accent); }
 .lw-audio-play { width: 34px; padding: 0; }
 .lw-audio-seek { flex: 1 1 auto; min-width: 60px; height: 28px; margin: 0; accent-color: var(--accent); cursor: pointer; background: transparent; }
 .lw-audio-time { flex: none; font-size: .74rem; color: var(--muted); white-space: nowrap; }
@@ -425,8 +438,16 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
 @media (pointer: coarse), (max-width: 640px) {
   .lw-audio { padding: .5rem; }
   .lw-audio-more { width: 44px; height: 44px; }
-  .lw-audio-btn, .lw-audio-play, .lw-audio-seek, .lw-audio-rm, .lw-audio-rm-all { min-height: 44px; }
+  .lw-audio-seek { min-height: 44px; }
+}
+@media (width >= 640px) and (pointer: coarse) {
+  .lw-audio-btn, .lw-audio-play, .lw-audio-rm, .lw-audio-rm-all { min-height: 44px; }
   .lw-audio-play { width: 44px; }
+}
+@media (width < 640px) {
+  .lw-audio-btn.ctl-face { min-height: var(--ctl-hit); height: auto; border: 0 solid transparent; padding: calc(var(--ctl-inset-y, 5px) + .25rem) .7rem; }
+  .lw-audio-play.ctl-face.is-icon { width: var(--ctl-hit); min-width: var(--ctl-hit); height: var(--ctl-hit); min-height: var(--ctl-hit); padding: 0; }
+  .lw-audio-rm.ctl-face, .lw-audio-rm-all.ctl-face { min-height: var(--ctl-hit); height: auto; border: 0 solid transparent; }
 }
 
 /* Task #377 Stage 2: persistent #widget-stage inside #main (inherits #main viewport zoom once), fallback inline anchor,

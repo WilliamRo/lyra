@@ -596,6 +596,7 @@ button.senate-count:hover, .senate-count[aria-expanded="true"] { box-shadow: 0 0
   #senate-control .control-cfg { grid-area: cfg; }
 }
 @media (width < 640px) {
+  .storage-actions { gap: 0 .4rem; margin-top: .5rem; }
   #pane-senate .admin-section { padding: .7rem .75rem; }
   #pane-senate .admin-section > .pane-title { margin-bottom: .25rem; }
   #pane-senate .admin-section > .lede { font-size: .78rem; line-height: 1.32; margin-bottom: .4rem; }

@@ -333,11 +333,14 @@ class LocalPoolBrowserE2ETests(unittest.TestCase):
           c.wait_for("!!document.querySelector('button[data-group=\"provider\"]')", timeout=8)
           c.eval("document.querySelector('button[data-group=\"provider\"]').click()")
           c.wait_for(f"!!document.querySelector('.pool-card[data-pool-id=\"{pool_id}\"]')", timeout=8)
-          for sel in (
-            '.provider-section[data-provider="qwen"] .provider-head',
-            '.provider-section[data-provider="openai"] .provider-head',
-            f'.pool-card[data-pool-id="{pool_id}"]',
-          ):
+          expected_vis = (
+            ('.provider-section[data-provider="openai"] .provider-head', f'.pool-card[data-pool-id="{pool_id}"]')
+            if width < 640 else
+            ('.provider-section[data-provider="qwen"] .provider-head',
+             '.provider-section[data-provider="openai"] .provider-head',
+             f'.pool-card[data-pool-id="{pool_id}"]')
+          )
+          for sel in expected_vis:
             visible = c.eval(
               f"(() => {{ const el = document.querySelector('{sel}'); if (!el) return false;"
               " const r = el.getBoundingClientRect(); const cs = getComputedStyle(el);"
@@ -350,10 +353,27 @@ class LocalPoolBrowserE2ETests(unittest.TestCase):
           self.assertIn('157.2 tok/s', rail_text)
           self.assertIn('24.1 / 31.8 GiB', rail_text)
           self.assertNotIn('quota unknown', rail_text)
-          self.assertEqual(
-            c.eval("document.querySelector('.provider-section[data-provider=\"qwen\"] .prov-qwen').style.color"),
-            'rgb(97, 92, 237)',
-          )
+          if width < 640:
+            self.assertTrue(c.eval("document.querySelector('.provider-section[data-provider=\"qwen\"]').classList.contains('is-single-pool')"))
+            self.assertEqual(
+              c.eval("getComputedStyle(document.querySelector('.provider-section[data-provider=\"qwen\"] .provider-head')).display"),
+              'none',
+            )
+            inline_ico_vis = c.eval(
+              f"(() => {{ const el = document.querySelector('.pool-card[data-pool-id=\"{pool_id}\"] .pool-prov-ico .prov-qwen'); if (!el) return false;"
+              " const r = el.getBoundingClientRect(); const cs = getComputedStyle(el);"
+              " return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'; })()"
+            )
+            self.assertTrue(inline_ico_vis, f'expected merged inline Qwen icon to be visible at width={width} theme={theme}')
+            self.assertEqual(
+              c.eval(f"document.querySelector('.pool-card[data-pool-id=\"{pool_id}\"] .pool-prov-ico .prov-qwen').style.color"),
+              'rgb(97, 92, 237)',
+            )
+          else:
+            self.assertEqual(
+              c.eval("document.querySelector('.provider-section[data-provider=\"qwen\"] .prov-qwen').style.color"),
+              'rgb(97, 92, 237)',
+            )
           qwen_head = c.eval("document.querySelector('.provider-section[data-provider=\"qwen\"] .provider-head').textContent")
           self.assertIn('1 local, 1 online', qwen_head)
           self.assertNotIn('account', qwen_head)

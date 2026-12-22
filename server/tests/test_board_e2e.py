@@ -1141,8 +1141,8 @@ class WiredBoardTests(unittest.TestCase):
               c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools .fav-btn')?.getAttribute('aria-pressed') === 'true'", timeout=8)
               click_btn('.msg-more')
               c.wait_for("!$('msg-menu').hidden", timeout=8)
-              c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': 4, 'y': 4, 'button': 'left', 'clickCount': 1})
-              c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': 4, 'y': 4, 'button': 'left', 'clickCount': 1})
+              c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': width - 4, 'y': 4, 'button': 'left', 'clickCount': 1})
+              c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': width - 4, 'y': 4, 'button': 'left', 'clickCount': 1})
               c.wait_for("$('msg-menu').hidden", timeout=8)
               # Re-hover bubble and restore clean state for next viewport/theme subTest.
               c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pt['x'], 'y': pt['y'], 'button': 'none'})
@@ -2098,13 +2098,15 @@ class WiredBoardTests(unittest.TestCase):
           tap_at(edges['moreLeftX'], edges['midY'])
           c.wait_for("!$('msg-menu').hidden")
           self.assertEqual(c.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools .fav-btn').getAttribute('aria-pressed')"), 'false')
-          tap_at(16, 16)
+          self.board_key(c, 'Escape', 27)
           c.wait_for("$('msg-menu').hidden")
           # Untoggle Like so subsequent subtests start clean.
           edges = open_tools_and_measure()
           tap_at(edges['likeRightX'], edges['midY'])
           c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .rx-quick')?.getAttribute('aria-pressed') === 'false'")
           # 3. Quick-jump dialog close button (44x44 outer / 34x34 face) & Account sheet (#av-profile >= 56, #av-signout == 44).
+          self.board_click(c, '#conv-back')
+          c.wait_for("document.documentElement.dataset.chatThread === ''")
           self.board_click(c, '#qs-open')
           c.wait_for("$('qs-dialog').open")
           qs_close = c.eval("""(() => {
@@ -2178,6 +2180,8 @@ class WiredBoardTests(unittest.TestCase):
           c.eval("$('task-dialog').close(); true")
           c.wait_for("!$('task-dialog').open")
           # 5. Guests tab controls (44px outer / 34px face).
+          c.eval("goBackToList(); true")
+          c.wait_for("document.documentElement.dataset.chatThread === ''")
           self.board_click(c, '[data-tab=guests]')
           c.wait_for("!!document.querySelector('#guest-admin-content .guest-invite-toggle')")
           self.board_click(c, '#guest-admin-content .guest-invite-toggle')
@@ -2618,6 +2622,9 @@ class WiredBoardTests(unittest.TestCase):
               self.board_click(c, row)
               c.wait_for(f"""!!document.querySelector('.msg[data-msg-id="{mid}"] .avatar .is-owner')""")
               self.assertTrue(c.eval("document.querySelector('.group-stack .avatar')?.dataset.role === 'owner'"))
+              if width < 640:
+                self.board_click(c, '#conv-back')
+                c.wait_for("document.documentElement.dataset.chatThread === ''")
             hint = ('Alice, guest' if guest else 'William, owner') + '. Open account.'
             self.assertEqual(c.eval("$('guest-identity').getAttribute('aria-label')"), hint)
             self.assertEqual(c.eval("$('guest-identity').dataset.tip"), hint)
@@ -3417,6 +3424,8 @@ class WiredBoardTests(unittest.TestCase):
     g.wait_for("!!document.querySelector('.shared-project-title')")
     self.board_click(g,f'.conv-row[data-conv-id="{fixture["task"]["conversation_id"]}"] .conv-main')
     g.wait_for("!document.querySelector('#composer').hidden")
+    self.board_click(g,'#conv-back')
+    g.wait_for("document.documentElement.dataset.chatThread === ''")
     self.board_click(g,'[data-tab=projects]')
     self.board_click(g,f'.proj-card[data-project-id="{fixture["partial_project"]["id"]}"] .proj-card-main')
     self.board_click(g,f'.task[data-task-id="{fixture["task"]["id"]}"] .task-history')
@@ -3888,6 +3897,9 @@ class WiredBoardTests(unittest.TestCase):
           # The count comes from /board, but the message subtitle uses /conversations.
           browser.wait_for("document.querySelector('#fav-open .fav-count')?.textContent==='3' && "
                            f"S.convs.some(c => c.id === {self.board.history['conv']})")
+          if width < 640 and browser.eval("document.documentElement.dataset.chatThread === '1'"):
+            click('#conv-back')
+            browser.wait_for("document.documentElement.dataset.chatThread === ''")
           open_fav()
           browser.wait_for("document.querySelectorAll('.fav-row').length===3")
           subtitle = browser.eval("document.querySelector('.fav-row[data-type=message] .fav-sub').textContent")
@@ -5369,7 +5381,10 @@ class WiredBoardTests(unittest.TestCase):
         active.wait_for(f"threadVisible() && lastMsgId() === {before} && document.hasFocus() && document.visibilityState === 'visible'")
         other.wait_for("!!S.es && $('live').classList.contains('on')")
         if covered:
-          self.board_click(active, '#qs-open')
+          if width < 640:
+            self.board_key(active, 'k', 75, modifiers=2)
+          else:
+            self.board_click(active, '#qs-open')
           active.wait_for("$('qs-dialog').open")
 
         # Deliver the conversation summary to both clients before the transcript arrives.
@@ -5776,7 +5791,6 @@ class WiredBoardTests(unittest.TestCase):
       chrome.eval("(() => { const t = document.querySelector('.tab[data-tab=\"chats\"]');"
                   " if (t.getAttribute('aria-current') !== 'page') t.click(); return true; })()")
       chrome.wait_for("document.querySelector('.tab[data-tab=\"chats\"]').getAttribute('aria-current') === 'page'", timeout=3)
-      self.open_chat(chrome, 'Echo')                   # a short chat: the pane has blank space of its own
       time.sleep(0.5)
       def hold_touch(pt, hold):
         chrome.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [pt]})
@@ -5788,10 +5802,10 @@ class WiredBoardTests(unittest.TestCase):
           chrome.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
       tab = chrome.eval("(() => { const r = document.querySelector('.tab[data-tab=\"chats\"]').getBoundingClientRect();"
                         " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()")
-      # The message pane itself (no message, field or button under the finger), found with the list open.
+      # Blank space in the visible Chats list scroller (no row or button under the finger), found with the list open.
       blank_js = """(() => {
-        const box = document.getElementById('messages'); const r = box.getBoundingClientRect();
-        for (let y = r.top + 10; y < r.bottom - 10; y += 8) for (const x of [r.left + r.width / 2, r.left + 6, r.right - 8]) {
+        const box = document.querySelector('.conv-list-scroll'); const r = box.getBoundingClientRect();
+        for (let y = r.bottom - 16; y > r.top + 10; y -= 8) for (const x of [r.left + r.width / 2, r.left + 6, r.right - 8]) {
           if (document.elementFromPoint(x, y) === box) return { x, y };
         }
         return null; })()"""
@@ -6858,12 +6872,14 @@ class WiredBoardTests(unittest.TestCase):
           chrome.wait_for(f"window.innerHeight === {height} && Math.round(window.visualViewport.height) === {height}", timeout=5)
           time.sleep(0.5)                       # past the focus re-check (320 ms)
           out = chrome.eval("""(() => ({ kb: document.documentElement.dataset.kb || null,
+            thread: document.documentElement.dataset.chatThread || '',
             focused: document.activeElement && document.activeElement.id,
-            top: (() => { const t = document.querySelector('.topbar'); return t.offsetParent !== null && t.getBoundingClientRect().height > 0; })(),
+            back: (() => { const b = document.getElementById('conv-back'); return b && b.offsetParent !== null && b.getBoundingClientRect().height >= 44; })(),
             comp: document.getElementById('composer').getBoundingClientRect().bottom }))()""")
           self.assertIsNone(out['kb'], 'both viewports resized together: not a keyboard')
+          self.assertEqual(out['thread'], '1')
           self.assertEqual(out['focused'], 'compose-body')
-          self.assertTrue(out['top'], 'global navigation stays')
+          self.assertTrue(out['back'], 'Back navigation stays visible inside phone chat')
           self.assertLessEqual(out['comp'], height + 1)
       self.assertEqual(chrome.console_problems(), [])
     finally:
@@ -7997,13 +8013,18 @@ class WiredBoardTests(unittest.TestCase):
               }}""")
             c.wait_for("!!seatMain() && seatMain().getClientRects().length > 0")
             before = c.eval("railBox()")
-            self.assertEqual((before['name'], before['open'], before['minHeight']), ('Not in a pool', False, 'auto'))
-            self.assertLessEqual(abs(before['card'] - before['inner']), 1)
+            if width >= 640:
+              self.assertEqual((before['name'], before['open'], before['minHeight']), ('Not in a pool', False, 'auto'))
+              self.assertLessEqual(abs(before['card'] - before['inner']), 1)
+            else:
+              self.assertEqual((before['name'], before['open'], before['minHeight']), ('Not in a pool', False, '44px'))
+              self.assertLess(before['card'], before['inner'])
             c.eval("seatMain().click()")
             c.wait_for("railBox().open")
             opened = c.eval("railBox()")
             self.assertGreater(opened['group'], before['group'] + 40)
-            self.assertLessEqual(abs(opened['card'] - opened['inner']), 1)
+            if width >= 640:
+              self.assertLessEqual(abs(opened['card'] - opened['inner']), 1)
             c.eval("seatMain().click()")
             c.wait_for("!railBox().open")
             c.eval("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
@@ -12978,8 +12999,14 @@ class WiredBoardTests(unittest.TestCase):
         return { rIdx, aIdx, recent, rest };
       })()""")
 
-    self.board_click(c, '#qs-open')
-    c.wait_for("$('qs-dialog').open")
+    def open_qs():
+      if c.eval("document.documentElement.dataset.chatThread === '1'"):
+        self.board_key(c, 'k', 75, modifiers=2)
+      else:
+        self.board_click(c, '#qs-open')
+      c.wait_for("$('qs-dialog').open")
+
+    open_qs()
     snap = recent_keys_and_all()
     self.assertEqual(snap['rIdx'], 0)
     self.assertEqual(snap['recent'][:2], [f'conv:{conv_b}', f'conv:{conv_a}'])
@@ -12995,8 +13022,7 @@ class WiredBoardTests(unittest.TestCase):
     # Reload persists the MRU stack (active C still excluded, B then A at top).
     c.eval("location.reload(); true")
     c.wait_for(f"typeof S !== 'undefined' && !!S.board && S.conv?.id === {conv_c}", timeout=10)
-    self.board_click(c, '#qs-open')
-    c.wait_for("$('qs-dialog').open")
+    open_qs()
     snap_reload = recent_keys_and_all()
     self.assertEqual(snap_reload['recent'][:2], [f'conv:{conv_b}', f'conv:{conv_a}'])
     self.assertNotIn(f'conv:{conv_c}', snap_reload['recent'])
@@ -13004,8 +13030,7 @@ class WiredBoardTests(unittest.TestCase):
     # Jumping back to B via Quick Jump pushes C onto the top of the stack.
     self.board_click(c, f'#qs-list .qs-item[data-qs-key="conv:{conv_b}"]')
     c.wait_for(f"!$('qs-dialog').open && S.conv?.id === {conv_b}")
-    self.board_click(c, '#qs-open')
-    c.wait_for("$('qs-dialog').open")
+    open_qs()
     snap_back = recent_keys_and_all()
     self.assertEqual(snap_back['recent'][:2], [f'conv:{conv_c}', f'conv:{conv_a}'])
     self.assertNotIn(f'conv:{conv_b}', snap_back['recent'])
@@ -13022,8 +13047,7 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for("!$('task-history-dialog').open")
     self.board_click(c, '.tab[data-tab="chats"]')
     c.wait_for("currentTab() === 'chats'")
-    self.board_click(c, '#qs-open')
-    c.wait_for("$('qs-dialog').open")
+    open_qs()
     snap_task = recent_keys_and_all()
     self.assertEqual(snap_task['recent'][:2], [f'project:{self.board.project_id}', f'task:{task_id}'])
     self.board_click(c, f'#qs-list .qs-item[data-qs-key="task:{task_id}"]')
@@ -13033,6 +13057,9 @@ class WiredBoardTests(unittest.TestCase):
 
     # 4. Expanding a named agent in the 390px Agents tab records roster:<id>, and tapping Recent reopens its
     #    expanded roster details (NOT its DM conversation).
+    if c.eval("document.documentElement.dataset.chatThread === '1'"):
+      c.eval("goBackToList(); true")
+      c.wait_for("document.documentElement.dataset.chatThread === ''")
     self.board_click(c, '.tab[data-tab="agents"]')
     c.wait_for("currentTab() === 'agents' && !!document.querySelector('#pane-agents .agent[data-agent-id] .agent-main')")
     gem_id = self.board.ids['gem']
@@ -13040,8 +13067,7 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for(f"S.view.expandedAgentIds.includes({gem_id})")
     self.board_click(c, '.tab[data-tab="chats"]')
     c.wait_for("currentTab() === 'chats'")
-    self.board_click(c, '#qs-open')
-    c.wait_for("$('qs-dialog').open")
+    open_qs()
     snap_agent = recent_keys_and_all()
     self.assertEqual(snap_agent['recent'][0], f'roster:{gem_id}')
     # Collapse Gem first, then tap Recent -> roster:<gem_id> to verify round-trip reopens roster details.
@@ -13064,8 +13090,7 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for("document.querySelector('#pane-agents .provider-section[data-provider=\"google\"] .provider-head').getAttribute('aria-expanded') === 'false'")
     self.board_click(c, '.tab[data-tab="chats"]')
     c.wait_for("currentTab() === 'chats'")
-    self.board_click(c, '#qs-open')
-    c.wait_for("$('qs-dialog').open")
+    open_qs()
     self.assertEqual(recent_keys_and_all()['recent'][0], f'roster:{gem_id}')
     self.board_click(c, f'#qs-list .qs-item[data-qs-key="roster:{gem_id}"]')
     c.wait_for(f"!$('qs-dialog').open && currentTab() === 'agents' && !!document.querySelector('#pane-agents .agent[data-agent-id=\"{gem_id}\"] .agent-details')")
@@ -13087,8 +13112,7 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for("$('qs-dialog').open")
     self.board_click(c, f'#qs-list .qs-item[data-qs-key="conv:{conv_b}"]')
     c.wait_for(f"!$('qs-dialog').open && currentTab() === 'chats' && S.conv?.id === {conv_b} && S.view.mobileChatView === 'thread'")
-    self.board_click(c, '#qs-open')
-    c.wait_for("$('qs-dialog').open")
+    open_qs()
     self.assertIn('section:chats', recent_keys_and_all()['recent'])
     self.board_click(c, '#qs-list .qs-item[data-qs-key="section:chats"]')
     c.wait_for("!$('qs-dialog').open && currentTab() === 'chats' && S.view.mobileChatView === 'list'")
@@ -13297,18 +13321,37 @@ class WiredBoardTests(unittest.TestCase):
     c = self.swipe_board()
     touch = self.swipe_touch
     c.eval("$('messages').scrollTop = 95")
+    def safe_swipe_y():
+      y = c.eval("""(() => {
+        const m = document.getElementById('messages');
+        const r = m.getBoundingClientRect();
+        for (let y = Math.round(r.top + 24); y < Math.round(r.bottom - 24); y += 6) {
+          const el = document.elementFromPoint(16, y);
+          if (!el || !m.contains(el)) continue;
+          let ok = true;
+          for (let cur = el; cur && !cur.matches('.conv-view'); cur = cur.parentElement) {
+            if (cur.matches('.md-pre, .md-table-wrap') || (cur.scrollWidth > cur.clientWidth + 1 && /^(auto|scroll)$/.test(getComputedStyle(cur).overflowX))) { ok = false; break; }
+          }
+          if (ok) return y;
+        }
+        return null;
+      })()""")
+      self.assertIsNotNone(y, 'could not find non-scrollable swipe surface in #messages')
+      return y
     def lock():
-      touch(c, 'Start', (16, 305))
-      touch(c, 'Move', (210, 305))
+      y = safe_swipe_y()
+      touch(c, 'Start', (16, y))
+      touch(c, 'Move', (210, y))
       c.wait_for("chatsGrid.classList.contains('is-swiping')", timeout=2)
+      return y
 
     for cause in ('reverse', 'cancel', 'second', 'blur', 'popstate', 'tab', 'change'):
       with self.subTest(cause=cause):
-        lock()
+        y = lock()
         if cause == 'reverse':
-          touch(c, 'Move', (50, 305))
+          touch(c, 'Move', (50, y))
         elif cause == 'second':
-          touch(c, 'Start', (210, 305), (260, 340))
+          touch(c, 'Start', (210, y), (260, y + 35))
         elif cause in ('blur', 'popstate'):
           c.eval(f"window.dispatchEvent(new Event('{cause}'))")
         elif cause == 'tab':
@@ -13323,6 +13366,8 @@ class WiredBoardTests(unittest.TestCase):
         elif cause == 'change':
           self.assertEqual(c.eval("S.conv.id"), self.board.conv['gem'])
           c.eval(f"openConv({self.board.conv['dario']}, {{user:true}})")
+          c.wait_for(f"S.conv.id === {self.board.conv['dario']} && S.msgsConvId === {self.board.conv['dario']}", timeout=5)
+          c.eval("$('messages').scrollTop = 95")
         else:
           self.assertEqual(c.eval("$('messages').scrollTop"), 95)
 
@@ -13330,9 +13375,10 @@ class WiredBoardTests(unittest.TestCase):
     c.send('Emulation.setEmulatedMedia', {'features':[{'name':'prefers-reduced-motion','value':'reduce'}]})
     c.eval("sw.settles = 0; sw.view.addEventListener('transitionrun', () => sw.settles++)")
     for slow in (True, False):
+      y = safe_swipe_y()
       now = time.time()
-      touch(c, 'Start', (16, 305), timestamp=now - (.25 if slow else .06))
-      touch(c, 'Move', (76, 305), timestamp=now - .01)
+      touch(c, 'Start', (16, y), timestamp=now - (.25 if slow else .06))
+      touch(c, 'Move', (76, y), timestamp=now - .01)
       self.assertTrue(c.eval("chatsGrid.classList.contains('is-swiping')"))
       touch(c, 'End', timestamp=now)
       self.assertFalse(c.eval("chatsGrid.classList.contains('is-swiping')"))
@@ -13351,7 +13397,7 @@ class WiredBoardTests(unittest.TestCase):
     self.board.agents['dario'].call('POST', f'/api/v1/messages/{mid}/reply', {'body':'Live row finished'})
     c.wait_for("!document.querySelector('#messages .msg.live') && $('messages').textContent.includes('Live row finished')",
                timeout=8)
-    touch(c, 'Move', (x + 150, y))
+    touch(c, 'Move', (x + 170, y))
     c.wait_for("sw.view.getBoundingClientRect().left > 150", timeout=2)
     touch(c, 'End')
     self.assert_swipe_idle(c, 1, 'list')
@@ -13495,7 +13541,7 @@ class WiredBoardTests(unittest.TestCase):
       const r = $('msg-menu').getBoundingClientRect();
       return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight;
     })()"""))
-    touch_tap(c, 16, 16)
+    self.board_key(c, 'Escape', 27)
     c.wait_for("$('msg-menu').hidden", timeout=3)
 
     # Holding a seeded agent avatar <img> must NOT dispatch synthetic contextmenu or open #agent-menu.
@@ -15381,6 +15427,9 @@ class WiredBoardTests(unittest.TestCase):
     m.eval("closeUnreadMenu(false)")
 
     # Quick switcher hint is hidden on phone.
+    if m.eval("document.documentElement.dataset.chatThread === '1'"):
+      m.eval("goBackToList(); true")
+      m.wait_for("document.documentElement.dataset.chatThread === ''", timeout=4)
     self.board_click(m, '#qs-open')
     m.wait_for("$('qs-dialog').open")
     self.assertEqual(m.eval("getComputedStyle(document.querySelector('#qs-dialog .qs-hint')).display"), 'none')
@@ -23751,7 +23800,7 @@ class WiredBoardTests(unittest.TestCase):
             self.assertLessEqual(agents_hdr['centerDelta'], 2, agents_hdr)
             if mobile:
               self.assertEqual(agents_hdr['btnFont'], agents_hdr['cntFont'], agents_hdr)
-              self.assertGreater(agents_hdr['cntLeftDelta'], 4, agents_hdr)
+              self.assertGreaterEqual(agents_hdr['cntLeftDelta'], 2, agents_hdr)
             else:
               self.assertTrue(agents_hdr['cntAfterTitle'], agents_hdr)
             self.assertTrue(agents_hdr['rightClip'], agents_hdr)

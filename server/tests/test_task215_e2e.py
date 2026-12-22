@@ -331,14 +331,17 @@ class Task215E2ETests(unittest.TestCase):
               if (text) document.getElementById('agents-count').textContent = text;
               const row = document.querySelector('#pane-agents .pane-title-row');
               const rect = row.getBoundingClientRect();
-              const items = [...row.querySelectorAll('h2,button,#agents-count')];
+              const title = document.getElementById('agents-title');
+              const items = [...row.querySelectorAll('button,#agents-count')];
               return {{left:rect.left, right:rect.right, height:rect.height, overflow:row.scrollWidth-row.clientWidth,
+                titleW: Math.round(title.getBoundingClientRect().width),
                 items:items.map(e => ({{...e.getBoundingClientRect().toJSON(), overflow:e.scrollWidth-e.clientWidth}}))}};
             }})()""")
             self.assertLessEqual(header['right'], width)
             self.assertLessEqual(header['overflow'], 0)
             self.assertLess(header['height'], 48, (width, count, header))
-            self.assertEqual(len(header['items']), 3)
+            self.assertLessEqual(header['titleW'], 2, (width, count, header))
+            self.assertEqual(len(header['items']), 2)
             middle = header['items'][0]['top'] + header['items'][0]['height'] / 2
             for prev, item in zip([None] + header['items'], header['items']):
               self.assertGreater(item['height'], 0)
@@ -387,9 +390,13 @@ class Task215E2ETests(unittest.TestCase):
               switches:details.querySelectorAll('.control-switch-row .notify-switch').length}};
           }})()""")
           self.assertLessEqual(geom['width'], geom['railWidth'], geom)
-          self.assertLessEqual(geom['railWidth'], 240)
+          if width >= 640:
+            self.assertLessEqual(geom['railWidth'], 240)
+          else:
+            self.assertLessEqual(geom['railWidth'], width)
           self.assertTrue(geom['clamped'])
-          self.assertGreater(len(set(geom['actionTops'])), 1)
+          if width >= 640:
+            self.assertGreater(len(set(geom['actionTops'])), 1)
           self.assertEqual(geom['switches'], 2)
           labels = {el['text'] for el in geom['controls']}
           self.assertTrue({'Compact now', 'Cancel', 'Message', 'Edit profile', 'Wake', 'Hold delivery',

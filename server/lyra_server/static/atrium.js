@@ -4843,7 +4843,7 @@
       var glyphGrid = makeNode(doc, 'div', { class: 'atrium-glyph-grid', role: 'group', 'aria-label': 'Glyph' }, GLYPH_IDS.map(function (gid) {
         var b = makeNode(doc, 'button', {
           type: 'button',
-          class: 'atrium-glyph-btn',
+          class: 'atrium-glyph-btn ctl-face is-icon',
           'data-glyph': gid,
           'aria-label': gid,
           'aria-pressed': (draft.kind === 'glyph' && gid === draft.glyph) ? 'true' : 'false',
@@ -5081,7 +5081,7 @@
             'aria-label': 'Icon name',
           });
           var rErr = makeNode(doc, 'p', { class: 'atrium-picker-err', hidden: !renameErrMsg, text: renameErrMsg });
-          var rSave = makeNode(doc, 'button', { type: 'button', class: 'primary atrium-strip-btn', text: 'Save', disabled: renameBusy });
+          var rSave = makeNode(doc, 'button', { type: 'button', class: 'primary atrium-strip-btn ctl-face', text: 'Save', disabled: renameBusy });
           var doRename = function () {
             if (renameBusy) return;
             var nm = rInput.value.trim();
@@ -5125,7 +5125,7 @@
               makeNode(doc, 'div', { class: 'atrium-strip-acts' }, [
                 makeNode(doc, 'button', {
                   type: 'button',
-                  class: 'quiet atrium-strip-btn',
+                  class: 'quiet atrium-strip-btn ctl-face',
                   text: 'Cancel',
                   onclick: function () { renamingId = null; renameErrMsg = ''; paintCustomStrip(); },
                 }),
@@ -5148,13 +5148,13 @@
           acts = makeNode(doc, 'div', { class: 'atrium-strip-acts' }, [
             makeNode(doc, 'button', {
               type: 'button',
-              class: 'quiet atrium-strip-btn',
+              class: 'quiet atrium-strip-btn ctl-face',
               text: 'Rename',
               onclick: function () { renamingId = sel.id; renameErrMsg = ''; paintCustomStrip(); },
             }),
             makeNode(doc, 'button', {
               type: 'button',
-              class: 'quiet atrium-strip-btn is-danger',
+              class: 'quiet atrium-strip-btn is-danger ctl-face',
               'data-at-pop-act': 'icon-del:' + sel.id,
               text: 'Delete',
               onclick: function (ev) { openDeleteIconConfirm(sel, ev.currentTarget); },

@@ -494,6 +494,9 @@ class Task321Batch2E2E(unittest.TestCase):
 
     # 4. Phone viewport (390x844): Guests limit=3 (+3), >=44px target, bottom sheet, Joined list<->detail, zero overflow.
     c.send('Emulation.setDeviceMetricsOverride', {'width': 390, 'height': 844, 'deviceScaleFactor': 2, 'mobile': True})
+    if c.eval("document.documentElement.dataset.chatThread === '1'"):
+      self.board_click(c, '#conv-back')
+      c.wait_for("document.documentElement.dataset.chatThread === ''", timeout=5)
     self.board_click(c, '[data-tab="projects"]')
     c.wait_for("document.querySelectorAll('.proj-detail .project-guests-btn .avatar-row .avatar').length === 3", timeout=6)
     phone_guest = c.eval("""(() => {
