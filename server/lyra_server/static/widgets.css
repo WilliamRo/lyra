@@ -735,3 +735,51 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
   .lw-dlg.lw-editor-dlg .lw-ed-panel { min-height: 200px; }
   .lw-dlg.lw-editor-dlg .lw-ed-code { min-height: 180px; }
 }
+
+/* Task #422 Phase 1: Local file/folder bridge bar, consent dialog, send-gate modal & Stop control. */
+.lw-files-bar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: .3rem .5rem;
+  min-height: 32px; padding: .2rem .65rem; border-bottom: 1px solid var(--line);
+  background: var(--bg-2); color: var(--muted); font-size: .78rem; }
+.lw-files-bar[hidden] { display: none; }
+.lw-files-bar.is-sending { background: var(--warn-wash); color: var(--text); }
+.lw-files-bar.is-stopped { background: var(--bg-2); color: var(--muted); }
+.lw-files-bar .lw-i { flex: none; }
+.lw-files-bar-txt { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.lw-files-bar-acts { display: inline-flex; align-items: center; gap: .35rem; margin-left: auto; flex: none; }
+.lw-files-stop { display: inline-flex; align-items: center; justify-content: center; min-height: 26px; padding: 0 .65rem;
+  border-radius: 999px; border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--line));
+  background: color-mix(in srgb, var(--bad) 14%, var(--card)); color: var(--bad); font-weight: 700; }
+.lw-files-stop:hover { background: color-mix(in srgb, var(--bad) 22%, var(--card)); }
+.lw-files-stop:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.lw-files-dlg { box-sizing: border-box; }
+.lw-files-dlg .lw-dlg-body { overflow-x: hidden; }
+.lw-files-dlg .lw-files-msg { margin: 0 0 .55rem; font-size: .86rem; line-height: 1.45; overflow-wrap: anywhere; }
+.lw-files-dlg .lw-files-muted { color: var(--muted); font-size: .8rem; }
+.lw-files-note { margin: 0 0 .55rem; padding: .45rem .6rem; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, var(--card)); font-size: .8rem; line-height: 1.4; }
+.lw-files-warn { margin: 0 0 .55rem; padding: .45rem .6rem; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));
+  background: var(--warn-wash); color: var(--text); font-size: .82rem; font-weight: 600; line-height: 1.4; }
+.lw-files-note-box { margin: 0 0 .55rem; padding: .4rem .6rem; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--bg-2); font-size: .82rem; overflow-wrap: anywhere; }
+.lw-files-note-label { font-weight: 600; color: var(--muted); }
+.lw-files-check { display: inline-flex; align-items: center; gap: .45rem; min-height: 36px; font-size: .84rem; cursor: pointer; }
+.lw-files-payload { margin: .45rem 0 .6rem; padding: .55rem .65rem; max-height: 14rem; overflow: auto;
+  border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg-2); color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: .78rem;
+  line-height: 1.4; white-space: pre-wrap; word-break: break-word; }
+.lw-files-sec { margin-bottom: .75rem; min-width: 0; }
+.lw-files-h { margin: 0 0 .35rem; font-size: .82rem; font-weight: 650; color: var(--muted); }
+.lw-files-list { list-style: none; margin: 0 0 .4rem; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; width: 100%; min-width: 0; }
+.lw-files-row { display: flex; align-items: center; justify-content: space-between; gap: .5rem; min-height: 34px; min-width: 0; max-width: 100%; font-size: .84rem; }
+.lw-files-row > span:first-child { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.lw-files-name { flex: 1 1 auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lw-files-row .lw-act { flex: none; white-space: nowrap; margin-right: 0; }
+.lw-files-forget { color: var(--bad); }
+@media (max-width: 640px), (hover: none), (pointer: coarse) {
+  .lw-files-bar { min-height: 44px; padding: .25rem .65rem; }
+  .lw-files-bar .lw-act, .lw-files-stop, .lw-files-check, .lw-files-sec .lw-act, .lw-files-row .lw-act { min-height: 44px; }
+  .lw-files-sec .lw-act, .lw-files-row .lw-act { min-width: 44px; }
+  .lw-files-dlg .lw-dlg-foot .lw-act { min-height: 44px; }
+}

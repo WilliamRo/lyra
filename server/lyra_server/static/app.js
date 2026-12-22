@@ -332,7 +332,7 @@ function purgeAudioAccount(pid, broadcast) {
     const drop = (n) => { try { indexedDB.deleteDatabase(n); } catch (_e) { /* ignore */ } };
     if (dbName) drop(dbName);
     indexedDB.databases?.().then((ds) => ds?.forEach((d) => {
-      if (d?.name?.startsWith('lyra-audio-v1-') && d.name.endsWith('-' + p)) drop(d.name);
+      if (d?.name?.startsWith('lyra-') && d.name.endsWith('-' + p)) drop(d.name);
     })).catch(() => {});
   }
 }

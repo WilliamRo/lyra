@@ -10,7 +10,7 @@
     "agent-memory.js": "268cc770",
     "agent-menu.js": "f8aaed63",
     "app.css": "b43ae267",
-    "app.js": "cca5e9f8",
+    "app.js": "633b0c9b",
     "atrium.css": "72f33880",
     "atrium.js": "e8eaf05c",
     "avatar-editor.css": "5cc263a4",
@@ -85,9 +85,10 @@
     "viewport-zoom.css": "be3f0829",
     "viewport-zoom.js": "e68bc5ed",
     "widget-editor.js": "435c89f1",
+    "widget-files.js": "a85e77a7",
     "widget-p2p.js": "2589d6f1",
-    "widgets.css": "c4c28832",
-    "widgets.js": "9624c74d",
+    "widgets.css": "25aa60b8",
+    "widgets.js": "d311c5c4",
     "work-inspector.css": "4670a4c9",
     "work-inspector.js": "11bccc8c",
     "work-pop.css": "5dc6085b",
@@ -212,6 +213,11 @@
       js: ['widgets.js'],
       check: function () { return !!root.LyraWidgets; },
     },
+    'widget-files': {
+      css: [],
+      js: ['widget-files.js'],
+      check: function () { return !!root.LyraWidgetFiles; },
+    },
     'widget-p2p': {
       css: [],
       js: ['widget-p2p.js'],
@@ -286,7 +292,6 @@
 
   var IDLE_PREFETCH = ['members', 'imgpop', 'comments', 'memory-citations', 'pins', 'roster-reorder', 'viewport-zoom', 'work-pop'];
 
-  // Canonical stylesheet cascade order matching original index.html (katex & imgpop before app.css).
   var CSS_ORDER = [
     'vendor/katex/katex.min.css',
     'markdown.css',
@@ -491,7 +496,6 @@
   }
 
   if (typeof root.document !== 'undefined' && root.document && typeof root.document.addEventListener === 'function') {
-    // Capture-phase error listener catches failed eager AND lazy /static/ scripts & stylesheets.
     root.document.addEventListener('error', function (ev) {
       var target = ev && ev.target;
       if (!isStaticResourceTarget(target)) return;
@@ -571,7 +575,6 @@
     inflightJs[rel] = new Promise(function (resolve, reject) {
       var script = d.createElement('script');
       script.src = url;
-      // Sign-out must not queue the independent login screen behind a stalled board panel.
       script.async = rel === 'signin-prompt.js';
       script.dataset.lyraLazyManaged = '1';
       script.addEventListener('load', function () {

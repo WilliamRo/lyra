@@ -323,6 +323,8 @@ class StaticHygieneTests(unittest.TestCase):
       ('widgets.js', 'atrium.js'): {'LyraAtrium'},
       # Task #413: lazy widget editor loaded on Edit/Reopen click and guarded when unloaded.
       ('widgets.js', 'widget-editor.js'): {'LyraWidgetEditor'},
+      # Task #422 Phase 1: lazy local file bridge loaded on demand from widgets.js.
+      ('widgets.js', 'widget-files.js'): {'LyraWidgetFiles'},
       # ensureQuickRefs is invoked by the switcher, after its label helper is available.
       ('quick-switcher.js', 'quick-refs.js'): {'LyraQuickRefs'},
       ('quick-refs.js', 'quick-switcher.js'): {'quickConvLabel'},

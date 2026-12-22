@@ -196,6 +196,8 @@
     const mapSize = (desc(Map.prototype, 'size') || {}).get;
     const iterNext = Object.getPrototypeOf(new Map().keys()).next;
     const arrIsArray = Array.isArray, reTest = RegExp.prototype.test;
+    const objAssign = Object.assign;
+    const strSlice = String.prototype.slice, strTrim = String.prototype.trim;
     const arrPush = Array.prototype.push, arrShift = Array.prototype.shift;
     const arrIndexOf = Array.prototype.indexOf, arrSplice = Array.prototype.splice;
     const Prom = Promise, promThen = Prom.prototype.then;
@@ -204,6 +206,8 @@
     const clearTimer = typeof window.clearTimeout === 'function' ? window.clearTimeout.bind(window) : null;
     const PRE_MEDIA_CAP = 16, PRE_MEDIA_TIMEOUT_MS = 5000;
     const MEDIA_ID_RE = /^[1-9][0-9]{0,15}$/;
+    const FILE_ID_RE = /^[0-9a-f]{32}$/;
+    const FILE_SLICE_MAX = 16 * 1024 * 1024;
     const MEDIA_MIMES_OK = freeze(Object.assign(Object.create(null), { 'image/webp': 1, 'image/png': 1, 'image/jpeg': 1, 'image/gif': 1 }));
     const MEDIA_MAX_ENTRIES = 32, MEDIA_MAX_BYTES = 32 * 1024 * 1024, MEDIA_MAX_ITEM_BYTES = 10 * 1024 * 1024;
     const nav = navigator;
@@ -235,7 +239,11 @@
     const lockedScrollEls = new Map();
     const pendingOverflow = new Map();
     let isPreview = false, previewStyleEl = null, previewMO = null, previewLockRaf = 0;
-    const feat = freeze({ avatars: !!(FEAT && FEAT.avatars), chat: !!(FEAT && FEAT.chat), float: !!(FEAT && FEAT.float), audio: !!(FEAT && FEAT.audio), media: !!(FEAT && FEAT.media) });
+    const feat = freeze({
+      avatars: !!(FEAT && FEAT.avatars), chat: !!(FEAT && FEAT.chat), float: !!(FEAT && FEAT.float),
+      audio: !!(FEAT && FEAT.audio), media: !!(FEAT && FEAT.media),
+      files: !!(FEAT && FEAT.files), hdf5: false,
+    });
     const send = (msg) => { if (port) apply(post, port, [msg]); };
     const onCancelledRelease = (ev) => {
       if (!ev || ev.isTrusted !== true) return;
@@ -398,7 +406,7 @@
       if (!port) { reject({ code: 'not_ready', message: 'The widget is still starting.' }); return; }
       const id = 'c' + (++cseq);
       apply(mapSet, calls, [id, { resolve, reject }]);
-      send(Object.assign({ type, id }, data));
+      send(objAssign({ type, id }, data));
     });
     const clearPreMedia = (message) => {
       const err = { code: 'not_ready', message: message || 'The widget is closing.' };
@@ -1202,6 +1210,86 @@
         },
       });
     }
+    if (feat.files) {
+      const normFileId = (id) => (typeof id === 'string' && apply(reTest, FILE_ID_RE, [id]) ? id : null);
+      const normFileNote = (n) => (typeof n === 'string' ? apply(strSlice, apply(strTrim, n, []), [0, 200]) : '');
+      const normFileAccept = (a) => {
+        if (typeof a === 'string') {
+          const s = apply(strSlice, apply(strTrim, a, []), [0, 64]);
+          return s ? [s] : null;
+        }
+        if (arrIsArray(a)) {
+          const out = [];
+          for (let i = 0; i < a.length && out.length < 16; i++) {
+            if (typeof a[i] !== 'string') continue;
+            const s = apply(strSlice, apply(strTrim, a[i], []), [0, 64]);
+            if (s) apply(arrPush, out, [s]);
+          }
+          return out.length ? out : null;
+        }
+        return null;
+      };
+      api.files = freeze({
+        pick(opts) {
+          const o = opts && typeof opts === 'object' && !arrIsArray(opts) ? opts : {};
+          const kind = o.kind === undefined ? 'file' : o.kind;
+          if (kind !== 'file' && kind !== 'folder') return promReject({ code: 'not_allowed', message: 'Kind must be "file" or "folder".' });
+          if (!port) return promReject({ code: 'not_ready', message: 'The widget is still starting.' });
+          if (!active()) return promReject({ code: 'no_gesture', message: 'Opening a file needs a click or a key press.' });
+          return call('lw:files-pick', { kind, accept: normFileAccept(o.accept), note: normFileNote(o.note) });
+        },
+        pickDir(opts) {
+          const o = opts && typeof opts === 'object' && !arrIsArray(opts) ? opts : {};
+          if (!port) return promReject({ code: 'not_ready', message: 'The widget is still starting.' });
+          if (!active()) return promReject({ code: 'no_gesture', message: 'Opening a folder needs a click or a key press.' });
+          return call('lw:files-pick', { kind: 'folder', accept: null, note: normFileNote(o.note) });
+        },
+        recent() {
+          return call('lw:files-recent', {});
+        },
+        reopen(token) {
+          if (typeof token !== 'string' || !token || token.length > 128) return promReject({ code: 'bad_handle', message: 'Invalid remembered file token.' });
+          if (!port) return promReject({ code: 'not_ready', message: 'The widget is still starting.' });
+          if (!active()) return promReject({ code: 'no_gesture', message: 'Reopening a file needs a click or a key press.' });
+          return call('lw:files-reopen', { token });
+        },
+        listDir(id, opts) {
+          const hid = normFileId(id);
+          if (!hid) return promReject({ code: 'bad_handle', message: 'Unknown or closed file handle.' });
+          const o = opts && typeof opts === 'object' && !arrIsArray(opts) ? opts : {};
+          return call('lw:files-list', { handleId: hid, path: o.path, cursor: o.cursor, limit: o.limit });
+        },
+        stat(id, opts) {
+          const hid = normFileId(id);
+          if (!hid) return promReject({ code: 'bad_handle', message: 'Unknown or closed file handle.' });
+          const o = opts && typeof opts === 'object' && !arrIsArray(opts) ? opts : null;
+          return call('lw:files-stat', { handleId: hid, path: o ? o.path : undefined });
+        },
+        readText(id, opts) {
+          const hid = normFileId(id);
+          if (!hid) return promReject({ code: 'bad_handle', message: 'Unknown or closed file handle.' });
+          const o = opts && typeof opts === 'object' && !arrIsArray(opts) ? opts : null;
+          return call('lw:files-read-text', { handleId: hid, path: o ? o.path : undefined });
+        },
+        readSlice(id, opts) {
+          const hid = normFileId(id);
+          if (!hid) return promReject({ code: 'bad_handle', message: 'Unknown or closed file handle.' });
+          const o = opts && typeof opts === 'object' && !arrIsArray(opts) ? opts : null;
+          if (!o || !isSafeInt(o.start) || !isSafeInt(o.end) || o.start < 0 || o.end < o.start) {
+            return promReject({ code: 'bad_range', message: 'Invalid byte range.' });
+          }
+          if (o.end - o.start > FILE_SLICE_MAX) {
+            return promReject({ code: 'too_large', message: 'Slice exceeds the 16 MiB limit.' });
+          }
+          return call('lw:files-read-slice', { handleId: hid, path: o.path, start: o.start, end: o.end });
+        },
+        close(id) {
+          const hid = normFileId(id);
+          if (!hid) return promReject({ code: 'bad_handle', message: 'Unknown or closed file handle.' });
+          return call('lw:files-close', { handleId: hid });
+        },
+      });
+    }
     Object.defineProperty(window, 'LyraWidget', { value: freeze(api), enumerable: true });
     function onPort(ev) {
       const m = apply(evData, ev, []);
@@ -1780,6 +1868,8 @@
     let activeTrack = null;             // the active drag/resize cancel handler across all floating cards
     let audioMod = null;                // Task #373: lazy P2P audio controller, loaded only on interaction
     let audioLoadPromise = null;
+    let filesMod = null;                // Task #422 Phase 1: lazy local file/folder bridge
+    let filesLoadPromise = null;
     let imgPopMod = null;               // Task #382: lazy native lightbox, loaded only on interaction
     let imgPopLoadPromise = null;
     let lightboxOwner = null;           // { W, port, ids: Set<number>, seq, dlg, onClose }
@@ -2418,6 +2508,68 @@
         if (mod && typeof mod.purgeWidgetCache === 'function') await mod.purgeWidgetCache(id);
       } catch (_e) { /* best-effort revocation cleanup */ }
     }
+    function isGuestAuthored(W) {
+      if (!W || !W.m || !W.m.widget) return true;
+      const w = W.m.widget, st = W.state, ev = W.authorEvent;
+      let guest = !!w.is_guest_author, rev = Number(w.rev) || 0;
+      if (st && 'is_guest_author' in st && !(Number(st.rev) < rev)) {
+        guest = !!st.is_guest_author;
+        rev = Number(st.rev) || 0;
+      }
+      if (ev && !(ev.rev < rev)) guest = !!ev.guest;
+      return guest;
+    }
+    function filesEligible(W) {
+      return !!(W && W.scope === 'local' && !W.remote && !isGuestAuthored(W));
+    }
+    function deleteFilesDbDirect(pid) {
+      if (pid == null || pid === '' || typeof root.indexedDB === 'undefined') return;
+      if (filesMod && typeof filesMod.onAuthPurge === 'function') { filesMod.onAuthPurge(pid); return; }
+      try { root.indexedDB.deleteDatabase('lyra-files-v1-' + String(pid)); } catch (_e) { /* ignore */ }
+    }
+    function loadFiles() {
+      if (filesMod) return Promise.resolve(filesMod);
+      if (!filesLoadPromise) {
+        const loader = root.LyraLazy && typeof root.LyraLazy.load === 'function'
+          ? root.LyraLazy.load('widget-files')
+          : Promise.resolve();
+        filesLoadPromise = Promise.resolve(loader).then(() => {
+          if (!root.LyraWidgetFiles || typeof root.LyraWidgetFiles.create !== 'function') return null;
+          filesMod = filesMod || root.LyraWidgetFiles.create({
+            widgetTitle: (W) => widgetDisplayName(W) || widgetAuthoredTitle(W),
+            controllerName,
+            openDialog: widgetDialog,
+            answer,
+            paint,
+            viewerId: viewerIdNow,
+            accountGen: curAccountGen,
+            toast: (t) => host.toast && host.toast(t),
+            announce,
+            isConnected: isWidgetConnected,
+          });
+          return filesMod;
+        }, (err) => {
+          filesLoadPromise = null;
+          throw err;
+        });
+      }
+      return filesLoadPromise;
+    }
+    async function purgeRevokedFilesRemembered(mid) {
+      const id = posInt(Number(mid)), pid = viewerIdNow();
+      if (!id || pid == null || pid === '') return;
+      const acct0 = curAccountGen();
+      try {
+        let mod = filesMod;
+        if (!mod && typeof root.indexedDB !== 'undefined' && root.indexedDB.databases) {
+          const dbs = await root.indexedDB.databases().catch(() => []);
+          if (!Array.isArray(dbs) || !dbs.some((x) => x && x.name === 'lyra-files-v1-' + String(pid))) return;
+          mod = await loadFiles();
+        }
+        if (curAccountGen() !== acct0) return;
+        if (mod && typeof mod.purgeWidgetRemembered === 'function') await mod.purgeWidgetRemembered(id, pid);
+      } catch (_e) { /* best-effort revocation cleanup */ }
+    }
     const zoomScale = () => {
       const s = typeof host.viewportScale === 'function' ? Number(host.viewportScale()) : 1;
       return Number.isFinite(s) && s > 1 ? s : 1;
@@ -2863,6 +3015,7 @@
       W.head.addEventListener('pointerdown', (ev) => startDrag(W, ev));
       W.head.addEventListener('dblclick', (ev) => onHeadDblClick(W, ev));
       W.head.addEventListener('dragstart', (ev) => { if (W.floating && !W.dockMode) ev.preventDefault(); });
+      W.filesBar = el('div', { class: 'lw-files-bar', hidden: true, role: 'region', 'aria-label': 'Local file access' });
       W.body = el('div', { class: 'lw-body' });
       W.body.style.height = heightHint(w.height_hint) + 'px';
       W.box = el('div', { class: 'lw-frame-box', tabindex: '-1', role: 'group',
@@ -2882,7 +3035,7 @@
       W.grip.addEventListener('pointerdown', (ev) => startResize(W, ev));
       W.grip.addEventListener('dragstart', (ev) => ev.preventDefault());
       const card = el('div', { class: 'lw-card' + (live ? ' is-live' : ''), 'data-widget-mid': W.mid, 'data-lw-scope': W.scope, tabindex: '-1' },
-        W.head, W.summary, W.box, W.audioHost, W.edited, W.text, W.strip, W.statusLive, W.grip);
+        W.head, W.filesBar, W.summary, W.box, W.audioHost, W.edited, W.text, W.strip, W.statusLive, W.grip);
       card.addEventListener('pointerdown', () => {
         if (W.floatAnimKind === 'enter') finishFloatAnim(W);
         if (W.staged && W.floating && !W.minimized && visibleStagedCards().length > 1) focusRuntime(W, { fromPointer: true });
@@ -2933,6 +3086,7 @@
       W.collapseBtn.dataset.tip = isCollapsed ? 'Expand widget' : 'Collapse widget';
       floatLabel(W, (opts && typeof opts === 'object') ? opts : !!W.floating);                   // Task #356: 'Float widget' on a desktop, 'Dock at the top' on a phone
       syncInlinePreview(W);
+      paintFilesBar(W);
       if (W.strip) paintStrip(W, offline, ended, mine);
     }
 
@@ -3095,7 +3249,7 @@
         W.card.style.removeProperty('--lw-strip-top');
         return;
       }
-      const headH = W.head ? W.head.offsetHeight : 0;
+      const headH = (W.head ? W.head.offsetHeight : 0) + (W.filesBar && !W.filesBar.hidden ? W.filesBar.offsetHeight : 0);
       W.card.style.setProperty('--lw-strip-top', headH + 'px');
       const bodyVisible = !!(W.box && !W.box.hidden && W.body && !W.body.hidden && !W.body.classList.contains('is-msg'));
       const targetBodyH = W.body && W.body.style.height ? parseFloat(W.body.style.height) : NaN;
@@ -3411,7 +3565,58 @@
     function faceSource(W) { return typeof (W.env.person || host.person) === 'function'; }
     function viewerIsGuest() { return typeof host.isGuest === 'function' && !!host.isGuest(); }
     function mediaEligible(W) { return !!(W && !W.remote); }
-    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W) }; }
+    function paintFilesBar(W) {
+      if (!W || !W.filesBar) return;
+      const bar = W.filesBar;
+      const prevH = bar.hidden ? 0 : bar.offsetHeight;
+      const st = filesMod && !collapsed.has(W.key) ? filesMod.getBarState(W) : null;
+      if (!st) {
+        if (!bar.hidden) { bar.hidden = true; bar.replaceChildren(); }
+        if ((W.expanded || W.floating) && prevH !== 0) fit(W);
+        return;
+      }
+      const parts = [ico('lock', 13)];
+      const label = st.sendApproved
+        ? (st.openCount > 0 ? `Local files (${st.openCount} open) · Sending allowed` : 'Local files read · Sending allowed')
+        : st.sendStopped
+          ? (st.openCount > 0 ? `Local files (${st.openCount} open) · Sending stopped` : 'Local files · Sending stopped')
+          : (!st.localRead && st.openCount === 0 && st.hasRemembered)
+            ? 'Remembered local files'
+            : (st.openCount > 0 ? `Local files (${st.openCount} open · read-only)` : 'Local files read (read-only)');
+      parts.push(el('span', { class: 'lw-files-bar-txt', text: label }));
+      const actions = el('span', { class: 'lw-files-bar-acts' });
+      if (st.sendApproved) {
+        actions.append(el('button', {
+          type: 'button',
+          class: 'lw-act lw-files-stop ctl-face',
+          'data-lw-files-stop': '1',
+          onclick: () => filesMod && filesMod.stopSending(W),
+        }, 'Stop'));
+      }
+      if (st.openCount > 0 && !st.sendApproved) {
+        actions.append(el('button', {
+          type: 'button',
+          class: 'lw-act ctl-face',
+          'data-lw-files-close-all': '1',
+          onclick: () => filesMod && filesMod.revokeOpenHandles(W),
+        }, 'Close files'));
+      }
+      if (st.hasRemembered) {
+        actions.append(el('button', {
+          type: 'button',
+          class: 'lw-act ctl-face',
+          'data-lw-files-manage': '1',
+          onclick: () => filesMod && filesMod.openManageDialog(W),
+        }, 'Forget'));
+      }
+      parts.push(actions);
+      bar.className = 'lw-files-bar' + (st.sendApproved ? ' is-sending' : st.sendStopped ? ' is-stopped' : '');
+      bar.hidden = false;
+      bar.replaceChildren(...parts);
+      const nextH = bar.hidden ? 0 : bar.offsetHeight;
+      if ((W.expanded || W.floating) && nextH !== prevH) fit(W);
+    }
+    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: false }; }
     // A frame only ever hears state for the bundle it runs: the newest such state, else the state it booted with.
     function frameState(W) {
       const s = W.state;
@@ -3501,8 +3706,11 @@
       }
       deliverChatLine(W, line);
     }
-    function answer(W, port, id, ok, extra) {
-      if (port && W.port === port) port.postMessage(Object.assign({ type: 'lw:call-result', id, ok }, extra));
+    function answer(W, port, id, ok, extra, transfer) {
+      if (!port || W.port !== port) return;
+      const msg = Object.assign({ type: 'lw:call-result', id, ok }, extra);
+      if (transfer && transfer.length) port.postMessage(msg, transfer);
+      else port.postMessage(msg);
     }
     const CHAT_ERRORS = { widget_chat_rate: ['rate_limited', 'Too many chat lines. Wait a few seconds.'],
       rate_limited: ['rate_limited', 'Too many messages. Wait a moment.'], widget_ended: ['ended', 'This widget has ended.'],
@@ -3520,7 +3728,22 @@
       if (document.activeElement !== W.frame || !gesture()) return fail('no_gesture', 'Sending needs a click or a key press.');
       const body = typeof m.body === 'string' ? m.body.trim() : '';
       if (!body || chatCount(body) > CHAT_MAX) return fail('bad_body', 'A chat line takes 1 to 300 characters.');
-      if (W.chatSending) return fail('busy', 'The last line is still on its way.');
+      if (W.chatSending || W.sendGatePending) return fail('busy', 'The last line is still on its way.');
+      if (filesMod && filesMod.needsSendApproval(W)) {
+        const gen0 = W.gen;
+        W.sendGatePending = true;
+        let approved = false;
+        try {
+          approved = await filesMod.requestSendApproval(W, { kind: 'chat', body });
+        } finally {
+          W.sendGatePending = false;
+        }
+        if (W.port !== port || W.gen !== gen0 || cards.get(W.key) !== W) return;
+        if (!approved) return fail('denied', 'Sending was not approved.');
+        const stNow = frameState(W);
+        if (!chatOn(W) || (stNow && stNow.ended)) return fail('ended', 'This widget has ended.');
+        if (!isWidgetConnected(W)) return fail('offline', W.remote ? `${W.env.orgName || 'This org'} is offline.` : 'Lyra is offline.');
+      }
       W.chatSending = true;
       try {
         const res = await W.api('POST', `/api/v1/messages/${W.mid}/widget/chat`, { body });
@@ -4178,6 +4401,10 @@
         mediaList(W, port, m);
       } else if (m.type === 'lw:media-open') {
         mediaOpen(W, port, m);
+      } else if (m.type === 'lw:files-pick' || m.type === 'lw:files-recent' || m.type === 'lw:files-reopen'
+        || m.type === 'lw:files-list' || m.type === 'lw:files-stat' || m.type === 'lw:files-read-text'
+        || m.type === 'lw:files-read-slice' || m.type === 'lw:files-close') {
+        filesCall(W, port, m);
       } else if (m.type === 'lw:hotkey' && typeof m.key === 'string' && /^[0-9]$/.test(m.key)) {
         if (W.floating && !W.expanded && !W.minimized && document.activeElement === W.frame && gesture() && typeof host.atrium === 'function') host.atrium('hotkey', m.key);
       } else if (m.type === 'lw:escape') {
@@ -4340,6 +4567,12 @@
     function teardownFrame(W, keepChat) {
       clearTimeout(W.readyTimer); clearTimeout(W.slowTimer);
       W.pendingFrameFocus = false;
+      W.sendGatePending = false;
+      if (filesMod) {
+        const fRes = filesMod.onFrameTeardown(W);
+        if (fRes && fRes.hadLocalRead) W.local = null;
+      }
+      if (W.filesBar && !W.filesBar.hidden) { W.filesBar.hidden = true; W.filesBar.replaceChildren(); }
       if (panW === W) endCardPan(W, true);
       if (W.zoomArmed) {
         W.zoomArmed = false;
@@ -4371,6 +4604,27 @@
       W.gen = (W.gen || 0) + 1;
       W.loading = false;
       mountedOrder = mountedOrder.filter((x) => x !== W);
+    }
+    async function filesCall(W, port, m) {
+      const fail = (code, message) => answer(W, port, m.id, false, { error: { code, message } });
+      if (!filesEligible(W)) return fail('not_allowed', 'Local files are not available on this widget.');
+      if (m.type === 'lw:files-pick' || m.type === 'lw:files-reopen') {
+        if (W.minimized) return fail('minimized', 'Restore the widget to open local files.');
+        if (document.activeElement !== W.frame || !gesture()) {
+          return fail('no_gesture', 'Opening a file needs a click or a key press.');
+        }
+      }
+      const gen = W.gen, acct0 = curAccountGen();
+      const stale = () => !port || W.port !== port || W.gen !== gen || cards.get(W.key) !== W
+        || curAccountGen() !== acct0 || !filesEligible(W);
+      let mod;
+      try { mod = await loadFiles(); }
+      catch (_e) { if (!stale()) fail('read_failed', 'Could not load local file bridge.'); return; }
+      if (stale() || !mod) {
+        if (port && W.port === port && W.gen === gen && !filesEligible(W)) fail('not_allowed', 'Local files are not available on this widget.');
+        return;
+      }
+      mod.handle(W, port, m);
     }
     async function audioCall(W, port, m) {
       const fail = (code, message) => answer(W, port, m.id, false, { error: { code, message } });
@@ -4541,8 +4795,29 @@
       if (!isWidgetConnected(W)) return fail('offline', W.remote ? `${W.env.orgName || 'This org'} is offline.` : 'Lyra is offline.');
       // The click happened in this frame: it holds focus. (The bridge also checks the frame's own user activation.)
       if (document.activeElement !== W.frame || !gesture()) return fail('no_gesture', 'Actions need a click or a key press.');
-      if (W.sending || (W.receipt && W.receipt.status === 'pending')) return fail('busy', 'The last action is still on its way.');
+      if (W.sending || W.sendGatePending || (W.receipt && W.receipt.status === 'pending')) return fail('busy', 'The last action is still on its way.');
       if (typeof m.name !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(m.name)) return fail('not_allowed', 'Unknown action.');
+      if (filesMod && filesMod.needsSendApproval(W)) {
+        const gen0 = W.gen;
+        W.sendGatePending = true;
+        let approved = false;
+        try {
+          approved = await filesMod.requestSendApproval(W, {
+            kind: 'act',
+            action: m.name,
+            payload: m.payload == null ? {} : m.payload,
+            quiet: !!(st.quiet_actions || (W.quietEvent && W.quietEvent.quiet_actions) || W.m.widget.quiet_actions),
+          });
+        } finally {
+          W.sendGatePending = false;
+        }
+        if (W.port !== port || W.gen !== gen0 || cards.get(W.key) !== W) return;
+        if (!approved) return fail('denied', 'Sending was not approved.');
+        if (W.swapToken || W.frameSha !== W.sha) { W.problem = UPDATING; paint(W); return fail('updating', UPDATING); }
+        const stNow = frameState(W);
+        if (!stNow || stNow.ended) return fail('ended', 'This widget has ended.');
+        if (!isWidgetConnected(W)) return fail('offline', W.remote ? `${W.env.orgName || 'This org'} is offline.` : 'Lyra is offline.');
+      }
       W.sending = m.name;
       W.settled = false;
       W.problem = null;
@@ -4736,6 +5011,7 @@
         if (typeof d.is_guest_author === 'boolean') {
           const r = Number(d.rev) || 0;
           if (!W.authorEvent || !(r < W.authorEvent.rev)) W.authorEvent = { id: d.author_principal_id, guest: d.is_guest_author, rev: r };
+          if (filesMod && !filesEligible(W)) filesMod.revokeOpenHandles(W);
           if (W.card) paintAuthor(W);
         }
         if ('last_edited_by' in d) {
@@ -4988,6 +5264,7 @@
       }
       if (scope === 'local') {
         if (minTrayEl) { minTrayEl.remove(); minTrayEl = null; }
+        deleteFilesDbDirect(viewerIdNow());
         maybeRemoveStage();
         notifyRuntimes();
       } else if (closedAnyStaged) {
@@ -5011,6 +5288,10 @@
       closeMenus();
       closeLiveListMenu(false);
       for (const W of stagedCards()) closeRuntime(W.key, { silent: true, fromTeardown: true });
+      if (filesMod) {
+        for (const W of cards.values()) if (W.scope === 'local') filesMod.onFrameTeardown(W);
+      }
+      deleteFilesDbDirect(pid);
       if (minTrayEl) { minTrayEl.remove(); minTrayEl = null; }
       maybeRemoveStage();
       syncWidgetKeyShield();
@@ -5517,7 +5798,9 @@
     // Outside inline the frame fills what its stage leaves after the header, the live strip and an open text view, so
     // a widget at height: 100vh (or var(--lw-full-h)) never runs under the strip.
     function chrome(W) {
-      return W.head.offsetHeight + (W.audioHost && !W.audioHost.hidden ? W.audioHost.offsetHeight : 0)
+      return W.head.offsetHeight
+        + (W.filesBar && !W.filesBar.hidden ? W.filesBar.offsetHeight : 0)
+        + (W.audioHost && !W.audioHost.hidden ? W.audioHost.offsetHeight : 0)
         + (W.strip && !W.strip.hidden ? W.strip.offsetHeight : 0) + (W.text.hidden ? 0 : W.text.offsetHeight)
         + (W.edited && !W.edited.hidden ? W.edited.offsetHeight : 0);
     }
@@ -6548,6 +6831,7 @@
       if (W.card) { W.card._lw = null; W.card.remove(); }
       if (audioMod && !W.remote) audioMod.detachWidget(W.key, true);
       if (o.purgeAudio && !W.remote && W.scope === 'local') purgeRevokedAudioCache(W.mid);
+      if ((o.revoked || o.reason === 'revoked') && !W.remote && W.scope === 'local') purgeRevokedFilesRemembered(W.mid);
       const ph = W.placeholder;
       const savedM = W.m;
       const savedEnv = W.env;
@@ -7257,6 +7541,7 @@
         W.state && W.state.can_view_audit ? item('clock', 'History', () => openHistory(W)) : null,
         item('text', W.text.hidden ? 'View as text' : 'Hide text', () => toggleText(W)),
         hasWidgetAudio(W) ? item('audio', 'Audio on this device', () => openAudioStorage(W)) : null,
+        filesMod && filesMod.hasActivity(W) ? item('info', 'Local files…', () => filesMod.openManageDialog(W)) : null,
       ].filter(Boolean);
 
       const detailsId = 'lw-menu-details-' + (++menuDetailSeq);
