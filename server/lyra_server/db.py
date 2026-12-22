@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 62
+SCHEMA_VERSION = 63
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -936,6 +936,9 @@ COMMIT;""")
       if v < 62:
         self._migrate_v62()
         v = 62
+      if v < 63:
+        self._migrate_v63()
+        v = 63
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1073,6 +1076,40 @@ COMMIT;""")
       migrate_guest_origins(c, now, shell_days)
       c.execute("UPDATE meta SET value='45' WHERE key='schema_version'")
 
+  def _migrate_v63(self):
+    """Task #424: allow anchor_kind='widget' and optional anchor_section on comment_threads.
+
+    SQLite cannot widen a CHECK constraint in place, so comment_threads is rebuilt with
+    foreign keys disabled (otherwise DROP TABLE would cascade-delete comment_thread_participants)
+    and both indexes are recreated before re-enabling foreign keys.
+    """
+    schema = _schema_sql()
+    table_ddl = re.search(r'CREATE TABLE IF NOT EXISTS comment_threads \(.*?\n\);', schema, re.S).group(0)
+    cols = [r[1] for r in self.conn.execute('PRAGMA table_info(comment_threads)')]
+    keep = ', '.join(cols)
+    self.conn.execute('PRAGMA foreign_keys=OFF')
+    try:
+      steps = [
+        'BEGIN IMMEDIATE;',
+        table_ddl.replace('comment_threads', 'comment_threads_new', 1),
+        f'INSERT INTO comment_threads_new({keep}) SELECT {keep} FROM comment_threads;',
+        'DROP TABLE comment_threads;',
+        'ALTER TABLE comment_threads_new RENAME TO comment_threads;',
+        'CREATE INDEX IF NOT EXISTS ix_comment_threads_parent ON comment_threads(parent_message_id, id);',
+        'CREATE INDEX IF NOT EXISTS ix_comment_threads_conv ON comment_threads(conversation_id, parent_message_id, id);',
+        "UPDATE meta SET value='63' WHERE key='schema_version';",
+        'PRAGMA user_version=63;',
+        'COMMIT;',
+      ]
+      self.conn.executescript('\n'.join(steps))
+      bad = (self.conn.execute('PRAGMA foreign_key_check(comment_threads)').fetchall()
+             + self.conn.execute('PRAGMA foreign_key_check(comment_thread_participants)').fetchall()
+             + self.conn.execute('PRAGMA foreign_key_check(messages)').fetchall())
+      if bad:
+        log.warning('v63 migration: %d comment row(s) point at missing parents', len(bad))
+    finally:
+      self.conn.execute('PRAGMA foreign_keys=ON')
+
   def _migrate_v62(self):
     """Existing comments use amber and have no invented selection coordinates."""
     schema = _schema_sql()
@@ -1081,8 +1118,10 @@ COMMIT;""")
     with self.tx() as c:
       current = {r[1] for r in c.execute('PRAGMA table_info(comment_threads)')}
       for spec in cols.splitlines():
-        if spec.strip() and spec.split()[0] not in current:
-          c.execute('ALTER TABLE comment_threads ADD COLUMN ' + spec.strip().rstrip(','))
+        if spec.strip():
+          col = spec.strip().split()[0]
+          if col != 'anchor_section' and col not in current:
+            c.execute('ALTER TABLE comment_threads ADD COLUMN ' + spec.strip().rstrip(','))
       c.execute(grants)
       c.execute("UPDATE meta SET value='62' WHERE key='schema_version'")
       c.execute('PRAGMA user_version=62')

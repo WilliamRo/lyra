@@ -522,6 +522,26 @@
 
   const notebooks = new Map();
   let currentWindow;
+  let widgetBridge = null;
+  const widgetStateSubs = new Set();
+  function emitWidgetState(info) {
+    widgetStateSubs.forEach(function (fn) {
+      try { fn(info); } catch (_e) {}
+    });
+  }
+  function widgetStatusText(parentMsg, thread, unanchoredFn) {
+    if (!thread || thread.anchor_kind !== 'widget') {
+      return unanchoredFn && unanchoredFn(thread) ? 'unanchored' : '';
+    }
+    var wst = widgetBridge && typeof widgetBridge.status === 'function' ? widgetBridge.status(parentMsg, thread) : null;
+    var curSha = (wst && wst.frameSha) || (parentMsg && parentMsg.widget && parentMsg.widget.bundle_sha256) || null;
+    var edited = !!(thread.parent_body_sha && curSha && thread.parent_body_sha !== curSha);
+    var sec = thread.anchor_section ? ('in ' + thread.anchor_section) : '';
+    if (wst && wst.state === 'shown') return sec;
+    if (wst && wst.state === 'hidden') return sec ? ('Not in this view \u00b7 ' + sec) : 'Not in this view';
+    if (wst && wst.state === 'missing') return edited ? 'The widget was edited' : (sec ? ('Not in this view \u00b7 ' + sec) : 'Not in this view');
+    return edited ? 'The widget was edited' : sec;
+  }
   function anchorIndex(full, quote, data = {}) {
     if (!quote) return -1;
     let best = -1, hits = [], nth = 0;
@@ -603,9 +623,10 @@
     listEl.classList.toggle('is-scrollable', listEl.scrollHeight > listEl.clientHeight + 1);
   }
 
-  function makeQuoteStrip(color, quoteText, isUnanchored, onJump) {
+  function makeQuoteStrip(color, quoteText, statusText, onJump) {
     var full = quoteText || '';
-    var textAttrs = { class: 'comment-quote-text', text: full + (isUnanchored ? ' \u00b7 unanchored' : '') };
+    var suffix = typeof statusText === 'string' ? statusText : (statusText ? 'unanchored' : '');
+    var textAttrs = { class: 'comment-quote-text', text: full + (suffix ? ' \u00b7 ' + suffix : '') };
     if (full.length > 64) {
       textAttrs['data-tip'] = full;
       textAttrs['data-tip-full'] = '';
@@ -624,16 +645,17 @@
       jumpBtn);
   }
 
-  function syncQuoteStrip(quoteEl, color, quoteText, isUnanchored, onJump) {
+  function syncQuoteStrip(quoteEl, color, quoteText, statusText, onJump) {
     if (!quoteEl) return;
     quoteEl.dataset.color = color || 'amber';
     var full = quoteText || '';
+    var suffix = typeof statusText === 'string' ? statusText : (statusText ? 'unanchored' : '');
     var textEl = quoteEl.querySelector('.comment-quote-text');
     if (!textEl) {
       textEl = el('span', { class: 'comment-quote-text' });
       quoteEl.prepend(textEl);
     }
-    textEl.textContent = full + (isUnanchored ? ' \u00b7 unanchored' : '');
+    textEl.textContent = full + (suffix ? ' \u00b7 ' + suffix : '');
     if (full.length > 64) {
       textEl.setAttribute('data-tip', full);
       textEl.setAttribute('data-tip-full', '');
@@ -674,11 +696,12 @@
 
     var quoteEl = card.querySelector(':scope > .comment-quote');
     var onJump = typeof o.onJumpQuote === 'function' ? function () { o.onJumpQuote(parentMsg, thread); } : null;
+    var qStatus = o.quoteStatus != null ? o.quoteStatus : (o.isUnanchored ? 'unanchored' : '');
     if (!quoteEl) {
-      quoteEl = makeQuoteStrip(thread.highlight_color || 'amber', thread.quote_text, !!o.isUnanchored, onJump);
+      quoteEl = makeQuoteStrip(thread.highlight_color || 'amber', thread.quote_text, qStatus, onJump);
       card.insertBefore(quoteEl, card.firstChild);
     } else {
-      syncQuoteStrip(quoteEl, thread.highlight_color || 'amber', thread.quote_text, !!o.isUnanchored, onJump);
+      syncQuoteStrip(quoteEl, thread.highlight_color || 'amber', thread.quote_text, qStatus, onJump);
     }
 
     var bodyWrap = card.querySelector(':scope > .comment-body');
@@ -943,8 +966,14 @@
       'data-quote-epoch': String(pending.epoch || 0),
       'data-guest-no-agents': o.guestNoAgents ? '1' : '0',
     });
-    var quoteStrip = makeQuoteStrip(pending.highlight_color || 'amber', pending.quoteText, false, null);
+    var quoteStrip = makeQuoteStrip(pending.highlight_color || 'amber', pending.quoteText, pending.anchorSection ? ('in ' + pending.anchorSection) : '', null);
     box.appendChild(quoteStrip);
+    if (pending.hasPrivate) {
+      box.appendChild(el('div', {
+        class: 'comment-private-warn', role: 'note',
+        text: 'This widget has content private to you \u2014 quoting it makes the selected text visible to everyone in this chat.',
+      }));
+    }
 
     var targetInfo = resolveCommentTarget(o.conv, o.parentMsgForPending, null, null, o.projects, !!o.guestNoAgents);
     var ta = el('textarea', {
@@ -1034,8 +1063,26 @@
       return out;
     }
 
+    function notifyWidget(mid) {
+      var id = mid != null ? mid : (activeMid != null ? activeMid : (pending ? pending.parentMsgId : null));
+      emitWidgetState({
+        scope: d.scope || 'home',
+        mid: id,
+        activeMid: activeMid,
+        activeTid: activeTid,
+        pending: pending ? {
+          parentMsgId: pending.parentMsgId,
+          anchorKind: pending.anchorKind,
+          quoteText: pending.quoteText,
+          coords: pending.coords,
+          highlight_color: pending.highlight_color || 'amber',
+        } : null,
+      });
+    }
+
     // Each stretch of text gets one fill, from the comment on top. The line names the comment underneath.
     function paint() {
+      notifyWidget();
       if (!hasHighlights || queued) return;
       queued = root.requestAnimationFrame(() => {
         queued = null;
@@ -1761,6 +1808,10 @@
     }
 
     function jumpToMessageQuote(parentMsg, thread) {
+      if (thread && thread.anchor_kind === 'widget' && widgetBridge && typeof widgetBridge.jump === 'function') {
+        widgetBridge.jump(parentMsg, thread);
+        return;
+      }
       var node = parentMsg && d.getMsgNode ? d.getMsgNode(parentMsg.id) : null;
       if (!node) return;
       if (typeof node.scrollIntoView === 'function') {
@@ -1983,7 +2034,9 @@
     }
 
     function maybeMarkCommentRead(thread) {
-      if (!thread || !thread.latest_message_id || !d.markConvRead) return;
+      if (!thread) return;
+      if (d.onThreadOpened) { try { d.onThreadOpened(thread); } catch (_e) {} }
+      if (!thread.latest_message_id || !d.markConvRead) return;
       if (d.threadReadable && !d.threadReadable()) return;
       var conv = d.getConv ? d.getConv() : null;
       if (!conv || conv.id !== thread.conversation_id) return;
@@ -2085,6 +2138,7 @@
         win = root.LyraFloatShell.createFloat({
           title: 'Comments', body: panel, minW: 300, minH: 240, persistKey: 'lyra.comment.size',
           composer: d.composer,
+          overWidget: (exp) => !!(exp && exp._lw && Number(exp._lw.mid) === Number(activeMid)),
           onMove: () => closePopover(false),
           onLayout: () => { growVisibleInputs(); if (mentionState.open) positionMentionList(); },
           stepOut: () => {
@@ -2153,7 +2207,17 @@
           box = buildDraftBox(pending, o);
           panel.replaceChildren(box);
         }
-        syncQuoteStrip(box.querySelector('.comment-quote'), pending.highlight_color || 'amber', pending.quoteText, false, null);
+        syncQuoteStrip(box.querySelector('.comment-quote'), pending.highlight_color || 'amber', pending.quoteText,
+          pending.anchorSection ? ('in ' + pending.anchorSection) : '', null);
+        var existingWarn = box.querySelector('.comment-private-warn');
+        if (pending.hasPrivate && !existingWarn) {
+          box.insertBefore(el('div', {
+            class: 'comment-private-warn', role: 'note',
+            text: 'This widget has content private to you \u2014 quoting it makes the selected text visible to everyone in this chat.',
+          }), box.querySelector('.comment-composer'));
+        } else if (!pending.hasPrivate && existingWarn) {
+          existingWarn.remove();
+        }
         syncDraftBoxMeta(box, pending, resolveCommentTarget(o.conv, msg, null, null, o.projects, o.guestNoAgents), o);
         return;
       }
@@ -2168,6 +2232,7 @@
           const replies = Math.max(0, t.message_count - 1);
           const who = (t.created_by && (t.created_by.display_name || t.created_by.handle)) || 'Comment';
           const when = d.formatTime && t.updated_at ? ' \u00b7 ' + d.formatTime(t.updated_at) : '';
+          const stText = widgetStatusText(msg, t, unanchored);
           return el('button', {
             class: 'comment-choice',
             type: 'button',
@@ -2176,7 +2241,7 @@
           el('span', { class: 'comment-choice-dot', 'data-color': t.highlight_color || 'amber', 'aria-hidden': 'true' }),
           el('span', { class: 'comment-choice-main' },
             el('span', { class: 'comment-choice-quote', text: clipQuoteText(t.quote_text, 80) }),
-            el('span', { class: 'comment-choice-meta', text: who + ' \u00b7 ' + replies + (replies === 1 ? ' reply' : ' replies') + when + (unanchored(t) ? ' \u00b7 unanchored' : '') })));
+            el('span', { class: 'comment-choice-meta', text: who + ' \u00b7 ' + replies + (replies === 1 ? ' reply' : ' replies') + when + (stText ? ' \u00b7 ' + stText : '') })));
         };
         const reveal = panel.querySelector('details')?.open;
         panel.replaceChildren(...live.map(button));
@@ -2194,6 +2259,7 @@
       syncHeader('thread', msg, thread, o);
       o.canReply = o.canReply && !thread.dismissed_at;
       o.isUnanchored = unanchored(thread);
+      o.quoteStatus = widgetStatusText(msg, thread, unanchored);
       const old = panel.querySelector('.comment-card');
       const card = reconcileThreadCard(old, thread, msg, d.getMsgNode(msg.id), !!thread.dismissed_at, o);
       if (!old) panel.replaceChildren(card);
@@ -2218,20 +2284,31 @@
       if (!ctx || !canWrite(conv)) return;
       hidePill();
       notebook();
-      const coords = coordinates(ctx);
-      const key = JSON.stringify([ctx.messageId, ctx.quoteText, coords]);
+      const isWidget = ctx.anchorKind === 'widget';
+      const coords = isWidget ? (ctx.coords || {}) : coordinates(ctx);
+      const anchorSection = isWidget ? (ctx.anchorSection || null) : null;
+      const key = JSON.stringify([ctx.messageId, ctx.anchorKind || 'body', ctx.quoteText, coords]);
       const draft = drafts.get(key) || {key, parentMsgId: ctx.messageId, quoteText: ctx.quoteText,
-        anchorKind: ctx.anchorKind || 'body', coords, highlight_color: 'amber', body: '', error: '',
+        anchorKind: ctx.anchorKind || 'body', coords, anchorSection,
+        parentBodySha: isWidget ? (ctx.parentBodySha || null) : null,
+        hasPrivate: !!ctx.hasPrivate,
+        highlight_color: 'amber', body: '', error: '',
         clientMsgId: 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)};
+      if (isWidget) {
+        draft.anchorSection = anchorSection;
+        draft.parentBodySha = ctx.parentBodySha || draft.parentBodySha || null;
+        draft.hasPrivate = !!ctx.hasPrivate;
+      }
       draft.epoch = ++epoch;
       drafts.set(key, draft);
       if ((d.viewportWidth?.() ?? root.innerWidth) < 640) {
         currentWindow?.();
         currentWindow = hideWindow;
+        activeMid = ctx.messageId;
         pending = draft;
         pending.sheet = true;
         getCandidates(true);
-        openMobileSheet(draft, resolveCommentTarget(projectedConv(), d.getMsg(ctx.messageId), null, null,
+        openMobileSheet(draft, resolveCommentTarget(projectedConv(), d.getMsg(ctx.messageId) || ctx.parentMsg || null, null, null,
           d.getProjects?.() || [], isGuestNoAgents()));
         paint();
       } else {
@@ -2239,7 +2316,7 @@
         pending.sheet = false;
         fromChooser = false;
         chooserContext = null;
-        begin(ctx.messageId, null, null, ctx.range?.getBoundingClientRect?.());
+        begin(ctx.messageId, null, null, ctx.anchorRect || ctx.range?.getBoundingClientRect?.());
         const ta = panel.querySelector('textarea');
         if (ta) { ta.focus({preventScroll: true}); growVisibleInputs(); }
       }
@@ -2269,6 +2346,10 @@
         body: bodyText,
         client_msg_id: pending.clientMsgId,
       };
+      if (pending.anchorKind === 'widget') {
+        if (pending.anchorSection) payload.anchor_section = pending.anchorSection;
+        if (pending.parentBodySha) payload.parent_body_sha = pending.parentBodySha;
+      }
       if (!explicit(bodyText).length && pending.targetId != null) payload.target_principal_id = pending.targetId;
       var mid = pending.parentMsgId;
       var sentDrafts = drafts;
@@ -2444,7 +2525,19 @@
 
       sheet._lcOwner = me;
       root.addEventListener('keydown', sheetTab, true);
-      if (quoteEl) syncQuoteStrip(quoteEl, pend.highlight_color || 'amber', pend.quoteText, false, null);
+      if (quoteEl) syncQuoteStrip(quoteEl, pend.highlight_color || 'amber', pend.quoteText,
+        pend.anchorSection ? ('in ' + pend.anchorSection) : '', null);
+      if (form) {
+        var oldWarn = form.querySelector('.comment-private-warn');
+        if (pend.hasPrivate && !oldWarn) {
+          form.insertBefore(el('div', {
+            class: 'comment-private-warn', role: 'note',
+            text: 'This widget has content private to you \u2014 quoting it makes the selected text visible to everyone in this chat.',
+          }), form.querySelector('.comment-composer'));
+        } else if (!pend.hasPrivate && oldWarn) {
+          oldWarn.remove();
+        }
+      }
       applyMobileSheetMeta(pend, targetInfo);
       if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
       if (ta) {
@@ -2501,6 +2594,8 @@
         sform.onsubmit = null;
         var chip = sform.querySelector('.comment-recipient');
         if (chip) chip.remove();
+        var warn = sform.querySelector('.comment-private-warn');
+        if (warn) warn.remove();
         var live = sform.querySelector('.comment-recipient-live');
         if (live) live.textContent = '';
       }
@@ -2539,7 +2634,35 @@
       pill._lcOwner = null;
       pill.onclick = null;
       pill.onpointerdown = null;
+      if (pill.matches && pill.matches(':popover-open') && typeof pill.hidePopover === 'function') {
+        try { pill.hidePopover(); } catch (_e) {}
+      }
+      pill.removeAttribute('popover');
+      delete pill.dataset.widgetPill;
       pill.hidden = true;
+    }
+
+    function showWidgetPill(ctx, overFullView) {
+      var pill = root.document && root.document.getElementById('comment-pill');
+      var conv = d.getConv ? d.getConv() : null;
+      if (!pill || !ctx || !d.isPhoneViewport || !d.isPhoneViewport() || !conv || !canWrite(conv)) {
+        hidePill();
+        return;
+      }
+      pill._lcOwner = me;
+      pill.dataset.widgetPill = '1';
+      pill.hidden = false;
+      if (overFullView && typeof pill.showPopover === 'function') {
+        pill.setAttribute('popover', 'manual');
+        if (!pill.matches(':popover-open')) {
+          try { pill.showPopover(); } catch (_e) {}
+        }
+      }
+      pill.onpointerdown = function (ev) { ev.preventDefault(); };
+      pill.onclick = function () {
+        hidePill();
+        openCreate(ctx);
+      };
     }
 
     function updateMobilePill() {
@@ -2552,6 +2675,7 @@
         hidePill();
         return;
       }
+      if (pill.dataset.widgetPill === '1' && !pill.hidden) return;
       var conv = d.getConv ? d.getConv() : null;
       if (!conv || !canWrite(conv) || (d.hasModalOpen && d.hasModalOpen())) {
         hidePill();
@@ -2662,6 +2786,7 @@
       loaded.clear();
       drafts = new Map();
       clearQuoteHighlight(root.document, root);
+      notifyWidget();
     }
 
     function isSheetOpen() {
@@ -2740,6 +2865,30 @@
       setFocusThreadId: function (tid) { focusThreadId = tid; },
       isMentionOpen: function () { return !!mentionState.open; },
       isSheetOpen: isSheetOpen,
+      fork: function (overrides) { return create(Object.assign({}, d, overrides || {})); },
+      setWidgetBridge: function (b) { widgetBridge = b || null; },
+      onWidgetState: function (fn) { widgetStateSubs.add(fn); return function () { widgetStateSubs.delete(fn); }; },
+      openList: openList,
+      getConv: function () { return d.getConv ? d.getConv() : null; },
+      getConvMeta: function (cid) { return d.getConvMeta ? d.getConvMeta(cid) : null; },
+      canWriteConv: canWrite,
+      showWidgetPill: showWidgetPill,
+      refreshWidgetStatus: function (mid) {
+        if (activeMid === mid && d.getMsg) {
+          var m = d.getMsg(mid);
+          if (m) renderPanel(m);
+        }
+      },
+      getWidgetHighlights: function (mid) {
+        return {
+          activeTid: activeMid === mid ? activeTid : null,
+          pending: pending && pending.parentMsgId === mid && pending.anchorKind === 'widget' ? {
+            quote_text: pending.quoteText,
+            highlight_color: pending.highlight_color || 'amber',
+            ...(pending.coords || {}),
+          } : null,
+        };
+      },
     };
   }
 

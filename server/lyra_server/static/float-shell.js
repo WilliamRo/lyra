@@ -33,7 +33,7 @@
     all[next].scrollIntoView({block: 'nearest', inline: 'nearest'});
   }
 
-  function createFloat({title, body, minW = 300, minH = 240, persistKey, onClose, stepOut, composer, onMove, onLayout}) {
+  function createFloat({title, body, minW = 300, minH = 240, persistKey, onClose, stepOut, composer, onMove, onLayout, overWidget}) {
     const doc = body.ownerDocument;
     const shell = doc.createElement('dialog');
     shell.className = 'float-shell';
@@ -113,7 +113,8 @@
       if (!opened) return;
       onMove?.();
       const narrow = root.innerWidth < 640;
-      const blocked = narrow && !!doc.querySelector('.lw-card.is-expanded');
+      const exp = doc.querySelector('.lw-card.is-expanded');
+      const blocked = narrow && !!exp && !(overWidget && overWidget(exp));
       if (phone !== narrow || suspended !== blocked) {
         const focused = shell.contains(doc.activeElement) ? doc.activeElement : null;
         hide();

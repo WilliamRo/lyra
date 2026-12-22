@@ -7278,4 +7278,97 @@
       frame.remove();
     }
   });
+
+  test('task 424: float-shell overWidget phone Full View exception, comments fork shared drafts, private warning, and widget status text', function () {
+    const FS = window.LyraFloatShell;
+    const CM = window.LyraComments;
+    const oldW = window.innerWidth;
+    try {
+      Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true });
+      const expCard = document.createElement('div');
+      expCard.className = 'lw-card is-expanded';
+      expCard._lw = { mid: 424 };
+      document.body.appendChild(expCard);
+      const body1 = document.createElement('div');
+      const blockedWin = FS.createFloat({ title: 'Blocked', body: body1 });
+      blockedWin.show(null, document.body);
+      assert.eq(blockedWin.shell.open, false, 'phone Full View blocks unrelated float');
+      blockedWin.close(false);
+
+      const body2 = document.createElement('div');
+      const allowedWin = FS.createFloat({
+        title: 'Allowed', body: body2,
+        overWidget: function (exp) { return !!(exp && exp._lw && exp._lw.mid === 424); },
+      });
+      allowedWin.show(null, document.body);
+      assert.eq(allowedWin.shell.open, true, 'phone Full View allows float for same widget');
+      allowedWin.close(false);
+      expCard.remove();
+
+      Object.defineProperty(window, 'innerWidth', { value: 1440, configurable: true });
+      const shaA = 'a'.repeat(64), shaB = 'b'.repeat(64);
+      let curSha = shaA;
+      const widgetMsg = {
+        id: 424, conversation_id: 99,
+        widget: { mode: 'live', bundle_sha256: shaA },
+        comment_threads: [{
+          id: 901, conversation_id: 99, parent_message_id: 424,
+          quote_text: 'Tab phrase', anchor_kind: 'widget', anchor_section: 'Methods',
+          parent_body_sha: shaA, highlight_color: 'sky', dismissed_at: null,
+          message_count: 1, created_by: { id: 1, kind: 'owner', display_name: 'Owner' },
+        }],
+      };
+      const baseUi = CM.create({
+        api: function (m, url) {
+          if (url.endsWith('comment-mention-candidates')) return Promise.resolve([]);
+          return Promise.resolve({ thread: widgetMsg.comment_threads[0], messages: [] });
+        },
+        getConv: function () { return { id: 99, kind: 'owner_agent', members: [] }; },
+        getConvMeta: function () { return { id: 99, last_read_message_id: 0 }; },
+        getViewer: function () { return { id: 1, kind: 'owner' }; },
+        getMsg: function (id) { return id === 424 ? widgetMsg : null; },
+        getMsgNode: function () { return null; },
+        isPhoneViewport: function () { return false; },
+        viewportWidth: function () { return 1440; },
+      });
+      baseUi.setWidgetBridge({
+        status: function () { return { state: 'missing', frameSha: curSha }; },
+        jump: function () {},
+      });
+      const forked = baseUi.fork({ markConvRead: null, threadReadable: function () { return false; } });
+
+      // Private warning renders in desktop draft box; draft persists across base/fork shared notebooks.
+      baseUi.openCreate({
+        messageId: 424, anchorKind: 'widget', quoteText: 'Secret card text',
+        coords: { quote_prefix: '', quote_suffix: '', quote_occurrence: 0 },
+        anchorSection: 'Hand', parentBodySha: shaA, hasPrivate: true, parentMsg: widgetMsg,
+      });
+      const warn = document.querySelector('.float-shell .comment-private-warn');
+      assert.ok(warn && warn.textContent.includes('private to you'), 'private widget warning shown on desktop draft');
+      const ta = document.querySelector('.float-shell .comment-draft-input');
+      ta.value = 'Shared draft text';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      baseUi.hide();
+
+      forked.openCreate({
+        messageId: 424, anchorKind: 'widget', quoteText: 'Secret card text',
+        coords: { quote_prefix: '', quote_suffix: '', quote_occurrence: 0 },
+        anchorSection: 'Hand', parentBodySha: shaA, hasPrivate: true, parentMsg: widgetMsg,
+      });
+      assert.eq(document.querySelector('.float-shell .comment-draft-input').value, 'Shared draft text', 'fork shares draft store');
+      forked.hide();
+
+      // Widget status text: same hash -> Not in this view · in Methods; changed hash -> The widget was edited.
+      forked.openList(widgetMsg, widgetMsg.comment_threads, null, null);
+      assert.ok(document.querySelector('.float-shell .comment-quote-text').textContent.includes('Not in this view \u00b7 in Methods'), 'same-hash missing shows Not in this view');
+      curSha = shaB;
+      forked.refreshWidgetStatus(424);
+      assert.ok(document.querySelector('.float-shell .comment-quote-text').textContent.includes('The widget was edited'), 'changed hash shows The widget was edited');
+      forked.hide();
+      baseUi.setWidgetBridge(null);
+      baseUi.resetConv(true);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { value: oldW, configurable: true });
+    }
+  });
 })();

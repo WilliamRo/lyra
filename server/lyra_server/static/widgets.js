@@ -76,6 +76,17 @@
     '.lw-table th{text-align:left;font-size:.74rem;font-weight:650;color:var(--lw-muted);padding:.35rem .5rem;border-bottom:1px solid var(--lw-line-strong);white-space:nowrap}',
     '.lw-table td{padding:.32rem .5rem;border-bottom:1px solid var(--lw-line)}.lw-table .num{text-align:right;font-variant-numeric:tabular-nums}',
     'html.lw-panning,html.lw-panning *{cursor:grabbing!important;user-select:none!important}',
+    ':root{--comment-amber:light-dark(#FFEDAF,#51411B);--comment-peach:light-dark(#FFDDC2,#5B3924);--comment-rose:light-dark(#FAD8E4,#593044);--comment-lilac:light-dark(#E5DEFF,#43355E);--comment-sky:light-dark(#D0E9FF,#234463);--comment-mint:light-dark(#CAEFDD,#1E483D);--comment-amber-bar:light-dark(#D89A00,#F0B429);--comment-peach-bar:light-dark(#E07A3C,#F59E6B);--comment-rose-bar:light-dark(#D6457A,#F07AA0);--comment-lilac-bar:light-dark(#7C5CE6,#A996FF);--comment-sky-bar:light-dark(#2F7FD6,#6CB4F5);--comment-mint-bar:light-dark(#22946B,#4FC79A)}',
+    ...['amber','peach','rose','lilac','sky','mint'].flatMap((c) => [
+      `::highlight(lyra-comment-${c}){background-color:var(--comment-${c});color:var(--lw-text);text-decoration:underline solid var(--comment-${c}-bar) 1.5px;text-underline-offset:2px}`,
+      `::highlight(lyra-comment-${c}-deep){background-color:color-mix(in srgb,var(--comment-${c}),var(--comment-${c}-bar) 16%);color:var(--lw-text);text-decoration:underline solid var(--comment-${c}-bar) 1.5px;text-underline-offset:2px}`,
+      `::highlight(lyra-comment-${c}-hover){background-color:color-mix(in srgb,var(--comment-${c}),var(--comment-${c}-bar) 16%);color:var(--lw-text);text-decoration:underline solid var(--comment-${c}-bar) 2px;text-underline-offset:2px}`,
+      `::highlight(lyra-comment-${c}-active){background-color:color-mix(in srgb,var(--comment-${c}),var(--comment-${c}-bar) 26%);color:var(--lw-text);text-decoration:underline solid var(--comment-${c}-bar) 2px;text-underline-offset:2px}`,
+      `::highlight(lyra-comment-${c}-draft){background-color:color-mix(in srgb,var(--comment-${c}),var(--comment-${c}-bar) 26%);color:var(--lw-text);text-decoration:underline dashed var(--comment-${c}-bar) 2px;text-underline-offset:2px}`,
+      `::highlight(lyra-comment-${c}-under){text-decoration:underline solid var(--comment-${c}-bar) 1.5px;text-underline-offset:2px}`,
+      `a::highlight(lyra-comment-${c}){color:var(--lw-accent)}`,
+      `svg ::highlight(lyra-comment-${c}),svg ::highlight(lyra-comment-${c}-deep),svg ::highlight(lyra-comment-${c}-hover),svg ::highlight(lyra-comment-${c}-active),svg ::highlight(lyra-comment-${c}-draft),svg ::highlight(lyra-comment-${c}-under){text-decoration:none}`,
+    ]),
   ].join('');
 
   // The bridge runs first inside the frame (its source is injected as text, with the nonce as its argument). Before any
@@ -91,6 +102,11 @@
     'use strict';
     const apply = Reflect.apply;
     const desc = (proto, name) => Object.getOwnPropertyDescriptor(proto, name);
+    const descWalk = (proto, name) => {
+      let cur = proto;
+      while (cur) { const d = desc(cur, name); if (d) return d; cur = Object.getPrototypeOf(cur); }
+      return null;
+    };
     const on = EventTarget.prototype.addEventListener, off = EventTarget.prototype.removeEventListener;
     const stopNow = Event.prototype.stopImmediatePropagation, prevent = Event.prototype.preventDefault;
     const evSource = desc(MessageEvent.prototype, 'source').get, evData = desc(MessageEvent.prototype, 'data').get;
@@ -102,6 +118,7 @@
     const evShift = desc(KeyboardEvent.prototype, 'shiftKey').get, evComp = desc(KeyboardEvent.prototype, 'isComposing').get;
     const evRep = desc(KeyboardEvent.prototype, 'repeat').get;
     const evButton = desc(MouseEvent.prototype, 'button').get;
+    const meMeta = (desc(MouseEvent.prototype, 'metaKey') || {}).get, meCtrl = (desc(MouseEvent.prototype, 'ctrlKey') || {}).get;
     const evButtons = desc(MouseEvent.prototype, 'buttons').get;
     const evScreenX = desc(MouseEvent.prototype, 'screenX').get;
     const evScreenY = desc(MouseEvent.prototype, 'screenY').get;
@@ -204,6 +221,576 @@
     const promResolve = Prom.resolve.bind(Prom), promReject = Prom.reject.bind(Prom);
     const setTimer = typeof window.setTimeout === 'function' ? window.setTimeout.bind(window) : null;
     const clearTimer = typeof window.clearTimeout === 'function' ? window.clearTimeout.bind(window) : null;
+    const docGetSel = typeof document.getSelection === 'function' ? document.getSelection.bind(document) : null;
+    const docCreateTW = typeof document.createTreeWalker === 'function' ? document.createTreeWalker.bind(document) : null;
+    const docCreateRange = typeof document.createRange === 'function' ? document.createRange.bind(document) : null;
+    const docCaretPos = typeof document.caretPositionFromPoint === 'function' ? document.caretPositionFromPoint.bind(document) : null;
+    const docCaretRange = typeof document.caretRangeFromPoint === 'function' ? document.caretRangeFromPoint.bind(document) : null;
+    const selProto = typeof Selection === 'function' ? Selection.prototype : null;
+    const selRangeCount = selProto ? (desc(selProto, 'rangeCount') || {}).get : null;
+    const selCollapsed = selProto ? (desc(selProto, 'isCollapsed') || {}).get : null;
+    const selGetRange = selProto ? selProto.getRangeAt : null;
+    const rngProto = typeof Range === 'function' ? Range.prototype : null;
+    const rngStartC = rngProto ? (descWalk(rngProto, 'startContainer') || {}).get : null;
+    const rngEndC = rngProto ? (descWalk(rngProto, 'endContainer') || {}).get : null;
+    const rngStartO = rngProto ? (descWalk(rngProto, 'startOffset') || {}).get : null;
+    const rngEndO = rngProto ? (descWalk(rngProto, 'endOffset') || {}).get : null;
+    const rngCollapsed = rngProto ? (descWalk(rngProto, 'collapsed') || {}).get : null;
+    const rngSetStart = rngProto ? rngProto.setStart : null;
+    const rngSetEnd = rngProto ? rngProto.setEnd : null;
+    const rngClone = rngProto ? rngProto.cloneRange : null;
+    const rngCloneContents = rngProto ? rngProto.cloneContents : null;
+    const rngRect = rngProto ? rngProto.getBoundingClientRect : null;
+    const rngRects = rngProto ? rngProto.getClientRects : null;
+    const rngInRange = rngProto ? rngProto.isPointInRange : null;
+    const twNext = typeof TreeWalker === 'function' ? TreeWalker.prototype.nextNode : null;
+    const nodeValGet = (desc(Node.prototype, 'nodeValue') || {}).get;
+    const nodeConnGet = (desc(Node.prototype, 'isConnected') || {}).get;
+    const elPrevSibGet = (desc(Element.prototype, 'previousElementSibling') || {}).get;
+    const elQuery = Element.prototype.querySelector;
+    const elIntoView = Element.prototype.scrollIntoView;
+    const htmlClick = htmlProto ? htmlProto.click : null;
+    const fragQueryAll = typeof DocumentFragment === 'function' ? DocumentFragment.prototype.querySelectorAll : null;
+    const CSS_HL = (window.CSS && window.CSS.highlights) || null;
+    const HL_Ctor = typeof window.Highlight === 'function' ? window.Highlight : null;
+    const hlAdd = HL_Ctor ? HL_Ctor.prototype.add : null;
+    const hlPriSet = HL_Ctor ? (desc(HL_Ctor.prototype, 'priority') || {}).set : null;
+    const hlMapSet = CSS_HL && typeof CSS_HL.set === 'function' ? CSS_HL.set.bind(CSS_HL) : null;
+    const hlMapDel = CSS_HL && typeof CSS_HL.delete === 'function' ? CSS_HL.delete.bind(CSS_HL) : null;
+    const strReplace = String.prototype.replace, strIdxOf = String.prototype.indexOf;
+    const strLower = String.prototype.toLowerCase;
+    const arrFrom = Array.from, arrJoin = Array.prototype.join;
+    const setAdd = Set.prototype.add, setHas = Set.prototype.has, setClear = Set.prototype.clear;
+    const setForEach = Set.prototype.forEach;
+    const cmtColors = freeze(['amber', 'peach', 'rose', 'lilac', 'sky', 'mint']);
+    const cmtColorSet = new Set(cmtColors);
+    const EXCL_SEL = 'input,textarea,select,option,canvas,[contenteditable]:not([contenteditable="false"])';
+    const SKIP_SEL = 'script,style,noscript,template,title,.katex-mathml,' + EXCL_SEL;
+    const INTERACTIVE_SEL = 'a[href],button,input,select,textarea,summary,label,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"]';
+    const BLOCK_RE = /^(?:P|DIV|LI|TR|TD|TH|DT|DD|H[1-6]|SECTION|ARTICLE|HEADER|FOOTER|NAV|ASIDE|MAIN|BLOCKQUOTE|PRE|FIGCAPTION|CAPTION|SUMMARY|DETAILS|HR|BR|TEXT|TSPAN)$/;
+    const WS_RE = /\s+/g;
+    const WS_ONE_RE = /\s/;
+    const MAX_Q = 500, MAX_CTX = 32, MAX_SEC = 80;
+    const cmtElOf = (n) => (!n ? null : (apply(nodeType, n, []) === 1 ? n : (parentEl ? apply(parentEl, n, []) : n.parentElement)));
+    const cmtTag = (el) => (el && el.tagName ? String(el.tagName) : '');
+    const cmtNorm = (s) => apply(strTrim, apply(strReplace, String(s == null ? '' : s), [WS_RE, ' ']), []);
+    const cmtIsConn = (n) => !!(n && (!nodeConnGet || apply(nodeConnGet, n, [])));
+    const cmtCleanQuote = (s) => {
+      const t = cmtNorm(s);
+      if (!t) return '';
+      return t.length <= MAX_Q ? t : apply(strTrim, apply(strSlice, t, [0, MAX_Q]), []);
+    };
+    const cmtRectJson = (r) => ({ left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height });
+    const cmtDetectSection = (el) => {
+      let cur = el;
+      let steps = 0;
+      while (cur && cur !== document.body && cur !== document.documentElement && steps++ < 40) {
+        if (elMatches && apply(elMatches, cur, ['[role="tabpanel"]'])) {
+          const lb = elGetAttr && apply(elGetAttr, cur, ['aria-labelledby']);
+          if (lb && docQuery) {
+            const ids = lb.split(/\s+/);
+            const parts = [];
+            for (let i = 0; i < ids.length; i++) {
+              if (!ids[i]) continue;
+              const lblEl = document.getElementById(ids[i]);
+              if (lblEl) apply(arrPush, parts, [cmtNorm(nodeTextGet ? apply(nodeTextGet, lblEl, []) : lblEl.textContent)]);
+            }
+            const joined = cmtNorm(apply(arrJoin, parts, [' ']));
+            if (joined) return apply(strSlice, joined, [0, MAX_SEC]);
+          }
+          const al = elGetAttr && apply(elGetAttr, cur, ['aria-label']);
+          if (al && cmtNorm(al)) return apply(strSlice, cmtNorm(al), [0, MAX_SEC]);
+          const pid = elGetAttr && apply(elGetAttr, cur, ['id']);
+          if (pid && docQuery) {
+            try {
+              const tab = apply(docQuery, document, ['[role="tab"][aria-controls="' + pid.replace(/"/g, '\\"') + '"]']);
+              if (tab) {
+                const tt = cmtNorm(nodeTextGet ? apply(nodeTextGet, tab, []) : tab.textContent);
+                if (tt) return apply(strSlice, tt, [0, MAX_SEC]);
+              }
+            } catch (_e) {}
+          }
+        }
+        const tag = cmtTag(cur);
+        if (tag === 'DETAILS' && elQuery) {
+          const sum = apply(elQuery, cur, [':scope > summary']);
+          if (sum) {
+            const st = cmtNorm(nodeTextGet ? apply(nodeTextGet, sum, []) : sum.textContent);
+            if (st) return apply(strSlice, st, [0, MAX_SEC]);
+          }
+        }
+        if ((tag === 'SECTION' || tag === 'ARTICLE' || (elGetAttr && (apply(elGetAttr, cur, ['data-tab']) != null || apply(elGetAttr, cur, ['data-panel']) != null || apply(elGetAttr, cur, ['data-section']) != null)))) {
+          const dataLbl = elGetAttr && (apply(elGetAttr, cur, ['aria-label']) || apply(elGetAttr, cur, ['data-section']) || apply(elGetAttr, cur, ['data-tab']) || apply(elGetAttr, cur, ['data-panel']));
+          if (elQuery) {
+            const hd = apply(elQuery, cur, ['h1,h2,h3,h4']);
+            if (hd) {
+              const ht = cmtNorm(nodeTextGet ? apply(nodeTextGet, hd, []) : hd.textContent);
+              if (ht) return apply(strSlice, ht, [0, MAX_SEC]);
+            }
+          }
+          if (dataLbl && cmtNorm(dataLbl)) return apply(strSlice, cmtNorm(dataLbl), [0, MAX_SEC]);
+        }
+        cur = parentEl ? apply(parentEl, cur, []) : cur.parentElement;
+      }
+      if (el && elPrevSibGet) {
+        let p = el;
+        let upSteps = 0;
+        while (p && p !== document.body && upSteps++ < 12) {
+          let sib = apply(elPrevSibGet, p, []);
+          let sSteps = 0;
+          while (sib && sSteps++ < 24) {
+            if (elMatches && apply(elMatches, sib, ['h1,h2,h3,h4'])) {
+              const st = cmtNorm(nodeTextGet ? apply(nodeTextGet, sib, []) : sib.textContent);
+              if (st) return apply(strSlice, st, [0, MAX_SEC]);
+            }
+            sib = apply(elPrevSibGet, sib, []);
+          }
+          p = parentEl ? apply(parentEl, p, []) : p.parentElement;
+        }
+      }
+      return null;
+    };
+    const cmtBlockOf = (n) => {
+      let cur = cmtElOf(n);
+      while (cur && cur !== document.body) {
+        if (apply(reTest, BLOCK_RE, [cmtTag(cur)])) return cur;
+        cur = parentEl ? apply(parentEl, cur, []) : cur.parentElement;
+      }
+      return document.body;
+    };
+    const cmtBuildIndex = () => {
+      const nodes = [], offsets = [], chars = [], seps = [];
+      if (!document.body || !docCreateTW) return { full: '', nodes, offsets, seps };
+      const tw = docCreateTW(document.body, 4 /* SHOW_TEXT */);
+      let prevBlock = null, lastSp = true;
+      let nd;
+      while ((nd = apply(twNext, tw, []))) {
+        const val = nodeValGet ? apply(nodeValGet, nd, []) : nd.nodeValue;
+        if (!val) continue;
+        const p = parentEl ? apply(parentEl, nd, []) : nd.parentElement;
+        if (p && elClosest && apply(elClosest, p, [SKIP_SEL])) continue;
+        const blk = cmtBlockOf(nd);
+        if (prevBlock && blk !== prevBlock && !lastSp) {
+          apply(arrPush, chars, [' ']);
+          apply(arrPush, nodes, [nd]);
+          apply(arrPush, offsets, [0]);
+          apply(arrPush, seps, [true]);
+          lastSp = true;
+        }
+        prevBlock = blk;
+        for (let i = 0; i < val.length; i++) {
+          const ch = val[i];
+          if (apply(reTest, WS_ONE_RE, [ch])) {
+            if (!lastSp) {
+              apply(arrPush, chars, [' ']);
+              apply(arrPush, nodes, [nd]);
+              apply(arrPush, offsets, [i]);
+              apply(arrPush, seps, [false]);
+              lastSp = true;
+            }
+          } else {
+            apply(arrPush, chars, [ch]);
+            apply(arrPush, nodes, [nd]);
+            apply(arrPush, offsets, [i]);
+            apply(arrPush, seps, [false]);
+            lastSp = false;
+          }
+        }
+      }
+      while (chars.length && seps[chars.length - 1]) {
+        chars.pop(); nodes.pop(); offsets.pop(); seps.pop();
+      }
+      return { full: apply(arrJoin, chars, ['']), nodes, offsets, seps };
+    };
+    const cmtAnchorIndex = (full, q, data) => {
+      if (!q) return -1;
+      const before = cmtNorm(data && data.quote_prefix);
+      const after = cmtNorm(data && data.quote_suffix);
+      let best = -1, hits = [], nth = 0;
+      for (let i = apply(strIdxOf, full, [q]); i >= 0; i = apply(strIdxOf, full, [q, i + 1])) {
+        let l = 0, r = 0;
+        while (l < before.length && before[before.length - 1 - l] === full[i - 1 - l]) l++;
+        while (r < after.length && after[r] === full[i + q.length + r]) r++;
+        if (l + r > best) { best = l + r; hits = []; }
+        if (l + r === best) apply(arrPush, hits, [{ i, nth }]);
+        nth++;
+      }
+      if (hits.length === 1) return hits[0].i;
+      const occ = data && data.quote_occurrence;
+      if (isSafeInt(occ)) {
+        for (let k = 0; k < hits.length; k++) if (hits[k].nth === occ) return hits[k].i;
+      }
+      return -1;
+    };
+    const cmtRangeFromIndex = (idxObj, from, len) => {
+      if (!docCreateRange || from < 0 || len <= 0 || from + len > idxObj.nodes.length) return null;
+      let s = from, e = from + len - 1;
+      while (s <= e && idxObj.seps[s]) s++;
+      while (e >= s && idxObj.seps[e]) e--;
+      if (s > e) return null;
+      const sn = idxObj.nodes[s], so = idxObj.offsets[s];
+      const en = idxObj.nodes[e], eo = idxObj.offsets[e] + 1;
+      if (!cmtIsConn(sn) || !cmtIsConn(en)) return null;
+      const rng = docCreateRange();
+      try {
+        apply(rngSetStart, rng, [sn, so]);
+        apply(rngSetEnd, rng, [en, eo]);
+      } catch (_e) { return null; }
+      rng.from = s; rng.to = e + 1;
+      return rng;
+    };
+    const cmtExtractSel = () => {
+      if (!docGetSel || !selRangeCount || !selCollapsed || !selGetRange) return null;
+      const sel = docGetSel();
+      if (!sel || apply(selCollapsed, sel, []) || apply(selRangeCount, sel, []) < 1) return null;
+      let rng;
+      try { rng = apply(selGetRange, sel, [0]); } catch (_e) { return null; }
+      if (!rng || (rngCollapsed && apply(rngCollapsed, rng, []))) return null;
+      const sc = apply(rngStartC, rng, []), ec = apply(rngEndC, rng, []);
+      const sEl = cmtElOf(sc), eEl = cmtElOf(ec);
+      if (!sEl || !eEl) return null;
+      if (elClosest && (apply(elClosest, sEl, [EXCL_SEL]) || apply(elClosest, eEl, [EXCL_SEL]))) return null;
+      let txt = '';
+      if (rngCloneContents) {
+        try {
+          const frag = apply(rngCloneContents, rng, []);
+          if (frag && fragQueryAll) {
+            const bad = apply(fragQueryAll, frag, ['script,style,.katex-mathml']);
+            for (let i = 0; i < bad.length; i++) if (bad[i].remove) bad[i].remove();
+          }
+          txt = cmtCleanQuote(nodeTextGet ? apply(nodeTextGet, frag, []) : frag.textContent);
+        } catch (_e) { txt = cmtCleanQuote(String(rng)); }
+      } else {
+        txt = cmtCleanQuote(String(rng));
+      }
+      if (!txt) return null;
+      let prefix = '', suffix = '', occurrence = 0;
+      const idxObj = cmtBuildIndex();
+      let at = cmtAnchorIndex(idxObj.full, txt, {});
+      if (at < 0) {
+        // Compute exact character offset of selection start in normalized text index.
+        const so = apply(rngStartO, rng, []);
+        let est = 0;
+        for (let k = 0; k < idxObj.nodes.length; k++) {
+          if (idxObj.nodes[k] === sc && idxObj.offsets[k] >= so) { est = k; break; }
+        }
+        const tryAt = apply(strIdxOf, idxObj.full, [txt, Math.max(0, est - 2)]);
+        at = tryAt >= 0 ? tryAt : est;
+      } else {
+        const so = apply(rngStartO, rng, []);
+        let est = -1;
+        for (let k = 0; k < idxObj.nodes.length; k++) {
+          if (idxObj.nodes[k] === sc && idxObj.offsets[k] >= so) { est = k; break; }
+        }
+        if (est >= 0) {
+          const near = apply(strIdxOf, idxObj.full, [txt, Math.max(0, est - 2)]);
+          if (near >= 0) at = near;
+        }
+      }
+      if (at >= 0) {
+        prefix = apply(strSlice, idxObj.full, [Math.max(0, at - MAX_CTX), at]);
+        suffix = apply(strSlice, idxObj.full, [at + txt.length, at + txt.length + MAX_CTX]);
+        occurrence = 0;
+        for (let i = apply(strIdxOf, idxObj.full, [txt]); i >= 0 && i < at; i = apply(strIdxOf, idxObj.full, [txt, i + 1])) occurrence++;
+      }
+      const r = apply(rngRect, rng, []);
+      const rawRects = apply(arrFrom, Array, [apply(rngRects, rng, [])]);
+      const rs = [];
+      for (let i = 0; i < rawRects.length; i++) {
+        const b = rawRects[i];
+        if (b.width > 0 || b.height > 0) apply(arrPush, rs, [cmtRectJson(b)]);
+      }
+      return {
+        quote: txt, prefix, suffix, occurrence,
+        section: cmtDetectSection(sEl),
+        rect: cmtRectJson(r),
+        rects: rs,
+      };
+    };
+    let cmtItems = [], cmtRanges = new Map(), cmtPainted = new Set(), cmtHover = null;
+    let cmtStatesSig = '', cmtMO = null, cmtMoTimer = 0, cmtMoDelay = 150, cmtSelTimer = 0, cmtHadSel = false, cmtLastSelSig = '';
+    let cmtHoverTimer = 0;
+    const cmtSize = (m) => m.range.to - m.range.from;
+    const cmtInner = (a, b) => cmtSize(a) - cmtSize(b) || b.n - a.n;
+    const cmtVis = (rng) => {
+      if (!rng || !cmtIsConn(apply(rngStartC, rng, [])) || (rngCollapsed && apply(rngCollapsed, rng, []))) return 'missing';
+      const rects = apply(rngRects, rng, []);
+      let any = false;
+      for (let i = 0; i < rects.length; i++) {
+        if (rects[i].width > 0 && rects[i].height > 0) { any = true; break; }
+      }
+      if (!any) return 'hidden';
+      const el = cmtElOf(apply(rngStartC, rng, []));
+      if (el && getCS) {
+        const cs = getCS(el);
+        if (cs && cs.visibility === 'hidden') return 'hidden';
+      }
+      return 'shown';
+    };
+    const cmtEmitStates = () => {
+      const states = Object.create(null);
+      const parts = [];
+      for (let i = 0; i < cmtItems.length; i++) {
+        const it = cmtItems[i];
+        if (it.draft) continue;
+        const st = cmtVis(apply(mapGet, cmtRanges, [it.n]));
+        states[String(it.n)] = st;
+        apply(arrPush, parts, [it.n + ':' + st]);
+      }
+      const sig = apply(arrJoin, parts, [',']);
+      if (sig !== cmtStatesSig) {
+        cmtStatesSig = sig;
+        if (port) send({ type: 'lw:comments-at', states });
+      }
+    };
+    const cmtPaint = () => {
+      if (!CSS_HL || !HL_Ctor || !hlMapSet || !hlMapDel) return;
+      const list = [];
+      for (let i = 0; i < cmtItems.length; i++) {
+        const it = cmtItems[i];
+        const rng = apply(mapGet, cmtRanges, [it.n]);
+        if (!rng || !cmtIsConn(apply(rngStartC, rng, [])) || (rngCollapsed && apply(rngCollapsed, rng, []))) continue;
+        apply(arrPush, list, [{ n: it.n, range: rng, color: it.color, on: it.on || '' }]);
+      }
+      apply(arrSort, list, [(a, b) => (b.on ? 1 : 0) - (a.on ? 1 : 0) || cmtInner(a, b)]);
+      const cuts = new Map();
+      for (let i = 0; i < list.length; i++) {
+        const r = list[i].range;
+        apply(mapSet, cuts, [r.from, [apply(rngStartC, r, []), apply(rngStartO, r, [])]]);
+        apply(mapSet, cuts, [r.to, [apply(rngEndC, r, []), apply(rngEndO, r, [])]]);
+      }
+      const at = apply(arrFrom, Array, [apply(mapKeys, cuts, [])]);
+      apply(arrSort, at, [(a, b) => a - b]);
+      const groups = new Map();
+      const put = (name, rng, pri) => {
+        let h = apply(mapGet, groups, [name]);
+        if (!h) {
+          h = new HL_Ctor();
+          if (hlPriSet) apply(hlPriSet, h, [pri]);
+          apply(mapSet, groups, [name, h]);
+        }
+        if (hlAdd) apply(hlAdd, h, [rng]);
+      };
+      for (let i = 1; i < at.length; i++) {
+        const a = at[i - 1], b = at[i];
+        const activeList = [];
+        for (let j = 0; j < list.length; j++) {
+          if (list[j].range.from <= a && list[j].range.to >= b) apply(arrPush, activeList, [list[j]]);
+        }
+        if (!activeList.length) continue;
+        const top = activeList[0];
+        const seg = apply(rngClone, top.range, []);
+        const sp = apply(mapGet, cuts, [a]), ep = apply(mapGet, cuts, [b]);
+        try {
+          apply(rngSetStart, seg, [sp[0], sp[1]]);
+          apply(rngSetEnd, seg, [ep[0], ep[1]]);
+        } catch (_e) { continue; }
+        let sameCol = false, under = null;
+        for (let j = 1; j < activeList.length; j++) {
+          if (activeList[j].color === top.color) sameCol = true;
+          else if (!under) under = activeList[j];
+        }
+        const st = top.on || (top.n === cmtHover ? 'hover' : (sameCol ? 'deep' : ''));
+        put('lyra-comment-' + top.color + (st ? '-' + st : ''), seg, 0);
+        if (under && !top.on && top.n !== cmtHover) put('lyra-comment-' + under.color + '-under', seg, 1);
+      }
+      apply(setForEach, cmtPainted, [(name) => {
+        if (!apply(mapGet, groups, [name])) hlMapDel(name);
+      }]);
+      const gKeys = apply(arrFrom, Array, [apply(mapKeys, groups, [])]);
+      for (let i = 0; i < gKeys.length; i++) hlMapSet(gKeys[i], apply(mapGet, groups, [gKeys[i]]));
+      apply(setClear, cmtPainted, []);
+      for (let i = 0; i < gKeys.length; i++) apply(setAdd, cmtPainted, [gKeys[i]]);
+    };
+    const cmtAnchorAll = (onlyBroken) => {
+      if (!cmtItems.length) {
+        apply(mapClear, cmtRanges, []);
+        cmtPaint();
+        cmtEmitStates();
+        return 0;
+      }
+      let needIdx = !onlyBroken;
+      if (onlyBroken) {
+        for (let i = 0; i < cmtItems.length; i++) {
+          const rng = apply(mapGet, cmtRanges, [cmtItems[i].n]);
+          if (!rng || !cmtIsConn(apply(rngStartC, rng, [])) || (rngCollapsed && apply(rngCollapsed, rng, []))) { needIdx = true; break; }
+        }
+      }
+      let recovered = 0;
+      if (needIdx) {
+        const idxObj = cmtBuildIndex();
+        for (let i = 0; i < cmtItems.length; i++) {
+          const it = cmtItems[i];
+          const prev = apply(mapGet, cmtRanges, [it.n]);
+          const okPrev = !!(prev && cmtIsConn(apply(rngStartC, prev, [])) && (!rngCollapsed || !apply(rngCollapsed, prev, [])));
+          if (onlyBroken && okPrev) continue;
+          const q = cmtCleanQuote(it.quote);
+          const at = cmtAnchorIndex(idxObj.full, q, it);
+          const rng = at >= 0 ? cmtRangeFromIndex(idxObj, at, q.length) : null;
+          if (rng) {
+            if (!okPrev) recovered++;
+            apply(mapSet, cmtRanges, [it.n, rng]);
+          } else {
+            apply(mapDel, cmtRanges, [it.n]);
+          }
+        }
+      }
+      cmtPaint();
+      cmtEmitStates();
+      return recovered;
+    };
+    const cmtHasMissing = () => {
+      for (let i = 0; i < cmtItems.length; i++) {
+        if (cmtItems[i].draft) continue;
+        const rng = apply(mapGet, cmtRanges, [cmtItems[i].n]);
+        if (!rng || !cmtIsConn(apply(rngStartC, rng, []))) return true;
+      }
+      return false;
+    };
+    const cmtScheduleMO = () => {
+      if (cmtMoTimer || !setTimer) return;
+      cmtMoTimer = setTimer(() => {
+        cmtMoTimer = 0;
+        if (!cmtItems.length) return;
+        const rec = cmtAnchorAll(true);
+        if (cmtHasMissing() && rec === 0) cmtMoDelay = Math.min(2400, cmtMoDelay * 4);
+        else cmtMoDelay = 150;
+      }, cmtMoDelay);
+    };
+    const cmtResetMO = () => {
+      cmtMoDelay = 150;
+      if (cmtMoTimer && clearTimer) { clearTimer(cmtMoTimer); cmtMoTimer = 0; cmtScheduleMO(); }
+    };
+    const cmtSyncMO = () => {
+      if (!cmtItems.length || !MO) {
+        if (cmtMO && moDisconnect) { apply(moDisconnect, cmtMO, []); cmtMO = null; }
+        if (cmtMoTimer && clearTimer) { clearTimer(cmtMoTimer); cmtMoTimer = 0; }
+        cmtMoDelay = 150;
+        return;
+      }
+      if (!cmtMO && document.body && moObserve) {
+        cmtMO = new MO(cmtScheduleMO);
+        apply(moObserve, cmtMO, [document.body, {
+          childList: true, subtree: true, characterData: true, attributes: true,
+          attributeFilter: ['hidden', 'class', 'style', 'aria-hidden'],
+        }]);
+      }
+    };
+    const cmtHits = (x, y) => {
+      if (!cmtItems.length) return [];
+      const pos = docCaretPos ? docCaretPos(x, y) : (docCaretRange ? docCaretRange(x, y) : null);
+      if (!pos) return [];
+      const nd = pos.offsetNode || pos.startContainer;
+      const offVal = pos.offset != null ? pos.offset : pos.startOffset;
+      const out = [];
+      for (let i = 0; i < cmtItems.length; i++) {
+        const it = cmtItems[i];
+        if (it.draft) continue;
+        const rng = apply(mapGet, cmtRanges, [it.n]);
+        if (!rng || !cmtIsConn(apply(rngStartC, rng, []))) continue;
+        let inR = false;
+        try { inR = apply(rngInRange, rng, [nd, offVal]); } catch (_e) { inR = false; }
+        if (!inR) continue;
+        const rects = apply(rngRects, rng, []);
+        let boxHit = false;
+        for (let j = 0; j < rects.length; j++) {
+          const r = rects[j];
+          if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) { boxHit = true; break; }
+        }
+        if (boxHit) apply(arrPush, out, [{ n: it.n, range: rng }]);
+      }
+      apply(arrSort, out, [cmtInner]);
+      return out;
+    };
+    const cmtIsInteractive = (el) => {
+      let cur = el;
+      let steps = 0;
+      while (cur && cur !== document.body && steps++ < 25) {
+        if (elMatches && apply(elMatches, cur, [INTERACTIVE_SEL])) return true;
+        if (elGetAttr && apply(elGetAttr, cur, ['onclick']) != null) return true;
+        if (getCS) {
+          const cs = getCS(cur);
+          if (cs && cs.cursor === 'pointer') return true;
+        }
+        cur = parentEl ? apply(parentEl, cur, []) : cur.parentElement;
+      }
+      return false;
+    };
+    const cmtShowTarget = (n, section, retried) => {
+      let rng = apply(mapGet, cmtRanges, [n]);
+      let el = rng && cmtIsConn(apply(rngStartC, rng, [])) ? cmtElOf(apply(rngStartC, rng, [])) : null;
+      let clickedTab = false;
+      if (el && elClosest) {
+        const det = apply(elClosest, el, ['details:not([open])']);
+        if (det) { det.open = true; clickedTab = true; }
+        const tp = apply(elClosest, el, ['[role="tabpanel"][id]']);
+        if (tp && cmtVis(rng) === 'hidden' && docQuery) {
+          const pid = elGetAttr && apply(elGetAttr, tp, ['id']);
+          if (pid) {
+            try {
+              const tab = apply(docQuery, document, ['[role="tab"][aria-controls="' + pid.replace(/"/g, '\\"') + '"]']);
+              if (tab && htmlClick && htmlProto && apply(isProtoOf, htmlProto, [tab])) {
+                apply(htmlClick, tab, []);
+                clickedTab = true;
+              }
+            } catch (_e) {}
+          }
+        }
+      }
+      if ((!el || cmtVis(rng) !== 'shown') && section && docQueryAll && !retried) {
+        const want = apply(strLower, cmtNorm(section), []);
+        const tabs = apply(docQueryAll, document, ['[role="tab"],button,[data-tab]']);
+        for (let i = 0; i < tabs.length; i++) {
+          const t = tabs[i];
+          const lbl = apply(strLower, cmtNorm(nodeTextGet ? apply(nodeTextGet, t, []) : t.textContent), []);
+          if (lbl && lbl === want && htmlClick && htmlProto && apply(isProtoOf, htmlProto, [t])) {
+            apply(htmlClick, t, []);
+            clickedTab = true;
+            break;
+          }
+        }
+      }
+      if (clickedTab && !retried && setTimer) {
+        setTimer(() => { cmtAnchorAll(false); cmtShowTarget(n, section, true); }, 180);
+        return;
+      }
+      if (el && elIntoView) {
+        try { apply(elIntoView, el, [{ block: 'center', behavior: 'smooth' }]); } catch (_e) {}
+      }
+      cmtHover = n;
+      cmtPaint();
+      if (cmtHoverTimer && clearTimer) clearTimer(cmtHoverTimer);
+      if (setTimer) {
+        cmtHoverTimer = setTimer(() => {
+          cmtHoverTimer = 0;
+          if (cmtHover === n) { cmtHover = null; cmtPaint(); }
+        }, 1400);
+      }
+    };
+    const cmtEmitSel = (force) => {
+      if (cmtSelTimer && clearTimer) { clearTimer(cmtSelTimer); cmtSelTimer = 0; }
+      if (!port) return;
+      const info = cmtExtractSel();
+      if (info) {
+        const sig = info.quote + '\0' + info.prefix + '\0' + info.suffix + '\0' + info.occurrence
+          + '\0' + Math.round(info.rect.left) + ',' + Math.round(info.rect.top);
+        if (!force && cmtHadSel && sig === cmtLastSelSig) return;
+        cmtHadSel = true;
+        cmtLastSelSig = sig;
+        send({
+          type: 'lw:select', hasSel: true, quote: info.quote, prefix: info.prefix,
+          suffix: info.suffix, occurrence: info.occurrence, section: info.section, rect: info.rect,
+        });
+      } else if (cmtHadSel) {
+        cmtHadSel = false;
+        cmtLastSelSig = '';
+        send({ type: 'lw:select', hasSel: false });
+      }
+    };
+    const cmtQueueSel = () => {
+      if (cmtSelTimer && clearTimer) clearTimer(cmtSelTimer);
+      if (setTimer) cmtSelTimer = setTimer(() => { cmtSelTimer = 0; cmtEmitSel(false); }, 60);
+    };
     const PRE_MEDIA_CAP = 16, PRE_MEDIA_TIMEOUT_MS = 5000;
     const MEDIA_ID_RE = /^[1-9][0-9]{0,15}$/;
     const FILE_ID_RE = /^[0-9a-f]{32}$/;
@@ -1342,6 +1929,35 @@
           lastLightboxFocus = null;
           if (t && t.isConnected) focusNode(t);
         }
+      } else if (m.type === 'lw:comments') {
+        const next = [];
+        if (arrIsArray(m.items)) {
+          for (let i = 0; i < m.items.length && i < 100; i++) {
+            const raw = m.items[i];
+            if (!raw || typeof raw !== 'object') continue;
+            const n = raw.n;
+            if (!isSafeInt(n) || n <= 0) continue;
+            const q = cmtCleanQuote(raw.quote);
+            if (!q) continue;
+            const color = apply(setHas, cmtColorSet, [raw.color]) ? raw.color : 'amber';
+            const on = (raw.state === 'active' || raw.state === 'draft') ? raw.state : '';
+            apply(arrPush, next, [{
+              n, quote: q,
+              quote_prefix: typeof raw.prefix === 'string' ? apply(strSlice, raw.prefix, [0, MAX_CTX]) : '',
+              quote_suffix: typeof raw.suffix === 'string' ? apply(strSlice, raw.suffix, [0, MAX_CTX]) : '',
+              quote_occurrence: isSafeInt(raw.occurrence) && raw.occurrence >= 0 ? raw.occurrence : null,
+              color, on, draft: raw.draft === true,
+            }]);
+          }
+        }
+        cmtItems = next;
+        cmtMoDelay = 150;
+        cmtAnchorAll(false);
+        cmtSyncMO();
+      } else if (m.type === 'lw:comment-show') {
+        if (isSafeInt(m.n) && m.n > 0) {
+          cmtShowTarget(m.n, typeof m.section === 'string' ? apply(strSlice, m.section, [0, MAX_SEC]) : null, false);
+        }
       } else if (m.type === 'lw:focus') {
         const focusBody = () => {
           if (!document.body) return;
@@ -1401,6 +2017,62 @@
         if (isPreview) syncPreviewScrollLocks(true);
         new RO(measure).observe(document.documentElement);
         send({ type: 'lw:ready' });
+        listen(document, 'selectionchange', cmtQueueSel);
+        listen(document, 'mouseup', () => cmtEmitSel(true));
+        listen(document, 'keyup', () => { cmtResetMO(); cmtQueueSel(); });
+        listen(document, 'touchend', cmtQueueSel);
+        listen(document, 'scroll', () => {
+          if (cmtSelTimer && clearTimer) { clearTimer(cmtSelTimer); cmtSelTimer = 0; }
+          if (cmtHadSel) { cmtHadSel = false; cmtLastSelSig = ''; send({ type: 'lw:select', hasSel: false }); }
+        }, true);
+        listen(document, 'contextmenu', (ev) => {
+          if (apply(evPrevented, ev, [])) return;
+          const info = cmtExtractSel();
+          if (!info) return;
+          const cx = apply(evClientX, ev, []), cy = apply(evClientY, ev, []);
+          let hit = false;
+          for (let i = 0; i < info.rects.length; i++) {
+            const b = info.rects[i];
+            if (cx >= b.left - 4 && cx <= b.right + 4 && cy >= b.top - 4 && cy <= b.bottom + 4) { hit = true; break; }
+          }
+          if (!hit && cx >= info.rect.left - 4 && cx <= info.rect.right + 4 && cy >= info.rect.top - 4 && cy <= info.rect.bottom + 4) hit = true;
+          if (!hit) return;
+          apply(prevent, ev, []);
+          send({
+            type: 'lw:select-menu', x: cx, y: cy,
+            quote: info.quote, prefix: info.prefix, suffix: info.suffix,
+            occurrence: info.occurrence, section: info.section, rect: info.rect,
+          });
+        });
+        listen(document, 'pointermove', (ev) => {
+          if (!cmtItems.length) return;
+          const cx = apply(evClientX, ev, []), cy = apply(evClientY, ev, []);
+          const list = cmtHits(cx, cy);
+          const tEl = cmtElOf(apply(evTarget, ev, []));
+          const next = list.length && !cmtIsInteractive(tEl) ? list[0].n : null;
+          if (next !== cmtHover) { cmtHover = next; cmtPaint(); }
+        });
+        listen(document, 'pointerleave', () => {
+          if (cmtHover !== null) { cmtHover = null; cmtPaint(); }
+        });
+        listen(document, 'click', (ev) => {
+          cmtResetMO();
+          if (!cmtItems.length || apply(evPrevented, ev, [])) return;
+          if (apply(evButton, ev, []) !== 0 || (meCtrl && apply(meCtrl, ev, [])) || (meMeta && apply(meMeta, ev, []))) return;
+          if (docGetSel && selCollapsed) {
+            const sel = docGetSel();
+            if (sel && !apply(selCollapsed, sel, [])) return;
+          }
+          const tEl = cmtElOf(apply(evTarget, ev, []));
+          if (cmtIsInteractive(tEl)) return;
+          const cx = apply(evClientX, ev, []), cy = apply(evClientY, ev, []);
+          const list = cmtHits(cx, cy);
+          if (!list.length) return;
+          apply(prevent, ev, []);
+          const ids = [];
+          for (let i = 0; i < list.length && i < 20; i++) apply(arrPush, ids, [list[i].n]);
+          send({ type: 'lw:comment-open', ids, x: cx, y: cy });
+        });
         raf(measure);
       };
       if (document.readyState === 'loading') apply(on, document, ['DOMContentLoaded', go, { once: true }]); else go();
@@ -1466,6 +2138,7 @@
     err: ['M8 1.8a6.2 6.2 0 1 1 0 12.4A6.2 6.2 0 0 1 8 1.8zM8 4.8v4M8 11v.2'],
     clock: ['M8 1.8a6.2 6.2 0 1 1 0 12.4A6.2 6.2 0 0 1 8 1.8zM8 4.5V8l2.5 1.5'],
     text: ['M3 4.25h10M3 8h10M3 11.75h6.5'],
+    comment: ['M2.5 3.5h11v8H7l-3 2.5V11.5H2.5z'],
     atrium: ['M2.75 2.75h4.25v4.25H2.75z', 'M9 2.75h4.25v4.25H9z', 'M2.75 9h4.25v4.25H2.75z', 'M9 9h4.25v4.25H9z'],
     rename: ['M11.2 2.6 13.4 4.8 5.6 12.6 2.8 13.2 3.4 10.4 11.2 2.6z', 'M9.6 4.2 11.8 6.4'],
     edit: ['M2.75 13.25h10.5', 'M9.9 2.6 12.4 5.1 6.1 11.4 3 12l.6-3.1z'],
@@ -1844,6 +2517,412 @@
     let activeMenuCleanup = null;       // Task #385 R2/R3: wheel/resize listeners closing top-layer More menu
     let activeMenuSync = null;          // Task #413 R3: update open More menu when parent archive state changes
     let lastFloatFocusW = null;         // Task #385 R3: inline card whose Float/Dock tool last owned focus
+    // Task #424: universal inline widget comments (host-side state, bridge sync, selection chip/menu).
+    let commentsMod = null, commentsPromise = null, commentStateUnsub = null;
+    let selBtnEl = null, selBtnW = null, selBtnCtx = null;
+    let selMenuEl = null, selMenuW = null, selMenuCleanup = null;
+    function dismissSelBtn() {
+      selBtnW = null; selBtnCtx = null;
+      if (selBtnEl) {
+        if (selBtnEl.matches && selBtnEl.matches(':popover-open')) { try { selBtnEl.hidePopover(); } catch (_e) {} }
+        selBtnEl.hidden = true;
+      }
+    }
+    function dismissSelMenu() {
+      if (selMenuCleanup) { try { selMenuCleanup(); } catch (_e) {} selMenuCleanup = null; }
+      selMenuW = null;
+      if (selMenuEl) {
+        if (selMenuEl.matches && selMenuEl.matches(':popover-open')) { try { selMenuEl.hidePopover(); } catch (_e) {} }
+        selMenuEl.remove();
+        selMenuEl = null;
+      }
+    }
+    function dismissSelUI(W) {
+      if (!W || selBtnW === W) dismissSelBtn();
+      if (!W || selMenuW === W) dismissSelMenu();
+      if (commentsMod && typeof commentsMod.hidePill === 'function' && (!W || W.expanded)) commentsMod.hidePill();
+    }
+    function widgetConvMeta(W) {
+      if (W.remote) return W.env && typeof W.env.getConvMeta === 'function' ? W.env.getConvMeta() : null;
+      const cid = convOf(W);
+      return cid != null && commentsMod && typeof commentsMod.getConvMeta === 'function' ? commentsMod.getConvMeta(cid) : null;
+    }
+    function canCommentWidget(W) {
+      if (!W || isEnded(W)) return false;
+      if (W.remote) return !!(W.env && W.env.commentsWidget === true && W.env.canComment === true);
+      if (!commentsMod) return false;
+      const conv = widgetConvMeta(W);
+      if (!conv) return false;
+      return !!(typeof commentsMod.canWriteConv === 'function' && commentsMod.canWriteConv(conv));
+    }
+    function hasUnreadComments(W) {
+      const list = W && W.commentThreads || [];
+      if (!list.length) return false;
+      const vid = W.remote ? (W.env && W.env.viewerId) : viewerIdNow();
+      const cid = convOf(W);
+      const inOpenChat = W.remote ? !!(W.env && W.env.getCommentsUI && W.env.getCommentsUI()) : (cid != null && currentConvId() === cid);
+      const convMeta = widgetConvMeta(W);
+      const seen = inOpenChat
+        ? Math.max(Number(convMeta && convMeta.last_read_message_id || 0), Number(W.seenCommentId || 0))
+        : Number(W.seenCommentId || 0);
+      if (!inOpenChat && W.seenCommentId == null && convMeta) {
+        W.seenCommentId = Number(convMeta.last_read_message_id || 0);
+        return list.some((t) => t && t.dismissed_at == null && t.latest_message_id
+          && Number(t.latest_message_id) > W.seenCommentId
+          && !(vid != null && t.latest_sender && Number(t.latest_sender.id) === Number(vid)));
+      }
+      return list.some((t) => t && t.dismissed_at == null && t.latest_message_id
+        && Number(t.latest_message_id) > seen
+        && !(vid != null && t.latest_sender && Number(t.latest_sender.id) === Number(vid)));
+    }
+    function markWidgetCommentSeen(W, thread) {
+      if (!W || !thread || !thread.latest_message_id) return;
+      const next = Number(thread.latest_message_id);
+      if (next > Number(W.seenCommentId || 0)) {
+        W.seenCommentId = next;
+        syncCommentChrome(W);
+        notifyRuntimes();
+      }
+    }
+    function ensureCommentBridge() {
+      if (commentsMod) return Promise.resolve(commentsMod);
+      if (commentsPromise) return commentsPromise;
+      if (typeof host.comments !== 'function') return Promise.resolve(null);
+      commentsPromise = Promise.resolve(host.comments()).then((ui) => {
+        if (!ui) return null;
+        commentsMod = ui;
+        if (typeof ui.setWidgetBridge === 'function') {
+          ui.setWidgetBridge({
+            status: (parentMsg, thread) => {
+              if (!parentMsg || !thread) return null;
+              for (const W of cards.values()) {
+                if (W.mid === parentMsg.id && W.card && W.card.isConnected) {
+                  return {
+                    state: (W.commentStates && W.commentStates.get(thread.id)) || (W.port ? 'unknown' : 'unknown'),
+                    frameSha: W.frameSha || W.sha || null,
+                  };
+                }
+              }
+              return null;
+            },
+            jump: (parentMsg, thread) => {
+              if (!parentMsg || !thread) return;
+              for (const W of cards.values()) {
+                if (W.mid !== parentMsg.id || !W.card || !W.card.isConnected) continue;
+                if (W.minimized) restoreRuntime(W.key, { focus: false });
+                if (!W.floating && !W.expanded && typeof W.card.scrollIntoView === 'function') {
+                  W.card.scrollIntoView({ block: 'center', behavior: 'smooth' });
+                }
+                const num = W.commentTidToNum && W.commentTidToNum.get(thread.id);
+                if (W.port && num) {
+                  W.port.postMessage({ type: 'lw:comment-show', n: num, section: thread.anchor_section || null });
+                }
+                return;
+              }
+            },
+          });
+        }
+        if (typeof ui.onWidgetState === 'function' && !commentStateUnsub) {
+          commentStateUnsub = ui.onWidgetState((info) => {
+            if (!info || info.mid == null) {
+              for (const W of cards.values()) if (W.port && (W.commentHadActive || W.commentHadDraft)) syncFrameComments(W);
+              return;
+            }
+            for (const W of cards.values()) {
+              const wScope = W.remote ? W.scope : 'home';
+              if (W.mid === info.mid && (wScope === info.scope || !info.scope)) {
+                syncFrameComments(W);
+              }
+            }
+          });
+        }
+        for (const W of cards.values()) {
+          if (W.card && W.card.isConnected) { syncCommentChrome(W); syncFrameComments(W); }
+        }
+        return ui;
+      }, () => { commentsPromise = null; return null; });
+      return commentsPromise;
+    }
+    function controllerForWidget(W) {
+      if (!W || !commentsMod) return null;
+      const cid = convOf(W);
+      if (W.remote) {
+        const extUi = W.env && typeof W.env.getCommentsUI === 'function' ? W.env.getCommentsUI() : null;
+        if (extUi) return extUi;
+      } else if (cid != null && currentConvId() === cid) {
+        return commentsMod;
+      }
+      if (!W.standaloneComments && typeof commentsMod.fork === 'function') {
+        const myScope = W.remote ? W.scope : 'home';
+        const myMid = W.mid;
+        W.standaloneComments = commentsMod.fork({
+          scope: myScope,
+          api: (method, path, body) => W.api(method, path, body),
+          passiveRead: (path, passive) => passive ? path + (path.indexOf('?') >= 0 ? '&' : '?') + 'passive=1' : path,
+          threadReadable: () => false,
+          markConvRead: null,
+          getConv: () => widgetConvMeta(W) || (cid != null ? { id: cid, kind: 'owner_agent', read_only: true } : null),
+          getConvMeta: (id) => id === cid ? widgetConvMeta(W) : commentsMod.getConvMeta(id),
+          getMsg: (mid) => mid === myMid ? Object.assign({}, W.m, { comment_threads: W.commentThreads || [] }) : null,
+          getMsgNode: () => null,
+          onThreadOpened: (thread) => markWidgetCommentSeen(W, thread),
+          updateParentThread: (parentMid, thread) => {
+            if (parentMid !== myMid || !thread) return;
+            const prev = Array.isArray(W.commentThreads) ? W.commentThreads.slice() : [];
+            const idx = prev.findIndex((t) => t && t.id === thread.id);
+            if (idx < 0) prev.push(thread);
+            else prev[idx] = Object.assign({}, prev[idx], thread);
+            prev.sort((a, b) => (a.id || 0) - (b.id || 0));
+            W.commentThreads = prev;
+            if (W.m) W.m.comment_threads = prev;
+            syncFrameComments(W);
+            syncCommentChrome(W);
+            notifyRuntimes();
+          },
+        });
+      }
+      return W.standaloneComments || commentsMod;
+    }
+    function syncFrameComments(W) {
+      if (!W || !W.port) return;
+      const list = Array.isArray(W.commentThreads) ? W.commentThreads : [];
+      const activeUi = controllerForWidget(W);
+      const hl = activeUi && typeof activeUi.getWidgetHighlights === 'function' ? activeUi.getWidgetHighlights(W.mid) : { activeTid: null, pending: null };
+      const numToTid = new Map();
+      const tidToNum = new Map();
+      const items = [];
+      let n = 1;
+      for (const t of list) {
+        if (!t || t.dismissed_at != null || t.anchor_kind !== 'widget') continue;
+        const num = n++;
+        numToTid.set(num, t.id);
+        tidToNum.set(t.id, num);
+        items.push({
+          n: num,
+          quote: t.quote_text,
+          prefix: t.quote_prefix || '',
+          suffix: t.quote_suffix || '',
+          occurrence: t.quote_occurrence,
+          color: t.highlight_color || 'amber',
+          state: hl.activeTid === t.id ? 'active' : '',
+        });
+      }
+      W.commentNumToTid = numToTid;
+      W.commentTidToNum = tidToNum;
+      W.commentHadActive = hl.activeTid != null;
+      W.commentHadDraft = !!(hl.pending && hl.pending.quote_text);
+      if (hl.pending && hl.pending.quote_text) {
+        items.push({
+          n: n,
+          quote: hl.pending.quote_text,
+          prefix: hl.pending.quote_prefix || '',
+          suffix: hl.pending.quote_suffix || '',
+          occurrence: hl.pending.quote_occurrence,
+          color: hl.pending.highlight_color || 'amber',
+          state: 'draft',
+          draft: true,
+        });
+      }
+      W.port.postMessage({ type: 'lw:comments', items });
+    }
+    function syncCommentChrome(W) {
+      if (!W || !W.commentBtn) return;
+      const threads = Array.isArray(W.commentThreads) ? W.commentThreads : [];
+      const liveCount = threads.filter((t) => t && t.dismissed_at == null).length;
+      const total = threads.length;
+      const unread = hasUnreadComments(W);
+      const isStageView = !!(W.floating || W.expanded);
+      const cardW = W.card ? W.card.offsetWidth : 0;
+      const narrowCard = (cardW > 0 && cardW < 380) || (host.isPhone() && W.floating && W.dockMode);
+      W.commentBtn.hidden = !isStageView || total === 0 || narrowCard;
+      if (W.commentNum) W.commentNum.textContent = String(liveCount || total);
+      if (W.commentDot) W.commentDot.hidden = !unread;
+      const lbl = (liveCount ? `${liveCount} ${liveCount === 1 ? 'comment' : 'comments'}` : `${total} dismissed ${total === 1 ? 'comment' : 'comments'}`) + (unread ? ', unread' : '');
+      W.commentBtn.setAttribute('aria-label', lbl);
+      W.commentBtn.dataset.tip = lbl;
+    }
+    function fetchWidgetComments(W) {
+      const cid = convOf(W);
+      if (!W || !cid || !W.api) return Promise.resolve();
+      const myMid = W.mid;
+      const myGen = W.gen || 0;
+      return W.api('GET', `/api/v1/conversations/${cid}/messages?around=${myMid}&limit=1`).then((res) => {
+        if (cards.get(W.key) !== W || (W.gen || 0) !== myGen) return;
+        const rows = (res && res.messages) || [];
+        const hit = rows.find((x) => x && x.id === myMid);
+        if (!hit) return;
+        W.commentThreads = Array.isArray(hit.comment_threads) ? hit.comment_threads.slice() : [];
+        if (W.m) W.m.comment_threads = W.commentThreads;
+        syncFrameComments(W);
+        syncCommentChrome(W);
+        notifyRuntimes();
+        if (W.standaloneComments && typeof W.standaloneComments.refreshWidgetStatus === 'function') {
+          W.standaloneComments.refreshWidgetStatus(myMid);
+        }
+        if (commentsMod && typeof commentsMod.refreshWidgetStatus === 'function') {
+          commentsMod.refreshWidgetStatus(myMid);
+        }
+      }, () => {});
+    }
+    function visibleFrameBounds(W) {
+      if (!W || !W.frame || !W.card) return null;
+      const fr = W.frame.getBoundingClientRect();
+      const cr = W.card.getBoundingClientRect();
+      let left = Math.max(fr.left, cr.left, 4);
+      let top = Math.max(fr.top, cr.top, 4);
+      let right = Math.min(fr.right, cr.right, root.innerWidth - 4);
+      let bottom = Math.min(fr.bottom, cr.bottom, root.innerHeight - 4);
+      if (!W.floating && !W.expanded && typeof host.messagesBox === 'function') {
+        const mb = host.messagesBox();
+        if (mb) {
+          const mr = mb.getBoundingClientRect();
+          left = Math.max(left, mr.left + 4);
+          top = Math.max(top, mr.top + 4);
+          right = Math.min(right, mr.right - 4);
+          bottom = Math.min(bottom, mr.bottom - 4);
+        }
+      }
+      if (right <= left || bottom <= top) return null;
+      return { fr, left, top, right, bottom };
+    }
+    function framePointToPage(W, fx, fy) {
+      const b = visibleFrameBounds(W);
+      if (!b || !Number.isFinite(fx) || !Number.isFinite(fy)) return null;
+      const ow = W.frame.offsetWidth || b.fr.width || 1;
+      const oh = W.frame.offsetHeight || b.fr.height || 1;
+      if (fx < -16 || fy < -16 || fx > ow + 16 || fy > oh + 16) return null;
+      return {
+        x: b.fr.left + fx * (b.fr.width / ow),
+        y: b.fr.top + fy * (b.fr.height / oh),
+        bounds: b,
+      };
+    }
+    function frameRectToPage(W, r) {
+      if (!r || typeof r !== 'object') return null;
+      const p1 = framePointToPage(W, r.left, r.top);
+      const p2 = framePointToPage(W, r.right, r.bottom);
+      if (!p1 || !p2) return null;
+      return { left: p1.x, top: p1.y, right: p2.x, bottom: p2.y, bounds: p1.bounds };
+    }
+    function sanitizeWidgetSelect(W, m) {
+      const q = typeof m.quote === 'string' ? m.quote.replace(/\r\n?/g, '\n').replace(/\s+/g, ' ').trim().slice(0, 500).trim() : '';
+      if (!q) return null;
+      const prefix = typeof m.prefix === 'string' ? m.prefix.slice(0, 32) : '';
+      const suffix = typeof m.suffix === 'string' ? m.suffix.slice(0, 32) : '';
+      const occurrence = Number.isSafeInteger(m.occurrence) && m.occurrence >= 0 && m.occurrence < 2147483648 ? m.occurrence : 0;
+      const section = typeof m.section === 'string' ? m.section.replace(/\s+/g, ' ').trim().slice(0, 80) || null : null;
+      const pg = frameRectToPage(W, m.rect);
+      if (!pg) return null;
+      const mine = W.state ? W.state.private != null : !!(W.m && W.m.widget && W.m.widget.has_private);
+      return {
+        messageId: W.mid,
+        anchorKind: 'widget',
+        quoteText: q,
+        coords: { quote_prefix: prefix, quote_suffix: suffix, quote_occurrence: occurrence },
+        anchorSection: section,
+        parentBodySha: W.frameSha || W.sha || null,
+        hasPrivate: mine,
+        parentMsg: Object.assign({}, W.m, { comment_threads: W.commentThreads || [] }),
+        anchorRect: { left: pg.left, top: pg.top, right: pg.right, bottom: pg.bottom },
+        bounds: pg.bounds,
+      };
+    }
+    function showSelBtn(W, ctx) {
+      if (!canCommentWidget(W)) { dismissSelBtn(); return; }
+      if (!selBtnEl || !selBtnEl.isConnected) {
+        selBtnEl = el('button', {
+          type: 'button', class: 'lw-sel-btn', popover: 'manual', hidden: true,
+          'aria-label': 'Comment on selection',
+        }, ico('comment', 13), el('span', { text: 'Comment' }));
+        selBtnEl.addEventListener('pointerdown', (ev) => ev.preventDefault());
+        selBtnEl.addEventListener('click', () => {
+          const curW = selBtnW, curCtx = selBtnCtx;
+          dismissSelBtn();
+          if (!curW || !curCtx) return;
+          ensureCommentBridge().then(() => {
+            const ui = controllerForWidget(curW);
+            if (ui && canCommentWidget(curW)) ui.openCreate(curCtx);
+          });
+        });
+        document.body.append(selBtnEl);
+      }
+      selBtnW = W; selBtnCtx = ctx;
+      selBtnEl.hidden = false;
+      if (typeof selBtnEl.showPopover === 'function') {
+        if (selBtnEl.matches(':popover-open')) { try { selBtnEl.hidePopover(); } catch (_e) {} }
+        try { selBtnEl.showPopover(); } catch (_e) {}
+      }
+      const bw = selBtnEl.offsetWidth || 96, bh = selBtnEl.offsetHeight || 30;
+      const b = ctx.bounds;
+      const maxX = Math.max(b.left, b.right - bw);
+      const maxY = Math.max(b.top, b.bottom - bh);
+      const rawX = ctx.anchorRect.right - bw / 2;
+      const rawY = ctx.anchorRect.top - bh - 6 >= b.top ? ctx.anchorRect.top - bh - 6 : ctx.anchorRect.bottom + 6;
+      selBtnEl.style.left = Math.max(b.left, Math.min(rawX, maxX)) + 'px';
+      selBtnEl.style.top = Math.max(b.top, Math.min(rawY, maxY)) + 'px';
+    }
+    function showSelMenu(W, ctx, px, py) {
+      dismissSelBtn();
+      dismissSelMenu();
+      const menu = el('div', { class: 'ctx-menu lw-sel-menu', role: 'menu', popover: 'manual' });
+      const copyBtn = el('button', {
+        type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'copy-widget-sel',
+        onclick: () => { dismissSelMenu(); if (typeof host.copyText === 'function') host.copyText(ctx.quoteText); },
+      }, el('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, ico('text', 15)), el('span', { class: 'ctx-label', text: 'Copy' }));
+      menu.append(copyBtn);
+      if (canCommentWidget(W)) {
+        menu.append(el('button', {
+          type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'comment-widget-sel',
+          onclick: () => {
+            dismissSelMenu();
+            ensureCommentBridge().then(() => {
+              const ui = controllerForWidget(W);
+              if (ui && canCommentWidget(W)) ui.openCreate(ctx);
+            });
+          },
+        }, el('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, ico('comment', 15)), el('span', { class: 'ctx-label', text: 'Comment\u2026' })));
+      }
+      document.body.append(menu);
+      selMenuEl = menu; selMenuW = W;
+      if (typeof menu.showPopover === 'function') {
+        try { menu.showPopover(); } catch (_e) {}
+      }
+      const b = ctx.bounds;
+      const mw = menu.offsetWidth || 160, mh = menu.offsetHeight || 72;
+      menu.style.left = Math.max(b.left, Math.min(px, Math.max(b.left, b.right - mw))) + 'px';
+      menu.style.top = Math.max(b.top, Math.min(py, Math.max(b.top, b.bottom - mh))) + 'px';
+      const onDown = (ev) => { if (!menu.contains(ev.target)) dismissSelMenu(); };
+      const onKeyMenu = (ev) => {
+        if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); dismissSelMenu(); }
+        else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
+          const i = items.indexOf(document.activeElement);
+          if (items.length) items[(i + (ev.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
+        }
+      };
+      document.addEventListener('pointerdown', onDown, true);
+      document.addEventListener('keydown', onKeyMenu, true);
+      selMenuCleanup = () => {
+        document.removeEventListener('pointerdown', onDown, true);
+        document.removeEventListener('keydown', onKeyMenu, true);
+      };
+      copyBtn.focus({ preventScroll: true });
+    }
+    function openWidgetCommentList(W, orderedTids, anchorEl, rect) {
+      ensureCommentBridge().then(() => {
+        const ui = controllerForWidget(W);
+        if (!ui) return;
+        const all = Array.isArray(W.commentThreads) ? W.commentThreads : [];
+        const picked = orderedTids
+          ? orderedTids.map((id) => all.find((t) => t && t.id === id)).filter(Boolean)
+          : all;
+        if (!picked.length) return;
+        const msgObj = Object.assign({}, W.m, { comment_threads: all });
+        if (picked.length === 1) markWidgetCommentSeen(W, picked[0]);
+        ui.openList(msgObj, picked, anchorEl || W.commentBtn || W.moreBtn, rect || null);
+      });
+    }
     document.addEventListener('focusin', (ev) => {
       const btn = ev.target && ev.target.closest ? ev.target.closest('.lw-tool.float') : null;
       const card = btn && btn.closest('.lw-card');
@@ -1852,7 +2931,13 @@
     document.addEventListener('pointerdown', (ev) => {
       if (!ev.target || !ev.target.closest || !ev.target.closest('.lw-tool.float')) lastFloatFocusW = null;
     }, true);
+    document.addEventListener('scroll', (ev) => {
+      if (!selBtnW && !selMenuW) return;
+      if (selMenuEl && ev.target && selMenuEl.contains(ev.target)) return;
+      dismissSelUI();
+    }, true);
     root.addEventListener('resize', () => {
+      if (selBtnW || selMenuW) dismissSelUI();
       const W = lastFloatFocusW;
       if (!W) return;
       if (!W.card || !W.card.isConnected || W.floating || W.expanded) { lastFloatFocusW = null; return; }
@@ -1863,6 +2948,7 @@
         focusInlineReturn(W);
       }
     });
+    if (root.visualViewport) root.visualViewport.addEventListener('resize', () => { if (selBtnW || selMenuW) dismissSelUI(); });
     let floatW = null;                  // the one floating card
     let panW = null;                    // the one card driving an external middle-drag pan
     let activeTrack = null;             // the active drag/resize cancel handler across all floating cards
@@ -2018,7 +3104,9 @@
           'aria-label': `Close ${label}`, title: `Close ${label}`,
           onclick: () => closeRuntime(W.key),
         }, ico('close', 12));
-        return el('div', { class: 'lw-min-pill', 'data-mid': String(W.mid) }, restoreBtn, closeBtn);
+        return el('div', { class: 'lw-min-pill', 'data-mid': String(W.mid) },
+          hasUnreadComments(W) ? el('span', { class: 'lw-min-dot', 'aria-hidden': 'true' }) : null,
+          restoreBtn, closeBtn);
       });
       minTrayEl.replaceChildren(...pills);
       if (prevFocused) {
@@ -2050,7 +3138,8 @@
         audioPlaying: !!(aSnap && aSnap.playing),
         audioState: aSnap ? aSnap.state : null,
         isGuestAuthor: Boolean((W.state && 'is_guest_author' in W.state) ? W.state.is_guest_author : (W.m && W.m.widget && W.m.widget.is_guest_author)),
-        needsYou: Boolean((W.state && W.state.needs_attention) || (W.receipt && W.receipt.status === 'error')),
+        needsYou: Boolean((W.state && W.state.needs_attention) || (W.receipt && W.receipt.status === 'error') || hasUnreadComments(W)),
+        unreadComments: hasUnreadComments(W),
         lastFocusedAt: W.lastFocusedAt || 0,
         gen: W.gen || 0,
         hasPort: !!W.port,
@@ -2926,6 +4015,8 @@
         W.summaryUnknown = false;
         syncMediaManifest(W, w.media_ids, w.media, w.rev);
       }
+      W.commentThreads = Array.isArray(m.comment_threads) ? m.comment_threads.slice() : [];
+      if (W.commentThreads.length) ensureCommentBridge();
       cards.set(k, W);
       if (dialogs) W.dialogs = dialogs;
       W.card = build(W);
@@ -3000,7 +4091,14 @@
       W.dockBtn = tool('collapse', 'Collapse dock', () => toggleDockMin(W), 'dockt');
       W.dockBtn.hidden = true;
       W.tl = el('div', { class: 'lw-tl', hidden: true });
-      W.tools = el('div', { class: 'lw-tools' }, W.dockBtn, W.minBtn, W.expandBtn, W.floatBtn, W.reloadBtn, W.collapseBtn, W.moreBtn, W.closeBtn, W.tl);
+      W.commentNum = el('span', { class: 'lw-comment-num tnum', text: '0' });
+      W.commentDot = el('span', { class: 'lw-comment-dot', 'aria-hidden': 'true', hidden: true });
+      W.commentBtn = el('button', {
+        type: 'button', class: 'lw-tool lw-comment-btn ctl-face', hidden: true,
+        'aria-label': 'Comments', 'data-tip': 'Comments',
+        onclick: () => openWidgetCommentList(W, null, W.commentBtn, null),
+      }, ico('comment', 14), W.commentNum, W.commentDot);
+      W.tools = el('div', { class: 'lw-tools' }, W.commentBtn, W.dockBtn, W.minBtn, W.expandBtn, W.floatBtn, W.reloadBtn, W.collapseBtn, W.moreBtn, W.closeBtn, W.tl);
       // Task #365: "by <name> · Guest" on a widget a Guest authored (text only; it follows swaps live).
       W.authorName = el('span', { class: 'lw-author-name' });
       W.author = el('span', { class: 'lw-author', hidden: true }, W.authorName, el('span', { class: 'lw-author-kind', text: ' · Guest' }));
@@ -3075,6 +4173,7 @@
       paintBot(W, ended);
       const mine = st ? st.private != null : !!w.has_private;
       W.priv.hidden = !mine || !!ended;
+      syncCommentChrome(W);
       syncWidgetDisplayName(W);
       const isCollapsed = collapsed.has(W.key);
       W.card.classList.toggle('is-collapsed', isCollapsed);
@@ -4372,6 +5471,7 @@
         if (W.problem === UPDATING) W.problem = null;      // the new version is running: act again
         W.card.dataset.state = 'ready';
         if (W.embeddedAudioId) audioMod?.syncPlayer(W);
+        syncFrameComments(W);
         paint(W);
         if (W.pendingFrameFocus) {
           W.pendingFrameFocus = false;
@@ -4473,6 +5573,57 @@
         if (W.minimized) return;
         const now = Date.now();
         if (!W.lastAnnounce || now - W.lastAnnounce > 2000) { W.lastAnnounce = now; announce(String(m.text || '').slice(0, 200)); }
+      } else if (m.type === 'lw:select') {
+        if (!port || W.port !== port || !W.frame || !W.frame.isConnected || W.minimized) return;
+        if (m.hasSel !== true) { dismissSelUI(W); return; }
+        if (document.activeElement !== W.frame || !gesture()) return;
+        const ctx = sanitizeWidgetSelect(W, m);
+        if (!ctx) { dismissSelUI(W); return; }
+        ensureCommentBridge().then(() => {
+          if (W.port !== port || !W.frame || !W.frame.isConnected || W.minimized) return;
+          if (!canCommentWidget(W)) { dismissSelUI(W); return; }
+          if (host.isPhone() && W.expanded) {
+            const ui = controllerForWidget(W);
+            if (ui && typeof ui.showWidgetPill === 'function') ui.showWidgetPill(ctx, true);
+          } else if (!host.isPhone()) {
+            showSelBtn(W, ctx);
+          }
+        });
+      } else if (m.type === 'lw:select-menu') {
+        if (!port || W.port !== port || !W.frame || !W.frame.isConnected || W.minimized) return;
+        if (host.isPhone() || document.activeElement !== W.frame || !gesture()) return;
+        const ctx = sanitizeWidgetSelect(W, m);
+        const pt = framePointToPage(W, m.x, m.y);
+        if (!ctx || !pt) return;
+        ensureCommentBridge().then(() => {
+          if (W.port !== port || !W.frame || !W.frame.isConnected || W.minimized) return;
+          showSelMenu(W, ctx, pt.x, pt.y);
+        });
+      } else if (m.type === 'lw:comment-open') {
+        if (!port || W.port !== port || !W.frame || !W.frame.isConnected || W.minimized) return;
+        if (document.activeElement !== W.frame || !gesture() || !Array.isArray(m.ids) || !W.commentNumToTid) return;
+        const tids = [];
+        for (const rawId of m.ids) {
+          if (!Number.isSafeInteger(rawId)) continue;
+          const tid = W.commentNumToTid.get(rawId);
+          if (tid != null && !tids.includes(tid)) tids.push(tid);
+        }
+        if (!tids.length) return;
+        const pt = framePointToPage(W, m.x, m.y);
+        const rect = pt ? { left: pt.x, right: pt.x, top: pt.y, bottom: pt.y } : null;
+        openWidgetCommentList(W, tids, W.commentBtn || W.box, rect);
+      } else if (m.type === 'lw:comments-at') {
+        if (!port || W.port !== port || !W.commentNumToTid || !m.states || typeof m.states !== 'object') return;
+        const next = new Map();
+        for (const [k, v] of Object.entries(m.states)) {
+          const n = Number(k);
+          if (!Number.isSafeInteger(n) || (v !== 'shown' && v !== 'hidden' && v !== 'missing')) continue;
+          const tid = W.commentNumToTid.get(n);
+          if (tid != null) next.set(tid, v);
+        }
+        W.commentStates = next;
+        if (commentsMod && typeof commentsMod.refreshWidgetStatus === 'function') commentsMod.refreshWidgetStatus(W.mid);
+        if (W.standaloneComments && typeof W.standaloneComments.refreshWidgetStatus === 'function') W.standaloneComments.refreshWidgetStatus(W.mid);
       } else if (m.type === 'lw:error') {
         W.errors = (W.errors || 0) + 1;
 
@@ -4566,6 +5717,8 @@
     // keepChat: a hot swap hands the lines that came while it staged to the frame it builds next.
     function teardownFrame(W, keepChat) {
       clearTimeout(W.readyTimer); clearTimeout(W.slowTimer);
+      dismissSelUI(W);
+      W.commentStates = null;
       W.pendingFrameFocus = false;
       W.sendGatePending = false;
       if (filesMod) {
@@ -4981,6 +6134,14 @@
 
     function onEvent(type, d, scope) {
       const evScope = scope || 'local';
+      if (type === 'comment') {
+        const pMid = posInt(Number(d && d.parent_message_id));
+        if (pMid) {
+          const Wc = cards.get(key(evScope, pMid));
+          if (Wc && Wc.card && Wc.card.isConnected) fetchWidgetComments(Wc);
+        }
+        return;
+      }
       const evId = posInt(Number(d.message_id));
       const evKey = evId ? key(evScope, evId) : null;
       if (type === 'widget_lease') {
@@ -5132,6 +6293,7 @@
         if (!W.staged || W.scope !== scope) continue;
         if (W.card) paint(W);
         refresh(W);
+        fetchWidgetComments(W);
         if (W.port && chatOn(W)) recoverChat(W);
       }
     }
@@ -5140,6 +6302,7 @@
         if (!W.staged || W.remote) continue;
         if (W.card) paint(W);
         refresh(W);
+        fetchWidgetComments(W);
         if (W.port && chatOn(W)) recoverChat(W);
         if (W.dialogs && W.dialogs.bot && W.dialogs.bot.dlg.open) W.dialogs.bot.reload(true, true);
       }
@@ -5162,6 +6325,7 @@
           paint(W);
           if (up) {
             refresh(W);
+            fetchWidgetComments(W);
             if (W.port && chatOn(W)) recoverChat(W);
             if (W.dialogs && W.dialogs.bot && W.dialogs.bot.dlg.open) W.dialogs.bot.reload(true, true);
           }
@@ -5369,7 +6533,7 @@
     function otherPopoverOpen(W) {
       if (activeMenuW || document.querySelector('dialog[open], #imgpop-dialog[open], .atrium-pop')) return true;
       for (const p of document.querySelectorAll(':popover-open')) {
-        if (p === (W && W.card) || p.id === 'zoom-hud' || p.id === 'lyra-tip' || p.getAttribute('role') === 'tooltip' || p.classList.contains('lw-toasts')) continue;
+        if (p === (W && W.card) || p.id === 'zoom-hud' || p.id === 'lyra-tip' || p.getAttribute('role') === 'tooltip' || p.classList.contains('lw-toasts') || p.classList.contains('lw-sel-btn')) continue;
         if (p.classList.contains('lw-card') && p.classList.contains('is-floating') && !p.classList.contains('is-expanded')) continue;
         return true;
       }
@@ -5419,7 +6583,7 @@
           }
           return;
         }
-        if (!expW.card.contains(ev.target) && !ev.target?.closest?.('#zoom-hud, .lw-toasts') && ev.key !== 'Escape') {
+        if (!expW.card.contains(ev.target) && !ev.target?.closest?.('#zoom-hud, .lw-toasts, .float-shell, #comment-sheet, .lw-sel-btn, .lw-sel-menu') && ev.key !== 'Escape') {
           const isZoomKey = ev.key === 'Alt' || ev.key === 'Meta'
             || ((ev.key === '0' || ev.code === 'Digit0' || ev.code === 'Numpad0') && (ev.altKey || ev.metaKey) && !ev.ctrlKey && !ev.shiftKey);
           if (!isZoomKey) {
@@ -5577,6 +6741,7 @@
     function expand(W, opts) {
       const o = opts || {};
       if (W.expanded || collapsed.has(W.key)) return;
+      dismissSelUI(W);
       cancelDeferredFocusRestore();
       cancelFloatAnim(W);
       if (!W.frame && !W.staged && stagedMountedCount(W) >= cap()) {
@@ -5719,6 +6884,7 @@
 
     function collapseFull(W, refocus = true) {
       if (!W.expanded) return;
+      dismissSelUI(W);
       cancelFloatAnim(W);
       if (panW === W) endCardPan(W, true);
       const returnKind = W.returnToKind;
@@ -5816,6 +6982,7 @@
       const avail = Math.max(0, Math.round(stage - border - chrome(W)));
       if (W.frame) W.frame.style.height = avail + 'px';
       W.body.style.height = avail + 'px';
+      syncCommentChrome(W);
       if (force || avail !== W.availH) { W.availH = avail; postViewport(W); }
     }
     function composerTop(x, w) {
@@ -5869,6 +7036,7 @@
     }
     function placeFloat(W) {
       if (!W.floating || W.minimized || isNarrowPhone()) return;
+      if (selBtnW === W || selMenuW === W) dismissSelUI(W);
       if (host.isPhone() !== W.dockMode) switchMode(W);       // R3: crossing 640 px moves between the dock and the float
       const s = W.card.style;
       if (W.dockMode) {
@@ -6101,7 +7269,7 @@
         W.expandFace = null;
 
         syncChildrenOrder(W.tl, [redBtn, W.minBtn, W.expandBtn]);
-        const rest = [W.dockBtn, W.reloadBtn, W.collapseBtn, redBtn === W.floatBtn ? W.closeBtn : W.floatBtn, W.tl];
+        const rest = [W.commentBtn, W.dockBtn, W.reloadBtn, W.collapseBtn, redBtn === W.floatBtn ? W.closeBtn : W.floatBtn, W.tl];
         syncChildrenOrder(W.tools, rest);
       } else {
         W.tl.hidden = true;
@@ -6110,8 +7278,8 @@
         clearTL(W.minBtn);
         clearTL(W.expandBtn);
         const toolOrder = phone
-          ? [W.dockBtn, W.minBtn, W.floatBtn, W.expandBtn, W.reloadBtn, W.collapseBtn, W.closeBtn, W.tl]
-          : [W.dockBtn, W.minBtn, W.expandBtn, W.floatBtn, W.reloadBtn, W.collapseBtn, W.closeBtn, W.tl];
+          ? [W.commentBtn, W.dockBtn, W.minBtn, W.floatBtn, W.expandBtn, W.reloadBtn, W.collapseBtn, W.closeBtn, W.tl]
+          : [W.commentBtn, W.dockBtn, W.minBtn, W.expandBtn, W.floatBtn, W.reloadBtn, W.collapseBtn, W.closeBtn, W.tl];
         syncChildrenOrder(W.tools, toolOrder);
 
         W.expandBtn.hidden = !!W.expanded || (phone && on) || (isNarrowPhone() && !W.expanded);
@@ -6153,6 +7321,7 @@
         }
         W.reloadBtn.hidden = W.collapseBtn.hidden = phone || on || !!W.expanded;
       }
+      syncCommentChrome(W);
       if (keepFocus && ae) {
         const aeGone = !ae.isConnected || ae.hidden || !ae.getClientRects().length;
         if (aeGone) {
@@ -6409,6 +7578,7 @@
     // settle false: the card is being torn down (no distance or cap check for a frame that goes anyway).
     function dock(W, refocus = true, settleAfter = true) {
       if (!W.floating) return;
+      dismissSelUI(W);
       cancelFloatAnim(W);
       if (panW === W) endCardPan(W, true);
       if (W.staged && (!W.placeholder || !W.placeholder.isConnected)) {
@@ -6634,6 +7804,7 @@
       if (!W.floating || W.dockMode || W.minimized || ev.button !== 0 || ev.target.closest(HEAD_INTERACTIVE_SEL)) return;
       if (document.body.classList.contains('is-viewport-pan-ready') || document.body.classList.contains('is-viewport-panning')) return;
       ev.preventDefault();
+      dismissSelUI();
       const hadFrameFocus = !!(W.frame && document.activeElement === W.frame);
       if (W.staged) focusRuntime(W);
       const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, W.placedRect || W.floatRect || defaultRect());
@@ -6660,6 +7831,7 @@
       if (document.body.classList.contains('is-viewport-pan-ready') || document.body.classList.contains('is-viewport-panning')) return;
       ev.preventDefault();
       ev.stopPropagation();
+      dismissSelUI();
       if (W.staged) focusRuntime(W);
       const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, W.placedRect || W.floatRect || defaultRect());
       track(W, ev, (e) => {
@@ -6703,6 +7875,7 @@
       if (W.onFloatResize) root.removeEventListener('resize', W.onFloatResize);
       if (W.dockBox) { W.dockBox.classList.remove('lw-dock-pad'); W.dockBox.style.removeProperty('--lw-dock-h'); }
       W.minimized = true;
+      dismissSelUI(W);
       W.card.inert = true;
       W.card.setAttribute('aria-hidden', 'true');
       syncTopStageCard();
@@ -6825,6 +7998,8 @@
       stopStageInline(W);
       if (W.dockBox) { W.dockBox.classList.remove('lw-dock-pad'); W.dockBox.style.removeProperty('--lw-dock-h'); W.dockBox = null; }
       clearTimeout(W.freshTimer);
+      dismissSelUI(W);
+      if (W.standaloneComments) { try { W.standaloneComments.resetConv(); } catch (_e) {} W.standaloneComments = null; }
       teardownFrame(W);
       const obsNode = anchorNodeOf(W);
       if (obsNode && W.obs) { W.obs.near.unobserve(obsNode); W.obs.far.unobserve(obsNode); W.obs.seen.unobserve(obsNode); }
@@ -7064,6 +8239,7 @@
           if (audioMod && !isRemote) audioMod.attachCard(W);
           paint(W);
           expand(W, { triggerEl: o.triggerEl, focus: o.focus !== false, keepAtriumOpen: isRemote });
+          fetchWidgetComments(W);
           if (!isRemote) ensureConvPins(convId);
           return { ok: true, key: k };
         }
@@ -7081,6 +8257,7 @@
         if (!o.skipAnim && !W.dockMode) playFloatEnter(W);
         makeRoom(W, true);
         load(W);
+        fetchWidgetComments(W);
         if (o.focus !== false) focusWidgetNeutral(W);
         if (!isRemote) ensureConvPins(convId);
         return { ok: true, key: k };
@@ -7485,6 +8662,9 @@
             ? item('float', 'Float widget', () => toggleFloat(W, { triggerEl: anchor }), { act: 'float', noAnchorFocus: true }) : null,
           W.staged && !W.minimized ? item('minimize', 'Minimize', () => minimizeRuntime(W), { act: 'minimize' }) : null,
         ]),
+        (W.floating || W.expanded) && W.commentBtn && W.commentBtn.hidden && (W.commentThreads || []).length > 0
+          ? item('comment', `Comments (${W.commentThreads.filter((t) => t && t.dismissed_at == null).length || W.commentThreads.length})${hasUnreadComments(W) ? ' \u00b7 unread' : ''}`,
+            () => openWidgetCommentList(W, null, anchor, null)) : null,
         canJumpChat ? item('route', 'Jump to chat', jumpToChat) : null,
         atriumOk && (inAtrium || !ended)
           ? item('atrium', inAtrium ? 'Remove from Atrium' : 'Pin to Atrium', () => host.atrium('act', inAtrium ? 'unpin' : 'pin', W.remote ? {

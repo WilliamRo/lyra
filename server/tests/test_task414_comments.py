@@ -160,6 +160,7 @@ class FloatingComments(ServerCase):
         self.app.db.conn.backup(dest)
       dest.close()
       export = path.with_suffix('.json')
+      subprocess.run([sys.executable, str(Path(__file__).resolve().parents[2] / 'scripts/downgrade_v62.py'), str(path), '--yes'], check=True)
       command = [sys.executable, str(Path(__file__).resolve().parents[2] / 'scripts/downgrade_v61.py'), str(path)]
       self.assertNotEqual(subprocess.run(command + ['--yes'], capture_output=True).returncode, 0)
       subprocess.run(command + ['--yes', '--force', '--export', str(export)], check=True)
@@ -169,7 +170,7 @@ class FloatingComments(ServerCase):
       db = Database(path)
       try:
         self.assertEqual(db.one('PRAGMA temp_store')[0], 2)
-        self.assertEqual(db.one('PRAGMA user_version')[0], 62)
+        self.assertEqual(db.one('PRAGMA user_version')[0], 63)
         self.assertEqual(tuple(db.one('SELECT quote_text, highlight_color, quote_occurrence FROM comment_threads WHERE id=?',
                                       (thread['id'],))), ('hello', 'amber', None))
         self.assertIsNone(db.one('PRAGMA foreign_key_check'))

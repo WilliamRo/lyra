@@ -560,7 +560,7 @@ class Task391SweepAndRaceRegressionTests(_IconBase):
 
 class Task391SchemaDowngradeBackupTests(_IconBase):
   def test_schema_v58_parity_downgrade_v57_and_backup_restore(self):
-    self.assertEqual(SCHEMA_VERSION, 62)
+    self.assertEqual(SCHEMA_VERSION, 63)
     self.clock.advance(3601)
     o = self.owner()
     a = self.agent(o, 'dg57_ag')
@@ -600,7 +600,7 @@ class Task391SchemaDowngradeBackupTests(_IconBase):
         pass
       as_v57(mig)
       with closing(Database(mig)) as db_m:
-        self.assertEqual(db_m._version(), 62)
+        self.assertEqual(db_m._version(), 63)
         mig_sm = db_m.all("SELECT type, name, sql FROM sqlite_master WHERE name LIKE '%atrium%' ORDER BY type, name")
         # Bad storage_relpath violates CHECK constraint on migrated v58 too.
         with self.assertRaises(sqlite3.IntegrityError):
@@ -622,6 +622,7 @@ class Task391SchemaDowngradeBackupTests(_IconBase):
         backup._check_atrium_icon('a' * 64, 'not-bytes')
 
       # Empty v59 DB downgrades v59 -> v58 -> v57 cleanly with --yes without --force.
+      self.assertEqual(load_script('downgrade_v62').main([str(mig), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v61').main([str(mig), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v60').main([str(mig), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v59').main([str(mig), '--yes']), 0)
@@ -650,6 +651,7 @@ class Task391SchemaDowngradeBackupTests(_IconBase):
       self.assertEqual(res_miss.get('missing_atrium_icons'), [ic['sha256']])
 
       # 3) Downgrade non-empty v59 -> v58 -> v57 refuses without --force, exports 0600 JSON + assignments, resets refs.
+      self.assertEqual(load_script('downgrade_v62').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v61').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v60').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v59').main([str(copy), '--yes']), 0)
@@ -683,7 +685,7 @@ class Task391SchemaDowngradeBackupTests(_IconBase):
 
       # Re-upgrade v57 -> v59 succeeds cleanly.
       with closing(Database(copy)) as reup:
-        self.assertEqual(reup._version(), 62)
+        self.assertEqual(reup._version(), 63)
         self.assertEqual(reup.all('PRAGMA foreign_key_check'), [])
 
 

@@ -479,6 +479,13 @@ kbd.comment-keycap {
   box-shadow: var(--shadow-float); cursor: pointer;
 }
 .comment-pill:hover { background: var(--btn-solid-bg-hover); }
+.comment-pill[popover] { top: auto; right: auto; margin: 0; }
+.comment-private-warn {
+  flex: none; margin: 6px 8px 2px; padding: 6px 9px; border-radius: 8px;
+  font-size: 12px; line-height: 1.38; color: var(--warn);
+  background: var(--warn-wash);
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+}
 
 .comment-sheet {
   width: min(560px, 100vw); max-width: 100vw; max-height: 85vh;

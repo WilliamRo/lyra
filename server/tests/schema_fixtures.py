@@ -3,7 +3,54 @@ from contextlib import closing
 import sqlite3
 
 
+def as_v62(path):
+  with closing(sqlite3.connect(path, isolation_level=None)) as c:
+    c.execute('PRAGMA temp_store=MEMORY')
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '63':
+      raise AssertionError('fixture must be schema 63')
+    if c.execute("SELECT 1 FROM comment_threads WHERE anchor_kind='widget' OR anchor_section IS NOT NULL LIMIT 1").fetchone():
+      raise AssertionError('unexpected v63 widget comment')
+    c.execute('PRAGMA foreign_keys=OFF')
+    try:
+      c.execute('BEGIN')
+      c.execute(
+        'CREATE TABLE comment_threads_v62 ('
+        'id INTEGER PRIMARY KEY,'
+        'conversation_id INTEGER NOT NULL REFERENCES conversations(id),'
+        'parent_message_id INTEGER NOT NULL REFERENCES messages(id),'
+        'quote_text TEXT NOT NULL,'
+        "anchor_kind TEXT NOT NULL DEFAULT 'body' CHECK (anchor_kind IN ('body', 'question_card')),"
+        'created_by INTEGER NOT NULL REFERENCES principals(id),'
+        'default_target_id INTEGER REFERENCES principals(id),'
+        'dismissed_at REAL,'
+        'dismissed_by INTEGER REFERENCES principals(id),'
+        'created_at REAL NOT NULL,'
+        'updated_at REAL NOT NULL,'
+        "highlight_color TEXT NOT NULL DEFAULT 'amber' CHECK (highlight_color IN ('amber','peach','rose','lilac','sky','mint')),"
+        'quote_prefix TEXT CHECK (length(quote_prefix)<=32),'
+        'quote_suffix TEXT CHECK (length(quote_suffix)<=32),'
+        'quote_occurrence INTEGER CHECK (quote_occurrence>=0),'
+        'parent_body_sha TEXT)'
+      )
+      cols = (
+        'id, conversation_id, parent_message_id, quote_text, anchor_kind, '
+        'created_by, default_target_id, dismissed_at, dismissed_by, created_at, updated_at, '
+        'highlight_color, quote_prefix, quote_suffix, quote_occurrence, parent_body_sha'
+      )
+      c.execute(f'INSERT INTO comment_threads_v62({cols}) SELECT {cols} FROM comment_threads')
+      c.execute('DROP TABLE comment_threads')
+      c.execute('ALTER TABLE comment_threads_v62 RENAME TO comment_threads')
+      c.execute('CREATE INDEX IF NOT EXISTS ix_comment_threads_parent ON comment_threads(parent_message_id, id)')
+      c.execute('CREATE INDEX IF NOT EXISTS ix_comment_threads_conv ON comment_threads(conversation_id, parent_message_id, id)')
+      c.execute("UPDATE meta SET value='62' WHERE key='schema_version'")
+      c.execute('PRAGMA user_version=62')
+      c.execute('COMMIT')
+    finally:
+      c.execute('PRAGMA foreign_keys=ON')
+
+
 def as_v61(path):
+  as_v62(path)
   with closing(sqlite3.connect(path)) as c, c:
     c.execute('PRAGMA temp_store=MEMORY')
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '62':

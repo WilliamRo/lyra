@@ -851,7 +851,8 @@ MCP_TOOLS = (
         'message_id': _pos_int_schema(),
         'quote_text': {'type': 'string'},
         'body': {'type': 'string'},
-        'anchor_kind': {'type': 'string', 'enum': ['body', 'question_card']},
+        'anchor_kind': {'type': 'string', 'enum': ['body', 'question_card', 'widget']},
+        'anchor_section': {'type': 'string'},
         'target_principal_id': _pos_int_schema(),
         'attachment_ids': _attachment_ids_schema(),
       },
@@ -1535,7 +1536,7 @@ def _h_pin_message(app, principal, args):
 def _h_create_comment_thread(app, principal, args):
   _check_allowed_args(
     'create_comment_thread', args,
-    frozenset({'awaiting_owner', 'message_id', 'quote_text', 'body', 'anchor_kind', 'target_principal_id',
+    frozenset({'awaiting_owner', 'message_id', 'quote_text', 'body', 'anchor_kind', 'anchor_section', 'target_principal_id',
                'attachment_ids'}),
   )
   attachment_ids = _opt_attachment_ids(args)
@@ -1548,6 +1549,9 @@ def _h_create_comment_thread(app, principal, args):
   anchor_kind = _opt_str(args, 'anchor_kind')
   if anchor_kind is not None:
     payload['anchor_kind'] = anchor_kind
+  anchor_section = _opt_str(args, 'anchor_section')
+  if anchor_section is not None:
+    payload['anchor_section'] = anchor_section
   target_pid = _opt_int(args, 'target_principal_id', minimum=1)
   if target_pid is not None:
     payload['target_principal_id'] = target_pid

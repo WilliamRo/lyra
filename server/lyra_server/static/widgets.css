@@ -36,7 +36,7 @@
 .lw-card.is-expanded .lw-bot { max-width: 16em; }
 .lw-card.is-floating .lw-head { gap: .25rem; padding: .2rem .2rem .2rem .4rem; }
 .lw-card.is-floating .lw-bot, .lw-card.is-dock .lw-bot { min-width: 22px; max-width: 7em; padding: 0 .35rem 0 .3rem; gap: .22rem; }
-.lw-card.is-floating:not(.is-dock) .lw-tool:not(.is-tl):not(.is-head-left) { width: 26px; height: 26px; min-height: 26px; }
+.lw-card.is-floating:not(.is-dock) .lw-tool:not(.is-tl):not(.is-head-left):not(.lw-comment-btn) { width: 26px; height: 26px; min-height: 26px; }
 .lw-card.is-floating:not(.is-dock) .lw-tool.float.is-pill { width: auto; padding: 0 .45rem 0 .35rem; gap: .2rem; font-size: .74rem; }
 .lw-quiet { flex: none; font-size: .72rem; color: var(--muted); }
 .lw-private { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px;
@@ -735,7 +735,6 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
   .lw-dlg.lw-editor-dlg .lw-ed-panel { min-height: 200px; }
   .lw-dlg.lw-editor-dlg .lw-ed-code { min-height: 180px; }
 }
-
 /* Task #422 Phase 1: Local file/folder bridge bar, consent dialog, send-gate modal & Stop control. */
 .lw-files-bar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: .3rem .5rem;
   min-height: 32px; padding: .2rem .65rem; border-bottom: 1px solid var(--line);
@@ -783,3 +782,29 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
   .lw-files-sec .lw-act, .lw-files-row .lw-act { min-width: 44px; }
   .lw-files-dlg .lw-dlg-foot .lw-act { min-height: 44px; }
 }
+
+/* Task #424: widget comment count button, minimized unread dot, selection chip & context menu */
+.lw-tool.lw-comment-btn {
+  display: inline-flex; align-items: center; justify-content: center; flex-wrap: nowrap;
+  width: auto; min-width: 28px; padding: 0 6px; gap: 4px;
+  font-size: 12px; font-weight: 600; line-height: 1; white-space: nowrap;
+}
+.lw-card.is-floating:not(.is-dock) .lw-tool.lw-comment-btn { height: 26px; min-height: 26px; width: auto; }
+.lw-tool.lw-comment-btn > svg { flex: none; }
+.lw-head.has-phone-menu .lw-tool.lw-comment-btn { width: auto; min-width: 44px; padding: 0 10px; }
+.lw-tool.lw-comment-btn[hidden],
+.lw-card.is-floating:not(.is-dock) .lw-tool.lw-comment-btn[hidden] { display: none; }
+.lw-comment-num { line-height: 1; }
+.lw-comment-dot, .lw-min-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
+.lw-comment-dot[hidden] { display: none; }
+.lw-sel-btn {
+  position: fixed; inset: auto; margin: 0; padding: 4px 10px 4px 8px; min-height: 30px;
+  display: inline-flex; align-items: center; gap: 5px;
+  border-radius: 999px; border: 1px solid var(--line-strong);
+  background: var(--raised); color: var(--text); font: inherit; font-size: 12.5px; font-weight: 600;
+  box-shadow: var(--shadow-float); cursor: pointer; z-index: 95;
+}
+.lw-sel-btn:hover { background: var(--hover); }
+.lw-sel-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.lw-sel-btn[hidden] { display: none; }
+.lw-sel-menu { position: fixed; inset: auto; margin: 0; min-width: 156px; z-index: 95; }

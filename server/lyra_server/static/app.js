@@ -272,6 +272,7 @@ function ensureWidgets() {
       : k === 'icon' ? (atriumUI?.on('iconFor', a) || null)
       : k === 'hotkey' ? !!(mqFineDesktop.matches && !isPhoneViewport() && atriumUI?.on('hotkey', a, hoverPt))
       : callAtrium(k === 'rt' ? a.length : 1, k, a, b),
+    comments: () => ensureComments(),
     assetUrl: (rel) => MOD.lazy ? MOD.lazy.assetUrl(rel) : '/static/' + rel })));
 }
 let atriumUI = null;
@@ -3327,6 +3328,7 @@ function onEvent(type, ev) {
       if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
       if (commentsUI) commentsUI.onEvent('comment', d);
       else ensureComments().then((ui) => { if (ui && !syncing) ui.onEvent('comment', d); }).catch(() => {});
+      widgetsUI?.onEvent('comment', d, 'local');
       invalidate({ convs: true, activity: !isGuest(), convDirtyId: inConv ? d.parent_message_id : null, conv: inConv && d.parent_message_id == null });
       break;
     case 'favorite':

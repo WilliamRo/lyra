@@ -1068,9 +1068,10 @@
         refreshOpenThread(session, data.conversation_id, false);
       }
     } else if (kind === 'comment') {
-      // Task #353: a thread made, answered, dismissed or reopened in the open chat; counts refresh for the list.
+      // Task #353 / #424: forward to open chat's comments controller AND staged/mounted remote widgets.
       var cui = activeThread && activeThread.orgId === session.org.id ? extCommentsUi(session, data.conversation_id) : null;
       if (cui) cui.onEvent('comment', data);
+      if (host && typeof host.widgetEvent === 'function') host.widgetEvent('comment', data, 'org:' + session.org.id);
       debounceRefreshOrgData(session, false);
     } else if (kind === 'reaction' || kind === 'pin') {
       if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === data.conversation_id) {
@@ -4503,6 +4504,14 @@
       supported: !!(caps && caps.widget_v1 === true),
       // Task #356: silent chat only where that org serves it; avatars only for people this chat already shows.
       v2: !!(caps && caps.widget_v2 === true),
+      commentsV1: !!(caps && caps.comments_v1 === true),
+      commentsWidget: !!(caps && caps.comments_widget_v1 === true),
+      canComment: (function () {
+        var c = cid != null ? findOrgConv(session, cid) : null;
+        return !!(c && isGroupConv(c) && !c.read_only && extCommentsSupported(session));
+      })(),
+      getConvMeta: function () { return cid != null ? findOrgConv(session, cid) : null; },
+      getCommentsUI: function () { return cid != null ? extCommentsUi(session, cid) : null; },
       convId: cid,
       connected: function () {
         return !signedOut && isSessionCurrent(session, myAuthGen, myWorkerGen) && session.status === 'signed_in';

@@ -702,7 +702,7 @@ CREATE TABLE IF NOT EXISTS comment_threads (
   conversation_id INTEGER NOT NULL REFERENCES conversations(id),
   parent_message_id INTEGER NOT NULL REFERENCES messages(id),
   quote_text TEXT NOT NULL,
-  anchor_kind TEXT NOT NULL DEFAULT 'body' CHECK (anchor_kind IN ('body', 'question_card')),
+  anchor_kind TEXT NOT NULL DEFAULT 'body' CHECK (anchor_kind IN ('body', 'question_card', 'widget')),
   created_by INTEGER NOT NULL REFERENCES principals(id),
   default_target_id INTEGER REFERENCES principals(id),
   dismissed_at REAL,
@@ -713,7 +713,8 @@ CREATE TABLE IF NOT EXISTS comment_threads (
   quote_prefix TEXT CHECK (length(quote_prefix)<=32),
   quote_suffix TEXT CHECK (length(quote_suffix)<=32),
   quote_occurrence INTEGER CHECK (quote_occurrence>=0),
-  parent_body_sha TEXT
+  parent_body_sha TEXT,
+  anchor_section TEXT CHECK (length(anchor_section)<=80)
 );
 -- Comment grants begin
 CREATE TABLE IF NOT EXISTS comment_thread_participants (

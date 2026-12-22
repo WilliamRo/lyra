@@ -8,10 +8,13 @@ from .guests import guest_person
 def guest_comment_thread(thread):
   if thread is None:
     return None
-  fields = ('id', 'conversation_id', 'parent_message_id', 'quote_text', 'anchor_kind', 'highlight_color', 'quote_prefix', 'quote_suffix', 'quote_occurrence',
+  fields = ('id', 'conversation_id', 'parent_message_id', 'quote_text', 'anchor_kind', 'anchor_section', 'highlight_color',
+            'quote_prefix', 'quote_suffix', 'quote_occurrence',
             'dismissed_at', 'created_at', 'updated_at', 'message_count', 'latest_message_id',
             'latest_body', 'latest_created_at')
   data = {k: thread[k] for k in fields if k in thread}
+  if thread.get('anchor_kind') == 'widget' and 'parent_body_sha' in thread:
+    data['parent_body_sha'] = thread['parent_body_sha']
   for person_key in ('created_by', 'default_target', 'dismissed_by', 'latest_sender'):
     if person_key in thread:
       p = thread[person_key]

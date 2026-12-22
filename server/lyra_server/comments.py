@@ -1,6 +1,7 @@
 """Quote-anchored inline comment follow-up threads (Task #172)."""
 
 import hashlib
+import re
 
 from .db import loads
 from .registry import is_senator
@@ -33,14 +34,17 @@ def _coordinates(data):
 
 
 MAX_QUOTE_CHARS = 500
+MAX_ANCHOR_SECTION_CHARS = 80
 MAX_THREADS_PER_PARENT = 50
-ALLOWED_ANCHOR_KINDS = ('body', 'question_card')
+ALLOWED_ANCHOR_KINDS = ('body', 'question_card', 'widget')
+_WIDGET_SHA_RE = re.compile(r'^[0-9a-f]{64}$')
 
 _THREAD_BASE_SQL = """
   SELECT ct.id, ct.conversation_id, ct.parent_message_id, ct.quote_text, ct.anchor_kind,
          ct.created_by, ct.default_target_id, ct.dismissed_at, ct.dismissed_by,
          ct.created_at, ct.updated_at, ct.highlight_color,
          ct.quote_prefix, ct.quote_suffix, ct.quote_occurrence, ct.parent_body_sha,
+         ct.anchor_section,
          cb.id AS cb_id, cb.display_name AS cb_display_name, cb.handle AS cb_handle,
          cb.kind AS cb_kind, cb.role AS cb_role, cb.avatar AS cb_avatar,
          dt.id AS dt_id, dt.display_name AS dt_display_name, dt.handle AS dt_handle,
@@ -83,9 +87,31 @@ def _clean_quote(raw):
 
 def _clean_anchor_kind(raw):
   if raw is None:
-    return 'body'
+    return None
   if raw not in ALLOWED_ANCHOR_KINDS:
-    raise ApiError(422, 'bad_anchor_kind', "anchor_kind must be 'body' or 'question_card'")
+    raise ApiError(422, 'bad_anchor_kind', "anchor_kind must be 'body', 'question_card', or 'widget'")
+  return raw
+
+
+def _clean_anchor_section(raw):
+  if raw is None:
+    return None
+  if not isinstance(raw, str) or '\0' in raw:
+    raise ApiError(422, 'bad_anchor', 'anchor_section must be a string')
+  val = re.sub(r'\s+', ' ', raw).strip()
+  if not val:
+    return None
+  if len(val) > MAX_ANCHOR_SECTION_CHARS:
+    raise ApiError(422, 'bad_anchor', f'anchor_section must be at most {MAX_ANCHOR_SECTION_CHARS} characters')
+  reject_secrets(val)
+  return val
+
+
+def _clean_widget_sha(raw):
+  if raw is None:
+    return None
+  if not isinstance(raw, str) or not _WIDGET_SHA_RE.fullmatch(raw):
+    raise ApiError(422, 'bad_anchor', 'invalid parent_body_sha')
   return raw
 
 
@@ -286,6 +312,7 @@ class CommentsMixin:
         'highlight_color': r['highlight_color'],
         'quote_prefix': r['quote_prefix'], 'quote_suffix': r['quote_suffix'],
         'quote_occurrence': r['quote_occurrence'], 'parent_body_sha': r['parent_body_sha'],
+        'anchor_section': r['anchor_section'],
         'created_by': _comment_person(r, 'cb_'),
         'default_target': _comment_person(r, 'dt_'),
         'dismissed_at': r['dismissed_at'],
@@ -443,7 +470,9 @@ class CommentsMixin:
       self._guest_api_input(data)
     quote_text = _clean_quote(data.get('quote_text'))
     reject_secrets(quote_text)
-    anchor_kind = _clean_anchor_kind(data.get('anchor_kind'))
+    raw_anchor_kind = _clean_anchor_kind(data.get('anchor_kind'))
+    anchor_section = _clean_anchor_section(data.get('anchor_section'))
+    client_sha = _clean_widget_sha(data.get('parent_body_sha'))
     color = _color(data.get('highlight_color', 'amber'))
     prefix, suffix, occurrence = _coordinates(data)
     body = str(data.get('body') or '')
@@ -466,6 +495,20 @@ class CommentsMixin:
         raise guest_not_found() if source else ApiError(404, 'no_message', 'unknown message')
       if parent_msg['comment_thread_id'] is not None:
         raise ApiError(422, 'nested_comment_unsupported', 'comments cannot be nested inside another comment thread')
+      ws = c.execute('SELECT bundle_sha256 FROM widget_states WHERE message_id=?', (parent_mid,)).fetchone()
+      is_widget = (parent_msg['message_kind'] == 'widget' and ws is not None)
+      if raw_anchor_kind is None:
+        anchor_kind = 'widget' if (is_widget and quote_text not in (parent_msg['body'] or '')) else 'body'
+      else:
+        anchor_kind = raw_anchor_kind
+      if anchor_kind == 'widget' and not is_widget:
+        raise ApiError(422, 'bad_anchor_kind', "anchor_kind 'widget' is valid only on widget messages")
+      if anchor_kind != 'widget' and anchor_section is not None:
+        raise ApiError(422, 'bad_anchor', 'anchor_section is only valid for widget comments')
+      parent_body_sha = (
+        (client_sha or ws['bundle_sha256']) if anchor_kind == 'widget'
+        else hashlib.sha256(parent_msg['body'].encode('utf8')).hexdigest()
+      )
 
       if client_msg_id:
         dup = c.execute('SELECT * FROM messages WHERE sender_id=? AND client_msg_id=?',
@@ -478,6 +521,7 @@ class CommentsMixin:
                               (dup['comment_thread_id'],)).fetchone()
           if (not dthread or dthread['parent_message_id'] != parent_mid
               or dthread['quote_text'] != quote_text or dthread['anchor_kind'] != anchor_kind
+              or dthread['anchor_section'] != anchor_section
               or (prefix, suffix, occurrence) != (dthread['quote_prefix'], dthread['quote_suffix'], dthread['quote_occurrence'])
               or dup['body'] != body):
             raise ApiError(409, 'client_msg_id_conflict',
@@ -526,9 +570,9 @@ class CommentsMixin:
       cur = c.execute(
         'INSERT INTO comment_threads(conversation_id, parent_message_id, quote_text, anchor_kind, '
         'created_by, default_target_id, created_at, updated_at, highlight_color, quote_prefix, quote_suffix, '
-        'quote_occurrence, parent_body_sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'quote_occurrence, parent_body_sha, anchor_section) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (conv['id'], parent_mid, quote_text, anchor_kind, actor['id'], default_target_id, now, now,
-         color, prefix, suffix, occurrence, hashlib.sha256(parent_msg['body'].encode('utf8')).hexdigest()),
+         color, prefix, suffix, occurrence, parent_body_sha, anchor_section),
       )
       tid = cur.lastrowid
       cm_parent = c.execute(

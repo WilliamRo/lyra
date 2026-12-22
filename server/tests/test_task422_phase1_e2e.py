@@ -106,7 +106,7 @@ class Task422Phase1UnitTests(unittest.TestCase):
   """Fast non-browser tests for CSP/schema locks, lazy registration, bridge() & widget-files.js."""
 
   def test_csps_schema_and_frame_shell_unchanged(self):
-    self.assertEqual(lyra_db.SCHEMA_VERSION, 62)
+    self.assertEqual(lyra_db.SCHEMA_VERSION, 63)
     self.assertIn("worker-src 'none'", web.WIDGET_FRAME_CSP)
     self.assertIn("connect-src 'none'", web.WIDGET_FRAME_CSP)
     self.assertNotIn('wasm-unsafe-eval', web.WIDGET_FRAME_CSP)
