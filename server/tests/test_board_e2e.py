@@ -3227,7 +3227,7 @@ class WiredBoardTests(unittest.TestCase):
           heights = [b['h'] for b in metrics['actionBtns']]
           self.assertLessEqual(max(heights) - min(heights), 1)
           self.assertEqual(len({b['radius'] for b in metrics['actionBtns']}), 1)
-          self.assertTrue(all(b['borderTop'] == '1px' for b in metrics['actionBtns']))
+          self.assertEqual({b['borderTop'] for b in metrics['actionBtns']}, {'0px' if width < 640 else '1px'})   # phone buttons paint their face, not a border
           if width < 960:
             min_btn = 34 if width < 640 else 44
             for b in metrics['actionBtns']:

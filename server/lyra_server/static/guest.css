@@ -402,3 +402,100 @@ html[data-kb-fit] .guest-date-grid { flex: 0 0 auto; overflow: visible; }
 }
 .guest-token-live { margin: .15rem 0 0; font-size: .82rem; font-weight: 600; color: var(--text); }
 .guest-token-live small { display: block; font-weight: 400; color: var(--muted); }
+
+/* Task #434: Guests page polish. Scoped to the pane; the shared app.css tokens stay as they are. */
+#pane-guests .guest-form-label,
+#pane-guests .grant-picker > legend { display: block; margin: 0 0 .3rem; padding: 0; font-family: inherit; font-size: .88rem; font-weight: 500; color: var(--muted); }
+.guest-invite { gap: .7rem; padding: .85rem 1rem 1rem; }
+.guest-invite > .lede { margin: 0; max-width: 74ch; }
+.guest-invite > form { display: grid; gap: .85rem; min-width: 0; }
+#pane-guests .guest-invite .guest-fields { margin: 0; }
+.guest-invite .grant-picker, .guest-invite-actions { margin-top: 0; }
+#pane-guests .guest-form-label { margin-bottom: -.55rem; }
+#pane-guests .guest-date-trigger { --ctl-bg: var(--card); }
+
+/* Capability rows: a label, one helper line, a switch on the right (the detail panel's grammar). */
+.guest-perms { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .6rem; }
+.guest-perm { display: flex; align-items: center; justify-content: space-between; gap: .85rem; min-height: 50px; padding: .4rem .75rem; box-sizing: border-box;
+  border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--card); cursor: pointer; }
+.guest-perm:hover { background: color-mix(in srgb, var(--text) 3%, var(--card)); }
+.guest-perm-text { display: grid; gap: .1rem; min-width: 0; font-size: .88rem; font-weight: 500; color: var(--text); }
+.guest-perm-text small { font-size: .78rem; font-weight: 400; color: var(--muted); }
+#pane-guests .guest-switch { appearance: none; -webkit-appearance: none; box-sizing: border-box; flex: none; width: 30px; min-width: 30px; height: 18px; min-height: 0;
+  margin: 0; padding: 2px; border: 0; border-radius: var(--r-pill); background: var(--line-strong); cursor: pointer; }
+#pane-guests .guest-switch::before { content: ""; display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--card); }
+#pane-guests .guest-switch:checked { background: var(--accent); }
+#pane-guests .guest-switch:checked::before { transform: translateX(12px); }
+#pane-guests .guest-switch:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+/* Off switches need a visible edge (3:1) in both themes. */
+#pane-guests .guest-switch:not(:checked), #pane-guests .guest-agent-switch:not([aria-checked="true"]) .notify-switch {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--muted) 80%, transparent); }
+@media (forced-colors: active) { #pane-guests .guest-switch { appearance: auto; } #pane-guests .guest-switch::before { content: none; } }
+
+/* Access picker: one frame. The search field is the frame's first row, not a box inside a box. */
+.grant-toolbar { background: var(--card); padding: .3rem .4rem .3rem 0; gap: .2rem .5rem; }
+#pane-guests .grant-picker .grant-search { min-height: 36px; padding-left: 2.1rem; border-color: transparent; background: transparent; box-shadow: none;
+  background-image: radial-gradient(circle at 45% 45%, transparent 4px, var(--muted) 4.4px, var(--muted) 5.4px, transparent 5.8px), linear-gradient(45deg, transparent 46%, var(--muted) 47%, var(--muted) 55%, transparent 56%);
+  background-size: 15px 15px, 5px 5px; background-position: .75rem 48%, calc(.75rem + 10px) calc(50% + 5px); background-repeat: no-repeat; }
+#pane-guests .grant-picker .grant-toolbar:has(.grant-search:focus-visible) { box-shadow: inset 0 0 0 1px var(--focus); }
+#pane-guests .grant-picker .grant-search:focus-visible { outline: none; }
+.grant-toolbar-row { flex: 0 1 auto; }
+.grant-summary { font-weight: 500; }
+#pane-guests .grant-picker .grant-actions > button:not(:hover, [aria-pressed="true"]) { --ctl-bg: transparent; --ctl-bd: transparent; }
+
+/* Open invites: aligned to the page edge; cancelling is available, not shouted five times. */
+.guest-open-disclosure.quiet-disclosure { grid-template-columns: 14px auto auto; gap: .45rem; margin-left: -.35rem; padding-inline: .35rem .6rem; }
+#pane-guests .guest-invite-table .act .danger { --ctl-bg: transparent; --ctl-bd: transparent; }
+#pane-guests .guest-invite-table .act .danger:hover { --ctl-bg: var(--bad-wash); }
+@media (width >= 960px) and (pointer: fine) {
+  #pane-guests .guest-search, #pane-guests .grant-picker .grant-search { font-size: .88rem; }
+  #pane-guests .guest-invite-table .act .danger { min-height: 32px; padding: .25rem .6rem; font-size: .84rem; }
+}
+#pane-guests .guest-invite button.primary { --ctl-bg: color-mix(in srgb, var(--accent) 9%, var(--card)); }
+
+/* Guest cards: the Active filter already says "Active"; keep the pill for screen readers and show the exceptions. */
+.guest-card:not(.is-disabled) .guest-row-pills > .pill.ok { position: absolute; width: 1px; height: 1px; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); }
+.guest-row-pills { position: relative; }
+
+/* Detail panel: three groups, solid hairlines, even rows. */
+.guest-panel { gap: 0; padding: .35rem 1rem .85rem; }
+.guest-panel-group { margin: .85rem 0 .2rem; font-size: .74rem; font-weight: 650; letter-spacing: .02em; color: var(--muted); }
+.guest-panel-row, .guest-access-editor { min-height: 46px; padding: .4rem 0; box-sizing: border-box; border-bottom: 1px solid var(--line); }
+.guest-panel-label { font-weight: 500; color: var(--text); }
+.guest-panel-val { color: var(--muted); }
+.guest-panel-row:last-child, .guest-panel-row:has(+ :not(.guest-panel-row, .guest-access-editor)), .guest-panel-row:has(+ .guest-effective) { border-bottom: 0; }
+.guest-panel > :not(.guest-panel-row, .guest-panel-group, .guest-panel-foot, .guest-access-editor) { margin-block: .5rem; }   /* origin editor, token reveal, errors */
+.guest-panel-row.guest-effective { align-items: start; margin: .5rem 0 0; padding: .6rem .75rem; border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--card); }
+.guest-effective-list { padding-left: 1rem; font-size: .82rem; }
+.guest-panel-foot { margin-top: .5rem; padding-top: .75rem; border-top: 1px solid var(--line); }
+@container (max-width: 640px) {
+  /* The control sits beside its text instead of on a line of its own. */
+  .guest-panel-row:not(.is-wide, .guest-effective):has(> .guest-panel-ctl) { grid-template-columns: minmax(0, 1fr) auto; gap: .05rem .75rem; }
+  .guest-panel-row:not(.is-wide, .guest-effective) > :is(.guest-panel-label, .guest-panel-val) { grid-column: 1; }
+  .guest-panel-row:not(.is-wide, .guest-effective) > .guest-panel-ctl { grid-column: 2; grid-row: 1 / span 2; width: auto; }
+}
+
+/* Joined orgs: same rhythm and the same right edge as the rest of the page. */
+#guest-joined-orgs .pane-title { margin-bottom: .3rem; }
+#guest-joined-orgs :is(.fed-join-sec, .fed-join-form) { max-width: none; }
+#guest-joined-orgs .fed-orgs-sec p.muted:not(.lede) { grid-column: 1 / -1; font-size: .88rem; }
+
+@media (width < 640px) {
+  .guest-invite { gap: .45rem; padding: .6rem .7rem .7rem; }
+  .guest-invite > .lede { font-size: .82rem; line-height: 1.32; }
+  .guest-invite > form { gap: .55rem; }
+  #pane-guests .guest-form-label { margin-bottom: -.35rem; }
+  .guest-perms { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .guest-perms > .guest-perm:first-child { border-radius: var(--r-ctl) var(--r-ctl) 0 0; }
+  .guest-perms > .guest-perm + .guest-perm { border-top: 0; border-radius: 0 0 var(--r-ctl) var(--r-ctl); }
+  .guest-perm { min-height: 48px; padding: .3rem .65rem; }
+  #pane-guests .grant-picker .grant-search { font-size: 16px; min-height: 38px; }
+  .grant-toolbar { padding: .2rem .35rem .25rem 0; }
+  .grant-toolbar-row { flex: 1 1 100%; padding-left: .65rem; }
+  .grant-actions { margin-left: -.6rem; }
+  .guest-panel { padding: .2rem .7rem .7rem; }
+}
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
+  .guest-perm { min-height: 52px; }
+  #pane-guests .grant-picker :is(.grant-search, .grant-actions > button) { min-height: 44px; }
+}

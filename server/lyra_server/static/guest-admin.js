@@ -1258,7 +1258,7 @@ window.LyraGuestAdmin = (() => {
     invitePanel.id = 'guest-invite-panel';
     invitePanel.hidden = !inviteFormOpen;
     invitePanel.append(el('p',
-      "Guests sign in at /guest. They see only the projects and tasks you share, can post and react in those chats, and can’t edit anything. Their messages don't wake agents unless you allow it on their account.",
+      "Guests sign in at /guest and see only what you share here. They can post and react in those chats. Their messages don't wake agents unless you allow it on their account.",
       'muted lede'));
     const inviteForm = el('form');
     const fields = el('div', null, 'form-row guest-fields');
@@ -1269,25 +1269,27 @@ window.LyraGuestAdmin = (() => {
     expires.trigger.setAttribute('aria-keyshortcuts', 'ArrowUp');
     fields.append(labelField('Label', invName), expires.field);
     // Task #365: live widgets are off unless the invite allows them.
-    const liveLabel = el('label', null, 'check guest-live-check');
-    const liveBox = el('input');
-    liveBox.type = 'checkbox';
-    liveBox.className = 'guest-invite-live';
-    liveLabel.append(liveBox, el('span', 'Can create live widgets'));
-    const editLabel = el('label', null, 'check guest-live-check guest-edit-check');
-    const editBox = el('input');
-    editBox.type = 'checkbox';
-    editBox.className = 'guest-invite-edit';
-    editLabel.append(editBox, el('span', 'Can edit widget state'));
-    fields.addEventListener('keydown', ev => {
-      if (ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
-      let target;
-      if (ev.target === invName && ev.key === 'ArrowDown') target = expires.trigger;
-      if (ev.target === expires.trigger && ev.key === 'ArrowUp') target = invName;
-      if (!target) return;
-      ev.preventDefault();
-      target.focus();
-    });
+    const permRow = (cls, title, hint) => {
+      const row = el('label', null, 'guest-perm'), text = el('span', null, 'guest-perm-text');
+      const name = el('span', title), help = el('small', hint), box = el('input');
+      name.id = cls + '-name';
+      help.id = cls + '-hint';
+      box.type = 'checkbox';
+      box.className = cls + ' guest-switch';
+      box.setAttribute('aria-labelledby', name.id);
+      box.setAttribute('aria-describedby', help.id);
+      text.append(name, help);
+      row.append(text, box);
+      return [row, box];
+    };
+    const [liveRow, liveBox] = permRow('guest-invite-live', 'Can create live widgets', 'Post interactive widgets in the chats you share.');
+    const [editRow, editBox] = permRow('guest-invite-edit', 'Can edit widget state', 'Only where Edit widgets is on below.');
+    const permsLabel = el('span', 'Permissions', 'guest-form-label');
+    permsLabel.id = 'guest-perms-label';
+    const perms = el('div', null, 'guest-perms');
+    perms.setAttribute('role', 'group');
+    perms.setAttribute('aria-labelledby', permsLabel.id);
+    perms.append(liveRow, editRow);
     const grant = assignments(latestProjects, {});
     const inviteSubmit = el('button', 'Create invite', 'primary ctl-face');
     inviteSubmit.type = 'submit';
@@ -1308,7 +1310,17 @@ window.LyraGuestAdmin = (() => {
     const inviteErr = el('p', null, 'error guest-inline-error');
     inviteErr.setAttribute('role', 'alert');
     inviteErr.hidden = true;
-    inviteForm.append(fields, liveLabel, editLabel, grant.field, inviteActs, inviteErr);
+    inviteForm.append(fields, permsLabel, perms, grant.field, inviteActs, inviteErr);
+    // Tab never moves focus on the board, so the arrows walk the form down to the Access search and back.
+    const stops = [invName, expires.trigger, liveBox, editBox, grant.field.querySelector('.grant-search')];
+    inviteForm.addEventListener('keydown', ev => {
+      if (ev.defaultPrevented || ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      const at = stops.indexOf(ev.target);
+      const target = at < 0 ? null : ev.key === 'ArrowDown' ? stops[at + 1] : ev.key === 'ArrowUp' ? stops[at - 1] : null;
+      if (!target) return;
+      ev.preventDefault();
+      target.focus();
+    });
     invitePanel.append(inviteForm);
 
     function syncInviteVisibility() {
@@ -1840,6 +1852,8 @@ window.LyraGuestAdmin = (() => {
       const frag = document.createDocumentFragment();
 
       // 1. Access row
+      const group = (title) => frag.append(el('h3', title, 'guest-panel-group'));
+      group('Permissions');
       const accessRow = el('div', null, 'guest-panel-row guest-panel-row-access');
       const accessLabel = el('span', 'Access', 'guest-panel-label');
       const accessValWrap = el('div', null, 'guest-panel-val');
@@ -2022,7 +2036,8 @@ window.LyraGuestAdmin = (() => {
       frag.append(editRow);
 
       // 3. API access row
-      const apiRow = el('div', null, 'guest-panel-row');
+      group('API token');
+      const apiRow = el('div', null, 'guest-panel-row is-wide');
       apiRow.append(el('span', 'API access', 'guest-panel-label'));
       const apiVal = el('span', tokenStatusText(g), 'guest-panel-val muted guest-token-meta');
       const apiCtl = el('div', null, 'guest-panel-ctl guest-api-actions');
@@ -2135,7 +2150,8 @@ window.LyraGuestAdmin = (() => {
       frag.append(effRow);
 
       // 4. Trusted Lyra origin row
-      const origRow = el('div', null, 'guest-panel-row');
+      group('Sign-in and sessions');
+      const origRow = el('div', null, 'guest-panel-row is-wide');
       origRow.append(el('span', 'Trusted Lyra origin', 'guest-panel-label'));
       const origVal = el('div', null, 'guest-panel-val guest-origin-val');
       if (g.trusted_origin) {
