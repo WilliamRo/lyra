@@ -14702,9 +14702,9 @@ function nextUnread() {
   }
 }
 
-// Tab never moves focus between controls; in-mention picks handle, plain idle Tab opens unread menu.
+// Tab never moves focus between controls, except on sign-in; in-mention picks handle, plain idle Tab opens unread menu.
 document.addEventListener('keydown', (ev) => {
-  if (ev.key !== 'Tab' || ev.isComposing || ev.keyCode === 229) return;
+  if (ev.key !== 'Tab' || ev.isComposing || ev.keyCode === 229 || !$('login').hidden) return;
   if (pgState && stepPgFocus(ev, $('project-guests-popover'))) return;
   const t = ev.target && ev.target.closest ? ev.target : null;
   const mentionOpen = S.mention.open || !!(commentsUI && commentsUI.isMentionOpen());

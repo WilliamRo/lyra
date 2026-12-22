@@ -1751,7 +1751,9 @@
       }
       if (popStack.length) {
         var topPop = popStack[popStack.length - 1].el;
-        var pb = topPop && topPop.isConnected && topPop.querySelector('button:not([disabled]):not([hidden])');
+        // A live repaint keeps focus that rests on the popover itself; it must not slide onto a header button.
+        if (topPop && !s.key && !s.el && doc.activeElement === topPop) return topPop;
+        var pb = topPop && topPop.isConnected && topPop.querySelector('button:not([data-at-fopts]):not([disabled]):not([hidden])');
         if (pb) return pb;
       }
       if (barEl && barEl.isConnected) {
@@ -2420,7 +2422,7 @@
         if (arranging) {
           if (entry.kind === 'folder') {
             if (surface === 'overflow' && isCompactAtrium()) enterDrawerFolder(entry.folder.id, btn);
-            else openFolderPopover(entry.folder.id, btn);
+            else openFolderPopover(entry.folder.id, btn, ev.detail === 0);
           } else {
             openEntryMenu(entry, btn, true);
           }
@@ -2428,7 +2430,7 @@
         }
         if (entry.kind === 'folder') {
           if (surface === 'overflow' && isCompactAtrium()) enterDrawerFolder(entry.folder.id, btn);
-          else toggleFolderPopover(entry.folder.id, btn);
+          else toggleFolderPopover(entry.folder.id, btn, ev.detail === 0);
         } else {
           activateEntry(entry, btn);
         }
@@ -3470,13 +3472,15 @@
       }, 0);
     }
 
-    function toggleFolderPopover(folderId, anchor) {
+    function toggleFolderPopover(folderId, anchor, viaKeyboard) {
       var open = popStack.find(function (p) { return p.kind === 'folder' && p.data.folderId === folderId; });
       if (open) { closePopovers(true); return; }
-      openFolderPopover(folderId, anchor);
+      openFolderPopover(folderId, anchor, viaKeyboard);
     }
 
-    function openFolderPopover(folderId, anchor) {
+    // Focus never starts on Folder options (Task #428): hovering an app and pressing a digit would ring it and
+    // aim Enter/Space at it. A keyboard open starts on the first app; a pointer open rests on the popover.
+    function openFolderPopover(folderId, anchor, viaKeyboard) {
       var folder = folderById(folderId);
       if (!folder) return;
       var pop = makeNode(doc, 'div', {
@@ -3487,8 +3491,8 @@
       });
       populateFolderPopover(pop, folder);
       pushPopover('folder', pop, anchor, { folderId: folderId }, ['folder', 'overflow', 'menu', 'picker', 'rename', 'confirm'], 'folder:' + folderId);
-      var first = pop.querySelector('button');
-      if (first) first.focus({ preventScroll: true });
+      var firstApp = viaKeyboard === true ? pop.querySelector('.atrium-grid-cell') : null;
+      (firstApp || pop).focus({ preventScroll: true });
     }
 
     function populateFolderPopover(pop, folder) {
@@ -3647,8 +3651,7 @@
       if (closeBtn) { focusPopoverControl(pop, closeBtn); return; }
       var arrangeBtn = pop.querySelector('[data-at-pop-act="ov-arrange"]:not([disabled]):not([hidden])');
       if (arrangeBtn) { focusPopoverControl(pop, arrangeBtn); return; }
-      var anyBtn = pop.querySelector('button:not([disabled]):not([hidden])');
-      if (anyBtn) focusPopoverControl(pop, anyBtn);
+      focusPopoverControl(pop, pop.querySelector('button:not([data-at-fopts]):not([disabled]):not([hidden])') || pop);
     }
 
     function populateCompactFolderView(pop, folder, entryPop, animDir) {
@@ -4050,6 +4053,14 @@
       return true;
     }
 
+    // Setting or clearing a shortcut on a hovered app leaves no popover header button focused.
+    function leavePopoverHeader() {
+      var act = doc.activeElement;
+      if (!act || !act.closest || !act.closest('.atrium-pop-head')) return;
+      var pop = act.closest('.atrium-pop');
+      if (pop) pop.focus({ preventScroll: true });
+    }
+
     function handleHotkey(digit, hoverPt, ev) {
       if (isPhone() || typeof digit !== 'string' || !/^[0-9]$/.test(digit)) return false;
       if (hasBlockingHotkeyOverlay(ev)) return false;
@@ -4058,6 +4069,7 @@
         if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
         if (digit === '0') unbindHotkey(hovered);
         else bindHotkey(digit, hovered);
+        leavePopoverHeader();
         return true;
       }
       if (digit === '0') return false;
