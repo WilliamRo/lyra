@@ -849,6 +849,19 @@
     return { map: next, prevDigit: prevDigit, changed: prevDigit !== null };
   }
 
+  // Task #433: labels used by widgets of two or more chats, trimmed and case-folded. tiles: [{ label, convId }].
+  function labelKey(label) { return String(label == null ? '' : label).trim().toLowerCase(); }
+  function duplicateLabels(tiles) {
+    var first = new Map(), dup = new Set();
+    for (var i = 0; i < tiles.length; i++) {
+      var k = labelKey(tiles[i].label), cid = Number(tiles[i].convId);
+      if (!k || !cid) continue;
+      if (!first.has(k)) first.set(k, cid);
+      else if (first.get(k) !== cid) dup.add(k);
+    }
+    return dup;
+  }
+
   function create(host) {
     var doc = host.document || root.document;
     var rev = -1;
@@ -1463,6 +1476,39 @@
       return 'i:' + entry.id;
     }
 
+    // Task #433: copies of one widget often share a name, so tiles that do also name their chat. The names come from the
+    // viewer's own chat list; a chat that is not in it is never named.
+    var chatNames = null, chatNamesAt = 0, chatNamesBusy = false;
+    function loadChatNames() {
+      if (chatNamesBusy || typeof host.api !== 'function') return;
+      if (chatNamesAt && Date.now() - chatNamesAt < 30000) return;
+      var gen = curSessionGen(), vid = curViewerId();
+      chatNamesBusy = true;
+      host.api('GET', '/api/v1/conversations').then(function (r) {
+        if (gen !== curSessionGen() || vid !== curViewerId()) return;
+        chatNames = new Map(((r && r.conversations) || []).map(function (c) {
+          var who = (c.members || []).filter(function (m) { return m.id !== vid; }).map(function (m) { return m.display_name || m.handle; });
+          return [Number(c.id), c.title || (c.kind === 'task' ? 'Task chat' : c.kind === 'project' ? 'Project chat' : who.join(' and '))];
+        }));
+        chatNamesAt = Date.now();
+        scheduleRender();
+      }, function () { chatNamesAt = Date.now(); }).then(function () { chatNamesBusy = false; });
+    }
+    function chatSuffix(label, convId) {
+      if (convId == null) return '';
+      var tiles = ((layout && layout.items) || []).filter(function (it) { return !it.hidden; })
+        .map(function (it) { return { label: itemLabel(it), convId: it.conversation_id }; });
+      tempRuntimeEntries().forEach(function (rt) { if (!rt.remote) tiles.push({ label: rt.title || ('Widget #' + rt.mid), convId: rt.convId }); });
+      if (!duplicateLabels(tiles).has(labelKey(label))) return '';
+      var name = chatNames && chatNames.get(Number(convId));
+      if (!name || Date.now() - chatNamesAt > 300000) loadChatNames();
+      return name ? ' \u00b7 ' + name : '';
+    }
+    function entryChatSuffix(entry) {
+      if (entry.kind === 'temp') return entry.rt.remote ? '' : chatSuffix(entry.rt.title || ('Widget #' + entry.rt.mid), entry.rt.convId);
+      return entry.kind === 'item' && !entry.item.hidden ? chatSuffix(itemLabel(entry.item), entry.item.conversation_id) : '';
+    }
+
     function entryTitle(entry) {
       if (entry.kind === 'folder') {
         var f = entry.folder;
@@ -1470,7 +1516,7 @@
       }
       if (entry.kind === 'temp') {
         var base = entry.rt.title || ('Widget #' + entry.rt.mid);
-        return entry.rt.remote && entry.rt.orgName ? (base + ' \u00b7 ' + entry.rt.orgName) : base;
+        return entry.rt.remote && entry.rt.orgName ? (base + ' \u00b7 ' + entry.rt.orgName) : base + entryChatSuffix(entry);
       }
       if (entry.kind === 'remote_item') {
         var rit = entry.item;
@@ -1483,7 +1529,7 @@
       var tags = [];
       if (it.widget && it.widget.guest_written) tags.push('Guest');
       if (it.widget && it.widget.ended) tags.push('Ended');
-      return tags.length ? (lbl + ' (' + tags.join(', ') + ')') : lbl;
+      return (tags.length ? (lbl + ' (' + tags.join(', ') + ')') : lbl) + entryChatSuffix(entry);
     }
 
     function entryPerms(entry) {
@@ -3597,6 +3643,7 @@
         'data-at-key': entryKey(entry),
         'aria-label': entryTitle(entry),
       };
+      if (entryChatSuffix(entry)) attrs['data-tip'] = attrs['aria-label'];
       if (entry.kind === 'folder') attrs['data-at-folder'] = String(entry.id);
       else if (entry.kind === 'temp') {
         var trk = entry.rt.key || ('local:' + entry.rt.mid);
@@ -4283,7 +4330,7 @@
       if (canMutateRole(role)) rows.push({ label: targetArrange ? 'Arrange' : 'Done arranging', run: function () { setArranging(targetArrange); } });
       if (perms.canRemove) rows.push({ sep: true }, { label: 'Remove from Atrium', danger: true, run: function () { unpinItem(it.id); } });
       if (rt) rows.push({ label: 'Close widget', danger: true, run: function () { var w = host.getWidgets(); if (w) w.closeRuntime(it.widget_message_id); } });
-      openActionMenu(itemLabel(it), rows, anchor, isSheet, 'item:' + it.id, !it.hidden ? hotkeyDigitForEntry(entry) : null);
+      openActionMenu(itemLabel(it) + entryChatSuffix(entry), rows, anchor, isSheet, 'item:' + it.id, !it.hidden ? hotkeyDigitForEntry(entry) : null);
     }
 
     function openActionMenu(heading, rows, anchor, _isSheet, focusKey, badgeKey) {
@@ -5832,6 +5879,8 @@
       activePickerHooks = null;
       rev = -1;
       layout = null;
+      chatNames = null;
+      chatNamesAt = 0;
       runtimes.clear();
       clearFlip();
       if (unsubRuntimes) { try { unsubRuntimes(); } catch (_e) { /* ignored */ } unsubRuntimes = null; }
@@ -6056,6 +6105,7 @@
     selectCompactPreviewEntries: selectCompactPreviewEntries,
     filterCreateFolderPeers: filterCreateFolderPeers,
     shouldApplyLayout: shouldApplyLayout,
+    duplicateLabels: duplicateLabels,
     resolvePopoverNavIndex: resolvePopoverNavIndex,
     computePopoverScrollTop: computePopoverScrollTop,
     HOTKEY_STORAGE_KEY: HOTKEY_STORAGE_KEY,

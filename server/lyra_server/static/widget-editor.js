@@ -203,6 +203,226 @@
     return FIELD_DEFS.filter(([f]) => set.has(f)).map(([, , label]) => label).join(', ');
   }
 
+  // ---- Task #433: widgets that share code. Names come only from what the server lets this viewer read. ----
+  const OP_DONE = {
+    sync: 'Shared code synced.',
+    detach: 'This copy no longer shares its code.',
+    detach_all: 'Copies no longer share this code.',
+  };
+
+  // Server messages are sentences; a bare error code is not something to show.
+  function sayErr(e, fallback) {
+    const m = errMsg(e, '');
+    return m && !/^[a-z0-9_]+$/.test(m) ? m : fallback;
+  }
+
+  function chatName(c, viewerId) {
+    if (c.title) return c.title;
+    if (c.kind === 'task') return 'Task chat';
+    if (c.kind === 'project') return 'Project chat';
+    const who = (c.members || []).filter((m) => String(m.id) !== String(viewerId)).map((m) => m.display_name || m.handle).filter(Boolean);
+    return who.join(' and ') || 'Direct message';
+  }
+
+  function sharedChatsText(sc) {
+    const names = Array.from(new Set((sc.chats || []).map((c) => c.conversation_title || 'a direct message')));
+    if (sc.hidden_copies) names.push('other chats');
+    if (!names.length) return '';
+    const last = names.pop();
+    return 'Also used in ' + (names.length ? names.join(', ') + ' and ' : '') + last + '.';
+  }
+
+  function smallDialog(W, ctx, cls, title, sub) {
+    const back = document.activeElement;
+    const id = 'lw-share-' + (++seqId);
+    const dlg = el('dialog', { class: 'lw-dlg ' + cls, 'aria-labelledby': id + '-t' });
+    const heading = el('h2', { class: 'lw-dlg-title', id: id + '-t', tabindex: '-1', text: title });
+    const body = el('div', { class: 'lw-dlg-body' });
+    const foot = el('div', { class: 'lw-dlg-foot' });
+    const err = el('p', { class: 'lw-dlg-err', role: 'alert', hidden: true });
+    const cancel = el('button', { type: 'button', class: 'quiet ctl-face', text: 'Cancel', onclick: () => dlg.close() });
+    foot.append(err, cancel);
+    dlg.append(el('div', { class: 'lw-dlg-head' },
+      el('div', { class: 'lw-dlg-titles' }, heading, sub ? el('p', { class: 'lw-dlg-sub', text: sub }) : null),
+      el('button', { type: 'button', class: 'lw-dlg-x ctl-face is-icon', 'aria-label': 'Close', onclick: () => dlg.close() },
+        ctx.ico ? ctx.ico('close') : '×')), body, foot);
+    // Listed with the card's other dialogs, so signing out or losing the widget closes it: it names the viewer's chats.
+    const entry = { dlg };
+    W.dialogs = Object.assign(W.dialogs || {}, { [cls]: entry });
+    dlg.addEventListener('close', () => {
+      dlg.remove();
+      if (W.dialogs && W.dialogs[cls] === entry) delete W.dialogs[cls];
+      const target = isVisible(back) ? back : (isVisible(W.moreBtn) ? W.moreBtn : null);
+      if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+    }, { once: true });
+    document.body.append(dlg);
+    dlg.showModal();
+    trapDialogTab(dlg);
+    heading.focus({ preventScroll: true });
+    return { id, dlg, body, foot, cancel, say(msg) { err.textContent = msg || ''; err.hidden = !msg; } };
+  }
+
+  function confirmStopAll(W, ctx, hidden, run) {
+    const d = smallDialog(W, ctx, 'lw-stopall-dlg', 'Stop sharing all copies?');
+    d.body.append(el('p', { class: 'lw-share-note',
+      text: `Every copy keeps the code it has now${hidden ? ', including copies in chats you can’t read' : ''}. Later changes stay in the chat where they are made.` }));
+    const go = el('button', { type: 'button', class: 'danger ctl-face lw-stopall-go', text: 'Stop sharing all' });
+    go.addEventListener('click', () => { d.dlg.close(); run(); });
+    d.foot.append(go);
+  }
+
+  const postCodeOp = (W, op) => W.api('POST', `/api/v1/messages/${W.mid}/widget/code`, { op });
+
+  function sharedCodeOp(W, ctx, op) {
+    const run = async () => {
+      let res = null;
+      try {
+        res = await postCodeOp(W, op);
+        ctx.toast(OP_DONE[op]);
+      } catch (e) {
+        ctx.toast(sayErr(e, 'Could not change code sharing.'));
+      }
+      ctx.afterShared(W, res);
+    };
+    if (op !== 'detach_all') { run(); return; }
+    const sc = (W.codeInfo || W.state || {}).shared_code;
+    confirmStopAll(W, ctx, !!(sc && sc.hidden_copies), run);
+  }
+
+  function openLink(W, ctx) {
+    const viewerId = ctx.viewerId(), live = W.m.widget.mode === 'live', source = ctx.convId(W);
+    const authored = (W.state && W.state.title) || W.m.widget.title || '';
+    const copies = new Set((((W.codeInfo || W.state || {}).shared_code || {}).chats || []).map((c) => c.conversation_id));
+    const d = smallDialog(W, ctx, 'lw-link-dlg', 'Use in another chat',
+      live ? 'Adds a copy that shares this code and keeps its own state.' : 'Adds a copy that shares this code.');
+    const listId = d.id + '-list';
+    const search = el('input', {
+      type: 'search', id: d.id + '-q', class: 'lw-input lw-link-q', placeholder: 'Search chats', autocomplete: 'off', spellcheck: 'false',
+      role: 'combobox', 'aria-expanded': 'true', 'aria-autocomplete': 'list', 'aria-controls': listId,
+    });
+    const list = el('div', { id: listId, class: 'lw-link-list', role: 'listbox', 'aria-label': 'Chats' });
+    const empty = el('p', { class: 'lw-dlg-empty lw-link-empty', role: 'status', text: 'Loading your chats…' });
+    const runBox = el('div', { class: 'lw-ed-field', hidden: true });
+    const title = el('input', {
+      type: 'text', id: d.id + '-title', class: 'lw-input lw-link-title', maxlength: String(TITLE_MAX), placeholder: authored,
+      autocomplete: 'off', spellcheck: 'false',
+    });
+    const field = (label, forId, ...kids) => el('div', { class: 'lw-ed-field' }, el('label', { class: 'lw-ed-label', for: forId, text: label }), ...kids);
+    d.body.append(field('Chat', search.id, search, list, empty), runBox, field('Title (optional)', title.id, title,
+      live ? el('p', { class: 'lw-ed-help', text: 'The copy starts with empty state. Give it its own title if this one describes the current state.' }) : null));
+    const add = el('button', { type: 'button', class: 'primary ctl-face lw-link-go', text: 'Add to chat', disabled: true });
+    d.foot.append(add);
+
+    let chats = null, shown = [], active = -1, picked = null, controller = '', busy = false, key = '', keySig = '';
+    const meta = (c) => [c.kind === 'project' ? 'Project' : c.kind === 'task' ? `Task #${c.task_id}` : 'Direct',
+      copies.has(c.id) ? 'has a copy' : ''].filter(Boolean).join(' · ');
+    const sync = () => { add.disabled = busy || !picked || (live && !controller); };
+    const mark = () => {
+      [...list.children].forEach((n, i) => {
+        n.classList.toggle('is-active', i === active);
+        n.setAttribute('aria-selected', String(shown[i] === picked));
+      });
+      const at = list.children[active];
+      if (at) { search.setAttribute('aria-activedescendant', at.id); at.scrollIntoView({ block: 'nearest' }); }
+      else search.removeAttribute('aria-activedescendant');
+    };
+    const paintRun = () => {
+      controller = '';
+      runBox.replaceChildren();
+      runBox.hidden = !live || !picked;
+      if (runBox.hidden) return;
+      const agents = (picked.members || []).filter((m) => m.kind === 'agent' && m.status === 'admitted');
+      if (!agents.length) {
+        runBox.append(el('p', { class: 'lw-ed-help lw-link-none', role: 'status',
+          text: 'No agent is in this chat, and a live widget needs one to run it. Add an agent there first, or choose another chat.' }));
+        return;
+      }
+      const same = agents.find((m) => m.id === ctx.controllerId(W));
+      const first = same || (agents.length === 1 ? agents[0] : null);
+      controller = first ? String(first.id) : '';
+      const sel = el('select', { id: d.id + '-run', class: 'lw-link-run' },
+        first ? null : el('option', { value: '', text: 'Choose an agent' }),
+        agents.map((m) => el('option', { value: String(m.id), text: m.display_name || m.handle })));
+      sel.value = controller;
+      sel.addEventListener('change', () => { controller = sel.value; d.say(''); sync(); });
+      runBox.append(el('label', { class: 'lw-ed-label', for: sel.id, text: 'Agent that runs it' }), sel);
+    };
+    const pick = (i) => {
+      if (busy || !shown[i]) return;
+      active = i;
+      if (picked !== shown[i]) { picked = shown[i]; d.say(''); paintRun(); }
+      mark();
+      sync();
+    };
+    const paint = () => {
+      const q = search.value.trim().toLowerCase();
+      shown = (chats || []).filter((c) => !q || c.name.toLowerCase().includes(q) || meta(c).toLowerCase().includes(q));
+      // A chat the filter hides is no longer chosen: the button must never add to one that is not on screen.
+      if (picked && !shown.includes(picked)) { picked = null; paintRun(); sync(); }
+      active = shown.length ? Math.max(0, shown.indexOf(picked)) : -1;
+      list.replaceChildren(...shown.map((c, i) => {
+        const row = el('div', { class: 'lw-link-row', role: 'option', id: `${listId}-${i}`, 'data-conv-id': c.id },
+          el('span', { class: 'lw-link-name', text: c.name }), el('span', { class: 'lw-link-meta', text: meta(c) }));
+        row.addEventListener('click', () => pick(i));
+        return row;
+      }));
+      list.hidden = !shown.length;
+      empty.hidden = !!shown.length;
+      if (chats) empty.textContent = q ? 'No chat matches.' : 'No other chat you can post in.';
+      mark();
+    };
+    search.addEventListener('input', paint);
+    search.addEventListener('keydown', (ev) => {
+      if (ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        if (!shown.length) return;
+        active = (active + (ev.key === 'ArrowDown' ? 1 : shown.length - 1)) % shown.length;
+        mark();
+      } else if (ev.key === 'Enter') pick(active);
+      else return;
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
+    add.addEventListener('click', async () => {
+      if (add.disabled) return;
+      const to = picked, own = title.value.trim();
+      const body = { link_widget_message_id: W.mid, mode: live ? 'live' : 'static' };
+      if (own) body.title = own;
+      if (live) body.controller_principal_id = Number(controller);
+      // A retry of the same request keeps its id, so a lost answer never adds the widget twice.
+      const sig = JSON.stringify([to.id, body]);
+      if (sig !== keySig) { keySig = sig; key = 'link-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 12); }
+      busy = true;
+      d.say('');
+      add.setAttribute('aria-busy', 'true');
+      sync();
+      try {
+        await W.api('POST', `/api/v1/conversations/${to.id}/widgets`, Object.assign({ client_msg_id: key }, body));
+      } catch (e) {
+        busy = false;
+        add.removeAttribute('aria-busy');
+        sync();
+        d.say(sayErr(e, 'Could not add the widget to that chat.'));
+        if (errCode(e).startsWith('shared_code_')) ctx.afterShared(W);
+        return;
+      }
+      d.dlg.close();
+      ctx.toast(`Added to ${to.name}.`);
+      ctx.afterShared(W);
+    });
+    title.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); add.click(); }
+    });
+    // On touch the keyboard would cover the list it searches.
+    if (!root.matchMedia || !root.matchMedia('(pointer: coarse)').matches) search.focus({ preventScroll: true });
+    W.api('GET', '/api/v1/conversations').then((r) => {
+      chats = ((r && r.conversations) || []).filter((c) => c.id !== source && !c.read_only && !ctx.convReadOnly(c.id))
+        .map((c) => Object.assign({ name: chatName(c, viewerId) }, c));
+      paint();
+    }, (e) => { empty.textContent = sayErr(e, 'Could not load your chats. Close this and try again.'); });
+    list.hidden = true;
+  }
+
   function openEdit(W, ctx) {
     if (activeEditor && activeEditor.dlg && activeEditor.dlg.open) {
       if (activeEditor.mid === W.mid) {
@@ -274,6 +494,9 @@
     let wrapOn = false;
     let draftNotice = null;
     let restoringDraft = false;
+    let shared = null;                     // Task #433: null while this widget's code is its own
+    let codeScope = 'shared';
+    let sharedTimer = 0;
 
     const titleIn = el('input', {
       type: 'text', id: id + '-title', class: 'lw-input lw-ed-input', maxlength: String(TITLE_MAX),
@@ -312,6 +535,7 @@
     }, stateIn, stateMeta);
 
     const botWarn = el('div', { class: 'lw-ed-banner is-warn', role: 'alert', hidden: true });
+    const sharedBox = el('section', { class: 'lw-ed-shared', 'aria-label': 'Shared code', hidden: true });
     const htmlIn = el('textarea', {
       id: id + '-html', class: 'lw-input lw-ed-code', rows: '12', spellcheck: 'false', autocapitalize: 'off',
       autocomplete: 'off', autocorrect: 'off', 'aria-label': 'Widget HTML source',
@@ -319,7 +543,7 @@
     const htmlMeta = el('div', { class: 'lw-ed-meta tnum' });
     const htmlPanel = el('div', {
       id: id + '-panel-html', class: 'lw-ed-panel', role: 'tabpanel', 'aria-labelledby': id + '-tab-html', hidden: true,
-    }, botWarn, htmlIn, htmlMeta);
+    }, botWarn, sharedBox, htmlIn, htmlMeta);
 
     const inputsByField = { title: titleIn, summary: sumIn, public: stateIn, html: htmlIn };
 
@@ -418,6 +642,7 @@
         },
         tab: activeTab,
         wrap: wrapOn,
+        codeScope,
         savedAt: Date.now(),
         baseRev,
       });
@@ -446,13 +671,97 @@
       }
     }
 
+    function htmlDirty() {
+      return canCode && dirtyFields.has('html') && htmlIn.value !== baseline.html;
+    }
+
+    // Where new HTML goes: 'shared', 'this', '' (behind: sync or pick "Only here" first) or null when nothing is shared.
+    function scopeNow() {
+      if (!shared) return null;
+      if (!shared.can_update_shared) return 'this';
+      return shared.behind && codeScope !== 'this' ? '' : codeScope;
+    }
+
+    function renderShared() {
+      const at = document.activeElement, act = at && sharedBox.contains(at) ? at.dataset.edAct : null;
+      sharedBox.hidden = !shared;
+      sharedBox.replaceChildren();
+      if (!shared) return;
+      const off = saving || offlineFrozen || endedExternally;
+      const btn = (name, cls, text, fn) => el('button', { type: 'button', class: cls + ' ctl-face', 'data-ed-act': name, text, disabled: off, onclick: fn });
+      const all = shared.can_update_shared;
+      sharedBox.append(el('div', { class: 'lw-ed-shared-head' },
+        el('div', { class: 'lw-ed-shared-what' }, el('b', { text: 'Shared code' }), el('span', { text: sharedChatsText(shared) })),
+        el('div', { class: 'lw-ed-banner-acts' },
+          btn('detach', 'quiet', 'Stop sharing this copy', () => runShared('detach')),
+          all ? btn('detach_all', 'quiet lw-ed-discard', 'Stop sharing all copies…',
+            () => confirmStopAll(W, ctx, shared.hidden_copies, () => runShared('detach_all'))) : null)));
+      if (shared.behind) {
+        sharedBox.append(el('div', { class: 'lw-ed-banner is-warn' },
+          el('span', { text: 'This copy is behind the shared code. Sync it before you change the HTML everywhere.' }),
+          el('div', { class: 'lw-ed-banner-acts' }, btn('sync', 'quiet', 'Sync now', () => runShared('sync')))));
+      }
+      if (!all) {
+        sharedBox.append(el('p', { class: 'lw-ed-help',
+          text: 'Only people who can edit the original can update every copy. New HTML is saved here, and this copy stops sharing.' }));
+      } else {
+        const now = scopeNow();
+        const opt = (value, name, help, disabled) => {
+          const radio = el('input', { type: 'radio', name: id + '-scope', value, 'data-ed-act': 'scope-' + value, disabled: off || disabled });
+          radio.checked = now === value;
+          radio.addEventListener('change', () => { codeScope = value; showErr(''); persistDraft(); syncReadOnly(); });
+          return el('label', { class: 'lw-ed-scope-opt' + (disabled ? ' is-off' : '') }, radio,
+            el('span', { class: 'lw-ed-scope-text' }, el('b', { text: name }), el('small', { text: help })));
+        };
+        sharedBox.append(el('fieldset', { class: 'lw-ed-scope' }, el('legend', { class: 'sr-only', text: 'Where to save new HTML' }),
+          opt('shared', 'Update everywhere', 'Every active copy gets this HTML. Bots running those copies stop.', shared.behind),
+          opt('this', 'Only here (stops sharing)', 'Changes this copy and separates it from the others.')));
+      }
+      if (act) {
+        const next = sharedBox.querySelector(`[data-ed-act="${act}"]:not(:disabled)`);
+        (next || (htmlIn.disabled ? heading : htmlIn)).focus({ preventScroll: true });
+      }
+    }
+
+    async function refreshShared() {
+      let st;
+      try { st = await W.api('GET', `/api/v1/messages/${mid}/widget`); } catch (_e) { return; }
+      if (closed || loading) return;
+      const next = (st.can_edit_code && st.shared_code) || null;
+      if (JSON.stringify(next) === JSON.stringify(shared)) return;
+      shared = next;
+      renderShared();
+      syncReadOnly();
+    }
+
+    async function runShared(op) {
+      if (saving || loading) return;
+      saving = true;                       // the event for our own sync is ours, not someone else's edit
+      showErr('');
+      syncReadOnly();
+      renderShared();
+      let res = null, failed = '';
+      try { res = await postCodeOp(W, op); } catch (e) { failed = sayErr(e, 'Could not change code sharing.'); }
+      saving = false;
+      if (closed) { if (res) ctx.afterShared(W, res); return; }
+      if (!res) { await refreshShared(); renderShared(); syncReadOnly(); showErr(failed); return; }
+      ctx.toast(OP_DONE[op]);
+      ctx.afterShared(W, res);
+      if (op === 'sync') { await reviewLatest(); return; }
+      shared = res.shared_code || null;
+      renderShared();
+      syncReadOnly();
+    }
+
     function syncReadOnly() {
       const ro = loading || saving || locked || displaced || offlineFrozen || endedExternally || !leaseToken || (!canState && !canCode);
       titleIn.disabled = ro;
       sumIn.disabled = ro;
       stateIn.disabled = ro || !isLive || !canState;
       htmlIn.disabled = ro || !canCode;
-      saveBtn.disabled = ro || rebaseRev != null || conflicts.size > 0 || !isDirty();
+      const scope = htmlDirty() ? scopeNow() : null;
+      saveBtn.disabled = ro || rebaseRev != null || conflicts.size > 0 || !isDirty() || scope === '';
+      saveBtn.textContent = scope === 'this' ? 'Save here (stops sharing)' : scope === 'shared' ? 'Update everywhere' : 'Save';
       const modeLbl = isLive ? 'Live' : 'Static';
       const status = endedExternally ? 'Ended'
         : offlineFrozen ? 'Offline'
@@ -784,6 +1093,7 @@
       baseRev = Number(st.rev) || 1;
       baseSha = st.bundle_sha256 || '';
       baseCustomName = st.custom_name || null;
+      shared = (canCode && st.shared_code) || null;
       activeBot = (st.bot && (st.bot.status === 'active' || st.bot.status === 'online' || st.bot.status === 'offline')) ? st.bot : null;
       endedExternally = isLive && !!st.ended;
 
@@ -842,6 +1152,7 @@
           for (const f of dData.conflicts) if (FIELD_DEFS.some(([k]) => k === f)) dConflicts.add(f);
         }
         wrapOn = !!dData.wrap;
+        if (dData.codeScope === 'this') codeScope = 'this';      // never widen a restored draft to every chat
         if (saved.stale) {
           mergeDraftWithLatest(dData, dDirty, dBase || latestVals, latestVals);
         } else {
@@ -885,6 +1196,7 @@
       restoringDraft = false;
       applyWrap();
       loading = false;
+      renderShared();
       updateMetaAndWarnings();
       persistDraft();
       if (!endedExternally && !offlineFrozen && (canState || canCode) && !leaseToken) {
@@ -971,6 +1283,43 @@
 
       saving = true;
       syncReadOnly();
+      if (bodyObj.html !== undefined) {
+        // Linking a widget sends no event to its original. Without this look, HTML typed for one chat could go to others.
+        const seen = shared;
+        let st = null, failed = null;
+        try {
+          st = await W.api('GET', `/api/v1/messages/${mid}/widget`);
+          if (!(Number(st && st.rev) > 0)) throw { status: 200 };        // answered, but not with a widget
+        } catch (e) { failed = e || {}; }
+        if (closed) return;
+        if (failed) {
+          // Not knowing is not "unshared": without a scope the server sends new HTML to every copy.
+          saving = false;
+          if (!failed.status) {
+            offlineFrozen = true;
+            offlineRecovered = false;
+            stopLeaseTimer();
+            leaseToken = null;
+          }
+          persistDraft();
+          renderBanners();
+          renderShared();
+          syncReadOnly();
+          const paused = 'Could not check code sharing status. Save paused — try again.';
+          showErr(failed.data && failed.data.message ? sayErr(failed, paused) : paused);
+          return;
+        }
+        shared = (st.can_edit_code && st.shared_code) || null;
+        if (shared && (!seen || seen.behind !== shared.behind || seen.can_update_shared !== shared.can_update_shared)) {
+          saving = false;
+          setTab('html');
+          renderShared();
+          syncReadOnly();
+          showErr('Code sharing changed while you were editing. Check where to save, then save again.');
+          return;
+        }
+        if (shared) bodyObj.code_scope = scopeNow();
+      }
       let res;
       try {
         res = await W.api('PATCH', `/api/v1/messages/${mid}/widget`, bodyObj);
@@ -998,9 +1347,12 @@
           stopLeaseTimer();
           leaseToken = null;
           persistDraft();
+        } else if (code.startsWith('shared_code_')) {
+          refreshShared();
         }
         showErr(errMsg(e, 'Could not save widget.'));
         renderBanners();
+        renderShared();
         syncReadOnly();
         return;
       }
@@ -1026,6 +1378,7 @@
       if (closed) return;
       closed = true;
       stopLeaseTimer();
+      clearTimeout(sharedTimer);
       if (activeEditor === handle) activeEditor = null;
       releaseLease();
       if (dlg.open) dlg.close();
@@ -1201,6 +1554,8 @@
           renderBanners();
           syncReadOnly();
         }
+        // At most two looks a second, however often a bot updates the widget.
+        if (canCode && !sharedTimer) sharedTimer = setTimeout(() => { sharedTimer = 0; refreshShared(); }, 500);
       },
     };
     activeEditor = handle;
@@ -1298,6 +1653,8 @@
   root.LyraWidgetEditor = {
     openEdit,
     openReopen,
+    openLink,
+    sharedCodeOp,
     onLeaseEvent,
     onWidgetUpdate,
     onConnectionChange,

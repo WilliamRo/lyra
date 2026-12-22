@@ -734,6 +734,40 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
   font-size: .82rem; line-height: 1.45; white-space: pre; overflow: auto; resize: vertical; }
 .lw-ed-code.is-wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
 .lw-ed-foot { position: relative; }
+/* Task #433: shared code. The strip sits above the HTML it is about. */
+.lw-menu-code { display: contents; }
+.lw-hist-code { margin-top: .35rem; padding-top: .35rem; border-top: 1px solid var(--line); }
+.lw-hist-code[hidden], .lw-ed-shared[hidden], .lw-link-list[hidden], .lw-link-dlg .lw-ed-field[hidden] { display: none; }
+.lw-hist-sec { margin: .2rem 0 0; font-size: .74rem; font-weight: 650; color: var(--muted); }
+.lw-ed-shared { flex: none; display: grid; gap: .5rem; padding: .55rem .65rem; border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--bg-2); }
+.lw-ed-shared-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .3rem .75rem; }
+.lw-ed-shared-what { flex: 1 1 14rem; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: .1rem .5rem; font-size: .82rem; overflow-wrap: anywhere; }
+.lw-ed-shared-what > span { color: var(--muted); }
+.lw-ed-scope { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; margin: 0; padding: 0; border: 0; min-width: 0; }
+.lw-ed-scope-opt { display: flex; align-items: flex-start; gap: .55rem; min-height: 44px; padding: .45rem .6rem; box-sizing: border-box; border: 1px solid var(--line);
+  border-radius: var(--r-ctl); background: var(--card); color: var(--text); cursor: pointer; }
+.lw-ed-scope-opt:has(:checked) { border-color: color-mix(in srgb, var(--accent) 60%, var(--line)); }
+.lw-ed-scope-opt:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 1px; }
+.lw-ed-scope-opt.is-off { cursor: default; }
+.lw-ed-scope-opt.is-off .lw-ed-scope-text { opacity: .6; }
+.lw-dlg .lw-ed-scope-opt input { flex: none; width: 16px; height: 16px; min-width: 0; min-height: 0; margin: .12rem 0 0; padding: 0; accent-color: var(--accent); outline: none; }
+.lw-ed-scope-text { display: grid; gap: .08rem; min-width: 0; }
+.lw-ed-scope-text b { font-size: .84rem; font-weight: 600; }
+.lw-ed-scope-text small { font-size: .76rem; color: var(--muted); }
+.lw-link-dlg, .lw-stopall-dlg { width: min(30rem, calc(100vw - 1.5rem)); }
+.lw-link-dlg .lw-dlg-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: .8rem; align-content: start; }
+.lw-share-note { margin: 0; font-size: .86rem; line-height: 1.45; }
+.lw-link-q, .lw-link-title { width: 100%; box-sizing: border-box; min-height: 36px; padding: .35rem .65rem; }
+.lw-link-list { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; max-height: 13.5rem; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--card); }
+.lw-link-row { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-height: 38px; padding: .3rem .65rem; box-sizing: border-box; font-size: .86rem; cursor: pointer; }
+.lw-link-row + .lw-link-row { border-top: 1px solid var(--line); }
+.lw-link-row:hover, .lw-link-row.is-active { background: var(--hover); }
+.lw-link-row[aria-selected="true"] { background: var(--selected); box-shadow: inset 3px 0 0 var(--accent); font-weight: 600; }
+.lw-link-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lw-link-meta { flex: none; font-size: .76rem; font-weight: 400; color: var(--muted); }
+.lw-link-run { width: 100%; }
+@media (pointer: coarse), (width < 640px) { .lw-link-row { min-height: 44px; } }
+@media (width < 640px) { .lw-ed-scope { grid-template-columns: minmax(0, 1fr); gap: .35rem; } }
 .lw-ed-unsaved { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; padding: .4rem .6rem;
   border-radius: 8px; background: color-mix(in srgb, var(--warn) 12%, var(--card)); border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); }
 .lw-ed-unsaved-msg { font-size: .82rem; font-weight: 600; margin-right: auto; }

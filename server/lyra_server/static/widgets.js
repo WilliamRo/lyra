@@ -2288,6 +2288,7 @@
     rename: ['M11.2 2.6 13.4 4.8 5.6 12.6 2.8 13.2 3.4 10.4 11.2 2.6z', 'M9.6 4.2 11.8 6.4'],
     edit: ['M2.75 13.25h10.5', 'M9.9 2.6 12.4 5.1 6.1 11.4 3 12l.6-3.1z'],
     reopen: ['M3 8a5 5 0 1 1 1.5 3.6M3 13V9.5h3.5'],
+    unlink: ['M5.5 6.5 4.1 7.9a2.5 2.5 0 0 0 3.5 3.5L9 10', 'M10.5 9.5 11.9 8.1a2.5 2.5 0 0 0-3.5-3.5L7 6', 'M3 3l10 10'],
     link: ['M6.5 9.5 9.5 6.5', 'M5.5 6.5 4.1 7.9a2.5 2.5 0 0 0 3.5 3.5L9 10', 'M10.5 9.5 11.9 8.1a2.5 2.5 0 0 0-3.5-3.5L7 6'],
     users: ['M6 7.5a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5z', 'M2.25 13.25a3.75 3.75 0 0 1 7.5 0', 'M11.25 7.25a1.75 1.75 0 1 0 0-3.5', 'M11.5 9.75a3 3 0 0 1 2.25 3.5'],
     audio: ['M2.75 6.5h2.5l3.25-2.75v8.5L5.25 9.5h-2.5z', 'M10.75 6a3 3 0 0 1 0 4', 'M12.5 4.25a5.5 5.5 0 0 1 0 7.5'],
@@ -5066,7 +5067,7 @@
     }
 
     function fetchState(W) {
-      return W.api('GET', `/api/v1/messages/${W.mid}/widget`);
+      return W.api('GET', `/api/v1/messages/${W.mid}/widget`).then((st) => { W.readAt = Date.now(); return st; });
     }
 
     function frame(W, html, sha, state) {
@@ -6784,6 +6785,7 @@
         if (!old) noteSummary(W, d.summary, d.rev, { skipTrustRender: !!(W.remote && d.bundle_sha256 && d.bundle_sha256 !== W.sha) });
         if (!old && Array.isArray(d.media_ids)) syncMediaManifest(W, d.media_ids, null, d.rev);
         if (!old && d.bundle_sha256 && d.bundle_sha256 !== W.sha) {
+          if (W.dialogs && W.dialogs.hist) W.dialogs.hist.restart();
           swap(W, d.bundle_sha256);
           if (W.swapToken || W.remote) return;       // the swap reads the state itself (a second read would chase 409s)
         }
@@ -9196,6 +9198,18 @@
             try { host.atrium('on', 'widget', { message_id: w.mid, reopened: true, ended: false, rev: res.rev }); } catch (_e) { /* ignore */ }
           }
         },
+        convReadOnly: (cid) => isConvReadOnlyIn(cid),
+        convId: (w) => convOf(w),
+        controllerId: (w) => { const c = (w.state && w.state.controller) || w.m.widget.controller; return c ? posInt(Number(c.id)) : null; },
+        displayName: (w) => widgetDisplayName(w) || widgetAuthoredTitle(w),
+        // Sharing changed without a new revision (link, stop sharing), or with one (sync: the swap reads the state itself).
+        afterShared: (w0, res) => {
+          const w = cards.get(w0.key) || w0;
+          w.codeInfo = null;
+          if (res && res.bundle_sha256 && res.bundle_sha256 !== w.sha) { seenRev(w, res.rev); swap(w, res.bundle_sha256); }
+          else refresh(w);
+          if (w.dialogs && w.dialogs.hist) w.dialogs.hist.restart();
+        },
         onReopenError: (w, e) => {
           if (e && e.data && (e.data.error === 'stale_rev' || e.data.error === 'legacy_guest_widget_permanent' || e.data.error === 'conversation_archived')) {
             refresh(w);
@@ -9205,6 +9219,33 @@
     }
     function openEdit(W) {
       loadWidgetEditor(W, (ed) => ed.openEdit(W, editorCtx()));
+    }
+    // ---- Task #433: one stored bundle used in several chats. Its dialogs live in the lazy editor bundle. ----
+    // A menu reads the sharing afresh without touching W.state, so the running frame is not posted its state again.
+    function codeInfo(W) {
+      const a = W.codeInfo, b = W.state;
+      return a && (!b || !(a.rev < b.rev)) ? a : b;
+    }
+    function canShareCode(W) {
+      const st = codeInfo(W);
+      return !!(st && st.can_edit_code) && canEditWidget(W) && !viewerIsGuest();
+    }
+    function sharedCodeActs(W) {
+      if (!canShareCode(W)) return { main: [], more: [] };
+      const sc = codeInfo(W).shared_code || null, all = !!(sc && sc.can_update_shared);
+      return {
+        main: [
+          !isGuestAuthored(W) && (!sc || (all && !sc.behind)) ? ['link', 'widget', 'Use in another chat…'] : null,
+          sc && sc.behind ? ['sync', 'reload', 'Sync shared code'] : null,
+        ].filter(Boolean),
+        more: [
+          sc ? ['detach', 'unlink', 'Stop sharing this copy'] : null,
+          all ? ['detach_all', 'unlink', 'Stop sharing all copies…'] : null,
+        ].filter(Boolean),
+      };
+    }
+    function runSharedCode(W, act) {
+      loadWidgetEditor(W, (ed) => (act === 'link' ? ed.openLink(W, editorCtx()) : ed.sharedCodeOp(W, editorCtx(), act)));
     }
     function openReopen(W) {
       loadWidgetEditor(W, (ed) => ed.openReopen(W, editorCtx()));
@@ -9306,6 +9347,18 @@
       const canDockInChat = (W.floating && !W.dockMode && (!W.staged || hasAnchor))
         || (W.expanded && W.returnToStage && W.staged && hasAnchor);
       const showReopen = canReopenWidget(W);
+      const shareItems = (list) => list.map(([act, iconName, label]) => item(iconName, label, () => runSharedCode(W, act), { act: 'code-' + act }));
+      const shareMain = el('div', { class: 'lw-menu-code', role: 'none' }), shareMore = el('div', { class: 'lw-menu-code', role: 'none' });
+      let shareSig = '';
+      const paintShare = () => {
+        const acts = sharedCodeActs(W), sig = JSON.stringify(acts);
+        if (sig === shareSig) return false;
+        shareSig = sig;
+        shareMain.replaceChildren(...shareItems(acts.main));
+        shareMore.replaceChildren(...shareItems(acts.more));
+        return true;
+      };
+      paintShare();
       let reopenNode = showReopen ? item('reopen', 'Reopen widget…', () => openReopen(W)) : null;
       const audioNode = W.embeddedAudioId && audioMod?.canEmbedPlayer(W)
         ? item('audio', W.showPlayer ? 'Hide Lyra player' : 'Show Lyra player', () => {
@@ -9363,6 +9416,7 @@
           }), { danger: inAtrium }) : null,
         canRenameWidget(W) ? item('rename', 'Rename…', () => openRename(W)) : null,
         canEditWidget(W) ? item('edit', 'Edit…', () => openEdit(W)) : null,
+        shareMain,
         reopenNode,
         audioNode,
       ].filter(Boolean);
@@ -9397,6 +9451,7 @@
         item('link', 'Copy link', () => host.copyText('#' + W.mid)),
         canManageCollab(W) ? item('users', 'Collaborators…', () => openCollaborators(W)) : null,
         canManageBot(W) ? item('bot', 'Widget Bot…', () => openBot(W)) : null,
+        shareMore,
         W.state && W.state.can_view_audit ? item('clock', 'History', () => openHistory(W)) : null,
         item('text', W.text.hidden ? 'View as text' : 'Hide text', () => toggleText(W)),
         hasWidgetAudio(W) ? item('audio', 'Audio on this device', () => openAudioStorage(W)) : null,
@@ -9419,13 +9474,13 @@
 
       const closeItem = W.staged ? item('close', 'Close widget', () => closeRuntime(W.key), { danger: true }) : null;
 
-      let primarySep = primaryGroup.length ? el('div', { class: 'ctx-sep', role: 'separator' }) : null;
+      let primarySep = primaryGroup.some((n) => n !== shareMain) || shareMain.childElementCount ? el('div', { class: 'ctx-sep', role: 'separator' }) : null;
       const children = [];
-      if (primaryGroup.length) children.push(...primaryGroup, primarySep);
+      children.push(...primaryGroup, primarySep);
       children.push(detailsBtn, detailsPanel);
       if (closeItem) children.push(el('div', { class: 'ctx-sep', role: 'separator' }), closeItem);
 
-      const menu = el('div', { class: 'lw-menu ctx-menu', role: 'menu', 'aria-label': 'Widget actions' }, children);
+      const menu = el('div', { class: 'lw-menu ctx-menu', role: 'menu', 'aria-label': 'Widget actions' }, children.filter(Boolean));
       activeMenuW = W;
       activeMenuAnchor = anchor || null;
       if (activeMenuAnchor && activeMenuAnchor.setAttribute) activeMenuAnchor.setAttribute('aria-expanded', 'true');
@@ -9548,6 +9603,10 @@
       };
       const navItems = () => Array.from(menu.querySelectorAll('button[role="menuitem"]:not(:disabled)'))
         .filter((b) => !b.closest('[hidden]'));
+      const syncPrimarySep = () => {
+        if (!primarySep && shareMain.childElementCount) detailsBtn.before(primarySep = el('div', { class: 'ctx-sep', role: 'separator' }));
+        if (primarySep) primarySep.hidden = !navItems().some((b) => b.compareDocumentPosition(primarySep) & 4);
+      };
       const syncOpenMenuReopen = (freshState) => {
         if (activeMenuW !== W || !menu.isConnected) return;
         const localEndedLive = !!(W.scope === 'local' && !W.remote && W.m && W.m.widget && W.m.widget.mode === 'live' && isEnded(W));
@@ -9561,7 +9620,7 @@
           const nextTarget = idx >= 0 ? (items[idx + 1] || items[idx - 1] || null) : (items[0] || null);
           reopenNode.remove();
           reopenNode = null;
-          if (primarySep && !primarySep.previousElementSibling) primarySep.hidden = true;
+          syncPrimarySep();
           placeMenu();
           if (hadFocus) {
             const target = nextTarget || (anchor && anchor.isConnected ? anchor : W.moreBtn);
@@ -9583,7 +9642,17 @@
           placeMenu();
         }
       };
-      activeMenuSync = syncOpenMenuReopen;
+      const syncOpenMenuShare = () => {
+        if (activeMenuW !== W || !menu.isConnected) return;
+        const at = document.activeElement, had = shareMain.contains(at) || shareMore.contains(at), act = at && at.dataset.lwAct;
+        if (!paintShare()) return;
+        syncPrimarySep();
+        placeMenu();
+        if (!had) return;
+        const target = navItems().find((b) => b.dataset.lwAct === act) || navItems()[0];
+        if (target) { target.focus({ preventScroll: true }); revealMenuItem(target); }
+      };
+      activeMenuSync = (st) => { syncOpenMenuReopen(st); syncOpenMenuShare(); };
       const firstBtn = navItems()[0];
       if (firstBtn) firstBtn.focus({ preventScroll: true });
       menu.addEventListener('keydown', (ev) => {
@@ -9633,6 +9702,13 @@
           else if ('can_reopen' in st) W.state.can_reopen = !!st.can_reopen;
           if (W.m && W.m.widget && 'can_reopen' in st) W.m.widget.can_reopen = Boolean(st.can_reopen);
           syncOpenMenuReopen(st);
+        }, () => {});
+      } else if (canEditWidget(W) && !viewerIsGuest() && !(Date.now() - W.readAt < 30000)) {
+        // Sharing can change with no event here: an agent linking this widget elsewhere, or the last other copy stopping.
+        fetchState(W).then((st) => {
+          if (!st || cards.get(W.key) !== W) return;
+          W.codeInfo = { rev: st.rev, can_edit_code: st.can_edit_code, shared_code: st.shared_code };
+          syncOpenMenuShare();
         }, () => {});
       }
       if (needPinFetch) {
@@ -10003,14 +10079,16 @@
       return t.length > 80 ? t.slice(0, 79) + '…' : t;
     }
     function openHistory(W) {
-      const d = widgetDialog(W, 'History', 'State edits and collaborator changes, newest first.', 'hist');
+      const d = widgetDialog(W, 'History', 'State, code and collaborator changes, newest first.', 'hist');
       const key = W.key, mid = W.mid;
       const list = el('ol', { class: 'lw-hist-list', 'aria-label': 'Widget history' });
       const more = el('button', { type: 'button', class: 'quiet lw-hist-more ctl-face', text: 'Load more', hidden: true });
       const err = el('p', { class: 'lw-dlg-err', role: 'alert', hidden: true });
       const lcBox = el('ol', { class: 'lw-hist-list lw-hist-lc', 'aria-label': 'Lifecycle events', hidden: true });
+      const codeList = el('ol', { class: 'lw-hist-list', 'aria-label': 'Code changes' });
+      const codeBox = el('section', { class: 'lw-hist-code', hidden: true }, el('h3', { class: 'lw-hist-sec', text: 'Code' }), codeList);
       const empty = el('p', { class: 'lw-dlg-empty', text: 'Loading…' });
-      d.body.append(empty, list, lcBox, err);
+      d.body.append(empty, list, codeBox, lcBox, err);
       d.foot.append(more, el('button', { type: 'button', class: 'quiet ctl-face', text: 'Close', onclick: () => d.dlg.close() }));
       let next = null, busy = false, count = 0, seq = 0;
       const collabLine = (x) => {
@@ -10052,6 +10130,18 @@
         if (lines.childElementCount) li.append(lines);
         return li;
       };
+      // A null actor is someone outside this chat: say what happened, never who or where.
+      const codeEntry = (e) => {
+        const images = e.change === 'images', what = images ? 'Images' : 'Code', k = e.event_kind;
+        const text = k === 'link' ? 'Linked shared code' : k === 'detach' ? 'Stopped sharing code'
+          : k === 'publish' ? (images ? 'Updated images in every copy' : 'Updated code in every copy')
+            : e.actor ? (k === 'sync' ? `Synced shared ${what.toLowerCase()}` : `${what} updated`) : `${what} updated from the original`;
+        return el('li', { class: 'lw-hist-item' }, el('div', { class: 'lw-hist-head' },
+          el('span', { class: 'lw-hist-who', text: e.actor ? personName(liveCard(key) || W, e.actor) : text }),
+          e.actor ? el('span', { class: 'lw-hist-kind', text }) : null,
+          e.rev != null ? el('span', { class: 'lw-hist-rev tnum', text: 'rev ' + e.rev }) : null,
+          el('span', { class: 'lw-hist-when', text: botWhen(e.created_at) })));
+      };
       const page = async () => {
         if (busy) return;
         const my = seq, w = liveCard(key);
@@ -10080,6 +10170,11 @@
             }
             lcBox.hidden = false;
           }
+          if (Array.isArray(res.code_events) && !codeList.childElementCount && res.code_events.length) {
+            codeList.append(...res.code_events.map(codeEntry));
+            count += res.code_events.length;
+            codeBox.hidden = false;
+          }
           next = res.has_more ? res.next_before_id : null;
           more.hidden = next == null;
           empty.hidden = count > 0;
@@ -10096,7 +10191,7 @@
       d.restart = () => {
         if (!d.dlg.open) return;
         seq += 1; busy = false; next = null; count = 0;
-        list.replaceChildren(); lcBox.replaceChildren(); lcBox.hidden = true; more.hidden = true; err.hidden = true;
+        list.replaceChildren(); lcBox.replaceChildren(); lcBox.hidden = true; codeList.replaceChildren(); codeBox.hidden = true; more.hidden = true; err.hidden = true;
         empty.hidden = false; empty.textContent = 'Loading…';
         page();
       };
