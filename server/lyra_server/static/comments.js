@@ -301,6 +301,7 @@
     var range = bodyEl.ownerDocument.createRange();
     range.setStart(startSpan.node, Math.max(0, idx - startSpan.start));
     range.setEnd(endSpan.node, Math.max(0, endOffsetTotal - endSpan.start));
+    range.from = idx; range.to = endOffsetTotal;
     return range;
   }
 
@@ -1007,41 +1008,78 @@
     const hasHighlights = root.CSS?.highlights && root.Highlight;
     let queued;
 
+    let painted = new Set(), draftMark = null;
+    const size = m => m.range.to - m.range.from;
+    const innerFirst = (a, b) => size(a) - size(b) || b.id - a.id;        // shortest quote, then the newest
+
+    // The open draft's quote, found again when its message was redrawn.
+    function draftRange(mid) {
+      if (pending?.parentMsgId !== mid) return null;
+      const node = d.getMsgNode?.(mid);
+      if (draftMark?.draft !== pending || draftMark.node !== node || !draftMark.range?.startContainer.isConnected) {
+        draftMark = {draft: pending, node, range: findQuoteRange(node, pending.quoteText, pending.coords)};
+      }
+      return draftMark.range;
+    }
+
+    function marks(mid) {
+      const out = [];
+      for (const {thread: t, range} of anchors.get(mid) || []) {
+        if (t.dismissed_at == null && range && !range.collapsed) {
+          out.push({id: t.id, thread: t, range, color: t.highlight_color || 'amber', on: t.id === activeTid ? 'active' : ''});
+        }
+      }
+      const range = draftRange(mid);
+      if (range && !range.collapsed) out.push({id: Infinity, range, color: pending.highlight_color || 'amber', on: 'draft'});
+      return out;
+    }
+
+    // Each stretch of text gets one fill, from the comment on top. The line names the comment underneath.
     function paint() {
       if (!hasHighlights || queued) return;
       queued = root.requestAnimationFrame(() => {
         queued = null;
         const groups = new Map();
-        for (const [mid, entries] of anchors) {
-          if (!entries[0]?.node.isConnected) { anchors.delete(mid); continue; }
-          for (const {thread: t, range} of entries) {
-            if (t.dismissed_at != null || !range || range.collapsed) continue;
-            const state = t.id === activeTid ? '-active' : t.id === hoverId ? '-hover' : '';
-            const name = 'lyra-comment-' + (t.highlight_color || 'amber') + state;
-            if (!groups.has(name)) {
-              const h = new root.Highlight();
-              h.priority = state === '-active' ? 2 : state ? 1 : 0;
-              groups.set(name, h);
-            }
-            groups.get(name).add(range);
+        const put = (name, range, priority) => {
+          if (!groups.has(name)) { const h = new root.Highlight(); h.priority = priority; groups.set(name, h); }
+          groups.get(name).add(range);
+        };
+        for (const [mid, entries] of anchors) if (!entries[0]?.node.isConnected) anchors.delete(mid);
+        for (const mid of new Set([...anchors.keys(), ...(pending ? [pending.parentMsgId] : [])])) {
+          const list = marks(mid).sort((a, b) => !!b.on - !!a.on || innerFirst(a, b));
+          const cuts = new Map();
+          for (const {range: r} of list) {
+            cuts.set(r.from, [r.startContainer, r.startOffset]);
+            cuts.set(r.to, [r.endContainer, r.endOffset]);
+          }
+          const at = [...cuts.keys()].sort((a, b) => a - b);
+          for (let i = 1; i < at.length; i++) {
+            const [top, ...rest] = list.filter(m => m.range.from <= at[i - 1] && m.range.to >= at[i]);
+            if (!top) continue;
+            const seg = top.range.cloneRange();
+            seg.setStart(...cuts.get(at[i - 1]));
+            seg.setEnd(...cuts.get(at[i]));
+            const state = top.on || (top.id === hoverId ? 'hover' : rest.some(m => m.color === top.color) ? 'deep' : '');
+            put('lyra-comment-' + top.color + (state && '-' + state), seg, 0);
+            const under = !top.on && top.id !== hoverId && rest.find(m => m.color !== top.color);
+            if (under) put('lyra-comment-' + under.color + '-under', seg, 1);
           }
         }
-        for (const color of COLORS) for (const state of ['', '-hover', '-active']) {
-          const key = 'lyra-comment-' + color + state;
-          if (groups.has(key)) root.CSS.highlights.set(key, groups.get(key));
-          else root.CSS.highlights.delete(key);
-        }
+        for (const name of painted) if (!groups.has(name)) root.CSS.highlights.delete(name);
+        for (const [name, h] of groups) root.CSS.highlights.set(name, h);
+        painted = new Set(groups.keys());
       });
     }
 
+    // Comments under the pointer, innermost first: what the click opens is what the hover shows.
     function hits(ev, mid) {
       const doc = ev.target.ownerDocument, x = ev.clientX, y = ev.clientY;
       const pos = doc.caretPositionFromPoint?.(x, y) || doc.caretRangeFromPoint?.(x, y);
       if (!pos) return [];
-      return (anchors.get(mid) || []).filter(({thread, range}) =>
-        thread.dismissed_at == null && range && range.isPointInRange(pos.offsetNode || pos.startContainer,
-          pos.offset ?? pos.startOffset) && Array.from(range.getClientRects()).some(r =>
-          x >= r.left && x < r.right && y >= r.top && y < r.bottom)).map(a => a.thread);
+      const node = pos.offsetNode || pos.startContainer, offset = pos.offset ?? pos.startOffset;
+      return marks(mid).filter(m => m.thread && m.range.isPointInRange(node, offset)
+        && Array.from(m.range.getClientRects()).some(r => x >= r.left && x < r.right && y >= r.top && y < r.bottom))
+        .sort(innerFirst).map(m => m.thread);
     }
 
     function syncMessageEl(node, msg) {
@@ -1068,7 +1106,7 @@
         node.addEventListener('pointerleave', () => { hoverId = null; paint(); });
       }
       if (mid === activeMid) renderPanel(msg);
-      if (threads.length || removed) paint();
+      if (threads.length || removed || pending?.parentMsgId === mid) paint();
       return button;
     }
 
@@ -1248,9 +1286,9 @@
           ? (root.document && root.document.getElementById('comment-sheet-quote'))
           : (panel && panel.querySelector('.comment-quote')));
       if (quoteEl) quoteEl.dataset.color = next;
+      paint();
       if (!isThread) return;
       var version = convEpoch;
-      paint();
       d.api('PATCH', '/api/v1/comment-threads/' + obj.id, { highlight_color: next }).then(function (r) {
         if (version !== convEpoch) return;
         if (r && r.thread && d.updateParentThread) d.updateParentThread(obj.parent_message_id, r.thread);
@@ -2026,6 +2064,7 @@
       closeMention();
       closeMobileSheet();
       pending = null;
+      draftMark = null;
       activeMid = activeTid = subset = null;
       fromChooser = false;
       chooserContext = null;
@@ -2077,6 +2116,7 @@
 
     function choose(t, trigger, rect, fromList) {
       pending = null;
+      draftMark = null;
       if (fromList) {
         fromChooser = true;
         chooserContext = { mid: t.parent_message_id, subset: subset };
@@ -2091,8 +2131,10 @@
     function openList(msg, threads, trigger, rect) {
       if (!msg) return;
       pending = null;
-      if (threads.length === 1 && !threads[0].dismissed_at) {
-        choose({...threads[0], parent_message_id: msg.id}, trigger, rect, false);
+      draftMark = null;
+      if ((rect || threads.length === 1) && threads[0] && !threads[0].dismissed_at) {
+        subset = threads.map(t => t.id);
+        choose({...threads[0], parent_message_id: msg.id}, trigger, rect, threads.length > 1);
       } else {
         fromChooser = false;
         chooserContext = { mid: msg.id, subset: threads.map(t => t.id) };
@@ -2164,6 +2206,7 @@
       if (tid == null) return;
       focusThreadId = tid;
       pending = null;
+      draftMark = null;
       fromChooser = false;
       chooserContext = null;
       begin(mid, tid);
@@ -2190,6 +2233,7 @@
         getCandidates(true);
         openMobileSheet(draft, resolveCommentTarget(projectedConv(), d.getMsg(ctx.messageId), null, null,
           d.getProjects?.() || [], isGuestNoAgents()));
+        paint();
       } else {
         pending = draft;
         pending.sheet = false;
@@ -2242,6 +2286,7 @@
           closeMention();
           closeMobileSheet();
           pending = null;
+          draftMark = null;
           fromChooser = false;
           chooserContext = null;
           if (r.thread) begin(mid, r.thread.id);
@@ -2605,6 +2650,7 @@
       closeMobileSheet();
       hidePill();
       pending = null;
+      draftMark = null;
       focusThreadId = null;
       fromChooser = false;
       chooserContext = null;

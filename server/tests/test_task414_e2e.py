@@ -219,14 +219,18 @@ class FloatingCommentTests(unittest.TestCase):
         panel.wait_for(state='detached')
       page.set_viewport_size(dict(width=1440, height=844))
 
-      # Overlapping highlight click -> chooser -> Back -> Swatch -> Dismiss -> Reopen.
-      wait("CSS.highlights.has('lyra-comment-mint')")
+      # Overlapping highlight click -> innermost thread directly (with Back) -> Back -> chooser -> Swatch -> Dismiss -> Reopen.
+      wait("CSS.highlights.has('lyra-comment-mint') && CSS.highlights.has('lyra-comment-sky-under')")
       x, y = page.evaluate("""() => {
         const r=[...CSS.highlights.get('lyra-comment-mint')][0].getBoundingClientRect();
         return [r.x+r.width/2,r.y+r.height/2];
       }""")
       page.mouse.click(x, y)
       panel.wait_for()
+      reply.wait_for()
+      self.assertEqual(panel.locator('.comment-back').count(), 1)
+      self.assertEqual(panel.locator('.comment-swatch').get_attribute('aria-label'), 'Highlight color: Mint')
+      panel.locator('.comment-back').click()
       self.assertEqual(panel.locator('.comment-choice').count(), 2)
       panel.locator('.comment-choice').first.click()
       self.assertEqual(panel.locator('.comment-back').count(), 1)

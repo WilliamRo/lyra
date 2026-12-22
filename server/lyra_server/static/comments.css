@@ -22,112 +22,164 @@
 [data-color="sky"]   { --c-bar: var(--comment-sky-bar); }
 [data-color="mint"]  { --c-bar: var(--comment-mint-bar); }
 
-/* In-text CSS Custom Highlight API states: distinct resting / hover / active in both themes */
+/* In-text CSS Custom Highlight API states: resting / deep / hover / active / draft / under */
 .msg-body::highlight(lyra-comment-amber),
 .msg-body ::highlight(lyra-comment-amber) {
   background-color: var(--comment-amber); color: var(--text);
-  text-decoration: underline solid var(--comment-amber-bar) 1.5px;
+  text-decoration: underline solid var(--comment-amber-bar) 1.5px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-amber-deep) {
+  background-color: color-mix(in srgb, var(--comment-amber), var(--comment-amber-bar) 16%); color: var(--text);
+  text-decoration: underline solid var(--comment-amber-bar) 1.5px; text-underline-offset: 2px;
 }
 ::highlight(lyra-comment-amber-hover) {
-  background-color: var(--comment-amber); color: var(--text);
-  text-decoration: underline solid var(--comment-amber-bar) 2px;
+  background-color: color-mix(in srgb, var(--comment-amber), var(--comment-amber-bar) 16%); color: var(--text);
+  text-decoration: underline solid var(--comment-amber-bar) 2px; text-underline-offset: 2px;
 }
 ::highlight(lyra-comment-amber-active) {
-  background-color: var(--comment-amber); color: var(--text);
-  text-decoration: underline double var(--comment-amber-bar) 2px;
+  background-color: color-mix(in srgb, var(--comment-amber), var(--comment-amber-bar) 26%); color: var(--text);
+  text-decoration: underline solid var(--comment-amber-bar) 2px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-amber-draft) {
+  background-color: color-mix(in srgb, var(--comment-amber), var(--comment-amber-bar) 26%); color: var(--text);
+  text-decoration: underline dashed var(--comment-amber-bar) 2px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-amber-under) {
+  text-decoration: underline solid var(--comment-amber-bar) 1.5px; text-underline-offset: 2px;
 }
 
 .msg-body::highlight(lyra-comment-peach),
 .msg-body ::highlight(lyra-comment-peach) {
   background-color: var(--comment-peach); color: var(--text);
-  text-decoration: underline solid var(--comment-peach-bar) 1.5px;
+  text-decoration: underline solid var(--comment-peach-bar) 1.5px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-peach-deep) {
+  background-color: color-mix(in srgb, var(--comment-peach), var(--comment-peach-bar) 16%); color: var(--text);
+  text-decoration: underline solid var(--comment-peach-bar) 1.5px; text-underline-offset: 2px;
 }
 ::highlight(lyra-comment-peach-hover) {
-  background-color: var(--comment-peach); color: var(--text);
-  text-decoration: underline solid var(--comment-peach-bar) 2px;
+  background-color: color-mix(in srgb, var(--comment-peach), var(--comment-peach-bar) 16%); color: var(--text);
+  text-decoration: underline solid var(--comment-peach-bar) 2px; text-underline-offset: 2px;
 }
 ::highlight(lyra-comment-peach-active) {
-  background-color: var(--comment-peach); color: var(--text);
-  text-decoration: underline double var(--comment-peach-bar) 2px;
+  background-color: color-mix(in srgb, var(--comment-peach), var(--comment-peach-bar) 26%); color: var(--text);
+  text-decoration: underline solid var(--comment-peach-bar) 2px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-peach-draft) {
+  background-color: color-mix(in srgb, var(--comment-peach), var(--comment-peach-bar) 26%); color: var(--text);
+  text-decoration: underline dashed var(--comment-peach-bar) 2px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-peach-under) {
+  text-decoration: underline solid var(--comment-peach-bar) 1.5px; text-underline-offset: 2px;
 }
 
 .msg-body::highlight(lyra-comment-rose),
 .msg-body ::highlight(lyra-comment-rose) {
   background-color: var(--comment-rose); color: var(--text);
-  text-decoration: underline solid var(--comment-rose-bar) 1.5px;
+  text-decoration: underline solid var(--comment-rose-bar) 1.5px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-rose-deep) {
+  background-color: color-mix(in srgb, var(--comment-rose), var(--comment-rose-bar) 16%); color: var(--text);
+  text-decoration: underline solid var(--comment-rose-bar) 1.5px; text-underline-offset: 2px;
 }
 ::highlight(lyra-comment-rose-hover) {
-  background-color: var(--comment-rose); color: var(--text);
-  text-decoration: underline solid var(--comment-rose-bar) 2px;
+  background-color: color-mix(in srgb, var(--comment-rose), var(--comment-rose-bar) 16%); color: var(--text);
+  text-decoration: underline solid var(--comment-rose-bar) 2px; text-underline-offset: 2px;
 }
 ::highlight(lyra-comment-rose-active) {
-  background-color: var(--comment-rose); color: var(--text);
-  text-decoration: underline double var(--comment-rose-bar) 2px;
+  background-color: color-mix(in srgb, var(--comment-rose), var(--comment-rose-bar) 26%); color: var(--text);
+  text-decoration: underline solid var(--comment-rose-bar) 2px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-rose-draft) {
+  background-color: color-mix(in srgb, var(--comment-rose), var(--comment-rose-bar) 26%); color: var(--text);
+  text-decoration: underline dashed var(--comment-rose-bar) 2px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-rose-under) {
+  text-decoration: underline solid var(--comment-rose-bar) 1.5px; text-underline-offset: 2px;
 }
 
 .msg-body::highlight(lyra-comment-lilac),
 .msg-body ::highlight(lyra-comment-lilac) {
   background-color: var(--comment-lilac); color: var(--text);
-  text-decoration: underline solid var(--comment-lilac-bar) 1.5px;
+  text-decoration: underline solid var(--comment-lilac-bar) 1.5px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-lilac-deep) {
+  background-color: color-mix(in srgb, var(--comment-lilac), var(--comment-lilac-bar) 16%); color: var(--text);
+  text-decoration: underline solid var(--comment-lilac-bar) 1.5px; text-underline-offset: 2px;
 }
 ::highlight(lyra-comment-lilac-hover) {
-  background-color: var(--comment-lilac); color: var(--text);
-  text-decoration: underline solid var(--comment-lilac-bar) 2px;
+  background-color: color-mix(in srgb, var(--comment-lilac), var(--comment-lilac-bar) 16%); color: var(--text);
+  text-decoration: underline solid var(--comment-lilac-bar) 2px; text-underline-offset: 2px;
 }
 ::highlight(lyra-comment-lilac-active) {
-  background-color: var(--comment-lilac); color: var(--text);
-  text-decoration: underline double var(--comment-lilac-bar) 2px;
+  background-color: color-mix(in srgb, var(--comment-lilac), var(--comment-lilac-bar) 26%); color: var(--text);
+  text-decoration: underline solid var(--comment-lilac-bar) 2px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-lilac-draft) {
+  background-color: color-mix(in srgb, var(--comment-lilac), var(--comment-lilac-bar) 26%); color: var(--text);
+  text-decoration: underline dashed var(--comment-lilac-bar) 2px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-lilac-under) {
+  text-decoration: underline solid var(--comment-lilac-bar) 1.5px; text-underline-offset: 2px;
 }
 
 .msg-body::highlight(lyra-comment-sky),
 .msg-body ::highlight(lyra-comment-sky) {
   background-color: var(--comment-sky); color: var(--text);
-  text-decoration: underline solid var(--comment-sky-bar) 1.5px;
+  text-decoration: underline solid var(--comment-sky-bar) 1.5px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-sky-deep) {
+  background-color: color-mix(in srgb, var(--comment-sky), var(--comment-sky-bar) 16%); color: var(--text);
+  text-decoration: underline solid var(--comment-sky-bar) 1.5px; text-underline-offset: 2px;
 }
 ::highlight(lyra-comment-sky-hover) {
-  background-color: var(--comment-sky); color: var(--text);
-  text-decoration: underline solid var(--comment-sky-bar) 2px;
+  background-color: color-mix(in srgb, var(--comment-sky), var(--comment-sky-bar) 16%); color: var(--text);
+  text-decoration: underline solid var(--comment-sky-bar) 2px; text-underline-offset: 2px;
 }
 ::highlight(lyra-comment-sky-active) {
-  background-color: var(--comment-sky); color: var(--text);
-  text-decoration: underline double var(--comment-sky-bar) 2px;
+  background-color: color-mix(in srgb, var(--comment-sky), var(--comment-sky-bar) 26%); color: var(--text);
+  text-decoration: underline solid var(--comment-sky-bar) 2px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-sky-draft) {
+  background-color: color-mix(in srgb, var(--comment-sky), var(--comment-sky-bar) 26%); color: var(--text);
+  text-decoration: underline dashed var(--comment-sky-bar) 2px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-sky-under) {
+  text-decoration: underline solid var(--comment-sky-bar) 1.5px; text-underline-offset: 2px;
 }
 
 .msg-body::highlight(lyra-comment-mint),
 .msg-body ::highlight(lyra-comment-mint) {
   background-color: var(--comment-mint); color: var(--text);
-  text-decoration: underline solid var(--comment-mint-bar) 1.5px;
+  text-decoration: underline solid var(--comment-mint-bar) 1.5px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-mint-deep) {
+  background-color: color-mix(in srgb, var(--comment-mint), var(--comment-mint-bar) 16%); color: var(--text);
+  text-decoration: underline solid var(--comment-mint-bar) 1.5px; text-underline-offset: 2px;
 }
 ::highlight(lyra-comment-mint-hover) {
-  background-color: var(--comment-mint); color: var(--text);
-  text-decoration: underline solid var(--comment-mint-bar) 2px;
+  background-color: color-mix(in srgb, var(--comment-mint), var(--comment-mint-bar) 16%); color: var(--text);
+  text-decoration: underline solid var(--comment-mint-bar) 2px; text-underline-offset: 2px;
 }
 ::highlight(lyra-comment-mint-active) {
-  background-color: var(--comment-mint); color: var(--text);
-  text-decoration: underline double var(--comment-mint-bar) 2px;
+  background-color: color-mix(in srgb, var(--comment-mint), var(--comment-mint-bar) 26%); color: var(--text);
+  text-decoration: underline solid var(--comment-mint-bar) 2px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-mint-draft) {
+  background-color: color-mix(in srgb, var(--comment-mint), var(--comment-mint-bar) 26%); color: var(--text);
+  text-decoration: underline dashed var(--comment-mint-bar) 2px; text-underline-offset: 2px;
+}
+::highlight(lyra-comment-mint-under) {
+  text-decoration: underline solid var(--comment-mint-bar) 1.5px; text-underline-offset: 2px;
 }
 
-/* Keep links readable inside highlighted ranges in both themes */
+/* Keep links readable inside resting highlighted ranges in both themes */
 .msg-body a::highlight(lyra-comment-amber),
-.msg-body a::highlight(lyra-comment-amber-hover),
-.msg-body a::highlight(lyra-comment-amber-active),
 .msg-body a::highlight(lyra-comment-peach),
-.msg-body a::highlight(lyra-comment-peach-hover),
-.msg-body a::highlight(lyra-comment-peach-active),
 .msg-body a::highlight(lyra-comment-rose),
-.msg-body a::highlight(lyra-comment-rose-hover),
-.msg-body a::highlight(lyra-comment-rose-active),
 .msg-body a::highlight(lyra-comment-lilac),
-.msg-body a::highlight(lyra-comment-lilac-hover),
-.msg-body a::highlight(lyra-comment-lilac-active),
 .msg-body a::highlight(lyra-comment-sky),
-.msg-body a::highlight(lyra-comment-sky-hover),
-.msg-body a::highlight(lyra-comment-sky-active),
-.msg-body a::highlight(lyra-comment-mint),
-.msg-body a::highlight(lyra-comment-mint-hover),
-.msg-body a::highlight(lyra-comment-mint-active) {
-  color: var(--link);
-}
+.msg-body a::highlight(lyra-comment-mint) { color: var(--link); }
 
 /* Thread count badge in message footer */
 .comment-count { gap: 5px; }
@@ -315,7 +367,7 @@
 .comment-reply-input:hover,
 .comment-draft-input:hover,
 .comment-reply-input:focus,
-.comment-draft-input:focus { border: 0; outline: none; }
+.comment-draft-input:focus { border: 0; outline: none; box-shadow: none; }
 .comment-form-error {
   padding: 0 10px 4px; min-width: 0; overflow-wrap: anywhere;
   font-size: 12px; color: var(--bad);
