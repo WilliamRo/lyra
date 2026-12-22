@@ -2949,8 +2949,15 @@ class AskOwnerTests(Base):
       questions.build_ask_owner(self.spec(evidence=smuggled))
     with self.assertRaises(ValueError):
       questions.build_ask_owner(self.spec(evidence='~~~lyra-questions\n{}\n~~~'))
+    with self.assertRaises(ValueError):
+      questions.build_ask_owner(self.spec(evidence='```lyra-question\n{}\n```'))
+    with self.assertRaises(ValueError):
+      questions.build_ask_owner(self.spec(evidence='~~~lyra-question\n{}\n~~~'))
     prose = questions.build_ask_owner(self.spec(evidence='Use the lyra-questions format for this.'))
     self.assertTrue(prose[1]['title'])
+    singular_example = questions.build_ask_owner(self.spec(
+      evidence='```lyra-question-example\nnot a card\n```'))
+    self.assertIn('```lyra-questions\n', questions.render_message(*singular_example))
 
   def test_inline_code_span_is_not_an_opener(self):
     # Board semantics: ```inline``` is inline text, so the next ``` stays open

@@ -18,7 +18,7 @@ QUESTION_KEYS = ('id', 'label', 'type', 'options', 'allow_other', 'default', 'pl
 # an opener, and treating it as one desynchronises the whole fence pairing.
 OPEN_FENCE_RE = re.compile(r'^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)[^`]*$')
 FENCE_LINE_RE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
-QUESTION_FENCE_RE = re.compile(r'^ {0,3}(?:`{3,}|~{3,})\s*lyra-questions(?:$|\s)', re.I | re.M)
+QUESTION_FENCE_RE = re.compile(r'^ {0,3}(?:`{3,}|~{3,})\s*lyra-questions?(?:$|\s)', re.I | re.M)
 
 
 def _unclosed_fence(evidence):

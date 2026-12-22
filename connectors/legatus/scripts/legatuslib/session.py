@@ -5053,7 +5053,7 @@ class Session:
                                         text = parsed["reply"]
                             else:
                                 # Plain chat cannot enlist other agents, issue cards or request a host operation.
-                                guest.require("lyra-widget" not in text.lower() and "lyra-questions" not in text.lower())
+                                guest.require("lyra-widget" not in text.lower() and "lyra-question" not in text.lower())
                                 text = text.replace("@", "＠")
                             outcome = (bound, text)
                     finally:

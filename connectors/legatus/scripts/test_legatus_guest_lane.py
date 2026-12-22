@@ -363,6 +363,21 @@ class LocalBoardTests(local.EndToEndSessionIntegrationTests):
 
         asyncio.run(asyncio.wait_for(run(), 20))
 
+    def test_plain_chat_rejects_singular_lyra_question_fence(self):
+        async def run():
+            worker = self.worker()
+            await worker.connect()
+            try:
+                mid = self.send(self.guest, "ask something")["id"]
+                self.server.push({"content": "```lyra-question\n{}\n```"})
+                await worker.step(True)
+                self.assertEqual(store.ledger_get(worker.handle, mid)["outcome"], "guest_denied")
+                self.assertFalse(self.replies(mid))
+            finally:
+                await worker.adapter.close()
+
+        asyncio.run(asyncio.wait_for(run(), 20))
+
 
 class ClaudeGuestTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

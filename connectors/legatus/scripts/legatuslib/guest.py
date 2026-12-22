@@ -328,7 +328,7 @@ def _wake_decision(text, bound):
         except (ValueError, RecursionError):
             raise Denied() from None
     # Bound group reply only: never allow widget/card fences or agent @mentions.
-    require("lyra-widget" not in lower and "lyra-questions" not in lower)
+    require("lyra-widget" not in lower and "lyra-question" not in lower)
     require(len(stripped.encode("utf-8")) <= WAKE_REPLY_LIMIT)
     return {"kind": "reply", "reply": text.replace("@", "＠")}
 

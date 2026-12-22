@@ -264,6 +264,8 @@ class WidgetBotWakeUnitTests(unittest.TestCase):
             result_block(dict(bound, public={"pot": 999})),                              # patch_widget forbidden
             result_block(dict(bound, reject="no")),                                      # controller reject forbidden
             "```lyra-questions\n{}\n```",                                                # card forbidden
+            "```lyra-question\n{}\n```",                                                 # singular card forbidden
+            "```Lyra-Question\n{}\n```",                                                 # case-insensitive singular forbidden
             "Sure!\n" + act_text,                                                        # prose + fence forbidden
             act_text + "\nextra",                                                        # trailing text forbidden
             act_text + act_text,                                                         # double block forbidden
