@@ -2052,6 +2052,9 @@ class Session:
             finally:
                 self._checkin_timeout = prev_timeout
             self.next_beat = time.monotonic() + self._heartbeat_interval_seconds(answer)
+            control = answer.get("model_control") if isinstance(answer, dict) else None
+            if isinstance(control, dict) and (control.get("request") or control.get("refresh_requested_at") is not None):
+                self.awaiting_reconciliation = True
 
     async def _idle_beat_while_waiting(self):
         """Keep idle presence fresh while a claim poll is blocked in its worker thread."""

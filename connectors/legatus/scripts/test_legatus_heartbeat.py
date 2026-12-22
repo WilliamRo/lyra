@@ -13,6 +13,7 @@ from unittest.mock import patch
 from test_legatus_host import Isolated
 from legatuslib import canary, claude, config, jsonrpc, pool, quota
 from legatuslib.connector import LyraError, model_adapter, store
+from legatuslib.models import ModelChoices
 from legatuslib.session import (
     BOARD_RETRY_DELAYS,
     HEARTBEAT_CHECKIN_TIMEOUT,
@@ -926,6 +927,304 @@ class HeartbeatTests(Isolated, unittest.IsolatedAsyncioTestCase):
         self.board.claim = lambda *a, **kw: (w2.stop.set(), {})[1]
         await asyncio.wait_for(w2.run(), timeout=3.0)
         self.assertEqual(self.board.checkin_timeouts[0], HEARTBEAT_CHECKIN_TIMEOUT)
+
+    def _setup_idle_model_board(self, model_control_state):
+        entries = [
+            {"modelId": "m1", "name": "M1"},
+            {"modelId": "m2", "name": "M2"},
+        ]
+        w = self.worker
+        w.adapter.models = {"currentModelId": "m1", "availableModels": entries}
+        w.adapter.config_options = []
+        w.choices = ModelChoices(entries, [])
+        state = dict(model_control_state)
+        checkins = []
+        acks = []
+        catalogs = []
+        applied = []
+
+        class _IdleControlBoard(_FakeBoard):
+            def checkin(self, payload, *, timeout=15):
+                checkins.append(payload)
+                self.checkins.append(payload)
+                self.checkin_timeouts.append(timeout)
+                req = state.get("request")
+                return {
+                    "ok": True,
+                    "checkin_interval_sec": 60,
+                    "checkin_ttl_sec": 180,
+                    "model_control": {
+                        "request": dict(req) if isinstance(req, dict) else None,
+                        "refresh_requested_at": state.get("refresh_requested_at"),
+                    },
+                }
+
+            def model_config_ack(self, rid, status, **kwargs):
+                acks.append((rid, status, kwargs))
+                if isinstance(state.get("request"), dict) and state["request"].get("request_id") == rid:
+                    if status in ("applied", "failed"):
+                        state["request"] = None
+                    else:
+                        state["request"]["status"] = status
+                return {"ok": True}
+
+            def model_catalog(self, catalog):
+                catalogs.append(catalog)
+                self.catalog_calls += 1
+                state["refresh_requested_at"] = None
+                return {"ok": True}
+
+        def apply_switch(_cfg, model, effort, *, on_target=None, **_kw):
+            applied.append((model, effort))
+            if callable(on_target):
+                on_target(model)
+            w.adapter.models["currentModelId"] = model
+            return {"ok": True, "model": model, "effort": effort}
+
+        board = _IdleControlBoard()
+        board.base = self.row["server"]
+        w.client = board
+        w.models = model_adapter.ModelControl(
+            self.handle,
+            {},
+            discover=lambda *_a, **_kw: w.catalog(),
+            apply=apply_switch,
+            require_target_id=True,
+        )
+        w.models.sent = w.catalog()
+        w.models.pending = None
+        return board, state, checkins, acks, catalogs, applied
+
+    async def test_idle_liveness_checkin_reconciles_pending_model_switch_without_message(self):
+        w = self.worker
+        board, state, checkins, acks, _catalogs, applied = self._setup_idle_model_board({
+            "request": {
+                "request_id": "mc_idle_1",
+                "status": "queued",
+                "desired_model": "m2",
+                "desired_effort": None,
+                "effort_explicit": False,
+            },
+            "refresh_requested_at": None,
+        })
+        orig_checkin_model = w.checkin_model
+        mid_claim_reconciles = [0]
+        claim_entered = threading.Event()
+        release_claim = threading.Event()
+        claim_blocked = [True]
+
+        async def guarded_checkin_model(*args, **kwargs):
+            if claim_blocked[0]:
+                mid_claim_reconciles[0] += 1
+                raise AssertionError("checkin_model ran while claim was blocked")
+            return await orig_checkin_model(*args, **kwargs)
+
+        def claim_fn(wait=20, limit=1, coalesce_conv=False):
+            if claim_blocked[0]:
+                claim_entered.set()
+                release_claim.wait(timeout=3.0)
+            return {}
+
+        w.checkin_model = guarded_checkin_model
+        board.claim = claim_fn
+        w.next_beat = time.monotonic() + 60
+        step_task = asyncio.create_task(w.step(False))
+        try:
+            deadline = time.monotonic() + 3.0
+            while not claim_entered.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertTrue(claim_entered.is_set())
+            w.next_beat = 0
+            while len(checkins) < 1 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertEqual(len(checkins), 1)
+            await asyncio.sleep(0.08)
+            self.assertEqual(len(checkins), 1, "idle liveness check-in must not spin via next_beat=0")
+            self.assertGreater(w.next_beat, time.monotonic() + 30)
+            self.assertEqual(mid_claim_reconciles[0], 0)
+            self.assertEqual(applied, [])
+            self.assertTrue(w.awaiting_reconciliation)
+        finally:
+            release_claim.set()
+            claim_blocked[0] = False
+        self.assertFalse(await asyncio.wait_for(step_task, timeout=2.0))
+
+        self.assertFalse(await asyncio.wait_for(w.step(False), timeout=2.0))
+        self.assertEqual(w.adapter.models["currentModelId"], "m2")
+        self.assertEqual(applied, [("m2", None)])
+        self.assertEqual([a[1] for a in acks], ["applying", "applied"])
+        self.assertTrue(all(a[0] == "mc_idle_1" for a in acks))
+        self.assertIsNone(state["request"])
+        self.assertFalse(w.awaiting_reconciliation)
+        self.assertGreater(w.next_beat, time.monotonic() + 30)
+
+        checkins_after = len(checkins)
+        self.assertFalse(await asyncio.wait_for(w.step(False), timeout=2.0))
+        self.assertEqual(len(checkins), checkins_after)
+        self.assertFalse(w.awaiting_reconciliation)
+
+    async def test_idle_liveness_checkin_reconciles_refresh_requested_at_without_message(self):
+        w = self.worker
+        board, state, checkins, _acks, catalogs, _applied = self._setup_idle_model_board({
+            "request": None,
+            "refresh_requested_at": 1700000000.0,
+        })
+        claim_entered = threading.Event()
+        release_claim = threading.Event()
+        claim_blocked = [True]
+
+        def claim_fn(wait=20, limit=1, coalesce_conv=False):
+            if claim_blocked[0]:
+                claim_entered.set()
+                release_claim.wait(timeout=3.0)
+            return {}
+
+        board.claim = claim_fn
+        w.next_beat = time.monotonic() + 60
+        step_task = asyncio.create_task(w.step(False))
+        try:
+            deadline = time.monotonic() + 3.0
+            while not claim_entered.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertTrue(claim_entered.is_set())
+            w.next_beat = 0
+            while len(checkins) < 1 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertEqual(len(checkins), 1)
+            await asyncio.sleep(0.08)
+            self.assertEqual(len(checkins), 1, "idle liveness check-in must not spin via next_beat=0")
+            self.assertGreater(w.next_beat, time.monotonic() + 30)
+            self.assertEqual(len(catalogs), 0)
+            self.assertTrue(w.awaiting_reconciliation)
+        finally:
+            release_claim.set()
+            claim_blocked[0] = False
+        self.assertFalse(await asyncio.wait_for(step_task, timeout=2.0))
+
+        self.assertFalse(await asyncio.wait_for(w.step(False), timeout=2.0))
+        self.assertEqual(len(catalogs), 1)
+        self.assertIsNone(state["refresh_requested_at"])
+        self.assertFalse(w.awaiting_reconciliation)
+        self.assertGreater(w.next_beat, time.monotonic() + 30)
+
+        checkins_after = len(checkins)
+        self.assertFalse(await asyncio.wait_for(w.step(False), timeout=2.0))
+        self.assertEqual(len(checkins), checkins_after)
+        self.assertEqual(len(catalogs), 1)
+
+    async def test_idle_liveness_checkin_compaction_observation_and_non_spin(self):
+        cases = (
+            ("supported", True, "cp_idle_sup", ["applying", "applied"]),
+            ("deferred", None, "cp_idle_def", []),
+            ("unsupported", False, "cp_idle_unsup", ["failed"]),
+        )
+        for label, advertised, rid, expected_acks in cases:
+            with self.subTest(case=label):
+                w = Session(self.row, asyncio.Event())
+                try:
+                    w.adapter.connection = _DummyConn()
+                    w.catalog_connection = w.adapter.connection
+                    w.adapter.compact_advertised = advertised
+                    w.cfg["compact"] = True
+                    w.models = model_adapter.ModelControl(
+                        self.handle, {}, discover=lambda *_a, **_kw: {"models": []},
+                        apply=lambda *a, **k: {"ok": True}, require_target_id=True,
+                    )
+                    w.models.pending = None
+                    w.models.sent = {"models": []}
+                    compact_calls = []
+
+                    async def fake_compact(_timeout):
+                        compact_calls.append(True)
+
+                    w.adapter.compact = fake_compact
+                    compact_state = {"row": {"request_id": rid, "status": "queued", "origin": "manual"}}
+                    compact_acks = []
+                    checkins = []
+                    claim_entered = threading.Event()
+                    release_claim = threading.Event()
+                    claim_blocked = [True]
+
+                    class _CompactBoard(_FakeBoard):
+                        def checkin(self, payload, *, timeout=15):
+                            checkins.append(payload)
+                            self.checkins.append(payload)
+                            self.checkin_timeouts.append(timeout)
+                            row = compact_state["row"]
+                            active = row if row and row["status"] in ("queued", "pending_turn_end", "applying") else None
+                            return {
+                                "ok": True,
+                                "checkin_interval_sec": 60,
+                                "checkin_ttl_sec": 180,
+                                "compact_control": {"request": dict(active) if active else None},
+                            }
+
+                        def request(self, method, path, body, **_kw):
+                            assert (method, path) == ("POST", "/api/v1/me/compact/ack")
+                            compact_acks.append(dict(body))
+                            compact_state["row"].update(body)
+                            row = compact_state["row"]
+                            active = row if row["status"] in ("queued", "pending_turn_end", "applying") else None
+                            return {
+                                "compact": dict(row),
+                                "compact_control": {"request": dict(active) if active else None},
+                            }
+
+                        def claim(self, wait=20, limit=1, coalesce_conv=False):
+                            if claim_blocked[0]:
+                                claim_entered.set()
+                                release_claim.wait(timeout=3.0)
+                            return {}
+
+                    board = _CompactBoard()
+                    board.base = self.row["server"]
+                    w.client = board
+                    w.next_beat = time.monotonic() + 60
+                    step_task = asyncio.create_task(w.step(False))
+                    try:
+                        deadline = time.monotonic() + 3.0
+                        while not claim_entered.is_set() and time.monotonic() < deadline:
+                            await asyncio.sleep(0.01)
+                        self.assertTrue(claim_entered.is_set())
+                        w.next_beat = 0
+                        while len(checkins) < 1 and time.monotonic() < deadline:
+                            await asyncio.sleep(0.01)
+                        self.assertEqual(len(checkins), 1)
+                        await asyncio.sleep(0.08)
+                        self.assertEqual(len(checkins), 1, f"{label}: mid-claim spin detected")
+                        self.assertGreater(w.next_beat, time.monotonic() + 30)
+                        self.assertEqual(compact_calls, [])
+                        self.assertEqual(compact_acks, [])
+                        self.assertFalse(w.awaiting_reconciliation)
+                        if advertised is None:
+                            self.assertFalse(w.compaction.due())
+                    finally:
+                        release_claim.set()
+                        claim_blocked[0] = False
+                    self.assertFalse(await asyncio.wait_for(step_task, timeout=2.0))
+
+                    self.assertFalse(await asyncio.wait_for(w.step(False), timeout=2.0))
+                    self.assertEqual([a["status"] for a in compact_acks], expected_acks)
+                    if label == "supported":
+                        self.assertEqual(len(compact_calls), 1)
+                        self.assertFalse(w.awaiting_reconciliation)
+                    elif label == "deferred":
+                        self.assertEqual(compact_calls, [])
+                        self.assertEqual(len(checkins), 1)
+                        self.assertFalse(w.awaiting_reconciliation)
+                    else:
+                        self.assertEqual(compact_calls, [])
+                        self.assertEqual(compact_acks[0]["error"], "The provider does not support compaction.")
+                        self.assertFalse(w.awaiting_reconciliation)
+
+                    checkins_after = len(checkins)
+                    acks_after = len(compact_acks)
+                    self.assertFalse(await asyncio.wait_for(w.step(False), timeout=2.0))
+                    self.assertEqual(len(checkins), checkins_after)
+                    self.assertEqual(len(compact_acks), acks_after)
+                finally:
+                    if w._owns_heartbeat_executor:
+                        w._heartbeat_executor.shutdown(wait=False)
 
 
 if __name__ == "__main__":
