@@ -234,10 +234,10 @@ class Task402E2E(unittest.TestCase):
     self.assertIn('w', ks)
     self.assertIn(' ', ks)
 
-    # Alt+w inside iframe disarms html.lw-zoom-armed immediately (never stuck pointer-events: none).
+    # Alt+q inside iframe disarms html.lw-zoom-armed immediately (never stuck pointer-events: none; Alt+w now closes the focused widget in Task #426).
     c.send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Alt', 'code': 'AltLeft', 'windowsVirtualKeyCode': 18, 'modifiers': 1})
     c.wait_for("document.documentElement.classList.contains('lw-zoom-armed')", timeout=3)
-    _dispatch_key(c, 'w', 'KeyW', 87, modifiers=1, text='w')
+    _dispatch_key(c, 'q', 'KeyQ', 81, modifiers=1, text='q')
     c.wait_for("!document.documentElement.classList.contains('lw-zoom-armed')", timeout=3)
     c.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Alt', 'code': 'AltLeft', 'windowsVirtualKeyCode': 18})
 
@@ -255,11 +255,11 @@ class Task402E2E(unittest.TestCase):
     _dispatch_key(c, '0', 'Digit0', 48, modifiers=1)
     c.wait_for("viewportScale() === 1", timeout=4)
 
-    # Host Alt+w disarm check too (lazy viewport-zoom.js path).
+    # Host Alt+q disarm check too (lazy viewport-zoom.js path; Alt+w now closes the focused widget in Task #426).
     c.eval("document.body.focus(), true")
     c.send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Alt', 'code': 'AltLeft', 'windowsVirtualKeyCode': 18, 'modifiers': 1})
     c.wait_for("document.documentElement.classList.contains('lw-zoom-armed')", timeout=3)
-    _dispatch_key(c, 'w', 'KeyW', 87, modifiers=1, text='w')
+    _dispatch_key(c, 'q', 'KeyQ', 81, modifiers=1, text='q')
     c.wait_for("!document.documentElement.classList.contains('lw-zoom-armed')", timeout=3)
     c.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Alt', 'code': 'AltLeft', 'windowsVirtualKeyCode': 18})
 

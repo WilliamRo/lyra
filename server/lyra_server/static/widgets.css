@@ -458,6 +458,8 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
 .lw-stage > .lw-card.is-staged { position: absolute; margin: 0; pointer-events: auto; z-index: 1; }
 .lw-stage > .lw-card.is-staged.is-floating { position: absolute; inset: auto; margin: 0; padding: 0; border-radius: 12px;
   box-shadow: var(--shadow-float); color: var(--text); transform: none; max-height: none; }
+.lw-stage > .lw-card.is-staged.is-floating:popover-open { position: fixed; inset: auto; margin: 0; padding: 0; border-radius: 12px; overflow: hidden; }
+.lw-stage > .lw-card.is-staged.is-floating.has-menu:popover-open { overflow: visible; }
 .lw-stage > .lw-card.is-staged.is-dock { border-width: 0 0 1px; border-radius: 0 0 12px 12px; }
 .lw-stage > .lw-card.is-staged.has-menu { z-index: 20 !important; }
 .lw-stage > .lw-card.is-expanded { position: fixed; inset: 0; width: auto; height: auto; max-width: none; max-height: none;
@@ -551,6 +553,25 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
 .lw-card.is-unfocused .lw-tl > .lw-tool.is-tl[aria-disabled="true"].lw-kbd-focus:focus::before {
   box-shadow: inset 0 0 0 1px light-dark(#B4B6BA, #5E6168), 0 0 0 2px var(--raised), 0 0 0 4px var(--focus); }
 .lw-tl > .lw-tool.is-tl[aria-disabled="true"] > .lw-tl-g { display: none; }
+.lw-card.is-floating:not(.is-dock).is-focused,
+.lw-stage > .lw-card.is-staged.is-floating:not(.is-dock).is-focused {
+  border-color: light-dark(color-mix(in srgb, var(--accent) 42%, var(--line-strong)), color-mix(in srgb, var(--accent) 48%, var(--line-strong)));
+  box-shadow:
+    0 0 0 1px light-dark(color-mix(in srgb, var(--accent) 18%, transparent), color-mix(in srgb, var(--accent) 24%, transparent)),
+    light-dark(0 16px 38px rgba(32, 33, 36, .20), 0 18px 42px rgba(0, 0, 0, .62));
+}
+.lw-card.is-floating:not(.is-dock).is-unfocused,
+.lw-stage > .lw-card.is-staged.is-floating:not(.is-dock).is-unfocused {
+  border-color: light-dark(color-mix(in srgb, var(--line) 85%, var(--line-strong)), var(--line));
+  box-shadow: light-dark(0 6px 18px rgba(32, 33, 36, .09), 0 6px 20px rgba(0, 0, 0, .34));
+}
+.lw-card.is-floating:not(.is-dock).is-unfocused > .lw-head,
+.lw-card.is-expanded.is-unfocused > .lw-head {
+  background: color-mix(in srgb, var(--text) 1%, var(--card));
+}
+.lw-card.is-expanded.is-focused > .lw-head::after {
+  background: color-mix(in srgb, var(--accent) 32%, var(--line));
+}
 .lw-card.is-expanded .lw-tl > .lw-tool.is-tl { width: 24px; height: 30px; min-width: 24px; min-height: 30px; }
 .lw-card.is-expanded .lw-tl > .lw-tool.is-tl::before { width: 14px; height: 14px; }
 .lw-card.is-expanded .lw-tl > .lw-tool.is-tl > .lw-tl-g { width: 10px; height: 10px; }

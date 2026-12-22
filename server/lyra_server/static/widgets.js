@@ -117,6 +117,8 @@
     const evMeta = desc(KeyboardEvent.prototype, 'metaKey').get, evCtrl = desc(KeyboardEvent.prototype, 'ctrlKey').get;
     const evShift = desc(KeyboardEvent.prototype, 'shiftKey').get, evComp = desc(KeyboardEvent.prototype, 'isComposing').get;
     const evRep = desc(KeyboardEvent.prototype, 'repeat').get;
+    const evKeyCode = (descWalk(KeyboardEvent.prototype, 'keyCode') || {}).get;
+    const symIter = typeof Symbol === 'function' ? Symbol.iterator : null;
     const evButton = desc(MouseEvent.prototype, 'button').get;
     const meMeta = (desc(MouseEvent.prototype, 'metaKey') || {}).get, meCtrl = (desc(MouseEvent.prototype, 'ctrlKey') || {}).get;
     const evButtons = desc(MouseEvent.prototype, 'buttons').get;
@@ -148,6 +150,9 @@
     const ArrayBuf = ArrayBuffer;
     const abByteLen = (desc(ArrayBuf.prototype, 'byteLength') || {}).get;
     const docActiveEl = (desc(Document.prototype, 'activeElement') || {}).get;
+    const elShadowRoot = (descWalk(Element.prototype, 'shadowRoot') || {}).get;
+    const srProto = typeof ShadowRoot === 'function' ? ShadowRoot.prototype : null;
+    const srActiveEl = srProto ? (descWalk(srProto, 'activeElement') || {}).get : null;
     const isProtoOf = Object.prototype.isPrototypeOf;
     const htmlProto = typeof HTMLElement === 'function' ? HTMLElement.prototype : null;
     const svgProto = typeof SVGElement === 'function' ? SVGElement.prototype : null;
@@ -815,6 +820,52 @@
     const preMediaQueue = [];
     let bridgeClosed = false;
     let port = null, ctx = null, seq = 0, cseq = 0, lastH = -1, trapTab = false, lastInnerFocus = null, kbdFocusEl = null, zoomArmed = false, altArmed = false, lastArmAt = 0, zoomable = false, zoomed = false, zoomScale = 1;
+    const capturedDigits = new Set();
+    let captureKeysPending = false;
+    const readCapturedList = () => {
+      const out = [];
+      apply(setForEach, capturedDigits, [(d) => apply(arrPush, out, [d])]);
+      apply(arrSort, out, []);
+      return out;
+    };
+    const normCaptureDigit = (v) => {
+      if (typeof v === 'string') {
+        const s = apply(strTrim, v, []);
+        return s.length === 1 && s >= '0' && s <= '9' ? s : '';
+      }
+      if (typeof v === 'number' && isSafeInt(v) && v >= 0 && v <= 9) return String(v);
+      return '';
+    };
+    const setCapturedDigits = (keys) => {
+      apply(setClear, capturedDigits, []);
+      if (keys != null) {
+        try {
+          if (arrIsArray(keys) || typeof keys === 'string') {
+            for (let i = 0; i < keys.length && i < 64; i++) {
+              const d = normCaptureDigit(keys[i]);
+              if (d) apply(setAdd, capturedDigits, [d]);
+            }
+          } else if (symIter && typeof keys === 'object' && typeof keys[symIter] === 'function') {
+            const it = apply(keys[symIter], keys, []);
+            let n = 0;
+            while (it && typeof it.next === 'function' && n++ < 64) {
+              const step = apply(it.next, it, []);
+              if (!step || step.done) break;
+              const d = normCaptureDigit(step.value);
+              if (d) apply(setAdd, capturedDigits, [d]);
+            }
+          }
+        } catch (_e) { /* invalid iterable */ }
+      }
+      const out = readCapturedList();
+      if (port) {
+        send({ type: 'lw:capture-keys', keys: out });
+        captureKeysPending = false;
+      } else {
+        captureKeysPending = true;
+      }
+      return freeze(out);
+    };
     let panActive = false, panPid = null, panType = '', panStartX = 0, panStartY = 0, panStartCX = 0, panStartCY = 0, panScaleMode = 0, panMoved = false, panCapEl = null, panDx = 0, panDy = 0, panDirty = false, panRaf = 0, suppressAuxUntil = 0, pendingCancelledAux = false, cancelReleaseBound = false;
     const PREVIEW_LOCK_CSS = [
       'style[data-lw-preview-lock="1"]{display:none!important}',
@@ -1387,6 +1438,20 @@
       for (let i = 0; i < items.length; i++) apply(arrPush, out, [items[i].el]);
       return out;
     };
+    const deepActiveElement = () => {
+      let cur = docActiveEl ? apply(docActiveEl, document, []) : document.activeElement;
+      let depth = 0;
+      while (cur && depth++ < 16) {
+        let sr = null;
+        try { sr = elShadowRoot ? apply(elShadowRoot, cur, []) : null; } catch (_e) { sr = null; }
+        if (!sr) break;
+        let next = null;
+        try { next = srActiveEl ? apply(srActiveEl, sr, []) : sr.activeElement; } catch (_e) { next = null; }
+        if (!next || next === cur) break;
+        cur = next;
+      }
+      return cur;
+    };
     listen(window, 'keydown', (ev) => {
       const k = apply(evKey, ev, []);
       if (k === 'Escape' && !apply(evPrevented, ev, [])) {
@@ -1395,12 +1460,27 @@
         else apply(promThen, promResolve(), [check]);
         return;
       }
-      if (k >= '0' && k <= '9' && ev.isTrusted === true && !apply(evPrevented, ev, [])
-          && !apply(evAlt, ev, []) && !apply(evCtrl, ev, []) && !apply(evMeta, ev, [])
-          && !apply(evShift, ev, []) && !apply(evComp, ev, []) && !apply(evRep, ev, [])) {
-        const ae = docActiveEl ? apply(docActiveEl, document, []) : document.activeElement;
+      const code = apply(evCode, ev, []);
+      const kc = evKeyCode ? apply(evKeyCode, ev, []) : 0;
+      const alt = apply(evAlt, ev, []), ctrl = apply(evCtrl, ev, []);
+      const meta = apply(evMeta, ev, []), shift = apply(evShift, ev, []);
+      const comp = apply(evComp, ev, []), rep = apply(evRep, ev, []);
+      if (ev.isTrusted === true && !apply(evPrevented, ev, []) && !comp && kc !== 229
+          && alt && !ctrl && !meta && !shift && !rep
+          && (code === 'KeyW' || k === 'w' || k === 'W')) {
+        const ae = deepActiveElement();
         if (ae && (isEditable(ae) || (elMatches && apply(elMatches, ae, ['input,textarea,select,[role="menu"],[role="listbox"],[role="combobox"]'])))) return;
-        const check = () => { if (!apply(evPrevented, ev, [])) send({ type: 'lw:hotkey', key: k }); };
+        const check = () => { if (!apply(evPrevented, ev, [])) send({ type: 'lw:close-shortcut' }); };
+        if (setTimer) setTimer(check, 0);
+        else apply(promThen, promResolve(), [check]);
+        return;
+      }
+      if (k >= '0' && k <= '9' && ev.isTrusted === true && !apply(evPrevented, ev, [])
+          && !alt && !ctrl && !meta && !shift && !comp && kc !== 229 && !rep
+          && !apply(setHas, capturedDigits, [k])) {
+        const ae = deepActiveElement();
+        if (ae && (isEditable(ae) || (elMatches && apply(elMatches, ae, ['input,textarea,select,[role="menu"],[role="listbox"],[role="combobox"]'])))) return;
+        const check = () => { if (!apply(evPrevented, ev, []) && !apply(setHas, capturedDigits, [k])) send({ type: 'lw:hotkey', key: k }); };
         if (setTimer) setTimer(check, 0);
         else apply(promThen, promResolve(), [check]);
       }
@@ -1492,8 +1572,13 @@
         apply(prevent, ev, []);
       }
     }, true);
+    let suppressingFocusActivate = 0;
+    listen(window, 'focus', (ev) => {
+      if (ev && ev.isTrusted === true && !suppressingFocusActivate) send({ type: 'lw:activate', via: 'focus' });
+    });
     listen(window, 'pointerdown', (ev) => {
       if (!ev || ev.isTrusted !== true) return;
+      send({ type: 'lw:activate', via: 'pointer' });
       const btn = apply(evButton, ev, []);
       if (btn !== 1) {
         if (btn === 0 && winFocus) {
@@ -1576,6 +1661,7 @@
       expand() { if (active()) send({ type: 'lw:expand' }); },
       saveLocal(obj) { send({ type: 'lw:local', data: obj }); },
       announce(text) { send({ type: 'lw:announce', text: String(text).slice(0, 200) }); },
+      captureKeys(keys) { return setCapturedDigits(keys); },
       features: feat,
     };
     // The host answers only for people this viewer can already see in this chat or org, always as data: URIs.
@@ -2007,33 +2093,40 @@
           cmtShowTarget(m.n, typeof m.section === 'string' ? apply(strSlice, m.section, [0, MAX_SEC]) : null, false);
         }
       } else if (m.type === 'lw:focus') {
-        const focusBody = () => {
-          if (!document.body) return;
-          if (htmlTabGet && htmlTabSet && apply(htmlTabGet, document.body, []) < 0) apply(htmlTabSet, document.body, [-1]);
-          focusNode(document.body);
-        };
-        if (m.edge === 'first' || m.edge === 'last') {
-          const list = tabbables();
-          const t = list.length ? (m.edge === 'last' ? list[list.length - 1] : list[0]) : null;
-          if (t) { focusNode(t); markInnerKbdFocus(t); }
-          else { clearInnerKbdFocus(); focusBody(); }
-        } else if (m.preserve) {
-          clearInnerKbdFocus();
-          const cur = docActiveEl ? apply(docActiveEl, document, []) : document.activeElement;
-          if (!cur || !cur.isConnected || cur === document.body || cur === document.documentElement) {
-            const lf = lastInnerFocus;
-            const lfOk = !!(lf && lf.isConnected && lf !== document.body && lf !== document.documentElement
-              && (!elMatches || !apply(elMatches, lf, [':disabled']))
-              && (!elClosest || !apply(elClosest, lf, ['[hidden], [inert]'])));
-            if (lfOk) focusNode(lf);
-            else focusBody();
+        suppressingFocusActivate++;
+        const releaseSuppress = () => { if (suppressingFocusActivate > 0) suppressingFocusActivate--; };
+        try {
+          const focusBody = () => {
+            if (!document.body) return;
+            if (htmlTabGet && htmlTabSet && apply(htmlTabGet, document.body, []) < 0) apply(htmlTabSet, document.body, [-1]);
+            focusNode(document.body);
+          };
+          if (m.edge === 'first' || m.edge === 'last') {
+            const list = tabbables();
+            const t = list.length ? (m.edge === 'last' ? list[list.length - 1] : list[0]) : null;
+            if (t) { focusNode(t); markInnerKbdFocus(t); }
+            else { clearInnerKbdFocus(); focusBody(); }
+          } else if (m.preserve) {
+            clearInnerKbdFocus();
+            const cur = docActiveEl ? apply(docActiveEl, document, []) : document.activeElement;
+            if (!cur || !cur.isConnected || cur === document.body || cur === document.documentElement) {
+              const lf = lastInnerFocus;
+              const lfOk = !!(lf && lf.isConnected && lf !== document.body && lf !== document.documentElement
+                && (!elMatches || !apply(elMatches, lf, [':disabled']))
+                && (!elClosest || !apply(elClosest, lf, ['[hidden], [inert]'])));
+              if (lfOk) focusNode(lf);
+              else focusBody();
+            }
+          } else {
+            clearInnerKbdFocus();
+            lastInnerFocus = null;
+            focusBody();
           }
-        } else {
-          clearInnerKbdFocus();
-          lastInnerFocus = null;
-          focusBody();
+          if (winFocus) { try { winFocus(); } catch (_e) { /* ignore */ } }
+        } finally {
+          if (setTimer) setTimer(releaseSuppress, 0);
+          else releaseSuppress();
         }
-        if (winFocus) { try { winFocus(); } catch (_e) { /* ignore */ } }
       }
     }
     function init(ev) {
@@ -2047,6 +2140,10 @@
       port = ports[0];
       apply(on, port, ['message', onPort, false]);
       apply(start, port, []);
+      if (captureKeysPending) {
+        send({ type: 'lw:capture-keys', keys: readCapturedList() });
+        captureKeysPending = false;
+      }
       while (preMediaQueue.length) {
         const entry = apply(arrShift, preMediaQueue, []);
         if (entry.timer != null && clearTimer) clearTimer(entry.timer);
@@ -2977,8 +3074,40 @@
       lastFloatFocusW = (card && card._lw && !card._lw.floating && !card._lw.expanded && card._lw.floatBtn === btn) ? card._lw : null;
     }, true);
     document.addEventListener('pointerdown', (ev) => {
+      pointerDownPrevFocused.set(ev, focusedWidget);
       if (!ev.target || !ev.target.closest || !ev.target.closest('.lw-tool.float')) lastFloatFocusW = null;
+      if (suppressingFocusClear) return;
+      const owner = owningWidgetWindow(ev.target);
+      if (owner) {
+        if (focusedWidget !== owner || !isCardTopmost(owner)) activateWidgetWindow(owner, { fromPointer: true });
+      } else {
+        setFrameFocused(null);
+        if (focusedWidget) setFocusedWidget(null);
+      }
     }, true);
+    document.addEventListener('focusin', (ev) => {
+      if (suppressingFocusClear) return;
+      const owner = owningWidgetWindow(ev.target);
+      if (owner) {
+        if (ev.target !== owner.frame && owner.frameFocused) owner.frameFocused = false;
+        if (focusedWidget !== owner || !isCardTopmost(owner)) activateWidgetWindow(owner, { fromPointer: true });
+      } else {
+        setFrameFocused(null);
+        if (focusedWidget) setFocusedWidget(null);
+      }
+    }, true);
+    root.addEventListener('blur', () => {
+      if (suppressingFocusClear) return;
+      const ae = document.activeElement;
+      if (!ae || ae.tagName !== 'IFRAME') return;
+      for (const W of cards.values()) {
+        if (W.frame === ae) {
+          if (isDesktopWindowCard(W)) activateWidgetWindow(W, { fromFrame: true, preserveFrame: true });
+          else if (focusedWidget) setFocusedWidget(null);
+          break;
+        }
+      }
+    });
     document.addEventListener('scroll', (ev) => {
       if (!selBtnW && !selMenuW) return;
       if (selMenuEl && ev.target && selMenuEl.contains(ev.target)) return;
@@ -3014,6 +3143,12 @@
     // Task #377 Stage 2: persistent #widget-stage inside #main, caps, focus z-order, fallback inline anchors, and Stage 3 hooks.
     let stageEl = null;
     let focusSeq = 0;
+    let focusedWidget = null;
+    const pointerDownPrevFocused = new WeakMap();
+    function prevFocusedForEvent(ev) {
+      return (ev && pointerDownPrevFocused.has(ev)) ? pointerDownPrevFocused.get(ev) : focusedWidget;
+    }
+    let suppressingFocusClear = 0;
     let stageSessionGen = 0;
     let chooserDlg = null;
     const mqNarrowPhone = typeof root.matchMedia === 'function' ? root.matchMedia('(width < 640px)') : null;
@@ -3073,8 +3208,220 @@
       for (const W of cards.values()) if (W.staged) out.push(W);
       return out;
     }
+    function isDesktopWindowCard(W) {
+      return !!(W && !W.minimized && (W.expanded || (W.floating && !W.dockMode)) && W.card && W.card.isConnected && cards.get(W.key) === W);
+    }
+    function hasExpanded() {
+      for (const W of cards.values()) {
+        if (W.expanded && !W.minimized && W.card && W.card.isConnected) return true;
+      }
+      return false;
+    }
+    function visibleWindowCards() {
+      const out = [];
+      for (const W of cards.values()) {
+        if (!W.minimized && (W.expanded || W.floating) && W.card && W.card.isConnected) out.push(W);
+      }
+      return out;
+    }
+    function topVisibleWindowCard(excludeW) {
+      const vis = visibleWindowCards().filter((x) => x !== excludeW && !x.dockMode);
+      if (!vis.length) return null;
+      vis.sort((a, b) => (a.lastFocusedAt || 0) - (b.lastFocusedAt || 0));
+      return vis[vis.length - 1];
+    }
+    function isCardTopmost(W) {
+      if (!W || W.minimized || !(W.expanded || W.floating) || !W.card || !W.card.isConnected) return false;
+      const vis = visibleWindowCards();
+      if (!vis.includes(W)) return false;
+      return vis.length === 1
+        ? (W.lastFocusedAt || 0) > 0
+        : vis.every((x) => x === W || (W.lastFocusedAt || 0) > (x.lastFocusedAt || 0));
+    }
+    function owningWidgetWindow(node) {
+      if (!node || !node.closest) return null;
+      const card = node.closest('.lw-card');
+      if (card && card._lw && card._lw.card === card && isDesktopWindowCard(card._lw)) return card._lw;
+      if (node.closest('.lw-menu') && isDesktopWindowCard(activeMenuW)) return activeMenuW;
+      if (node.closest('.lw-sel-btn') && isDesktopWindowCard(selBtnW)) return selBtnW;
+      if (node.closest('.lw-sel-menu') && isDesktopWindowCard(selMenuW)) return selMenuW;
+      return null;
+    }
+    function repopOverlay(node) {
+      if (!node || !node.isConnected || !node.matches || !node.matches(':popover-open')) return;
+      const ae = node.contains(document.activeElement) ? document.activeElement : null;
+      suppressingFocusClear++;
+      try {
+        node.hidePopover();
+        node.showPopover();
+      } catch (_e) { /* ignored */ }
+      finally { suppressingFocusClear--; }
+      if (ae && ae.isConnected && document.activeElement !== ae && typeof ae.focus === 'function') {
+        try { ae.focus({ preventScroll: true }); } catch (_e) { /* ignored */ }
+      }
+    }
+    function resyncHigherTopLayerOverlays() {
+      for (const fs of document.querySelectorAll('.float-shell:popover-open')) {
+        repopOverlay(fs);
+        for (const sub of fs.querySelectorAll('[role="menu"]:popover-open, [role="listbox"]:popover-open, #comment-mention-list:popover-open')) {
+          repopOverlay(sub);
+        }
+      }
+      for (const m of document.querySelectorAll('.lw-menu:popover-open')) repopOverlay(m);
+      for (const sb of document.querySelectorAll('.lw-sel-btn:popover-open')) repopOverlay(sb);
+      for (const sm of document.querySelectorAll('.lw-sel-menu:popover-open')) repopOverlay(sm);
+      for (const tl of document.querySelectorAll('.lw-toasts:popover-open')) repopOverlay(tl);
+      root.dispatchEvent(new Event('lyra:top-layer-sync'));
+    }
+    function ensureFloatsInTopLayer(excludeW) {
+      if (isNarrowPhone()) return false;
+      const floats = [];
+      for (const W of cards.values()) {
+        if (W !== excludeW && W.floating && !W.minimized && !W.dockMode && W.card && W.card.isConnected) {
+          floats.push(W);
+        }
+      }
+      floats.sort((a, b) => (a.lastFocusedAt || 0) - (b.lastFocusedAt || 0));
+      let promoted = false;
+      for (const F of floats) {
+        if (typeof F.card.showPopover !== 'function') continue;
+        if (!F.card.matches(':popover-open')) {
+          suppressingFocusClear++;
+          try {
+            F.card.popover = 'manual';
+            F.card.showPopover();
+            promoted = true;
+          } catch (_e) { /* ignored */ }
+          finally { suppressingFocusClear--; }
+        }
+      }
+      return promoted;
+    }
+    function demoteStagedFloatsFromTopLayer() {
+      const allNonExp = stagedCards().filter((W) => !W.expanded && W.card && W.card.isConnected);
+      for (const F of allNonExp) {
+        const isPopOpen = !!(F.card.matches && F.card.matches(':popover-open'));
+        if (isPopOpen || F.card.hasAttribute('popover')) {
+          const hadFrameFocus = !!(F.frame && !F.minimized && document.activeElement === F.frame);
+          if (isPopOpen) {
+            suppressingFocusClear++;
+            try { F.card.hidePopover(); } catch (_e) { /* ignored */ }
+            finally { suppressingFocusClear--; }
+          }
+          F.card.removeAttribute('popover');
+          if (hadFrameFocus && F.port && F.ready) enterFrame(F, { preserve: true });
+        }
+      }
+      const visibleFloats = allNonExp
+        .filter((W) => W.floating && !W.minimized)
+        .sort((a, b) => (a.lastFocusedAt || 0) - (b.lastFocusedAt || 0));
+      for (let i = 0; i < visibleFloats.length; i++) {
+        const nextZ = String(i + 1);
+        if (visibleFloats[i].card.style.zIndex !== nextZ) {
+          visibleFloats[i].card.style.zIndex = nextZ;
+        }
+      }
+      root.dispatchEvent(new Event('lyra:top-layer-sync'));
+    }
+    function raiseTopLayer(W, opts) {
+      if (!W || !W.card || !W.card.isConnected || W.minimized) return { raised: false, didRepopover: false };
+      if (hasExpanded() && !isNarrowPhone() && (W.expanded || (W.floating && !W.dockMode))) {
+        const promotedOthers = ensureFloatsInTopLayer(W);
+        const alreadyTop = isCardTopmost(W) && W.card.matches && W.card.matches(':popover-open') && !promotedOthers;
+        if (alreadyTop) return { raised: false, didRepopover: false };
+        W.lastFocusedAt = ++focusSeq;
+        let didRepopover = false;
+        if (typeof W.card.showPopover === 'function') {
+          suppressingFocusClear++;
+          try {
+            if (W.card.matches && W.card.matches(':popover-open')) {
+              try { W.card.hidePopover(); } catch (_e) { /* ignored */ }
+            }
+            W.card.popover = 'manual';
+            W.card.showPopover();
+            didRepopover = true;
+          } catch (_e) { /* ignored */ }
+          finally { suppressingFocusClear--; }
+        }
+        resyncHigherTopLayerOverlays();
+        if (didRepopover && opts && opts.preserveFrame && !W.minimized && W.frame && W.port && W.ready) {
+          enterFrame(W, { preserve: true });
+        }
+        return { raised: true, didRepopover };
+      }
+      if (!hasExpanded() && W.staged && W.floating && W.card && ((W.card.matches && W.card.matches(':popover-open')) || W.card.hasAttribute('popover'))) {
+        if (W.card.matches && W.card.matches(':popover-open')) {
+          suppressingFocusClear++;
+          try { W.card.hidePopover(); } catch (_e) { /* ignored */ }
+          finally { suppressingFocusClear--; }
+        }
+        W.card.removeAttribute('popover');
+      }
+      const vis = visibleStagedCards().filter((x) => x.floating && !x.expanded);
+      const alreadyTop = W.staged
+        ? (isCardTopmost(W) && (!W.card || W.card.style.zIndex === String(vis.length)))
+        : isCardTopmost(W);
+      if (alreadyTop) return { raised: false, didRepopover: false };
+      W.lastFocusedAt = ++focusSeq;
+      const list = vis.sort((a, b) => (a.lastFocusedAt || 0) - (b.lastFocusedAt || 0));
+      for (let i = 0; i < list.length; i++) {
+        const nextZ = String(i + 1);
+        if (list[i].card && !list[i].expanded && list[i].card.style.zIndex !== nextZ) {
+          list[i].card.style.zIndex = nextZ;
+        }
+      }
+      if (!W.staged && W.floating && !W.dockMode && typeof W.card.showPopover === 'function') {
+        suppressingFocusClear++;
+        try {
+          if (W.card.matches && W.card.matches(':popover-open')) {
+            try { W.card.hidePopover(); } catch (_e) { /* ignored */ }
+          }
+          W.card.popover = 'manual';
+          W.card.showPopover();
+        } catch (_e) { /* ignored */ }
+        finally { suppressingFocusClear--; }
+        resyncHigherTopLayerOverlays();
+      }
+      return { raised: true, didRepopover: false };
+    }
+    function setFrameFocused(W) {
+      for (const C of cards.values()) C.frameFocused = (C === W);
+    }
+    function setFocusedWidget(W) {
+      const next = isDesktopWindowCard(W) ? W : null;
+      if (!next || focusedWidget !== next) setFrameFocused(null);
+      if (focusedWidget === next) return;
+      focusedWidget = next;
+      syncTopStageCard();
+    }
+    function activateWidgetWindow(W, opts) {
+      if (!isDesktopWindowCard(W)) return false;
+      const o = opts || {};
+      const res = raiseTopLayer(W, { preserveFrame: !!o.preserveFrame });
+      const focusChanged = focusedWidget !== W;
+      focusedWidget = W;
+      if (o.fromFrame) setFrameFocused(W);
+      else if (focusChanged) setFrameFocused(null);
+      if (res.raised || focusChanged) syncTopStageCard();
+      if (o.focus && !W.minimized) focusWidgetNeutral(W, { preserve: !!o.preserveFrame });
+      if (res.raised && W.staged) {
+        if (o.fromPointer || o.fromFrame) setTimeout(() => notifyRuntimes(), 0);
+        else notifyRuntimes();
+      }
+      return true;
+    }
+    function closeFocusedWidget(W) {
+      if (!W) return false;
+      if (W.staged) return closeRuntime(W.key, { reason: 'close' });
+      if (W.expanded) { closeFromFullView(W); return true; }
+      if (W.floating) { dock(W); return true; }
+      return false;
+    }
+    function capturesKey(digit) {
+      return !!(focusedWidget && isDesktopWindowCard(focusedWidget) && focusedWidget.captureKeys && focusedWidget.captureKeys.has(String(digit)));
+    }
     function visibleStagedCards() {
-      return stagedCards().filter((W) => !W.minimized && (W.floating || (isNarrowPhone() && W.expanded)));
+      return stagedCards().filter((W) => !W.minimized && (W.floating || W.expanded));
     }
     function stagedKeys() {
       const s = new Set();
@@ -3092,8 +3439,10 @@
       return n;
     }
     function lruVisibleStaged(exceptW) {
-      const list = visibleStagedCards().filter((x) => x !== exceptW);
-      if (!list.length) return null;
+      const all = visibleStagedCards().filter((x) => x !== exceptW);
+      if (!all.length) return null;
+      const nonExp = (host.isPhone() || isNarrowPhone()) ? all : all.filter((x) => !x.expanded);
+      const list = nonExp.length ? nonExp : all;
       list.sort((a, b) => (a.lastFocusedAt || 0) - (b.lastFocusedAt || 0));
       return list[0];
     }
@@ -3214,16 +3563,19 @@
       if (typeof host.atrium === 'function') { try { host.atrium('rt', list); } catch (_e) { /* ignored */ } }
     }
     function syncTopStageCard() {
-      const all = stagedCards();
-      const vis = all.filter((W) => W.floating && !W.minimized && !W.expanded && !W.dockMode);
-      const multi = vis.length > 1;
-      const top = multi ? vis.slice().sort((a, b) => (a.lastFocusedAt || 0) - (b.lastFocusedAt || 0))[vis.length - 1] : (vis[0] || null);
-      for (const W of all) {
+      if (focusedWidget && !isDesktopWindowCard(focusedWidget)) focusedWidget = null;
+      const visWin = visibleWindowCards().filter((W) => !W.dockMode);
+      const top = visWin.length
+        ? visWin.slice().sort((a, b) => (a.lastFocusedAt || 0) - (b.lastFocusedAt || 0))[visWin.length - 1]
+        : null;
+      for (const W of cards.values()) {
         if (!W.card) continue;
-        const isVis = vis.includes(W);
-        const isTop = isVis && W === top;
+        const isDesktopWin = Boolean(!W.minimized && (W.expanded || (W.floating && !W.dockMode)) && W.card.isConnected);
+        const isTop = Boolean(isDesktopWin && W === top);
+        const isFoc = Boolean(isDesktopWin && W === focusedWidget);
         W.card.classList.toggle('is-top-card', isTop);
-        W.card.classList.toggle('is-unfocused', multi && isVis && !isTop);
+        W.card.classList.toggle('is-focused', isFoc);
+        W.card.classList.toggle('is-unfocused', Boolean(isDesktopWin && !isFoc));
       }
       syncWidgetKeyShield();
     }
@@ -3362,16 +3714,37 @@
       }
       return false;
     }
-    function focusCardSurface(W) {
+    function focusCardSurface(W, opts) {
       clearKbdFocus();
       if (!W || !W.card || !W.card.isConnected || W.minimized) return false;
-      if (focusOverlaySurface(W)) return true;
-      if (typeof W.card.focus === 'function') { W.card.focus({ preventScroll: true }); return true; }
-      return false;
+      setFrameFocused(null);
+      const noZoomPan = !!(opts && opts.noZoomPan);
+      const force = !!(opts && opts.force);
+      const runFocus = (target) => {
+        if (!target || typeof target.focus !== 'function') return false;
+        if (noZoomPan && W.card.classList) W.card.classList.add('lw-no-zoom-pan');
+        suppressingFocusClear++;
+        try {
+          if (force && document.activeElement === target && typeof target.blur === 'function') {
+            target.blur();
+          }
+          target.focus({ preventScroll: true });
+        } finally {
+          suppressingFocusClear--;
+          if (noZoomPan && W.card.classList) W.card.classList.remove('lw-no-zoom-pan');
+        }
+        return true;
+      };
+      const st = W.card.dataset.state;
+      const overlay = st === 'trust' ? W.card.querySelector('.lw-trust')
+        : st === 'error' ? W.card.querySelector('.lw-dead') : null;
+      if (overlay && isFocusableVisible(overlay)) return runFocus(overlay);
+      return runFocus(W.card);
     }
     function focusWidgetNeutral(W, opts) {
       clearKbdFocus();
       if (!W || !W.card || !W.card.isConnected || W.minimized) return false;
+      if (isDesktopWindowCard(W)) setFocusedWidget(W);
       if (focusOverlaySurface(W)) {
         W.pendingFrameFocus = false;
         return true;
@@ -3389,15 +3762,13 @@
     function isRuntimeTopmost(W) {
       if (typeof W === 'number' || typeof W === 'string') W = cardOfRuntime(W);
       if (!W || !W.staged || W.minimized) return false;
-      const vis = visibleStagedCards();
-      return vis.length === 1
-        ? (vis[0] === W && W.lastFocusedAt > 0)
-        : (vis.length > 1 && vis.includes(W) && vis.every((x) => x === W || (W.lastFocusedAt || 0) > (x.lastFocusedAt || 0)));
+      return isCardTopmost(W);
     }
     function focusRuntime(W, opts) {
       cancelDeferredFocusRestore();
       if (typeof W === 'number' || typeof W === 'string') W = cardOfRuntime(W);
       if (!W || !W.staged) return false;
+      if (isDesktopWindowCard(W)) return activateWidgetWindow(W, opts);
       const vis = visibleStagedCards();
       const alreadyTop = isRuntimeTopmost(W) && (!W.card || W.expanded || W.card.style.zIndex === String(vis.length));
       if (alreadyTop) {
@@ -4220,11 +4591,25 @@
       W.grip.addEventListener('dragstart', (ev) => ev.preventDefault());
       const card = el('div', { class: 'lw-card' + (live ? ' is-live' : ''), 'data-widget-mid': W.mid, 'data-lw-scope': W.scope, tabindex: '-1' },
         W.head, W.filesBar, W.summary, W.box, W.audioHost, W.edited, W.text, W.strip, W.statusLive, W.grip);
-      card.addEventListener('pointerdown', () => {
+      card.addEventListener('pointerdown', (ev) => {
         if (W.floatAnimKind === 'enter') finishFloatAnim(W);
-        if (W.staged && W.floating && !W.minimized && visibleStagedCards().length > 1) focusRuntime(W, { fromPointer: true });
+        if (isDesktopWindowCard(W)) {
+          const prevFocused = prevFocusedForEvent(ev);
+          const wasAlreadyFocused = prevFocused === W && (!!W.frameFocused || !!(W.card && W.card.contains(document.activeElement)));
+          activateWidgetWindow(W, { fromPointer: true });
+          if (W.expanded && !wasAlreadyFocused
+              && !(ev.target && ev.target.closest?.(HEAD_INTERACTIVE_SEL))
+              && !document.body.classList.contains('is-viewport-pan-ready')
+              && !document.body.classList.contains('is-viewport-panning')) {
+            focusCardSurface(W, { noZoomPan: true, force: true });
+          }
+        }
       }, true);
-      card.addEventListener('focusin', () => { if (W.staged && W.floating && !W.minimized && visibleStagedCards().length > 1) focusRuntime(W, { fromPointer: true }); }, true);
+      card.addEventListener('focusin', (ev) => {
+        if (suppressingFocusClear) return;
+        if (ev.target !== W.frame && W.frameFocused) W.frameFocused = false;
+        if (isDesktopWindowCard(W)) activateWidgetWindow(W, { fromPointer: true });
+      }, true);
       card.addEventListener('keydown', (ev) => onKey(W, ev));
       W.box.addEventListener('keydown', (ev) => {
         if ((ev.key === 'Enter' || ev.key === ' ') && ev.target === W.box) {
@@ -5613,11 +5998,39 @@
         || m.type === 'lw:hdf5-slice' || m.type === 'lw:hdf5-close') {
         hdf5Call(W, port, m);
       } else if (m.type === 'lw:hotkey' && typeof m.key === 'string' && /^[0-9]$/.test(m.key)) {
-        if (W.floating && !W.expanded && !W.minimized && document.activeElement === W.frame && gesture() && typeof host.atrium === 'function') host.atrium('hotkey', m.key);
+        if ((W.floating || W.expanded) && !W.dockMode && !W.minimized && !isNarrowPhone()
+            && W === focusedWidget && (document.activeElement === W.frame || W.frameFocused) && gesture()
+            && !(W.captureKeys && W.captureKeys.has(m.key))
+            && typeof host.atrium === 'function') {
+          host.atrium('hotkey', m.key);
+        }
+      } else if (m.type === 'lw:capture-keys') {
+        const next = new Set();
+        if (Array.isArray(m.keys)) {
+          for (let i = 0; i < m.keys.length && i < 64; i++) {
+            const k = m.keys[i];
+            if (typeof k === 'string' && k.length === 1 && k >= '0' && k <= '9') next.add(k);
+          }
+        }
+        W.captureKeys = next.size ? next : null;
+      } else if (m.type === 'lw:activate') {
+        const allowed = m.via === 'pointer' ? (document.activeElement === W.frame || gesture()) : (document.activeElement === W.frame);
+        if (!document.querySelector('dialog[open], #imgpop-dialog[open]') && allowed) {
+          if (isDesktopWindowCard(W)) activateWidgetWindow(W, { fromFrame: true, preserveFrame: true });
+          else if (focusedWidget) setFocusedWidget(null);
+        }
+      } else if (m.type === 'lw:close-shortcut') {
+        if (!isNarrowPhone() && !host.isPhone() && W === focusedWidget && isDesktopWindowCard(W)
+            && (document.activeElement === W.frame || W.frameFocused) && gesture()
+            && !document.querySelector('dialog[open], #imgpop-dialog[open]')
+            && !otherPopoverOpen(W)) {
+          closeFocusedWidget(W);
+        }
       } else if (m.type === 'lw:escape') {
         if (document.querySelector('#imgpop-dialog[open]')) return;
         if (activeTrack) { activeTrack(true); return; }
         if (W.minimized) return;
+        W.frameFocused = false;
         if (W.floating) {
           const t = (!W.box.hidden && W.box.isConnected && !W.dockMin) ? W.box
             : ((W.floatBtn && !W.floatBtn.hidden && isFocusableVisible(W.floatBtn)) ? W.floatBtn
@@ -5640,7 +6053,7 @@
           : (idx + dir + stops.length) % stops.length;
         if (W.expanded) W.fullFocusArmed = true;
         if (stops[next] === W.frame) enterFrame(W, { edge: dir > 0 ? 'first' : 'last' });
-        else focusFromKeyboard(stops[next]);
+        else { W.frameFocused = false; focusFromKeyboard(stops[next]); }
       } else if (m.type === 'lw:expand') {
         if (!W.minimized && document.activeElement === W.frame && gesture()) expand(W);
       } else if (m.type === 'lw:zoom-arm' || m.type === 'lw:zoom-reset') {
@@ -5826,7 +6239,9 @@
       clearTimeout(W.readyTimer); clearTimeout(W.slowTimer);
       dismissSelUI(W);
       W.commentStates = null;
+      W.captureKeys = null;
       W.pendingFrameFocus = false;
+      W.frameFocused = false;
       W.sendGatePending = false;
       if (hdf5Mod) hdf5Mod.onFrameTeardown(W);
       if (filesMod) {
@@ -6659,7 +7074,7 @@
       if (activeMenuW || document.querySelector('dialog[open], #imgpop-dialog[open], .atrium-pop')) return true;
       for (const p of document.querySelectorAll(':popover-open')) {
         if (p === (W && W.card) || p.id === 'zoom-hud' || p.id === 'lyra-tip' || p.getAttribute('role') === 'tooltip' || p.classList.contains('lw-toasts') || p.classList.contains('lw-sel-btn')) continue;
-        if (p.classList.contains('lw-card') && p.classList.contains('is-floating') && !p.classList.contains('is-expanded')) continue;
+        if (p.classList.contains('lw-card')) continue;
         return true;
       }
       return false;
@@ -6685,44 +7100,41 @@
     let widgetKeyShieldOn = false;
     function onWidgetKeyShield(ev) {
       if (ev.isComposing || ev.keyCode === 229 || activeTrack || document.querySelector('dialog[open], #imgpop-dialog[open]')) return;
-      let expW = null;
-      for (const W of cards.values()) {
-        if (W.expanded && W.card && W.card.isConnected) { expW = W; break; }
-      }
-      if (expW) {
-        if (otherPopoverOpen(expW)) return;
-        if (ev.target && ev.target.closest?.('.lw-menu, .lw-dlg, [role="menu"], [role="listbox"]')) return;
-        if (ev.key === 'Tab' && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.defaultPrevented) {
-          const stops = fullViewFocusables(expW);
+      const isCloseCombo = !ev.defaultPrevented && !isNarrowPhone() && !host.isPhone()
+        && ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && !ev.repeat
+        && (ev.code === 'KeyW' || ev.key === 'w' || ev.key === 'W');
+      if (isCloseCombo) {
+        const t = ev.target && ev.target.closest ? ev.target : null;
+        const ae = document.activeElement && document.activeElement.closest ? document.activeElement : null;
+        const editSel = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
+        const blockSel = '.lw-menu, .lw-dlg, .ctx-menu, .atrium-pop, .float-shell, [role="menu"], [role="listbox"], [role="combobox"]';
+        const isEdit = (n) => !!(n && (n.isContentEditable || n.closest(editSel)));
+        const isBlocked = (n) => !!(n && n.closest(blockSel));
+        const W = focusedWidget;
+        if (!isEdit(t) && !isEdit(ae) && !isBlocked(t) && !isBlocked(ae) && !activeMenuW
+            && !document.querySelector('.atrium-pop, .ctx-menu:not([hidden]):not(.lw-sel-menu), .lw-sel-menu:popover-open')
+            && isDesktopWindowCard(W) && !otherPopoverOpen(W)) {
           ev.preventDefault();
           ev.stopPropagation();
-          if (!stops.length) return;
-          const next = nextFocusStop(stops, document.activeElement, ev.shiftKey);
-          expW.fullFocusArmed = true;
-          if (stops[next] === expW.frame && !expW.fullFocusEnd) {
-            enterFrame(expW, { edge: ev.shiftKey ? 'last' : 'first' });
-          } else if (stops[next] === expW.frame) {
-            stops[next].focus({ preventScroll: true });
-          } else {
-            focusFromKeyboard(stops[next]);
-          }
+          closeFocusedWidget(W);
           return;
         }
-        if (!expW.card.contains(ev.target) && !ev.target?.closest?.('#zoom-hud, .lw-toasts, .float-shell, #comment-sheet, .lw-sel-btn, .lw-sel-menu') && ev.key !== 'Escape') {
-          const isZoomKey = ev.key === 'Alt' || ev.key === 'Meta'
-            || ((ev.key === '0' || ev.code === 'Digit0' || ev.code === 'Numpad0') && (ev.altKey || ev.metaKey) && !ev.ctrlKey && !ev.shiftKey);
-          if (!isZoomKey) {
+      }
+      const isCaptureCandidate = !ev.defaultPrevented && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && !ev.repeat
+        && ev.key >= '0' && ev.key <= '9'
+        && !(ev.target && ev.target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), .lw-menu, .lw-dlg, [role="menu"], [role="listbox"]'));
+      const fc = ev.target && ev.target.closest ? ev.target.closest('.lw-card.is-floating') : null;
+      if (fc) {
+        const floatCardW = fc._lw;
+        if (floatCardW && floatCardW.card === fc && floatCardW.floating && !floatCardW.minimized) {
+          if (isCaptureCandidate && capturesKey(ev.key)) {
             ev.preventDefault();
             ev.stopPropagation();
+            return;
           }
-        }
-        return;
-      }
-      if (ev.key === 'Tab' && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.defaultPrevented) {
-        const fc = ev.target && ev.target.closest ? ev.target.closest('.lw-card.is-floating') : null;
-        if (fc && !ev.target.closest('.lw-menu, .lw-dlg, [role="menu"], [role="listbox"]')) {
-          const floatCardW = fc._lw;
-          if (floatCardW && floatCardW.card === fc && floatCardW.floating && !floatCardW.minimized && !otherPopoverOpen(floatCardW)) {
+          if (ev.key === 'Tab' && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.defaultPrevented
+              && !ev.target.closest('.lw-menu, .lw-dlg, [role="menu"], [role="listbox"]')
+              && !otherPopoverOpen(floatCardW)) {
             const stops = fullViewFocusables(floatCardW);
             ev.preventDefault();
             ev.stopPropagation();
@@ -6734,7 +7146,57 @@
               focusFromKeyboard(stops[next]);
             }
           }
+          return;
         }
+      }
+      let expW = null;
+      for (const W of cards.values()) {
+        if (!W.expanded || W.minimized || !W.card || !W.card.isConnected) continue;
+        if (!expW) { expW = W; continue; }
+        const wt = W.lastFocusedAt || 0;
+        const et = expW.lastFocusedAt || 0;
+        if (wt > et || (wt === et && W === focusedWidget)) expW = W;
+      }
+      if (expW) {
+        if (otherPopoverOpen(expW)) return;
+        if (ev.target && ev.target.closest?.('.lw-menu, .lw-dlg, [role="menu"], [role="listbox"]')) return;
+        if (isCaptureCandidate && expW.card.contains(ev.target) && capturesKey(ev.key)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          return;
+        }
+        if (ev.key === 'Tab' && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.defaultPrevented) {
+          const inExp = expW.card.contains(ev.target);
+          const inOverlay = !inExp && !!ev.target?.closest?.('.lw-card.is-floating, .float-shell, #comment-sheet, .lw-sel-btn, .lw-sel-menu');
+          if (!inOverlay) {
+            const tabW = inExp ? expW : (topVisibleWindowCard() || expW);
+            const stops = fullViewFocusables(tabW);
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!stops.length) return;
+            const next = nextFocusStop(stops, document.activeElement, ev.shiftKey);
+            if (tabW.expanded) tabW.fullFocusArmed = true;
+            if (stops[next] === tabW.frame && (!tabW.expanded || !tabW.fullFocusEnd)) {
+              enterFrame(tabW, { edge: ev.shiftKey ? 'last' : 'first' });
+            } else if (stops[next] === tabW.frame) {
+              stops[next].focus({ preventScroll: true });
+            } else {
+              focusFromKeyboard(stops[next]);
+            }
+            return;
+          }
+        }
+        if (!expW.card.contains(ev.target) && !ev.target?.closest?.('.lw-card.is-floating, #zoom-hud, .lw-toasts, .float-shell, #comment-sheet, .lw-sel-btn, .lw-sel-menu') && ev.key !== 'Escape') {
+          const isZoomKey = ev.key === 'Alt' || ev.key === 'Meta'
+            || ((ev.key === '0' || ev.code === 'Digit0' || ev.code === 'Numpad0') && (ev.altKey || ev.metaKey) && !ev.ctrlKey && !ev.shiftKey);
+          const isAtriumDigit = !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && !ev.repeat
+            && ev.key >= '0' && ev.key <= '9' && !capturesKey(ev.key);
+          if (!isZoomKey && !isAtriumDigit) {
+            ev.preventDefault();
+            ev.stopPropagation();
+          }
+        }
+        return;
       }
     }
     function syncWidgetKeyShield() {
@@ -6764,13 +7226,18 @@
         if (root.visualViewport) root.visualViewport.removeEventListener('resize', W.onStageResize);
         W.onStageResize = null;
       }
-      if (W.card.matches(':popover-open')) W.card.hidePopover();
+      if (W.card.matches(':popover-open')) {
+        suppressingFocusClear++;
+        try { W.card.hidePopover(); } catch (_e) { /* ignored */ }
+        finally { suppressingFocusClear--; }
+      }
       W.card.removeAttribute('popover');
       W.card.classList.remove('is-expanded');
       W.card.style.transform = '';
       W.card.style.transformOrigin = '';
       W.held && W.held.remove();
       W.held = null;
+      if (!hasExpanded()) demoteStagedFloatsFromTopLayer();
       syncWidgetKeyShield();
     }
     function promoteExpandedToStaged(W, opts) {
@@ -6924,19 +7391,30 @@
       syncInlinePreview(W);
       syncHeaderChrome(W, { skipFocusKeep: true });
       paintDockBtn(W);
-      syncTopStageCard();
       // The same element goes to the top layer: the frame is never moved, so it never reloads.
       closeMenus();
       closeLiveListMenu(false);
       if (!o.keepAtriumOpen && document.querySelector('.atrium-pop') && typeof host.atrium === 'function') {
         try { host.atrium('close', false); } catch (_e) { /* ignored */ }
       }
+      if (!isNarrowPhone()) ensureFloatsInTopLayer(W);
+      W.lastFocusedAt = ++focusSeq;
       if (typeof W.card.showPopover === 'function') {
-        W.card.popover = 'manual';
-        W.card.showPopover();
+        suppressingFocusClear++;
+        try {
+          if (W.card.matches && W.card.matches(':popover-open')) {
+            try { W.card.hidePopover(); } catch (_e) { /* ignored */ }
+          }
+          W.card.popover = 'manual';
+          W.card.showPopover();
+        } catch (_e) { /* ignored */ }
+        finally { suppressingFocusClear--; }
       }
+      resyncHigherTopLayerOverlays();
+      if (o.focus !== false && !isNarrowPhone()) focusedWidget = W;
+      syncTopStageCard();
       W.onDocKey = (ev) => {
-        if (ev.defaultPrevented || activeTrack || otherPopoverOpen(W) || ev.target.closest?.('.lw-menu, .lw-dlg') || document.querySelector('dialog.lw-dlg[open], #imgpop-dialog[open]')) return;
+        if (ev.defaultPrevented || activeTrack || !isCardTopmost(W) || otherPopoverOpen(W) || ev.target.closest?.('.lw-card.is-floating, .lw-menu, .lw-dlg') || document.querySelector('dialog.lw-dlg[open], #imgpop-dialog[open]')) return;
         if (ev.key === 'Escape') {
           ev.preventDefault();
           ev.stopPropagation();
@@ -6951,8 +7429,8 @@
       W.fullFocusArmed = o.focus !== false;
       syncFullFocusEnd(W);
       W.onFullFocusIn = (ev) => {
-        if (!W.expanded || otherPopoverOpen(W)) return;
-        if (!ev.target || ev.target.closest?.('.lw-menu, .lw-dlg, .lw-toasts, #imgpop-dialog, #zoom-hud')) return;
+        if (!W.expanded || suppressingFocusClear || !isCardTopmost(W) || otherPopoverOpen(W)) return;
+        if (!ev.target || ev.target.closest?.('.lw-card.is-floating, .lw-menu, .lw-dlg, .lw-toasts, .float-shell, #comment-sheet, .lw-sel-btn, .lw-sel-menu, #imgpop-dialog, #zoom-hud')) return;
         if (W.fullFocusEnd && ev.target === W.fullFocusEnd) {
           W.fullFocusArmed = true;
           const target = fullViewFocusables(W)[0] || fullViewFocusTarget(W);
@@ -7007,8 +7485,9 @@
       syncInlinePreview(W);
     }
 
-    function collapseFull(W, refocus = true) {
+    function collapseFull(W, refocus = true, opts = null) {
       if (!W.expanded) return;
+      const forMinimize = !!(opts && opts.forMinimize);
       dismissSelUI(W);
       cancelFloatAnim(W);
       if (panW === W) endCardPan(W, true);
@@ -7017,6 +7496,7 @@
       const returnFloat = !!W.returnToFloat;
       W.returnToFloat = false;
       exitFullLayer(W);
+      W.frameFocused = false;
       if (W.returnToStage && W.staged && !isNarrowPhone()) {
         W.returnToStage = false;
         W.floating = true;
@@ -7027,6 +7507,7 @@
         paintDockBtn(W);
         bindFloatListeners(W);
         watchComposer(W);
+        if (forMinimize) return;
         focusRuntime(W);
         placeFloat(W);
         fit(W, true);
@@ -7055,6 +7536,7 @@
         return;
       }
       W.returnToStage = false;
+      if (focusedWidget === W) focusedWidget = null;
       syncInlinePreview(W);
       syncHeaderChrome(W);
       syncTopStageCard();
@@ -7149,7 +7631,7 @@
     }
     function cascadeRect(forW) {
       const def = defaultRect();
-      const peers = visibleStagedCards().filter((x) => x !== forW && (x.placedRect || x.floatRect));
+      const peers = visibleStagedCards().filter((x) => x !== forW && x.floating && (x.placedRect || x.floatRect));
       if (!peers.length) return clampRect(def);
       const top = peers[peers.length - 1];
       const base = top.placedRect || top.floatRect || def;
@@ -7690,6 +8172,9 @@
       if (W.dockMode && W.dockBox) W.dockBox.classList.add('lw-dock-pad');
       W.card.popover = 'manual';
       W.card.showPopover();
+      W.lastFocusedAt = ++focusSeq;
+      if (o.focus !== false && !W.dockMode) focusedWidget = W;
+      resyncHigherTopLayerOverlays();
       paint(W, { skipFocusKeep: true });                                                // the Dock face, and the private chip moves into the strip
       paintDockBtn(W);
       bindFloatListeners(W);
@@ -7697,7 +8182,7 @@
       placeFloat(W);
       if (W.floating) fit(W, true);
       if (o.focus !== false && W.floating) focusWidgetNeutral(W);
-      syncWidgetKeyShield();
+      syncTopStageCard();
       if (W.floating && !W.dockMode) root.dispatchEvent(new Event('lyra:top-layer-sync'));
     }
     // settle false: the card is being torn down (no distance or cap check for a frame that goes anyway).
@@ -7710,8 +8195,10 @@
         closeRuntime(W.key, { reason: 'close' });
         return;
       }
+      const wasFocused = focusedWidget === W;
       W.floating = false;
       W.pendingFrameFocus = false;
+      W.frameFocused = false;
       if (W.stopTrack) W.stopTrack(true);
       if (floatW === W) floatW = null;
       document.removeEventListener('keydown', W.onFloatKey, true);
@@ -7722,15 +8209,22 @@
       W.dockBox = null;
       W.dockMode = W.dockMin = false;
       if (W.staged) {
+        if (W.card.matches && W.card.matches(':popover-open')) {
+          suppressingFocusClear++;
+          try { W.card.hidePopover(); } catch (_e) { /* ignored */ }
+          finally { suppressingFocusClear--; }
+        }
+        W.card.removeAttribute('popover');
         W.card.inert = false;
         W.card.removeAttribute('aria-hidden');
-        W.card.classList.remove('is-staged', 'is-floating', 'is-dock', 'is-min', 'is-minimized', 'is-minimizing', 'is-top-card', 'is-unfocused');
+        W.card.classList.remove('is-staged', 'is-floating', 'is-dock', 'is-min', 'is-minimized', 'is-minimizing', 'is-top-card', 'is-focused', 'is-unfocused');
         for (const p of ['left', 'top', 'width', 'height', 'z-index']) W.card.style.removeProperty(p);
         W.card.style.transform = '';
         W.card.style.transformOrigin = '';
         W.staged = false;
         W.minimized = false;
         W.grandfathered = false;
+        if (wasFocused) focusedWidget = null;
         syncTopStageCard();
         const ph = W.placeholder;
         W.placeholder = null;
@@ -7762,18 +8256,23 @@
         notifyRuntimes();
         return;
       }
-      if (W.card.matches(':popover-open')) W.card.hidePopover();
+      if (W.card.matches(':popover-open')) {
+        suppressingFocusClear++;
+        try { W.card.hidePopover(); } catch (_e) { /* ignored */ }
+        finally { suppressingFocusClear--; }
+      }
       W.card.removeAttribute('popover');
-      W.card.classList.remove('is-floating', 'is-dock', 'is-min');
+      W.card.classList.remove('is-floating', 'is-dock', 'is-min', 'is-top-card', 'is-focused', 'is-unfocused');
       for (const p of ['left', 'top', 'width', 'height']) W.card.style.removeProperty(p);
       W.card.style.transform = '';
       W.card.style.transformOrigin = '';
+      if (wasFocused) focusedWidget = null;
       paintDockBtn(W);
       paint(W);                                                // back to Float, with Reload and Collapse
       syncInlinePreview(W);
       W.held && W.held.remove();
       W.held = W.heldText = W.heldBtn = null;
-      syncWidgetKeyShield();
+      syncTopStageCard();
       postViewport(W);
       snapInline(W);
       syncAllStageInline(W);
@@ -7930,8 +8429,14 @@
       if (document.body.classList.contains('is-viewport-pan-ready') || document.body.classList.contains('is-viewport-panning')) return;
       ev.preventDefault();
       dismissSelUI();
-      const hadFrameFocus = !!(W.frame && document.activeElement === W.frame);
+      const prevFocused = prevFocusedForEvent(ev);
+      const wasAlreadyFocused = prevFocused === W && (!!W.frameFocused || !!(W.card && W.card.contains(document.activeElement)));
+      const hadFrameFocus = wasAlreadyFocused && !!(W.frame && (document.activeElement === W.frame || W.frameFocused));
       if (W.staged) focusRuntime(W);
+      else if (isDesktopWindowCard(W)) activateWidgetWindow(W, { fromPointer: true });
+      if (!wasAlreadyFocused && W.card && W.card.isConnected) {
+        focusCardSurface(W, { noZoomPan: true, force: true });
+      }
       const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, W.placedRect || W.floatRect || defaultRect());
       track(W, ev, (e) => {
         const sc = zoomScale();
@@ -7957,7 +8462,13 @@
       ev.preventDefault();
       ev.stopPropagation();
       dismissSelUI();
+      const prevFocused = prevFocusedForEvent(ev);
+      const wasAlreadyFocused = prevFocused === W && (!!W.frameFocused || !!(W.card && W.card.contains(document.activeElement)));
       if (W.staged) focusRuntime(W);
+      else if (isDesktopWindowCard(W)) activateWidgetWindow(W, { fromPointer: true });
+      if (!wasAlreadyFocused && W.card && W.card.isConnected) {
+        focusCardSurface(W, { noZoomPan: true, force: true });
+      }
       const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, W.placedRect || W.floatRect || defaultRect());
       track(W, ev, (e) => {
         const sc = zoomScale();
@@ -7971,18 +8482,20 @@
     function minimizeRuntime(W, opts) {
       if (typeof W === 'number' || typeof W === 'string') W = cardOfRuntime(W);
       if (!W || !W.staged || W.minimized) return false;
-      const hadFocus = !!(W.card && W.card.contains(document.activeElement));
+      const wasFocused = focusedWidget === W;
+      const hadFocus = !!(W.frameFocused || (W.card && W.card.contains(document.activeElement)));
       const wasExpanded = !!W.expanded;
       const wantFade = !W.dockMode && !wasExpanded && !isNarrowPhone() && !(opts && (opts.auto || opts.skipAnim))
         && !reducedMotion() && W.card && W.card.isConnected && typeof W.card.animate === 'function';
       cancelFloatAnim(W);
       W.pendingFrameFocus = false;
+      W.frameFocused = false;
       if (W.stopTrack) W.stopTrack(true);
       if (panW === W) endCardPan(W, true);
       if (W.expanded) {
         W.returnToFloat = false;
         if (isNarrowPhone()) { exitFullLayer(W); W.returnToStage = false; }
-        else collapseFull(W, false);
+        else collapseFull(W, false, { forMinimize: true });
       }
       if (isNarrowPhone()) {
         W.floating = false;
@@ -8003,10 +8516,26 @@
       dismissSelUI(W);
       W.card.inert = true;
       W.card.setAttribute('aria-hidden', 'true');
+      const nextVis = (wasFocused && !isNarrowPhone() && !(opts && opts.auto)) ? topVisibleWindowCard(W) : null;
+      if (wasFocused) focusedWidget = nextVis;
       syncTopStageCard();
       postViewport(W);
       notifyRuntimes();
-      if (hadFocus) rescueFocusFrom(W, opts && opts.focusTarget, true);
+      if (wasFocused && nextVis && !(opts && opts.focusTarget)) {
+        focusWidgetNeutral(nextVis, { preserve: true });
+      } else if (hadFocus) {
+        rescueFocusFrom(W, opts && opts.focusTarget, true);
+      }
+      const demoteCardPopover = () => {
+        if ((W.minimized || !hasExpanded()) && W.card && ((W.card.matches && W.card.matches(':popover-open')) || W.card.hasAttribute('popover'))) {
+          if (W.card.matches && W.card.matches(':popover-open')) {
+            suppressingFocusClear++;
+            try { W.card.hidePopover(); } catch (_e) { /* ignored */ }
+            finally { suppressingFocusClear--; }
+          }
+          W.card.removeAttribute('popover');
+        }
+      };
       if (wantFade) {
         W.card.classList.add('is-minimizing');
         W.card.style.transformOrigin = floatAnimOrigin(W);
@@ -8028,6 +8557,7 @@
             if (W.minimized) W.card.classList.add('is-minimized');
             W.card.style.transformOrigin = '';
           }
+          demoteCardPopover();
           try { anim.cancel(); } catch (_e) {}
         };
         anim.oncancel = () => {
@@ -8038,10 +8568,12 @@
               W.card.classList.remove('is-minimizing');
               W.card.style.transformOrigin = '';
             }
+            demoteCardPopover();
           }
         };
       } else {
         W.card.classList.add('is-minimized');
+        demoteCardPopover();
       }
       return true;
     }
@@ -8052,7 +8584,7 @@
       const narrow = isNarrowPhone();
       if (!W.minimized) {
         if (narrow && !W.expanded) { expand(W, { focus: !(opts && opts.focus === false), keepAtriumOpen: !!(opts && opts.keepAtriumOpen) }); return true; }
-        focusRuntime(W);
+        focusRuntime(W, { focus: !(opts && opts.focus === false), preserveFrame: true });
         return true;
       }
       cancelFloatAnim(W);
@@ -8105,13 +8637,19 @@
       cancelFloatAnim(W);
       W.pendingFrameFocus = false;
       const o = opts || {};
+      const wasFocused = focusedWidget === W;
       const hadFocus = !o.silent && !!(W.card && W.card.contains(document.activeElement));
       if (W.stopTrack) W.stopTrack(true);
       if (W.renameAbort) { try { W.renameAbort.abort(); } catch (_e) {} W.renameAbort = null; }
       if (activeMenuW === W) closeMenus();
       if (W.dialogs) closeDialogs(W);
       if (W.expanded) { W.returnToFloat = false; exitFullLayer(W); W.returnToStage = false; }
-      if (hadFocus) rescueFocusFrom(W, o.focusTarget, true);
+      if (W.card && W.card.matches && W.card.matches(':popover-open')) {
+        suppressingFocusClear++;
+        try { W.card.hidePopover(); } catch (_e) { /* ignored */ }
+        finally { suppressingFocusClear--; }
+        W.card.removeAttribute('popover');
+      }
       if (panW === W) endCardPan(W, true);
       if (W.onFloatKey) document.removeEventListener('keydown', W.onFloatKey, true);
       if (W.onFloatResize) root.removeEventListener('resize', W.onFloatResize);
@@ -8142,8 +8680,12 @@
       W.grandfathered = false;
       if (floatW === W) floatW = null;
       cards.delete(W.key);
+      const nextVis = (!o.silent && !o.focusTarget && !isNarrowPhone() && wasFocused) ? topVisibleWindowCard(W) : null;
+      if (wasFocused) focusedWidget = nextVis;
       syncTopStageCard();
       maybeRemoveStage();
+      if (nextVis) focusWidgetNeutral(nextVis, { preserve: true });
+      else if (hadFocus) rescueFocusFrom(W, o.focusTarget, true);
       if (ph && ph.isConnected) {
         if (o.revoked || o.reason === 'revoked' || o.fromTeardown) {
           ph.remove();
@@ -10138,9 +10680,10 @@
           if (row) { ev.preventDefault(); ev.stopPropagation(); row.focus(); }
         }
       }
-      const isAtriumDigit = W.floating && !W.expanded && !ev.defaultPrevented
+      const isAtriumDigit = (W.floating || W.expanded) && !W.dockMode && !ev.defaultPrevented
         && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && !ev.repeat
-        && ev.key >= '0' && ev.key <= '9';
+        && ev.key >= '0' && ev.key <= '9'
+        && !(focusedWidget === W && W.captureKeys && W.captureKeys.has(ev.key));
       if (shield && !ev.isComposing && ev.keyCode !== 229 && (ev.key !== 'Escape' || ev.defaultPrevented) && !isAtriumDigit) {
         ev.stopPropagation();
       }
@@ -10149,6 +10692,7 @@
       clearKbdFocus();
       if (!W.frame || isInlinePreview(W)) return;
       W.frame.focus({ preventScroll: true });
+      setFrameFocused(W);
       if (!W.port) return;
       const o = opts || {};
       const msg = { type: 'lw:focus' };
@@ -10229,6 +10773,7 @@
     return { mount, onEvent, connection, dropScope, leave, resume, focusFirst, retheme, avatarsChanged, syncZoomable,
       syncAudioChrome: (W) => { if (W && (W.expanded || W.floating)) fit(W); },
       openRuntime, floatById, minimizeRuntime, restoreRuntime, closeRuntime, focusRuntime, isRuntimeTopmost,
+      capturesKey, getFocusedKey: () => (focusedWidget && isDesktopWindowCard(focusedWidget) ? focusedWidget.key : null),
       openLiveListMenu, closeLiveListMenu, closeMenus,
       isLiveListOpen: () => !!(liveMenu && liveMenu.el && liveMenu.el.isConnected),
       isLiveListSubmenu: () => !!(liveMenu && liveMenu.submenu && liveMenu.el && liveMenu.el.isConnected),

@@ -443,7 +443,7 @@ class Task419AtriumHotkeysE2E(unittest.TestCase):
     _press(c, '0', 'Digit0', 48)
     c.wait_for('!JSON.parse(localStorage.getItem("lyra.atrium.hotkeys.v1") || "{}")["4"]', timeout=4)
 
-    # Full View isolation: expand W1 and verify focused iframe 1/2 do not minimize W1 or open W2.
+    # Task #426: Full View allows 1–9 hotkeys (B floats above maximized A; 1 raises A, then minimizes A revealing B).
     _move_to_el(c, sel2)
     _press(c, '2', 'Digit2', 50)
     c.wait_for('JSON.parse(localStorage.getItem("lyra.atrium.hotkeys.v1") || "{}")["2"]?.mid === ' + str(m2['id']), timeout=4)
@@ -452,11 +452,12 @@ class Task419AtriumHotkeysE2E(unittest.TestCase):
     c.eval('document.querySelector(".lw-card.is-expanded iframe")?.focus(); true')
     time.sleep(0.2)
     _move_away(c)
-    _press(c, '1', 'Digit1', 49)
     _press(c, '2', 'Digit2', 50)
-    time.sleep(0.2)
-    self.assertTrue(c.eval(f'!!widgetsUI.getRuntime({m1["id"]}).expanded && !widgetsUI.getRuntime({m1["id"]}).minimized'))
-    self.assertIsNone(c.eval(f'widgetsUI.getRuntime({m2["id"]}) || null'))
+    c.wait_for(f'!!widgetsUI?.getRuntime({m2["id"]})?.visible && widgetsUI.isRuntimeTopmost({m2["id"]}) && !!widgetsUI.getRuntime({m1["id"]}).expanded && !widgetsUI.isRuntimeTopmost({m1["id"]})', timeout=8)
+    _press(c, '1', 'Digit1', 49)
+    c.wait_for(f'widgetsUI.isRuntimeTopmost({m1["id"]}) && !widgetsUI.getRuntime({m2["id"]}).minimized', timeout=4)
+    _press(c, '1', 'Digit1', 49)
+    c.wait_for(f'!!widgetsUI.getRuntime({m1["id"]}).minimized && !!widgetsUI.getRuntime({m2["id"]}).visible && widgetsUI.isRuntimeTopmost({m2["id"]})', timeout=4)
     self._assert_clean(c)
 
     # Coarse/no-hover desktop at 1440px must reject both iframe hotkey toggle and hover bind.

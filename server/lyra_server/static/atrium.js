@@ -4020,6 +4020,8 @@
     }
 
     function triggerHotkeyDigit(digit, ev) {
+      var w = typeof host.getWidgets === 'function' ? host.getWidgets() : null;
+      if (w && typeof w.capturesKey === 'function' && w.capturesKey(digit)) return false;
       var map = readHotkeysFromStorage();
       var desc = map[digit];
       var entry = resolveHotkeyEntry(desc);
@@ -4028,8 +4030,7 @@
       var rtKey = entry.kind === 'temp'
         ? (entry.rt.key || ('local:' + entry.rt.mid))
         : runtimeKeyOfItem(entry.item);
-      var w = typeof host.getWidgets === 'function' ? host.getWidgets() : null;
-      var rt = runtimes.get(rtKey) || (w && typeof w.getRuntime === 'function' ? w.getRuntime(rtKey) : null);
+      var rt = (w && typeof w.getRuntime === 'function' ? w.getRuntime(rtKey) : null) || runtimes.get(rtKey);
       if (!rt || rt.minimized || !rt.visible) {
         if (rt && rt.minimized && w && typeof w.restoreRuntime === 'function') {
           closePopovers(false);
@@ -4039,7 +4040,7 @@
         }
       } else if (w && typeof w.isRuntimeTopmost === 'function' && !w.isRuntimeTopmost(rtKey)) {
         closePopovers(false);
-        w.focusRuntime(rtKey, { focus: true });
+        w.focusRuntime(rtKey, { focus: true, preserveFrame: true });
       } else if (w && typeof w.isRuntimeTopmost === 'function' && w.isRuntimeTopmost(rtKey)) {
         closePopovers(false);
         w.minimizeRuntime(rtKey);

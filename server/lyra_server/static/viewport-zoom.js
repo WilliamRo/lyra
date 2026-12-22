@@ -1233,6 +1233,7 @@
       if (!el || !doc || el === doc.body || el === doc.documentElement || el.tagName === 'DIALOG') return;
       if (hud && hud.contains && hud.contains(el)) return;
       if (el.closest && el.closest('.select-menu')) return;
+      if (el.closest && el.closest('.lw-no-zoom-pan')) return;
       if (isExcludedTarget(el)) return;
       var hostDlg = el.closest ? el.closest('dialog[open]') : null;
       if (hostDlg && isExcludedDialog(hostDlg)) return;
