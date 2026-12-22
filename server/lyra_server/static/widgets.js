@@ -7349,6 +7349,7 @@
         return;
       }
       if (W.staged && W.minimized) {
+        W.restoreExpanded = false;                   // this call opens full view itself, with its own focus options
         restoreRuntime(W.key, { skipAnim: true, focus: false });
         if (W.expanded) return;
       }
@@ -7488,6 +7489,7 @@
     function collapseFull(W, refocus = true, opts = null) {
       if (!W.expanded) return;
       const forMinimize = !!(opts && opts.forMinimize);
+      if (!forMinimize) W.restoreExpanded = false;
       dismissSelUI(W);
       cancelFloatAnim(W);
       if (panW === W) endCardPan(W, true);
@@ -8188,6 +8190,7 @@
     // settle false: the card is being torn down (no distance or cap check for a frame that goes anyway).
     function dock(W, refocus = true, settleAfter = true) {
       if (!W.floating) return;
+      W.restoreExpanded = false;
       dismissSelUI(W);
       cancelFloatAnim(W);
       if (panW === W) endCardPan(W, true);
@@ -8485,6 +8488,7 @@
       const wasFocused = focusedWidget === W;
       const hadFocus = !!(W.frameFocused || (W.card && W.card.contains(document.activeElement)));
       const wasExpanded = !!W.expanded;
+      W.restoreExpanded = wasExpanded && !isNarrowPhone();   // Task #430: a phone opens everything in full view anyway
       const wantFade = !W.dockMode && !wasExpanded && !isNarrowPhone() && !(opts && (opts.auto || opts.skipAnim))
         && !reducedMotion() && W.card && W.card.isConnected && typeof W.card.animate === 'function';
       cancelFloatAnim(W);
@@ -8588,6 +8592,8 @@
         return true;
       }
       cancelFloatAnim(W);
+      const wantExpanded = !!W.restoreExpanded && !narrow && !collapsed.has(W.key);
+      W.restoreExpanded = false;
       while (visibleStagedCards().length >= visibleCap()) {
         const victim = lruVisibleStaged(W);
         if (!victim) break;
@@ -8603,6 +8609,11 @@
         W.dockMin = false;
         W.card.classList.remove('is-floating', 'is-dock', 'is-min');
         for (const p of ['left', 'top', 'width', 'height', 'z-index']) W.card.style.removeProperty(p);
+        expand(W, { focus: !(opts && opts.focus === false), keepAtriumOpen: !!(opts && opts.keepAtriumOpen) });
+        return true;
+      }
+      // Minimized from full view: straight back to it, with no floating step. Exit full view returns to the saved rect.
+      if (wantExpanded) {
         expand(W, { focus: !(opts && opts.focus === false), keepAtriumOpen: !!(opts && opts.keepAtriumOpen) });
         return true;
       }
@@ -8635,6 +8646,7 @@
       const W = cardOfRuntime(midOrKey);
       if (!W) return false;
       cancelFloatAnim(W);
+      W.restoreExpanded = false;
       W.pendingFrameFocus = false;
       const o = opts || {};
       const wasFocused = focusedWidget === W;

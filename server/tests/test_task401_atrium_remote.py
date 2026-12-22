@@ -286,7 +286,9 @@ class AtriumRemoteOpsAndCascadeTests(_AtriumRemoteBase):
     })
     self.assertEqual(r1['rev'], 1)
     self.assertEqual(len(r1['remote_items']), 2)
-    ri1, ri2 = r1['remote_items'][0], r1['remote_items'][1]
+    # Task #430: each new top-level pin goes to the left, so the second op leads.
+    ri2, ri1 = r1['remote_items'][0], r1['remote_items'][1]
+    self.assertEqual(r1['order'], [{'kind': 'remote_item', 'id': ri2['id']}, {'kind': 'remote_item', 'id': ri1['id']}])
     self.assertTrue(ri1['remote'])
     self.assertIsNone(ri1['widget_message_id'])
     self.assertEqual(ri1['org_name'], 'Alpha Org')
@@ -823,6 +825,8 @@ class AtriumRemoteFolderOverflowTests(_AtriumRemoteBase):
     ]
     r1 = self.api(o, 'POST', 'atrium/ops', {'expected_rev': 1, 'ops': pin_24_ops})
     by_rmid = {x['remote_message_id']: x['id'] for x in r1['remote_items']}
+    # Task #430: inside a folder, new remote pins still go last.
+    self.assertEqual([e['id'] for e in r1['folders'][0]['entries']], [by_rmid[1000 + i] for i in range(24)])
     locked_ids = [by_rmid[1000 + i] for i in range(22)]
     unlocked_low_id = by_rmid[1022]
     unlocked_high_id = by_rmid[1023]

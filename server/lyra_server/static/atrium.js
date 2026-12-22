@@ -1274,7 +1274,7 @@
         }
         if (!isPinned(rt.mid)) list.push(rt);
       });
-      // Prioritize most recently minimized/focused temporary widgets nearest Search.
+      // Most recently minimized/focused first: far left in the bar, and the one kept when space is short.
       list.sort(function (a, b) {
         if (!!a.minimized !== !!b.minimized) return a.minimized ? -1 : 1;
         return (b.lastFocusedAt || 0) - (a.lastFocusedAt || 0);
@@ -1993,13 +1993,17 @@
         renderedKeys.push('overflow');
         kids.push(buildOverflowCell(plan, empties));
       }
-      for (var i = 0; i < plan.curated.length; i++) appendEntry(plan.curated[i]);
+      // Task #430: temps | More, pinned. Pinned apps stay anchored beside Search while temps grow to the left.
+      var sep = plan.showSep ? makeNode(doc, 'span', { class: 'atrium-sep', 'aria-hidden': 'true' }) : null;
+      var sepAfterManage = emptyManageOnLeft && !plan.curated.length;    // nothing pinned to divide from on the right
+      if (sep && sepAfterManage) kids.push(sep);
+      for (var j = 0; j < plan.temps.length; j++) appendEntry(plan.temps[j]);
+      if (sep && !sepAfterManage) kids.push(sep);
       if (plan.showOverflow && !emptyManageOnLeft) {
         renderedKeys.push('overflow');
         kids.push(buildOverflowCell(plan, empties));
       }
-      if (plan.showSep) kids.push(makeNode(doc, 'span', { class: 'atrium-sep', 'aria-hidden': 'true' }));
-      for (var j = 0; j < plan.temps.length; j++) appendEntry(plan.temps[j]);
+      for (var i = 0; i < plan.curated.length; i++) appendEntry(plan.curated[i]);
 
       if (!rovingKey || renderedKeys.indexOf(rovingKey) === -1) rovingKey = renderedKeys[0] || null;
       barEl.replaceChildren.apply(barEl, kids);
@@ -2562,7 +2566,8 @@
             if (me.clientX >= br.left && me.clientX <= br.right && me.clientY >= br.top && me.clientY <= br.bottom) {
               dropSpec = { action: 'to_top' };
               var curatedCells = barEl.querySelectorAll('.atrium-cell:not([data-at-temp="1"]):not([data-at-overflow="1"])');
-              var dropAnchor = curatedCells.length ? curatedCells[curatedCells.length - 1] : barEl.querySelector('.atrium-cell');
+              var dropAnchor = curatedCells.length ? curatedCells[curatedCells.length - 1]
+                : (barEl.querySelector('.atrium-cell[data-at-overflow="1"]') || barEl.querySelector('.atrium-cell'));
               showDropLine(dropAnchor || barEl, true);
               return;
             }

@@ -451,9 +451,10 @@ class Task377AtriumE2E(unittest.TestCase):
     # Create an empty folder (hidden from bar) and pin 3 apps.
     self.api_ops([
       {'op': 'folder_create', 'name': 'HiddenEmpty', 'before': None, 'temp_id': 'e1'},
-      {'op': 'pin', 'widget_message_id': w1['id'], 'label': 'Alpha', 'icon_ref': 'auto', 'folder_id': None, 'before': None},
-      {'op': 'pin', 'widget_message_id': w2['id'], 'label': 'Beta', 'icon_ref': 'auto', 'folder_id': None, 'before': None},
+      # Task #430: a new pin goes to the left, so pin in reverse for Alpha, Beta, Gamma.
       {'op': 'pin', 'widget_message_id': w3['id'], 'label': 'Gamma', 'icon_ref': 'auto', 'folder_id': None, 'before': None},
+      {'op': 'pin', 'widget_message_id': w2['id'], 'label': 'Beta', 'icon_ref': 'auto', 'folder_id': None, 'before': None},
+      {'op': 'pin', 'widget_message_id': w1['id'], 'label': 'Alpha', 'icon_ref': 'auto', 'folder_id': None, 'before': None},
     ])
     c = self.open_page(width=1440, height=900, theme='light', reduced_motion=True)
     c.wait_for('document.querySelectorAll("#atrium-bar .atrium-cell").length === 3', timeout=10)

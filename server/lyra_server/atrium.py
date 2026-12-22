@@ -610,10 +610,11 @@ class AtriumMixin:
         c.execute('UPDATE atrium_items SET sort_key=? WHERE id=?', (sk, eid))
 
   @staticmethod
-  def _insert_entry(entries, new_entry, before_ref):
+  def _insert_entry(entries, new_entry, before_ref, prepend=False):
+    """Place new_entry before before_ref, or without one at the end (prepend: at the start)."""
     entries = [e for e in entries if e != new_entry]
     if before_ref is None:
-      entries.append(new_entry)
+      entries.insert(0 if prepend else len(entries), new_entry)
       return entries
     try:
       pos = entries.index(before_ref)
@@ -1667,7 +1668,8 @@ class AtriumMixin:
             (wmid, fid, label, icon_ref, ATRIUM_SORT_STEP * (len(entries) + 1), actor_id, now, actor_id, now),
           )
           iid = cur.lastrowid
-          new_entries = self._insert_entry(entries, ('item', iid), before_ref)
+          # Task #430: a new top-level app goes to the left; inside a folder it goes last.
+          new_entries = self._insert_entry(entries, ('item', iid), before_ref, prepend=fid is None)
           self._renumber_container(c, new_entries)
           overflow_audits = []
           if actor_role != 'owner' and fid is not None:
@@ -1937,7 +1939,7 @@ class AtriumMixin:
              ATRIUM_SORT_STEP * (len(entries) + 1), actor_id, now, actor_id, now),
           )
           riid = cur.lastrowid
-          new_entries = self._insert_entry(entries, ('remote_item', riid), before_ref)
+          new_entries = self._insert_entry(entries, ('remote_item', riid), before_ref, prepend=fid is None)
           self._renumber_container(c, new_entries)
           sk = c.execute('SELECT sort_key FROM atrium_remote_items WHERE id=?', (riid,)).fetchone()[0]
           pending_audits.append((

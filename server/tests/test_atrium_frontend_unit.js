@@ -130,7 +130,7 @@ check('computeStripLayout enforces 1440/1280/1024/390/360/320 caps, divider, tem
   assert.strictEqual(l1280.showOverflow, true);
   assert.strictEqual(l1280.showSep, false);
 
-  // 1024px: 2 max cells -> [...] | [temp] (divider separates overflowed curated from temp).
+  // 1024px: 2 max cells -> [temp] | [...] (divider separates temp from overflowed curated).
   const l1024 = A.computeStripLayout(mk('item', 3), mk('temp', 1), 1024, 92);
   assert.strictEqual(l1024.maxCells, 2);
   assert.strictEqual(l1024.cellW, 42);

@@ -537,8 +537,9 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     w1 = self._send_widget('Key One')
     w2 = self._send_widget('Key Two')
     self._api_ops([
-      {'op': 'pin', 'widget_message_id': w1['id'], 'label': 'One', 'icon_ref': 'glyph:spark:dusk', 'folder_id': None, 'before': None},
+      # Task #430: a new pin goes to the left, so pin in reverse for One, Two.
       {'op': 'pin', 'widget_message_id': w2['id'], 'label': 'Two', 'icon_ref': 'glyph:globe:harbour', 'folder_id': None, 'before': None},
+      {'op': 'pin', 'widget_message_id': w1['id'], 'label': 'One', 'icon_ref': 'glyph:spark:dusk', 'folder_id': None, 'before': None},
     ])
     c = self._open_page(1440, 900, theme='light')
     c.wait_for('document.querySelectorAll("#atrium-bar .atrium-cell").length === 2', timeout=12)
@@ -638,8 +639,9 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     w1 = self._send_widget('Multi One')
     w2 = self._send_widget('Multi Two')
     self._api_ops([
-      {'op': 'pin', 'widget_message_id': w1['id'], 'label': 'One', 'icon_ref': 'glyph:spark:dusk', 'folder_id': None, 'before': None},
+      # Task #430: a new pin goes to the left, so pin in reverse for One, Two.
       {'op': 'pin', 'widget_message_id': w2['id'], 'label': 'Two', 'icon_ref': 'glyph:globe:harbour', 'folder_id': None, 'before': None},
+      {'op': 'pin', 'widget_message_id': w1['id'], 'label': 'One', 'icon_ref': 'glyph:spark:dusk', 'folder_id': None, 'before': None},
     ])
 
     # 360px multi-pin: navigate to 2nd item via ArrowDown + ArrowRight, test Tab trap, Escape, then Enter launch of 2nd widget.
@@ -729,7 +731,7 @@ class Task387AtriumIconsE2E(unittest.TestCase):
       ws.append(self._send_widget(f'Long {i:02d}'))
     self._api_ops([
       {'op': 'pin', 'widget_message_id': w['id'], 'label': f'L{i:02d}', 'icon_ref': 'auto', 'folder_id': None, 'before': None}
-      for i, w in enumerate(ws, start=1)
+      for i, w in reversed(list(enumerate(ws, start=1)))     # Task #430: new pins go left, so L01 is pinned last
     ])
     last_mid = str(ws[-1]['id'])
 
@@ -837,17 +839,20 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     ops = [
       {'op': 'folder_create', 'name': 'Other', 'before': None, 'temp_id': 'f_other'},
       {'op': 'pin', 'widget_message_id': ws[0]['id'], 'label': 'O1', 'icon_ref': 'auto', 'folder_id': 'f_other', 'before': None},
+      {'op': 'folder_create', 'name': 'Deep Folder', 'before': None, 'temp_id': 'f_deep'},
     ]
     for i in range(1, 25):
-      ops.append({'op': 'pin', 'widget_message_id': ws[i]['id'], 'label': f'P{i:02d}', 'icon_ref': 'auto', 'folder_id': None, 'before': None})
+      ops.append({'op': 'pin', 'widget_message_id': ws[i]['id'], 'label': f'P{i:02d}', 'icon_ref': 'auto', 'folder_id': None, 'before': {'kind': 'folder', 'id': 'f_deep'}})
     ops += [
-      {'op': 'folder_create', 'name': 'Deep Folder', 'before': None, 'temp_id': 'f_deep'},
       {'op': 'pin', 'widget_message_id': ws[25]['id'], 'label': 'D1', 'icon_ref': 'glyph:spark:teal', 'folder_id': 'f_deep', 'before': None},
       {'op': 'pin', 'widget_message_id': ws[26]['id'], 'label': 'D2', 'icon_ref': 'glyph:note:rose', 'folder_id': 'f_deep', 'before': None},
       {'op': 'pin', 'widget_message_id': ws[27]['id'], 'label': 'Dup', 'icon_ref': 'glyph:chart:ink', 'folder_id': 'f_deep', 'before': None},
       {'op': 'pin', 'widget_message_id': ws[28]['id'], 'label': 'Tail', 'icon_ref': 'glyph:globe:sage', 'folder_id': None, 'before': None},
     ]
     created = self._api_ops(ops)
+    # Task #430: a new pin goes to the left, so move Tail to the end.
+    tail_item = next(x['id'] for x in created['items'] if x['widget_message_id'] == ws[28]['id'])
+    created = self._api_ops([{'op': 'move', 'target': {'kind': 'item', 'id': tail_item}, 'folder_id': None, 'before': None}])
     f_other_id = next(f['id'] for f in created['folders'] if f['name'] == 'Other')
     f_deep_id = next(f['id'] for f in created['folders'] if f['name'] == 'Deep Folder')
     deep_mid = ws[25]['id']

@@ -544,10 +544,8 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
     self.assertEqual(_eval_frame(c, sid_b, 'window.__count'), 2)
     self.assertGreater(_eval_frame(c, sid_b, 'window.scrollY'), 100)
 
-    # Restore A, wait for enter animation to settle, maximize A, open B above A, then exit Full View -> B demotes cleanly back to .lw-stage.
+    # Restore A: it was minimized from Full View, so it returns to Full View (Task #430). Then exit -> B demotes cleanly back to .lw-stage.
     _press(c, '1', 'Digit1', 49)
-    c.wait_for(f'!widgetsUI.getRuntime({wa["id"]}).minimized && document.querySelector({json.dumps(ka)}).getAnimations().length === 0', timeout=4)
-    _click_el(c, f'{ka} .lw-tool[aria-label="Open full view"]')
     c.wait_for(f'!!widgetsUI.getRuntime({wa["id"]}).expanded && document.querySelector({json.dumps(kb)}).matches(":popover-open")', timeout=4)
     _click_el(c, f'{ka} .lw-tool[aria-label="Exit full view"]')
     c.wait_for(f'!widgetsUI.getRuntime({wa["id"]}).expanded && !document.querySelector({json.dumps(kb)}).hasAttribute("popover")', timeout=4)
@@ -945,10 +943,14 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
     time.sleep(0.03)
     _press(c, '1', 'Digit1', 49)
     time.sleep(0.03)
+    # Task #430: A returns to Full View, so minimize it again; B must then come back with no Full View left above it.
+    _press(c, '1', 'Digit1', 49)
+    time.sleep(0.03)
     _press(c, '1', 'Digit1', 49)
     time.sleep(0.03)
     _press(c, '2', 'Digit2', 50)
     time.sleep(0.3)
+    self.assertTrue(c.eval(f'!!widgetsUI.getRuntime({wa["id"]}).minimized'))
     leaked = c.eval("""[...document.querySelectorAll('.lw-card.is-staged:not(.is-expanded)')].filter((el) => el.hasAttribute('popover') || el.matches(':popover-open')).map((el) => el.dataset.widgetMid)""")
     self.assertEqual(leaked, [], f'popover leaked on staged floats: {leaked}')
     self.assertTrue(c.eval(f'!!widgetsUI.getRuntime({wb["id"]}).visible && !!document.querySelector({json.dumps(kb)}).closest("#widget-stage")'))

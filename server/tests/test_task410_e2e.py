@@ -39,17 +39,19 @@ class Task410AtriumDoneUnitTests(unittest.TestCase):
     self.assertRegex(body, r'margin-left:\s*0\s*;')
     self.assertRegex(body, r'margin-right:\s*4px\s*;')
 
-  def test_done_pushed_before_curated_in_render(self):
+  def test_done_temps_more_curated_order_in_render(self):
     js = (STATIC / 'atrium.js').read_text(encoding='utf-8')
     flag_idx = js.index('var emptyManageOnLeft = !!(')
     done_idx = js.index("class: 'atrium-done ctl-face'")
     left_ov_idx = js.index('if (emptyManageOnLeft) {', done_idx)
+    temps_idx = js.index('for (var j = 0; j < plan.temps.length; j++) appendEntry(plan.temps[j]);')
+    real_ov_idx = js.index('if (plan.showOverflow && !emptyManageOnLeft) {', temps_idx)
     curated_idx = js.index('for (var i = 0; i < plan.curated.length; i++) appendEntry(plan.curated[i]);')
-    right_ov_idx = js.index('if (plan.showOverflow && !emptyManageOnLeft) {', curated_idx)
     self.assertLess(flag_idx, done_idx)
     self.assertLess(done_idx, left_ov_idx)
-    self.assertLess(left_ov_idx, curated_idx, 'empty-folder-only More must render after Done and before plan.curated')
-    self.assertLess(curated_idx, right_ov_idx, 'real overflow More must remain after plan.curated')
+    self.assertLess(left_ov_idx, temps_idx, 'empty-folder-only More must render after Done and before every app')
+    self.assertLess(temps_idx, real_ov_idx, 'Task #430: temporary apps lead, left of the divider')
+    self.assertLess(real_ov_idx, curated_idx, 'Task #430: real overflow More sits left of plan.curated')
     self.assertIn('plan.overflowCurated.length === 0 && plan.overflowTemps.length === 0', js)
     self.assertNotIn('showDropLine(barEl.lastElementChild || barEl, false)', js)
     self.assertIn("var liveOv = barEl && barEl.querySelector('[data-at-overflow=\"1\"]');", js)
@@ -128,9 +130,10 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
     w2 = self._send_widget('Beta')
     w3 = self._send_widget('Gamma')
     self._api_ops([
-      {'op': 'pin', 'widget_message_id': w1['id'], 'label': 'Alpha', 'icon_ref': 'glyph:chart:ink', 'folder_id': None, 'before': None},
-      {'op': 'pin', 'widget_message_id': w2['id'], 'label': 'Beta', 'icon_ref': 'glyph:flask:teal', 'folder_id': None, 'before': None},
+      # Task #430: a new pin goes to the left, so pin in reverse.
       {'op': 'pin', 'widget_message_id': w3['id'], 'label': 'Gamma', 'icon_ref': 'glyph:note:rose', 'folder_id': None, 'before': None},
+      {'op': 'pin', 'widget_message_id': w2['id'], 'label': 'Beta', 'icon_ref': 'glyph:flask:teal', 'folder_id': None, 'before': None},
+      {'op': 'pin', 'widget_message_id': w1['id'], 'label': 'Alpha', 'icon_ref': 'glyph:chart:ink', 'folder_id': None, 'before': None},
     ])
 
     for vw, vh in ((1440, 900), (1280, 800)):
@@ -193,8 +196,9 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
     w2 = self._send_widget('Two')
     w3 = self._send_widget('InFolder')
     self._api_ops([
-      {'op': 'pin', 'widget_message_id': w1['id'], 'label': 'One', 'icon_ref': 'glyph:chart:ink', 'folder_id': None, 'before': None},
+      # Task #430: a new pin goes to the left, so pin in reverse.
       {'op': 'pin', 'widget_message_id': w2['id'], 'label': 'Two', 'icon_ref': 'glyph:flask:teal', 'folder_id': None, 'before': None},
+      {'op': 'pin', 'widget_message_id': w1['id'], 'label': 'One', 'icon_ref': 'glyph:chart:ink', 'folder_id': None, 'before': None},
       {'op': 'folder_create', 'name': 'Box', 'before': None, 'temp_id': 'fb'},
       {'op': 'pin', 'widget_message_id': w3['id'], 'label': 'InFolder', 'icon_ref': 'glyph:note:rose', 'folder_id': 'fb', 'before': None},
     ])
@@ -299,8 +303,9 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
     w1 = self._send_widget('Alpha')
     w2 = self._send_widget('Beta')
     self._api_ops([
-      {'op': 'pin', 'widget_message_id': w1['id'], 'label': 'Alpha', 'icon_ref': 'glyph:chart:ink', 'folder_id': None, 'before': None},
+      # Task #430: a new pin goes to the left, so pin in reverse.
       {'op': 'pin', 'widget_message_id': w2['id'], 'label': 'Beta', 'icon_ref': 'glyph:flask:teal', 'folder_id': None, 'before': None},
+      {'op': 'pin', 'widget_message_id': w1['id'], 'label': 'Alpha', 'icon_ref': 'glyph:chart:ink', 'folder_id': None, 'before': None},
       {'op': 'folder_create', 'name': 'EmptyBox', 'before': None, 'temp_id': 'eb'},
     ])
 
@@ -387,7 +392,7 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
             self.assertAlmostEqual(b['left'], a['left'], delta=0.5, msg=(vw, theme, b, a))
           self._assert_clean(c)
 
-  def test_temp_only_with_empty_folder_and_real_overflow_right(self):
+  def test_temp_only_with_empty_folder_and_real_overflow_left_of_pins(self):
     # 1. Temp-only + empty folder: [Done, More, sep, T1] with 0px shift on T1.
     tw = self._send_widget('Temp One')
     self._api_ops([
@@ -428,7 +433,7 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
     self.assertAlmostEqual(t_before, t_after, delta=0.5, msg=(t_before, t_after))
     self._assert_clean(tc)
 
-    # 2. Real overflow (>7 curated at 1440px) keeps More at the right end after curated cells.
+    # 2. Real overflow (>7 curated at 1440px) keeps More directly left of the curated cells (Task #430).
     with self.home.app.db.tx() as cx:
       cx.execute('UPDATE widget_uploads SET created_at = created_at - 120')
     ws = []
@@ -450,7 +455,8 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
       e.getAttribute('data-at-overflow') === '1' ? 'more' : 'cell'
     )""")
     self.assertEqual(o_order[0], 'done', o_order)
-    self.assertEqual(o_order[-1], 'more', o_order)
+    self.assertEqual(o_order[1], 'more', o_order)
+    self.assertEqual(set(o_order[2:]), {'cell'}, o_order)
     o_after = self._snapshot_cells(oc)
     for b, a in zip(o_before, o_after):
       self.assertEqual(b['key'], a['key'])
@@ -459,7 +465,8 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
 
   def test_open_more_popover_tracks_live_overflow_transitions(self):
     # Open desktop More popover must rebind its anchor and reposition immediately
-    # on live unpin/pin flips between real overflow (right) and empty-folder-only (left).
+    # on live unpin/pin flips between real overflow (More after the running app and divider) and
+    # empty-folder-only (More right after Done, ahead of the running app).
     with self.home.app.db.tx() as cx:
       cx.execute('UPDATE widget_uploads SET created_at = created_at - 120')
     ws = []
@@ -482,7 +489,7 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
       const pw = pop.offsetWidth || 216;
       const expectedLeft = Math.max(8, Math.min(window.innerWidth - pw - 8, Math.round(mr.left)));
       return {
-        moreIsLast: bar.lastElementChild === more,
+        moreAfterSep: !!more.previousElementSibling?.classList.contains('atrium-sep'),
         moreIsSecond: bar.children[1] === more,
         popLeft: pr.left,
         moreLeft: mr.left,
@@ -493,19 +500,22 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
 
     for vw, vh, cap in ((1280, 800, 5), (1440, 900, 7)):
       with self.subTest(width=vw, cap=cap):
-        if pinned_count < cap:
+        pins = cap - 1                                  # the running app takes one of the cap cells
+        if pinned_count < pins:
           self._api_ops([
             {'op': 'pin', 'widget_message_id': ws[i]['id'], 'label': f'L{i + 1}', 'icon_ref': 'auto', 'folder_id': None, 'before': None}
-            for i in range(pinned_count, cap)
+            for i in range(pinned_count, pins)
           ])
-          pinned_count = cap
-        toggle_w = ws[cap - 1]
+          pinned_count = pins
+        toggle_w = ws[pins - 1]
 
         c = self._open_page(vw, vh, theme='light', coarse=False)
+        c.eval(f'atriumUI.onRuntimes([{{ mid: {ws[-1]["id"]}, convId: {self.conv}, title: "Running", visible: false, minimized: true, audioPlaying: false, needsYou: false }}]); true')
+        c.wait_for('!!document.querySelector("#atrium-bar [data-at-temp]")', timeout=5)
         c.eval('atriumUI.openArrange(true)')
         c.wait_for('document.getElementById("atrium-bar").classList.contains("is-arranging") && !!document.querySelector("#atrium-bar .atrium-done") && !!document.querySelector("#atrium-bar [data-at-overflow=\\"1\\"]")', timeout=5)
         self.assertEqual(
-          c.eval('document.getElementById("atrium-bar").lastElementChild?.getAttribute("data-at-overflow")'),
+          c.eval('document.querySelector("#atrium-bar .atrium-sep + .atrium-cell")?.getAttribute("data-at-overflow")'),
           '1',
         )
         c.eval('document.querySelector("#atrium-bar [data-at-overflow=\\"1\\"]").click()')
@@ -513,7 +523,7 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
 
         right_probe = c.eval(probe_js)
         self.assertIsNotNone(right_probe)
-        self.assertTrue(right_probe['moreIsLast'], right_probe)
+        self.assertTrue(right_probe['moreAfterSep'], right_probe)
         self.assertTrue(right_probe['inViewport'], right_probe)
         self.assertAlmostEqual(right_probe['popLeft'], right_probe['expectedLeft'], delta=2.0, msg=right_probe)
 
@@ -530,7 +540,7 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
         self.assertTrue(left_probe['moreIsSecond'], left_probe)
         self.assertTrue(left_probe['inViewport'], left_probe)
         self.assertAlmostEqual(left_probe['popLeft'], left_probe['expectedLeft'], delta=2.0, msg=left_probe)
-        self.assertLess(left_probe['moreLeft'], right_probe['moreLeft'] - 100, (left_probe, right_probe))
+        self.assertLess(left_probe['moreLeft'], right_probe['moreLeft'] - 40, (left_probe, right_probe))
         self.assertLess(left_probe['popLeft'], right_probe['popLeft'] - 20, (left_probe, right_probe))
 
         # Transition 2: empty-folder-only (left) -> real overflow (right) while More stays open.
@@ -538,12 +548,12 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
           {'op': 'pin', 'widget_message_id': toggle_w['id'], 'label': f'L{cap}', 'icon_ref': 'auto', 'folder_id': None, 'before': None},
         ])
         c.wait_for(
-          f'atriumUI.getState().rev >= {res_pin["rev"]} && document.getElementById("atrium-bar").lastElementChild?.getAttribute("data-at-overflow") === "1"',
+          f'atriumUI.getState().rev >= {res_pin["rev"]} && document.querySelector("#atrium-bar .atrium-sep + .atrium-cell")?.getAttribute("data-at-overflow") === "1"',
           timeout=8,
         )
         right_again = c.eval(probe_js)
         self.assertIsNotNone(right_again, 'More popover closed unexpectedly during re-pin transition')
-        self.assertTrue(right_again['moreIsLast'], right_again)
+        self.assertTrue(right_again['moreAfterSep'], right_again)
         self.assertTrue(right_again['inViewport'], right_again)
         self.assertAlmostEqual(right_again['popLeft'], right_again['expectedLeft'], delta=2.0, msg=right_again)
         self.assertGreater(right_again['popLeft'], left_probe['popLeft'] + 20, (right_again, left_probe))

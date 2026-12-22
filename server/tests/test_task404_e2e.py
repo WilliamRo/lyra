@@ -304,12 +304,12 @@ class Task404MobilePreviewE2E(unittest.TestCase):
     c.eval('atriumUI.onRuntimes([]); true')
     c.wait_for('document.querySelectorAll("#atrium-bar .atrium-tile.is-preview .atrium-mini:not(.is-ghost)").length === 1', timeout=6)
 
-    # Grow to 2, 3, 4, and 5 pinned items via live SSE updates.
+    # Grow to 2, 3, 4, and 5 pinned items via live SSE updates; each new pin leads (Task #430).
     for idx, exp_filled, exp_ghost, exp_tones in (
-      (1, 2, 2, ['sage', 'clay', 'ghost', 'ghost']),
-      (2, 3, 1, ['sage', 'clay', 'ink', 'ghost']),
-      (3, 4, 0, ['sage', 'clay', 'ink', 'ochre']),
-      (4, 4, 0, ['sage', 'clay', 'ink', 'ochre']),
+      (1, 2, 2, ['clay', 'sage', 'ghost', 'ghost']),
+      (2, 3, 1, ['ink', 'clay', 'sage', 'ghost']),
+      (3, 4, 0, ['ochre', 'ink', 'clay', 'sage']),
+      (4, 4, 0, ['plum', 'ochre', 'ink', 'clay']),
     ):
       lay = self._api_ops([
         {'op': 'pin', 'widget_message_id': ws[idx]['id'], 'label': specs[idx][0], 'icon_ref': specs[idx][1], 'folder_id': None, 'before': None},
@@ -320,6 +320,12 @@ class Task404MobilePreviewE2E(unittest.TestCase):
 
     # Live reorder: move Five to front -> preview immediately updates.
     item_by_mid = {it['widget_message_id']: it['id'] for it in lay['items']}
+    # Moves without `before` still append, which gives One, Two, Three, Four, Five.
+    lay = self._api_ops([
+      {'op': 'move', 'target': {'kind': 'item', 'id': item_by_mid[w['id']]}, 'folder_id': None, 'before': None} for w in ws[1:5]
+    ])
+    c.wait_for(f'atriumUI.getState().rev === {lay["rev"]}', timeout=8)
+    self.assertEqual(self._probe_preview(c)['tones'], ['sage', 'clay', 'ink', 'ochre'])
     lay = self._api_ops([
       {'op': 'move', 'target': {'kind': 'item', 'id': item_by_mid[ws[4]['id']]}, 'folder_id': None, 'before': {'kind': 'item', 'id': item_by_mid[ws[0]['id']]}},
     ])
@@ -451,9 +457,10 @@ class Task404RemoteMobilePreviewE2E(unittest.TestCase):
     st, lay = h_owner.call('POST', '/api/v1/atrium/ops', {
       'expected_rev': lay['rev'],
       'ops': [
-        {'op': 'pin', 'widget_message_id': local_mid, 'label': 'Local Pin', 'icon_ref': 'glyph:board:sage', 'folder_id': None, 'before': None},
+        # Task #430: a new pin goes to the left, so the local pin comes second to lead.
         {'op': 'remote_pin', 'saved_guest_org_id': org_id, 'remote_conv_id': p_cid, 'remote_message_id': r_mid1,
          'cached_title': 'Remote Root', 'label': 'Remote Root', 'icon_ref': 'glyph:spark:dusk', 'folder_id': None, 'before': None},
+        {'op': 'pin', 'widget_message_id': local_mid, 'label': 'Local Pin', 'icon_ref': 'glyph:board:sage', 'folder_id': None, 'before': None},
         {'op': 'folder_create', 'name': 'Ext', 'before': None, 'temp_id': 'fe'},
         {'op': 'remote_pin', 'saved_guest_org_id': org_id, 'remote_conv_id': p_cid, 'remote_message_id': r_mid2,
          'cached_title': 'Remote Folded', 'label': 'Remote Folded', 'icon_ref': 'glyph:doc:clay', 'folder_id': 'fe', 'before': None},

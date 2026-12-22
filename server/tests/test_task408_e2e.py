@@ -323,6 +323,8 @@ class Task408NeutralFocusE2E(unittest.TestCase):
         self.click(c, ph_btn)
         c.wait_for(f"!document.querySelector({k_in}).classList.contains('is-minimized')", timeout=4)
         self._assert_neutral_iframe(c, k_in, 'Autofocus408', f'desk-placeholder-restore-{no_mb}')
+        # The restore animation grows from the Atrium tile: let the header settle before aiming at a 20 px button.
+        c.wait_for(f"document.querySelector({k_in}).getAnimations().length === 0", timeout=4)
         # Minimize again -> restore via Atrium temp tile (Owner has Atrium launcher, no guest min tray)
         self.click(c, self.card(w_in['id']) + ' .lw-tool[aria-label="Minimize widget"]')
         c.wait_for(f"document.querySelector({k_in}).classList.contains('is-minimized')", timeout=4)

@@ -525,6 +525,61 @@ class AtriumAtomicBatchTests(_AtriumBase):
     self.assertEqual(r_del['folders'], [])
     self.assertEqual(r_del['order'], [{'kind': 'item', 'id': i3}, {'kind': 'item', 'id': i2}, {'kind': 'item', 'id': 1}])
 
+# 4b. Where new pins land (Task #430)
+class AtriumPinPlacementTests(_AtriumBase):
+  def test_new_root_pins_go_left_while_folder_pins_and_moves_append(self):
+    """Task #430: a pin without `before` leads the top level; folders, moves and new folders still append."""
+    self.clock.advance(3601)
+    o = self.owner()
+    consul = self.agent(o, 'at_con_left')
+    self._set_role(o, consul, 'consul')
+    cid = self.api(o, 'POST', 'projects', {'name': 'Left', 'member_ids': [consul.pid]})['project']['conversation_id']
+    mids = []
+    for i in range(7):
+      if i == 4:
+        self.clock.advance(61)    # past the per-minute widget upload limit
+      mids.append(self._make_widget(consul, cid, f'App {i}'))
+    item = lambda res, i: {'kind': 'item', 'id': next(x['id'] for x in res['items'] if x['widget_message_id'] == mids[i])}
+
+    # 1. Separate requests, `before` null or absent, API and MCP: each new app leads.
+    r = self.api(o, 'POST', 'atrium/ops', {'expected_rev': 0, 'ops': [{'op': 'pin', 'widget_message_id': mids[0]}]})
+    r = self.api(o, 'POST', 'atrium/ops', {
+      'expected_rev': r['rev'], 'ops': [{'op': 'pin', 'widget_message_id': mids[1], 'folder_id': None, 'before': None}]})
+    self.assertEqual(r['order'], [item(r, 1), item(r, 0)])
+    k, r = self._mcp_atrium(consul, {'op': 'apply', 'expected_rev': r['rev'], 'ops': [{'op': 'pin', 'widget_message_id': mids[2]}]})
+    self.assertEqual(k, 'ok', r)
+    a, b, c = item(r, 0), item(r, 1), item(r, 2)
+    self.assertEqual(r['order'], [c, b, a])
+
+    # 2. An explicit `before` still wins, and a new folder still goes last.
+    r = self.api(o, 'POST', 'atrium/ops', {'expected_rev': r['rev'], 'ops': [
+      {'op': 'pin', 'widget_message_id': mids[3], 'before': a},
+      {'op': 'folder_create', 'name': 'Tools', 'temp_id': 'f'},
+      {'op': 'pin', 'widget_message_id': mids[4], 'folder_id': 'f'},
+      {'op': 'pin', 'widget_message_id': mids[5], 'folder_id': 'f', 'before': None},
+    ]})
+    d, folder = item(r, 3), {'kind': 'folder', 'id': r['folders'][0]['id']}
+    self.assertEqual(r['order'], [c, b, d, a, folder])
+    # 3. Inside a folder new apps append.
+    self.assertEqual(r['folders'][0]['item_ids'], [item(r, 4)['id'], item(r, 5)['id']])
+
+    # 4. Moving to the top level without `before` still means the right end.
+    r = self.api(o, 'POST', 'atrium/ops', {'expected_rev': r['rev'], 'ops': [
+      {'op': 'move', 'target': c, 'folder_id': None, 'before': None},
+      {'op': 'move', 'target': item(r, 4), 'folder_id': None, 'before': None},
+    ]})
+    self.assertEqual(r['order'], [b, d, a, folder, c, item(r, 4)])
+
+    # 5. Sort keys stay dense, and the audit records the stored key.
+    r = self.api(o, 'POST', 'atrium/ops', {'expected_rev': r['rev'], 'ops': [{'op': 'pin', 'widget_message_id': mids[6]}]})
+    self.assertEqual(r['order'][0], item(r, 6))
+    with self.app.db.read() as c:
+      keys = [c.execute(f"SELECT sort_key FROM atrium_{e['kind']}s WHERE id=?", (e['id'],)).fetchone()[0] for e in r['order']]
+    self.assertEqual(keys, [1024 * (i + 1) for i in range(7)])
+    entry = self.api(o, 'GET', 'atrium/audit')['entries'][0]
+    self.assertEqual((entry['op'], entry['after']['sort_key']), ('pin', 1024))
+
+
 # 5. Complete ACL matrix (Owner, Consul, Senator, Agent, Guest, lyg_, lygs_, lywb_, mcp_read_all, live demotion)
 class AtriumAclMatrixTests(_AtriumBase):
   def test_acl_matrix_guest_written_and_role_revocation(self):
@@ -721,7 +776,8 @@ class AtriumAclMatrixTests(_AtriumBase):
     self.assertEqual(k, 'ok', sc)
     rev = sc['rev']
     sen1_item_id = next(it['id'] for it in sc['items'] if it['widget_message_id'] == m_sen1)
-    self.assertEqual(sc['order'][0], {'kind': 'item', 'id': sen1_item_id})
+    pos = sc['order'].index({'kind': 'item', 'id': sen1_item_id})
+    self.assertEqual(sc['order'][pos + 1], {'kind': 'item', 'id': owner_item_id})
 
     # Senator drops own unlocked item into existing unlocked folder and relabels it.
     k, sc = self._mcp_atrium(sen1, {
@@ -1099,8 +1155,10 @@ class AtriumCuratorRedactionTests(_AtriumBase):
     self.assertEqual(k, 'ok', sc_apply)
     rev = sc_apply['rev']
     sen_item = next(it for it in sc_apply['items'] if it.get('widget_message_id') == m_sen_shared)
-    self.assertEqual(sc_apply['order'][0], {'kind': 'item', 'id': sen_item['id']})
-    self.assertEqual(sc_apply['order'][1], {'kind': 'item', 'id': secret_top_item['id']})
+    # Task #430: the later Shared pin sits at the far left; the Senator's pin lands directly before its target.
+    sen_pos = sc_apply['order'].index({'kind': 'item', 'id': sen_item['id']})
+    self.assertEqual(sc_apply['order'][0], {'kind': 'item', 'id': shared_owner_item['id']})
+    self.assertEqual(sc_apply['order'][sen_pos + 1], {'kind': 'item', 'id': secret_top_item['id']})
     by_id = {it['id']: it for it in sc_apply['items']}
     self._assert_redacted_item(by_id[secret_top_item['id']], secret_top_item)
     self._assert_redacted_item(by_id[secret_guest_item['id']], secret_guest_item)
