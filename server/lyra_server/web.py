@@ -56,6 +56,10 @@ WIDGET_FRAME_CSP = (
 )
 WIDGET_FRAME_PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), display-capture=()"
 WIDGET_FRAME_CONNECTION_ALLOWLIST = '()'
+WIDGET_HDF5_WORKER_CSP = (
+  "sandbox allow-scripts; default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; "
+  "connect-src 'none'; worker-src 'none'"
+)
 
 
 OWNER_INDEX_CSP = (
@@ -3011,6 +3015,8 @@ class Handler(BaseHTTPRequestHandler):
       extra['Permissions-Policy'] = WIDGET_FRAME_PERMISSIONS_POLICY
       extra['Connection-Allowlist'] = WIDGET_FRAME_CONNECTION_ALLOWLIST
       extra['X-DNS-Prefetch-Control'] = 'off'
+    elif name == 'widget-hdf5-worker.js':
+      csp = WIDGET_HDF5_WORKER_CSP
     if name == 'index.html':
       extra['Vary'] = 'Cookie'
       lazy_entry = static_asset('lazy.js')

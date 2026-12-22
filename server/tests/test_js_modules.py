@@ -28,7 +28,8 @@ STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
 MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'float-shell.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js', 'compact-runs.js']
 SCANNED = MODULES + ['favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js', 'scroll-spy.js',
-                     'projects-ui.js', 'avatar-editor.js', 'signin-prompt.js', 'quick-switcher.js', 'widgets.js']
+                     'projects-ui.js', 'avatar-editor.js', 'signin-prompt.js', 'quick-switcher.js', 'widgets.js',
+                     'widget-hdf5.js', 'widget-hdf5-worker.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 RESULT_RE = re.compile(r'<pre id="lyra-result">(.*?)</pre>', re.S)
 
@@ -220,7 +221,8 @@ class StaticHygieneTests(unittest.TestCase):
                      '/static/skills.js', '/static/skills.css',
                      '/static/chat-swipe.js', '/static/chat-swipe.css',
                      '/static/federation.js', '/static/federation.css',
-                     '/static/compact-runs.js', '/static/compact-runs.css'):
+                     '/static/compact-runs.js', '/static/compact-runs.css',
+                     '/static/widget-files.js', '/static/widget-hdf5.js', '/static/widget-hdf5-worker.js'):
       self.assertNotIn(deferred, stripped, f'{deferred} must be lazy-loaded, not eager in index.html')
 
   def test_static_asset_version_stamps_are_current(self):
@@ -325,6 +327,8 @@ class StaticHygieneTests(unittest.TestCase):
       ('widgets.js', 'widget-editor.js'): {'LyraWidgetEditor'},
       # Task #422 Phase 1: lazy local file bridge loaded on demand from widgets.js.
       ('widgets.js', 'widget-files.js'): {'LyraWidgetFiles'},
+      # Task #422 Phase 2: lazy HDF5 worker controller loaded on demand from widgets.js.
+      ('widgets.js', 'widget-hdf5.js'): {'LyraWidgetHdf5'},
       # ensureQuickRefs is invoked by the switcher, after its label helper is available.
       ('quick-switcher.js', 'quick-refs.js'): {'LyraQuickRefs'},
       ('quick-refs.js', 'quick-switcher.js'): {'quickConvLabel'},
@@ -457,6 +461,25 @@ class StaticHygieneTests(unittest.TestCase):
     for rel in ('katex.min.js', 'katex.min.css', 'LICENSE'):
       self.assertTrue((k / rel).is_file(), rel)
     self.assertTrue(list((k / 'fonts').glob('*.woff2')))
+
+  def test_vendored_h5wasm_is_present_and_licensed(self):
+    import gzip
+    import hashlib
+    h = STATIC / 'vendor' / 'h5wasm'
+    for rel in ('h5wasm.js', 'h5wasm.wasm.gz', 'LICENSE'):
+      p = h / rel
+      self.assertTrue(p.is_file(), rel)
+      self.assertLessEqual(p.stat().st_size, 2 * 1024 * 1024, rel)
+    gz = (h / 'h5wasm.wasm.gz').read_bytes()
+    wasm = gzip.decompress(gz)
+    self.assertEqual(wasm[:8], b'\x00asm\x01\x00\x00\x00')
+    lic = (h / 'LICENSE').read_text(encoding='utf-8')
+    self.assertIn('Lyra modification notice', lic)
+    self.assertIn('HDF5', lic)
+    self.assertTrue('National Institute of Standards and Technology' in lic or 'NIST' in lic)
+    gz_sha8 = hashlib.sha256(gz).hexdigest()[:8]
+    ctrl_src = (STATIC / 'widget-hdf5.js').read_text(encoding='utf-8')
+    self.assertIn(f"WASM_GZ_HASH = '{gz_sha8}'", ctrl_src)
 
 
 @unittest.skipUnless(engine_command(), 'no JavaScript engine (jsc or node) available')

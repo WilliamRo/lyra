@@ -245,8 +245,8 @@ function bootBridge(feat) {
   const on = bootBridge({ files: true, hdf5: true });
   const files = on.sandbox.LyraWidget.files;
   assert.strictEqual(on.sandbox.LyraWidget.features.files, true);
-  assert.strictEqual(on.sandbox.LyraWidget.features.hdf5, false);
-  assert.strictEqual(on.sandbox.LyraWidget.hdf5, undefined);
+  assert.strictEqual(on.sandbox.LyraWidget.features.hdf5, true);
+  assert.strictEqual(Object.isFrozen(on.sandbox.LyraWidget.hdf5), true);
   assert.strictEqual(Object.isFrozen(files), true);
 
   // Gesture gating on pick, pickDir, reopen
@@ -683,9 +683,9 @@ class Task422Phase1BrowserE2E(unittest.TestCase):
       self.ready(c, w['id'])
 
     self.assertEqual(self.frame_eval(c, 'OwnerW', '[LyraWidget.features.files, LyraWidget.features.hdf5, !!LyraWidget.files, LyraWidget.hdf5 === undefined]'),
-                     [True, False, True, True])
+                     [True, True, True, False])
     self.assertEqual(self.frame_eval(c, 'AgentW', '[LyraWidget.features.files, LyraWidget.features.hdf5, !!LyraWidget.files, LyraWidget.hdf5 === undefined]'),
-                     [True, False, True, True])
+                     [True, True, True, False])
     self.assertEqual(self.frame_eval(c, 'GuestW', '[LyraWidget.features.files, LyraWidget.features.hdf5, !!LyraWidget.files, LyraWidget.hdf5 === undefined]'),
                      [False, False, False, True])
 

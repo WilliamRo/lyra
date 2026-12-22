@@ -587,8 +587,9 @@
       } catch (_e) { /* best-effort */ }
     }
 
-    async function registerHandle(sess, entry) {
-      if (sess.handles.size >= MAX_OPEN_HANDLES) throw mkErr('too_many', 'At most 8 local files or folders can be open at once.');
+    async function registerHandle(W, sess, entry) {
+      const extraOpen = typeof d.hdf5OpenCount === 'function' ? d.hdf5OpenCount(W) : 0;
+      if (sess.handles.size + extraOpen >= MAX_OPEN_HANDLES) throw mkErr('too_many', 'At most 8 local files or folders can be open at once.');
       const id = genHexId();
       sess.handles.set(id, entry);
       sess.localRead = true;
@@ -615,7 +616,7 @@
         let f;
         try { f = await rec.handle.getFile(); }
         catch (e) { throw mapPickerError(e); }
-        return { kind: 'file', name: rec.name, file: f, relKey: '', snapshot: rec.snapshot };
+        return { kind: 'file', name: rec.name, file: f, relKey: '', snapshot: rec.snapshot, fsaFileHandle: rec.handle };
       }
       let h = rec.handle;
       if (!segments.length) return { kind: 'folder', name: rec.name, dhandle: h };
@@ -629,7 +630,7 @@
             try {
               const fh = await h.getFileHandle(seg);
               const f = await fh.getFile();
-              return { kind: 'file', name: sanitizeLeafName(seg), file: f, relKey: segments.join('/') };
+              return { kind: 'file', name: sanitizeLeafName(seg), file: f, relKey: segments.join('/'), fsaFileHandle: fh };
             } catch (fe) {
               if (fe && (fe.name === 'TypeMismatchError' || fe.name === 'NotFoundError')) {
                 try {
@@ -749,7 +750,8 @@
                 finish(false, mkErr('cancelled', 'Widget closed.'));
                 return;
               }
-              if (sess.handles.size >= MAX_OPEN_HANDLES) {
+              const extraOpen = typeof d.hdf5OpenCount === 'function' ? d.hdf5OpenCount(W) : 0;
+              if (sess.handles.size + extraOpen >= MAX_OPEN_HANDLES) {
                 finish(false, mkErr('too_many', 'At most 8 local files or folders can be open at once.'));
                 return;
               }
@@ -777,7 +779,7 @@
                 finish(false, mkErr('cancelled', 'Widget closed.'));
                 return;
               }
-              const id = await registerHandle(sess, rec);
+              const id = await registerHandle(W, sess, rec);
               if (wantRemember && (picked.mode === 'fsa-file' || picked.mode === 'fsa-dir')) {
                 const saved = await saveRemembered(pid, acct0, W.mid, W.frameSha || W.sha || '', rec.kind, rec.name, picked.handle)
                   .catch(() => null);
@@ -890,7 +892,8 @@
                 finish(false, mkErr('cancelled', 'Widget closed.'));
                 return;
               }
-              if (sess.handles.size >= MAX_OPEN_HANDLES) {
+              const extraOpen = typeof d.hdf5OpenCount === 'function' ? d.hdf5OpenCount(W) : 0;
+              if (sess.handles.size + extraOpen >= MAX_OPEN_HANDLES) {
                 finish(false, mkErr('too_many', 'At most 8 local files or folders can be open at once.'));
                 return;
               }
@@ -919,7 +922,7 @@
                 finish(false, mkErr('cancelled', 'Widget closed.'));
                 return;
               }
-              const id = await registerHandle(sess, nextRec);
+              const id = await registerHandle(W, sess, nextRec);
               sess.hasRemembered = true;
               await touchRemembered(pid, acct0, token, curSha);
               paint(W);
@@ -1038,7 +1041,8 @@
       if (m.type === 'lw:files-pick') {
         if (sess.pickOpen) return fail('busy', 'A file dialog is already open.');
         const kind = m.kind === 'folder' ? 'folder' : 'file';
-        if (sess.handles.size >= MAX_OPEN_HANDLES) return fail('too_many', 'At most 8 local files or folders can be open at once.');
+        const extraOpen = typeof d.hdf5OpenCount === 'function' ? d.hdf5OpenCount(W) : 0;
+        if (sess.handles.size + extraOpen >= MAX_OPEN_HANDLES) return fail('too_many', 'At most 8 local files or folders can be open at once.');
         sess.pickOpen = true;
         try {
           const note = typeof m.note === 'string' ? m.note.trim().slice(0, 200) : '';
@@ -1069,7 +1073,8 @@
 
       if (m.type === 'lw:files-reopen') {
         if (sess.pickOpen) return fail('busy', 'A file dialog is already open.');
-        if (sess.handles.size >= MAX_OPEN_HANDLES) return fail('too_many', 'At most 8 local files or folders can be open at once.');
+        const extraOpen = typeof d.hdf5OpenCount === 'function' ? d.hdf5OpenCount(W) : 0;
+        if (sess.handles.size + extraOpen >= MAX_OPEN_HANDLES) return fail('too_many', 'At most 8 local files or folders can be open at once.');
         const token = typeof m.token === 'string' ? m.token : '';
         if (!token || token.length > 128) return fail('bad_handle', 'Invalid remembered file token.');
         sess.pickOpen = true;
@@ -1207,6 +1212,7 @@
       if (!sess) return;
       sess.sendApproved = false;
       sess.sendStopped = true;
+      if (typeof d.onStop === 'function') d.onStop(W);
       paint(W);
       announce('Widget sending stopped');
     }
@@ -1217,19 +1223,58 @@
       closeDialogKind(W, 'files-consent');
       sess.handles.clear();
       sess.sendApproved = false;
+      if (typeof d.onRevoke === 'function') d.onRevoke(W);
       paint(W);
     }
 
     function getBarState(W) {
       const sess = activeSession(W);
-      if (!sess || (!sess.localRead && sess.handles.size === 0 && !sess.hasRemembered)) return null;
+      const h5Count = typeof d.hdf5OpenCount === 'function' ? d.hdf5OpenCount(W) : 0;
+      const openCount = (sess ? sess.handles.size : 0) + h5Count;
+      if (!sess || (!sess.localRead && openCount === 0 && !sess.hasRemembered)) return null;
       return {
-        openCount: sess.handles.size,
+        openCount,
         localRead: !!sess.localRead,
         sendApproved: !!sess.sendApproved,
         sendStopped: !!sess.sendStopped,
         hasRemembered: !!sess.hasRemembered,
       };
+    }
+
+    async function resolveFileForHdf5(W, port, handleId, rawPath) {
+      const sess = activeSession(W);
+      if (!sess || sess.port !== port) throw mkErr('bad_handle', 'Unknown or closed file handle.');
+      const hid = typeof handleId === 'string' && FILE_ID_RE.test(handleId) ? handleId : null;
+      if (!hid || !sess.handles.has(hid)) throw mkErr('bad_handle', 'Unknown or closed file handle.');
+      const parsed = parseRelPath(rawPath);
+      if (!parsed.ok) throw mkErr('bad_path', 'Invalid relative path.');
+      const rec = sess.handles.get(hid);
+      const target = await resolveTarget(rec, parsed.segments);
+      if (target.kind !== 'file') throw mkErr('wrong_kind', 'Path is not a file.');
+      checkAndRecordSnapshot(rec, target);
+      sess.localRead = true;
+      paint(W);
+      return {
+        file: target.file,
+        name: target.name,
+        size: Number(target.file.size) || 0,
+        mtime: Number(target.file.lastModified) || 0,
+        fsaFileHandle: target.fsaFileHandle || null,
+      };
+    }
+
+    function markLocalRead(W, port) {
+      const sess = activeSession(W);
+      if (!sess || (port && sess.port !== port)) return;
+      if (!sess.localRead) {
+        sess.localRead = true;
+        paint(W);
+      }
+    }
+
+    function openCount(W) {
+      const sess = activeSession(W);
+      return sess ? sess.handles.size : 0;
     }
 
     function hasActivity(W) {
@@ -1267,7 +1312,7 @@
 
       const renderOpen = (restoreFocus) => {
         const hadFocus = !!(restoreFocus || (doc && openSection.contains(doc.activeElement)));
-        const n = sess ? sess.handles.size : 0;
+        const n = (sess ? sess.handles.size : 0) + (typeof d.hdf5OpenCount === 'function' ? d.hdf5OpenCount(W) : 0);
         const row = el('div', { class: 'lw-files-row' },
           el('span', { text: n ? `${n} open file/folder handle${n === 1 ? '' : 's'} in this view` : 'No open handles in this view' }),
           n ? el('button', {
@@ -1276,7 +1321,9 @@
             'data-lw-files-close-all-dlg': '1',
             onclick: () => {
               const focusHere = !!(doc && openSection.contains(doc.activeElement));
-              if (sess) { sess.handles.clear(); paint(W); }
+              if (sess) sess.handles.clear();
+              if (typeof d.onRevoke === 'function') d.onRevoke(W);
+              paint(W);
               renderOpen(focusHere);
             },
           }, 'Close all') : null);
@@ -1381,6 +1428,9 @@
       onFrameTeardown,
       onAuthPurge,
       purgeWidgetRemembered,
+      resolveFileForHdf5,
+      markLocalRead,
+      openCount,
     };
   }
 

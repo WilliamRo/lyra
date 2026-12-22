@@ -829,7 +829,7 @@
     const feat = freeze({
       avatars: !!(FEAT && FEAT.avatars), chat: !!(FEAT && FEAT.chat), float: !!(FEAT && FEAT.float),
       audio: !!(FEAT && FEAT.audio), media: !!(FEAT && FEAT.media),
-      files: !!(FEAT && FEAT.files), hdf5: false,
+      files: !!(FEAT && FEAT.files), hdf5: !!(FEAT && FEAT.files && FEAT.hdf5),
     });
     const send = (msg) => { if (port) apply(post, port, [msg]); };
     const onCancelledRelease = (ev) => {
@@ -1797,8 +1797,8 @@
         },
       });
     }
+    const normFileId = (id) => (typeof id === 'string' && apply(reTest, FILE_ID_RE, [id]) ? id : null);
     if (feat.files) {
-      const normFileId = (id) => (typeof id === 'string' && apply(reTest, FILE_ID_RE, [id]) ? id : null);
       const normFileNote = (n) => (typeof n === 'string' ? apply(strSlice, apply(strTrim, n, []), [0, 200]) : '');
       const normFileAccept = (a) => {
         if (typeof a === 'string') {
@@ -1874,6 +1874,54 @@
           const hid = normFileId(id);
           if (!hid) return promReject({ code: 'bad_handle', message: 'Unknown or closed file handle.' });
           return call('lw:files-close', { handleId: hid });
+        },
+      });
+    }
+    if (feat.files && feat.hdf5) {
+      api.hdf5 = freeze({
+        open(id, opts) {
+          const hid = normFileId(id);
+          if (!hid) return promReject({ code: 'bad_handle', message: 'Unknown or closed file handle.' });
+          const o = opts && typeof opts === 'object' && !arrIsArray(opts) ? opts : null;
+          return call('lw:hdf5-open', { handleId: hid, path: o ? o.path : undefined });
+        },
+        list(h5, opts) {
+          const hid = normFileId(h5);
+          if (!hid) return promReject({ code: 'bad_handle', message: 'Unknown or closed HDF5 handle.' });
+          const o = opts && typeof opts === 'object' && !arrIsArray(opts) ? opts : {};
+          return call('lw:hdf5-list', { h5: hid, path: o.path, cursor: o.cursor, limit: o.limit });
+        },
+        meta(h5, path) {
+          const hid = normFileId(h5);
+          if (!hid) return promReject({ code: 'bad_handle', message: 'Unknown or closed HDF5 handle.' });
+          if (typeof path !== 'string') return promReject({ code: 'bad_path', message: 'Invalid HDF5 path.' });
+          return call('lw:hdf5-meta', { h5: hid, path });
+        },
+        slice(h5, path, selection) {
+          const hid = normFileId(h5);
+          if (!hid) return promReject({ code: 'bad_handle', message: 'Unknown or closed HDF5 handle.' });
+          if (typeof path !== 'string') return promReject({ code: 'bad_path', message: 'Invalid HDF5 path.' });
+          if (!arrIsArray(selection) || selection.length > 32) {
+            return promReject({ code: 'bad_selection', message: 'Slice selection must be an array of [start, stop] pairs.' });
+          }
+          const sel = [];
+          for (let i = 0; i < selection.length; i++) {
+            const pair = selection[i];
+            if (!arrIsArray(pair) || pair.length !== 2) {
+              return promReject({ code: 'bad_selection', message: 'Each slice dimension must be [start, stop].' });
+            }
+            const start = pair[0], stop = pair[1];
+            if (!isSafeInt(start) || !isSafeInt(stop) || start < 0 || stop < start) {
+              return promReject({ code: 'bad_selection', message: 'Slice selection bounds must be non-negative safe integers.' });
+            }
+            apply(arrPush, sel, [[start, stop]]);
+          }
+          return call('lw:hdf5-slice', { h5: hid, path, selection: sel });
+        },
+        close(h5) {
+          const hid = normFileId(h5);
+          if (!hid) return promReject({ code: 'bad_handle', message: 'Unknown or closed HDF5 handle.' });
+          return call('lw:hdf5-close', { h5: hid });
         },
       });
     }
@@ -2956,6 +3004,8 @@
     let audioLoadPromise = null;
     let filesMod = null;                // Task #422 Phase 1: lazy local file/folder bridge
     let filesLoadPromise = null;
+    let hdf5Mod = null;                 // Task #422 Phase 2: lazy sandboxed HDF5 worker controller
+    let hdf5LoadPromise = null;
     let imgPopMod = null;               // Task #382: lazy native lightbox, loaded only on interaction
     let imgPopLoadPromise = null;
     let lightboxOwner = null;           // { W, port, ids: Set<number>, seq, dlg, onClose }
@@ -3635,6 +3685,9 @@
             toast: (t) => host.toast && host.toast(t),
             announce,
             isConnected: isWidgetConnected,
+            hdf5OpenCount: (W) => (hdf5Mod ? hdf5Mod.openCount(W) : 0),
+            onStop: (W) => { if (hdf5Mod) hdf5Mod.terminateWidget(W); },
+            onRevoke: (W) => { if (hdf5Mod) hdf5Mod.terminateWidget(W); },
           });
           return filesMod;
         }, (err) => {
@@ -3643,6 +3696,39 @@
         });
       }
       return filesLoadPromise;
+    }
+    function loadHdf5() {
+      if (hdf5Mod) return Promise.resolve(hdf5Mod);
+      if (!hdf5LoadPromise) {
+        const loader = root.LyraLazy && typeof root.LyraLazy.load === 'function'
+          ? root.LyraLazy.load('widget-hdf5')
+          : Promise.resolve();
+        hdf5LoadPromise = Promise.resolve(loader).then(() => {
+          if (!root.LyraWidgetHdf5 || typeof root.LyraWidgetHdf5.create !== 'function') return null;
+          hdf5Mod = hdf5Mod || root.LyraWidgetHdf5.create({
+            answer,
+            paint,
+            accountGen: curAccountGen,
+            assetUrl: (rel) => (root.LyraLazy && typeof root.LyraLazy.assetUrl === 'function'
+              ? root.LyraLazy.assetUrl(rel)
+              : ('/static/' + rel)),
+            resolveFileForHdf5: async (W, port, hid, path) => {
+              const fm = await loadFiles();
+              if (!fm || typeof fm.resolveFileForHdf5 !== 'function') {
+                throw { code: 'read_failed', message: 'Local file bridge unavailable.' };
+              }
+              return fm.resolveFileForHdf5(W, port, hid, path);
+            },
+            markLocalRead: (W, port) => { if (filesMod) filesMod.markLocalRead(W, port); },
+            openFileCount: (W) => (filesMod ? filesMod.openCount(W) : 0),
+          });
+          return hdf5Mod;
+        }, (err) => {
+          hdf5LoadPromise = null;
+          throw err;
+        });
+      }
+      return hdf5LoadPromise;
     }
     async function purgeRevokedFilesRemembered(mid) {
       const id = posInt(Number(mid)), pid = viewerIdNow();
@@ -4667,10 +4753,27 @@
     function paintFilesBar(W) {
       if (!W || !W.filesBar) return;
       const bar = W.filesBar;
+      const prevActive = document.activeElement;
+      const hadFocus = !!(prevActive && bar.contains(prevActive));
+      const restoreBarFocus = () => {
+        if (!hadFocus) return;
+        const cur = document.activeElement;
+        if (cur && cur !== document.body && bar.contains(cur)) return;
+        const next = (!bar.hidden && (
+          bar.querySelector('[data-lw-files-close-all]')
+          || bar.querySelector('[data-lw-files-manage]')
+          || bar.querySelector('button:not(:disabled)')
+        )) || null;
+        if (next && typeof next.focus === 'function') { next.focus({ preventScroll: true }); return; }
+        if (W.moreBtn && isFocusableVisible(W.moreBtn)) { W.moreBtn.focus({ preventScroll: true }); return; }
+        if (typeof focusCardSurface === 'function') { focusCardSurface(W); return; }
+        if (W.box && typeof W.box.focus === 'function') W.box.focus({ preventScroll: true });
+      };
       const prevH = bar.hidden ? 0 : bar.offsetHeight;
       const st = filesMod && !collapsed.has(W.key) ? filesMod.getBarState(W) : null;
       if (!st) {
         if (!bar.hidden) { bar.hidden = true; bar.replaceChildren(); }
+        restoreBarFocus();
         if ((W.expanded || W.floating) && prevH !== 0) fit(W);
         return;
       }
@@ -4712,10 +4815,11 @@
       bar.className = 'lw-files-bar' + (st.sendApproved ? ' is-sending' : st.sendStopped ? ' is-stopped' : '');
       bar.hidden = false;
       bar.replaceChildren(...parts);
+      restoreBarFocus();
       const nextH = bar.hidden ? 0 : bar.offsetHeight;
       if ((W.expanded || W.floating) && nextH !== prevH) fit(W);
     }
-    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: false }; }
+    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W) }; }
     // A frame only ever hears state for the bundle it runs: the newest such state, else the state it booted with.
     function frameState(W) {
       const s = W.state;
@@ -5505,6 +5609,9 @@
         || m.type === 'lw:files-list' || m.type === 'lw:files-stat' || m.type === 'lw:files-read-text'
         || m.type === 'lw:files-read-slice' || m.type === 'lw:files-close') {
         filesCall(W, port, m);
+      } else if (m.type === 'lw:hdf5-open' || m.type === 'lw:hdf5-list' || m.type === 'lw:hdf5-meta'
+        || m.type === 'lw:hdf5-slice' || m.type === 'lw:hdf5-close') {
+        hdf5Call(W, port, m);
       } else if (m.type === 'lw:hotkey' && typeof m.key === 'string' && /^[0-9]$/.test(m.key)) {
         if (W.floating && !W.expanded && !W.minimized && document.activeElement === W.frame && gesture() && typeof host.atrium === 'function') host.atrium('hotkey', m.key);
       } else if (m.type === 'lw:escape') {
@@ -5721,6 +5828,7 @@
       W.commentStates = null;
       W.pendingFrameFocus = false;
       W.sendGatePending = false;
+      if (hdf5Mod) hdf5Mod.onFrameTeardown(W);
       if (filesMod) {
         const fRes = filesMod.onFrameTeardown(W);
         if (fRes && fRes.hadLocalRead) W.local = null;
@@ -5775,6 +5883,21 @@
       catch (_e) { if (!stale()) fail('read_failed', 'Could not load local file bridge.'); return; }
       if (stale() || !mod) {
         if (port && W.port === port && W.gen === gen && !filesEligible(W)) fail('not_allowed', 'Local files are not available on this widget.');
+        return;
+      }
+      mod.handle(W, port, m);
+    }
+    async function hdf5Call(W, port, m) {
+      const fail = (code, message) => answer(W, port, m.id, false, { error: { code, message } });
+      if (!filesEligible(W)) return fail('not_allowed', 'HDF5 reading is not available on this widget.');
+      const gen = W.gen, acct0 = curAccountGen();
+      const stale = () => !port || W.port !== port || W.gen !== gen || cards.get(W.key) !== W
+        || curAccountGen() !== acct0 || !filesEligible(W);
+      let mod;
+      try { mod = await loadHdf5(); }
+      catch (_e) { if (!stale()) fail('read_failed', 'Could not load HDF5 reader.'); return; }
+      if (stale() || !mod) {
+        if (port && W.port === port && W.gen === gen && !filesEligible(W)) fail('not_allowed', 'HDF5 reading is not available on this widget.');
         return;
       }
       mod.handle(W, port, m);
@@ -6172,6 +6295,7 @@
         if (typeof d.is_guest_author === 'boolean') {
           const r = Number(d.rev) || 0;
           if (!W.authorEvent || !(r < W.authorEvent.rev)) W.authorEvent = { id: d.author_principal_id, guest: d.is_guest_author, rev: r };
+          if (hdf5Mod && !filesEligible(W)) hdf5Mod.terminateWidget(W);
           if (filesMod && !filesEligible(W)) filesMod.revokeOpenHandles(W);
           if (W.card) paintAuthor(W);
         }
@@ -6452,6 +6576,7 @@
       closeMenus();
       closeLiveListMenu(false);
       for (const W of stagedCards()) closeRuntime(W.key, { silent: true, fromTeardown: true });
+      if (hdf5Mod) hdf5Mod.onAuthPurge();
       if (filesMod) {
         for (const W of cards.values()) if (W.scope === 'local') filesMod.onFrameTeardown(W);
       }
