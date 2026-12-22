@@ -95,6 +95,13 @@ def _closing_fence(mark):
   return re.compile(r'^ {0,3}' + re.escape(mark[0]) + '{' + str(len(mark)) + r',}\s*$')
 
 
+QUESTION_LANGS = ('lyra-questions', 'lyra-question')
+
+
+def is_question_lang(lang):
+  return isinstance(lang, str) and lang.lower() in QUESTION_LANGS
+
+
 def _question_cards(body, depth=0):
   lines = body.splitlines()
   i = 0
@@ -108,7 +115,7 @@ def _question_cards(body, depth=0):
       start = i
       while i < len(lines) and not close.match(lines[i]):
         i += 1
-      if language.lower() == 'lyra-questions':
+      if is_question_lang(language):
         try:
           card = json.loads('\n'.join(lines[start:i]))
         except (ValueError, RecursionError):
@@ -140,7 +147,7 @@ def _allows_guest_answer(policy, handle):
 
 
 def _check_guest_card_reply(source, answer, handle):
-  if 'lyra-questions' not in source.lower() or not ANSWER_PREFIX.match(answer):
+  if 'lyra-question' not in source.lower() or not ANSWER_PREFIX.match(answer):
     return
   cards = list(_question_cards(source))
   if not cards:

@@ -118,7 +118,7 @@
         i += 1;
         var lang = (m[2] || '').slice(0, 32);
         var code = body.join('\n');
-        if (lang.toLowerCase() === QUESTIONS_LANG) {
+        if (/^lyra-questions?$/i.test(lang)) {
           var spec = parseQuestions(code);          // malformed JSON stays a literal code block
           if (spec) { out.push({ type: 'questions', spec: spec }); continue; }
         }

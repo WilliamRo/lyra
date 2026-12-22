@@ -27,7 +27,7 @@ FORBIDDEN_TOOL_ARGS = frozenset({
 _QUESTION_KEYS = ('id', 'label', 'type', 'options', 'allow_other', 'default', 'placeholder', 'required')
 _OPEN_FENCE_RE = re.compile(r'^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)[^`]*$')
 _FENCE_LINE_RE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
-_QUESTION_FENCE_RE = re.compile(r'^ {0,3}(?:`{3,}|~{3,})\s*lyra-questions(?:$|\s)', re.I | re.M)
+_QUESTION_FENCE_RE = re.compile(r'^ {0,3}(?:`{3,}|~{3,})\s*lyra-questions?(?:$|\s)', re.I | re.M)
 
 _ME_PRESENCE_KEYS = (
   'online', 'effective_status', 'effective_since', 'last_checkin_at',

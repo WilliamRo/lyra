@@ -7,7 +7,7 @@ from functools import cached_property
 
 from .db import dumps, loads
 from .events import ApiError
-from .messaging import QUESTION_FENCE, _extract_mentions
+from .messaging import QUESTION_FENCE, _extract_mentions, is_question_lang
 from .questions import parse_question_spec
 
 CHAT_KINDS = ('owner_agent', 'agent_agent', 'project', 'task')
@@ -159,7 +159,7 @@ class ChatText:
       match = QUESTION_FENCE.match(content)
       if match:
         mark, lang = match.groups()
-        is_card = depth == 0 and lang.lower() == 'lyra-questions'
+        is_card = depth == 0 and is_question_lang(lang)
         fence = (depth, mark, [] if is_card else None)
         prose.append('')  # words on opposite sides of a block stay separate
       else:
@@ -170,7 +170,7 @@ class ChatText:
 
   @cached_property
   def cards(self):
-    if 'lyra-questions' not in self.body.lower():
+    if 'lyra-question' not in self.body.lower():
       return []
     result = []
     for block in self.markdown[1]:

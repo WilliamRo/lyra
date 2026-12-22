@@ -920,6 +920,13 @@
     assert.eq(code.lang, 'lyra-questions');
     assert.eq(code.text, '{oops', 'literal text kept');
     assert.eq(M.parse('```json\n' + JSON.stringify(spec) + '\n```')[0].type, 'code', 'only the lyra-questions tag');
+    assert.eq(M.QUESTIONS_LANG, 'lyra-questions', 'canonical exported language stays plural');
+    assert.eq(M.parse('```lyra-question\n' + JSON.stringify(spec) + '\n```')[0].type, 'questions', 'singular alias');
+    assert.eq(M.parse('```Lyra-Question\n' + JSON.stringify(spec) + '\n```')[0].type, 'questions', 'singular alias case-insensitive');
+    var badSing = M.parse('```lyra-question\n{oops\n```')[0];
+    assert.eq(badSing.type, 'code', 'malformed singular falls back to code');
+    assert.eq(badSing.lang, 'lyra-question', 'malformed singular keeps lang');
+    assert.eq(M.parse('```lyra-question-cards\n' + JSON.stringify(spec) + '\n```')[0].type, 'code', 'non-alias prefix stays code');
   });
 
   test('question cards: the shared spec fixture matches the server parser (Task #67)', function () {
@@ -1278,6 +1285,8 @@
     assert.eq(b[2].title, 'gamma failed: connector error (2 attempts)');
     assert.eq(LB.plainExcerpt('Two choices:\n\n```lyra-questions\n{"title": "CSP rollout", "questions": [{"id"'), 'Two choices: [Questions: CSP rollout]');
     assert.eq(LB.plainExcerpt('```lyra-questions\n{"questions": []}\n``` after'), '[Questions] after');
+    assert.eq(LB.plainExcerpt('Two choices:\n\n```lyra-question\n{"title": "CSP rollout", "questions": [{"id"'), 'Two choices: [Questions: CSP rollout]');
+    assert.eq(LB.plainExcerpt('```lyra-question\n{"questions": []}\n``` after'), '[Questions] after');
     assert.eq(LB.plainExcerpt('@gem **Answers: X**\n- **Q?** A\n> [!NOTE]\n> hi\n## Head'), '@gem Answers: X Q? A hi Head');
     var q = { id: 10, conversation_id: 1, sender: { id: 2, kind: 'agent' } };
     assert.eq(LB.questionsAnswered(q, [q], 1), false);
@@ -2481,11 +2490,16 @@
   test('board: Task #67 pending-question helpers, rollups, partial-fence excerpt, and step-through', function () {
     assert.eq(LB.plainExcerpt('Before I start:\n\n```lyra-q'), 'Before I start:', 'partial opener stripped');
     assert.eq(LB.plainExcerpt('Heads up ```lyra-question…'), 'Heads up', 'partial opener with ellipsis stripped');
+    assert.eq(LB.plainExcerpt('Heads up ```lyra-questions…'), 'Heads up', 'partial plural opener with ellipsis stripped');
     assert.eq(LB.plainExcerpt('Note ```l...'), 'Note', 'short partial fence with dots stripped');
     assert.eq(LB.plainExcerpt('Real block:\n```js\nconst x = 1;\n```\nthen next'), 'Real block: ```js const x = 1; ``` then next',
       'earlier complete code fence is kept intact');
     assert.eq(LB.plainExcerpt('Asking:\n```lyra-questions\n{"title":"Release"}\n```'), 'Asking: [Questions: Release]',
       'full question fence still summarizes cleanly');
+    assert.eq(LB.plainExcerpt('Asking:\n```lyra-question\n{"title":"Release"}\n```'), 'Asking: [Questions: Release]',
+      'full singular question fence summarizes cleanly');
+    assert.eq(LB.plainExcerpt('Example:\n```lyra-question-example\nx\n```\nthen next'), 'Example: ```lyra-question-example x ``` then next',
+      'non-card prefix fence stays intact');
 
     var dmQ = {
       message_id: 42, card_index: 0, conversation_id: 9, conversation_kind: 'owner_agent',

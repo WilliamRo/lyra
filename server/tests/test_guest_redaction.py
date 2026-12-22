@@ -144,6 +144,14 @@ class GuestRedactionTests(ServerCase):
     self.assertIn(MASK, json.loads(projected.splitlines()[1])['title'])
     self.assertNotIn('lilac', projected)
     self.assertEqual(self.get(self.path, self.o)['messages'][0]['body'], body)
+    singular_card = json.dumps({'title': 's' * 153 + ' ' + LOCAL, 'can_answer': 'all', 'questions': [{'label': 'Ready?'}]})
+    singular_body = '~~~lyra-question\n' + singular_card.replace('.local', r'\u002elocal') + '\n~~~'
+    self.post(singular_body, self.a)
+    self.assertTrue(all('lilac' not in q['title'] for q in self.get('questions/open')['questions']))
+    s_projected = self.get(self.path)['messages'][-1]['body']
+    self.assertIn(MASK, json.loads(s_projected.splitlines()[1])['title'])
+    self.assertNotIn('lilac', s_projected)
+    self.assertEqual(self.get(self.path, self.o)['messages'][-1]['body'], singular_body)
 
   def test_workspace_history_timeline_and_cache(self):
     self.post()
@@ -306,7 +314,8 @@ class GuestRedactionTests(ServerCase):
     mid = self.post('Ordinary parent')['id']
     for value in (TOKEN, KEY, 'Bearer ' + 'sample42' * 4, 'Authorization: Token ' + '9abc' * 5,
                   'Authorization: ' + 'a' * 19 + '1', 'Bearer ' + 'eyJabc.eyJdef.fake',
-                  '~~~lyra-questions\n{"title":"' + TOKEN.replace('_', '\\u005f') + '"}\n~~~'):
+                  '~~~lyra-questions\n{"title":"' + TOKEN.replace('_', '\\u005f') + '"}\n~~~',
+                  '~~~lyra-question\n{"title":"' + TOKEN.replace('_', '\\u005f') + '"}\n~~~'):
       for who in (self.o, self.a, self.g):
         self.api(who, 'POST', self.path, {'body': value}, expected=422)
       self.api(self.o, 'POST', f'messages/{mid}/comments', {'quote_text': value, 'body': 'Look'}, expected=422)

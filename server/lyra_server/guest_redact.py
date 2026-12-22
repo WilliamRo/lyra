@@ -38,7 +38,7 @@ _ENUMS = frozenset(('kind', 'type', 'role', 'status', 'state', 'stage', 'phase',
 
 def _card_text(value, transform):
   # A quoted escape can render as a path, host or credential in a question card.
-  if '\\' in value and 'lyra-questions' in value.lower():
+  if '\\' in value and 'lyra-question' in value.lower():
     def clean(match):
       try:
         raw = json.loads(match[0])

@@ -1033,6 +1033,9 @@ class GuestAccountTests(ServerCase):
     mixed = thread(card(['alice']) + '\n' + other_card)
     self.assertIn('message', call(alice, 'POST', mixed, {'body':'**Answers: Decision**\n- **Choice:** A'}))
     self.assertEqual(call(alice, 'POST', mixed, {'body':'**Answers: Private**\n- **Owner choice:** A'}, 403)['error'], 'question_card_forbidden')
+    singular_path = thread(card(['alice'], 'Singular').replace('```lyra-questions', '```lyra-question'))
+    self.assertEqual(call(bob, 'POST', singular_path, {'body':'**Answers: Singular**\n- **Choice:** A'}, 403)['error'], 'question_card_forbidden')
+    self.assertIn('message', call(alice, 'POST', singular_path, {'body':'**Answers: Singular**\n- **Choice:** A'}))
     # Task #407: multi-card guest ACL with trailing Additional notes + exact-length tie-break
     guest_slot = '\x60\x60\x60lyra-questions\n' + json.dumps({
       'title': 'Slot', 'can_answer': 'guests', 'questions': [{'id': 'slot', 'label': 'Slot?', 'type': 'text'}]
@@ -7371,6 +7374,17 @@ class PendingQuestionTests(ServerCase):
     self.assertEqual((row['title'], row['has_title']), ('Pick a split', False), 'untitled: first label, flagged')
     shouty = self.say(agent, self.card('Case').replace('```lyra-questions', '```Lyra-Questions'))
     self.assertIn((shouty['id'], 0), self.keys(owner), 'the fence tag is case-insensitive, as on the board')
+    singular = self.say(agent, self.card('Singular').replace('```lyra-questions', '```lyra-question'))
+    singular_case = self.say(agent, self.card('Singular Case').replace('```lyra-questions', '```Lyra-Question'))
+    non_card = self.say(agent, self.card('Not Card').replace('```lyra-questions', '```lyra-question-cards'))
+    keys_now = self.keys(owner)
+    self.assertIn((singular['id'], 0), keys_now, 'singular lyra-question alias opens in Needs you')
+    self.assertIn((singular_case['id'], 0), keys_now, 'singular alias is case-insensitive')
+    self.assertNotIn((non_card['id'], 0), keys_now, 'lyra-question-cards is not a question card')
+    self.reply(owner, singular['id'], '**Answers: Singular**\n- **Which split?** Val')
+    self.reply(owner, singular_case['id'], '**Answers: Singular Case**\n- **Which split?** Test')
+    self.assertNotIn((singular['id'], 0), self.keys(owner))
+    self.assertNotIn((singular_case['id'], 0), self.keys(owner))
     bad = self.say(agent, '```lyra-questions\n{"questions": [oops\n```')
     peer = self.say(agent, self.card('Between agents'), to=other.handle)
     named = self.say(agent, self.card('For a guest', can_answer=['someone']))

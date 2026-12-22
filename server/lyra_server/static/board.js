@@ -734,11 +734,11 @@
   // previews (reply quotes, conversation rows, notifications). "Questions: <title>" stands in for a card.
   function plainExcerpt(text) {
     var s = String(text == null ? '' : text);
-    s = s.replace(/```lyra-questions[\s\S]*?(?:```|$)/gi, function (block) {
+    s = s.replace(/```lyra-questions?(?=\s)[\s\S]*?(?:```|$)/gi, function (block) {
       var m = /"title"\s*:\s*"((?:[^"\\]|\\.){1,80})"/.exec(block);
       return ' [Questions' + (m ? ': ' + m[1].replace(/\\(.)/g, '$1') : '') + '] ';
     });
-    s = s.replace(/```(?:l(?:y(?:r(?:a(?:-(?:q(?:u(?:e(?:s(?:t(?:i(?:o(?:n)?)?)?)?)?)?)?)?)?)?)?)?)?(?:…|\.{3})?\s*$/i, '');
+    s = s.replace(/```(?:l(?:y(?:r(?:a(?:-(?:q(?:u(?:e(?:s(?:t(?:i(?:o(?:ns?)?)?)?)?)?)?)?)?)?)?)?)?)?(?:…|\.{3})?\s*$/i, '');
     s = s.replace(/\*\*|__|~~/g, '').replace(/^\s*#{1,6}\s+/gm, '').replace(/^\s*>\s?(\[![a-z]+\]\s*)?/gim, '')
       .replace(/^\s*(?:[-*+]|\d{1,3}[.)])\s+/gm, '');
     return s.replace(/\s+/g, ' ').trim();

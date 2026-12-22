@@ -9966,7 +9966,7 @@ function questionsFor(m) {
     if (allSpecs) return allSpecs;
     allSpecs = [];
     const walk = (bs, d) => { for (const b of bs || []) { if (b.type === 'questions') allSpecs.push(d ? null : b.spec); else if (b.children) walk(b.children, d + 1); } };
-    if (m.body && m.body.toLowerCase().includes('lyra-questions')) walk(MOD.md.parse(m.body), 0);
+    if (m.body && m.body.toLowerCase().includes('lyra-question')) walk(MOD.md.parse(m.body), 0);
     return allSpecs;
   };
   return (spec, index) => {

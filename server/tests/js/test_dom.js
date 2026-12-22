@@ -1314,6 +1314,14 @@
     assert.ok(none.querySelector('.md-q.is-readonly'), 'without a callback the card is a static preview');
     M.renderInto(none, '```lyra-questions\n{broken\n```');
     assert.ok(!none.querySelector('.md-q') && none.querySelector('.md-code-lang').textContent === 'lyra-questions', 'fallback');
+    M.renderInto(none, '```lyra-question\n' + JSON.stringify(spec) + '\n```');
+    assert.ok(none.querySelector('.md-q.is-readonly'), 'singular static preview');
+    M.renderInto(none, '```lyra-question\n' + JSON.stringify(spec) + '\n```', {
+      questions: function (s) { return { state: 'active', answers: M.initialAnswers(s), onChange: function () {}, onSubmit: function () {} }; },
+    });
+    assert.ok(none.querySelector('.md-q:not(.is-readonly)'), 'singular interactive card');
+    M.renderInto(none, '```lyra-question\n{broken\n```');
+    assert.ok(!none.querySelector('.md-q') && none.querySelector('.md-code-lang').textContent === 'lyra-question', 'singular fallback');
     assert.eq(M.readAnswers({ questions: [{ id: 'x', label: 'X' }] }, '- **constructor** bad'), null);
   });
 

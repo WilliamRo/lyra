@@ -162,15 +162,18 @@ class PolicyHookTests(ServerCase):
       self.assertIn('no_local_paths', self.dry(path))
     valid = self.dry(CARD, awaiting_owner=True)
     self.assertFalse(valid)
+    singular_card = CARD.replace('~~~lyra-questions', '~~~lyra-question', 1)
+    self.assertFalse(self.dry(singular_card, awaiting_owner=True))
     malformed = CARD.replace('"type": "choice", ', '')
-    for body in (malformed, CARD[: -3], '~~~lyra-questions\n{}\n~~~'):
+    for body in (malformed, CARD[: -3], '~~~lyra-questions\n{}\n~~~', '~~~lyra-question\n{}\n~~~'):
       self.assertEqual(self.dry(body, awaiting_owner=True), {'valid_question_card', 'awaiting_owner_requires_card'})
     oversized = CARD.replace('"Monday"', '9' * 400)
     self.assertIn('valid_question_card', self.dry(oversized))
     self.assertEqual(self.dry(CARD, comment=True, awaiting_owner=True),
                      {'valid_question_card', 'awaiting_owner_requires_card'})
     quoted = '\n'.join('> '+ln for ln in CARD.splitlines())
-    for example in (quoted, '~~~~example\n'+malformed+'\n~~~~'):
+    quoted_singular = '\n'.join('> '+ln for ln in singular_card.splitlines())
+    for example in (quoted, quoted_singular, '~~~~example\n'+malformed+'\n~~~~', '~~~lyra-question-cards\n{}\n~~~'):
       self.assertEqual(self.dry(example, awaiting_owner=True), {'awaiting_owner_requires_card'})
     self.assertEqual(self.dry(CARD.replace('"owner"', '"guests"'), awaiting_owner=True), {'awaiting_owner_requires_card'})
     self.assertEqual(self.app.db.one('SELECT COUNT(*) FROM messages')[0], before)

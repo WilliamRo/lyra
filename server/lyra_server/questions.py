@@ -14,7 +14,7 @@ from .db import loads
 from .events import ApiError
 from .guest_redact import for_viewer
 from .guests import GUEST_CHATS
-from .messaging import QUESTION_FENCE, QUESTION_QUOTE
+from .messaging import QUESTION_FENCE, QUESTION_QUOTE, is_question_lang
 
 
 # === Card specs: a Python port of markdown.js parseQuestions (validity must match) ===
@@ -125,7 +125,7 @@ def card_specs(body, depth=0):
       start = i
       while i < len(lines) and not close.match(lines[i]):
         i += 1
-      if language.lower() == 'lyra-questions':
+      if is_question_lang(language):
         spec = parse_question_spec('\n'.join(lines[start:i]), keep_preview=True)
         if spec:
           yield depth, spec
@@ -239,7 +239,7 @@ class QuestionsMixin:
     kinds = ','.join('?' * len(QUESTION_KINDS))
     rows = {r['id']: r for r in c.execute(
       ROW_SQL + f" WHERE m.comment_thread_id IS NULL AND p.kind='agent' AND cv.kind IN ({kinds}) "
-                "AND instr(lower(m.body), 'lyra-questions') > 0",
+                "AND instr(lower(m.body), 'lyra-question') > 0",
       QUESTION_KINDS)}
     ids = list(rows)
     for n in range(0, len(ids), 400):
@@ -316,7 +316,7 @@ class QuestionsMixin:
     """Close what this message answers or supersedes, then open its own cards."""
     self._questions_apply_reply(row, emit)
     if (row['sender_kind'] != 'agent' or row['conversation_kind'] not in QUESTION_KINDS
-        or 'lyra-questions' not in row['body'].lower()):
+        or 'lyra-question' not in row['body'].lower()):
       return
     for index, (depth, spec) in enumerate(card_specs(row['body'])):
       if depth:

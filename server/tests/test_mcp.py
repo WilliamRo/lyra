@@ -2142,6 +2142,8 @@ class McpPhase1Tests(unittest.TestCase):
       {'to': 'owner', 'title': 'Empty ev', 'evidence': '', 'questions': [{'label': 'Q?'}]},
       {'to': 'owner', 'title': 'Blank ev', 'evidence': '   \n\t  ', 'questions': [{'label': 'Q?'}]},
       {'to': 'owner', 'title': 'Bad ev', 'evidence': '```lyra-questions\n{}\n```', 'questions': [{'label': 'Q?'}]},
+      {'to': 'owner', 'title': 'Bad ev singular', 'evidence': '```lyra-question\n{}\n```', 'questions': [{'label': 'Q?'}]},
+      {'to': 'owner', 'title': 'Bad ev singular tilde', 'evidence': '~~~lyra-question\n{}\n~~~', 'questions': [{'label': 'Q?'}]},
       {'to': 'owner', 'title': 'Unclosed', 'evidence': '```python\ncode', 'questions': [{'label': 'Q?'}]},
       {'to': 'owner', 'title': 'Empty opt', 'evidence': 'ok', 'questions': [{'label': 'Pick', 'type': 'choice', 'options': []}]},
     ):
