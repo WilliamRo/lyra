@@ -689,6 +689,14 @@ class Task371SenateRedesignE2E(unittest.TestCase):
           'input_tokens': 100000, 'output_tokens': 20000, 'cost_amount': '12.50', 'cost_currency': 'CNY',
           'cost_verified': True, 'finished_at': time.time() + 1,
         }]})
+    # Task #435: a subscription seat has its own cost and a turn without usage; neither is API spend, on either page.
+    sub = self._join_seat('submax', 'Sub Max', host='sub-host')
+    self._checkin(sub, release=self.cur_rel, caps={**self.cur_caps, 'usage_ledger': True})
+    sub.call('POST', '/api/v1/usage/turns', {'rows': [
+      {'turn_id': 't435-sub-1', 'model': 'claude-opus-4-6', 'input_tokens': 9000, 'output_tokens': 900, 'cost_usd': '4321.00',
+       'cost_verified': True, 'finished_at': now - 60},
+      {'turn_id': 't435-sub-2', 'model': 'claude-opus-4-6', 'usage_missing': True, 'finished_at': now - 50}]})
+    api_foot = 'This month, all API usage: CN¥12.50 · US$1.25. Each currency is kept apart; nothing is converted.'
 
     c = self._open_senate(1440, 900, 'light')
     c.wait_for("document.querySelectorAll('#api-spend .spend-row').length === 10"
@@ -714,8 +722,7 @@ class Task371SenateRedesignE2E(unittest.TestCase):
     self.assertTrue(all(ch == '2 seats' for ch in p1['chips']), p1['chips'])
     self.assertFalse(p1['hasDump'])
     # Fleet-wide totals include BOTH Page 1 USD and Page 2 CNY!
-    self.assertIn('US$1.25', p1['foot'])
-    self.assertIn('CN¥12.50', p1['foot'])
+    self.assertEqual(p1['foot'], api_foot)
 
     # Clicking the seat chip discloses seat names cleanly without opening Spend sheet, and survives BOTH live refresh & cached repaint with focus preserved.
     first_pool_id = c.eval("document.querySelector('#api-spend .spend-row:first-child').dataset.poolId")
@@ -763,8 +770,7 @@ class Task371SenateRedesignE2E(unittest.TestCase):
     c.wait_for("document.querySelector('#api-spend-pager').textContent.includes('2/')"
                " && document.querySelectorAll('#api-spend .spend-row').length === 2", timeout=4)
     p2_foot = c.eval("document.querySelector('#api-spend .spend-foot').textContent")
-    self.assertIn('US$1.25', p2_foot)
-    self.assertIn('CN¥12.50', p2_foot)
+    self.assertEqual(p2_foot, api_foot)
     self.board_click(c, '#api-spend .spend-row:last-child button')
     c.wait_for("document.getElementById('spend-dialog')?.open === true", timeout=8)
     self.assertEqual([e for e in c.console_problems() if 'favicon' not in e], [])

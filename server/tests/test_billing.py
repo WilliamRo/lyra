@@ -1017,6 +1017,45 @@ class BillingApiTests(ServerCase):
     for code,nanos in (('USD',1),('JPY',0)):
       self.assertEqual(billing.row_cost({'currency':code,'input_tokens':1},{'input':500000,'output':0}),nanos)
 
+  def test_usage_api_totals_leave_out_subscription_seats(self):
+    n = self._n
+    sub = self.agent(self.o, f'maxseat{n}', provider='anthropic')
+    self.checkin(sub, provider='anthropic', connector='legatus', capabilities={'usage_ledger': True},
+                 account={'provider': 'anthropic', 'key': self.account_key(sub.account_secret, 'anthropic', f'max-{n}'),
+                          'label': 'Claude Max'})
+    yuan = self.agent(self.o, f'yuan{n}', provider='anthropic')
+    self.api_checkin(yuan, 'e' * 24 + f'{n:08x}')
+    yid = self.app.db.one('SELECT pool_id FROM principals WHERE id=?', (yuan.pid,))[0]
+    self.api(self.o, 'POST', f'billing/pools/{yid}/currency', {'currency': 'CNY'}, 201)
+    usage = lambda q='': self.api(self.o, 'GET', 'billing/usage?period=month' + q)
+    before = usage()                                  # one class-wide ledger: compare what this test adds
+    at = self.clock()
+    def turns(cost, code):
+      return [{'turn_id': 'paid', 'line_no': 0, 'model': 'claude-opus-5-5', 'finished_at': at, 'input_tokens': 1000,
+               'output_tokens': 100, 'cost_amount': cost, 'cost_currency': code, 'cost_verified': True},
+              {'turn_id': 'odd', 'line_no': 0, 'model': 'no-such-model', 'finished_at': at, 'input_tokens': 700, 'output_tokens': 70},
+              {'turn_id': 'gone', 'line_no': 0, 'model': 'claude-opus-5-5', 'finished_at': at, 'usage_missing': True}]
+    for agent, cost, code in ((self.seat, '1.25', 'USD'), (yuan, '12.50', 'CNY'), (sub, '40', 'USD')):
+      self.assertEqual({r['status'] for r in self.post(agent, turns(cost, code))['results']}, {'created'})
+    self.assertIsNotNone(self.app.db.one('SELECT pool_id FROM principals WHERE id=?', (sub.pid,))[0])   # a real seat in a real pool
+    self.assertEqual([r['pool_id'] for r in self.app.db.all('SELECT pool_id FROM usage_ledger WHERE principal_id=?', (sub.pid,))], [None] * 3)
+    after = usage()
+    def added(pick):
+      def money(d, code):
+        return (pick(d)['totals_by_currency'].get(code) or {'amount_nanos': 0})['amount_nanos']
+      return {**{c: money(after, c) - money(before, c) for c in ('USD', 'CNY')},
+              **{k: pick(after)[k] - pick(before)[k] for k in ('rows', 'unpriced_turns', 'unpriced_tokens', 'missing_turns')}}
+    self.assertEqual(added(lambda d: d['api_totals']), {'USD': 1_250_000_000, 'CNY': 12_500_000_000, 'rows': 6,
+                                                        'unpriced_turns': 2, 'unpriced_tokens': 1540, 'missing_turns': 2})
+    self.assertEqual(added(lambda d: d), {'USD': 41_250_000_000, 'CNY': 12_500_000_000, 'rows': 9,
+                                          'unpriced_turns': 3, 'unpriced_tokens': 2310, 'missing_turns': 3})
+    # The other filters still apply, and an empty set is zeros rather than an error.
+    only = usage(f'&principal={sub.pid}')
+    self.assertEqual((only['rows'], only['totals']['usd'], only['api_totals']['rows'], only['api_totals']['totals_by_currency'],
+                      only['api_totals']['missing_turns']), (3, 'US$40.00', 0, {}, 0))
+    pool = usage(f'&pool={yid}')
+    self.assertEqual(pool['api_totals'], {k: pool[k] for k in pool['api_totals']})
+
   # --- Legatus drift ---
 
   def test_legatus_drift_labels_and_connector_health(self):

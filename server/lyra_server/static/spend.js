@@ -1723,9 +1723,10 @@
     }
     box.append(pagerSlot);
     // Every currency apart: there is no exchange rate, so nothing adds up across them. What a total cannot count
-    // (turns without usage, unpriced turns) stays next to it. Fleet-wide across all pools.
-    const all = d && d.monthAll ? groups(d.monthAll).filter((g) => g.priced_rows).map((g) => g.amount_text) : [];
-    const gaps = d && d.monthAll ? warnings(d.monthAll) : [];
+    // (turns without usage, unpriced turns) stays next to it. Every API-key pool, on any page; no subscription seats.
+    const foot = d && d.monthAll ? (d.monthAll.api_totals || d.monthAll) : null;
+    const all = foot ? groups(foot).filter((g) => g.priced_rows).map((g) => g.amount_text) : [];
+    const gaps = foot ? warnings(foot) : [];
     if (all.length || gaps.length) {
       box.append(h('p', { class: 'muted spend-foot' }, `This month, all API usage: ${all.join(' · ') || 'nothing priced'}.`,
         gaps.length ? h('span', { class: 'warn-text', text: ` Not counted: ${gaps.join(', ')}.` }) : null,

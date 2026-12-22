@@ -10,6 +10,7 @@ per-currency subtotals apart, and its period cells wrap two per line on a phone.
 dark.
 """
 import os
+import re
 from pathlib import Path
 import sys
 import time
@@ -493,6 +494,42 @@ class Task281CurrencyE2E(unittest.TestCase):
           self.assertTrue(all(v['rows'] == 1 for v in got.values()), got)
         c.eval("new Promise((r) => setTimeout(r, 400))")
         self.shot(c, f'281-senate-{width}-{theme}')
+
+  def test_senate_footer_counts_api_key_pools_only(self):
+    # Task #435: a subscription seat's own cost and gaps are not API spend.
+    b, now = self.board, time.time()
+    inv = b.owner.call('POST', '/api/v1/admin/invites', {'display_name': 'Solo', 'handle': 'solo'})
+    solo = Http(b.base)
+    j = solo.call('POST', '/api/v1/join', {
+      'invite_code': inv['code'], 'client_key': 'qa-solo-client-key-0123', 'handle': 'solo', 'host': 'studio',
+      'provider': 'anthropic', 'runtime': 'claude', 'connector': 'legatus', 'address': 'anthropic://studio/solo',
+      'modes': ['queue', 'jump'], 'capabilities': {'images': True}})
+    solo.token = j['token']
+    solo.call('POST', '/api/v1/checkin', {
+      'instance_id': 'qa-solo', 'modes': ['queue', 'jump'], 'connector': 'legatus', 'runtime': 'claude',
+      'capabilities': {'images': True, 'usage_ledger': True}, 'status': {'model': 'claude-opus-5-5', 'busy': False}, 'host_metrics': {},
+      'account': {'provider': 'anthropic', 'key': 'c' * 32, 'label': 'Claude Max'}})
+    month = lambda: b.owner.call('GET', '/api/v1/billing/usage?period=month')
+    before = month()
+    solo.call('POST', '/api/v1/usage/turns', {'rows': [
+      {'turn_id': 's1', 'line_no': 0, 'model': 'claude-opus-5-5', 'finished_at': now - 60, 'input_tokens': 9000, 'output_tokens': 900,
+       'cost_usd': '4321.00', 'cost_verified': True},
+      {'turn_id': 's2', 'line_no': 0, 'model': 'no-such-model', 'finished_at': now - 50, 'input_tokens': 700, 'output_tokens': 70},
+      {'turn_id': 's3', 'line_no': 0, 'model': 'claude-opus-5-5', 'finished_at': now - 40, 'usage_missing': True}]})
+    after = month()
+    self.assertEqual((after['unpriced_turns'], after['missing_turns']), (1, 2), after)       # the full ledger does hold them
+    self.assertGreater(after['totals']['cost_nusd'], 4321 * 10**9)
+    self.assertEqual(after['api_totals'], before['api_totals'])
+    usd = before['totals']['usd']                                            # API pools alone, before the subscription turns
+    for width, height, theme in ((1440, 900, 'light'), (390, 844, 'dark')):
+      with self.subTest(width=width, theme=theme):
+        c = self.page(width, height, theme)
+        self.board_click(c, '.tab[data-tab="senate"]')
+        c.wait_for("!!document.querySelector('#api-spend .spend-foot') && !document.querySelector('#api-spend')?.textContent.includes('…')", timeout=12)
+        foot = c.eval("document.querySelector('#api-spend .spend-foot').textContent")
+        self.assertRegex(foot, r'^This month, all API usage: CN¥[\d.]+ · JP¥[\d,]+ · KWD [\d.]+ · ' + re.escape(usd) + r'\. '
+                               r'Not counted: 1 turn without usage\. Each currency is kept apart; nothing is converted\.$')
+        self.shot(c, f'435-footer-{width}-{theme}')
 
 
 if __name__ == '__main__':

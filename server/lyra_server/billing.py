@@ -544,7 +544,9 @@ class BillingMixin:
           args.append(val)
       w = ' AND '.join(where)
       out = {'period': period, 'start': start, 'end': now, 'timezone': tz_name if period == 'today' else 'UTC',
-             'catalog_as_of': pricing_catalog()['as_of'], **self._totals(c, w, args)}
+             'catalog_as_of': pricing_catalog()['as_of'], **self._totals(c, w, args),
+             # Ingest sets pool_id only for API-key pools, so this leaves out subscription, cloud and local seats.
+             'api_totals': self._totals(c, w + ' AND pool_id IS NOT NULL', args)}
       out['pools'] = []
       ids = {r[0] for r in c.execute(f'SELECT DISTINCT pool_id FROM usage_ledger WHERE {w} AND pool_id IS NOT NULL', args)}
       if pool:

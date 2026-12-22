@@ -68,7 +68,7 @@
     "skills.css": "bf0d6ab8",
     "skills.js": "beca2b15",
     "spend.css": "24fc665b",
-    "spend.js": "3c7a7381",
+    "spend.js": "e412746b",
     "sse-share.js": "f9602925",
     "store.js": "910884ae",
     "task-gantt.css": "ebd32068",
