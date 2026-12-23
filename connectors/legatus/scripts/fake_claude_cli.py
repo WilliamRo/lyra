@@ -176,9 +176,11 @@ class FakeClaudeServer:
             sys.stderr.write(f"FORBIDDEN_ENV:{','.join(sorted(bad_env))}\n")
             sys.stderr.flush()
             sys.exit(9)
-        for req_var, req_val in (("DISABLE_UPDATES", "1"), ("DISABLE_AUTOUPDATER", "1"), ("DISABLE_AUTO_COMPACT", "1")):
+        one_shot = "--no-session-persistence" in self.argv
+        for req_var, req_val in (("DISABLE_UPDATES", "1"), ("DISABLE_AUTOUPDATER", "1"),
+                                 ("DISABLE_AUTO_COMPACT", "1" if one_shot else None)):
             if os.environ.get(req_var) != req_val and not self.script.get("skip_env_assert"):
-                sys.stderr.write(f"MISSING_ENV:{req_var}\n")
+                sys.stderr.write(f"{'MISSING' if req_val else 'FORBIDDEN'}_ENV:{req_var}\n")
                 sys.stderr.flush()
                 sys.exit(9)
         has_claude_config_dir = any(k.upper() == "CLAUDE_CONFIG_DIR" for k in os.environ)
@@ -824,6 +826,45 @@ class FakeClaudeServer:
                 usage={"input_tokens": 193000, "cache_read_input_tokens": 27000, "cache_creation_input_tokens": 5000},
                 context_window=cw,
                 model_usage=spec.get("model_usage"),
+            )
+            return
+
+        if spec.get("action") == "native_compact_turn":
+            # Claude Code's own auto-compact in the middle of a turn, with the frames CLI 2.1.354 sends.
+            def top_level(content, tokens):
+                self.emit({
+                    "type": "assistant",
+                    "parent_tool_use_id": None,
+                    "message": {"role": "assistant", "model": self.current_model, "content": content,
+                                "usage": {"input_tokens": tokens, "cache_read_input_tokens": 0,
+                                          "cache_creation_input_tokens": 0}},
+                })
+
+            top_level([{"type": "tool_use", "id": "toolu_before", "name": "Read", "input": {"file_path": "a.txt"}}], 180000)
+            self.emit({
+                "type": "user",
+                "parent_tool_use_id": None,
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_before", "content": "ok"}]},
+            })
+            self.emit({"type": "system", "subtype": "status", "status": "compacting", "compact_output_chars": 0})
+            self.emit({"type": "system", "subtype": "status", "status": None, "compact_result": "success"})
+            self.emit({
+                "type": "system",
+                "subtype": "compact_boundary",
+                "compact_metadata": {"trigger": "auto", "pre_tokens": 186000, "post_tokens": 8000, "duration_ms": 5600},
+            })
+            self.emit({
+                "type": "user",
+                "isSynthetic": True,
+                "parent_tool_use_id": None,
+                "message": {"role": "user", "content": [{"type": "text", "text": "SUMMARY_SENTINEL of the earlier work"}]},
+            })
+            top_level([{"type": "text", "text": "Finished after compaction"}], 20000)
+            self._emit_result(
+                text="Finished after compaction",
+                usage={"input_tokens": 200000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                context_window=int(spec.get("context_window", 200000)),
             )
             return
 

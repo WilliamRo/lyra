@@ -258,7 +258,8 @@ class ConfigAndLaunchTests(Isolated, unittest.TestCase):
         settings = _private_write(self.profile / "settings.json", json.dumps({"env": allowed}))
         cfg.update(auth_mode="api_key", env={"CLAUDE_CODE_OAUTH_TOKEN": credential, "CLAUDE_CONFIG_DIR": "wrong",
                                             "ANTHROPIC_PROFILE": "other", "ANTHROPIC_OTHER": "drop",
-                                            "CLAUDECODE": "1", "GIT_TERMINAL_PROMPT": "1"})
+                                            "CLAUDECODE": "1", "GIT_TERMINAL_PROMPT": "1",
+                                            "DISABLE_AUTO_COMPACT": "1"})
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": ""}):
             with _isolated_managed_check():
                 self.assertEqual(claude.doctor_preflight(cfg), "api_key mode")
@@ -267,8 +268,9 @@ class ConfigAndLaunchTests(Isolated, unittest.TestCase):
                 self.assertNotIn(key, env)
             self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(self.profile))
             self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
-            for key in ("DISABLE_UPDATES", "DISABLE_AUTOUPDATER", "DISABLE_AUTO_COMPACT"):
+            for key in ("DISABLE_UPDATES", "DISABLE_AUTOUPDATER"):
                 self.assertEqual(env[key], "1")
+            self.assertNotIn("DISABLE_AUTO_COMPACT", env)
             for key in ("hooks", "permissions", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport",
                         "otelHeadersHelper", "mcpServers", "statusLine", "fileSuggestion"):
                 _private_write(settings, json.dumps({"env": allowed, key: {}}))
@@ -369,7 +371,7 @@ class ConfigAndLaunchTests(Isolated, unittest.TestCase):
             "LYRA_LEGATUS_STATE_DIR": str(self.state),
             "DISABLE_UPDATES": "0",
             "DISABLE_AUTOUPDATER": "0",
-            "DISABLE_AUTO_COMPACT": "0",
+            "DISABLE_AUTO_COMPACT": "1",
         }):
             cfg = config.validate(self.definition)["agy-test"]
             env = config.provider_environment(cfg)
@@ -380,7 +382,7 @@ class ConfigAndLaunchTests(Isolated, unittest.TestCase):
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(self.profile.resolve()))
         self.assertEqual(env["DISABLE_UPDATES"], "1")
         self.assertEqual(env["DISABLE_AUTOUPDATER"], "1")
-        self.assertEqual(env["DISABLE_AUTO_COMPACT"], "1")
+        self.assertNotIn("DISABLE_AUTO_COMPACT", env)  # Claude Code compacts itself (Task #439).
 
     def test_validate_profile_settings_rejects_disallowed_and_allows_benign(self):
         # Absent settings.json is valid.
@@ -1191,6 +1193,31 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.TimeoutError):
             await ad_to.compact(0.2)
         self.assertIsNone(ad_to.connection)
+
+    async def test_native_auto_compaction_inside_a_turn(self):
+        ad = self.make_adapter({"turns": [{"action": "three_call_turn"}, {"action": "native_compact_turn"},
+                                          {"reply_text": "next turn"}]})
+        with _isolated_managed_check():
+            await ad.open([str(self.wrapper)], log_path=None, profile_dir=self.profile)
+        await ad.prompt("learn the window size")
+        self.events.clear()
+
+        result = await ad.prompt("one long turn")
+        self.assertEqual(result["stopReason"], "end_turn")
+        kinds = [e["kind"] for e in self.events]
+        self.assertEqual(kinds.count("session.compacted"), 1)
+        self.assertEqual(kinds.count("turn.finished"), 1)
+        self.assertLess(kinds.index("session.compacted"), kinds.index("turn.finished"))
+        usage = [e["usage"] for e in self.events if e["kind"] == "usage"]
+        self.assertEqual([u["used"] for u in usage], [8000, 20000])  # After compaction, then the last call.
+        self.assertEqual(ad.context_pct, 10)
+        finals = [e["text"] for e in self.events if e["kind"] == "message.final"]
+        self.assertEqual(finals, ["Finished after compaction"])
+        self.assertNotIn("SUMMARY_SENTINEL", json.dumps(self.events))
+
+        # The session stays open and answers the next message.
+        self.assertEqual((await ad.prompt("next"))["stopReason"], "end_turn")
+        await ad.close()
 
     async def test_subagent_and_web_tools_redaction_and_guest_coarse(self):
         # Owner turn with subagent Read + WebSearch + WebFetch + §17.9 credential/private-host redaction

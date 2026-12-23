@@ -316,6 +316,7 @@ class HostLaunchAndWorkspaceTests(_HostTestMixin, Isolated, fixture.ServerCase):
             "ANTHROPIC_API_KEY": "sk-leak",
             "CLAUDECODE": "1",
             "DISABLE_UPDATES": "0",
+            "DISABLE_AUTO_COMPACT": "1",
         }):
             cfg = config.validate(self.definition)["claude-host"]
             env = config.provider_environment(cfg)
@@ -325,7 +326,7 @@ class HostLaunchAndWorkspaceTests(_HostTestMixin, Isolated, fixture.ServerCase):
             self.assertNotIn("CLAUDECODE", env)
             self.assertEqual(env["DISABLE_UPDATES"], "1")
             self.assertEqual(env["DISABLE_AUTOUPDATER"], "1")
-            self.assertEqual(env["DISABLE_AUTO_COMPACT"], "1")
+            self.assertNotIn("DISABLE_AUTO_COMPACT", env)
 
             # quota.local_identity reads fake ~/.claude.json unconditionally (ignoring parent CLAUDE_CONFIG_DIR)
             self.assertEqual(quota.local_identity(cfg), "host-acc-1/host-org-1")

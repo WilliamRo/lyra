@@ -215,7 +215,8 @@ def provider_environment(cfg):
             result["CLAUDE_CONFIG_DIR"] = str(cfg["profile_dir"])
         result["DISABLE_UPDATES"] = "1"
         result["DISABLE_AUTOUPDATER"] = "1"
-        result["DISABLE_AUTO_COMPACT"] = "1"
+        # DISABLE_AUTO_COMPACT is only stripped, never set (Task #439): Legatus compacts between
+        # turns, so one long turn could fill the context and leave the session stuck.
         return noninteractive_git_env(result) if api_key else result
     result = {k: v for k, v in env.items() if k.upper() not in excluded}
     return noninteractive_git_env(result) if api_key else result
