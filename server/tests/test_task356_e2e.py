@@ -560,10 +560,14 @@ class Task356E2E(unittest.TestCase):
     c.wait_for(f"!document.querySelector({k}).matches(':popover-open')", timeout=3)
     self.click(c, self.card(mid) + ' .lw-tool[aria-label="Float widget"]')
     c.wait_for(f"document.querySelector({k}).classList.contains('is-floating')", timeout=3)
+    # Task #440: a float is free to cover the composer, so a growing draft no longer pushes it up; it stays put.
+    rect = f"JSON.stringify((({{left, top, width, height}}) => [left, top, width, height].map(Math.round))(document.querySelector({k}).getBoundingClientRect()))"
+    before = c.eval(rect)
     self.click(c, '#compose-body')
     c.send('Input.insertText', {'text': '\n'.join(f'draft line {i}' for i in range(8))})
-    above = f"document.querySelector({k}).getBoundingClientRect().bottom <= document.getElementById('compose-body').getBoundingClientRect().top"
-    c.wait_for(f"document.getElementById('compose-body').getBoundingClientRect().height > 80 && {above}", timeout=4)
+    c.wait_for("document.getElementById('compose-body').getBoundingClientRect().height > 80", timeout=4)
+    time.sleep(0.2)
+    self.assertEqual(c.eval(rect), before)
     self.clean(c)
 
   def test_r3_crossing_the_phone_breakpoint_while_floating(self):

@@ -542,12 +542,10 @@ class Task401Part2E2E(unittest.TestCase):
       self.key(c, 'Enter', 13, text='\r')
       c.wait_for(f"!document.querySelector({json.dumps(staged_sel + ' .lw-text')}).hidden", timeout=4)
       self.assertIsNone(c.eval(f"document.querySelector({json.dumps(staged_sel + ' iframe')})"))
-      # Escape exits and restores launcher focus.
+      # Escape exits.
       self.key(c, 'Escape', 27)
-      if width < 640:
-        c.wait_for("document.activeElement?.getAttribute('data-at-overflow') === '1'", timeout=6)
-      else:
-        c.wait_for(f"document.activeElement?.getAttribute('data-at-remote-item') === '{r_item['id']}'", timeout=6)
+      # Task #440: minimizing never hands focus to the Atrium launcher; it rests on the chat or the page.
+      c.wait_for(f"(() => {{ const a = document.activeElement; return !!a && !a.closest({json.dumps(staged_sel)}) && !a.closest('#atrium-bar, .atrium-pop'); }})()", timeout=6)
       self.clean_console(c)
 
     # Also verify disconnected Enter reconnect replaces stale 'Reconnecting' live-region message on success.
@@ -844,12 +842,10 @@ class Task401Part2E2E(unittest.TestCase):
       self.key(c, 'Enter', 13, text='\r')
       c.wait_for(f"!document.querySelector({json.dumps(retry_sel)}) && document.querySelector({json.dumps(staged_sel + ' .lw-trust-sum')})?.textContent === 'Retry ok {v_next}'", timeout=10)
       c.wait_for(f"document.activeElement?.matches({json.dumps(run_sel)})", timeout=4)
-      # Escape minimizes card and restores focus to launcher.
+      # Escape minimizes the card.
       self.key(c, 'Escape', 27)
-      if width < 640:
-        c.wait_for("document.activeElement?.getAttribute('data-at-overflow') === '1'", timeout=6)
-      else:
-        c.wait_for(f"document.activeElement?.getAttribute('data-at-remote-item') === '{r_item['id']}'", timeout=6)
+      # Task #440: minimizing never hands focus to the Atrium launcher; it rests on the chat or the page.
+      c.wait_for(f"(() => {{ const a = document.activeElement; return !!a && !a.closest({json.dumps(staged_sel)}) && !a.closest('#atrium-bar, .atrium-pop'); }})()", timeout=6)
       self.clean_console(c, extra=('status of 503', 'status of 409'))
 
       if width == 1440:

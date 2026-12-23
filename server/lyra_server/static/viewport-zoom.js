@@ -25,8 +25,12 @@
     '[role="slider"]',
     '[role="spinbutton"]',
     'iframe',
-    '.lw-card.is-floating',
-    '.lw-card.is-expanded',
+    // Task #440: a floating or Full View card's chrome no longer blocks Space (so Space can pan over it); its
+    // buttons, links and disclosures still keep Space for themselves.
+    '.lw-card button',
+    '.lw-card a[href]',
+    '.lw-card summary',
+    '.lw-card [role="button"]',
     '#imgpop-dialog',
     'dialog.is-gantt',
     '#th-gantt',
@@ -309,6 +313,9 @@
     var rafId = 0;
     var pan = null;
     var spaceArmed = false;
+    var spaceArmSource = null;   // Task #440: 'host' (this document's Space) or 'widget' (a frame reported it)
+    var spaceArmFrame = null;    // the frame that armed, while spaceArmSource is 'widget'
+    var frameGateTimer = 0;
     var wheelPanActive = false;
     var wheelPanned = false;
     var lastWheelPanAt = 0;
@@ -578,6 +585,7 @@
       wheelInertiaUntil = 0;
       wheelInertiaLastAt = 0;
       wheelInertiaDir = '';
+      if (frameGateTimer || (doc && doc.body && doc.body.classList.contains('is-viewport-pan-inertia'))) clearFrameGate();
     }
 
     function clearWheelPanTimer() {
@@ -717,19 +725,44 @@
       }
     }
 
-    function armSpace() {
+    function armSpace(source, frame) {
+      spaceArmSource = source || 'host';
+      spaceArmFrame = frame || null;
       if (spaceArmed) return;
       spaceArmed = true;
       if (doc && doc.body) doc.body.classList.add('is-viewport-pan-ready');
     }
 
     function disarmSpace() {
+      spaceArmSource = null;
+      spaceArmFrame = null;
       if (!spaceArmed && !(doc && doc.body && doc.body.classList.contains('is-viewport-pan-ready'))) {
         spaceArmed = false;
         return;
       }
       spaceArmed = false;
       if (doc && doc.body) doc.body.classList.remove('is-viewport-pan-ready');
+    }
+
+    // Task #440: after a widget-armed wheel pan, widget frames stay unpointable for the momentum window, so the
+    // trackpad's coasting never scrolls the widget under the pointer.
+    function clearFrameGate() {
+      if (frameGateTimer) { clearTimeout(frameGateTimer); frameGateTimer = 0; }
+      if (doc && doc.body) doc.body.classList.remove('is-viewport-pan-inertia');
+    }
+    function holdFrameGate() {
+      if (doc && doc.body) doc.body.classList.add('is-viewport-pan-inertia');
+      if (frameGateTimer) clearTimeout(frameGateTimer);
+      var check = function () {
+        frameGateTimer = 0;
+        var now = Date.now();
+        if (wheelInertiaUntil && now < wheelInertiaUntil && now < wheelInertiaStart + math.WHEEL_INERTIA_MAX_MS) {
+          frameGateTimer = setTimeout(check, Math.max(16, wheelInertiaUntil - now + 10));
+          return;
+        }
+        clearFrameGate();
+      };
+      frameGateTimer = setTimeout(check, math.WHEEL_INERTIA_MS + 10);
     }
 
     function reset(rOpts) {
@@ -795,7 +828,9 @@
         ev.stopPropagation();
         return;
       }
-      if (math.isSpacePanGuarded(doc && doc.activeElement)) {
+      var wae = doc && doc.activeElement;
+      // A frame that armed Space keeps focus while it pans the board; any other guarded focus still disarms.
+      if (math.isSpacePanGuarded(wae) && !(spaceArmed && spaceArmSource === 'widget' && wae === spaceArmFrame)) {
         disarmSpace();
         endWheelPan(true);
         return;
@@ -1183,7 +1218,7 @@
         }
         ev.preventDefault();
         ev.stopPropagation();
-        armSpace();
+        armSpace('host');
       }
     }
 
@@ -1195,29 +1230,57 @@
         altUsedForZoom = false;
         ev.preventDefault();
       }
-      if (ev.code === 'Space' || ev.key === ' ') {
-        var now = Date.now();
-        var shouldGuard = !!(wheelPanned && (now - lastWheelPanAt) <= math.WHEEL_INERTIA_MS);
-        var prevLast = lastWheelPanAt;
-        var prevDir = lastWheelAxisDir;
-        if (spaceArmed || (pan && pan.kind === 'space')) {
-          ev.preventDefault();
-          ev.stopPropagation();
-        }
+      if (ev.code === 'Space' || ev.key === ' ') releaseSpace(ev);
+    }
+
+    // Space let go, from this document's keyup or reported by the widget frame that armed it (Task #440).
+    function releaseSpace(ev) {
+      var now = Date.now();
+      var shouldGuard = !!(wheelPanned && (now - lastWheelPanAt) <= math.WHEEL_INERTIA_MS);
+      var prevLast = lastWheelPanAt;
+      var prevDir = lastWheelAxisDir;
+      var fromWidget = spaceArmSource === 'widget';
+      if (ev && (spaceArmed || (pan && pan.kind === 'space'))) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+      disarmSpace();
+      endWheelPan(true);
+      if (shouldGuard) {
+        wheelInertiaStart = now;
+        wheelInertiaUntil = now + math.WHEEL_INERTIA_MS;
+        wheelInertiaLastAt = prevLast;
+        wheelInertiaDir = prevDir;
+        if (fromWidget) holdFrameGate();
+      }
+      if (pan && pan.kind === 'space') {
+        endPan('spaceup');
+      } else if (shouldGuard && st.scale > 1) {
+        scheduleSettle();
+      }
+    }
+
+    // Task #440: while a widget frame has focus its Space keys never reach this document, so a frame that leaves
+    // Space alone reports it held and let go. Only the frame holding focus can arm, and only on a zoomed board.
+    function setExternalSpaceArm(on, eo) {
+      var xo = eo || {};
+      if (destroyed) return false;
+      if (on) {
+        var fr = xo.frame || null;
+        if (!fr || !doc || doc.activeElement !== fr) return false;
+        if (!(st.scale > 1) || !isEnabled() || isBlocked() || isExcludedModalOpen() || isOtherDragActive()) return false;
+        armSpace('widget', fr);
+        return true;
+      }
+      if (spaceArmSource !== 'widget' || (xo.frame && spaceArmFrame && xo.frame !== spaceArmFrame)) return false;
+      if (xo.keyup) {
+        releaseSpace(null);
+      } else {
         disarmSpace();
         endWheelPan(true);
-        if (shouldGuard) {
-          wheelInertiaStart = now;
-          wheelInertiaUntil = now + math.WHEEL_INERTIA_MS;
-          wheelInertiaLastAt = prevLast;
-          wheelInertiaDir = prevDir;
-        }
-        if (pan && pan.kind === 'space') {
-          endPan('spaceup');
-        } else if (shouldGuard && st.scale > 1) {
-          scheduleSettle();
-        }
+        if (pan && pan.kind === 'space') endPan('cancel');
       }
+      return true;
     }
 
     function onFocusIn(ev) {
@@ -1422,6 +1485,7 @@
       isZoomed: function () { return st.scale > 1; },
       isPanning: function () { return !!((pan && pan.moved) || wheelPanActive); },
       isSpaceArmed: function () { return spaceArmed; },
+      setExternalSpaceArm: setExternalSpaceArm,
       destroy: function () {
         if (destroyed) return;
         setZoomArm(false);
@@ -1433,6 +1497,7 @@
         endWheelPan(true);
         clearDeferredClick();
         disarmSpace();
+        clearFrameGate();
         if (topObserver) {
           topObserver.disconnect();
           topObserver = null;
@@ -1470,6 +1535,10 @@
     math: math,
     getActiveState: function () {
       return activeInstance ? activeInstance.getState() : math.initial();
+    },
+    // Task #440: lazy widgets.js forwards a widget frame's Space here (app.js stays untouched).
+    setExternalSpaceArm: function (on, opts) {
+      return activeInstance ? activeInstance.setExternalSpaceArm(on, opts) : false;
     },
     create: create,
   };

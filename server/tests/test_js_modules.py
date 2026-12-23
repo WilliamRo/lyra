@@ -297,6 +297,8 @@ class StaticHygieneTests(unittest.TestCase):
       ('senate-panel.js', 'memory-citations.js'): {'nbSharedAdapters', 'refreshOpenOrgDialog'},
       ('senate-panel.js', 'memory-notebook.js'): {'LyraMemoryNotebook'},
       ('work-pop.js', 'viewport-zoom.js'): {'LyraViewportZoom'},
+      # Task #440: a widget frame's Space is forwarded only on a zoomed board (viewport-zoom.js loaded); guarded otherwise.
+      ('widgets.js', 'viewport-zoom.js'): {'LyraViewportZoom'},
       # Project cards are called via fedHost only inside paintProjects. taskProject is a dataset key.
       ('federation.js', 'projects-ui.js'): {'renderProjectCard', 'taskProject'},
       # Task #352: a joined chat's pinned bar is made only after host.ensurePins() loaded the pins bundle (root.LyraPins checked).

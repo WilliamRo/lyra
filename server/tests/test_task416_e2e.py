@@ -286,8 +286,8 @@ class Task416AtriumContextMenuE2E(unittest.TestCase):
     c.eval('document.querySelector("#atrium-bar [data-at-folder]").focus()')
     self.assertEqual(c.eval('document.activeElement?.getAttribute("aria-label")'), 'Solo Box')
     c.eval('atriumUI.openArrange(true)')
-    c.wait_for('document.getElementById("atrium-bar").classList.contains("is-arranging") && !!document.querySelector("#atrium-bar .atrium-done")', timeout=5)
-    c.eval('document.querySelector("#atrium-bar .atrium-done").click()')
+    c.wait_for('document.getElementById("atrium-bar").classList.contains("is-arranging") && !document.querySelector(".atrium-done")', timeout=5)
+    c.eval('atriumUI.openArrange(false)')               # Task #440: no Done button; Esc, a click outside or the menu end it
     c.wait_for('!document.getElementById("atrium-bar").classList.contains("is-arranging")', timeout=5)
     self._assert_clean(c)
 

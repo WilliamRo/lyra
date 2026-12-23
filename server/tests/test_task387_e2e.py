@@ -479,19 +479,19 @@ class Task387AtriumIconsE2E(unittest.TestCase):
       # Arrange mode keeps Done & Remove inside the compact drawer sheet (no row-1 Done).
       c.eval('atriumUI.openArrange(true)')
       c.wait_for('document.getElementById("atrium-bar").classList.contains("is-arranging")', timeout=5)
-      self.assertIsNone(c.eval('document.querySelector("#atrium-bar .atrium-done")'), f'{vw}px must keep Done in sheet')
+      self.assertIsNone(c.eval('document.querySelector("#atrium-bar .atrium-done")'), f'{vw}px: no Done in the bar (Task #440)')
       c.eval('document.querySelector("#atrium-bar [data-at-overflow]").click()')
       c.wait_for('!!document.querySelector("#atrium-drawer-sheet.atrium-pop.is-overflow.is-sheet")', timeout=6)
       sheet = c.eval("""(() => {
         const grid = document.querySelector('#atrium-drawer-sheet .atrium-grid');
         const cols = getComputedStyle(grid).gridTemplateColumns.trim().split(/\\s+/).filter(Boolean).length;
         return {
-          doneText: document.querySelector('#atrium-drawer-sheet [data-at-pop-act="ov-arrange"]')?.textContent || '',
+          arrangeBtns: document.querySelectorAll('#atrium-drawer-sheet [data-at-pop-act="ov-arrange"]').length,
           rmCount: document.querySelectorAll('#atrium-drawer-sheet .atrium-rm').length,
           cols,
         };
       })()""")
-      self.assertEqual(sheet['doneText'], 'Done', f'{vw}px sheet: {sheet}')
+      self.assertEqual(sheet['arrangeBtns'], 0, f'{vw}px sheet: no Done while arranging (Task #440): {sheet}')
       self.assertEqual(sheet['rmCount'], 3, f'{vw}px sheet: {sheet}')
       self.assertEqual(sheet['cols'], exp_cols, f'{vw}px expected {exp_cols} cols: {sheet}')
       self._assert_clean(c)
@@ -1103,7 +1103,7 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     self.assertTrue(c.eval('document.getElementById("atrium-drawer-sheet").classList.contains("is-folder")'))
     _press(c, 'Escape', 'Escape', 27)
     c.wait_for('!document.getElementById("atrium-drawer-sheet").classList.contains("is-folder")', timeout=5)
-    self.assertEqual(c.eval('document.querySelector(\'#atrium-drawer-sheet [data-at-pop-act="ov-arrange"]\')?.textContent'), 'Done')
+    self.assertIsNone(c.eval('document.querySelector(\'#atrium-drawer-sheet [data-at-pop-act="ov-arrange"]\')'))   # Task #440: no Done
     _press(c, 'Escape', 'Escape', 27)
     c.wait_for('!document.getElementById("atrium-drawer-sheet")', timeout=5)
     self.assertFalse(c.eval('document.documentElement.classList.contains("atrium-sheet-open")'))

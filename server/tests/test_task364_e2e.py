@@ -728,7 +728,9 @@ class Task364E2ETests(unittest.TestCase):
         const fl = card.getBoundingClientRect();
         const cr = comp.getBoundingClientRect();
         const br = body.getBoundingClientRect();
-        const vx = Math.max(0, Math.min(br.right, innerWidth) + Math.max(br.left, 0)) / 2;
+        // Task #440: the float may cover part of the composer; aim at the part it leaves free (its left end).
+        const leftX = Math.max(br.left, 0) + 24;
+        const vx = leftX < fl.left - 4 ? leftX : Math.max(0, Math.min(br.right, innerWidth) + Math.max(br.left, 0)) / 2;
         const vy = Math.max(0, Math.min(br.bottom, innerHeight) + Math.max(br.top, 0)) / 2;
         const hit = document.elementFromPoint(vx, vy);
         return {{
@@ -743,7 +745,7 @@ class Task364E2ETests(unittest.TestCase):
         }};
       }})()""")
       self.assertTrue(geom['compVis'], (tag, geom))
-      self.assertLessEqual(geom['flBottom'], geom['compTop'] - 7, (tag, geom))
+      self.assertLessEqual(geom['flBottom'], page.eval('innerHeight') - 7, (tag, geom))   # Task #440: bound by the window, not the composer
       self.assertTrue(geom['hitCompose'] and not geom['hitFloat'], (tag, geom))
       page.eval("$('compose-body').blur(); true")
       page.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': geom['vx'], 'y': geom['vy'], 'button': 'left', 'clickCount': 1})

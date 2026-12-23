@@ -480,27 +480,6 @@
   border-color: var(--raised);
 }
 
-.atrium-done {
-  flex: none;
-  min-height: 26px;
-  height: 26px;
-  margin-left: 0;
-  margin-right: 4px;
-  padding: 0 9px;
-  --ctl-bg: var(--btn-primary-bg);
-  --ctl-bd: var(--btn-primary-border);
-  --ctl-r: 999px;
-  border-radius: 999px;
-  border: 1px solid var(--ctl-host-bd, var(--ctl-bd));
-  background: var(--ctl-host-bg, var(--ctl-bg));
-  color: var(--accent);
-  font-size: 12px;
-  font-weight: 650;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.atrium-done:hover { --ctl-bg: var(--btn-primary-bg-hover); background: var(--ctl-host-bg, var(--ctl-bg)); }
-
 /* Popovers & bottom sheets (folder, overflow, picker, context/action menu). */
 .atrium-scrim {
   position: fixed;
@@ -1097,7 +1076,6 @@
 }
 @media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
   .atrium-glyph-btn, .atrium-strip-btn { min-height: 44px; height: 44px; }
-  .atrium-done { min-height: 44px; height: 44px; padding: 0 12px; }
   .atrium-pop-btn { min-height: 44px; height: 44px; padding: 0 12px; }
   .atrium-pop-btn.is-icon { width: 44px; }
 }
@@ -1121,7 +1099,6 @@
     --ctl-inset-y: 5px;
   }
   .atrium-strip-btn.ctl-face,
-  .atrium-done.ctl-face,
   .atrium-pop-btn.ctl-face {
     min-height: var(--ctl-hit);
     height: auto;
@@ -1201,4 +1178,24 @@
   .atrium-upload-prog::after { animation: none; width: 40%; }
   .atrium-upload-prog.is-done::after,
   .atrium-upload-prog.is-error::after { width: 100%; }
+}
+
+/* Task #440: live drag reorder. Tiles slide between their slots; the dragged tile's own slot is drawn as the gap and a
+   lifted copy follows the pointer, then glides into the gap (or back home on Esc). */
+.atrium-cell.is-live-shift,
+.atrium-grid-item.is-live-shift { transition: transform 180ms cubic-bezier(.2, .8, .2, 1); will-change: transform; }
+.atrium-cell.is-live-source,
+.atrium-grid-item.is-live-source { opacity: 0; }
+.atrium-drag-ghost { position: fixed; left: 0; top: 0; z-index: 1000; pointer-events: none; transform-origin: 0 0; }
+.atrium-drag-ghost.is-settling { transition: transform 180ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease-out; }
+.atrium-drag-ghost-inner { transition: transform 150ms ease-out; }
+.atrium-drag-ghost-inner.is-lifted { transform: scale(1.08); }
+.atrium-drag-ghost-inner > * { width: 100%; height: 100%; margin: 0; }
+.atrium-drag-ghost .atrium-tile { box-shadow: 0 10px 22px rgba(0, 0, 0, .28), 0 2px 6px rgba(0, 0, 0, .18); }
+@media (prefers-reduced-motion: reduce) {
+  .atrium-cell.is-live-shift,
+  .atrium-grid-item.is-live-shift,
+  .atrium-drag-ghost.is-settling,
+  .atrium-drag-ghost-inner { transition: none; }
+  .atrium-drag-ghost-inner.is-lifted { transform: none; }
 }

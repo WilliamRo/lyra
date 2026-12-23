@@ -156,14 +156,14 @@ class Task366E2E(unittest.TestCase):
     c.wait_for("!!document.querySelector('dialog.lw-dlg[open]')", timeout=5)
 
   def edited(self, c, mid):
+    # Task #440: cards draw no "Edited by" line any more; the name lives on in Details, read here from the card's model.
+    # "fits" and "inCard" now mean no line is drawn and nothing widens the card; html is what any line would hold.
     k = json.dumps(self.card(mid))
-    return c.eval(f"""(() => {{ const card = document.querySelector({k}), e = card && card.querySelector('.lw-edited');
-      const cs = e && getComputedStyle(e);
-      return {{ text: e && !e.hidden ? e.textContent : null,
-               fits: !!e && card.scrollWidth <= card.clientWidth + 1 && cs.whiteSpace === 'nowrap' && cs.textOverflow === 'ellipsis'
-                 && e.getBoundingClientRect().height <= 2 * parseFloat(cs.fontSize) + 8,
-               inCard: !!e && e.getBoundingClientRect().right <= card.getBoundingClientRect().right + 0.5,
-               page: document.documentElement.scrollWidth <= innerWidth + 1, html: e ? e.innerHTML : null }}; }})()""")
+    return c.eval(f"""(() => {{ const card = document.querySelector({k}), t = card && card._lw && card._lw.editedText;
+      const none = !!card && !card.querySelector('.lw-edited');
+      return {{ text: t || null, fits: none && card.scrollWidth <= card.clientWidth + 1, inCard: none,
+               page: document.documentElement.scrollWidth <= innerWidth + 1,
+               html: t ? t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') : null }}; }})()""")
 
   # --- 1. Guest admin: invite and edit scope, untouched fields, parent removal, switches and the summary -------------
 
@@ -406,14 +406,14 @@ class Task366E2E(unittest.TestCase):
     # A collaborator's edit names her at once (no reload), as text: markup in a name stays text.
     self.guest_edit(mid, public={'n': 1})
     want = 'Edited by Alice <b>Bold</b> Maximilian Guestington-Smythe'
-    c.wait_for(f"document.querySelector({k} + ' .lw-edited')?.textContent === {json.dumps(want)}", timeout=10)
+    c.wait_for(f"document.querySelector({k})?._lw?.editedText === {json.dumps(want)}", timeout=10)
     got = self.edited(c, mid)
     self.assertNotIn('<b>', got['html'].replace('&lt;b&gt;', ''))
     self.assertTrue(got['fits'] and got['inCard'] and got['page'], got)
     c.navigate(self.proxy.base + '/')
     c.wait_for('!!S.board', timeout=12)
     self.open_conv(c, self.project['conversation_id'])
-    c.wait_for(f"document.querySelector({k} + ' .lw-edited')?.textContent === {json.dumps(want)}", timeout=12)
+    c.wait_for(f"document.querySelector({k})?._lw?.editedText === {json.dumps(want)}", timeout=12)
     # Full view and a 300px float keep it on one line inside the card.
     self.click(c, self.card(mid) + ' .lw-tool[aria-label="Open full view"]')
     c.wait_for("!!document.querySelector('.lw-card.is-expanded')", timeout=5)
@@ -426,7 +426,7 @@ class Task366E2E(unittest.TestCase):
     c.navigate(self.proxy.base + '/')
     c.wait_for('!!S.board', timeout=12)
     self.open_conv(c, self.project['conversation_id'])
-    c.wait_for(f"!!document.querySelector({k} + ' .lw-edited:not([hidden])')", timeout=12)
+    c.wait_for(f"!!document.querySelector({k})?._lw?.editedText", timeout=12)
     c.eval(f"document.querySelector({k}).scrollIntoView({{block: 'center'}}); true")
     self.click(c, self.card(mid) + ' .lw-tool[aria-label="Float widget"]')
     c.wait_for(f"document.querySelector({k}).matches('.is-floating')", timeout=5)
@@ -437,7 +437,7 @@ class Task366E2E(unittest.TestCase):
     # Bob, a Guest in the same chat, reads the editor's name; on a 390px phone the line still fits.
     p = self.guest_page('bob', 390, 844)
     self.open_conv(p, self.project['conversation_id'])
-    p.wait_for(f"!!document.querySelector({k} + ' .lw-edited:not([hidden])')", timeout=12)
+    p.wait_for(f"!!document.querySelector({k})?._lw?.editedText", timeout=12)
     p.eval(f"document.querySelector({k}).scrollIntoView({{block: 'center'}}); true")
     got = self.edited(p, mid)
     self.assertEqual(got['text'], want)
@@ -448,7 +448,7 @@ class Task366E2E(unittest.TestCase):
     p.wait_for('!!S.board', timeout=12)
     p.eval(MASKED)
     self.open_conv(p, self.project['conversation_id'])
-    p.wait_for(f"document.querySelector({k} + ' .lw-edited')?.textContent === 'Edited by Member'", timeout=12)
+    p.wait_for(f"document.querySelector({k})?._lw?.editedText === 'Edited by Member'", timeout=12)
     self.clean(c)
     self.clean(p, allow=('401',))
 
@@ -590,14 +590,14 @@ class Task366E2E(unittest.TestCase):
     g = self.guest_page('bob')
     self.open_conv(g, self.project['conversation_id'])
     k = json.dumps(self.card(mid))
-    g.wait_for(f"document.querySelector({k} + ' .lw-edited')?.textContent === 'Edited by Alice'", timeout=12)
+    g.wait_for(f"document.querySelector({k})?._lw?.editedText === 'Edited by Alice'", timeout=12)
     self.more(g, mid)
     self.menu_pick(g, 'History')
     whos = "[...document.querySelectorAll('dialog.lw-dlg .lw-hist-item .lw-hist-who')].map((x) => x.textContent)"
     g.wait_for(f"{whos}.includes('Alice')", timeout=8)
     # The Owner takes Alice's chats away: no fetch mocking, the open dialog and the card turn to "Member" in place.
     self.owner.call('PATCH', f'/api/v1/admin/guests/{self.gid()}', {'project_grants': [], 'task_grants': []})
-    g.wait_for(f"document.querySelector({k} + ' .lw-edited')?.textContent === 'Edited by Member'", timeout=15)
+    g.wait_for(f"document.querySelector({k})?._lw?.editedText === 'Edited by Member'", timeout=15)
     g.wait_for(f"!!document.querySelector('dialog.lw-dlg[open]') && {whos}.length > 0 && !{whos}.includes('Alice')", timeout=15)
     self.assertIn('Member', g.eval(whos))
     self.assertNotIn('Alice', g.eval("document.querySelector('dialog.lw-dlg').textContent"))
@@ -710,7 +710,7 @@ class Task366E2E(unittest.TestCase):
     k = json.dumps(self.card(mid))
     return c.eval(f"""(() => {{ const card = document.querySelector({k}), e = card.querySelector('.lw-edited'), s = card.querySelector('.lw-strip');
       const cr = card.getBoundingClientRect(), sr = s.getBoundingClientRect();
-      return {{ editedH: Math.round(e.getBoundingClientRect().height), stripIn: sr.bottom <= cr.bottom + 0.5,
+      return {{ editedH: e ? Math.round(e.getBoundingClientRect().height) : 0, stripIn: sr.bottom <= cr.bottom + 0.5,
                overflowY: card.scrollHeight - card.clientHeight }}; }})()""")
 
   def test_full_view_and_300px_float_leave_room_for_the_edited_line(self):
@@ -722,9 +722,9 @@ class Task366E2E(unittest.TestCase):
     c.wait_for('!!S.board', timeout=12)
     self.open_conv(c, self.project['conversation_id'])
     k = json.dumps(self.card(mid))
-    c.wait_for(f"!!document.querySelector({k} + ' .lw-edited:not([hidden])')", timeout=12)
+    c.wait_for(f"!!document.querySelector({k})?._lw?.editedText", timeout=12)
     inline_h = self.stage_bounds(c, mid)['editedH']
-    self.assertGreaterEqual(inline_h, 18)
+    self.assertEqual(inline_h, 0)                       # Task #440: no line under any card; Full View and float stay whole
     self.click(c, self.card(mid) + ' .lw-tool[aria-label="Open full view"]')
     c.wait_for("!!document.querySelector('.lw-card.is-expanded')", timeout=5)
     time.sleep(0.3)
@@ -750,7 +750,7 @@ class Task366E2E(unittest.TestCase):
     self.click(c, self.card(mid2) + ' .lw-tool[aria-label="Float widget"]')
     c.wait_for(f"document.querySelector({k2}).matches('.is-floating')", timeout=5)
     self.guest_edit(mid2, public={'n': 2})
-    c.wait_for(f"!!document.querySelector({k2} + ' .lw-edited:not([hidden])')", timeout=10)
+    c.wait_for(f"!!document.querySelector({k2})?._lw?.editedText", timeout=10)
     time.sleep(0.3)
     got = self.stage_bounds(c, mid2)
     self.assertEqual(got['editedH'], inline_h, got)
@@ -763,7 +763,7 @@ class Task366E2E(unittest.TestCase):
     c = self.page(390, 844)
     self.open_conv(c, self.project['conversation_id'])
     k = json.dumps(self.card(mid))
-    c.wait_for(f"!!document.querySelector({k} + ' .lw-edited:not([hidden])')", timeout=12)
+    c.wait_for(f"!!document.querySelector({k})?._lw?.editedText", timeout=12)
     c.eval(f"document.querySelector({k}).scrollIntoView({{block: 'center'}}); true")
     self.click(c, self.card(mid) + ' .lw-tool[aria-label="Dock at the top"]')
     c.wait_for(f"document.querySelector({k}).matches('.is-floating.is-dock')", timeout=5)
@@ -771,7 +771,7 @@ class Task366E2E(unittest.TestCase):
     c.wait_for(f"document.querySelector({k}).matches('.is-dock.is-min')", timeout=5)
     time.sleep(0.3)
     got = c.eval(f"""(() => {{ const card = document.querySelector({k}), h = card.querySelector('.lw-head');
-      return {{ edited: card.querySelector('.lw-edited').getClientRects().length, cardH: Math.round(card.getBoundingClientRect().height),
+      return {{ edited: card.querySelector('.lw-edited')?.getClientRects().length || 0, cardH: Math.round(card.getBoundingClientRect().height),
                headH: Math.round(h.getBoundingClientRect().height) }}; }})()""")
     self.assertEqual(got['edited'], 0, got)
     self.assertLessEqual(got['cardH'], got['headH'] + 2, got)

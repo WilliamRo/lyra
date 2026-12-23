@@ -177,12 +177,12 @@ class Task368E2E(unittest.TestCase):
     time.sleep(0.6)
     self.assertEqual(c.eval('window.__gets'), 0)
     k = json.dumps(self.card(mid))
-    c.wait_for(f"document.querySelector({k} + ' .lw-edited')?.textContent === 'Updated by RefBot (bot)'", timeout=8)
+    c.wait_for(f"document.querySelector({k})?._lw?.editedText === 'Updated by RefBot (bot)'", timeout=8)
     # A reload reads the same attribution from the state.
     c.navigate(self.proxy.base + '/')
     c.wait_for('!!S.board', timeout=12)
     self.open_conv(c, self.conv)
-    c.wait_for(f"document.querySelector({k} + ' .lw-edited')?.textContent === 'Updated by RefBot (bot)'", timeout=12)
+    c.wait_for(f"document.querySelector({k})?._lw?.editedText === 'Updated by RefBot (bot)'", timeout=12)
     self.wait_badge(c, mid, 'RefBot')
     # History names the bot, never the controller who issued it.
     self.assertIn('History', self.more(c, mid))

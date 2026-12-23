@@ -4,7 +4,7 @@
 .lw-card { position: relative; margin-top: .35rem; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--card);
   overflow: hidden; display: flex; flex-direction: column; text-align: left; }
 .lw-head { flex: none; position: relative; z-index: 2; display: flex; align-items: center; gap: .5rem; min-height: 38px; padding: .2rem .25rem .2rem .6rem; border-bottom: 1px solid var(--line);
-  background: color-mix(in srgb, var(--text) 2.5%, var(--card)); }
+  background: light-dark(var(--bg-2), color-mix(in srgb, var(--text) 2.5%, var(--card))); }   /* Task #440: light matches the top bar */
 .lw-card.is-collapsed .lw-head { border-bottom: 0; }
 .lw-head > .lw-i { flex: none; color: var(--muted); }
 .lw-title { flex: 0 2 auto; font-size: .84rem; font-weight: 650; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -28,9 +28,12 @@
   background: color-mix(in srgb, var(--accent) 10%, var(--bg-2)); }
 .lw-bot-ico { flex: none; color: var(--accent); }
 .lw-bot-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lw-bot.is-offline { color: var(--warn); background: var(--warn-wash); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+/* Task #440: the light header is now --bg-2, so light chips sit on an opaque base: the warn wash (227 116 0 at 10%)
+   over the card, as they looked before; dark keeps the translucent wash over its unchanged header. */
+.lw-bot.is-offline { color: var(--warn); background: light-dark(color-mix(in srgb, rgb(227 116 0) 10%, var(--card)), var(--warn-wash));
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
 .lw-bot.is-offline .lw-bot-ico { color: var(--warn); }
-.lw-bot.is-expired { color: var(--muted); background: var(--bg-2); border-color: var(--line-strong); }
+.lw-bot.is-expired { color: var(--muted); background: light-dark(var(--card), var(--bg-2)); border-color: var(--line-strong); }
 .lw-bot.is-expired .lw-bot-ico { color: var(--muted); }
 .lw-bot[hidden] { display: none; }
 .lw-card.is-expanded .lw-bot { max-width: 16em; }
@@ -91,6 +94,7 @@ html.lw-zoom-armed .lw-card:not(.is-dock) .lw-frame,
 body.is-viewport-pan-ready .lw-card:not(.is-dock) .lw-frame,
 body.is-viewport-panning .lw-card:not(.is-dock):not(.is-lw-panning) .lw-frame,
 body.is-viewport-wheel-panning .lw-card:not(.is-dock) .lw-frame,
+body.is-viewport-pan-inertia .lw-card:not(.is-dock) .lw-frame,
 body.is-lw-dragging .lw-frame { pointer-events: none; }
 .lw-skel { height: 100%; min-height: 96px; background: linear-gradient(90deg, var(--line) 0 30%, color-mix(in srgb, var(--line) 40%, var(--card)) 50%, var(--line) 70% 100%);
   opacity: .45; }
@@ -176,8 +180,7 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
   cursor: nwse-resize; touch-action: none; user-select: none; -webkit-user-select: none;
   background: linear-gradient(135deg, transparent 52%, var(--line-strong) 52% 60%, transparent 60% 70%, var(--line-strong) 70% 78%, transparent 78%); }
 .lw-card.is-dock { border-width: 0 0 1px; border-radius: 0 0 12px 12px; }
-.lw-card.is-dock.is-min .lw-frame-box, .lw-card.is-dock.is-min .lw-strip, .lw-card.is-dock.is-min .lw-text,
-.lw-card.is-dock.is-min .lw-edited { display: none; }
+.lw-card.is-dock.is-min .lw-frame-box, .lw-card.is-dock.is-min .lw-strip, .lw-card.is-dock.is-min .lw-text { display: none; }
 .lw-card.is-dock.is-min .lw-head { border-bottom: 0; }
 .lw-dock-pad { padding-top: var(--lw-dock-h, 0px) !important; }
 .lw-card.has-menu { overflow: visible; }      /* R3: an open More menu is never clipped by a short card */
@@ -325,11 +328,8 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
   .lw-card:not(.is-floating):not(.is-expanded) .lw-tool.float { display: none; }
 }
 
-/* Task #366 / #409: who last edited the state (compact 12px single line, ellipsis, never wider than the card). */
-.lw-edited { flex: none; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 10px;
-  border-top: 1px solid var(--line); font-size: 12px; line-height: 1.3; color: var(--muted); }
-.lw-edited[hidden] { display: none; }
-.lw-card.is-collapsed .lw-edited { display: none; }
+/* Task #440: where focus rests after a widget closes (the chat or the page); a resting place, so no ring. */
+[data-lw-neutral-focus]:focus { outline: none; }
 
 /* Task #366: Collaborators and History dialogs. */
 .lw-dlg { width: min(34rem, calc(100vw - 1.5rem)); max-height: min(80vh, 44rem); padding: 0; border: 1px solid var(--line-strong);
@@ -568,7 +568,7 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
 }
 .lw-card.is-floating:not(.is-dock).is-unfocused > .lw-head,
 .lw-card.is-expanded.is-unfocused > .lw-head {
-  background: light-dark(color-mix(in srgb, var(--text) 1%, var(--card)), #1b1c1f);
+  background: light-dark(color-mix(in srgb, var(--bg) 40%, var(--bg-2)), #1b1c1f);
 }
 .lw-card.is-expanded.is-focused > .lw-head::after {
   background: light-dark(rgba(31, 35, 40, .18), rgba(255, 255, 255, .18));

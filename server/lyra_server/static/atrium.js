@@ -5,6 +5,7 @@
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var HOLD_MS = 450;
   var DWELL_MS = 500;
+  var LIVE_MS = 180;           // Task #440: tiles slide this long while a drag reorders them
   var MOVE_PX = 10;
   var FLIP_MS = 180;
   var TEXT_MAX = 40;
@@ -896,6 +897,8 @@
     var unsubRuntimes = null;
     var arranging = false;
     var kbGrab = null;          // { kind, id, folderId, origIdx }
+    var liveHold = 0;           // Task #440: a live drag, or its drop waiting on the server, keeps the DOM still
+    var liveRenderWanted = false;
     var rovingKey = null;
     var popStack = [];          // [{ kind, el, anchor, returnFocus, data }]
     var popKeyBound = false;
@@ -1729,7 +1732,6 @@
       var mid = el.getAttribute('data-at-mid');
       if (el.getAttribute('data-at-temp') === '1' && mid) return 'temp:' + mid;
       if (el.getAttribute('data-at-overflow') === '1') return 'more';
-      if (el.classList && el.classList.contains('atrium-done')) return 'done';
       if (el.getAttribute('data-at-fopts')) return 'folder-opts:' + el.getAttribute('data-at-fopts');
       if (el.getAttribute('data-at-empty-btn')) return 'empty-folder:' + el.getAttribute('data-at-empty-btn');
       if (el.getAttribute('data-at-empty-del')) return 'empty-del:' + el.getAttribute('data-at-empty-del');
@@ -1752,7 +1754,6 @@
         : ('[data-at-temp="1"][data-at-mid="' + cssEsc(id) + '"]');
       else if (kind === 'mid') sel = '[data-at-mid="' + cssEsc(id) + '"]';
       else if (kind === 'more') sel = '[data-at-overflow="1"]';
-      else if (kind === 'done') sel = '.atrium-done';
       else if (kind === 'folder-opts') sel = '[data-at-fopts="' + cssEsc(id) + '"]';
       else if (kind === 'empty-folder') sel = '[data-at-empty-btn="' + cssEsc(id) + '"]';
       else if (kind === 'empty-del') sel = '[data-at-empty-del="' + cssEsc(id) + '"]';
@@ -1868,6 +1869,8 @@
       if (liveEl) { liveEl.remove(); liveEl = null; }
       dropLineEl = null;
       arranging = false;
+      doc.removeEventListener('pointerdown', onArrangeOutsideDown, true);
+      root.removeEventListener('blur', onArrangeBlur);
       kbGrab = null;
       rovingKey = null;
     }
@@ -1934,11 +1937,6 @@
       }
       used += 8 + row1Count * gap;
       var vw = root.innerWidth || 1280;
-      if (arranging && !isCompactAtriumWidth(vw)) {
-        var doneEl = barEl && barEl.querySelector ? barEl.querySelector('.atrium-done') : null;
-        var doneW = doneEl && doneEl.getBoundingClientRect ? doneEl.getBoundingClientRect().width : 0;
-        used += (doneW > 0 ? doneW + 4 : (phone ? 74 : 62));
-      }
       var minCell = phone ? PHONE_CELL_W : DESKTOP_CELL_W;
       return Math.max(minCell, Math.floor(tRect.width - used));
     }
@@ -1981,6 +1979,8 @@
       var next = !!on;
       if (arranging === next) return;
       arranging = next;
+      doc[next ? 'addEventListener' : 'removeEventListener']('pointerdown', onArrangeOutsideDown, true);
+      root[next ? 'addEventListener' : 'removeEventListener']('blur', onArrangeBlur);
       if (!next) {
         cancelDrag(false);
         kbGrab = null;
@@ -1991,7 +1991,41 @@
       else notifyLive(next ? 'Arrange mode on. Drag icons or press Space to move.' : 'Arrange mode off.');
     }
 
+    function holdRender() { liveHold += 1; }
+    function releaseRender() {
+      if (liveHold > 0) liveHold -= 1;
+      if (!liveHold && liveRenderWanted) { liveRenderWanted = false; render(); }
+    }
+
+    // Task #440: there is no Done button. A click or tap outside the Atrium ends arranging once that click has landed,
+    // so nothing shifts under it; Esc and the menus' Done arranging still work.
+    function onArrangeOutsideDown(ev) {
+      if (!arranging || activeDrag) return;
+      var t = ev.target;
+      if (t && t.closest && t.closest('#atrium-bar, .atrium-bar, .atrium-pop, dialog.lw-chooser-dlg')) return;
+      var pidOut = ev.pointerId;
+      var fallback = 0;
+      var end = function (ue) {
+        if (ue && ue.pointerId !== pidOut) return;
+        doc.removeEventListener('pointerup', end, true);
+        doc.removeEventListener('pointercancel', end, true);
+        root.clearTimeout(fallback);
+        root.setTimeout(function () { if (arranging && !activeDrag) setArranging(false); }, 0);
+      };
+      doc.addEventListener('pointerup', end, true);
+      doc.addEventListener('pointercancel', end, true);
+      fallback = root.setTimeout(function () { end(null); }, 1500);
+    }
+    // A click into a widget's frame never reaches this document; the window blurs onto the frame instead.
+    function onArrangeBlur() {
+      root.setTimeout(function () {
+        var a = doc.activeElement;
+        if (arranging && !activeDrag && a && a.tagName === 'IFRAME') setArranging(false);
+      }, 0);
+    }
+
     function render() {
+      if (liveHold) { liveRenderWanted = true; return; }
       pruneOrgConnectSpin();
       var curated = visibleCuratedEntries();
       var temps = tempRuntimeEntries();
@@ -2022,19 +2056,11 @@
         kids.push(cell);
       }
 
-      // Keep empty-folder-only More after Done so pinned/temp icons keep 0px shift.
+      // Keep empty-folder-only More on the left so pinned/temp icons keep 0px shift.
       var emptyManageOnLeft = !!(
         plan.showOverflow && !plan.collapsedAll && showEmptyManage
         && plan.overflowCurated.length === 0 && plan.overflowTemps.length === 0
       );
-      if (arranging && !plan.collapsedAll) {
-        kids.push(makeNode(doc, 'button', {
-          type: 'button',
-          class: 'atrium-done ctl-face',
-          text: 'Done',
-          onclick: function (ev) { ev.stopPropagation(); setArranging(false); },
-        }));
-      }
       if (emptyManageOnLeft) {
         renderedKeys.push('overflow');
         kids.push(buildOverflowCell(plan, empties));
@@ -2552,8 +2578,13 @@
       activeHold = null;
     }
 
+    // Task #440: a drag inside the tile's own container (the bar, or one popover grid) reorders live. A ghost follows
+    // the pointer; the tile's own DOM slot is drawn as the gap; siblings slide between the slots measured when the drag
+    // began, so the row never reflows under the pointer. Folder merge (middle half, DWELL_MS), dragging a folder child
+    // onto the bar and drops into another container keep their earlier rules and drop line.
     function beginDragCandidate(ev, btn, entry, surface) {
       cancelDrag(false);
+      if (liveHold) return;                  // the last drop still waits for the server and its picture stays put
       var pid = ev.pointerId;
       var startX = ev.clientX;
       var startY = ev.clientY;
@@ -2563,6 +2594,7 @@
       var dwellTimer = 0;
       var dwellTarget = null;
       var dropSpec = null;
+      var live = null;
 
       function clearDwell() {
         if (dwellTimer) { root.clearTimeout(dwellTimer); dwellTimer = 0; }
@@ -2590,6 +2622,162 @@
         return null;
       }
 
+      function unitOf(cell) {
+        return surface === 'bar' ? cell : ((cell.closest && cell.closest('.atrium-grid-item')) || cell);
+      }
+      function nearBox(el, x, y, pad) {
+        var r = el.getBoundingClientRect();
+        return x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad;
+      }
+      function startLive() {
+        var box = surface === 'bar' ? barEl : (btn.closest ? btn.closest('.atrium-grid') : null);
+        if (!box || !box.contains(btn)) return null;
+        var cells = Array.prototype.filter.call(
+          box.querySelectorAll(surface === 'bar' ? '.atrium-cell[data-at-key]' : '.atrium-grid-cell[data-at-key]'),
+          function (c) { return c.getAttribute('data-at-temp') !== '1' && c.getAttribute('data-at-overflow') !== '1'; }
+        );
+        var from = cells.indexOf(btn);
+        if (from === -1) return null;
+        var units = cells.map(unitOf);
+        var slots = units.map(function (u) {
+          var r = u.getBoundingClientRect();
+          return { x: r.left, y: r.top, w: r.width, h: r.height };
+        });
+        var inFolderGrid = !!(box.closest && box.closest('.atrium-pop.is-folder'));
+        var fp = inFolderGrid
+          ? popStack.filter(function (p) { return p.kind === 'folder' || (p.kind === 'overflow' && p.data && p.data.folderId != null); }).slice(-1)[0]
+          : null;
+        var lv = {
+          box: box, cells: cells, units: units, slots: slots, from: from, to: from,
+          refs: cells.map(function (c) { return c === btn ? { kind: entry.kind, id: entry.id } : readTargetRef(c); }),
+          tf: units.map(function () { return ''; }),
+          movedAt: units.map(function () { return 0; }),
+          destFolderId: fp ? fp.data.folderId : null,
+          offX: startX - slots[from].x,
+          offY: startY - slots[from].y,
+          scale: curScale(),
+          ghost: null,
+          inner: null,
+        };
+        // The ghost is a copy of the tile with no ids, tab stops or data-at-* hooks, so no lookup ever finds it.
+        var unit = units[from];
+        var clone = unit.cloneNode(true);
+        [clone].concat(Array.prototype.slice.call(clone.querySelectorAll('*'))).forEach(function (n) {
+          for (var a = n.attributes.length - 1; a >= 0; a--) {
+            var name = n.attributes[a].name;
+            if (name === 'id' || name === 'tabindex' || name.indexOf('data-at-') === 0) n.removeAttribute(name);
+          }
+        });
+        clone.classList.remove('is-dragging', 'is-drop-folder', 'is-kb-grabbed');
+        var inner = makeNode(doc, 'div', { class: 'atrium-drag-ghost-inner' }, [clone]);
+        inner.style.width = unit.offsetWidth + 'px';
+        inner.style.height = unit.offsetHeight + 'px';
+        inner.style.transformOrigin = (lv.offX / lv.scale) + 'px ' + (lv.offY / lv.scale) + 'px';
+        var ghost = makeNode(doc, 'div', { class: 'atrium-drag-ghost', 'aria-hidden': 'true' }, [inner]);
+        ghost.inert = true;
+        (doc.body || doc.documentElement).appendChild(ghost);
+        lv.ghost = ghost;
+        lv.inner = inner;
+        placeGhost(lv, startX, startY);
+        units.forEach(function (u) { u.classList.add('is-live-shift'); });
+        unit.classList.add('is-live-source');
+        holdRender();
+        (root.requestAnimationFrame || function (fn) { return root.setTimeout(fn, 16); })(function () {
+          if (lv.ghost) inner.classList.add('is-lifted');
+        });
+        return lv;
+      }
+      function placeGhost(lv, x, y) {
+        lv.ghost.style.transform = 'translate3d(' + Math.round(x - lv.offX) + 'px, ' + Math.round(y - lv.offY) + 'px, 0) scale(' + lv.scale + ')';
+      }
+      function applyLive(lv) {
+        var order = [];
+        for (var i = 0; i < lv.cells.length; i++) if (i !== lv.from) order.push(i);
+        order.splice(lv.to, 0, lv.from);
+        var now = Date.now();
+        for (var pos = 0; pos < order.length; pos++) {
+          var k = order[pos];
+          var dx = (lv.slots[pos].x - lv.slots[k].x) / lv.scale;
+          var dy = (lv.slots[pos].y - lv.slots[k].y) / lv.scale;
+          var t = (dx || dy) ? 'translate3d(' + dx + 'px, ' + dy + 'px, 0)' : '';
+          if (lv.tf[k] !== t) {
+            lv.tf[k] = t;
+            lv.units[k].style.transform = t;
+            lv.movedAt[k] = now;
+          }
+        }
+      }
+      function setLiveTo(to) {
+        if (!live || to === live.to) return;
+        live.to = to;
+        applyLive(live);
+      }
+      function liveSpec() {
+        if (!live || live.to === live.from) return null;     // released here, nothing moves
+        var rest = [];
+        for (var i = 0; i < live.cells.length; i++) if (i !== live.from) rest.push(i);
+        var after = live.to >= rest.length;
+        var ref = live.refs[after ? rest[rest.length - 1] : rest[live.to]];
+        return ref ? { action: 'reorder', destFolderId: live.destFolderId, ref: ref, after: after, live: true } : null;
+      }
+      function endLive(lv, spec, animate, foldEl) {
+        live = null;
+        var motion = !!animate && !reducedMotion();
+        var keep = !!(spec && spec.live);              // a reorder in this container: the preview is the result
+        var toFolder = !!(spec && (spec.action === 'into_folder' || spec.action === 'create_folder'));
+        if (!keep) { lv.to = lv.from; applyLive(lv); }
+        var clearUnits = function () {
+          lv.units.forEach(function (u) { u.classList.remove('is-live-shift', 'is-live-source'); u.style.transform = ''; });
+        };
+        // The drop is sent once the ghost has landed, so the new revision and the repainted bar arrive together.
+        // Until the answer, the DOM keeps this picture; a refusal slides the tiles home before the repaint.
+        var commit = function () {
+          if (!spec) return;
+          holdRender();
+          var pending = commitDrop(entry, spec, btn);
+          if (!pending || typeof pending.then !== 'function') { clearUnits(); releaseRender(); return; }
+          var settled = false;
+          var settle = function (res) {
+            if (settled) return;
+            settled = true;
+            liveRenderWanted = true;                   // repaint from whatever layout the server now holds
+            if (!res && keep && motion && lv.units[lv.from].isConnected) {
+              lv.units.forEach(function (u) { u.style.transform = ''; });
+              root.setTimeout(function () { clearUnits(); releaseRender(); }, LIVE_MS + 20);
+              return;
+            }
+            releaseRender();
+          };
+          pending.then(settle, function () { settle(null); });
+          root.setTimeout(function () { settle(null); }, 8000);
+        };
+        var settleGhost = function () {
+          if (lv.ghost) { lv.ghost.remove(); lv.ghost = null; }
+          lv.units[lv.from].classList.remove('is-live-source');
+          if (!keep) clearUnits();
+          commit();
+          releaseRender();                             // the drag's own hold
+        };
+        if (motion && lv.ghost) {
+          var g = lv.ghost;
+          var home = lv.slots[lv.from];
+          g.classList.add('is-settling');
+          lv.inner.classList.remove('is-lifted');
+          if (toFolder && foldEl && foldEl.isConnected) {
+            var fr = foldEl.getBoundingClientRect();
+            g.style.opacity = '0';
+            g.style.transform = 'translate3d(' + Math.round(fr.left + fr.width / 2 - home.w / 4) + 'px, '
+              + Math.round(fr.top + fr.height / 2 - home.h / 4) + 'px, 0) scale(' + (lv.scale / 2) + ')';
+          } else {
+            var dest = keep ? lv.slots[lv.to] : home;
+            g.style.transform = 'translate3d(' + Math.round(dest.x) + 'px, ' + Math.round(dest.y) + 'px, 0) scale(' + lv.scale + ')';
+          }
+          root.setTimeout(settleGhost, LIVE_MS + 20);
+        } else {
+          settleGhost();
+        }
+      }
+
       function onMove(me) {
         if (me.pointerId !== pid) return;
         if (!moved) {
@@ -2602,14 +2790,33 @@
               captured = true;
             }
           } catch (_e) { /* ignored */ }
+          live = startLive();
         }
-        var target = hitTileAt(me.clientX, me.clientY);
+        var px = me.clientX;
+        var py = me.clientY;
+        if (live) {
+          placeGhost(live, px, py);
+          // The bar is one short row: a pointer drifting a little above or below it still aims along the bar.
+          if (surface === 'bar' && nearBox(barEl, px, py, 28)) {
+            var bb = barEl.getBoundingClientRect();
+            py = Math.min(Math.max(py, bb.top + 2), bb.bottom - 2);
+          }
+          var under = doc.elementFromPoint ? doc.elementFromPoint(px, py) : null;
+          if (under && live.units[live.from].contains(under)) {    // over its own gap: the preview stands
+            clearDwell();
+            clearDropIndicator();
+            dropSpec = liveSpec();
+            return;
+          }
+        }
+        var target = hitTileAt(px, py);
         if (!target) {
           clearDwell();
           // Dragging a folder child outside onto #atrium-bar moves it back to top level.
           if (surface === 'folder' && (entry.kind === 'item' || entry.kind === 'remote_item') && barEl) {
             var br = barEl.getBoundingClientRect();
-            if (me.clientX >= br.left && me.clientX <= br.right && me.clientY >= br.top && me.clientY <= br.bottom) {
+            if (px >= br.left && px <= br.right && py >= br.top && py <= br.bottom) {
+              if (live) setLiveTo(live.from);
               dropSpec = { action: 'to_top' };
               var curatedCells = barEl.querySelectorAll('.atrium-cell:not([data-at-temp="1"]):not([data-at-overflow="1"])');
               var dropAnchor = curatedCells.length ? curatedCells[curatedCells.length - 1]
@@ -2618,16 +2825,38 @@
               return;
             }
           }
+          // A gap between tiles of its own container keeps the preview; leaving the container puts everything back.
+          if (live && nearBox(live.box, px, py, 12)) {
+            clearDropIndicator();
+            dropSpec = liveSpec();
+            return;
+          }
+          if (live) setLiveTo(live.from);
           dropSpec = null;
           clearDropIndicator();
           return;
         }
         var tRef = readTargetRef(target);
-        if (!tRef) { clearDwell(); dropSpec = null; clearDropIndicator(); return; }
+        if (!tRef) {
+          clearDwell();
+          if (live) setLiveTo(live.from);
+          dropSpec = null;
+          clearDropIndicator();
+          return;
+        }
+        var ti = live ? live.cells.indexOf(target) : -1;
+        // A tile that is still sliding is not a target yet, so a resting pointer never makes the row oscillate.
+        if (ti !== -1 && Date.now() - live.movedAt[ti] < LIVE_MS + 20) return;
         var rect = target.getBoundingClientRect();
-        var zone = classifyDragZone(me.clientX - rect.left, rect.width);
+        var zone = classifyDragZone(px - rect.left, rect.width);
         var inFolderGrid = !!target.closest('.atrium-pop.is-folder');
-        if (entry.kind === 'folder' && inFolderGrid) { clearDwell(); clearDropIndicator(); dropSpec = null; return; }
+        if (entry.kind === 'folder' && inFolderGrid) {
+          clearDwell();
+          clearDropIndicator();
+          if (live) setLiveTo(live.from);
+          dropSpec = null;
+          return;
+        }
         var isEntryItem = entry.kind === 'item' || entry.kind === 'remote_item';
         var isTargetItem = tRef.kind === 'item' || tRef.kind === 'remote_item';
         var allowFolderDrop = isEntryItem && !inFolderGrid && (
@@ -2638,7 +2867,7 @@
           if (dwellTarget !== target) {
             clearDwell();
             clearDropIndicator();
-            dropSpec = null;
+            dropSpec = ti !== -1 ? liveSpec() : null;  // until the dwell lands, a release keeps what is shown
             dwellTarget = target;
             dwellTimer = root.setTimeout(function () {
               dwellTimer = 0;
@@ -2649,21 +2878,31 @@
                 : { action: 'create_folder', otherKind: tRef.kind, otherItemId: tRef.id };
             }, DWELL_MS);
           }
-        } else {
-          clearDwell();
-          var beforeTarget = zone === 'after' ? null : tRef;
-          var activeFolderPop = inFolderGrid
-            ? popStack.filter(function (p) { return p.kind === 'folder' || (p.kind === 'overflow' && p.data && p.data.folderId != null); }).slice(-1)[0]
-            : null;
-          dropSpec = {
-            action: 'reorder',
-            destFolderId: activeFolderPop ? activeFolderPop.data.folderId : null,
-            ref: tRef,
-            after: zone === 'after',
-            beforeTarget: beforeTarget,
-          };
-          showDropLine(target, zone === 'after');
+          return;
         }
+        clearDwell();
+        if (ti !== -1) {
+          // Same container: the outer quarters (or halves, where no folder can form) open the gap before or after it.
+          var before = allowFolderDrop ? zone === 'before' : (px - rect.left) < rect.width / 2;
+          var tv = ti < live.from ? ti : ti - 1;
+          setLiveTo(before ? tv : tv + 1);
+          clearDropIndicator();
+          dropSpec = liveSpec();
+          return;
+        }
+        if (live) setLiveTo(live.from);
+        var beforeTarget = zone === 'after' ? null : tRef;
+        var activeFolderPop = inFolderGrid
+          ? popStack.filter(function (p) { return p.kind === 'folder' || (p.kind === 'overflow' && p.data && p.data.folderId != null); }).slice(-1)[0]
+          : null;
+        dropSpec = {
+          action: 'reorder',
+          destFolderId: activeFolderPop ? activeFolderPop.data.folderId : null,
+          ref: tRef,
+          after: zone === 'after',
+          beforeTarget: beforeTarget,
+        };
+        showDropLine(target, zone === 'after');
       }
 
       function onDragKeyDown(ke) {
@@ -2674,7 +2913,7 @@
         cancelDrag(true);
       }
 
-      function finish(commit, pointerStillDown) {
+      function finish(commit, pointerStillDown, animate) {
         if (finished) return;
         finished = true;
         doc.removeEventListener('pointermove', onMove, true);
@@ -2683,6 +2922,7 @@
         btn.removeEventListener('lostpointercapture', onCancel);
         root.removeEventListener('blur', onCancel);
         root.removeEventListener('keydown', onDragKeyDown, true);
+        var foldEl = dwellTarget;
         clearDwell();
         clearDropIndicator();
         btn.classList.remove('is-dragging');
@@ -2695,14 +2935,15 @@
         }
         activeDrag = null;
         if (moved) armClickSuppression(btn, entryKey(entry), !!pointerStillDown, pid);
-        if (!commit || !moved || !dropSpec) return;
-        commitDrop(entry, dropSpec, btn);
+        var spec = commit && moved ? dropSpec : null;
+        if (live) { endLive(live, spec, animate !== false, foldEl); return; }
+        if (spec) commitDrop(entry, spec, btn);
       }
 
-      function onUp(ue) { if (ue.pointerId === pid) finish(true, false); }
-      function onCancel() { finish(false, false); }
+      function onUp(ue) { if (ue.pointerId === pid) finish(true, false, true); }
+      function onCancel() { finish(false, false, true); }
 
-      activeDrag = { cancel: function (stillDown) { finish(false, stillDown !== false); } };
+      activeDrag = { cancel: function (stillDown, animate) { finish(false, stillDown !== false, !!animate); } };
       doc.addEventListener('pointermove', onMove, true);
       doc.addEventListener('pointerup', onUp, true);
       doc.addEventListener('pointercancel', onCancel, true);
@@ -2713,7 +2954,7 @@
 
     function cancelDrag(announceCancel) {
       if (!activeDrag) return;
-      activeDrag.cancel(true);
+      activeDrag.cancel(true, !!announceCancel);    // Esc slides the tiles home; other cancels clear at once
       if (announceCancel) notifyLive('Move canceled.');
     }
 
@@ -2730,21 +2971,19 @@
     }
 
     function commitDrop(entry, spec, anchorBtn) {
-      if (!layout) return;
+      if (!layout) return null;
       if (spec.action === 'to_top') {
-        applyOps([{ op: 'move', target: { kind: entry.kind, id: entry.id }, folder_id: null, before: null }]);
-        return;
+        return applyOps([{ op: 'move', target: { kind: entry.kind, id: entry.id }, folder_id: null, before: null }]);
       }
       if (spec.action === 'into_folder') {
-        applyOps([{ op: 'move', target: { kind: entry.kind, id: entry.id }, folder_id: spec.folderId, before: null }]);
-        return;
+        return applyOps([{ op: 'move', target: { kind: entry.kind, id: entry.id }, folder_id: spec.folderId, before: null }]);
       }
       if (spec.action === 'create_folder') {
         var tempId = 'new-folder-1';
         var otherKind = spec.otherKind || 'item';
         var other = itemByKindAndId(otherKind, spec.otherItemId);
-        if (!other) return;
-        applyOps([
+        if (!other) return null;
+        return applyOps([
           { op: 'folder_create', name: 'New folder', before: { kind: otherKind, id: other.id }, temp_id: tempId },
           { op: 'move', target: { kind: otherKind, id: other.id }, folder_id: tempId, before: null },
           { op: 'move', target: { kind: entry.kind, id: entry.id }, folder_id: tempId, before: null },
@@ -2761,7 +3000,6 @@
             }
           },
         });
-        return;
       }
       if (spec.action === 'reorder') {
         var destFid = spec.destFolderId;
@@ -2769,8 +3007,9 @@
           ? layout.order.slice()
           : folderEntriesOf(folderById(destFid));
         var beforeRef = computeBeforeRef(entries, { kind: entry.kind, id: entry.id }, spec.ref, spec.after);
-        applyOps([{ op: 'move', target: { kind: entry.kind, id: entry.id }, folder_id: destFid, before: beforeRef }]);
+        return applyOps([{ op: 'move', target: { kind: entry.kind, id: entry.id }, folder_id: destFid, before: beforeRef }]);
       }
+      return null;
     }
 
     function handleBarKey(ev, btn, entry) {
@@ -3875,12 +4114,17 @@
       var head = makeNode(doc, 'div', { class: 'atrium-pop-head' }, [
         titleNode,
         makeNode(doc, 'div', { class: 'atrium-pop-head-acts' }, [
-          canMutateRole(curRole()) ? makeNode(doc, 'button', {
+          canMutateRole(curRole()) && targetArrange ? makeNode(doc, 'button', {
             type: 'button',
             class: 'atrium-pop-btn ctl-face',
             'data-at-pop-act': 'ov-arrange',
-            text: targetArrange ? 'Arrange' : 'Done',
-            onclick: function () { setArranging(targetArrange); },
+            text: 'Arrange',
+            onclick: function () {
+              setArranging(true);
+              // The button is gone in arrange mode; keep the keyboard in this popover.
+              var next = pop.isConnected ? pop.querySelector('.atrium-grid-cell, [data-at-pop-act]') : null;
+              if (next) next.focus({ preventScroll: true });
+            },
           }) : null,
           closeBtn,
         ]),

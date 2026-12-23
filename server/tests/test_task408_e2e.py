@@ -340,7 +340,7 @@ class Task408NeutralFocusE2E(unittest.TestCase):
         c.wait_for(f"!document.querySelector({k_in}).classList.contains('is-floating')", timeout=4)
         self.assertEqual(c.eval("document.activeElement?.getAttribute('aria-label')"), 'Float widget')
 
-        # 1d. Atrium desktop launch -> neutral iframe -> Minimize restores focus to Atrium tile
+        # 1d. Atrium desktop launch -> neutral iframe -> Minimize leaves no focus on the Atrium tile (Task #440)
         c.wait_for(f"!!document.querySelector('#atrium-bar [data-at-mid=\"{w_at['id']}\"]')", timeout=8)
         self.click(c, f'#atrium-bar [data-at-mid="{w_at["id"]}"]')
         c.wait_for(f"document.querySelector({k_at})?.matches('.is-staged.is-floating')", timeout=8)
@@ -350,7 +350,7 @@ class Task408NeutralFocusE2E(unittest.TestCase):
         c.wait_for(f"document.activeElement === document.querySelector({k_at} + ' .lw-frame-box')", timeout=3)
         _key(c, 'Escape', 'Escape', 27)
         c.wait_for(f"document.querySelector({k_at}).classList.contains('is-minimized')", timeout=4)
-        self.assertEqual(c.eval("document.activeElement?.getAttribute('data-at-mid')"), str(w_at['id']))
+        self.assertFalse(c.eval("!!document.activeElement?.closest('#atrium-bar, .atrium-pop')"))
         self.clean(c)
         c.close()
 
@@ -1003,12 +1003,10 @@ class Task408RemoteTrustE2E(unittest.TestCase):
         c.wait_for(f"document.querySelector({json.dumps(staged_sel + ' .lw-trust-sum')})?.textContent === 'SSE swap 2'", timeout=10)
         self.assertTrue(c.eval(f"document.activeElement?.matches({json.dumps(staged_sel + ' .lw-trust .lw-run')})"))
 
-        # Escape minimizes and restores launcher focus.
+        # Escape minimizes.
         self.key(c, 'Escape', 27)
-        if width < 640:
-          c.wait_for("document.activeElement?.getAttribute('data-at-overflow') === '1'", timeout=6)
-        else:
-          c.wait_for(f"document.activeElement?.getAttribute('data-at-remote-item') === '{r_item['id']}'", timeout=6)
+        # Task #440: minimizing never hands focus to the Atrium launcher; it rests on the chat or the page.
+        c.wait_for(f"(() => {{ const a = document.activeElement; return !!a && !a.closest({json.dumps(staged_sel)}) && !a.closest('#atrium-bar, .atrium-pop'); }})()", timeout=6)
         self.clean_console(c)
 
 

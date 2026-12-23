@@ -514,7 +514,7 @@ class Task396PerAppFloatRectsE2E(unittest.TestCase):
     self.assertGreaterEqual(got['x'], 8, got)
     self.assertGreaterEqual(got['y'], 8, got)
     self.assertLessEqual(got['x'] + got['w'], got['iw'] - 8, got)
-    self.assertLessEqual(got['y'] + got['h'], got['compTop'] - 8, got)
+    self.assertLessEqual(got['y'] + got['h'], got['ih'] - 8, got)       # Task #440: a saved rect may cover the composer
     self.assertGreaterEqual(got['w'], 300, got)
     self.assertGreaterEqual(got['h'], 200, got)
     self._assert_clean(c2)

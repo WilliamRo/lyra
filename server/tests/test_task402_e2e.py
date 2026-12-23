@@ -241,16 +241,18 @@ class Task402E2E(unittest.TestCase):
     c.wait_for("!document.documentElement.classList.contains('lw-zoom-armed')", timeout=3)
     c.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Alt', 'code': 'AltLeft', 'windowsVirtualKeyCode': 18})
 
-    # Alt+wheel still zooms smoothly and Alt+0 resets; Space inside zoomed floating chrome does NOT arm pan.
+    # Alt+wheel still zooms smoothly and Alt+0 resets; Task #440: Space on zoomed floating chrome (not a button) arms
+    # the board's pan and lets go on keyup.
     fx, fy = c.eval(f"(() => {{ const r = document.querySelector({k} + ' iframe').getBoundingClientRect(); return [r.left + 80, r.top + 60]; }})()")
     c.send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Alt', 'code': 'AltLeft', 'windowsVirtualKeyCode': 18, 'modifiers': 1})
     c.send('Input.dispatchMouseEvent', {'type': 'mouseWheel', 'x': fx, 'y': fy, 'deltaX': 0, 'deltaY': -240, 'modifiers': 1})
     c.wait_for("window.LyraViewportZoom && viewportScale() > 1.2", timeout=5)
     c.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Alt', 'code': 'AltLeft', 'windowsVirtualKeyCode': 18})
     c.eval(f"document.querySelector({k} + ' .lw-frame-box').focus(), true")
-    _dispatch_key(c, ' ', 'Space', 32)
-    time.sleep(0.1)
-    self.assertFalse(c.eval("document.body.classList.contains('is-viewport-pan-ready')"))
+    c.send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': ' ', 'code': 'Space', 'windowsVirtualKeyCode': 32, 'text': ' '})
+    c.wait_for("document.body.classList.contains('is-viewport-pan-ready')", timeout=3)
+    c.send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': ' ', 'code': 'Space', 'windowsVirtualKeyCode': 32})
+    c.wait_for("!document.body.classList.contains('is-viewport-pan-ready')", timeout=3)
     self.assertTrue(c.eval(f"document.querySelector({k}).matches('.is-floating:not(.is-expanded)')"))
     _dispatch_key(c, '0', 'Digit0', 48, modifiers=1)
     c.wait_for("viewportScale() === 1", timeout=4)

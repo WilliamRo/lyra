@@ -2,7 +2,7 @@
 iOS Safari pinch-zoom fix in mobile widget Full View, docked float, and inline heightCap().
 Verifies:
   - Pinch-zoom (visualViewport.scale = 1.7, shrunken innerHeight, tall documentElement.clientHeight /
-    W.card.clientHeight, data-kb unset) does NOT shrink W.frame/W.body or lift .lw-edited/.lw-strip
+    W.card.clientHeight, data-kb unset) does NOT shrink W.frame/W.body or lift .lw-strip (Task #440 removed .lw-edited)
     into the middle of .lw-card.is-expanded
   - Docked floating widget and tall inline widget do NOT shrink under iOS pinch-zoom
   - Task #386 soft-keyboard shrink (data-kb="1", --app-h) and portrait <-> landscape rotation
@@ -104,7 +104,7 @@ class Task389IosPinchZoomE2E(unittest.TestCase):
   def test_ios_pinch_zoom_full_view_preserves_frame_and_footer_anchoring(self):
     msg = self._send_live_widget('FullView Pinch', height_hint=500)
     mid = msg['id']
-    # Non-controller edit makes .lw-edited visible alongside .lw-strip.
+    # Non-controller edit (Task #440: it no longer draws an "Edited by" line under the card).
     self.home.owner.call('PATCH', f'/api/v1/messages/{mid}/widget', {
       'expected_rev': 1, 'public': {'step': 2},
     })
@@ -118,9 +118,8 @@ class Task389IosPinchZoomE2E(unittest.TestCase):
     c.wait_for(f'!!document.querySelector(\'.lw-card[data-widget-mid="{mid}"].is-expanded\')', timeout=6)
     c.wait_for(f"""(() => {{
       const card = document.querySelector('.lw-card[data-widget-mid="{mid}"].is-expanded');
-      const edited = card && card.querySelector('.lw-edited');
       const strip = card && card.querySelector('.lw-strip');
-      if (!edited || edited.hidden || !strip) return false;
+      if (!card || !card._lw || !card._lw.editedText || card.querySelector('.lw-edited') || !strip) return false;
       return Math.abs(strip.getBoundingClientRect().bottom - card.getBoundingClientRect().bottom) <= 2;
     }})()""", timeout=6)
     time.sleep(0.25)
@@ -134,7 +133,7 @@ class Task389IosPinchZoomE2E(unittest.TestCase):
         const strip = card.querySelector('.lw-strip');
         const cr = card.getBoundingClientRect();
         const frR = fr.getBoundingClientRect();
-        const er = edited.getBoundingClientRect();
+        const er = edited ? edited.getBoundingClientRect() : null;
         const sr = strip.getBoundingClientRect();
         return {{
           kb: document.documentElement.dataset.kb || null,
@@ -146,18 +145,18 @@ class Task389IosPinchZoomE2E(unittest.TestCase):
           bodyStyleH: body.style.height,
           frameH: frR.height,
           frameBottom: frR.bottom,
-          editedHidden: edited.hidden,
-          editedTop: er.top,
+          editedHidden: !edited || edited.hidden,
+          editedTop: er ? er.top : null,
           stripBottom: sr.bottom,
         }};
       }})()""")
 
     base = probe()
     self.assertIsNone(base['kb'], base)
-    self.assertFalse(base['editedHidden'], base)
+    self.assertTrue(base['editedHidden'], base)         # Task #440: no line under the card
     self.assertAlmostEqual(base['cardH'], 844.0, delta=1.0, msg=base)
     self.assertLessEqual(abs(base['stripBottom'] - base['cardBottom']), 2.0, base)
-    self.assertGreaterEqual(base['editedTop'], base['frameBottom'] - 1.0, base)
+    self.assertLessEqual(base['frameBottom'], base['cardBottom'] + 1.0, base)
 
     # Simulate iOS Safari pinch-zoom (~1.7x): innerHeight shrinks while clientHeight & card stay 844.
     c.eval("""(() => {
@@ -179,7 +178,7 @@ class Task389IosPinchZoomE2E(unittest.TestCase):
     self.assertEqual(zoomed['bodyStyleH'], base['bodyStyleH'], zoomed)
     self.assertAlmostEqual(zoomed['frameH'], base['frameH'], delta=1.0, msg=zoomed)
     self.assertLessEqual(abs(zoomed['stripBottom'] - zoomed['cardBottom']), 2.0, zoomed)
-    self.assertGreaterEqual(zoomed['editedTop'], zoomed['frameBottom'] - 1.0, zoomed)
+    self.assertLessEqual(zoomed['frameBottom'], zoomed['cardBottom'] + 1.0, zoomed)
     self._assert_clean(c)
 
   def test_ios_pinch_zoom_docked_and_inline_widgets_do_not_shrink(self):

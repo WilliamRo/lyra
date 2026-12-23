@@ -570,25 +570,25 @@ class Task409WidgetChromeE2E(unittest.TestCase):
     self.ready(c, w['id'])
     c.wait_for(f"(() => {{ const card = document.querySelector({k}); const fr = card.querySelector('iframe'); const b = card.querySelector('.lw-body'); return !!(fr.style.height && b.style.height) && Math.round(fr.getBoundingClientRect().height) === Math.round(parseFloat(fr.style.height)) && Math.round(b.getBoundingClientRect().height) === Math.round(parseFloat(b.style.height)); }})()", timeout=5)
 
-    # Routine state: .lw-strip is hidden (0px), .lw-private is minimal 20x20 lock icon, .lw-edited is compact 12px single line.
+    # Routine state: .lw-strip is hidden (0px), .lw-private is minimal 20x20 lock icon; Task #440: no .lw-edited line, the
+    # editor's name lives on in Details (the card's model).
     routine = c.eval(f"""(() => {{
       const card = document.querySelector({k});
       const strip = card.querySelector('.lw-strip');
       const live = card.querySelector('.lw-status-live');
       const ed = card.querySelector('.lw-edited');
       const pv = card.querySelector('.lw-private');
-      const ecs = getComputedStyle(ed);
       return {{
         stripHidden: strip.hidden, stripH: strip.offsetHeight,
         hasLive: !!live && live.classList.contains('sr-only') && live.getAttribute('role') === 'status',
-        edFont: ecs.fontSize, edWrap: ecs.whiteSpace, edText: ed.textContent,
+        edLine: !!ed, edText: card._lw.editedText || '',
         pvHidden: pv.hidden, pvRole: pv.getAttribute('role'), pvLbl: pv.getAttribute('aria-label'),
         pvW: Math.round(pv.getBoundingClientRect().width), pvTxt: pv.textContent.trim(),
         cardH: Math.round(card.getBoundingClientRect().height),
       }};
     }})()""")
     self.assertTrue(routine['stripHidden'] and routine['stripH'] == 0 and routine['hasLive'], routine)
-    self.assertEqual((routine['edFont'], routine['edWrap']), ('12px', 'nowrap'), routine)
+    self.assertFalse(routine['edLine'], routine)
     self.assertTrue(routine['edText'].startswith('Edited by '), routine)
     self.assertEqual((routine['pvHidden'], routine['pvRole'], routine['pvLbl'], routine['pvW'], routine['pvTxt']),
       (False, 'img', 'Private to you', 20, ''), routine)
@@ -601,12 +601,12 @@ class Task409WidgetChromeE2E(unittest.TestCase):
       const s = card.querySelector('.lw-strip');
       const h = card.querySelector('.lw-head');
       const ed = card.querySelector('.lw-edited');
-      const sr = s.getBoundingClientRect(), hr = h.getBoundingClientRect(), er = ed.getBoundingClientRect();
+      const sr = s.getBoundingClientRect(), hr = h.getBoundingClientRect(), er = ed ? ed.getBoundingClientRect() : null;
       return {{ pos: getComputedStyle(s).position, cls: s.className, text: s.textContent,
         h: Math.round(sr.height), cardH: Math.round(card.getBoundingClientRect().height),
         topGap: Math.round(Math.abs(sr.top - hr.bottom)),
         ovHead: sr.top < hr.bottom - 1 && sr.bottom > hr.top + 1,
-        ovEdited: sr.bottom > er.top + 1 && sr.top < er.bottom - 1 }};
+        ovEdited: !!er && sr.bottom > er.top + 1 && sr.top < er.bottom - 1 }};
     }})()""")
     self.assertEqual(off['pos'], 'absolute', off)
     self.assertIn('warn', off['cls'], off)
@@ -621,18 +621,18 @@ class Task409WidgetChromeE2E(unittest.TestCase):
     # Full View: iframe fills innerHeight - headH - editedH when routine; refits for error strip and restores on Dismiss.
     self.click(c, self.card(w['id']) + ' .lw-tool[aria-label="Open full view"]')
     c.wait_for(f"document.querySelector({k}).matches('.is-expanded:popover-open')", timeout=4)
-    c.wait_for(f"(() => {{ const card = document.querySelector({k}); const want = Math.round(innerHeight - card.querySelector('.lw-head').offsetHeight - card.querySelector('.lw-edited').offsetHeight); return Math.round(card.querySelector('iframe').getBoundingClientRect().height) === want; }})()", timeout=5)
+    c.wait_for(f"(() => {{ const card = document.querySelector({k}); const want = Math.round(innerHeight - card.querySelector('.lw-head').offsetHeight - (card.querySelector('.lw-edited')?.offsetHeight || 0)); return Math.round(card.querySelector('iframe').getBoundingClientRect().height) === want; }})()", timeout=5)
     c.eval(f"(() => {{ const card = document.querySelector({k}); card._lw.problem = 'Rejected probe'; card._lw.reconnecting = false; widgetsUI.connection(true); return true; }})()")
     c.wait_for(f"!!document.querySelector({k} + ' .lw-strip.error button')", timeout=4)
-    c.wait_for(f"(() => {{ const card = document.querySelector({k}); const s = card.querySelector('.lw-strip'); const want = Math.round(innerHeight - card.querySelector('.lw-head').offsetHeight - card.querySelector('.lw-edited').offsetHeight - s.offsetHeight); return Math.round(card.querySelector('iframe').getBoundingClientRect().height) === want; }})()", timeout=5)
-    err_info = c.eval(f"(() => {{ const card = document.querySelector({k}); const s = card.querySelector('.lw-strip'); const want = Math.round(innerHeight - card.querySelector('.lw-head').offsetHeight - card.querySelector('.lw-edited').offsetHeight - s.offsetHeight); return {{ text: s.textContent, pos: getComputedStyle(s).position, frH: Math.round(card.querySelector('iframe').getBoundingClientRect().height), want }}; }})()")
+    c.wait_for(f"(() => {{ const card = document.querySelector({k}); const s = card.querySelector('.lw-strip'); const want = Math.round(innerHeight - card.querySelector('.lw-head').offsetHeight - (card.querySelector('.lw-edited')?.offsetHeight || 0) - s.offsetHeight); return Math.round(card.querySelector('iframe').getBoundingClientRect().height) === want; }})()", timeout=5)
+    err_info = c.eval(f"(() => {{ const card = document.querySelector({k}); const s = card.querySelector('.lw-strip'); const want = Math.round(innerHeight - card.querySelector('.lw-head').offsetHeight - (card.querySelector('.lw-edited')?.offsetHeight || 0) - s.offsetHeight); return {{ text: s.textContent, pos: getComputedStyle(s).position, frH: Math.round(card.querySelector('iframe').getBoundingClientRect().height), want }}; }})()")
     self.assertEqual(err_info['pos'], 'static', err_info)
     self.assertIn('Rejected probe', err_info['text'], err_info)
     self.assertIn('Dario', err_info['text'], err_info)
     self.assertEqual(err_info['frH'], err_info['want'], err_info)
     self.click(c, self.card(w['id']) + ' .lw-strip button')
     c.wait_for(f"document.querySelector({k} + ' .lw-strip').hidden", timeout=4)
-    c.wait_for(f"(() => {{ const card = document.querySelector({k}); const want = Math.round(innerHeight - card.querySelector('.lw-head').offsetHeight - card.querySelector('.lw-edited').offsetHeight); return Math.round(card.querySelector('iframe').getBoundingClientRect().height) === want; }})()", timeout=5)
+    c.wait_for(f"(() => {{ const card = document.querySelector({k}); const want = Math.round(innerHeight - card.querySelector('.lw-head').offsetHeight - (card.querySelector('.lw-edited')?.offsetHeight || 0)); return Math.round(card.querySelector('iframe').getBoundingClientRect().height) === want; }})()", timeout=5)
     self.clean(c)
     c.close()
 

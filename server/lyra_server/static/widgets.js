@@ -819,7 +819,7 @@
     let mediaBytes = 0, mediaGlobalGen = 0, lastLightboxFocus = null;
     const preMediaQueue = [];
     let bridgeClosed = false;
-    let port = null, ctx = null, seq = 0, cseq = 0, lastH = -1, trapTab = false, lastInnerFocus = null, kbdFocusEl = null, zoomArmed = false, altArmed = false, lastArmAt = 0, zoomable = false, zoomed = false, zoomScale = 1;
+    let port = null, ctx = null, seq = 0, cseq = 0, lastH = -1, trapTab = false, lastInnerFocus = null, kbdFocusEl = null, zoomArmed = false, altArmed = false, lastArmAt = 0, zoomable = false, zoomed = false, zoomScale = 1, spaceHeld = false, spacePan = false;
     const capturedDigits = new Set();
     let captureKeysPending = false;
     const readCapturedList = () => {
@@ -1009,17 +1009,25 @@
       if (next) lastArmAt = nowMs();
       send({ type: 'lw:zoom-arm', on: next });
     };
+    function spaceOff(keyup) {
+      spaceHeld = false;
+      if (!spacePan) return;
+      spacePan = false;
+      send(keyup ? { type: 'lw:space-arm', on: false, keyup: true } : { type: 'lw:space-arm', on: false });
+    }
     const applyZoomable = (next) => {
       const prev = zoomable;
       zoomable = next !== false;
       if (!zoomable && prev) setZoomArm(false);
       if (!zoomable && panActive) stopPan(true, true);
+      if (!zoomable) spaceOff(false);
     };
     const applyZoomed = (next, scale) => {
       zoomed = next === true;
       const s = Number(scale);
       zoomScale = zoomed && isFiniteNum(s) && s > 1 ? s : 1;
       if (!zoomed && panActive) stopPan(true, true);
+      if (!zoomed) spaceOff(false);
     };
     const report = (e) => send({ type: 'lw:error', message: String((e && e.message) || e).slice(0, 300) });
     const emit = (kind, value) => subs[kind].slice().forEach((cb) => { try { cb(value); } catch (e) { report(e); } });
@@ -1485,6 +1493,43 @@
         else apply(promThen, promResolve(), [check]);
       }
     });
+    // Task #440: on a zoomed board, Space held in a widget that leaves Space alone pans the board, as it does over the
+    // rest of Lyra. Controls that use Space keep it, and a widget that calls preventDefault on Space (a game, a
+    // player) keeps it too: the check runs after the widget's own handlers. While armed, held Space never scrolls
+    // the frame; any other key, a blur or a hidden page lets go.
+    const SPACE_KEEP = 'input,textarea,select,button,a[href],summary,[contenteditable]:not([contenteditable="false"]),'
+      + '[role="textbox"],[role="searchbox"],[role="combobox"],[role="listbox"],[role="menu"],[role="menuitem"],'
+      + '[role="menuitemcheckbox"],[role="menuitemradio"],[role="checkbox"],[role="radio"],[role="switch"],'
+      + '[role="slider"],[role="spinbutton"],[role="button"]';
+    const isSpaceKey = (ev) => apply(evCode, ev, []) === 'Space' || apply(evKey, ev, []) === ' ';
+    const keepsSpace = (n) => {
+      if (!n) return false;
+      if (isEditable(n)) return true;
+      try { return !!(elMatches && apply(elMatches, n, [SPACE_KEEP])); } catch (_e) { return false; }
+    };
+    listen(window, 'keydown', (ev) => {
+      if (!isSpaceKey(ev)) { if (spaceHeld || spacePan) spaceOff(false); return; }
+      if (spacePan) { apply(prevent, ev, []); return; }
+      if (ev.isTrusted !== true || !zoomed || !zoomable || apply(evRep, ev, [])) return;
+      if (apply(evAlt, ev, []) || apply(evCtrl, ev, []) || apply(evMeta, ev, []) || apply(evShift, ev, []) || apply(evComp, ev, [])) return;
+      if (evKeyCode && apply(evKeyCode, ev, []) === 229) return;
+      if (keepsSpace(deepActiveElement()) || keepsSpace(apply(evTarget, ev, []))) return;
+      spaceHeld = true;
+      const check = () => {
+        if (!spaceHeld || spacePan || apply(evPrevented, ev, []) || !zoomed || !zoomable) return;
+        spacePan = true;
+        send({ type: 'lw:space-arm', on: true });
+      };
+      if (setTimer) setTimer(check, 0);
+      else apply(promThen, promResolve(), [check]);
+    });
+    listen(window, 'keyup', (ev) => {
+      if (!isSpaceKey(ev)) return;
+      if (spacePan) apply(prevent, ev, []);
+      spaceOff(true);
+    });
+    listen(window, 'blur', () => spaceOff(false));
+    listen(document, 'visibilitychange', () => { if (docHidden && apply(docHidden, document, [])) spaceOff(false); });
     listen(window, 'keydown', (ev) => {
       if (!trapTab || !ev || apply(evPrevented, ev, [])) return;
       if (apply(evKey, ev, []) !== 'Tab') return;
@@ -3956,22 +4001,29 @@
       try { target.focus({ preventScroll: true }); } catch (_e) { return false; }
       return focusLandedOutside(W);
     }
+    // Task #440: a closing widget never hands focus to the Atrium or the top bar, so no tile is left highlighted.
+    function inAtrium(node) {
+      return !!(node && typeof node.closest === 'function' && node.closest('#atrium-bar, .atrium-bar, .atrium-pop'));
+    }
+    // Focus rests on the chat (or the page) with no ring, as a click on empty space would leave it.
+    function focusNeutral(W) {
+      for (const t of [host.messagesBox(), document.getElementById('main')]) {
+        if (!isFocusableVisible(t)) continue;
+        t.setAttribute('data-lw-neutral-focus', '');
+        if (tryFocusOutside(W, t, true)) {
+          t.addEventListener('blur', () => t.removeAttribute('data-lw-neutral-focus'), { once: true });
+          return true;
+        }
+        t.removeAttribute('data-lw-neutral-focus');
+      }
+      return false;
+    }
     function rescueFocusFrom(W, explicitTarget, force) {
       if (!W || (!force && (!W.card || !W.card.contains(document.activeElement)))) return;
-      if (tryFocusOutside(W, explicitTarget, false)) return;
-      try {
-        if (typeof launcherHooks.focusItem === 'function' && launcherHooks.focusItem(W.key) && focusLandedOutside(W)) return;
-        if (typeof launcherHooks.focusOverflow === 'function' && launcherHooks.focusOverflow() && focusLandedOutside(W)) return;
-      } catch (_e) { /* ignored */ }
+      if (!inAtrium(explicitTarget) && tryFocusOutside(W, explicitTarget, false)) return;
       const restoreBtn = W.placeholder && W.placeholder.isConnected ? W.placeholder.querySelector('button') : null;
       if (tryFocusOutside(W, restoreBtn, false)) return;
-      if (tryFocusOutside(W, document.getElementById('qs-open'), false)) return;
-      const topBtns = document.querySelectorAll('header.topbar button:not([hidden]):not([disabled]), .topbar button:not([hidden]):not([disabled])');
-      for (const btn of topBtns) {
-        if (tryFocusOutside(W, btn, false)) return;
-      }
-      if (tryFocusOutside(W, host.messagesBox(), true)) return;
-      tryFocusOutside(W, document.getElementById('main'), true);
+      focusNeutral(W);
     }
     function closeChooser() {
       if (chooserDlg && chooserDlg.open) {
@@ -4627,7 +4679,6 @@
       W.audioHost = el('div', { class: 'lw-audio-host', hidden: true });
       W.text = el('div', { class: 'lw-text', hidden: true });
       // Task #366: who last edited the state (text only, never markup), so a collaborator cannot pass as the controller.
-      W.edited = el('div', { class: 'lw-edited', hidden: true });
       W.strip = live ? el('div', { class: 'lw-strip', role: 'status', hidden: true }) : null;
       W.statusLive = live ? el('span', { class: 'sr-only lw-status-live', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' }) : null;
       W.summary = el('div', { class: 'lw-summary', hidden: true });
@@ -4635,7 +4686,7 @@
       W.grip.addEventListener('pointerdown', (ev) => startResize(W, ev));
       W.grip.addEventListener('dragstart', (ev) => ev.preventDefault());
       const card = el('div', { class: 'lw-card' + (live ? ' is-live' : ''), 'data-widget-mid': W.mid, 'data-lw-scope': W.scope, tabindex: '-1' },
-        W.head, W.filesBar, W.summary, W.box, W.audioHost, W.edited, W.text, W.strip, W.statusLive, W.grip);
+        W.head, W.filesBar, W.summary, W.box, W.audioHost, W.text, W.strip, W.statusLive, W.grip);
       card.addEventListener('pointerdown', (ev) => {
         if (W.floatAnimKind === 'enter') finishFloatAnim(W);
         if (isDesktopWindowCard(W)) {
@@ -4836,18 +4887,13 @@
     }
 
     // The newer of the last state read and the last event names the last editor (an event may name only a masked "Member").
+    // Task #440: cards no longer show an "Edited by" line. Details and History still name the editor, and an open
+    // History reads page 1 again when the editor's projection changes (a Guest's scope moved).
     function paintEdited(W) {
-      if (!W.edited) return;
-      const { text, at } = editedInfoOf(W);
-      const flip = W.edited.hidden !== !text, renamed = W.edited.textContent !== text;
-      W.edited.hidden = !text;
-      if (renamed) W.edited.textContent = text;
-      if (flip && (W.expanded || W.floating)) fit(W);
-      // The editor's projection changed (a Guest's scope moved): an open History reads page 1 again, masked as now.
-      if (renamed && W.dialogs && W.dialogs.hist && W.card && W.card.isConnected) W.dialogs.hist.restart();
-      if (text && at) W.edited.dataset.tip = text + ' · ' + new Date(Number(at) * 1000).toLocaleString('en-GB',
-        { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
-      else delete W.edited.dataset.tip;
+      const { text } = editedInfoOf(W);
+      const prev = W.editedText;
+      W.editedText = text || '';
+      if (prev !== undefined && prev !== W.editedText && W.dialogs && W.dialogs.hist && W.card && W.card.isConnected) W.dialogs.hist.restart();
     }
 
     function controllerName(W) {
@@ -6252,6 +6298,17 @@
           if (typeof host.setZoomArm === 'function') host.setZoomArm(false);
           if (typeof host.resetViewportZoom === 'function') host.resetViewportZoom();
         }
+      } else if (m.type === 'lw:space-arm') {
+        // Task #440: Space held in a zoomed widget that leaves Space alone pans the board (as lw:zoom-arm/lw:pan-start).
+        if (!port || W.port !== port) return;
+        if (m.on === true) {
+          if (W.minimized || !W.card || !W.card.isConnected || !W.frame || (W.floating && W.dockMode)) return;
+          if (!isZoomed() || (typeof host.canViewportZoom === 'function' && !host.canViewportZoom())) return;
+          W.spaceArmed = spaceArmVZ(true, { frame: W.frame }) === true;
+        } else if (W.spaceArmed) {
+          W.spaceArmed = false;
+          spaceArmVZ(false, { frame: W.frame, keyup: m.keyup === true });
+        }
       } else if (m.type === 'lw:pan-start') {
         if (W.minimized || !port || W.port !== port || !W.card || !W.card.isConnected || !W.frame || (W.floating && W.dockMode)) return;
         if (!isZoomed() || (typeof host.canViewportZoom === 'function' && !host.canViewportZoom())) return;
@@ -6415,7 +6472,18 @@
       W.body.replaceChildren(el('div', { class: 'lw-skel', 'aria-hidden': 'true' }));
     }
     // keepChat: a hot swap hands the lines that came while it staged to the frame it builds next.
+    // Task #440: hand a widget frame's Space to the board's zoom (lazy viewport-zoom.js; app.js stays untouched).
+    function spaceArmVZ(on, opts) {
+      const vz = root.LyraViewportZoom;
+      return vz && typeof vz.setExternalSpaceArm === 'function' ? vz.setExternalSpaceArm(on, opts) : false;
+    }
+    function dropSpaceArm(W) {
+      if (!W || !W.spaceArmed) return;
+      W.spaceArmed = false;
+      spaceArmVZ(false, { frame: W.frame });
+    }
     function teardownFrame(W, keepChat) {
+      dropSpaceArm(W);
       clearTimeout(W.readyTimer); clearTimeout(W.slowTimer);
       dismissSelUI(W);
       W.commentStates = null;
@@ -7504,8 +7572,8 @@
               remounted.showAllBtn.focus({ preventScroll: true });
               return;
             }
-            if (typeof launcherHooks.focusItem === 'function' && launcherHooks.focusItem(rtKey)) return;
-            if (typeof launcherHooks.focusOverflow === 'function' && launcherHooks.focusOverflow()) return;
+            const a = document.activeElement;
+            if (!a || a === document.body || inAtrium(a)) focusNeutral(W);
           };
           focusBack();
           scheduleDeferredFocusRestore(focusBack);
@@ -7567,7 +7635,7 @@
       }
       const ae0 = document.activeElement;
       W.returnToKind = (!fromStage && isNarrowPhone() && (ae0 === W.showAllBtn || !W.expandBtn || W.expandBtn.hidden)) ? 'showall' : null;
-      W.returnTo = o.triggerEl || (ae0 && W.card.contains(ae0) ? ae0 : (isNarrowPhone() && W.showAllBtn && !W.showAllBtn.hidden ? W.showAllBtn : W.expandBtn));
+      W.returnTo = (o.triggerEl && !inAtrium(o.triggerEl) ? o.triggerEl : null) || (ae0 && W.card.contains(ae0) ? ae0 : (isNarrowPhone() && W.showAllBtn && !W.showAllBtn.hidden ? W.showAllBtn : W.expandBtn));
       W.expanded = true;                             // R5 (#3217): first, so the load below always has room (as float)
       if (!W.frame) { makeRoom(W, true); load(W); }
       if (!fromStage) {
@@ -7764,8 +7832,7 @@
       return W.head.offsetHeight
         + (W.filesBar && !W.filesBar.hidden ? W.filesBar.offsetHeight : 0)
         + (W.audioHost && !W.audioHost.hidden ? W.audioHost.offsetHeight : 0)
-        + (W.strip && !W.strip.hidden ? W.strip.offsetHeight : 0) + (W.text.hidden ? 0 : W.text.offsetHeight)
-        + (W.edited && !W.edited.hidden ? W.edited.offsetHeight : 0);
+        + (W.strip && !W.strip.hidden ? W.strip.offsetHeight : 0) + (W.text.hidden ? 0 : W.text.offsetHeight);
     }
     function dockHeight() { return Math.round(layoutHeight() * DOCK_SHARE); }
     function fit(W, force) {
@@ -7800,14 +7867,15 @@
     function floatMinW() {
       return (typeof root.matchMedia === 'function' && root.matchMedia('(width >= 640px) and (pointer: coarse)').matches) ? 360 : FLOAT_MIN.w;
     }
-    // Inside the window and above the composer; a resize keeps the corner it started from, a drag keeps the size.
-    function clampRect(r, resize) {
+    // Inside the window, and free to cover the composer (Task #440). A resize keeps the corner it started from, a drag
+    // keeps the size. A first placement (default or cascaded, polite) still lands above the composer.
+    function clampRect(r, resize, polite) {
       const minW = floatMinW();
       let { x, y, w, h } = r;
       if (resize) w = Math.min(w, innerWidth - 8 - x);
       w = Math.max(minW, Math.min(w, innerWidth - 16));
       x = Math.min(Math.max(8, x), Math.max(8, innerWidth - w - 8));
-      const floor = composerTop(x, w) - 8;
+      const floor = polite ? composerTop(x, w) - 8 : innerHeight - 8;
       if (resize) h = Math.min(h, floor - y);
       h = Math.max(FLOAT_MIN.h, Math.min(h, floor - 8));
       y = Math.min(Math.max(8, y), Math.max(8, floor - h));
@@ -7822,14 +7890,14 @@
     function cascadeRect(forW) {
       const def = defaultRect();
       const peers = visibleStagedCards().filter((x) => x !== forW && x.floating && (x.placedRect || x.floatRect));
-      if (!peers.length) return clampRect(def);
+      if (!peers.length) return clampRect(def, false, true);
       const top = peers[peers.length - 1];
       const base = top.placedRect || top.floatRect || def;
-      return clampRect({ x: base.x + 28, y: base.y + 28, w: def.w, h: def.h });
+      return clampRect({ x: base.x + 28, y: base.y + 28, w: def.w, h: def.h }, false, true);
     }
     function initialFloatRect(W) {
       const saved = readFloatRect(W.key);
-      return saved ? clampRect(saved) : (W.staged ? cascadeRect(W) : clampRect(defaultRect()));
+      return saved ? clampRect(saved) : (W.staged ? cascadeRect(W) : clampRect(defaultRect(), false, true));
     }
     function placeFloat(W) {
       if (!W.floating || W.minimized || isNarrowPhone()) return;
@@ -8157,6 +8225,7 @@
     function switchMode(W) {
       cancelFloatAnim(W);
       if (panW === W) endCardPan(W, true);
+      dropSpaceArm(W);
       W.dockMode = host.isPhone();
       W.dockMin = false;
       W.card.classList.toggle('is-dock', W.dockMode);
@@ -8673,6 +8742,7 @@
     function minimizeRuntime(W, opts) {
       if (typeof W === 'number' || typeof W === 'string') W = cardOfRuntime(W);
       if (!W || !W.staged || W.minimized) return false;
+      dropSpaceArm(W);
       const wasFocused = focusedWidget === W;
       const hadFocus = !!(W.frameFocused || (W.card && W.card.contains(document.activeElement)));
       const wasExpanded = !!W.expanded;
@@ -8834,6 +8904,7 @@
       const W = cardOfRuntime(midOrKey);
       if (!W) return false;
       cancelFloatAnim(W);
+      dropSpaceArm(W);
       W.restoreExpanded = false;
       W.pendingFrameFocus = false;
       const o = opts || {};

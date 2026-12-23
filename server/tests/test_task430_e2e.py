@@ -1,6 +1,6 @@
 """Headless Chromium E2E tests for Task #430:
 A. A newly pinned top-level app appears at the far left of the pinned group; inside a folder it goes last.
-B. The bar reads [Done] [temporary apps] | [More] [pinned apps]: temporary apps grow to the left, newest first, and
+B. The bar reads [temporary apps] | [More] [pinned apps] (Task #440 removed Done): temporary apps grow to the left, newest first, and
    the pinned apps beside Search never shift. Arrow keys follow the visual order.
 C. A widget minimized from Full View goes straight back to Full View (shortcut, tile, eviction) with no reload and no
    floating frame in between; leaving Full View still returns to the saved floating rect.
@@ -134,14 +134,14 @@ class Task430AtriumE2E(unittest.TestCase):
         empty = next(f['id'] for f in made['folders'] if f['name'] == 'Empty')
         c.wait_for(f'atriumUI.getState().rev === {made["rev"]}', timeout=8)
         c.eval('atriumUI.openArrange(true)')
-        c.wait_for('!!document.querySelector("#atrium-bar .atrium-done")', timeout=5)
-        self.assertEqual(self._keys(c), ['done', 'more', f'temp:{t1}', '|', f'mid:{alpha}', 'folder'])
-        self.assertEqual(c.eval(BAR)[2:], before)
+        c.wait_for('document.getElementById("atrium-bar").classList.contains("is-arranging")', timeout=5)
+        self.assertEqual(self._keys(c), ['more', f'temp:{t1}', '|', f'mid:{alpha}', 'folder'])   # Task #440: no Done
+        self.assertEqual(c.eval(BAR)[1:], before)
         self._shot(c, f'bar-arrange-{theme}')
         c.eval('atriumUI.openArrange(false)')
         self._float_temp(c, t2)
         c.eval('atriumUI.openArrange(true)')            # two temps: the older one moves into More, as before
-        self.assertEqual(self._keys(c), ['done', f'temp:{t2}', '|', 'more', f'mid:{alpha}', 'folder'])
+        self.assertEqual(self._keys(c), [f'temp:{t2}', '|', 'more', f'mid:{alpha}', 'folder'])
         self.assertEqual(c.eval(BAR)[-2:], pinned0)
         c.eval('atriumUI.openArrange(false)')
         self.assertEqual(self._keys(c), [f'temp:{t2}', f'temp:{t1}', '|', f'mid:{alpha}', 'folder'])
@@ -200,8 +200,8 @@ class Task430AtriumE2E(unittest.TestCase):
     self.assertEqual(self._keys(c), [f'temp:{temp}'])
     at = c.eval(BAR)
     c.eval('atriumUI.openArrange(true)')
-    c.wait_for('!!document.querySelector("#atrium-bar .atrium-done")', timeout=5)
-    self.assertEqual(self._keys(c), ['done', 'more', '|', f'temp:{temp}'])
+    c.wait_for('document.getElementById("atrium-bar").classList.contains("is-arranging")', timeout=5)
+    self.assertEqual(self._keys(c), ['more', '|', f'temp:{temp}'])
     self.assertEqual(c.eval(BAR)[-1:], at)
     self.assertEqual(c.eval('window.__errs'), [])
 
