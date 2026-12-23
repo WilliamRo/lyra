@@ -381,9 +381,10 @@ class Task377AtriumE2E(unittest.TestCase):
     # Check responsive width budgets with 7 top-level items (Lab + 6 more top items).
     extra_ws = [self.send_widget(f'Top {i}') for i in range(1, 7)]
     self.api_ops([{'op': 'pin', 'widget_message_id': m['id'], 'label': f'T{i}', 'icon_ref': 'auto', 'folder_id': None, 'before': None} for i, m in enumerate(extra_ws)])
+    c.send('Emulation.setDeviceMetricsOverride', {'width': 1100, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
     c.wait_for('!!document.querySelector("#atrium-bar [data-at-overflow]")', timeout=10)
 
-    for w, h, max_cells in ((1440, 900, 7), (1280, 800, 5), (1024, 768, 2), (390, 844, 1)):
+    for w, h in ((1440, 900), (1280, 800), (1024, 768), (390, 844)):
       c.send('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': 1, 'mobile': w < 640})
       time.sleep(0.25)
       m = c.eval("""(() => {
@@ -393,6 +394,7 @@ class Task377AtriumE2E(unittest.TestCase):
         const cells = Array.from(bar.querySelectorAll('.atrium-cell'));
         return {
           count: cells.length,
+          guestsGap: bar.getBoundingClientRect().left - document.querySelector('.tab[data-tab="guests"]').getBoundingClientRect().right,
           tbH: Math.round(tb.getBoundingClientRect().height),
           barRight: Math.round(bar.getBoundingClientRect().right),
           qsLeft: Math.round(qs.getBoundingClientRect().left),
@@ -402,7 +404,10 @@ class Task377AtriumE2E(unittest.TestCase):
           cellH: cells[0] ? Math.round(cells[0].getBoundingClientRect().height) : 0,
         };
       })()""")
-      self.assertLessEqual(m['count'], max_cells, f'width={w} cells={m}')
+      if w < 640:
+        self.assertEqual(m['count'], 1, f'width={w} cells={m}')
+      else:                                                  # Task #444: the free room decides, not a fixed cap
+        self.assertGreaterEqual(m['guestsGap'], 8, f'width={w} cells={m}')
       self.assertLessEqual(m['barRight'], m['qsLeft'] + 2, f'width={w} bar must sit before Search')
       if w >= 960:
         self.assertEqual(m['tbH'], 56, f'width={w} desktop header height')
@@ -411,16 +416,16 @@ class Task377AtriumE2E(unittest.TestCase):
         self.assertEqual(m['cellH'], 44)
         self.assertLess(abs(m['barTop'] - m['qsTop']), 6, '390px Atrium must sit on row 1 beside Search')
 
-    # On 1440px, verify More header control keeps focus across SSE repaint BEFORE Escape.
-    c.send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
-    time.sleep(0.25)
+    # On a desktop too narrow for every app, verify More header control keeps focus across SSE repaint BEFORE Escape.
+    c.send('Emulation.setDeviceMetricsOverride', {'width': 1100, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+    c.wait_for('!!document.querySelector("#atrium-bar [data-at-overflow]") && document.querySelectorAll("#atrium-bar .atrium-cell").length > 1', timeout=5)
     c.eval('document.querySelector("#atrium-bar [data-at-overflow]").click()')
     c.wait_for('!!document.querySelector(".atrium-pop.is-overflow")', timeout=6)
     self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-pop-act")'), 'ov-arrange')
     bumped_1440 = self.api_ops([{'op': 'folder_rename', 'folder_id': 1, 'name': 'Lab D1440'}])
     c.wait_for(f'atriumUI.getState().rev === {bumped_1440["rev"]}', timeout=10)
     foc_1440 = c.eval('({ tag: document.activeElement?.tagName, act: document.activeElement?.getAttribute("data-at-pop-act"), conn: !!document.activeElement?.isConnected })')
-    self.assertEqual(foc_1440, {'tag': 'BUTTON', 'act': 'ov-arrange', 'conn': True}, f'1440px More focus lost on SSE repaint: {foc_1440}')
+    self.assertEqual(foc_1440, {'tag': 'BUTTON', 'act': 'ov-arrange', 'conn': True}, f'desktop More focus lost on SSE repaint: {foc_1440}')
     _press(c, 'Escape', 'Escape', 27)
     c.wait_for('!document.querySelector(".atrium-pop.is-overflow")', timeout=5)
 
@@ -782,7 +787,7 @@ class Task377AtriumE2E(unittest.TestCase):
     c.wait_for('!document.querySelector(".atrium-pop.is-picker") && !document.getElementById("atrium-bar")', timeout=8)
     self.assertEqual(self.home.owner.call('GET', '/api/v1/atrium')['items'], [])
 
-    # --- B. Empty-folder management cap (<= 7 at 1440px) & clean teardown when last pin removed ---
+    # --- B. Empty-folder management adds More inside the free room & clean teardown when last pin removed ---
     ws7 = [self.send_widget(f'Item {i}') for i in range(1, 8)]
     ops7 = [{'op': 'folder_create', 'name': 'EmptyOne', 'before': None, 'temp_id': 'ef1'}]
     ops7 += [{'op': 'pin', 'widget_message_id': m['id'], 'label': f'I{i}', 'icon_ref': 'auto', 'folder_id': None, 'before': None} for i, m in enumerate(ws7, 1)]
@@ -790,9 +795,11 @@ class Task377AtriumE2E(unittest.TestCase):
     c.wait_for('document.querySelectorAll("#atrium-bar .atrium-cell").length === 7', timeout=10)
     c.eval('atriumUI.openArrange(true)')
     c.wait_for('document.getElementById("atrium-bar").classList.contains("is-arranging")', timeout=5)
-    cap_st = c.eval('({ cells: document.querySelectorAll("#atrium-bar .atrium-cell").length, hasMore: !!document.querySelector("#atrium-bar [data-at-overflow]") })')
-    self.assertEqual(cap_st['cells'], 7, f'1440px Arrange with empty folder must stay at 7 cells: {cap_st}')
+    cap_st = c.eval('''({ cells: document.querySelectorAll("#atrium-bar .atrium-cell").length, hasMore: !!document.querySelector("#atrium-bar [data-at-overflow]"),
+      gap: document.getElementById("atrium-bar").getBoundingClientRect().left - document.querySelector('.tab[data-tab="guests"]').getBoundingClientRect().right })''')
+    self.assertEqual(cap_st['cells'], 8, f'1440px has room for all seven apps and More: {cap_st}')
     self.assertTrue(cap_st['hasMore'])
+    self.assertGreaterEqual(cap_st['gap'], 8, cap_st)
     # Remove all pins while empty folder remains -> bar tears down completely (no lingering More/Done).
     all_items = self.home.owner.call('GET', '/api/v1/atrium')['items']
     self.api_ops([{'op': 'unpin', 'item_id': it['id']} for it in all_items])

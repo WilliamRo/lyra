@@ -401,7 +401,7 @@ class Task419AtriumHotkeysE2E(unittest.TestCase):
     c.wait_for('!document.getElementById("help-dialog").open', timeout=4)
 
     # Overflow popover at 1024px still allows hover-bind (1-9) and unbind (0).
-    co = self._open_page(width=1024, height=768)
+    co = self._open_page(width=970, height=768)                 # room for one tile, so everything is in More
     co.wait_for('!!document.querySelector("#atrium-bar [data-at-overflow=\\"1\\"]")', timeout=8)
     _click_el(co, '#atrium-bar [data-at-overflow="1"]')
     ov_sel = f'.atrium-pop.is-overflow [data-at-mid="{m2["id"]}"]'

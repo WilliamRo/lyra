@@ -140,8 +140,8 @@ class Task430AtriumE2E(unittest.TestCase):
         self._shot(c, f'bar-arrange-{theme}')
         c.eval('atriumUI.openArrange(false)')
         self._float_temp(c, t2)
-        c.eval('atriumUI.openArrange(true)')            # two temps: the older one moves into More, as before
-        self.assertEqual(self._keys(c), [f'temp:{t2}', '|', 'more', f'mid:{alpha}', 'folder'])
+        c.eval('atriumUI.openArrange(true)')            # Task #444: with room left, both temps stay beside the manage button
+        self.assertEqual(self._keys(c), ['more', f'temp:{t2}', f'temp:{t1}', '|', f'mid:{alpha}', 'folder'])
         self.assertEqual(c.eval(BAR)[-2:], pinned0)
         c.eval('atriumUI.openArrange(false)')
         self.assertEqual(self._keys(c), [f'temp:{t2}', f'temp:{t1}', '|', f'mid:{alpha}', 'folder'])
@@ -178,12 +178,19 @@ class Task430AtriumE2E(unittest.TestCase):
     temp = mids.pop()
     self._ops([{'op': 'pin', 'widget_message_id': m} for m in mids] + [{'op': 'folder_create', 'name': 'Later'}])
     c = self._page(width=1100, height=800)
-    # 1. Two cells: the temporary app is kept, then the divider, then More with every pinned app.
+    # 1. Two cells: the temporary app is kept, then the divider, then More with every pinned app. Tab labels differ between
+    #    fonts, so narrow the window until exactly two fit.
     self._float_temp(c, temp)
+    for width in range(1090, 960, -10):
+      c.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 800, 'deviceScaleFactor': 1, 'mobile': False})
+      time.sleep(0.12)
+      if c.eval('document.querySelectorAll("#atrium-bar .atrium-cell").length') <= 2:
+        break
     self.assertEqual(self._keys(c), [f'temp:{temp}', '|', 'more'])
     # 2. More room: More sits left of the pinned apps, and the newest pins are the ones that stay visible.
-    c.send('Emulation.setDeviceMetricsOverride', {'width': 1280, 'height': 800, 'deviceScaleFactor': 1, 'mobile': False})
-    c.wait_for('document.querySelectorAll("#atrium-bar .atrium-cell").length > 2', timeout=5)
+    c.send('Emulation.setDeviceMetricsOverride', {'width': 1160, 'height': 800, 'deviceScaleFactor': 1, 'mobile': False})
+    c.wait_for('document.querySelectorAll("#atrium-bar .atrium-cell").length > 3', timeout=5)
+    time.sleep(0.2)
     keys = self._keys(c)
     self.assertEqual(keys[:3], [f'temp:{temp}', '|', 'more'])
     self.assertEqual(keys[3:], [f'mid:{m}' for m in reversed(mids)][:len(keys) - 3])

@@ -196,7 +196,7 @@ class Task428FocusE2E(unittest.TestCase):
     c.wait_for(f'!!document.querySelector({json.dumps(FOPTS)})', timeout=4)
     self.assertEqual(c.eval(FOCUS)['mid'], str(one))
     # 2. Desktop More popover: a shortcut press leaves its Arrange button too.
-    d = self._page(width=1024, height=768)
+    d = self._page(width=970, height=768)                       # room for one tile, so both are in More
     d.wait_for(f'!!S.board && !!document.querySelector({json.dumps(more)})', timeout=12)
     _click(d, more)
     d.wait_for('!!document.querySelector(".atrium-pop.is-overflow .atrium-grid-cell[data-at-mid]")', timeout=4)

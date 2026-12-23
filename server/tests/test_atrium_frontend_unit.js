@@ -1,7 +1,7 @@
 // Task #377 Stage 3 unit tests (Node):
 // - 12 muted tones (11 pickable + graphite fallback), 24 SVG glyphs (zero HTML strings)
 // - fnv1a32 + resolveAutoIcon exact parity with atrium.py
-// - computeStripLayout across 1440 / 1280 / 1024 / 390, divider, temp-under-pressure, collapse-all
+// - computeStripLayout by measured room and tile width, fallback caps, 390, divider, temp-under-pressure, collapse-all
 // - permissions matrix (owner / consul / senator x locked / parentLocked / own / other / guest)
 // - classifyDragZone middle-50% folder zone vs outer 25% reorder zones
 // - shouldApplyLayout monotonic rev / seq / session fencing
@@ -98,12 +98,12 @@ check('fnv1a32 and resolveAutoIcon match atrium.py exactly', () => {
   assert.strictEqual(A.parseIconRef('glyph:note:teal', 99, 'Poker').ref, 'glyph:note:teal');
 });
 
-check('computeStripLayout enforces 1440/1280/1024/390/360/320 caps, divider, temp priority and collapse', () => {
+check('computeStripLayout fits the measured room, keeps the phone launcher, divider, temp priority and collapse', () => {
   const mk = (prefix, n) => Array.from({ length: n }, (_, i) => ({ kind: prefix, id: i + 1 }));
   assert.deepStrictEqual(A.computeStripLayout([], [], 1440, 302).showOverflow, false);
   assert.strictEqual(A.computeStripLayout([], [], 1440, 302).curated.length, 0);
 
-  // 1440px: 7 max cells at 42px each (7*42 + 8 = 302px), exact fit with divider.
+  // Room for 7 cells at 42px each (7*42 + 8 = 302px), exact fit with divider.
   const l1440 = A.computeStripLayout(mk('item', 6), mk('temp', 1), 1440, 302);
   assert.strictEqual(l1440.maxCells, 7);
   assert.strictEqual(l1440.cellW, 42);
@@ -112,7 +112,7 @@ check('computeStripLayout enforces 1440/1280/1024/390/360/320 caps, divider, tem
   assert.strictEqual(l1440.showSep, true);
   assert.strictEqual(l1440.showOverflow, false);
 
-  // 1440px overflow: keeps most recent temp[0], fills remaining 5 with curated, 1 overflow cell.
+  // Overflow: keeps most recent temp[0], fills remaining 5 with curated, 1 overflow cell.
   const l1440ov = A.computeStripLayout(mk('item', 7), mk('temp', 2), 1440, 302);
   assert.strictEqual(l1440ov.showOverflow, true);
   assert.strictEqual(l1440ov.temps.length, 1);
@@ -122,7 +122,7 @@ check('computeStripLayout enforces 1440/1280/1024/390/360/320 caps, divider, tem
   assert.strictEqual(l1440ov.overflowCurated.length, 2);
   assert.strictEqual(l1440ov.overflowTemps.length, 1);
 
-  // 1280px: 5 max cells at 42px each (5*42 = 210px).
+  // Room for 5 cells at 42px each (5*42 = 210px).
   const l1280 = A.computeStripLayout(mk('item', 6), [], 1280, 210);
   assert.strictEqual(l1280.maxCells, 5);
   assert.strictEqual(l1280.cellW, 42);
@@ -130,7 +130,7 @@ check('computeStripLayout enforces 1440/1280/1024/390/360/320 caps, divider, tem
   assert.strictEqual(l1280.showOverflow, true);
   assert.strictEqual(l1280.showSep, false);
 
-  // 1024px: 2 max cells -> [temp] | [...] (divider separates temp from overflowed curated).
+  // Room for 2 cells -> [temp] | [...] (divider separates temp from overflowed curated).
   const l1024 = A.computeStripLayout(mk('item', 3), mk('temp', 1), 1024, 92);
   assert.strictEqual(l1024.maxCells, 2);
   assert.strictEqual(l1024.cellW, 42);
@@ -191,10 +191,10 @@ check('computeStripLayout enforces 1440/1280/1024/390/360/320 caps, divider, tem
   assert.strictEqual(sq.overflowCurated.length, 4);
   assert.strictEqual(sq.overflowTemps.length, 1);
 
-  // forceOverflow (empty-folder management in Arrange mode) reserves More inside 7/5/2/1 cap.
+  // forceOverflow (empty-folder management in Arrange mode) reserves More inside the measured room.
   const f1440 = A.computeStripLayout(mk('item', 7), [], 1440, 302, true);
   assert.strictEqual(f1440.showOverflow, true);
-  assert.strictEqual(f1440.curated.length + f1440.temps.length + 1, 7, '1440px with forceOverflow must stay <= 7 cells');
+  assert.strictEqual(f1440.curated.length + f1440.temps.length + 1, 7, 'forceOverflow must stay within the 7 cells that fit');
   const f1440single = A.computeStripLayout(mk('item', 1), [], 1440, 302, true);
   assert.strictEqual(f1440single.showOverflow, true);
   assert.strictEqual(f1440single.curated.length, 1);
@@ -206,6 +206,38 @@ check('computeStripLayout enforces 1440/1280/1024/390/360/320 caps, divider, tem
   assert.strictEqual(f1024.curated.length + 1, 2);
   const fEmpty = A.computeStripLayout([], [], 1440, 302, true);
   assert.strictEqual(fEmpty.showOverflow, false, 'empty bar never forces More cell');
+});
+
+check('computeStripLayout has no fixed cap once the room is measured', () => {
+  const mk = (prefix, n) => Array.from({ length: n }, (_, i) => ({ kind: prefix, id: i + 1 }));
+  const shown = (l) => l.curated.length + l.temps.length + (l.showOverflow ? 1 : 0);
+
+  const wide = A.computeStripLayout(mk('item', 18), [], 1440, 536);
+  assert.deepStrictEqual([wide.maxCells, wide.curated.length, wide.showOverflow, wide.overflowCurated.length], [12, 11, true, 7]);
+  const all = A.computeStripLayout(mk('item', 18), [], 1920, 1016);
+  assert.deepStrictEqual([all.maxCells, all.curated.length, all.showOverflow], [24, 18, false]);
+  assert.strictEqual(shown(A.computeStripLayout(mk('item', 9), [], 1024, 130)), 3, 'a narrow window follows its room too');
+  assert.strictEqual(shown(A.computeStripLayout(mk('item', 9), [], 1280, 377.9)), 8, 'never rounds up');
+  assert.strictEqual(shown(A.computeStripLayout(mk('item', 18), [], 1440, 536, true)), 12, 'More for empty folders stays inside the room');
+
+  // Touch screens draw 44px tiles at any width, so fewer fit in the same room.
+  assert.strictEqual(shown(A.computeStripLayout(mk('item', 18), [], 1366, 462)), 11);
+  const touch = A.computeStripLayout(mk('item', 18), [], 1366, 462, false, 44);
+  assert.deepStrictEqual([touch.cellW, shown(touch)], [44, 10]);
+
+  // Without a measurement the old widths decide, and a phone keeps its one launcher whatever it measures.
+  for (const none of [undefined, null, NaN, Infinity]) {
+    assert.deepStrictEqual([1440, 1280, 1024].map((w) => A.computeStripLayout(mk('item', 18), [], w, none).maxCells), [7, 5, 2]);
+  }
+  assert.strictEqual(shown(A.computeStripLayout(mk('item', 18), [], 639, 4000)), 1);
+
+  // Once every pinned app is shown, the room left goes to the next most recent temps.
+  const temps = A.computeStripLayout(mk('item', 2), mk('temp', 9), 1440, 8 * 42 + 8);
+  assert.deepStrictEqual(temps.temps.map((t) => t.id), [1, 2, 3, 4, 5]);
+  assert.deepStrictEqual([temps.curated.length, temps.overflowTemps.map((t) => t.id), temps.showSep], [2, [6, 7, 8, 9], true]);
+  const tight = A.computeStripLayout(mk('item', 2), mk('temp', 9), 1440, 8 * 42);     // the divider does not fit as well
+  assert.deepStrictEqual([tight.temps.length, tight.curated.length, tight.overflowTemps.length], [4, 2, 5]);
+  assert.strictEqual(A.computeStripLayout([], mk('temp', 9), 1440, 5 * 42).temps.length, 4, 'temps alone fill the room');
 });
 
 check('folder preview skips hidden items and Consul peers filter out locked items', () => {

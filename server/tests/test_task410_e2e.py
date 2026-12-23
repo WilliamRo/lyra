@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 import unittest
 
 TESTS = Path(__file__).resolve().parent
@@ -374,7 +375,7 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
     self.assertAlmostEqual(t_before, t_after, delta=0.5, msg=(t_before, t_after))
     self._assert_clean(tc)
 
-    # 2. Real overflow (>7 curated at 1440px) keeps More directly left of the curated cells (Task #430).
+    # 2. Real overflow (8 curated, too many for 1160px) keeps More directly left of the curated cells (Task #430).
     with self.home.app.db.tx() as cx:
       cx.execute('UPDATE widget_uploads SET created_at = created_at - 120')
     ws = []
@@ -387,7 +388,7 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
       {'op': 'pin', 'widget_message_id': ws[i]['id'], 'label': f'P{i + 1}', 'icon_ref': 'auto', 'folder_id': None, 'before': None}
       for i in range(8)
     ])
-    oc = self._open_page(1440, 900, theme='light', coarse=False)
+    oc = self._open_page(1160, 900, theme='light', coarse=False)
     o_before = self._snapshot_cells(oc)
     oc.eval('atriumUI.openArrange(true)')
     oc.wait_for('document.getElementById("atrium-bar").classList.contains("is-arranging") && !document.querySelector(".atrium-done")', timeout=5)
@@ -438,9 +439,9 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
       };
     })()"""
 
-    for vw, vh, cap in ((1280, 800, 5), (1440, 900, 7)):
-      with self.subTest(width=vw, cap=cap):
-        pins = max(cap - 1, pinned_count)               # the running app takes one of the cap cells
+    for vw, vh, start in ((1100, 800, 2), (1180, 900, 3)):
+      with self.subTest(width=vw):
+        pins = max(start, pinned_count)
         if pinned_count < pins:
           self._api_ops([
             {'op': 'pin', 'widget_message_id': ws[i]['id'], 'label': f'L{i + 1}', 'icon_ref': 'auto', 'folder_id': None, 'before': None}
@@ -453,13 +454,15 @@ class Task410AtriumDoneLeftE2E(unittest.TestCase):
         c.wait_for('!!document.querySelector("#atrium-bar [data-at-temp]")', timeout=5)
         c.eval('atriumUI.openArrange(true)')
         c.wait_for('document.getElementById("atrium-bar").classList.contains("is-arranging") && !document.querySelector(".atrium-done") && !!document.querySelector("#atrium-bar [data-at-overflow=\\"1\\"]")', timeout=5)
-        # Task #440: with no Done button the bar can fit one more pin; pin until More is real overflow again.
+        # The free room decides how many fit (Task #444); pin until More is real overflow.
         sep_more = 'document.querySelector("#atrium-bar .atrium-sep + .atrium-cell")?.getAttribute("data-at-overflow") === "1"'
-        if not c.eval(sep_more):
-          self._api_ops([{'op': 'pin', 'widget_message_id': ws[pinned_count]['id'], 'label': f'L{pinned_count + 1}', 'icon_ref': 'auto',
+        while not c.eval(sep_more):
+          self.assertLess(pinned_count, len(ws) - 1, 'the bar never overflows')
+          res_more = self._api_ops([{'op': 'pin', 'widget_message_id': ws[pinned_count]['id'], 'label': f'L{pinned_count + 1}', 'icon_ref': 'auto',
                           'folder_id': None, 'before': None}])
           pinned_count += 1
-          c.wait_for(sep_more, timeout=8)
+          c.wait_for(f'atriumUI.getState().rev >= {res_more["rev"]}', timeout=8)
+          time.sleep(0.15)
         toggle_w = ws[pinned_count - 1]
         c.eval('document.querySelector("#atrium-bar [data-at-overflow=\\"1\\"]").click()')
         c.wait_for('!!document.querySelector(".atrium-pop.is-overflow")', timeout=5)

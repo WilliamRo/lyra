@@ -12,6 +12,7 @@
   var DESKTOP_CELL_W = 42;
   var PHONE_CELL_W = 44;
   var SEP_W = 8;
+  var TABS_GAP = 8;                    // kept free between the last tab and the bar, besides the row's own gap
   var HOTKEY_STORAGE_KEY = 'lyra.atrium.hotkeys.v1';
 
   var PICKABLE_TONES = [
@@ -243,6 +244,7 @@
     return (Number(vw) || 1280) < 640;
   }
 
+  // Only a fallback for when the row cannot be measured; a measured row decides by its real free space.
   function maxCellsForWidth(vw) {
     if (vw >= 1400) return 7;
     if (vw >= 1200) return 5;
@@ -339,14 +341,15 @@
     return out;
   }
 
-  function computeStripLayout(curatedList, tempList, viewportW, availPx, forceOverflow) {
+  function computeStripLayout(curatedList, tempList, viewportW, availPx, forceOverflow, cellPx) {
     var curated = Array.isArray(curatedList) ? curatedList : [];
     var temps = Array.isArray(tempList) ? tempList : [];
     var vw = Number(viewportW) || 1280;
     var phone = vw < 960;
-    var cellW = phone ? PHONE_CELL_W : DESKTOP_CELL_W;
+    var cellW = cellPx > 0 ? cellPx : phone ? PHONE_CELL_W : DESKTOP_CELL_W;
     var sepW = SEP_W;
-    var cap = maxCellsForWidth(vw);
+    var measured = typeof availPx === 'number' && Number.isFinite(availPx);
+    var cap = measured && !isCompactAtriumWidth(vw) ? Math.max(1, Math.floor(availPx / cellW)) : maxCellsForWidth(vw);
     var total = curated.length + temps.length;
     if (total === 0) {
       return { curated: [], temps: [], overflowCurated: [], overflowTemps: [], showOverflow: false, showSep: false, maxCells: cap, cellW: cellW, collapsedAll: false };
@@ -365,12 +368,9 @@
       };
     }
     var fit = cap;
-    if (typeof availPx === 'number' && Number.isFinite(availPx)) {
-      fit = Math.min(cap, Math.max(1, Math.floor(availPx / cellW)));
-    }
     if (!forceOverflow && fit >= total) {
       var needSep = curated.length > 0 && temps.length > 0;
-      if (!needSep || typeof availPx !== 'number' || !Number.isFinite(availPx) || (total * cellW + sepW <= availPx)) {
+      if (!needSep || !measured || (total * cellW + sepW <= availPx)) {
         return {
           curated: curated.slice(),
           temps: temps.slice(),
@@ -410,11 +410,17 @@
       keepCurated.push(curated[keepCurated.length]);
       slots -= 1;
     }
+    // Every pinned app is shown: the room that is left goes to the next most recent temps.
+    while (keepTemps.length < temps.length && slots > 0) {
+      keepTemps.push(temps[keepTemps.length]);
+      slots -= 1;
+    }
     var showSep = (keepCurated.length > 0 || (curated.length > keepCurated.length) || !!forceOverflow) && keepTemps.length > 0;
-    if (showSep && typeof availPx === 'number' && Number.isFinite(availPx)) {
+    if (showSep && measured) {
       var used = (keepCurated.length + keepTemps.length + 1) * cellW + sepW;
       if (used > availPx) {
-        if (keepCurated.length > 0) keepCurated.pop();
+        if (keepTemps.length > 1) keepTemps.pop();
+        else if (keepCurated.length > 0) keepCurated.pop();
         else {
           return {
             curated: [],
@@ -892,7 +898,9 @@
     var liveEl = null;
     var scrimEl = null;
     var dropLineEl = null;
-    var ro = null;
+    var ro = null, rowMo = null, rowRaf = 0;
+    var shownPlan = '';                  // the arrangement the bar was last drawn with
+    var unread99 = { size: '', px: 0 };  // the width of a two-digit unread badge at this font size
     var attachedWidgets = null;
     var unsubRuntimes = null;
     var arranging = false;
@@ -1864,7 +1872,7 @@
       cancelHold();
       restoreFocusOutsideBar();
       closePopovers(false);
-      if (ro) { ro.disconnect(); ro = null; }
+      unwatchRow();
       if (barEl) { barEl.remove(); barEl = null; }
       if (liveEl) { liveEl.remove(); liveEl = null; }
       dropLineEl = null;
@@ -1887,11 +1895,7 @@
         });
         barEl.addEventListener('scroll', cancelHold, { passive: true });
         qs.parentNode.insertBefore(barEl, qs);
-        if (typeof root.ResizeObserver === 'function') {
-          var tb = typeof host.topbar === 'function' ? host.topbar() : qs.parentNode;
-          ro = new root.ResizeObserver(scheduleRender);
-          ro.observe(tb);
-        }
+        watchRow(typeof host.topbar === 'function' ? host.topbar() : qs.parentNode);
       }
       if (!liveEl || !liveEl.isConnected) {
         liveEl = makeNode(doc, 'div', {
@@ -1905,40 +1909,117 @@
       return true;
     }
 
+    // Task #444: the bar may use all the room between the last tab and Search, so everything that takes or gives room is
+    // watched: the row, its controls, and the tabs, whose unread badges come and go. The tab strip stretches to fill the
+    // row, so a control that is added later changes its size and needs no watching of its own.
+    function watchRow(tb) {
+      unwatchRow();
+      var nav = tb && tb.querySelector('.tabs');
+      if (tb && typeof root.ResizeObserver === 'function') {
+        ro = new root.ResizeObserver(scheduleRowCheck);
+        [tb].concat(Array.from(tb.children), nav ? Array.from(nav.children) : []).forEach(function (n) {
+          if (n !== barEl) ro.observe(n);
+        });
+      }
+      if (nav && typeof root.MutationObserver === 'function') {
+        rowMo = new root.MutationObserver(scheduleRowCheck);
+        rowMo.observe(nav, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'class', 'style'] });
+      }
+    }
+
+    function unwatchRow() {
+      if (ro) { ro.disconnect(); ro = null; }
+      if (rowMo) { rowMo.disconnect(); rowMo = null; }
+      if (rowRaf) { (root.cancelAnimationFrame || root.clearTimeout)(rowRaf); rowRaf = 0; }
+    }
+
+    // Badges change often: draw the bar again only when it would show other tiles, and never under a finger. A redraw
+    // replaces the tiles, so one in the middle of a press would lose its click.
+    function scheduleRowCheck() {
+      if (rowRaf) return;
+      rowRaf = (root.requestAnimationFrame || function (fn) { return root.setTimeout(fn, 16); })(function () {
+        rowRaf = 0;
+        if (!barEl || !barEl.isConnected || planKey(currentPlan()) === shownPlan) return;
+        if (barEl.querySelector('.atrium-cell:active')) scheduleRowCheck();
+        else render();
+      });
+    }
+
+    // The width atrium.css gives a tile here: 44px for touch and tablets, 42px otherwise.
+    function cellPx() {
+      return root.matchMedia && root.matchMedia('(max-width: 959px), (pointer: coarse)').matches ? PHONE_CELL_W : DESKTOP_CELL_W;
+    }
+
+    function planStrip(curated, temps, forceOverflow) {
+      return computeStripLayout(curated, temps, root.innerWidth || 1280, measureAvailablePx(), forceOverflow, cellPx());
+    }
+
+    function currentPlan() {
+      var manage = arranging && emptyFoldersList().length > 0 && (curRole() === 'owner' || curRole() === 'consul');
+      return planStrip(visibleCuratedEntries(), tempRuntimeEntries(), manage);
+    }
+
+    function planKey(plan) {
+      return [plan.cellW, plan.curated.length, plan.temps.length, plan.showOverflow].join('/');      // the divider follows from these
+    }
+
+    // The room for the bar in layout pixels: the row minus its padding, gaps, other controls, and the tabs as drawn.
     function measureAvailablePx() {
       var tb = typeof host.topbar === 'function' ? host.topbar() : (barEl && barEl.parentNode);
       if (!tb || !tb.getBoundingClientRect) return undefined;
       var tRect = tb.getBoundingClientRect();
       if (!(tRect.width > 0)) return undefined;
-      var tbCs = root.getComputedStyle ? root.getComputedStyle(tb) : null;
-      var padX = tbCs ? ((parseFloat(tbCs.paddingLeft) || 0) + (parseFloat(tbCs.paddingRight) || 0)) : 26;
-      var gap = tbCs ? (parseFloat(tbCs.columnGap || tbCs.gap) || 0) : 8;
-      var used = padX;
-      var kids = tb.children;
+      var zoom = tb.offsetWidth > 0 ? tRect.width / tb.offsetWidth : 1;      // rects grow with a zoomed board, tiles do not
+      var css = function (n) { return root.getComputedStyle ? root.getComputedStyle(n) : null; };
+      var px = function (v) { return parseFloat(v) || 0; };
+      var tbCs = css(tb);
+      var gap = tbCs ? px(tbCs.columnGap || tbCs.gap) : 8;
+      var used = TABS_GAP + (tbCs ? px(tbCs.paddingLeft) + px(tbCs.paddingRight) : 26);
       var phone = isPhone();
-      var nav = null;
-      var row1Count = 0;
-      for (var i = 0; i < kids.length; i++) {
-        var ch = kids[i];
+      for (var i = 0; i < tb.children.length; i++) {
+        var ch = tb.children[i];
         if (ch === barEl || ch.hidden) continue;
-        var cs = root.getComputedStyle ? root.getComputedStyle(ch) : null;
+        var cs = css(ch);
         if (cs && (cs.display === 'none' || cs.position === 'absolute' || cs.position === 'fixed')) continue;
-        if (ch.classList && ch.classList.contains('tabs')) { nav = ch; continue; }
+        var isTabs = !!(ch.classList && ch.classList.contains('tabs'));
+        if (isTabs && phone) continue;                                      // a row of their own
         var r = ch.getBoundingClientRect();
-        if (!(r.width > 0)) continue;
+        if (!isTabs && !(r.width > 0)) continue;
         if (phone && r.top > tRect.top + 48) continue;
-        used += r.width;
-        row1Count += 1;
+        used += (isTabs ? tabsSpan(ch, r, zoom) : r.width / zoom) + gap + (cs ? px(cs.marginLeft) + px(cs.marginRight) : 0);
       }
-      if (!phone && nav) {
-        var navMin = Math.max(240, nav.scrollWidth ? Math.min(nav.scrollWidth, 420) : 280);
-        used += navMin;
-        row1Count += 1;
+      return Math.max(cellPx(), Math.floor(tRect.width / zoom - used));
+    }
+
+    // The tab strip stretches to fill the row, so measure up to the right edge of its last visible tab instead.
+    function tabsSpan(nav, navRect, zoom) {
+      var right = navRect.left;
+      nav.querySelectorAll('.tab').forEach(function (t) {
+        var r = t.getBoundingClientRect();
+        if (r.width > 0) right = Math.max(right, r.right);
+      });
+      return (right - navRect.left) / zoom + (nav.scrollLeft || 0) + unreadSpare(nav, zoom);
+    }
+
+    // Room kept for an everyday unread count, so reading a message or getting one never moves the icons: what the badge
+    // still lacks to two digits. A longer count takes its own room.
+    function unreadSpare(nav, zoom) {
+      var badge = nav.querySelector('#tab-unread'), tab = badge && badge.closest('.tab');
+      if (!tab || !root.getComputedStyle || !(tab.getBoundingClientRect().width > 0)) return 0;
+      var size = root.getComputedStyle(badge).fontSize;
+      if (unread99.size !== size) {
+        var probe = badge.cloneNode(false);                                 // measured outside the tabs, which are watched
+        probe.removeAttribute('id');
+        probe.hidden = false;
+        probe.textContent = '99';
+        probe.style.position = 'absolute';
+        probe.style.visibility = 'hidden';
+        nav.parentNode.appendChild(probe);
+        unread99 = { size: size, px: parseFloat(root.getComputedStyle(probe).width) || 0 };
+        probe.remove();
       }
-      used += 8 + row1Count * gap;
-      var vw = root.innerWidth || 1280;
-      var minCell = phone ? PHONE_CELL_W : DESKTOP_CELL_W;
-      return Math.max(minCell, Math.floor(tRect.width - used));
+      if (badge.hidden) return unread99.px + (parseFloat(root.getComputedStyle(tab).columnGap) || 0);
+      return Math.max(0, unread99.px - badge.getBoundingClientRect().width / zoom);
     }
 
     function scheduleRender() {
@@ -2043,9 +2124,8 @@
       }
 
       barEl.classList.toggle('is-arranging', arranging);
-      var vw = root.innerWidth || 1280;
-      var availPx = measureAvailablePx();
-      var plan = computeStripLayout(curated, temps, vw, availPx, showEmptyManage);
+      var plan = planStrip(curated, temps, showEmptyManage);
+      shownPlan = planKey(plan);
       var kids = [];
       var renderedKeys = [];
 
@@ -4049,7 +4129,7 @@
       var temps = tempRuntimeEntries();
       var empties = emptyFoldersList();
       var showEmptyManage = arranging && empties.length > 0 && (curRole() === 'owner' || curRole() === 'consul');
-      var plan = computeStripLayout(curated, temps, root.innerWidth || 1280, measureAvailablePx(), showEmptyManage);
+      var plan = planStrip(curated, temps, showEmptyManage);
       populateOverflowPopover(entryPop.el, plan, empties, reducedMotion() ? null : 'back');
       entryPop.el.classList.toggle('is-arranging', arranging);
       var maxScroll = Math.max(0, (entryPop.el.scrollHeight || 0) - (entryPop.el.clientHeight || 0));
@@ -4065,7 +4145,7 @@
       var temps = tempRuntimeEntries();
       var empties = emptyFoldersList();
       var showEmptyManage = arranging && empties.length > 0 && (curRole() === 'owner' || curRole() === 'consul');
-      var plan = computeStripLayout(curated, temps, root.innerWidth || 1280, measureAvailablePx(), showEmptyManage);
+      var plan = planStrip(curated, temps, showEmptyManage);
       var compact = isCompactAtrium();
       var pop = makeNode(doc, 'div', {
         id: compact ? DRAWER_SHEET_ID : null,

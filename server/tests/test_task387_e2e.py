@@ -1249,7 +1249,8 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     res = self._api_ops(ops)
     item_ids = [it['id'] for it in res['items'] if it['folder_id'] is None]
 
-    c = self._open_page(1440, 900, theme='light')
+    # Nine entries need More here, and the five left after the unpins below do not.
+    c = self._open_page(1200, 900, theme='light')
     c.wait_for('!!document.querySelector("#atrium-bar [data-at-overflow]")', timeout=12)
 
     # Claude Nit: ended widget inside folder must NOT light needs-you pip on folder or overflow button.
