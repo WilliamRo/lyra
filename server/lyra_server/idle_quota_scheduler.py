@@ -22,7 +22,7 @@ at its GPU slots itself just before a local turn: it samples them only about onc
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone, tzinfo
+from datetime import datetime, tzinfo
 from functools import lru_cache
 import hashlib
 import json
@@ -36,7 +36,7 @@ try:
 except ImportError:      # pragma: no cover - Python 3.9+ ships zoneinfo
   ZoneInfo = None
 
-from .registry import window_seconds
+from .registry import reset_time, window_seconds
 
 DAY = 86400
 TURNS_BACK_SEC = DAY + 3600     # how far back Agent.turns must reach: a check also counts time before it
@@ -44,7 +44,6 @@ UNWATCHED_SEC = 120             # the most time one check may add
 DEFAULT_HOURS = ('11:30-13:30', '17:30-19:30', '23:00-08:00')
 
 _HOURS_RE = re.compile(r'([01]\d|2[0-4]):([0-5]\d)\s*[-\u2013]\s*([01]\d|2[0-4]):([0-5]\d)')
-_FRACTION_RE = re.compile(r'\.(\d+)')
 
 # Why no idle turn can happen now. The keys are stable; the text is for the Owner.
 REASONS = {
@@ -159,25 +158,6 @@ def config_from_policy(hours_json, zone, **changes):
 def smoothstep(start, full, x):
   x = min(1.0, max(0.0, (x - start) / (full - start)))
   return x * x * (3 - 2 * x)
-
-
-def reset_time(value):
-  """Epoch seconds from a report's resets_at (epoch or ISO 8601), like resetAt() on the board, else None."""
-  if value is None or isinstance(value, bool):
-    return None
-  try:
-    at = float(value)
-  except OverflowError:
-    return None
-  except (TypeError, ValueError):
-    # Python 3.9 reads only 3 or 6 fractional digits.
-    text = _FRACTION_RE.sub(lambda m: '.' + m[1][:6].ljust(6, '0'), str(value).strip().replace('Z', '+00:00'), count=1)
-    try:
-      at = datetime.fromisoformat(text)
-    except ValueError:
-      return None
-    at = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).timestamp()
-  return at if math.isfinite(at) and at > 0 else None
 
 
 @dataclass(frozen=True)

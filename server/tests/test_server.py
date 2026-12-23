@@ -3033,6 +3033,107 @@ class PoolTests(ServerCase):
     self.assertEqual(metrics[3].get('group'), 'Claude/GPT')
 
 
+class PartialQuotaTests(ServerCase):
+
+  def setUp(self):
+    self.o = self.owner()
+    self.rep = self.agent(self.o, self._testMethodName[:24], provider='anthropic', checkin=False)
+    self.account = {'provider': 'anthropic', 'key': self.account_key(
+      self.rep.account_secret, 'anthropic', self.rep.handle)}
+    self.short = {'name': '5-hour window', 'used_pct': 92, 'resets_at': str(self.clock() + 5000)}
+    self.week = {'name': 'Weekly window', 'used_pct': 34, 'resets_at': str(self.clock() + 86400)}
+    self.pool = self.checkin(self.rep, provider='anthropic', account=self.account,
+                             usage={'metrics': [self.short, self.week]})['usage_pool_id']
+
+  def metrics(self, pool=None):
+    status, result = self.o.call('GET', '/api/v1/consul/pools')
+    self.assertEqual(status, 200)
+    return next(p['usage']['metrics'] for g in result['providers'] for p in g['pools']
+                if p['id'] == (pool or self.pool))
+
+  def report(self, *rows, **extra):
+    result = self.checkin(self.rep, usage={'metrics': rows}, **extra)
+    self.assertTrue(result['accepted_usage'])
+    return result['usage_pool_id']
+
+  def test_partial_warning_and_weekly_refresh(self):
+    def updates(cursor):
+      return [e['payload'] for e in self.app.events.since(cursor)
+              if e['type'] == 'pool' and e['payload'].get('action') == 'usage']
+
+    cursor = self.app.events.latest_id()
+    warning = dict(self.short, used_pct=98)
+    self.report(warning, connector='legatus', native_sample_at=100, native_sample_age_seconds=4)
+    self.assertEqual([m['used_pct'] for m in self.metrics()], [98, 34])
+    self.assertEqual(updates(cursor), [{'id': self.pool, 'action': 'usage'}])
+    cursor = self.app.events.latest_id()
+    self.clock.advance(5)
+    self.report(warning, connector='legatus', native_sample_at=100, native_sample_age_seconds=0)
+    self.report(warning, connector='echo')
+    self.assertEqual(updates(cursor), [])
+    stored = json.loads(self.app.db.one('SELECT usage FROM pools WHERE id=?', (self.pool,))[0])
+    self.assertEqual(stored['_native']['sampled_at'], self.clock() - 9)
+    self.assertEqual(self.metrics()[1], dict(self.week, win=604800))
+    self.report(dict(self.week, used_pct=40))
+    self.assertEqual([m['used_pct'] for m in self.metrics()], [98, 40])
+    self.assertEqual(len(updates(cursor)), 1)
+
+  def test_expiry_and_no_sliding_renewal(self):
+    for reset in (self.clock(), self.clock() - 1, 'invalid', None):
+      self.report(self.short, dict(self.week, resets_at=reset))
+      self.report(self.short)
+      self.assertEqual(self.metrics(), [dict(self.short, win=18000)])
+    self.report(self.short, dict(self.week, _reported_at=self.clock() + 500))
+    for seconds in (300, 299):
+      self.clock.advance(seconds)
+      self.report(self.short)
+      self.assertEqual(len(self.metrics()), 2)
+    cursor = self.app.events.latest_id()
+    self.clock.advance(1)
+    self.report(self.short)
+    self.assertEqual(self.metrics(), [dict(self.short, win=18000)])
+    self.assertTrue(any(e['payload'].get('action') == 'usage' for e in self.app.events.since(cursor)))
+
+  def test_pool_identity_boundaries(self):
+    mate = self.agent(self.o, 'mate', provider='anthropic', account=self.account)
+    for extra in ({'expected_usage_pool_id': self.pool + 1}, {'account': {'key': 'bad'}}, {'provider': 'google'}):
+      self.assertFalse(self.checkin(self.rep, usage={'metrics': [self.short]}, **extra)['accepted_usage'])
+      self.assertEqual(len(self.metrics()), 2)
+    self.assertEqual(self.o.call('PATCH', f'/api/v1/admin/pools/{self.pool}',
+                                 {'reporter_principal_id': mate.pid})[0], 200)
+    self.rep = mate
+    self.report(self.short)
+    self.assertEqual(len(self.metrics()), 1)
+    self.report(self.short, self.week)
+    self.report(self.short, account=dict(self.account, label='Renamed'))
+    self.assertEqual(len(self.metrics()), 2)
+    self.report(self.short, account=dict(self.account, subscription='new plan'))
+    self.assertEqual(len(self.metrics()), 1)
+    self.report(self.short, self.week)
+    new = self.report(self.short, account=dict(self.account, key='b' * 32))
+    self.assertNotEqual(new, self.pool)
+    self.assertEqual(len(self.metrics(new)), 1)
+
+  def test_legacy_binding_drops_unbound_usage(self):
+    rep = self.agent(self.o, 'unbound', provider='anthropic')
+    pool = self.seed_legacy_pool('anthropic', 'Legacy', reporter_principal_id=rep.pid, member_pids=[rep.pid])
+    self.rep = rep
+    self.report(self.short, self.week)
+    self.checkin(rep, account=dict(self.account, key='c' * 32))
+    self.report(self.short)
+    self.assertEqual(len(self.metrics(pool)), 1)
+
+  def test_group_keys_capacity_and_single_window(self):
+    self.report(*[dict(m, group=g) for g in ('A', 'B') for m in (self.short, self.week)])
+    self.report(dict(self.short, group='A', used_pct=99), dict(self.week, group='B', used_pct=11))
+    self.assertEqual([(m['group'], m['used_pct']) for m in self.metrics()],
+                     [('A', 99), ('A', 34), ('B', 92), ('B', 11)])
+    self.report(*[dict(self.short, group='A', name=f'5-hour {i}') for i in range(12)])
+    self.assertEqual([m['name'] for m in self.metrics()], [f'5-hour {i}' for i in range(12)])
+    self.report({'name': 'Credits', 'remaining_pct': 10})
+    self.assertEqual(self.metrics(), [{'name': 'Credits', 'remaining_pct': 10}])
+
+
 class NativeQuotaReceiptTests(ServerCase):
 
   def test_legatus_native_receipt_recovery_and_me_pool(self):

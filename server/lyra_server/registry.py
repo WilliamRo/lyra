@@ -3,6 +3,7 @@
 # =============================================================================
 
 from contextlib import ExitStack
+from datetime import datetime, timezone
 from pathlib import Path
 import hashlib
 import json
@@ -414,19 +415,43 @@ def clean_modes(modes):
   return out if 'queue' in out else ['queue'] + [m for m in out if m != 'queue']
 
 
+POOL_USAGE_TTL = 600
+MAX_USAGE_METRICS = 12
+
+
 def pool_usage_stale(reporter_online, reported_at, now):
-  return not reporter_online or not reported_at or now - reported_at > 600
+  return not reporter_online or not reported_at or now - reported_at > POOL_USAGE_TTL
 
 
+_FRACTION_RE = re.compile(r'\.(\d+)')
 _DAY_WINDOW_RE = re.compile(r'daily|24\s*h', re.I)
 _WEEK_WINDOW_RE = re.compile(r'week|7\s*-?\s*d(?:ay)?s?\b', re.I)
 _SHORT_WINDOW_RE = re.compile(r'(^|[^0-9])5\s*-?\s*h(?:ou)?r?s?\b|\bfive[\s-]*hours?\b|\bsession\b', re.I)
 
 
+def reset_time(value):
+  """Epoch seconds from a report's resets_at (epoch or ISO 8601), like resetAt() on the board, else None."""
+  if value is None or isinstance(value, bool):
+    return None
+  try:
+    at = float(value)
+  except OverflowError:
+    return None
+  except (TypeError, ValueError):
+    # Python 3.9 reads only 3 or 6 fractional digits.
+    text = _FRACTION_RE.sub(lambda m: '.' + m[1][:6].ljust(6, '0'), str(value).strip().replace('Z', '+00:00'), count=1)
+    try:
+      at = datetime.fromisoformat(text)
+    except ValueError:
+      return None
+    at = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).timestamp()
+  return at if math.isfinite(at) and at > 0 else None
+
+
 def window_seconds(m):
   """Task #264: a quota window's length in seconds, from the connector's window_sec (one minute to 40 days) or a
   known name (5-hour or session, daily, weekly, monthly), else None. The board paces the bar against it."""
-  w = m.get('window_sec')
+  w = m.get('window_sec', m.get('win'))  # clean_usage also reads back normalized, stored windows
   if type(w) is int and 60 <= w <= 40 * 86400:
     return w
   name = str(m.get('name') or '')
@@ -446,7 +471,7 @@ def clean_usage(usage):
   if not isinstance(usage, dict):
     return None
   metrics = []
-  for m in (usage.get('metrics') or [])[:12]:
+  for m in (usage.get('metrics') or [])[:MAX_USAGE_METRICS]:
     if not isinstance(m, dict) or not m.get('name'):
       continue
     item = {'name': _clip(m.get('name'), 40)}
@@ -465,6 +490,39 @@ def clean_usage(usage):
       item['win'] = win
     metrics.append(item)
   return {'metrics': metrics} if metrics else None
+
+
+def merge_usage_windows(previous, reported_at, usage, now):
+  """Keep live siblings of a partial report, in board order. Only the server writes _reported_at."""
+  rows = usage['metrics']
+  if not reported_at or not 0 <= now - reported_at < POOL_USAGE_TTL or len(rows) >= MAX_USAGE_METRICS:
+    return usage
+
+  def key(m):
+    return m.get('group'), m['name']
+
+  incoming = {key(m): m for m in rows}
+  if len(incoming) != len(rows):  # ambiguous snapshot
+    return usage
+  groups = {m.get('group') for m in rows if m.get('win')}
+  kept = {}
+  for old in previous.get('metrics', ()):
+    if key(old) in incoming or old.get('group') not in groups or not old.get('win'):
+      continue
+    # A later heartbeat can renew the pool timestamp, never the absent window's.
+    seen = old.get('_reported_at', reported_at)
+    reset = reset_time(old.get('resets_at'))
+    if 0 <= now - seen < POOL_USAGE_TTL and reset is not None and reset > now:
+      kept[key(old)] = dict(old, _reported_at=seen)
+      if len(kept) + len(rows) == MAX_USAGE_METRICS:
+        break
+  if not kept:
+    return usage
+  # Keep the original slots during a partial refresh so neither group order nor SSE churns.
+  order = dict.fromkeys(key(m) for m in previous['metrics'])
+  order.update(incoming)
+  order.update(kept)
+  return {'metrics': [m for m in order.values() if m is not None]}
 
 
 def native_usage_receipt(previous, data, connector, now):
@@ -2344,9 +2402,12 @@ class RegistryMixin(CompactionMixin):
                       (type(expected_pool) is int and expected_pool == current_pool_id))
       if usage and pool_matches and current_pool_id and p_row['hold_since'] is None and billing_mode != 'api':
         pool = c.execute('SELECT * FROM pools WHERE id=?', (current_pool_id,)).fetchone()
-        if pool and not is_local_pool_row(pool) and not is_api_pool_row(pool) and pool['reporter_principal_id'] == pid:
+        if (pool and not is_local_pool_row(pool) and not is_api_pool_row(pool)
+            and pool['reporter_principal_id'] == pid and not account_rejected
+            and (not cur['provider'] or cur['provider'].lower() == pool['provider'].lower())):
           previous = loads(pool['usage'], {}) or {}
-          changed = clean_usage(previous) != usage
+          usage = merge_usage_windows(previous, pool['reported_at'], usage, now)
+          changed = clean_usage(previous) != clean_usage(usage)
           receipt = native_usage_receipt(previous, data, cur['connector'], now)
           if receipt:
             usage['_native'] = receipt
@@ -3369,7 +3430,7 @@ class RegistryMixin(CompactionMixin):
       legacy = c.execute('SELECT * FROM pools WHERE id=?', (old_pool_id,)).fetchone()
       if legacy is not None and legacy['account_key'] is None and (legacy['provider'] or '').lower() == acct_prov:
         try:
-          c.execute('UPDATE pools SET provider=?, account_key=? WHERE id=?',
+          c.execute('UPDATE pools SET provider=?, account_key=?, usage=NULL, reported_at=NULL WHERE id=?',
                     (acct_prov, acct_key, legacy['id']))
         except sqlite3.IntegrityError:
           target = c.execute('SELECT * FROM pools WHERE LOWER(provider)=? AND account_key=?',
@@ -3433,7 +3494,9 @@ class RegistryMixin(CompactionMixin):
       else:
         new_sub = target['subscription']
       if (new_label, new_sub) != (target['label'], target['subscription']):
-        c.execute('UPDATE pools SET label=?, subscription=? WHERE id=?',
+        # A new plan may have different windows. A cosmetic label edit keeps today's usage.
+        clear = ', usage=NULL, reported_at=NULL' if new_sub != target['subscription'] else ''
+        c.execute(f'UPDATE pools SET label=?, subscription=?{clear} WHERE id=?',
                   (new_label, new_sub, target['id']))
         self.events.append(c, 'pool', id=target['id'], action='updated')
 
