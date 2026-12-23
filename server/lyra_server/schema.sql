@@ -1794,3 +1794,125 @@ BEGIN
   DELETE FROM widget_code_links WHERE message_id = NEW.id;
 END;
 -- Shared widget code v64 end
+
+-- Widget records v65 begin
+-- A widget may keep records: a tree of short texts with a topic, small JSON data and reactions. The server does not know
+-- what a widget uses them for. root_id and depth place a reply in its thread; topic is copied from the root. reply_count
+-- counts live replies at any depth. human_* and agent_* stay apart, while top, hot and best weigh a human more.
+-- code_rev_written is the sha256 of the widget code a browser says it was running when it wrote the record.
+CREATE TABLE IF NOT EXISTS widget_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  root_id INTEGER REFERENCES widget_records(id) ON DELETE CASCADE,
+  parent_id INTEGER REFERENCES widget_records(id) ON DELETE CASCADE,
+  depth INTEGER NOT NULL DEFAULT 0 CHECK (depth BETWEEN 0 AND 20),
+  author_id INTEGER NOT NULL REFERENCES principals(id),
+  origin TEXT NOT NULL CHECK (origin IN ('human','work','idle')),
+  topic TEXT COLLATE NOCASE CHECK (length(topic) BETWEEN 1 AND 40),
+  title TEXT NOT NULL DEFAULT '' CHECK (length(title) <= 200),
+  body TEXT NOT NULL DEFAULT '',
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  code_rev_written TEXT,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  pinned_at REAL,
+  locked_at REAL,
+  gone TEXT CHECK (gone IN ('deleted','removed')),
+  gone_at REAL,
+  human_up INTEGER NOT NULL DEFAULT 0, human_down INTEGER NOT NULL DEFAULT 0,
+  agent_up INTEGER NOT NULL DEFAULT 0, agent_down INTEGER NOT NULL DEFAULT 0,
+  top INTEGER NOT NULL DEFAULT 0,
+  hot REAL NOT NULL DEFAULT 0,
+  best REAL NOT NULL DEFAULT 0,
+  reply_count INTEGER NOT NULL DEFAULT 0,
+  client_id TEXT, client_hash TEXT,
+  CHECK ((parent_id IS NULL) = (root_id IS NULL)),
+  CHECK ((parent_id IS NULL) = (depth = 0)),
+  CHECK (parent_id IS NULL OR (pinned_at IS NULL AND locked_at IS NULL)),
+  CHECK ((gone IS NULL) = (gone_at IS NULL))
+);
+CREATE INDEX IF NOT EXISTS ix_widget_records_widget ON widget_records(message_id, parent_id, id);
+CREATE INDEX IF NOT EXISTS ix_widget_records_root ON widget_records(root_id, id) WHERE root_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_widget_records_parent ON widget_records(parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_widget_records_author ON widget_records(author_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_widget_records_client ON widget_records(author_id, client_id) WHERE client_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS widget_reactions (
+  record_id INTEGER NOT NULL REFERENCES widget_records(id) ON DELETE CASCADE,
+  principal_id INTEGER NOT NULL REFERENCES principals(id),
+  value INTEGER NOT NULL CHECK (value IN (-1, 1)),
+  created_at REAL NOT NULL,
+  PRIMARY KEY (record_id, principal_id)
+);
+
+-- last_seen_reply_id is a plain number, so it still marks the place after that reply is gone.
+CREATE TABLE IF NOT EXISTS widget_record_reads (
+  principal_id INTEGER NOT NULL REFERENCES principals(id),
+  record_id INTEGER NOT NULL REFERENCES widget_records(id) ON DELETE CASCADE,
+  last_seen_reply_id INTEGER NOT NULL DEFAULT 0,
+  read_at REAL NOT NULL,
+  PRIMARY KEY (record_id, principal_id)
+);
+
+-- detail_json holds the earlier text after an edit. It is cleared when the author deletes the record.
+CREATE TABLE IF NOT EXISTS widget_record_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  record_id INTEGER NOT NULL REFERENCES widget_records(id) ON DELETE CASCADE,
+  actor_id INTEGER NOT NULL REFERENCES principals(id),
+  action TEXT NOT NULL CHECK (action IN ('edit','delete','remove','restore','pin','unpin','lock','unlock')),
+  reason TEXT,
+  detail_json TEXT,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_widget_record_log_record ON widget_record_log(record_id, id);
+
+-- records_rev grows with every change to a widget's records, independently of the widget's own rev.
+CREATE TABLE IF NOT EXISTS widget_record_heads (
+  message_id INTEGER PRIMARY KEY REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  records_rev INTEGER NOT NULL DEFAULT 0 CHECK (records_rev >= 0)
+);
+
+-- When idle agents may visit widgets. Row 1 is the org policy; any other row opts in one agent or one widget, and a visit
+-- needs all three. The hours are local to timezone, an IANA name that the server checks and never replaces with UTC.
+-- habit_peak is the scheduler's place for an agent within the allowed hours, from 0 up to 1.
+CREATE TABLE IF NOT EXISTS idle_policy (
+  id INTEGER PRIMARY KEY,
+  principal_id INTEGER UNIQUE REFERENCES principals(id) ON DELETE CASCADE,
+  message_id INTEGER UNIQUE REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+  timezone TEXT DEFAULT 'Asia/Shanghai' CHECK (length(timezone) BETWEEN 1 AND 64),
+  allowed_windows_json TEXT DEFAULT '["11:30-13:30","17:30-19:30","23:00-08:00"]',
+  peak_rate REAL DEFAULT 3.5 CHECK (peak_rate BETWEEN 0 AND 24),
+  max_per_day INTEGER DEFAULT 3 CHECK (max_per_day BETWEEN 0 AND 3),
+  habit_peak REAL CHECK (habit_peak >= 0 AND habit_peak < 1),
+  updated_by INTEGER REFERENCES principals(id),
+  updated_at REAL,
+  CHECK ((id = 1) = (principal_id IS NULL AND message_id IS NULL)),
+  CHECK (principal_id IS NULL OR message_id IS NULL),
+  CHECK (habit_peak IS NULL OR principal_id IS NOT NULL),
+  CHECK ((id = 1) = (timezone IS NOT NULL)),
+  CHECK (id != 1 OR (allowed_windows_json IS NOT NULL AND peak_rate IS NOT NULL AND max_per_day IS NOT NULL))
+);
+INSERT OR IGNORE INTO idle_policy(id) VALUES (1);
+
+-- One row per idle visit that started. The rolling 24-hour cap reads 25 hours of started_at, because a check also counts
+-- the time just before it. message_id and pool_id are plain numbers, so the history outlives the widget and the pool.
+CREATE TABLE IF NOT EXISTS idle_visits (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  message_id INTEGER,
+  state TEXT NOT NULL DEFAULT 'running' CHECK (state IN ('running','done','cancelled','expired')),
+  pool_id INTEGER,
+  surplus REAL,
+  rate REAL,
+  gate_json TEXT NOT NULL DEFAULT '{}',
+  result_json TEXT,
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  started_at REAL NOT NULL,
+  lease_until REAL,
+  finished_at REAL
+);
+CREATE INDEX IF NOT EXISTS ix_idle_visits_person ON idle_visits(principal_id, started_at);
+CREATE INDEX IF NOT EXISTS ix_idle_visits_started ON idle_visits(started_at);
+-- Widget records v65 end

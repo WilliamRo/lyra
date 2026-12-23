@@ -318,7 +318,7 @@ class Task413WidgetEditReopenTests(_GuestFederationBase):
     self.assertEqual(self.api(self.o, 'POST', g2path + '/reopen', {'expected_rev': 2}, 409)['error'], 'guest_live_widget_limit')
 
   def test_migration_roundtrip_downgrade_v60_and_backup(self):
-    self.assertEqual(SCHEMA_VERSION, 64)
+    self.assertEqual(SCHEMA_VERSION, 65)
     mid = self.publish(mode='live')
     path = f'messages/{mid}/widget'
     self.api(self.con, 'PUT', path + '/collaborators', {
@@ -335,6 +335,7 @@ class Task413WidgetEditReopenTests(_GuestFederationBase):
       self.assertGreaterEqual(counts['widget_lifecycle_audit'], 2)
       self.assertEqual(backup.restore(snap, copy)['rows'], counts)
 
+      self.assertEqual(load_script('downgrade_v64').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v63').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v62').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v61').main([str(copy), '--yes']), 0)
@@ -362,8 +363,8 @@ class Task413WidgetEditReopenTests(_GuestFederationBase):
 
       # Re-upgrade v60 -> v62 cleanly (legacy rows default to scope='state').
       with closing(Database(copy)) as upgraded:
-        self.assertEqual(upgraded._version(), 64)
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 64)
+        self.assertEqual(upgraded._version(), 65)
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 65)
         self.assertEqual(upgraded.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(upgraded.one('SELECT scope FROM widget_collaborators WHERE principal_id=?', (self.reg.pid,))[0], 'state')
 
@@ -373,11 +374,12 @@ class Task413WidgetEditReopenTests(_GuestFederationBase):
         pass
       as_v60(rt)
       with closing(Database(rt)) as db1:
-        self.assertEqual(db1._version(), 64)
+        self.assertEqual(db1._version(), 65)
+      self.assertEqual(load_script('downgrade_v64').main([str(rt), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v63').main([str(rt), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v62').main([str(rt), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v61').main([str(rt), '--yes']), 0)
       self.assertEqual(script.main([str(rt), '--yes']), 0)
       with closing(Database(rt)) as db2:
-        self.assertEqual(db2._version(), 64)
+        self.assertEqual(db2._version(), 65)
         self.assertEqual(db2.all('PRAGMA foreign_key_check'), [])

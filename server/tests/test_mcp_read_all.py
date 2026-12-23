@@ -34,7 +34,7 @@ TOOL_SCOPE = {
   'widget_state': 'read_all', 'widget_audit': 'read_all', 'widget_collaborators': 'own', 'widget_bot': 'own', 'widget_chat_list': 'read_all', 'widget_send': 'own',
   'widget_rename': 'own', 'widget_code': 'own', 'widget_list': 'read_all', 'widget_search': 'read_all',
   'widget_action': 'own', 'widget_reject': 'own', 'widget_chat_send': 'own',
-  'atrium': 'own',
+  'atrium': 'own', 'widget_records': 'read_all',
   'list_skills': 'read_all', 'get_skill': 'read_all', 'propose_skill': 'own', 'edit_skill': 'own',
   'archive_skill': 'own', 'review_skill_proposal': 'own',
   'list_conversations': 'read_all', 'read_conversation': 'read_all', 'list_tasks': 'read_all',
@@ -165,7 +165,7 @@ class McpReadAllTests(unittest.TestCase):
   # --- tests -----------------------------------------------------------------
 
   def test_all_56_tools_are_classified(self):
-    self.assertEqual(len(_HANDLERS), 62)
+    self.assertEqual(len(_HANDLERS), 63)
     self.assertEqual(set(TOOL_SCOPE), set(_HANDLERS))
 
   def test_memory_delta_member_scope_project_ack_and_behind_only_hints(self):
@@ -249,7 +249,7 @@ class McpReadAllTests(unittest.TestCase):
     self.assertNotIn('memory_sync_hint', self._ok('get_pending_messages'))
 
   def test_schema_v33_migration_and_backup_allowlist(self):
-    self.assertEqual(SCHEMA_VERSION, 64)
+    self.assertEqual(SCHEMA_VERSION, 65)
     self.assertIn('mcp_read_all_audit', backup.TABLES)
     cols = {r[1] for r in self.app.db.conn.execute('PRAGMA table_info(principals)')}
     self.assertTrue({'mcp_read_all', 'mcp_read_all_granted_at', 'mcp_read_all_granted_by'} <= cols)
@@ -264,7 +264,7 @@ class McpReadAllTests(unittest.TestCase):
     conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '64')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '65')
       self.assertIsNotNone(db.one("SELECT name FROM sqlite_master WHERE name='mcp_read_all_audit'"))
     finally:
       db.close()
@@ -341,7 +341,9 @@ class McpReadAllTests(unittest.TestCase):
     mid = sent['message']['id']
     self.assertEqual(self._owner('POST', f'/api/v1/messages/{mid}/widget/chat', {'body': 'hidden line'})[0], 201)
     self.assertEqual(self._owner('PUT', f'/api/v1/messages/{mid}/widget/name', {'name': 'HIDDEN_WIDGET_NAME'})[0], 200)
+    self.assertEqual(self._owner('POST', f'/api/v1/messages/{mid}/widget/records', {'title': 'hidden record'})[0], 201)
     sec = {
+      'widget_records': ({'message_id': mid, 'op': 'list'}, lambda r: r['records'][0]['title'] == 'hidden record'),
       'widget_state': ({'message_id': mid}, lambda r: r['title'] == 'Test' and r['private'] is None),
       'widget_audit': ({'message_id': mid}, lambda r: bool(r['entries'])),
       'widget_chat_list': ({'message_id': mid}, lambda r: r['messages'][0]['body'] == 'hidden line'),

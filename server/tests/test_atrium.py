@@ -73,7 +73,7 @@ class _AtriumBase(ServerCase):
 # 1. Schema v55, backup/restore, v54 -> v55 -> v54 -> v55 downgrade & 0600 private export
 class AtriumSchemaAndDowngradeTests(_AtriumBase):
   def test_schema_v55_backup_restore_and_downgrade_v54(self):
-    self.assertEqual(SCHEMA_VERSION, 64)
+    self.assertEqual(SCHEMA_VERSION, 65)
     self.assertIn('atrium_folders', backup.TABLES)
     self.assertIn('atrium_items', backup.TABLES)
     self.assertIn('atrium_audit', backup.TABLES)
@@ -112,8 +112,8 @@ class AtriumSchemaAndDowngradeTests(_AtriumBase):
         self.assertNotIn('atrium_items', tables)
         self.assertIsNone(raw.execute("SELECT value FROM meta WHERE key='atrium_rev'").fetchone())
       with closing(Database(v54_db)) as upgraded:
-        self.assertEqual(upgraded._version(), 64)
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 64)
+        self.assertEqual(upgraded._version(), 65)
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 65)
         self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='atrium_rev'")[0], '0')
         self.assertEqual(upgraded.all('PRAGMA foreign_key_check'), [])
 
@@ -124,6 +124,7 @@ class AtriumSchemaAndDowngradeTests(_AtriumBase):
       self.assertEqual(counts['atrium_items'], 1)
       self.assertEqual(counts['atrium_audit'], 2)
       self.assertEqual(backup.restore(snap, copy)['rows'], counts)
+      self.assertEqual(load_script('downgrade_v64').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v63').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v62').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v61').main([str(copy), '--yes']), 0)
@@ -206,8 +207,8 @@ class AtriumSchemaAndDowngradeTests(_AtriumBase):
       # (d) Idempotent re-migration v54 -> v56 (twice).
       for _ in range(2):
         with closing(Database(copy)) as reopened:
-          self.assertEqual(reopened._version(), 64)
-          self.assertEqual(reopened.one('PRAGMA user_version')[0], 64)
+          self.assertEqual(reopened._version(), 65)
+          self.assertEqual(reopened.one('PRAGMA user_version')[0], 65)
           self.assertEqual(reopened.one("SELECT value FROM meta WHERE key='atrium_rev'")[0], '0')
           self.assertEqual(reopened.all('PRAGMA foreign_key_check'), [])
           self.assertEqual(reopened.one('SELECT COUNT(*) FROM atrium_items')[0], 0)

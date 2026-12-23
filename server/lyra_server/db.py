@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 64
+SCHEMA_VERSION = 65
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -942,6 +942,9 @@ COMMIT;""")
       if v < 64:
         self._migrate_v64()
         v = 64
+      if v < 65:
+        self._migrate_v65()
+        v = 65
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1078,6 +1081,21 @@ COMMIT;""")
           c.execute(statement)
       migrate_guest_origins(c, now, shell_days)
       c.execute("UPDATE meta SET value='45' WHERE key='schema_version'")
+
+  def _migrate_v65(self):
+    """Task #437: records and reactions for widgets, and settings for idle visits. Existing widgets start with none."""
+    ddl = _schema_sql().split('-- Widget records v65 begin', 1)[1].split('-- Widget records v65 end', 1)[0]
+    steps = [
+      'BEGIN IMMEDIATE;',
+      ddl,
+      "PRAGMA user_version=65; UPDATE meta SET value='65' WHERE key='schema_version'; COMMIT;",
+    ]
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      if self.conn.in_transaction:
+        self.conn.rollback()
+      raise
 
   def _migrate_v64(self):
     """Task #433: widgets in several chats can share one code bundle. Existing widgets stay unlinked."""

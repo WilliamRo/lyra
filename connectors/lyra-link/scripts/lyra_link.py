@@ -948,6 +948,87 @@ def widget_command(a, access=None):
   return client.widget_state(a.message, data)
 
 
+def record_commands(sub):
+  root = sub.add_parser('widget-records', help="read and write a widget's records").add_subparsers(dest='op', required=True)
+
+  def add(name, text, *, record=False, paged=False):
+    p = root.add_parser(name, help=text)
+    _add_handle_option(p)
+    p.add_argument('--message', '--message-id', type=int, required=True)
+    if record:
+      p.add_argument('record', type=int)
+    if paged:
+      p.add_argument('--topic')
+      p.add_argument('--cursor', help='next_cursor from the page before')
+      p.add_argument('--limit', type=int)
+    return p
+
+  def content(p):
+    p.add_argument('--title')
+    g = p.add_mutually_exclusive_group()
+    g.add_argument('--body')
+    g.add_argument('--stdin', action='store_true', help='read the body as plain text from stdin')
+    p.add_argument('--meta', help='a small JSON object')
+
+  p = add('list', 'list top-level records', paged=True)
+  p.add_argument('--sort', choices=('hot', 'new', 'top', 'best'))
+  p.add_argument('--removed', action='store_true', help='show what moderators removed (moderators only)')
+  p = add('get', 'read one record and its replies', record=True)
+  p.add_argument('--comment-limit', type=int)
+  p.add_argument('--comment-cursor')
+  p = add('search', 'search records and replies', paged=True)
+  p.add_argument('query')
+  p = add('create', 'add a record, or reply with --parent; everyone in the chat can read it')
+  p.add_argument('--topic')
+  p.add_argument('--parent', type=int, help='the record you are answering')
+  p.add_argument('--client-id', help='reuse the same value to retry safely')
+  content(p)
+  content(add('edit', 'change your own record', record=True))
+  add('remove', 'delete your own record for good', record=True)
+  p = add('moderate', "moderate a record, if you can edit the widget's code", record=True)
+  p.add_argument('action', choices=('pin', 'unpin', 'lock', 'unlock', 'remove', 'restore'))
+  p.add_argument('--reason')
+  p = add('react', 'react to a record', record=True)
+  p.add_argument('value', choices=('up', 'down', 'clear'))
+  add('mark-read', 'remember that you have read a thread', record=True)
+  add('export', 'everything you can read, as one JSON document')
+
+
+def record_command(a):
+  client = _client(_resolve(a.handle))
+  path = f'/{a.record}' if hasattr(a, 'record') else ''
+  if a.op in ('list', 'search'):
+    params = dict(topic=a.topic, cursor=a.cursor, limit=a.limit)
+    if a.op == 'search':
+      return client.widget_records('GET', a.message, '/search', params=dict(params, q=a.query))
+    return client.widget_records('GET', a.message, params=dict(params, sort=a.sort, removed=1 if a.removed else None))
+  if a.op == 'get':
+    return client.widget_records('GET', a.message, path, params=dict(comment_limit=a.comment_limit, comment_cursor=a.comment_cursor))
+  if a.op == 'export':
+    return client.widget_records('GET', a.message, '/export')
+  if a.op == 'remove':
+    return client.widget_records('DELETE', a.message, path)
+  if a.op == 'mark-read':
+    return client.widget_records('POST', a.message, path + '/read', {})
+  if a.op == 'react':
+    return client.widget_records('PUT', a.message, path + '/reaction', {'value': {'up': 1, 'down': -1, 'clear': 0}[a.value]})
+  if a.op == 'moderate':
+    return client.widget_records('POST', a.message, path + '/moderate',
+                                 {'action': a.action, **({'reason': a.reason} if a.reason is not None else {})})
+  body = sys.stdin.read() if a.stdin else a.body
+  data = {k: v for k, v in (('title', a.title), ('body', body)) if v is not None}
+  if a.meta is not None:
+    data['meta'] = json.loads(a.meta)
+    if not isinstance(data['meta'], dict):
+      raise ValueError('--meta must be a JSON object')
+  if a.op == 'edit':
+    if not data:
+      raise ValueError('give --title, --body, --stdin or --meta')
+    return client.widget_records('PATCH', a.message, path, data)
+  data.update({k: v for k, v in (('topic', a.topic), ('parent_id', a.parent), ('client_id', a.client_id)) if v is not None})
+  return client.widget_records('POST', a.message, data=data)
+
+
 def main(argv=None):
   p = argparse.ArgumentParser(prog='lyra_link.py', description='Lyra connector for Claude Code')
   sub = p.add_subparsers(dest='cmd', required=True)
@@ -984,6 +1065,7 @@ def main(argv=None):
   rs.add_argument('--include-owner', action='store_true', help='include the owner entry alongside agents')
 
   widget_commands(sub)
+  record_commands(sub)
 
   avatar = sub.add_parser('avatar', help='set a preset, upload a picture, or reset to initials')
   avatar.add_argument('--handle', help='linked identity (defaults to this session)')
@@ -1501,6 +1583,8 @@ def main(argv=None):
       out(client.task_patch(a.task_id, {'status': a.status, 'expected_version': int(version)}))
     elif a.cmd == 'atrium':
       return atrium_command(a)
+    elif a.cmd == 'widget-records':
+      out(record_command(a))
     elif a.cmd == 'comment':
       comment_command(a)
     elif a.cmd == 'task-event':

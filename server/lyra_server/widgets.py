@@ -1125,6 +1125,8 @@ class WidgetsMixin:
         out['my_last_action'] = rec
       if can_code:
         out['shared_code'] = self._shared_code_view(c, actor, w, include_all=include_all)
+      if actor['kind'] != 'guest' and w['au_kind'] != 'guest':
+        out['records_rev'] = self._records_rev(c, mid)
       return out
 
   def _chat_page(self, c, actor, w, after_id, limit):

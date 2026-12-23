@@ -3487,7 +3487,7 @@ class MessagingMixin:
   def principal_for_id_active(self, pid):
     return self.db.one("SELECT * FROM principals WHERE id=? AND status='admitted'", (pid,))
 
-  def cancel_message(self, actor, mid, reason=None, admin=False):
+  def cancel_message(self, actor, mid, reason=None, admin=False, confirm_delete_records=False):
     now = self.now()
     clean_reason = _clip_reason(reason) or 'cancelled by sender'
     with self.db.tx() as c:
@@ -3528,6 +3528,9 @@ class MessagingMixin:
                            **self._comment_ev_meta(c, m['comment_thread_id']))
         self._emit_unpins(c, mid, pin_convs)
         self._questions_on_cancel(c, mid)
+      if (m['message_kind'] == 'widget'
+          and c.execute('SELECT state FROM messages WHERE id=?', (mid,)).fetchone()[0] == 'cancelled'):
+        self._records_on_cancel(c, mid, confirm_delete_records)
       cancelled_steer = self._expire_open_steers_for_msg(c, mid, now, status='cancelled', reason=clean_reason)
     self.events.notify()
     if cancelled_steer:

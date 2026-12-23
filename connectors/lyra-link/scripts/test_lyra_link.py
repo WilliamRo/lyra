@@ -1386,6 +1386,42 @@ class WidgetCommandTests(Base):
         lyra_link.main(['widget-code', 'writer', '--message', '9', '--op', 'merge'])
       request.assert_not_called()
 
+  def records(self, flags, stdin=''):
+    api = client.Client('http://127.0.0.1')
+    with patch.object(lyra_link, '_client', return_value=api), patch.object(lyra_link, 'out'), \
+         patch.object(lyra_link, '_resolve', return_value='writer'), \
+         patch.object(sys, 'stdin', io.StringIO(stdin)), patch.object(api, 'request') as request, \
+         contextlib.redirect_stderr(io.StringIO()):
+      code = lyra_link.main(['widget-records', flags[0], '--message', '9', *flags[1:]])
+      return code, [c.args for c in request.call_args_list], [c.kwargs for c in request.call_args_list]
+
+  def test_widget_records(self):
+    base = '/api/v1/messages/9/widget/records'
+    for flags, want in (
+        (['list'], ('GET', base)),
+        (['list', '--topic', 'A b', '--sort', 'top', '--limit', '5', '--cursor', 'x', '--removed'],
+         ('GET', base + '?topic=A+b&cursor=x&limit=5&sort=top&removed=1')),
+        (['get', '7', '--comment-limit', '10', '--comment-cursor', 'y'], ('GET', base + '/7?comment_limit=10&comment_cursor=y')),
+        (['search', '\u7761\u7720 a&b', '--topic', 'T'], ('GET', base + '/search?topic=T&q=%E7%9D%A1%E7%9C%A0+a%26b')),
+        (['export'], ('GET', base + '/export')),
+        (['create', '--title', 'T', '--body', 'B', '--topic', 'Ideas', '--meta', '{"n": 1}', '--client-id', 'k'],
+         ('POST', base, dict(title='T', body='B', meta={'n': 1}, topic='Ideas', client_id='k'))),
+        (['create', '--parent', '7', '--body', 'Hi'], ('POST', base, dict(body='Hi', parent_id=7))),
+        (['edit', '7', '--title', 'New'], ('PATCH', base + '/7', {'title': 'New'})),
+        (['remove', '7'], ('DELETE', base + '/7', None)),
+        (['moderate', '7', 'lock', '--reason', 'done'], ('POST', base + '/7/moderate', dict(action='lock', reason='done'))),
+        (['react', '7', 'up'], ('PUT', base + '/7/reaction', {'value': 1})),
+        (['react', '7', 'clear'], ('PUT', base + '/7/reaction', {'value': 0})),
+        (['mark-read', '7'], ('POST', base + '/7/read', {}))):
+      code, calls, kwargs = self.records(flags)
+      self.assertEqual((code, calls), (0, [want]), flags)
+      if want[0] != 'GET':
+        self.assertEqual(kwargs, [{'retries': 0}], flags)
+    self.assertEqual(self.records(['create', '--stdin'], 'Line one\nLine two')[1][0][2], {'body': 'Line one\nLine two'})
+    for flags in (['edit', '7'], ['create', '--title', 'T', '--meta', '[1]'], ['create', '--title', 'T', '--meta', 'x']):
+      code, calls, _ = self.records(flags)
+      self.assertEqual((code, calls), (1, []), flags)
+
   def test_submit_and_reject(self):
     call = self.command('widget-action', '--message 9 --expected-rev 4 --action save --client-action-id x --stdin', {'n': 2})
     self.assertEqual(call.args, ('POST', '/api/v1/messages/9/widget/actions',

@@ -3,7 +3,22 @@ from contextlib import closing
 import sqlite3
 
 
+def as_v64(path):
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '65':
+      raise AssertionError('fixture must be schema 65')
+    if c.execute('SELECT 1 FROM widget_records UNION ALL SELECT 1 FROM idle_visits LIMIT 1').fetchone():
+      raise AssertionError('unexpected v65 records')
+    c.execute('BEGIN')
+    for name in ('widget_reactions', 'widget_record_reads', 'widget_record_log', 'widget_records', 'widget_record_heads',
+                 'idle_visits', 'idle_policy'):
+      c.execute(f'DROP TABLE {name}')
+    c.execute("UPDATE meta SET value='64' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=64')
+
+
 def as_v63(path):
+  as_v64(path)
   with closing(sqlite3.connect(path)) as c, c:
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '64':
       raise AssertionError('fixture must be schema 64')

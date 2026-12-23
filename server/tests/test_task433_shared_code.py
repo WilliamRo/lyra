@@ -1021,9 +1021,9 @@ class SharedCodeSchemaTests(_SharedCodeBase):
     return {tuple(r) for r in conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
 
   def test_v64_backup_and_downgrade_v63(self):
-    self.assertEqual(SCHEMA_VERSION, 64)
+    self.assertEqual(SCHEMA_VERSION, 65)
     names = ('widget_code_groups', 'widget_code_links', 'widget_code_audit')
-    self.assertEqual(backup.TABLES[-3:], names)
+    self.assertEqual(backup.TABLES[-10:-7], names)
     script = TESTS.parents[1] / 'scripts/downgrade_v63.py'
     if os.name == 'posix':
       self.assertTrue(stat.S_IMODE(script.stat().st_mode) & 0o100)         # a checkout's umask may drop the rest
@@ -1038,8 +1038,17 @@ class SharedCodeSchemaTests(_SharedCodeBase):
       backup.restore(snap, copy)
 
       # Empty: --yes alone is enough. The result matches a v63 database and upgrades again, twice.
+      def to_v64(path):
+        with redirect_stdout(io.StringIO()):
+          self.assertEqual(load_script('downgrade_v64').main([str(path), '--yes']), 0)
+        with closing(sqlite3.connect(path)) as raw:
+          return self.schema(raw)
+
       with closing(Database(empty)) as db:
-        v64 = self.schema(db.conn)
+        current = self.schema(db.conn)
+      v64 = to_v64(empty)
+      self.assertEqual(to_v64(copy), v64)
+      counts = backup.row_counts(copy)
       for _ in range(2):
         rc, out, _err = self.run_script(empty)
         self.assertEqual((rc, 'Dry run' in out), (0, True))
@@ -1050,13 +1059,16 @@ class SharedCodeSchemaTests(_SharedCodeBase):
           self.assertEqual(raw.execute('PRAGMA user_version').fetchone()[0], 63)
         self.assertEqual(self.run_script(empty, '--yes')[0], 2)             # already v63
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0]), (64, 64))
-          self.assertEqual(self.schema(db.conn), v64)
+          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0]), (65, 65))
+          self.assertEqual(self.schema(db.conn), current)
+        self.assertEqual(to_v64(empty), v64)
+      with closing(Database(empty)):
+        pass
       as_v63(empty)
       with closing(Database(empty)) as db:
-        self.assertEqual(self.schema(db.conn), v64)
+        self.assertEqual(self.schema(db.conn), current)
         db._migrate_v64()                                                  # safe to run again
-        self.assertEqual(self.schema(db.conn), v64)
+        self.assertEqual(self.schema(db.conn), current)
 
       # Populated: refuse without an export, then keep every widget row and its code.
       export = tmp / 'shared.json'
@@ -1084,11 +1096,12 @@ class SharedCodeSchemaTests(_SharedCodeBase):
         raw.rollback()
       self.assertEqual(self.run_script(copy, '--yes', '--force', '--export', tmp / 'x.json')[0], 2)
       with closing(Database(copy)) as db:
-        self.assertEqual((db._version(), db.one('SELECT COUNT(*) FROM widget_code_links')[0]), (64, 0))
+        self.assertEqual((db._version(), db.one('SELECT COUNT(*) FROM widget_code_links')[0]), (65, 0))
         self.assertEqual((db.all('PRAGMA foreign_key_check'), db.one('PRAGMA integrity_check')[0]), ([], 'ok'))
-        self.assertEqual(self.schema(db.conn), v64)
+        self.assertEqual(self.schema(db.conn), current)
       # An existing export is never overwritten.
       backup.restore(snap, tmp / 'again.sqlite')
+      to_v64(tmp / 'again.sqlite')
       self.assertEqual(self.run_script(tmp / 'again.sqlite', '--yes', '--force', '--export', export)[0], 2)
       self.assertEqual(backup.row_counts(tmp / 'again.sqlite'), counts)
 

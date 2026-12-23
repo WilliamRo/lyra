@@ -778,6 +778,8 @@ class GuestsMixin(GuestTokensMixin):
                                           (guest['id'], pid)) is not None
       return (guest_chat_allowed(self.db.conn, guest['id'], payload.get('conversation_id'))
               and audience_allows(payload.get('audience'), guest))
+    if kind == 'widget' and 'records_rev' in payload:
+      return False                                 # Guests have no access to widget records, not even to their activity
     if kind in ('message', 'reaction', 'conversation', 'comment', 'pin', 'widget', 'widget_action', 'widget_chat',
                 'widget_lease'):
       return guest_conv_allowed(self.db.conn, guest['id'], payload.get('conversation_id'))

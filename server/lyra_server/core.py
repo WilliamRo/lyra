@@ -18,12 +18,14 @@ from .events import ApiError, EventLog
 from .favorites import FavoritesMixin
 from .federation import FederationMixin
 from .guests import GuestsMixin
+from .idle_policy import IdlePolicyMixin
 from .mcp import McpMixin
 from .mcp_events import McpEventsMixin
 from .messaging import MessagingMixin
 from .stun import StunResponder
 from .widget_audio import WidgetAudioMixin
 from .widgets import WidgetsMixin
+from .widget_records import WidgetRecordsMixin
 from .widget_sharing import WidgetSharingMixin
 from .registry import RegistryMixin, ROLE_TIERS
 from .projects import ProjectsMixin
@@ -43,7 +45,7 @@ log = logging.getLogger('lyra')
 
 
 class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, FederationMixin, QuestionsMixin, MemoryMixin, SkillsMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, AtriumMixin, WidgetAudioMixin, WidgetsMixin, WidgetSharingMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
+           RegistryMixin, AtriumMixin, WidgetAudioMixin, WidgetsMixin, WidgetSharingMixin, WidgetRecordsMixin, IdlePolicyMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):
@@ -56,6 +58,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     self._init_guest_limits()
     self._init_messaging()
     self._init_widgets()
+    self._init_widget_records()
     self._init_widget_audio()
     self._init_atrium()
     self._stun = None

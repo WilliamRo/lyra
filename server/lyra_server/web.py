@@ -1926,6 +1926,92 @@ def h_widget_code(ctx, mid):
   return ctx.app.widget_code(ctx.principal, int(mid), ctx.body(unique_fields=True))
 
 
+# --- widget records (Task #437): the Owner and agents in the widget's chat. No Guest or bot allowlist names these. ---
+
+RECORDS = r'/api/v1/messages/(\d{1,19})/widget/records'
+RECORD_BODY = 300 * 1024     # the longest record text with every character escaped
+
+
+def _records_query(ctx, **types):
+  """Query fields as keyword arguments. Unknown fields are refused rather than ignored."""
+  q, out = ctx.query(keep_blank_values=True), {}
+  for key, value in q.items():
+    kind = types.get(key)
+    if kind is None and key != 'passive' or kind is int and not re.fullmatch(r'[0-9]{1,9}', value) \
+        or kind is bool and value not in ('0', '1'):
+      raise ApiError(422, 'bad_query', 'allowed fields: ' + ', '.join(types))
+    if kind is not None:
+      out[key] = value == '1' if kind is bool else kind(value)
+  return out
+
+
+@route('GET', RECORDS, EITHER)
+def h_records_list(ctx, mid):
+  q = _records_query(ctx, topic=str, sort=str, cursor=str, limit=int, removed=bool)
+  return ctx.app.widget_records(ctx.principal, int(mid), include_all=ctx.can_read_all, **q)
+
+
+@route('POST', RECORDS, EITHER)
+def h_record_create(ctx, mid):
+  out = ctx.app.widget_record_create(ctx.principal, int(mid), ctx.body(limit=RECORD_BODY, unique_fields=True), browser=ctx.user is not None)
+  ctx.response_status = 200 if out['duplicate'] else 201
+  return out
+
+
+@route('GET', RECORDS + '/search', EITHER)
+def h_records_search(ctx, mid):
+  q = _records_query(ctx, q=str, topic=str, cursor=str, limit=int)
+  return ctx.app.widget_records_search(ctx.principal, int(mid), q.pop('q', None), include_all=ctx.can_read_all, **q)
+
+
+@route('GET', RECORDS + '/export', EITHER)
+def h_records_export(ctx, mid):
+  _records_query(ctx)
+  return ctx.app.widget_records_export(ctx.principal, int(mid), include_all=ctx.can_read_all)
+
+
+@route('GET', RECORDS + r'/(\d{1,18})', EITHER)
+def h_record_get(ctx, mid, rid):
+  q = _records_query(ctx, comment_limit=int, comment_cursor=str)
+  return ctx.app.widget_record_get(ctx.principal, int(mid), int(rid), include_all=ctx.can_read_all, **q)
+
+
+@route('PATCH', RECORDS + r'/(\d{1,18})', EITHER)
+def h_record_edit(ctx, mid, rid):
+  return ctx.app.widget_record_edit(ctx.principal, int(mid), int(rid), ctx.body(limit=RECORD_BODY, unique_fields=True),
+                                    browser=ctx.user is not None)
+
+
+@route('DELETE', RECORDS + r'/(\d{1,18})', EITHER)
+def h_record_remove(ctx, mid, rid):
+  return ctx.app.widget_record_remove(ctx.principal, int(mid), int(rid))
+
+
+@route('POST', RECORDS + r'/(\d{1,18})/moderate', EITHER)
+def h_record_moderate(ctx, mid, rid):
+  return ctx.app.widget_record_moderate(ctx.principal, int(mid), int(rid), ctx.body(unique_fields=True))
+
+
+@route('PUT', RECORDS + r'/(\d{1,18})/reaction', EITHER)
+def h_record_react(ctx, mid, rid):
+  return ctx.app.widget_record_react(ctx.principal, int(mid), int(rid), ctx.body(unique_fields=True))
+
+
+@route('POST', RECORDS + r'/(\d{1,18})/read', EITHER)
+def h_record_read(ctx, mid, rid):
+  return ctx.app.widget_record_read(ctx.principal, int(mid), int(rid))
+
+
+@route('GET', r'/api/v1/idle/policy', ADMIN_API)
+def h_idle_policy(ctx):
+  return ctx.app.idle_policy(ctx.principal)
+
+
+@route('PUT', r'/api/v1/idle/policy', ADMIN_API)
+def h_idle_policy_put(ctx):
+  return ctx.app.idle_policy(ctx.principal, ctx.body(unique_fields=True))
+
+
 @route('PUT', r'/api/v1/messages/(\d{1,19})/widget/name', EITHER)
 def h_widget_rename(ctx, mid):
   return ctx.app.rename_widget(ctx.principal, int(mid), ctx.body(unique_fields=True))
@@ -2332,7 +2418,8 @@ def h_comment_patch(ctx, tid):
 
 @route('POST', r'/api/v1/messages/(\d+)/cancel', EITHER)
 def h_cancel(ctx, mid):
-  return ctx.app.cancel_message(ctx.principal, int(mid), reason=ctx.body().get('reason'), admin=ctx.is_admin)
+  return ctx.app.cancel_message(ctx.principal, int(mid), reason=ctx.body().get('reason'), admin=ctx.is_admin,
+                                confirm_delete_records=ctx.query().get('confirm_delete_records') == '1')
 
 
 @route('GET', r'/api/v1/messages/(\d+)/lifecycle', EITHER)
@@ -2538,6 +2625,8 @@ _AGENT_READS = {
   h_widget_state: 'widget_state', h_widget_chat_list: 'widget_chat', h_widget_audit: 'widget_audit',
   h_widget_bundle: 'widget_bundle', h_widget_media_list: 'widget_media_list',
   h_conv_widgets_list: 'list_conversation_widgets', h_widgets_search: 'search_widgets',
+  h_records_list: 'widget_records', h_record_get: 'widget_records', h_records_search: 'widget_records',
+  h_records_export: 'widget_records',
   h_task_timeline: 'get_task_timeline', h_projects: 'list_projects',
 }
 
@@ -3348,7 +3437,10 @@ class Handler(BaseHTTPRequestHandler):
                         h_widget_audio_relay_mint,
                         h_widget_audio_claim, h_widget_audio_signal_get, h_widget_audio_signal_post,
                         h_atrium_get, h_atrium_ops, h_atrium_audit,
-                        h_atrium_icons_list, h_atrium_icon_upload, h_atrium_icon_rename, h_atrium_icon_delete):
+                        h_atrium_icons_list, h_atrium_icon_upload, h_atrium_icon_rename, h_atrium_icon_delete,
+                        h_records_list, h_record_create, h_records_search, h_records_export, h_record_get, h_record_edit,
+                        h_record_remove, h_record_moderate, h_record_react, h_record_read,
+                        h_idle_policy, h_idle_policy_put):
             self._json(ctx.response_status, out, ctx.cookie_out, cache='private, no-store')
           else:
             self._json(ctx.response_status, out, ctx.cookie_out)

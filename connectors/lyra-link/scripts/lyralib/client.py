@@ -680,6 +680,12 @@ class Client:
   def widget_code(self, mid, op):
     return self.request('POST', f'/api/v1/messages/{int(mid)}/widget/code', {'op': op}, retries=0)
 
+  def widget_records(self, method, mid, path='', data=None, params=None):
+    """One call on a widget's records. Writes are never retried on their own; pass client_id to retry a create safely."""
+    query = urlencode({k: v for k, v in (params or {}).items() if v is not None})
+    path = f'/api/v1/messages/{int(mid)}/widget/records{path}' + ('?' + query if query else '')
+    return self.request(method, path) if method == 'GET' else self.request(method, path, data, retries=0)
+
   def widget_action(self, mid, data):
     return self.request('POST', f'/api/v1/messages/{int(mid)}/widget/actions', data, retries=0)
 

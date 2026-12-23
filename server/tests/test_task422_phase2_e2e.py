@@ -220,7 +220,7 @@ class Task422Phase2UnitTests(unittest.TestCase):
   """Fast non-browser tests for Worker CSP, vendored h5wasm, bridge() and worker invariants."""
 
   def test_csps_worker_header_and_schema_unchanged(self):
-    self.assertEqual(lyra_db.SCHEMA_VERSION, 64)
+    self.assertEqual(lyra_db.SCHEMA_VERSION, 65)
     self.assertNotIn('wasm-unsafe-eval', web.CSP)
     self.assertNotIn('wasm-unsafe-eval', web.WIDGET_FRAME_CSP)
     self.assertNotIn('wasm-unsafe-eval', web.OWNER_INDEX_CSP)
