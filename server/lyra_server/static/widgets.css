@@ -70,7 +70,8 @@
 .lw-tool { width: 30px; height: 30px; min-height: 30px; padding: 0; --ctl-bg: transparent; --ctl-bd: transparent; --ctl-r: 8px;
   border-radius: 8px; border: 0; background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--muted);
   display: grid; place-items: center; cursor: pointer; touch-action: manipulation; }
-.lw-tool:hover { --ctl-bg: var(--hover); background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--text); }
+/* Task #448: every header hover style needs a real pointer. On touch a tap would leave it on, and iOS can spend the tap on it. */
+@media (hover: hover) { .lw-tool:hover { --ctl-bg: var(--hover); background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--text); } }
 .lw-tool[hidden] { display: none; }
 .lw-tool.close { color: var(--text); }
 .lw-frame-box { position: relative; outline: none; }
@@ -195,8 +196,10 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
   --ctl-bg: var(--btn-primary-bg); --ctl-bd: var(--btn-primary-border); --ctl-r: 999px; border-radius: 999px;
   border: 1px solid var(--ctl-host-bd, var(--ctl-bd)); background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--accent);
   font-size: .78rem; font-weight: 650; white-space: nowrap; }
-.lw-tool.float.is-pill:hover { --ctl-bg: color-mix(in srgb, var(--accent) 12%, var(--btn-primary-bg));
-  background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--accent); }
+@media (hover: hover) {
+  .lw-tool.float.is-pill:hover { --ctl-bg: color-mix(in srgb, var(--accent) 12%, var(--btn-primary-bg));
+    background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--accent); }
+}
 .lw-held .lw-act { margin-left: .2rem; }
 
 /* Task #381: Blank-space / keyboard live-widget popover, Rename dialog, and Guest minimized-widget restore tray. */
@@ -508,7 +511,7 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
 .lw-tl > .lw-tool.is-tl { position: relative; isolation: isolate; order: 0; display: grid; place-items: center;
   width: 20px; height: 26px; min-width: 20px; min-height: 26px; padding: 0; border: 0; border-radius: 0;
   --ctl-bg: transparent; --ctl-bd: transparent; background: transparent; cursor: pointer; touch-action: manipulation; }
-.lw-tl > .lw-tool.is-tl:hover,
+@media (hover: hover) { .lw-tl > .lw-tool.is-tl:hover { --ctl-bg: transparent; background: transparent; } }
 .lw-tl > .lw-tool.is-tl[aria-pressed="true"] { --ctl-bg: transparent; background: transparent; }
 .lw-tl > .lw-tool.is-tl:focus-visible,
 .lw-tl > .lw-tool.is-tl.lw-kbd-focus:focus { outline: none; }
@@ -520,7 +523,7 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
   transition: background-color 100ms ease, box-shadow 100ms ease, filter 80ms ease; }
 .lw-tl > .lw-tool.is-tl > .lw-tl-g { grid-area: 1 / 1; position: relative; z-index: 1; width: 8px; height: 8px;
   opacity: 0; pointer-events: none; transition: opacity 100ms ease; }
-.lw-tl:hover > .lw-tool.is-tl:not([aria-disabled="true"]) > .lw-tl-g,
+@media (hover: hover) { .lw-tl:hover > .lw-tool.is-tl:not([aria-disabled="true"]) > .lw-tl-g { opacity: 1; } }
 .lw-tl:has(:focus-visible, .lw-kbd-focus:focus) > .lw-tool.is-tl:not([aria-disabled="true"]) > .lw-tl-g { opacity: 1; }
 .lw-tl > .lw-tool.is-tl:not([aria-disabled="true"]):active::before { filter: brightness(.85); }
 .lw-tl > .lw-tool.is-tl:focus-visible::before,
@@ -531,13 +534,16 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
 .lw-card.is-unfocused .lw-bot.is-offline { background: transparent; border-color: color-mix(in srgb, var(--warn) 30%, transparent); }
 .lw-card.is-unfocused .lw-bot.is-expired { background: transparent; border-color: var(--line); }
 .lw-card.is-unfocused .lw-tool.is-head-left { opacity: .7; }
-.lw-card.is-unfocused .lw-tool.is-head-left:hover,
+@media (hover: hover) { .lw-card.is-unfocused .lw-tool.is-head-left:hover { opacity: 1; } }
 .lw-card.is-unfocused .lw-tool.is-head-left[aria-expanded="true"],
 .lw-card.is-unfocused .lw-tool.is-head-left:focus-visible,
 .lw-card.is-unfocused .lw-tool.is-head-left.lw-kbd-focus:focus { opacity: 1; }
 .lw-card.is-unfocused .lw-tl > .lw-tool.is-tl::before {
   background: light-dark(#D5D6D9, #4A4C52); box-shadow: inset 0 0 0 1px light-dark(#B4B6BA, #5E6168); }
-.lw-card.is-unfocused .lw-tl:hover > .lw-tool.is-tl::before,
+@media (hover: hover) {
+  .lw-card.is-unfocused .lw-tl:hover > .lw-tool.is-tl::before {
+    background: var(--tl-fill); box-shadow: inset 0 0 0 var(--lw-tl-rim-w) var(--tl-rim); }
+}
 .lw-card.is-unfocused .lw-tl:has(:focus-visible, .lw-kbd-focus:focus) > .lw-tool.is-tl::before {
   background: var(--tl-fill); box-shadow: inset 0 0 0 var(--lw-tl-rim-w) var(--tl-rim); }
 .lw-card.is-unfocused .lw-tl > .lw-tool.is-tl:focus-visible::before,
@@ -547,9 +553,12 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
 .lw-card.is-unfocused .lw-tl > .lw-tool.is-tl[aria-disabled="true"] { cursor: default; }
 .lw-tl > .lw-tool.is-tl[aria-disabled="true"]::before,
 .lw-card.is-unfocused .lw-tl > .lw-tool.is-tl[aria-disabled="true"]::before,
-.lw-card.is-unfocused .lw-tl:hover > .lw-tool.is-tl[aria-disabled="true"]::before,
 .lw-card.is-unfocused .lw-tl:has(:focus-visible, .lw-kbd-focus:focus) > .lw-tool.is-tl[aria-disabled="true"]::before {
   background: light-dark(#D5D6D9, #4A4C52); box-shadow: inset 0 0 0 1px light-dark(#B4B6BA, #5E6168); }
+@media (hover: hover) {
+  .lw-card.is-unfocused .lw-tl:hover > .lw-tool.is-tl[aria-disabled="true"]::before {
+    background: light-dark(#D5D6D9, #4A4C52); box-shadow: inset 0 0 0 1px light-dark(#B4B6BA, #5E6168); }
+}
 .lw-tl > .lw-tool.is-tl[aria-disabled="true"]:focus-visible::before,
 .lw-tl > .lw-tool.is-tl[aria-disabled="true"].lw-kbd-focus:focus::before,
 .lw-card.is-unfocused .lw-tl > .lw-tool.is-tl[aria-disabled="true"]:focus-visible::before,
@@ -592,9 +601,11 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
     border-radius: 8px; --ctl-bg: transparent; background: transparent; color: var(--muted); }
   .lw-card.is-floating:not(.is-dock) .lw-tool.is-head-left { width: 28px; height: 28px; min-width: 28px; min-height: 28px; }
   .lw-card.is-expanded .lw-tool.is-head-left { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }
-  .lw-head:hover > .lw-tool.is-head-left:not(:hover):not([aria-expanded="true"]) {
-    background: color-mix(in srgb, var(--hover) 50%, transparent); }
-  .lw-tool.is-head-left:hover { background: var(--hover); color: var(--text); }
+  @media (hover: hover) {
+    .lw-head:hover > .lw-tool.is-head-left:not(:hover):not([aria-expanded="true"]) {
+      background: color-mix(in srgb, var(--hover) 50%, transparent); }
+    .lw-tool.is-head-left:hover { background: var(--hover); color: var(--text); }
+  }
   .lw-tool.is-head-left[aria-expanded="true"] { background: var(--btn-primary-bg); color: var(--accent); }
   .lw-tool.is-head-left:focus-visible,
   .lw-tool.is-head-left.lw-kbd-focus:focus { outline: 2px solid var(--focus); outline-offset: 1px; }
@@ -850,6 +861,10 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
   font-size: 12px; font-weight: 600; line-height: 1; white-space: nowrap;
 }
 .lw-card.is-floating:not(.is-dock) .lw-tool.lw-comment-btn { height: 26px; min-height: 26px; width: auto; }
+@media (width >= 640px) and (pointer: coarse) {     /* Task #448: as big as the window buttons beside it, and in line with them */
+  .lw-tool.lw-comment-btn,
+  .lw-card.is-floating:not(.is-dock) .lw-tool.lw-comment-btn { min-width: 44px; height: 44px; min-height: 44px; }
+}
 .lw-tool.lw-comment-btn > svg { flex: none; }
 .lw-head.has-phone-menu .lw-tool.lw-comment-btn { width: auto; min-width: 44px; padding: 0 10px; }
 .lw-tool.lw-comment-btn[hidden],

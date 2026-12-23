@@ -3211,28 +3211,38 @@
       const card = btn && btn.closest('.lw-card');
       lastFloatFocusW = (card && card._lw && !card._lw.floating && !card._lw.expanded && card._lw.floatBtn === btn) ? card._lw : null;
     }, true);
-    document.addEventListener('pointerdown', (ev) => {
-      pointerDownPrevFocused.set(ev, focusedWidget);
-      if (!ev.target || !ev.target.closest || !ev.target.closest('.lw-tool.float')) lastFloatFocusW = null;
-      if (suppressingFocusClear) return;
-      const owner = owningWidgetWindow(ev.target);
+    // Task #448: iOS can drop the click of a tap if new controls appear between its press and that click, and raising a window
+    // redraws the Atrium. So a touch press on a header control changes nothing: its click raises the window, then acts.
+    let headTapAt = 0;
+    const headTapHeld = () => headTapAt > 0 && performance.now() - headTapAt < 1000;
+    const activateOwnerOf = (node) => {
+      const owner = owningWidgetWindow(node);
       if (owner) {
         if (focusedWidget !== owner || !isCardTopmost(owner)) activateWidgetWindow(owner, { fromPointer: true });
       } else {
         setFrameFocused(null);
         if (focusedWidget) setFocusedWidget(null);
       }
+    };
+    document.addEventListener('pointerdown', (ev) => {
+      pointerDownPrevFocused.set(ev, focusedWidget);
+      if (!ev.target || !ev.target.closest || !ev.target.closest('.lw-tool.float')) lastFloatFocusW = null;
+      headTapAt = (ev.pointerType === 'touch' || ev.pointerType === 'pen') && ev.target?.closest?.('.lw-head')
+        && ev.target.closest(HEAD_INTERACTIVE_SEL) ? performance.now() : 0;
+      if (!suppressingFocusClear && !headTapAt) activateOwnerOf(ev.target);
+    }, true);
+    document.addEventListener('pointercancel', () => { headTapAt = 0; }, true);
+    document.addEventListener('click', (ev) => {
+      if (!headTapAt) return;
+      headTapAt = 0;
+      if (activeMenuW) closeOnOutside(ev);
+      activateOwnerOf(ev.target);
     }, true);
     document.addEventListener('focusin', (ev) => {
       if (suppressingFocusClear) return;
       const owner = owningWidgetWindow(ev.target);
-      if (owner) {
-        if (ev.target !== owner.frame && owner.frameFocused) owner.frameFocused = false;
-        if (focusedWidget !== owner || !isCardTopmost(owner)) activateWidgetWindow(owner, { fromPointer: true });
-      } else {
-        setFrameFocused(null);
-        if (focusedWidget) setFocusedWidget(null);
-      }
+      if (owner && ev.target !== owner.frame && owner.frameFocused) owner.frameFocused = false;
+      if (!headTapHeld()) activateOwnerOf(ev.target);
     }, true);
     root.addEventListener('blur', () => {
       if (suppressingFocusClear) return;
@@ -3497,7 +3507,7 @@
       }
       const vis = visibleStagedCards().filter((x) => x.floating && !x.expanded);
       const alreadyTop = W.staged
-        ? (isCardTopmost(W) && (!W.card || W.card.style.zIndex === String(vis.length)))
+        ? (isCardTopmost(W) && (W.expanded || !W.card || W.card.style.zIndex === String(vis.length)))
         : isCardTopmost(W);
       if (alreadyTop) return { raised: false, didRepopover: false };
       W.lastFocusedAt = ++focusSeq;
@@ -3710,7 +3720,8 @@
         if (!W.card) continue;
         const isDesktopWin = Boolean(!W.minimized && (W.expanded || (W.floating && !W.dockMode)) && W.card.isConnected);
         const isTop = Boolean(isDesktopWin && W === top);
-        const isFoc = Boolean(isDesktopWin && W === focusedWidget);
+        // Full view on a phone is the only window there: it always looks active, so a tap never repaints its header.
+        const isFoc = Boolean(isDesktopWin && (W === focusedWidget || (W.expanded && host.isPhone())));
         W.card.classList.toggle('is-top-card', isTop);
         W.card.classList.toggle('is-focused', isFoc);
         W.card.classList.toggle('is-unfocused', Boolean(isDesktopWin && !isFoc));
@@ -4743,7 +4754,7 @@
       card.addEventListener('click', () => { if (W.floatAnimKind === 'enter') finishFloatAnim(W); }, true);
       card.addEventListener('pointerdown', (ev) => {
         if (W.floatAnimKind === 'enter' && !(ev.target.closest && ev.target.closest('button'))) finishFloatAnim(W);
-        if (isDesktopWindowCard(W)) {
+        if (isDesktopWindowCard(W) && !headTapAt) {
           const prevFocused = prevFocusedForEvent(ev);
           const wasAlreadyFocused = prevFocused === W && (!!W.frameFocused || !!(W.card && W.card.contains(document.activeElement)));
           activateWidgetWindow(W, { fromPointer: true });
@@ -4758,7 +4769,7 @@
       card.addEventListener('focusin', (ev) => {
         if (suppressingFocusClear) return;
         if (ev.target !== W.frame && W.frameFocused) W.frameFocused = false;
-        if (isDesktopWindowCard(W)) activateWidgetWindow(W, { fromPointer: true });
+        if (isDesktopWindowCard(W) && !headTapHeld()) activateWidgetWindow(W, { fromPointer: true });
       }, true);
       card.addEventListener('keydown', (ev) => onKey(W, ev));
       W.box.addEventListener('keydown', (ev) => {
@@ -10884,7 +10895,7 @@
     }
 
     function closeOnOutside(ev) {
-      if (ev.target.closest('.lw-menu')) return;
+      if (headTapAt || ev.target.closest('.lw-menu')) return;
       if (activeMenuAnchor && activeMenuAnchor.contains(ev.target)) return;
       closeMenus();
     }
