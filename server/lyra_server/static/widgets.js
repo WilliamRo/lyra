@@ -881,6 +881,7 @@
       avatars: !!(FEAT && FEAT.avatars), chat: !!(FEAT && FEAT.chat), float: !!(FEAT && FEAT.float),
       audio: !!(FEAT && FEAT.audio), media: !!(FEAT && FEAT.media),
       files: !!(FEAT && FEAT.files), hdf5: !!(FEAT && FEAT.files && FEAT.hdf5), records: !!(FEAT && FEAT.records),
+      open: !!(FEAT && FEAT.open),
     });
     const send = (msg) => { if (port) apply(post, port, [msg]); };
     const onCancelledRelease = (ev) => {
@@ -1738,9 +1739,9 @@
         onChat(cb) { subs.chat.push(cb); },
       });
     }
-    // Records (Task #437): entries, replies and reactions the server keeps with this widget. Reads need nothing. Every
-    // write spends one real press: author code can neither forge a trusted event nor turn one click into many writes.
-    if (feat.records) {
+    // One real press buys one use: author code can neither forge a trusted event nor turn one click into many. Each caller
+    // counts its own, so a click on a link that also saves an open edit still does both.
+    const pressMeter = () => {
       let pressAt = 0, downAt = 0;
       const press = (ev) => {
         if (!ev || ev.isTrusted !== true) return;
@@ -1752,12 +1753,19 @@
       listen(window, 'pointerdown', press, true);
       listen(window, 'keydown', press, true);
       listen(window, 'click', press, true);
+      return () => {
+        if (!active() || !pressAt || nowMs() - pressAt > 5000) return false;
+        pressAt = 0;
+        return true;
+      };
+    };
+    // Records (Task #437): entries, replies and reactions the server keeps with this widget. Reads need nothing. Every
+    // write spends one real press.
+    if (feat.records) {
+      const spend = pressMeter();
       const ask = (op, args) => callMedia('lw:records', { op, args: args === undefined || args === null ? {} : args });   // waits for the start
       const write = (op, args) => {
-        if (!active() || !pressAt || nowMs() - pressAt > 5000) {
-          return promReject({ code: 'no_gesture', message: 'Each change needs its own click or key press.' });
-        }
-        pressAt = 0;
+        if (!spend()) return promReject({ code: 'no_gesture', message: 'Each change needs its own click or key press.' });
         return ask(op, args);
       };
       const withId = (id, args) => objAssign({}, args, { id });
@@ -1778,6 +1786,19 @@
         },
       });
       api.react = (id, value) => write('react', { id, value });
+    }
+    // Task #442: a press on a link takes the viewer to a message, or opens the widget it carries. It resolves to undefined
+    // before anything is looked up: the frame never hears whether the message exists or who may read it.
+    if (feat.open) {
+      const spend = pressMeter();
+      api.open = (target) => {
+        const t = target && typeof target === 'object' ? target : {}, message = t.message, chat = t.chat === true;
+        if (!isSafeInt(message) || message <= 0) {
+          return promReject({ code: 'bad_args', message: 'Pass { message: id } with a message number.' });
+        }
+        if (!spend()) return promReject({ code: 'no_gesture', message: 'Opening a message needs its own click or key press.' });
+        return call('lw:open', { message, chat });
+      };
     }
     // Host-managed P2P audio (asset IDs only; URLs, Blobs, WebRTC and cache stay in the parent board).
     if (feat.audio) {
@@ -5295,7 +5316,7 @@
       const nextH = bar.hidden ? 0 : bar.offsetHeight;
       if ((W.expanded || W.floating) && nextH !== prevH) fit(W);
     }
-    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W), records: recordsOn(W) }; }
+    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W), records: recordsOn(W), open: openOn(W) }; }
     // A frame only ever hears state for the bundle it runs: the newest such state, else the state it booted with.
     function frameState(W) {
       const s = W.state;
@@ -5559,6 +5580,42 @@
       } finally {
         W[slot] -= 1;
       }
+    }
+    // Task #442: LyraWidget.open, for this org's own widgets and never for a Guest. The answer goes out before the lookup.
+    function openOn(W) {
+      return !!(W && W.scope === 'local' && !W.remote && !isGuestAuthored(W) && !viewerIsGuest() && typeof host.jump === 'function');
+    }
+    function openCall(W, port, m) {
+      const fail = (code, message) => answer(W, port, m.id, false, { error: { code, message } });
+      if (!openOn(W)) return fail('not_allowed', 'This widget can’t open messages here.');
+      const id = posInt(m.message);
+      if (!id) return fail('bad_args', 'Pass { message: id } with a message number.');
+      if (W.minimized) return fail('minimized', 'Restore the widget to open messages.');
+      if (document.activeElement !== W.frame || !gesture()) return fail('no_gesture', 'Opening a message needs its own click or key press.');
+      if (!isWidgetConnected(W)) return fail('offline', 'Lyra is offline.');
+      const now = Date.now(), recent = W.openCalls = (W.openCalls || []).filter((t) => now - t < 10000);
+      if (recent.length >= 10) return fail('rate_limited', 'Too many links at once. Wait a few seconds.');
+      recent.push(now);
+      answer(W, port, m.id, true);
+      openTarget(W, id, m.chat === true).catch(() => {});
+    }
+    let openSeq = 0;                                 // the latest press wins over a slower lookup
+    async function openTarget(W, id, chat) {
+      const seq = ++openSeq, conv = currentConvId(), sess = curSessionGen(), acct = curAccountGen();
+      const here = () => cards.get(W.key) === W && !W.minimized;
+      if (!chat && id !== W.mid) {                   // a link to the widget itself shows it in its chat
+        const r = await openRuntime(id, { probe: true, isCancelled: () => seq !== openSeq, onChooserFreed: () => openTarget(W, id, false) });
+        if (r.ok) {
+          // Phones show one widget: the full view this press came from does not stay open underneath.
+          if (here() && W.expanded && host.isPhone()) collapseFull(W, false);
+          return;
+        }
+        if (r.chooser || r.reason === 'launching' || r.reason === 'cancelled') return;
+      }
+      // Not a widget that can open: show the message, unless the viewer has moved on. The board words its own errors.
+      if (seq !== openSeq || !here() || currentConvId() !== conv || curSessionGen() !== sess || curAccountGen() !== acct) return;
+      if (W.expanded) collapseFull(W, false);
+      await host.jump(id);
     }
     // A sandboxed frame cannot download, so the board writes the file.
     async function saveRecords(W) {
@@ -6205,6 +6262,8 @@
         chatList(W, m);
       } else if (m.type === 'lw:records') {
         recordsCall(W, m);
+      } else if (m.type === 'lw:open') {
+        openCall(W, port, m);
       } else if (m.type === 'lw:avatars') {
         if (faceSource(W)) faces(W, m); else answer(W, W.port, m.id, true, { result: {} });
       } else if (m.type === 'lw:audio-present' || m.type === 'lw:audio-play' || m.type === 'lw:audio-pause' || m.type === 'lw:audio-seek') {
@@ -9027,15 +9086,19 @@
         if (isPendingLive(prevTok)) return { ok: false, reason: 'launching', key: k };
         pendingLaunches.delete(k);
       }
-      if (reservedPersistentCount(k) >= persistentCap()) {
+      const noRoom = (title) => {
+        if (reservedPersistentCount(k) < persistentCap()) return null;
         openCloseChooser({
-          targetTitle: o.title || ('Widget #' + id),
+          targetTitle: title || ('Widget #' + id),
           triggerEl: o.triggerEl,
           onFreed: () => (typeof o.onChooserFreed === 'function' ? o.onChooserFreed() : openRuntime(isRemote ? k : id, o)),
           onCancel: typeof o.onChooserCancel === 'function' ? o.onChooserCancel : null,
         });
         return { ok: false, reason: 'capacity', chooser: true, key: k };
-      }
+      };
+      // A link may name a plain message, which needs no room: a probe asks only once it knows this is a widget.
+      const full = o.probe ? null : noRoom(o.title);
+      if (full) return full;
       const token = { isCancelled: cancelled, ended: false };
       const sess0 = curSessionGen(), stage0 = stageSessionGen, acct0 = curAccountGen();
       const staleLaunch = () => cancelled() || pendingLaunches.get(k) !== token || curSessionGen() !== sess0 ||
@@ -9050,7 +9113,8 @@
           if (token.ended) return { ok: false, reason: 'ended', key: k };
           if (staleLaunch()) return { ok: false, reason: 'cancelled', key: k };
           if (isRevokedError(e)) {
-            if (!isRemote) await purgeRevokedAudioCache(id);
+            // A link may name a plain message: there is no audio to forget, and the jump should not wait for that module.
+            if (!isRemote && !(o.probe && errorCode(e) === 'no_widget')) await purgeRevokedAudioCache(id);
             return { ok: false, reason: 'revoked', code: errorCode(e), status: e && e.status, key: k };
           }
           if (isRemote && (e && (e.status === 401 || errorCode(e) === 'session_changed'))) {
@@ -9097,6 +9161,8 @@
           const chooser = !raced.staged && reservedPersistentCount(k) >= persistentCap();
           return { ok: !!raced.staged, promoted: !!raced.staged, chooser, key: k };
         }
+        const lateFull = o.probe ? noRoom(st.display_name || st.custom_name || st.title) : null;
+        if (lateFull) return lateFull;
         if (raced) teardown(raced, false);
         while (visibleStagedCards().length >= visibleCap()) {
           const victim = lruVisibleStaged(null);

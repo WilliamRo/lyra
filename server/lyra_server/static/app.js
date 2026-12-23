@@ -8737,14 +8737,18 @@ function focusQuestionCard(msgId, cardIndex, opts) {
   node.focus({ preventScroll: true });
 }
 
+function showThread() {
+  setTab('chats');
+  if (!mqWide.matches && S.view.mobileChatView !== 'thread') { S.view.mobileChatView = 'thread'; saveView(); renderTabs(); }
+}
+
 async function jumpToQuestion(q) {
   if (!q) return;
   const key = B.questionKey(q);
   S.needsKey = key;
   S.currentQuestionKey = key;
   if (!isGuest()) renderNeeds();
-  setTab('chats');
-  if (!mqWide.matches && S.view.mobileChatView !== 'thread') { S.view.mobileChatView = 'thread'; saveView(); renderTabs(); }
+  showThread();
   await jumpToMessage(q.message_id, { convId: q.conversation_id, cardIndex: q.card_index });
 }
 
@@ -8773,6 +8777,7 @@ async function jumpToMessage(targetId, opts) {
     if (seq !== S.jump.seq) return;
     plan = B.jumpPlan(id, ids(), here(), known);
   }
+  if (plan !== 'open' && !threadVisible()) { showThread(); if (!mqWide.matches) $('conv-back').focus({ preventScroll: true }); }
   const curConv = here();
   const hitRun = (curConv != null && (known === curConv || plan === 'scroll')) ? findRunForMsgId(id, curConv) : null;
   if (hitRun) {
@@ -14831,8 +14836,7 @@ document.addEventListener('keydown', (ev) => {
     toggleSidebar();
   } else if (S.conv?.id != null && (key === 'f' || key === 'F' || ((key === 'w' || key === 'W') && !ev.shiftKey && !ev.isComposing && (!$('ext-thread-view') || $('ext-thread-view').hidden) && !ev.target.closest('[role="menu"],[role="listbox"],[role="combobox"]')))) {
     ev.preventDefault();
-    setTab('chats');
-    if (!mqWide.matches && S.view.mobileChatView !== 'thread') { S.view.mobileChatView = 'thread'; saveView(); renderTabs(); }
+    showThread();
     if (key === 'f' || key === 'F') openThreadSearch();
     else {
       const anchor = visHdrBtn('.conv-widgets-btn, .conv-face-btn, .task-badge-btn, .conv-overflow-btn') || { x: 24, y: 96 };
