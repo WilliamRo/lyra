@@ -1096,9 +1096,9 @@ function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return
 // Task #246: keyed reconciliation for the sidebar lists (agents, Needs you, conversations). A re-render still
 // builds fresh nodes with h(); reconcile() keeps every live node whose rendering is unchanged, so focus, hover,
 // tooltips and scroll position survive SSE ticks and nothing is rebuilt when nothing changed.
-// - Leaves are nodes with h() handlers (_on), a datum (_d, keyed by _k) or an explicit _leaf mark: a live leaf is kept only when its
-//   markup is identical, and then its datum object is refreshed in place, so the kept handlers (closures over
-//   that object) read the current data instead of a stale snapshot. A changed leaf is replaced whole.
+// - Leaves are nodes with h() handlers (_on), a datum (_d, keyed by _k) or an explicit _leaf mark. A live leaf is kept
+//   only when its markup is identical, together with its old handlers: they must read whatever can change from _d,
+//   which is refreshed in place, or look it up when they run. A changed leaf is replaced whole.
 // - Containers are kept: their attributes are synced and their children reconciled, by _k where set and
 //   otherwise by position among siblings of the same tag and base class.
 const RK_SKIP = 'aria-describedby';                  // tooltip.js marks the hovered anchor; it is not rendering
@@ -6104,8 +6104,8 @@ function renderNeeds() {
               h('span', { class: 'needs-name', text: s ? `${id}: ${s.title}` : conv ? convTitle(conv) : 'Message ' + id }),
               h('span', { class: 'needs-why', text: s ? 'Lyra stopped nudging' : 'May need your reply · ' + id })),
             s ? agoNode(s.watchdog.tripped_at) : null),
-          h('button', { type: 'button', class: 'quiet ctl-face', 'aria-label': 'Dismiss reminder for ' + id,
-            onclick: () => s ? MOD.lazy.load('task-watchdog').then(() => LyraTaskWatchdog.dismiss(s)) : dismissPolicyWait(entry.c.message_id) }, 'Dismiss'));
+          h('button', { type: 'button', class: 'quiet ctl-face', 'aria-label': 'Dismiss reminder for ' + id, _d: entry,
+            onclick: () => s ? MOD.lazy.load('task-watchdog').then(() => LyraTaskWatchdog.dismiss(entry.s)) : dismissPolicyWait(entry.c.message_id) }, 'Dismiss'));
         waitRow._k = 'w:' + entry.key;
         frag.append(waitRow);
       } else if (entry.kind === 'comment') {
@@ -7032,14 +7032,14 @@ function convRow(c, opts) {
   const quietLabel = quietGroup ? c.unread_count + (c.unread_count === 1 ? ' new message' : ' new messages') + ', none mention you' : (quiet ? 'New quiet updates' : '');
   const dm = c.kind === 'owner_agent' || humanDm || (c.kind === 'agent_guest' && !audit);
   const menu = ctx ? !!ctx.canContextMenu : (group || (!isGuest() && (dm || (audit && canUseChatTabs()))));
-  const canNewTab = ctx ? !!ctx.canNewTab : canUseChatTabs();
+  const canNewTab = () => ctx ? ctx.canNewTab : canUseChatTabs();
   const canPin = ctx ? !!ctx.canPin : !isGuest();
   const members = groupMembersCount(c);
   const titleText = convTitle(c, ctx);
   const main = h('button', { type: 'button', class: 'conv-main', 'aria-current': active ? 'true' : null,
     'aria-haspopup': menu ? 'menu' : null,
     onclick: (ev) => {
-      if (canNewTab && (ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey) {
+      if (canNewTab() && (ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey) {
         ev.preventDefault();
         openConvInNewTab(c.id, { background: true });
         return;
@@ -7097,7 +7097,7 @@ function convRow(c, opts) {
     'aria-label': (c.pinned ? 'Unpin ' : 'Pin ') + titleText, 'data-tip': c.pinned ? 'Unpin conversation' : 'Pin conversation',
     onclick: (ev) => { ev.stopPropagation(); togglePin(c); } }, icon('pin', 16));
   B.bindMiddleClick(main, () => {
-    if (canNewTab) openConvInNewTab(c.id, { background: true });
+    if (canNewTab()) openConvInNewTab(c.id, { background: true });
     else if (node) toggle(node.project.id);
   });
   const row = h('div', { class: 'conv-row' + (active ? ' active' : '') + (unread ? ' unread' : '') + (consul ? ' is-consul' : '')
@@ -7265,6 +7265,7 @@ function projectBranch(node, ctx) {
   const kids = h('div', { class: 'conv-kids', id: branchKidsId(node, ctx), 'data-org-id': ctx ? String(ctx.orgId) : null,
     'data-task-project': project.id, role: 'group', 'aria-label': node.taskOnly ? name : `Task chats in ${name}` },
     node.tasks.map(t => convRow(t, { child: true, ctx })));
+  kids._k = kids.id;                              // reconcile(): key
   if (node.taskPages > 1) {
     const go = page => {
       if (ctx?.onTaskPage) {
@@ -7325,15 +7326,15 @@ function toggleConvGroup(id) {
 const mqFineDesktop = matchMedia('(hover: hover) and (pointer: fine)');
 
 function pager(page, pages, label, go) {
-  const fine = mqFineDesktop.matches;
+  const fine = mqFineDesktop.matches, _d = { page, go };   // reconcile(): live datum
   return h('span', { class: 'pager', role: 'group', 'aria-label': label },
     h('button', { type: 'button', class: 'pager-btn ctl-face is-icon', 'data-pager-dir': 'prev', 'aria-label': 'Previous page',
-      'data-tip': fine ? 'Previous page (A)' : null, disabled: page <= 1,
-      onclick: (ev) => { ev.stopPropagation(); go(page - 1); } }, icon('back', 14)),
+      'data-tip': fine ? 'Previous page (A)' : null, disabled: page <= 1, _d,
+      onclick: (ev) => { ev.stopPropagation(); _d.go(_d.page - 1); } }, icon('back', 14)),
     h('span', { class: 'pager-pos tnum', 'aria-live': 'polite', text: `${page}/${pages}` }),
     h('button', { type: 'button', class: 'pager-btn ctl-face is-icon', 'data-pager-dir': 'next', 'aria-label': 'Next page',
-      'data-tip': fine ? 'Next page (D)' : null, disabled: page >= pages,
-      onclick: (ev) => { ev.stopPropagation(); go(page + 1); } }, icon('chevron', 14)));
+      'data-tip': fine ? 'Next page (D)' : null, disabled: page >= pages, _d,
+      onclick: (ev) => { ev.stopPropagation(); _d.go(_d.page + 1); } }, icon('chevron', 14)));
 }
 
 function listPagerFor(page, pages, total, pageSize, label, go, opts) {
@@ -7391,12 +7392,6 @@ function renderConvList(pagerFocus) {
     dm: dmTotal + archCount('dm'),
     group: g.groupAll.length + archCount('group'),
     team: g.teamAll.length + archCount('team'),
-  };
-  const onLastPage = {
-    pinned: S.pinnedPage >= (g.pinnedPages || 1),
-    dm: S.dmPage >= (g.dmPages || 1),
-    group: g.groupPage >= (g.groupPages || 1),
-    team: g.page >= (g.pages || 1),
   };
   const paging = {
     pinned: g.pinnedPages > 1 ? listPagerFor(S.pinnedPage, g.pinnedPages, pinnedTotal, B.LIST_PAGE_SIZE, 'Pinned pages',
@@ -7891,6 +7886,7 @@ $('messages').addEventListener('click', (ev) => {
 });
 
 async function togglePin(c) {
+  c = S.convs.find((x) => x.id === c.id) || c;   // current, not the row's
   const was = !!c.pinned;
   c.pinned = !was;                    // optimistic
   c.pinned_at = was ? null : now();

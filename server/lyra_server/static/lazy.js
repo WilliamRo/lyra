@@ -10,7 +10,7 @@
     "agent-memory.js": "268cc770",
     "agent-menu.js": "f8aaed63",
     "app.css": "203b02a1",
-    "app.js": "f7f11212",
+    "app.js": "af075de1",
     "atrium.css": "c2191a54",
     "atrium.js": "f8394df6",
     "avatar-editor.css": "5cc263a4",
