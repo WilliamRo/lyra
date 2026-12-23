@@ -2547,28 +2547,30 @@ class ClaudeSession:
                 self._usage_coordinator.record_poll_error(expected_identity, lease, interval=self.quota_interval_seconds)
                 return
 
-            entries = {
-                name: ClaudeWindowEntry(row, mono_now, wall_now, reset_ts, source="poll")
-                for name, row, reset_ts in parsed
-            }
-            self._rate_limit_windows = dict(entries)
-            self._quota_identity = expected_identity
-            poll_started_mono = self._usage_coordinator.clock() if poll_started[0] is None else poll_started[0]
-            self._usage_coordinator.record_poll_success(
-                expected_identity,
-                lease,
-                entries,
-                poll_started_mono=poll_started_mono,
-                interval=self.quota_interval_seconds,
-                profile_key=self._profile_key(),
-            )
-            self.sample = self._usage_coordinator.sample_for(expected_identity, profile_key=self._profile_key())
+            started = mono_now if poll_started[0] is None else poll_started[0]
+            self._record_usage_poll(expected_identity, lease, payload, parsed, started, mono_now, wall_now)
         finally:
             self._usage_coordinator.release_poll(expected_identity, lease)
             if self._usage_task is current_task:
                 self._usage_task = None
                 if self._usage_lease is lease:
                     self._usage_lease = None
+
+    def _record_usage_poll(self, identity, lease, payload, parsed, started, mono_now, wall_now):
+        entries = {
+            name: ClaudeWindowEntry(row, mono_now, wall_now, reset_ts, source="poll")
+            for name, row, reset_ts in parsed
+        }
+        # A successful parse skips a non-null primary row only if its reset has passed.
+        expired = {name for key, name in CLAUDE_USAGE_WINDOWS
+                   if payload["rate_limits"].get(key) is not None and name not in entries}
+        profile_key = self._profile_key()
+        self._quota_identity = identity
+        self._rate_limit_windows = self._usage_coordinator.record_poll_success(
+            identity, lease, entries, poll_started_mono=started, interval=self.quota_interval_seconds,
+            profile_key=profile_key, expired=expired,
+        )
+        self.sample = self._usage_coordinator.sample_for(identity, profile_key=profile_key)
 
     def schedule_usage_refresh(self, *, current_identity=_UNSET):
         if self.auth_mode == "api_key":
@@ -2643,25 +2645,11 @@ class ClaudeSession:
             raise ValueError("invalid_usage_payload")
         if not expected_identity:
             return Sample([dict(row) for _, row, _ in parsed], mono_now, wall_now, None)
-        entries = {
-            name: ClaudeWindowEntry(row, mono_now, wall_now, reset_ts, source="poll")
-            for name, row, reset_ts in parsed
-        }
-        self._rate_limit_windows = dict(entries)
-        self._quota_identity = expected_identity
-        self._usage_coordinator.record_poll_success(
-            expected_identity,
-            _UsageLease(conn),
-            entries,
-            poll_started_mono=poll_started_mono,
-            interval=self.quota_interval_seconds,
-            profile_key=self._profile_key(),
-        )
-        sample = self._usage_coordinator.sample_for(expected_identity, profile_key=self._profile_key())
-        self.sample = sample
-        if sample is None:
+        self._record_usage_poll(expected_identity, _UsageLease(conn), payload, parsed,
+                                poll_started_mono, mono_now, wall_now)
+        if self.sample is None:
             raise ValueError("invalid_usage_payload")
-        return sample
+        return self.sample
 
     async def usage_for_checkin(self):
         if self.auth_mode == "api_key":

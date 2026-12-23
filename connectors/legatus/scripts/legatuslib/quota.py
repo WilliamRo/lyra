@@ -242,7 +242,8 @@ def _parse_reset_timestamp(raw):
     return parse_iso_epoch_seconds(cleaned)
 
 
-CLAUDE_WINDOW_ORDER = ("5-hour window", "Weekly window", "Overage", "Claude window")
+CLAUDE_PRIMARY_WINDOWS = ("5-hour window", "Weekly window")
+CLAUDE_WINDOW_ORDER = CLAUDE_PRIMARY_WINDOWS + ("Overage", "Claude window")
 CLAUDE_MIN_INTERVAL = 300
 CLAUDE_MAX_BACKOFF = 3600
 
@@ -327,6 +328,17 @@ class ClaudeUsageCoordinator:
             now = self.clock()
             if (state.last_poll_ok_at is not None or state.consecutive_errors > 0 or state.next_poll_at > 0.0) and now < state.next_poll_at:
                 return False
+            # Only RPC reservations and backoff set a hard deadline. Recheck in-band
+            # coverage here: a reset can invalidate a previously complete pair.
+            wall_now = self.wall()
+            interval = max(CLAUDE_MIN_INTERVAL, int(interval))
+            if all(
+                (entry := state.windows.get(name)) is not None
+                and self._entry_live(entry, now, wall_now)
+                and now - entry.measured < interval
+                for name in CLAUDE_PRIMARY_WINDOWS
+            ):
+                return False
             state.in_flight_owner = owner
             return True
 
@@ -349,7 +361,8 @@ class ClaudeUsageCoordinator:
             if state is not None and state.in_flight_owner is owner:
                 state.in_flight_owner = None
 
-    def record_poll_success(self, account_id, owner, entries_by_name, *, poll_started_mono, interval, profile_key=None):
+    def record_poll_success(self, account_id, owner, entries_by_name, *, poll_started_mono, interval,
+                            profile_key=None, expired=()):
         if not account_id:
             return
         with self.lock:
@@ -361,11 +374,11 @@ class ClaudeUsageCoordinator:
             wall_now = self.wall()
             merged = dict(entries_by_name)
             for name, existing in state.windows.items():
-                if (
-                    existing.source == "in_band"
-                    and existing.measured > poll_started_mono
-                    and self._entry_live(existing, mono_now, wall_now)
-                ):
+                newer = existing.source == "in_band" and existing.measured > poll_started_mono
+                # An omitted main window is not a reset. Keep its original clocks
+                # so even repeated partial successes cannot renew its lifetime.
+                omitted = name in CLAUDE_PRIMARY_WINDOWS and name not in entries_by_name and name not in expired
+                if (newer or omitted) and self._entry_live(existing, mono_now, wall_now):
                     merged[name] = existing
             state.windows = merged
             state.revision += 1
@@ -373,6 +386,7 @@ class ClaudeUsageCoordinator:
             state.last_poll_ok_at = mono_now
             eff = max(CLAUDE_MIN_INTERVAL, int(interval))
             state.next_poll_at = max(state.next_poll_at, mono_now + eff)
+            return dict(merged)
 
     def record_poll_error(self, account_id, owner, *, interval):
         if not account_id:
@@ -396,15 +410,6 @@ class ClaudeUsageCoordinator:
             self._ensure_profile(profile_key, account_key, state)
             state.windows[name] = entry
             state.revision += 1
-            w5 = state.windows.get("5-hour window")
-            w7 = state.windows.get("Weekly window")
-            if w5 is not None and w7 is not None:
-                mono_now = self.clock()
-                wall_now = self.wall()
-                if self._entry_live(w5, mono_now, wall_now) and self._entry_live(w7, mono_now, wall_now):
-                    eff = max(CLAUDE_MIN_INTERVAL, int(interval))
-                    target = min(w5.measured, w7.measured) + eff
-                    state.next_poll_at = max(state.next_poll_at, target)
 
     def sample_for(self, account_id, *, profile_key=None):
         if not account_id:

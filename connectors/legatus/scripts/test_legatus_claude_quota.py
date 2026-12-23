@@ -343,6 +343,115 @@ class WindowMergeExpiryAndPoolTests(Isolated, unittest.IsolatedAsyncioTestCase):
         finally:
             await ad.close()
 
+    async def test_partial_poll_and_short_warnings_keep_weekly_until_due_refresh(self):
+        def response(pct, weekly=None):
+            limits = {"five_hour": {"utilization": pct}}
+            if weekly is not None:
+                limits["seven_day"] = {"utilization": weekly, "resets_at": _iso_after(86400, base=self.now_wall)}
+            return {"payload": {"rate_limits_available": True, "rate_limits": limits}}
+
+        ad = self._adapter(script={"trace_file": str(self.trace), "get_usage_responses": [
+            response(80, 31), response(93), response(99, 37),
+        ]})
+        try:
+            with _isolated_managed_check():
+                await ad.open([str(self.wrapper)], log_path=None, profile_dir=self.profile)
+            await ad.usage_for_checkin()
+            await _wait_usage_done(ad)
+            first = ad.rate_limits_usage()
+            for dt, used in ((300, 91), (299, 98)):
+                self.now_mono += dt
+                self.now_wall += dt
+                ad._on_frame(ad.connection, {"type": "rate_limit_event", "rate_limit_info": {
+                    "rateLimitType": "five_hour", "utilization": used / 100,
+                }})
+                await ad.usage_for_checkin()
+                await _wait_usage_done(ad)
+                sample = ad.rate_limits_usage()
+                self.assertEqual([m["used_pct"] for m in sample.metrics], [93 if dt == 300 else 98, 31])
+                self.assertEqual(sample.metrics[1], first.metrics[1])
+                self.assertEqual(len(_usage_calls(self.trace)), 2)
+            # Partial polls and repeated warnings cannot renew the missing measurement.
+            self.now_mono += 1
+            self.now_wall += 1
+            due = await ad.usage_for_checkin()
+            self.assertEqual([m["name"] for m in due.metrics], ["5-hour window"])
+            await _wait_usage_done(ad)
+            self.assertEqual(len(_usage_calls(self.trace)), 3)
+            self.assertEqual([m["used_pct"] for m in ad.rate_limits_usage().metrics], [99, 37])
+        finally:
+            await ad.close()
+
+    async def test_weekly_reset_releases_only_in_band_suppression(self):
+        ad = self._adapter(script={"trace_file": str(self.trace), "payload": {
+            "rate_limits_available": True, "rate_limits": {"seven_day": {"utilization": 2}},
+        }})
+        try:
+            with _isolated_managed_check():
+                await ad.open([str(self.wrapper)], log_path=None, profile_dir=self.profile)
+            for key, seconds in (("seven_day", 20), ("five_hour", 1800)):
+                ad._on_frame(ad.connection, {"type": "rate_limit_event", "rate_limit_info": {
+                    "rateLimitType": key, "utilization": 0.97, "resetsAt": int(self.now_wall + seconds),
+                }})
+            await ad.usage_for_checkin()
+            self.assertIsNone(ad._usage_task)
+            self.now_wall += 20
+            self.now_mono += 20
+            ad._on_frame(ad.connection, {"type": "rate_limit_event", "rate_limit_info": {
+                "rateLimitType": "five_hour", "utilization": 0.99,
+            }})
+            self.assertEqual(len((await ad.usage_for_checkin()).metrics), 1)
+            await _wait_usage_done(ad)
+            self.assertEqual(len(_usage_calls(self.trace)), 1)
+            self.assertEqual([m["used_pct"] for m in ad.rate_limits_usage().metrics], [99, 2])
+            await ad.usage_for_checkin()
+            self.assertIsNone(ad._usage_task)
+        finally:
+            await ad.close()
+
+    async def test_explicit_expired_poll_row_evicts_weekly_even_with_cached_future_reset(self):
+        ad = self._adapter(script={"payload": {"rate_limits_available": True, "rate_limits": {
+            "five_hour": {"utilization": 95},
+            "seven_day": {"utilization": 38, "resets_at": _iso_after(-1, base=self.now_wall)},
+        }}})
+        try:
+            with _isolated_managed_check():
+                await ad.open([str(self.wrapper)], log_path=None, profile_dir=self.profile)
+            ad._on_frame(ad.connection, {"type": "rate_limit_event", "rate_limit_info": {
+                "rateLimitType": "seven_day", "utilization": 0.38, "resetsAt": int(self.now_wall + 1000),
+            }})
+            sample = await ad.poll_usage_once()
+            self.assertEqual([m["name"] for m in sample.metrics], ["5-hour window"])
+            self.assertNotIn("Weekly window", ad._rate_limit_windows)
+            self.assertEqual(ad.rate_limits_usage().metrics, sample.metrics)
+        finally:
+            await ad.close()
+
+    def test_stale_weekly_stops_suppressing_without_shortening_backoff(self):
+        coord = self.cache.claude_usage
+        owner = object()
+
+        def event(name):
+            entry = quota.ClaudeWindowEntry({"name": name, "used_pct": 96}, self.now_mono, self.now_wall)
+            coord.record_in_band("account", name, entry, interval=900)
+
+        event("Weekly window")
+        event("5-hour window")
+        self.now_mono += quota.MAX_AGE - 1
+        event("5-hour window")
+        self.assertFalse(coord.try_begin_poll("account", owner, 900))
+        self.now_mono += 1
+        self.assertTrue(coord.try_begin_poll("account", owner, 900))
+        self.assertFalse(coord.try_begin_poll("account", object(), 900))
+        coord.reserve_poll("account", owner, interval=900)
+        delay = coord.record_poll_error("account", owner, interval=900)
+        self.now_mono += delay - 1
+        event("5-hour window")
+        self.assertFalse(coord.try_begin_poll("account", owner, 900))
+        self.now_mono += 1
+        self.assertTrue(coord.try_begin_poll("account", owner, 900))
+        coord.release_poll("account", owner)
+
     async def test_per_window_expiry_and_pool_period_ended_drop(self):
         ad = self._adapter()
         try:
