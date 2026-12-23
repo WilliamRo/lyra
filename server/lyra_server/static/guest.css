@@ -23,8 +23,10 @@
 .grant-table thead th:last-child { text-align: right; }
 .grant-table tr.grant-project-row,
 .grant-table tr.grant-task-row { display: grid; grid-template-columns: minmax(8rem, 1fr) minmax(0, auto); align-items: center; }
-.grant-table tr.grant-project-row:has(.grant-agents[open]),
-.grant-table tr.grant-task-row:has(.grant-agents[open]) { align-items: start; }
+/* A row with an agent list holds one more button: its controls wrap to a second line before the name is squeezed. */
+.grant-table tr.grant-project-row:where(:has(.grant-agents)) { grid-template-columns: minmax(13rem, 1fr) minmax(0, auto); align-items: start; }
+.grant-table tr.grant-task-row:where(:has(.grant-agents)) { grid-template-columns: minmax(16rem, 1fr) minmax(0, auto); align-items: start; }
+.grant-table tr:where(:has(.grant-agents)) .grant-meta { padding-block: 6px; }
 .grant-table tr.grant-project-row > td,
 .grant-table tr.grant-task-row > td { display: block; min-width: 0; }
 .grant-table tr.grant-empty-row,
@@ -41,8 +43,22 @@
 .grant-picker .grant-toggle::after { content: ""; width: .45rem; height: .45rem; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(-45deg); transition: transform .12s ease; }
 .grant-picker .grant-toggle[aria-expanded=true]::after { transform: rotate(45deg); }
 .grant-picker label.grant-check { display: flex; align-items: center; gap: .5rem; min-height: 40px; margin: 0; padding: .25rem .4rem .25rem 0; cursor: pointer; min-width: 0; flex: 1; overflow-wrap: anywhere; }
-.grant-picker input[type=checkbox],
-.grant-picker label.grant-check input[type=checkbox] { box-sizing: border-box; flex: none; margin: 0; padding: 0; width: 18px; height: 18px; min-width: 18px; min-height: 0; accent-color: var(--accent); border-radius: 4px; }
+/* Task #445: one checkbox for projects, tasks and agents. Its edge is a muted mix: --line-strong is under 3:1 here. */
+.grant-picker input[type=checkbox]:not(.guest-switch) { appearance: none; -webkit-appearance: none; box-sizing: border-box; flex: none; display: grid; place-items: center;
+  width: 16px; height: 16px; min-width: 16px; min-height: 0; margin: 0; padding: 0; border: 1px solid color-mix(in srgb, var(--muted) 75%, var(--card));
+  border-radius: 4px; background: var(--card); box-shadow: none; cursor: pointer; transition: background-color .12s ease-out, border-color .12s ease-out; }
+.grant-picker input[type=checkbox]:not(.guest-switch)::before { content: ""; box-sizing: border-box; width: 5px; height: 9px; margin-top: -2px;
+  border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); opacity: 0; }
+.grant-picker label:hover > input[type=checkbox]:not(.guest-switch, :checked, :disabled) { border-color: var(--text); }
+.grant-picker input[type=checkbox]:not(.guest-switch):checked { background: var(--btn-solid-bg); border-color: color-mix(in srgb, var(--accent) 45%, var(--btn-solid-bg)); }
+.grant-picker input[type=checkbox]:not(.guest-switch):checked::before { opacity: 1; }
+.grant-picker input[type=checkbox]:not(.guest-switch):disabled { cursor: default; border-color: color-mix(in srgb, var(--muted) 45%, var(--card)); }
+.grant-picker input[type=checkbox]:not(.guest-switch):disabled:checked { background: color-mix(in srgb, var(--muted) 65%, var(--card)); border-color: transparent; }
+.grant-picker input[type=checkbox]:not(.guest-switch):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+@media (forced-colors: active) {
+  .grant-picker input[type=checkbox]:not(.guest-switch) { appearance: auto; -webkit-appearance: auto; }
+  .grant-picker input[type=checkbox]:not(.guest-switch)::before { content: none; }
+}
 .grant-project-name { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .grant-task-row { border-bottom: 1px solid var(--line); background: var(--bg); }
 .grant-task-row.is-covered { background: color-mix(in srgb, var(--accent) 6%, var(--bg)); }
@@ -51,10 +67,11 @@
 .grant-task-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .grant-task-row.is-done .grant-task-title { color: var(--muted); }
 .grant-meta { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .35rem .55rem; padding: .25rem .55rem .25rem .25rem; min-width: 0; }
-.grant-meta:has(.grant-agents[open]) { align-items: flex-start; padding-top: 6px; }
-.grant-meta:has(.grant-agents[open]) .grant-badge { margin-top: 4px; }
 .grant-badge, .grant-status, .grant-covered { display: inline-block; flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .72rem; line-height: 1.25; padding: .15rem .45rem; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); background: var(--card); font-variant-numeric: tabular-nums; }
-.grant-badge.is-all, .grant-covered { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+/* A count, not a control: no outline, so it does not read as one more button in the row. */
+.grant-badge { border-color: transparent; background: transparent; }
+.grant-badge.is-all { color: var(--text); }
+.grant-covered { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .grant-status.is-in_progress, .grant-status.is-in_review { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
 .grant-status.is-blocked { color: var(--bad, #c92a2a); border-color: color-mix(in srgb, var(--bad, #c92a2a) 40%, var(--line)); }
 .grant-table td.grant-empty-row, .grant-empty-row td { padding: 1rem; text-align: center; color: var(--muted); }
@@ -315,43 +332,61 @@ html[data-kb-fit] .guest-date-grid { flex: 0 0 auto; overflow: visible; }
 }
 
 /* Task #365: per-project and per-task wake, the invite's live-widget switch, the effective summary. */
-.grant-wake { display: inline-flex; flex-direction: column; align-items: flex-end; gap: .2rem; max-width: 100%; min-width: 0; }
+.grant-wake { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: inherit; gap: .35rem; max-width: 100%; min-width: 0; }
 .grant-wake-select { font-size: .76rem; min-height: 28px; padding: .1rem .35rem; max-width: 13rem; }
-.grant-agents { max-width: 15rem; font-size: .74rem; }
-.grant-agents[open] { width: max-content; min-width: 11rem; max-width: 15rem; }
-.grant-agents-sum { cursor: pointer; color: var(--accent); text-align: right; list-style-position: inside; }
-.grant-agents-list { display: grid; gap: .15rem; margin-top: .25rem; padding: .35rem .45rem; border: 1px solid var(--line);
-  border-radius: 8px; background: var(--card); max-height: 12rem; overflow: auto; text-align: left; }
-.grant-agents-list .grant-check { display: flex; align-items: center; gap: .35rem; min-width: 0; }
-.grant-agents-list .grant-check span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Task #445: a dropdown button beside the wake menu. Its width is fixed, so a changing count never moves the row. */
+.grant-agents { flex: none; max-width: 100%; }
+.grant-agents-sum { display: inline-flex; align-items: center; justify-content: space-between; gap: .4rem; box-sizing: border-box; width: 6.5rem; max-width: 100%; height: 28px; padding: 0 .5rem;
+  --ctl-bg: transparent; --ctl-bd: var(--line-strong); border: 1px solid var(--ctl-host-bd, var(--ctl-bd)); border-radius: var(--r-ctl); background: var(--ctl-host-bg, var(--ctl-bg));
+  color: var(--muted); font-size: .76rem; white-space: nowrap; list-style: none; cursor: pointer; user-select: none; }
+.grant-agents-sum::-webkit-details-marker { display: none; }
+.grant-agents-sum::after { content: ""; flex: none; width: 6px; height: 6px; margin: -3px 2px 0 0; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); transition: transform .12s ease; }
+.grant-agents[open] > .grant-agents-sum::after { transform: translateY(3px) rotate(225deg); }
+.grant-agents-sum:hover { --ctl-bg: var(--hover); color: var(--text); }
+.grant-agents-sum.has-agents { --ctl-bg: color-mix(in srgb, var(--accent) 10%, var(--card)); --ctl-bd: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent); font-weight: 500; }
+.grant-agents-sum.has-agents:hover { --ctl-bg: color-mix(in srgb, var(--accent) 16%, var(--card)); }
+.grant-agents[open] > .grant-agents-sum { --ctl-bd: var(--accent); }
+.grant-agents-pop { display: flex; flex-direction: column; box-sizing: border-box; margin-top: .25rem; border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--card); color: var(--text); font-size: .82rem; text-align: left; overflow: hidden; }
+.grant-agents-pop:focus { outline: none; }
+.grant-agents-pop[popover] { position: fixed; inset: auto; width: 264px; max-width: calc(100vw - 16px); height: auto; margin: 0; padding: 0;
+  border-color: var(--line-strong); border-radius: var(--r-card); background: var(--raised); box-shadow: var(--shadow-float); }
+.grant-agents-pop[popover]:not(:popover-open) { display: none; }
+.grant-agents-head { flex: none; display: flex; align-items: center; gap: .15rem; padding: .3rem .3rem .3rem .7rem; }
+.grant-agents-count { flex: 1; min-width: 0; color: var(--muted); font-size: .76rem; }
+.grant-agents-act { flex: none; min-height: 28px; padding: 0 .55rem; --ctl-bg: transparent; background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--accent); font-size: .78rem; font-weight: 500; }
+.grant-agents-act:hover { --ctl-bg: var(--hover); }
+.grant-agents-act:focus-visible { outline-offset: -2px; }
+.grant-agents-pop > .grant-agents-filter { flex: none; box-sizing: border-box; width: auto; height: 30px; min-height: 30px; margin: 0 .4rem .35rem; padding: 0 .55rem; font-size: .8rem; }
+.grant-agents-list { flex: 0 1 auto; min-height: 0; max-height: 240px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; box-sizing: border-box; display: grid; gap: 1px; align-content: start; padding: 4px; border-top: 1px solid var(--line); }
+.grant-picker .grant-agents-list label.grant-check { gap: .5rem; min-height: 30px; padding: 0 6px; border-radius: 6px; }
+.grant-picker .grant-agents-list label.grant-check:has(:checked) { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.grant-picker .grant-agents-list label.grant-check:hover { background: var(--hover); }
+.grant-picker .grant-agents-list label.grant-check:has(:checked):hover { background: color-mix(in srgb, var(--accent) 15%, transparent); }
+.grant-picker .grant-agents-list input[type=checkbox]:focus-visible { outline-offset: 1px; }
+.grant-agent-name { min-width: 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.grant-agents-none { display: block; padding: .5rem 6px; font-size: .8rem; }
 .guest-live-check { display: inline-flex; align-items: center; gap: .4rem; margin: .1rem 0 .5rem; font-size: .86rem; }
 .guest-live-reason { font-size: .78rem; }
 .guest-effective-list { margin: 0; padding-left: 1.1rem; display: grid; gap: .15rem; }
 /* Task #366: widget edit scope beside the wake control (a project checkbox, a task select). */
+.grant-tail { display: inline-flex; align-items: center; gap: .35rem .55rem; max-width: 100%; min-width: 0; }
 .grant-edit { display: inline-flex; align-items: center; justify-content: flex-end; max-width: 100%; min-width: 0; }
 .grant-wake .lyra-select .select-trigger,
 .grant-edit .lyra-select .select-trigger { height: 28px; min-height: 28px; font-size: .76rem; padding: 0 .5rem; gap: .35rem; width: auto; max-width: 100%; }
-.grant-picker .grant-edit .grant-edit-check { display: inline-flex; align-items: center; gap: .3rem; min-height: 28px; padding: 0; flex: 0 0 auto; white-space: nowrap; font-size: .74rem; color: var(--muted); cursor: pointer; }
+.grant-picker .grant-edit .grant-edit-check { display: inline-flex; align-items: center; gap: .4rem; min-height: 28px; padding: 0; flex: 0 0 auto; white-space: nowrap; font-size: .76rem; color: var(--muted); cursor: pointer; }
+.grant-picker .grant-edit .grant-edit-check:is(:hover, :has(:checked)) { color: var(--text); }
 .grant-edit-select { font-size: .76rem; min-height: 28px; padding: .1rem .35rem; max-width: 13rem; }
 .guest-token-edit { margin-top: .35rem; }
 @container (max-width: 520px) {
   .grant-table tr.grant-project-row.is-selected { grid-template-columns: minmax(0, 1fr); }
   .grant-table tr.grant-project-row.is-selected .grant-project-name { white-space: normal; overflow-wrap: anywhere; }
   .grant-table tr.grant-project-row.is-selected .grant-meta { justify-content: flex-start; padding: 0 .55rem .45rem 2.75rem; }
-  .grant-table tr.grant-project-row.is-selected .grant-wake { align-items: flex-start; }
-  .grant-table tr.grant-project-row.is-selected .grant-agents,
-  .grant-table tr.grant-project-row.is-selected .grant-agents[open] { width: 100%; min-width: 0; max-width: 100%; }
-  .grant-table tr.grant-project-row.is-selected .grant-agents-sum { justify-content: flex-start; text-align: left; }
 }
 @container (max-width: 565px) {
   .grant-table tr.grant-task-row { grid-template-columns: minmax(0, 1fr); }
   .grant-table tr.grant-task-row .grant-task-title { white-space: normal; overflow-wrap: anywhere; }
   .grant-table td.grant-task-cell { padding: 0 .45rem 0 2.1rem; }
   .grant-table tr.grant-task-row .grant-meta { justify-content: flex-start; padding: 0 .55rem .45rem 2.1rem; }
-  .grant-table tr.grant-task-row .grant-wake { align-items: flex-start; }
-  .grant-table tr.grant-task-row .grant-agents,
-  .grant-table tr.grant-task-row .grant-agents[open] { width: 100%; min-width: 0; max-width: 100%; }
-  .grant-table tr.grant-task-row .grant-agents-sum { justify-content: flex-start; text-align: left; }
 }
 @media (width < 640px) {
   .grant-table tr.grant-project-row.is-selected,
@@ -361,14 +396,18 @@ html[data-kb-fit] .guest-date-grid { flex: 0 0 auto; overflow: visible; }
   .grant-table tr.grant-project-row.is-selected .grant-meta { justify-content: flex-start; padding: 0 .55rem .45rem 2.75rem; }
   .grant-table td.grant-task-cell { padding: 0 .45rem 0 2.1rem; }
   .grant-table tr.grant-task-row .grant-meta { justify-content: flex-start; padding: 0 .55rem .45rem 2.1rem; }
-  .grant-wake { align-items: flex-start; }
-  .grant-agents, .grant-agents[open] { width: 100%; min-width: 0; max-width: 100%; }
-  .grant-agents-sum { justify-content: flex-start; text-align: left; }
+  .grant-wake { width: 100%; }
+  .grant-agents { width: 100%; }
+  .grant-agents-sum.ctl-face { justify-content: space-between; width: 8.5rem; border-width: 0; padding-inline: .65rem; font-size: .9rem; }
+  .grant-agents-pop { font-size: .9rem; }
 }
 @media (pointer: coarse), (max-width: 959px) {
   .grant-picker :is(label.grant-check, .grant-toggle) { min-height: 44px; }
   .grant-wake-select { min-height: 44px; font-size: max(16px, .9rem); max-width: 100%; }
-  .grant-agents-sum { min-height: 44px; display: flex; align-items: center; justify-content: flex-end; }
+  .grant-agents-sum { width: 8rem; height: auto; min-height: 44px; padding: 0 .65rem; font-size: .9rem; }
+  .grant-table tr:where(:has(.grant-agents)) .grant-meta { padding-top: 0; }
+  .grant-agents-act { min-width: 44px; min-height: 44px; }
+  .grant-agents-pop > .grant-agents-filter { height: 44px; min-height: 44px; font-size: max(16px, .9rem); }
   .grant-picker .grant-agents-list label.grant-check { min-height: 44px; }
   .guest-live-check { min-height: 44px; }
   .grant-edit-select { min-height: 44px; font-size: max(16px, .9rem); max-width: 100%; }
@@ -379,20 +418,12 @@ html[data-kb-fit] .guest-date-grid { flex: 0 0 auto; overflow: visible; }
     .grant-table tr.grant-project-row.is-selected { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
     .grant-table tr.grant-project-row.is-selected .grant-project-name { white-space: normal; overflow-wrap: anywhere; }
     .grant-table tr.grant-project-row.is-selected .grant-meta { justify-content: flex-start; padding: 0 .55rem .45rem 2.75rem; }
-    .grant-table tr.grant-project-row.is-selected .grant-wake { align-items: flex-start; }
-    .grant-table tr.grant-project-row.is-selected .grant-agents,
-    .grant-table tr.grant-project-row.is-selected .grant-agents[open] { width: 100%; min-width: 0; max-width: 100%; }
-    .grant-table tr.grant-project-row.is-selected .grant-agents-sum { justify-content: flex-start; text-align: left; }
   }
   @container (max-width: 700px) {
     .grant-table tr.grant-task-row { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
     .grant-table tr.grant-task-row .grant-task-title { white-space: normal; overflow-wrap: anywhere; }
     .grant-table td.grant-task-cell { padding: 0 .45rem 0 2.1rem; }
     .grant-table tr.grant-task-row .grant-meta { justify-content: flex-start; padding: 0 .55rem .45rem 2.1rem; }
-    .grant-table tr.grant-task-row .grant-wake { align-items: flex-start; }
-    .grant-table tr.grant-task-row .grant-agents,
-    .grant-table tr.grant-task-row .grant-agents[open] { width: 100%; min-width: 0; max-width: 100%; }
-    .grant-table tr.grant-task-row .grant-agents-sum { justify-content: flex-start; text-align: left; }
   }
 }
 @container (max-width: 300px) {
@@ -430,6 +461,10 @@ html[data-kb-fit] .guest-date-grid { flex: 0 0 auto; overflow: visible; }
 #pane-guests .guest-switch:checked { background: var(--btn-solid-bg); }
 #pane-guests .guest-switch:checked::before { transform: translateX(12px); }
 #pane-guests .guest-switch:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+/* In a dense row the same switch is a size smaller. */
+#pane-guests .grant-edit-check .guest-switch { width: 26px; min-width: 26px; height: 16px; }
+#pane-guests .grant-edit-check .guest-switch::before { width: 12px; height: 12px; }
+#pane-guests .grant-edit-check .guest-switch:checked::before { transform: translateX(10px); }
 @media (forced-colors: active) { #pane-guests .guest-switch { appearance: auto; } #pane-guests .guest-switch::before { content: none; } }
 
 /* Access picker: one frame. The search field is the frame's first row, not a box inside a box. */

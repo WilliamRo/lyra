@@ -160,7 +160,7 @@ window.LyraGuestAdmin = (() => {
       // eslint-disable-next-line no-undef
       const agents = (typeof S !== 'undefined' && S.board && S.board.agents) || [];
       return agents.filter((a) => a && a.status === 'admitted' && a.kind !== 'guest')
-        .map((a) => ({ id: a.id, name: a.display_name || a.handle || `Agent #${a.id}` }))
+        .map((a) => ({ id: a.id, name: a.display_name || a.handle || `Agent #${a.id}`, handle: a.handle || '', who: a }))
         .sort((a, b) => a.name.localeCompare(b.name));
     } catch (_e) { return []; }
   }
@@ -227,6 +227,79 @@ window.LyraGuestAdmin = (() => {
   const TASK_EDIT_COVERED = [['inherit', 'As project'], ['1', 'Allow'], ['0', 'Off']];
   const TASK_EDIT_DIRECT = [['1', 'Allow'], ['0', 'Off']];
   const editNum = (v) => (v == null ? null : Number(v) === 1 ? 1 : 0);
+
+  // Task #445: from 640px up the agent list floats in the top layer, where the clipped table can't cut it and its row
+  // never grows. Below that, or without popover support, it opens inline under the wake control.
+  const floatMq = window.matchMedia('(width >= 640px)');
+  const finePointer = window.matchMedia('(pointer: fine)');
+  const AGENT_FILTER_MIN = 7;
+  let floating = null;                                            // the one floating agent list that is open
+  function setAgentPopMode(pop) {
+    if (floatMq.matches && typeof pop.showPopover === 'function') pop.popover = 'manual';
+    else pop.removeAttribute('popover');
+  }
+  function dropAgentPop() {
+    if (floating) floating.stop.abort();
+    floating = null;
+  }
+  function closeAgentPop(restore) {
+    if (!floating) return;
+    const { picker, sum, pop, forget } = floating;
+    const back = restore || pop.contains(document.activeElement);
+    dropAgentPop();
+    forget();
+    picker.open = false;
+    if (pop.isConnected && pop.matches(':popover-open')) pop.hidePopover();
+    if (back && sum.isConnected) sum.focus({ preventScroll: true });
+  }
+  function placeAgentPop() {
+    const { sum, pop, list } = floating, box = sum.getBoundingClientRect(), kept = list.scrollTop;
+    const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
+    pop.style.maxHeight = '';
+    // The tallest it has been decides the side, so filtering the list down never flips it.
+    floating.height = Math.max(floating.height, pop.offsetHeight);
+    const below = vh - box.bottom - 12, above = box.top - 12, up = floating.height > below && above > below;
+    pop.style.maxHeight = Math.max(0, up ? above : below) + 'px';
+    list.scrollTop = kept;
+    const top = up ? box.top - 4 - pop.offsetHeight : box.bottom + 4;
+    pop.style.left = Math.max(8, Math.min(box.left, vw - pop.offsetWidth - 8)) + 'px';
+    pop.style.top = Math.max(8, Math.min(top, vh - pop.offsetHeight - 8)) + 'px';
+  }
+  function floatAgentPop(picker, sum, pop, list, forget) {
+    closeAgentPop(false);
+    const stop = new AbortController();
+    const on = (target, type, fn) => target.addEventListener(type, fn, { capture: true, signal: stop.signal });
+    floating = { picker, sum, pop, list, forget, stop, height: 0 };
+    pop.showPopover();
+    placeAgentPop();
+    const covered = () => {                                       // gone, hidden, or scrolled under something else
+      const r = sum.getBoundingClientRect();
+      // The list itself may lie over the trigger until it is placed again, so look past it.
+      const top = document.elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2).find((n) => !pop.contains(n));
+      return !r.width || !sum.contains(top || null);
+    };
+    on(document, 'pointerdown', (ev) => { if (!picker.contains(ev.target)) closeAgentPop(false); });
+    on(document, 'focusin', (ev) => { if (!picker.parentNode?.contains(ev.target)) closeAgentPop(false); });
+    on(document, 'scroll', (ev) => { if (!pop.contains(ev.target)) { if (covered()) closeAgentPop(false); else placeAgentPop(); } });
+    on(window, 'resize', () => { if (sum.getClientRects().length) placeAgentPop(); else closeAgentPop(false); });
+    on(window, 'lyra:zoom-change', () => closeAgentPop(false));
+    // Before the board's own Tab and Escape handling. Tab never moves focus on the board, so here it closes the list,
+    // as it does for the wake menu beside it.
+    on(window, 'keydown', (ev) => {
+      if (!['Escape', 'Tab'].includes(ev.key) || ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      if (!sum.getClientRects().length) { closeAgentPop(false); return; }
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeAgentPop(true);
+    });
+  }
+  floatMq.addEventListener('change', () => {
+    closeAgentPop(false);
+    for (const picker of document.querySelectorAll('.grant-agents')) {
+      picker.open = false;
+      setAgentPopMode(picker.querySelector('.grant-agents-pop'));
+    }
+  });
 
   let pickerSerial = 0;
   function assignments(projects, current, onChange) {
@@ -442,6 +515,124 @@ window.LyraGuestAdmin = (() => {
       emitChange();
       renderBody();
     }
+    function agentPicker(kind, id, name, st, covered) {
+      const key = kind + id, forget = () => openPickers.delete(key);
+      const picker = el('details', null, 'grant-agents');
+      const sum = el('summary', null, 'grant-agents-sum ctl-face');
+      sum.dataset.grantFocus = 'agents-' + key;
+      const pop = el('div', null, 'grant-agents-pop');
+      pop.tabIndex = -1;                                          // a press on a name keeps focus in here, not on the panel around it
+      const list = el('div', null, 'grant-agents-list');
+      list.setAttribute('role', 'group');
+      list.setAttribute('aria-label', 'Agents for ' + name);
+      const count = el('span', null, 'grant-agents-count tnum');
+      count.setAttribute('role', 'status');
+      const none = el('span', agentsList.length ? 'No matching agents.' : 'No admitted agents.', 'muted grant-agents-none');
+      const rows = agentsList.map((a) => {
+        const lab = el('label', null, 'grant-check'), cb = el('input');
+        cb.type = 'checkbox';
+        cb.dataset.grantFocus = `agent-${key}-${a.id}`;
+        cb.onchange = () => change([a.id], cb.checked);
+        lab.append(cb);
+        if (typeof avatar === 'function') {
+          const face = avatar(a.who, '2xs');
+          face.removeAttribute('data-agent-avatar-id');           // its right-click menu would open behind this list
+          lab.append(face);
+        }
+        lab.append(el('span', a.name, 'grant-agent-name'));
+        list.append(lab);
+        return { a, lab, cb };
+      });
+      list.append(none);
+      const shown = () => rows.filter((r) => !r.lab.hidden);
+      const paint = () => {
+        const n = st.agents.size;
+        sum.textContent = n ? plural(n, 'agent') : 'Pick agents';
+        sum.classList.toggle('has-agents', n > 0);
+        sum.setAttribute('aria-label', `Agents woken for ${name}: ${n}`);
+        count.textContent = `${n} selected`;
+        for (const r of rows) r.cb.checked = st.agents.has(r.a.id);
+      };
+      // Only this list and its trigger change, so nothing is rebuilt and the scroll position stays.
+      const change = (ids, on) => {
+        const diff = ids.filter((x) => st.agents.has(x) !== on);
+        if (!diff.length) return;
+        for (const x of diff) if (on) st.agents.add(x); else st.agents.delete(x);
+        st.touched = true;
+        if (kind === 't' && covered && !taskWake.has(id)) taskWake.set(id, Object.assign(st, { mode: 'inherit_restriction' }));
+        paint();
+        emitChange();
+      };
+      const act = (text, on, label) => {
+        const b = button(text, 'grant-agents-act', () => {
+          // With a filter typed, both act on the agents it shows. Clear alone also drops agents no longer listed.
+          change(on || shown().length < rows.length ? shown().map((r) => r.a.id) : [...st.agents], on);
+        });
+        b.setAttribute('aria-label', `${text}: ${label} for ${name}`);
+        return b;
+      };
+      const all = act('All', true, 'select every agent shown'), clear = act('Clear', false, 'deselect every agent shown');
+      const head = el('div', null, 'grant-agents-head');
+      head.append(count, all, clear);
+      let filter = null;
+      if (rows.length >= AGENT_FILTER_MIN) {
+        filter = el('input', null, 'grant-agents-filter');
+        filter.type = 'search';
+        filter.autocomplete = 'off';
+        filter.spellcheck = false;
+        filter.placeholder = 'Filter agents';
+        filter.setAttribute('aria-label', 'Filter agents for ' + name);
+      }
+      const applyFilter = () => {
+        const q = filter ? filter.value.trim().toLowerCase() : '';
+        for (const r of rows) r.lab.hidden = !(r.a.name.toLowerCase().includes(q) || r.a.handle.toLowerCase().includes(q));
+        none.hidden = shown().length > 0;
+        if (floating?.picker === picker) placeAgentPop();
+      };
+      if (filter) filter.oninput = applyFilter;
+      if (rows.length) pop.append(head);
+      if (filter) pop.append(filter);
+      pop.append(list);
+      picker.append(sum, pop);
+      setAgentPopMode(pop);
+      paint();
+      applyFilter();
+      picker.open = openPickers.has(key);
+      picker.ontoggle = () => {
+        if (!picker.open) { forget(); if (floating?.picker === picker) closeAgentPop(false); return; }
+        if (!picker.isConnected) return;
+        if (pop.popover && floating?.picker !== picker) floatAgentPop(picker, sum, pop, list, forget);
+        openPickers.add(key);
+        // Opened from its own trigger: start in the list. Touch stays put, so no keyboard covers it.
+        if (document.activeElement === sum && finePointer.matches) (filter || rows[0]?.cb)?.focus({ preventScroll: true });
+      };
+      // Arrows walk All/Clear, the filter and the agents; Space or Enter toggles; typing goes to the filter.
+      picker.onkeydown = (ev) => {
+        if (ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+        const t = ev.target, cbs = shown().map((r) => r.cb), onRow = cbs.includes(t);
+        const stops = [sum, rows.length ? all : null, filter, ...cbs].filter(Boolean);
+        const at = stops.indexOf(t === clear ? all : t);
+        let to = null;
+        if (ev.key === 'ArrowDown' && (t === sum || t === pop)) { if (picker.open) to = filter || cbs[0]; else picker.open = true; }
+        else if (ev.key === 'ArrowDown') to = stops[at + 1];
+        else if (ev.key === 'ArrowUp') to = picker.open ? stops[at - 1] : null;
+        else if (ev.key === 'Home' && onRow) to = cbs[0];
+        else if (ev.key === 'End' && onRow) to = cbs.at(-1);
+        else if (ev.key === 'ArrowRight' && t === all) to = clear;
+        else if (ev.key === 'ArrowLeft' && t === clear) to = all;
+        else if (ev.key === 'Enter' && onRow) t.click();
+        else if (ev.key === 'Enter' && t === filter) to = cbs[0];   // Enter must not submit the form around the picker
+        else if (ev.key === 'Escape' && picker.open) { picker.open = false; to = sum; }
+        else {
+          if (t !== sum && t !== filter && ev.key.length === 1 && ev.key !== ' ') { ev.stopPropagation(); filter?.focus({ preventScroll: true }); }
+          return;
+        }
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (to) to.focus();
+      };
+      return picker;
+    }
     function wakeControl(kind, id, name, options, st, covered, shownWake) {
       const wakeNow = shownWake || st.wake;
       const box = el('span', null, 'grant-wake');
@@ -458,34 +649,7 @@ window.LyraGuestAdmin = (() => {
       sel.onchange = () => setWake(kind, id, sel.value, covered);
       box.append(sel);
       if (wakeNow !== 'listed') return box;
-      const picker = el('details', null, 'grant-agents');
-      picker.open = openPickers.has(kind + id);
-      picker.ontoggle = () => { if (picker.open) openPickers.add(kind + id); else openPickers.delete(kind + id); };
-      const sum = el('summary', st.agents.size ? plural(st.agents.size, 'agent') : 'Pick agents', 'grant-agents-sum');
-      sum.dataset.grantFocus = 'agents-' + kind + id;
-      sum.setAttribute('aria-label', `Agents woken for ${name}: ${st.agents.size}`);
-      const list = el('div', null, 'grant-agents-list');
-      list.setAttribute('role', 'group');
-      list.setAttribute('aria-label', 'Agents for ' + name);
-      if (!agentsList.length) list.append(el('span', 'No admitted agents.', 'muted'));
-      for (const a of agentsList) {
-        const lab = el('label', null, 'grant-check');
-        const cb = el('input');
-        cb.type = 'checkbox';
-        cb.checked = st.agents.has(a.id);
-        cb.dataset.grantFocus = `agent-${kind}${id}-${a.id}`;
-        cb.onchange = () => {
-          if (cb.checked) st.agents.add(a.id); else st.agents.delete(a.id);
-          st.touched = true;
-          if (kind === 't' && covered && !taskWake.has(id)) taskWake.set(id, Object.assign(st, { mode: 'inherit_restriction' }));
-          emitChange();
-          renderBody();
-        };
-        lab.append(cb, el('span', a.name));
-        list.append(lab);
-      }
-      picker.append(sum, list);
-      box.append(picker);
+      box.append(agentPicker(kind, id, name, st, covered));
       return box;
     }
     function grantItem(key, id, st, mode) {
@@ -525,7 +689,7 @@ window.LyraGuestAdmin = (() => {
       const box = el('span', null, 'grant-edit');
       if (kind === 'p') {
         const lab = el('label', null, 'grant-check grant-edit-check');
-        const cb = el('input');
+        const cb = el('input', null, 'guest-switch');
         cb.type = 'checkbox';
         cb.checked = !!(st && st.edit);
         cb.dataset.grantFocus = `edit-p${id}`;
@@ -592,6 +756,7 @@ window.LyraGuestAdmin = (() => {
 
     function renderBody() {
       const savedFocus = captureFocus();
+      if (floating && tbody.contains(floating.picker)) dropAgentPop();   // the rebuilt row opens its own list again
       updateSummary();
       const rows = visibleRows();
       const frag = document.createDocumentFragment();
@@ -666,11 +831,13 @@ window.LyraGuestAdmin = (() => {
         const meta = el('div', null, 'grant-meta');
         if (projectChecked) {
           meta.append(wakeControl('p', p.id, p.name, PROJECT_WAKES, projectWake.get(p.id)));
-          meta.append(editControl('p', p.id, p.name, projectWake.get(p.id)));
         }
+        const tail = el('span', null, 'grant-tail');              // wraps as one, so the count never sits on a line alone
+        if (projectChecked) tail.append(editControl('p', p.id, p.name, projectWake.get(p.id)));
         const badge = el('span', projectBadgeText(p), 'grant-badge' + (projectChecked ? ' is-all' : ''));
         badge.dataset.tip = badge.textContent + ' tasks shared';
-        meta.append(badge);
+        tail.append(badge);
+        meta.append(tail);
         c2.append(meta);
         pRow.append(c1, c2);
         frag.append(pRow);
@@ -728,13 +895,15 @@ window.LyraGuestAdmin = (() => {
             tMeta.append(editControl('t', t.id, `#${t.id} ${t.title}`, rule && rule.mode === 'inherit_restriction' ? rule : null,
               { options: TASK_EDIT_COVERED, covered: true }));
           }
+          const tTail = el('span', null, 'grant-tail');
           if (projectChecked) {
             const cov = el('span', 'Via project', 'grant-covered');
             cov.dataset.tip = 'Covered by project all-tasks grant';
-            tMeta.append(cov);
+            tTail.append(cov);
           }
           const stPill = el('span', statusLabel(t.status), 'grant-status is-' + statusClass(t.status));
-          tMeta.append(stPill);
+          tTail.append(stPill);
+          tMeta.append(tTail);
           tc2.append(tMeta);
           tRow.append(tc1, tc2);
           frag.append(tRow);
