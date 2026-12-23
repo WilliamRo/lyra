@@ -809,7 +809,7 @@
     const unlisten = (target, type, fn, opts) => apply(off, target, [type, fn, typeof opts === 'object' && opts ? opts : !!opts]);
     const me = document.currentScript;
     if (me) me.remove();
-    const subs = { state: [], theme: [], viewport: [], restore: [], chat: [], avatars: [], audio: [] };
+    const subs = { state: [], theme: [], viewport: [], restore: [], chat: [], avatars: [], audio: [], records: [] };
     const pending = new Map();
     const calls = new Map();                     // chat, avatar, audio and media requests waiting for the host's answer
     const faces = Object.create(null);           // principal id -> data: URI (or null) the host has given
@@ -880,7 +880,7 @@
     const feat = freeze({
       avatars: !!(FEAT && FEAT.avatars), chat: !!(FEAT && FEAT.chat), float: !!(FEAT && FEAT.float),
       audio: !!(FEAT && FEAT.audio), media: !!(FEAT && FEAT.media),
-      files: !!(FEAT && FEAT.files), hdf5: !!(FEAT && FEAT.files && FEAT.hdf5),
+      files: !!(FEAT && FEAT.files), hdf5: !!(FEAT && FEAT.files && FEAT.hdf5), records: !!(FEAT && FEAT.records),
     });
     const send = (msg) => { if (port) apply(post, port, [msg]); };
     const onCancelledRelease = (ev) => {
@@ -1693,6 +1693,47 @@
         onChat(cb) { subs.chat.push(cb); },
       });
     }
+    // Records (Task #437): entries, replies and reactions the server keeps with this widget. Reads need nothing. Every
+    // write spends one real press: author code can neither forge a trusted event nor turn one click into many writes.
+    if (feat.records) {
+      let pressAt = 0, downAt = 0;
+      const press = (ev) => {
+        if (!ev || ev.isTrusted !== true) return;
+        const t = nowMs(), type = apply(evType, ev, []);
+        if (type === 'click') { if (t - downAt > 1500) pressAt = t; return; }   // its own press counted already
+        if (type === 'keydown' && evRep && apply(evRep, ev, [])) return;        // a held key is one press
+        pressAt = downAt = t;
+      };
+      listen(window, 'pointerdown', press, true);
+      listen(window, 'keydown', press, true);
+      listen(window, 'click', press, true);
+      const ask = (op, args) => callMedia('lw:records', { op, args: args === undefined || args === null ? {} : args });   // waits for the start
+      const write = (op, args) => {
+        if (!active() || !pressAt || nowMs() - pressAt > 5000) {
+          return promReject({ code: 'no_gesture', message: 'Each change needs its own click or key press.' });
+        }
+        pressAt = 0;
+        return ask(op, args);
+      };
+      const withId = (id, args) => objAssign({}, args, { id });
+      api.records = freeze({
+        list(opts) { return ask('list', opts); },
+        get(id, opts) { return ask('get', withId(id, opts)); },
+        search(opts) { return ask('search', opts); },
+        create(entry) { return write('create', entry); },
+        edit(id, changes) { return write('edit', withId(id, changes)); },
+        remove(id) { return write('remove', { id }); },
+        moderate(id, opts) { return write('moderate', withId(id, opts)); },
+        markRead(opts) { return ask('markRead', opts); },
+        export() { return write('export'); },                          // the board saves the file: a frame cannot
+        onChange(cb) {
+          if (typeof cb !== 'function') return () => {};
+          subs.records.push(cb);
+          return () => { const i = subs.records.indexOf(cb); if (i >= 0) subs.records.splice(i, 1); };
+        },
+      });
+      api.react = (id, value) => write('react', { id, value });
+    }
     // Host-managed P2P audio (asset IDs only; URLs, Blobs, WebRTC and cache stay in the parent board).
     if (feat.audio) {
       const okAsset = (id) => typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
@@ -2047,6 +2088,8 @@
         if (feat.avatars) emit('avatars', keepFaces(m.avatars));
       } else if (m.type === 'lw:audio-state') {
         if (feat.audio && m.state) emit('audio', m.state);
+      } else if (m.type === 'lw:records') {
+        if (feat.records) emit('records', { rev: m.rev });
       } else if (m.type === 'lw:media-revoke') {
         if (feat.media) {
           if (m.all === true) mediaClearAll();
@@ -2271,6 +2314,7 @@
     dock: ['M7 2.75h5.25a1.5 1.5 0 0 1 1.5 1.5v7.5a1.5 1.5 0 0 1-1.5 1.5h-8a1.5 1.5 0 0 1-1.5-1.5V9', 'M2.25 2.25 7.75 7.75M7.75 4.25v3.5h-3.5'],
     pin: ['M6 2.7h4l-.7 3.3 2 2H4.7l2-2L6 2.7z', 'M8 10v3.3'],      // Task #361: the board's pin, at 16 px
     reload: ['M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3'],
+    save: ['M8 2.5v7.25M4.75 6.75 8 10l3.25-3.25M2.75 13.25h10.5'],
     collapse: ['m4 10 4-4 4 4'],
     open: ['m4 6 4 4 4-4'],
     more: ['M3.5 8h.01M8 8h.01M12.5 8h.01'],
@@ -5067,7 +5111,7 @@
     }
 
     function fetchState(W) {
-      return W.api('GET', `/api/v1/messages/${W.mid}/widget`).then((st) => { W.readAt = Date.now(); return st; });
+      return W.api('GET', `/api/v1/messages/${W.mid}/widget`).then((st) => { W.readAt = Date.now(); noteRecords(W, st.records_rev); return st; });
     }
 
     function frame(W, html, sha, state) {
@@ -5205,7 +5249,7 @@
       const nextH = bar.hidden ? 0 : bar.offsetHeight;
       if ((W.expanded || W.floating) && nextH !== prevH) fit(W);
     }
-    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W) }; }
+    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W), records: recordsOn(W) }; }
     // A frame only ever hears state for the bundle it runs: the newest such state, else the state it booted with.
     function frameState(W) {
       const s = W.state;
@@ -5348,6 +5392,139 @@
       } finally {
         W.chatSending = false;
       }
+    }
+    // ---- records (Task #437) ----
+    // The server decides who may read, write and moderate, and reports records_rev only to a viewer who may use records.
+    function recordsOn(W) { return !W.remote && !viewerIsGuest() && Number.isSafeInteger(W.recordsRev); }
+    function noteRecords(W, rev) {
+      if (W.remote || !Number.isSafeInteger(rev) || rev < 0) return;
+      const prev = W.recordsRev;
+      if (rev <= prev) return;
+      W.recordsRev = rev;
+      if (!Number.isSafeInteger(prev) || W.recordsTimer) return;       // the first read is not a change; bursts are one notice
+      W.recordsTimer = setTimeout(() => {
+        W.recordsTimer = 0;
+        if (W.port && recordsOn(W)) W.port.postMessage({ type: 'lw:records', rev: W.recordsRev });
+      }, 200);
+    }
+    // Everything else follows from the HTTP status; the server's own sentence always travels with the code.
+    const RECORD_ERRORS = { guest_code_no_records: 'not_allowed', widget_ended: 'ended', record_gone: 'gone', record_locked: 'locked' };
+    const RECORD_STATUS = { 400: 'bad_args', 403: 'not_allowed', 404: 'not_found', 409: 'conflict', 410: 'gone', 413: 'too_large', 422: 'rejected', 429: 'rate_limited' };
+    // The frame is untrusted: only known fields of the right type ever reach a URL or a body.
+    function recordsRequest(W, op, args) {
+      const a = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+      const base = `/api/v1/messages/${W.mid}/widget/records`, q = new URLSearchParams(), body = {};
+      const bad = (what) => { throw { bad: `Invalid ${what}.` }; };
+      const id = (v, what) => (Number.isSafeInteger(v) && v > 0 ? v : bad(what || 'id'));
+      const text = (v, max, what) => (typeof v === 'string' && v.length <= max ? v : bad(what));
+      const has = (k) => a[k] !== undefined && a[k] !== null;
+      const query = (k, check) => { if (has(k) && a[k] !== '') q.set(k, String(check(a[k]))); };
+      const count = (max) => (v) => (Number.isSafeInteger(v) && v >= 1 && v <= max ? v : bad('limit'));
+      const topic = (v) => text(v, 200, 'topic'), cursor = (v) => text(v, 1000, 'cursor');
+      const fields = () => {
+        for (const [k, max] of [['title', 2000], ['body', 200000]]) if (has(k)) body[k] = text(a[k], max, k);
+        if (has('meta')) body.meta = typeof a.meta === 'object' && !Array.isArray(a.meta) ? a.meta : bad('meta');
+        if (W.frameSha) body.bundle_sha256 = W.frameSha;                 // the code really running in this tab; null is refused
+      };
+      const get = (path) => ({ method: 'GET', path: base + path + (q.size ? '?' + q : '') });
+      switch (op) {
+        case 'list':
+          query('topic', topic); query('sort', (v) => (['hot', 'new', 'top', 'best'].includes(v) ? v : bad('sort')));
+          query('cursor', cursor); query('limit', count(100));
+          if (a.removed === true) q.set('removed', '1');                 // what moderators removed, for moderators
+          return get('');
+        case 'search':
+          q.set('q', text(a.q, 500, 'q')); query('topic', topic); query('cursor', cursor); query('limit', count(100));
+          return get('/search');
+        case 'get':
+          query('comment_limit', count(200)); query('comment_cursor', cursor);
+          return get('/' + id(a.id));
+        case 'create':
+          if (has('topic')) body.topic = topic(a.topic);
+          if (has('parent_id')) body.parent_id = id(a.parent_id, 'parent_id');
+          fields();
+          body.client_id = has('client_id') ? (/^[A-Za-z0-9_.-]{1,64}$/.test(a.client_id) ? String(a.client_id) : bad('client_id')) : nonce();
+          return { method: 'POST', path: base, body, write: true };
+        case 'edit': fields(); return { method: 'PATCH', path: `${base}/${id(a.id)}`, body, write: true };
+        case 'remove': return { method: 'DELETE', path: `${base}/${id(a.id)}`, write: true };
+        case 'moderate':
+          if (!['pin', 'unpin', 'lock', 'unlock', 'remove', 'restore'].includes(a.action)) bad('action');
+          return { method: 'POST', path: `${base}/${id(a.id)}/moderate`, body: has('reason') ? { action: a.action, reason: text(a.reason, 300, 'reason') } : { action: a.action }, write: true };
+        case 'react':
+          if (a.value !== 1 && a.value !== -1 && a.value !== 0) bad('value');
+          return { method: 'PUT', path: `${base}/${id(a.id)}/reaction`, body: { value: a.value }, write: true };
+        case 'markRead': return { method: 'POST', path: `${base}/${id(a.record_id, 'record_id')}/read` };
+        case 'export': return { write: true, save: true };
+        default: return bad('request');
+      }
+    }
+    async function recordsCall(W, m) {
+      const port = W.port, fail = (code, message) => answer(W, port, m.id, false, { error: { code, message } });
+      if (!recordsOn(W)) return fail('not_allowed', 'Saved entries are not available here.');
+      let req;
+      try {
+        req = recordsRequest(W, m.op, m.args);
+        if (req.body && JSON.stringify(req.body).length > 262144) return fail('too_large', 'That is too long to save.');
+      } catch (e) { return fail('bad_args', (e && e.bad) || 'Invalid request.'); }
+      const blocked = () => {
+        const st = frameState(W);
+        if (!recordsOn(W)) return ['not_allowed', 'Saved entries are not available here.'];
+        if (!isWidgetConnected(W)) return ['offline', 'Lyra is offline.'];
+        if (!req.write || req.save) return null;
+        if (st && st.ended) return ['ended', 'This widget has ended.'];
+        return W.swapToken || W.frameSha !== W.sha ? ['updating', UPDATING] : null;
+      };
+      const no = blocked();
+      if (no) return fail(...no);
+      if (req.write) {
+        if (W.minimized) return fail('minimized', 'Restore the widget to make changes.');
+        // Like an action: the press happened in this frame, which holds focus. (The bridge spends one press per change.)
+        if (document.activeElement !== W.frame || !gesture()) return fail('no_gesture', 'Each change needs its own click or key press.');
+        const now = Date.now(), recent = W.recordWrites = (W.recordWrites || []).filter((t) => now - t < 10000);
+        if (recent.length >= 20) return fail('rate_limited', 'Too many changes. Wait a few seconds.');
+        if (W.sendGatePending || (W.recordsPending || 0) >= 4) return fail('busy', 'The last change is still on its way.');
+        recent.push(now);
+        if (!req.save && filesMod && filesMod.needsSendApproval(W)) {     // a widget that read local files asks before it shares
+          const gen0 = W.gen;
+          W.sendGatePending = true;
+          let approved = false;
+          try { approved = await filesMod.requestSendApproval(W, { kind: 'record', op: m.op, payload: req.body || { id: m.args && m.args.id } }); } finally { W.sendGatePending = false; }
+          if (W.port !== port || W.gen !== gen0 || cards.get(W.key) !== W) return;
+          if (!approved) return fail('denied', 'Sending was not approved.');
+          const late = blocked();
+          if (late) return fail(...late);
+        }
+      } else if ((W.recordsReads || 0) >= 8) return fail('busy', 'Too many reads at once.');
+      const slot = req.write ? 'recordsPending' : 'recordsReads';
+      W[slot] = (W[slot] || 0) + 1;
+      // Changes go out one at a time, in the order they were made; reads run side by side.
+      const run = () => (req.save ? saveRecords(W) : W.api(req.method, req.path, req.body));
+      const job = req.write ? (W.recordsChain || Promise.resolve()).then(run) : run();
+      if (req.write) W.recordsChain = job.catch(() => {});
+      try {
+        const res = await job;
+        answer(W, port, m.id, true, { result: res === undefined ? null : res });
+      } catch (e) {
+        const cur = cards.get(W.key);
+        if (cur === W && W.port === port && W.staged && isRevokedError(e)) { closeRuntime(W.key, { purgeAudio: !W.remote, revoked: true, reason: 'revoked' }); return; }
+        const status = e && e.status;
+        fail(RECORD_ERRORS[errorCode(e)] || (status ? RECORD_STATUS[status] || 'failed' : 'offline'),
+          status ? errorText(e, 'Lyra could not do that.') : 'Lyra did not answer. Try again.');
+      } finally {
+        W[slot] -= 1;
+      }
+    }
+    // A sandboxed frame cannot download, so the board writes the file.
+    async function saveRecords(W) {
+      const data = await W.api('GET', `/api/v1/messages/${W.mid}/widget/records/export`);
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+      const name = (widgetDisplayName(W) || 'widget').replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'widget';
+      const a = el('a', { href: url, download: `${name}-entries.json`, hidden: true });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      return { saved: true };
     }
     async function chatList(W, m) {
       const port = W.port, q = [];
@@ -5980,6 +6157,8 @@
         chatSend(W, m);
       } else if (m.type === 'lw:chat-list') {
         chatList(W, m);
+      } else if (m.type === 'lw:records') {
+        recordsCall(W, m);
       } else if (m.type === 'lw:avatars') {
         if (faceSource(W)) faces(W, m); else answer(W, W.port, m.id, true, { result: {} });
       } else if (m.type === 'lw:audio-present' || m.type === 'lw:audio-play' || m.type === 'lw:audio-pause' || m.type === 'lw:audio-seek') {
@@ -6692,6 +6871,13 @@
           Wl.state.edit_lease = d.action === 'released' ? null
             : { holder: d.holder || null, expires_at: d.expires_at || null, scope: d.scope || null };
         }
+        return;
+      }
+      // Task #437: someone changed this widget's records. Its code, state and revision are the same: tell the frame, only.
+      // (It also carries `ended`, which here only describes the widget: entries of a closed one can still be deleted.)
+      if (type === 'widget' && d.record_op) {
+        const Wr = evKey ? cards.get(evKey) : null;
+        if (Wr) noteRecords(Wr, d.records_rev);
         return;
       }
       if (type === 'widget' && evScope === 'local' && root.LyraWidgetEditor && typeof root.LyraWidgetEditor.onWidgetUpdate === 'function') {
@@ -9454,6 +9640,8 @@
         shareMore,
         W.state && W.state.can_view_audit ? item('clock', 'History', () => openHistory(W)) : null,
         item('text', W.text.hidden ? 'View as text' : 'Hide text', () => toggleText(W)),
+        recordsOn(W) && W.recordsRev > 0 && W.state && W.state.can_edit_code
+          ? item('save', 'Download entries', () => saveRecords(W).catch((e) => showToast(W, errorText(e, 'Could not download the entries.'))), { act: 'records-save' }) : null,
         hasWidgetAudio(W) ? item('audio', 'Audio on this device', () => openAudioStorage(W)) : null,
         filesMod && filesMod.hasActivity(W) ? item('info', 'Local files…', () => filesMod.openManageDialog(W)) : null,
       ].filter(Boolean);

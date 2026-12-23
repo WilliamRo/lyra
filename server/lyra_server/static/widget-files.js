@@ -1157,6 +1157,13 @@
         desc = el('p', { class: 'lw-files-msg' },
           el('b', { text: wTitle }), ' has read local files and wants to send this widget chat message:');
         payloadText = String(info.body || '');
+      } else if (info && info.kind === 'record') {
+        const b = Object.assign({}, info.payload);
+        delete b.client_id;
+        delete b.bundle_sha256;
+        desc = el('p', { class: 'lw-files-msg' },
+          el('b', { text: wTitle }), ' has read local files and wants to save this where everyone in this chat can see it:');
+        payloadText = JSON.stringify({ [info.op]: b }, null, 2);
       } else {
         const quietNote = info && info.quiet ? ' (quiet action — not shown in chat)' : '';
         desc = el('p', { class: 'lw-files-msg' },
