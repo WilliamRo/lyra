@@ -13,7 +13,6 @@
   min-height: 0; }
 .wd-switch-text { display: grid; gap: .05rem; min-width: 0; }
 .wd-switch-text small { color: var(--muted); font-size: .78rem; font-weight: 400; }
-.wd-section .wd-switch[aria-checked="true"] .notify-switch { background: var(--accent); justify-content: flex-end; }
 .wd-section .wd-switch:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 6px; }
 .wd-after { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; font-size: .86rem; color: var(--text); }
 .wd-after select { width: auto; }

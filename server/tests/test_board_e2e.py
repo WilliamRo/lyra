@@ -3097,12 +3097,12 @@ class WiredBoardTests(unittest.TestCase):
 
   def test_guests_invite_mobile_layout_and_controls(self):
     self.board.seed_guests()
-    # Populate enough projects to fill the scrollable grant list to its max-height.
+    # Enough projects that the list would scroll if anything still capped its height.
     for i in range(6):
       self.board.owner.call('POST', '/api/v1/projects', {'name': f'Mobile scope {i + 1}'})
     shots = os.environ.get('LYRA_GUEST_SHOTS')
     for width, height, theme in (
-      (390, 844, 'light'), (390, 844, 'dark'), (320, 844, 'light'), (1440, 900, 'light'), (1440, 900, 'dark')
+      (390, 844, 'light'), (390, 844, 'dark'), (320, 844, 'light'), (820, 1180, 'light'), (1440, 900, 'light'), (1440, 900, 'dark')
     ):
       with self.subTest(width=width, theme=theme):
         c = Chrome().open_page(width, height, mobile=width < 960)
@@ -3172,7 +3172,6 @@ class WiredBoardTests(unittest.TestCase):
             const noOverflow = [document.documentElement, ...document.querySelectorAll(
               '#pane-guests,#guest-admin-content .guest-invite,.guest-fields,.grant-toolbar,.grant-table-wrap'
             )].every(el => !el.clientWidth || el.scrollWidth <= el.clientWidth + 1);
-            const submitRect = card.querySelector('form button[type="submit"]').getBoundingClientRect();
             return {
               noOverflow,
               labelText: dateLabel.textContent.trim(),
@@ -3190,12 +3189,11 @@ class WiredBoardTests(unittest.TestCase):
               tbBottomRadii: [tbStyle.borderBottomLeftRadius, tbStyle.borderBottomRightRadius],
               wrapTopBorder: wrapStyle.borderTopWidth,
               wrapTopRadii: [wrapStyle.borderTopLeftRadius, wrapStyle.borderTopRightRadius],
-              wrapScrolls: wrap.scrollHeight > wrap.clientHeight,
+              wrapScrolls: wrap.scrollHeight > wrap.clientHeight || /auto|scroll/.test(wrapStyle.overflowY),
               seamLeftDiff: Math.abs(tbRect.left - wrapRect.left),
               seamRightDiff: Math.abs(tbRect.right - wrapRect.right),
               seamTopDiff: Math.abs(wrapRect.top - tbRect.bottom),
               actionBtns,
-              submitBottom: submitRect.bottom,
             };
           })()""")
           self.assertTrue(metrics['noOverflow'])
@@ -3208,7 +3206,7 @@ class WiredBoardTests(unittest.TestCase):
             min_btn = 34 if width < 640 else 44
             self.assertGreaterEqual(metrics['toggleW'], min_btn)
             self.assertGreaterEqual(metrics['toggleH'], min_btn)
-            self.assertGreaterEqual(metrics['searchH'], 38 if width < 640 else 44)
+            self.assertGreaterEqual(metrics['searchH'], 44)
           self.assertGreaterEqual(len(metrics['boxes']), 8)
           for box in metrics['boxes']:
             self.assertEqual(box['pad'], ['0px', '0px', '0px', '0px'])
@@ -3219,7 +3217,7 @@ class WiredBoardTests(unittest.TestCase):
           self.assertEqual(metrics['tbBottomRadii'], ['0px', '0px'])
           self.assertEqual(metrics['wrapTopBorder'], '1px')
           self.assertEqual(metrics['wrapTopRadii'], ['0px', '0px'])
-          self.assertTrue(metrics['wrapScrolls'])
+          self.assertFalse(metrics['wrapScrolls'])                       # the list is paged; only the page scrolls (Task #438)
           self.assertLessEqual(metrics['seamLeftDiff'], 1)
           self.assertLessEqual(metrics['seamRightDiff'], 1)
           self.assertLessEqual(metrics['seamTopDiff'], 1)
@@ -3238,8 +3236,15 @@ class WiredBoardTests(unittest.TestCase):
               self.assertTrue((a['right'] <= b['left'] + 0.5) if same_row else (a['bottom'] <= b['top'] + 0.5))
           if width >= 390:
             self.assertLessEqual(max(b['top'] for b in metrics['actionBtns']) - min(b['top'] for b in metrics['actionBtns']), 1)
-          if width == 390:
-            self.assertLessEqual(metrics['submitBottom'], height)
+          # Create invite sits below the list: scrolling the page reaches it, and nothing covers it.
+          submit = c.eval("""(() => {
+            const b = document.querySelector('#guest-admin-content form button[type="submit"]');
+            b.scrollIntoView({block: 'nearest', behavior: 'instant'});
+            const r = b.getBoundingClientRect();
+            const hit = [.1, .5, .9].map((f) => document.elementFromPoint(r.left + r.width * f, r.top + r.height / 2));
+            return { top: r.top, bottom: r.bottom, clear: hit.every((e) => e && b.contains(e)) };
+          })()""")
+          self.assertTrue(submit['top'] >= 0 and submit['bottom'] <= height and submit['clear'], submit)
           # Toggle Selected only to verify pressed state styling stays crisp.
           self.board_click(c, 'form .filter[data-grant-act=selected]')
           self.assertEqual(c.eval("document.querySelector('form .filter[data-grant-act=selected]').getAttribute('aria-pressed')"), 'true')
@@ -3249,6 +3254,92 @@ class WiredBoardTests(unittest.TestCase):
             self.board_click(c, 'form .filter[data-grant-act=selected]')
             self.board_click(c, 'form [data-grant-act=collapse]')
             c.screenshot(str(Path(shots) / f'guests-v2-{width}-{theme}.png'))
+          self.assertEqual(c.console_problems(), [])
+        finally:
+          c.close()
+
+  def test_guest_buttons_match_senate_heights_on_desktop(self):
+    self.board.seed_guests()
+    c = Chrome().open_page(1440, 900)
+    try:
+      c.navigate(self.proxy.base)
+      c.wait_for("!!document.querySelector('#roster .agent')")
+      self.board_click(c, '[data-tab=guests]')
+      c.wait_for("!!document.querySelector('#guest-admin-content .guest-invite-toggle')")
+      height = lambda sel: c.eval(f"[...new Set([...document.querySelectorAll({json.dumps(sel)})].filter((e) => e.getClientRects().length).map((e) => e.getBoundingClientRect().height))]")
+      self.board_click(c, '#guest-admin-content .guest-invite-toggle')
+      c.wait_for("!!document.querySelector('form .grant-project-row')")
+      self.assertEqual(height('.guest-invite-toggle, .guest-invite-actions button'), [36])
+      self.assertEqual(height('form .grant-actions > button'), [30])
+      self.assertEqual(height('.guest-search, form .grant-search, .guest-open-disclosure'), [32])
+      self.board_click(c, '.guest-open-disclosure')
+      c.wait_for("!!document.querySelector('.guest-invite-table .act .danger')")
+      self.assertEqual(height('.guest-invite-table .act .danger'), [30])
+      self.board_click(c, '.guest-card:not(.is-disabled) .guest-row-toggle')
+      c.wait_for("!!document.querySelector('.guest-panel:not([hidden]) .guest-edit')")
+      row = '.guest-panel:not([hidden]) button:is(.primary, .ghost, .quiet, .danger), .guest-panel:not([hidden]) .guest-panel-ctl .select-trigger'
+      self.assertEqual(height(row), [32])
+      self.board_click(c, '.guest-panel:not([hidden]) .guest-edit')
+      c.wait_for("!!document.querySelector('.guest-access-editor .grant-actions > button')")
+      self.assertEqual(height(row), [32])
+      self.assertEqual(height('.guest-access-editor .grant-actions > button'), [30])
+      c.eval("""(() => { const i = document.querySelector('.guest-invite form input'); i.value = 'Heights'; i.dispatchEvent(new Event('input', { bubbles: true }));
+        document.querySelector('.guest-invite form .grant-project-row input[type=checkbox]').click(); return true; })()""")
+      self.board_click(c, '.guest-invite form button[type=submit]')
+      c.wait_for("document.querySelectorAll('.guest-code-banner:not([hidden]) button').length > 1")
+      self.assertEqual(height('.guest-code-banner button'), [32])
+      self.assertEqual(c.console_problems(), [])
+    finally:
+      c.close()
+
+  def test_every_switch_looks_the_same_and_reads_in_both_themes(self):
+    people = self.board.seed_guests()['people']
+    self.board.owner.call('PATCH', '/api/v1/admin/guests/' + str(people['alice'][1]['principal_id']), {'can_message_agents': True})
+    look = """(root) => {
+      const rgb = (v) => { const x = document.createElement('canvas').getContext('2d', { willReadFrequently: true }); x.fillStyle = v; x.fillRect(0, 0, 1, 1); return [...x.getImageData(0, 0, 1, 1).data].slice(0, 3); };
+      const lum = (v) => { const [r, g, b] = rgb(v).map((n) => (n /= 255) <= .03928 ? n / 12.92 : ((n + .055) / 1.055) ** 2.4); return .2126 * r + .7152 * g + .0722 * b; };
+      const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + .05) / (y + .05); };
+      const behind = (e) => { for (let n = e; n; n = n.parentElement) { const b = getComputedStyle(n).backgroundColor; if (!/, 0\\)|transparent/.test(b)) return b; } return 'white'; };
+      return [...document.querySelectorAll(root)].filter((e) => e.getClientRects().length).map((e) => {
+        const box = e.matches('input'), s = getComputedStyle(e), k = getComputedStyle(e, '::before');
+        const on = box ? e.checked : e.parentElement.getAttribute('aria-checked') === 'true';
+        const moved = box ? k.transform !== 'none' : /end$/.test(s.justifyContent);
+        return { on, moved, hold: e.parentElement.classList.contains('is-hold'), track: s.backgroundColor, thumb: k.backgroundColor, ring: s.boxShadow, size: s.width + s.height + k.width,
+          onTrack: ratio(k.backgroundColor, s.backgroundColor), onPage: ratio(s.backgroundColor, behind(e.parentElement)) };
+      });
+    }"""
+    for theme in ('light', 'dark'):
+      with self.subTest(theme=theme):
+        c = Chrome().open_page(1440, 900)
+        try:
+          c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
+          c.navigate(self.proxy.base)
+          c.wait_for("!!document.querySelector('#roster .agent')")
+          self.board_click(c, '[data-tab=guests]')
+          c.wait_for("!!document.querySelector('#guest-admin-content .guest-invite-toggle')")
+          self.board_click(c, '#guest-admin-content .guest-invite-toggle')
+          c.wait_for("document.querySelectorAll('.guest-switch').length === 2")
+          self.board_click(c, '.guest-perm')                              # one on, one off
+          self.board_click(c, '.guest-card:not(.is-disabled) .guest-row-toggle')
+          c.wait_for("document.querySelectorAll('.guest-panel:not([hidden]) .notify-switch').length > 1")
+          seen = c.eval(f"({look})('.guest-switch, .guest-panel:not([hidden]) .notify-switch')")
+          # The same rule everywhere: a bare switch in any aria-checked control follows it, as in the Guest's own token sheet.
+          seen += c.eval(f"""(() => {{ const box = document.createElement('div'); document.querySelector('#pane-guests').append(box);
+            for (const [cls, on] of [['guest-token-switch', 1], ['guest-token-switch', 0], ['control-switch-row', 1], ['control-switch-row', 0], ['control-switch-row is-hold', 1], ['lw-collab-all', 1]]) {{
+              const b = document.createElement('button'); b.className = cls; b.setAttribute('aria-checked', String(!!on)); b.innerHTML = '<span>x</span><span class="notify-switch"></span>'; box.append(b); }}
+            box.id = 'switch-samples'; const out = ({look})('#switch-samples .notify-switch'); box.remove(); return out; }})()""")
+          self.assertTrue({True, False} <= {s['on'] for s in seen})
+          for s in seen:
+            self.assertEqual(s['moved'], s['on'], s)
+            self.assertEqual((s['thumb'], s['ring'], s['size']), ('rgb(255, 255, 255)', 'none', '30px18px14px'), s)
+            self.assertGreaterEqual(s['onTrack'], 3, s)
+            self.assertGreaterEqual(s['onPage'], 3, s)
+          plain = [s for s in seen if not s['hold']]
+          self.assertEqual([len({s['track'] for s in plain if s['on'] is on}) for on in (True, False)], [1, 1], plain)
+          # A keyboard ring hugs the switch, not its larger tap box.
+          ring = c.eval("""(() => { const b = document.querySelector('.guest-panel:not([hidden]) .guest-agent-switch'); b.focus({ focusVisible: true });
+            return [getComputedStyle(b).outlineStyle, getComputedStyle(b.firstElementChild).outlineStyle]; })()""")
+          self.assertEqual(ring, ['none', 'solid'])
           self.assertEqual(c.console_problems(), [])
         finally:
           c.close()

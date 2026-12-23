@@ -363,7 +363,6 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
   color: var(--text); font: inherit; font-size: .88rem; font-weight: 600; text-align: left; cursor: pointer; }
 .lw-collab-all:hover { background: var(--hover); }
 .lw-collab-all:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.lw-collab-all[aria-checked="true"] .notify-switch { background: var(--accent); justify-content: flex-end; }
 .lw-collab-all-label { flex: 1; min-width: 0; }
 .lw-collab-list { list-style: none; margin: .4rem 0 0; padding: 0; display: grid; gap: 1px; }
 .lw-collab-row { display: flex; align-items: center; gap: .6rem; min-height: 40px; padding: .3rem 0; border-top: 1px solid var(--line); }

@@ -368,9 +368,9 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .notify-item small, .av-switch-row small, .notify-footer { display: block; color: var(--muted); font-size: .78rem; font-weight: 400; }
 .notify-footer { border-top: 1px solid var(--line); padding: .5rem .65rem; }
 .notify-switch { box-sizing: border-box; width: 30px; height: 18px; flex: none; padding: 2px;
-  border-radius: 12px; background: var(--line-strong); display: flex; }
-.notify-switch::before { content: ''; width: 14px; height: 14px; border-radius: 50%; background: var(--card); }
-:is(.notify-item, .av-switch-row)[aria-checked=true] .notify-switch { background: var(--accent); justify-content: flex-end; }
+  border-radius: 12px; background: color-mix(in srgb, var(--muted) 75%, var(--card)); display: flex; }
+.notify-switch::before { content: ''; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: var(--shadow-1); }
+[aria-checked=true] > .notify-switch { background: var(--btn-solid-bg); justify-content: flex-end; }
 :is(.notify-item, .av-switch-row)[aria-disabled=true] { color: var(--muted); cursor: default; }
 .conv-row.quiet-unread .conv-title { font-weight: 400; }
 .quiet-unread-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); align-self: center; }
@@ -700,8 +700,7 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
   min-height: 34px; padding: .3rem .4rem; border: 0; border-radius: 8px; background: transparent;
   color: var(--text); font-size: .84rem; font-weight: 500; text-align: left; }
 .control-switch-row:hover { background: var(--hover); }
-.control-switch-row[aria-checked="true"] .notify-switch { background: var(--accent); justify-content: flex-end; }
-.control-switch-row.is-hold[aria-checked="true"] .notify-switch { background: var(--hold); }
+.is-hold[aria-checked=true] > .notify-switch { background: light-dark(#8430ce, #9b51e0); }
 .control-switch-text { display: grid; min-width: 0; }
 .hold-inline-note { font-size: .74rem; color: var(--hold); font-weight: 400; margin-top: 1px; }
 .control-danger { padding-top: .45rem; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: .4rem; }
