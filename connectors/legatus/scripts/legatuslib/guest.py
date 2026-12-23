@@ -7,7 +7,7 @@ import tempfile
 
 from . import config
 from .claude import ClaudeSession
-from .jsonrpc import TransportError
+from .lane_guard import Guard
 from .openai_local import OpenAILocalSession
 from .policy import delivery_tier
 
@@ -51,57 +51,21 @@ def backend(adapter):
     return None
 
 
-def _forbidden(obj):
-    if isinstance(obj, list):
-        return any(_forbidden(item) for item in obj)
-    if not isinstance(obj, dict):
-        return False
-    for field in ("kind", "type", "subtype", "finish_reason", "stop_reason", "role", "method"):
-        value = re.sub(r"([a-z])([A-Z])", r"\1_\2", str(obj.get(field, ""))).lower()
-        if value in {"control_request", "input_json_delta"} or re.search(
-                r"(?:^|[./_-])(tools?|command|files?|permissions?|approval|function|mcp|exec|shell)(?:$|[./_-])", value):
-            return True
-    for key, value in obj.items():
-        if key in ("tools", "tool_calls", "tool_call", "tool_use", "function_call", "mcp_servers",
-                   "file", "command", "permission_request", "approval_request", "permission_denials") and value:
-            return True
-        if _forbidden(value):
-            return True
-    return False
+async def infer(worker, plan, prompt, guard, *, system=SYSTEM):
+    """Run one isolated call and return its text. A stopped guard never returns any."""
+    text = await _infer(worker, plan, prompt, guard, system)
+    require(not guard.stopped)
+    return text
 
 
-class Guard:
-    def __init__(self, meter):
-        self.meter = meter
-        self.tripped = False
-        self.unverified = False
-        self.text = ""
-
-    def __call__(self, direction, frame):
-        # ClaudeConnection kills the process tree on a reader exception. Local HTTP closes
-        # in the stream reader's finally. Check before dispatch, including secondary choices.
-        if direction == "in" and _forbidden(frame):
-            self.tripped = True
-            self.text = ""
-            raise TransportError("guest_tool_event")
-
-    def event(self, event):
-        if event["kind"] in ("billing", "billing.missing"):
-            self.meter(event)
-            return
-        self("in", event)
-        if not self.tripped and event["kind"] == "message.final":
-            self.text = event["text"]
-
-
-async def infer(worker, plan, prompt, guard):
+async def _infer(worker, plan, prompt, guard, system):
     parent = worker.adapter
     with tempfile.TemporaryDirectory(prefix="legatus-guest-") as directory:
         root = Path(directory)
         if plan == "openai_local":
             child = parent.guest_session(root, guard)
             try:
-                return await child.guest_prompt(SYSTEM, prompt)
+                return await child.guest_prompt(system, prompt)
             finally:
                 await child.close()
                 # Meter the request, never import guest context occupancy or history.
@@ -112,12 +76,12 @@ async def infer(worker, plan, prompt, guard):
             root, guard.event, policy="deny_all", env=config.claude_guest_env(parent.env or {}),
             host_mode=parent.host_mode, auth_mode=parent.auth_mode, billing_provider=parent.billing_provider,
         )
-        child.isolated_system = SYSTEM
+        child.isolated_system = system
         child.probe_observer = guard
         try:
             guard.unverified = True
             await child.open(worker.argv, log_path=root / "stderr", profile_dir=worker.cfg.get("profile_dir"))
-            require(child.enforces_read_permission is True and not guard.tripped)
+            require(child.enforces_read_permission is True and not guard.stopped)
             guard.unverified = False
             if parent.model:
                 await child.set_model(child.choices.key(parent.model, parent.effort))

@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_legatus_openai_local as local
 import test_legatus_claude as claude
-from legatuslib import config, guest, identity
+from legatuslib import config, guest, identity, lane_guard
 from legatuslib.claude import ClaudeSession
 from legatuslib.connector import LyraError, store
 from legatuslib.jsonrpc import TransportError
@@ -200,6 +200,50 @@ class LocalBoardTests(local.EndToEndSessionIntegrationTests):
             self.assertIs(clean_capabilities(caps)["guest_turns"], True)
             self.assertIs(clean_capabilities(caps)["widget_bot_wakes_v1"], True)
             self.assertEqual(self.replies(mid), [])
+
+        asyncio.run(asyncio.wait_for(run(), 20))
+
+    def test_an_idle_lane_trip_leaves_the_guest_service_running(self):
+        async def run():
+            worker = self.worker()
+            await worker.connect()
+            try:
+                self.server.push({"tool_calls": [{"id": "x", "name": "read_file", "arguments": {"path": "abc"}}]})
+                idle = guest.Guard(Mock(), "idle")
+                with self.assertRaises(TransportError) as stopped:
+                    await guest.infer(worker, "openai_local", "digest-canary", idle, system="idle-system-canary")
+                self.assertEqual((idle.tripped, str(stopped.exception)), (True, "idle_tool_event"))
+                self.assertFalse(worker._guest_locked)
+                self.assertFalse(worker.guest_lock.exists())
+                self.assertIs(worker.presence(True, False)["capabilities"]["guest_turns"], True)
+                post = [r["body"] for r in self.server.requests if r["method"] == "POST"][-1]
+                self.assertEqual([m["content"] for m in post["messages"]], ["idle-system-canary", "digest-canary"])
+            finally:
+                await worker.adapter.close()
+            mid = self.send(self.guest, "still there?")["id"]
+            self.server.push({"content": "yes"})
+            await self.worker().run(once=True)
+            self.assertEqual(self.replies(mid), ["yes"])
+
+        asyncio.run(asyncio.wait_for(run(), 20))
+
+    def test_an_unknown_frame_costs_one_guest_turn_but_no_quarantine(self):
+        async def run():
+            mid = self.send(self.guest, "first")["id"]
+            self.server.push({"content": "must not deliver"})
+            worker = self.worker()
+            with patch.object(lane_guard, "_LOCAL_DELTA", lane_guard._LOCAL_DELTA - {"content"}), \
+                 patch.object(worker.client, "send") as alert, self.assertLogs("legatuslib.lane_guard", "WARNING") as logs:
+                await worker.run(once=True)
+            self.assertIn("delta:content", logs.output[0])
+            alert.assert_not_called()
+            self.assertFalse(worker.guest_lock.exists())
+            self.assertEqual(store.ledger_get(worker.handle, mid)["outcome"], "guest_denied")
+            self.assertEqual(self.replies(mid), [])
+            again = self.send(self.guest, "second")["id"]
+            self.server.push({"content": "back again"})
+            await self.worker().run(once=True)
+            self.assertEqual(self.replies(again), ["back again"])
 
         asyncio.run(asyncio.wait_for(run(), 20))
 
@@ -421,6 +465,12 @@ class ClaudeGuestTests(unittest.IsolatedAsyncioTestCase):
     async def test_parent_attestation_cannot_authorize_child(self):
         with self.assertRaises(Incompatible):
             await self.isolated(hook_on_failure_supported=False)
+        self.assertFalse(self.guard.text)
+
+    async def test_an_unknown_frame_discards_the_reply(self):
+        with self.assertLogs("legatuslib.lane_guard", "WARNING"), self.assertRaises((TransportError, guest.Denied)):
+            await self.isolated(turns=[{"wire_fault": "unknown_frames", "reply_text": "must not deliver"}])
+        self.assertEqual((self.guard.tripped, self.guard.unknown), (False, "type:future_frame_type"))
         self.assertFalse(self.guard.text)
 
     async def test_approval_kills_child_before_final(self):
