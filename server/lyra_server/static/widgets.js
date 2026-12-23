@@ -2847,6 +2847,26 @@
         notifyRuntimes();
       }
     }
+    // Task #449: the open chat's own widget, for that chat's comments. Its message may be outside the loaded page.
+    function widgetForComments(mid, where) {
+      const id = posInt(Number(mid)), cid = currentConvId();
+      if (!id || !cid || !where || where.scope !== 'home' || Number(where.convId) !== cid) return null;
+      const W = cards.get(key('local', id));
+      return W && !W.remote && convOf(W) === cid ? W : null;
+    }
+    function commentMsg(W) { return Object.assign({}, W.m, { comment_threads: W.commentThreads || [] }); }
+    function noteWidgetThread(W, thread) {
+      const list = Array.isArray(W.commentThreads) ? W.commentThreads.slice() : [];
+      const idx = list.findIndex((t) => t && t.id === thread.id);
+      if (idx < 0) list.push(thread);
+      else list[idx] = Object.assign({}, list[idx], thread);
+      list.sort((a, b) => (a.id || 0) - (b.id || 0));
+      W.commentThreads = list;
+      if (W.m) W.m.comment_threads = list;
+      syncFrameComments(W);
+      syncCommentChrome(W);
+      notifyRuntimes();
+    }
     function ensureCommentBridge() {
       if (commentsMod) return Promise.resolve(commentsMod);
       if (commentsPromise) return commentsPromise;
@@ -2856,10 +2876,18 @@
         commentsMod = ui;
         if (typeof ui.setWidgetBridge === 'function') {
           ui.setWidgetBridge({
+            getMsg: (mid, where) => {
+              const W = widgetForComments(mid, where);
+              return W ? commentMsg(W) : null;
+            },
+            updateParentThread: (mid, thread, where) => {
+              const W = thread && widgetForComments(mid, where);
+              if (W) noteWidgetThread(W, thread);
+            },
             status: (parentMsg, thread) => {
               if (!parentMsg || !thread) return null;
               for (const W of cards.values()) {
-                if (W.mid === parentMsg.id && W.card && W.card.isConnected) {
+                if (Number(W.mid) === Number(parentMsg.id) && W.card && W.card.isConnected) {
                   return {
                     state: (W.commentStates && W.commentStates.get(thread.id)) || (W.port ? 'unknown' : 'unknown'),
                     frameSha: W.frameSha || W.sha || null,
@@ -2871,7 +2899,7 @@
             jump: (parentMsg, thread) => {
               if (!parentMsg || !thread) return;
               for (const W of cards.values()) {
-                if (W.mid !== parentMsg.id || !W.card || !W.card.isConnected) continue;
+                if (Number(W.mid) !== Number(parentMsg.id) || !W.card || !W.card.isConnected) continue;
                 if (W.minimized) restoreRuntime(W.key, { focus: false });
                 if (!W.floating && !W.expanded && typeof W.card.scrollIntoView === 'function') {
                   W.card.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -2893,7 +2921,7 @@
             }
             for (const W of cards.values()) {
               const wScope = W.remote ? W.scope : 'home';
-              if (W.mid === info.mid && (wScope === info.scope || !info.scope)) {
+              if (Number(W.mid) === Number(info.mid) && (wScope === info.scope || !info.scope)) {
                 syncFrameComments(W);
               }
             }
@@ -2917,7 +2945,7 @@
       }
       if (!W.standaloneComments && typeof commentsMod.fork === 'function') {
         const myScope = W.remote ? W.scope : 'home';
-        const myMid = W.mid;
+        const myMid = Number(W.mid);
         W.standaloneComments = commentsMod.fork({
           scope: myScope,
           api: (method, path, body) => W.api(method, path, body),
@@ -2926,21 +2954,11 @@
           markConvRead: null,
           getConv: () => widgetConvMeta(W) || (cid != null ? { id: cid, kind: 'owner_agent', read_only: true } : null),
           getConvMeta: (id) => id === cid ? widgetConvMeta(W) : commentsMod.getConvMeta(id),
-          getMsg: (mid) => mid === myMid ? Object.assign({}, W.m, { comment_threads: W.commentThreads || [] }) : null,
+          getMsg: (mid) => Number(mid) === myMid ? commentMsg(W) : null,
           getMsgNode: () => null,
           onThreadOpened: (thread) => markWidgetCommentSeen(W, thread),
           updateParentThread: (parentMid, thread) => {
-            if (parentMid !== myMid || !thread) return;
-            const prev = Array.isArray(W.commentThreads) ? W.commentThreads.slice() : [];
-            const idx = prev.findIndex((t) => t && t.id === thread.id);
-            if (idx < 0) prev.push(thread);
-            else prev[idx] = Object.assign({}, prev[idx], thread);
-            prev.sort((a, b) => (a.id || 0) - (b.id || 0));
-            W.commentThreads = prev;
-            if (W.m) W.m.comment_threads = prev;
-            syncFrameComments(W);
-            syncCommentChrome(W);
-            notifyRuntimes();
+            if (Number(parentMid) === myMid && thread) noteWidgetThread(W, thread);
           },
         });
       }
@@ -3012,8 +3030,10 @@
       return W.api('GET', `/api/v1/conversations/${cid}/messages?around=${myMid}&limit=1`).then((res) => {
         if (cards.get(W.key) !== W || (W.gen || 0) !== myGen) return;
         const rows = (res && res.messages) || [];
-        const hit = rows.find((x) => x && x.id === myMid);
+        const hit = rows.find((x) => x && Number(x.id) === Number(myMid));
         if (!hit) return;
+        // A widget opened from the Atrium starts without its message's sender, whom a comment goes to by default.
+        if (W.m && !W.m.sender && hit.sender) W.m.sender = hit.sender;
         W.commentThreads = Array.isArray(hit.comment_threads) ? hit.comment_threads.slice() : [];
         if (W.m) W.m.comment_threads = W.commentThreads;
         syncFrameComments(W);
@@ -3085,7 +3105,7 @@
         anchorSection: section,
         parentBodySha: W.frameSha || W.sha || null,
         hasPrivate: mine,
-        parentMsg: Object.assign({}, W.m, { comment_threads: W.commentThreads || [] }),
+        parentMsg: commentMsg(W),
         anchorRect: { left: pg.left, top: pg.top, right: pg.right, bottom: pg.bottom },
         bounds: pg.bounds,
       };
@@ -3181,7 +3201,7 @@
           ? orderedTids.map((id) => all.find((t) => t && t.id === id)).filter(Boolean)
           : all;
         if (!picked.length) return;
-        const msgObj = Object.assign({}, W.m, { comment_threads: all });
+        const msgObj = commentMsg(W);
         if (picked.length === 1) markWidgetCommentSeen(W, picked[0]);
         ui.openList(msgObj, picked, anchorEl || W.commentBtn || W.moreBtn, rect || null);
       });

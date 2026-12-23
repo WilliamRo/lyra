@@ -520,6 +520,12 @@
     return node;
   }
 
+  // Task #449: a message id as a number. Ids read back from the page or a link are strings.
+  function msgId(v) {
+    const n = typeof v === 'number' || typeof v === 'string' ? Number(v) : NaN;
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+
   const notebooks = new Map();
   let currentWindow;
   let widgetBridge = null;
@@ -877,7 +883,7 @@
   function syncDraftBoxMeta(box, pending, targetInfo, o) {
     box.dataset.guestNoAgents = o.guestNoAgents ? '1' : '0';
     if (targetInfo.showSelector) {
-      pending.targetId = resolveTargetId(targetInfo, pending.targetId);
+      pending.targetId = resolveTargetId(targetInfo, pending.targetPicked ? pending.targetId : null);
     } else if (!o.fetching) {
       pending.targetId = null;
     }
@@ -890,6 +896,7 @@
     if (typeof o.syncRecipient === 'function') {
       o.syncRecipient(box, targetInfo, pending.targetId, function (pickedId) {
         pending.targetId = pickedId != null ? Number(pickedId) : null;
+        pending.targetPicked = pickedId != null;
         box.dataset.targetId = pending.targetId != null ? String(pending.targetId) : '';
       });
     }
@@ -1037,6 +1044,74 @@
     const hasHighlights = root.CSS?.highlights && root.Highlight;
     let queued;
 
+    // Task #449: a widget kept open from the Atrium can belong to a message far outside the loaded page. The window's
+    // message then comes from the widget itself, from the copy the window last had, or from the server.
+    let parent = null;                    // {mid, msg}: the open window's own copy
+    let parentRead = null;                // {mid, failed}: reading it from the server
+
+    function ownMsg(msg, mid) {
+      const conv = d.getConv?.();
+      return !!msg && msgId(msg.id) === mid
+        && (msg.conversation_id == null || !conv || Number(msg.conversation_id) === Number(conv.id));
+    }
+
+    function here() { return {scope: d.scope || 'home', convId: d.getConv?.()?.id}; }
+
+    function resolveParentMsg(v) {
+      const mid = msgId(v);
+      if (mid == null) return null;
+      const msg = d.getMsg?.(mid) || widgetBridge?.getMsg?.(mid, here()) || (parent?.mid === mid ? parent.msg : null);
+      return msg && msg.id !== mid ? {...msg, id: mid} : msg || null;
+    }
+
+    // A changed thread goes to every copy of its message: the page's, the open widget's and the window's.
+    function noteThread(v, thread) {
+      const mid = msgId(v);
+      if (mid == null || !thread) return;
+      d.updateParentThread?.(mid, thread);
+      widgetBridge?.updateParentThread?.(mid, thread, here());
+      if (parent?.mid === mid) {
+        parent.msg = {...parent.msg, comment_threads: patchThreadList(parent.msg.comment_threads, thread)};
+      }
+    }
+
+    function readParent(mid) {
+      if (parentRead?.mid !== mid) {
+        const job = parentRead = {mid, failed: false};
+        const convId = d.getConv?.()?.id;
+        const read = convId == null ? Promise.reject()
+          : d.api('GET', '/api/v1/conversations/' + convId + '/messages?around=' + mid + '&limit=1');
+        read.then(r => (r?.messages || []).find(m => ownMsg(m, mid)), () => null).then(hit => {
+          if (parentRead !== job) return;                  // the window was closed, or shows something else by now
+          if (hit) {
+            parent = {mid, msg: hit};
+            parentRead = null;
+          } else {
+            job.failed = true;
+          }
+          patchParentById(mid);
+          syncMobileSheet();
+        });
+      }
+      showParentRead();
+    }
+
+    // The window is never blank: it says that the message is loading, or that it could not be loaded.
+    function showParentRead() {
+      const state = parentRead?.failed ? 'failed' : 'loading';
+      if (!panel || panel.firstChild?.dataset?.read === state) return;
+      const hadFocus = panel.contains(root.document.activeElement);
+      panel.classList.remove('is-chooser');
+      syncHeader(pending ? 'create' : 'thread', null, null, syncOpts(null));
+      panel.replaceChildren(state === 'loading'
+        ? el('div', {class: 'comment-load-status muted', role: 'status', 'data-read': state, text: 'Loading message\u2026'})
+        : el('div', {class: 'comment-load-status', role: 'alert', 'data-read': state}, el('div', {class: 'lazy-error'},
+          el('span', {text: 'Could not load this message.'}),
+          el('button', {class: 'ghost ctl-face comment-retry', type: 'button', text: 'Retry',
+            onclick: () => { const mid = activeMid; parentRead = null; if (mid != null) readParent(mid); }}))));
+      if (hadFocus) win.header.focus({preventScroll: true});
+    }
+
     let painted = new Set(), draftMark = null;
     const size = m => m.range.to - m.range.from;
     const innerFirst = (a, b) => size(a) - size(b) || b.id - a.id;        // shortest quote, then the newest
@@ -1130,7 +1205,7 @@
     }
 
     function syncMessageEl(node, msg) {
-      const mid = msg.id, threads = msg.comment_threads || [];
+      const mid = msgId(msg.id) ?? msg.id, threads = msg.comment_threads || [];
       const button = syncCommentBadge(node, msg, threads.length ? syncOpts(msg) : null);
       const removed = !threads.length && anchors.delete(mid);
       if (threads.length) anchors.set(mid, threads.map(t => ({node, thread: t, range: findQuoteRange(node, t.quote_text, t)})));
@@ -1142,7 +1217,7 @@
           const list = hits(ev, mid);
           if (!list.length) return;
           ev.preventDefault(); ev.stopPropagation();
-          openList(d.getMsg(mid), list, node.querySelector('.comment-count'), {
+          openList(resolveParentMsg(mid), list, node.querySelector('.comment-count'), {
             left: ev.clientX, right: ev.clientX, top: ev.clientY, bottom: ev.clientY
           });
         }, true);
@@ -1547,24 +1622,28 @@
       var noAgents = isGuestNoAgents();
       if (form.id === 'comment-sheet-form') {
         if (!pending) return;
-        var pmSheet = d.getMsg ? d.getMsg(pending.parentMsgId) : null;
+        var pmSheet = resolveParentMsg(pending.parentMsgId);
         var tiSheet = resolveCommentTarget(conv, pmSheet, null, null, projects, noAgents);
-        syncRecipient(form, tiSheet, pending.targetId, function (pickedId) { pending.targetId = pickedId; });
+        syncRecipient(form, tiSheet, pending.targetId, function (pickedId) {
+          pending.targetId = pickedId;
+          pending.targetPicked = pickedId != null;
+        });
         return;
       }
       if (form.classList && form.classList.contains('comment-draft-box')) {
         if (!pending) return;
-        var pmDraft = d.getMsg ? d.getMsg(pending.parentMsgId) : null;
+        var pmDraft = resolveParentMsg(pending.parentMsgId);
         var tiDraft = resolveCommentTarget(conv, pmDraft, null, null, projects, noAgents);
         syncRecipient(form, tiDraft, pending.targetId, function (pickedId) {
           pending.targetId = pickedId;
+          pending.targetPicked = pickedId != null;
           form.dataset.targetId = pickedId != null ? String(pickedId) : '';
         });
         return;
       }
       if (activeTid != null) {
         var entry = loaded.get(activeTid);
-        var pmReply = activeMid != null && d.getMsg ? d.getMsg(activeMid) : null;
+        var pmReply = resolveParentMsg(activeMid);
         var th = (pmReply && (pmReply.comment_threads || []).find(function (t) { return t.id === activeTid; })) || (entry && entry.thread);
         var tiReply = resolveCommentTarget(conv, pmReply, th, (entry && entry.messages) || [], projects, noAgents);
         var saved = drafts.get(activeTid);
@@ -2027,10 +2106,15 @@
 
     function patchParentById(parentMid) {
       if (parentMid == null || !d.getMsg || !d.getMsgNode) return;
-      var msg = d.getMsg(parentMid);
-      var node = d.getMsgNode(parentMid);
+      var mid = msgId(parentMid);
+      if (mid == null) return;
+      var msg = resolveParentMsg(mid);
+      var node = d.getMsgNode(mid);
       if (msg && node) syncMessageEl(node, msg);
-      else if (msg && activeMid === parentMid) renderPanel(msg);
+      else if (activeMid !== mid) return;
+      else if (msg) renderPanel(msg);
+      else if (activeTid && loaded.get(activeTid)?.thread) renderPanel({id: mid});      // the thread is enough
+      else readParent(mid);
     }
 
     function maybeMarkCommentRead(thread) {
@@ -2083,7 +2167,7 @@
         }
         loaded.set(tid, { thread: r.thread, messages: r.messages || [], loading: false, error: '' });
         if (r.thread && d.updateParentThread) {
-          d.updateParentThread(r.thread.parent_message_id, r.thread);
+          noteThread(r.thread.parent_message_id, r.thread);
           if (settledOpts.markRead && expanded.has(tid)) maybeMarkCommentRead(r.thread);
           patchParentById(r.thread.parent_message_id);
         }
@@ -2103,6 +2187,7 @@
           error: (e && e.message) || 'Could not load comment thread.',
         }));
         if (prev.thread) patchParentById(prev.thread.parent_message_id);
+        else if (activeTid === tid) patchParentById(activeMid);
       });
     }
 
@@ -2119,6 +2204,7 @@
       pending = null;
       draftMark = null;
       activeMid = activeTid = subset = null;
+      parent = parentRead = null;
       fromChooser = false;
       chooserContext = null;
       scrollBottomTid = null;
@@ -2128,6 +2214,8 @@
     }
 
     function begin(mid, tid, ids, rect, trigger) {
+      mid = msgId(mid) ?? mid;
+      parentRead = null;
       if (currentWindow && currentWindow !== hideWindow) currentWindow();
       currentWindow = hideWindow;
       closePopover(false);
@@ -2173,7 +2261,7 @@
       draftMark = null;
       if (fromList) {
         fromChooser = true;
-        chooserContext = { mid: t.parent_message_id, subset: subset };
+        chooserContext = { mid: msgId(t.parent_message_id), subset: subset };
       } else {
         fromChooser = false;
         chooserContext = null;
@@ -2186,26 +2274,32 @@
       if (!msg) return;
       pending = null;
       draftMark = null;
+      const mid = msgId(msg.id);
+      if (ownMsg(msg, mid)) parent = {mid, msg};
       if ((rect || threads.length === 1) && threads[0] && !threads[0].dismissed_at) {
         subset = threads.map(t => t.id);
         choose({...threads[0], parent_message_id: msg.id}, trigger, rect, threads.length > 1);
       } else {
         fromChooser = false;
-        chooserContext = { mid: msg.id, subset: threads.map(t => t.id) };
+        chooserContext = { mid, subset: threads.map(t => t.id) };
         begin(msg.id, null, threads.map(t => t.id), rect, trigger);
       }
     }
 
     function renderPanel(msg) {
       if (!panel || !msg) return;
+      if ('comment_threads' in msg) parent = {mid: msgId(msg.id), msg};
+      parentRead = null;
       const o = syncOpts(msg);
       if (pending) {
         panel.classList.remove('is-chooser');
         syncHeader('create', msg, null, o);
         let box = panel.querySelector('.comment-draft-box');
         if (!box) {
+          const waited = !!panel.firstChild && !activePopover && win.shell.contains(root.document.activeElement);
           box = buildDraftBox(pending, o);
           panel.replaceChildren(box);
+          if (waited) box.querySelector('textarea').focus({preventScroll: true});
         }
         syncQuoteStrip(box.querySelector('.comment-quote'), pending.highlight_color || 'amber', pending.quoteText,
           pending.anchorSection ? ('in ' + pending.anchorSection) : '', null);
@@ -2287,8 +2381,10 @@
       const isWidget = ctx.anchorKind === 'widget';
       const coords = isWidget ? (ctx.coords || {}) : coordinates(ctx);
       const anchorSection = isWidget ? (ctx.anchorSection || null) : null;
-      const key = JSON.stringify([ctx.messageId, ctx.anchorKind || 'body', ctx.quoteText, coords]);
-      const draft = drafts.get(key) || {key, parentMsgId: ctx.messageId, quoteText: ctx.quoteText,
+      const mid = msgId(ctx.messageId);
+      if (mid == null) return;
+      const key = JSON.stringify([mid, ctx.anchorKind || 'body', ctx.quoteText, coords]);
+      const draft = drafts.get(key) || {key, parentMsgId: mid, quoteText: ctx.quoteText,
         anchorKind: ctx.anchorKind || 'body', coords, anchorSection,
         parentBodySha: isWidget ? (ctx.parentBodySha || null) : null,
         hasPrivate: !!ctx.hasPrivate,
@@ -2304,11 +2400,14 @@
       if ((d.viewportWidth?.() ?? root.innerWidth) < 640) {
         currentWindow?.();
         currentWindow = hideWindow;
-        activeMid = ctx.messageId;
+        activeMid = mid;
+        if (ownMsg(ctx.parentMsg, mid)) parent = {mid, msg: ctx.parentMsg};
         pending = draft;
         pending.sheet = true;
         getCandidates(true);
-        openMobileSheet(draft, resolveCommentTarget(projectedConv(), d.getMsg(ctx.messageId) || ctx.parentMsg || null, null, null,
+        const msg = resolveParentMsg(mid);
+        if (msg) parent = {mid, msg};
+        openMobileSheet(draft, resolveCommentTarget(projectedConv(), msg, null, null,
           d.getProjects?.() || [], isGuestNoAgents()));
         paint();
       } else {
@@ -2316,7 +2415,8 @@
         pending.sheet = false;
         fromChooser = false;
         chooserContext = null;
-        begin(ctx.messageId, null, null, ctx.anchorRect || ctx.range?.getBoundingClientRect?.());
+        if (ownMsg(ctx.parentMsg, mid)) parent = {mid, msg: ctx.parentMsg};
+        begin(mid, null, null, ctx.anchorRect || ctx.range?.getBoundingClientRect?.());
         const ta = panel.querySelector('textarea');
         if (ta) { ta.focus({preventScroll: true}); growVisibleInputs(); }
       }
@@ -2362,6 +2462,14 @@
         mine.sending = false;
         var nowConv = d.getConv ? d.getConv() : null;
         if (convEpoch !== myEpoch || !nowConv || nowConv.id !== myConvId) return;
+        if (r && r.thread) {
+          loaded.set(r.thread.id, {
+            thread: r.thread,
+            messages: r.message ? [r.message] : [],
+            loading: false,
+            error: '',
+          });
+        }
         if (pending === mine) {
           closePopover(false);
           closeMention();
@@ -2372,15 +2480,7 @@
           chooserContext = null;
           if (r.thread) begin(mid, r.thread.id);
         }
-        if (r && r.thread) {
-          loaded.set(r.thread.id, {
-            thread: r.thread,
-            messages: r.message ? [r.message] : [],
-            loading: false,
-            error: '',
-          });
-          if (d.updateParentThread) d.updateParentThread(mid, r.thread);
-        }
+        if (r && r.thread) noteThread(mid, r.thread);
         patchParentById(mid);
         if (d.scheduleRefresh) d.scheduleRefresh({ convs: true, board: true });
       }).catch(function (e) {
@@ -2432,7 +2532,7 @@
         nextMsgs.sort(function (a, b) { return a.id - b.id; });
         loaded.set(tid, { thread: r.thread, messages: nextMsgs, loading: false, error: '' });
         if (r.thread && d.updateParentThread) {
-          d.updateParentThread(r.thread.parent_message_id, r.thread);
+          noteThread(r.thread.parent_message_id, r.thread);
           dismissedOpen.delete(r.thread.parent_message_id);
           scrollBottomTid = tid;
           patchParentById(r.thread.parent_message_id);
@@ -2460,7 +2560,7 @@
         var prev = loaded.get(tid);
         if (prev) loaded.set(tid, Object.assign({}, prev, { thread: r.thread }));
         if (dismissed && activeTid === tid) win?.close();
-        if (d.updateParentThread) d.updateParentThread(r.thread.parent_message_id, r.thread);
+        noteThread(r.thread.parent_message_id, r.thread);
         patchParentById(r.thread.parent_message_id);
         if (d.scheduleRefresh) d.scheduleRefresh({ convs: true, board: true });
       }).catch(function (e) {
@@ -2481,7 +2581,7 @@
         if (!sw.parentNode) headLeft.insertBefore(sw, headLeft.firstChild);
       }
       if (targetInfo.showSelector) {
-        pend.targetId = resolveTargetId(targetInfo, pend.targetId);
+        pend.targetId = resolveTargetId(targetInfo, pend.targetPicked ? pend.targetId : null);
       } else if (!fetching) {
         pend.targetId = null;
       }
@@ -2490,13 +2590,16 @@
         ta.setAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter');
       }
       if (form) {
-        syncRecipient(form, targetInfo, pend.targetId, function (pickedId) { pend.targetId = pickedId; });
+        syncRecipient(form, targetInfo, pend.targetId, function (pickedId) {
+          pend.targetId = pickedId;
+          pend.targetPicked = pickedId != null;
+        });
       }
     }
 
     function syncMobileSheet() {
       if (!pending || !pending.sheet || !isSheetOpen()) return;
-      var parentMsg = d.getMsg ? d.getMsg(pending.parentMsgId) : null;
+      var parentMsg = resolveParentMsg(pending.parentMsgId);
       var targetInfo = resolveCommentTarget(projectedConv(), parentMsg, null, null, d.getProjects ? d.getProjects() : [], isGuestNoAgents());
       applyMobileSheetMeta(pending, targetInfo);
     }
@@ -2704,7 +2807,7 @@
       if (type === 'comment') {
         if (inConv && payload.parent_message_id != null && payload.thread_id != null) {
           if (payload.op === 'dismissed' || payload.op === 'reopened') {
-            var pMsg = d.getMsg ? d.getMsg(payload.parent_message_id) : null;
+            var pMsg = resolveParentMsg(payload.parent_message_id);
             var curT = pMsg && (pMsg.comment_threads || []).find(function (t) { return t.id === payload.thread_id; });
             if (curT) {
               curT.dismissed_at = payload.op === 'dismissed' ? (Date.now() / 1000) : null;
@@ -2874,12 +2977,13 @@
       canWriteConv: canWrite,
       showWidgetPill: showWidgetPill,
       refreshWidgetStatus: function (mid) {
-        if (activeMid === mid && d.getMsg) {
-          var m = d.getMsg(mid);
-          if (m) renderPanel(m);
-        }
+        if (activeMid == null || activeMid !== msgId(mid)) return;
+        var m = resolveParentMsg(mid);
+        if (m) renderPanel(m);
+        syncMobileSheet();
       },
       getWidgetHighlights: function (mid) {
+        mid = msgId(mid);
         return {
           activeTid: activeMid === mid ? activeTid : null,
           pending: pending && pending.parentMsgId === mid && pending.anchorKind === 'widget' ? {
