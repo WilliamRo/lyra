@@ -28,6 +28,13 @@
   const MEDIA_CONC = 4;
   const MEDIA_QUEUE_MAX = 32;
   const MEDIA_MIMES = new Set(['image/webp', 'image/png', 'image/jpeg', 'image/gif']);
+  // Task #447: the shell's own digest (v) lets the browser keep it instead of asking on every open. It is kept with its
+  // headers, so the policy it is served under is part of the address too (p): a change to either must be a new address.
+  // test_task447_e2e.py names the right value when one of them changes.
+  const SHELL_QUERY = '?v=7bbc85b5&p=e2a3dc94';
+  // Verified bundles kept across reloads, per viewer.
+  const BUNDLE_DB = 'lyra-widget-bundles-v1-';
+  const BUNDLE_KEEP = { count: 32, bytes: 8 * 1024 * 1024, waitMs: 250 };
   const FRAME_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; " +
     "font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
   // Chart tokens (validated: blue/red diverging pair against Lyra's card surface, both themes).
@@ -2981,14 +2988,14 @@
       }
       W.port.postMessage({ type: 'lw:comments', items });
     }
-    function syncCommentChrome(W) {
+    function syncCommentChrome(W, knownW) {
       if (!W || !W.commentBtn) return;
       const threads = Array.isArray(W.commentThreads) ? W.commentThreads : [];
       const liveCount = threads.filter((t) => t && t.dismissed_at == null).length;
       const total = threads.length;
       const unread = hasUnreadComments(W);
       const isStageView = !!(W.floating || W.expanded);
-      const cardW = W.card ? W.card.offsetWidth : 0;
+      const cardW = knownW || (W.card ? W.card.offsetWidth : 0);
       const narrowCard = (cardW > 0 && cardW < 380) || (host.isPhone() && W.floating && W.dockMode);
       W.commentBtn.hidden = !isStageView || total === 0 || narrowCard;
       if (W.commentNum) W.commentNum.textContent = String(liveCount || total);
@@ -4443,10 +4450,13 @@
       const d = ev.data;
       if (ev.origin !== 'null' || !d || (d.type !== 'lw:shell' && d.type !== 'lw:hello')) return;
       for (const W of cards.values()) {
+        if (W.shell && ev.source === W.shell.frame.contentWindow) {
+          if (d.type === 'lw:shell') W.shell.ready = ev.source;
+          return;
+        }
         if (!W.frame || ev.source !== W.frame.contentWindow) continue;
         if (d.type === 'lw:shell' && W.html && !W.booted) {
-          W.booted = true;
-          W.frame.contentWindow.postMessage({ type: 'lw:boot', html: W.html }, '*');
+          boot(W);
         } else if (d.type === 'lw:hello' && d.nonce === W.nonce && !W.port) {
           connect(W);
         }
@@ -4708,8 +4718,11 @@
       W.grip.addEventListener('dragstart', (ev) => ev.preventDefault());
       const card = el('div', { class: 'lw-card' + (live ? ' is-live' : ''), 'data-widget-mid': W.mid, 'data-lw-scope': W.scope, tabindex: '-1' },
         W.head, W.filesBar, W.summary, W.box, W.audioHost, W.text, W.strip, W.statusLive, W.grip);
+      // Ending the opening glide moves the card, so a press on a button waits for its click: ended at once, the button
+      // slips from under the pointer and the click is lost (Task #447).
+      card.addEventListener('click', () => { if (W.floatAnimKind === 'enter') finishFloatAnim(W); }, true);
       card.addEventListener('pointerdown', (ev) => {
-        if (W.floatAnimKind === 'enter') finishFloatAnim(W);
+        if (W.floatAnimKind === 'enter' && !(ev.target.closest && ev.target.closest('button'))) finishFloatAnim(W);
         if (isDesktopWindowCard(W)) {
           const prevFocused = prevFocusedForEvent(ev);
           const wasAlreadyFocused = prevFocused === W && (!!W.frameFocused || !!(W.card && W.card.contains(document.activeElement)));
@@ -5001,7 +5014,8 @@
     }, 15000);
 
     // ---- loading a frame ----
-    async function load(W) {
+    // initialState: the state a launch has just read (Task #447), so the same answer is not asked for twice.
+    async function load(W, { initialState = null } = {}) {
       if (W.loading || W.frame || collapsed.has(W.key)) return;
       if (W.remote && !trusted.has(trustKey(W))) { showTrust(W); return; }
       if (W.env.supported === false) { showFailure(W, `${W.env.orgName || 'This org'} runs an older Lyra without widgets.`, false); return; }
@@ -5014,16 +5028,20 @@
       // never run: the load starts again for the newer digest (or asks again, for a joined org's widget).
       const reqSha = W.sha;
       const botSeq0 = W.botSeq || 0;
-      const stateRead = fetchState(W);
+      const stateRead = initialState ? Promise.resolve(initialState) : fetchState(W);
       stateRead.catch(() => {});
+      const shell = mountShell(W);
       let html = null, state = null, changed = null, failure = null;
       try { html = await bundle(W, reqSha); } catch (e) { if (e && e.changed) changed = e.changed; else failure = e; }
       try { state = await stateRead; } catch (e) { if (!failure && !changed) failure = e; }
-      if (gen !== W.gen || cards.get(W.key) !== W) return;
+      if (gen !== W.gen || cards.get(W.key) !== W) { dropShell(W, shell); return; }
       W.loading = false;
+      // An event may have brought a newer state (or patched this one) while the bundle was read.
+      if (initialState && W.state && W.state !== initialState && W.state.rev >= initialState.rev) state = W.state;
       if (state) { seenRev(W, state.rev); noteSummary(W, state.summary, state.rev); state = noteBotState(W, state, botSeq0); }
       const moved = state && state.bundle_sha256 && state.bundle_sha256 !== reqSha ? state.bundle_sha256 : null;
       const target = moved || changed || (W.sha !== reqSha ? W.sha : null);
+      if (target || failure || !cardLiveConnected(W) || !hasRoom(W)) dropShell(W, shell);   // nothing will run in it
       if (target) {
         adopt(W, target, !moved);                 // without a moved state, a 409 named it (or an event already did)
         if (W.remote && !trusted.has(trustKey(W))) {
@@ -5065,6 +5083,7 @@
       }
       W.state = newest(W.state, state);
       if (W.staged && isEnded(W)) {
+        dropShell(W, shell);
         closeRuntime(W.key, { ended: true, reason: 'ended' });
         return;
       }
@@ -5081,6 +5100,10 @@
     async function bundle(W, sha) {
       sha = sha || W.sha;
       if (bundles.has(sha)) return bundles.get(sha);
+      const keep = keepsBundle(W), acct0 = curAccountGen(), sess0 = curSessionGen();
+      const mine = () => curAccountGen() === acct0 && curSessionGen() === sess0;
+      const kept = keep ? await keptBundle(sha) : null;
+      if (kept != null) { if (mine()) bundles.set(sha, kept); return kept; }
       let res;
       try {
         res = await W.api('GET', `/api/v1/messages/${W.mid}/widget/bundle?sha256=${sha}`);
@@ -5092,8 +5115,86 @@
       if (!res || res.sha256 !== sha || typeof res.html !== 'string' || await sha256Hex(res.html) !== sha) {
         throw { integrity: true };
       }
-      bundles.set(sha, res.html);
+      if (mine()) {                                // read for someone who has signed out since: kept nowhere
+        bundles.set(sha, res.html);
+        if (keep) keepBundle(sha, res.html);
+      }
       return res.html;
+    }
+
+    // ---- Task #447: bundles kept across reloads ----
+    // Only the Owner's browser keeps one, and only of this Lyra's own widgets: the server answers everyone else no-store,
+    // and nothing of a joined org is stored here. The copy saves the download, never the permission check: load() still
+    // needs a state read that names this digest, and the bytes are hashed again before they run.
+    // One database per viewer. app.js drops every 'lyra-…-<viewer id>' at sign-out, also when this file never loaded.
+    let bundleDb = null;                           // { pid, db, open: Promise<IDBDatabase | null> }
+    function keepsBundle(W) { return W.scope === 'local' && !W.remote && !viewerIsGuest() && viewerIdNow() != null; }
+    function closeBundleDb(slot) {
+      if (!slot) return;
+      if (bundleDb === slot) bundleDb = null;
+      if (slot.db) { try { slot.db.close(); } catch (_e) { /* closed */ } slot.db = null; }
+    }
+    function openBundleDb() {
+      const pid = viewerIdNow();
+      if (pid == null || !root.indexedDB) return Promise.resolve(null);
+      if (bundleDb && bundleDb.pid === pid) return bundleDb.open;
+      closeBundleDb(bundleDb);
+      const slot = bundleDb = { pid, db: null, open: null };
+      slot.open = new Promise((resolve) => {
+        const none = () => { closeBundleDb(slot); resolve(null); };
+        let req;
+        try { req = root.indexedDB.open(BUNDLE_DB + pid, 1); } catch (_e) { none(); return; }
+        req.onupgradeneeded = () => { req.result.createObjectStore('html'); req.result.createObjectStore('used'); };
+        req.onerror = none;
+        req.onsuccess = () => {
+          slot.db = req.result;
+          if (bundleDb !== slot) { none(); return; }              // purged while it opened
+          slot.db.onversionchange = slot.db.onclose = () => closeBundleDb(slot);   // a purge from another tab
+          resolve(slot.db);
+        };
+      });
+      return slot.open;
+    }
+    const idbDone = (req) => new Promise((resolve, reject) => { req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
+    async function keptBundle(sha) {
+      const read = async () => {
+        const db = await openBundleDb();
+        if (!db) return null;
+        const html = await idbDone(db.transaction('html').objectStore('html').get(sha));
+        if (html === undefined) return null;
+        const good = typeof html === 'string' && await sha256Hex(html) === sha;
+        const tx = db.transaction(['html', 'used'], 'readwrite'), used = tx.objectStore('used');
+        if (good) used.get(sha).onsuccess = (ev) => { used.put({ at: Date.now(), bytes: (ev.target.result || {}).bytes || html.length }, sha); };
+        else { tx.objectStore('html').delete(sha); used.delete(sha); }
+        return good ? html : null;
+      };
+      // A store that is blocked, broken or slow never holds a widget back: it is read from the server instead.
+      let timer;
+      const late = new Promise((resolve) => { timer = setTimeout(resolve, BUNDLE_KEEP.waitMs, null); });
+      try { return await Promise.race([read().catch(() => null), late]); } finally { clearTimeout(timer); }
+    }
+    async function keepBundle(sha, html) {
+      try {
+        const bytes = new TextEncoder().encode(html).length, db = await openBundleDb();
+        if (!db || bytes > BUNDLE_KEEP.bytes) return;
+        const tx = db.transaction(['html', 'used'], 'readwrite'), store = tx.objectStore('html'), used = tx.objectStore('used');
+        store.put(html, sha);
+        used.put({ at: Date.now(), bytes }, sha);
+        const [keys, rows] = await Promise.all([idbDone(used.getAllKeys()), idbDone(used.getAll())]);
+        const old = keys.map((k, i) => ({ k, at: rows[i].at, bytes: rows[i].bytes })).filter((x) => x.k !== sha).sort((a, b) => b.at - a.at);
+        let count = 1, total = bytes;
+        for (const x of old) {
+          if (++count <= BUNDLE_KEEP.count && (total += x.bytes) <= BUNDLE_KEEP.bytes) continue;
+          store.delete(x.k); used.delete(x.k);
+        }
+      } catch (_e) { /* full, private or gone: the next load reads it from the server */ }
+    }
+    function purgeBundles(pid) {
+      bundles.clear();
+      const who = pid != null && pid !== '' ? pid : (bundleDb && bundleDb.pid);
+      closeBundleDb(bundleDb);
+      if (who == null || !root.indexedDB) return;
+      try { root.indexedDB.deleteDatabase(BUNDLE_DB + who); } catch (_e) { /* ignore */ }
     }
 
     // ahead: the digest came from a 409, which names no revision (it is newer than W.knownRev).
@@ -5181,23 +5282,72 @@
       return W.api('GET', `/api/v1/messages/${W.mid}/widget`).then((st) => { W.readAt = Date.now(); noteRecords(W, st.records_rev); return st; });
     }
 
+    // ---- Task #447: the shell ----
+    // While the board and server are of different builds the plain address always answers; a digest from the old one would not.
+    function shellUrl() {
+      const url = host.assetUrl('widget-frame.html'), lazy = root.LyraLazy;
+      return url.includes('?') || !lazy || typeof lazy.isSkewed !== 'function' || lazy.isSkewed() ? url : url + SHELL_QUERY;
+    }
+    // The empty shell loads beside the bundle read instead of after it. It holds nothing until frame() adopts it, and a
+    // load that ends any other way drops it. It is W.shell, not W.frame, so nothing takes it for a running widget.
+    function mountShell(W) {
+      dropShell(W);
+      const f = el('iframe', { class: 'lw-shell', sandbox: 'allow-scripts', referrerpolicy: 'no-referrer', loading: 'eager',
+        'aria-hidden': 'true', tabindex: '-1', scrolling: isInlinePreview(W) ? 'no' : null });
+      const shell = W.shell = { frame: f, ready: null };
+      W.body.append(f);
+      f.src = shellUrl();
+      return shell;
+    }
+    function dropShell(W, only) {
+      const shell = W.shell;
+      if (!shell || (only && shell !== only)) return;
+      W.shell = null;
+      shell.frame.remove();
+    }
+    function boot(W) {
+      W.booted = true;
+      W.frame.contentWindow.postMessage({ type: 'lw:boot', html: W.html }, '*');
+    }
+    // One hidden shell, once, so that the first real one comes from the browser's cache (only a frame fills that cache).
+    let shellWarm = false;
+    function warmShell() {
+      if (shellWarm) return;
+      shellWarm = true;
+      if (viewerIdNow() != null && !viewerIsGuest()) openBundleDb();
+      const url = shellUrl();
+      if (mountedOrder.length || !url.includes('?')) return;
+      const f = el('iframe', { sandbox: 'allow-scripts', referrerpolicy: 'no-referrer', 'aria-hidden': 'true', tabindex: '-1',
+        style: 'position:fixed;width:1px;height:1px;border:0;visibility:hidden;pointer-events:none' });
+      f.onload = () => f.remove();
+      f.src = url;                                 // first: an empty frame reports itself loaded as soon as it is added
+      document.body.append(f);
+    }
+    let bootHead = null;                           // the kit and the bridge are the same for every widget
+
     function frame(W, html, sha, state) {
       W.frameSha = sha || W.sha;
       W.frameState = state || W.state;
       W.nonce = nonce();
       W.booted = false;
       W.port = null;
-      W.html = '<!doctype html><html><head><meta charset="utf-8">' +
+      bootHead = bootHead || '<!doctype html><html><head><meta charset="utf-8">' +
         `<meta http-equiv="Content-Security-Policy" content="${FRAME_CSP}">` +
-        '<style>' + KIT_CSS + '</style><script>(' + bridge.toString() + ')(' + JSON.stringify(W.nonce) + ',' +
-        JSON.stringify(features(W)) + ');</' + 'script></head>' +
-        html;
+        '<style>' + KIT_CSS + '</style><script>(' + bridge.toString() + ')(';
+      W.html = bootHead + JSON.stringify(W.nonce) + ',' + JSON.stringify(features(W)) + ');</' + 'script></head>' + html;
       W.body.classList.remove('is-msg');
-      W.frame = el('iframe', { class: 'lw-frame', sandbox: 'allow-scripts', title: W.m.widget.title,
-        referrerpolicy: 'no-referrer', loading: 'eager', scrolling: isInlinePreview(W) ? 'no' : null });
+      if (!W.shell || W.shell.frame.parentNode !== W.body) mountShell(W);      // a hot swap, or the body was rebuilt meanwhile
+      const shell = W.shell;
+      W.shell = null;
+      W.frame = shell.frame;
+      W.frame.className = 'lw-frame';
+      W.frame.title = W.m.widget.title;
+      W.frame.removeAttribute('aria-hidden');
+      W.frame.removeAttribute('tabindex');
       W.frame.style.height = W.body.style.height;
-      W.body.replaceChildren(W.frame);
-      W.frame.src = host.assetUrl('widget-frame.html');
+      for (const n of Array.from(W.body.childNodes)) if (n !== W.frame) n.remove();   // the frame itself never moves: that reloads it
+      // Moving the card can restart its shell, and the window that said it was ready is then gone: wait for the new one.
+      if (shell.ready && shell.ready === W.frame.contentWindow) boot(W);
       clearTimeout(W.readyTimer);
       W.readyTimer = setTimeout(() => { if (!W.ready) showFailure(W, "This widget didn't start.", true); }, READY_MS);
       syncInlinePreview(W);
@@ -6582,6 +6732,7 @@
         W.chatQueue = (W.chatQueue || []).concat(W.chatRecoverQueue);
         W.chatRecoverQueue = null;
       }
+      dropShell(W);
       if (W.frame) W.frame.remove();
       W.frame = null;
       W.gen = (W.gen || 0) + 1;
@@ -6989,6 +7140,7 @@
       }
       const evId = posInt(Number(d.message_id));
       const evKey = evId ? key(evScope, evId) : null;
+      if (evKey && pendingLaunches.has(evKey)) pendingLaunches.get(evKey).stale = true;   // Task #447: news while its state is read
       if (type === 'widget_lease') {
         if (evScope === 'local' && root.LyraWidgetEditor && typeof root.LyraWidgetEditor.onLeaseEvent === 'function') {
           root.LyraWidgetEditor.onLeaseEvent(d);
@@ -7143,6 +7295,7 @@
 
     function refreshScope(scope) {
       if (!scope) return;
+      for (const [k, tok] of pendingLaunches) if (k.startsWith(scope + ':')) tok.stale = true;
       for (const W of Array.from(cards.values())) {
         if (!W.staged || W.scope !== scope) continue;
         if (W.card) paint(W);
@@ -7152,6 +7305,7 @@
       }
     }
     function refreshStaged() {
+      for (const tok of pendingLaunches.values()) tok.stale = true;
       for (const W of Array.from(cards.values())) {
         if (!W.staged || W.remote) continue;
         if (W.card) paint(W);
@@ -7283,6 +7437,7 @@
       if (scope === 'local') {
         if (minTrayEl) { minTrayEl.remove(); minTrayEl = null; }
         deleteFilesDbDirect(viewerIdNow());
+        purgeBundles(viewerIdNow());
         maybeRemoveStage();
         notifyRuntimes();
       } else if (closedAnyStaged) {
@@ -7311,6 +7466,7 @@
         for (const W of cards.values()) if (W.scope === 'local') filesMod.onFrameTeardown(W);
       }
       deleteFilesDbDirect(pid);
+      purgeBundles(pid);
       if (minTrayEl) { minTrayEl.remove(); minTrayEl = null; }
       maybeRemoveStage();
       syncWidgetKeyShield();
@@ -7696,7 +7852,7 @@
       W.returnToKind = (!fromStage && isNarrowPhone() && (ae0 === W.showAllBtn || !W.expandBtn || W.expandBtn.hidden)) ? 'showall' : null;
       W.returnTo = (o.triggerEl && !inAtrium(o.triggerEl) ? o.triggerEl : null) || (ae0 && W.card.contains(ae0) ? ae0 : (isNarrowPhone() && W.showAllBtn && !W.showAllBtn.hidden ? W.showAllBtn : W.expandBtn));
       W.expanded = true;                             // R5 (#3217): first, so the load below always has room (as float)
-      if (!W.frame) { makeRoom(W, true); load(W); }
+      if (!W.frame) { makeRoom(W, true); load(W, { initialState: o.initialState }); }
       if (!fromStage) {
         const heldH = Math.round(W.card.offsetHeight);
         W.held = el('div', { class: 'lw-held', style: `height:${heldH}px` }, ico('expand', 14), el('span', { text: 'Open in full view' }));
@@ -7902,10 +8058,12 @@
       if (W.floating && W.dockMode) { stage = dockHeight(); border = 1; }
       else if (W.floating) stage = (W.placedRect || W.floatRect) ? (W.placedRect || W.floatRect).h : FLOAT_MIN.h;
       else { stage = kbOpen ? kbH : ((W.card && W.card.clientHeight) || layoutHeight()); border = 0; }
-      const avail = Math.max(0, Math.round(stage - border - chrome(W)));
+      const m = W.motion;
+      const avail = Math.max(0, Math.round(stage - border - (m && m.chrome != null ? m.chrome : chrome(W))));
       if (W.frame) W.frame.style.height = avail + 'px';
       W.body.style.height = avail + 'px';
-      syncCommentChrome(W);
+      if (!m) syncCommentChrome(W);
+      else if (W.placedRect && m.narrow !== (W.placedRect.w < 380)) { m.narrow = W.placedRect.w < 380; syncCommentChrome(W, W.placedRect.w); }
       if (force || avail !== W.availH) { W.availH = avail; postViewport(W); }
     }
     function composerTop(x, w) {
@@ -7926,15 +8084,45 @@
     function floatMinW() {
       return (typeof root.matchMedia === 'function' && root.matchMedia('(width >= 640px) and (pointer: coarse)').matches) ? 360 : FLOAT_MIN.w;
     }
+    function clampBox() { return { minW: floatMinW(), iw: innerWidth, ih: innerHeight }; }
+    // Task #447: a floating card on the move. Reading the window or the card's own parts mid-gesture forces a layout in
+    // every frame, so a gesture reads them once and again only after a resize (box) or when a part changes size (chrome).
+    // A drag leaves left/top where they were and carries the card with a transform: the compositor moves one finished
+    // picture and nothing is laid out or painted. The real place is written once, when the gesture ends.
+    function beginMotion(W, resizing) {
+      cancelFloatAnim(W);
+      const m = W.motion = { base: W.placedRect || W.floatRect, box: null, chrome: null, ro: null };
+      if (resizing) {
+        m.chrome = chrome(W);
+        if (typeof ResizeObserver === 'function') {
+          m.ro = new ResizeObserver(() => { if (W.motion === m) { m.chrome = chrome(W); fit(W); } });
+          for (const n of [W.head, W.filesBar, W.audioHost, W.strip, W.text]) if (n) m.ro.observe(n);
+        }
+      }
+      W.card.classList.add(resizing ? 'is-resizing' : 'is-dragging');
+      return m;
+    }
+    function motionBox(W) { return W.motion.box || (W.motion.box = clampBox()); }
+    function endMotion(W) {
+      const m = W.motion;
+      if (!m) return;
+      W.motion = null;
+      if (m.ro) m.ro.disconnect();
+      if (!W.card) return;
+      W.card.style.transform = '';
+      if (W.floating && !W.minimized) placeFloat(W);
+      void W.card.offsetHeight;                    // settle the last height while transitions are still off
+      W.card.classList.remove('is-dragging', 'is-resizing');
+    }
     // Inside the window, and free to cover the composer (Task #440). A resize keeps the corner it started from, a drag
     // keeps the size. A first placement (default or cascaded, polite) still lands above the composer.
-    function clampRect(r, resize, polite) {
-      const minW = floatMinW();
+    function clampRect(r, resize, polite, box = clampBox()) {
+      const { minW, iw, ih } = box;
       let { x, y, w, h } = r;
-      if (resize) w = Math.min(w, innerWidth - 8 - x);
-      w = Math.max(minW, Math.min(w, innerWidth - 16));
-      x = Math.min(Math.max(8, x), Math.max(8, innerWidth - w - 8));
-      const floor = polite ? composerTop(x, w) - 8 : innerHeight - 8;
+      if (resize) w = Math.min(w, iw - 8 - x);
+      w = Math.max(minW, Math.min(w, iw - 16));
+      x = Math.min(Math.max(8, x), Math.max(8, iw - w - 8));
+      const floor = polite ? composerTop(x, w) - 8 : ih - 8;
       if (resize) h = Math.min(h, floor - y);
       h = Math.max(FLOAT_MIN.h, Math.min(h, floor - 8));
       y = Math.min(Math.max(8, y), Math.max(8, floor - h));
@@ -7991,9 +8179,11 @@
         }
       } else {
         if (!W.floatRect) W.floatRect = initialFloatRect(W);
-        const rect = clampRect(W.floatRect);
+        const rect = clampRect(W.floatRect, false, false, W.motion ? motionBox(W) : undefined);
         W.placedRect = rect;
         s.left = rect.x + 'px'; s.top = rect.y + 'px'; s.width = rect.w + 'px'; s.height = rect.h + 'px';
+        // Something else placed the card mid-drag (the window or the composer changed): carry on from here.
+        if (W.motion) { W.motion.base = rect; s.transform = ''; }
       }
       fit(W);
       if (!W.dockMode && !W.staged) root.dispatchEvent(new Event('lyra:top-layer-sync'));
@@ -8283,6 +8473,7 @@
     }
     function switchMode(W) {
       cancelFloatAnim(W);
+      if (W.motion) { const m = W.motion; W.motion = null; if (m.ro) m.ro.disconnect(); W.card.classList.remove('is-dragging', 'is-resizing'); }
       if (panW === W) endCardPan(W, true);
       dropSpaceArm(W);
       W.dockMode = host.isPhone();
@@ -8318,7 +8509,10 @@
         else dock(W);
       };
       document.addEventListener('keydown', W.onFloatKey, true);
-      W.onFloatResize = () => requestAnimationFrame(() => { if (W.floating && !W.minimized) placeFloat(W); });
+      W.onFloatResize = () => {
+        if (W.motion) W.motion.box = null;
+        requestAnimationFrame(() => { if (W.floating && !W.minimized) placeFloat(W); });
+      };
       root.addEventListener('resize', W.onFloatResize);
     }
     // Promote Home widgets into the persistent #widget-stage (zero iframe reload via moveBefore or stable stage parent).
@@ -8661,10 +8855,12 @@
       const beginCapture = () => {
         if (captured) return;
         captured = true;
-        try { t.setPointerCapture(pid); } catch (_e) { /* the pointer is gone */ }
-        if (W.frame) W.frame.style.pointerEvents = 'none';     // the frame never swallows the drag
         document.body.classList.add('is-lw-dragging');
       };
+      // From the press, not from the first move: a quick hand's first move is already over the frame, which would keep it
+      // and every one after it (Task #447).
+      if (W.frame) W.frame.style.pointerEvents = 'none';
+      try { t.setPointerCapture(pid); } catch (_e) { /* the pointer is gone */ }
       if (!requireMove) beginCapture();
       let raf = 0, lostTimer = 0, last = null, finished = false;
       const onMove = (e) => {
@@ -8712,23 +8908,19 @@
         t.removeEventListener('lostpointercapture', onLost);
         root.removeEventListener('blur', onBlur);
         document.removeEventListener('keydown', onEsc, true);
-        if (captured) {
-          try {
-            if (typeof t.releasePointerCapture === 'function' && (typeof t.hasPointerCapture !== 'function' || t.hasPointerCapture(pid))) {
-              t.releasePointerCapture(pid);
-            }
-          } catch (_e) { /* already released */ }
-        }
+        try {
+          if (typeof t.releasePointerCapture === 'function' && (typeof t.hasPointerCapture !== 'function' || t.hasPointerCapture(pid))) {
+            t.releasePointerCapture(pid);
+          }
+        } catch (_e) { /* already released */ }
         cancelAnimationFrame(raf);
         if (cancelled) {
           if (moved && typeof onCancel === 'function') onCancel();
         } else if (moved && last && W.floating && !W.minimized) {
           move(last);
         }
-        if (captured) {
-          if (W.frame) W.frame.style.pointerEvents = '';
-          document.body.classList.remove('is-lw-dragging');
-        }
+        if (W.frame) W.frame.style.pointerEvents = '';
+        if (captured) document.body.classList.remove('is-lw-dragging');
         if (W.stopTrack === done) W.stopTrack = null;
         if (activeTrack === done) activeTrack = null;
         if (!cancelled && moved && W.floating && !W.dockMode && W.floatRect) writeFloatRect(W.key, W.floatRect);
@@ -8758,17 +8950,17 @@
       }
       const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, W.placedRect || W.floatRect || defaultRect());
       track(W, ev, (e) => {
-        const sc = zoomScale();
-        W.floatRect = clampRect({ x: r0.x + (e.clientX - sx) / sc, y: r0.y + (e.clientY - sy) / sc, w: r0.w, h: r0.h });
-        placeFloat(W);
-      }, () => {
-        W.floatRect = r0;
-        if (W.floating && !W.minimized) placeFloat(W);
-      }, {
+        if (W.dockMode) return;
+        const m = W.motion || beginMotion(W, false), sc = zoomScale();
+        const r = W.floatRect = W.placedRect = clampRect({ x: r0.x + (e.clientX - sx) / sc, y: r0.y + (e.clientY - sy) / sc, w: r0.w, h: r0.h },
+          false, false, motionBox(W));
+        W.card.style.transform = `translate3d(${r.x - m.base.x}px, ${r.y - m.base.y}px, 0)`;
+      }, () => { W.floatRect = r0; }, {
         deadzone: 4,
         startX: sx,
         startY: sy,
         onEnd: (cancelled, moved) => {
+          endMotion(W);
           if (!cancelled && moved && hadFrameFocus && W.floating && !W.minimized && !W.expanded && W.frame && W.frame.isConnected) {
             enterFrame(W, { preserve: true });
           }
@@ -8790,13 +8982,12 @@
       }
       const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, W.placedRect || W.floatRect || defaultRect());
       track(W, ev, (e) => {
+        if (W.dockMode) return;
+        if (!W.motion) beginMotion(W, true);
         const sc = zoomScale();
-        W.floatRect = clampRect({ x: r0.x, y: r0.y, w: r0.w + (e.clientX - sx) / sc, h: r0.h + (e.clientY - sy) / sc }, true);
+        W.floatRect = clampRect({ x: r0.x, y: r0.y, w: r0.w + (e.clientX - sx) / sc, h: r0.h + (e.clientY - sy) / sc }, true, false, motionBox(W));
         placeFloat(W);
-      }, () => {
-        W.floatRect = r0;
-        if (W.floating && !W.minimized) placeFloat(W);
-      }, { deadzone: 0, requireMove: true, startX: sx, startY: sy });
+      }, () => { W.floatRect = r0; }, { deadzone: 0, requireMove: true, startX: sx, startY: sy, onEnd: () => endMotion(W) });
     }
     function minimizeRuntime(W, opts) {
       if (typeof W === 'number' || typeof W === 'string') W = cardOfRuntime(W);
@@ -9099,7 +9290,7 @@
       // A link may name a plain message, which needs no room: a probe asks only once it knows this is a widget.
       const full = o.probe ? null : noRoom(o.title);
       if (full) return full;
-      const token = { isCancelled: cancelled, ended: false };
+      const token = { isCancelled: cancelled, ended: false, stale: false };
       const sess0 = curSessionGen(), stage0 = stageSessionGen, acct0 = curAccountGen();
       const staleLaunch = () => cancelled() || pendingLaunches.get(k) !== token || curSessionGen() !== sess0 ||
         stageSessionGen !== stage0 || curAccountGen() !== acct0;
@@ -9107,8 +9298,8 @@
       pendingLaunches.set(k, token);
       notifyRuntimes();
       try {
-        let st;
-        try { st = await stateApi('GET', `/api/v1/messages/${id}/widget`); }
+        let st, readAt = 0;
+        try { st = await stateApi('GET', `/api/v1/messages/${id}/widget`); readAt = Date.now(); }
         catch (e) {
           if (token.ended) return { ok: false, reason: 'ended', key: k };
           if (staleLaunch()) return { ok: false, reason: 'cancelled', key: k };
@@ -9231,6 +9422,9 @@
         W.api = (method, path, body) => (isRemote ? W.env.api(method, path, body) : host.api(method, path, body));
         if (token.ended) return { ok: false, reason: 'ended', key: k };
         if (staleLaunch()) return { ok: false, reason: 'cancelled', key: k };
+        // Task #447: this read is also the one the load needs, unless an event or a reconnect came in while it was out.
+        const initialState = token.stale ? null : st;
+        if (initialState) { W.readAt = readAt; noteRecords(W, st.records_rev); }
         applyBotMeta(W, null, m.widget);
         syncMediaManifest(W, st.media_ids, st.media, st.rev);
         cards.set(k, W);
@@ -9242,7 +9436,7 @@
           ensureStage().append(W.card);
           if (audioMod && !isRemote) audioMod.attachCard(W);
           paint(W);
-          expand(W, { triggerEl: o.triggerEl, focus: o.focus !== false, keepAtriumOpen: isRemote });
+          expand(W, { triggerEl: o.triggerEl, focus: o.focus !== false, keepAtriumOpen: isRemote, initialState });
           fetchWidgetComments(W);
           if (!isRemote) ensureConvPins(convId);
           return { ok: true, key: k };
@@ -9260,7 +9454,7 @@
         paintDockBtn(W);
         if (!o.skipAnim && !W.dockMode) playFloatEnter(W);
         makeRoom(W, true);
-        load(W);
+        load(W, { initialState });
         fetchWidgetComments(W);
         if (o.focus !== false) focusWidgetNeutral(W);
         if (!isRemote) ensureConvPins(convId);
@@ -11213,7 +11407,7 @@
       getRuntimes, getRuntime,
       subscribeRuntimes: (cb) => { if (typeof cb !== 'function') return () => {}; runtimeSubs.add(cb); return () => runtimeSubs.delete(cb); },
       setLauncherHooks: (h) => { launcherHooks = h && typeof h === 'object' ? h : {}; },
-      refreshStaged, refreshScope, onArchiveChange, onAuthPurge, onAudioChange, stagedKeys,
+      refreshStaged, refreshScope, onArchiveChange, onAuthPurge, onAudioChange, stagedKeys, warmShell,
       count: () => cards.size,
       frames: () => Array.from(cards.values()).filter((W) => W.frame).length };
   }

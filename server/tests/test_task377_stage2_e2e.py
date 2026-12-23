@@ -1230,6 +1230,7 @@ class Task377Stage2E2E(unittest.TestCase):
       pe.wait_for('!!widgetsUI && document.querySelectorAll(".lw-card").length === 0', timeout=8)
 
       # 2a: 1st GET returns ended=false, 2nd GET (inside load()) returns ended=true -> no iframe ready, reopen returns ended.
+      # Task #447: load() reuses the launch's state read, and reads again only when an event came in while that was out.
       r_e1 = pe.eval(f'''(async () => {{
         const orig = window.api;
         window.__origApi = orig;
@@ -1238,6 +1239,7 @@ class Task377Stage2E2E(unittest.TestCase):
           if (path === '/api/v1/messages/{mid_e1}/widget') {{
             calls++;
             const st = await orig(m, path, b, o, x);
+            if (calls === 1) widgetsUI.onEvent('widget_action', {{ message_id: {mid_e1} }});
             return calls >= 2 ? Object.assign({{}}, st, {{ ended: true }}) : st;
           }}
           return orig(m, path, b, o, x);

@@ -1331,6 +1331,23 @@
       });
     }
 
+    // Task #447: pointing at an app, a folder or More usually comes before opening one, so fetch the widget code and the
+    // empty shell then. Only versioned files, once: nothing about any widget is asked for, and never in data saver mode.
+    var warmed = false;
+    function warmWidgets() {
+      if (warmed) return;
+      warmed = true;
+      var lazy = root.LyraLazy;
+      if (lazy && typeof lazy.isSaveData === 'function' && lazy.isSaveData()) return;
+      ensureWidgetsReady().then(function (w) {
+        if (w && typeof w.warmShell === 'function') w.warmShell();
+      }).catch(function () { warmed = false; });
+    }
+    function bindWarm(btn) {
+      btn.addEventListener('pointerenter', warmWidgets);
+      btn.addEventListener('focusin', warmWidgets);
+    }
+
     function ensureFederationReady() {
       if (fedMod) return Promise.resolve(fedMod);
       if (typeof host.ensureFederation !== 'function') return Promise.resolve(null);
@@ -2507,6 +2524,7 @@
       };
       if (openOvPop && openOvPop.el && openOvPop.el.id) ovAttrs['aria-controls'] = openOvPop.el.id;
       var btn = makeNode(doc, 'button', ovAttrs, kids);
+      bindWarm(btn);
       return btn;
     }
 
@@ -2566,6 +2584,7 @@
     }
 
     function bindTileInteractions(btn, entry, surface) {
+      bindWarm(btn);
       btn.addEventListener('pointerenter', function (ev) {
         if (ev && ev.pointerType === 'touch') return;
         hoveredTileEl = btn;

@@ -850,6 +850,8 @@ class Task356E2E(unittest.TestCase):
     self.addCleanup(setattr, web, 'static_build_id', web.static_build_id)
     new = 'f00dfeed' if old != 'f00dfeed' else 'feedf00d'
     web.static_build_id = lambda refresh=False: new
+    # Task #447: the board's own store would answer first; without it the HTTP cache does, which is what this test is about.
+    c.eval("new Promise((r) => { const q = indexedDB.deleteDatabase('lyra-widget-bundles-v1-' + S.me.principal_id); q.onsuccess = q.onerror = () => r(true); })")
     c.send('Page.reload', {})
     time.sleep(0.5)
     c.wait_for('!!S.board', timeout=12)
