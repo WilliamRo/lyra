@@ -426,6 +426,7 @@ class Task433SharedCodeE2E(unittest.TestCase):
     c.wait_for("!!document.querySelector('.lw-stopall-dlg[open]')", timeout=4)
     self.assertNotIn('can’t read', c.eval("document.querySelector('.lw-share-note').textContent"))
     c.eval("[...document.querySelectorAll('.lw-stopall-dlg button')].find((b) => b.textContent === 'Cancel').click(); true")
+    c.wait_for("!document.querySelector('.lw-stopall-dlg')", timeout=4)         # or the next lines find its closed button
     self.assertIsNotNone(self.state(mid)['shared_code'])
     c.eval("document.querySelector('[data-ed-act=detach_all]').click(); true")
     c.wait_for("!!document.querySelector('.lw-stopall-go')", timeout=4)
@@ -439,6 +440,8 @@ class Task433SharedCodeE2E(unittest.TestCase):
     again = self.link(mid, self.lab)
     self.menu(c, mid, details=True)
     _click_menu_item(c, self.card(mid), 'Stop sharing this copy')
+    c.wait_for("!!document.querySelector('.lw-stopall-go')", timeout=4)       # Task #455: this asks first too
+    c.eval("document.querySelector('.lw-stopall-go').click(); true")
     c.wait_for("document.body.textContent.includes('This copy no longer shares its code.')", timeout=6)
     self.assertIsNone(self.state(mid)['shared_code'])
     self.assertIsNone(self.state(again)['shared_code'])

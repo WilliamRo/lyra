@@ -316,7 +316,7 @@ button.senator-remove, button.invite-cancel, .consul-seat button.consul-dismiss 
 button.senate-count { cursor: pointer; }
 /* §15 touch targets (Jobs #4698, chris #4714): an invisible 44 px hit area around each badge, with a wider gap. */
 @media (pointer: coarse) {
-  .senate-counts { gap: .75rem; }
+  .senate-counts { gap: .75rem; align-items: center; min-height: 44px; }   /* its hit areas stay clear of the row below */
   button.senate-count { position: relative; }
   button.senate-count::after { content: ''; position: absolute; inset: calc(50% - 22px) -5px; }
 }
@@ -726,4 +726,44 @@ button.senate-count:hover, .senate-count[aria-expanded="true"] { box-shadow: 0 0
       "wake wake wake";
   }
   #senate-control .control-cfg { justify-self: start; justify-content: flex-start; }
+}
+
+/* Task #455: 44 px targets for what the shared tablet and phone rules miss. A control that sets its own height (32 px and
+   less) grows on a tablet; the small pills and the navigation chips keep their look and get an invisible 44 px area. */
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
+  .control-search, .senator-filter input { height: 44px; min-height: 44px; font-size: 16px; }   /* 16 px: iPadOS zooms in below that */
+  .control-att-btn, .control-back-btn, .cleanup-retry, #senator-form .primary, .seat-form [type="submit"], .badge-actions button,
+  .code-card .invite-mode .seg-btn, #pane-senate :is(.conn-refresh, .conn-att-toggle) { min-height: 44px; }
+  .badge-color { height: 44px; }
+  .badge-color input[type="color"] { width: 28px; height: 28px; }
+  .senator-add { display: inline-flex; align-items: center; gap: .4rem; }
+  #connectors :is(.conn-view-btn, .conn-details-btn, .conn-cmd-copy) { min-height: 44px; }
+  .control-chip-x, #senate-control button.conn-cfg-btn { position: relative; }
+  .cleanup-x::after, .control-chip-x::after, #senate-control button.conn-cfg-btn::after { content: ''; position: absolute; inset: calc(50% - 22px) min(0px, 50% - 22px); }
+}
+/* Between two side columns the list is narrower than the window says: six columns need about 560 px, below that Wake covered
+   the setup badge and names were cut. It stacks there as it does under 900 px. */
+@media (width > 900px) {
+  #senate-control { container: agent-control / inline-size; }
+  @container agent-control (width < 560px) {
+    #senate-control .control-row { grid-template: "who btn" "status status" "consumer consumer" "wake wake" "cfg cfg" / minmax(0, 1fr) auto; }
+    #senate-control.no-cfg .control-row { grid-template: "who btn" "status status" "consumer consumer" "wake wake" / minmax(0, 1fr) auto; }
+    #senate-control .control-who { grid-area: who; }
+    #senate-control .control-act { grid-area: btn; }
+    #senate-control .control-status { grid-area: status; }
+    #senate-control .control-consumer { grid-area: consumer; }
+    #senate-control .control-wake { grid-area: wake; }
+    #senate-control .control-cfg { grid-area: cfg; }
+  }
+}
+@media (640px <= width <= 959px) {
+  #gov-nav { padding-block: 1px; }
+  #gov-nav .gov-nav-list { padding-block: 4px; }
+  #gov-nav .gov-link::after { content: ''; position: absolute; inset: -5px 0; }
+}
+@media (width >= 960px) and (pointer: coarse) { #gov-nav .gov-link { min-height: 44px; } }
+@media (width < 640px) {
+  .senator-filter input { height: 44px; min-height: 44px; font-size: 16px; }
+  #senator-form .primary { position: relative; }
+  #senator-form .primary::after { content: ''; position: absolute; inset: calc(50% - 22px) 0; }
 }

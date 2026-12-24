@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import sys
-import time
 import unittest
 
 TESTS = Path(__file__).resolve().parent
@@ -30,6 +29,20 @@ BAR = """(() => [...document.getElementById('atrium-bar').children].filter((e) =
     : (e.getAttribute('data-at-temp') ? 'temp:' : 'mid:') + e.getAttribute('data-at-mid');
   return { k, x: Math.round(r.left * 10) / 10, r: Math.round(r.right * 10) / 10 };
 }))()"""
+
+# Resolves once the window has the width and the bar has looked the same for four frames: it lays out again in later frames.
+SETTLED = """((width) => new Promise((done, fail) => {
+  const end = performance.now() + 5000; let last = '', same = 0;
+  const step = () => { const now = JSON.stringify(%s); same = now === last ? same + 1 : 0; last = now;
+    if (innerWidth === width && same >= 4) done(true);
+    else if (performance.now() > end) fail(new Error('the bar never settled at ' + width + 'px: ' + now));
+    else requestAnimationFrame(step); };
+  requestAnimationFrame(step); }))""" % BAR
+
+
+def _resize(c, width, height, mobile=False):
+  c.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': height, 'deviceScaleFactor': 1, 'mobile': mobile})
+  c.eval(f'{SETTLED}({width})')
 
 
 def _press(c, key, code, vk, text=None):
@@ -182,15 +195,13 @@ class Task430AtriumE2E(unittest.TestCase):
     #    fonts, so narrow the window until exactly two fit.
     self._float_temp(c, temp)
     for width in range(1090, 960, -10):
-      c.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 800, 'deviceScaleFactor': 1, 'mobile': False})
-      time.sleep(0.12)
+      _resize(c, width, 800)
       if c.eval('document.querySelectorAll("#atrium-bar .atrium-cell").length') <= 2:
         break
     self.assertEqual(self._keys(c), [f'temp:{temp}', '|', 'more'])
     # 2. More room: More sits left of the pinned apps, and the newest pins are the ones that stay visible.
-    c.send('Emulation.setDeviceMetricsOverride', {'width': 1160, 'height': 800, 'deviceScaleFactor': 1, 'mobile': False})
-    c.wait_for('document.querySelectorAll("#atrium-bar .atrium-cell").length > 3', timeout=5)
-    time.sleep(0.2)
+    _resize(c, 1160, 800)
+    self.assertGreater(c.eval('document.querySelectorAll("#atrium-bar .atrium-cell").length'), 3)
     keys = self._keys(c)
     self.assertEqual(keys[:3], [f'temp:{temp}', '|', 'more'])
     self.assertEqual(keys[3:], [f'mid:{m}' for m in reversed(mids)][:len(keys) - 3])
@@ -273,7 +284,7 @@ class Task430AtriumE2E(unittest.TestCase):
             _digit(c, 1)
           self._wait_rt(c, a, 'r.minimized')
           self.assertFalse(self._rt(c, a)['full'])
-          time.sleep(0.2)
+          c.wait_for(f'(() => {{ const e = document.querySelector({json.dumps(ka)}); return e.classList.contains("is-minimized") && !e.getAnimations().length; }})()', timeout=5)
           c.eval('window.__frames = []')
           if how == 'tile':
             _click(c, f'#atrium-bar [data-at-mid="{a}"]')
@@ -281,9 +292,8 @@ class Task430AtriumE2E(unittest.TestCase):
             _digit(c, 1)
           self._wait_rt(c, a, 'r.visible')
           self.assertEqual(self._rt(c, a), {'min': False, 'full': True, 'vis': True}, how)
-          time.sleep(0.3)
+          c.wait_for('window.__frames.length >= 18', timeout=8)       # 0.3 s of painted frames, however slowly they come
           frames = c.eval('window.__frames')
-          self.assertTrue(frames, how)
           self.assertEqual({tuple(f) for f in frames}, {(True, 1440, 900)}, f'{how}: every painted frame must be Full View')
           self.assertTrue(c.eval(f'widgetsUI.isRuntimeTopmost({a}) && document.querySelector({json.dumps(ka)}).matches(".is-focused:popover-open") '
                                  f'&& document.querySelector({json.dumps(ka)}).contains(document.activeElement)'), how)
@@ -361,9 +371,8 @@ class Task430AtriumE2E(unittest.TestCase):
     home = self._rect(c, ka)
 
     def resize(w, h, mobile):
-      c.send('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': 1, 'mobile': mobile})
-      c.wait_for(f'innerWidth === {w} && matchMedia("(width < 640px)").matches === {json.dumps(w < 640)}', timeout=4)
-      time.sleep(0.4)
+      _resize(c, w, h, mobile)
+      self.assertEqual(c.eval('matchMedia("(width < 640px)").matches'), w < 640)
 
     def minimize_and_restore(before=None):
       c.eval(f'widgetsUI.minimizeRuntime({a}); true')

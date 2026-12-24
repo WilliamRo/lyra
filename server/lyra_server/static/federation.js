@@ -1071,6 +1071,8 @@
       // Task #353 / #424: forward to open chat's comments controller AND staged/mounted remote widgets.
       var cui = activeThread && activeThread.orgId === session.org.id ? extCommentsUi(session, data.conversation_id) : null;
       if (cui) cui.onEvent('comment', data);
+      if (extFloat && extFloat.ui !== cui && extFloat.session === session && extFloat.convId === Number(data.conversation_id)
+        && extFloat.mid === Number(data.parent_message_id) && extFloatOpen(extFloat)) extFloat.ui.onEvent('comment', data);   // Task #455
       if (host && typeof host.widgetEvent === 'function') host.widgetEvent('comment', data, 'org:' + session.org.id);
       debounceRefreshOrgData(session, false);
     } else if (kind === 'reaction' || kind === 'pin') {
@@ -4495,7 +4497,8 @@
     var viewerId = session.me && (session.me.principal_id != null ? session.me.principal_id : session.me.id);
     var myAuthGen = authGen, myWorkerGen = session.workerGen;
     var cid = convId != null ? Number(convId) : null;
-    return {
+    var talk = extFloatTalk(session, cid);
+    var env = {
       scope: 'org:' + session.org.id,
       orgId: session.org.id,
       remote: true,
@@ -4506,12 +4509,13 @@
       v2: !!(caps && caps.widget_v2 === true),
       commentsV1: !!(caps && caps.comments_v1 === true),
       commentsWidget: !!(caps && caps.comments_widget_v1 === true),
-      canComment: (function () {
+      get canComment() {
         var c = cid != null ? findOrgConv(session, cid) : null;
         return !!(c && isGroupConv(c) && !c.read_only && extCommentsSupported(session));
-      })(),
-      getConvMeta: function () { return cid != null ? findOrgConv(session, cid) : null; },
-      getCommentsUI: function () { return cid != null ? extCommentsUi(session, cid) : null; },
+      },
+      getConvMeta: function () { return cid != null ? talk.convMeta() : null; },
+      // The open chat's own controller, or (Task #455) one for this widget while another chat, or none, is open.
+      getCommentsUI: function () { return cid != null ? extCommentsUi(session, cid) || talk.ui(env) : null; },
       convId: cid,
       connected: function () {
         return !signedOut && isSessionCurrent(session, myAuthGen, myWorkerGen) && session.status === 'signed_in';
@@ -4529,6 +4533,8 @@
         return makeAvatarResolver(session)(path);
       },
       api: function (method, path, body) {
+        // Task #455: the comments of this widget's own message, read whether or not its chat is open.
+        if (method === 'GET' && talk.isChatRead(path)) return talk.api(method, path);
         var chat = /^\/api\/v1\/messages\/\d{1,19}\/widget\/chat(?:\?(?:after_id=\d{1,19}(?:&limit=\d{1,3})?|limit=\d{1,3}))?$/.test(path);
         if (chat ? !(caps && caps.widget_v2 === true) :
           !/^\/api\/v1\/messages\/\d{1,19}\/widget(?:\/bundle\?sha256=[0-9a-f]{64}|\/actions(?:\/\d{1,19})?)?$/.test(path)) {
@@ -4545,6 +4551,7 @@
         });
       },
     };
+    return env;
   }
 
   function getWidgetEnv(orgId, convId) {
@@ -5731,40 +5738,62 @@
     if (have && have.key === key && have.session === session) return have.ui;
     dropExtComments();
     var convId = conv.id;
-    var LB = root.LyraBoard;
     var listEl = function () {
       var tv = root.document.getElementById('ext-thread-view');
       return tv && tv.dataset.threadKey === key ? tv.querySelector('.ext-msg-list') : null;
     };
     var api = extCommentsApi(session);
-    var ui = root.LyraComments.create({
-      api: api, scope: session.org.id, composer: () => listEl()?.parentElement?.querySelector('form'),
-      passiveRead: function (path, passive) { return passive ? path + (path.indexOf('?') >= 0 ? '&' : '?') + 'passive=1' : path; },
+    var ui = root.LyraComments.create(Object.assign(extCommentDeps(session, convId, function () { return ui; }), {
+      api: api, composer: () => listEl()?.parentElement?.querySelector('form'),
       threadReadable: function () { return isMountedThread(session, convId) && !root.document.hidden; },
       getConv: function () { return isMountedThread(session, convId) ? findOrgConv(session, convId) : null; },
-      getConvMeta: function (cid) { return findOrgConv(session, cid); },
-      getProjects: function () { return session.projects || []; },
-      getViewer: function () { return extViewer(session); },
       getMsg: function (mid) { return extMsg(session, convId, mid); },
       getMsgNode: function (mid) {
         var l = listEl();
         return l ? l.querySelector('.msg[data-ext-msg-id="' + Number(mid) + '"]') : null;
       },
       messagesBox: listEl,
+      updateParentThread: function (parentMid, thread) {
+        var pm = extMsg(session, convId, parentMid);
+        if (pm) pm.comment_threads = root.LyraComments.patchThreadList(pm.comment_threads, thread);
+      },
+      markConvRead: function (cid, through) {
+        if (!isMountedThread(session, cid)) return;
+        api('POST', '/api/v1/conversations/' + cid + '/read', { last_read_message_id: through })
+          .catch(function () {}).then(function () { debounceRefreshOrgData(session, false); });
+      },
+      scheduleRefresh: function (flags) {
+        if (flags && flags.conv && isMountedThread(session, convId)) refreshOpenThread(session, convId, false);
+        debounceRefreshOrgData(session, false);
+      },
+    }));
+    extComments = { key: key, session: session, convId: convId, ui: ui };
+    return ui;
+  }
+
+  // What every comment controller of a joined chat shares: that org's people, sign-in and names, never Home's.
+  function extCommentDeps(session, convId, self) {
+    var LB = root.LyraBoard;
+    return {
+      scope: 'org:' + session.org.id,
+      passiveRead: function (path, passive) { return passive ? path + (path.indexOf('?') >= 0 ? '&' : '?') + 'passive=1' : path; },
+      getConvMeta: function (cid) { return findOrgConv(session, cid); },
+      getProjects: function () { return session.projects || []; },
+      getViewer: function () { return extViewer(session); },
       isGuest: function () { return true; },
       // A guest writes comments only in project and task chats there (a DM with an agent is one-way).
       canWrite: function (c) { return isGroupConv(c); },
       guestNoAgents: function () { return !(session.me && session.me.can_message_agents); },
       isGroup: function (c) { return isGroupConv(c); },
       isPhoneViewport: function () { return !!(host && host.isPhone && host.isPhone()); },
-      hasModalOpen: function () { return !!((host && host.anyDialogOpen && host.anyDialogOpen()) || (ui && ui.isSheetOpen())); },
+      hasModalOpen: function () { return !!((host && host.anyDialogOpen && host.anyDialogOpen()) || (self() && self().isSheetOpen())); },
       formatTime: function (ts) { return host && host.shortTime ? host.shortTime(ts) : ''; },
       mentionQuery: function (val, pos) { return LB && LB.mentionQuery ? LB.mentionQuery(val, pos) : null; },
       mentionCandidates: function (q) {
         var cur = findOrgConv(session, convId);
-        var st = ensureConvState(key);
+        var st = convMsgs.get(convKey(session.org.id, convId));
         var needle = String(q || '').toLowerCase();
-        return remoteHandlesForConv(cur, st.messages || []).filter(function (p) {
+        return remoteHandlesForConv(cur, (st && st.messages) || []).filter(function (p) {
           return p && p.kind !== 'agent' && p.handle && (String(p.handle).toLowerCase().indexOf(needle) === 0
             || String(p.display_name || '').toLowerCase().indexOf(needle) !== -1);
         }).slice(0, 8);
@@ -5781,23 +5810,160 @@
       senderSignature: function (s) {
         return s ? [s.id, s.display_name || '', s.handle || '', s.kind || '', s.avatar_url || (s.avatar && s.avatar.image) || ''].join('|') : null;
       },
-      updateParentThread: function (parentMid, thread) {
-        var pm = extMsg(session, convId, parentMid);
-        if (pm) pm.comment_threads = root.LyraComments.patchThreadList(pm.comment_threads, thread);
-      },
-      markConvRead: function (cid, through) {
-        if (!isMountedThread(session, cid)) return;
-        api('POST', '/api/v1/conversations/' + cid + '/read', { last_read_message_id: through })
-          .catch(function () {}).then(function () { debounceRefreshOrgData(session, false); });
-      },
-      scheduleRefresh: function (flags) {
-        if (flags && flags.conv && isMountedThread(session, convId)) refreshOpenThread(session, convId, false);
-        debounceRefreshOrgData(session, false);
-      },
       toast: function (text, tone) { if (host && host.toast) host.toast(text, tone); },
+    };
+  }
+
+  // --- Task #455: comments on a joined org's floating widget while its chat is not the open one ----------------
+  // Home's controller cannot serve them: it would name people, mentions and links from Home. So the widget gets a
+  // controller of its own that speaks to that org only, and only about that one chat. Only one comment window is
+  // open at a time (comments.js), so following the last one used is enough.
+  var extFloat = null;            // { session, convId, mid, ui, watch }
+
+  function extFloatOpen(f) {
+    return !!(root.document.querySelector('.comment-panel') || f.ui.isSheetOpen());
+  }
+
+  function extFloatCard(mid, env) {
+    return Array.from(root.document.querySelectorAll('.lw-card[data-widget-mid="' + Number(mid) + '"]'))
+      .find(function (n) { return n._lw && n._lw.env === env; });
+  }
+
+  // The window belongs to the widget: when its card goes (closed, signed out, removed), the window goes too.
+  function followExtFloat(session, convId, mid, ui, env) {
+    var f = { session: session, convId: convId, mid: Number(mid), ui: ui, watch: null };
+    var card = extFloatCard(mid, env);
+    if (extFloat && extFloat.watch) extFloat.watch.disconnect();
+    extFloat = f;
+    if (!card || typeof root.MutationObserver !== 'function') return;
+    f.watch = new root.MutationObserver(function () {
+      var gone = !card.isConnected || !card._lw;
+      if (!gone && extFloatOpen(f)) return;
+      f.watch.disconnect();
+      if (extFloat === f) extFloat = null;
+      if (gone) f.ui.resetConv();
     });
-    extComments = { key: key, session: session, convId: convId, ui: ui };
-    return ui;
+    f.watch.observe(root.document.body, { childList: true, subtree: true });
+  }
+
+  function extFloatTalk(session, convId) {
+    var mids = new Set(), tids = new Set();       // the messages and threads that org has shown to be in this chat
+    var seen = 0;                                 // the newest comment read here; the chat's own read mark does not move
+    var ui = null, pillWatch = null;
+    var send = extCommentsApi(session);
+    var ours = function (t) { return !!t && t.id != null && Number(t.conversation_id) === convId; };
+    var noteThread = function (t) { if (ours(t)) tids.add(Number(t.id)); };
+    var refuse = function () {
+      var e = new Error('This comment belongs to another chat.');
+      e.status = 0;
+      e.data = { error: 'not_allowed', message: e.message };
+      return Promise.reject(e);
+    };
+    var chatRead = '/api/v1/conversations/' + convId + '/messages?around=';
+    var isChatRead = function (path) {
+      return convId != null && extCommentsSupported(session) && path.indexOf(chatRead) === 0
+        && /^\d{1,19}&limit=1$/.test(path.slice(chatRead.length));
+    };
+    var readChat = function (path) {
+      return send('GET', path).then(function (r) {
+        ((r && r.messages) || []).forEach(function (m) {
+          mids.add(Number(m.id));
+          (m.comment_threads || []).forEach(noteThread);
+        });
+        return r;
+      });
+    };
+    var api = function (method, path, body) {
+      if (convId == null) return refuse();
+      if (method === 'GET' && isChatRead(path)) return readChat(path);
+      if (method === 'GET' && path === '/api/v1/conversations/' + convId + '/comment-mention-candidates') return send(method, path);
+      var post = method === 'POST' && /^\/api\/v1\/messages\/(\d{1,19})\/comments$/.exec(path);
+      if (post) {
+        var mid = Number(post[1]);
+        // A widget floated out of its chat has not been read here yet: ask that chat for the message first.
+        return (mids.has(mid) ? Promise.resolve() : readChat(chatRead + mid + '&limit=1')).then(function () {
+          return mids.has(mid) ? send(method, path, body) : refuse();
+        }).then(function (r) { noteThread(r && r.thread); return r; });
+      }
+      var read = method === 'GET' && /^\/api\/v1\/comments\/\d{1,19}(?:\?passive=1)?$/.test(path);
+      if (read) {
+        return send(method, path).then(function (r) {
+          if (!r || !ours(r.thread)) return refuse();
+          noteThread(r.thread);
+          return r;
+        });
+      }
+      var write = (method === 'POST' && /^\/api\/v1\/comments\/(\d{1,19})\/messages$/.exec(path))
+        || (method === 'PATCH' && /^\/api\/v1\/comment(?:s|-threads)\/(\d{1,19})$/.exec(path));
+      return write && tids.has(Number(write[1])) ? send(method, path, body) : refuse();
+    };
+    // The card re-reads its own comments (its count, its unread dot, its highlights).
+    var tellCard = function (mid) {
+      if (host && typeof host.widgetEvent === 'function') {
+        host.widgetEvent('comment', { conversation_id: convId, parent_message_id: mid }, 'org:' + session.org.id);
+      }
+    };
+    return {
+      isChatRead: isChatRead,
+      api: api,
+      convMeta: function () {
+        var c = findOrgConv(session, convId);
+        return c && seen > Number(c.last_read_message_id || 0) ? Object.assign({}, c, { last_read_message_id: seen }) : c;
+      },
+      ui: function (env) {
+        if (ui || !root.LyraComments || !extCommentsSupported(session)) return ui;
+        var known = new Map();                    // thread id -> what the card already shows of it
+        var look = function (t) { return [t.latest_message_id, t.dismissed_at, t.highlight_color].join('|'); };
+        var ctl = root.LyraComments.create(Object.assign(extCommentDeps(session, convId, function () { return ctl; }), {
+          api: api,
+          composer: function () { return root.document.querySelector('#ext-thread-view:not([hidden]) form.ext-composer'); },
+          threadReadable: function () { return false; },
+          getConv: function () { return signedOut ? null : findOrgConv(session, convId); },
+          getMsg: function () { return null; },   // the window keeps the message the widget opened it with
+          getMsgNode: function () { return null; },
+          messagesBox: function () { return null; },
+          markConvRead: null,
+          onThreadOpened: function (t) {
+            if (!ours(t) || !(Number(t.latest_message_id) > seen)) return;
+            var c = findOrgConv(session, convId);
+            seen = Number(t.latest_message_id);
+            if (seen > Number((c && c.last_read_message_id) || 0)) tellCard(t.parent_message_id);
+          },
+          updateParentThread: function (mid, t) {
+            if (known.get(t.id) === look(t)) return;
+            known.set(t.id, look(t));
+            tellCard(mid);
+          },
+          scheduleRefresh: function () { debounceRefreshOrgData(session, false); },
+        }));
+        var open = function (msg, go) {
+          ((msg && msg.comment_threads) || []).forEach(function (t) { noteThread(t); known.set(t.id, look(t)); });
+          go();
+          if (msg && msg.id != null) followExtFloat(session, convId, msg.id, ctl, env);
+        };
+        ui = Object.assign({}, ctl, {
+          openList: function (msg, threads, trigger, rect) { open(msg, function () { ctl.openList(msg, threads, trigger, rect); }); },
+          openCreate: function (ctx) { open(ctx && ctx.parentMsg, function () { ctl.openCreate(ctx); }); },
+          // Phone: the Comment button over a full-screen widget. It leaves with that view.
+          showWidgetPill: function (ctx, overFullView) {
+            ctl.showWidgetPill(ctx, overFullView);
+            var pill = root.document.getElementById('comment-pill');
+            var card = extFloatCard(ctx && ctx.messageId, env);
+            if (pillWatch) pillWatch.disconnect();
+            if (!pill || pill.hidden || !card) return;
+            pill.onclick = function () { ctl.hidePill(); ui.openCreate(ctx); };
+            pillWatch = new root.MutationObserver(function () {
+              if (!pill.hidden && card.isConnected && card.classList.contains('is-expanded')) return;
+              pillWatch.disconnect();
+              ctl.hidePill();
+            });
+            pillWatch.observe(card, { attributes: true, attributeFilter: ['class'] });
+            pillWatch.observe(root.document.body, { childList: true, subtree: true });
+          },
+        });
+        return ui;
+      },
+    };
   }
 
   // Every row of the open chat takes its comment count (rows kept across renders are patched in place).

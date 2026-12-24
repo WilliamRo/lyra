@@ -64,7 +64,10 @@
 .grant-task-row.is-covered { background: color-mix(in srgb, var(--accent) 6%, var(--bg)); }
 .grant-table td.grant-task-cell { padding: 0 .35rem 0 2.5rem; }
 .grant-task-id { flex: none; font-size: .78rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.grant-task-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Task #455: beside its controls a title may take two lines, so it uses the height a wrapped row has anyway. Below the row's
+   breakpoints it has the full width and is never cut. */
+.grant-task-title { min-width: 0; overflow: hidden; overflow-wrap: anywhere; line-height: 1.25;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .grant-task-row.is-done .grant-task-title { color: var(--muted); }
 .grant-meta { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .35rem .55rem; padding: .25rem .55rem .25rem .25rem; min-width: 0; }
 .grant-badge, .grant-status, .grant-covered { display: inline-block; flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .72rem; line-height: 1.25; padding: .15rem .45rem; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); background: var(--card); font-variant-numeric: tabular-nums; }
@@ -384,15 +387,15 @@ html[data-kb-fit] .guest-date-grid { flex: 0 0 auto; overflow: visible; }
 }
 @container (max-width: 565px) {
   .grant-table tr.grant-task-row { grid-template-columns: minmax(0, 1fr); }
-  .grant-table tr.grant-task-row .grant-task-title { white-space: normal; overflow-wrap: anywhere; }
+  .grant-table tr.grant-task-row .grant-task-title { -webkit-line-clamp: none; }
   .grant-table td.grant-task-cell { padding: 0 .45rem 0 2.1rem; }
   .grant-table tr.grant-task-row .grant-meta { justify-content: flex-start; padding: 0 .55rem .45rem 2.1rem; }
 }
 @media (width < 640px) {
   .grant-table tr.grant-project-row.is-selected,
   .grant-table tr.grant-task-row { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
-  .grant-table tr.grant-project-row.is-selected .grant-project-name,
-  .grant-table tr.grant-task-row .grant-task-title { white-space: normal; overflow-wrap: anywhere; }
+  .grant-table tr.grant-project-row.is-selected .grant-project-name { white-space: normal; overflow-wrap: anywhere; }
+  .grant-table tr.grant-task-row .grant-task-title { -webkit-line-clamp: none; }
   .grant-table tr.grant-project-row.is-selected .grant-meta { justify-content: flex-start; padding: 0 .55rem .45rem 2.75rem; }
   .grant-table td.grant-task-cell { padding: 0 .45rem 0 2.1rem; }
   .grant-table tr.grant-task-row .grant-meta { justify-content: flex-start; padding: 0 .55rem .45rem 2.1rem; }
@@ -421,7 +424,7 @@ html[data-kb-fit] .guest-date-grid { flex: 0 0 auto; overflow: visible; }
   }
   @container (max-width: 700px) {
     .grant-table tr.grant-task-row { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
-    .grant-table tr.grant-task-row .grant-task-title { white-space: normal; overflow-wrap: anywhere; }
+    .grant-table tr.grant-task-row .grant-task-title { -webkit-line-clamp: none; }
     .grant-table td.grant-task-cell { padding: 0 .45rem 0 2.1rem; }
     .grant-table tr.grant-task-row .grant-meta { justify-content: flex-start; padding: 0 .55rem .45rem 2.1rem; }
   }
@@ -540,3 +543,11 @@ html[data-kb-fit] .guest-date-grid { flex: 0 0 auto; overflow: visible; }
   .guest-perm { min-height: 52px; }
   #pane-guests .grant-picker :is(.grant-search, .grant-actions > button) { min-height: 44px; }
 }
+
+/* Task #455: the same navigation touch targets as in Senate (senate.css). */
+@media (640px <= width <= 959px) {
+  #guests-nav { padding-block: 1px; }
+  #guests-nav .gov-nav-list { padding-block: 4px; }
+  #guests-nav .gov-link::after { content: ''; position: absolute; inset: -5px 0; }
+}
+@media (width >= 960px) and (pointer: coarse) { #guests-nav .gov-link { min-height: 44px; } }

@@ -197,7 +197,8 @@ class Task413WidgetEditReopenE2E(unittest.TestCase):
     self.assertFalse(c.eval('!!document.activeElement?.disabled'))
     # Close Collaborators via Cancel -> Edit dialog & unsaved summary draft remain intact.
     c.eval('document.querySelectorAll("dialog.lw-dlg[open]")[1].querySelector("button.quiet").click()')
-    c.wait_for('document.querySelectorAll("dialog.lw-dlg[open]").length === 1', timeout=3)
+    # A closing dialog leaves the page and gives focus back in one step, a moment after it stops being [open].
+    c.wait_for('document.querySelectorAll("dialog.lw-dlg").length === 1', timeout=5)
     self.assertEqual(c.eval('document.querySelector(".lw-ed-summary").value'), 'Edited summary text')
 
     # 5. Unsaved-change guard intercepts Escape -> Keep editing / Discard changes.
@@ -218,7 +219,7 @@ class Task413WidgetEditReopenE2E(unittest.TestCase):
 
     # Save live edit -> closes dialog, returns focus to More button.
     c.eval('document.querySelector(".lw-ed-save").click()')
-    c.wait_for('!document.querySelector("dialog.lw-editor-dlg[open]")', timeout=5)
+    c.wait_for('!document.querySelector("dialog.lw-editor-dlg")', timeout=5)
     self.assertTrue(c.eval(f'document.activeElement === document.querySelector({json.dumps(sel)} + \' .lw-tool[aria-label="More"]\')'))
 
     # 6. Static widget Edit… shows HTML tab only (no State tab) and saves cleanly.
@@ -232,7 +233,7 @@ class Task413WidgetEditReopenE2E(unittest.TestCase):
       h.dispatchEvent(new Event('input', { bubbles: true }));
     })()""")
     c.eval('document.querySelector(".lw-ed-save").click()')
-    c.wait_for('!document.querySelector("dialog.lw-editor-dlg[open]")', timeout=5)
+    c.wait_for('!document.querySelector("dialog.lw-editor-dlg")', timeout=5)
 
     # 7. Mobile 390x844 full-screen Editor: 16px inputs, >=44px tap target w/ 34px painted selected-tab face, zero backdrop-filter.
     mc = self.page(390, 844, 'light')
@@ -436,7 +437,7 @@ class Task413WidgetEditReopenE2E(unittest.TestCase):
     self.assertIn('999', c.eval('document.querySelector("textarea[id$=-state]").value'))
     self.assertIn('server-v2', c.eval('document.querySelector("textarea[id$=-html]").value'))
     c.eval('document.querySelector(".lw-ed-save").click()')
-    c.wait_for('!document.querySelector("dialog.lw-editor-dlg[open]")', timeout=5)
+    c.wait_for('!document.querySelector("dialog.lw-editor-dlg")', timeout=5)
     after = owner.call('GET', f'/api/v1/messages/{mid}/widget')
     self.assertEqual(after['summary'], 'User sum v2')
     self.assertEqual(after['public'], {'n': 999})
@@ -465,7 +466,7 @@ class Task413WidgetEditReopenE2E(unittest.TestCase):
     self.assertEqual(c.eval('document.querySelector(".lw-ed-summary").value'), 'Reload draft sum')
     self.assertIn('777', c.eval('document.querySelector("textarea[id$=-state]").value'))
     c.eval('document.querySelector(".lw-ed-save").click()')
-    c.wait_for('!document.querySelector("dialog.lw-editor-dlg[open]")', timeout=5)
+    c.wait_for('!document.querySelector("dialog.lw-editor-dlg")', timeout=5)
     after2 = owner.call('GET', f'/api/v1/messages/{mid}/widget')
     self.assertEqual(after2['summary'], 'Reload draft sum')
     self.assertEqual(after2['public'], {'n': 777})
@@ -585,7 +586,7 @@ class Task413WidgetEditReopenE2E(unittest.TestCase):
     c.eval('[...document.querySelectorAll(".lw-ed-conflict button")].find((b) => b.textContent === "Keep mine").click()')
     c.wait_for('!document.querySelector(".lw-ed-conflict") && !document.querySelector(".lw-ed-save").disabled', timeout=4)
     c.eval('document.querySelector(".lw-ed-save").click()')
-    c.wait_for('!document.querySelector("dialog.lw-editor-dlg[open]")', timeout=5)
+    c.wait_for('!document.querySelector("dialog.lw-editor-dlg")', timeout=5)
     after_a = owner.call('GET', f'/api/v1/messages/{mid}/widget')
     self.assertEqual(after_a['summary'], 'LocalA')
     self.assertEqual(after_a['rev'], 3)
@@ -636,7 +637,7 @@ class Task413WidgetEditReopenE2E(unittest.TestCase):
     self.assertEqual(c.eval('document.querySelector(".lw-ed-summary").value'), 'ServerB')
     self.assertEqual(c.eval('document.querySelector(".lw-ed-input").value'), 'TitleB')
     c.eval('document.querySelector(".lw-ed-save").click()')
-    c.wait_for('!document.querySelector("dialog.lw-editor-dlg[open]")', timeout=5)
+    c.wait_for('!document.querySelector("dialog.lw-editor-dlg")', timeout=5)
     after_b = owner.call('GET', f'/api/v1/messages/{mid}/widget')
     self.assertEqual(after_b['summary'], 'ServerB')
     self.assertEqual(after_b['title'], 'TitleB')

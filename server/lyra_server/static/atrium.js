@@ -1520,21 +1520,60 @@
         }));
         chatNamesAt = Date.now();
         scheduleRender();
-      }, function () { chatNamesAt = Date.now(); }).then(function () { chatNamesBusy = false; });
+      }, function () { chatNamesAt = Date.now(); }).then(function () {
+        chatNamesBusy = false;
+        if (!chatNames) scheduleRender();
+      });
     }
     function chatSuffix(label, convId) {
       if (convId == null) return '';
       var tiles = ((layout && layout.items) || []).filter(function (it) { return !it.hidden; })
         .map(function (it) { return { label: itemLabel(it), convId: it.conversation_id }; });
-      tempRuntimeEntries().forEach(function (rt) { if (!rt.remote) tiles.push({ label: rt.title || ('Widget #' + rt.mid), convId: rt.convId }); });
+      tempRuntimeEntries().forEach(function (e) { if (!e.rt.remote) tiles.push({ label: e.rt.title || ('Widget #' + e.rt.mid), convId: e.rt.convId }); });
       if (!duplicateLabels(tiles).has(labelKey(label))) return '';
       var name = chatNames && chatNames.get(Number(convId));
       if (!name || Date.now() - chatNamesAt > 300000) loadChatNames();
       return name ? ' \u00b7 ' + name : '';
     }
+    // Task #455: a phone shows no tooltip, so in its sheet tiles that share a name also say where they come from: the chat, or
+    // the joined org. When that is shared too, or this viewer's list has no such chat, the widget's number tells them apart.
+    function tileOf(entry) {
+      var rt = entry.kind === 'temp' ? entry.rt : null, it = rt ? null : entry.item;
+      if (!rt && (!it || it.hidden)) return null;
+      var far = rt ? !!rt.remote : isRemoteItemObj(it);
+      return {
+        key: entryKey(entry),
+        label: labelKey(rt ? (rt.title || ('Widget #' + rt.mid)) : itemLabel(it)),
+        mid: rt ? rt.mid : far ? it.remote_message_id : it.widget_message_id,
+        from: (far ? (rt ? rt.orgName : remoteOrgDisplayName(it)) : (chatNames && chatNames.get(Number(rt ? rt.convId : it.conversation_id)))) || '',
+        far: far,
+      };
+    }
+    function sourceLine(entry) {
+      var me = isCompactAtrium() ? tileOf(entry) : null;
+      if (!me || !me.label) return '';
+      var twins = ((layout && layout.items) || []).map(function (it) { return { kind: 'item', id: it.id, item: it }; })
+        .concat(remoteItemsList().map(function (it) { return { kind: 'remote_item', id: it.id, item: it }; }), tempRuntimeEntries())
+        .map(tileOf).filter(function (t) { return t && t.label === me.label && t.key !== me.key; });
+      if (!twins.length) return '';
+      if (!me.far && (!me.from || Date.now() - chatNamesAt > 300000)) loadChatNames();
+      if (!me.far && !chatNames && chatNamesBusy) return '\u00a0';     // the names are on their way: keep the line, not a number
+      var from = labelKey(me.from);
+      return from && !twins.some(function (t) { return labelKey(t.from) === from; }) ? me.from : '#' + me.mid;
+    }
     function entryChatSuffix(entry) {
+      if (isCompactAtrium()) {
+        var src = sourceLine(entry).trim();
+        return src ? ' \u00b7 ' + src : '';
+      }
       if (entry.kind === 'temp') return entry.rt.remote ? '' : chatSuffix(entry.rt.title || ('Widget #' + entry.rt.mid), entry.rt.convId);
       return entry.kind === 'item' && !entry.item.hidden ? chatSuffix(itemLabel(entry.item), entry.item.conversation_id) : '';
+    }
+
+    // A joined org's tile always names its org, so only the number can be missing.
+    function numberSuffix(entry) {
+      var src = entryChatSuffix(entry);
+      return /^ \u00b7 #\d+$/.test(src) ? src : '';
     }
 
     function entryTitle(entry) {
@@ -1544,13 +1583,13 @@
       }
       if (entry.kind === 'temp') {
         var base = entry.rt.title || ('Widget #' + entry.rt.mid);
-        return entry.rt.remote && entry.rt.orgName ? (base + ' \u00b7 ' + entry.rt.orgName) : base + entryChatSuffix(entry);
+        return base + (entry.rt.remote && entry.rt.orgName ? ' \u00b7 ' + entry.rt.orgName + numberSuffix(entry) : entryChatSuffix(entry));
       }
       if (entry.kind === 'remote_item') {
         var rit = entry.item;
         var rLbl = itemLabel(rit);
         var rVis = remoteVisualState(rit);
-        return rLbl + ' \u00b7 ' + rVis.orgName + ' \u00b7 ' + rVis.label;
+        return rLbl + ' \u00b7 ' + rVis.orgName + numberSuffix(entry) + ' \u00b7 ' + rVis.label;
       }
       var it = entry.item;
       var lbl = itemLabel(it);
@@ -3955,6 +3994,8 @@
             : (!entry.item.hidden ? rtStateOf(runtimeKeyOfItem(entry.item)) : null);
       var dotCls = getDotClass(dotState);
       var btnKids = [art, makeNode(doc, 'span', { class: 'atrium-grid-label', text: lbl })];
+      var srcLine = sourceLine(entry);
+      if (srcLine) btnKids.push(makeNode(doc, 'span', { class: 'atrium-grid-source', text: srcLine }));
       if (dotCls) btnKids.push(makeNode(doc, 'span', { class: dotCls, 'aria-hidden': 'true' }));
       if (arranging && entry.kind !== 'temp') {
         if (perms.canRemove) {
@@ -3962,7 +4003,7 @@
             class: 'atrium-rm',
             role: 'button',
             tabindex: '-1',
-            'aria-label': entry.kind === 'folder' ? ('Delete folder ' + entry.folder.name) : ('Remove ' + lbl),
+            'aria-label': entry.kind === 'folder' ? ('Delete folder ' + entry.folder.name) : ('Remove ' + lbl + (entry.kind === 'item' ? entryChatSuffix(entry) : '')),
             text: '\u2212',
             onclick: function (ev) {
               ev.preventDefault();
@@ -4603,7 +4644,7 @@
         if (canMutateRole(role)) rows.push({ label: targetArrange ? 'Arrange' : 'Done arranging', run: function () { setArranging(targetArrange); } });
         if (perms.canRemove) rows.push({ sep: true }, { label: 'Remove from Atrium', danger: true, run: function () { unpinItem(rit.id, true); } });
         if (rRt) rows.push({ label: 'Close widget', danger: true, run: function () { var w = host.getWidgets(); if (w) w.closeRuntime(rKey); } });
-        openActionMenu(itemLabel(rit) + ' \u00b7 ' + rVis.orgName, rows, anchor, isSheet, 'remote_item:' + rit.id, hotkeyDigitForEntry(entry));
+        openActionMenu(itemLabel(rit) + ' \u00b7 ' + rVis.orgName + numberSuffix(entry), rows, anchor, isSheet, 'remote_item:' + rit.id, hotkeyDigitForEntry(entry));
         return;
       }
 

@@ -262,11 +262,16 @@
     return { id, dlg, body, foot, cancel, say(msg) { err.textContent = msg || ''; err.hidden = !msg; } };
   }
 
-  function confirmStopAll(W, ctx, hidden, run) {
-    const d = smallDialog(W, ctx, 'lw-stopall-dlg', 'Stop sharing all copies?');
-    d.body.append(el('p', { class: 'lw-share-note',
-      text: `Every copy keeps the code it has now${hidden ? ', including copies in chats you can’t read' : ''}. Later changes stay in the chat where they are made.` }));
-    const go = el('button', { type: 'button', class: 'danger ctl-face lw-stopall-go', text: 'Stop sharing all' });
+  // Task #455: a widget that stopped sharing cannot join again, so both choices ask first. sc: the sharing as last read.
+  function confirmStop(W, ctx, op, sc, run) {
+    const all = op === 'detach_all', copies = (sc && sc.chats) || [], hidden = !!(sc && sc.hidden_copies);
+    const d = smallDialog(W, ctx, 'lw-stopall-dlg', all ? 'Stop sharing all copies?' : 'Stop sharing this copy?');
+    const rest = !hidden && copies.length === 1 ? ' The other copy stops sharing too, because it would be the only one left.'
+      : sc && sc.is_original ? ' The other copies keep sharing without this original, and only people who can edit all of them can update them together.' : '';
+    d.body.append(el('p', { class: 'lw-share-note', text: all
+      ? `Every copy keeps the code it has now${hidden ? ', including copies in chats you can’t read' : ''}. Later changes stay in the chat where they are made.`
+      : `This widget keeps the code it has now. Later changes to the shared code won’t reach it, and it can’t join again.${rest}` }));
+    const go = el('button', { type: 'button', class: 'danger ctl-face lw-stopall-go', text: all ? 'Stop sharing all' : 'Stop sharing' });
     go.addEventListener('click', () => { d.dlg.close(); run(); });
     d.foot.append(go);
   }
@@ -284,9 +289,8 @@
       }
       ctx.afterShared(W, res);
     };
-    if (op !== 'detach_all') { run(); return; }
-    const sc = (W.codeInfo || W.state || {}).shared_code;
-    confirmStopAll(W, ctx, !!(sc && sc.hidden_copies), run);
+    if (op === 'sync') run();
+    else confirmStop(W, ctx, op, (W.codeInfo || W.state || {}).shared_code, run);
   }
 
   function openLink(W, ctx) {
@@ -693,9 +697,9 @@
       sharedBox.append(el('div', { class: 'lw-ed-shared-head' },
         el('div', { class: 'lw-ed-shared-what' }, el('b', { text: 'Shared code' }), el('span', { text: sharedChatsText(shared) })),
         el('div', { class: 'lw-ed-banner-acts' },
-          btn('detach', 'quiet', 'Stop sharing this copy', () => runShared('detach')),
+          btn('detach', 'quiet', 'Stop sharing this copy', () => confirmStop(W, ctx, 'detach', shared, () => runShared('detach'))),
           all ? btn('detach_all', 'quiet lw-ed-discard', 'Stop sharing all copies…',
-            () => confirmStopAll(W, ctx, shared.hidden_copies, () => runShared('detach_all'))) : null)));
+            () => confirmStop(W, ctx, 'detach_all', shared, () => runShared('detach_all'))) : null)));
       if (shared.behind) {
         sharedBox.append(el('div', { class: 'lw-ed-banner is-warn' },
           el('span', { text: 'This copy is behind the shared code. Sync it before you change the HTML everywhere.' }),

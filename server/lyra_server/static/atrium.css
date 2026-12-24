@@ -720,6 +720,20 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Task #455: where a tile comes from, only under names that are used twice (phone sheet). */
+.atrium-grid-source {
+  max-width: 100%;
+  margin-top: -4px;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--muted);
+  text-align: center;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
 .atrium-grid-cell .atrium-dot { top: 4px; bottom: auto; right: 10px; left: auto; transform: none; width: 6px; height: 6px; }
 
 .atrium-sec-head {
