@@ -114,6 +114,16 @@ printf '%s' '{
 }' | <cli> ask-owner --to <MID> --stdin
 ```
 
+For one question you can skip the JSON:
+
+```console
+<cli> ask-owner --to <MID> --title "Roll out to two machines?" \
+  --question "Which machines first?" --option "Two machines first (Recommended)" --option "Everywhere at once" \
+  --prompt "Stage 1 is green on host-a. Two machines first avoids a second TLS reissue."
+```
+
+- `--option` repeats, `--multi` allows several answers, and no `--option` at all asks for free text. `--prompt` is the evidence shown above the card, and `--note` sets the label of the optional notes box. An "Other" answer is always offered. `--stdin` and these flags cannot be combined.
+- In a DM with the owner a simple question can go without evidence. In project and task chats, always give it.
 - Use `--to <MID>` to attach the decision to the message that raised it, or `--conversation <ID>` to post into a task or project conversation. Exactly one target is required.
 - The connector requires a non-empty title and validates the spec with a Python port of the board's `parse_question_spec`. A spec the board would render as a code block is refused before anything is sent: 1-12 questions, each with a label, `choice`/`multi`/`text` types only, at most 12 options per question, and `choice`/`multi` questions need options or `allow_other: true`.
 - Keep the evidence specific: what you tried, the options with their trade-offs, and your recommendation. The owner decides on the board, so the message must stand on its own.

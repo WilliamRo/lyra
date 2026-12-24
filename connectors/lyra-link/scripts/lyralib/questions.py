@@ -152,6 +152,18 @@ def build_ask_owner(data):
   return evidence.strip(), card
 
 
+def spec_from_flags(title, question, options=(), multi=False, prompt=None, note=None):
+  """The ask-owner flags as the same spec that --stdin takes. The answer box "Other" is always offered."""
+  ask = {'id': 'choice', 'label': question, 'type': 'multi' if multi else 'choice', 'options': list(options),
+         'allow_other': True} if options else {'id': 'answer', 'label': question, 'type': 'text'}
+  spec = {'title': title, 'questions': [ask]}
+  if prompt:
+    spec['evidence'] = prompt
+  if note:
+    spec['questions'].append({'id': 'note', 'label': note, 'type': 'text', 'required': False})
+  return spec
+
+
 def render_message(evidence, card):
   """One message: the evidence first, then exactly one lyra-questions fence."""
   fence = '```lyra-questions\n' + json.dumps(card, ensure_ascii=False, indent=1) + '\n```'

@@ -11382,6 +11382,7 @@ function renderMessages(opts) {
   if (S.conv.scrollbarReadTop != null) S.conv.scrollbarReadTop = box.scrollTop;   // ignore this render's scroll
   maybeMarkRead();
   widgetsUI?.resume?.();
+  if (S.conv.kind === 'owner_agent' || window.LyraQuickChoices) MOD.lazy?.load('quick-choices').then(() => LyraQuickChoices.sync(), () => {});
 }
 
 $('messages').addEventListener('scroll', () => {
@@ -11884,7 +11885,7 @@ const guestNoAgents = () => isGuest() && !S.board?.viewer?.can_message_agents;
 const groupMentions = (q) => B.mentionCandidates(guestNoAgents() ? [] : groupInfo().members, q, null,
   { agentById, humans: groupHumans(S.conv), selfId: viewer().id });
 
-// "Default: @dario" (no mention: the leader gets it), "To: @alpha @beta", "Notifies @human · no agent woken", or no recipient at all.
+// Names who will get the message; with no @mention that is the leader.
 // Task #328: built aside and swapped in only when it differs.
 function renderRoute() {
   const live = $('compose-route'), el = live.cloneNode(false);
@@ -11992,7 +11993,6 @@ function renderMention() {
   ta.setAttribute('aria-controls', 'mention-list');
   ta.setAttribute('aria-activedescendant', 'mention-opt-' + m.sel);
   list.scrollTop = top;
-  // Keep the highlighted member in view (arrow keys wrap through a long list); only the list scrolls.
   const opt = list.children[m.sel];
   if (opt && opt.offsetTop < list.scrollTop) list.scrollTop = opt.offsetTop - 4;
   else if (opt && opt.offsetTop + opt.offsetHeight > list.scrollTop + list.clientHeight) {

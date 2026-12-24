@@ -191,7 +191,7 @@ def _unclosed_fence(evidence):
 
 def _build_ask_owner_body(args):
   title_raw = _req_str(args, 'title')
-  evidence = _req_str(args, 'evidence')
+  evidence = _opt_str(args, 'evidence')
   raw_questions = args.get('questions')
   if not isinstance(raw_questions, list):
     raise JsonRpcError(200, -32602, 'questions must be an array of question objects')
@@ -202,12 +202,12 @@ def _build_ask_owner_body(args):
   title = _clip(title_raw, 160)
   if not title:
     raise ApiError(422, 'bad_question_card', 'a non-empty title is required')
-  clean_ev = evidence.strip()
-  if not clean_ev:
-    raise ApiError(422, 'bad_question_card', 'non-empty evidence is required')
-  if _QUESTION_FENCE_RE.search(evidence):
+  clean_ev = (evidence or '').strip()
+  if evidence is not None and not clean_ev:
+    raise ApiError(422, 'bad_question_card', 'evidence is blank: say why you are asking, or leave the field out in a DM')
+  if _QUESTION_FENCE_RE.search(clean_ev):
     raise ApiError(422, 'bad_question_card', 'evidence must not contain a lyra-questions fence')
-  if _unclosed_fence(evidence):
+  if _unclosed_fence(clean_ev):
     raise ApiError(422, 'bad_question_card', 'evidence has an unclosed code fence')
   if not raw_questions or len(raw_questions) > Q_MAX:
     raise ApiError(422, 'bad_question_card', f'questions must contain 1 to {Q_MAX} items')
@@ -227,7 +227,8 @@ def _build_ask_owner_body(args):
   pretty = json.dumps(card, ensure_ascii=False, indent=1)
   max_ticks = max((len(m.group(0)) for m in re.finditer(r'`+', pretty)), default=0)
   fence = '`' * max(3, max_ticks + 1)
-  body = f'{clean_ev}\n\n{fence}lyra-questions\n{pretty}\n{fence}'
+  intro = f'{clean_ev}\n\n' if clean_ev else ''
+  body = f'{intro}{fence}lyra-questions\n{pretty}\n{fence}'
   if len(list(card_specs(body))) != 1:
     raise ApiError(422, 'bad_question_card', 'rendered message must contain exactly one valid question card')
   return body
@@ -957,7 +958,9 @@ MCP_TOOLS = (
       'type': 'object',
       'properties': {
         'title': {'type': 'string', 'minLength': 1},
-        'evidence': {'type': 'string', 'minLength': 1},
+        'evidence': {'type': 'string', 'minLength': 1,
+                     'description': 'What you found and what you recommend, shown above the card. Optional in a DM '
+                                    'with the Owner, required in project and task chats.'},
         'questions': {
           'type': 'array',
           'items': {'type': 'object'},
@@ -968,7 +971,7 @@ MCP_TOOLS = (
         'conversation_id': _pos_int_schema(),
         'reply_to_message_id': _pos_int_schema(),
       },
-      'required': ['title', 'evidence', 'questions'],
+      'required': ['title', 'questions'],
       'additionalProperties': False,
     },
   },
@@ -1645,6 +1648,19 @@ def _h_dismiss_comment_thread(app, principal, args):
   return 200, {}, _tool_ok(app.set_comment_thread_dismissed(principal, tid, dismissed))
 
 
+def _in_owner_dm(app, to, cid, mid):
+  """Whether this target is an Owner DM. Membership is checked when the card is sent."""
+  if to is not None:
+    with app.db.read():
+      row = app._lookup_principal(app.db.conn, to, allow_revoked=True)
+    return bool(row) and row['kind'] == 'owner'
+  if mid is not None:
+    row = app.db.one('SELECT cv.kind FROM messages m JOIN conversations cv ON cv.id=m.conversation_id WHERE m.id=?', (mid,))
+  else:
+    row = app.db.one('SELECT kind FROM conversations WHERE id=?', (cid,))
+  return bool(row) and row['kind'] == 'owner_agent'
+
+
 def _h_ask_owner(app, principal, args):
   _check_allowed_args(
     'ask_owner', args,
@@ -1660,6 +1676,8 @@ def _h_ask_owner(app, principal, args):
   if (to is not None) + (cid is not None) + (reply_mid is not None) != 1:
     raise JsonRpcError(200, -32602, 'provide exactly one of to, conversation_id, or reply_to_message_id')
   body = _build_ask_owner_body(args)
+  if args.get('evidence') is None and not _in_owner_dm(app, to, cid, reply_mid):
+    raise ApiError(422, 'bad_question_card', 'evidence is required outside a DM with the Owner')
   if reply_mid is not None:
     res = app.reply(principal, reply_mid, body)
   else:

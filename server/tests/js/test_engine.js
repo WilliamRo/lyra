@@ -4641,4 +4641,79 @@
     assert.eq(CR.reconcileRefetch([ambig8], [mkRun(69, 81, 7)], tgt83).superseded, true);
     assert.eq(CR.reconcileRefetch([ambigCur], late8, tgt83).superseded, true);
   });
+
+  // ---------------------------------------------------------------------------
+  // quick-choices.js: which options does a plain message offer? (Task #466)
+  // ---------------------------------------------------------------------------
+  var QC = g.LyraQuickChoices;
+
+  test('quick choices: the common ways to write options', function () {
+    [
+      ['Which one?\n\nA. Paper\nB. Dark', ['A. Paper', 'B. Dark']],
+      ['1. Tonight\n2. Tomorrow\n3. Next week\n\nReply with a number.', ['1. Tonight', '2. Tomorrow', '3. Next week']],
+      ['**Option A: Keep it** for a month\n**Option B: Drop it** today\n\nWhich do you prefer?', ['Option A: Keep it', 'Option B: Drop it']],
+      ['How should I handle the old rows?\n\n1. **Leave them.** Nothing changes.\n2. **Pause them.** They can come back.', ['1. Leave them', '2. Pause them']],
+      ['Pick one:\n- 30 days\n- 90 days\n- 1 year', ['30 days', '90 days', '1 year']],
+      ['### Option A\nKeep the sidebar.\n### Option B\nUse the menu.\n\nWhich one do you want?', ['Option A: Keep the sidebar', 'Option B: Use the menu']],
+      ['| Choice | Cost |\n|---|---|\n| Cards | low |\n| Table | high |\n\nWhich one do you want?', ['Cards', 'Table']],
+      ['Shall I send A) one file or B) one zip?', ['A. one file', 'B. one zip']],
+      ['Both are drawn: A (paper) and B (dark). Which do you want?', ['A. paper', 'B. dark']],
+      ['Plan A or B?', ['A', 'B']],
+      ['i. Roll back\nii. Fix it\n\nWhich one do you want?', ['i. Roll back', 'ii. Fix it']],
+      ['1\ufe0f\u20e3 Show the number\n2\ufe0f\u20e3 Show a dot\n\nWhich one do you want?', ['1. Show the number', '2. Show a dot']],
+      // Chinese: "Plan one: ..., Plan two: ..., which do you pick?", bullets under "when shall we ship?", bare letters.
+      ['\u65b9\u6848\u4e00\uff1a\u4fdd\u7559\u4e00\u4e2a\u6708\n\u65b9\u6848\u4e8c\uff1a\u73b0\u5728\u5c31\u5220\n\n\u60a8\u9009\u54ea\u4e2a\uff1f', ['\u65b9\u6848\u4e00: \u4fdd\u7559\u4e00\u4e2a\u6708', '\u65b9\u6848\u4e8c: \u73b0\u5728\u5c31\u5220']],
+      ['\u53d1\u5e03\u65f6\u95f4\u5b9a\u54ea\u4e2a\uff1f\n\n- \u4eca\u665a\u5341\u70b9\n- \u660e\u65e9\u4e03\u70b9', ['\u4eca\u665a\u5341\u70b9', '\u660e\u65e9\u4e03\u70b9']],
+      ['A \u5b66\u9662\u84dd\nB \u6d45\u7070\n\n\u9009\u4e2a\u5b57\u6bcd\u5c31\u597d', ['A. \u5b66\u9662\u84dd', 'B. \u6d45\u7070']],
+      ['## Done\n- Tests pass\n- Docs updated\n\n## For you\nTwo ways to compress:\n1. On the server\n2. In the browser\n\nReply with 1 or 2.', ['1. On the server', '2. In the browser']],
+    ].forEach(function (pair) { assert.deep(QC.find(pair[0]), pair[1], pair[0]); });
+  });
+
+  test('quick choices: silent when there is nothing, or more than one thing, to choose', function () {
+    [
+      '', null, 'Which one do you want?', 'Done:\n- one\n- two', 'Steps:\n1. Open Settings\n2. Pick a chat\n3. Save',
+      'No decision needed.\n\nA. Skip\nB. Stop\n\nWhich one is faster?', '\u65e0\u9700\u9009\u62e9\uff0c\u53ea\u662f\u8bf4\u660e\uff1a\nA. \u8df3\u8fc7\nB. \u505c\u6b62\n\u60a8\u9009\u54ea\u4e2a\uff1f',
+      '```\nA. Skip\nB. Stop\nWhich one do you want?\n```', '> A. Skip\n> B. Stop\n>\n> Which one do you want?',
+      'You picked B.\n\nA. Skip\nB. Stop', 'I need two answers.\n\nWhich logo?\nA. Leaf\nB. Letter\n\nWho presents?\nA. One\nB. Two',
+      'Before I start:\n1. Where is the file?\n2. Who may read it?\n\nCould you answer one by one?',
+      'Today:\n- Merged the search\n- Fixed the calendar\n\nOne more thing, and it is about the cover of the handbook that we printed last week: may I send it off?',
+      'Which one do you want?\n\nA. Skip\nB. Stop\n\n```lyra-questions\n{}\n```',
+      'Which one do you want?\n1. a\n2. b\n3. c\n4. d\n5. e\n6. f\n7. g',
+    ].forEach(function (body) { assert.deep(QC.find(body), [], String(body)); });
+  });
+
+  test('quick choices: a plan or a list of findings with "Shall I go ahead?" under it offers nothing', function () {
+    [
+      'Here is the plan:\n\n1. Back up the database\n2. Run the migration\n3. Restart the server\n\nShall I go ahead?',
+      '1. Freeze main\n2. Deploy\n\nDo you want me to proceed?',
+      'A. Server\nB. Connector\nC. Board\n\nShould I deploy them tonight?',
+      '1. The page is slow\n2. The menu overlaps\n\nHow do you want to handle this?',
+      '1. Login: passed\n2. Search: failed\n\nDo you want a full report?',
+      '1. Summary\n2. Method\n3. Results\n\nWhat do you think?',
+      'A. Server\nB. Connector\n\nTests pass. Should we deploy them tonight?', "A. Server\nB. Connector\n\nThat's the plan, shall I go ahead?",
+      'A. Server\nB. Connector\n\nShould this go live today?', 'A. Server\nB. Connector. Shall I go ahead?', '1. Freeze main\n2. Restart the old one. Shall I go ahead?',
+      '1. Freeze main\n2. Deploy\n\nOne more thing: shall I start now?',
+      // The question above a list is about the next sentence, or the list stands in one line before it.
+      'Do you want me to start? Here is what it will do:\n1. Lock the table\n2. Add the index', '\u8981\u4e0d\u8981\u66f4\u65b0\uff1f\u6211\u505a\u4e86\uff1a\n1. \u6587\u6863\n2. \u65e5\u5fd7',
+      'Done. 1) Added the texts, 2) fixed the contrast. Does this look right?', 'Changes: 1. Fixed bar. 2. Bigger buttons. Is that fine with you?',
+      // Chinese: a three-step plan and "shall I start now?"; "no need to choose", also in traditional characters.
+      '1. \u5907\u4efd\n2. \u8fc1\u79fb\n\n\u8981\u4e0d\u8981\u73b0\u5728\u5f00\u59cb\uff1f',
+      '\u65e0\u987b\u9009\u62e9\uff1a\nA. \u8df3\u8fc7\nB. \u505c\u6b62\n\u4f60\u9009\u54ea\u4e2a\uff1f',
+      '\u7121\u9700\u9078\u64c7\uff1a\nA. \u8df3\u904e\nB. \u505c\u6b62\n\u4f60\u9078\u54ea\u500b\uff1f',
+    ].forEach(function (body) { assert.deep(QC.find(body), [], body); });
+    [
+      '1. Retry it\n2. Delete it\n\nOkay to go ahead with 1, or do you want a different one?',
+      'A. Keep it\nB. Drop it\n\nShould I keep it or drop it?', '1. Retry it\n2. Delete it\n\nShould I do 1 or 2?', 'A. Now\nB. Later\n\nBoth work. How should I do it?',
+      'Should I start with the login?\n\n1. Yes\n2. No, the settings first',
+      'A. Paper\nB. Dark\n\nWhat do you think?', 'Shall I send 1) one file or 2) one zip?', 'Merge it now? A) yes, today B) after the review',
+    ].forEach(function (body) { assert.eq(QC.find(body).length, 2, body); });
+  });
+
+  test('quick choices: labels stay short', function () {
+    var long = 'Which one do you want?\nA. ' + new Array(40).join('word ') + '\nB. Keep it (recommended)';
+    var got = QC.find(long);
+    assert.eq(got.length, 2);
+    assert.ok(got[0].length <= 84, got[0]);
+    assert.eq(got[1], 'B. Keep it');
+  });
 })(typeof window !== 'undefined' ? window : globalThis);

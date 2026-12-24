@@ -223,6 +223,11 @@ def _invalid():
   return ApiError(422, 'invalid_hook', 'Invalid policy hook definition.')
 
 
+def _unsupported():
+  return ApiError(422, 'unsupported_hook',
+                  'This version does not support this rule type. Switch the rule off or delete it.')
+
+
 def _validate(data):
   kind, action, cfg = data['kind'], data['action'], data['config_json']
   pid = data['project_id']
@@ -286,6 +291,11 @@ def _view(row):
   return rule
 
 
+def _supported(kind):
+  """False for a rule type that a newer version stored before a rollback. Such a rule is kept but never runs."""
+  return kind in HINTS
+
+
 class PolicyRejected(ApiError):
   def body(self):
     return {'error': self.code, **self.extra}
@@ -293,7 +303,8 @@ class PolicyRejected(ApiError):
 
 class PolicyHooksMixin:
   def _compiled_hooks(self, c):
-    return tuple(_compile(_view(r)) for r in c.execute('SELECT * FROM policy_hooks WHERE enabled=1 ORDER BY id'))
+    rows = c.execute('SELECT * FROM policy_hooks WHERE enabled=1 ORDER BY id')
+    return tuple(_compile(_view(r)) for r in rows if _supported(r['kind']))
 
   @staticmethod
   def _hook_admin(c, actor):
@@ -305,7 +316,8 @@ class PolicyHooksMixin:
   def hooks_list(self, actor):
     with self.db.lock:
       self._hook_admin(self.db.conn, actor)
-      hooks = [_view(r) for r in self.db.conn.execute('SELECT * FROM policy_hooks ORDER BY id')]
+      hooks = [{**_view(r), 'supported': _supported(r['kind'])}
+               for r in self.db.conn.execute('SELECT * FROM policy_hooks ORDER BY id')]
       counts = {}
       since = self.now() - 86400
       for row in self.db.conn.execute(
@@ -335,12 +347,19 @@ class PolicyHooksMixin:
           if expected is not None and (type(expected) is not int or expected != rule['version']):
             raise ApiError(409, 'version_conflict', 'Policy hook changed.', current_version=rule['version'])
           version = rule['version'] + 1
-        rule.update({k: data[k] for k in fields if k in data})
-        if 'name' not in rule or 'kind' not in rule:
-          raise _invalid()
-        _validate(rule)
-        if rule['project_id'] is not None and not c.execute('SELECT 1 FROM projects WHERE id=?', (rule['project_id'],)).fetchone():
-          raise ApiError(404, 'no_project', 'Unknown project.')
+        changed = {k: data[k] for k in fields if k in data}
+        if rule_id is not None and not remove and not _supported(rule['kind']):
+          # Its settings cannot be checked here, so only the switch may change.
+          if set(changed) != {'enabled'} or type(changed['enabled']) is not bool:
+            raise _unsupported()
+          rule.update(changed)
+        elif not remove:             # deleting never depends on what the rule holds
+          rule.update(changed)
+          if 'name' not in rule or 'kind' not in rule:
+            raise _invalid()
+          _validate(rule)
+          if rule['project_id'] is not None and not c.execute('SELECT 1 FROM projects WHERE id=?', (rule['project_id'],)).fetchone():
+            raise ApiError(404, 'no_project', 'Unknown project.')
         now = self.now()
         rule.update(version=version, updated_by=actor['id'], updated_at=now)
         changes = [*fields, 'version', 'updated_by', 'updated_at']

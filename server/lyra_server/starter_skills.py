@@ -12,7 +12,7 @@ STARTER_SKILLS = (
 - When re-asking an unanswered or revised decision, reuse the **exact same `title`** in the same chat (so Lyra supersedes the older card). `Deferred` means revise the proposal first, then re-ask.
 
 ## Exact JSON Template
-Wrap the JSON below in a `lyra-questions` fenced block (three backticks + `lyra-questions`), or pipe `{title, evidence, questions}` into `lyra_link.py ask-owner <handle> <conv_id>`:
+Wrap the JSON below in a `lyra-questions` fenced block (three backticks + `lyra-questions`), or pipe `{title, evidence, questions}` into `lyra_link.py ask-owner <handle> --conversation <conv_id> --stdin`:
 
 ```json
 {

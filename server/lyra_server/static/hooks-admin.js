@@ -7,8 +7,10 @@
   const kinds = {
     valid_question_card: 'Valid question card', awaiting_owner_requires_card: 'Waiting for Owner requires a card',
     no_chat_secrets: 'Credentials', no_local_paths: 'Local paths', no_private_ips: 'Private addresses',
-    forbid_terms: 'Forbidden terms',
+    forbid_terms: 'Forbidden terms', handoff_requires_mention: 'Verdicts name who acts next',
   };
+  // A rule this version cannot run or show, for example one that a newer version stored before a rollback.
+  const known = rule => rule.supported !== false && Object.hasOwn(kinds, rule.kind);
   const actions = { warn: 'Warn', repair_or_mark: 'Repair or mark', hard_block: 'Hard block' };
   const button = (text, onclick) => h('button', { type: 'button', class: 'ghost ctl-face', onclick }, text);
   const label = (text, control) => h('label', {}, text, control);
@@ -60,7 +62,8 @@
           const editButton = button('Edit', () => edit(rule));
           editButton.setAttribute('aria-label', 'Edit ' + rule.name);
           rules.append(h('div', { class: 'hooks-rule' }, h('div', {}, h('strong', {}, rule.name),
-            h('small', {}, (rule.enabled ? actions[rule.action] : 'Disabled') + ' · ' +
+            h('small', {}, (known(rule) ? rule.enabled ? actions[rule.action] : 'Disabled'
+              : (rule.enabled ? 'Skipped' : 'Disabled') + ' · not supported by this version') + ' · ' +
               (rule.project_id ? 'Project #' + rule.project_id : 'Organization') + ' · ' + count +
               (count === 1 ? ' warning' : ' warnings'))), editButton));
         }
@@ -83,6 +86,7 @@
       const enabled = check('enabled', r.enabled);
       const ignoreCode = check('ignore_code_blocks', r.ignore_code_blocks);
       const chatInputs = Object.keys(chats).map(key => check(key, r.chat_kinds.includes(key)));
+      let chatChoice = null;         // what was ticked before a type that only works in task chats
       const terms = h('textarea', { name: 'terms', rows: 3 }, (r.config_json.terms || []).join('\n'));
       const mode = select('mode', [['word', 'Whole words'], ['substring', 'Substring']], r.config_json.mode || 'word');
       const hosts = check('hostnames', r.config_json.hostnames);
@@ -100,6 +104,13 @@
           option.disabled = privacy ? option.value === 'repair_or_mark' : option.value === 'hard_block';
         }
         if (action.selectedOptions[0]?.disabled) action.value = 'warn';
+        const taskOnly = kind.value === 'handoff_requires_mention';
+        if (taskOnly && !chatChoice) chatChoice = chatInputs.map(input => input.checked);
+        chatInputs.forEach((input, i) => {
+          input.disabled = taskOnly;
+          if (chatChoice) input.checked = taskOnly ? input.name === 'task' : chatChoice[i];
+        });
+        if (!taskOnly) chatChoice = null;
       }
       kind.addEventListener('change', updateFields);
       hosts.addEventListener('change', updateFields);
@@ -107,11 +118,14 @@
       const feedback = h('p', { role: 'alert', class: 'error' });
       const save = h('button', { type: 'submit', class: 'primary ctl-face' }, 'Save rule');
       const controls = h('div', { class: 'hooks-actions' }, save, button('Cancel', load));
-      const form = h('form', {}, h('h3', {}, rule ? 'Edit rule' : 'New rule'), label('Rule name', name),
+      const foreign = rule && !known(rule);
+      const form = h('form', {}, h('h3', {}, rule ? 'Edit rule' : 'New rule'), foreign ? [h('strong', {}, r.name),
+        h('p', {}, 'Lyra skips this rule because its type is not supported by this version. ' +
+          'You can switch it off or delete it.')] : [label('Rule name', name),
         label('Rule type', kind), h('div', { class: 'hooks-pair' }, label('Scope', project), label('Action', action)),
         h('fieldset', { class: 'hooks-chats' }, h('legend', {}, 'Apply in'),
           chatInputs.map(input => label(chats[input.name], input))),
-        config, h('div', { class: 'hooks-flags' }, label('Ignore fenced code', ignoreCode), label('Enabled', enabled)),
+        config], h('div', { class: 'hooks-flags' }, !foreign && label('Ignore fenced code', ignoreCode), label('Enabled', enabled)),
         feedback, controls);
       let busy = false;
       async function change(method, endpoint, payload) {
@@ -124,6 +138,10 @@
       }
       form.addEventListener('submit', ev => {
         ev.preventDefault();
+        if (foreign) {
+          change('PATCH', url + '/' + r.id, { enabled: enabled.checked, expected_version: r.version });
+          return;
+        }
         const selected = chatInputs.filter(input => input.checked).map(input => input.name);
         if (!selected.length) { feedback.textContent = 'Choose at least one chat kind.'; chatInputs[0].focus(); return; }
         const payload = { name: name.value.trim(), kind: kind.value, action: action.value, enabled: enabled.checked,
@@ -144,7 +162,7 @@
         controls.append(remove);
       }
       body.replaceChildren(form);
-      name.focus();
+      (foreign ? enabled : name).focus();
     }
 
     function dryRun() {

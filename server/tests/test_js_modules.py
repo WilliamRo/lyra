@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlsplit
 SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
-MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'float-shell.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js', 'compact-runs.js']
+MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'float-shell.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js', 'compact-runs.js', 'quick-choices.js']
 SCANNED = MODULES + ['alert-dialog.js', 'favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js', 'scroll-spy.js',
                      'projects-ui.js', 'avatar-editor.js', 'signin-prompt.js', 'quick-switcher.js', 'widgets.js',
                      'widget-hdf5.js', 'widget-hdf5-worker.js']
@@ -222,6 +222,7 @@ class StaticHygieneTests(unittest.TestCase):
                      '/static/chat-swipe.js', '/static/chat-swipe.css',
                      '/static/federation.js', '/static/federation.css',
                      '/static/compact-runs.js', '/static/compact-runs.css',
+                     '/static/quick-choices.js', '/static/quick-choices.css',
                      '/static/widget-files.js', '/static/widget-hdf5.js', '/static/widget-hdf5-worker.js'):
       self.assertNotIn(deferred, stripped, f'{deferred} must be lazy-loaded, not eager in index.html')
 
@@ -444,6 +445,11 @@ class StaticHygieneTests(unittest.TestCase):
         table = src[src.index('  var DATA = ['):src.index('  ].map(')]
         self.assertGreater(len(table), 1000)
         src = src.replace(table, '')
+      if p.name == 'quick-choices.js':
+        # Task #466: section 1 matches how agents word a choice in Chinese. It has no UI text; the pills are section 2.
+        rules = src[src.index('// --- 1.'):src.index('// --- 2.')]
+        self.assertNotIn('h(', re.sub(r'\w+h\(', '', rules))
+        src = src.replace(rules, '')
       foreign = sorted({ch for ch in src if ord(ch) > 0x2FF
                         and any(s in unicodedata.name(ch, '') for s in self.WRITING_SCRIPTS)})
       with self.subTest(file=p.name):

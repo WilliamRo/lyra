@@ -3030,6 +3030,48 @@ class AskOwnerTests(Base):
     self.assertEqual(ok[1]['questions'][0]['placeholder'], 'Choose one')
     self.assertIs(ok[1]['questions'][0]['required'], True)
 
+  def card_of(self, body):
+    return json.loads(body.split('```lyra-questions\n', 1)[1].rsplit('```', 1)[0])
+
+  def test_cli_flags_build_the_same_card_as_json(self):
+    flags = ['--title', 'Ship today?', '--question', 'When should it go out?', '--option', 'Today (Recommended)',
+             '--option', 'Monday', '--prompt', 'All checks pass.', '--note', 'Anything to watch?']
+    code, fake, _ = self.run_cli(['ask-owner', 'kimi', '--conversation', '55', *flags], '')
+    self.assertEqual(code, 0)
+    kind, cid, body, _key = fake.calls[0]
+    self.assertEqual((kind, cid), ('conversation', 55))
+    spec = {'title': 'Ship today?', 'evidence': 'All checks pass.', 'questions': [
+      {'id': 'choice', 'label': 'When should it go out?', 'type': 'choice',
+       'options': ['Today (Recommended)', 'Monday'], 'allow_other': True},
+      {'id': 'note', 'label': 'Anything to watch?', 'type': 'text', 'required': False}]}
+    self.assertEqual(body, questions.render_message(*questions.build_ask_owner(spec)))
+    code, piped, _ = self.run_cli(['ask-owner', 'kimi', '--conversation', '55', '--stdin'], json.dumps(spec))
+    self.assertEqual((code, piped.calls[0][2]), (0, body))
+
+  def test_cli_flags_multi_free_text_and_no_context(self):
+    base = ['ask-owner', 'kimi', '--to', '123', '--title', 'T', '--question', 'Q?']
+    _, fake, _ = self.run_cli([*base, '--option', 'A', '--option', 'B', '--multi'], '')
+    body = fake.calls[0][2]
+    self.assertTrue(body.startswith('```lyra-questions\n'), 'nothing above the card')
+    self.assertEqual(self.card_of(body)['questions'][0]['type'], 'multi')
+    _, fake, _ = self.run_cli(base, '')
+    self.assertEqual(self.card_of(fake.calls[0][2])['questions'], [{'id': 'answer', 'label': 'Q?', 'type': 'text'}])
+    self.assertEqual(self.card_of(fake.calls[0][2])['can_answer'], 'owner')
+
+  def test_cli_flags_go_through_the_same_checks(self):
+    for extra in (['--prompt', 'Findings:\n```\nnever closed'], ['--prompt', '```lyra-questions\n{}\n```'],
+                  ['--option', 'x'] * 13):
+      code, fake, printed = self.run_cli(['ask-owner', 'kimi', '--to', '1', '--title', 'T', '--question', 'Q?', *extra], '')
+      self.assertEqual((code, fake.calls), (1, []), extra)
+      self.assertIn('error', printed)
+
+  def test_cli_flags_and_json_do_not_mix(self):
+    both = ['--title', 'T', '--question', 'Q?']
+    for extra in (['--stdin', *both], ['--stdin', '--multi'], [], ['--title', 'T'], ['--question', 'Q?'], [*both, '--multi']):
+      with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+        self.run_cli(['ask-owner', 'kimi', '--to', '1', *extra], json.dumps(self.spec()))
+      self.assertIn('ask-owner', err.getvalue())
+
   def test_cli_requires_exactly_one_target(self):
     for argv in (['ask-owner', 'kimi', '--stdin'],
                  ['ask-owner', 'kimi', '--to', '1', '--conversation', '2', '--stdin']):

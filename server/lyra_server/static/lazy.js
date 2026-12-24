@@ -11,7 +11,7 @@
     "agent-menu.js": "f8aaed63",
     "alert-dialog.js": "ec3c1892",
     "app.css": "6c16d874",
-    "app.js": "75a92735",
+    "app.js": "277fce88",
     "atrium.css": "4f9fe14c",
     "atrium.js": "29b1f841",
     "avatar-editor.css": "5cc263a4",
@@ -39,7 +39,7 @@
     "guest.css": "cfeeb606",
     "hash-chips.js": "9f9f22ed",
     "hooks-admin.css": "4c55e2c0",
-    "hooks-admin.js": "99f1d104",
+    "hooks-admin.js": "2c9696f9",
     "imgpop.css": "237ac7d4",
     "imgpop.js": "f78b29dc",
     "lifecycle.css": "9e511fdd",
@@ -53,6 +53,8 @@
     "memory-notebook.js": "03ec737c",
     "pins.js": "905629df",
     "projects-ui.js": "d0fa475d",
+    "quick-choices.css": "028eb126",
+    "quick-choices.js": "d59ddb02",
     "quick-refs.js": "2b7fc0d0",
     "quick-switcher.css": "730fb09e",
     "quick-switcher.js": "049d5037",
@@ -309,6 +311,11 @@
       js: ['compact-runs.js'],
       check: function () { return !!root.LyraCompactRuns; },
     },
+    'quick-choices': {
+      css: ['quick-choices.css'],
+      js: ['quick-choices.js'],
+      check: function () { return !!root.LyraQuickChoices; },
+    },
   };
 
   var IDLE_PREFETCH = ['members', 'imgpop', 'comments', 'memory-citations', 'pins', 'roster-reorder', 'viewport-zoom', 'work-pop'];
@@ -344,6 +351,7 @@
     'spend.css',
     'viewport-zoom.css',
     'reaction-picker.css',
+    'quick-choices.css',
   ];
 
   var inflightCss = {};

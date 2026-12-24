@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_server import Client, PASSWORD, ServerCase
 from schema_fixtures import as_v47
 from test_billing import load_script
-from lyra_server import backup, security
+from lyra_server import __version__, backup, security
 from lyra_server.db import Database
 from lyra_server.events import ApiError
 from lyra_server.guest_stream import GuestStream
@@ -157,7 +157,9 @@ class GuestApiTests(ServerCase):
                                  headers={'Authorization': 'Bearer ' + self.b.token})[0], 401)
     self.assertEqual(self.b.call('GET', '/mcp')[0], 401)
     with mock.patch.object(self.app, 'touch_mcp_presence') as touched:
-      self.assertNotIn('events', self.rpc('initialize')['result']['capabilities'])
+      init = self.rpc('initialize')['result']
+      self.assertNotIn('events', init['capabilities'])
+      self.assertEqual(init['serverInfo'], {'name': 'lyra', 'version': __version__})
       catalog = self.rpc('tools/list')['result']['tools']
       self.assertEqual({t['name'] for t in catalog},
                        {'get_me', 'list_conversations', 'read_conversation', 'search_messages',

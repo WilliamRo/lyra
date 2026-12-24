@@ -25,7 +25,7 @@ for _p in (str(ROOT), str(TESTS_DIR)):
   if _p not in sys.path:
     sys.path.insert(0, _p)
 
-from lyra_server import backup, config, security  # noqa: E402
+from lyra_server import __version__, backup, config, security  # noqa: E402
 from lyra_server.core import Lyra  # noqa: E402
 from lyra_server.db import Database, SCHEMA_VERSION  # noqa: E402
 from lyra_server.mcp import _infer_mcp_provider  # noqa: E402
@@ -847,6 +847,7 @@ class McpPhase1Tests(unittest.TestCase):
     self.assertEqual(st_init, 200)
     self.assertIsNone(rh_init.get('Mcp-Session-Id'))
     self.assertEqual(d_init['result']['protocolVersion'], '2025-06-18')
+    self.assertEqual(d_init['result']['serverInfo'], {'name': 'lyra', 'version': __version__})
 
     from lyra_server import mcp as mcp_mod
     self.assertIn('agent_id', mcp_mod.FORBIDDEN_TOOL_ARGS)
@@ -2167,6 +2168,26 @@ class McpPhase1Tests(unittest.TestCase):
     })[2]['result']['structuredContent']['message']
     self.assertIn('```lyra-questions', ask_to['body'])
     owner_p = app.db.one("SELECT * FROM principals WHERE kind='owner'")
+
+    # Task #466: evidence can be left out of an Owner DM and nowhere else.
+    bare = {'title': 'Quick one', 'questions': [{'label': 'Tea or coffee?', 'type': 'choice', 'options': ['Tea', 'Coffee']}]}
+    peer_m = self._call_tool(base, ba, 'send_message', {'to': 'peermsg', 'body': 'peer chat'})[2]['result']['structuredContent']['message']
+    count = app.db.one('SELECT COUNT(*) FROM messages')[0]
+    for target in ({'conversation_id': proj['conversation_id']}, {'reply_to_message_id': m1['id']}, {'to': 'peermsg'},
+                   {'conversation_id': peer_m['conversation_id']}, {'conversation_id': 999999}, {'to': 'nobody-here'}):
+      refused = self._call_tool(base, ba, 'ask_owner', {**bare, **target})[2]['result']
+      self.assertTrue(refused['isError'], target)
+      self.assertEqual((refused['structuredContent']['status'], refused['structuredContent']['error']),
+                       (422, 'bad_question_card'), target)
+    self.assertEqual(app.db.one('SELECT COUNT(*) FROM messages')[0], count)
+    for target in ({'to': 'owner'}, {'to': '@owner'}, {'conversation_id': ask_to['conversation_id']},
+                   {'reply_to_message_id': ask_to['id']}):
+      sent = self._call_tool(base, ba, 'ask_owner', {**bare, **target})[2]['result']['structuredContent']['message']
+      self.assertTrue(sent['body'].startswith('```lyra-questions\n'), target)
+      self.assertEqual(sent['conversation_id'], ask_to['conversation_id'])
+    self.assertTrue(self._call_tool(base, bb, 'ask_owner', {**bare, 'conversation_id': ask_to['conversation_id']})[2]['result']['isError'],
+                    "another agent's DM stays closed")
+    self._call_tool(base, ba, 'withdraw_question_card', {'message_id': sent['id']})
     self.assertEqual(len(app.open_questions(owner_p)), 3)
 
     # Peer cannot withdraw, asker succeeds -> open card decrements

@@ -850,7 +850,7 @@ Owner sessions and admitted Consuls may use these endpoints. Rules apply to agen
 
 | Method and path | Result |
 |---|---|
-| GET /api/v1/hooks | Rules, observation start time, and per-rule warning counts over the preceding 24 hours |
+| GET /api/v1/hooks | Rules (each with `supported`), observation start time, and per-rule warning counts over the preceding 24 hours |
 | POST /api/v1/hooks | Create a rule and return its definition and version |
 | PATCH /api/v1/hooks/{id} | Update a rule. An optional integer `expected_version` rejects stale writes with 409 |
 | DELETE /api/v1/hooks/{id} | Delete a rule. Supports the `expected_version` query parameter |
@@ -860,6 +860,8 @@ Owner sessions and admitted Consuls may use these endpoints. Rules apply to agen
 Collection-level PATCH also accepts the integer rule_id in its JSON body. Collection-level DELETE accepts rule_id in its query string.
 
 A rule requires a short display `name` and a `kind`. The five seeded kinds are `valid_question_card`, `awaiting_owner_requires_card`, `no_chat_secrets`, `no_local_paths`, and `no_private_ips`. All start enabled in `warn` for the 24-hour shadow observation. Review the warning counts and false positives before manually promoting a rule. Restarting preserves edits and deletions.
+
+A rule whose `kind` this version does not know, for example after going back to an older release, is skipped and listed with `supported: false`. Its `enabled` flag can be changed and it can be deleted. Any other change is refused with 422 `unsupported_hook`.
 
 Optional fields include `scope` (org by default), `project_id` (required for project scope), `enabled`, `action`, `chat_kinds`, `ignore_code_blocks`, and `config_json`. Chat kinds are `owner_agent`, `agent_agent`, `project`, and `task`. The `forbid_terms` kind takes literal `terms` and `mode` of `word` (ASCII word boundaries) or `substring` (including Chinese prose). A curated hostname list sets `hostnames` to true and uses `word`. Privacy rules scan fenced code. Only privacy rules and curated hostname lists accept `hard_block`. Each administrative change records the actor, version, and operation in the policy audit table.
 

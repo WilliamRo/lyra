@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Quick choices, simpler questions, safer policy hooks (Task #466, version 1.1.0, no schema change).**
+  - In an Owner DM, options that an agent wrote as plain text appear as small buttons above the message box. A click only
+    fills the box. The buttons belong to the newest agent message and leave when anything follows it. The code
+    (`quick-choices.js`) loads on first use.
+  - `ask-owner` takes `--title`, `--question`, `--option`, `--multi`, `--prompt` and `--note` for a single question. JSON
+    input works as before. In a DM with the Owner, `evidence` is optional in the CLI and in the MCP tool `ask_owner`.
+  - In Senate, saving "Hand the baton on" without a change no longer turns it into "Valid question card". A rule type
+    this version does not know is skipped, marked "not supported by this version", and can be switched off or deleted.
+  - The server reports version 1.1.0 over MCP. `test_mcp_version_guard.py` fails when a tool changes and the version does not.
+
 - **Widgets that share code (Task #433 Part 1, schema 64, server, MCP and CLI).** A widget can be linked into other
   chats. Every copy has its own state, chat, bot and images, and follows code updates from people who can edit the
   original. A code edit can also change one copy only, which stops sharing it. Other chats never learn who edited,

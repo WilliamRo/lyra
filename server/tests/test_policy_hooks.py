@@ -213,6 +213,51 @@ class PolicyHookTests(ServerCase):
     self.assertEqual([tuple(r) for r in audit], [(v, op, agent.pid) for v, op in enumerate(('create', 'update', 'update', 'delete'), 1)])
     self.assertNotIn(rid, {h.id for h in self.app._policy_hooks})
 
+  def test_a_rule_type_from_a_newer_version_is_skipped_and_can_be_removed(self):
+    agent = self.agent(self.o, 'rollbackworker')
+    with self.app.db.tx() as c:
+      rid = c.execute("INSERT INTO policy_hooks(scope,name,kind,config_json,action,created_at,updated_at) "
+                      "VALUES('org','Future rule','from_a_newer_version','{\"depth\":3}','hard_block',1,1)").lastrowid
+      self.app._policy_hooks = self.app._compiled_hooks(c)          # what a restart does
+    self.addCleanup(self.app.db.conn.execute, 'DELETE FROM policy_hooks WHERE id=?', (rid,))
+    for kind in ('owner_agent', 'agent_agent', 'project', 'task'):
+      self.assertEqual(self.dry('Release today or tomorrow?', kind), set())
+    self.assertNotIn('hook_warnings', self.api(agent, 'POST', 'messages', {'to': 'owner', 'body': 'Hello'})['message'])
+    listed = {r['id']: r for r in self.api(self.o, 'GET', 'hooks')['hooks']}
+    self.assertIs(listed[rid]['supported'], False)
+    self.assertEqual((listed[rid]['kind'], listed[rid]['config_json']), ('from_a_newer_version', {'depth': 3}))
+    self.assertEqual({r['supported'] for i, r in listed.items() if i != rid}, {True})
+    # Its settings cannot be checked here, so only the switch and Delete work.
+    for change in ({}, {'name': 'Renamed'}, {'kind': 'no_chat_secrets'}, {'action': 'warn'}, {'enabled': 0},
+                   {'enabled': False, 'config_json': {}}):
+      refused = self.api(self.o, 'PATCH', f'hooks/{rid}', change, expected=422)
+      self.assertEqual(refused['error'], 'unsupported_hook', change)
+    self.api(self.o, 'PATCH', f'hooks/{rid}', {'enabled': False, 'expected_version': 9}, expected=409)
+    for version, enabled in ((2, False), (3, True)):
+      rule = self.api(self.o, 'PATCH', f'hooks/{rid}', {'enabled': enabled, 'expected_version': version - 1})['hook']
+      self.assertEqual((rule['version'], rule['enabled'], rule['kind'], rule['config_json'], rule['action']),
+                       (version, enabled, 'from_a_newer_version', {'depth': 3}, 'hard_block'))
+      self.assertNotIn(rid, {r.id for r in self.app._policy_hooks})
+    self.api(self.o, 'POST', 'hooks', {'name': 'New one', 'kind': 'from_a_newer_version'}, expected=422)
+    self.assertTrue(self.api(self.o, 'DELETE', f'hooks/{rid}?expected_version=3')['removed'])
+    self.assertNotIn(rid, {r['id'] for r in self.api(self.o, 'GET', 'hooks')['hooks']})
+    audit = self.app.db.all('SELECT version,operation FROM policy_hook_audit WHERE rule_id=? ORDER BY id', (rid,))
+    self.assertEqual([tuple(r) for r in audit], [(2, 'update'), (3, 'update'), (4, 'delete')])
+
+  def test_a_known_rule_with_newer_settings_can_be_deleted(self):
+    with self.app.db.tx() as c:
+      rid = c.execute("INSERT INTO policy_hooks(scope,name,kind,config_json,action,created_at,updated_at) "
+                      "VALUES('org','Newer settings','valid_question_card','{\"depth\":3}','warn',1,1)").lastrowid
+      self.app._policy_hooks = self.app._compiled_hooks(c)          # what a restart does
+    self.addCleanup(self.app.db.conn.execute, 'DELETE FROM policy_hooks WHERE id=?', (rid,))
+    listed = {r['id']: r for r in self.api(self.o, 'GET', 'hooks')['hooks']}
+    self.assertEqual((listed[rid]['supported'], listed[rid]['config_json']), (True, {'depth': 3}))
+    self.api(self.o, 'PATCH', f'hooks/{rid}', {'name': 'Renamed'}, expected=422)               # these settings cannot be checked
+    self.api(self.o, 'DELETE', f'hooks/{rid}?expected_version=9', expected=409)
+    self.assertTrue(self.api(self.o, 'DELETE', f'hooks/{rid}?expected_version=1')['removed'])
+    self.assertNotIn(rid, {r['id'] for r in self.api(self.o, 'GET', 'hooks')['hooks']})
+    self.assertNotIn(rid, {r.id for r in self.app._policy_hooks})
+
   def test_exact_hostname_rule_and_action_validation(self):
     rule = self.add('scoped hostname list', 'forbid_terms', action='hard_block',
                     config_json={'mode': 'word', 'hostnames': True, 'terms': ['workstation-example', 'render.example']})

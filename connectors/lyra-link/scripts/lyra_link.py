@@ -292,14 +292,20 @@ def post_message(args, access):
   return result
 
 
+def ask_owner_spec(args):
+  if not args.stdin:
+    return questions.spec_from_flags(args.title, args.question, args.option, args.multi, args.prompt, args.note)
+  try:
+    return json.loads(sys.stdin.read())
+  except ValueError as exc:
+    raise ValueError('ask-owner needs valid JSON on stdin: '
+                     '{title, evidence, questions:[{id,label,type,options,allow_other}]}') from exc
+
+
 def _dispatch_message(args, access):
   client = _client(args.handle)
   if args.cmd == 'ask-owner':
-    try:
-      spec = json.loads(sys.stdin.read())
-    except ValueError as exc:
-      raise ValueError(f'ask-owner needs valid JSON on stdin: {{title, evidence, questions:[{{id,label,type,options,allow_other}}]}}') from exc
-    evidence, card = questions.build_ask_owner(spec)
+    evidence, card = questions.build_ask_owner(ask_owner_spec(args))
     body, ids = questions.render_message(evidence, card), []
   else:
     body, ids = message_parts(args, client)
@@ -1232,8 +1238,17 @@ def main(argv=None):
   target = ao.add_mutually_exclusive_group(required=True)
   target.add_argument('--to', type=int, help='reply to this message ID')
   target.add_argument('--conversation', type=int, help='post into this conversation ID')
-  ao.add_argument('--stdin', action='store_true', required=True,
+  ao.add_argument('--stdin', action='store_true',
                   help='read {title, evidence, questions:[{id,label,type,options,allow_other}]} JSON')
+  flags = ao.add_argument_group('one question without JSON', 'use these instead of --stdin')
+  flags.add_argument('--title', help='short decision title; the same title again replaces the open card')
+  flags.add_argument('--question', help='the question')
+  flags.add_argument('--option', action='append', default=[], metavar='TEXT',
+                     help='one answer; repeat it, recommended answer first (none: a free-text answer)')
+  flags.add_argument('--multi', action='store_true', help='allow more than one option')
+  flags.add_argument('--prompt', '--evidence', dest='prompt', metavar='TEXT',
+                     help='context shown above the card; can be left out in a DM')
+  flags.add_argument('--note', metavar='LABEL', help='label for the optional notes box at the end')
 
   pr = sub.add_parser('progress', help='report progress on a received message')
   pr.add_argument('handle', nargs='?')
@@ -1452,6 +1467,14 @@ def main(argv=None):
       a.tokens = list(getattr(a, 'tokens', None) or []) + list(extras)
     else:
       p.error('unrecognized arguments: ' + ' '.join(extras))
+  if a.cmd == 'ask-owner':
+    given = [a.title, a.question, a.option, a.multi, a.prompt, a.note]
+    if a.stdin and any(v not in (None, [], False) for v in given):
+      ao.error('use either --stdin or the question flags, not both')
+    if not a.stdin and not (a.title and a.question):
+      ao.error('give --title and --question, or a JSON spec with --stdin')
+    if a.multi and not a.option:
+      ao.error('--multi needs at least one --option')
   if a.cmd == 'timeline-correct':
     if a.reverse and (a.expect_id is None or a.expect_id <= 0):
       tc.error('--reverse requires the correction record number in --expect-id')

@@ -1,0 +1,63 @@
+"""MCP clients cache tool schemas by server version, so the version must move whenever a tool changes."""
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import lyra_server  # noqa: E402
+from lyra_server.guest_mcp import TOOLS as GUEST_MCP_TOOLS  # noqa: E402
+from lyra_server.mcp_tools import MCP_TOOLS  # noqa: E402
+
+# Newest last. Never edit an entry that has shipped: after a tool change, raise the version and add a line.
+SCHEMAS = (
+  ('1.1.0', '1f742e4696cc3f63d9d470c09fe6b133e76eb00d1395ffa53c3dd120823b33d1'),
+)
+
+
+def schema_digest(*catalogs):
+  """SHA-256 of every tool, in order, independent of dict key order."""
+  return hashlib.sha256(json.dumps(catalogs, sort_keys=True, ensure_ascii=False,
+                                   separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def _numbers(version):
+  return tuple(int(n) for n in version.split('.'))
+
+
+class McpVersionGuardTests(unittest.TestCase):
+  def test_the_version_moves_with_the_tool_schemas(self):
+    version, digest = SCHEMAS[-1]
+    now = schema_digest(MCP_TOOLS, GUEST_MCP_TOOLS)
+    self.assertEqual(
+      (lyra_server.__version__, now), (version, digest),
+      'The MCP tools or the version changed. Raise __version__ in server/lyra_server/__init__.py and the version in '
+      f"server/pyproject.toml, then add ('<new version>', '{now}') to SCHEMAS in this file.")
+
+  def test_history_only_grows(self):
+    versions = [_numbers(v) for v, _ in SCHEMAS]
+    self.assertEqual(versions, sorted(set(versions)))
+
+  def test_pyproject_has_the_same_version(self):
+    text = (Path(lyra_server.__file__).resolve().parents[1] / 'pyproject.toml').read_text('utf-8')
+    project = text.split('[project]', 1)[1].split('\n[', 1)[0]
+    self.assertEqual(re.findall(r'(?m)^version\s*=\s*"([^"]+)"', project), [lyra_server.__version__])
+
+  def test_the_digest_sees_every_kind_of_change(self):
+    base = json.loads(json.dumps(MCP_TOOLS))
+    same = [dict(reversed(list(t.items()))) for t in base]
+    self.assertEqual(schema_digest(base), schema_digest(same), 'key order is not a change')
+    edits = (lambda t: t[0].update(description='x'), lambda t: t.pop(), lambda t: t[-1].update(name='x'),
+             lambda t: next(x for x in t if x['name'] == 'ask_owner')['inputSchema']['required'].append('evidence'))
+    for edit in edits:
+      changed = json.loads(json.dumps(MCP_TOOLS))
+      edit(changed)
+      self.assertNotEqual(schema_digest(base), schema_digest(changed))
+      self.assertNotEqual(schema_digest(MCP_TOOLS, GUEST_MCP_TOOLS), schema_digest(changed, GUEST_MCP_TOOLS))
+      self.assertNotEqual(schema_digest(MCP_TOOLS, GUEST_MCP_TOOLS), schema_digest(MCP_TOOLS, changed))
+
+
+if __name__ == '__main__':
+  unittest.main()
