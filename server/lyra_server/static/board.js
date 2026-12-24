@@ -1368,7 +1368,9 @@
 
   // --- reactions (Stage 5E) ------------------------------------------------------
 
-  var QUICK_EMOJI = '👍';       // thumbs up
+  var QUICK_EMOJIS = ['👍', '❤️', '😂', '🎉', '✅', '👀'];
+
+  var RX_NAMES = 10;                      // a pill names this many people, then "and N more"
 
   function sameId(a, b) { return a != null && b != null && String(a) === String(b); }
 
@@ -1389,8 +1391,9 @@
       p.names.push(sameId(r.by, viewerId) ? 'You' : (r.by_name || 'Someone'));
     });
     return order.map(function (p) {
-      var who = p.names.join(', ');
-      return { emoji: p.emoji, count: p.count, mine: p.mine, names: p.names.slice(),
+      var more = p.names.length - RX_NAMES;
+      var who = p.names.slice(0, RX_NAMES).join(', ') + (more > 0 ? ' and ' + more + ' more' : '');
+      return { emoji: p.emoji, count: p.count, mine: p.mine, names: p.names.slice(), who: who,
         title: p.emoji + ' ' + who,
         label: p.emoji + ' ' + p.count + (p.count === 1 ? ' reaction' : ' reactions') + ', from ' + who +
           (p.mine ? '. Press to remove yours' : '. Press to add yours') };
@@ -2002,7 +2005,7 @@
     tabAction: tabAction,
     unreadQuickList: unreadQuickList,
     unreadRowLabel: unreadRowLabel,
-    QUICK_EMOJI: QUICK_EMOJI,
+    QUICK_EMOJIS: QUICK_EMOJIS,
     historyKindLabel: historyKindLabel,
     timeline: timeline,
     historyButton: historyButton,

@@ -899,7 +899,10 @@ class WiredBoardTests(unittest.TestCase):
     self.assertEqual(c.eval(guard), [])
     self.open_chat(c, 'Dario')
     self.assertEqual(c.eval(guard), [])
-    c.eval("""const starKey = document.querySelector('#messages .fav-btn').dataset.favKey;
+    self.board_click(c, '[data-tab=projects]')
+    c.wait_for("!!document.querySelector('.proj-card > .fav-btn')")
+    self.assertEqual(c.eval(guard), [])
+    c.eval("""const starKey = document.querySelector('.proj-card > .fav-btn').dataset.favKey;
       const star = () => document.querySelector('[data-fav-key="' + starKey + '"]');
       const was = star().dataset.tip; star().click()""")
     c.wait_for("star().dataset.tip !== was && star().dataset.tip === star().getAttribute('aria-label')")
@@ -977,183 +980,34 @@ class WiredBoardTests(unittest.TestCase):
     c.eval("point(one, 'pointerover')")
     self.assertTrue(c.eval("(async () => { await sleep(550); return tip.hidden })()"))
 
-  def test_short_message_fits_floating_toolbar(self):
-    # A one-character message and a short sender expose the toolbar's missing
-    # intrinsic width without depending on which transcript the probe sees.
+  def test_short_message_fits_its_footer_buttons(self):
+    # A one-character message is narrower than its footer: the bubble grows to hold Reply and React (Task #451),
+    # and pointing at it moves nothing.
     msg = self.board.agents['kimi'].call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'K'})['message']
     row = f'.msg[data-msg-id="{msg["id"]}"]'
-    c = Chrome().open_page(1440, 900)
-    self.addCleanup(c.close)
-    qa_shots._start(c, self.proxy.base)
-    self.open_chat(c, 'Kimi', f'!!document.querySelector({json.dumps(row)})')
-    c.eval(f'document.querySelector({json.dumps(row)}).focus()')
-    c.wait_for(f'getComputedStyle(document.querySelector({json.dumps(row + " .msg-tools")})).opacity === "1"')
-    bounds = c.eval(f"""(() => {{
-      const bubble = document.querySelector({json.dumps(row + ' .bubble')});
-      const box = bubble.getBoundingClientRect();
-      return [...bubble.querySelectorAll('.msg-tools, .msg-tools > button')].map(el => {{
-        const r = el.getBoundingClientRect();
-        return [r.left - box.left, box.right - r.right];
-      }});
-    }})()""")
-    self.assertEqual(len(bounds), 4)  # the bar, quick reaction, favorite and More
-    for left, right in bounds:
-      self.assertGreaterEqual(min(left, right), -1, bounds)
-
-  def test_message_toolbar_clears_text_on_hover_and_keeps_touch_targets(self):
-    for width, touch in ((390, False), (600, False), (959, False), (1440, False), (390, True), (1440, True)):
+    for width, touch in ((1440, False), (390, False), (390, True)):
       with self.subTest(width=width, touch=touch):
         c = Chrome().open_page(width, 844, mobile=touch)
-        try:
-          qa_shots._start(c, self.proxy.base)
-          self.open_chat(c, 'Dario')
-          c.eval("""const body = () => [...document.querySelectorAll('#messages .msg-body')]
-            .find(el => el.textContent.includes('wire the board and post screenshots'));
-            const tools = () => body().closest('.bubble').querySelector('.msg-tools')""")
-          c.wait_for("!!body()")
-          media = '(pointer: coarse)' if touch else '(pointer: fine) and (hover: hover)'
-          self.assertTrue(c.eval(f"innerWidth === {width} && matchMedia('{media}').matches"))
-          point = c.eval("""(() => {
-            body().scrollIntoView({block: 'center', behavior: 'instant'});
-            const r = body().getBoundingClientRect();
-            return {x: r.left + r.width / 2, y: r.top + r.height / 2};
-          })()""")
-          if touch:
-            c.tap(**point)
-          else:
-            c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', **point})
-          for theme in ('light', 'dark'):
-            with self.subTest(theme=theme):
-              c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
-              c.wait_for(f"matchMedia('(prefers-color-scheme: {theme})').matches && tools().offsetHeight > 0"
-                         " && getComputedStyle(tools()).opacity === '1'")
-              box = c.eval("""(() => {
-                const bar = tools(), rect = bar.getBoundingClientRect();
-                const range = document.createRange();
-                range.selectNodeContents(document.createTreeWalker(body(), NodeFilter.SHOW_TEXT).nextNode());
-                const lines = range.getClientRects();
-                return {height: rect.height, top: rect.top, bottom: rect.bottom,
-                  firstLine: lines[0].top, lastLine: lines[lines.length - 1].bottom,
-                  position: getComputedStyle(bar).position,
-                  targets: [...bar.querySelectorAll('button')].map(el => [el.offsetWidth, el.offsetHeight]),
-                  overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth};
-              })()""")
-              self.assertEqual(box['overflow'], 0)
-              self.assertEqual(c.console_problems(), [])
-              self.assertEqual(len(box['targets']), 3, box)
-              if touch:
-                self.assertEqual(box['position'], 'static')
-                self.assertGreaterEqual(box['top'], box['lastLine'])
-                self.assertEqual(set(map(tuple, box['targets'])), {(34, 34) if width < 640 else (44, 44)})
-              else:
-                self.assertEqual(box['position'], 'absolute')
-                self.assertLessEqual(box['bottom'], box['firstLine'], box)
-                self.assertLessEqual(box['height'], 36 if width < 640 else 34)
-                self.assertEqual(set(map(tuple, box['targets'])), {(34, 34) if width < 640 else (28, 28)})
-        finally:
-          c.close()
-
-  def test_narrow_hover_toolbar_clears_short_message_timestamp(self):
-    short_ok = self.board.agents['dario'].call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'OK'})['message']['id']
-    short_ap = self.board.agents['dario'].call('POST', '/api/v1/messages', {'to': 'owner', 'body': 'Approved the new design.'})['message']['id']
-    for width, theme in ((390, 'light'), (390, 'dark'), (600, 'light')):
-      with self.subTest(width=width, theme=theme):
-        c = Chrome().open_page(width, 844, mobile=False)
-        try:
-          c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': theme}]})
-          qa_shots._start(c, self.proxy.base)
-          self.open_chat(c, 'Dario')
-          c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{short_ap}\"] .msg-head time')")
-          self.assertTrue(c.eval(f"innerWidth === {width} && matchMedia('(hover: hover) and (pointer: fine)').matches"))
-          for mid in (short_ok, short_ap):
-            with self.subTest(mid=mid):
-              # Move mouse away first so tooltip starts hidden.
-              c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 4, 'y': 4, 'button': 'none'})
-              c.wait_for("document.getElementById('lyra-tip').hidden")
-              pt = c.eval(f"""(() => {{
-                const msg = document.querySelector('#messages .msg[data-msg-id="{mid}"]');
-                const t = msg.querySelector('.msg-head time');
-                msg.scrollIntoView({{block: 'center', behavior: 'instant'}});
-                const r = t.getBoundingClientRect();
-                return {{x: r.left + r.width / 2, y: r.top + r.height / 2, tip: t.dataset.tip}};
-              }})()""")
-              c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pt['x'], 'y': pt['y'], 'button': 'none'})
-              c.wait_for(f"""(() => {{
-                const bar = document.querySelector('#messages .msg[data-msg-id="{mid}"] .msg-tools');
-                const tip = document.getElementById('lyra-tip');
-                return bar && getComputedStyle(bar).opacity === '1' && !tip.hidden && tip.textContent === {json.dumps(pt['tip'])};
-              }})()""", timeout=4)
-              geo = c.eval(f"""(() => {{
-                const msg = document.querySelector('#messages .msg[data-msg-id="{mid}"]');
-                const t = msg.querySelector('.msg-head time');
-                const tr = t.getBoundingClientRect();
-                const bar = msg.querySelector('.msg-tools');
-                const br = bar.getBoundingClientRect();
-                const hit = document.elementFromPoint(tr.left + tr.width / 2, tr.top + tr.height / 2);
-                const btns = [...bar.querySelectorAll('button')];
-                const btnHits = btns.map(b => {{
-                  const r = b.getBoundingClientRect();
-                  const el = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-                  return [b.offsetWidth, b.offsetHeight, el === b || b.contains(el), r.left + r.width / 2, r.top + r.height / 2];
-                }});
-                return {{
-                  hitIsTime: hit === t || t.contains(hit),
-                  timeRight: tr.right,
-                  barLeft: br.left,
-                  btnHits,
-                  overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-                }};
-              }})()""")
-              self.assertEqual(geo['overflow'], 0)
-              self.assertTrue(geo['hitIsTime'], geo)
-              self.assertLess(geo['timeRight'], geo['barLeft'], geo)
-              self.assertEqual(len(geo['btnHits']), 3, geo)
-              for bw, bh, reachable, _, _ in geo['btnHits']:
-                self.assertEqual((bw, bh), (34, 34), geo)
-                self.assertTrue(reachable, geo)
-              # Verify all three actions work via real mouse clicks on the hovered toolbar (re-measuring after
-              # each action since adding/removing a reaction pill shifts the bubble vertically).
-              def click_btn(sel):
-                hx, hy = c.eval(f"""(() => {{
-                  const b = document.querySelector('#messages .msg[data-msg-id="{mid}"] .msg-body');
-                  b.scrollIntoView({{block: 'center', behavior: 'instant'}});
-                  const r = b.getBoundingClientRect();
-                  return [r.left + r.width / 2, r.top + r.height / 2];
-                }})()""")
-                c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': hx, 'y': hy, 'button': 'none'})
-                c.wait_for(
-                  f"(() => {{ const bar = document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools');"
-                  f" const cs = bar && getComputedStyle(bar);"
-                  f" return !!cs && cs.opacity === '1' && cs.pointerEvents !== 'none'; }})()",
-                  timeout=6,
-                )
-                bx, by = c.eval(f"""(() => {{
-                  const b = document.querySelector('#messages .msg[data-msg-id="{mid}"] .msg-tools {sel}');
-                  const r = b.getBoundingClientRect();
-                  return [r.left + r.width / 2, r.top + r.height / 2];
-                }})()""")
-                c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': bx, 'y': by, 'button': 'none'})
-                c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': bx, 'y': by, 'button': 'left', 'clickCount': 1})
-                c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': bx, 'y': by, 'button': 'left', 'clickCount': 1})
-              click_btn('.rx-quick')
-              c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .rx-quick')?.getAttribute('aria-pressed') === 'true'", timeout=8)
-              click_btn('.fav-btn')
-              c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools .fav-btn')?.getAttribute('aria-pressed') === 'true'", timeout=8)
-              click_btn('.msg-more')
-              c.wait_for("!$('msg-menu').hidden", timeout=8)
-              c.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': width - 4, 'y': 4, 'button': 'left', 'clickCount': 1})
-              c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': width - 4, 'y': 4, 'button': 'left', 'clickCount': 1})
-              c.wait_for("$('msg-menu').hidden", timeout=8)
-              # Re-hover bubble and restore clean state for next viewport/theme subTest.
-              c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pt['x'], 'y': pt['y'], 'button': 'none'})
-              c.wait_for(f"getComputedStyle(document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools')).opacity === '1'", timeout=8)
-              click_btn('.fav-btn')
-              c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools .fav-btn')?.getAttribute('aria-pressed') === 'false'", timeout=8)
-              click_btn('.rx-quick')
-              c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .rx-quick')?.getAttribute('aria-pressed') === 'false'", timeout=8)
-          self.assertEqual(c.console_problems(), [])
-        finally:
-          c.close()
+        self.addCleanup(c.close)
+        qa_shots._start(c, self.proxy.base)
+        self.open_chat(c, 'Kimi', f'!!document.querySelector({json.dumps(row)})')
+        measure = f"""(() => {{
+          const box = document.querySelector({json.dumps(row + ' .bubble')}).getBoundingClientRect();
+          return {{ size: [box.width, box.height], names: [...document.querySelectorAll({json.dumps(row + ' .msg-foot button')})]
+              .map((b) => b.textContent || b.getAttribute('aria-label')),
+            room: [...document.querySelectorAll({json.dumps(row + ' .msg-foot button')})].flatMap((b) => {{
+              const r = b.getBoundingClientRect(); return [r.left - box.left, box.right - r.right]; }}) }};
+        }})()"""
+        before = c.eval(measure)
+        self.assertEqual(before['names'], ['Reply', 'Add a reaction'])
+        self.assertGreaterEqual(min(before['room']), 0, before)
+        if not touch:
+          x, y = self.board_point(c, row + ' .msg-body')
+          c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y})
+          c.wait_for(f"document.querySelector({json.dumps(row)}).matches(':hover')")
+          self.assertEqual(c.eval(measure), before)
+        self.assertEqual(c.eval("document.documentElement.scrollWidth - innerWidth"), 0)
+        self.assertEqual(c.console_problems(), [])
 
   def test_tooltip_interaction_and_placement(self):
     # A narrow mouse viewport exercises hover independently of the touch suppression check.
@@ -1167,9 +1021,9 @@ class WiredBoardTests(unittest.TestCase):
           self.open_chat(c, 'Dario')
           c.eval("""const tip = document.getElementById('lyra-tip');
             const search = () => document.querySelector('.conv-search-btn');
-            const first = [...document.querySelectorAll('.rx-quick')].reverse().find(el => el.dataset.tip.startsWith('React with'));
+            const first = [...document.querySelectorAll('.rx-add')].pop();
             const mid = first.closest('[data-msg-id]').dataset.msgId;
-            const findQuick = () => document.querySelector('[data-msg-id="' + mid + '"] .rx-quick');
+            const findQuick = () => document.querySelector('[data-msg-id="' + mid + '"] .rx-add');
             let quick;
             const rect = el => el.getBoundingClientRect();
             const center = el => {const r=rect(el); return [r.x+r.width/2, r.y+r.height/2]};
@@ -1190,12 +1044,12 @@ class WiredBoardTests(unittest.TestCase):
             point("quick")
             c.wait_for("!quick.isConnected || (!tip.hidden && tip.textContent === quick.dataset.tip)", timeout=4)
             snapshot = c.eval("""quick.isConnected && !tip.hidden ? {
-              side: tip.dataset.side, top: rect(quick.closest('.msg-tools')).top, bottom: rect(tip).bottom,
+              side: tip.dataset.side, top: rect(quick).top, bottom: rect(tip).bottom,
               described: quick.hasAttribute('aria-describedby')} : null""")
             if snapshot:
               break
           else:
-            self.fail('The reaction toolbar kept being replaced before it could be measured')
+            self.fail('The React button kept being replaced before it could be measured')
           self.assertEqual(snapshot['side'], 'above')
           self.assertLessEqual(snapshot['bottom'], snapshot['top'])
           self.assertFalse(snapshot['described'])
@@ -2012,26 +1866,23 @@ class WiredBoardTests(unittest.TestCase):
           self.assertEqual(top['ctlFaces'], [34, 30, 34])
           self.assertGreaterEqual(top['convRowH'], 44)
           # 2. Thread view: #compose-send (44px outer / 34px face), .mode-seg .seg-btn (44px outer / 30px face),
-          #    header tools (44px outer / 34px face), and tapped .msg-tools (.msg-tool + .msg-tools .fav-btn = 34x34px).
+          #    header tools (44px outer / 34px face), and the footer's Reply and React (Task #451: 44px outer / 28px face).
           c.eval(f"openConv({self.board.conv['dario']}, {{user:true}})")
           c.wait_for("document.querySelector('.chats').dataset.view === 'thread' && !$('compose-mode').hidden && document.querySelectorAll('#messages .msg[data-msg-id] .msg-body').length > 0")
-          c.eval("[...document.querySelectorAll('#messages .msg[data-msg-id] .msg-body')].at(-1).click(); true")
-          c.wait_for("!!document.querySelector('#messages .msg.is-tools .msg-tools .msg-tool')")
+          c.wait_for("!!document.querySelector('#messages .msg-foot .rx-add')")
           save_shot(c, f'phone-chat-{theme}')
           chat = c.eval("""(() => {
             const h = el => Math.round(el.getBoundingClientRect().height);
             const w = el => Math.round(el.getBoundingClientRect().width);
             const fh = el => Math.round(parseFloat(getComputedStyle(el, '::before').height) || 0);
-            const tools = [...document.querySelectorAll('#messages .msg.is-tools .msg-tools .msg-tool')];
-            const fav = document.querySelector('#messages .msg.is-tools .msg-tools .fav-btn');
+            const foot = [...[...document.querySelectorAll('#messages .rx-add')].at(-1).closest('.msg-foot').querySelectorAll('.quiet')];
             return {
               send: h($('compose-send')), sendFace: fh($('compose-send')),
               segs: [...document.querySelectorAll('#compose-mode .seg-btn')].map(h),
               segFaces: [...document.querySelectorAll('#compose-mode .seg-btn')].map(fh),
               back: h(document.querySelector('.conv-back')), backFace: fh(document.querySelector('.conv-back')),
               search: h(document.querySelector('.conv-search-btn')), searchFace: fh(document.querySelector('.conv-search-btn')),
-              tools: tools.map(el => [w(el), h(el)]),
-              fav: fav ? [w(fav), h(fav)] : null,
+              foot: foot.map(el => [w(el) >= 44, h(el), fh(el)]),
               overflow: document.documentElement.scrollWidth - innerWidth,
             };
           })()""")
@@ -2041,70 +1892,31 @@ class WiredBoardTests(unittest.TestCase):
           self.assertEqual(chat['segFaces'], [30, 30])
           self.assertEqual((chat['back'], chat['backFace']), (44, 34))
           self.assertEqual((chat['search'], chat['searchFace']), (44, 34))
-          self.assertTrue(chat['tools'] and all(pair == [34, 34] for pair in chat['tools']), chat['tools'])
-          if chat['fav'] is not None:
-            self.assertEqual(chat['fav'], [34, 34])
-          # 2b. Edge-tap isolation on adjacent .msg-tools buttons (Like | Favorite | More) at 390px touch:
-          #     1 CSS px inside each adjacent inner edge must hit and activate only its own button.
-          mid = c.eval("document.querySelector('#messages .msg.is-tools').dataset.msgId")
-          def open_tools_and_measure():
-            c.eval(f"""(() => {{
-              const m = document.querySelector('#messages .msg[data-msg-id="{mid}"]');
-              if (!m.classList.contains('is-tools')) m.querySelector('.msg-body').click();
-              return true;
-            }})()""")
-            c.wait_for(f"!!document.querySelector('#messages .msg[data-msg-id=\"{mid}\"].is-tools .msg-tools button')")
+          self.assertEqual(chat['foot'], [[True, 44, 28], [True, 44, 28]])
+          # 2b. Edge taps on the two neighbours: 1 CSS px inside each facing edge acts on its own button only.
+          mid = c.eval("[...document.querySelectorAll('#messages .rx-add')].at(-1).closest('.msg').dataset.msgId")
+          def edges():
             return c.eval(f"""(() => {{
-              const bar = document.querySelector('#messages .msg[data-msg-id="{mid}"] .msg-tools');
-              bar.scrollIntoView({{block: 'center', behavior: 'instant'}});
-              const btns = [...bar.querySelectorAll('button')];
-              const rects = btns.map(b => b.getBoundingClientRect());
-              const afterH = btns.map(b => parseFloat(getComputedStyle(b, '::after').height));
-              const midY = rects[0].top + rects[0].height / 2;
-              const hit = (x) => {{ const el = document.elementFromPoint(x, midY); return btns.findIndex(b => b === el || b.contains(el)); }};
-              return {{
-                count: btns.length,
-                afterH,
-                midY,
-                likeRightX: rects[0].right - 1,
-                favLeftX: rects[1].left + 1,
-                favRightX: rects[1].right - 1,
-                moreLeftX: rects[2].left + 1,
-                hits: [hit(rects[0].right - 1), hit(rects[1].left + 1), hit(rects[1].right - 1), hit(rects[2].left + 1)],
-              }};
+              const [reply, react] = document.querySelectorAll('#messages .msg[data-msg-id="{mid}"] .msg-foot .quiet');
+              react.scrollIntoView({{block: 'center', behavior: 'instant'}});
+              const a = reply.getBoundingClientRect(), b = react.getBoundingClientRect(), y = a.top + a.height / 2;
+              const at = (x) => document.elementFromPoint(x, y)?.closest('button');
+              return {{ apart: a.right <= b.left, own: at(a.right - 1) === reply && at(b.left + 1) === react,
+                y, reply: a.right - 1, react: b.left + 1 }};
             }})()""")
-          edges = open_tools_and_measure()
-          self.assertEqual(edges['count'], 3, edges)
-          self.assertTrue(all(hh >= 44 for hh in edges['afterH']), edges['afterH'])
-          self.assertEqual(edges['hits'], [0, 1, 1, 2], edges)
-          def tap_at(x, y):
-            c.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]})
-            c.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
-          # Tap 1px inside right edge of Like -> activates Like, leaves Favorite untouched.
-          tap_at(edges['likeRightX'], edges['midY'])
-          c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .rx-quick')?.getAttribute('aria-pressed') === 'true'")
-          self.assertEqual(c.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools .fav-btn').getAttribute('aria-pressed')"), 'false')
-          # Tap 1px inside left edge of Favorite -> activates Favorite, leaves Like pressed.
-          edges = open_tools_and_measure()
-          tap_at(edges['favLeftX'], edges['midY'])
-          c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools .fav-btn')?.getAttribute('aria-pressed') === 'true'")
-          self.assertEqual(c.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .rx-quick').getAttribute('aria-pressed')"), 'true')
-          # Tap 1px inside right edge of Favorite -> toggles Favorite off without opening More.
-          edges = open_tools_and_measure()
-          tap_at(edges['favRightX'], edges['midY'])
-          c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools .fav-btn')?.getAttribute('aria-pressed') === 'false'")
-          self.assertTrue(c.eval("$('msg-menu').hidden"))
-          # Tap 1px inside left edge of More -> opens #msg-menu without toggling Favorite.
-          edges = open_tools_and_measure()
-          tap_at(edges['moreLeftX'], edges['midY'])
-          c.wait_for("!$('msg-menu').hidden")
-          self.assertEqual(c.eval(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .msg-tools .fav-btn').getAttribute('aria-pressed')"), 'false')
+          e = edges()
+          self.assertTrue(e['apart'] and e['own'], e)
+          c.tap(e['react'], e['y'])
+          c.wait_for("!!document.querySelector('.rx-picker')")
+          self.assertTrue(c.eval("$('reply-to').hidden"))
           self.board_key(c, 'Escape', 27)
-          c.wait_for("$('msg-menu').hidden")
-          # Untoggle Like so subsequent subtests start clean.
-          edges = open_tools_and_measure()
-          tap_at(edges['likeRightX'], edges['midY'])
-          c.wait_for(f"document.querySelector('#messages .msg[data-msg-id=\"{mid}\"] .rx-quick')?.getAttribute('aria-pressed') === 'false'")
+          c.wait_for("!document.querySelector('.rx-picker')")
+          e = edges()
+          c.tap(e['reply'], e['y'])
+          c.wait_for("!$('reply-to').hidden")
+          self.assertFalse(c.eval("!!document.querySelector('.rx-picker')"))
+          c.eval("$('reply-to').querySelector('button[aria-label=\"Cancel reply\"]').click(), true")
+          c.wait_for("$('reply-to').hidden")
           # 3. Quick-jump dialog close button (44x44 outer / 34x34 face) & Account sheet (#av-profile >= 56, #av-signout == 44).
           self.board_click(c, '#conv-back')
           c.wait_for("document.documentElement.dataset.chatThread === ''")
@@ -2860,12 +2672,12 @@ class WiredBoardTests(unittest.TestCase):
     self.board_click(c,f'.proj-card[data-project-id="{self.board.project_id}"] .proj-card-main')
     self.board_click(c,f'.proj-detail .task-chat[data-conv-id="{self.board.task_conv}"]')
     target=f'[data-msg-id="{fixture["cards"]["C1"]}"]'
-    c.wait_for(f"!!document.querySelector('{target} .msg-more')")
+    c.wait_for(f"!!document.querySelector('{target} .rx-add')")
     self.assertEqual(c.eval("document.querySelector('#compose-route').textContent"), 'People only')
     c.eval(f"document.querySelector('{target} .msg-body').dispatchEvent(new MouseEvent('contextmenu',{{bubbles:true,cancelable:true}}))")
     actions=c.eval("Array.from(document.querySelectorAll('#msg-menu [data-act]')).map(b=>b.dataset.act)")
-    self.assertEqual(actions,['react','reply','favorite','copy-id'])
-    self.board_click(c,'#msg-menu [data-act=react]')
+    self.assertEqual(actions,['more-reactions','reply','favorite','copy-id'])
+    self.board_click(c,'#msg-menu [data-emoji="\U0001F44D"]')
     c.wait_for(f"document.querySelector('{target} .rx-pill')?.getAttribute('aria-pressed')==='true'")
     c.wait_for(f"!S.rx.writes.get({fixture['cards']['C1']})?.size")
     open_menu = f"document.querySelector('{target} .msg-body').dispatchEvent(new MouseEvent('contextmenu', {{bubbles:true, cancelable:true}}))"
@@ -3946,7 +3758,7 @@ class WiredBoardTests(unittest.TestCase):
           open_fav()
           browser.wait_for("document.querySelector('#fav-empty').textContent==='Nothing starred yet.'")
           for kind, expected in [('all','Nothing starred yet.'),('project','No starred projects yet. Star one from its card.'),
-                                  ('task','No starred tasks yet. Star one from its row.'),('message','No starred messages yet. Star one from its actions row.')]:
+                                  ('task','No starred tasks yet. Star one from its row.'),('message','No starred messages yet. Right-click or hold a message to star it.')]:
             click('[data-filter="'+kind+'"][role=radio]')
             self.assertEqual(browser.eval("document.querySelector('#fav-empty').textContent"),expected)
             capture('empty-'+kind)
@@ -3968,13 +3780,11 @@ class WiredBoardTests(unittest.TestCase):
           self.open_chat(browser,'Kimi',ready=f"!!document.querySelector('.msg[data-msg-id=\\\"{mid}\\\"]')")
           msg = f'.msg[data-msg-id="{mid}"]'
           browser.eval(f"document.querySelector({json.dumps(msg)}).scrollIntoView({{block:'center'}}),true")
-          click(msg+' .msg-tools .fav-btn')
+          self.assertTrue(browser.eval(f"document.querySelector({json.dumps(msg+' .fav-foot')}).hidden"))
+          browser.eval(f"document.querySelector({json.dumps(msg+' .msg-body')}).dispatchEvent(new MouseEvent('contextmenu',{{bubbles:true,cancelable:true}})),true")
+          click('#msg-menu [data-act=favorite]')
           browser.wait_for("S.board.favorites.length===3")
-          browser.eval(f"document.querySelector({json.dumps(msg+' .fav-btn')}).focus(),true")
           self.assertTrue(browser.eval(f"!document.querySelector({json.dumps(msg+' .fav-foot')}).hidden"))
-          if width < 600:
-            click(msg+' .msg-body')
-          browser.wait_for(f"document.querySelector({json.dumps(msg+' .msg-tools')}).getBoundingClientRect().height>0")
           capture('message')
           # The old document already shows three favorites. Wait for a new main-frame
           # load before querying the DOM again, so the click cannot race the reload.
@@ -7875,7 +7685,7 @@ class WiredBoardTests(unittest.TestCase):
     """Task #34 (Dennis's find in Task #28 QA): on touch screens the actions row used to open whenever anything in
     a message had focus. After a tap on link A its chip kept focus, so A's row stayed open; a tap on link B below
     moved focus between touchstart and click, A's row closed, B slid up and the click landed on B's bubble (its
-    actions opened, the link was not followed). Now the row opens on a tap of the bubble or keyboard focus only."""
+    actions opened, the link was not followed). Task #451 took the row away: a tap or a focus moves nothing."""
     kimi = self.board.agents['kimi']
     conv = self.board.history['conv']
     target = kimi.call('POST', f'/api/v1/conversations/{conv}/messages', {'body': 'Target: the numbers we keep pointing at.'})['message']['id']
@@ -7891,8 +7701,7 @@ class WiredBoardTests(unittest.TestCase):
     links = f"[...document.querySelectorAll('#messages .md-msg-ref[data-msg-id=\"{target}\"]')]"
     center = "(() => {{ const e = {0}; e.scrollIntoView({{ block: 'center' }}); return true; }})()"
     point = "(() => {{ const r = {0}.getBoundingClientRect(); return [r.left + Math.min(24, r.width / 2), r.top + r.height / 2]; }})()"
-    shown = ("[...document.querySelectorAll('#messages .msg-tools')].filter((t) => getComputedStyle(t).display !== 'none'"
-             " && t.getBoundingClientRect().height > 0).length")
+    heights = "[...document.querySelectorAll('#messages .msg .bubble')].map((b) => b.getBoundingClientRect().height)"
     jumped = f"!!document.querySelector('#messages .msg.is-jump-target[data-msg-id=\"{target}\"]')"
     try:
       chrome.navigate(self.proxy.base + '/')
@@ -7900,6 +7709,7 @@ class WiredBoardTests(unittest.TestCase):
       self.open_chat(chrome, 'Kimi', f"{links}.length === 3")
       chrome.eval("window.__clicks = []; document.addEventListener('click', (e) => window.__clicks.push("
                   "e.target.closest('.md-msg-ref') ? 'link' : (e.target.closest('.msg') ? 'bubble' : 'other')), true); true")
+      still = chrome.eval(heights)
       for n in range(2):
         for which in (0, 1):                  # link A, then (scrolling back down) link B
           chrome.eval(center.format(f"{links}[{which}]"))
@@ -7908,7 +7718,7 @@ class WiredBoardTests(unittest.TestCase):
           chrome.tap(*chrome.eval(point.format(f"{links}[{which}]")))
           chrome.wait_for(jumped, timeout=8)
           self.assertEqual(chrome.eval("window.__clicks.slice()"), ['link'], f'round {n + 1}, link {"AB"[which]} was followed')
-          self.assertEqual(chrome.eval(shown), 0, 'a link tap opens no actions row')
+          self.assertEqual(chrome.eval(heights), still, 'a link tap changes no message')
           time.sleep(0.8)
       # Input, then link (Sama's review): tap the question card's text field, then link C in the next bubble.
       field = "document.querySelector('#messages .md-q-input')"
@@ -7916,24 +7726,20 @@ class WiredBoardTests(unittest.TestCase):
       time.sleep(0.5)
       chrome.tap(*chrome.eval(point.format(field)))
       chrome.wait_for("document.activeElement && document.activeElement.matches('#messages .md-q-input')", timeout=3)
-      self.assertEqual(chrome.eval(shown), 0, 'a finger-focused text field opens no actions row')
+      self.assertEqual(chrome.eval(heights), still, 'a finger-focused text field changes no message')
       chrome.eval("window.__clicks.length = 0, document.querySelectorAll('#messages .is-jump-target').forEach((m) => m.classList.remove('is-jump-target')), true")
       chrome.tap(*chrome.eval(point.format(f"{links}[2]")))
       chrome.wait_for(jumped, timeout=8)
       self.assertEqual(chrome.eval("window.__clicks.slice()"), ['link'], 'input, then link C was followed')
       time.sleep(0.6)
-      # A tap on a bubble itself still shows its actions.
+      # So does a tap on a bubble itself, and keyboard focus: ArrowUp from the empty composer.
       chrome.tap(*chrome.eval(point.format("[...document.querySelectorAll('#messages .msg .msg-body')].find((x) => /Filler between/.test(x.textContent))")))
-      chrome.wait_for(f"{shown} === 1", timeout=3)
-      # Keyboard on the touch layout (Sama's review): ArrowUp from the empty composer focuses the newest row, and
-      # that row's actions show with real geometry (the row itself is focused, not a descendant).
-      chrome.eval("document.querySelectorAll('#messages .msg.is-tools').forEach((m) => m.classList.remove('is-tools')), true")
+      time.sleep(0.3)
+      self.assertEqual(chrome.eval(heights), still)
       chrome.eval("(() => { const b = document.getElementById('compose-body'); b.value = ''; b.focus(); return true; })()")
       self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)
       chrome.wait_for("document.activeElement && document.activeElement.matches('#messages .msg[data-msg-id]')", timeout=3)
-      box = chrome.eval("(() => { const t = document.activeElement.querySelector(':scope > .bubble > .msg-tools');"
-                        " const r = t && t.getBoundingClientRect(); return t ? [getComputedStyle(t).display, r.width, r.height] : null; })()")
-      self.assertTrue(box and box[0] != 'none' and box[1] > 0 and box[2] > 0, f'the focused row shows its actions: {box}')
+      self.assertEqual(chrome.eval(heights), still)
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()
@@ -8660,12 +8466,18 @@ class WiredBoardTests(unittest.TestCase):
       time.sleep(0.1)
     self.assertEqual(self.kimi_reactions(mid), want)
 
+  @classmethod
+  def thumb(cls, row):
+    """JS: a thumbs up on (or off) that message from its menu's quick row, in one synchronous step."""
+    return (f"(() => {{ {row}.querySelector('.msg-body').dispatchEvent(new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true,"
+            f" clientX: 40, clientY: 40 }})); document.querySelector('#msg-menu [data-emoji=\"{cls.THUMBS}\"]').click(); return true; }})()")
+
   def open_kimi(self, chrome):
     chrome.navigate(self.proxy.base + '/')
     chrome.wait_for("document.querySelectorAll('.conv-row').length >= 5 && document.getElementById('live').classList.contains('on')",
                     timeout=20)
     cross = self.board.history['cross']
-    self.open_chat(chrome, 'Kimi', ready=f"!!document.querySelector('#messages .msg[data-msg-id=\"{cross}\"] .rx-quick')")
+    self.open_chat(chrome, 'Kimi', ready=f"!!document.querySelector('#messages .msg[data-msg-id=\"{cross}\"] .rx-add')")
     row = f"document.querySelector('#messages .msg[data-msg-id=\"{cross}\"]')"
     state = (f"(() => {{ const r = {row}; const p = r && r.querySelector('.rx-pill'); "
              f"return !r ? 'gone' : p ? p.getAttribute('aria-pressed') + ' ' + p.textContent : 'none'; }})()")
@@ -8715,7 +8527,7 @@ class WiredBoardTests(unittest.TestCase):
       cross, row, state = self.open_kimi(chrome)
       path = f'/api/v1/messages/{cross}/reactions/%F0%9F%91%8D'
       release = self.proxy.qa.hold_next(path)          # the server applies the PUT; its answer waits here
-      chrome.eval(f"{row}.querySelector('.rx-quick').click(), true")
+      chrome.eval(self.thumb(row))
       chrome.wait_for(f"{state} === 'true {self.THUMBS}1'", timeout=3)
       self.wait_server(cross, ['Owner'])
       # Kimi reacts after the PUT was applied: the SSE re-read shows both while our answer is still held.
@@ -8748,7 +8560,7 @@ class WiredBoardTests(unittest.TestCase):
     try:
       cross, row, state = self.open_kimi(chrome)
       path = f'/api/v1/messages/{cross}/reactions/%F0%9F%91%8D'
-      quick = f"{row}.querySelector('.rx-quick').click()"
+      quick = self.thumb(row)
       # i. Add then remove while the PUT has not reached the server: the DELETE waits for it, then runs.
       self.proxy.qa.stall.append({'path': path, 'ms': 1200, 'count': 1})
       self.proxy.qa.expected.add(path)
@@ -8800,12 +8612,10 @@ class WiredBoardTests(unittest.TestCase):
           break
         self.raw(chrome, 'ArrowUp', 'ArrowUp', 38)
       self.assertEqual(chrome.eval(focused), f'msg:{cross}:row')
-      self.assertEqual(chrome.eval(f"getComputedStyle({row}.querySelector('.msg-tools')).pointerEvents"), 'auto',
-                       'a focused message shows its quick actions')
-      # ii. Enter opens the message menu; Enter on "React with" reacts and returns to the message.
+      # ii. Enter opens the message menu; Enter on its first emoji reacts and returns to the message.
       self.press(chrome, 'Enter', 'Enter', 13, '\r')
       chrome.wait_for("!document.getElementById('msg-menu').hidden", timeout=2)
-      self.assertEqual(chrome.eval("document.activeElement.dataset.act"), 'react')
+      self.assertEqual(chrome.eval("document.activeElement.dataset.emoji"), self.THUMBS)
       self.press(chrome, 'Enter', 'Enter', 13, '\r')
       chrome.wait_for(f"{state} === 'true {self.THUMBS}1'", timeout=3)
       self.assertTrue(chrome.eval("document.getElementById('msg-menu').hidden"))
@@ -8818,7 +8628,7 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(chrome.eval(focused), f'msg:{cross}:{self.THUMBS}')
       self.press(chrome, ' ', 'Space', 32, ' ')
       chrome.wait_for(f"{state} === 'none'", timeout=3)
-      self.assertEqual(chrome.eval(focused), f'msg:{cross}:react', 'the pill went away: focus on the quick action')
+      self.assertEqual(chrome.eval(focused), f'msg:{cross}:react', 'the pill went away: focus on the React button')
       self.wait_server(cross, [])
       # iv. Escape: back to the message, then to the composer. Down past the newest message also returns.
       self.raw(chrome, 'Escape', 'Escape', 27)
@@ -9017,11 +8827,11 @@ class WiredBoardTests(unittest.TestCase):
       self.wait_log(path, lambda q: q == probe)
       # ii. Reconnect after the owner reacted elsewhere: 2. Then leave for Claude's chat.
       self.reconnect_with_second_reaction(chrome, cross, state)
-      self.open_chat(chrome, 'Claude', ready="!!document.querySelector('#messages .msg[data-msg-id] .rx-quick')")
+      self.open_chat(chrome, 'Claude', ready="!!document.querySelector('#messages .msg[data-msg-id] .rx-add')")
       time.sleep(0.6)                                       # past the (shortened) retention window
       # iii. A reaction in Claude's chat runs the real commit path, which prunes old records.
-      claude_msg = chrome.eval("document.querySelector('#messages .msg[data-msg-id] .rx-quick').closest('.msg').dataset.msgId")
-      chrome.eval("document.querySelector('#messages .msg[data-msg-id] .rx-quick').click(), true")
+      claude_msg = chrome.eval("document.querySelector('#messages .msg[data-msg-id] .rx-add').closest('.msg').dataset.msgId")
+      chrome.eval(self.thumb(f"document.querySelector('#messages .msg[data-msg-id=\"{claude_msg}\"]')"))
       deadline = time.time() + 5
       while time.time() < deadline and not any(e['query'] == f'after={int(claude_msg) - 1}&limit=1' and e['end']
                                                for e in self.proxy.qa.log):
@@ -9581,10 +9391,10 @@ class WiredBoardTests(unittest.TestCase):
         # The OS clipboard stores line breaks its own way (CRLF on Windows), as in the self-host test.
         return chrome.eval("navigator.clipboard.readText()").replace('\r\n', '\n')
 
-      # i. Kimi's DM. Kimi's message: React, Reply, then the ID. The owner's own message: no Reply, the ID still.
+      # i. Kimi's DM. Kimi's message: the reactions row, Reply, then the ID. The owner's own message: no Reply, the ID still.
       self.open_chat(chrome, 'Kimi', ready=f"!!document.querySelector('#messages .msg[data-msg-id=\"{h['cross']}\"]')")
       open_menu(h['cross'])
-      self.assertEqual(chrome.eval(acts), 'react,reply,favorite,pin,copy-id')
+      self.assertEqual(chrome.eval(acts), 'more-reactions,reply,favorite,pin,copy-id')
       self.assertEqual(chrome.eval(ref), f"#{h['cross']}")
       self.assertEqual(chrome.eval("getComputedStyle(document.querySelector('#msg-menu .ctx-id')).fontVariantNumeric"), 'tabular-nums')
       self.assertTrue(chrome.eval("!!document.querySelector('#msg-menu [data-act=\"pin\"] + .ctx-sep + [data-act=\"copy-id\"]')"),
@@ -9604,24 +9414,25 @@ class WiredBoardTests(unittest.TestCase):
       self.raw(chrome, 'Escape', 'Escape', 27)
       self.assertTrue(chrome.eval("document.getElementById('msg-menu').hidden"))
       open_menu(h['reply'])                                   # the owner's own message
-      self.assertEqual(chrome.eval(acts), 'react,favorite,pin,copy-id')
+      self.assertEqual(chrome.eval(acts), 'more-reactions,favorite,pin,copy-id')
       self.assertEqual(chrome.eval(ref), f"#{h['reply']}")
       chrome.eval("document.querySelector('#msg-menu [data-act=\"copy-id\"]').click(), true")
       chrome.wait_for(f"{label} === 'Copied'", timeout=3)
       self.assertEqual(clipboard(), f"#{h['reply']}")
       self.raw(chrome, 'Escape', 'Escape', 27)
-      # ii. A read-only agent-to-agent DM: no reacting or replying, but the ID, also from "Message actions".
+      # ii. A read-only agent-to-agent DM: no reacting or replying, but the ID, also from the keyboard.
       team = self.board.team_reaction
       chrome.eval(f"openConv({team['conv']}, {{ user: true }}), true")
       chrome.wait_for(f"S.msgsConvId === {team['conv']} && !!document.querySelector('#messages .msg[data-msg-id=\"{team['message']}\"]')",
                       timeout=6)
       row = f"document.querySelector('#messages .msg[data-msg-id=\"{team['message']}\"]')"
-      self.assertEqual(chrome.eval(f"[...{row}.querySelectorAll('.msg-tool')].map((b) => b.dataset.act).join()"), 'more')
+      self.assertFalse(chrome.eval(f"!!{row}.querySelector('.rx-add')"))
       open_menu(team['message'])
       self.assertEqual(chrome.eval(acts), 'favorite,copy-id')
       self.assertEqual(chrome.eval(ref), f"#{team['message']}")
       self.raw(chrome, 'Escape', 'Escape', 27)
-      chrome.eval(f"{row}.querySelector('.msg-more').click(), true")
+      chrome.eval(f"{row}.focus(), true")
+      self.raw(chrome, 'F10', 'F10', 121, shift=True)
       chrome.wait_for("!document.getElementById('msg-menu').hidden", timeout=2)
       chrome.eval("document.querySelector('#msg-menu [data-act=\"copy-id\"]').click(), true")
       chrome.wait_for(f"{label} === 'Copied'", timeout=3)
@@ -9647,8 +9458,8 @@ class WiredBoardTests(unittest.TestCase):
       pending = chrome.eval("(() => { const b = document.querySelector('#messages .msg.local .bubble'); const r = b.getBoundingClientRect();"
                             " const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 10, clientY: r.top + 10 });"
                             " b.dispatchEvent(ev); return [ev.defaultPrevented, document.getElementById('msg-menu').hidden,"
-                            " !!document.querySelector('#messages .msg.local .msg-tools')]; })()")
-      self.assertEqual(pending, [False, True, False], 'the browser keeps its own menu; no tools, no ID')
+                            " !!document.querySelector('#messages .msg.local .rx-add')]; })()")
+      self.assertEqual(pending, [False, True, False], 'the browser keeps its own menu; no React, no ID')
       self.assertEqual(chrome.console_problems(), [])
     finally:
       chrome.close()
@@ -11120,7 +10931,7 @@ class WiredBoardTests(unittest.TestCase):
         '#pane-agents .agent-name', '#pane-agents .agent-main', '#pane-agents .seg-btn',
         '.conv-list-wrap .conv-row .conv-main',
         {json.dumps(row_sel + ' .msg-head')}, {json.dumps(row_sel + ' .msg-foot')},
-        {json.dumps(row_sel + ' .msg-tools button')}, {json.dumps(row_sel + ' .md-code-head')},
+        {json.dumps(row_sel + ' .msg-foot .rx-add')}, {json.dumps(row_sel + ' .md-code-head')},
         {json.dumps(row_sel + ' .md-code-copy')}, {json.dumps(row_sel + ' .md-q-opt')},
         {json.dumps(row_sel + ' .md-q-submit')}, {json.dumps(row_sel + ' .md-q-num')},
         {json.dumps(row_sel + ' .md-q-meta')}, {json.dumps(row_sel + ' .comment-count')},
@@ -15105,7 +14916,7 @@ class WiredBoardTests(unittest.TestCase):
       window.__oldChip142 = oldChip;
       // Trigger a real live row rebuild in place (same path as an SSE reaction update).
       const msg = (S.msgs || []).find(m => m.id === {ref_msg["id"]});
-      if (msg) msg.reactions = B.toggledReactions(msg.reactions, viewer(), B.QUICK_EMOJI, true);
+      if (msg) msg.reactions = B.toggledReactions(msg.reactions, viewer(), B.QUICK_EMOJIS[0], true);
       renderMessages({{ keep: true }});
     }})()""")
     self.assertFalse(c.eval("window.__oldChip142.isConnected"))
@@ -18976,11 +18787,11 @@ class WiredBoardTests(unittest.TestCase):
       'to': 'owner', 'body': f'Selection target text. Verify commit {sha}, memory M{oid}, and ref #{ref_tid}.'
     })['message']
 
-    def check_menu(chrome, menu_sel):
+    def check_menu(chrome, menu_sel, only='*'):
       return chrome.eval(f"""(() => {{
         const menu = document.querySelector({json.dumps(menu_sel)});
         const items = Array.from(menu.querySelectorAll('[role="menuitem"]:not([hidden]), [role="menuitemcheckbox"]:not([hidden])'))
-          .filter(el => el.getClientRects().length && !el.hasAttribute('data-conv-id'));
+          .filter(el => el.getClientRects().length && !el.hasAttribute('data-conv-id') && el.matches({json.dumps(only)}));
         return items.map(el => {{
           const ico = el.querySelector('.ctx-ico');
           const svg = ico ? ico.querySelector('svg[aria-hidden="true"][focusable="false"]') : null;
@@ -19014,7 +18825,8 @@ class WiredBoardTests(unittest.TestCase):
     # #msg-menu (right-click .msg-head so clicks never hit inline .md-hash chips): unstarred -> star -> unstar filled/active.
     self.board_click(c, f'#messages .msg[data-msg-id="{msg["id"]}"] .msg-head', button='right')
     c.wait_for("!document.getElementById('msg-menu').hidden", timeout=4)
-    msg_items = check_menu(c, '#msg-menu')
+    self.assertEqual(c.eval("document.querySelector('#msg-menu .rx-strip').children.length"), 7)
+    msg_items = check_menu(c, '#msg-menu', '.ctx-item')
     self.assertTrue(len(msg_items) >= 4 and all(x['hasSvg'] and x['hasPath'] and x['icoText'] == '' and x['w'] >= 14 for x in msg_items), msg_items)
     self.assertIn('Star message', [x['text'] for x in msg_items])
     self.assertIn('Reply', [x['text'] for x in msg_items])
@@ -19190,7 +19002,7 @@ class WiredBoardTests(unittest.TestCase):
       return {
         fits: mr.left >= 0 && mr.right <= innerWidth && mr.top >= 0 && mr.bottom <= innerHeight,
         minH: Math.min(...btns.map(b => Math.round(b.getBoundingClientRect().height))),
-        allIcons: btns.every(b => !!b.querySelector('.ctx-ico svg[aria-hidden="true"]')),
+        allIcons: btns.every(b => !!b.querySelector(b.matches('.rx-more') ? 'svg' : '.ctx-ico svg[aria-hidden="true"]')),
       };
     })()""")
     self.assertTrue(mob_info['fits'], mob_info)

@@ -48,7 +48,7 @@ class Task341E2E(_t335.Task335E2E):
   test_composer_mentions_reactions_menu_read_only_and_rollback = None
   test_two_orgs_late_answer_alt_down_and_sign_out_mid_reaction = None
   test_long_thread_reaction_and_resize_on_another_tab = None
-  test_phone_dark_tap_reveals_actions_and_the_composer_fits = None
+  test_phone_dark_the_sender_opens_the_menu_and_the_composer_fits = None
 
   # --- helpers ---------------------------------------------------------------------------------------------------
 
@@ -84,9 +84,7 @@ class Task341E2E(_t335.Task335E2E):
     c.send('Input.insertText', {'text': text})
 
   def reply_to(self, c, mid):
-    self.hover(c, mid)
-    self.board_click(c, self.row(mid) + ' .msg-tools .msg-more')
-    c.wait_for("!!document.querySelector('.ext-msg-menu [role=\"menuitem\"]')", timeout=3)
+    self.menu(c, mid)
     c.eval("Array.from(document.querySelectorAll('.ext-msg-menu [role=\"menuitem\"]')).find((b) => /Reply/.test(b.textContent)).click()")
     c.wait_for(f"!document.querySelector({json.dumps(VIEW + ' .ext-reply-bar')}).hidden", timeout=3)
 
@@ -281,11 +279,7 @@ class Task341E2E(_t335.Task335E2E):
     self.clean_console(c)
 
   def reply_to_phone(self, c, mid):
-    if not c.eval(f"document.querySelector({json.dumps(self.row(mid))}).classList.contains('is-tools')"):
-      self.board_click(c, self.row(mid) + ' .msg-body')
-      c.wait_for(f"document.querySelector({json.dumps(self.row(mid))}).classList.contains('is-tools')", timeout=3)
-    self.board_click(c, self.row(mid) + ' .msg-tools .msg-more')
-    c.wait_for("!!document.querySelector('.ext-msg-menu [role=\"menuitem\"]')", timeout=3)
+    self.menu(c, mid, phone=True)
     c.eval("Array.from(document.querySelectorAll('.ext-msg-menu [role=\"menuitem\"]')).find((b) => /Reply/.test(b.textContent)).click()")
     c.wait_for(f"!document.querySelector({json.dumps(VIEW + ' .ext-reply-bar')}).hidden", timeout=3)
 

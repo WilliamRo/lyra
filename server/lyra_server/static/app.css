@@ -1299,7 +1299,7 @@ html[data-kb="1"] .task-strip { display: none; }
 /* A message row focused from the keyboard (Up from the composer, arrows between messages). */
 .msg[data-msg-id]:focus { outline: none; }
 .msg[data-msg-id]:focus-visible > .bubble { outline: 2px solid var(--accent); outline-offset: 2px; }
-.msg-menu { width: min(220px, calc(100vw - 16px)); }
+.msg-menu { width: min(252px, calc(100vw - 16px)); }
 .msg-state { font-size: .74rem; color: var(--muted); }
 .msg-state.failed { color: var(--bad); }
 .msg-state.unconfirmed { color: var(--warn); }
@@ -1458,9 +1458,6 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
   width: 8px; height: 8px; background: inherit; transform: translateX(-50%) rotate(45deg); }
 #lyra-tip[data-side="below"] { --tip-dy: -4px; }
 #lyra-tip[data-side="below"]::after { top: -4px; bottom: auto; }
-#lyra-tip[data-side="left"] { --tip-dx: 4px; --tip-dy: 0px; }
-#lyra-tip[data-side="left"]::after { left: auto; right: -4px; top: var(--arrow-y); bottom: auto;
-  transform: translateY(-50%) rotate(45deg); }
 #lyra-tip[data-side="right"] { --tip-dx: -4px; --tip-dy: 0px; }
 #lyra-tip[data-side="right"]::after { left: -4px; right: auto; top: var(--arrow-y); bottom: auto;
   transform: translateY(-50%) rotate(45deg); }
@@ -2080,12 +2077,8 @@ dialog.sheet .sheet-form .sheet-actions {
 #fav-open svg { color: var(--warn); }
 .fav-foot { gap: 3px; font-size: 11px; }
 .fav-foot svg { width: 12px; height: 12px; }
-.msg-tools .fav-btn { width: 28px; min-width: 28px; height: 28px; min-height: 28px; }
 .help-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 #fav-open[hidden], .fav-count[hidden], .fav-foot[hidden] { display: none; }
-@media (pointer: coarse) {
-  .msg-tools .fav-btn { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
-}
 @media (width >= 640px) and (pointer: coarse) {
   .fav-btn.icon-btn { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
 }
@@ -2208,8 +2201,8 @@ dialog.sheet .sheet-form .sheet-actions {
 
 /* Task #385 Phase 3: phone (< 640px) layout & legacy fallback */
 @media (width < 640px) {
-  button:where(:not(.ctl-face, .md-hash, .md-msg-ref, .md-att-ref, .rx-pill, .senate-count, .msg-tool, .fav-main, .av-card, #av-notify-rows button, #av-exit-group button, .proj-card, .proj-card-main, .conv-main, .agent-main, .agent-head, .needs-item, .qs-item, .um-row, .gs-mobile, .drawer-row-top, .server-row, .mention-item, .wmap-pin, .conv-face-btn, .task-badge-btn, .pinned-bar-jump, .pinned-bar-count, .pinned-bar-float, .pinned-row-main, .guest-row-toggle, .seg-btn, .tg-tab, .theme-toggle, .staged-image .remove, .control-switch-row, .ctx-menu button)),
-  button.quiet:where(:not(.ctl-face, .md-hash, .md-msg-ref, .md-att-ref, .rx-pill, .senate-count, .msg-tool, .guest-row-toggle)) {
+  button:where(:not(.ctl-face, .md-hash, .md-msg-ref, .md-att-ref, .rx-pill, .senate-count, .fav-main, .av-card, #av-notify-rows button, #av-exit-group button, .proj-card, .proj-card-main, .conv-main, .agent-main, .agent-head, .needs-item, .qs-item, .um-row, .gs-mobile, .drawer-row-top, .server-row, .mention-item, .wmap-pin, .conv-face-btn, .task-badge-btn, .pinned-bar-jump, .pinned-bar-count, .pinned-bar-float, .pinned-row-main, .guest-row-toggle, .seg-btn, .tg-tab, .theme-toggle, .staged-image .remove, .control-switch-row, .ctx-menu button)),
+  button.quiet:where(:not(.ctl-face, .md-hash, .md-msg-ref, .md-att-ref, .rx-pill, .senate-count, .guest-row-toggle)) {
     min-height: var(--ctl-h-phone); padding-block: .22rem; line-height: 1.2;
   }
   .seg:not(.ctl-seg) { padding: 2px; }
@@ -2246,14 +2239,6 @@ dialog.sheet .sheet-form .sheet-actions {
     padding: 0; --ctl-inset-x: 5px; }
   .file-dl.ctl-face::after, .file-copy.ctl-face::after { content: none; }
   span.file-dl[aria-disabled="true"] { width: var(--ctl-h-phone); height: var(--ctl-h-phone); padding: 0; justify-content: center; }
-
-  /* Message bubble quick-actions favorite button (kept aligned with reactions.css .msg-tool) */
-  .msg-tools .fav-btn { width: var(--ctl-h-phone); min-width: var(--ctl-h-phone);
-    height: var(--ctl-h-phone); min-height: var(--ctl-h-phone); padding: 0; border: 0; border-radius: 7px; }
-  @media (hover: none), (pointer: coarse) {
-    .msg-tools .fav-btn { position: relative; }
-    .msg-tools .fav-btn::after { content: ""; position: absolute; inset: -5px 0; }
-  }
 }
 
 @media (width < 400px) {

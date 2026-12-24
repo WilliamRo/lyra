@@ -439,6 +439,11 @@ class StaticHygieneTests(unittest.TestCase):
     files = self.shipped() + sorted(JS.glob('*.js')) + sorted((JS / 'qa').glob('*.js'))
     for p in files:
       src = p.read_text(encoding='utf-8')
+      if p.name == 'reaction-picker.js':
+        # Task #451: the emoji table holds Chinese search words. They are matched, never shown (test_task451_e2e).
+        table = src[src.index('  var DATA = ['):src.index('  ].map(')]
+        self.assertGreater(len(table), 1000)
+        src = src.replace(table, '')
       foreign = sorted({ch for ch in src if ord(ch) > 0x2FF
                         and any(s in unicodedata.name(ch, '') for s in self.WRITING_SCRIPTS)})
       with self.subTest(file=p.name):

@@ -183,8 +183,8 @@
     if (!Number.isFinite(msgId) || msgId <= 0) return null;
     if (expectedMsgId != null && Number(expectedMsgId) !== msgId) return null;
 
-    if ((typeof startEl.closest === 'function' && startEl.closest('.comment-count, .msg-head, .msg-foot, .rx-row, .msg-tools, input, textarea, select'))
-        || (typeof endEl.closest === 'function' && endEl.closest('.comment-count, .msg-head, .msg-foot, .rx-row, .msg-tools, input, textarea, select'))) {
+    if ((typeof startEl.closest === 'function' && startEl.closest('.comment-count, .msg-head, .msg-foot, .rx-row, input, textarea, select'))
+        || (typeof endEl.closest === 'function' && endEl.closest('.comment-count, .msg-head, .msg-foot, .rx-row, input, textarea, select'))) {
       return null;
     }
     var startBody = typeof startEl.closest === 'function' ? startEl.closest('.msg-body, .md-q') : null;

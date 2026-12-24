@@ -215,7 +215,7 @@ class Task352JoinedOrgE2E(unittest.TestCase):
       c.send('Input.dispatchMouseEvent', {'type': kind, 'x': x, 'y': y, 'button': 'right', 'clickCount': 1})
     c.wait_for("!!document.querySelector('.ext-msg-menu')", timeout=5)
     items = c.eval("[...document.querySelectorAll('.ext-msg-menu [role=\"menuitem\"]')].map((b) => b.dataset.act)")
-    self.assertEqual(items, ['react', 'reply', 'mention-person', 'copy-id'])
+    self.assertEqual(items, ['more-reactions', 'reply', 'mention-person', 'copy-id'])
     self.board_click(c, '.ext-msg-menu [data-act="mention-person"]')
     c.wait_for(f"document.querySelector({json.dumps(TA)}).value === '@owner ' && document.activeElement?.matches({json.dumps(TA)})", timeout=5)
     self.clean(c)

@@ -792,7 +792,8 @@ function closeTransientMenusForZoom() {
   widgetsUI?.closeMenus?.();
   widgetsUI?.closeLiveListMenu?.(false);
 }
-const closeWorkPop = () => window.LyraWorkPop?.close(document, false);
+// Runs wherever a chat leaves the screen.
+const closeWorkPop = () => { MOD.rx?.closePicker(); window.LyraWorkPop?.close(document, false); };
 
 let viewportZoomUI = null;
 let viewportZoomLoad = null;
@@ -1042,8 +1043,8 @@ const S = {
   taskJump: null,
   // In-thread search ("Search chat").
   ts: { open: false, q: '', results: [], sel: 0, page: 1, seq: 0, timer: null, loading: false, error: '', shown: false, abort: null },
-  // Reactions state per message id: writes, latest read, shown reads, in-flight read counts, and tapped id.
-  rx: { writes: new Map(), probe: new Map(), shown: new Map(), inflight: new Map(), keepMs: 120000, tapped: null },
+  // Reactions state per message id: writes, latest read, shown reads and in-flight read counts.
+  rx: { writes: new Map(), probe: new Map(), shown: new Map(), inflight: new Map(), keepMs: 120000 },
   pinsCache: new Map(),
   pinsSeq: 0,
   msgMenu: null,
@@ -1188,7 +1189,7 @@ const ICONS = {
   at: 'M16 12a4 4 0 11-8 0 4 4 0 018 0zm0 0v1.5a2.5 2.5 0 005 0V12a9 9 0 10-4.5 7.8',
   hash: 'M5 9h14M5 15h14M10 4L8 20M16 4l-2 16',
   comment: 'M5 5.5h14v10H10.5L5 19.5zM8.5 9.5h7M8.5 12.5h4.5',
-  react: 'M12 21a9 9 0 100-18 9 9 0 000 18zM8.5 14s1.5 2 3.5 2 3.5-2 3.5-2M9 9.5h.01M15 9.5h.01',
+  react: 'M21 11v1a9 9 0 11-9-9h1M8.5 14s1.3 2 3.5 2 3.5-2 3.5-2M9 9.5h.01M15 9.5h.01M16 5h6M19 2v6',
   activity: 'M3 12h4l2.5-6 4 12 2.5-6H21',
   eye: 'M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12zM12 14.5a2.5 2.5 0 100-5 2.5 2.5 0 000 5z',
   eyeOff: 'M3 3l18 18M10.6 10.6a2.5 2.5 0 003.5 3.5M6.7 6.8C4.3 8.4 2.5 12 2.5 12s3.5 6.5 9.5 6.5c1.9 0 3.6-.6 5-1.5M9.9 5.7A9.7 9.7 0 0112 5.5c6 0 9.5 6.5 9.5 6.5a16.5 16.5 0 01-2.4 3.2',
@@ -1625,7 +1626,7 @@ function showLogin(ended = false, error) {
   S.pinsCache.clear();
   S.pinsSeq += 1;
   S.cache.clear();                            // transcripts never outlive the session
-  S.rx.writes.clear(); S.rx.probe.clear(); S.rx.shown.clear(); S.rx.inflight.clear(); S.rx.tapped = null;
+  S.rx.writes.clear(); S.rx.probe.clear(); S.rx.shown.clear(); S.rx.inflight.clear();
   const r = S.resync;
   clearTimeout(r.timer);
   clearTimeout(r.replayTimer);
@@ -7830,7 +7831,7 @@ document.addEventListener('click', (ev) => {
 }, true);
 document.querySelector('.conv-list-scroll').addEventListener('scroll', () => closeConvMenu(false), { passive: true });
 
-bindMenuKeys('msg-menu', closeMsgMenu, '[role="menuitem"]:not([disabled]):not([aria-disabled="true"])', false);
+bindMenuKeys('msg-menu', closeMsgMenu, '.rx-strip [tabindex="0"], [role="menuitem"]:not([disabled]):not([aria-disabled="true"], .rx-more)', false);
 document.addEventListener('focusin', (ev) => {
   const t = ev.target;
   if (t?.matches?.('#compose-body, .comment-reply-input, .comment-draft-input')) S.lastEditable = t;
@@ -7867,21 +7868,7 @@ $('messages').addEventListener('scroll', (ev) => {
   if (menu && (box.scrollTop !== menu.scrollTop || box.scrollLeft !== menu.scrollLeft)) closeMsgMenu(false);
 }, { passive: true });
 
-// Touch screens have no hover: a tap on a bubble (not on a link, button or field) shows its actions,
-// and a tap elsewhere hides them again.
 const mqNoHover = window.matchMedia('(hover: none), (pointer: coarse)');
-$('messages').addEventListener('click', (ev) => {
-  if (!mqNoHover.matches) return;
-  const node = ev.target.closest('.msg[data-msg-id]');
-  const interactive = ev.target.closest('a, button, input, textarea, select, summary, img, [role="button"]');
-  for (const open of $('messages').querySelectorAll('.msg.is-tools')) if (open !== node) open.classList.remove('is-tools');
-  S.rx.tapped = node && node.classList.contains('is-tools') ? node.dataset.msgId : null;
-  if (!node || interactive || !node.querySelector('.msg-tools')) return;
-  const sel = window.getSelection && window.getSelection();
-  if (sel && !sel.isCollapsed) return;
-  // Kept in S.rx.tapped so a thread re-render (a new message, a refresh) leaves the actions open.
-  S.rx.tapped = node.classList.toggle('is-tools') ? node.dataset.msgId : null;
-});
 
 async function togglePin(c) {
   c = S.convs.find((x) => x.id === c.id) || c;   // current, not the row's
@@ -9447,7 +9434,7 @@ document.addEventListener('pointerdown', (ev) => {
   if (!t.closest('#agent-menu')) closeAgentMenu(false);
   if (!t.closest('#host-menu')) closeHostMenu(false);
   if (!t.closest('#conv-menu')) closeConvMenu(false);
-  if (!t.closest('#msg-menu, .msg-more')) closeMsgMenu(false);
+  if (!t.closest('#msg-menu')) closeMsgMenu(false);
   if (S.taskPrioMenu && !t.closest('#task-prio-menu, .task-badge-btn')) closeTaskPriorityMenu(false);
   if (S.convOverflowMenu && !t.closest('#conv-overflow-menu, .conv-overflow-btn, .conv-face-btn, .task-badge-btn, #lw-widgets-submenu, #conv-ov-scrim')) closeConvOverflowMenu(false);
 });
@@ -10226,15 +10213,17 @@ function messageNode(m, ctx, questions) {
   const canMentionSender = humanSender && group && !S.conv.read_only && m.sender.handle
     && groupHumans(S.conv).some((p) => p.id === m.sender.id);
   const interactiveSender = canDmSender || canMentionSender;
+  // No hover or right-click on touch: every sender name opens its message's menu.
+  const senderName = interactiveSender || (mqNoHover.matches && !sys && B.messageRef(m));
   const senderLabel = mine ? 'You' : (m.sender?.display_name || m.sender?.handle || 'User');
   const pinInfo = ext ? (ext.pinInfo?.(m.id) || null) : ((!m.local && m.id != null) ? pinnedInfoFor(m.id) : null);
   const pinnedBy = pinInfo && pinInfo.pinned_by ? (pinInfo.pinned_by.display_name || pinInfo.pinned_by.handle || 'Unknown') : '';
   const steerQueued = m.mode === 'steer' && (m.steer_interrupted === false || m.steer_status === 'fallback_queued');
   const head = h('div', { class: 'msg-head' },
-    interactiveSender
+    senderName
       ? h('button', { type: 'button', class: 'msg-sender-btn', 'aria-haspopup': 'menu',
-          'aria-label': `${senderLabel} actions`,
-          onclick: (ev) => openMsgMenu(ev, m) }, h('strong', { text: senderLabel }))
+          'aria-label': `${mine ? 'Your message' : senderLabel} actions`,
+          onclick: (ev) => (ext ? ext.menu(ev, m) : openMsgMenu(ev, m)) }, h('strong', { text: senderLabel }))
       : h('strong', { text: senderLabel }),
     m.sender?.kind === 'guest' ? h('span', { class: 'pill', text: 'Guest' }) : null,
     team && m.recipient ? h('span', { text: `to ${m.recipient.display_name}` }) : null,
@@ -10304,14 +10293,14 @@ function messageNode(m, ctx, questions) {
   if (ext ? ext.canReply?.(m) : canReply(m)) {
     foot.append(h('button', { type: 'button', class: 'quiet ctl-face is-compact', onclick: () => (ext ? ext.onReply(m) : startReply(m)) }, 'Reply'));
   }
+  if (!sys && !mine && MOD.rx && (ext ? ext.canReact?.(m) : B.canReact(S.conv, m))) {
+    foot.append(MOD.rx.foot({ icon: icon('react', 15), onOpen: (b) => (ext ? ext.openPicker(m, b) : openPicker(m, b)) }));
+  }
   const rx = ext ? ext.rx?.(m) : reactionRow(m);
   if (rx) bubble.append(rx);
   if (!ext && m.id && !m.local && !sys) foot.append(favorites.foot(m.id));
   bubble.append(foot);
-  const tools = !sys && (ext ? ext.tools?.(m) : msgTools(m));
-  if (tools) bubble.append(tools);
-  const tapped = !ext && tools && m.id != null && S.rx.tapped === String(m.id);
-  const node = h('div', { class: 'msg' + (widget ? ' has-widget' : '') + (mine ? ' mine' : '') + (m.local ? ' local' : '') + (tapped ? ' is-tools' : '') + (sys ? ' sys-note' + (last ? ' is-last' : '') : ''),
+  const node = h('div', { class: 'msg' + (widget ? ' has-widget' : '') + (mine ? ' mine' : '') + (m.local ? ' local' : '') + (sys ? ' sys-note' + (last ? ' is-last' : '') : ''),
     'data-msg-id': m.id || '',
     'data-ext-msg-id': ext && m.id != null ? String(m.id) : null,
     // A row is focusable by script only (the board never moves focus on Tab): see onMsgKey.
@@ -10418,14 +10407,14 @@ function reactionRow(m) {
     onToggle: (emoji) => toggleReaction(m, emoji) });
 }
 
-// Hover (and focus) actions: the quick thumbs up and the message menu. Absent where reacting is refused.
-function msgTools(m) {
-  if (!MOD.rx) return null;
-  const tools = MOD.rx.tools({ canReact: B.canReact(S.conv, m), menu: !!B.messageRef(m), emoji: B.QUICK_EMOJI,
-    mine: B.hasReacted(shownReactions(m), viewer().id, B.QUICK_EMOJI),
-    onQuick: () => toggleReaction(m, B.QUICK_EMOJI), onMore: (ev) => openMsgMenu(ev, m), moreIcon: icon('more', 16) });
-  if (tools && m.id && !m.local) tools.insertBefore(favorites.button('message', m.id, 'message', true), tools.querySelector('.msg-more'));
-  return tools;
+// The full picker acts on the message's id, so a redraw underneath it changes nothing.
+function openPicker(m, anchor, at) {
+  const cid = S.conv.id, row = () => document.querySelector(`#messages .msg[data-msg-id="${CSS.escape(String(m.id))}"]`);
+  MOD.rx.openPicker({ anchor, at, row, user: viewer().id, composer: $('composer'),
+    live: () => S.conv?.id === cid,
+    mine: (e) => B.hasReacted(shownReactions(currentMsg(m.id) || m), viewer().id, e),
+    onPick: (e) => toggleReaction(m, e),
+    back: () => (anchor && row()?.querySelector('.rx-add')) || row() });
 }
 
 function currentMsg(id) { return S.msgs.find((x) => x && x.id === id) || null; }
@@ -10548,7 +10537,7 @@ function paintReactions(mid) {
   if (!node) return;
   const box = $('messages');
   const stick = B.atBottom(box, 4);
-  MOD.rx.paint(node.querySelector(':scope > .bubble'), reactionRow(m), msgTools(m));
+  MOD.rx.paint(node.querySelector(':scope > .bubble'), reactionRow(m));
   if (stick) box.scrollTop = box.scrollHeight;
 }
 
@@ -10556,7 +10545,7 @@ function paintReactions(mid) {
 // From the start of the composer, Up enters the staged attachments, then the newest message.
 // Up and Down (Home, End) move between messages;
 // Enter, Space, Shift+F10 or the ContextMenu key open the message menu; Right steps into the message's
-// controls (pills, Reply, quick actions), Left steps back; Escape goes from a control to its message
+// controls (pills, Reply, React), Left steps back; Escape goes from a control to its message
 // and from a message to the composer.
 
 function threadRows() {
@@ -10625,8 +10614,8 @@ function onMsgKey(ev, m) {
   if (to === 'row') focusRow(row); else c[to].focus();
 }
 
-// A thread re-render keeps the keyboard where it was: the same message, pill or quick action.
-// Any control is found again by what it is: a pill by its emoji, a quick action by its act, anything
+// A thread re-render keeps the keyboard where it was: the same message, pill or button.
+// Any control is found again by what it is: a pill by its emoji, the React button by its act, anything
 // else (Reply, a receipt, a quote, an #id chip) by its class and label, then by its place in the row.
 function rowFocusMark(box) {
   const ae = document.activeElement;
@@ -10644,7 +10633,7 @@ function rowFocusRestore(box, mark) {
   let el = null;
   if (mark.hashKey) el = row.querySelector(`.md-hash[data-hash-key="${CSS.escape(mark.hashKey)}"]`);
   else if (mark.emoji) el = row.querySelector(`.rx-pill[data-emoji="${CSS.escape(mark.emoji)}"]`);
-  else if (mark.act) el = row.querySelector(`.msg-tools [data-act="${CSS.escape(mark.act)}"]`);
+  else if (mark.act) el = row.querySelector(`.msg-foot [data-act="${CSS.escape(mark.act)}"]`);
   else if (mark.cls !== undefined) {
     const c = rowControls(row);
     el = c.find((x) => x.className === mark.cls && x.textContent === mark.label)
@@ -10653,7 +10642,7 @@ function rowFocusRestore(box, mark) {
   (el || row).focus({ preventScroll: true });
 }
 
-// --- message menu: right-click, the keyboard menu keys, or the "..." hover action ----------------
+// --- message menu: right-click, the keyboard menu keys, or a long press or the sender's name on touch ---
 
 function onMsgContextMenu(ev, m) {
   const sel = window.getSelection && window.getSelection();
@@ -10695,8 +10684,7 @@ function openMsgSelectionMenu(ev, m, selCtx) {
   menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + 'px';
   menu.querySelector('[role="menuitem"]').focus();
   const box = $('messages');
-  const fromRow = document.activeElement && document.activeElement.matches && document.activeElement.matches('.msg[data-msg-id]');
-  S.msgMenu = { id: cur.id, fromRow, scrollTop: box.scrollTop, scrollLeft: box.scrollLeft };
+  S.msgMenu = { id: cur.id, scrollTop: box.scrollTop, scrollLeft: box.scrollLeft };
 }
 
 function openMsgMenu(ev, m) {
@@ -10710,16 +10698,19 @@ function openMsgMenu(ev, m) {
   const menu = clear($('msg-menu'));
   const cur = currentMsg(m.id) || m;
   if (B.canReact(S.conv, cur)) {
-    const mine = B.hasReacted(shownReactions(cur), viewer().id, B.QUICK_EMOJI);
-    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'react',
-      onclick: () => { closeMsgMenu(true); toggleReaction(cur, B.QUICK_EMOJI); } },
-    ctxIcon('react', { active: mine }),
-    h('span', { class: 'ctx-label', text: mine ? `Remove your ${B.QUICK_EMOJI}` : `React with ${B.QUICK_EMOJI}` })));
+    menu.append(MOD.rx.strip({ reactions: shownReactions(cur), viewerId: viewer().id, icon: icon('react', 17),
+      onPick: (e) => { closeMsgMenu(true); toggleReaction(cur, e); },
+      onMore: () => { const at = menu.getBoundingClientRect(); closeMsgMenu(false); openPicker(cur, null, at); } }));
   }
   if (canReply(cur)) {
     menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'reply',
       onclick: () => { closeMsgMenu(false); startReply(cur); } },
     ctxIcon('reply'), h('span', { class: 'ctx-label', text: 'Reply' })));
+  }
+  if (mqNoHover.matches && cur.body) {
+    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'copy-text',
+      onclick: () => { closeMsgMenu(true); copyText(cur.body); } },
+    ctxIcon('copy'), h('span', { class: 'ctx-label', text: 'Copy text' })));
   }
   if (cur.id && !cur.local) {
     const starred = favorites.has('message', cur.id);
@@ -10770,18 +10761,16 @@ function openMsgMenu(ev, m) {
     ctxIcon('hash'), label, h('span', { class: 'ctx-id tnum', text: ref })));
   }
   if (!menu.firstChild) return;
-  const more = document.querySelector(`#messages .msg[data-msg-id="${CSS.escape(String(m.id))}"] .msg-more`);
-  if (more) more.setAttribute('aria-expanded', 'true');
-  const fromRow = document.activeElement && document.activeElement.matches && document.activeElement.matches('.msg[data-msg-id]');
+  const ae = document.activeElement, returnFocusEl = ae?.closest('.msg')?.dataset.msgId === String(m.id) ? ae : null;
   const fromSenderBtn = anchor.classList && (anchor.classList.contains('msg-sender-btn') || anchor.classList.contains('msg-avatar-btn'));
   menu.hidden = false;
   const x = fromKeys ? (ev.type === 'click' ? (fromSenderBtn ? r.left : r.right - menu.offsetWidth) : r.left + 24) : ev.clientX;
   const y = fromKeys ? (ev.type === 'click' ? r.bottom + 4 : r.top + 24) : ev.clientY;
   menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + 'px';
   menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + 'px';
-  menu.querySelector('[role="menuitem"]').focus();
+  menu.querySelector('[role^="menuitem"]').focus();
   const box = $('messages');
-  S.msgMenu = { id: m.id, fromRow, scrollTop: box.scrollTop, scrollLeft: box.scrollLeft };
+  S.msgMenu = { id: m.id, returnFocusEl, scrollTop: box.scrollTop, scrollLeft: box.scrollLeft };
 }
 
 async function copyMessageRef(ref, label) {
@@ -10801,19 +10790,13 @@ function closeMsgMenu(restoreFocus) {
   menu.hidden = true;
   menu.classList.remove('is-attach-menu');
   menu.setAttribute('aria-label', 'Message actions');
-  const id = S.msgMenu && S.msgMenu.id;
-  const fromRow = !!(S.msgMenu && S.msgMenu.fromRow);
-  const returnFocusEl = S.msgMenu && S.msgMenu.returnFocusEl;
+  const { id, returnFocusEl } = S.msgMenu || {};
   S.msgMenu = null;
-  const node = id != null ? document.querySelector(`#messages .msg[data-msg-id="${CSS.escape(String(id))}"]`) : null;
-  const more = node && node.querySelector('.msg-more');
-  if (more) more.setAttribute('aria-expanded', 'false');
-  if (restoreFocus && returnFocusEl && returnFocusEl.isConnected) {
-    returnFocusEl.focus({ preventScroll: true });
-  } else if (restoreFocus && node) {
-    const back = fromRow ? node : (more || node.querySelector('.rx-pill, .msg-foot button') || node);
-    back.focus({ preventScroll: true });
-  }
+  if (!restoreFocus) return;
+  // The control it was opened from, or the message itself.
+  const back = returnFocusEl?.isConnected ? returnFocusEl
+    : id != null && document.querySelector(`#messages .msg[data-msg-id="${CSS.escape(String(id))}"]`);
+  if (back) back.focus({ preventScroll: true });
 }
 
 // Placeholder response from the agent: avatar, animated status, steps and elapsed time.

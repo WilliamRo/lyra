@@ -1,0 +1,50 @@
+/* reaction-picker.css: the full emoji picker (Task #451), loaded with reaction-picker.js on first use. */
+.rx-picker { position: fixed; inset: auto; margin: 0; width: 336px; max-width: 100vw; padding: 10px 0 0; box-sizing: border-box;
+  display: none; flex-direction: column; overflow: hidden; color: var(--text); background: var(--raised); border: 1px solid var(--line);
+  border-radius: 12px; box-shadow: var(--shadow-float); }
+.rx-picker:popover-open { display: flex; }
+.rx-picker:focus { outline: none; }
+.rp-handle { display: none; }
+.rx-picker .rp-search { flex: none; margin: 0 10px 8px; height: 34px; min-height: 34px; padding: 0 .7rem; font-size: .86rem; border-radius: 8px;
+  background: var(--card); border: 1px solid var(--line-strong); width: auto; }
+.rp-quick, .rp-grid { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 2px; }
+.rp-quick { flex: none; padding: 0 10px 6px; }
+.rp-cell { display: grid; place-items: center; min-width: 0; width: 100%; height: 36px; min-height: 36px; padding: 0; border: 0; border-radius: 8px;
+  background: transparent; box-shadow: none; font-size: 1.3rem; line-height: 1; }
+.rp-cell:hover { background: var(--hover); }
+.rp-cell[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.rp-cell:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--focus); }
+.rp-tabs { flex: none; display: flex; gap: 2px; padding: 0 10px; border-block: 1px solid var(--line); }
+.rp-tabs button { flex: 1 1 auto; min-width: 0; min-height: 32px; padding: 0 .3rem; border: 0; border-radius: 0; background: none; box-shadow: none;
+  color: var(--muted); font-size: .76rem; font-weight: 500; }
+.rp-tabs button:hover { color: var(--text); }
+.rp-tabs button[aria-current="true"] { color: var(--text); box-shadow: inset 0 -2px 0 var(--accent); }
+.rp-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 10px 10px; scrollbar-width: thin; }
+.rp-sec h4 { margin: 0; padding: 8px 4px 4px; font-size: .72rem; font-weight: 500; color: var(--muted); }
+.rp-none { margin: 2rem 0; text-align: center; color: var(--muted); font-size: .84rem; }
+.rx-picker.is-search :is(.rp-quick, .rp-tabs) { display: none; }
+.rx-picker.is-search .rp-body { border-top: 1px solid var(--line); padding-top: 8px; }
+
+/* Fingers: 44 px cells, tabs and search, in the sheet and beside a message on a tablet. */
+.rx-picker.is-touch { width: 392px; }
+.is-touch .rp-search { height: 44px; min-height: 44px; font-size: 16px; border-radius: 10px; }
+.is-touch :is(.rp-quick, .rp-grid) { grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)); gap: 0; }
+.is-touch .rp-quick { grid-auto-rows: 0; grid-template-rows: 46px; overflow: hidden; }
+.is-touch .rp-cell { height: 46px; min-height: 46px; font-size: 1.65rem; }
+.is-touch .rp-tabs button { min-height: 44px; font-size: .84rem; }
+.is-touch .rp-sec h4 { font-size: .78rem; }
+
+/* Phones, upright or on their side: a bottom sheet. reaction-picker.js sets its height and lifts it over the keyboard. */
+.rx-picker.is-sheet { left: 0; right: 0; bottom: 0; top: auto; width: auto; max-width: 640px; margin-inline: auto; padding: 0 0 env(safe-area-inset-bottom);
+  border-radius: 16px 16px 0 0; border-width: 1px 0 0; }
+.is-sheet .rp-handle { display: block; flex: none; height: 20px; }
+.is-sheet .rp-handle::before { content: ""; display: block; width: 36px; height: 4px; margin: 8px auto; border-radius: 2px; background: var(--line-strong); }
+/* Little room (a phone on its side with its keyboard up): the search box and the emoji. */
+.rx-picker.is-short :is(.rp-handle, .rp-quick, .rp-tabs) { display: none; }
+.rx-picker.is-short { padding-top: 8px; }
+
+/* Outside the picker where a finger can be used: this takes the whole tap, so it never reaches what is under it. */
+.rp-scrim { display: none; }
+.rp-scrim:popover-open { display: block; position: fixed; inset: 0; width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0;
+  border: 0; background: transparent; touch-action: none; }
+.rp-scrim.is-dim { background: var(--scrim); }

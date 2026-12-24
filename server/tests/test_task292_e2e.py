@@ -362,7 +362,7 @@ class Task292Batch2E2E(unittest.TestCase):
           roText: document.querySelector('#read-only').textContent.trim(),
           compHidden: document.querySelector('#composer').hidden,
           extraBtns: document.querySelectorAll('#conv-header .work-btn, #conv-header .mem-btn').length,
-          msgActions: document.querySelectorAll('#messages .rx-quick, #messages .rx-add, #messages .rx-btn, #messages .msg-reply, #messages .comment-add').length,
+          msgActions: document.querySelectorAll('#messages .rx-pill, #messages .rx-add, #messages .rx-btn, #messages .msg-reply, #messages .comment-add').length,
           msgBtns: [...document.querySelectorAll('#messages .msg-foot button')].map(b => b.textContent.trim()),
         }))()""")
         self.assertEqual(dm_state['who'], 'Gem')

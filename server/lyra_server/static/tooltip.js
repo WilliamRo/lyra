@@ -69,12 +69,11 @@
     anchor = focusTarget = null;
   }
   const clamp = (n, lo, hi) => Math.max(lo, Math.min(n, hi));
-  function position(box, bar, sideBox) {
-    const ref = bar || box;
+  function position(box, sideBox) {
     const root = doc.documentElement;
     const full = tip.classList.contains('full-hint');
     if (full) {
-      const room = (sideBox ? root.clientHeight : Math.max(ref.top, root.clientHeight - ref.bottom)) - 16;
+      const room = (sideBox ? root.clientHeight : Math.max(box.top, root.clientHeight - box.bottom)) - 16;
       tip.style.setProperty('--tip-room', Math.max(0, Math.floor(room)) + 'px');
     }
     let {width: w, height: h} = tip.getBoundingClientRect();
@@ -84,28 +83,15 @@
       x = sideBox.right + 8; y = cy - h / 2; side = 'right';
     } else {
       if (full && sideBox) {
-        const room = Math.max(ref.top, root.clientHeight - ref.bottom) - 16;
+        const room = Math.max(box.top, root.clientHeight - box.bottom) - 16;
         tip.style.setProperty('--tip-room', Math.max(0, Math.floor(room)) + 'px');
         ({width: w, height: h} = tip.getBoundingClientRect());
       }
-      x = cx - w / 2; y = ref.top - h - 8; side = 'above';
-      if (y < 8) {
-        if (bar && bar.left >= w + 16) {
-          x = bar.left - w - 8; y = bar.top + (bar.height - h) / 2; side = 'left';
-        } else {
-          y = ref.bottom + 8; side = 'below';
-        }
-      }
+      x = cx - w / 2; y = box.top - h - 8; side = 'above';
+      if (y < 8) { y = box.bottom + 8; side = 'below'; }
     }
     x = clamp(x, 8, root.clientWidth - w - 8);
     y = clamp(y, 8, root.clientHeight - h - 8);
-    const body = bar && anchor.closest('.bubble')?.querySelector('.msg-body')?.getBoundingClientRect();
-    if (body && x < body.right && x + w > body.left && y < body.bottom && y + h > body.top) {
-      // The viewport can cut through the message. Use the space below its text if it fits.
-      if (body.bottom + 8 + h > root.clientHeight - 8) { hide(); return; }
-      side = 'below';
-      y = body.bottom + 8;
-    }
     tip.style.left = x + 'px';
     tip.style.top = y + 'px';
     tip.style.setProperty('--arrow-x', clamp(cx - x, 10, w - 10) + 'px');
@@ -146,14 +132,13 @@
     }
     cancelAnimationFrame(frame);
     // Images, fonts and live rows can move the trigger even when nobody scrolls.
-    const toolbar = anchor.closest('.msg-tools');
-    const sidebar = toolbar ? null : anchor.closest('.conv-list-wrap, #pane-agents');
+    const sidebar = anchor.closest('.conv-list-wrap, #pane-agents');
     const sideTarget = sidebar ? (anchor.closest('.conv-row, .needs-item, .agent-row') || anchor) : null;
     let previous = '';
     function follow() {
-      const box = anchor.getBoundingClientRect(), bar = toolbar?.getBoundingClientRect(), sideBox = sideTarget?.getBoundingClientRect();
-      const bounds = [box.x, box.y, box.width, box.height, bar?.x, bar?.y, bar?.width, bar?.height, sideBox?.right].join();
-      if (bounds !== previous) { previous = bounds; position(box, bar, sideBox); }
+      const box = anchor.getBoundingClientRect(), sideBox = sideTarget?.getBoundingClientRect();
+      const bounds = [box.x, box.y, box.width, box.height, sideBox?.right].join();
+      if (bounds !== previous) { previous = bounds; position(box, sideBox); }
       if (!tip.hidden) frame = requestAnimationFrame(follow);
     }
     follow();

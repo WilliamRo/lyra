@@ -1872,8 +1872,8 @@
     var toggled = [];
     var rx = [{ emoji: UP, by: 2, by_name: 'Kimi' }, { emoji: UP, by: 1, by_name: 'Owner' }, { emoji: PARTY, by: 2, by_name: 'Kimi' }];
     var row = R.row(rx, { viewerId: 1, canReact: true, onToggle: function (e) { toggled.push(e); } });
-    R.paint(f.bubble, row, R.tools({ canReact: true, mine: true, emoji: UP }));
-    assert.deep(kids(f.bubble), ['msg-body', 'rx-row', 'msg-foot', 'msg-tools'], 'the row sits above the footer');
+    R.paint(f.bubble, row);
+    assert.deep(kids(f.bubble), ['msg-body', 'rx-row', 'msg-foot'], 'the row sits above the footer');
     assert.eq(row.getAttribute('role'), 'group');
     assert.eq(row.getAttribute('aria-label'), 'Reactions');
     var pills = row.querySelectorAll('button.rx-pill');
@@ -1893,12 +1893,11 @@
     assert.eq(getComputedStyle(pills[0]).alignItems, 'center');
   });
 
-  test('dom reactions: read-only threads show pills that cannot toggle and no quick actions', function () {
+  test('dom reactions: read-only threads show pills that cannot toggle', function () {
     var f = bubbleFixture();
     var toggled = [];
     var row = R.row([{ emoji: UP, by: 2, by_name: 'Kimi' }], { viewerId: 1, canReact: false, onToggle: function (e) { toggled.push(e); } });
-    assert.eq(R.tools({ canReact: false }), null);
-    R.paint(f.bubble, row, null);
+    R.paint(f.bubble, row);
     var pill = f.bubble.querySelector('.rx-pill');
     assert.eq(pill.getAttribute('aria-disabled'), 'true');
     assert.eq(pill.getAttribute('aria-label'), UP + ' 1, from Kimi', 'no "press to" hint where pressing does nothing');
@@ -1906,79 +1905,75 @@
     pill.click();
     assert.deep(toggled, []);
     assert.eq(getComputedStyle(pill).cursor, 'default');
-    assert.eq(f.bubble.querySelector('.msg-tools'), null);
   });
 
-  test('dom reactions: quick actions name their state and show on focus or a tap (.is-tools)', function () {
-    var f = bubbleFixture();
-    var quick = 0, more = null;
-    var tools = R.tools({ canReact: true, mine: false, emoji: UP, onQuick: function () { quick += 1; },
-      onMore: function (ev) { more = ev.type; } });
-    R.paint(f.bubble, null, tools);
-    assert.deep(kids(f.bubble), ['msg-body', 'msg-foot', 'msg-tools'], 'no reactions: tools only, no empty row');
-    var q = tools.querySelector('.rx-quick');
-    var m = tools.querySelector('.msg-more');
-    assert.eq(q.getAttribute('aria-label'), 'React with ' + UP);
-    assert.eq(q.getAttribute('aria-pressed'), 'false');
-    assert.eq(m.getAttribute('aria-label'), 'Message actions');
-    assert.eq(m.getAttribute('aria-haspopup'), 'menu');
-    assert.eq(m.getAttribute('aria-expanded'), 'false');
-    q.click(); m.click();
-    assert.eq(quick, 1);
-    assert.eq(more, 'click');
-    var mine = R.tools({ canReact: true, mine: true, emoji: UP }).querySelector('.rx-quick');
-    assert.eq(mine.getAttribute('aria-label'), 'Remove your ' + UP);
-    assert.eq(mine.getAttribute('aria-pressed'), 'true');
-    // Hidden until hover, focus or a tap. With a mouse they float on the bubble's edge (pointer-events flips
-    // at once, opacity fades); on touch screens they are a row in the bubble that exists only after a tap.
-    var touch = matchMedia('(hover: none), (pointer: coarse)').matches;
-    function shown() { var cs = getComputedStyle(tools); return cs.display !== 'none' && cs.pointerEvents !== 'none'; }
-    assert.ok(!shown(), 'hidden at rest');
-    assert.eq(getComputedStyle(tools).position, touch ? 'static' : 'absolute');
-    f.msg.classList.add('is-tools');
-    assert.ok(shown(), 'a tap on touch screens shows them');
-    f.msg.classList.remove('is-tools');
-    q.focus();
-    assert.ok(shown(), 'keyboard focus inside the message shows them');
-    q.blur();
-    assert.ok(!shown(), 'hidden again');
+  function icon() { return document.createElementNS('http://www.w3.org/2000/svg', 'svg'); }
+
+  test('dom reactions: the footer button names itself and hands itself to the opener (Task #451)', function () {
+    var opened = [];
+    var b = R.foot({ icon: icon(), onOpen: function (x) { opened.push(x); } });
+    stage().appendChild(b);
+    assert.eq(b.type, 'button');
+    assert.eq(b.getAttribute('aria-label'), 'Add a reaction');
+    assert.eq(b.dataset.tip, 'Add a reaction');
+    assert.eq(b.getAttribute('aria-haspopup'), 'dialog');
+    assert.eq(b.getAttribute('aria-expanded'), 'false');
+    b.click();
+    assert.ok(opened.length === 1 && opened[0] === b);
   });
 
-  test('dom reactions: repainting keeps focus on the same pill, then on the quick action when it goes', function () {
+  test('dom reactions: the menu row marks the viewer\'s own, and Left and Right wrap inside it (Task #451)', function () {
+    var picked = [], more = 0;
+    var rx = [{ emoji: UP, by: 1, by_name: 'Owner' }, { emoji: PARTY, by: 2, by_name: 'Kimi' }];
+    var strip = R.strip({ reactions: rx, viewerId: 1, icon: icon(), onPick: function (e) { picked.push(e); }, onMore: function () { more += 1; } });
+    stage().appendChild(strip);
+    var all = Array.prototype.slice.call(strip.children);
+    assert.eq(strip.getAttribute('role'), 'group');
+    assert.eq(all.length, 7, 'six emoji and More');
+    assert.deep(all.slice(0, 6).map(function (b) { return b.dataset.emoji; }), window.LyraBoard.QUICK_EMOJIS);
+    assert.deep(all.slice(0, 6).map(function (b) { return b.getAttribute('aria-checked'); }), ['true', 'false', 'false', 'false', 'false', 'false']);
+    assert.eq(all[0].getAttribute('aria-label'), 'Remove your ' + UP);
+    assert.eq(all[1].getAttribute('aria-label'), 'React with ' + all[1].dataset.emoji);
+    assert.eq(all[6].getAttribute('aria-label'), 'More reactions');
+    assert.deep(all.map(function (b) { return b.tabIndex; }), [0, -1, -1, -1, -1, -1, -1], 'one stop');
+    function key(k) { document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })); }
+    all[0].focus();
+    key('ArrowLeft');
+    assert.ok(document.activeElement === all[6] && all[6].tabIndex === 0 && all[0].tabIndex === -1);
+    key('ArrowRight'); key('ArrowRight');
+    assert.ok(document.activeElement === all[1]);
+    all[1].click(); all[6].click();
+    assert.deep(picked, [all[1].dataset.emoji]);
+    assert.eq(more, 1);
+  });
+
+  test('dom reactions: repainting keeps focus on the same pill, then on the React button, then on the message', function () {
     var f = bubbleFixture();
     var opts = { viewerId: 1, canReact: true, onToggle: function () {} };
     var one = [{ emoji: UP, by: 1, by_name: 'Owner' }, { emoji: PARTY, by: 2, by_name: 'Kimi' }];
-    R.paint(f.bubble, R.row(one, opts), R.tools({ canReact: true, mine: true, emoji: UP }));
-    f.bubble.querySelector('.rx-pill[data-emoji="' + UP + '"]').focus();
+    var add = R.foot({ icon: icon(), onOpen: function () {} });
+    f.foot.appendChild(add);
+    f.msg.tabIndex = -1;
+    function up() { return f.bubble.querySelector('.rx-pill[data-emoji="' + UP + '"]'); }
+    R.paint(f.bubble, R.row(one, opts));
+    up().focus();
     // The viewer's toggle lands: UP goes to Kimi only, still a pill.
-    var two = [{ emoji: UP, by: 2, by_name: 'Kimi' }, { emoji: PARTY, by: 2, by_name: 'Kimi' }];
-    var got = R.paint(f.bubble, R.row(two, opts), R.tools({ canReact: true, mine: false, emoji: UP }));
-    assert.eq(document.activeElement, got);
-    assert.eq(got.getAttribute('data-emoji'), UP);
-    assert.eq(got.getAttribute('aria-pressed'), 'false');
+    R.paint(f.bubble, R.row([{ emoji: UP, by: 2, by_name: 'Kimi' }, { emoji: PARTY, by: 2, by_name: 'Kimi' }], opts));
+    assert.ok(document.activeElement === up());
+    assert.eq(up().getAttribute('aria-pressed'), 'false');
     assert.eq(f.bubble.querySelectorAll('.rx-row').length, 1, 'the row is replaced, never duplicated');
-    // The last reaction goes away: no row, and the focus moves to the quick action.
-    got = R.paint(f.bubble, null, R.tools({ canReact: true, mine: false, emoji: UP }));
+    // The last reaction goes away: no row, and the focus moves to the React button.
+    R.paint(f.bubble, null);
     assert.eq(f.bubble.querySelector('.rx-row'), null);
-    assert.eq(document.activeElement, got);
-    assert.ok(got.classList.contains('rx-quick'));
-    // A toggle from the quick action keeps the focus on it.
-    got = R.paint(f.bubble, R.row([{ emoji: UP, by: 1 }], opts), R.tools({ canReact: true, mine: true, emoji: UP }));
-    assert.ok(got && got.classList.contains('rx-quick') && document.activeElement === got);
-    assert.deep(kids(f.bubble), ['msg-body', 'rx-row', 'msg-foot', 'msg-tools']);
-    got.blur();
-  });
-
-  test('dom reactions: a read-only message with a menu gets only "Message actions" (Task #17)', function () {
-    assert.eq(R.tools({ canReact: false }), null, 'no menu and no reacting: nothing');
-    var opened = null;
-    var only = R.tools({ canReact: false, menu: true, onMore: function (ev) { opened = ev.type; } });
-    assert.deep(Array.prototype.map.call(only.querySelectorAll('button'), function (b) { return b.getAttribute('data-act'); }), ['more']);
-    assert.eq(only.querySelector('.msg-more').getAttribute('aria-haspopup'), 'menu');
-    only.querySelector('.msg-more').click();
-    assert.eq(opened, 'click');
-    var both = R.tools({ canReact: true, menu: true, emoji: UP });
-    assert.deep(Array.prototype.map.call(both.querySelectorAll('button'), function (b) { return b.getAttribute('data-act'); }), ['react', 'more']);
+    assert.ok(document.activeElement === add);
+    R.paint(f.bubble, R.row(one, opts));
+    assert.ok(document.activeElement === add, 'a new row takes no focus');
+    // Your own message has no React button: the message itself takes it.
+    up().focus();
+    add.remove();
+    R.paint(f.bubble, null);
+    assert.ok(document.activeElement === f.msg);
+    f.msg.blur();
   });
 
   test('dom markdown: question cards are programmatically focusable with sequential data-q-index', function () {

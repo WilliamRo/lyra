@@ -2113,8 +2113,9 @@
   });
 
   test('board: reaction pills group by emoji, mark the viewer and toggle optimistically', function () {
-    var UP = LB.QUICK_EMOJI, PARTY = '🎉', EYES = '👀';
-    assert.eq(UP, '👍', 'the quick reaction is a thumbs up');
+    var UP = LB.QUICK_EMOJIS[0], PARTY = '🎉', EYES = '👀';
+    assert.eq(UP, '👍', 'the first quick reaction is a thumbs up');
+    assert.eq(new Set(LB.QUICK_EMOJIS).size, 6, 'six different ones');
     var rx = [{ emoji: UP, by: 2, by_name: 'Kimi' }, { emoji: PARTY, by: 1, by_name: 'Owner' },
       { emoji: UP, by: 1, by_name: 'Owner' }, { emoji: UP, by: 2, by_name: 'Kimi' }];
     var pills = LB.reactionPills(rx, 1);
@@ -2125,6 +2126,12 @@
     assert.eq(pills[0].label, UP + ' 2 reactions, from Kimi, You. Press to remove yours');
     assert.eq(LB.reactionPills(rx, 2)[1].label, PARTY + ' 1 reaction, from Owner. Press to add yours');
     assert.eq(LB.reactionPills(rx, '1')[0].mine, true, 'ids compare as strings');
+    // Task #451: a crowd is named up to ten, then counted.
+    function crowd(n) { return Array.from({ length: n }, function (_x, i) { return { emoji: UP, by: i + 1, by_name: 'P' + (i + 1) }; }); }
+    var ten = 'You, P2, P3, P4, P5, P6, P7, P8, P9, P10';
+    assert.eq(LB.reactionPills(crowd(10), 1)[0].title, UP + ' ' + ten);
+    assert.eq(LB.reactionPills(crowd(13), 1)[0].title, UP + ' ' + ten + ' and 3 more');
+    assert.eq(LB.reactionPills(crowd(13), 1)[0].label, UP + ' 13 reactions, from ' + ten + ' and 3 more. Press to remove yours');
     assert.deep(LB.reactionPills([], 1), [], 'no reactions: no pills (and no empty bar)');
     assert.deep(LB.reactionPills(null, 1), []);
     assert.deep(LB.reactionPills([{ emoji: '', by: 1 }, null, { emoji: EYES, by: 3 }], 1).map(function (p) { return p.names[0]; }),

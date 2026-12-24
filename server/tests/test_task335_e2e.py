@@ -1,14 +1,14 @@
 """Chrome E2E tests for Task #335: a joined org's chat matches the local one.
 
 Covers the local composer (one row that grows on Enter, Ctrl+Enter sends and resets, the route hint and Send in one
-row), the remote @mention list (arrows, Tab, Escape, and an IME composition that holds it back), the hover actions
-(the quick thumbs up, a round trip to the remote org and back through its event stream), the message menu (React,
-Reply, Copy ID, by click, right-click and keyboard), a read-only chat, an older remote org that refuses reactions
-(the optimistic pill rolls back with a notice), and a 390 px phone in the dark theme where a tap reveals the actions.
+row), the remote @mention list (arrows, Tab, Escape, and an IME composition that holds it back), a reaction (from the
+menu's quick row, a round trip to the remote org and back through its event stream), the message menu (the quick row,
+Reply, Copy ID, by right-click, keyboard and a tap on the sender's name), a read-only chat, an older remote org that refuses reactions
+(the optimistic pill rolls back with a notice), and a 390 px phone in the dark theme.
 
 The CR #2617 rework adds: a late reaction answer from one org never paints another org's message with the same id;
-the menu closes when the thread does (Alt+Down to a Home chat) and survives a repaint of its row (still expanded,
-Escape still returns the keyboard); signing out with a reaction pending leaves no phantom pill after signing back in;
+the menu closes when the thread does (Alt+Down to a Home chat) and survives a repaint of its row (Escape still
+returns the keyboard); signing out with a reaction pending leaves no phantom pill after signing back in;
 a late answer never undoes a newer count from the event stream; a reaction on the oldest of 55 loaded messages is
 painted; a resize made on another tab re-measures the message box on return; and Send by button closes the mentions.
 
@@ -97,8 +97,8 @@ class Task335E2E(unittest.TestCase):
 
   def menu_survives_clamp(self, c, partner, cid, phone=False):
     """The newest message's last reaction goes while its menu is open at the bottom of a scrollable thread. The
-    repaint shrinks the bubble and the browser clamps the scroll; the menu stays, still expanded, and Escape returns
-    the keyboard to the row (never the page)."""
+    repaint shrinks the bubble and the browser clamps the scroll; the menu stays, and Escape returns the keyboard to
+    the row (never the page)."""
     _, p = partner['e_owner'].call('POST', f'/api/v1/conversations/{cid}/messages', {'body': 'The last reaction on this one goes.'})
     mid = p['message']['id']
     row = json.dumps(self.row(mid))
@@ -106,14 +106,7 @@ class Task335E2E(unittest.TestCase):
     partner['e_agent'].call('PUT', f'/api/v1/messages/{mid}/reactions/%F0%9F%91%8D', {})
     c.wait_for(f"document.querySelector({json.dumps(self.row(mid) + ' .rx-pill .rx-count')})?.textContent === '1'", timeout=8)
     sc = "document.querySelector('#ext-thread-view .ext-thread-scroll')"
-    if phone:
-      if not c.eval(f"document.querySelector({row}).classList.contains('is-tools')"):
-        self.board_click(c, self.row(mid) + ' .msg-body')
-        c.wait_for(f"document.querySelector({row}).classList.contains('is-tools')", timeout=3)
-    else:
-      self.hover(c, mid)
-    self.board_click(c, self.row(mid) + ' .msg-tools .msg-more')
-    c.wait_for("!!document.querySelector('.ext-msg-menu [role=\"menuitem\"]')", timeout=3)
+    self.menu(c, mid, phone)
     at = c.eval(f"(() => {{ const s = {sc}; window.__clampTop = s.scrollTop;"
                 " return { scrolls: s.scrollHeight > s.clientHeight + 40, bottom: s.scrollHeight - s.scrollTop - s.clientHeight < 2 }; })()")
     self.assertEqual(at, {'scrolls': True, 'bottom': True}, at)
@@ -121,11 +114,9 @@ class Task335E2E(unittest.TestCase):
     c.wait_for(f"!document.querySelector({json.dumps(self.row(mid) + ' .rx-pill')})", timeout=8)
     st = c.eval(f"""(async () => {{
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 60))));
-      const more = document.querySelector({json.dumps(self.row(mid) + ' .msg-more')});
-      return {{ menu: !!document.querySelector('.ext-msg-menu'), expanded: more && more.getAttribute('aria-expanded'),
-        clamped: {sc}.scrollTop < window.__clampTop }};
+      return {{ menu: !!document.querySelector('.ext-msg-menu'), clamped: {sc}.scrollTop < window.__clampTop }};
     }})()""")
-    self.assertEqual(st, {'menu': True, 'expanded': 'true', 'clamped': True}, st)
+    self.assertEqual(st, {'menu': True, 'clamped': True}, st)
     self.key(c, 'Escape', 27)
     c.wait_for("!document.querySelector('.ext-msg-menu')", timeout=3)
     self.assertTrue(c.eval(f"document.activeElement !== document.body && document.querySelector({row}).contains(document.activeElement)"))
@@ -149,10 +140,18 @@ class Task335E2E(unittest.TestCase):
         mb = post(b, 'A note on the second org.')
     self.fail(f'ids never met: {ma} vs {mb}')
 
-  def hover(self, c, mid):
-    x, y = self.board_point(c, self.row(mid) + ' .msg-body')
-    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y})
-    c.wait_for(f"getComputedStyle(document.querySelector({json.dumps(self.row(mid) + ' .msg-tools')})).display !== 'none'", timeout=3)
+  def menu(self, c, mid, phone=False):
+    """Opens a message's menu: right-click, or on a phone a tap on the sender's name."""
+    if phone:
+      c.tap(*self.board_point(c, self.row(mid) + ' .msg-sender-btn'))
+    else:
+      self.board_click(c, self.row(mid) + ' .msg-body', button='right')
+    c.wait_for("!!document.querySelector('.ext-msg-menu [role^=\"menuitem\"]')", timeout=3)
+
+  def thumb(self, c, mid, phone=False):
+    self.menu(c, mid, phone)
+    self.board_click(c, f'.ext-msg-menu [data-emoji="{THUMBS}"]')
+    c.wait_for("!document.querySelector('.ext-msg-menu')", timeout=3)
 
   def open_thread(self, c, org_id, cid, tab='group'):
     self.board_click(c, f'.conv-seg .seg-btn[data-conv-tab="{tab}"]')
@@ -263,15 +262,12 @@ class Task335E2E(unittest.TestCase):
     self.assertEqual(c.eval(f"document.querySelector({json.dumps(TA)}).value"), '\n')
     c.eval(f"(() => {{ const ta = document.querySelector({json.dumps(TA)}); ta.value = ''; ta.dispatchEvent(new InputEvent('input', {{ bubbles: true }})); return true; }})()")
 
-    # iv. Hover actions: the quick thumbs up reacts on the remote org, and the remote org's own reaction comes back
-    #     over its event stream; the row is painted in place, never rebuilt.
+    # iv. The menu's quick thumbs up reacts on the remote org, and the remote org's own reaction comes back over its
+    #     event stream; the row is painted in place, never rebuilt.
     c.eval(f"document.querySelector({json.dumps(self.row(mid))}).__same = true, true")
-    x, y = self.board_point(c, self.row(mid) + ' .msg-body')
-    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': x, 'y': y})
-    c.wait_for(f"getComputedStyle(document.querySelector({json.dumps(self.row(mid) + ' .msg-tools')})).display !== 'none'", timeout=3)
-    self.assertEqual(c.eval(f"[...document.querySelectorAll({json.dumps(self.row(mid) + ' .msg-tools button')})].map((b) => b.dataset.act)"),
-                     ['react', 'more'])
-    self.board_click(c, self.row(mid) + ' .msg-tools .rx-quick')
+    self.assertEqual(c.eval(f"[...document.querySelectorAll({json.dumps(self.row(mid) + ' .msg-foot .quiet')})].map((b) => b.dataset.act || b.textContent)"),
+                     ['Reply', 'react'])
+    self.thumb(c, mid)
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(mid) + ' .rx-pill.is-mine')})", timeout=3)
     deadline = time.time() + 6
     while not self.remote_reactions(partner, mid):
@@ -282,17 +278,16 @@ class Task335E2E(unittest.TestCase):
     c.wait_for(f"document.querySelector({json.dumps(self.row(mid) + ' .rx-pill .rx-count')})?.textContent === '2'", timeout=8)
     self.assertTrue(c.eval(f"document.querySelector({json.dumps(self.row(mid))}).__same === true"))
 
-    # v. The message menu from "...": React (now Remove), Reply, @mention its person (Task #352, as on Home), then
+    # v. The message menu: the quick row (your own marked), Reply, @mention its person (Task #352, as on Home), then
     #    Copy ID; arrows move; Copy ID keeps it open.
-    self.board_click(c, self.row(mid) + ' .msg-tools .msg-more')
-    c.wait_for("!!document.querySelector('.ext-msg-menu [role=\"menuitem\"]')", timeout=3)
+    self.menu(c, mid)
     menu = c.eval("""(() => ({ acts: [...document.querySelectorAll('.ext-msg-menu [role="menuitem"]')].map((b) => b.dataset.act),
       labels: [...document.querySelectorAll('.ext-msg-menu .ctx-label')].map((s) => s.textContent),
-      id: document.querySelector('.ext-msg-menu .ctx-id')?.textContent, focus: document.activeElement.dataset.act,
-      expanded: document.querySelector('#ext-thread-view .msg-more[aria-expanded="true"]') !== null }))()""")
-    self.assertEqual(menu, {'acts': ['react', 'reply', 'mention-person', 'copy-id'],
-                            'labels': [f'Remove your {THUMBS}', 'Reply', '@mention Owner', 'Copy ID'],
-                            'id': f'#{mid}', 'focus': 'react', 'expanded': True})
+      mine: [...document.querySelectorAll('.ext-msg-menu .rx-strip [aria-checked="true"]')].map((b) => b.getAttribute('aria-label')),
+      id: document.querySelector('.ext-msg-menu .ctx-id')?.textContent, focus: document.activeElement.dataset.emoji }))()""")
+    self.assertEqual(menu, {'acts': ['more-reactions', 'reply', 'mention-person', 'copy-id'],
+                            'labels': ['Reply', '@mention Owner', 'Copy ID'], 'mine': [f'Remove your {THUMBS}'],
+                            'id': f'#{mid}', 'focus': THUMBS})
     self.key(c, 'ArrowDown', 40)
     self.key(c, 'ArrowDown', 40)
     self.key(c, 'ArrowDown', 40)
@@ -302,27 +297,19 @@ class Task335E2E(unittest.TestCase):
     self.assertEqual(c.eval("document.activeElement.dataset.act"), 'copy-id')       # the menu stays open for the keys
     self.key(c, 'Escape', 27)
     c.wait_for("!document.querySelector('.ext-msg-menu')", timeout=3)
-    self.assertEqual(c.eval("document.activeElement.classList.contains('msg-more')"), True)
-    # A reaction event repaints the row under an open menu: the new "..." stays expanded, the menu stays, and
-    # Escape returns the keyboard to it (never the page).
-    self.board_click(c, self.row(mid) + ' .msg-tools .msg-more')
-    c.wait_for("!!document.querySelector('.ext-msg-menu [role=\"menuitem\"]')", timeout=3)
-    c.eval(f"window.__oldMore = document.querySelector({json.dumps(self.row(mid) + ' .msg-more')}), true")
+    at_row = f"document.activeElement === document.querySelector({json.dumps(self.row(mid))})"
+    self.assertTrue(c.eval(at_row))
+    # A reaction event repaints the row under an open menu: the menu stays, and Escape returns the keyboard to the
+    # message (never the page).
+    self.menu(c, mid)
     e_agent.call('DELETE', f"/api/v1/messages/{mid}/reactions/%F0%9F%91%8D", {})
-    c.wait_for(f"document.querySelector({json.dumps(self.row(mid) + ' .rx-pill .rx-count')})?.textContent === '1'"
-               f" && document.querySelector({json.dumps(self.row(mid) + ' .msg-more')}) !== window.__oldMore", timeout=8)
-    self.assertEqual(c.eval(f"""(() => ({{ menu: !!document.querySelector('.ext-msg-menu'),
-      expanded: document.querySelector({json.dumps(self.row(mid) + ' .msg-more')}).getAttribute('aria-expanded') }}))()"""),
-                     {'menu': True, 'expanded': 'true'})
+    c.wait_for(f"document.querySelector({json.dumps(self.row(mid) + ' .rx-pill .rx-count')})?.textContent === '1'", timeout=8)
+    self.assertTrue(c.eval("!!document.querySelector('.ext-msg-menu')"))
     self.key(c, 'Escape', 27)
     c.wait_for("!document.querySelector('.ext-msg-menu')", timeout=3)
-    self.assertTrue(c.eval(f"document.activeElement === document.querySelector({json.dumps(self.row(mid) + ' .msg-more')})"
-                           " && document.activeElement.getAttribute('aria-expanded') === 'false'"))
-    # Right-click opens it too; Reply fills the reply bar and puts the keyboard in the box.
-    rx, ry = self.board_point(c, self.row(mid) + ' .msg-body')
-    for kind in ('mousePressed', 'mouseReleased'):
-      c.send('Input.dispatchMouseEvent', {'type': kind, 'x': rx, 'y': ry, 'button': 'right', 'clickCount': 1})
-    c.wait_for("!!document.querySelector('.ext-msg-menu [data-act=\"reply\"]')", timeout=3)
+    self.assertTrue(c.eval(at_row))
+    # Reply fills the reply bar and puts the keyboard in the box.
+    self.menu(c, mid)
     self.board_click(c, '.ext-msg-menu [data-act="reply"]')
     c.wait_for(f"(document.querySelector('#ext-thread-view .reply-to.ext-reply-bar')?.textContent || '').includes('#{mid}')"
                " && document.activeElement.matches('#ext-thread-view .ext-composer textarea')", timeout=4)
@@ -343,8 +330,7 @@ class Task335E2E(unittest.TestCase):
     lmid = late['message']['id']
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(lmid))})", timeout=8)
     gate.mode = 'after'
-    self.hover(c, lmid)
-    self.board_click(c, self.row(lmid) + ' .msg-tools .rx-quick')
+    self.thumb(c, lmid)
     self.assertTrue(gate.seen.wait(timeout=6), 'the reaction write never reached the remote org')
     e_agent.call('PUT', f"/api/v1/messages/{lmid}/reactions/%F0%9F%91%8D", {})
     count = json.dumps(self.row(lmid) + ' .rx-pill .rx-count')
@@ -376,13 +362,11 @@ class Task335E2E(unittest.TestCase):
     # viii. A menu closed by leaving for Projects: its items, clicked from a held reference, act on nothing.
     c.eval("(async () => { try { await navigator.clipboard.writeText('sentinel'); } catch (_e) {} return true; })()")
     reacted = [tuple(r) for r in self.remote_reactions(partner, mid)]
-    self.hover(c, mid)
-    self.board_click(c, self.row(mid) + ' .msg-tools .msg-more')
-    c.wait_for("!!document.querySelector('.ext-msg-menu [role=\"menuitem\"]')", timeout=3)
+    self.menu(c, mid)
     c.eval("window.__held = [...document.querySelectorAll('.ext-msg-menu [role=\"menuitem\"]')], window.__held.length")
     self.board_click(c, '.tab[data-tab="projects"]')
     c.wait_for("!document.querySelector('.ext-msg-menu')", timeout=3)
-    self.assertEqual(c.eval("window.__held.map((b) => b.dataset.act)"), ['react', 'reply', 'mention-person', 'copy-id'])
+    self.assertEqual(c.eval("window.__held.map((b) => b.dataset.act)"), ['more-reactions', 'reply', 'mention-person', 'copy-id'])
     draft = c.eval(f"document.querySelector({json.dumps(TA)}).value")
     c.eval("window.__held.forEach((b) => b.click()), true")
     time.sleep(0.8)
@@ -402,9 +386,6 @@ class Task335E2E(unittest.TestCase):
       _, other = e_owner.call('POST', f'/api/v1/conversations/{cid}/messages', {'body': 'An older server cannot take this.'})
       omid = other['message']['id']
       c.wait_for(f"!!document.querySelector({json.dumps(self.row(omid))})", timeout=8)
-      ox, oy = self.board_point(c, self.row(omid) + ' .msg-body')
-      c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': ox, 'y': oy})
-      c.wait_for(f"getComputedStyle(document.querySelector({json.dumps(self.row(omid) + ' .msg-tools')})).display !== 'none'", timeout=3)
       c.eval(f"""(() => {{
         window.__pill = false;
         const row = document.querySelector({json.dumps(self.row(omid))});
@@ -412,14 +393,14 @@ class Task335E2E(unittest.TestCase):
           .observe(row, {{ childList: true, subtree: true }});
         return true;
       }})()""")
-      self.board_click(c, self.row(omid) + ' .msg-tools .rx-quick')
+      self.thumb(c, omid)
       c.wait_for("[...document.querySelectorAll('#toasts .toast')].some((t) => t.textContent.includes('Reactions are not available on Partner Org yet.'))", timeout=8)
       c.wait_for(f"!document.querySelector({json.dumps(self.row(omid) + ' .rx-pill')})", timeout=3)
       self.assertTrue(c.eval("window.__pill"), 'the optimistic pill never showed')
     self.assertEqual(self.remote_reactions(partner, omid), [])
 
-    # x. A read-only chat (the remote agent's one-way note to the guest): no composer, no quick reaction, and the
-    #      menu keeps Copy ID.
+    # x. A read-only chat (the remote agent's one-way note to the guest): no composer, no React, and the menu
+    #      keeps Copy ID.
     _, dm = e_agent.call('POST', '/api/v1/messages', {'to': partner['guest_pid'], 'body': 'One-way partner note.'})
     dm_mid, dm_cid = dm['message']['id'], dm['message']['conversation_id']
     self.open_thread(c, org_id, dm_cid, tab='dm')
@@ -427,14 +408,10 @@ class Task335E2E(unittest.TestCase):
       const row = document.querySelector({json.dumps(self.row(dm_mid))});
       return {{ composer: !!document.querySelector('#ext-thread-view .ext-composer'),
         readOnly: !!document.querySelector('#ext-thread-view p.read-only'),
-        tools: [...row.querySelectorAll('.msg-tools button')].map((b) => b.dataset.act) }};
+        foot: row.querySelectorAll('.msg-foot .quiet').length }};
     }})()""")
-    self.assertEqual(st, {'composer': False, 'readOnly': True, 'tools': ['more']}, st)
-    dx, dy = self.board_point(c, self.row(dm_mid) + ' .msg-body')
-    c.send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': dx, 'y': dy})
-    c.wait_for(f"getComputedStyle(document.querySelector({json.dumps(self.row(dm_mid) + ' .msg-tools')})).display !== 'none'", timeout=3)
-    self.board_click(c, self.row(dm_mid) + ' .msg-tools .msg-more')
-    c.wait_for("!!document.querySelector('.ext-msg-menu')", timeout=3)
+    self.assertEqual(st, {'composer': False, 'readOnly': True, 'foot': 0}, st)
+    self.menu(c, dm_mid)
     self.assertEqual(c.eval("[...document.querySelectorAll('.ext-msg-menu [role=\"menuitem\"]')].map((b) => b.dataset.act)"), ['copy-id'])
     self.key(c, 'Escape', 27)
     self.clean_console(c, extra=('/reactions/',))
@@ -455,8 +432,7 @@ class Task335E2E(unittest.TestCase):
     #    the second org's row is never painted with it, and its own actions still act on the second org.
     gate.mode = 'after'
     self.open_thread(c, org1, cid1)
-    self.hover(c, mid)
-    self.board_click(c, self.row(mid) + ' .msg-tools .rx-quick')
+    self.thumb(c, mid)
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(mid) + ' .rx-pill.is-mine')})", timeout=3)
     self.assertTrue(gate.seen.wait(timeout=6), 'the reaction write never reached the first org')
     self.open_thread(c, org2, cid2)
@@ -478,11 +454,10 @@ class Task335E2E(unittest.TestCase):
     clean = c.eval(f"""(() => {{
       const row = document.querySelector({json.dumps(self.row(mid))});
       return {{ same: row.__same === true, key: document.getElementById('ext-thread-view').dataset.threadKey, leak: window.__leak,
-        pills: row.querySelectorAll('.rx-pill').length, pressed: row.querySelector('.rx-quick').getAttribute('aria-pressed') }};
+        pills: row.querySelectorAll('.rx-pill').length }};
     }})()""")
-    self.assertEqual(clean, {'same': True, 'key': f'{org2}:{cid2}', 'leak': False, 'pills': 0, 'pressed': 'false'}, clean)
-    self.hover(c, mid)
-    self.board_click(c, self.row(mid) + ' .msg-tools .rx-quick')
+    self.assertEqual(clean, {'same': True, 'key': f'{org2}:{cid2}', 'leak': False, 'pills': 0}, clean)
+    self.thumb(c, mid)
     deadline = time.time() + 6
     while not self.remote_reactions(second, mid):
       self.assertLess(time.time(), deadline, 'the second org never got its own reaction')
@@ -492,8 +467,7 @@ class Task335E2E(unittest.TestCase):
     c.wait_for(f"document.querySelector({json.dumps(self.row(mid) + ' .rx-pill.is-mine .rx-count')})?.textContent === '1'", timeout=6)
 
     # ii. Alt+Down from an open menu moves to a Home chat: the remote thread closes and its menu goes with it.
-    self.board_click(c, self.row(mid) + ' .msg-tools .msg-more')
-    c.wait_for("!!document.querySelector('.ext-msg-menu [role=\"menuitem\"]')", timeout=3)
+    self.menu(c, mid)
     self.key(c, 'ArrowDown', 40, modifiers=1)
     c.wait_for("!document.querySelector('.conv-view').classList.contains('is-ext-thread')", timeout=6)
     self.assertFalse(c.eval("!!document.querySelector('.ext-msg-menu')"), 'the remote menu outlived its thread')
@@ -505,8 +479,7 @@ class Task335E2E(unittest.TestCase):
     gate2.mode = 'drop'
     self.open_thread(c, org2, cid2)
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(smid))})", timeout=8)
-    self.hover(c, smid)
-    self.board_click(c, self.row(smid) + ' .msg-tools .rx-quick')
+    self.thumb(c, smid)
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(smid) + ' .rx-pill.is-mine')})", timeout=3)
     self.assertTrue(gate2.seen.wait(timeout=6), 'the reaction write never reached the second org')
     card = f'.fed-org-card[data-org-id="{org2}"]'
@@ -524,11 +497,8 @@ class Task335E2E(unittest.TestCase):
     self.board_click(c, '[data-tab="chats"]')
     self.open_thread(c, org2, cid2)
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(smid))})", timeout=8)
-    after = c.eval(f"""(() => {{ const row = document.querySelector({json.dumps(self.row(smid))});
-      return {{ pills: row.querySelectorAll('.rx-pill').length, pressed: row.querySelector('.rx-quick').getAttribute('aria-pressed') }}; }})()""")
-    self.assertEqual(after, {'pills': 0, 'pressed': 'false'}, after)
-    self.hover(c, smid)
-    self.board_click(c, self.row(smid) + ' .msg-tools .rx-quick')
+    self.assertEqual(c.eval(f"document.querySelectorAll({json.dumps(self.row(smid) + ' .rx-pill')}).length"), 0)
+    self.thumb(c, smid)
     deadline = time.time() + 6
     while not self.remote_reactions(second, smid):
       self.assertLess(time.time(), deadline, 'the tap after signing back in was never sent')
@@ -538,15 +508,12 @@ class Task335E2E(unittest.TestCase):
     # iv. The second org revokes the guest while the first org's menu is open: that menu stays, and Escape still
     #     returns the keyboard to its row.
     self.open_thread(c, org1, cid1)
-    self.hover(c, mid)
-    self.board_click(c, self.row(mid) + ' .msg-tools .msg-more')
-    c.wait_for("!!document.querySelector('.ext-msg-menu [role=\"menuitem\"]')", timeout=3)
+    self.menu(c, mid)
     second['e_owner'].call('DELETE', f"/api/v1/admin/guests/{second['guest_pid']}")
     c.wait_for(f"!document.querySelector('#ext-orgs-sidebar .conv-row[data-ext-org=\"{org2}\"]')", timeout=10)
     kept = c.eval(f"""(() => ({{ menu: !!document.querySelector('.ext-msg-menu'),
-      expanded: document.querySelector({json.dumps(self.row(mid) + ' .msg-more')}).getAttribute('aria-expanded'),
       key: document.getElementById('ext-thread-view').dataset.threadKey }}))()""")
-    self.assertEqual(kept, {'menu': True, 'expanded': 'true', 'key': f'{org1}:{cid1}'}, kept)
+    self.assertEqual(kept, {'menu': True, 'key': f'{org1}:{cid1}'}, kept)
     self.key(c, 'Escape', 27)
     c.wait_for("!document.querySelector('.ext-msg-menu')", timeout=3)
     self.assertTrue(c.eval(f"document.querySelector({json.dumps(self.row(mid))}).contains(document.activeElement)"))
@@ -610,7 +577,7 @@ class Task335E2E(unittest.TestCase):
 
   # --- phone -----------------------------------------------------------------------------------------------------
 
-  def test_phone_dark_tap_reveals_actions_and_the_composer_fits(self):
+  def test_phone_dark_the_sender_opens_the_menu_and_the_composer_fits(self):
     o = self.orgs('phone')
     home, partner, org_id = o['home'], o['partner'], o['partner_org']
     e_owner, e_agent, cid = partner['e_owner'], partner['e_agent'], partner['e_proj']['conversation_id']
@@ -622,28 +589,25 @@ class Task335E2E(unittest.TestCase):
     c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': 'dark'}]})
     self._login_chrome_owner(c, home['base'])
     self.open_thread(c, org_id, cid)
-    # i. No hover: the actions are hidden until a tap on the bubble, and a second tap hides them.
-    tools = json.dumps(self.row(mid) + ' .msg-tools')
-    self.assertEqual(c.eval(f"getComputedStyle(document.querySelector({tools})).display"), 'none')
-    self.board_click(c, self.row(mid) + ' .msg-body')
-    c.wait_for(f"document.querySelector({json.dumps(self.row(mid))}).classList.contains('is-tools')"
-               f" && getComputedStyle(document.querySelector({tools})).display !== 'none'", timeout=3)
-    self.board_click(c, self.row(mid) + ' .msg-tools .rx-quick')
+    # i. No hover and no right-click: a tap on the text changes nothing, a tap on the sender's name opens the menu.
+    #    (At the text's far end: Chrome gives a finger within some 16 px of a button to that button.)
+    height = f"document.querySelector({json.dumps(self.row(mid) + ' .bubble')}).getBoundingClientRect().height"
+    before = c.eval(height)
+    x, y = self.board_point(c, self.row(mid) + ' .msg-body')
+    c.tap(x + c.eval(f"document.querySelector({json.dumps(self.row(mid) + ' .msg-body')}).offsetWidth") / 2 - 12, y)
+    time.sleep(0.3)
+    self.assertEqual(c.eval(height), before)
+    self.assertFalse(c.eval("!!document.querySelector('.ext-msg-menu')"))
+    self.thumb(c, mid, phone=True)
     c.wait_for(f"!!document.querySelector({json.dumps(self.row(mid) + ' .rx-pill.is-mine')})", timeout=4)
-    self.assertTrue(c.eval(f"document.querySelector({json.dumps(self.row(mid))}).classList.contains('is-tools')"))
-    # The menu under a repaint on the phone: still expanded, and Escape keeps the keyboard in the row.
-    self.board_click(c, self.row(mid) + ' .msg-tools .msg-more')
-    c.wait_for("!!document.querySelector('.ext-msg-menu [role=\"menuitem\"]')", timeout=3)
+    # The menu under a repaint on the phone: it stays, and Escape keeps the keyboard in the row.
+    self.menu(c, mid, phone=True)
     e_agent.call('PUT', f"/api/v1/messages/{mid}/reactions/%F0%9F%91%8D", {})
     c.wait_for(f"document.querySelector({json.dumps(self.row(mid) + ' .rx-pill .rx-count')})?.textContent === '2'", timeout=8)
-    self.assertEqual(c.eval(f"""(() => ({{ menu: !!document.querySelector('.ext-msg-menu'),
-      expanded: document.querySelector({json.dumps(self.row(mid) + ' .msg-more')}).getAttribute('aria-expanded') }}))()"""),
-                     {'menu': True, 'expanded': 'true'})
+    self.assertTrue(c.eval("!!document.querySelector('.ext-msg-menu')"))
     self.key(c, 'Escape', 27)
     c.wait_for("!document.querySelector('.ext-msg-menu')", timeout=3)
     self.assertTrue(c.eval(f"document.activeElement.closest('.msg') === document.querySelector({json.dumps(self.row(mid))})"))
-    self.board_click(c, self.row(mid) + ' .msg-body')
-    c.wait_for(f"!document.querySelector({json.dumps(self.row(mid))}).classList.contains('is-tools')", timeout=3)
     # ii. The composer fits the phone: one row, Send inside the screen, nothing scrolls sideways; the dark theme.
     geo = c.eval(f"""(() => {{
       const ta = document.querySelector({json.dumps(TA)}), send = document.querySelector('#ext-thread-view .composer-right .primary');

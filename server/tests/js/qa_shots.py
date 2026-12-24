@@ -324,30 +324,19 @@ CROSS = "__qa.plain().find((x) => x.textContent.includes('Cross-check: the CSP c
 
 
 def stage5e_desktop(c, outdir, sfx):
-  """Kimi's tail with its reaction pills, one message's quick actions (keyboard focus) and its menu."""
+  """Kimi's tail with its reaction pills, the emoji picker over it, and one message's menu."""
   shots = []
   _fresh_kimi(c)
   c.eval("__qa.bottom()")
-  c.eval(f"""(() => {{
-    const m = {CROSS};
-    if (window.matchMedia('(hover: none), (pointer: coarse)').matches && !m.classList.contains('is-tools')) {{
-      m.querySelector('.msg-body').click();
-    }}
-    m.querySelector('.rx-quick').focus({{ preventScroll: true }});
-    return true;
-  }})()""")
-  _ready(c, "getComputedStyle(document.activeElement.closest('.msg-tools')).opacity === '1'")
+  c.eval(f"{CROSS}.querySelector('.rx-add').click(), true")
+  _ready(c, "!!document.querySelector('.rx-picker')")
   shots.append(_shot(c, outdir, 'desktop-reactions' + sfx))
-  c.eval(f"{CROSS}.querySelector('.msg-more').click(), true")
+  c.eval("LyraReactions.closePicker(), true")
+  c.eval(f"{CROSS}.querySelector('.msg-body').dispatchEvent(new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true, clientX: 700, clientY: 400 }})), true")
   _ready(c, "!document.getElementById('msg-menu').hidden")
   shots.append(_shot(c, outdir, 'desktop-msg-menu' + sfx))
   c.eval("document.getElementById('msg-menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true")
   _ready(c, "document.getElementById('msg-menu').hidden")
-  c.eval(f"""(() => {{
-    const m = {CROSS};
-    if (m && m.classList.contains('is-tools')) m.querySelector('.msg-body').click();
-    return true;
-  }})()""")
   return shots
 
 
@@ -498,14 +487,13 @@ def mobile(c, base, outdir, theme):
   _ready(c, "document.querySelectorAll('#ts-results .ts-item').length === 2")
   shots.append(_shot(c, outdir, 'mobile-thread-search' + sfx))
   c.eval("document.getElementById('ts-close').click()")
-  # Stage 5E on the phone: the pills, and the quick actions a tap on a bubble shows.
+  # Stage 5E on the phone: the pills, and the emoji sheet React opens.
   _ready(c, "!!" + CROSS)
   c.eval("__qa.bottom()")
-  c.eval(f"{CROSS}.querySelector('.msg-body').click(), true")
-  _ready(c, "!!document.querySelector('#messages .msg.is-tools')")
-  time.sleep(0.2)                               # the fade-in
+  c.eval(f"{CROSS}.querySelector('.rx-add').click(), true")
+  _ready(c, "!!document.querySelector('.rx-picker.is-sheet')")
   shots.append(_shot(c, outdir, 'mobile-reactions' + sfx))
-  c.eval(f"{CROSS}.querySelector('.msg-body').click(), true")
+  c.eval("LyraReactions.closePicker(), true")
   # Stage 5G: the phone composer on one row, then with a soft keyboard as iOS Safari reports it (the
   # visual viewport shrinks to 360 px, the layout does not): header on screen, composer on the keyboard.
   c.eval("__qa.q('.conv-back') && __qa.q('.conv-back').click(); __qa.open('Dario')")

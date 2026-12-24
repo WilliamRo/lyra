@@ -7,7 +7,7 @@ window.LyraFavorites = function mountFavorites(options) {
     badge = byId('fav-count'), B = window.LyraBoard, key = B.favoriteKey;
   const filters = ['all', 'project', 'task', 'message'];
   const empty = {all:'Nothing starred yet.', project:'No starred projects yet. Star one from its card.',
-    task:'No starred tasks yet. Star one from its row.', message:'No starred messages yet. Star one from its actions row.'};
+    task:'No starred tasks yet. Star one from its row.', message:'No starred messages yet. Right-click or hold a message to star it.'};
   let active = new Set(), items = new Map(), pending = new Map(), undo = new Set();
   let filter = 'all', page = 1, reads = 0, session = 0, jumping = false;
   const element = (tag, cls, text) => {
@@ -32,8 +32,8 @@ window.LyraFavorites = function mountFavorites(options) {
     const tip = (on ? 'Unstar ' : 'Star ') + btn.dataset.favTitle;
     btn.dataset.tip = tip; btn.setAttribute('aria-label', tip);
   }
-  function button(type, id, title, bare) {
-    const btn = element('button','icon-btn fav-btn' + (bare ? '' : ' ctl-face is-icon')); btn.type = 'button';
+  function button(type, id, title) {
+    const btn = element('button','icon-btn fav-btn ctl-face is-icon'); btn.type = 'button';
     btn.dataset.favKey = key(type,id); btn.dataset.favTitle = title || type;
     btn.append(glyph()); paintButton(btn);
     btn.onclick = ev => { ev.stopPropagation(); toggle(type, id); };

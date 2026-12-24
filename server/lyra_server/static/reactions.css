@@ -1,84 +1,56 @@
 /* =============================================================================
-   reactions.css: message reaction pills and the bubble's quick actions (Stage 5E).
-   Pills exist only where reactions exist; the quick actions show on hover, on
-   keyboard focus inside the message, or after a tap on touch screens (.is-tools).
+   reactions.css: message reaction pills, the footer's React button and the message
+   menu's quick row (Task #451). The full picker is lazy: reaction-picker.css.
    ============================================================================= */
-.rx-row { display: flex; flex-wrap: wrap; gap: .3rem; margin-top: .35rem; }
+.rx-row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: .35rem; }
 .msg.mine .rx-row { justify-content: flex-end; }
-.rx-pill { display: inline-flex; align-items: center; gap: .3rem; min-height: 26px; padding: 0 .55rem; border-radius: var(--r-pill);
-  border: 1px solid var(--line-strong); background: var(--card); color: var(--muted); font-size: .78rem; font-weight: 600;
+.rx-pill { display: inline-flex; align-items: center; gap: 5px; min-height: 24px; padding: 0 8px; border-radius: var(--r-pill);
+  border: 1px solid var(--line-strong); background: var(--card); color: var(--muted); font-size: .75rem; font-weight: 500;
   line-height: 1; box-shadow: none; }
-.rx-pill:hover:not([aria-disabled="true"]) { background: var(--hover); color: var(--text); }
-.rx-pill[aria-pressed="true"] { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: var(--info-wash);
-  color: var(--accent); }
-.rx-pill[aria-pressed="true"]:hover:not([aria-disabled="true"]) { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.rx-pill:hover:not([aria-disabled="true"]) { background: var(--hover); border-color: var(--muted); color: var(--text); }
+.rx-pill[aria-pressed="true"] { border-color: color-mix(in srgb, var(--accent) 75%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--card)); color: var(--accent); }
+.rx-pill[aria-pressed="true"]:hover:not([aria-disabled="true"]) { background: color-mix(in srgb, var(--accent) 20%, var(--card)); }
+.rx-pill:active:not([aria-disabled="true"]) { transform: scale(.96); }
 .rx-pill[aria-disabled="true"] { cursor: default; }
-.rx-emoji { font-size: .95rem; line-height: 1; }
-/* The actions sit on the bubble's top edge, over the head row's empty right end, never over the text. */
-.msg-tools { position: absolute; top: -12px; right: .5rem; z-index: 1; display: flex; gap: 2px; padding: 2px; border-radius: 8px;
-  background: var(--raised); border: 1px solid var(--line); box-shadow: var(--shadow-1); opacity: 0; pointer-events: none;
-  transition: opacity .12s ease-out; }
-.msg:hover > .bubble > .msg-tools, .msg:focus-within > .bubble > .msg-tools, .msg.is-tools > .bubble > .msg-tools {
-  opacity: 1; pointer-events: auto; }
-.msg-tool { display: inline-grid; place-items: center; width: 28px; height: 28px; min-height: 0; padding: 0; border: 0;
-  border-radius: 6px; background: transparent; color: var(--muted); font-size: .95rem; line-height: 1; box-shadow: none; }
-.msg-tool:hover { background: var(--hover); color: var(--text); }
-.msg-tool[aria-pressed="true"] { background: var(--info-wash); color: var(--accent); }
-.msg-tool[aria-expanded="true"] { background: var(--hover); color: var(--text); }
-.ctx-emoji { width: 1.2rem; text-align: center; }
+.rx-emoji { font-size: .9rem; }
+.rx-pill > span { display: flex; align-items: center; height: 16px; line-height: 16px; }
+/* The React button is a square the height of Reply. */
+.msg-foot .rx-add { display: inline-grid; place-items: center; min-width: 28px; padding: 0; color: var(--muted); }
+.msg-foot .rx-add:is(:hover, [aria-expanded="true"]) { color: var(--text); }
+.msg-foot .rx-add[aria-expanded="true"] { background: var(--hover); --ctl-bg: var(--hover); }
+.msg-foot .rx-add[aria-busy="true"] { opacity: .5; }
+/* The picker did not load. */
+.rx-fail { display: inline-flex; align-items: center; gap: .3rem; font-size: .76rem; color: var(--bad); }
 /* Task #17: the message's ID, trailing its "Copy ID" item in the message menu. */
 .ctx-id { flex: none; color: var(--muted); font-size: .8rem; font-variant-numeric: tabular-nums; }
+.rx-strip { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); padding-bottom: .3rem; margin-bottom: .2rem;
+  border-bottom: 1px solid var(--line); }
+.ctx-menu .rx-strip button { display: grid; place-items: center; padding: 0; min-height: 34px; font-size: 1.15rem; line-height: 1; }
+.ctx-menu .rx-strip [aria-checked="true"] { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.ctx-menu .rx-strip button:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
+.rx-strip .rx-more { color: var(--muted); }
 
-/* An absolutely positioned toolbar adds nothing to its bubble's intrinsic width.
-   Reserve its actual button slots, end inset, gaps, and borders even on a one-letter reply. */
-@media (hover: hover) and (pointer: fine) {
-  .bubble:has(> .msg-tools) {
-    --action-slots: 2;
-    min-inline-size: calc(.5rem + var(--action-slots) * (28px + 2px) + 6px);
-  }
-  .bubble:has(> .msg-tools > :nth-child(3)) { --action-slots: 3; }
-}
-
-/* Touch and narrow screens: the same 44 px targets as every other control. A pill keeps a calm 32 px
-   look and gets its 44 px through an invisible hit area; the wider row gap keeps those areas apart. */
+/* Touch and narrow screens: a 28 px pill with a 44 px target; the row gap keeps those targets apart. */
 @media (pointer: coarse), (max-width: 959px) {
-  .rx-row { gap: .75rem .45rem; margin: .5rem 0 .45rem; }    /* clear of the footer's buttons below */
-  .rx-pill { position: relative; min-height: 32px; padding: 0 .65rem; }
-  .rx-pill::after { content: ""; position: absolute; inset: -7px -4px; }   /* padding box + 1 px border: 6 px out */
+  .rx-row { gap: 16px 6px; margin: .6rem 0 9px; }
+  .rx-pill { position: relative; min-height: 28px; min-width: 44px; justify-content: center; }
+  .rx-pill::after { content: ""; position: absolute; inset: -9px -4px; }
+  .msg-foot :is(.quiet, .rx-add) { min-width: 44px; }
+  /* The sender's name opens the message menu: a 44 px target between the buttons of the message above and what is below.
+     Any lower and it takes taps meant for a widget's More button (Task #406). */
+  .msg-sender-btn { position: relative; }
+  .msg-sender-btn::after { content: ""; position: absolute; inset: auto auto -5px -8px; width: max(100% + 16px, 44px); height: 44px; }
+  .msg-menu:has(.rx-strip) { width: min(324px, calc(100vw - 16px)); }
+  .ctx-menu .rx-strip button { min-height: 44px; font-size: 1.4rem; }
 }
-
-/* Touch screens: a tap opens the actions as a row at the foot of that bubble (nothing floats over the
-   text, and nothing takes room until the tap). */
-@media (hover: none), (pointer: coarse) {
-  .msg-tool { width: 44px; height: 44px; }
-  .msg-tools { position: static; display: none; width: max-content; margin: .35rem 0 0 auto; padding: 2px;
-    opacity: 1; pointer-events: auto; box-shadow: none; transition: none; }
-  .msg:not(.mine) > .bubble > .msg-tools { margin-left: 0; }
-  /* Task #34: keyboard focus only (on the row itself, ArrowUp from the composer, or a control inside it). A tap
-     focuses the link or chip under the finger, and a text field (a question card's input) counts as :focus-visible
-     even when a finger focused it; showing this in-flow row then grew a bubble between touchstart and click, so the
-     next tap landed on a bubble instead. Text-entry controls never open it. */
-  .msg.is-tools > .bubble > .msg-tools,
-  .msg:is(:focus-visible, :has(:focus-visible:not(input, textarea, select, [contenteditable]))) > .bubble > .msg-tools { display: flex; }
-}
+/* Phones: the footer's buttons get their whole 44 px box; the bubble's own padding absorbs part of it. */
 @media (width < 640px) {
-  .msg-tools { padding: 0; gap: 2px; }
-  .msg-tool { position: relative; width: var(--ctl-h-phone, 34px); min-width: var(--ctl-h-phone, 34px);
-    height: var(--ctl-h-phone, 34px); min-height: var(--ctl-h-phone, 34px); padding: 0; border-radius: 7px; }
+  .msg-foot:has(.quiet) { margin-bottom: -6px; }
+  .msg-foot .quiet.ctl-face { min-height: var(--ctl-hit); padding-block: 0; }
+  .msg-foot .rx-add { margin-left: -6px; }
 }
-@media (hover: none), (pointer: coarse) {
-  @media (width < 640px) {
-    .msg-tool::after { content: ""; position: absolute; inset: -5px 0; }
-  }
-}
-@media (hover: hover) and (pointer: fine) {
-  @media (width < 640px) {
-    .msg-tools { top: -14px; }
-    .bubble:has(> .msg-tools) {
-      min-inline-size: calc(.5rem + var(--action-slots) * (var(--ctl-h-phone, 34px) + 2px) + 2px);
-    }
-    .bubble:has(> .msg-tools) > .msg-head {
-      padding-inline-end: calc(var(--action-slots) * (var(--ctl-h-phone, 34px) + 2px) + .35rem);
-    }
-  }
+@media (width < 350px) {
+  .rx-strip { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .ctx-menu .rx-strip button:nth-child(6) { display: none; }
 }

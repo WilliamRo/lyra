@@ -3989,7 +3989,7 @@
     if (!lightboxDlg.open) lightboxDlg.showModal();
   }
 
-  // --- Task #335: reactions, quick actions and the message menu on joined-org messages ------------------------
+  // --- Task #335: reactions and the message menu on joined-org messages ---------------------------------------
   // The rules (grouping, the viewer's own reaction, one write in flight per emoji, reads ordered by when they
   // started) are LyraBoard's, as at home; rendering is LyraReactions'. Writes go to the remote org through the
   // worker; a write's answer is never shown as such: once it settles, one re-read of that message (the same one a
@@ -4086,43 +4086,48 @@
       onToggle: function (emoji) { toggleExtReaction(session, conv, m.id, emoji); } });
   }
 
-  function extRxTools(session, conv, m, ext) {
-    var LB = root.LyraBoard;
-    if (!root.LyraReactions || (m.sender && m.sender.kind === 'system')) return null;
-    var q = LB.QUICK_EMOJI;
-    return root.LyraReactions.tools({ canReact: extCanReact(session, conv, m), menu: !!LB.messageRef(m), emoji: q,
-      mine: LB.hasReacted(extShown(session, conv.id, m), rxViewer(session).id, q),
-      onQuick: function () { toggleExtReaction(session, conv, m.id, q); },
-      onMore: function (ev) { openExtMenu(ev, session, conv, m, ext); },
-      moreIcon: host && host.icon ? host.icon('more', 16) : null });
+  function extRow(mid) {
+    return root.document.querySelector('#ext-thread-view .msg[data-ext-msg-id="' + Number(mid) + '"]');
+  }
+
+  // Task #451: Home's full picker, on this chat's own reactions. It acts only while this thread and sign-in are on screen.
+  function openExtPicker(session, conv, m, anchor, at) {
+    var myAuthGen = authGen, gen = session.workerGen, mid = m.id;
+    root.LyraReactions.openPicker({ anchor: anchor, at: at, user: host.getViewerId(),
+      composer: root.document.querySelector('#ext-thread-view .ext-composer'),
+      row: function () { return extRow(mid); },
+      live: function () { return isMountedThread(session, conv.id) && isSessionCurrent(session, myAuthGen, gen); },
+      mine: function (e) {
+        return root.LyraBoard.hasReacted(extShown(session, conv.id, extMsg(session, conv.id, mid) || m), rxViewer(session).id, e);
+      },
+      onPick: function (e) { toggleExtReaction(session, conv, mid, e); },
+      back: function () { var row = extRow(mid); return (anchor && row && row.querySelector('.rx-add')) || row; } });
   }
 
   function extRxSig(session, conv, m) {
     return JSON.stringify([extShown(session, conv.id, m), extCanReact(session, conv, m)]);
   }
 
-  // Redraw one message's pills and actions in place (focus and scroll kept), in the mounted thread only.
+  // Redraw one message's pills in place (focus and scroll kept), in the mounted thread only.
   function paintExtReactions(session, convId, mid) {
     if (!isMountedThread(session, convId) || !root.LyraReactions) return;
     var conv = findOrgConv(session, convId);
-    var node = root.document.querySelector('#ext-thread-view .msg[data-ext-msg-id="' + Number(mid) + '"]');
+    var node = extRow(mid);
     var m = extMsg(session, convId, mid);
     var bubble = node && node.querySelector(':scope > .bubble');
     if (!bubble || !m || !conv) return;
     var ext = extMessageAdapter(session, conv, convMsgs.get(convKey(session.org.id, convId)) || {});
-    root.LyraReactions.paint(bubble, ext.rx(m), ext.tools(m));
+    root.LyraReactions.paint(bubble, ext.rx(m));
     node.dataset.rxSig = extRxSig(session, conv, m);
     rebindExtMenu(session, convId, mid, node);
     syncExtMenuScroll();
   }
 
-  // A repaint replaces the row's actions: an open menu for that message follows the new "..." button (still
-  // expanded) and, when the control it came from is gone, returns the keyboard to its replacement or the row.
+  // A repaint replaces the row's pills: when the control an open menu came from is gone, the menu returns the
+  // keyboard to its replacement or the row.
   function rebindExtMenu(session, convId, mid, node) {
     var menu = extMenu;
     if (!menu || menu.orgId !== session.org.id || menu.convId !== convId || Number(menu.mid) !== Number(mid)) return;
-    menu.more = node.querySelector('.msg-tools .msg-more');
-    if (menu.more) menu.more.setAttribute('aria-expanded', 'true');
     if (!menu.back || !menu.back.isConnected || !node.contains(menu.back)) {
       var b = null;
       if (menu.backAct) {
@@ -4238,6 +4243,7 @@
   }
 
   function closeExtMenu(restoreFocus) {
+    if (root.LyraReactions) root.LyraReactions.closePicker();   // a chat leaves the screen, or another menu opens
     var menu = extMenu;
     if (!menu) return;
     extMenu = null;
@@ -4246,7 +4252,6 @@
     root.removeEventListener('resize', menu.onResize);
     if (menu.scroller) menu.scroller.removeEventListener('scroll', menu.onScroll);
     if (menu.ro) menu.ro.disconnect();
-    if (menu.more) menu.more.setAttribute('aria-expanded', 'false');
     if (restoreFocus && menu.back && menu.back.isConnected) menu.back.focus({ preventScroll: true });
   }
 
@@ -4255,8 +4260,8 @@
     return el('span', { class: 'ctx-ico' + (active ? ' is-active' : ''), 'aria-hidden': 'true' }, svg);
   }
 
-  // The local message menu's items, look and keys: React (or remove), Reply, then Copy ID. Star and Pin are
-  // home-only, so they are left out; a read-only chat keeps Copy ID.
+  // The local message menu's items, look and keys: the quick emoji, Reply, Copy text on touch, then Copy ID.
+  // Star is home-only, so it is left out; a read-only chat keeps Copy ID.
   // selCtx (Task #353): the menu for text selected in this message, Home's: Copy, then Comment where it can.
   function openExtMenu(ev, session, conv, m, ext, selCtx) {
     ev.preventDefault();
@@ -4267,13 +4272,10 @@
     var myAuthGen = authGen;
     var gen = session.workerGen;
     var cur = extMsg(session, conv.id, m.id) || m;
-    var row = root.document.querySelector('#ext-thread-view .msg[data-ext-msg-id="' + Number(cur.id) + '"]');
+    var row = extRow(cur.id);
     var back = row && row.contains(root.document.activeElement) ? root.document.activeElement : row;
-    var backAct = null;
-    if (back && back !== row) {
-      if (back.closest('.msg-tools') && back.hasAttribute('data-act')) backAct = { sel: '.msg-tools [data-act]', attr: 'data-act', val: back.getAttribute('data-act') };
-      else if (back.hasAttribute('data-emoji')) backAct = { sel: '.rx-pill[data-emoji]', attr: 'data-emoji', val: back.getAttribute('data-emoji') };
-    }
+    var backAct = back && back !== row && back.hasAttribute('data-emoji')
+      ? { sel: '.rx-pill[data-emoji]', attr: 'data-emoji', val: back.getAttribute('data-emoji') } : null;
     // Every item re-checks that it is still the open menu, its thread is on screen and its session the same sign-in
     // (a held reference to an item of a closed menu acts on nothing).
     function live() {
@@ -4300,14 +4302,23 @@
       }
     }
     if (!selCtx && extCanReact(session, conv, cur)) {
-      var q = LB.QUICK_EMOJI;
-      var mine = LB.hasReacted(extShown(session, conv.id, cur), rxViewer(session).id, q);
-      item('react', extCtxIcon('react', mine), el('span', { class: 'ctx-label', text: mine ? 'Remove your ' + q : 'React with ' + q }),
-        function () { if (live()) { closeExtMenu(true); toggleExtReaction(session, conv, cur.id, q); } });
+      menu.append(root.LyraReactions.strip({ reactions: extShown(session, conv.id, cur), viewerId: rxViewer(session).id,
+        icon: host && host.icon ? host.icon('react', 17) : null,
+        onPick: function (e) { if (live()) { closeExtMenu(true); toggleExtReaction(session, conv, cur.id, e); } },
+        onMore: function () {
+          if (!live()) return;
+          var at = menu.getBoundingClientRect();
+          closeExtMenu(false);
+          openExtPicker(session, conv, cur, null, at);
+        } }));
     }
     if (!selCtx && ext && ext.canReply && ext.canReply(cur)) {
       item('reply', extCtxIcon('reply'), el('span', { class: 'ctx-label', text: 'Reply' }),
         function () { if (live()) { closeExtMenu(false); ext.onReply(cur); } });
+    }
+    if (!selCtx && cur.body && root.matchMedia('(hover: none), (pointer: coarse)').matches) {
+      item('copy-text', extCtxIcon('copy'), el('span', { class: 'ctx-label', text: 'Copy text' }),
+        function () { if (live()) { closeExtMenu(true); if (host && host.copyText) host.copyText(cur.body); } });
     }
     // Task #352: Home's Pin item where this org lets the guest pin, and @mention for a person in this chat.
     var pinSt = ensureConvState(convKey(session.org.id, conv.id));
@@ -4361,21 +4372,19 @@
     if (!menu.firstChild) return;
     menu.append(status);
     root.document.body.append(menu);
-    var more = row ? row.querySelector('.msg-more') : null;
-    if (more) more.setAttribute('aria-expanded', 'true');
     var anchor = ev.currentTarget && ev.currentTarget.getBoundingClientRect ? ev.currentTarget : (row || ev.target);
     var r = anchor.getBoundingClientRect();
     var fromKeys = ev.type === 'keydown' || ev.type === 'click' || !ev.clientX;
-    var x = fromKeys ? (ev.type === 'click' ? r.right - menu.offsetWidth : r.left + 24) : ev.clientX;
+    var x = fromKeys ? r.left + (ev.type === 'click' ? 0 : 24) : ev.clientX;
     var y = fromKeys ? (ev.type === 'click' ? r.bottom + 4 : r.top + 24) : ev.clientY;
     menu.style.left = Math.max(8, Math.min(x, root.innerWidth - menu.offsetWidth - 8)) + 'px';
     menu.style.top = Math.max(8, Math.min(y, root.innerHeight - menu.offsetHeight - 8)) + 'px';
     var scroller = root.document.querySelector('#ext-thread-view .ext-thread-scroll');
     var box = root.document.getElementById('ext-thread-view');
     extMenu = {
-      el: menu, back: back, backAct: backAct, more: more, scroller: scroller,
+      el: menu, back: back, backAct: backAct, scroller: scroller,
       orgId: session.org.id, convId: conv.id, mid: cur.id,
-      onOutside: function (e) { if (!menu.contains(e.target) && !(e.target.closest && e.target.closest('.msg-more'))) closeExtMenu(false); },
+      onOutside: function (e) { if (!menu.contains(e.target)) closeExtMenu(false); },
       onResize: function () { closeExtMenu(false); },
       scrollTop: scroller ? scroller.scrollTop : 0, scrollLeft: scroller ? scroller.scrollLeft : 0,
       // The browser can deliver a scroll from before this menu opened, or from a repaint (synced above).
@@ -4393,7 +4402,8 @@
     if (scroller) scroller.addEventListener('scroll', extMenu.onScroll, { passive: true });
     if (extMenu.ro) extMenu.ro.observe(box);
     menu.addEventListener('keydown', function (e) {
-      var items = Array.from(menu.querySelectorAll('[role="menuitem"]:not(:disabled)'));
+      // The quick emoji are one stop for Up and Down, as on Home; Left and Right move inside them.
+      var items = Array.from(menu.querySelectorAll('.rx-strip [tabindex="0"], [role="menuitem"]:not(:disabled, .rx-more)'));
       var i = items.indexOf(root.document.activeElement);
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeExtMenu(true); }
       else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -4406,7 +4416,7 @@
         e.preventDefault();
       }
     });
-    menu.querySelector('[role="menuitem"]').focus();
+    menu.querySelector('[role^="menuitem"]').focus();
   }
 
   // Message rows: Enter, Space or the menu keys open the menu; arrows walk the rows and their controls; past the
@@ -4626,9 +4636,10 @@
       },
       jump: st.jump,
     };
-    // Task #335: the local reaction row, hover actions, message menu and row keys.
+    // Task #335: the local reaction row, React button (Task #451), message menu and row keys.
     adapter.rx = function (m) { return extRxRow(session, conv, m); };
-    adapter.tools = function (m) { return extRxTools(session, conv, m, adapter); };
+    adapter.canReact = function (m) { return extCanReact(session, conv, m); };
+    adapter.openPicker = function (m, anchor) { openExtPicker(session, conv, m, anchor); };
     adapter.menu = function (ev, m) {
       var sel = root.getSelection && root.getSelection();
       if (sel && !sel.isCollapsed) {
@@ -4731,9 +4742,8 @@
       } else if (node.dataset.rxSig !== rxSig) {
         node.dataset.rxSig = rxSig;
         var bub = node.querySelector(':scope > .bubble');
-        if (bub && root.LyraReactions) root.LyraReactions.paint(bub, ext.rx(m), ext.tools(m));
+        if (bub && root.LyraReactions) root.LyraReactions.paint(bub, ext.rx(m));
       }
-      if (st && st.tapped === key) node.classList.add('is-tools');
       ordered.push(node);
     }
     // Reconcile DOM children incrementally without recreating existing nodes.
@@ -6108,7 +6118,7 @@
     menu.style.top = Math.max(8, Math.min(y, root.innerHeight - menu.offsetHeight - 8)) + 'px';
     var back = ev.currentTarget && ev.currentTarget.focus ? ev.currentTarget : null;
     extMenu = {
-      el: menu, back: back, more: null, scroller: null, orgId: session.org.id,   // revoking the org closes it (dropExtRx)
+      el: menu, back: back, scroller: null, orgId: session.org.id,   // revoking the org closes it (dropExtRx)
       onOutside: function (e) { if (!menu.contains(e.target)) closeExtMenu(false); },
       onResize: function () { closeExtMenu(false); },
       ro: null,
@@ -6198,20 +6208,6 @@
           })
         );
         var msgList = el('div', { class: 'ext-msg-list' });
-        // Touch screens have no hover: a tap on a bubble (not a link, button or field) shows its actions (Task #335).
-        msgList.addEventListener('click', function (ev) {
-          // A control that re-painted its own row (a reaction) is detached by now: that tap changes nothing here.
-          if (!root.matchMedia('(hover: none), (pointer: coarse)').matches || !ev.target.isConnected) return;
-          var node = ev.target.closest('.msg[data-ext-msg-id]');
-          var interactive = ev.target.closest('a, button, input, textarea, select, summary, img, [role="button"]');
-          Array.from(msgList.querySelectorAll('.msg.is-tools')).forEach(function (open) { if (open !== node) open.classList.remove('is-tools'); });
-          var tapSt = ensureConvState(key);
-          tapSt.tapped = node && node.classList.contains('is-tools') ? node.dataset.extMsgId : null;
-          if (!node || interactive || !node.querySelector('.msg-tools')) return;
-          var sel = root.getSelection && root.getSelection();
-          if (sel && !sel.isCollapsed) return;
-          tapSt.tapped = node.classList.toggle('is-tools') ? node.dataset.extMsgId : null;
-        });
         var newPill = el('button', {
           type: 'button',
           class: 'ext-new-pill ctl-face',
