@@ -350,7 +350,7 @@ class Task258A1E2ETests(unittest.TestCase):
     return true; })()"""
 
   def open_storage(self, chrome):
-    chrome.eval("window.confirm = () => true; document.querySelector('[data-tab=\"senate\"]').click(), true")
+    chrome.eval("document.querySelector('[data-tab=\"senate\"]').click(), true")
     chrome.wait_for("!!document.querySelector('#storage .storage-head') && !!window.LyraSenate && !!document.querySelector('#gov-nav .gov-link[data-section=\"storage-title\"]')", timeout=10)
     chrome.eval("document.querySelector('#gov-nav .gov-link[data-section=\"storage-title\"]').click(), true")
     chrome.wait_for("document.querySelector('#storage')?.getClientRects().length > 0", timeout=5)
@@ -377,6 +377,7 @@ class Task258A1E2ETests(unittest.TestCase):
     # 1. Running (real request held): spinner, every cleanup button disabled, aria-busy, no dismiss yet.
     release = self.proxy.qa.hold_next('/api/v1/admin/cleanup', method='POST')
     _click(c, '[data-cleanup="all"]')
+    c.answer('Run full cleanup')
     c.wait_for("!!document.querySelector('#cleanup-card.is-run')", timeout=6)
     card = c.eval(self.CARD)
     self.assertEqual((card['role'], card['busy'], card['title']), ('status', 'true', 'Running full cleanup…'), card)
@@ -415,6 +416,7 @@ class Task258A1E2ETests(unittest.TestCase):
 
     # 3. Already clean (real server): names what was checked.
     _click(c, '[data-cleanup="prune_backups"]')
+    c.answer('Prune backups')
     c.wait_for("!!document.querySelector('#cleanup-card.is-clean')", timeout=8)
     card = c.eval(self.CARD)
     self.assertEqual((card['role'], card['title'], card['sub']),
@@ -435,6 +437,7 @@ class Task258A1E2ETests(unittest.TestCase):
     c.eval("""window.__stub = async () => ({ cleaned: __cleaned({ events_deleted: 35731, wal_checkpointed: true }),
       storage: await __grow() }); true""")
     _click(c, '[data-cleanup="all"]')
+    c.answer('Run full cleanup')
     c.wait_for("document.querySelector('#cleanup-card.is-ok')?.querySelector('.cleanup-title')?.textContent.startsWith('Deleted')", timeout=8)
     card = c.eval(self.CARD)
     self.assertEqual(card['title'], 'Deleted 35,731 old events', card)
@@ -446,6 +449,7 @@ class Task258A1E2ETests(unittest.TestCase):
 
     c.eval("""window.__stub = async () => ({ cleaned: __cleaned({ wal_checkpointed: true }), storage: await __grow() }); true""")
     _click(c, '[data-cleanup="all"]')
+    c.answer('Run full cleanup')
     c.wait_for("!!document.querySelector('#cleanup-card.is-clean')", timeout=8)
     card = c.eval(self.CARD)
     self.assertEqual(card['sub'], 'No orphaned uploads, no events older than 7 days and no backups beyond the newest 5. '
@@ -455,6 +459,7 @@ class Task258A1E2ETests(unittest.TestCase):
     c.eval("""window.__stub = async () => ({ cleaned: __cleaned({ backups_removed: 8 }),
       storage: await __shrink(() => ({ backups_bytes: 0 })) }); true""")
     _click(c, '[data-cleanup="prune_backups"]')
+    c.answer('Prune backups')
     c.wait_for("document.querySelector('#cleanup-card.is-ok')?.querySelector('.cleanup-title')?.textContent === 'Removed 8 old backups'", timeout=8)
     card = c.eval(self.CARD)
     self.assertRegex(card['sub'], r'^Backup pruning finished just now\. Freed .+\. Storage went from .+ to 1 B\.$')
@@ -465,6 +470,7 @@ class Task258A1E2ETests(unittest.TestCase):
     msg = 'Pruning old backups failed: the backups folder is read-only. Nothing else was changed.'
     c.eval(f"window.__calls = []; window.__stub = async () => new Error({json.dumps(msg)}); true")
     _click(c, '[data-cleanup="prune_backups"]')
+    c.answer('Prune backups')
     c.wait_for("!!document.querySelector('#cleanup-card.is-bad')", timeout=8)
     card = c.eval(self.CARD)
     self.assertEqual((card['role'], card['title'], card['sub'], card['retry'], card['x']),
@@ -491,6 +497,7 @@ class Task258A1E2ETests(unittest.TestCase):
         storage: Object.assign({}, r.storage, { total_bytes: Math.round(r.storage.total_bytes / 2),
           backups_bytes: Math.round(r.storage.backups_bytes / 4) }) }; }; true""")
     _click(cm, '[data-cleanup="all"]')
+    cm.answer('Run full cleanup')
     cm.wait_for("!!document.querySelector('#cleanup-card.is-ok')", timeout=8)
     cm.eval("document.getElementById('cleanup-card').scrollIntoView({ block: 'center', behavior: 'instant' }), true")
     for theme in ('dark', 'light'):

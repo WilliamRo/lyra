@@ -831,6 +831,17 @@ class Chrome:
     self.wait_for(f'((s) => s.open && s.visible && !s.blocked)({state})',
                   timeout=max(0, deadline - time.monotonic()), diagnose=state)
 
+  def answer(self, button, timeout=8):
+    """Press this button of the question or error notice on show (alert-dialog.js). Returns the words above it."""
+    found = ("[...document.querySelectorAll('dialog.alert-dialog[open] button')].find((b) => b.textContent === %s)"
+             % json.dumps(button))
+    self.wait_for('!!' + found, timeout=timeout)
+    return self.eval("""(() => {
+      const b = %s, words = [...b.closest('dialog').querySelectorAll('h2, p')].map((n) => n.textContent).join(' ');
+      b.click();
+      return words;
+    })()""" % found)
+
   def tap(self, x, y):
     if os.name == 'nt' or sys.platform.startswith('linux'):
       # Headless Chrome on Windows and Linux (--headless=new) can emit touch/pointer events

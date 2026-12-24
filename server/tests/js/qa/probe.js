@@ -5,7 +5,6 @@
   const R = { results: [], errors: [], layout: '', overflow: [] };
   window.addEventListener('error', (e) => R.errors.push(String(e.message || e)));
   window.addEventListener('unhandledrejection', (e) => R.errors.push('unhandled: ' + String((e.reason && e.reason.message) || e.reason)));
-  window.confirm = () => true;          // cleanup and cancel confirmations
   const q = (s, r) => (r || document).querySelector(s);
   const qa = (s, r) => Array.from((r || document).querySelectorAll(s));
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -17,6 +16,8 @@
     }
     throw new Error('timed out waiting for ' + (label || 'condition'));
   }
+  // The last button of the question on show (alert-dialog.js) is its yes.
+  const answerYes = async () => (await until(() => q('.alert-dialog[open] .sheet-actions button:last-child'), 2000, 'a question')).click();
   function ok(v, msg) { if (!v) throw new Error(msg || 'assertion failed'); }
   async function step(name, fn) {
     try { await fn(); R.results.push({ name, ok: true }); }
@@ -2799,6 +2800,7 @@
       const retryBtn = await until(() => qa('#messages .receipt[data-kind="unconfirmed"] .rc-btn').find((b) => b.textContent === 'Retry'), 4000, 'Retry button');
       const msg = retryBtn.closest('.msg').dataset.msgId;
       retryBtn.click();
+      await answerYes();
       await until(() => q(`#messages .msg[data-msg-id="${msg}"] .receipt[data-kind="server"]`), 4000, 're-queued');
       ok(q(`#messages .msg[data-msg-id="${msg}"] .pill`).textContent === 'retried', 'retried pill');
       const claimed = await hook('claim?handle=echo&ack=delivered');
@@ -2971,6 +2973,7 @@
       const walTitle = q('#cleanup-card .cleanup-title').textContent;
       ok(walTitle === 'Compacted the WAL' || walTitle === 'Already clean', 'WAL card ' + walTitle);
       qa('[data-cleanup]').find((b) => b.dataset.cleanup === 'all').click();
+      await answerYes();
       await until(() => settled('all'), 4000, 'full cleanup');
       ok(q('#cleanup-card').getAttribute('role') === 'status', 'full cleanup card role ' + q('#cleanup-card').getAttribute('role'));
       ok(!qa('[data-cleanup]').some((b) => b.disabled), 'cleanup buttons enabled again');

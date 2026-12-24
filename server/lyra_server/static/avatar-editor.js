@@ -585,7 +585,7 @@ async function submitHostAlias(host, name) {
     schedule({ board: true });
     return true;
   } catch (e) {
-    if ($('host-dialog').open) $('host-error').textContent = e.message; else window.alert(e.message);
+    if ($('host-dialog').open) $('host-error').textContent = e.message; else alertDialog('host', e);
     return false;
   }
 }

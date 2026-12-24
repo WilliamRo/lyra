@@ -612,11 +612,11 @@ class Task321BatchB1E2E(unittest.TestCase):
           c.wait_for("document.querySelectorAll('.guest-list .guest-card').length === 1", timeout=6)
           self.board_click(c, '.guest-list .guest-card .guest-row-toggle')
           c.wait_for("!!document.querySelector('.guest-list .guest-card .guest-panel .guest-disable')", timeout=6)
-          c.eval("window.__origConfirm321 = window.confirm; window.confirm = () => true;")
           self.board_click(c, '.guest-list .guest-card .guest-disable')
+          c.answer('Disable guest')
           c.wait_for("document.querySelector('#guest-admin-content .guest-active-pill')?.textContent === '11 active'", timeout=6)
           owner.call('POST', f'/api/v1/admin/guests/{guest_ids[-2][0]}/enable', {})
-          c.eval("window.confirm = window.__origConfirm321; const s = document.querySelector('.guest-search'); s.value = ''; s.dispatchEvent(new Event('input', {bubbles: true}));")
+          c.eval("const s = document.querySelector('.guest-search'); s.value = ''; s.dispatchEvent(new Event('input', {bubbles: true}));")
           c.wait_for("document.querySelectorAll('.guest-list .guest-card').length === 10", timeout=6)
           if c.eval(f"!!document.querySelector('{sel1} .guest-panel')?.hidden"):
             self.board_click(c, sel1 + ' .guest-row-toggle')

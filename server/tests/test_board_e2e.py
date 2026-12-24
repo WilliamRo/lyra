@@ -588,11 +588,11 @@ class WiredBoardTests(unittest.TestCase):
     c.eval("document.querySelector('.msg.local .is-send_failed .rc-btn').click()")
     c.wait_for("!!action('Remove missing files')")
     self.assertTrue(c.eval('attempts[0].client_msg_id === attempts[1].client_msg_id'))
-    c.eval("""window.confirm = text => { window.question = text; return false; };
-              action('Remove missing files').click()""")
-    self.assertIn('first.txt', c.eval('window.question'))
+    c.eval("action('Remove missing files').click()")
+    self.assertIn('first.txt', c.answer('Cancel'))
     self.assertEqual(c.eval('draftIds()'), ids)
-    c.eval("window.confirm = () => true; action('Remove missing files').click()")
+    c.eval("action('Remove missing files').click()")
+    c.answer('Remove')
     self.assertEqual(c.eval('attempts.length'), 2)
     self.assert_recovered_reply(c, mid, ids[1:])
 
@@ -1517,19 +1517,20 @@ class WiredBoardTests(unittest.TestCase):
               document.getElementById('themeToggle').click();
             window.box = () => document.querySelector('[aria-label="Context for Dario"]');
             window.action = name => box().querySelector('[data-act="' + name + '"]');
-            window.confirm = msg => {{ window.question = msg; return false; }};
             true""")
           c.wait_for("box()?.previousElementSibling?.getAttribute('aria-label') === 'Model and effort for Dario'")
           self.assertIn('Auto at 65%', c.eval("box().textContent"))
           c.eval("action('compact').click()")
-          self.assertEqual(c.eval("window.question"), "Compact Dario's context? After the current turn, "
+          self.assertEqual(c.answer('Cancel'), "Compact Dario's context? After the current turn, "
                            "the conversation so far is replaced by a summary. This can't be undone.")
           self.assertIsNone(a.call('GET', '/api/v1/me')['compact_control']['request'])
-          c.eval("window.confirm = () => true; action('compact').click()")
+          c.eval("action('compact').click()")
+          c.answer('Compact')
           c.wait_for("box().querySelector('[role=status]')?.textContent === 'After this turn' && action('compact').disabled")
           c.eval("action('compact-cancel').click()")
           c.wait_for("!action('compact').disabled && !action('compact-cancel') && !box().querySelector('[role=status]')")
           c.eval("action('compact').click()")
+          c.answer('Compact')
           c.wait_for("!!action('compact-cancel')")
           rid = a.call('GET', '/api/v1/me')['compact_control']['request']['request_id']
           ack(rid, 'applying', before_pct=86)
@@ -3366,7 +3367,6 @@ class WiredBoardTests(unittest.TestCase):
             c.wait_for("!!document.querySelector('#roster .agent')")
             self.board_click(c, '[data-tab=guests]')
             c.wait_for("document.querySelector('[data-guest-status=\"disabled\"]')?.textContent === 'Disabled (2)'")
-            c.eval("window.confirm=()=>true")
             def capture(state):
               c.eval("document.querySelector('.guest-accounts').scrollIntoView({block:'start',behavior:'instant'})")
               self.assertTrue(c.eval('document.documentElement.scrollWidth <= innerWidth+1'))
@@ -3394,6 +3394,7 @@ class WiredBoardTests(unittest.TestCase):
             self.board_click(c, row('bob') + ' .guest-row-toggle')
             c.wait_for(f"!!document.querySelector('{row('bob')} .guest-disable')")
             self.board_click(c, row('bob') + ' .guest-disable')
+            c.answer('Disable guest')
             c.wait_for("document.querySelector('[data-guest-status=\"disabled\"]')?.textContent === 'Disabled (3)' && document.activeElement.dataset.guestStatus === 'disabled'")
             self.assertEqual(c.eval("document.querySelector('#guest-admin-status').textContent"),
                              'bob disabled. Switch to Disabled to view or re-enable.')
@@ -3410,6 +3411,7 @@ class WiredBoardTests(unittest.TestCase):
               self.board_click(c, row(name) + ' .guest-row-toggle')
               c.wait_for(f"!!document.querySelector('{row(name)} .guest-disable')")
               self.board_click(c, row(name) + ' .guest-disable')
+              c.answer('Disable guest')
               c.wait_for(f"!document.querySelector('{row(name)}')")
             c.wait_for("document.querySelector('.guest-empty')?.textContent.includes('No active guest accounts.')")
             capture('empty')
@@ -3455,11 +3457,11 @@ class WiredBoardTests(unittest.TestCase):
     self.board_click(watching, '#guest-admin-content .guest-invite-toggle')
     watching.wait_for("!!document.querySelector('.guest-fields input')")
     watching.eval("const name=document.querySelector('.guest-fields input'); name.focus(); name.value='Unsent invitation'")
-    acting.eval('window.confirm=()=>true')
     pid = people['bob'][1]['principal_id']
     self.board_click(acting, f'[data-guest-id="{pid}"] .guest-row-toggle')
     acting.wait_for(f"!!document.querySelector('[data-guest-id=\"{pid}\"] .guest-disable')")
     self.board_click(acting, f'[data-guest-id="{pid}"] .guest-disable')
+    acting.answer('Disable guest')
     watching.wait_for("document.querySelector('[data-guest-status=\"disabled\"]')?.textContent === 'Disabled (2)'", timeout=10)
     self.assertEqual(watching.eval("document.activeElement.value"), 'Unsent invitation')
     self.assertEqual(watching.eval("document.querySelector('#guest-admin-status').textContent"), '')
@@ -3497,8 +3499,8 @@ class WiredBoardTests(unittest.TestCase):
     row=f'[data-invite-id="{invite["invite_id"]}"]'
     c.wait_for(f"!!document.querySelector('{row}')")
     self.assertIn('1 task',c.eval(f"document.querySelector('{row}').textContent"))
-    c.eval("window.confirm=()=>true")
     self.board_click(c,row+' button.danger')
+    c.answer('Cancel invite')
     c.wait_for(f"!document.querySelector('{row}')")
     account=f'[data-guest-id="{fixture["people"]["bob"][1]["principal_id"]}"]'
     self.board_click(c,account+' .guest-row-toggle')
@@ -3533,6 +3535,7 @@ class WiredBoardTests(unittest.TestCase):
     self.board_click(c,'.code-card button')
     self.assertIn('/guest#reset',c.eval('navigator.clipboard.readText()'))
     self.board_click(c,account+' button.danger')
+    c.answer('Disable guest')
     g.wait_for("!document.querySelector('#login').hidden && document.querySelector('#login-error').textContent.includes('Your guest access ended.')", timeout=8)
     c.wait_for(f"!document.querySelector('{account}')")
     self.assertTrue(c.eval("document.documentElement.scrollWidth<=innerWidth+1"))
@@ -6995,7 +6998,6 @@ class WiredBoardTests(unittest.TestCase):
     chrome.wait_for("document.querySelectorAll('#senators .senator-row').length >= 1"
                     " && document.querySelectorAll('#gov-nav .gov-link').length >= 7"
                     " && !!document.querySelector('#role-charter-panel .nb-add-btn')", timeout=20)
-    chrome.eval("window.confirm = () => true, true")
 
   def test_visible_senate_refreshes_expired_storage_when_the_board_updates(self):
     chrome = Chrome().open_page(1440, 900)
@@ -7077,8 +7079,8 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(self.ax(chrome, f"#senate-status .consul-seat[data-consul-id=\"{kimi}\"] .consul-dismiss"),
                        (False, 'Dismiss Kimi as Consul'))
       # ii. Dismiss Kimi from her own seat: Gem stays; Kimi keeps Senator standing; Appoint opens again.
-      chrome.eval("window.confirm = () => true, true")
       chrome.eval(f"document.querySelector('#senate-status .consul-seat[data-consul-id=\"{kimi}\"] .consul-dismiss').click(), true")
+      chrome.answer('Dismiss')
       chrome.wait_for(f"JSON.stringify({seats}) === '[{gem}]'", timeout=8)
       chrome.wait_for(f"!!document.querySelector('#senators .senator-row[data-senator-id=\"{kimi}\"] button.danger')", timeout=8)
       self.assertFalse(chrome.eval("document.querySelector('#senate-form button[type=\"submit\"]').disabled"))
@@ -7127,6 +7129,7 @@ class WiredBoardTests(unittest.TestCase):
       self.assertEqual(chrome.eval("document.querySelectorAll('#roster .avatar-role.is-consul').length"), 1, 'gold stays the Consul\'s')
       # Remove Kimi (after the confirmation): gone from the block and the roster.
       chrome.eval(f"document.querySelector('#senators .senator-row[data-senator-id=\"{kimi}\"] button.danger').click(), true")
+      chrome.answer('Remove')
       chrome.wait_for(f"!document.querySelector('#senators .senator-row[data-senator-id=\"{kimi}\"]')"
                       f" && !document.querySelector('#roster .agent[data-agent-id=\"{kimi}\"] .avatar-role.is-senator')", timeout=5)
       self.assertNotIn(kimi, [x['id'] for x in self.board.owner.call('GET', '/api/v1/senate')['senators']])
@@ -7164,7 +7167,6 @@ class WiredBoardTests(unittest.TestCase):
     try:
       self.open_governance(chrome)
       chrome.wait_for("!!document.querySelector('.senate-count.is-consul') && !!document.getElementById('seat-add')", timeout=8)
-      chrome.eval("window.confirm = () => false, true")
       # §11: the seat popover is built from an inert template, once.
       self.assertTrue(chrome.eval("!!document.getElementById('seat-pop-tpl').content.querySelector('#senate-form')"
                                   " && document.querySelectorAll('#senate-form').length === 1"))

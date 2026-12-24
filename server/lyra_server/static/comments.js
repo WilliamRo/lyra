@@ -2422,9 +2422,10 @@
       }
     }
 
-    function cancelCreate() {
-      if (pending?.body?.trim() && !root.confirm('Discard this unsent comment?')) return;
-      if (pending) drafts.delete(pending.key);
+    async function cancelCreate() {
+      const draft = pending;
+      if (draft?.body?.trim() && (!await root.confirmDialog('discard-comment') || pending !== draft)) return;
+      if (draft) drafts.delete(draft.key);
       hideWindow();
     }
 
@@ -3019,6 +3020,8 @@
   };
 
   root.LyraComments = api;
+  // Fetched ahead, so that a question opens at once. In this file's own bundle it would hold comments back.
+  root.LyraLazy?.load('alert-dialog').catch(() => {});
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api;
   }

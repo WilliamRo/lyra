@@ -1432,7 +1432,7 @@
 
   async function dismissConsul(c, multi) {
     $('senate-error').textContent = '';
-    if (!window.confirm(`Dismiss ${c.display_name} as Consul? They keep Senator standing.`)) return;
+    if (!await confirmDialog('dismiss-consul', c)) return;
     try {
       await api('DELETE', multi ? `/api/v1/senate/consuls/${c.id}` : '/api/v1/senate/consul');
       $('senate-status').focus({ preventScroll: true });
@@ -1548,7 +1548,7 @@
 
   async function removeSenator(a) {
     $('senator-error').textContent = '';
-    if (!window.confirm(`Remove Senator standing from ${a.display_name}? They keep their conversations but lose read access to the others.`)) return;
+    if (!await confirmDialog('remove-senator', a)) return;
     try { applySenators(await api('DELETE', `/api/v1/senate/senators/${a.id}`)); }
     catch (e) { $('senator-error').textContent = senateError(e); }
   }
@@ -2039,7 +2039,7 @@
   }
 
   async function cancelInvite(i) {
-    if (!window.confirm('Cancel this invite? The code will stop working.')) return;
+    if (!await confirmDialog('cancel-invite', { id: i.id, display_name: i.display_name || i.handle })) return;
     try { await api('DELETE', `/api/v1/admin/invites/${i.id}`); schedule({ board: true }); }
     catch (e) { $('admin-error').textContent = e.message; }
   }
@@ -2098,11 +2098,7 @@
     box.append(h('p', { class: 'muted note', 'data-tip': st.data_dir, text: `Data directory: ${st.data_dir}` }));
   }
 
-  const CLEANUP_CONFIRM = {
-    prune_events: 'Delete server events older than 7 days? Live clients that are far behind will do a full reload.',
-    prune_backups: 'Delete all but the 5 newest backups?',
-    all: 'Run every cleanup step: remove orphaned uploads, prune events older than 7 days, keep the 5 newest backups and compact the WAL?',
-  };
+  const CLEANUP_CONFIRM = ['prune_events', 'prune_backups', 'all'];
 
   // --- Task #258 R6: one cleanup card under the buttons, built from the storage shown before the run, r.storage and
   //     r.cleaned (no backend change). It stays until dismissed or the next run.
@@ -2362,9 +2358,9 @@
         schedule({ board: true });
       } catch (e) { $('admin-error').textContent = e.message; }
     });
-    document.querySelectorAll('[data-cleanup]').forEach((b) => b.addEventListener('click', () => {
+    document.querySelectorAll('[data-cleanup]').forEach((b) => b.addEventListener('click', async () => {
       const action = b.dataset.cleanup;
-      if (CLEANUP_CONFIRM[action] && !window.confirm(CLEANUP_CONFIRM[action])) return;
+      if (CLEANUP_CONFIRM.includes(action) && !await confirmDialog(action)) return;
       runCleanup(action, b);
     }));
   }

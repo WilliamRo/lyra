@@ -78,3 +78,6 @@
   top: auto; color: var(--text); overflow: visible;
 }
 @media (width > 640px) { #toasts.float-overlay { left: auto; } }
+
+/* Questions and error notices (alert-dialog.js): the shared dialog.sheet frame, narrower for one or two sentences. */
+dialog.alert-dialog { max-width: 420px; overflow-wrap: anywhere; }

@@ -1917,8 +1917,8 @@ window.LyraGuestAdmin = (() => {
         const expDays = Math.max(1, Math.ceil((item.expires_at * 1000 - Date.now()) / 86400000));
         const expiry = el('td', 'in ' + plural(expDays, 'day'), 'num');
         expiry.dataset.tip = new Date(item.expires_at * 1000).toLocaleString();
-        const cancel = button('Cancel', 'danger', () => {
-          if (window.confirm('Cancel this invite? The code will stop working.')) {
+        const cancel = button('Cancel', 'danger', async () => {
+          if (await confirmDialog('cancel-invite', { id: item.invite_id, display_name: item.label })) {
             mutateGuest(cancel, 'DELETE', '/invites/' + item.invite_id, undefined, 'Invitation cancelled.', {
               errorScope: openWrap,
             });
@@ -2480,8 +2480,8 @@ window.LyraGuestAdmin = (() => {
         msgBtn.dataset.act = 'message-guest';
         foot.append(msgBtn);
       }
-      const disableBtn = button('Disable guest', 'danger guest-disable', () => {
-        if (window.confirm(`Disable ${g.username}? Their guest sessions will end.`)) {
+      const disableBtn = button('Disable guest', 'danger guest-disable', async () => {
+        if (await confirmDialog('disable-guest', g.username)) {
           clearGuestReveal(id, true);
           mutateGuest(disableBtn, 'DELETE', `/${id}`, undefined,
             `${g.username} disabled. Switch to Disabled to view or re-enable.`, {

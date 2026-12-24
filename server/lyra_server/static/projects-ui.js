@@ -835,7 +835,7 @@ function taskConflictMessage(e) {
 
 async function patchTask(t, data) {
   try { await api('PATCH', `/api/v1/tasks/${t.id}`, Object.assign({ expected_version: t.version }, data)); }
-  catch (e) { window.alert(taskConflictMessage(e)); }
+  catch (e) { alertDialog('task', { message: taskConflictMessage(e) }, t.title); }
   schedule({ board: true });
 }
 

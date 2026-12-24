@@ -532,7 +532,7 @@ $('server-form').addEventListener('submit', async (ev) => {
 });
 
 async function deleteServer(n) {
-  if (!window.confirm(`Delete ${n.name}? It leaves the map and the list.`)) return;
+  if (!await confirmDialog('delete-server', { id: n.id, display_name: n.name })) return;
   try {
     await api('DELETE', `/api/v1/servers/${n.id}`);
     if (S.servers.selectedId === n.id) S.servers.selectedId = null;

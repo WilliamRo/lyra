@@ -4857,9 +4857,7 @@ function compactSection(a, opts) {
 }
 
 async function changeCompact(a, cancelId) {
-  if (S.compactBusy[a.id]) return;
-  if (!cancelId && !window.confirm('Compact ' + a.display_name +
-      "'s context? After the current turn, the conversation so far is replaced by a summary. This can't be undone.")) return;
+  if (!cancelId && !await confirmDialog('compact', a) || S.compactBusy[a.id]) return;
   const url = '/api/v1/admin/principals/' + a.id + '/compact';
   S.compactBusy[a.id] = true;
   delete S.compactError[a.id];
@@ -6363,9 +6361,9 @@ document.querySelector('.seg-btn[data-group]').parentElement.addEventListener('k
 }
 
 async function revoke(a) {
-  if (!window.confirm(`Revoke ${a.display_name}? Its waiting messages will fail.`)) return;
+  if (!await confirmDialog('revoke', a)) return;
   try { await api('POST', `/api/v1/admin/principals/${a.id}/revoke`, {}); schedule({ board: true, convs: true }); }
-  catch (e) { window.alert(e.message); }
+  catch (e) { alertDialog('revoke', e, a); }
 }
 
 async function readmit(a) {
@@ -6376,7 +6374,7 @@ async function readmit(a) {
     window.LyraSenate?.goToSection?.('invite-title', { focus: false });
     showInviteCode(r.code, a.display_name, a.handle);
     schedule({ board: true });
-  } catch (e) { window.alert(e.message); }
+  } catch (e) { alertDialog('readmit', e, a); }
 }
 
 async function setHold(a, hold) {
@@ -6384,7 +6382,7 @@ async function setHold(a, hold) {
     if (hold) await api('POST', `/api/v1/admin/principals/${a.id}/hold`, { reason: 'paused by the owner' });
     else await api('DELETE', `/api/v1/admin/principals/${a.id}/hold`);
     schedule({ board: true });
-  } catch (e) { window.alert(e.message); }
+  } catch (e) { alertDialog('hold', e, a); }
 }
 
 let hostMenuSeq = 0, hostMenuScroll = 0;
@@ -7892,7 +7890,7 @@ async function togglePin(c) {
   c.pinned_at = was ? null : now();
   renderConvList();
   try { await api(was ? 'DELETE' : 'POST', `/api/v1/conversations/${c.id}/pin`, was ? undefined : {}); }
-  catch (e) { c.pinned = was; renderConvList(); window.alert(e.message); }
+  catch (e) { c.pinned = was; renderConvList(); alertDialog('pin', e); }
   schedule({ convs: true });
 }
 
@@ -11463,7 +11461,7 @@ function refreshLiveTimers() {
 }
 
 async function retryDelivery(m) {
-  if (!window.confirm('Retry delivery? The agent may have received it already; it will be marked as a retry.')) return;
+  if (!await confirmDialog('retry', m)) return;
   try {
     await api('POST', `/api/v1/admin/messages/${m.id}/retry`, {});
     if (m.comment_thread_id != null && commentsUI && typeof commentsUI.reloadThread === 'function') {
@@ -11471,7 +11469,7 @@ async function retryDelivery(m) {
     } else {
       await reloadConv();
     }
-  } catch (e) { window.alert(e.message); }
+  } catch (e) { alertDialog('retry', e); }
 }
 
 async function cancelMessage(m) {
@@ -12731,7 +12729,7 @@ function recoverUploads(entry, missing) {
   async function repair(files) {
     if (S.sending || !active()) return;
     if (files && files.length !== need.length) return toast('Choose one file for each missing upload.', 'bad');
-    if (!files && !window.confirm('Remove ' + names + ' from this draft?')) return;
+    if (!files && (!await confirmDialog('missing-files', names) || S.sending || !active())) return;
     S.sending = true;
     renderImages();
     try {
@@ -12868,8 +12866,8 @@ function panelOrigin() {
 }
 
 // Session identity changes on sign-out. Recheck the same request after members and timeline reads too.
-function openPanel(bundle, open) {
-  const seq = ++panelSeq, session = S.session, origin = panelOrigin();
+function openPanel(bundle, open, seq = ++panelSeq) {
+  const session = S.session, origin = panelOrigin();
   const current = () => seq === panelSeq && session === S.session && session !== signingOut
     && !!S.me && !$('main').hidden && (!origin || origin === panelOrigin());
   if (!current()) return;
@@ -12877,6 +12875,12 @@ function openPanel(bundle, open) {
   return MOD.lazy.load(bundle).then(() => current() && open(current), err => {
     if (current()) panelError(err);
   });
+}
+
+// One question must not cancel another.
+function confirmDialog(key, who) { return openPanel('alert-dialog', () => LyraAlertDialog(key, who), panelSeq); }
+function alertDialog(key, e, who) {
+  return MOD.lazy.load('alert-dialog').then(() => LyraAlertDialog(key, who, e), () => toast(e.message, 'bad'));
 }
 
 function panelError(err) {
