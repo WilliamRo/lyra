@@ -124,7 +124,7 @@ class Task371HostSummaryTests(ServerCase):
     return g
 
   def test_schema_unchanged_and_host_config_v1_capability(self):
-    self.assertEqual(SCHEMA_VERSION, 65)
+    self.assertEqual(SCHEMA_VERSION, 66)
     self.assertTrue(clean_capabilities({'host_config_v1': True}).get('host_config_v1'))
     for bad in (False, 1, 'true', None, []):
       self.assertNotIn('host_config_v1', clean_capabilities({'host_config_v1': bad}))

@@ -300,7 +300,8 @@ CREATE TABLE IF NOT EXISTS widget_states (
   last_edited_by_bot_label TEXT,
   allow_guest_audio INTEGER NOT NULL DEFAULT 0 CHECK (allow_guest_audio IN (0, 1)),
   ended_reason TEXT CHECK (ended_reason IS NULL OR ended_reason IN ('controller','guest_revoked','guest_removed','owner')),
-  ended_by_principal_id INTEGER REFERENCES principals(id)
+  ended_by_principal_id INTEGER REFERENCES principals(id),
+  quick_listed INTEGER NOT NULL DEFAULT 0 CHECK (quick_listed IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS ix_widget_state_bundle ON widget_states(bundle_sha256);
 CREATE TABLE IF NOT EXISTS widget_private_states (

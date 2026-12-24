@@ -873,7 +873,15 @@ class SchemaTests(_RecordsBase):
 
   @staticmethod
   def schema(conn):
-    return {tuple(r) for r in conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+    # Without white space: a column that was dropped and added again sits on another line.
+    return {(*r[:3], ''.join(r[3].split())) for r in conn.execute(
+      "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+
+  def to_v65(self, path):
+    with redirect_stdout(io.StringIO()):
+      self.assertEqual(load_script('downgrade_v65').main([str(path), '--yes']), 0)
+    with closing(sqlite3.connect(path)) as raw:
+      return self.schema(raw)
 
   def test_schema_guards(self):
     r = self.new(self.o)['id']
@@ -895,7 +903,7 @@ class SchemaTests(_RecordsBase):
         c.execute(sql, args)
 
   def test_v65_backup_and_downgrade_v64(self):
-    self.assertEqual(SCHEMA_VERSION, 65)
+    self.assertEqual(SCHEMA_VERSION, 66)
     self.assertEqual(backup.TABLES[-7:], TABLES)
     script = REPO / 'scripts/downgrade_v64.py'
     if os.name == 'posix':
@@ -912,9 +920,11 @@ class SchemaTests(_RecordsBase):
       backup.backup(self.settings.db_path, snap)
       counts = backup.row_counts(snap)
       backup.restore(snap, copy)
+      self.to_v65(copy)
       # Untouched: the default policy needs no export. Twice round, the schema matches.
       with closing(Database(empty)) as db:
-        v65 = self.schema(db.conn)
+        current = self.schema(db.conn)
+      v65 = self.to_v65(empty)
       for _ in range(2):
         code, out, _err = self.script(empty)
         self.assertEqual((code, 'idle_policy: 0' in out, 'Dry run' in out), (0, True, True))
@@ -924,11 +934,15 @@ class SchemaTests(_RecordsBase):
           self.assertEqual(raw.execute('PRAGMA user_version').fetchone()[0], 64)
         self.assertEqual(self.script(empty, '--yes')[0], 2)                                  # already v64
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), self.schema(db.conn), db.one('SELECT COUNT(*) FROM idle_policy')[0]), (65, v65, 1))
+          self.assertEqual((db._version(), self.schema(db.conn), db.one('SELECT COUNT(*) FROM idle_policy')[0]), (66, current, 1))
+        self.assertEqual(self.to_v65(empty), v65)
+      with closing(Database(empty)):
+        pass
       as_v64(empty)
       with closing(Database(empty)) as db:
-        db._migrate_v65()                                                                     # safe to run again
-        self.assertEqual((self.schema(db.conn), db.one('SELECT COUNT(*) FROM idle_policy')[0]), (v65, 1))
+        db._migrate_v65(), db._migrate_v66()                                                  # safe to run again
+        self.assertEqual((self.schema(db.conn), db.one('SELECT COUNT(*) FROM idle_policy')[0]), (current, 1))
+      self.to_v65(empty)
       with closing(sqlite3.connect(empty)) as raw, raw:
         raw.execute('UPDATE idle_policy SET max_per_day=1,updated_at=1')                       # a changed policy is content too
       self.assertEqual(self.script(empty, '--yes')[0], 2)
@@ -949,8 +963,9 @@ class SchemaTests(_RecordsBase):
         self.assertEqual((raw.execute('PRAGMA foreign_key_check').fetchall(), raw.execute('PRAGMA integrity_check').fetchone()[0]), ([], 'ok'))
         self.assertEqual(raw.execute('SELECT title FROM widget_states WHERE message_id=?', (self.mid,)).fetchone(), ('Board',))
       with closing(Database(copy)) as db:
-        self.assertEqual((db._version(), self.schema(db.conn), db.one('SELECT COUNT(*) FROM widget_records')[0]), (65, v65, 0))
+        self.assertEqual((db._version(), self.schema(db.conn), db.one('SELECT COUNT(*) FROM widget_records')[0]), (66, current, 0))
       backup.restore(snap, tmp / 'again.sqlite')
+      self.to_v65(tmp / 'again.sqlite')
       self.assertEqual(self.script(tmp / 'again.sqlite', '--yes', '--force', '--export', export)[0], 2)   # never overwrites
       self.assertEqual(backup.row_counts(tmp / 'again.sqlite'), counts)
 

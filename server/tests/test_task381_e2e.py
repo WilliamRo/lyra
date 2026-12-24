@@ -620,7 +620,7 @@ class Task381WidgetUXE2E(unittest.TestCase):
     self.key(c, 'Escape', 27)
     c.wait_for("!document.querySelector('.lw-live-menu')", timeout=3)
 
-    # Keyboard-only entry: (a) W shortcut, (b) DM #conv-header .conv-widgets-btn, (c) #conv-menu Live widgets; message Shift+F10 preserved!
+    # Keyboard-only entry: (a) W shortcut, (b) DM #conv-header .conv-widgets-btn, (c) #conv-menu Widgets; message Shift+F10 preserved!
     c.eval(f"document.querySelector('.msg[data-msg-id=\"{note_id}\"]').focus(), true")
     self.key(c, 'w', 87)
     c.wait_for("document.querySelectorAll('.lw-live-menu .lw-live-item').length === 5", timeout=5)
@@ -632,7 +632,7 @@ class Task381WidgetUXE2E(unittest.TestCase):
     c.wait_for("!document.getElementById('msg-menu').hidden", timeout=3)
     self.assertFalse(c.eval("!!document.querySelector('.lw-live-menu')"))
     self.key(c, 'Escape', 27)
-    # Task #395: group header uses badge Shift+F10 -> Widgets -> All live widgets; clicking an item floats it!
+    # Task #395: group header uses badge Shift+F10 -> Widgets -> All widgets; clicking an item floats it!
     c.eval("document.querySelector('#conv-header .task-badge-btn').dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true })), true")
     c.wait_for("!$('conv-overflow-menu').hidden && !!document.querySelector('#conv-overflow-menu [data-act=\"widgets\"]')", timeout=5)
     c.eval("document.querySelector('#conv-overflow-menu [data-act=\"widgets\"]').click(), true")
@@ -646,7 +646,7 @@ class Task381WidgetUXE2E(unittest.TestCase):
     # Empty state & cancellation on conversation switch.
     self.open_conv(c, other_cid)
     c.eval("document.getElementById('messages').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 600, clientY: 400 })), true")
-    c.wait_for("document.querySelector('.lw-live-menu .lw-live-empty')?.textContent === 'No live widgets in this chat'", timeout=5)
+    c.wait_for("document.querySelector('.lw-live-menu .lw-live-empty > p')?.textContent === 'No widgets listed here yet'", timeout=5)
     self.key(c, 'Escape', 27)
     # In-flight fetch cancellation on conversation switch (no unhandled rejection after abort).
     c.eval("""(() => {
@@ -1179,7 +1179,7 @@ class Task381WidgetUXE2E(unittest.TestCase):
     self.clean(c)
     c.close()
 
-    # (P2) 390x844 mobile Back during cold Live widgets load cancels stale menu -> no overlay over list, no focus steal.
+    # (P2) 390x844 mobile Back during cold Widgets load cancels stale menu -> no overlay over list, no focus steal.
     m = self.page381(390, 844, seed_widgets=seed_w)
     self.open_conv(m, conv_b)
     m.wait_for("!!document.querySelector('#conv-header .conv-widgets-btn') && S.view.mobileChatView === 'thread'", timeout=6)

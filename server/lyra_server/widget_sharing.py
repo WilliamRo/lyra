@@ -22,7 +22,7 @@ CODE_COPY_LIMIT = 20
 CODE_LINKS_PER_MIN = 5
 CODE_OPS = ('detach', 'detach_all', 'sync')
 LINK_FIELDS = ('link_widget_message_id mode title summary height_hint body controller_principal_id client_msg_id '
-               'quiet_actions allow_collab_with_bot')
+               'quiet_actions allow_collab_with_bot quick_listed')
 
 
 class WidgetSharingMixin:
@@ -395,6 +395,7 @@ class WidgetSharingMixin:
       mode = src['mode']
       if data.get('mode', mode) != mode or (mode == 'static' and ctrl is not None):
         raise ApiError(422, 'bad_widget_mode', 'a linked widget keeps the mode of its original')
+      quick_listed = self._new_quick_listed(actor, data, mode)
       if mode == 'live':
         if ctrl is None and actor['kind'] == 'agent':
           ctrl = actor['id']
@@ -413,10 +414,10 @@ class WidgetSharingMixin:
       c.execute("UPDATE messages SET message_kind='widget' WHERE id=?", (mid,))
       c.execute('INSERT INTO widget_states(message_id,bundle_sha256,mode,title,summary,height_hint,'
                 'controller_principal_id,updated_at,original_creator_principal_id,author_principal_id,'
-                'quiet_actions,allow_collab_with_bot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                'quiet_actions,allow_collab_with_bot,quick_listed) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (mid, link['bundle_sha256'], mode, title, summary, src['height_hint'] if height is None else height,
                  ctrl, now, actor['id'], actor['id'], int(data.get('quiet_actions', src['quiet_actions'])),
-                 int(data.get('allow_collab_with_bot', False))))
+                 int(data.get('allow_collab_with_bot', False)), quick_listed))
       self._add_code_link(c, actor, link, mid, now, rev=1, before=None, source_message_id=src_mid)
       self._clone_widget_media(c, actor, src_mid, mid, now, files)
       res['message'] = self.message_view(mid, c=c, viewer=actor)

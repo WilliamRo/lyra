@@ -9,7 +9,7 @@ Covers:
      reveal without closing parent, 280ms grace / safe triangle + leave-to-canvas
      close, flip-left near edge, Loading (aria-busy + reduced motion), Populated
      (cap 5, 250px, 32px rows, 22px Atrium/graphite tile, Live/Floating/Minimized/
-     Ended + 6px dot, click floats/restores/jumps, Shift+Enter jumps, All live
+     Ended + 6px dot, click floats/restores/jumps, Shift+Enter jumps, All
      widgets footer), Empty 2-line block, Error (disabled message + focusable
      Retry loading widgets menuitem), keyboard nav, and cancel-on-dismiss/switch.
   3. W shortcut (desktop group, mobile group, DM), resize 360<->1440 and
@@ -23,7 +23,7 @@ Covers:
   6. Mobile & touch-tablet (320/360/390/768px coarse/no-hover) Light & Dark:
      44x44 square hit box, 34x34 inset-5 resting face, 0px overlap/overflow,
      4-corner trusted touch taps, 46px/15px bottom sheet, inline Widgets
-     expansion (up to 5 indented rows + accent All live widgets, no 2nd sheet),
+     expansion (up to 5 indented rows + accent All widgets, no 2nd sheet),
      and abort-on-collapse/dismiss.
 """
 
@@ -338,7 +338,7 @@ class Task395HeaderCleanupE2E(unittest.TestCase):
     self.assertEqual(sub['rowH'], 32, sub)
     self.assertEqual(sub['firstTone'], 'teal', sub)
     self.assertTrue(sub['fallbackDefault'], sub)
-    self.assertIn('All live widgets (6)', sub['allText'])
+    self.assertIn('All widgets (6)', sub['allText'])
     self.assertEqual(sub['hint'], 'W')
     self.assertEqual(sub['side'], 'right')
     self.assertAlmostEqual(sub['dot'], 6, delta=1)
@@ -420,8 +420,8 @@ class Task395HeaderCleanupE2E(unittest.TestCase):
       return { role: e.getAttribute('role'), dis: e.getAttribute('aria-disabled'), allFocused: document.activeElement === all };
     })()""")
     self.assertEqual(empty_meta, {'role': 'menuitem', 'dis': 'true', 'allFocused': True}, empty_meta)
-    self.assertIn('No widgets in this chat yet', c.eval("document.querySelector('#lw-widgets-submenu .lw-sub-empty-title').textContent"))
-    self.assertIn('Widgets sent here will appear in this list.', c.eval("document.querySelector('#lw-widgets-submenu .lw-sub-empty-sub').textContent"))
+    self.assertIn('No widgets listed here yet', c.eval("document.querySelector('#lw-widgets-submenu .lw-sub-empty-title').textContent"))
+    self.assertIn('Live widgets are listed automatically.', c.eval("document.querySelector('#lw-widgets-submenu .lw-sub-empty-sub').textContent"))
     self.assertTrue(c.eval("!!document.querySelector('#lw-widgets-submenu [data-act=\"all-widgets\"]')"))
     _key(c, 'Escape', 'Escape', 27)
     _key(c, 'Escape', 'Escape', 27)
@@ -453,7 +453,7 @@ class Task395HeaderCleanupE2E(unittest.TestCase):
     self.click(c, '#lw-widgets-submenu .lw-sub-retry')
     c.wait_for("!!document.querySelector('#lw-widgets-submenu .lw-sub-empty')", timeout=5)
 
-    # Shift+Enter on widget row jumps to source message; All live widgets opens full dialog.
+    # Shift+Enter on widget row jumps to source message; All widgets opens full dialog.
     c.eval(f"openConv({cid}, {{user:true}})")
     c.wait_for(f"S.msgsConvId === {cid}", timeout=8)
     c.eval("document.querySelector('#conv-header .task-badge-btn').dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true })), true")
@@ -623,7 +623,7 @@ class Task395HeaderCleanupE2E(unittest.TestCase):
           self.tap_at(c, *w_xy)
           c.wait_for("!$('conv-ov-widgets-list').hidden && document.querySelectorAll('#conv-ov-widgets-list .lw-sub-item').length === 5", timeout=6)
           self.assertFalse(c.eval("!!document.querySelector('#lw-widgets-submenu')"))
-          self.assertIn('All live widgets (6)', c.eval("document.querySelector('#conv-ov-widgets-list [data-act=\"all-widgets\"]').textContent"))
+          self.assertIn('All widgets (6)', c.eval("document.querySelector('#conv-ov-widgets-list [data-act=\"all-widgets\"]').textContent"))
           self.assert_clean(c)
 
   def test_07_r2_backdrop_taps_and_collapsed_sheet_nav(self):

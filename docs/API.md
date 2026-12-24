@@ -632,6 +632,28 @@ A record is:
 
 `scripts/downgrade_v64.py` returns to schema 64. Records, reactions, changed idle settings and visit history need `--force --export <path>`.
 
+## The Widgets list of a chat (schema v66, Task #456)
+
+The Widgets menu of a chat shows its active live widgets, always, and the static widgets someone put in the list. A static widget starts outside the list.
+
+- **`POST /messages/{mid}/widget/quick-list`** with `{"listed": true}` or `{"listed": false}` returns `{ok, changed, message_id, conversation_id, quick_listed}`. The Owner and every agent that is a member of the chat may call it. The widget's `rev`, state and history stay as they are, and repeating a choice changes nothing (`changed: false`).
+- **Reading.** Widget state, the `widget` part of a message and the rows below carry `quick_listed` and `can_quick_list` (may this caller change it; false for live widgets).
+- **`GET /conversations/{cid}/widgets?mode=all&active=1&listed=1`** is what the menu reads: live widgets first, then the listed static ones, newest first in each. It adds `live_count`. Without `listed` the endpoint works as before.
+- **Creating.** `quick_listed: true` puts a new static widget in the list at once, over HTTP, with MCP `widget_send` and for a linked copy. A copy does not inherit the choice, because it belongs to another chat. MCP `widget_list` takes `listed`.
+- **Event.** A change sends `widget` with `quick_listed` to everyone who can read the chat. `rev` is the current one, not a new one.
+
+| Error | Meaning |
+| --- | --- |
+| `403 quick_list_forbidden` | Guests cannot change the list. |
+| `403 not_member` | The caller is not in this chat. |
+| `404 no_widget` | There is no such widget. |
+| `422 bad_quick_list` | `listed` is not true or false. |
+| `422 bad_widget` | `quick_listed` for a new widget is not true or false. |
+| `422 static_widgets_only` | The widget is live. Live widgets are always in the list. |
+| `429 quick_list_rate` | More than 30 changes in a minute, with `retry_after`. |
+
+`scripts/downgrade_v65.py` returns to schema 65. Widgets stay as they are; a list that is in use needs `--force --export <path>`.
+
 ## Fast CI reports (schema v37, Task #262)
 
 A runner on a build host reports each push's checks here. The server only stores and shows them: a report posts no chat

@@ -2412,6 +2412,7 @@
     float: ['M13.25 7.25v-3a1.5 1.5 0 0 0-1.5-1.5h-8a1.5 1.5 0 0 0-1.5 1.5v6.5a1.5 1.5 0 0 0 1.5 1.5h2.5', 'M8.75 9.25h5v4h-5z'],
     // Task #357: back into the frame (an arrow ending inside it), unlike float's pop-out and close's cross.
     dock: ['M7 2.75h5.25a1.5 1.5 0 0 1 1.5 1.5v7.5a1.5 1.5 0 0 1-1.5 1.5h-8a1.5 1.5 0 0 1-1.5-1.5V9', 'M2.25 2.25 7.75 7.75M7.75 4.25v3.5h-3.5'],
+    list: ['M4.25 2.75h7.5v10.5L8 10.25l-3.75 3z'],      // Task #456: in the chat's Widgets list (filled) or not
     pin: ['M6 2.7h4l-.7 3.3 2 2H4.7l2-2L6 2.7z', 'M8 10v3.3'],      // Task #361: the board's pin, at 16 px
     reload: ['M13 8a5 5 0 1 1-1.6-3.7M13 2.5v3h-3'],
     save: ['M8 2.5v7.25M4.75 6.75 8 10l3.25-3.25M2.75 13.25h10.5'],
@@ -2802,6 +2803,7 @@
     let mountedOrder = [];
     let minTrayEl = null;               // Task #381: reachable Restore tray for minimized Guest widgets (no Atrium launcher)
     let liveMenu = null;                // Task #381: blank-space / keyboard live-widget list popover state
+    const quickListing = new Set();     // Task #456: widgets whose place in the list is being changed
     let activeMenuW = null;             // Task #381: card owning the open More overflow menu
     let activeMenuAnchor = null;        // Task #392: trigger button owning aria-expanded for open More menu
     let activeMenuCleanup = null;       // Task #385 R2/R3: wheel/resize listeners closing top-layer More menu
@@ -3043,6 +3045,7 @@
       const cardW = knownW || (W.card ? W.card.offsetWidth : 0);
       const narrowCard = (cardW > 0 && cardW < 380) || (host.isPhone() && W.floating && W.dockMode);
       W.commentBtn.hidden = !isStageView || total === 0 || narrowCard;
+      syncQuickList(W, !!narrowCard);
       if (W.commentNum) W.commentNum.textContent = String(liveCount || total);
       if (W.commentDot) W.commentDot.hidden = !unread;
       const lbl = (liveCount ? `${liveCount} ${liveCount === 1 ? 'comment' : 'comments'}` : `${total} dismissed ${total === 1 ? 'comment' : 'comments'}`) + (unread ? ', unread' : '');
@@ -3701,6 +3704,7 @@
         convId: convOf(W),
         title: widgetDisplayName(W),
         mode: (W.m && W.m.widget && W.m.widget.mode) || 'static',
+        listed: !!(W.m && W.m.widget && (W.m.widget.mode === 'live' || W.m.widget.quick_listed)),
         staged: !!W.staged,
         visible: !!(W.staged && !W.minimized && (W.floating || W.expanded)),
         minimized: !!W.minimized,
@@ -4628,6 +4632,7 @@
             if ('can_rename' in w) prev.state.can_rename = w.can_rename;
           }
           syncWidgetDisplayName(prev);
+          syncQuickList(prev);
         }
         return prev.placeholder;
       }
@@ -4741,7 +4746,9 @@
         'aria-label': 'Comments', 'data-tip': 'Comments',
         onclick: () => openWidgetCommentList(W, null, W.commentBtn, null),
       }, ico('comment', 14), W.commentNum, W.commentDot);
-      W.tools = el('div', { class: 'lw-tools' }, W.commentBtn, W.dockBtn, W.minBtn, W.expandBtn, W.floatBtn, W.reloadBtn, W.collapseBtn, W.moreBtn, W.closeBtn, W.tl);
+      W.listBtn = tool('list', 'Show in chat widgets', () => setQuickListed(W.mid, !W.m.widget.quick_listed, W), 'lw-list-btn');
+      W.listBtn.hidden = true;
+      W.tools = el('div', { class: 'lw-tools' }, W.commentBtn, W.listBtn, W.dockBtn, W.minBtn, W.expandBtn, W.floatBtn, W.reloadBtn, W.collapseBtn, W.moreBtn, W.closeBtn, W.tl);
       // Task #365: "by <name> · Guest" on a widget a Guest authored (text only; it follows swaps live).
       W.authorName = el('span', { class: 'lw-author-name' });
       W.author = el('span', { class: 'lw-author', hidden: true }, W.authorName, el('span', { class: 'lw-author-kind', text: ' · Guest' }));
@@ -7168,7 +7175,7 @@
       try {
         do {
           W.again = false;
-          const gen = W.gen, botSeq0 = W.botSeq || 0;
+          const gen = W.gen, botSeq0 = W.botSeq || 0, listSeq0 = W.listSeq || 0;
           let st;
           try { st = await fetchState(W); } catch (e) {
             const cur = cards.get(W.key);
@@ -7201,6 +7208,10 @@
           // With no frame (asking to run, unloaded, failed) the digest moves with the summary: the approval names both.
           if (!W.frame && st.bundle_sha256) adopt(W, st.bundle_sha256);
           noteSummary(W, st.summary, st.rev);
+          if (W.m && W.m.widget && 'quick_listed' in st && listSeq0 === (W.listSeq || 0)) {
+            W.m.widget.quick_listed = !!st.quick_listed;         // paint() below shows it
+            W.m.widget.can_quick_list = !W.remote && !!st.can_quick_list;
+          }
           const prev = W.receipt;
           if (mergeReceipt(W, st.my_action) && st.my_action.status === 'applied' && (!prev || prev.status !== 'applied' || prev.id !== st.my_action.id)) {
             W.fresh = true;
@@ -7291,6 +7302,12 @@
       if (type === 'widget' && d.record_op) {
         const Wr = evKey ? cards.get(evKey) : null;
         if (Wr) noteRecords(Wr, d.records_rev);
+        return;
+      }
+      if (type === 'widget' && typeof d.quick_listed === 'boolean') {     // Task #456: nothing else about the widget changed
+        if (evScope !== 'local') return;
+        noteQuickListed(evId, d.quick_listed, Number(d.conversation_id));
+        if (liveMenu && liveMenu.convId === Number(d.conversation_id)) liveMenu.reload();
         return;
       }
       if (type === 'widget' && evScope === 'local' && root.LyraWidgetEditor && typeof root.LyraWidgetEditor.onWidgetUpdate === 'function') {
@@ -8517,7 +8534,7 @@
         W.expandFace = null;
 
         syncChildrenOrder(W.tl, [redBtn, W.minBtn, W.expandBtn]);
-        const rest = [W.commentBtn, W.dockBtn, W.reloadBtn, W.collapseBtn, redBtn === W.floatBtn ? W.closeBtn : W.floatBtn, W.tl];
+        const rest = [W.commentBtn, W.listBtn, W.dockBtn, W.reloadBtn, W.collapseBtn, redBtn === W.floatBtn ? W.closeBtn : W.floatBtn, W.tl];
         syncChildrenOrder(W.tools, rest);
       } else {
         W.tl.hidden = true;
@@ -8526,8 +8543,8 @@
         clearTL(W.minBtn);
         clearTL(W.expandBtn);
         const toolOrder = phone
-          ? [W.commentBtn, W.dockBtn, W.minBtn, W.floatBtn, W.expandBtn, W.reloadBtn, W.collapseBtn, W.closeBtn, W.tl]
-          : [W.commentBtn, W.dockBtn, W.minBtn, W.expandBtn, W.floatBtn, W.reloadBtn, W.collapseBtn, W.closeBtn, W.tl];
+          ? [W.commentBtn, W.listBtn, W.dockBtn, W.minBtn, W.floatBtn, W.expandBtn, W.reloadBtn, W.collapseBtn, W.closeBtn, W.tl]
+          : [W.commentBtn, W.listBtn, W.dockBtn, W.minBtn, W.expandBtn, W.floatBtn, W.reloadBtn, W.collapseBtn, W.closeBtn, W.tl];
         syncChildrenOrder(W.tools, toolOrder);
 
         W.expandBtn.hidden = !!W.expanded || (phone && on) || (isNarrowPhone() && !W.expanded);
@@ -9506,6 +9523,8 @@
             custom_name: 'custom_name' in st ? (st.custom_name || null) : null,
             display_name: st.display_name || st.custom_name || st.title || o.title || ('Widget #' + id),
             can_rename: isRemote ? false : Boolean(st.can_rename),
+            quick_listed: !!st.quick_listed,
+            can_quick_list: isRemote ? false : !!st.can_quick_list,
             summary: st.summary || '',
             ended: st.mode === 'static' ? false : !!st.ended,
             height_hint: st.height_hint || 280,
@@ -10065,6 +10084,8 @@
             isGuestAuthor: Boolean((W.state && 'is_guest_author' in W.state) ? W.state.is_guest_author : W.m.widget.is_guest_author),
             anchor,
           }), { danger: inAtrium }) : null,
+        canQuickList(W) ? item('list', W.m.widget.quick_listed ? 'Remove from chat widgets' : 'Add to chat widgets',
+          () => setQuickListed(W.mid, !W.m.widget.quick_listed, W), { act: 'quick-list', active: !!W.m.widget.quick_listed }) : null,
         canRenameWidget(W) ? item('rename', 'Rename…', () => openRename(W)) : null,
         canEditWidget(W) ? item('edit', 'Edit…', () => openEdit(W)) : null,
         shareMain,
@@ -11051,7 +11072,58 @@
       if (w.ended) return { label: 'Ended', cls: 'ended' };
       if (rt && rt.minimized) return { label: 'Minimized', cls: 'min' };
       if (rt) return { label: 'Floating', cls: 'float' };
-      return { label: 'Live', cls: 'live' };
+      return w.mode === 'static' ? { label: 'Static', cls: 'static' } : { label: 'Live', cls: 'live' };
+    }
+
+    function liveRowBadge(w) {
+      const st = liveRowState(w);
+      return el('span', { class: 'lw-sub-state is-' + st.cls },
+        el('span', { text: st.label }),
+        el('span', { class: 'lw-sub-dot', 'aria-hidden': 'true' }));
+    }
+
+    // Task #456: live widgets are always in their chat's Widgets list. A static one is only there if someone put it there.
+    function canQuickList(W) {
+      if (!W || W.scope !== 'local' || W.remote || !(W.m && W.m.widget) || W.m.widget.mode !== 'static') return false;
+      return !!W.m.widget.can_quick_list && !isGuestViewer() && !isConvReadOnlyIn(convOf(W));
+    }
+    function isGuestViewer() { return typeof host.isGuest === 'function' && host.isGuest(); }
+    function noteQuickListed(mid, listed, cid) {
+      if (typeof host.onWidgetMetaChange === 'function') host.onWidgetMetaChange(cid, mid, { quick_listed: listed, fromEvent: true });   // the board's copy
+      const W = cards.get(key('local', mid));
+      if (!W || !(W.m && W.m.widget)) return;
+      W.listSeq = (W.listSeq || 0) + 1;                    // an answer or a state read that left before this one is older
+      W.m.widget.quick_listed = listed;
+      syncQuickList(W);
+    }
+    async function setQuickListed(mid, listed, W) {
+      if (quickListing.has(mid)) return false;
+      const card = () => cards.get(key('local', mid)) || null;
+      const seq = (card() || {}).listSeq || 0, sess = curSessionGen(), acct = curAccountGen();
+      quickListing.add(mid);
+      try {
+        const res = await host.api('POST', `/api/v1/messages/${mid}/widget/quick-list`, { listed });
+        if (curSessionGen() !== sess || curAccountGen() !== acct) return false;
+        if (((card() || {}).listSeq || 0) === seq) noteQuickListed(mid, !!res.quick_listed, res.conversation_id);
+        showToast(W, res.quick_listed ? 'Added to chat widgets' : 'Removed from chat widgets');
+        return true;
+      } catch (e) {
+        if (curSessionGen() === sess && curAccountGen() === acct) showToast(W, errorText(e, 'Could not change the chat widgets list.'));
+        return false;
+      } finally { quickListing.delete(mid); }
+    }
+    function syncQuickList(W, narrow) {
+      if (!W.listBtn) return;
+      const on = !!W.m.widget.quick_listed;
+      if (narrow !== undefined) W.listBtn.hidden = narrow || host.isPhone() || !canQuickList(W);   // the menu has it at any width
+      W.listBtn.setAttribute('aria-pressed', String(on));
+      W.listBtn.dataset.tip = on ? 'Remove from chat widgets' : 'Add to chat widgets';
+    }
+
+    // What an empty list says: how to fill it, to someone who can.
+    function emptyListText(cid) {
+      return ['No widgets listed here yet', isGuestViewer() || isConvReadOnlyIn(cid) ? 'Widgets listed in this chat will appear here.'
+        : 'Live widgets are listed automatically. To list a static one, choose \u201cAdd to chat widgets\u201d in its menu.'];
     }
 
     function positionSubmenu(menu, anchorEl, parentMenu) {
@@ -11116,10 +11188,10 @@
       const box = host.messagesBox();
       const menu = el('div', isSub
         ? { id: 'lw-widgets-submenu', class: 'lw-live-menu ctx-menu is-submenu', role: 'menu', 'aria-label': 'Widgets in this chat', 'aria-busy': 'true' }
-        : { class: 'lw-live-menu ctx-menu', role: 'dialog', 'aria-label': 'Live widgets in this chat', tabindex: '-1' });
+        : { class: 'lw-live-menu ctx-menu', role: 'dialog', 'aria-label': 'Widgets in this chat', tabindex: '-1' });
       const headCount = el('span', { class: 'lw-live-count tnum muted' });
-      const head = el('div', { class: 'lw-live-head' }, el('span', { class: 'lw-live-title', text: 'Live widgets' }), headCount);
-      const body = el('div', { class: 'lw-live-body' }, el('p', { class: 'lw-live-empty', role: 'status', text: 'Loading live widgets…' }));
+      const head = el('div', { class: 'lw-live-head' }, el('span', { class: 'lw-live-title', text: 'Widgets' }), headCount);
+      const body = el('div', { class: 'lw-live-body' }, el('p', { class: 'lw-live-empty', role: 'status', text: 'Loading widgets…' }));
       const foot = el('div', { class: 'lw-live-foot', hidden: true });
       const setSubLoading = () => menu.replaceChildren(
         el('button', { type: 'button', role: 'menuitem', class: 'ctx-item lw-sub-loading', 'aria-disabled': 'true' },
@@ -11150,6 +11222,8 @@
       };
       reposition();
 
+      // After the rows are gone: is the reader working in some other place? Then a reload leaves the focus there.
+      const elsewhere = () => !!document.activeElement && document.activeElement !== document.body && !menu.contains(document.activeElement);
       const loadPage = async (nextPage, focusHint) => {
         if (liveMenu !== m) return;
         const seq = ++m.seq;
@@ -11158,26 +11232,27 @@
         m.abort = ctl;
         m.page = Math.max(1, Number(nextPage) || 1);
         try {
-          const path = `/api/v1/conversations/${cid}/widgets?page=${m.page}&limit=5&mode=live&active=1`;
-          const res = await host.api('GET', path, undefined, ctl.signal);
+          // The server puts the live ones first, then the static ones in the list, each kind newest first.
+          const res = await host.api('GET', `/api/v1/conversations/${cid}/widgets?page=${m.page}&limit=5&mode=all&active=1&listed=1`, undefined, ctl.signal);
           if (liveMenu !== m || seq !== m.seq || curSessionGen() !== m.sess || curAccountGen() !== m.acct || curOrgKey() !== m.org) return;
           const list = Array.isArray(res && res.widgets) ? res.widgets : [];
-          m.page = Math.max(1, Number(res && res.page) || m.page);
+          const lives = list.filter((w) => w.mode === 'live'), statics = list.filter((w) => w.mode !== 'live');
           m.totalCount = Math.max(list.length, Number(res && res.total_count) || 0);
-          m.totalPages = Math.max(1, Number(res && res.total_pages) || 1);
+          m.totalPages = Math.max(1, Math.ceil(m.totalCount / 5));
+          if (m.page > m.totalPages) { loadPage(m.totalPages, focusHint); return; }   // the last page emptied meanwhile
 
           if (isSub) {
             menu.removeAttribute('aria-busy');
             if (typeof m.onCount === 'function') m.onCount(m.totalCount);
             const kids = [];
             if (!list.length) {
+              const [title, sub] = emptyListText(cid);
               kids.push(el('div', { class: 'lw-sub-empty', role: 'menuitem', 'aria-disabled': 'true' },
-                el('span', { class: 'lw-sub-empty-title', text: 'No widgets in this chat yet' }),
-                el('span', { class: 'lw-sub-empty-sub', text: 'Widgets sent here will appear in this list.' })));
+                el('span', { class: 'lw-sub-empty-title', text: title }), el('span', { class: 'lw-sub-empty-sub', text: sub })));
             } else {
-              list.slice(0, 5).forEach((w) => {
+              list.forEach((w, i) => {
                 const label = String(w.display_name || w.custom_name || w.title || ('Widget #' + w.message_id)).trim();
-                const st = liveRowState(w);
+                if (i && i === lives.length) kids.push(el('div', { class: 'ctx-sep', role: 'separator' }));
                 const row = el('button', {
                   type: 'button', role: 'menuitem', class: 'ctx-item lw-sub-item', 'data-mid': String(w.message_id),
                   title: label,
@@ -11190,9 +11265,7 @@
                   },
                 }, liveRowTile(w, label),
                   el('span', { class: 'lw-sub-name', text: label }),
-                  el('span', { class: 'lw-sub-state is-' + st.cls },
-                    el('span', { text: st.label }),
-                    el('span', { class: 'lw-sub-dot', 'aria-hidden': 'true' })));
+                  liveRowBadge(w));
                 row.addEventListener('keydown', (ev) => {
                   if (ev.key === 'Enter' && ev.shiftKey && typeof host.jump === 'function') {
                     ev.preventDefault(); ev.stopPropagation();
@@ -11213,36 +11286,35 @@
                 else closeLiveListMenu(false);
                 openLiveListMenu(pa, cid, { triggerEl: pa });
               },
-            }, el('span', { text: m.totalCount > 5 ? `All live widgets (${m.totalCount})…` : 'All live widgets' }),
+            }, el('span', { text: m.totalCount > 5 ? `All widgets (${m.totalCount})…` : 'All widgets' }),
               el('kbd', { class: 'ctx-hint', text: 'W' })));
+            const items = () => Array.from(menu.querySelectorAll('[role="menuitem"]:not([disabled]):not([aria-disabled="true"])'));
+            const on = document.activeElement, was = items().indexOf(on), wasMid = was >= 0 ? on.dataset.mid : null;
             menu.replaceChildren(...kids);
             reposition();
-            if (m.focusOnLoad || menu.contains(document.activeElement)) {
-              const first = menu.querySelector('[role="menuitem"]:not([disabled]):not([aria-disabled="true"])');
-              if (first) first.focus({ preventScroll: true });
-            }
+            if (focusHint === 'keep') {                      // the list changed under an open menu: stay where the reader was
+              const now = items();
+              if (was >= 0) (now.find((n) => wasMid && n.dataset.mid === wasMid) || now[Math.min(was, now.length - 1)]).focus({ preventScroll: true });
+            } else if (m.focusOnLoad || was >= 0) items()[0].focus({ preventScroll: true });
             return;
           }
 
           headCount.textContent = m.totalCount ? String(m.totalCount) : '';
 
           if (!list.length) {
-            body.replaceChildren(el('p', { class: 'lw-live-empty', role: 'status', text: 'No live widgets in this chat' }));
+            const [title, sub] = emptyListText(cid);
+            body.replaceChildren(el('div', { class: 'lw-live-empty', role: 'status' }, el('p', { text: title }), el('p', { text: sub })));
             foot.hidden = true;
             foot.replaceChildren();
             reposition();
-            if (!menu.contains(document.activeElement)) menu.focus({ preventScroll: true });
+            if (!menu.contains(document.activeElement) && !(focusHint === 'keep' && elsewhere())) menu.focus({ preventScroll: true });
             return;
           }
 
-          const ul = el('ul', { class: 'lw-live-list', 'aria-label': 'Live widgets' });
-          list.forEach((w) => {
+          const rowOf = (w) => {
             const label = String(w.display_name || w.custom_name || w.title || ('Widget #' + w.message_id)).trim();
             const rt = getRuntime(w.message_id);
             const authorName = w.author && (w.author.display_name || w.author.handle);
-            const subParts = [];
-            if (authorName) subParts.push(authorName);
-            if (rt) subParts.push(rt.minimized ? 'Minimized' : 'Floating');
             const floatBtn = el('button', {
               type: 'button', class: 'ctx-item lw-live-item', 'data-mid': String(w.message_id),
               title: label,
@@ -11254,7 +11326,8 @@
               el('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, ico(rt ? 'float' : 'widget', 15)),
               el('span', { class: 'lw-live-text' },
                 el('span', { class: 'lw-live-name', text: label }),
-                subParts.length ? el('span', { class: 'lw-live-sub', text: subParts.join(' · ') }) : null));
+                authorName ? el('span', { class: 'lw-live-sub', text: authorName }) : null),
+              liveRowBadge(w));
             floatBtn.addEventListener('keydown', (ev) => {
               if (ev.key === 'Enter' && ev.shiftKey && typeof host.jump === 'function') {
                 ev.preventDefault(); ev.stopPropagation();
@@ -11271,9 +11344,28 @@
                 host.jump(w.message_id, w.conversation_id || cid);
               },
             }, ico('route', 14)) : null;
-            ul.append(el('li', { class: 'lw-live-row' }, floatBtn, jumpBtn));
-          });
-          body.replaceChildren(ul);
+            const unlistBtn = w.mode === 'static' && w.can_quick_list && !isConvReadOnlyIn(cid) ? el('button', {
+              type: 'button', class: 'lw-live-jump lw-live-unlist ctl-face is-icon', 'data-mid': String(w.message_id),
+              'aria-label': `Remove ${label} from this list`, title: 'Remove from list',
+              onclick: async (ev) => {
+                ev.stopPropagation();
+                if (await setQuickListed(w.message_id, false, null) && liveMenu === m) m.reload();
+              },
+            }, ico('list', 14)) : null;
+            return el('li', { class: 'lw-live-row' }, floatBtn, unlistBtn, jumpBtn);
+          };
+          // Headings only where a chat has both kinds; each says how many there are on all pages.
+          const liveCount = Number(res.live_count) || 0, staticCount = m.totalCount - liveCount;
+          const both = liveCount > 0 && staticCount > 0;
+          // Read just before the rows go: what the keyboard was on, so a list that changed under it keeps the place.
+          const at = document.activeElement, atRow = at && at.closest && menu.contains(at) ? at.closest('.lw-live-row') : null;
+          const place = atRow && { mid: at.dataset.mid, unlist: at.classList.contains('lw-live-unlist'), jump: at.classList.contains('lw-live-jump'),
+            i: Array.from(body.querySelectorAll('.lw-live-row')).indexOf(atRow) };
+          body.replaceChildren(...[['Live', lives, liveCount], ['Static', statics, staticCount]]
+            .filter(([, rows]) => rows.length).flatMap(([name, rows, n]) => [
+              both ? el('div', { class: 'lw-live-sec', 'aria-hidden': 'true' }, el('span', { text: name }), el('span', { class: 'tnum', text: String(n) })) : null,
+              el('ul', { class: 'lw-live-list', 'aria-label': `${name} widgets` }, ...rows.map(rowOf)),
+            ]).filter(Boolean));
 
           if (m.totalPages > 1) {
             const prevBtn = el('button', {
@@ -11297,10 +11389,19 @@
           if (focusHint === 'prev' || focusHint === 'next') {
             const want = foot.querySelector(`.lw-live-pg[data-dir="${focusHint}"]:not(:disabled)`)
               || foot.querySelector('.lw-live-pg:not(:disabled)')
-              || ul.querySelector('.lw-live-item');
+              || body.querySelector('.lw-live-item');
             if (want) want.focus({ preventScroll: true });
+          } else if (focusHint === 'keep') {
+            if (place) {
+              const rows = Array.from(body.querySelectorAll('.lw-live-row'));
+              const same = rows.find((r) => r.querySelector('.lw-live-item').dataset.mid === place.mid);
+              const row = same || rows[Math.min(place.i, rows.length - 1)];
+              const want = (same && place.unlist && row.querySelector('.lw-live-unlist'))
+                || (same && place.jump && row.querySelector('.lw-live-jump:not(.lw-live-unlist)')) || row.querySelector('.lw-live-item');
+              want.focus({ preventScroll: true });
+            } else if (!menu.contains(document.activeElement) && !elsewhere()) menu.focus({ preventScroll: true });
           } else {
-            const first = ul.querySelector('.lw-live-item');
+            const first = body.querySelector('.lw-live-item');
             if (first) first.focus({ preventScroll: true });
           }
         } catch (e) {
@@ -11326,14 +11427,15 @@
             return;
           }
           const retryBtn = el('button', { type: 'button', class: 'quiet lw-live-retry ctl-face', text: 'Retry', onclick: () => loadPage(m.page) });
-          body.replaceChildren(el('div', { class: 'lw-live-err', role: 'alert' }, el('span', { text: 'Could not load live widgets.' }), retryBtn));
+          body.replaceChildren(el('div', { class: 'lw-live-err', role: 'alert' }, el('span', { text: 'Could not load widgets.' }), retryBtn));
           foot.hidden = true;
           reposition();
-          retryBtn.focus({ preventScroll: true });
+          if (!(focusHint === 'keep' && elsewhere())) retryBtn.focus({ preventScroll: true });
         } finally {
           if (m.abort === ctl) m.abort = null;
         }
       };
+      m.reload = () => loadPage(m.page, 'keep');
 
       menu.addEventListener('keydown', (ev) => {
         if (isSub) {
@@ -11366,7 +11468,7 @@
         const ae = document.activeElement;
         const rowEl = ae && ae.closest ? ae.closest('.lw-live-row') : null;
         const rowMain = rowEl ? rowEl.querySelector('.lw-live-item') : null;
-        const rowJump = rowEl ? rowEl.querySelector('.lw-live-jump') : null;
+        const rowBtns = rowEl ? Array.from(rowEl.querySelectorAll('button')) : [], col = rowBtns.indexOf(ae);
         const idx = rowMain ? rows.indexOf(rowMain) : -1;
         if (ev.key === 'ArrowDown' && rows.length) {
           ev.preventDefault();
@@ -11378,10 +11480,10 @@
           ev.preventDefault(); rows[0].focus();
         } else if (ev.key === 'End' && rows.length) {
           ev.preventDefault(); rows[rows.length - 1].focus();
-        } else if (ev.key === 'ArrowRight' && ae === rowMain && rowJump) {
-          ev.preventDefault(); rowJump.focus();
-        } else if (ev.key === 'ArrowLeft' && ae === rowJump && rowMain) {
-          ev.preventDefault(); rowMain.focus();
+        } else if (ev.key === 'ArrowRight' && col >= 0 && rowBtns[col + 1]) {
+          ev.preventDefault(); rowBtns[col + 1].focus();
+        } else if (ev.key === 'ArrowLeft' && col > 0) {
+          ev.preventDefault(); rowBtns[col - 1].focus();
         } else if (ev.key === 'PageDown' && m.page < m.totalPages) {
           ev.preventDefault(); loadPage(m.page + 1, 'next');
         } else if (ev.key === 'PageUp' && m.page > 1) {

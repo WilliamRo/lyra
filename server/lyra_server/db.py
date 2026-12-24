@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 65
+SCHEMA_VERSION = 66
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -945,6 +945,9 @@ COMMIT;""")
       if v < 65:
         self._migrate_v65()
         v = 65
+      if v < 66:
+        self._migrate_v66()
+        v = 66
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1081,6 +1084,20 @@ COMMIT;""")
           c.execute(statement)
       migrate_guest_origins(c, now, shell_days)
       c.execute("UPDATE meta SET value='45' WHERE key='schema_version'")
+
+  def _migrate_v66(self):
+    """Task #456: static widgets people put in their chat's Widgets list. None are in it to start with."""
+    steps = ['BEGIN IMMEDIATE;']
+    if 'quick_listed' not in {r[1] for r in self.conn.execute('PRAGMA table_info(widget_states)')}:
+      steps.append('ALTER TABLE widget_states ADD COLUMN quick_listed '
+                   'INTEGER NOT NULL DEFAULT 0 CHECK (quick_listed IN (0, 1));')
+    steps.append("PRAGMA user_version=66; UPDATE meta SET value='66' WHERE key='schema_version'; COMMIT;")
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      if self.conn.in_transaction:
+        self.conn.rollback()
+      raise
 
   def _migrate_v65(self):
     """Task #437: records and reactions for widgets, and settings for idle visits. Existing widgets start with none."""

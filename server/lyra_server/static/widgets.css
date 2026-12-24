@@ -39,7 +39,7 @@
 .lw-card.is-expanded .lw-bot { max-width: 16em; }
 .lw-card.is-floating .lw-head { gap: .25rem; padding: .2rem .2rem .2rem .4rem; }
 .lw-card.is-floating .lw-bot, .lw-card.is-dock .lw-bot { min-width: 22px; max-width: 7em; padding: 0 .35rem 0 .3rem; gap: .22rem; }
-.lw-card.is-floating:not(.is-dock) .lw-tool:not(.is-tl):not(.is-head-left):not(.lw-comment-btn) { width: 26px; height: 26px; min-height: 26px; }
+.lw-card.is-floating:not(.is-dock) .lw-tool:not(.is-tl):not(.is-head-left):not(.lw-comment-btn):not(.lw-list-btn) { width: 26px; height: 26px; min-height: 26px; }
 .lw-card.is-floating:not(.is-dock) .lw-tool.float.is-pill { width: auto; padding: 0 .45rem 0 .35rem; gap: .2rem; font-size: .74rem; }
 .lw-quiet { flex: none; font-size: .72rem; color: var(--muted); }
 .lw-private { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px;
@@ -190,6 +190,15 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
 .lw-dock-pad { padding-top: var(--lw-dock-h, 0px) !important; }
 .lw-card.has-menu { overflow: visible; }      /* R3: an open More menu is never clipped by a short card */
 .lw-tool[aria-pressed="true"] { --ctl-bg: var(--btn-primary-bg); color: var(--accent); background: var(--ctl-host-bg, var(--ctl-bg)); }
+/* Task #456: a static widget's place in the chat's Widgets list. Filled means it is there, so colour is not the only sign. */
+:is(.lw-list-btn[aria-pressed="true"], .lw-live-unlist, .lw-menu [data-lw-act="quick-list"].is-active) path { fill: currentColor; }
+.lw-card.is-floating:not(.is-dock) .lw-tool.lw-list-btn { width: 28px; height: 28px; min-height: 28px; }
+@media (width >= 640px) and (pointer: coarse) {
+  .lw-card:is(.is-floating, .is-expanded):not(.is-dock) .lw-tool.lw-list-btn { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
+  /* In the chat it lines up with the 30 px buttons beside it; its 44 px for a finger reach into the empty header around it. */
+  .lw-card:not(.is-floating, .is-expanded) .lw-list-btn { position: relative; }
+  .lw-card:not(.is-floating, .is-expanded) .lw-list-btn::after { content: ""; position: absolute; inset: -7px 0 -7px -14px; }
+}
 /* Task #357 / #392: on phone dock, pair collapse and put-back buttons at the far right. */
 .lw-card.is-dock .lw-tool.float, .lw-card.is-dock .lw-tool.dockt { order: 9; }
 .lw-tool.float.is-pill { width: auto; display: inline-flex; align-items: center; gap: .3rem; padding: 0 .6rem 0 .45rem;
@@ -210,6 +219,9 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
 .lw-live-title { font-size: .74rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
 .lw-live-count { font-size: .74rem; font-weight: 600; }
 .lw-live-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 1px; }
+.lw-live-sec { display: flex; align-items: baseline; gap: .35rem; padding: .3rem .65rem .15rem; font-size: .72rem; font-weight: 600; color: var(--muted); }
+.lw-live-sec .tnum { font-weight: 400; }
+.lw-live-list + .lw-live-sec { margin-top: .25rem; padding-top: .4rem; border-top: 1px solid var(--line); }
 .lw-live-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .lw-live-item { flex: 1 1 auto; min-width: 0; }
 .lw-live-text { flex: 1 1 auto; min-width: 0; display: grid; gap: 1px; text-align: left; }
@@ -221,6 +233,9 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
 .lw-live-jump:hover, .lw-live-jump:focus-visible { --ctl-bg: var(--hover); background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--text); outline: none; }
 .lw-live-jump:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
 .lw-live-empty { margin: 0; padding: .6rem .65rem; font-size: .82rem; color: var(--muted); text-align: center; }
+.lw-live-empty > p { margin: 0; }
+.lw-live-empty > p + p { margin-top: .15rem; font-size: .76rem; }
+.lw-live-empty > p:first-child:not(:last-child) { font-weight: 600; color: var(--text); }
 .lw-live-err { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .5rem .6rem; font-size: .8rem; color: var(--bad); }
 .lw-live-foot { display: flex; align-items: center; justify-content: space-between; gap: .35rem;
   margin-top: .25rem; padding: .3rem .25rem .1rem; border-top: 1px solid var(--line); }
@@ -694,11 +709,12 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
 .lw-live-menu.is-submenu .lw-sub-tile.is-custom img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .lw-live-menu.is-submenu .lw-sub-tile.is-custom[data-fit="contain"] img { width: 72%; height: 72%; object-fit: contain; }
 .lw-live-menu.is-submenu .lw-sub-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
-.lw-live-menu.is-submenu .lw-sub-state { flex: none; display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); white-space: nowrap; }
-.lw-live-menu.is-submenu .lw-sub-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--accent); }
-.lw-live-menu.is-submenu .lw-sub-state.is-float .lw-sub-dot { background: color-mix(in srgb, var(--text) 50%, transparent); }
-.lw-live-menu.is-submenu .lw-sub-state.is-min .lw-sub-dot { background: var(--warn); }
-.lw-live-menu.is-submenu .lw-sub-state.is-ended .lw-sub-dot { background: var(--muted); }
+.lw-live-menu .lw-sub-state { flex: none; display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+.lw-live-menu .lw-sub-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--accent); }
+.lw-live-menu .lw-sub-state.is-float .lw-sub-dot { background: color-mix(in srgb, var(--text) 50%, transparent); }
+.lw-live-menu .lw-sub-state.is-min .lw-sub-dot { background: var(--warn); }
+.lw-live-menu .lw-sub-state.is-ended .lw-sub-dot { background: var(--muted); }
+.lw-live-menu .lw-sub-state.is-static .lw-sub-dot { background: none; box-shadow: inset 0 0 0 1.5px var(--muted); }
 .lw-live-menu.is-submenu .lw-sub-spin {
   width: 12px; height: 12px; flex: none; border-radius: 50%;
   border: 1.5px solid var(--line-strong); border-top-color: var(--muted);

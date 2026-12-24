@@ -285,6 +285,7 @@ def _metadata(w, editor):
     original_creator=_person_meta(w, 'oc', 'original_creator_principal_id') if oc_id is not None else None,
     author=_person_meta(w, 'au', 'author_principal_id') if au_id is not None else None,
     is_guest_author=(au_kind == 'guest'),
+    quick_listed=bool(w['quick_listed']) if 'quick_listed' in keys else False,
     quiet_actions=quiet_actions,
     allow_collab_with_bot=allow_collab,
     allow_guest_audio=allow_guest_audio,
@@ -727,7 +728,7 @@ class WidgetsMixin:
     now = self.now()
     widgets = self._batched(
         'SELECT ' + EDITOR_COLUMNS + 'w.message_id,w.bundle_sha256,w.controller_principal_id,w.ended,w.ended_reason,'
-        'w.original_creator_principal_id,w.author_principal_id,w.created_via_token,w.quiet_actions,w.allow_collab_with_bot,w.allow_guest_audio,'
+        'w.original_creator_principal_id,w.author_principal_id,w.created_via_token,w.quiet_actions,w.allow_collab_with_bot,w.allow_guest_audio,w.quick_listed,'
         + ','.join('w.' + k for k in META) + ',m.conversation_id,cv.kind AS conv_kind,wn.name AS custom_name,'
         'p.handle,p.display_name,'
         'oc.handle AS oc_handle,oc.display_name AS oc_display_name,oc.kind AS oc_kind,'
@@ -793,6 +794,7 @@ class WidgetsMixin:
         "JOIN conversations cv ON cv.id=m.conversation_id AND cv.kind!='human_dm' "
         'WHERE cm.principal_id=? AND m.id IN ({marks})', widget_ids, head=(pid,), c=c)}
     rename_cache = {}
+    list_cache = {}
     caps_cache = {}
     if pid is not None and widgets:
       with self.db.read() as snapshot:
@@ -815,6 +817,7 @@ class WidgetsMixin:
           mid = w['message_id']
           if cid not in rename_cache:
             rename_cache[cid] = self._can_rename_widget_in_conv(conn, live_viewer, cid, w['conv_kind'])
+            list_cache[cid] = self._can_quick_list_in_conv(conn, live_viewer, cid, w['conv_kind'])
           if not viewer_ok:
             caps_cache[mid] = (False, False, False)
             continue
@@ -879,6 +882,7 @@ class WidgetsMixin:
                 bot_event_seq=bot_event_seqs.get(mid, 0),
                 media_ids=media_ids_by_mid.get(mid, []),
                 can_rename=rename_cache.get(cid, False),
+                can_quick_list=w['mode'] == 'static' and list_cache.get(cid, False),
                 can_edit_state=can_s, can_edit_code=can_c,
                 can_edit=(can_s or can_c), can_reopen=can_r)
       if w['quiet_actions']:
@@ -970,6 +974,12 @@ class WidgetsMixin:
     if live_viewer['kind'] == 'agent' and live_viewer['role'] in ('consul', 'senator'):
       return bool(self._can_chat(c, cid, live_viewer))
     return False
+
+  def _can_quick_list_in_conv(self, c, live_viewer, cid, conv_kind):
+    """Who chooses the static widgets in a chat's Widgets list: the Owner, as for names, and every agent in the chat."""
+    if live_viewer and live_viewer['status'] == 'admitted' and live_viewer['kind'] == 'agent':
+      return bool(self._can_chat(c, cid, live_viewer))
+    return self._can_rename_widget_in_conv(c, live_viewer, cid, conv_kind)
 
   def _widget(self, c, actor, mid, *, post=False, controller=False, include_all=False):
     w = c.execute('SELECT ' + EDITOR_COLUMNS + 'w.*, m.conversation_id,m.body,cv.kind AS conv_kind,'
@@ -1107,12 +1117,13 @@ class WidgetsMixin:
       bot_proj = _bot_view(bot_row, w, now, admin=admin_view)
       rec = _receipt(last, bot_label=bot_proj['label'] if bot_proj else None)
       can_rename = self._can_rename_widget_in_conv(c, live_actor, w['conversation_id'], w['conv_kind'])
+      can_quick_list = not live and self._can_quick_list_in_conv(c, live_actor, w['conversation_id'], w['conv_kind'])
       media_list = self._widget_media_manifest(c, mid, viewer=actor)
       out = dict(_metadata(w, editor), message_id=mid, bundle_sha256=w['bundle_sha256'], viewer=viewer,
                  can_edit_state=can_state, can_edit_code=can_code, can_edit=(can_state or can_code),
                  can_reopen=can_reopen, can_takeover_lease=can_takeover,
                  can_manage_collaborators=manage, can_view_audit=(live or w['mode'] == 'static'),
-                 can_rename=can_rename, edit_lease=self._active_lease_view(c, actor, mid, now),
+                 can_rename=can_rename, can_quick_list=can_quick_list, edit_lease=self._active_lease_view(c, actor, mid, now),
                  recent_chat=self._chat_page(c, actor, w, None, 20), public=json.loads(w['public_json']),
                  private=json.loads(mine[0]) if mine else None, my_action=rec, bot=bot_proj,
                  bot_event_seq=_bot_event_seq(c, mid),
@@ -1549,7 +1560,7 @@ class WidgetsMixin:
     if isinstance(data, dict) and 'link_widget_message_id' in data:
       return self._link_widget(actor, cid, data, source=source)
     _fields(data, 'upload_id html mode title summary height_hint body controller_principal_id public '
-                  'private_states client_msg_id quiet_actions allow_collab_with_bot media_attachment_ids')
+                  'private_states client_msg_id quiet_actions allow_collab_with_bot media_attachment_ids quick_listed')
     media_ids = (
       self._validate_widget_media_ids(actor, data['media_attachment_ids'])
       if 'media_attachment_ids' in data else []
@@ -1561,6 +1572,7 @@ class WidgetsMixin:
     allow_collab = data.get('allow_collab_with_bot', False)
     if type(quiet_actions) is not bool or type(allow_collab) is not bool:
       raise ApiError(422, 'bad_widget')
+    quick_listed = self._new_quick_listed(actor, data, mode)
     if guest and 'private_states' in data:
       raise ApiError(403, 'guest_private_states_forbidden', 'private_states are forbidden on Guest-authored widgets')
     if mode == 'static':
@@ -1662,10 +1674,10 @@ class WidgetsMixin:
       self._bind_widget_upload(c, actor, cid, mid, uid, packed, now)
       c.execute('INSERT INTO widget_states(message_id,bundle_sha256,mode,title,summary,height_hint,'
                 'controller_principal_id,public_json,updated_at,original_creator_principal_id,'
-                'author_principal_id,created_via_token,quiet_actions,allow_collab_with_bot) '
-                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                'author_principal_id,created_via_token,quiet_actions,allow_collab_with_bot,quick_listed) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (mid, sha, mode, title, summary, height, ctrl, public, now, actor['id'], actor['id'],
-                 via_token, int(quiet_actions), int(allow_collab)))
+                 via_token, int(quiet_actions), int(allow_collab), quick_listed))
       self._change_private(c, mid, private, 1, now)
       if media_ids:
         self._check_and_bind_widget_media(c, actor, cid, mid, media_ids, now, existing_ids=())
@@ -3747,17 +3759,78 @@ class WidgetsMixin:
       'renamed_at': now if name is not None else None,
     }
 
-  def list_conversation_widgets(self, actor, cid, *, page=1, limit=5, mode='live', active=True, include_all=False):
+  # --- Task #456: the static widgets in a chat's Widgets list (live ones are always in it) ---
+
+  @staticmethod
+  def _new_quick_listed(actor, data, mode):
+    """The quick_listed value (0 or 1) for a widget being created."""
+    listed = data.get('quick_listed', False)
+    if type(listed) is not bool:
+      raise ApiError(422, 'bad_widget', 'quick_listed must be true or false')
+    if listed and actor['kind'] == 'guest':
+      raise ApiError(403, 'quick_list_forbidden', 'Guests cannot change the Widgets list')
+    if listed and mode != 'static':
+      raise ApiError(422, 'static_widgets_only', 'live widgets are always in the Widgets list')
+    return int(listed)
+
+  def set_widget_quick_listed(self, actor, mid, data):
+    """Put a static widget in its chat's Widgets list, or take it out. The widget, its state and rev stay the same."""
+    _id(mid)
+    _fields(data, 'listed')
+    listed = data.get('listed')
+    if type(listed) is not bool:
+      raise ApiError(422, 'bad_quick_list', 'listed must be true or false')
+    with self.db.tx() as c:
+      live = self._principal(c, actor['id']) if actor and 'id' in actor.keys() else None
+      if not live or live['status'] != 'admitted' or live['kind'] == 'guest':
+        raise ApiError(403, 'quick_list_forbidden', 'Guests cannot change the Widgets list')
+      w = c.execute(
+        'SELECT w.mode, w.rev, w.ended, w.quick_listed, m.conversation_id, m.state AS msg_state, cv.kind AS conv_kind '
+        'FROM widget_states w JOIN messages m ON m.id=w.message_id JOIN conversations cv ON cv.id=m.conversation_id '
+        'WHERE w.message_id=?', (mid,)).fetchone()
+      if not w:
+        raise ApiError(404, 'no_widget')
+      cid = w['conversation_id']
+      if not self._can_quick_list_in_conv(c, live, cid, w['conv_kind']):
+        raise ApiError(403, 'not_member', 'you are not a member of this conversation')
+      if w['msg_state'] == 'cancelled':
+        raise ApiError(404, 'no_widget')
+      if w['mode'] != 'static':
+        raise ApiError(422, 'static_widgets_only', 'live widgets are always in the Widgets list')
+      changed = bool(w['quick_listed']) != listed
+      if changed:
+        rl_key = f'widget_quick_list:{live["id"]}'
+        wait = self._widget_rename_rl.retry_after([rl_key])
+        if wait:
+          raise ApiError(429, 'quick_list_rate', 'Too many changes to the Widgets list. Try again shortly.', retry_after=wait)
+        self._widget_rename_rl.fail([rl_key])
+        c.execute('UPDATE widget_states SET quick_listed=? WHERE message_id=?', (int(listed), mid))
+        extra = {}
+        if w['conv_kind'] == 'human_dm':
+          extra = {'conversation_kind': 'human_dm', 'member_ids': [r[0] for r in c.execute(
+            'SELECT principal_id FROM conversation_members WHERE conversation_id=? ORDER BY principal_id', (cid,))]}
+        self.events.append(c, 'widget', conversation_id=cid, message_id=mid, rev=w['rev'], ended=bool(w['ended']),
+                           quick_listed=listed, **extra)
+    if changed:
+      self.events.notify()
+    return {'ok': True, 'changed': changed, 'message_id': mid, 'conversation_id': cid, 'quick_listed': listed}
+
+  def list_conversation_widgets(self, actor, cid, *, page=1, limit=5, mode='live', active=True, listed=False,
+                                include_all=False):
+    """A chat's widgets, newest first. With `listed`, what its Widgets list shows: the live ones, then the static ones
+    people put in it, plus `live_count` so a page can tell where the static ones start."""
     _id(cid)
     if (type(page) is not int or not 1 <= page <= 100000
         or type(limit) is not int or not 1 <= limit <= 20
         or mode not in ('live', 'static', 'all')
-        or type(active) is not bool):
+        or type(active) is not bool
+        or type(listed) is not bool):
       raise ApiError(422, 'bad_widget_list_query', 'invalid widget list query parameters')
     with self.db.read() as c:
       conv = self._widget_access(c, actor, cid, post=False, include_all=include_all)
       live_actor = self._principal(c, actor['id'])
       can_rename = self._can_rename_widget_in_conv(c, live_actor, cid, conv['kind'])
+      can_quick_list = self._can_quick_list_in_conv(c, live_actor, cid, conv['kind'])
       where = ["m.conversation_id=?", "m.message_kind='widget'", "m.state!='cancelled'"]
       params = [cid]
       if mode != 'all':
@@ -3765,17 +3838,19 @@ class WidgetsMixin:
         params.append(mode)
       if active:
         where.append('w.ended=0')
+      if listed:
+        where.append("(w.mode='live' OR w.quick_listed=1)")
       clause = ' AND '.join(where)
-      total_count = int(c.execute(
-        f'SELECT COUNT(*) FROM messages m JOIN widget_states w ON w.message_id=m.id WHERE {clause}',
-        tuple(params),
-      ).fetchone()[0])
+      total_count, live_count = c.execute(
+        f"SELECT COUNT(*), COALESCE(SUM(w.mode='live'), 0) FROM messages m JOIN widget_states w ON w.message_id=m.id "
+        f'WHERE {clause}', tuple(params),
+      ).fetchone()
       total_pages = (total_count + limit - 1) // limit if total_count else 0
       offset = (page - 1) * limit
       has_more = (page * limit) < total_count
       rows = c.execute(
         'SELECT m.id AS message_id, m.conversation_id, m.created_at, '
-        'w.mode, w.title, w.summary, w.ended, w.rev, w.updated_at, w.author_principal_id, '
+        'w.mode, w.title, w.summary, w.ended, w.rev, w.updated_at, w.author_principal_id, w.quick_listed, '
         'wn.name AS custom_name, '
         'au.handle AS au_handle, au.display_name AS au_display_name, au.kind AS au_kind, '
         '(pm.message_id IS NOT NULL) AS is_pinned '
@@ -3785,7 +3860,7 @@ class WidgetsMixin:
         'LEFT JOIN principals au ON au.id=w.author_principal_id '
         'LEFT JOIN pinned_messages pm ON pm.conversation_id=m.conversation_id AND pm.message_id=m.id '
         f'WHERE {clause} '
-        'ORDER BY m.id DESC LIMIT ? OFFSET ?',
+        f"ORDER BY {'w.mode, ' if listed else ''}m.id DESC LIMIT ? OFFSET ?",      # 'live' sorts before 'static'
         (*params, limit, offset),
       ).fetchall()
       items = []
@@ -3808,6 +3883,8 @@ class WidgetsMixin:
           'created_at': r['created_at'],
           'updated_at': r['updated_at'],
           'can_rename': can_rename,
+          'quick_listed': bool(r['quick_listed']),
+          'can_quick_list': can_quick_list and r['mode'] == 'static',
           'is_pinned': bool(r['is_pinned']),
           'author': author,
         })
@@ -3820,6 +3897,8 @@ class WidgetsMixin:
         'has_more': has_more,
         'widgets': items,
       }
+      if listed:
+        out['live_count'] = live_count
     mask = for_viewer(self.db, actor)
     return mask.project(out) if mask else out
 

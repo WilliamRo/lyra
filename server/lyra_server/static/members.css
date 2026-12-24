@@ -296,6 +296,7 @@ html[data-kb="1"] .drawer-sheet { padding-bottom: 0; }
 .lw-sub-state.is-float .lw-sub-dot { background: color-mix(in srgb, var(--text) 50%, transparent); }
 .lw-sub-state.is-min .lw-sub-dot { background: var(--warn); }
 .lw-sub-state.is-ended .lw-sub-dot { background: var(--muted); }
+.lw-sub-state.is-static .lw-sub-dot { background: none; box-shadow: inset 0 0 0 1.5px var(--muted); }
 .lw-sub-spin {
   width: 12px; height: 12px; flex: none; border-radius: 50%;
   border: 1.5px solid var(--line-strong); border-top-color: var(--muted);

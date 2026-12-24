@@ -74,12 +74,12 @@ class StarterTests(unittest.TestCase):
     with tempfile.TemporaryDirectory() as tmp:
       path = Path(tmp) / 'db.sqlite'
       with closing(db.Database(path)) as store:
-        self.assertEqual(store._version(), 65)
+        self.assertEqual(store._version(), 66)
         sql = [tuple(r) for r in store.all("SELECT name,sql FROM sqlite_master WHERE name LIKE '%widget_chat%' ORDER BY name")]
       as_v48(path)
       for _ in range(2):
         with closing(db.Database(path)) as store:
-          self.assertEqual(store._version(), 65)
+          self.assertEqual(store._version(), 66)
           self.assertEqual([tuple(r) for r in store.all(
             "SELECT name,sql FROM sqlite_master WHERE name LIKE '%widget_chat%' ORDER BY name")], sql)
           self.assertIsNone(store.one('PRAGMA foreign_key_check'))
@@ -301,7 +301,7 @@ class WidgetChatTests(_GuestFederationBase):
           table = 'widget_chat_messages' if version == '49' else 'v49_widget_chat_messages'
           self.assertEqual(c.execute(f'SELECT body FROM {table} WHERE id=?', (line['id'],)).fetchone()[0], 'preserved')
       with closing(db.Database(path)) as store:
-        self.assertEqual(store._version(), 65)
+        self.assertEqual(store._version(), 66)
         self.assertEqual(store.one('SELECT body FROM widget_chat_messages WHERE id=?', (line['id'],))[0], 'preserved')
         self.assertIsNotNone(store.one('SELECT 1 FROM widget_chat_receipts WHERE chat_id=?', (line['id'],)))
         self.assertIsNone(store.one('PRAGMA foreign_key_check'))

@@ -822,7 +822,7 @@ class GuestsMixin(GuestTokensMixin):
                          'acked_actions', 'rejected_actions', 'author_principal_id', 'is_guest_author',
                          'last_edited_by', 'last_edited_at', 'collaborators_changed',
                          'bot', 'bot_event_seq', 'bot_lifecycle', 'quiet_actions', 'quiet_action_count', 'allow_collab_with_bot',
-                         'allow_guest_audio', 'renamed',
+                         'allow_guest_audio', 'renamed', 'quick_listed',
                          'last_edited_by_kind', 'last_edited_by_bot_label', 'public'),
               'widget_lease': ('conversation_id', 'message_id', 'action', 'holder', 'taken_from', 'scope', 'expires_at'),
               'widget_chat': ('conversation_id', 'message_id', 'chat_id', 'sender', 'sender_kind', 'bot_label', 'body', 'created_at'),

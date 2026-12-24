@@ -295,6 +295,8 @@ _WIDGET_TOOLS = (
                mode={'type': 'string', 'enum': ['live', 'static']}, height_hint={'type': 'integer', 'minimum': 96, 'maximum': 640},
                body={'type': 'string'}, controller_principal_id=_pos_int_schema(), client_msg_id={'type': 'string'},
                quiet_actions={'type': 'boolean'}, allow_collab_with_bot={'type': 'boolean'},
+               quick_listed={'type': 'boolean', 'default': False, 'description': "Put a static widget in the chat's Widgets "
+                             'list. Leave it out for one-off charts and mock-ups. Live widgets are always in the list.'},
                **_WIDGET_CONTENT),
   _tool_schema('widget_state', 'Supply only message_id to read your view and recent chat. Include expected_rev to patch permitted fields.',
                ('message_id',), message_id=_pos_int_schema(), expected_rev=_pos_int_schema(),
@@ -361,7 +363,9 @@ _WIDGET_TOOLS = (
                page={'type': 'integer', 'minimum': 1, 'default': 1},
                limit={'type': 'integer', 'minimum': 1, 'maximum': 20, 'default': 5},
                mode={'type': 'string', 'enum': ['live', 'static', 'all'], 'default': 'live'},
-               active={'type': 'boolean', 'default': True}),
+               active={'type': 'boolean', 'default': True},
+               listed={'type': 'boolean', 'default': False, 'description': "With mode all: what the chat's Widgets list "
+                       'shows, live widgets first, then the static ones people put in it.'}),
   _tool_schema('widget_search', 'Search named widgets across readable conversations.',
                ('q',), q={'type': 'string', 'maxLength': 100},
                limit={'type': 'integer', 'minimum': 1, 'maximum': 25, 'default': 8},
@@ -1852,11 +1856,12 @@ def _widget_handler(tool):
       limit = _opt_int(args, 'limit', minimum=1, maximum=20)
       mode = 'live' if args.get('mode') is None else _req_str(args, 'mode')
       active = _opt_bool(args, 'active', True)
+      listed = _opt_bool(args, 'listed', False)
       with app.db.lock:
         ra = _read_all(app, principal)
         result = app.list_conversation_widgets(
           principal, cid, page=page, limit=5 if limit is None else limit,
-          mode=mode, active=active, include_all=ra,
+          mode=mode, active=active, listed=listed, include_all=ra,
         )
         _note_reads(app, principal, ra, [cid], 'widget_list')
       return 200, {}, _tool_ok(result)

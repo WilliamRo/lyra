@@ -3389,7 +3389,7 @@ function onEvent(type, ev) {
     case 'widget':
     case 'widget_action':
       if (type === 'widget' && (d.ended || d.reopened || d.renamed)) refreshWidgetRefs(d.conversation_id, syncing);
-      if (type === 'widget') { atriumUI?.on('widget', d); window.invalidateGroupWidgetCount?.(d.conversation_id); }
+      if (type === 'widget') { atriumUI?.on('widget', d); window.invalidateGroupWidgetCount?.(d.conversation_id, d); }
       if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
       widgetsUI?.onEvent(type, d, 'local');
       if (inConv && type === 'widget_action') invalidate(d.status === 'pending' ? { convAppend: true } : { convDirtyId: d.action_message_id });
@@ -7521,7 +7521,7 @@ function renderConvMenu(focusSel) {
   menu.append(h('button', {
     type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'live-widgets',
     onclick: () => { const a = m.trigger?.isConnected ? m.trigger : m; closeConvMenu(false); openLiveWidgets(a, c.id, { triggerEl: m.trigger, anyConv: true }); },
-  }, ctxIcon('widget'), h('span', { class: 'ctx-label', text: 'Live widgets' })));
+  }, ctxIcon('widget'), h('span', { class: 'ctx-label', text: 'Widgets' })));
   if (!isGuest() && !B.isTeam(c)) {
     if (menu.firstChild) menu.append(h('div', { class: 'ctx-sep', role: 'separator' }));
     if (c.kind === 'owner_agent') renderAgentDmSection(menu, m, c);
@@ -9201,7 +9201,7 @@ function renderThread() {
 function headerTools() {
   if (!S.conv || S.conv.id == null) return [];
   return [
-    h('button', { type: 'button', class: 'icon-btn conv-widgets-btn ctl-face is-icon', 'aria-label': 'Live widgets', 'data-tip': 'Live widgets (W)',
+    h('button', { type: 'button', class: 'icon-btn conv-widgets-btn ctl-face is-icon', 'aria-label': 'Widgets', 'data-tip': 'Widgets (W)',
       'aria-haspopup': 'dialog', 'aria-expanded': 'false', 'aria-keyshortcuts': 'W',
       onclick: (ev) => openLiveWidgets(ev.currentTarget, S.conv.id, { toggle: true, triggerEl: ev.currentTarget }) }, icon('widget', 17)),
     h('button', { type: 'button', class: 'icon-btn conv-search-btn ctl-face is-icon', 'aria-label': 'Search chat', 'data-tip': 'Search chat (F)',

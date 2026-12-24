@@ -2017,6 +2017,11 @@ def h_widget_rename(ctx, mid):
   return ctx.app.rename_widget(ctx.principal, int(mid), ctx.body(unique_fields=True))
 
 
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/quick-list', EITHER)
+def h_widget_quick_list(ctx, mid):
+  return ctx.app.set_widget_quick_listed(ctx.principal, int(mid), ctx.body(unique_fields=True))
+
+
 @route('POST', r'/api/v1/messages/(\d{1,19})/widget/lease', SHARED)
 def h_widget_lease_acquire(ctx, mid):
   if ctx.is_widget_bot:
@@ -2041,7 +2046,7 @@ def h_widget_reopen(ctx, mid):
 @route('GET', r'/api/v1/conversations/(\d{1,19})/widgets', SHARED)
 def h_conv_widgets_list(ctx, cid):
   q = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True)
-  if set(q) - {'page', 'limit', 'mode', 'active', 'passive'} or any(len(vals) != 1 for vals in q.values()):
+  if set(q) - {'page', 'limit', 'mode', 'active', 'listed', 'passive'} or any(len(vals) != 1 for vals in q.values()):
     raise ApiError(422, 'bad_widget_list_query', 'invalid widget list query parameters')
   if 'passive' in q and q['passive'][0] != '1':
     raise ApiError(422, 'bad_widget_list_query', 'passive must be 1')
@@ -2059,9 +2064,12 @@ def h_conv_widgets_list(ctx, cid):
   active = q.get('active', ['1'])[0]
   if active not in ('0', '1'):
     raise ApiError(422, 'bad_widget_list_query', 'active must be 0 or 1')
+  listed = q.get('listed', ['0'])[0]
+  if listed not in ('0', '1'):
+    raise ApiError(422, 'bad_widget_list_query', 'listed must be 0 or 1')
   return ctx.app.list_conversation_widgets(
     ctx.principal, int(cid), page=page, limit=limit, mode=mode,
-    active=(active == '1'), include_all=ctx.can_read_all,
+    active=(active == '1'), listed=(listed == '1'), include_all=ctx.can_read_all,
   )
 
 

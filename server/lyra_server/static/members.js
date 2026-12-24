@@ -1034,31 +1034,33 @@ const groupWidgetCounts = new Map();
 let groupOvState = null;
 let groupOvBound = false;
 
-window.invalidateGroupWidgetCount = function (cid) {
+window.invalidateGroupWidgetCount = function (cid, ev) {
   if (cid == null) groupWidgetCounts.clear();
   else groupWidgetCounts.delete(Number(cid));
+  // Task #456: a static widget joined or left the list this open sheet shows.
+  if (ev && 'quick_listed' in ev && groupOvState?.expanded && groupOvState.cid === Number(cid)) groupOvState.reload?.();
 };
 
-function knownLiveWidgetCount(cid) {
+function knownWidgetCount(cid) {
   const id = Number(cid);
   const cached = groupWidgetCounts.get(id);
   if (cached && cached.sess === widgetSession && cached.acct === audioAccountGen) return cached.count;
   const seen = new Set();
   if (S.msgsConvId === id && Array.isArray(S.msgs)) {
     for (const m of S.msgs) {
-      if (m?.widget && m.widget.mode === 'live' && !m.widget.ended) seen.add(Number(m.id));
+      if (m?.widget && !m.widget.ended && (m.widget.mode === 'live' || m.widget.quick_listed)) seen.add(Number(m.id));
     }
   }
   const rts = widgetsUI?.getRuntimes?.();
   if (Array.isArray(rts)) {
     for (const rt of rts) {
-      if (rt && Number(rt.convId) === id && !rt.ended) seen.add(Number(rt.mid));
+      if (rt?.listed && Number(rt.convId) === id && !rt.ended) seen.add(Number(rt.mid));
     }
   }
   return seen.size;
 }
 
-function setLiveWidgetCount(cid, count) {
+function setWidgetCount(cid, count) {
   const id = Number(cid), n = Math.max(0, Number(count) || 0);
   groupWidgetCounts.set(id, { count: n, sess: widgetSession, acct: audioAccountGen });
   const pill = $('conv-overflow-menu')?.querySelector('[data-act="widgets"] .ctx-count');
@@ -1105,7 +1107,7 @@ function compactWidgetState(w) {
   if (w.ended) return { label: 'Ended', cls: 'ended' };
   if (rt && rt.minimized) return { label: 'Minimized', cls: 'min' };
   if (rt) return { label: 'Floating', cls: 'float' };
-  return { label: 'Live', cls: 'live' };
+  return w.mode === 'static' ? { label: 'Static', cls: 'static' } : { label: 'Live', cls: 'live' };
 }
 
 function pointInTri(p, a, b, c) {
@@ -1177,7 +1179,7 @@ function openGroupOverflowMenu(anchor, opts) {
   const g = groupInfo() || { project: null, task: null };
   const kind = c.kind, thread = !!(g.task && isThread(g.task)), guest = isGuest();
   const sheet = isPhoneViewport();
-  const count = knownLiveWidgetCount(c.id);
+  const count = knownWidgetCount(c.id);
   const idNum = thread || g.task ? g.task.id : (g.project?.id ?? c.project_id);
   const kindWord = thread ? 'Thread' : kind === 'task' ? 'Task' : 'Project';
   const headText = idNum != null ? `${convTitle(c)} · ${kindWord} #${idNum}` : `${convTitle(c)} · ${kindWord}`;
@@ -1264,21 +1266,23 @@ function openGroupOverflowMenu(anchor, opts) {
           h('span', { class: 'lw-sub-spin', 'aria-hidden': 'true' }),
           h('span', { text: 'Loading widgets…' })));
       try {
-        const res = await api('GET', `/api/v1/conversations/${c.id}/widgets?page=1&limit=5&mode=live&active=1`, undefined, {}, { signal: ctl.signal });
+        const res = await api('GET', `/api/v1/conversations/${c.id}/widgets?page=1&limit=5&mode=all&active=1&listed=1`, undefined, {}, { signal: ctl.signal });
         if (groupOvState !== st || seq !== st.seq || widgetSession !== st.sess || audioAccountGen !== st.acct) return;
-        const list = Array.isArray(res?.widgets) ? res.widgets.slice(0, 5) : [];
+        const list = res?.widgets || [], lives = list.filter((w) => w.mode === 'live').length;   // the live ones come first
         const total = Math.max(list.length, Number(res?.total_count) || 0);
-        setLiveWidgetCount(c.id, total);
+        setWidgetCount(c.id, total);
         inlineList.removeAttribute('aria-busy');
         const kids = [];
         if (!list.length) {
           kids.push(h('div', { class: 'lw-sub-empty', role: 'menuitem', 'aria-disabled': 'true' },
-            h('span', { class: 'lw-sub-empty-title', text: 'No widgets in this chat yet' }),
-            h('span', { class: 'lw-sub-empty-sub', text: 'Widgets sent here will appear in this list.' })));
+            h('span', { class: 'lw-sub-empty-title', text: 'No widgets listed here yet' }),
+            h('span', { class: 'lw-sub-empty-sub', text: guest || c.read_only ? 'Widgets listed in this chat will appear here.'
+              : 'Live widgets are listed automatically. To list a static one, choose \u201cAdd to chat widgets\u201d in its menu.' })));
         } else {
-          for (const w of list) {
+          for (const [i, w] of list.entries()) {
             const label = String(w.display_name || w.custom_name || w.title || ('Widget #' + w.message_id)).trim();
             const wst = compactWidgetState(w);
+            if (i && i === lives) kids.push(h('div', { class: 'ctx-sep', role: 'separator' }));
             kids.push(h('button', {
               type: 'button', role: 'menuitem', class: 'ctx-item lw-sub-item', 'data-mid': String(w.message_id),
               onclick: () => {
@@ -1299,7 +1303,7 @@ function openGroupOverflowMenu(anchor, opts) {
             closeConvOverflowMenu(false);
             openLiveWidgets(a, c.id, { triggerEl: a });
           },
-        }, h('span', { text: total > 5 ? `All live widgets (${total})…` : 'All live widgets' })));
+        }, h('span', { text: total > 5 ? `All widgets (${total})…` : 'All widgets' })));
         inlineList.replaceChildren(...kids);
       } catch (err) {
         if (groupOvState !== st || seq !== st.seq || err?.name === 'AbortError') return;
@@ -1316,6 +1320,7 @@ function openGroupOverflowMenu(anchor, opts) {
       }
     };
 
+    st.reload = loadInlineWidgets;
     widgetsRow.onclick = (ev) => {
       ev.stopPropagation();
       st.expanded = !st.expanded;
@@ -1351,7 +1356,7 @@ function openGroupOverflowMenu(anchor, opts) {
       st.subPending = true;
       openLiveWidgets(widgetsRow, c.id, {
         submenu: true, parentMenu: menu, parentAnchor: anchor, focusOnLoad: !!focusOnLoad,
-        onCount: (n) => { if (groupOvState === st) st.subPending = false; setLiveWidgetCount(c.id, n); },
+        onCount: (n) => { if (groupOvState === st) st.subPending = false; setWidgetCount(c.id, n); },
         onReturnToParent: () => { if (widgetsRow.isConnected) widgetsRow.focus({ preventScroll: true }); },
         onCloseAll: (rf) => closeConvOverflowMenu(rf),
         onSubmenuEnter: () => {
