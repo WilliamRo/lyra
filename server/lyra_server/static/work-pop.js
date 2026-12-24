@@ -359,7 +359,7 @@
   function scopeRows(scopeEl, opts) {
     if (opts && Array.isArray(opts.shown)) return opts;
     var lc = root.LyraLifecycle;
-    return lc && typeof lc.getScopeRows === 'function' ? lc.getScopeRows(scopeEl) : null;
+    return lc?.getLive?.(scopeEl)?.rows || null;
   }
 
   function virtualMeta(scopeEl, item, idx, summary) {
@@ -1048,7 +1048,103 @@
     return !!(s && s.open && s.frozen);
   }
 
+  // --- Working Details across a break-in (Task #463) -------------------------
+  // The server puts the stopped turn's steps and one break_in row per message in front of the new turn's steps.
+  // Until this file has loaded, lifecycle.js shows them all as plain finished steps.
+
+  var STEPS_SHOWN = 6;
+  var showEarlier = {};      // chat and agent -> the reader opened the earlier steps
+
+  function isBreak(row) { return !!row.x && row.x.kind === 'break_in'; }
+
+  // Called for every live card. Returns the label and start time, and how to choose and draw the rows.
+  function breakIn(prog, m) {
+    var rows = prog.bullets, last = rows[rows.length - 1], breaks = rows.filter(isBreak);
+    var mine = m.conversation_kind === 'owner_agent' ? 'your break-in' : 'a break-in';
+    var out = {};
+    if (last && isBreak(last)) out.label = 'Reading ' + (m.sender && m.sender.kind === 'owner' ? 'your break-in' : mine);
+    else if (last && last.x) out.label = 'Stopping for ' + mine;
+    else if (prog.summary === 'Break in') {      // the connector's title while it stops, and for a turn without a better one
+      if (m.mode !== 'steer') out.label = 'Stopping for ' + mine;
+      else if (breaks.length) out.label = 'Working';
+    }
+    if (!rows.some(function (r) { return r.x; })) return out;
+    var key = m.conversation_id + ':' + (m.recipient && m.recipient.id);
+    var focused = root.document && root.document.activeElement;
+    var hadFocus = !!focused && focused.classList.contains('work-earlier') && focused.dataset.key === key;
+    if (breaks.length) {
+      out.since = breaks[0].x.since;             // one card, one clock
+      if (prog.phase === 'thinking') prog.phase = 'working';
+    }
+    out.win = function (shown, cap) {
+      if (cap || showEarlier[key]) return { start: 0, end: shown.length };
+      return stepWindow(shown);
+    };
+    out.draw = function (card, shown, win) {
+      Array.prototype.forEach.call(card.querySelectorAll('.work-bullet'), function (li, i) {
+        var row = shown[win.start + i];
+        if (isBreak(row)) li.replaceWith(breakRow(li.ownerDocument, row.x));
+        else if (row.x) markStopped(li);
+      });
+      if (win.start || (showEarlier[key] && stepWindow(shown).start)) drawEarlier(card, shown, win, key, hadFocus);
+    };
+    return out;
+  }
+
+  // The newest turn first, then as many earlier steps as fit. Break-in rows do not count.
+  function stepWindow(shown) {
+    var from = shown.reduce(function (at, row, i) { return isBreak(row) ? i + 1 : at; }, 0);
+    var turn = shown.slice(from), open = turn.findIndex(function (r) { return r.status !== 'done'; });
+    var left = STEPS_SHOWN - turn.length;
+    if (left < 0) {
+      var start = Math.max(0, Math.min((open < 0 ? turn.length - 1 : open) - 2, -left));
+      var end = from + start + STEPS_SHOWN;
+      while (!start && from > 0 && isBreak(shown[from - 1])) from--;      // its break-in rows sit right above
+      return { start: from + start, end: end };
+    }
+    while (from > 0 && (isBreak(shown[from - 1]) || left-- > 0)) from--;
+    return { start: from, end: shown.length };
+  }
+
+  function breakRow(doc, x) {
+    var li = node(doc, 'li', 'work-break');
+    var text = String(x.text || '');
+    li.appendChild(node(doc, 'span', 'pill warn', 'Break in'));
+    li.appendChild(node(doc, 'span', 'work-break-text', text, { 'data-tip': text, 'data-tip-clip': '', 'data-tip-full': '' }));
+    if (typeof x.at === 'number') {
+      li.appendChild(node(doc, 'span', 'work-break-at', new Date(x.at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })));
+    }
+    if (typeof x.from === 'string') li.appendChild(node(doc, 'span', 'work-break-from', 'Stopped work in ' + x.from));
+    return li;
+  }
+
+  function markStopped(li) {
+    li.classList.add('is-stopped');
+    li.querySelector('.work-text').after(node(li.ownerDocument, 'span', 'work-stopped', 'Stopped'));
+    li.querySelector('.lc-sr:last-child').remove();        // it says "(done)"
+  }
+
+  function drawEarlier(card, shown, win, key, hadFocus) {
+    var n = shown.slice(0, win.start).reduce(function (sum, row) { return sum + (isBreak(row) ? 0 : row.runs || 1); }, 0);
+    var b = node(card.ownerDocument, 'button', 'work-earlier', n ? 'Show ' + n + ' earlier step' + (n === 1 ? '' : 's') : 'Hide earlier steps',
+      { type: 'button', 'aria-expanded': String(!n), 'data-key': key });
+    b.addEventListener('click', function (e) {
+      e.stopPropagation();
+      showEarlier[key] = !showEarlier[key];
+      redraw(b.closest('.live-status'));
+    });
+    if (win.start) card.firstChild.remove();               // the plain "N earlier steps done"
+    card.prepend(b);
+    if (hadFocus) b.focus({ preventScroll: true });
+  }
+
+  function redraw(el) {
+    var lc = root.LyraLifecycle, st = lc && lc.getLive && lc.getLive(el);
+    if (st) lc.updateLive(el, st.msg, st.ctx);
+  }
+
   root.LyraWorkPop = {
+    breakIn: breakIn,
     ensure: ensure,
     paint: paint,
     open: open,
@@ -1060,4 +1156,5 @@
     isOpen: isOpen,
     isFrozen: isFrozen,
   };
+  if (root.document) Array.prototype.forEach.call(root.document.querySelectorAll('.live-status'), redraw);
 })(typeof window !== 'undefined' ? window : globalThis);

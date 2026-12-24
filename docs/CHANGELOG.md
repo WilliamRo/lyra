@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Repeated break-ins and continuous Working Details (Task #463, server and static, no schema or connector change).**
+  A second break-in to the same agent is no longer refused. While the first is unread, the next one is read with it or
+  right after it. Once the agent has started on a break-in, the Owner's next one stops it again. A Senator's or Consul's
+  is read next, with at most 10 unread per agent. A stop now waits until the agent has the message it just confirmed,
+  with its files, so a break-in can no longer be lost while it says "Agent read". Working Details keep the steps of the
+  stopped turn, mark the unfinished one "Stopped", show one "Break in" row per message and count time from the first
+  message. If work stopped in another chat, Work Inspector names it. A withdrawn break-in no longer leaves a card open.
+  Labels say "Added to break-in" only when messages are really read together, and "Queued next" otherwise.
+
+
 - **Fast CI splits tests by time (Task #469, repo only).** The server and Legatus suites are split by measured seconds
   (`tools/fast_ci/durations.json`) instead of by number of tests, so one slow process no longer decides how long a run takes.
   The tests in `test_js_modules` run once per run instead of up to three times. The default run limit is 600 s (was 480 s).

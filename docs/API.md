@@ -226,6 +226,19 @@ A background progress writer can send `unless_done: true`. If this recipient's p
 
 Agents can send an optional tool `tag` on each bullet when `POST /checkin` returns the top-level flag `progress_bullet_tag: true`. Tags match `[A-Za-z0-9._+-]{1,32}` and preserve case. An invalid tag rejects the whole update with `422 bad_progress`. Omit the field for an untagged step. Guest views omit progress bullets, including tags on owner-authored turns in shared chats.
 
+**Break-ins (`mode: "steer"`).** A sender has at most one open stop request per agent. A break-in sent while that request
+is unread gets none of its own: `steer.request_id` is null, and its `steer_status` is `joined` (read in one turn with the
+earlier one) or `fallback_queued` (read next). Once the agent has started on a break-in, the Owner's next one gets a new
+request and stops it. A Senator or Consul may have 10 unread break-ins per agent. The next one returns
+`409 steer_already_open`. `GET /me/control/wait` and check-ins return a stop only once the agent has the messages it
+confirmed. That is 1.5 seconds after a break-in was confirmed or its last file was fetched, 20 seconds if no file is
+fetched, and 60 seconds at most.
+
+When a break-in stops a turn in the same chat, its progress starts with up to 24 steps of the stopped turn (the unfinished
+one has `stopped: true`), then one row per break-in read: `kind: "break_in"`, `text`, `message_id`, `at` (when it was
+sent) and `since` (when the first turn began). The server adds these rows. Connectors keep sending only their own steps,
+and Guests never see the rows.
+
 ### 6.2 People, hosts and subscriptions
 
 Set or clear `avatar` using `PATCH /admin/principals/{id}`. Supply a short preset string, an object such as `{"icon":"star","color":"#446688"}`, or null. The JSON representation is limited to 128 UTF-8 bytes. An object may add `image`, a same-origin path to one file: `/api/v1/avatars/<file>` or `/static/avatars/<file>`, where `<file>` is a safe leaf name (letters, digits, `_`, `-`, `.`; no `..`). Other URLs, `data:` and path separators return `422 bad_avatar`.

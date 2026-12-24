@@ -46,13 +46,14 @@ def coarse_progress(phase, bullets):
   rows = None
   if isinstance(bullets, list):
     rows = []
-    for row in bullets[:12]:
-      if not isinstance(row, dict) or row.get('state') not in ('done', 'active', 'pending'):
+    for row in bullets:
+      if not isinstance(row, dict) or row.get('kind') or row.get('state') not in ('done', 'active', 'pending'):
         continue
       label = row.get('text')
       if not isinstance(label, str) or not ACTION.fullmatch(label):
         label = 'Used a tool'
       rows.append({'state': row['state'], 'text': label})
+    rows = rows[-12:]                 # after a break-in the steps of the stopped turn come first
   return PHASE_LABELS[phase], rows
 
 

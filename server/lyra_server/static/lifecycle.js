@@ -16,8 +16,7 @@
   var IMAGE_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|heic|avif|tiff?)$/i;
   // Some providers title a step with its kind alone ("File ...", "Read …"). It names nothing (Task #257).
   var PLACEHOLDER_RE = /^(?:file|read|image|view|edit|write|tool)(?:\s*(?:\.{3}|\u2026|<outside workspace>))?$/i;
-  var WM = typeof WeakMap === 'function' ? WeakMap : null;
-  var LIVE_STATE = WM && new WM(), FULL_META = WM && new WM(), POP_BOOT = WM && new WM();
+  var LIVE_STATE = new WeakMap(), FULL_META = new WeakMap(), POP_BOOT = new WeakMap();
 
   function clipTxt(s, n) { return s.length > n ? s.slice(0, n - 1).replace(/\s+$/, '') + '\u2026' : s; }
   function cleanFull(raw, inline) {
@@ -73,6 +72,7 @@
           if (sm) bullet.summary = sm;
           var ft = cleanFull(b.full_text, text);
           if (ft) bullet.full_text = ft;
+          if (b.kind || b.stopped) bullet.x = b;           // break-in rows: work-pop.js draws them
           return bullet;
         }),
       updated_at: typeof p.updated_at === 'number' ? p.updated_at : null,
@@ -223,20 +223,20 @@
     if (!prog) return null;
     if (c.agentStatus === 'idle' && prog.phase !== 'input_required') return null;
     var now = typeof c.now === 'number' ? c.now : Date.now() / 1000;
-    var since = typeof m.delivered_at === 'number' ? m.delivered_at : (prog.updated_at || now);
+    var x = root.LyraWorkPop?.breakIn?.(prog, m) || {};
+    var since = x.since || (typeof m.delivered_at === 'number' ? m.delivered_at : (prog.updated_at || now));
     var stalled = c.agentStatus === 'stalled';
     var fresh = FRESH.indexOf(c.agentStatus) !== -1;
     var stale = stalled || c.agentStatus === 'stale' || (prog.stale && !fresh);
     var staleSec = typeof c.staleSec === 'number' && c.staleSec > 0 ? c.staleSec : 120;
     var label;
     if (prog.phase === 'input_required') label = 'Needs your input' + (prog.summary ? ': ' + prog.summary : '');
-    else if (prog.phase === 'working') label = prog.summary || 'Working';
-    else label = prog.summary || 'Thinking';
+    else label = x.label || prog.summary || (prog.phase === 'working' ? 'Working' : 'Thinking');
     if (stale && prog.phase !== 'input_required') {
       var quiet = prog.updated_at != null ? ' for ' + minutes(now - prog.updated_at) : '';
       label = (stalled ? 'Stalled, no activity' : 'No update') + quiet + ': ' + label;
     }
-    return { phase: prog.phase, label: label, stale: stale, stalled: stalled, bullets: prog.bullets,
+    return { x: x, phase: prog.phase, label: label, stale: stale, stalled: stalled, bullets: prog.bullets,
              since: since, elapsed: Math.max(0, now - since), updatedAt: prog.updated_at, staleSec: staleSec,
              note: !stale && prog.phase !== 'input_required' ? quietNote(prog.updated_at, now, staleSec) : '' };
   }
@@ -389,7 +389,7 @@
       var b = bullets[i], one = summarizeBullet(b);
       var key = summarizeBullet(Object.assign({}, b, { status: 'done' })).text;
       var g = groups[groups.length - 1];
-      if (!g || g.key !== key) groups.push(g = { key: key, b: b, steps: [] });
+      if (!g || g.key !== key || b.x || g.b.x) groups.push(g = { key: key, b: b, steps: [] });
       g.steps.push({ ft: one.full_text || '', txt: String(b.text || ''), tag: b.tag || '', st: one.status,
                      n: one.count, failed: one.failed });
     }
@@ -401,7 +401,7 @@
         if (s.st === 'active' && active < 0) active = k;
       });
       var status = active >= 0 ? 'active' : g.steps[g.steps.length - 1].st;
-      return { text: summarizeBullet(Object.assign({}, g.b, { status: status })).text, key: g.key, status: status,
+      return { x: g.b.x, text: summarizeBullet(Object.assign({}, g.b, { status: status })).text, key: g.key, status: status,
                runs: runs, failed: failed, steps: g.steps, sel: active >= 0 ? active : g.steps.length - 1 };
     });
   }
@@ -412,12 +412,14 @@
     return [many ? many + ' \u00b7 ' : '', many ? g.failed + ' failed' : 'failed'];
   }
 
+  function srStatus(doc, b) {
+    return node(doc, 'span', 'lc-sr', b.status === 'done' ? ' (done)' : b.status === 'active' ? ' (in progress)' : ' (pending)');
+  }
+
   function groupRow(doc, g, scope, idx) {
     var single = g.steps.length === 1 ? g.steps[0] : null;
     var li = node(doc, 'li', 'work-bullet is-' + g.status + (single && single.failed ? ' is-failed' : ''));
-    var mark = node(doc, 'span', 'work-mark');
-    mark.setAttribute('aria-hidden', 'true');
-    li.appendChild(mark);
+    li.appendChild(node(doc, 'span', 'work-mark', null, { 'aria-hidden': 'true' }));
     // The balloon shows the whole label only while the 2-line clamp hides part of it.
     li.appendChild(node(doc, 'span', 'work-text', g.text, { 'data-tip': g.text, 'data-tip-clip': '', 'data-tip-full': '' }));
     var chip = chipText(g);
@@ -436,7 +438,7 @@
         steps: many ? g.steps : null, sel: many ? g.sel : null,
       });
     }
-    li.appendChild(node(doc, 'span', 'lc-sr', g.status === 'done' ? ' (done)' : g.status === 'active' ? ' (in progress)' : ' (pending)'));
+    li.appendChild(srStatus(doc, g));
     return li;
   }
 
@@ -454,9 +456,7 @@
     var failed = /\(failed\)(?:\s+\u00d7\d+)?$/.test(b.text || '');
     var text = placeholder(core) ? summarizeBullet(b).text + (failed ? ' (failed)' : '') : b.text;
     var li = node(doc, 'li', 'work-bullet is-' + b.status + (failed ? ' is-failed' : ''));
-    var mark = node(doc, 'span', 'work-mark');
-    mark.setAttribute('aria-hidden', 'true');
-    li.appendChild(mark);
+    li.appendChild(node(doc, 'span', 'work-mark', null, { 'aria-hidden': 'true' }));
     if (b.tag) {
       li.appendChild(node(doc, 'span', 'work-tag', b.tag));
       li.appendChild(node(doc, 'span', 'lc-sr', ', '));
@@ -467,12 +467,12 @@
       attachFullText(li, b.full_text, scope, null, { idx: idx, tag: b.tag || '', txt: b.text, sm: b.summary || '', mode: 'd',
                                                     title: intent && !placeholder(intent) ? intent : '' });
     }
-    li.appendChild(node(doc, 'span', 'lc-sr', b.status === 'done' ? ' (done)' : b.status === 'active' ? ' (in progress)' : ' (pending)'));
+    li.appendChild(srStatus(doc, b));
     return li;
   }
 
   function popReady(doc) {
-    var st = doc && POP_BOOT ? POP_BOOT.get(doc) : null;
+    var st = POP_BOOT.get(doc);
     return !!(root.LyraWorkPop && (st ? st.d : !(doc && doc.querySelector && doc.querySelector('link[data-lyra-lazy-pending][href*="work-pop"]'))));
   }
 
@@ -480,7 +480,7 @@
     var wp = root.LyraWorkPop;
     if (popReady(doc)) return wp.ensure && wp.ensure(doc);
     var ld = root.LyraLazy && root.LyraLazy.load ? root.LyraLazy : null;
-    if (!ld || !doc || !POP_BOOT || !doc.addEventListener) return;
+    if (!ld || !doc || !doc.addEventListener) return;
     var st = POP_BOOT.get(doc);
     function loadPop() {
       if (st.l || st.d) return;
@@ -502,7 +502,7 @@
       var stop = function (e) { e.preventDefault(); e.stopPropagation(); };
       var hit = function (t) {
         var r = t && t.closest ? t.closest('.has-full') : null;
-        return r && r.ownerDocument === doc && FULL_META && FULL_META.get(r) ? r : null;
+        return r && r.ownerDocument === doc && FULL_META.get(r) ? r : null;
       };
       var kick = function (r) {
         if (st.d) return;
@@ -542,27 +542,25 @@
     li.setAttribute('aria-haspopup', 'dialog');
     li.setAttribute('aria-expanded', 'false');
     li.appendChild(node(doc, 'span', 'work-full-hint', 'Full', { 'aria-hidden': 'true', 'data-tip': 'Show full command' }));
-    if (FULL_META) {
-      x = x || {};
-      FULL_META.set(li, {
-        ft: ft, scope: scopeEl || li.parentElement, key: key || ft,
-        idx: typeof x.idx === 'number' ? x.idx : null,
-        tag: x.tag ? String(x.tag) : '', txt: x.txt ? String(x.txt) : '',
-        sm: x.sm ? String(x.sm) : '', mode: x.mode ? String(x.mode) : '', title: x.title ? String(x.title) : '',
-        steps: Array.isArray(x.steps) && x.steps.length > 1 ? x.steps : null, sel: typeof x.sel === 'number' ? x.sel : null,
-      });
-    }
+    x = x || {};
+    FULL_META.set(li, {
+      ft: ft, scope: scopeEl || li.parentElement, key: key || ft,
+      idx: typeof x.idx === 'number' ? x.idx : null,
+      tag: x.tag ? String(x.tag) : '', txt: x.txt ? String(x.txt) : '',
+      sm: x.sm ? String(x.sm) : '', mode: x.mode ? String(x.mode) : '', title: x.title ? String(x.title) : '',
+      steps: Array.isArray(x.steps) && x.steps.length > 1 ? x.steps : null, sel: typeof x.sel === 'number' ? x.sel : null,
+    });
   }
 
   function captureFullTarget(sc, row) {
     var wp = root.LyraWorkPop;
-    return wp && wp.captureTarget ? wp.captureTarget(sc, row) : (row && FULL_META ? FULL_META.get(row) || null : null);
+    return wp && wp.captureTarget ? wp.captureTarget(sc, row) : FULL_META.get(row) || null;
   }
 
   function matchFullRow(sc, t) {
     var wp = root.LyraWorkPop;
     if (wp && wp.matchRow) return wp.matchRow(sc, t);
-    if (!sc || !t || !FULL_META || !sc.querySelectorAll) return null;
+    if (!sc || !t || !sc.querySelectorAll) return null;
     var rows = sc.querySelectorAll('.has-full'), uniq = null, n = 0;
     for (var i = 0; i < rows.length; i++) {
       var m = FULL_META.get(rows[i]);
@@ -584,7 +582,7 @@
   function syncPopovers(sc, opts) {
     var doc = sc && sc.ownerDocument, wp = root.LyraWorkPop;
     if (popReady(doc) && wp && wp.sync) return wp.sync(sc, opts);
-    var st = doc && POP_BOOT ? POP_BOOT.get(doc) : null;
+    var st = POP_BOOT.get(doc);
     if (!st || !st.p) return;
     if (st.p.sc !== sc && !(opts?.forceClose && sc?.contains?.(st.p.sc))) return;
     if (opts?.hidden || opts?.forceClose) { st.p = null; return; }
@@ -594,7 +592,7 @@
 
   function toggleLiveMode(doc) {
     var next = setProgressMode(getProgressMode() === 'summary' ? 'detail' : 'summary');
-    if (doc && typeof doc.querySelectorAll === 'function' && LIVE_STATE) {
+    if (doc && typeof doc.querySelectorAll === 'function') {
       var nodes = doc.querySelectorAll('.live-status[data-live-mode]');
       for (var i = 0; i < nodes.length; i++) {
         var st = LIVE_STATE.get(nodes[i]);
@@ -615,18 +613,19 @@
     var info = live(msg, ctx);
     while (el.firstChild) el.removeChild(el.firstChild);
     if (!info) {
-      if (LIVE_STATE) LIVE_STATE.set(el, { msg: msg, ctx: ctx || {} });
+      LIVE_STATE.set(el, { msg: msg, ctx: ctx || {} });
       el.hidden = true;
       el.removeAttribute('data-live-mode');
       syncPopovers(el, { hidden: true });
       return null;
     }
+    bootWorkPop(doc);
     var toggleable = info.phase !== 'thinking' && hasRichBullets(info.bullets);
     var mode = toggleable
       ? ((ctx && (ctx.mode === 'summary' || ctx.mode === 'detail')) ? ctx.mode : getProgressMode())
       : 'detail';
     var liveState = { msg: msg, ctx: ctx || {} };
-    if (LIVE_STATE) LIVE_STATE.set(el, liveState);
+    LIVE_STATE.set(el, liveState);
     el.hidden = false;
     el.className = 'live-status is-' + info.phase + (info.stale ? ' is-stale' : '') + (info.stalled ? ' is-stalled' : '') +
       (toggleable && mode === 'summary' ? ' is-summary' : '') + (keepWi ? ' wi-live-card' : '');
@@ -635,14 +634,11 @@
     else el.removeAttribute('data-live-mode');
     var head = node(doc, 'div', 'live-head');
     if (!info.stale && info.phase !== 'input_required') {
-      var dots = node(doc, 'span', 'thinking-dots');
-      dots.setAttribute('aria-hidden', 'true');
+      var dots = node(doc, 'span', 'thinking-dots', null, { 'aria-hidden': 'true' });
       for (var d = 0; d < 3; d++) dots.appendChild(doc.createElement('span'));
       head.appendChild(dots);
     }
-    var label = node(doc, 'span', 'live-label', info.label);
-    label.setAttribute('role', 'status');
-    head.appendChild(label);
+    head.appendChild(node(doc, 'span', 'live-label', info.label, { role: 'status' }));
     if (toggleable) {
       var toggle = node(doc, 'button', 'live-mode-toggle', mode === 'detail' ? 'Summary' : 'Details');
       toggle.type = 'button';
@@ -656,15 +652,11 @@
       });
       head.appendChild(toggle);
     }
-    var timer = node(doc, 'span', 'live-timer', clock(info.elapsed));
-    timer.setAttribute('data-since', String(info.since));
-    timer.setAttribute('data-tip', 'Time since the agent picked this up');
-    head.appendChild(timer);
+    head.appendChild(node(doc, 'span', 'live-timer', clock(info.elapsed),
+      { 'data-since': info.since, 'data-tip': 'Time since the agent picked this up' }));
     el.appendChild(head);
-    if (!info.stale && info.phase !== 'input_required' && typeof info.updatedAt === 'number') {
-      var note = node(doc, 'div', 'live-note', info.note);
-      note.setAttribute('data-updated', String(info.updatedAt));
-      note.setAttribute('data-stale-sec', String(info.staleSec));
+    if (!info.stale && info.phase !== 'input_required' && info.updatedAt) {
+      var note = node(doc, 'div', 'live-note', info.note, { 'data-updated': info.updatedAt, 'data-stale-sec': info.staleSec });
       note.hidden = !info.note;
       el.appendChild(note);
     }
@@ -673,7 +665,7 @@
       var isSummary = !!(toggleable && mode === 'summary');
       var shown = isSummary ? groupBullets(info.bullets) : info.bullets;
       var card = node(doc, 'div', 'work-card');
-      var win = visibleWindow(shown, ctx && ctx.maxBullets);
+      var win = (info.x.win || visibleWindow)(shown, ctx && ctx.maxBullets);
       liveState.rows = { shown: shown, summary: isSummary, win: win };
       syncOpts = { hidden: false, shown: shown, summary: isSummary, win: win };
       var steps = function (rows) { return rows.reduce(function (n, r) { return n + (isSummary ? r.runs : 1); }, 0); };
@@ -696,11 +688,12 @@
       card.appendChild(ul);
       if (win.end < shown.length) card.appendChild(node(doc, 'div', 'work-more', '+' + steps(shown.slice(win.end)) + ' more'));
       el.appendChild(card);
+      info.x.draw?.(card, shown, win);
     }
     syncPopovers(el, syncOpts);
     if (wasToggleFocused) {
       var rebuiltBtn = el.querySelector('.live-mode-toggle');
-      if (rebuiltBtn && typeof rebuiltBtn.focus === 'function') rebuiltBtn.focus({ preventScroll: true });
+      rebuiltBtn?.focus({ preventScroll: true });
     } else if (focusedMeta) {
       restoreFullFocus(el, focusedMeta);
     }
@@ -731,8 +724,8 @@
     groupBullets: groupBullets,
     replied: replied,
     cleanProgress: cleanProgress,
-    getFullMeta: function (el) { return FULL_META && el ? FULL_META.get(el) || null : null; },
-    getScopeRows: function (el) { var st = LIVE_STATE && el ? LIVE_STATE.get(el) : null; return (st && st.rows) || null; },
+    getFullMeta: function (el) { return FULL_META.get(el) || null; },
+    getLive: function (el) { return LIVE_STATE.get(el); },
     attachFullText: attachFullText,
     captureFullTarget: captureFullTarget,
     matchFullRow: matchFullRow,

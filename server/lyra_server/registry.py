@@ -774,38 +774,6 @@ class RegistryMixin(CompactionMixin):
       (now, pid),
     )
 
-  def _expire_open_steers_for_msg(self, c, mid, now, *, status='expired', reason=None, recipient_id=None):
-    if recipient_id is not None:
-      cur = c.execute(
-        "UPDATE agent_steer SET status=?, updated_at=?, note=? "
-        "WHERE message_id=? AND principal_id=? AND status IN ('queued', 'interrupting', 'fallback_queued', 'running')",
-        (status, now, _clip(reason, 240), mid, recipient_id),
-      )
-    else:
-      cur = c.execute(
-        "UPDATE agent_steer SET status=?, updated_at=?, note=? "
-        "WHERE message_id=? AND status IN ('queued', 'interrupting', 'fallback_queued', 'running')",
-        (status, now, _clip(reason, 240), mid),
-      )
-    return cur.rowcount
-
-  @staticmethod
-  def steer_control(c, pid):
-    """Latest active interrupt-tier steer control signal for an agent (IDs/status only, never body)."""
-    row = c.execute(
-      """SELECT s.request_id, s.message_id, s.conversation_id, s.priority, s.sender_tier, s.status, s.requested_at
-         FROM agent_steer s
-         JOIN messages m ON m.id = s.message_id
-         WHERE s.principal_id=? AND s.status IN ('queued', 'interrupting')
-           AND (m.state='waiting' OR EXISTS (
-             SELECT 1 FROM message_deliveries md
-             WHERE md.message_id=m.id AND md.recipient_id=s.principal_id AND md.state='waiting'
-           ))
-         ORDER BY s.priority DESC, s.requested_at ASC, s.id ASC LIMIT 1""",
-      (pid,),
-    ).fetchone()
-    return {'request': dict(row) if row is not None else None}
-
   def steer_control_view(self, pid):
     with self.db.lock:
       return self.steer_control(self.db.conn, pid)
@@ -874,8 +842,9 @@ class RegistryMixin(CompactionMixin):
           p = self.db.conn.execute("SELECT id, status FROM principals WHERE id=? AND status='admitted'", (pid,)).fetchone()
           if not p:
             raise ApiError(401, 'revoked', 'credential is no longer valid')
-          ctrl = self.steer_control(self.db.conn, pid)
-        req = ctrl['request']
+          req, hold = self._steer_request(self.db.conn, pid)
+        if hold > 0:
+          req = None                 # the agent does not have the message it just confirmed yet
         token = f"{req['request_id']}:{req['status']}" if req else 'none'
         if req is not None and (cursor is None or token != cursor):
           return {'steer': req, 'cursor': token}
@@ -888,7 +857,7 @@ class RegistryMixin(CompactionMixin):
         left = deadline - time.monotonic()
         if left <= 0:
           return {'steer': req, 'cursor': token}
-        ev.wait(min(left, 5.0))
+        ev.wait(min(left, 5.0, hold + 0.01) if hold > 0 else min(left, 5.0))
         ev.clear()
     finally:
       with self._control_lock:

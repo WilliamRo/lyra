@@ -12,6 +12,7 @@ import time
 import unicodedata
 
 from .attachments import attachment_view, shell_attachment_limits
+from .break_in import STOP_NOTE, stopped_steps, with_carried
 from .db import dumps, loads
 from .events import ApiError
 from .guest_redact import MASK, for_viewer, mask_credentials, reject_secrets
@@ -373,6 +374,8 @@ def _assert_compact_edit_eligible(body, *, has_attachments=False, reply_to_id=No
 
 class MessagingMixin:
 
+  WAITING_CANDIDATES_SQL = _WAITING_CANDIDATES_SQL
+
   def _init_messaging(self):
     self.delivery_cv = threading.Condition()
     self._progress_emit_at = {}
@@ -688,75 +691,6 @@ class MessagingMixin:
       raise ApiError(422, 'bad_mode', 'mode must be queue, jump, or steer')
     return PRIORITY[raw_mode], None
 
-  def _prepare_steer_in_tx(self, c, sender, target, new_priority, sender_tier, now):
-    open_row = c.execute(
-      "SELECT request_id FROM agent_steer WHERE sender_id=? AND principal_id=? "
-      "AND status IN ('queued', 'interrupting', 'fallback_queued', 'running') LIMIT 1",
-      (sender['id'], target['id']),
-    ).fetchone()
-    if open_row:
-      raise ApiError(409, 'steer_already_open', 'a break-in steer is already open for this agent')
-
-    pres_row = c.execute(
-      'SELECT online, capabilities FROM presence WHERE principal_id=?',
-      (target['id'],),
-    ).fetchone()
-    caps = loads(pres_row['capabilities'], {}) if pres_row else {}
-    supports_steer = bool(pres_row and pres_row['online'] and caps.get('steer') is True)
-    compacting = c.execute(
-      "SELECT 1 FROM agent_compact WHERE principal_id=? AND status='applying' LIMIT 1",
-      (target['id'],),
-    ).fetchone() is not None
-    switching = c.execute(
-      "SELECT 1 FROM agent_model_config WHERE principal_id=? AND status='applying' LIMIT 1",
-      (target['id'],),
-    ).fetchone() is not None
-    higher_or_equal_waiting = c.execute(
-      f'SELECT 1 FROM ({_WAITING_CANDIDATES_SQL}) WHERE attempts < ? AND priority >= ? LIMIT 1',
-      (target['id'], now, target['id'], now, self.settings.max_attempts, new_priority),
-    ).fetchone() is not None
-
-    active_priority = 0
-    pres_view = self.presence_view(target['id'])
-    in_turn = self._in_turn(pres_view)
-    if in_turn:
-      work = self.current_work(c, target['id'], pres_view, now)
-      if work:
-        wrow = c.execute('SELECT priority FROM messages WHERE id=?', (work['message_id'],)).fetchone()
-        if wrow:
-          active_priority = max(active_priority, int(wrow['priority']))
-    for sr in c.execute(
-      "SELECT priority FROM agent_steer WHERE principal_id=? AND status IN ('queued', 'interrupting', 'running')",
-      (target['id'],),
-    ).fetchall():
-      active_priority = max(active_priority, int(sr['priority']))
-
-    should_interrupt = (
-      supports_steer and in_turn and not compacting and not switching
-      and not higher_or_equal_waiting and new_priority > active_priority
-    )
-    return {
-      'priority': new_priority,
-      'sender_tier': sender_tier,
-      'did_interrupt': 1 if should_interrupt else 0,
-      'status': 'queued' if should_interrupt else 'fallback_queued',
-    }
-
-  def _insert_steer_in_tx(self, c, sender, target, conv_id, message_id, steer_info, now):
-    rid = 'st_' + secrets.token_hex(16)
-    c.execute(
-      'INSERT INTO agent_steer(request_id, principal_id, sender_id, sender_tier, message_id, '
-      'conversation_id, priority, status, did_interrupt, requested_at, updated_at) '
-      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      (rid, target['id'], sender['id'], steer_info['sender_tier'], message_id, conv_id,
-       steer_info['priority'], steer_info['status'], steer_info['did_interrupt'], now, now),
-    )
-    self.events.append(c, 'principal', id=target['id'], action='steer_updated',
-                       request_id=rid, status=steer_info['status'])
-    row = dict(c.execute('SELECT * FROM agent_steer WHERE request_id=?', (rid,)).fetchone())
-    row['did_interrupt'] = bool(row['did_interrupt'])
-    return row
-
   def send(self, sender, to=None, body=None, mode=None, client_msg_id=None, reply_to_id=None,
            attachment_ids=None, client_sent_at=None, conversation_id=None, *, steer_target_id=None,
            awaiting_owner=False, hook_fallback=False, legatus_transport=False, compact=None,
@@ -821,8 +755,11 @@ class MessagingMixin:
     if steer_row is None:
       row = self.db.one('SELECT * FROM agent_steer WHERE message_id=?', (res['message']['id'],))
       steer_row = dict(row) if row is not None else None
-    if steer_row is not None:
-      steer_row['did_interrupt'] = bool(steer_row.get('did_interrupt'))
+    if steer_row is None:            # no stop request of its own: it is read with, or right after, the earlier one
+      msg = res['message']
+      steer_row = {'request_id': None, 'principal_id': pid, 'message_id': msg['id'], 'conversation_id': msg['conversation_id'],
+                   'sender_tier': msg['steer_tier'], 'priority': 3, 'status': msg['steer_status']}
+    steer_row['did_interrupt'] = bool(steer_row.get('did_interrupt'))
     return {'message': res['message'], 'steer': steer_row, 'duplicate': res['duplicate']}
 
   def _accepts_guest_turns(self, c, pid):
@@ -1187,9 +1124,8 @@ class MessagingMixin:
             (cur.lastrowid, target['id'], mode, msg_priority, now),
           )
         if steer_info is not None:
-          srow = self._insert_steer_in_tx(c, sender, targets[0], conv['id'], cur.lastrowid, steer_info, now)
-          steer_row_out = dict(srow)
-          if srow['status'] == 'queued':
+          steer_row_out = self._insert_steer_in_tx(c, sender['id'], targets[0]['id'], conv['id'], cur.lastrowid, steer_info, now)
+          if steer_info['status'] == 'queued':
             notify_steer_targets.append(targets[0]['id'])
         # A direct group reply notifies the Owner without changing text mentions or agent routing.
         human_mentions = mentions
@@ -1302,9 +1238,8 @@ class MessagingMixin:
            'delivered' if to_owner else 'waiting', client_msg_id, cs_at, now, now if to_owner else None, warning_json),
         )
         if steer_info is not None:
-          srow = self._insert_steer_in_tx(c, sender, recipient, conv['id'], cur.lastrowid, steer_info, now)
-          steer_row_out = dict(srow)
-          if srow['status'] == 'queued':
+          steer_row_out = self._insert_steer_in_tx(c, sender['id'], recipient['id'], conv['id'], cur.lastrowid, steer_info, now)
+          if steer_info['status'] == 'queued':
             notify_steer_targets.append(recipient['id'])
         self.bind_attachments(c, ids, cur.lastrowid, sender['id'])
         compact_ev = None
@@ -1520,6 +1455,15 @@ class MessagingMixin:
         if m['recipient_id'] != actor['id']:
           raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
         prev = c.execute('SELECT phase, summary, bullets FROM message_progress WHERE message_id=?', (mid,)).fetchone()
+      open_card = prev is None or prev['phase'] != 'done'
+      kept = (loads(prev['bullets']) or []) if prev is not None else []
+      if open_card and (phase == 'done' or summary == STOP_NOTE) and self._stopped_here(c, actor['id'], m, mid):
+        # Keep the steps on the board until the agent reads the break-in, whose own card then carries on with them.
+        phase, summary, bullets = 'working', STOP_NOTE, stopped_steps(kept)
+        owner_prog = (summary, bullets) if owner_prog is not None else None
+      elif phase != 'done':
+        bullets = with_carried(kept, bullets)
+        owner_prog = (owner_prog[0], with_carried(kept, owner_prog[1])) if owner_prog is not None else None
       guest_auth = (
         m['message_kind'] == 'widget_action'
         and (c.execute("SELECT 1 FROM widget_actions WHERE action_message_id=? AND authority='guest'", (mid,)).fetchone()
@@ -1528,8 +1472,8 @@ class MessagingMixin:
       visibility = audience(c, m['conversation_id'], 'guest' if guest_auth else m['sender_kind'])
       break_in_transition = (
         phase == 'working'
-        and summary == 'Break in'
-        and (prev is None or prev['summary'] != 'Break in')
+        and summary == STOP_NOTE
+        and (prev is None or prev['summary'] != STOP_NOTE)
       )
       if phase != 'done' and data.get('unless_done') is True:
         # A request may outlive its client. Check terminal state in the same
@@ -1840,6 +1784,7 @@ class MessagingMixin:
       for r in batched('SELECT message_id, sender_tier, status, did_interrupt FROM agent_steer WHERE message_id IN ({marks})',
                        steer_ids)
     } if steer_ids else {})
+    rowless = self._rowless_steer_status(c, [i for i in steer_ids if i not in steers])
     compact_rows = {
       r['message_id']: r
       for r in batched('SELECT * FROM message_compact_meta WHERE message_id IN ({marks})', found)
@@ -1902,7 +1847,9 @@ class MessagingMixin:
         'cancelled_at': m['cancelled_at'], 'reactions': reacts.get(mid, []),
         'queue_position': positions.get(mid) if (m['state'] == 'waiting' and not dl) else None,
         **({'steer_status': st_row['status'], 'steer_tier': st_row['sender_tier'],
-            'steer_interrupted': bool(st_row['did_interrupt'])} if st_row is not None else {}),
+            'steer_interrupted': bool(st_row['did_interrupt'])} if st_row is not None else
+           {'steer_status': rowless[mid], 'steer_tier': 'owner' if m['priority'] == 3 else 'senator',
+            'steer_interrupted': False} if mid in rowless else {}),
       })
     return out
 
@@ -3334,13 +3281,14 @@ class MessagingMixin:
     max_att = self.settings.max_attempts
     head = c.execute(
       f'SELECT * FROM ({_WAITING_CANDIDATES_SQL}) WHERE attempts < ? '
-      'ORDER BY priority DESC, created_at, msg_id LIMIT 1',
-      (pid, now, pid, now, max_att),
+      f'ORDER BY {self.CLAIM_ORDER_SQL} LIMIT 1',
+      (pid, now, pid, now, max_att, pid),
     ).fetchone()
     if not head:
       return []
     batch = [head]
-    if limit <= 1 or int(head['priority']) > 0 or head['is_bot_wake']:
+    steer_from = head['sender_id'] if head['mode'] == 'steer' and self._reads_together.get(pid) else None
+    if limit <= 1 or (int(head['priority']) > 0 and steer_from is None) or head['is_bot_wake']:
       return batch
     total_bytes = len((head['body'] or '').encode('utf-8'))
     head_tier = head['effective_tier']
@@ -3348,11 +3296,11 @@ class MessagingMixin:
     head_bot_wake = head['is_bot_wake']
     rows = c.execute(
       f"""SELECT * FROM ({_WAITING_CANDIDATES_SQL})
-          WHERE attempts < ? AND conversation_id=? AND comment_thread_id IS ? AND priority=0
+          WHERE attempts < ? AND conversation_id=? AND comment_thread_id IS ? AND priority=? AND (? IS NULL OR sender_id=?)
             AND (created_at > ? OR (created_at = ? AND msg_id > ?))
           ORDER BY created_at, msg_id LIMIT ?""",
       (pid, now, pid, now, max_att, head['conversation_id'], head['comment_thread_id'],
-       head['created_at'], head['created_at'], head['msg_id'], max(0, int(limit) - 1)),
+       head['priority'], steer_from, steer_from, head['created_at'], head['created_at'], head['msg_id'], max(0, int(limit) - 1)),
     ).fetchall()
     for r in rows:
       if (r['effective_tier'] != head_tier or r['message_kind'] != head_msg_kind
@@ -3374,8 +3322,8 @@ class MessagingMixin:
     with self.db.tx() as c:
       while True:
         cand = c.execute(
-          f'SELECT * FROM ({_WAITING_CANDIDATES_SQL}) ORDER BY priority DESC, created_at, msg_id LIMIT 1',
-          (agent['id'], now, agent['id'], now),
+          f'SELECT * FROM ({_WAITING_CANDIDATES_SQL}) ORDER BY {self.CLAIM_ORDER_SQL} LIMIT 1',
+          (agent['id'], now, agent['id'], now, agent['id']),
         ).fetchone()
         if not cand:
           break
@@ -3388,19 +3336,20 @@ class MessagingMixin:
 
       if head is not None and len(items) < limit:
         if coalesce_conv:
-          # High-priority (jump/steer) heads and bot wakes are always solo 1-item claims.
-          if int(head['priority']) == 0 and not head['is_bot_wake']:
+          # Jump heads and bot wakes are always solo 1-item claims. Break-ins join only the same sender's break-ins.
+          steer_from = head['sender_id'] if head['mode'] == 'steer' else None
+          if (int(head['priority']) == 0 or steer_from is not None) and not head['is_bot_wake']:
             head_tier = head['effective_tier']
             head_msg_kind = head['message_kind']
             head_bot_wake = head['is_bot_wake']
             while len(items) < limit:
               cand = c.execute(
                 f"""SELECT * FROM ({_WAITING_CANDIDATES_SQL})
-                    WHERE conversation_id=? AND comment_thread_id IS ? AND priority=0
+                    WHERE conversation_id=? AND comment_thread_id IS ? AND priority=? AND (? IS NULL OR sender_id=?)
                       AND (created_at > ? OR (created_at = ? AND msg_id > ?))
                     ORDER BY created_at, msg_id LIMIT 1""",
-                (agent['id'], now, agent['id'], now, head['conversation_id'],
-                 head['comment_thread_id'], head['created_at'], head['created_at'], head['msg_id']),
+                (agent['id'], now, agent['id'], now, head['conversation_id'], head['comment_thread_id'],
+                 head['priority'], steer_from, steer_from, head['created_at'], head['created_at'], head['msg_id']),
               ).fetchone()
               if not cand:
                 break
@@ -3417,8 +3366,8 @@ class MessagingMixin:
         else:
           while len(items) < limit:
             cand = c.execute(
-              f'SELECT * FROM ({_WAITING_CANDIDATES_SQL}) ORDER BY priority DESC, created_at, msg_id LIMIT 1',
-              (agent['id'], now, agent['id'], now),
+              f'SELECT * FROM ({_WAITING_CANDIDATES_SQL}) ORDER BY {self.CLAIM_ORDER_SQL} LIMIT 1',
+              (agent['id'], now, agent['id'], now, agent['id']),
             ).fetchone()
             if not cand:
               break
@@ -3449,6 +3398,7 @@ class MessagingMixin:
     if type(limit) is not int or not (1 <= limit <= 10):
       raise ApiError(422, 'bad_limit', 'limit must be an integer between 1 and 10')
     batch_mode = bool(always_batch) or limit > 1
+    self._reads_together[agent['id']] = bool(coalesce_conv) and limit > 1
     deadline = time.monotonic() + max(0.0, min(float(wait), 55.0))
     stop_ev = getattr(self, '_stop', None)
     def _empty_result(reason='empty', **extra):
@@ -3624,7 +3574,8 @@ class MessagingMixin:
       'attempts': [dict(a) for a in attempts],
     }
 
-  def _maybe_start_thinking_in_tx(self, c, agent, m, is_deliv, now):
+  def _maybe_start_thinking_in_tx(self, c, agent, m, is_deliv, now, *, read_with=()):
+    """read_with: the other messages the agent reads in the same turn."""
     pres_row = c.execute('SELECT connector FROM presence WHERE principal_id=?', (agent['id'],)).fetchone()
     if pres_row and pres_row['connector'] == 'mcp':
       return
@@ -3640,20 +3591,22 @@ class MessagingMixin:
                          (m['conversation_id'], agent['id'], m['id'], m['comment_thread_id'], m['id'], m['id'])).fetchone()
     if answered:
       return
+    rows = (self._carry_steps(c, agent, [m, *(x for x in read_with if x['mode'] == 'steer')], now)
+            if m['mode'] == 'steer' else None)
     if is_deliv:
       inserted = c.execute(
-        "INSERT OR IGNORE INTO delivery_progress(message_id, recipient_id, phase, updated_at) "
-        "VALUES (?, ?, 'thinking', ?)", (m['id'], agent['id'], now),
+        "INSERT OR IGNORE INTO delivery_progress(message_id, recipient_id, phase, bullets, updated_at) "
+        "VALUES (?, ?, 'thinking', ?, ?)", (m['id'], agent['id'], dumps(rows) if rows else None, now),
       ).rowcount
     else:
       inserted = c.execute(
-        "INSERT OR IGNORE INTO message_progress(message_id, phase, updated_at) "
-        "VALUES (?, 'thinking', ?)", (m['id'], now),
+        "INSERT OR IGNORE INTO message_progress(message_id, phase, bullets, updated_at) "
+        "VALUES (?, 'thinking', ?, ?)", (m['id'], dumps(rows) if rows else None, now),
       ).rowcount
     if inserted:
       self.events.append(c, 'message_progress', id=m['id'], message_id=m['id'],
                          conversation_id=m['conversation_id'], recipient_id=agent['id'],
-                         phase='thinking', summary=None, bullets=None, updated_at=now,
+                         phase='thinking', summary=None, bullets=rows, updated_at=now,
                          **self._comment_ev_meta(c, m['comment_thread_id']))
 
   def _ack_one_in_tx(self, c, agent, lease_id, outcome, reason, now, *, create_thinking=True):
@@ -3681,26 +3634,21 @@ class MessagingMixin:
       if outcome == 'delivered':
         c.execute("UPDATE message_deliveries SET state='delivered', state_reason=NULL, delivered_at=?, "
                   'lease_id=NULL, lease_until=NULL WHERE id=?', (now, d['id']))
-        c.execute(
-          "UPDATE agent_steer SET status='running', updated_at=? WHERE principal_id=? AND message_id=? "
-          "AND status IN ('queued', 'interrupting', 'fallback_queued')",
-          (now, agent['id'], m['id']),
-        )
+        self._break_in_started(c, agent, m, now)
         if create_thinking:
           self._maybe_start_thinking_in_tx(c, agent, m, True, now)
       elif outcome == 'unconfirmed':
         c.execute("UPDATE message_deliveries SET state='unconfirmed', state_reason=?, lease_id=NULL, "
                   'lease_until=NULL WHERE id=?',
                   (_clip_reason(reason) or 'handoff could not be confirmed', d['id']))
+        self._expire_open_steers_for_msg(c, m['id'], now, status='cancelled', reason='delivery not confirmed',
+                                         recipient_id=agent['id'])
       else:
         c.execute("UPDATE message_deliveries SET state='failed', state_reason=?, failed_at=?, "
                   'lease_id=NULL, lease_until=NULL WHERE id=?',
                   (_clip_reason(reason) or 'connector error', now, d['id']))
-        c.execute(
-          "UPDATE agent_steer SET status='cancelled', updated_at=?, note='delivery failed' "
-          "WHERE principal_id=? AND message_id=? AND status IN ('queued', 'interrupting', 'fallback_queued')",
-          (now, agent['id'], m['id']),
-        )
+        self._expire_open_steers_for_msg(c, m['id'], now, status='cancelled', reason='delivery failed',
+                                         recipient_id=agent['id'])
       self._sync_group_message_state(c, m['id'], now)
     else:
       if m['recipient_id'] != agent['id']:
@@ -3719,23 +3667,18 @@ class MessagingMixin:
                 (outcome, now, att['id']))
       if outcome == 'delivered':
         self._set_state(c, m['id'], 'delivered', None, now)
-        c.execute(
-          "UPDATE agent_steer SET status='running', updated_at=? WHERE principal_id=? AND message_id=? "
-          "AND status IN ('queued', 'interrupting', 'fallback_queued')",
-          (now, agent['id'], m['id']),
-        )
+        self._break_in_started(c, agent, m, now)
         if create_thinking:
           self._maybe_start_thinking_in_tx(c, agent, m, False, now)
       elif outcome == 'unconfirmed':
         self._set_state(c, m['id'], 'unconfirmed',
                         _clip_reason(reason) or 'handoff could not be confirmed', now)
+        self._expire_open_steers_for_msg(c, m['id'], now, status='cancelled', reason='delivery not confirmed',
+                                         recipient_id=agent['id'])
       else:
         self._set_state(c, m['id'], 'failed', _clip_reason(reason) or 'connector error', now)
-        c.execute(
-          "UPDATE agent_steer SET status='cancelled', updated_at=?, note='delivery failed' "
-          "WHERE principal_id=? AND message_id=? AND status IN ('queued', 'interrupting', 'fallback_queued')",
-          (now, agent['id'], m['id']),
-        )
+        self._expire_open_steers_for_msg(c, m['id'], now, status='cancelled', reason='delivery failed',
+                                         recipient_id=agent['id'])
     return {'ok': True, 'state': outcome, 'idempotent': False, 'message': m, 'is_deliv': is_deliv}
 
   def ack(self, agent, lease_id, outcome, reason=None):
@@ -3748,6 +3691,8 @@ class MessagingMixin:
     if res.get('idempotent'):
       return {'ok': True, 'state': res['state'], 'idempotent': True}
     self.events.notify()
+    if res['message']['mode'] == 'steer':
+      self._notify_control_waiters(agent['id'])      # the sender's next break-in may stop this turn
     return {'ok': True, 'state': res['state']}
 
   def ack_batch(self, agent, leases, *, anchor_lease_id=None):
@@ -3798,8 +3743,11 @@ class MessagingMixin:
         if chosen is None:
           chosen = max(delivered_entries, key=lambda e: int(e[1]['id']))
         anchor_message_id = int(chosen[1]['id'])
-        self._maybe_start_thinking_in_tx(c, agent, chosen[1], chosen[2], now)
+        self._maybe_start_thinking_in_tx(c, agent, chosen[1], chosen[2], now,
+                                         read_with=[e[1] for e in delivered_entries if e is not chosen])
     self.events.notify()
+    if any(e[1]['mode'] == 'steer' for e in delivered_entries):
+      self._notify_control_waiters(agent['id'])
     return {
       'ok': all(r.get('ok') for r in results),
       'results': results,

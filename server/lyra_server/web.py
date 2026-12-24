@@ -1837,6 +1837,14 @@ def _send_large_file(ctx, row, name, scope):
 
 @route('GET', r'/api/v1/attachments/(\d+)', SHARED)
 def h_image(ctx, aid):
+  # Only a whole file reaches the model: details, thumbnails and previews are something else.
+  if ctx.principal['kind'] != 'agent' or any(ctx.query().get(k) == '1' for k in ('metadata', 'thumb', 'view')):
+    return _send_image(ctx, aid)
+  with ctx.app.agent_file_read(ctx.principal['id'], int(aid)):     # a break-in waits until the file is there
+    return _send_image(ctx, aid)
+
+
+def _send_image(ctx, aid):
   q = ctx.query()
   metadata_only = q.get('metadata') == '1'
   want_thumb = q.get('thumb') == '1' and not metadata_only

@@ -69,3 +69,30 @@
 html.is-viewport-zoomed .work-pop-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
 html.is-viewport-zoomed .work-pop.is-tight .work-pop-title { -webkit-line-clamp: 2; }
 html.is-viewport-zoomed .work-pop-steps { white-space: nowrap; overflow: hidden; }
+
+/* Working Details that continue after a break-in (Task #463). */
+.work-bullet.is-stopped .work-mark { border-radius: 2px; background: var(--warn); border-color: var(--warn); }
+.work-bullet.is-stopped .work-text { color: var(--muted); }
+.work-stopped { flex: none; font-size: .7rem; line-height: 1.5; font-weight: 600; color: var(--warn); }
+.work-break { display: flex; flex-wrap: wrap; align-items: center; gap: .1rem .45rem; min-width: 0; margin: .25rem -.6rem;
+  padding: .32rem .6rem; background: var(--warn-wash); }
+.work-break:first-child { margin-top: -.45rem; }
+.work-break .pill { background: none; }
+.work-break-text { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.work-break-at { flex: none; font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.work-break-from { flex: 1 0 100%; font-size: .74rem; color: var(--muted); }
+.work-earlier { min-height: 26px; margin: 0 0 .15rem -.3rem; padding: .1rem .3rem; border: 0; border-radius: 5px; background: none;
+  color: var(--accent); font: inherit; font-size: .72rem; font-weight: 600; cursor: pointer; }
+.work-earlier:hover { background: var(--hover); }
+.work-earlier:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+@media (width < 960px), (pointer: coarse) { .work-earlier { min-height: 44px; } }
+
+/* The Summary/Details button keeps its height for the pointer. Only a slim pill is drawn, so it is not an oval. */
+.live-status .live-mode-toggle.live-mode-toggle { position: relative; z-index: 0; border-color: transparent; background: none; }
+.live-mode-toggle::before { content: ""; position: absolute; z-index: -1; inset: calc(50% - 11px) -1px;
+  border: 1px solid var(--line); border-radius: 999px; }
+.live-mode-toggle:hover::before { background: var(--code); border-color: color-mix(in srgb, var(--accent) 38%, var(--line)); }
+.live-status.is-summary .live-mode-toggle::before { background: color-mix(in srgb, var(--accent) 8%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--line)); }
+.live-status .live-mode-toggle.live-mode-toggle:focus-visible { outline: none; }
+.live-mode-toggle:focus-visible::before { outline: 2px solid var(--focus); outline-offset: 1px; }

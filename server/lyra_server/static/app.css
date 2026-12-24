@@ -2206,6 +2206,7 @@ dialog.sheet .sheet-form .sheet-actions {
   .composer-row #compose-send { padding-inline: 1rem; font-size: .9rem; border-radius: 0; }
   .composer-row.has-steer .mode-seg .seg-btn { min-height: var(--ctl-hit); padding: 7px .35rem; font-size: .78rem; }
   .composer-row.has-steer #compose-send { padding-inline: .75rem; }
+  .composer-row .mode-seg .seg-btn[aria-checked="true"] { box-shadow: none; }
   .conv-header { gap: 2px; padding: .2rem 4px; min-height: 48px; }
   .conv-work-btn.ctl-face .conv-work-badge { top: 4px; left: calc(50% + 2px); }
   .task-badge-btn { min-width: var(--ctl-hit); min-height: var(--ctl-hit); }

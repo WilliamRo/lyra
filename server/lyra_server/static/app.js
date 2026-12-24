@@ -10214,7 +10214,7 @@ function messageNode(m, ctx, questions) {
   const senderLabel = mine ? 'You' : (m.sender?.display_name || m.sender?.handle || 'User');
   const pinInfo = ext ? (ext.pinInfo?.(m.id) || null) : ((!m.local && m.id != null) ? pinnedInfoFor(m.id) : null);
   const pinnedBy = pinInfo && pinInfo.pinned_by ? (pinInfo.pinned_by.display_name || pinInfo.pinned_by.handle || 'Unknown') : '';
-  const steerQueued = m.mode === 'steer' && (m.steer_interrupted === false || m.steer_status === 'fallback_queued');
+  const steerQueued = m.steer_interrupted === false, steerJoined = m.steer_status === 'joined';
   const head = h('div', { class: 'msg-head' },
     senderName
       ? h('button', { type: 'button', class: 'msg-sender-btn', 'aria-haspopup': 'menu',
@@ -10229,10 +10229,9 @@ function messageNode(m, ctx, questions) {
       'data-tip': `Pinned by ${pinnedBy}` }, icon('pin', 12)) : null,
     !ext && !isGuest() && m.mode === 'steer'
       ? h('span', { class: steerQueued ? 'pill info' : 'pill warn',
-          'data-tip': steerQueued
-            ? 'Queued next (did not interrupt active turn)'
-            : 'Break in (interrupts active turn)',
-          text: steerQueued ? 'Queued next' : 'Break in' })
+          'data-tip': steerJoined ? 'Read together with your last break-in'
+            : steerQueued ? 'Did not interrupt active turn' : 'Interrupts active turn',
+          text: steerJoined ? 'Added to break-in' : steerQueued ? 'Queued next' : 'Break in' })
       : !ext && !isGuest() && m.mode === 'jump' ? h('span', { class: 'pill info', text: 'Jump queue' }) : null,
     !ext && !isGuest() && m.retry ? h('span', { class: 'pill', text: 'retried' }) : null);
   const quoted = m.reply_to ? `${m.reply_to.sender_name || ('#' + m.reply_to.id)}: ${B.plainExcerpt(m.reply_to.excerpt || '')}` : '';

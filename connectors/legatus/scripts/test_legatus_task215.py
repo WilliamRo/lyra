@@ -942,10 +942,12 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                     self.assertTrue(await asyncio.wait_for(task, timeout=8))
                     self.assertEqual(self.answers(m_fb), [])
                     self.assertEqual(self.app.message_view(m_fb["id"])["reactions"], [])
-                    self.assertIsNone(self.app.message_view(m_fb["id"])["progress"])
+                    # The server keeps the stopped card open until the break-in is read (Task #463).
+                    self.assertEqual(self.app.message_view(m_fb["id"])["progress"]["summary"], "Break in")
                     # Claim m_o so queue is clear.
                     cl_o = self.claim(self.agent_client, wait=0)
                     self.agent_client.call("POST", f"/api/v1/deliveries/{cl_o['lease_id']}/delivered")
+                    self.assertIsNone(self.app.message_view(m_fb["id"])["progress"])
                     self.agent_client.call("POST", f"/api/v1/messages/{m_o['id']}/reply", {"body": "cleared"})
 
                 # 4. Compaction / switch hold defers steer until _flush_pending_steer().
@@ -2273,7 +2275,8 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                 self.assertTrue(w._steer_keep_busy)
                 self.assertEqual(self.answers(m_slow), [])
                 self.assertEqual(self.app.message_view(m_slow["id"])["reactions"], [])
-                self.assertIsNone(self.app.message_view(m_slow["id"])["progress"])
+                # The server keeps the stopped card open until the break-in is read (Task #463).
+                self.assertEqual(self.app.message_view(m_slow["id"])["progress"]["summary"], "Break in")
                 # While interrupting m_slow, working detail emitted Break in before closing m_slow.
                 slow_updates = [p for p in recorded_progress if p[0] == m_slow["id"]]
                 self.assertTrue(any(p[1] == "working" and p[2] == "Break in" for p in slow_updates), slow_updates)
@@ -2282,6 +2285,7 @@ class LoopbackPhase2Tests(_IsolatedEnv, fixture.ServerCase):
                 # Turn 2 claims m_steer immediately cleanly without idle beat!
                 beats_before_turn2 = len(beat_calls)
                 self.assertTrue(await asyncio.wait_for(w.step(once=True), timeout=10))
+                self.assertIsNone(self.app.message_view(m_slow["id"])["progress"])
                 self.assertEqual(self.answers(m_steer), ["break-in done"])
                 steer_updates = [p for p in recorded_progress if p[0] == m_steer["id"] and p[1] == "working"]
                 self.assertTrue(steer_updates, recorded_progress)

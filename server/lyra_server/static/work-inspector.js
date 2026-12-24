@@ -213,6 +213,10 @@
       }
       var msg = {
         id: nowWork.message_id,
+        conversation_id: nowWork.conversation && nowWork.conversation.id,
+        conversation_kind: nowWork.conversation && nowWork.conversation.kind,
+        sender: nowWork.sender,
+        mode: nowWork.mode,
         state: 'delivered',
         delivered_at: nowWork.started_at,
         progress: prog,
@@ -587,9 +591,10 @@
       var trail = el(doc, 'span', 'wi-row-trail');
       if (item.mode === 'steer') {
         var stIsFallback = item.steer_interrupted === false || item.steer_status === 'fallback_queued';
+        var stJoined = item.steer_status === 'joined';
         var stPill = el(doc, 'span', stIsFallback ? 'wi-prio-pill is-jump' : 'wi-prio-pill is-steer',
-          stIsFallback ? 'Queued next' : 'Break in');
-        stPill.setAttribute('data-tip', stIsFallback
+          stJoined ? 'Added to break-in' : stIsFallback ? 'Queued next' : 'Break in');
+        stPill.setAttribute('data-tip', stJoined ? 'Read together with the break-in before it' : stIsFallback
           ? 'Queued next (did not interrupt active turn)'
           : 'Break in (priority ' + item.priority + ')');
         trail.appendChild(stPill);
@@ -920,7 +925,9 @@
           return;
         }
         // Zero-refetch in-place live progress patch when the same active message updates.
-        if (s.data && s.data.now && Number(s.data.now.message_id) === mid && s.liveEl && s.liveEl.isConnected && root.LyraLifecycle) {
+        // Not when work in another chat was stopped: that row comes with the snapshot only.
+        if (s.data && s.data.now && Number(s.data.now.message_id) === mid && !s.data.now.progress?.bullets?.[0]?.from
+            && s.liveEl && s.liveEl.isConnected && root.LyraLifecycle) {
           s.data.now.progress = {
             phase: d.phase,
             summary: typeof d.summary === 'string' ? d.summary : null,

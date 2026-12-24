@@ -63,6 +63,7 @@ def _normalize_bullets(raw):
     entry = {'text': b['text'][:200], 'status': st}
     if isinstance(b.get('tag'), str) and b['tag']:
       entry['tag'] = b['tag']
+    entry.update({k: b[k] for k in ('kind', 'stopped', 'message_id', 'at', 'since') if k in b})
     sm = clean_bullet_summary(b.get('summary'))
     if isinstance(sm, str):
       entry['summary'] = sm
@@ -188,7 +189,7 @@ class WorkInspectorMixin:
       compact_row = self._compact_row(c, pid)
       mc_row = c.execute('SELECT * FROM agent_model_config WHERE principal_id=?', (pid,)).fetchone()
 
-      # i. Waiting queue: exact _try_claim_batch UNION & priority DESC, created_at, msg_id order,
+      # i. Waiting queue: exact _try_claim_batch UNION & order (CLAIM_ORDER_SQL),
       #    excluding leased rows and exhausted rows (attempts >= max_attempts).
       waiting_sql = """
         SELECT 0 AS is_deliv, m.id AS msg_id, NULL AS deliv_id, m.conversation_id,
@@ -216,8 +217,8 @@ class WorkInspectorMixin:
         f'SELECT COUNT(*) FROM ({waiting_sql})', waiting_params,
       ).fetchone()[0]
       waiting_rows = c.execute(
-        f'SELECT * FROM ({waiting_sql}) ORDER BY priority DESC, created_at ASC, msg_id ASC LIMIT ?',
-        waiting_params + (lim,),
+        f'SELECT * FROM ({waiting_sql}) ORDER BY {self.CLAIM_ORDER_SQL} LIMIT ?',
+        waiting_params + (pid, lim),
       ).fetchall()
 
       # ii. Delivering: actively leased waiting rows (including final attempt where attempts == max_attempts)
@@ -337,6 +338,7 @@ class WorkInspectorMixin:
           d = dict(sr)
           d['did_interrupt'] = bool(d['did_interrupt'])
           steer_by_msg[sr['message_id']] = d
+      rowless = self._rowless_steer_status(c, [i for i in steer_msg_ids if i not in steer_by_msg])
 
       telemetry = {
         'model': st_json.get('model'),
@@ -364,6 +366,12 @@ class WorkInspectorMixin:
           'stale': bool(now - op_ref > stale_sec),
         }
 
+      if now_msg and now_msg['mode'] == 'steer':
+        divider = self._other_chat_break_ins(c, pid, now_msg['conversation_id'], batch_rows or [now_msg], att_map)
+        for prog in (now_prog, owner_prog):
+          if prog and divider:
+            prog['bullets'] = self._with_break_ins(divider, prog['bullets'])
+
       now_view = None
       if now_msg and (work or eff in WORKING_STATUSES):
         started_at = (
@@ -390,6 +398,7 @@ class WorkInspectorMixin:
           'progress': now_prog,
           'owner_progress': owner_prog,
           'batch': batch_view,
+          'mode': now_msg['mode'],
           'steer': steer_by_msg.get(now_msg['id']),
           'telemetry': telemetry,
         }
@@ -447,7 +456,9 @@ class WorkInspectorMixin:
           'state': r['state'],
           'leased': bool(r['state'] == 'waiting' and r['lease_until'] is not None and r['lease_until'] >= now),
           **({'steer_status': st_info['status'], 'steer_tier': st_info['sender_tier'],
-              'steer_interrupted': st_info['did_interrupt']} if st_info else {}),
+              'steer_interrupted': st_info['did_interrupt']} if st_info else
+             {'steer_status': rowless[r['msg_id']], 'steer_tier': 'owner' if r['priority'] == 3 else 'senator',
+              'steer_interrupted': False} if r['msg_id'] in rowless else {}),
         }
 
       delivering = [fmt_item(r, position=None) for r in delivering_rows]

@@ -659,6 +659,141 @@
     assert.eq(plain.getAttribute('role'), null);
   });
 
+  // Runs before every other test with a live card: a live card brings the pop-up's key handling along.
+  test('dom work-pop cold load: preserves focus and pending Enter pin across (failed) & conflict checks (Bojack #14324 / John #14327)', function () {
+    localStorage.removeItem('lyra.liveProgressMode');
+    var el = stage();
+    var origWP = window.LyraWorkPop;
+    var origLazy = window.LyraLazy;
+    var resolveLoad = null;
+    var loadCalls = 0;
+    var card = null;
+    var longPrefix = 'python3 cold_runner.py ' + Array.from({ length: 30 }, function () { return '--opt'; }).join(' ');
+    var longFt = longPrefix + ' --cold alpha\necho cold_line_2';
+    var dupFt = 'pytest -q tests/cold.py\necho cold';
+    try {
+      delete window.LyraWorkPop;
+      window.LyraLazy = {
+        load: function (name) {
+          if (name === 'work-pop') loadCalls += 1;
+          return new Promise(function (resolve) { resolveLoad = resolve; });
+        },
+      };
+      var makeMsg = function (buls) {
+        return {
+          id: 2350, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
+          progress: { phase: 'working', summary: 'Cold load', bullets: buls },
+        };
+      };
+      card = L.renderLive(makeMsg([
+        { tag: 'bash', state: 'active', text: 'pytest -q tests/cold', summary: 'Run cold tests', full_text: 'pytest -q tests/cold\necho short' },
+      ]), { now: 1001, agentStatus: 'working' });
+      el.appendChild(card);
+      assert.eq(loadCalls, 1, 'bootWorkPop starts loading work-pop on first .has-full render');
+
+      // John #14327: focus-only during cold load + (failed) suffix preserves focus on rebuilt .has-full row.
+      card.querySelector('.has-full').focus();
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: 'pytest -q tests/cold (failed)', summary: 'Run cold tests', full_text: 'pytest -q tests/cold\necho short' },
+      ]), { now: 1002, agentStatus: 'working' });
+      assert.eq(document.activeElement, card.querySelector('.has-full'), 'cold focus-only preserves focus on short (failed) update');
+
+      // Jobs #14307 under cold load: removing duplicate command with conflicting summary drops focus & clears pending pin.
+      L.updateLive(card, makeMsg([
+        { tag: 'pytest', state: 'done', text: 'pytest -q tests/cold.py', summary: 'Measure cold baseline', full_text: dupFt },
+        { tag: 'pytest', state: 'active', text: 'pytest -q tests/cold.py', summary: 'Verify cold fix', full_text: dupFt },
+      ]), { now: 1003, agentStatus: 'working' });
+      card.querySelectorAll('.has-full')[0].focus();
+      card.querySelectorAll('.has-full')[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      L.updateLive(card, makeMsg([
+        { tag: 'pytest', state: 'active', text: 'pytest -q tests/cold.py', summary: 'Verify cold fix', full_text: dupFt },
+      ]), { now: 1004, agentStatus: 'working' });
+      assert.ok(document.activeElement !== card.querySelector('.has-full'), 'cold conflict summary must not transfer focus');
+
+      // Jobs #14373 #2: Enter -> Escape -> adjacent step update restores focus via st.k without re-arming focusin popover.
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'active', text: longPrefix.slice(0, 199) + '\u2026', summary: 'Run cold build', full_text: longFt },
+        { tag: 'pytest', state: 'active', text: 'pytest -q tests/cold.py', summary: 'Run cold test', full_text: dupFt },
+      ]), { now: 1005, agentStatus: 'working' });
+      var escRow = card.querySelectorAll('.has-full')[0];
+      escRow.focus();
+      escRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'active', text: longPrefix.slice(0, 199) + '\u2026', summary: 'Run cold build', full_text: longFt },
+        { tag: 'pytest', state: 'done', text: 'pytest -q tests/cold.py', summary: 'Run cold test', full_text: dupFt },
+      ]), { now: 1006, agentStatus: 'working' });
+      assert.eq(document.activeElement, card.querySelectorAll('.has-full')[0], 'Jobs #14373 #2: focus stays on Build after Escape + adjacent update');
+      // John #14375 P3: same cancelled step subsequently marked "(failed)" also restores focus via st.k without reopening.
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: longPrefix.slice(0, 190) + '\u2026 (failed)', summary: 'Run cold build', full_text: longFt },
+        { tag: 'pytest', state: 'done', text: 'pytest -q tests/cold.py', summary: 'Run cold test', full_text: dupFt },
+      ]), { now: 1007, agentStatus: 'working' });
+      assert.eq(document.activeElement, card.querySelectorAll('.has-full')[0], 'John #14375 P3: focus stays on Build after Escape + (failed) update');
+
+      // Bojack #14401 P3: first Escape in open <dialog> during cold load cancels only pending popover, not dialog; second lets dialog close.
+      var coldDlg = document.createElement('dialog');
+      el.appendChild(coldDlg);
+      coldDlg.showModal();
+      var coldDlgCard = L.renderLive(makeMsg([
+        { tag: 'bash', state: 'active', text: 'make drawer_pkg', summary: 'Build drawer', full_text: longFt },
+      ]), { now: 1007, agentStatus: 'working' });
+      coldDlg.appendChild(coldDlgCard);
+      var coldDlgRow = coldDlgCard.querySelector('.has-full');
+      coldDlgRow.focus();
+      coldDlgRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      var esc1 = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      coldDlgRow.dispatchEvent(esc1);
+      var cancel1 = new Event('cancel', { cancelable: true });
+      coldDlg.dispatchEvent(cancel1);
+      assert.eq(esc1.defaultPrevented, true, 'Bojack #14401: first Escape prevents default when cold pin is pending');
+      assert.eq(cancel1.defaultPrevented, true, 'Bojack #14401: first dialog cancel is suppressed for consumed Escape');
+      assert.eq(coldDlg.open, true, 'Bojack #14401: dialog stays open after first Escape');
+      var esc2 = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      coldDlgRow.dispatchEvent(esc2);
+      var cancel2 = new Event('cancel', { cancelable: true });
+      coldDlg.dispatchEvent(cancel2);
+      assert.eq(esc2.defaultPrevented, false, 'Bojack #14401: second Escape is not suppressed');
+      assert.eq(cancel2.defaultPrevented, false, 'Bojack #14401: second cancel lets dialog close');
+      coldDlg.close();
+      el.removeChild(coldDlg);
+
+      // Bojack #14374 #1/#2 + Bojack #14324 + Jobs #14373 #1: simulate work-pop.js already exported while CSS bundle promise
+      // is still pending, press Enter on Build ONCE, hover mouse onto Test, then mark Build (failed) before bundle resolves.
+      window.LyraWorkPop = origWP;
+      var rBuild = card.querySelectorAll('.has-full')[0];
+      var rTest = card.querySelectorAll('.has-full')[1];
+      rBuild.focus();
+      rBuild.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      rTest.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body }));
+      L.updateLive(card, makeMsg([
+        { tag: 'bash', state: 'done', text: longPrefix.slice(0, 190) + '\u2026 (failed)', summary: 'Run cold build', full_text: longFt },
+        { tag: 'pytest', state: 'done', text: 'pytest -q tests/cold.py', summary: 'Run cold test', full_text: dupFt },
+      ]), { now: 1008, agentStatus: 'working' });
+      assert.eq(document.activeElement, card.querySelectorAll('.has-full')[0], 'Bojack #14324: cold focus preserved across re-truncated (failed) update');
+      assert.ok(!document.querySelector('.work-pop'), 'popover not yet created before work-pop bundle resolves');
+
+      resolveLoad();
+    } catch (e) {
+      window.LyraWorkPop = origWP;
+      window.LyraLazy = origLazy;
+      throw e;
+    }
+    return Promise.resolve().then(function () {
+      assert.ok(origWP.isOpen(document), 'Bojack #14324 / #14374 #1: resolving bundle opens first-Enter popover even after JS loaded before CSS');
+      var pop = document.querySelector('.work-pop');
+      assert.eq(pop.querySelector('.work-pop-pin'), null, 'Task #257: no Pin; hovering Test after the first Enter changes nothing');
+      assert.eq(pop.querySelector('.work-pop-body').textContent, longFt, 'Bojack #14374 #2 / Jobs #14373 #1: popover displays Build, not hovered Test');
+      assert.eq(document.activeElement, card.querySelectorAll('.has-full')[0], 'Bojack #14324: focus stays on rebuilt Build row after load');
+    }).finally(function () {
+      window.LyraWorkPop = origWP;
+      window.LyraLazy = origLazy;
+      if (origWP && typeof origWP.close === 'function') origWP.close(document, false);
+      localStorage.removeItem('lyra.liveProgressMode');
+      if (window.LyraLifecycle && window.LyraLifecycle.setProgressMode) window.LyraLifecycle.setProgressMode('detail');
+    });
+  });
+
   test('dom lifecycle: receipts with checks and actions; live bubble caps bullets', function () {
     var el = stage();
     var calls = [];
@@ -4283,140 +4418,6 @@
       localStorage.removeItem('lyra.liveProgressMode');
       if (window.LyraLifecycle && window.LyraLifecycle.setProgressMode) window.LyraLifecycle.setProgressMode('detail');
     }
-  });
-
-  test('dom work-pop cold load: preserves focus and pending Enter pin across (failed) & conflict checks (Bojack #14324 / John #14327)', function () {
-    localStorage.removeItem('lyra.liveProgressMode');
-    var el = stage();
-    var origWP = window.LyraWorkPop;
-    var origLazy = window.LyraLazy;
-    var resolveLoad = null;
-    var loadCalls = 0;
-    var card = null;
-    var longPrefix = 'python3 cold_runner.py ' + Array.from({ length: 30 }, function () { return '--opt'; }).join(' ');
-    var longFt = longPrefix + ' --cold alpha\necho cold_line_2';
-    var dupFt = 'pytest -q tests/cold.py\necho cold';
-    try {
-      delete window.LyraWorkPop;
-      window.LyraLazy = {
-        load: function (name) {
-          if (name === 'work-pop') loadCalls += 1;
-          return new Promise(function (resolve) { resolveLoad = resolve; });
-        },
-      };
-      var makeMsg = function (buls) {
-        return {
-          id: 2350, conversation_id: 1, recipient: { id: 2 }, sender: { id: 1 }, state: 'delivered', delivered_at: 1000,
-          progress: { phase: 'working', summary: 'Cold load', bullets: buls },
-        };
-      };
-      card = L.renderLive(makeMsg([
-        { tag: 'bash', state: 'active', text: 'pytest -q tests/cold', summary: 'Run cold tests', full_text: 'pytest -q tests/cold\necho short' },
-      ]), { now: 1001, agentStatus: 'working' });
-      el.appendChild(card);
-      assert.eq(loadCalls, 1, 'bootWorkPop starts loading work-pop on first .has-full render');
-
-      // John #14327: focus-only during cold load + (failed) suffix preserves focus on rebuilt .has-full row.
-      card.querySelector('.has-full').focus();
-      L.updateLive(card, makeMsg([
-        { tag: 'bash', state: 'done', text: 'pytest -q tests/cold (failed)', summary: 'Run cold tests', full_text: 'pytest -q tests/cold\necho short' },
-      ]), { now: 1002, agentStatus: 'working' });
-      assert.eq(document.activeElement, card.querySelector('.has-full'), 'cold focus-only preserves focus on short (failed) update');
-
-      // Jobs #14307 under cold load: removing duplicate command with conflicting summary drops focus & clears pending pin.
-      L.updateLive(card, makeMsg([
-        { tag: 'pytest', state: 'done', text: 'pytest -q tests/cold.py', summary: 'Measure cold baseline', full_text: dupFt },
-        { tag: 'pytest', state: 'active', text: 'pytest -q tests/cold.py', summary: 'Verify cold fix', full_text: dupFt },
-      ]), { now: 1003, agentStatus: 'working' });
-      card.querySelectorAll('.has-full')[0].focus();
-      card.querySelectorAll('.has-full')[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-      L.updateLive(card, makeMsg([
-        { tag: 'pytest', state: 'active', text: 'pytest -q tests/cold.py', summary: 'Verify cold fix', full_text: dupFt },
-      ]), { now: 1004, agentStatus: 'working' });
-      assert.ok(document.activeElement !== card.querySelector('.has-full'), 'cold conflict summary must not transfer focus');
-
-      // Jobs #14373 #2: Enter -> Escape -> adjacent step update restores focus via st.k without re-arming focusin popover.
-      L.updateLive(card, makeMsg([
-        { tag: 'bash', state: 'active', text: longPrefix.slice(0, 199) + '\u2026', summary: 'Run cold build', full_text: longFt },
-        { tag: 'pytest', state: 'active', text: 'pytest -q tests/cold.py', summary: 'Run cold test', full_text: dupFt },
-      ]), { now: 1005, agentStatus: 'working' });
-      var escRow = card.querySelectorAll('.has-full')[0];
-      escRow.focus();
-      escRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-      L.updateLive(card, makeMsg([
-        { tag: 'bash', state: 'active', text: longPrefix.slice(0, 199) + '\u2026', summary: 'Run cold build', full_text: longFt },
-        { tag: 'pytest', state: 'done', text: 'pytest -q tests/cold.py', summary: 'Run cold test', full_text: dupFt },
-      ]), { now: 1006, agentStatus: 'working' });
-      assert.eq(document.activeElement, card.querySelectorAll('.has-full')[0], 'Jobs #14373 #2: focus stays on Build after Escape + adjacent update');
-      // John #14375 P3: same cancelled step subsequently marked "(failed)" also restores focus via st.k without reopening.
-      L.updateLive(card, makeMsg([
-        { tag: 'bash', state: 'done', text: longPrefix.slice(0, 190) + '\u2026 (failed)', summary: 'Run cold build', full_text: longFt },
-        { tag: 'pytest', state: 'done', text: 'pytest -q tests/cold.py', summary: 'Run cold test', full_text: dupFt },
-      ]), { now: 1007, agentStatus: 'working' });
-      assert.eq(document.activeElement, card.querySelectorAll('.has-full')[0], 'John #14375 P3: focus stays on Build after Escape + (failed) update');
-
-      // Bojack #14401 P3: first Escape in open <dialog> during cold load cancels only pending popover, not dialog; second lets dialog close.
-      var coldDlg = document.createElement('dialog');
-      el.appendChild(coldDlg);
-      coldDlg.showModal();
-      var coldDlgCard = L.renderLive(makeMsg([
-        { tag: 'bash', state: 'active', text: 'make drawer_pkg', summary: 'Build drawer', full_text: longFt },
-      ]), { now: 1007, agentStatus: 'working' });
-      coldDlg.appendChild(coldDlgCard);
-      var coldDlgRow = coldDlgCard.querySelector('.has-full');
-      coldDlgRow.focus();
-      coldDlgRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-      var esc1 = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
-      coldDlgRow.dispatchEvent(esc1);
-      var cancel1 = new Event('cancel', { cancelable: true });
-      coldDlg.dispatchEvent(cancel1);
-      assert.eq(esc1.defaultPrevented, true, 'Bojack #14401: first Escape prevents default when cold pin is pending');
-      assert.eq(cancel1.defaultPrevented, true, 'Bojack #14401: first dialog cancel is suppressed for consumed Escape');
-      assert.eq(coldDlg.open, true, 'Bojack #14401: dialog stays open after first Escape');
-      var esc2 = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
-      coldDlgRow.dispatchEvent(esc2);
-      var cancel2 = new Event('cancel', { cancelable: true });
-      coldDlg.dispatchEvent(cancel2);
-      assert.eq(esc2.defaultPrevented, false, 'Bojack #14401: second Escape is not suppressed');
-      assert.eq(cancel2.defaultPrevented, false, 'Bojack #14401: second cancel lets dialog close');
-      coldDlg.close();
-      el.removeChild(coldDlg);
-
-      // Bojack #14374 #1/#2 + Bojack #14324 + Jobs #14373 #1: simulate work-pop.js already exported while CSS bundle promise
-      // is still pending, press Enter on Build ONCE, hover mouse onto Test, then mark Build (failed) before bundle resolves.
-      window.LyraWorkPop = origWP;
-      var rBuild = card.querySelectorAll('.has-full')[0];
-      var rTest = card.querySelectorAll('.has-full')[1];
-      rBuild.focus();
-      rBuild.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-      rTest.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body }));
-      L.updateLive(card, makeMsg([
-        { tag: 'bash', state: 'done', text: longPrefix.slice(0, 190) + '\u2026 (failed)', summary: 'Run cold build', full_text: longFt },
-        { tag: 'pytest', state: 'done', text: 'pytest -q tests/cold.py', summary: 'Run cold test', full_text: dupFt },
-      ]), { now: 1008, agentStatus: 'working' });
-      assert.eq(document.activeElement, card.querySelectorAll('.has-full')[0], 'Bojack #14324: cold focus preserved across re-truncated (failed) update');
-      assert.ok(!document.querySelector('.work-pop'), 'popover not yet created before work-pop bundle resolves');
-
-      resolveLoad();
-    } catch (e) {
-      window.LyraWorkPop = origWP;
-      window.LyraLazy = origLazy;
-      throw e;
-    }
-    return Promise.resolve().then(function () {
-      assert.ok(origWP.isOpen(document), 'Bojack #14324 / #14374 #1: resolving bundle opens first-Enter popover even after JS loaded before CSS');
-      var pop = document.querySelector('.work-pop');
-      assert.eq(pop.querySelector('.work-pop-pin'), null, 'Task #257: no Pin; hovering Test after the first Enter changes nothing');
-      assert.eq(pop.querySelector('.work-pop-body').textContent, longFt, 'Bojack #14374 #2 / Jobs #14373 #1: popover displays Build, not hovered Test');
-      assert.eq(document.activeElement, card.querySelectorAll('.has-full')[0], 'Bojack #14324: focus stays on rebuilt Build row after load');
-    }).finally(function () {
-      window.LyraWorkPop = origWP;
-      window.LyraLazy = origLazy;
-      if (origWP && typeof origWP.close === 'function') origWP.close(document, false);
-      localStorage.removeItem('lyra.liveProgressMode');
-      if (window.LyraLifecycle && window.LyraLifecycle.setProgressMode) window.LyraLifecycle.setProgressMode('detail');
-    });
   });
 
   test('dom work-pop: syntax colours preserve exact scrubbed text', function () {

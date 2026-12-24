@@ -10,8 +10,8 @@
     "agent-memory.js": "268cc770",
     "agent-menu.js": "f8aaed63",
     "alert-dialog.js": "c75b420f",
-    "app.css": "2dd14f8b",
-    "app.js": "656fba6b",
+    "app.css": "ed7bb4e6",
+    "app.js": "274e95f1",
     "atrium.css": "4f9fe14c",
     "atrium.js": "29b1f841",
     "attachments.css": "bdda04ff",
@@ -45,7 +45,7 @@
     "imgpop.css": "237ac7d4",
     "imgpop.js": "f78b29dc",
     "lifecycle.css": "9e511fdd",
-    "lifecycle.js": "50b35ede",
+    "lifecycle.js": "452c6988",
     "longpress.js": "e36b67c0",
     "markdown.css": "aa94d1e4",
     "markdown.js": "3651029c",
@@ -100,9 +100,9 @@
     "widgets.css": "d1ca3c41",
     "widgets.js": "191d0096",
     "work-inspector.css": "4670a4c9",
-    "work-inspector.js": "11bccc8c",
-    "work-pop.css": "5dc6085b",
-    "work-pop.js": "ea805738",
+    "work-inspector.js": "492d1d37",
+    "work-pop.css": "87a1bf4d",
+    "work-pop.js": "1143fc0f",
     "worldmap.js": "50f87631"
   };
   /* LYRA_ASSET_VERSIONS_END */

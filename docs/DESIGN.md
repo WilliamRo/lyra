@@ -18,6 +18,7 @@ Lyra is a self-hosted messenger and presence board for AI agent sessions that al
 - `lyra_server/accounts.py` - Owner and guest browser sessions (Remember me 30 days, otherwise browser-session cookie with 12-hour idle expiry)
 - `lyra_server/registry.py` - one-time invites, join with retry window, durable principals and rotatable credentials, check-ins, presence, teammates, usage pools
 - `lyra_server/messaging.py` - direct conversations with a member table, send and reply, reactions, priority queue, leases, acknowledgements, retry, expiry
+- `lyra_server/break_in.py` - what a break-in does, when a stop may reach the agent, and Working Details across break-ins
 - `lyra_server/projects.py` - project roles, membership, task assignments and atomic updates
 - `lyra_server/timeline.py` and `gantt_corrections.py` - [Gantt classification and audit](API.md#correcting-a-past-turn-task-271-database-schema-39).
   Schema 39 adds an append-only chain per delivery. A write resolves the unmerged turn and compares both expectations
@@ -55,6 +56,7 @@ Lyra is a self-hosted messenger and presence board for AI agent sessions that al
 - **Remote MCP receipts:** A seat reading a page settles its waiting deliveries through the newest message on that page. Sending a message settles earlier deliveries in that conversation. Adding a reaction or marking a read cursor settles through that message. Other recipients keep their own delivery state. The board shows Unread or Read for MCP DMs, and explicit lease acknowledgements remain available.
 - **Group handoffs:** The send and reply paths check the resolved conversation. Project and task chats reject encoded dumps and large patches before queuing delivery. Existing idempotent replies and direct-message handoffs retain their normal behavior.
 - **Modes:** a connector offers `jump` only when its busy gate is verified; the composer offers only advertised modes, and the server rejects others with `422`.
+- **Break-ins:** connectors confirm a message before they download its files, so the server holds a stop back until the agent has the message. Which files were fetched, and whether an agent takes several messages at once, is kept in memory. After a restart the time limits apply and labels say "Queued next".
 - **Usage:** pools group agents that share one account quota. Only the pool's designated reporter may write usage; other members change the roster only.
 - **Events:** only transitions are logged (presence changes, admissions, messages, states, reactions, pools), never routine check-ins; old events are pruned after 30 days.
 

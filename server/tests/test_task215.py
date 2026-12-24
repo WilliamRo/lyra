@@ -330,9 +330,11 @@ class Task215Tests(ServerCase):
     self.assertEqual(res_sen['message']['steer_tier'], 'senator')
     self.assertTrue(res_sen['message']['steer_interrupted'])
 
-    # Repeat steer from SAME senator rejected (one open steer per sender + target).
-    rep = self.api(senator, 'POST', 'messages', {'to': worker.pid, 'body': 'second from same', 'mode': 'steer'}, expected=409)
-    self.assertEqual(rep['error'], 'steer_already_open')
+    # A repeat from the SAME senator gets no stop request of its own; it is read right after the first one (Task #463).
+    rep = self.api(senator, 'POST', 'messages', {'to': worker.pid, 'body': 'second from same', 'mode': 'steer'})['message']
+    self.assertEqual((rep['steer_status'], rep['steer_interrupted']), ('fallback_queued', False))
+    self.assertIsNone(self.app.db.one('SELECT 1 FROM agent_steer WHERE message_id=?', (rep['id'],)))
+    self.api(senator, 'POST', f"messages/{rep['id']}/cancel")
 
     # Same-rank steer from OTHER senator stays fallback_queued (does not interrupt queued/running rank 2).
     res_other = self.api(other_sen, 'POST', f"conversations/{task['conversation_id']}/messages",
@@ -878,7 +880,8 @@ class Task215Tests(ServerCase):
       'owner_progress': {'summary': 'New DM detail', 'bullets': [{'state': 'active', 'text': 'New DM step'}]},
     })
 
-    # Delayed Break in from m_old arrives 1.5s AFTER m_new reported progress.
+    # Delayed Break in from m_old arrives 1.5s AFTER m_new reported progress. Its steps already moved to m_new's card
+    # when the agent confirmed m_new (Task #463), so the late report is ignored.
     self.clock.advance(1.5)
     bi_old = self.api(worker, 'PUT', f'messages/{m_old}/progress', {
       'phase': 'working',
@@ -886,7 +889,7 @@ class Task215Tests(ServerCase):
       'unless_done': True,
       'owner_progress': {'summary': 'Break in', 'bullets': [{'state': 'active', 'text': 'Break in old'}]},
     })
-    self.assertEqual((bi_old.get('progress') or {}).get('summary'), 'Break in')
+    self.assertIsNone(bi_old.get('progress'))
     work_mid = self.api(owner, 'GET', f'admin/principals/{worker.pid}/work')
     self.assertEqual(work_mid['now']['message_id'], m_new)
     self.assertEqual((work_mid['now']['owner_progress'] or {}).get('summary'), 'New DM detail')
@@ -897,7 +900,7 @@ class Task215Tests(ServerCase):
     self.assertEqual(work_after_done['now']['message_id'], m_new)
     self.assertEqual((work_after_done['now']['owner_progress'] or {}).get('summary'), 'New DM detail')
     self.assertEqual(drain_events(before_dm).get(m_old),
-                     [('thinking', None), ('working', 'Running old tool'), ('working', 'Break in'), ('done', None)])
+                     [('thinking', None), ('working', 'Running old tool'), ('done', None), ('done', None)])
 
     # Fast new-turn reply in same conversation cleanly closes superseded m_old (Consul #13983/#13991).
     m_old_fast = self.api(owner, 'POST', 'messages', {'to': worker.pid, 'body': 'fast close old'})['message']['id']
