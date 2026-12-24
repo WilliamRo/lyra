@@ -693,6 +693,69 @@ The Widgets menu of a chat shows its active live widgets, always, and the static
 
 `scripts/downgrade_v65.py` returns to schema 65. Widgets stay as they are; a list that is in use needs `--force --export <path>`.
 
+## Widget lines in the desktop header (schema v68, Task #461)
+
+A Home widget can describe a short line that the board draws in the free part of the Owner's desktop header, to the left of the Atrium apps. The latest line is saved, so it shows with the widget closed and after a reload. The Owner turns each widget on in the widget's menu ("Show in header bar"), up to four at a time. The line only uses space that is empty anyway. When fewer than 170 px are free, the search box shrinks to an icon; the apps keep their places.
+
+### In the widget
+
+`LyraWidget.features.island` is true for the Owner's Home widgets, on phones too: what a phone sends shows at the desk.
+
+- **`await LyraWidget.island.set(line)`** replaces the line and returns `{on}`. With `on: false` nothing is saved; the menu entry appears, and the line is used if the Owner turns the widget on while it is open.
+- **`await LyraWidget.island.clear()`** empties the line and leaves the widget on. Only the Owner turns it off.
+
+```js
+await LyraWidget.island.set({
+  v: 1,
+  frames: [
+    { icon: 'calendar', text: 'Design review', end: [{ in: 1767225600000 }], min: { text: [{ at: 1767225600000 }] } },
+    { from: 1767225600000, icon: 'calendar', tone: 'accent', text: 'Design review', end: 'now' },
+  ],
+  rows: [{ lead: [{ at: 1767225600000 }], text: 'Design review', till: 1767229200000, open: { message: 1234 } }],
+});
+```
+
+| Field | Meaning |
+| --- | --- |
+| `frames` | 1 to 12 looks of the line. The one with the latest `from` that has passed is shown, so a line can change while the widget is closed. Every frame after the first needs a `from`, later than the one before. |
+| `lead`, `text`, `end` | A string, or up to 6 strings and time words, with up to 80 characters of text. At least one must be visible. |
+| `icon`, `tone` | An Atrium icon name; `plain`, `accent`, `ok` or `warn`. |
+| `progress` | 0 to 1, or `{from, to}` for a ring that fills by itself. It replaces the icon. |
+| `short`, `min` | Smaller versions (`icon`, `lead`, `text`, `end`) for when room is tight. `icon: null` leaves the icon out. Without them the board shortens the line itself. |
+| `rows` | Up to 8 rows for the card that opens on a click. Without rows, a click opens the widget. `till` hides a row after that time. `open: {message}` makes the row a button for that widget or message; the widget never learns whether it exists. |
+
+Time words are filled in by the board: `{clock: 'hm' | 'hms', zone?}`, `{day: 'short' | 'long', zone?}`, `{at: ms}` (the time, with the day or date when it is not today), `{in: ms}` ("in 5 min") and `{count: ms}` (a countdown). Times are whole milliseconds from the year 2000 to 2099, and `zone` is an IANA name. Markup is shown as text, control and direction characters are removed, and an unknown field is refused. A line holds up to 4 KB.
+
+A call can fail with `bad_line`, `too_large`, `rate_limited` (20 calls in 10 s), `not_allowed` or `offline`. After a widget has read a local file, its lines stay in that tab for the rest of the run and are not saved.
+
+### HTTP
+
+All of it is Owner-only, with the board's cookie. Every call returns `{bar: {rev, items}}`; an item is `{message_id, conversation_id, title, doc, updated_at}`, and `doc` is `null` for an empty line.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| POST | `/api/v1/atrium/bar/{mid}` | Turns the widget on. An optional `doc` is saved with it. |
+| PUT | `/api/v1/atrium/bar/{mid}` | `{doc}` replaces the line, and `{doc: null}` empties it. It never turns a widget on. |
+| DELETE | `/api/v1/atrium/bar/{mid}` | Turns the widget off and deletes its line. |
+| PUT | `/api/v1/atrium/bar/order` | `{message_ids}` lists every shown widget. The first is next to the apps and gives way last. The board has no control for this yet. |
+
+`GET /api/v1/atrium` adds `bar` for the Owner only. Every read checks each widget again: one that has ended, that carries a Guest's code or that the Owner cannot read is left out, and comes back when that changes. Cancelling the message deletes its line. Changes send the `atrium` event with `bar_rev`, which holds no text; `rev` moves only for the apps. `count` includes the lines.
+
+| Error | Meaning |
+| --- | --- |
+| `403 owner_only` | Only the Owner has a header bar. |
+| `403 guest_widget` | A Guest wrote this widget's code. |
+| `404 no_widget` | There is no such widget, its message was cancelled, or the Owner cannot read it. |
+| `409 widget_ended` | The widget has ended. |
+| `409 bar_full` | Four widgets are on already. |
+| `409 bar_off` | The widget is not on, so there is no line to replace. |
+| `409 stale_bar` | `message_ids` is not the current list. |
+| `413 too_large` | The line is over 4 KB. |
+| `422 bad_line`, `422 bad_atrium_bar` | The line or the request is malformed. |
+| `429 rate_limited` | More than 240 changes in a minute, with `retry_after`. |
+
+`scripts/downgrade_v67.py` returns to schema 67. It removes the lines and leaves widgets and pinned apps as they are; lines in use need `--force --export <path>`.
+
 ## Fast CI reports (schema v37, Task #262)
 
 A runner on a build host reports each push's checks here. The server only stores and shows them: a report posts no chat

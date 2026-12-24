@@ -556,12 +556,12 @@ class AtriumMixin:
     row = c.execute('SELECT COUNT(*) FROM atrium_remote_items').fetchone()
     return int(row[0]) if row else 0
 
-  @staticmethod
-  def _atrium_total_item_count(c):
-    return AtriumMixin._atrium_item_count(c) + AtriumMixin._atrium_remote_item_count(c)
+  def _atrium_total_item_count(self, c):
+    """Everything that needs the Atrium code on the board: pins, remote pins and header bar lines."""
+    return self._atrium_item_count(c) + self._atrium_remote_item_count(c) + self._atrium_bar_count(c)
 
   def atrium_summary(self, c):
-    """Owner-only (atrium_rev, atrium_count) for core.py:board() including remote items."""
+    """Owner-only (atrium_rev, atrium_count) for core.py:board() including remote items and header bar lines."""
     return self._atrium_rev(c), self._atrium_total_item_count(c)
 
   def _atrium_actor_role(self, c, actor):
@@ -865,12 +865,18 @@ class AtriumMixin:
   # --- read endpoints ------------------------------------------------------
 
   def atrium_list(self, actor):
-    """Return Atrium layout for Owner, Consul, or Senator (zero remote disclosure to non-Owners)."""
+    """Return Atrium layout for Owner, Consul, or Senator (zero remote disclosure to non-Owners).
+
+    Header bar lines are added here, for the Owner only, and never to the layout itself: atrium_audit keeps copies of that.
+    """
     with self.db.read() as c:
       live_actor, actor_role = self._atrium_actor_role(c, actor)
-      return self._project_layout_for_actor(
+      out = self._project_layout_for_actor(
         c, live_actor, actor_role, self._atrium_layout(c, include_remote=(actor_role == 'owner')),
       )
+      if actor_role == 'owner':
+        out['bar'] = self._atrium_bar_view(c, live_actor)
+      return out
 
   def atrium_audit_list(self, actor, *, before=None, limit=50):
     """Owner-only paginated Atrium audit log, newest first."""

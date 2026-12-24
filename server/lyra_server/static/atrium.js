@@ -869,6 +869,227 @@
     return dup;
   }
 
+  // === Header lines (Task #461): what a widget may send, and how its time words read ===
+  // A widget describes a short line as data and the board draws it. atrium_bar.py keeps the same rules for what is saved;
+  // tests/js/fixtures/atrium_bar.json runs through both, so change them together.
+  var LINE_MAX = { on: 4, bytes: 4096, frames: 12, rows: 8, pieces: 6, text: 80 };
+  var LINE_TIME_MIN = 946684800000, LINE_TIME_MAX = 4102444800000;       // the years 2000 to 2099
+  var LINE_TONES = ['plain', 'accent', 'ok', 'warn'];
+  var LINE_WORDS = ['clock', 'day', 'at', 'in', 'count'];
+  var LINE_FIELDS = ['lead', 'text', 'end'];
+  var LINE_SPACE_RE = /[\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/g;
+  // Direction controls, zero-width fillers, tag characters and lone surrogates. ZWJ and ZWNJ stay: emoji and Persian need them.
+  var LINE_DROP_RE = /[\u00ad\u034f\u061c\u115f\u1160\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0\ufff9-\ufffb\ud800-\udfff\u{e0000}-\u{e007f}]/gu;
+  var LINE_VISIBLE_RE = /[^ \u200c\u200d\u2800\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/u;
+  var LINE_ZONE_RE = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/;
+
+  function lineBad(message, code) { throw { code: code || 'bad_line', message: message }; }
+
+  function lineOnly(value, keys, where) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) lineBad(where + ': expected an object');
+    Object.keys(value).forEach(function (k) { if (keys.indexOf(k) === -1) lineBad(where + ': unknown field'); });
+  }
+
+  function lineTime(value, where) {
+    if (!Number.isInteger(value) || value < LINE_TIME_MIN || value >= LINE_TIME_MAX) {
+      lineBad(where + ': a time is a whole number of milliseconds, from the year 2000 to 2099');
+    }
+    return value;
+  }
+
+  var lineFormats = new Map();
+  function lineFormat(zone, shape) {
+    // Without a zone the format keeps the computer's zone of that moment, and a laptop may travel.
+    var key = (zone || new Date().getTimezoneOffset()) + '|' + JSON.stringify(shape);
+    var f = lineFormats.get(key);
+    if (!f) {
+      if (lineFormats.size > 60) lineFormats.clear();
+      f = new Intl.DateTimeFormat('en-GB', Object.assign(zone ? { timeZone: zone } : {}, shape));
+      lineFormats.set(key, f);
+    }
+    return f;
+  }
+
+  function lineZone(value, where) {
+    var ok = typeof value === 'string' && value.length <= 64 && LINE_ZONE_RE.test(value);
+    if (ok) {
+      try {
+        // The browser takes a name in any case, the server only as it is written in the time zone database.
+        var name = lineFormat(value, { hour: '2-digit' }).resolvedOptions().timeZone;
+        ok = name === value || name.toLowerCase() !== value.toLowerCase();
+      } catch (_e) { ok = false; }
+    }
+    return ok ? value : lineBad(where + ': unknown time zone');
+  }
+
+  function lineWord(value, where) {
+    lineOnly(value, LINE_WORDS.concat('zone'), where);
+    var names = Object.keys(value).filter(function (k) { return k !== 'zone'; });
+    if (names.length !== 1) lineBad(where + ': a time word has one of clock, day, at, in or count');
+    var name = names[0], arg = value[name], out = {};
+    if (name === 'clock' || name === 'day') {
+      if ((name === 'clock' ? ['hm', 'hms'] : ['short', 'long']).indexOf(arg) === -1) {
+        lineBad(where + ': clock is hm or hms, day is short or long');
+      }
+      out[name] = arg;
+      if (value.zone != null) out.zone = lineZone(value.zone, where);
+      return out;
+    }
+    if ('zone' in value) lineBad(where + ': a zone goes with clock or day');
+    out[name] = lineTime(arg, where);
+    return out;
+  }
+
+  // A text field as a list of strings and time words, or null when nothing of it can be seen.
+  function lineText(value, where) {
+    if (value == null) return null;
+    var raw = Array.isArray(value) ? value : [value];
+    if (raw.length > LINE_MAX.pieces) lineBad(where + ': up to ' + LINE_MAX.pieces + ' pieces');
+    var out = [];
+    for (var i = 0; i < raw.length; i++) {
+      if (typeof raw[i] !== 'string') out.push(lineWord(raw[i], where));
+      else if (out.length && typeof out[out.length - 1] === 'string') out[out.length - 1] += raw[i];
+      else out.push(raw[i]);
+    }
+    out = out.map(function (p) { return typeof p === 'string' ? p.replace(LINE_DROP_RE, '').replace(LINE_SPACE_RE, ' ') : p; });
+    var last = out.length - 1;
+    if (typeof out[0] === 'string') out[0] = out[0].replace(/^ /, '');
+    if (typeof out[last] === 'string') out[last] = out[last].replace(/ $/, '');
+    out = out.filter(function (p) { return p !== ''; });
+    var size = out.reduce(function (n, p) { return n + (typeof p === 'string' ? Array.from(p).length : 0); }, 0);
+    if (size > LINE_MAX.text) lineBad(where + ': up to ' + LINE_MAX.text + ' characters');
+    return out.some(function (p) { return typeof p !== 'string' || LINE_VISIBLE_RE.test(p); }) ? out : null;
+  }
+
+  function lineTexts(value, where, out) {
+    var seen = false;
+    LINE_FIELDS.forEach(function (k) {
+      var pieces = lineText(value[k], where + '.' + k);
+      if (pieces) { out[k] = pieces; seen = true; }
+    });
+    return seen;
+  }
+
+  function lineIcon(value, where) {
+    return typeof value === 'string' && GLYPH_IDS.indexOf(value) !== -1 ? value : lineBad(where + ': unknown icon');
+  }
+
+  function lineProgress(value, where) {
+    if (value && typeof value === 'object') {
+      lineOnly(value, ['from', 'to'], where);
+      var span = { from: lineTime(value.from, where), to: lineTime(value.to, where) };
+      return span.to > span.from ? span : lineBad(where + ': progress ends after it starts');
+    }
+    if (typeof value !== 'number' || !(value >= 0 && value <= 1)) lineBad(where + ': progress is 0 to 1, or from and to');
+    return Math.floor(value * 1000 + 0.5) / 1000;
+  }
+
+  // The short or smallest form. A missing icon means the frame's own; null means none.
+  function lineSmaller(value, where, frame) {
+    lineOnly(value, ['icon'].concat(LINE_FIELDS), where);
+    var out = {};
+    if ('icon' in value) out.icon = value.icon === null ? null : lineIcon(value.icon, where);
+    var icon = 'icon' in out ? out.icon : frame.icon;
+    if (!lineTexts(value, where, out) && !('progress' in frame) && !icon) lineBad(where + ': nothing to show');
+    return out;
+  }
+
+  function lineFrame(value, where) {
+    lineOnly(value, ['from', 'icon', 'tone'].concat(LINE_FIELDS, ['progress', 'short', 'min']), where);
+    var out = {};
+    if (value.from != null) out.from = lineTime(value.from, where + '.from');
+    if (value.icon != null) out.icon = lineIcon(value.icon, where);
+    if (value.tone != null) {
+      if (LINE_TONES.indexOf(value.tone) === -1) lineBad(where + ': unknown tone');
+      if (value.tone !== 'plain') out.tone = value.tone;
+    }
+    if (!lineTexts(value, where, out)) lineBad(where + ': nothing to show');
+    if (value.progress != null) out.progress = lineProgress(value.progress, where);
+    ['short', 'min'].forEach(function (k) { if (value[k] != null) out[k] = lineSmaller(value[k], where + '.' + k, out); });
+    return out;
+  }
+
+  function lineRow(value, where) {
+    lineOnly(value, LINE_FIELDS.concat('till', 'open'), where);
+    var out = {};
+    if (!lineTexts(value, where, out)) lineBad(where + ': nothing to show');
+    if (value.till != null) out.till = lineTime(value.till, where + '.till');
+    if (value.open != null) {
+      lineOnly(value.open, ['message'], where + '.open');
+      if (!Number.isSafeInteger(value.open.message) || value.open.message <= 0) lineBad(where + '.open: expected a message number');
+      out.open = { message: value.open.message };
+    }
+    return out;
+  }
+
+  // The line in its one stored form (defaults left out, fixed field order). Throws { code, message }.
+  function checkLine(value) {
+    lineOnly(value, ['v', 'frames', 'rows'], 'line');
+    if (value.v !== 1) lineBad('line: starts with v: 1');
+    var frames = value.frames, rows = value.rows;
+    if (!Array.isArray(frames) || !frames.length || frames.length > LINE_MAX.frames) lineBad('frames: 1 to ' + LINE_MAX.frames);
+    if (rows != null && (!Array.isArray(rows) || rows.length > LINE_MAX.rows)) lineBad('rows: up to ' + LINE_MAX.rows);
+    var out = { v: 1, frames: Array.from(frames, function (f, i) { return lineFrame(f, 'frames[' + i + ']'); }) };
+    for (var i = 1; i < out.frames.length; i++) {
+      if (!(out.frames[i].from > (out.frames[i - 1].from || 0))) lineBad('frames[' + i + '].from: frames are in time order');
+    }
+    if (rows && rows.length) out.rows = Array.from(rows, function (r, i) { return lineRow(r, 'rows[' + i + ']'); });
+    if (utf8Bytes(JSON.stringify(out)).length > LINE_MAX.bytes) lineBad('A header line holds up to 4 KB.', 'too_large');
+    return out;
+  }
+
+  // The frame that counts at this moment: the last one whose time has come. None before the first one starts.
+  function lineFrameAt(doc, now) {
+    var found = null;
+    for (var i = 0; i < doc.frames.length; i++) if (!(doc.frames[i].from > now)) found = doc.frames[i];
+    return found;
+  }
+
+  function lineTwo(n) { return n < 10 ? '0' + n : String(n); }
+
+  // One piece of text at this moment. calm leaves the seconds out: that is what a screen reader hears.
+  function linePiece(p, now, calm) {
+    if (typeof p === 'string') return p;
+    if (p.clock) {
+      return lineFormat(p.zone, Object.assign({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' },
+        p.clock === 'hms' && !calm ? { second: '2-digit' } : {})).format(now);
+    }
+    if (p.day) {
+      return lineFormat(p.zone, p.day === 'long' ? { weekday: 'long', day: 'numeric', month: 'long' }
+        : { weekday: 'short', day: 'numeric', month: 'short' }).format(now).replace(',', '');
+    }
+    if (p.at) {
+      var midnight = function (t) { return new Date(t).setHours(0, 0, 0, 0); };
+      var days = Math.round((midnight(p.at) - midnight(now)) / 864e5);
+      var hm = lineFormat('', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(p.at);
+      if (days === 0) return hm;
+      if (days > 0 && days < 7) return lineFormat('', { weekday: 'short' }).format(p.at) + ' ' + hm;
+      return lineFormat('', { day: 'numeric', month: 'short' }).format(p.at);
+    }
+    if (p.count && !calm) {
+      var s = Math.abs(Math.round(p.count / 1000) - Math.floor(now / 1000)), h = Math.floor(s / 3600);
+      return (h ? h + ':' + lineTwo(Math.floor(s / 60) % 60) : Math.floor(s / 60)) + ':' + lineTwo(s % 60);
+    }
+    var m = Math.floor((p.in || p.count) / 6e4) - Math.floor(now / 6e4), a = Math.abs(m);
+    if (!a) return 'now';
+    var say = a < 120 ? a + ' min' : a < 2880 ? Math.floor(a / 60) + ' h' : Math.floor(a / 1440) + ' days';
+    return m > 0 ? 'in ' + say : say + ' ago';
+  }
+
+  function lineSay(pieces, now, calm) {
+    return (pieces || []).map(function (p) { return linePiece(p, now, calm); }).join('');
+  }
+
+  // What a frame shows in full, short and smallest form.
+  function lineForms(frame) {
+    var form = function (g) {
+      return { icon: 'icon' in g ? g.icon : frame.icon || null, lead: g.lead, text: g.text, end: g.end };
+    };
+    var short = form(frame.short || { text: frame.text || frame.lead || frame.end });
+    var bare = frame.icon || 'progress' in frame;
+    return [form(frame), short, frame.min ? form(frame.min) : bare ? form({}) : short];
+  }
+
   function create(host) {
     var doc = host.document || root.document;
     var rev = -1;
@@ -1974,7 +2195,7 @@
       if (tb && typeof root.ResizeObserver === 'function') {
         ro = new root.ResizeObserver(scheduleRowCheck);
         [tb].concat(Array.from(tb.children), nav ? Array.from(nav.children) : []).forEach(function (n) {
-          if (n !== barEl) ro.observe(n);
+          if (n !== barEl && n !== lineBox && n !== lineProbe) ro.observe(n);
         });
       }
       if (nav && typeof root.MutationObserver === 'function') {
@@ -1995,6 +2216,7 @@
       if (rowRaf) return;
       rowRaf = (root.requestAnimationFrame || function (fn) { return root.setTimeout(fn, 16); })(function () {
         rowRaf = 0;
+        lineSync();
         if (!barEl || !barEl.isConnected || planKey(currentPlan()) === shownPlan) return;
         if (barEl.querySelector('.atrium-cell:active')) scheduleRowCheck();
         else render();
@@ -2019,9 +2241,14 @@
       return [plan.cellW, plan.curated.length, plan.temps.length, plan.showOverflow].join('/');      // the divider follows from these
     }
 
-    // The room for the bar in layout pixels: the row minus its padding, gaps, other controls, and the tabs as drawn.
     function measureAvailablePx() {
-      var tb = typeof host.topbar === 'function' ? host.topbar() : (barEl && barEl.parentNode);
+      var room = rowRoom();
+      return room === undefined ? room : Math.max(cellPx(), room);
+    }
+
+    // The room for the bar in layout pixels: the row minus its padding, gaps, other controls, and the tabs as drawn.
+    function rowRoom() {
+      var tb = typeof host.topbar === 'function' ? host.topbar() : ((barEl || lineBox) && (barEl || lineBox).parentNode);
       if (!tb || !tb.getBoundingClientRect) return undefined;
       var tRect = tb.getBoundingClientRect();
       if (!(tRect.width > 0)) return undefined;
@@ -2044,7 +2271,7 @@
         if (phone && r.top > tRect.top + 48) continue;
         used += (isTabs ? tabsSpan(ch, r, zoom) : r.width / zoom) + gap + (cs ? px(cs.marginLeft) + px(cs.marginRight) : 0);
       }
-      return Math.max(cellPx(), Math.floor(tRect.width / zoom - used));
+      return Math.floor(tRect.width / zoom - used);
     }
 
     // The tab strip stretches to fill the row, so measure up to the right edge of its last visible tab instead.
@@ -2206,6 +2433,7 @@
       var empties = emptyFoldersList();
       if (curated.length === 0 && temps.length === 0) {
         removeBarDom();
+        lineSync();
         return;
       }
       if (!ensureBarDom()) return;
@@ -2256,6 +2484,7 @@
       syncExpandedAttrs();
 
       if (barFocusSpec) focusResolved(barFocusSpec);
+      lineSync();
 
       // Refresh open folder or overflow popover in place when layout updates (preserving scrollTop).
       for (var p = 0; p < popStack.length; p++) {
@@ -3202,13 +3431,7 @@
           stepKbGrab(k === 'ArrowLeft' ? -1 : 1);
           return;
         }
-        var btns = Array.prototype.slice.call(barEl.querySelectorAll('.atrium-cell'));
-        var idx = btns.indexOf(btn);
-        if (idx === -1) return;
-        var next = k === 'Home' ? 0 : k === 'End' ? btns.length - 1 : (idx + (k === 'ArrowRight' ? 1 : btns.length - 1)) % btns.length;
-        rovingKey = btns[next].getAttribute('data-at-key');
-        syncRovingTabindex();
-        btns[next].focus({ preventScroll: true });
+        moveInRow(btn, k);
         return;
       }
       if (k === ' ' && arranging && entry && entry.kind !== 'temp' && entryPerms(entry).canMove) {
@@ -3888,7 +4111,7 @@
       }
     }
 
-    function positionPopover(pop, anchor) {
+    function positionPopover(pop, anchor, alignEnd) {
       if (isPhone()) {
         pop.classList.add('is-sheet');
         return;
@@ -3902,13 +4125,14 @@
       if (vp.scale > 1) {
         r = {
           left: (r.left - (vp.tx || 0)) / vp.scale,
+          right: (r.right - (vp.tx || 0)) / vp.scale,
           top: (r.top - (vp.ty || 0)) / vp.scale,
           bottom: (r.bottom - (vp.ty || 0)) / vp.scale,
         };
       }
       var pw = pop.offsetWidth || 216;
       var ph = pop.offsetHeight || 200;
-      var left = Math.max(8, Math.min(vw - pw - 8, Math.round(r.left)));
+      var left = Math.max(8, Math.min(vw - pw - 8, Math.round(alignEnd ? r.right - pw : r.left)));
       var top = Math.round(r.bottom + 6);
       if (top + ph > vh - 8 && r.top > ph + 14) top = Math.round(r.top - ph - 6);
       pop.style.left = left + 'px';
@@ -3925,6 +4149,7 @@
         }
       }
       var effAnchor = (anchor && anchor.isConnected) ? anchor : (queryFocusByKey(focusKey) || anchor);
+      lineClose(false);
       ensureScrimIfPhone();
       if (kind === 'overflow' || kind === 'folder') watchBlankTap(el);
       stageHost().appendChild(el);
@@ -5987,6 +6212,684 @@
       }
     }
 
+    // === Header lines (Task #461) ===
+    // Widgets the Owner has turned on, drawn over the empty part of the desktop header. The line is not part of the row's
+    // layout, so it never takes an app's place. What it says comes from the server, or from an open widget in this tab.
+    var LINE_ROOMY = 170;                                  // with less room than this, Search becomes an icon
+    var LINE_SAVE_MS = 5000, LINE_SAVE_MAX_MS = 300000, LINE_GAP = 9;
+    var bar = { rev: -1, items: [] };
+    var barWanted = -1, barFetching = false, barAgain = false;
+    var barCode = new Map();                               // mid -> the code last seen: other code may have another author
+    var lineLast = new Map();                              // mid -> the latest line of an open widget { doc, json, at, taint, fresh, gone }
+    var lineSaves = new Map();                             // mid -> { want, busy, out, mixed, at, fails, timer }
+    var lineBox = null, lineProbe = null, lineCard = null, lineTimer = 0, lineHeld = 0;
+    var lineBtns = new Map();                              // mid -> { btn, sig, spans }
+    var lineFree = -1, lineShape = '', lineTight = { key: '', on: false }, lineSeq = 0;
+    var lineFonts = false, lineAlone = false;
+
+    var lineMedia = root.matchMedia ? root.matchMedia('(min-width: 1024px) and (pointer: fine)') : null;
+
+    function lineMq() { return !!(lineMedia && lineMedia.matches); }
+    function lineTopbar() { return typeof host.topbar === 'function' ? host.topbar() : doc.querySelector && doc.querySelector('.topbar'); }
+    function lineClock() { return root.performance && root.performance.now ? root.performance.now() : Date.now(); }
+
+    function barItem(mid) {
+      return bar.items.find(function (it) { return it.message_id === Number(mid); }) || null;
+    }
+
+    function lineDoc(it) {
+      var last = lineLast.get(it.message_id);
+      return last && last.fresh ? last.doc : it.doc;
+    }
+
+    function applyBar(next) {
+      if (!isOwnerRole() || !next || typeof next.rev !== 'number' || !Array.isArray(next.items) || next.rev < bar.rev) return;
+      bar = next;
+      lineLast.forEach(function (last, mid) { if (!barItem(mid)) last.fresh = false; });
+      lineSync(true);
+    }
+
+    // Only the lines have changed: the apps stay as they are, unless the answer says otherwise.
+    function fetchBar() {
+      if (barFetching) { barAgain = true; return; }
+      barFetching = true;
+      var gen = curGen(), sessGen = curSessionGen(), seq = ++fetchSeq;
+      host.api('GET', '/api/v1/atrium').then(function (data) {
+        if (gen !== curGen() || sessGen !== curSessionGen() || !data) return;
+        if (!layout || data.rev > rev) applyLayout(data, seq, gen, sessGen);
+        applyBar(data.bar);
+      }, function () { /* the next event or reconnect asks again */ }).finally(function () {
+        barFetching = false;
+        if (barAgain) { barAgain = false; fetchBar(); }
+      });
+    }
+
+    function barBusy() {
+      var busy = false;
+      lineSaves.forEach(function (s) { busy = busy || s.busy; });
+      return busy;
+    }
+
+    // Another tab or device changed a line. An answer that is on its way to this tab often brings the news already.
+    function barNews(n) {
+      if (typeof n === 'number' && n > barWanted) barWanted = n;
+      if (isOwnerRole() && barWanted > bar.rev && !barBusy()) fetchBar();
+    }
+
+    // --- 1. Lines from open widgets, and saving them ---
+
+    // widgets.js passes on what a widget sent. info.gone: that run has ended.
+    function lineFromWidget(info) {
+      if (!info || !isOwnerRole()) return;
+      var mid = Number(info.mid), last = lineLast.get(mid);
+      if (info.gone) {
+        if (!last) return;
+        last.gone = true;
+        if (!last.fresh || last.taint) lineLast.delete(mid);
+        lineSync(true);
+        return;
+      }
+      var line = null;
+      try {
+        if (info.json != null) {
+          var given = null;
+          try { given = JSON.parse(info.json); } catch (_e) { /* refused below */ }
+          line = checkLine(given);
+        }
+      } catch (e) {
+        info.reply(false, { code: e.code || 'bad_line', message: e.message || 'This line cannot be shown.' });
+        return;
+      }
+      var sess = curSessionGen();
+      (bar.rev < 0 ? fetchLayout() : Promise.resolve()).then(function () {
+        if (sess !== curSessionGen() || info.over()) return;
+        if (bar.rev < 0) { info.reply(false, { code: 'offline', message: 'Lyra is offline.' }); return; }
+        var it = barItem(mid), json = line && JSON.stringify(line);
+        var same = !!it && json === (lineDoc(it) && JSON.stringify(lineDoc(it)));
+        var was = lineLast.get(mid);
+        lineLast.set(mid, { doc: line, json: json, at: Date.now(), taint: !!info.taint, gone: false, fresh: !!it && (!same || !!(was && was.fresh)) });
+        if (it) {
+          // The same line again only moves "Updated ...", which the server does once an hour.
+          if (!info.taint && (!same || (was && was.fresh) || Date.now() / 1000 - it.updated_at >= 3600)) lineSave(mid);
+          if (!same) lineSync(true);
+        }
+        info.reply(true, { on: !!it });
+      });
+    }
+
+    // The first change is saved at once, then one every 5 s at most: the latest one wins.
+    function lineSave(mid) {
+      var s = lineSaves.get(mid);
+      if (!s) lineSaves.set(mid, s = { want: false, busy: false, out: 0, mixed: false, at: -Infinity, fails: 0, timer: 0 });
+      s.want = true;
+      linePump(mid, s);
+    }
+
+    function linePump(mid, s) {
+      if (!s.want || s.busy || s.timer) return;
+      var wait = s.at + Math.min(LINE_SAVE_MAX_MS, LINE_SAVE_MS * Math.pow(2, s.fails)) - lineClock();
+      if (wait <= 0) { lineSend(mid, s, false); return; }
+      s.timer = root.setTimeout(function () { s.timer = 0; linePump(mid, s); }, wait);
+    }
+
+    function lineSend(mid, s, leaving) {
+      var last = lineLast.get(mid), path = '/api/v1/atrium/bar/' + mid;
+      s.want = false;
+      if (!last || last.taint || !barItem(mid)) return;
+      if (s.timer) { root.clearTimeout(s.timer); s.timer = 0; }
+      s.busy = true;
+      s.out += 1;
+      s.mixed = s.mixed || s.out > 1;                                             // two on their way: the older may arrive last
+      s.at = lineClock();
+      var gen = curGen(), sessGen = curSessionGen(), body = { doc: last.doc };
+      // A page that is closing cancels its requests, except the ones marked keepalive.
+      var sent = !leaving || typeof root.fetch !== 'function' ? host.api('PUT', path, body)
+        : root.fetch(path, { method: 'PUT', credentials: 'same-origin', keepalive: true,
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(function (res) {
+          return res.json().then(function (data) {
+            if (res.ok) return data;
+            throw { status: res.status, data: data };
+          });
+        });
+      sent.then(function (data) {
+        if (gen !== curGen() || sessGen !== curSessionGen()) return;
+        s.out -= 1;
+        s.busy = s.out > 0;
+        s.fails = 0;
+        var now = lineLast.get(mid), kept = last.json, it;                        // null is an empty line, undefined: not known yet
+        if (s.mixed) {                                                            // only the last answer says which one the server kept
+          applyBar(data && data.bar);
+          it = barItem(mid);
+          kept = s.busy || !it ? undefined : it.doc && JSON.stringify(it.doc);
+          s.mixed = s.busy;
+          s.want = s.want || !s.busy && !!it && !!now && now.json !== kept;
+        }
+        if (now && now.json === kept && !now.taint && !s.want) {                   // a lost answer may still hide an older save
+          now.fresh = false;
+          if (now.gone) lineLast.delete(mid);
+        }
+        applyBar(data && data.bar);
+        linePump(mid, s);
+        barNews();
+      }, function (err) {
+        if (gen !== curGen() || sessGen !== curSessionGen()) return;
+        s.out -= 1;
+        s.busy = s.out > 0;
+        s.mixed = s.mixed && s.busy;
+        var status = err && err.status;
+        if (status === 401) return;
+        if (status === 409 || status === 403 || status === 404) {                 // turned off somewhere else
+          s.want = false;
+          fetchBar();
+          return;
+        }
+        if (status === 413 || status === 422) return;                            // it stays in this tab only
+        s.want = true;
+        s.fails += 1;
+        linePump(mid, s);
+      });
+    }
+
+    // Leaving the page, or locking a phone: what still waits goes out now, and so does a save that may be cut off.
+    function lineFlush() {
+      lineSaves.forEach(function (s, mid) { if (s.want || s.busy) lineSend(mid, s, true); });
+    }
+
+    function lineRetry() {
+      lineSaves.forEach(function (s, mid) {
+        if (s.timer) { root.clearTimeout(s.timer); s.timer = 0; }
+        s.fails = 0;
+        linePump(mid, s);
+      });
+    }
+
+    function lineSwitch(mid, on) {
+      var last = lineLast.get(mid), gen = curGen(), sessGen = curSessionGen();
+      var body = on && last && !last.taint ? { doc: last.doc } : {};
+      host.api(on ? 'POST' : 'DELETE', '/api/v1/atrium/bar/' + mid, on ? body : undefined).then(function (data) {
+        if (gen !== curGen() || sessGen !== curSessionGen()) return;
+        var cur = lineLast.get(mid);
+        if (cur) cur.fresh = on && (cur.taint || cur !== last);
+        applyBar(data && data.bar);
+        if (!on || !barItem(mid)) return;
+        if (cur && cur.fresh && !cur.taint) lineSave(mid);
+        var place = lineBtns.get(mid);
+        if (!place || !place.btn.isConnected) {
+          host.toast && host.toast(lineDoc(barItem(mid)) ? 'It is on, but the header has no room for it right now.'
+            : 'It is on. It shows as soon as the widget has something to say.');
+        }
+      }, function (err) {
+        if (gen !== curGen() || sessGen !== curSessionGen()) return;
+        var full = errCode(err) === 'bar_full';
+        host.toast && host.toast(full ? 'Up to ' + LINE_MAX.on + ' widgets can be in the header bar. Remove one first.'
+          : errMessage(err, 'Could not update the header bar.'), full ? 'warn' : 'bad');
+        if (!full) fetchBar();
+      });
+    }
+
+    // --- 2. Room ---
+
+    // The search box gives way only to the window, the pinned apps and the list of widgets, never to text or badges, so
+    // nothing moves while time passes or messages arrive. Open widgets do not count either.
+    function lineTightNow(tb) {
+      var curated = visibleCuratedEntries();
+      var nav = tb.querySelector('.tabs');
+      var tabs = nav ? Array.from(nav.querySelectorAll('.tab')).filter(function (t) { return t.getClientRects().length; }) : [];
+      lineFonts = lineFonts || !doc.fonts || doc.fonts.status === 'loaded';       // later fonts are not the header's
+      var key = [root.innerWidth, curated.length, bar.items.map(function (it) { return it.message_id; }).join(), tabs.length, lineFonts].join('/');
+      if (key === lineTight.key) return lineTight.on;
+      var zoom = tb.offsetWidth > 0 ? tb.getBoundingClientRect().width / tb.offsetWidth : 1;
+      var room = rowRoom() || 0;
+      tabs.forEach(function (t) {
+        var gap = parseFloat(root.getComputedStyle(t).columnGap) || 0;
+        Array.from(t.children).forEach(function (b) {
+          var w = b.getClientRects().length && /^tab-/.test(b.id) ? b.getBoundingClientRect().width / zoom : 0;
+          if (w) room += b.id === 'tab-unread' ? Math.max(0, w - unread99.px) : w + gap;
+        });
+      });
+      var plan = computeStripLayout(curated, [], root.innerWidth, Math.max(cellPx(), room), false, cellPx());
+      var cells = plan.curated.length + (plan.showOverflow ? 1 : 0);
+      lineTight = { key: key, on: room - (cells ? cells * cellPx() + 8 : 0) < LINE_ROOMY };
+      return lineTight.on;
+    }
+
+    function lineSearchIcon(tb, on) {
+      if (tb.classList.contains('is-line-tight') === on) return;
+      tb.classList.toggle('is-line-tight', on);
+      var qs = doc.getElementById('qs-open'), kbd = doc.getElementById('qs-kbd');
+      if (!qs) return;
+      if (on) qs.setAttribute('data-tip', 'Search' + (kbd && kbd.textContent ? ' (' + kbd.textContent.replace(/\s+/g, ' ') + ')' : ''));
+      else qs.removeAttribute('data-tip');
+    }
+
+    function removeLine() {
+      lineClose(false);
+      root.clearTimeout(lineTimer);
+      lineTimer = 0;
+      var tb = lineTopbar();
+      if (tb && tb.classList) lineSearchIcon(tb, false);
+      if (!lineBox) return;
+      var held = lineBox.contains(doc.activeElement);
+      lineBox.remove();
+      lineProbe.remove();
+      lineBox = lineProbe = null;
+      if (held) lineFocusAway();
+      lineBtns.clear();
+      lineFree = -1;
+      lineShape = '';
+      if (!barEl) unwatchRow();
+    }
+
+    // Called after every change that can give or take room, or change what is on. redraw: the lines themselves changed.
+    function lineSync(redraw) {
+      var tb = bar.items.length && isOwnerRole() && lineMq() ? lineTopbar() : null;
+      if (!tb || !(tb.offsetWidth > 0)) { removeLine(); return; }
+      if (!lineBox || !lineBox.isConnected) {
+        lineBox = makeNode(doc, 'div', { id: 'atrium-line', class: 'atrium-line', role: 'group', 'aria-label': 'From your widgets' });
+        lineProbe = makeNode(doc, 'div', { class: 'atrium-line is-probe', 'aria-hidden': 'true' });
+        tb.insertBefore(lineBox, barEl && barEl.parentNode === tb ? barEl : doc.getElementById('qs-open'));
+        tb.appendChild(lineProbe);
+        lineFree = -1;
+      }
+      if (!ro && !rowMo) watchRow(tb);
+      lineSearchIcon(tb, lineTightNow(tb));
+      var nav = tb.querySelector('.tabs'), next = barEl && barEl.isConnected ? barEl : doc.getElementById('qs-open');
+      var zoom = tb.getBoundingClientRect().width / tb.offsetWidth;
+      var gain = nav ? parseFloat(root.getComputedStyle(nav).marginRight) || 0 : 0;
+      var free = Math.floor((rowRoom() || 0) + gain - (next === barEl ? barEl.offsetWidth + 8 : 0));
+      lineBox.style.right = Math.round(tb.clientWidth - (next.getBoundingClientRect().left - tb.getBoundingClientRect().left) / zoom + 8) + 'px';
+      if (redraw || free !== lineFree || lineAlone !== !barEl) { lineFree = free; lineDraw(); }
+      else if (lineCard) linePlaceCard();
+    }
+
+    // --- 3. Drawing ---
+
+    // What every widget would show now, in its three sizes.
+    function lineViews(now) {
+      var out = [];
+      bar.items.forEach(function (it) {
+        var line = lineDoc(it), frame = line && lineFrameAt(line, now);
+        if (!frame) return;
+        out.push({ it: it, line: line, frame: frame, forms: lineForms(frame) });
+      });
+      return out;
+    }
+
+    function lineRows(line, now) { return (line.rows || []).filter(function (r) { return !(r.till <= now); }); }
+
+    // The same as long as only digits change: then the widths stay, and new text is written in place.
+    function lineShapeOf(views, now) {
+      return JSON.stringify(views.map(function (v) {
+        return [v.it.message_id, v.it.title, !lineRows(v.line, now).length, v.frame.tone, v.frame.icon, typeof v.frame.progress, v.forms.map(function (f) {
+          return [f.icon].concat(LINE_FIELDS.map(function (k) { return lineSay(f[k], now); }));
+        })];
+      })).replace(/\d/g, '0');
+    }
+
+    function lineFill(ring, now) {
+      var p = ring.lineProgress;
+      var part = typeof p === 'number' ? p : Math.min(1, Math.max(0, (now - p.from) / (p.to - p.from)));
+      ring.style.setProperty('--p', part.toFixed(3));
+    }
+
+    // Fill a button with one size of a line. The button itself stays, so a press or the focus is never lost.
+    function lineFace(btn, view, form, now) {
+      var kids = [], spans = [], ring = null;
+      if ('progress' in view.frame) {
+        ring = makeNode(doc, 'span', { class: 'atrium-line-ring' });
+        ring.lineProgress = view.frame.progress;
+        lineFill(ring, now);
+        kids.push(ring);
+      } else if (form.icon) {
+        kids.push(makeNode(doc, 'span', { class: 'atrium-line-ico' }, [makeSvg(doc, form.icon, 15, 1.8)]));
+      }
+      LINE_FIELDS.forEach(function (k) {
+        if (!form[k]) return;
+        var timed = form[k].some(function (p) { return typeof p !== 'string'; });
+        var span = makeNode(doc, 'span', { class: 'is-' + k + (timed ? ' is-time' : ''), text: lineSay(form[k], now) });
+        spans.push({ el: span, pieces: form[k], timed: timed });
+        kids.push(span);
+      });
+      btn.replaceChildren.apply(btn, kids);
+      btn.setAttribute('data-tone', view.frame.tone || 'plain');
+      return { spans: spans, ring: ring };
+    }
+
+    // How wide a size is, and which of its texts may be cut short. A text with a time in it never is.
+    function lineMeasure(view, size, now) {
+      var btn = makeNode(doc, 'span', { class: 'atrium-line-item' });
+      lineProbe.replaceChildren(btn);
+      var spans = lineFace(btn, view, view.forms[size], now).spans;
+      var wide = function (n) { return Math.ceil(root.getComputedStyle ? parseFloat(root.getComputedStyle(n).width) || 0 : n.offsetWidth); };
+      var flex = -1, natural = 0;
+      spans.forEach(function (s, i) {
+        if (s.timed || (flex >= 0 && spans[flex].el.className === 'is-text')) return;
+        var w = wide(s.el);
+        if (s.el.className === 'is-text' || w > natural) { flex = i; natural = w; }
+      });
+      var all = wide(btn), want = Math.min(natural, 260), least = Math.min(want, size ? 72 : 110);
+      return { flex: flex, natural: natural, want: want, least: least, min: all - natural + least };
+    }
+
+    function lineDraw() {
+      if (!lineBox) return;
+      // Taking a button away in the middle of a press would lose its click.
+      if (lineBox.querySelector('.atrium-line-item:active')) {
+        if (!lineHeld) lineHeld = root.setTimeout(function () { lineHeld = 0; lineDraw(); }, 150);
+        return;
+      }
+      var now = Date.now(), views = lineViews(now), n, i;
+      lineShape = lineShapeOf(views, now);
+      var sizes = views.map(function (v) { return [0, 1, 2].map(function (s) { return lineMeasure(v, s, now); }); });
+      lineProbe.replaceChildren();
+      var tier = [], left = -1;
+      // Richest first. The last widget gives way first, and the one that cannot fit even at its smallest is left out.
+      for (n = views.length; n > 0 && left < 0; n--) {
+        for (var step = 0; step <= 2 * n && left < 0; step++) {
+          tier = views.slice(0, n).map(function (_v, at) { return Math.floor((step + at) / n); });
+          left = lineFree - LINE_GAP * (n - 1) - tier.reduce(function (sum, s, at) { return sum + sizes[at][s].min; }, 0);
+        }
+      }
+      if (left < 0) tier = [];
+      var had = lineBtns, next = new Map(), order = [];
+      for (i = 0; i < tier.length; i++) {
+        var v = views[i], mid = v.it.message_id, m = sizes[i][tier[i]], full = lineSayAll(v.frame, now);
+        var cell = had.get(mid) || lineButton(mid);
+        var more = Math.min(m.want - m.least, left);
+        left -= more;
+        cell.view = v;
+        Object.assign(cell, lineFace(cell.btn, v, v.forms[tier[i]], now));
+        if (m.flex >= 0) cell.spans[m.flex].el.style.maxWidth = m.least + more + 'px';
+        cell.btn.setAttribute('aria-label', v.it.title + ': ' + lineSayAll(v.frame, now, true));
+        cell.cut = tier[i] > 0 || m.natural > m.least + more;
+        if (cell.cut) cell.btn.setAttribute('data-tip', full);
+        else cell.btn.removeAttribute('data-tip');
+        if (!lineRows(v.line, now).length) ['aria-haspopup', 'aria-expanded'].forEach(function (a) { cell.btn.removeAttribute(a); });
+        else if (!cell.btn.hasAttribute('aria-haspopup')) {
+          cell.btn.setAttribute('aria-haspopup', 'dialog');
+          cell.btn.setAttribute('aria-expanded', 'false');
+        }
+        next.set(mid, cell);
+        order.unshift(cell.btn);                           // the first widget sits beside the apps
+      }
+      var held = Array.from(lineBox.children).find(function (b) { return b === doc.activeElement; });
+      lineBtns = next;
+      if (order.length !== lineBox.children.length || order.some(function (b, at) { return b !== lineBox.children[at]; })) {
+        lineBox.replaceChildren.apply(lineBox, order);
+        if (held) { if (held.isConnected) held.focus({ preventScroll: true }); else lineFocusAway(); }
+      }
+      lineAlone = !barEl;
+      order.forEach(function (b, at) { b.setAttribute('tabindex', lineAlone && at === order.length - 1 ? '0' : '-1'); });
+      if (lineCard) linePaintCard(now);
+      lineArm(now);
+    }
+
+    function lineSayAll(frame, now, calm) {
+      return LINE_FIELDS.map(function (k) { return lineSay(frame[k], now, calm); }).filter(Boolean).join(' ');
+    }
+
+    function lineButton(mid) {
+      var btn = makeNode(doc, 'button', {
+        type: 'button', class: 'atrium-line-item', 'data-at-line': mid,
+        onclick: function () { linePress(mid); },
+        onkeydown: function (ev) {
+          if (ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
+          if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].indexOf(ev.key) === -1) return;
+          ev.preventDefault();
+          moveInRow(btn, ev.key);
+        },
+      });
+      return { btn: btn, spans: [], ring: null, view: null, cut: false };
+    }
+
+    // Left and Right run through the lines and the apps as one row.
+    function moveInRow(btn, k) {
+      var btns = [lineBox, barEl].reduce(function (all, box) {
+        return all.concat(box ? Array.from(box.querySelectorAll('.atrium-line-item, .atrium-cell')) : []);
+      }, []);
+      var idx = btns.indexOf(btn);
+      if (idx === -1) return;
+      var next = btns[k === 'Home' ? 0 : k === 'End' ? btns.length - 1 : (idx + (k === 'ArrowRight' ? 1 : btns.length - 1)) % btns.length];
+      if (next.hasAttribute('data-at-key')) { rovingKey = next.getAttribute('data-at-key'); syncRovingTabindex(); }
+      next.focus({ preventScroll: true });
+    }
+
+    function lineFocusAway() {
+      var to = (lineBox && lineBox.querySelector('.atrium-line-item')) || (barEl && barEl.querySelector('.atrium-cell[tabindex="0"]'))
+        || doc.getElementById('qs-open');
+      if (to) to.focus({ preventScroll: true });
+    }
+
+    // --- 4. Time ---
+
+    // One timer for everything: every second only while seconds are on show, never in a hidden tab. It looks at least every
+    // 5 s, so it also notices a computer that slept or a clock that was set.
+    function lineArm(now) {
+      root.clearTimeout(lineTimer);
+      lineTimer = 0;
+      if (!lineBox || doc.hidden || !bar.items.some(lineDoc)) return;
+      var quick = false, wait = 5000;
+      var look = function (pieces) { quick = quick || pieces.some(function (p) { return p.clock === 'hms' || p.count; }); };
+      lineBtns.forEach(function (c) {
+        c.spans.forEach(function (s) { look(s.pieces); });
+        var p = c.view.frame.progress;
+        if (p && typeof p === 'object' && p.to - p.from < 6e5 && p.to > now) quick = true;
+      });
+      if (lineCard) lineCard.texts.forEach(function (s) { look(s.pieces); });
+      wait = Math.min(wait, quick ? 1000 - now % 1000 : 60000 - now % 60000);
+      bar.items.forEach(function (it) {
+        var line = lineDoc(it);
+        if (!line) return;
+        line.frames.forEach(function (f) { if (f.from > now) wait = Math.min(wait, f.from - now); });
+        (line.rows || []).forEach(function (r) { if (r.till > now) wait = Math.min(wait, r.till - now); });
+      });
+      lineTimer = root.setTimeout(lineTick, wait + 4);
+    }
+
+    function lineTick() {
+      if (!lineBox) return;
+      var now = Date.now();
+      if (lineShapeOf(lineViews(now), now) !== lineShape) { lineDraw(); return; }
+      lineBtns.forEach(function (c) {
+        c.spans.forEach(function (s) { lineWrite(s.el, lineSay(s.pieces, now)); });
+        if (c.ring) lineFill(c.ring, now);
+        var label = c.view.it.title + ': ' + lineSayAll(c.view.frame, now, true);
+        if (c.btn.getAttribute('aria-label') !== label) c.btn.setAttribute('aria-label', label);
+        var full = c.cut && lineSayAll(c.view.frame, now);
+        if (full && c.btn.getAttribute('data-tip') !== full) c.btn.setAttribute('data-tip', full);
+      });
+      if (lineCard) linePaintCard(now);
+      lineArm(now);
+    }
+
+    function lineWrite(node, text) { if (node.textContent !== text) node.textContent = text; }
+
+    // --- 5. The opened card ---
+
+    function linePress(mid) {
+      if (lineCard && lineCard.mid === mid) { lineClose(true); return; }
+      var it = barItem(mid), line = it && lineDoc(it), now = Date.now();
+      if (!line) return;
+      if (!lineRows(line, now).length) { lineOpenWidget(it); return; }
+      closePopovers(false);
+      lineClose(false);
+      var rows = makeNode(doc, 'div', { class: 'atrium-line-rows' });
+      var ico = makeNode(doc, 'span', { class: 'atrium-line-ico' });
+      var title = makeNode(doc, 'h3');
+      var note = makeNode(doc, 'span');
+      var open = makeNode(doc, 'button', { type: 'button', class: 'atrium-line-open', text: 'Open', onclick: function () { lineOpenWidget(barItem(mid)); } });
+      var off = makeNode(doc, 'button', { type: 'button', text: 'Remove from header bar', onclick: function () {
+        lineClose(true);
+        lineSwitch(mid, false);
+      } });
+      var el = makeNode(doc, 'div', { id: 'atrium-line-card', class: 'atrium-pop is-line', role: 'dialog', tabindex: '-1' }, [
+        makeNode(doc, 'div', { class: 'atrium-line-head' }, [ico, title, open]),
+        rows,
+        makeNode(doc, 'div', { class: 'atrium-line-foot' }, [note, off]),
+      ]);
+      lineCard = { mid: mid, el: el, rows: rows, ico: ico, title: title, note: note, icon: null, texts: [], held: 0 };
+      stageHost().appendChild(el);
+      linePaintCard(now);
+      lineCardEvents('addEventListener');
+      open.focus({ preventScroll: true });
+      lineArm(now);
+    }
+
+    function lineCardEvents(how) {
+      doc[how]('pointerdown', lineOutside, true);
+      doc[how]('focusin', lineOutside, true);
+      root[how]('keydown', lineCardKey, true);
+      root[how]('blur', lineBlur);
+    }
+
+    function lineClose(restoreFocus) {
+      if (!lineCard) return;
+      var card = lineCard, cell = lineBtns.get(card.mid);
+      var inside = card.el.contains(doc.activeElement);
+      lineCard = null;
+      root.clearTimeout(card.held);
+      lineCardEvents('removeEventListener');
+      card.el.remove();
+      if (cell) {
+        cell.btn.setAttribute('aria-expanded', 'false');
+        cell.btn.removeAttribute('aria-controls');
+      }
+      if (!restoreFocus && !inside) return;
+      if (cell && cell.btn.isConnected) cell.btn.focus({ preventScroll: true });
+      else lineFocusAway();
+    }
+
+    function lineOutside(ev) {
+      var t = ev.target;
+      if (!lineCard || !t || lineCard.el.contains(t) || (lineBox && lineBox.contains(t))) return;
+      if (ev.type === 'focusin' && t === doc.body) return;
+      lineClose(false);
+    }
+
+    // A click into a widget goes to its frame: all the board hears is that the window lost the focus.
+    function lineBlur() {
+      root.setTimeout(function () {
+        if (lineCard && doc.activeElement && doc.activeElement.tagName === 'IFRAME') lineClose(false);
+      }, 0);
+    }
+
+    // Arrow keys move, Enter and Space press, Escape goes through the board like every other popover. Tab stays put, and
+    // anything with Ctrl or Cmd is for the board or the browser.
+    function lineCardKey(ev) {
+      if (!lineCard || ev.isComposing || ev.keyCode === 229 || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      if (doc.querySelector('dialog[open]')) return;
+      var k = ev.key;
+      if (['Tab', 'ArrowDown', 'ArrowUp', 'Home', 'End'].indexOf(k) === -1) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (k === 'Tab') return;
+      var btns = Array.from(lineCard.el.querySelectorAll('button')), idx = btns.indexOf(doc.activeElement);
+      var next = k === 'Home' ? 0 : k === 'End' ? btns.length - 1 : k === 'ArrowDown' ? (idx + 1) % btns.length
+        : (idx <= 0 ? btns.length : idx) - 1;
+      btns[next].focus({ preventScroll: true });
+      btns[next].scrollIntoView({ block: 'nearest' });
+    }
+
+    // Rows are kept and only their text changes, so neither the focus nor a press gets lost.
+    function linePaintCard(now) {
+      var card = lineCard, cell = lineBtns.get(card.mid);
+      if (!cell) { lineClose(false); return; }
+      if (card.el.querySelector('button:active')) {
+        root.clearTimeout(card.held);
+        card.held = root.setTimeout(function () { if (lineCard === card) linePaintCard(Date.now()); }, 150);
+        return;
+      }
+      var view = cell.view, texts = [];
+      var icon = view.frame.icon || 'spark';
+      if (card.icon !== icon) { card.icon = icon; card.ico.replaceChildren(makeSvg(doc, icon, 17, 1.8)); }
+      lineWrite(card.title, view.it.title);
+      card.el.setAttribute('aria-label', view.it.title);
+      cell.btn.setAttribute('aria-expanded', 'true');
+      cell.btn.setAttribute('aria-controls', card.el.id);
+      var list = lineRows(view.line, now);
+      var leads = list.some(function (r) { return r.lead; });
+      list.forEach(function (r, i) {
+        var tag = r.open ? 'BUTTON' : 'DIV', row = card.rows.children[i];
+        if (!row || row.tagName !== tag) {
+          var fresh = makeNode(doc, tag.toLowerCase(), r.open ? { type: 'button', class: 'atrium-line-row', onclick: function () { lineOpenMessage(fresh.lineTarget); } }
+            : { class: 'atrium-line-row' }, LINE_FIELDS.map(function (k) { return makeNode(doc, 'span', { class: 'is-' + k }); }));
+          var focused = row && row === doc.activeElement;
+          if (row) row.replaceWith(fresh); else card.rows.appendChild(fresh);
+          if (focused) lineCardFocus(i);
+          row = fresh;
+        }
+        row.lineTarget = r.open ? r.open.message : 0;
+        LINE_FIELDS.forEach(function (k, at) {
+          var span = row.children[at], text = lineSay(r[k], now);
+          span.hidden = !text && k !== 'text' && !(k === 'lead' && leads);
+          lineWrite(span, text);
+          if (text) texts.push({ el: span, pieces: r[k] });
+        });
+      });
+      while (card.rows.children.length > list.length) {
+        var gone = card.rows.lastElementChild, lost = gone === doc.activeElement;
+        gone.remove();
+        if (lost) lineCardFocus(card.rows.children.length - 1);
+      }
+      // How old a line is matters only once it may be out of date, and never for a clock.
+      var last = lineLast.get(card.mid), at = last && last.fresh ? last.at : view.it.updated_at * 1000;
+      var ticks = LINE_FIELDS.some(function (k) { return (view.frame[k] || []).some(function (p) { return p.clock || p.day; }); });
+      lineWrite(card.note, !ticks && now - at > 864e5 ? 'Updated ' + linePiece({ in: at }, now) : '');
+      card.texts = texts;
+      linePlaceCard();
+    }
+
+    function lineCardFocus(i) {
+      var btns = lineCard.el.querySelectorAll('button'), row = lineCard.rows.children[i];
+      (row && row.tagName === 'BUTTON' ? row : btns[0]).focus({ preventScroll: true });
+    }
+
+    function linePlaceCard() {
+      var cell = lineCard && lineBtns.get(lineCard.mid);
+      if (cell && cell.btn.isConnected) positionPopover(lineCard.el, cell.btn, true);
+    }
+
+    function lineOpenWidget(it) {
+      if (!it) return;
+      var cell = lineBtns.get(it.message_id);
+      lineClose(false);
+      ensureWidgetsReady().then(function (w) {
+        if (w) w.openRuntime(it.message_id, { convId: it.conversation_id, title: it.title, triggerEl: cell && cell.btn, focus: true });
+      }).catch(function () {});
+    }
+
+    // A row's link: the widget it names, or else the message. The widget that wrote the row hears nothing about it.
+    function lineOpenMessage(id) {
+      var seq = ++lineSeq, sess = curSessionGen();
+      var over = function () { return seq !== lineSeq || sess !== curSessionGen(); };
+      if (!(id > 0)) return;
+      lineClose(false);
+      ensureWidgetsReady().then(function (w) {
+        return w && w.openRuntime(id, { probe: true, isCancelled: over, onChooserFreed: function () { lineOpenMessage(id); } });
+      }).catch(function () { return null; }).then(function (r) {
+        if (over() || (r && (r.ok || r.chooser || r.reason === 'launching' || r.reason === 'cancelled'))) return;
+        if (typeof host.jump === 'function') return host.jump(id);
+      }).catch(function () {});
+    }
+
+    function lineReset() {
+      lineSaves.forEach(function (s) { root.clearTimeout(s.timer); });
+      lineSaves.clear();
+      lineLast.clear();
+      barCode.clear();
+      bar = { rev: -1, items: [] };
+      barWanted = -1;
+      barFetching = barAgain = false;
+      lineSeq += 1;
+      lineTight = { key: '', on: false };
+      removeLine();
+    }
+
+    function lineWake() {
+      if (doc.hidden) { lineFlush(); root.clearTimeout(lineTimer); lineTimer = 0; }
+      else lineTick();
+    }
+
     function applyLayout(data, seq, gen, sessGen) {
       if (!data || typeof data.rev !== 'number') return false;
       var st = { gen: curGen(), sessGen: curSessionGen(), appliedSeq: appliedSeq, layout: layout, rev: rev };
@@ -6072,6 +6975,7 @@
       var sessGen = curSessionGen();
       inflight = host.api('GET', '/api/v1/atrium').then(function (data) {
         applyLayout(data, seq, gen, sessGen);
+        if (data && gen === curGen() && sessGen === curSessionGen()) applyBar(data.bar);
         return layout;
       }, function () {
         return layout;
@@ -6156,11 +7060,18 @@
         else customIcons = null;
       }
       if (needLayout) fetchLayout();
+      else if (d && typeof d.bar_rev === 'number') barNews(d.bar_rev);
     }
 
     function onWidgetEvent(d) {
       if (!d || !layout || curRole() === 'guest') return;
       var mid = Number(d.message_id);
+      // A widget may lose its place in the header, get it back, or come under a Guest's code: the server decides again.
+      if (isOwnerRole() && (d.reopened || barItem(mid))) {
+        var code = d.bundle_sha256 || barCode.get(mid);
+        if (d.ended || d.reopened || d.renamed || d.is_guest_author || code !== barCode.get(mid)) fetchBar();
+        barCode.set(mid, code);
+      }
       if (d.renamed) {
         var hasItem = layout.items.some(function (it) { return !it.hidden && Number(it.widget_message_id) === mid; });
         if (hasItem) fetchLayout();
@@ -6195,10 +7106,12 @@
     function onReconnect() {
       if (curRole() === 'guest' || !layout) return;
       fetchLayout();
+      lineRetry();
     }
 
     function fromWidget(action, info) {
       if (curRole() === 'guest' || !info) return;
+      if (action === 'line') { if (isOwnerRole()) lineSwitch(Number(info.mid), !!info.on); return; }
       if (info.remote && !isOwnerRole()) return;
       var run = function () {
         if (action === 'pin') {
@@ -6245,6 +7158,7 @@
           return true;
         }
       }
+      if (lineCard) { lineClose(true); return true; }
       if (popStack.length) {
         var top = popStack[popStack.length - 1];
         if (top.kind === 'picker' || top.kind === 'menu' || top.kind === 'rename' || top.kind === 'confirm' || top.kind === 'fallback') {
@@ -6263,7 +7177,7 @@
     }
 
     function isOverlayOpen() {
-      return popStack.length > 0 || !!activeDrag || !!kbGrab;
+      return popStack.length > 0 || !!activeDrag || !!kbGrab || !!lineCard;
     }
 
     function reset() {
@@ -6301,6 +7215,7 @@
       if (unsubRuntimes) { try { unsubRuntimes(); } catch (_e) { /* ignored */ } unsubRuntimes = null; }
       attachedWidgets = null;
       removeBarDom();
+      lineReset();
       syncPopoverKeyListener();
       emitLayout();
     }
@@ -6448,6 +7363,12 @@
     if (root && typeof root.addEventListener === 'function') {
       root.addEventListener('resize', onWindowResize);
       root.addEventListener('lyra:fed-org-state', onFedOrgState);
+      root.addEventListener('pagehide', lineFlush);
+      root.addEventListener('pageshow', lineTick);
+      root.addEventListener('focus', lineTick);
+      doc.addEventListener('visibilitychange', lineWake);
+      // With no line and no app on show nothing watches the row, so a window that grows again has to say so.
+      if (lineMedia && lineMedia.addEventListener) lineMedia.addEventListener('change', scheduleRowCheck);
     }
 
     var initW = typeof host.getWidgets === 'function' ? host.getWidgets() : null;
@@ -6460,11 +7381,12 @@
       if (k === 'sync') return onReconnect();
       if (k === 'rt') return onRuntimes(a);
       if (k === 'act') return fromWidget(a, b);
-      if (k === 'pin') return isPinned(a);
+      if (k === 'line') return lineFromWidget(a);
+      if (k === 'pin') return a && a.line ? !!barItem(a.line) : a && a.lines ? lineMq() : isPinned(a);
       if (k === 'iconFor') return iconFor(a);
       if (k === 'open') return isOverlayOpen();
       if (k === 'esc') return handleEscape();
-      if (k === 'close') return closePopovers(a);
+      if (k === 'close') { lineClose(a); return closePopovers(a); }
       if (k === 'reset') return reset();
       if (k === 'key') return handleKey(a, b);
       if (k === 'hotkey') return handleIframeHotkey(a, b);
@@ -6531,6 +7453,7 @@
     writeHotkeysToStorage: writeHotkeysToStorage,
     bindHotkeyInMap: bindHotkeyInMap,
     unbindHotkeyInMap: unbindHotkeyInMap,
+    line: { check: checkLine, at: lineFrameAt, say: lineSay, forms: lineForms },
     create: create,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

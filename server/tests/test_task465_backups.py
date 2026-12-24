@@ -37,6 +37,7 @@ def load(name, path):
 
 
 downgrade = load('downgrade_v66', ROOT / 'scripts' / 'downgrade_v66.py')
+from_v68 = load('downgrade_v67', ROOT / 'scripts' / 'downgrade_v67.py')
 probe_source = load('release_target_465', ROOT / 'deploy' / 'release_target.py').DB_PROBE
 
 
@@ -378,6 +379,10 @@ class SchemaTests(BackupCase):
       code = downgrade.main([str(a) for a in args])
     return code, out.getvalue(), err.getvalue()
 
+  def to_v67(self, path):
+    with redirect_stdout(io.StringIO()):
+      self.assertEqual(from_v68.main([str(path), '--yes']), 0)
+
   def shape(self, conn):
     return sorted((r[0], r[1], ''.join((r[2] or '').split())) for r in conn.execute(
       "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"))
@@ -389,11 +394,15 @@ class SchemaTests(BackupCase):
     copy = self.tmp / 'lyra.sqlite'
     backup.restore(snap, copy)
     with closing(Database(copy)) as db:
-      current, counts = self.shape(db.conn), backup.row_counts(copy)
+      current = self.shape(db.conn)
+    self.to_v67(copy)
+    counts = backup.row_counts(copy)
     del counts['attachment_uploads']
     code, out, _ = self.script(copy, '--dry-run')
     self.assertEqual((code, 'cannot hold: 0' in out), (0, True))
-    for _ in range(2):
+    for again in range(2):
+      if again:
+        self.to_v67(copy)
       self.assertEqual(self.script(copy, '--yes')[0], 0)
       with closing(sqlite3.connect(copy)) as c:
         self.assertNotIn('removed_at', {r[1] for r in c.execute('PRAGMA table_info(attachments)')})
@@ -401,8 +410,8 @@ class SchemaTests(BackupCase):
       self.assertEqual(backup.row_counts(copy), counts)
       self.assertEqual(self.script(copy, '--yes')[0], 2)                   # it is 66 already
       with closing(Database(copy)) as db:
-        db._migrate_v67()                                                  # safe to run again
-        self.assertEqual((db._version(), self.shape(db.conn)), (67, current))
+        db._migrate_v67(), db._migrate_v68()                               # safe to run again
+        self.assertEqual((db._version(), self.shape(db.conn)), (68, current))
     as_v66(copy)
     with closing(Database(copy)) as db:
       self.assertEqual(self.shape(db.conn), current)
@@ -415,7 +424,10 @@ class SchemaTests(BackupCase):
     self.api(self.o, 'DELETE', f'attachments/{gone["id"]}')
     copy, export = self.tmp / 'lyra.sqlite', self.tmp / 'files.json'
     backup.restore(self.run_backup('one.sqlite')['backup'], copy)
+    whole = backup.row_counts(copy)
+    self.to_v67(copy)
     counts = backup.row_counts(copy)
+    self.assertEqual({**counts, 'atrium_bar': 0}, whole)                   # the step before this one touches no file
     for args in (('--yes',), ('--yes', '--force'), ('--yes', '--export', export)):
       self.assertEqual(self.script(copy, *args)[0], 2)
     self.assertEqual((export.exists(), backup.row_counts(copy)), (False, counts))
@@ -438,7 +450,7 @@ class SchemaTests(BackupCase):
       self.assertEqual(c.execute('PRAGMA foreign_key_check').fetchall(), [])
     self.assertTrue(list((self.tmp / 'attachments').glob('??/*.bin')))     # the files themselves stay
     with closing(Database(copy)) as db:
-      self.assertEqual(db._version(), 67)
+      self.assertEqual(db._version(), 68)
 
 
 if __name__ == '__main__':

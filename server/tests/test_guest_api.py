@@ -484,7 +484,7 @@ class GuestApiTests(ServerCase):
     for _ in range(2):
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 67)
+        self.assertEqual(db._version(), 68)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.one("SELECT count(*) FROM messages WHERE source!='human'")[0], 0)
         self.assertEqual(tuple(db.one('SELECT enabled,ceiling,token_hash FROM guest_tokens WHERE principal_id=?',

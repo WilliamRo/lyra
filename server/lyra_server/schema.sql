@@ -1936,3 +1936,25 @@ CREATE TABLE IF NOT EXISTS attachment_uploads (
 );
 CREATE INDEX IF NOT EXISTS ix_attachment_uploads_person ON attachment_uploads(uploader_id);
 -- Large files v67 end
+
+-- Atrium bar v68 begin
+INSERT OR IGNORE INTO meta(key, value) VALUES ('atrium_bar_rev', '0');
+
+-- Task #461: widgets whose line the Owner shows in the desktop header. doc_json is the latest line, checked by
+-- atrium_bar.py; NULL means the widget has none right now. Whether a row may be shown is asked on every read.
+CREATE TABLE IF NOT EXISTS atrium_bar (
+  message_id INTEGER PRIMARY KEY REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  sort_key INTEGER NOT NULL,
+  doc_json TEXT CHECK (length(CAST(doc_json AS BLOB)) BETWEEN 2 AND 4096),
+  enabled_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+
+-- Lyra keeps cancelled messages, so the cascade above does not cover them.
+CREATE TRIGGER IF NOT EXISTS tr_atrium_bar_msg_cancelled
+AFTER UPDATE OF state ON messages
+WHEN NEW.state = 'cancelled'
+BEGIN
+  DELETE FROM atrium_bar WHERE message_id = NEW.id;
+END;
+-- Atrium bar v68 end

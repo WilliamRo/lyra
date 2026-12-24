@@ -3,7 +3,22 @@ from contextlib import closing
 import sqlite3
 
 
+def as_v67(path):
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '68':
+      raise AssertionError('fixture must be schema 68')
+    if c.execute('SELECT 1 FROM atrium_bar LIMIT 1').fetchone():
+      raise AssertionError('unexpected v68 header bar line')
+    c.execute('BEGIN')
+    c.execute('DROP TRIGGER tr_atrium_bar_msg_cancelled')
+    c.execute('DROP TABLE atrium_bar')
+    c.execute("DELETE FROM meta WHERE key='atrium_bar_rev'")
+    c.execute("UPDATE meta SET value='67' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=67')
+
+
 def as_v66(path):
+  as_v67(path)
   with closing(sqlite3.connect(path)) as c, c:
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '67':
       raise AssertionError('fixture must be schema 67')

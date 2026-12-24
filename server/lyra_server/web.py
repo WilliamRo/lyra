@@ -2409,6 +2409,26 @@ def h_atrium_ops(ctx):
   return ctx.app.atrium_apply(ctx.principal, ctx.body(unique_fields=True))
 
 
+@route('PUT', r'/api/v1/atrium/bar/order', ADMIN_API)
+def h_atrium_bar_order(ctx):
+  return ctx.app.atrium_bar_order(ctx.principal, ctx.body(unique_fields=True))
+
+
+@route('POST', r'/api/v1/atrium/bar/(\d{1,19})', ADMIN_API)
+def h_atrium_bar_on(ctx, mid):
+  return ctx.app.atrium_bar_on(ctx.principal, int(mid), ctx.body(unique_fields=True))
+
+
+@route('PUT', r'/api/v1/atrium/bar/(\d{1,19})', ADMIN_API)
+def h_atrium_bar_refresh(ctx, mid):
+  return ctx.app.atrium_bar_refresh(ctx.principal, int(mid), ctx.body(unique_fields=True))
+
+
+@route('DELETE', r'/api/v1/atrium/bar/(\d{1,19})', ADMIN_API)
+def h_atrium_bar_off(ctx, mid):
+  return ctx.app.atrium_bar_off(ctx.principal, int(mid))
+
+
 @route('GET', r'/api/v1/atrium/icons', EITHER)
 def h_atrium_icons_list(ctx):
   return ctx.app.atrium_icons_list(ctx.principal)
@@ -3596,6 +3616,7 @@ class Handler(BaseHTTPRequestHandler):
                         h_widget_audio_relay_mint,
                         h_widget_audio_claim, h_widget_audio_signal_get, h_widget_audio_signal_post,
                         h_atrium_get, h_atrium_ops, h_atrium_audit,
+                        h_atrium_bar_order, h_atrium_bar_on, h_atrium_bar_refresh, h_atrium_bar_off,
                         h_atrium_icons_list, h_atrium_icon_upload, h_atrium_icon_rename, h_atrium_icon_delete,
                         h_records_list, h_record_create, h_records_search, h_records_export, h_record_get, h_record_edit,
                         h_record_remove, h_record_moderate, h_record_react, h_record_read,

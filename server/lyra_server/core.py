@@ -11,6 +11,7 @@ import time
 from . import __version__
 from .accounts import AccountsMixin
 from .atrium import AtriumMixin
+from .atrium_bar import AtriumBarMixin
 from .attachments import AttachmentMixin
 from .backup import BackupBusy, prune_backups, shared_files
 from .billing import BillingMixin
@@ -62,7 +63,7 @@ def _file_sizes(paths):
 
 
 class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, FederationMixin, QuestionsMixin, MemoryMixin, SkillsMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, BreakInMixin, AtriumMixin, WidgetAudioMixin, WidgetsMixin, WidgetSharingMixin, WidgetRecordsMixin, IdlePolicyMixin, MessagingMixin, LargeFilesMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
+           RegistryMixin, BreakInMixin, AtriumMixin, AtriumBarMixin, WidgetAudioMixin, WidgetsMixin, WidgetSharingMixin, WidgetRecordsMixin, IdlePolicyMixin, MessagingMixin, LargeFilesMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):
@@ -79,6 +80,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     self._init_widget_records()
     self._init_widget_audio()
     self._init_atrium()
+    self._init_atrium_bar()
     self._stun = None
     self._init_registry()
     self._init_break_in()

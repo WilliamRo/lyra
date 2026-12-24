@@ -1213,3 +1213,139 @@
   .atrium-drag-ghost-inner { transition: none; }
   .atrium-drag-ghost-inner.is-lifted { transform: none; }
 }
+
+/* Header lines (Task #461): drawn over the empty part of the desktop header, so no other control moves. */
+.topbar:has(> .atrium-line) { position: relative; }
+.atrium-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  margin: auto 0;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--text);
+  font: 400 13px/18px var(--font-ui);
+  white-space: nowrap;
+}
+.atrium-line.is-probe { left: 0; visibility: hidden; pointer-events: none; }
+.atrium-line-item {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  min-height: 0;
+  margin: 0;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  box-shadow: none;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.atrium-line-item:hover,
+.atrium-line-item[aria-expanded="true"] { background: var(--hover); }
+.atrium-line-item:active { transform: none; }
+.atrium-line-item:focus-visible { outline: 2px solid var(--focus); outline-offset: -1px; }
+.atrium-line-item + .atrium-line-item::before {
+  content: "";
+  position: absolute;
+  left: -5px;
+  width: 1px;
+  height: 14px;
+  background: var(--line-strong);
+}
+.atrium-line-item > * { flex: none; pointer-events: none; }
+.atrium-line-item > :is(.is-lead, .is-text, .is-end):not(.is-time) { overflow: hidden; text-overflow: ellipsis; }
+.atrium-line-item > :is(.is-lead, .is-end) { color: var(--muted); }
+.atrium-line-ico { display: grid; color: var(--muted); }
+.atrium-line-item[data-tone="accent"] .atrium-line-ico { color: var(--accent); }
+.atrium-line-item[data-tone="ok"] .atrium-line-ico { color: var(--ok); }
+.atrium-line-item[data-tone="warn"] :is(.atrium-line-ico, .is-text) { color: var(--warn); }
+.atrium-line-item[data-tone="warn"] .is-text { font-weight: 500; }
+.atrium-line-ring {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: conic-gradient(var(--accent) calc(var(--p) * 1turn), var(--line-strong) 0);
+  -webkit-mask: radial-gradient(circle 4.6px, transparent 97%, #000);
+  mask: radial-gradient(circle 4.6px, transparent 97%, #000);
+}
+.atrium-pop.is-line {
+  width: 332px;
+  padding: 12px;
+  font: 400 13px/18px var(--font-ui);
+  font-variant-numeric: tabular-nums;
+}
+.atrium-line-head { display: flex; align-items: center; gap: 9px; padding: 0 2px 8px 6px; }
+.atrium-line-head h3 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text);
+  font: 600 14px/20px var(--font-ui);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.atrium-pop.is-line button {
+  min-height: 0;
+  margin: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.atrium-pop.is-line button:hover { background: var(--hover); }
+.atrium-pop.is-line button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.atrium-pop.is-line .atrium-line-open {
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  font: 500 12.5px/1 var(--font-ui);
+}
+.atrium-pop.is-line .atrium-line-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  text-align: left;
+}
+.atrium-line-row > .is-lead { flex: none; min-width: 72px; max-width: 120px; color: var(--muted); }
+.atrium-line-row > .is-text { flex: 1; min-width: 0; }
+.atrium-line-row > .is-end { flex: none; max-width: 120px; color: var(--muted); }
+.atrium-line-row > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.atrium-line-row > [hidden] { display: none; }
+.atrium-line-row:first-child > :is(.is-lead, .is-end) { color: var(--text); }
+.atrium-line-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+  padding: 8px 6px 0 8px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+}
+.atrium-line-foot > span { flex: 1; }
+.atrium-pop.is-line .atrium-line-foot button { padding: 3px 6px; border-radius: 6px; color: var(--muted); }
+.atrium-pop.is-line .atrium-line-foot button:hover { color: var(--text); }
+/* When the apps fill the row, Search becomes an icon. The tabs keep the freed width as a margin: the apps are measured
+   against the same room as before, so none is added or lost, and the line gets it. */
+@media (width >= 1024px) and (pointer: fine) {
+  .topbar.is-line-tight .search-trigger { width: 36px; min-width: 0; padding: 0; justify-content: center; }
+  .topbar.is-line-tight .search-trigger > :is(.search-label, kbd) { display: none; }
+  .topbar.is-line-tight .tabs { margin-right: calc(12rem - 36px); }
+}

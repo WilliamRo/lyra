@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Widget lines in the desktop header (Task #461, schema 68).** The Owner can let up to four of their widgets show a
+  short line in the free part of the desktop header: a clock, the next thing to do, a countdown. A click opens a card with
+  more rows. The widget sends data with `LyraWidget.island.set()`, from a phone too, and the board draws it; the latest
+  line is saved, so it stays after the widget is closed. The apps never lose a place: when they fill the header, the
+  search box shrinks to an icon. Lines are read again for every request and leave with a Guest's code, an ended widget or a
+  cancelled message. `scripts/downgrade_v67.py` removes the lines and nothing else.
 - **Repeated break-ins and continuous Working Details (Task #463, server and static, no schema or connector change).**
   A second break-in to the same agent is no longer refused. While the first is unread, the next one is read with it or
   right after it. Once the agent has started on a break-in, the Owner's next one stops it again. A Senator's or Consul's

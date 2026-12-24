@@ -3454,6 +3454,7 @@ class MessagingMixin:
         raise ApiError(403, 'not_sender', 'only the sender or administrator can cancel this message')
       if m['message_kind'] == 'widget_action':
         raise ApiError(409, 'use_widget_withdraw', 'withdraw the pending action instead')
+      in_bar = m['message_kind'] == 'widget' and self._atrium_bar_has(c, mid)
       has_delivs = c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? LIMIT 1', (mid,)).fetchone()
       if has_delivs:
         cur = c.execute(
@@ -3481,6 +3482,8 @@ class MessagingMixin:
       if (m['message_kind'] == 'widget'
           and c.execute('SELECT state FROM messages WHERE id=?', (mid,)).fetchone()[0] == 'cancelled'):
         self._records_on_cancel(c, mid, confirm_delete_records)
+        if in_bar:                               # the trigger took the row; the Owner's open tabs hear it here
+          self._atrium_bar_changed(c)
       cancelled_steer = self._expire_open_steers_for_msg(c, mid, now, status='cancelled', reason=clean_reason)
     self.events.notify()
     if cancelled_steer:

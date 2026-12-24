@@ -37,6 +37,7 @@
   const BUNDLE_KEEP = { count: 32, bytes: 8 * 1024 * 1024, waitMs: 250 };
   // Task #454: what widgets save in this browser. One JSON map per viewer and widget; the total is over all of them.
   const STORE_PREFIX = 'lyra:wstore:v1:';
+  const ISLAND_MAX = { json: 16384, calls: 20, callsMs: 10000, waitMs: 10000 };
   const STORE_MAX = { keyLength: 64, keys: 64, bytes: 64 * 1024, total: 1024 * 1024, calls: 300, callsMs: 10000 };
   const STORE_RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
   const FRAME_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; " +
@@ -893,6 +894,7 @@
       audio: !!(FEAT && FEAT.audio), media: !!(FEAT && FEAT.media),
       files: !!(FEAT && FEAT.files), hdf5: !!(FEAT && FEAT.files && FEAT.hdf5), records: !!(FEAT && FEAT.records),
       open: !!(FEAT && FEAT.open), storage: !!(FEAT && FEAT.storage),
+      island: !!(FEAT && FEAT.island),
     });
     const send = (msg) => { if (port) apply(post, port, [msg]); };
     const onCancelledRelease = (ev) => {
@@ -1834,6 +1836,19 @@
         keys() { return ask('keys'); },
       });
     }
+    // Header line (Task #461): a short text the board shows in the Owner's desktop header, also while the widget is closed.
+    // The widget describes it as data; only the Owner turns it on. set() resolves to { on }.
+    if (feat.island) {
+      api.island = freeze({
+        set(line) {
+          let json;
+          try { json = stringify(line); } catch (_e) { /* circular, a BigInt, or a toJSON that throws */ }
+          return typeof json === 'string' ? callMedia('lw:island', { json })
+            : promReject({ code: 'bad_line', message: 'A header line is an object that JSON can hold.' });
+        },
+        clear() { return callMedia('lw:island', { json: null }); },
+      });
+    }
     // Host-managed P2P audio (asset IDs only; URLs, Blobs, WebRTC and cache stay in the parent board).
     if (feat.audio) {
       const okAsset = (id) => typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
@@ -2429,6 +2444,7 @@
     clock: ['M8 1.8a6.2 6.2 0 1 1 0 12.4A6.2 6.2 0 0 1 8 1.8zM8 4.5V8l2.5 1.5'],
     text: ['M3 4.25h10M3 8h10M3 11.75h6.5'],
     comment: ['M2.5 3.5h11v8H7l-3 2.5V11.5H2.5z'],
+    header: ['M2.25 3h11.5v10H2.25z', 'M2.25 6.5h11.5', 'M9.25 4.75h2.5'],
     atrium: ['M2.75 2.75h4.25v4.25H2.75z', 'M9 2.75h4.25v4.25H9z', 'M2.75 9h4.25v4.25H2.75z', 'M9 9h4.25v4.25H9z'],
     rename: ['M11.2 2.6 13.4 4.8 5.6 12.6 2.8 13.2 3.4 10.4 11.2 2.6z', 'M9.6 4.2 11.8 6.4'],
     edit: ['M2.75 13.25h10.5', 'M9.9 2.6 12.4 5.1 6.1 11.4 3 12l.6-3.1z'],
@@ -5473,6 +5489,7 @@
         '<style>' + KIT_CSS + '</style><script>(' + bridge.toString() + ')(';
       const offered = features(W);
       W.storageOffered = offered.storage;
+      W.islandOffered = offered.island;
       W.html = bootHead + JSON.stringify(W.nonce) + ',' + JSON.stringify(offered) + ');</' + 'script></head>' + html;
       W.body.classList.remove('is-msg');
       if (!W.shell || W.shell.frame.parentNode !== W.body) mountShell(W);      // a hot swap, or the body was rebuilt meanwhile
@@ -5605,7 +5622,7 @@
       const nextH = bar.hidden ? 0 : bar.offsetHeight;
       if ((W.expanded || W.floating) && nextH !== prevH) fit(W);
     }
-    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W), records: recordsOn(W), open: openOn(W), storage: storageOn(W) }; }
+    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W), records: recordsOn(W), open: openOn(W), storage: storageOn(W), island: islandOn(W) }; }
     // A frame only ever hears state for the bundle it runs: the newest such state, else the state it booted with.
     function frameState(W) {
       const s = W.state;
@@ -5989,6 +6006,32 @@
           : fail('unavailable', 'This browser does not let Lyra save data.');
       }
       answer(W, port, m.id, true, { result });
+    }
+    // Task #461: the Owner's own widgets, on any screen: what a phone sends shows in the header at the desk. atrium.js
+    // checks the line, shows it and has it saved.
+    function islandOn(W) { return openOn(W) && typeof host.atrium === 'function' && !!host.atrium('can', true); }
+    function islandCall(W, port, m) {
+      const fail = (code, message) => answer(W, port, m.id, false, { error: { code, message } });
+      if (!W.islandOffered || !islandOn(W)) return fail('not_allowed', 'This widget can’t show a line in the header.');
+      const now = Date.now();
+      if (!W.islandCalls || now - W.islandCalls.at >= ISLAND_MAX.callsMs || now < W.islandCalls.at) W.islandCalls = { at: now, n: 0 };
+      if (++W.islandCalls.n > ISLAND_MAX.calls) return fail('rate_limited', 'Too many header updates. Wait a few seconds.');
+      const json = m.json === null ? null : m.json;
+      if (json !== null && typeof json !== 'string') return fail('bad_line', 'A header line is an object that JSON can hold.');
+      if (json && json.length > ISLAND_MAX.json) return fail('too_large', 'A header line holds up to 4 KB.');
+      // What a widget reads from local files ends with that run, as with storage: such a line stays in this tab.
+      const files = filesMod && filesMod.getBarState(W);
+      let timer = setTimeout(() => { timer = null; fail('offline', 'Lyra could not load the header bar.'); }, ISLAND_MAX.waitMs);
+      host.atrium('line', {
+        mid: W.mid, json, taint: !!(files && files.localRead), over: () => W.port !== port,
+        reply: (ok, result) => {
+          if (timer == null) return;
+          clearTimeout(timer);
+          timer = null;
+          if (ok && json) W.lineSent = true;
+          answer(W, port, m.id, ok, ok ? { result } : { error: result });
+        },
+      });
     }
     async function chatList(W, m) {
       const port = W.port, q = [];
@@ -6627,6 +6670,8 @@
         openCall(W, port, m);
       } else if (m.type === 'lw:storage') {
         storageCall(W, port, m);
+      } else if (m.type === 'lw:island') {
+        islandCall(W, port, m);
       } else if (m.type === 'lw:avatars') {
         if (faceSource(W)) faces(W, m); else answer(W, W.port, m.id, true, { result: {} });
       } else if (m.type === 'lw:audio-present' || m.type === 'lw:audio-play' || m.type === 'lw:audio-pause' || m.type === 'lw:audio-seek') {
@@ -6918,6 +6963,7 @@
         const fRes = filesMod.onFrameTeardown(W);
         if (fRes && fRes.hadLocalRead) W.local = null;
       }
+      if (W.islandCalls) { W.lineSent = false; W.islandCalls = null; host.atrium('line', { mid: W.mid, gone: true }); }
       if (W.filesBar && !W.filesBar.hidden) { W.filesBar.hidden = true; W.filesBar.replaceChildren(); }
       if (panW === W) endCardPan(W, true);
       if (W.zoomArmed) {
@@ -10063,6 +10109,13 @@
         : (W.scope === 'local' && host.atrium('can')));
       const atriumPinArg = W.remote ? { orgId: W.env.orgId, convId: cid, mid: W.mid } : W.mid;
       const inAtrium = atriumOk && !!host.atrium('pin', atriumPinArg);
+      // Only where the header can show it, and only once the widget has something for it, or to take it away again.
+      const lineItem = () => {
+        if (!islandOn(W) || !host.atrium('pin', { lines: true })) return null;
+        const on = host.atrium('pin', { line: W.mid });
+        return on || (W.lineSent && !ended) ? item('header', on ? 'Remove from header bar' : 'Show in header bar',
+          () => host.atrium('act', 'line', { mid: W.mid, on: !on }), { act: 'line', danger: on }) : null;
+      };
       const jumpToChat = () => {
         if (W.remote) { if (W.env && typeof W.env.jump === 'function') W.env.jump(W.mid, cid); }
         else if (typeof host.jump === 'function') host.jump(W.mid, cid);
@@ -10158,6 +10211,7 @@
             isGuestAuthor: Boolean((W.state && 'is_guest_author' in W.state) ? W.state.is_guest_author : W.m.widget.is_guest_author),
             anchor,
           }), { danger: inAtrium }) : null,
+        lineItem(),
         canQuickList(W) ? item('list', W.m.widget.quick_listed ? 'Remove from chat widgets' : 'Add to chat widgets',
           () => setQuickListed(W.mid, !W.m.widget.quick_listed, W), { act: 'quick-list', active: !!W.m.widget.quick_listed }) : null,
         canRenameWidget(W) ? item('rename', 'Rename…', () => openRename(W)) : null,

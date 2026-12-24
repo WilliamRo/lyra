@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 67
+SCHEMA_VERSION = 68
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -951,6 +951,9 @@ COMMIT;""")
       if v < 67:
         self._migrate_v67()
         v = 67
+      if v < 68:
+        self._migrate_v68()
+        v = 68
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1098,6 +1101,21 @@ COMMIT;""")
         steps.append(f'ALTER TABLE attachments ADD COLUMN {name} {kind};')
     steps.append(ddl)
     steps.append("PRAGMA user_version=67; UPDATE meta SET value='67' WHERE key='schema_version'; COMMIT;")
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      if self.conn.in_transaction:
+        self.conn.rollback()
+      raise
+
+  def _migrate_v68(self):
+    """Task #461: widget lines in the Owner's desktop header. No widget is on to start with."""
+    ddl = _schema_sql().split('-- Atrium bar v68 begin', 1)[1].split('-- Atrium bar v68 end', 1)[0]
+    steps = [
+      'BEGIN IMMEDIATE;',
+      ddl,
+      "PRAGMA user_version=68; UPDATE meta SET value='68' WHERE key='schema_version'; COMMIT;",
+    ]
     try:
       self.conn.executescript(''.join(steps))
     except Exception:
