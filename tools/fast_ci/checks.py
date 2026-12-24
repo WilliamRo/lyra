@@ -12,6 +12,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 HELPERS = Path(__file__).resolve().parent / 'helpers'
+DURATIONS = Path(__file__).resolve().parent / 'durations.json'
+SKIPPED_TEST = 0.02                         # seconds: browser classes skip in fast CI
+JS_MODULE, HYGIENE = 'test_js_modules', 'test_js_modules.StaticHygieneTests'
 STRAY_NAMES = ('.orig', '.rej', '.pyc', '.DS_Store')
 MAX_FILE_BYTES = 2 * 1024 * 1024
 FAIL_LINE = re.compile(r'^(FAIL|ERROR): (\S+) \(([\w.]+)\)', re.M)
@@ -79,35 +82,40 @@ def shard(items, n, weight=None):
   return [g for g in groups if g]
 
 
-def server_shards(ids, n):
-  """Return unittest targets, keeping small classes intact and spreading expensive ones by method."""
+def load_durations():
+  """{suite: {name: seconds}} as helpers/measure_tests.py wrote it. Without the file every test counts the same."""
+  try:
+    data = json.loads(DURATIONS.read_text(encoding='utf-8'))
+    return {suite: {name: float(seconds) for name, seconds in times.items()} for suite, times in data.items()}
+  except (OSError, ValueError, TypeError, AttributeError):
+    return {}
+
+
+def expected_seconds(test, times):
+  """What a test took when it was measured. A new one counts like its class, else its module, else the average test."""
+  cls, module = test.rpartition('.')[0], test.partition('.')[0]
+  for name in (test, cls, module):
+    if name in times:
+      return times[name]
+  return SKIPPED_TEST if module.endswith('_e2e') else times.get('*', 0.5)
+
+
+def balanced_shards(ids, n, times):
+  """Split tests over n processes that should take equally long. Returns unittest targets.
+
+  Small classes stay whole. The tests of a class that would fill a twentieth of a process or more are handed out one by one.
+  """
+  cost = {test: expected_seconds(test, times) for test in sorted(ids)}
   classes = {}
-  for test in sorted(ids):
-    classes.setdefault(test.rsplit('.', 1)[0], []).append(test)
-
+  for test in cost:
+    classes.setdefault(test.rpartition('.')[0], []).append(test)
+  small = sum(cost.values()) / max(1, n) / 20
   blocks = []
-  for cls, methods in classes.items():
-    module = cls.split('.')[0]
-    if module.endswith('_e2e'):  # Browser classes skip in fast CI. test_run_e2e_parallel actually runs.
-      blocks.append((1, [cls]))
-      continue
-
-    # Relative costs per method: Git repos and multi-guest fixtures, then server boots and connector runs.
-    cost = 1
-    if module.startswith(('test_release_cli', 'test_guest_federation')):
-      cost = 4
-    elif module.startswith(('test_mcp', 'test_integration')):
-      cost = 2
-    weight = cost * len(methods)
-    if n > 1 and weight >= 16:  # At four shards, roughly four ordinary tests per batch or more.
-      for batch in shard(methods, n):
-        blocks.append((cost * len(batch), batch))
-    else:
-      blocks.append((weight, [cls]))
-
-  groups = shard(blocks, n, weight=lambda block: block[0])
-  # Batches from one class may land together. Keep their methods adjacent and in unittest order.
-  return [sorted(target for _, batch in group for target in batch) for group in groups]
+  for cls, tests in classes.items():
+    seconds = sum(cost[test] for test in tests)
+    blocks += [(seconds, cls)] if seconds < small else [(cost[test], test) for test in tests]
+  # Sorted, so that the tests of a class stay together and its set-up runs once per process.
+  return [sorted(target for _, target in group) for group in shard(blocks, n, weight=lambda block: block[0])]
 
 
 class Checks:
@@ -116,6 +124,8 @@ class Checks:
   def __init__(self, ctx):
     self.c = ctx
     self.bridge = None
+    self.suites = set()                     # what this run includes; plan() fills it
+    self.durations = load_durations()
 
   # --- plumbing -----------------------------------------------------------------------------------------------
 
@@ -247,7 +257,7 @@ class Checks:
     c = self.c
     if not (c.wt / 'server' / 'tests' / 'test_js_modules.py').is_file():
       raise Skip()
-    res = self.step(self.py('-m', 'unittest', 'server.tests.test_js_modules.StaticHygieneTests'),
+    res = self.step(self.py('-m', 'unittest', f'server.tests.{HYGIENE}'),
                     env={'PYTHONPATH': str(c.wt / 'server')})
     return self.verdict(res)
 
@@ -271,11 +281,6 @@ class Checks:
 
   def lyra_link_suite(self):
     res = self.step(self.py('-m', 'unittest', 'discover', '-s', 'connectors/lyra-link/scripts', '-p', 'test_*.py'), suite='lyra_link')
-    return self.verdict(res, f'{tests_ran(res.output)} tests')
-
-  def js_suite(self):
-    c = self.c
-    res = self.step(self.py('-m', 'unittest', 'server.tests.test_js_modules'), env={'PYTHONPATH': str(c.wt / 'server')}, suite='static')
     return self.verdict(res, f'{tests_ran(res.output)} tests')
 
   def legatus_syntax(self):
@@ -304,19 +309,32 @@ class Checks:
       return problem(Outcome('failed', 'cannot load: ' + ', '.join(data['broken'][:5])))
     return data['ids'], None, listing.seconds
 
-  def server_suite(self):
-    """The non-browser server tests, batched by estimated cost."""
+  def server_tests(self, suite, pattern, wanted):
+    """Run the listed tests of server/tests for which wanted(id) is true, in shards that should take equally long."""
     c = self.c
     tests = c.wt / 'server' / 'tests'
-    ids, problem, discovery = self.list_test_ids(tests, 'test_*.py', 'server')
+    ids, problem, discovery = self.list_test_ids(tests, pattern, suite)
     if problem:
       return problem
-    groups = server_shards(ids, c.cfg['shards']['server'])
+    ids = [i for i in ids if wanted(i)]
+    if not ids:                                             # unittest without a target would look for tests itself
+      return Outcome('passed', '0 tests')
+    groups = balanced_shards(ids, c.cfg['shards']['server'], self.durations.get('server', {}))
     # Tests import sibling helpers (e.g. test_server) even when they are first in a fresh shard.
     env = {'PYTHONPATH': os.pathsep.join((str(c.wt / 'server'), str(tests)))}
     argvs = [self.py('-m', 'unittest', *[f'server.tests.{target}' for target in g]) for g in groups]
     envs = {i: {**c.sandbox_shard_env(i), **env} for i in range(len(argvs))}
-    return self.run_shards('server', discovery, argvs, c.wt, envs, prefix='server.tests.', env=env)
+    return self.run_shards(suite, discovery, argvs, c.wt, envs, prefix='server.tests.', env=env)
+
+  # The JavaScript module's tests run once: its hygiene class is a check of its own on every push, and the rest belongs
+  # to the static suite. Only a run without that suite has them in the server suite.
+  def server_suite(self):
+    """The non-browser server tests."""
+    elsewhere = JS_MODULE if 'static' in self.suites else HYGIENE
+    return self.server_tests('server', 'test_*.py', lambda i: not i.startswith(elsewhere + '.'))
+
+  def js_suite(self):
+    return self.server_tests('static', JS_MODULE + '.py', lambda i: not i.startswith(HYGIENE + '.'))
 
   def legatus_suite(self):
     c = self.c
@@ -324,7 +342,7 @@ class Checks:
     ids, problem, discovery = self.list_test_ids(scripts, 'test_*.py', 'legatus')
     if problem:
       return problem
-    groups = shard(ids, c.cfg['shards']['legatus'])         # by test: one class holds most of the time
+    groups = balanced_shards(ids, c.cfg['shards']['legatus'], self.durations.get('legatus', {}))
     argvs = [self.py('-m', 'unittest', *g) for g in groups]
     envs = {i: c.sandbox_shard_env(i) for i in range(len(argvs))}
     return self.run_shards('legatus', discovery, argvs, scripts, envs)
@@ -383,6 +401,7 @@ class Checks:
              ('cold gzip', self.cold_gzip), ('public audit', self.public_audit), ('stray files', self.stray_files),
              ('static hygiene', self.static_hygiene), ('tier 0 eligibility', self.tier0)]
     suites = route([p for _, p in c.changed]) if len(c.changed) < 3000 else {'scripts', 'server', 'static', 'legatus', 'lyra_link', 'tools'}
+    self.suites = suites
     table = [('scripts', 'scripts suite', self.scripts_suite), ('server', 'server suite', self.server_suite),
              ('static', 'static js suite', self.js_suite), ('legatus', 'legatus syntax', self.legatus_syntax),
              ('legatus', 'legatus suite', self.legatus_suite), ('lyra_link', 'lyra-link suite', self.lyra_link_suite),

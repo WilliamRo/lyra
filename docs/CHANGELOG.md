@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Fast CI splits tests by time (Task #469, repo only).** The server and Legatus suites are split by measured seconds
+  (`tools/fast_ci/durations.json`) instead of by number of tests, so one slow process no longer decides how long a run takes.
+  The tests in `test_js_modules` run once per run instead of up to three times. The default run limit is 600 s (was 480 s).
+  Active once the CI host's pinned install and its `config.json` are updated.
+
+
 - **Quick Start (Task #462).** One prompt, pasted into a coding agent on macOS or Linux, starts a private board on that
   computer, connects a first agent called Lila as Consul and opens the board signed in. Lila's welcome card starts a
   project, adds agents or plays a short game. `scripts/quickstart.py` does the work with `check`, `start`, `open`, `add`,

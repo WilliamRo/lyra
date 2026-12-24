@@ -42,7 +42,7 @@ def base_config(**over):
 class ConfigTests(unittest.TestCase):
   def test_defaults_and_validation(self):
     cfg = base_config()
-    self.assertEqual((cfg['poll_interval_sec'], cfg['step_timeout_sec'], cfg['run_timeout_sec']), (20, 120, 480))
+    self.assertEqual((cfg['poll_interval_sec'], cfg['step_timeout_sec'], cfg['run_timeout_sec']), (20, 120, 600))
     self.assertEqual(cfg['suite_timeout_sec'], {'server': 240, 'legatus': 240})
     self.assertEqual(base_config(run_timeout_sec=180)['suite_timeout_sec'], {'server': 180, 'legatus': 180})
     self.assertEqual(cfg['branch_patterns'], PATTERNS)
@@ -52,7 +52,7 @@ class ConfigTests(unittest.TestCase):
                 {'state_dir': 'relative'}, {'known_flaky': 'x'}, {'install_dir': ''},
                 {'suite_timeout_sec': {'legatus': 5}}, {'suite_timeout_sec': {'nope': 60}},
                 {'suite_timeout_sec': {'server': 301}, 'run_timeout_sec': 300},
-                {'step_timeout_sec': 481}, {'suite_timeout_sec': {'server': 481}},
+                {'step_timeout_sec': 601}, {'suite_timeout_sec': {'server': 601}},
                 {'suite_timeout_sec': 'x'}):
       with self.subTest(bad=bad):
         with self.assertRaises(config.ConfigError):
@@ -153,32 +153,62 @@ class RoutingTests(unittest.TestCase):
     self.assertEqual(checks.shard([], 4), [])
     self.assertEqual(checks.shard([1, 2], 9), [[1], [2]])
 
-  def test_server_shards_cover_mixed_class_and_method_targets_once(self):
-    sizes = {'test_board_e2e.Browser': 293, 'test_release_cli.ReleaseTests': 42,
-             'test_mcp.Events': 8, 'test_server.Large': 101, 'test_server.Small': 3}
+  def test_every_test_runs_once_however_it_is_split(self):
+    sizes = {'test_board_e2e.Browser': 293, 'test_release_cli.ReleaseTests': 42, 'test_mcp.Events': 8, 'test_server.Large': 101,
+             'test_server.Small': 3, 'test_new.New': 5}
     classes = {cls: [f'{cls}.test_{i:03d}' for i in range(size)] for cls, size in sizes.items()}
     ids = [test for methods in classes.values() for test in methods]
-    for n in (1, 2, 4, 6, 32):
-      with self.subTest(n=n):
-        groups = checks.server_shards(ids, n)
-        self.assertEqual(groups, checks.server_shards(reversed(ids), n))
-        self.assertEqual(len(groups), n)
-        targets = [target for group in groups for target in group]
-        self.assertCountEqual([test for target in targets for test in classes.get(target, [target])], ids)
-        self.assertIn('test_board_e2e.Browser', targets)
-        self.assertIn('test_server.Small', targets)
-        for group in groups:
-          self.assertEqual(group, sorted(group))
-    self.assertEqual(checks.server_shards([], 4), [])
+    for times in ({}, {'test_release_cli': 5, 'test_mcp.Events': 2, 'test_server.Large.test_007': 30, 'test_gone.Gone.test_x': 9, '*': .4}):
+      for n in (1, 2, 4, 6, 32):
+        with self.subTest(n=n, times=times):
+          groups = checks.balanced_shards(ids, n, times)
+          self.assertEqual(groups, checks.balanced_shards(reversed(ids), n, times))
+          self.assertEqual(len(groups), n)
+          self.assertCountEqual([test for group in groups for target in group for test in classes.get(target, [target])], ids)
+          self.assertEqual(groups, [sorted(group) for group in groups])
+    self.assertTrue(any('test_server.Small' in group for group in checks.balanced_shards(ids, 2, {})), 'a small class stays whole')
+    self.assertEqual(checks.balanced_shards([], 4, {}), [])
 
-  def test_server_shards_spread_large_and_expensive_classes(self):
-    for cls, count in (('test_server.Large', 101), ('test_release_cli.ReleaseTests', 42), ('test_mcp.Events', 8)):
-      with self.subTest(cls=cls):
-        ids = [f'{cls}.test_{i}' for i in range(count)]
-        groups = checks.server_shards(ids, 4)
-        self.assertEqual(len(groups), 4)
-        self.assertCountEqual([test for group in groups for test in group], ids)
-        self.assertLessEqual(max(map(len, groups)) - min(map(len, groups)), 1)
+  def test_shards_are_filled_by_time_and_not_by_number(self):
+    ids = [f'test_a.Slow.test_{i}' for i in range(8)] + [f'test_b.Quick.test_{i:03d}' for i in range(300)] + ['test_c.One.test_long']
+    times = {'test_a.Slow': 10, 'test_b.Quick': .1, 'test_c.One.test_long': 30}
+    groups = checks.balanced_shards(ids, 4, times)
+    loads = [sum(checks.expected_seconds(test, times) for test in ids if {test, test.rpartition('.')[0]} & set(group)) for group in groups]
+    self.assertLess(max(loads) - min(loads), 1, loads)
+    # Without measured times every test counts the same.
+    self.assertEqual({len(group) for group in checks.balanced_shards(ids[8:308], 4, {})}, {75})
+
+  def test_a_test_that_was_never_measured_counts_like_its_neighbours(self):
+    times = {'*': .7, 'test_a': 2, 'test_a.Known': 3, 'test_a.Known.test_x': 9, 'test_b_e2e.Node.test_x': 1}
+    self.assertEqual([checks.expected_seconds(test, times) for test in (
+      'test_a.Known.test_x', 'test_a.Known.test_new', 'test_a.New.test_x', 'test_new.New.test_x', 'test_b_e2e.Browser.test_x', 'test_b_e2e.Node.test_x')],
+      [9, 3, 2, .7, checks.SKIPPED_TEST, 1])
+
+  def test_the_measured_times_can_be_read_and_a_run_does_without_them(self):
+    times = checks.load_durations()
+    self.assertEqual(set(times), {'server', 'legatus'})
+    self.assertTrue(all(seconds > 0 for suite in times.values() for seconds in suite.values()))
+    with tempfile.TemporaryDirectory() as tmp:
+      for text in (None, '', '[]', '{"server": 3}', '{"server": {"test_a": "soon"}}', '{"server": {"test_a": null}}'):
+        path = Path(tmp) / 'durations.json'
+        if text is not None:
+          path.write_text(text)
+        with self.subTest(text=text), mock.patch.object(checks, 'DURATIONS', path):
+          self.assertEqual(checks.load_durations(), {})
+
+  @requires_posix
+  def test_the_short_table_of_times_stays_close_to_what_was_measured(self):
+    seconds = {f'test_a.Slow.test_{i}': 5 + i / 100 for i in range(20)}
+    seconds.update({f'test_a.Quick.test_{i}': .1 for i in range(20)})
+    seconds.update({'test_a.Quick.test_long': 12, 'test_b.B.test_1': .2, 'test_b.B.test_2': .3, 'test_c_e2e.Browser.test_x': .01, 'test_c_e2e.Node.test_x': 6})
+    helper = load_helper('measure_tests')
+    # (seconds, CPU seconds) in two rounds: the shorter times count, and only computing takes longer on the build host.
+    self.assertEqual(helper.on_the_build_host([{'a': (9, 1), 'b': (3, 4)}, {'a': (5, 2)}], 3), {'a': 4 + 3 * 1, 'b': 3 * 4})
+    table = helper.condense(seconds)
+    self.assertLess(len(table), 10)
+    for test, took in seconds.items():
+      self.assertLess(abs(checks.expected_seconds(test, table) - took), 2, test)
+    self.assertAlmostEqual(sum(checks.expected_seconds(test, table) for test in seconds), sum(seconds.values()), delta=5)
 
   def test_test_output_helpers(self):
     out = ('..\nFAIL: test_x (mod.Cls.test_x)\nTraceback...\nERROR: test_y (mod.Other.test_y) [sub]\nRan 12 tests in 1.0s\n'
@@ -215,7 +245,7 @@ class ShardTimingTests(unittest.TestCase):
         self.assertIn('discovery: 7.25s, shard 0: 3.50s, shard 1: 118.00s', outcome.excerpt)
 
   def test_server_shard_can_import_siblings_before_any_other_test_runs(self):
-    ids = [f'test_release_cli.Release.test_{i}' for i in range(8)]
+    ids = [f'test_server.Release.test_{i}' for i in range(8)]
     with mock.patch.object(self.checks, 'list_test_ids', return_value=(ids, None, 0)), \
          mock.patch.object(self.checks, 'run_shards') as run:
       self.checks.server_suite()
@@ -224,6 +254,37 @@ class ShardTimingTests(unittest.TestCase):
     self.assertCountEqual([name for argv in argvs for name in argv[4:]], ['server.tests.' + test for test in ids])
     for env in [*envs.values(), run.call_args.kwargs['env']]:
       self.assertEqual(env['PYTHONPATH'].split(os.pathsep), [str(REPO / 'server'), str(REPO / 'server' / 'tests')])
+
+  def test_both_large_suites_use_the_measured_times(self):
+    ids = [f'test_a.A.test_{i}' for i in range(9)]
+    for suite in ('server', 'legatus'):
+      self.checks.durations = {suite: {'test_a': 1, 'test_a.A.test_4': 8}}
+      with self.subTest(suite=suite), mock.patch.object(self.checks, 'list_test_ids', return_value=(ids, None, 0)), \
+           mock.patch.object(self.checks, 'run_shards') as run:
+        getattr(self.checks, suite + '_suite')()
+        self.assertEqual(sorted(sum('.test_' in arg for arg in argv) for argv in run.call_args.args[2]), [1, 8])
+
+  def test_the_tests_of_the_javascript_module_run_once(self):
+    hygiene, rest = 'test_js_modules.StaticHygieneTests.test_a', ['test_js_modules.EngineTests.test_b', 'test_js_modules.NewTests.test_c']
+    server = ['test_server.A.test_d', 'test_js_modules_more.B.test_e']
+    for changed, want in ((['server/x.py'], {'server suite': server + rest}),
+                          (['server/lyra_server/static/app.js'], {'static js suite': rest}),
+                          (['server/x.py', 'server/lyra_server/static/app.js'], {'server suite': server, 'static js suite': rest})):
+      with self.subTest(changed=changed):
+        self.ctx.changed = [('M', path) for path in changed]
+        ran = {}
+        listing = lambda start, pattern, name: ([hygiene, *rest, *(server if pattern == 'test_*.py' else ())], None, 0)       # noqa: E731
+        with mock.patch.object(self.checks, 'list_test_ids', side_effect=listing), mock.patch.object(self.checks, 'run_shards') as run:
+          for name, check in self.checks.plan():
+            if name in ('server suite', 'static js suite'):
+              check()
+              targets = [arg[len('server.tests.'):] for argv in run.call_args.args[2] for arg in argv if arg.startswith('server.tests.')]
+              ran[name] = sorted(target.rpartition('.test_')[0] or target for target in targets)           # a whole class or one test
+        self.assertEqual(ran, {name: sorted(test.rpartition('.')[0] for test in tests) for name, tests in want.items()})
+    # With nothing left to run there is no unittest call: without a target it would search the checkout for tests.
+    with mock.patch.object(self.checks, 'list_test_ids', return_value=([hygiene], None, 0)), mock.patch.object(self.checks, 'run_shards') as run:
+      self.assertEqual(self.checks.js_suite().state, 'passed')
+      run.assert_not_called()
 
   def test_discovery_timeout_has_no_shard(self):
     self.ctx.sandbox.tmp = REPO

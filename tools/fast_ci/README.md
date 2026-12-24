@@ -34,7 +34,7 @@ Always, on every push:
 | `cold gzip` | the cold critical static bundle against `cold_gzip_budget` (358,400 B) |
 | `public audit` | `public_audit.py --git-ref HEAD --check-history`; any finding fails the run |
 | `stray files` | added files that are empty (except `__init__.py`), `.orig`, `.rej`, `.pyc`, `.DS_Store`, or over 2 MiB |
-| `static hygiene` | `StaticHygieneTests` |
+| `static hygiene` | `StaticHygieneTests`; no suite below repeats them |
 | `tier 0 eligibility` | information only: would this change ship as Tier 0 |
 
 By changed path (a docs-only change runs none of these):
@@ -42,13 +42,22 @@ By changed path (a docs-only change runs none of these):
 | Paths | Check |
 | --- | --- |
 | `scripts/` | `scripts suite` |
-| `server/` (not `static/`), `deploy/` | `server suite`: the non-browser tests, split over `shards.server` processes |
-| `server/lyra_server/static/`, `server/tests/js/` | `static js suite` (needs `node`) |
-| `connectors/legatus/` | `legatus syntax` (Python 3.9 grammar) and `legatus suite`, split by test over `shards.legatus` processes; a failure confined to tests named in `known_flaky` is retried once and shown as `flaky` |
+| `server/` (not `static/`), `deploy/` | `server suite`: the non-browser tests, split over `shards.server` processes. It leaves out `test_js_modules` when the static js suite runs too |
+| `server/lyra_server/static/`, `server/tests/js/` | `static js suite`: the rest of `test_js_modules` (needs `node`) |
+| `connectors/legatus/` | `legatus syntax` (Python 3.9 grammar) and `legatus suite`, split over `shards.legatus` processes; a failure confined to tests named in `known_flaky` is retried once and shown as `flaky` |
 | `connectors/lyra-link/` | `lyra-link suite` |
 | `tools/fast_ci/` | `fast ci suite` |
 
 The 270-test Chrome suite stays a release gate and is not part of fast CI.
+
+The server and Legatus tests are split so that every process should take equally long. `durations.json` holds the measured
+seconds. A test that is not in it counts like the others of its class or module, or like the average test, so new tests need
+no entry. When the shard times in a report drift apart, measure again on a development computer and commit the file. It takes
+effect once the pinned install has it:
+
+```sh
+python3 tools/fast_ci/helpers/measure_tests.py
+```
 
 ## 3. Trust model
 
@@ -180,9 +189,9 @@ and `unshare` (util-linux).
 - A push to `tasks/<id>-...` or `train/<id>...` shows on that task if the task is in the reporter's project; `main` and other
   names are recorded without a task.
 - Revoke a lost token in the board (`POST /api/v1/admin/ci/reporters/{id}/revoke`) and issue a new one.
-- The default run limit is 480 s. Quick checks and test discovery get 120 s per step. The server and Legatus suites
-  each get 240 s for their parallel shards after discovery, capped by the time left in the run. A timeout is reported
-  as `error`. For branches that touch several suites, raise `shards` (and CPUs) before raising the limits.
+- The default run limit is 600 s, enough for a branch that needs both large suites. Quick checks and test discovery get
+  120 s per step. The server and Legatus suites each get 240 s for their parallel shards after discovery, capped by the time
+  left in the run. A timeout is reported as `error`. A limit written in `config.json` wins over the default. For branches that touch several suites, raise `shards` (and CPUs) before raising the limits.
 - If Lyra is unreachable the final report is kept and retried for up to 24 hours.
 - A git command that runs too long (`fetch_timeout_sec`, default 600 s for a fetch; `ls_remote_timeout_sec`, default 120 s)
   ends together with the helpers it started and shows in the log as `... timed out after Ns`. The poll tries again at the next

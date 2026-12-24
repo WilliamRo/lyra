@@ -9,7 +9,7 @@
   "hidden_paths": ["/etc/fast-ci"],
   "poll_interval_sec": 20,
   "step_timeout_sec": 120,
-  "run_timeout_sec": 480,
+  "run_timeout_sec": 600,
   "branch_patterns": ["main", "tasks/*", "train/*"],
   "network_isolation": "required",
   "path": "/usr/local/bin:/usr/bin:/bin",
