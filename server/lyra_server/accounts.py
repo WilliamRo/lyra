@@ -2,6 +2,8 @@
 # accounts.py: Browser accounts, password verification and session cookies.
 # =============================================================================
 
+import hmac
+import json
 import secrets
 
 from . import security
@@ -90,10 +92,51 @@ class AccountsMixin:
     self.throttle.clear(keys[0])
     return result
 
-  def _issue_session(self, c, row, remember):
+  # --- one-time sign-in links (Task #462) ------------------------------------
+  # Two separate places, so the setup script's own sign-in never cancels a link the Owner hasn't opened yet:
+  #   signin_link        opened in the Owner's browser: 10 minutes, then an ordinary remembered session
+  #   signin_link_setup  spent by scripts/quickstart.py itself: 1 minute, then a 10-minute session it signs out of
+  SIGNIN_LINKS = {'signin_link': (600, None), 'signin_link_setup': (60, 600)}
+
+  def new_signin_link(self, conversation_id=None, *, setup=False):
+    """One link of each kind at a time. Only its hash is kept; the caller shows the token once."""
+    if not self.settings.this_computer_only():
+      raise ApiError(409, 'public_board', 'sign-in links work only on a board without a public address or proxy; sign in with the password')
+    key = 'signin_link_setup' if setup else 'signin_link'
+    ttl = self.SIGNIN_LINKS[key][0]
+    token = security.new_token('lyra_in')
+    with self.db.tx() as c:
+      if not c.execute("SELECT 1 FROM users WHERE role='admin' AND status='active'").fetchone():
+        raise ApiError(409, 'no_admin', 'create the administrator first')
+      c.execute('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)',
+                (key, json.dumps({'hash': security.token_hash(token), 'expires_at': self.now() + ttl, 'conversation_id': conversation_id})))
+    return {'token': token, 'expires_in': ttl}
+
+  def redeem_signin_link(self, token):
+    # No throttle: the token is 256 random bits, and wrong guesses must not lock out the real link.
+    digest = security.token_hash(token) if isinstance(token, str) and token.isascii() else ''
+    with self.db.tx() as c:
+      for key, (_, session_sec) in self.SIGNIN_LINKS.items():
+        row = c.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
+        link = json.loads(row['value']) if row else {}
+        if not hmac.compare_digest(link.get('hash') or '-', digest):
+          continue
+        fresh = link['expires_at'] >= self.now()
+        # One use, also when it is too old. `used` tells the waiting script that the browser got in.
+        c.execute('UPDATE meta SET value=? WHERE key=?', (json.dumps({'used': digest} if fresh else {}), key))
+        if fresh:
+          user = c.execute("SELECT * FROM users WHERE role='admin' AND status='active' ORDER BY id LIMIT 1").fetchone()
+          if user:
+            return self._issue_session(c, user, True, session_sec), link.get('conversation_id')
+        break
+    raise ApiError(401, 'bad_link', 'this link was already used or has expired')
+
+  def _issue_session(self, c, row, remember, session_sec=None):
     now = self.now()
     token = security.new_token('lyra_ws')
-    if remember:
+    if session_sec:
+      expires = now + session_sec
+    elif remember:
       expires = now + self.settings.remember_me_days * 86400
     else:
       expires = now + self.settings.session_idle_hours * 3600
@@ -102,7 +145,7 @@ class AccountsMixin:
       'expires_at) VALUES (?, ?, ?, ?, ?, ?)',
       (security.token_hash(token), row['id'], 1 if remember else 0, now, now, expires),
     )
-    max_age = self.settings.remember_me_days * 86400 if remember else None
+    max_age = session_sec or (self.settings.remember_me_days * 86400 if remember else None)
     return token, max_age, self._user_view(row)
 
   def logout(self, token):

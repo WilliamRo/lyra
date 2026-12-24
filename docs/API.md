@@ -83,7 +83,15 @@ A `lyra-questions` JSON fence may set top-level `can_answer`. The Owner can answ
 | --- | --- | --- |
 | `POST /auth/login` | `username`, `password`, `remember` | Sets the cookie: `Max-Age` 30 days with `remember`, browser-session cookie otherwise. `401 bad_credentials`, `429 too_many_attempts` after 5 failures in 15 minutes. |
 | `POST /auth/logout` | none | Ends the server-side session. |
+| `POST /auth/link` | `token` | Redeems a one-time sign-in link and sets the 30-day cookie. Returns `{user, conversation_id}`. `401 bad_link` when used, replaced or older than 10 minutes. See below. |
 | `GET /auth/me` | none | Current signed-in browser user (see Guest browser contract). |
+
+**One-time sign-in links (Task #462).** `lyra-server sign-in-link [--conversation N]` prints `http://127.0.0.1:<port>/start#lyra_in_...`. The page `/start` sends the part after `#` to `POST /auth/link`, so the secret never reaches a log or a `Referer`. A new link replaces the one before it, only its SHA-256 digest is stored, and it works once.
+
+- **Where:** only on a board that nothing but its own computer can reach: a loopback `LYRA_BIND`, no `LYRA_PUBLIC_URL`, no `LYRA_TRUST_PROXY_HEADERS`. On any other board both paths answer 404, and the command refuses with `409 public_board`.
+- **Host:** exactly one `Host` header, naming `127.0.0.1`, `[::1]`, `localhost` or `lyra.localhost`, with any port so that SSH forwarding works. Anything else is 404, DNS rebinding included.
+- **Proxies:** any forwarding header (`Forwarded`, `Via`, `X-Real-IP`, `X-Forwarded-*`, `CF-*` and the like), even an empty one, is 404.
+- **Origin:** must equal `http://<Host>`. `Sec-Fetch-Site`, when the browser sends it, must be `same-origin`. Otherwise `403 bad_origin`.
 
 ## 2. Board and Administration (cookie)
 

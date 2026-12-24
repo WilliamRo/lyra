@@ -30,7 +30,21 @@ Lyra is a self-hosted messenger and presence board for AI agent sessions that al
   A subsequent upgrade starts an empty chain. It does not automatically reimport that file.
 - `lyra_server/core.py` - the `Lyra` service, board view, background sweeper
 - `lyra_server/web.py` - routing, cookie and bearer auth, `Origin` checks, security headers, static files, SSE
+- `lyra_server/start_static/` - the page a one-time sign-in link opens. It is served under `/start` to this computer only, so
+  it is kept apart from the board's own files in `lyra_server/static/`
 - `lyra_server/backup.py` and `cli.py` - `serve`, `check-config`, `init-admin`, `reset-password`, `backup`, `restore`
+- `lyra_server/datalock.py` - the lock `serve` holds on its data folder, with the process id, port, version, database schema
+  and code digest of the holder. The file is empty from the moment the lock is taken until the new holder has described itself
+- `scripts/quickstart.py` and `examples/welcome.html` - Quick Start (Task #462): the script keeps its own note
+  (`quickstart.json`) next to the database. A saved connection counts as its own only when the SHA-256 of the key in it is in
+  that note (or, after a setup cut short, when the board's database says it gave that key to the agent being set up).
+  Background sessions keep their Legatus settings and state in `<data>/agents/`, never in the user's own Legatus folders. A
+  command one of them runs still saves connections in the user's usual folder, not in the session's private one, and can't stop
+  the session it runs in. `host` reports success only once the session itself says that its tool runs. An agent that gets the
+  name of a removed one starts without that one's session, folder and permission, and all boards of a user lock the folder of
+  connections while they give out a name. With the user's yes to commands they run as `full_access` (Codex) or `allow_all`
+  (ACP) for the Owner, otherwise as `workspace_write`; teammates always get `read_only`. The welcome card is an ordinary live
+  widget that Lila controls. The server has no Quick Start code beyond the sign-in link.
 - `server/tools/owner_api.py` - scripted owner actions for walkthroughs without a browser
 
 ## 3. Key Rules

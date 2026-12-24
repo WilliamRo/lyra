@@ -5979,20 +5979,15 @@ class WiredBoardTests(unittest.TestCase):
         self.assertIn('Claude Code', selfhost_text)
         self.assertIn('DeepSeek', selfhost_text)
         prompt = chrome.eval("document.getElementById('selfhost-prompt').textContent")
-        for part in ('https://github.com/WilliamRo/lyra', 'PowerShell', 'scrypt', '/usr/bin/python3',
-                     'LYRA_DATA_DIR', 'http://127.0.0.1:8740',
-                     'http://127.0.0.1:8740/healthz', 'lyra-server init-admin', '--password-stdin',
-                     'lyra-server reset-password', 'lyra-server check-config', 'lyra-server serve',
-                     'Senate -> Invites', 'API Key / Relay', 'codex.exe', 'OPENAI_API_KEY',
-                     'requires_openai_auth = false', '"compact": false',
-                     'scripts/export_claude_skill.py', '--provider deepseek --runtime claude-code --no-account --invite -',
-                     'lyra-questions', 'deploy/README.md'):
+        for part in ('https://github.com/WilliamRo/lyra', 'git clone --depth 1 https://github.com/WilliamRo/lyra ~/lyra', 'python3 ~/lyra/scripts/quickstart.py check --tool TOOL',
+                     'claude-code, codex, agy or other', '"start" instead of "check"', "don't use sudo", 'sandbox', 'sign-in link',
+                     'On Windows, follow Prompt A in docs/QUICK_CONNECT.md'):
           self.assertIn(part, prompt)
-        # No instance, host or path of anyone's own: only the repo URL and local loopback URLs appear.
+        # No instance, host or path of anyone's own: only the repo URL appears.
         urls = {u.rstrip('.,)') for u in re.findall(r'https?://[^\s"]+', prompt)}
-        self.assertEqual(urls, {'https://github.com/WilliamRo/lyra', 'http://127.0.0.1:8740', 'http://127.0.0.1:8740/healthz'})
+        self.assertEqual(urls, {'https://github.com/WilliamRo/lyra'})
         ips = set(re.findall(r'\b\d{1,3}(?:\.\d{1,3}){3}\b', prompt))
-        self.assertEqual(ips, {'127.0.0.1'}, 'only the local loopback address')
+        self.assertEqual(ips, set())
         self.assertNotRegex(prompt, r'/Users/|/home/', 'no home paths')
         # Desktop: the panel on the left of the sign-in card, same top, same height. Phone: stacked under it, one width.
         box = chrome.eval("(() => { const r = (s) => { const b = document.querySelector(s).getBoundingClientRect();"

@@ -2580,18 +2580,21 @@ class StageOneTests(ServerCase):
 
   def test_pyproject_package_data_covers_all_static_files(self):
     text = (ROOT / 'pyproject.toml').read_text(encoding='utf-8')
-    m = re.search(r'"lyra_server\.static"\s*=\s*(\[[^\]]+\])', text)
-    self.assertIsNotNone(m)
-    patterns = ast.literal_eval(m.group(1))
-    static_root = ROOT / 'lyra_server/static'
-    uncovered = []
-    for p in sorted(static_root.rglob('*')):
-      if not p.is_file() or '__pycache__' in p.parts or p.suffix == '.py':
-        continue
-      rel_parts = p.relative_to(static_root).parts
-      if not any(len(rel_parts) == len(pat.split('/')) and all(fnmatch.fnmatchcase(s, g) for s, g in zip(rel_parts, pat.split('/'))) for pat in patterns):
-        uncovered.append(p.relative_to(static_root).as_posix())
-    self.assertEqual(uncovered, [])
+    packages = ast.literal_eval(re.search(r'^packages = (\[.*\])$', text, re.M).group(1))
+    for folder in ('static', 'start_static'):
+      self.assertIn('lyra_server.' + folder, packages)
+      m = re.search(r'"lyra_server\.' + folder + r'"\s*=\s*(\[[^\]]+\])', text)
+      self.assertIsNotNone(m)
+      patterns = ast.literal_eval(m.group(1))
+      static_root = ROOT / 'lyra_server' / folder
+      uncovered = []
+      for p in sorted(static_root.rglob('*')):
+        if not p.is_file() or '__pycache__' in p.parts or p.suffix == '.py':
+          continue
+        rel_parts = p.relative_to(static_root).parts
+        if not any(len(rel_parts) == len(pat.split('/')) and all(fnmatch.fnmatchcase(s, g) for s, g in zip(rel_parts, pat.split('/'))) for pat in patterns):
+          uncovered.append(p.relative_to(static_root).as_posix())
+      self.assertEqual(uncovered, [])
 
   def test_effective_status_progress_staleness_and_sweeper(self):
     o = self.owner()

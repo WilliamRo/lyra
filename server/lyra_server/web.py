@@ -157,11 +157,11 @@ def static_root():
   return resources.files('lyra_server').joinpath('static')
 
 
-def static_asset(name):
+def static_asset(name, root=None):
   """Read a static asset with in-memory mtime/size-keyed byte, 8-hex version, and ETag cache."""
   global _STATIC_BUILD_CACHE
   path = PurePosixPath(name)
-  res = static_root()
+  res = root or static_root()
   for part in path.parts:
     res = res.joinpath(part)
   if not res.is_file():
@@ -182,6 +182,15 @@ def static_asset(name):
       _STATIC_BUILD_CACHE = None
     _STATIC_CACHE[name] = (key, entry)
   return entry
+
+
+def start_root():
+  """The sign-in link's own page (Task #462). It is not part of the board: lazy.js never loads it, and it
+  is served only to this computer, under /start."""
+  return resources.files('lyra_server').joinpath('start_static')
+
+
+START_FILES = {'/start': 'start.html', '/start/start.css': 'start.css', '/start/start.js': 'start.js'}
 
 
 def static_build_id(refresh=False):
@@ -332,6 +341,39 @@ def h_login(ctx):
                                        bool(b.get('remember')), ctx.client_ip())
   ctx.set_cookie(token, max_age)
   return {'user': user, 'remember': bool(b.get('remember'))}
+
+
+# One-time sign-in links (Task #462) exist only between a board without a public address and a browser that reaches it
+# directly under a loopback name. The port may differ: SSH forwarding often picks another one.
+_LOCAL_HOST = re.compile(r'(?:127\.0\.0\.1|\[::1\]|localhost|lyra\.localhost)(?::[0-9]{1,5})?')
+_PROXY_HEADERS = ('forwarded', 'via', 'x-real-ip', 'x-client-ip', 'true-client-ip')
+
+
+def signin_link_host(handler):
+  """The Host of a request that may use a sign-in link, else None."""
+  if not handler.server.app.settings.this_computer_only() or not is_loopback(handler.client_address[0]):
+    return None
+  names = [k.lower() for k in handler.headers.keys()]
+  if any(n in _PROXY_HEADERS or n.startswith(('x-forwarded-', 'cf-')) for n in names) or names.count('host') != 1:
+    return None                                                              # present is enough, even when empty
+  host = handler.headers['Host'].strip().lower()
+  return host if _LOCAL_HOST.fullmatch(host) else None
+
+
+@route('POST', r'/api/v1/auth/link', PUBLIC)
+def h_signin_link(ctx):
+  host = signin_link_host(ctx.h)
+  if not host:
+    raise ApiError(404, 'not_found', 'not found')
+  hdrs = ctx.h.headers
+  # Stricter than check_origin(): the page must be this very address. Sec-Fetch-Site is missing from the setup script
+  # and from Safari before 16.4, so only a wrong value counts against a request.
+  if ([v.strip().lower() for v in hdrs.get_all('Origin') or []] != [f'{ctx.request_scheme()}://{host}'] or
+      any(v.strip().lower() != 'same-origin' for v in hdrs.get_all('Sec-Fetch-Site') or [])):
+    raise ApiError(403, 'bad_origin', 'request origin is not allowed')
+  (token, max_age, user), cid = ctx.app.redeem_signin_link(ctx.body().get('token'))
+  ctx.set_cookie(token, max_age)
+  return {'user': user, 'conversation_id': cid}
 
 
 @route('POST', r'/api/v1/auth/logout', PUBLIC)
@@ -3165,7 +3207,7 @@ class Handler(BaseHTTPRequestHandler):
     self._headers(200, 'application/json; charset=utf-8', len(data), extra, cache='private, no-cache')
     self.wfile.write(data)
 
-  def _static(self, name, head_only=False):
+  def _static(self, name, head_only=False, root=None):
     name = unquote(name)
     parts = name.split('/')
     if any(not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', part) for part in parts):
@@ -3173,7 +3215,7 @@ class Handler(BaseHTTPRequestHandler):
         self._headers(404, 'application/json; charset=utf-8', 0)
         return
       return self._json(404, {'error': 'not_found'})
-    entry = static_asset(name)
+    entry = static_asset(name, root)
     if entry is None:
       if head_only:
         self._headers(404, 'application/json; charset=utf-8', 0)
@@ -3447,6 +3489,8 @@ class Handler(BaseHTTPRequestHandler):
       return self._json(401, invalid_guest_token().body())
     if method in ('GET', 'HEAD') and path in ('/', '/index.html', '/guest'):
       return self._static('index.html', head_only=(method == 'HEAD'))
+    if method in ('GET', 'HEAD') and path in START_FILES and signin_link_host(self):
+      return self._static(START_FILES[path], head_only=(method == 'HEAD'), root=start_root())
     if method in ('GET', 'HEAD') and path.startswith('/static/'):
       return self._static(path[len('/static/'):], head_only=(method == 'HEAD'))
     if path == '/mcp' and method != 'POST':
@@ -3859,9 +3903,9 @@ class LyraHTTPServer(ThreadingHTTPServer):
   allow_reuse_address = True
   request_queue_size = 128          # Task #329 N9: a reconnect burst after a restart fits in the listen backlog
 
-  def __init__(self, app):
+  def __init__(self, app, host=None):
     s = app.settings
-    host = s.bind
+    host = host or s.bind
     self.address_family = socket.AF_INET6 if ':' in host else socket.AF_INET
     super().__init__((host, s.port), Handler)
     self.app = app

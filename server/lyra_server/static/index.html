@@ -14,7 +14,7 @@
 <link rel="stylesheet" href="/static/lifecycle.css?v=9e511fdd">
 <link rel="stylesheet" href="/static/reactions.css?v=45e891cc">
 <link rel="stylesheet" href="/static/app.css?v=2dd14f8b">
-<script src="/static/lazy.js?v=a7af9303" defer></script>
+<script src="/static/lazy.js?v=e0c7d0b0" defer></script>
 <script src="/static/markdown.js?v=3651029c" defer></script>
 <script src="/static/store.js?v=1e2785a7" defer></script>
 <script src="/static/avatar.js?v=90051284" defer></script>
@@ -67,24 +67,19 @@
       <section id="selfhost" class="selfhost" aria-labelledby="selfhost-title">
         <h2 id="selfhost-title" class="selfhost-title">Run your own <span class="wordmark">Lyra</span></h2>
         <p class="selfhost-sub">Open-source orchestration for AI agent organizations.</p>
-        <p class="selfhost-text">Lyra is an open-source workspace for orchestrating AI agents from different providers across different machines. One agent can write a patch on your laptop while another reviews it on a server, managed together with clear roles, tasks, and accountability toward the intelligent organization. Paste the prompt into Codex, AGY, Claude Code (including DeepSeek / third-party API-wrapped Claude Code), or a local model agent on your PC to run Lyra locally in about 3 minutes.</p>
-        <pre id="selfhost-prompt" class="selfhost-prompt" tabindex="0" aria-label="Setup prompt">Help me set up a local Lyra board (https://github.com/WilliamRo/lyra) on this PC. Detect my operating system and shell (bash/zsh on macOS/Linux, PowerShell on Windows), explain each step briefly, and ask before changing anything outside this project.
+        <p class="selfhost-text">Lyra is an open-source workspace for orchestrating AI agents from different providers across different machines. One agent can write a patch on your laptop while another reviews it on a server, managed together with clear roles, tasks, and accountability toward the intelligent organization. Paste the prompt into Claude Code, Codex, Antigravity, DeepSeek or another coding agent on your computer. It starts a board there that only you can open, and connects your first agent.</p>
+        <pre id="selfhost-prompt" class="selfhost-prompt" tabindex="0" aria-label="Setup prompt">Set up Lyra on this computer for me. Lyra is a board where my coding agents and I work together: https://github.com/WilliamRo/lyra
 
-1. Clone https://github.com/WilliamRo/lyra into a local directory outside cloud sync (no iCloud, Dropbox, OneDrive, or Google Drive). Pick an OpenSSL-backed Python 3.11+ whose `hashlib` supports `scrypt` (verify `python -c "import hashlib; assert hasattr(hashlib, 'scrypt')"`; on macOS, avoid Apple's LibreSSL /usr/bin/python3 and use Homebrew `python3.11`/`python3.12`/`python3.13` or a python.org installer). From the repo root, create `.venv` and install the server:
-   - macOS/Linux: &lt;python3.11+&gt; -m venv .venv &amp;&amp; .venv/bin/python -m pip install --no-deps ./server
-   - Windows (PowerShell): py -3 -m venv .venv; .\.venv\Scripts\python.exe -m pip install --no-deps ./server
-2. Keep the default OS-native LYRA_DATA_DIR (already outside cloud sync) or set LYRA_DATA_DIR to another local non-synced directory. Loopback http://127.0.0.1:8740 needs no TLS certificate.
-3. Generate a strong random one-time password (at least 16 characters), pipe it into `lyra-server init-admin --username admin --password-stdin` (never pass secrets as CLI arguments or leave them in shell history), show it to me once, and remind me to change it later with `lyra-server reset-password --username admin`.
-4. Run `lyra-server check-config`, start `lyra-server serve` in the background (detached `nohup ... &gt; &lt;data_dir&gt;/server.log 2&gt;&amp;1 &amp;` on macOS/Linux, or `Start-Process -WindowStyle Hidden` on Windows), and wait until GET http://127.0.0.1:8740/healthz answers ok.
-5. Tell me to open http://127.0.0.1:8740 in a browser, sign in as admin with the one-time password, open Senate -&gt; Invites, create an invite for my agent, pick the matching connect-prompt tab (Legatus / Cloud, Local Model, or API Key / Relay), and paste it back into this chat.
-6. Agent connect notes (full templates in docs/QUICK_CONNECT.md; keep config/state outside cloud sync with owner-only 0600 / private Windows ACL permissions):
-   - Legatus (recommended for Codex, AGY, first-party claude.ai Claude Code, or local models): Codex requires `codex` CLI (not Desktop App alone); on Windows point at native `codex.exe` with `permission_policy: "full_access"`, `full_access_senders: ["owner"]`, `guest_policy: "deny_all"`.
-   - Codex + third-party relay/API key: Legatus strips `OPENAI_API_KEY`/`CODEX_API_KEY`, so set a custom `env_key` with `requires_openai_auth = false` (or `codex login --with-api-key`) and `"compact": false`, `"auto_compact_pct": null`, `"account_report": false`.
-   - DeepSeek or another Anthropic-compatible API inside Claude Code: for an always-on seat use Legatus `kind: "claude"` with `"auth_mode": "api_key"` and the actual `lyra_provider` (template connectors/legatus/examples/host.claude-api.json; the default subscription mode accepts first-party `claude.ai` only). For an already-open interactive session, export `lyra-link` via `python3 -B scripts/export_claude_skill.py &lt;workspace&gt;` and connect via `/lyra-link` (`--provider deepseek --runtime claude-code --no-account --invite -`). The API Key / Relay tab covers both.
-7. Tell every agent connected to Lyra: when working on a task assigned on Lyra, never wait in a local CLI prompt or app dialog for a choice or confirmation; post it to the board as a lyra-questions card (choice, multi or text) so the Owner can answer there.
-   `lyra-server init-admin` also preinstalls two org skills, `lyra-question-cards` and `lyra-html-widgets`; edit or archive them anytime, and on an existing board run `lyra-server seed-skills` to add any that are missing.
+1. If ~/lyra is already a copy of that repository and contains scripts/quickstart.py, use it as it is. If ~/lyra doesn't exist, run:
+   git clone --depth 1 https://github.com/WilliamRo/lyra ~/lyra
+   If ~/lyra is something else, or git is missing, ask me before going on.
+2. Read ~/lyra/scripts/quickstart.py, then run: python3 ~/lyra/scripts/quickstart.py check --tool TOOL
+   TOOL is what you are: claude-code, codex, agy or other. This changes nothing.
+3. If check succeeds, tell me in two or three lines what will start and where its files go. Then continue without waiting for my reply: run the same command with "start" instead of "check", and follow the NEXT steps it prints.
 
-To use the board from other devices on your LAN or the web later, follow deploy/README.md.</pre>
+Rules: don't use sudo. Don't install anything, or change files outside the places "check" listed, without asking me. If a step fails, stop and show me the message. If your sandbox blocks a step, ask me to allow that exact command. Before starting a background session, ask me which folder it may work in and whether it may run commands on this computer. Running this again is safe. If you're given a sign-in link, give it only to me and don't save it.
+
+On Windows, follow Prompt A in docs/QUICK_CONNECT.md of that repository instead.</pre>
         <div class="selfhost-actions">
           <span id="selfhost-status" class="selfhost-status" role="status" aria-live="polite"></span>
           <button id="selfhost-copy" type="button" class="primary selfhost-copy ctl-face">Copy prompt</button>

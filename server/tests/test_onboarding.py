@@ -68,7 +68,9 @@ class OnboardingDriftTests(unittest.TestCase):
     m_doc = re.search(r'### Prompt A .*?\n\n.*?```text\n(.*?)\n```', quick_connect, re.S)
     self.assertIsNotNone(m_doc)
     prompt_a = m_doc.group(1).strip()
-    self.assertEqual(login_prompt, prompt_a, 'Login #selfhost-prompt and QUICK_CONNECT Prompt A must match verbatim')
+    m_quick = re.search(r'### Quick Start.*?```text\n(.*?)\n```', quick_connect, re.S)
+    self.assertIsNotNone(m_quick)
+    self.assertEqual(login_prompt, m_quick.group(1).strip(), 'Login #selfhost-prompt and the QUICK_CONNECT Quick Start prompt must match verbatim')
 
     node = shutil.which('node')
     js_path = SERVER_DIR / 'lyra_server' / 'static' / 'connect-prompt.js'
@@ -143,14 +145,13 @@ class OnboardingDriftTests(unittest.TestCase):
       'scripts/export_claude_skill.py', '--provider deepseek --runtime claude-code --no-account --invite -',
       'API Key / Relay',
     ):
-      self.assertIn(token, login_prompt)
-      self.assertIn(token, quick_connect)
+      self.assertIn(token, prompt_a)
 
     # Claude Code with an API key can run under Legatus (auth_mode api_key); no copy may say otherwise (#17096).
-    for name, text in (('login prompt', login_prompt), ('QUICK_CONNECT', quick_connect), ('README', readme),
+    for name, text in (('Prompt A', prompt_a), ('QUICK_CONNECT', quick_connect), ('README', readme),
                        ('connect-prompt legatus', prompts['legatus']), ('connect-prompt relay', prompts['relay'])):
       self.assertNotRegex(text, r'(?i)(?:do not|cannot|can\'t) use Legatus', name)
-    for name, text in (('login prompt', login_prompt), ('QUICK_CONNECT', quick_connect), ('README', readme),
+    for name, text in (('Prompt A', prompt_a), ('QUICK_CONNECT', quick_connect), ('README', readme),
                        ('connect-prompt relay', prompts['relay'])):
       self.assertIn('"auth_mode": "api_key"', text, name)
       self.assertIn('host.claude-api.json', text, name)

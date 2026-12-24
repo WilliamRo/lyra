@@ -39,7 +39,8 @@ function showLoginState(state, fromAddress = false, push = false) {
     if (push) history.pushState(null, '', url);
     else history.replaceState(null, '', url);
   }
-  $('login-sub').textContent = loginStates[state][0];
+  $('login-sub').textContent = loginStates[state][0] + (owner && /^(127\.0\.0\.1|\[::1\]|(lyra\.)?localhost)$/.test(location.hostname)
+    ? ' Set up with Quick Start? Ask your agent to run its “open” command.' : '');
   $('login-submit').textContent = loginStates[state][1];
   $('login-submit').disabled = false;
   $('login-error').hidden = $('login-notice').hidden = true;

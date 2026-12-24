@@ -612,6 +612,10 @@ class Settings:
       out.add(f'{self.scheme}://{host}:{self.port}')
     return out
 
+  def this_computer_only(self):
+    """No other computer can reach this board: loopback bind, no public address, no proxy in front (Task #462)."""
+    return is_loopback(self.bind) and not (self.public_url or '').strip() and not self.trust_proxy_headers
+
   def secure_cookies(self):
     if self.cookie_secure != 'auto':
       return _bool(self.cookie_secure)

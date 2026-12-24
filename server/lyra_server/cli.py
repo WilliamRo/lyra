@@ -4,14 +4,17 @@
 # =============================================================================
 
 import argparse
+import errno
 import getpass
 import json
 import logging
+import os
 import signal
 import sys
 import threading
 
-from . import __version__, backup as backup_mod, config
+from . import __version__, backup as backup_mod, config, datalock
+from .db import SCHEMA_VERSION
 
 
 def _password(args):
@@ -45,27 +48,50 @@ def cmd_serve(args):
   logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
                       format='%(asctime)s %(levelname)s %(name)s %(message)s')
   s = _settings(args)
+  code = datalock.code()                 # of what was just loaded, not of what an update puts there later
+  lock = datalock.take(s.data_path)      # before the database opens: a second server must not migrate it
   app = Lyra(s)
   if not app.admin_exists():
     print('warning: no administrator yet; run `lyra-server init-admin`', file=sys.stderr)
-  httpd = LyraHTTPServer(app)
+  try:
+    httpd = LyraHTTPServer(app)
+  except OSError as exc:
+    app.db.close()
+    raise RuntimeError(f'port {s.port} on {s.bind} is already in use' if exc.errno == errno.EADDRINUSE else
+                       f'cannot listen on {s.bind}:{s.port}: {exc.strerror or exc}') from None
+  # *.localhost also resolves to ::1, and browsers try that first. Listening there too means no other program can answer
+  # for lyra.localhost while the board runs.
+  twin = None
+  if args.localhost and s.bind == '127.0.0.1':
+    try:
+      twin = LyraHTTPServer(app, '::1')
+    except OSError:
+      pass                               # no IPv6, or taken: the holder record says so, and links use 127.0.0.1
+  datalock.describe(lock, pid=os.getpid(), port=s.port, local=s.this_computer_only(), localhost=twin is not None,
+                    version=__version__, schema=SCHEMA_VERSION, code=code)
   app.start()
   stop = threading.Event()
 
   def _term(*_a):
     if not stop.is_set():
       stop.set()
-      threading.Thread(target=httpd.shutdown, daemon=True).start()
+      for one in filter(None, (httpd, twin)):
+        threading.Thread(target=one.shutdown, daemon=True).start()
   signal.signal(signal.SIGTERM, _term)
   signal.signal(signal.SIGINT, _term)
   where = f'{s.scheme}://{s.bind}:{s.port}'
   print(f'lyra-server {__version__} listening on {where} (data {s.data_path})', flush=True)
+  if twin:
+    threading.Thread(target=twin.serve_forever, kwargs={'poll_interval': 0.5}, daemon=True).start()
   try:
     httpd.serve_forever(poll_interval=0.5)
   finally:
     app.stop()
     httpd.server_close()
+    if twin:
+      twin.server_close()
     app.db.close()
+    lock.close()
   return 0
 
 
@@ -98,6 +124,23 @@ def cmd_reset_password(args):
   s = _settings(args)
   app = Lyra(s)
   _print(app.reset_password(args.username, _password(args)))
+  return 0
+
+
+def cmd_signin_link(args):
+  from .core import Lyra
+  s = _settings(args)
+  who = datalock.holder(s.data_path) or {}
+  if who.get('local') is False:
+    raise RuntimeError('the running board has a public address or a proxy, so sign-in links are off; sign in with the password')
+  if who.get('schema', SCHEMA_VERSION) != SCHEMA_VERSION:       # opening the database would upgrade it under the running server
+    raise RuntimeError('the running board is another version of Lyra; restart it first')
+  app = Lyra(s)
+  try:
+    out = app.new_signin_link(args.conversation, setup=args.setup)
+  finally:
+    app.db.close()
+  _print({'url': f"{s.scheme}://127.0.0.1:{s.port}/start#{out['token']}", 'expires_in': out['expires_in']})
   return 0
 
 
@@ -145,6 +188,7 @@ def build_parser():
 
   sp = add('serve', cmd_serve, 'run the server')
   sp.add_argument('-v', '--verbose', action='store_true')
+  sp.add_argument('--localhost', action='store_true', help='with a 127.0.0.1 bind, listen on ::1 too, for http://lyra.localhost')
   add('check-config', cmd_check, 'validate settings and print a summary')
   for name, fn, help_ in (('init-admin', cmd_init_admin, 'create the administrator'),
                           ('reset-password', cmd_reset_password, 'set a new admin password')):
@@ -154,6 +198,9 @@ def build_parser():
     if name == 'init-admin':
       sp.add_argument('--display-name')
       sp.add_argument('--no-starter-skills', action='store_true', help='skip the default organization skills')
+  sp = add('sign-in-link', cmd_signin_link, 'print a one-time link that signs the Owner in on this computer')
+  sp.add_argument('--conversation', type=int, help='chat to show first')
+  sp.add_argument('--setup', action='store_true', help=argparse.SUPPRESS)      # scripts/quickstart.py, for itself
   add('seed-skills', cmd_seed_skills, 'install missing starter organization skills')
   sp = add('backup', cmd_backup, 'online backup with rotation')
   sp.add_argument('--out', help='explicit target file; outside the backups folder it gets its own complete set of files')

@@ -71,7 +71,7 @@
     "senate-panel.js": "5f43c526",
     "senate.css": "eca3cfdb",
     "senate.js": "e8a7d320",
-    "signin-prompt.js": "6d920809",
+    "signin-prompt.js": "c950802c",
     "skills.css": "bf0d6ab8",
     "skills.js": "beca2b15",
     "spend.css": "24fc665b",

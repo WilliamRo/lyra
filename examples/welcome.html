@@ -1,0 +1,279 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+:root{--night:#191514;--night-2:#2a2322;--star:#facc15;--star-dim:#c99a1b;--ink:#f6efe4;--ink-2:#c3b8ac;
+  --display:"KaTeX_Main","Iowan Old Style",Georgia,serif}
+body{container-type:inline-size}
+button{font:inherit}
+.w{display:flex;flex-direction:column}
+h2{font-size:.95rem;font-weight:600;margin:0;line-height:1.3}
+p{margin:0}
+[hidden]{display:none!important}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+
+/* --- the sky: the Lyra constellation, and the game played on it --- */
+.sky{position:relative;overflow:hidden;color:var(--ink);display:flex;flex-direction:column;
+  background:radial-gradient(120% 100% at 24% 0,var(--night-2),var(--night) 62%)}
+.lyre{position:relative;width:min(80%,420px);aspect-ratio:100/61;margin:.35rem auto 0;flex:none}
+.lyre svg{position:absolute;inset:0;width:100%;height:100%}
+.lyre line{stroke:var(--ink);stroke-opacity:.26;stroke-width:1;vector-effect:non-scaling-stroke}
+.dust i{position:absolute;width:2px;height:2px;border-radius:50%;background:var(--ink);opacity:.34}
+.star{position:absolute;width:48px;height:48px;margin:-24px 0 0 -24px;border:0;padding:0;background:none;color:inherit;border-radius:50%;cursor:default}
+.star b{position:absolute;left:50%;top:50%;width:var(--d);height:var(--d);margin:calc(var(--d)/-2) 0 0 calc(var(--d)/-2);border-radius:50%;background:var(--star);
+  box-shadow:0 0 0 0 rgba(250,204,21,0);transition:transform .16s ease-out,box-shadow .16s ease-out,background .16s}
+.star span{position:absolute;left:50%;top:calc(50% + var(--d)/2 + 7px);transform:translateX(-50%);font-size:.72rem;line-height:1;color:var(--ink-2);white-space:nowrap;transition:color .16s}
+.star.up span{top:auto;bottom:calc(50% + var(--d)/2 + 7px)}
+.playing .star{cursor:pointer}
+.star.lit b{transform:scale(1.4);background:#fff3b8;box-shadow:0 0 0 7px rgba(250,204,21,.24),0 0 26px 8px rgba(250,204,21,.5)}
+.star.lit span{color:#fff}
+.star.miss b{background:none;box-shadow:inset 0 0 0 2px var(--ink)}
+.star:focus-visible{outline:2px solid var(--star);outline-offset:-3px}
+.cue{display:flex;align-items:center;gap:.6rem;padding:0 .9rem .8rem}
+.cue div{flex:1;min-width:0}
+.cue h2{font-family:var(--display);font-size:1.3rem;font-weight:400;line-height:1.15}
+.cue p{color:var(--ink-2);font-size:.86rem;line-height:1.35;min-height:1.35em}
+.go,.snd{min-height:34px;border-radius:9px;border:1px solid transparent;font-size:.86rem;font-weight:600;cursor:pointer;position:relative;white-space:nowrap}
+.go{background:var(--star);color:#231b06;padding:0 1rem}
+.go:hover{background:#ffd93b}
+.snd{background:none;color:var(--ink-2);border-color:rgba(246,239,228,.26);width:38px;padding:0;display:inline-grid;place-items:center}
+.snd:hover{color:var(--ink);border-color:rgba(246,239,228,.5)}
+.go::after,.snd::after,.t::after{content:"";position:absolute;inset:-6px 0}.snd::after{inset:-6px -4px}
+.go:focus-visible,.snd:focus-visible{outline:2px solid var(--star);outline-offset:2px}
+.go[aria-disabled=true]{background:rgba(246,239,228,.14);color:var(--ink-2);cursor:default}
+@container (min-width:600px){
+  .sky{flex-direction:row;align-items:center}
+  .sky .lyre{order:2;width:58%;margin:0}
+  .sky .cue{width:42%;flex-wrap:wrap;padding:1.1rem 0 1.1rem 1.35rem}
+  .sky .cue div{flex:1 0 100%}
+  .sky .cue h2{font-size:1.7rem;margin-bottom:.25rem}
+  .sky .cue p{font-size:.92rem;min-height:2.7em}
+}
+
+/* --- the two useful starts --- */
+.row{display:grid;gap:.4rem;padding:.65rem .9rem .75rem;border-top:1px solid var(--lw-line)}
+.sky + .row,.row[hidden] + .row{border-top:0}
+.field{display:flex;gap:.5rem}
+.field label{flex:1;min-width:0;display:flex;padding:6px 0;margin:-6px 0;cursor:text}
+.field input{flex:1;min-width:0;width:100%;min-height:34px;font-size:.9rem;padding:0 .7rem;border-radius:9px;border:1px solid var(--lw-line-strong);background:var(--lw-bg);color:var(--lw-text)}
+.field input::placeholder{color:var(--lw-muted);opacity:1}
+.tools{display:flex;flex-wrap:wrap;gap:.75rem .4rem}
+.t{position:relative;min-height:34px;padding:0 .58rem;border-radius:9px;border:1px solid var(--lw-line-strong);background:var(--lw-raised);color:var(--lw-text);font-size:.84rem;font-weight:500;cursor:pointer}
+.t:hover{background:color-mix(in srgb,var(--lw-text) 6%,var(--lw-raised))}
+.t[aria-expanded="true"]{border-color:var(--lw-accent);color:var(--lw-accent)}
+.lw-btn{min-height:34px!important;border-radius:9px;position:relative}
+.lw-btn::after{content:"";position:absolute;inset:-6px 0}
+.lw-btn[aria-disabled=true]{opacity:.6;cursor:default}.field input[aria-disabled=true]{color:var(--lw-muted)}
+.say{font-size:.86rem;line-height:1.45;color:var(--lw-muted)}
+.say b{color:var(--lw-text);font-weight:600}
+.copy{display:flex;gap:.6rem;align-items:center;border:1px solid var(--lw-line-strong);border-radius:9px;padding:.5rem .5rem .5rem .7rem;background:var(--lw-bg)}
+.copy output{flex:1;min-width:0;font-size:.84rem;line-height:1.45;overflow-wrap:anywhere;user-select:all}
+.done{display:flex;align-items:center;gap:.6rem;font-size:.9rem;line-height:1.4}
+.done span{flex:1;min-width:0;overflow-wrap:anywhere}
+.done svg{flex:none;color:var(--lw-ok)}
+.copy code{font:.8rem/1.5 ui-monospace,Menlo,Consolas,monospace}.copy code span{white-space:nowrap}
+.stack{display:grid;gap:.55rem}.stack p:empty,#pnote:empty{display:none}#pnote:not(.sr){margin-top:.45rem}
+.here{list-style:none;margin:0;padding:0;display:grid;gap:.35rem}
+@container (min-width:600px){
+  .row{grid-template-columns:7.4rem minmax(0,1fr);align-items:start;padding:.8rem 1.35rem;column-gap:.75rem}
+  .row h2{line-height:34px}
+}
+
+/* --- Full View: room to breathe; on phones this is where people play --- */
+[data-m="expanded"] .w{max-width:920px;margin:0 auto}
+[data-m="expanded"] .lyre{width:min(100%,560px)}
+@container (max-width:599.9px){
+  [data-m="expanded"] .cue{padding:.4rem 1rem 1.1rem}
+  [data-m="expanded"] .cue h2{font-size:1.6rem}
+  [data-m="expanded"] .cue p{font-size:.95rem;min-height:2.7em}
+  [data-m="expanded"] .row{padding:1.1rem 1rem;gap:.6rem}
+}
+@media (prefers-reduced-motion:reduce){.star b,.star span{transition:none}.star.lit b{transform:none}}
+</style>
+
+<!-- Quick Start fills in where its script is (data-run) and any options of this board (data-more). -->
+<div class="w" id="w" data-run="python3 ~/lyra/scripts/quickstart.py" data-more="">
+  <section class="sky" id="sky" aria-label="Echo, a memory game">
+    <div class="lyre" id="lyre"><div class="dust" id="dust" aria-hidden="true"></div><svg viewBox="0 0 100 61" preserveAspectRatio="none" aria-hidden="true" id="lines"></svg></div>
+    <div class="cue">
+      <div><h2>Echo</h2><p id="cue" aria-live="polite"></p></div>
+      <button type="button" class="go" id="go">Play</button>
+      <button type="button" class="snd" id="snd" aria-pressed="true"></button>
+    </div>
+  </section>
+
+  <section class="row" id="project"><h2 id="ph">Start a project</h2><div><div id="pbox"></div><p id="pnote" role="status"></p></div></section>
+  <section class="row" id="agent"><h2 id="ah">Add an agent</h2><div class="stack"><div class="stack" id="abox"></div><p class="say" id="anote" role="status"></p></div></section>
+</div>
+
+<script>
+'use strict';
+const L = window.LyraWidget, $ = (id) => document.getElementById(id);
+const el = (tag, attrs, ...kids) => {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k.startsWith('on')) n.addEventListener(k.slice(2), v); else if (v === true) n.setAttribute(k, ''); else if (v !== null && v !== false) n.setAttribute(k, v);
+  }
+  n.append(...kids.filter((x) => x !== null && x !== undefined)); return n;
+};
+
+// === The sky ==========================================================================================================
+// Real positions (right ascension and declination, J2000), east to the left, turned a quarter so the lyre lies on its side.
+const STARS = [
+  { name: 'Epsilon', ra: 281.08, dec: 39.67, size: 8, note: 293.66 },
+  { name: 'Vega', ra: 279.23, dec: 38.78, size: 16, note: 329.63, up: true },
+  { name: 'Zeta', ra: 281.19, dec: 37.6, size: 8, note: 392, up: true },
+  { name: 'Delta', ra: 283.63, dec: 36.9, size: 8, note: 440 },
+  { name: 'Sheliak', ra: 282.52, dec: 33.36, size: 10, note: 493.88, up: true },
+  { name: 'Sulafat', ra: 284.74, dec: 32.69, size: 11, note: 587.33 }];
+const LINES = [[1, 0], [0, 2], [1, 2], [2, 3], [3, 5], [5, 4], [4, 2]];
+for (const s of STARS) {
+  const x = 36.18 - s.dec, y = (s.ra - 281.98) * .81;
+  s.x = 50 + x * 11.6; s.y = 30.5 + y * 9.4;
+}
+for (const [a, b] of LINES) {
+  const l = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+  for (const [k, v] of [['x1', STARS[a].x], ['y1', STARS[a].y], ['x2', STARS[b].x], ['y2', STARS[b].y]]) l.setAttribute(k, v.toFixed(2));
+  $('lines').append(l);
+}
+[[6, 78], [18, 12], [30, 82], [37, 12], [47, 26], [56, 88], [60, 40], [68, 14], [76, 70], [84, 22], [93, 44], [90, 60], [12, 50], [52, 62]].forEach(([x, y]) => $('dust').append(el('i', { style: `left:${x}%;top:${y}%` })));
+STARS.forEach((s, i) => {
+  s.el = el('button', { type: 'button', class: 'star' + (s.up ? ' up' : ''), style: `left:${s.x}%;top:${s.y / .61}%;--d:${s.size}px`, tabindex: '-1', 'aria-label': s.name }, el('b'), el('span', { 'aria-hidden': 'true' }, s.name));
+  s.el.addEventListener('pointerdown', (e) => { if (e.button === 0) tap(i); });
+  s.el.addEventListener('click', (e) => { if (e.detail === 0) tap(i); });          // keyboard and screen readers
+  $('lyre').append(s.el);
+});
+
+let audio = null, sound = true, tune = [], at = -1, best = 0, run = 0;
+function pluck(freq, soft) {
+  if (!sound) return;
+  try {
+    audio = audio || new AudioContext(); audio.resume();
+    const t = audio.currentTime, out = audio.createGain(), cut = audio.createBiquadFilter();
+    cut.type = 'lowpass'; cut.frequency.setValueAtTime(freq * 7, t); cut.frequency.exponentialRampToValueAtTime(freq * 1.6, t + .7);
+    out.gain.setValueAtTime(0, t); out.gain.linearRampToValueAtTime(soft ? .08 : .15, t + .006); out.gain.exponentialRampToValueAtTime(.0008, t + 1.3);
+    for (const [k, g] of [[1, 1], [2, .35], [3, .12]]) {
+      const o = audio.createOscillator(), v = audio.createGain();
+      o.type = 'triangle'; o.frequency.value = freq * k; v.gain.value = g; o.connect(v).connect(cut); o.start(t); o.stop(t + 1.35);
+    }
+    cut.connect(out).connect(audio.destination);
+  } catch (e) { /* no sound here; the lights carry the game */ }
+}
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const cue = (text) => { $('cue').textContent = text; };
+function light(i, ms) { const s = STARS[i]; clearTimeout(s.off); s.el.classList.add('lit'); s.off = setTimeout(() => s.el.classList.remove('lit'), ms); }
+function playable(on) { $('lyre').classList.toggle('playing', on); STARS.forEach((s) => { s.el.tabIndex = on ? 0 : -1; }); }
+let busy = false;                                                 // aria-disabled, not disabled: a disabled button drops keyboard focus
+function off(on) { busy = on; $('go').setAttribute('aria-disabled', String(on)); }
+async function lead() {
+  const mine = run, step = Math.max(330, 620 - tune.length * 28);
+  at = -1; playable(false); off(true); $('go').textContent = 'Listen';
+  let last = tune.at(-1), next;
+  do next = Math.floor(Math.random() * STARS.length); while (next === last);
+  tune.push(next);
+  cue(tune.length < 4 ? 'Watch and listen.' : `${tune.length} notes. Watch and listen.`);
+  await wait(700);
+  for (const i of tune) { if (mine !== run) return; light(i, step * .7); pluck(STARS[i].note); await wait(step); }
+  if (mine !== run) return;
+  at = 0; playable(true); $('go').textContent = 'Your turn'; if ($('go').matches(':focus-visible')) STARS[0].el.focus({ preventScroll: true }); cue(`Play it back: ${tune.length} notes.`);
+}
+function tap(i) {
+  if (at < 0) { if (busy) return; light(i, 260); pluck(STARS[i].note, true); return; }     // between games the lyre is just a lyre
+  light(i, 240); pluck(STARS[i].note);
+  if (i !== tune[at]) {
+    const want = STARS[tune[at]], got = tune.length - 1; at = -1; run++; playable(false);
+    want.el.classList.add('miss'); setTimeout(() => want.el.classList.remove('miss'), 1600);
+    best = Math.max(best, got > 2 ? got : 0);
+    cue(`It was ${want.name}. ` + (got > 2 ? `You held ${got} notes${got >= best ? '' : `, best ${best}`}.` : 'Have another go.'));
+    off(false); $('go').textContent = 'Play again'; if (document.activeElement === document.body || document.activeElement.classList.contains('star')) $('go').focus({ preventScroll: true }); return;
+  }
+  if (++at === tune.length) { at = -1; playable(false); $('go').textContent = 'Listen'; cue(['Yes!', 'Lovely.', 'That’s it.', 'Well heard.'][tune.length % 4]); setTimeout(lead, 750); }
+}
+$('go').addEventListener('click', () => { if (busy) return; run++; tune = []; tune.push(Math.floor(Math.random() * 6)); let b; do b = Math.floor(Math.random() * 6); while (b === tune[0]); tune.push(b); lead(); });
+function showSound() {
+  $('snd').setAttribute('aria-pressed', String(sound)); $('snd').setAttribute('aria-label', 'Sound'); $('snd').title = sound ? 'Sound is on' : 'Sound is off';
+  $('snd').innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5H4z"/>' + (sound ? '<path d="M15.5 9a4.2 4.2 0 010 6M18 6.5a7.8 7.8 0 010 11"/>' : '<path d="M16 9.5l5 5M21 9.5l-5 5"/>') + '</svg>';
+}
+$('snd').addEventListener('click', () => { sound = !sound; showSound(); });
+showSound(); cue('Lila plays a few notes. You play them back.');
+
+// === Start a project ==================================================================================================
+// Shown unless the user said that Lila may not run commands: without them she can't set one up.
+const command = (what) => `${$('w').dataset.run} ${what}${$('w').dataset.more}`;
+let pub = {}, sent = 0, slow = 0, failed = '', tool = null, copied = false;
+const tick = () => { const s = el('span'); s.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>'; return s.firstChild; };
+// A repaint must not take the keyboard away: the control with the same data-k gets it back, or the one that took its place.
+function repaint(box, kids) {
+  const had = box.contains(document.activeElement) && document.activeElement.closest('[data-k]')?.dataset.k;
+  box.replaceChildren(...kids);
+  if (had) (box.querySelector(`[data-k="${had}"]`) || box.querySelector('button') || box.querySelector('[tabindex]'))?.focus({ preventScroll: true });
+}
+// The two notes are live regions that are always there; only their words change, so screen readers say them.
+function note(id, text, quiet) { const n = $(id); n.className = quiet ? 'sr' : 'say'; if (n.textContent !== text) n.textContent = text; }
+const input = el('input', { type: 'text', maxlength: '200', placeholder: 'What are you working on?', 'aria-labelledby': 'ph', 'data-k': 'about', autocomplete: 'off', enterkeyhint: 'go',
+  onkeydown: (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); start(); } } });
+const go = el('button', { type: 'button', class: 'lw-btn solid', 'data-k': 'go', onclick: start }, 'Start');      // no <form>: the sandbox blocks them
+const field = el('div', { class: 'field' }, el('label', {}, input), go);
+function paintProject() {
+  const p = pub.project, waiting = !!sent;
+  $('project').hidden = pub.projects === false && !p;
+  if (p) {
+    // An agent wrote this: show what fits, and never "undefined" for what doesn't.
+    const name = (typeof p.name === 'string' && p.name.trim()) || 'Your project', n = Number.isInteger(p.tasks) && p.tasks > 0 ? p.tasks : 0,
+      rest = n ? ` is ready, with ${n} first ${n === 1 ? 'task' : 'tasks'}.` : ' is ready.';
+    repaint($('pbox'), [el('div', { class: 'done' }, tick(), el('span', { tabindex: '-1', 'data-k': 'line' }, el('b', {}, name), rest),
+      L.open && p.message_id ? el('button', { type: 'button', class: 'lw-btn', 'data-k': 'open', onclick: () => L.open({ message: p.message_id }) }, 'Open') : null)]);
+    note('pnote', name + rest, true);
+    return;
+  }
+  // Read-only and aria-disabled, never disabled: a disabled control drops the keyboard focus it has.
+  input.readOnly = waiting; go.textContent = waiting ? 'Setting up' : 'Start';
+  for (const n of [input, go]) n.setAttribute('aria-disabled', String(waiting));
+  if (field.parentNode !== $('pbox')) $('pbox').replaceChildren(field);
+  if (failed || slow) note('pnote', failed || 'This can take a few minutes. If nothing happens, look at the session you set Lyra up with. It may be waiting for your OK, or closed.');
+  else note('pnote', waiting ? 'Lila is setting up your project.' : '', true);
+}
+async function start() {
+  if (sent) return;
+  const about = input.value.trim();
+  if (!about) { input.focus(); return; }
+  sent = 1; slow = 0; failed = ''; paintProject();
+  // The card isn't told whether Lila is at work, has said no, or is away. So it stops waiting, says only what is true either way, and lets people
+  // change their text. Pressing Start while she still has the first request sends nothing: the board says so.
+  const t = setTimeout(() => { if (sent && !pub.project) { sent = 0; slow = 1; paintProject(); } }, 25000);
+  try { await L.act('start_project', { about, command: command('project') + ' --name NAME --task TITLE --task TITLE' }); } catch (e) { clearTimeout(t); sent = 0; failed = (e && e.message) || 'That didn’t reach Lila. Try again.'; paintProject(); }
+}
+
+// === Add an agent =====================================================================================================
+const TOOLS = [['claude-code', 'Claude Code'], ['codex', 'Codex'], ['agy', 'Antigravity'], ['other', 'Other tool'], ['person', 'A person']];
+const prompt = (t) => `Connect yourself to my Lyra board. Run: ${command('add')} --tool ${t}. Then follow what it prints.`;
+function paintAgent() {
+  const kids = [], here = pub.agents || [];
+  if (here.length) kids.push(el('ul', { class: 'here' }, ...here.map((a) => el('li', { class: 'done' }, tick(), el('span', {}, el('b', {}, '@' + a.handle), ' has a place on your board.')))));
+  kids.push(el('div', { class: 'tools', role: 'group', 'aria-labelledby': 'ah' }, ...TOOLS.map(([k, name]) => el('button', { type: 'button', class: 't', 'data-t': k, 'data-k': k, 'aria-expanded': String(tool === k), onclick: () => { tool = tool === k ? null : k; copied = false; paintAgent(); } }, name))));
+  let say = '';
+  if (tool === 'person') say = 'Right now this board answers only on this computer, so nobody else can reach it. When you want company, write to me and I’ll go through the options with you.';
+  else if (tool) {
+    const text = prompt(tool), [head, tail] = text.split(/ --tool \S+\. /), flag = `--tool ${tool}`, at0 = head.indexOf('python3'),
+      out = el('output', { 'aria-live': 'off' }, head.slice(0, at0), el('code', {}, head.slice(at0) + ' ', el('span', {}, flag)), '. ' + tail), into = tool === 'other' ? 'the other tool' : TOOLS.find((x) => x[0] === tool)[1];
+    kids.push(el('div', { class: 'copy' }, out, el('button', { type: 'button', class: 'lw-btn', 'data-k': 'copy', onclick: (e) => { copied = copy(text, out); e.currentTarget.focus({ preventScroll: true }); if (copied) paintAgent(); else note('anote', 'Copying didn’t work here, so the text is selected. Copy it yourself, then paste it into ' + into + '.'); } }, copied ? 'Copied' : 'Copy')));
+    say = `${copied ? 'Now paste it' : 'Paste this'} into ${into} on this computer.`;
+  }
+  repaint($('abox'), kids); note('anote', say);
+}
+function copy(text, out) {
+  const ta = el('textarea', { style: 'position:fixed;opacity:0;top:0', readonly: true }); ta.value = text; document.body.append(ta); ta.select();
+  let ok = false; try { ok = document.execCommand('copy'); } catch (e) { /* select it for them instead */ }
+  ta.remove(); if (!ok) getSelection().selectAllChildren(out); return ok;
+}
+
+// === State ============================================================================================================
+L.onViewport((v) => { document.documentElement.dataset.m = v.mode; });
+let seen = '';
+L.onState((s) => {
+  const now = JSON.stringify((s && s.public) || {});
+  if (now === seen) return;                                     // an unrelated update must not disturb typing
+  seen = now; pub = JSON.parse(now); if (pub.project) sent = slow = 0;
+  paintProject(); paintAgent();
+});
+if (!seen) { paintProject(); paintAgent(); }
+</script>
