@@ -156,6 +156,11 @@
       dlg.close();                                     // the browser gives focus back to the control that opened it
       dlg.remove();
       if (!back.isConnected) copy()?.focus({ preventScroll: true });
+      else if (/^(input|textarea)$/.test(back.localName) && root.getSelection().anchorNode !== back.parentNode) {
+        // Chrome leaves the text cursor where a press in the question put it, and typing would go nowhere: enter the field again.
+        back.blur();
+        back.focus({ preventScroll: true });
+      }
       finish(answer);
     }
 

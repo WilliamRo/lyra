@@ -114,14 +114,14 @@
 
   function openPicker(o) {
     var mine = next(), b = o.anchor;
-    ['keydown', 'pointerdown', 'input', 'blur'].forEach(function (type) { root.addEventListener(type, next, type !== 'blur'); });
+    ['keydown', 'mousedown', 'pointerup', 'input', 'blur'].forEach(function (type) { root.addEventListener(type, next, type !== 'blur'); });
     if (b) b.setAttribute('aria-busy', 'true');
     root.LyraLazy.load('reaction-picker').then(function () {
       if (b) b.removeAttribute('aria-busy');
       if (mine === wanted && o.live()) root.LyraReactionPicker.open(o);
     }, function (err) {
       if (b) b.removeAttribute('aria-busy');
-      if (o.live()) failed(o, err, mine === wanted);
+      if (mine === wanted && o.live()) failed(o, err);
     });
   }
 
@@ -131,7 +131,7 @@
   }
 
   // The picker did not load: say so in that message's footer, with the way on.
-  function failed(o, err, waited) {
+  function failed(o, err) {
     var row = o.row(), box = row && row.querySelector(':scope > .bubble > .msg-foot');
     if (!box) return;
     var old = box.querySelector('.rx-fail'), skew = err && err.code === 'version_skew';
@@ -147,7 +147,7 @@
       openPicker(o);
     });
     box.appendChild(note);
-    if (waited && (!o.anchor || document.activeElement === document.body)) retry.focus({ preventScroll: true });
+    if (!o.anchor || document.activeElement === document.body) retry.focus({ preventScroll: true });
     note.scrollIntoView({ block: 'nearest' });
   }
 

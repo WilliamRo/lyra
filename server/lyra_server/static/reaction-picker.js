@@ -6,6 +6,8 @@
 //       user: whose recent emoji to show; composer: the picker never reaches past its bottom edge
 //       live(): is this still the chat on screen; back(): the control that takes the focus afterwards
 //   LyraReactionPicker.close(focusBack)     the caller closes it when its chat leaves the screen
+//
+// While this file loads, reactions.js counts a mouse press at once and a finger's when it ends: scrolling sends neither event.
 (function (root) {
   'use strict';
 

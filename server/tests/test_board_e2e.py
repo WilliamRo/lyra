@@ -15293,7 +15293,7 @@ class WiredBoardTests(unittest.TestCase):
       ariaKeys: $('compose-body').getAttribute('aria-keyshortcuts'),
       qsKbdHidden: getComputedStyle($('qs-kbd')).display === 'none',
     }))()""")
-    self.assertEqual(dm_mobile['placeholder'], 'Write a message')
+    self.assertEqual(dm_mobile['placeholder'], 'Message, / for commands')
     self.assertNotIn('Ctrl', dm_mobile['placeholder'])
     self.assertNotIn('Cmd', dm_mobile['placeholder'])
     self.assertEqual(dm_mobile['ariaKeys'], 'Control+Enter Meta+Enter')

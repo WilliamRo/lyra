@@ -545,14 +545,27 @@ class Task451E2E(Helpers, unittest.TestCase):
         c.wait_for(OPEN, timeout=6)
         self.key(c, 'Escape', 27)
         c.wait_for(SHUT, timeout=3)
-    # A load that fails late says so, and leaves the keyboard where the person is typing.
-    c.eval('LyraLazy.load = () => new Promise((_, no) => { window.__no = no; }); true')
+    # A load that fails says so to someone who waits. Whoever went on keeps the keyboard and the place they read.
+    last = [self.say(f'Later message {i}. ' + 'Some more words. ' * 20) for i in range(12)][-1]
+    c.wait_for(f"!!document.querySelector({J(self.row(last))})", timeout=8)
+    note = f"!!document.querySelector({J(self.row(mid) + ' .rx-fail')})"
+    top = "document.querySelector('#messages').scrollTop"
+    c.eval("""(() => { const real = LyraLazy.load;
+      LyraLazy.load = (n, ...a) => n === 'reaction-picker' ? new Promise((_, no) => { window.__no = no; }) : real(n, ...a); return true; })()""")
     self.menu(c, mid)
     self.click(c, '#msg-menu .rx-more')
+    c.eval(f'{top} = 1e6; true')
+    c.wait_scroll_settled('#messages')
     self.click(c, '#compose-body')
+    was = c.eval(top)
     c.eval("window.__no(new Error('offline')); true")
-    c.wait_for(f"!!document.querySelector({J(self.row(mid) + ' .rx-fail')})", timeout=3)
+    time.sleep(0.4)
+    self.assertEqual((c.eval(note), c.eval(top)), (False, was))
     self.assertTrue(self.at(c, '#compose-body'))
+    self.menu(c, mid)
+    self.click(c, '#msg-menu .rx-more')
+    c.eval("window.__no(new Error('offline')); true")
+    c.wait_for(note, timeout=3)
     self.clean(c)
 
   def test_what_the_person_does_during_a_slow_load_decides(self):
@@ -623,6 +636,20 @@ class Task451E2E(Helpers, unittest.TestCase):
       self.key(c, 'Enter', 13, text='\r')
       self.assertEqual(c.eval("$('compose-body').value"), 'let me thanks\n', name)
     self.assertEqual(self.given(mid), [])
+    # The chat's search box keeps its Escape to itself; closing the search is going on all the same.
+    c.eval('openThreadSearch(); true')
+    asked(c, lambda: self.click(c, self.add(mid)))
+    self.assertTrue(self.at(c, '#ts-input'), 'the search box kept the focus')
+    self.key(c, 'Escape', 27)
+    self.assertFalse(arrives(c), 'Escape in the search box')
+    # A press counts from its start: the file can arrive while someone is still selecting text or placing the cursor.
+    x, y = self.board_point(c, '#compose-body')
+    press = lambda kind: c.send('Input.dispatchMouseEvent', {'type': kind, 'x': x, 'y': y, 'button': 'left', 'clickCount': 1})
+    asked(c, lambda: self.click(c, self.add(mid)))
+    press('mousePressed')
+    self.assertFalse(arrives(c), 'a press that is still held')
+    press('mouseReleased')
+    self.assertTrue(self.at(c, '#compose-body'))
     # A widget that had the focus all along is no sign of going on.
     c.eval("(() => { const f = document.createElement('iframe'); f.id = 'w'; document.body.append(f); f.focus(); return true; })()")
     asked(c, lambda: self.click(c, self.add(mid)))
@@ -635,6 +662,21 @@ class Task451E2E(Helpers, unittest.TestCase):
     c.eval("LyraLazy.load = () => Promise.reject(new Error('offline')); true")
     more(c)
     c.wait_for(f"document.activeElement === document.querySelector({J(self.row(mid) + ' .rx-fail button')})", timeout=3)
+    self.clean(c)
+
+    # On a phone people scroll a little while they wait. That is no press: the sheet still comes. A tap elsewhere is one.
+    c = self.page(390, 844, touch=True)
+    c.eval(HOLD)
+    for name, want in (('scrolls', True), ('taps', False)):
+      asked(c, lambda: self.tap(c, self.add(mid)))
+      if want:
+        for kind, y in [('touchStart', 330)] + [('touchMove', 330 + 9 * i) for i in range(1, 13)] + [('touchEnd', None)]:
+          c.send('Input.dispatchTouchEvent', {'type': kind, 'touchPoints': [] if y is None else [{'x': 200, 'y': y}]})
+      else:
+        self.tap(c, '#compose-body')
+      self.assertEqual(arrives(c), want, name)
+      if want:
+        c.eval('LyraReactions.closePicker(); true')
     self.clean(c)
 
   def test_a_redrawn_thread_and_a_deep_press_keep_acting_on_the_right_message(self):

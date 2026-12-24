@@ -3597,7 +3597,7 @@ function composerPlaceholder(group, humanDm) {
     const name = peer ? (peer.display_name || peer.handle || 'person') : 'person';
     return mqHideKbdHints.matches ? `Message ${name}` : `Message ${name} (Ctrl+Enter to send)`;
   }
-  if (mqHideKbdHints.matches) return group ? 'Message the chat, @ to mention' : 'Write a message';
+  if (mqHideKbdHints.matches) return group ? 'Message the chat, @ to mention' : S.conv?.id ? 'Message, / for commands' : 'Write a message';
   return group ? 'Message the chat, @ to mention (Ctrl+Enter to send)' : 'Write a message (Ctrl+Enter to send)';
 }
 function syncComposerPlaceholder() {
@@ -9647,6 +9647,7 @@ function dmNoticeGatePass(c) {
   return false;
 }
 $('compose-body').addEventListener('focusin', () => {
+  MOD.lazy.load('quick-refs').catch(() => {});
   if (!DMN.gate || DMN.gate.editing) return;
   DMN.gate.editing = true;
   fitDmLayout();
@@ -12464,7 +12465,7 @@ $('compose-body').addEventListener('input', () => {
   TY.draft = setTimeout(saveDraft, 300);
   if (!TY.frame) TY.frame = requestAnimationFrame(typedFrame);
 });
-// A step, pick or Esc straight after a key acts on the text as it is now (before the Tab handler reads the list).
+// A step, pick or Esc straight after a key acts on the text as it is now.
 window.addEventListener('keydown', (ev) => {
   if (TY.frame && !TY.ime && ev.target === $('compose-body') && ['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(ev.key)) typedFrame();
 }, true);
@@ -12524,7 +12525,8 @@ $('compose-body').addEventListener('keydown', (ev) => {
     if ((ev.key === 'Enter' || ev.key === 'Tab') && !ev.shiftKey) { ev.preventDefault(); pickMention(S.mention.sel); return; }
     if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeMention(); return; }
   }
-  // Task #161: plain Esc exits insert mode on desktop (after @mention closes and outside IME composition).
+  if (ev.key === 'Escape') TY.at = 0;
+  // Plain Esc exits insert mode on desktop (after @mention closes).
   if (ev.key === 'Escape' && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && !isPhoneViewport()) {
     ev.preventDefault();
     ev.currentTarget.blur();

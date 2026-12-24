@@ -41,3 +41,12 @@ html[data-kb="1"] dialog.qs .qs-list { max-height: none; }
 }
 html[data-kb="1"] dialog.qs .qs-foot { padding: .15rem .5rem; }
 html[data-kb="1"] dialog.qs .qs-foot .pager-btn { width: 30px; min-width: 30px; height: 30px; min-height: 30px; }
+
+/* Task #460: the "/" list above the message box is the @mention list's panel with its own columns. */
+.slash-item { gap: .6rem; }
+.slash-item > svg { flex: none; color: var(--muted); }
+.slash-name { flex: none; min-width: 4.9rem; font-weight: 500; }
+.slash-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.slash-note { flex: none; font-size: .78rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+@media (width < 640px), (pointer: coarse) { .slash-item { font-size: .94rem; } }
+@media (width < 360px) { .slash-note { display: none; } }
