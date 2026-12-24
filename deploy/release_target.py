@@ -444,6 +444,29 @@ def check_widgets(db, path, summary):
       html.decode('utf-8')
   summary['widget_archive'] = str(sidecar)
 
+def check_files(db, path, summary):
+  # Task #465: the bytes are kept once, by SHA-256, next to the snapshots or in a folder of the copy's own.
+  # They were hashed when they were stored and are hashed again every week, so a release only compares sizes.
+  folders = [Path(str(path) + '.files'), path.parent / 'files']
+  named = dict(db.execute('SELECT sha256, size_bytes FROM backup_shared_files'))
+  missing = {r[0] for r in db.execute('SELECT attachment_id FROM backup_missing_files')}
+  removed = 'removed_at' in {r[1] for r in db.execute('PRAGMA table_info(attachments)')}
+  used = set()
+  summary.update(attachments=0, files_missing=len(missing))
+  for aid, size, sha in db.execute(
+    'SELECT id, size_bytes, sha256 FROM attachments' + (' WHERE removed_at IS NULL' if removed else '')
+  ):
+    summary['attachments'] += 1
+    if aid in missing:
+      continue
+    need(named.get(sha) == size and re.fullmatch('[0-9a-f]{64}', sha), 'attachment missing from the backup list')
+    if sha not in used:
+      files = [f / sha[:2] / sha for f in folders]
+      need(any(f.is_file() and not f.is_symlink() and f.stat().st_size == size for f in files),
+           'missing or truncated attachment in backup')
+      used.add(sha)
+  need(used == set(named), 'unexpected attachment in backup')
+
 def check_database(path, expected, avatar_dir=None):
   summary = dict(integrity=True, foreign_keys=True, schema=expected, attachments=None, avatars=None)
   with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
@@ -454,23 +477,26 @@ def check_database(path, expected, avatar_dir=None):
     if avatar_dir is None:
       return summary
     need(db.execute('PRAGMA journal_mode').fetchone()[0].lower() == 'delete', 'invalid backup journal mode')
-    rows = db.execute(
-      'SELECT a.id, a.size_bytes, a.sha256, length(b.content) FROM attachments a '
-      'LEFT JOIN backup_image_bytes b ON b.id=a.id'
-    )
-    summary['attachments'] = 0
-    for aid, size, digest, packed in rows:
-      summary['attachments'] += 1
-      need(packed == size, 'missing or truncated attachment in backup')
-      with db.blobopen('backup_image_bytes', 'content', aid, readonly=True) as blob:
-        checksum = hashlib.sha256()
-        while chunk := blob.read(1024 * 1024):
-          checksum.update(chunk)
-        need(checksum.hexdigest() == digest, 'attachment checksum mismatch')
-    need(
-      not db.execute('SELECT id FROM backup_image_bytes EXCEPT SELECT id FROM attachments').fetchone(),
-      'unexpected attachment in backup',
-    )
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_shared_files'").fetchone():
+      check_files(db, path, summary)
+    else:
+      rows = db.execute(
+        'SELECT a.id, a.size_bytes, a.sha256, length(b.content) FROM attachments a '
+        'LEFT JOIN backup_image_bytes b ON b.id=a.id'
+      )
+      summary['attachments'] = 0
+      for aid, size, digest, packed in rows:
+        summary['attachments'] += 1
+        need(packed == size, 'missing or truncated attachment in backup')
+        with db.blobopen('backup_image_bytes', 'content', aid, readonly=True) as blob:
+          checksum = hashlib.sha256()
+          while chunk := blob.read(1024 * 1024):
+            checksum.update(chunk)
+          need(checksum.hexdigest() == digest, 'attachment checksum mismatch')
+      need(
+        not db.execute('SELECT id FROM backup_image_bytes EXCEPT SELECT id FROM attachments').fetchone(),
+        'unexpected attachment in backup',
+      )
     names = set()
     for table in ('principals', 'projects'):
       if 'avatar' not in {r[1] for r in db.execute('PRAGMA table_info(' + table + ')')}:
@@ -1146,6 +1172,8 @@ class Host(Endpoint):
     backup = current.get('backup')
     archive = self.widget_receipt(current).get('widget_archive')
     sidecar = f'Keep the widget archive alongside the backup: {archive}. ' if archive else ''
+    if backup:
+      sidecar += f'Its attachments may be in {Path(backup).parent / "files"}: move or copy that folder with it. '
     steps = []
     if backup:
       steps.append(
@@ -1312,6 +1340,8 @@ class Host(Endpoint):
         command(self.mode_cmd)
         checked = self.probe('check', self.backup_path, self.from_state['schema'], self.data_dir / 'avatars')
         widgets = self.widget_receipt(checked)
+        if checked.get('files_missing'):
+          widgets['backup_files_missing'] = checked['files_missing']
         backup = str(self.backup_path)
       if candidate['schema'] != self.from_state['schema']:
         migrated = self.work / 'migration' / 'check.sqlite'

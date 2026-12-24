@@ -3380,8 +3380,8 @@ function onEvent(type, ev) {
       scheduleQuestions(d);
       break;
     case 'reaction':
-      if (syncing) {
-        if (inConv && d.message_id != null) invalidate({ rxId: d.message_id });
+      if (syncing || d.attachments) {                 // attachments: a file was taken out of the message
+        if (inConv && d.message_id != null) invalidate(d.attachments ? { convDirtyId: d.message_id } : { rxId: d.message_id });
         else if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
       } else {
         onReactionEvent(d);
@@ -10255,7 +10255,7 @@ function messageNode(m, ctx, questions) {
       onclick: () => (ext ? ext.onJumpMessage?.(m.reply_to.id) : jumpToMessage(m.reply_to.id)) }, h('span', { class: 'quote-text', text: quoted })) : null,
     widget ? (widgetBody(m) ? h('div', { class: 'msg-body' }, renderBody(widgetBody(m), bodyOpts)) : null)
       : m.body ? h('div', { class: 'msg-body' }, renderBody(sys ? m.body.replace(/^Lyra watchdog(, last automatic nudge)?:\s*(.)/, (_, l, c) => l ? 'Last automatic nudge: ' + c : c.toUpperCase()) : m.body, bodyOpts)) : null,
-    h('div', { class: 'file-list' }, (m.attachments || []).filter(isFileAttachment).map((f) => fileChip(f, null, null, ext))),
+    h('div', { class: 'file-list' }, (m.attachments || []).filter(isFileAttachment).map((f) => fileChip(f, ext))),
     h('div', { class: 'image-strip' }, (m.attachments || []).filter((a) => !isFileAttachment(a)).map((a) => (ext ? ext.renderImage?.(a) : postedThumb(a))).filter(Boolean)),
     widget && m.id != null && !m.local ? widgetSlot(m, ext) : null);
   const foot = h('div', { class: 'msg-foot' });
@@ -10746,6 +10746,7 @@ function openMsgMenu(ev, m) {
       onclick: () => { closeMsgMenu(false); insertComposerMention(cur.sender.handle); } },
       ctxIcon('at'), h('span', { class: 'ctx-label', text: `@mention ${cur.sender.display_name}` })));
   }
+  FILES?.menu(menu, cur, ev.target);
   // Task #17: every stored message shows its ID ("#1033", tabular) as the last item; activating it copies
   // the ID and the item says "Copied" for a moment (the menu stays open; Escape or a click outside closes it).
   const ref = B.messageRef(cur);
@@ -10827,79 +10828,54 @@ function attachmentExcerpt(list) {
   return file ? '[File] ' + file.filename : list && list.length ? '[Image]' : '';
 }
 
-function showUploadProgress(bar, item) {
-  const checking = item.progress === 100;
-  bar.previousSibling.textContent = checking ? 'Checking…' : 'Uploading ' + item.progress + '%';
-  bar.classList.toggle('is-checking', checking);
-  bar.setAttribute('aria-label', (checking ? 'Checking ' : 'Uploading ') + item.name);
-  if (checking) {
-    bar.removeAttribute('aria-valuenow');
-    bar.firstChild.style.removeProperty('width');
-  } else {
-    bar.setAttribute('aria-valuenow', item.progress);
-    bar.firstChild.style.width = item.progress + '%';
-  }
+// Task #465: attachments.js has everything about files beyond the plain card: staged files, uploads, the video, PDF and
+// data cards, the player. It loads on first use. A load that failed is tried again only when somebody attaches (`again`).
+let FILES = null, filesLoad = null;
+function withFiles(run, fail, again) {
+  if (FILES) return run(FILES);
+  if (again || !filesLoad) filesLoad = MOD.lazy.load('attachments').then(() => { FILES = window.LyraFiles; });
+  filesLoad.then(() => run(FILES), fail || (() => {}));
 }
 
-function fileChip(f, item, existing, extCtx) {
-  const name = f.filename || ('File #' + f.id);
+function fileName(name) {
   const dot = name.lastIndexOf('.');
-  const base = dot < 0 ? name : name.slice(0, dot);
-  const ext = dot < 0 ? '' : name.slice(dot);
-  const kind = Object.hasOwn(FILE_MIMES, ext.slice(1).toLowerCase()) ? ext.slice(1).toLowerCase() : 'txt';
+  return h('div', { class: 'file-name', 'data-tip': name },
+    h('span', { class: 'file-base', text: dot < 0 ? name : name.slice(0, dot) }), h('span', { class: 'file-ext', text: dot < 0 ? '' : name.slice(dot) }));
+}
+
+function fileHash(f, name) {
+  if (!f.sha256) return [];
+  const shortHash = f.sha256.slice(0, 8) + '…' + f.sha256.slice(-6);
+  return [h('span', { class: 'file-hash', 'data-tip': f.sha256 },
+    h('code', { text: shortHash, 'aria-label': 'SHA-256 ' + shortHash }),
+    h('button', { type: 'button', class: 'file-copy ctl-face is-icon', 'aria-label': 'Copy the SHA-256 of ' + name,
+      'data-tip': 'Copy full SHA-256', onclick: async () => {
+        if (await copyText(f.sha256)) toast('SHA-256 copied');
+      } }, icon('copy', 14)))];
+}
+
+function fileChip(f, extCtx) {
+  const name = f.filename || ('File #' + f.id);
+  const ext = name.split('.').pop().toLowerCase();
+  const plain = Object.hasOwn(FILE_MIMES, ext);
   const gone = f.available === false;
-  const error = item && item.error;
-  const busy = item && !item.image && !error;
-  const meta = h('div', { class: 'file-meta' });
-  const chip = existing || h('div', { 'data-upload': item && item.token },
-    h('span', { class: 'file-ico' }), h('div', { class: 'file-main' }));
-  chip.className = 'file-chip' + (gone ? ' is-gone' : error ? ' is-error' : '');
-  chip.dataset.kind = kind;
-  if (f.id != null) chip.dataset.attachmentId = f.id;
-  chip.querySelector('.file-ico').replaceChildren(icon(kind, 20));
-  chip.querySelector('.file-main').replaceChildren(h('div', { class: 'file-name', 'data-tip': name },
-    h('span', { class: 'file-base', text: base }), h('span', { class: 'file-ext', text: ext })), meta);
-  if (error) {
-    meta.append(h('span', { text: error }));
-    if (item.retry) meta.append(h('button', { type: 'button', class: 'ghost ctl-face', text: 'Retry',
-      onclick: () => startUpload(item) }));
-  } else if (busy) {
-    const bar = h('span', { class: 'file-progress', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100 }, h('span'));
-    meta.append(h('span'), bar);
-    showUploadProgress(bar, item);
-  } else if (gone) {
-    meta.textContent = 'No longer available';
-  } else {
-    meta.append(h('span', { class: 'file-size', text: fmtBytes(f.size_bytes) }));
-    if (f.sha256) {
-      const shortHash = f.sha256.slice(0, 8) + '…' + f.sha256.slice(-6);
-      meta.append(h('span', { class: 'file-hash', 'data-tip': f.sha256 },
-        h('code', { text: shortHash, 'aria-label': 'SHA-256 ' + shortHash }),
-        h('button', { type: 'button', class: 'file-copy ctl-face is-icon', 'aria-label': 'Copy the SHA-256 of ' + name,
-          'data-tip': 'Copy full SHA-256', onclick: async () => {
-            if (await copyText(f.sha256)) toast('SHA-256 copied');
-          } }, icon('copy', 14))));
-    }
-  }
-  if (item) {
-    if (!existing) chip.append(h('button', { type: 'button', class: 'file-remove ctl-face is-icon',
-      onclick: () => removeStaged(item) }, icon('close', 16)));
-    chip.lastElementChild.setAttribute('aria-label', (busy ? 'Cancel uploading ' : 'Remove ') + name);
-  } else if (extCtx) {
+  const chip = h('div', { class: 'file-chip' + (gone ? ' is-gone' : ''), 'data-kind': plain ? ext : 'txt', 'data-attachment-id': f.id },
+    h('span', { class: 'file-ico' }, icon(plain ? ext : 'txt', 20)),
+    h('div', { class: 'file-main' }, fileName(name), h('div', { class: 'file-meta' }, gone ? (f.removed ? 'Removed' : 'No longer available')
+      : [h('span', { class: 'file-size', text: fmtBytes(f.size_bytes) }), ...(plain || !extCtx && !/^vid|^aud|pdf/.test(f.mime_type) ? fileHash(f, name) : [])])));
+  const text = [icon('download', 16), h('span', { class: 'file-dl-text', text: 'Download' })];
+  if (extCtx) {
     const allow = !gone && (!extCtx.canDownloadFile || extCtx.canDownloadFile(f));
-    const tip = !gone && !allow ? 'Binary bundles can only be downloaded on the joined server directly' : null;
-    chip.append(h('button', { type: 'button', class: 'file-dl ctl-face',
-      'aria-disabled': allow ? null : 'true', 'data-tip': tip,
+    if (plain || gone) chip.append(h('button', { type: 'button', class: 'file-dl ctl-face',
+      'aria-disabled': allow ? null : 'true', 'data-tip': gone || allow ? null : 'Binary bundles can only be downloaded on the joined server directly',
       'aria-label': allow ? ('Download ' + name + ', ' + fmtBytes(f.size_bytes)) : (gone ? name + ', no longer available' : name + ', open on joined server to download'),
-      onclick: allow ? () => extCtx.onDownloadFile(f) : null },
-      icon('download', 16), h('span', { class: 'file-dl-text', text: 'Download' })));
-  } else {
-    const attrs = gone ? { 'aria-disabled': 'true' } : {
-      href: passiveRead('/api/v1/attachments/' + Number(f.id)), download: name,
-      'aria-label': 'Download ' + name + ', ' + fmtBytes(f.size_bytes) };
-    chip.append(h(gone ? 'span' : 'a', { class: gone ? 'file-dl' : 'file-dl ctl-face', ...attrs },
-      icon('download', 16), h('span', { class: 'file-dl-text', text: 'Download' })));
+      onclick: allow ? () => extCtx.onDownloadFile(f) : null }, text));
+  } else if (!f.removed) {
+    chip.append(gone ? h('span', { class: 'file-dl', 'aria-disabled': 'true' }, text)
+      : h('a', { class: 'file-dl ctl-face', href: attachmentUrl(f.id), download: name,
+        'aria-label': 'Download ' + name + ', ' + fmtBytes(f.size_bytes) }, text));
   }
+  if (!plain) withFiles((files) => files.card(chip, f, extCtx));
   return chip;
 }
 
@@ -11080,7 +11056,7 @@ function openAttachMenu(ev, opts) {
 
   if (stagedItem) {
     menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'attach-remove',
-      onclick: () => { closeMsgMenu(false); removeStaged(stagedItem); } },
+      onclick: () => { closeMsgMenu(false); FILES.remove(stagedItem); } },
     h('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, icon('close', 15)),
     h('span', { class: 'ctx-label', text: 'Remove from message' })));
   } else if (!uploading && info.available) {
@@ -11238,6 +11214,7 @@ function refreshTranscriptMemoryCitations() {
 
 function transcriptRow(message, ctx, previous) {
   if (message.local || message.id == null) return messageNode(message, ctx, null);
+  if (previous && FILES?.busy(previous)) return previous;
   const old = previous && transcriptRows.get(previous);
   const resolve = questionsFor(message);
   const cardState = config => [config.state, config.stateLabel, config.note, config.deferNote, config.inert,
@@ -11561,10 +11538,8 @@ function restoreDraft() {
   S.replyTo = null;
   if (d && d.replyToId) S.replyTo = { id: d.replyToId, pending: true };
   S.draftMode = d ? d.mode : null;
-  S.staged = d ? d.attachments.map((a) => ({ name: a.filename, image: a, restored: true, draftKey: key, token: clientId() })) : [];
-  for (const item of S.staged) {
-    if (isFileAttachment(item.image)) checkRestoredAttachment(item);
-  }
+  S.staged = d ? d.attachments.map((a) => ({ name: a.filename, image: a, restored: true, draftKey: key, token: clientId(),
+    checking: isFileAttachment(a) && 'wait' })) : [];       // Send waits until attachments.js has asked the server for it
   // Uploads still running for this draft come back as their own placeholders (Send stays disabled).
   for (const item of (S.pendingUploads.get(key) || [])) {
     if (!item.removed && !S.staged.includes(item)) S.staged.push(item);
@@ -11576,26 +11551,6 @@ function restoreDraft() {
 function attachmentMeta(img, name) {
   return { id: img.id, filename: img.filename || name, mime_type: img.mime_type, size_bytes: img.size_bytes,
     kind: img.kind, sha256: img.sha256 };
-}
-
-// An upload that finishes after the owner switched chats still lands in the draft it started in.
-function addToStoredDraft(key, item) {
-  if (!store || !key || item.removed) return;
-  const d = store.drafts.load(key) || { text: '', replyToId: null, mode: 'queue', attachments: [] };
-  if (!d.attachments.some((a) => a.id === item.image.id)) d.attachments.push(attachmentMeta(item.image, item.name));
-  store.drafts.save(key, d);
-  if (draftKey() === key && !S.staged.some((x) => x.image && x.image.id === item.image.id)) {
-    S.staged.push(Object.assign(item, { restored: true }));      // back on that chat already
-    renderImages();
-  }
-}
-
-function removeFromStoredDraft(key, id) {
-  if (!store || !key) return;
-  const d = store.drafts.load(key);
-  if (!d) return;
-  d.attachments = d.attachments.filter((a) => a.id !== id);
-  store.drafts.save(key, d);
 }
 
 // Task #328: a key only toggles Send. Size, route and @mention list wait a frame (and an IME commit); the draft
@@ -12093,182 +12048,39 @@ async function missingAttachment(id) {
   return false;
 }
 
-async function checkRestoredAttachment(item, img) {
-  if ((img && !img.isConnected) || item.checking || item.removed) return;
-  item.checking = true;
-  const missing = await missingAttachment(item.image.id);
-  item.checking = false;
-  if (item.removed || !S.staged.includes(item)) return;
-  if (missing && !S.optimistic.some(x => x.attachment_ids.includes(item.image.id))) {
-    item.removed = true;
-    S.staged.splice(S.staged.indexOf(item), 1);
-    removeFromStoredDraft(item.draftKey, item.image.id);
-    setComposeError(item.name + ' is no longer on the server and was removed from the draft.');
-  } else if (img) {
-    item.broken = true;
-  }
-  renderImages();
-}
-
 function canAttach() {
   if (!S.conv || S.conv.read_only) return false;
   if (S.conv.kind === 'human_dm') return !isGuest() || S.conv.id != null;
   return !isGuest() || inGroup();
 }
 
-function attachHint() {
-  if (!S.conv || S.conv.read_only || isGuest() || S.conv.kind === 'human_dm' || S.conv.kind === 'agent_guest') return '';
-  let hasImg = false, hasFile = false;
-  for (const item of S.staged) {
-    if (item.error) continue;
-    if (item.fileKind || isFileAttachment(item.image)) hasFile = true;
-    else hasImg = true;
-  }
-  if (!hasImg && !hasFile) return '';
-  let targets = [];
-  if (inGroup()) {
-    const g = groupInfo();
-    const replyHandle = S.replyTo && !S.replyTo.pending && S.replyTo.sender && S.replyTo.sender.kind === 'agent'
-      ? S.replyTo.sender.handle : null;
-    const r = B.groupRoute($('compose-body').value, g.members, g.leaderId, replyHandle, groupHumans(S.conv));
-    if (r.kind !== 'human_mentions') targets = r.targets.map((t) => agentById(t.id)).filter(Boolean);
-  } else {
-    const a = recipientAgent();
-    if (a) targets = [a];
-  }
-  const names = [];
-  let missImg = false, missFile = false;
-  for (const a of targets) {
-    const p = a.presence, c = p && (p.online || p.connector === 'mcp') && p.capabilities;
-    if (!c) continue;
-    const mi = hasImg && c.images === false, mf = hasFile && c.files === false;
-    if (!mi && !mf) continue;
-    names.push(a.display_name || a.handle);
-    if (mi) missImg = true;
-    if (mf) missFile = true;
-  }
-  if (!names.length) return '';
-  const kind = missImg && missFile ? 'images or files' : (missFile ? 'files' : 'images');
-  const rest = names.length - 2;
-  const who = names.length === 1 ? names[0] : names.length === 2 ? names[0] + ' and ' + names[1]
-    : names[0] + ', ' + names[1] + ' and ' + rest + (rest === 1 ? ' other' : ' others');
-  return who + " can't open " + kind + ' and will only see the file name and size.';
-}
-
-function stagedControls(root) {
-  return Array.from(root.querySelectorAll('button:enabled, [role="button"]:not(button)'))
-    .filter((control) => control.getClientRects().length);
-}
-
-$('compose-attachments').addEventListener('keydown', (ev) => {
-  if (ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
-  if (ev.key === 'ArrowUp') { enterThread(ev); return; }
-  if (ev.key === 'ArrowDown' || ev.key === 'Escape') {
-    ev.preventDefault(); ev.stopPropagation(); focusComposer(); return;
-  }
-  if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
-  const controls = stagedControls(ev.currentTarget);
-  const index = controls.indexOf(ev.target);
-  if (index < 0) return;
-  ev.preventDefault();
-  controls[index + (ev.key === 'ArrowLeft' ? -1 : 1)]?.focus();
-});
-
-// When a control disappears, prefer another action on the same chip, then a neighbour.
-function restoreStagedFocus(strip, oldChip, oldControl, oldIndex) {
-  const chips = Array.from(strip.children);
-  const sameChip = chips.find((node) => node.dataset.upload === oldChip.dataset.upload);
-  if (sameChip) {
-    const controls = stagedControls(sameChip);
-    const target = controls.find((node) => node.className === oldControl.className) || controls.at(-1);
-    if (target) { target.focus(); return; }
-  }
-  const next = chips.slice(oldIndex).flatMap(stagedControls)[0];
-  const target = next || chips.slice(0, oldIndex).flatMap(stagedControls).at(-1);
-  if (target) target.focus(); else focusComposer();
-}
-
-function stagedImageChip(item, existing) {
-  const chip = existing || h('div', { class: 'staged-image', 'data-upload': item.token },
-    h('button', { type: 'button', class: 'remove', onclick: () => removeStaged(item) }, '×'));
-  let tile;
-  if (!item.image) {
-    tile = h('span', { class: 'staged-uploading', tabindex: '0',
-      'data-tip': 'Uploading\u2026 \u00b7 Right-click for actions', text: 'Uploading…' });
-    const openMenu = (ev) => openAttachMenu(ev, { image: null, name: item.name, stagedItem: item, anchorEl: tile });
-    tile.addEventListener('contextmenu', openMenu);
-    tile.addEventListener('keydown', (ev) => {
-      if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openMenu(ev);
-    });
-  } else if (item.broken) {
-    tile = h('button', { type: 'button', class: 'staged-uploading staged-retry', 'data-tip': `${item.name} could not be loaded`,
-      onclick: () => { item.broken = false; renderImages(); } }, 'Could not load. Retry');
-  } else {
-    tile = thumb(item.image, { onError: item.restored ? (img) => checkRestoredAttachment(item, img) : null });
-    tile.dataset.attachmentId = String(item.image.id);
-    tile.dataset.tip = 'Click to zoom \u00b7 Right-click for actions \u00b7 Middle-click to insert';
-    const openMenu = (ev) => openAttachMenu(ev, { image: item.image, name: item.name, stagedItem: item, anchorEl: tile });
-    tile.addEventListener('contextmenu', openMenu);
-    tile.addEventListener('keydown', (ev) => {
-      if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openMenu(ev);
-    });
-    B.bindMiddleClick(tile, () => insertAttachmentRef(item));
-  }
-  if (existing) chip.firstElementChild.replaceWith(tile); else chip.prepend(tile);
-  if (item.image) chip.dataset.attachmentId = item.image.id;
-  chip.lastElementChild.setAttribute('aria-label', (item.image ? 'Remove ' : 'Cancel uploading ') + item.name);
-  return chip;
-}
-
-// Keep live controls attached while a different upload changes. Both the image
-// viewer and native Space activation refer to the original DOM node.
-const stagedViews = new WeakMap();
-function stagedChip(item) {
-  let view = stagedViews.get(item);
-  // Rebuild from current progress when an in-flight draft is reopened.
-  if (view && !view.chip.isConnected) view = null;
-  if (!view || view.image !== item.image || view.error !== item.error || view.broken !== item.broken
-      || view.retry !== item.retry || view.restored !== item.restored) {
-    const existing = view?.chip;
-    const chip = item.fileKind || isFileAttachment(item.image)
-      ? fileChip(item.image || { filename: item.name }, item, existing)
-      : stagedImageChip(item, existing);
-    view = { chip, image: item.image, error: item.error, broken: item.broken, retry: item.retry, restored: item.restored };
-    stagedViews.set(item, view);
-  }
-  view.chip.lastElementChild.disabled = S.sending;
-  return view.chip;
-}
-
 function renderImages() {
-  const allowed = canAttach();
+  const allowed = canAttach(), large = largeLimit();
   const limit = B.mbLabel(fileLimit());
   const humanDmPendingGuest = S.conv?.kind === 'human_dm' && !allowed && isGuest() && S.conv.id == null;
-  const note = $('compose-image-note');
   const attach = $('compose-attach');
   // aria-disabled keeps the control focusable, so keyboard and touch users still get the tooltip.
   attach.setAttribute('aria-disabled', String(!allowed || S.sending));
   setAttachTip(humanDmPendingGuest
     ? 'Send a first message before attaching images or files'
-    : 'Attach images or files (.bundle, .patch, .txt, up to ' + limit + ')');
-  const hint = attachHint();
-  note.hidden = !hint;
-  note.textContent = hint;
-  const strip = $('compose-attachments');
-  const oldControl = document.activeElement;
-  const oldChip = strip.contains(oldControl) && oldControl.closest('[data-upload]');
-  const oldIndex = oldChip ? Array.from(strip.children).indexOf(oldChip) : -1;
-  const chips = S.staged.map(stagedChip);
-  for (const child of Array.from(strip.children)) {
-    if (!chips.includes(child)) child.remove();
+    : large ? `Attach images or files (up to ${fmtBytes(large)})` : 'Attach images or files (.bundle, .patch, .txt, up to ' + limit + ')');
+  if (large) $('compose-files').removeAttribute('accept');
+  if (FILES) FILES.draw();
+  else {
+    const note = $('compose-image-note');
+    note.hidden = !S.staged.length;
+    if (note.hidden) note.textContent = '';
+    else {
+      note.textContent ||= 'Loading attachments…';
+      withFiles(renderImages, () => {
+        note.textContent = "The attachments can't be shown right now.";
+        for (const item of S.staged) item.checking = false;
+        sendOff();
+      });
+    }
   }
-  chips.forEach((chip, i) => {
-    const here = strip.children.item(i);
-    if (chip !== here) strip.insertBefore(chip, here);
-  });
   sendOff();
   renderFitChip();
-  if (oldChip && (!oldControl.isConnected || oldControl.disabled)) restoreStagedFocus(strip, oldChip, oldControl, oldIndex);
 }
 
 function sendOff() {
@@ -12276,113 +12088,15 @@ function sendOff() {
     || !($('compose-body').value.trim() || S.staged.length);
 }
 
-function removeStaged(item) {
-  item.removed = true;
-  item.upload?.abort();
-  const index = S.staged.indexOf(item);
-  if (index >= 0) S.staged.splice(index, 1);
-  if (S.composeErrorKind === 'missing' || (S.composeErrorKind === 'limit' && S.staged.length < maxAttachments())) setComposeError('');
-  saveDraft();
-  renderImages();
-}
-
 function fileLimit() {
   return (S.board && S.board.settings && S.board.settings.max_file_attachment_bytes) ?? 2097152;
 }
 
-function uploadFile(item, signal) {
-  return new Promise((resolve, reject) => {
-    signal.throwIfAborted();
-    const xhr = new XMLHttpRequest();
-    const abort = () => xhr.abort();
-    xhr.open('POST', item.path);
-    xhr.responseType = 'json';
-    xhr.timeout = 90000;
-    xhr.setRequestHeader('X-Filename', encodeURIComponent(item.name));
-    xhr.setRequestHeader('Content-Type', FILE_MIMES[item.ext]);
-    const update = (percent) => {
-      if (signal.aborted || item.removed) return;
-      item.progress = percent;
-      const chip = $('compose-attachments').querySelector('[data-upload="' + item.token + '"]');
-      const bar = chip && chip.querySelector('.file-progress');
-      if (bar) showUploadProgress(bar, item);
-    };
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable && e.total) update(Math.floor(100 * e.loaded / e.total));
-    };
-    xhr.upload.onload = () => update(100);
-    xhr.onload = () => xhr.status === 200 && xhr.response && xhr.response.attachment
-      ? resolve(xhr.response) : reject(Object.assign(new Error('Upload failed'), { status: xhr.status }));
-    xhr.onerror = xhr.ontimeout = xhr.onabort = () => reject(new Error('Upload failed'));
-    signal.addEventListener('abort', abort, { once: true });
-    xhr.onloadend = () => signal.removeEventListener('abort', abort);
-    try {
-      xhr.send(item.file);
-    } catch (e) {
-      signal.removeEventListener('abort', abort);
-      reject(e);
-    }
-  });
-}
+function largeLimit() { return (!isGuest() && S.board?.settings?.max_large_file_bytes) || 0; }
 
-async function uploadStaged(item, signal) {
-  const result = item.fileKind ? await uploadFile(item, signal ? anySignal([S.session.signal, signal]) : S.session.signal)
-    : await api('POST', item.path, item.file, { 'X-Filename': encodeURIComponent(item.name) }, { signal });
-  if (!result.attachment?.id) throw new Error('Upload failed');
-  return result.attachment;
-}
-
-async function startUpload(item) {
-  const signal = S.session.signal;
-  const upload = item.upload = new AbortController();
-  item.progress = 0;
-  item.error = '';
-  item.retry = false;
-  trackUpload(item);
-  renderImages();
-  try {
-    const image = await uploadStaged(item, upload.signal);
-    if (signal.aborted || item.removed) return;
-    item.image = image;
-    if (S.composeErrorKind === 'limit') setComposeError('');
-    if (draftKey() === item.draftKey) {
-      if (!S.staged.includes(item)) S.staged.push(item);
-      saveDraft();
-    } else addToStoredDraft(item.draftKey, item);
-  } catch (e) {
-    if (signal.aborted || item.removed) return;
-    if (item.fileKind) {
-      item.error = e.status === 415 ? 'Only .bundle, .patch and .txt files'
-        : e.status === 413 ? 'Larger than the ' + B.mbLabel(fileLimit()) + ' limit' : 'Upload failed';
-      item.retry = item.error === 'Upload failed';
-    } else if (S.staged.includes(item)) {
-      S.staged.splice(S.staged.indexOf(item), 1);
-      setComposeError(e.message);
-    }
-  } finally {
-    item.upload = null;
-    if (!signal.aborted) {
-      untrackUpload(item);
-      if (draftKey() === item.draftKey) renderImages();
-    }
-  }
-}
-
-function uploadItem(file) {
-  const ext = file.name.includes('.') ? file.name.split('.').pop().toLowerCase() : '';
-  const declaredImage = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type);
-  const fileKind = !declaredImage && (Object.hasOwn(FILE_MIMES, ext) || !(/^image\//.test(file.type) || /^(png|jpe?g|webp|gif)$/.test(ext)));
-  const path = '/api/v1/attachments' + (isGuest() ? '?conversation_id=' + S.conv.id : '');
-  const item = { name: file.name, token: clientId(), draftKey: draftKey(), file, ext, fileKind, path };
-  if (fileKind) {
-    if (!Object.hasOwn(FILE_MIMES, ext)) item.error = 'Only .bundle, .patch and .txt files';
-    else if (file.size > fileLimit()) item.error = 'Larger than the ' + B.mbLabel(fileLimit()) + ' limit';
-  } else {
-    const limit = B.attachmentLimit(S.board.settings || {});
-    if (!file.size) item.error = file.name + ' is empty.';
-    else if (file.size > limit) item.error = file.name + ' exceeds the ' + B.mbLabel(limit) + ' attachment limit.';
-  }
-  return item;
+// What somebody attached, before attachments.js has looked at it.
+function stagedItem(file) {
+  return { name: file.name, token: clientId(), draftKey: draftKey(), conv: S.conv.id, file };
 }
 
 function stageImages(files) {
@@ -12393,19 +12107,22 @@ function stageImages(files) {
     setComposeError('You can attach up to ' + max + ' attachments.', { kind: 'limit' });
     return;
   }
-  for (const file of files) {
-    if (!canAttach()) {
-      if (S.conv?.kind === 'human_dm' && isGuest() && S.conv.id == null) {
-        setComposeError('Send a first message before attaching images or files');
-      }
-      break;
+  if (!canAttach()) {
+    if (S.conv?.kind === 'human_dm' && isGuest() && S.conv.id == null) {
+      setComposeError('Send a first message before attaching images or files');
     }
-    const item = uploadItem(file);
-    if (!item.fileKind && item.error) { setComposeError(item.error); continue; }
-    S.staged.push(item);
-    if (item.error) renderImages();
-    else startUpload(item);
+    return;
   }
+  const session = S.session, items = files.map((file) => ({ ...stagedItem(file), raw: true }));
+  for (const item of items) { S.staged.push(item); trackUpload(item); }
+  withFiles((f) => { if (session === S.session) f.take(items); }, () => {
+    if (session !== S.session) return;
+    for (const item of items) { item.removed = true; untrackUpload(item); }
+    S.staged = S.staged.filter((item) => !item.removed);
+    renderImages();
+    toast("Couldn't attach " + items.map((item) => item.name).join(', ') + '. Try again.', 'bad');
+  }, true);
+  if (!FILES) renderImages();
 }
 
 // In-flight uploads per draft key, so a placeholder survives switching chats and back.
@@ -12432,6 +12149,7 @@ $('compose-attach').addEventListener('click', () => {
     }
     return;
   }
+  withFiles(renderImages, null, true);
   $('compose-files').click();
 });
 $('compose-files').addEventListener('change', (ev) => { stageImages(Array.from(ev.target.files)); ev.target.value = ''; });
@@ -12439,6 +12157,7 @@ $('composer').addEventListener('paste', (ev) => {
   const files = Array.from(ev.clipboardData.files);
   if (files.length) { ev.preventDefault(); stageImages(files); }
 });
+$('composer').addEventListener('dragenter', () => { withFiles(() => {}, null, true); });
 $('composer').addEventListener('dragover', (ev) => { if (ev.dataTransfer.types.includes('Files')) ev.preventDefault(); });
 $('composer').addEventListener('drop', (ev) => {
   const files = Array.from(ev.dataTransfer.files);
@@ -12536,7 +12255,7 @@ $('compose-body').addEventListener('keydown', (ev) => {
   const box = ev.currentTarget;
   if (ev.key === 'ArrowUp' && !ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey
       && box.selectionStart === 0 && box.selectionEnd === 0) {
-    const last = stagedControls($('compose-attachments')).at(-1);
+    const last = FILES?.controls($('compose-attachments')).at(-1);
     if (last) { ev.preventDefault(); last.focus(); }
     else enterThread(ev);
   }
@@ -12677,7 +12396,7 @@ async function sendEntry(entry) {
     entry.local_error = e.status ? e.message : 'network error';
     if (sameChat(entry) && sameUploads(entry)) {
       const missing = S.staged.filter((_, i) => gone[i]);
-      if (missing.length) recoverUploads(entry, missing);
+      if (missing.length && FILES) FILES.recover(entry, missing);
       else setComposeError(`Not sent: ${entry.local_error}. Your text is still in the box.`);
     }
     renderMessages({ toBottom: true });
@@ -12699,50 +12418,6 @@ function sameChat(entry) {
 function sameUploads(entry) {
   return S.staged.length === entry.attachment_ids.length
     && S.staged.every((item, i) => item.image?.id === entry.attachment_ids[i]);
-}
-
-function recoverUploads(entry, missing) {
-  const staged = S.staged;
-  const active = () => S.staged === staged && S.optimistic.includes(entry) && sameChat(entry) && sameUploads(entry) && canAttach();
-  const need = missing.filter(i => !i.file);
-  const names = missing.map(i => i.name).join(', ');
-  async function repair(files) {
-    if (S.sending || !active()) return;
-    if (files && files.length !== need.length) return toast('Choose one file for each missing upload.', 'bad');
-    if (!files && (!await confirmDialog('missing-files', names) || S.sending || !active())) return;
-    S.sending = true;
-    renderImages();
-    try {
-      // Replace in place only after every upload succeeds. Sending stays explicit.
-      const replacements = files ? missing.map(old => uploadItem(old.file || files[need.indexOf(old)])) : [];
-      const invalid = replacements.find(item => item.error);
-      if (invalid) return toast(invalid.error, 'bad');
-      await Promise.all(replacements.map(async item => { item.image = await uploadStaged(item); }));
-      if (!active()) return;
-      S.staged = staged.flatMap(item => {
-        const index = missing.indexOf(item);
-        return index < 0 ? item : replacements[index] || [];
-      });
-      saveDraft();
-      discardSend(entry);
-      focusComposer();
-    } catch (e) {
-      if (active()) toast(e.message, 'bad');
-    } finally {
-      S.sending = false;
-      renderImages();
-    }
-  }
-  function reattach() {
-    if (S.sending || !active()) return;
-    if (!need.length) return repair([]);
-    h('input', { type: 'file', multiple: true, accept: $('compose-files').accept,
-      onchange: ev => repair(ev.target.files) }).click();
-  }
-  setComposeError('Not sent. Missing: ' + names + ' ', { kind: 'missing' });
-  $('compose-error').append(
-    h('button', { type: 'button', class: 'quiet ctl-face', onclick: reattach }, 'Reattach missing files'),
-    h('button', { type: 'button', class: 'quiet ctl-face', onclick: () => repair() }, 'Remove missing files'));
 }
 
 function retrySend(entry) {

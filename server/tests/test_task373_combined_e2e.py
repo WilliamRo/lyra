@@ -7,7 +7,7 @@ Exercises all three CR-cleared stages together without proxies or mock brokers:
 
 Verifies:
 1. Live HTTP CSP headers: `WIDGET_FRAME_CSP` on `/static/widget-frame.html` and `OWNER_INDEX_CSP`
-   (`media-src blob:;`) on authenticated `/`.
+   (`media-src 'self' blob:;`) on authenticated `/`.
 2. Widget iframe uses `/static/widget-frame.html` with `sandbox="allow-scripts"` (no `allow-same-origin`).
 3. End-to-end AAC-LC M4A (> 1.1 MiB, crossing 2+ 512 KiB ACK intervals) transfer over `/widget/audio/*`
    HTTP signaling and WebRTC DataChannel (`LYA1`, `v: 1` control schema, `<= 16,384 B` frames).
@@ -233,7 +233,7 @@ class Task373CombinedE2E(unittest.TestCase):
     with NO_PROXY.open(idx_req, timeout=10) as resp:
       self.assertEqual(resp.status, 200)
       self.assertEqual(resp.headers.get('Content-Security-Policy'), OWNER_INDEX_CSP)
-      self.assertIn('media-src blob:;', resp.headers.get('Content-Security-Policy'))
+      self.assertIn("media-src 'self' blob:;", resp.headers.get('Content-Security-Policy'))
 
     # 2. Publish live widget and issue a real lywb_ audio_source bot.
     msg = self.home.agents['dario'].call('POST', f'/api/v1/conversations/{self.conv}/widgets', {

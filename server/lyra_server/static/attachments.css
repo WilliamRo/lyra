@@ -1,0 +1,67 @@
+/* Lyra attachments.css: staged files, large file cards and the player (Task #465). Loaded with attachments.js, right
+   after app.css, which has the plain file card. */
+
+/* --- cards in messages --- */
+.file-chip:is([data-kind="video"], [data-kind="audio"]) .file-ico:where(:not(.file-play)) { color: var(--accent); background: var(--info-wash); }
+.file-chip[data-kind="pdf"] .file-ico { color: var(--bad); background: var(--bad-wash); }
+.file-chip[data-kind="zip"] .file-ico, .file-chip[data-kind="data"] .file-ico { color: var(--hold); background: var(--hold-wash); }
+.file-chip.is-gone .file-ico { color: var(--muted); background: var(--card); }
+.file-where { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* The tile of a video or a recording is its Play button. */
+.file-chip .file-play { position: relative; min-height: 0; padding: 0; border: 0; box-shadow: none;
+  --ctl-bg: var(--info-wash); --ctl-r: 8px; color: var(--accent); background: var(--ctl-host-bg, var(--ctl-bg)); }
+.file-chip .file-play:hover { --ctl-bg: color-mix(in srgb, var(--accent) 22%, var(--card)); background: var(--ctl-host-bg, var(--ctl-bg)); }
+.file-play:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+@media (width >= 640px) and (pointer: coarse) {
+  .file-play::after { content: ""; position: absolute; inset: -4px; }
+}
+@media (width < 640px) {
+  .file-chip .file-play { margin: -4px; --ctl-inset-x: 5px; }
+}
+
+.file-chip.has-stage { overflow: hidden; }
+.file-stage { grid-column: 1 / -1; position: relative; min-width: 0; margin: -.45rem -.45rem .45rem -.5rem; background: #000; }
+.file-stage.is-video { aspect-ratio: 16 / 9; }
+.file-stage :is(video, canvas) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.file-stage video:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.file-stage.is-audio { padding: .5rem .5rem .1rem; background: transparent; }
+.file-stage audio { width: 100%; height: 40px; vertical-align: top; }
+.file-more { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; min-height: 40px; font-variant-numeric: tabular-nums; }
+.is-video > .file-more { position: absolute; inset: 0; margin: auto; width: fit-content; height: 44px; padding: 0 1rem 0 .8rem;
+  --ctl-bg: rgb(0 0 0 / .62); --ctl-bd: transparent; --ctl-r: 22px; border-radius: 22px; border-color: transparent;
+  background: var(--ctl-host-bg, var(--ctl-bg)); color: #fff; }
+.is-audio > .file-more { width: 100%; }
+.file-note { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .5rem .75rem; padding: .75rem;
+  font-size: .84rem; text-align: center; color: var(--muted); }
+.is-video > .file-note { position: absolute; inset: 0; align-content: center; color: #e8eaed; }
+.is-video > .file-note button { --ctl-bg: transparent; color: #fff; }
+
+.ctx-menu .ctx-item.is-danger, .ctx-menu .ctx-item.is-danger .ctx-ico { color: var(--bad); }
+.ctx-menu .ctx-item.is-danger:is(:hover, :focus-visible) { background: var(--bad-wash); }
+.ctx-menu .ctx-item[data-act^="file-"] .ctx-label { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* --- in the message box: staged files sit beside staged images, one compact chip each --- */
+.file-chip.is-error { border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); background: var(--bad-wash); }
+.file-chip.is-error .file-ico { color: var(--bad); background: var(--card); }
+.file-chip.is-error .file-meta { color: var(--bad); }
+.file-progress { position: relative; flex: 1; height: 4px; min-width: 60px; max-width: 120px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.file-progress > span { position: absolute; inset: 0 auto 0 0; background: var(--accent); border-radius: 2px; }
+.file-progress.is-checking > span { width: 30%; animation: file-checking 1.2s ease-in-out infinite alternate; }
+@keyframes file-checking { from { left: 0; } to { left: 70%; } }
+@media (prefers-reduced-motion: reduce) {
+  .file-progress.is-checking > span { animation: none; left: 35%; }
+}
+.file-remove { display: inline-grid; place-items: center; width: 28px; height: 28px; min-height: 0; padding: 0;
+  --ctl-r: 50%; border-radius: 50%; border: 1px solid transparent; background: transparent; color: var(--muted); box-shadow: none; }
+.file-remove:hover { --ctl-bg: var(--hover); background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--text); }
+.file-remove:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
+  .file-remove { width: 44px; height: 44px; }
+}
+#compose-attachments { align-items: center; }
+#compose-attachments .file-chip { width: 300px; padding-block: .35rem; }
+#compose-attachments .file-chip .file-ico { width: 30px; height: 30px; }
+@media (pointer: coarse), (max-width: 959px) {
+  #compose-attachments .file-chip { width: 100%; }
+}

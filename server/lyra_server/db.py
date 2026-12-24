@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 66
+SCHEMA_VERSION = 67
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -948,6 +948,9 @@ COMMIT;""")
       if v < 66:
         self._migrate_v66()
         v = 66
+      if v < 67:
+        self._migrate_v67()
+        v = 67
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1084,6 +1087,23 @@ COMMIT;""")
           c.execute(statement)
       migrate_guest_origins(c, now, shell_days)
       c.execute("UPDATE meta SET value='45' WHERE key='schema_version'")
+
+  def _migrate_v67(self):
+    """Task #465: large files that arrive in parts, and files taken out of sent messages. Existing files stay as they are."""
+    ddl = _schema_sql().split('-- Large files v67 begin', 1)[1].split('-- Large files v67 end', 1)[0]
+    columns = {r[1] for r in self.conn.execute('PRAGMA table_info(attachments)')}
+    steps = ['BEGIN IMMEDIATE;']
+    for name, kind in (('removed_at', 'REAL'), ('removed_by', 'INTEGER')):
+      if name not in columns:
+        steps.append(f'ALTER TABLE attachments ADD COLUMN {name} {kind};')
+    steps.append(ddl)
+    steps.append("PRAGMA user_version=67; UPDATE meta SET value='67' WHERE key='schema_version'; COMMIT;")
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      if self.conn.in_transaction:
+        self.conn.rollback()
+      raise
 
   def _migrate_v66(self):
     """Task #456: static widgets people put in their chat's Widgets list. None are in it to start with."""

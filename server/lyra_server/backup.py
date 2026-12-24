@@ -2,8 +2,9 @@
 # backup.py: Consistent online backups and verified restores (stdlib only).
 # =============================================================================
 
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
+import errno
 import gzip
 import hashlib
 import json
@@ -14,8 +15,15 @@ from pathlib import Path
 import shutil
 import sqlite3
 import stat
+import time
 import zipfile
 import zlib
+
+try:
+  import fcntl
+except ImportError:                     # Windows
+  fcntl = None
+  import msvcrt
 
 from .memory import UnknownMemoryIdHigh, damaged_citation_read, memory_id_high
 from .widgets import GZIP_LIMIT, HTML_LIMIT, bundle_path, checked_html
@@ -28,7 +36,7 @@ TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 
           'widget_state_audit', 'widget_edit_leases', 'widget_lifecycle_audit', 'widget_bot_checkpoints', 'widget_bot_wakes', 'widget_bot_events',
           'widget_audio_assets', 'atrium_folders', 'atrium_items', 'atrium_audit',
           'atrium_custom_icons', 'atrium_icon_audit',
-          'events', 'attachments', 'message_attachments', 'widget_attachments', 'widget_names', 'conversation_reads', 'message_progress',
+          'events', 'attachments', 'attachment_uploads', 'message_attachments', 'widget_attachments', 'widget_names', 'conversation_reads', 'message_progress',
           'delivery_progress', 'projects', 'project_members', 'tasks', 'task_assignees', 'task_restore_settings',
           'host_aliases', 'agent_controls', 'infra_nodes', 'task_history', 'task_gantt_corrections', 'agent_model_config', 'role_badges',
           'guest_tokens', 'guest_shell_origins', 'guest_invites', 'guest_projects', 'guest_tasks',
@@ -55,14 +63,8 @@ def row_counts(path):
     conn.close()
 
 
-def _assets(conn):
-  if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'").fetchone():
-    return conn.execute('SELECT id, storage_relpath, sha256 FROM attachments')
-  return ()
-
-
 def _asset_path(root, rel):
-  if not re.fullmatch(r'[0-9a-f]{2}/[0-9a-f]+\.(?:png|jpg|gif|webp|bundle|patch|txt)', rel):
+  if not re.fullmatch(r'[0-9a-f]{2}/[0-9a-f]+\.(?:png|jpg|gif|webp|bundle|patch|txt|bin)', rel):
     raise ValueError('invalid attachment storage path in backup')
   path = (root / rel).resolve()
   path.relative_to(root.resolve())
@@ -130,11 +132,6 @@ def _atrium_icon_path(root, sha, rel):
   return path
 
 
-def _verify(data, digest):
-  if hashlib.sha256(data).hexdigest() != digest:
-    raise ValueError('attachment backup checksum mismatch')
-
-
 def _widget_assets(conn):
   if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='widget_bundles'").fetchone():
     for digest, rel, raw, gz in conn.execute('SELECT sha256, storage_path, raw_bytes, gz_bytes FROM widget_bundles'):
@@ -195,78 +192,366 @@ def _restore_widgets(conn, root, src, work, *, packed):
   return staged
 
 
-def backup(db_path, out=None, keep=14):
-  """Copy a live WAL database with the sqlite3 backup API, then rotate."""
+# --- Shared files (Task #465) ------------------------------------------------
+# A snapshot names the attachments it needs by SHA-256; the bytes are kept once, next to the snapshots, in
+# files/<first two digits>/<sha256>. They are copies, never links to the live files. A file goes away with the last
+# snapshot that names it.
+
+_SHA = re.compile(r'[0-9a-f]{64}')
+RELEASE_NAME = re.compile(r'.+-[0-9a-f]{40}-[0-9]{15,}\.sqlite')
+COPY_CHUNK = 1024 * 1024
+FULL_CHECK_SEC = 7 * 86400
+FULL_CHECK_BUDGET_SEC = 900.0
+
+
+class BackupBusy(RuntimeError):
+  """Another backup or clean-up is using the backups folder."""
+
+
+@contextmanager
+def backups_lock(folder, wait=240.0):
+  """One backup, rotation or clean-up at a time, across processes. The system frees the lock if its owner dies."""
+  folder.mkdir(parents=True, exist_ok=True)
+  with open(folder / '.lock', 'a+b') as f:
+    deadline = time.monotonic() + wait
+    while True:
+      try:
+        if fcntl:
+          fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+          f.seek(0)
+          msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        break
+      except OSError as exc:
+        if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK, errno.EDEADLK):
+          raise
+        if time.monotonic() >= deadline:
+          raise BackupBusy('another backup or clean-up is running') from None
+        time.sleep(0.1)
+    try:
+      yield
+    finally:
+      if fcntl:
+        fcntl.flock(f, fcntl.LOCK_UN)
+      else:
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _scan(files):
+  """{sha256: (time of the last full check, size)} for one folder of shared files."""
+  found = {}
+  try:
+    folders = [e.path for e in os.scandir(files) if e.is_dir(follow_symlinks=False)]
+  except FileNotFoundError:
+    return found
+  for folder in folders:
+    try:
+      for e in os.scandir(folder):
+        if _SHA.fullmatch(e.name) and e.is_file(follow_symlinks=False):
+          info = e.stat(follow_symlinks=False)
+          found[e.name] = (info.st_mtime, info.st_size)
+    except FileNotFoundError:
+      continue                          # a clean-up is running
+  return found
+
+
+def shared_files(backups_dir):
+  return _scan(Path(backups_dir) / 'files')
+
+
+def shared_names(backups_dir):
+  return frozenset(shared_files(backups_dir))
+
+
+def _blob(files, sha):
+  return files / sha[:2] / sha
+
+
+def _hash_file(path):
+  digest = hashlib.sha256()
+  with open(path, 'rb') as f:
+    while data := f.read(COPY_CHUNK):
+      digest.update(data)
+  return digest.hexdigest()
+
+
+def _copy_checked(src, dst, sha):
+  """Copy while hashing. dst appears only when the bytes are right and on the disk; False when they are not."""
+  dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+  fd, tmp = tempfile.mkstemp(dir=dst.parent, prefix='.copy-')
+  try:
+    digest = hashlib.sha256()
+    with os.fdopen(fd, 'wb') as out, open(src, 'rb') as f:
+      while data := f.read(COPY_CHUNK):
+        digest.update(data)
+        out.write(data)
+      out.flush()
+      os.fsync(out.fileno())
+    if digest.hexdigest() != sha:
+      return False
+    os.replace(tmp, dst)
+    return True
+  finally:
+    if os.path.exists(tmp):
+      os.unlink(tmp)
+
+
+def _live_paths(data_dir, rel):
+  yield _asset_path(data_dir / 'attachments', rel)
+  if rel.endswith('.bin'):              # its row is committed a moment before the finished upload is moved
+    yield data_dir / 'incoming' / (rel[3:-4] + '.part')
+
+
+def _add_files(rows, data_dir, files, have):
+  """Copy what is not there yet. Returns the attachments whose bytes are gone or wrong: [(id, sha256, reason)].
+
+  A file that is already there with the right size is not read again; the weekly check does that.
+  """
+  wanted, added, missing = {}, [], []
+  for aid, rel, sha, size in rows:
+    wanted.setdefault(sha, []).append((aid, rel, size))
+  for sha, users in wanted.items():
+    if not _SHA.fullmatch(sha or ''):
+      missing += [(aid, sha, 'damaged') for aid, _rel, _size in users]
+      continue
+    if sha in have and have[sha][1] == users[0][2]:
+      continue
+    reason = 'missing'
+    for _aid, rel, _size in users:
+      for path in _live_paths(data_dir, rel):
+        try:
+          if _copy_checked(path, _blob(files, sha), sha):
+            info = _blob(files, sha).stat()
+            have[sha] = (info.st_mtime, info.st_size)
+            added.append(info.st_size)
+            reason = None
+            break
+          reason = 'damaged'
+        except FileNotFoundError:
+          continue
+      if reason is None:
+        break
+    if reason:
+      missing += [(aid, sha, reason) for aid, _rel, _size in users]
+  return added, missing
+
+
+def _file_rows(conn):
+  """(id, path, sha256, size) of every attachment that should have a file. Older schemas know no removed files."""
+  if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'").fetchone():
+    return []
+  removed = 'removed_at' in {r[1] for r in conn.execute('PRAGMA table_info(attachments)')}
+  return conn.execute('SELECT id, storage_relpath, sha256, size_bytes FROM attachments'
+                      + (' WHERE removed_at IS NULL' if removed else '') + ' ORDER BY id').fetchall()
+
+
+def _named_files(snapshot):
+  """The shared files a snapshot needs. Snapshots from before Task #465 carry their files inside."""
+  with closing(sqlite3.connect(snapshot.resolve().as_uri() + '?mode=ro', uri=True)) as c:
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE name='backup_shared_files'").fetchone():
+      return set()
+    return {r[0] for r in c.execute('SELECT sha256 FROM backup_shared_files')}
+
+
+def _drop_unnamed(folder):
+  """Delete the shared files no snapshot names. If one snapshot cannot be read, everything stays. Caller holds the lock."""
+  files, needed = folder / 'files', set()
+  if not files.is_dir():
+    return {'files_removed': 0, 'files_bytes_removed': 0}
+  try:
+    for snapshot in folder.glob('*.sqlite'):
+      needed |= _named_files(snapshot)
+  except sqlite3.Error as exc:
+    return {'files_removed': 0, 'files_bytes_removed': 0, 'files_kept': f'{snapshot.name} cannot be read: {exc}'}
+  count = size = 0
+  for path in list(files.glob('??/*')):
+    if path.name in needed or path.name.removesuffix('.damaged') in needed:
+      continue
+    try:                                # a name that is no hash is a copy that was cut off
+      n = path.stat().st_size
+      path.unlink()
+      count, size = count + 1, size + n
+    except OSError:
+      continue
+  return {'files_removed': count, 'files_bytes_removed': size}
+
+
+def _delete_snapshot(path):
+  path.unlink()
+  Path(str(path) + '.widgets.zip').unlink(missing_ok=True)
+
+
+def _rotate(folder, keep, release_keep):
+  """Nightly backups and backups made by releases each have their own limit. Files with other names stay."""
+  release = sorted((p for p in folder.glob('*.sqlite') if RELEASE_NAME.fullmatch(p.name)),
+                   key=lambda p: int(p.stem.rpartition('-')[2]))
+  nightly = sorted(p for p in folder.glob('lyra-*.sqlite') if not RELEASE_NAME.fullmatch(p.name))
+  removed = []
+  for old in (nightly[:-keep] if keep > 0 else []) + (release[:-release_keep] if release_keep > 0 else []):
+    _delete_snapshot(old)
+    removed.append(old.name)
+  return removed
+
+
+def prune_backups(folder, keep, *, wait=5.0):
+  """Senate's clean-up: keep only the newest snapshots of any kind, and the files they need."""
+  folder = Path(folder)
+  if not folder.is_dir():
+    return {'removed': 0, 'files_removed': 0, 'files_bytes_removed': 0}
+  with backups_lock(folder, wait):
+    snaps = sorted((p for p in folder.glob('*.sqlite') if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True)
+    removed = 0
+    for old in snaps[max(1, int(keep)):]:
+      try:
+        _delete_snapshot(old)
+        removed += 1
+      except OSError:
+        pass
+    return {'removed': removed, **_drop_unnamed(folder)}
+
+
+def _weekly_check(folder, data_dir, db_path, now=None, budget=FULL_CHECK_BUDGET_SEC):
+  """Read every shared file again once a week, the longest unread first. A damaged one is replaced from the live file.
+
+  Runs after the backup and without its lock, so a release never waits for it. What the time does not allow follows next night.
+  """
+  files, started = folder / 'files', time.monotonic()
+  now = time.time() if now is None else now
+  due = sorted((mtime, sha) for sha, (mtime, _size) in _scan(files).items() if mtime <= now - FULL_CHECK_SEC)
+  live, checked, repaired, damaged = None, 0, [], []
+  for _mtime, sha in due:
+    if time.monotonic() - started > budget:
+      break
+    path = _blob(files, sha)
+    try:
+      good = _hash_file(path) == sha
+      if good:
+        os.utime(path, (now, now))
+        checked += 1
+        continue
+    except FileNotFoundError:
+      continue                          # a clean-up removed it
+    if live is None:
+      with closing(sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)) as c:
+        live = {}
+        for _aid, rel, digest, _size in _file_rows(c):
+          live.setdefault(digest, []).append(rel)
+    checked += 1
+    with backups_lock(folder):
+      for rel in live.get(sha, ()):
+        try:
+          if _copy_checked(_asset_path(data_dir / 'attachments', rel), path, sha):
+            repaired.append(sha)
+            break
+        except FileNotFoundError:
+          continue
+      else:
+        try:
+          os.replace(path, path.with_name(sha + '.damaged'))     # what is left of it, out of the way of the next backup
+        except FileNotFoundError:
+          continue
+        damaged.append(sha)
+  return {'checked': checked, 'repaired': repaired, 'damaged': damaged, 'left': max(0, len(due) - checked)}
+
+
+def _snapshot(src, dst, db_path, widget_temp):
+  """The database, and inside or next to it the small assets that can change or go away. Takes no database lock."""
+  widget_temp.unlink(missing_ok=True)
+  src.backup(dst)
+  dst.execute('PRAGMA journal_mode=DELETE')
+  _pack_widgets(dst, db_path.parent / 'attachments', widget_temp)
+  icon_rows = _atrium_icon_rows(dst)
+  if icon_rows:
+    dst.execute('CREATE TABLE backup_atrium_icon_bytes (sha256 TEXT PRIMARY KEY, content BLOB NOT NULL)')
+    icons_root = db_path.parent / 'atrium_icons'
+    for sha, rel in icon_rows:
+      path = _atrium_icon_path(icons_root, sha, rel)
+      if path.is_file():
+        data = path.read_bytes()
+        _check_atrium_icon(sha, data)
+        dst.execute('INSERT INTO backup_atrium_icon_bytes VALUES (?, ?)', (sha, data))
+  # Uploaded avatars live next to the database; keep the ones principals and projects use (missing files
+  # already 404 and are skipped).
+  dst.execute('CREATE TABLE backup_avatar_bytes (name TEXT PRIMARY KEY, content BLOB NOT NULL)')
+  for name in _avatar_names(dst):
+    path = db_path.parent / 'avatars' / name
+    if path.is_file():
+      data = path.read_bytes()
+      _check_avatar(name, data)
+      dst.execute('INSERT INTO backup_avatar_bytes VALUES (?, ?)', (name, data))
+
+
+def backup(db_path, out=None, keep=14, release_keep=10):
+  """Copy a live WAL database with the sqlite3 backup API, add the files it needs, then rotate.
+
+  Inside <data>/backups the attachments go to the shared folder. A copy written anywhere else gets a folder of its own,
+  <name>.files, so that it is complete without the others. No file is copied while a database lock is held.
+  """
   db_path = Path(db_path)
   if not db_path.exists():
     raise FileNotFoundError(f'no database at {db_path}')
+  folder = db_path.parent / 'backups'
   if out:
     target = Path(out)
-    rotate_dir = None
   else:
-    rotate_dir = db_path.parent / 'backups'
-    rotate_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-    target = rotate_dir / f'lyra-{stamp}.sqlite'
+    target = folder / f'lyra-{stamp}.sqlite'
   target.parent.mkdir(parents=True, exist_ok=True)
   if target.resolve() == db_path.resolve():
     raise ValueError('backup target must differ from the live database')
+  shared = target.parent.resolve() == folder.resolve()
+  files = folder / 'files' if shared else Path(str(target) + '.files')
+  with backups_lock(folder) if shared else nullcontext():
+    result = _write_backup(db_path, target, files)
+    result['rotated'] = _rotate(folder, 0 if out else keep, release_keep) if shared else []
+    if shared:
+      result.update(_drop_unnamed(folder))
+    else:
+      needed = _named_files(target)
+      for path in list(files.glob('??/*')):       # left over from an earlier copy with the same name
+        if path.name not in needed:
+          path.unlink()
+  if not out:
+    result['weekly_check'] = _weekly_check(folder, db_path.parent, db_path)
+  return result
+
+
+def _write_backup(db_path, target, files):
   fd, temp = tempfile.mkstemp(dir=target.parent)
   os.close(fd)
   widget_temp = Path(temp + '.widgets.zip')
   widget_archive = Path(str(target) + '.widgets.zip')
-  src = sqlite3.connect(str(db_path))
+  src = sqlite3.connect(str(db_path), timeout=30)
   dst = sqlite3.connect(temp)
   try:
-    # Keep the orphan sweeper from removing files between the snapshot and the copy.
-    guard = sqlite3.connect(str(db_path), timeout=30)
-    try:
-      guard.execute('BEGIN IMMEDIATE')
-      src.backup(dst)
-      dst.execute('PRAGMA journal_mode=DELETE')
-      dst.execute('CREATE TABLE backup_image_bytes (id INTEGER PRIMARY KEY, content BLOB NOT NULL)')
-      _pack_widgets(dst, db_path.parent / 'attachments', widget_temp)
-      assets = list(_assets(dst))
-      # Only message_attachments are immutable; widget-only attachments may be unbound/swept
-      # concurrently, so keep them outside `bound` and copy them while holding BEGIN IMMEDIATE.
-      bound = {r[0] for r in dst.execute('SELECT attachment_id FROM message_attachments')} if assets else set()
-      def pack(aid, rel, digest):
-        data = _asset_path(db_path.parent / 'attachments', rel).read_bytes()
-        _verify(data, digest)
-        dst.execute('INSERT INTO backup_image_bytes VALUES (?, ?)', (aid, data))
-      for asset in assets:
-        if asset[0] not in bound:
-          pack(*asset)
-      # Pack custom Atrium icons while holding BEGIN IMMEDIATE so concurrent deletes cannot race.
-      icon_rows = _atrium_icon_rows(dst)
-      if icon_rows:
-        dst.execute('CREATE TABLE backup_atrium_icon_bytes (sha256 TEXT PRIMARY KEY, content BLOB NOT NULL)')
-        icons_root = db_path.parent / 'atrium_icons'
-        for sha, rel in icon_rows:
-          path = _atrium_icon_path(icons_root, sha, rel)
-          if path.is_file():
-            data = path.read_bytes()
-            _check_atrium_icon(sha, data)
-            dst.execute('INSERT INTO backup_atrium_icon_bytes VALUES (?, ?)', (sha, data))
-    finally:
-      guard.close()
-    # Bound images are immutable. Copy them without blocking live writers.
-    for asset in assets:
-      if asset[0] in bound:
-        pack(*asset)
-    # Uploaded avatars live next to the database; keep the ones principals and projects use (missing files
-    # already 404 and are skipped).
-    dst.execute('CREATE TABLE backup_avatar_bytes (name TEXT PRIMARY KEY, content BLOB NOT NULL)')
-    for name in _avatar_names(dst):
-      path = db_path.parent / 'avatars' / name
-      if path.is_file():
-        data = path.read_bytes()
-        _check_avatar(name, data)
-        dst.execute('INSERT INTO backup_avatar_bytes VALUES (?, ?)', (name, data))
+    # i. Most files are copied before the snapshot, so that little can change between it and the end.
+    have = _scan(files)
+    added, _missing = _add_files(_file_rows(src), db_path.parent, files, have)
+    # ii. Small assets can be deleted while we read them. The next snapshot no longer asks for them.
+    for left in (2, 1, 0):
+      try:
+        _snapshot(src, dst, db_path, widget_temp)
+        break
+      except FileNotFoundError:
+        if not left:
+          raise
+        dst.rollback()
+    # iii. Files that arrived in the meantime. One that is gone is written down and does not stop the backup.
+    rows = _file_rows(dst)
+    more, missing = _add_files(rows, db_path.parent, files, have)
+    added += more
+    gone = {aid for aid, _sha, _reason in missing}
+    dst.execute('CREATE TABLE backup_shared_files (sha256 TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL)')
+    dst.executemany('INSERT OR IGNORE INTO backup_shared_files VALUES (?, ?)',
+                    ((sha, size) for aid, _rel, sha, size in rows if aid not in gone))
+    dst.execute('CREATE TABLE backup_missing_files (attachment_id INTEGER PRIMARY KEY, sha256 TEXT, reason TEXT NOT NULL)')
+    dst.executemany('INSERT INTO backup_missing_files VALUES (?, ?, ?)', missing)
     dst.commit()
     ok = dst.execute('PRAGMA integrity_check').fetchone()[0]
     if ok != 'ok':
       raise RuntimeError(f'backup integrity check failed: {ok}')
+    count, size = dst.execute('SELECT count(*), coalesce(sum(size_bytes), 0) FROM backup_shared_files').fetchone()
     dst.close()
     has_widgets = widget_temp.exists()
     if has_widgets:
@@ -279,14 +564,10 @@ def backup(db_path, out=None, keep=14):
     dst.close()
     src.close()
     Path(temp).unlink(missing_ok=True)
-  removed = []
-  if rotate_dir and keep > 0:
-    snaps = sorted(rotate_dir.glob('lyra-*.sqlite'))
-    for old in snaps[:-keep]:
-      old.unlink()
-      Path(str(old) + '.widgets.zip').unlink(missing_ok=True)
-      removed.append(old.name)
-  result = {'backup': str(target), 'integrity': ok, 'rows': row_counts(target), 'rotated': removed}
+    Path(temp + '-journal').unlink(missing_ok=True)
+  result = {'backup': str(target), 'integrity': ok, 'rows': row_counts(target), 'files_folder': str(files),
+            'files': count, 'files_bytes': size, 'files_added': len(added), 'files_added_bytes': sum(added),
+            'missing_files': [{'attachment_id': aid, 'reason': reason} for aid, _sha, reason in missing]}
   if result['rows'].get('widget_bundles'):
     result['widget_archive'] = str(widget_archive)
   return result
@@ -417,7 +698,58 @@ def _displaced_memory_high(db_path, work, checked_high, wal_stat):
     return checked_high(displaced, 'Displaced database')
 
 
-def restore(src, db_path, force=False, *, memory_id_floor=None):
+def _restore_files(conn, root, src, work, kinds, allow_missing):
+  """Put every attachment back. An intact live file stays; everything is checked against its SHA-256 before it is used.
+
+  Returns the attachments that come back without their file: those the backup already lacked, and with allow_missing
+  also those whose copy is gone or damaged now.
+  """
+  known = ({r[0] for r in conn.execute('SELECT attachment_id FROM backup_missing_files')}
+           if 'backup_missing_files' in kinds else set())
+  folders = (Path(str(src) + '.files'), src.parent / 'files')
+  lost, plan, need = [], [], 0
+  for aid, rel, sha, size in _file_rows(conn):
+    target = _asset_path(root, rel)
+    if target.is_file() and target.stat().st_size == size and _hash_file(target) == sha:
+      continue
+    plan.append((aid, target, sha))
+    need += size
+  if plan and need > shutil.disk_usage(work).free:
+    raise RuntimeError(f'the attachments in this backup need {need} bytes of free disk space')
+  for aid, target, sha in plan:
+    good = False
+    if 'backup_image_bytes' in kinds:
+      row = conn.execute('SELECT content FROM backup_image_bytes WHERE id=?', (aid,)).fetchone()
+      if row is not None and hashlib.sha256(row[0]).hexdigest() != sha:
+        raise ValueError('attachment backup checksum mismatch')
+      if row is not None:
+        root.mkdir(mode=0o700, exist_ok=True)
+        target.parent.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=work, delete=False) as image:
+          image.write(row[0])
+        os.replace(image.name, target)
+        good = True
+    damaged = False
+    for folder in folders if not good and _SHA.fullmatch(sha or '') else ():
+      try:
+        root.mkdir(mode=0o700, exist_ok=True)
+        good = _copy_checked(_blob(folder, sha), target, sha)
+        damaged = damaged or not good
+      except FileNotFoundError:
+        continue
+      if good:
+        break
+    if good:
+      continue
+    if aid not in known and not allow_missing:
+      raise ValueError(f'attachment backup checksum mismatch for attachment {aid}' if damaged else
+                       f'snapshot has no file for attachment {aid}. Keep the "files" folder next to the snapshot, or pass '
+                       '--allow-missing-files to restore without it')
+    lost.append(aid)
+  return lost
+
+
+def restore(src, db_path, force=False, *, memory_id_floor=None, allow_missing=False):
   """Restore into a data directory; refuses to overwrite unless forced."""
   if memory_id_floor is not None and (type(memory_id_floor) is not int or not 0 <= memory_id_floor < 2**53 - 1):
     raise RuntimeError('--memory-id-floor must be a nonnegative integer below 9007199254740991')
@@ -483,20 +815,13 @@ def restore(src, db_path, force=False, *, memory_id_floor=None):
         staged_db.commit()
       if memory_id_floor is not None:
         recovery['memory_id_high'] = high
-      packed = staged_db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_image_bytes'").fetchone()
+      kinds = {r[0] for r in staged_db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'backup_%'")}
+      packed = 'backup_image_bytes' in kinds                          # made before Task #465: the files are inside
       root = db_path.parent / 'attachments'
-      widgets = _restore_widgets(staged_db, root, src, work, packed=bool(packed))
-      for aid, rel, digest in _assets(staged_db):
-        target = _asset_path(root, rel)
-        row = staged_db.execute('SELECT content FROM backup_image_bytes WHERE id=?', (aid,)).fetchone() if packed else None
-        if row is None:
-          raise ValueError(f'snapshot has no file for attachment {aid}')
-        _verify(row[0], digest)
-        root.mkdir(mode=0o700, exist_ok=True)
-        target.parent.mkdir(mode=0o700, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=work, delete=False) as image:
-          image.write(row[0])
-        os.replace(image.name, target)
+      widgets = _restore_widgets(staged_db, root, src, work, packed=packed or 'backup_shared_files' in kinds)
+      lost = _restore_files(staged_db, root, src, Path(work), kinds, allow_missing)
+      if lost:
+        recovery['missing_files'] = lost
       avatars = staged_db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_avatar_bytes'").fetchone()
       staged_avatars = []
       if avatars:
@@ -525,14 +850,14 @@ def restore(src, db_path, force=False, *, memory_id_floor=None):
         missing_icons = sorted(sha for sha, _rel in icon_rows if sha not in packed_shas)
         if missing_icons:
           recovery['missing_atrium_icons'] = missing_icons
-      if packed or avatars or atrium_icons_tbl:
-        for table, present in (
-          ('backup_image_bytes', packed),
-          ('backup_avatar_bytes', avatars),
-          ('backup_atrium_icon_bytes', atrium_icons_tbl),
-        ):
-          if present:
-            staged_db.execute(f'DROP TABLE {table}')
+      # Half-sent files are not part of a backup.
+      unfinished = (staged_db.execute('DELETE FROM attachment_uploads').rowcount
+                    if staged_db.execute("SELECT 1 FROM sqlite_master WHERE name='attachment_uploads'").fetchone() else 0)
+      ours = kinds & {'backup_image_bytes', 'backup_avatar_bytes', 'backup_atrium_icon_bytes', 'backup_shared_files',
+                      'backup_missing_files'}
+      if ours or unfinished:
+        for table in sorted(ours):
+          staged_db.execute(f'DROP TABLE {table}')
         staged_db.commit()
         staged_db.execute('VACUUM')
     finally:

@@ -420,6 +420,7 @@ CREATE TABLE IF NOT EXISTS events (
   payload TEXT NOT NULL
 );
 
+-- removed_at and removed_by (Task #465): the sender or the Owner took this large file out of a sent message.
 CREATE TABLE IF NOT EXISTS attachments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   uploader_id INTEGER NOT NULL REFERENCES principals(id),
@@ -428,7 +429,9 @@ CREATE TABLE IF NOT EXISTS attachments (
   filename TEXT NOT NULL,
   size_bytes INTEGER NOT NULL,
   storage_relpath TEXT NOT NULL UNIQUE,
-  created_at REAL NOT NULL
+  created_at REAL NOT NULL,
+  removed_at REAL,
+  removed_by INTEGER
 );
 CREATE TABLE IF NOT EXISTS message_attachments (
   message_id INTEGER NOT NULL REFERENCES messages(id),
@@ -1917,3 +1920,19 @@ CREATE TABLE IF NOT EXISTS idle_visits (
 CREATE INDEX IF NOT EXISTS ix_idle_visits_person ON idle_visits(principal_id, started_at);
 CREATE INDEX IF NOT EXISTS ix_idle_visits_started ON idle_visits(started_at);
 -- Widget records v65 end
+
+-- Large files v67 begin
+-- Task #465: one row per file that is still arriving in parts. Its bytes wait in <data>/incoming/<id>.part, and the row
+-- counts as used space from the start. It goes away when the file becomes an attachment, is cancelled, or expires.
+CREATE TABLE IF NOT EXISTS attachment_uploads (
+  id TEXT PRIMARY KEY,
+  uploader_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  conversation_id INTEGER,
+  filename TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+  received_bytes INTEGER NOT NULL DEFAULT 0 CHECK (received_bytes BETWEEN 0 AND size_bytes),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_attachment_uploads_person ON attachment_uploads(uploader_id);
+-- Large files v67 end

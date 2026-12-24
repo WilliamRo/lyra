@@ -60,7 +60,7 @@ class SchemaV46Tests(unittest.TestCase):
     return code, out.getvalue() + err.getvalue()
 
   def test_fresh_migrated_and_rolled_back_databases(self):
-    self.assertEqual(SCHEMA_VERSION, 66)
+    self.assertEqual(SCHEMA_VERSION, 67)
     db = Database(self.path)
     self.assertEqual(indexes(db.conn), V46_INDEXES)
     db.close()
@@ -78,7 +78,7 @@ class SchemaV46Tests(unittest.TestCase):
     self.assertEqual((code, 'Expected schema 46' in text), (2, True), text)
     # A v45 database migrates forward again.
     db = Database(self.path)
-    self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '66')
+    self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '67')
     self.assertEqual(indexes(db.conn), V46_INDEXES)
     db.close()
     as_v47(self.path)
@@ -381,7 +381,7 @@ class ReadPoolTests(unittest.TestCase):
             "sys.exit(downgrade_v46.main([sys.argv[1], '--yes']))\n")
     proc = subprocess.run([sys.executable, '-B', '-c', code, str(path), str(TESTS.parent), str(ROOT / 'scripts'), str(TESTS)],
                           cwd=locked, env=env, capture_output=True, text=True, timeout=60)
-    self.assertEqual((proc.returncode, proc.stdout.split()), (0, ['66', '1']), proc.stderr)
+    self.assertEqual((proc.returncode, proc.stdout.split()), (0, ['67', '1']), proc.stderr)
     with sqlite3.connect(path) as c:
       self.assertEqual(c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], '45')
       self.assertEqual(c.execute("SELECT COUNT(*) FROM events WHERE type='qa'").fetchone()[0], 3000)
@@ -391,7 +391,7 @@ class ReadPoolTests(unittest.TestCase):
     try:
       with db.read() as c:
         self.assertIs(c, db.conn)
-        self.assertEqual(c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], '66')
+        self.assertEqual(c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], '67')
       self.assertEqual(db.read_pool_size(), (0, 0))
     finally:
       db.close()

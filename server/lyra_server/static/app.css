@@ -2167,35 +2167,17 @@ dialog.sheet .sheet-form .sheet-actions {
   color: var(--accent); font-size: .82rem; font-weight: 600; text-decoration: none; white-space: nowrap; }
 .file-dl:hover { --ctl-bg: var(--hover); --ctl-bd: color-mix(in srgb, var(--accent) 45%, var(--line-strong));
   background: var(--ctl-host-bg, var(--ctl-bg)); border-color: var(--ctl-host-bd, var(--ctl-bd)); }
-.file-dl:focus-visible, .file-copy:focus-visible, .file-remove:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.file-dl:focus-visible, .file-copy:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 /* states */
 .file-chip.is-gone { background: var(--bg-2); }
 .file-chip.is-gone .file-ico { color: var(--muted); background: var(--card); }
 .file-chip.is-gone .file-name { color: var(--muted); font-weight: 500; }
 .file-dl[aria-disabled="true"] { --ctl-bg: transparent; --ctl-bd: var(--line); color: var(--muted);
   border-color: var(--ctl-host-bd, var(--ctl-bd)); background: var(--ctl-host-bg, var(--ctl-bg)); cursor: not-allowed; }
-.file-chip.is-error { border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); background: var(--bad-wash); }
-.file-chip.is-error .file-ico { color: var(--bad); background: var(--card); }
-.file-chip.is-error .file-meta { color: var(--bad); }
-.file-progress { position: relative; flex: 1; height: 4px; min-width: 60px; max-width: 120px; border-radius: 2px; background: var(--line); overflow: hidden; }
-.file-progress > span { position: absolute; inset: 0 auto 0 0; background: var(--accent); border-radius: 2px; }
-.file-progress.is-checking > span { width: 30%; animation: file-checking 1.2s ease-in-out infinite alternate; }
-@keyframes file-checking { from { left: 0; } to { left: 70%; } }
-@media (prefers-reduced-motion: reduce) {
-  .file-progress.is-checking > span { animation: none; left: 35%; }
-}
-.file-remove { display: inline-grid; place-items: center; width: 28px; height: 28px; min-height: 0; padding: 0;
-  --ctl-r: 50%; border-radius: 50%; border: 1px solid transparent; background: transparent; color: var(--muted); box-shadow: none; }
-.file-remove:hover { --ctl-bg: var(--hover); background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--text); }
-/* in the composer: staged files sit beside staged images, one compact chip each */
-#compose-attachments .file-chip { width: 300px; padding-block: .35rem; }
-#compose-attachments .file-chip .file-ico { width: 30px; height: 30px; }
-#compose-attachments { align-items: center; }
 /* touch and narrow screens: 44 px targets; Download becomes its icon, its label stays for screen readers */
 @media (pointer: coarse), (max-width: 959px) {
   .file-list { max-width: none; }
   .file-dl .file-dl-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  #compose-attachments .file-chip { width: 100%; }
 }
 .file-list:empty { display: none; }
 
@@ -2550,7 +2532,7 @@ body.is-roster-dragging #lyra-tip { display: none; }
   .lyra-select .select-trigger, .lyra-select[data-size="compact"] .select-trigger { height: 44px; min-height: 44px; }
   .task-pager-num { min-width: 44px; }
   .list-pager .pager-btn, button.model-refresh { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
-  .file-dl, .file-remove { width: 44px; height: 44px; padding: 0; justify-content: center; }
+  .file-dl { width: 44px; height: 44px; padding: 0; justify-content: center; }
   .file-copy { position: relative; width: 28px; height: 28px; }
   .file-copy::after { content: ""; position: absolute; inset: -8px; }
 }

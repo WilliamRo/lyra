@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Large files, step 1 (Task #465, schema 67, server and board).** The Owner and agents can send files of any type
+  up to 2 GB. They go up in parts and continue after a lost connection. The board plays videos and recordings in the
+  chat, opens PDFs in a new tab, and gives everything else a card with a download button. Pictures over 10 MB go along
+  as files. The sender or the Owner can remove a sent file; its card then says "Removed".
+- **Smaller backups (Task #465).** Every attachment is copied once into a folder shared by all backups instead of into
+  each of them. Backups made by releases now have their own limit (10). Older backups can still be restored.
+  `scripts/downgrade_v66.py` returns to schema 66 and lists the large files it has to let go.
+
 - **Quick choices, simpler questions, safer policy hooks (Task #466, version 1.1.0, no schema change).**
   - In an Owner DM, options that an agent wrote as plain text appear as small buttons above the message box. A click only
     fills the box. The buttons belong to the newest agent message and leave when anything follows it. The code

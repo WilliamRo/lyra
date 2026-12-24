@@ -2089,7 +2089,8 @@
       stat('Database', fmtBytes(st.db_bytes), 'SQLite with WAL'),
       stat('Attachments', fmtBytes(st.attachments_bytes), `${fmtNum(st.attachments_count)} files`),
       stat('Orphaned uploads', `${fmtNum(st.orphan_attachments_count)}`, fmtBytes(st.orphan_attachments_bytes)),
-      stat('Backups', fmtBytes(st.backups_bytes), `${fmtNum(st.backups_count)} files`),
+      stat('Backups', fmtBytes(st.backups_bytes), `${fmtNum(st.backups_count)} files` + (st.backup_files_count
+        ? `, with ${fmtNum(st.backup_files_count)} shared attachments` : '')),
       stat('Events', fmtNum(st.events_count), 'SSE replay log'),
       stat('Messages', fmtNum(st.messages_count)),
       stat('Host disk', disk.free_bytes != null ? `${fmtBytes(disk.free_bytes)} free` : 'unknown',

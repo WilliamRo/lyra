@@ -467,6 +467,11 @@ class Settings:
   max_catalog_body_bytes: int = 1024 * 1024
   max_attachment_bytes: int = 10 * 1024 * 1024
   max_file_attachment_bytes: int = 2 * 1024 * 1024
+  # Task #465: any other file type or size arrives in parts, for the Owner and agents. An upload nobody continues for
+  # upload_ttl_sec is dropped, and storage_reserve_gb always stays free on the disk.
+  max_large_file_bytes: int = 2 * 1024 * 1024 * 1024
+  upload_ttl_sec: int = 7200
+  storage_reserve_gb: float = 2.0
   max_avatar_bytes: int = 512 * 1024
   atrium_icon_max_upload_bytes: int = 1024 * 1024
   atrium_icon_max_count: int = 128
@@ -498,6 +503,7 @@ class Settings:
   group_loop_max_hops: int = 0
   servers_file: str = ''
   backup_keep: int = 14
+  backup_release_keep: int = 10             # Task #465: backups made by releases have their own limit; 0 keeps them all
   login_max_failures: int = 5
   login_window_sec: int = 900
   mcp_access_token_ttl_sec: int = 3600
@@ -787,6 +793,10 @@ def validate(s):
     problems.append('LYRA_CHECKIN_TTL_SEC must exceed LYRA_CHECKIN_INTERVAL_SEC')
   if s.checkin_busy_grace_sec < s.checkin_ttl_sec:
     problems.append('LYRA_CHECKIN_BUSY_GRACE_SEC must be at least LYRA_CHECKIN_TTL_SEC')
+  if min(s.max_large_file_bytes, s.backup_release_keep, s.storage_reserve_gb) < 0:
+    problems.append('LYRA_MAX_LARGE_FILE_BYTES, LYRA_BACKUP_RELEASE_KEEP and LYRA_STORAGE_RESERVE_GB must be nonnegative')
+  if s.upload_ttl_sec < 60:
+    problems.append('LYRA_UPLOAD_TTL_SEC must be at least 60')
   if s.event_retention_days < 1:
     problems.append('LYRA_EVENT_RETENTION_DAYS must be at least 1')
   if s.progress_payload_retention_sec < 0:

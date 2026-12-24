@@ -1144,18 +1144,33 @@ _TEXT_MIMES = frozenset({'text/plain', 'text/x-patch'})
 READ_ATTACHMENT_DEFAULT_BYTES = 64 * 1024
 
 
-def _h_read_attachment(app, principal, args, *, guest_mask=None):
+def load_attachment(app, principal, args):
+  """Read an attachment from the disk without the database lock (Task #465). _h_read_attachment decides who may have it."""
   _check_allowed_args('read_attachment', args, frozenset({'attachment_id', 'max_bytes'}))
   aid = _req_int(args, 'attachment_id')
+  _opt_int(args, 'max_bytes', minimum=1, maximum=262144)
+  ra = principal['kind'] == 'agent' and _read_all(app, principal)
+  row, data = app.read_attachment(principal, aid, include_all=ra)
+  thumb, inline_cap = None, app.settings.mcp_inline_attachment_bytes
+  if row['mime_type'] in _IMAGE_MIMES and len(data) > inline_cap:
+    _row, thumb_bytes, is_thumb = app.read_attachment_thumbnail(principal, aid, include_all=ra)
+    thumb = thumb_bytes if is_thumb and len(thumb_bytes) <= inline_cap else None
+  return ra, row, data, thumb
+
+
+def _h_read_attachment(app, principal, args, *, guest_mask=None, loaded=None):
+  read_all, first, data, thumb = loaded or load_attachment(app, principal, args)
+  aid = first['id']
   max_bytes = _opt_int(args, 'max_bytes', minimum=1, maximum=262144) or READ_ATTACHMENT_DEFAULT_BYTES
   inline_cap = app.settings.mcp_inline_attachment_bytes
-  with app.db.lock:  # one boundary: eligibility, the read and its audit, as for read_conversation (Task #242)
+  with app.db.lock:  # one boundary: eligibility, as it is now, and the audit of this read (Task #242)
     ra = guest_mask is None and _read_all(app, principal)
-    row, data = app.read_attachment(principal, aid, include_all=ra)
-    thumb = None
-    if row['mime_type'] in _IMAGE_MIMES and len(data) > inline_cap:
-      _row, thumb_bytes, is_thumb = app.read_attachment_thumbnail(principal, aid, include_all=ra)
-      thumb = thumb_bytes if is_thumb and len(thumb_bytes) <= inline_cap else None
+    if read_all and not ra:
+      raise ApiError(403, 'not_member', 'read access changed')
+    row = app._attachment_row(principal, aid, ra)
+    if (row['removed_at'] is not None
+        or (row['conversation_id'], row['storage_relpath']) != (first['conversation_id'], first['storage_relpath'])):
+      raise ApiError(403, 'attachment_forbidden', 'read access changed')
     _note_reads(app, principal, ra, [row['conversation_id']], 'read_attachment')
   meta = {'id': row['id'], 'filename': row['filename'], 'mime_type': row['mime_type'], 'size_bytes': row['size_bytes'],
           'sha256': row['sha256'], 'conversation_id': row['conversation_id'], 'created_at': row['created_at']}
@@ -1181,6 +1196,8 @@ def _h_read_attachment(app, principal, args, *, guest_mask=None):
     meta.update(kind='text', truncated=len(data) > max_bytes, returned_bytes=len(clipped.encode('utf-8')), text=clipped)
     return 200, {}, _tool_ok_blocks(meta, [{'type': 'text', 'text': clipped}])
   meta.update(kind='binary', inline=False, note='binary file: content is not sent inline; verify it by its SHA-256')
+  if data is None and guest_mask is None:         # Task #465: only ever streamed, never read here
+    meta['note'] += f'. An agent credential can download it from /api/v1/attachments/{row["id"]}, in ranges if needed'
   return 200, {}, _tool_ok_blocks(meta, [])
 
 

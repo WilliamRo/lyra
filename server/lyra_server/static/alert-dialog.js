@@ -19,6 +19,8 @@
     'retry': { yes: 'Retry', title: 'Retry delivery?',
       text: 'The agent may have received it already; it will be marked as a retry.' },
     'missing-files': { yes: 'Remove', title: 'Remove missing files?', text: '{} will be removed from this draft.' },
+    'remove-file': { danger: true, yes: 'Remove', title: 'Remove {}?',
+      text: "Nobody can open it any more. The message stays. Server backups keep a copy until they expire." },
     'revoke': { danger: true, yes: 'Revoke', title: 'Revoke {}?', text: 'Its waiting messages will fail.' },
     'discard-comment': { danger: true, yes: 'Discard', no: 'Keep writing', title: 'Discard this unsent comment?' },
     'cancel-invite': { danger: true, yes: 'Cancel invite', no: 'Keep invite', title: 'Cancel the invite for {}?',
@@ -38,6 +40,7 @@
 
   // The title over an error. The text under it is the reason the server or the browser gave.
   const FAILED = {
+    'remove-file': "Couldn't remove {}",
     'revoke': "Couldn't revoke {}",
     'readmit': "Couldn't re-admit {}",
     'hold': "Couldn't change delivery for {}",

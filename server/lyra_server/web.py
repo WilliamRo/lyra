@@ -17,7 +17,7 @@ import time
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .attachments import (
-  FILE_TYPES, WIDGET_GUEST_MAX_BYTES, WIDGET_GUEST_MAX_FILES, _SHA256_RE, file_upload,
+  FILE_TYPES, WIDGET_GUEST_MAX_BYTES, WIDGET_GUEST_MAX_FILES, _SHA256_RE, file_upload, is_large_row,
   shell_attachment_limits, shell_upload_limit, thumbnail_filename,
 )
 from .accounts import COOKIE_NAME
@@ -30,6 +30,7 @@ from .mcp import JsonRpcError, OAuthError
 from .ci import MAX_BODY_BYTES as CI_MAX_BODY_BYTES
 from .security import token_hash
 from .guest_stream import GuestStream
+from .large_files import OPENABLE_TYPES, PART_BYTES, parse_range
 from . import guest_redact
 from .guest_views import guest_comment_thread, guest_message, guest_pin, guest_run
 from .guest_tokens import guest_api_error, guest_identity, guest_sse_slot_cancelled, invalid_guest_token
@@ -40,9 +41,10 @@ from .snapshots import CompactSnapshot, json_bytes
 
 log = logging.getLogger('lyra.web')
 
+# media-src: a guest who has just signed in is still on the login page's policy and may play a recording (Task #465).
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self'; "
        "style-src-attr 'unsafe-inline'; img-src 'self'; "
-       "connect-src 'self'; font-src 'self'; manifest-src 'self'; frame-src 'self'; frame-ancestors 'none'; "
+       "connect-src 'self'; media-src 'self'; font-src 'self'; manifest-src 'self'; frame-src 'self'; frame-ancestors 'none'; "
        "base-uri 'none'; form-action 'self'")
 # Task #351 / #375: the message widget shell. Author code runs inline in an iframe sandbox="allow-scripts"
 # (an opaque origin) with no network, forms, plugins, workers, child frames, or base URL, framed only by
@@ -64,9 +66,9 @@ WIDGET_HDF5_WORKER_CSP = (
 
 OWNER_INDEX_CSP = (
   CSP.replace("img-src 'self';", "img-src 'self' blob:; worker-src 'self';")
-     .replace("connect-src 'self';", "connect-src 'self'; media-src blob:;")
+     .replace("media-src 'self';", "media-src 'self' blob:;")
 )
-GUEST_INDEX_CSP = CSP.replace("connect-src 'self';", "connect-src 'self'; media-src blob:;")
+GUEST_INDEX_CSP = CSP.replace("media-src 'self';", "media-src 'self' blob:;")
 STATIC_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
                 '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml',
                 '.json': 'application/json', '.woff2': 'font/woff2', '.woff': 'font/woff',
@@ -1644,6 +1646,8 @@ def h_attachment_limits(ctx):
     'max_attachments_per_widget': max_widget_files,
     'max_widget_media_bytes': max_widget_bytes,
   }
+  if not ctx.is_guest:
+    limits.update(max_large_file_bytes=ctx.settings.max_large_file_bytes, upload_part_bytes=PART_BYTES)
   if ctx.principal['kind'] == 'agent':
     limits['max_avatar_bytes'] = ctx.settings.max_avatar_bytes
   return limits
@@ -1692,6 +1696,103 @@ def h_upload(ctx):
   return {'attachment': ctx.app.upload_attachment(ctx.principal, raw, name, cid, mime)}
 
 
+@route('POST', r'/api/v1/attachments/uploads', EITHER)
+def h_upload_start(ctx):
+  b = ctx.body()
+  ctx.response_status = 201
+  return ctx.app.start_upload(ctx.principal, b.get('filename'), b.get('size_bytes'), b.get('conversation_id'))
+
+
+@route('GET', r'/api/v1/attachments/uploads/([0-9a-f]{48})', EITHER)
+def h_upload_state(ctx, uid):
+  return ctx.app.upload_state(ctx.principal, uid)
+
+
+@route('PUT', r'/api/v1/attachments/uploads/([0-9a-f]{48})', EITHER)
+def h_upload_part(ctx, uid):
+  data = ctx.read_bytes(PART_BYTES, 'part_too_large')
+  offset = ctx.query().get('offset', '')
+  if not re.fullmatch('[0-9]{1,18}', offset):
+    raise ApiError(422, 'bad_offset', 'offset must be a number of bytes')
+  return ctx.app.upload_part(ctx.principal, uid, int(offset), data)
+
+
+@route('DELETE', r'/api/v1/attachments/uploads/([0-9a-f]{48})', EITHER)
+def h_upload_cancel(ctx, uid):
+  return ctx.app.cancel_upload(ctx.principal, uid)
+
+
+@route('DELETE', r'/api/v1/attachments/(\d{1,19})', EITHER)
+def h_attachment_remove(ctx, aid):
+  return ctx.app.remove_attachment(ctx.principal, int(aid), unsent_only=ctx.query().get('unsent') == '1')
+
+
+STREAM_CHUNK = 256 * 1024
+STREAM_RECHECK_SEC = 30.0
+
+
+def _recheck_download(ctx, row, scope):
+  """May this person still have this file? Asked again and again while a long download runs."""
+  app = ctx.app
+  with app.db.read():
+    if ctx.principal['kind'] == 'agent':
+      _refresh_agent(ctx)
+      if scope[0] and read_scope.membership(app, ctx.principal, scope[0])[1]:
+        raise ApiError(403, 'not_member', 'conversation membership changed')
+    elif not ctx.guest_api:                       # _attachment_row looks at a Guest's token or remote session itself
+      user = app.user_for_cookie(ctx.cookie(), touch=False)
+      if not user or user['principal_id'] != ctx.principal['id']:
+        raise ApiError(401, 'login_required', 'please sign in')
+    current = app._attachment_row(ctx.principal, row['id'], ctx.can_read_all)
+    if current['removed_at'] is not None or _attachment_binding(current) != _attachment_binding(row):
+      raise ApiError(410, 'attachment_removed', 'This file was removed')
+
+
+def _send_large_file(ctx, row, name, scope):
+  """Stream a large file, or the one range a player asks for (Task #465). No bytes are read under a database lock."""
+  size, h = row['size_bytes'], ctx.h
+  owner = ctx.principal['kind'] == 'owner'
+  opens = row['mime_type'] in OPENABLE_TYPES
+  etag = f'"{row["sha256"]}"'
+  extra = {'Content-Disposition': f"{'inline' if opens else 'attachment'}; filename*=UTF-8''" + quote(name, safe=''),
+           'Vary': 'Cookie, Authorization', 'Accept-Ranges': 'bytes', 'ETag': etag, 'X-Accel-Buffering': 'no'}
+  cache = 'private, no-cache' if owner else 'private, no-store'
+  if owner and etag_matches(h.headers.get('If-None-Match'), etag):
+    h._headers(304, row['mime_type'], None, extra, cache=cache)
+    return
+  if_range = h.headers.get('If-Range')
+  part = parse_range(h.headers.get('Range'), size) if if_range is None or if_range.strip() == etag else None
+  if part is False:
+    h._headers(416, row['mime_type'], 0, {**extra, 'Content-Range': f'bytes */{size}'}, cache=cache)
+    return
+  first, last = part or (0, size - 1)
+  with ctx.app.download_slot(ctx.principal['id']):
+    try:
+      f = open(ctx.app.settings.attachments_path / row['storage_relpath'], 'rb')
+    except FileNotFoundError:
+      raise ApiError(410, 'attachment_gone', 'No longer available') from None
+    with f:
+      if part:
+        extra['Content-Range'] = f'bytes {first}-{last}/{size}'
+      h._headers(206 if part else 200, row['mime_type'], last - first + 1, extra, cache=cache)
+      left, checked = last - first + 1, time.monotonic()
+      f.seek(first)
+      try:
+        while left:
+          data = f.read(min(STREAM_CHUNK, left))
+          if not data:
+            break
+          h.wfile.write(data)
+          left -= len(data)
+          if left and time.monotonic() - checked >= STREAM_RECHECK_SEC:
+            _recheck_download(ctx, row, scope)
+            checked = time.monotonic()
+      except (ApiError, OSError):
+        pass                                      # the headers are out, so all that is left is to hang up
+      if left:
+        h.close_connection = True
+
+
 @route('GET', r'/api/v1/attachments/(\d+)', SHARED)
 def h_image(ctx, aid):
   q = ctx.query()
@@ -1701,6 +1802,7 @@ def h_image(ctx, aid):
   owner_cache = ctx.principal['kind'] == 'owner'
   inm = ctx.h.headers.get('If-None-Match') if owner_cache else None
   agent = ctx.principal['kind'] == 'agent'
+  scope = None
   if agent:
     # Capture the original binding and membership without pinning a reader
     # during disk access or preview generation.
@@ -1730,6 +1832,8 @@ def h_image(ctx, aid):
   mime = 'image/webp' if is_webp else row['mime_type']
   if ctx.is_guest:
     name = guest_redact.for_viewer(ctx.app.db, ctx.principal).text(name)
+  if is_large_row(row):
+    return _send_large_file(ctx, row, name, scope)
   fallback = name.encode('ascii', 'replace').decode('ascii')
   disposition = f'inline; filename="{fallback}"; filename*=UTF-8\'\'{quote(name)}'
   if not is_webp and row['mime_type'] in FILE_TYPES.values():
@@ -1758,10 +1862,7 @@ def h_image(ctx, aid):
         ctx.h._headers(304, mime, None, extra, cache=cache)
         return
   if raw is None:
-    try:
-      raw = (ctx.app.settings.attachments_path / row['storage_relpath']).read_bytes()
-    except FileNotFoundError:
-      raise ApiError(410, 'attachment_gone', 'No longer available') from None
+    raw = ctx.app._read_whole(row)
   ctx.h._headers(200, mime, len(raw), extra, cache=cache)
   ctx.h.wfile.write(raw)
 
@@ -1869,10 +1970,7 @@ def h_widget_media_get(ctx, mid, aid):
         ctx.h._headers(304, mime, None, extra, cache=cache)
         return
   if raw is None:
-    try:
-      raw = (ctx.app.settings.attachments_path / row['storage_relpath']).read_bytes()
-    except FileNotFoundError:
-      raise ApiError(410, 'attachment_gone', 'No longer available') from None
+    raw = ctx.app._read_whole(row)
   ctx.h._headers(200, mime, len(raw), extra, cache=cache)
   ctx.h.wfile.write(raw)
 
@@ -3436,7 +3534,8 @@ class Handler(BaseHTTPRequestHandler):
             immutable = fn is h_widget_bundle and ctx.principal['kind'] == 'owner' and 'sha256' in ctx.query()
             cache = 'private, max-age=3600, immutable' if immutable else 'private, no-store'
             self._json(ctx.response_status, out, ctx.cookie_out, {'Vary': 'Cookie, Authorization'}, cache=cache)
-          elif fn in (h_widget_state, h_widget_chat_list, h_widget_audit, h_widget_collaborators_get,
+          elif fn in (h_upload_start, h_upload_state, h_upload_part, h_attachment_remove,
+                        h_widget_state, h_widget_chat_list, h_widget_audit, h_widget_collaborators_get,
                         h_widget_media_list, h_widget_code, h_widget_rename, h_widget_lease_acquire,
                         h_widget_lease_release, h_widget_reopen, h_conv_widgets_list, h_widgets_search,
                         h_widget_bot_issue, h_widget_bot_get,

@@ -249,7 +249,7 @@
     return [];
   }
 
-  // --- 2. The pills. Uses the board's own globals: S, $, h, MOD, nearBottom, focusComposer, enterThread. ----------
+  // --- 2. The pills. Uses the board's own globals: S, $, h, FILES, nearBottom, focusComposer, enterThread. ----------
 
   let row = null;                    // the pills, first in the composer
   let options = [];
@@ -324,7 +324,7 @@
     if (i < 0) {
       if (ev.key !== 'ArrowUp' || !row.getClientRects().length) return;
       const staged = $('compose-attachments');
-      if (ev.target === box ? box.selectionEnd || S.mention.open || stagedControls(staged).length : !staged.contains(ev.target)) return;
+      if (ev.target === box ? box.selectionEnd || S.mention.open || FILES?.controls(staged).length : !staged.contains(ev.target)) return;
       ev.preventDefault(); ev.stopPropagation();
       all[Math.max(0, all.findIndex(pill => pill.getAttribute('aria-pressed') === 'true'))].focus();
       return;

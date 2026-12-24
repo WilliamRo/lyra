@@ -543,8 +543,10 @@ class BootstrapSnapshotTests(ServerCase):
         try:
           tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
           self.assertNotIn('backup_thumb_bytes', tables)
-          packed = dict(conn.execute('SELECT id, content FROM backup_image_bytes'))
-          self.assertEqual(packed[shared_att['id']], raw_png)
+          named = {r[0] for r in conn.execute('SELECT sha256 FROM backup_shared_files')}
+          self.assertEqual({p.name for p in Path(f'{bk_file}.files').glob('??/*')}, named)
+          sha = shared_att['sha256']
+          self.assertEqual((Path(f'{bk_file}.files') / sha[:2] / sha).read_bytes(), raw_png)
         finally:
           conn.close()
 

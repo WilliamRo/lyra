@@ -223,7 +223,7 @@ class ThreadTests(ts.ServerCase):
       history = c.execute('SELECT * FROM task_history ORDER BY id').fetchall()
     for _ in range(2):
       with closing(Database(path)) as db:
-        self.assertEqual(db._version(), 66)
+        self.assertEqual(db._version(), 67)
         rows = [tuple(row) for row in db.all('SELECT * FROM tasks ORDER BY id')]
         self.assertEqual(rows, [row + ('task',) for row in old])
         self.assertEqual([tuple(row) for row in db.all('SELECT * FROM task_history ORDER BY id')], history)
@@ -273,7 +273,7 @@ class ThreadTests(ts.ServerCase):
         c.execute('UPDATE tasks SET version=version-1 WHERE id=?', (direct['id'],))
     for _ in range(2):
       with closing(Database(path)) as db:
-        self.assertEqual(db._version(), 66)
+        self.assertEqual(db._version(), 67)
         self.assertIsNone(db.one('PRAGMA foreign_key_check'))
         self.assertEqual(db.one('PRAGMA integrity_check')[0], 'ok')
       with closing(sqlite3.connect(path)) as c:

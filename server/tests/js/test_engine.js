@@ -368,6 +368,10 @@
     var d = s.drafts.load(k);
     assert.deep(d.attachments, [{ id: 7, filename: 'plot.png', mime_type: 'image/png', size_bytes: 900 },
                                 { id: 9, filename: 'image', mime_type: null, size_bytes: null }]);
+    var types = ['text/plain', 'application/octet-stream', 'application/pdf', 'video/mp4', 'audio/wav', 'application/xhtml+xml'];
+    s.drafts.save(k, { text: '', attachments: types.map(function (t, i) { return { id: i + 1, filename: 'f' + i, mime_type: t }; }) });
+    assert.deep(s.drafts.load(k).attachments.map(function (a) { return a.kind + ' ' + a.mime_type; }),
+      types.slice(0, 5).map(function (t) { return 'file ' + t; }).concat('undefined null'));
     s.drafts.save(k, { text: '', attachments: [] });
     assert.eq(s.drafts.load(k), null, 'empty text with no images deletes the draft');
   });

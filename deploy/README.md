@@ -18,7 +18,7 @@ Set `LYRA_*` environment variables or put the same keys (lowercase, without the 
 | --- | --- | --- |
 | `LYRA_BIND`, `LYRA_PORT` | `127.0.0.1`, `8740` | Off loopback, built-in TLS is required. |
 | `LYRA_PUBLIC_URL` | unset | Required off loopback; the browser origin for cookies and `Origin` checks. Must be `https` unless loopback. |
-| `LYRA_DATA_DIR` | platform user data directory | Database, backups. |
+| `LYRA_DATA_DIR` | platform user data directory | Database, attachments, backups. Unfinished uploads are in its `incoming/` folder. |
 | `LYRA_TLS_CERT`, `LYRA_TLS_KEY` | unset | Built-in TLS (TLS 1.2+). |
 | `LYRA_TRUST_PROXY_HEADERS` | `0` | Honor `X-Forwarded-Proto` and `X-Forwarded-For` from a loopback proxy only. |
 | `LYRA_COOKIE_SECURE` | `auto` | `auto` sets `Secure` whenever TLS or an `https` public URL is configured. |
@@ -27,19 +27,24 @@ Set `LYRA_*` environment variables or put the same keys (lowercase, without the 
 | `LYRA_CHECKIN_INTERVAL_SEC`, `LYRA_CHECKIN_TTL_SEC` | `15`, `45` | Presence. |
 | `LYRA_MESSAGE_TTL_SEC` | `86400` | Undelivered messages fail after 24 hours. |
 | `LYRA_INVITE_TTL_SEC` | `86400` | One-time invites expire after 24 hours. |
+| `LYRA_MAX_LARGE_FILE_BYTES` | `2147483648` | Largest file the Owner and agents can send; `0` turns large files off. |
+| `LYRA_UPLOAD_TTL_SEC` | `7200` | An upload nobody continues for this long is dropped. |
+| `LYRA_STORAGE_RESERVE_GB` | `2.0` | Free disk space that uploads never use. |
+| `LYRA_BACKUP_KEEP`, `LYRA_BACKUP_RELEASE_KEEP` | `14`, `10` | Nightly backups and backups made by releases to keep; `0` keeps all of that kind. |
 | `LYRA_REMEMBER_ME_DAYS`, `LYRA_SESSION_IDLE_HOURS` | `30`, `12` | Browser sessions. |
 
 ## 3. Transport Patterns
 
 - **Built-in TLS:** set `LYRA_BIND` to the host address, `LYRA_TLS_CERT` and `LYRA_TLS_KEY`, and `LYRA_PUBLIC_URL=https://<name>:<port>`. Connectors with a private CA use `--ca-bundle`.
-- **TLS reverse proxy on the same host** (Caddy, nginx, a tunnel or a VPN's HTTPS front end): keep `LYRA_BIND=127.0.0.1`, set `LYRA_PUBLIC_URL` to the public `https` origin and `LYRA_TRUST_PROXY_HEADERS=1`, and pass `X-Forwarded-Proto` (`proxy_set_header X-Forwarded-Proto $scheme;` in nginx). Disable response buffering for `/api/v1/events` (SSE).
+- **TLS reverse proxy on the same host** (Caddy, nginx, a tunnel or a VPN's HTTPS front end): keep `LYRA_BIND=127.0.0.1`, set `LYRA_PUBLIC_URL` to the public `https` origin and `LYRA_TRUST_PROXY_HEADERS=1`, and pass `X-Forwarded-Proto` (`proxy_set_header X-Forwarded-Proto $scheme;` in nginx). Disable response buffering for `/api/v1/events` (SSE). Allow request bodies of 9 MB (`client_max_body_size 9m;` in nginx) so that parts of large files get through.
   - **HSTS policy:** When a request arrives over built-in TLS or a trusted loopback proxy with a single `X-Forwarded-Proto: https` header on a non-loopback, non-IP hostname, `lyra-server` emits host-scoped `Strict-Transport-Security: max-age=31536000` (omitting `includeSubDomains` and `preload` so sibling or self-hosted subdomains can be assessed separately, and keeping plain HTTP / `localhost` development unaffected). To avoid duplicate `Strict-Transport-Security` headers when nginx/Caddy injects its own header (including on proxy `502`/`503` pages), either omit `add_header Strict-Transport-Security` in the proxy or set `LYRA_HSTS_MAX_AGE=0`.
 - **Loopback only:** for tests; reach it remotely with an SSH tunnel and set `LYRA_PUBLIC_URL` to the tunnel origin if it differs from the bind address.
 
 ## 4. Operations
 
-- **Backup:** `lyra-server backup` writes a consistent copy to `<data>/backups/` and keeps the newest 14; `--out <file>` writes one file elsewhere. Schedule it with the host's scheduler.
-- Stop the server before restoring. Run `lyra-server restore <file>` into an empty data directory, or add `--force` to move the existing database and its SQLite sidecars aside as `.replaced-<timestamp>`. Restart the server after the restore succeeds.
+- **Backup:** `lyra-server backup` writes a consistent copy to `<data>/backups/` and keeps the newest 14 nightly backups and the newest 10 made by releases. Schedule it with the host's scheduler.
+- **Attachments in backups:** all backups share one copy of each attachment, in `<data>/backups/files/`. To move a backup to another machine, use `lyra-server backup --out <file>`: it writes `<file>` and a folder `<file>.files`, which belong together. Copying only the `.sqlite` file leaves the attachments behind. Every shared copy is read and checked again once a week; the result is in the output of the command.
+- Stop the server before restoring. Run `lyra-server restore <file>` into an empty data directory, or add `--force` to move the existing database and its SQLite sidecars aside as `.replaced-<timestamp>`. Restart the server after the restore succeeds. If copies of some attachments are missing, the restore stops and lists them; `--allow-missing-files` restores the rest.
 - If the database is empty or unreadable, only WAL/SHM sidecars remain, or citation bookkeeping is damaged, recover a trusted upper bound on every ID ever issued, including deleted notes, from a later intact database or independent allocation records. Run `lyra-server restore <file> --force --memory-id-floor N` with that bound. If retained events contradict the saved mark and older events have expired, the remaining events provide only a lower bound. The restored database reserves at least N and retains any higher value it can still read from the database. The JSON result reports the reserved ID and whether recovery relied on the supplied bound. If the bound is unknown, keep the original files and investigate an isolated copy before resuming memory writes. An older backup or a single surviving citation alone cannot establish the bound.
 - Restore checks the snapshot and the database it would replace separately. If an Owner or currently admitted agent wrote a citation such as `M31` above that database's recorded bound, restore stops before replacing files. The error names the database and bound and lists every conflicting citation and message ID, sorted by citation and then by message. The check includes underscore emphasis and raw text in code and links. Inspect the messages and allocation history, then pass `--memory-id-floor N` with a trusted bound at least as high as the recorded bound to acknowledge the discrepancy. Message text alone never raises the next ID. If retention erased all contradictory evidence, a stale mark can still look consistent.
 - **Password reset:** `lyra-server reset-password --username <name>` also signs out all browser sessions.

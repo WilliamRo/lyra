@@ -815,7 +815,7 @@ class GuestsMixin(GuestTokensMixin):
     if kind == 'principal':
       return [('principal', {'id': data['id']})]
     fields = {'conversation': ('id', 'conversation_id', 'project_id', 'task_id'),
-              'message': ('id', 'conversation_id', 'sender_id', 'compact'), 'reaction': ('message_id', 'conversation_id'),
+              'message': ('id', 'conversation_id', 'sender_id', 'compact'), 'reaction': ('message_id', 'conversation_id', 'attachments'),
               'comment': ('op', 'highlight_color', 'thread_id', 'parent_message_id', 'conversation_id', 'dismissed', 'sender_id', 'message_id'),
               'widget': ('conversation_id', 'message_id', 'rev', 'ended', 'ended_reason', 'reopened', 'summary',
                          'bundle_sha256',

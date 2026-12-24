@@ -6,7 +6,7 @@ from . import __version__, guest_redact
 from .events import ApiError
 from .guest_tokens import guest_api_error, guest_identity
 from .guest_views import guest_message, guest_pin
-from .mcp_tools import JsonRpcError, _h_read_attachment, _tool_err, _tool_ok
+from .mcp_tools import JsonRpcError, _h_read_attachment, _tool_err, _tool_ok, load_attachment
 
 _ID = {'type': 'integer', 'minimum': 1, 'maximum': 2**63 - 1}
 _CURSOR = {**_ID, 'minimum': 0}
@@ -122,6 +122,12 @@ def handle_guest_rpc(app, guest, req, protocol):
     app.charge_guest_write(guest)
   else:
     app.charge_guest_read(guest)
+  loaded = None
+  if method == 'tools/call' and name == 'read_attachment' and _valid(_SCHEMAS[name], params.get('arguments', {})):
+    try:
+      loaded = load_attachment(app, guest, params.get('arguments', {}))     # the file is read without the DB lock
+    except ApiError as exc:
+      loaded = exc
   # Writes revalidate inside their transaction. Never hold the DB lock across event notification.
   with nullcontext() if write else app.db.lock, guest_redact.projection(app.db) as mask:
     if not write:
@@ -145,7 +151,9 @@ def handle_guest_rpc(app, guest, req, protocol):
         raise JsonRpcError(200, -32602, 'unknown tool or invalid arguments', rpc_id)
       try:
         if name == 'read_attachment':
-          _, _, result = _h_read_attachment(app, guest, args, guest_mask=mask)
+          if isinstance(loaded, ApiError):
+            raise loaded
+          _, _, result = _h_read_attachment(app, guest, args, guest_mask=mask, loaded=loaded)
         else:
           result = _tool_ok(mask.project(_call(app, guest, name, args)))
       except ApiError as exc:

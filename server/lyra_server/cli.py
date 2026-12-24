@@ -103,13 +103,14 @@ def cmd_reset_password(args):
 
 def cmd_backup(args):
   s = _settings(args)
-  _print(backup_mod.backup(s.db_path, out=args.out, keep=s.backup_keep))
+  _print(backup_mod.backup(s.db_path, out=args.out, keep=s.backup_keep, release_keep=s.backup_release_keep))
   return 0
 
 
 def cmd_restore(args):
   s = _settings(args)
-  _print(backup_mod.restore(args.source, s.db_path, force=args.force, memory_id_floor=args.memory_id_floor))
+  _print(backup_mod.restore(args.source, s.db_path, force=args.force, memory_id_floor=args.memory_id_floor,
+                            allow_missing=args.allow_missing_files))
   return 0
 
 
@@ -155,12 +156,14 @@ def build_parser():
       sp.add_argument('--no-starter-skills', action='store_true', help='skip the default organization skills')
   add('seed-skills', cmd_seed_skills, 'install missing starter organization skills')
   sp = add('backup', cmd_backup, 'online backup with rotation')
-  sp.add_argument('--out', help='explicit target file (skips rotation)')
+  sp.add_argument('--out', help='explicit target file; outside the backups folder it gets its own complete set of files')
   sp = add('restore', cmd_restore, 'restore a backup into the data directory')
   sp.add_argument('source')
   sp.add_argument('--force', action='store_true', help='move an existing database aside')
   sp.add_argument('--memory-id-floor', type=int, metavar='N',
                   help='reserve all memory citation IDs through N, including deleted notes; use a trusted upper bound')
+  sp.add_argument('--allow-missing-files', action='store_true',
+                  help='restore the database even if the copies of some attachments are gone; the result lists them')
   sp = add('charter-migrate', cmd_charter_migrate, 'preview converting legacy role_policies texts into charter entries')
   sp.add_argument('--dry-run', action='store_true', help='inspect legacy role_policies read-only and print split plan')
   return p

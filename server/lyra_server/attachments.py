@@ -25,6 +25,7 @@ THUMB_MAX_PIXELS = 40_000_000
 THUMB_QUALITY = 80
 VIEW_MAX_EDGE = 2048
 VIEW_QUALITY = 85
+WHOLE_FILE_MAX = 64 * 1024 * 1024
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 
 
@@ -159,11 +160,18 @@ def _render_webp_viewer(raw):
                       reject_animated=True, require_smaller=True)
 
 
+def is_large_row(row):
+  """Task #465: these came in through the large-file upload, whatever their size. They are only ever streamed."""
+  return row['storage_relpath'].endswith('.bin')
+
+
 def attachment_view(row, root):
   view = {k: row[k] for k in ('id', 'mime_type', 'filename', 'size_bytes', 'sha256', 'created_at')}
   view['url'] = f'/api/v1/attachments/{row["id"]}'
-  if row['mime_type'] in FILE_TYPES.values():
-    view.update(kind='file', available=(root / row['storage_relpath']).is_file())
+  if row['mime_type'] not in IMAGE_TYPES:
+    view.update(kind='file', available=row['removed_at'] is None and (root / row['storage_relpath']).is_file())
+  if row['removed_at'] is not None:
+    view['removed'] = True
   return view
 
 
@@ -199,6 +207,42 @@ def shell_upload_limit(settings, name, mime):
 
 
 class AttachmentMixin:
+  def _read_whole(self, row):
+    """The only way attachment bytes get into memory: images and the small text types, up to a fixed size."""
+    if is_large_row(row) or row['mime_type'] not in (*IMAGE_TYPES, *FILE_TYPES.values()):
+      raise ApiError(415, 'unsupported_media_type', 'this file has no preview; download it instead')
+    limit = max(WHOLE_FILE_MAX, self.settings.max_attachment_bytes, self.settings.max_file_attachment_bytes)
+    try:
+      path = self.settings.attachments_path / row['storage_relpath']      # a stored file never changes
+      if path.stat().st_size > limit:
+        raise ApiError(413, 'attachment_too_large', 'this file is too large to open here')
+      return path.read_bytes()
+    except FileNotFoundError:
+      raise ApiError(410, 'attachment_gone', 'No longer available') from None
+
+  def _require_upload_chat(self, c, uploader, conversation_id):
+    if conversation_id is None:
+      return
+    conv = c.execute('SELECT kind FROM conversations WHERE id=?', (conversation_id,)).fetchone()
+    if conv and conv['kind'] == 'agent_guest':
+      if uploader['kind'] == 'guest':
+        from .guests import guest_one_way
+        raise guest_one_way()
+      if not self._is_member(c, conversation_id, uploader['id']):
+        raise ApiError(403, 'attachment_forbidden', 'you are not in this conversation')
+    if conv and conv['kind'] == 'human_dm':
+      if uploader['kind'] not in ('owner', 'guest') or not self._is_member(c, conversation_id, uploader['id']):
+        raise ApiError(403, 'attachment_forbidden', 'you are not in this conversation')
+      from .guests import human_dm_peer_status
+      other = c.execute('SELECT principal_id FROM conversation_members WHERE conversation_id=? AND principal_id != ?',
+                        (conversation_id, uploader['id'])).fetchone()
+      peer = self._principal(c, other['principal_id']) if other else None
+      ok, reason = human_dm_peer_status(c, uploader, peer)
+      if not ok:
+        if reason == 'recipient_inactive':
+          raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
+        raise ApiError(403, 'no_shared_scope', 'you no longer share a project or task with this person')
+
   def upload_attachment(self, uploader, data, filename=None, conversation_id=None, declared_type=None):
     if 'guest_digest' in uploader.keys():
       from .guest_tokens import invalid_guest_token
@@ -256,26 +300,8 @@ class AttachmentMixin:
             raise ApiError(409, 'pending_attachment_limit', 'too many pending attachments or bytes')
         elif uploader['kind'] == 'guest' and not self._can_chat(c, conversation_id, uploader):
           raise ApiError(403, 'attachment_forbidden', 'choose an assigned chat for this attachment')
-        if not shell and conversation_id is not None:
-          conv = c.execute('SELECT kind FROM conversations WHERE id=?', (conversation_id,)).fetchone()
-          if conv and conv['kind'] == 'agent_guest':
-            if uploader['kind'] == 'guest':
-              from .guests import guest_one_way
-              raise guest_one_way()
-            if not self._is_member(c, conversation_id, uploader['id']):
-              raise ApiError(403, 'attachment_forbidden', 'you are not in this conversation')
-          if conv and conv['kind'] == 'human_dm':
-            if uploader['kind'] not in ('owner', 'guest') or not self._is_member(c, conversation_id, uploader['id']):
-              raise ApiError(403, 'attachment_forbidden', 'you are not in this conversation')
-            from .guests import human_dm_peer_status
-            other = c.execute('SELECT principal_id FROM conversation_members WHERE conversation_id=? AND principal_id != ?',
-                              (conversation_id, uploader['id'])).fetchone()
-            peer = self._principal(c, other['principal_id']) if other else None
-            ok, reason = human_dm_peer_status(c, uploader, peer)
-            if not ok:
-              if reason == 'recipient_inactive':
-                raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
-              raise ApiError(403, 'no_shared_scope', 'you no longer share a project or task with this person')
+        if not shell:
+          self._require_upload_chat(c, uploader, conversation_id)
         os.replace(tmp, path)
         cur = c.execute('INSERT INTO attachments(uploader_id, sha256, mime_type, filename, '
                         'size_bytes, storage_relpath, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -338,24 +364,22 @@ class AttachmentMixin:
     with self.db.read():
       row = self._attachment_row(viewer, aid, include_all)
       path = self.settings.attachments_path / row['storage_relpath']
-    # Release the snapshot before stat/read_bytes so attachment I/O never stalls API or SSE traffic.
-    try:
-      if metadata_only:
+    if row['removed_at'] is not None:
+      raise ApiError(410, 'attachment_removed', 'This file was removed')
+    # Release the snapshot before touching the disk so attachment I/O never stalls API or SSE traffic.
+    # Large files come back without bytes: the caller streams them.
+    if metadata_only or is_large_row(row):
+      try:
         path.stat()
-        return row, None
-      data = path.read_bytes()
-    except FileNotFoundError:
-      raise ApiError(410, 'attachment_gone', 'No longer available') from None
-    return row, data
+      except FileNotFoundError:
+        raise ApiError(410, 'attachment_gone', 'No longer available') from None
+      return row, None
+    return row, self._read_whole(row)
 
   def _serve_cached_webp_for_row(self, row, suffix, renderer, *, require_smaller=False):
     """Render/read a content-addressed WebP rendition for an already-authorized attachment row."""
-    orig_path = self.settings.attachments_path / row['storage_relpath']
-    if row['mime_type'] in FILE_TYPES.values():
-      try:
-        return row, orig_path.read_bytes(), False
-      except FileNotFoundError:
-        raise ApiError(410, 'attachment_gone', 'No longer available') from None
+    if row['mime_type'] not in IMAGE_TYPES:
+      return row, self._read_whole(row), False
     digest = row['sha256'] or ''
     cache_path = None
     if _SHA256_RE.fullmatch(digest):
@@ -367,10 +391,7 @@ class AttachmentMixin:
             return row, cached, True
       except OSError:
         pass
-    try:
-      raw = orig_path.read_bytes()
-    except FileNotFoundError:
-      raise ApiError(410, 'attachment_gone', 'No longer available') from None
+    raw = self._read_whole(row)
     rendered = renderer(raw)
     if rendered is None or (require_smaller and len(rendered) >= len(raw)):
       return row, raw, False
@@ -488,7 +509,7 @@ class AttachmentMixin:
         'ORDER BY ma.message_id, ma.position', ids, c=c):
       mid = row['message_id']
       count, first_file = summaries.get(mid, (0, None))
-      if first_file is None and row['mime_type'] in FILE_TYPES.values():
+      if first_file is None and row['mime_type'] not in IMAGE_TYPES:
         first_file = row['filename']
       summaries[mid] = (count + 1, first_file)
     return summaries

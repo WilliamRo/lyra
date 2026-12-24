@@ -252,7 +252,7 @@
       var a = list[i];
       if (!a || !Number.isInteger(a.id) || a.id <= 0) continue;
       if (out.some(function (x) { return x.id === a.id; })) continue;
-      const file = ['text/plain', 'text/x-patch', 'application/x-git-bundle'].includes(a.mime_type);
+      const file = /^((video|audio)\/[a-z0-9.+-]+|application\/(pdf|octet-stream|x-git-bundle)|text\/(plain|x-patch))$/.test(a.mime_type);
       out.push({
         id: a.id,
         ...(file ? { kind: 'file', sha256: /^[a-f0-9]{64}$/.test(a.sha256) ? a.sha256 : null } : {}),

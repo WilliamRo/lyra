@@ -4,6 +4,7 @@
 
 import logging
 import shutil
+import stat
 import threading
 import time
 
@@ -11,6 +12,7 @@ from . import __version__
 from .accounts import AccountsMixin
 from .atrium import AtriumMixin
 from .attachments import AttachmentMixin
+from .backup import BackupBusy, prune_backups, shared_files
 from .billing import BillingMixin
 from .ci import CiMixin
 from .db import Database, loads
@@ -18,6 +20,7 @@ from .events import ApiError, EventLog
 from .favorites import FavoritesMixin
 from .federation import FederationMixin
 from .guests import GuestsMixin
+from .large_files import LargeFilesMixin
 from .idle_policy import IdlePolicyMixin
 from .mcp import McpMixin
 from .mcp_events import McpEventsMixin
@@ -44,8 +47,21 @@ from .work_inspector import WorkInspectorMixin
 log = logging.getLogger('lyra')
 
 
+def _file_sizes(paths):
+  """The size of every regular file. One that is deleted in the meantime, by a backup or a clean-up, does not count."""
+  sizes = []
+  for path in paths:
+    try:
+      info = path.stat()
+    except FileNotFoundError:
+      continue
+    if stat.S_ISREG(info.st_mode):
+      sizes.append(info.st_size)
+  return sizes
+
+
 class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, FederationMixin, QuestionsMixin, MemoryMixin, SkillsMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, AtriumMixin, WidgetAudioMixin, WidgetsMixin, WidgetSharingMixin, WidgetRecordsMixin, IdlePolicyMixin, MessagingMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
+           RegistryMixin, AtriumMixin, WidgetAudioMixin, WidgetsMixin, WidgetSharingMixin, WidgetRecordsMixin, IdlePolicyMixin, MessagingMixin, LargeFilesMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):
@@ -57,6 +73,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     self._policy_hooks = self._compiled_hooks(self.db.conn)
     self._init_guest_limits()
     self._init_messaging()
+    self._init_large_files()
     self._init_widgets()
     self._init_widget_records()
     self._init_widget_audio()
@@ -149,6 +166,8 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       self.sweep_widget_uploads(c, now)
       self.sweep_oauth(c, now)
       self.sweep_mcp_events(c, now)
+    if not self._stop.is_set():
+      self.sweep_uploads(now)
     out['more'] = out['events_pruned'] >= batch_limit or out['progress_cleared'] >= batch_limit
     return out
 
@@ -252,21 +271,22 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
 
   def storage_view(self):
     db_path = self.settings.db_path
-    db_bytes = sum(p.stat().st_size for p in (
+    db_bytes = sum(_file_sizes((
       db_path, db_path.parent / (db_path.name + '-wal'), db_path.parent / (db_path.name + '-shm'),
-    ) if p.is_file())
+    )))
     att_root = self.settings.attachments_path
-    att_files = list(att_root.rglob('*')) if att_root.is_dir() else []
-    att_bytes = sum(p.stat().st_size for p in att_files if p.is_file())
-    att_count = sum(1 for p in att_files if p.is_file())
+    att_sizes = _file_sizes(att_root.rglob('*') if att_root.is_dir() else ())
+    att_bytes, att_count = sum(att_sizes), len(att_sizes)
     thumbs_root = self.settings.thumbs_path
-    thumb_files = [p for p in thumbs_root.glob('*_*.webp') if p.is_file()] if thumbs_root.is_dir() else []
-    thumbs_bytes = sum(p.stat().st_size for p in thumb_files)
-    thumbs_count = len(thumb_files)
+    thumb_sizes = _file_sizes(thumbs_root.glob('*_*.webp') if thumbs_root.is_dir() else ())
+    thumbs_bytes, thumbs_count = sum(thumb_sizes), len(thumb_sizes)
     bk_dir = db_path.parent / 'backups'
-    bk_files = [p for p in bk_dir.glob('*.sqlite') if p.is_file()] if bk_dir.is_dir() else []
-    bk_bytes = sum(p.stat().st_size for p in bk_files)
-    bk_bytes += sum(p.stat().st_size for p in bk_dir.glob('*.sqlite.widgets.zip') if p.is_file())
+    bk_sizes = _file_sizes(bk_dir.glob('*.sqlite') if bk_dir.is_dir() else ())
+    bk_bytes = sum(bk_sizes) + sum(_file_sizes(bk_dir.glob('*.sqlite.widgets.zip') if bk_dir.is_dir() else ()))
+    copies = shared_files(bk_dir)
+    copies_bytes = sum(size for _mtime, size in copies.values())
+    bk_bytes += copies_bytes
+    att_bytes += self.incoming_bytes()                    # files still arriving, on top of the finished ones
     with self.db.read() as c:
       events_count = c.execute('SELECT COUNT(*) FROM events').fetchone()[0]
       messages_count = c.execute('SELECT COUNT(*) FROM messages').fetchone()[0]
@@ -297,7 +317,9 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       'orphan_attachments_count': int(orphan_row[0]),
       'orphan_attachments_bytes': int(orphan_row[1]),
       'backups_bytes': bk_bytes,
-      'backups_count': len(bk_files),
+      'backups_count': len(bk_sizes),
+      'backup_files_bytes': copies_bytes,
+      'backup_files_count': len(copies),
       'events_count': int(events_count),
       'messages_count': int(messages_count),
       'data_dir': str(self.settings.data_path),
@@ -310,7 +332,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       raise ApiError(422, 'bad_cleanup_action', 'unknown cleanup action')
     now = self.now()
     cleaned = {'orphans_removed': 0, 'thumbs_removed': 0, 'events_deleted': 0,
-               'backups_removed': 0, 'wal_checkpointed': False}
+               'backups_removed': 0, 'backup_files_removed': 0, 'wal_checkpointed': False}
     if action in ('all', 'sweep_orphans'):
       # i. Same grace as the background sweeper, so a manual cleanup never deletes an
       #    image that a user uploaded but has not sent yet.
@@ -333,6 +355,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
         self.sweep_widget_uploads(c, now)
         cleaned['orphans_removed'] = len(rows)
         cleaned['thumbs_removed'] = self.prune_orphan_thumbs(c)
+      cleaned['orphans_removed'] += self.sweep_uploads(now)
     if action in ('all', 'prune_events'):
       days = self.settings.event_retention_days if event_days is None else event_days
       cutoff = now - max(1, int(days)) * 86400
@@ -342,17 +365,12 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       if cleaned['events_deleted']:
         self.events.after_prune()
     if action in ('all', 'prune_backups'):
-      bk_dir = self.settings.db_path.parent / 'backups'
-      if bk_dir.is_dir():
-        files = sorted((p for p in bk_dir.glob('*.sqlite') if p.is_file()),
-                       key=lambda p: p.stat().st_mtime, reverse=True)
-        for old in files[max(1, int(keep_backups)):]:
-          try:
-            old.unlink()
-            old.with_name(old.name + '.widgets.zip').unlink(missing_ok=True)
-            cleaned['backups_removed'] += 1
-          except OSError:
-            pass
+      try:
+        gone = prune_backups(self.settings.db_path.parent / 'backups', keep_backups)
+        cleaned['backups_removed'], cleaned['backup_files_removed'] = gone['removed'], gone['files_removed']
+      except BackupBusy:
+        if action == 'prune_backups':
+          raise ApiError(409, 'backup_running', 'a backup is running; try again in a few minutes') from None
     if action in ('all', 'vacuum_wal'):
       with self.db.lock:
         self.db.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
@@ -417,6 +435,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       'settings': {'question_legacy_cutoff_id': self.settings.question_legacy_cutoff_id,
                    'max_attachment_bytes': self.settings.max_attachment_bytes,
                    'max_file_attachment_bytes': self.settings.max_file_attachment_bytes,
+                   'max_large_file_bytes': self.settings.max_large_file_bytes,
                    'max_attachments_per_message': self.settings.max_attachments_per_message,
                    'checkin_ttl_sec': self.settings.checkin_ttl_sec,
                    'progress_stale_sec': self.settings.progress_stale_sec,

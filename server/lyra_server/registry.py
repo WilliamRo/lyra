@@ -397,7 +397,7 @@ MCP_SEAT_CAPABILITIES = {'images': True, 'files': True}   # Remote MCP seats can
 
 def clean_capabilities(caps):
   result = {key: isinstance(caps, dict) and caps.get(key) is True for key in ('images', 'files')}
-  for opt in ('compact', 'steer', 'hook_repair', 'system_sender', 'usage_ledger', 'usage_pending', 'host_config_v1'):
+  for opt in ('compact', 'steer', 'hook_repair', 'system_sender', 'usage_ledger', 'usage_pending', 'host_config_v1', 'large_files'):
     if isinstance(caps, dict) and caps.get(opt) is True:
       result[opt] = True
   for bkey in ('guest_turns', 'guest_widget_actions', 'widget_bot_wakes_v1'):

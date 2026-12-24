@@ -1547,12 +1547,11 @@ class WidgetsMixin:
       return self._serve_attachment_thumbnail_row(row)
     if variant == 'view':
       return self._serve_attachment_viewer_row(row)
-    path = self.settings.attachments_path / row['storage_relpath']
+    if not metadata_only:
+      return row, self._read_whole(row), False
     try:
-      if metadata_only:
-        path.stat()
-        return row, None, False
-      return row, path.read_bytes(), False
+      (self.settings.attachments_path / row['storage_relpath']).stat()
+      return row, None, False
     except FileNotFoundError:
       raise ApiError(410, 'attachment_gone', 'No longer available') from None
 

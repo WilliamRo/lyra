@@ -1052,6 +1052,10 @@
     } else if (kind === 'principal') {
       refreshOrgMe(session);
       debounceRefreshOrgData(session, true);
+    } else if (kind === 'reaction' && data.attachments) {      // Task #465: a large file was taken out of a message
+      if (activeThread && activeThread.orgId === session.org.id && activeThread.convId === data.conversation_id) {
+        refreshOpenThread(session, data.conversation_id, false);
+      }
     } else if (kind === 'reaction' && data.message_id != null) {
       var rst = convMsgs.get(convKey(session.org.id, data.conversation_id));
       if (extMsg(session, data.conversation_id, data.message_id)) probeExtReactions(session, data.conversation_id, data.message_id);
@@ -4608,6 +4612,7 @@
       renderImage: function (att) {
         return renderRemoteImage(session, att, conv.id);
       },
+      serverUrl: session.org.server_url,       // Task #465: where a large file can be opened
       canDownloadFile: canDownloadRemoteFile,
       onDownloadFile: function (f) {
         downloadRemoteFile(session, f);

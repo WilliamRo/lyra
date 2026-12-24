@@ -3,7 +3,22 @@ from contextlib import closing
 import sqlite3
 
 
+def as_v66(path):
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '67':
+      raise AssertionError('fixture must be schema 67')
+    if c.execute("SELECT 1 FROM attachments WHERE removed_at IS NOT NULL OR storage_relpath LIKE '%.bin' LIMIT 1").fetchone():
+      raise AssertionError('unexpected v67 large file')
+    c.execute('BEGIN')
+    c.execute('DROP TABLE attachment_uploads')
+    c.execute('ALTER TABLE attachments DROP COLUMN removed_at')
+    c.execute('ALTER TABLE attachments DROP COLUMN removed_by')
+    c.execute("UPDATE meta SET value='66' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=66')
+
+
 def as_v65(path):
+  as_v66(path)
   with closing(sqlite3.connect(path)) as c, c:
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '66':
       raise AssertionError('fixture must be schema 66')

@@ -290,7 +290,7 @@ class WiredBoardTests(unittest.TestCase):
           c.wait_for("!!document.querySelector('#compose-attachments .file-hash')", timeout=6)
           release = self.proxy.qa.hold_next('/api/v1/attachments', method='POST')
           try:
-            c.eval("pickFile('update.patch', 'diff notes'); pickFile('unsupported.pdf', 'sample'); true")
+            c.eval("pickFile('update.patch', 'diff notes'); pickFile('empty.pdf', ''); true")
             c.wait_for("!!document.querySelector('.file-progress') && !!document.querySelector('.file-chip.is-error')")
             self.assertTrue(c.eval("document.getElementById('compose-send').disabled"))
             c.wait_for("!!document.querySelector('.file-progress.is-checking:not([aria-valuenow])')")
@@ -329,7 +329,7 @@ class WiredBoardTests(unittest.TestCase):
     c.wait_for("document.getElementById('compose-attach').getAttribute('aria-label').includes('files')")
     c.eval("""window.pickNotes = (...names) => {
       const input = document.getElementById('compose-files'), transfer = new DataTransfer();
-      names.forEach(name => transfer.items.add(new File(['notes'], name)));
+      names.forEach(name => transfer.items.add(new File([name.startsWith('empty') ? '' : 'notes'], name)));
       input.files = transfer.files; input.dispatchEvent(new Event('change', {bubbles:true}));
     }; true""")
     return c
@@ -344,7 +344,8 @@ class WiredBoardTests(unittest.TestCase):
   def test_keyboard_removes_rejected_file_and_sends_kept_draft(self):
     c = self.file_composer()
     c.eval("""window.box = document.getElementById('compose-body');
-      box.focus(); pickNotes('unsupported.pdf'); true""")
+      box.focus(); pickNotes('empty.pdf'); true""")
+    c.wait_for("!!document.querySelector('#compose-attachments .file-chip.is-error')")
     c.send('Input.insertText', {'text': 'Keep my draft'})
     self.assertTrue(c.eval("document.getElementById('compose-send').disabled"))
     self.board_key(c, 'Tab', 9)
@@ -352,7 +353,7 @@ class WiredBoardTests(unittest.TestCase):
     self.board_key(c, 'ArrowUp', 38)
     self.assertTrue(c.eval("document.activeElement === box && box.selectionStart === 0"))
     self.board_key(c, 'ArrowUp', 38)
-    self.assertEqual(c.eval("document.activeElement.getAttribute('aria-label')"), 'Remove unsupported.pdf')
+    self.assertEqual(c.eval("document.activeElement.getAttribute('aria-label')"), 'Remove empty.pdf')
     self.assertTrue(c.eval("document.activeElement.matches(':focus-visible') && getComputedStyle(document.activeElement).outlineWidth === '2px'"))
     self.press(c, 'Enter', 'Enter', 13, '\r')
     self.assertTrue(c.eval("document.activeElement === box && box.selectionStart === 0 && box.value === 'Keep my draft'"))
@@ -460,7 +461,7 @@ class WiredBoardTests(unittest.TestCase):
     c = self.file_composer()
     release = self.proxy.qa.hold_next('/api/v1/attachments', method='POST')
     self.addCleanup(release.set)
-    c.eval("""pickNotes('keep.txt', 'reject.pdf');
+    c.eval("""pickNotes('keep.txt', 'empty.pdf');
       const caption = document.getElementById('compose-body');
       caption.value = 'Keep this caption'; caption.dispatchEvent(new Event('input', {bubbles: true}));
       caption.focus(); caption.setSelectionRange(0, 0);
@@ -470,14 +471,14 @@ class WiredBoardTests(unittest.TestCase):
       }); true""")
     c.wait_for("!!document.querySelector('#compose-attachments .file-progress') && !!document.querySelector('.file-chip.is-error')")
     self.board_key(c, 'ArrowUp', 38)
-    self.assertEqual(c.eval("document.activeElement.getAttribute('aria-label')"), 'Remove reject.pdf')
+    self.assertEqual(c.eval("document.activeElement.getAttribute('aria-label')"), 'Remove empty.pdf')
     space = {'key': ' ', 'code': 'Space', 'windowsVirtualKeyCode': 32}
     c.send('Input.dispatchKeyEvent', {**space, 'type': 'keyDown', 'text': ' '})
     release.set()
     c.wait_for("!!document.querySelector('#compose-attachments .file-copy')")
     self.assertEqual(c.eval('activations'), [])
     c.send('Input.dispatchKeyEvent', {**space, 'type': 'keyUp'})
-    self.assertEqual(c.eval('activations'), ['Remove reject.pdf'])
+    self.assertEqual(c.eval('activations'), ['Remove empty.pdf'])
     self.assertEqual(c.eval("[...document.querySelectorAll('#compose-attachments .file-name')].map(el => el.textContent)"), ['keep.txt'])
     self.assertEqual(c.eval("document.activeElement.getAttribute('aria-label')"), 'Remove keep.txt')
     self.assertEqual(c.eval("document.getElementById('compose-body').value"), 'Keep this caption')

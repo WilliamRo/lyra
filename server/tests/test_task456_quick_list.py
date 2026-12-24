@@ -256,6 +256,10 @@ class QuickListSchemaTests(_QuickListBase):
       code = load_script('downgrade_v65').main([str(a) for a in args])
     return code, out.getvalue(), err.getvalue()
 
+  def to_v66(self, path):
+    with redirect_stdout(io.StringIO()):
+      self.assertEqual(load_script('downgrade_v66').main([str(path), '--yes']), 0)
+
   @staticmethod
   def shape(conn):
     """Columns with their types and defaults, and every other object. The text of a column added later differs only in white space."""
@@ -263,7 +267,7 @@ class QuickListSchemaTests(_QuickListBase):
       "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
 
   def test_migration_and_downgrade(self):
-    self.assertEqual(SCHEMA_VERSION, 66)
+    self.assertEqual(SCHEMA_VERSION, 67)
     script = Path(__file__).resolve().parents[2] / 'scripts/downgrade_v65.py'
     if os.name == 'posix':
       self.assertTrue(stat.S_IMODE(script.stat().st_mode) & 0o100)
@@ -274,13 +278,15 @@ class QuickListSchemaTests(_QuickListBase):
       tmp = Path(tmp)
       snap, copy, empty, fixture = (tmp / f'{n}.sqlite' for n in ('snap', 'copy', 'empty', 'fixture'))
       backup.backup(self.settings.db_path, snap)
-      counts = backup.row_counts(snap)
       backup.restore(snap, copy)
+      self.to_v66(copy)
+      counts = backup.row_counts(copy)
       with closing(Database(empty)) as db:
         current = self.shape(db.conn)
       # Nobody chose anything: --yes is enough. Down and up twice, and the schema is the same each time.
       down = None
       for _ in range(2):
+        self.to_v66(empty)
         code, out, _err = self.script(empty)
         self.assertEqual((code, 'list: 0' in out, 'Dry run' in out), (0, True, True))
         self.assertEqual(self.script(empty, '--yes')[0], 0)
@@ -292,8 +298,8 @@ class QuickListSchemaTests(_QuickListBase):
           down = self.shape(raw)
         self.assertEqual(self.script(empty, '--yes')[0], 2)                      # already v65
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (66, 66, current))
-          db._migrate_v66()                                                      # safe to run again
+          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (67, 67, current))
+          db._migrate_v66(), db._migrate_v67()                                   # safe to run again
           self.assertEqual(self.shape(db.conn), current)
       with closing(Database(fixture)):
         pass
@@ -321,12 +327,13 @@ class QuickListSchemaTests(_QuickListBase):
           query = f'SELECT {cols} FROM widget_states ORDER BY 1'
           self.assertEqual(raw.execute(query).fetchall(), old.execute(query).fetchall())
       with closing(Database(copy)) as db:
-        self.assertEqual((db._version(), self.shape(db.conn)), (66, current))
+        self.assertEqual((db._version(), self.shape(db.conn)), (67, current))
         self.assertEqual([r[0] for r in db.all('SELECT quick_listed FROM widget_states WHERE message_id IN (?,?)', (kept, plain))], [0, 0])
         self.assertEqual((db.all('PRAGMA foreign_key_check'), db.one('PRAGMA integrity_check')[0]), ([], 'ok'))
         with self.assertRaises(sqlite3.IntegrityError), db.tx() as c:
           c.execute('UPDATE widget_states SET quick_listed=2')
       backup.restore(snap, tmp / 'again.sqlite')
+      self.to_v66(tmp / 'again.sqlite')
       self.assertEqual(self.script(tmp / 'again.sqlite', '--yes', '--force', '--export', export)[0], 2)   # never overwrites
       self.assertEqual(self.script(tmp / 'missing.sqlite', '--yes')[0], 2)
 

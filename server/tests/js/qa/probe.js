@@ -2621,8 +2621,8 @@
     });
     await step('composer: paperclip control; A -> B -> A keeps a pending upload and Send waits for it', async () => {
       const attach = q('#compose-attach');
-      ok(attach.getAttribute('aria-label') === 'Attach images or files (.bundle, .patch, .txt, up to 2 MB)' && attach.getAttribute('aria-disabled') === 'false', 'enabled, cap labelled');
-      ok(q('#compose-attach-tip').getAttribute('data-tip') === 'Attach images or files (.bundle, .patch, .txt, up to 2 MB)', 'tooltip');
+      ok(attach.getAttribute('aria-label') === 'Attach images or files (up to 2 GB)' && attach.getAttribute('aria-disabled') === 'false', 'enabled, cap labelled');
+      ok(q('#compose-attach-tip').getAttribute('data-tip') === 'Attach images or files (up to 2 GB)', 'tooltip');
       ok(q('#compose-attach svg'), 'icon');
       await hook('stall?path=/api/v1/attachments&ms=2500&count=1');
       const dt = new DataTransfer();
@@ -2679,7 +2679,7 @@
       ok(!left || JSON.parse(left).attachments.length === 0, 'removed from the draft');
       ok(!q('#compose-attachments .staged-image'), 'no tile');
     });
-    await step('composer: middle-click an uploaded thumbnail inserts a reference; left click still zooms; 10 MB cap', async () => {
+    await step('composer: middle-click an uploaded thumbnail inserts a reference; left click still zooms; over 10 MB it goes as a file', async () => {
       await openConvByTitle('Dario');
       const box = q('#compose-body');
       box.value = 'Compare  with last week';
@@ -2709,9 +2709,11 @@
       const big = new DataTransfer();
       big.items.add(new File([new Uint8Array(10485761)], 'huge.png', { type: 'image/png' }));
       q('#composer').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: big }));
-      await until(() => q('#compose-error').textContent === 'huge.png exceeds the 10 MB attachment limit.', 2000, 'cap message: ' + q('#compose-error').textContent);
-      await wait(300);
-      ok((await requests('/api/v1/attachments', 'POST')).length === before, 'nothing uploaded');
+      const huge = await until(() => qa('#compose-attachments .file-chip').find((x) => q('.file-name', x).textContent === 'huge.png'), 2000, 'a file chip');
+      await until(() => huge.dataset.attachmentId || q('#compose-attachments .file-chip[data-attachment-id]'), 8000, 'uploaded in parts');
+      ok(!q('#compose-error').textContent, 'no error: ' + q('#compose-error').textContent);
+      ok((await requests('/api/v1/attachments', 'POST')).length === before, 'not through the image upload');
+      q('#compose-attachments .file-remove').click();
       q('#compose-attachments .remove').click();
       box.value = '';
       box.dispatchEvent(new Event('input', { bubbles: true }));

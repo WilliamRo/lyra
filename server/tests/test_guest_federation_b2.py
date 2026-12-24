@@ -39,7 +39,7 @@ class GuestFederationBackendTests(ServerCase):
     super().tearDown()
 
   def test_schema_v44_migration_backup_and_downgrade(self):
-    self.assertEqual(SCHEMA_VERSION, 66)
+    self.assertEqual(SCHEMA_VERSION, 67)
     self.assertIn('saved_guest_orgs', backup.TABLES)
     o = self.owner()
     created = self.api(o, 'POST', 'federation/saved-orgs', {
@@ -123,7 +123,7 @@ class GuestFederationBackendTests(ServerCase):
     for _ in range(2):
       migrated = Database(copy_db)
       try:
-        self.assertEqual(migrated._version(), 66)
+        self.assertEqual(migrated._version(), 67)
         self.assertIsNotNone(migrated.one("SELECT 1 FROM sqlite_master WHERE name='saved_guest_orgs'"))
         migrated._migrate_v44()
         self.assertEqual(migrated.one('PRAGMA integrity_check')[0], 'ok')
@@ -231,7 +231,7 @@ class GuestFederationBackendTests(ServerCase):
     g_csp = g.last_headers['Content-Security-Policy']
     self.assertIn("img-src 'self';", g_csp)
     self.assertIn("connect-src 'self';", g_csp)
-    self.assertIn("media-src blob:;", g_csp)
+    self.assertIn("media-src 'self' blob:;", g_csp)
     self.assertNotIn('worker-src', g_csp)
     self.assertNotIn("img-src 'self' blob:", g_csp)
     self.assertIn('Cookie', g.last_headers['Vary'])
@@ -246,7 +246,7 @@ class GuestFederationBackendTests(ServerCase):
     self.assertIn("img-src 'self' blob:;", o_csp)
     self.assertIn("worker-src 'self';", o_csp)
     self.assertIn("connect-src 'self';", o_csp)
-    self.assertIn("media-src blob:;", o_csp)
+    self.assertIn("media-src 'self' blob:;", o_csp)
     self.assertIn('Cookie', o.last_headers['Vary'])
     o_etag = o.last_headers['ETag']
     self.assertNotEqual(o_etag, anon_etag)

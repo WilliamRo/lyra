@@ -275,6 +275,24 @@ class Task466E2E(unittest.TestCase):
     self.assertEqual(self.focused(c), 'compose-body')
     self.clean(c)
 
+  def test_keys_with_a_staged_file(self):
+    """Up goes from the text to the staged file, then to the pills, then to the messages (its code came with Task #465)."""
+    self.say(ASK)
+    c = self.page()
+    self.shown(c, [A, B_])
+    c.eval("""(() => { const dt = new DataTransfer(), input = $('compose-files');
+      dt.items.add(new File(['one'], 'notes.txt', { type: 'text/plain' }));
+      input.files = dt.files; input.dispatchEvent(new Event('change', { bubbles: true })); return true; })()""")
+    c.wait_for("document.querySelector('#compose-attachments button')?.getClientRects().length > 0", timeout=6)
+    c.eval(BOX + '.focus(); true')
+    self.key(c, 'ArrowUp', 38)
+    self.assertTrue(c.eval("$('compose-attachments').contains(document.activeElement)"), 'the staged file comes first')
+    self.key(c, 'ArrowUp', 38)
+    self.assertEqual(self.focused(c), A)
+    self.key(c, 'ArrowUp', 38)
+    self.assertTrue(c.eval("document.activeElement.matches('#messages .msg')"))
+    self.clean(c)
+
   def test_phone_row_has_44_px_targets_and_scrolls_inside_itself(self):
     long = ['A. Move the weekly report to Monday morning, before the team call',
             'B. Keep it on Friday and send a short reminder one day earlier', 'C. Stop the report']
