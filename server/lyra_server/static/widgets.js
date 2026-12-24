@@ -35,6 +35,10 @@
   // Verified bundles kept across reloads, per viewer.
   const BUNDLE_DB = 'lyra-widget-bundles-v1-';
   const BUNDLE_KEEP = { count: 32, bytes: 8 * 1024 * 1024, waitMs: 250 };
+  // Task #454: what widgets save in this browser. One JSON map per viewer and widget; the total is over all of them.
+  const STORE_PREFIX = 'lyra:wstore:v1:';
+  const STORE_MAX = { keyLength: 64, keys: 64, bytes: 64 * 1024, total: 1024 * 1024, calls: 300, callsMs: 10000 };
+  const STORE_RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
   const FRAME_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; " +
     "font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
   // Chart tokens (validated: blue/red diverging pair against Lyra's card surface, both themes).
@@ -150,7 +154,7 @@
     const ua = navigator.userActivation || null;
     const uaGet = ua && (desc(Object.getPrototypeOf(ua), 'isActive') || {}).get;
     const RO = ResizeObserver, raf = requestAnimationFrame.bind(window), caf = cancelAnimationFrame.bind(window);
-    const isFiniteNum = Number.isFinite, isSafeInt = Number.isSafeInteger, freeze = Object.freeze, parse = JSON.parse;
+    const isFiniteNum = Number.isFinite, isSafeInt = Number.isSafeInteger, freeze = Object.freeze, parse = JSON.parse, stringify = JSON.stringify;
     const nowMs = Date.now;
     const BlobCtor = window.Blob;
     const createObjUrl = URL.createObjectURL.bind(URL), revokeObjUrl = URL.revokeObjectURL.bind(URL);
@@ -803,7 +807,7 @@
       if (cmtSelTimer && clearTimer) clearTimer(cmtSelTimer);
       if (setTimer) cmtSelTimer = setTimer(() => { cmtSelTimer = 0; cmtEmitSel(false); }, 60);
     };
-    const PRE_MEDIA_CAP = 16, PRE_MEDIA_TIMEOUT_MS = 5000;
+    const PRE_MEDIA_CAP = 16, PRE_STORE_CAP = 64, PRE_MEDIA_TIMEOUT_MS = 5000;
     const MEDIA_ID_RE = /^[1-9][0-9]{0,15}$/;
     const FILE_ID_RE = /^[0-9a-f]{32}$/;
     const FILE_SLICE_MAX = 16 * 1024 * 1024;
@@ -888,7 +892,7 @@
       avatars: !!(FEAT && FEAT.avatars), chat: !!(FEAT && FEAT.chat), float: !!(FEAT && FEAT.float),
       audio: !!(FEAT && FEAT.audio), media: !!(FEAT && FEAT.media),
       files: !!(FEAT && FEAT.files), hdf5: !!(FEAT && FEAT.files && FEAT.hdf5), records: !!(FEAT && FEAT.records),
-      open: !!(FEAT && FEAT.open),
+      open: !!(FEAT && FEAT.open), storage: !!(FEAT && FEAT.storage),
     });
     const send = (msg) => { if (port) apply(post, port, [msg]); };
     const onCancelledRelease = (ev) => {
@@ -1073,8 +1077,12 @@
     const callMedia = (type, data) => {
       if (port) return call(type, data);
       if (bridgeClosed) return promReject({ code: 'not_ready', message: 'The widget is closing.' });
-      if (preMediaQueue.length >= PRE_MEDIA_CAP) {
-        return promReject({ code: 'not_ready', message: 'Too many media requests before startup finished.' });
+      // Saved values are often all read at once while the page loads: they queue apart, and crowd out nothing else.
+      const store = type === 'lw:storage';
+      let waiting = 0;
+      for (let i = 0; i < preMediaQueue.length; i++) if ((preMediaQueue[i].type === 'lw:storage') === store) waiting++;
+      if (waiting >= (store ? PRE_STORE_CAP : PRE_MEDIA_CAP)) {
+        return promReject({ code: 'not_ready', message: `Too many ${store ? 'storage' : 'media'} requests before startup finished.` });
       }
       return new Prom((resolve, reject) => {
         const entry = { type, data, resolve, reject, timer: null };
@@ -1806,6 +1814,25 @@
         if (!spend()) return promReject({ code: 'no_gesture', message: 'Opening a message needs its own click or key press.' });
         return call('lw:open', { message, chat });
       };
+    }
+    // Storage (Task #454): small personal data the board keeps for this viewer and this widget, in this browser only.
+    // A value travels as JSON text made at the moment of the call, so a later change to it is not saved.
+    if (feat.storage) {
+      const ask = (op, key, json) => callMedia('lw:storage', { op, key, json });                 // waits for the start
+      const withKey = (op, key, json) => (typeof key === 'string' ? ask(op, key, json)
+        : promReject({ code: 'bad_key', message: 'A storage key is text of 1 to 64 characters.' }));
+      api.storage = freeze({
+        get(key) { return apply(promThen, withKey('get', key), [(json) => (typeof json === 'string' ? parse(json) : null)]); },
+        set(key, value) {
+          let json;
+          try { json = stringify(value); } catch (_e) { /* circular, a BigInt, or a toJSON that throws */ }
+          return typeof json === 'string' ? withKey('set', key, json)
+            : promReject({ code: 'bad_value', message: 'Only a value that JSON can hold can be saved.' });
+        },
+        remove(key) { return withKey('remove', key); },
+        clear() { return ask('clear'); },
+        keys() { return ask('keys'); },
+      });
     }
     // Host-managed P2P audio (asset IDs only; URLs, Blobs, WebRTC and cache stay in the parent board).
     if (feat.audio) {
@@ -5365,7 +5392,9 @@
       bootHead = bootHead || '<!doctype html><html><head><meta charset="utf-8">' +
         `<meta http-equiv="Content-Security-Policy" content="${FRAME_CSP}">` +
         '<style>' + KIT_CSS + '</style><script>(' + bridge.toString() + ')(';
-      W.html = bootHead + JSON.stringify(W.nonce) + ',' + JSON.stringify(features(W)) + ');</' + 'script></head>' + html;
+      const offered = features(W);
+      W.storageOffered = offered.storage;
+      W.html = bootHead + JSON.stringify(W.nonce) + ',' + JSON.stringify(offered) + ');</' + 'script></head>' + html;
       W.body.classList.remove('is-msg');
       if (!W.shell || W.shell.frame.parentNode !== W.body) mountShell(W);      // a hot swap, or the body was rebuilt meanwhile
       const shell = W.shell;
@@ -5497,7 +5526,7 @@
       const nextH = bar.hidden ? 0 : bar.offsetHeight;
       if ((W.expanded || W.floating) && nextH !== prevH) fit(W);
     }
-    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W), records: recordsOn(W), open: openOn(W) }; }
+    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W), records: recordsOn(W), open: openOn(W), storage: storageOn(W) }; }
     // A frame only ever hears state for the bundle it runs: the newest such state, else the state it booted with.
     function frameState(W) {
       const s = W.state;
@@ -5809,6 +5838,78 @@
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 60000);
       return { saved: true };
+    }
+    // Task #454: LyraWidget.storage, for this org's own static widgets and never for a Guest, or for code a Guest wrote.
+    // It never leaves this browser. It outlives a sign-out: the account is part of its name, so only that account reads it.
+    function storageOn(W) {
+      if (!W || W.scope !== 'local' || W.remote || isGuestAuthored(W) || viewerIsGuest()) return false;
+      if (W.m.widget.mode !== 'static' || (W.state && W.state.mode && W.state.mode !== 'static')) return false;
+      const me = viewerIdNow();
+      return me != null && !!W.runtimeId && W.runtimeId.principal === me;
+    }
+    // The frame is untrusted, so everything is checked here. Throws { code, message }; anything else is a browser refusal.
+    function storageOp(W, op, key, json) {
+      const no = (code, message) => { throw { code, message }; };
+      const bytes = (text) => new TextEncoder().encode(text).length;
+      if (!['get', 'set', 'remove', 'clear', 'keys'].includes(op)) no('bad_args', 'Unknown storage request.');
+      if (op === 'get' || op === 'set' || op === 'remove') {
+        if (typeof key !== 'string' || !key || key.length > STORE_MAX.keyLength) no('bad_key', 'A storage key is text of 1 to 64 characters.');
+        if (STORE_RESERVED.has(key)) no('bad_key', 'That storage key is reserved.');
+      }
+      // What a widget reads from local files ends with that run (as saveLocal does): kept here, the next run could send it
+      // without asking. That goes for removals too, since which keys are left can also carry a message.
+      const files = op !== 'get' && op !== 'keys' && filesMod && filesMod.getBarState(W);
+      if (files && files.localRead) no('not_allowed', 'This widget has read local files, so it can’t change saved data until it is opened again.');
+      const ls = root.localStorage, name = `${STORE_PREFIX}${viewerIdNow()}:${W.mid}`;
+      const raw = ls.getItem(name);                // read every time: another tab may have saved since
+      let map = null;
+      try { map = JSON.parse(raw); } catch (_e) { /* damaged: start again */ }
+      if (!map || typeof map !== 'object' || Array.isArray(map)) map = {};
+      const has = Object.prototype.hasOwnProperty.call(map, key);
+      if (op === 'keys') return Object.keys(map);
+      if (op === 'get') return has ? JSON.stringify(map[key]) : null;
+      if (op === 'clear') { ls.removeItem(name); return undefined; }
+      if (op === 'remove') {
+        if (!has) return undefined;
+        delete map[key];
+      } else {
+        const tooLarge = 'A widget can save up to 64 KB.';
+        if (typeof json !== 'string') no('bad_value', 'Only a value that JSON can hold can be saved.');
+        if (json.length > STORE_MAX.bytes) no('too_large', tooLarge);
+        if (!has && Object.keys(map).length >= STORE_MAX.keys) no('too_many_keys', 'A widget can save up to 64 keys.');
+        try { map[key] = JSON.parse(json); } catch (_e) { no('bad_value', 'Only a value that JSON can hold can be saved.'); }
+        json = JSON.stringify(map);
+        const size = bytes(json);
+        if (size > STORE_MAX.bytes) no('too_large', tooLarge);
+        if (size > bytes(raw || '')) {             // growing: is there room among everything widgets saved in this browser?
+          let total = size;
+          for (let i = 0; i < ls.length; i++) {
+            const k = ls.key(i);
+            if (k && k !== name && k.startsWith(STORE_PREFIX)) total += bytes(ls.getItem(k) || '');
+          }
+          if (total > STORE_MAX.total) no('quota', 'Saved widget data is full in this browser.');
+        }
+        ls.setItem(name, json);
+        return undefined;
+      }
+      if (Object.keys(map).length) ls.setItem(name, JSON.stringify(map)); else ls.removeItem(name);
+      return undefined;
+    }
+    function storageCall(W, port, m) {
+      const fail = (code, message) => answer(W, port, m.id, false, { error: { code, message } });
+      if (!W.storageOffered || !storageOn(W)) return fail('not_allowed', 'This widget can’t save data here.');
+      const now = Date.now();
+      if (!W.storageCalls || now - W.storageCalls.at >= STORE_MAX.callsMs || now < W.storageCalls.at) W.storageCalls = { at: now, n: 0 };
+      if (++W.storageCalls.n > STORE_MAX.calls) return fail('rate_limited', 'Too many storage requests. Wait a few seconds.');
+      let result;
+      try { result = storageOp(W, m.op, m.key, m.json); } catch (e) {
+        if (e && typeof e.code === 'string') return fail(e.code, e.message);
+        if (e instanceof RangeError) return fail('bad_value', 'That value is nested too deeply to save.');
+        // A DOMException (its code is a number): the browser's own storage is full, or switched off.
+        return e && e.name === 'QuotaExceededError' ? fail('quota', 'This browser has no room left to save data.')
+          : fail('unavailable', 'This browser does not let Lyra save data.');
+      }
+      answer(W, port, m.id, true, { result });
     }
     async function chatList(W, m) {
       const port = W.port, q = [];
@@ -6445,6 +6546,8 @@
         recordsCall(W, m);
       } else if (m.type === 'lw:open') {
         openCall(W, port, m);
+      } else if (m.type === 'lw:storage') {
+        storageCall(W, port, m);
       } else if (m.type === 'lw:avatars') {
         if (faceSource(W)) faces(W, m); else answer(W, W.port, m.id, true, { result: {} });
       } else if (m.type === 'lw:audio-present' || m.type === 'lw:audio-play' || m.type === 'lw:audio-pause' || m.type === 'lw:audio-seek') {
