@@ -416,16 +416,17 @@ class Task377AtriumE2E(unittest.TestCase):
         self.assertEqual(m['cellH'], 44)
         self.assertLess(abs(m['barTop'] - m['qsTop']), 6, '390px Atrium must sit on row 1 beside Search')
 
-    # On a desktop too narrow for every app, verify More header control keeps focus across SSE repaint BEFORE Escape.
+    # On a desktop too narrow for every app, verify the focused app in More keeps focus across SSE repaint BEFORE Escape.
     c.send('Emulation.setDeviceMetricsOverride', {'width': 1100, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
     c.wait_for('!!document.querySelector("#atrium-bar [data-at-overflow]") && document.querySelectorAll("#atrium-bar .atrium-cell").length > 1', timeout=5)
     c.eval('document.querySelector("#atrium-bar [data-at-overflow]").click()')
     c.wait_for('!!document.querySelector(".atrium-pop.is-overflow")', timeout=6)
-    self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-pop-act")'), 'ov-arrange')
+    at_1440 = c.eval('document.activeElement?.matches(".atrium-pop.is-overflow .atrium-grid-cell") && document.activeElement.getAttribute("data-at-key")')
+    self.assertTrue(at_1440, 'a keyboard open starts on the first app (Task #457: no Arrange button)')
     bumped_1440 = self.api_ops([{'op': 'folder_rename', 'folder_id': 1, 'name': 'Lab D1440'}])
     c.wait_for(f'atriumUI.getState().rev === {bumped_1440["rev"]}', timeout=10)
-    foc_1440 = c.eval('({ tag: document.activeElement?.tagName, act: document.activeElement?.getAttribute("data-at-pop-act"), conn: !!document.activeElement?.isConnected })')
-    self.assertEqual(foc_1440, {'tag': 'BUTTON', 'act': 'ov-arrange', 'conn': True}, f'desktop More focus lost on SSE repaint: {foc_1440}')
+    foc_1440 = c.eval('({ tag: document.activeElement?.tagName, key: document.activeElement?.getAttribute("data-at-key"), conn: !!document.activeElement?.isConnected })')
+    self.assertEqual(foc_1440, {'tag': 'BUTTON', 'key': at_1440, 'conn': True}, f'desktop More focus lost on SSE repaint: {foc_1440}')
     _press(c, 'Escape', 'Escape', 27)
     c.wait_for('!document.querySelector(".atrium-pop.is-overflow")', timeout=5)
 
@@ -436,12 +437,12 @@ class Task377AtriumE2E(unittest.TestCase):
     c.eval('document.querySelector("#atrium-bar [data-at-overflow]").click()')
     c.wait_for('!!document.querySelector(".atrium-pop.is-overflow.is-sheet")', timeout=6)
     self.assertEqual(c.eval('document.querySelector("#atrium-bar [data-at-overflow]").getAttribute("aria-expanded")'), 'true')
-    self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-pop-act")'), 'ov-arrange')
-    # Trigger SSE repaint while More popover is open -> focus stays on Arrange/Done button BEFORE Escape!
+    c.eval('document.querySelector(\'.atrium-pop.is-overflow [data-at-pop-act="ov-close"]\').focus()')
+    # Trigger SSE repaint while More popover is open -> focus stays on the header's Close button BEFORE Escape!
     bumped_ov = self.api_ops([{'op': 'folder_rename', 'folder_id': 1, 'name': 'Lab R2'}])
     c.wait_for(f'atriumUI.getState().rev === {bumped_ov["rev"]}', timeout=10)
     foc_390 = c.eval('({ tag: document.activeElement?.tagName, act: document.activeElement?.getAttribute("data-at-pop-act"), conn: !!document.activeElement?.isConnected })')
-    self.assertEqual(foc_390, {'tag': 'BUTTON', 'act': 'ov-arrange', 'conn': True}, f'390px More focus lost on SSE repaint: {foc_390}')
+    self.assertEqual(foc_390, {'tag': 'BUTTON', 'act': 'ov-close', 'conn': True}, f'390px More focus lost on SSE repaint: {foc_390}')
     self.assertEqual(c.eval('document.querySelector("#atrium-bar [data-at-overflow]").getAttribute("aria-expanded")'), 'true')
     _press(c, 'Escape', 'Escape', 27)
     c.wait_for('!document.querySelector(".atrium-pop.is-overflow")', timeout=5)

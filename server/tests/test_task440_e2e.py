@@ -2,8 +2,8 @@
 1. No widget card shows an "Edited by" / "Updated by" line (static or live, inline, float or Full View); the Details
    menu still names the editor.
 2. Arrange mode has no Done button in the bar, the More popover or the phone sheet. A click or tap outside the Atrium
-   ends it once that click has landed; clicks inside the bar and its popovers keep it; Esc and a click into a widget
-   frame end it too.
+   ends it once that click has landed; clicks in the bar, on icons and in menus keep it; Esc and a click into a widget
+   frame end it too. (Blank space inside the popovers: test_task457_e2e.py.)
 3. Dragging reorders live in the bar and in a folder popover: a ghost follows the pointer, the tile's slot opens as a
    gap, siblings slide aside without oscillating, and the release glides into the gap and commits. Esc or a release
    outside slides everything home and commits nothing. The folder merge dwell and dragging a folder child onto the bar
@@ -237,30 +237,33 @@ class Task440E2E(unittest.TestCase):
         c.wait_for("!document.getElementById('atrium-bar').classList.contains('is-arranging')", timeout=4)
         self._clean(c)
 
-  def test_03_more_popover_and_phone_sheet_have_arrange_but_no_done(self):
+  def test_03_more_popover_and_phone_sheet_have_no_arrange_or_done(self):
+    # Task #457 took the Arrange button out as well; test_task457_e2e.py covers the ways in and out of arrange mode.
     mids = [self._widget(f'App {i}') for i in range(6)]
     self._ops([{'op': 'pin', 'widget_message_id': m} for m in reversed(mids)])
+    buttons = "document.querySelectorAll('[data-at-pop-act=\"ov-arrange\"], .atrium-done').length"
     c = self._page(width=1000, height=800)
     _click(c, '#atrium-bar [data-at-overflow="1"]')
-    c.wait_for("!!document.querySelector('.atrium-pop.is-overflow [data-at-pop-act=\"ov-arrange\"]')", timeout=5)
-    self.assertEqual(c.eval("document.querySelector('[data-at-pop-act=\"ov-arrange\"]').textContent"), 'Arrange')
-    _click(c, '[data-at-pop-act="ov-arrange"]')
-    c.wait_for("document.getElementById('atrium-bar').classList.contains('is-arranging')", timeout=4)
-    self.assertEqual(c.eval("document.querySelectorAll('[data-at-pop-act=\"ov-arrange\"], .atrium-done').length"), 0)
+    c.wait_for("!!document.querySelector('.atrium-pop.is-overflow')", timeout=5)
+    self.assertEqual(c.eval(buttons), 0)
+    c.eval('atriumUI.openArrange(true)')
+    c.wait_for("document.querySelector('.atrium-pop.is-overflow').classList.contains('is-arranging')", timeout=4)
+    self.assertEqual(c.eval(buttons), 0)
     self.assertTrue(c.eval("!!document.activeElement.closest('.atrium-pop.is-overflow')"), 'keyboard stays in the popover')
     self._clean(c)
-    # Phone: the sheet's header keeps Close and Arrange, and no Done appears while arranging; a tap on the scrim ends it.
+    # Phone: the sheet's header keeps only Close; a tap on the scrim ends arranging.
     p = self._page(width=390, height=844, mobile=True)
     _click(p, '#atrium-bar [data-at-overflow="1"]')
-    p.wait_for("!!document.querySelector('#atrium-drawer-sheet [data-at-pop-act=\"ov-arrange\"]')", timeout=5)
-    _click(p, '#atrium-drawer-sheet [data-at-pop-act="ov-arrange"]')
+    p.wait_for("!!document.querySelector('#atrium-drawer-sheet [data-at-pop-act=\"ov-close\"]')", timeout=5)
+    self.assertEqual(p.eval(buttons), 0)
+    p.eval('atriumUI.openArrange(true)')
     p.wait_for("document.querySelector('#atrium-drawer-sheet').classList.contains('is-arranging')", timeout=4)
-    self.assertEqual(p.eval("document.querySelectorAll('#atrium-drawer-sheet [data-at-pop-act=\"ov-arrange\"], .atrium-done').length"), 0)
+    self.assertEqual(p.eval(buttons), 0)
     self.assertTrue(p.eval("!!document.querySelector('#atrium-drawer-sheet [data-at-pop-act=\"ov-close\"]')"))
     self._shot(p, '03-sheet-arranging')
-    if p.eval("!!document.querySelector('.atrium-scrim')"):
-      _click_at(p, 195, 30)
-      p.wait_for("!document.getElementById('atrium-bar').classList.contains('is-arranging')", timeout=4)
+    self.assertTrue(p.eval("!!document.querySelector('.atrium-scrim')"))
+    _click_at(p, 195, 30)
+    p.wait_for("!document.getElementById('atrium-bar').classList.contains('is-arranging')", timeout=4)
     self._clean(p)
 
   # === 3. Live drag reorder ===

@@ -2140,6 +2140,7 @@
       if (!arranging || activeDrag) return;
       var t = ev.target;
       if (t && t.closest && t.closest('#atrium-bar, .atrium-bar, .atrium-pop, dialog.lw-chooser-dlg')) return;
+      if (t && t === scrimEl) return;                         // its own click ends arranging: a redraw before it may lose it on iOS
       var pidOut = ev.pointerId;
       var fallback = 0;
       var end = function (ue) {
@@ -2153,6 +2154,42 @@
       doc.addEventListener('pointercancel', end, true);
       fallback = root.setTimeout(function () { end(null); }, 1500);
     }
+    // Task #457: inside the More popover, the phone sheet and a folder popover, a tap on blank space ends arranging too,
+    // and the popover stays open for the next tap. The browser's own click decides: a scroll never makes one, and
+    // everything is redrawn only after it, so no icon can slide under the finger and open. The listeners sit on the
+    // popover itself because iOS sends no click for plain elements when only the document listens.
+    var ARRANGE_BUSY = 'button, a, input, select, textarea, [role="button"], .atrium-grid-cell, .atrium-rm, .atrium-empty-row';
+    function isBlankPress(ev) {
+      var t = ev.target;
+      var cell = t.closest('.atrium-grid-cell');
+      if (!cell || t.closest('.atrium-rm')) return !t.closest(ARRANGE_BUSY);
+      // Touch browsers aim a near miss at the closest icon; the gap between two icons is still blank space.
+      var r = cell.getBoundingClientRect();
+      return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+    }
+    function watchBlankTap(pop) {
+      var press = null;
+      pop.addEventListener('pointerdown', function (ev) {
+        press = arranging && !activeDrag && ev.isPrimary !== false && ev.button === 0 && isBlankPress(ev)
+          ? { id: ev.pointerId, x: ev.clientX, y: ev.clientY } : null;
+      }, true);
+      pop.addEventListener('pointermove', function (ev) {
+        if (press && ev.pointerId === press.id && Math.hypot(ev.clientX - press.x, ev.clientY - press.y) > MOVE_PX) press = null;
+      }, true);
+      pop.addEventListener('pointercancel', function () { press = null; }, true);
+      pop.addEventListener('click', function (ev) {
+        if (!press || ev.detail === 0) return;                  // detail 0: a key pressed on a button
+        press = null;
+        if (ev.target.closest(ARRANGE_BUSY)) { ev.preventDefault(); ev.stopPropagation(); }
+        root.setTimeout(function () {
+          var top = popStack[popStack.length - 1];
+          if (!arranging || activeDrag || !top) return;
+          if (top.el === pop) setArranging(false);
+          else if (top.kind === 'menu') closeTopPopover(true);   // an icon's menu is open above: one tap, one layer
+        }, 0);
+      }, true);
+    }
+
     // A click into a widget's frame never reaches this document; the window blurs onto the frame instead.
     function onArrangeBlur() {
       root.setTimeout(function () {
@@ -2552,7 +2589,7 @@
         tabindex: rovingKey === 'overflow' ? '0' : '-1',
         onclick: function (ev) {
           ev.stopPropagation();
-          toggleOverflowPopover(btn);
+          toggleOverflowPopover(btn, ev.detail === 0);
         },
         onkeydown: function (ev) { handleBarKey(ev, btn, null); },
         oncontextmenu: function (ev) {
@@ -3795,6 +3832,14 @@
 
     function closePopovers(restoreFocus) {
       var retSpec = popStack.length ? popStack[0].returnFocusSpec : null;
+      // On phones and small tablets the bar is one button with no icons, so arrange mode would go on unseen once the
+      // sheet is closed. The wait lets a resize or a dialog put the sheet back first.
+      if (arranging && popStack.some(function (p) { return p.kind === 'overflow' || p.kind === 'folder'; })) {
+        root.setTimeout(function () {
+          var icons = barEl && barEl.querySelector('.atrium-cell:not([data-at-overflow])');
+          if (arranging && !activeDrag && !popStack.length && !icons) setArranging(false);
+        }, 0);
+      }
       activePickerHooks = null;
       cancelRemoteLaunch(false);
       while (popStack.length) {
@@ -3826,6 +3871,8 @@
         return;
       }
       if (t && t.closest && (t.closest('.atrium-pop') || t.closest('.atrium-bar') || t.closest('dialog.lw-chooser-dlg'))) return;
+      // The scrim closes on its own click. Removing it here would let a tap go on to whatever lies below it.
+      if (t && t === scrimEl) return;
       closePopovers(false);
     }
 
@@ -3835,7 +3882,7 @@
         scrimEl = makeNode(doc, 'div', {
           class: 'atrium-scrim',
           'aria-hidden': 'true',
-          onclick: function () { closePopovers(true); },
+          onclick: function () { closePopovers(true); setArranging(false); },
         });
         doc.body.appendChild(scrimEl);
       }
@@ -3879,6 +3926,7 @@
       }
       var effAnchor = (anchor && anchor.isConnected) ? anchor : (queryFocusByKey(focusKey) || anchor);
       ensureScrimIfPhone();
+      if (kind === 'overflow' || kind === 'folder') watchBlankTap(el);
       stageHost().appendChild(el);
       positionPopover(el, effAnchor);
       var retEl = effAnchor || doc.activeElement;
@@ -4080,8 +4128,6 @@
       }
       var closeBtn = pop.querySelector('[data-at-pop-act="ov-close"]:not([disabled]):not([hidden])');
       if (closeBtn) { focusPopoverControl(pop, closeBtn); return; }
-      var arrangeBtn = pop.querySelector('[data-at-pop-act="ov-arrange"]:not([disabled]):not([hidden])');
-      if (arrangeBtn) { focusPopoverControl(pop, arrangeBtn); return; }
       focusPopoverControl(pop, pop.querySelector('button:not([data-at-fopts]):not([disabled]):not([hidden])') || pop);
     }
 
@@ -4198,7 +4244,7 @@
       return true;
     }
 
-    function toggleOverflowPopover(anchor) {
+    function toggleOverflowPopover(anchor, viaKeyboard) {
       var open = popStack.find(function (p) { return p.kind === 'overflow'; });
       if (open) { closePopovers(true); return; }
       var curated = visibleCuratedEntries();
@@ -4223,13 +4269,12 @@
         ['folder', 'overflow', 'menu', 'picker', 'rename', 'confirm'],
         'more'
       );
-      var first = pop.querySelector('button');
-      if (first) first.focus({ preventScroll: true });
+      var firstApp = viaKeyboard === true ? pop.querySelector('.atrium-grid-cell') : null;
+      (firstApp || pop).focus({ preventScroll: true });
     }
 
     function populateOverflowPopover(pop, plan, empties, animDir) {
       var popRev = layout && typeof layout.rev === 'number' ? layout.rev : Math.max(0, rev);
-      var targetArrange = !arranging;
       var compact = isCompactAtrium();
       var titleNode = compact
         ? makeNode(doc, 'div', { class: 'atrium-pop-title-wrap' }, [
@@ -4253,21 +4298,7 @@
           }) : null);
       var head = makeNode(doc, 'div', { class: 'atrium-pop-head' }, [
         titleNode,
-        makeNode(doc, 'div', { class: 'atrium-pop-head-acts' }, [
-          canMutateRole(curRole()) && targetArrange ? makeNode(doc, 'button', {
-            type: 'button',
-            class: 'atrium-pop-btn ctl-face',
-            'data-at-pop-act': 'ov-arrange',
-            text: 'Arrange',
-            onclick: function () {
-              setArranging(true);
-              // The button is gone in arrange mode; keep the keyboard in this popover.
-              var next = pop.isConnected ? pop.querySelector('.atrium-grid-cell, [data-at-pop-act]') : null;
-              if (next) next.focus({ preventScroll: true });
-            },
-          }) : null,
-          closeBtn,
-        ]),
+        makeNode(doc, 'div', { class: 'atrium-pop-head-acts' }, [closeBtn]),
       ]);
       var viewKids = [];
       if (plan.overflowCurated.length) {
@@ -6200,7 +6231,7 @@
     }
 
     function handleEscape() {
-      // 5-layer Escape: (1) drag / kbGrab / pending reconnect -> (2) picker / menu / rename / confirm / fallback -> (3) compact folder back -> (4) folder / overflow -> (5) arrange mode.
+      // 5-layer Escape: (1) drag / kbGrab / pending reconnect -> (2) picker / menu / rename / confirm / fallback -> (3) compact folder back -> (4) folder / overflow (arrange mode goes too when the bar shows no icons) -> (5) arrange mode.
       if (doc.querySelector && doc.querySelector('dialog.lw-chooser-dlg[open]')) return false;
       if (activeDrag) { cancelDrag(true); return true; }
       if (kbGrab) { kbGrab = null; render(); notifyLive('Move canceled.'); return true; }

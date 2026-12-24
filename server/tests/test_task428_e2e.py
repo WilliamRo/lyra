@@ -195,12 +195,12 @@ class Task428FocusE2E(unittest.TestCase):
     c.eval('document.querySelector(".atrium-pop.is-overflow [data-at-folder]").click()')
     c.wait_for(f'!!document.querySelector({json.dumps(FOPTS)})', timeout=4)
     self.assertEqual(c.eval(FOCUS)['mid'], str(one))
-    # 2. Desktop More popover: a shortcut press leaves its Arrange button too.
+    # 2. Desktop More popover: a mouse open rests on the popover (no Arrange button since Task #457), and so does a shortcut.
     d = self._page(width=970, height=768)                       # room for one tile, so both are in More
     d.wait_for(f'!!S.board && !!document.querySelector({json.dumps(more)})', timeout=12)
     _click(d, more)
     d.wait_for('!!document.querySelector(".atrium-pop.is-overflow .atrium-grid-cell[data-at-mid]")', timeout=4)
-    self.assertTrue(d.eval(FOCUS)['inHead'], 'More still opens on Arrange')
+    self.assertTrue(d.eval('document.activeElement.matches(".atrium-pop.is-overflow")'))
     _hover(d, '.atrium-pop.is-overflow .atrium-grid-cell[data-at-mid]')
     _digit(d, 6)
     d.wait_for(f'!!{HOTKEYS}["6"]', timeout=4)

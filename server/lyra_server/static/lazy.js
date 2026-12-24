@@ -12,7 +12,7 @@
     "app.css": "203b02a1",
     "app.js": "af075de1",
     "atrium.css": "4f9fe14c",
-    "atrium.js": "90721b7e",
+    "atrium.js": "29b1f841",
     "avatar-editor.css": "5cc263a4",
     "avatar-editor.js": "d19be41a",
     "avatar.css": "dc1b801d",

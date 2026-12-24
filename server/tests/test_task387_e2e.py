@@ -589,31 +589,28 @@ class Task387AtriumIconsE2E(unittest.TestCase):
       c = self._open_page(vw, vh, theme='light', coarse=True)
       c.wait_for('!!document.querySelector("#atrium-bar [data-at-overflow]")', timeout=12)
 
-      # Open single-pin collection via Enter -> initial focus on Arrange.
+      # Open single-pin collection via Enter -> initial focus on the first app (Task #457: no Arrange button).
       c.eval('document.querySelector("#atrium-bar [data-at-overflow]").focus()')
       _press(c, 'Enter', 'Enter', 13)
       c.wait_for('!!document.querySelector(".atrium-pop.is-overflow.is-sheet")', timeout=6)
-      self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-pop-act")'), 'ov-arrange', f'{vw}px')
+      self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-mid")'), str(w1['id']), f'{vw}px')
 
       # Tab / Shift+Tab stays inside sheet and never opens #unread-menu.
       self._assert_tab_trapped_in_pop(c, f'{vw}px-solo')
 
-      # Escape from Arrange closes sheet and restores focus to launcher (not BODY).
-      c.eval('document.querySelector(\'.atrium-pop [data-at-pop-act="ov-arrange"]\').focus()')
+      # Escape from Close closes sheet and restores focus to launcher (not BODY).
+      c.eval('document.querySelector(\'.atrium-pop [data-at-pop-act="ov-close"]\').focus()')
       _press(c, 'Escape', 'Escape', 27)
       c.wait_for('!document.querySelector(".atrium-pop.is-overflow")', timeout=5)
       ret = c.eval('({ tag: document.activeElement?.tagName, ov: document.activeElement?.getAttribute("data-at-overflow") })')
-      self.assertEqual(ret, {'tag': 'BUTTON', 'ov': '1'}, f'{vw}px Escape from Arrange: {ret}')
+      self.assertEqual(ret, {'tag': 'BUTTON', 'ov': '1'}, f'{vw}px Escape from Close: {ret}')
 
-      # Re-open -> ArrowDown jumps to item -> ArrowUp returns to Arrange -> ArrowRight/Left traverse -> Escape from item restores launcher.
+      # Re-open on the item -> ArrowUp goes to Close -> ArrowRight/Left/Down traverse -> Escape from item restores launcher.
       _press(c, 'Enter', 'Enter', 13)
       c.wait_for('!!document.querySelector(".atrium-pop.is-overflow.is-sheet")', timeout=6)
-      _press(c, 'ArrowDown', 'ArrowDown', 40)
-      self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-mid")'), str(w1['id']), f'{vw}px ArrowDown')
+      self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-mid")'), str(w1['id']), f'{vw}px re-open')
       _press(c, 'ArrowUp', 'ArrowUp', 38)
-      self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-pop-act")'), 'ov-arrange', f'{vw}px ArrowUp')
-      _press(c, 'ArrowRight', 'ArrowRight', 39)
-      self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-pop-act")'), 'ov-close', f'{vw}px ArrowRight -> Close')
+      self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-pop-act")'), 'ov-close', f'{vw}px ArrowUp -> Close')
       _press(c, 'ArrowRight', 'ArrowRight', 39)
       self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-mid")'), str(w1['id']), f'{vw}px ArrowRight -> Item')
       _press(c, 'ArrowLeft', 'ArrowLeft', 37)
@@ -625,10 +622,9 @@ class Task387AtriumIconsE2E(unittest.TestCase):
       ret2 = c.eval('({ tag: document.activeElement?.tagName, ov: document.activeElement?.getAttribute("data-at-overflow") })')
       self.assertEqual(ret2, {'tag': 'BUTTON', 'ov': '1'}, f'{vw}px Escape from item: {ret2}')
 
-      # Re-open -> ArrowDown -> Enter launches the widget.
+      # Re-open -> Enter launches the widget.
       _press(c, 'Enter', 'Enter', 13)
       c.wait_for('!!document.querySelector(".atrium-pop.is-overflow.is-sheet")', timeout=6)
-      _press(c, 'ArrowDown', 'ArrowDown', 40)
       self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-mid")'), str(w1['id']))
       _press(c, 'Enter', 'Enter', 13)
       c.wait_for(f'!!document.querySelector(\'#widget-stage .lw-card[data-widget-mid="{w1["id"]}"]\')', timeout=12)
@@ -650,11 +646,11 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     c.eval('document.querySelector("#atrium-bar [data-at-overflow]").focus()')
     _press(c, 'Enter', 'Enter', 13)
     c.wait_for('!!document.querySelector(".atrium-pop.is-overflow.is-sheet")', timeout=6)
-    self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-pop-act")'), 'ov-arrange')
+    self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-mid")'), str(w1['id']))
 
     self._assert_tab_trapped_in_pop(c, '360px-multi')
 
-    c.eval('document.querySelector(\'.atrium-pop [data-at-pop-act="ov-arrange"]\').focus()')
+    c.eval('document.querySelector(\'.atrium-pop [data-at-pop-act="ov-close"]\').focus()')
     _press(c, 'ArrowDown', 'ArrowDown', 40)
     self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-mid")'), str(w1['id']))
     _press(c, 'ArrowRight', 'ArrowRight', 39)
@@ -662,7 +658,7 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     _press(c, 'ArrowLeft', 'ArrowLeft', 37)
     self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-mid")'), str(w1['id']))
     _press(c, 'ArrowUp', 'ArrowUp', 38)
-    self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-pop-act")'), 'ov-arrange')
+    self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-pop-act")'), 'ov-close')
 
     _press(c, 'ArrowDown', 'ArrowDown', 40)
     _press(c, 'ArrowRight', 'ArrowRight', 39)
@@ -673,7 +669,6 @@ class Task387AtriumIconsE2E(unittest.TestCase):
 
     _press(c, 'Enter', 'Enter', 13)
     c.wait_for('!!document.querySelector(".atrium-pop.is-overflow.is-sheet")', timeout=6)
-    _press(c, 'ArrowDown', 'ArrowDown', 40)
     _press(c, 'ArrowRight', 'ArrowRight', 39)
     self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-mid")'), str(w2['id']))
     _press(c, 'Enter', 'Enter', 13)
@@ -767,10 +762,10 @@ class Task387AtriumIconsE2E(unittest.TestCase):
       self.assertEqual(s_end['mid'], last_mid, f'{lbl}-End: {s_end}')
       self.assertGreater(s_end['popScrollTop'], 0, f'{lbl}-End did not scroll sheet: {s_end}')
 
-      # Home -> returns to Arrange & scrolls back up.
+      # Home -> returns to Close & scrolls back up.
       _press(c, 'Home', 'Home', 36)
       s_home = self._check_pop_focus_visible(c, f'{lbl}-Home', base_win_y, base_msg_top, 'conv-list-scroll')
-      self.assertEqual(s_home['act'], 'ov-arrange', f'{lbl}-Home: {s_home}')
+      self.assertEqual(s_home['act'], 'ov-close', f'{lbl}-Home: {s_home}')
       self.assertLess(s_home['popScrollTop'], s_end['popScrollTop'], f'{lbl}-Home did not scroll back up: {s_home}')
       self.assertEqual(s_home['popScrollTop'], 0, f'{lbl}-Home: {s_home}')
 
@@ -780,15 +775,15 @@ class Task387AtriumIconsE2E(unittest.TestCase):
       self.assertEqual(s_stab['mid'], last_mid, f'{lbl}-ShiftTab: {s_stab}')
       self.assertGreater(s_stab['popScrollTop'], 0, f'{lbl}-ShiftTab did not scroll sheet: {s_stab}')
 
-      # Tab wraps back to Arrange & scrolls back to top.
+      # Tab wraps back to Close & scrolls back to top.
       _press(c, 'Tab', 'Tab', 9)
       s_wrap = self._check_pop_focus_visible(c, f'{lbl}-TabWrap', base_win_y, base_msg_top, 'conv-list-scroll')
-      self.assertEqual(s_wrap['act'], 'ov-arrange', f'{lbl}-TabWrap: {s_wrap}')
+      self.assertEqual(s_wrap['act'], 'ov-close', f'{lbl}-TabWrap: {s_wrap}')
       self.assertEqual(s_wrap['popScrollTop'], 0, f'{lbl}-TabWrap: {s_wrap}')
 
       # Full Tab sweep through header + 25 items keeps every focused item visible and scrolls down.
       max_tab_scroll = 0
-      for i in range(27):
+      for i in range(26):
         _press(c, 'Tab', 'Tab', 9)
         st = self._check_pop_focus_visible(c, f'{lbl}-Tab{i + 1}', base_win_y, base_msg_top, 'conv-list-scroll')
         max_tab_scroll = max(max_tab_scroll, st['popScrollTop'])
@@ -813,7 +808,7 @@ class Task387AtriumIconsE2E(unittest.TestCase):
       self.assertLess(st['popScrollTop'], peak_arrow, f'{lbl}: ArrowLeft did not scroll back up: {st} vs {peak_arrow}')
       _press(c, 'ArrowUp', 'ArrowUp', 38)
       s_up = self._check_pop_focus_visible(c, f'{lbl}-ArrowUpHeader', base_win_y, base_msg_top, 'conv-list-scroll')
-      self.assertEqual(s_up['act'], 'ov-arrange', f'{lbl}-ArrowUpHeader: {s_up}')
+      self.assertEqual(s_up['act'], 'ov-close', f'{lbl}-ArrowUpHeader: {s_up}')
       self.assertEqual(s_up['popScrollTop'], 0, f'{lbl}-ArrowUpHeader: {s_up}')
 
       # End -> Enter launches the revealed last tile with 0 board drift.
@@ -1093,7 +1088,7 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     after_order = c.eval("""Array.from(document.querySelectorAll('#atrium-drawer-sheet .atrium-grid-cell')).map(el => el.querySelector('.atrium-grid-label')?.textContent || '')""")
     self.assertEqual(after_order[:2], ['D2', 'D1'], after_order)
 
-    # Nested folder options menu -> Escape 1 closes menu & returns focus to [data-at-fopts] inside sheet (NOT launcher) -> Escape 2 Back -> Escape 3 close -> Escape 4 exit Arrange.
+    # Nested folder options menu -> Escape 1 closes menu & returns focus to [data-at-fopts] inside sheet (NOT launcher) -> Escape 2 Back -> Escape 3 closes the sheet, and arrange mode with it (Task #457).
     c.eval(f'document.querySelector(\'#atrium-drawer-sheet [data-at-fopts="{f_deep_id}"]\').click()')
     c.wait_for('document.querySelectorAll(".atrium-pop").length === 2', timeout=5)
     _press(c, 'Escape', 'Escape', 27)
@@ -1103,13 +1098,11 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     self.assertTrue(c.eval('document.getElementById("atrium-drawer-sheet").classList.contains("is-folder")'))
     _press(c, 'Escape', 'Escape', 27)
     c.wait_for('!document.getElementById("atrium-drawer-sheet").classList.contains("is-folder")', timeout=5)
-    self.assertIsNone(c.eval('document.querySelector(\'#atrium-drawer-sheet [data-at-pop-act="ov-arrange"]\')'))   # Task #440: no Done
+    self.assertIsNone(c.eval('document.querySelector(\'#atrium-drawer-sheet [data-at-pop-act="ov-arrange"]\')'))   # Task #440 / #457: no Done, no Arrange
     _press(c, 'Escape', 'Escape', 27)
     c.wait_for('!document.getElementById("atrium-drawer-sheet")', timeout=5)
     self.assertFalse(c.eval('document.documentElement.classList.contains("atrium-sheet-open")'))
     self.assertIsNone(c.eval('document.querySelector("#atrium-bar [data-at-overflow]").getAttribute("aria-controls")'))
-    self.assertTrue(c.eval('document.getElementById("atrium-bar").classList.contains("is-arranging")'))
-    _press(c, 'Escape', 'Escape', 27)
     c.wait_for('!document.getElementById("atrium-bar").classList.contains("is-arranging")', timeout=5)
 
     # 3a. 639 -> 640px resize cleanup clears drilled-in folder id, .is-folder, minHeight, aria-controls, drawer SVG, nested menu & restores focus (never BODY).
@@ -1206,7 +1199,7 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     self.assertEqual(fb['activeMid'], str(tail_mid), f'expected nearest surviving tile Tail ({tail_mid}): {fb}')
     self.assertEqual(fb['live'], 'Folder closed.', fb)
 
-    # 5b. Non-mutating viewer role (no ov-arrange) SSE delete fallback stays inside drawer.
+    # 5b. Non-mutating viewer role: SSE delete fallback stays inside drawer.
     c.eval(f'document.querySelector(\'#atrium-drawer-sheet [data-at-folder="{f_other_id}"]\').click()')
     c.wait_for(f'!!document.querySelector(\'#atrium-drawer-sheet [data-at-pop-act="f-back:{f_other_id}"]\')', timeout=6)
     c.eval('window.__origRole = S.role; S.role = "viewer"; true')
@@ -1217,14 +1210,12 @@ class Task387AtriumIconsE2E(unittest.TestCase):
       const act = document.activeElement;
       return {
         isFolder: p.classList.contains('is-folder'),
-        hasArrange: !!p.querySelector('[data-at-pop-act="ov-arrange"]'),
         focusInDrawer: !!(act && p.contains(act)),
         live: document.getElementById('atrium-live')?.textContent || '',
       };
     })()""")
     c.eval('if (window.__origRole !== undefined) { S.role = window.__origRole; delete window.__origRole; } true')
     self.assertFalse(fbv['isFolder'], fbv)
-    self.assertFalse(fbv['hasArrange'], fbv)
     self.assertTrue(fbv['focusInDrawer'], fbv)
     self.assertEqual(fbv['live'], 'Folder closed.', fbv)
     self._assert_clean(c)
@@ -1262,7 +1253,7 @@ class Task387AtriumIconsE2E(unittest.TestCase):
     # Claude Must-Fix #2: desktop overflow auto-close restores focus inside #atrium-bar (not BODY).
     c.eval('document.querySelector("#atrium-bar [data-at-overflow]").click()')
     c.wait_for('!!document.querySelector(".atrium-pop.is-overflow")', timeout=6)
-    self.assertEqual(c.eval('document.activeElement?.getAttribute("data-at-pop-act")'), 'ov-arrange')
+    self.assertTrue(c.eval('!!document.activeElement?.matches(".atrium-pop.is-overflow .atrium-grid-cell")'))
     r_unpin = self._api_ops([{'op': 'unpin', 'item_id': iid} for iid in item_ids[:4]])
     c.wait_for(f'atriumUI.getState().rev === {r_unpin["rev"]}', timeout=10)
     after = c.eval("""({
