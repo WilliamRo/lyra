@@ -5396,7 +5396,7 @@ function poolDisplayNames(pools) {
 
 function poolDisplayName(pool) {
   if (!pool) return '';
-  return poolDisplayNames((S.board && S.board.pools) || []).get(pool.id) || pool.label || '';
+  return poolDisplayNames(S.board?.pools || []).get(pool.id) || pool.label || '';
 }
 
 function possessive(name) {
@@ -5404,7 +5404,7 @@ function possessive(name) {
 }
 
 function poolMeterRows(pool, { withPoolName = '' } = {}) {
-  const metrics = (pool && pool.usage && pool.usage.metrics) || [];
+  const metrics = pool?.usage?.metrics || [];
   const byGroup = new Map();
   for (const metric of metrics) {
     const group = String(metric.group || '').trim();
@@ -5736,35 +5736,30 @@ function poolGroup(pool, agents, opts) {
   let details = null;
   if (expanded && !api) {
     details = h('div', { class: 'rail-details', id: detailsId });
+    const kv = h('dl', { class: 'kv' });
+    const add = (k, v) => { if (v) kv.append(h('dt', { text: k }), h('dd', {}, v)); };
+    add('Provider', [prov(pool.provider, 14), ' ', providerName(pool.provider)]);
     if (local) {
       const vramBar = localVramBar(li);
       if (vramBar) details.append(vramBar);
-      const kv = h('dl', { class: 'kv' });
-      const add = (k, v) => { if (v) kv.append(h('dt', { text: k }), h('dd', {}, v)); };
-      add('Provider', [prov(pool.provider, 14), ' ', providerName(pool.provider)]);
       add('Model', localModelText(li));
       add('Engine', li.engine);
-      const spd = localSpeedNode(li);
-      if (spd) add('Speed', spd);
+      add('Speed', localSpeedNode(li));
       add('Context', formatContextTokens(li.context_tokens));
-      const slotsTxt = localSlotsText(li);
-      if (slotsTxt) add('Slots', slotsTxt);
+      add('Slots', localSlotsText(li));
       add('Updated', pool.reported_at ? agoNode(pool.reported_at) : 'waiting');
       details.append(kv);
     } else {
       const rows = poolMeterRows(pool);
-      if (rows.length) rows.forEach((row) => details.append(row));
-      else details.append(h('p', { class: 'muted', text: 'No usage reported yet.' }));
-      const kv = h('dl', { class: 'kv' });
-      const add = (k, v) => { if (v) kv.append(h('dt', { text: k }), h('dd', {}, v)); };
-      add('Provider', [prov(pool.provider, 14), ' ', providerName(pool.provider)]);
+      details.append(...(rows.length ? rows : [h('p', { class: 'muted', text: 'No usage reported yet.' })]));
       add('Runtime', runtimeSummary);
       add('Subscription', pool.subscription);
       add('Reporter', pool.reporter ? pool.reporter.display_name : 'none assigned');
       add('Reported', pool.reported_at ? agoNode(pool.reported_at) : 'never');
       add('Notes', pool.notes);
       details.append(kv);
-      if (pool.reporter && pool.stale) details.append(h('span', { class: 'stale-note', text: 'Stale: reporter offline or no recent report.' }));
+      if (pool.reporter && pool.stale) details.append(h('span', { class: 'stale-note', text: pool.reporter.online
+        ? 'Waiting for a fresh report (reporter online).' : 'Stale: reporter offline or no recent report.' }));
     }
   }
   const pScope = 'pool:' + pool.id;

@@ -36,10 +36,25 @@ CANCEL_REPLIES = {
   'watchdog_cloud_stall': 'Stopped automatically: no agent activity arrived within the configured silence limit. Please retry or break the request into smaller steps.',
 }
 SILENT_CANCEL_REASONS = frozenset(('steer',))
+ERROR_REPLY = 'The agent could not complete this turn.'
+ERROR_REPLIES = {
+  'quota': 'The provider quota is exhausted.',
+  'auth_required': 'Sign in to the provider on the host.',
+  'context_full': 'The provider context window is full.',
+  'upstream': 'The provider is temporarily unavailable.',
+  'unsafe_provider_mode': 'Refused: provider mode could not be reset to manual approval.',
+  'kimi_profile_unsafe': 'Refused: Kimi profile config.toml is missing required safety settings.',
+}
+_AUTOMATIC_NOTICES = frozenset((ERROR_REPLY, NO_TEXT, *ERROR_REPLIES.values()))
 
 
 def is_silent_cancel(cause):
   return cause in SILENT_CANCEL_REASONS
+
+
+def is_automatic_notice(text):
+  """Whether a message is only the fixed text that a Legatus host posts for a failed turn."""
+  return isinstance(text, str) and text.strip() in _AUTOMATIC_NOTICES
 
 
 def is_no_reply(text):
@@ -873,7 +888,7 @@ class Summary:
     self._has_final_answer = False
     self.reply = self._last = self._sent = None
     self._dirty = bool(self._break_in_label)
-    self._closed = self._closed_by_error = False
+    self._closed = self._closed_by_error = self.error_notice = False
 
   def restrict_operations(self):
     # A later check-in can withdraw the shared-chat capability during a running turn.
@@ -1072,13 +1087,8 @@ class Summary:
         return
       self._reset()
       self._closed = self._closed_by_error = True
-      self.reply = {'quota': 'The provider quota is exhausted.',
-                    'auth_required': 'Sign in to the provider on the host.',
-                    'context_full': 'The provider context window is full.',
-                    'upstream': 'The provider is temporarily unavailable.',
-                    'unsafe_provider_mode': 'Refused: provider mode could not be reset to manual approval.',
-                    'kimi_profile_unsafe': 'Refused: Kimi profile config.toml is missing required safety settings.'}.get(
-                        event.get('error_kind'), 'The agent could not complete this turn.')
+      self.reply = ERROR_REPLIES.get(event.get('error_kind'), ERROR_REPLY)
+      self.error_notice = True
     elif kind == 'turn.finished':
       cause = event.get('cancel_reason')
       if cause is not None:

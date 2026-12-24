@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import json
+import logging
 import subprocess
 import sys
 
@@ -143,6 +144,8 @@ def main(argv=None):
         else:
             root, configs = config.load(migrate=args.command == "run", allow_empty=args.command == "status")
         if args.command == "run":
+            # Same lines as Python's default handler (warnings, to stderr), with their time.
+            logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s")
             return 0 if asyncio.run(host.run(
                 root, configs, args.once, globals().get("_legatus_selection"),
                 service_managed=bool(args.service_paths),

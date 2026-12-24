@@ -764,7 +764,8 @@ class SerializationDedupBackoffUnsupportedTests(Isolated, unittest.IsolatedAsync
                     self.assertIsNone(state.in_flight_owner)
                     self.assertEqual(state.consecutive_errors, 0)
                     self.assertIsNone(state.last_poll_ok_at)
-                    self.assertEqual(state.next_poll_at, self.now_mono + 300.0)
+                    # The written request costs only the short floor, not the whole interval (Task #467).
+                    self.assertEqual(state.next_poll_at, self.now_mono + 30.0)
 
                     await asyncio.sleep(1.6)
                     self.assertIsNone(ad.rate_limits_usage())
@@ -773,7 +774,7 @@ class SerializationDedupBackoffUnsupportedTests(Isolated, unittest.IsolatedAsync
                 finally:
                     await ad.close()
 
-    async def test_cancelled_poll_keeps_interval_reservation_and_prewrite_abort_releases(self):
+    async def test_cancelled_poll_keeps_only_a_short_floor_and_prewrite_abort_releases(self):
         prof_b = _private_dir(self.root / "prof-sib-b")
         _write_claude_account(prof_b, acc_uuid="acc-1", org_uuid="org-1", email="sibb@example.test")
         trace_a = self.root / "trace-cancel-a.jsonl"
@@ -784,7 +785,7 @@ class SerializationDedupBackoffUnsupportedTests(Isolated, unittest.IsolatedAsync
             with _isolated_managed_check():
                 await a.open([str(self.wrapper)], log_path=None, profile_dir=self.profile)
                 await b.open([str(self.wrapper)], log_path=None, profile_dir=prof_b)
-            # Seat A writes get_usage at now_mono=1000.0 -> interval reserved until 1300.0 even when cancelled.
+            # Seat A writes get_usage at now_mono=1000.0 -> interval reserved until 1300.0, or 1030.0 once cancelled.
             await a.usage_for_checkin()
             await _wait_for(lambda: len(_usage_calls(trace_a)) == 1)
             state = self.cache.claude_usage._state("acc-1/org-1")[1]
@@ -792,16 +793,16 @@ class SerializationDedupBackoffUnsupportedTests(Isolated, unittest.IsolatedAsync
             await a.prompt("cancel inflight poll")
             self.assertIsNone(state.in_flight_owner)
             self.assertEqual(state.consecutive_errors, 0)
-            self.assertEqual(state.next_poll_at, 1300.0)
+            self.assertEqual(state.next_poll_at, 1030.0)
 
             await b.usage_for_checkin()
             self.assertIsNone(b._usage_task)
             self.assertEqual(len(_usage_calls(trace_b)), 0)
-            self.now_mono = 1299.0
+            self.now_mono = 1029.0
             await b.usage_for_checkin()
             self.assertIsNone(b._usage_task)
             self.assertEqual(len(_usage_calls(trace_b)), 0)
-            self.now_mono = 1300.0
+            self.now_mono = 1030.0
             await b.usage_for_checkin()
             await _wait_usage_done(b)
             self.assertEqual(len(_usage_calls(trace_b)), 1)
@@ -876,7 +877,7 @@ class SerializationDedupBackoffUnsupportedTests(Isolated, unittest.IsolatedAsync
                 await _wait_usage_done(ad)
                 state = self.cache.claude_usage._state("acc-1/org-1")[1]
                 self.assertEqual(state.consecutive_errors, 1)
-                self.assertEqual(state.next_poll_at, 1600.0)
+                self.assertEqual(state.next_poll_at, 1060.0)
                 self.assertIsNone(state.in_flight_owner)
                 self.assertIsNone(ad.rate_limits_usage())
 
@@ -887,12 +888,12 @@ class SerializationDedupBackoffUnsupportedTests(Isolated, unittest.IsolatedAsync
                 self.assertFalse(ad.connection.closed)
                 self.assertIsNone(ad.rate_limits_usage())
 
-                # Second overflow payload advances backoff to error #2 -> +1200s (2800.0).
-                self.now_mono = 1600.0
+                # Second overflow payload advances backoff to error #2 -> +180s (1240.0).
+                self.now_mono = 1060.0
                 await ad.usage_for_checkin()
                 await _wait_usage_done(ad)
                 self.assertEqual(state.consecutive_errors, 2)
-                self.assertEqual(state.next_poll_at, 2800.0)
+                self.assertEqual(state.next_poll_at, 1240.0)
                 self.assertIsNone(state.in_flight_owner)
             self.assertIn("invalid_usage_payload", "\n".join(cm.output))
         finally:
@@ -922,7 +923,7 @@ class SerializationDedupBackoffUnsupportedTests(Isolated, unittest.IsolatedAsync
                     self.assertGreater(ad._usage_epoch, ep)
                     self.assertIsNone(state.in_flight_owner)
                     self.assertEqual(state.consecutive_errors, 0)
-                    self.assertEqual(state.next_poll_at, self.now_mono + 300.0)
+                    self.assertEqual(state.next_poll_at, self.now_mono + 30.0)
                     self.assertFalse(ad._control_busy)
                     await asyncio.sleep(1.3)
                     self.assertIsNone(ad.rate_limits_usage())
@@ -1118,12 +1119,12 @@ class SerializationDedupBackoffUnsupportedTests(Isolated, unittest.IsolatedAsync
             "trace_file": str(trace),
             "get_usage_responses": [
                 {},  # #0 initial success at t=1000
-                {"error": err_sentinel},  # #1 at t=1300 -> backoff 600 (due 1900)
-                {"unavailable": True},    # #2 at t=1900 -> backoff 1200 (due 3100)
-                {"payload": {"rate_limits_available": True, "rate_limits": {"five_hour": {"utilization": True}}}},  # #3 at 3100 -> 2400 (due 5500)
-                {"hang": True},           # #4 at t=5500 -> timeout backoff 3600 cap (due 9100)
-                {"error": err_sentinel},  # #5 at t=9100 -> capped 3600 (due 12700)
-                {},                       # #6 at t=12700 -> resets consecutive_errors=0
+                {"error": err_sentinel},  # #1 at t=1300 -> backoff 60 (due 1360)
+                {"unavailable": True},    # #2 at t=1360 -> backoff 180 (due 1540)
+                {"payload": {"rate_limits_available": True, "rate_limits": {"five_hour": {"utilization": True}}}},  # #3 at 1540 -> 300 (due 1840)
+                {"hang": True},           # #4 at t=1840 -> timeout backoff 600 (due 2440)
+                {"error": err_sentinel},  # #5 at t=2440 -> backoff 1200 (due 3640)
+                {},                       # #6 at t=3640 -> resets consecutive_errors=0
             ],
         }
         ad = self._adapter(script)
@@ -1139,32 +1140,35 @@ class SerializationDedupBackoffUnsupportedTests(Isolated, unittest.IsolatedAsync
                 self.assertIsNotNone(s_ok)
                 orig_measured = s_ok.measured
 
-                # Error #1 -> +600s, prior sample measured never extended (drops at +600 MAX_AGE).
+                # Error #1 -> +60s, prior sample measured never extended (drops at +600 MAX_AGE).
                 self.now_mono += 300.0  # 1300
                 await ad.usage_for_checkin()
                 await _wait_usage_done(ad)
                 state = self.cache.claude_usage._state("acc-1/org-1")[1]
                 self.assertEqual(state.consecutive_errors, 1)
-                self.assertEqual(state.next_poll_at, 1900.0)
+                self.assertEqual(state.next_poll_at, 1360.0)
                 self.assertEqual(ad.rate_limits_usage().measured, orig_measured)
 
-                self.now_mono += 599.0  # 1899 -> still suppressed by 600s backoff AND MAX_AGE (1899-1000>=600) dropped
-                self.assertIsNone(await ad.usage_for_checkin())
+                self.now_mono += 59.0  # 1359 -> still suppressed by the 60s backoff, sample still served
+                self.assertEqual((await ad.usage_for_checkin()).measured, orig_measured)
                 self.assertIsNone(ad._usage_task)
 
-                for step_dt, expected_err, expected_next in ((1.0, 2, 3100.0), (1200.0, 3, 5500.0), (2400.0, 4, 9100.0), (3600.0, 5, 12700.0)):
+                for step_dt, expected_err, expected_next in ((1.0, 2, 1540.0), (180.0, 3, 1840.0), (300.0, 4, 2440.0), (600.0, 5, 3640.0)):
                     self.now_mono += step_dt
                     await ad.usage_for_checkin()
                     await _wait_usage_done(ad)
                     self.assertEqual(state.consecutive_errors, expected_err)
                     self.assertEqual(state.next_poll_at, expected_next)
 
+                # The errors never renewed the first sample (1840-1000>=600).
+                self.assertIsNone(ad.rate_limits_usage())
+
                 # Poll #6 succeeds -> consecutive_errors resets to 0.
-                self.now_mono += 3600.0  # 12700
+                self.now_mono += 1200.0  # 3640
                 await ad.usage_for_checkin()
                 await _wait_usage_done(ad)
                 self.assertEqual(state.consecutive_errors, 0)
-                self.assertEqual(state.next_poll_at, 13000.0)
+                self.assertEqual(state.next_poll_at, 3940.0)
                 self.assertIsNotNone(ad.rate_limits_usage())
 
             joined_logs = "\n".join(cm.output)

@@ -218,7 +218,7 @@ Survey input: Vibe Kanban and Codex group work by attention. Within each host or
 
 - `.provider-section` per provider (Anthropic, Google, OpenAI, Moonshot...), with a header showing account count and active agents; collapsible.
 - Inside, each account pool is a `.pool-group` with the same rail pattern: a tall pool card on the left (pool label, account label, subscription pill, lowest remaining quota as a colored percentage, reporter dot) and that pool's agents on the right. Pools of one provider sit directly adjacent.
-- The pool card's chevron opens a full-width drawer: one bar per quota metric with "resets at" times, reporter name and freshness ("stale: reporter offline" in amber), subscription details.
+- The pool card's chevron opens a full-width drawer: one bar per quota metric with "resets at" times, reporter name and freshness (in amber: "Stale: reporter offline or no recent report.", or "Waiting for a fresh report (reporter online)."), subscription details.
 - Agents without a pool appear under "No pool assigned" inside their provider section, so no agent disappears from this view.
 - Quota threshold banner (Paperclip pattern): when any pool drops below 10%, a single red line appears at the top of the sidebar with a link that switches to By provider and expands that pool.
 - This replaces the standalone Usage tab (spec 6.1).

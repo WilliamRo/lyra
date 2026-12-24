@@ -8340,6 +8340,12 @@ class WiredBoardTests(unittest.TestCase):
       self.assertIn(['Runtime', 'Claude Code'], kv)
       self.assertNotIn('Account', [k for k, _ in kv])
       self.assertNotIn(email, chrome.eval(f"{visible_and_tips}(document.getElementById('roster'))"), 'no email anywhere in the sidebar')
+      # Task #467: an old report from a reporter who is online is late, not lost.
+      for online, note in ((True, 'Waiting for a fresh report (reporter online).'),
+                           (False, 'Stale: reporter offline or no recent report.')):
+        chrome.eval(f"(() => {{ const p = S.board.pools.find((x) => x.id === {pool['id']}); p.stale = true;"
+                    f" p.reporter = {{ ...p.reporter, online: {str(online).lower()} }}; renderAgents(); return true; }})()")
+        self.assertEqual(chrome.eval(f"document.querySelector('{details} .stale-note').textContent"), note)
       # 4. Agent details.
       chrome.eval("document.querySelector('.seg-btn[data-group=\"machine\"]').click(), true")
       agent_main = f"#roster .agent[data-agent-id=\"{sage_id}\"] .agent-main"

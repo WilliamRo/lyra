@@ -2279,6 +2279,12 @@ class BoardIntegration(Isolated, fixture.ServerCase):
         asyncio.run(check())
 
     def test_pre_turn_rpc_error_preserves_status_last_error_and_generic_reply(self):
+        def forget_notice(worker):
+            # Every subcase is its own incident, so its notice must not be muted (Task #467).
+            status = store.read_json(worker.status_path)
+            status.pop("error_notice_chats")
+            store.write_json(worker.status_path, status)
+
         async def check():
             # Subcase A: transient/server RpcError(-32001) preserves last_error without discarding resumed thread.
             self.cfg_row["env"] = {
@@ -2385,6 +2391,7 @@ class BoardIntegration(Isolated, fixture.ServerCase):
                     "rpc_error_message": "Invalid reasoning effort for the requested model on this thread.",
                 }),
             }
+            forget_notice(worker2)
             worker2b = Session(self.cfg_row, asyncio.Event())
             try:
                 await worker2b.connect()
@@ -2418,6 +2425,7 @@ class BoardIntegration(Isolated, fixture.ServerCase):
                     "rpc_error_message": "Invalid thread configuration: unsupported reasoning effort",
                 }),
             }
+            forget_notice(worker2b)
             worker2b2 = Session(self.cfg_row, asyncio.Event())
             try:
                 await worker2b2.connect()
@@ -2500,6 +2508,7 @@ class BoardIntegration(Isolated, fixture.ServerCase):
                     "rpc_error_message": "thread not found: dead-rpc-thread PRIVATE_RAW",
                 }),
             }
+            forget_notice(worker2d)
             worker3 = Session(self.cfg_row, asyncio.Event())
             try:
                 state3 = {

@@ -11,7 +11,7 @@
     "agent-menu.js": "f8aaed63",
     "alert-dialog.js": "ec3c1892",
     "app.css": "6c16d874",
-    "app.js": "277fce88",
+    "app.js": "d480c100",
     "atrium.css": "4f9fe14c",
     "atrium.js": "29b1f841",
     "avatar-editor.css": "5cc263a4",

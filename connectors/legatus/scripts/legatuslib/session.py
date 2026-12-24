@@ -27,7 +27,7 @@ from .codex import CodexSession
 from .compaction import Compaction
 from .events import (
     CANCEL_REPLIES, NO_REPLY, NO_TEXT, Summary, ThoughtHeadline,
-    cancel_reply, guest_denial, is_no_reply, is_silent_cancel, private_progress,
+    cancel_reply, guest_denial, is_automatic_notice, is_no_reply, is_silent_cancel, private_progress,
     steer_progress_label, strip_no_reply,
 )
 from .guardrails import (
@@ -77,6 +77,8 @@ HEARTBEAT_WARN_INTERVAL = 60.0
 HEARTBEAT_TRANSIENT_ERRORS = (LyraError, HTTPException, OSError, TimeoutError, asyncio.TimeoutError, ValueError)
 POST_CANCEL_CLOSE_TIMEOUT = 10.0
 POST_CANCEL_OPEN_TIMEOUT = 30.0
+# get_usage has its own 10 s timeout. This only bounds the wait around it.
+USAGE_GAP_SECONDS = 12.0
 CLOCK_JUMP_SECONDS = 5.0
 SILENCE_ALERT_TURN_INSTRUCTIONS = (
     "This is an automated Legatus silence-alert control notification, not a teammate request. "
@@ -287,6 +289,7 @@ class Session:
     cancel_steer = None
     _last_steer_handoff = None
     _steer_keep_busy = False
+    _notice_msgs = None
     _pending_steer_progress = None
     _working_done_events = None
     _closing_progress_mids = None
@@ -433,6 +436,8 @@ class Session:
                            stop_reason=previous.get("stop_reason"),
                            api_pools_server=previous.get("api_pools_server"),
                            usage_missing=previous.get("usage_missing", 0),
+                           **({"error_notice_chats": previous["error_notice_chats"]}
+                              if previous.get("error_notice_chats") else {}),
                            **({"local_pool_active": True} if has_local_pool or had_local_pool else {}))
         logging.getLogger(__name__).info("Session %s starting with permission_policy=%s (runtime=%s)",
                                          self.handle, cfg["permission_policy"], config.runtime(cfg))
@@ -708,7 +713,7 @@ class Session:
         return self._recovery_summary if self._recovery_summary is not None else self.summary
 
     def _reset_claim_summary(self):
-        self._recovery_summary = None
+        self._recovery_summary = self._notice_msgs = None
         self.owner_summary = None
         self.summary = Summary(
             workspace=self.cfg["workspace"],
@@ -2868,6 +2873,9 @@ class Session:
                 progress_done_pending=True,
             )
         active = summary if summary is not None else self._active_summary()
+        if self._mute_error_notice(body, failed=getattr(active, "error_notice", False) and body == active.reply):
+            return store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None,
+                                    pending_draft=None, outcome="error_muted")
         if is_no_reply(body) and (active is None or active.last_denial is None):
             return store.ledger_set(self.handle, mid, state="no_reply_pending", reply=None, outcome="no_reply")
         allow_silent = bool(getattr(active, "allow_silent_guest_denial", active.guest))
@@ -2875,6 +2883,30 @@ class Session:
                                 hook_session_id=None if active.guest else self.adapter.session_id, owner_dm=active.owner_dm,
                                 guest=active.guest, allow_silent_guest_denial=allow_silent,
                                 operational_plaintext=active.operational)
+
+    def _mute_error_notice(self, body, *, failed):
+        """Post each automatic notice once per chat until a turn succeeds (Task #467).
+
+        A notice wakes the agent it answers. Two agents without quota would otherwise answer
+        each other forever, so a turn started only by a peer's own notice never posts one, and
+        neither does one that ended without text. The Owner answers by hand and gets every notice:
+        a reaction neither notifies them nor names the reason.
+        """
+        msgs = self._notice_msgs
+        if not msgs or not (failed or body == NO_TEXT):
+            return False
+        senders = {(m.get("sender") or {}).get("kind") for m in msgs}
+        if senders == {"agent"} and all(is_automatic_notice(m.get("body")) for m in msgs):
+            return True
+        if not failed:
+            return False
+        notice = [msgs[-1].get("conversation_id"), body]
+        told = self.status.get("error_notice_chats") or []
+        if notice in told:
+            return "owner" not in senders
+        if notice[0] is not None:
+            self.save(error_notice_chats=[*told, notice][-200:])
+        return False
 
     def _record_outcome_with_summary(self, mid, body, summary, *, force_no_reply=False):
         kwargs = {}
@@ -3213,8 +3245,10 @@ class Session:
         # handle_claim already acknowledged the lease before starting ACP. Both
         # remaining HTTP writes are idempotent, including after a lost response.
         if record["state"] == "no_reply_pending":
+            # A muted failure still shows on the message itself. A reaction wakes nobody.
+            emoji = "⚠️" if record.get("outcome") == "error_muted" else "👍"
             try:
-                self.client.react(mid, "👍")
+                self.client.react(mid, emoji)
             except LyraError as exc:
                 logging.getLogger(__name__).warning("No-reply reaction failed for message %s (HTTP %s)", mid, exc.status)
             updates = self._batch_settlement_updates(mid, record)
@@ -3761,7 +3795,7 @@ class Session:
 
     async def _provider_turn(self, msg, policy, *, msgs=None):
         mid = msg["id"]
-        turn_msgs = msgs or [msg]
+        turn_msgs = self._notice_msgs = msgs or [msg]
         if any(delivery_tier(m) == "guest" for m in turn_msgs):
             raise guest.Denied()
         cancelled = self.claim_cancel = self.claim_cancel or threading.Event()
@@ -4261,6 +4295,9 @@ class Session:
                         else:
                             body = self.summary.reply or ("The agent could not complete this turn." if error else NO_TEXT)
                 self.persist_session()
+                if (self.cancel_reason is None and reason not in ("cancelled", "failed", "error")
+                        and self.status.get("error_notice_chats")):
+                    self.save(error_notice_chats=[])
                 if self.cancel_reason is None and reason == "end_turn" and not control_dm:
                     self.watchdog_coordinator.clear_silence_flapping(self.handle)
                 rec = self._record_outcome_with_summary(
@@ -4475,6 +4512,22 @@ class Session:
             return f"{h}:local_activity"
         return None
 
+    async def _finish_overdue_usage_poll(self):
+        """Let an overdue quota poll answer before the next queued turn would cancel it (Task #467).
+
+        The poll has its own timeout. A session that a break-in just interrupted never waits, and a stop
+        or restart ends the wait. A break-in that arrives meanwhile is read when the poll ends.
+        """
+        overdue = getattr(self.adapter, "overdue_usage_poll", None)
+        if overdue is None or self._steer_keep_busy or not self._idle_beat_allowed():
+            return
+        poll = await overdue()
+        deadline = time.monotonic() + USAGE_GAP_SECONDS
+        while (poll is not None and not poll.done() and time.monotonic() < deadline
+               and not self.stop.is_set() and not self.restart_requested.is_set()):
+            self._poll_clock_jump()
+            await asyncio.wait((poll,), timeout=0.1)
+
     async def step(self, once):
         if self.restart_requested.is_set() or not await self.ready_for_turn() or self.stop.is_set():
             self._steer_keep_busy = False
@@ -4488,6 +4541,8 @@ class Session:
             except asyncio.TimeoutError:
                 pass
             return False
+        if not once:
+            await self._finish_overdue_usage_poll()
         limit = int(self.cfg.get("coalesce_limit", 1) or 1)
         def poll():
             # The executor may have queued this work before stop closed admission.

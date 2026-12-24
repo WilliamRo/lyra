@@ -246,6 +246,10 @@ CLAUDE_PRIMARY_WINDOWS = ("5-hour window", "Weekly window")
 CLAUDE_WINDOW_ORDER = CLAUDE_PRIMARY_WINDOWS + ("Overage", "Claude window")
 CLAUDE_MIN_INTERVAL = 300
 CLAUDE_MAX_BACKOFF = 3600
+CLAUDE_ERROR_DELAYS = (60, 180, 300, 600, 1200, 2400)
+CLAUDE_CANCEL_FLOOR = 30
+# A poll that starts at this age still reaches the board before the 600 s limit.
+CLAUDE_OVERDUE_AGE = 480
 
 
 @dataclass
@@ -262,6 +266,8 @@ class ClaudeAccountState:
     windows: dict = field(default_factory=dict)
     in_flight_owner: object | None = None
     next_poll_at: float = 0.0
+    # (next_poll_at before the write, write time) while a written request has no outcome yet.
+    reserved: tuple | None = None
     last_poll_ok_at: float | None = None
     consecutive_errors: int = 0
     revision: int = 0
@@ -340,7 +346,44 @@ class ClaudeUsageCoordinator:
             ):
                 return False
             state.in_flight_owner = owner
+            state.reserved = None
             return True
+
+    def overdue_poll(self, account_id, lease):
+        """Whether a poll is worth a short wait between two queued turns.
+
+        True once the shared sample is about to expire, or is gone, and this session either
+        owns the running poll or may start one. Every other session keeps taking messages.
+        """
+        if not account_id:
+            return False
+        with self.lock:
+            state = self.accounts.get(("anthropic", account_id))
+            if state is None:
+                return True
+            now = self.clock()
+            if state.in_flight_owner is None or getattr(state.in_flight_owner, "closed", False):
+                if now < state.next_poll_at:
+                    return False
+            elif state.in_flight_owner is not lease:
+                return False
+            # A window that a recent successful poll left out is not overdue.
+            if state.last_poll_ok_at is not None and now - state.last_poll_ok_at < CLAUDE_OVERDUE_AGE:
+                return False
+            wall_now = self.wall()
+            return not all(
+                (entry := state.windows.get(name)) is not None
+                and self._entry_live(entry, now, wall_now)
+                and now - entry.measured < CLAUDE_OVERDUE_AGE
+                for name in CLAUDE_PRIMARY_WINDOWS
+            )
+
+    @staticmethod
+    def _settle_reservation(state, earliest):
+        """Replace the reservation made at write time with the request's outcome."""
+        before = state.next_poll_at if state.reserved is None else state.reserved[0]
+        state.reserved = None
+        state.next_poll_at = max(before, earliest)
 
     def reserve_poll(self, account_id, owner, *, interval):
         if not account_id or owner is None:
@@ -350,16 +393,20 @@ class ClaudeUsageCoordinator:
             _, state = self._state(account_id)
             if state.in_flight_owner is owner:
                 eff = max(CLAUDE_MIN_INTERVAL, int(interval))
+                state.reserved = (state.next_poll_at, now)
                 state.next_poll_at = max(state.next_poll_at, now + eff)
             return now
 
     def release_poll(self, account_id, owner):
+        """Drop a poll that has no outcome. It costs no interval, only a short floor once written."""
         if not account_id or owner is None:
             return
         with self.lock:
             state = self.accounts.get(("anthropic", account_id))
             if state is not None and state.in_flight_owner is owner:
                 state.in_flight_owner = None
+                if state.reserved is not None:
+                    self._settle_reservation(state, state.reserved[1] + CLAUDE_CANCEL_FLOOR)
 
     def record_poll_success(self, account_id, owner, entries_by_name, *, poll_started_mono, interval,
                             profile_key=None, expired=()):
@@ -385,7 +432,7 @@ class ClaudeUsageCoordinator:
             state.consecutive_errors = 0
             state.last_poll_ok_at = mono_now
             eff = max(CLAUDE_MIN_INTERVAL, int(interval))
-            state.next_poll_at = max(state.next_poll_at, mono_now + eff)
+            self._settle_reservation(state, mono_now + eff)
             return dict(merged)
 
     def record_poll_error(self, account_id, owner, *, interval):
@@ -396,10 +443,11 @@ class ClaudeUsageCoordinator:
             if state.in_flight_owner is owner:
                 state.in_flight_owner = None
             state.consecutive_errors = min(state.consecutive_errors + 1, 20)
-            eff = max(CLAUDE_MIN_INTERVAL, int(interval))
-            delay = min(eff * (2 ** state.consecutive_errors), max(eff, CLAUDE_MAX_BACKOFF))
-            now = self.clock()
-            state.next_poll_at = max(state.next_poll_at, now + delay)
+            if state.consecutive_errors <= len(CLAUDE_ERROR_DELAYS):
+                delay = CLAUDE_ERROR_DELAYS[state.consecutive_errors - 1]
+            else:
+                delay = max(int(interval), CLAUDE_MAX_BACKOFF)
+            self._settle_reservation(state, self.clock() + delay)
             return float(delay)
 
     def record_in_band(self, account_id, name, entry, *, interval, profile_key=None):

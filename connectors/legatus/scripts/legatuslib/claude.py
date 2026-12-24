@@ -2463,6 +2463,7 @@ class ClaudeSession:
         self._usage_task = None
         self._usage_lease = None
         if task is not None and not task.done():
+            self._log_usage_error("cancelled")
             task.cancel()
         conn = self.connection if target_conn is None else target_conn
         if conn is not None:
@@ -2596,6 +2597,19 @@ class ClaudeSession:
                 self._usage_lease = None
             self._usage_coordinator.release_poll(current_identity, lease)
             raise
+
+    async def overdue_usage_poll(self):
+        """The poll to wait for before the next queued turn cancels it, or None (Task #467)."""
+        conn = self.connection
+        if self.auth_mode == "api_key" or not self._eligible_for_usage_poll(
+                conn, getattr(conn, "connection_identity", None)):
+            return None
+        if not self._usage_coordinator.overdue_poll(conn.connection_identity, self._usage_lease):
+            return None
+        if self._usage_task is None or self._usage_task.done():
+            current = await asyncio.to_thread(anthropic_identity, "" if self.host_mode else self.profile_dir)
+            self.schedule_usage_refresh(current_identity=current)
+        return self._usage_task
 
     async def poll_usage_once(self, *, timeout=USAGE_POLL_TIMEOUT):
         """Deterministic one-shot idle get_usage RPC for probe and tests."""
