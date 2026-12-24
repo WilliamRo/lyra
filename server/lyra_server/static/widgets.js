@@ -4001,7 +4001,11 @@
       }
       const ar = W.inlineAnchor.getBoundingClientRect();
       const br = box.getBoundingClientRect();
-      if (ar.width <= 0 || ar.bottom <= br.top + 1 || ar.top >= br.bottom - 1) {
+      const vw = root.innerWidth || document.documentElement.clientWidth || 0;
+      const visLeft = Math.max(br.left, 0);
+      const visRight = vw > 0 ? Math.min(br.right, vw) : br.right;
+      if (ar.width <= 0 || ar.bottom <= br.top + 1 || ar.top >= br.bottom - 1
+          || ar.right <= visLeft + 1 || ar.left >= visRight - 1) {
         W.card.classList.add('is-clipped-out');
         return;
       }
@@ -4019,14 +4023,15 @@
       }
       const clipTop = Math.max(0, Math.ceil((br.top - ar.top) / s));
       const clipBottom = Math.max(0, Math.ceil((ar.bottom - br.bottom) / s));
-      const clipLeft = Math.max(0, Math.ceil((br.left - ar.left) / s));
-      const clipRight = Math.max(0, Math.ceil((ar.right - br.right) / s));
+      const clipLeft = Math.max(0, Math.ceil((visLeft - ar.left) / s));
+      const clipRight = Math.max(0, Math.ceil((ar.right - visRight) / s));
       st.clipPath = (clipTop || clipBottom || clipLeft || clipRight)
         ? `inset(${clipTop}px ${clipRight}px ${clipBottom}px ${clipLeft}px)` : '';
       W.card.classList.remove('is-clipped-out');
       if (anchorResized) scheduleStageInlineSync();
     }
     let stageInlineRaf = 0;
+    let swipeSettleRaf = 0;
     function syncAllStageInline(exceptW) {
       for (const x of cards.values()) {
         if (x !== exceptW && x.stageInline && !x.staged && !x.expanded) syncStageInline(x);
@@ -4039,6 +4044,20 @@
         syncAllStageInline(null);
       });
     }
+    function syncSwipeSettle() {
+      if (swipeSettleRaf) return;
+      const step = () => {
+        swipeSettleRaf = 0;
+        syncAllStageInline(null);
+        if (document.querySelector('.chats.is-settling')) swipeSettleRaf = requestAnimationFrame(step);
+      };
+      swipeSettleRaf = requestAnimationFrame(step);
+    }
+    root.addEventListener('lyra:swipe-sync', (ev) => {
+      syncAllStageInline(null);
+      if (ev && ev.detail && ev.detail.settling) syncSwipeSettle();
+      else if (swipeSettleRaf) { cancelAnimationFrame(swipeSettleRaf); swipeSettleRaf = 0; }
+    });
     function stopStageInline(W) {
       if (!W) return;
       if (W.inlineSync) {
@@ -4497,7 +4516,10 @@
       for (; over > 0 && victims.length; over--) unload(victims.shift());
     }
     function layoutHeight() { return Math.max(innerHeight, document.documentElement.clientHeight || 0); }
-    function heightCap() { return Math.min(640, Math.round(layoutHeight() * (host.isPhone() ? 0.6 : 0.7))); }
+    function heightCap() {
+      if (isNarrowPhone()) return Math.max(180, Math.min(340, Math.round(layoutHeight() * 0.42)));
+      return Math.min(640, Math.round(layoutHeight() * (host.isPhone() ? 0.6 : 0.7)));
+    }
 
     // Retheme every mounted frame when the board's theme changes.
     const retheme = () => {
@@ -4765,7 +4787,7 @@
       W.head.addEventListener('dragstart', (ev) => { if (W.floating && !W.dockMode) ev.preventDefault(); });
       W.filesBar = el('div', { class: 'lw-files-bar', hidden: true, role: 'region', 'aria-label': 'Local file access' });
       W.body = el('div', { class: 'lw-body' });
-      W.body.style.height = heightHint(w.height_hint) + 'px';
+      W.body.style.height = Math.min(heightHint(w.height_hint), heightCap()) + 'px';
       W.box = el('div', { class: 'lw-frame-box', tabindex: '-1', role: 'group',
         'aria-label': `${widgetDisplayName(W) || w.title}. Enter to use the widget, Escape to leave it.` });
       W.previewShield = el('div', { class: 'lw-preview-shield', 'aria-hidden': 'true' });
@@ -4806,6 +4828,56 @@
         if (isDesktopWindowCard(W) && !headTapHeld()) activateWidgetWindow(W, { fromPointer: true });
       }, true);
       card.addEventListener('keydown', (ev) => onKey(W, ev));
+      // Task #459: on iOS Safari (!moveBefore), .is-stage-inline sits inside position:fixed #widget-stage outside #messages.
+      // Forward vertical drags started on interactive controls (.lw-showall, .lw-head/.lw-strip buttons) into #messages so
+      // they scroll smoothly instead of pulling Safari's root viewport into Pull-to-Refresh, while yielding horizontal pans
+      // to chat-swipe.js and preserving first-tap clicks (Task #448).
+      let stScroll = null, suppressStScrollClickUntil = 0;
+      const canStageScroll = () => !!(W.stageInline && isInlineCard(W) && isNarrowPhone());
+      card.addEventListener('touchstart', (ev) => {
+        stScroll = null;
+        suppressStScrollClickUntil = 0;
+        if (!canStageScroll() || ev.touches.length !== 1) return;
+        if (ev.target && ev.target.closest && ev.target.closest('input, textarea, select, [contenteditable], .lw-menu')) return;
+        const box = W.inlineAnchor && W.inlineAnchor.closest('#messages, .ext-thread-scroll');
+        if (!box) return;
+        const t = ev.touches[0];
+        stScroll = { id: t.identifier, x0: t.clientX, y0: t.clientY, lastY: t.clientY, mode: '', box };
+      }, { passive: true });
+      card.addEventListener('touchmove', (ev) => {
+        if (!stScroll) return;
+        if (!canStageScroll() || ev.touches.length !== 1) { stScroll = null; return; }
+        let t = null;
+        for (let i = 0; i < ev.touches.length; i++) if (ev.touches[i].identifier === stScroll.id) { t = ev.touches[i]; break; }
+        if (!t) { stScroll = null; return; }
+        if (!stScroll.mode) {
+          const dx = Math.abs(t.clientX - stScroll.x0), dy = Math.abs(t.clientY - stScroll.y0);
+          if (Math.max(dx, dy) < 6) return;
+          stScroll.mode = dy > dx ? 'vert' : 'horiz';
+          stScroll.lastY = t.clientY;
+        }
+        if (stScroll.mode !== 'vert') return;
+        if (ev.cancelable) ev.preventDefault();
+        const delta = stScroll.lastY - t.clientY;
+        stScroll.lastY = t.clientY;
+        if (delta) {
+          stScroll.box.scrollTop += delta;
+          syncStageInline(W);
+        }
+      }, { passive: false });
+      const endStScroll = () => {
+        if (stScroll && stScroll.mode === 'vert') suppressStScrollClickUntil = performance.now() + 400;
+        stScroll = null;
+      };
+      card.addEventListener('touchend', endStScroll, { passive: true });
+      card.addEventListener('touchcancel', endStScroll, { passive: true });
+      card.addEventListener('click', (ev) => {
+        if (suppressStScrollClickUntil && performance.now() < suppressStScrollClickUntil) {
+          suppressStScrollClickUntil = 0;
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+        }
+      }, true);
       W.box.addEventListener('keydown', (ev) => {
         if ((ev.key === 'Enter' || ev.key === ' ') && ev.target === W.box) {
           ev.preventDefault();
@@ -8098,7 +8170,7 @@
       W.capped = null;
       if (W.frame && W.contentH) size(W, W.contentH);
       else {
-        const h = heightHint(W.m.widget.height_hint) + 'px';
+        const h = Math.min(heightHint(W.m.widget.height_hint), heightCap()) + 'px';
         W.body.style.height = h;
         if (W.frame) W.frame.style.height = h;
       }
@@ -9656,7 +9728,8 @@
             const ae = document.activeElement;
             const inHiddenAudio = !!(W.audioHost && ae && W.audioHost.contains(ae));
             const inPreviewFrame = !!(W.frame && ae === W.frame);
-            syncInlinePreview(W);
+            if (W.frame && W.contentH) size(W, W.contentH);
+            else syncInlinePreview(W);
             if ((inHiddenAudio || inPreviewFrame) && W.showAllBtn && isFocusableVisible(W.showAllBtn)) {
               W.showAllBtn.focus({ preventScroll: true });
             } else if (inHiddenAudio || inPreviewFrame) {
@@ -9694,7 +9767,8 @@
         }
         for (const W of cards.values()) {
           if (!W.staged && W.card) {
-            syncInlinePreview(W);
+            if (!W.expanded && W.frame && W.contentH) size(W, W.contentH);
+            else syncInlinePreview(W);
             if (audioMod && W.audioHost) audioMod.syncPlayer(W);
           }
           if (!nowPhone && !W.staged && !W.frame && !W.loading && !W.failed && W.want && !collapsed.has(W.key) && cardLiveConnected(W) && inView(W)) {

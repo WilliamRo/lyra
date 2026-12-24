@@ -44,9 +44,21 @@
   const LOCAL_SURFACE = '#conv-header, #task-strip, #pinned-bar, #messages';
   const REMOTE_SURFACE = '#ext-thread-view .ext-thread-head, #ext-thread-view .ext-thread-scroll';
 
+  const STAGED_PREVIEW_SEL = '.lw-card.is-stage-inline.is-phone-preview:not(.is-expanded):not(.is-floating):not(.is-staged):not(.is-dock)';
+  const BLOCKED_WIDGET_SEL = 'input, textarea, select, [contenteditable], .lw-menu, .lw-min-tray, ' +
+    '.lw-card:not(.is-phone-preview), .lw-card:is(.is-expanded, .is-floating, .is-staged, .is-dock)';
+
+  function resolveTarget(el) {
+    const staged = el?.closest?.(STAGED_PREVIEW_SEL);
+    if (!staged) return el;
+    if (el.closest('input, textarea, select, [contenteditable], .lw-menu')) return null;
+    const anc = staged._lw?.inlineAnchor;
+    return (anc && anc.isConnected) ? anc : null;
+  }
+
   function surface(el, remote) {
-    if (!el.closest?.(remote ? REMOTE_SURFACE : LOCAL_SURFACE) ||
-        el.closest('input, textarea, select, [contenteditable], .lw-card, .lw-min-tray')) return false;    // Task #351: a widget owns its gestures
+    if (!el || !el.closest?.(remote ? REMOTE_SURFACE : LOCAL_SURFACE) ||
+        el.closest(BLOCKED_WIDGET_SEL)) return false;    // Task #351 / #459: interactive widgets own their gestures; phone previews swipe
     // Even at scrollLeft = 0 the nested scroller owns the entire gesture.
     for (; el && !el.matches('.conv-view'); el = el.parentElement) {
       if (el.scrollWidth > el.clientWidth + 1 && /^(auto|scroll)$/.test(getComputedStyle(el).overflowX)) return false;
@@ -79,16 +91,22 @@
         !$('main').hidden && !document.hidden;
     }
 
+    function notifySwipeSync(settling) {
+      root.dispatchEvent(new CustomEvent('lyra:swipe-sync', { detail: { swiping: !!drag?.locked, settling: !!settling } }));
+    }
+
     function reset() {
       clearTimeout(timer);
       cancelAnimationFrame(frame);
-      if (drag?.locked) {
+      const wasLocked = !!drag?.locked;
+      if (wasLocked) {
         if (view.hasPointerCapture(drag.pointerId)) view.releasePointerCapture(drag.pointerId);
         grid.classList.remove('is-swiping', 'is-settling');
         for (const prop of ['--swipe-x', '--swipe-shade', '--swipe-time']) grid.style.removeProperty(prop);
         list.inert = false;
       }
       drag = null;
+      if (wasLocked) notifySwipeSync(false);
     }
 
     function ready() {
@@ -102,6 +120,7 @@
       const offset = Math.max(0, Math.min(x, drag.width));
       grid.style.setProperty('--swipe-x', offset + 'px');
       grid.style.setProperty('--swipe-shade', String(.2 * (1 - offset / drag.width)));
+      notifySwipeSync(grid.classList.contains('is-settling'));
     }
 
     function tick() {
@@ -151,9 +170,11 @@
     function down(ev) {
       if (drag) return track(ev);
       suppressUntil = 0;
-      if (ev.pointerType !== 'touch' || !ev.isPrimary || !view.contains(ev.target)) return;
+      if (ev.pointerType !== 'touch' || !ev.isPrimary) return;
+      const target = resolveTarget(ev.target);
+      if (!target || !view.contains(target)) return;
       const remote = remoteToken();
-      if (!current() || !surface(ev.target, !!remote) || blocked()) return;
+      if (!current() || !surface(target, !!remote) || blocked()) return;
       drag = step(null, ev, scale());
       if (drag) {
         drag.width = view.offsetWidth;

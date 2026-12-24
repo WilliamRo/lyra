@@ -315,6 +315,7 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
   }
   .lw-card:not(.is-expanded):not(.is-floating) > .lw-audio-host { display: none; }
   .lw-stage > .lw-card.is-stage-inline.is-phone-preview:not(.is-minimized):not(.is-clipped-out) { pointer-events: none; }
+  .lw-card.is-phone-preview { touch-action: pan-y pinch-zoom; }
   .lw-card.is-phone-preview .lw-frame-box,
   .lw-card.is-phone-preview .lw-body:not(.is-msg),
   .lw-card.is-phone-preview .lw-frame { pointer-events: none; touch-action: pan-y pinch-zoom; }
@@ -324,20 +325,24 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
   .lw-card.is-phone-preview .lw-strip,
   .lw-card.is-phone-preview .lw-text,
   .lw-card.is-phone-preview .lw-menu { pointer-events: auto; }
+  .lw-card.is-phone-preview :is(.lw-head, .lw-showall, .lw-strip, .lw-text, .lw-tool, .lw-act) {
+    touch-action: pan-y pinch-zoom;
+  }
   .lw-card.is-phone-preview .lw-body:not(.is-msg) { overflow: hidden; }
   .lw-card.is-phone-preview:not(.is-stage-inline) .lw-preview-shield {
     display: block; position: absolute; inset: 0; z-index: 1;
-    pointer-events: auto; touch-action: pan-y pinch-zoom; background: transparent;
+    pointer-events: auto; touch-action: pan-y pinch-zoom;
+    background: rgba(0, 0, 0, .004); transform: translateZ(0);
   }
   .lw-card.is-stage-inline.is-phone-preview .lw-preview-shield {
     display: block; position: absolute; inset: 0; z-index: 1;
-    pointer-events: none; touch-action: pan-y pinch-zoom; background: transparent;
+    pointer-events: none; touch-action: pan-y pinch-zoom;
+    background: rgba(0, 0, 0, .004); transform: translateZ(0);
   }
-  .lw-card.is-phone-preview .lw-showall { touch-action: pan-y pinch-zoom; }
-  .lw-card.is-stage-inline.is-phone-preview .lw-head {
+  .lw-card.is-stage-inline.is-phone-preview :is(.lw-head, .lw-strip, .lw-text) {
     pointer-events: none; touch-action: pan-y pinch-zoom;
   }
-  .lw-card.is-stage-inline.is-phone-preview .lw-head :is(.lw-tools, button, a, input, select, textarea, [role="button"], .lw-menu) {
+  .lw-card.is-stage-inline.is-phone-preview :is(.lw-head, .lw-strip, .lw-text) :is(.lw-tools, button, a, input, select, textarea, [role="button"], .lw-menu) {
     pointer-events: auto;
   }
   .lw-card.is-phone-preview:not(.is-stage-inline) .lw-head.has-phone-menu {

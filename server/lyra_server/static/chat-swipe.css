@@ -1,5 +1,9 @@
 /* Reserve horizontal pans only on the thread surface. The browser still
    handles vertical scrolling, pinch zoom and nested horizontal scrollers. */
+html:has(.chats.swipe-ready[data-view="thread"]),
+body:has(.chats.swipe-ready[data-view="thread"]) {
+  overscroll-behavior-y: none;
+}
 .chats.swipe-ready[data-view="thread"] :is(#conv-header, #task-strip, #pinned-bar, #messages),
 .chats.swipe-ready[data-view="thread"] #ext-thread-view :is(.ext-thread-head, .ext-thread-scroll) {
   touch-action: pan-y pinch-zoom;
