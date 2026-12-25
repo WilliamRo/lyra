@@ -200,6 +200,8 @@ def build_report(root=REPO_ROOT, ref='HEAD', base='origin/main'):
     'head': head,
     'parent': parent,
     'base': base_sha,
+    'ref_label': ref,
+    'base_label': base,
     'ahead': ahead,
     'behind': behind,
     'head_tree': head_tree,
@@ -243,35 +245,120 @@ def build_report(root=REPO_ROOT, ref='HEAD', base='origin/main'):
     merge_matches and diff_check_ok and stamps_ok and cold_ok and not ast_failures
     and audit_ok and audit_findings == 0
   )
+  report['repair_hints'] = [{'check': check, 'hint': hint} for check, hint in _repair_hints(report)]
   return report
 
 
+def _repair_hints(report):
+  """Return ordered (check_key, actionable_hint) pairs for every failing gate."""
+  base_label = report.get('base_label') or 'origin/main'
+  ref_label = report.get('ref_label') or 'HEAD'
+  hints = []
+  if not report.get('merge_tree_matches_head'):
+    behind = report.get('behind') or 0
+    rebase_cmd = (
+      f'git fetch origin && git rebase {base_label}'
+      if base_label.startswith('origin/') else f'git rebase {base_label}'
+    )
+    if behind > 0 and not report.get('merge_tree'):
+      hints.append((
+        'merge_tree',
+        f'Rebase onto {base_label} ({behind} behind) and resolve conflicts: {rebase_cmd}',
+      ))
+    elif behind > 0:
+      hints.append((
+        'merge_tree',
+        f'Branch is {behind} commit(s) behind {base_label}; rebase cleanly: {rebase_cmd}',
+      ))
+    else:
+      hints.append((
+        'merge_tree',
+        f'Rebase onto {base_label} so merge-tree matches HEAD^{{tree}}: {rebase_cmd}',
+      ))
+  if not report.get('diff_check_ok'):
+    hints.append((
+      'diff_check',
+      f'Remove trailing whitespace or conflict markers shown by: git diff --check {base_label}...{ref_label}',
+    ))
+  if not report.get('static_stamps_ok'):
+    hints.append((
+      'static_stamps',
+      'Run scripts/stamp_static_versions.py (then stage server/lyra_server/static/lazy.js '
+      'and index.html and commit).',
+    ))
+  if not report.get('cold_gzip_ok'):
+    cold_bytes = report.get('cold_gzip_bytes')
+    budget = report.get('cold_gzip_budget') or COLD_GZIP_BUDGET
+    if cold_bytes is not None:
+      over = cold_bytes - budget
+      hints.append((
+        'cold_gzip',
+        f'Over cold budget by {over} B; move non-critical CSS/JS into lazy bundles (lazy.js) '
+        'or trim cold assets in index.html.',
+      ))
+    else:
+      hints.append((
+        'cold_gzip',
+        'Verify every /static/... reference in server/lyra_server/static/index.html exists '
+        'under server/lyra_server/static/.',
+      ))
+  if not report.get('py39_ast_ok'):
+    hints.append((
+      'py39_ast',
+      'Update listed .py file(s) to Python 3.9-compatible syntax '
+      '(use "from __future__ import annotations" for PEP 604 hints; avoid match/case).',
+    ))
+  if not report.get('public_audit_ok') or report.get('public_audit_findings') != 0:
+    hints.append((
+      'public_audit',
+      f'Inspect and scrub findings: python3 scripts/public_audit.py --git-ref {ref_label} --check-history',
+    ))
+  return hints
+
+
 def format_report(report):
+  hint_map = dict(_repair_hints(report))
   lines = [
     f"HEAD {report['head']} parent {report['parent'] or '-'}",
     f"base {report['base']} ahead {report['ahead']} behind {report['behind']}",
     ("merge-tree == HEAD^{tree}: " + ('yes' if report['merge_tree_matches_head'] else 'no') +
      (f" ({report['merge_tree']})" if report['merge_tree'] else ' (conflict/unavailable)')),
+  ]
+  if 'merge_tree' in hint_map:
+    lines.append(f"  fix: {hint_map['merge_tree']}")
+  lines.extend([
     'subtrees: ' + ' '.join(f"{path}={report['subtrees'].get(path) or '-'}" for path in SUBTREES),
     (f"changed: {report['changed_files']} files, +{report['insertions']}/-{report['deletions']}"
      + (f" ({report['diffstat']})" if report['diffstat'] else '')),
     f"SCHEMA_VERSION {report['schema_version'] if report['schema_version'] is not None else '-'}",
     f"diff --check: {'ok' if report['diff_check_ok'] else 'FAIL'}"
     + (f" - {report['diff_check'].splitlines()[0][:160]}" if not report['diff_check_ok'] and report['diff_check'] else ''),
+  ])
+  if 'diff_check' in hint_map:
+    lines.append(f"  fix: {hint_map['diff_check']}")
+  lines.append(
     f"static stamps: {'ok' if report['static_stamps_ok'] else 'FAIL'}"
     + (f" - {report['static_stamps']}" if not report['static_stamps_ok'] and report['static_stamps'] else ''),
-  ]
+  )
+  if 'static_stamps' in hint_map:
+    lines.append(f"  fix: {hint_map['static_stamps']}")
   if report['cold_gzip_bytes'] is not None:
     lines.append(f"cold gzip-6: {report['cold_gzip_bytes']} / {report['cold_gzip_budget']} B "
                  f"({report['cold_gzip_headroom']:+d} headroom)")
   else:
     lines.append(f"cold gzip-6: FAIL - {report['cold_gzip_error'] or 'unavailable'}")
+  if 'cold_gzip' in hint_map:
+    lines.append(f"  fix: {hint_map['cold_gzip']}")
   if report['py39_ast_ok']:
     lines.append(f"Py3.9 AST: ok ({report['py39_ast_checked']} changed .py files)")
   else:
     lines.append('Py3.9 AST: FAIL - ' + '; '.join(report['py39_ast_failures'][:3]))
+  if 'py39_ast' in hint_map:
+    lines.append(f"  fix: {hint_map['py39_ast']}")
   findings = report['public_audit_findings']
   lines.append(f"public audit: {findings if findings is not None else 'FAIL'} finding(s)")
+  if 'public_audit' in hint_map:
+    lines.append(f"  fix: {hint_map['public_audit']}")
   lines.append('VERIFIED' if report['verified'] else 'NOT VERIFIED')
   return '\n'.join(lines)
 

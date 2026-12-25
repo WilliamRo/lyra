@@ -85,11 +85,15 @@ class VerifyPinTests(unittest.TestCase):
     self.assertIn('merge-tree == HEAD^{tree}: yes', text)
     self.assertIn('Py3.9 AST: ok (1 changed .py files)', text)
     self.assertIn('VERIFIED', text)
+    self.assertNotIn('  fix:', text)
+    self.assertEqual(report['repair_hints'], [])
+    self.assertEqual(text.splitlines()[-1], 'VERIFIED')
     res = self.run_cli('--ref', 'feature', '--base', 'main', '--json')
     self.assertEqual(res.returncode, 0, res.stderr)
     payload = json.loads(res.stdout)
     self.assertEqual(payload['head'], report['head'])
     self.assertTrue(payload['verified'])
+    self.assertEqual(payload['repair_hints'], [])
     human = self.run_cli('--ref', 'feature', '--base', 'main')
     self.assertEqual(human.returncode, 0, human.stderr)
     self.assertIn('VERIFIED', human.stdout)
@@ -105,9 +109,14 @@ class VerifyPinTests(unittest.TestCase):
     self.assertNotEqual(report['merge_tree'], report['head_tree'])
     self.assertFalse(report['merge_tree_matches_head'])
     self.assertFalse(report['verified'])
+    checks = {item['check']: item['hint'] for item in report['repair_hints']}
+    self.assertIn('merge_tree', checks)
+    self.assertIn('git rebase main', checks['merge_tree'])
     res = self.run_cli('--ref', 'feature', '--base', 'main')
     self.assertEqual(res.returncode, 1)
     self.assertIn('NOT VERIFIED', res.stdout)
+    self.assertIn('  fix: Branch is 1 commit(s) behind main', res.stdout)
+    self.assertEqual(res.stdout.strip().splitlines()[-1], 'NOT VERIFIED')
 
   def test_stale_stamps_whitespace_and_py39_syntax_are_reported(self):
     self.git('checkout', '-q', 'feature')
@@ -124,9 +133,49 @@ class VerifyPinTests(unittest.TestCase):
     self.assertTrue(any('bad_syntax.py' in item for item in report['py39_ast_failures']))
     self.assertFalse(report['diff_check_ok'])
     self.assertFalse(report['verified'])
+    checks = {item['check']: item['hint'] for item in report['repair_hints']}
+    self.assertIn('scripts/stamp_static_versions.py', checks['static_stamps'])
+    self.assertIn('git diff --check main...feature', checks['diff_check'])
+    self.assertIn('Python 3.9', checks['py39_ast'])
     text = verify_pin.format_report(report)
     self.assertIn('static stamps: FAIL', text)
+    self.assertIn('  fix: Run scripts/stamp_static_versions.py', text)
+    self.assertIn('  fix: Remove trailing whitespace or conflict markers', text)
     self.assertIn('Py3.9 AST: FAIL', text)
+    self.assertIn('  fix: Update listed .py file(s) to Python 3.9-compatible syntax', text)
+    self.assertEqual(text.splitlines()[-1], 'NOT VERIFIED')
+
+  def test_public_audit_and_cold_gzip_repair_hints(self):
+    self.git('checkout', '-q', 'feature')
+    # Trigger a real public_audit finding (non-synthetic email, split so this test itself stays audit-clean)
+    # and cold-gzip overflow.
+    (self.root / 'scripts' / 'leak.txt').write_text('contact realperson' + '@' + 'acme-corp.com\n', encoding='utf-8')
+    static = self.root / 'server' / 'lyra_server' / 'static'
+    (static / 'big.js').write_bytes(os.urandom(400_000))
+    (static / 'index.html').write_text(
+      '<!doctype html><head>\n<link rel="stylesheet" href="/static/app.css">\n'
+      '<script src="/static/lazy.js" defer></script>\n<script src="/static/app.js" defer></script>\n'
+      '<script src="/static/big.js" defer></script>\n</head>\n',
+      encoding='utf-8',
+    )
+    stamper.stamp_static(static, check=False)
+    self.git('add', '.')
+    self.git('commit', '-qm', 'Audit finding and cold budget overflow')
+    report = verify_pin.build_report(self.root, ref='feature', base='main')
+    self.assertFalse(report['cold_gzip_ok'])
+    self.assertFalse(report['public_audit_ok'])
+    self.assertGreater(report['public_audit_findings'], 0)
+    self.assertFalse(report['verified'])
+    checks = {item['check']: item['hint'] for item in report['repair_hints']}
+    self.assertIn('Over cold budget by', checks['cold_gzip'])
+    self.assertIn('python3 scripts/public_audit.py --git-ref feature --check-history', checks['public_audit'])
+    text = verify_pin.format_report(report)
+    # Machine-parsed lines keep their exact prefixes and structure.
+    self.assertRegex(text, r'(?m)^cold gzip-6: \d+ / 358400 B \(-\d+ headroom\)$')
+    self.assertRegex(text, r'(?m)^public audit: \d+ finding\(s\)$')
+    self.assertIn('  fix: Over cold budget by ', text)
+    self.assertIn('  fix: Inspect and scrub findings: python3 scripts/public_audit.py --git-ref feature --check-history', text)
+    self.assertEqual(text.splitlines()[-1], 'NOT VERIFIED')
 
   def test_cold_gzip_budget_and_missing_asset(self):
     with tempfile.TemporaryDirectory() as tmp:
@@ -143,6 +192,21 @@ class VerifyPinTests(unittest.TestCase):
       self.assertIsNone(size)
       self.assertFalse(ok)
       self.assertIn('missing', error)
+      # Missing cold asset gets an actionable repair hint too.
+      missing_report = {
+        'head': 'a' * 40, 'parent': 'b' * 40, 'base': 'b' * 40,
+        'ahead': 1, 'behind': 0, 'head_tree': 'c' * 40, 'merge_tree': 'c' * 40,
+        'merge_tree_matches_head': True, 'subtrees': {}, 'changed_files': 1,
+        'insertions': 1, 'deletions': 0, 'diffstat': '', 'schema_version': 46,
+        'diff_check_ok': True, 'diff_check': '', 'static_stamps_ok': True, 'static_stamps': '',
+        'cold_gzip_bytes': None, 'cold_gzip_budget': verify_pin.COLD_GZIP_BUDGET,
+        'cold_gzip_headroom': None, 'cold_gzip_ok': False, 'cold_gzip_error': error,
+        'py39_ast_ok': True, 'py39_ast_checked': 0, 'py39_ast_failures': [],
+        'public_audit_findings': 0, 'public_audit_ok': True, 'verified': False,
+      }
+      text = verify_pin.format_report(missing_report)
+      self.assertIn('cold gzip-6: FAIL - missing cold asset: missing.js', text)
+      self.assertIn('  fix: Verify every /static/... reference', text)
 
 
 if __name__ == '__main__':
