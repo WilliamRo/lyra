@@ -5742,6 +5742,7 @@
       const s = frameState(W) || {};
       return { rev: s.rev, mode: s.mode || W.m.widget.mode, title: s.title, summary: s.summary, ended: !!s.ended,
         public: s.public == null ? {} : s.public, private: s.private == null ? null : s.private,
+        my_action: s.my_action == null ? null : s.my_action,
         recent_chat: chatOn(W) && Array.isArray(s.recent_chat) ? s.recent_chat.map((x) => chatLine(W, x)).filter(Boolean) : [] };
     }
     // One silent chat line as a frame sees it: plain fields only (the frame renders text, never markup).
@@ -9421,9 +9422,9 @@
         captured = true;
         document.body.classList.add('is-lw-dragging');
       };
-      // From the press, not from the first move: a quick hand's first move is already over the frame, which would keep it
-      // and every one after it (Task #447).
-      if (W.frame) W.frame.style.pointerEvents = 'none';
+      // From the press, not from the first move: a quick hand's first move can land on this or a neighbor's frame,
+      // which would steal it and every move after it (Task #447 / #470).
+      document.body.classList.add('is-lw-tracking');
       try { t.setPointerCapture(pid); } catch (_e) { /* the pointer is gone */ }
       if (!requireMove) beginCapture();
       let raf = 0, lostTimer = 0, last = null, finished = false;
@@ -9483,7 +9484,7 @@
         } else if (moved && last && W.floating && !W.minimized) {
           move(last);
         }
-        if (W.frame) W.frame.style.pointerEvents = '';
+        document.body.classList.remove('is-lw-tracking');
         if (captured) document.body.classList.remove('is-lw-dragging');
         if (W.stopTrack === done) W.stopTrack = null;
         if (activeTrack === done) activeTrack = null;

@@ -520,6 +520,19 @@
     return node;
   }
 
+  function commentSkel(label, attrs) {
+    var node = el('div', Object.assign({ class: 'comment-load-status', role: 'status' }, attrs || {}));
+    if (typeof root.skelBars === 'function') {
+      var s = root.skelBars(label, 3);
+      s.removeAttribute('role');
+      node.appendChild(s);
+    } else {
+      node.className = 'comment-load-status muted';
+      node.textContent = label;
+    }
+    return node;
+  }
+
   // Task #449: a message id as a number. Ids read back from the page or a link are strings.
   function msgId(v) {
     const n = typeof v === 'number' || typeof v === 'string' ? Number(v) : NaN;
@@ -721,12 +734,10 @@
     var listEl = bodyWrap.querySelector(':scope > .comment-messages');
 
     if (!stateEntry || stateEntry.loading) {
-      if (!statusEl) {
-        statusEl = el('div', { class: 'comment-load-status muted', role: 'status', text: 'Loading comments\u2026' });
-        bodyWrap.insertBefore(statusEl, bodyWrap.querySelector(':scope > .comment-reply-form'));
-      } else {
-        statusEl.className = 'comment-load-status muted';
-        statusEl.textContent = 'Loading comments\u2026';
+      if (!statusEl || !statusEl.querySelector('.skel-bar')) {
+        var fresh = commentSkel('Loading comments\u2026');
+        if (statusEl) statusEl.replaceWith(fresh);
+        else bodyWrap.insertBefore(fresh, bodyWrap.querySelector(':scope > .comment-reply-form'));
       }
       if (listEl) listEl.remove();
     } else if (stateEntry.error) {
@@ -1104,7 +1115,7 @@
       panel.classList.remove('is-chooser');
       syncHeader(pending ? 'create' : 'thread', null, null, syncOpts(null));
       panel.replaceChildren(state === 'loading'
-        ? el('div', {class: 'comment-load-status muted', role: 'status', 'data-read': state, text: 'Loading message\u2026'})
+        ? commentSkel('Loading message\u2026', { 'data-read': state })
         : el('div', {class: 'comment-load-status', role: 'alert', 'data-read': state}, el('div', {class: 'lazy-error'},
           el('span', {text: 'Could not load this message.'}),
           el('button', {class: 'ghost ctl-face comment-retry', type: 'button', text: 'Retry',
@@ -2354,7 +2365,10 @@
       const thread = threads.find(t => t.id === activeTid) || loaded.get(activeTid)?.thread;
       if (!thread) {
         syncHeader('thread', msg, null, o);
-        panel.replaceChildren(el('div', { class: 'comment-load-status muted', role: 'status', text: loaded.get(activeTid)?.error || 'Loading comments\u2026' }));
+        const errText = loaded.get(activeTid)?.error;
+        panel.replaceChildren(errText
+          ? el('div', { class: 'comment-load-status bad', role: 'alert', text: errText })
+          : commentSkel('Loading comments\u2026'));
         return;
       }
       syncHeader('thread', msg, thread, o);

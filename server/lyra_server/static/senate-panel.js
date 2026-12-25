@@ -127,8 +127,8 @@ function loadSenateNotebooksLazy() {
   senateNbLoading = true;
   const orgHost = $('senate-org-memory-host');
   const chHost = $('role-charter-panel');
-  if (orgHost && !orgHost.childElementCount) orgHost.append(h('p', { class: 'muted', text: 'Loading SPQR memory\u2026' }));
-  if (chHost && !chHost.childElementCount) chHost.append(h('p', { class: 'muted', text: 'Loading Senator memory\u2026' }));
+  if (orgHost && !orgHost.childElementCount) orgHost.append(skelBars('Loading SPQR memory\u2026', 3));
+  if (chHost && !chHost.childElementCount) chHost.append(skelBars('Loading Senator memory\u2026', 3));
   ensureMemoryNotebook().then(() => {
     senateNbLoading = false;
     if (orgHost && !SENATE_NB.org) clear(orgHost);

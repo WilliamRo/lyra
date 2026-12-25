@@ -96,6 +96,7 @@ body.is-viewport-pan-ready .lw-card:not(.is-dock) .lw-frame,
 body.is-viewport-panning .lw-card:not(.is-dock):not(.is-lw-panning) .lw-frame,
 body.is-viewport-wheel-panning .lw-card:not(.is-dock) .lw-frame,
 body.is-viewport-pan-inertia .lw-card:not(.is-dock) .lw-frame,
+body.is-lw-tracking .lw-frame,
 body.is-lw-dragging .lw-frame { pointer-events: none; }
 .lw-skel { height: 100%; min-height: 96px; background: linear-gradient(90deg, var(--line) 0 30%, color-mix(in srgb, var(--line) 40%, var(--card)) 50%, var(--line) 70% 100%);
   opacity: .45; }

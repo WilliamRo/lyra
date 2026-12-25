@@ -1450,26 +1450,61 @@ function anySignal(signals) {
   return ac.signal;
 }
 
+let dropRun = null, dropSeq = 0;
+function dropSilentConnections(force) {
+  if (dropRun?.s === S.session) { dropRun.f ||= !!force; return dropRun.p; }
+  const rec = { s: S.session, f: !!force };
+  const n = /^h[23]/.test(performance.getEntriesByType?.('navigation')?.[0]?.nextHopProtocol || '') ? 1 : 5;
+  rec.p = Promise.all(Array.from({ length: n }, () =>
+    api('GET', '/healthz?d=' + ++dropSeq, undefined, {}, { timeoutMs: 2000, quiet: 1 }).then(() => 1, () => 0)
+  )).then((r) => {
+    if (rec.s !== S.session) return false;
+    const bad = r.includes(0);
+    if (bad || rec.f) S.es ? dropConnection(S.es) : wake();
+    return bad;
+  }).finally(() => { if (dropRun === rec) dropRun = null; });
+  return (dropRun = rec).p;
+}
+
+async function retryAfterDrop(fn, retry, guard) {
+  try { return await fn(); }
+  catch (e) {
+    if (e.status || e.name === 'AbortError' || guard()) throw e;
+    await dropSilentConnections(true);
+    if (guard()) throw e;
+    return retry();
+  }
+}
+
 async function api(method, path, body, headers = {}, extra = {}) {
   const opts = { method, credentials: 'same-origin', headers };
-  if (body instanceof File) opts.body = body;
+  const isFile = body instanceof File;
+  if (isFile) opts.body = body;
   else if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
   // Every request belongs to the current session: signing out aborts whatever is still running.
-  let timer = null;
-  const session = S.session;
-  const signals = [session.signal];
-  if (extra.signal) signals.push(extra.signal);
-  if (extra.timeoutMs) {
-    const ac = new AbortController();
-    signals.push(ac.signal);
-    timer = setTimeout(() => ac.abort(), extra.timeoutMs);
-  }
+  const free = extra.timeoutMs === 0 || isFile;
+  const t1 = free ? 0 : (extra.timeoutMs || (method === 'GET' ? 12000 : 0));
+  const t2 = free ? 0 : (extra.bodyTimeoutMs || (method === 'GET' ? 45000 : t1));
+  const t0 = performance.now(), session = S.session, ac = (t1 || t2) && new AbortController();
+  const signals = [session.signal, extra.signal, ac?.signal].filter(Boolean);
   opts.signal = signals.length === 1 ? signals[0] : anySignal(signals);
-  let res;
-  try { res = await fetch(path, opts); } finally { clearTimeout(timer); }
+  const timed = async (ms, fn) => {
+    if (!ms) return fn();
+    let to;
+    const t = setTimeout(() => { to = 1; ac.abort(); }, ms);
+    try { return await fn(); }
+    catch (e) {
+      if (to && session === S.session && !extra.signal?.aborted) {
+        if (!extra.quiet) console.warn('timeout', method, path, Math.round(performance.now() - t0), S.share?.following ? 'follow' : S.es?.readyState, S.conn.up);
+        throw Object.assign(new Error('Request timed out'), { code: 'timeout' });
+      }
+      throw e;
+    } finally { clearTimeout(t); }
+  };
+  const res = await timed(t1, () => fetch(path, opts));
   if (MOD.lazy && res && res.headers) {
     // Task #359: an immutable or max-age response may come from the browser cache with the build it was first served
     // under (a widget bundle after a deploy). Only a fresh answer says which build the server runs now.
@@ -1479,7 +1514,8 @@ async function api(method, path, body, headers = {}, extra = {}) {
     if (build) MOD.lazy.observeBuild(build);
   }
   let data = {};
-  try { data = await res.json(); } catch (e) { if (e.name === 'AbortError') throw e; }
+  try { data = await timed(t2, () => res.json()); }
+  catch (e) { if (e.code === 'timeout' || e.name === 'AbortError' || e.name === 'TypeError') throw e; }
   // Body decoding can finish after sign-out. That response belongs to the old session.
   if (session !== S.session) throw new DOMException('Session ended.', 'AbortError');
   if (res.status === 401 && S.me && !path.startsWith('/api/v1/auth/')) showLogin(isGuest());
@@ -1506,6 +1542,7 @@ function reloadForOwnerCsp(guestsTab) {
 }
 function showLogin(ended = false, error) {
   liveAgents.clear();
+  hiddenWaits.clear();
   widgetSession += 1;
   atriumUI?.on('reset');
   if (S.me) purgeAudioAccount(S.me.principal_id, true);  // Task #373: cancel transfers & purge account audio DB across tabs
@@ -1901,7 +1938,7 @@ function openJoinedOrgs() {
       h('p', { class: 'muted', text: 'Reload the page to see the orgs you have joined.' })));
     return;
   }
-  if (!window.LyraFederation) host.replaceChildren(h('p', { class: 'muted', text: 'Loading\u2026' }));
+  if (!window.LyraFederation) host.replaceChildren(skelBars('Loading joined orgs\u2026', 3, 1));
   ensureFederation().then((f) => {
     if (!isGuest() && currentTab() === 'guests') f?.renderJoinedOrgs?.(host);
   }, (err) => renderLazyError(host, () => openJoinedOrgs(), err));
@@ -1928,7 +1965,7 @@ async function openGuestAdmin(opts) {
   }).finally(landGuests);
   if (window.LyraGuestAdmin) { openNow(); return; }
   const host = $('guest-admin-content');
-  if (host) { clear(host); host.append(h('p', { class: 'muted', text: 'Loading guest admin\u2026' })); }
+  if (host) host.replaceChildren(skelBars('Loading guest admin\u2026', 4, 1));
   try {
     if (MOD.lazy) await MOD.lazy.load('guest-admin');
   } catch (err) {
@@ -2078,14 +2115,19 @@ function renderTabs() {
 
 // Task #26: a click (or tap, or Enter) on the Chats tab while already on Chats opens the Unread quick list;
 // from another tab it still just switches to Chats.
-document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => {
-  if (b.dataset.tab === 'chats' && currentTab() === 'chats') {
-    if (S.unreadMenu) closeUnreadMenu(true);
-    else openUnreadMenu({ back: b });
-    return;
+document.querySelectorAll('.tab').forEach((b) => {
+  const t = b.dataset.tab;
+  b.addEventListener('click', () => {
+    if (t === 'chats' && currentTab() === 'chats') return S.unreadMenu ? closeUnreadMenu(true) : openUnreadMenu({ back: b });
+    setTab(t, true);
+  });
+  if (t === 'senate' || t === 'guests') {
+    const no = () => {}, pre = () => S.me && !isGuest() && (t === 'senate' ? ensureSenate().catch(no)
+      : (MOD.lazy?.load('guest-admin').catch(no), !bootedSignedOut && ensureFederation().catch(no)));
+    b.addEventListener('pointerenter', pre);
+    b.addEventListener('focus', pre);
   }
-  setTab(b.dataset.tab, true);
-}));
+});
 mqDesktop.addEventListener('change', () => {
   renderTabs();
   autoGrow();
@@ -3219,6 +3261,7 @@ async function startResync(latest, opts) {
     r.inflight = false;
     r.again = false;
     if (e.status === 401 || e.name === 'AbortError') { r.pending = false; r.mode = null; return; }   // sign-in card, no retries
+    if (!e.status) dropSilentConnections();
     retryResync();
   }
 }
@@ -5983,11 +6026,13 @@ function mentionNeeds() {
     .sort((a, b) => B.byActivity(a, b));
 }
 
+const hiddenWaits = new Set();
+const waitKey = (e) => e.s ? `s:${e.s.id}:${e.s.watchdog?.tripped_at}` : e.key;
 function policyWaits() {
   if (!['admin', 'owner'].includes(S.me?.role)) return [];
   const out = (S.board?.needs_you || []).map(c => ({ kind: 'wait', key: 'w:' + c.message_id, c }));
   for (const p of S.board.projects || []) for (const s of p.tasks || []) if (s.watchdog?.needs_you) out.push({ kind: 'wait', key: 's:' + s.id, s });
-  return out;
+  return out.filter(e => !hiddenWaits.has(waitKey(e)));
 }
 
 
@@ -5997,14 +6042,23 @@ function openPolicyWait(entry) {
   return entry.s ? openConv(entry.s.conversation_id, { user: true }) : openConv(entry.c.conversation_id, { user: true, around: entry.c.message_id });
 }
 
-async function dismissPolicyWait(id) {
+async function dismissWait(entry) {
+  const dk = waitKey(entry), s = entry.s, session = S.session;
+  hiddenWaits.add(dk);
+  renderNeeds();
   try {
-    await api('POST', `/api/v1/hooks/needs-you/${id}/dismiss`, {});
+    await api('POST', s ? `/api/v1/tasks/${s.id}/watchdog/dismiss` : `/api/v1/hooks/needs-you/${entry.c.message_id}/dismiss`, {});
   } catch (err) {
-    if (err.name === 'AbortError') return;
-    if (err.status !== 404) { toast(err.message, 'bad'); return; }
+    if (err.name === 'AbortError' || session !== S.session) return;
+    if (err.status !== 404 && err.status !== 409) {
+      hiddenWaits.delete(dk);
+      renderNeeds();
+      toast(err.message, 'bad');
+      return;
+    }
   }
-  invalidate({ activity: true });
+  if (s?.watchdog) s.watchdog.needs_you = false;
+  invalidate(s ? { board: true } : { activity: true });
 }
 
 function renderNeeds() {
@@ -6017,10 +6071,11 @@ function renderNeeds() {
   if (!box) return;
   const ae = document.activeElement;
   const hadFocus = !!(ae && box.contains(ae));
-  const prevKey = hadFocus && ae.dataset ? ae.dataset.needsKey : null;
+  const prevRow = hadFocus ? (ae.closest('.hook-wait')?.querySelector('.needs-item') || ae) : null;
+  const prevKey = prevRow?.dataset?.needsKey || null;
   const wasMore = !!(hadFocus && ae.classList && ae.classList.contains('needs-more'));
   const prevPagerDir = hadFocus && ae.closest('.list-pager') ? ae.dataset.pagerDir : null;
-  const prevIdx = prevKey ? Array.from(box.querySelectorAll('.needs-item')).indexOf(ae) : -1;
+  const prevIdx = prevKey ? Array.from(box.querySelectorAll('.needs-item')).indexOf(prevRow) : -1;
   const qItems = guest ? [] : (S.questions || []);
   const mItems = guest ? mentionNeeds() : [];
   const cItems = guest ? [] : (S.board?.comment_needs || []);
@@ -6106,7 +6161,7 @@ function renderNeeds() {
               h('span', { class: 'needs-why', text: s ? 'Lyra stopped nudging' : 'May need your reply · ' + id })),
             s ? agoNode(s.watchdog.tripped_at) : null),
           h('button', { type: 'button', class: 'quiet ctl-face', 'aria-label': 'Dismiss reminder for ' + id, _d: entry,
-            onclick: () => s ? MOD.lazy.load('task-watchdog').then(() => LyraTaskWatchdog.dismiss(entry.s)) : dismissPolicyWait(entry.c.message_id) }, 'Dismiss'));
+            onclick: () => dismissWait(entry) }, 'Dismiss'));
         waitRow._k = 'w:' + entry.key;
         frag.append(waitRow);
       } else if (entry.kind === 'comment') {
@@ -6173,7 +6228,7 @@ function renderNeeds() {
       if (same) same.focus({ preventScroll: true });
       else {
         const rows = box.querySelectorAll('.needs-item');
-        const next = prevIdx >= 0 && prevIdx < rows.length ? rows[prevIdx] : $(guest ? 'guest-needs-title' : 'needs-title');
+        const next = prevIdx >= 0 && rows.length ? rows[Math.min(prevIdx, rows.length - 1)] : $(guest ? 'guest-needs-title' : 'needs-title');
         if (next) next.focus({ preventScroll: true });
       }
     } else if (wasMore) {
@@ -8038,6 +8093,10 @@ function leaveConv(keepRemote = false) {
   closeWorkPop();
   cacheTail();
   saveConvScroll();
+  if (S.win.read && performance.now() - S.win.read.at > 1000) {
+    S.win.read.ac.abort();
+    dropSilentConnections();
+  }
   S.navigation++;
   S.composeMode = 'queue';                  // Jump queue and Break in are never carried over
   S.draftMode = null;
@@ -8260,7 +8319,12 @@ function applyConvMeta(r, id) {
 }
 
 function noteLoaded(list, id) {
-  S.optimistic = S.optimistic.filter((o) => !list.some((m) => m.client_msg_id && m.client_msg_id === o.client_msg_id));
+  for (const o of S.optimistic.slice()) {
+    if (list.some((m) => (m.client_msg_id && m.client_msg_id === o.client_msg_id)
+      || (o.client_sent_at && m.client_sent_at === o.client_sent_at && m.sender?.id === o.sender?.id))) {
+      finishSentEntry(o, id, true);
+    }
+  }
   for (const m of list) {
     const r = m.recipient;
     if (m.state === 'failed' && r && r.kind === 'agent' && m.failed_at && now() - m.failed_at < FAILED_WINDOW) {
@@ -8380,9 +8444,13 @@ async function loadWindow(query, opts) {
     if (again) reloadConv({ passive: true });               // events arrived while the window was loading
     return true;
   } catch (e) {
-    if (navigation !== S.navigation || seq <= v.committed || gen !== S.win.gen) return false;
+    if (navigation !== S.navigation || gen !== S.win.gen || (!committed && seq <= v.committed)) return false;
+    if (committed) {
+      console.error('render', id, e);
+      S.msgs = []; S.msgsConvId = null; S.win = freshWindow(gen);
+    }
     if (e.status === 404 || e.status === 403) { S.cache.delete(id); pruneRefTipMsgConv(id); }
-    if (o.onOpenFailed && currentTab() === 'chats' && (mqWide.matches || S.view.mobileChatView === 'thread')) {
+    if (!committed && o.onOpenFailed && currentTab() === 'chats' && (mqWide.matches || S.view.mobileChatView === 'thread')) {
       clearSelectedThread();
       o.onOpenFailed(e);
       return false;
@@ -8391,9 +8459,9 @@ async function loadWindow(query, opts) {
       S.win.loadingBefore = S.win.loadingAfter = false;
       renderHistoryEdge();
       renderLatestPill();
-      if (S.msgsConvId !== id && e.status !== 404 && e.status !== 403) {   // a cold open failed: say so
+      if (S.msgsConvId !== id && e.status !== 404 && e.status !== 403) {   // a cold open or draw failed: say so
         S.win.loadError = true;
-        renderMessages();
+        try { renderMessages(); } catch (_e) {}
       }
     }
     if (o.jumpTo != null && e.status === 404) { toast(`Message #${o.jumpTo} is no longer in this conversation.`, 'bad'); return false; }
@@ -8401,9 +8469,9 @@ async function loadWindow(query, opts) {
     if (o.propagate) throw e;
     return false;
   } finally {
-    if (!committed && gen === S.win.gen && navigation === S.navigation) {
+    if (gen === S.win.gen && navigation === S.navigation) {
       S.win.replacing = false;
-      if (S.win.reloadAfter) { S.win.reloadAfter = false; reloadConv({ passive: true }); }
+      if (!committed && S.win.reloadAfter) { S.win.reloadAfter = false; reloadConv({ passive: true }); }
     }
   }
 }
@@ -10486,16 +10554,18 @@ function freshReactions(rows, startedAt) {
 // A messages read that may install reactions. Its start stays in S.rx.inflight until just after the
 // caller's own synchronous commit (a timer runs after the await's continuation), so no ordering record
 // it is compared against can be pruned while it is out.
-async function readMessages(path, passive = false) {
-  const at = performance.now();
-  const fl = S.rx.inflight;
+async function readMessages(path, passive = false, track = true) {
+  const at = performance.now(), fl = S.rx.inflight, win = track ? S.win : null;
   fl.set(at, (fl.get(at) || 0) + 1);
-  const end = () => setTimeout(() => { const n = (fl.get(at) || 1) - 1; if (n > 0) fl.set(at, n); else fl.delete(at); }, 0);
+  const rd = win && (win.read = { ac: new AbortController(), at });
+  const url = passiveRead(path, passive), sig = rd?.ac.signal;
+  const get = (ms) => api('GET', url, undefined, {}, { timeoutMs: ms, signal: sig });
   try {
-    const r = await api('GET', passiveRead(path, passive));
-    end();
-    return { r, at };
-  } catch (e) { end(); throw e; }
+    return { r: await retryAfterDrop(() => get(4000), () => get(12000), () => sig?.aborted || (win && win !== S.win)), at };
+  } finally {
+    setTimeout(() => { const n = (fl.get(at) || 1) - 1; if (n > 0) fl.set(at, n); else fl.delete(at); }, 0);
+    if (win?.read === rd) win.read = null;
+  }
 }
 
 // Re-read a reaction for a visible or cached message, or one that may be in the incoming window.
@@ -10514,7 +10584,7 @@ async function probeReactions(cid, mid) {
   const seq = (S.rx.probe.get(mid) || 0) + 1;
   S.rx.probe.set(mid, seq);
   try {
-    const { r, at } = await readMessages(`/api/v1/conversations/${cid}/messages?${B.reactionProbeQuery(mid)}`);
+    const { r, at } = await readMessages(`/api/v1/conversations/${cid}/messages?${B.reactionProbeQuery(mid)}`, false, false);
     if (S.rx.probe.get(mid) !== seq) return;             // a newer re-read of this message owns it
     const m = (r.messages || []).find((x) => x && x.id === mid);
     if (m && !commitReactions(cid, mid, m.reactions || [], at)) {
@@ -11195,6 +11265,12 @@ function skeleton() {
   return h('div', { class: 'thread-skeleton', role: 'status' },
     h('span', { class: 'sr-only', text: 'Loading messages…' }),
     row(false, 'w-70', 'w-45'), row(true, 'w-55', null), row(false, 'w-85', 'w-60'), row(false, 'w-40', null));
+}
+
+function skelBars(label, n = 3, tall) {
+  return h('div', { class: tall ? 'skel-panel is-tall' : 'skel-panel', role: 'status' },
+    h('span', { class: 'sr-only', text: label }),
+    ...['w-45', 'w-85', 'w-70', 'w-55'].slice(0, n).map((w) => h('span', { class: 'skel-bar ' + w, 'aria-hidden': 'true' })));
 }
 
 const transcriptRows = new WeakMap();
@@ -12333,48 +12409,48 @@ function baseEntry(mode) {
   };
 }
 
+function finishSentEntry(entry, convId, fromLoad) {
+  const index = S.optimistic.indexOf(entry), removed = index >= 0;
+  if (removed) S.optimistic.splice(index, 1);
+  const sameConv = sameChat(entry, convId);
+  if (!removed) return sameConv;
+  // Retrying a failed bubble must not clear newer edits in the composer.
+  const unchanged = sameConv && sameDraft(entry);
+  if (store && entry.draftKey && (!sameConv || unchanged)) {
+    store.drafts.migrate(entry.draftKey, store.drafts.key({ convId }));
+  }
+  if (unchanged) {
+    $('compose-body').value = $('draft-hint').textContent = '';
+    S.staged = [];
+    S.replyTo = null;
+    if (S.composeErrorKind === 'limit' || S.composeErrorKind === 'send') setComposeError('');
+    if (fromLoad) renderComposer();
+  }
+  if (entry.mode === 'steer' && S.composeMode === 'steer') {
+    S.composeMode = 'queue';
+    S.draftMode = null;
+    renderModeToggle();
+  }
+  return sameConv;
+}
+
 async function sendEntry(entry) {
   allowDisplayedThreadRead();
-  const thread = S.conv, readLimit = thread?.mentionReadLimit;
+  const thread = S.conv, readLimit = thread?.mentionReadLimit, session = S.session;
   entry.local = 'sending';
   S.sending = true;
   renderMessages({ toBottom: true });
   renderImages();
   const payload = { body: entry.body, mode: entry.mode, attachment_ids: entry.attachment_ids,
     client_msg_id: entry.client_msg_id, client_sent_at: entry.client_sent_at };
+  const [sendPath, sendBody] = entry.reply_to_id ? [`/api/v1/messages/${entry.reply_to_id}/reply`, payload]
+    : (entry.group || (entry.human_dm && entry.conversation_id != null))
+      ? [`/api/v1/conversations/${entry.conversation_id}/messages`, payload]
+      : ['/api/v1/messages', Object.assign({ to: entry.human_dm ? entry.human_id : entry.agent_id }, payload)];
+  const postSend = () => api('POST', sendPath, sendBody, {}, { timeoutMs: 15000 });
   try {
-    // Group chats post to the conversation; existing human DMs post to conversation; new DMs post to recipient.
-    const r = entry.reply_to_id
-      ? await api('POST', `/api/v1/messages/${entry.reply_to_id}/reply`, payload)
-      : entry.group ? await api('POST', `/api/v1/conversations/${entry.conversation_id}/messages`, payload)
-        : entry.human_dm
-          ? (entry.conversation_id != null
-            ? await api('POST', `/api/v1/conversations/${entry.conversation_id}/messages`, payload)
-            : await api('POST', '/api/v1/messages', Object.assign({ to: entry.human_id }, payload)))
-          : await api('POST', '/api/v1/messages', Object.assign({ to: entry.agent_id }, payload));
-    const index = S.optimistic.indexOf(entry);
-    if (index >= 0) S.optimistic.splice(index, 1);
-    const targetId = entry.human_dm ? entry.human_id : entry.agent_id;
-    const sameConv = S.conv && ((S.conv.id != null && S.conv.id === r.message.conversation_id)
-      || (S.conv.pendingTo && S.conv.pendingTo.id === targetId));
-    // Retrying a failed bubble must not clear newer edits in the composer.
-    const unchanged = sameConv && sameDraft(entry);
-    if (store && entry.draftKey && (!sameConv || unchanged)) {
-      const convKey = store.drafts.key({ convId: r.message.conversation_id });
-      store.drafts.migrate(entry.draftKey, convKey);
-    }
-    if (unchanged) {
-      $('compose-body').value = '';
-      $('draft-hint').textContent = '';
-      S.staged = [];
-      S.replyTo = null;
-      if (S.composeErrorKind === 'limit') setComposeError('');
-    }
-    if (entry.mode === 'steer' && S.composeMode === 'steer') {
-      S.composeMode = 'queue';
-      S.draftMode = null;
-      renderModeToggle();
-    }
+    const r = await retryAfterDrop(postSend, postSend, () => session !== S.session || !S.optimistic.includes(entry));
+    const sameConv = finishSentEntry(entry, r.message.conversation_id);
     S.sending = false;
     // The message is accepted; a failed list refresh must not turn it into "Not sent".
     try { if (await loadConvs()) renderConvList(); } catch (_e) { schedule({ convs: true }); }
@@ -12420,7 +12496,7 @@ async function sendEntry(entry) {
     if (sameChat(entry) && sameUploads(entry)) {
       const missing = S.staged.filter((_, i) => gone[i]);
       if (missing.length && FILES) FILES.recover(entry, missing);
-      else setComposeError(`Not sent: ${entry.local_error}. Your text is still in the box.`);
+      else setComposeError(`Not sent: ${entry.local_error}. Your text is still in the box.`, { kind: 'send' });
     }
     renderMessages({ toBottom: true });
   } finally {
@@ -12433,9 +12509,9 @@ function sameDraft(entry) {
   return entry.body === $('compose-body').value && entry.reply_to_id === (S.replyTo?.id ?? null) && sameUploads(entry);
 }
 
-function sameChat(entry) {
-  return S.conv && (entry.conversation_id != null ? S.conv.id === entry.conversation_id
-    : S.conv.pendingTo?.id === (entry.human_id ?? entry.agent_id));
+function sameChat(entry, convId = entry.conversation_id) {
+  const pid = entry.human_dm ? entry.human_id : entry.agent_id;
+  return !!(S.conv && ((convId != null && S.conv.id === convId) || (pid != null && S.conv.pendingTo?.id === pid)));
 }
 
 function sameUploads(entry) {
@@ -13166,10 +13242,7 @@ function renderSenate(passive = false) {
     } else {
       const statusHost = $('senate-status');
       if (!senateLoading) {
-        if (statusHost) {
-          clear(statusHost);
-          statusHost.append(h('p', { class: 'muted', text: 'Loading Senate\u2026' }));
-        }
+        if (statusHost) statusHost.replaceChildren(skelBars('Loading Senate\u2026', 4, 1));
         const seq = ++senateLoadSeq;
         senateLoading = true;
         ensureSenate().then(() => {
@@ -14353,6 +14426,7 @@ function openQuick() {
     $('qs-input').value = '';
     return openPanel('quick-switcher', () => LyraQuickSwitcher.openQuick());
   }
+  panelSeq++;
   const d = $('qs-dialog');
   if (!d.open) {
     $('qs-input').value = '';

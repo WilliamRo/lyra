@@ -164,7 +164,7 @@ let projMemoryLoading = false;
 function lazyProjectMemorySection(p) {
   if (typeof projectMemorySection === 'function' && window.LyraMemoryNotebook) return projectMemorySection(p);
   const ph = h('section', { class: 'proj-memory memory-section', 'data-project-id': String(p.id) },
-    h('p', { class: 'muted', text: 'Loading project memory\u2026' }));
+    skelBars('Loading project memory\u2026', 3));
   if (!projMemoryLoading) {
     projMemoryLoading = true;
     ensureMemoryNotebook().then(() => {
@@ -1859,7 +1859,7 @@ function runConvertTaskFlow(current, taskOrIntent, opener) {
     }
     $('tcd-title').textContent = sourceKind === 'thread' ? `Convert Thread #${sourceId} to Task` : `Convert Task #${sourceId} to Thread ∞`;
     $('tcd-error').textContent = '';
-    clear($('tcd-body')).append(h('p', { class: 'muted', text: 'Loading details…' }));
+    clear($('tcd-body')).append(skelBars('Loading details…', 3));
     const cancelBtn = h('button', { type: 'button', class: 'ghost ctl-face', text: 'Cancel', onclick: () => dlg.close() });
     clear($('tcd-actions')).append(cancelBtn);
     if (!dlg.open) dlg.showModal();

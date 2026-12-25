@@ -232,7 +232,7 @@
     const body = h('div', { class: 'sp-body' });
     shell.append(body);
     if (SP.period === 'task') body.append(taskForm());
-    if (st.loading) body.append(h('p', { class: 'muted', text: 'Loading spend…' }));
+    if (st.loading) body.append(typeof root.skelBars === 'function' ? root.skelBars('Loading spend\u2026', 4, 1) : h('p', { class: 'muted', text: 'Loading spend…' }));
     else if (st.needTask) body.append(h('p', { class: 'muted', text: 'Enter a task number to see what its turns cost.' }));
     else if (st.error) body.append(h('p', { class: 'error', role: 'alert', text: st.error }));
     else body.append(...content(st));
