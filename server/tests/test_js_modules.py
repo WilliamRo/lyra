@@ -26,10 +26,11 @@ from urllib.parse import parse_qs, urlsplit
 SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
-MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'float-shell.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js', 'compact-runs.js', 'quick-choices.js']
+MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'board-extra.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'float-shell.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js', 'compact-runs.js', 'quick-choices.js']
 SCANNED = MODULES + ['alert-dialog.js', 'favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js', 'scroll-spy.js',
                      'projects-ui.js', 'avatar-editor.js', 'signin-prompt.js', 'quick-switcher.js', 'widgets.js',
-                     'widget-hdf5.js', 'widget-hdf5-worker.js']
+                     'widget-hdf5.js', 'widget-hdf5-worker.js',
+                     'chat-menus.js', 'message-details.js', 'agent-details.js', 'editor-shell.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 RESULT_RE = re.compile(r'<pre id="lyra-result">(.*?)</pre>', re.S)
 
@@ -41,6 +42,15 @@ from lyra_server.mcp import MCP_PROVIDERS  # noqa: E402
 from lyra_server.web import CSP  # noqa: E402  (read-only: the CSP the server sends)
 
 CHROMES = cdp.CHROME_CANDIDATES
+
+
+def lazy_bundles(lazy_src):
+  """Bundle -> its files from BUNDLES in lazy.js, the shared ones (needs, Task #478) first."""
+  out = {}
+  for m in re.finditer(r"'([a-z0-9-]+)':\s*\{([^}]*)js:\s*\[([^\]]*)\]", lazy_src, re.S):
+    needs = re.search(r"needs:\s*\[([^\]]*)\]", m.group(2))
+    out[m.group(1)] = re.findall(r"'([^']+)'", (needs.group(1) + ',' if needs else '') + m.group(3))
+  return out
 
 
 def csp_directives(policy=CSP):
@@ -232,7 +242,9 @@ class StaticHygieneTests(unittest.TestCase):
                      '/static/federation.js', '/static/federation.css',
                      '/static/compact-runs.js', '/static/compact-runs.css',
                      '/static/quick-choices.js', '/static/quick-choices.css',
-                     '/static/widget-files.js', '/static/widget-hdf5.js', '/static/widget-hdf5-worker.js'):
+                     '/static/widget-files.js', '/static/widget-hdf5.js', '/static/widget-hdf5-worker.js',
+                     '/static/chat-menus.js', '/static/message-details.js', '/static/message-details.css',
+                     '/static/agent-details.js', '/static/editor-shell.js', '/static/board-extra.js', '/static/select.js'):
       self.assertNotIn(deferred, stripped, f'{deferred} must be lazy-loaded, not eager in index.html')
 
   def test_static_asset_version_stamps_are_current(self):
@@ -273,12 +285,11 @@ class StaticHygieneTests(unittest.TestCase):
     # deferred JS file must either share the same lazy bundle or have an explicit runtime loader hook.
     lazy_src = (STATIC / 'lazy.js').read_text(encoding='utf-8')
     # Parse bundle -> js list directly from BUNDLES in lazy.js.
-    bundles = {}
-    for m in re.finditer(r"'([a-z0-9-]+)':\s*\{[^}]*js:\s*\[([^\]]*)\]", lazy_src, re.S):
-      bundles[m.group(1)] = re.findall(r"'([^']+)'", m.group(2))
+    bundles = lazy_bundles(lazy_src)
     self.assertGreaterEqual(len(bundles), 13)
-    self.assertEqual(bundles['members'], ['task-load.js', 'members.js'])
-    self.assertEqual(bundles['task-load'], ['task-load.js', 'members.js'])
+    shared = ['board-extra.js', 'select.js', 'editor-shell.js']
+    self.assertEqual(bundles['members'], shared + ['task-load.js', 'members.js'])
+    self.assertEqual(bundles['task-load'], shared + ['task-load.js', 'members.js'])
 
     deferred_files = sorted({f for files in bundles.values() for f in files if not f.startswith('vendor/')})
     decls = {}
@@ -318,6 +329,14 @@ class StaticHygieneTests(unittest.TestCase):
       ('comments.js', 'float-shell.js'): {'LyraFloatShell'},
       ('projects-ui.js', 'guest-admin.js'): {'LyraGuestAdmin'},  # optional, falls back to the Guests tab
       ('projects-ui.js', 'task-watchdog.js'): {'LyraTaskWatchdog'},  # after load('task-watchdog')
+      # Task #478: openEditor awaits projects-ui.js before editTask and editProject; the two resets are optional calls.
+      ('editor-shell.js', 'projects-ui.js'): {'editProject', 'editTask', 'resetProjectDialog', 'resetTaskDialog'},
+      # Task #478: a rule and a row builder of the same name, no dependency.
+      ('board-extra.js', 'projects-ui.js'): {'historyButton'},
+      # Task #478: applyProjectUpdate repaints an open Projects pane, only when projects-ui.js is there.
+      ('avatar-editor.js', 'projects-ui.js'): {'refreshProjectAvatar'},
+      # Task #478: Convert in the task menu opens projects-ui.js first (openPanel).
+      ('chat-menus.js', 'projects-ui.js'): {'runConvertTaskFlow'},
       # ensureMembers loads both files before the editor opens. Reverse reads require an open editor.
       ('projects-ui.js', 'members.js'): {'freshMemberProject', 'memberPickers', 'mountChatNotification', 'setMemberPicker'},
       ('projects-ui.js', 'task-load.js'): {'canRouteTask', 'intakeFilter', 'mountTaskAssignment', 'showIntakeEmpty',
@@ -365,9 +384,7 @@ class StaticHygieneTests(unittest.TestCase):
     # Deferred JS files load after DOMContentLoaded/load have already fired; any startup listener
     # must check document.readyState instead of registering a bare DOMContentLoaded/window load hook.
     lazy_src = (STATIC / 'lazy.js').read_text(encoding='utf-8')
-    bundles = {}
-    for m in re.finditer(r"'([a-z0-9-]+)':\s*\{[^}]*js:\s*\[([^\]]*)\]", lazy_src, re.S):
-      bundles[m.group(1)] = re.findall(r"'([^']+)'", m.group(2))
+    bundles = lazy_bundles(lazy_src)
     deferred_files = sorted({f for files in bundles.values() for f in files if not f.startswith('vendor/')})
     self.assertGreaterEqual(len(deferred_files), 13)
 
@@ -429,8 +446,7 @@ class StaticHygieneTests(unittest.TestCase):
     guarded_forms = {fid for ids in guard_sets.values() for fid in ids}
 
     deferred_files = sorted({
-      f for m in re.finditer(r"'([a-z0-9-]+)':\s*\{[^}]*js:\s*\[([^\]]*)\]", lazy_src, re.S)
-      for f in re.findall(r"'([^']+)'", m.group(2)) if not f.startswith('vendor/')
+      f for files in lazy_bundles(lazy_src).values() for f in files if not f.startswith('vendor/')
     })
     form_submits = []
     for fn in deferred_files:

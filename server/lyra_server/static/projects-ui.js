@@ -13,6 +13,52 @@ async function ensureTaskGanttAssets() {
   return MOD.gantt;
 }
 
+// === From app.js (Task #478): only the Projects pane uses these ===
+
+function taskHasActiveWork(task, convId = task?.conversation_id) {
+  const activeStatus = !!(task && ['in_progress', 'in_review', 'blocked'].includes(task.status));
+  const handoff = !!(task && (task.active_worker || task.active_worker_principal_id));
+  const c = convId != null ? { id: convId, kind: 'task' } : null;
+  const liveReply = !!(task?.now?.length || (c && threadAnsweringForConv(c, null, task)));
+  const wd = task?.watchdog;
+  const watchdog = !!(wd && (wd.enabled || wd.state === 'nudged' || wd.state === 'tripped'));
+  return { any: activeStatus || handoff || liveReply || watchdog, activeStatus,
+    blocked: task?.status === 'blocked', handoff, liveReply, watchdog };
+}
+
+const TASK_JUMP_MS = 2000;
+
+// A task's latest activity: its own last change (status, fields), its newest timeline line, or the newest message in
+// its task chat, whichever is latest. The board has all three, so no server change is needed (Task #33). A new
+// message's SSE event refreshes the board and the conversations together, so Projects re-sorts on its own.
+function taskActivity(t, convs = S.convs) {
+  const c = t.conversation_id != null ? (convs || []).find((x) => x.id === t.conversation_id) : null;
+  return Math.max(t.updated_at || 0, (t.current_work && t.current_work.created_at) || 0,
+    (c && c.last && c.last.created_at) || 0, t.created_at || 0);
+}
+
+function byTaskActivity(a, b, convs = S.convs) { return taskActivity(b, convs) - taskActivity(a, convs) || b.id - a.id; }
+
+function joinedChatOpts(ctx, cid, cls, text) {
+  const o = text ? { cls, text } : { cls };
+  return ctx?.mode === 'joined' ? Object.assign(o, { joined: true, unread: ctx.unreadForConv?.(cid) || 0, onOpen: () => ctx.onOpenConv(cid) }) : o;
+}
+
+// A chat button for a project or task: the chat icon, an optional label and the unread count.
+function chatButton(convId, name, opts) {
+  const o = opts || {};
+  if (o.joined && convId == null) return null;
+  if (!o.joined && isGuest() && !S.convs.some((c) => c.id === convId) && !(convId != null && S.convArchive.archived_count > 0)) return null;
+  const c = !o.joined && convId != null ? S.convs.find((x) => x.id === convId) : null;
+  const unread = o.joined ? (Number(o.unread) || 0) : (c ? B.ownerUnread(c, S.view) : 0);
+  const label = `Open the ${name} chat` + (unread ? `, ${unread} unread` : '');
+  return h('button', { type: 'button', class: (o.cls || 'ghost') + ' chat-btn' + (o.text ? ' ctl-face' : ' ctl-face is-icon') + (unread ? ' has-unread' : ''),
+    'aria-label': o.text ? null : label, 'data-tip': o.title || label, disabled: !o.joined && convId == null, 'data-conv-id': convId,
+    onclick: (ev) => { ev.stopPropagation(); o.onOpen ? o.onOpen(convId) : openGroupChat(convId); } },
+  icon('chat', 16), o.text ? h('span', { text: o.text }) : null,
+  unread ? h('span', { class: 'count-badge', 'aria-hidden': o.text ? null : 'true', text: unread > 99 ? '99+' : String(unread) }) : null);
+}
+
 let activeConvertFlow = null;
 
 function resetProjectDialog(signOut = false) {

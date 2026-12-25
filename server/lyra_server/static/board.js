@@ -220,11 +220,6 @@
     return keys[(at + (dir < 0 ? -1 : 1) + keys.length) % keys.length];
   }
 
-  function newQuestionItems(items, baseline) {
-    if (!baseline || !Array.isArray(items)) return [];
-    return items.filter(function (q) { return !baseline.has(questionKey(q)); });
-  }
-
   function paginate(list, page, size) {
     var n = list.length;
     var per = size || TEAM_PAGE_SIZE;
@@ -349,16 +344,7 @@
     }
   }
 
-  // Keep the ends visible and the control count constant. Zero is a gap.
-  function pagerSlots(page, pages) {
-    if (pages <= 7) return Array.from({length: pages}, function (_, i) { return i + 1; });
-    if (page <= 4) return [1, 2, 3, 4, 5, 0, pages];
-    if (page >= pages - 3) return [1, 0, pages - 4, pages - 3, pages - 2, pages - 1, pages];
-    return [1, 0, page - 1, page, page + 1, 0, pages];
-  }
-
   function isGroup(c) { return !!c && GROUP_KINDS.indexOf(c.kind) !== -1; }
-  function isHumanDm(c) { return !!c && c.kind === 'human_dm'; }
   function humanDmPeer(c, viewerId) {
     if (!c) return null;
     if (c.pendingTo) return c.pendingTo;
@@ -623,17 +609,6 @@
     return la.rank - lb.rank || la.waiting - lb.waiting || la.activeTasks - lb.activeTasks;
   }
 
-  function sortByLoad(people, resolveAgent) {
-    var fn = typeof resolveAgent === 'function' ? resolveAgent : function (x) { return x; };
-    return (people || []).map(function (p, i) {
-      var info = fn(p) || p;
-      var name = String((p && (p.display_name || p.handle)) || '').toLowerCase();
-      return { p: p, info: info, name: name, i: i };
-    }).sort(function (a, b) {
-      return compareAgentLoad(a.info, b.info) || a.name.localeCompare(b.name) || a.i - b.i;
-    }).map(function (x) { return x.p; });
-  }
-
   function mentionCandidates(members, query, limit, opts) {
     var q = String(query || '').toLowerCase();
     var byId = opts && typeof opts.agentById === 'function' ? opts.agentById : null;
@@ -834,10 +809,6 @@
     return first;
   }
 
-  function questionsAnswered(msg, msgs, ownerId, spec, readAnswers) {
-    return !!firstQuestionReply(msg, msgs, ownerId, spec, readAnswers);
-  }
-
   // --- Stage 4F: windowed transcripts ---------------------------------------------
   //
   // A thread holds one contiguous window of its history. It opens on the newest 25 messages, grows
@@ -943,20 +914,6 @@
              total: total, atBottom: false, anchorId: list[at].id, offset: typeof v.offset === 'number' ? v.offset : 0 };
   }
 
-  // --- Stage 5C: names and avatars ----------------------------------------------------------------
-  var AVATAR_UPLOAD = { types: ['image/png', 'image/jpeg', 'image/webp'], maxBytes: 512 * 1024 };
-
-  // Why a picked file cannot be an avatar ('' when it can): checked before anything is sent.
-  function avatarFileProblem(file) {
-    if (!file) return 'Choose an image.';
-    if (AVATAR_UPLOAD.types.indexOf(String(file.type || '').toLowerCase()) === -1) return 'Use a PNG, JPEG or WebP image.';
-    if (!(file.size > 0)) return 'That file is empty.';
-    if (file.size > AVATAR_UPLOAD.maxBytes) {
-      return 'That image is ' + Math.ceil(file.size / 1024) + ' KB. The limit is 512 KB.';
-    }
-    return '';
-  }
-
   // The latest name and avatar of each person (a Map id -> principal) copied into references that were
   // loaded earlier: message senders and recipients, member lists. Returns how many references changed.
   var PERSON_FIELDS = ['display_name', 'avatar', 'handle', 'role'];
@@ -1043,7 +1000,6 @@
     return cat.models.filter(function (m) { return m.id === key; })[0] || cat.models.filter(function (m) { return m.id.toLowerCase() === k; })[0]
       || cat.models.filter(function (m) { return m.label.toLowerCase() === k; })[0] || null;
   }
-
 
   // The effort to show for a model: the wanted one if the model supports it, else its default, else
   // its first non-Off effort (so a model-only switch never silently turns thinking off), else its
@@ -1199,13 +1155,6 @@
     return appH < KB_MINIMAL ? 'minimal' : appH < KB_COMPACT ? 'compact' : 'full';
   }
 
-  // --- Stage 5H / Task #175 / Task #184: Senators and unified Senator Memory -----------------------
-  var ROLE_TIERS = ['senator'];
-  var ROLE_LABELS = { senator: 'Senator' };
-
-  function isTier(role) { return typeof role === 'string' && Object.prototype.hasOwnProperty.call(ROLE_LABELS, role); }
-  function tierLabel(role) { return isTier(role) ? ROLE_LABELS[role] : ''; }
-
   // The civic pill beside an agent's name. The Consul keeps its gold and shows only "Consul" (it also
   // holds Senator standing, which the Senators block says); a Senator gets the neutral pill.
   function roleTag(role) {
@@ -1214,29 +1163,10 @@
     return null;
   }
 
-  // Code points, like Python's len(): an emoji counts once, not as two UTF-16 units.
-  function textLength(s) { return Array.from(String(s == null ? '' : s)).length; }
-
   function byName(a, b) {
     var x = String(a.display_name || a.handle || '').toLowerCase();
     var y = String(b.display_name || b.handle || '').toLowerCase();
     return x < y ? -1 : x > y ? 1 : (a.id || 0) - (b.id || 0);
-  }
-
-  // The Consul first (it holds Senator standing), then the Senators by name.
-  // Consuls first (Task #36: in seat order, the longest-serving first, when consulOrder lists their ids), then by name.
-  function senatorRoster(senators, consulOrder) {
-    var seat = function (s) { var i = (consulOrder || []).indexOf(s.id); return i < 0 ? 99 : i; };
-    return (senators || []).filter(function (s) { return s && (s.role === 'senator' || s.role === 'consul'); })
-      .slice().sort(function (a, b) {
-        return (a.role === 'consul' ? 0 : 1) - (b.role === 'consul' ? 0 : 1)
-          || (a.role === 'consul' ? seat(a) - seat(b) : 0) || byName(a, b);
-      });
-  }
-
-  // Who may be appointed Senator: admitted agents that hold no role yet, by name.
-  function senatorCandidates(agents) {
-    return (agents || []).filter(function (a) { return a && a.status === 'admitted' && !a.role; }).slice().sort(byName);
   }
 
   function readOnlyNote(conv, viewerId) {
@@ -1545,54 +1475,7 @@
 
   // --- task timeline (Stage 5F) ------------------------------------------------------
 
-  var HISTORY_KIND_LABELS = new Map([['created', 'Created'], ['status', 'Status'], ['blocked', 'Blocked'],
-    ['assignees', 'Assignees'], ['handoff', 'Handoff'], ['milestone', 'Milestone'], ['note', 'Note']]);
-
-  function historyKindLabel(kind) { return HISTORY_KIND_LABELS.get(kind) || 'Update'; }
-
   function byId(a, b) { return (Number(a.id) || 0) - (Number(b.id) || 0); }
-
-  function timeline(entries) {
-    var list = (entries || []).filter(function (e) { return e && e.id != null; }).slice().sort(byId);
-    return list.map(function (e, i) { return { entry: e, current: i === list.length - 1 }; });
-  }
-
-  function historyButton(count, title) {
-    var n = Math.max(0, Number(count) || 0);
-    return { count: n > 0 ? n : null,
-      label: 'History of ' + (title || 'this task') + ': ' + (n === 1 ? '1 entry' : n + ' entries') };
-  }
-
-  function entryPeople(entry) {
-    var poster = (entry && entry.actor) || null;
-    var listed = entry && Array.isArray(entry.workers) ? entry.workers.filter(function (w) { return w && w.id != null; }) : [];
-    var workers = listed.length ? listed : (poster ? [poster] : []);
-    var alone = !!poster && workers.length === 1 && sameId(workers[0].id, poster.id);
-    return { workers: workers, poster: poster, showPoster: !!poster && !alone };
-  }
-
-  function peopleNames(people) {
-    var names = (people || []).map(function (p) { return (p && (p.display_name || p.handle)) || 'Someone'; });
-    if (names.length <= 1) return names.join('');
-    return names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
-  }
-
-  function handoffText(handoff) {
-    var who = function (p) { return p ? (p.display_name || p.handle || ('#' + p.id)) : 'nobody'; };
-    return 'Handoff: ' + who(handoff.from) + ' \u2192 ' + who(handoff.to);
-  }
-
-  function handoffLine(entry) {
-    var h = entry && entry.handoff;
-    if (!h || typeof h !== 'object') return null;
-    var text = handoffText(h);
-    return entry.summary === text ? null : text;
-  }
-
-  function activeWorker(task) {
-    var w = task && task.active_worker;
-    return w && w.id != null ? w : null;
-  }
 
   function currentWork(task) {
     var cw = task && task.current_work;
@@ -1600,232 +1483,7 @@
     return { summary: cw.summary.trim(), at: cw.created_at || null, kind: cw.kind || null };
   }
 
-  // Task #46: resolve fresh person faces (preferring live admitted board agents, then fresh
-  // backend history people including retired principals, then snapshot fallback on each row).
-  function mergeHistoryPeople(boardAgents, boardOwner, historyPeople, entryPeopleList) {
-    var byId = new Map();
-    function absorb(p, overwrite) {
-      if (!p || p.id == null) return;
-      var key = String(p.id);
-      var prev = byId.get(key);
-      if (!prev) {
-        byId.set(key, Object.assign({}, p));
-        return;
-      }
-      Object.keys(p).forEach(function (k) {
-        if (p[k] === undefined) return;
-        if (overwrite || prev[k] === undefined) prev[k] = p[k];
-      });
-    }
-    (entryPeopleList || []).forEach(function (p) { absorb(p, false); });
-    (historyPeople || []).forEach(function (p) { absorb(p, true); });
-    (boardAgents || []).forEach(function (p) { absorb(p, true); });
-    if (boardOwner && boardOwner.id != null) {
-      absorb({ id: boardOwner.id, kind: 'owner', handle: 'owner', status: 'admitted' }, false);
-      absorb(boardOwner, true);
-    }
-
-    var list = [];
-    byId.forEach(function (p) { list.push(p); });
-    list.sort(function (a, b) {
-      var ar = a && a.status === 'revoked' ? 1 : 0;
-      var br = b && b.status === 'revoked' ? 1 : 0;
-      if (ar !== br) return ar - br;
-      var aid = Number(a && a.id) || 0;
-      var bid = Number(b && b.id) || 0;
-      return ar ? (bid - aid) : (aid - bid);
-    });
-    return { byId: byId, list: list };
-  }
-
-  var PROTECTED_SPAN_RX = /```[\s\S]*?```|`[^`\n]+`|https?:\/\/[^\s<>()]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[A-Za-z]:\\[^\s,;()[\]{}]+|(?:~|\.\.?|\/)?[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]*[A-Za-z0-9_~-])+(?=\b|[^A-Za-z0-9_~-])|[A-Za-z0-9_-]+\.(?:py|js|mjs|cjs|ts|tsx|css|html|json|md|sql|sh|yml|yaml|toml|txt|png|jpg|jpeg|svg|webp|pdf|bundle|zip|log|db|sqlite)(?![A-Za-z0-9_])/g;
-  var ASCII_IDENT_RX = /[A-Za-z0-9_-]/;
-
-  function isProtectedSpan(tok, src, index, nameSet, handleSet) {
-    if (!tok || tok.indexOf('/') === -1) return true;
-    var c0 = tok[0];
-    if (c0 === '`' || c0 === '~' || c0 === '.' || c0 === '/') return true;
-    if (/^https?:\/\//i.test(tok) || tok.indexOf('\\') !== -1 || tok.indexOf('@') !== -1) return true;
-    var segs = tok.split('/');
-    if (index > 0 && src[index - 1] === '@') {
-      return !handleSet.has(segs[0].toLowerCase()) || !segs.slice(1).every(function (s) { return nameSet.has(s); });
-    }
-    return !segs.every(function (s) { return nameSet.has(s); });
-  }
-
-  function historyCandidates(people) {
-    var out = [];
-    var seen = new Set();
-    (people || []).forEach(function (p, idx) {
-      if (!p || p.id == null) return;
-      var h = typeof p.handle === 'string' ? p.handle.trim() : '';
-      var d = typeof p.display_name === 'string' ? p.display_name.trim() : '';
-      if (h) {
-        var atTok = '@' + h;
-        var atKey = 'at:' + h.toLowerCase();
-        if (!seen.has(atKey)) {
-          seen.add(atKey);
-          out.push({ token: atTok, lower: atTok.toLowerCase(), isAt: true, len: atTok.length, rank: idx, person: p });
-        }
-      }
-      if (d && d.length >= 2 && d !== 'You' && d !== 'Someone') {
-        var dKey = 'name:' + d;
-        if (!seen.has(dKey)) {
-          seen.add(dKey);
-          out.push({ token: d, lower: d, isAt: false, len: d.length, rank: idx, person: p });
-        }
-      }
-      if (!d && h && h.length >= 2 && h !== 'owner' && p.kind !== 'owner') {
-        var hKey = 'name:' + h;
-        if (!seen.has(hKey)) {
-          seen.add(hKey);
-          out.push({ token: h, lower: h, isAt: false, len: h.length, rank: idx, person: p });
-        }
-      }
-    });
-    out.sort(function (a, b) {
-      if (a.len !== b.len) return b.len - a.len;
-      if (a.isAt !== b.isAt) return a.isAt ? -1 : 1;
-      return a.rank - b.rank;
-    });
-    return out;
-  }
-
-  function validBoundary(src, start, end, isAt) {
-    var prev = start > 0 ? src[start - 1] : '';
-    var next = end < src.length ? src[end] : '';
-    if (prev) {
-      if (ASCII_IDENT_RX.test(prev)) return false;
-      if (!isAt && prev === '@') return false;
-      if (prev === '.' && start >= 2 && /[A-Za-z0-9_]/.test(src[start - 2])) return false;
-    }
-    if (next) {
-      if (ASCII_IDENT_RX.test(next)) return false;
-      if (next === '.' && end + 1 < src.length && /[A-Za-z0-9_]/.test(src[end + 1])) return false;
-    }
-    return true;
-  }
-
-  function pushText(parts, chunk) {
-    if (!chunk) return;
-    if (parts.length && parts[parts.length - 1].type === 'text') {
-      parts[parts.length - 1].text += chunk;
-    } else {
-      parts.push({ type: 'text', text: chunk });
-    }
-  }
-
-  function scanHistorySegment(seg, lowerSeg, candidates, parts) {
-    var pos = 0;
-    while (pos < seg.length) {
-      var hit = null;
-      for (var i = 0; i < candidates.length; i++) {
-        var c = candidates[i];
-        var hay = c.isAt ? lowerSeg : seg;
-        var at = hay.indexOf(c.lower, pos);
-        while (at !== -1) {
-          if (validBoundary(seg, at, at + c.len, c.isAt)) {
-            if (!hit || at < hit.at || (at === hit.at && c.len > hit.cand.len)) {
-              hit = { at: at, cand: c };
-            }
-            break;
-          }
-          at = hay.indexOf(c.lower, at + 1);
-        }
-      }
-      if (!hit) {
-        pushText(parts, seg.slice(pos));
-        break;
-      }
-      if (hit.at > pos) pushText(parts, seg.slice(pos, hit.at));
-      var matched = seg.slice(hit.at, hit.at + hit.cand.len);
-      parts.push({ type: 'person', text: matched, person: hit.cand.person });
-      pos = hit.at + hit.cand.len;
-    }
-  }
-
-  function historyTextParts(text, people) {
-    var src = String(text || '');
-    if (!src) return [];
-    var candidates = historyCandidates(people);
-    if (!candidates.length) return [{ type: 'text', text: src }];
-    var nameSet = new Set();
-    var handleSet = new Set();
-    candidates.forEach(function (c) {
-      if (c.isAt) handleSet.add(c.lower.slice(1));
-      else nameSet.add(c.token);
-    });
-    var parts = [];
-    var cursor = 0;
-    PROTECTED_SPAN_RX.lastIndex = 0;
-    var m;
-    while ((m = PROTECTED_SPAN_RX.exec(src)) !== null) {
-      if (!isProtectedSpan(m[0], src, m.index, nameSet, handleSet)) continue;
-      if (m.index > cursor) {
-        var plain = src.slice(cursor, m.index);
-        scanHistorySegment(plain, plain.toLowerCase(), candidates, parts);
-      }
-      pushText(parts, m[0]);
-      cursor = PROTECTED_SPAN_RX.lastIndex;
-    }
-    if (cursor < src.length) {
-      var tail = src.slice(cursor);
-      scanHistorySegment(tail, tail.toLowerCase(), candidates, parts);
-    }
-    return parts;
-  }
-
   // --- Senate servers ----------------------------------------------------------
-
-  function serverHay(n) {
-    return [n.name, n.slug, n.city, n.region, n.provider, n.address, n.host_ref, n.purpose, n.kind]
-      .filter(Boolean).join(' ').toLowerCase();
-  }
-
-  function filterServers(list, opts) {
-    var o = opts || {};
-    var words = String(o.text || '').toLowerCase().split(/\s+/).filter(Boolean);
-    var status = o.status && o.status !== 'all' ? o.status : null;
-    return (list || []).filter(function (n) {
-      if (status && n.status !== status) return false;
-      var hay = serverHay(n);
-      return words.every(function (w) { return hay.indexOf(w) !== -1; });
-    }).slice().sort(function (a, b) {
-      return SERVER_STATUSES.indexOf(a.status) - SERVER_STATUSES.indexOf(b.status)
-        || String(a.name || a.slug).localeCompare(String(b.name || b.slug)) || a.id - b.id;
-    });
-  }
-
-  function serverCounts(list) {
-    var c = { total: 0 };
-    SERVER_STATUSES.forEach(function (s) { c[s] = 0; });
-    (list || []).forEach(function (n) { c.total += 1; if (c[n.status] != null) c[n.status] += 1; });
-    return c;
-  }
-
-  function numberOrNull(v) {
-    if (v === '' || v == null) return null;
-    var n = Number(v);
-    return isFinite(n) ? n : NaN;
-  }
-
-  // Client-side checks that match registry._clean_server: { field: message }.
-  function serverErrors(form) {
-    var f = form || {};
-    var e = {};
-    var slug = String(f.slug || '').trim().toLowerCase();
-    if (!slug) e.slug = 'Enter a slug.';
-    else if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(slug)) e.slug = 'Use lowercase letters, digits, - or _ (start with a letter or digit).';
-    if (!String(f.name || '').trim()) e.name = 'Enter a name.';
-    if (f.kind && SERVER_KINDS.indexOf(f.kind) === -1) e.kind = 'Choose a kind.';
-    if (f.status && SERVER_STATUSES.indexOf(f.status) === -1) e.status = 'Choose a status.';
-    var lat = numberOrNull(f.lat);
-    var lon = numberOrNull(f.lon);
-    if (lat !== null && (isNaN(lat) || Math.abs(lat) > 90)) e.lat = 'Latitude runs from -90 to 90.';
-    if (lon !== null && (isNaN(lon) || Math.abs(lon) > 180)) e.lon = 'Longitude runs from -180 to 180.';
-    if ((lat === null) !== (lon === null) && !e.lat && !e.lon) e[lat === null ? 'lat' : 'lon'] = 'Enter both latitude and longitude, or neither.';
-    return e;
-  }
 
   function teamDmsWith(convs, agentId) {
     return (convs || []).filter(function (c) {
@@ -1899,15 +1557,9 @@
       .sort(function (a, b) { return b.created_at - a.created_at || a.item_type.localeCompare(b.item_type) || a.item_id - b.item_id; });
   }
 
-  var ROSTER_ORDER_MAX = 500;
   function sanitizeRosterOrder(raw) {
     var fn = root.LyraStore && root.LyraStore.sanitizeRosterOrder;
     return fn ? fn(raw) : { version: 1, agents: [], hosts: [], providers: [], pools: {} };
-  }
-  function hasCustomRosterOrder(o) {
-    var pools = (o = o || {}).pools || {};
-    return !!(o.agents?.length || o.hosts?.length || o.providers?.length
-      || Object.values(pools).some(function (a) { return a && a.length; }));
   }
   function isSameRosterOrder(a, b) { return JSON.stringify(sanitizeRosterOrder(a)) === JSON.stringify(sanitizeRosterOrder(b)); }
   function cmpName(a, b) { return a.toLowerCase().localeCompare(b.toLowerCase()) || a.localeCompare(b); }
@@ -1933,21 +1585,6 @@
         return ra !== rb ? ra - rb : ((fallbackCmp && fallbackCmp(a.item, b.item)) || (a.idx - b.idx));
       }).map(function (e) { return e.item; });
   }
-  function commitRosterMove(customKeys, presentOrderedKeys, movedKey, targetKey, place, cap) {
-    var limit = cap > 0 ? cap : ROSTER_ORDER_MAX, list = [], seen = new Set();
-    var push = function (k) {
-      if (k != null && list.length < limit && !seen.has(String(k))) { seen.add(String(k)); list.push(k); }
-    };
-    (customKeys || []).forEach(push);
-    (presentOrderedKeys || []).forEach(push);
-    var mStr = String(movedKey), tStr = String(targetKey);
-    var find = function (s) { return list.findIndex(function (x) { return String(x) === s; }); };
-    var mi = find(mStr);
-    if (mi === -1 || mStr === tStr || find(tStr) === -1) return list;
-    var moved = list.splice(mi, 1)[0], ti = find(tStr);
-    if (ti !== -1) list.splice(place === 'after' ? ti + 1 : ti, 0, moved);
-    return list;
-  }
 
   var LyraBoard = {
     shortTime: shortTime,
@@ -1963,14 +1600,9 @@
     keyboardOpen: keyboardOpen,
     viewportState: viewportState,
     keyboardFit: keyboardFit,
-    ROLE_TIERS: ROLE_TIERS,
-    textLength: textLength,
     roleTag: roleTag,
-    tierLabel: tierLabel,
     isAgentGuestAudit: agAudit,
     isTeam: isTeam,
-    senatorRoster: senatorRoster,
-    senatorCandidates: senatorCandidates,
     readOnlyNote: readOnlyNote,
     MODEL_PENDING: MODEL_PENDING,
     modelCatalog: modelCatalog,
@@ -1982,8 +1614,6 @@
     modelStatus: modelStatus,
     modelPending: modelPending,
     modelRequest: modelRequest,
-    AVATAR_UPLOAD: AVATAR_UPLOAD,
-    avatarFileProblem: avatarFileProblem,
     refreshPeople: refreshPeople,
     cacheEntry: cacheEntry,
     lruGet: lruGet,
@@ -2005,17 +1635,8 @@
     tabAction: tabAction,
     unreadQuickList: unreadQuickList,
     unreadRowLabel: unreadRowLabel,
-    QUICK_EMOJIS: QUICK_EMOJIS,
-    historyKindLabel: historyKindLabel,
-    timeline: timeline,
-    historyButton: historyButton,
     currentWork: currentWork,
-    entryPeople: entryPeople,
-    peopleNames: peopleNames,
-    activeWorker: activeWorker,
-    handoffLine: handoffLine,
-    mergeHistoryPeople: mergeHistoryPeople,
-    historyTextParts: historyTextParts,
+    QUICK_EMOJIS: QUICK_EMOJIS,
     reactionPills: reactionPills,
     hasReacted: hasReacted,
     toggledReactions: toggledReactions,
@@ -2039,7 +1660,6 @@
     SERVER_STATUSES: SERVER_STATUSES.slice(),
     SERVER_KINDS: SERVER_KINDS.slice(),
     isGroup: isGroup,
-    isHumanDm: isHumanDm,
     humanDmPeer: humanDmPeer,
     groupContext: groupContext,
     extractMentions: extractMentions,
@@ -2047,17 +1667,12 @@
     mentionCandidates: mentionCandidates,
     agentLoad: agentLoad,
     compareAgentLoad: compareAgentLoad,
-    sortByLoad: sortByLoad,
     applyMention: applyMention,
     groupRoute: groupRoute,
     deliveryBadges: deliveryBadges,
     plainExcerpt: plainExcerpt,
     canAnswerQuestions: canAnswerQuestions,
     firstQuestionReply: firstQuestionReply,
-    questionsAnswered: questionsAnswered,
-    filterServers: filterServers,
-    serverCounts: serverCounts,
-    serverErrors: serverErrors,
     isLocalPool: isLocalPool,
     providerPoolCountText: providerPoolCountText,
     isShortWindow: isShortWindow,
@@ -2082,14 +1697,12 @@
     questionNotifyContent: questionNotifyContent,
     canManageHooks: (role) => ['admin', 'owner', 'consul'].includes(role),
     nextNeedsKey: nextNeedsKey,
-    newQuestionItems: newQuestionItems,
     paginate: paginate,
     pageForIndex: pageForIndex,
     pageRangeText: pageRangeText,
     buildListPager: buildListPager,
     restoreListPagerFocus: restoreListPagerFocus,
     syncListPager: syncListPager,
-    pagerSlots: pagerSlots,
     convGroups: convGroups,
     projectTree: projectTree,
     preserveScroll: preserveScroll,
@@ -2105,15 +1718,12 @@
     growTextarea: growTextarea,
     attachmentLimit: attachmentLimit,
     mbLabel: mbLabel,
-    ROSTER_ORDER_MAX: ROSTER_ORDER_MAX,
     sanitizeRosterOrder: sanitizeRosterOrder,
-    hasCustomRosterOrder: hasCustomRosterOrder,
     isSameRosterOrder: isSameRosterOrder,
     compareAgentFallback: compareAgentFallback,
     compareHostFallback: compareHostFallback,
     comparePoolFallback: comparePoolFallback,
     sortWithOrder: sortWithOrder,
-    commitRosterMove: commitRosterMove,
     _hoverPaging: false,
   };
   root.LyraBoard = LyraBoard;

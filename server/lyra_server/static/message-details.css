@@ -1,0 +1,27 @@
+/* Lyra message-details.css: the Delivery details dialog (message-details.js). Out of app.css since Task #478. */
+.lifecycle-body { display: grid; gap: .9rem; font-size: .86rem; }
+.lc-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 0; }
+.lc-steps li { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: .55rem; align-items: baseline; padding: .25rem 0;
+  position: relative; }
+.lc-steps li::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); transform: translateY(1px); }
+.lc-steps li.is-missing::before { background: transparent; border: 1.5px solid var(--line-strong); }
+.lc-steps li.is-missing { color: var(--muted); }
+.lc-steps time { color: var(--muted); font-variant-numeric: tabular-nums; font-size: .8rem; }
+.dur { display: grid; gap: .35rem; }
+.dur-row { display: grid; grid-template-columns: 9.5rem minmax(0, 1fr) 5rem; gap: .6rem; align-items: center; font-size: .82rem; }
+.dur-row .track { height: 6px; border-radius: 3px; }
+.dur-row .val { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+.dur-row.is-total { font-weight: 650; }
+.dur-row.is-total .val { color: var(--text); }
+.attempts { width: 100%; border-collapse: collapse; font-size: .8rem; }
+.attempts th, .attempts td { text-align: left; padding: .3rem .4rem; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.attempts th { color: var(--muted); font-weight: 600; }
+.lc-usage, .lc-u-row { display: grid; gap: .45rem; }
+.lc-u-row { gap: .2rem; padding: .45rem .6rem; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+.lc-u-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: .25rem .6rem; font-size: .82rem; }
+.lc-u-who, .lc-u-brk { min-width: 0; overflow-wrap: anywhere; }
+.lc-u-tot { font-weight: 600; color: var(--text); }
+.lc-u-brk { font-size: .76rem; }
+@media (max-width: 959px) {
+  .dur-row { grid-template-columns: 7.5rem minmax(0, 1fr) 4.2rem; }
+}

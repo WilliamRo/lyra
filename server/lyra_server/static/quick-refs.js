@@ -117,7 +117,7 @@
         S.conv.id, { triggerEl: ta }) },
     { name: 'task', icon: 'task', takes: true, when: () => !!project(),
       text: (more) => (more ? `New task: ${more}` : `New task in ${project().name}`),
-      run: (more) => { openTaskDialog(project(), null); fill('tf-title', more); } },
+      run: (more) => openTaskDialog(project(), null, { title: more }) },     // the editor may still be loading
     { name: 'compact', icon: 'shrink', when: () => agent()?.status === 'admitted' && agent().presence?.capabilities?.compact === true,
       text: () => `Compact ${agent().display_name}'s context`, note: () => PENDING[agent().compact?.status] || used(agent()),
       run: () => compact(agent()) },

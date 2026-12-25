@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **A smaller first load (Task #478, static only, no schema change).** The files the first paint waits for are 328,074 B
+  (gzip-6), 29,965 B less than before; the budget stays 358,400 B. Taken out: the menus of messages, attachments, chat
+  rows, unread chats and tasks (`chat-menus.js`), the Delivery details dialog with tokens and cost (`message-details.js`
+  and `.css`), the open part of an agent's row (`agent-details.js`), the shell of the task and project editors
+  (`editor-shell.js`), board rules only lazy panels use (`board-extra.js`) and the styled dropdown (`select.js`). They
+  load at idle, so a click finds them ready. An earlier click waits for its file, and its menu opens only if nothing
+  newer happened. An agent's row that was left open still has its details in the first paint. In `lazy.js` a bundle can
+  name shared files with `needs`: they download side by side with its own files and run first, and such a bundle does not
+  wait for a stuck script of another one. `lifecycle.js` stays in the first load, because it draws the live status and
+  the receipts under messages.
 - **External attachment storage over WebDAV (Task #465 step 2, schema 71, server and board).** One optional WebDAV storage
   per Lyra server, released switched off until the Owner tests and saves a connection in Senate. Sent large `.bin` files
   over the threshold (10 MB default) are split into 64 MiB parts with 1 MiB SHA-256 block hashes, verified in full, and

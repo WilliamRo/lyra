@@ -1,5 +1,36 @@
-// Profile, project avatar and machine alias editors. Shared board updates stay eager.
+// Profile, project avatar and machine alias editors, with the board updates that follow a saved avatar or name.
 'use strict';
+
+// A project's avatar changed here (Task #24): Projects, the Conversations list, an open project chat's header
+// and an open Edit project dialog follow at once; the project event's board reload confirms it.
+function applyProjectUpdate(id, fields) {
+  const p = projectById(id);
+  if (p) Object.assign(p, fields);
+  window.refreshProjectAvatar?.(id, fields);
+  renderProjects();
+  renderConvList();
+  if (S.conv && B.isGroup(S.conv)) renderThreadHeader();
+}
+
+// One person changed (a save here, or a principal event): every place that shows them follows at once:
+// the sidebar card, conversation rows, the open thread's header, and messages already on screen.
+function applyPersonUpdate(id, fields) {
+  if (id === S.me?.principal_id) {
+    const profile = isGuest() ? S.board?.viewer : S.board?.owner;
+    if (profile) Object.assign(profile, fields);
+    Object.assign(S.me, fields);
+    renderIdentityChip();
+  }
+  const guestFace = S.board?.guest_faces?.find(p => p.id === id);
+  if (guestFace) Object.assign(guestFace, fields);
+  const a = agentById(id);
+  if (a) Object.assign(a, fields);
+  const hp = TH.people.find((p) => p && p.id === id);
+  if (hp) Object.assign(hp, fields);
+  const listed = (S.people || []).find((p) => p && p.id === id);
+  if (listed) Object.assign(listed, fields);
+  applyPrincipals(true);
+}
 
 function resetAvatarEditor() {
   editingHost = null;

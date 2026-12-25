@@ -6,22 +6,25 @@
 
   /* LYRA_ASSET_VERSIONS_START */
   var VERSIONS = {
+    "agent-details.js": "c62a14d8",
     "agent-memory.css": "77fedcaa",
     "agent-memory.js": "268cc770",
     "agent-menu.js": "f8aaed63",
     "alert-dialog.js": "c75b420f",
-    "app.css": "815e0985",
-    "app.js": "3f01aa1f",
+    "app.css": "e615e61a",
+    "app.js": "f459d110",
     "atrium.css": "3934216e",
     "atrium.js": "83f329ea",
     "attachments.css": "9bc84b56",
     "attachments.js": "32ac1beb",
     "avatar-editor.css": "5cc263a4",
-    "avatar-editor.js": "ef68adc3",
+    "avatar-editor.js": "eec6b7fe",
     "avatar.css": "dc1b801d",
     "avatar.js": "90051284",
-    "board.js": "1e0dca2e",
+    "board-extra.js": "62212d0b",
+    "board.js": "6918299c",
     "brand.js": "0d5aad1f",
+    "chat-menus.js": "cce4d327",
     "chat-swipe.css": "6602cd56",
     "chat-swipe.js": "617f176b",
     "comments.css": "ee95ff5e",
@@ -29,6 +32,7 @@
     "compact-runs.css": "a67be6d6",
     "compact-runs.js": "a7a1b48d",
     "connect-prompt.js": "e7f5d4d7",
+    "editor-shell.js": "3bb73596",
     "favicon.svg": "8fdc0856",
     "favorites.css": "cdc71db9",
     "favorites.js": "8600de6c",
@@ -53,11 +57,13 @@
     "members.js": "429ac23e",
     "memory-citations.js": "1d7ceb65",
     "memory-notebook.js": "03ec737c",
+    "message-details.css": "fbe3ace6",
+    "message-details.js": "355b6cbe",
     "pins.js": "905629df",
-    "projects-ui.js": "289b8b3a",
+    "projects-ui.js": "4425a1f7",
     "quick-choices.css": "028eb126",
     "quick-choices.js": "c9907fe9",
-    "quick-refs.js": "2b7fc0d0",
+    "quick-refs.js": "bc8098f7",
     "quick-switcher.css": "39e1c3e2",
     "quick-switcher.js": "d44abcb0",
     "reaction-picker.css": "eec6688e",
@@ -107,7 +113,35 @@
   };
   /* LYRA_ASSET_VERSIONS_END */
 
+  // needs: shared files (board-extra.js, select.js, editor-shell.js), loaded once. The bundle's own js downloads side by
+  // side with them but runs only when all of them have run, so it never starts without one (Task #478).
+  // The scripts of a bundle with needs, which may be [], run as soon as their own order allows. All other scripts run in the
+  // order in which they were added to the page, so one that is stuck holds back the ones after it.
   var BUNDLES = {
+    'chat-menus': {
+      css: [],
+      needs: [],
+      js: ['chat-menus.js'],
+      check: function () { return !!root.LyraChatMenus; },
+    },
+    'message-details': {
+      css: ['message-details.css'],
+      needs: [],
+      js: ['message-details.js'],
+      check: function () { return !!root.LyraMessageDetails && loadedCss['message-details.css']; },
+    },
+    'agent-details': {
+      css: [],
+      needs: ['select.js'],
+      js: ['agent-details.js'],
+      check: function () { return !!root.LyraAgentDetails; },
+    },
+    'editor-shell': {
+      css: [],
+      needs: ['select.js'],
+      js: ['editor-shell.js'],
+      check: function () { return typeof root.openEditor === 'function'; },
+    },
     'attachments': {
       css: ['attachments.css'],
       js: ['attachments.js'],
@@ -120,11 +154,13 @@
     },
     'projects-ui': {
       css: [],
+      needs: ['board-extra.js', 'select.js', 'editor-shell.js'],
       js: ['projects-ui.js'],
       check: function () { return typeof root.paintProjects === 'function'; },
     },
     'avatar-editor': {
       css: ['avatar-editor.css'],
+      needs: ['board-extra.js', 'select.js'],
       js: ['avatar-editor.js'],
       check: function () { return typeof root.startAvatarDialog === 'function'; },
     },
@@ -135,6 +171,7 @@
     },
     'signin-prompt': {
       css: [],
+      needs: [],
       js: ['signin-prompt.js'],
       check: function () { return typeof root.showLoginState === 'function'; },
     },
@@ -145,11 +182,13 @@
     },
     'hooks-admin': {
       css: ['hooks-admin.css'],
+      needs: ['select.js'],
       js: ['hooks-admin.js'],
       check: function () { return !!root.LyraHooksAdmin; },
     },
     'guest-admin': {
       css: ['guest.css'],
+      needs: ['select.js'],
       js: ['scroll-spy.js', 'guest-admin.js'],
       check: function () { return !!root.LyraGuestAdmin; },
     },
@@ -190,6 +229,7 @@
     },
     'task-timeline': {
       css: ['task-timeline.css'],
+      needs: ['board-extra.js'],
       js: ['task-timeline.js', 'task-history.js'],
       check: function () { return !!root.LyraTaskTimeline && typeof root.renderTaskHistory === 'function'; },
     },
@@ -205,16 +245,19 @@
     },
     'task-load': {
       css: ['members.css'],
+      needs: ['board-extra.js', 'select.js', 'editor-shell.js'],
       js: ['task-load.js', 'members.js'],
       check: function () { return typeof root.mountTaskAssignment === 'function' && typeof root.initMemberDrawer === 'function'; },
     },
     'task-watchdog': {
       css: ['task-watchdog.css'],
+      needs: ['select.js'],
       js: ['task-watchdog.js'],
       check: function () { return !!root.LyraTaskWatchdog; },
     },
     'members': {
       css: ['members.css'],
+      needs: ['board-extra.js', 'select.js', 'editor-shell.js'],
       js: ['task-load.js', 'members.js'],
       check: function () { return typeof root.initMemberDrawer === 'function' && typeof root.mountTaskAssignment === 'function'; },
     },
@@ -230,6 +273,7 @@
     },
     'widgets': {
       css: ['widgets.css'],
+      needs: ['select.js'],
       js: ['widgets.js'],
       check: function () { return !!root.LyraWidgets; },
     },
@@ -280,11 +324,13 @@
     },
     'senate': {
       css: ['senate.css', 'spend.css'],
+      needs: ['board-extra.js', 'select.js'],
       js: ['scroll-spy.js', 'senate-panel.js', 'senate.js', 'spend.js'],
       check: function () { return !!root.LyraSenate; },
     },
     'roster-reorder': {
       css: [],
+      needs: ['board-extra.js'],
       js: ['roster-reorder.js'],
       check: function () { return !!root.LyraRosterReorder; },
     },
@@ -305,6 +351,7 @@
     },
     'widget-editor': {
       css: [],
+      needs: ['select.js'],
       js: ['widget-editor.js'],
       check: function () { return !!root.LyraWidgetEditor; },
     },
@@ -325,7 +372,7 @@
     },
   };
 
-  var IDLE_PREFETCH = ['members', 'imgpop', 'comments', 'memory-citations', 'pins', 'roster-reorder', 'viewport-zoom', 'work-pop', 'quick-switcher'];
+  var IDLE_PREFETCH = ['chat-menus', 'members', 'imgpop', 'comments', 'memory-citations', 'pins', 'roster-reorder', 'viewport-zoom', 'work-pop', 'quick-switcher', 'message-details', 'agent-details'];
 
   var CSS_ORDER = [
     'vendor/katex/katex.min.css',
@@ -335,7 +382,7 @@
     'lifecycle.css',
     'work-pop.css',
     'reactions.css',
-    'app.css', 'attachments.css',
+    'app.css', 'message-details.css', 'attachments.css',
     'favorites.css',
     'avatar-editor.css',
     'quick-switcher.css',
@@ -598,7 +645,7 @@
     return inflightCss[rel];
   }
 
-  function loadScript(rel, doc, opts) {
+  function loadScript(rel, doc, opts, free) {
     var d = doc || root.document;
     var url = assetUrl(rel);
     if (loadedJs[rel]) return Promise.resolve(url);
@@ -612,7 +659,7 @@
     inflightJs[rel] = new Promise(function (resolve, reject) {
       var script = d.createElement('script');
       script.src = url;
-      script.async = rel === 'signin-prompt.js';
+      script.async = !!free;
       script.dataset.lyraLazyManaged = '1';
       script.addEventListener('load', function () {
         script.dataset.lyraLazyLoaded = '1';
@@ -631,6 +678,15 @@
       d.head.appendChild(script);
     });
     return inflightJs[rel];
+  }
+
+  function preloadScript(rel, doc) {
+    if (!doc || !doc.head || loadedJs[rel] || inflightJs[rel]) return;
+    var link = doc.createElement('link');
+    link.rel = 'preload';
+    link.as = 'script';
+    link.href = assetUrl(rel);
+    doc.head.appendChild(link);
   }
 
   function load(name, opts) {
@@ -654,10 +710,15 @@
       tasks.push(loadStyle(bundle.css[i], doc, opts));
     }
     if (!alreadyReady && bundle.js.length) {
-      var jsChain = loadScript(bundle.js[0], doc, opts);
-      for (var j = 1; j < bundle.js.length; j++) {
+      var free = !!bundle.needs;
+      var needs = (bundle.needs || []).filter(function (rel) { return !loadedJs[rel]; });
+      if (needs.length) bundle.js.forEach(function (rel) { preloadScript(rel, doc); });
+      var jsChain = needs.length
+        ? Promise.all(needs.map(function (rel) { return loadScript(rel, doc, opts, free); }))
+        : loadScript(bundle.js[0], doc, opts, free);
+      for (var j = needs.length ? 0 : 1; j < bundle.js.length; j++) {
         (function (rel) {
-          jsChain = jsChain.then(function () { return loadScript(rel, doc, opts); });
+          jsChain = jsChain.then(function () { return loadScript(rel, doc, opts, free); });
         })(bundle.js[j]);
       }
       tasks.push(jsChain);

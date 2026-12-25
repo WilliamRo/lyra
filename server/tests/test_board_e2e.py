@@ -1363,10 +1363,11 @@ class WiredBoardTests(unittest.TestCase):
           c.eval("__qa.tab('agents');")
           other_id = self.board.agents['kimi'].pid
           c.eval(f"""document.querySelector('.agent[data-agent-id="{other_id}"] .agent-main[aria-expanded="false"]')?.click()""")
-          self.assertTrue(c.eval(f"""(() => {{ const other = document.querySelector('.agent[data-agent-id="{other_id}"]');
+          # An agent's details may still be loading when the row opens (Task #478).
+          c.wait_for(f"""(() => {{ const other = document.querySelector('.agent[data-agent-id="{other_id}"]');
             const ctl = other.querySelector('.context-ctl');
             return !!ctl && !ctl.querySelector('[data-act="compact"]')
-              && ctl.textContent.includes('Compaction unavailable on this runtime.'); }})()"""))
+              && ctl.textContent.includes('Compaction unavailable on this runtime.'); }})()""")
           c.eval(f"""document.querySelector('.agent[data-agent-id="{a.pid}"] .agent-main[aria-expanded="false"]')?.click();
             if (document.getElementById('themeToggle').getAttribute('aria-checked') !== '{str(theme == 'dark').lower()}')
               document.getElementById('themeToggle').click();

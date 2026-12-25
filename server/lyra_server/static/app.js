@@ -658,12 +658,16 @@ function scheduleIdlePrefetch() {
   if (!MOD.lazy || MOD.lazy.isSkewed() || MOD.lazy.isSaveData()) return;
   const run = () => {
     if (MOD.lazy.isSkewed() || MOD.lazy.isSaveData()) return;
+    MOD.lazy.load('chat-menus').catch(() => {});
     ensureMembers().catch(() => {});
     ensureImgPop().catch(() => {});
     ensureComments().catch(() => {});
     ensurePins().catch(() => {});
     MOD.lazy.load('quick-switcher').catch(() => {});
-    if (!isGuest()) ensureMemoryCitations().catch(() => {});
+    if (isGuest()) return;
+    ensureMemoryCitations().catch(() => {});
+    MOD.lazy.load('message-details').catch(() => {});
+    MOD.lazy.load('agent-details').catch(() => {});
   };
   if (typeof window.requestIdleCallback === 'function') {
     window.requestIdleCallback(run, { timeout: 2500 });
@@ -965,16 +969,7 @@ function taskStatusLabel(t) { return stateLabel(taskStatesFor(t), t?.status || '
 function defaultThreadStatusFor(t) {
   return t && (t.status === 'done' || t.status === 'cancelled') ? 'closed' : 'open';
 }
-function taskHasActiveWork(task, convId = task?.conversation_id) {
-  const activeStatus = !!(task && ['in_progress', 'in_review', 'blocked'].includes(task.status));
-  const handoff = !!(task && (task.active_worker || task.active_worker_principal_id));
-  const c = convId != null ? { id: convId, kind: 'task' } : null;
-  const liveReply = !!(task?.now?.length || (c && threadAnsweringForConv(c, null, task)));
-  const wd = task?.watchdog;
-  const watchdog = !!(wd && (wd.enabled || wd.state === 'nudged' || wd.state === 'tripped'));
-  return { any: activeStatus || handoff || liveReply || watchdog, activeStatus,
-    blocked: task?.status === 'blocked', handoff, liveReply, watchdog };
-}
+
 const CONV_LIST = MOD.store?.CONV_LIST || { min: 240, max: 440, initial: 290 };
 const PROJ_LIST = MOD.store?.PROJ_LIST || { min: 240, max: 440, initial: 300 };
 const SIDEBAR = MOD.store ? MOD.store.SIDEBAR : { min: 280, max: 560, initial: 360 };
@@ -1074,7 +1069,6 @@ function freshWindow(gen) {
 }
 S.win = freshWindow(0);
 const JUMP_MS = 1800;                 // the highlight pulse on a message reached by a jump
-const TASK_JUMP_MS = 2000;
 
 // =============================================================================
 // DOM helpers
@@ -1276,13 +1270,6 @@ function fullTime(ts) {
   return ts ? new Intl.DateTimeFormat([], { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(ts * 1000)) : '';
 }
 
-function preciseTime(ts) {
-  if (!ts) return '';
-  const d = new Date(ts * 1000);
-  const t = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(d);
-  return `${t}.${String(d.getMilliseconds()).padStart(3, '0')}`;
-}
-
 function fmtNum(n, digits) {
   return new Intl.NumberFormat([], { maximumFractionDigits: digits == null ? 0 : digits }).format(n);
 }
@@ -1298,14 +1285,6 @@ function fmtBytes(n) {
   let v = Number(n); let i = 0;
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
   return `${fmtNum(v, v < 10 && i ? 1 : 0)} ${units[i]}`;
-}
-
-function fmtMs(ms) {
-  if (ms == null) return 'n/a';
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  const s = ms / 1000;
-  if (s < 60) return `${fmtNum(s, 1)} s`;
-  return `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
 }
 
 function isTyping(el) {
@@ -1391,17 +1370,6 @@ function projectFace(p) {
 function projectAvatar(p, size, opts) {
   return avatar(projectFace(p), size, Object.assign({}, opts || {}, { shape: 'square' }));
 }
-
-// A task's latest activity: its own last change (status, fields), its newest timeline line, or the newest message in
-// its task chat, whichever is latest. The board has all three, so no server change is needed (Task #33). A new
-// message's SSE event refreshes the board and the conversations together, so Projects re-sorts on its own.
-function taskActivity(t, convs = S.convs) {
-  const c = t.conversation_id != null ? (convs || []).find((x) => x.id === t.conversation_id) : null;
-  return Math.max(t.updated_at || 0, (t.current_work && t.current_work.created_at) || 0,
-    (c && c.last && c.last.created_at) || 0, t.created_at || 0);
-}
-
-function byTaskActivity(a, b, convs = S.convs) { return taskActivity(b, convs) - taskActivity(a, convs) || b.id - a.id; }
 
 function projectById(id) {
   return ((S.board && S.board.projects) || []).find((p) => p.id === id) || null;
@@ -1568,12 +1536,12 @@ function showLogin(ended = false, error) {
   window.closeProjectGuests?.(false);
   document.querySelectorAll('select').forEach((sel) => sel.dispatchEvent(new Event('lyra-select-dismiss', { bubbles: true })));
   cancelPendingEditor();
-  resetEditorShell(false);
-  resetEditorShell(true);
+  window.resetEditorShell?.(false);                  // editor-shell.js: until it loads, the forms hold nothing
+  window.resetEditorShell?.(true);
   window.resetProjectDialog?.(true);
   window.resetTaskDialog?.();
   closeThreadSearch(false, true);
-  cancelDetails();
+  window.LyraMessageDetails?.cancel();
   if (typeof clearMemberSettings === 'function') clearMemberSettings();
   if (typeof memberDrawer !== 'undefined') memberDrawer = null;
   if (S.me) { clearQuestionDrafts(); clearWidgetEditorDrafts(S.me.principal_id); }
@@ -1755,7 +1723,9 @@ async function boot(fromSignin = false) {
   const seq = loginAttempt;
   let snapshot;
   try {
-    const savedConv = location.pathname === '/guest' ? null : ownerStore?.view.load().selectedConvId;
+    const savedView = location.pathname === '/guest' ? null : ownerStore?.view.load();
+    const savedConv = savedView?.selectedConvId;
+    if (savedView?.expandedAgentIds.length) MOD.lazy?.load('agent-details').catch(() => {});
     const savedTabIds = location.pathname === '/guest' || !ownerChatTabs ? []
       : ownerChatTabs.list()
           .filter((t) => t && t.type === 'conv' && t.id != null && (savedConv == null || Number(t.id) !== Number(savedConv)))
@@ -3964,22 +3934,6 @@ function workHint(w) {
     : `Open message #${w.message_id}`;
 }
 
-function workLink(a) {
-  const w = a.current_work;
-  if (!w) return null;
-  if (w.kind === 'task' && w.task) {
-    return h('button', { type: 'button', class: 'work-link', 'data-tip': workHint(w), onclick: () => goToWork(a.current_work) },
-    w.project ? h('span', { class: 'muted', text: w.project.name + ' › ' }) : null,
-    h('span', { text: `#${w.task.id} ${w.task.title}` }));
-  }
-  if (w.kind === 'project') {
-    return h('button', { type: 'button', class: 'work-link', 'data-tip': workHint(w), onclick: () => goToWork(a.current_work) },
-      `${w.project ? w.project.name : 'Project'} chat`);
-  }
-  return h('button', { type: 'button', class: 'work-link', 'data-tip': workHint(w), onclick: () => goToWork(a.current_work) },
-  `Replying to ${w.from ? w.from.display_name : 'a message'}`, h('span', { class: 'muted tnum', text: ` #${w.message_id}` }));
-}
-
 // "Task #12" in a message (Task #28 / #141): tooltip shows the full task title; left-click opens the
 // task chat (falling back to Projects if unavailable), and middle-click opens the task in Projects.
 function taskChipInfo(taskId) {
@@ -4558,9 +4512,6 @@ function convWithAgent(id) {
   return S.convs.find((c) => c.kind === 'owner_agent' && c.members.some((m) => m.id === id)) || null;
 }
 
-function supportsImages(agent) { return !!(agent && agent.presence && agent.presence.capabilities &&
-  agent.presence.capabilities.images === true); }
-
 function pct(n) { return Math.max(0, Math.min(100, Number(n) || 0)); }
 
 function fillClass(usedPct) { return usedPct >= 90 ? 'bad' : usedPct >= 70 ? 'warn' : ''; }
@@ -4732,185 +4683,6 @@ function agentRow(fresh) {
   return wrap;
 }
 
-function rowAdder(dl) {
-  return (k, v, cls) => dl.append(h('dt', { class: cls || null, text: k }), h('dd', { class: cls || null }, v));
-}
-
-function agentDetails(a, id) {
-  const p = a.presence || {};
-  const mcp = p.connector === 'mcp';
-  const st = p.status || {};
-  const kv = h('dl', { class: 'kv' });
-  const add = rowAdder(kv);
-  const role = roleName(a);
-  if (role) add('Role', role);
-  const away = !p.online || p.effective_status === 'offline' || p.effective_status === 'stale';
-  if (mcp) add('Status', [statusPill(a), h('span', { class: 'muted' }, p.last_activity_at
-    ? [' · Last MCP call ', agoNode(p.last_activity_at)] : ' · No MCP calls yet')]);
-  else add('Status', [statusPill(a), p.effective_since ? h('span', { class: 'muted' }, ' since ', agoNode(p.effective_since)) : null,
-    away && p.last_checkin_at ? h('span', { class: 'muted' }, ' · last check-in ', agoNode(p.last_checkin_at)) : null]);
-  const link = workLink(a);
-  if (link) add(a.current_work.kind === 'reply' ? 'Replying' : 'Working on', link);
-  if (p.effective_status === 'stale') {
-    const quiet = p.effective_since && S.board && S.board.settings ? p.effective_since - S.board.settings.progress_stale_sec : null;
-    add('Progress', h('span', { class: 'muted' }, quiet ? ['no progress update since ', agoNode(quiet)] : 'no recent progress update'));
-  }
-  // Problems only: a detached stream promotes its plumbing rows, in the warning tone.
-  const detached = p.effective_status === 'detached' || st.attached === false;
-  if (!mcp && detached) {
-    add('Stream', 'not attached', 'is-warn');
-    add('Consumer', consumerNode(a), 'is-warn');
-    add('Wake', wakeNode(a.control), 'is-warn');
-  }
-  add(mcp ? 'Client' : 'Host', [mcp ? mcpLabel(p) : p.host ? hostName(p.host) : 'unknown',
-    h('span', { class: 'muted', text: ' · @' + a.handle })]);
-  const pl = a.pool ? (S.board.pools || []).find((x) => x.id === a.pool.id) : null;
-  if (!mcp && pl && isLocalPool(pl)) {
-    const li = pl.local_info || {};
-    const lm = [localModelText(li), [li.engine, formatContextTokens(li.context_tokens)].filter(Boolean).join(' · ')].filter(Boolean).join(' · ');
-    if (lm) add('Local model', lm);
-    const spd = localSpeedNode(li);
-    const hw = localHardwareText(li);
-    if (spd || hw) {
-      add('Speed', [
-        ...(Array.isArray(spd) ? spd : spd ? [spd] : []),
-        spd && hw ? ' · ' : null,
-        hw ? h('span', { class: 'tnum', text: hw }) : null,
-      ]);
-    }
-  }
-  if (a.spend) add('Billing', h('button', { type: 'button', class: 'work-link', 'data-act': 'spend', 'data-focus': 'spend-' + a.id, text: a.spend.text,
-    onclick: (ev) => openSpend({ pool: pl?.id, agent: a.id }, ev.currentTarget) }));
-  else if (!mcp) add('Pool', a.pool
-    ? (pl && isLocalPool(pl) ? `${poolDisplayName(pl)} (Local · Unlimited)`
-      : `${pl ? poolDisplayName(pl) : a.pool.label}${a.pool.is_reporter ? ' (usage reporter)' : ''}`)
-    : 'Not in a pool');
-  const lg = a.legatus;
-  if (lg) add('Legatus', [lg.text, lg.pill && ' ', lg.pill && h('span', { class: 'pill ' + lg.tone, 'data-tip': lg.tip, text: lg.pill })]);
-
-  const links = h('div', { class: 'agent-links' },
-    mcp ? null : h('button', { type: 'button', class: 'work-link', 'data-act': 'work-inspector', 'data-tip': 'Inspect live work and waiting queue',
-      onclick: (ev) => openWorkInspector(a.id, ev.currentTarget) },
-    'Queue', h('span', { class: 'muted', text: ` · ${a.waiting || 0} waiting${a.unconfirmed ? `, ${a.unconfirmed} unconfirmed` : ''}` })),
-    h('button', { type: 'button', class: 'work-link', 'data-act': 'agent-memory', 'data-tip': 'Inspect agent knowledge and private diary',
-      onclick: (ev) => openAgentMemoryDrawer(a.id, ev.currentTarget) }, 'Memory & diary'));
-
-  const supportsCompact = a.status === 'admitted' && p.capabilities?.compact === true;
-  const showContext = supportsCompact || typeof st.context_pct === 'number';
-  const dk = h('dl', { class: 'kv' });
-  const addD = rowAdder(dk);
-  if (mcp) {
-    addD('Protocol', 'Remote MCP');
-    addD('Provider', providerName(p.provider));
-    addD('Client', mcpLabel(p));
-  } else {
-    if (!showContext) addD('Context', 'unknown');
-    addD('Runtime', [p.provider ? prov(p.provider, 14) : null, ' ',
-      [providerName(p.provider), p.runtime, p.connector].filter(Boolean).join(' · ') || 'unknown']);
-  }
-  addD('Delivery', (p.modes || ['queue']).map(modeLabel).join(', '));
-  addD('Images', supportsImages(a) ? 'accepted' : 'text only');
-  if (!mcp && !detached) {
-    addD('Stream', st.attached === false ? 'not attached' : st.attached ? 'attached' : 'unknown');
-    addD('Consumer', consumerNode(a));
-    addD('Wake', wakeNode(a.control));
-  }
-  addD('Address', a.address || 'unknown');
-  const diag = h('details', { class: 'agent-diag' },
-    h('summary', { 'data-focus': 'diag-' + a.id }, h('span', { text: 'Connection details' }),
-      h('span', { class: 'muted agent-diag-sub', text: [p.runtime, p.connector].filter(Boolean).join(' · ') })), dk);
-  if (S.agentDiagOpen.has(a.id)) diag.open = true;
-  diag.addEventListener('toggle', () => { if (diag.open) S.agentDiagOpen.add(a.id); else S.agentDiagOpen.delete(a.id); });
-
-  return h('div', { class: 'agent-details', id }, kv, links, diag, mcp ? null : modelSection(a),
-    !mcp && showContext ? compactSection(a, { supportsCompact }) : null, controlSection(a));
-}
-
-function controlSection(a) {
-  const muted = isMuted(a.id);
-  const box = h('section', { class: 'model-ctl control-ctl', 'aria-label': `Control for ${a.display_name}` });
-  const badge = a.status !== 'admitted' ? h('span', { class: 'pill bad model-state', role: 'status', text: 'Revoked' })
-    : a.hold ? h('span', { class: 'pill hold model-state', role: 'status', text: 'Held' }) : null;
-  if (badge) box.append(h('div', { class: 'model-ctl-head' }, h('span', { class: 'model-ctl-title', text: 'Control' }), badge));
-  if (a.status !== 'admitted') {
-    box.append(h('div', { class: 'model-ctl-actions control-actions' },
-      h('button', { type: 'button', class: 'ghost ctl-face', onclick: () => readmit(a) }, 'Re-admit')));
-    return box;
-  }
-  const holdNote = a.hold ? ['Held ', agoNode(a.hold.since), a.hold.reason ? ` · ${a.hold.reason}` : '', '. Messages wait on the server.'] : null;
-  box.append(
-    h('div', { class: 'model-ctl-actions control-actions' },
-      h('button', { type: 'button', class: 'primary ctl-face', onclick: () => openWith(a) }, 'Message'),
-      h('button', { type: 'button', class: 'ghost ctl-face', 'data-act': 'edit-avatar', 'aria-label': 'Edit name & avatar',
-        'data-tip': 'Edit name & avatar', onclick: () => openAvatarDialog(a) }, 'Edit profile'),
-      wakeButton(a)),
-    h('div', { class: 'control-switches', role: 'group', 'aria-label': `Delivery and alert controls for ${a.display_name}` },
-      h('button', { type: 'button', role: 'switch', class: 'control-switch-row is-hold', 'aria-checked': String(!!a.hold),
-        'data-focus': 'hold-' + a.id, 'data-act': 'hold', 'data-tip': 'Stop handing it new messages without revoking access',
-        onclick: () => setHold(a, !a.hold) },
-      h('span', { class: 'control-switch-text' }, h('span', { text: 'Hold delivery' }),
-        holdNote ? h('small', { class: 'hold-inline-note' }, holdNote) : null),
-      h('span', { class: 'notify-switch', 'aria-hidden': 'true' })),
-      h('button', { type: 'button', role: 'switch', class: 'control-switch-row', 'aria-checked': String(muted),
-        'data-focus': 'mute-' + a.id, 'data-act': 'mute', onclick: () => { toggleIn(S.view.mutedAgentIds, a.id); renderAgents(); } },
-      h('span', { class: 'control-switch-text' }, h('span', { text: 'Mute notifications' })),
-      h('span', { class: 'notify-switch', 'aria-hidden': 'true' }))),
-    h('div', { class: 'control-danger' }, h('button', { type: 'button', class: 'danger ctl-face', onclick: () => revoke(a) }, 'Revoke')));
-  return box;
-}
-
-function compactSection(a, opts) {
-  const supportsCompact = opts ? opts.supportsCompact !== false : (a.status === 'admitted' && a.presence?.capabilities?.compact === true);
-  const st = (a.presence && a.presence.status) || {};
-  const row = a.compact;
-  const state = row?.status;
-  const pending = state === 'queued' || state === 'pending_turn_end';
-  const busy = !!S.compactBusy[a.id];
-  const at = row ? (row.acked_at || row.updated_at) : 0;
-  const fresh = state === 'applied' && at && Date.now() / 1000 - at < 600;
-  const labels = { queued: 'Queued', pending_turn_end: 'After this turn', applying: 'Compacting…', applied: 'Compacted', failed: 'Failed' };
-  const showPill = supportsCompact && labels[state] && (state !== 'applied' || fresh);
-  const tone = state === 'failed' ? 'bad' : state === 'applied' ? 'ok' : 'info';
-  const box = h('section', { class: 'model-ctl context-ctl', 'aria-label': 'Context for ' + a.display_name });
-  const head = h('div', { class: 'model-ctl-head' }, h('span', { class: 'model-ctl-title', text: 'Context' }),
-    showPill ? h('span', { class: 'pill model-state ' + tone, role: 'status', text: labels[state] }) : null);
-  if (supportsCompact) {
-    const acts = h('div', { class: 'model-ctl-actions' },
-      h('button', { type: 'button', class: 'ghost ctl-face', 'data-focus': 'compact-' + a.id, 'data-act': 'compact',
-        disabled: busy || pending || state === 'applying', onclick: () => changeCompact(a) }, 'Compact now'));
-    if (pending) acts.append(h('button', { type: 'button', class: 'ghost ctl-face', 'data-focus': 'compact-cancel-' + a.id,
-      'data-act': 'compact-cancel', disabled: busy, onclick: () => {
-        const cur = a.compact;                      // live: a repaint can lag (a drag); cancel only a request still pending
-        if (cur && (cur.status === 'queued' || cur.status === 'pending_turn_end') && cur.request_id) changeCompact(a, cur.request_id);
-      } }, 'Cancel'));
-    head.append(acts);
-  }
-  box.append(head);
-  if (typeof st.context_pct === 'number') {
-    box.append(meter('', st.context_pct, Math.round(st.context_pct) + '%', { name: 'Context used', cls: ctxBand(st.context_pct) }));
-  }
-  if (!supportsCompact) {
-    box.append(h('p', { class: 'model-ctl-desc muted', text: (typeof st.context_pct === 'number' ? '' : 'Usage unknown. ') + 'Compaction unavailable on this runtime.' }));
-    return box;
-  }
-  const auto = st.auto_compact_paused ? 'Auto paused: the last one freed too little'
-    : Number.isInteger(st.auto_compact_pct) ? `Auto at ${st.auto_compact_pct}%` : 'Auto off';
-  const parts = [typeof st.context_pct === 'number' ? null : 'Usage unknown', auto];
-  let last = null;
-  if (state === 'applied') {
-    const b = row.before_pct == null ? null : Math.round(row.before_pct) + '%';
-    const f = row.after_pct == null ? null : Math.round(row.after_pct) + '%';
-    const figs = b && f ? `${b} → ${f}, ` : b ? `from ${b}, ` : f ? `to ${f}, ` : '';
-    const prefix = row.origin === 'auto' ? 'last auto ' : 'last ';
-    last = h('span', {}, prefix, figs, agoNode(at));
-  }
-  box.append(h('p', { class: 'model-ctl-foot' }, parts.filter(Boolean).join(' · '), last ? ' · ' : null, last));
-  if (state === 'failed' || S.compactError[a.id]) {
-    box.append(h('p', { class: 'error model-ctl-error', role: 'alert', text: S.compactError[a.id] || row.error || 'Compaction failed.' }));
-  }
-  return box;
-}
-
 async function changeCompact(a, cancelId) {
   if (!cancelId && !await confirmDialog('compact', a) || S.compactBusy[a.id]) return;
   const url = '/api/v1/admin/principals/' + a.id + '/compact';
@@ -4930,104 +4702,16 @@ async function changeCompact(a, cancelId) {
   }
 }
 
-// --- Stage 5D: model and effort, strictly from the agent's reported model_catalog -------------------
-// S.modelDraft keeps the owner's unsaved choice per agent across re-renders (board refreshes, events);
-// S.modelNote holds a short per-agent message (an error, "Refresh requested").
-
-function modelSection(a) {
-  const ctl = B.modelControl(a);
-  const cat = ctl.catalog;
-  const sel = B.modelSelection(a, S.modelDraft[a.id]);
-  const status = B.modelStatus(a.model_config, cat, a.presence?.status);
-  const note = S.modelNote[a.id];
-  const busy = S.modelBusy[a.id];
-  const locked = !ctl.ready || !!busy;
-  const model = cat ? cat.models.find((m) => m.id === sel.model) : null;
-  const changed = B.modelChanged(a, S.modelDraft[a.id]);
-  const box = h('section', { class: 'model-ctl', 'aria-label': `Model and effort for ${a.display_name}`, 'data-agent-id': a.id });
-  box.append(h('div', { class: 'model-ctl-head' },
-    h('span', { class: 'model-ctl-title', text: 'Model' }),
-    status ? h('span', { class: `pill model-state ${status.tone}`.trim(), 'data-status': status.status, role: 'status',
-      'data-tip': status.detail || null, text: status.status === 'failed' || !status.pending ? status.label : `${status.label}: ${status.detail}` }) : null,
-    h('button', { type: 'button', class: 'quiet model-refresh ctl-face is-icon', 'data-act': 'model-refresh', 'data-focus': `model-refresh-${a.id}`,
-      'aria-label': 'Refresh model list', disabled: !ctl.canRefresh || !!busy,
-      'data-tip': ctl.canRefresh ? 'Refresh model list' : 'The agent must be online', onclick: () => refreshCatalog(a) }, icon('rotateCcw', 15))));
-  if (cat && cat.models.length) {
-    const modelSel = h('select', { 'data-focus': `model-${a.id}`, 'aria-label': `Model for ${a.display_name}`, disabled: locked,
-      onchange: (ev) => {
-        const m = cat.models.find((x) => x.id === ev.target.value);
-        const prev = S.modelDraft[a.id] || sel;
-        const nextEffort = B.pickEffort(m, prev.effort);
-        const keptExplicit = !!(S.modelDraft[a.id] && S.modelDraft[a.id].effortExplicit
-          && nextEffort && prev.effort && nextEffort.toLowerCase() === prev.effort.toLowerCase());
-        S.modelDraft[a.id] = { model: m.id, effort: nextEffort, effortExplicit: keptExplicit };
-        renderAgents();
-      } },
-    ...cat.models.map((m) => h('option', { value: m.id, selected: m.id === sel.model, text: m.label })));
-    const row = h('div', { class: 'model-ctl-row' }, h('label', {}, 'Model', modelSel));
-    if (model && model.efforts.length) {
-      row.append(h('label', {}, 'Effort', h('select', { 'data-focus': `effort-${a.id}`, 'aria-label': `Effort for ${a.display_name}`,
-        disabled: locked, onchange: (ev) => { S.modelDraft[a.id] = { model: sel.model, effort: ev.target.value, effortExplicit: true }; renderAgents(); } },
-      ...model.efforts.map((e) => h('option', { value: e, selected: e === sel.effort, text: e })))));
-    } else {
-      row.append(h('p', { class: 'model-ctl-noeffort muted', text: 'No effort options for this model' }));
-    }
-    box.append(row);
-    if (model && model.description) box.append(h('p', { class: 'model-ctl-desc muted is-clamped', 'data-tip': model.description, text: model.description }));
-  }
-  if (!ctl.ready) box.append(h('p', { class: 'model-ctl-note', 'data-reason': ctl.reason, text: ctl.note }));
-  if (status && status.status === 'failed') box.append(h('p', { class: 'error model-ctl-error', role: 'alert', text: status.detail }));
-  if (note) box.append(h('p', { class: (note.bad ? 'error ' : 'muted ') + 'model-ctl-msg', role: note.bad ? 'alert' : 'status', text: note.text }));
-  if ((changed && !locked) || busy === 'apply' || (status && status.cancellable)) {
-    const actions = h('div', { class: 'model-ctl-actions' });
-    if ((changed && !locked) || busy === 'apply') {
-      actions.append(h('button', { type: 'button', class: 'primary ctl-face', 'data-act': 'model-apply',
-        'data-focus': `model-apply-${a.id}`, disabled: locked, onclick: () => applyModel(a, sel) },
-      busy === 'apply' ? 'Applying…' : 'Apply'));
-    }
-    if (status && status.cancellable) {
-      actions.append(h('button', { type: 'button', class: 'ghost ctl-face', 'data-act': 'model-cancel', 'data-focus': `model-cancel-${a.id}`,
-        disabled: !!busy, onclick: () => cancelModel(a) }, 'Cancel'));
-    }
-    box.append(actions);
-  }
+// The open part of a row is agent-details.js (Task #478). When a row was left open, boot() asks for it together with the
+// board, so it is there for the first paint.
+let agentDetailsLoad = null, agentDetailsError = null;
+function agentDetails(a, id) {
+  if (window.LyraAgentDetails) return LyraAgentDetails.render(a, id);
+  const box = h('div', { class: 'agent-wait' }, skelBars('Loading details\u2026', 3, 1));
+  if (agentDetailsError) renderLazyError(box, () => { agentDetailsError = null; renderAgents(); }, agentDetailsError);
+  else agentDetailsLoad ||= MOD.lazy.load('agent-details').catch((err) => { agentDetailsError = err; })
+    .then(() => { agentDetailsLoad = null; renderAgents(); });
   return box;
-}
-
-async function modelCall(a, kind, run) {
-  S.modelBusy[a.id] = kind;
-  delete S.modelNote[a.id];
-  renderAgents();
-  try { await run(); }
-  catch (e) { S.modelNote[a.id] = { bad: true, text: `Could not ${kind === 'apply' ? 'apply' : kind === 'cancel' ? 'cancel' : 'refresh'}: ${e.message}` }; }
-  finally { delete S.modelBusy[a.id]; renderAgents(); }
-}
-
-function applyModel(a, sel) {
-  return modelCall(a, 'apply', async () => {
-    const base = B.modelSelection(a, null);
-    const draft = S.modelDraft[a.id];
-    const modelOnly = !!(draft && !draft.effortExplicit && sel.model && sel.model !== base.model);
-    const r = await api('PUT', `/api/v1/admin/principals/${a.id}/model-config`, B.modelRequest(sel, { modelOnly }));
-    const live = agentById(a.id);
-    if (live && r && r.model_config) live.model_config = r.model_config;   // the principal event confirms it
-    delete S.modelDraft[a.id];
-  });
-}
-
-function cancelModel(a) {
-  return modelCall(a, 'cancel', async () => {
-    const r = await api('DELETE', `/api/v1/admin/principals/${a.id}/model-config`);
-    const live = agentById(a.id);
-    if (live && live.model_config) live.model_config = (r && r.model_config) || Object.assign({}, live.model_config, { status: 'cancelled' });
-  });
-}
-
-function refreshCatalog(a) {
-  return modelCall(a, 'refresh', async () => {
-    await api('POST', `/api/v1/admin/principals/${a.id}/model-catalog/refresh`, {});
-    S.modelNote[a.id] = { bad: false, text: 'Refresh requested. The list updates when the connector answers.' };
-  });
 }
 
 // --- Stage 4B control plane: consumer liveness and Consul wake ---------------------------
@@ -6456,6 +6140,7 @@ function openProjectAvatarDialog(p) {
     if (!fromDialog || $('project-dialog').open) editProjectAvatar(p);
   });
 }
+
 function openHostDialog(host) { return avatarEditor(() => editHost(host)); }
 function saveHostAlias(host, name) { return avatarEditor(() => submitHostAlias(host, name)); }
 function openHostMenu(ev, host) {
@@ -6518,37 +6203,6 @@ document.addEventListener('contextmenu', (ev) => {
   closeMsgMenu(false);
   openAgentMenu(ev, a, el);
 }, true);
-
-// A project's avatar changed here (Task #24): Projects, the Conversations list, an open project chat's header
-// and an open Edit project dialog follow at once; the project event's board reload confirms it.
-function applyProjectUpdate(id, fields) {
-  const p = projectById(id);
-  if (p) Object.assign(p, fields);
-  window.refreshProjectAvatar?.(id, fields);
-  renderProjects();
-  renderConvList();
-  if (S.conv && B.isGroup(S.conv)) renderThreadHeader();
-}
-
-// One person changed (a save here, or a principal event): every place that shows them follows at once:
-// the sidebar card, conversation rows, the open thread's header, and messages already on screen.
-function applyPersonUpdate(id, fields) {
-  if (id === S.me?.principal_id) {
-    const profile = isGuest() ? S.board?.viewer : S.board?.owner;
-    if (profile) Object.assign(profile, fields);
-    Object.assign(S.me, fields);
-    renderIdentityChip();
-  }
-  const guestFace = S.board?.guest_faces?.find(p => p.id === id);
-  if (guestFace) Object.assign(guestFace, fields);
-  const a = agentById(id);
-  if (a) Object.assign(a, fields);
-  const hp = TH.people.find((p) => p && p.id === id);
-  if (hp) Object.assign(hp, fields);
-  const listed = (S.people || []).find((p) => p && p.id === id);
-  if (listed) Object.assign(listed, fields);
-  applyPrincipals(true);
-}
 
 // all: also redraw the sidebar and the list (a refresh has just drawn them itself).
 function applyPrincipals(all) {
@@ -7546,9 +7200,47 @@ function renderConvList(pagerFocus) {
     const grp = live.querySelector(`.conv-group[data-group="${CSS.escape(String(pagerFocus.group))}"]`);
     focusListPager(grp, pagerFocus.dir, grp?.querySelector('.conv-main'));
   }
-  if (S.unreadMenu) renderUnreadMenu();             // the open Unread quick list follows new and read messages
+  if (S.unreadMenu) LyraChatMenus.renderUnreadMenu();             // the open Unread quick list follows new and read messages
   renderChatTabs();
 }
+
+// --- Task #478: chat-menus.js holds the menus of the chat list and the open chat ------------
+// It loads at idle. A click that comes earlier waits for it, and the menu then opens unless something newer happened in
+// between: another click, Escape, another chat, or sign-out.
+
+let menuSeq = 0;
+document.addEventListener('pointerdown', () => { menuSeq++; }, true);
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') menuSeq++; }, true);
+
+function withMenus(anchor, open) {
+  if (window.LyraChatMenus) return open(LyraChatMenus);
+  const seq = ++menuSeq, session = S.session, navigation = S.navigation;
+  const current = () => seq === menuSeq && session === S.session && navigation === S.navigation && anchor?.isConnected !== false;
+  MOD.lazy.load('chat-menus').then(() => current() && open(LyraChatMenus), (err) => { if (current()) panelError(err); });
+}
+
+// The browser's own menu must be stopped now; the target and the point are gone once the event is over.
+function menuEvent(ev) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const { type, clientX, clientY, target, currentTarget } = ev;
+  return { type, clientX, clientY, target, currentTarget };
+}
+function openMsgSelectionMenu(ev, m, selCtx) {
+  const at = menuEvent(ev);
+  withMenus(selCtx.msgEl, (M) => M.openMsgSelectionMenu(at, m, selCtx));
+}
+function openMsgMenu(ev, m) {
+  const at = menuEvent(ev);
+  withMenus(at.currentTarget, (M) => M.openMsgMenu(at, m));
+}
+function openAttachMenu(ev, opts) {
+  if (ev.type === 'contextmenu' && ev.shiftKey) return;
+  const at = menuEvent(ev);
+  withMenus(opts?.anchorEl || at.currentTarget, (M) => M.openAttachMenu(at, opts));
+}
+function openTaskPriorityMenu(task, anchor) { withMenus(anchor, (M) => M.openTaskPriorityMenu(task, anchor)); }
+function openConvertTaskFlow(intent, anchor, seq) { withMenus(anchor, (M) => M.openConvertTaskFlow(intent, anchor, seq)); }
 
 // --- right-click menu on Direct Message rows ----------------------------------------------
 
@@ -7559,102 +7251,13 @@ function openConvMenu(ev, c) {
   ev.preventDefault();
   const r = ev.currentTarget.getBoundingClientRect();
   const fromKeys = ev.type === 'keydown' || !ev.clientX;
-  S.convMenu = { conv: c, page: 1, x: fromKeys ? r.left + 24 : ev.clientX, y: fromKeys ? r.top + 24 : ev.clientY, trigger: ev.currentTarget };
-  renderConvMenu();
-  const first = $('conv-menu').querySelector('button:not([aria-disabled="true"])');
-  if (first) first.focus();
-}
-
-function renderConvMenu(focusSel) {
-  const m = S.convMenu;
-  if (!m) return;
-  const c = S.convs.find((x) => x.id === m.conv.id) || m.conv;
-  m.conv = c;
-  const menu = clear($('conv-menu'));
-  if (isGuest() && B.isGroup(c)) appendChatNotificationItem(menu, c);
-  if (!isGuest() && canUseChatTabs()) {
-    menu.append(h('button', {
-      type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'open-new-tab',
-      onclick: () => { closeConvMenu(false); openConvInNewTab(c.id, { background: false }); },
-    }, ctxIcon('newTab'), h('span', { class: 'ctx-label', text: 'Open in new tab' })));
-  }
-  menu.append(h('button', {
-    type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'live-widgets',
-    onclick: () => { const a = m.trigger?.isConnected ? m.trigger : m; closeConvMenu(false); openLiveWidgets(a, c.id, { triggerEl: m.trigger, anyConv: true }); },
-  }, ctxIcon('widget'), h('span', { class: 'ctx-label', text: 'Widgets' })));
-  if (!isGuest() && !B.isTeam(c)) {
-    if (menu.firstChild) menu.append(h('div', { class: 'ctx-sep', role: 'separator' }));
-    if (c.kind === 'owner_agent') renderAgentDmSection(menu, m, c);
-    else if (B.isGroup(c)) renderGroupSection(menu, c);
-    const pinned = !!c.pinned;
-    if (menu.lastChild && !menu.lastChild.classList.contains('ctx-sep')) menu.append(h('div', { class: 'ctx-sep', role: 'separator' }));
-    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'hide', 'aria-disabled': String(pinned),
-        'data-tip': pinned ? 'Pinned cannot be hidden' : null, onclick: () => hideConv(c) },
-        ctxIcon('eyeOff'),
-        h('span', { class: 'ctx-label', text: 'Hide conversation' }),
-        pinned ? h('span', { class: 'ctx-note', text: 'Pinned cannot be hidden' }) : null));
-  }
-  menu.hidden = false;
-  const w = menu.offsetWidth; const hgt = menu.offsetHeight;
-  menu.style.left = Math.max(8, Math.min(m.x, window.innerWidth - w - 8)) + 'px';
-  menu.style.top = Math.max(8, Math.min(m.y, window.innerHeight - hgt - 8)) + 'px';
-  if (focusSel) {
-    const f = menu.querySelector(focusSel + ':not([disabled])') || menu.querySelector('[role="menuitem"]');
-    if (f) f.focus();
-  }
-}
-
-// Project and task rows: what the chat belongs to, and a way to the project (expand for projects).
-function renderGroupSection(menu, c) {
-  const projects = (S.board && S.board.projects) || [];
-  const ctx = B.groupContext(c, projects);
-  const p = ctx.project;
-  const g = c.kind === 'project' ? convGroupsNow() : null;
-  const node = g ? g.groupTree.concat(Object.values(g.pinnedTasks)).find((n) => n.conv.id === c.id && n.project && n.total) : null;
-  const items = [];
-  if (p && B.isGroup(c)) items.push(h('button', { type:'button', role:'menuitem', class:'ctx-item', 'data-act':'members',
-    onclick:() => { closeConvMenu(false); lazyOpenMembers(c.id, document.querySelector('.conv-row[data-conv-id="' + c.id + '"] .conv-main')); } },
-    ctxIcon('people'), h('span', {class:'ctx-label', text:'Members and roles…'})));
-  if (node) {
-    const open = projectExpanded(node);
-    items.push(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'expand',
-      onclick: () => { closeConvMenu(false); toggleProject(node.project.id); focusExpand(c.id); } },
-      ctxIcon('list'), h('span', { class: 'ctx-label', text: open ? 'Hide task chats' : `Show task chats (${node.total})` })));
-  }
-  if (p) {
-    items.push(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'project',
-      onclick: () => { closeConvMenu(false); openProjectTab(p); } },
-      ctxIcon('project'), h('span', { class: 'ctx-label', text: 'Open in Projects' })));
-  }
-  if (items.length) menu.append(h('div', { class: 'ctx-section', role: 'group', 'aria-label': convTitle(c) }, items));
-  appendChatNotificationItem(menu, c);
-}
-
-function appendChatNotificationItem(menu, c) {
-  const allMsgs = !B.groupMentionsOnly(c, S.view);
-  menu.append(h('div', { class: 'ctx-section', role: 'group', 'aria-label': 'Notifications' },
-    h('div', { class: 'ctx-head', text: 'Notifications' }),
-    h('button', { type: 'button', role: 'menuitemcheckbox', class: 'ctx-item ctx-toggle',
-      'aria-checked': String(allMsgs), onclick: () => updateGroupSetting(c) },
-      ctxIcon('bell', { active: allMsgs }), h('span', { class: 'ctx-label', text: 'All messages' }),
-      h('span', { class: 'mode-toggle is-sm', 'aria-hidden': 'true' }, notificationTrack()))));
-}
-
-function renderAgentDmSection(menu, m, c) {
-  const agent = convAgents(c)[0] || {};
-  const all = B.teamDmsWith(S.convs, agent.id);
-  const paged = B.paginate(all, m.page, B.TEAM_PAGE_SIZE);
-  m.page = paged.page;
-  const other = (x) => convAgents(x).find((a) => a.id !== agent.id) || convAgents(x)[0] || {};
-  menu.append(h('div', { class: 'ctx-section', role: 'group', 'aria-label': `Agent DMs with ${agent.display_name || 'this agent'}` },
-    h('div', { class: 'ctx-head' }, h('span', { text: 'Agent DMs' }),
-      paged.pages > 1 ? pager(paged.page, paged.pages, 'Agent DM pages', (p) => {
-        m.page = p; renderConvMenu(p > paged.page ? '.pager-btn:last-of-type' : '.pager-btn:first-of-type'); }) : null),
-    paged.items.length ? paged.items.map((x) => h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-conv-id': x.id,
-      'data-tip': x.last ? B.plainExcerpt(x.last.excerpt) : '', onclick: () => { closeConvMenu(false); openConv(x.id, { user: true }); } },
-      avatar(other(x), 'xs'), h('span', { class: 'clip ctx-label', text: other(x).display_name || convTitle(x) }),
-      h('span', { class: 'ctx-time tnum', text: x.last ? shortTime(x.last.created_at) : '' })))
-      : h('p', { class: 'ctx-empty', text: `${agent.display_name || 'This agent'} has no DMs with other agents yet.` })));
+  const menu = { conv: c, page: 1, x: fromKeys ? r.left + 24 : ev.clientX, y: fromKeys ? r.top + 24 : ev.clientY, trigger: ev.currentTarget };
+  withMenus(null, (M) => {                         // no anchor: every repaint of the list replaces its rows
+    S.convMenu = menu;
+    M.renderConvMenu();
+    const first = $('conv-menu').querySelector('button:not([aria-disabled="true"])');
+    if (first) first.focus();
+  });
 }
 
 function closeConvMenu(restoreFocus) {
@@ -7667,14 +7270,6 @@ function closeConvMenu(restoreFocus) {
     const row = document.querySelector(`.conv-row[data-conv-id="${c.id}"] .conv-main`);
     if (row) row.focus();
   }
-}
-
-function hideConv(c) {
-  if (c.pinned) return;                             // pinned conversations stay visible
-  if (!S.view.hiddenConvIds.includes(c.id)) S.view.hiddenConvIds.push(c.id);
-  saveView();
-  closeConvMenu(false);
-  renderConvList();
 }
 
 // Opening a hidden conversation again (agent row, drawer, quick switcher) brings its card back.
@@ -7703,13 +7298,6 @@ function syncChatsTabPopup() {
   tab.dataset.tip = on ? 'Chats. Click again, or press Tab, for unread chats' : '';
 }
 
-function unreadLead(c) {
-  if (c.kind === 'project') return projectAvatar(convProject(c), 'sm');     // Task #24: a rounded square, like its row
-  if (B.isGroup(c)) return groupTile(c.kind, null);
-  const agents = convAgents(c);
-  return avatar(agents[0] || {}, 'sm', { status: null, consul: agents.some((m) => m.role === 'consul') });
-}
-
 function openUnreadMenu(opts) {
   closeNotifyMenu(false);
   closeTaskPriorityMenu(false);
@@ -7719,60 +7307,10 @@ function openUnreadMenu(opts) {
   closeMsgMenu(false);
   if (!B.unreadQuickList(S.convs, S.view).length) { closeUnreadMenu(false); showUnreadNote(); return; }
   const back = o.back && o.back !== document.body && !o.back.closest('#unread-menu') ? o.back : null;
-  S.unreadMenu = { back, page: 1 };
-  renderUnreadMenu({ focusFirst: true });
-}
-
-function renderUnreadMenu(opts) {
-  const o = opts || {};
-  const m = S.unreadMenu;
-  if (!m) return;
-  const menu = $('unread-menu');
-  const list = B.unreadQuickList(S.convs, S.view);
-  if (!list.length) { closeUnreadMenu(true); showUnreadNote(); return; }   // everything was read meanwhile
-  const ae = document.activeElement;
-  const keep = !o.focusFirst && !o.focusLast && ae && menu.contains(ae) ? ae.dataset.convId : null;
-  if (keep) {
-    const at = list.findIndex((c) => String(c.id) === String(keep));
-    if (at >= 0) m.page = B.pageForIndex(at, B.LIST_PAGE_SIZE);
-  }
-  const paged = B.paginate(list, m.page || 1, B.LIST_PAGE_SIZE);
-  m.page = paged.page;
-  clear(menu);
-  menu.append(h('div', { class: 'um-head' },
-    h('span', { 'aria-hidden': 'true', text: 'Unread' }),
-    paged.pages > 1
-      ? listPagerFor(paged.page, paged.pages, list.length, B.LIST_PAGE_SIZE, 'Unread menu pages',
-          (p) => { m.page = p; renderUnreadMenu({ focusFirst: !B._hoverPaging }); }, { compact: true, keepFocus: true })
-      : h('span', { class: 'um-hint kbd-hint', 'aria-hidden': 'true', text: 'Enter to open, Esc to close' })));
-  for (const c of paged.items) {
-    const unread = B.ownerUnread(c, S.view);
-    const mentions = c.unread_mention_count || 0;
-    const questions = B.ownerOpenQuestions(c);
-    const title = convTitle(c);
-    const excerpt = convExcerpt(c);
-    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item um-row' + (mentions ? ' has-mention' : ''),
-      'data-conv-id': c.id, 'aria-label': B.unreadRowLabel(title, unread, mentions, questions), 'data-tip': excerpt,
-      onclick: () => openFromUnreadMenu(c.id) },
-    h('span', { class: 'um-lead' }, unreadLead(c)),
-    h('span', { class: 'um-text' }, h('span', { class: 'um-title clip', text: title }), h('span', { class: 'um-excerpt clip', text: excerpt })),
-    h('span', { class: 'um-counts', 'aria-hidden': 'true' },                // the list's order: ?, unread, then "@"
-      questions ? h('span', { class: 'count-badge is-needs question-badge', text: B.questionBadgeText(questions) }) : null,
-      h('span', { class: 'count-badge tnum', text: unread > 99 ? '99+' : String(unread) }),
-      mentions ? setMentionBadge(h('span', { class: 'count-badge mention-badge' }), mentions) : null)));
-  }
-  menu.hidden = false;
-  syncChatsTabPopup();
-  const tab = chatsTab();
-  const r = tab.getBoundingClientRect();
-  menu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - menu.offsetWidth - 8)) + 'px';
-  menu.style.top = Math.max(8, Math.min(r.bottom + 6, window.innerHeight - menu.offsetHeight - 8)) + 'px';
-  const rows = Array.from(menu.querySelectorAll('[role="menuitem"]'));
-  // Opening focuses the first row; a live re-render keeps keyboard focus on the same chat (or the first row
-  // when that one was read), and never takes focus from elsewhere.
-  const target = o.focusFirst ? rows[0] : o.focusLast ? rows[rows.length - 1]
-    : keep ? rows.find((b) => b.dataset.convId === keep) || rows[0] : null;
-  if (target) target.focus({ preventScroll: true });
+  withMenus(null, (M) => {                         // back may be a chat row, too
+    S.unreadMenu = { back, page: 1 };
+    M.renderUnreadMenu({ focusFirst: true });
+  });
 }
 
 function closeUnreadMenu(restoreFocus) {
@@ -7787,15 +7325,6 @@ function closeUnreadMenu(restoreFocus) {
   if (!restoreFocus) return;
   const back = m && m.back && m.back.isConnected && m.back.getClientRects().length ? m.back : tab;
   if (hadFocus || document.activeElement === document.body) back.focus({ preventScroll: true });
-}
-
-function openFromUnreadMenu(id) {
-  const menu = $('unread-menu');
-  const inMenu = menu.contains(document.activeElement);
-  closeUnreadMenu(false);
-  // Focus must not stay on a hidden row: from the body, the chat's jump (#20) focuses the first unread mention.
-  if (inMenu && document.activeElement && document.activeElement.blur) document.activeElement.blur();
-  openConv(id, { user: true });
 }
 
 function showUnreadNote() {
@@ -7817,34 +7346,6 @@ function showUnreadNote() {
   });
 }
 
-$('unread-menu').addEventListener('keydown', (ev) => {
-  const items = Array.from($('unread-menu').querySelectorAll('[role="menuitem"]'));
-  if (!items.length) return;
-  const i = items.indexOf(document.activeElement);
-  const m = S.unreadMenu;
-  const list = B.unreadQuickList(S.convs, S.view);
-  const pages = Math.max(1, Math.ceil(list.length / B.LIST_PAGE_SIZE));
-  if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeUnreadMenu(true); }
-  else if (ev.key === 'ArrowDown') {
-    ev.preventDefault();
-    if (i < items.length - 1 || pages <= 1 || !m) items[(i + 1) % items.length].focus();
-    else { m.page = m.page >= pages ? 1 : m.page + 1; renderUnreadMenu({ focusFirst: true }); }
-  } else if (ev.key === 'ArrowUp') {
-    ev.preventDefault();
-    if (i > 0 || pages <= 1 || !m) items[(i - 1 + items.length) % items.length].focus();
-    else { m.page = m.page <= 1 ? pages : m.page - 1; renderUnreadMenu({ focusLast: true }); }
-  } else if (ev.key === 'PageDown' && pages > 1 && m) {
-    ev.preventDefault();
-    m.page = m.page >= pages ? 1 : m.page + 1;
-    renderUnreadMenu({ focusFirst: true });
-  } else if (ev.key === 'PageUp' && pages > 1 && m) {
-    ev.preventDefault();
-    m.page = m.page <= 1 ? pages : m.page - 1;
-    renderUnreadMenu({ focusFirst: true });
-  } else if (ev.key === 'Home') { ev.preventDefault(); items[0].focus(); }
-  else if (ev.key === 'End') { ev.preventDefault(); items[items.length - 1].focus(); }
-  // Enter and Space activate the row (a button); Tab is inert here, like in the other menus.
-});
 // A click outside closes it (the Chats tab toggles it itself); programmatic clicks count too.
 document.addEventListener('pointerdown', (ev) => {
   if (!S.unreadMenu || ev.target.closest('#unread-menu') || ev.target.closest('.tab[data-tab="chats"]')) return;
@@ -8907,103 +8408,6 @@ function isAnchorVisibleInThread(anchor) {
   return r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
 }
 
-function positionRefChoiceMenu(anchor) {
-  const menu = $('ref-choice-menu');
-  if (!menu || menu.hidden || !anchor || !anchor.isConnected) return;
-  const r = anchor.getBoundingClientRect();
-  const w = menu.offsetWidth;
-  const h = menu.offsetHeight;
-  const left = Math.max(8, Math.min(r.left, innerWidth - w - 8));
-  let top = r.bottom + 6;
-  if (top + h > innerHeight - 8 && r.top - h - 6 >= 8) top = r.top - h - 6;
-  top = Math.max(8, Math.min(top, innerHeight - h - 8));
-  menu.style.left = left + 'px';
-  menu.style.top = top + 'px';
-}
-
-function messageChoiceSubtitle(id) {
-  const cached = findMessageTipNow(id);
-  if (!cached || !cached.fullTip || !cached.tip) return '';
-  const parts = String(cached.tip).split('\n');
-  const head = (parts[0] || '').replace(/^#\d+\s*·\s*/, '').trim();
-  const body = (parts.slice(1).join(' ') || '').trim();
-  if (head && body) return `${head}: ${body}`;
-  return body || head;
-}
-
-function openRefChoiceMenu(id, foundTask, anchor, knownConvId) {
-  const menu = $('ref-choice-menu');
-  if (!menu || !anchor || !anchor.isConnected) return;
-  closeMsgMenu(false);
-  const openSeq = ++S.jump.seq;
-  clear(menu);
-  refChoice.anchor = anchor;
-  const taskTitle = String(foundTask.task.title || '').replace(/\s+/g, ' ').trim() || `Task #${id}`;
-  const projectName = trimTipText(foundTask.project?.name, 80);
-  const taskBtn = h('button', {
-    type: 'button', role: 'menuitem', class: 'ref-choice-item', 'data-act': 'task',
-    'data-task-id': String(id),
-    onclick: () => { closeRefChoiceMenu(false); openTaskChatById(id); },
-  },
-    ctxIcon('task'),
-    h('span', { class: 'ref-choice-body' },
-      h('span', { class: 'ref-choice-title', text: `Open Task #${id}: ${taskTitle}` }),
-      projectName ? h('span', { class: 'ref-choice-sub', text: `${projectName} · Left-click: chat · Middle-click: Projects` }) : null));
-  taskBtn.addEventListener('mousedown', (ev) => {
-    if (ev.button === 1) { ev.preventDefault(); ev.stopPropagation(); }
-  });
-  taskBtn.addEventListener('auxclick', (ev) => {
-    if (ev.button !== 1) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    closeRefChoiceMenu(false);
-    jumpToTaskId(id);
-  });
-
-  const subText = messageChoiceSubtitle(id);
-  const msgSub = h('span', { class: 'ref-choice-sub', text: subText });
-  if (!subText) msgSub.hidden = true;
-  const msgBtn = h('button', {
-    type: 'button', role: 'menuitem', class: 'ref-choice-item', 'data-act': 'message',
-    'data-msg-id': String(id),
-    onclick: () => {
-      closeRefChoiceMenu(false);
-      jumpToMessage(id, knownConvId != null ? { convId: knownConvId } : undefined);
-    },
-  },
-    ctxIcon('chat'),
-    h('span', { class: 'ref-choice-body' },
-      h('span', { class: 'ref-choice-title', text: `Jump to Message #${id}` }),
-      msgSub));
-
-  menu.append(taskBtn, msgBtn);
-  menu.hidden = false;
-  positionRefChoiceMenu(anchor);
-  const box = $('messages');
-  refChoice.scrollTop = box ? box.scrollTop : 0;
-  refChoice.scrollLeft = box ? box.scrollLeft : 0;
-  taskBtn.focus({ preventScroll: true });
-
-  if (!subText && knownConvId != null && S.board && S.convs.some((c) => c.id === knownConvId)) {
-    const subAbort = new AbortController();
-    refChoice.abort = subAbort;
-    api('GET', `/api/v1/conversations/${knownConvId}/messages?around=${id}&limit=1`, undefined, {}, { signal: subAbort.signal }).then((win) => {
-      if (S.jump.seq !== openSeq || subAbort.signal.aborted || menu.hidden || !msgSub.isConnected) return;
-      if (!S.convs.some((c) => c.id === knownConvId)) return;
-      const msg = (win?.messages || []).find((m) => m.id === id);
-      if (!msg) return;
-      setMsgTipCache(id, formatMessageTip(msg, knownConvId));
-      const updated = messageChoiceSubtitle(id);
-      if (!updated) return;
-      msgSub.textContent = updated;
-      msgSub.hidden = false;
-      positionRefChoiceMenu(anchor);
-    }).catch(() => {}).finally(() => {
-      if (refChoice.abort === subAbort) refChoice.abort = null;
-    });
-  }
-}
-
 async function handleMessageRefClick(targetId, ev) {
   const id = Number(targetId);
   if (!Number.isInteger(id) || id <= 0) return;
@@ -9084,7 +8488,8 @@ async function handleMessageRefClick(targetId, ev) {
   }
   if (!targetAnchor || !targetAnchor.isConnected) return;
   if (wasVisibleAtClick && !isAnchorVisibleInThread(targetAnchor)) return;
-  openRefChoiceMenu(id, freshTask, targetAnchor, locatedConvId);
+  const jump = S.jump.seq;
+  withMenus(targetAnchor, (M) => { if (jump === S.jump.seq) M.openRefChoiceMenu(id, freshTask, targetAnchor, locatedConvId); });
 }
 
 bindMenuKeys('ref-choice-menu', closeRefChoiceMenu, '[role="menuitem"]');
@@ -9350,28 +8755,7 @@ function openConvOverflowMenu(anchor, opts) {
     }, () => {});
     return;
   }
-  const btns = [...$('conv-header').querySelectorAll('.is-hdr-overflow button, button.is-hdr-overflow')];
-  const menu = $('conv-overflow-menu');
-  if (!btns.length || !menu || !anchor?.getBoundingClientRect) return;
-  closeTransientMenusForZoom();
-  clear(menu);
-  S.convOverflowMenu = { convId: S.conv?.id ?? null, anchor };
-  anchor.setAttribute('aria-expanded', 'true');
-  for (const b of btns) {
-    const act = b.dataset.act || 'widgets';
-    const ico = b.querySelector('svg')?.cloneNode(true);
-    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': act, disabled: b.disabled,
-      onclick: () => {
-        const a = S.convOverflowMenu?.anchor || anchor;
-        closeConvOverflowMenu(false);
-        if (act === 'widgets') openLiveWidgets(a, S.conv.id, { triggerEl: a });
-        else if (act === 'agent-memory') openAgentMemoryDrawer(Number(b.dataset.agentId), a);
-        else { if (a?.isConnected && a.getClientRects().length) a.focus({ preventScroll: true }); b.click(); }
-      } }, h('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, ico),
-      h('span', { class: 'ctx-label', text: b.getAttribute('aria-label') || '' })));
-  }
-  placeAnchoredMenu(menu, anchor, true, 4);
-  menu.querySelector('button:not([disabled])')?.focus({ preventScroll: true });
+  withMenus(null, (M) => M.openDmOverflowMenu(anchor.isConnected ? anchor : $('conv-header').querySelector('.conv-overflow-btn')));
 }
 
 function convOverflowBtn() {
@@ -9384,120 +8768,6 @@ function convOverflowBtn() {
       if (S.convOverflowMenu) closeConvOverflowMenu(true);
       else openConvOverflowMenu(ev.currentTarget);
     } }, icon('more', 17));
-}
-
-let taskPrioMenuSeq = 0;
-
-function isTaskMenuStale(taskId, opts) {
-  if (opts?.seq != null && S.taskPrioMenu && S.taskPrioMenu.seq !== opts.seq) return true;
-  const live = findTaskWithProject(taskId)?.task;
-  if (!live) return true;
-  const liveKind = isThread(live) ? 'thread' : 'task';
-  if (opts?.expectedKind && liveKind !== opts.expectedKind) return true;
-  if (opts?.expectedVersion != null && live.version != null && live.version !== opts.expectedVersion) return true;
-  return false;
-}
-
-function openTaskPriorityMenu(task, anchor) {
-  if (isGuest() || !task || !anchor || !anchor.getBoundingClientRect) return;
-  closeTransientMenusForZoom();
-  const menu = $('task-prio-menu');
-  if (!menu) return;
-  clear(menu);
-  const sourceKind = isThread(task) ? 'thread' : 'task';
-  const thread = sourceKind === 'thread';
-  const openingVersion = task.version ?? null;
-  const seq = ++taskPrioMenuSeq;
-  const intent = { id: task.id, project_id: task.project_id ?? null, sourceKind, openingVersion };
-  menu.setAttribute('aria-label', thread ? 'Thread controls' : 'Task controls');
-  S.taskPrioMenu = { seq, taskId: task.id, kind: sourceKind, version: openingVersion, anchor };
-  anchor.setAttribute('aria-controls', 'task-prio-menu');
-  anchor.setAttribute('aria-expanded', 'true');
-  if (thread) {
-    const current = task.status === 'closed' ? 'closed' : 'open';
-    for (const [val, label] of THREAD_STATES) {
-      const selected = current === val;
-      menu.append(h('button', { type: 'button', role: 'menuitemradio', class: `ctx-item thread-state-item st-${val}`,
-        'data-thread-status': val, 'aria-checked': String(selected),
-        onclick: () => setThreadStatus(task.id, val, { seq, expectedKind: 'thread', expectedVersion: openingVersion }) },
-        h('span', { class: 'ctx-label', text: label }),
-        h('span', { class: 'prio-check', 'aria-hidden': 'true', text: selected ? '✓' : '' })));
-    }
-    menu.append(h('div', { class: 'ctx-sep', role: 'separator' }),
-      h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'convert-task',
-        onclick: () => openConvertTaskFlow({ ...intent, targetKind: 'task' }, anchor, seq) },
-        h('span', { class: 'ctx-label', text: 'Convert to Task' })));
-  } else {
-    const current = task.priority ?? 1;
-    for (const [val, label] of PRIORITIES.slice().reverse()) {
-      const selected = current === val;
-      menu.append(h('button', { type: 'button', role: 'menuitemradio', class: `ctx-item prio-item p${val}`,
-        'data-priority': String(val), 'aria-checked': String(selected),
-        onclick: () => setTaskPriority(task.id, val, { seq, expectedKind: 'task', expectedVersion: openingVersion }) },
-        h('span', { class: `prio-swatch p${val}`, 'aria-hidden': 'true' }),
-        h('span', { class: 'ctx-label', text: label }),
-        h('span', { class: 'prio-check', 'aria-hidden': 'true', text: selected ? '✓' : '' })));
-    }
-    menu.append(h('div', { class: 'ctx-sep', role: 'separator' }),
-      h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'convert-thread',
-        onclick: () => openConvertTaskFlow({ ...intent, targetKind: 'thread' }, anchor, seq) },
-        h('span', { class: 'ctx-label', text: 'Convert to Thread ∞' })));
-  }
-  placeAnchoredMenu(menu, anchor, false, 6);
-  const focusTarget = menu.querySelector('[aria-checked="true"]') || menu.querySelector('[role="menuitemradio"], [role="menuitem"]');
-  if (focusTarget) focusTarget.focus({ preventScroll: true });
-}
-
-function refreshTaskViews() {
-  renderThreadHeader();
-  renderConvList();
-  if (currentTab() === 'projects') renderProjects(true);
-  schedule({ board: true });
-}
-
-async function patchTaskMenuItem(taskId, field, val, opts, kindWord) {
-  const stale = isTaskMenuStale(taskId, opts);
-  closeTaskPriorityMenu(true);
-  if (stale) {
-    refreshTaskViews();
-    toast('This item changed elsewhere. Loaded the latest controls.', 'bad');
-    return;
-  }
-  const t = findTaskWithProject(taskId)?.task;
-  const thread = field === 'status';
-  if (!t || (thread ? !isThread(t) || (t.status || 'open') === val : isThread(t) || (t.priority ?? 1) === val)) return;
-  const ev = opts?.expectedVersion ?? t.version;
-  const payload = { [field]: val, ...(ev != null ? { expected_version: ev } : {}) };
-  try {
-    const res = await api('PATCH', '/api/v1/tasks/' + taskId, payload);
-    const live = findTaskWithProject(taskId)?.task;
-    if (live) { if (res?.task) Object.assign(live, res.task); else live[field] = val; }
-    refreshTaskViews();
-    if (thread && val === 'closed') toast(`Thread #${taskId} closed. Still available in Projects under All.`);
-  } catch (e) {
-    if (e.data?.error === 'version_conflict') schedule({ board: true });
-    toast(e.data?.error === 'version_conflict' ? `Someone updated this ${kindWord} first. Loaded the latest version.` : e.message, 'bad');
-  }
-}
-
-const setThreadStatus = (taskId, status, opts) => patchTaskMenuItem(taskId, 'status', status, opts, 'item');
-const setTaskPriority = (taskId, priority, opts) => patchTaskMenuItem(taskId, 'priority', priority, opts, 'task');
-
-function openConvertTaskFlow(taskOrIntent, anchor, menuSeq) {
-  const sourceKind = taskOrIntent.sourceKind || (isThread(taskOrIntent) ? 'thread' : 'task');
-  const openingVersion = taskOrIntent.openingVersion ?? taskOrIntent.version ?? null;
-  const targetKind = taskOrIntent.targetKind || (sourceKind === 'thread' ? 'task' : 'thread');
-  const intent = { id: taskOrIntent.id, project_id: taskOrIntent.project_id ?? null, sourceKind, openingVersion, targetKind };
-  const stale = menuSeq != null
-    ? isTaskMenuStale(intent.id, { seq: menuSeq, expectedKind: sourceKind, expectedVersion: openingVersion })
-    : false;
-  closeTaskPriorityMenu(stale);
-  if (stale) {
-    refreshTaskViews();
-    toast('This item changed elsewhere. Open controls again to review the latest state.', 'bad');
-    return;
-  }
-  return openPanel('projects-ui', current => runConvertTaskFlow(current, intent, anchor));
 }
 
 bindMenuKeys('task-prio-menu', closeTaskPriorityMenu);
@@ -10735,137 +10005,6 @@ function onMsgContextMenu(ev, m) {
   openMsgMenu(ev, m);
 }
 
-function openMsgSelectionMenu(ev, m, selCtx) {
-  ev.preventDefault();
-  ev.stopPropagation();
-  closeMsgMenu(false); closeRefChoiceMenu(false); closeTaskPriorityMenu(false);
-  const menu = clear($('msg-menu'));
-  const cur = currentMsg(m.id) || m;
-  menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'copy-selection',
-    onclick: () => { closeMsgMenu(false); copyText(selCtx.quoteText); } },
-    ctxIcon('copy'), h('span', { class: 'ctx-label', text: 'Copy' })));
-  if (S.conv && !S.conv.read_only && S.conv.kind !== 'agent_agent' && commentsUI) {
-    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'comment-selection',
-      onclick: () => { closeMsgMenu(false); commentsUI.openCreate(selCtx); } },
-      ctxIcon('comment'), h('span', { class: 'ctx-label', text: 'Comment\u2026' })));
-  }
-  const fromKeys = ev.type === 'keydown' || !ev.clientX;
-  const r = (selCtx.range && typeof selCtx.range.getBoundingClientRect === 'function'
-    ? selCtx.range.getBoundingClientRect() : null);
-  const rowRect = (ev.currentTarget && ev.currentTarget.getBoundingClientRect ? ev.currentTarget : selCtx.msgEl).getBoundingClientRect();
-  menu.hidden = false;
-  const x = fromKeys ? (r && r.width ? r.left : rowRect.left + 24) : ev.clientX;
-  const y = fromKeys ? (r && r.height ? r.bottom + 4 : rowRect.top + 24) : ev.clientY;
-  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + 'px';
-  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + 'px';
-  menu.querySelector('[role="menuitem"]').focus();
-  const box = $('messages');
-  S.msgMenu = { id: cur.id, scrollTop: box.scrollTop, scrollLeft: box.scrollLeft };
-}
-
-function openMsgMenu(ev, m) {
-  ev.preventDefault();
-  ev.stopPropagation();
-  closeMsgMenu(false); closeRefChoiceMenu(false); closeTaskPriorityMenu(false);
-  if (pinsUI) pinsUI.closePopover(false);
-  const anchor = ev.currentTarget && ev.currentTarget.getBoundingClientRect ? ev.currentTarget : ev.target;
-  const r = anchor.getBoundingClientRect();
-  const fromKeys = ev.type === 'keydown' || ev.type === 'click' || !ev.clientX;
-  const menu = clear($('msg-menu'));
-  const cur = currentMsg(m.id) || m;
-  if (B.canReact(S.conv, cur)) {
-    menu.append(MOD.rx.strip({ reactions: shownReactions(cur), viewerId: viewer().id, icon: icon('react', 17),
-      onPick: (e) => { closeMsgMenu(true); toggleReaction(cur, e); },
-      onMore: () => { const at = menu.getBoundingClientRect(); closeMsgMenu(false); openPicker(cur, null, at); } }));
-  }
-  if (canReply(cur)) {
-    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'reply',
-      onclick: () => { closeMsgMenu(false); startReply(cur); } },
-    ctxIcon('reply'), h('span', { class: 'ctx-label', text: 'Reply' })));
-  }
-  if (mqNoHover.matches && cur.body) {
-    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'copy-text',
-      onclick: () => { closeMsgMenu(true); copyText(cur.body); } },
-    ctxIcon('copy'), h('span', { class: 'ctx-label', text: 'Copy text' })));
-  }
-  if (cur.id && !cur.local) {
-    const starred = favorites.has('message', cur.id);
-    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'favorite',
-      onclick: () => { closeMsgMenu(true); favorites.toggle('message', cur.id); } },
-    ctxIcon('star', { filled: starred, active: starred }),
-    h('span', { class: 'ctx-label', text: starred ? 'Unstar message' : 'Star message' })));
-    if (canPinInConv() && cur.state !== 'cancelled') {
-      const cached = S.pinsCache.get(S.conv.id);
-      const pinned = pinsUI ? pinsUI.isPinned(cur.id) : !!pinnedInfoFor(cur.id);
-      const pinCount = pinsUI ? pinsUI.count() : ((cached && Array.isArray(cached.pins)) ? cached.pins.length : 0);
-      const pinLimit = pinsUI ? pinsUI.limit() : ((cached && cached.limit > 0) ? cached.limit : (MOD.pins ? MOD.pins.CAP_LIMIT : 20));
-      const atCap = !pinned && pinCount >= pinLimit;
-      if (atCap) {
-        const tip = (MOD.pins && MOD.pins.CAP_TOOLTIP) || '20 messages are pinned here. Unpin one first.';
-        menu.append(h('span', { class: 'ctx-disabled-tip', 'data-tip': tip },
-          h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'pin',
-            disabled: true, 'aria-disabled': 'true', 'aria-label': `Pin message. ${tip}` },
-            ctxIcon('pin'), h('span', { class: 'ctx-label', text: 'Pin message' }))));
-      } else {
-        menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'pin',
-          onclick: () => { closeMsgMenu(true); setMessagePinned(S.conv.id, cur.id, !pinned); } },
-          ctxIcon('pin', { filled: pinned, active: pinned }),
-          h('span', { class: 'ctx-label', text: pinned ? 'Unpin message' : 'Pin message' })));
-      }
-    }
-  }
-  if (!isGuest() && cur.id && !cur.local && (cur.sender?.kind === 'agent' || cur.recipient?.kind === 'agent' || cur.deliveries?.length)) {
-    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'details',
-      onclick: () => { closeMsgMenu(false); showDetails(cur); } },
-      ctxIcon('info'), h('span', { class: 'ctx-label', text: 'Details' })));
-  }
-  const humanSender = !isMine(cur) && !cur.local && cur.sender && (cur.sender.kind === 'owner' || cur.sender.kind === 'guest');
-  if (humanSender && canMessagePerson(cur.sender)) {
-    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'message-person',
-      onclick: () => { closeMsgMenu(false); openWithHuman(cur.sender); } },
-      ctxIcon('chat'), h('span', { class: 'ctx-label', text: `Message ${cur.sender.display_name}` })));
-  }
-  if (humanSender && inGroup() && !S.conv.read_only && cur.sender.handle
-      && groupHumans(S.conv).some((p) => p.id === cur.sender.id)) {
-    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'mention-person',
-      onclick: () => { closeMsgMenu(false); insertComposerMention(cur.sender.handle); } },
-      ctxIcon('at'), h('span', { class: 'ctx-label', text: `@mention ${cur.sender.display_name}` })));
-  }
-  FILES?.menu(menu, cur, ev.target);
-  // Task #17: every stored message shows its ID ("#1033", tabular) as the last item; activating it copies
-  // the ID and the item says "Copied" for a moment (the menu stays open; Escape or a click outside closes it).
-  const ref = B.messageRef(cur);
-  if (ref) {
-    if (menu.firstChild) menu.append(h('div', { class: 'ctx-sep', role: 'separator' }));
-    const label = h('span', { class: 'ctx-label', text: 'Copy ID' });
-    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'copy-id',
-      'data-tip': `Copy ${ref}`, onclick: () => copyMessageRef(ref, label) },
-    ctxIcon('hash'), label, h('span', { class: 'ctx-id tnum', text: ref })));
-  }
-  if (!menu.firstChild) return;
-  const ae = document.activeElement, returnFocusEl = ae?.closest('.msg')?.dataset.msgId === String(m.id) ? ae : null;
-  const fromSenderBtn = anchor.classList && (anchor.classList.contains('msg-sender-btn') || anchor.classList.contains('msg-avatar-btn'));
-  menu.hidden = false;
-  const x = fromKeys ? (ev.type === 'click' ? (fromSenderBtn ? r.left : r.right - menu.offsetWidth) : r.left + 24) : ev.clientX;
-  const y = fromKeys ? (ev.type === 'click' ? r.bottom + 4 : r.top + 24) : ev.clientY;
-  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + 'px';
-  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + 'px';
-  menu.querySelector('[role^="menuitem"]').focus();
-  const box = $('messages');
-  S.msgMenu = { id: m.id, returnFocusEl, scrollTop: box.scrollTop, scrollLeft: box.scrollLeft };
-}
-
-async function copyMessageRef(ref, label) {
-  clearTimeout(S.copyIdTimer);
-  const ok = await copyText(ref);
-  // Keyboard users stay in the menu: arrows and Escape keep working after the copy (Task #17 QA).
-  const item = label.closest('[role="menuitem"]');
-  if (item && item.isConnected && !$('msg-menu').hidden && document.activeElement !== item) item.focus({ preventScroll: true });
-  label.textContent = ok ? 'Copied' : 'Copy failed';
-  $('msg-menu-status').textContent = ok ? `Copied ${ref}` : `Could not copy ${ref}`;
-  S.copyIdTimer = setTimeout(() => { label.textContent = 'Copy ID'; $('msg-menu-status').textContent = ''; }, 1600);
-}
-
 function closeMsgMenu(restoreFocus) {
   const menu = $('msg-menu');
   if (!menu || menu.hidden) return;
@@ -11060,110 +10199,6 @@ function openAttachMenuFromChip(ev, chip) {
   const loaded = findLoadedAttachment(id);
   const image = loaded || { id, filename: name, kind: chip.dataset.attKind === 'file' ? 'file' : 'image' };
   openAttachMenu(ev, { image, name, raw, anchorEl: chip });
-}
-
-function openAttachMenu(ev, opts) {
-  if (ev.type === 'contextmenu' && ev.shiftKey) return;
-  ev.preventDefault();
-  ev.stopPropagation();
-  closeMsgMenu(false); closeRefChoiceMenu(false); closeTaskPriorityMenu(false);
-  if (pinsUI) pinsUI.closePopover(false);
-  if (typeof hashChips !== 'undefined' && hashChips.close) hashChips.close(false);
-  const menu = clear($('msg-menu'));
-  menu.classList.add('is-attach-menu');
-  menu.setAttribute('aria-label', 'Image actions');
-  const o = opts || {};
-  const stagedItem = o.stagedItem || null;
-  const image = o.image || (stagedItem && stagedItem.image) || null;
-  const uploading = !image || image.id == null;
-  const id = uploading ? null : Number(image.id);
-  const fallbackName = o.name || (stagedItem && stagedItem.name) || 'Image';
-  const info = id != null ? resolveAttachmentMeta(id, (image && image.filename) || fallbackName)
-    : { id: null, attachment: null, filename: fallbackName, isFile: false, available: false, meta: '' };
-  const fname = info.filename;
-  const rawRef = uploading ? '' : (o.raw || B.attachmentRef(image, fname));
-
-  const preview = (!uploading && !info.isFile && info.available)
-    ? h('img', { class: 'attach-menu-thumb', src: attachmentThumbUrl(id), alt: '' })
-    : h('span', { class: 'attach-menu-thumb', 'aria-hidden': 'true' }, icon(info.isFile ? 'txt' : 'image', 16));
-  let subText = 'Uploading\u2026';
-  if (!uploading) {
-    if (stagedItem) subText = `Attachment #${id} \u00b7 ${info.meta || 'ready'}`;
-    else subText = `Attachment #${id}` + (info.meta ? ` \u00b7 ${info.meta}` : '');
-  }
-  menu.append(h('div', { class: 'attach-menu-header' },
-    preview,
-    h('div', { class: 'attach-menu-meta' },
-      h('span', { class: 'attach-menu-name', text: fname }),
-      h('span', { class: 'attach-menu-sub', text: subText }))));
-
-  const disTip = uploading ? 'Uploading\u2026' : (!info.available ? 'No longer available' : null);
-  menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'attach-open',
-    disabled: !!(uploading || !info.available),
-    'aria-disabled': (uploading || !info.available) ? 'true' : null,
-    'data-tip': disTip,
-    onclick: () => {
-      if (uploading || !info.available) return;
-      closeMsgMenu(false);
-      openAttachmentCitation(id, fname, o.anchorEl);
-    } },
-  h('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, icon('expand', 15)),
-  h('span', { class: 'ctx-label', text: info.isFile ? 'Open file' : 'Open image' })));
-
-  menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'attach-copy',
-    disabled: uploading,
-    'aria-disabled': uploading ? 'true' : null,
-    'data-tip': uploading ? 'Uploading\u2026' : null,
-    onclick: async () => {
-      if (uploading) return;
-      closeMsgMenu(true);
-      const ok = await copyText(rawRef);
-      $('msg-menu-status').textContent = ok ? `Copied Attachment #${id}` : 'Copy failed';
-      toast(ok ? `Copied Attachment #${id}` : 'Could not copy reference', ok ? 'ok' : 'bad');
-    } },
-  h('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, icon('copy', 15)),
-  h('span', { class: 'ctx-label', text: 'Copy reference' })));
-
-  if (canInsertAttachmentRef()) {
-    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'attach-insert',
-      disabled: uploading,
-      'aria-disabled': uploading ? 'true' : null,
-      'data-tip': uploading ? 'Uploading\u2026' : null,
-      onclick: () => {
-        if (uploading) return;
-        closeMsgMenu(false);
-        insertAttachmentRefIntoEditor(rawRef);
-      } },
-    h('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, icon('insert', 15)),
-    h('span', { class: 'ctx-label', text: 'Insert reference' }),
-    h('span', { class: 'ctx-note', text: 'Middle-click' })));
-  }
-
-  if (stagedItem) {
-    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'attach-remove',
-      onclick: () => { closeMsgMenu(false); FILES.remove(stagedItem); } },
-    h('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, icon('close', 15)),
-    h('span', { class: 'ctx-label', text: 'Remove from message' })));
-  } else if (!uploading && info.available) {
-    menu.append(h('a', { class: 'ctx-item', role: 'menuitem', 'data-act': 'attach-download',
-      href: attachmentUrl(id), download: fname,
-      onclick: () => closeMsgMenu(false) },
-    h('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, icon('download', 15)),
-    h('span', { class: 'ctx-label', text: info.isFile ? 'Download file' : 'Download image' })));
-  }
-
-  const anchor = o.anchorEl || (ev.currentTarget && ev.currentTarget.getBoundingClientRect ? ev.currentTarget : ev.target);
-  const r = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : { left: 16, bottom: 16 };
-  const fromKeys = ev.type === 'keydown' || !ev.clientX;
-  menu.hidden = false;
-  const x = fromKeys ? r.left : ev.clientX;
-  const y = fromKeys ? (r.bottom + 4) : ev.clientY;
-  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + 'px';
-  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + 'px';
-  const firstEnabled = menu.querySelector('[role="menuitem"]:not([disabled]):not([aria-disabled="true"])');
-  if (firstEnabled) firstEnabled.focus({ preventScroll: true });
-  const box = $('messages');
-  S.msgMenu = { id: null, kind: 'attach', returnFocusEl: anchor, scrollTop: box.scrollTop, scrollLeft: box.scrollLeft };
 }
 
 function postedThumb(image) {
@@ -11544,91 +10579,9 @@ async function cancelMessage(m) {
   schedule({ board: true, convs: true });
 }
 
-// --- Details: lifecycle timestamps and stage latency -----------------------------
+// --- Details: lifecycle timestamps and stage latency (message-details.js, lazy since Task #478) ------
 
-const DURATIONS = [['client_to_server', 'Browser to server'], ['server_to_claim', 'Server to claim'],
-  ['claim_to_agent_read', 'Claim to agent read'], ['agent_think_to_reply', 'Agent think to reply'],
-  ['total_round_trip', 'Total round trip']];
-
-// Only the newest request may render: closing the dialog or opening another message cancels the rest.
-let detailsSeq = 0;
-let detailsAbort = null;
-function cancelDetails() {
-  detailsSeq += 1;
-  if (detailsAbort) { detailsAbort.abort(); detailsAbort = null; }
-}
-// The close event is queued: if another message reopened the dialog meanwhile, keep that request.
-$('lifecycle-dialog').addEventListener('close', () => { if (!$('lifecycle-dialog').open) cancelDetails(); });
-
-async function showDetails(m) {
-  cancelDetails();
-  const seq = detailsSeq;
-  const ac = new AbortController();
-  detailsAbort = ac;
-  const body = clear($('lifecycle-body'));
-  body.dataset.messageId = String(m.id);
-  body.append(h('p', { class: 'muted', text: 'Loading…' }));
-  $('lifecycle-title').textContent = 'Delivery details';
-  if (!$('lifecycle-dialog').open) $('lifecycle-dialog').showModal();
-  let r;
-  try { r = await api('GET', `/api/v1/messages/${m.id}/lifecycle`, undefined, {}, { signal: ac.signal }); }
-  catch (e) {
-    if (seq !== detailsSeq || e.name === 'AbortError') return;
-    clear(body).append(h('p', { class: 'error', text: e.message }));
-    return;
-  }
-  if (seq !== detailsSeq || !$('lifecycle-dialog').open) return;
-  detailsAbort = null;
-  clear(body);
-  const stateCls = { delivered: 'ok', failed: 'bad', cancelled: '', unconfirmed: 'warn', waiting: 'info' }[r.state] || '';
-  body.append(h('div', { class: 'storage-head' },
-    h('span', { class: 'muted', text: `Message #${r.message_id}${m.body ? ': ' + m.body.slice(0, 60) : ''}` }),
-    h('span', { class: 'pill ' + stateCls, text: r.state })));
-  const steps = [['Sent from this browser', r.client_sent_at], ['Received by the server', r.server_received_at],
-    ['Claimed by the agent connector', r.first_claimed_at], ['Read by the agent', r.agent_read_at],
-    [r.progress_phase ? `Progress: ${r.progress_phase.replace('_', ' ')}` : 'Progress', r.progress_updated_at]];
-  if (r.replied_at || !r.reacted_at) steps.push(['Reply received', r.replied_at]);
-  if (r.reacted_at) steps.push([r.reaction_emoji ? `Reacted ${r.reaction_emoji}` : 'Reacted', r.reacted_at]);
-  if (r.cancelled_at) steps.push(['Cancelled', r.cancelled_at]);
-  if (r.failed_at) steps.push(['Failed', r.failed_at]);
-  body.append(h('ol', { class: 'lc-steps' }, steps.map(([label, ts]) => h('li', { class: ts ? '' : 'is-missing' },
-    h('span', { text: label }),
-    ts ? h('time', { datetime: new Date(ts * 1000).toISOString(), 'data-tip': fullTime(ts), text: preciseTime(ts) })
-      : h('span', { class: 'muted', text: 'not yet' })))));
-  const d = r.durations_ms || {};
-  const max = Math.max(1, ...DURATIONS.map(([k]) => d[k] || 0));
-  body.append(h('div', { class: 'dur', role: 'list', 'aria-label': 'Stage latency' },
-    DURATIONS.map(([k, label]) => {
-      const fill = h('span', { class: 'fill' + (k === 'total_round_trip' ? ' ok' : '') });
-      fill.style.width = (d[k] != null ? Math.max(1.5, 100 * d[k] / max) : 0) + '%';
-      return h('div', { class: 'dur-row' + (k === 'total_round_trip' ? ' is-total' : ''), role: 'listitem' },
-        h('span', { text: label }), h('span', { class: 'track' }, fill), h('span', { class: 'val', text: fmtMs(d[k]) }));
-    })));
-  if (Array.isArray(r.usage) && r.usage.length) {
-    body.append(h('h3', { text: 'Token & cost' }), h('div', { class: 'lc-usage', role: 'list', 'aria-label': 'Token and cost' }, r.usage.map((u) => {
-      const meta = [u.cost_text ? (u.cost_source === 'partial' ? `${u.cost_text} (partial)` : u.cost_text) : 'unpriced'];
-      if (u.pool_share_est != null) meta.push(`~${u.pool_share_est}% of 5h pool (est.)`);
-      if (u.outcome && u.outcome !== 'ok') meta.push(u.outcome);
-      return h('div', { class: 'lc-u-row', role: 'listitem' },
-        h('div', { class: 'lc-u-top' },
-          h('span', { class: 'lc-u-who' }, h('strong', { text: u.display_name || '' }), u.model ? h('span', { class: 'muted', text: ` · ${u.model}` }) : null),
-          h('span', { class: 'lc-u-tot tnum', text: `${u.tokens_text || '—'} tok · ${meta.join(' · ')}` })),
-        u.breakdown_text ? h('div', { class: 'lc-u-brk muted tnum', text: u.breakdown_text }) : null);
-    })));
-  }
-  const attempts = r.attempts || [];
-  body.append(h('h3', { text: `Delivery attempts (${attempts.length})` }));
-  if (attempts.length) {
-    body.append(h('table', { class: 'attempts' },
-      h('thead', {}, h('tr', {}, ['#', 'Claimed', 'Lease until', 'Outcome'].map((t) => h('th', { scope: 'col', text: t })))),
-      h('tbody', {}, attempts.map((a, i) => h('tr', {},
-        h('td', { text: String(i + 1) }), h('td', { text: preciseTime(a.claimed_at) }),
-        h('td', { text: preciseTime(a.lease_until) }),
-        h('td', { text: a.outcome ? `${a.outcome}${a.outcome_at ? ' at ' + preciseTime(a.outcome_at) : ''}` : 'open' }))))));
-  } else {
-    body.append(h('p', { class: 'muted', text: 'Not claimed by the agent yet.' }));
-  }
-}
+function showDetails(m) { return openPanel('message-details', () => LyraMessageDetails.open(m)); }
 
 // =============================================================================
 // Composer: drafts with images, auto-grow, modes, sending
@@ -12056,21 +11009,6 @@ function renderMention() {
   const noun = hasHumans ? (n === 1 ? 'member' : 'members') : (n === 1 ? 'agent' : 'agents');
   const text = `${n} ${noun} to mention, ${m.items[m.sel].display_name} selected`;
   if ($('mention-status').textContent !== text) $('mention-status').textContent = text;
-}
-
-function insertComposerMention(handle) {
-  if (!handle) return;
-  const ta = $('compose-body');
-  if ($('composer').hidden) return;
-  const before = ta.value.slice(0, ta.selectionStart ?? ta.value.length);
-  const prefix = before && !/\s$/.test(before) ? ' ' : '';
-  B.insertAtSelection(ta, `${prefix}@${handle} `);
-  closeMention();
-  saveDraft();
-  autoGrow();
-  renderImages();
-  renderRoute();
-  ta.focus();
 }
 
 function pickMention(i) {
@@ -12568,31 +11506,6 @@ async function openGroupChat(convId, onMissing) {
   openConv(convId, { user: true, reveal: true, onOpenFailed: onMissing });     // explicit, from Projects: a hidden project comes back
 }
 
-function joinedChatOpts(ctx, cid, cls, text) {
-  const o = text ? { cls, text } : { cls };
-  return ctx?.mode === 'joined' ? Object.assign(o, { joined: true, unread: ctx.unreadForConv?.(cid) || 0, onOpen: () => ctx.onOpenConv(cid) }) : o;
-}
-
-// A chat button for a project or task: the chat icon, an optional label and the unread count.
-function chatButton(convId, name, opts) {
-  const o = opts || {};
-  if (o.joined && convId == null) return null;
-  if (!o.joined && isGuest() && !S.convs.some((c) => c.id === convId) && !(convId != null && S.convArchive.archived_count > 0)) return null;
-  const c = !o.joined && convId != null ? S.convs.find((x) => x.id === convId) : null;
-  const unread = o.joined ? (Number(o.unread) || 0) : (c ? B.ownerUnread(c, S.view) : 0);
-  const label = `Open the ${name} chat` + (unread ? `, ${unread} unread` : '');
-  return h('button', { type: 'button', class: (o.cls || 'ghost') + ' chat-btn' + (o.text ? ' ctl-face' : ' ctl-face is-icon') + (unread ? ' has-unread' : ''),
-    'aria-label': o.text ? null : label, 'data-tip': o.title || label, disabled: !o.joined && convId == null, 'data-conv-id': convId,
-    onclick: (ev) => { ev.stopPropagation(); o.onOpen ? o.onOpen(convId) : openGroupChat(convId); } },
-  icon('chat', 16), o.text ? h('span', { text: o.text }) : null,
-  unread ? h('span', { class: 'count-badge', 'aria-hidden': o.text ? null : 'true', text: unread > 99 ? '99+' : String(unread) }) : null);
-}
-
-function taskLeaderId(t) {
-  if (t.leader_principal_id != null) return t.leader_principal_id;
-  return t.leader ? t.leader.id : null;
-}
-
 const fedProjectsState = () => (!isGuest() && window.LyraFederation?.getProjectsState?.()) || null;
 
 const paneRenderKeys = new WeakMap();
@@ -12679,7 +11592,8 @@ function renderProjects(passive = false, retry = false) {
   });
 }
 
-// Only the form shell is eager. A pending open belongs to one dialog, session and navigation origin.
+// The editors are editor-shell.js (Task #478), then projects-ui.js and members.js. The pending open is here, because
+// navigation and sign-out cancel it.
 let pendingEditor = null;
 function cancelPendingEditor() {
   const editor = pendingEditor;
@@ -12690,386 +11604,8 @@ function cancelPendingEditor() {
   }
 }
 
-function resetEditorShell(task) {
-  const prefix = task ? 'tf' : 'pf';
-  const form = $(task ? 'task-form' : 'project-form');
-  form.reset();
-  form.querySelector('.chat-notification')?.remove();
-  form._notification = form._opener = null;
-  const slot = $(prefix + '-watchdog');
-  slot._seq = (slot._seq || 0) + 1;
-  slot._wd = null;
-  clear(slot).hidden = true;
-  const picker = clear($(task ? 'tf-assignees' : 'pf-members'));
-  picker.inert = false;
-  picker.removeAttribute('aria-busy');
-  $(prefix + '-submit').disabled = true;
-  $(prefix + '-error').textContent = '';
-  delete $(prefix + '-error').dataset.why;
-  _zapText([prefix + '-agent-count', prefix + '-agent-sr']);
-  form.querySelectorAll('.tf-err').forEach((e) => e.remove());
-  showEditorTab(prefix, false);
-  if (task) {
-    _zapVal(['tf-title', 'tf-desc', 'tf-blocked']);
-    if ($('tf-kind')) $('tf-kind').value = 'task';
-    if ($('tf-priority-wrap')) $('tf-priority-wrap').hidden = false;
-    _zapClear(['tf-status', 'tf-priority', 'tf-conflict-fields', 'tf-convert-note']);
-    _zapHide(['tf-blocked-wrap', 'tf-conflict', 'tf-convert-note']);
-    _zapText(['tf-project']);
-    delete $('tf-project').dataset.tip;
-    setTaskDescription('');
-  } else {
-    _zapVal(['pf-name', 'pf-desc']);
-    _zapClear(['pf-status', 'pf-avatar-face']);
-    _zapHide(['pf-avatar-row']);
-    $('pf-avatar').removeAttribute('aria-label');
-  }
-}
-
-function setTaskDescription(value, loading = false) {
-  const desc = $('tf-desc');
-  desc.value = value || '';
-  desc.disabled = loading;
-  desc.placeholder = loading ? 'Loading description…' : '';
-  if (loading) desc.setAttribute('aria-busy', 'true');
-  else desc.removeAttribute('aria-busy');
-}
-
-function syncBlockedField() {
-  $('tf-blocked-wrap').hidden = $('tf-kind')?.value === 'thread' || $('tf-status').value !== 'blocked';
-}
-$('tf-status').addEventListener('change', syncBlockedField);
-$('tf-kind').addEventListener('change', () => {
-  if (pendingEditor?.dialog === $('task-dialog')) syncTaskKindShell($('tf-kind').value, pendingEditor.task);
-});
-
-// Task #345: Type is a pair of toggle buttons (Enter or Space; arrows only move, so moving never converts) over the
-// hidden #tf-kind both editors read. The two tabs are eager too: this shell owns the dialog while the picker loads.
-$('tf-type').onclick = (ev) => {
-  const b = ev.target.closest('[data-kind]');
-  if (!b || $('tf-kind').value === b.dataset.kind) return;
-  $('tf-kind').value = b.dataset.kind;
-  $('tf-kind').dispatchEvent(new Event('change'));
-};
-// The task (tf) and project (pf, Task #349) editors share their two tabs, Details and Agents.
-function showEditorTab(prefix, agents, focus) {
-  for (const [tab, on] of [['details', !agents], ['agents', !!agents]]) {
-    $(prefix + '-tab-' + tab).setAttribute('aria-selected', String(on));
-    $(prefix + '-tab-' + tab).tabIndex = on ? 0 : -1;
-    $(prefix + '-panel-' + tab).inert = !on;
-  }
-  $(prefix === 'tf' ? 'task-dialog' : 'project-dialog').scrollTop = 0;   // a tab starts at its top, never under the sticky head
-  if (focus) $(prefix + (agents ? '-tab-agents' : '-tab-details')).focus();
-}
-const showTaskTab = (agents, focus) => showEditorTab('tf', agents, focus);
-for (const prefix of ['tf', 'pf']) {
-  const tabs = $(prefix + '-tab-details').parentNode, agentsOpen = () => !$(prefix + '-panel-agents').inert;
-  tabs.onclick = (ev) => { const t = ev.target.closest('[role="tab"]'); if (t) showEditorTab(prefix, t.id.endsWith('agents'), true); };
-  tabs.onkeydown = (ev) => {
-    const k = ev.key;
-    if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(k)) return;
-    ev.preventDefault();
-    showEditorTab(prefix, k === 'End' || (k !== 'Home' && !agentsOpen()), true);
-  };
-  // Rows reach the tabs on the selected one.
-  tabs.addEventListener('focusin', (ev) => { if (ev.target.tabIndex < 0) $(prefix + (agentsOpen() ? '-tab-agents' : '-tab-details')).focus(); });
-}
-// A problem on a tab the reader may not be looking at: a red dot that says so. It keeps what it marks (load, title,
-// convert, picker, name, members) and goes only when each is resolved (a failed load: on the next attempt).
-function markEditorTab(prefix, agents, why) {
-  const tab = $(prefix + (agents ? '-tab-agents' : '-tab-details'));
-  const dot = tab.querySelector('.tf-err') || tab.appendChild(h('span', { class: 'tf-err' }, h('span', { class: 'sr-only', text: ', has a problem' })));
-  dot.dataset.why = [...new Set((dot.dataset.why || '').split(' ').concat(why).filter(Boolean))].join(' ');
-}
-const markTaskTab = (agents, why) => markEditorTab('tf', agents, why);
-// Where the keyboard waits while Save or the picker is replaced: the first field, or the Agents tab when it is open.
-const editorHome = (prefix) => ($(prefix + '-panel-agents').inert ? $(prefix === 'tf' ? 'tf-title' : 'pf-name') : $(prefix + '-tab-agents'));
-const taskEditorHome = () => editorHome('tf');
-// The rows of an editor form: the head, the open tab's rows, then the rest (Task #345).
-function editorRowEls(form) {
-  return [...form.children].flatMap((c) => (c.classList.contains('tf-panels') ? [...c.querySelector(':scope > :not([inert])').children]
-    : c.classList.contains('tf-foot') ? [...c.children] : [c]));
-}
-
-function editorPriority(value) {
-  // The API also accepts priorities outside the four UI presets. Keep the exact saved value.
-  const choices = PRIORITIES.some(([key]) => key === value) ? PRIORITIES : [...PRIORITIES, [value, String(value)]];
-  editorOptions('tf-priority', choices, value);
-}
-
-function syncTaskKindShell(kind, t, preset) {
-  const thread = kind === 'thread';
-  if ($('tf-kind')) $('tf-kind').value = thread ? 'thread' : 'task';
-  const noun = thread ? 'thread' : 'task';
-  $('task-dialog-title').textContent = (t ? 'Edit ' : 'New ') + noun;
-  $('tf-submit').textContent = (t ? 'Save ' : 'Create ') + noun;
-  const rp = t && isThread(t) ? t.restore_preview : null;
-  const status = thread
-    ? (preset?.status || (t ? (isThread(t) ? (t.status === 'closed' ? 'closed' : 'open') : defaultThreadStatusFor(t)) : 'open'))
-    : (preset?.status || (t ? (isThread(t) ? (rp?.status || 'open') : t.status) : 'open'));
-  editorOptions('tf-status', thread ? THREAD_STATES : TASK_STATES, status);
-  if ($('tf-priority-wrap')) $('tf-priority-wrap').hidden = thread;
-  for (const b of $('tf-type').children) b.setAttribute('aria-pressed', String(b.dataset.kind === (thread ? 'thread' : 'task')));
-  const prio = !thread && t ? (isThread(t) ? (rp?.priority ?? 1) : (t.priority ?? 1)) : 1;
-  editorPriority(prio);
-  if (!thread) {
-    $('tf-blocked').value = t ? (isThread(t) ? (rp?.blocked_reason || '') : (t.blocked_reason || '')) : '';
-  }
-  syncBlockedField();
-}
-
-function editorOptions(id, choices, value) {
-  const sel = clear($(id));
-  for (const [k, label] of choices) sel.append(h('option', { value: k, selected: k === value, text: label }));
-}
-
-async function readTask(id, signal) {
-  const {task} = await api('GET', `/api/v1/tasks/${id}`, undefined, {}, {signal});
-  if (task?.id !== id || !('description' in task)) throw new Error('Incomplete task details.');
-  return task;
-}
-
-function openProjectDialog(p) { return openEditor('project', p); }
-function openTaskDialog(p, t, preset) { return openEditor('task', p, t, preset); }
-
-// Move focus before replacing a Retry button or disabling Save. Respect any subsequent navigation.
-function retainEditorFocus(field, ...replaced) {
-  const active = document.activeElement;
-  const restore = active === document.body || replaced.some(el => el.contains(active));
-  if (restore) field.focus({preventScroll: true});
-  return (target = field) => {
-    if (document.activeElement === document.body || (restore && document.activeElement === field)) target.focus();
-  };
-}
-
-function openEditor(kind, p, t, preset) {
-  if (!S.board || !S.me || isGuest() || S.session === signingOut || $('main').hidden) return;
-  const opening = t;
-  cancelPendingEditor();
-  panelSeq++;
-  const task = kind === 'task', dialog = $(kind + '-dialog'), opener = document.activeElement;
-  const picker = $(task ? 'tf-assignees' : 'pf-members'), submit = $(task ? 'tf-submit' : 'pf-submit');
-  const session = S.session, origin = panelOrigin();
-  if (task) window.resetTaskDialog?.();
-  else window.resetProjectDialog?.();
-  resetEditorShell(task);
-  $(kind + '-form')._opener = opener;
-  if (task) {
-    const initialKind = preset?.kind || (isThread(t) ? 'thread' : 'task');
-    $('tf-project').replaceChildren(projectAvatar(p, 'xs'), h('span', { class: 'sr-only', text: 'Project: ' }), h('b', { text: p.name }));
-    $('tf-project').dataset.tip = `Project: ${p.name}`;
-    $('tf-title').value = t?.title || '';
-    setTaskDescription(t?.description, t && !('description' in t));
-    syncTaskKindShell(initialKind, t, preset);
-  } else {
-    $('project-dialog-title').textContent = p ? 'Edit project' : 'New project';
-    submit.textContent = p ? 'Save project' : 'Create project';
-    $('pf-name').value = p?.name || '';
-    $('pf-desc').value = p?.description || '';
-    editorOptions('pf-status', PROJECT_STATES, p?.status || 'active');
-    $('pf-status').disabled = !p;
-  }
-
-  async function load() {
-    const request = pendingEditor = {dialog, origin, task: t, controller: new AbortController()};
-    const current = () => {
-      if (pendingEditor !== request) return false;
-      if (dialog.open && session === S.session && session !== signingOut && origin === panelOrigin()) return true;
-      cancelPendingEditor();
-      return false;
-    };
-    const restoreFocus = dialog.open ? retainEditorFocus(editorHome(task ? 'tf' : 'pf'), picker) : null;
-    picker.setAttribute('aria-busy', 'true');
-    picker.textContent = task ? 'Loading assignees…' : 'Loading members…';
-    $(task ? 'tf-tab-agents' : 'pf-tab-agents').querySelector('.tf-err')?.remove();
-    if (!dialog.open) {
-      dialog.showModal();
-      // Focus once. Hydration must never steal the user's caret.
-      $(task ? (preset?.status === 'blocked' ? 'tf-blocked' : 'tf-title') : 'pf-name').focus();
-    }
-    try {
-      let detail;
-      // Mutation responses include a description, but only Owner detail can distinguish
-      // a direct Thread (null preview) from a converted one with saved settings.
-      if (t && (!('description' in t) || (isThread(t) && !('restore_preview' in t)))) {
-        if (!('description' in t)) setTaskDescription('', true);
-        detail = readTask(t.id, request.controller.signal).then(full => {
-          if (!current()) return;
-          const openKind = isThread(opening) ? 'thread' : 'task';
-          const fullKind = isThread(full) ? 'thread' : 'task';
-          const wantKind = $('tf-kind')?.value || openKind;
-          // Merge concurrent server changes only into fields still at the opening value.
-          if ($('tf-title').value === opening.title) $('tf-title').value = full.title;
-          if (!preset?.kind && fullKind !== openKind && wantKind === openKind) {
-            syncTaskKindShell(fullKind, full, preset);
-          } else {
-            if (!preset?.status && wantKind === fullKind && $('tf-status').value === opening.status) {
-              $('tf-status').value = full.status;
-            }
-            if (wantKind === 'task' && fullKind === 'task') {
-              if ($('tf-priority').value === String(opening.priority ?? 1) && full.priority !== opening.priority) editorPriority(full.priority ?? 1);
-              if ($('tf-blocked').value === (opening.blocked_reason || '')) $('tf-blocked').value = full.blocked_reason || '';
-            } else if (wantKind === 'task' && fullKind === 'thread' && full.restore_preview) {
-              const rp = full.restore_preview;
-              if (!preset?.status && $('tf-status').value === 'open') $('tf-status').value = rp.status || 'open';
-              if ($('tf-priority').value === '1') editorPriority(rp.priority ?? 1);
-              if (!$('tf-blocked').value) $('tf-blocked').value = rp.blocked_reason || '';
-            }
-            syncBlockedField();
-          }
-          if ($('tf-desc').disabled || $('tf-desc').value === (opening.description || '')) setTaskDescription(full.description);
-          request.task = t = full;
-        });
-      }
-      await Promise.all([detail, MOD.lazy.load('projects-ui'), ensureMembers()]);
-      if (!current()) return;
-      picker.removeAttribute('aria-busy');
-      if (task) {
-        const openKind = isThread(opening) ? 'thread' : 'task';
-        const fullKind = isThread(t) ? 'thread' : 'task';
-        const openPrio = String(opening?.priority ?? 1);
-        const fullPrio = String(t?.priority ?? 1);
-        // Keep the opening version on overlap so PATCH surfaces the conflict, even after a retry.
-        const overlap = !!(opening && t && t.version !== opening.version && (
-          ($('tf-kind')?.value !== fullKind && fullKind !== openKind) ||
-          ($('tf-title').value !== t.title && t.title !== opening.title) ||
-          ('description' in opening && $('tf-desc').value !== (t.description || '') && t.description !== opening.description) ||
-          ($('tf-status').value !== t.status && t.status !== opening.status) ||
-          (fullKind === 'task' && $('tf-kind')?.value === 'task' && $('tf-priority').value !== fullPrio && fullPrio !== openPrio) ||
-          (fullKind === 'task' && $('tf-kind')?.value === 'task' && $('tf-blocked').value !== (t.blocked_reason || '') && (t.blocked_reason || '') !== (opening.blocked_reason || ''))
-        ));
-        const expectedVersion = overlap ? opening.version : (t ? t.version : null);
-        editTask(p, t, opener, expectedVersion);
-      } else editProject(p, opener);
-      pendingEditor = null;
-      restoreFocus?.();
-    } catch (err) {
-      if (!current()) return;
-      request.controller.abort();
-      if (err.status === 404) {
-        cancelPendingEditor();
-        toast('This task no longer exists.', 'bad');
-        return;
-      }
-      submit.disabled = true;
-      picker.removeAttribute('aria-busy');
-      if (task && $('tf-desc').disabled) {
-        $('tf-desc').removeAttribute('aria-busy');
-        $('tf-desc').placeholder = 'Description unavailable.';
-      }
-      renderLazyError(picker, () => { if (current()) load(); }, err);
-      markEditorTab(task ? 'tf' : 'pf', true, 'load');
-      restoreFocus?.(picker.querySelector('button'));
-    }
-  }
-  return load();
-}
-
-// The same arrow and textarea rules apply before and after the picker bundle takes over.
-function textareaAtEdge(ta, dir) {
-  if (ta.selectionStart !== ta.selectionEnd) return false;
-  const pos = ta.selectionStart, val = ta.value;
-  if (!val) return true;
-  if (dir < 0 && pos === 0) return true;
-  if (dir < 0 && val.lastIndexOf('\n', pos - 1) !== -1) return false;
-  if (dir > 0 && pos === val.length) return true;
-  if (dir > 0 && val.indexOf('\n', pos) !== -1) return false;
-  const cs = getComputedStyle(ta);
-  const mirror = document.createElement('div');
-  const mark = () => h('span', { text: '\u200b' });
-  const first = mark(), caret = mark(), last = mark();
-  const s = mirror.style;
-  s.position = 'fixed'; s.left = '-9999px'; s.top = '0'; s.visibility = 'hidden';
-  s.boxSizing = 'content-box';
-  s.width = Math.max(1, ta.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)) + 'px';
-  s.font = cs.font; s.letterSpacing = cs.letterSpacing; s.wordSpacing = cs.wordSpacing;
-  s.lineHeight = cs.lineHeight; s.tabSize = cs.tabSize;
-  s.whiteSpace = 'pre-wrap'; s.overflowWrap = 'break-word'; s.wordBreak = cs.wordBreak;
-  mirror.append(first, val.slice(0, pos), caret, val.slice(pos), last);
-  document.body.append(mirror);
-  try {
-    const targetTop = caret.getBoundingClientRect().top;
-    const edgeTop = (dir < 0 ? first : last).getBoundingClientRect().top;
-    return Math.abs(targetTop - edgeTop) < 2;
-  } finally {
-    mirror.remove();
-  }
-}
-
-function loadingEditorRows(form) {
-  const rows = [];
-  for (const child of editorRowEls(form)) {
-    const items = [...child.querySelectorAll('input, textarea, select, button')].filter(el =>
-      !el.matches(':disabled, [aria-hidden="true"]') && !el.closest('[hidden], [inert]') && el.getClientRects().length);
-    if (items.length) rows.push({ kind: 'row', items });
-  }
-  return rows;
-}
-
-function routeEditorKey(ev, formRows = loadingEditorRows, focusRow = row => row.items[0].focus()) {
-  if (ev.isComposing || ev.keyCode === 229) return;
-  const form = ev.currentTarget.querySelector('form');
-  if (!form) return;
-  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key === 'Enter') {
-    ev.preventDefault();
-    const submit = form.querySelector('[type="submit"]');
-    if (!submit || !submit.disabled) form.requestSubmit();
-    return;
-  }
-  if (ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
-  if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(ev.key)) return;
-  if (ev.target.closest?.('[role="listbox"], [role="menu"]')) return;
-  const rows = formRows(form);
-  const rowIndex = rows.findIndex(r => r.items ? r.items.includes(ev.target)
-    : r.el ? r.el.contains(ev.target) : r.root.contains(ev.target));
-  if (rowIndex < 0) return;
-  const entry = rows[rowIndex];
-  if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
-    if (entry.kind !== 'row' || entry.items.length < 2 || ev.target.tagName === 'TEXTAREA') return;
-    // A text field keeps its caret keys; at its edge (Name next to Status, Task #349) the arrow moves on.
-    const t = ev.target, end = ev.key === 'ArrowRight' ? t.value?.length : 0;
-    if (t.tagName === 'INPUT' && !(t.selectionStart === t.selectionEnd && t.selectionStart === end)) return;
-    const col = entry.items.indexOf(ev.target);
-    if (col < 0) return;
-    ev.preventDefault();
-    entry.items[col + (ev.key === 'ArrowRight' ? 1 : -1)]?.focus();
-    return;
-  }
-  const dir = ev.key === 'ArrowDown' ? 1 : -1;
-  if (ev.target.tagName === 'TEXTAREA' && !textareaAtEdge(ev.target, dir)) return;
-  ev.preventDefault();
-  if (rows[rowIndex + dir]) focusRow(rows[rowIndex + dir], dir);
-}
-
-for (const dialog of [$('project-dialog'), $('task-dialog')]) {
-  dialog.addEventListener('keydown', ev => {
-    if (!dialog.dataset.formRouted) routeEditorKey(ev);
-  });
-  dialog.addEventListener('close', () => {
-    if (dialog.open) return;
-    if (pendingEditor?.dialog === dialog) cancelPendingEditor();
-    const form = dialog.querySelector('form');
-    const key = form._opener?.dataset.focus;
-    form._opener = form._notification = null;
-    form.querySelector('.chat-notification')?.remove();
-    // A live repaint can replace the opener even while members.js is still loading.
-    if (key && (document.activeElement === document.body || dialog.contains(document.activeElement))) {
-      let opener = document.querySelector('[data-focus="' + CSS.escape(key) + '"]');
-      if ((!opener || !opener.getClientRects().length) && /^(chat-edit-|conv-overflow|conv-face-)/.test(key)) {
-        opener = visHdrBtn('.chat-edit, .conv-overflow-btn, .conv-face-btn, .task-badge-btn, .conv-search-btn');
-      }
-      if (opener && !opener.closest('[hidden], [inert]') && opener.getClientRects().length)
-        opener.focus({preventScroll:true});
-    }
-  });
-  // Even programmatic submission during a cold load must not navigate or reuse an old picker.
-  dialog.addEventListener('submit', ev => {
-    if (!dialog.open || pendingEditor?.dialog === dialog) {
-      ev.preventDefault();
-      ev.stopPropagation();
-    }
-  }, true);
-}
+function openProjectDialog(p) { return openPanel('editor-shell', () => openEditor('project', p)); }
+function openTaskDialog(p, t, preset) { return openPanel('editor-shell', () => openEditor('task', p, t, preset)); }
 
 function openTaskHistory(...args) { return openPanel('projects-ui', current => showTaskHistory(current, ...args)); }
 function jumpToTask(...args) { return openPanel('projects-ui', () => revealTask(...args)); }
