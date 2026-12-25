@@ -324,6 +324,192 @@ class BillingMixin:
         (actor['id'],)).fetchone():
       raise ApiError(403, 'consul_required', 'the Owner or a sitting Consul is required')
 
+  def _message_usage_audit(self, c, m, viewer, is_admin):
+    """Per-turn token & cost entries for a message (Owner / admitted Consul only; None for everyone else)."""
+    try:
+      self._billing_operator(c, viewer, bool(is_admin) or (viewer is not None and viewer['kind'] == 'owner'))
+    except ApiError:
+      return None
+    rows = c.execute(
+      'SELECT u.*, p.display_name FROM usage_ledger u JOIN principals p ON p.id=u.principal_id '
+      'WHERE u.message_id=? ORDER BY u.finished_at ASC, u.principal_id ASC, u.turn_id ASC, u.line_no ASC',
+      (m['id'],),
+    ).fetchall()
+    if not rows and m['reply_to_id'] is not None:
+      sender = c.execute('SELECT kind FROM principals WHERE id=?', (m['sender_id'],)).fetchone()
+      if sender and sender['kind'] == 'agent':
+        rows = c.execute(
+          'SELECT u.*, p.display_name FROM usage_ledger u JOIN principals p ON p.id=u.principal_id '
+          'WHERE u.principal_id=? AND u.message_id=? '
+          'ORDER BY u.finished_at ASC, u.turn_id ASC, u.line_no ASC',
+          (m['sender_id'], m['reply_to_id']),
+        ).fetchall()
+    if not rows:
+      return []
+
+    from .registry import POOL_USAGE_TTL, pool_kind_of, reset_time, window_seconds
+    now = self.now()
+    grouped = {}
+    order = []
+    for r in rows:
+      key = (r['principal_id'], r['turn_id'])
+      if key not in grouped:
+        grouped[key] = []
+        order.append(key)
+      grouped[key].append(r)
+
+    pool_cache = {}
+    win_tok_cache = {}
+
+    def _pool_share(pid, turn_tokens, turn_finished_at):
+      if not turn_tokens or turn_tokens <= 0:
+        return None
+      if pid not in pool_cache:
+        pool_cache[pid] = c.execute(
+          'SELECT p.* FROM principals x JOIN pools p ON p.id=x.pool_id WHERE x.id=?',
+          (pid,),
+        ).fetchone()
+      pool = pool_cache[pid]
+      if pool_kind_of(pool) != 'cloud':
+        return None
+      usage_obj = loads(pool['usage'], None)
+      if not isinstance(usage_obj, dict):
+        return None
+      candidates = []
+      for metric in usage_obj.get('metrics') or ():
+        if not isinstance(metric, dict) or window_seconds(metric) != 18000:
+          continue
+        seen = metric.get('_reported_at', pool['reported_at'])
+        if seen is None or isinstance(seen, bool) or not isinstance(seen, (int, float)):
+          continue
+        if not (0.0 <= now - float(seen) <= POOL_USAGE_TTL):
+          continue
+        resets = reset_time(metric.get('resets_at'))
+        if resets is None or resets <= now:
+          continue
+        win_start = resets - 18000.0
+        if not (win_start <= turn_finished_at <= resets):
+          continue
+        used_pct = metric.get('used_pct')
+        if used_pct is None and metric.get('remaining_pct') is not None and not isinstance(metric.get('remaining_pct'), bool):
+          used_pct = 100.0 - float(metric['remaining_pct'])
+        if isinstance(used_pct, bool) or not isinstance(used_pct, (int, float)) or not math.isfinite(used_pct) or used_pct <= 0:
+          continue
+        candidates.append((metric, win_start, resets, float(used_pct)))
+      if not candidates:
+        return None
+      ungrouped = [item for item in candidates if not item[0].get('group')]
+      if ungrouped:
+        _, win_start, resets, used_pct = ungrouped[0]
+      elif len(candidates) == 1:
+        _, win_start, resets, used_pct = candidates[0]
+      else:
+        return None
+      wkey = (pool['id'], win_start, resets)
+      if wkey not in win_tok_cache:
+        win_tok_cache[wkey] = int(c.execute(
+          'SELECT COALESCE(SUM('
+          'COALESCE(input_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)'
+          '+COALESCE(output_tokens,0)+COALESCE(thinking_tokens,0)), 0) '
+          'FROM usage_ledger '
+          'WHERE principal_id IN (SELECT id FROM principals WHERE pool_id=?) '
+          'AND pool_id IS NULL AND finished_at>=? AND finished_at<=? AND usage_missing=0',
+          (pool['id'], win_start, resets),
+        ).fetchone()[0] or 0)
+      win_tokens = win_tok_cache[wkey]
+      if win_tokens <= 0:
+        return None
+      est = min(used_pct, used_pct * (float(turn_tokens) / float(win_tokens)))
+      return round(est, 1) if est >= 0.1 else round(est, 2)
+
+    entries = []
+    for pid, turn_id in order:
+      grp = grouped[(pid, turn_id)]
+      has_tok = any((not r['usage_missing']) and any(r[f] is not None for f in TOKEN_FIELDS) for r in grp)
+      if has_tok:
+        toks = {f: sum(int(r[f] or 0) for r in grp) for f in TOKEN_FIELDS}
+        total_tokens = sum(toks.values())
+        prompt = toks['input_tokens'] + toks['cache_read_tokens'] + toks['cache_write_tokens']
+        cached_pct = (round(100 * toks['cache_read_tokens'] / prompt)
+                      if prompt > 0 and any(r['cache_read_tokens'] is not None for r in grp) else None)
+        parts = []
+        if toks['input_tokens']:
+          parts.append(f"in {tok_text(toks['input_tokens'])}")
+        if toks['cache_read_tokens']:
+          hit = f' ({cached_pct}%)' if cached_pct is not None else ''
+          parts.append(f"cache {tok_text(toks['cache_read_tokens'])}{hit}")
+        if toks['cache_write_tokens']:
+          parts.append(f"write {tok_text(toks['cache_write_tokens'])}")
+        if toks['output_tokens']:
+          parts.append(f"out {tok_text(toks['output_tokens'])}")
+        if toks['thinking_tokens']:
+          parts.append(f"think {tok_text(toks['thinking_tokens'])}")
+        tokens_text = tok_text(total_tokens)
+        breakdown_text = ' / '.join(parts)
+      else:
+        toks = {f: None for f in TOKEN_FIELDS}
+        total_tokens = None
+        cached_pct = None
+        tokens_text = None
+        breakdown_text = ''
+
+      model_weights = {}
+      providers = []
+      by_curr = {}
+      sources = set()
+      outcome = None
+      last_finished = max(float(r['finished_at']) for r in grp)
+      for r in grp:
+        if r['provider'] and r['provider'] not in providers:
+          providers.append(r['provider'])
+        if r['model']:
+          rtok = sum(int(r[f] or 0) for f in TOKEN_FIELDS)
+          model_weights[r['model']] = model_weights.get(r['model'], 0) + rtok
+        src = r['cost_source'] or 'unpriced'
+        sources.add(src)
+        amt = r['cost_nanos'] if r['cost_nanos'] is not None else r['cost_nusd']
+        if src != 'unpriced' and amt is not None:
+          code = r['currency'] or 'USD'
+          by_curr[code] = by_curr.get(code, 0) + int(amt)
+        if r['outcome'] is not None:
+          outcome = r['outcome']
+
+      models = sorted(model_weights, key=lambda name: (-model_weights[name], name))
+      model = ' + '.join(models) if models else ''
+      provider = ' + '.join(providers) if providers else ''
+      if not by_curr:
+        cost_text = None
+        cost_source = 'unpriced'
+      else:
+        cost_text = ' + '.join(money(amt, code) for code, amt in sorted(by_curr.items()))
+        if len(sources) == 1:
+          cost_source = next(iter(sources))
+        elif 'unpriced' in sources:
+          cost_source = 'partial'
+        else:
+          cost_source = 'mixed'
+
+      entry = {
+        'principal_id': pid,
+        'display_name': grp[0]['display_name'],
+        'provider': provider,
+        'model': model,
+        **toks,
+        'total_tokens': total_tokens,
+        'tokens_text': tokens_text,
+        'breakdown_text': breakdown_text,
+        'cached_pct': cached_pct,
+        'cost_text': cost_text,
+        'cost_source': cost_source,
+        'outcome': outcome,
+        'turn_id': turn_id,
+      }
+      share = _pool_share(pid, total_tokens, last_finished) if all(r['pool_id'] is None for r in grp) else None
+      if share is not None:
+        entry['pool_share_est'] = share
+      entries.append(entry)
+    return entries
+
   # --- ingest -----------------------------------------------------------------------------------------------------
 
   def ingest_usage(self, principal, body):

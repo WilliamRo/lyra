@@ -2600,7 +2600,7 @@ def h_cancel(ctx, mid):
 
 @route('GET', r'/api/v1/messages/(\d+)/lifecycle', EITHER)
 def h_lifecycle(ctx, mid):
-  return ctx.app.message_lifecycle(ctx.principal, int(mid), include_all=ctx.can_read_all)
+  return ctx.app.message_lifecycle(ctx.principal, int(mid), include_all=ctx.can_read_all, is_admin=ctx.is_admin)
 
 
 @route('PUT', r'/api/v1/messages/(\d+)/reactions/([^/]+)', SHARED)

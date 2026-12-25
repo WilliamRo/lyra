@@ -3490,7 +3490,7 @@ class MessagingMixin:
       self._notify_control_waiters()
     return {'message': self.message_view(mid, viewer=actor)}
 
-  def message_lifecycle(self, viewer, mid, include_all=False):
+  def message_lifecycle(self, viewer, mid, include_all=False, *, is_admin=False):
     with self.db.read() as c:
       m = c.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
       if not m:
@@ -3541,6 +3541,7 @@ class MessagingMixin:
           'ORDER BY id LIMIT 1',
           (m['conversation_id'], mid, m['comment_thread_id'], mid, m['recipient_id'], mid, reacted_at, reacted_at),
         ).fetchone()
+      usage = self._message_usage_audit(c, m, viewer, is_admin)
     def _ms(start, end):
       if start is None or end is None:
         return None
@@ -3575,6 +3576,7 @@ class MessagingMixin:
         'total_round_trip': _ms(m['created_at'], response_at),
       },
       'attempts': [dict(a) for a in attempts],
+      **({'usage': usage} if usage is not None else {}),
     }
 
   def _maybe_start_thinking_in_tx(self, c, agent, m, is_deliv, now, *, read_with=()):

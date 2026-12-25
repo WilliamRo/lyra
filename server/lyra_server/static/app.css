@@ -1801,6 +1801,12 @@ dialog.sheet .sheet-form .sheet-actions {
 .attempts { width: 100%; border-collapse: collapse; font-size: .8rem; }
 .attempts th, .attempts td { text-align: left; padding: .3rem .4rem; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 .attempts th { color: var(--muted); font-weight: 600; }
+.lc-usage, .lc-u-row { display: grid; gap: .45rem; }
+.lc-u-row { gap: .2rem; padding: .45rem .6rem; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+.lc-u-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: .25rem .6rem; font-size: .82rem; }
+.lc-u-who, .lc-u-brk { min-width: 0; overflow-wrap: anywhere; }
+.lc-u-tot { font-weight: 600; color: var(--text); }
+.lc-u-brk { font-size: .76rem; }
 
 /* ============================================================================
    9b. Wave 2: toasts, control plane, group chats, Senate Servers

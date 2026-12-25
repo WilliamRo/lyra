@@ -10739,6 +10739,11 @@ function openMsgMenu(ev, m) {
       }
     }
   }
+  if (!isGuest() && cur.id && !cur.local && (cur.sender?.kind === 'agent' || cur.recipient?.kind === 'agent' || cur.deliveries?.length)) {
+    menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'details',
+      onclick: () => { closeMsgMenu(false); showDetails(cur); } },
+      ctxIcon('info'), h('span', { class: 'ctx-label', text: 'Details' })));
+  }
   const humanSender = !isMine(cur) && !cur.local && cur.sender && (cur.sender.kind === 'owner' || cur.sender.kind === 'guest');
   if (humanSender && canMessagePerson(cur.sender)) {
     menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'message-person',
@@ -11518,6 +11523,18 @@ async function showDetails(m) {
       return h('div', { class: 'dur-row' + (k === 'total_round_trip' ? ' is-total' : ''), role: 'listitem' },
         h('span', { text: label }), h('span', { class: 'track' }, fill), h('span', { class: 'val', text: fmtMs(d[k]) }));
     })));
+  if (Array.isArray(r.usage) && r.usage.length) {
+    body.append(h('h3', { text: 'Token & cost' }), h('div', { class: 'lc-usage', role: 'list', 'aria-label': 'Token and cost' }, r.usage.map((u) => {
+      const meta = [u.cost_text ? (u.cost_source === 'partial' ? `${u.cost_text} (partial)` : u.cost_text) : 'unpriced'];
+      if (u.pool_share_est != null) meta.push(`~${u.pool_share_est}% of 5h pool (est.)`);
+      if (u.outcome && u.outcome !== 'ok') meta.push(u.outcome);
+      return h('div', { class: 'lc-u-row', role: 'listitem' },
+        h('div', { class: 'lc-u-top' },
+          h('span', { class: 'lc-u-who' }, h('strong', { text: u.display_name || '' }), u.model ? h('span', { class: 'muted', text: ` · ${u.model}` }) : null),
+          h('span', { class: 'lc-u-tot tnum', text: `${u.tokens_text || '—'} tok · ${meta.join(' · ')}` })),
+        u.breakdown_text ? h('div', { class: 'lc-u-brk muted tnum', text: u.breakdown_text }) : null);
+    })));
+  }
   const attempts = r.attempts || [];
   body.append(h('h3', { text: `Delivery attempts (${attempts.length})` }));
   if (attempts.length) {
