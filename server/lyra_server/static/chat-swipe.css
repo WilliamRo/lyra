@@ -10,6 +10,7 @@ body:has(.chats.swipe-ready[data-view="thread"]) {
 }
 .chats.swipe-ready :is(#messages, #ext-thread-view .ext-thread-scroll) :is(.md-pre, .md-table-wrap, .md-math-block, .image-strip) {
   overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y pinch-zoom;
 }
 .chats.is-swiping { overflow: hidden; isolation: isolate; }
 .chats.is-swiping[data-view="thread"] .conv-list-wrap {

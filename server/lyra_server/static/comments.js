@@ -2801,6 +2801,8 @@
         return;
       }
       if (pill.dataset.widgetPill === '1' && !pill.hidden) return;
+      var msgMenu = root.document.getElementById('msg-menu');
+      if (msgMenu && !msgMenu.hidden) { hidePill(); return; }
       var conv = d.getConv ? d.getConv() : null;
       if (!conv || !canWrite(conv) || (d.hasModalOpen && d.hasModalOpen())) {
         hidePill();
@@ -2988,6 +2990,7 @@
         return found;
       },
       onEvent: onEvent,
+      hasHighlightAt: function (ev, mid) { return hits(ev, mid).length > 0; },
       updateMobilePill: updateMobilePill,
       hidePill: hidePill,
       resetConv: resetConv,

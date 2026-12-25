@@ -1740,6 +1740,51 @@
     return card;
   }
 
+  var NUM_CELL_RE = /^(?:n\/a|[+\-\u2212\u2013\u2014\u00b1~\u2248<>≤≥$€¥£0-9.,/:%()\s×x]+)$/i;
+
+  function cellVisualWidth(s) {
+    var w = 0;
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      w += (c >= 0x1100 && (c <= 0x11ff || c >= 0x2e80)) ? 2 : 1;
+    }
+    return w;
+  }
+
+  function tableCellMetrics(td) {
+    var hasBr = false;
+    var parts = [''];
+    function walk(node) {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        parts[parts.length - 1] += node.nodeValue || '';
+        return;
+      }
+      if (node.tagName === 'BR') {
+        hasBr = true;
+        parts.push('');
+        return;
+      }
+      var kids = node.childNodes || [];
+      for (var i = 0; i < kids.length; i++) walk(kids[i]);
+    }
+    walk(td);
+    var maxW = 0, full = '';
+    for (var i = 0; i < parts.length; i++) {
+      var line = parts[i].replace(/\s+/g, ' ').trim();
+      if (!line) continue;
+      if (full) full += ' ';
+      full += line;
+      var lw = cellVisualWidth(line);
+      if (lw > maxW) maxW = lw;
+    }
+    return {
+      maxW: maxW,
+      nonEmpty: !!full,
+      isNum: !!full && !hasBr && full.length <= 24 && NUM_CELL_RE.test(full),
+    };
+  }
+
   function renderBlocksInto(blocks, parent, ctx) {
     var doc = ctx.doc;
     blocks.forEach(function (b) {
@@ -1819,16 +1864,47 @@
           thead.appendChild(hr);
           table.appendChild(thead);
           var tbody = doc.createElement('tbody');
+          var multi = b.head.length >= 3;
+          var cols = multi ? b.head.map(function () { return { maxW: 0, any: false, allNum: true, cells: [] }; }) : null;
           b.rows.forEach(function (row) {
             var tr = doc.createElement('tr');
             row.forEach(function (cell, ci) {
               var td = doc.createElement('td');
               if (b.align[ci]) td.className = 'ta-' + b.align[ci][0];
               renderInlineInto(cell, td, ctx);
+              if (td.querySelectorAll) {
+                var codes = td.querySelectorAll('code');
+                for (var k = 0; k < codes.length; k++) {
+                  var ct = (codes[k].textContent || '').trim();
+                  if (ct && ct.length <= 24 && !/\s/.test(ct)) {
+                    codes[k].className = codes[k].className ? codes[k].className + ' md-code-tok' : 'md-code-tok';
+                  }
+                }
+              }
+              if (cols && cols[ci]) {
+                var cm = tableCellMetrics(td);
+                var col = cols[ci];
+                col.cells.push(td);
+                if (cm.nonEmpty) {
+                  col.any = true;
+                  if (cm.maxW > col.maxW) col.maxW = cm.maxW;
+                  if (!cm.isNum) col.allNum = false;
+                }
+              }
               tr.appendChild(td);
             });
             tbody.appendChild(tr);
           });
+          if (cols) {
+            cols.forEach(function (col) {
+              if (!col.any) return;
+              var cls = (col.allNum || col.maxW <= 10) ? 'md-col-nowrap'
+                : (col.maxW >= 20 ? 'md-col-wide' : 'md-col-med');
+              col.cells.forEach(function (td) {
+                td.className = td.className ? td.className + ' ' + cls : cls;
+              });
+            });
+          }
           table.appendChild(tbody);
           n.appendChild(table);
           break;

@@ -105,23 +105,33 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
 .md-pre { margin: 0; padding: .6rem .7rem; overflow-x: auto; white-space: pre; tab-size: 2;
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .84em; line-height: 1.5; }
 
-.md-table-wrap { margin: 0 0 .5em; max-width: 100%; overflow-x: auto; border-radius: 8px;
-  border: 1px solid var(--line, #e2e5ea); overscroll-behavior-x: contain; }
+.md-table-wrap { margin: 0 0 .5em; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 8px;
+  border: 1px solid var(--line, #e2e5ea); overscroll-behavior-x: contain; touch-action: pan-x pan-y pinch-zoom; }
 .md-table-wrap:focus-visible { outline: 2px solid var(--focus, var(--accent, #2d5bd2)); outline-offset: 2px; }
 .md-table { border-collapse: collapse; font-size: .9em; min-width: 100%;
   font-variant-numeric: tabular-nums; }
 .md-table th, .md-table td { padding: .4rem .65rem; border-bottom: 1px solid var(--line, #e2e5ea);
   text-align: left; vertical-align: top; overflow-wrap: break-word; word-break: normal; }
-.md-table code { overflow-wrap: anywhere; }
+.md-table code, .md-table .md-code { overflow-wrap: normal; word-break: normal; }
+.md-table code.md-code-tok { white-space: nowrap; }
+.md-table .md-link { overflow-wrap: break-word; }
+.md-table .md-msg-ref, .md-table .md-msg-ref-id { white-space: nowrap; overflow-wrap: normal; }
 .md-table th { font-weight: 650; font-size: .94em; background: var(--table-head, rgba(127, 140, 160, .08)); white-space: nowrap;
   border-bottom-color: var(--line-strong, #cdd1d6); }
 /* Keep row labels readable in comparisons. Two-column key/value tables stay compact. */
 .md-table tr > :is(th, td):first-child:nth-last-child(n+3) { min-width: 7.5em; }
+.md-table td.ta-r, .md-table td.md-col-nowrap { white-space: nowrap; }
+.md-table td.md-col-med { min-width: 8em; }
+.md-table td.md-col-wide { min-width: 14em; }
 .md-table tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--table-head, rgba(127, 140, 160, .08)) 45%, transparent); }
 .md-table tbody tr:hover td { background: var(--hover, rgba(45, 91, 210, .05)); }
 .md-table tr:last-child td { border-bottom: 0; }
 .md-table .ta-c { text-align: center; }
 .md-table .ta-r { text-align: right; }
+@media (max-width: 640px) {
+  .md-table { font-size: .86em; }
+  .md-table th, .md-table td { padding: .36rem .55rem; }
+}
 
 .md-math-block { margin: .3em 0 .6em; overflow-x: auto; overflow-y: hidden; max-width: 100%; }
 .md-math-inline .katex { font-size: 1.05em; }

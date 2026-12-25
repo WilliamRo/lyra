@@ -9,6 +9,7 @@
 
   function openMsgSelectionMenu(ev, m, selCtx) {
     closeMsgMenu(false); closeRefChoiceMenu(false); closeTaskPriorityMenu(false);
+    commentsUI?.hidePill?.();
     const menu = clear($('msg-menu'));
     const cur = currentMsg(m.id) || m;
     menu.append(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'copy-selection',
@@ -24,11 +25,20 @@
       ? selCtx.range.getBoundingClientRect() : null);
     const rowRect = (ev.currentTarget && ev.currentTarget.getBoundingClientRect ? ev.currentTarget : selCtx.msgEl).getBoundingClientRect();
     menu.hidden = false;
-    const x = fromKeys ? (r && r.width ? r.left : rowRect.left + 24) : ev.clientX;
-    const y = fromKeys ? (r && r.height ? r.bottom + 4 : rowRect.top + 24) : ev.clientY;
+    let x, y;
+    if (ev.type === 'touch-selection') {
+      const cx = ev.clientX || (r && r.width ? r.left + r.width / 2 : rowRect.left + 24);
+      x = cx - menu.offsetWidth / 2;
+      const below = r && r.height ? r.bottom + 8 : ev.clientY + 8;
+      const above = r && r.height ? r.top - menu.offsetHeight - 8 : ev.clientY - menu.offsetHeight - 8;
+      y = (below + menu.offsetHeight <= window.innerHeight - 8 || above < 8) ? below : above;
+    } else {
+      x = fromKeys ? (r && r.width ? r.left : rowRect.left + 24) : ev.clientX;
+      y = fromKeys ? (r && r.height ? r.bottom + 4 : rowRect.top + 24) : ev.clientY;
+    }
     menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + 'px';
     menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + 'px';
-    menu.querySelector('[role="menuitem"]').focus();
+    menu.querySelector('[role="menuitem"]').focus({ preventScroll: true });
     const box = $('messages');
     S.msgMenu = { id: cur.id, scrollTop: box.scrollTop, scrollLeft: box.scrollLeft };
   }

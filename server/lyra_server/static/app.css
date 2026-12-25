@@ -1256,7 +1256,7 @@ html[data-kb="1"] .task-strip { display: none; }
 
 .messages { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: .9rem .9rem 1.2rem; display: flex; flex-direction: column;
   gap: .7rem; overscroll-behavior: contain; }
-.msg { flex: none; display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: .5rem; max-width: min(760px, 92%); align-self: flex-start; }
+.msg { flex: none; min-width: 0; display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: .5rem; max-width: min(760px, 92%); align-self: flex-start; }
 .msg.mine { grid-template-columns: minmax(0, 1fr); align-self: flex-end; }
 .bubble { min-width: 0; background: var(--bubble-them); border: 1px solid var(--line); border-radius: 14px;
   border-top-left-radius: 6px; padding: .5rem .75rem .55rem; overflow-wrap: anywhere; }
@@ -1271,7 +1271,7 @@ html[data-kb="1"] .task-strip { display: none; }
 .quote-text { display: block; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .quote:hover { color: var(--text); border-left-color: var(--accent); background: transparent; }
 .quote:focus-visible { outline-offset: 1px; }
-.msg-body { font-size: .95rem; }
+.msg-body { min-width: 0; font-size: .95rem; }
 .image-strip { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .4rem; }
 .image-strip:empty { display: none; }
 .image-strip img { width: 120px; height: 72px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line);
@@ -1755,6 +1755,9 @@ html[data-kb="1"] dialog[open]:is(.drawer-sheet,.cfg-drawer,.spend-sheet,.hooks-
   user-select: text;
 }
 @media (pointer: coarse) {
+  .messages .msg-body {
+    touch-action: manipulation;
+  }
   .messages .md-hash,
   .messages .md-msg-ref {
     -webkit-touch-callout: none;
