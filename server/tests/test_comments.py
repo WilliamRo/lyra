@@ -83,7 +83,7 @@ class CommentsTests(ServerCase):
   def test_v24_to_v25_migration_and_restart_persistence(self):
     self.assertIn('comment_threads', backup.TABLES)
     self.assertIn('charter_revisions', backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 68)
+    self.assertEqual(SCHEMA_VERSION, 69)
     data_dir = Path(tmpdir())
     try:
       clock = Clock()
@@ -434,6 +434,7 @@ class CommentsTests(ServerCase):
     self.assertEqual(set(gb), {
       'viewer', 'guest_faces', 'owner', 'agents', 'projects', 'conversations', 'settings',
       'hosts', 'pools', 'needs', 'server_storage', 'last_event_id', 'favorites', 'questions_open',
+      'atrium_rev', 'atrium_count',
     })
 
     # Guest can create comment on shared project chat (even on a question card, skipping _check_guest_card_reply)

@@ -37,7 +37,7 @@ def _drain_claims(app, agent_client):
 
 class GuestAgentPermissionMigrationTests(ServerCase):
   def test_v42_upgrade_default_off_idempotent_downgrade_and_backup_roundtrip(self):
-    self.assertEqual(SCHEMA_VERSION, 68)
+    self.assertEqual(SCHEMA_VERSION, 69)
     self.assertIn('guest_invites', backup.TABLES)
     o = self.owner()
     proj = self.api(o, 'POST', 'projects', {'name': 'Migr'})['project']
@@ -135,8 +135,8 @@ class GuestAgentPermissionMigrationTests(ServerCase):
     for _ in range(2):
       migrated = Database(copy_db)
       try:
-        self.assertEqual(migrated._version(), 68)
-        self.assertEqual(migrated.one("SELECT value FROM meta WHERE key='schema_version'")[0], '68')
+        self.assertEqual(migrated._version(), 69)
+        self.assertEqual(migrated.one("SELECT value FROM meta WHERE key='schema_version'")[0], '69')
         cols = {r[1] for r in migrated.all('PRAGMA table_info(guest_invites)')}
         self.assertIn('can_message_agents', cols)
         vals = {r['id']: r['can_message_agents'] for r in migrated.all('SELECT id, can_message_agents FROM guest_invites')}

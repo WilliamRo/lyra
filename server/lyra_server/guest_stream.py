@@ -23,8 +23,8 @@ AUTH_EVERY = 30.0
 TASK_NOW_TYPES = frozenset(('presence', 'message', 'message_state', 'message_progress', 'guest_scope', 'project',
                             'principal'))
 # Event kinds that guest_event_updates can turn into something for a guest; every other kind gives nothing.
-UPDATE_TYPES = frozenset(('favorite', 'principal', 'guest_scope', 'question', 'message', 'reaction', 'conversation',
-                          'comment', 'pin', 'widget', 'widget_action', 'widget_chat', 'widget_lease',
+UPDATE_TYPES = frozenset(('favorite', 'guest_atrium', 'principal', 'guest_scope', 'question', 'message', 'reaction',
+                          'conversation', 'comment', 'pin', 'widget', 'widget_action', 'widget_chat', 'widget_lease',
                           'project', 'task_history'))
 CONV_TYPES = frozenset(('message', 'reaction', 'comment', 'pin', 'widget', 'widget_action', 'widget_chat',
                         'widget_lease'))
@@ -119,7 +119,7 @@ class GuestStream:
     t, p, sc = ev['type'], ev['payload'], self.scope
     if t not in UPDATE_TYPES:
       return False
-    if t == 'favorite':
+    if t in ('favorite', 'guest_atrium'):
       return p.get('principal_id') == self.gid
     if t == 'guest_scope':
       return p.get('guest_id') == self.gid

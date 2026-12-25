@@ -128,7 +128,7 @@ class GuestOriginTests(ServerCase):
     self.api(owner, 'POST', 'admin/guests/999999/shell-sessions/revoke', {}, expected=404)
 
   def test_migration_live_proof_legacy_read_only_backup_and_offline_rollback(self):
-    self.assertEqual(SCHEMA_VERSION, 68)
+    self.assertEqual(SCHEMA_VERSION, 69)
     owner = self.owner()
     guests = [self.signup(owner, 'migration' + str(n))[1] for n in range(6)]
     now = self.clock()
@@ -151,7 +151,7 @@ class GuestOriginTests(ServerCase):
           c.execute('INSERT INTO web_sessions VALUES (?,?,?,?,?,?)', (sid, uid, 1, now - age, now, now + ttl))
         c.commit()
       with closing(Database(dbfile, clock=self.clock)) as db:
-        self.assertEqual(db._version(), 68)
+        self.assertEqual(db._version(), 69)
         self.assertEqual([tuple(r) for r in db.all('SELECT principal_id,origin FROM guest_shell_origins')],
                          [(guests[0], ALPHA)])
         self.assertEqual(json.loads(db.one('SELECT value FROM owner_prefs WHERE key=?', (TRUSTED_ORIGINS_KEY,))[0]),
@@ -211,5 +211,5 @@ class GuestOriginTests(ServerCase):
         self.assertEqual(c.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
         self.assertFalse(c.execute('PRAGMA foreign_key_check').fetchall())
       with closing(Database(restored)) as db:
-        self.assertEqual(db._version(), 68)
+        self.assertEqual(db._version(), 69)
         self.assertEqual(db.all('SELECT * FROM guest_shell_origins'), [])

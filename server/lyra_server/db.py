@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 68
+SCHEMA_VERSION = 69
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -954,6 +954,9 @@ COMMIT;""")
       if v < 68:
         self._migrate_v68()
         v = 68
+      if v < 69:
+        self._migrate_v69()
+        v = 69
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1115,6 +1118,21 @@ COMMIT;""")
       'BEGIN IMMEDIATE;',
       ddl,
       "PRAGMA user_version=68; UPDATE meta SET value='68' WHERE key='schema_version'; COMMIT;",
+    ]
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      if self.conn.in_transaction:
+        self.conn.rollback()
+      raise
+
+  def _migrate_v69(self):
+    """Task #473: per-guest isolated personal Atrium tables and triggers. Existing Guests start empty."""
+    ddl = _schema_sql().split('-- Guest Atrium v69 begin', 1)[1].split('-- Guest Atrium v69 end', 1)[0]
+    steps = [
+      'BEGIN IMMEDIATE;',
+      ddl,
+      "PRAGMA user_version=69; UPDATE meta SET value='69' WHERE key='schema_version'; COMMIT;",
     ]
     try:
       self.conn.executescript(''.join(steps))

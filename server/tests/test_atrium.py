@@ -73,7 +73,7 @@ class _AtriumBase(ServerCase):
 # 1. Schema v55, backup/restore, v54 -> v55 -> v54 -> v55 downgrade & 0600 private export
 class AtriumSchemaAndDowngradeTests(_AtriumBase):
   def test_schema_v55_backup_restore_and_downgrade_v54(self):
-    self.assertEqual(SCHEMA_VERSION, 68)
+    self.assertEqual(SCHEMA_VERSION, 69)
     self.assertIn('atrium_folders', backup.TABLES)
     self.assertIn('atrium_items', backup.TABLES)
     self.assertIn('atrium_audit', backup.TABLES)
@@ -112,8 +112,8 @@ class AtriumSchemaAndDowngradeTests(_AtriumBase):
         self.assertNotIn('atrium_items', tables)
         self.assertIsNone(raw.execute("SELECT value FROM meta WHERE key='atrium_rev'").fetchone())
       with closing(Database(v54_db)) as upgraded:
-        self.assertEqual(upgraded._version(), 68)
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 68)
+        self.assertEqual(upgraded._version(), 69)
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 69)
         self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='atrium_rev'")[0], '0')
         self.assertEqual(upgraded.all('PRAGMA foreign_key_check'), [])
 
@@ -124,6 +124,7 @@ class AtriumSchemaAndDowngradeTests(_AtriumBase):
       self.assertEqual(counts['atrium_items'], 1)
       self.assertEqual(counts['atrium_audit'], 2)
       self.assertEqual(backup.restore(snap, copy)['rows'], counts)
+      self.assertEqual(load_script('downgrade_v68').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v67').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v66').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v65').main([str(copy), '--yes']), 0)
@@ -210,8 +211,8 @@ class AtriumSchemaAndDowngradeTests(_AtriumBase):
       # (d) Idempotent re-migration v54 -> v56 (twice).
       for _ in range(2):
         with closing(Database(copy)) as reopened:
-          self.assertEqual(reopened._version(), 68)
-          self.assertEqual(reopened.one('PRAGMA user_version')[0], 68)
+          self.assertEqual(reopened._version(), 69)
+          self.assertEqual(reopened.one('PRAGMA user_version')[0], 69)
           self.assertEqual(reopened.one("SELECT value FROM meta WHERE key='atrium_rev'")[0], '0')
           self.assertEqual(reopened.all('PRAGMA foreign_key_check'), [])
           self.assertEqual(reopened.one('SELECT COUNT(*) FROM atrium_items')[0], 0)
@@ -660,9 +661,19 @@ class AtriumAclMatrixTests(_AtriumBase):
       'expected_rev': 0, 'ops': [{'op': 'lock', 'target': {'kind': 'item', 'id': 1}, 'locked': True}],
     })
     self.assertEqual((st_lk, err_lk.get('error')), (403, 'owner_only'))
+    # Pure browser Guest gets their own isolated personal Atrium on GET /api/v1/atrium (never org Atrium),
+    # while folder ops, /audit, and /icons remain 403; plain/lyg_/lygs_/lywb_ stay rejected everywhere.
+    st_g_get, g_atrium = guest.call('GET', '/api/v1/atrium')
+    self.assertEqual((st_g_get, g_atrium.get('items'), g_atrium.get('folders')), (200, [], []))
+    for method, path, body in (
+        ('POST', '/api/v1/atrium/ops', {'expected_rev': 0, 'ops': [{'op': 'folder_create', 'name': 'X'}]}),
+        ('GET', '/api/v1/atrium/audit', None),
+        ('GET', '/api/v1/atrium/icons', None),
+    ):
+      st, _ = guest.call(method, path, body)
+      self.assertEqual(st, 403, (method, path, st))
     for blocked, want_statuses in (
         (plain, (403,)),
-        (guest, (403,)),
         (lyg_client, (401, 403)),
         (lygs_client, (401, 403)),
         (lywb_client, (403,)),

@@ -106,7 +106,7 @@ class _WidgetMediaBase(ServerCase):
 # 1. Schema v56 migration, backup/restore, ON DELETE RESTRICT/CASCADE, and downgrade_v55 (--force & 0600 export)
 class WidgetMediaSchemaBackupDowngradeTests(_WidgetMediaBase):
   def test_schema_v56_backup_restore_and_downgrade_v55(self):
-    self.assertEqual(SCHEMA_VERSION, 68)
+    self.assertEqual(SCHEMA_VERSION, 69)
     self.assertIn('widget_attachments', backup.TABLES)
     self.assertEqual(
       backup.TABLES.index('widget_attachments'),
@@ -150,11 +150,12 @@ class WidgetMediaSchemaBackupDowngradeTests(_WidgetMediaBase):
         self.assertNotIn('widget_attachments', tables)
         self.assertEqual(raw.execute('PRAGMA user_version').fetchone()[0], 55)
       with closing(Database(v55_db)) as upgraded:
-        self.assertEqual(upgraded._version(), 68)
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 68)
+        self.assertEqual(upgraded._version(), 69)
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 69)
         self.assertEqual(upgraded.all('PRAGMA foreign_key_check'), [])
 
       # Empty v57 DB steps down to v56 then downgrades cleanly to v55 with --yes without requiring --force.
+      self.assertEqual(load_script('downgrade_v68').main([str(v55_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v67').main([str(v55_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v66').main([str(v55_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v65').main([str(v55_db), '--yes']), 0)
@@ -177,6 +178,7 @@ class WidgetMediaSchemaBackupDowngradeTests(_WidgetMediaBase):
       self.assertEqual(counts['widget_attachments'], 2)
       self.assertEqual(counts['attachments'], 2)
       self.assertEqual(backup.restore(snap, copy)['rows'], counts)
+      self.assertEqual(load_script('downgrade_v68').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v67').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v66').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v65').main([str(copy), '--yes']), 0)
@@ -264,8 +266,8 @@ class WidgetMediaSchemaBackupDowngradeTests(_WidgetMediaBase):
       # (d) Idempotent re-migration v55 -> v56 (twice).
       for _ in range(2):
         with closing(Database(copy)) as reopened:
-          self.assertEqual(reopened._version(), 68)
-          self.assertEqual(reopened.one('PRAGMA user_version')[0], 68)
+          self.assertEqual(reopened._version(), 69)
+          self.assertEqual(reopened.one('PRAGMA user_version')[0], 69)
           self.assertEqual(reopened.all('PRAGMA foreign_key_check'), [])
           self.assertEqual(reopened.one('SELECT COUNT(*) FROM widget_attachments')[0], 0)
 

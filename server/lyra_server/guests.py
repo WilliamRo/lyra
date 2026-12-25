@@ -479,6 +479,7 @@ class GuestsMixin(GuestTokensMixin):
       groups = [c for c in convs if c['kind'] in ('project', 'task')]
       agents = {p['id']: p for group in groups for p in group['members'] if p['kind'] == 'agent'}
       owner = self.owner_principal()
+      atrium_rev, atrium_count = self.guest_atrium_summary(self.db.conn, guest['id'])
       return {
         'viewer': {'role': 'guest', 'principal_id': guest['id'], 'handle': guest['handle'],
                    'display_name': guest['display_name'], 'avatar': loads(guest['avatar']),
@@ -490,6 +491,7 @@ class GuestsMixin(GuestTokensMixin):
                   'display_name': owner['display_name'], 'avatar': loads(owner['avatar'])},
         'agents': sorted(agents.values(), key=lambda p: (p['display_name'], p['id'])),
         'projects': self.guest_projects_view(guest, groups), 'conversations': convs,
+        'atrium_rev': atrium_rev, 'atrium_count': atrium_count,
         'settings': {'question_legacy_cutoff_id': self.settings.question_legacy_cutoff_id,
                      'max_attachment_bytes': self.settings.max_attachment_bytes,
                      'max_file_attachment_bytes': self.settings.max_file_attachment_bytes,
@@ -770,6 +772,8 @@ class GuestsMixin(GuestTokensMixin):
                          (guest['id'], guest['id'], guest['id'], payload.get('id'))) is not None
     if kind == 'guest_scope':
       return payload.get('guest_id') == guest['id']
+    if kind == 'guest_atrium':
+      return payload.get('principal_id') == guest['id']
     if kind == 'question':
       from .questions import audience_allows      # local: questions imports this module
       if payload.get('op') == 'refresh':
@@ -800,6 +804,10 @@ class GuestsMixin(GuestTokensMixin):
       if data.get('principal_id') == guest['id']:
         keys = ('principal_id', 'item_type', 'item_id', 'action', 'created_at')
         return [('favorite', {'type': 'favorite', **{k: data[k] for k in keys if k in data}})]
+      return []
+    if kind == 'guest_atrium':
+      if data.get('principal_id') == guest['id']:
+        return [('atrium', {'rev': data.get('rev', 0), 'count': data.get('count', 0)})]
       return []
     if kind == 'principal' and data.get('action') == 'revoked':
       # Membership survives revocation. Invalidate only granted chats, including on replay.
@@ -1408,6 +1416,7 @@ class GuestsMixin(GuestTokensMixin):
         args = (guest_id, guest_id, guest_id)
         c.execute('DELETE FROM widget_private_states WHERE ' + lost_scope, args)
         c.execute("DELETE FROM widget_collaborators WHERE effect='allow' AND " + lost_scope, args)
+        self._guest_atrium_prune(c, guest_id, now)
       after = self._affected_guest_peers(c, guest_id) if scope_changed else set()
       targets = sorted({guest_id} | before | after) if scope_changed else [guest_id]
       for gid in targets:
@@ -1456,6 +1465,7 @@ class GuestsMixin(GuestTokensMixin):
       c.execute("UPDATE users SET status='disabled' WHERE id=?", (u['id'],))
       c.execute("UPDATE principals SET status='revoked',revoked_at=COALESCE(revoked_at,?) WHERE id=?",
                 (now, guest_id))
+      self._guest_atrium_prune(c, guest_id, now, drop_all=True)
       hashes = [r[0] for r in c.execute('SELECT id_hash FROM web_sessions WHERE user_id=?', (u['id'],)).fetchall()]
       c.execute('DELETE FROM web_sessions WHERE user_id=?', (u['id'],))
       c.execute('DELETE FROM guest_reset_codes WHERE user_id=?', (u['id'],))

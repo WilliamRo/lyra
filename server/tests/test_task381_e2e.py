@@ -525,7 +525,8 @@ class Task381WidgetUXE2E(unittest.TestCase):
     g.wait_for('S.me && S.me.role === "guest" && !!S.board', timeout=10)
     self.open_conv(g)
     g.wait_for("!!document.querySelector('#pinned-bar .pinned-bar-float')", timeout=8)
-    # Guest sees Float, zero Unpin, zero Atrium bar, zero Pin message / Rename in More menu.
+    # Guest sees Float, zero Unpin, empty Atrium bar until a widget is pinned/minimized, zero Pin message / Rename in More menu,
+    # and Pin to Atrium (personal Atrium, Task #473) with zero Show in header bar.
     self.click(g, '#pinned-bar .pinned-bar-count')
     g.wait_for("!!document.querySelector('#pinned-popover:not([hidden]) .pinned-row-float')", timeout=4)
     self.assertEqual(g.eval("document.querySelectorAll('#pinned-popover .pinned-row-unpin').length"), 0)
@@ -535,37 +536,44 @@ class Task381WidgetUXE2E(unittest.TestCase):
     g_menu = g.eval("[...document.querySelectorAll('.lw-menu .ctx-item')].map((b) => b.textContent)")
     self.assertNotIn('Pin message', g_menu)
     self.assertNotIn('Rename…', g_menu)
-    self.assertNotIn('Pin to Atrium', g_menu)
+    self.assertIn('Pin to Atrium', g_menu)
+    self.assertNotIn('Show in header bar', g_menu)
     self.key(g, 'Escape', 27)
 
-    # Manual minimize -> .lw-min-tray shows reachable Restore pill -> restores cleanly.
+    # Manual minimize -> ephemeral temp tile in Guest's personal #atrium-bar (replacing .lw-min-tray) -> restores cleanly.
     g.eval(f"floatWidgetById({w1['id']}, {{ convId: {self.conv} }}), true")
     g.wait_for(f"document.querySelector({json.dumps(self.card(w1['id']))})?.classList.contains('is-floating')", timeout=8)
     self.click(g, self.card(w1['id']) + ' .lw-tool[aria-label="Minimize widget"]')
-    g.wait_for(f"!!document.querySelector('.lw-min-tray .lw-min-restore[data-mid=\"{w1['id']}\"]')", timeout=4)
-    self.click(g, f'.lw-min-tray .lw-min-restore[data-mid="{w1["id"]}"]')
+    g.wait_for(f"!!document.querySelector('#atrium-bar [data-at-temp=\"1\"][data-at-mid=\"{w1['id']}\"]') && !document.querySelector('.lw-min-tray')", timeout=6)
+    self.click(g, f'#atrium-bar [data-at-temp="1"][data-at-mid="{w1["id"]}"]')
     g.wait_for(f"!document.querySelector({json.dumps(self.card(w1['id']))}).classList.contains('is-minimized') && !document.querySelector('.lw-min-tray')", timeout=4)
 
-    # Automatic minimization (desktop visible cap = 3, persistent cap = 4): floating w2, w3, then w4 auto-minimizes w1 -> .lw-min-tray restores w1!
+    # Automatic minimization (desktop visible cap = 3, persistent cap = 4): floating w2, w3, then w4 auto-minimizes w1 -> #atrium-bar restores w1!
     for wx in (w2, w3, w4):
       g.eval(f"floatWidgetById({wx['id']}, {{ convId: {self.conv} }}), true")
       g.wait_for(f"document.querySelector({json.dumps(self.card(wx['id']))})?.classList.contains('is-floating')", timeout=8)
-    g.wait_for(f"!!document.querySelector('.lw-min-tray .lw-min-restore[data-mid=\"{w1['id']}\"]')", timeout=4)
-    self.click(g, f'.lw-min-tray .lw-min-restore[data-mid="{w1["id"]}"]')
+    g.wait_for(f"document.querySelector({json.dumps(self.card(w1['id']))})?.classList.contains('is-minimized') && !!document.querySelector('#atrium-bar [data-at-temp=\"1\"][data-at-mid=\"{w1['id']}\"]')", timeout=6)
+    self.click(g, f'#atrium-bar [data-at-temp="1"][data-at-mid="{w1["id"]}"]')
     g.wait_for(f"!document.querySelector({json.dumps(self.card(w1['id']))}).classList.contains('is-minimized')", timeout=4)
     self.clean(g, allow=('qa-gem.png',))
     g.close()
 
-    # Phone Guest (visible cap = 1, persistent cap = 2): floating w2 auto-minimizes w1 -> .lw-min-tray has >=44px touch target and restores w1!
+    # Phone Guest (visible cap = 1, persistent cap = 2): floating w2 auto-minimizes w1 -> #atrium-bar cell has >=44px touch target and restores w1!
     gp = self.page381(390, 844, base=self.home.base, cookie=alice[0].cookie, seed_widgets=seed_w)
     gp.wait_for('S.me && S.me.role === "guest" && !!S.board', timeout=10)
     self.open_conv(gp)
     gp.eval(f"floatWidgetById({w1['id']}, {{ convId: {self.conv} }}), true")
-    gp.wait_for(f"document.querySelector({json.dumps(self.card(w1['id']))})?.classList.contains('is-floating')", timeout=8)
+    gp.wait_for(f"document.querySelector({json.dumps(self.card(w1['id']))})?.classList.contains('is-staged')", timeout=8)
     gp.eval(f"floatWidgetById({w2['id']}, {{ convId: {self.conv} }}), true")
-    gp.wait_for(f"!!document.querySelector('.lw-min-tray .lw-min-restore[data-mid=\"{w1['id']}\"]')", timeout=6)
-    self.assertGreaterEqual(gp.eval("Math.round(document.querySelector('.lw-min-tray .lw-min-restore').getBoundingClientRect().height)"), 44)
-    self.click(gp, f'.lw-min-tray .lw-min-restore[data-mid="{w1["id"]}"]')
+    gp.wait_for(f"document.querySelector({json.dumps(self.card(w1['id']))})?.classList.contains('is-minimized') && !!document.querySelector('#atrium-bar .atrium-cell')", timeout=6)
+    self.click(gp, self.card(w2['id']) + ' .lw-tool[aria-label="Minimize widget"]')
+    gp.wait_for(f"document.querySelector({json.dumps(self.card(w2['id']))})?.classList.contains('is-minimized')", timeout=6)
+    self.click(gp, '.conv-back:not(.proj-back)')
+    gp.wait_for("document.documentElement.dataset.chatThread !== '1'", timeout=4)
+    self.assertGreaterEqual(gp.eval("Math.round(document.querySelector('#atrium-bar .atrium-cell').getBoundingClientRect().height)"), 44)
+    self.click(gp, '#atrium-bar .atrium-cell')
+    gp.wait_for(f"!!document.querySelector('.atrium-pop [data-at-temp=\"1\"][data-at-mid=\"{w1['id']}\"]')", timeout=6)
+    self.click(gp, f'.atrium-pop [data-at-temp="1"][data-at-mid="{w1["id"]}"]')
     gp.wait_for(f"!document.querySelector({json.dumps(self.card(w1['id']))}).classList.contains('is-minimized')", timeout=4)
     self.clean(gp, allow=('qa-gem.png',))
     gp.close()

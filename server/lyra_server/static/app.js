@@ -268,7 +268,7 @@ function ensureWidgets() {
     stageRoot: () => $('main'),
     orgKey: () => location.origin,
     hasAudioHint: (mid) => hasAudioWidgetHint(viewer()?.id, mid),
-    atrium: (k, a, b) => k === 'can' ? (a ? S.role === 'owner' : !isGuest()) : k === 'pin' ? !!atriumUI?.on(k, a)
+    atrium: (k, a, b) => k === 'can' ? (a ? S.role === 'owner' : true) : k === 'pin' ? !!atriumUI?.on(k, a)
       : k === 'icon' ? (atriumUI?.on('iconFor', a) || null)
       : k === 'hotkey' ? !!(mqFineDesktop.matches && !isPhoneViewport() && atriumUI?.on('hotkey', a, hoverPt))
       : callAtrium(k === 'rt' ? a.length : 1, k, a, b),
@@ -277,11 +277,11 @@ function ensureWidgets() {
 }
 let atriumUI = null;
 const callAtrium = (n, m, a, b) => {
-  if (isGuest() || !(atriumUI || n > 0)) return;
+  if (!(atriumUI || n > 0)) return;
   if (atriumUI) return atriumUI.on(m, a, b);
   const g = widgetSession;
   MOD.lazy.load('atrium').then(() => {
-    if (g !== widgetSession || isGuest()) return;
+    if (g !== widgetSession) return;
     (atriumUI ||= window.LyraAtrium.create({
       api, toast, copyText, isPhone: isPhoneViewport, viewer, ensureWidgets, ensureFederation, role: () => S.role,
       jump: (x, c) => jumpToMessage(x, { convId: c }), getWidgets: () => widgetsUI,
@@ -321,13 +321,17 @@ function purgeAudioAccount(pid, broadcast) {
   audioAccountGen += 1;
   clearWidgetEditorDrafts(p);
   widgetAudioUI?.onPurgeSignal?.(p);
-  if (!broadcast) widgetsUI?.onAuthPurge?.(p);
+  if (!broadcast) {
+    widgetsUI?.onAuthPurge?.(p);
+    if (String(S.me?.principal_id) === p) atriumUI?.on('reset');
+  }
   if (broadcast) {
     const m = { type: 'purge', pid: p, n: Date.now() + Math.random() };
     lsSet(AP_PURGE, JSON.stringify(m));
     try { audioBC?.postMessage(m); } catch (_e) { /* closed */ }
   }
   lsDel(audioHintKey(p)); lsDel(audioDbKey(p)); lsDel(AP + 'ipNotice.v1:' + p); lsDel(AP + 'lru.v1:' + p);
+  lsDel('lyra.atrium.hotkeys.v1:guest:' + p);
   if (lsGet(AP_LAST) === p) lsDel(AP_LAST);
   if (typeof indexedDB !== 'undefined') {
     const drop = (n) => { try { indexedDB.deleteDatabase(n); } catch (_e) { /* ignore */ } };
@@ -1784,7 +1788,7 @@ async function boot(fromSignin = false) {
     if (seq !== loginAttempt) return;
     S.me = identity;
     S.role = S.me.role === 'guest' ? 'guest' : 'owner';
-    if (isGuest()) atriumUI?.on('reset');
+    if (previousPrincipal != null && previousPrincipal !== S.me.principal_id) atriumUI?.on('reset');
     document.body.dataset.role = S.role;
     noteAuthIdentity(S.role + ':' + S.me.principal_id);
     const prevAudioPid = lsGet(AP_LAST);

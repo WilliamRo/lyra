@@ -37,6 +37,7 @@ def load(name, path):
 
 
 downgrade = load('downgrade_v66', ROOT / 'scripts' / 'downgrade_v66.py')
+from_v69 = load('downgrade_v68', ROOT / 'scripts' / 'downgrade_v68.py')
 from_v68 = load('downgrade_v67', ROOT / 'scripts' / 'downgrade_v67.py')
 probe_source = load('release_target_465', ROOT / 'deploy' / 'release_target.py').DB_PROBE
 
@@ -381,6 +382,7 @@ class SchemaTests(BackupCase):
 
   def to_v67(self, path):
     with redirect_stdout(io.StringIO()):
+      self.assertEqual(from_v69.main([str(path), '--yes']), 0)
       self.assertEqual(from_v68.main([str(path), '--yes']), 0)
 
   def shape(self, conn):
@@ -410,8 +412,8 @@ class SchemaTests(BackupCase):
       self.assertEqual(backup.row_counts(copy), counts)
       self.assertEqual(self.script(copy, '--yes')[0], 2)                   # it is 66 already
       with closing(Database(copy)) as db:
-        db._migrate_v67(), db._migrate_v68()                               # safe to run again
-        self.assertEqual((db._version(), self.shape(db.conn)), (68, current))
+        db._migrate_v67(), db._migrate_v68(), db._migrate_v69()            # safe to run again
+        self.assertEqual((db._version(), self.shape(db.conn)), (69, current))
     as_v66(copy)
     with closing(Database(copy)) as db:
       self.assertEqual(self.shape(db.conn), current)
@@ -427,7 +429,7 @@ class SchemaTests(BackupCase):
     whole = backup.row_counts(copy)
     self.to_v67(copy)
     counts = backup.row_counts(copy)
-    self.assertEqual({**counts, 'atrium_bar': 0}, whole)                   # the step before this one touches no file
+    self.assertEqual({**counts, 'atrium_bar': 0, 'guest_atrium_items': 0, 'guest_atrium_state': 0}, whole)  # prior steps touch no file
     for args in (('--yes',), ('--yes', '--force'), ('--yes', '--export', export)):
       self.assertEqual(self.script(copy, *args)[0], 2)
     self.assertEqual((export.exists(), backup.row_counts(copy)), (False, counts))
@@ -450,7 +452,7 @@ class SchemaTests(BackupCase):
       self.assertEqual(c.execute('PRAGMA foreign_key_check').fetchall(), [])
     self.assertTrue(list((self.tmp / 'attachments').glob('??/*.bin')))     # the files themselves stay
     with closing(Database(copy)) as db:
-      self.assertEqual(db._version(), 68)
+      self.assertEqual(db._version(), 69)
 
 
 if __name__ == '__main__':

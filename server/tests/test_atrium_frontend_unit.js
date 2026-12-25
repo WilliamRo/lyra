@@ -347,6 +347,45 @@ check('permissions matrix enforces Owner, Consul, Senator and lock rules', () =>
   assert.strictEqual(seFolder.canEditIcon, false);
   assert.strictEqual(seFolder.canCreateFolder, false);
   assert.strictEqual(seFolder.canDeleteFolder, false);
+
+  // Task #473: pure Guest personal Atrium allows flat pin/edit/label/glyph-icon/move/remove, forbids folders/custom-icons/locks.
+  const gItem = A.permissions('guest', { kind: 'item', locked: false, guestWritten: true, pinnedBy: 42, viewerId: 42 });
+  assert.strictEqual(gItem.canPin, true);
+  assert.strictEqual(gItem.canEdit, true);
+  assert.strictEqual(gItem.canEditLabel, true);
+  assert.strictEqual(gItem.canEditIcon, true);
+  assert.strictEqual(gItem.canUploadIcons, false);
+  assert.strictEqual(gItem.canRemove, true);
+  assert.strictEqual(gItem.canMove, true);
+  assert.strictEqual(gItem.canCreateFolder, false);
+  assert.strictEqual(gItem.canDeleteFolder, false);
+  assert.strictEqual(gItem.canLock, false);
+  assert.strictEqual(gItem.canManageEmptyFolders, false);
+  assert.strictEqual(gItem.showLockBadge, false);
+  const gFolder = A.permissions('guest', { kind: 'folder', locked: false });
+  assert.strictEqual(gFolder.canPin, false);
+  assert.strictEqual(gFolder.canEdit, false);
+  assert.strictEqual(gFolder.canCreateFolder, false);
+  assert.strictEqual(gFolder.canDeleteFolder, false);
+
+  // Task #473: Guest desktop hotkey storage is isolated per principal and never falls back to Owner's unscoped key.
+  assert.strictEqual(A.hotkeyStorageKeyFor('owner', 1), A.HOTKEY_STORAGE_KEY);
+  assert.strictEqual(A.hotkeyStorageKeyFor('guest', 42), A.HOTKEY_STORAGE_KEY + ':guest:42');
+  assert.strictEqual(A.hotkeyStorageKeyFor('guest', null), null);
+  const memStore = (() => {
+    const d = Object.create(null);
+    return {
+      getItem: (k) => (k in d ? d[k] : null),
+      setItem: (k, v) => { d[k] = String(v); },
+      removeItem: (k) => { delete d[k]; },
+    };
+  })();
+  A.writeHotkeysToStorage({ '1': { kind: 'item', mid: 100 } }, memStore, A.hotkeyStorageKeyFor('owner', 1));
+  A.writeHotkeysToStorage({ '1': { kind: 'item', mid: 200 } }, memStore, A.hotkeyStorageKeyFor('guest', 42));
+  assert.strictEqual(A.readHotkeysFromStorage(memStore, A.hotkeyStorageKeyFor('owner', 1))['1'].mid, 100);
+  assert.strictEqual(A.readHotkeysFromStorage(memStore, A.hotkeyStorageKeyFor('guest', 42))['1'].mid, 200);
+  assert.deepStrictEqual(A.readHotkeysFromStorage(memStore, A.hotkeyStorageKeyFor('guest', null)), {});
+  assert.strictEqual(A.writeHotkeysToStorage({ '1': { kind: 'item', mid: 300 } }, memStore, null), false);
   const validSha = 'a'.repeat(64);
   const customParsed = A.parseIconRef('sha256:' + validSha, 99, 'Poker', 'contain');
   assert.strictEqual(customParsed.kind, 'custom');

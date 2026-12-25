@@ -228,7 +228,8 @@ class BarTests(_BarBase):
     since = self.app.events.latest_id()
     self.api(self.o, 'POST', 'atrium/ops', {'expected_rev': self.api(self.o, 'GET', 'atrium')['rev'], 'ops': [{'op': 'pin', 'widget_message_id': mid}]})
     self.assertEqual(self.events(since)[-1]['count'], count + 2)
-    self.assertEqual(board(self.guest('gia')), {})
+    # Task #473: pure browser Guests get their own isolated personal Atrium summary (0 here; never Owner header lines).
+    self.assertEqual(board(self.guest('gia')), {'atrium_rev': 0, 'atrium_count': 0})
 
   def test_refusals(self):
     mid = self.static()
@@ -410,8 +411,12 @@ class SchemaTests(_BarBase):
       with self.assertRaises(sqlite3.IntegrityError, msg=args), self.app.db.tx() as c:
         c.execute(add, args)
 
+  def to_v68(self, path):
+    with redirect_stdout(io.StringIO()):
+      self.assertEqual(load_script('downgrade_v68').main([str(path), '--yes']), 0)
+
   def test_migration_backup_and_downgrade(self):
-    self.assertEqual(SCHEMA_VERSION, 68)
+    self.assertEqual(SCHEMA_VERSION, 69)
     self.assertIn('atrium_bar', backup.TABLES)
     script = TESTS.parents[1] / 'scripts/downgrade_v67.py'
     if os.name == 'posix':
@@ -433,19 +438,20 @@ class SchemaTests(_BarBase):
         current = self.shape(db.conn)
       down = None
       for _ in range(2):                                                                    # nothing on: --yes is enough
+        self.to_v68(empty)
         code, out, _err = self.script(empty)
         self.assertEqual((code, 'header bar: 0' in out, 'Dry run' in out), (0, True, True))
         self.assertEqual(self.script(empty, '--yes')[0], 0)
         with closing(sqlite3.connect(empty)) as raw:
-          self.assertEqual({r for r in self.shape(raw) ^ current if 'atrium_bar' not in r[1]}, set())
+          self.assertEqual({r for r in self.shape(raw) ^ current if 'atrium_bar' not in r[1] and 'guest_atrium' not in r[1]}, set())
           self.assertEqual((raw.execute('PRAGMA user_version').fetchone()[0], raw.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],
                             raw.execute("SELECT COUNT(*) FROM meta WHERE key LIKE '%bar%'").fetchone()[0]), (67, '67', 0))
           self.assertIn(down, (None, self.shape(raw)))
           down = self.shape(raw)
         self.assertEqual(self.script(empty, '--yes')[0], 2)                                 # already v67
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (68, 68, current))
-          db._migrate_v68()                                                                 # safe to run again
+          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (69, 69, current))
+          db._migrate_v68(), db._migrate_v69()                                              # safe to run again
           self.assertEqual((self.shape(db.conn), db.one("SELECT value FROM meta WHERE key='atrium_bar_rev'")[0]), (current, '0'))
       with closing(Database(fixture)):
         pass
@@ -454,6 +460,7 @@ class SchemaTests(_BarBase):
         self.assertEqual(self.shape(raw), down)
       # A widget is on: refuse without an export, and leave the file as it was.
       export = tmp / 'lines.json'
+      self.to_v68(copy)
       self.assertIn('header bar: 1', self.script(copy, '--dry-run')[1])
       raw_bytes = copy.read_bytes()
       for args in (('--yes',), ('--yes', '--force'), ('--yes', '--export', export)):
@@ -464,10 +471,11 @@ class SchemaTests(_BarBase):
         self.assertEqual(stat.S_IMODE(export.stat().st_mode), 0o600)
       saved = json.loads(export.read_text('utf-8'))
       self.assertEqual((saved['schema_version'], [(r['message_id'], json.loads(r['doc_json'])) for r in saved['atrium_bar']]), (68, [(mid, stored('导出 me'))]))
-      self.assertEqual(backup.row_counts(copy), {k: v for k, v in counts.items() if k != 'atrium_bar'})
+      self.assertEqual(backup.row_counts(copy), {k: v for k, v in counts.items() if k not in ('atrium_bar', 'guest_atrium_items', 'guest_atrium_state')})
       with closing(Database(copy)) as db:                                                   # and up again, empty
-        self.assertEqual((db._version(), self.shape(db.conn), db.one('SELECT COUNT(*) FROM atrium_bar')[0]), (68, current, 0))
+        self.assertEqual((db._version(), self.shape(db.conn), db.one('SELECT COUNT(*) FROM atrium_bar')[0]), (69, current, 0))
         self.assertEqual((db.all('PRAGMA foreign_key_check'), db.one('PRAGMA integrity_check')[0]), ([], 'ok'))
+      self.to_v68(snap)
       self.assertEqual(self.script(snap, '--yes', '--force', '--export', export)[0], 2)     # never overwrites
       self.assertEqual(self.script(tmp / 'missing.sqlite', '--yes')[0], 2)
 

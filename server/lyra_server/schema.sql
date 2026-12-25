@@ -1958,3 +1958,52 @@ BEGIN
   DELETE FROM atrium_bar WHERE message_id = NEW.id;
 END;
 -- Atrium bar v68 end
+
+-- Guest Atrium v69 begin
+-- Task #473: per-guest isolated personal Atrium (pointer-only, flat top-level, built-in glyph icons only).
+-- Never shares rows, icons, folders, audit, or revisions with the Owner's org Atrium.
+CREATE TABLE IF NOT EXISTS guest_atrium_items (
+  id INTEGER PRIMARY KEY,
+  principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  widget_message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  label TEXT CHECK (label IS NULL OR length(label) BETWEEN 1 AND 40),
+  icon_ref TEXT NOT NULL CHECK (length(icon_ref) BETWEEN 1 AND 96 AND icon_ref LIKE 'glyph:%'),
+  sort_key INTEGER NOT NULL,
+  pinned_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  UNIQUE(principal_id, widget_message_id)
+);
+CREATE INDEX IF NOT EXISTS ix_guest_atrium_items_principal
+  ON guest_atrium_items(principal_id, sort_key, id);
+CREATE INDEX IF NOT EXISTS ix_guest_atrium_items_widget
+  ON guest_atrium_items(widget_message_id);
+
+CREATE TABLE IF NOT EXISTS guest_atrium_state (
+  principal_id INTEGER PRIMARY KEY REFERENCES principals(id) ON DELETE CASCADE,
+  rev INTEGER NOT NULL DEFAULT 0 CHECK (rev >= 0),
+  last_client_op_id TEXT,
+  last_request_hash TEXT,
+  updated_at REAL NOT NULL
+);
+
+-- Bump only the affected Guest's revision on hard-delete cascade from widget_states (not normal unpin or principal delete).
+CREATE TRIGGER IF NOT EXISTS tr_guest_atrium_item_cascade_rev
+AFTER DELETE ON guest_atrium_items
+WHEN NOT EXISTS (SELECT 1 FROM widget_states WHERE message_id = OLD.widget_message_id)
+ AND EXISTS (SELECT 1 FROM principals WHERE id = OLD.principal_id)
+BEGIN
+  INSERT INTO guest_atrium_state(principal_id, rev, updated_at)
+  VALUES (OLD.principal_id, 1, strftime('%s', 'now'))
+  ON CONFLICT(principal_id) DO UPDATE SET
+    rev = rev + 1,
+    updated_at = strftime('%s', 'now');
+END;
+
+-- Lyra keeps cancelled messages, so ON DELETE CASCADE on widget_states does not fire on cancel.
+CREATE TRIGGER IF NOT EXISTS tr_guest_atrium_msg_cancelled
+AFTER UPDATE OF state ON messages
+WHEN NEW.state = 'cancelled'
+BEGIN
+  DELETE FROM guest_atrium_items WHERE widget_message_id = NEW.id;
+END;
+-- Guest Atrium v69 end

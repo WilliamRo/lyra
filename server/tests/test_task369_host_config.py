@@ -186,7 +186,7 @@ class Task369HostConfigTests(ServerCase):
 
   # 1. Schema v52 -> v53 upgrade, presence isolation, backup, fail-closed downgrade_v52, re-upgrade
   def test_schema_v53_upgrade_backup_and_downgrade(self):
-    self.assertEqual(SCHEMA_VERSION, 68)
+    self.assertEqual(SCHEMA_VERSION, 69)
     self.assertIn('connector_host_config', backup.TABLES)
     presence_cols = {r[1] for r in self.app.db.all('PRAGMA table_info(presence)')}
     self.assertNotIn('host_config', presence_cols)
@@ -203,8 +203,8 @@ class Task369HostConfigTests(ServerCase):
         tables = {r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertNotIn('connector_host_config', tables)
       with closing(Database(v52_db)) as upgraded:
-        self.assertEqual(upgraded._version(), 68)
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 68)
+        self.assertEqual(upgraded._version(), 69)
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 69)
         self.assertEqual(upgraded.all('PRAGMA foreign_key_check'), [])
 
       seat = self._seat()
@@ -217,6 +217,7 @@ class Task369HostConfigTests(ServerCase):
       self.assertGreaterEqual(expected_hc, 1)
       self.assertEqual(backup.restore(snap_path, copy_path)['rows'], counts)
       # Step down v55 -> v54 -> v53 first before verifying v53 -> v52 downgrade.
+      self.assertEqual(load_script('downgrade_v68').main([str(copy_path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v67').main([str(copy_path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v66').main([str(copy_path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v65').main([str(copy_path), '--yes']), 0)
@@ -268,8 +269,8 @@ class Task369HostConfigTests(ServerCase):
       # Re-upgrade v52 -> v55 succeeds idempotently.
       for _ in range(2):
         with closing(Database(copy_path)) as reopened:
-          self.assertEqual(reopened._version(), 68)
-          self.assertEqual(reopened.one('PRAGMA user_version')[0], 68)
+          self.assertEqual(reopened._version(), 69)
+          self.assertEqual(reopened.one('PRAGMA user_version')[0], 69)
           self.assertEqual(reopened.all('PRAGMA foreign_key_check'), [])
           self.assertEqual(reopened.one('SELECT COUNT(*) FROM connector_host_config')[0], 0)
 

@@ -17,11 +17,13 @@ from .attachments import _normalize_webp_mode
 from .db import dumps, loads
 from .events import ApiError
 from .guest_redact import reject_secrets
+from .guests import GUEST_CONVS, guest_conv_allowed
 from .security import LoginThrottle
 
 
 ATRIUM_MAX_ITEMS = 64
 ATRIUM_MAX_REMOTE_ITEMS = 32
+ATRIUM_GUEST_MAX_ITEMS = 24
 ATRIUM_MAX_FOLDERS = 16
 ATRIUM_MAX_ITEMS_PER_FOLDER = 24
 ATRIUM_MAX_OPS_PER_BATCH = 32
@@ -32,6 +34,7 @@ ATRIUM_TEMP_ID_MAX = 64
 ATRIUM_SORT_STEP = 1024
 ATRIUM_OWNER_RATE_PER_MIN = 120
 ATRIUM_CURATOR_RATE_PER_MIN = 30
+ATRIUM_GUEST_RATE_PER_MIN = 30
 
 ATRIUM_ICON_MIN_DIM = 32
 ATRIUM_ICON_MAX_DIM = 4096
@@ -128,6 +131,7 @@ _OP_ALLOWED_KEYS = {
   'remote_set_icon': frozenset({'op', 'remote_item_id', 'icon_ref'}),
 }
 _REMOTE_ONLY_OPS = frozenset({'remote_pin', 'remote_unpin', 'remote_set_label', 'remote_set_icon'})
+_GUEST_ALLOWED_OPS = frozenset({'pin', 'unpin', 'move', 'set_label', 'set_icon'})
 
 
 def _org_display_name(memo_name, server_url):
@@ -468,6 +472,9 @@ class AtriumMixin:
     )
     self._atrium_curator_rl = LoginThrottle(
       max_failures=ATRIUM_CURATOR_RATE_PER_MIN, window_sec=60, clock=self.now,
+    )
+    self._atrium_guest_rl = LoginThrottle(
+      max_failures=ATRIUM_GUEST_RATE_PER_MIN, window_sec=60, clock=self.now,
     )
     self._atrium_icon_owner_rl = LoginThrottle(
       max_failures=self.settings.atrium_icon_owner_rate_per_hour, window_sec=3600, clock=self.now,
@@ -865,10 +872,14 @@ class AtriumMixin:
   # --- read endpoints ------------------------------------------------------
 
   def atrium_list(self, actor):
-    """Return Atrium layout for Owner, Consul, or Senator (zero remote disclosure to non-Owners).
+    """Return Atrium layout for Owner, Consul, Senator, or pure local Guest (strict per-guest isolation).
 
     Header bar lines are added here, for the Owner only, and never to the layout itself: atrium_audit keeps copies of that.
     """
+    if actor and actor['kind'] == 'guest':
+      with self.db.read() as c:
+        live_guest = self._guest_atrium_actor(c, actor)
+        return self._guest_atrium_list(c, live_guest['id'])
     with self.db.read() as c:
       live_actor, actor_role = self._atrium_actor_role(c, actor)
       out = self._project_layout_for_actor(
@@ -877,6 +888,396 @@ class AtriumMixin:
       if actor_role == 'owner':
         out['bar'] = self._atrium_bar_view(c, live_actor)
       return out
+
+  # --- Task #473: Pure Guest Personal Atrium (strictly isolated from org Atrium) ---
+
+  @staticmethod
+  def _guest_atrium_actor(c, actor):
+    """Re-read live Guest principal + user status on every personal Atrium read/write."""
+    aid = actor['id'] if actor and 'id' in actor.keys() else None
+    if aid is None:
+      raise ApiError(403, 'atrium_forbidden', 'Guest account is not active')
+    live = c.execute(
+      'SELECT p.* FROM principals p '
+      "JOIN users u ON u.principal_id = p.id AND u.role = 'guest' AND u.status = 'active' "
+      "WHERE p.id = ? AND p.kind = 'guest' AND p.status = 'admitted'",
+      (aid,),
+    ).fetchone()
+    if not live:
+      raise ApiError(403, 'atrium_forbidden', 'Guest account is not active')
+    return live
+
+  @staticmethod
+  def _guest_atrium_rev(c, guest_id):
+    row = c.execute('SELECT rev FROM guest_atrium_state WHERE principal_id=?', (guest_id,)).fetchone()
+    return int(row[0]) if row and row[0] is not None else 0
+
+  @staticmethod
+  def _guest_atrium_bump_rev(c, guest_id, now, *, client_op_id=None, req_hash=None):
+    if client_op_id is not None:
+      c.execute(
+        'INSERT INTO guest_atrium_state(principal_id, rev, last_client_op_id, last_request_hash, updated_at) '
+        'VALUES (?, 1, ?, ?, ?) '
+        'ON CONFLICT(principal_id) DO UPDATE SET '
+        'rev = rev + 1, last_client_op_id = excluded.last_client_op_id, '
+        'last_request_hash = excluded.last_request_hash, updated_at = excluded.updated_at',
+        (guest_id, client_op_id, req_hash, now),
+      )
+    else:
+      c.execute(
+        'INSERT INTO guest_atrium_state(principal_id, rev, updated_at) VALUES (?, 1, ?) '
+        'ON CONFLICT(principal_id) DO UPDATE SET rev = rev + 1, updated_at = excluded.updated_at',
+        (guest_id, now),
+      )
+    return AtriumMixin._guest_atrium_rev(c, guest_id)
+
+  @staticmethod
+  def _guest_container_entries(c, guest_id):
+    rows = c.execute(
+      'SELECT id FROM guest_atrium_items WHERE principal_id=? ORDER BY sort_key ASC, id ASC',
+      (guest_id,),
+    ).fetchall()
+    return [('item', r['id']) for r in rows]
+
+  @staticmethod
+  def _guest_renumber_container(c, guest_id, entries):
+    for idx, (_kind, eid) in enumerate(entries):
+      c.execute(
+        'UPDATE guest_atrium_items SET sort_key=? WHERE id=? AND principal_id=?',
+        (ATRIUM_SORT_STEP * (idx + 1), eid, guest_id),
+      )
+
+  @staticmethod
+  def _validate_guest_icon_ref(raw, *, message_id, title=''):
+    """Validate built-in glyph:<id>:<tone> or 'auto' ONLY; reject sha256: custom icons."""
+    if raw is None or raw == 'auto':
+      return resolve_auto_icon_ref(message_id, title)
+    if not isinstance(raw, str) or not raw or len(raw) > 96:
+      raise ApiError(422, 'bad_icon_ref', 'invalid icon_ref')
+    if raw.startswith('sha256:'):
+      raise ApiError(422, 'bad_icon_ref', 'custom icons are not available in personal Atrium')
+    m = _GLYPH_REF_RE.fullmatch(raw)
+    if not m:
+      raise ApiError(422, 'bad_icon_ref', 'icon_ref must be glyph:<id>:<tone>')
+    glyph_id, tone_id = m.group(1), m.group(2)
+    if glyph_id not in ATRIUM_GLYPH_SET or tone_id not in ATRIUM_TONE_SET:
+      raise ApiError(422, 'bad_icon_ref', 'unknown glyph or tone in icon_ref')
+    return raw
+
+  def _guest_atrium_list(self, c, guest_id):
+    """Build live ACL-filtered personal Atrium for one Guest (pointer-only, hard-omit on revoke/cancel)."""
+    rev = self._guest_atrium_rev(c, guest_id)
+    rows = c.execute(
+      'SELECT g.id, g.widget_message_id, g.label, g.icon_ref, g.sort_key, g.pinned_at, '
+      'm.conversation_id, m.sender_id, '
+      'w.mode, w.title, w.ended, w.original_creator_principal_id, w.author_principal_id, '
+      'wn.name AS custom_name, '
+      'pr.status AS project_status, '
+      'oc.handle AS oc_handle, oc.display_name AS oc_display_name, oc.kind AS oc_kind, '
+      'au.handle AS au_handle, au.display_name AS au_display_name, au.kind AS au_kind, '
+      'sn.handle AS sn_handle, sn.display_name AS sn_display_name, sn.kind AS sn_kind '
+      'FROM guest_atrium_items g '
+      'JOIN widget_states w ON w.message_id = g.widget_message_id '
+      "JOIN messages m ON m.id = w.message_id AND m.state != 'cancelled' "
+      'JOIN conversations cv ON cv.id = m.conversation_id '
+      'LEFT JOIN projects pr ON pr.id = cv.project_id '
+      'LEFT JOIN widget_names wn ON wn.message_id = w.message_id '
+      'LEFT JOIN principals oc ON oc.id = w.original_creator_principal_id '
+      'LEFT JOIN principals au ON au.id = w.author_principal_id '
+      'LEFT JOIN principals sn ON sn.id = m.sender_id '
+      'WHERE g.principal_id = ? '
+      'ORDER BY g.sort_key ASC, g.id ASC',
+      (guest_id,),
+    ).fetchall()
+    conv_ok = {}
+    items_out = []
+    order_out = []
+    for r in rows:
+      cid = r['conversation_id']
+      allowed = conv_ok.get(cid)
+      if allowed is None:
+        allowed = guest_conv_allowed(c, guest_id, cid)
+        conv_ok[cid] = allowed
+      if not allowed:
+        continue
+      guest_written, _guest_author = _guest_widget_info(r)
+      custom_label = r['label']
+      effective_label = (
+        custom_label if custom_label is not None
+        else (r['custom_name'] if r['custom_name'] is not None else r['title'])
+      )
+      is_static = r['mode'] == 'static'
+      items_out.append({
+        'id': r['id'],
+        'widget_message_id': r['widget_message_id'],
+        'conversation_id': cid,
+        'label': custom_label,
+        'effective_label': effective_label,
+        'icon_ref': r['icon_ref'],
+        'icon_fit': None,
+        'locked': False,
+        'folder_id': None,
+        'pinned_by': guest_id,
+        'pinned_at': r['pinned_at'],
+        'widget': {
+          'mode': r['mode'],
+          'ended': False if is_static else bool(r['ended']),
+          'archived': bool(r['project_status'] == 'archived'),
+          'guest_written': guest_written,
+          'guest_author': None,
+          'title': r['title'],
+        },
+      })
+      order_out.append({'kind': 'item', 'id': r['id']})
+    return {
+      'rev': rev,
+      'order': order_out,
+      'folders': [],
+      'items': items_out,
+    }
+
+  def _guest_atrium_readable_count(self, c, guest_id):
+    rows = c.execute(
+      'SELECT m.conversation_id '
+      'FROM guest_atrium_items g '
+      'JOIN widget_states w ON w.message_id = g.widget_message_id '
+      "JOIN messages m ON m.id = w.message_id AND m.state != 'cancelled' "
+      'WHERE g.principal_id = ?',
+      (guest_id,),
+    ).fetchall()
+    if not rows:
+      return 0
+    conv_ok = {}
+    count = 0
+    for r in rows:
+      cid = r['conversation_id']
+      allowed = conv_ok.get(cid)
+      if allowed is None:
+        allowed = guest_conv_allowed(c, guest_id, cid)
+        conv_ok[cid] = allowed
+      if allowed:
+        count += 1
+    return count
+
+  def guest_atrium_summary(self, c, guest_id):
+    """Per-guest (atrium_rev, atrium_count) for guest_board() filtered by live access and non-cancelled state."""
+    return self._guest_atrium_rev(c, guest_id), self._guest_atrium_readable_count(c, guest_id)
+
+  def _guest_atrium_prune(self, c, guest_id, now, *, drop_all=False):
+    """Proactively prune Guest pins outside live GUEST_CONVS (or all on disable) and bump rev if changed."""
+    if drop_all:
+      cur = c.execute('DELETE FROM guest_atrium_items WHERE principal_id = ?', (guest_id,))
+    else:
+      cur = c.execute(
+        'DELETE FROM guest_atrium_items '
+        'WHERE principal_id = ? AND widget_message_id IN ('
+        "  SELECT id FROM messages WHERE state = 'cancelled' OR conversation_id NOT IN (" + GUEST_CONVS + ')'
+        ')',
+        (guest_id, guest_id, guest_id),
+      )
+    if cur.rowcount > 0:
+      if not drop_all:
+        self._guest_renumber_container(c, guest_id, self._guest_container_entries(c, guest_id))
+      new_rev = self._guest_atrium_bump_rev(c, guest_id, now)
+      self.events.append(
+        c, 'guest_atrium', principal_id=guest_id, rev=new_rev, count=self._guest_atrium_readable_count(c, guest_id),
+      )
+    return cur.rowcount
+
+  @staticmethod
+  def _guest_atrium_holders(c, mid):
+    """Distinct Guest principal_ids pinning widget message mid (captured before cancel_message triggers deletion)."""
+    return tuple(
+      r[0] for r in c.execute(
+        'SELECT DISTINCT principal_id FROM guest_atrium_items WHERE widget_message_id=? ORDER BY principal_id',
+        (mid,),
+      ).fetchall()
+    )
+
+  def _guest_atrium_on_cancelled(self, c, guest_ids, now):
+    """After tr_guest_atrium_msg_cancelled removes rows, bump each affected Guest's rev and emit guest_atrium SSE."""
+    for gid in guest_ids:
+      self._guest_renumber_container(c, gid, self._guest_container_entries(c, gid))
+      new_rev = self._guest_atrium_bump_rev(c, gid, now)
+      self.events.append(
+        c, 'guest_atrium', principal_id=gid, rev=new_rev, count=self._guest_atrium_readable_count(c, gid),
+      )
+
+  def _guest_atrium_apply(self, actor, expected_rev, client_op_id, ops):
+    """Atomically apply 1..32 personal Atrium operations for one pure local Guest."""
+    for raw_op in ops:
+      op_name = raw_op['op']
+      if op_name not in _OP_ALLOWED_KEYS:
+        raise ApiError(422, 'bad_atrium_op', f'unknown Atrium op: {op_name!r}')
+      if op_name not in _GUEST_ALLOWED_OPS:
+        raise ApiError(403, 'atrium_forbidden', f'operation {op_name!r} is not available in personal Atrium')
+      bad_keys = set(raw_op.keys()) - _OP_ALLOWED_KEYS[op_name]
+      if bad_keys:
+        raise ApiError(422, 'bad_atrium_op', f'unexpected key(s) for {op_name}: {", ".join(sorted(bad_keys))}')
+
+    try:
+      canonical_ops = json.dumps(ops, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    except (TypeError, ValueError):
+      raise ApiError(422, 'bad_atrium_ops', 'ops contains non-JSON values') from None
+    try:
+      canonical_bytes = canonical_ops.encode('utf-8')
+    except UnicodeEncodeError:
+      raise ApiError(422, 'invalid_unicode', 'ops contains invalid Unicode surrogate characters') from None
+    req_hash = hashlib.sha256(canonical_bytes).hexdigest()
+
+    with self.db.tx() as c:
+      now = self.now()
+      live_guest = self._guest_atrium_actor(c, actor)
+      gid = live_guest['id']
+
+      # Replay check BEFORE rate limit & stale_rev. Never return cached JSON: recompute live ACL-filtered view.
+      state_row = c.execute(
+        'SELECT rev, last_client_op_id, last_request_hash FROM guest_atrium_state WHERE principal_id=?',
+        (gid,),
+      ).fetchone()
+      if client_op_id is not None and state_row is not None and state_row['last_client_op_id'] == client_op_id:
+        if state_row['last_request_hash'] != req_hash:
+          raise ApiError(409, 'client_op_id_conflict', 'client_op_id already used with different operations')
+        out = self._guest_atrium_list(c, gid)
+        out['idempotent'] = True
+        return out
+
+      # Enforce per-Guest rate limit directly (browser-cookie Guests bypass web.py's bearer charge_guest_write).
+      rl_key = f'guest_atrium:{gid}'
+      wait = self._atrium_guest_rl.retry_after([rl_key])
+      if wait:
+        raise ApiError(429, 'rate_limited', 'too many Atrium updates', retry_after=wait)
+
+      current_rev = int(state_row['rev']) if state_row is not None else 0
+      if expected_rev != current_rev:
+        raise ApiError(409, 'stale_rev', 'Atrium revision is stale', current_rev=current_rev)
+
+      self._atrium_guest_rl.fail([rl_key])
+
+      for raw_op in ops:
+        op_name = raw_op['op']
+        if op_name == 'pin':
+          if raw_op.get('folder_id') is not None:
+            raise ApiError(403, 'atrium_forbidden', 'folders are not available in personal Atrium')
+          wmid = _pos_int(raw_op.get('widget_message_id'), 'bad_widget_message_id')
+          wrow = c.execute(
+            'SELECT w.message_id, w.mode, w.title, w.ended, m.conversation_id '
+            'FROM widget_states w '
+            "JOIN messages m ON m.id = w.message_id AND m.state != 'cancelled' "
+            'WHERE w.message_id = ?',
+            (wmid,),
+          ).fetchone()
+          if wrow is None or not guest_conv_allowed(c, gid, wrow['conversation_id']):
+            raise ApiError(404, 'no_widget', 'widget not found')
+          if wrow['mode'] == 'live' and wrow['ended']:
+            raise ApiError(409, 'widget_ended', 'ended live widgets cannot be pinned')
+          if c.execute(
+            'SELECT 1 FROM guest_atrium_items WHERE principal_id=? AND widget_message_id=?',
+            (gid, wmid),
+          ).fetchone():
+            raise ApiError(409, 'already_pinned', 'widget is already pinned in Atrium')
+          cur_count = c.execute('SELECT COUNT(*) FROM guest_atrium_items WHERE principal_id=?', (gid,)).fetchone()[0]
+          if cur_count >= ATRIUM_GUEST_MAX_ITEMS:
+            raise ApiError(409, 'atrium_full', f'Atrium item limit ({ATRIUM_GUEST_MAX_ITEMS}) reached')
+          raw_label = raw_op.get('label')
+          label = _clean_atrium_text(raw_label, 'label') if raw_label is not None else None
+          icon_ref = self._validate_guest_icon_ref(raw_op.get('icon_ref'), message_id=wmid, title=wrow['title'])
+          before_ref = _parse_ref(
+            raw_op.get('before'), {}, allow_none=True, allow_folder=False, allow_remote=False,
+            code='bad_before_target',
+          )
+          entries = self._guest_container_entries(c, gid)
+          if before_ref is not None and before_ref not in entries:
+            raise ApiError(422, 'bad_before_target', 'before reference is not in the target container')
+          cur = c.execute(
+            'INSERT INTO guest_atrium_items(principal_id, widget_message_id, label, icon_ref, sort_key, '
+            'pinned_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (gid, wmid, label, icon_ref, ATRIUM_SORT_STEP * (len(entries) + 1), now, now),
+          )
+          iid = cur.lastrowid
+          new_entries = self._insert_entry(entries, ('item', iid), before_ref, prepend=True)
+          self._guest_renumber_container(c, gid, new_entries)
+
+        elif op_name == 'unpin':
+          iid = _pos_int(raw_op.get('item_id'), 'bad_atrium_item_id')
+          cur = c.execute('DELETE FROM guest_atrium_items WHERE id=? AND principal_id=?', (iid, gid))
+          if cur.rowcount == 0:
+            raise ApiError(404, 'no_atrium_item', 'item not found')
+          self._guest_renumber_container(c, gid, self._guest_container_entries(c, gid))
+
+        elif op_name == 'move':
+          if raw_op.get('folder_id') is not None:
+            raise ApiError(403, 'atrium_forbidden', 'folders are not available in personal Atrium')
+          _tk, target_id = _parse_ref(
+            raw_op.get('target'), {}, allow_none=False, allow_folder=False, allow_remote=False,
+            code='bad_atrium_target',
+          )
+          item = c.execute(
+            'SELECT g.id, m.conversation_id FROM guest_atrium_items g '
+            "JOIN messages m ON m.id = g.widget_message_id AND m.state != 'cancelled' "
+            'WHERE g.id=? AND g.principal_id=?',
+            (target_id, gid),
+          ).fetchone()
+          if item is None or not guest_conv_allowed(c, gid, item['conversation_id']):
+            raise ApiError(404, 'no_atrium_item', 'item not found')
+          before_ref = _parse_ref(
+            raw_op.get('before'), {}, allow_none=True, allow_folder=False, allow_remote=False,
+            code='bad_before_target',
+          )
+          entries = self._guest_container_entries(c, gid)
+          if before_ref is not None and before_ref != ('item', target_id) and before_ref not in entries:
+            raise ApiError(422, 'bad_before_target', 'before reference is not in container')
+          if before_ref != ('item', target_id):
+            new_entries = self._insert_entry(entries, ('item', target_id), before_ref)
+            self._guest_renumber_container(c, gid, new_entries)
+          c.execute('UPDATE guest_atrium_items SET updated_at=? WHERE id=? AND principal_id=?', (now, target_id, gid))
+
+        elif op_name == 'set_label':
+          if 'label' not in raw_op:
+            raise ApiError(422, 'bad_atrium_label', 'label is required (string or null)')
+          iid = _pos_int(raw_op.get('item_id'), 'bad_atrium_item_id')
+          item = c.execute(
+            'SELECT g.id, m.conversation_id FROM guest_atrium_items g '
+            "JOIN messages m ON m.id = g.widget_message_id AND m.state != 'cancelled' "
+            'WHERE g.id=? AND g.principal_id=?',
+            (iid, gid),
+          ).fetchone()
+          if item is None or not guest_conv_allowed(c, gid, item['conversation_id']):
+            raise ApiError(404, 'no_atrium_item', 'item not found')
+          raw_label = raw_op['label']
+          new_label = _clean_atrium_text(raw_label, 'label') if raw_label is not None else None
+          c.execute(
+            'UPDATE guest_atrium_items SET label=?, updated_at=? WHERE id=? AND principal_id=?',
+            (new_label, now, iid, gid),
+          )
+
+        elif op_name == 'set_icon':
+          if 'icon_ref' not in raw_op:
+            raise ApiError(422, 'bad_icon_ref', 'icon_ref is required')
+          iid = _pos_int(raw_op.get('item_id'), 'bad_atrium_item_id')
+          item = c.execute(
+            'SELECT g.id, g.widget_message_id, w.title, m.conversation_id '
+            'FROM guest_atrium_items g '
+            'JOIN widget_states w ON w.message_id = g.widget_message_id '
+            "JOIN messages m ON m.id = w.message_id AND m.state != 'cancelled' "
+            'WHERE g.id=? AND g.principal_id=?',
+            (iid, gid),
+          ).fetchone()
+          if item is None or not guest_conv_allowed(c, gid, item['conversation_id']):
+            raise ApiError(404, 'no_atrium_item', 'item not found')
+          new_icon = self._validate_guest_icon_ref(
+            raw_op['icon_ref'], message_id=item['widget_message_id'], title=item['title'],
+          )
+          c.execute(
+            'UPDATE guest_atrium_items SET icon_ref=?, updated_at=? WHERE id=? AND principal_id=?',
+            (new_icon, now, iid, gid),
+          )
+
+      new_rev = self._guest_atrium_bump_rev(c, gid, now, client_op_id=client_op_id, req_hash=req_hash)
+      out = self._guest_atrium_list(c, gid)
+      self.events.append(c, 'guest_atrium', principal_id=gid, rev=new_rev, count=len(out['items']))
+    self.events.notify()
+    return out
 
   def atrium_audit_list(self, actor, *, before=None, limit=50):
     """Owner-only paginated Atrium audit log, newest first."""
@@ -1404,6 +1805,9 @@ class AtriumMixin:
     for op in ops:
       if not isinstance(op, dict) or not isinstance(op.get('op'), str):
         raise ApiError(422, 'bad_atrium_op', 'each operation must be an object with a string op')
+
+    if actor and actor['kind'] == 'guest':
+      return self._guest_atrium_apply(actor, expected_rev, client_op_id, ops)
 
     with self.db.tx() as c:
       now = self.now()

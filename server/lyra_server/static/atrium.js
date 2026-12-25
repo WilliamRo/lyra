@@ -193,7 +193,7 @@
   }
 
   function canMutateRole(role) {
-    return role === 'owner' || role === 'consul' || role === 'senator';
+    return role === 'owner' || role === 'consul' || role === 'senator' || role === 'guest';
   }
 
   function permissions(role, info) {
@@ -202,8 +202,25 @@
     var isOwner = r === 'owner';
     var isConsul = r === 'consul';
     var isSenator = r === 'senator';
+    var isGuest = r === 'guest';
     var allowed = canMutateRole(r);
     var isFolder = o.kind === 'folder';
+    if (isGuest) {
+      return {
+        canPin: !isFolder,
+        canEdit: !isFolder,
+        canEditLabel: !isFolder,
+        canEditIcon: !isFolder,
+        canUploadIcons: false,
+        canRemove: !isFolder,
+        canMove: !isFolder,
+        canCreateFolder: false,
+        canDeleteFolder: false,
+        canLock: false,
+        canManageEmptyFolders: false,
+        showLockBadge: false,
+      };
+    }
     var itemLocked = !!o.locked;
     var parentLocked = !!o.parentLocked;
     var isOwn = o.viewerId != null && o.pinnedBy != null && Number(o.pinnedBy) === Number(o.viewerId);
@@ -792,11 +809,21 @@
     return out;
   }
 
-  function readHotkeysFromStorage(storage) {
+  function hotkeyStorageKeyFor(role, viewerId) {
+    if (role === 'guest') {
+      if (viewerId == null || viewerId === '') return null;
+      return HOTKEY_STORAGE_KEY + ':guest:' + String(viewerId);
+    }
+    return HOTKEY_STORAGE_KEY;
+  }
+
+  function readHotkeysFromStorage(storage, storageKey) {
     try {
+      var key = arguments.length >= 2 ? storageKey : HOTKEY_STORAGE_KEY;
+      if (!key) return {};
       var st = storage || root.localStorage;
       if (!st || typeof st.getItem !== 'function') return {};
-      var raw = st.getItem(HOTKEY_STORAGE_KEY);
+      var raw = st.getItem(key);
       if (!raw) return {};
       return normalizeHotkeyMap(JSON.parse(raw));
     } catch (_e) {
@@ -804,16 +831,18 @@
     }
   }
 
-  function writeHotkeysToStorage(map, storage) {
+  function writeHotkeysToStorage(map, storage, storageKey) {
     try {
+      var key = arguments.length >= 3 ? storageKey : HOTKEY_STORAGE_KEY;
+      if (!key) return false;
       var st = storage || root.localStorage;
       if (!st) return false;
       var norm = normalizeHotkeyMap(map);
       if (Object.keys(norm).length === 0) {
-        if (typeof st.removeItem === 'function') st.removeItem(HOTKEY_STORAGE_KEY);
-        else if (typeof st.setItem === 'function') st.setItem(HOTKEY_STORAGE_KEY, '{}');
+        if (typeof st.removeItem === 'function') st.removeItem(key);
+        else if (typeof st.setItem === 'function') st.setItem(key, '{}');
       } else if (typeof st.setItem === 'function') {
-        st.setItem(HOTKEY_STORAGE_KEY, JSON.stringify(norm));
+        st.setItem(key, JSON.stringify(norm));
       }
       return true;
     } catch (_e) {
@@ -1825,11 +1854,11 @@
       var vid = curViewerId();
       if (entry.kind === 'temp') {
         return {
-          canPin: entry.rt.remote ? role === 'owner' : (canMutateRole(role) && (!entry.rt.isGuestAuthor || role === 'owner')),
+          canPin: entry.rt.remote ? role === 'owner' : (canMutateRole(role) && (!entry.rt.isGuestAuthor || role === 'owner' || role === 'guest')),
           canEdit: false,
           canEditLabel: false,
           canEditIcon: false,
-          canUploadIcons: canMutateRole(role),
+          canUploadIcons: role === 'owner' || role === 'consul' || role === 'senator',
           canRemove: false,
           canMove: false,
           canCreateFolder: role === 'owner' || role === 'consul',
@@ -4593,11 +4622,15 @@
       });
     }
 
+    function curHotkeyKey() {
+      return hotkeyStorageKeyFor(curRole(), curViewerId());
+    }
+
     function hotkeyDigitForEntry(entry) {
       var target = hotkeyTargetOfEntry(entry);
       var sig = hotkeyTargetSig(target);
       if (!sig) return null;
-      var map = readHotkeysFromStorage();
+      var map = readHotkeysFromStorage(null, curHotkeyKey());
       for (var d = 1; d <= 9; d++) {
         var dk = String(d);
         if (map[dk] && hotkeyTargetSig(map[dk]) === sig) return dk;
@@ -4606,9 +4639,10 @@
     }
 
     function bindHotkey(digit, entry) {
-      var res = bindHotkeyInMap(readHotkeysFromStorage(), digit, entry);
+      var hkey = curHotkeyKey();
+      var res = bindHotkeyInMap(readHotkeysFromStorage(null, hkey), digit, entry);
       if (!res.changed) return false;
-      if (!writeHotkeysToStorage(res.map)) {
+      if (!writeHotkeysToStorage(res.map, null, hkey)) {
         if (typeof host.toast === 'function') host.toast('Could not save shortcut', 'bad');
         notifyLive('Could not save shortcut');
         return false;
@@ -4620,9 +4654,10 @@
     }
 
     function unbindHotkey(entry) {
-      var res = unbindHotkeyInMap(readHotkeysFromStorage(), entry);
+      var hkey = curHotkeyKey();
+      var res = unbindHotkeyInMap(readHotkeysFromStorage(null, hkey), entry);
       if (!res.prevDigit) return false;
-      if (!writeHotkeysToStorage(res.map)) {
+      if (!writeHotkeysToStorage(res.map, null, hkey)) {
         if (typeof host.toast === 'function') host.toast('Could not save shortcut', 'bad');
         notifyLive('Could not save shortcut');
         return false;
@@ -4717,7 +4752,7 @@
     function triggerHotkeyDigit(digit, ev) {
       var w = typeof host.getWidgets === 'function' ? host.getWidgets() : null;
       if (w && typeof w.capturesKey === 'function' && w.capturesKey(digit)) return false;
-      var map = readHotkeysFromStorage();
+      var map = readHotkeysFromStorage(null, curHotkeyKey());
       var desc = map[digit];
       var entry = resolveHotkeyEntry(desc);
       if (!entry) return false;
@@ -5386,7 +5421,8 @@
       var isGuestWidget = !isRemPicker && (mode === 'edit' ? !!(item.widget && item.widget.guest_written) : !!opts.isGuestAuthor);
       var suggested = resolveAutoIcon(isRemPicker ? remoteAutoIconSeed(remOrgId, mid) : mid, origTitle);
       var current = mode === 'edit' ? itemIcon(item) : { kind: 'glyph', glyph: suggested.glyph, tone: suggested.tone, ref: suggested.ref };
-      var isCurrentCustom = current && current.kind === 'custom';
+      var canUseCustomIcons = curRole() !== 'guest';
+      var isCurrentCustom = canUseCustomIcons && current && current.kind === 'custom';
       var pickerGen = curGen();
       var pickerSessGen = curSessionGen();
       var alive = true;
@@ -5421,7 +5457,7 @@
         labelReadonlyEl = makeNode(doc, 'div', { class: 'atrium-picker-readonly', text: draft.label || origTitle || ('Widget #' + mid) });
       }
       var folderSelect = null;
-      if (mode === 'pin' && layout && layout.folders.length) {
+      if (mode === 'pin' && curRole() !== 'guest' && layout && layout.folders.length) {
         var optsEls = [makeNode(doc, 'option', { value: '', text: 'Top bar' })];
         for (var fi = 0; fi < layout.folders.length; fi++) {
           var fd = layout.folders[fi];
@@ -6121,9 +6157,9 @@
           makeNode(doc, 'div', { class: 'atrium-picker-label', text: 'Place in' }),
           folderSelect,
         ]) : null,
-        tabBar,
+        canUseCustomIcons ? tabBar : null,
         builtinPanel,
-        customPanel,
+        canUseCustomIcons ? customPanel : null,
         warnEl,
         errEl,
         liveNote,
@@ -6188,7 +6224,7 @@
         },
       };
 
-      paintCustomPanel();
+      if (canUseCustomIcons) paintCustomPanel();
       paintPicker();
       var pop = makeNode(doc, 'div', { class: 'atrium-pop is-picker', role: 'dialog', 'aria-label': mode === 'pin' ? 'Pin to Atrium' : 'Customize Atrium icon' }, [form]);
       var pickerFocusKey = isRemPicker
@@ -6201,14 +6237,15 @@
         if (uploadProgressTimer) { root.clearTimeout(uploadProgressTimer); uploadProgressTimer = null; }
         origRemove();
       };
-      if (draft.tab === 'custom') {
+      if (canUseCustomIcons && draft.tab === 'custom') {
         fetchIcons().then(function () { if (alive) paintCustomPanel(); });
       }
       if (input) {
         input.focus({ preventScroll: true });
         input.select();
       } else {
-        (draft.tab === 'custom' ? tabCustom : tabBuiltin).focus({ preventScroll: true });
+        var initFocusEl = canUseCustomIcons ? (draft.tab === 'custom' ? tabCustom : tabBuiltin) : glyphBtns[0];
+        if (initFocusEl) initFocusEl.focus({ preventScroll: true });
       }
     }
 
@@ -6968,14 +7005,13 @@
     }
 
     function fetchLayout() {
-      if (curRole() === 'guest') return Promise.resolve(null);
       if (inflight) { refetchQueued = true; return inflight; }
       var seq = ++fetchSeq;
       var gen = curGen();
       var sessGen = curSessionGen();
       inflight = host.api('GET', '/api/v1/atrium').then(function (data) {
         applyLayout(data, seq, gen, sessGen);
-        if (data && gen === curGen() && sessGen === curSessionGen()) applyBar(data.bar);
+        if (isOwnerRole() && data && gen === curGen() && sessGen === curSessionGen()) applyBar(data.bar);
         return layout;
       }, function () {
         return layout;
@@ -7039,32 +7075,32 @@
     }
 
     function onBoard(boardRev, boardCount) {
-      if (curRole() === 'guest') return;
       var w = typeof host.getWidgets === 'function' ? host.getWidgets() : null;
       if (w) attachWidgets(w);
       var bRev = typeof boardRev === 'number' ? boardRev : 0;
       var bCount = typeof boardCount === 'number' ? boardCount : 0;
-      if (bCount > 0 || (layout && (bRev > rev || layout.items.length > 0 || remoteItemsList().length > 0))) {
-        if (!layout || bRev > rev) fetchLayout();
+      var localCuratedCount = layout ? (layout.items.length + remoteItemsList().length) : 0;
+      var barCount = isOwnerRole() ? bar.items.length : 0;
+      if (bCount > 0 || (layout && (bRev > rev || localCuratedCount > 0 || barCount > 0))) {
+        if (!layout || bRev > rev || bCount !== (localCuratedCount + barCount)) fetchLayout();
       } else {
         render();
       }
     }
 
     function onEvent(d) {
-      if (curRole() === 'guest') return;
       var needLayout = !d || typeof d.rev !== 'number' || !layout || d.rev > rev;
-      var needIcons = d && typeof d.icons_rev === 'number' && d.icons_rev > iconsRev;
+      var needIcons = curRole() !== 'guest' && d && typeof d.icons_rev === 'number' && d.icons_rev > iconsRev;
       if (needIcons) {
         if (activePickerHooks) fetchIcons();
         else customIcons = null;
       }
       if (needLayout) fetchLayout();
-      else if (d && typeof d.bar_rev === 'number') barNews(d.bar_rev);
+      else if (isOwnerRole() && d && typeof d.bar_rev === 'number') barNews(d.bar_rev);
     }
 
     function onWidgetEvent(d) {
-      if (!d || !layout || curRole() === 'guest') return;
+      if (!d || !layout) return;
       var mid = Number(d.message_id);
       // A widget may lose its place in the header, get it back, or come under a Guest's code: the server decides again.
       if (isOwnerRole() && (d.reopened || barItem(mid))) {
@@ -7104,13 +7140,13 @@
     }
 
     function onReconnect() {
-      if (curRole() === 'guest' || !layout) return;
+      if (!layout) return;
       fetchLayout();
-      lineRetry();
+      if (isOwnerRole()) lineRetry();
     }
 
     function fromWidget(action, info) {
-      if (curRole() === 'guest' || !info) return;
+      if (!info) return;
       if (action === 'line') { if (isOwnerRole()) lineSwitch(Number(info.mid), !!info.on); return; }
       if (info.remote && !isOwnerRole()) return;
       var run = function () {
@@ -7446,6 +7482,7 @@
     resolvePopoverNavIndex: resolvePopoverNavIndex,
     computePopoverScrollTop: computePopoverScrollTop,
     HOTKEY_STORAGE_KEY: HOTKEY_STORAGE_KEY,
+    hotkeyStorageKeyFor: hotkeyStorageKeyFor,
     hotkeyTargetOfEntry: hotkeyTargetOfEntry,
     hotkeyTargetSig: hotkeyTargetSig,
     normalizeHotkeyMap: normalizeHotkeyMap,

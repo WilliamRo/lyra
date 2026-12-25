@@ -134,6 +134,8 @@ def personal_layer_audience(ev, principal):
   payload = ev.get('payload') or {}
   if kind in ('skill', 'skill_read', 'atrium'):
     return bool(principal and principal['kind'] == 'owner')
+  if kind == 'guest_atrium':
+    return bool(principal and principal['kind'] == 'guest' and payload.get('principal_id') == principal['id'])
   if kind == 'memory' and payload.get('scope') == 'agent':
     if not principal:
       return False
@@ -2399,12 +2401,12 @@ def h_widget_withdraw(ctx, mid, aid):
   return ctx.app.resolve_widget_action(ctx.principal, int(mid), int(aid))
 
 
-@route('GET', r'/api/v1/atrium', EITHER)
+@route('GET', r'/api/v1/atrium', SHARED)
 def h_atrium_get(ctx):
   return ctx.app.atrium_list(ctx.principal)
 
 
-@route('POST', r'/api/v1/atrium/ops', EITHER)
+@route('POST', r'/api/v1/atrium/ops', SHARED)
 def h_atrium_ops(ctx):
   return ctx.app.atrium_apply(ctx.principal, ctx.body(unique_fields=True))
 
