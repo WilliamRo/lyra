@@ -3604,12 +3604,135 @@
       }
       return true;
     }
+    let lastClosedWidget = null;
+    let reopenSeq = 0;
+    const PERMANENT_REOPEN_FAILS = new Set(['revoked', 'ended', 'unauthorized', 'invalid_id', 'no_conversation', 'owner_only', 'missing_env']);
+    function clearLastClosedWidget(match) {
+      if (!lastClosedWidget) return;
+      if (match) {
+        if (match.key && lastClosedWidget.key !== match.key) return;
+        if (match.scope && match.scope !== 'local' && lastClosedWidget.scope !== match.scope) return;
+        if (match.onlyStagedOrFloat && !lastClosedWidget.staged && lastClosedWidget.mode !== 'floating') return;
+      }
+      lastClosedWidget = null;
+      reopenSeq += 1;
+      syncWidgetKeyShield();
+    }
+    function captureLastClosed(W) {
+      if (!W || !isDesktopWindowCard(W)) return null;
+      const orgId = W.remote && typeof W.scope === 'string' && W.scope.startsWith('org:')
+        ? posInt(Number(W.scope.slice(4))) : null;
+      return {
+        key: W.key,
+        mid: W.mid,
+        scope: W.scope,
+        convId: convOf(W),
+        title: widgetDisplayName(W) || widgetAuthoredTitle(W) || ('Widget #' + W.mid),
+        mode: W.expanded ? 'expanded' : 'floating',
+        staged: !!W.staged,
+        remote: !!W.remote,
+        orgId,
+        env: W.remote ? W.env : null,
+      };
+    }
     function closeFocusedWidget(W) {
-      if (!W) return false;
-      if (W.staged) return closeRuntime(W.key, { reason: 'close' });
-      if (W.expanded) { closeFromFullView(W); return true; }
-      if (W.floating) { dock(W); return true; }
-      return false;
+      if (!W || !isDesktopWindowCard(W)) return false;
+      const snap = captureLastClosed(W);
+      const prev = lastClosedWidget;
+      if (snap) {
+        lastClosedWidget = snap;
+        reopenSeq += 1;
+      }
+      let closed = false;
+      if (W.staged) closed = !!closeRuntime(W.key, { reason: 'close' });
+      else if (W.expanded) { closeFromFullView(W); closed = true; }
+      else if (W.floating) { dock(W); closed = true; }
+      if (!closed && snap) lastClosedWidget = prev;
+      syncWidgetKeyShield();
+      return closed;
+    }
+    async function reopenLastClosedWidget() {
+      const rec = lastClosedWidget;
+      if (!rec || isNarrowPhone() || host.isPhone()) return false;
+      const inflight = pendingLaunches.get(rec.key);
+      if (inflight && isPendingLive(inflight)) return false;
+      const mySeq = ++reopenSeq;
+      const sess0 = curSessionGen(), stage0 = stageSessionGen, acct0 = curAccountGen();
+      const stale = () => reopenSeq !== mySeq || curSessionGen() !== sess0 || stageSessionGen !== stage0
+        || curAccountGen() !== acct0 || isNarrowPhone() || host.isPhone();
+      const existing = cards.get(rec.key);
+      if (existing && existing.m && existing.m.state === 'cancelled') {
+        clearLastClosedWidget({ key: rec.key });
+        return false;
+      }
+      if (existing && existing.staged) {
+        if (isEnded(existing)) {
+          clearLastClosedWidget({ key: rec.key });
+          return false;
+        }
+        if (existing.minimized) {
+          return !!restoreRuntime(existing.key, { focus: true, keepAtriumOpen: !!existing.remote });
+        }
+        if (isDesktopWindowCard(existing)) {
+          return !!focusRuntime(existing, { focus: true });
+        }
+      }
+      if (existing && !existing.staged && isDesktopWindowCard(existing)) {
+        return !!activateWidgetWindow(existing, { focus: true });
+      }
+      if (!rec.staged && existing && !existing.staged && cardLiveConnected(existing)) {
+        if (rec.mode === 'expanded') {
+          if (collapsed.has(existing.key)) {
+            collapsed.delete(existing.key);
+            writeCollapsed(collapsed);
+            teardownFrame(existing);
+            existing.body.replaceChildren();
+            delete existing.card.dataset.state;
+            paint(existing);
+          }
+          expand(existing, { focus: true });
+          return !!existing.expanded;
+        }
+        if (isEnded(existing)) {
+          clearLastClosedWidget({ key: rec.key });
+          return false;
+        }
+        float(existing, { focus: true, animateEnter: true, remote: !!rec.remote });
+        return !!(existing.floating && !existing.minimized);
+      }
+      const canRemoteLaunch = !!(rec.remote && rec.orgId && rec.env && typeof rec.env.api === 'function'
+        && typeof host.atrium === 'function' && host.atrium('can', true));
+      if (rec.remote && !canRemoteLaunch) {
+        clearLastClosedWidget({ key: rec.key });
+        return false;
+      }
+      let res = null;
+      try {
+        res = await openRuntime(rec.remote ? rec.key : rec.mid, rec.remote ? {
+          remote: true,
+          orgId: rec.orgId,
+          convId: rec.convId,
+          env: rec.env,
+          title: rec.title,
+          focus: true,
+          expand: rec.mode === 'expanded',
+          isCancelled: stale,
+        } : {
+          convId: rec.convId,
+          title: rec.title,
+          focus: true,
+          expand: rec.mode === 'expanded',
+          isCancelled: stale,
+        });
+      } catch (_e) {
+        return false;
+      }
+      if (stale()) return false;
+      if (!res || !res.ok) {
+        if (res && PERMANENT_REOPEN_FAILS.has(res.reason)) clearLastClosedWidget({ key: rec.key });
+        return false;
+      }
+      return true;
     }
     function capturesKey(digit) {
       return !!(focusedWidget && isDesktopWindowCard(focusedWidget) && focusedWidget.captureKeys && focusedWidget.captureKeys.has(String(digit)));
@@ -6697,11 +6820,17 @@
           else if (focusedWidget) setFocusedWidget(null);
         }
       } else if (m.type === 'lw:close-shortcut') {
-        if (!isNarrowPhone() && !host.isPhone() && W === focusedWidget && isDesktopWindowCard(W)
-            && (document.activeElement === W.frame || W.frameFocused) && gesture()
-            && !document.querySelector('dialog[open], #imgpop-dialog[open]')
-            && !otherPopoverOpen(W)) {
-          closeFocusedWidget(W);
+        if (!isNarrowPhone() && !host.isPhone() && gesture()
+            && !activeTrack && !activeMenuW && !(liveMenu && liveMenu.el && liveMenu.el.isConnected)
+            && !document.querySelector('dialog[open], #imgpop-dialog[open], .atrium-pop, .ctx-menu:not([hidden]):not(.lw-sel-menu), .lw-sel-menu:popover-open')) {
+          if (W === focusedWidget && isDesktopWindowCard(W)
+              && (document.activeElement === W.frame || W.frameFocused)
+              && !otherPopoverOpen(W)) {
+            closeFocusedWidget(W);
+          } else if (!isDesktopWindowCard(focusedWidget) && lastClosedWidget
+              && document.activeElement === W.frame && !otherPopoverOpen(null)) {
+            reopenLastClosedWidget();
+          }
         }
       } else if (m.type === 'lw:escape') {
         if (document.querySelector('#imgpop-dialog[open]')) return;
@@ -7161,6 +7290,7 @@
       if (obsNode && W.obs) { W.obs.near.unobserve(obsNode); W.obs.far.unobserve(obsNode); W.obs.seen.unobserve(obsNode); }
       if (W.card) W.card._lw = null;
       if (forget) {
+        clearLastClosedWidget({ key: W.key });
         if (audioMod) audioMod.detachWidget(W.key, true);
         W.mediaManifest = null; W.mediaIds = null; W.mediaIdSet = null; W.mediaRevokeSeq = null;
         cards.delete(W.key);
@@ -7461,6 +7591,13 @@
 
     function onEvent(type, d, scope) {
       const evScope = scope || 'local';
+      if (type === 'message_state') {
+        if (d && d.state === 'cancelled') {
+          const cMid = posInt(Number(d.id ?? d.message_id));
+          if (cMid) clearLastClosedWidget({ key: key(evScope, cMid) });
+        }
+        return;
+      }
       if (type === 'comment') {
         const pMid = posInt(Number(d && d.parent_message_id));
         if (pMid) {
@@ -7500,6 +7637,7 @@
         root.LyraWidgetEditor.onWidgetUpdate(d);
       }
       if (type === 'widget' && d.ended && evKey) {
+        clearLastClosedWidget({ key: evKey, onlyStagedOrFloat: true });
         const tok = pendingLaunches.get(evKey);
         if (tok) {
           tok.ended = true;
@@ -7746,6 +7884,7 @@
       } catch (_e) { /* private */ }
     }
     function dropScope(scope) {
+      clearLastClosedWidget({ scope });
       if (lightboxOwner && lightboxOwner.W.scope === scope) closeWidgetLightbox(lightboxOwner.W);
       if (scope === 'local') {
         clearWidgetEditorDrafts(viewerIdNow());
@@ -7784,12 +7923,14 @@
       for (const k of Array.from(trusted)) if (k.startsWith(scope + ':')) trusted.delete(k);
       faceCache.delete(scope);                     // Task #356: no avatar copy outlives its scope (sign-out, removal)
       if (scope === 'local') clearToasts();          // R2: nor a widget toast
+      syncWidgetKeyShield();
     }
     function onAuthPurge(pid) {
       clearWidgetEditorDrafts(pid);
       cancelDeferredFocusRestore();
       const me = viewerIdNow();
       if (pid != null && me != null && String(pid) !== String(me)) return;
+      clearLastClosedWidget();
       if (lightboxOwner && lightboxOwner.W.scope === 'local') closeWidgetLightbox(lightboxOwner.W);
       stageSessionGen += 1;
       pendingLaunches.clear();
@@ -7912,19 +8053,44 @@
         && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && !ev.repeat
         && (ev.code === 'Backquote' || ev.key === '`');
       if (isCloseCombo) {
-        const t = ev.target && ev.target.closest ? ev.target : null;
-        const ae = document.activeElement && document.activeElement.closest ? document.activeElement : null;
+        const path0 = typeof ev.composedPath === 'function' ? ev.composedPath()[0] : null;
+        const t = (path0 && path0.nodeType === 1) ? path0 : (ev.target && ev.target.nodeType === 1 ? ev.target : null);
+        let ae = document.activeElement;
+        while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
         const editSel = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
         const blockSel = '.lw-menu, .lw-dlg, .ctx-menu, .atrium-pop, .float-shell, [role="menu"], [role="listbox"], [role="combobox"]';
-        const isEdit = (n) => !!(n && (n.isContentEditable || n.closest(editSel)));
-        const isBlocked = (n) => !!(n && n.closest(blockSel));
+        const isEdit = (n) => {
+          let cur = n;
+          while (cur) {
+            if (cur.nodeType === 1 && (cur.isContentEditable || (cur.closest && cur.closest(editSel)))) return true;
+            const rn = cur.getRootNode ? cur.getRootNode() : null;
+            cur = rn && rn.host ? rn.host : null;
+          }
+          return false;
+        };
+        const isBlocked = (n) => {
+          let cur = n;
+          while (cur) {
+            if (cur.nodeType === 1 && cur.closest && cur.closest(blockSel)) return true;
+            const rn = cur.getRootNode ? cur.getRootNode() : null;
+            cur = rn && rn.host ? rn.host : null;
+          }
+          return false;
+        };
         const W = focusedWidget;
-        if (!isEdit(t) && !isEdit(ae) && !isBlocked(t) && !isBlocked(ae) && !activeMenuW
-            && !document.querySelector('.atrium-pop, .ctx-menu:not([hidden]):not(.lw-sel-menu), .lw-sel-menu:popover-open')
-            && isDesktopWindowCard(W) && !otherPopoverOpen(W)) {
+        const canRun = !isEdit(t) && !isEdit(ae) && !isBlocked(t) && !isBlocked(ae) && !activeMenuW
+          && !(liveMenu && liveMenu.el && liveMenu.el.isConnected)
+          && !document.querySelector('.atrium-pop, .ctx-menu:not([hidden]):not(.lw-sel-menu), .lw-sel-menu:popover-open');
+        if (canRun && isDesktopWindowCard(W) && !otherPopoverOpen(W)) {
           ev.preventDefault();
           ev.stopPropagation();
           closeFocusedWidget(W);
+          return;
+        }
+        if (canRun && !isDesktopWindowCard(W) && lastClosedWidget && !otherPopoverOpen(null)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          reopenLastClosedWidget();
           return;
         }
       }
@@ -8008,9 +8174,11 @@
       }
     }
     function syncWidgetKeyShield() {
-      let want = false;
-      for (const W of cards.values()) {
-        if (W.expanded || (W.floating && !W.minimized)) { want = true; break; }
+      let want = !!lastClosedWidget;
+      if (!want) {
+        for (const W of cards.values()) {
+          if (W.expanded || (W.floating && !W.minimized)) { want = true; break; }
+        }
       }
       if (want && !widgetKeyShieldOn) {
         widgetKeyShieldOn = true;
@@ -9587,6 +9755,9 @@
       if (audioMod && !W.remote) audioMod.detachWidget(W.key, true);
       if (o.purgeAudio && !W.remote && W.scope === 'local') purgeRevokedAudioCache(W.mid);
       if ((o.revoked || o.reason === 'revoked') && !W.remote && W.scope === 'local') purgeRevokedFilesRemembered(W.mid);
+      if (o.revoked || o.reason === 'revoked' || o.ended || o.reason === 'ended' || o.fromTeardown) {
+        clearLastClosedWidget({ key: W.key });
+      }
       const ph = W.placeholder;
       const savedM = W.m;
       const savedEnv = W.env;
@@ -9660,13 +9831,29 @@
         return { ok: false, reason: 'ended', key: k };
       }
       if (existing && existing.staged) {
-        if (existing.minimized) restoreRuntime(k, { focus: o.focus !== false, skipAnim: o.skipAnim, keepAtriumOpen: isRemote });
-        else focusRuntime(existing, { focus: o.focus !== false });
+        if (existing.minimized) {
+          if (o.expand && !isNarrowPhone()) existing.restoreExpanded = true;
+          restoreRuntime(k, { focus: o.focus !== false, skipAnim: o.skipAnim, keepAtriumOpen: isRemote });
+        } else if (o.expand && !existing.expanded && !collapsed.has(existing.key)) {
+          expand(existing, { focus: o.focus !== false, keepAtriumOpen: isRemote });
+        } else {
+          focusRuntime(existing, { focus: o.focus !== false });
+        }
         return { ok: true, reused: true, key: k };
       }
       if (existing && cardLiveConnected(existing)) {
-        float(existing, Object.assign({}, o, { animateEnter: !o.skipAnim }));
+        const floatOpts = Object.assign({}, o, {
+          animateEnter: !o.skipAnim && !o.expand,
+          focus: o.expand ? false : o.focus,
+        });
+        if (o.expand && typeof floatOpts.onChooserFreed !== 'function') {
+          floatOpts.onChooserFreed = () => openRuntime(isRemote ? k : id, o);
+        }
+        float(existing, floatOpts);
         const chooser = !existing.staged && reservedPersistentCount(k) >= persistentCap();
+        if (existing.staged && o.expand && !existing.expanded && !collapsed.has(existing.key)) {
+          expand(existing, { focus: o.focus !== false, keepAtriumOpen: isRemote });
+        }
         return { ok: !!existing.staged, promoted: !!existing.staged, chooser, key: k };
       }
       const prevTok = pendingLaunches.get(k);
@@ -9739,14 +9926,30 @@
           return { ok: false, reason: 'ended', key: k };
         }
         if (raced && raced.staged) {
-          if (raced.minimized) restoreRuntime(k, { focus: o.focus !== false, skipAnim: o.skipAnim, keepAtriumOpen: isRemote });
-          else focusRuntime(raced, { focus: o.focus !== false });
+          if (raced.minimized) {
+            if (o.expand && !isNarrowPhone()) raced.restoreExpanded = true;
+            restoreRuntime(k, { focus: o.focus !== false, skipAnim: o.skipAnim, keepAtriumOpen: isRemote });
+          } else if (o.expand && !raced.expanded && !collapsed.has(raced.key)) {
+            expand(raced, { focus: o.focus !== false, keepAtriumOpen: isRemote });
+          } else {
+            focusRuntime(raced, { focus: o.focus !== false });
+          }
           return { ok: true, reused: true, key: k };
         }
         if (raced && cardLiveConnected(raced)) {
           if (pendingLaunches.get(k) === token) pendingLaunches.delete(k);
-          float(raced, Object.assign({}, o, { animateEnter: !o.skipAnim }));
+          const floatOpts = Object.assign({}, o, {
+            animateEnter: !o.skipAnim && !o.expand,
+            focus: o.expand ? false : o.focus,
+          });
+          if (o.expand && typeof floatOpts.onChooserFreed !== 'function') {
+            floatOpts.onChooserFreed = () => openRuntime(isRemote ? k : id, o);
+          }
+          float(raced, floatOpts);
           const chooser = !raced.staged && reservedPersistentCount(k) >= persistentCap();
+          if (raced.staged && o.expand && !raced.expanded && !collapsed.has(raced.key)) {
+            expand(raced, { focus: o.focus !== false, keepAtriumOpen: isRemote });
+          }
           return { ok: !!raced.staged, promoted: !!raced.staged, chooser, key: k };
         }
         const lateFull = o.probe ? noRoom(st.display_name || st.custom_name || st.title) : null;
@@ -9830,7 +10033,9 @@
         W.card = build(W);
         W.card._lw = W;
         W.floatRect = initialFloatRect(W);
-        if (narrow) {
+        if (narrow || o.expand) {
+          W.floating = false;
+          W.dockMode = false;
           W.card.classList.add('is-staged');
           ensureStage().append(W.card);
           if (audioMod && !isRemote) audioMod.attachCard(W);

@@ -3292,6 +3292,7 @@ function onEvent(type, ev) {
       if (d.state === 'failed') noteFailed(d.conversation_id, d.recipient_id);
       else if (d.state === 'delivered' && !inReplay) clearFailed(failedAgentId(d.conversation_id, d.recipient_id));
       if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
+      if (d.state === 'cancelled' && d.id != null) widgetsUI?.onEvent('message_state', d, 'local');
       if (inConv && d.state === 'cancelled' && d.id != null && pinnedInfoFor(d.id)) {
         S.pinsCache.delete(d.conversation_id);
         if (syncing) invalidate({ pins: true });

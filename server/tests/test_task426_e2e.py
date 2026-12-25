@@ -837,11 +837,11 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
     _press(c, '`', 'Backquote', 192)
     time.sleep(0.2)
     self.assertTrue(c.eval(f'!!widgetsUI.getRuntime({wa["id"]}) && !!widgetsUI.getRuntime({wb["id"]})'), '#help-dialog must block Backquote close')
-    # Check help dialog displays Backquote (`) for Close the focused widget (desktop) with no Alt/W.
+    # Check help dialog displays Backquote (`) for Close or reopen the focused widget (desktop) with no Alt/W.
     help_entry = c.eval("""(() => {
       const dlg = document.getElementById('help-dialog');
       for (const dd of dlg.querySelectorAll('dd')) {
-        if (dd.textContent.trim() === 'Close the focused widget (desktop)') {
+        if (dd.textContent.trim() === 'Close or reopen the focused widget (desktop)') {
           const dt = dd.previousElementSibling;
           return dt ? { text: dt.textContent, kbds: [...dt.querySelectorAll('kbd')].map((k) => k.textContent) } : null;
         }
@@ -1378,6 +1378,363 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
     }})""")
     self.assertEqual(evict_state, {'aMin': True, 'bVis': True, 'cVis': True, 'dVis': True}, evict_state)
     self._assert_clean(c)
+
+  def test_07_backquote_reopen_toggle_modes_and_guards(self):
+    wa = self._send_widget('Reopen Alpha', mid_tag='reopenA')
+    wb = self._send_widget('Reopen Beta', mid_tag='reopenB')
+    wc = self._send_widget('Reopen Inline Static', mode='static', mid_tag='reopenC')
+    self._api_ops([
+      {'op': 'pin', 'widget_message_id': wa['id'], 'label': 'Reopen Alpha'},
+      {'op': 'pin', 'widget_message_id': wb['id'], 'label': 'Reopen Beta'},
+    ])
+    c = self._open_page()
+    ka, kb, kc = self._card(wa['id']), self._card(wb['id']), self._card(wc['id'])
+    c.eval(f'localStorage.setItem("lyra.atrium.hotkeys.v1", JSON.stringify({{"1":{{"kind":"item","mid":{wa["id"]}}},"2":{{"kind":"item","mid":{wb["id"]}}}}})); true')
+
+    # 1) Floating Atrium/staged widget A: full toggle loop across conversation switch + macOS Chinese '·'.
+    _press(c, '1', 'Digit1', 49)
+    c.wait_for(f'!!widgetsUI?.getRuntime({wa["id"]})?.visible && !widgetsUI.getRuntime({wa["id"]}).expanded && widgetsUI.getFocusedKey() === "local:{wa["id"]}" && document.querySelector({json.dumps(ka)}).getAnimations().length === 0', timeout=8)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!widgetsUI.getRuntime({wa["id"]}) && widgetsUI.getFocusedKey() === null', timeout=4)
+
+    # Switch to another conversation so A is not inline in #messages, then reopen via Backquote.
+    c.eval(f'openConv({self.other_conv}); true')
+    c.wait_for(f'S.conv?.id === {self.other_conv} && !document.querySelector({json.dumps(ka)})', timeout=8)
+    c.eval('document.activeElement?.blur(); document.body.focus(); true')
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!!widgetsUI.getRuntime({wa["id"]})?.visible && !widgetsUI.getRuntime({wa["id"]}).expanded && widgetsUI.getFocusedKey() === "local:{wa["id"]}" && document.querySelector({json.dumps(ka)}).getAnimations().length === 0', timeout=8)
+
+    # Backquote closes again, then macOS Chinese physical Backquote ('·') reopens floating A & closes it again.
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!widgetsUI.getRuntime({wa["id"]}) && widgetsUI.getFocusedKey() === null', timeout=4)
+    c.eval('document.activeElement?.blur(); document.body.focus(); true')
+    _press(c, '\u00b7', 'Backquote', 192, text='\u00b7')
+    c.wait_for(f'!!widgetsUI.getRuntime({wa["id"]})?.visible && !widgetsUI.getRuntime({wa["id"]}).expanded && widgetsUI.getFocusedKey() === "local:{wa["id"]}" && document.querySelector({json.dumps(ka)}).getAnimations().length === 0', timeout=8)
+
+    # 2) Expanded Full View staged widget A: close -> reopen directly in Full View -> close again.
+    _click_el(c, f'{ka} .lw-tool[aria-label="Open full view"]')
+    c.wait_for(f'!!widgetsUI.getRuntime({wa["id"]})?.expanded && widgetsUI.getFocusedKey() === "local:{wa["id"]}"', timeout=4)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!widgetsUI.getRuntime({wa["id"]}) && widgetsUI.getFocusedKey() === null', timeout=4)
+    c.eval('document.activeElement?.blur(); document.body.focus(); true')
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!!widgetsUI.getRuntime({wa["id"]})?.expanded && widgetsUI.getFocusedKey() === "local:{wa["id"]}"', timeout=8)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!widgetsUI.getRuntime({wa["id"]}) && widgetsUI.getFocusedKey() === null', timeout=4)
+
+    # 3) Already reopened & minimized (restores & focuses), and already visible & unfocused (focuses without closing).
+    _press(c, '1', 'Digit1', 49)
+    c.wait_for(f'!!widgetsUI.getRuntime({wa["id"]})?.visible && document.querySelector({json.dumps(ka)}).getAnimations().length === 0', timeout=8)
+    _click_el(c, f'{ka} .lw-tool[aria-label="Minimize widget"]')
+    c.wait_for(f'!!widgetsUI.getRuntime({wa["id"]})?.minimized && widgetsUI.getFocusedKey() === null', timeout=4)
+    c.eval('document.activeElement?.blur(); document.body.focus(); true')
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!!widgetsUI.getRuntime({wa["id"]})?.visible && !widgetsUI.getRuntime({wa["id"]}).minimized && widgetsUI.getFocusedKey() === "local:{wa["id"]}" && document.querySelector({json.dumps(ka)}).getAnimations().length === 0', timeout=6)
+    _click_el(c, f'.conv-row[data-conv-id="{self.other_conv}"] .conv-main, #conv-list .conv-main')
+    c.wait_for('widgetsUI.getFocusedKey() === null', timeout=4)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!!widgetsUI.getRuntime({wa["id"]})?.visible && widgetsUI.getFocusedKey() === "local:{wa["id"]}"', timeout=4)
+
+    # 4) Two widgets A & B: manual X click does NOT overwrite lastClosedWidget; Backquote sequence remembers last closed (B).
+    _press(c, '2', 'Digit2', 50)
+    c.wait_for(f'!!widgetsUI.getRuntime({wb["id"]})?.visible && document.querySelector({json.dumps(kb)}).getAnimations().length === 0', timeout=8)
+    c.eval(f'widgetsUI.focusRuntime({wa["id"]}, {{ focus: true }}); true')
+    c.wait_for(f'widgetsUI.getFocusedKey() === "local:{wa["id"]}"', timeout=3)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!widgetsUI.getRuntime({wa["id"]}) && widgetsUI.getFocusedKey() === "local:{wb["id"]}"', timeout=4)
+    # Close B manually via X button -> must NOT overwrite lastClosedWidget (A).
+    _click_el(c, f'{kb} .lw-tool.is-tl-red')
+    c.wait_for(f'!widgetsUI.getRuntime({wb["id"]}) && widgetsUI.getFocusedKey() === null', timeout=4)
+    c.eval('document.activeElement?.blur(); document.body.focus(); true')
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!!widgetsUI.getRuntime({wa["id"]})?.visible && !widgetsUI.getRuntime({wb["id"]}) && widgetsUI.getFocusedKey() === "local:{wa["id"]}"', timeout=8)
+
+    # Open B alongside A -> Backquote closes A -> focus moves to B -> Backquote closes B -> Backquote reopens B (not A).
+    _press(c, '2', 'Digit2', 50)
+    c.wait_for(f'!!widgetsUI.getRuntime({wb["id"]})?.visible && document.querySelector({json.dumps(kb)}).getAnimations().length === 0', timeout=8)
+    c.eval(f'widgetsUI.focusRuntime({wa["id"]}, {{ focus: true }}); true')
+    c.wait_for(f'widgetsUI.getFocusedKey() === "local:{wa["id"]}"', timeout=3)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!widgetsUI.getRuntime({wa["id"]}) && widgetsUI.getFocusedKey() === "local:{wb["id"]}"', timeout=4)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!widgetsUI.getRuntime({wb["id"]}) && widgetsUI.getFocusedKey() === null', timeout=4)
+    c.eval('document.activeElement?.blur(); document.body.focus(); true')
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!!widgetsUI.getRuntime({wb["id"]})?.visible && !widgetsUI.getRuntime({wa["id"]}) && widgetsUI.getFocusedKey() === "local:{wb["id"]}"', timeout=8)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!widgetsUI.getRuntime({wb["id"]}) && widgetsUI.getFocusedKey() === null', timeout=4)
+
+    # 5) Non-staged inline chat widget C closed from Full View (reopens in Full View; Escape does NOT overwrite B).
+    c.eval(f'openConv({self.conv}); true')
+    c.wait_for(f'S.conv?.id === {self.conv} && !!document.querySelector({json.dumps(kc)})', timeout=8)
+    c.eval(f'document.querySelector({json.dumps(kc)}).scrollIntoView({{ block: "center" }}); true')
+    c.wait_for(f'document.querySelector({json.dumps(kc)})?.dataset.state === "ready"', timeout=8)
+    kc_exp = f'{kc} .lw-tool[aria-label="Open full view"]'
+    c.wait_for(f"""(async () => {{
+      const el = document.querySelector({json.dumps(kc_exp)});
+      if (!el) return false;
+      el.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+      const r0 = el.getBoundingClientRect();
+      await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+      const r1 = el.getBoundingClientRect();
+      if (Math.abs(r1.top - r0.top) > 1 || Math.abs(r1.left - r0.left) > 1) return false;
+      const hit = document.elementFromPoint(r1.left + r1.width / 2, r1.top + r1.height / 2);
+      return !!(hit && el.contains(hit));
+    }})()""", timeout=8)
+    _click_el(c, kc_exp)
+    c.wait_for(f'document.querySelector({json.dumps(kc)}).classList.contains("is-expanded")', timeout=4)
+    self.assertEqual(c.eval(f'({{ exp: document.querySelector({json.dumps(kc)}).classList.contains("is-expanded"), rt: !!widgetsUI.getRuntime({wc["id"]}), foc: widgetsUI.getFocusedKey() }})'),
+                     {'exp': True, 'rt': False, 'foc': f'local:{wc["id"]}'})
+    # Escape exits Full View (first Escape leaves iframe to card box, second exits Full View; non-Backquote -> lastClosedWidget remains B!).
+    _press(c, 'Escape', 'Escape', 27)
+    c.wait_for(f'document.activeElement !== document.querySelector({json.dumps(kc + " iframe")})', timeout=3)
+    _press(c, 'Escape', 'Escape', 27)
+    c.wait_for(f'!document.querySelector({json.dumps(kc)}).classList.contains("is-expanded") && widgetsUI.getFocusedKey() === null', timeout=4)
+    c.eval('document.activeElement?.blur(); document.body.focus(); true')
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!!widgetsUI.getRuntime({wb["id"]})?.visible && !document.querySelector({json.dumps(kc)}).classList.contains("is-expanded")', timeout=8)
+    _click_el(c, f'{kb} .lw-tool.is-tl-red')
+    c.wait_for(f'!widgetsUI.getRuntime({wb["id"]}) && widgetsUI.getFocusedKey() === null', timeout=4)
+
+    # Now expand inline C and close via Backquote -> Backquote toggles C back into Full View & closes again!
+    c.eval(f'document.querySelector({json.dumps(kc_exp)}).scrollIntoView({{ block: "center", behavior: "instant" }}); true')
+    _click_el(c, kc_exp)
+    c.wait_for(f'document.querySelector({json.dumps(kc)}).classList.contains("is-expanded") && widgetsUI.getFocusedKey() === "local:{wc["id"]}"', timeout=4)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!document.querySelector({json.dumps(kc)}).classList.contains("is-expanded") && widgetsUI.getFocusedKey() === null', timeout=4)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'document.querySelector({json.dumps(kc)}).classList.contains("is-expanded") && !widgetsUI.getRuntime({wc["id"]}) && widgetsUI.getFocusedKey() === "local:{wc["id"]}"', timeout=4)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!document.querySelector({json.dumps(kc)}).classList.contains("is-expanded") && widgetsUI.getFocusedKey() === null', timeout=4)
+
+    # 6) Safety guards block Backquote reopen (compose-body, input, Shadow DOM input, modifiers, repeat, IME, #help-dialog, popover).
+    c.eval('(() => { const cb = document.getElementById("compose-body"); cb.focus(); cb.value = ""; return true; })()')
+    _press(c, '`', 'Backquote', 192, text='`')
+    time.sleep(0.15)
+    self.assertEqual(c.eval('document.getElementById("compose-body").value'), '`')
+    self.assertFalse(c.eval(f'document.querySelector({json.dumps(kc)}).classList.contains("is-expanded")'))
+    c.eval('document.getElementById("compose-body").value = ""; document.getElementById("compose-body").blur(); true')
+
+    # Host open Shadow DOM <input> must block Backquote reopen.
+    c.eval("""(() => {
+      const host = document.createElement('div');
+      host.id = 't477-shadow-host';
+      const sr = host.attachShadow({ mode: 'open' });
+      const inp = document.createElement('input');
+      inp.id = 't477-shadow-in';
+      sr.append(inp);
+      document.body.append(host);
+      inp.focus();
+      return true;
+    })()""")
+    _press(c, '`', 'Backquote', 192, text='`')
+    time.sleep(0.15)
+    self.assertEqual(c.eval('document.getElementById("t477-shadow-host").shadowRoot.getElementById("t477-shadow-in").value'), '`')
+    self.assertFalse(c.eval(f'document.querySelector({json.dumps(kc)}).classList.contains("is-expanded")'))
+    c.eval('document.getElementById("t477-shadow-host").remove(); document.body.focus(); true')
+
+    # Modifiers, repeat, and IME must block Backquote reopen.
+    for key, code, vk, mods, txt in (
+      ('~', 'Backquote', 192, 8, '~'),
+      ('`', 'Backquote', 192, 4, ''),
+      ('`', 'Backquote', 192, 2, ''),
+      ('`', 'Backquote', 192, 1, ''),
+    ):
+      _press(c, key, code, vk, modifiers=mods, text=txt)
+    c.eval("""(() => {
+      const ae = document.activeElement || document.body;
+      ae.dispatchEvent(new KeyboardEvent('keydown', { key: '`', code: 'Backquote', keyCode: 192, repeat: true, bubbles: true, cancelable: true }));
+      ae.dispatchEvent(new KeyboardEvent('keydown', { key: '`', code: 'Backquote', keyCode: 192, isComposing: true, bubbles: true, cancelable: true }));
+      ae.dispatchEvent(new KeyboardEvent('keydown', { key: '\u00b7', code: 'Backquote', keyCode: 229, isComposing: false, bubbles: true, cancelable: true }));
+      return true;
+    })()""")
+    time.sleep(0.15)
+    self.assertFalse(c.eval(f'document.querySelector({json.dumps(kc)}).classList.contains("is-expanded")'))
+
+    # Open #help-dialog blocks reopen.
+    c.eval('document.getElementById("help-dialog").showModal(); true')
+    _press(c, '`', 'Backquote', 192, text='`')
+    time.sleep(0.15)
+    self.assertFalse(c.eval(f'document.querySelector({json.dumps(kc)}).classList.contains("is-expanded")'))
+    c.eval('document.getElementById("help-dialog").close(); true')
+
+    # Open popover menu blocks reopen.
+    c.eval("""(() => {
+      const pop = document.createElement('div');
+      pop.id = 't477-pop';
+      pop.setAttribute('popover', 'manual');
+      pop.textContent = 'Menu';
+      document.body.append(pop);
+      pop.showPopover();
+      return true;
+    })()""")
+    _press(c, '`', 'Backquote', 192, text='`')
+    time.sleep(0.15)
+    self.assertFalse(c.eval(f'document.querySelector({json.dumps(kc)}).classList.contains("is-expanded")'))
+    c.eval('(() => { const p = document.getElementById("t477-pop"); p.hidePopover(); p.remove(); document.body.focus(); return true; })()')
+
+    # With guards clear, Backquote still reopens C cleanly.
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'document.querySelector({json.dumps(kc)}).classList.contains("is-expanded") && widgetsUI.getFocusedKey() === "local:{wc["id"]}"', timeout=4)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!document.querySelector({json.dumps(kc)}).classList.contains("is-expanded")', timeout=4)
+    self._assert_clean(c)
+
+  def test_08_backquote_reopen_privacy_cancel_and_revocation(self):
+    # Prepare widgets: cancelable waiting widget (in owner-to-agent DM), deletable widget, endable live widget, and guest widget.
+    html_tpl = lambda tag: f'<!doctype html><html><body><div data-wid="{tag}">{tag}</div></body></html>'
+    dm_conv = self.home.conv['claude']
+    w_cancel = self.home.owner.call('POST', f'/api/v1/conversations/{dm_conv}/widgets', {
+      'html': html_tpl('t477cancel'), 'mode': 'static', 'title': 'Cancelable Widget', 'summary': 'Cancelable.', 'height_hint': 160, 'public': {},
+    })['message']
+    w_del = self._send_widget('Deletable Widget', mid_tag='t477del')
+    w_end = self._send_widget('Endable Widget', mid_tag='t477end')
+    w_guest = self._send_widget('Guest Shared Widget', mode='static', mid_tag='t477guest')
+    self._api_ops([
+      {'op': 'pin', 'widget_message_id': w_cancel['id'], 'label': 'Cancelable'},
+      {'op': 'pin', 'widget_message_id': w_del['id'], 'label': 'Deletable'},
+      {'op': 'pin', 'widget_message_id': w_end['id'], 'label': 'Endable'},
+    ])
+    seeded_guests = self.home.seed_guests()
+    alice_http, alice_user = seeded_guests['people']['alice']
+    bob_http, bob_user = seeded_guests['people']['bob']
+
+    def _shield_prevented(page):
+      return page.eval("""(() => {
+        document.activeElement?.blur();
+        document.body.focus();
+        const ev = new KeyboardEvent('keydown', { key: '`', code: 'Backquote', keyCode: 192, bubbles: true, cancelable: true });
+        document.body.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      })()""")
+
+    # --- Part 1: Cancelled widget (SSE message_state cancelled), deleted widget (404), ended live widget (d.ended) ---
+    c = self._open_page()
+    c.eval(f'openConv({self.other_conv}); true')
+    c.wait_for(f'S.conv?.id === {self.other_conv}', timeout=8)
+
+    # (a) Cancel via real API -> SSE message_state 'cancelled' clears lastClosedWidget & detaches shield.
+    c.eval(f'ensureWidgets().then((ui) => ui.openRuntime({w_cancel["id"]}, {{ focus: true }})); true')
+    c.wait_for(f'!!widgetsUI?.getRuntime({w_cancel["id"]})?.visible && widgetsUI.getFocusedKey() === "local:{w_cancel["id"]}" && document.querySelector({json.dumps(self._card(w_cancel["id"]))}).getAnimations().length === 0', timeout=8)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!widgetsUI.getRuntime({w_cancel["id"]}) && widgetsUI.getFocusedKey() === null', timeout=4)
+    self.home.owner.call('POST', f'/api/v1/messages/{w_cancel["id"]}/cancel', {'reason': 'cancelled by owner'})
+    c.wait_for("""(() => {
+      document.activeElement?.blur();
+      document.body.focus();
+      const ev = new KeyboardEvent('keydown', { key: '`', code: 'Backquote', keyCode: 192, bubbles: true, cancelable: true });
+      document.body.dispatchEvent(ev);
+      return !ev.defaultPrevented;
+    })()""", timeout=6)
+    time.sleep(0.15)
+    self.assertIsNone(c.eval(f'widgetsUI.getRuntime({w_cancel["id"]}) || null'))
+
+    # (b) Deleted/missing widget -> reopen hits 404 no_widget, fails closed cleanly, detaches shield on subsequent press.
+    c.eval(f'widgetsUI.openRuntime({w_del["id"]}, {{ focus: true }}); true')
+    c.wait_for(f'!!widgetsUI.getRuntime({w_del["id"]})?.visible && widgetsUI.getFocusedKey() === "local:{w_del["id"]}" && document.querySelector({json.dumps(self._card(w_del["id"]))}).getAnimations().length === 0', timeout=8)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!widgetsUI.getRuntime({w_del["id"]}) && widgetsUI.getFocusedKey() === null', timeout=4)
+    with self.home.app.db.tx() as conn:
+      conn.execute('DELETE FROM widget_states WHERE message_id=?', (w_del['id'],))
+    c.eval('document.activeElement?.blur(); document.body.focus(); true')
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for("""(() => {
+      const ev = new KeyboardEvent('keydown', { key: '`', code: 'Backquote', keyCode: 192, bubbles: true, cancelable: true });
+      document.body.dispatchEvent(ev);
+      return !ev.defaultPrevented;
+    })()""", timeout=6)
+    self.assertIsNone(c.eval(f'widgetsUI.getRuntime({w_del["id"]}) || null'))
+
+    # (c) Ended live widget -> SSE widget ended clears lastClosedWidget & detaches shield.
+    c.eval(f'widgetsUI.openRuntime({w_end["id"]}, {{ focus: true }}); true')
+    c.wait_for(f'!!widgetsUI.getRuntime({w_end["id"]})?.visible && widgetsUI.getFocusedKey() === "local:{w_end["id"]}" && document.querySelector({json.dumps(self._card(w_end["id"]))}).getAnimations().length === 0', timeout=8)
+    _press(c, '`', 'Backquote', 192, text='`')
+    c.wait_for(f'!widgetsUI.getRuntime({w_end["id"]}) && widgetsUI.getFocusedKey() === null', timeout=4)
+    self.home.agents['dario'].call('PATCH', f'/api/v1/messages/{w_end["id"]}/widget', {'expected_rev': w_end['widget']['rev'], 'ended': True})
+    c.wait_for("""(() => {
+      const ev = new KeyboardEvent('keydown', { key: '`', code: 'Backquote', keyCode: 192, bubbles: true, cancelable: true });
+      document.body.dispatchEvent(ev);
+      return !ev.defaultPrevented;
+    })()""", timeout=6)
+    self.assertIsNone(c.eval(f'widgetsUI.getRuntime({w_end["id"]}) || null'))
+    self._assert_clean(c)
+
+    # --- Part 2: Sign-out / account switch (Guest A -> Sign-out -> Guest B) & Guest revocation (403) ---
+    cg = Chrome().open_page(1440, 900, mobile=False)
+    self.addCleanup(cg.close)
+    cg.send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+    cg.send('Page.addScriptToEvaluateOnNewDocument', {'source': """
+      window.__errs = [];
+      window.__csp = [];
+      window.addEventListener('error', (e) => window.__errs.push(String(e.message || e.error || e)));
+      window.addEventListener('unhandledrejection', (e) => window.__errs.push(String(e.reason || e)));
+      document.addEventListener('securitypolicyviolation', (e) => window.__csp.push(e.violatedDirective + ':' + e.blockedURI));
+    """})
+    aname, _, aval = alice_http.cookie.partition('=')
+    cg.send('Network.setCookie', {'name': aname, 'value': aval, 'domain': '127.0.0.1', 'path': '/'})
+    cg.navigate(self.home.base + '/guest')
+    kg = self._card(w_guest['id'])
+    cg.wait_for('!!S.me && S.role === "guest"', timeout=12)
+    cg.eval(f'openConv({self.conv}); true')
+    cg.wait_for(f'S.conv?.id === {self.conv} && !!document.querySelector({json.dumps(kg)})', timeout=10)
+    cg.eval(f'document.querySelector({json.dumps(kg)}).scrollIntoView({{ block: "center" }}); true')
+    cg.wait_for(f'document.querySelector({json.dumps(kg)})?.dataset.state === "ready"', timeout=8)
+
+    # Alice opens Guest Shared Widget in Full View, closes via Backquote, reopens via Backquote, closes again.
+    _click_el(cg, f'{kg} .lw-tool[aria-label="Open full view"]')
+    cg.wait_for(f'document.querySelector({json.dumps(kg)}).classList.contains("is-expanded") && widgetsUI.getFocusedKey() === "local:{w_guest["id"]}"', timeout=4)
+    _press(cg, '`', 'Backquote', 192, text='`')
+    cg.wait_for(f'!document.querySelector({json.dumps(kg)}).classList.contains("is-expanded") && widgetsUI.getFocusedKey() === null', timeout=4)
+    _press(cg, '`', 'Backquote', 192, text='`')
+    cg.wait_for(f'document.querySelector({json.dumps(kg)}).classList.contains("is-expanded") && widgetsUI.getFocusedKey() === "local:{w_guest["id"]}"', timeout=4)
+    _press(cg, '`', 'Backquote', 192, text='`')
+    cg.wait_for(f'!document.querySelector({json.dumps(kg)}).classList.contains("is-expanded") && widgetsUI.getFocusedKey() === null', timeout=4)
+
+    # Sign out Alice (same tab, no reload): showLogin -> dropScope('local') clears lastClosedWidget & detaches shield.
+    cg.eval('showLogin(false); true')
+    cg.wait_for('S.me === null', timeout=4)
+    self.assertFalse(_shield_prevented(cg), 'sign-out must clear lastClosedWidget and detach widgetKeyShield')
+
+    # Switch to Bob in the same tab: Backquote must NOT reopen Alice's closed widget.
+    bname, _, bval = bob_http.cookie.partition('=')
+    cg.send('Network.setCookie', {'name': bname, 'value': bval, 'domain': '127.0.0.1', 'path': '/'})
+    cg.eval('boot(); true')
+    cg.wait_for(f'S.me?.principal_id === {bob_user["principal_id"]}', timeout=10)
+    self.assertFalse(_shield_prevented(cg), 'account switch to Guest B must have zero cross-user Backquote reopen')
+
+    # Bob opens widget, closes via Backquote, switches away, then Owner revokes Bob's access -> 403 fails closed cleanly.
+    cg.eval(f'openConv({self.conv}); true')
+    cg.wait_for(f'S.conv?.id === {self.conv} && !!document.querySelector({json.dumps(kg)})', timeout=10)
+    cg.eval(f'document.querySelector({json.dumps(kg)}).scrollIntoView({{ block: "center" }}); true')
+    cg.wait_for(f'document.querySelector({json.dumps(kg)})?.dataset.state === "ready"', timeout=8)
+    kg_exp = f'{kg} .lw-tool[aria-label="Open full view"]'
+    cg.eval(f'document.querySelector({json.dumps(kg_exp)}).scrollIntoView({{ block: "center" }}); true')
+    _click_el(cg, kg_exp)
+    cg.wait_for(f'document.querySelector({json.dumps(kg)}).classList.contains("is-expanded") && widgetsUI.getFocusedKey() === "local:{w_guest["id"]}"', timeout=4)
+    _press(cg, '`', 'Backquote', 192, text='`')
+    cg.wait_for(f'!document.querySelector({json.dumps(kg)}).classList.contains("is-expanded") && widgetsUI.getFocusedKey() === null', timeout=4)
+
+    # Switch Bob to his other granted conversation (shared task), then Owner revokes Bob's grant to project_id!
+    other_task_conv = seeded_guests['task']['conversation_id']
+    cg.eval(f'openConv({other_task_conv}); true')
+    cg.wait_for(f'S.conv?.id === {other_task_conv} && !document.querySelector({json.dumps(kg)})', timeout=8)
+    self.home.owner.call('PATCH', f'/api/v1/admin/guests/{bob_user["principal_id"]}', {
+      'project_ids': [], 'task_ids': [seeded_guests['task']['id']],
+    })
+    cg.eval('document.activeElement?.blur(); document.body.focus(); true')
+    _press(cg, '`', 'Backquote', 192, text='`')
+    cg.wait_for("""(() => {
+      const ev = new KeyboardEvent('keydown', { key: '`', code: 'Backquote', keyCode: 192, bubbles: true, cancelable: true });
+      document.body.dispatchEvent(ev);
+      return !ev.defaultPrevented;
+    })()""", timeout=6)
+    self.assertIsNone(cg.eval(f'widgetsUI.getRuntime({w_guest["id"]}) || null'))
+
+    # Also verify onAuthPurge directly clears lastClosedWidget and detaches shield.
+    cg.eval(f'widgetsUI.openRuntime({w_guest["id"]}); true')  # no-op 403
+    cg.eval(f'widgetsUI.onAuthPurge({bob_user["principal_id"]}); true')
+    self.assertFalse(_shield_prevented(cg))
+    self._assert_clean(cg)
 
 
 if __name__ == '__main__':
