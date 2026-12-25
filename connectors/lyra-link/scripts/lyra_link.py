@@ -4,6 +4,7 @@
 
 import argparse
 from datetime import datetime, timedelta, timezone
+import difflib
 import hashlib
 import json
 from pathlib import Path
@@ -20,6 +21,337 @@ from lyralib.client import ATTACHMENT_QUERIES, _UNSET, LyraError  # noqa: E402
 
 
 SCRIPT = Path(__file__).resolve()
+TASK_EVENT_SUMMARY_MAX = 240
+TASK_EVENT_DETAIL_MAX = 2000
+TASK_EVENT_STAGES = ('request', 'spec', 'kickoff', 'build', 'review', 'rework', 'qa', 'release', 'blocked', 'note')
+TASK_EVENT_VERDICTS = ('approved', 'changes_requested', 'passed', 'failed',
+                       'shipped', 'rolled_back', 'blocked', 'unblocked', 'cancelled')
+_HANDLE_TOKEN_RE = re.compile(r'[a-z0-9][a-z0-9_-]{0,31}')
+_INVALID_CHOICE_RE = re.compile(r"invalid choice: '([^']+)'")
+
+
+def tool_version(script_path=None):
+  """Identify the installed lyra_link.py release tag or git checkout without spawning subprocesses."""
+  base = (Path(script_path) if script_path is not None else SCRIPT).resolve()
+  parents = base.parents
+  if len(parents) > 3:
+    pin_path = parents[3] / 'pin.json'
+    try:
+      if pin_path.is_file():
+        pin = json.loads(pin_path.read_text(encoding='utf-8'))
+        if isinstance(pin, dict) and isinstance(pin.get('tag'), str) and pin['tag'].strip():
+          tag = pin['tag'].strip()
+          tree = pin.get('tree')
+          if isinstance(tree, str) and len(tree) >= 8:
+            return f'{tag} ({tree[:8]})'
+          return tag
+    except (OSError, ValueError):
+      pass
+  if len(parents) > 1:
+    ver_path = parents[1] / 'VERSION'
+    try:
+      if ver_path.is_file():
+        first = ver_path.read_text(encoding='utf-8').strip().splitlines()[:1]
+        if first and first[0].strip():
+          return first[0].strip()
+    except OSError:
+      pass
+  if len(parents) > 3:
+    git_entry = parents[3] / '.git'
+    try:
+      git_dir = None
+      if git_entry.is_dir():
+        git_dir = git_entry
+      elif git_entry.is_file():
+        line = git_entry.read_text(encoding='utf-8').strip()
+        if line.startswith('gitdir:'):
+          raw = Path(line.split(':', 1)[1].strip())
+          git_dir = raw if raw.is_absolute() else (git_entry.parent / raw).resolve()
+      if git_dir is not None and (git_dir / 'HEAD').is_file():
+        head = (git_dir / 'HEAD').read_text(encoding='utf-8').strip()
+        if head.startswith('ref:'):
+          ref_name = head.split(':', 1)[1].strip()
+          sha = None
+          ref_file = git_dir / ref_name
+          if ref_file.is_file():
+            sha = ref_file.read_text(encoding='utf-8').strip()
+          else:
+            common = git_dir
+            cd_file = git_dir / 'commondir'
+            if cd_file.is_file():
+              rel = Path(cd_file.read_text(encoding='utf-8').strip())
+              common = rel if rel.is_absolute() else (git_dir / rel).resolve()
+            packed = common / 'packed-refs'
+            if packed.is_file():
+              for pline in packed.read_text(encoding='utf-8', errors='replace').splitlines():
+                if not pline or pline.startswith(('#', '^')):
+                  continue
+                parts = pline.split(' ', 1)
+                if len(parts) == 2 and parts[1].strip() == ref_name:
+                  sha = parts[0].strip()
+                  break
+          branch = ref_name.removeprefix('refs/heads/')
+          if sha and len(sha) >= 8:
+            return f'git:{sha[:8]} ({branch})'
+          return f'git ({branch})'
+        if len(head) >= 8:
+          return f'git:{head[:8]}'
+    except OSError:
+      pass
+  return 'source'
+
+
+class _LyraArgumentParser(argparse.ArgumentParser):
+  """Show only the invoked subcommand's help on errors, and version hints on unknown commands."""
+
+  _is_root = False
+  _subcommand_names = ()
+
+  def error(self, message):
+    if self._is_root:
+      ver = tool_version()
+      match = _INVALID_CHOICE_RE.search(message)
+      if match:
+        bad = match.group(1)
+        sys.stderr.write(f"{self.prog}: error: unknown command '{bad}' (installed tool: {ver})\n")
+        close = difflib.get_close_matches(bad, self._subcommand_names, n=3)
+        if close:
+          sys.stderr.write(f"Did you mean: {', '.join(close)}?\n")
+        sys.stderr.write(
+          f"Hint: if a doc or skill names '{bad}', this installed copy of lyra_link.py may be older than the docs. "
+          f"Run `{self.prog} --help` to see available commands.\n"
+        )
+        self.exit(2)
+      sys.stderr.write(f"usage: {self.prog} [--handle HANDLE] [--version] <command> [args ...]\n")
+      sys.stderr.write(f"{self.prog}: error: {message} (installed tool: {ver})\n")
+      sys.stderr.write(f"Run `{self.prog} --help` to list available commands.\n")
+      self.exit(2)
+    sys.stderr.write(self.format_help())
+    has_sub = any(isinstance(act, argparse._SubParsersAction) for act in self._actions)
+    if has_sub and _INVALID_CHOICE_RE.search(message):
+      sys.stderr.write(f"\n{self.prog}: error: {message} (installed tool: {tool_version()})\n")
+    else:
+      sys.stderr.write(f"\n{self.prog}: error: {message}\n")
+    self.exit(2)
+
+
+def _invoked_parser(parser, namespace):
+  cur = parser
+  while True:
+    found = None
+    for action in cur._actions:
+      if isinstance(action, argparse._SubParsersAction):
+        chosen = getattr(namespace, action.dest, None)
+        if chosen and chosen in action.choices:
+          found = action.choices[chosen]
+        break
+    if found is None:
+      return cur
+    cur = found
+
+
+def _brief_one_line(text, limit=180):
+  flat = ' '.join(str(text or '').split())
+  if len(flat) <= limit:
+    return flat
+  return flat[:max(1, limit - 1)].rstrip() + '\u2026'
+
+
+def _brief_artifact_refs(refs):
+  if not isinstance(refs, dict):
+    return ''
+  parts = []
+  commit = refs.get('commit')
+  if isinstance(commit, str) and commit:
+    parts.append(commit[:8])
+  branch = refs.get('branch')
+  if isinstance(branch, str) and branch:
+    parts.append(branch)
+  tag = refs.get('tag')
+  if isinstance(tag, str) and tag:
+    parts.append(tag)
+  return f" [{', '.join(parts)}]" if parts else ''
+
+
+def conversations_brief(data, now=None):
+  now = time.time() if now is None else now
+  items = data.get('conversations') if isinstance(data, dict) else (data or [])
+  if not items:
+    return 'No conversations.'
+  lines = []
+  for c in items:
+    if not isinstance(c, dict):
+      continue
+    cid = c.get('id', '?')
+    kind = c.get('kind') or '?'
+    title = c.get('title')
+    if not title:
+      members = [m for m in (c.get('members') or []) if isinstance(m, dict)]
+      peers = [f"@{m.get('handle') or m.get('display_name') or '?'}" for m in members[:4]]
+      title = ', '.join(peers) if peers else 'untitled'
+    else:
+      title = _brief_one_line(title, 90)
+    extra = []
+    if c.get('task_id') is not None:
+      extra.append(f"task=#{c['task_id']}")
+    elif c.get('project_id') is not None:
+      extra.append(f"project=#{c['project_id']}")
+    unread = c.get('unread_count')
+    if isinstance(unread, int) and unread > 0:
+      extra.append(f"unread={unread}")
+    last = c.get('last_message') if isinstance(c.get('last_message'), dict) else {}
+    last_id = last.get('id') or c.get('last_message_id')
+    last_ts = last.get('created_at') if last.get('created_at') is not None else c.get('updated_at')
+    tail = []
+    if last_id is not None:
+      tail.append(f"last=#{last_id}")
+    if isinstance(last_ts, (int, float)):
+      tail.append(f"({_ago(last_ts, now)})")
+    meta = ('  ' + ' '.join(extra)) if extra else ''
+    suffix = ('  ' + ' '.join(tail)) if tail else ''
+    lines.append(f"#{cid} [{kind}] {title}{meta}{suffix}")
+  return '\n'.join(lines) if lines else 'No conversations.'
+
+
+def messages_brief(data, now=None):
+  now = time.time() if now is None else now
+  msgs = data.get('messages') if isinstance(data, dict) else (data or [])
+  lines = []
+  if isinstance(data, dict) and data.get('conversation_id') is not None:
+    hdr = f"conv #{data['conversation_id']}"
+    if data.get('kind'):
+      hdr += f" ({data['kind']})"
+    if data.get('task_id') is not None:
+      hdr += f" task #{data['task_id']}"
+    if data.get('title'):
+      hdr += f" - {_brief_one_line(data['title'], 90)}"
+    total = data.get('total_count')
+    count_txt = f"{len(msgs)} of {total}" if isinstance(total, int) else f"{len(msgs)}"
+    lines.append(f"{hdr} [{count_txt} msgs]")
+  if not msgs:
+    lines.append('No messages.')
+    return '\n'.join(lines)
+  for m in msgs:
+    if not isinstance(m, dict):
+      continue
+    sender = m.get('sender') if isinstance(m.get('sender'), dict) else {}
+    who = sender.get('handle') or sender.get('display_name') or '?'
+    parts = [f"#{m.get('id', '?')} @{who} ({_ago(m.get('created_at'), now)})"]
+    rep = m.get('reply_to')
+    if isinstance(rep, dict) and rep.get('id') is not None:
+      parts.append(f"->#{rep['id']}")
+    elif isinstance(rep, int):
+      parts.append(f"->#{rep}")
+    if m.get('comment_thread_id') is not None:
+      parts.append(f"[ct#{m['comment_thread_id']}]")
+    atts = [str(a.get('id')) for a in (m.get('attachments') or []) if isinstance(a, dict) and a.get('id') is not None]
+    if atts:
+      parts.append(f"[att:{','.join(atts)}]")
+    body = _brief_one_line(m.get('body') or '', 180)
+    if not body and m.get('message_kind') and m.get('message_kind') != 'text':
+      body = f"[{m['message_kind']}]"
+    lines.append(f"{' '.join(parts)}: {body}")
+  return '\n'.join(lines)
+
+
+def task_timeline_brief(data, now=None):
+  now = time.time() if now is None else now
+  data = data if isinstance(data, dict) else {}
+  task = data.get('task') if isinstance(data.get('task'), dict) else {}
+  tid = task.get('id', '?')
+  status = task.get('status') or '?'
+  hdr = f"Task #{tid} [{status}]"
+  aw = task.get('active_worker')
+  if isinstance(aw, dict) and aw.get('handle'):
+    hdr += f" active=@{aw['handle']}"
+  if task.get('version') is not None:
+    hdr += f" v{task['version']}"
+  if task.get('title'):
+    hdr += f" - {_brief_one_line(task['title'], 120)}"
+  lines = [hdr]
+  entries = data.get('entries') or []
+  if not entries:
+    lines.append('  (no timeline entries)')
+    return '\n'.join(lines)
+  for e in entries:
+    if not isinstance(e, dict):
+      continue
+    actor = (e.get('actor') or {}).get('handle') or '?'
+    stage = e.get('stage') or e.get('kind') or 'event'
+    verdict = e.get('verdict')
+    tag = f"{stage}/{verdict}" if verdict else stage
+    ho = e.get('handoff')
+    ho_str = ''
+    if isinstance(ho, dict) and 'to' in ho:
+      to = ho.get('to')
+      if isinstance(to, dict) and to.get('handle'):
+        ho_str = f" ->@{to['handle']}"
+      elif to is None:
+        ho_str = ' ->none'
+    ref_str = _brief_artifact_refs(e.get('artifact_refs'))
+    summary = _brief_one_line(e.get('summary') or '', 160)
+    lines.append(f"  #{e.get('id', '?')} [{tag}] @{actor}{ho_str} ({_ago(e.get('created_at'), now)}){ref_str}: {summary}")
+  return '\n'.join(lines)
+
+
+def roster_brief(rows):
+  if not rows:
+    return 'No teammates.'
+  lines = []
+  for item in rows:
+    if not isinstance(item, dict):
+      continue
+    handle = item.get('handle') or '?'
+    online = bool(item.get('online'))
+    held = bool(item.get('hold'))
+    if held:
+      status = 'held'
+    elif item.get('effective_status'):
+      status = str(item['effective_status'])
+    elif online:
+      status = 'working' if item.get('busy') else 'idle'
+    else:
+      status = 'offline'
+    role = f" ({item['role']})" if item.get('role') else ''
+    prov = item.get('provider') or (item.get('pool') or {}).get('provider') or ''
+    model = item.get('model') or ''
+    tail = ''
+    if prov and model:
+      tail = f"  {prov}/{model}"
+    elif prov:
+      tail = f"  {prov}"
+    elif model:
+      tail = f"  {model}"
+    lines.append(
+      f"@{handle}{role}  {status}  wait={int(item.get('waiting') or 0)} tasks={int(item.get('active_tasks') or 0)}{tail}"
+    )
+  return '\n'.join(lines) if lines else 'No teammates.'
+
+
+def task_event_brief(res):
+  res = res if isinstance(res, dict) else {}
+  te = res.get('timeline_entry') if isinstance(res.get('timeline_entry'), dict) else (
+    res.get('entry') if isinstance(res.get('entry'), dict) else {}
+  )
+  task = res.get('task') if isinstance(res.get('task'), dict) else {}
+  tid = te.get('task_id') or task.get('id') or '?'
+  eid = te.get('id', '?')
+  stage = te.get('stage') or te.get('kind') or 'milestone'
+  verdict = te.get('verdict')
+  tag = f"{stage}/{verdict}" if verdict else stage
+  actor = (te.get('actor') or {}).get('handle')
+  actor_s = f" @{actor}" if actor else ''
+  aw_s = ''
+  if 'active_worker' in task:
+    aw = task.get('active_worker')
+    if isinstance(aw, dict) and aw.get('handle'):
+      aw_s = f" active=@{aw['handle']}"
+    elif aw is None:
+      aw_s = ' active=none'
+  ref_s = _brief_artifact_refs(te.get('artifact_refs'))
+  idem_s = ' (idempotent)' if res.get('idempotent') else ''
+  summary = _brief_one_line(te.get('summary') or '', 120)
+  return f"Task #{tid} milestone #{eid} [{tag}]{actor_s}{aw_s}{ref_s}{idem_s}: {summary}"
 
 
 def out(obj):
@@ -259,7 +591,7 @@ def managed_access(args, root):
     if args.to in state['message_ids']:
       access.account('active_reply')
     conv = _client(args.handle).message_location(args.to)['conversation_id']
-  if args.cmd == 'history' or (args.cmd == 'send' and conv is None):
+  if args.cmd in ('history', 'send') and conv is None:
     peer = args.with_ if args.cmd == 'history' else args.to
     if not turnstate.direct_peer(state, peer):
       return None
@@ -456,9 +788,28 @@ def skill_command(args):
       if any(v is not None for v in (args.slug, args.scope, args.project, args.tier, args.agent)):
         raise ValueError('--id cannot be combined with --slug, --scope, --project, --tier or --agent')
       out(client.skill_get(args.id))
+    elif args.slug and args.scope is None:
+      _validate_skill_scope(None, args.project, args.tier, args.agent, required=False)
+      wanted = args.slug.strip().casefold()
+      if not wanted:
+        raise ValueError('skill name must not be empty')
+      listing = client.skill_list(q=args.slug)
+      items = [item for item in (listing.get('skills') or []) if isinstance(item, dict)]
+      matches = [item for item in items if str(item.get('slug') or '').casefold() == wanted]
+      if not matches:
+        matches = [item for item in items if str(item.get('title') or '').casefold() == wanted]
+      if not matches:
+        raise LyraError(404, 'no_skill', f'unknown skill: {args.slug}')
+      if len(matches) > 1:
+        choices = ', '.join(
+          f"id={m.get('id')} [{m.get('scope')}" + (f" {m.get('scope_id')}" if m.get('scope') == 'project' else '') + ']'
+          for m in matches
+        )
+        raise ValueError(f"ambiguous skill '{args.slug}' matches {len(matches)} skills ({choices}); pass --id N or --scope")
+      out(client.skill_get(matches[0]['id']))
     else:
       if not args.slug or args.scope is None:
-        raise ValueError('supply --id N or both --scope and --slug')
+        raise ValueError('supply a skill name, --id N, or --slug with optional --scope')
       _validate_skill_scope(args.scope, args.project, args.tier, args.agent, required=True)
       out(client.skill_get(
         scope=args.scope, slug=args.slug, project_id=args.project, tier=args.tier, agent_id=args.agent,
@@ -579,108 +930,495 @@ DIARY_BODY_MAX = 1500
 
 
 def _add_handle_args(sp):
-  sp.add_argument('pos_handle', nargs='?', metavar='handle')
-  sp.add_argument('--handle', dest='handle_opt', help='linked identity (defaults to this session)')
+  sp.add_argument('pos_handle', nargs='?', metavar='handle', help='linked identity (defaults to this session)')
+  sp.add_argument('--handle', dest='handle_opt', default=argparse.SUPPRESS, metavar='HANDLE',
+                  help='linked identity (defaults to this session)')
 
 
-def _add_handle_option(sp):
-  sp.add_argument('--handle', dest='handle_opt', help='linked identity (defaults to this session)')
+def _add_handle_option(sp, *, dest='handle_opt'):
+  sp.add_argument('--handle', dest=dest, default=argparse.SUPPRESS, metavar='HANDLE',
+                  help='linked identity (defaults to this session)')
+
+
+def _resolve_handles(*values):
+  found = None
+  for val in values:
+    if val is None:
+      continue
+    if found is not None and found != val:
+      raise ValueError(f'conflicting handles: {found} and {val}')
+    found = val
+  return found
 
 
 def _resolve_handle_pair(pos, opt):
-  if pos and opt and pos != opt:
-    raise ValueError(f'conflicting handles: {pos} and {opt}')
-  return opt or pos
+  return _resolve_handles(pos, opt)
 
 
-def _normalize_cli_args(a):
+def _collect_handle_opts(a):
+  return _resolve_handles(
+    getattr(a, 'root_handle_opt', None),
+    getattr(a, 'parent_handle_opt', None),
+    getattr(a, 'handle_opt', None),
+  )
+
+
+def _cleanup_parse_attrs(a, *names):
+  for name in ('root_handle_opt', 'parent_handle_opt', 'handle_opt', 'pos_handle', *names):
+    if hasattr(a, name):
+      delattr(a, name)
+
+
+def _is_decimal_id(token):
+  return isinstance(token, str) and token.isascii() and token.isdecimal()
+
+
+def _parse_id_and_handle_tokens(tokens, id_opt, handle_opt, id_label):
+  ident = id_opt
+  handle = handle_opt
+  for token in tokens or []:
+    text = str(token).strip()
+    if not text:
+      continue
+    if _is_decimal_id(text):
+      val = int(text)
+      if ident is not None and ident != val:
+        raise ValueError(f'conflicting {id_label}s: {ident} and {val}')
+      ident = val
+    else:
+      if handle is not None and handle != text:
+        raise ValueError(f'conflicting handles: {handle} and {text}')
+      handle = text
+  return ident, handle
+
+
+def _normalize_cli_args(a, invoked=None, *, marker_exists=False):
   cmd = a.cmd
-  if cmd == 'attachment-read':
-    store.memory_handle(a.handle)
-    if len(a.id) != 1 or len(a.variant or []) > 1:
-      raise ValueError('supply --id once and --variant at most once')
-    raw = a.id[0]
-    if not (raw.isascii() and raw.isdecimal() and len(raw) <= 19 and 0 < int(raw) < 2**63):
-      raise ValueError('--id must be a positive signed 64-bit integer')
-    a.id = int(raw)
-    a.variant = a.variant[0] if a.variant else 'metadata'
+  opt_handle = _collect_handle_opts(a)
+  if cmd == 'hook':
+    _cleanup_parse_attrs(a)
     return
-  if cmd in ('task-timeline', 'task-get', 'task-close'):
-    task_id = getattr(a, 'task_opt', None)
-    handle = getattr(a, 'handle_opt', None)
+  if cmd in ('join', 'link', 'daemon', 'stream', 'echo-agent'):
+    handle = _resolve_handles(getattr(a, 'pos_handle', None), opt_handle)
+    if not handle:
+      if invoked is not None:
+        invoked.error('handle is required (positional or --handle)')
+      raise ValueError('handle is required (positional or --handle)')
+    a.handle = handle
+    _cleanup_parse_attrs(a)
+    return
+  if cmd == 'checkins':
+    action = None
+    handle = opt_handle
     for token in getattr(a, 'tokens', None) or []:
       text = str(token).strip()
       if not text:
         continue
-      if text.isdigit():
-        value = int(text)
-        if task_id is not None and task_id != value:
-          raise ValueError(f'conflicting task IDs: {task_id} and {value}')
-        task_id = value
+      if text in ('pause', 'resume') and action is None:
+        action = text
       else:
-        if handle is not None and handle != text:
-          raise ValueError(f'conflicting handles: {handle} and {text}')
-        handle = text
+        handle = _resolve_handles(handle, text)
+    if action is None:
+      if invoked is not None:
+        invoked.error("action is required: choose from 'pause', 'resume'")
+      raise ValueError("action is required: choose from 'pause', 'resume'")
+    if not handle:
+      if invoked is not None:
+        invoked.error('handle is required (positional or --handle)')
+      raise ValueError('handle is required (positional or --handle)')
+    a.action = action
+    a.handle = handle
+    _cleanup_parse_attrs(a, 'tokens')
+    return
+  if cmd == 'attachment-read':
+    pos_ids = []
+    pos_handles = []
+    for tok in getattr(a, 'tokens', None) or []:
+      if _is_decimal_id(tok):
+        pos_ids.append(tok)
+      else:
+        pos_handles.append(tok)
+    if len(pos_handles) > 1:
+      raise ValueError(f'conflicting handles: {pos_handles[0]} and {pos_handles[1]}')
+    pos_h = pos_handles[0] if pos_handles else None
+    handle = _resolve_handles(pos_h, opt_handle)
+    if handle is None and not marker_exists:
+      if invoked is not None:
+        invoked.error('handle is required (positional or --handle)')
+      raise ValueError('handle is required (positional or --handle)')
+    if handle is not None:
+      store.memory_handle(handle)
+    raw_ids = list(getattr(a, 'id_opt', None) or []) + pos_ids
+    if not raw_ids:
+      if invoked is not None:
+        invoked.error('an attachment ID is required (positional or --id)')
+      raise ValueError('an attachment ID is required (positional or --id)')
+    if len(raw_ids) != 1 or len(a.variant or []) > 1:
+      raise ValueError('supply --id once and --variant at most once')
+    raw = raw_ids[0]
+    if not (raw.isascii() and raw.isdecimal() and len(raw) <= 19 and 0 < int(raw) < 2**63):
+      raise ValueError('--id must be a positive signed 64-bit integer')
+    a.handle = handle
+    a.id = int(raw)
+    a.variant = a.variant[0] if a.variant else 'metadata'
+    _cleanup_parse_attrs(a, 'tokens', 'id_opt')
+    return
+  if cmd == 'conversation-messages':
+    conv_id, handle = _parse_id_and_handle_tokens(
+      getattr(a, 'tokens', None), getattr(a, 'conversation_opt', None), opt_handle, 'conversation ID')
+    if conv_id is None:
+      if invoked is not None:
+        invoked.error('a conversation ID is required (positional or --conversation)')
+      raise ValueError('a positive conversation ID is required')
+    if conv_id <= 0:
+      raise ValueError('a positive conversation ID is required')
+    a.conversation = int(conv_id)
+    a.handle = handle
+    _cleanup_parse_attrs(a, 'tokens', 'conversation_opt')
+    return
+  if cmd == 'message-location':
+    msg_id, handle = _parse_id_and_handle_tokens(
+      getattr(a, 'tokens', None), getattr(a, 'message_opt', None), opt_handle, 'message ID')
+    if msg_id is None:
+      if invoked is not None:
+        invoked.error('a message ID is required (positional or --message)')
+      raise ValueError('a positive message ID is required')
+    if msg_id <= 0:
+      raise ValueError('a positive message ID is required')
+    a.message = int(msg_id)
+    a.handle = handle
+    _cleanup_parse_attrs(a, 'tokens', 'message_opt')
+    return
+  if cmd == 'history':
+    handle = _resolve_handles(getattr(a, 'pos_handle', None), opt_handle)
+    if a.with_ is not None and a.conversation is not None:
+      if invoked is not None:
+        invoked.error('use either --with or --conversation, not both')
+      raise ValueError('use either --with or --conversation, not both')
+    if a.conversation is not None:
+      _require_positive_int(a.conversation, '--conversation')
+    else:
+      a.with_ = a.with_ if a.with_ is not None else 'owner'
+    a.handle = handle
+    _cleanup_parse_attrs(a)
+    return
+  if cmd in ('task-timeline', 'task-get', 'task-close', 'timeline-correct'):
+    task_id, handle = _parse_id_and_handle_tokens(
+      getattr(a, 'tokens', None), getattr(a, 'task_opt', None), opt_handle, 'task ID')
     if task_id is None or task_id <= 0:
+      if task_id is None and cmd == 'timeline-correct' and invoked is not None:
+        invoked.error('a task ID is required (positional or --task)')
       raise ValueError('a positive task ID is required')
     a.task_id = int(task_id)
     a.handle = handle
+    _cleanup_parse_attrs(a, 'tokens', 'task_opt')
     return
   if cmd == 'task-event':
-    pos_summary = getattr(a, 'summary', None)
+    raw_tokens = list(getattr(a, 'tokens', None) or [])
+    task_id = getattr(a, 'task_opt', None)
     opt_summary = getattr(a, 'summary_opt', None)
+    if not raw_tokens and task_id is None and opt_summary is None and invoked is not None:
+      invoked.error('task ID and summary are required')
+    non_ids = []
+    for tok in raw_tokens:
+      text = str(tok)
+      stripped = text.strip()
+      if not non_ids and _is_decimal_id(stripped):
+        val = int(stripped)
+        if task_id is not None and task_id != val:
+          raise ValueError(f'conflicting task IDs: {task_id} and {val}')
+        task_id = val
+      else:
+        non_ids.append(text)
+    pos_summary = None
+    pos_handle = None
+    if opt_summary is None:
+      if len(non_ids) == 1:
+        pos_summary = non_ids[0]
+      elif len(non_ids) == 2:
+        t0, t1 = non_ids
+        if _HANDLE_TOKEN_RE.fullmatch(t1):
+          pos_summary, pos_handle = t0, t1
+        elif _HANDLE_TOKEN_RE.fullmatch(t0):
+          pos_handle, pos_summary = t0, t1
+        else:
+          pos_summary, pos_handle = t0, t1
+      elif len(non_ids) > 2:
+        raise ValueError('too many positional arguments for task-event')
+    else:
+      if len(non_ids) == 1:
+        t0 = non_ids[0]
+        if _HANDLE_TOKEN_RE.fullmatch(t0) and (opt_handle is None or t0 == opt_handle):
+          pos_handle = t0
+        else:
+          pos_summary = t0
+      elif len(non_ids) == 2:
+        pos_summary, pos_handle = non_ids[0], non_ids[1]
+      elif len(non_ids) > 2:
+        raise ValueError('too many positional arguments for task-event')
     if pos_summary is not None and opt_summary is not None and pos_summary != opt_summary:
       raise ValueError('summary given twice with different values')
     summary = opt_summary if opt_summary is not None else pos_summary
     if summary is None or not str(summary).strip():
       raise ValueError('task-event requires a summary (positional or --summary)')
-    if a.task_id is None or a.task_id <= 0:
+    if task_id is None or task_id <= 0:
       raise ValueError('a positive task ID is required')
+    trimmed_summary = str(summary).strip()
+    if len(trimmed_summary) > TASK_EVENT_SUMMARY_MAX:
+      raise ValueError(
+        f'summary too long: {len(trimmed_summary)} of {TASK_EVENT_SUMMARY_MAX} characters '
+        f'(trim {len(trimmed_summary) - TASK_EVENT_SUMMARY_MAX})'
+      )
+    if a.detail is not None:
+      trimmed_detail = str(a.detail).strip()
+      if len(trimmed_detail) > TASK_EVENT_DETAIL_MAX:
+        raise ValueError(
+          f'detail too long: {len(trimmed_detail)} of {TASK_EVENT_DETAIL_MAX} characters '
+          f'(trim {len(trimmed_detail) - TASK_EVENT_DETAIL_MAX})'
+        )
+    if a.stage == 'plan':
+      a.stage = 'spec'
+    a.task_id = int(task_id)
     a.summary = summary
-    a.handle = _resolve_handle_pair(getattr(a, 'pos_handle', None), getattr(a, 'handle_opt', None))
+    a.handle = _resolve_handles(pos_handle, opt_handle)
+    _cleanup_parse_attrs(a, 'tokens', 'task_opt', 'summary_opt')
     return
   if cmd == 'ci-status':
-    pos = getattr(a, 'pos_handle', None)
-    opt = getattr(a, 'handle_opt', None)
-    handle = None
-    if pos is not None:
-      text = str(pos).strip()
-      if text.isdigit() and a.task is None:
-        a.task = int(text)
-      else:
-        handle = text
-    if handle and opt and handle != opt:
-      raise ValueError(f'conflicting handles: {handle} and {opt}')
-    a.handle = handle or opt or None
+    task_id, handle = _parse_id_and_handle_tokens(
+      getattr(a, 'tokens', None), getattr(a, 'task', None), opt_handle, 'task ID')
+    a.task = task_id
+    a.handle = handle
     if a.task is not None and a.task <= 0:
       raise ValueError('--task must be a positive integer')
+    _cleanup_parse_attrs(a, 'tokens')
+    return
+  if cmd == 'skill' and a.action == 'get':
+    num_ids = []
+    words = []
+    for tok in getattr(a, 'tokens', None) or []:
+      text = str(tok).strip()
+      if not text:
+        continue
+      if _is_decimal_id(text):
+        num_ids.append(int(text))
+      else:
+        words.append(text)
+    if len(num_ids) > 1 or (num_ids and a.id is not None and a.id != num_ids[0]):
+      raise ValueError('conflicting skill IDs supplied')
+    if num_ids and a.id is None:
+      a.id = num_ids[0]
+    pos_handle = None
+    if a.id is not None or a.slug is not None:
+      if len(words) == 1:
+        pos_handle = words[0]
+      elif len(words) > 1:
+        raise ValueError('too many positional arguments for skill get')
+    else:
+      if len(words) == 1:
+        a.slug = words[0]
+      elif len(words) == 2:
+        pos_handle, a.slug = words[0], words[1]
+      elif len(words) > 2:
+        raise ValueError('too many positional arguments for skill get')
+    a.handle = _resolve_handles(pos_handle, opt_handle)
+    _cleanup_parse_attrs(a, 'tokens')
+    return
+  if cmd == 'charter':
+    tier = None
+    handle = opt_handle
+    for tok in getattr(a, 'tokens', None) or []:
+      text = str(tok).strip()
+      if not text:
+        continue
+      if text in ('member', 'senator', 'consul', 'owner') and tier is None:
+        tier = text
+      else:
+        handle = _resolve_handles(handle, text)
+    if tier is None:
+      if invoked is not None:
+        invoked.error("tier is required: choose from 'member', 'senator', 'consul', 'owner'")
+      raise ValueError("tier is required: choose from 'member', 'senator', 'consul', 'owner'")
+    a.tier = tier
+    a.handle = handle
+    _cleanup_parse_attrs(a, 'tokens')
+    return
+  if cmd == 'comment':
+    if a.action == 'create':
+      msg_id, handle = _parse_id_and_handle_tokens(
+        getattr(a, 'tokens', None), getattr(a, 'message_opt', None), opt_handle, 'message ID')
+      a.message_id = msg_id
+      a.handle = handle
+      _cleanup_parse_attrs(a, 'tokens', 'message_opt')
+    else:
+      tid, handle = _parse_id_and_handle_tokens(
+        getattr(a, 'tokens', None), getattr(a, 'thread_opt', None), opt_handle, 'thread ID')
+      a.thread_id = tid
+      a.handle = handle
+      _cleanup_parse_attrs(a, 'tokens', 'thread_opt')
+    return
+  if cmd == 'atrium':
+    if a.action in ('rename-icon', 'delete-icon'):
+      icon_id, handle = _parse_id_and_handle_tokens(
+        getattr(a, 'tokens', None), getattr(a, 'icon_id_opt', None), opt_handle, 'icon ID')
+      a.icon_id = icon_id
+      a.handle = handle
+      _cleanup_parse_attrs(a, 'tokens', 'icon_id_opt')
+    elif a.action == 'upload-icon':
+      words = [str(t) for t in (getattr(a, 'tokens', None) or []) if str(t)]
+      pos_handle = None
+      file_path = getattr(a, 'file_opt', None)
+      if file_path is not None:
+        if len(words) == 1:
+          pos_handle = words[0]
+        elif len(words) > 1:
+          raise ValueError('too many positional arguments for atrium upload-icon')
+      else:
+        if len(words) == 1:
+          file_path = words[0]
+        elif len(words) == 2:
+          pos_handle, file_path = words[0], words[1]
+        elif len(words) > 2:
+          raise ValueError('too many positional arguments for atrium upload-icon')
+      a.file = file_path
+      a.handle = _resolve_handles(pos_handle, opt_handle)
+      _cleanup_parse_attrs(a, 'tokens', 'file_opt')
+    elif a.action == 'set-icon':
+      item_id = getattr(a, 'item_id_opt', None)
+      words = []
+      for tok in getattr(a, 'tokens', None) or []:
+        text = str(tok).strip()
+        if not text:
+          continue
+        if _is_decimal_id(text):
+          val = int(text)
+          if item_id is not None and item_id != val:
+            raise ValueError(f'conflicting item IDs: {item_id} and {val}')
+          item_id = val
+        else:
+          words.append(text)
+      icon_ref = getattr(a, 'icon_ref_opt', None)
+      pos_handle = None
+      if icon_ref is not None:
+        if len(words) == 1:
+          pos_handle = words[0]
+        elif len(words) > 1:
+          raise ValueError('too many positional arguments for atrium set-icon')
+      else:
+        if len(words) == 1:
+          icon_ref = words[0]
+        elif len(words) == 2:
+          t0, t1 = words
+          if t0 == 'auto' or ':' in t0:
+            icon_ref, pos_handle = t0, t1
+          else:
+            pos_handle, icon_ref = t0, t1
+        elif len(words) > 2:
+          raise ValueError('too many positional arguments for atrium set-icon')
+      a.item_id = item_id
+      a.icon_ref = icon_ref
+      a.handle = _resolve_handles(pos_handle, opt_handle)
+      _cleanup_parse_attrs(a, 'tokens', 'item_id_opt', 'icon_ref_opt')
+    else:
+      a.handle = _resolve_handles(getattr(a, 'pos_handle', None), opt_handle)
+      _cleanup_parse_attrs(a)
+    return
+  if cmd == 'widget-records':
+    if a.op in ('get', 'edit', 'remove', 'mark-read'):
+      rec_id, handle = _parse_id_and_handle_tokens(getattr(a, 'tokens', None), None, opt_handle, 'record ID')
+      if rec_id is None:
+        if invoked is not None:
+          invoked.error('a record ID is required')
+        raise ValueError('a positive record ID is required')
+      a.record = int(rec_id)
+      a.handle = handle
+      _cleanup_parse_attrs(a, 'tokens')
+    elif a.op == 'moderate':
+      rec_id = None
+      action = None
+      handle = opt_handle
+      for tok in getattr(a, 'tokens', None) or []:
+        text = str(tok).strip()
+        if not text:
+          continue
+        if _is_decimal_id(text):
+          val = int(text)
+          if rec_id is not None and rec_id != val:
+            raise ValueError(f'conflicting record IDs: {rec_id} and {val}')
+          rec_id = val
+        elif text in ('pin', 'unpin', 'lock', 'unlock', 'remove', 'restore') and action is None:
+          action = text
+        else:
+          handle = _resolve_handles(handle, text)
+      if rec_id is None or action is None:
+        if invoked is not None:
+          invoked.error('record ID and action (pin|unpin|lock|unlock|remove|restore) are required')
+        raise ValueError('record ID and action are required')
+      a.record = int(rec_id)
+      a.action = action
+      a.handle = handle
+      _cleanup_parse_attrs(a, 'tokens')
+    elif a.op == 'react':
+      rec_id = None
+      value = None
+      handle = opt_handle
+      for tok in getattr(a, 'tokens', None) or []:
+        text = str(tok).strip()
+        if not text:
+          continue
+        if _is_decimal_id(text):
+          val = int(text)
+          if rec_id is not None and rec_id != val:
+            raise ValueError(f'conflicting record IDs: {rec_id} and {val}')
+          rec_id = val
+        elif text in ('up', 'down', 'clear') and value is None:
+          value = text
+        else:
+          handle = _resolve_handles(handle, text)
+      if rec_id is None or value is None:
+        if invoked is not None:
+          invoked.error('record ID and value (up|down|clear) are required')
+        raise ValueError('record ID and value are required')
+      a.record = int(rec_id)
+      a.value = value
+      a.handle = handle
+      _cleanup_parse_attrs(a, 'tokens')
+    elif a.op == 'search':
+      words = [str(t) for t in (getattr(a, 'tokens', None) or [])]
+      pos_handle = None
+      if len(words) == 1:
+        a.query = words[0]
+      elif len(words) == 2 and opt_handle is None:
+        pos_handle, a.query = words[0], words[1]
+      elif len(words) == 0:
+        if invoked is not None:
+          invoked.error('a search query is required')
+        raise ValueError('a search query is required')
+      else:
+        if invoked is not None:
+          invoked.error('unexpected extra positional arguments for widget-records search')
+        raise ValueError('unexpected extra positional arguments for widget-records search')
+      a.handle = _resolve_handles(pos_handle, opt_handle)
+      _cleanup_parse_attrs(a, 'tokens')
+    else:
+      a.handle = _resolve_handles(getattr(a, 'pos_handle', None), opt_handle)
+      _cleanup_parse_attrs(a)
     return
   if cmd == 'wakeup':
     if a.action == 'cancel':
-      wid = getattr(a, 'id_opt', None)
-      handle = getattr(a, 'handle_opt', None)
-      for token in getattr(a, 'tokens', None) or []:
-        text = str(token).strip()
-        if not text:
-          continue
-        if text.isdigit():
-          val = int(text)
-          if wid is not None and wid != val:
-            raise ValueError(f'conflicting wakeup IDs: {wid} and {val}')
-          wid = val
-        else:
-          if handle is not None and handle != text:
-            raise ValueError(f'conflicting handles: {handle} and {text}')
-          handle = text
+      wid, handle = _parse_id_and_handle_tokens(
+        getattr(a, 'tokens', None), getattr(a, 'id_opt', None), opt_handle, 'wakeup ID')
       if wid is None or wid <= 0:
         raise ValueError('a positive wakeup ID is required')
       a.wakeup_id = int(wid)
       a.handle = handle
+      _cleanup_parse_attrs(a, 'tokens', 'id_opt')
     else:
-      a.handle = _resolve_handle_pair(getattr(a, 'pos_handle', None), getattr(a, 'handle_opt', None))
+      a.handle = _resolve_handles(getattr(a, 'pos_handle', None), opt_handle)
+      _cleanup_parse_attrs(a)
     return
-  if hasattr(a, 'pos_handle') or hasattr(a, 'handle_opt'):
-    a.handle = _resolve_handle_pair(getattr(a, 'pos_handle', None), getattr(a, 'handle_opt', None))
+  if hasattr(a, 'pos_handle') or hasattr(a, 'handle_opt') or opt_handle is not None:
+    a.handle = _resolve_handles(getattr(a, 'pos_handle', None), opt_handle)
+  _cleanup_parse_attrs(a)
 
 
 TASK_GET_FIELDS = ('id', 'project_id', 'title', 'status', 'version', 'priority', 'leader', 'assignees',
@@ -774,19 +1512,19 @@ def atrium_command(args):
     elif args.action == 'icons':
       out(client.atrium_icons_list())
     elif args.action == 'upload-icon':
-      file_path = args.file if args.file is not None else args.file_opt
+      file_path = args.file
       if not file_path:
         raise ValueError('an image file path is required')
       out(client.atrium_icon_upload(file_path, name=args.name))
     elif args.action == 'rename-icon':
-      icon_id = _require_positive_int(args.icon_id if args.icon_id is not None else args.icon_id_opt, 'icon id')
+      icon_id = _require_positive_int(args.icon_id, 'icon id')
       out(client.atrium_icon_rename(icon_id, args.name))
     elif args.action == 'delete-icon':
-      icon_id = _require_positive_int(args.icon_id if args.icon_id is not None else args.icon_id_opt, 'icon id')
+      icon_id = _require_positive_int(args.icon_id, 'icon id')
       out(client.atrium_icon_delete(icon_id, force=bool(args.force)))
     elif args.action == 'set-icon':
-      item_id = _require_positive_int(args.item_id if args.item_id is not None else args.item_id_opt, 'item id')
-      icon_ref = args.icon_ref if args.icon_ref is not None else args.icon_ref_opt
+      item_id = _require_positive_int(args.item_id, 'item id')
+      icon_ref = args.icon_ref
       if not isinstance(icon_ref, str) or not _ATRIUM_ICON_REF_RE.fullmatch(icon_ref):
         raise ValueError('icon_ref must be sha256:<64 lowercase hex>, glyph:<id>:<tone>, or auto')
       base_rev = args.base_rev
@@ -815,8 +1553,7 @@ def atrium_command(args):
 def comment_command(args):
   client = _client(_resolve(args.handle))
   if args.action == 'create':
-    message_id = args.message_id if args.message_id is not None else args.message_opt
-    message_id = _require_positive_int(message_id, 'message id')
+    message_id = _require_positive_int(args.message_id, 'message id')
     quote = args.quote
     if not isinstance(quote, str) or not quote.strip():
       raise ValueError('--quote is required')
@@ -827,11 +1564,9 @@ def comment_command(args):
       payload['target_principal_id'] = args.target
     out(client.comment_create(message_id, payload))
   elif args.action == 'get':
-    thread_id = args.thread_id if args.thread_id is not None else args.thread_opt
-    out(client.comment_get(_require_positive_int(thread_id, 'thread id')))
+    out(client.comment_get(_require_positive_int(args.thread_id, 'thread id')))
   elif args.action == 'reply':
-    thread_id = args.thread_id if args.thread_id is not None else args.thread_opt
-    thread_id = _require_positive_int(thread_id, 'thread id')
+    thread_id = _require_positive_int(args.thread_id, 'thread id')
     payload = {'body': _comment_body(args)}
     if args.reply_to is not None:
       payload['reply_to_id'] = args.reply_to
@@ -843,8 +1578,7 @@ def comment_command(args):
       payload['target_principal_id'] = args.target
     out(client.comment_reply(thread_id, payload))
   elif args.action in ('resolve', 'reopen'):
-    thread_id = args.thread_id if args.thread_id is not None else args.thread_opt
-    out(client.comment_set_dismissed(_require_positive_int(thread_id, 'thread id'), args.action == 'resolve'))
+    out(client.comment_set_dismissed(_require_positive_int(args.thread_id, 'thread id'), args.action == 'resolve'))
   else:
     raise ValueError(f'unknown comment action: {args.action}')
 
@@ -852,8 +1586,7 @@ def comment_command(args):
 def widget_commands(sub):
   for command in ('widget-send', 'widget-state', 'widget-code', 'widget-action', 'widget-reject', 'widget-chat'):
     p = sub.add_parser(command)
-    p.add_argument('pos_handle', nargs='?')
-    p.add_argument('--handle', dest='handle_opt', help='linked identity (defaults to this session)')
+    _add_handle_args(p)
     if command == 'widget-chat':
       p.add_argument('--message', '--message-id', type=int, required=True)
       op = p.add_mutually_exclusive_group(required=True)
@@ -1053,11 +1786,11 @@ def _fmt_wakeup_when(ts, *, local_tz=None, now_dt=None):
 
 def wakeup_commands(sub):
   root = sub.add_parser('wakeup', help='schedule, list, or cancel durable non-blocking agent wakeups')
+  _add_handle_option(root, dest='parent_handle_opt')
   wsub = root.add_subparsers(dest='action', required=True)
 
   ws = wsub.add_parser('set', help='schedule a wakeup in a conversation and end your turn')
-  ws.add_argument('pos_handle', nargs='?', metavar='handle')
-  _add_handle_option(ws)
+  _add_handle_args(ws)
   ws.add_argument('--conversation', '--conversation-id', type=int, required=True, help='conversation ID (required)')
   ws.add_argument('--in', dest='in_dur', help='relative wait (e.g. 45m, 2h, 1d; range 1m to 7d)')
   ws.add_argument('--at', dest='at_time', help='clock time HH:MM (rolls to tomorrow if passed) or ISO-8601')
@@ -1076,8 +1809,7 @@ def wakeup_commands(sub):
   ws.add_argument('--json', action='store_true', help='print raw JSON response')
 
   wl = wsub.add_parser('list', help='list open and recent wakeups (Consuls may pass --all)')
-  wl.add_argument('pos_handle', nargs='?', metavar='handle')
-  _add_handle_option(wl)
+  _add_handle_args(wl)
   wl.add_argument('--all', action='store_true', help='list all agents wakeups (Consul only)')
   wl.add_argument('--conversation', '--conversation-id', type=int, help='filter by conversation ID')
   wl.add_argument('--task', type=int, help='filter by task ID')
@@ -1208,14 +1940,18 @@ def wakeup_command(a):
 
 
 def record_commands(sub):
-  root = sub.add_parser('widget-records', help="read and write a widget's records").add_subparsers(dest='op', required=True)
+  root_p = sub.add_parser('widget-records', help="read and write a widget's records")
+  _add_handle_option(root_p, dest='parent_handle_opt')
+  root = root_p.add_subparsers(dest='op', required=True)
 
-  def add(name, text, *, record=False, paged=False):
+  def add(name, text, *, token_meta=None, paged=False):
     p = root.add_parser(name, help=text)
-    _add_handle_option(p)
+    if token_meta is not None:
+      p.add_argument('tokens', nargs='*', metavar=token_meta)
+      _add_handle_option(p)
+    else:
+      _add_handle_args(p)
     p.add_argument('--message', '--message-id', type=int, required=True)
-    if record:
-      p.add_argument('record', type=int)
     if paged:
       p.add_argument('--topic')
       p.add_argument('--cursor', help='next_cursor from the page before')
@@ -1232,24 +1968,22 @@ def record_commands(sub):
   p = add('list', 'list top-level records', paged=True)
   p.add_argument('--sort', choices=('hot', 'new', 'top', 'best'))
   p.add_argument('--removed', action='store_true', help='show what moderators removed (moderators only)')
-  p = add('get', 'read one record and its replies', record=True)
+  p = add('get', 'read one record and its replies', token_meta='[handle] record')
   p.add_argument('--comment-limit', type=int)
   p.add_argument('--comment-cursor')
-  p = add('search', 'search records and replies', paged=True)
-  p.add_argument('query')
+  add('search', 'search records and replies', token_meta='[handle] query', paged=True)
   p = add('create', 'add a record, or reply with --parent; everyone in the chat can read it')
   p.add_argument('--topic')
   p.add_argument('--parent', type=int, help='the record you are answering')
   p.add_argument('--client-id', help='reuse the same value to retry safely')
   content(p)
-  content(add('edit', 'change your own record', record=True))
-  add('remove', 'delete your own record for good', record=True)
-  p = add('moderate', "moderate a record, if you can edit the widget's code", record=True)
-  p.add_argument('action', choices=('pin', 'unpin', 'lock', 'unlock', 'remove', 'restore'))
+  content(add('edit', 'change your own record', token_meta='[handle] record'))
+  add('remove', 'delete your own record for good', token_meta='[handle] record')
+  p = add('moderate', "moderate a record, if you can edit the widget's code",
+          token_meta='[handle] record {pin,unpin,lock,unlock,remove,restore}')
   p.add_argument('--reason')
-  p = add('react', 'react to a record', record=True)
-  p.add_argument('value', choices=('up', 'down', 'clear'))
-  add('mark-read', 'remember that you have read a thread', record=True)
+  add('react', 'react to a record', token_meta='[handle] record {up,down,clear}')
+  add('mark-read', 'remember that you have read a thread', token_meta='[handle] record')
   add('export', 'everything you can read, as one JSON document')
 
 
@@ -1289,11 +2023,14 @@ def record_command(a):
 
 
 def main(argv=None):
-  p = argparse.ArgumentParser(prog='lyra_link.py', description='Lyra connector for Claude Code')
+  p = _LyraArgumentParser(prog='lyra_link.py', description='Lyra connector for Claude Code')
+  p._is_root = True
+  p.add_argument('--version', action='version', version=f'lyra_link.py {tool_version()}')
+  _add_handle_option(p, dest='root_handle_opt')
   sub = p.add_subparsers(dest='cmd', required=True)
 
   j = sub.add_parser('join', help='redeem a one-time invite and hot-connect this session')
-  j.add_argument('handle')
+  _add_handle_args(j)
   j.add_argument('--server', required=True)
   j.add_argument('--invite', required=True, help="one-time code, or '-' to read it from stdin")
   j.add_argument('--display-name')
@@ -1310,24 +2047,27 @@ def main(argv=None):
 
   for name in ('link', 'unlink', 'check', 'daemon', 'teammates', 'my-roles', 'conversations'):
     sp = sub.add_parser(name)
-    sp.add_argument('handle', nargs='?' if name in ('unlink', 'check', 'teammates', 'my-roles', 'conversations') else None)
+    _add_handle_args(sp)
+    if name == 'conversations':
+      sp.add_argument('--brief', action='store_true', help='print compact one-line-per-conversation summary')
 
   st = sub.add_parser('stream', help='stream incoming Lyra deliveries to stdout')
-  st.add_argument('handle')
+  _add_handle_args(st)
   st.add_argument('--batch-size', type=int, default=1, help='claim up to N messages per turn (1-10)')
   st.add_argument('--coalesce-conv', action='store_true', help='group same-conversation messages in batch claims')
 
   rs = sub.add_parser('roster', help='list teammates sorted idle and least-loaded first')
-  rs.add_argument('handle', nargs='?')
+  _add_handle_args(rs)
   rs.add_argument('--idle', action='store_true', help='show only online, unheld idle agents')
   rs.add_argument('--provider', help='filter by pool/runtime provider (e.g. openai, anthropic, google)')
   rs.add_argument('--include-owner', action='store_true', help='include the owner entry alongside agents')
+  rs.add_argument('--brief', action='store_true', help='print compact one-line-per-agent summary')
 
   widget_commands(sub)
   record_commands(sub)
 
   avatar = sub.add_parser('avatar', help='set a preset, upload a picture, or reset to initials')
-  avatar.add_argument('--handle', help='linked identity (defaults to this session)')
+  _add_handle_args(avatar)
   selector = avatar.add_mutually_exclusive_group()
   selector.add_argument('--target', action='append', metavar='HANDLE', help='admitted agent handle (Consul for peers)')
   selector.add_argument('--project', action='append', metavar='ID', help='any local project (current Consul only)')
@@ -1337,15 +2077,16 @@ def main(argv=None):
   avatar.add_argument('--reset', action='store_true', help='restore initials')
 
   withdraw = sub.add_parser('withdraw-card', help='withdraw one open question card you asked')
-  withdraw.add_argument('handle', nargs='?')
+  _add_handle_args(withdraw)
   withdraw.add_argument('--message', type=int, required=True)
   withdraw.add_argument('--card', type=int, default=0, help='zero-based card index (default 0)')
 
   memory = sub.add_parser('memory', help='read, propose or curate SPQR, Project, Senator and Agent memory')
+  _add_handle_option(memory, dest='parent_handle_opt')
   notes = memory.add_subparsers(dest='action', required=True)
   for name in ('show', 'add', 'patch', 'edit', 'remove', 'delete', 'approve', 'reject', 'snapshot', 'delta', 'ack', 'read-ack'):
     note = notes.add_parser(name)
-    note.add_argument('handle', nargs='?')
+    _add_handle_args(note)
     if name == 'delta':
       versions = note.add_mutually_exclusive_group()
       versions.add_argument('--known', help='JSON map of memory IDs to versions (default: full snapshot)')
@@ -1370,12 +2111,13 @@ def main(argv=None):
       note.add_argument('--stdin', action='store_true', required=True, help='read note text from stdin')
 
   diary = sub.add_parser('diary', help='read, search, add, edit or delete your private Agent Diary')
+  _add_handle_option(diary, dest='parent_handle_opt')
   dsubs = diary.add_subparsers(dest='action', required=True)
-  d_add = dsubs.add_parser('add', help='record a new reflective diary entry')
+  d_add = dsubs.add_parser('add', help=f'record a new reflective diary entry (body <= {DIARY_BODY_MAX} chars)')
   _add_handle_args(d_add)
   d_add_body = d_add.add_mutually_exclusive_group(required=True)
-  d_add_body.add_argument('--stdin', action='store_true', help='read entry text from stdin')
-  d_add_body.add_argument('--body', metavar='TEXT', help='entry text (alternative to --stdin)')
+  d_add_body.add_argument('--stdin', action='store_true', help=f'read entry text from stdin (<= {DIARY_BODY_MAX} chars)')
+  d_add_body.add_argument('--body', metavar='TEXT', help=f'entry text, <= {DIARY_BODY_MAX} chars (alternative to --stdin)')
   d_add.add_argument('--verify', action='store_true', help='read the saved entry back to verify it persisted')
   d_add.add_argument('--id-only', action='store_true', help='print only the D<id> reference')
   d_add.add_argument('--tags', help='comma-separated short tags (up to 5)')
@@ -1407,6 +2149,7 @@ def main(argv=None):
   d_del.add_argument('--expected-version', type=int, required=True)
 
   skill = sub.add_parser('skill', help='browse, read, propose or curate on-demand managed skills')
+  _add_handle_option(skill, dest='parent_handle_opt')
   ssubs = skill.add_subparsers(dest='action', required=True)
   s_list = ssubs.add_parser('list', help='list skill catalog headers')
   _add_handle_args(s_list)
@@ -1418,27 +2161,33 @@ def main(argv=None):
   s_list.add_argument('--q', help='keyword filter across slug, title and when_to_use')
   s_list.add_argument('--include-body', action='store_true', help='include full skill bodies')
 
-  s_get = ssubs.add_parser('get', help='read a single skill including its body')
-  _add_handle_args(s_get)
-  s_get.add_argument('--id', type=int)
-  s_get.add_argument('--slug')
+  s_get = ssubs.add_parser(
+    'get',
+    help='read a single skill including its body (by name/slug, ID, or --scope + --slug)',
+    description='Read one skill with its body. Pass a bare skill name (`skill get lyra-button-design`), a numeric skill ID, or --scope + --slug.',
+  )
+  s_get.add_argument('tokens', nargs='*', metavar='[handle] [name_or_id]',
+                     help='skill name/slug or numeric ID (optionally preceded by handle)')
+  _add_handle_option(s_get)
+  s_get.add_argument('--id', type=int, help='skill ID')
+  s_get.add_argument('--slug', help='skill slug (works with or without --scope)')
   s_get.add_argument('--scope', choices=('org', 'project', 'charter', 'agent'))
   s_get.add_argument('--project', type=int)
   s_get.add_argument('--tier', choices=('senator',))
   s_get.add_argument('--agent', type=int)
 
-  s_add = ssubs.add_parser('add', help='create or propose a managed skill')
+  s_add = ssubs.add_parser('add', help='create or propose a managed skill (slug 2-48, title <= 80, when <= 140, body <= 10000)')
   _add_handle_args(s_add)
   s_add.add_argument('--scope', choices=('org', 'project', 'charter', 'agent'), required=True)
   s_add.add_argument('--project', type=int)
   s_add.add_argument('--tier', choices=('senator',))
   s_add.add_argument('--agent', type=int)
-  s_add.add_argument('--slug', required=True)
-  s_add.add_argument('--title', required=True)
-  s_add.add_argument('--when', '--when-to-use', dest='when_to_use', required=True)
+  s_add.add_argument('--slug', required=True, help='2-48 lowercase letters, digits or hyphens')
+  s_add.add_argument('--title', required=True, help='skill title (<= 80 chars)')
+  s_add.add_argument('--when', '--when-to-use', dest='when_to_use', required=True, help='when to load (<= 140 chars)')
   s_add_body = s_add.add_mutually_exclusive_group(required=True)
-  s_add_body.add_argument('--body', dest='body')
-  s_add_body.add_argument('--stdin', action='store_true', help='read skill body from stdin')
+  s_add_body.add_argument('--body', dest='body', help='skill body (<= 10000 chars)')
+  s_add_body.add_argument('--stdin', action='store_true', help='read skill body from stdin (<= 10000 chars)')
 
   s_edit = ssubs.add_parser('edit', help='update a managed skill')
   _add_handle_args(s_edit)
@@ -1458,39 +2207,40 @@ def main(argv=None):
     sp.add_argument('--expected-version', type=int, required=True)
 
   charter = sub.add_parser('charter', help='deprecated aliases; use memory --scope charter --tier <tier>')
+  _add_handle_option(charter, dest='parent_handle_opt')
   actions = charter.add_subparsers(dest='action', required=True)
   show = actions.add_parser('show', help='read the text and its updated_at revision')
   edit = actions.add_parser('edit', help='replace one field of the revision you read')
   for command in (show, edit):
-    command.add_argument('tier', choices=('member', 'senator', 'consul', 'owner'))
-    command.add_argument('--handle', help='linked identity (defaults to this session)')
+    command.add_argument('tokens', nargs='*', metavar='[handle] {member,senator,consul,owner}')
+    _add_handle_option(command)
   field = edit.add_mutually_exclusive_group(required=True)
   for name in ('info', 'charter'):
     field.add_argument('--' + name, dest='field', action='store_const', const=name)
   edit.add_argument('--stdin', action='store_true', required=True, help='read the replacement text from stdin')
   edit.add_argument('--expected-updated-at', type=float, required=True, help='updated_at from charter show')
 
-  s = sub.add_parser('send', help='start or continue a direct conversation')
-  s.add_argument('handle', nargs='?')
+  s = sub.add_parser('send', help='start or continue a direct or group conversation')
+  _add_handle_args(s)
   recipient = s.add_mutually_exclusive_group(required=True)
-  recipient.add_argument('--to')
-  recipient.add_argument('--conversation', type=int, help='post into this conversation ID')
-  s.add_argument('--stdin', action='store_true')
+  recipient.add_argument('--to', help='recipient handle or @handle')
+  recipient.add_argument('--conversation', '--conversation-id', type=int, help='post into this conversation ID')
+  s.add_argument('--stdin', action='store_true', help='read message body from stdin')
   s.add_argument('--image', '--file', dest='attachments', action=AttachmentArgument, metavar='PATH')
   s.add_argument('--mode', choices=('queue', 'jump', 'steer'), default='queue')
 
   r = sub.add_parser('reply', help='reply to a message')
-  r.add_argument('handle', nargs='?')
-  r.add_argument('--to', required=True, type=int)
-  r.add_argument('--stdin', action='store_true')
+  _add_handle_args(r)
+  r.add_argument('--to', required=True, type=int, help='message ID to reply to')
+  r.add_argument('--stdin', action='store_true', help='read reply body from stdin')
   r.add_argument('--image', '--file', dest='attachments', action=AttachmentArgument, metavar='PATH')
   r.add_argument('--mode', choices=('queue', 'jump', 'steer'))
 
   ao = sub.add_parser('ask-owner', help='send evidence and an owner-only question card as one message')
-  ao.add_argument('handle', nargs='?')
+  _add_handle_args(ao)
   target = ao.add_mutually_exclusive_group(required=True)
   target.add_argument('--to', type=int, help='reply to this message ID')
-  target.add_argument('--conversation', type=int, help='post into this conversation ID')
+  target.add_argument('--conversation', '--conversation-id', type=int, help='post into this conversation ID')
   ao.add_argument('--stdin', action='store_true',
                   help='read {title, evidence, questions:[{id,label,type,options,allow_other}]} JSON')
   flags = ao.add_argument_group('one question without JSON', 'use these instead of --stdin')
@@ -1504,54 +2254,63 @@ def main(argv=None):
   flags.add_argument('--note', metavar='LABEL', help='label for the optional notes box at the end')
 
   pr = sub.add_parser('progress', help='report progress on a received message')
-  pr.add_argument('handle', nargs='?')
+  _add_handle_args(pr)
   pr.add_argument('--to', type=int, required=True)
   pr.add_argument('--phase', choices=('thinking', 'working', 'done'), required=True)
   pr.add_argument('--summary')
   pr.add_argument('--bullet', action='append', default=[], metavar='STATE:TEXT')
 
   rc = sub.add_parser('react', help='add or remove an emoji reaction')
-  rc.add_argument('handle', nargs='?')
+  _add_handle_args(rc)
   rc.add_argument('--to', required=True, type=int)
   rc.add_argument('--emoji', required=True)
   rc.add_argument('--remove', action='store_true')
 
   ar = sub.add_parser('attachment-read', help='check availability or download a fresh private attachment copy')
-  ar.add_argument('handle')
-  ar.add_argument('--id', action='append', required=True, metavar='ID', help='attachment ID')
+  ar.add_argument('tokens', nargs='*', metavar='[handle] [attachment_id]',
+                  help='handle and/or bare attachment ID (alternative to --handle and --id)')
+  _add_handle_option(ar)
+  ar.add_argument('--id', dest='id_opt', action='append', metavar='ID', help='attachment ID')
   ar.add_argument('--variant', action='append', choices=tuple(ATTACHMENT_QUERIES),
                   help='default: metadata (availability only)')
 
-  hs = sub.add_parser('history', help='recent messages with a teammate or the owner')
-  hs.add_argument('handle', nargs='?')
-  hs.add_argument('--with', dest='with_', default='owner')
-  hs.add_argument('--limit', type=int, default=20)
+  hs = sub.add_parser('history', help='recent messages with a teammate, the owner, or a conversation')
+  _add_handle_args(hs)
+  hs.add_argument('--with', dest='with_', default=None, help='teammate handle or owner (default: owner)')
+  hs.add_argument('--conversation', '--conversation-id', type=int, help='read recent messages from conversation ID N')
+  hs.add_argument('--limit', type=int, default=20, help='maximum messages to return (default: 20)')
+  hs.add_argument('--brief', action='store_true', help='print compact one-line-per-message summary')
 
-  msgs = sub.add_parser('conversation-messages', help='read a conversation by ID')
-  msgs.add_argument('handle', nargs='?')
-  msgs.add_argument('--conversation', required=True, type=int)
+  msgs = sub.add_parser('conversation-messages', help='read a conversation by ID (positional or --conversation)')
+  msgs.add_argument('tokens', nargs='*', metavar='[handle] [conversation_id]',
+                    help='conversation ID (and optional handle)')
+  _add_handle_option(msgs)
+  msgs.add_argument('--conversation', '--conversation-id', dest='conversation_opt', type=int,
+                    metavar='ID', help='conversation ID')
   window = msgs.add_mutually_exclusive_group()
   for cursor in ('after', 'before', 'around'):
     window.add_argument('--' + cursor, type=int)
   msgs.add_argument('--limit', type=int)
+  msgs.add_argument('--brief', action='store_true', help='print compact one-line-per-message summary')
 
   search = sub.add_parser('search-messages', help='search conversations visible to this identity')
-  search.add_argument('handle', nargs='?')
+  _add_handle_args(search)
   search.add_argument('--query', required=True)
-  search.add_argument('--conversation', type=int)
+  search.add_argument('--conversation', '--conversation-id', type=int)
   search.add_argument('--limit', type=int)
   search.add_argument('--before', type=int, help='only matches older than this message id (next_before pages)')
 
-  loc = sub.add_parser('message-location', help='locate a visible message by ID')
-  loc.add_argument('handle', nargs='?')
-  loc.add_argument('--message', required=True, type=int)
+  loc = sub.add_parser('message-location', help='locate a visible message by ID (positional or --message)')
+  loc.add_argument('tokens', nargs='*', metavar='[handle] [message_id]', help='message ID (and optional handle)')
+  _add_handle_option(loc)
+  loc.add_argument('--message', '--message-id', dest='message_opt', type=int, metavar='ID', help='message ID')
 
   ck = sub.add_parser('checkins', help='pause or resume check-ins (presence tests)')
-  ck.add_argument('handle')
-  ck.add_argument('action', choices=('pause', 'resume'))
+  ck.add_argument('tokens', nargs='*', metavar='[handle] {pause,resume}')
+  _add_handle_option(ck)
 
   acct = sub.add_parser('account', help='configure account pool reporting for a joined handle')
-  acct.add_argument('handle', nargs='?')
+  _add_handle_args(acct)
   toggle = acct.add_mutually_exclusive_group()
   toggle.add_argument('--off', dest='enabled', action='store_false', default=None,
                       help='disable account reporting')
@@ -1564,44 +2323,58 @@ def main(argv=None):
                        help='clear an explicit account key override and revert to local detection')
   acct.add_argument('--runtime', help='set the configured runtime string (e.g. claude-code, codex-cli, gemini-cli)')
 
-  te = sub.add_parser('task-event', help='record a structured execution timeline event on a task')
-  te.add_argument('task_id', type=int)
-  te.add_argument('summary', nargs='?')
-  te.add_argument('pos_handle', nargs='?', metavar='handle')
+  te = sub.add_parser(
+    'task-event',
+    help='record a structured execution timeline event on a task',
+    description=(
+      f'Record a structured execution timeline event on a task. '
+      f'Limits: summary <= {TASK_EVENT_SUMMARY_MAX} chars, detail <= {TASK_EVENT_DETAIL_MAX} chars. '
+      'The --handoff target must already be a task assignee (or "none" to clear). '
+      'Leave --msg out for your own work (only leads citing another reply should pass --msg).'
+    ),
+  )
+  te.add_argument('tokens', nargs='*', metavar='task_id [summary] [handle]',
+                  help=f'task ID, optional summary (<= {TASK_EVENT_SUMMARY_MAX} chars), optional handle')
+  te.add_argument('--task', dest='task_opt', type=int, metavar='ID', help='task number (alias for positional task_id)')
   te.add_argument('--summary', dest='summary_opt', metavar='TEXT',
-                  help='milestone summary (alias for the positional summary)')
+                  help=f'milestone summary, <= {TASK_EVENT_SUMMARY_MAX} chars (alias for positional summary)')
   _add_handle_option(te)
-  te.add_argument('--kind', choices=('milestone', 'status', 'note'), default='milestone')
-  te.add_argument('--stage', choices=('request', 'spec', 'kickoff', 'build', 'review', 'rework',
-                                      'qa', 'release', 'blocked', 'note'))
-  te.add_argument('--verdict', choices=('approved', 'changes_requested', 'passed', 'failed',
-                                        'shipped', 'rolled_back', 'blocked', 'unblocked', 'cancelled'))
-  te.add_argument('--detail')
-  te.add_argument('--msg', dest='msg', type=int, help='evidence source_message_id')
+  te.add_argument('--kind', choices=('milestone', 'status', 'note'), default='milestone',
+                  help='event kind (default: milestone)')
+  te.add_argument('--stage', choices=(*TASK_EVENT_STAGES, 'plan'),
+                  help='lifecycle stage (plan is an alias for spec)')
+  te.add_argument('--verdict', choices=TASK_EVENT_VERDICTS,
+                  help='review, QA, or release outcome')
+  te.add_argument('--detail', help=f'optional longer detail text (<= {TASK_EVENT_DETAIL_MAX} chars)')
+  te.add_argument('--msg', dest='msg', type=int,
+                  help='evidence source_message_id (omit for your own work; leads only)')
   te.add_argument('--commit', help='7-40 hex commit SHA')
   te.add_argument('--branch', help='git branch name')
   te.add_argument('--tag', help='release tag name')
   te.add_argument('--attachment', dest='attachments', action='append', type=int, default=[],
                   help='evidence attachment ID (repeatable)')
-  te.add_argument('--handoff', help='new active worker handle, @handle, principal ID, or "none" to clear')
+  te.add_argument('--handoff',
+                  help='next active worker handle, @handle, principal ID (must be a task assignee), or "none" to clear')
   te.add_argument('--visibility', choices=('shared', 'internal'))
   te.add_argument('--idem', dest='idem', help='idempotency key for retry-safe posting')
+  te.add_argument('--brief', action='store_true', help='print a compact one-line receipt instead of full JSON')
 
   tt = sub.add_parser('task-timeline', help='read structured task timeline and audit metrics')
   tt.add_argument('tokens', nargs='*', metavar='TASK_OR_HANDLE')
-  tt.add_argument('--task', dest='task_opt', type=int, help='task number')
+  tt.add_argument('--task', dest='task_opt', type=int, metavar='ID', help='task number')
   _add_handle_option(tt)
+  tt.add_argument('--brief', action='store_true', help='print compact one-line-per-entry timeline summary')
 
   tg = sub.add_parser('task-get', help='read single-task metadata from the live project board')
   tg.add_argument('tokens', nargs='*', metavar='TASK_OR_HANDLE')
-  tg.add_argument('--task', dest='task_opt', type=int, help='task number')
+  tg.add_argument('--task', dest='task_opt', type=int, metavar='ID', help='task number')
   tg.add_argument('--with-timeline', action='store_true',
                   help='enrich with GET /api/v1/tasks/{id}/timeline')
   _add_handle_option(tg)
 
   tclose = sub.add_parser('task-close', help='mark a task done or cancelled with an expected version')
   tclose.add_argument('tokens', nargs='*', metavar='TASK_OR_HANDLE')
-  tclose.add_argument('--task', dest='task_opt', type=int, help='task number')
+  tclose.add_argument('--task', dest='task_opt', type=int, metavar='ID', help='task number')
   tclose.add_argument('--status', choices=('done', 'cancelled'), default='done',
                       help='target status (default: done)')
   tclose.add_argument('--expected-version', type=int,
@@ -1609,6 +2382,7 @@ def main(argv=None):
   _add_handle_option(tclose)
 
   at = sub.add_parser('atrium', help='inspect Atrium board, manage custom icons, and set app icons')
+  _add_handle_option(at, dest='parent_handle_opt')
   asubs = at.add_subparsers(dest='action', required=True)
   al = asubs.add_parser('list', help='list the Atrium board layout and items')
   _add_handle_args(al)
@@ -1616,23 +2390,22 @@ def main(argv=None):
   _add_handle_args(ai)
   au = asubs.add_parser('upload-icon', help='upload a PNG, JPEG, or WebP custom Atrium icon (max 1 MiB)')
   _add_handle_option(au)
-  au.add_argument('file', nargs='?')
+  au.add_argument('tokens', nargs='*', metavar='[handle] [file]')
   au.add_argument('--file', dest='file_opt', help='local PNG, JPEG, or WebP image path')
   au.add_argument('--name', help='optional display name (1-40 chars)')
   ar_ic = asubs.add_parser('rename-icon', help='rename a custom Atrium icon')
   _add_handle_option(ar_ic)
-  ar_ic.add_argument('icon_id', nargs='?', type=int)
+  ar_ic.add_argument('tokens', nargs='*', metavar='[handle] [icon_id]')
   ar_ic.add_argument('--id', dest='icon_id_opt', type=int)
   ar_ic.add_argument('--name', required=True, help='new icon name (1-40 chars)')
   ad = asubs.add_parser('delete-icon', help='delete a custom Atrium icon (use --force if in use)')
   _add_handle_option(ad)
-  ad.add_argument('icon_id', nargs='?', type=int)
+  ad.add_argument('tokens', nargs='*', metavar='[handle] [icon_id]')
   ad.add_argument('--id', dest='icon_id_opt', type=int)
   ad.add_argument('--force', action='store_true', help='reset referencing Atrium apps to built-in icons and delete')
   aset = asubs.add_parser('set-icon', help='set an unlocked Atrium item icon to sha256:<hex>, glyph:<id>:<tone>, or auto')
   _add_handle_option(aset)
-  aset.add_argument('item_id', nargs='?', type=int)
-  aset.add_argument('icon_ref', nargs='?')
+  aset.add_argument('tokens', nargs='*', metavar='[handle] [item_id] [icon_ref]')
   aset.add_argument('--item-id', dest='item_id_opt', type=int)
   aset.add_argument('--icon', dest='icon_ref_opt')
   aset.add_argument('--base-rev', '--expected-rev', dest='base_rev', type=int,
@@ -1640,10 +2413,11 @@ def main(argv=None):
   aset.add_argument('--client-op-id', help='optional idempotency key')
 
   cm = sub.add_parser('comment', help='read and write inline comment threads on messages')
+  _add_handle_option(cm, dest='parent_handle_opt')
   csubs = cm.add_subparsers(dest='action', required=True)
   cc = csubs.add_parser('create', help='start a comment thread on a message')
   _add_handle_option(cc)
-  cc.add_argument('message_id', nargs='?', type=int)
+  cc.add_argument('tokens', nargs='*', metavar='[handle] [message_id]')
   cc.add_argument('--message', '--message-id', dest='message_opt', type=int)
   cc.add_argument('--quote', '--quote-text', dest='quote', required=True,
                   help='quoted text the thread anchors to')
@@ -1656,12 +2430,12 @@ def main(argv=None):
 
   cg = csubs.add_parser('get', help='read one comment thread')
   _add_handle_option(cg)
-  cg.add_argument('thread_id', nargs='?', type=int)
+  cg.add_argument('tokens', nargs='*', metavar='[handle] [thread_id]')
   cg.add_argument('--thread', '--id', dest='thread_opt', type=int)
 
   cr = csubs.add_parser('reply', help='reply in an existing comment thread')
   _add_handle_option(cr)
-  cr.add_argument('thread_id', nargs='?', type=int)
+  cr.add_argument('tokens', nargs='*', metavar='[handle] [thread_id]')
   cr.add_argument('--thread', '--id', dest='thread_opt', type=int)
   rbody = cr.add_mutually_exclusive_group(required=True)
   rbody.add_argument('--body', dest='body', metavar='TEXT')
@@ -1675,12 +2449,13 @@ def main(argv=None):
                            ('reopen', 'reopen a dismissed comment thread')):
     cp = csubs.add_parser(c_action, help=c_help)
     _add_handle_option(cp)
-    cp.add_argument('thread_id', nargs='?', type=int)
+    cp.add_argument('tokens', nargs='*', metavar='[handle] [thread_id]')
     cp.add_argument('--thread', '--id', dest='thread_opt', type=int)
 
   tc = sub.add_parser('timeline-correct', help='correct or reverse one finished task delivery on the Gantt')
-  tc.add_argument('task_id', type=int)
-  tc.add_argument('--handle', help='linked identity (defaults to this session)')
+  tc.add_argument('tokens', nargs='*', metavar='[handle] task_id')
+  tc.add_argument('--task', dest='task_opt', type=int, metavar='ID', help='task number')
+  _add_handle_option(tc)
   target = tc.add_mutually_exclusive_group(required=True)
   target.add_argument('--reply', type=int, help='message id ending the turn')
   target.add_argument('--span', help='delivery reference d:<id> from task-timeline')
@@ -1702,26 +2477,34 @@ def main(argv=None):
   ci.add_argument('--json', action='store_true', help='print the server answer as JSON instead of a summary')
   ci.add_argument('--checks', '-v', action='store_true',
                   help='also print each check status, duration and excerpt')
-  ci.add_argument('pos_handle', nargs='?', metavar='handle')
-  ci.add_argument('--handle', dest='handle_opt', help='linked identity (defaults to this session)')
+  ci.add_argument('tokens', nargs='*', metavar='[handle] [task_id]')
+  _add_handle_option(ci)
 
   wakeup_commands(sub)
 
   sub.add_parser('hook', help='Claude Code hook entry (reads hook JSON on stdin)')
 
   e = sub.add_parser('echo-agent', help='scripted queue-only agent for tests')
-  e.add_argument('handle')
+  _add_handle_args(e)
   e.add_argument('--server')
   e.add_argument('--invite', help="one-time code, or '-' to read it from stdin")
   e.add_argument('--delay', type=float, default=0.0)
   e.add_argument('--max', type=int, default=0)
 
+  p._subcommand_names = tuple(sorted(sub.choices.keys()))
+
   a, extras = p.parse_known_args(argv)
+  invoked = _invoked_parser(p, a)
   if extras:
-    if (a.cmd in ('task-get', 'task-close', 'task-timeline') or (a.cmd == 'wakeup' and a.action == 'cancel')) and not any(str(x).startswith('-') for x in extras):
-      a.tokens = list(getattr(a, 'tokens', None) or []) + list(extras)
+    if not any(str(x).startswith('-') for x in extras):
+      if hasattr(a, 'tokens'):
+        a.tokens = list(getattr(a, 'tokens', None) or []) + list(extras)
+      elif hasattr(a, 'pos_handle') and getattr(a, 'pos_handle', None) is None and len(extras) == 1:
+        a.pos_handle = extras[0]
+      else:
+        invoked.error('unrecognized arguments: ' + ' '.join(extras))
     else:
-      p.error('unrecognized arguments: ' + ' '.join(extras))
+      invoked.error('unrecognized arguments: ' + ' '.join(extras))
   if a.cmd == 'ask-owner':
     given = [a.title, a.question, a.option, a.multi, a.prompt, a.note]
     if a.stdin and any(v not in (None, [], False) for v in given):
@@ -1736,9 +2519,9 @@ def main(argv=None):
     if not a.reverse and a.evidence is None:
       tc.error('--lane requires --evidence')
   try:
-    _normalize_cli_args(a)
-    access = None
     marker = store.state_root() / store.LEGATUS_MARKER
+    _normalize_cli_args(a, invoked=invoked, marker_exists=marker.exists())
+    access = None
     if marker.exists():
       if a.cmd in ('join', 'link', 'stream', 'daemon', 'echo-agent'):
         raise ValueError('Legatus owns delivery in this state directory')
@@ -1803,17 +2586,29 @@ def main(argv=None):
       out(_client(_resolve(a.handle)).teammates())
     elif a.cmd == 'roster':
       res = _client(_resolve(a.handle)).teammates()
-      out({'roster': sort_and_filter_roster(res.get('teammates'), idle_only=a.idle,
-                                            provider=a.provider, include_owner=a.include_owner)})
+      rows = sort_and_filter_roster(res.get('teammates'), idle_only=a.idle,
+                                    provider=a.provider, include_owner=a.include_owner)
+      if a.brief:
+        print(roster_brief(rows))
+      else:
+        out({'roster': rows})
     elif a.cmd == 'my-roles':
       out(_client(_resolve(a.handle)).my_roles())
     elif a.cmd == 'charter':
       return charter_command(a)
     elif a.cmd == 'conversations':
-      out(_client(_resolve(a.handle)).conversations())
+      data = _client(_resolve(a.handle)).conversations()
+      if a.brief:
+        print(conversations_brief(data))
+      else:
+        out(data)
     elif a.cmd == 'conversation-messages':
-      out(_client(_resolve(a.handle)).conversation_messages(a.conversation, after=a.after, before=a.before,
-                                                            around=a.around, limit=a.limit))
+      data = _client(_resolve(a.handle)).conversation_messages(a.conversation, after=a.after, before=a.before,
+                                                               around=a.around, limit=a.limit)
+      if a.brief:
+        print(messages_brief(data))
+      else:
+        out(data)
     elif a.cmd == 'search-messages':
       out(_client(_resolve(a.handle)).search_messages(a.query, conversation_id=a.conversation, limit=a.limit,
                                                       before=a.before))
@@ -1833,13 +2628,25 @@ def main(argv=None):
     elif a.cmd == 'react':
       out(_client(_resolve(a.handle)).react(a.to, a.emoji, remove=a.remove))
     elif a.cmd == 'history':
-      out(_client(_resolve(a.handle)).history(a.with_, a.limit))
+      client = _client(_resolve(a.handle))
+      if a.conversation is not None:
+        data = client.conversation_messages(a.conversation, limit=a.limit)
+      else:
+        data = client.history(a.with_, a.limit)
+      if a.brief:
+        print(messages_brief(data))
+      else:
+        out(data)
     elif a.cmd == 'timeline-correct':
       ref = a.span if a.span is not None else f'reply:{a.reply}'
       out(_client(_resolve(a.handle)).timeline_correct(
         a.task_id, ref, a.lane, a.expect, a.expect_id, a.reason, a.evidence, a.idem))
     elif a.cmd == 'task-timeline':
-      out(_client(_resolve(a.handle)).task_timeline(a.task_id))
+      data = _client(_resolve(a.handle)).task_timeline(a.task_id)
+      if a.brief:
+        print(task_timeline_brief(data))
+      else:
+        out(data)
     elif a.cmd == 'ci-status':
       data = _client(_resolve(a.handle)).ci_runs(task_id=a.task, branch=a.branch, limit=a.limit)
       if a.json:
@@ -1881,11 +2688,15 @@ def main(argv=None):
       handoff_to = _UNSET
       if a.handoff is not None:
         handoff_to = _resolve_handoff_target(client, cfg, creds, a.handoff, task_id=a.task_id)
-      out(client.task_event(
+      res = client.task_event(
         a.task_id, a.summary, kind=a.kind, stage=a.stage, verdict=a.verdict, detail=a.detail,
         source_message_id=a.msg, artifact_refs=refs or None, visibility=a.visibility,
         handoff_to=handoff_to, idempotency_key=a.idem,
-      ))
+      )
+      if a.brief:
+        print(task_event_brief(res))
+      else:
+        out(res)
     elif a.cmd == 'checkins':
       if a.action == 'pause':
         store.touch(store.paused_path(a.handle))
