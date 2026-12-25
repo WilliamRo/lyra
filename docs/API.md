@@ -774,6 +774,44 @@ All of it is Owner-only, with the board's cookie. Every call returns `{bar: {rev
 
 `scripts/downgrade_v67.py` returns to schema 67. It removes the lines and leaves widgets and pinned apps as they are; lines in use need `--force --export <path>`.
 
+## Links from a widget to messages and tasks (Tasks #442 and #485)
+
+A press inside a widget can take the viewer to a message or to a task's chat. The widget only names the target. The board checks the press, opens the target with the viewer's own rights, and never tells the widget what came of it.
+
+`LyraWidget.features.open` (messages) and `LyraWidget.features.openTask` (tasks) are true in this org's own widgets, for the Owner and for Guests. They are false in a widget whose code a Guest wrote and in the widgets of a joined org. Older servers know messages only, so check `openTask` before you offer a link to a task.
+
+- **`await LyraWidget.open({ message: 1234 })`** opens the widget that message carries, right where the viewer is. Any other message is shown in its chat, and so is a widget that has ended or whose message was cancelled. With `chat: true` the message is always shown in its chat.
+- **`await LyraWidget.open({ task: 485 })`** shows that task's chat.
+
+```js
+row.onclick = () => LyraWidget.open({ task: 485 }).catch((e) => note(e.message));
+```
+
+Both resolve to `undefined` before the board looks anything up. A target the viewer may not see and one that does not exist give the viewer the same line ("Message #1234 is not available.", "Task #485 is not available.") and give the widget nothing at all.
+
+| Error code | Meaning |
+| --- | --- |
+| `bad_args` | Not exactly one of `message` and `task`, or not a whole number above 0. |
+| `no_gesture` | The call did not come from a click or key press of its own. One press opens one thing. |
+| `rate_limited` | More than 10 links in 10 seconds, messages and tasks together. |
+| `minimized`, `offline` | The widget is minimized, or the board has no connection. |
+| `not_allowed` | The board offers this widget no links. |
+
+### The list of host actions
+
+A link travels as `{type: 'lw:host', action, args}` over the widget's own channel. `HOST_ACTIONS` in `widgets.js` is the whole list of actions, each with the check of who has it, the number it takes and what the board then does. A name that is not in the list is refused with `bad_args`. A widget never sends an address or an API call.
+
+| Action | Arguments | Who has it |
+| --- | --- | --- |
+| `message.open` | `{message, chat}` | The Owner and Guests |
+| `task.open` | `{task}` | The Owner and Guests |
+
+### HTTP
+
+Links add no route. For a message the board asks `GET /api/v1/messages/{id}/widget`, and `GET /api/v1/messages/{id}/location` when there is no widget to open. For a Guest both answer everything they may not see exactly like something that does not exist: `404 not_found` with the same body. A task needs no request, because the board holds every task the viewer may see.
+
+The state from `GET /api/v1/messages/{id}/widget` has `cancelled: true` once the widget's message was cancelled.
+
 ## Fast CI reports (schema v37, Task #262)
 
 A runner on a build host reports each push's checks here. The server only stores and shows them: a report posts no chat

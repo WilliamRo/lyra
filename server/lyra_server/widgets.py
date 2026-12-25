@@ -982,7 +982,7 @@ class WidgetsMixin:
     return self._can_rename_widget_in_conv(c, live_viewer, cid, conv_kind)
 
   def _widget(self, c, actor, mid, *, post=False, controller=False, include_all=False):
-    w = c.execute('SELECT ' + EDITOR_COLUMNS + 'w.*, m.conversation_id,m.body,cv.kind AS conv_kind,'
+    w = c.execute('SELECT ' + EDITOR_COLUMNS + 'w.*, m.conversation_id,m.body,m.state AS msg_state,cv.kind AS conv_kind,'
                   'wn.name AS custom_name,p.handle,p.display_name,'
                   'oc.handle AS oc_handle,oc.display_name AS oc_display_name,oc.kind AS oc_kind,'
                   'au.handle AS au_handle,au.display_name AS au_display_name,au.kind AS au_kind '
@@ -1128,6 +1128,8 @@ class WidgetsMixin:
                  private=json.loads(mine[0]) if mine else None, my_action=rec, bot=bot_proj,
                  bot_event_seq=_bot_event_seq(c, mid),
                  media=media_list, media_ids=[m['id'] for m in media_list])
+      if w['msg_state'] == 'cancelled':              # a link to this widget shows its message instead of starting it
+        out['cancelled'] = True
       if w['quiet_actions']:
         out['quiet_action_count'] = int(c.execute(
           "SELECT COUNT(*) FROM widget_actions WHERE widget_message_id=? AND status IN ('pending','applied')",

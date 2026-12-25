@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Links from widgets to tasks, and links for Guests (Task #485, server and board, no schema change).** A press in a
+  widget can show a task's chat with `LyraWidget.open({ task })`, next to `open({ message })` from Task #442. Guests have
+  both in the team's widgets now; widgets a Guest wrote and joined orgs still have neither. A link gives nobody new
+  rights. What a viewer may not see and what does not exist read the same ("Message #N is not available."), for a Guest
+  down to the answers of the server, and the widget hears nothing in either case. All of it runs through one table of
+  allowed actions (`lw:host`) with two entries; every other name is refused. A link to a widget whose message was
+  cancelled shows its row instead of starting it (`cancelled` in the widget state), a slower link never takes over from a
+  newer one, and a refused link loads the audio module only if this browser saved audio of that widget. The first load
+  grows by about 150 B.
 - **A smaller first load (Task #478, static only, no schema change).** The files the first paint waits for are 328,074 B
   (gzip-6), 29,965 B less than before; the budget stays 358,400 B. Taken out: the menus of messages, attachments, chat
   rows, unread chats and tasks (`chat-menus.js`), the Delivery details dialog with tokens and cost (`message-details.js`

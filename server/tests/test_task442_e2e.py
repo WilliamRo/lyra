@@ -1,10 +1,11 @@
 """Task #442 in real headless Chrome: LyraWidget.open({ message, chat }), driven by a generic sample widget.
+Links to tasks, and what Guests can open since Task #485, are in test_task485_e2e.py.
 
 - A press on a link opens the widget a message carries, or shows the message in its chat. chat: true always shows it there.
 - One real press opens one thing. Scripts, forged events, held keys and bursts open none.
 - It resolves to undefined before the board looks anything up, so a widget never hears whether a message exists.
 - On a phone the full view gives way first, and the chat is on screen afterwards.
-- Guests, widgets a Guest wrote and joined orgs have no LyraWidget.open.
+- Widgets a Guest wrote and joined orgs have no LyraWidget.open.
 """
 
 import json
@@ -51,15 +52,20 @@ STATE = """(() => { const card = (m) => { const n = document.querySelector('.lw-
 
 
 class Task442StaticTests(unittest.TestCase):
-  def test_the_frame_only_ever_names_a_message(self):
+  def test_the_frame_only_ever_names_an_action_and_a_number(self):
     src = (STATIC / 'widgets.js').read_text(encoding='utf-8')
     bridge = re.search(r'  function bridge\(NONCE, FEAT\) \{.*?\n  \}\n', src, re.S).group(0)
-    self.assertIn('open: !!(FEAT && FEAT.open)', bridge)
+    self.assertIn('open: !!(FEAT && FEAT.open), openTask: !!(FEAT && FEAT.open)', bridge)
     self.assertNotIn('/api/v1/', bridge)
-    # The board answers before it looks: nothing about the message can reach the frame.
-    call = re.search(r'    function openCall\(W, port, m\) \{.*?\n    \}\n', src, re.S).group(0)
-    self.assertLess(call.index('answer(W, port, m.id, true)'), call.index('openTarget('))
-    self.assertNotIn('answer(', re.search(r'    async function openTarget\(W, id, chat\) \{.*?\n    \}\n', src, re.S).group(0))
+    # The board answers before it looks: nothing about the target can reach the frame.
+    call = re.search(r'    function hostCall\(W, port, m\) \{.*?\n    \}\n', src, re.S).group(0)
+    self.assertLess(call.index('answer(W, port, m.id, true)'), call.index('act.run('))
+    for run in ('async function openTarget(W, id, chat)', 'function openTask(W, id)'):
+      self.assertNotIn('answer(', re.search(r'    ' + re.escape(run) + r' \{.*?\n    \}\n', src, re.S).group(0))
+    # The table is the whole list of what a widget may ask for (Task #485).
+    table = re.search(r'    const HOST_ACTIONS = new Map\(\[\n(.*?)\n    \]\);\n', src, re.S).group(1)
+    self.assertEqual(re.findall(r"^      \['([\w.]+)', ", table, re.M), ['message.open', 'task.open'])
+    self.assertEqual(len(table.splitlines()), 2)
 
 
 @unittest.skipUnless(os.environ.get('LYRA_BROWSER_TESTS') == '1', 'set LYRA_BROWSER_TESTS=1 to run Chrome tests')
@@ -74,8 +80,6 @@ class Task442E2E(unittest.TestCase):
   press = t437.Task437BridgeE2E.press
   widget = t437.Task437BridgeE2E.widget
   board_click = t437.Task437BridgeE2E.board_click
-  guest_page = t437.Task437BridgeE2E.guest_page
-  board_signin = t437.Task437BridgeE2E.board_signin
   setUp = t437.Task437BridgeE2E.setUp
 
   # --- helpers ---------------------------------------------------------------------------------------------------
@@ -349,7 +353,8 @@ class Task442E2E(unittest.TestCase):
     self.show(c, mid)
     c.eval(WATCH)
     bad = ['undefined', 'null', '5', "'5'", '{}', '[]', "{ message: '5' }", '{ message: 0 }', '{ message: -1 }', '{ message: 1.5 }', '{ message: NaN }',
-           '{ message: 2 ** 60 }', '{ message: null }', "{ message: '1/../../x' }", '{ task: 5 }']
+           '{ message: 2 ** 60 }', '{ message: null }', "{ message: '1/../../x' }", "{ task: '5' }", '{ task: 0 }', '{ task: -1 }', '{ task: 1.5 }',
+           '{ task: null }', '{ task: { id: 5 } }', '{ message: 5, task: 5 }', "{ message: 5, task: 'x' }", '{ message: 0, task: 5 }']
     self.assertEqual(self.go(c, mid, *bad), ['bad_args'] * len(bad))
     self.assertEqual(c.eval('window.__asked'), [])
 
@@ -368,7 +373,8 @@ class Task442E2E(unittest.TestCase):
       return /messages\\/{hidden}\\/(widget|location)$/.test(u) ? new Response(JSON.stringify({{ error: 'not_member', message: 'no' }}), {{ status: 403, headers: {{ 'Content-Type': 'application/json' }} }}) : real.apply(this, arguments); }}; return true; }})()""")
     c.eval('window.__hold = 600, true')
     toast = "[...document.querySelectorAll('.toast')].map((t) => t.textContent.replace('×', '')).pop() || ''"
-    for target, said in ((readable, None), (999999, 'Message #999999 does not exist.'), (hidden, f'Message #{hidden} is in a conversation you are not part of.')):
+    # The viewer reads the same words for both, whoever they are (Task #485).
+    for target, said in ((readable, None), (999999, 'Message #999999 is not available.'), (hidden, f'Message #{hidden} is not available.')):
       c.eval("document.querySelectorAll('.toast').forEach((t) => t.remove()), true")
       # Every one settles the same way, before the first answer is back.
       self.assertEqual(self.go(c, mid, {'message': target}), ['undefined'], target)
@@ -390,23 +396,19 @@ class Task442E2E(unittest.TestCase):
 
   # --- who has it ------------------------------------------------------------------------------------------------
 
-  def test_guests_and_guest_widgets_have_no_open(self):
-    self.people = self.home.seed_guests()['people']
-    offered = '[LyraWidget.features.open, typeof LyraWidget.open]'
+  def test_widgets_a_guest_wrote_have_no_open(self):
+    offered = '[LyraWidget.features.open, LyraWidget.features.openTask, typeof LyraWidget.open]'
     mid = self.links(by=self.owner)
-    g = self.guest_page('alice')
-    self.show(g, mid)
-    self.assertEqual(self.frame(g, 'Links', offered), [False, 'undefined'])
     # The same widget as if a Guest had written it, on the owner's board; then a member's own.
     c = self.page()
     c.eval("""(() => { const real = window.fetch; window.fetch = async function (i, o) { const res = await real.apply(this, arguments);
       if (!/\\/widget$/.test(String(i && i.url || i)) || !res.ok) return res;
       const st = await res.json(); st.is_guest_author = true; return new Response(JSON.stringify(st), { status: 200, headers: { 'Content-Type': 'application/json' } }); }; return true; })()""")
     self.show(c, mid)
-    self.assertEqual(self.frame(c, 'Links', offered), [False, 'undefined'])
+    self.assertEqual(self.frame(c, 'Links', offered), [False, False, 'undefined'])
     d = self.page()
     self.show(d, mid)
-    self.assertEqual(self.frame(d, 'Links', offered), [True, 'function'])
+    self.assertEqual(self.frame(d, 'Links', offered), [True, True, 'function'])
 
 
 @unittest.skipUnless(os.environ.get('LYRA_BROWSER_TESTS') == '1', 'set LYRA_BROWSER_TESTS=1 to run Chrome tests')
@@ -440,7 +442,8 @@ class Task442JoinedOrgE2E(unittest.TestCase):
     # Another org's widget waits for the viewer's own yes before it runs.
     self.board_click(c, card + ' .lw-run')
     c.wait_for(f"document.querySelector({J(card)})?.dataset.state === 'ready'", timeout=12)
-    self.assertEqual(t437.t351.Task351E2E.frame_eval(self, c, 'Links', '[LyraWidget.features.open, typeof LyraWidget.open]'), [False, 'undefined'])
+    self.assertEqual(t437.t351.Task351E2E.frame_eval(self, c, 'Links', '[LyraWidget.features.open, LyraWidget.features.openTask, typeof LyraWidget.open]'),
+                     [False, False, 'undefined'])
 
 
 if __name__ == '__main__':

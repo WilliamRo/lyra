@@ -893,7 +893,7 @@
       avatars: !!(FEAT && FEAT.avatars), chat: !!(FEAT && FEAT.chat), float: !!(FEAT && FEAT.float),
       audio: !!(FEAT && FEAT.audio), media: !!(FEAT && FEAT.media),
       files: !!(FEAT && FEAT.files), hdf5: !!(FEAT && FEAT.files && FEAT.hdf5), records: !!(FEAT && FEAT.records),
-      open: !!(FEAT && FEAT.open), storage: !!(FEAT && FEAT.storage),
+      open: !!(FEAT && FEAT.open), openTask: !!(FEAT && FEAT.open), storage: !!(FEAT && FEAT.storage),
       island: !!(FEAT && FEAT.island),
     });
     const send = (msg) => { if (port) apply(post, port, [msg]); };
@@ -1804,17 +1804,20 @@
       });
       api.react = (id, value) => write('react', { id, value });
     }
-    // Task #442: a press on a link takes the viewer to a message, or opens the widget it carries. It resolves to undefined
-    // before anything is looked up: the frame never hears whether the message exists or who may read it.
+    // Tasks #442 and #485: a press on a link takes the viewer to a message (or opens the widget it carries), or to a task's
+    // chat. The widget says which of the two it means. It resolves to undefined before anything is looked up: the frame never
+    // hears whether the target exists or who may see it.
     if (feat.open) {
       const spend = pressMeter();
       api.open = (target) => {
-        const t = target && typeof target === 'object' ? target : {}, message = t.message, chat = t.chat === true;
-        if (!isSafeInt(message) || message <= 0) {
-          return promReject({ code: 'bad_args', message: 'Pass { message: id } with a message number.' });
+        const t = target && typeof target === 'object' ? target : {}, message = t.message ?? null, task = t.task ?? null;
+        const id = task === null ? message : task;
+        if ((message !== null && task !== null) || !isSafeInt(id) || id <= 0) {
+          return promReject({ code: 'bad_args', message: 'Pass { message: id } or { task: id }, with a number.' });
         }
-        if (!spend()) return promReject({ code: 'no_gesture', message: 'Opening a message needs its own click or key press.' });
-        return call('lw:open', { message, chat });
+        if (!spend()) return promReject({ code: 'no_gesture', message: 'Each link needs its own click or key press.' });
+        return call('lw:host', task === null ? { action: 'message.open', args: { message, chat: t.chat === true } }
+          : { action: 'task.open', args: { task } });
       };
     }
     // Storage (Task #454): small personal data the board keeps for this viewer and this widget, in this browser only.
@@ -6004,25 +6007,40 @@
         W[slot] -= 1;
       }
     }
-    // Task #442: LyraWidget.open, for this org's own widgets and never for a Guest. The answer goes out before the lookup.
+    // LyraWidget.open (Task #442, tasks and Guests since Task #485): in this org's own widgets, and never in one a Guest wrote.
+    // It adds no rights. The server and the viewer's own board decide what opens, as they do for a link in a chat.
     function openOn(W) {
-      return !!(W && W.scope === 'local' && !W.remote && !isGuestAuthored(W) && !viewerIsGuest() && typeof host.jump === 'function');
+      return !!(W && W.scope === 'local' && !W.remote && !isGuestAuthored(W) && typeof host.jump === 'function');
     }
-    function openCall(W, port, m) {
+    // Everything a widget may ask for with lw:host. It names an action and gives plain values, never an address or an API
+    // call, and a name that is not in this table is refused.
+    const HOST_ACTIONS = new Map([
+      ['message.open', { on: openOn, id: (a) => a.message, run: (W, id, a) => { openTarget(W, id, a.chat === true).catch(() => {}); } }],
+      ['task.open', { on: openOn, id: (a) => a.task, run: openTask }],
+    ]);
+    function hostCall(W, port, m) {
       const fail = (code, message) => answer(W, port, m.id, false, { error: { code, message } });
-      if (!openOn(W)) return fail('not_allowed', 'This widget can’t open messages here.');
-      const id = posInt(m.message);
-      if (!id) return fail('bad_args', 'Pass { message: id } with a message number.');
-      if (W.minimized) return fail('minimized', 'Restore the widget to open messages.');
-      if (document.activeElement !== W.frame || !gesture()) return fail('no_gesture', 'Opening a message needs its own click or key press.');
+      const act = HOST_ACTIONS.get(m.action);
+      if (!act) return fail('bad_args', 'Lyra has no such action.');
+      if (!act.on(W)) return fail('not_allowed', 'This widget can’t open messages or tasks here.');
+      const args = m.args && typeof m.args === 'object' ? m.args : {}, id = posInt(act.id(args));
+      if (!id) return fail('bad_args', 'Pass { message: id } or { task: id }, with a number.');
+      if (W.minimized) return fail('minimized', 'Restore the widget to follow its links.');
+      if (document.activeElement !== W.frame || !gesture()) return fail('no_gesture', 'Each link needs its own click or key press.');
       if (!isWidgetConnected(W)) return fail('offline', 'Lyra is offline.');
       const now = Date.now(), recent = W.openCalls = (W.openCalls || []).filter((t) => now - t < 10000);
       if (recent.length >= 10) return fail('rate_limited', 'Too many links at once. Wait a few seconds.');
       recent.push(now);
-      answer(W, port, m.id, true);
-      openTarget(W, id, m.chat === true).catch(() => {});
+      answer(W, port, m.id, true);                   // before the lookup: the frame learns nothing about the target
+      act.run(W, id, args);
     }
     let openSeq = 0;                                 // the latest press wins over a slower lookup
+    // The viewer's board already holds every task they may see. No request goes out, and a hidden task reads like no task.
+    function openTask(W, id) {
+      openSeq += 1;
+      if (W.expanded) collapseFull(W, false);
+      host.task(id, `Task #${id} is not available.`);
+    }
     async function openTarget(W, id, chat) {
       const seq = ++openSeq, conv = currentConvId(), sess = curSessionGen(), acct = curAccountGen();
       const here = () => cards.get(W.key) === W && !W.minimized;
@@ -6035,10 +6053,10 @@
         }
         if (r.chooser || r.reason === 'launching' || r.reason === 'cancelled') return;
       }
-      // Not a widget that can open: show the message, unless the viewer has moved on. The board words its own errors.
+      // Not a widget that can open: show the message, unless the viewer has moved on. Every failure reads the same.
       if (seq !== openSeq || !here() || currentConvId() !== conv || curSessionGen() !== sess || curAccountGen() !== acct) return;
       if (W.expanded) collapseFull(W, false);
-      await host.jump(id);
+      await host.jump(id, null, `Message #${id} is not available.`);
     }
     // A sandboxed frame cannot download, so the board writes the file.
     async function saveRecords(W) {
@@ -6783,8 +6801,8 @@
         chatList(W, m);
       } else if (m.type === 'lw:records') {
         recordsCall(W, m);
-      } else if (m.type === 'lw:open') {
-        openCall(W, port, m);
+      } else if (m.type === 'lw:host') {
+        hostCall(W, port, m);
       } else if (m.type === 'lw:storage') {
         storageCall(W, port, m);
       } else if (m.type === 'lw:island') {
@@ -9945,6 +9963,7 @@
         }
         return { ok: true, reused: true, key: k };
       }
+      if (o.probe && existing && isCancelled(existing)) return { ok: false, reason: 'ended', key: k };
       if (existing && cardLiveConnected(existing)) {
         const floatOpts = Object.assign({}, o, {
           animateEnter: !o.skipAnim && !o.expand,
@@ -9992,8 +10011,10 @@
           if (token.ended) return { ok: false, reason: 'ended', key: k };
           if (staleLaunch()) return { ok: false, reason: 'cancelled', key: k };
           if (isRevokedError(e)) {
-            // A link may name a plain message: there is no audio to forget, and the jump should not wait for that module.
-            if (!isRemote && !(o.probe && errorCode(e) === 'no_widget')) await purgeRevokedAudioCache(id);
+            // A link may name a plain message, and a Guest gets the same answer for that as for a hidden or missing one. The
+            // jump never waits for the audio module, which loads only if this browser has saved audio of that widget.
+            if (!o.probe) { if (!isRemote) await purgeRevokedAudioCache(id); }
+            else if (typeof host.hasAudioHint === 'function' && host.hasAudioHint(id)) purgeRevokedAudioCache(id);
             return { ok: false, reason: 'revoked', code: errorCode(e), status: e && e.status, key: k };
           }
           if (isRemote && (e && (e.status === 401 || errorCode(e) === 'session_changed'))) {
@@ -10006,7 +10027,8 @@
         }
         if (token.ended) return { ok: false, reason: 'ended', key: k };
         if (staleLaunch()) return { ok: false, reason: 'cancelled', key: k };
-        if (!st || (st.mode !== 'static' && st.ended)) return { ok: false, reason: 'ended', key: k };
+        // A link to a widget whose message was cancelled shows its row in the chat, like a link to one that has ended.
+        if (!st || (o.probe && st.cancelled) || (st.mode !== 'static' && st.ended)) return { ok: false, reason: 'ended', key: k };
         let convId = posInt(o.convId) || posInt(st.conversation_id) || posInt(isRemote && o.env.convId) || null;
         if (!convId && !isRemote) {
           try {
@@ -12176,6 +12198,7 @@
       if (W && W.m && W.m.widget && W.m.widget.mode === 'static') return false;
       return Boolean(W.ended || (W.state ? W.state.ended : W.m && W.m.widget && W.m.widget.ended));
     }
+    function isCancelled(W) { return !!((W.m && W.m.state === 'cancelled') || (W.state && W.state.cancelled)); }
     function convOf(W) {
       return posInt(W && W.convId) || posInt(W && W.m && W.m.conversation_id) || (W && W.staged ? null : currentConvId());
     }

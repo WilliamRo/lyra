@@ -249,7 +249,7 @@ function ensureWidgets() {
     },
     // Task #363: whether a row is in the loaded window (yes while it is still loading), and a jump to one.
     inWindow: (mid) => S.msgsConvId !== S.conv?.id || S.msgs.some((m) => m.id === mid),
-    jump: (mid, convId) => jumpToMessage(mid, { convId }),
+    jump: (mid, convId, miss) => jumpToMessage(mid, { convId, miss }), task: openTaskChatById,
     composer: () => document.querySelector('#ext-thread-view:not([hidden]) .ext-composer') || $('composer'),
     zoomEligible: () => mqViewportZoom.matches,
     canViewportZoom: () => mqViewportZoom.matches && !zoomBlocked(),
@@ -4354,9 +4354,10 @@ function syncTaskChipTip(chip) {
   else chip.removeAttribute('data-tip-full');
 }
 
-function openTaskChatById(taskId) {
+function openTaskChatById(taskId, miss) {   // miss: a widget's own words; a chat passes its event
+  S.jump.seq++;                          // a slower jump gives way
   const found = findTaskWithProject(taskId);
-  if (!found) { toast(`Task #${taskId} is not on the board.`, 'bad'); return; }
+  if (!found) { toast(typeof miss === 'string' ? miss : `Task #${taskId} is not on the board.`, 'bad'); return; }
   const { project: p, task: t } = found;
   if (t.conversation_id != null && (S.convs.some((c) => c.id === t.conversation_id) || S.convArchive.archived_count > 0)) {
     openConv(t.conversation_id, {
@@ -8704,12 +8705,14 @@ async function jumpToQuestion(q) {
 
 // targetId: a message id. opts.convId: where it lives when known (search results); otherwise a
 // message that is not loaded is located first (GET /messages/{id}/location).
+// opts.miss: one text for every failure.
 async function jumpToMessage(targetId, opts) {
   const id = Number(targetId);
   if (!Number.isInteger(id) || id <= 0) return;
   const o = opts || {};
   closeRefChoiceMenu(false);
   const seq = ++S.jump.seq;
+  const miss = (text) => toast(o.miss || text, 'bad');
   const here = () => (S.conv && S.conv.id != null && S.msgsConvId === S.conv.id ? S.conv.id : null);
   const ids = () => (here() != null ? S.msgs.map((m) => m.id) : []);
   let known = o.convId != null ? Number(o.convId) : null;
@@ -8719,8 +8722,8 @@ async function jumpToMessage(targetId, opts) {
       known = (await api('GET', `/api/v1/messages/${id}/location`)).conversation_id;
     } catch (e) {
       if (seq === S.jump.seq && e.name !== 'AbortError') {
-        toast(e.status === 403 ? `Message #${id} is in a conversation you are not part of.`
-          : e.status === 404 ? `Message #${id} does not exist.` : `Could not find message #${id}.`, 'bad');
+        miss(e.status === 403 ? `Message #${id} is in a conversation you are not part of.`
+          : e.status === 404 ? `Message #${id} does not exist.` : `Could not find message #${id}.`);
       }
       return;
     }
@@ -8759,10 +8762,10 @@ async function jumpToMessage(targetId, opts) {
       await openConv(known, { user: true, around: id, cardIndex: o.cardIndex });
       if (o.cardIndex != null && seq === S.jump.seq) focusQuestionCard(id, o.cardIndex);
     } else {
-      toast(`Message #${id} is in a conversation that is not on your list.`, 'bad');
+      miss(`Message #${id} is in a conversation that is not on your list.`);
     }
   } else {
-    toast(`Message #${id} is in a conversation that is not on your list.`, 'bad');
+    miss(`Message #${id} is in a conversation that is not on your list.`);
   }
 }
 
