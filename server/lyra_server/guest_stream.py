@@ -126,6 +126,8 @@ class GuestStream:
     if t == 'principal':
       return p.get('action') in VISIBLE_PRINCIPAL_ACTIONS
     if t in CONV_TYPES or t == 'conversation':
+      if t == 'message' and p.get('wakeup'):
+        return False
       return p.get('conversation_id') in sc['convs']
     if t == 'question':
       if p.get('op') == 'refresh':
@@ -143,6 +145,8 @@ class GuestStream:
     for ev in batch:
       t, p = ev['type'], ev['payload']
       if t not in TASK_NOW_TYPES:
+        continue
+      if t == 'message' and p.get('wakeup'):
         continue
       # A principal event can rename whoever a worker is replying to, so it always recomputes (it is rare).
       if t in ('guest_scope', 'project', 'principal') or p.get('conversation_id') in sc['task_chats']:

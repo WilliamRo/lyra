@@ -354,6 +354,10 @@ class GuestAtriumIsolationAndAclTests(GuestAtriumBase):
 
 
 class GuestAtriumSchemaBackupDowngradeTests(GuestAtriumBase):
+  def _to_v69(self, path):
+    with redirect_stdout(io.StringIO()):
+      self.assertEqual(load_script('downgrade_v69').main([str(path), '--yes']), 0)
+
   def _run_downgrade(self, *args):
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
@@ -368,7 +372,7 @@ class GuestAtriumSchemaBackupDowngradeTests(GuestAtriumBase):
     )
 
   def test_schema_v69_backup_restore_and_downgrade_v68_safety(self):
-    self.assertEqual(SCHEMA_VERSION, 69)
+    self.assertEqual(SCHEMA_VERSION, 70)
     self.assertIn('guest_atrium_items', backup.TABLES)
     self.assertIn('guest_atrium_state', backup.TABLES)
     script = TESTS.parents[1] / 'scripts/downgrade_v68.py'
@@ -401,19 +405,21 @@ class GuestAtriumSchemaBackupDowngradeTests(GuestAtriumBase):
         current = self._shape(db.conn)
       down_shape = None
       for _ in range(2):
+        self._to_v69(empty)
         code, out, _ = self._run_downgrade(empty, '--dry-run')
         self.assertEqual((code, 'pins: 0' in out, 'Dry run' in out), (0, True, True))
         self.assertEqual(self._run_downgrade(empty, '--yes')[0], 0)
         with closing(sqlite3.connect(empty)) as raw:
-          self.assertEqual({r for r in set(self._shape(raw)) ^ set(current) if 'guest_atrium' not in r[1]}, set())
+          self.assertEqual({r for r in set(self._shape(raw)) ^ set(current)
+                            if 'guest_atrium' not in r[1] and 'agent_wakeup' not in r[1]}, set())
           self.assertEqual((raw.execute('PRAGMA user_version').fetchone()[0],
                             raw.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]), (68, '68'))
           self.assertIn(down_shape, (None, self._shape(raw)))
           down_shape = self._shape(raw)
         self.assertEqual(self._run_downgrade(empty, '--yes')[0], 2)  # already v68
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self._shape(db.conn)), (69, 69, current))
-          db._migrate_v69()  # idempotent
+          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self._shape(db.conn)), (70, 70, current))
+          db._migrate_v69(), db._migrate_v70()  # idempotent
           self.assertEqual(self._shape(db.conn), current)
 
       with closing(Database(fixture)):
@@ -424,6 +430,7 @@ class GuestAtriumSchemaBackupDowngradeTests(GuestAtriumBase):
 
       # Non-empty DB: refuses without BOTH --force AND --export; rejects existing/symlink; writes 0600 export.
       export = tmp / 'guest_atrium.json'
+      self._to_v69(copy)
       raw_bytes = copy.read_bytes()
       for bad_args in (('--yes',), ('--yes', '--force'), ('--yes', '--export', export)):
         self.assertEqual(self._run_downgrade(copy, *bad_args)[0], 2, bad_args)
@@ -445,11 +452,12 @@ class GuestAtriumSchemaBackupDowngradeTests(GuestAtriumBase):
       self.assertEqual(saved['guest_atrium_state'][0]['rev'], 1)
 
       # Never overwrites existing export file.
+      self._to_v69(snap)
       self.assertEqual(self._run_downgrade(snap, '--yes', '--force', '--export', export)[0], 2)
 
-      # Re-upgrade downgraded DB back to v69 cleanly (empty Guest Atrium, healthy integrity).
+      # Re-upgrade downgraded DB back to v70 cleanly (empty Guest Atrium, healthy integrity).
       with closing(Database(copy)) as db:
-        self.assertEqual((db._version(), self._shape(db.conn)), (69, current))
+        self.assertEqual((db._version(), self._shape(db.conn)), (70, current))
         self.assertEqual(db.one('SELECT COUNT(*) FROM guest_atrium_items')[0], 0)
         self.assertEqual((db.all('PRAGMA foreign_key_check'), db.one('PRAGMA integrity_check')[0]), ([], 'ok'))
 

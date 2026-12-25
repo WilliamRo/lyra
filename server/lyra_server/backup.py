@@ -50,6 +50,7 @@ TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 
           'usage_ledger', 'price_overrides', 'billing_reconciliations', 'pool_currencies', 'pool_caps',
           'rate_cards', 'billing_adjustments', 'skills', 'skill_revisions', 'skill_reads', 'saved_guest_orgs',
           'atrium_remote_items', 'atrium_bar', 'guest_atrium_items', 'guest_atrium_state',
+          'agent_wakeups', 'agent_wakeup_audit',
           'widget_code_groups', 'widget_code_links', 'widget_code_audit',
           'widget_records', 'widget_reactions', 'widget_record_reads', 'widget_record_log', 'widget_record_heads',
           'idle_policy', 'idle_visits')

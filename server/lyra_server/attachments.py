@@ -326,6 +326,9 @@ class AttachmentMixin:
     row = self.db.one(
       'WITH resolved AS ('
       '  SELECT a.*, '
+      '    m.id AS msg_id, '
+      '    m.message_kind AS msg_kind, '
+      '    m.comment_thread_id AS msg_comment_thread_id, '
       '    m.conversation_id AS msg_cid, '
       '    COALESCE(m.conversation_id, '
       '      (SELECT wm.conversation_id FROM widget_attachments wa '
@@ -358,6 +361,12 @@ class AttachmentMixin:
       allowed = staged and self._can_chat(self.db.conn, staged[0], viewer)
     if not allowed:
       raise ApiError(403, 'attachment_forbidden', 'attachment is private')
+    if row['msg_id'] is not None and self._is_hidden_quiet_action(
+      self.db.conn,
+      {'id': row['msg_id'], 'message_kind': row['msg_kind'], 'comment_thread_id': row['msg_comment_thread_id']},
+      viewer,
+    ):
+      raise ApiError(404, 'no_attachment', 'unknown attachment')
     return row
 
   def read_attachment(self, viewer, aid, include_all=False, *, metadata_only=False):

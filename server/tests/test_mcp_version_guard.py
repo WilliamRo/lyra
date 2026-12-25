@@ -14,6 +14,7 @@ from lyra_server.mcp_tools import MCP_TOOLS  # noqa: E402
 # Newest last. Never edit an entry that has shipped: after a tool change, raise the version and add a line.
 SCHEMAS = (
   ('1.1.0', '1f742e4696cc3f63d9d470c09fe6b133e76eb00d1395ffa53c3dd120823b33d1'),
+  ('1.2.0', 'ccac0c96da6fc4a8a0d224e32561b598bb5493bb3b87b07ad985f72274f69bcc'),
 )
 
 

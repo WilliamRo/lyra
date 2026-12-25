@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 69
+SCHEMA_VERSION = 70
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -957,6 +957,9 @@ COMMIT;""")
       if v < 69:
         self._migrate_v69()
         v = 69
+      if v < 70:
+        self._migrate_v70()
+        v = 70
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1133,6 +1136,21 @@ COMMIT;""")
       'BEGIN IMMEDIATE;',
       ddl,
       "PRAGMA user_version=69; UPDATE meta SET value='69' WHERE key='schema_version'; COMMIT;",
+    ]
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      if self.conn.in_transaction:
+        self.conn.rollback()
+      raise
+
+  def _migrate_v70(self):
+    """Task #472: durable non-blocking agent wakeups and cancellation audit log. Starts empty."""
+    ddl = _schema_sql().split('-- Agent wakeups v70 begin', 1)[1].split('-- Agent wakeups v70 end', 1)[0]
+    steps = [
+      'BEGIN IMMEDIATE;',
+      ddl,
+      "PRAGMA user_version=70; UPDATE meta SET value='70' WHERE key='schema_version'; COMMIT;",
     ]
     try:
       self.conn.executescript(''.join(steps))

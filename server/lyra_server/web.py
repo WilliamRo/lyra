@@ -1154,6 +1154,38 @@ def h_watchdog_dismiss(ctx, tid):
   return ctx.app.watchdog_dismiss(ctx.principal, ctx.is_admin, int(tid))
 
 
+@route('POST', r'/api/v1/wakeups', EITHER)
+def h_wakeup_set(ctx):
+  out = ctx.app.wakeup_set(ctx.principal, ctx.body(object_status=422))
+  ctx.response_status = 200 if out.get('already_true') else 201
+  return out
+
+
+@route('GET', r'/api/v1/wakeups', EITHER)
+def h_wakeup_list(ctx):
+  q = ctx.query()
+  try:
+    conv_id = int(q['conversation_id']) if q.get('conversation_id') not in (None, '') else None
+    task_id = int(q['task_id']) if q.get('task_id') not in (None, '') else None
+  except ValueError:
+    raise ApiError(422, 'bad_wakeup', 'conversation_id and task_id must be integers') from None
+  include_all = q.get('all') in ('1', 'true', 'yes')
+  state = q.get('state') or None
+  return ctx.app.wakeup_list(
+    ctx.principal, ctx.is_admin,
+    include_all=include_all, conversation_id=conv_id, task_id=task_id, state=state,
+  )
+
+
+@route('POST', r'/api/v1/wakeups/(\d{1,19})/cancel', EITHER)
+def h_wakeup_cancel(ctx, wid):
+  wid = int(wid)
+  if wid <= 0 or wid >= 2**63:
+    raise ApiError(404, 'no_wakeup', 'unknown wakeup')
+  body = ctx.body(object_status=422)
+  return ctx.app.wakeup_cancel(ctx.principal, ctx.is_admin, wid, reason=body.get('reason'))
+
+
 @route('POST', r'/api/v1/ci/runs', PUBLIC)
 def h_ci_report(ctx):
   # Public route, own auth: only an active CI reporter token. It is not a principal credential, so it opens no other route.
@@ -3622,7 +3654,8 @@ class Handler(BaseHTTPRequestHandler):
                         h_atrium_icons_list, h_atrium_icon_upload, h_atrium_icon_rename, h_atrium_icon_delete,
                         h_records_list, h_record_create, h_records_search, h_records_export, h_record_get, h_record_edit,
                         h_record_remove, h_record_moderate, h_record_react, h_record_read,
-                        h_idle_policy, h_idle_policy_put):
+                        h_idle_policy, h_idle_policy_put,
+                        h_wakeup_set, h_wakeup_list, h_wakeup_cancel):
             self._json(ctx.response_status, out, ctx.cookie_out, cache='private, no-store')
           else:
             self._json(ctx.response_status, out, ctx.cookie_out)

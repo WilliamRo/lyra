@@ -3,6 +3,7 @@
 # =============================================================================
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -654,6 +655,30 @@ def _normalize_cli_args(a):
     if a.task is not None and a.task <= 0:
       raise ValueError('--task must be a positive integer')
     return
+  if cmd == 'wakeup':
+    if a.action == 'cancel':
+      wid = getattr(a, 'id_opt', None)
+      handle = getattr(a, 'handle_opt', None)
+      for token in getattr(a, 'tokens', None) or []:
+        text = str(token).strip()
+        if not text:
+          continue
+        if text.isdigit():
+          val = int(text)
+          if wid is not None and wid != val:
+            raise ValueError(f'conflicting wakeup IDs: {wid} and {val}')
+          wid = val
+        else:
+          if handle is not None and handle != text:
+            raise ValueError(f'conflicting handles: {handle} and {text}')
+          handle = text
+      if wid is None or wid <= 0:
+        raise ValueError('a positive wakeup ID is required')
+      a.wakeup_id = int(wid)
+      a.handle = handle
+    else:
+      a.handle = _resolve_handle_pair(getattr(a, 'pos_handle', None), getattr(a, 'handle_opt', None))
+    return
   if hasattr(a, 'pos_handle') or hasattr(a, 'handle_opt'):
     a.handle = _resolve_handle_pair(getattr(a, 'pos_handle', None), getattr(a, 'handle_opt', None))
 
@@ -952,6 +977,234 @@ def widget_command(a, access=None):
         raise ValueError('--reject-action requires ID:REASON')
       data['reject_actions'].append(dict(id=int(aid), reason=reason))
   return client.widget_state(a.message, data)
+
+
+def _parse_duration_sec(raw, field):
+  text = str(raw or '').strip().lower()
+  if not text:
+    raise ValueError(f'{field} cannot be empty')
+  if text.isdigit():
+    val = int(text)
+    if val <= 0:
+      raise ValueError(f'{field} must be positive')
+    return val
+  units = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
+  total = 0
+  pos = 0
+  for match in re.finditer(r'(\d+)([smhd])', text):
+    if match.start() != pos:
+      raise ValueError(f'invalid duration for {field}: {raw!r} (use e.g. 45m, 2h, 1h30m, 1d)')
+    total += int(match.group(1)) * units[match.group(2)]
+    pos = match.end()
+  if pos != len(text) or total <= 0:
+    raise ValueError(f'invalid duration for {field}: {raw!r} (use e.g. 45m, 2h, 1h30m, 1d)')
+  return total
+
+
+def _fmt_tz_offset(dt):
+  offset = dt.utcoffset()
+  if offset is None:
+    return 'UTC'
+  mins = int(offset.total_seconds() // 60)
+  if mins == 0:
+    return 'UTC'
+  sign = '+' if mins >= 0 else '-'
+  mins = abs(mins)
+  hh, mm = divmod(mins, 60)
+  return f'UTC{sign}{hh}' if mm == 0 else f'UTC{sign}{hh}:{mm:02d}'
+
+
+def _parse_wakeup_at(raw, now_dt=None):
+  """Parse HH:MM[:SS] (rolling to tomorrow if already passed) or ISO-8601 into (dt, rolled_tomorrow)."""
+  text = str(raw or '').strip()
+  if not text:
+    raise ValueError('--at cannot be empty')
+  local_now = now_dt if now_dt is not None else datetime.now().astimezone()
+  clock_m = re.fullmatch(r'(\d{1,2}):(\d{2})(?::(\d{2}))?', text)
+  if clock_m:
+    hh, mm, ss = int(clock_m.group(1)), int(clock_m.group(2)), int(clock_m.group(3) or 0)
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+      raise ValueError(f'invalid clock time for --at: {raw!r}')
+    target = local_now.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+    rolled = False
+    if target <= local_now:
+      target = target + timedelta(days=1)
+      rolled = True
+    return target, rolled
+  iso = text[:-1] + '+00:00' if text.endswith(('Z', 'z')) else text
+  try:
+    dt = datetime.fromisoformat(iso)
+  except ValueError as exc:
+    raise ValueError(f'invalid --at time: {raw!r} (use HH:MM or ISO-8601 like 2026-12-25T09:00+08:00)') from exc
+  if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=local_now.tzinfo)
+  return dt, False
+
+
+def _fmt_wakeup_when(ts, *, local_tz=None, now_dt=None):
+  tz = local_tz if local_tz is not None else (now_dt.tzinfo if now_dt is not None else datetime.now().astimezone().tzinfo)
+  dt = datetime.fromtimestamp(float(ts), tz=tz)
+  ref = now_dt if now_dt is not None else datetime.now(tz=tz)
+  tz_label = _fmt_tz_offset(dt)
+  if dt.date() == ref.date():
+    return f'{dt.strftime("%H:%M")} ({tz_label})'
+  return f'{dt.strftime("%Y-%m-%d %H:%M")} ({tz_label})'
+
+
+def wakeup_commands(sub):
+  root = sub.add_parser('wakeup', help='schedule, list, or cancel durable non-blocking agent wakeups')
+  wsub = root.add_subparsers(dest='action', required=True)
+
+  ws = wsub.add_parser('set', help='schedule a wakeup in a conversation and end your turn')
+  ws.add_argument('pos_handle', nargs='?', metavar='handle')
+  _add_handle_option(ws)
+  ws.add_argument('--conversation', '--conversation-id', type=int, required=True, help='conversation ID (required)')
+  ws.add_argument('--in', dest='in_dur', help='relative wait (e.g. 45m, 2h, 1d; range 1m to 7d)')
+  ws.add_argument('--at', dest='at_time', help='clock time HH:MM (rolls to tomorrow if passed) or ISO-8601')
+  ws.add_argument('--task', dest='target_task', type=int, help='watch task ID')
+  ws.add_argument('--when', choices=('closed', 'shipped', 'review', 'unblocked'), help='task condition (with --task)')
+  ws.add_argument('--after-history', type=int, help='only match release milestones with id > N (with --when shipped)')
+  ws.add_argument('--ci', dest='ci_branch', help='watch Fast CI runs on this git branch')
+  ws.add_argument('--commit', dest='ci_commit', help='commit SHA prefix (7..40 hex chars, required with --ci)')
+  ws.add_argument('--after-run', type=int, help='wait for a CI run with id > N (re-runs)')
+  ws.add_argument('--project', dest='ci_project', type=int, help='project ID for --ci (auto-inferred in project/task chats)')
+  ws.add_argument('--timeout', help='deadline for --task or --ci wakeups (default 2h, max 7d)')
+  note_g = ws.add_mutually_exclusive_group()
+  note_g.add_argument('--note', help='private note delivered only when you claim the wakeup (<= 500 chars)')
+  note_g.add_argument('--stdin', action='store_true', help='read private note from stdin')
+  ws.add_argument('--key', help='optional custom dedupe key to keep multiple wakeups in the same chat')
+  ws.add_argument('--json', action='store_true', help='print raw JSON response')
+
+  wl = wsub.add_parser('list', help='list open and recent wakeups (Consuls may pass --all)')
+  wl.add_argument('pos_handle', nargs='?', metavar='handle')
+  _add_handle_option(wl)
+  wl.add_argument('--all', action='store_true', help='list all agents wakeups (Consul only)')
+  wl.add_argument('--conversation', '--conversation-id', type=int, help='filter by conversation ID')
+  wl.add_argument('--task', type=int, help='filter by task ID')
+  wl.add_argument('--state', choices=('armed', 'fired', 'obsolete', 'cancelled', 'failed'))
+  wl.add_argument('--json', action='store_true', help='print raw JSON response')
+
+  wc = wsub.add_parser('cancel', help='cancel an armed or unclaimed fired wakeup')
+  wc.add_argument('tokens', nargs='*', metavar='[handle] wakeup_id')
+  _add_handle_option(wc)
+  wc.add_argument('--id', dest='id_opt', type=int, help='wakeup ID')
+  wc.add_argument('--reason', help='optional cancellation reason')
+  wc.add_argument('--json', action='store_true', help='print raw JSON response')
+
+
+def wakeup_command(a):
+  client = _client(_resolve(a.handle))
+  if a.action == 'list':
+    res = client.wakeup_list(include_all=a.all, conversation_id=a.conversation, task_id=a.task, state=a.state)
+    if a.json:
+      out(res)
+      return
+    items = res.get('wakeups') or []
+    if not items:
+      print('No wakeups.')
+      return
+    now_dt = datetime.now().astimezone()
+    for w in items:
+      who = (w.get('principal') or {}).get('handle') or f"#{w.get('principal_id')}"
+      if w['kind'] == 'time':
+        what = 'timer'
+      elif w['kind'] == 'task':
+        what = f"task #{w['target_task_id']} {w['target_when']}"
+      else:
+        what = f"CI {w['ci_branch']} @ {(w.get('ci_commit') or '')[:7]}"
+      due = _fmt_wakeup_when(w['due_at'], now_dt=now_dt)
+      extra = f" ({w['reason']})" if w.get('reason') else ''
+      print(f"#{w['id']} [{w['state']}] @{who} conv #{w['conversation_id']} {what} due {due}{extra}")
+    return
+
+  if a.action == 'cancel':
+    res = client.wakeup_cancel(a.wakeup_id, reason=a.reason)
+    if a.json:
+      out(res)
+      return
+    w = res.get('wakeup') or {}
+    print(f"Wakeup {w.get('id', a.wakeup_id)} cancelled.")
+    return
+
+  # action == 'set'
+  modes = sum(bool(x) for x in (a.in_dur is not None, a.at_time is not None,
+                                a.target_task is not None, a.ci_branch is not None))
+  if modes != 1:
+    raise ValueError('specify exactly one trigger: --in, --at, --task ... --when ..., or --ci ... --commit ...')
+
+  payload = {'conversation_id': _require_positive_int(a.conversation, '--conversation')}
+  note = sys.stdin.read() if a.stdin else a.note
+  if note is not None:
+    payload['note'] = note
+  if a.key is not None:
+    payload['key'] = a.key
+
+  now_dt = datetime.now().astimezone()
+  rolled_tomorrow = False
+  display_tz = now_dt.tzinfo
+
+  if a.in_dur is not None:
+    if a.timeout is not None:
+      raise ValueError('--timeout cannot be combined with --in')
+    payload['kind'] = 'time'
+    payload['delay_sec'] = _parse_duration_sec(a.in_dur, '--in')
+  elif a.at_time is not None:
+    if a.timeout is not None:
+      raise ValueError('--timeout cannot be combined with --at')
+    target_dt, rolled_tomorrow = _parse_wakeup_at(a.at_time, now_dt=now_dt)
+    display_tz = target_dt.tzinfo
+    payload['kind'] = 'time'
+    payload['at'] = target_dt.isoformat()
+  elif a.target_task is not None:
+    if not a.when:
+      raise ValueError('--task requires --when closed|shipped|review|unblocked')
+    payload['kind'] = 'task'
+    payload['target_task_id'] = _require_positive_int(a.target_task, '--task')
+    payload['when'] = a.when
+    if a.after_history is not None:
+      if a.after_history < 0:
+        raise ValueError('--after-history must be non-negative')
+      payload['after_history_id'] = a.after_history
+    if a.timeout is not None:
+      payload['timeout_sec'] = _parse_duration_sec(a.timeout, '--timeout')
+  else:
+    if not a.ci_commit:
+      raise ValueError('--ci requires --commit SHA (at least 7 hex characters)')
+    payload['kind'] = 'ci'
+    payload['ci_branch'] = a.ci_branch
+    payload['ci_commit'] = a.ci_commit
+    if a.after_run is not None:
+      if a.after_run < 0:
+        raise ValueError('--after-run must be non-negative')
+      payload['ci_after_run_id'] = a.after_run
+    if a.ci_project is not None:
+      payload['ci_project_id'] = _require_positive_int(a.ci_project, '--project')
+    if a.timeout is not None:
+      payload['timeout_sec'] = _parse_duration_sec(a.timeout, '--timeout')
+
+  res = client.wakeup_set(payload)
+  if a.json:
+    out(res)
+    return
+  if res.get('already_true'):
+    print(res.get('message') or 'Already finished. Carry on.')
+    return
+  w = res['wakeup']
+  due_text = _fmt_wakeup_when(w['due_at'], local_tz=display_tz, now_dt=now_dt)
+  if w['kind'] == 'time':
+    tmrw = ' (tomorrow)' if rolled_tomorrow else ''
+    msg = f"Wakeup {w['id']} set. Fires at {due_text}{tmrw}."
+  elif w['kind'] == 'ci':
+    msg = f"Wakeup {w['id']} set. Fires when CI finishes, at the latest {due_text}."
+  else:
+    msg = f"Wakeup {w['id']} set. Fires when Task #{w['target_task_id']} is {w['target_when']}, at the latest {due_text}."
+  if res.get('replaced'):
+    msg += f" Replaced wakeup {res['replaced']['id']}."
+  latest_shipped = res.get('latest_shipped')
+  if w['kind'] == 'task' and w['target_when'] == 'shipped' and isinstance(latest_shipped, dict):
+    msg += f" Latest shipped milestone: #{latest_shipped['history_id']} ({latest_shipped['summary']})."
+  msg += ' Now end your turn.'
+  print(msg)
 
 
 def record_commands(sub):
@@ -1452,6 +1705,8 @@ def main(argv=None):
   ci.add_argument('pos_handle', nargs='?', metavar='handle')
   ci.add_argument('--handle', dest='handle_opt', help='linked identity (defaults to this session)')
 
+  wakeup_commands(sub)
+
   sub.add_parser('hook', help='Claude Code hook entry (reads hook JSON on stdin)')
 
   e = sub.add_parser('echo-agent', help='scripted queue-only agent for tests')
@@ -1463,7 +1718,7 @@ def main(argv=None):
 
   a, extras = p.parse_known_args(argv)
   if extras:
-    if a.cmd in ('task-get', 'task-close', 'task-timeline') and not any(str(x).startswith('-') for x in extras):
+    if (a.cmd in ('task-get', 'task-close', 'task-timeline') or (a.cmd == 'wakeup' and a.action == 'cancel')) and not any(str(x).startswith('-') for x in extras):
       a.tokens = list(getattr(a, 'tokens', None) or []) + list(extras)
     else:
       p.error('unrecognized arguments: ' + ' '.join(extras))
@@ -1591,6 +1846,8 @@ def main(argv=None):
         out(data)
       else:
         print(ci_summary(data, checks=a.checks))
+    elif a.cmd == 'wakeup':
+      wakeup_command(a)
     elif a.cmd == 'task-get':
       out(_task_get(_client(_resolve(a.handle)), a.task_id, with_timeline=a.with_timeline))
     elif a.cmd == 'task-close':

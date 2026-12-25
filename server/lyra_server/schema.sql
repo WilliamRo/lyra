@@ -2007,3 +2007,62 @@ BEGIN
   DELETE FROM guest_atrium_items WHERE widget_message_id = NEW.id;
 END;
 -- Guest Atrium v69 end
+
+-- Agent wakeups v70 begin
+-- Task #472: durable non-blocking wakeups armed by an agent in a chat, plus an audit log for Owner/Consul
+-- cancellations of another agent's wakeup. Terminal wakeup rows are pruned after 30 days; sent messages stay.
+CREATE TABLE IF NOT EXISTS agent_wakeups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('time', 'task', 'ci')),
+  target_task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+  target_when TEXT CHECK (target_when IS NULL OR target_when IN ('closed', 'shipped', 'review', 'unblocked')),
+  since_history_id INTEGER,
+  ci_project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+  ci_branch TEXT,
+  ci_commit TEXT,
+  ci_after_run_id INTEGER,
+  due_at REAL NOT NULL,
+  note TEXT NOT NULL DEFAULT '' CHECK (length(note) <= 500),
+  dedupe_key TEXT NOT NULL CHECK (length(dedupe_key) BETWEEN 1 AND 128),
+  set_worker_id INTEGER REFERENCES principals(id) ON DELETE SET NULL,
+  set_task_closed INTEGER NOT NULL DEFAULT 0 CHECK (set_task_closed IN (0, 1)),
+  set_authority TEXT NOT NULL DEFAULT 'agent' CHECK (set_authority IN ('agent', 'system')),
+  set_message_id INTEGER,
+  state TEXT NOT NULL DEFAULT 'armed' CHECK (state IN ('armed', 'fired', 'obsolete', 'cancelled', 'failed')),
+  reason TEXT,
+  trigger_outcome TEXT,
+  trigger_detail TEXT,
+  message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  next_try_at REAL,
+  cancelled_by INTEGER REFERENCES principals(id) ON DELETE SET NULL,
+  created_at REAL NOT NULL,
+  fired_at REAL,
+  finished_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_wakeups_armed_dedupe
+  ON agent_wakeups(principal_id, conversation_id, dedupe_key) WHERE state = 'armed';
+CREATE INDEX IF NOT EXISTS ix_agent_wakeups_state_due
+  ON agent_wakeups(state, due_at, id);
+CREATE INDEX IF NOT EXISTS ix_agent_wakeups_message
+  ON agent_wakeups(message_id) WHERE message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_agent_wakeups_principal_created
+  ON agent_wakeups(principal_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS ix_agent_wakeups_conv_state_due
+  ON agent_wakeups(conversation_id, state, due_at);
+
+CREATE TABLE IF NOT EXISTS agent_wakeup_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  wakeup_id INTEGER NOT NULL,
+  target_principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  actor_principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  action TEXT NOT NULL CHECK (action IN ('cancel')),
+  reason TEXT,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_agent_wakeup_audit_created
+  ON agent_wakeup_audit(created_at DESC, id DESC);
+-- Agent wakeups v70 end

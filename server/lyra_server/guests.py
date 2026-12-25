@@ -784,6 +784,21 @@ class GuestsMixin(GuestTokensMixin):
               and audience_allows(payload.get('audience'), guest))
     if kind == 'widget' and 'records_rev' in payload:
       return False                                 # Guests have no access to widget records, not even to their activity
+    if kind == 'message' and payload.get('wakeup'):
+      return False                                 # Guests never see internal agent wakeup pills or events
+    if kind in ('reaction', 'pin') and payload.get('message_id') is not None:
+      mid = payload.get('message_id')
+      if self.db.one(
+        "SELECT 1 FROM message_compact_meta cm WHERE cm.compact_kind='wakeup' AND ("
+        'cm.message_id=? OR cm.message_id=(SELECT ct.parent_message_id FROM messages m '
+        'JOIN comment_threads ct ON ct.id=m.comment_thread_id WHERE m.id=?))',
+        (mid, mid),
+      ):
+        return False
+    if kind == 'comment' and payload.get('parent_message_id') is not None:
+      if self.db.one("SELECT 1 FROM message_compact_meta WHERE message_id=? AND compact_kind='wakeup'",
+                     (payload.get('parent_message_id'),)):
+        return False
     if kind in ('message', 'reaction', 'conversation', 'comment', 'pin', 'widget', 'widget_action', 'widget_chat',
                 'widget_lease'):
       return guest_conv_allowed(self.db.conn, guest['id'], payload.get('conversation_id'))

@@ -940,10 +940,10 @@ class McpPhase1Tests(unittest.TestCase):
       'read_attachment', 'upload_attachment', 'update_avatar',
       'widget_send', 'widget_state', 'widget_collaborators', 'widget_bot', 'widget_audit', 'widget_action', 'widget_reject', 'widget_chat_list', 'widget_chat_send',
       'widget_rename', 'widget_list', 'widget_search', 'widget_code',
-      'atrium', 'widget_records',
+      'atrium', 'widget_records', 'wakeup',
     }
-    self.assertEqual(len(expected_tools), 63)
-    self.assertEqual(len(d_tl['result']['tools']), 63)
+    self.assertEqual(len(expected_tools), 64)
+    self.assertEqual(len(d_tl['result']['tools']), 64)
     self.assertEqual(set(tools_by_name), expected_tools)
     for tname, tdef in tools_by_name.items():
       self.assertIs(tdef['inputSchema']['additionalProperties'], False, tname)
@@ -1619,7 +1619,7 @@ class McpPhase1Tests(unittest.TestCase):
   def test_v28_to_v29_migration_and_backup_allowlist(self):
     for tbl in ('oauth_clients', 'oauth_pending_authorizations', 'oauth_auth_codes', 'oauth_refresh_tokens'):
       self.assertIn(tbl, backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 69)
+    self.assertEqual(SCHEMA_VERSION, 70)
 
     data_dir = Path(tmpdir())
     self.addCleanup(shutil.rmtree, data_dir, True)

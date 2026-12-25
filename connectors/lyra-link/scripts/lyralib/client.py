@@ -1254,3 +1254,28 @@ class Client:
     icon_id = _require_int64(icon_id, 'icon_id', minimum=1)
     path = f'/api/v1/atrium/icons/{icon_id}' + ('?force=1' if force else '')
     return self.request('DELETE', path, retries=0)
+
+  # --- Durable agent wakeups (v70+) ----------------------------------------
+
+  def wakeup_set(self, payload):
+    if not isinstance(payload, dict):
+      raise ValueError('wakeup payload must be a dict')
+    return self.request('POST', '/api/v1/wakeups', payload, retries=0)
+
+  def wakeup_list(self, *, include_all=False, conversation_id=None, task_id=None, state=None):
+    params = {}
+    if include_all:
+      params['all'] = '1'
+    if conversation_id is not None:
+      params['conversation_id'] = _require_int64(conversation_id, 'conversation_id', minimum=1)
+    if task_id is not None:
+      params['task_id'] = _require_int64(task_id, 'task_id', minimum=1)
+    if state is not None:
+      params['state'] = state
+    path = '/api/v1/wakeups' + (('?' + urlencode(params)) if params else '')
+    return self.request('GET', path)
+
+  def wakeup_cancel(self, wakeup_id, *, reason=None):
+    wakeup_id = _require_int64(wakeup_id, 'wakeup_id', minimum=1)
+    payload = {'reason': reason} if reason is not None else {}
+    return self.request('POST', f'/api/v1/wakeups/{wakeup_id}/cancel', payload, retries=0)

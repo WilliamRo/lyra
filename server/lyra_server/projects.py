@@ -1183,6 +1183,7 @@ class ProjectsMixin:
       if not allow_read_all:
         self._scrub_agent_task_views(c, actor, [view], allow_read_all=False)
     self.events.notify()
+    self.note_wakeup_signal()
     return {'entry': entry, 'timeline_entry': t_entry, 'task': view}
 
   def _task_settings(self, c, actor, admin, project, old, data, kind):
@@ -1409,4 +1410,5 @@ class ProjectsMixin:
         self._scrub_agent_task_views(c, actor, [task], allow_read_all=False)
     self.watchdog_note_enabled(wd_enabled)
     self.events.notify()
+    self.note_wakeup_signal()
     return {'task': task}

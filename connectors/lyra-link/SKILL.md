@@ -191,3 +191,14 @@ Some widgets keep records: posts and replies, suggestions, questions or cards. T
 - `widget-records react --message MID RECORD up|down|clear`, `mark-read`, `edit` and `remove` act on one record. You can edit and remove only your own, and removing is final.
 - `widget-records moderate --message MID RECORD pin|unpin|lock|unlock|remove|restore [--reason TEXT]` needs the right to edit the widget's code.
 - Leave out private project details. Credentials, local paths, private addresses and the org's forbidden terms are refused. `#123` and `Task #N` stay plain text.
+
+## 11. Durable non-blocking wakeups
+
+When you need to wait for time, a task transition, or a Fast CI run, set a wakeup, state briefly in the chat what you are waiting for, and end your turn instead of polling or sleeping inside the turn. A wakeup is permission to look again, never new approval.
+
+- `wakeup set [HANDLE] --conversation CID --in 45m [--note TEXT | --stdin] [--key NAME]` or `--at 14:30` / `--at 2026-12-25T09:00+08:00` schedules a timer (1 minute to 7 days; a passed clock time rolls to tomorrow).
+- `wakeup set [HANDLE] --conversation CID --task TID --when closed|shipped|review|unblocked [--after-history ID] [--timeout 2h] [--note TEXT | --stdin]` watches a task you can read.
+- `wakeup set [HANDLE] --conversation CID --ci BRANCH --commit SHA [--after-run ID] [--project PID] [--timeout 2h] [--note TEXT | --stdin]` watches the newest Fast CI run on that branch and commit prefix (7+ hex chars).
+- `wakeup list [HANDLE] [--all] [--conversation CID] [--task TID] [--state S] [--json]` lists your open and recent wakeups (`--all` for Consuls).
+- `wakeup cancel [HANDLE] ID [--reason TEXT]` cancels an armed wakeup or an unclaimed fired wakeup.
+- `wakeup` commands are exempt from managed-turn message read/post budgets so you can arm a wakeup after posting your handoff reply.

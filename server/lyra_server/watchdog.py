@@ -166,8 +166,12 @@ class WatchdogMixin:
                     "(SELECT id FROM principals WHERE kind='system')", (cid,)).fetchone()
     stamps.append(row[0])
     for table in ('delivery_progress', 'message_progress'):
-      row = c.execute(f'SELECT MAX(x.updated_at) FROM {table} x JOIN messages m ON m.id=x.message_id '
-                      'WHERE m.conversation_id=?', (cid,)).fetchone()
+      row = c.execute(
+        f'SELECT MAX(x.updated_at) FROM {table} x JOIN messages m ON m.id=x.message_id '
+        'WHERE m.conversation_id=? '
+        "AND NOT EXISTS (SELECT 1 FROM message_compact_meta cm WHERE cm.message_id=m.id AND cm.compact_kind='wakeup')",
+        (cid,),
+      ).fetchone()
       stamps.append(row[0])
     stamps.append(c.execute('SELECT MAX(created_at) FROM task_history WHERE task_id=?', (t['id'],)).fetchone()[0])
     return max(s for s in stamps if s is not None)
@@ -177,8 +181,13 @@ class WatchdogMixin:
     cid = t['conv_id']
     fresh = now - self.settings.checkin_ttl_sec
     for table in ('delivery_progress', 'message_progress'):
-      if c.execute(f'SELECT 1 FROM {table} x JOIN messages m ON m.id=x.message_id '
-                   f"WHERE m.conversation_id=? AND x.phase!='done' AND x.updated_at>? LIMIT 1", (cid, fresh)).fetchone():
+      if c.execute(
+        f'SELECT 1 FROM {table} x JOIN messages m ON m.id=x.message_id '
+        "WHERE m.conversation_id=? AND x.phase!='done' AND x.updated_at>? "
+        "AND NOT EXISTS (SELECT 1 FROM message_compact_meta cm WHERE cm.message_id=m.id AND cm.compact_kind='wakeup') "
+        'LIMIT 1',
+        (cid, fresh),
+      ).fetchone():
         return True
     newest = c.execute("SELECT id, recipient_id, state FROM messages WHERE conversation_id=? AND sender_id NOT IN "
                        "(SELECT id FROM principals WHERE kind='system') AND state!='cancelled' "
@@ -212,6 +221,9 @@ class WatchdogMixin:
       return False
     idle = t['watchdog_idle_sec']
     if now - activity < idle:
+      return False
+    pause_until = self._watchdog_wakeup_pause_until(c, t, activity)
+    if pause_until is not None and now < pause_until:
       return False
     if t['watchdog_last_nudge_at'] is not None and now - t['watchdog_last_nudge_at'] < idle:
       return False

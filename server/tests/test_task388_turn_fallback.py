@@ -125,7 +125,7 @@ def _relay_offer(relay_ip=RELAY_IP_V4, port=61005, *, raddr=None, rport='0',
 
 class TurnConfigAndCoturnTemplateTests(unittest.TestCase):
   def test_schema_version_unchanged_at_57(self):
-    self.assertEqual(SCHEMA_VERSION, 69)
+    self.assertEqual(SCHEMA_VERSION, 70)
 
   def test_partial_turn_config_fails_closed_and_secrets_never_echoed(self):
     base_kw = dict(data_dir=tempfile.mkdtemp(), bind='127.0.0.1', port=8740)

@@ -43,6 +43,7 @@ from .memory import MemoryMixin
 from .skills import SkillsMixin
 from .security import LoginThrottle
 from .watchdog import WatchdogMixin
+from .wakeups import WakeupsMixin
 from .work_inspector import WorkInspectorMixin
 
 
@@ -63,7 +64,7 @@ def _file_sizes(paths):
 
 
 class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, FederationMixin, QuestionsMixin, MemoryMixin, SkillsMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, BreakInMixin, AtriumMixin, AtriumBarMixin, WidgetAudioMixin, WidgetsMixin, WidgetSharingMixin, WidgetRecordsMixin, IdlePolicyMixin, MessagingMixin, LargeFilesMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, CiMixin, BillingMixin):
+           RegistryMixin, BreakInMixin, AtriumMixin, AtriumBarMixin, WidgetAudioMixin, WidgetsMixin, WidgetSharingMixin, WidgetRecordsMixin, IdlePolicyMixin, MessagingMixin, LargeFilesMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, WakeupsMixin, CiMixin, BillingMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):
@@ -89,6 +90,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     self._init_mcp_events()
     self._init_federation()
     self._init_watchdog()
+    self._init_wakeups()
     self._sync_servers_file()
     self._started_at = self.now()
     self._stop = threading.Event()
@@ -116,6 +118,10 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       self.sweep_watchdog()                       # one flag test and nothing else while no task has a watchdog on
     except Exception:  # noqa: BLE001 - the stall watchdog must never stop the sweeper
       log.exception('watchdog sweep failed')
+    try:
+      self.sweep_wakeups()                        # zero SQL when nothing is armed or due/dirty
+    except Exception:  # noqa: BLE001 - wakeups must never stop the sweeper
+      log.exception('wakeup sweep failed')
     try:
       self.sweep_widget_bots()
     except Exception:  # noqa: BLE001 - widget bot sweep must never stop the sweeper
@@ -170,6 +176,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       self.sweep_widget_uploads(c, now)
       self.sweep_oauth(c, now)
       self.sweep_mcp_events(c, now)
+      self.prune_wakeups(c, now)
     if not self._stop.is_set():
       self.sweep_uploads(now)
     out['more'] = out['events_pruned'] >= batch_limit or out['progress_cleared'] >= batch_limit

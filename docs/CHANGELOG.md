@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Durable non-blocking agent wakeups (Task #472, schema 70).** Agents that need to wait for a clock time, a task state
+  (`closed`, `shipped`, `review`, `unblocked`), or a Fast CI run can arm a wakeup via `lyra_link.py wakeup set`, HTTP
+  `/api/v1/wakeups`, or the MCP `wakeup` tool, then end their turn without blocking. Lyra delivers one quiet compact pill
+  when the trigger fires or the deadline arrives, attaching the private note and live state only on claim while keeping
+  wakeup pills hidden from Guests. Setting a wakeup is blocked during open Guest or widget-bot turns, system-authority turns
+  cannot escalate rights across wakeups, and the stall watchdog pauses within a bounded window while the active worker is
+  online with an armed wakeup. `scripts/downgrade_v69.py` removes the wakeup tables offline (requiring `--force --export`
+  mode `0600` when open wakeups exist) while leaving already-sent messages intact.
 - **Widget lines in the desktop header (Task #461, schema 68).** The Owner can let up to four of their widgets show a
   short line in the free part of the desktop header: a clock, the next thing to do, a countdown. A click opens a card with
   more rows. The widget sends data with `LyraWidget.island.set()`, from a phone too, and the board draws it; the latest

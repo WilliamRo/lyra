@@ -345,9 +345,14 @@ class CommentsMixin:
       by_parent.setdefault(view['parent_message_id'], []).append(view)
     return by_parent
 
-  def unread_comments_map(self, c, viewer_id, conv_ids):
+  def unread_comments_map(self, c, viewer_id, conv_ids, *, is_guest=False):
     if not viewer_id or not conv_ids:
       return {}
+    guest_filter = (
+      "AND NOT EXISTS (SELECT 1 FROM message_compact_meta cm_w "
+      "WHERE cm_w.message_id=ct.parent_message_id AND cm_w.compact_kind='wakeup') "
+      if is_guest else ''
+    )
     rows = self._batched(
       'SELECT m.conversation_id, m.comment_thread_id, ct.parent_message_id, '
       'EXISTS (SELECT 1 FROM message_mentions mm WHERE mm.message_id=m.id AND mm.principal_id=?) AS mentioned '
@@ -358,6 +363,7 @@ class CommentsMixin:
       'JOIN comment_threads ct ON ct.id = m.comment_thread_id '
       'WHERE cv.id IN ({marks}) '
       'AND ct.dismissed_at IS NULL '
+      + guest_filter +
       'AND m.sender_id != ? '
       'ORDER BY m.id ASC',
       conv_ids, head=(viewer_id, viewer_id), tail=(viewer_id,), c=c,
@@ -641,6 +647,8 @@ class CommentsMixin:
       if source:
         self._guest_api_scope(c, actor, conv, write=True)
       self._require_comment_conv(c, actor, conv, write=True, reply_tid=tid)
+      if self._hidden_quiet_ids(c, actor, [thread_row['parent_message_id']]):
+        raise guest_not_found() if source else ApiError(404, 'no_comment_thread', 'unknown comment thread')
       parent_msg = c.execute('SELECT * FROM messages WHERE id=?',
                              (thread_row['parent_message_id'],)).fetchone()
       if raw_reply is not None:
@@ -694,6 +702,8 @@ class CommentsMixin:
       if guest_api:
         self._guest_api_scope(c, actor, conv, write=True)
       self._require_comment_conv(c, actor, conv, write=True)
+      if self._hidden_quiet_ids(c, actor, [row['parent_message_id']]):
+        raise guest_not_found() if guest_api else ApiError(404, 'no_comment_thread', 'unknown comment thread')
       if actor['kind'] != 'owner' and actor['id'] != row['created_by']:
         raise ApiError(403, 'forbidden', 'only the creator or Owner can change the highlight')
       if row['highlight_color'] != color:
@@ -724,6 +734,8 @@ class CommentsMixin:
       if source:
         self._guest_api_scope(c, actor, conv, write=True)
       self._require_comment_conv(c, actor, conv, write=True)
+      if self._hidden_quiet_ids(c, actor, [thread_row['parent_message_id']]):
+        raise guest_not_found() if source else ApiError(404, 'no_comment_thread', 'unknown comment thread')
       if actor['kind'] == 'guest' and thread_row['created_by'] != actor['id']:
         raise ApiError(403, 'forbidden', 'guests may only dismiss or reopen comment threads they created')
 

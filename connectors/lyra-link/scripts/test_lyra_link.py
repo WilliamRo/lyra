@@ -4359,6 +4359,94 @@ class TaskCliPolishTests(Base):
     self.assertIn('FAILED    server suite  345 ms - FAIL: test_x', verbose)
     self.assertEqual(lyra_link.ci_summary({'latest': [], 'runs': []}, checks=True), 'No CI runs.')
 
+  def test_wakeup_cli_set_list_cancel_at_rollover_and_turnstate_exemption(self):
+    from datetime import datetime, timezone, timedelta
+    tz8 = timezone(timedelta(hours=8))
+    now_dt = datetime(2026, 12, 25, 15, 0, 0, tzinfo=tz8)
+    # 1. --at clock rollover: 14:30 has already passed at 15:00 -> tomorrow 2026-12-26T14:30:00+08:00.
+    dt_tmrw, rolled = lyra_link._parse_wakeup_at('14:30', now_dt=now_dt)
+    self.assertTrue(rolled)
+    self.assertEqual(dt_tmrw.strftime('%Y-%m-%d %H:%M'), '2026-12-26 14:30')
+    dt_today, rolled2 = lyra_link._parse_wakeup_at('16:30', now_dt=now_dt)
+    self.assertFalse(rolled2)
+    self.assertEqual(dt_today.strftime('%Y-%m-%d %H:%M'), '2026-12-25 16:30')
+
+    # 2. Duration parsing.
+    self.assertEqual(lyra_link._parse_duration_sec('45m', '--in'), 2700)
+    self.assertEqual(lyra_link._parse_duration_sec('1h30m', '--timeout'), 5400)
+    self.assertEqual(lyra_link._parse_duration_sec('2d', '--in'), 172800)
+
+    # 3. Full CLI set / list / cancel + managed-turn exemption (wakeup is NOT in TURN_READS or TURN_POSTS).
+    self.assertNotIn('wakeup', lyra_link.TURN_READS)
+    self.assertNotIn('wakeup', lyra_link.TURN_POSTS)
+
+    calls = []
+    class FakeClient:
+      def wakeup_set(self, payload):
+        calls.append(('set', payload))
+        if payload.get('ci_branch') == 'already/done':
+          return {'already_true': True, 'message': 'Already finished: passed. Carry on.'}
+        return {
+          'already_true': False,
+          'wakeup': {
+            'id': 31, 'kind': payload['kind'], 'conversation_id': payload['conversation_id'],
+            'target_task_id': payload.get('target_task_id'), 'target_when': payload.get('when'),
+            'ci_branch': payload.get('ci_branch'), 'ci_commit': payload.get('ci_commit'),
+            'due_at': datetime(2026, 12, 25, 16, 30, 0, tzinfo=tz8).timestamp(),
+            'state': 'armed',
+          },
+          'latest_shipped': {'history_id': 99, 'summary': 'Part 1 live'} if payload.get('when') == 'shipped' else None,
+        }
+      def wakeup_list(self, **kw):
+        calls.append(('list', kw))
+        return {'wakeups': [{'id': 31, 'state': 'armed', 'principal': {'handle': 'deni'}, 'conversation_id': 745,
+                             'kind': 'ci', 'ci_branch': 'train/472-1', 'ci_commit': '1a2b3c4',
+                             'due_at': datetime(2026, 12, 25, 16, 30, 0, tzinfo=tz8).timestamp()}]}
+      def wakeup_cancel(self, wid, *, reason=None):
+        calls.append(('cancel', wid, reason))
+        return {'wakeup': {'id': wid, 'state': 'cancelled'}}
+
+    with patch.object(lyra_link, '_client', return_value=FakeClient()), \
+         patch.object(lyra_link, '_resolve', side_effect=lambda h: h or 'deni'):
+      buf = io.StringIO()
+      with contextlib.redirect_stdout(buf):
+        rc = lyra_link.main(['wakeup', 'set', 'deni', '--conversation', '745',
+                             '--ci', 'train/472-1', '--commit', '1a2b3c4', '--note', 'Clear release'])
+      self.assertEqual(rc, 0)
+      self.assertIn('Wakeup 31 set. Fires when CI finishes, at the latest', buf.getvalue())
+      self.assertIn('Now end your turn.', buf.getvalue())
+      self.assertEqual(calls[-1][1]['ci_branch'], 'train/472-1')
+
+      buf = io.StringIO()
+      with contextlib.redirect_stdout(buf):
+        rc = lyra_link.main(['wakeup', 'set', 'deni', '--conversation', '745',
+                             '--task', '465', '--when', 'shipped', '--after-history', '90', '--timeout', '6h'])
+      self.assertEqual(rc, 0)
+      self.assertIn('Latest shipped milestone: #99 (Part 1 live).', buf.getvalue())
+      self.assertEqual(calls[-1][1]['after_history_id'], 90)
+      self.assertEqual(calls[-1][1]['timeout_sec'], 21600)
+
+      buf = io.StringIO()
+      with contextlib.redirect_stdout(buf):
+        rc = lyra_link.main(['wakeup', 'set', 'deni', '--conversation', '745',
+                             '--ci', 'already/done', '--commit', '1a2b3c4'])
+      self.assertEqual(rc, 0)
+      self.assertEqual(buf.getvalue().strip(), 'Already finished: passed. Carry on.')
+
+      buf = io.StringIO()
+      with contextlib.redirect_stdout(buf):
+        rc = lyra_link.main(['wakeup', 'list', 'deni', '--all'])
+      self.assertEqual(rc, 0)
+      self.assertIn('#31 [armed] @deni conv #745', buf.getvalue())
+      self.assertTrue(calls[-1][1]['include_all'])
+
+      buf = io.StringIO()
+      with contextlib.redirect_stdout(buf):
+        rc = lyra_link.main(['wakeup', 'cancel', 'deni', '31', '--reason', 'done'])
+      self.assertEqual(rc, 0)
+      self.assertIn('Wakeup 31 cancelled.', buf.getvalue())
+      self.assertEqual(calls[-1], ('cancel', 31, 'done'))
+
 
 
 if __name__ == '__main__':

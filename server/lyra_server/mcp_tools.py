@@ -1033,6 +1033,42 @@ MCP_TOOLS = (
     },
   },
   {
+    'name': 'wakeup',
+    'description': (
+      'Manage durable non-blocking agent wakeups (action: set, list, or cancel). '
+      'A wakeup schedules a quiet reminder message in the specified conversation when a timer expires, '
+      'a task reaches closed/shipped/review/unblocked, or a Fast CI run finishes.'
+    ),
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'action': {'type': 'string', 'enum': ['set', 'list', 'cancel']},
+        'conversation_id': _pos_int_schema(),
+        'kind': {'type': 'string', 'enum': ['time', 'task', 'ci']},
+        'delay_sec': {'type': 'number', 'minimum': 1},
+        'at': {'type': 'string', 'minLength': 1},
+        'due_at': {'type': 'number', 'minimum': 1},
+        'timeout_sec': {'type': 'number', 'minimum': 1},
+        'target_task_id': _pos_int_schema(),
+        'when': {'type': 'string', 'enum': ['closed', 'shipped', 'review', 'unblocked']},
+        'after_history_id': {'type': 'integer', 'minimum': 0},
+        'ci_branch': {'type': 'string', 'minLength': 1},
+        'ci_commit': {'type': 'string', 'minLength': 7, 'maxLength': 40},
+        'ci_after_run_id': {'type': 'integer', 'minimum': 0},
+        'ci_project_id': _pos_int_schema(),
+        'note': {'type': 'string', 'maxLength': 500},
+        'key': {'type': 'string', 'minLength': 1, 'maxLength': 120},
+        'all': {'type': 'boolean'},
+        'task_id': _pos_int_schema(),
+        'state': {'type': 'string', 'enum': ['armed', 'fired', 'obsolete', 'cancelled', 'failed']},
+        'wakeup_id': _pos_int_schema(),
+        'reason': {'type': 'string', 'maxLength': 200},
+      },
+      'required': ['action'],
+      'additionalProperties': False,
+    },
+  },
+  {
     'name': 'add_task_event',
     'description': 'Post a structured timeline milestone/status/note (and optional handoff) on an authorized task.',
     'inputSchema': {
@@ -2008,11 +2044,44 @@ def _h_atrium(app, principal, args):
   raise JsonRpcError(200, -32602, 'op must be list, list_icons, or apply')
 
 
+def _h_wakeup(app, principal, args):
+  _check_allowed_args(
+    'wakeup', args,
+    frozenset({
+      'action', 'conversation_id', 'kind', 'delay_sec', 'at', 'due_at', 'timeout_sec',
+      'target_task_id', 'when', 'after_history_id', 'ci_branch', 'ci_commit',
+      'ci_after_run_id', 'ci_project_id', 'note', 'key', 'all', 'task_id',
+      'state', 'wakeup_id', 'reason',
+    }),
+  )
+  action = _req_str(args, 'action')
+  if action == 'set':
+    read_scope.check_mcp_credential(app, principal)
+    payload = {k: v for k, v in args.items() if k != 'action'}
+    return 200, {}, _tool_ok(app.wakeup_set(principal, payload, allow_read_all=False))
+  if action == 'list':
+    _check_allowed_args('wakeup list', args, frozenset({'action', 'all', 'conversation_id', 'task_id', 'state'}))
+    return 200, {}, _tool_ok(app.wakeup_list(
+      principal, False,
+      include_all=_opt_bool(args, 'all', False),
+      conversation_id=_opt_int(args, 'conversation_id', minimum=1),
+      task_id=_opt_int(args, 'task_id', minimum=1),
+      state=_opt_str(args, 'state'),
+    ))
+  if action == 'cancel':
+    _check_allowed_args('wakeup cancel', args, frozenset({'action', 'wakeup_id', 'reason'}))
+    read_scope.check_mcp_credential(app, principal)
+    wid = _req_int(args, 'wakeup_id')
+    return 200, {}, _tool_ok(app.wakeup_cancel(principal, False, wid, reason=_opt_str(args, 'reason')))
+  raise JsonRpcError(200, -32602, 'action must be set, list, or cancel')
+
+
 _HANDLERS = {
   **{t['name']: _widget_handler(t) for t in _WIDGET_TOOLS},
   **{t['name']: _skill_handler(t) for t in _SKILL_TOOLS},
   'widget_records': _h_widget_records,
   'atrium': _h_atrium,
+  'wakeup': _h_wakeup,
   'list_conversations': _h_list_conversations,
   'read_conversation': _h_read_conversation,
   'read_attachment': _h_read_attachment,

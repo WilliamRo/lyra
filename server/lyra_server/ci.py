@@ -333,6 +333,7 @@ class CiMixin:
       self.events.append(c, 'ci', run_id=row['id'], project_id=row['project_id'], task_id=row['task_id'],
                          branch=row['branch'], commit_sha=row['commit_sha'], state=row['state'])
     self.events.notify()
+    self.note_wakeup_signal()
     return {'run': run_view(row)}
 
   # --- reading ---------------------------------------------------------------------------------------------------
