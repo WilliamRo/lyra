@@ -14,7 +14,7 @@ import uuid
 from . import local_pool, local_tools
 from .connector import model_adapter, store
 from .events import DEFAULT_SHOW_PROGRAM_NAMES, ThoughtHeadline, normalize
-from .guardrails import calibrated_context_pct
+from .guardrails import ActiveTools, calibrated_context_pct
 from .jsonrpc import TransportError
 from .models import ModelChoices
 
@@ -494,6 +494,7 @@ class OpenAILocalSession:
         self.effort = self.default_effort
         self.n_ctx = self.configured_context_tokens or DEFAULT_CONTEXT_TOKENS
         self.last_update = 0.0
+        self.tools = ActiveTools()
         self.operation = None
         self.context_pct = None
 
@@ -792,6 +793,7 @@ class OpenAILocalSession:
             show_program_names=self.show_program_names,
             steps=steps,
         ):
+            self.tools.on_event(event)
             self.on_event(event)
 
     def _emit_thought(self, text):
@@ -1467,6 +1469,7 @@ class OpenAILocalSession:
             raise
         finally:
             self.operation = None
+            self.tools.clear()
 
     async def cancel(self):
         if self.operation != "prompt":
@@ -1567,7 +1570,8 @@ class OpenAILocalSession:
 
     @property
     def stalled(self):
-        return self.operation is not None and time.monotonic() - self.last_update >= self.STALL_SECONDS
+        return (self.operation is not None
+                and self.tools.unexplained(time.monotonic() - self.last_update) >= self.STALL_SECONDS)
 
     def local_activity(self):
         if self.operation == "compact":

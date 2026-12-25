@@ -92,7 +92,7 @@ The path can be overridden with `LYRA_LEGATUS_CONFIG`.
 - **Model switch:** `session/set_model {sessionId, modelId}`, only when the session advertised models. Otherwise the capability flag is false and the board ack is `failed: unsupported`.
 - **Robustness:**
   - The child exiting fails the turn with `error{kind: agent_exited}` and the session restarts with backoff (1, 2, 4, then 30 s at most).
-  - Request timeout is 30 s for control calls. There is no timeout on `session/prompt` itself; a stall is detected by no updates for 10 min, which produces a progress note.
+  - Request timeout is 30 s for control calls. There is no timeout on `session/prompt` itself; a stall is detected by no updates for 10 min while no tool runs (§30), which produces a progress note.
 
 ## 6. Events and the summary filter (`events.py`)
 
@@ -226,7 +226,7 @@ Status: locked contract for Task #101 (Wave 2, Owner #5358, #5547, #5579, #5705,
   - A confirmed oversized resume success raises `codex_resume_frame_too_large`. Like a confirmed missing thread, it can start a replacement. The seat allows two automatic rotations per five minutes, with an additional limit of one oversized-resume rotation per ten minutes. A single atomic seat-state write records the reservation, retires the old ID and resets the introduction while retaining selection and compaction policy. A restarted worker can finish creating the replacement. Large errors, unrelated frames and plain transport timeouts preserve the saved thread.
 - **Turn:** uses the existing `prepare_prompt` header, tag, attachment list and v3 introduction (§13.6, §13.11, §15.2).
   - Calls `turn/start` (30 s control timeout) with `threadId`, `input: [{type: "text", text}]`, explicit `sandboxPolicy` and `approvalPolicy` for the turn's sender tier (§12.6), and optional `model` and `effort` overrides (omitted when unset, never `null`).
-  - Waiting for `turn/completed` has no request timeout; §5 stall detection (10 minutes without updates) applies.
+  - Waiting for `turn/completed` has no request timeout; §5 stall detection (10 minutes without updates and without a running tool, §30) applies.
   - **Outcome & §18.4 resolve-once:**
     - Local `cancel()` requested: wording comes from `cancel_reason` (`interrupt` → `"Stopped on request."`; `shutdown` / §16.3 drain timeout → `"The host restarted before the turn could finish. Please send it again."`).
     - No local cancel and a permission was denied this turn: §13.2 denial reply (never cleared by `<no-reply>` or `interrupted`).
@@ -1710,3 +1710,21 @@ Task #369 adds strictly read-only visibility into each session's loaded `host.js
   - Steady-state heartbeats send only `host_config_fingerprint` and `host_config_host_fingerprint`.
   - Snapshot failures log a warning without breaking heartbeats, and pre-v53 servers safely ignore the optional fields.
   - Release sequencing: Part B ships after Part A (Schema v53 server support and Owner-only `GET /api/v1/admin/connectors` projection).
+
+## 30. A running tool is not a silent provider (Task #487)
+
+A command that runs for 20 minutes sends nothing until it ends. Every silence check used to read that as a hung provider.
+
+- **One rule (`guardrails.py`):** `ActiveTools` keeps the tools that have started and not ended, from the normalized events `tool.started`, `tool.finished` and a denied `approval.decided`. `unexplained_silence()` says how much of the silence the running tools do not explain. All limits compare with that number:
+  - the four adapters' `stalled` (10 minutes, the "No ACP update for 10 minutes" note);
+  - `SilenceGuard` (alert after 15 minutes, stop after 30);
+  - `TurnGuardrail` B3 (idle local slot) with its probe, and the fallback after a Senator's triage. At the context ceiling (B1b and the fallback), time in which only a tool worked is taken out.
+- **After the tool:** its end is a provider event, so all limits start again in full.
+- **A lost end:** some providers may never report the end of a tool. A running tool therefore explains at most `watchdog_silence_tool_seconds` of silence (default 7200, `null` for no limit). Then the normal limits start: note after 2 h 10 min, alert after 2 h 15 min, stop after 2 h 30 min. The alert names these moved limits and how long the tool has been open. A new turn, the end of a turn and an error forget all tools.
+- **Steps that wait for the provider explain nothing** (tag `provider`): Claude's `Task` / `Agent` and hosted `server_tool_use`, Codex `webSearch` and `imageGeneration`. A Claude sub-agent is judged by the tools it runs itself, which arrive with their own ids. Waiting for Codex sub-agents (`collab_wait`) still has no limit.
+- **Approvals:** every adapter answers a permission request at once, so an open tool never waits for a person.
+- **Unchanged:** `max_turn_seconds`, repeated-tool detection (B2), repeated readings at the context ceiling (B1), and all limits when no tool runs.
+- **The board during a long tool:** the server calls a card stale after 5 minutes without progress, and closes it after 30. While a tool explains the silence, the session sends the same card again every 120 s (`WORKING_REFRESH_SECONDS`). A silent provider without a tool gets no such refresh, so the board still says "No update for N min".
+- **A report without news** (stall note, refresh) carries the steps last sent and the Owner's steps. It never sends an empty list.
+- **Triage:** the Senator's snapshot has `tool_running_sec` and says that silence is normal while a tool runs.
+- **Tests:** `test_legatus_long_tools.py`.

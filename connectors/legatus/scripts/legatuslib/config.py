@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from .connector import check_url, store
 from .events import DEFAULT_SHOW_PROGRAM_NAMES
+from .guardrails import DEFAULT_TOOL_SILENCE_SECONDS
 from .local_pool import check_loopback_url, validate_config as validate_local_pool
 
 
@@ -951,6 +952,8 @@ def validate(cfg, *, allow_empty=False, config_file=None, config_stat=None, load
         _watchdog_silence_seconds(cfg.get("watchdog_silence_alert_seconds"), "watchdog_silence_alert_seconds")
     if "watchdog_silence_cancel_seconds" in cfg:
         _watchdog_silence_seconds(cfg.get("watchdog_silence_cancel_seconds"), "watchdog_silence_cancel_seconds")
+    if "watchdog_silence_tool_seconds" in cfg:
+        _watchdog_silence_seconds(cfg["watchdog_silence_tool_seconds"], "watchdog_silence_tool_seconds")
     host_coalesce_limit = _coalesce_limit(cfg.get("coalesce_limit"))
     host_report_local_activity = _report_local_activity(cfg.get("report_local_activity"))
     if "teammate_unrestricted" in cfg and type(cfg["teammate_unrestricted"]) is not bool:
@@ -1039,6 +1042,8 @@ def validate(cfg, *, allow_empty=False, config_file=None, config_stat=None, load
             _watchdog_silence_seconds(provider["watchdog_silence_alert_seconds"], "watchdog_silence_alert_seconds")
         if "watchdog_silence_cancel_seconds" in provider:
             _watchdog_silence_seconds(provider["watchdog_silence_cancel_seconds"], "watchdog_silence_cancel_seconds")
+        if "watchdog_silence_tool_seconds" in provider:
+            _watchdog_silence_seconds(provider["watchdog_silence_tool_seconds"], "watchdog_silence_tool_seconds")
     sessions = {}
     session_sources = {}
     for row in cfg["sessions"]:
@@ -1054,6 +1059,8 @@ def validate(cfg, *, allow_empty=False, config_file=None, config_stat=None, load
             _watchdog_silence_seconds(row["watchdog_silence_alert_seconds"], "watchdog_silence_alert_seconds")
         if "watchdog_silence_cancel_seconds" in row:
             _watchdog_silence_seconds(row["watchdog_silence_cancel_seconds"], "watchdog_silence_cancel_seconds")
+        if "watchdog_silence_tool_seconds" in row:
+            _watchdog_silence_seconds(row["watchdog_silence_tool_seconds"], "watchdog_silence_tool_seconds")
         provider_key = row["provider"]
         from .versions import name as provider_name
         provider_name(provider_key)
@@ -1357,6 +1364,11 @@ def validate(cfg, *, allow_empty=False, config_file=None, config_stat=None, load
         if (session_silence_alert is not None and session_silence_cancel is not None
                 and session_silence_cancel <= session_silence_alert):
             raise ValueError("watchdog_silence_cancel_seconds must be greater than watchdog_silence_alert_seconds")
+        session_silence_tool = (
+            row["watchdog_silence_tool_seconds"] if "watchdog_silence_tool_seconds" in row else
+            provider["watchdog_silence_tool_seconds"] if "watchdog_silence_tool_seconds" in provider else
+            cfg["watchdog_silence_tool_seconds"] if "watchdog_silence_tool_seconds" in cfg else DEFAULT_TOOL_SILENCE_SECONDS
+        )
         prov_coalesce_limit = _coalesce_limit(provider.get("coalesce_limit"))
         row_coalesce_limit = _coalesce_limit(row.get("coalesce_limit"))
         session_coalesce_limit = (
@@ -1399,6 +1411,7 @@ def validate(cfg, *, allow_empty=False, config_file=None, config_stat=None, load
                                 watchdog_silence=session_silence,
                                 watchdog_silence_alert_seconds=session_silence_alert,
                                 watchdog_silence_cancel_seconds=session_silence_cancel,
+                                watchdog_silence_tool_seconds=session_silence_tool,
                                 coalesce_limit=session_coalesce_limit,
                                 report_local_activity=session_local_activity,
                                 argv=argv + args, env=env, show_program_names=show_program_names,

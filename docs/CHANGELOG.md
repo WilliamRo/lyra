@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Long commands no longer look like a hang (Task #487, server and Legatus, no schema change).** *Server:* a progress
+  update without steps now keeps the steps on the card, in direct chats, group chats and the Owner's own details, so the
+  "No ACP update for 10 minutes" note no longer empties Working Details. This helps with installed Legatus hosts at once.
+  An empty list still clears them. A card that a connector confirms without changes is sent to open boards again before
+  they would call it quiet. *Legatus (from its next release):* a tool that is running explains the provider's silence.
+  No stall note, no `LEGATUS-SILENCE-ALERT` and no automatic stop during a long command, for ACP, Claude, Codex and local
+  models. When the tool ends, or when none runs, the limits of 10, 15 and 30 minutes count as before. Because a provider
+  may lose the end of a tool, one tool explains at most two hours (`watchdog_silence_tool_seconds`, `null` for no limit).
+  During a long command the card is confirmed every two minutes. Before, the board said "No update" after five minutes and
+  Lyra closed the card after thirty.
 - **Links from widgets to tasks, and links for Guests (Task #485, server and board, no schema change).** A press in a
   widget can show a task's chat with `LyraWidget.open({ task })`, next to `open({ message })` from Task #442. Guests have
   both in the team's widgets now; widgets a Guest wrote and joined orgs still have neither. A link gives nobody new

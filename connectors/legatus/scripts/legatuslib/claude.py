@@ -21,7 +21,7 @@ except ImportError:  # Windows has no Unix passwd database.
 from . import attachments, config, policy as policy_mod
 from .connector import model_adapter
 from .events import DEFAULT_SHOW_PROGRAM_NAMES, ThoughtHeadline, cancel_reply, normalize
-from .guardrails import calibrated_context_pct
+from .guardrails import PROVIDER_STEP, ActiveTools, calibrated_context_pct
 from .jsonrpc import MAX_LINE, RpcError, TransportError
 from .models import ModelChoices
 from .policy import permission_choice
@@ -1664,6 +1664,7 @@ class ClaudeSession:
         self.operation = None
         self.terminal = None
         self.last_update = 0
+        self.tools = ActiveTools()
         self.model = None
         self.effort = None
         self.active_flag_settings = {}
@@ -2095,6 +2096,7 @@ class ClaudeSession:
             }
             if parent_id:
                 ev["parent_id"] = parent_id
+            self.tools.on_event(ev)
             self.on_event(ev)
 
         if subtype == "hook_callback":
@@ -2121,6 +2123,7 @@ class ClaudeSession:
         ):
             if parent_id:
                 event["parent_id"] = parent_id
+            self.tools.on_event(event)
             self.on_event(event)
 
     def _tool_block_to_update(self, block):
@@ -2136,6 +2139,10 @@ class ClaudeSession:
             "toolCallId": bid,
             "kind": tool,
         }
+        if name in ("Task", "Agent") or block.get("type") == "server_tool_use":
+            # A sub-agent waits for the provider like the main agent, and the tools it runs arrive on their own.
+            # A hosted tool runs at the provider, which never reports its end as a tool result.
+            update["_guardrail_tag"] = PROVIDER_STEP
         if isinstance(name, str) and name:
             update["_meta"] = {"x.ai/tool": {"kind": tool, "name": name}}
         if tool in ("read", "edit"):
@@ -2758,6 +2765,7 @@ class ClaudeSession:
 
     def _end(self):
         self.operation = None
+        self.tools.clear()
         self._started.set()
         if self.terminal and not self.terminal.done():
             self.terminal.cancel()
@@ -2956,7 +2964,7 @@ class ClaudeSession:
 
     @property
     def stalled(self):
-        return self.operation is not None and time.monotonic() - self.last_update >= 600
+        return self.operation is not None and self.tools.unexplained(time.monotonic() - self.last_update) >= 600
 
     def local_activity(self):
         if self.operation == "compact":

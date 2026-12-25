@@ -13,6 +13,9 @@ TOOL_REPEAT_LIMIT = 5
 DOUBLE_STALL_SILENT_SECONDS = 300.0
 DOUBLE_STALL_RECHECK_SECONDS = 30.0
 MAX_ACTIVE_TOOLS = 64
+# A running tool explains this much silence. After that the normal limits start: a provider may lose the end of a tool.
+DEFAULT_TOOL_SILENCE_SECONDS = 7200
+PROVIDER_STEP = "provider"      # tag of a step that waits for the provider itself: a sub-agent, a hosted web search
 
 
 def effective_context_size(acp_size, local_context_tokens):
@@ -62,6 +65,65 @@ def _tool_hash(tool_kind, target, program, intent, outcome, guardrail_key=""):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+def _tool_denied(event):
+    return event.get("kind") == "approval.decided" and (
+        event.get("denied") is True or (event.get("denied") is None and event.get("granted") is False))
+
+
+def unexplained_silence(silent_sec, tags, limit):
+    """Seconds of provider silence that the running tools do not explain (Task #487).
+
+    A long command sends nothing until it ends, so silence is normal while it runs. ``tags`` are those of the tools
+    that have started and not ended, ``limit`` is how many seconds they explain (None: any). Waiting for sub-agents
+    (``collab_wait``) has no limit. A PROVIDER_STEP explains nothing.
+    """
+    if silent_sec is None or all(tag == PROVIDER_STEP for tag in tags):
+        return silent_sec
+    if limit is None or any(tag == "collab_wait" for tag in tags):
+        return 0.0
+    return max(0.0, silent_sec - limit)
+
+
+class ActiveTools:
+    """The tools of one turn that have started and not ended, read from an adapter's normalized events."""
+
+    def __init__(self, limit=DEFAULT_TOOL_SILENCE_SECONDS, *, clock=time.monotonic):
+        self.limit = limit
+        self.clock = clock
+        self._rows = {}          # id -> [tag, started at]
+
+    def clear(self):
+        self._rows.clear()
+
+    def on_event(self, event):
+        kind, ident = event.get("kind"), event.get("id")
+        if kind in ("turn.started", "turn.finished", "error"):
+            self.clear()
+        if not isinstance(ident, str) or not ident:
+            return
+        tag = event.get("_guardrail_tag")
+        tag = tag if isinstance(tag, str) else ""
+        if kind == "tool.started":
+            if len(self._rows) >= MAX_ACTIVE_TOOLS and ident not in self._rows:
+                self._rows.pop(next(iter(self._rows)))
+            self._rows[ident] = [tag, self.clock()]
+        elif kind == "tool.intent" and tag and ident in self._rows:
+            self._rows[ident][0] = tag
+        elif kind == "tool.finished" or _tool_denied(event):
+            self._rows.pop(ident, None)
+
+    def tags(self):
+        return [tag for tag, _ in self._rows.values()]
+
+    def running_seconds(self):
+        """How long the oldest running tool has been at work, or None."""
+        starts = [at for tag, at in self._rows.values() if tag != PROVIDER_STEP]
+        return max(0.0, self.clock() - min(starts)) if starts else None
+
+    def unexplained(self, silent_sec):
+        return unexplained_silence(silent_sec, self.tags(), self.limit)
+
+
 class SideChannelGuardrail:
     """Independent of local-model loop heuristics. Time from observing actual CLI activity."""
     def __init__(self, clock=time.monotonic):
@@ -96,6 +158,7 @@ class TurnGuardrail:
         double_stall_silent_seconds=DOUBLE_STALL_SILENT_SECONDS,
         double_stall_recheck_seconds=DOUBLE_STALL_RECHECK_SECONDS,
         max_turn_seconds=None,
+        tool_silence_seconds=DEFAULT_TOOL_SILENCE_SECONDS,
     ):
         self.clock = clock
         self.enabled = bool(enabled)
@@ -107,6 +170,7 @@ class TurnGuardrail:
         self.double_stall_silent_seconds = double_stall_silent_seconds
         self.double_stall_recheck_seconds = double_stall_recheck_seconds
         self.max_turn_seconds = max_turn_seconds
+        self.tool_silence_seconds = tool_silence_seconds
         self.started_at = self.clock()
 
         # B1: context-ceiling non-convergence tracking.
@@ -121,6 +185,8 @@ class TurnGuardrail:
         self._seen_ok_sigs = set()
         self._tool_calls_completed = 0
         self._last_distinct_ok_at = self.started_at
+        self._no_progress_since = self.started_at      # the same, without the time in which only a tool worked
+        self._last_check_at = None
 
         # B3: double-stall (silent ACP + confirmed idle local slot) tracking.
         self._stall_started_at = None
@@ -141,6 +207,20 @@ class TurnGuardrail:
     def _has_active_collab_wait(self):
         return any(info.get("guardrail_tag") == "collab_wait" for info in self._active_tools.values())
 
+    def _unexplained(self, silent_sec):
+        return unexplained_silence(
+            silent_sec, [info.get("guardrail_tag") for info in self._active_tools.values()], self.tool_silence_seconds)
+
+    def _skip_tool_time(self, ts, silent_sec):
+        """Time in which only a tool worked is not time without progress at the context ceiling."""
+        last, self._last_check_at = self._last_check_at, ts
+        if last is None or silent_sec is None or not self._active_tools or self._unexplained(silent_sec) > 0:
+            return
+        step = max(0.0, min(ts - last, silent_sec))
+        self._no_progress_since += step
+        if self._pinned_ctx_since is not None:
+            self._pinned_ctx_since = min(ts, self._pinned_ctx_since + step)
+
     def _record_tool_outcome(self, tool_kind, target, program, intent, outcome,
                              *, guardrail_key="", guardrail_tag=""):
         sig = _tool_hash(tool_kind, target, program, intent, outcome, guardrail_key=guardrail_key)
@@ -151,7 +231,7 @@ class TurnGuardrail:
             self._last_tool_sig = sig
             self._tool_repeat_count = 0
             self._seen_ok_sigs.add(sig)
-            self._last_distinct_ok_at = self.clock()
+            self._last_distinct_ok_at = self._no_progress_since = self.clock()
             self._high_ctx_cycles = 0
             self._pinned_ctx_since = None
             return
@@ -162,7 +242,7 @@ class TurnGuardrail:
             self._tool_repeat_count = 1
         if outcome == "ok" and sig not in self._seen_ok_sigs:
             self._seen_ok_sigs.add(sig)
-            self._last_distinct_ok_at = self.clock()
+            self._last_distinct_ok_at = self._no_progress_since = self.clock()
             # Genuine new distinct completed tool work resets context-ceiling stagnation.
             self._high_ctx_cycles = 0
             self._pinned_ctx_since = None
@@ -220,6 +300,7 @@ class TurnGuardrail:
                     "intent": event.get("intent") or "",
                     "guardrail_key": g_key,
                     "guardrail_tag": g_tag,
+                    "started_at": self.clock(),
                 }
         elif kind == "tool.program":
             info = self._active_tools.get(event.get("id"))
@@ -255,9 +336,7 @@ class TurnGuardrail:
                 guardrail_key=info.get("guardrail_key") or "",
                 guardrail_tag=info.get("guardrail_tag") or "",
             )
-        elif kind == "approval.decided" and (
-            event.get("denied") is True or (event.get("denied") is None and event.get("granted") is False)
-        ):
+        elif _tool_denied(event):
             ident = event.get("id")
             info = self._active_tools.pop(ident, None) or {}
             if g_key:
@@ -279,6 +358,7 @@ class TurnGuardrail:
         """Return True when B3 needs a fresh non-blocking passive local_pool probe."""
         if not self.enabled or self.triggered_reason is not None:
             return False
+        acp_silent_sec = self._unexplained(acp_silent_sec)
         if acp_silent_sec is None or acp_silent_sec < self.double_stall_silent_seconds:
             return False
         ts = self.clock() if now is None else now
@@ -299,6 +379,8 @@ class TurnGuardrail:
         if self.triggered_reason is not None:
             return self.triggered_reason
         ts = self.clock() if now is None else now
+        self._skip_tool_time(ts, acp_silent_sec)
+        acp_silent_sec = self._unexplained(acp_silent_sec)
 
         # B1b: pinned at >= 90% context without distinct tool completion for >= 180s.
         if (not self._has_active_collab_wait()
@@ -343,8 +425,10 @@ class TurnGuardrail:
     def snapshot(self, now=None, *, acp_silent_sec=None):
         """Return safe scalar diagnostic metrics for Senator anomaly triage (zero raw args/paths)."""
         ts = self.clock() if now is None else now
+        starts = [info["started_at"] for info in self._active_tools.values() if info["guardrail_tag"] != PROVIDER_STEP]
         return {
             "elapsed_sec": max(0.0, ts - self.started_at),
+            "tool_running_sec": max(0.0, ts - min(starts)) if starts else None,
             "context_pct": self._last_ctx_pct,
             "acp_silent_sec": acp_silent_sec,
             "tool_calls_completed": self._tool_calls_completed,
@@ -369,10 +453,11 @@ class TurnGuardrail:
         # Post-10m high-context stagnation without new distinct tool progress -> watchdog_loop.
         if (not self._has_active_collab_wait()
                 and self._last_ctx_pct is not None and self._last_ctx_pct >= self.high_ctx_pct
-                and ts - self._last_distinct_ok_at >= self.pinned_ctx_stall_seconds):
+                and ts - self._no_progress_since >= self.pinned_ctx_stall_seconds):
             self.triggered_reason = "watchdog_loop"
             return self.triggered_reason
         # Post-10m silent ACP (>= 180s) + fresh confirmed idle local slot -> watchdog_stall.
+        acp_silent_sec = self._unexplained(acp_silent_sec)
         if (acp_silent_sec is not None and acp_silent_sec >= self.pinned_ctx_stall_seconds
                 and local_sampled_at is not None and local_sampled_at >= self.started_at
                 and local_slot_confirmed_idle(local_pool_info)):
@@ -392,8 +477,8 @@ class SilenceGuard:
     """Two-tier provider event-stream silence protection independent of local_pool/guardrails.
 
     The session computes ``silent_sec`` from the adapter's ``last_update`` anchor.  This guard
-    owns direct event tracking so Codex ``collab_wait`` pauses and diagnostic tool counts work
-    even when the opt-in B1/B2 ``TurnGuardrail`` is disabled.
+    owns direct event tracking so pauses for running tools, Codex ``collab_wait`` and diagnostic tool
+    counts work even when the opt-in B1/B2 ``TurnGuardrail`` is disabled.
     """
 
     def __init__(
@@ -403,13 +488,14 @@ class SilenceGuard:
         enabled=True,
         alert_seconds=DEFAULT_SILENCE_ALERT_SECONDS,
         cancel_seconds=DEFAULT_SILENCE_CANCEL_SECONDS,
+        tool_seconds=DEFAULT_TOOL_SILENCE_SECONDS,
     ):
         self.clock = clock
         self.enabled = bool(enabled)
         self.alert_seconds = alert_seconds
         self.cancel_seconds = cancel_seconds
         self.started_at = self.clock()
-        self._active_tools = {}
+        self.tools = ActiveTools(tool_seconds, clock=clock)
         self._tool_calls_completed = 0
         self._alerted = False
         self._cancelled = False
@@ -434,33 +520,15 @@ class SilenceGuard:
         return self._tool_calls_completed
 
     def on_event(self, event):
-        """Consume normalized adapter events for collab_wait and completed-tool diagnostics."""
+        """Consume normalized adapter events: which tools run, and how many have ended."""
         if not isinstance(event, dict):
             return
-        kind = event.get("kind")
-        g_tag = event.get("_guardrail_tag")
-        g_tag = g_tag if isinstance(g_tag, str) else ""
-        ident = event.get("id")
-        if kind == "tool.started":
-            if isinstance(ident, str) and ident:
-                if len(self._active_tools) >= MAX_ACTIVE_TOOLS:
-                    oldest = next(iter(self._active_tools))
-                    self._active_tools.pop(oldest, None)
-                self._active_tools[ident] = g_tag
-        elif kind == "tool.intent":
-            if isinstance(ident, str) and ident in self._active_tools and g_tag:
-                self._active_tools[ident] = g_tag
-        elif kind == "tool.finished" or (
-                kind == "approval.decided" and (
-                    event.get("denied") is True
-                    or (event.get("denied") is None and event.get("granted") is False)
-                )):
-            if isinstance(ident, str):
-                self._active_tools.pop(ident, None)
+        self.tools.on_event(event)
+        if event.get("kind") == "tool.finished" or _tool_denied(event):
             self._tool_calls_completed += 1
 
     def active_collab_wait(self):
-        return any(tag == "collab_wait" for tag in self._active_tools.values())
+        return "collab_wait" in self.tools.tags()
 
     def note_activity(self, now=None):
         """A genuine provider activity update closes the current alert episode."""
@@ -472,7 +540,10 @@ class SilenceGuard:
         self._last_cancel_at = self.clock() if now is None else now
 
     def check(self, now=None, *, silent_sec=0.0, elapsed_sec=None, collab_wait=None, context_pct=None):
-        """Return 'alert' or 'cancel' when a tier boundary is first crossed, else None."""
+        """Return 'alert' or 'cancel' when a tier boundary is first crossed, else None.
+
+        ``silent_sec`` is all the time without a provider event. What a running tool explains does not count.
+        """
         if not self.enabled:
             return None
         if collab_wait is None:
@@ -480,7 +551,7 @@ class SilenceGuard:
         if collab_wait:
             return None
         ts = self.clock() if now is None else now
-        silent = max(0.0, float(silent_sec or 0.0))
+        silent = self.tools.unexplained(max(0.0, float(silent_sec or 0.0)))
         if (self.alert_seconds is not None and not self._alerted
                 and silent >= float(self.alert_seconds)):
             self._alerted = True
@@ -506,5 +577,6 @@ class SilenceGuard:
             "tool_calls_completed": self._tool_calls_completed,
             "repeated_tool_streak": repeated_tool_streak if type(repeated_tool_streak) is int else None,
             "active_collab_wait": self.active_collab_wait(),
+            "tool_running_sec": self.tools.running_seconds(),
             "incident_id": self._incident_id,
         }

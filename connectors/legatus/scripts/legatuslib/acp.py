@@ -9,6 +9,7 @@ import time
 from .agy_usage import AgyUsage
 from . import dsh_usage
 from .events import DEFAULT_SHOW_PROGRAM_NAMES, ThoughtHeadline, cancel_reply, normalize
+from .guardrails import ActiveTools
 from .jsonrpc import Connection, RpcError, TransportError
 from .policy import is_user_question, permission_choice, reject_choice
 from .versions import Incompatible, token
@@ -95,7 +96,8 @@ class AcpSession:
     self._opening_config_options = None
     self._opening_mode = None
     self._awaiting_prompt_after_load = False
-    self._tool_calls = {}
+    self._tool_calls = {}          # details of every call of the turn, kept after it ends
+    self.tools = ActiveTools()     # only the calls that still run
     self._compacting = False
     self._pending_notice = ''
     self._stat_prefix = None
@@ -358,8 +360,9 @@ class AcpSession:
     reply, granted = permission_choice(call, options, self.policy, workspace=self.workspace)
     kind = call.get('kind') if isinstance(call, dict) else None
     if isinstance(ident, str) and ident:
-      self.on_event({'kind': 'approval.decided', 'id': ident, 'tool': kind,
-                     'denied': not granted, 'policy': self.policy})
+      event = {'kind': 'approval.decided', 'id': ident, 'tool': kind, 'denied': not granted, 'policy': self.policy}
+      self.tools.on_event(event)
+      self.on_event(event)
     return reply
 
   def _notification(self, method, params):
@@ -453,6 +456,7 @@ class AcpSession:
         self._chunks.append(event['text'])
       if event['kind'] == 'usage':
         self._usage = event['usage']
+      self.tools.on_event(event)
       self.on_event(event)
 
   def _async_reply_chunk(self, text):
@@ -787,6 +791,7 @@ class AcpSession:
       if self._active and self.compact_advertised is None:
         self.compact_advertised = False
       self._active = False
+      self.tools.clear()
       self._pending_notice = ''
       self._stat_prefix = None
       self._in_stat_count = False
@@ -836,7 +841,7 @@ class AcpSession:
 
   @property
   def stalled(self):
-    return self._active and time.monotonic() - self.last_update >= 600
+    return self._active and self.tools.unexplained(time.monotonic() - self.last_update) >= 600
 
   def local_activity(self):
     if self._compacting:

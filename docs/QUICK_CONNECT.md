@@ -344,6 +344,8 @@ On your own PC the usual goal is that the agent can read and edit the files you 
 | `compact` / `auto_compact_pct` | Enable compaction (`true` default) and optional auto-compact threshold (`50`–`95` or `null`; `75` recommended for local models). `auto_compact_min_turns` resolves per session (`session` -> `provider` -> host) and defaults to `1` for `local_pool` sessions (`10` for cloud). Leave `auto_compact_pct` at `null` for Claude Code, which compacts itself. |
 | `guardrails` / `max_turn_seconds` | Deterministic loop/stall guardrails (`true` by default for `local_pool` sessions, `false` for cloud) and optional loose turn duration backstop (`>= 60` seconds or `null`). |
 | `watchdog_triage` / `watchdog_triage_seconds` / `watchdog_triage_timeout_seconds` | Non-destructive 10-minute (`600`s) anomaly watchdog that asks an idle cloud-backed Senator (preferring same-host) for a read-only `CONTINUE` / `CANCEL` / `NO_ACCESS` verdict (`90`s timeout) before falling back to deterministic guardrails. Enabled by default for non-Senator `local_pool` sessions; never fires on triage DMs. |
+| `watchdog_silence` / `watchdog_silence_alert_seconds` / `watchdog_silence_cancel_seconds` | Silence protection for every session (`true` by default): after `900` seconds without a provider event an idle Consul or Senator, else the Owner, gets an alert, and after `1800` seconds the turn is stopped. Seconds from `60` to `86400`; `null` switches one step off. |
+| `watchdog_silence_tool_seconds` | How much silence a running tool explains (`7200` by default, `60` to `86400`, `null` for no limit). The two limits above start only after it. Raise it on a host that runs commands of several hours in one go. |
 | `local_pool` | Optional self-hosted inference pool telemetry config (see below); may be set on the provider and overridden per session. Also calibrates `context_pct` to `min(acp_size, local_context_tokens)` so inflated CLI defaults never hide real slot pressure. |
 
 ### `local_pool` Keys (`local_pool.py`)
@@ -362,7 +364,7 @@ On your own PC the usual goal is that the agent can read and edit the files you 
 
 ### Session Keys (`sessions[]`)
 
-Each entry requires `handle`, `provider`, and `workspace`, and optionally overrides `permission_policy`, `teammate_policy`, `account_report` (default `false`; keep `false` for local models), `args`, `env`, `profile_dir`, `auto_compact_pct`, `auto_compact_min_turns`, `guardrails`, `max_turn_seconds`, `watchdog_triage`, `watchdog_triage_seconds`, `watchdog_triage_timeout_seconds`, `show_program_names`, `images`, `files`, or `local_pool`.
+Each entry requires `handle`, `provider`, and `workspace`, and optionally overrides `permission_policy`, `teammate_policy`, `account_report` (default `false`; keep `false` for local models), `args`, `env`, `profile_dir`, `auto_compact_pct`, `auto_compact_min_turns`, `guardrails`, `max_turn_seconds`, `watchdog_triage`, `watchdog_triage_seconds`, `watchdog_triage_timeout_seconds`, the four `watchdog_silence*` keys, `show_program_names`, `images`, `files`, or `local_pool`.
 
 ### Local Model CLI Hygiene (e.g., Qwen Code + `llama-server`)
 

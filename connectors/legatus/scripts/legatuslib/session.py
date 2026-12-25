@@ -31,7 +31,7 @@ from .events import (
     steer_progress_label, strip_no_reply,
 )
 from .guardrails import (
-    SILENCE_ACTION_ALERT, SILENCE_ACTION_CANCEL, SILENCE_CANCEL_REASON, SilenceGuard,
+    DEFAULT_TOOL_SILENCE_SECONDS, SILENCE_ACTION_ALERT, SILENCE_ACTION_CANCEL, SILENCE_CANCEL_REASON, SilenceGuard,
     SideChannelGuardrail, TurnGuardrail, calibrated_context_pct,
 )
 from .openai_local import OpenAILocalSession
@@ -67,6 +67,8 @@ MAX_BODY_BYTES = 65536
 REPLY_ATTEMPTS = 5
 PROGRESS_TIMEOUT = 2
 WORKING_PUT_TIMEOUT = 120
+WORKING_INTERVAL_SECONDS = 3
+WORKING_REFRESH_SECONDS = 120   # repeat an unchanged card during a long tool; the board calls 5 quiet minutes stale
 ACK_TIMEOUT = 3
 STEER_CONTROL_WAIT_SEC = 2
 CANCEL_TIMEOUT = 25
@@ -3662,6 +3664,12 @@ class Session:
                         return
             return self.client.progress(mid, "working", packet["summary"], plain_bullets)
 
+    def _tool_at_work(self, now):
+        """One of the turn's tools is running, and that is why the provider is quiet."""
+        tools, last = getattr(self.adapter, "tools", None), getattr(self.adapter, "last_update", None)
+        return (tools is not None and last is not None and tools.running_seconds() is not None
+                and tools.unexplained(max(0.0, now - last)) == 0)
+
     def working_in_flight(self, mid):
         with self.progress_lock:
             return int(mid) in self.close_after_working
@@ -3848,9 +3856,13 @@ class Session:
         pure_silence_alert = bool(turn_msgs) and all(is_silence_alert_message(m) for m in turn_msgs)
         self._silent_control_mid = mid if pure_silence_alert else None
         guardrails_on = (not control_dm) and bool(self.cfg.get("guardrails", bool(self.cfg.get("local_pool"))))
+        tool_seconds = self.cfg.get("watchdog_silence_tool_seconds", DEFAULT_TOOL_SILENCE_SECONDS)
+        if getattr(self.adapter, "tools", None) is not None:
+            self.adapter.tools.limit = tool_seconds
         self._guardrail = TurnGuardrail(
             enabled=guardrails_on,
             max_turn_seconds=self.cfg.get("max_turn_seconds"),
+            tool_silence_seconds=tool_seconds,
         ) if guardrails_on else None
         silence_cfg = self.cfg.get("watchdog_silence", True)
         silence_on = (not control_dm) and silence_cfg is not False and silence_cfg is not None
@@ -3860,6 +3872,7 @@ class Session:
             enabled=silence_on,
             alert_seconds=silence_alert_seconds,
             cancel_seconds=silence_cancel_seconds,
+            tool_seconds=tool_seconds,
         ) if silence_on else None
         triage_enabled = (not control_dm) and should_enable_triage(self.cfg, self.principal, msg)
         triage_after = self.cfg.get("watchdog_triage_seconds", DEFAULT_TRIAGE_AFTER_SECONDS)
@@ -3902,6 +3915,8 @@ class Session:
                 streak = self._guardrail.snapshot(now, acp_silent_sec=silent_sec).get("repeated_tool_streak")
             snap = _silence_snapshot(now, silent_sec, streak)
             ident = _silence_identity()
+            # A tool that is still open has moved both limits. Name the ones that apply.
+            explained = int(silent_sec - self._silence_guard.tools.unexplained(silent_sec))
             task = asyncio.create_task(run_silence_alert(
                 client=self.client,
                 worker_handle=self.handle,
@@ -3914,7 +3929,8 @@ class Session:
                 snapshot=snap,
                 provider=ident["provider"], runtime=ident["runtime"], role=ident["role"],
                 guest_turn=ident["guest_turn"],
-                alert_seconds=silence_alert_seconds, cancel_seconds=silence_cancel_seconds,
+                alert_seconds=silence_alert_seconds + explained if explained and silence_alert_seconds else silence_alert_seconds,
+                cancel_seconds=silence_cancel_seconds + explained if explained and silence_cancel_seconds else silence_cancel_seconds,
                 cancel_state=cancel_state,
                 incident_id=getattr(self._silence_guard, "incident_id", None),
                 owner_only=owner_only,
@@ -3968,6 +3984,7 @@ class Session:
                     self._memory_pending = None
         active_task = asyncio.create_task(prompt())
         next_progress = 0
+        reported_at = time.monotonic()
         stall_reported = False
 
         cli_guard = SideChannelGuardrail()
@@ -3976,7 +3993,7 @@ class Session:
 
         async def wait_prompt(task):
             nonlocal next_cli_check, next_queue_sample, waiting
-            nonlocal next_progress, stall_reported, next_triage_at, triage_count, triage_task
+            nonlocal next_progress, reported_at, stall_reported, next_triage_at, triage_count, triage_task
             nonlocal silence_alert_task, silence_flap_task, silence_floor, prev_collab_wait, last_silence_anchor
             while True:
                 await asyncio.wait((task,), timeout=0.2)
@@ -4083,6 +4100,8 @@ class Session:
                                     "elapsed_sec": max(0.0, now - turn_started_at),
                                     "context_pct": self.context_pct,
                                     "acp_silent_sec": acp_silent,
+                                    "tool_running_sec": (self._silence_guard.tools.running_seconds()
+                                                         if self._silence_guard is not None else None),
                                     "tool_calls_completed": 0,
                                     "repeated_tool_streak": 0,
                                     "high_ctx_cycles": 0,
@@ -4176,13 +4195,15 @@ class Session:
                     owner_prog = None
                     if owner_pkt is not None:
                         owner_prog = {"summary": owner_pkt.get("summary"), "bullets": owner_pkt.get("bullets") or []}
-                    elif self.owner_summary is not None and (progress or not next_progress) and self.owner_summary._sent:
+                    elif self.owner_summary is not None and self.owner_summary._sent:
                         owner_prog = {
                             "summary": self.owner_summary._sent.get("summary"),
                             "bullets": self.owner_summary._sent.get("bullets") or [],
                         }
                     stalled = self.adapter.stalled
-                    if progress or owner_pkt or not next_progress or (stalled and not stall_reported):
+                    # The same card again: the board would call it quiet, and Lyra would close it, during a long command.
+                    keep_fresh = now - reported_at >= WORKING_REFRESH_SECONDS and self._tool_at_work(now)
+                    if progress or owner_pkt or not next_progress or (stalled and not stall_reported) or keep_fresh:
                         if progress is not None:
                             note = "No ACP update for 10 minutes" if stalled else progress.get("summary")
                             bullets = progress.get("bullets")
@@ -4193,14 +4214,16 @@ class Session:
                                 else None
                             )
                             note = "No ACP update for 10 minutes" if stalled else (cached_pub.get("summary") if cached_pub else None)
-                            bullets = cached_pub.get("bullets") if (owner_pkt and cached_pub is not None) else None
+                            # Nothing new, so never an empty list: that would clear the steps on the board.
+                            bullets = (cached_pub or {}).get("bullets") or None
                         if not stalled and (self.summary.audience is not None or self.summary.tagged or self.summary.guest) and note is None:
                             note = self.summary.steps.packet(tagged=self.summary.tagged)["summary"]
                         if owner_prog is not None and _accepts_kwarg(self.report_working, "owner_progress"):
                             self.report_working(mid, note, bullets, owner_progress=owner_prog)
                         else:
                             self.report_working(mid, note, bullets)
-                        next_progress = time.monotonic() + 3
+                        reported_at = time.monotonic()
+                        next_progress = reported_at + WORKING_INTERVAL_SECONDS
                         stall_reported = stalled
                     elif not stalled:
                         stall_reported = False

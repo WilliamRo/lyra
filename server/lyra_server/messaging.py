@@ -1474,11 +1474,19 @@ class MessagingMixin:
       return True
     return not cls._is_newer_turn(c, pid, owner_mid, mid)
 
+  @staticmethod
+  def _owner_steps(c, pid, mid):
+    """The Owner-only steps stored for this message, or None. They can be richer than the ones the chat shows."""
+    row = c.execute('SELECT owner_progress_bullets FROM owner_work_detail '
+                    'WHERE principal_id=? AND owner_progress_message_id=?', (pid, mid)).fetchone()
+    return loads(row['owner_progress_bullets']) if row is not None else None
+
   def set_progress(self, actor, mid, data):
     phase = data.get('phase')
     if phase not in ('thinking', 'working', 'input_required', 'done'):
       raise ApiError(422, 'bad_progress', 'unknown progress phase')
     summary, bullets = self._parse_progress_fields(data.get('summary'), data.get('bullets'))
+    omitted = bullets is None      # Task #487: no list means "same steps as before", an empty list clears them
     owner_prog_in = data.get('owner_progress')
     owner_prog = None
     if owner_prog_in is not None:
@@ -1508,14 +1516,20 @@ class MessagingMixin:
           raise ApiError(403, 'not_recipient', 'only the recipient can update progress')
         prev = c.execute('SELECT phase, summary, bullets FROM message_progress WHERE message_id=?', (mid,)).fetchone()
       open_card = prev is None or prev['phase'] != 'done'
-      kept = (loads(prev['bullets']) or []) if prev is not None else []
+      stored = loads(prev['bullets']) if prev is not None else None
+      kept, owner_kept = stored or [], None
       if open_card and (phase == 'done' or summary == STOP_NOTE) and self._stopped_here(c, actor['id'], m, mid):
         # Keep the steps on the board until the agent reads the break-in, whose own card then carries on with them.
         phase, summary, bullets = 'working', STOP_NOTE, stopped_steps(kept)
         owner_prog = (summary, bullets) if owner_prog is not None else None
       elif phase != 'done':
-        bullets = with_carried(kept, bullets)
-        owner_prog = (owner_prog[0], with_carried(kept, owner_prog[1])) if owner_prog is not None else None
+        if open_card:
+          owner_kept = self._owner_steps(c, actor['id'], mid)
+        # What is stored already starts with the steps carried over a break-in.
+        bullets = stored if omitted and open_card else with_carried(kept, bullets)
+        if owner_prog is not None:
+          op_sum, op_bul = owner_prog
+          owner_prog = (op_sum, owner_kept if op_bul is None and owner_kept is not None else with_carried(kept, op_bul))
       guest_auth = (
         m['message_kind'] == 'widget_action'
         and (c.execute("SELECT 1 FROM widget_actions WHERE action_message_id=? AND authority='guest'", (mid,)).fetchone()
@@ -1550,6 +1564,8 @@ class MessagingMixin:
       emitted_same = (throttle_key not in self._progress_emit_state) or (self._progress_emit_state[throttle_key] == cur_digest)
       unchanged = db_same and emitted_same
       should_emit = (not unchanged) and (prev is None or prev['phase'] != phase or break_in_transition or (now - last_emit) >= 2.0)
+      if unchanged and phase != 'done' and now - last_emit >= self.settings.progress_stale_sec / 2:
+        should_emit = True           # an open board would soon call the same card quiet, though the agent just confirmed it
       if has_deliv_tbl:
         c.execute("""INSERT INTO delivery_progress VALUES (?,?,?,?,?,?) ON CONFLICT(message_id, recipient_id) DO UPDATE SET
             phase=excluded.phase, summary=excluded.summary, bullets=excluded.bullets, updated_at=excluded.updated_at""",
@@ -1580,7 +1596,7 @@ class MessagingMixin:
         if owner_prog is not None:
           op_sum, op_bul = owner_prog
         elif visibility == 'coarse':
-          op_sum, op_bul = summary, bullets
+          op_sum, op_bul = summary, owner_kept if omitted and owner_kept is not None else bullets
         if op_sum is not None or op_bul is not None:
           if self._can_update_owner_progress(c, actor['id'], mid):
             c.execute(

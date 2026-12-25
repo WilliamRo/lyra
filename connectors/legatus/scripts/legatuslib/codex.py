@@ -11,6 +11,7 @@ from pathlib import Path
 from . import private_progress
 from .connector import model_adapter
 from .events import ThoughtHeadline, normalize
+from .guardrails import PROVIDER_STEP, ActiveTools
 from .jsonrpc import Connection, ResumeFrameTooLarge, RpcError, TransportError, thread_log_id
 from .models import ModelChoices
 from .quota import MAX_AGE, Sample, openai_identity
@@ -424,6 +425,7 @@ class CodexSession:
         self._message_id = None
         self._commentary = ""
         self.last_update = 0
+        self.tools = ActiveTools()
         self.model = self.effort = None
         self._started = asyncio.Event()
         self._stop_requested = False
@@ -784,8 +786,10 @@ class CodexSession:
                     self._turn_denied = True
                     self.last_answer = ""
                     self.final_answer = None
-                self.on_event({"kind": "approval.decided", "id": params.get("itemId", ""),
-                               "tool": tools[method], "denied": not accept, "policy": self.policy})
+                event = {"kind": "approval.decided", "id": params.get("itemId", ""),
+                         "tool": tools[method], "denied": not accept, "policy": self.policy}
+                self.tools.on_event(event)
+                self.on_event(event)
             if method == "item/permissions/requestApproval":
                 return {"permissions": {}, "scope": "turn"}
             return {"decision": "accept" if accept else "decline"}
@@ -993,12 +997,15 @@ class CodexSession:
                 update["progressIntent"] = self._commentary
             if g_key:
                 update["_guardrail_key"] = g_key
+            if not completed and kind in ("webSearch", "imageGeneration"):
+                g_tag = PROVIDER_STEP       # runs at the provider, so its silence is the provider's
             if g_tag:
                 update["_guardrail_tag"] = g_tag
         else:
             return
         for event in normalize(update, self.workspace, hide_tag=self.hide_tag, thought=self.thought,
                                show_program_names=self.show_program_names, steps=steps, codex_web=kind == "webSearch"):
+            self.tools.on_event(event)
             self.on_event(event)
 
     def _begin(self, operation):
@@ -1015,6 +1022,7 @@ class CodexSession:
 
     def _end(self):
         self.operation = None
+        self.tools.clear()
         self._message_id = None
         self._commentary = ""
         self._item_guardrail_fields = {}
@@ -1181,7 +1189,7 @@ class CodexSession:
 
     @property
     def stalled(self):
-        return self.operation is not None and time.monotonic() - self.last_update >= 600
+        return self.operation is not None and self.tools.unexplained(time.monotonic() - self.last_update) >= 600
 
     def local_activity(self):
         if self.operation == "compact":

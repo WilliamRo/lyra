@@ -345,6 +345,7 @@ def build_triage_message(
         f"elapsed_sec: {int(snap.get('elapsed_sec', 0))}",
         f"context_pct: {snap.get('context_pct') if snap.get('context_pct') is not None else 'unknown'}",
         f"acp_silent_sec: {int(snap['acp_silent_sec']) if snap.get('acp_silent_sec') is not None else 'unknown'}",
+        f"tool_running_sec: {int(snap['tool_running_sec']) if snap.get('tool_running_sec') is not None else 'none'}",
         f"tool_calls_completed: {int(snap.get('tool_calls_completed', 0))}",
         f"repeated_tool_streak: {int(snap.get('repeated_tool_streak', 0))}",
         f"high_ctx_cycles: {int(snap.get('high_ctx_cycles', 0))}",
@@ -364,6 +365,7 @@ def build_triage_message(
         f"{int(snap.get('elapsed_sec', 0))}s without completing its current turn.\n"
         "Instructions (READ-ONLY): Diagnose whether it is making genuine progress or stuck in a loop. "
         "Do NOT edit files, kill processes, or restart services; if you lack inspection access, reply NO_ACCESS.\n"
+        "A running tool sends no updates until it ends, so silence during tool_running_sec is normal.\n"
         f"Include `incident_id={iid}` and one standalone line (no quotes or backticks):\n"
         "VERDICT: CONTINUE\n"
         "VERDICT: CANCEL <short reason>\n"
@@ -576,6 +578,8 @@ def build_silence_alert(
     streak_text = str(int(streak)) if type(streak) is int else "unavailable"
     tools = _nonneg_int(snap.get("tool_calls_completed"), 0)
     collab = "yes" if snap.get("active_collab_wait") is True else "no"
+    running = snap.get("tool_running_sec")
+    running_text = f"{int(running)}s" if type(running) in (int, float) else "none"
     guest = "yes" if bool(guest_turn) else "no"
     alert_text = (f"{int(alert_seconds)}s" if type(alert_seconds) is int else "disabled")
     cancel_text = (f"{int(cancel_seconds)}s" if type(cancel_seconds) is int else "disabled")
@@ -589,7 +593,8 @@ def build_silence_alert(
         f"No provider events for {silent}s (elapsed {elapsed}s; alert at {alert_text}; auto-cancel at {cancel_text}; "
         f"cancel_state={_scalar_token(cancel_state)}).",
         f"guest_turn={guest} context_pct={pct_text} tool_calls_completed={tools} "
-        f"repeated_tool_streak={streak_text} active_collab_wait={collab}",
+        f"repeated_tool_streak={streak_text} active_collab_wait={collab} "
+        f"tool_running={running_text}",
         _silence_cancel_sentence(cancel_seconds, cancel_state),
         "This is an automated control notification, not a teammate request. Inspect the stalled seat if useful, then "
         "escalate through Lyra CLI as appropriate: post in the task chat, send a targeted Break In, notify the task "
