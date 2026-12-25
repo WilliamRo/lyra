@@ -61,8 +61,10 @@
 .lw-card.is-expanded .lw-more-icon { width: 22px; height: 22px; border-radius: 6px; }
 .lw-head.has-phone-menu .lw-more-icon { width: 24px; height: 24px; border-radius: 6px; }
 /* Task #361 R2: confirmations for a card in full view or floating, in the top layer above it (UA popover box reset). */
-.lw-toasts { inset: auto; right: 1.2rem; bottom: max(1.2rem, env(safe-area-inset-bottom)); margin: 0; padding: 0; border: 0;
-  background: transparent; overflow: visible; }
+.lw-toasts { inset: auto; right: 1.2rem; bottom: max(1.2rem, env(safe-area-inset-bottom)); height: auto;
+  display: flex; flex-direction: column; align-items: stretch; align-content: start;
+  margin: 0; padding: 0; border: 0; background: transparent; overflow: visible; }
+.lw-toasts > * { flex: none; }
 .lw-toasts:not(:popover-open) { display: none; }
 .lw-toasts::backdrop { display: none; pointer-events: none; background: transparent; }
 @media (max-width: 959px) { .lw-toasts { right: auto; left: 50%; transform: translateX(-50%); } }
@@ -161,9 +163,15 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
 }
 .lw-held { margin-top: .35rem; border: 1px dashed var(--line-strong); border-radius: 10px; color: var(--muted); font-size: .8rem;
   display: flex; align-items: center; justify-content: center; gap: .5rem; }
+/* Task #483: WebKit's UA [popover] sets height: fit-content; on a fixed grid with max-height, iOS Safari stretches
+   the popover to max-height and grows every row equally. Use a flex column with height: auto and rigid children so
+   the menu hugs its rows and scrolls only when content exceeds max-height (e.g. expanded Details). */
 .lw-menu { position: absolute; z-index: 25; width: min(264px, calc(100vw - 16px)); min-width: 0; max-width: calc(100vw - 16px);
+  height: auto; display: flex; flex-direction: column; align-items: stretch; align-content: start;
   overflow-y: auto; overscroll-behavior: contain; }
-.lw-menu.is-top { position: fixed; inset: auto; margin: 0; color: var(--text); }
+.lw-menu > :not(.lw-menu-code), .lw-menu-code > *, .lw-menu .ctx-item, .lw-menu .ctx-sep,
+.lw-menu-details, .lw-menu-meta, .lw-menu-sec { flex: none; }
+.lw-menu.is-top { position: fixed; inset: auto; height: auto; align-content: start; margin: 0; color: var(--text); }
 .lw-menu .ctx-ico, .lw-menu .ctx-label { pointer-events: none; }
 .lw-menu-details-btn .lw-menu-chev { margin-left: auto; color: var(--muted); font-size: .78rem; line-height: 1; transition: transform .12s ease-out; pointer-events: none; }
 .lw-menu-details-btn[aria-expanded="true"] .lw-menu-chev { transform: rotate(90deg); }
@@ -894,7 +902,7 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
 .lw-comment-dot, .lw-min-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
 .lw-comment-dot[hidden] { display: none; }
 .lw-sel-btn {
-  position: fixed; inset: auto; margin: 0; padding: 4px 10px 4px 8px; min-height: 30px;
+  position: fixed; inset: auto; height: auto; margin: 0; padding: 4px 10px 4px 8px; min-height: 30px;
   display: inline-flex; align-items: center; gap: 5px;
   border-radius: 999px; border: 1px solid var(--line-strong);
   background: var(--raised); color: var(--text); font: inherit; font-size: 12.5px; font-weight: 600;
@@ -903,4 +911,6 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
 .lw-sel-btn:hover { background: var(--hover); }
 .lw-sel-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .lw-sel-btn[hidden] { display: none; }
-.lw-sel-menu { position: fixed; inset: auto; margin: 0; min-width: 156px; z-index: 95; }
+.lw-sel-menu { position: fixed; inset: auto; height: auto; display: flex; flex-direction: column; align-items: stretch; align-content: start;
+  margin: 0; min-width: 156px; z-index: 95; }
+.lw-sel-menu > * { flex: none; }
