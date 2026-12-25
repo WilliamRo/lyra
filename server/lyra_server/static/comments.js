@@ -1112,7 +1112,7 @@
       if (hadFocus) win.header.focus({preventScroll: true});
     }
 
-    let painted = new Set(), draftMark = null;
+    let painted = new Set(), hlBodies = new Set(), draftMark = null;
     const size = m => m.range.to - m.range.from;
     const innerFirst = (a, b) => size(a) - size(b) || b.id - a.id;        // shortest quote, then the newest
 
@@ -1162,6 +1162,7 @@
       queued = root.requestAnimationFrame(() => {
         queued = null;
         const groups = new Map();
+        const nextBodies = new Set();
         const put = (name, range, priority) => {
           if (!groups.has(name)) { const h = new root.Highlight(); h.priority = priority; groups.set(name, h); }
           groups.get(name).add(range);
@@ -1181,12 +1182,18 @@
             const seg = top.range.cloneRange();
             seg.setStart(...cuts.get(at[i - 1]));
             seg.setEnd(...cuts.get(at[i]));
+            const startNode = seg.startContainer;
+            const bodyEl = (startNode.nodeType === 1 ? startNode : startNode.parentElement)?.closest?.('.msg-body');
+            if (bodyEl) nextBodies.add(bodyEl);
             const state = top.on || (top.id === hoverId ? 'hover' : rest.some(m => m.color === top.color) ? 'deep' : '');
             put('lyra-comment-' + top.color + (state && '-' + state), seg, 0);
             const under = !top.on && top.id !== hoverId && rest.find(m => m.color !== top.color);
             if (under) put('lyra-comment-' + under.color + '-under', seg, 1);
           }
         }
+        for (const b of hlBodies) if (!nextBodies.has(b)) b.classList.remove('has-hl');
+        for (const b of nextBodies) if (!hlBodies.has(b)) b.classList.add('has-hl');
+        hlBodies = nextBodies;
         for (const name of painted) if (!groups.has(name)) root.CSS.highlights.delete(name);
         for (const [name, h] of groups) root.CSS.highlights.set(name, h);
         painted = new Set(groups.keys());
@@ -2889,6 +2896,12 @@
       dismissedOpen.clear();
       loaded.clear();
       drafts = new Map();
+      for (const b of hlBodies) b.classList.remove('has-hl');
+      hlBodies.clear();
+      if (hasHighlights) {
+        for (const name of painted) root.CSS.highlights.delete(name);
+        painted.clear();
+      }
       clearQuoteHighlight(root.document, root);
       notifyWidget();
     }

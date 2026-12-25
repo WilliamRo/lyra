@@ -180,12 +180,16 @@ class Task423InlineCommentPolishE2E(unittest.TestCase):
         by_sel = {}
         for r in css_check['hlRules']:
           by_sel[r['sel']] = r['css']
+          # Task #470 1a: no bare ::highlight(...) selectors may exist in comments.css.
+          for part in r['sel'].split(','):
+            self.assertFalse(part.strip().startswith('::highlight('), f'bare highlight selector: {r["sel"]}')
         for color in COLORS:
-          rest_matches = [css for sel, css in by_sel.items() if f'lyra-comment-{color})' in sel and 'a::highlight' not in sel]
-          self.assertEqual(len(rest_matches), 1, (color, rest_matches))
-          self.assertIn('1.5px', rest_matches[0])
-          self.assertIn('solid', rest_matches[0])
-          self.assertIn('text-underline-offset: 2px', rest_matches[0])
+          rest_key = f'.has-hl::highlight(lyra-comment-{color}), .has-hl ::highlight(lyra-comment-{color})'
+          self.assertIn(rest_key, by_sel, f'missing {rest_key}')
+          rest_css = by_sel[rest_key]
+          self.assertIn('1.5px', rest_css)
+          self.assertIn('solid', rest_css)
+          self.assertIn('text-underline-offset: 2px', rest_css)
 
           for state, mix, width, style, needs_bg in (
             ('deep', '16%', '1.5px', 'solid', True),
@@ -194,7 +198,7 @@ class Task423InlineCommentPolishE2E(unittest.TestCase):
             ('draft', '26%', '2px', 'dashed', True),
             ('under', None, '1.5px', 'solid', False),
           ):
-            key = f'::highlight(lyra-comment-{color}-{state})'
+            key = f'.has-hl::highlight(lyra-comment-{color}-{state}), .has-hl ::highlight(lyra-comment-{color}-{state})'
             self.assertIn(key, by_sel, f'missing {key}')
             css = by_sel[key]
             self.assertIn(width, css, (key, css))
@@ -207,10 +211,10 @@ class Task423InlineCommentPolishE2E(unittest.TestCase):
             else:
               self.assertNotIn('background-color', css, (key, css))
 
-        # Link color override must apply ONLY to the 6 resting highlight names.
+        # Link color override must apply ONLY to the 6 resting highlight names, scoped to .has-hl.
         link_sels = ' '.join(r['sel'] for r in css_check['linkRules'])
         for color in COLORS:
-          self.assertIn(f'a::highlight(lyra-comment-{color})', link_sels)
+          self.assertIn(f'.has-hl a::highlight(lyra-comment-{color})', link_sels)
           for state in ('deep', 'hover', 'active', 'draft', 'under'):
             self.assertNotIn(f'lyra-comment-{color}-{state}', link_sels)
 

@@ -452,10 +452,10 @@ class Task420MobileOverhaulE2E(unittest.TestCase):
 
   def test_05_lazy_css_and_item9_oversized_controls(self):
     c = self.open_page(390, 844, theme='light')
-    # All 3 extracted stylesheets are absent from <head> before their bundles/dialogs open.
+    # Lazy dialog stylesheets stay absent from <head> before opening; quick-switcher.css is first-load (Task #470 1c).
     initial = c.eval("""['favorites.css', 'avatar-editor.css', 'quick-switcher.css']
       .map(f => !!document.querySelector(`link[href*="/static/${f}"]`))""")
-    self.assertEqual(initial, [False, False, False], initial)
+    self.assertEqual(initial, [False, False, True], initial)
 
     # Quick Switcher loads quick-switcher.css.
     self.tap_sel(c, '#qs-open')

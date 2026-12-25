@@ -1,4 +1,4 @@
-/* Lazy dialog styles for #qs-dialog (loaded with the quick-switcher bundle). */
+/* Dialog styles for #qs-dialog (first-load so Ctrl+K paints immediately). */
 dialog.qs { margin-top: 12vh; max-height: calc(100dvh - 12vh - 12px); }
 dialog.qs[open] { display: flex; flex-direction: column; overflow: hidden; }
 dialog.qs .qs-form, dialog.qs .qs-foot { flex: none; }
@@ -19,6 +19,9 @@ html[data-kb="1"] dialog.qs .qs-list { max-height: none; }
 .qs-list { list-style: none; margin: 0; padding: .35rem; max-height: min(60dvh, 420px); overflow-y: auto; }
 .qs-item { display: flex; align-items: center; gap: .6rem; padding: .45rem .55rem; border-radius: 8px; cursor: pointer; }
 .qs-item[aria-selected="true"] { background: var(--selected); }
+.qs-skel { display: flex; align-items: center; gap: .6rem; padding: .45rem .55rem; min-height: 44px; }
+.qs-skel-icon { width: 28px; height: 28px; border-radius: 50%; background: var(--bg-2); flex: none; }
+.qs-skel-body { flex: 1; min-width: 0; display: grid; gap: .35rem; }
 .qs-kind { margin-left: auto; font-size: .72rem; color: var(--muted); }
 .qs-kind.is-cmd { flex: none; padding: .05rem .35rem; border: 1px solid var(--line-strong); border-radius: 5px;
   font-family: var(--font-mono); color: var(--link); }

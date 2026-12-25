@@ -615,7 +615,7 @@ class Task258A1E2ETests(unittest.TestCase):
     qa_shots._start(c, self.proxy.base)
     self.assertEqual(c.eval("document.getElementById('qs-input').placeholder"), 'Search, # for an ID, / for commands')
     self.quick(c, '#')
-    c.wait_for("document.getElementById('qs-dialog').open", timeout=4)
+    c.wait_for("document.getElementById('qs-dialog').open && !document.getElementById('qs-dialog').dataset.qsLoading", timeout=4)
     self.assertEqual(c.eval(self.QS)['empty'], 'Type a number after # to open that message, task, chat or project')
 
     # A task, a chat and a project that share one ID, and a message that has it too (search stubbed and held).

@@ -23,163 +23,193 @@
 [data-color="mint"]  { --c-bar: var(--comment-mint-bar); }
 
 /* In-text CSS Custom Highlight API states: resting / deep / hover / active / draft / under */
-.msg-body::highlight(lyra-comment-amber),
-.msg-body ::highlight(lyra-comment-amber) {
+.has-hl::highlight(lyra-comment-amber),
+.has-hl ::highlight(lyra-comment-amber) {
   background-color: var(--comment-amber); color: var(--text);
   text-decoration: underline solid var(--comment-amber-bar) 1.5px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-amber-deep) {
+.has-hl::highlight(lyra-comment-amber-deep),
+.has-hl ::highlight(lyra-comment-amber-deep) {
   background-color: color-mix(in srgb, var(--comment-amber), var(--comment-amber-bar) 16%); color: var(--text);
   text-decoration: underline solid var(--comment-amber-bar) 1.5px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-amber-hover) {
+.has-hl::highlight(lyra-comment-amber-hover),
+.has-hl ::highlight(lyra-comment-amber-hover) {
   background-color: color-mix(in srgb, var(--comment-amber), var(--comment-amber-bar) 16%); color: var(--text);
   text-decoration: underline solid var(--comment-amber-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-amber-active) {
+.has-hl::highlight(lyra-comment-amber-active),
+.has-hl ::highlight(lyra-comment-amber-active) {
   background-color: color-mix(in srgb, var(--comment-amber), var(--comment-amber-bar) 26%); color: var(--text);
   text-decoration: underline solid var(--comment-amber-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-amber-draft) {
+.has-hl::highlight(lyra-comment-amber-draft),
+.has-hl ::highlight(lyra-comment-amber-draft) {
   background-color: color-mix(in srgb, var(--comment-amber), var(--comment-amber-bar) 26%); color: var(--text);
   text-decoration: underline dashed var(--comment-amber-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-amber-under) {
+.has-hl::highlight(lyra-comment-amber-under),
+.has-hl ::highlight(lyra-comment-amber-under) {
   text-decoration: underline solid var(--comment-amber-bar) 1.5px; text-underline-offset: 2px;
 }
 
-.msg-body::highlight(lyra-comment-peach),
-.msg-body ::highlight(lyra-comment-peach) {
+.has-hl::highlight(lyra-comment-peach),
+.has-hl ::highlight(lyra-comment-peach) {
   background-color: var(--comment-peach); color: var(--text);
   text-decoration: underline solid var(--comment-peach-bar) 1.5px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-peach-deep) {
+.has-hl::highlight(lyra-comment-peach-deep),
+.has-hl ::highlight(lyra-comment-peach-deep) {
   background-color: color-mix(in srgb, var(--comment-peach), var(--comment-peach-bar) 16%); color: var(--text);
   text-decoration: underline solid var(--comment-peach-bar) 1.5px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-peach-hover) {
+.has-hl::highlight(lyra-comment-peach-hover),
+.has-hl ::highlight(lyra-comment-peach-hover) {
   background-color: color-mix(in srgb, var(--comment-peach), var(--comment-peach-bar) 16%); color: var(--text);
   text-decoration: underline solid var(--comment-peach-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-peach-active) {
+.has-hl::highlight(lyra-comment-peach-active),
+.has-hl ::highlight(lyra-comment-peach-active) {
   background-color: color-mix(in srgb, var(--comment-peach), var(--comment-peach-bar) 26%); color: var(--text);
   text-decoration: underline solid var(--comment-peach-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-peach-draft) {
+.has-hl::highlight(lyra-comment-peach-draft),
+.has-hl ::highlight(lyra-comment-peach-draft) {
   background-color: color-mix(in srgb, var(--comment-peach), var(--comment-peach-bar) 26%); color: var(--text);
   text-decoration: underline dashed var(--comment-peach-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-peach-under) {
+.has-hl::highlight(lyra-comment-peach-under),
+.has-hl ::highlight(lyra-comment-peach-under) {
   text-decoration: underline solid var(--comment-peach-bar) 1.5px; text-underline-offset: 2px;
 }
 
-.msg-body::highlight(lyra-comment-rose),
-.msg-body ::highlight(lyra-comment-rose) {
+.has-hl::highlight(lyra-comment-rose),
+.has-hl ::highlight(lyra-comment-rose) {
   background-color: var(--comment-rose); color: var(--text);
   text-decoration: underline solid var(--comment-rose-bar) 1.5px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-rose-deep) {
+.has-hl::highlight(lyra-comment-rose-deep),
+.has-hl ::highlight(lyra-comment-rose-deep) {
   background-color: color-mix(in srgb, var(--comment-rose), var(--comment-rose-bar) 16%); color: var(--text);
   text-decoration: underline solid var(--comment-rose-bar) 1.5px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-rose-hover) {
+.has-hl::highlight(lyra-comment-rose-hover),
+.has-hl ::highlight(lyra-comment-rose-hover) {
   background-color: color-mix(in srgb, var(--comment-rose), var(--comment-rose-bar) 16%); color: var(--text);
   text-decoration: underline solid var(--comment-rose-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-rose-active) {
+.has-hl::highlight(lyra-comment-rose-active),
+.has-hl ::highlight(lyra-comment-rose-active) {
   background-color: color-mix(in srgb, var(--comment-rose), var(--comment-rose-bar) 26%); color: var(--text);
   text-decoration: underline solid var(--comment-rose-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-rose-draft) {
+.has-hl::highlight(lyra-comment-rose-draft),
+.has-hl ::highlight(lyra-comment-rose-draft) {
   background-color: color-mix(in srgb, var(--comment-rose), var(--comment-rose-bar) 26%); color: var(--text);
   text-decoration: underline dashed var(--comment-rose-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-rose-under) {
+.has-hl::highlight(lyra-comment-rose-under),
+.has-hl ::highlight(lyra-comment-rose-under) {
   text-decoration: underline solid var(--comment-rose-bar) 1.5px; text-underline-offset: 2px;
 }
 
-.msg-body::highlight(lyra-comment-lilac),
-.msg-body ::highlight(lyra-comment-lilac) {
+.has-hl::highlight(lyra-comment-lilac),
+.has-hl ::highlight(lyra-comment-lilac) {
   background-color: var(--comment-lilac); color: var(--text);
   text-decoration: underline solid var(--comment-lilac-bar) 1.5px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-lilac-deep) {
+.has-hl::highlight(lyra-comment-lilac-deep),
+.has-hl ::highlight(lyra-comment-lilac-deep) {
   background-color: color-mix(in srgb, var(--comment-lilac), var(--comment-lilac-bar) 16%); color: var(--text);
   text-decoration: underline solid var(--comment-lilac-bar) 1.5px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-lilac-hover) {
+.has-hl::highlight(lyra-comment-lilac-hover),
+.has-hl ::highlight(lyra-comment-lilac-hover) {
   background-color: color-mix(in srgb, var(--comment-lilac), var(--comment-lilac-bar) 16%); color: var(--text);
   text-decoration: underline solid var(--comment-lilac-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-lilac-active) {
+.has-hl::highlight(lyra-comment-lilac-active),
+.has-hl ::highlight(lyra-comment-lilac-active) {
   background-color: color-mix(in srgb, var(--comment-lilac), var(--comment-lilac-bar) 26%); color: var(--text);
   text-decoration: underline solid var(--comment-lilac-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-lilac-draft) {
+.has-hl::highlight(lyra-comment-lilac-draft),
+.has-hl ::highlight(lyra-comment-lilac-draft) {
   background-color: color-mix(in srgb, var(--comment-lilac), var(--comment-lilac-bar) 26%); color: var(--text);
   text-decoration: underline dashed var(--comment-lilac-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-lilac-under) {
+.has-hl::highlight(lyra-comment-lilac-under),
+.has-hl ::highlight(lyra-comment-lilac-under) {
   text-decoration: underline solid var(--comment-lilac-bar) 1.5px; text-underline-offset: 2px;
 }
 
-.msg-body::highlight(lyra-comment-sky),
-.msg-body ::highlight(lyra-comment-sky) {
+.has-hl::highlight(lyra-comment-sky),
+.has-hl ::highlight(lyra-comment-sky) {
   background-color: var(--comment-sky); color: var(--text);
   text-decoration: underline solid var(--comment-sky-bar) 1.5px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-sky-deep) {
+.has-hl::highlight(lyra-comment-sky-deep),
+.has-hl ::highlight(lyra-comment-sky-deep) {
   background-color: color-mix(in srgb, var(--comment-sky), var(--comment-sky-bar) 16%); color: var(--text);
   text-decoration: underline solid var(--comment-sky-bar) 1.5px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-sky-hover) {
+.has-hl::highlight(lyra-comment-sky-hover),
+.has-hl ::highlight(lyra-comment-sky-hover) {
   background-color: color-mix(in srgb, var(--comment-sky), var(--comment-sky-bar) 16%); color: var(--text);
   text-decoration: underline solid var(--comment-sky-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-sky-active) {
+.has-hl::highlight(lyra-comment-sky-active),
+.has-hl ::highlight(lyra-comment-sky-active) {
   background-color: color-mix(in srgb, var(--comment-sky), var(--comment-sky-bar) 26%); color: var(--text);
   text-decoration: underline solid var(--comment-sky-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-sky-draft) {
+.has-hl::highlight(lyra-comment-sky-draft),
+.has-hl ::highlight(lyra-comment-sky-draft) {
   background-color: color-mix(in srgb, var(--comment-sky), var(--comment-sky-bar) 26%); color: var(--text);
   text-decoration: underline dashed var(--comment-sky-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-sky-under) {
+.has-hl::highlight(lyra-comment-sky-under),
+.has-hl ::highlight(lyra-comment-sky-under) {
   text-decoration: underline solid var(--comment-sky-bar) 1.5px; text-underline-offset: 2px;
 }
 
-.msg-body::highlight(lyra-comment-mint),
-.msg-body ::highlight(lyra-comment-mint) {
+.has-hl::highlight(lyra-comment-mint),
+.has-hl ::highlight(lyra-comment-mint) {
   background-color: var(--comment-mint); color: var(--text);
   text-decoration: underline solid var(--comment-mint-bar) 1.5px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-mint-deep) {
+.has-hl::highlight(lyra-comment-mint-deep),
+.has-hl ::highlight(lyra-comment-mint-deep) {
   background-color: color-mix(in srgb, var(--comment-mint), var(--comment-mint-bar) 16%); color: var(--text);
   text-decoration: underline solid var(--comment-mint-bar) 1.5px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-mint-hover) {
+.has-hl::highlight(lyra-comment-mint-hover),
+.has-hl ::highlight(lyra-comment-mint-hover) {
   background-color: color-mix(in srgb, var(--comment-mint), var(--comment-mint-bar) 16%); color: var(--text);
   text-decoration: underline solid var(--comment-mint-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-mint-active) {
+.has-hl::highlight(lyra-comment-mint-active),
+.has-hl ::highlight(lyra-comment-mint-active) {
   background-color: color-mix(in srgb, var(--comment-mint), var(--comment-mint-bar) 26%); color: var(--text);
   text-decoration: underline solid var(--comment-mint-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-mint-draft) {
+.has-hl::highlight(lyra-comment-mint-draft),
+.has-hl ::highlight(lyra-comment-mint-draft) {
   background-color: color-mix(in srgb, var(--comment-mint), var(--comment-mint-bar) 26%); color: var(--text);
   text-decoration: underline dashed var(--comment-mint-bar) 2px; text-underline-offset: 2px;
 }
-::highlight(lyra-comment-mint-under) {
+.has-hl::highlight(lyra-comment-mint-under),
+.has-hl ::highlight(lyra-comment-mint-under) {
   text-decoration: underline solid var(--comment-mint-bar) 1.5px; text-underline-offset: 2px;
 }
 
 /* Keep links readable inside resting highlighted ranges in both themes */
-.msg-body a::highlight(lyra-comment-amber),
-.msg-body a::highlight(lyra-comment-peach),
-.msg-body a::highlight(lyra-comment-rose),
-.msg-body a::highlight(lyra-comment-lilac),
-.msg-body a::highlight(lyra-comment-sky),
-.msg-body a::highlight(lyra-comment-mint) { color: var(--link); }
+.has-hl a::highlight(lyra-comment-amber),
+.has-hl a::highlight(lyra-comment-peach),
+.has-hl a::highlight(lyra-comment-rose),
+.has-hl a::highlight(lyra-comment-lilac),
+.has-hl a::highlight(lyra-comment-sky),
+.has-hl a::highlight(lyra-comment-mint) { color: var(--link); }
 
 /* Thread count badge in message footer */
 .comment-count { gap: 5px; }

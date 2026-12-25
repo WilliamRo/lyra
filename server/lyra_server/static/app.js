@@ -658,6 +658,7 @@ function scheduleIdlePrefetch() {
     ensureImgPop().catch(() => {});
     ensureComments().catch(() => {});
     ensurePins().catch(() => {});
+    MOD.lazy.load('quick-switcher').catch(() => {});
     if (!isGuest()) ensureMemoryCitations().catch(() => {});
   };
   if (typeof window.requestIdleCallback === 'function') {
@@ -1581,9 +1582,14 @@ function showLogin(ended = false, error) {
   S.agentPages = { hosts: 1, groups: {}, pools: {}, revoked: 1 };
   S.qs.page = 1; S.qs.sel = 0;
   S.qs.msgSeq = (S.qs.msgSeq || 0) + 1;
+  S.qs.widgetSeq = (S.qs.widgetSeq || 0) + 1;
+  S.qs.remoteSeq = (S.qs.remoteSeq || 0) + 1;
+  clearTimeout(S.qs.remoteTimer);
   clearTimeout(S.qs.msgTimer);
+  clearTimeout(S.qs.widgetTimer);
   if (S.qs.msgAbort) { S.qs.msgAbort.abort(); S.qs.msgAbort = null; }
-  S.qs.all = []; S.qs.items = []; S.qs.msgs = []; S.qs.msgQ = '';
+  if (S.qs.widgetAbort) { S.qs.widgetAbort.abort(); S.qs.widgetAbort = null; }
+  S.qs.all = []; S.qs.items = []; S.qs.msgs = []; S.qs.msgQ = ''; S.qs.widgets = []; S.qs.widgetQ = '';
   S.servers.page = 1; S.servers.loaded = S.servers.loading = false; S.servers.seq += 1;
   senateLoadSeq += 1;
   senateLoading = false;
@@ -14291,10 +14297,65 @@ function resolveRecentItem(entry, byKey) {
 
 $('qs-open').addEventListener('click', openQuick);
 $('qs-kbd').textContent = IS_MAC ? '⌘ K' : 'Ctrl K';
+let qsLoadSeq = 0;
+$('qs-dialog')?.querySelector('.qs-form')?.addEventListener('submit', (ev) => { ev.preventDefault(); });
+$('qs-input')?.addEventListener('keydown', (ev) => {
+  if ($('qs-dialog')?.dataset.qsLoading === '1' && ev.key === 'Enter') ev.preventDefault();
+});
+$('qs-dialog')?.addEventListener('close', () => {
+  delete $('qs-dialog').dataset.qsLoading;
+  qsLoadSeq++;
+});
+$('qs-dialog')?.addEventListener('click', (ev) => {
+  const d = $('qs-dialog');
+  if (d.dataset.qsLoading !== '1' || ev.target !== d) return;
+  const r = d.getBoundingClientRect();
+  if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom
+    || (ev.clientX === 0 && ev.clientY === 0)) {
+    d.close();
+  }
+});
+function renderQuickSkeleton() {
+  const list = clear($('qs-list'));
+  list.append(h('li', { class: 'sr-only', role: 'status', text: 'Loading quick switcher…' }));
+  for (const [a, b] of [['w-45', 'w-70'], ['w-60', 'w-85'], ['w-40', 'w-55'], ['w-55', 'w-70']]) {
+    list.append(h('li', { class: 'qs-skel', 'aria-hidden': 'true' },
+      h('span', { class: 'qs-skel-icon' }),
+      h('span', { class: 'qs-skel-body' }, h('span', { class: 'skel-bar ' + a }), h('span', { class: 'skel-bar ' + b }))));
+  }
+  const pager = $('qs-pager');
+  if (pager) { clear(pager); pager.hidden = true; }
+  const hint = $('qs-dialog')?.querySelector('.qs-hint');
+  if (hint) hint.textContent = 'Loading…';
+  $('qs-input').setAttribute('aria-activedescendant', '');
+}
 function openQuick() {
-  if (!S.board) return;
-  $('qs-input').value = '';
-  return openPanel('quick-switcher', () => LyraQuickSwitcher.openQuick());
+  if (!S.board || $('main').hidden) return;
+  if (MOD.lazy.isLoaded('quick-switcher')) {
+    $('qs-input').value = '';
+    return openPanel('quick-switcher', () => LyraQuickSwitcher.openQuick());
+  }
+  const d = $('qs-dialog');
+  if (!d.open) {
+    $('qs-input').value = '';
+    renderQuickSkeleton();
+    d.dataset.qsLoading = '1';
+    d.showModal();
+  }
+  $('qs-input').focus({ preventScroll: true });
+  const seq = ++qsLoadSeq, session = S.session;
+  const waiting = () => seq === qsLoadSeq && session === S.session && session !== signingOut
+    && !!S.me && !$('main').hidden && d.open;
+  return MOD.lazy.load('quick-switcher').then(() => {
+    if (!waiting()) return;
+    delete d.dataset.qsLoading;
+    LyraQuickSwitcher.openQuick({ preserveInput: true });
+  }, (err) => {
+    if (!waiting()) return;
+    delete d.dataset.qsLoading;
+    d.close();
+    panelError(err);
+  });
 }
 
 function stepConversation(dir) {

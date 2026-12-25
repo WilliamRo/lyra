@@ -686,18 +686,20 @@ class Task453E2E(unittest.TestCase):
     self.assertEqual(self.sent('\\/(revoke|compact)$'), [])
 
   def test_14_a_panel_that_opens_above_a_question_has_the_keyboard(self):
-    c = self.open(hold=('quick-switcher.js',))
+    c = self.open(hold=('avatar-editor.js',))
     c.eval("LyraLazy.load('alert-dialog').then(() => 0)")
-    revoke = self.details(self.ada) + '.control-danger button'
-    self.key('k', 75, modifiers=2)                             # the quick switcher, still loading
+    details = self.details(self.ada)
+    edit = details + '[data-tip="Edit name & avatar"]'
+    revoke = details + '.control-danger button'
+    self.click(edit)                                           # the profile editor, still loading
     self.click(revoke)
     self.shown()
-    self.let('quick-switcher.js')
-    c.wait_for("$('qs-dialog').open", timeout=8)
-    self.key('ArrowDown', 40)
-    self.assertEqual(c.eval("[S.qs.sel, document.activeElement.id]"), [1, 'qs-input'])
+    self.let('avatar-editor.js')
+    c.wait_for("$('avatar-dialog').open && document.activeElement?.id === 'av-name'", timeout=8)
+    c.send('Input.insertText', {'text': 'X'})
+    self.assertEqual(c.eval("[$('av-name').value, document.activeElement.id]"), ['X', 'av-name'])
     self.escape()
-    c.wait_for("!$('qs-dialog').open", timeout=4)
+    c.wait_for("!$('avatar-dialog').open", timeout=4)
     self.assertEqual(self.shown()['keyboard'], 'Cancel')
     self.escape()
     self.assertFalse(self.is_open())

@@ -11,7 +11,7 @@
     "agent-menu.js": "f8aaed63",
     "alert-dialog.js": "c75b420f",
     "app.css": "ed7bb4e6",
-    "app.js": "274e95f1",
+    "app.js": "1605e7cc",
     "atrium.css": "3934216e",
     "atrium.js": "0687e5c3",
     "attachments.css": "bdda04ff",
@@ -24,8 +24,8 @@
     "brand.js": "0d5aad1f",
     "chat-swipe.css": "6602cd56",
     "chat-swipe.js": "555bbc33",
-    "comments.css": "93ca889a",
-    "comments.js": "0d07730a",
+    "comments.css": "4a660298",
+    "comments.js": "bd2d46d5",
     "compact-runs.css": "a67be6d6",
     "compact-runs.js": "a7a1b48d",
     "connect-prompt.js": "e7f5d4d7",
@@ -58,8 +58,8 @@
     "quick-choices.css": "028eb126",
     "quick-choices.js": "c9907fe9",
     "quick-refs.js": "2b7fc0d0",
-    "quick-switcher.css": "730fb09e",
-    "quick-switcher.js": "049d5037",
+    "quick-switcher.css": "39e1c3e2",
+    "quick-switcher.js": "d44abcb0",
     "reaction-picker.css": "eec6688e",
     "reaction-picker.js": "8bb98549",
     "reactions.css": "45e891cc",
@@ -325,7 +325,7 @@
     },
   };
 
-  var IDLE_PREFETCH = ['members', 'imgpop', 'comments', 'memory-citations', 'pins', 'roster-reorder', 'viewport-zoom', 'work-pop'];
+  var IDLE_PREFETCH = ['members', 'imgpop', 'comments', 'memory-citations', 'pins', 'roster-reorder', 'viewport-zoom', 'work-pop', 'quick-switcher'];
 
   var CSS_ORDER = [
     'vendor/katex/katex.min.css',

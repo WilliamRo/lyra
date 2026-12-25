@@ -16,7 +16,7 @@ import test_task310_b2_e2e as tls
 import test_task335_e2e as federation
 from cdp import Chrome
 
-PANELS = ('projects-ui', 'avatar-editor', 'signin-prompt', 'quick-switcher')
+PANELS = ('projects-ui', 'avatar-editor', 'signin-prompt')
 
 
 @unittest.skipUnless(os.environ.get('LYRA_BROWSER_TESTS') == '1', 'set LYRA_BROWSER_TESTS=1 to run Chrome tests')
@@ -353,7 +353,8 @@ class Task337E2E(unittest.TestCase):
     c.send('Input.insertText', {'text': 'Gem'})
     self.click(c, f"""#qs-list [data-qs-key="agent:{self.board.ids['gem']}"]""")
     c.wait_for("!$('qs-dialog').open && $('conv-header').textContent.includes('Gem')", timeout=10)
-    self.assertEqual(self.loads(), ['quick-switcher'])
+    self.assertTrue(c.eval("LyraLazy.isLoaded('quick-switcher')"))
+    self.assertEqual(self.loads(), [])
     self.assertEqual(c.console_problems(), [])
 
   def test_signed_out_self_host_prompt(self):
@@ -405,16 +406,16 @@ class Task337E2E(unittest.TestCase):
     c.wait_for("$('task-history-dialog').open && TH.timeline && !TH.loading", timeout=10)
 
   def test_delayed_switcher_and_nested_timeline(self):
-    c = self.start()
+    c = self.start(save_data=True)
     switcher = self.proxy.qa.hold_next('/static/quick-switcher.js', method='GET')
     self.addCleanup(switcher.set)
     self.key(c, 'k', 75, modifiers=2)
-    c.wait_for("""!!document.querySelector('script[src*="quick-switcher.js"]')""", timeout=10)
-    # Returning to the original tab cannot make the earlier Ctrl+K current again.
-    self.click(c, '.tab[data-tab="projects"]')
-    self.click(c, '.tab[data-tab="chats"]')
+    c.wait_for("""$('qs-dialog').open && $('qs-dialog').dataset.qsLoading === '1' && !!document.querySelector('script[src*="quick-switcher.js"]')""", timeout=10)
+    # Closing the loading quick switcher cancels the pending handoff when quick-switcher.js arrives.
+    self.key(c, 'Escape', 27)
+    c.wait_for("!$('qs-dialog').open", timeout=4)
     switcher.set()
-    c.wait_for("LyraLazy.isLoaded('quick-switcher') && LyraLazy.isLoaded('projects-ui')", timeout=10)
+    c.wait_for("LyraLazy.isLoaded('quick-switcher')", timeout=10)
     self.assertFalse(c.eval("$('qs-dialog').open"))
     c.eval(f'openConv({self.board.task_conv}, {{user:true}})')
     c.wait_for("$('task-strip').dataset.taskId && !$('task-strip').hidden", timeout=10)
