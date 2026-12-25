@@ -132,7 +132,7 @@ def _parse_sse_cursor(raw_last, oldest, latest, *, enforce_cap=False):
 def personal_layer_audience(ev, principal):
   kind = ev.get('type')
   payload = ev.get('payload') or {}
-  if kind in ('skill', 'skill_read', 'atrium'):
+  if kind in ('skill', 'skill_read', 'atrium', 'wakeup'):
     return bool(principal and principal['kind'] == 'owner')
   if kind == 'guest_atrium':
     return bool(principal and principal['kind'] == 'guest' and payload.get('principal_id') == principal['id'])

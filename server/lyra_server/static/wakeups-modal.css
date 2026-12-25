@@ -1,0 +1,420 @@
+/* Lyra wakeups-modal.css: Owner-only lazy Wakeups management dialog (Task #480). */
+dialog.sheet.wk-dialog {
+  width: min(740px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  overflow: hidden;
+}
+dialog.sheet.wk-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.wk-head {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: .75rem;
+  padding: .9rem 1rem .75rem 1.15rem;
+  border-bottom: 1px solid var(--line);
+}
+.wk-head-title {
+  min-width: 0;
+  display: grid;
+  gap: .2rem;
+}
+.wk-title-row {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  flex-wrap: wrap;
+}
+#wk-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-weight: 500;
+  font-size: 1.08rem;
+}
+.wk-summary {
+  margin: 0;
+  font-size: .8rem;
+}
+.wk-conn {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  padding: .08rem .48rem;
+  border-radius: var(--r-pill, 999px);
+  font-size: .7rem;
+  font-weight: 600;
+  border: 1px solid var(--line);
+}
+.wk-conn::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.wk-conn.is-live {
+  color: var(--ok);
+  background: var(--ok-wash);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+}
+.wk-conn.is-live::before {
+  background: var(--ok);
+}
+.wk-conn.is-off {
+  color: var(--warn);
+  background: var(--warn-wash);
+  border-color: color-mix(in srgb, var(--warn) 38%, transparent);
+}
+.wk-conn.is-off::before {
+  background: var(--warn);
+}
+.wk-head-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+}
+.wk-refresh {
+  min-height: 34px;
+  padding: 0 .7rem;
+  font-size: .8rem;
+}
+.wk-filters {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+  padding: .55rem 1.15rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--card);
+}
+.wk-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  min-height: 30px;
+  padding: 0 .65rem;
+  border-radius: var(--r-pill, 999px);
+  --ctl-r: var(--r-pill, 999px);
+  font-size: .78rem;
+  font-weight: 500;
+  color: var(--muted);
+  --ctl-bg: transparent;
+  --ctl-bd: var(--line);
+  border: 1px solid var(--ctl-bd);
+  background: var(--ctl-bg);
+  cursor: pointer;
+}
+.wk-filter:hover:not(:disabled) {
+  color: var(--text);
+  --ctl-bg: var(--hover);
+  --ctl-bd: var(--line-strong);
+}
+.wk-filter.is-active {
+  color: var(--accent);
+  font-weight: 600;
+  --ctl-bg: color-mix(in srgb, var(--accent) 13%, transparent);
+  --ctl-bd: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.wk-filter-count {
+  font-size: .7rem;
+  opacity: .82;
+}
+.wk-banner {
+  flex: none;
+  padding: .5rem 1.15rem;
+  font-size: .8rem;
+  color: var(--warn);
+  background: var(--warn-wash);
+  border-bottom: 1px solid color-mix(in srgb, var(--warn) 30%, transparent);
+}
+.wk-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: .85rem 1.15rem max(1rem, env(safe-area-inset-bottom));
+  display: grid;
+  gap: 1.05rem;
+  align-content: start;
+}
+.wk-section {
+  display: grid;
+  gap: .5rem;
+}
+.wk-section-head {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+}
+.wk-section-head h3 {
+  margin: 0;
+  font-size: .74rem;
+  font-weight: 700;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.wk-section-count {
+  font-size: .72rem;
+  font-weight: 600;
+  color: var(--muted);
+  padding: .02rem .42rem;
+  border-radius: var(--r-pill, 999px);
+  background: var(--bg-2);
+}
+.wk-list {
+  display: grid;
+  gap: .55rem;
+}
+.wk-row {
+  display: grid;
+  gap: .42rem;
+  padding: .72rem .85rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+  min-width: 0;
+}
+.wk-row.is-armed {
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+}
+.wk-row.is-queued {
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--line));
+}
+.wk-row.is-retry {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+}
+.wk-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  flex-wrap: wrap;
+}
+.wk-row-who {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.wk-agent {
+  font-size: .88rem;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.wk-kind-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: .05rem .45rem;
+  border-radius: 6px;
+  font-size: .7rem;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+}
+.wk-id {
+  font-size: .74rem;
+}
+.wk-status {
+  flex: none;
+  white-space: nowrap;
+}
+.wk-row-main {
+  display: grid;
+  gap: .15rem;
+  min-width: 0;
+}
+.wk-trigger {
+  font-size: .86rem;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.wk-where {
+  font-size: .78rem;
+  overflow-wrap: anywhere;
+}
+.wk-note {
+  margin: .1rem 0 0;
+  padding: .42rem .6rem;
+  border-left: 2px solid var(--line-strong);
+  border-radius: 0 6px 6px 0;
+  background: var(--bg-2);
+  font-size: .81rem;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.wk-detail {
+  margin: 0;
+  font-size: .77rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.wk-detail.is-bad {
+  color: var(--bad);
+}
+.wk-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem;
+  padding-top: .15rem;
+}
+.wk-act-btn {
+  min-height: 30px;
+  padding: 0 .62rem;
+  font-size: .78rem;
+}
+.wk-empty {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: .45rem;
+  padding: 2.2rem 1rem;
+}
+.wk-empty-title {
+  margin: 0;
+  font-size: .92rem;
+  font-weight: 600;
+  color: var(--text);
+}
+.wk-empty-sub {
+  margin: 0;
+  font-size: .82rem;
+  max-width: 34ch;
+}
+.wk-skel-wrap {
+  display: grid;
+  gap: .6rem;
+}
+.wk-skel-card {
+  display: grid;
+  gap: .45rem;
+  padding: .8rem .85rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+}
+.wk-skel-top { width: 42%; height: 12px; }
+.wk-skel-mid { width: 78%; height: 11px; }
+.wk-skel-bot { width: 32%; height: 10px; }
+
+/* Nested cancel confirmation dialog */
+dialog.sheet.wk-cancel-dialog {
+  width: min(460px, calc(100vw - 32px));
+}
+.wk-cancel-form {
+  padding-bottom: 0;
+}
+.wk-cancel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+}
+.wk-cancel-head h3 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+.wk-confirm-box {
+  display: grid;
+  gap: .3rem;
+  padding: .65rem .75rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  font-size: .83rem;
+}
+.wk-confirm-meta,
+.wk-confirm-trigger,
+.wk-confirm-note,
+.wk-confirm-queued {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.wk-confirm-queued {
+  font-size: .78rem;
+  color: var(--warn);
+}
+.wk-confirm-note {
+  margin: .15rem 0 0;
+  padding-left: .55rem;
+  border-left: 2px solid var(--line-strong);
+  color: var(--muted);
+}
+.wk-confirm-warn {
+  margin: 0;
+  padding: .55rem .7rem;
+  border-radius: 8px;
+  font-size: .81rem;
+  color: var(--warn);
+  background: var(--warn-wash);
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
+}
+.wk-cancel-label {
+  display: grid;
+  gap: .3rem;
+  font-size: .82rem;
+  color: var(--muted);
+}
+.wk-cancel-label input {
+  width: 100%;
+  box-sizing: border-box;
+}
+.wk-cancel-err {
+  margin: 0;
+}
+.wk-cancel-err[hidden] {
+  display: none;
+}
+
+@media (width < 640px), (pointer: coarse) {
+  .wk-filter {
+    min-height: 36px;
+    padding: 0 .75rem;
+  }
+  .wk-act-btn,
+  .wk-refresh {
+    min-height: 40px;
+    padding: 0 .75rem;
+  }
+  .wk-cancel-label input {
+    font-size: max(16px, .9rem);
+    min-height: 44px;
+  }
+}
+
+@media (width < 640px) {
+  dialog.sheet.wk-dialog {
+    width: calc(100dvw - 16px);
+    max-width: calc(100% - 16px);
+    max-height: calc(100dvh - 16px);
+  }
+  .wk-head {
+    padding: .75rem .75rem .65rem .9rem;
+  }
+  .wk-filters {
+    padding: .5rem .9rem;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .wk-filter {
+    flex: none;
+  }
+  .wk-banner {
+    padding: .45rem .9rem;
+  }
+  .wk-body {
+    padding: .75rem .9rem max(.85rem, env(safe-area-inset-bottom));
+  }
+  dialog.sheet.wk-cancel-dialog {
+    width: calc(100dvw - 24px);
+    max-width: calc(100% - 24px);
+  }
+}

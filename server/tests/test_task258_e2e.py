@@ -668,18 +668,18 @@ class Task258A1E2ETests(unittest.TestCase):
     self.quick(c, f'#{gone}')
     c.wait_for(f"[...document.querySelectorAll('#qs-list .qs-item')].some(li => li.dataset.qsKey === 'id-conv:{gone}')", timeout=8)
 
-    # "/" lists the Senate commands; letters filter by name or alias; Enter opens the section.
+    # "/" lists the Senate & tool commands; letters filter by name or alias; Enter opens the section.
     self.quick(c, '/')
-    c.wait_for("document.querySelectorAll('#qs-list .qs-item').length === 4", timeout=6)
+    c.wait_for("document.querySelectorAll('#qs-list .qs-item').length === 5", timeout=6)
     qs = c.eval(self.QS)
-    self.assertEqual([r['kind'] for r in qs['rows']], ['/control', '/invites', '/pools', '/storage'])
+    self.assertEqual([r['kind'] for r in qs['rows']], ['/control', '/invites', '/pools', '/storage', '/wakeups'])
     self.assertTrue(all(r['cmd'] and r['glyph'] == '/' for r in qs['rows']))
     self.assertEqual(qs['sections'], ['Senate'])
-    self.assertEqual(qs['hint'], 'Commands open a Senate section. Type to filter, Enter to open')
+    self.assertEqual(qs['hint'], 'Commands open a Senate section or tool. Type to filter, Enter to open')
     for theme in ('dark', 'light'):
       _theme(c, theme)
       _shot(c, f'258-r3-1440-{theme}-commands')
-    for typed, want in (('/wake', ['Agent control']), ('/quota', ['Account pools']), ('/st', ['Lyra Server Storage'])):
+    for typed, want in (('/agents', ['Agent control']), ('/wake', ['Wakeups']), ('/quota', ['Account pools']), ('/st', ['Lyra Server Storage'])):
       self.quick(c, typed)
       c.wait_for(f"[...document.querySelectorAll('#qs-list .qs-item .conv-title')].map(t => t.textContent).join('|') === {json.dumps('|'.join(want))}", timeout=4)
     _key(c, 'Enter', 'Enter', 13)
@@ -693,7 +693,7 @@ class Task258A1E2ETests(unittest.TestCase):
     for theme in ('dark', 'light'):
       _theme(cm, theme)
       self.quick(cm, '/')
-      cm.wait_for("document.querySelectorAll('#qs-list .qs-item').length === 4", timeout=6)
+      cm.wait_for("document.querySelectorAll('#qs-list .qs-item').length === 5", timeout=6)
       over = cm.eval("(() => { const d = document.getElementById('qs-dialog'); return d.scrollWidth - d.clientWidth; })()")
       self.assertLessEqual(over, 1)
       _shot(cm, f'258-r3-390-{theme}-commands')

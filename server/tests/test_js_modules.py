@@ -30,7 +30,7 @@ MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avata
 SCANNED = MODULES + ['alert-dialog.js', 'favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js', 'scroll-spy.js',
                      'projects-ui.js', 'avatar-editor.js', 'signin-prompt.js', 'quick-switcher.js', 'widgets.js',
                      'widget-hdf5.js', 'widget-hdf5-worker.js',
-                     'chat-menus.js', 'message-details.js', 'agent-details.js', 'editor-shell.js']
+                     'chat-menus.js', 'message-details.js', 'agent-details.js', 'editor-shell.js', 'wakeups-modal.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 RESULT_RE = re.compile(r'<pre id="lyra-result">(.*?)</pre>', re.S)
 
@@ -244,7 +244,8 @@ class StaticHygieneTests(unittest.TestCase):
                      '/static/quick-choices.js', '/static/quick-choices.css',
                      '/static/widget-files.js', '/static/widget-hdf5.js', '/static/widget-hdf5-worker.js',
                      '/static/chat-menus.js', '/static/message-details.js', '/static/message-details.css',
-                     '/static/agent-details.js', '/static/editor-shell.js', '/static/board-extra.js', '/static/select.js'):
+                     '/static/agent-details.js', '/static/editor-shell.js', '/static/board-extra.js', '/static/select.js',
+                     '/static/wakeups-modal.js', '/static/wakeups-modal.css'):
       self.assertNotIn(deferred, stripped, f'{deferred} must be lazy-loaded, not eager in index.html')
 
   def test_static_asset_version_stamps_are_current(self):
@@ -363,6 +364,8 @@ class StaticHygieneTests(unittest.TestCase):
       # ensureQuickRefs is invoked by the switcher, after its label helper is available.
       ('quick-switcher.js', 'quick-refs.js'): {'LyraQuickRefs'},
       ('quick-refs.js', 'quick-switcher.js'): {'quickConvLabel'},
+      # Task #480: /wakeups in quick-refs.js awaits MOD.lazy.load('wakeups-modal') before calling LyraWakeupsModal.open().
+      ('quick-refs.js', 'wakeups-modal.js'): {'LyraWakeupsModal'},
     }
     for bname, bfiles in bundles.items():
       bset = set(bfiles)

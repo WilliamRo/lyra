@@ -170,7 +170,22 @@ def _clean_note(raw):
   return note
 
 
-def _wakeup_row_view(row, *, include_note=True, principal=None):
+def _clean_cancel_reason(raw):
+  if raw is None:
+    return None
+  if not isinstance(raw, str):
+    raise _bad('reason must be a string')
+  text = raw.strip()
+  if not text:
+    return None
+  if len(text) > 200:
+    raise _bad('reason must be at most 200 characters')
+  reject_secrets(text)
+  return text
+
+
+def _wakeup_row_view(row, *, include_note=True, principal=None, cancelled_by_principal=None,
+                     can_cancel=None, extra=None):
   out = {
     'id': row['id'],
     'principal_id': row['principal_id'],
@@ -208,6 +223,18 @@ def _wakeup_row_view(row, *, include_note=True, principal=None):
       'display_name': principal['display_name'],
       'role': principal['role'],
     }
+  if cancelled_by_principal is not None:
+    out['cancelled_by_principal'] = {
+      'id': cancelled_by_principal['id'],
+      'kind': cancelled_by_principal['kind'],
+      'handle': cancelled_by_principal['handle'],
+      'display_name': cancelled_by_principal['display_name'],
+      'role': cancelled_by_principal['role'],
+    }
+  if can_cancel is not None:
+    out['can_cancel'] = bool(can_cancel)
+  if extra:
+    out.update(extra)
   return out
 
 
@@ -727,8 +754,10 @@ class WakeupsMixin:
       )
       row = c.execute('SELECT * FROM agent_wakeups WHERE id=?', (cur.lastrowid,)).fetchone()
       self._refresh_wakeup_cache(c)
+      self.events.append(c, 'wakeup')
 
-    res = {'already_true': False, 'wakeup': _wakeup_row_view(row, include_note=True, principal=live)}
+    self.events.notify()
+    res = {'already_true': False, 'wakeup': _wakeup_row_view(row, include_note=True, principal=live, can_cancel=True)}
     if replaced is not None:
       res['replaced'] = replaced
     if kind == 'task':
@@ -774,25 +803,113 @@ class WakeupsMixin:
 
       rows = c.execute(
         f"SELECT w.* FROM agent_wakeups w WHERE {' AND '.join(where)} "
-        "ORDER BY CASE w.state WHEN 'armed' THEN 0 ELSE 1 END, w.due_at ASC, w.id DESC LIMIT 250",
+        "ORDER BY CASE w.state WHEN 'armed' THEN 0 ELSE 1 END ASC, "
+        "CASE WHEN w.state='armed' THEN w.due_at END ASC, "
+        "CASE WHEN w.state!='armed' THEN COALESCE(w.finished_at, w.fired_at, w.created_at) END DESC, "
+        "w.id DESC LIMIT 251",
         args,
       ).fetchall()
-      pids = sorted({r['principal_id'] for r in rows})
+      truncated = len(rows) > 250
+      if truncated:
+        rows = rows[:250]
+
+      pids = sorted(
+        {r['principal_id'] for r in rows}
+        | {r['cancelled_by'] for r in rows if r['cancelled_by'] is not None}
+      )
       people = {}
       if pids:
         marks = ','.join('?' * len(pids))
-        for p in c.execute(f'SELECT id, handle, display_name, role FROM principals WHERE id IN ({marks})', pids):
+        for p in c.execute(f'SELECT id, kind, handle, display_name, role FROM principals WHERE id IN ({marks})', pids):
           people[p['id']] = p
-      items = [_wakeup_row_view(r, include_note=True, principal=people.get(r['principal_id'])) for r in rows]
-    return {'wakeups': items}
+
+      fired_mids = sorted({r['message_id'] for r in rows if r['state'] == 'fired' and r['message_id'] is not None})
+      deliv_cancellable = {}
+      msg_info = {}
+      if fired_mids:
+        marks = ','.join('?' * len(fired_mids))
+        for dr in c.execute(
+          'SELECT message_id, '
+          "SUM(CASE WHEN state='waiting' AND (lease_until IS NULL OR lease_until < ?) THEN 1 ELSE 0 END) AS waiting_open "
+          f'FROM message_deliveries WHERE message_id IN ({marks}) GROUP BY message_id',
+          [now] + fired_mids,
+        ):
+          deliv_cancellable[dr['message_id']] = int(dr['waiting_open'] or 0) > 0
+        for mr in c.execute(f'SELECT id, state, lease_until FROM messages WHERE id IN ({marks})', fired_mids):
+          msg_info[mr['id']] = mr
+
+      convs = {}
+      tasks_meta = {}
+      if supervisor and rows:
+        cids = sorted({r['conversation_id'] for r in rows if r['conversation_id'] is not None})
+        if cids:
+          marks = ','.join('?' * len(cids))
+          for cv in c.execute(
+            'SELECT cv.id, cv.kind, cv.project_id, cv.task_id, '
+            'COALESCE(t.title, p.name) AS title '
+            'FROM conversations cv '
+            'LEFT JOIN tasks t ON t.id=cv.task_id '
+            'LEFT JOIN projects p ON p.id=cv.project_id '
+            f'WHERE cv.id IN ({marks})',
+            cids,
+          ):
+            convs[cv['id']] = cv
+        tids = sorted(
+          {r['task_id'] for r in rows if r['task_id'] is not None}
+          | {r['target_task_id'] for r in rows if r['target_task_id'] is not None}
+        )
+        if tids:
+          marks = ','.join('?' * len(tids))
+          for tk in c.execute(f'SELECT id, project_id, title, status FROM tasks WHERE id IN ({marks})', tids):
+            tasks_meta[tk['id']] = tk
+
+      items = []
+      for r in rows:
+        if r['state'] == 'armed':
+          can_cancel = True
+        elif r['state'] == 'fired' and r['message_id'] is not None:
+          mid = r['message_id']
+          if mid not in msg_info:
+            can_cancel = False
+          elif mid in deliv_cancellable:
+            can_cancel = deliv_cancellable[mid]
+          else:
+            mr = msg_info[mid]
+            can_cancel = (mr['state'] == 'waiting' and (mr['lease_until'] is None or mr['lease_until'] < now))
+        else:
+          can_cancel = False
+        extra = None
+        if supervisor:
+          extra = {}
+          cv = convs.get(r['conversation_id'])
+          if cv is not None:
+            extra['conversation_kind'] = cv['kind']
+            if cv['title']:
+              extra['conversation_title'] = cv['title']
+          tt = tasks_meta.get(r['target_task_id']) if r['target_task_id'] is not None else None
+          if tt is not None:
+            extra['target_task_title'] = tt['title']
+            extra['target_task_project_id'] = tt['project_id']
+          ct = tasks_meta.get(r['task_id']) if r['task_id'] is not None else None
+          if ct is not None:
+            extra['task_title'] = ct['title']
+            extra['task_project_id'] = ct['project_id']
+        items.append(_wakeup_row_view(
+          r,
+          include_note=True,
+          principal=people.get(r['principal_id']),
+          cancelled_by_principal=people.get(r['cancelled_by']) if r['cancelled_by'] is not None else None,
+          can_cancel=can_cancel,
+          extra=extra or None,
+        ))
+    return {'wakeups': items, 'truncated': truncated, 'now': now}
 
   def wakeup_cancel(self, actor, is_admin, wid, reason=None):
     if actor is None or actor['kind'] not in ('owner', 'agent'):
       raise ApiError(403, 'forbidden', 'wakeup access is unavailable to this account')
     wid = _clean_pos_int(wid, 'wakeup_id')
-    clean_reason = (str(reason).strip()[:200] if reason else None)
+    clean_reason = _clean_cancel_reason(reason)
     now = self.now()
-    msg_cancelled = False
 
     with self.db.tx() as c:
       if actor['kind'] == 'agent':
@@ -846,7 +963,6 @@ class WakeupsMixin:
           "WHERE id=? AND state='fired'",
           (cancel_reason, actor['id'], now, wid),
         )
-        msg_cancelled = True
       else:
         raise ApiError(409, 'wakeup_finished', f"wakeup is already {w['state']}", state=w['state'])
 
@@ -857,13 +973,17 @@ class WakeupsMixin:
           (wid, w['principal_id'], actor['id'], cancel_reason, now),
         )
       updated = c.execute('SELECT * FROM agent_wakeups WHERE id=?', (wid,)).fetchone()
-      owner_p = c.execute('SELECT id, handle, display_name, role FROM principals WHERE id=?',
+      owner_p = c.execute('SELECT id, kind, handle, display_name, role FROM principals WHERE id=?',
                           (updated['principal_id'],)).fetchone()
+      actor_p = c.execute('SELECT id, kind, handle, display_name, role FROM principals WHERE id=?',
+                          (actor['id'],)).fetchone()
       self._refresh_wakeup_cache(c)
+      self.events.append(c, 'wakeup')
 
-    if msg_cancelled:
-      self.events.notify()
-    return {'wakeup': _wakeup_row_view(updated, include_note=True, principal=owner_p)}
+    self.events.notify()
+    return {'wakeup': _wakeup_row_view(
+      updated, include_note=True, principal=owner_p, cancelled_by_principal=actor_p, can_cancel=False,
+    )}
 
   # --- sweeper & firing ------------------------------------------------------
 
@@ -959,6 +1079,8 @@ class WakeupsMixin:
           )
           changed = True
 
+      if changed:
+        self.events.append(c, 'wakeup')
       self._refresh_wakeup_cache(
         c,
         mark_dirty=False if due_armed else None,
@@ -1174,6 +1296,8 @@ class WakeupsMixin:
     )
     if cur.rowcount:
       self._refresh_wakeup_cache(c)
+      return True
+    return False
 
   def _wakeup_on_message_cancelled(self, c, mid, actor, reason, now):
     """Sync fired wakeup state when its unclaimed wakeup pill is cancelled via cancel_message()."""
@@ -1197,6 +1321,7 @@ class WakeupsMixin:
         (w['id'], w['principal_id'], actor_id, cancel_reason, now),
       )
     self._refresh_wakeup_cache(c)
+    self.events.append(c, 'wakeup')
     return True
 
   def _decorate_claimed_wakeup(self, c, agent, view, now):

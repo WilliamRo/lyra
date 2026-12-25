@@ -3266,21 +3266,23 @@ class MessagingMixin:
       self._emit_unpins(c, mid, pin_convs)
       self._questions_on_cancel(c, mid)
 
-  def _skip_candidate(self, c, agent, cand, now, limit):
+  def _skip_candidate(self, c, agent, cand, now, limit, wk_dirty=None):
     if cand['is_deliv'] and cand['comment_thread_id'] is not None:
       conv = c.execute('SELECT * FROM conversations WHERE id=?', (cand['conversation_id'],)).fetchone()
       if not self._can_chat(c, conv['id'], agent) and not self._comment_participant(
           c, agent, conv, cand['comment_thread_id']):
-        self._fail_exhausted_candidate(c, cand, now, 'comment access ended')
+        self._fail_exhausted_candidate(c, cand, now, 'comment access ended', wk_dirty=wk_dirty)
         return True
     if self._wakeup_check_at_claim(c, agent, cand, now):
+      if wk_dirty is not None:
+        wk_dirty[0] = True
       return True
     if cand['attempts'] >= limit:
-      self._fail_exhausted_candidate(c, cand, now)
+      self._fail_exhausted_candidate(c, cand, now, wk_dirty=wk_dirty)
       return True
     return False
 
-  def _fail_exhausted_candidate(self, c, cand, now, reason='delivery attempts exhausted'):
+  def _fail_exhausted_candidate(self, c, cand, now, reason='delivery attempts exhausted', wk_dirty=None):
     if cand['is_deliv']:
       c.execute("UPDATE message_deliveries SET state='failed', state_reason=?, "
                 'failed_at=?, lease_id=NULL, lease_until=NULL WHERE id=?', (reason, now, cand['deliv_id']))
@@ -3289,9 +3291,10 @@ class MessagingMixin:
       self._set_state(c, cand['msg_id'], 'failed', reason, now)
     self._expire_open_steers_for_msg(c, cand['msg_id'], now, status='expired',
                                      reason=reason)
-    self._wakeup_on_message_failed(c, cand['msg_id'], reason, now)
+    if self._wakeup_on_message_failed(c, cand['msg_id'], reason, now) and wk_dirty is not None:
+      wk_dirty[0] = True
 
-  def _claim_candidate(self, c, agent, cand, now, until):
+  def _claim_candidate(self, c, agent, cand, now, until, wk_dirty=None):
     lease_id = 'ls_' + secrets.token_urlsafe(18)
     if cand['is_deliv']:
       c.execute('UPDATE message_deliveries SET lease_id=?, lease_until=?, attempts=attempts+1 WHERE id=?',
@@ -3322,7 +3325,8 @@ class MessagingMixin:
         else:
           view['body'] += '\nAction payload (JSON): ' + arow['payload_json']
     if cand['is_wakeup']:
-      self._decorate_claimed_wakeup(c, agent, view, now)
+      if self._decorate_claimed_wakeup(c, agent, view, now) and wk_dirty is not None:
+        wk_dirty[0] = True
     eff_kind = 'guest' if view.get('authority') == 'guest' else view['sender']['kind']
     view['progress_audience'] = audience(c, view['conversation_id'], eff_kind)
     if view['sender']['kind'] == 'system':
@@ -3385,6 +3389,7 @@ class MessagingMixin:
     items = []
     head = None
     body_bytes = 0
+    wk_dirty = [False]
     with self.db.tx() as c:
       while True:
         cand = c.execute(
@@ -3393,11 +3398,11 @@ class MessagingMixin:
         ).fetchone()
         if not cand:
           break
-        if self._skip_candidate(c, agent, cand, now, s.max_attempts):
+        if self._skip_candidate(c, agent, cand, now, s.max_attempts, wk_dirty=wk_dirty):
           continue
         head = cand
         body_bytes = len((cand['body'] or '').encode('utf-8'))
-        items.append(self._claim_candidate(c, agent, cand, now, now + s.lease_sec))
+        items.append(self._claim_candidate(c, agent, cand, now, now + s.lease_sec, wk_dirty=wk_dirty))
         break
 
       if head is not None and len(items) < limit:
@@ -3420,7 +3425,7 @@ class MessagingMixin:
               ).fetchone()
               if not cand:
                 break
-              if self._skip_candidate(c, agent, cand, now, s.max_attempts):
+              if self._skip_candidate(c, agent, cand, now, s.max_attempts, wk_dirty=wk_dirty):
                 continue
               if (cand['effective_tier'] != head_tier or cand['message_kind'] != head_msg_kind
                   or head_bot_wake or cand['is_bot_wake'] or head_wakeup or cand['is_wakeup']):
@@ -3429,7 +3434,7 @@ class MessagingMixin:
               if body_bytes + cand_bytes > COALESCE_MAX_BODY_BYTES:
                 break
               body_bytes += cand_bytes
-              items.append(self._claim_candidate(c, agent, cand, now, now + s.lease_sec))
+              items.append(self._claim_candidate(c, agent, cand, now, now + s.lease_sec, wk_dirty=wk_dirty))
         else:
           while len(items) < limit:
             cand = c.execute(
@@ -3438,9 +3443,9 @@ class MessagingMixin:
             ).fetchone()
             if not cand:
               break
-            if self._skip_candidate(c, agent, cand, now, s.max_attempts):
+            if self._skip_candidate(c, agent, cand, now, s.max_attempts, wk_dirty=wk_dirty):
               continue
-            items.append(self._claim_candidate(c, agent, cand, now, now + s.lease_sec))
+            items.append(self._claim_candidate(c, agent, cand, now, now + s.lease_sec, wk_dirty=wk_dirty))
       rem = 0
       if items and (limit > 1 or count_remaining):
         rem = c.execute(
@@ -3454,6 +3459,8 @@ class MessagingMixin:
                   AND md.attempts < ?)""",
           (agent['id'], now, s.max_attempts, agent['id'], now, s.max_attempts),
         ).fetchone()[0]
+      if wk_dirty[0]:
+        self.events.append(c, 'wakeup')
     return items, int(rem)
 
   def _try_claim(self, agent):
@@ -3483,11 +3490,13 @@ class MessagingMixin:
           raise ApiError(401, 'revoked', 'credential is no longer valid')
         if p['hold_since'] is not None:
           return _empty_result('held', retry_after_ms=5000)
+        ev_before = self.events.appended
         items, rem = self._try_claim_batch(
           agent, limit=limit, coalesce_conv=bool(coalesce_conv), count_remaining=batch_mode,
         )
-        if items:
+        if items or self.events.appended != ev_before:
           self.events.notify()
+        if items:
           if batch_mode:
             return {'items': items, 'remaining_waiting': rem}
           return items[0]
@@ -3886,11 +3895,13 @@ class MessagingMixin:
     ).fetchall()
     hours = ttl / 3600
     label = f'{hours:g} hours' if hours >= 1 else f'{ttl} seconds'
+    wk_failed = False
     for r in rows:
       self._set_state(c, r['id'], 'failed', f'not delivered within {label}', now)
       self._expire_open_steers_for_msg(c, r['id'], now, status='expired',
                                        reason=f'not delivered within {label}')
-      self._wakeup_on_message_failed(c, r['id'], f'not delivered within {label}', now)
+      if self._wakeup_on_message_failed(c, r['id'], f'not delivered within {label}', now):
+        wk_failed = True
     drows = c.execute(
       "SELECT id, message_id FROM message_deliveries WHERE state='waiting' AND created_at < ? "
       "AND NOT EXISTS (SELECT 1 FROM presence pr WHERE pr.principal_id=message_deliveries.recipient_id "
@@ -3904,7 +3915,10 @@ class MessagingMixin:
       self._sync_group_message_state(c, d['message_id'], now)
       self._expire_open_steers_for_msg(c, d['message_id'], now, status='expired',
                                        reason=f'not delivered within {label}')
-      self._wakeup_on_message_failed(c, d['message_id'], f'not delivered within {label}', now)
+      if self._wakeup_on_message_failed(c, d['message_id'], f'not delivered within {label}', now):
+        wk_failed = True
+    if wk_failed:
+      self.events.append(c, 'wakeup')
     lapsed = c.execute("SELECT COUNT(*) FROM messages m WHERE m.state='waiting' AND m.lease_until IS "
                        'NOT NULL AND m.lease_until < ? '
                        'AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id)',

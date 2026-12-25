@@ -4,8 +4,25 @@
 (function (root) {
   'use strict';
 
+  const isOwner = () => !isGuest() && S.role === 'owner' && S.me?.role !== 'guest' && viewer()?.kind === 'owner';
+
+  let wakeupsOpenSeq = 0;
+  async function openWakeupsDialog() {
+    if (!isOwner()) return;
+    const seq = ++wakeupsOpenSeq;
+    const session = S.session;
+    try {
+      await MOD.lazy.load('wakeups-modal');
+    } catch (err) {
+      if (seq === wakeupsOpenSeq && session === S.session) toast(err?.message || 'Could not load Wakeups.', 'bad');
+      return;
+    }
+    if (seq !== wakeupsOpenSeq || session !== S.session || !isOwner()) return;
+    window.LyraWakeupsModal?.open();
+  }
+
   const COMMANDS = [
-    { cmd: 'control', alias: ['agents', 'wake'], label: 'Agent control', sub: 'Wake methods and message consumers',
+    { cmd: 'control', alias: ['agents'], label: 'Agent control', sub: 'Wake methods and message consumers',
       to: 'control-title' },
     { cmd: 'invites', alias: ['access', 'invite'], label: 'Invites and access', sub: 'Invite codes and who can sign in',
       to: 'invite-title' },
@@ -13,6 +30,8 @@
       to: 'pools-title' },
     { cmd: 'storage', alias: ['disk', 'cleanup', 'backups'], label: 'Lyra Server Storage', sub: 'Disk use, backups and cleanup',
       to: 'storage-title' },
+    { cmd: 'wakeups', alias: ['timers', 'alarms'], label: 'Wakeups',
+      sub: 'Scheduled timers and task, release or CI wakeups', ownerOnly: true, run: openWakeupsDialog },
   ];
 
   // Opens the Senate's Governance tab and jumps to one section (its heading id).
@@ -29,15 +48,16 @@
   function commands(q) {
     if (isGuest()) return [];
     const typed = q.slice(1).trim().toLowerCase();
-    return COMMANDS.filter((c) => !typed || [c.cmd, ...c.alias].some((n) => n.startsWith(typed))
-      || c.label.toLowerCase().includes(typed))
+    return COMMANDS.filter((c) => (!c.ownerOnly || isOwner())
+      && (!typed || [c.cmd, ...c.alias].some((n) => n.startsWith(typed))
+        || c.label.toLowerCase().includes(typed)))
       .map((c) => ({ key: 'cmd:' + c.cmd, sec: 'commands', glyph: '/', kind: '/' + c.cmd, code: true, label: c.label,
-        sub: c.sub, run: () => runCommand(c.to) }));
+        sub: c.sub, run: c.run || (() => runCommand(c.to)) }));
   }
 
   const plural = (n, one) => `${n} ${n === 1 ? one : one + 's'}`;
   const hint = { id: 'Exact IDs first. Enter to open, arrows to move, Esc to close',
-    cmd: 'Commands open a Senate section. Type to filter, Enter to open' };
+    cmd: 'Commands open a Senate section or tool. Type to filter, Enter to open' };
 
   // "#N": the exact Message, Task, Conv and Project #N the viewer can see, in that order, then the messages that
   // mention #N. The message search returns Message #N itself when it matches; it is lifted into the exact rows.

@@ -323,6 +323,7 @@ function purgeAudioAccount(pid, broadcast) {
   widgetAudioUI?.onPurgeSignal?.(p);
   if (!broadcast) {
     widgetsUI?.onAuthPurge?.(p);
+    window.LyraWakeupsModal?.onAuthPurge?.();
     if (String(S.me?.principal_id) === p) atriumUI?.on('reset');
   }
   if (broadcast) {
@@ -2059,6 +2060,7 @@ function showLogin(ended = false, error) {
   if (agentMemoryDrawer) agentMemoryDrawer.reset();
   S.agentDiagOpen.clear();
   window.endTaskHistory?.();                           // never left open over the sign-in card (it sits in the top layer)
+  window.LyraWakeupsModal?.onAuthPurge?.();
   $('main').hidden = true;
   return openSignin(guestAccessEnded, error);
 }
@@ -3374,7 +3376,7 @@ function invalidate(flags) {
 
 const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'roster_order', 'project', 'message', 'message_state',
   'message_progress', 'queue_reordered', 'reaction', 'question', 'comment', 'pin', 'conversation', 'server', 'role_badge', 'memory', 'memory_read',
-  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'widget', 'widget_action', 'widget_chat', 'widget_lease', 'atrium', 'replay_end', 'reset', 'tick'];
+  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'wakeup', 'widget', 'widget_action', 'widget_chat', 'widget_lease', 'atrium', 'replay_end', 'reset', 'tick'];
 
 function stopEvents(keepGrace) {
   if (S.es) { S.es.close(); S.es = null; }
@@ -3777,6 +3779,9 @@ function onEvent(type, ev) {
       break;
     case 'consul_wake':
       break;
+    case 'wakeup':
+      if (!isGuest() && S.role === 'owner') window.LyraWakeupsModal?.onEvent?.();
+      break;
     case 'ci':
       if (!d.task_id) break;
     case 'invite':
@@ -3887,6 +3892,7 @@ function setConn(up, text) {
   live.classList.toggle('off', !up || syncing);
   document.querySelector('.topbar .brand').dataset.live = up && !syncing ? 'on' : 'off';
   widgetsUI?.connection(up);
+  window.LyraWakeupsModal?.connection?.(up);
   if (text) showBanner(text, false);
 }
 
