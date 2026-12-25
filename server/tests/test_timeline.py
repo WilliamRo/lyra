@@ -1385,7 +1385,7 @@ class Task263TimelineFactTests(unittest.TestCase):
     # A record for the turn wins, in its lane and in its verdict.
     self.assertEqual(run([row('build', None)], 31, '@dennis PASS on tip'), [('build', None, 'record')])
     self.assertEqual(run([row('review', 'changes_requested')], 31, '@dennis PASS on tip'), [('review', 'changes_requested', 'record')])
-    self.assertEqual(run([row('review', None)], 32, 'QA pass on tip'), [('review', None, 'record')])
+    self.assertEqual(run([row('review', None, who=32)], 32, 'QA pass on tip'), [('review', None, 'record')])
     # A verdict inside the body, or after a line of builder talk, is not an opening.
     self.assertEqual(run([], 33, 'Built the fix.\nPASS on tip'), [('build', None, 'activity')])
     self.assertEqual(run([], 33, 'I think the plan PASS is premature'), [('build', None, 'activity')])

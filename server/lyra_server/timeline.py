@@ -6,6 +6,7 @@ import json
 import re
 import threading
 
+from .db import loads
 from .events import ApiError
 from .gantt_corrections import apply_corrections
 from .registry import can_read_all
@@ -890,6 +891,8 @@ def compute_gantt_timeline(
   allow_worker_meta=True,
   ci_runs=(),
   coordinator_ids=(),
+  lead_ids=(),
+  history_people=None,
   corrections=(),
   turn_sink=None,
 ):
@@ -901,11 +904,15 @@ def compute_gantt_timeline(
   reply, for a verdict only. Prose never makes a Release bar, `Deploy by`, `Deploy time` or `Shipped`.
   `coordinator_ids` (project PM, Consuls, Owner) are coordinators: their turns without a hands-on record are shown
   in the separate `coordination` block and never count towards the durations.
+  `lead_ids` (task leader, Consuls, Owner) may log a teammate's reply; anybody else's row is always their own work.
+  `history_people` maps a row id to (poster, named workers) before the viewer's scope hid anyone. It only matches rows
+  to turns, so that every viewer sees the same bars, and is never part of the result.
   """
   now_ts = float(now)
   ordered_entries = list(entries or ())
   ci_runs = list(ci_runs or ())
   coordinators = {int(i) for i in (coordinator_ids or ()) if i is not None}
+  leads = {int(i) for i in (lead_ids or ()) if i is not None}
   template = _fact_template(ordered_entries, ci_runs, allow_release_ref)
   software = template == 'software'
   tpl = GANTT_TEMPLATES[template]
@@ -945,13 +952,17 @@ def compute_gantt_timeline(
       ids.append(e['actor']['id'])
     return list(dict.fromkeys(ids))
 
+  def poster_and_names(e):
+    known = (history_people or {}).get(e.get('id'))
+    return known if known is not None else ((e.get('actor') or {}).get('id'), row_ids(e))
+
   def counts_for(pid, stage, verdict=None):
     return (pid not in coordinators or stage in COORDINATOR_STAGES
             or (stage in COORDINATOR_DECISION_STAGES and verdict is None))
 
   release_records = sorted((e for e in ordered_entries if _is_release_record(e, allow_release_ref)),
                            key=lambda e: (float(e.get('created_at') or 0), e.get('id') or 0))
-  hands_rows = []                         # explicit rows a person posted about their own work
+  hands_rows = []                         # explicit rows: a person's own work, or a teammate's reply a lead logged
   for e in ordered_entries:
     if _is_release_record(e, allow_release_ref) or not _is_posted(e) or e.get('created_at') is None:
       continue
@@ -962,41 +973,8 @@ def compute_gantt_timeline(
       continue
     hands_rows.append({'e': e, 'lane': lane, 'stage': stage, 'verdict': verdict, 'ids': row_ids(e),
                        'ts': float(e['created_at']), 'used': False})
-  actor_main = {}                         # the lane a person most often posted explicit rows for
-  for r in hands_rows:
-    if r['lane']:
-      for pid in r['ids']:
-        if counts_for(pid, r['stage'], r['verdict']):
-          actor_main.setdefault(pid, {})
-          actor_main[pid][r['lane']] = actor_main[pid].get(r['lane'], 0) + 1
   status_events = sorted((float(e['created_at']), e['status']) for e in ordered_entries
                          if e.get('created_at') is not None and e.get('status'))
-
-  def match_row(rid, start, end, reply_id):
-    """An explicit row belongs to the turn whose reply it cites (whoever posted it), else to its own worker's turn."""
-    best = None
-    for r in hands_rows:
-      if r['used'] or not counts_for(rid, r['stage'], r['verdict']):
-        continue
-      by_src = reply_id is not None and r['e'].get('source_message_id') == reply_id
-      if not (by_src or (rid in r['ids'] and start <= r['ts'] <= end + 60.0)):
-        continue
-      score = (0 if by_src else 1, abs(r['ts'] - end))
-      if best is None or score < best[0]:
-        best = (score, r)
-    return best[1] if best else None
-
-  used_records = set()                    # by object identity: the caller's entries are never written to
-
-  def release_matches(rid, start, end, reply_id):
-    out = []
-    for r in release_records:
-      if id(r) in used_records:
-        continue
-      if (reply_id is not None and r.get('source_message_id') == reply_id) or (
-          rid in row_ids(r) and start <= float(r['created_at']) <= end + 60.0):
-        out.append(r)
-    return out
 
   # --- the turns: an agent's time from its claim of a message to its reply ----------------------------------------
   att_by_key = {}
@@ -1068,7 +1046,7 @@ def compute_gantt_timeline(
     return GANTT_STATUS_TO_LANE.get(_status_at_time(status_events, ts, default_initial_status))
 
   used_reply_ids = set()
-  raw_turns = []
+  turns = []
   for idx, rec in enumerate(deliv_records):
     dd = rec['d']
     mid = rec['mid']
@@ -1122,14 +1100,77 @@ def compute_gantt_timeline(
         end = max(start, now_ts)
         to_mid = mid
         live = True
+    turns.append({'rec': rec, 'start': start, 'end': end, 'to_mid': to_mid, 'live': live, 'reply': reply_msg})
 
+  # --- whose turn a row records --------------------------------------------------------------------------------------
+  # The people a row names did the work (its poster, unless it names somebody). Citing a message is evidence and never
+  # moves the work to that message's author. Only a lead can log a teammate's reply without naming them, and a lead cites
+  # replies as evidence for their own steps too (a brief, a staging note). So during a turn of their own the row is their
+  # step, unless both the row and the opening line of the reply state a verdict. Naming the worker settles it either way.
+  def in_turn(e, t):
+    return t['start'] <= float(e.get('created_at') or 0) <= t['end'] + 60.0
+
+  turn_by_reply = {t['reply']['id']: t for t in turns if t['reply'] is not None}
+  turns_of = {}
+  for t in turns:
+    turns_of.setdefault(t['rec']['rid'], []).append(t)
+  home = {}                               # by object identity: the row -> the one turn it cites
+  logged_for = {}                         # by object identity: a lead's row -> the teammate whose reply it logs
+  for e in [r['e'] for r in hands_rows] + release_records:
+    poster, names = poster_and_names(e)
+    src = e.get('source_message_id')
+    cited = turn_by_reply.get(src)
+    mine = [t for pid in names for t in turns_of.get(pid, ())]
+    during = any(in_turn(e, t) for t in mine)
+    # The turn that answers the cited request. Its recorded start can be a second claim, later than the worker's own row;
+    # a row somebody else posted before the start is only the assignment.
+    asked = next((t for t in mine if t['rec']['mid'] == src
+                  and (t['rec']['rid'] == poster or t['start'] <= float(e.get('created_at') or 0))), None)
+    if cited is not None and cited['rec']['rid'] in names:
+      home[id(e)] = cited
+    elif cited is not None and poster in leads and names == [poster] and (
+        not (during or asked) or (e.get('verdict') and _opening_declaration(_opening_line(cited['reply'].get('body'))))):
+      home[id(e)], logged_for[id(e)] = cited, cited['rec']['rid']
+    elif asked is not None and (in_turn(e, asked) or not during):       # even when that turn ended early
+      home[id(e)] = asked
+
+  actor_main = {}                         # the lane most of a person's explicit rows are in
+  for r in hands_rows:
+    if r['lane']:
+      logged = logged_for.get(id(r['e']))
+      for pid in [logged] if logged is not None else poster_and_names(r['e'])[1]:
+        if counts_for(pid, r['stage'], r['verdict']):
+          actor_main.setdefault(pid, {})
+          actor_main[pid][r['lane']] = actor_main[pid].get(r['lane'], 0) + 1
+
+  def fit(e, t):
+    """How well a row fits a turn: 0 cites it, 1 posted during it, 2 a lead logged it (a row of one's own comes first), None no."""
+    if id(e) in home:
+      return None if home[id(e)] is not t else (2 if id(e) in logged_for else 0)
+    return 1 if t['rec']['rid'] in poster_and_names(e)[1] and in_turn(e, t) else None
+
+  def match_row(t):
+    best = None
+    for r in hands_rows:
+      if r['used'] or not counts_for(t['rec']['rid'], r['stage'], r['verdict']):
+        continue
+      rank = fit(r['e'], t)
+      if rank is not None and (best is None or (rank, abs(r['ts'] - t['end'])) < best[0]):
+        best = ((rank, abs(r['ts'] - t['end'])), r)
+    return best[1] if best else None
+
+  used_records = set()                    # by object identity: the caller's entries are never written to
+
+  raw_turns = []
+  for t in turns:
+    rec, start, end, to_mid, live, reply_msg = t['rec'], t['start'], t['end'], t['to_mid'], t['live'], t['reply']
+    dd, mid, rid = rec['d'], rec['mid'], rec['rid']
     reply_body = (reply_msg or {}).get('body') or ''
-    reply_id = reply_msg['id'] if reply_msg is not None else None
     base = {'delivery_id': dd.get('id'), 'actor_id': rid, 'start': start, 'end': max(start, end), 'wait_start': rec['wait_start'], 'inferred': False,
             'live': live, 'from_mid': mid, 'to_mid': to_mid, 'verdict': None, 'source': 'activity', 'ref': None}
 
     # (1) A release record written during this actor's turn: the bar is the turn up to each record.
-    recs = release_matches(rid, start, end, reply_id)
+    recs = [r for r in release_records if id(r) not in used_records and fit(r, t) is not None]
     if recs:
       cursor = start
       for r in recs:
@@ -1140,8 +1181,8 @@ def compute_gantt_timeline(
         cursor = max(cursor, ts)
       continue
 
-    # (2) An explicit row this actor posted for the turn.
-    row = match_row(rid, start, end, reply_id)
+    # (2) An explicit row for this turn.
+    row = match_row(t)
     lane = raw_stage = verdict = None
     source, ref, inferred = 'activity', None, False
     if row is not None:
@@ -1567,6 +1608,23 @@ def _coordinator_ids(c, task_meta):
   return ids
 
 
+def _lead_ids(c, task_meta):
+  """Who logs what teammates reply: the task's leader, every Consul, the Owner. The project's PM is not one of them."""
+  return {r[0] for r in c.execute(
+    "SELECT id FROM principals WHERE kind='owner' OR role='consul' UNION "
+    'SELECT leader_principal_id FROM tasks WHERE id=? AND leader_principal_id IS NOT NULL', (task_meta['id'],))}
+
+
+def _history_people(c, task_id):
+  """{row id: (poster, named workers)} as stored. The entries of a guest leave out people that guest cannot see."""
+  out = {}
+  for r in c.execute('SELECT id, actor_principal_id, worker_ids FROM task_history WHERE task_id=?', (task_id,)):
+    ids = loads(r['worker_ids'])
+    ids = [i for i in ids if type(i) is int] if isinstance(ids, list) else []
+    out[r['id']] = (r['actor_principal_id'], ids or [i for i in (r['actor_principal_id'],) if i is not None])
+  return out
+
+
 def load_gantt_timeline(
   c,
   task_meta,
@@ -1594,6 +1652,7 @@ def load_gantt_timeline(
   max_history_id = entries[-1]['id'] if entries else 0
   cache_key = None
   coordinator_ids = _coordinator_ids(c, task_meta)
+  lead_ids = _lead_ids(c, task_meta)
   ci_sig = None
   if include_ci:
     ci_sig = tuple(c.execute('SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(updated_at), 0) FROM ci_runs WHERE task_id=?',
@@ -1738,6 +1797,7 @@ def load_gantt_timeline(
       ci_sig,
       (len(corrections), corrections[-1]['id'] if corrections else 0),
       tuple(sorted(coordinator_ids)),
+      tuple(sorted(lead_ids)),
     )
     with _GANTT_CACHE_LOCK:
       cached = _GANTT_CACHE.get(cache_key)
@@ -1807,6 +1867,8 @@ def load_gantt_timeline(
     now_ts,
     ci_runs=ci_rows,
     coordinator_ids=coordinator_ids,
+    lead_ids=lead_ids,
+    history_people=_history_people(c, task_meta['id']),
     corrections=corrections,
     turn_sink=turn_sink,
     messages=msg_rows,

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A milestone credits the person who did the work (Task #490, server only, no schema change).** On a task's timeline, a
+  milestone that cited a message moved to the author of that message. A worker who named the request as evidence saw their
+  build drawn as the requester's. Now a row belongs to the people it names, by default its poster, and the cited message only
+  helps to find the right turn. The task's leader, a Consul or the Owner can still log a teammate's reply. That row never
+  replaces one the teammate posted, and a lead's own brief or staging note stays the lead's. The same holds for release
+  records. The rule applies when a timeline is read, so older tasks are corrected too, and Guests see the same bars.
 - **Long commands no longer look like a hang (Task #487, server and Legatus, no schema change).** *Server:* a progress
   update without steps now keeps the steps on the card, in direct chats, group chats and the Owner's own details, so the
   "No ACP update for 10 minutes" note no longer empties Working Details. This helps with installed Legatus hosts at once.

@@ -911,7 +911,7 @@ did what; the shape is the version 2 shape plus the fields below, so an older bo
 
 - **Facts decide, in this order.** (1) A *release record*: the release tool's `milestone` with `stage=release`, `verdict=shipped`
   or `rolled_back`, and a tag or commit in `artifact_refs`; (2) an explicit stage or verdict row a person posted
-  for that actor's turn, matched by the reply it cites or by its own worker and time. Every history entry in this response carries
+  for that actor's turn (see *Whose bar it is* below). Every history entry in this response carries
   `posted`: `true` for a line somebody wrote (a milestone, a note, or a status line), `false` for what a save writes (a card move, an
   assignee change, a handoff). A card move still reads as kind `status` and carries the stage the save inferred, but it is never work
   and names nobody; (3) the task's CI runs, which are their own bars in Test; (4) what the actor usually does,
@@ -922,6 +922,14 @@ did what; the shape is the version 2 shape plus the fields below, so an older bo
   turn that has a record or a usual stage. The one thing it does choose is the lane of a turn that has no record of its own and
   only the task status to go by (a reviewer or tester answering in the chat): a declared review verdict puts it in Review, a
   declared test verdict in Test, with `source` `text` and `inferred` true. A coordinator's turn is never placed this way.
+- **Whose bar it is (Task #490).** A row credits the people it names in `worker_ids`, by default its poster. `source_message_id`
+  is evidence: citing a request, a review or any other message never moves the bar to that message's author. Among the turns of
+  the credited person the row goes to the one whose reply it cites, else to the one it was posted in (until 60 s after the end),
+  else to the one that answers the cited request. Only a lead (the task's leader, a Consul or the Owner; the project's PM is not
+  one) can log a teammate's reply without naming them. The bar is then the author's, unless the author posted a row of their own
+  for that turn. During a turn of the lead's own the row is the lead's step (a brief, a staging note), unless both the row and
+  the first line of the cited reply state a verdict. Send `worker_ids` to settle it either way. The rule applies when the timeline
+  is read, so it also corrects older tasks. Stored rows do not change, and every viewer gets the same bars.
 - **Templates come from facts, not words.** `view.template` is `software` when the task has a release record, a commit, branch or tag
   reference, or a CI run the viewer may read; otherwise `general`. Software lanes are `spec` (Plan), `build` (Build), `review`
   (Review), `qa` (Test) and `release` (Release); general tasks have Plan, Work and Review. `view.stage_labels` carries the words and
