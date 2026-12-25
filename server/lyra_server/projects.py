@@ -344,10 +344,14 @@ class ProjectsMixin:
         f"WHERE m.conversation_id=? AND md.state='waiting' AND md.recipient_id IN ({removed_marks})",
         (cid, *removed),
       ).fetchall()
+      synced = []
       for d in marks:
         c.execute("UPDATE message_deliveries SET state='cancelled', state_reason='removed from chat', "
                   'cancelled_at=?, lease_id=NULL, lease_until=NULL WHERE id=?', (now, d['id']))
-        self._sync_group_message_state(c, d['message_id'], now)
+        if d['message_id'] not in synced:
+          synced.append(d['message_id'])
+      for mid in synced:
+        self._sync_group_message_state(c, mid, now)
       self._revoke_widget_bots_for_removed_members_in_tx(c, cid, removed, now)
     return (cid, sorted(removed)) if return_removed else cid
 

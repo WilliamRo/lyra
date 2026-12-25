@@ -3219,9 +3219,15 @@ class MessagingMixin:
       self._emit_unpins(c, mid, pin_convs)
       self._questions_on_cancel(c, mid)
 
-  def _sync_group_message_state(self, c, mid, now):
+  def _sync_group_message_state(self, c, mid, now, *, allow_widget_cancel=False):
     rows = c.execute('SELECT recipient_id, state FROM message_deliveries WHERE message_id=?', (mid,)).fetchall()
     if not rows:
+      return
+    cur = c.execute(
+      'SELECT state, state_reason, conversation_id, comment_thread_id, message_kind FROM messages WHERE id=?',
+      (mid,),
+    ).fetchone()
+    if not cur:
       return
     states = [r['state'] for r in rows]
     if 'waiting' in states:
@@ -3229,14 +3235,16 @@ class MessagingMixin:
     elif 'unconfirmed' in states:
       new_state, reason = 'unconfirmed', 'one or more deliveries unconfirmed'
     elif all(s == 'cancelled' for s in states):
-      new_state, reason = 'cancelled', 'cancelled'
+      # Cancelling per-agent deliveries (e.g. removing a mentioned member from the chat) must not
+      # mark a posted widget message cancelled; only explicit cancel_message() may cancel a widget.
+      if cur['message_kind'] == 'widget' and not allow_widget_cancel and cur['state'] != 'cancelled':
+        new_state, reason = 'delivered', None
+      else:
+        new_state, reason = 'cancelled', 'cancelled'
     elif 'delivered' in states:
       new_state, reason = 'delivered', None
     else:
       new_state, reason = 'failed', 'all deliveries failed'
-    cur = c.execute('SELECT state, state_reason, conversation_id, comment_thread_id FROM messages WHERE id=?', (mid,)).fetchone()
-    if not cur:
-      return
     pin_convs = self._pinned_convs(c, mid) if new_state == 'cancelled' else ()
     if cur['state'] != new_state or cur['state_reason'] != reason:
       if new_state == 'delivered':
@@ -3524,7 +3532,7 @@ class MessagingMixin:
         )
         if cur.rowcount == 0:
           raise ApiError(409, 'message_claimed', 'message has already been claimed or finished', state=m['state'])
-        self._sync_group_message_state(c, mid, now)
+        self._sync_group_message_state(c, mid, now, allow_widget_cancel=True)
       else:
         pin_convs = self._pinned_convs(c, mid)
         cur = c.execute(
