@@ -157,8 +157,8 @@ class Task459MobileWidgetScrollSwipeE2E(unittest.TestCase):
     c.wait_for(f'S.msgsConvId === {int(self.conv)} && !!document.querySelector({json.dumps(self.card_sel)})', timeout=12)
     c.wait_for('!!window.LyraChatSwipe && document.querySelector(".chats")?.classList.contains("swipe-ready")', timeout=10)
     self._center_widget(c)
-    c.wait_for(f'document.querySelector({json.dumps(self.card_sel)})?.dataset.state === "ready"', timeout=12)
-    time.sleep(0.25)
+    c.wait_for(f'document.querySelector({json.dumps(self.card_sel)})?.dataset.state === "card"', timeout=12)
+    time.sleep(0.15)
     self._center_widget(c)
     time.sleep(0.1)
     return c
@@ -178,11 +178,10 @@ class Task459MobileWidgetScrollSwipeE2E(unittest.TestCase):
         c = self._open_page(390, 844, no_move_before=no_mb)
         info = c.eval(f"""(() => {{
           const card = document.querySelector({json.dumps(self.card_sel)});
-          const body = card.querySelector('.lw-body');
-          const sh = card.querySelector('.lw-preview-shield');
+          const phoneBody = card.querySelector('.lw-phone-card');
           const sa = card.querySelector('.lw-showall');
           const moreBtn = card.querySelector('.lw-tool[aria-label="More"]');
-          const shCs = getComputedStyle(sh);
+          const pbCs = getComputedStyle(phoneBody);
           const saCs = getComputedStyle(sa);
           const mbCs = getComputedStyle(moreBtn);
           const htmlCs = getComputedStyle(document.documentElement);
@@ -192,38 +191,34 @@ class Task459MobileWidgetScrollSwipeE2E(unittest.TestCase):
           return {{
             stageInline: card.classList.contains('is-stage-inline'),
             preview: card.classList.contains('is-phone-preview'),
-            bodyH: Math.round(body.getBoundingClientRect().height),
+            phoneCard: card.classList.contains('is-phone-card'),
+            inMessages: !!card.closest('#messages'),
+            inlineIframes: document.querySelectorAll('#messages iframe').length,
+            cardH: Math.round(card.getBoundingClientRect().height),
             saVisibleInMessages: saR.top >= msgR.top && saR.bottom <= msgR.bottom,
-            shBg: shCs.backgroundColor,
-            shTransform: shCs.transform,
-            shPe: shCs.pointerEvents,
-            shTa: shCs.touchAction,
+            pbTa: pbCs.touchAction,
             saTa: saCs.touchAction,
             mbTa: mbCs.touchAction,
             htmlOverscrollY: htmlCs.overscrollBehaviorY,
             bodyOverscrollY: bodyRootCs.overscrollBehaviorY,
           }};
         }})()""")
-        self.assertEqual(info['stageInline'], no_mb, info)
-        self.assertTrue(info['preview'], info)
-        # Compact phone cap: ~42% of 844px capped at 340px (down from 506px).
-        self.assertLessEqual(info['bodyH'], 340, info)
-        self.assertGreaterEqual(info['bodyH'], 180, info)
+        # Task #475: native phone card renders directly inside #messages with zero inline iframe and zero .is-stage-inline.
+        self.assertFalse(info['stageInline'], info)
+        self.assertTrue(info['preview'] and info['phoneCard'] and info['inMessages'], info)
+        self.assertEqual(info['inlineIframes'], 0, info)
+        self.assertLessEqual(info['cardH'], 180, info)
         self.assertTrue(info['saVisibleInMessages'], info)
-        # WebKit composited non-zero-alpha shield + pan-y pinch-zoom touch-action.
-        self.assertNotEqual(info['shBg'], 'rgba(0, 0, 0, 0)', info)
-        self.assertNotEqual(info['shTransform'], 'none', info)
-        self.assertEqual(info['shPe'], 'none' if no_mb else 'auto', info)
-        for ta_k in ('shTa', 'saTa', 'mbTa'):
+        for ta_k in ('pbTa', 'saTa', 'mbTa'):
           self.assertIn('pan-y', info[ta_k], (ta_k, info))
           self.assertIn('pinch-zoom', info[ta_k], (ta_k, info))
         # Root Pull-to-Refresh containment while in mobile thread view.
         self.assertEqual(info['htmlOverscrollY'], 'none', info)
         self.assertEqual(info['bodyOverscrollY'], 'none', info)
 
-        # Vertical touch drags UP and DOWN starting on (a) iframe body, (b) Show all button, (c) More button.
+        # Vertical touch drags UP and DOWN starting on (a) native card body, (b) Open button, (c) More button.
         for label, pt_js in (
-          ('frame', f'(() => {{ const r = document.querySelector({json.dumps(self.card_sel)} + " .lw-frame").getBoundingClientRect(); return [r.left + r.width/2, r.top + r.height/2]; }})()'),
+          ('card', f'(() => {{ const r = document.querySelector({json.dumps(self.card_sel)} + " .lw-phone-copy").getBoundingClientRect(); return [r.left + r.width/2, r.top + r.height/2]; }})()'),
           ('showall', f'(() => {{ const r = document.querySelector({json.dumps(self.card_sel)} + " .lw-showall").getBoundingClientRect(); return [r.left + r.width/2, r.top + r.height/2]; }})()'),
           ('moreBtn', f'(() => {{ const r = document.querySelector({json.dumps(self.card_sel)} + " .lw-tool[aria-label=More]").getBoundingClientRect(); return [r.left + r.width/2, r.top + r.height/2]; }})()'),
         ):
@@ -250,8 +245,7 @@ class Task459MobileWidgetScrollSwipeE2E(unittest.TestCase):
           self.assertLess(t1, t0 - 15, f'{label} drag-down failed to scroll #messages ({t0}->{t1}, no_mb={no_mb})')
           self.assertFalse(c.eval(f'document.querySelector({json.dumps(self.card_sel)}).classList.contains("is-expanded")'), f'{label} drag-down accidentally expanded')
           self.assertFalse(c.eval('!!document.querySelector(".lw-menu:popover-open")'), f'{label} drag-down accidentally opened More menu')
-          snap = _probe_frame(c, self.card_sel)
-          self.assertEqual((snap['docScrollTop'], snap['docScrollLeft']), (0, 0), snap)
+          self.assertEqual(c.eval('document.querySelectorAll("#messages iframe").length'), 0)
 
         # First-tap preservation right after vertical scroll drags (Task #448):
         self._center_widget(c)
@@ -259,53 +253,53 @@ class Task459MobileWidgetScrollSwipeE2E(unittest.TestCase):
         mx, my = c.eval(f'(() => {{ const r = document.querySelector({json.dumps(self.card_sel)} + " .lw-tool[aria-label=More]").getBoundingClientRect(); return [r.left + r.width/2, r.top + r.height/2]; }})()')
         _tap(c, mx, my)
         c.wait_for('!!document.querySelector(".lw-menu:popover-open")', timeout=4)
-        # Close More menu, then tap Show all -> opens Full View at full height on FIRST tap!
+        # Close More menu, then tap Open -> opens Full View with working iframe at full height on FIRST tap!
         _tap(c, mx, my)
         c.wait_for('!document.querySelector(".lw-menu:popover-open")', timeout=4)
         sx, sy = c.eval(f'(() => {{ const r = document.querySelector({json.dumps(self.card_sel)} + " .lw-showall").getBoundingClientRect(); return [r.left + r.width/2, r.top + r.height/2]; }})()')
         _tap(c, sx, sy)
         c.wait_for(f'document.querySelector({json.dumps(self.card_sel)}).classList.contains("is-expanded")', timeout=5)
+        c.wait_for(f'document.querySelector({json.dumps(self.card_sel)})?.dataset.state === "ready"', timeout=12)
         c.wait_for(f'document.querySelector({json.dumps(self.card_sel)} + " .lw-body").getBoundingClientRect().height > 600', timeout=4)
         full_h = c.eval(f'Math.round(document.querySelector({json.dumps(self.card_sel)} + " .lw-body").getBoundingClientRect().height)')
         self.assertGreater(full_h, 600, f'Full View must stay full height ({full_h})')
+        snap = _probe_frame(c, self.card_sel)
+        self.assertEqual((snap['docScrollTop'], snap['docScrollLeft']), (0, 0), snap)
 
-        # Close Full View -> returns to compact phone cap, and resizing to 700px restores >= 640px cap.
+        # Close Full View -> tears down iframe cleanly and returns to native card; resizing to 700px mounts inline iframe.
         cx, cy = c.eval(f'(() => {{ const r = document.querySelector({json.dumps(self.card_sel)} + " .lw-tool.close").getBoundingClientRect(); return [r.left + r.width/2, r.top + r.height/2]; }})()')
         _tap(c, cx, cy)
         c.wait_for(f'!document.querySelector({json.dumps(self.card_sel)}).classList.contains("is-expanded")', timeout=5)
-        time.sleep(0.2)
-        back_h = c.eval(f'Math.round(document.querySelector({json.dumps(self.card_sel)} + " .lw-body").getBoundingClientRect().height)')
-        self.assertLessEqual(back_h, 340, back_h)
+        self.assertEqual(c.eval('document.querySelectorAll("#messages iframe").length'), 0)
 
         c.send('Emulation.setDeviceMetricsOverride', {'width': 700, 'height': 844, 'deviceScaleFactor': 2, 'mobile': True})
         c.eval('window.dispatchEvent(new Event("resize")), true')
+        c.wait_for(f'document.querySelector({json.dumps(self.card_sel)})?.dataset.state === "ready"', timeout=12)
         c.wait_for(f'document.querySelector({json.dumps(self.card_sel)} + " .lw-body").getBoundingClientRect().height > 400', timeout=4)
         wide_h = c.eval(f'Math.round(document.querySelector({json.dumps(self.card_sel)} + " .lw-body").getBoundingClientRect().height)')
-        self.assertGreater(wide_h, 400, f'>=640px resize should restore larger cap ({wide_h})')
+        self.assertGreater(wide_h, 400, f'>=640px resize should restore larger inline iframe cap ({wide_h})')
         self._assert_clean(c)
         c.close()
 
   def test_02_horizontal_back_swipe_on_phone_preview_and_exclusions(self):
     for no_mb in (False, True):
-      for start_kind in ('frame', 'showall'):
+      for start_kind in ('card', 'showall'):
         with self.subTest(no_move_before=no_mb, start=start_kind):
           c = self._open_page(390, 844, no_move_before=no_mb)
           pt_js = (
-            f'(() => {{ const r = document.querySelector({json.dumps(self.card_sel)} + " .lw-frame").getBoundingClientRect(); return [r.left + 40, r.top + r.height/2]; }})()'
-            if start_kind == 'frame'
+            f'(() => {{ const r = document.querySelector({json.dumps(self.card_sel)} + " .lw-phone-copy").getBoundingClientRect(); return [r.left + 20, r.top + r.height/2]; }})()'
+            if start_kind == 'card'
             else f'(() => {{ const r = document.querySelector({json.dumps(self.card_sel)} + " .lw-showall").getBoundingClientRect(); return [r.left + 20, r.top + r.height/2]; }})()'
           )
           x0, y0 = c.eval(pt_js)
-          # Start horizontal drag partway to verify mid-swipe lock & .is-stage-inline horizontal sync!
+          # Start horizontal drag partway to verify mid-swipe lock & native horizontal slide!
           _touch(c, 'Start', (x0, y0))
           for step_dx in (12, 35, 80, 140):
             _touch(c, 'Move', (x0 + step_dx, y0))
             time.sleep(0.018)
           c.wait_for('document.querySelector(".chats").classList.contains("is-swiping")', timeout=3)
-          if no_mb:
-            # Staged-inline card must track .conv-view horizontally during swipe!
-            card_left = c.eval(f'document.querySelector({json.dumps(self.card_sel)}).getBoundingClientRect().left')
-            self.assertGreater(card_left, 80, f'.is-stage-inline card did not track swipe horizontally (left={card_left})')
+          card_left = c.eval(f'document.querySelector({json.dumps(self.card_sel)}).getBoundingClientRect().left')
+          self.assertGreater(card_left, 80, f'native card did not slide with chat thread during swipe (left={card_left})')
           # Continue past commit threshold and release -> navigates back to chat list without expanding widget!
           _touch(c, 'Move', (x0 + 210, y0))
           time.sleep(0.018)

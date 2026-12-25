@@ -200,7 +200,9 @@ class Task448E2E(unittest.TestCase):
     c, sel = self.c, f'#messages {self.card(mid)}'
     c.eval(f'openConv({self.conv[mid]}, {{ user: true }}), true')
     c.wait_for(f'S.msgsConvId === {self.conv[mid]} && !!document.querySelector({J(sel)})', timeout=15)
-    self.ready(mid)
+    # Task #475: < 640px inline widgets render as native cards with zero inline iframe until opened in Full View.
+    if not c.eval(f'document.querySelector({J(sel)}).classList.contains("is-phone-card")'):
+      self.ready(mid)
     c.eval(f"""(() => {{ const mid = (n) => {{ const r = n.getBoundingClientRect(); return r.top + r.height / 2; }}, m = document.querySelector('#messages');
       m.scrollTop += mid(document.querySelector({J(sel + ' ' + part)})) - mid(m); return true; }})()""")
     time.sleep(.2)

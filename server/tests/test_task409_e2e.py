@@ -122,7 +122,10 @@ class Task409WidgetChromeE2E(unittest.TestCase):
         c = self._page_opts(width, height, theme=theme, coarse=False)
         self.open_conv(c)
         self.show(c, w['id'])
-        self.ready(c, w['id'])
+        if width < 640:
+          c.wait_for(f"document.querySelector({json.dumps(self.card(w['id']))})?.dataset.state === 'card' && !!document.querySelector({json.dumps(self.card(w['id']))})?._lw?.state", timeout=8)
+        else:
+          self.ready(c, w['id'])
         self.click(c, self.card(w['id']) + ' .lw-tool[aria-label="Open full view"]')
         c.wait_for(f"document.querySelector({k}).matches('.is-expanded:popover-open')", timeout=4)
         info = c.eval(f"""(() => {{
@@ -190,13 +193,15 @@ class Task409WidgetChromeE2E(unittest.TestCase):
         c = self._page_opts(width, height, theme=theme, coarse=coarse)
         self.open_conv(c)
         self.show(c, w['id'])
-        self.ready(c, w['id'])
         if width < 640:
-          c.wait_for(f"!!document.querySelector({k} + ' .lw-showall')", timeout=6)
+          c.wait_for(f"document.querySelector({k})?.dataset.state === 'card' && !!document.querySelector({k} + ' .lw-showall')", timeout=8)
           c.eval(f"document.querySelector({k} + ' .lw-showall').click(), true")
+          c.wait_for(f"document.querySelector({k}).classList.contains('is-expanded')", timeout=4)
+          self.ready(c, w['id'])
         else:
+          self.ready(c, w['id'])
           self.click(c, self.card(w['id']) + ' .lw-tool[aria-label="Open full view"]')
-        c.wait_for(f"document.querySelector({k}).classList.contains('is-expanded')", timeout=4)
+          c.wait_for(f"document.querySelector({k}).classList.contains('is-expanded')", timeout=4)
         info = c.eval(f"""(() => {{
           const card = document.querySelector({k});
           const head = card.querySelector('.lw-head');
@@ -453,7 +458,7 @@ class Task409WidgetChromeE2E(unittest.TestCase):
     m = self._page_opts(320, 568, theme='dark', coarse=True)
     self.open_conv(m)
     self.show(m, w['id'])
-    self.ready(m, w['id'])
+    m.wait_for(f"document.querySelector({k})?.dataset.state === 'card'", timeout=8)
     self.click(m, self.card(w['id']) + ' .lw-tool[aria-label="More"]')
     m.wait_for("!!document.querySelector('.lw-menu .lw-menu-details-btn')", timeout=4)
     mob = m.eval("""(() => {
@@ -474,7 +479,7 @@ class Task409WidgetChromeE2E(unittest.TestCase):
     sc = self._page_opts(320, 420, theme='light', coarse=True)
     self.open_conv(sc)
     self.show(sc, w['id'])
-    self.ready(sc, w['id'])
+    sc.wait_for(f"document.querySelector({k})?.dataset.state === 'card'", timeout=8)
     sc.eval(f"""(() => {{
       const box = document.getElementById('messages');
       const card = document.querySelector({k});
@@ -636,11 +641,11 @@ class Task409WidgetChromeE2E(unittest.TestCase):
     self.clean(c)
     c.close()
 
-    # 320x568 mobile inline exception states: Show all, Edited by, and collapsed More remain uncovered & clickable.
+    # 320x568 mobile inline exception states: native phone card flows .lw-strip cleanly below card without covering header or Open.
     m = self._page_opts(320, 568, theme='light', coarse=True)
     self.open_conv(m)
     self.show(m, w['id'])
-    self.ready(m, w['id'])
+    m.wait_for(f"document.querySelector({k})?.dataset.state === 'card'", timeout=8)
     m.wait_for(f"!!document.querySelector({k} + ' .lw-showall')", timeout=6)
     probe_320_js = f"""(() => {{
       const card = document.querySelector({k});
@@ -669,11 +674,11 @@ class Task409WidgetChromeE2E(unittest.TestCase):
         moreHit: hitOk(more), showAllHit: sar ? hitOk(sa) : true,
       }};
     }})()"""
-    # Normal inline card (140px body): offline (warn) + rejected problem (error w/ Dismiss).
+    # Native phone card (Task #475): .lw-strip flows cleanly in normal flow (.is-strip-flow) for offline + rejected error.
     m.eval("S.conn.up = false; widgetsUI.connection(false); true")
     m.wait_for(f"!document.querySelector({k} + ' .lw-strip').hidden", timeout=4)
     mob_off = m.eval(probe_320_js)
-    self.assertEqual(mob_off['pos'], 'absolute', mob_off)
+    self.assertEqual((mob_off['pos'], mob_off['isFlow']), ('static', True), mob_off)
     self.assertFalse(mob_off['ovMore'] or mob_off['ovShowAll'] or mob_off['ovEdited'], mob_off)
     self.assertTrue(mob_off['moreHit'] and mob_off['showAllHit'] and mob_off['belowHead'], mob_off)
 
@@ -720,7 +725,10 @@ class Task409WidgetChromeE2E(unittest.TestCase):
         c = self._page_opts(width, height, theme='light', coarse=coarse)
         self.open_conv(c)
         self.show(c, w['id'])
-        self.ready(c, w['id'])
+        if width < 640:
+          c.wait_for(f"document.querySelector({json.dumps(self.card(w['id']))})?.dataset.state === 'card' && !!document.querySelector({json.dumps(self.card(w['id']))})?._lw?.state", timeout=8)
+        else:
+          self.ready(c, w['id'])
         self.click(c, self.card(w['id']) + ' .lw-tool[aria-label="More"]')
         c.wait_for("!!document.querySelector('.lw-menu .lw-menu-details-btn')", timeout=4)
         c.eval("document.querySelector('.lw-menu .lw-menu-details-btn').click(), true")

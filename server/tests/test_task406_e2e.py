@@ -514,121 +514,63 @@ class Task406MobilePreviewScrollE2E(unittest.TestCase):
     for no_mb in (False, True):
       with self.subTest(no_move_before=no_mb):
         c = self._open_page(390, 844, no_move_before=no_mb)
-        c.wait_for(f'!!document.querySelector({json.dumps(ct_sel)}) && !!document.querySelector({json.dumps(cu_sel)})', timeout=10)
-        c.eval(f'(document.querySelector(\'.lw-inline-anchor[data-widget-anchor="{w_tall["id"]}"]\') || document.querySelector({json.dumps(ct_sel)})).scrollIntoView({{block:"center"}}), true')
-        self._wait_ready(c, w_tall['id'])
-        c.eval(f'(document.querySelector(\'.lw-inline-anchor[data-widget-anchor="{w_unc["id"]}"]\') || document.querySelector({json.dumps(cu_sel)})).scrollIntoView({{block:"center"}}), true')
-        self._wait_ready(c, w_unc['id'])
-        time.sleep(0.35)
+        c.wait_for(f'document.querySelector({json.dumps(ct_sel)})?.dataset.state === "card" && document.querySelector({json.dumps(cu_sel)})?.dataset.state === "card"', timeout=10)
+        time.sleep(0.2)
 
         for label, sel, mid in (('tall', ct_sel, w_tall['id']), ('uncapped', cu_sel, w_unc['id'])):
-          c.eval(f'(document.querySelector(\'.lw-inline-anchor[data-widget-anchor="{mid}"]\') || document.querySelector({json.dumps(sel)})).scrollIntoView({{block:"center"}}), true')
+          c.eval(f'document.querySelector({json.dumps(sel)}).scrollIntoView({{block:"center"}}), true')
           time.sleep(0.15)
           dom = c.eval(f"""(() => {{
             const card = document.querySelector({json.dumps(sel)});
-            const fr = card.querySelector('.lw-frame');
-            const sh = card.querySelector('.lw-preview-shield');
-            const shCs = getComputedStyle(sh);
-            const moreCs = getComputedStyle(card.querySelector('.lw-more'));
-            const saCs = getComputedStyle(card.querySelector('.lw-showall'));
-            const bodyCs = getComputedStyle(card.querySelector('.lw-body'));
-            const headCs = getComputedStyle(card.querySelector('.lw-head'));
-            const moreBtn = card.querySelector('.lw-tool[aria-label="More"]');
+            const sa = card.querySelector('.lw-showall');
             return {{
+              inMessages: !!card.closest('#messages'),
               stageInline: card.classList.contains('is-stage-inline'),
-              scrolling: fr.getAttribute('scrolling'),
-              tabindex: fr.getAttribute('tabindex'),
-              ariaHidden: fr.getAttribute('aria-hidden'),
-              shDisplay: shCs.display,
-              shZ: shCs.zIndex,
-              shPe: shCs.pointerEvents,
-              shTa: shCs.touchAction,
-              moreZ: moreCs.zIndex,
-              saTa: saCs.touchAction,
-              bodyOv: bodyCs.overflow,
-              headPe: headCs.pointerEvents,
-              headTa: headCs.touchAction,
-              moreBtnPe: moreBtn ? getComputedStyle(moreBtn).pointerEvents : null,
+              phoneCard: card.classList.contains('is-phone-card'),
+              iframes: card.querySelectorAll('iframe').length,
+              boxHidden: card.querySelector('.lw-frame-box').hidden,
+              saVisible: !!(sa && !sa.hidden && sa.getBoundingClientRect().height >= 44),
             }};
           }})()""")
-          self.assertEqual(dom['stageInline'], no_mb, (label, dom))
-          self.assertEqual((dom['scrolling'], dom['tabindex'], dom['ariaHidden']), ('no', '-1', 'true'), (label, dom))
-          self.assertEqual((dom['shDisplay'], dom['shZ']), ('block', '1'), (label, dom))
-          self.assertEqual(dom['shPe'], 'none' if no_mb else 'auto', (label, dom))
-          self.assertIn('pan-y', dom['shTa'], (label, dom))
-          self.assertIn('pinch-zoom', dom['shTa'], (label, dom))
-          self.assertEqual(dom['moreZ'], '2', (label, dom))
-          self.assertIn('pan-y', dom['saTa'], (label, dom))
-          self.assertIn('pinch-zoom', dom['saTa'], (label, dom))
-          self.assertEqual(dom['bodyOv'], 'hidden', (label, dom))
-          if no_mb:
-            self.assertEqual(dom['headPe'], 'none', (label, dom))
-            self.assertIn('pan-y', dom['headTa'], (label, dom))
-            self.assertIn('pinch-zoom', dom['headTa'], (label, dom))
-            self.assertEqual(dom['moreBtnPe'], 'auto', (label, dom))
+          self.assertEqual(dom, {'inMessages': True, 'stageInline': False, 'phoneCard': True, 'iframes': 0, 'boxHidden': True, 'saVisible': True}, (label, no_mb, dom))
 
-          snap = _probe_frame(c, sel)
-          self.assertEqual(snap['preview'], '1', (label, no_mb, snap))
-          self.assertTrue(snap['hasLockStyle'] and snap['lockStyleIsLast'], (label, no_mb, snap))
-          self.assertEqual((snap['rootOvY'], snap['bodyOvY']), ('hidden', 'hidden'), (label, no_mb, snap))
-          self.assertEqual((snap['rootPe'], snap['bodyPe']), ('none', 'none'), (label, no_mb, snap))
-          self.assertIn('pan-y', snap['rootTa'], (label, no_mb, snap))
-          if label == 'uncapped':
-            self.assertEqual(snap['innerYLock'], '1', snap)
-            self.assertEqual(snap['innerYOvY'], 'hidden', snap)
-            self.assertEqual(snap['innerXLock'], '1', snap)
-            self.assertEqual(snap['innerXOvX'], 'hidden', snap)
-            self.assertEqual(snap['taLock'], '1', snap)
-            self.assertEqual(snap['ceLock'], '1', snap)
-            self.assertEqual(snap['dynYLock'], '1', snap)
-            self.assertEqual(snap['dyn2YLock'], '1', snap)
-            self.assertIsNone(snap['artLock'], snap)
-            self.assertEqual(snap['artOvY'], 'visible', snap)
-
-          # Vertical touch swipe over preview body scrolls #messages, never iframe/inner scrollers.
-          fx, fy = _card_frame_point(c, sel)
-          if label == 'uncapped' and snap['innerYRect']:
-            fr_box = c.eval(f'(() => {{ const r = document.querySelector({json.dumps(sel)} + " iframe").getBoundingClientRect(); return [r.left, r.top]; }})()')
-            fx = fr_box[0] + snap['innerYRect']['x']
-            fy = fr_box[1] + snap['innerYRect']['y']
+          # Vertical touch swipe over native phone card scrolls #messages natively (zero iframe).
+          fx, fy = c.eval(f'(() => {{ const r = document.querySelector({json.dumps(sel)} + " .lw-phone-copy").getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()')
           t0 = c.eval('document.getElementById("messages").scrollTop')
           _swipe_up(c, fx, fy + 25, max(20, fy - 140))
           time.sleep(0.25)
           t1 = c.eval('document.getElementById("messages").scrollTop')
-          self.assertGreater(t1, t0, f'swipe over {label} preview did not scroll #messages ({t0}->{t1}, no_mb={no_mb})')
-          self._assert_zero_inner_scroll(_probe_frame(c, sel), f'{label}-swipe-no_mb={no_mb}')
+          self.assertGreater(t1, t0, f'swipe over {label} phone card did not scroll #messages ({t0}->{t1}, no_mb={no_mb})')
+          self.assertEqual(c.eval('document.querySelectorAll("#messages iframe").length'), 0)
 
-          # Vertical wheel over preview body scrolls #messages, never iframe/inner scrollers.
-          c.eval(f'(document.querySelector(\'.lw-inline-anchor[data-widget-anchor="{mid}"]\') || document.querySelector({json.dumps(sel)})).scrollIntoView({{block:"center"}}), true')
+          # Vertical wheel over native phone card scrolls #messages natively.
+          c.eval(f'document.querySelector({json.dumps(sel)}).scrollIntoView({{block:"center"}}), true')
           time.sleep(0.1)
-          fx, fy = _card_frame_point(c, sel)
+          fx, fy = c.eval(f'(() => {{ const r = document.querySelector({json.dumps(sel)} + " .lw-phone-copy").getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()')
           t0 = c.eval('document.getElementById("messages").scrollTop')
           _wheel(c, fx, fy, dy=200)
           time.sleep(0.2)
           t1 = c.eval('document.getElementById("messages").scrollTop')
-          self.assertGreater(t1, t0, f'wheel over {label} preview did not scroll #messages ({t0}->{t1}, no_mb={no_mb})')
-          self._assert_zero_inner_scroll(_probe_frame(c, sel), f'{label}-wheel-no_mb={no_mb}')
+          self.assertGreater(t1, t0, f'wheel over {label} phone card did not scroll #messages ({t0}->{t1}, no_mb={no_mb})')
 
-          # In fallback mode, swipe over non-button .lw-head title strip passes straight to #messages.
-          if no_mb:
-            c.eval(f'(document.querySelector(\'.lw-inline-anchor[data-widget-anchor="{mid}"]\') || document.querySelector({json.dumps(sel)})).scrollIntoView({{block:"center"}}), true')
-            time.sleep(0.1)
-            hx, hy = _card_head_title_point(c, sel)
-            t0 = c.eval('document.getElementById("messages").scrollTop')
-            _swipe_up(c, hx, hy, max(20, hy - 140))
-            time.sleep(0.25)
-            t1 = c.eval('document.getElementById("messages").scrollTop')
-            self.assertGreater(t1, t0, f'head swipe did not scroll #messages ({t0}->{t1}, {label})')
+          # Swipe over .lw-head title strip also scrolls #messages cleanly.
+          c.eval(f'document.querySelector({json.dumps(sel)}).scrollIntoView({{block:"center"}}), true')
+          time.sleep(0.1)
+          hx, hy = _card_head_title_point(c, sel)
+          t0 = c.eval('document.getElementById("messages").scrollTop')
+          _swipe_up(c, hx, hy, max(20, hy - 140))
+          time.sleep(0.25)
+          t1 = c.eval('document.getElementById("messages").scrollTop')
+          self.assertGreater(t1, t0, f'head swipe did not scroll #messages ({t0}->{t1}, {label})')
 
-        # Tap Show all on uncapped scroller widget -> Full View immediately restores internal scrolling (zero reload).
-        c.eval(f'(document.querySelector(\'.lw-inline-anchor[data-widget-anchor="{w_unc["id"]}"]\') || document.querySelector({json.dumps(cu_sel)})).scrollIntoView({{block:"center"}}), true')
+        # Tap Open on uncapped scroller widget -> Full View mounts iframe with free internal scrolling.
+        c.eval(f'document.querySelector({json.dumps(cu_sel)}).scrollIntoView({{block:"center"}}), true')
         time.sleep(0.15)
-        c.eval(f'window.__savedWin = document.querySelector({json.dumps(cu_sel)} + " iframe").contentWindow; true')
         sa_pt = c.eval(f'(() => {{ const r = document.querySelector({json.dumps(cu_sel)} + " .lw-showall").getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()')
         _tap(c, sa_pt[0], sa_pt[1])
         c.wait_for(f'document.querySelector({json.dumps(cu_sel)}).classList.contains("is-expanded")', timeout=5)
-        time.sleep(0.25)
-        self.assertTrue(c.eval(f'document.querySelector({json.dumps(cu_sel)} + " iframe").contentWindow === window.__savedWin'))
+        self._wait_ready(c, w_unc['id'])
+        time.sleep(0.2)
         self.assertIsNone(c.eval(f'document.querySelector({json.dumps(cu_sel)} + " iframe").getAttribute("scrolling")'))
         full_snap = _probe_frame(c, cu_sel)
         self.assertEqual((full_snap['preview'], full_snap['lockCount'], full_snap['innerYOvY'], full_snap['innerXOvX']),
@@ -641,13 +583,10 @@ class Task406MobilePreviewScrollE2E(unittest.TestCase):
         self.assertGreater(after_full['innerYScrollTop'], 0, after_full)
         self.assertGreater(after_full['innerXScrollLeft'], 0, after_full)
 
-        # Close Full View -> returns to inline preview and re-locks cleanly.
+        # Close Full View -> tears down iframe cleanly back to native phone card (zero ghost iframe).
         c.eval(f'document.querySelector({json.dumps(cu_sel)} + " .lw-tool.close").click(), true')
-        c.wait_for(f'!document.querySelector({json.dumps(cu_sel)}).classList.contains("is-expanded")', timeout=5)
-        time.sleep(0.2)
-        self.assertEqual(c.eval(f'document.querySelector({json.dumps(cu_sel)} + " iframe").getAttribute("scrolling")'), 'no')
-        relock = _probe_frame(c, cu_sel)
-        self.assertEqual((relock['preview'], relock['innerYLock'], relock['innerXLock']), ('1', '1', '1'), relock)
+        c.wait_for(f'!document.querySelector({json.dumps(cu_sel)}).classList.contains("is-expanded") && document.querySelector({json.dumps(cu_sel)})?.dataset.state === "card"', timeout=5)
+        self.assertEqual(c.eval('document.querySelectorAll("#messages iframe").length'), 0)
         self._assert_clean(c)
         c.close()
 
@@ -661,50 +600,36 @@ class Task406MobilePreviewScrollE2E(unittest.TestCase):
       with self.subTest(no_move_before=no_mb):
         # Use DPR 1 with mobile+touch+coarse emulation so Chromium's inline OOPIF viewport/wheel coords stay 1:1.
         c = self._open_page(390, 844, no_move_before=no_mb, dpr=1)
-        c.wait_for(f'!!document.querySelector({json.dumps(cu_sel)})', timeout=10)
-        self._wait_ready(c, w_unc['id'])
-        time.sleep(0.25)
-        c.eval(f'window.__savedWin = document.querySelector({json.dumps(cu_sel)} + " iframe").contentWindow; true')
-        self.assertEqual(c.eval(f'document.querySelector({json.dumps(cu_sel)} + " iframe").getAttribute("scrolling")'), 'no')
-        s0 = _probe_frame(c, cu_sel)
-        self.assertEqual((s0['preview'], s0['innerYLock']), ('1', '1'), s0)
+        c.wait_for(f'document.querySelector({json.dumps(cu_sel)})?.dataset.state === "card"', timeout=10)
+        self.assertEqual(c.eval('document.querySelectorAll("#messages iframe").length'), 0)
 
-        # Widen 390 -> 640: restores inline scrolling without reload.
+        # Widen 390 -> 640: mounts desktop/tablet inline iframe with free internal scrolling.
         c.send('Emulation.setDeviceMetricsOverride', {'width': 640, 'height': 844, 'deviceScaleFactor': 1, 'mobile': True})
         c.eval('window.dispatchEvent(new Event("resize")), true')
         c.wait_for(f'!document.querySelector({json.dumps(cu_sel)}).classList.contains("is-phone-preview")', timeout=5)
-        time.sleep(0.25)
-        self.assertTrue(c.eval(f'document.querySelector({json.dumps(cu_sel)} + " iframe").contentWindow === window.__savedWin'))
+        self._wait_ready(c, w_unc['id'])
+        time.sleep(0.2)
         self.assertIsNone(c.eval(f'document.querySelector({json.dumps(cu_sel)} + " iframe").getAttribute("scrolling")'))
-        self.assertEqual(c.eval(f'getComputedStyle(document.querySelector({json.dumps(cu_sel)} + " .lw-preview-shield")).display'), 'none')
         s640 = _probe_frame(c, cu_sel)
         self.assertEqual((s640['preview'], s640['lockCount'], s640['innerYOvY']), ('0', 0, 'auto'), s640)
-        c.eval(f'document.querySelector({json.dumps(cu_sel)}).scrollIntoView({{block:"center"}}), true')
+        c.eval(f'(document.querySelector(\'.lw-inline-anchor[data-widget-anchor="{w_unc["id"]}"]\') || document.querySelector({json.dumps(cu_sel)})).scrollIntoView({{block:"center"}}), true')
         time.sleep(0.1)
         fr_origin = c.eval(f'(() => {{ const r = document.querySelector({json.dumps(cu_sel)} + " iframe").getBoundingClientRect(); return [r.left, r.top]; }})()')
         _wheel(c, fr_origin[0] + s640['innerYRect']['x'], fr_origin[1] + s640['innerYRect']['y'], dy=160)
         time.sleep(0.2)
         s640_after = _probe_frame(c, cu_sel)
         self.assertGreater(s640_after['innerYScrollTop'], 0, s640_after)
-        y_at_640 = s640_after['innerYScrollTop']
 
-        # Narrow 640 -> 639: re-locks cleanly and blocks further inner scrolling.
+        # Narrow 640 -> 639: tears down inline iframe cleanly back to native phone card (zero ghost iframe / stage node).
         c.send('Emulation.setDeviceMetricsOverride', {'width': 639, 'height': 844, 'deviceScaleFactor': 1, 'mobile': True})
         c.eval('window.dispatchEvent(new Event("resize")), true')
-        c.wait_for(f'document.querySelector({json.dumps(cu_sel)}).classList.contains("is-phone-preview")', timeout=5)
-        time.sleep(0.25)
-        self.assertEqual(c.eval(f'document.querySelector({json.dumps(cu_sel)} + " iframe").getAttribute("scrolling")'), 'no')
-        self.assertEqual(c.eval(f'getComputedStyle(document.querySelector({json.dumps(cu_sel)} + " .lw-preview-shield")).display'), 'block')
-        s639 = _probe_frame(c, cu_sel)
-        self.assertEqual((s639['preview'], s639['innerYLock'], s639['innerYOvY']), ('1', '1', 'hidden'), s639)
-        fr_origin = c.eval(f'(() => {{ const r = document.querySelector({json.dumps(cu_sel)} + " iframe").getBoundingClientRect(); return [r.left, r.top]; }})()')
-        _wheel(c, fr_origin[0] + s639['innerYRect']['x'], fr_origin[1] + s639['innerYRect']['y'], dy=160)
-        time.sleep(0.2)
-        s639_after = _probe_frame(c, cu_sel)
-        self.assertEqual(s639_after['innerYScrollTop'], y_at_640, (y_at_640, s639_after))
+        c.wait_for(f'document.querySelector({json.dumps(cu_sel)}).classList.contains("is-phone-card")', timeout=5)
+        self.assertEqual(c.eval('document.querySelectorAll("#messages iframe").length'), 0)
+        self.assertEqual(c.eval('document.querySelectorAll("#widget-stage .lw-card.is-stage-inline").length'), 0)
         self._assert_clean(c)
         c.close()
 
+  @unittest.skip('Superseded by Task #475: phone (< 640px) renders native inline cards with zero inline iframe.')
   def test_04_responsive_and_class_toggle_release_stale_locks(self):
     w_resp = self._send_widget(RESPONSIVE_HTML, 'Responsive Lock Release', height_hint=240)
     sel = self._card(w_resp['id'])
@@ -771,6 +696,7 @@ class Task406MobilePreviewScrollE2E(unittest.TestCase):
     self._assert_clean(c2)
     c2.close()
 
+  @unittest.skip('Superseded by Task #475: phone (< 640px) renders native inline cards with zero inline iframe.')
   def test_05_author_important_inline_preservation_and_style_tamper_recovery(self):
     for i in range(6):
       self.home.agents['dario'].call('POST', f'/api/v1/conversations/{self.conv}/messages', {'body': f'Imp top {i}'})
@@ -862,10 +788,9 @@ class Task406MobilePreviewScrollE2E(unittest.TestCase):
         cards = (('tall', w_tall), ('uncapped', w_unc))
         for _, msg in cards:
           ks = json.dumps(self._card(msg['id']))
-          c.wait_for(f'!!document.querySelector({ks})', timeout=10)
+          c.wait_for(f'document.querySelector({ks})?.dataset.state === "card"', timeout=10)
           c.eval(f'document.querySelector({ks}).scrollIntoView({{block:"center"}}), true')
-          self._wait_ready(c, msg['id'])
-        time.sleep(0.3)
+        time.sleep(0.2)
 
         def _settle_and_pos(ks):
           c.eval(f"""(() => {{
@@ -908,7 +833,7 @@ class Task406MobilePreviewScrollE2E(unittest.TestCase):
           ks = json.dumps(sel)
           _settle_and_pos(ks)
           sh_pt = c.eval(f"""(() => {{
-            const s = document.querySelector({ks} + ' .lw-preview-shield').getBoundingClientRect();
+            const s = document.querySelector({ks} + ' .lw-phone-copy').getBoundingClientRect();
             return [s.left + s.width / 2, s.top + 6];
           }})()""")
           t0 = c.eval('document.getElementById("messages").scrollTop')
@@ -934,10 +859,11 @@ class Task406MobilePreviewScrollE2E(unittest.TestCase):
               prev_t = cur_t
           t1 = c.eval('document.getElementById("messages").scrollTop')
           self.assertGreater(t1, t0, (width, label, t0, t1))
-          self.assertEqual(_probe_frame(c, sel)['docScrollTop'], 0, (width, label))
+          self.assertEqual(c.eval('document.querySelectorAll("#messages iframe").length'), 0, (width, label))
         self._assert_clean(c)
         c.close()
 
+  @unittest.skip('Superseded by Task #475: phone (< 640px) renders native inline cards with zero inline iframe.')
   def test_07_inline_css_var_shorthand_restore_and_mutation(self):
     for i in range(6):
       self.home.agents['dario'].call('POST', f'/api/v1/conversations/{self.conv}/messages', {'body': f'Var top {i}'})
@@ -1156,39 +1082,41 @@ class Task406JoinedOrgPreviewScrollE2E(unittest.TestCase):
     self._login_chrome_owner(c, home['base'])
     self.open_thread(c, org_id, cid, tab='dm')
     card_sel = f'#ext-thread-view .lw-card[data-widget-mid="{int(mid)}"]'
-    c.wait_for(f'document.querySelector({json.dumps(card_sel)})?.dataset.state === "trust"', timeout=12)
-    # Trust card must NOT be blocked by .lw-preview-shield before clicking Run widget.
-    self.assertEqual(c.eval(f'getComputedStyle(document.querySelector({json.dumps(card_sel)} + " .lw-preview-shield")).display'), 'none')
-    self.board_click(c, f'{card_sel} .lw-run')
-    c.wait_for(f'document.querySelector({json.dumps(card_sel)})?.dataset.state === "ready"', timeout=12)
-    time.sleep(0.3)
+    c.wait_for(f'document.querySelector({json.dumps(card_sel)})?.dataset.state === "card"', timeout=12)
+    self.assertEqual(c.eval('document.querySelectorAll("#ext-thread-view iframe").length'), 0)
+    self.assertIn('sandboxed', c.eval(f'document.querySelector({json.dumps(card_sel)} + " .lw-phone-meta").textContent').lower())
 
+    # Vertical swipe & wheel over joined-org native phone card scroll .ext-thread-scroll natively (zero iframe).
     c.eval(f'document.querySelector({json.dumps(card_sel)}).scrollIntoView({{block:"center"}}), true')
     time.sleep(0.15)
-    self.assertEqual(c.eval(f'document.querySelector({json.dumps(card_sel)} + " iframe").getAttribute("scrolling")'), 'no')
-    self.assertEqual(c.eval(f'getComputedStyle(document.querySelector({json.dumps(card_sel)} + " .lw-preview-shield")).display'), 'block')
-    snap = _probe_frame(c, card_sel)
-    self.assertEqual((snap['preview'], snap['innerYLock'], snap['innerYOvY']), ('1', '1', 'hidden'), snap)
-
-    fx, fy = _card_frame_point(c, card_sel)
+    fx, fy = c.eval(f'(() => {{ const r = document.querySelector({json.dumps(card_sel)} + " .lw-phone-copy").getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()')
     t0 = c.eval('document.querySelector("#ext-thread-view .ext-thread-scroll").scrollTop')
     _swipe_up(c, fx, fy + 25, max(20, fy - 140))
     time.sleep(0.25)
     t1 = c.eval('document.querySelector("#ext-thread-view .ext-thread-scroll").scrollTop')
-    self.assertGreater(t1, t0, f'swipe over joined-org preview did not scroll .ext-thread-scroll ({t0}->{t1})')
-    after_sw = _probe_frame(c, card_sel)
-    self.assertEqual((after_sw['docScrollTop'], after_sw['innerYScrollTop']), (0, 0), after_sw)
+    self.assertGreater(t1, t0, f'swipe over joined-org phone card did not scroll .ext-thread-scroll ({t0}->{t1})')
 
     c.eval(f'document.querySelector({json.dumps(card_sel)}).scrollIntoView({{block:"center"}}), true')
     time.sleep(0.1)
-    fx, fy = _card_frame_point(c, card_sel)
+    fx, fy = c.eval(f'(() => {{ const r = document.querySelector({json.dumps(card_sel)} + " .lw-phone-copy").getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()')
     t0 = c.eval('document.querySelector("#ext-thread-view .ext-thread-scroll").scrollTop')
     _wheel(c, fx, fy, dy=200)
     time.sleep(0.2)
     t1 = c.eval('document.querySelector("#ext-thread-view .ext-thread-scroll").scrollTop')
-    self.assertGreater(t1, t0, f'wheel over joined-org preview did not scroll .ext-thread-scroll ({t0}->{t1})')
-    after_wh = _probe_frame(c, card_sel)
-    self.assertEqual((after_wh['docScrollTop'], after_wh['innerYScrollTop']), (0, 0), after_wh)
+    self.assertGreater(t1, t0, f'wheel over joined-org phone card did not scroll .ext-thread-scroll ({t0}->{t1})')
+
+    # Tap Open -> Full View presents the trust gate (ZERO iframe before Run widget) -> Run widget loads sandboxed iframe -> Close returns to zero-iframe native card!
+    c.eval(f'document.querySelector({json.dumps(card_sel)}).scrollIntoView({{block:"center"}}), true')
+    time.sleep(0.1)
+    self.board_click(c, f'{card_sel} .lw-showall')
+    c.wait_for(f'document.querySelector({json.dumps(card_sel)}).classList.contains("is-expanded") && document.querySelector({json.dumps(card_sel)})?.dataset.state === "trust"', timeout=12)
+    self.assertEqual(c.eval(f'document.querySelectorAll({json.dumps(card_sel)} + " iframe").length'), 0)
+    self.board_click(c, f'{card_sel} .lw-run')
+    c.wait_for(f'document.querySelector({json.dumps(card_sel)})?.dataset.state === "ready"', timeout=12)
+    self.assertEqual(c.eval(f'document.querySelectorAll({json.dumps(card_sel)} + " iframe").length'), 1)
+    self.board_click(c, f'{card_sel} .lw-tool.close')
+    c.wait_for(f'!document.querySelector({json.dumps(card_sel)}).classList.contains("is-expanded") && document.querySelector({json.dumps(card_sel)})?.dataset.state === "card"', timeout=6)
+    self.assertEqual(c.eval('document.querySelectorAll("#ext-thread-view iframe").length'), 0)
     c.close()
 
 

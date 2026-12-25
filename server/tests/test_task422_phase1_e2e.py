@@ -1191,10 +1191,13 @@ class Task422Phase1BrowserE2E(unittest.TestCase):
         }})()""")
         self.open_conv(c)
         c.eval(f"document.querySelector({json.dumps(self.card(w_id))}).scrollIntoView({{block: 'center'}}), true")
-        self.ready(c, w_id)
-        # On narrow phones (< 640px), inline cards are non-interactive previews behind Show all; open Full View first.
+        # Task #475: on narrow phones (< 640px), inline cards are native cards without an iframe; open Full View first.
         show_all = self.card(w_id) + ' .lw-showall'
-        if c.eval(f"!!document.querySelector({json.dumps(show_all)})"):
+        if c.eval(f"document.querySelector({json.dumps(self.card(w_id))})?.classList.contains('is-phone-card')"):
+          self.click(c, show_all)
+          c.wait_for(f"document.querySelector({json.dumps(self.card(w_id))})?.classList.contains('is-expanded')", timeout=8)
+        self.ready(c, w_id)
+        if not c.eval(f"document.querySelector({json.dumps(self.card(w_id))})?.classList.contains('is-expanded')") and c.eval(f"!!document.querySelector({json.dumps(show_all)})"):
           self.click(c, show_all)
           c.wait_for(f"document.querySelector({json.dumps(self.card(w_id))})?.classList.contains('is-expanded')", timeout=8)
         self.click_frame(c, w_id, dx=48, dy=20)

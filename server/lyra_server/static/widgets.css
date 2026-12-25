@@ -81,7 +81,6 @@
 .lw-frame-box:focus-visible .lw-hint { display: block; }
 .lw-body { position: relative; transition: height 160ms ease; }
 .lw-body.is-msg { height: auto !important; min-height: 104px; display: grid; place-items: center; }
-.lw-preview-shield { display: none; }
 .lw-frame { display: block; width: 100%; border: 0; background: transparent; transition: height 160ms ease; }
 .lw-frame:focus { outline: none; }
 .lw-shell { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; visibility: hidden; pointer-events: none; }   /* Task #447: loading, still empty */
@@ -140,6 +139,25 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
   --ctl-bg: var(--raised); --ctl-bd: var(--line-strong); --ctl-r: 999px; border-radius: 999px;
   border: 1px solid var(--ctl-host-bd, var(--ctl-bd)); background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--text);
   font-size: .82rem; font-weight: 650; box-shadow: 0 2px 8px rgba(0, 0, 0, .12); cursor: pointer; }
+/* Task #475: native phone inline widget card (zero inline iframe on < 640px). */
+.lw-phone-card[hidden], .lw-phone-meta[hidden], .lw-showall.lw-phone-open[hidden] { display: none; }
+.lw-phone-card { display: flex; align-items: center; gap: .65rem; padding: .55rem .65rem .6rem .75rem;
+  background: var(--card); cursor: pointer; touch-action: pan-y pinch-zoom; }
+.lw-phone-card.is-inert { cursor: default; }
+.lw-phone-copy { flex: 1 1 auto; min-width: 0; display: grid; gap: .2rem; }
+.lw-phone-sum { font-size: .84rem; line-height: 1.4; color: var(--text);
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.lw-phone-sum.is-fallback { color: var(--muted); }
+.lw-phone-meta { font-size: .74rem; line-height: 1.35; color: var(--muted); overflow-wrap: anywhere; }
+.lw-phone-meta.is-bad { color: var(--bad); font-weight: 500; }
+.lw-showall.lw-phone-open { flex: none; margin-left: auto; justify-content: center; gap: .3rem;
+  min-height: 44px; padding: 0 .85rem; white-space: nowrap;
+  --ctl-bg: var(--btn-primary-bg); --ctl-bd: var(--btn-primary-border); --ctl-r: 999px; --ctl-inset-y: 5px; --ctl-inset-x: 0;
+  border: 0 solid transparent; box-shadow: none; background: transparent; color: var(--accent); touch-action: pan-y pinch-zoom; }
+.lw-showall.lw-phone-open.is-retry { --ctl-bg: var(--raised); --ctl-bd: var(--line-strong); color: var(--text); }
+@media (hover: hover) {
+  .lw-phone-card:not(.is-inert):hover { background: color-mix(in srgb, var(--hover) 55%, var(--card)); }
+}
 .lw-held { margin-top: .35rem; border: 1px dashed var(--line-strong); border-radius: 10px; color: var(--muted); font-size: .8rem;
   display: flex; align-items: center; justify-content: center; gap: .5rem; }
 .lw-menu { position: absolute; z-index: 25; width: min(264px, calc(100vw - 16px)); min-width: 0; max-width: calc(100vw - 16px);
@@ -308,44 +326,13 @@ body.is-lw-dragging .lw-frame { pointer-events: none; }
   .lw-card.is-floating.is-dock .lw-head { gap: 2px; padding: .15rem 2px .15rem .45rem; }
   .lw-card.is-floating.is-dock .lw-head > .lw-i { display: none; }
   .lw-showall.ctl-face { border: 0 solid transparent; box-shadow: none; }
-  .lw-showall.ctl-face::before { box-shadow: 0 2px 8px rgba(0, 0, 0, .12); }
-  .lw-more.is-uncapped-preview {
-    height: 46px; padding-bottom: 1px;
-    background: linear-gradient(to bottom, transparent, color-mix(in srgb, var(--card) 86%, transparent) 85%);
-  }
+  .lw-showall.ctl-face:not(.lw-phone-open)::before { box-shadow: 0 2px 8px rgba(0, 0, 0, .12); }
   .lw-card:not(.is-expanded):not(.is-floating) > .lw-audio-host { display: none; }
-  .lw-stage > .lw-card.is-stage-inline.is-phone-preview:not(.is-minimized):not(.is-clipped-out) { pointer-events: none; }
-  .lw-card.is-phone-preview { touch-action: pan-y pinch-zoom; }
-  .lw-card.is-phone-preview .lw-frame-box,
-  .lw-card.is-phone-preview .lw-body:not(.is-msg),
-  .lw-card.is-phone-preview .lw-frame { pointer-events: none; touch-action: pan-y pinch-zoom; }
-  .lw-card.is-phone-preview .lw-head,
-  .lw-card.is-phone-preview .lw-showall,
-  .lw-card.is-phone-preview .lw-body.is-msg,
-  .lw-card.is-phone-preview .lw-strip,
-  .lw-card.is-phone-preview .lw-text,
-  .lw-card.is-phone-preview .lw-menu { pointer-events: auto; }
-  .lw-card.is-phone-preview :is(.lw-head, .lw-showall, .lw-strip, .lw-text, .lw-tool, .lw-act) {
+  .lw-card.is-phone-card { touch-action: pan-y pinch-zoom; }
+  .lw-card.is-phone-card :is(.lw-head, .lw-phone-card, .lw-phone-open, .lw-strip, .lw-text, .lw-tool, .lw-act) {
     touch-action: pan-y pinch-zoom;
   }
-  .lw-card.is-phone-preview .lw-body:not(.is-msg) { overflow: hidden; }
-  .lw-card.is-phone-preview:not(.is-stage-inline) .lw-preview-shield {
-    display: block; position: absolute; inset: 0; z-index: 1;
-    pointer-events: auto; touch-action: pan-y pinch-zoom;
-    background: rgba(0, 0, 0, .004); transform: translateZ(0);
-  }
-  .lw-card.is-stage-inline.is-phone-preview .lw-preview-shield {
-    display: block; position: absolute; inset: 0; z-index: 1;
-    pointer-events: none; touch-action: pan-y pinch-zoom;
-    background: rgba(0, 0, 0, .004); transform: translateZ(0);
-  }
-  .lw-card.is-stage-inline.is-phone-preview :is(.lw-head, .lw-strip, .lw-text) {
-    pointer-events: none; touch-action: pan-y pinch-zoom;
-  }
-  .lw-card.is-stage-inline.is-phone-preview :is(.lw-head, .lw-strip, .lw-text) :is(.lw-tools, button, a, input, select, textarea, [role="button"], .lw-menu) {
-    pointer-events: auto;
-  }
-  .lw-card.is-phone-preview:not(.is-stage-inline) .lw-head.has-phone-menu {
+  .lw-card.is-phone-card .lw-head.has-phone-menu {
     padding-bottom: 7px;
   }
   .lw-tool.float.is-pill.ctl-face { border: 0 solid transparent; }

@@ -3358,7 +3358,7 @@
     const curOrgKey = () => (typeof host.orgKey === 'function' ? host.orgKey() : (root.location ? root.location.origin : 'local'));
     const supportsMoveBefore = () => !(root.__LYRA_FORCE_NO_MOVE_BEFORE || host.disableMoveBefore)
       && typeof Element !== 'undefined' && typeof Element.prototype.moveBefore === 'function';
-    const useStageInlineFallback = (scope, remote) => scope === 'local' && !remote && !supportsMoveBefore();
+    const useStageInlineFallback = (scope, remote) => scope === 'local' && !remote && !supportsMoveBefore() && !isNarrowPhone();
     const canStage = (W) => !!(W && !isEnded(W) && ((W.scope === 'local' && !W.remote)
       || (W.remote && typeof host.atrium === 'function' && host.atrium('can', true))));
     const cssEsc = (s) => (root.CSS && typeof root.CSS.escape === 'function' ? root.CSS.escape(String(s)) : String(s).replace(/["\\]/g, '\\$&'));
@@ -4047,7 +4047,6 @@
       if (anchorResized) scheduleStageInlineSync();
     }
     let stageInlineRaf = 0;
-    let swipeSettleRaf = 0;
     function syncAllStageInline(exceptW) {
       for (const x of cards.values()) {
         if (x !== exceptW && x.stageInline && !x.staged && !x.expanded) syncStageInline(x);
@@ -4060,20 +4059,6 @@
         syncAllStageInline(null);
       });
     }
-    function syncSwipeSettle() {
-      if (swipeSettleRaf) return;
-      const step = () => {
-        swipeSettleRaf = 0;
-        syncAllStageInline(null);
-        if (document.querySelector('.chats.is-settling')) swipeSettleRaf = requestAnimationFrame(step);
-      };
-      swipeSettleRaf = requestAnimationFrame(step);
-    }
-    root.addEventListener('lyra:swipe-sync', (ev) => {
-      syncAllStageInline(null);
-      if (ev && ev.detail && ev.detail.settling) syncSwipeSettle();
-      else if (swipeSettleRaf) { cancelAnimationFrame(swipeSettleRaf); swipeSettleRaf = 0; }
-    });
     function stopStageInline(W) {
       if (!W) return;
       if (W.inlineSync) {
@@ -4404,11 +4389,17 @@
       observers.set(rootEl, o);
       return o;
     }
-    function anchorNodeOf(W) { return W && W.stageInline ? W.inlineAnchor : (W && W.card); }
+    function anchorNodeOf(W) {
+      if (!W) return null;
+      if (W.stageInline) return W.inlineAnchor;
+      if (W.phoneStagedFull && W.held) return W.held;
+      return W.card;
+    }
     function cardLiveConnected(W) {
       if (!W || !W.card) return false;
       if (W.staged) return !!W.card.isConnected;
       if (W.stageInline) return !!(W.inlineAnchor && W.inlineAnchor.isConnected && W.card.isConnected);
+      if (W.phoneStagedFull) return !!(W.held && W.held.isConnected && W.card.isConnected);
       return !!W.card.isConnected;
     }
     function observe(W, tries) {
@@ -4454,7 +4445,7 @@
             if (W.dialogs && (!cur || !cur.isConnected)) closeDialogs(W);
           }, DIALOG_GRACE_MS);
         }
-        if (!liveNode || liveNode.isConnected || !(W.frame || W.loading || W.swapToken || W.stageInline)) continue;
+        if (!liveNode || liveNode.isConnected || !(W.frame || W.loading || W.swapToken || W.stageInline || W.phoneStagedFull)) continue;
         if (W.expanded) collapseFull(W, false);
         if (W.floating) dock(W, false, false);
         if (W.stageInline) {
@@ -4597,11 +4588,13 @@
       if (W.summary) W.summary.textContent = text;
       if (wasUnknown && W.card && W.card.dataset.state === 'trust' && !(opts && opts.skipTrustRender)) showTrust(W);
       else if (W.trustSum) W.trustSum.textContent = text;
+      if (isPhoneCard(W)) syncPhoneCard(W);
       paintText(W);
     }
     function unknownSummary(W) {
       W.summaryUnknown = true;
       if (W.summary) W.summary.textContent = UNKNOWN_SUMMARY;
+      if (isPhoneCard(W)) syncPhoneCard(W);
       paintText(W);
     }
 
@@ -4806,9 +4799,21 @@
       W.body.style.height = Math.min(heightHint(w.height_hint), heightCap()) + 'px';
       W.box = el('div', { class: 'lw-frame-box', tabindex: '-1', role: 'group',
         'aria-label': `${widgetDisplayName(W) || w.title}. Enter to use the widget, Escape to leave it.` });
-      W.previewShield = el('div', { class: 'lw-preview-shield', 'aria-hidden': 'true' });
       W.hint = el('span', { class: 'lw-hint', text: live ? 'Enter to play · Esc to leave' : 'Enter to use · Esc to leave' });
-      W.box.append(W.body, W.previewShield, W.hint);
+      W.box.append(W.body, W.hint);
+      // Task #475: native phone inline card body (zero inline iframe on < 640px).
+      W.phoneSum = el('div', { class: 'lw-phone-sum' });
+      W.phoneMeta = el('div', { class: 'lw-phone-meta', hidden: true });
+      W.phoneOpenLbl = el('span', { text: 'Open' });
+      W.phoneOpen = el('button', { type: 'button', class: 'lw-phone-open ctl-face',
+        onclick: (ev) => { ev.stopPropagation(); openPhoneCard(W, ev.currentTarget); } }, ico('expand', 14), W.phoneOpenLbl);
+      W.phoneCard = el('div', { class: 'lw-phone-card', hidden: true },
+        el('div', { class: 'lw-phone-copy' }, W.phoneSum, W.phoneMeta), W.phoneOpen);
+      W.phoneCard.addEventListener('click', (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest('button, a, input, select, textarea, .lw-menu')) return;
+        if (!isPhoneCard(W) || W.phoneOpen.hidden) return;
+        openPhoneCard(W, W.phoneOpen);
+      });
       // Task #373: host-owned audio strip sits directly below the sandboxed widget frame.
       W.audioHost = el('div', { class: 'lw-audio-host', hidden: true });
       W.text = el('div', { class: 'lw-text', hidden: true });
@@ -4820,7 +4825,7 @@
       W.grip.addEventListener('pointerdown', (ev) => startResize(W, ev));
       W.grip.addEventListener('dragstart', (ev) => ev.preventDefault());
       const card = el('div', { class: 'lw-card' + (live ? ' is-live' : ''), 'data-widget-mid': W.mid, 'data-lw-scope': W.scope, tabindex: '-1' },
-        W.head, W.filesBar, W.summary, W.box, W.audioHost, W.text, W.strip, W.statusLive, W.grip);
+        W.head, W.filesBar, W.summary, W.phoneCard, W.box, W.audioHost, W.text, W.strip, W.statusLive, W.grip);
       // Ending the opening glide moves the card, so a press on a button waits for its click: ended at once, the button
       // slips from under the pointer and the click is lost (Task #447).
       card.addEventListener('click', () => { if (W.floatAnimKind === 'enter') finishFloatAnim(W); }, true);
@@ -4844,56 +4849,6 @@
         if (isDesktopWindowCard(W) && !headTapHeld()) activateWidgetWindow(W, { fromPointer: true });
       }, true);
       card.addEventListener('keydown', (ev) => onKey(W, ev));
-      // Task #459: on iOS Safari (!moveBefore), .is-stage-inline sits inside position:fixed #widget-stage outside #messages.
-      // Forward vertical drags started on interactive controls (.lw-showall, .lw-head/.lw-strip buttons) into #messages so
-      // they scroll smoothly instead of pulling Safari's root viewport into Pull-to-Refresh, while yielding horizontal pans
-      // to chat-swipe.js and preserving first-tap clicks (Task #448).
-      let stScroll = null, suppressStScrollClickUntil = 0;
-      const canStageScroll = () => !!(W.stageInline && isInlineCard(W) && isNarrowPhone());
-      card.addEventListener('touchstart', (ev) => {
-        stScroll = null;
-        suppressStScrollClickUntil = 0;
-        if (!canStageScroll() || ev.touches.length !== 1) return;
-        if (ev.target && ev.target.closest && ev.target.closest('input, textarea, select, [contenteditable], .lw-menu')) return;
-        const box = W.inlineAnchor && W.inlineAnchor.closest('#messages, .ext-thread-scroll');
-        if (!box) return;
-        const t = ev.touches[0];
-        stScroll = { id: t.identifier, x0: t.clientX, y0: t.clientY, lastY: t.clientY, mode: '', box };
-      }, { passive: true });
-      card.addEventListener('touchmove', (ev) => {
-        if (!stScroll) return;
-        if (!canStageScroll() || ev.touches.length !== 1) { stScroll = null; return; }
-        let t = null;
-        for (let i = 0; i < ev.touches.length; i++) if (ev.touches[i].identifier === stScroll.id) { t = ev.touches[i]; break; }
-        if (!t) { stScroll = null; return; }
-        if (!stScroll.mode) {
-          const dx = Math.abs(t.clientX - stScroll.x0), dy = Math.abs(t.clientY - stScroll.y0);
-          if (Math.max(dx, dy) < 6) return;
-          stScroll.mode = dy > dx ? 'vert' : 'horiz';
-          stScroll.lastY = t.clientY;
-        }
-        if (stScroll.mode !== 'vert') return;
-        if (ev.cancelable) ev.preventDefault();
-        const delta = stScroll.lastY - t.clientY;
-        stScroll.lastY = t.clientY;
-        if (delta) {
-          stScroll.box.scrollTop += delta;
-          syncStageInline(W);
-        }
-      }, { passive: false });
-      const endStScroll = () => {
-        if (stScroll && stScroll.mode === 'vert') suppressStScrollClickUntil = performance.now() + 400;
-        stScroll = null;
-      };
-      card.addEventListener('touchend', endStScroll, { passive: true });
-      card.addEventListener('touchcancel', endStScroll, { passive: true });
-      card.addEventListener('click', (ev) => {
-        if (suppressStScrollClickUntil && performance.now() < suppressStScrollClickUntil) {
-          suppressStScrollClickUntil = 0;
-          ev.preventDefault();
-          ev.stopImmediatePropagation();
-        }
-      }, true);
       W.box.addEventListener('keydown', (ev) => {
         if ((ev.key === 'Enter' || ev.key === ' ') && ev.target === W.box) {
           ev.preventDefault();
@@ -5166,15 +5121,43 @@
       for (const n of document.querySelectorAll('.lw-ago[data-at]')) n.textContent = ago(Number(n.dataset.at));
     }, 15000);
 
+    // Task #475: native phone cards never fetch HTML bundles or mount inline iframes, but home-org
+    // cards read lightweight JSON state so More menu items (Collaborators, Widget Bot, History) and
+    // live summaries / pending action strips stay current before opening Full View.
+    async function syncPhoneCardState(W) {
+      if (!W || W.state || W.phoneStateLoading || W.remote || W.env.supported === false || collapsed.has(W.key)) return;
+      if (!isInlineCard(W) || !isNarrowPhone() || !cardLiveConnected(W)) return;
+      W.phoneStateLoading = true;
+      const gen = W.gen || 0;
+      const botSeq0 = W.botSeq || 0;
+      let st = null;
+      try { st = await fetchState(W); } catch (_e) { st = null; }
+      W.phoneStateLoading = false;
+      if (!st || gen !== (W.gen || 0) || cards.get(W.key) !== W || !cardLiveConnected(W)) return;
+      seenRev(W, st.rev);
+      noteSummary(W, st.summary, st.rev);
+      st = noteBotState(W, st, botSeq0);
+      if (st.bundle_sha256 && st.bundle_sha256 !== W.sha) adopt(W, st.bundle_sha256);
+      W.state = newest(W.state, st);
+      W.updatedAt = st.updated_at;
+      syncMediaManifest(W, st.media_ids, st.media, st.rev);
+      mergeReceipt(W, st.my_action);
+      armSlow(W);
+      paint(W);
+    }
+
     // ---- loading a frame ----
     // initialState: the state a launch has just read (Task #447), so the same answer is not asked for twice.
     async function load(W, { initialState = null } = {}) {
       if (W.loading || W.frame || collapsed.has(W.key)) return;
+      if (isInlineCard(W) && isNarrowPhone()) { syncPhoneCardState(W); return; }
       if (W.remote && !trusted.has(trustKey(W))) { showTrust(W); return; }
       if (W.env.supported === false) { showFailure(W, `${W.env.orgName || 'This org'} runs an older Lyra without widgets.`, false); return; }
       if (!hasRoom(W)) return;                    // an overscan card waits until it is on screen
       W.loading = true;
       W.failed = false;
+      W.failText = '';
+      W.failRetry = false;
       W.card.dataset.state = 'loading';
       const gen = W.gen = (W.gen || 0) + 1;
       // Both reads are for one digest. If the state, a 409 or an event names another one meanwhile, this HTML is
@@ -5479,6 +5462,7 @@
     let bootHead = null;                           // the kit and the bridge are the same for every widget
 
     function frame(W, html, sha, state) {
+      if (isInlineCard(W) && isNarrowPhone()) { dropShell(W); return; }
       W.frameSha = sha || W.sha;
       W.frameState = state || W.state;
       W.nonce = nonce();
@@ -6857,34 +6841,114 @@
     function isInlineCard(W) {
       return !!(W && W.card && !W.expanded && !W.floating && !W.staged && !W.minimized);
     }
+    function isPhoneCard(W) {
+      return isInlineCard(W) && isNarrowPhone() && !collapsed.has(W.key);
+    }
     function isInlinePreview(W) {
-      return isInlineCard(W) && isNarrowPhone() && !collapsed.has(W.key) && !W.failed
-        && W.card.dataset.state !== 'trust' && W.card.dataset.state !== 'error'
-        && !(W.body && W.body.classList.contains('is-msg'));
+      return isPhoneCard(W);
+    }
+    function openPhoneCard(W, triggerEl) {
+      if (!W || !W.card || !cardLiveConnected(W) || W.env.supported === false) return;
+      if (W.failed) {
+        if (!W.failRetry) return;
+        W.failed = false;
+        W.failText = '';
+        W.failRetry = false;
+        W.follows = 0;
+        W.body.classList.remove('is-msg');
+        W.body.replaceChildren();
+      }
+      expand(W, { triggerEl: triggerEl || W.phoneOpen });
+    }
+    function syncPhoneCard(W) {
+      if (!W || !W.phoneCard) return;
+      const w = W.m.widget, live = w.mode === 'live', ended = isEnded(W);
+      const rawSum = shownSummary(W);
+      const fallback = live
+        ? (ended ? 'Ended live widget · Tap to view' : 'Interactive live widget · Tap to open')
+        : 'Interactive widget · Tap to open';
+      W.phoneSum.textContent = rawSum || fallback;
+      W.phoneSum.classList.toggle('is-fallback', !rawSum || !!W.summaryUnknown);
+
+      let meta = '', metaBad = false;
+      const unsupported = W.env.supported === false;
+      if (unsupported) {
+        meta = `${W.env.orgName || 'This org'} runs an older Lyra without widgets.`;
+      } else if (W.failed) {
+        meta = W.failText || "This widget didn't start.";
+        metaBad = true;
+      } else if (W.remote && !trusted.has(trustKey(W))) {
+        meta = `From ${W.env.orgName || 'a joined org'} · Runs sandboxed when opened`;
+      } else if (w.has_audio) {
+        meta = 'Includes audio';
+      }
+      W.phoneMeta.textContent = meta;
+      W.phoneMeta.hidden = !meta;
+      W.phoneMeta.classList.toggle('is-bad', metaBad);
+
+      const canOpen = !unsupported && (!W.failed || !!W.failRetry);
+      W.phoneOpen.hidden = !canOpen;
+      W.phoneOpen.classList.toggle('is-retry', !!(W.failed && W.failRetry));
+      const openText = (W.failed && W.failRetry) ? 'Retry' : 'Open';
+      if (W.phoneOpenLbl.textContent !== openText) W.phoneOpenLbl.textContent = openText;
+      W.phoneOpen.setAttribute('aria-label', `${openText} ${widgetDisplayName(W) || w.title || 'widget'}`);
+      W.phoneCard.classList.toggle('is-inert', !canOpen);
+    }
+    function clearPhoneInlineBody(W) {
+      if (W.frame || W.loading || W.shell) teardownFrame(W);
+      W.contentH = 0;
+      W.capped = null;
+      W.body.style.height = '';
+      if (!W.failed) {
+        W.body.classList.remove('is-msg');
+        W.body.replaceChildren();
+      }
     }
     function syncInlinePreview(W) {
       if (!W || !W.card || !W.box) return;
-      const preview = isInlinePreview(W);
+      const phoneCard = isPhoneCard(W);
       const prevPreview = W.inPreview;
-      W.inPreview = preview;
-      W.card.classList.toggle('is-phone-preview', preview);
-      if (W.frame) {
-        if (preview) {
-          W.frame.tabIndex = -1;
-          W.frame.setAttribute('aria-hidden', 'true');
-          W.frame.setAttribute('scrolling', 'no');
-          W.frame.inert = true;
-        } else {
-          W.frame.removeAttribute('tabindex');
-          W.frame.removeAttribute('aria-hidden');
-          W.frame.removeAttribute('scrolling');
-          W.frame.inert = false;
+      W.inPreview = phoneCard;
+      W.card.classList.toggle('is-phone-preview', phoneCard);
+      W.card.classList.toggle('is-phone-card', phoneCard);
+      if (phoneCard) {
+        if (W.phoneCard) {
+          W.phoneCard.hidden = false;
+          syncPhoneCard(W);
         }
+        if (W.phoneOpen) W.phoneOpen.classList.add('lw-showall');
+        W.box.hidden = true;
+        W.body.style.height = '';
+        if (W.more) {
+          W.more.remove();
+          W.more = null;
+        }
+        W.showAllBtn = (W.phoneOpen && !W.phoneOpen.hidden) ? W.phoneOpen : null;
+        W.card.dataset.state = (W.failed || W.env.supported === false) ? 'error' : 'card';
+        if (W.port && prevPreview !== phoneCard) postViewport(W);
+        syncStripPlacement(W);
+        return;
       }
-      if (W.port && prevPreview !== preview) postViewport(W);
+      const hadPhoneFocus = !!(document.activeElement && W.phoneCard && W.phoneCard.contains(document.activeElement));
+      if (W.phoneCard) W.phoneCard.hidden = true;
+      if (W.phoneOpen) W.phoneOpen.classList.remove('lw-showall');
+      if (W.showAllBtn === W.phoneOpen) W.showAllBtn = null;
+      if (hadPhoneFocus && W.card && W.card.isConnected && !W.expanded) {
+        syncHeaderChrome(W);
+        const fb = isFocusableVisible(W.expandBtn) ? W.expandBtn : (isFocusableVisible(W.moreBtn) ? W.moreBtn : null);
+        if (fb) fb.focus({ preventScroll: true });
+      }
+      W.box.hidden = collapsed.has(W.key);
+      if (W.frame) {
+        W.frame.removeAttribute('tabindex');
+        W.frame.removeAttribute('aria-hidden');
+        W.frame.removeAttribute('scrolling');
+        W.frame.inert = false;
+      }
+      if (W.port && prevPreview !== phoneCard) postViewport(W);
       const wantMore = isInlineCard(W) && !collapsed.has(W.key) && !W.failed
         && W.card.dataset.state !== 'trust' && W.card.dataset.state !== 'error'
-        && (!!W.capped || isNarrowPhone());
+        && !!W.capped;
       if (wantMore) {
         if (!W.more || !W.more.isConnected) {
           W.showAllBtn = el('button', { type: 'button', class: 'lw-showall ctl-face', onclick: () => expand(W) },
@@ -6892,7 +6956,6 @@
           W.more = el('div', { class: 'lw-more' }, W.showAllBtn);
           W.box.append(W.more);
         }
-        W.more.classList.toggle('is-uncapped-preview', isNarrowPhone() && !W.capped);
       } else if (W.more) {
         const hadMoreFocus = !!(document.activeElement && W.more.contains(document.activeElement));
         W.more.remove();
@@ -7105,8 +7168,11 @@
     }
 
     function reload(W) {
+      if (isPhoneCard(W)) { openPhoneCard(W); return; }
       teardownFrame(W);
       W.failed = false;
+      W.failText = '';
+      W.failRetry = false;
       W.follows = 0;
       W.body.replaceChildren();
       paint(W);
@@ -7118,6 +7184,8 @@
       const wasCardFocus = !!(W.card && document.activeElement === W.card);
       teardownFrame(W);
       W.failed = true;
+      W.failText = text;
+      W.failRetry = !!retry;
       W.card.dataset.state = 'error';
       W.body.classList.add('is-msg');
       const msgId = 'lw-dead-msg-' + (++overlayA11ySeq);
@@ -7975,8 +8043,32 @@
       W.card.classList.remove('is-expanded');
       W.card.style.transform = '';
       W.card.style.transformOrigin = '';
-      W.held && W.held.remove();
-      W.held = null;
+      if (W.phoneStagedFull) {
+        W.phoneStagedFull = false;
+        const held = W.held;
+        W.held = null;
+        if (isNarrowPhone()) clearPhoneInlineBody(W);
+        if (held && held.isConnected) {
+          if (useStageInlineFallback(W.scope, W.remote)) {
+            W.stageInline = true;
+            W.inlineAnchor = el('div', { class: 'lw-inline-anchor', 'data-widget-anchor': String(W.mid) });
+            W.inlineAnchor._lw = W;
+            W.card.classList.add('is-stage-inline');
+            held.replaceWith(W.inlineAnchor);
+            observe(W, 0);
+          } else {
+            held.replaceWith(W.card);
+            observe(W, 0);
+            maybeRemoveStage();
+          }
+        } else {
+          W.card.remove();
+          maybeRemoveStage();
+        }
+      } else {
+        W.held && W.held.remove();
+        W.held = null;
+      }
       if (!hasExpanded()) demoteStagedFloatsFromTopLayer();
       syncWidgetKeyShield();
     }
@@ -8008,6 +8100,11 @@
         for (const p of ['left', 'top', 'width', 'clip-path']) W.card.style.removeProperty(p);
         if (W.held && W.held.isConnected) W.held.remove();
         W.held = null;
+      } else if (W.phoneStagedFull) {
+        W.phoneStagedFull = false;
+        const held = W.held;
+        W.held = null;
+        if (held && held.isConnected) held.replaceWith(W.placeholder);
       } else {
         if (W.obs) { W.obs.near.unobserve(W.card); W.obs.far.unobserve(W.card); W.obs.seen.unobserve(W.card); W.obs = null; }
         const held = W.held;
@@ -8016,7 +8113,8 @@
         W.card.removeAttribute('popover');
         if (held && held.isConnected) held.replaceWith(W.placeholder);
         else if (W.card.isConnected) W.card.after(W.placeholder);
-        ensureStage().moveBefore(W.card, null);
+        if (supportsMoveBefore()) ensureStage().moveBefore(W.card, null);
+        else ensureStage().append(W.card);
       }
       syncAllStageInline(W);
       scheduleStageInlineSync();
@@ -8121,13 +8219,21 @@
       W.returnToKind = (!fromStage && isNarrowPhone() && (ae0 === W.showAllBtn || !W.expandBtn || W.expandBtn.hidden)) ? 'showall' : null;
       W.returnTo = (o.triggerEl && !inAtrium(o.triggerEl) ? o.triggerEl : null) || (ae0 && W.card.contains(ae0) ? ae0 : (isNarrowPhone() && W.showAllBtn && !W.showAllBtn.hidden ? W.showAllBtn : W.expandBtn));
       W.expanded = true;                             // R5 (#3217): first, so the load below always has room (as float)
-      if (!W.frame) { makeRoom(W, true); load(W, { initialState: o.initialState }); }
+      const heldH = !fromStage ? Math.round(W.card.offsetHeight) : 0;
       if (!fromStage) {
-        const heldH = Math.round(W.card.offsetHeight);
         W.held = el('div', { class: 'lw-held', style: `height:${heldH}px` }, ico('expand', 14), el('span', { text: 'Open in full view' }));
-        const anchor = W.stageInline ? W.inlineAnchor : W.card;
-        if (anchor && anchor.isConnected) { anchor.after(W.held); syncAllStageInline(W); scheduleStageInlineSync(); }
+        if (isNarrowPhone() && !supportsMoveBefore() && !W.frame && !W.stageInline && W.card.isConnected) {
+          // Task #475: on Safari (!moveBefore), stage W.card before mounting the iframe so Minimize keeps audio/state alive with zero reload.
+          if (W.obs) { W.obs.near.unobserve(W.card); W.obs.far.unobserve(W.card); W.obs.seen.unobserve(W.card); W.obs = null; }
+          W.phoneStagedFull = true;
+          W.card.replaceWith(W.held);
+          ensureStage().append(W.card);
+        } else {
+          const anchor = W.stageInline ? W.inlineAnchor : W.card;
+          if (anchor && anchor.isConnected) { anchor.after(W.held); syncAllStageInline(W); scheduleStageInlineSync(); }
+        }
       }
+      if (!W.frame) { makeRoom(W, true); load(W, { initialState: o.initialState }); }
       W.card.classList.add('is-expanded');
       syncInlinePreview(W);
       syncHeaderChrome(W, { skipFocusKeep: true });
@@ -8279,19 +8385,28 @@
       }
       W.returnToStage = false;
       if (focusedWidget === W) focusedWidget = null;
-      syncInlinePreview(W);
-      syncHeaderChrome(W);
-      syncTopStageCard();
-      if (W.stageInline) {
-        W.card.classList.add('is-stage-inline');
-        startStageInline(W);
+      if (isNarrowPhone()) {
+        // Task #475: closing Full View on phone tears down the iframe so zero ghost iframe returns to #messages.
+        clearPhoneInlineBody(W);
+        paint(W);
+        syncHeaderChrome(W);
+        syncTopStageCard();
+        root.dispatchEvent(new Event('lyra:top-layer-sync'));
+      } else {
+        syncInlinePreview(W);
+        syncHeaderChrome(W);
+        syncTopStageCard();
+        if (W.stageInline) {
+          W.card.classList.add('is-stage-inline');
+          startStageInline(W);
+        }
+        postViewport(W);
+        // Back to the inline size of its content (a fixed-height widget reports no new height), Show all recomputed.
+        snapInline(W);
+        syncAllStageInline(W);
+        scheduleStageInlineSync();
+        root.dispatchEvent(new Event('lyra:top-layer-sync'));
       }
-      postViewport(W);
-      // Back to the inline size of its content (a fixed-height widget reports no new height), Show all recomputed.
-      snapInline(W);
-      syncAllStageInline(W);
-      scheduleStageInlineSync();
-      root.dispatchEvent(new Event('lyra:top-layer-sync'));
       if (!refocus) return;
       const cand = returnKind === 'showall' && W.showAllBtn && isFocusableVisible(W.showAllBtn) ? W.showAllBtn
         : (W.returnTo && isFocusableVisible(W.returnTo) ? W.returnTo
@@ -8305,8 +8420,10 @@
           cand.focus({ preventScroll: true });
         }
       });
-      W.keepUntil = Date.now() + 2000;               // R6: just back inline, it gives up its frame last
-      settle(W);                                     // R4: back inline, the distance and cap rules apply again
+      if (!isNarrowPhone()) {
+        W.keepUntil = Date.now() + 2000;               // R6: just back inline, it gives up its frame last
+        settle(W);                                     // R4: back inline, the distance and cap rules apply again
+      }
     }
 
     // ---- Task #356: the Option A stage and float ----
@@ -8835,7 +8952,8 @@
           } else {
             if (W.obs) { W.obs.near.unobserve(W.card); W.obs.far.unobserve(W.card); W.obs.seen.unobserve(W.card); W.obs = null; }
             W.card.after(W.placeholder);
-            ensureStage().moveBefore(W.card, null);
+            if (supportsMoveBefore()) ensureStage().moveBefore(W.card, null);
+            else ensureStage().append(W.card);
           }
           syncAllStageInline(W);
           scheduleStageInlineSync();
@@ -9016,21 +9134,27 @@
           W.inlineAnchor._lw = W;
           W.card.classList.add('is-stage-inline');
           ph.replaceWith(W.inlineAnchor);
-        } else {
+        } else if (supportsMoveBefore()) {
           ph.parentNode.moveBefore(W.card, ph);
           ph.remove();
           maybeRemoveStage();
+        } else {
+          ph.replaceWith(W.card);
+          maybeRemoveStage();
         }
+        if (isNarrowPhone()) clearPhoneInlineBody(W);
         observe(W, 0);
         paintDockBtn(W);
         paint(W);
-        postViewport(W);
-        snapInline(W);
+        if (!isNarrowPhone()) {
+          postViewport(W);
+          snapInline(W);
+        }
         if (W.stageInline) startStageInline(W);
         syncAllStageInline(W);
         scheduleStageInlineSync();
         if (refocus && W.card.isConnected) focusInlineReturn(W);
-        if (settleAfter) {
+        if (settleAfter && !isNarrowPhone()) {
           W.keepUntil = Date.now() + 2000;
           settle(W);
         }
@@ -9049,19 +9173,22 @@
       W.card.style.transform = '';
       W.card.style.transformOrigin = '';
       if (wasFocused) focusedWidget = null;
+      if (isNarrowPhone()) clearPhoneInlineBody(W);
       paintDockBtn(W);
       paint(W);                                                // back to Float, with Reload and Collapse
       syncInlinePreview(W);
       W.held && W.held.remove();
       W.held = W.heldText = W.heldBtn = null;
       syncTopStageCard();
-      postViewport(W);
-      snapInline(W);
+      if (!isNarrowPhone()) {
+        postViewport(W);
+        snapInline(W);
+      }
       syncAllStageInline(W);
       scheduleStageInlineSync();
       root.dispatchEvent(new Event('lyra:top-layer-sync'));
       if (refocus && W.card.isConnected) focusInlineReturn(W);
-      if (settleAfter) {
+      if (settleAfter && !isNarrowPhone()) {
         W.keepUntil = Date.now() + 2000;             // R6: just back inline, it gives up its frame last
         settle(W);
       }
@@ -9464,6 +9591,7 @@
       const savedM = W.m;
       const savedEnv = W.env;
       W.placeholder = null;
+      W.phoneStagedFull = false;
       W.staged = false;
       W.floating = false;
       W.minimized = false;
@@ -9774,15 +9902,31 @@
             const ae = document.activeElement;
             const inHiddenAudio = !!(W.audioHost && ae && W.audioHost.contains(ae));
             const inPreviewFrame = !!(W.frame && ae === W.frame);
-            if (W.frame && W.contentH) size(W, W.contentH);
-            else syncInlinePreview(W);
-            if ((inHiddenAudio || inPreviewFrame) && W.showAllBtn && isFocusableVisible(W.showAllBtn)) {
+            const inBody = !!(W.box && ae && W.box.contains(ae));
+            if (W.stageInline) {
+              stopStageInline(W);
+              const anc = W.inlineAnchor;
+              if (anc && W.obs) { W.obs.near.unobserve(anc); W.obs.far.unobserve(anc); W.obs.seen.unobserve(anc); W.obs = null; }
+              W.stageInline = false;
+              W.card.classList.remove('is-stage-inline', 'is-clipped-out');
+              for (const p of ['left', 'top', 'width', 'clip-path']) W.card.style.removeProperty(p);
+              if (anc && anc.isConnected) {
+                anc._lw = null;
+                anc.replaceWith(W.card);
+              }
+              W.inlineAnchor = null;
+              observe(W, 0);
+            }
+            clearPhoneInlineBody(W);
+            paint(W);
+            if ((inHiddenAudio || inPreviewFrame || inBody) && W.showAllBtn && isFocusableVisible(W.showAllBtn)) {
               W.showAllBtn.focus({ preventScroll: true });
-            } else if (inHiddenAudio || inPreviewFrame) {
+            } else if (inHiddenAudio || inPreviewFrame || inBody) {
               W.moreBtn?.focus({ preventScroll: true });
             }
           }
         }
+        maybeRemoveStage();
       } else if (!nowNarrow && wasNarrow) {
         for (const W of all) {
           W.grandfathered = false;
@@ -9813,11 +9957,28 @@
         }
         for (const W of cards.values()) {
           if (!W.staged && W.card) {
-            if (!W.expanded && W.frame && W.contentH) size(W, W.contentH);
-            else syncInlinePreview(W);
+            if (!W.expanded) {
+              if (useStageInlineFallback(W.scope, W.remote) && !W.stageInline && W.card.isConnected) {
+                if (W.obs) { W.obs.near.unobserve(W.card); W.obs.far.unobserve(W.card); W.obs.seen.unobserve(W.card); W.obs = null; }
+                W.stageInline = true;
+                W.inlineAnchor = el('div', { class: 'lw-inline-anchor', 'data-widget-anchor': String(W.mid) });
+                W.inlineAnchor._lw = W;
+                W.card.classList.add('is-stage-inline');
+                W.card.replaceWith(W.inlineAnchor);
+                ensureStage().append(W.card);
+                observe(W, 0);
+              }
+              if (W.frame && W.contentH) size(W, W.contentH);
+              else {
+                W.body.style.height = Math.min(heightHint(W.m.widget.height_hint), heightCap()) + 'px';
+                paint(W);
+              }
+            } else {
+              syncInlinePreview(W);
+            }
             if (audioMod && W.audioHost) audioMod.syncPlayer(W);
           }
-          if (!nowPhone && !W.staged && !W.frame && !W.loading && !W.failed && W.want && !collapsed.has(W.key) && cardLiveConnected(W) && inView(W)) {
+          if (!W.staged && !W.frame && !W.loading && !W.failed && W.want && !collapsed.has(W.key) && cardLiveConnected(W) && inView(W)) {
             load(W);
           }
         }
@@ -10246,7 +10407,7 @@
       }
 
       const secItems = [
-        item('reload', 'Reload widget', () => reload(W), { act: 'reload' }),
+        (!isPhoneCard(W) || W.failed) ? item('reload', 'Reload widget', () => reload(W), { act: 'reload' }) : null,
         pinNode,
         item('link', 'Copy link', () => host.copyText('#' + W.mid)),
         canManageCollab(W) ? item('users', 'Collaborators…', () => openCollaborators(W)) : null,

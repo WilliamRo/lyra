@@ -42,12 +42,17 @@ class Browser(qs.Computer):
     c = self.page(**kw)
     c.navigate(self.fresh_link())
     c.wait_for(BOARD, timeout=20)
-    c.wait_for("!!document.querySelector('.lw-card[data-state=ready]')", timeout=20)
-    self.until("!!document.querySelector('.tools')")
-    self.assertEqual(c.eval('document.documentElement.scrollWidth-innerWidth'), 0)
-    if self.width < 640:                                                     # in a phone's chat a card is a picture until it's opened full screen
+    if self.width < 640:                                                     # Task #475: native phone card until opened full screen
+      c.wait_for("!!document.querySelector('.lw-card.is-phone-card .lw-showall')", timeout=20)
+      self.assertEqual(c.eval('document.documentElement.scrollWidth-innerWidth'), 0)
       c.eval("document.querySelector('.lw-showall').click();1")
+      c.wait_for("!!document.querySelector('.lw-card[data-state=ready]')", timeout=20)
+      self.until("!!document.querySelector('.tools')")
       self.until("document.documentElement.dataset.m==='expanded'")
+    else:
+      c.wait_for("!!document.querySelector('.lw-card[data-state=ready]')", timeout=20)
+      self.until("!!document.querySelector('.tools')")
+      self.assertEqual(c.eval('document.documentElement.scrollWidth-innerWidth'), 0)
     self.press('#ah')                                                        # gives the card the keyboard
     self.until('document.hasFocus()')
     return c

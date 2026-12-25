@@ -281,7 +281,10 @@ class Task394PartAE2E(unittest.TestCase):
       for theme in ('light', 'dark'):
         with self.subTest(vp=label, theme=theme):
           c = self._open_page(width, height, mobile=True, theme=theme, dpr=2, open_conv=True, wait_widgets=True)
-          self._wait_ready(c, w_live['id'])
+          if width < 640:
+            c.wait_for(f'document.querySelector({k_live})?.dataset.state === "card"', timeout=12)
+          else:
+            self._wait_ready(c, w_live['id'])
 
           # A. Inline card: .has-phone-menu & .is-phone-menu (never .has-left-menu / .is-head-left),
           #    resting 34px --hover face, Live stays text pill, right side has Float (>=380) + Full View.
@@ -334,6 +337,7 @@ class Task394PartAE2E(unittest.TestCase):
             self.assertTrue(sa['preview'] and sa['box'][1] >= 44 and sa['faceH'] == 34, sa)
             c.eval(f'document.querySelector({k_live} + " .lw-showall").click(), true')
             c.wait_for(f'document.querySelector({k_live}).classList.contains("is-expanded")', timeout=4)
+            self._wait_ready(c, w_live['id'])
             fv = c.eval(f"""(() => {{
               const card = document.querySelector({k_live});
               const right = [...card.querySelectorAll('.lw-tools .lw-tool')]
@@ -560,10 +564,11 @@ class Task394PartAE2E(unittest.TestCase):
     # Close widget removes runtime cleanly.
     cp.eval(f'document.querySelector({k_off} + \' .lw-tool[aria-label="Close widget"]\').click(), true')
     cp.wait_for(f'!document.querySelector({k_off})', timeout=4)
-    # Inline Show all -> Full View -> Minimize promotes to Atrium; Close removes runtime & restores preview.
-    self._wait_ready(cp, w_live['id'])
+    # Inline Open -> Full View -> Minimize promotes to Atrium; Close removes runtime & restores native phone card.
+    cp.wait_for(f'document.querySelector({k_live})?.dataset.state === "card"', timeout=12)
     cp.eval(f'document.querySelector({k_live} + " .lw-showall").click(), true')
     cp.wait_for(f'document.querySelector({k_live}).classList.contains("is-expanded")', timeout=4)
+    self._wait_ready(cp, w_live['id'])
     cp.eval(f'document.querySelector({k_live} + \' .lw-tool[aria-label="Minimize widget"]\').click(), true')
     cp.wait_for(f'document.querySelector({k_live}).matches(".is-staged.is-minimized")', timeout=5)
     cp.eval(f'document.querySelector(".lw-atrium-held[data-widget-held=\\"{w_live["id"]}\\"] button").click(), true')

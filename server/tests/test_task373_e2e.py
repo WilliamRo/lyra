@@ -991,20 +991,22 @@ class Task373E2E(unittest.TestCase):
     self.assert_clean_page(c_tb)
     c_tb.close()
 
-    # Phone 390x844 (Task #400): inline .lw-audio-host is hidden; Show all opens Full View with >= 44px controls & 0 PCs.
+    # Phone 390x844 (Task #400 / #475): inline native card has 0 iframes and hidden .lw-audio-host; Open opens Full View with >= 44px controls & 0 PCs.
     c_ph = self.open_page(width=390, height=844, theme='dark', profile=profile, spy_pc=True)
     self.open_conv(c_ph)
-    self.wait_ready(c_ph, mid)
+    c_ph.wait_for(f'document.querySelector({json.dumps(self.card(mid))})?.dataset.state === "card"', timeout=12)
     inl_aud = c_ph.eval(f'''(() => {{
       const card = document.querySelector({json.dumps(self.card(mid))});
       const h = card.querySelector('.lw-audio-host');
-      return {{ disp: getComputedStyle(h).display, h: Math.round(h.getBoundingClientRect().height), preview: card.classList.contains('is-phone-preview') }};
+      return {{ disp: getComputedStyle(h).display, h: Math.round(h.getBoundingClientRect().height), preview: card.classList.contains('is-phone-preview'), iframes: card.querySelectorAll('iframe').length }};
     }})()''')
     self.assertEqual(inl_aud['disp'], 'none', inl_aud)
     self.assertEqual(inl_aud['h'], 0, inl_aud)
     self.assertTrue(inl_aud['preview'], inl_aud)
+    self.assertEqual(inl_aud['iframes'], 0, inl_aud)
     c_ph.eval(f'document.querySelector({json.dumps(self.card(mid) + " .lw-showall")}).click(), true')
     c_ph.wait_for(f'document.querySelector({json.dumps(self.card(mid))}).classList.contains("is-expanded")', timeout=5)
+    self.wait_ready(c_ph, mid)
     self.click_frame_btn(c_ph, mid, idx_offset_y=20, dx=44)
     self.wait_audio_state(c_ph, mid, 'cached', timeout=10)
     self.assertEqual(c_ph.eval('window.__pcCount'), 0, 'cache hit on phone must create 0 new RTCPeerConnections')

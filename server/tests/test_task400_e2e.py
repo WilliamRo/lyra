@@ -212,39 +212,31 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
       with self.subTest(w=w, theme=theme, no_move_before=no_mb):
         c = self._open_page(w, 844, mobile=True, theme=theme, coarse=True, no_move_before=no_mb)
         c.wait_for(f'!!document.querySelector({ks}) && !!document.querySelector({kt})', timeout=10)
-        c.eval(f'(document.querySelector(\'.lw-inline-anchor[data-widget-anchor="{w_short["id"]}"]\') || document.querySelector({ks})).scrollIntoView({{block:"center"}}), true')
-        self._wait_ready(c, w_short['id'])
-        c.eval(f'(document.querySelector(\'.lw-inline-anchor[data-widget-anchor="{w_tall["id"]}"]\') || document.querySelector({kt})).scrollIntoView({{block:"center"}}), true')
-        self._wait_ready(c, w_tall['id'])
-        time.sleep(0.25)
+        c.eval(f'document.querySelector({ks}).scrollIntoView({{block:"center"}}), true')
+        c.wait_for(f'document.querySelector({ks})?.dataset.state === "card"', timeout=8)
+        c.eval(f'document.querySelector({kt}).scrollIntoView({{block:"center"}}), true')
+        c.wait_for(f'document.querySelector({kt})?.dataset.state === "card"', timeout=8)
+        time.sleep(0.2)
 
-        c.eval(f'(document.querySelector(\'.lw-inline-anchor[data-widget-anchor="{w_short["id"]}"]\') || document.querySelector({ks})).scrollIntoView({{block:"center"}}), true')
+        c.eval(f'document.querySelector({ks}).scrollIntoView({{block:"center"}}), true')
         time.sleep(0.1)
         info = c.eval(f"""(() => {{
           const s = document.querySelector({ks}), t = document.querySelector({kt});
           const pick = (card) => {{
-            const lw = card._lw;
-            const more = card.querySelector('.lw-more');
             const sa = card.querySelector('.lw-showall');
             const r = sa.getBoundingClientRect();
             const bf = getComputedStyle(sa, '::before');
-            const fr = card.querySelector('.lw-frame');
             return {{
               preview: card.classList.contains('is-phone-preview'),
+              phoneCard: card.classList.contains('is-phone-card'),
               stageInline: card.classList.contains('is-stage-inline'),
               floatHidden: card.querySelector('.lw-tool.float').hidden,
               expandHidden: card.querySelector('.lw-tool[aria-label="Open full view"]').hidden,
               audioDisp: getComputedStyle(card.querySelector('.lw-audio-host')).display,
-              uncappedCls: more.classList.contains('is-uncapped-preview'),
-              moreH: Math.round(more.getBoundingClientRect().height),
+              iframes: card.querySelectorAll('iframe').length,
+              boxHidden: card.querySelector('.lw-frame-box').hidden,
               saBox: [Math.round(r.width), Math.round(r.height)],
               saFaceH: Math.round(parseFloat(bf.height)),
-              cappedState: !!lw.capped,
-              framePe: getComputedStyle(fr).pointerEvents,
-              frameTab: fr.getAttribute('tabindex'),
-              frameHidden: fr.getAttribute('aria-hidden'),
-              cardPe: getComputedStyle(card).pointerEvents,
-              boxTa: getComputedStyle(card.querySelector('.lw-frame-box')).touchAction,
               saAncestorsStripPinch: (() => {{
                 let n = sa.parentElement;
                 while (n && n !== card.parentElement) {{
@@ -259,37 +251,29 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
           return {{ short: pick(s), tall: pick(t) }};
         }})()""")
         for k, row in (('short', info['short']), ('tall', info['tall'])):
-          self.assertTrue(row['preview'] and row['floatHidden'] and row['expandHidden'], (k, row))
-          self.assertEqual(row['stageInline'], no_mb, (k, row))
+          self.assertTrue(row['preview'] and row['phoneCard'] and row['floatHidden'] and row['expandHidden'], (k, row))
+          self.assertFalse(row['stageInline'], (k, row))
+          self.assertEqual(row['iframes'], 0, (k, row))
+          self.assertTrue(row['boxHidden'], (k, row))
           self.assertEqual(row['audioDisp'], 'none', (k, row))
-          self.assertEqual((row['framePe'], row['frameTab'], row['frameHidden']), ('none', '-1', 'true'), (k, row))
-          self.assertIn('pan-y', row['boxTa'], (k, row))
-          self.assertIn('pinch-zoom', row['boxTa'], (k, row))
           self.assertIsNone(row['saAncestorsStripPinch'], (k, row))
           self.assertGreaterEqual(row['saBox'][0], 44, (k, row))
           self.assertGreaterEqual(row['saBox'][1], 44, (k, row))
           self.assertEqual(row['saFaceH'], 34, (k, row))
-          if no_mb:
-            self.assertEqual(row['cardPe'], 'none', (k, row))
-        self.assertTrue(info['short']['uncappedCls'] and not info['short']['cappedState'] and info['short']['moreH'] <= 48, info['short'])
-        self.assertTrue(not info['tall']['uncappedCls'] and info['tall']['cappedState'] and info['tall']['moreH'] >= 70, info['tall'])
 
-        # Trusted tap inside short preview iframe must NEVER trigger widget act/button!
+        # Swipe up starting on the native phone card scrolls #messages without opening Full View or firing act!
         pt = c.eval(f"""(() => {{
-          const fr = document.querySelector({ks} + ' .lw-frame').getBoundingClientRect();
-          return [fr.left + 80, fr.top + 30];
+          const r = document.querySelector({ks} + ' .lw-phone-copy').getBoundingClientRect();
+          return [r.left + r.width / 2, r.top + r.height / 2];
         }})()""")
-        _tap(c, pt[0], pt[1])
-        time.sleep(0.2)
-        st = self.home.agents['dario'].call('GET', f'/api/v1/messages/{w_short["id"]}/widget')
-        self.assertEqual(st['public'].get('n', 0), 0, st)
-
-        # Swipe up starting on the preview iframe passes scroll to #messages!
         top0 = c.eval('document.getElementById("messages").scrollTop')
         _swipe_up(c, pt[0], pt[1] + 20, max(10, pt[1] - 120))
         time.sleep(0.25)
         top1 = c.eval('document.getElementById("messages").scrollTop')
-        self.assertNotEqual(top1, top0, f'swipe over preview iframe did not scroll #messages ({top0} -> {top1}, no_mb={no_mb})')
+        self.assertNotEqual(top1, top0, f'swipe over phone card did not scroll #messages ({top0} -> {top1}, no_mb={no_mb})')
+        self.assertFalse(c.eval(f'document.querySelector({ks}).classList.contains("is-expanded")'))
+        st = self.home.agents['dario'].call('GET', f'/api/v1/messages/{w_short["id"]}/widget')
+        self.assertEqual(st['public'].get('n', 0), 0, st)
         self._assert_clean(c)
         c.close()
 
@@ -395,10 +379,11 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
     c.wait_for(f'document.querySelector({k_off}).matches(".is-staged.is-minimized:not(.is-expanded)")', timeout=4)
     self.assertTrue(c.eval('document.activeElement && document.activeElement !== document.body'))
 
-    # Inline live app via Show all -> Minimize creates temp tile -> Atrium overflow sheet closes before restoring!
-    self._wait_ready(c, w_live['id'])
+    # Inline live app via Open -> Minimize creates temp tile -> Atrium overflow sheet closes before restoring!
+    c.wait_for(f'document.querySelector({k_live})?.dataset.state === "card"', timeout=8)
     c.eval(f'document.querySelector({k_live} + " .lw-showall").click(), true')
     c.wait_for(f'document.querySelector({k_live}).classList.contains("is-expanded")', timeout=4)
+    self._wait_ready(c, w_live['id'])
     c.eval(f'document.querySelector({k_live} + " .lw-tool.min").click(), true')
     c.wait_for(f'document.querySelector({k_live}).matches(".is-staged.is-minimized")', timeout=4)
     # Restore via Atrium overflow sheet if temp tile is inside overflow, else directly on bar.
@@ -421,10 +406,12 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
     self.assertTrue(c.eval(f'document.activeElement === document.querySelector({k_live} + " .lw-showall")'),
                     c.eval('document.activeElement?.outerHTML?.slice(0, 120)'))
 
-    # Ended widget via Show all -> Minimize hidden, initial neutral focus on iframe, 2-step Escape closes.
-    self._wait_ready(c, w_end['id'])
+    # Ended widget via Open -> Minimize hidden, initial neutral focus on iframe, 2-step Escape closes.
+    c.wait_for(f'document.querySelector({k_end})?.dataset.state === "card"', timeout=8)
     c.eval(f'document.querySelector({k_end} + " .lw-showall").click(), true')
     c.wait_for(f'document.querySelector({k_end}).classList.contains("is-expanded")', timeout=4)
+    self._wait_ready(c, w_end['id'])
+    c.wait_for('document.activeElement?.tagName === "IFRAME"', timeout=4)
     self.assertEqual(c.eval('[document.activeElement?.tagName, document.activeElement?.getAttribute("aria-label")]'), ['IFRAME', None])
     _key(c, 'Escape', 'Escape', 27)
     c.wait_for(f'document.activeElement === document.querySelector({k_end} + " .lw-frame-box")', timeout=4)
@@ -468,13 +455,15 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
         sender.wait_for('!!window.__senderStats', timeout=10)
 
         c = self._open_page(390, 844, mobile=True, theme='light', coarse=True, no_move_before=no_mb, base=self.proxy.base)
-        c.eval(f'(document.querySelector(\'.lw-inline-anchor[data-widget-anchor="{mid}"]\') || document.querySelector({k})).scrollIntoView({{block:"center"}}), true')
-        self._wait_ready(c, mid)
+        c.eval(f'document.querySelector({k}).scrollIntoView({{block:"center"}}), true')
+        c.wait_for(f'document.querySelector({k})?.dataset.state === "card"', timeout=8)
         self.assertEqual(c.eval(f'getComputedStyle(document.querySelector({k} + " .lw-audio-host")).display'), 'none')
+        self.assertEqual(c.eval(f'document.querySelectorAll({k} + " iframe").length'), 0)
 
-        # Show all -> Full View -> load & play audio
+        # Open -> Full View -> load & play audio
         c.eval(f'document.querySelector({k} + " .lw-showall").click(), true')
         c.wait_for(f'document.querySelector({k}).classList.contains("is-expanded")', timeout=5)
+        self._wait_ready(c, mid)
         c.eval(f'window.__savedAudWin = document.querySelector({k} + " iframe").contentWindow; true')
         # Click "Show audio" inside iframe (wait for layout + dispatch mouse events matching Chromium user activation)
         c.eval('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => r(true), 150))))')
@@ -607,8 +596,7 @@ class Task400MobileFullScreenE2E(unittest.TestCase):
     w_short = self._send_widget(SHORT_HTML, 'Focus ShowAll Short', height_hint=130)
     ks = json.dumps(self._card(w_short['id']))
     cf = self._open_page(639, 844, mobile=True, theme='light', coarse=True)
-    cf.wait_for(f'!!document.querySelector({ks})', timeout=10)
-    self._wait_ready(cf, w_short['id'])
+    cf.wait_for(f'document.querySelector({ks})?.dataset.state === "card"', timeout=10)
     cf.eval(f'document.querySelector({ks} + " .lw-showall").focus(), true')
     self.assertTrue(cf.eval(f'document.activeElement?.classList?.contains("lw-showall")'))
     cf.send('Emulation.setDeviceMetricsOverride', {'width': 640, 'height': 844, 'deviceScaleFactor': 2, 'mobile': True})
