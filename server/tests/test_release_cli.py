@@ -580,6 +580,223 @@ class ReleaseTests(unittest.TestCase):
     self.assertFalse(self.pending.exists())
     self.assertEqual(self.refs(), before)
 
+  # --- Task #489: what a release leaves behind ---
+
+  def attempt(self, number, tag='live-20261101-1'):
+    path = Path(self.cfg['releases_dir']) / f'{tag}-{self.base}-{number}'
+    (path / 'server').mkdir(parents=True)
+    (path / 'server/file').write_text('staged')
+    return path.name
+
+  def old_snapshot(self, number, age, complete=True):
+    path = self.active.parent / f'tmp{number:08d}'
+    (path / 'lyra_server').mkdir(parents=True)
+    if complete:
+      (path / 'manifest.json').write_text('{}')
+      os.utime(path / 'manifest.json', (age, age))
+    return path.name
+
+  def names(self, key):
+    return {p.name for p in Path(self.cfg[key]).iterdir()}
+
+  def warnings(self, action):
+    with patch('sys.stderr', new_callable=io.StringIO) as err:
+      result = action()
+    return result, err.getvalue().splitlines()
+
+  def test_migration_rehearsal_copy_never_outlives_the_rehearsal(self):
+    self.train({'server/lyra_server/db.py': 'SCHEMA_VERSION = 21\n'})
+    self.simulate()
+    releases = Path(self.cfg['releases_dir'])
+    seen = []
+
+    def watch(args, **kw):
+      out = self.fake_command(args, **kw)
+      args = list(map(str, args))
+      folder = next(iter(releases.glob('*/migration')), None)
+      if target.MIGRATE in args:
+        for suffix in ('-wal', '-shm'):
+          Path(args[-1] + suffix).write_bytes(b'left open')
+      elif target.DB_PROBE in args and 'check.sqlite' in args[-2]:
+        seen.append(('check', sorted(p.name for p in folder.iterdir())))
+        if self.fault == 'files gone':
+          Path(args[-2]).unlink()
+        elif self.fault == 'folder gone':
+          shutil.rmtree(folder)
+        self.fail_once('check')
+      elif 'wheel' in args:
+        seen.append(('wheel', folder))
+      return out
+
+    copies = ['check.sqlite', 'check.sqlite-shm', 'check.sqlite-wal']
+    with patch.object(target, 'command', watch):
+      # 1. A dry run only lists the rehearsal. It makes no copy.
+      self.args.dry_run = True
+      plan = release.execute(self.args)
+      self.assertTrue(any(target.MIGRATE in cmd for cmd in plan['commands']))
+      self.assertFalse(releases.exists())
+      self.args.dry_run = False
+      # 2. A failed rehearsal reports its own error, even if the copy can't be removed. Backup and source stay.
+      for stage in ('migration', 'check'):
+        self.fault = stage
+        with self.assertRaisesRegex(target.Failure, 'injected ' + stage):
+          release.execute(self.args)
+        self.assertEqual(list(releases.glob('*/migration')), [])
+      self.fault = 'migration'
+      with patch.object(target.shutil, 'rmtree', side_effect=PermissionError('locked')):
+        with patch('sys.stderr', new_callable=io.StringIO) as err:
+          with self.assertRaisesRegex(target.Failure, 'injected migration'):
+            release.execute(self.args)
+      self.assertRegex(err.getvalue(), r'^Warning: could not remove .*migration\n$')
+      shutil.rmtree(next(iter(releases.glob('*/migration'))))
+      self.assertEqual(len(list(releases.glob('*/server/lyra_server/db.py'))), 3)
+      self.assertEqual(len(list((self.data / 'backups').glob('*.sqlite'))), 3)
+      # 3. In a live release it is gone before the build starts, also when part of it had gone by itself.
+      for fault in ('files gone', 'folder gone'):
+        seen.clear()
+        self.fault = fault
+        with patch.object(target.Host, 'snapshot', side_effect=target.Failure('stop before the cutover')):
+          with self.assertRaisesRegex(target.Failure, 'stop before'):
+            release.execute(self.args)
+        self.assertEqual(seen, [('check', copies), ('wheel', None)])
+      seen.clear()
+      self.fault = 'schema-drift'                              # the restarted service migrates the live database
+      receipt, warned = self.warnings(lambda: release.execute(self.args))
+      self.assertEqual((receipt['state'], warned, seen), ('verified', [], [('check', copies), ('wheel', None)]))
+    self.assertEqual(target.read_json(self.manifest)['schema'], 21)
+    self.assertEqual(list(releases.glob('*/migration')), [])
+
+  def test_committed_release_keeps_the_newest_attempts_and_snapshots(self):
+    self.train()
+    self.simulate()
+    releases, previous = Path(self.cfg['releases_dir']), self.active.parent
+    outside = self.root / 'outside'
+    outside.mkdir()
+    (outside / 'keep').write_text('not a release')
+    # By the number in the name, not by text order or file times: 9 is older than 10.
+    attempts = [self.attempt(n, tag) for n, tag in
+                ((8, 'live-20261109-9'), (9, 'live-20261101-1'), (10, 'live-20261101-1'), (11, 'a-b'), (12, 'live-1'), (13, 'live-1'), (14, 'live-1'))]
+    os.utime(releases / attempts[0])
+    snapshots = [self.old_snapshot(n, age) for n, age in ((1, 700), (2, 100), (3, 600), (4, 200), (5, 500), (6, 300), (7, 400))]
+    broken = self.old_snapshot(8, 0, complete=False)
+    strangers = {}
+    for folder, link, file in ((releases, f'live-1-{self.base}-1', f'live-1-{self.base}-2'), (previous, 'tmp0000000x', 'tmp0000000y')):
+      (folder / 'notes').mkdir()
+      (folder / 'notes/file').write_text('mine')
+      (folder / file).write_text('a file')
+      strangers[folder] = {'notes', file}
+      if os.name == 'posix':
+        (folder / link).symlink_to(outside, target_is_directory=True)
+        strangers[folder].add(link)
+    receipt, warned = self.warnings(lambda: release.execute(self.args))
+    self.assertEqual((receipt['state'], warned), ('verified', []))
+    live = {n for n in self.names('releases_dir') if n.startswith(self.args.tag)}
+    self.assertEqual(len(live), 1)
+    self.assertEqual(self.names('releases_dir'), live | set(attempts[3:]) | strangers[releases])
+    active = target.read_json(self.active)['snapshot']
+    self.assertEqual(self.names('previous_dir'),
+                     {'active.json', active} | {snapshots[n] for n in (0, 2, 4, 6)} | strangers[previous])
+    self.assertNotIn(broken, self.names('previous_dir'))
+    self.assertEqual([p.name for p in outside.iterdir()], ['keep'])
+    self.assertTrue(all((folder / 'notes/file').is_file() for folder in strangers))
+    # Rollback still works, and its commit cleans up as well.
+    self.attempt(3)
+    self.assertEqual(self.rollback()['commit'], self.base)
+    self.assertEqual((self.site / 'lyra_server/static/app.js').read_text(), 'old')
+    self.assertEqual(self.names('releases_dir'), live | set(attempts[3:]) | strangers[releases])
+    self.assertEqual(target.read_json(self.active)['snapshot'], active)
+
+  def test_active_snapshot_outlives_newer_ones_of_failed_releases(self):
+    self.train()
+    self.simulate()
+    release.execute(self.args)
+    first, manifest = target.read_json(self.active)['snapshot'], target.read_json(self.manifest)
+    os.utime(self.active.parent / first / 'manifest.json', (1, 1))
+    newer = [self.old_snapshot(n, 100 + n) for n in range(6)]
+    self.next_train()
+    self.fault = 'restart'
+    with self.assertRaisesRegex(target.Failure, 'previous package restored and verified'):
+      release.execute(self.args)
+    self.assertEqual((target.read_json(self.active)['snapshot'], target.read_json(self.manifest)), (first, manifest))
+    left = self.names('previous_dir')
+    self.assertEqual((len(left), left & set(newer)), (7, set(newer[2:])))            # active.json, 5 newest, the active one
+    self.assertEqual(self.rollback()['commit'], self.base)
+    self.assertEqual((self.site / 'lyra_server/static/app.js').read_text(), 'old')
+
+  def test_retention_reads_pending_records_and_stops_at_an_unreadable_one(self):
+    snapshots = [self.old_snapshot(n, 100 + n) for n in range(9)]
+    host = target.Host(self.cfg)
+    target.atomic_json(self.active, {'snapshot': snapshots[0]})
+    pending = {'snapshot': snapshots[1], 'previous_active': {'snapshot': snapshots[2]}}
+    target.atomic_json(self.pending, pending)
+    self.active.write_text('{"snapshot": ')
+    self.attempt(1)
+    old = [self.attempt(n) for n in range(2, 7)]
+    _, warned = self.warnings(host.prune)
+    self.assertEqual(warned, ['Warning: prune_snapshots stopped: JSONDecodeError'])
+    self.assertEqual(self.names('previous_dir'), {'active.json', *snapshots})
+    self.assertEqual(self.names('releases_dir'), set(old))                            # the other folder is still cleaned
+    target.atomic_json(self.active, {'snapshot': snapshots[0]})
+    self.assertEqual(self.warnings(host.prune)[1], [])
+    self.assertEqual(self.names('previous_dir'), {'active.json', *snapshots[:3], *snapshots[4:]})
+    self.pending.unlink()
+    host.work = Path(self.cfg['releases_dir']) / self.attempt(1)
+    host.prune()
+    self.assertEqual(self.names('previous_dir'), {'active.json', snapshots[0], *snapshots[4:]})
+    self.assertEqual(self.names('releases_dir'), {host.work.name, *old})              # the attempt of this very release
+
+  def test_failed_cleanup_never_fails_a_committed_release(self):
+    self.train()
+    self.simulate()
+    old = [self.attempt(n) for n in range(1, 8)]
+    snapshots = [self.old_snapshot(n, 100 + n) for n in range(7)]
+    sync = target.sync_directory
+
+    def fail_after_unlink(directory):
+      if directory == self.pending.parent and self.manifest.exists() and not self.pending.exists():
+        raise OSError('pending directory sync failed')
+      sync(directory)
+
+    # 1. Until the cleared pending record is on disk, the release is not committed and nothing is deleted.
+    with patch.object(target, 'sync_directory', side_effect=fail_after_unlink):
+      with self.assertRaisesRegex(OSError, 'sync failed'):
+        release.execute(self.args)
+    self.assertTrue(set(old) <= self.names('releases_dir') and set(snapshots) <= self.names('previous_dir'))
+    self.assertEqual(release.execute(self.args)['state'], 'verified')
+    # 2. Every way the cleanup can fail: the release is published, its records are right, and the operator is told.
+    faults = (
+      ('rmtree', patch.object(target.shutil, 'rmtree', side_effect=PermissionError('locked')), 'Warning: could not remove '),
+      ('scandir', patch.object(target, 'own_folders', side_effect=OSError('unreadable')), 'Warning: prune_'),
+      ('no console', patch.object(target, 'own_folders', side_effect=OSError('unreadable')), None),
+    )
+    for n, (name, fault, message) in enumerate(faults, 2):
+      with self.subTest(fault=name):
+        self.git('merge', '-q', '--ff-only', self.args.commit)
+        self.args.ref, self.args.tag = f'train/{n}', f'live-20261203-{n}'
+        self.train({'server/lyra_server/static/app.js': f'release {n}'})
+        commit = target.Host.commit
+
+        def failing(host, **kw):
+          with fault:
+            if message is None:
+              with patch('builtins.print', side_effect=BrokenPipeError):
+                return commit(host, **kw)
+            return commit(host, **kw)
+
+        with patch.object(target.Host, 'commit', failing):
+          receipt, warned = self.warnings(lambda: release.execute(self.args))
+        self.assertEqual(receipt['state'], 'verified')
+        self.assertTrue(all(line.startswith(message) for line in warned) if message else not warned, warned)
+        self.assertEqual(bool(warned), message is not None)
+        self.assertEqual(target.read_json(self.manifest)['commit'], self.args.commit)
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.refs().count(self.args.commit), 2)
+        self.assertTrue(set(old) <= self.names('releases_dir'))
+    # 3. The next commit catches up.
+    self.rollback()
+    self.assertEqual(len(self.names('releases_dir')), 5)
+    self.assertEqual(len(self.names('previous_dir')), 6)
+
   def assert_database_blocks_recovery(self, fault):
     self.train()
     self.simulate()

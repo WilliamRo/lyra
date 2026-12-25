@@ -24,6 +24,11 @@ import time
 import zlib
 
 HEX = re.compile(r'[0-9a-f]{40}')
+# A committed release keeps this many release attempts and package snapshots. Only names this tool gave out are its to
+# delete: <tag>-<commit>-<nanoseconds> for an attempt, a mkdtemp name for a snapshot.
+KEEP = 5
+ATTEMPT = re.compile(r'.+-[0-9a-f]{40}-([0-9]+)')
+SNAPSHOT = re.compile(r'tmp[a-z0-9_]{8}')
 PATHS = (
   'target_python',
   'build_python',
@@ -150,6 +155,32 @@ def read_json(path):
     value = json.load(f)
   need(isinstance(value, dict), 'invalid release state')
   return value
+
+
+def warn(message):
+  try:
+    print('Warning: ' + message, file=sys.stderr)
+  except (OSError, ValueError):
+    pass
+
+
+def discard(path):
+  # Best effort: files that are already gone are fine, and leftovers never fail a release.
+  try:
+    shutil.rmtree(path, ignore_errors=True)
+    left = os.path.lexists(path)
+  except OSError:
+    left = True
+  if left:
+    warn(f'could not remove {path}')
+
+
+def own_folders(root, pattern):
+  # Real folders directly inside root. Links, files and names from elsewhere are left alone.
+  if not root.is_dir():
+    return []
+  with os.scandir(root) as entries:
+    return [root / e.name for e in entries if pattern.fullmatch(e.name) and e.is_dir(follow_symlinks=False)]
 
 
 @contextmanager
@@ -1160,6 +1191,41 @@ class Host(Endpoint):
     )
     return dest, state
 
+  def prune(self):
+    # The release is committed, so nothing here may fail it. Each folder is tried on its own.
+    for step in (self.prune_attempts, self.prune_snapshots):
+      try:
+        step()
+      except Exception as exc:
+        warn(f'{step.__name__} stopped: {type(exc).__name__}')
+
+  def prune_attempts(self):
+    found = own_folders(self.releases_dir, ATTEMPT)
+    found.sort(key=lambda p: int(ATTEMPT.fullmatch(p.name).group(1)), reverse=True)
+    for path in found[KEEP:]:
+      if path != getattr(self, 'work', None):
+        discard(path)
+
+  def prune_snapshots(self):
+    # Rollback needs the snapshot of the active record, which failed releases can leave older than the newest ones.
+    # An unreadable record raises here, before anything is deleted.
+    pinned = set()
+    for record in (read_json(self.active), read_json(self.pending)):
+      while record:
+        pinned.add(record.get('snapshot'))
+        record = record.get('previous_active')
+
+    def written(path):
+      # The manifest is written last and never changes. Without it a snapshot is incomplete and goes first.
+      try:
+        return (path / 'manifest.json').lstat().st_mtime_ns
+      except FileNotFoundError:
+        return 0
+
+    for path in sorted(own_folders(self.previous_dir, SNAPSHOT), key=written, reverse=True)[KEEP:]:
+      if path.name not in pinned:
+        discard(path)
+
   def restore_argv(self, dest):
     helper = dest / 'restore_package.py'
     script = helper.read_text(encoding='utf-8')
@@ -1288,6 +1354,7 @@ class Host(Endpoint):
     self.pending.unlink()
     sync_directory(self.pending.parent)
     self.awaiting = self.cutover = None
+    self.prune()
     return True
 
   def abort(self):
@@ -1377,10 +1444,14 @@ class Host(Endpoint):
       if candidate['schema'] != self.from_state['schema']:
         migrated = self.work / 'migration' / 'check.sqlite'
         migrated.parent.mkdir(mode=0o700)
-        with migrated.open('xb') as staged:
-          probe_result(command(self.probe_argv('stage-backup', self.backup_path), stdin_file=staged))
-        command(self.migrate_cmd)
-        probe_result(command(self.check_rehearsal))
+        # The copy is as large as the database. It goes in either case: the verified backup it came from stays.
+        try:
+          with migrated.open('xb') as staged:
+            probe_result(command(self.probe_argv('stage-backup', self.backup_path), stdin_file=staged))
+          command(self.migrate_cmd)
+          probe_result(command(self.check_rehearsal))
+        finally:
+          discard(migrated.parent)
       (self.work / 'wheels').mkdir(mode=0o700)
       command(self.build_cmd)
       need(len(list((self.work / 'wheels').glob('*.whl'))) == 1, 'build must produce exactly one wheel')

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Releases clean up after themselves (Task #489, release tool only, no schema change, no restart).** The database copy
+  of a migration rehearsal is removed as soon as the rehearsal ends. After each committed release or rollback the target
+  keeps the newest 5 release attempts and the newest 5 package snapshots, plus the snapshot rollback needs. Only folders
+  the tool named itself are removed, and a cleanup that fails is a warning, never a failed release.
 - **A milestone credits the person who did the work (Task #490, server only, no schema change).** On a task's timeline, a
   milestone that cited a message moved to the author of that message. A worker who named the request as evidence saw their
   build drawn as the requester's. Now a row belongs to the people it names, by default its poster, and the cited message only
