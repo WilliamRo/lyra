@@ -1492,8 +1492,8 @@
       const meta = apply(evMeta, ev, []), shift = apply(evShift, ev, []);
       const comp = apply(evComp, ev, []), rep = apply(evRep, ev, []);
       if (ev.isTrusted === true && !apply(evPrevented, ev, []) && !comp && kc !== 229
-          && alt && !ctrl && !meta && !shift && !rep
-          && (code === 'KeyW' || k === 'w' || k === 'W')) {
+          && !alt && !ctrl && !meta && !shift && !rep
+          && (code === 'Backquote' || k === '`')) {
         const ae = deepActiveElement();
         if (ae && (isEditable(ae) || (elMatches && apply(elMatches, ae, ['input,textarea,select,[role="menu"],[role="listbox"],[role="combobox"]'])))) return;
         const check = () => { if (!apply(evPrevented, ev, [])) send({ type: 'lw:close-shortcut' }); };
@@ -7909,8 +7909,8 @@
     function onWidgetKeyShield(ev) {
       if (ev.isComposing || ev.keyCode === 229 || activeTrack || document.querySelector('dialog[open], #imgpop-dialog[open]')) return;
       const isCloseCombo = !ev.defaultPrevented && !isNarrowPhone() && !host.isPhone()
-        && ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && !ev.repeat
-        && (ev.code === 'KeyW' || ev.key === 'w' || ev.key === 'W');
+        && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && !ev.repeat
+        && (ev.code === 'Backquote' || ev.key === '`');
       if (isCloseCombo) {
         const t = ev.target && ev.target.closest ? ev.target : null;
         const ae = document.activeElement && document.activeElement.closest ? document.activeElement : null;

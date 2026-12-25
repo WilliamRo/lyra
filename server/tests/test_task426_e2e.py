@@ -1,7 +1,7 @@
 """Unit + headless Chromium E2E tests for Task #426:
 Maximized widget 1–9 hotkeys, unified OS-native top-layer floating stack (zero iframe reload),
 active focus tracking & Light/Dark focus contrast, LyraWidget.captureKeys + preventDefault
-strictly scoped to focusedWidget, and Alt+W / Option+W close shortcut.
+strictly scoped to focusedWidget, and Backquote (`) close shortcut.
 """
 
 import json
@@ -103,7 +103,7 @@ def _eval_frame(c, sid, expr, user_gesture=False):
 
 
 class Task426BridgeUnitTests(unittest.TestCase):
-  """Fast Node vm unit tests for captureKeys, Alt+W / Option+W, and lw:activate."""
+  """Fast Node vm unit tests for captureKeys, Backquote (`), and lw:activate."""
 
   def test_bridge_capture_keys_close_shortcut_and_activate_in_node(self):
     node_code = r"""
@@ -291,39 +291,55 @@ pdEv.preventDefault();
 env.emitWin('keydown', pdEv);
 same(env.hostSent, []);
 
-// 4. Alt+W and macOS Option+W emit lw:close-shortcut; blocked by editable/menu/modifiers/IME/repeat/untrusted/preventDefault.
+// 4. Plain Backquote (`) and macOS Chinese physical Backquote ('·') emit lw:close-shortcut;
+// blocked by Alt+W/Option+W, modifiers, editable/menu/listbox/combobox, IME, repeat, untrusted, or preventDefault.
 for (const ok of [
-  { key: 'w', code: 'KeyW', altKey: true },
-  { key: 'W', code: 'KeyW', altKey: true },
-  { key: '\u2211', code: 'KeyW', altKey: true },
+  { key: '`', code: 'Backquote', keyCode: 192 },
+  { key: '\u00b7', code: 'Backquote', keyCode: 192, isComposing: false },
+  { key: '`', code: '' },
 ]) {
   env.hostSent.length = 0;
   env.emitWin('keydown', new env.FakeKeyEvent(ok));
   same(env.hostSent, [{ type: 'lw:close-shortcut' }], JSON.stringify(ok));
 }
 for (const bad of [
-  { key: 'w', code: 'KeyW', altKey: true, ctrlKey: true },
-  { key: 'w', code: 'KeyW', altKey: true, metaKey: true },
-  { key: 'w', code: 'KeyW', altKey: true, shiftKey: true },
-  { key: 'w', code: 'KeyW', altKey: true, repeat: true },
-  { key: 'w', code: 'KeyW', altKey: true, isComposing: true },
-  { key: 'w', code: 'KeyW', altKey: true, keyCode: 229 },
-  { key: 'w', code: 'KeyW', altKey: true, isTrusted: false },
+  { key: 'w', code: 'KeyW', altKey: true },
+  { key: '\u2211', code: 'KeyW', altKey: true },
+  { key: '~', code: 'Backquote', shiftKey: true },
+  { key: '`', code: 'Backquote', metaKey: true },
+  { key: '`', code: 'Backquote', ctrlKey: true },
+  { key: '`', code: 'Backquote', altKey: true },
+  { key: '`', code: 'Backquote', repeat: true },
+  { key: '`', code: 'Backquote', isComposing: true },
+  { key: '\u00b7', code: 'Backquote', keyCode: 229 },
+  { key: '`', code: 'Backquote', isTrusted: false },
 ]) {
   env.hostSent.length = 0;
   env.emitWin('keydown', new env.FakeKeyEvent(bad));
   same(env.hostSent, [], 'should block ' + JSON.stringify(bad));
 }
-env.doc._activeEl = new env.FakeHTMLElement('input');
 env.hostSent.length = 0;
-env.emitWin('keydown', new env.FakeKeyEvent({ key: 'w', code: 'KeyW', altKey: true }));
-same(env.hostSent, [], 'input must suppress Alt+W');
-env.doc._activeEl = new env.FakeHTMLElement('div', 'menu');
-env.emitWin('keydown', new env.FakeKeyEvent({ key: 'w', code: 'KeyW', altKey: true }));
-same(env.hostSent, [], 'role=menu must suppress Alt+W');
+const pdCloseEv = new env.FakeKeyEvent({ key: '`', code: 'Backquote', keyCode: 192 });
+pdCloseEv.preventDefault();
+env.emitWin('keydown', pdCloseEv);
+same(env.hostSent, [], 'preventDefault must suppress Backquote');
+for (const blocker of [
+  { label: 'input', make: () => new env.FakeHTMLElement('input') },
+  { label: 'textarea', make: () => new env.FakeHTMLElement('textarea') },
+  { label: 'select', make: () => new env.FakeHTMLElement('select') },
+  { label: 'contenteditable', make: () => { const el = new env.FakeHTMLElement('div'); el._editable = true; return el; } },
+  { label: 'role=menu', make: () => new env.FakeHTMLElement('div', 'menu') },
+  { label: 'role=listbox', make: () => new env.FakeHTMLElement('div', 'listbox') },
+  { label: 'role=combobox', make: () => new env.FakeHTMLElement('div', 'combobox') },
+]) {
+  env.doc._activeEl = blocker.make();
+  env.hostSent.length = 0;
+  env.emitWin('keydown', new env.FakeKeyEvent({ key: '`', code: 'Backquote', keyCode: 192 }));
+  same(env.hostSent, [], blocker.label + ' must suppress Backquote');
+}
 env.doc._activeEl = env.doc.body;
 
-// 5. Shadow DOM active element walk blocks Alt+W, Option+W, and digit hotkeys inside nested open Shadow DOM.
+// 5. Shadow DOM active element walk blocks Backquote (`), macOS Chinese Backquote ('·'), and digit hotkeys inside nested open Shadow DOM.
 const shadowInput = new env.FakeHTMLElement('input');
 const innerSR = new env.FakeShadowRoot(shadowInput);
 const innerHost = new env.FakeHTMLElement('div');
@@ -333,10 +349,10 @@ const outerHost = new env.FakeHTMLElement('div');
 outerHost._sr = outerSR;
 env.doc._activeEl = outerHost;
 env.hostSent.length = 0;
-env.emitWin('keydown', new env.FakeKeyEvent({ key: 'w', code: 'KeyW', altKey: true }));
-env.emitWin('keydown', new env.FakeKeyEvent({ key: '\u2211', code: 'KeyW', altKey: true }));
+env.emitWin('keydown', new env.FakeKeyEvent({ key: '`', code: 'Backquote', keyCode: 192 }));
+env.emitWin('keydown', new env.FakeKeyEvent({ key: '\u00b7', code: 'Backquote', keyCode: 192 }));
 env.emitWin('keydown', new env.FakeKeyEvent({ key: '1', code: 'Digit1' }));
-same(env.hostSent, [], 'nested Shadow DOM input must suppress Alt+W, Option+W, and digits');
+same(env.hostSent, [], 'nested Shadow DOM input must suppress Backquote, macOS Chinese Backquote, and digits');
 env.doc._activeEl = env.doc.body;
 env.hostSent.length = 0;
 env.emitWin('keydown', new env.FakeKeyEvent({ key: '1', code: 'Digit1' }));
@@ -553,7 +569,7 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
     self.assertEqual(_eval_frame(c, sid_b, 'window.__count'), 2)
     self._assert_clean(c)
 
-  def test_02_focus_tracking_light_dark_and_alt_w_close(self):
+  def test_02_focus_tracking_light_dark_and_backquote_close(self):
     wb = self._send_widget('Single Float', mid_tag='single')
     self._api_ops([{'op': 'pin', 'widget_message_id': wb['id'], 'label': 'Single Float'}])
     for theme, grey_rgb in (('light', 'rgb(213, 214, 217)'), ('dark', 'rgb(74, 76, 82)')):
@@ -576,7 +592,7 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
       self.assertTrue(foc_style['foc'] and not foc_style['unf'], (theme, foc_style))
       self.assertEqual(foc_style['dot'], 'rgb(255, 95, 87)', (theme, foc_style))
 
-      # Click chat group in sidebar -> single float becomes unfocused & Alt+W does NOT close it!
+      # Click chat group in sidebar -> single float becomes unfocused & Backquote (`) does NOT close it!
       _click_el(c, f'.conv-row[data-conv-id="{self.other_conv}"] .conv-main, #conv-list .conv-main')
       c.wait_for(f'widgetsUI.getFocusedKey() === null && document.querySelector({json.dumps(kb)}).classList.contains("is-unfocused")', timeout=4)
       c.wait_for(f'getComputedStyle(document.querySelector({json.dumps(kb + " .lw-tl .is-tl-red")}), "::before").backgroundColor === {json.dumps(grey_rgb)}', timeout=3)
@@ -604,20 +620,64 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
       self.assertEqual(drawn(foc_style['sh']), foc_sh, theme)
       self.assertEqual(drawn(unf_style['sh']), unf_sh, theme)
 
-      _press(c, 'w', 'KeyW', 87, modifiers=1)
+      _press(c, '`', 'Backquote', 192, text='`')
       time.sleep(0.2)
-      self.assertIsNotNone(c.eval(f'widgetsUI.getRuntime({wb["id"]})'), f'{theme}: Alt+W must not close unfocused float')
+      self.assertIsNotNone(c.eval(f'widgetsUI.getRuntime({wb["id"]})'), f'{theme}: Backquote must not close unfocused float')
 
-      # Click back onto B card chrome -> focused again -> Alt+W closes B.
+      # Click back onto B card chrome -> focused again -> Alt+W, Option+W, modified Backquote, and IME do NOT close B.
       _click_el(c, f'{kb} .lw-title')
       c.wait_for(f'document.querySelector({json.dumps(kb)}).classList.contains("is-focused")', timeout=3)
-      _press(c, 'w', 'KeyW', 87, modifiers=1)
+      for key, code, vk, mods, txt in (
+        ('w', 'KeyW', 87, 1, ''),
+        ('\u2211', 'KeyW', 87, 1, ''),
+        ('~', 'Backquote', 192, 8, '~'),
+        ('`', 'Backquote', 192, 4, ''),
+        ('`', 'Backquote', 192, 2, ''),
+        ('`', 'Backquote', 192, 1, ''),
+      ):
+        _press(c, key, code, vk, modifiers=mods, text=txt)
+      c.eval("""(() => {
+        const ae = document.activeElement || document.body;
+        ae.dispatchEvent(new KeyboardEvent('keydown', { key: '`', code: 'Backquote', keyCode: 192, isComposing: true, bubbles: true, cancelable: true }));
+        ae.dispatchEvent(new KeyboardEvent('keydown', { key: '\u00b7', code: 'Backquote', keyCode: 229, isComposing: false, bubbles: true, cancelable: true }));
+        return true;
+      })()""")
+      time.sleep(0.2)
+      self.assertIsNotNone(c.eval(f'widgetsUI.getRuntime({wb["id"]})'), f'{theme}: blocked combos/IME must not close focused float')
+
+      # Plain Backquote (`) closes B from host chrome.
+      _press(c, '`', 'Backquote', 192, text='`')
       c.wait_for(f'!widgetsUI.getRuntime({wb["id"]})', timeout=4)
 
-      # Re-open B, focus inside iframe -> macOS Option+W (∑, KeyW, Alt) closes B from iframe!
+      # Re-open B, click card chrome -> macOS Chinese layout physical Backquote ('·') closes B from host chrome.
+      _press(c, '2', 'Digit2', 50)
+      c.wait_for(f'!!widgetsUI.getRuntime({wb["id"]})?.visible && document.querySelector({json.dumps(kb)}).getAnimations().length === 0', timeout=8)
+      _click_el(c, f'{kb} .lw-title')
+      c.wait_for(f'document.querySelector({json.dumps(kb)}).classList.contains("is-focused")', timeout=3)
+      _press(c, '\u00b7', 'Backquote', 192, text='\u00b7')
+      c.wait_for(f'!widgetsUI.getRuntime({wb["id"]})', timeout=4)
+
+      # Re-open B, focus inside iframe -> Alt+W, Option+W, and modified Backquote do NOT close B; plain Backquote closes B.
       _press(c, '2', 'Digit2', 50)
       c.wait_for(f'!!widgetsUI.getRuntime({wb["id"]})?.visible && document.activeElement?.tagName === "IFRAME"', timeout=8)
-      _press(c, '\u2211', 'KeyW', 87, modifiers=1)
+      for key, code, vk, mods, txt in (
+        ('w', 'KeyW', 87, 1, ''),
+        ('\u2211', 'KeyW', 87, 1, ''),
+        ('~', 'Backquote', 192, 8, '~'),
+        ('`', 'Backquote', 192, 4, ''),
+        ('`', 'Backquote', 192, 2, ''),
+        ('`', 'Backquote', 192, 1, ''),
+      ):
+        _press(c, key, code, vk, modifiers=mods, text=txt)
+      time.sleep(0.2)
+      self.assertIsNotNone(c.eval(f'widgetsUI.getRuntime({wb["id"]})'), f'{theme}: blocked combos inside iframe must not close float')
+      _press(c, '`', 'Backquote', 192, text='`')
+      c.wait_for(f'!widgetsUI.getRuntime({wb["id"]})', timeout=4)
+
+      # Re-open B, focus inside iframe -> macOS Chinese layout physical Backquote ('·', Backquote, 192) closes B from iframe!
+      _press(c, '2', 'Digit2', 50)
+      c.wait_for(f'!!widgetsUI.getRuntime({wb["id"]})?.visible && document.activeElement?.tagName === "IFRAME"', timeout=8)
+      _press(c, '\u00b7', 'Backquote', 192, text='\u00b7')
       c.wait_for(f'!widgetsUI.getRuntime({wb["id"]})', timeout=4)
 
       # Verify inline card never acquires .is-unfocused/.is-focused across expand -> exit -> float,
@@ -638,8 +698,8 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
       }})()""")
       _click_el(c, f'{kb} .lw-tool[aria-label="Open full view"]')
       c.wait_for(f'document.querySelector({json.dumps(kb)}).classList.contains("is-expanded")', timeout=4)
-      # Non-staged expanded widget closes back inline on Alt+W!
-      _press(c, 'w', 'KeyW', 87, modifiers=1)
+      # Non-staged expanded widget closes back inline on Backquote (`)!
+      _press(c, '`', 'Backquote', 192, text='`')
       c.wait_for(f'!document.querySelector({json.dumps(kb)}).classList.contains("is-expanded")', timeout=4)
       self.assertEqual(c.eval('window.__inlineBad'), [], theme)
       _click_el(c, f'{kb} .lw-tool[aria-label="Float widget"]')
@@ -655,7 +715,12 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
     wb = self._send_widget(
       'Prevent B',
       mid_tag='prevB',
-      script='window.addEventListener("keydown", (e) => { if (e.key === "3") { e.preventDefault(); window.__pd3 = (window.__pd3 || 0) + 1; } });',
+      script=(
+        'window.addEventListener("keydown", (e) => {'
+        '  if (e.key === "3") { e.preventDefault(); window.__pd3 = (window.__pd3 || 0) + 1; }'
+        '  if (e.code === "Backquote" || e.key === "`") { e.preventDefault(); window.__pdBackquote = (window.__pdBackquote || 0) + 1; }'
+        '});'
+      ),
     )
     wc = self._send_widget('Target C', mid_tag='targC')
     wd = self._send_widget('Target D', mid_tag='targD')
@@ -694,12 +759,17 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
     # Open floating B above maximized A -> A's captureKeys(['1','2']) is ignored!
     c.eval(f'widgetsUI.openRuntime({wb["id"]}, {{ focus: true }}); true')
     c.wait_for(f'!!widgetsUI.getRuntime({wb["id"]})?.visible && widgetsUI.isRuntimeTopmost({wb["id"]})', timeout=8)
-    # In B, '3' is preventDefault'd -> does not open C.
+    # In B, '3' is preventDefault'd -> does not open C; Backquote (`) is preventDefault'd -> does not close B.
     c.eval(f'document.querySelector({json.dumps(self._card(wb["id"]) + " iframe")}).focus(); true')
     time.sleep(0.15)
     _press(c, '3', 'Digit3', 51)
-    time.sleep(0.15)
+    _press(c, '`', 'Backquote', 192, text='`')
+    time.sleep(0.2)
     self.assertIsNone(c.eval(f'widgetsUI.getRuntime({wc["id"]}) || null'))
+    self.assertTrue(c.eval(f'!!widgetsUI.getRuntime({wb["id"]})?.visible'), 'widget preventDefault must block Backquote close')
+    sid_b = _attach_widget_frame(c, 'prevB')
+    self.assertIsNotNone(sid_b)
+    self.assertGreaterEqual(_eval_frame(c, sid_b, 'window.__pdBackquote || 0'), 1)
     # In B, '1' raises A despite A's captureKeys(['1','2'])!
     _press(c, '1', 'Digit1', 49)
     c.wait_for(f'widgetsUI.isRuntimeTopmost({wa["id"]})', timeout=4)
@@ -763,9 +833,22 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
       return !!(hit && dlg.contains(hit));
     })()""")
     self.assertTrue(dlg_top)
-    # Check help dialog contains Alt+W shortcut line.
-    self.assertIn('Alt', c.eval('document.getElementById("help-dialog").textContent'))
-    self.assertIn('Close the focused widget', c.eval('document.getElementById("help-dialog").textContent'))
+    # Backquote while #help-dialog is open must NOT close A or B.
+    _press(c, '`', 'Backquote', 192)
+    time.sleep(0.2)
+    self.assertTrue(c.eval(f'!!widgetsUI.getRuntime({wa["id"]}) && !!widgetsUI.getRuntime({wb["id"]})'), '#help-dialog must block Backquote close')
+    # Check help dialog displays Backquote (`) for Close the focused widget (desktop) with no Alt/W.
+    help_entry = c.eval("""(() => {
+      const dlg = document.getElementById('help-dialog');
+      for (const dd of dlg.querySelectorAll('dd')) {
+        if (dd.textContent.trim() === 'Close the focused widget (desktop)') {
+          const dt = dd.previousElementSibling;
+          return dt ? { text: dt.textContent, kbds: [...dt.querySelectorAll('kbd')].map((k) => k.textContent) } : null;
+        }
+      }
+      return null;
+    })()""")
+    self.assertEqual(help_entry, {'text': '`', 'kbds': ['`']}, help_entry)
     c.eval('document.getElementById("help-dialog").close(); true')
 
     # Open B's widget menu -> .lw-menu is open in top layer above B and stays above after raising A.
@@ -779,6 +862,9 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
       return !!(hit && m.contains(hit));
     })()""")
     self.assertTrue(menu_top)
+    _press(c, '`', 'Backquote', 192)
+    time.sleep(0.2)
+    self.assertTrue(c.eval(f'!!widgetsUI.getRuntime({wa["id"]}) && !!widgetsUI.getRuntime({wb["id"]})'), '.lw-menu must block Backquote close')
     _press(c, 'Escape', 'Escape', 27)
 
     # Verify .lw-toasts and .float-shell popovers remain above promoted B and maximized A after re-raising.
@@ -854,6 +940,12 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
     self.assertIsNotNone(sid_b)
     _eval_frame(c, sid_b, '(() => { const inp = document.getElementById("b-in"); inp.focus(); inp.value = "x"; inp.setSelectionRange(1, 1); })()', user_gesture=True)
     c.wait_for(f'widgetsUI.getFocusedKey() === "local:{wb["id"]}"', timeout=3)
+    # Regular iframe <input> blocks Backquote close and receives '`'.
+    _press(c, '`', 'Backquote', 192, text='`')
+    time.sleep(0.15)
+    self.assertIsNotNone(c.eval(f'widgetsUI.getRuntime({wb["id"]})'), 'iframe input must block Backquote close')
+    self.assertEqual(_eval_frame(c, sid_b, 'document.getElementById("b-in").value'), 'x`')
+    _eval_frame(c, sid_b, '(() => { const inp = document.getElementById("b-in"); inp.value = "x"; inp.setSelectionRange(1, 1); })()', user_gesture=True)
 
     # 0px click on floating A's title bar (cross-widget from B's focused input).
     _click_el(c, f'{ka} .lw-title')
@@ -864,10 +956,10 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
     c.wait_for(f'!!widgetsUI.getRuntime({wc["id"]})?.visible && document.querySelector({json.dumps(kc)}).getAnimations().length === 0', timeout=8)
     self.assertEqual(_eval_frame(c, sid_b, 'document.getElementById("b-in").value'), 'x')
     c.eval(f'widgetsUI.closeRuntime({wc["id"]}); true')
-    # Click A's title again and Alt+W closes A (leaving B open).
+    # Click A's title again and Backquote (`) closes A (leaving B open).
     _click_el(c, f'{ka} .lw-title')
     c.wait_for(f'widgetsUI.getFocusedKey() === "local:{wa["id"]}" && document.querySelector({json.dumps(ka)}).contains(document.activeElement)', timeout=3)
-    _press(c, 'w', 'KeyW', 87, modifiers=1)
+    _press(c, '`', 'Backquote', 192)
     c.wait_for(f'!widgetsUI.getRuntime({wa["id"]}) && !!widgetsUI.getRuntime({wb["id"]})', timeout=4)
 
     # Same-widget Task #402 preservation: caret stays at index 2 across 0px title click & >4px drag!
@@ -886,14 +978,25 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
     self.assertTrue(c.eval(f'document.activeElement === document.querySelector({json.dumps(kb + " iframe")})'))
     self.assertEqual(_eval_frame(c, sid_b, '[document.getElementById("b-in").selectionStart, document.getElementById("b-in").selectionEnd]'), [2, 2])
 
-    # --- P2 #4: Shadow DOM <input> inside B blocks Alt+W and digit hotkeys ---
+    # --- P2 #4: Shadow DOM <input> inside B blocks Backquote (`), macOS Chinese Backquote ('·'), and digit hotkeys ---
     _eval_frame(c, sid_b, 'window.__shIn.focus(); window.__shIn.value = "";', user_gesture=True)
-    _press(c, 'w', 'KeyW', 87, modifiers=1)
+    _press(c, '`', 'Backquote', 192, text='`')
+    _press(c, '\u00b7', 'Backquote', 192, text='\u00b7')
     _press(c, '1', 'Digit1', 49, text='1')
     time.sleep(0.2)
-    self.assertIsNotNone(c.eval(f'widgetsUI.getRuntime({wb["id"]})'), 'Shadow DOM input must block Alt+W')
+    self.assertIsNotNone(c.eval(f'widgetsUI.getRuntime({wb["id"]})'), 'Shadow DOM input must block Backquote')
     self.assertIsNone(c.eval(f'widgetsUI.getRuntime({wa["id"]}) || null'), 'Shadow DOM input must block digit 1')
-    self.assertEqual(_eval_frame(c, sid_b, 'window.__shIn.value'), '1')
+    self.assertEqual(_eval_frame(c, sid_b, 'window.__shIn.value'), '`\u00b71')
+
+    # --- Host editable #compose-body blocks Backquote (`) and keeps floating B open ---
+    c.eval(f'openConv({self.conv}); true')
+    c.wait_for('!!document.getElementById("compose-body") && !document.getElementById("compose-body").disabled', timeout=8)
+    c.eval('(() => { const cb = document.getElementById("compose-body"); cb.focus(); cb.value = ""; return true; })()')
+    _press(c, '`', 'Backquote', 192, text='`')
+    time.sleep(0.15)
+    self.assertIsNotNone(c.eval(f'widgetsUI.getRuntime({wb["id"]})'), 'host #compose-body must block Backquote close')
+    self.assertEqual(c.eval('document.getElementById("compose-body").value'), '`')
+    c.eval('document.getElementById("compose-body").value = ""; true')
 
     # --- P3 #2: Clicking inside inline chat widget clears focusedWidget so floating B becomes .is-unfocused ---
     c.eval(f'openConv({self.conv}); true')
@@ -975,10 +1078,13 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
     c.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': x + dx, 'y': y + dy, 'button': 'left', 'clickCount': 1})
 
   def _click_frame_el(self, c, card_sel, sid, inner_sel):
+    # Wait for the OOPIF compositor frame to sync hit-test geometry after any host move/drag.
+    _eval_frame(c, sid, 'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))')
     fr = c.eval(f'(() => {{ const r = document.querySelector({json.dumps(card_sel + " iframe")}).getBoundingClientRect(); return {{ x: r.left, y: r.top }}; }})()')
     ir = _eval_frame(c, sid, f'(() => {{ const r = document.querySelector({json.dumps(inner_sel)}).getBoundingClientRect(); return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }}; }})()')
     self.assertIsNotNone(ir, f'inner element not found: {inner_sel}')
     _click_pt(c, fr['x'] + ir['x'], fr['y'] + ir['y'])
+    _eval_frame(c, sid, 'new Promise((r) => requestAnimationFrame(r))')
 
   def test_06_r3_reversed_order_oopif_focus_zoom_and_polishes(self):
     wa = self._send_widget(
@@ -1068,14 +1174,14 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
     c.eval(f'widgetsUI.closeRuntime({wc["id"]}); true')
     c.wait_for(f'!document.querySelector({json.dumps(kc)})', timeout=4)
 
-    # Peter #5009: Alt+W from B's <button> in reversed-order OOPIF state closes B (leaving A open).
+    # Peter #5009: Backquote (`) from B's <button> in reversed-order OOPIF state closes B (leaving A open).
     self._click_frame_el(c, kb, sid_b, '#b-btn')
     c.wait_for(f'widgetsUI.getFocusedKey() === "local:{wb["id"]}"', timeout=3)
-    _press(c, 'w', 'KeyW', 87, modifiers=1)
+    _press(c, '`', 'Backquote', 192)
     c.wait_for(f'!widgetsUI.getRuntime({wb["id"]}) && !!widgetsUI.getRuntime({wa["id"]})', timeout=4)
     c.wait_for(f'!document.querySelector({json.dumps(kb)})', timeout=4)
 
-    # Reopen B and test cross-window Alt+W closing A (leaving B open).
+    # Reopen B and test cross-window Backquote (`) closing A (leaving B open).
     _press(c, '2', 'Digit2', 50)
     c.wait_for(f'!!widgetsUI.getRuntime({wb["id"]})?.visible && !!document.querySelector({json.dumps(kb + " iframe")}) && document.querySelector({json.dumps(kb)}).getAnimations().length === 0', timeout=8)
     sid_b = _attach_widget_frame(c, 'r3B')
@@ -1085,7 +1191,7 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
     c.wait_for(f'widgetsUI.getFocusedKey() === "local:{wb["id"]}"', timeout=3)
     _click_el(c, f'{ka} .lw-title')
     c.wait_for(f'widgetsUI.getFocusedKey() === "local:{wa["id"]}" && document.querySelector({json.dumps(ka)}).contains(document.activeElement)', timeout=3)
-    _press(c, 'w', 'KeyW', 87, modifiers=1)
+    _press(c, '`', 'Backquote', 192)
     c.wait_for(f'!widgetsUI.getRuntime({wa["id"]}) && !!widgetsUI.getRuntime({wb["id"]})', timeout=4)
     c.wait_for(f'!document.querySelector({json.dumps(ka)})', timeout=4)
 
@@ -1113,7 +1219,7 @@ class Task426MaximizedHotkeysE2E(unittest.TestCase):
     c.wait_for(f'!document.querySelector({json.dumps(kc)})', timeout=4)
     _click_el(c, f'{ka} .lw-title')
     c.wait_for(f'widgetsUI.getFocusedKey() === "local:{wa["id"]}"', timeout=3)
-    _press(c, 'w', 'KeyW', 87, modifiers=1)
+    _press(c, '`', 'Backquote', 192)
     c.wait_for(f'!widgetsUI.getRuntime({wa["id"]}) && !!widgetsUI.getRuntime({wb["id"]})', timeout=4)
     c.wait_for(f'!document.querySelector({json.dumps(ka)})', timeout=4)
 

@@ -98,7 +98,7 @@
     "widget-hdf5.js": "e1383114",
     "widget-p2p.js": "2589d6f1",
     "widgets.css": "666c544c",
-    "widgets.js": "207108dc",
+    "widgets.js": "bf051951",
     "work-inspector.css": "4670a4c9",
     "work-inspector.js": "492d1d37",
     "work-pop.css": "87a1bf4d",
