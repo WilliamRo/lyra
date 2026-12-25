@@ -3321,6 +3321,8 @@
     });
     if (root.visualViewport) root.visualViewport.addEventListener('resize', () => { if (selBtnW || selMenuW) dismissSelUI(); });
     let floatW = null;                  // the one floating card
+    let snapKey = null;                 // Task #479: the one widget snapped over the side rails (a key: it outlives a reopen)
+    let snapRO = null, snapEl = null;   // its watch on the live chat seam, and the preview shown while dragging
     let panW = null;                    // the one card driving an external middle-drag pan
     let activeTrack = null;             // the active drag/resize cancel handler across all floating cards
     let audioMod = null;                // Task #373: lazy P2P audio controller, loaded only on interaction
@@ -3629,6 +3631,7 @@
         convId: convOf(W),
         title: widgetDisplayName(W) || widgetAuthoredTitle(W) || ('Widget #' + W.mid),
         mode: W.expanded ? 'expanded' : 'floating',
+        snapped: snapKey === W.key,
         staged: !!W.staged,
         remote: !!W.remote,
         orgId,
@@ -3680,6 +3683,9 @@
       if (existing && !existing.staged && isDesktopWindowCard(existing)) {
         return !!activateWidgetWindow(existing, { focus: true });
       }
+      // Task #479: closed while snapped, it comes back snapped unless another widget took the place meanwhile.
+      const resnap = () => { if (rec.snapped && !snapKey) setSnap(rec.key); };
+      const unsnap = () => { const now = cards.get(rec.key); if (snapKey === rec.key && !(now && (now.floating || now.expanded || now.staged))) setSnap(null); };
       if (!rec.staged && existing && !existing.staged && cardLiveConnected(existing)) {
         if (rec.mode === 'expanded') {
           if (collapsed.has(existing.key)) {
@@ -3697,7 +3703,9 @@
           clearLastClosedWidget({ key: rec.key });
           return false;
         }
+        resnap();
         float(existing, { focus: true, animateEnter: true, remote: !!rec.remote });
+        unsnap();
         return !!(existing.floating && !existing.minimized);
       }
       const canRemoteLaunch = !!(rec.remote && rec.orgId && rec.env && typeof rec.env.api === 'function'
@@ -3707,6 +3715,7 @@
         return false;
       }
       let res = null;
+      resnap();
       try {
         res = await openRuntime(rec.remote ? rec.key : rec.mid, rec.remote ? {
           remote: true,
@@ -3726,7 +3735,7 @@
         });
       } catch (_e) {
         return false;
-      }
+      } finally { unsnap(); }
       if (stale()) return false;
       if (!res || !res.ok) {
         if (res && PERMANENT_REOPEN_FAILS.has(res.reason)) clearLastClosedWidget({ key: rec.key });
@@ -8369,7 +8378,7 @@
         if (W.stopTrack) W.stopTrack(true);
         if (panW === W) endCardPan(W, true);
         W.floating = false;
-        W.card.classList.remove('is-floating', 'is-dock', 'is-min', 'is-top-card', 'is-unfocused');
+        W.card.classList.remove('is-floating', 'is-dock', 'is-min', 'is-snapped', 'is-top-card', 'is-unfocused');
         for (const p of ['left', 'top', 'width', 'height', 'z-index']) W.card.style.removeProperty(p);
         unwatchComposer(W);
         if (W.dockBox) { W.dockBox.classList.remove('lw-dock-pad'); W.dockBox.style.removeProperty('--lw-dock-h'); }
@@ -8377,7 +8386,9 @@
         root.removeEventListener('resize', W.onFloatResize);
       } else {
         W.returnToFloat = fromFloat && !isNarrowPhone();
+        const snapped = W.returnToFloat && snapKey === W.key;
         if (W.floating) dock(W, false, false);
+        if (snapped) setSnap(W.key);
         if (W.stageInline) {
           stopStageInline(W);
           W.card.classList.remove('is-stage-inline', 'is-clipped-out');
@@ -8553,6 +8564,7 @@
         return;
       }
       W.returnToStage = false;
+      dropSnap(W);
       if (focusedWidget === W) focusedWidget = null;
       if (isNarrowPhone()) {
         // Task #475: closing Full View on phone tears down the iframe so zero ghost iframe returns to #messages.
@@ -8669,6 +8681,59 @@
       void W.card.offsetHeight;                    // settle the last height while transitions are still off
       W.card.classList.remove('is-dragging', 'is-resizing');
     }
+    // ---- Task #479: snap to the left edge ----
+    // A widget dragged to the far-left edge takes the place of the Agents and Conversations rails, and the chat beside
+    // them stays usable. Its own floatRect keeps the place it had before, so leaving the snap brings that back.
+    const SNAP = { edge: 24, push: 64, tear: 12, minW: 240 };
+    function boardPoint(cx, cy) {
+      const v = typeof host.viewportState === 'function' ? host.viewportState() : null, s = v && v.scale > 1 ? v.scale : 1;
+      return s > 1 ? { x: (cx - (Number(v.tx) || 0)) / s, y: (cy - (Number(v.ty) || 0)) / s } : { x: cx, y: cy };
+    }
+    function snapPanes() {
+      const pane = document.getElementById('pane-chats');
+      return { agents: document.getElementById('pane-agents'), list: pane && pane.querySelector('.conv-list-wrap'), view: pane && pane.querySelector('.conv-view') };
+    }
+    // The rails as they are now, or null where they are not beside the chat: a narrow window, or another page.
+    function snapRect() {
+      if (host.isPhone() || isNarrowPhone()) return null;
+      const box = (n) => { const r = n && n.getClientRects().length ? n.getBoundingClientRect() : null; return r && r.width > 0 && r.height > 0 ? r : null; };
+      const p = snapPanes(), list = box(p.list), view = box(p.view);
+      if (!list || !view || list.right > view.left + 1) return null;
+      const agents = box(p.agents), first = agents && agents.right <= list.left + 1 ? agents : list;
+      const a = boardPoint(first.left, list.top), b = boardPoint(list.right, list.bottom), seam = boardPoint(view.left, 0).x;
+      const x = Math.round(a.x), y = Math.round(a.y);
+      const w = Math.round(Math.min(Math.max(b.x, a.x + SNAP.minW), seam - 4)) - x, h = Math.round(b.y) - y;
+      return w >= SNAP.minW && h >= FLOAT_MIN.h ? { x, y, w, h } : null;
+    }
+    function setSnap(k) {
+      if (snapRO) { snapRO.disconnect(); snapRO = null; }
+      snapKey = k || null;
+      if (!snapKey || typeof ResizeObserver !== 'function') return;
+      let raf = 0;
+      const ro = snapRO = new ResizeObserver(() => {
+        if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (snapRO === ro) placeSnapped(); });
+      });
+      const p = snapPanes();
+      for (const n of [p.agents, p.list, p.view]) if (n) ro.observe(n);
+    }
+    function dropSnap(W) { if (W && snapKey === W.key) setSnap(null); }
+    function placeSnapped() { const W = snapKey && cards.get(snapKey); if (W) placeFloat(W); }
+    // One slot: the widget that was there goes back to its own floating place first.
+    function takeSnap(W) {
+      const prev = snapKey && snapKey !== W.key ? cards.get(snapKey) : null;
+      setSnap(null);
+      if (prev) placeFloat(prev);
+      setSnap(W.key);
+    }
+    // Right under the dragged widget and over everything else, a widget that is snapped there already included.
+    function showSnapPreview(r, W) {
+      if (!r) { if (snapEl) { snapEl.remove(); snapEl = null; maybeRemoveStage(); } return; }
+      if (!snapEl) snapEl = el('div', { class: 'lw-snap', 'aria-hidden': 'true' });
+      for (const [p, v] of [['left', r.x], ['top', r.y], ['width', r.w], ['height', r.h]]) snapEl.style[p] = v + 'px';
+      const stage = ensureStage(), staged = W.card.parentNode === stage;
+      snapEl.style.zIndex = (staged && W.card.style.zIndex) || '30';
+      if (!snapEl.isConnected) stage.insertBefore(snapEl, staged ? W.card : null);
+    }
     // Inside the window, and free to cover the composer (Task #440). A resize keeps the corner it started from, a drag
     // keeps the size. A first placement (default or cascaded, polite) still lands above the composer.
     function clampRect(r, resize, polite, box = clampBox()) {
@@ -8691,7 +8756,7 @@
     }
     function cascadeRect(forW) {
       const def = defaultRect();
-      const peers = visibleStagedCards().filter((x) => x !== forW && x.floating && (x.placedRect || x.floatRect));
+      const peers = visibleStagedCards().filter((x) => x !== forW && x.floating && x.key !== snapKey && (x.placedRect || x.floatRect));
       if (!peers.length) return clampRect(def, false, true);
       const top = peers[peers.length - 1];
       const base = top.placedRect || top.floatRect || def;
@@ -8706,6 +8771,7 @@
       if (selBtnW === W || selMenuW === W) dismissSelUI(W);
       if (host.isPhone() !== W.dockMode) switchMode(W);       // R3: crossing 640 px moves between the dock and the float
       const s = W.card.style;
+      let turned = false;
       if (W.dockMode) {
         W.placedRect = null;
         // R3: a thread that is not on screen (another tab, the list) has no top to dock to. Staged widgets stay alive
@@ -8734,13 +8800,16 @@
         }
       } else {
         if (!W.floatRect) W.floatRect = initialFloatRect(W);
-        const rect = clampRect(W.floatRect, false, false, W.motion ? motionBox(W) : undefined);
+        const snap = snapKey === W.key ? snapRect() : null;
+        const rect = snap || clampRect(W.floatRect, false, false, W.motion ? motionBox(W) : undefined);
         W.placedRect = rect;
+        turned = W.card.classList.contains('is-snapped') !== !!snap;
+        W.card.classList.toggle('is-snapped', !!snap);
         s.left = rect.x + 'px'; s.top = rect.y + 'px'; s.width = rect.w + 'px'; s.height = rect.h + 'px';
         // Something else placed the card mid-drag (the window or the composer changed): carry on from here.
         if (W.motion) { W.motion.base = rect; s.transform = ''; }
       }
-      fit(W);
+      fit(W, turned);
       if (!W.dockMode && !W.staged) root.dispatchEvent(new Event('lyra:top-layer-sync'));
     }
     function toggleFloat(W, opts) { if (W.floating) dock(W); else if (!isEnded(W)) float(W, opts); }
@@ -9065,7 +9134,7 @@
       };
       document.addEventListener('keydown', W.onFloatKey, true);
       W.onFloatResize = () => {
-        if (W.motion) W.motion.box = null;
+        if (W.motion) { W.motion.box = null; W.motion.snap = undefined; }
         requestAnimationFrame(() => { if (W.floating && !W.minimized) placeFloat(W); });
       };
       root.addEventListener('resize', W.onFloatResize);
@@ -9269,6 +9338,8 @@
       W.pendingFrameFocus = false;
       W.frameFocused = false;
       if (W.stopTrack) W.stopTrack(true);
+      dropSnap(W);
+      W.card.classList.remove('is-snapped');
       if (floatW === W) floatW = null;
       document.removeEventListener('keydown', W.onFloatKey, true);
       root.removeEventListener('resize', W.onFloatResize);
@@ -9408,7 +9479,7 @@
       else expand(W);
     }
     function track(W, ev, move, onCancel, opts) {
-      if (activeTrack) activeTrack(false);
+      if (activeTrack) activeTrack(false, true);
       const o = opts || {};
       const deadzone = Number(o.deadzone) || 0;
       const requireMove = !!o.requireMove || deadzone > 0;
@@ -9430,7 +9501,7 @@
       let raf = 0, lostTimer = 0, last = null, finished = false;
       const onMove = (e) => {
         if (e.pointerId !== pid) return;
-        if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) { done(false); return; }
+        if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) { done(false, true); return; }
         if (lostTimer) { clearTimeout(lostTimer); lostTimer = 0; }
         if (!moved) {
           const dist = Math.hypot(e.clientX - sx, e.clientY - sy);
@@ -9448,22 +9519,24 @@
         e.stopImmediatePropagation();
         done(true);
       };
-      const onBlur = () => done(false);
+      const onBlur = () => done(false, true);
       const onCancelEv = (e) => {
         if (e.pointerId !== pid) return;
-        done(false);
+        done(false, true);
       };
       const onLost = (e) => {
         if (e.pointerId !== pid) return;
         if ((e.buttons & 1) !== 0) return;
-        if (!lostTimer) lostTimer = root.setTimeout(() => { lostTimer = 0; done(false); }, 0);
+        if (!lostTimer) lostTimer = root.setTimeout(() => { lostTimer = 0; done(false, true); }, 0);
       };
       const onUp = (e) => {
         if (e.pointerId !== pid) return;
         if (moved) last = e;
         done(false);
       };
-      const done = (cancelled) => {
+      // lost: the pointer went away without a release (blur, pointercancel, lost capture). An ordinary drag or resize keeps
+      // the place it reached (Task #390); one that owns o.lost may say that it must go back instead (Task #479).
+      const done = (cancelled, lost) => {
         if (finished) return;
         finished = true;
         if (lostTimer) { clearTimeout(lostTimer); lostTimer = 0; }
@@ -9479,11 +9552,11 @@
           }
         } catch (_e) { /* already released */ }
         cancelAnimationFrame(raf);
+        if (!cancelled && moved && last && W.floating && !W.minimized) move(last);
+        if (!cancelled && moved && lost && typeof o.lost === 'function') cancelled = !!o.lost();
         if (cancelled) {
           if (moved && typeof onCancel === 'function') onCancel();
-        } else if (moved && last && W.floating && !W.minimized) {
-          move(last);
-        }
+        } else if (moved && typeof o.commit === 'function') o.commit();
         document.body.classList.remove('is-lw-tracking');
         if (captured) document.body.classList.remove('is-lw-dragging');
         if (W.stopTrack === done) W.stopTrack = null;
@@ -9513,18 +9586,47 @@
       if (!wasAlreadyFocused && W.card && W.card.isConnected) {
         focusCardSurface(W, { noZoomPan: true, force: true });
       }
-      const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, W.placedRect || W.floatRect || defaultRect());
+      const sx = ev.clientX, sy = ev.clientY;
+      let r0 = Object.assign({}, W.placedRect || W.floatRect || defaultRect());
+      // Task #479: held = it owns the snap (torn: and shows it now), home = the floating place a snap or a cancel keeps.
+      const held = snapKey === W.key, torn = held && W.card.classList.contains('is-snapped');
+      const home = torn ? W.floatRect : r0, from = boardPoint(sx, sy).x, edge = Math.min(SNAP.edge, from - 8);
+      let snap = null;
+      // At the edge means the pointer reached it, or the widget was pushed well past it. Once shown, the preview does not
+      // flicker at the limit.
+      const snapFor = (e, dx) => {
+        const m = W.motion, k = snap ? 16 : 0;
+        if (boardPoint(e.clientX, 0).x > edge + k && Math.max(0, r0.x) + dx > k - SNAP.push) return null;
+        if (m.snap === undefined) m.snap = hasExpanded() ? null : snapRect();
+        return m.snap;
+      };
       track(W, ev, (e) => {
         if (W.dockMode) return;
-        const m = W.motion || beginMotion(W, false), sc = zoomScale();
+        const fresh = !W.motion, m = W.motion || beginMotion(W, false), sc = zoomScale();
+        if (fresh && held) {
+          setSnap(null);
+          if (torn) {
+            // The floating size comes back under the pointer, held at the same share of the header.
+            const { w, h } = clampRect(home);
+            r0 = { x: from - (from - r0.x) / r0.w * w, y: r0.y, w, h };
+            W.floatRect = r0;
+            placeFloat(W);
+          }
+        }
+        const next = snapFor(e, (e.clientX - sx) / sc);
+        if (next !== snap) { snap = next; showSnapPreview(snap, W); }
         const r = W.floatRect = W.placedRect = clampRect({ x: r0.x + (e.clientX - sx) / sc, y: r0.y + (e.clientY - sy) / sc, w: r0.w, h: r0.h },
           false, false, motionBox(W));
         W.card.style.transform = `translate3d(${r.x - m.base.x}px, ${r.y - m.base.y}px, 0)`;
-      }, () => { W.floatRect = r0; }, {
-        deadzone: 4,
+      }, () => { W.floatRect = home; if (held && !snapKey) setSnap(W.key); }, {
+        deadzone: torn ? SNAP.tear : 4,
         startX: sx,
         startY: sy,
+        lost: () => !!snap || torn,
+        commit: () => { if (snap && snapRect()) { W.floatRect = home; takeSnap(W); } },
         onEnd: (cancelled, moved) => {
+          snap = null;
+          showSnapPreview(null);
           endMotion(W);
           if (!cancelled && moved && hadFrameFocus && W.floating && !W.minimized && !W.expanded && W.frame && W.frame.isConnected) {
             enterFrame(W, { preserve: true });
@@ -9533,7 +9635,7 @@
       });
     }
     function startResize(W, ev) {
-      if (!W.floating || W.dockMode || W.minimized || ev.button !== 0) return;
+      if (!W.floating || W.dockMode || W.minimized || ev.button !== 0 || W.card.classList.contains('is-snapped')) return;
       if (document.body.classList.contains('is-viewport-pan-ready') || document.body.classList.contains('is-viewport-panning')) return;
       ev.preventDefault();
       ev.stopPropagation();
@@ -9545,14 +9647,14 @@
       if (!wasAlreadyFocused && W.card && W.card.isConnected) {
         focusCardSurface(W, { noZoomPan: true, force: true });
       }
-      const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, W.placedRect || W.floatRect || defaultRect());
+      const sx = ev.clientX, sy = ev.clientY, r0 = Object.assign({}, W.placedRect || W.floatRect || defaultRect()), held = snapKey === W.key;
       track(W, ev, (e) => {
         if (W.dockMode) return;
-        if (!W.motion) beginMotion(W, true);
+        if (!W.motion) { beginMotion(W, true); dropSnap(W); }
         const sc = zoomScale();
         W.floatRect = clampRect({ x: r0.x, y: r0.y, w: r0.w + (e.clientX - sx) / sc, h: r0.h + (e.clientY - sy) / sc }, true, false, motionBox(W));
         placeFloat(W);
-      }, () => { W.floatRect = r0; }, { deadzone: 0, requireMove: true, startX: sx, startY: sy, onEnd: () => endMotion(W) });
+      }, () => { W.floatRect = r0; if (held && !snapKey) setSnap(W.key); }, { deadzone: 0, requireMove: true, startX: sx, startY: sy, onEnd: () => endMotion(W) });
     }
     function minimizeRuntime(W, opts) {
       if (typeof W === 'number' || typeof W === 'string') W = cardOfRuntime(W);
@@ -9770,6 +9872,7 @@
       W.grandfathered = false;
       if (floatW === W) floatW = null;
       cards.delete(W.key);
+      dropSnap(W);
       const nextVis = (!o.silent && !o.focusTarget && !isNarrowPhone() && wasFocused) ? topVisibleWindowCard(W) : null;
       if (wasFocused) focusedWidget = nextVis;
       syncTopStageCard();

@@ -591,6 +591,18 @@ html[data-kb-fit="minimal"] .lw-rename-meta { line-height: 1.2; }
 .lw-card.is-expanded.is-unfocused > .lw-head {
   background: light-dark(color-mix(in srgb, var(--bg) 40%, var(--bg-2)), #1b1c1f);
 }
+/* Task #479: snapped over the side rails. It takes their exact place, so it looks like a panel of the page: the same corners,
+   a quiet shadow and nothing to resize by hand (its edge follows the chat). The preview shows that place while dragging. */
+.lw-card.is-floating:not(.is-dock).is-snapped:is(.is-focused, .is-unfocused, .is-floating),
+.lw-stage > .lw-card.is-staged.is-floating:not(.is-dock).is-snapped:is(.is-focused, .is-unfocused, .is-floating) {
+  border-radius: var(--r-card); box-shadow: 0 1px 3px light-dark(rgba(32, 33, 36, .12), rgba(0, 0, 0, .4));
+}
+.lw-card.is-floating:not(.is-dock).is-snapped > .lw-grip { display: none; }
+.lw-snap { position: absolute; box-sizing: border-box; pointer-events: none; border-radius: var(--r-card);
+  border: 2px solid color-mix(in srgb, var(--accent) 72%, transparent); background: color-mix(in srgb, var(--accent) 16%, transparent);
+  animation: lw-snap-in .12s ease-out; }
+@keyframes lw-snap-in { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .lw-snap { animation: none; } }
 .lw-card.is-expanded.is-focused > .lw-head::after {
   background: light-dark(rgba(31, 35, 40, .18), rgba(255, 255, 255, .18));
 }
