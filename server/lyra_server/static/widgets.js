@@ -2444,6 +2444,7 @@
     info: ['M8 1.8a6.2 6.2 0 1 1 0 12.4A6.2 6.2 0 0 1 8 1.8zM8 7.2v3.6M8 5v.2'],
     warn: ['M8 2 15 14H1zM8 6.5V10M8 12v.2'],
     err: ['M8 1.8a6.2 6.2 0 1 1 0 12.4A6.2 6.2 0 0 1 8 1.8zM8 4.8v4M8 11v.2'],
+    trash: ['M2.8 4.4h10.4M6.2 4.4V2.6h3.6v1.8M4.2 4.4l.7 9h6.2l.7-9M6.7 7v3.8M9.3 7v3.8'],
     clock: ['M8 1.8a6.2 6.2 0 1 1 0 12.4A6.2 6.2 0 0 1 8 1.8zM8 4.5V8l2.5 1.5'],
     text: ['M3 4.25h10M3 8h10M3 11.75h6.5'],
     comment: ['M2.5 3.5h11v8H7l-3 2.5V11.5H2.5z'],
@@ -2903,17 +2904,32 @@
       return W && !W.remote && convOf(W) === cid ? W : null;
     }
     function commentMsg(W) { return Object.assign({}, W.m, { comment_threads: W.commentThreads || [] }); }
-    function noteWidgetThread(W, thread) {
-      const list = Array.isArray(W.commentThreads) ? W.commentThreads.slice() : [];
+    function putThread(list, thread) {
       const idx = list.findIndex((t) => t && t.id === thread.id);
       if (idx < 0) list.push(thread);
       else list[idx] = Object.assign({}, list[idx], thread);
-      list.sort((a, b) => (a.id || 0) - (b.id || 0));
-      W.commentThreads = list;
-      if (W.m) W.m.comment_threads = list;
+    }
+    function setWidgetThreads(W, list) {
+      W.commentThreads = list.sort((a, b) => (a.id || 0) - (b.id || 0));
+      if (W.m) W.m.comment_threads = W.commentThreads;
       syncFrameComments(W);
       syncCommentChrome(W);
       notifyRuntimes();
+    }
+    function noteWidgetThread(W, thread) {
+      const list = Array.isArray(W.commentThreads) ? W.commentThreads.slice() : [];
+      putThread(list, thread);
+      for (const read of W.commentReads || []) read.notes.push(thread);
+      setWidgetThreads(W, list);
+    }
+    // The chat drew this widget's message again. If its comments differ, the newer ones show at once and a read settles it.
+    function noteMessageThreads(W, m) {
+      const mine = W.commentThreads || [], list = Array.isArray(m.comment_threads) ? m.comment_threads.slice() : [];
+      const sig = (l) => l.map((t) => [t.id, t.dismissed_at == null, t.latest_message_id].join()).sort().join(' ');
+      const last = (l) => Math.max(0, ...l.map((t) => Number(t.latest_message_id) || 0));
+      if (sig(list) === sig(mine)) return;
+      if (last(list) > last(mine)) setWidgetThreads(W, list);
+      fetchWidgetComments(W);
     }
     function ensureCommentBridge() {
       if (commentsMod) return Promise.resolve(commentsMod);
@@ -3071,30 +3087,47 @@
       W.commentBtn.setAttribute('aria-label', lbl);
       W.commentBtn.dataset.tip = lbl;
     }
-    function fetchWidgetComments(W) {
+    // Task #486: reads may overlap, so an answer older than the one on screen is dropped, and a thread this browser changed
+    // since the read began stays on top of its answer. The newest read is repeated a few times when it fails; after that
+    // the next comment, reconnect or message asks again.
+    const COMMENT_RETRY_MS = [1500, 5000, 15000, 45000];
+    function commentReadMayPass(e) {
+      const s = Number(e && e.status) || 0;
+      return errorCode(e) !== 'not_allowed' && (s === 0 || s === 408 || s === 429 || s >= 500);
+    }
+    function fetchWidgetComments(W, tries) {
       const cid = convOf(W);
-      if (!W || !cid || !W.api) return Promise.resolve();
+      if (!W || !cid || !W.api) return;
+      clearTimeout(W.commentRetry);
+      const read = { seq: (W.commentSeq || 0) + 1, notes: [] }, n = tries || 0;
+      W.commentSeq = read.seq;
+      if (!W.commentReads) W.commentReads = new Set();
+      W.commentReads.add(read);
+      readWidgetComments(W, cid, read).catch((e) => {
+        if (read.seq !== W.commentSeq || n >= COMMENT_RETRY_MS.length || !commentReadMayPass(e)) return;
+        W.commentRetry = setTimeout(() => { if (cards.get(W.key) === W) fetchWidgetComments(W, n + 1); }, COMMENT_RETRY_MS[n]);
+      }).then(() => W.commentReads.delete(read));
+    }
+    function readWidgetComments(W, cid, read) {
       const myMid = W.mid;
-      const myGen = W.gen || 0;
       return W.api('GET', `/api/v1/conversations/${cid}/messages?around=${myMid}&limit=1`).then((res) => {
-        if (cards.get(W.key) !== W || (W.gen || 0) !== myGen) return;
+        if (cards.get(W.key) !== W || read.seq < (W.commentShown || 0)) return;
         const rows = (res && res.messages) || [];
         const hit = rows.find((x) => x && Number(x.id) === Number(myMid));
         if (!hit) return;
+        W.commentShown = read.seq;
         // A widget opened from the Atrium starts without its message's sender, whom a comment goes to by default.
         if (W.m && !W.m.sender && hit.sender) W.m.sender = hit.sender;
-        W.commentThreads = Array.isArray(hit.comment_threads) ? hit.comment_threads.slice() : [];
-        if (W.m) W.m.comment_threads = W.commentThreads;
-        syncFrameComments(W);
-        syncCommentChrome(W);
-        notifyRuntimes();
+        const list = Array.isArray(hit.comment_threads) ? hit.comment_threads.slice() : [];
+        for (const t of read.notes) putThread(list, t);
+        setWidgetThreads(W, list);
         if (W.standaloneComments && typeof W.standaloneComments.refreshWidgetStatus === 'function') {
           W.standaloneComments.refreshWidgetStatus(myMid);
         }
         if (commentsMod && typeof commentsMod.refreshWidgetStatus === 'function') {
           commentsMod.refreshWidgetStatus(myMid);
         }
-      }, () => {});
+      });
     }
     function visibleFrameBounds(W) {
       if (!W || !W.frame || !W.card) return null;
@@ -4786,6 +4819,7 @@
         slot.replaceWith(prev.placeholder);
         watchThread(prev.placeholder.closest('#ext-thread-view, #messages'));
         if (prev.card && prev.floating) floatLabel(prev, true);
+        noteMessageThreads(prev, m);
         if (w.mode === 'live' && (w.ended || isEnded(prev))) {
           closeRuntime(prev.key, { ended: true, reason: 'ended' });
           return null;
@@ -6078,6 +6112,20 @@
       const me = viewerIdNow();
       return me != null && !!W.runtimeId && W.runtimeId.principal === me;
     }
+    const storeName = (W) => `${STORE_PREFIX}${viewerIdNow()}:${W.mid}`;
+    function hasSaved(W) {
+      try { return storageOn(W) && root.localStorage.getItem(storeName(W)) != null; } catch (_e) { return false; }
+    }
+    // Task #486: the viewer clears what a widget saved here. A running one starts again: it would save what it still holds.
+    async function clearSaved(W) {
+      const key = W.key;
+      if (!await root.confirmDialog('clear-saved', { id: W.mid, display_name: widgetDisplayName(W) })) return;
+      const w = liveCard(key);
+      if (!w || !storageOn(w)) return;
+      try { root.localStorage.removeItem(storeName(w)); } catch (_e) { showToast(w, 'This browser does not let Lyra change saved data.'); return; }
+      if (w.frame || w.loading) reload(w);
+      showToast(w, 'Saved data cleared.');
+    }
     // The frame is untrusted, so everything is checked here. Throws { code, message }; anything else is a browser refusal.
     function storageOp(W, op, key, json) {
       const no = (code, message) => { throw { code, message }; };
@@ -6091,7 +6139,7 @@
       // without asking. That goes for removals too, since which keys are left can also carry a message.
       const files = op !== 'get' && op !== 'keys' && filesMod && filesMod.getBarState(W);
       if (files && files.localRead) no('not_allowed', 'This widget has read local files, so it can’t change saved data until it is opened again.');
-      const ls = root.localStorage, name = `${STORE_PREFIX}${viewerIdNow()}:${W.mid}`;
+      const ls = root.localStorage, name = storeName(W);
       const raw = ls.getItem(name);                // read every time: another tab may have saved since
       let map = null;
       try { map = JSON.parse(raw); } catch (_e) { /* damaged: start again */ }
@@ -9517,17 +9565,21 @@
       try { t.setPointerCapture(pid); } catch (_e) { /* the pointer is gone */ }
       if (!requireMove) beginCapture();
       let raf = 0, lostTimer = 0, last = null, finished = false;
-      const onMove = (e) => {
-        if (e.pointerId !== pid) return;
-        if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) { done(false, true); return; }
-        if (lostTimer) { clearTimeout(lostTimer); lostTimer = 0; }
+      const noteMove = (e) => {
         if (!moved) {
           const dist = Math.hypot(e.clientX - sx, e.clientY - sy);
-          if (deadzone > 0 ? dist < deadzone : dist <= 0) return;
+          if (deadzone > 0 ? dist < deadzone : dist <= 0) return false;
           moved = true;
           beginCapture();
         }
         last = e;
+        return true;
+      };
+      const onMove = (e) => {
+        if (e.pointerId !== pid) return;
+        if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) { done(false, true); return; }
+        if (lostTimer) { clearTimeout(lostTimer); lostTimer = 0; }
+        if (!noteMove(e)) return;
         if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (!finished && last && W.floating && !W.minimized) move(last); });
       };
       const onEsc = (e) => {
@@ -9547,9 +9599,11 @@
         if ((e.buttons & 1) !== 0) return;
         if (!lostTimer) lostTimer = root.setTimeout(() => { lostTimer = 0; done(false, true); }, 0);
       };
+      // The release counts as a move: before the shield is drawn (one frame), a neighbor's frame still takes the moves that
+      // land on it, and a quick hand may have no others (Task #486).
       const onUp = (e) => {
         if (e.pointerId !== pid) return;
-        if (moved) last = e;
+        noteMove(e);
         done(false);
       };
       // lost: the pointer went away without a release (blur, pointercancel, lost capture). An ordinary drag or resize keeps
@@ -9570,15 +9624,17 @@
           }
         } catch (_e) { /* already released */ }
         cancelAnimationFrame(raf);
-        if (!cancelled && moved && last && W.floating && !W.minimized) move(last);
-        if (!cancelled && moved && lost && typeof o.lost === 'function') cancelled = !!o.lost();
-        if (cancelled) {
-          if (moved && typeof onCancel === 'function') onCancel();
-        } else if (moved && typeof o.commit === 'function') o.commit();
-        document.body.classList.remove('is-lw-tracking');
-        if (captured) document.body.classList.remove('is-lw-dragging');
-        if (W.stopTrack === done) W.stopTrack = null;
-        if (activeTrack === done) activeTrack = null;
+        try {
+          if (!cancelled && moved && last && W.floating && !W.minimized) move(last);
+          if (!cancelled && moved && lost && typeof o.lost === 'function') cancelled = !!o.lost();
+          if (cancelled) {
+            if (moved && typeof onCancel === 'function') onCancel();
+          } else if (moved && typeof o.commit === 'function') o.commit();
+        } finally {                                    // whatever happens above, no widget stays shielded
+          document.body.classList.remove('is-lw-tracking', 'is-lw-dragging');
+          if (W.stopTrack === done) W.stopTrack = null;
+          if (activeTrack === done) activeTrack = null;
+        }
         if (!cancelled && moved && W.floating && !W.dockMode && W.floatRect) writeFloatRect(W.key, W.floatRect);
         if (typeof o.onEnd === 'function') o.onEnd(cancelled, moved);
       };
@@ -10750,6 +10806,7 @@
           ? item('save', 'Download entries', () => saveRecords(W).catch((e) => showToast(W, errorText(e, 'Could not download the entries.'))), { act: 'records-save' }) : null,
         hasWidgetAudio(W) ? item('audio', 'Audio on this device', () => openAudioStorage(W)) : null,
         filesMod && filesMod.hasActivity(W) ? item('info', 'Local files…', () => filesMod.openManageDialog(W)) : null,
+        hasSaved(W) ? item('trash', 'Clear saved data…', () => clearSaved(W), { act: 'saved', danger: true }) : null,
       ].filter(Boolean);
 
       const detailsId = 'lw-menu-details-' + (++menuDetailSeq);

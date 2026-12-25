@@ -336,6 +336,8 @@ class StaticHygieneTests(unittest.TestCase):
       ('board-extra.js', 'projects-ui.js'): {'historyButton'},
       # Task #478: applyProjectUpdate repaints an open Projects pane, only when projects-ui.js is there.
       ('avatar-editor.js', 'projects-ui.js'): {'refreshProjectAvatar'},
+      # Task #486: /task opens editor-shell.js first (openPanel) and gives the typed title back when it does not load.
+      ('quick-refs.js', 'editor-shell.js'): {'openEditor'},
       # Task #478: Convert in the task menu opens projects-ui.js first (openPanel).
       ('chat-menus.js', 'projects-ui.js'): {'runConvertTaskFlow'},
       # ensureMembers loads both files before the editor opens. Reverse reads require an open editor.

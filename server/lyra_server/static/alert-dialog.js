@@ -21,6 +21,8 @@
     'missing-files': { yes: 'Remove', title: 'Remove missing files?', text: '{} will be removed from this draft.' },
     'remove-file': { danger: true, yes: 'Remove', title: 'Remove {}?',
       text: "Nobody can open it any more. The message stays. Server backups keep a copy until they expire." },
+    'clear-saved': { danger: true, yes: 'Clear saved data', title: "Clear {}'s saved data?", unnamed: "Clear this widget's saved data?",
+      text: "Everything the widget saved in this browser is deleted, and it starts again. This can't be undone." },
     'revoke': { danger: true, yes: 'Revoke', title: 'Revoke {}?', text: 'Its waiting messages will fail.' },
     'discard-comment': { danger: true, yes: 'Discard', no: 'Keep writing', title: 'Discard this unsent comment?' },
     'cancel-invite': { danger: true, yes: 'Cancel invite', no: 'Keep invite', title: 'Cancel the invite for {}?',

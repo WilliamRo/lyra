@@ -125,7 +125,7 @@ class Task453SourceTests(unittest.TestCase):
       return {(kind, key) for key in re.findall(r"^    '([\w-]+)': ", words.split(f'const {table} = {{')[1].split('\n  };')[0], re.M)}
 
     self.assertEqual(used, written('confirm', 'QUESTIONS') | written('alert', 'FAILED'))
-    self.assertEqual(len(used), 14 + 8)
+    self.assertEqual(len(used), 15 + 8)
 
 
 @unittest.skipUnless(os.environ.get('LYRA_BROWSER_TESTS') == '1', 'set LYRA_BROWSER_TESTS=1 to run Chrome tests')

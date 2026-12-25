@@ -137,7 +137,7 @@
         S.conv.id, { triggerEl: ta }) },
     { name: 'task', icon: 'task', takes: true, when: () => !!project(),
       text: (more) => (more ? `New task: ${more}` : `New task in ${project().name}`),
-      run: (more) => openTaskDialog(project(), null, { title: more }) },     // the editor may still be loading
+      run: newTask },
     { name: 'compact', icon: 'shrink', when: () => agent()?.status === 'admitted' && agent().presence?.capabilities?.compact === true,
       text: () => `Compact ${agent().display_name}'s context`, note: () => PENDING[agent().compact?.status] || used(agent()),
       run: () => compact(agent()) },
@@ -164,6 +164,29 @@
     watch.observe(box, { attributes: true, attributeFilter: ['hidden'] });
   }
 
+  // The box is emptied before the editor is there. If the editor never comes (its file did not load, or something newer was
+  // opened first), the text goes back to the chat it was typed in, and the command with it.
+  function newTask(more, typed) {
+    const p = project(), key = draftKey(), session = S.session;
+    let opened = false;
+    Promise.resolve(openPanel('editor-shell', () => { opened = true; openEditor('task', p, null, { title: more }); })).then(() => {
+      if (opened || !more || session !== S.session || session === signingOut) return;
+      const say = () => toast(`The task editor did not open. Your title was: ${more}`);     // never over newer text
+      if (draftKey() !== key) {
+        const d = store?.drafts.load(key);
+        if (d?.text) { say(); return; }
+        store?.drafts.save(key, { ...d, text: typed });
+        back = { key, text: typed };
+      } else if (ta.value) say();
+      else {
+        ta.value = typed;
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        back = { key, text: typed };
+        if (doc.activeElement === ta) again();
+      }
+    });
+  }
+
   // The same request as "Compact now" in the agent's details, which asks first. A waiting one is never asked for twice.
   const PENDING = { queued: 'queued', pending_turn_end: 'queued', applying: 'compacting' };
   const used = (a) => (typeof a.presence.status?.context_pct === 'number' ? Math.round(a.presence.status.context_pct) + '% used' : '');
@@ -182,6 +205,14 @@
   // --- the list: it is drawn like the @mention list and takes its place ---
   const pop = h('ul', { id: 'slash-list', class: 'mention-pop', role: 'listbox', 'aria-label': 'Commands for this chat', hidden: true });
   $('mention-list').after(pop);
+  // back: a command that came back because its editor did not open. While the box holds just that, Enter and Send try again and
+  // never send it to the chat, also after the error was closed (it covers Send) or another chat was open. Escape ends it.
+  let back = null;
+  function again() {
+    if (!st && back?.key === draftKey() && ta.value === back.text) { armed = true; update(); }
+    return live();
+  }
+
   let armed = false, st = null;             // armed: a typed "/" started this text; st: { items, sel, more, key } while open
 
   // While a keyboard is composing the list filters too: many Android ones compose every word, and Chinese ones put a
@@ -256,14 +287,16 @@
 
   function run(i) {
     if (!live()) return;
-    const c = st.items[i], more = st.more;
+    const c = st.items[i], more = st.more, typed = ta.value;
+    back = null;
     dismiss();
     ta.value = '';
     ta.dispatchEvent(new Event('input', { bubbles: true }));
-    c.run(more);
+    c.run(more, typed);
   }
 
   ta.addEventListener('input', update);
+  ta.addEventListener('focus', again);
   ta.addEventListener('compositionend', () => update());
   for (const type of ['keyup', 'click']) ta.addEventListener(type, alone);
   ta.addEventListener('blur', () => setTimeout(() => { if (doc.activeElement !== ta) dismiss(); }, 120));
@@ -276,20 +309,21 @@
   }, true);
   // Send and Ctrl+Enter act on an open list.
   root.addEventListener('submit', (ev) => {
-    if (ev.target !== $('composer') || !live()) return;
+    if (ev.target !== $('composer') || !again()) return;
     ev.preventDefault();
     ev.stopImmediatePropagation();
     run(st.sel);
   }, true);
   // Captured at the window, before the board's own Tab, Escape and arrow keys.
   root.addEventListener('keydown', (ev) => {
-    if (ev.target !== ta || ev.isComposing || ev.keyCode === 229 || !live()) return;
+    if (ev.target !== ta || ev.isComposing || ev.keyCode === 229) return;
+    if (!(ev.key === 'Enter' ? again() : live())) return;            // back in its chat, the box may have kept the focus
     if (ev.altKey) { dismiss(); return; }                            // Alt+Up and Alt+Down switch chats
     if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
     const n = st.items.length, step = { ArrowDown: 1, ArrowUp: n - 1 }[ev.key];
     if (step != null) select((st.sel + step) % n);
     else if (ev.key === 'Enter' || ev.key === 'Tab') run(st.sel);
-    else if (ev.key === 'Escape') dismiss();
+    else if (ev.key === 'Escape') { back = null; dismiss(); }
     else return;
     ev.preventDefault();
     ev.stopImmediatePropagation();

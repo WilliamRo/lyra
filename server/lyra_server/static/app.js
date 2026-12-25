@@ -7607,7 +7607,7 @@ function renderConvList(pagerFocus) {
 
 // --- Task #478: chat-menus.js holds the menus of the chat list and the open chat ------------
 // It loads at idle. A click that comes earlier waits for it, and the menu then opens unless something newer happened in
-// between: another click, Escape, another chat, or sign-out.
+// between: another click, Escape, another chat, a dialog such as the quick switcher, or sign-out.
 
 let menuSeq = 0;
 document.addEventListener('pointerdown', () => { menuSeq++; }, true);
@@ -7615,8 +7615,9 @@ document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') menuSeq+
 
 function withMenus(anchor, open) {
   if (window.LyraChatMenus) return open(LyraChatMenus);
-  const seq = ++menuSeq, session = S.session, navigation = S.navigation;
-  const current = () => seq === menuSeq && session === S.session && navigation === S.navigation && anchor?.isConnected !== false;
+  const dialogs = () => document.querySelectorAll('dialog[open]').length;
+  const seq = ++menuSeq, session = S.session, navigation = S.navigation, open0 = dialogs();
+  const current = () => seq === menuSeq && session === S.session && navigation === S.navigation && dialogs() <= open0 && anchor?.isConnected !== false;
   MOD.lazy.load('chat-menus').then(() => current() && open(LyraChatMenus), (err) => { if (current()) panelError(err); });
 }
 
