@@ -447,17 +447,42 @@ def check_widgets(db, path, summary):
 def check_files(db, path, summary):
   # Task #465: the bytes are kept once, by SHA-256, next to the snapshots or in a folder of the copy's own.
   # They were hashed when they were stored and are hashed again every week, so a release only compares sizes.
+  # Schema 71 adds backup_external_files; schema 67-70 backups lack that table and continue to pass.
   folders = [Path(str(path) + '.files'), path.parent / 'files']
   named = dict(db.execute('SELECT sha256, size_bytes FROM backup_shared_files'))
   missing = {r[0] for r in db.execute('SELECT attachment_id FROM backup_missing_files')}
+  has_ext = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_external_files'").fetchone())
+  ext_by_aid = {}
+  if has_ext:
+    for aid, sha, state in db.execute('SELECT attachment_id, sha256, state FROM backup_external_files'):
+      ext_by_aid[aid] = (sha, state)
+  has_remote = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='remote_files'").fetchone())
+  remote = dict(db.execute('SELECT sha256, state FROM remote_files')) if has_remote else {}
   removed = 'removed_at' in {r[1] for r in db.execute('PRAGMA table_info(attachments)')}
   used = set()
+  seen_missing = set()
+  seen_ext = set()
+  ext_shas = set()
   summary.update(attachments=0, files_missing=len(missing))
   for aid, size, sha in db.execute(
     'SELECT id, size_bytes, sha256 FROM attachments' + (' WHERE removed_at IS NULL' if removed else '')
   ):
     summary['attachments'] += 1
-    if aid in missing:
+    in_missing = aid in missing
+    in_ext = aid in ext_by_aid
+    need(not (in_missing and in_ext), 'attachment listed as both missing and external')
+    if in_missing:
+      need(sha not in named, 'missing attachment also listed in shared backup files')
+      seen_missing.add(aid)
+      continue
+    if in_ext:
+      e_sha, e_state = ext_by_aid[aid]
+      need(e_sha == sha and re.fullmatch('[0-9a-f]{64}', sha), 'external backup attachment hash mismatch')
+      need(e_state in ('checked', 'moved', 'lost') and remote.get(sha) in ('checked', 'moved', 'lost'),
+           'external backup attachment lacks valid remote_files state')
+      need(sha not in named, 'external attachment also listed in shared backup files')
+      seen_ext.add(aid)
+      ext_shas.add(sha)
       continue
     need(named.get(sha) == size and re.fullmatch('[0-9a-f]{64}', sha), 'attachment missing from the backup list')
     if sha not in used:
@@ -465,7 +490,11 @@ def check_files(db, path, summary):
       need(any(f.is_file() and not f.is_symlink() and f.stat().st_size == size for f in files),
            'missing or truncated attachment in backup')
       used.add(sha)
+  need(seen_missing == missing, 'unexpected entry in backup_missing_files')
+  need(seen_ext == set(ext_by_aid), 'unexpected entry in backup_external_files')
   need(used == set(named), 'unexpected attachment in backup')
+  if has_ext:
+    summary['external_files'] = len(ext_shas)
 
 def check_database(path, expected, avatar_dir=None):
   summary = dict(integrity=True, foreign_keys=True, schema=expected, attachments=None, avatars=None)
@@ -1342,6 +1371,8 @@ class Host(Endpoint):
         widgets = self.widget_receipt(checked)
         if checked.get('files_missing'):
           widgets['backup_files_missing'] = checked['files_missing']
+        if checked.get('external_files'):
+          widgets['backup_external_files'] = checked['external_files']
         backup = str(self.backup_path)
       if candidate['schema'] != self.from_state['schema']:
         migrated = self.work / 'migration' / 'check.sqlite'

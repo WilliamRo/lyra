@@ -160,6 +160,8 @@ class StaticHygieneTests(unittest.TestCase):
   DEEPSEEK_ANTHROPIC_URL = 'https://api.deepseek.com/anthropic'
   # Guest origin inline validation shows only a placeholder RFC 2606 origin example in error copy.
   GUEST_ORIGIN_EXAMPLE_URL = 'https://lyra.example'
+  # External storage setup form shows only an RFC 2606 WebDAV address placeholder example.
+  EXTERNAL_STORE_EXAMPLE_URL = 'https://nas.example/dav'
 
   def test_static_files_make_no_external_requests(self):
     for p in self.shipped():
@@ -188,6 +190,13 @@ class StaticHygieneTests(unittest.TestCase):
           self.assertIn(self.GUEST_ORIGIN_EXAMPLE_URL, found)
           for u in found:
             self.assertIn(u, {self.GUEST_ORIGIN_EXAMPLE_URL, 'http://www.w3.org/2000/svg', 'https://\\u2026'})
+      elif p.name == 'senate.js':
+        allowed.add('nas.example')
+        with self.subTest(file=p.name, check='external store example url'):
+          found = [m.group(0) for m in re.finditer(r"https?://[^\s'\"`),`]+", src)]
+          self.assertIn(self.EXTERNAL_STORE_EXAMPLE_URL, found)
+          for u in found:
+            self.assertIn(u, {self.EXTERNAL_STORE_EXAMPLE_URL, 'http://www.w3.org/2000/svg'})
       hosts = {m.group(1).lower() for m in self.URL_RE.finditer(src)} - allowed
       with self.subTest(file=p.name):
         self.assertEqual(hosts, set())

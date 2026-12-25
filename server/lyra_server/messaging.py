@@ -1785,11 +1785,13 @@ class MessagingMixin:
         'WHERE md.message_id IN ({marks}) ORDER BY md.message_id, md.id', found):
       delivs.setdefault(d['message_id'], []).append(d)
     atts = {}
+    ext_down = self.external_store_down(c=c)
     for a in batched(
-        'SELECT ma.message_id AS view_message_id, a.* FROM message_attachments ma '
-        'JOIN attachments a ON ma.attachment_id=a.id WHERE ma.message_id IN ({marks}) '
+        'SELECT ma.message_id AS view_message_id, a.*, rf.state AS remote_state FROM message_attachments ma '
+        'JOIN attachments a ON ma.attachment_id=a.id LEFT JOIN remote_files rf ON rf.sha256=a.sha256 '
+        'WHERE ma.message_id IN ({marks}) '
         'ORDER BY ma.message_id, ma.position, ma.attachment_id', found):
-      atts.setdefault(a['view_message_id'], []).append(attachment_view(a, self.settings.attachments_path))
+      atts.setdefault(a['view_message_id'], []).append(attachment_view(a, self.settings.attachments_path, store_down=ext_down))
     reacts = {}
     for r in batched(
         'SELECT r.message_id, r.emoji, r.reactor_id, p.display_name FROM reactions r '

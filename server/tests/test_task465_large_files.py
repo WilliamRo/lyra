@@ -322,6 +322,55 @@ class UploadTests(LargeFileCase):
     self.assertEqual(self.app._upload_locks, {})
     self.assertEqual(self.put(self.o, up['id'], 2000, self.data[2000:])['attachment']['sha256'], hashlib.sha256(self.data).hexdigest())
 
+  def test_daniela_race_removed_during_finish_move_and_sweep(self):
+    """If an attachment is deleted or removed_at is set while move_file runs, no orphan .bin remains."""
+    # Case 1: unsent attachment deleted during _finish_upload move_file.
+    up1 = self.start(self.o)
+    real_move = large_files.move_file
+    def delete_during_move(src, dst):
+      real_move(src, dst)
+      row = self.app.db.one('SELECT id FROM attachments WHERE storage_relpath=?', (f'{up1["id"][:2]}/{up1["id"]}.bin',))
+      self.assertIsNotNone(row)
+      with self.app.db.tx() as c:
+        c.execute('DELETE FROM attachments WHERE id=?', (row['id'],))
+    with mock.patch.object(large_files, 'move_file', delete_during_move):
+      st, res = self.raw(self.o, 'PUT', f'{UPLOADS}/{up1["id"]}?offset=0', self.data)
+    self.assertEqual((st, res['error']), (404, 'no_upload'))
+    self.assertFalse((self.settings.attachments_path / f'{up1["id"][:2]}/{up1["id"]}.bin').exists())
+
+    # Case 2: sent attachment marked removed_at during _finish_upload move_file.
+    up2 = self.start(self.o)
+    def remove_during_move(src, dst):
+      real_move(src, dst)
+      row = self.app.db.one('SELECT id FROM attachments WHERE storage_relpath=?', (f'{up2["id"][:2]}/{up2["id"]}.bin',))
+      with self.app.db.tx() as c:
+        c.execute('UPDATE attachments SET removed_at=?, removed_by=1 WHERE id=?', (self.app.now(), row['id']))
+    with mock.patch.object(large_files, 'move_file', remove_during_move):
+      att = self.put(self.o, up2['id'], 0, self.data)['attachment']
+    self.assertTrue(att['removed'])
+    self.assertFalse((self.settings.attachments_path / f'{up2["id"][:2]}/{up2["id"]}.bin').exists())
+
+    # Case 3: sweep_uploads recovers a crashed move, and removes the moved file if removed_at raced.
+    up3 = self.start(self.o)
+    rel3 = f'{up3["id"][:2]}/{up3["id"]}.bin'
+    part3 = self.app._part_path(up3['id'])
+    part3.parent.mkdir(mode=0o700, exist_ok=True)
+    part3.write_bytes(self.data)
+    with self.app.db.tx() as c:
+      c.execute('DELETE FROM attachment_uploads WHERE id=?', (up3['id'],))
+      aid3 = c.execute(
+        'INSERT INTO attachments(uploader_id, sha256, mime_type, filename, size_bytes, storage_relpath, created_at) '
+        'VALUES (1, ?, ?, ?, ?, ?, ?)',
+        (hashlib.sha256(self.data).hexdigest(), 'video/mp4', 'race.mp4', len(self.data), rel3, self.app.now()),
+      ).lastrowid
+    def sweep_race(src, dst):
+      real_move(src, dst)
+      with self.app.db.tx() as c:
+        c.execute('UPDATE attachments SET removed_at=?, removed_by=1 WHERE id=?', (self.app.now(), aid3))
+    with mock.patch.object(large_files, 'move_file', sweep_race):
+      self.app.sweep_uploads()
+    self.assertFalse((self.settings.attachments_path / rel3).exists())
+
 
 # =============================================================================
 # Downloads and removal

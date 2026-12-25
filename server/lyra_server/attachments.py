@@ -165,11 +165,19 @@ def is_large_row(row):
   return row['storage_relpath'].endswith('.bin')
 
 
-def attachment_view(row, root):
+def attachment_view(row, root, *, store_down=False):
   view = {k: row[k] for k in ('id', 'mime_type', 'filename', 'size_bytes', 'sha256', 'created_at')}
   view['url'] = f'/api/v1/attachments/{row["id"]}'
   if row['mime_type'] not in IMAGE_TYPES:
-    view.update(kind='file', available=row['removed_at'] is None and (root / row['storage_relpath']).is_file())
+    on_disk = (root / row['storage_relpath']).is_file()
+    rstate = row['remote_state'] if 'remote_state' in row.keys() else None
+    remote_ok = rstate in ('checked', 'moved')
+    view.update(kind='file', available=row['removed_at'] is None and (on_disk or remote_ok))
+    if row['removed_at'] is None and not on_disk and remote_ok and store_down:
+      sha = row['sha256'] or ''
+      bk_here = bool(sha and (root.parent / 'backups' / 'files' / sha[:2] / sha).is_file())
+      if not bk_here:
+        view['away'] = True
   if row['removed_at'] is not None:
     view['removed'] = True
   return view
@@ -380,9 +388,17 @@ class AttachmentMixin:
     if metadata_only or is_large_row(row):
       try:
         path.stat()
+        return row, None
       except FileNotFoundError:
+        if is_large_row(row):
+          rrow = self.db.one('SELECT state FROM remote_files WHERE sha256=?', (row['sha256'],))
+          if rrow is not None and rrow['state'] in ('checked', 'moved'):
+            return row, None
+          if rrow is not None and rrow['state'] == 'copying':
+            bk = self.settings.db_path.parent / 'backups' / 'files' / row['sha256'][:2] / row['sha256']
+            if bk.is_file():
+              return row, None
         raise ApiError(410, 'attachment_gone', 'No longer available') from None
-      return row, None
     return row, self._read_whole(row)
 
   def _serve_cached_webp_for_row(self, row, suffix, renderer, *, require_smaller=False):
@@ -473,8 +489,9 @@ class AttachmentMixin:
     return ids
 
   def bind_attachments(self, c, ids, mid, sender_id, *, shell=False):
+    large_sent = False
     for position, aid in enumerate(ids):
-      row = c.execute('SELECT uploader_id, storage_relpath, filename, mime_type, size_bytes, created_at '
+      row = c.execute('SELECT uploader_id, sha256, storage_relpath, filename, mime_type, size_bytes, created_at '
                       'FROM attachments WHERE id=?', (aid,)).fetchone()
       if not row:
         raise ApiError(404, 'no_attachment', 'unknown attachment')
@@ -497,18 +514,26 @@ class AttachmentMixin:
           raise ApiError(410, 'attachment_gone', 'No longer available')
       # A lost file can leave a live row. Check only after authorization and
       # reject the entire send before binding a broken attachment.
+      src_path = self.settings.attachments_path / row['storage_relpath']
       try:
-        info = (self.settings.attachments_path / row['storage_relpath']).stat()
+        info = src_path.stat()
       except FileNotFoundError:
         raise ApiError(410, 'attachment_gone', 'No longer available') from None
       if shell and (not stat.S_ISREG(info.st_mode) or info.st_size != row['size_bytes']):
         raise ApiError(410, 'attachment_gone', 'No longer available')
+      if is_large_row(row):
+        large_sent = True
+        self._resurrect_lost_on_send(c, row['sha256'], src_path)
       c.execute('INSERT INTO message_attachments VALUES (?, ?, ?)', (mid, aid, position))
+    if large_sent:
+      self._wake_external_worker()
 
   def message_attachments(self, mid):
-    rows = self.db.all('SELECT a.* FROM message_attachments ma JOIN attachments a '
-                       'ON ma.attachment_id=a.id WHERE ma.message_id=? ORDER BY ma.position', (mid,))
-    return [attachment_view(row, self.settings.attachments_path) for row in rows]
+    rows = self.db.all('SELECT a.*, rf.state AS remote_state FROM message_attachments ma JOIN attachments a '
+                       'ON ma.attachment_id=a.id LEFT JOIN remote_files rf ON rf.sha256=a.sha256 '
+                       'WHERE ma.message_id=? ORDER BY ma.position', (mid,))
+    down = self.external_store_down()
+    return [attachment_view(row, self.settings.attachments_path, store_down=down) for row in rows]
 
   def attachment_excerpts(self, ids, c=None):
     summaries = {}

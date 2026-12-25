@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 70
+SCHEMA_VERSION = 71
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -960,6 +960,9 @@ COMMIT;""")
       if v < 70:
         self._migrate_v70()
         v = 70
+      if v < 71:
+        self._migrate_v71()
+        v = 71
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1159,6 +1162,20 @@ COMMIT;""")
         self.conn.rollback()
       raise
 
+  def _migrate_v71(self):
+    """Task #465 step 2: external WebDAV storage tables. Switched off until the Owner configures one."""
+    ddl = _schema_sql().split('-- External store v71 begin', 1)[1].split('-- External store v71 end', 1)[0]
+    steps = [
+      'BEGIN IMMEDIATE;',
+      ddl,
+      "PRAGMA user_version=71; UPDATE meta SET value='71' WHERE key='schema_version'; COMMIT;",
+    ]
+    try:
+      self.conn.executescript(''.join(steps))
+    except Exception:
+      if self.conn.in_transaction:
+        self.conn.rollback()
+      raise
   def _migrate_v66(self):
     """Task #456: static widgets people put in their chat's Widgets list. None are in it to start with."""
     steps = ['BEGIN IMMEDIATE;']

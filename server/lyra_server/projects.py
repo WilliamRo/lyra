@@ -182,7 +182,11 @@ def _attachment_views(c, rows, attachments_root):
   aids = tuple(dict.fromkeys(aids))
   if not aids:
     return {}
-  found = c.execute(f"SELECT * FROM attachments WHERE id IN ({','.join('?' * len(aids))})", aids).fetchall()
+  found = c.execute(
+    f"SELECT a.*, rf.state AS remote_state FROM attachments a "
+    f"LEFT JOIN remote_files rf ON rf.sha256=a.sha256 WHERE a.id IN ({','.join('?' * len(aids))})",
+    aids,
+  ).fetchall()
   return {a['id']: attachment_view(a, attachments_root) for a in found}
 
 

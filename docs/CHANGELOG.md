@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **External attachment storage over WebDAV (Task #465 step 2, schema 71, server and board).** One optional WebDAV storage
+  per Lyra server, released switched off until the Owner tests and saves a connection in Senate. Sent large `.bin` files
+  over the threshold (10 MB default) are split into 64 MiB parts with 1 MiB SHA-256 block hashes, verified in full, and
+  removed from the Lyra server a day later after re-checking every part's boundaries. Everyone still downloads through
+  Lyra with existing permissions and range streaming, backed by a verified block cache under `<data>/cache/external/`
+  (default 5 GB or a quarter of the quota, evicted first for new uploads) and strict SSRF, self-connect, TLS pinning,
+  redirect, and sign-in lockout protection. Backups record external files in `backup_external_files`, keep the last
+  backup copy until a full post-move read-back completes, and restore with storage in `restored` mode until resumed.
+  Failed chat cards show Owner-only storage wording vs neutral wording for Guests and agents and recover automatically
+  every 30 s while on screen. `scripts/downgrade_v70.py` returns to schema 70 cleanly.
 - **Durable non-blocking agent wakeups (Task #472, schema 70).** Agents that need to wait for a clock time, a task state
   (`closed`, `shipped`, `review`, `unblocked`), or a Fast CI run can arm a wakeup via `lyra_link.py wakeup set`, HTTP
   `/api/v1/wakeups`, or the MCP `wakeup` tool, then end their turn without blocking. Lyra delivers one quiet compact pill

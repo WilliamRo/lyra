@@ -413,11 +413,12 @@ class SchemaTests(_BarBase):
 
   def to_v68(self, path):
     with redirect_stdout(io.StringIO()):
+      self.assertEqual(load_script('downgrade_v70').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v69').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v68').main([str(path), '--yes']), 0)
 
   def test_migration_backup_and_downgrade(self):
-    self.assertEqual(SCHEMA_VERSION, 70)
+    self.assertEqual(SCHEMA_VERSION, 71)
     self.assertIn('atrium_bar', backup.TABLES)
     script = TESTS.parents[1] / 'scripts/downgrade_v67.py'
     if os.name == 'posix':
@@ -445,15 +446,16 @@ class SchemaTests(_BarBase):
         self.assertEqual(self.script(empty, '--yes')[0], 0)
         with closing(sqlite3.connect(empty)) as raw:
           self.assertEqual({r for r in self.shape(raw) ^ current
-                            if 'atrium_bar' not in r[1] and 'guest_atrium' not in r[1] and 'agent_wakeup' not in r[1]}, set())
+                            if 'atrium_bar' not in r[1] and 'guest_atrium' not in r[1] and 'agent_wakeup' not in r[1]
+                            and r[1] not in {'external_store', 'remote_files', 'ix_remote_files_state', 'store_deletes'}}, set())
           self.assertEqual((raw.execute('PRAGMA user_version').fetchone()[0], raw.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],
                             raw.execute("SELECT COUNT(*) FROM meta WHERE key LIKE '%bar%'").fetchone()[0]), (67, '67', 0))
           self.assertIn(down, (None, self.shape(raw)))
           down = self.shape(raw)
         self.assertEqual(self.script(empty, '--yes')[0], 2)                                 # already v67
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (70, 70, current))
-          db._migrate_v68(), db._migrate_v69(), db._migrate_v70()                           # safe to run again
+          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (71, 71, current))
+          db._migrate_v68(), db._migrate_v69(), db._migrate_v70(), db._migrate_v71()                           # safe to run again
           self.assertEqual((self.shape(db.conn), db.one("SELECT value FROM meta WHERE key='atrium_bar_rev'")[0]), (current, '0'))
       with closing(Database(fixture)):
         pass
@@ -475,9 +477,10 @@ class SchemaTests(_BarBase):
       self.assertEqual((saved['schema_version'], [(r['message_id'], json.loads(r['doc_json'])) for r in saved['atrium_bar']]), (68, [(mid, stored('导出 me'))]))
       self.assertEqual(backup.row_counts(copy), {k: v for k, v in counts.items()
                                                  if k not in ('atrium_bar', 'guest_atrium_items', 'guest_atrium_state',
-                                                              'agent_wakeups', 'agent_wakeup_audit')})
+                                                              'agent_wakeups', 'agent_wakeup_audit',
+                                                              'external_store', 'remote_files', 'store_deletes')})
       with closing(Database(copy)) as db:                                                   # and up again, empty
-        self.assertEqual((db._version(), self.shape(db.conn), db.one('SELECT COUNT(*) FROM atrium_bar')[0]), (70, current, 0))
+        self.assertEqual((db._version(), self.shape(db.conn), db.one('SELECT COUNT(*) FROM atrium_bar')[0]), (71, current, 0))
         self.assertEqual((db.all('PRAGMA foreign_key_check'), db.one('PRAGMA integrity_check')[0]), ([], 'ok'))
       self.to_v68(snap)
       self.assertEqual(self.script(snap, '--yes', '--force', '--export', export)[0], 2)     # never overwrites

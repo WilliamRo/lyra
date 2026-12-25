@@ -131,8 +131,8 @@ def is_public_address(ip):
 MAX_PINNED_ADDRESSES = 4
 
 
-def resolve_public(host, port, resolver=None):
-  """Resolve once; every answer must be public. Returns the validated addresses, in resolver order, to pin."""
+def resolve_public(host, port, resolver=None, check=None):
+  """Resolve once; every answer must pass `check` (public addresses by default). Returns validated addresses to pin."""
   resolver = resolver or socket.getaddrinfo
   try:
     infos = resolver(host, port, type=socket.SOCK_STREAM)
@@ -145,8 +145,9 @@ def resolve_public(host, port, resolver=None):
       addrs.append(addr)
   if not addrs:
     raise EgressError('dns', 'name did not resolve')
+  allow = is_public_address if check is None else check
   for addr in addrs:
-    if not is_public_address(addr):
+    if not allow(addr):
       raise EgressError('blocked_address', 'callback host resolves to a non-public address')
   return addrs[:MAX_PINNED_ADDRESSES]
 
@@ -180,7 +181,7 @@ MAX_RESOLVER_THREADS = 8
 _RESOLVER_SLOTS = threading.BoundedSemaphore(MAX_RESOLVER_THREADS)
 
 
-def _resolve_bounded(host, port, resolver, deadline):
+def _resolve_bounded(host, port, resolver, deadline, check=None):
   """Name resolution has no timeout of its own, so it runs in a helper thread that the deadline can abandon.
 
   An abandoned helper keeps running until the resolver returns, so the number of helpers is bounded process-wide:
@@ -193,7 +194,7 @@ def _resolve_bounded(host, port, resolver, deadline):
 
   def run():
     try:
-      box['ips'] = resolve_public(host, port, resolver)
+      box['ips'] = resolve_public(host, port, resolver) if check is None else resolve_public(host, port, resolver, check)
     except BaseException as exc:  # noqa: BLE001 - handed back to the caller's thread
       box['err'] = exc
     finally:

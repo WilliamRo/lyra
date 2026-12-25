@@ -165,26 +165,32 @@ class LargeFilesMixin:
   # --- room ----------------------------------------------------------------
 
   def _require_room(self, size):
-    """Refuse a file before its first byte. Every file is counted twice: once here and once in the backups.
+    """Refuse a file before its first byte. Every local file is counted twice: once here and once in the backups.
 
-    Counts what other people have announced but not sent yet, and the copies the next backup still has to make.
+    Moved/lost external files need no second copy on this server; the external read cache counts as free room
+    and is evicted oldest-first whenever an upload needs that space (Spec sections 5 & 6).
     """
     with self.db.read() as c:
       announced, received = c.execute(
         'SELECT coalesce(sum(size_bytes),0), coalesce(sum(received_bytes),0) FROM attachment_uploads').fetchone()
       stored = {r['sha256']: r['size_bytes'] for r in c.execute(
         'SELECT DISTINCT sha256, size_bytes FROM attachments WHERE removed_at IS NULL')}
+      ext_done = {r[0] for r in c.execute("SELECT sha256 FROM remote_files WHERE state IN ('moved', 'lost')")}
     saved = shared_names(self.settings.db_path.parent / 'backups')
-    not_backed_up = sum(n for sha, n in stored.items() if sha not in saved)
+    not_backed_up = sum(n for sha, n in stored.items() if sha not in saved and sha not in ext_done)
     to_come = 2 * (size + announced) - received + not_backed_up
     view = self.storage_view()
+    cache = view.get('cache_bytes', 0)
     disk = view['host_disk']['free_bytes']
-    room = view['quota_bytes'] - view['total_bytes']
+    room_no_evict = view['quota_bytes'] - view['total_bytes']
     if disk is not None:
-      room = min(room, disk - int(float(self.settings.storage_reserve_gb) * 1024 ** 3))
-    if to_come > room:
+      room_no_evict = min(room_no_evict, disk - int(float(self.settings.storage_reserve_gb) * 1024 ** 3))
+    room_with_evict = room_no_evict + cache
+    if to_come > room_with_evict:
       raise ApiError(507, 'storage_full', 'There is not enough space on the Lyra server for this file',
-                     needed_bytes=2 * size, free_bytes=max(0, room - (to_come - 2 * size)))
+                     needed_bytes=2 * size, free_bytes=max(0, room_with_evict - (to_come - 2 * size)))
+    if to_come > room_no_evict and cache > 0:
+      self.evict_external_cache_bytes(to_come - room_no_evict)
 
   # --- upload in parts -------------------------------------------------------
 
@@ -323,8 +329,9 @@ class LargeFilesMixin:
                       'VALUES (?,?,?,?,?,?,?)',
                       (uploader['id'], digest, mime, row['filename'], row['size_bytes'], rel, self.now())).lastrowid
     # The row comes first. If the server stops here, the sweeper finds the row and finishes the move.
+    dst = self.settings.attachments_path / rel
     try:
-      move_file(part, self.settings.attachments_path / rel)
+      move_file(part, dst)
     except OSError as exc:
       with self.db.tx() as c:                     # nothing is lost: sending the last part again tries the move again
         c.execute('DELETE FROM attachments WHERE id=?', (aid,))
@@ -333,8 +340,16 @@ class LargeFilesMixin:
                                                            row['size_bytes'], row['created_at'], self.now()))
       raise _no_room(exc)
     self._upload_hashes.pop(uid, None)
-    return {'attachment': attachment_view(self.db.one('SELECT * FROM attachments WHERE id=?', (aid,)),
-                                          self.settings.attachments_path)}
+    # Daniela's race fix (Task #465): if removed while move_file was in flight, delete the moved file right away.
+    current = self.db.one('SELECT * FROM attachments WHERE id=?', (aid,))
+    if current is None or current['removed_at'] is not None:
+      try:
+        dst.unlink(missing_ok=True)
+      except OSError:
+        pass
+      if current is None:
+        raise ApiError(404, 'no_upload', 'this upload was cancelled or has expired')
+    return {'attachment': attachment_view(current, self.settings.attachments_path)}
 
   # --- removal -----------------------------------------------------------------
 
@@ -419,6 +434,9 @@ class LargeFilesMixin:
         try:
           if row and row['removed_at'] is None and not (root / rel).exists() and path.stat().st_size == row['size_bytes']:
             move_file(path, root / rel)
+            again = self.db.one('SELECT removed_at FROM attachments WHERE storage_relpath=?', (rel,))
+            if again is None or again['removed_at'] is not None:
+              (root / rel).unlink(missing_ok=True)
           else:
             path.unlink(missing_ok=True)
         except OSError:

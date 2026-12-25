@@ -517,7 +517,7 @@
   const GOV_GROUPS = [
     ['Agent', new Set(['senate-title', 'control-title', 'invite-title'])],
     ['Knowledge', new Set(['org-memory-title', 'roles-title'])],
-    ['Infrastructure', new Set(['connectors-title', 'storage-title'])],
+    ['Infrastructure', new Set(['connectors-title', 'storage-title', 'external-store-title'])],
     ['Spend', new Set(['api-spend-title', 'pools-title'])],
     ['Rules', new Set(['policy-hooks-title'])],
   ];
@@ -532,6 +532,7 @@
     'api-spend-title': 'M2.4 8a5.6 5.6 0 1 0 11.2 0 5.6 5.6 0 1 0-11.2 0M9.7 6.4c-.3-.5-.9-.8-1.6-.8-1 0-1.7.5-1.7 1.2 0 1.8 3.4.9 3.4 2.8 0 .8-.7 1.3-1.7 1.3-.8 0-1.5-.3-1.8-.9M8 4.6v6.8',
     'pools-title': 'M2.5 5.6L8 3l5.5 2.6L8 8.2zM2.5 8.3L8 10.9l5.5-2.6M2.5 11L8 13.6l5.5-2.6',
     'storage-title': 'M3 4.4a5 2 0 1 0 10 0 5 2 0 1 0-10 0M3 4.4v7.2c0 1.1 2.2 2 5 2s5-.9 5-2V4.4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2',
+    'external-store-title': 'M2.5 4.2h11v4h-11zM2.5 9.8h11v4h-11zM5 6.2h.01M5 11.8h.01M8.5 6.2h2.5M8.5 11.8h2.5',
     'policy-hooks-title': 'M8 2.2l5 1.8v3.7c0 2.9-2.1 5.1-5 6.1-2.9-1-5-3.2-5-6.1V4zM5.8 8l1.6 1.6 3-3',
   };
   const GOV_ICON_OTHER = 'M3 4.5h10M3 8h10M3 11.5h6';
@@ -2089,6 +2090,7 @@
       stat('Database', fmtBytes(st.db_bytes), 'SQLite with WAL'),
       stat('Attachments', fmtBytes(st.attachments_bytes), `${fmtNum(st.attachments_count)} files`),
       stat('Orphaned uploads', `${fmtNum(st.orphan_attachments_count)}`, fmtBytes(st.orphan_attachments_bytes)),
+      st.cache_bytes > 0 ? stat('Read cache', fmtBytes(st.cache_bytes), 'External storage blocks') : null,
       stat('Backups', fmtBytes(st.backups_bytes), `${fmtNum(st.backups_count)} files` + (st.backup_files_count
         ? `, with ${fmtNum(st.backup_files_count)} shared attachments` : '')),
       stat('Events', fmtNum(st.events_count), 'SSE replay log'),
@@ -2366,6 +2368,797 @@
     }));
   }
 
+  // --- Task #465 step 2: External storage over WebDAV (Owner-only, lazy inside Senate bundle) --------------------
+
+  const EXT = {
+    data: null,
+    loading: false,
+    editing: false,
+    summaryTest: null,            // Panel 3: passed test shown until Done/Pause
+    test: null,                   // active setup test snapshot
+    draft: null,                  // { url, username, password, moveOverMb, cacheGb }
+    error: '',
+    roomError: '',
+    resumeMissing: null,          // { missing, checked } inline Claude Rule 1 confirmation on Resume
+    notice: '',
+    busy: false,
+    pollTimer: 0,
+    testTimer: 0,
+    lastQKey: '',
+    giveUpDlg: null,
+  };
+
+  function extStopTimers() {
+    clearTimeout(EXT.pollTimer); EXT.pollTimer = 0;
+    clearTimeout(EXT.testTimer); EXT.testTimer = 0;
+  }
+
+  function extEnsureSection() {
+    let sec = $('external-store-section');
+    const storageSec = $('storage')?.closest('section');
+    if (!storageSec) return null;
+    if (!sec) {
+      sec = h('section', { id: 'external-store-section', class: 'admin-section ext-section', 'aria-labelledby': 'external-store-title' },
+        h('h2', { id: 'external-store-title', class: 'ext-sr-title', text: 'External storage' }),
+        h('div', { id: 'external-store-body', class: 'ext-body' }));
+      storageSec.after(sec);
+    }
+    return sec;
+  }
+
+  function extClockHHMM(ts) {
+    if (!ts) return '';
+    const d = new Date(ts * 1000);
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  }
+
+  function extAgo(ts) {
+    if (!ts) return 'recently';
+    const sec = Math.max(0, Math.round(Date.now() / 1000 - ts));
+    if (sec < 45) return 'just now';
+    if (sec < 90) return '1 minute ago';
+    if (sec < 3600) return `${Math.round(sec / 60)} minutes ago`;
+    if (sec < 7200) return '1 hour ago';
+    return `${Math.round(sec / 3600)} hours ago`;
+  }
+
+  function extMbit(bps) {
+    if (!bps || bps <= 0) return '0';
+    const mb = bps / 1e6;
+    return mb >= 10 ? String(Math.round(mb)) : mb.toFixed(1);
+  }
+
+  function extMbLabel(bytes) {
+    const mb = Math.round((bytes || 0) / (1024 * 1024));
+    return `${fmtNum(mb)} MB`;
+  }
+
+  function extGbVal(bytes) {
+    const gb = (bytes || 0) / (1024 * 1024 * 1024);
+    return Number(gb.toFixed(gb >= 10 ? 1 : 2));
+  }
+
+  function extPill(status, mode) {
+    if (status === 'connected') return h('span', { class: 'pill ok', text: 'Connected' });
+    if (status === 'needs_you') return h('span', { class: 'pill bad', text: 'Needs you' });
+    if (status === 'offline') return h('span', { class: 'pill warn', text: 'Offline' });
+    if (status === 'returning') return h('span', { class: 'pill ext-pill-info', text: 'Bringing files back' });
+    if (status === 'paused' || mode === 'restored') return h('span', { class: 'pill ext-pill-info', text: 'Paused' });
+    return null;
+  }
+
+  function extDraftFrom(data) {
+    const st = data?.store;
+    const def = data?.defaults || { move_over_bytes: 10 * 1024 * 1024, cache_bytes: 5 * 1024 * 1024 * 1024 };
+    return {
+      url: st ? st.url : '',
+      username: st ? st.username : '',
+      password: '',
+      moveOverMb: String(Math.round(((st ? st.move_over_bytes : def.move_over_bytes) || 0) / (1024 * 1024))),
+      cacheGb: String(extGbVal(st ? st.cache_bytes : def.cache_bytes)),
+    };
+  }
+
+  function extBoundChanged(draft, store) {
+    if (!store || !draft) return '';
+    const normUrl = (draft.url || '').trim().replace(/\/+$/, '') + '/';
+    const savedUrl = (store.url || '').trim().replace(/\/+$/, '') + '/';
+    if (normUrl !== savedUrl) return 'address';
+    if ((draft.username || '').trim() !== store.username) return 'username';
+    return '';
+  }
+
+  function extProblemCopy(problem, host) {
+    const hName = host || 'The storage';
+    switch (problem) {
+      case 'password':
+        return [`${hName} refused the password. Lyra has stopped trying, so it does not get locked out. New files stay on this server.`, 'Enter password', 'edit-pass'];
+      case 'certificate':
+        return [`${hName} shows a different certificate than the one you trusted. That happens after a renewal, or when someone is intercepting the connection. Lyra sends nothing until you decide.`, 'Compare', 'edit-pass'];
+      case 'network':
+        return [`${hName} now resolves to a different network or IP address than you confirmed. Lyra sends nothing until you decide.`, 'Review settings', 'edit'];
+      case 'key':
+        return [`The sealing key on this server is missing or changed. Enter the password again to reconnect ${hName}.`, 'Enter password', 'edit-pass'];
+      case 'answers':
+        return [`${hName} sent an unexpected answer (redirect, compression, or an invalid range). Lyra stopped until you check the settings.`, 'Review settings', 'edit'];
+      case 'folder':
+        return [`The folder on ${hName} belongs to another Lyra server. Lyra sends nothing until you check the settings.`, 'Review settings', 'edit'];
+      case 'writer':
+        return [`Another Lyra server is writing to this folder on ${hName}. Moving and deleting stopped; existing files can still be opened.`, 'Resume', 'resume'];
+      case 'write_refused':
+        return [`This account is not allowed to write to ${hName}. Moving and deleting stopped; existing files can still be opened.`, 'Review settings', 'edit'];
+      case 'full':
+        return [`${hName} is full. Moving stopped; reading and deleting continue.`, 'Resume', 'resume'];
+      default:
+        return [`${hName} needs your attention before Lyra can continue.`, 'Review settings', 'edit'];
+    }
+  }
+
+  async function extLoad(opts) {
+    if (S.role !== 'owner' || isGuest()) return;
+    if (EXT.loading && !opts?.force) return;
+    EXT.loading = true;
+    try {
+      const data = await api('GET', '/api/v1/admin/external-store');
+      EXT.data = data;
+      if (data.active_test && !EXT.test) {
+        EXT.test = data.active_test;
+        extPollTest(data.active_test.id);
+      }
+      if (!EXT.editing && !EXT.test && !EXT.summaryTest) renderExternalStore();
+      else if (EXT.editing) extUpdateEditMeta();
+      extSchedulePoll();
+    } catch (e) {
+      if (e.name !== 'AbortError' && !EXT.data) {
+        EXT.error = e.message || 'Could not load external storage settings.';
+        renderExternalStore();
+      }
+    } finally {
+      EXT.loading = false;
+    }
+  }
+
+  function extSchedulePoll() {
+    clearTimeout(EXT.pollTimer);
+    if (S.role !== 'owner' || isGuest() || currentTab() !== 'senate' || senateTab() !== 'governance') return;
+    const d = EXT.data;
+    if (!d || !d.configured) return;
+    const active = d.status === 'returning' || d.status === 'offline'
+      || (d.status === 'connected' && ((d.stats?.waiting_files || 0) > 0 || d.worker?.activity !== 'idle'));
+    if (!active) return;
+    EXT.pollTimer = setTimeout(() => extLoad(), 3000);
+  }
+
+  async function extPollTest(tid) {
+    clearTimeout(EXT.testTimer);
+    if (!tid || S.role !== 'owner' || isGuest()) return;
+    try {
+      const res = await api('GET', '/api/v1/admin/external-store/test/' + tid);
+      const t = res.test;
+      EXT.test = t;
+      if (t.state === 'running') {
+        renderExternalStore();
+        EXT.testTimer = setTimeout(() => extPollTest(tid), 350);
+        return;
+      }
+      if (t.state === 'question') {
+        const qKey = t.id + ':' + (t.question?.kind || '') + ':' + (t.question?.sha256 || '');
+        const isNew = qKey !== EXT.lastQKey;
+        EXT.lastQKey = qKey;
+        renderExternalStore({ focusQuestion: isNew });
+        return;
+      }
+      EXT.lastQKey = '';
+      if (t.state === 'passed') {
+        EXT.summaryTest = t;
+        EXT.test = null;
+        EXT.editing = false;
+        EXT.draft = null;
+        EXT.error = '';
+        EXT.roomError = '';
+        await extLoad({ force: true });
+        renderExternalStore();
+        return;
+      }
+      // failed or cancelled
+      EXT.error = t.error || (t.state === 'cancelled' ? '' : 'Storage test failed.');
+      EXT.test = t.state === 'failed' ? t : null;
+      renderExternalStore();
+    } catch (e) {
+      if (e.name !== 'AbortError') {
+        EXT.error = e.message || 'Lost contact with storage test.';
+        EXT.test = null;
+        renderExternalStore();
+      }
+    }
+  }
+
+  async function extStartTestOrPatch() {
+    if (EXT.busy || !EXT.draft) return;
+    const d = EXT.draft;
+    const store = EXT.data?.store;
+    const moveOver = Math.max(0, Math.round((parseFloat(d.moveOverMb) || 0) * 1024 * 1024));
+    const cacheBytes = Math.max(0, Math.round((parseFloat(d.cacheGb) || 0) * 1024 * 1024 * 1024));
+    const changed = extBoundChanged(d, store);
+    // Spec 8: PATCH updates move_over_bytes and cache_bytes only, without running the 64 MB test.
+    if (store && !changed && !d.password && !EXT.data?.problem) {
+      EXT.busy = true;
+      EXT.error = '';
+      renderExternalStore();
+      try {
+        EXT.data = await api('PATCH', '/api/v1/admin/external-store', { move_over_bytes: moveOver, cache_bytes: cacheBytes });
+        EXT.editing = false;
+        EXT.draft = null;
+        EXT.notice = 'Saved limits.';
+      } catch (e) {
+        if (e.name !== 'AbortError') EXT.error = e.message || 'Could not save settings.';
+      } finally {
+        EXT.busy = false;
+        renderExternalStore();
+      }
+      return;
+    }
+    if (store && changed && !d.password) {
+      EXT.error = `You changed the ${changed}, so enter the password again.`;
+      renderExternalStore();
+      $('ext-pass')?.focus();
+      return;
+    }
+    EXT.busy = true;
+    EXT.error = '';
+    EXT.roomError = '';
+    EXT.notice = '';
+    EXT.lastQKey = '';
+    let startedId = '';
+    try {
+      const res = await api('POST', '/api/v1/admin/external-store/test', {
+        url: (d.url || '').trim(),
+        username: (d.username || '').trim(),
+        password: d.password || '',
+        move_over_bytes: moveOver,
+        cache_bytes: cacheBytes,
+      });
+      EXT.test = res.test;
+      startedId = res.test_id || '';
+    } catch (e) {
+      if (e.name !== 'AbortError') EXT.error = e.message || 'Could not start storage test.';
+    } finally {
+      EXT.busy = false;
+      renderExternalStore();
+      if (startedId) extPollTest(startedId);
+    }
+  }
+
+  async function extAnswerQuestion(accept, passwordVal) {
+    const t = EXT.test;
+    if (!t || EXT.busy) return;
+    EXT.busy = true;
+    EXT.error = '';
+    let pollId = '';
+    try {
+      const body = { accept: !!accept };
+      if (accept && t.question?.need_password) body.password = passwordVal || '';
+      const res = await api('POST', '/api/v1/admin/external-store/test/' + t.id, body);
+      if (!accept) {
+        EXT.test = null;
+        EXT.lastQKey = '';
+      } else {
+        EXT.test = res.test;
+        pollId = t.id;
+      }
+    } catch (e) {
+      if (e.name !== 'AbortError') EXT.error = e.message || 'Could not submit answer.';
+    } finally {
+      EXT.busy = false;
+      renderExternalStore();
+      if (pollId) extPollTest(pollId);
+    }
+  }
+
+  async function extRunAction(action, body) {
+    if (EXT.busy) return;
+    EXT.busy = true;
+    EXT.error = '';
+    EXT.roomError = '';
+    EXT.resumeMissing = null;
+    EXT.notice = '';
+    renderExternalStore();
+    let focusQ = false;
+    let schedPoll = false;
+    try {
+      const res = await api('POST', '/api/v1/admin/external-store/' + action, body || {});
+      EXT.data = res;
+      if (action === 'return' || action === 'pause' || action === 'resume') {
+        EXT.editing = false;
+        EXT.summaryTest = null;
+      }
+      schedPoll = true;
+    } catch (e) {
+      if (e.name !== 'AbortError') {
+        const d = e.data || {};
+        if (action === 'return' && e.status === 507 && d.needed_bytes != null) {
+          EXT.roomError = `Not enough room to bring the files back. ${fmtNum(d.files_count)} ${d.files_count === 1 ? 'file needs' : 'files need'} ${fmtBytes(d.needed_bytes)} here, because backups keep a copy too. ${fmtBytes(d.free_bytes)} is free.`;
+        } else if (action === 'resume' && d.error === 'partial_files_missing') {
+          EXT.resumeMissing = { missing: d.missing, checked: d.checked };
+          focusQ = true;
+        } else {
+          EXT.error = e.message || `Could not complete ${action}.`;
+        }
+      }
+    } finally {
+      EXT.busy = false;
+      renderExternalStore({ focusQuestion: focusQ });
+      if (schedPoll) extSchedulePoll();
+    }
+  }
+
+  async function extRemoveConnection() {
+    if (EXT.busy) return;
+    EXT.busy = true;
+    EXT.error = '';
+    renderExternalStore();
+    try {
+      const res = await api('DELETE', '/api/v1/admin/external-store');
+      EXT.data = res.external_store;
+      EXT.editing = false;
+      EXT.draft = null;
+      EXT.summaryTest = null;
+      const n = res.remaining_objects_count || 0;
+      EXT.notice = n > 0
+        ? `External storage removed. ${fmtNum(n)} stored ${n === 1 ? 'object remains' : 'objects remain'} referenced by older backups and can be deleted by hand once those expire.`
+        : 'External storage removed.';
+    } catch (e) {
+      if (e.name !== 'AbortError') EXT.error = e.message || 'Could not remove external storage.';
+    } finally {
+      EXT.busy = false;
+      renderExternalStore();
+    }
+  }
+
+  function extOpenGiveUpDialog() {
+    const stats = EXT.data?.stats || {};
+    const lostN = stats.give_up_lost_count ?? stats.stored_files ?? 0;
+    const backupN = stats.restore_from_backup_count || 0;
+    if (EXT.giveUpDlg) EXT.giveUpDlg.remove();
+    const errNode = h('p', { class: 'error', role: 'alert' });
+    const input = h('input', {
+      id: 'ext-giveup-input', type: 'text', inputmode: 'numeric', autocomplete: 'off',
+      'aria-label': `Type ${lostN} to confirm`,
+    });
+    const confirmBtn = h('button', {
+      type: 'button', class: 'ext-giveup-btn ctl-face', disabled: true,
+      onclick: async () => {
+        if (input.value.trim() !== String(lostN)) return;
+        confirmBtn.disabled = true;
+        errNode.textContent = '';
+        try {
+          const res = await api('POST', '/api/v1/admin/external-store/give-up', { confirm_count: lostN });
+          EXT.data = res;
+          EXT.editing = false;
+          EXT.draft = null;
+          dlg.close();
+          renderExternalStore();
+        } catch (e) {
+          if (e.name !== 'AbortError') {
+            errNode.textContent = e.message || 'Could not mark files as lost.';
+            confirmBtn.disabled = input.value.trim() !== String(lostN);
+          }
+        }
+      },
+    }, `Give up ${fmtNum(lostN)} ${lostN === 1 ? 'file' : 'files'}`);
+    input.addEventListener('input', () => {
+      confirmBtn.disabled = input.value.trim() !== String(lostN);
+    });
+    const dlg = h('dialog', { id: 'ext-giveup-dialog', class: 'ext-giveup-dlg', 'aria-labelledby': 'ext-giveup-heading' },
+      h('h3', { id: 'ext-giveup-heading', text: `Give up ${fmtNum(lostN)} ${lostN === 1 ? 'file' : 'files'}?` }),
+      h('p', { class: 'muted', text: 'Nobody can open them any more. Their messages stay, and the files are marked "No longer available".' }),
+      backupN > 0 ? h('p', { class: 'muted', text: `${fmtNum(backupN)} more ${backupN === 1 ? 'file still has' : 'files still have'} a copy in the backups here. Lyra brings those back first.` }) : null,
+      h('p', { class: 'muted', text: 'If the storage might come back, choose Cancel and leave it offline.' }),
+      h('label', { class: 'ext-giveup-label', for: 'ext-giveup-input', text: `Type ${lostN} to confirm` }),
+      input,
+      errNode,
+      h('div', { class: 'ext-actions' },
+        confirmBtn,
+        h('button', { type: 'button', class: 'ghost ctl-face', onclick: () => dlg.close() }, 'Cancel')));
+    dlg.addEventListener('close', () => { dlg.remove(); if (EXT.giveUpDlg === dlg) EXT.giveUpDlg = null; });
+    document.body.append(dlg);
+    EXT.giveUpDlg = dlg;
+    dlg.showModal();
+    input.focus();
+  }
+
+  function extRenderSteps(steps) {
+    if (!steps || !steps.length) return null;
+    const shown = steps.filter((s) => s.status !== 'pending');
+    if (!shown.length) return null;
+    return h('ul', { id: 'ext-steps', class: 'ext-steps' }, ...shown.map((s) => {
+      const mark = s.status === 'done' ? '✓' : s.status === 'failed' ? '✕' : '…';
+      return h('li', { class: 'ext-step is-' + s.status },
+        h('span', { class: 'ext-step-mark', 'aria-hidden': 'true', text: mark }),
+        h('span', { text: s.label }),
+        s.detail && s.status === 'failed' ? h('span', { class: 'ext-step-detail', text: ' — ' + s.detail }) : null);
+    }));
+  }
+
+  function extRenderQuestion(test) {
+    const q = test?.question;
+    if (!q) return null;
+    let title = '', lines = [], acceptLabel = 'Continue';
+    let fp = null;
+    if (q.kind === 'private_network') {
+      title = 'This address is on a private network';
+      lines.push('Continue only if this is your own storage. Lyra will connect to it on a private network only. If the name ever points to a public address, Lyra stops and asks you.');
+      if (q.plain_http) lines.push('The password and files cross your network unencrypted.');
+      if (q.tailscale) lines.push('If this is a Tailscale address, Tailscale encrypts the connection.');
+      acceptLabel = 'Continue';
+    } else if (q.kind === 'certificate') {
+      title = q.changed ? 'The server shows a different certificate' : 'No known authority has signed this certificate';
+      lines.push('That is normal for a NAS at home. Compare the SHA-256 fingerprint with the one your NAS shows. Lyra will accept only this certificate.');
+      fp = h('pre', { class: 'ext-fp', text: q.fingerprint || q.sha256 });
+      acceptLabel = 'Trust this certificate';
+    } else if (q.kind === 'existing_folder') {
+      const n = q.count || 0;
+      title = `This folder already has ${fmtNum(n)} ${n === 1 ? 'file' : 'files'} that this server is missing`;
+      lines.push('They were stored by this server earlier, or by a copy of it. Use the folder only if no other Lyra server still works in it. Lyra then reads each file once, and it opens again as soon as it has been checked.');
+      acceptLabel = 'Use this folder';
+    } else if (q.kind === 'missing_files') {
+      title = `${fmtNum(q.missing)} of ${fmtNum(q.checked)} checked files are missing`;
+      lines.push('Continue only if you know why those files are gone from the storage.');
+      acceptLabel = 'Continue';
+    }
+    let pwInput = null;
+    if (q.need_password) {
+      pwInput = h('input', {
+        id: 'ext-q-pass', type: 'password', autocomplete: 'current-password',
+        placeholder: 'Enter password to confirm', 'aria-label': 'Password',
+      });
+    }
+    return h('div', { class: 'ext-question', role: 'status', 'aria-live': 'polite', tabindex: '-1' },
+      h('strong', { class: 'ext-q-title', text: title }),
+      ...lines.map((txt) => h('p', { class: 'ext-q-text', text: txt })),
+      fp,
+      pwInput,
+      h('div', { class: 'ext-actions' },
+        h('button', { type: 'button', class: 'primary ctl-face', disabled: EXT.busy,
+          onclick: () => extAnswerQuestion(true, pwInput ? pwInput.value : undefined) }, acceptLabel),
+        h('button', { type: 'button', class: 'ghost ctl-face', disabled: EXT.busy,
+          onclick: () => extAnswerQuestion(false) }, 'Cancel')));
+  }
+
+  function extUpdateEditMeta() {
+    const hint = $('ext-pass-hint');
+    const saveBtn = $('ext-save-btn');
+    if (!hint || !EXT.draft || !EXT.data?.store) return;
+    const ch = extBoundChanged(EXT.draft, EXT.data.store);
+    if (ch && !EXT.draft.password) {
+      hint.textContent = `You changed the ${ch}, so enter the password again.`;
+      hint.className = 'ext-field-hint is-warn';
+    } else {
+      hint.textContent = 'Encrypted on this server and never shown again.';
+      hint.className = 'ext-field-hint muted';
+    }
+    if (saveBtn) {
+      saveBtn.textContent = (!ch && !EXT.draft.password && !EXT.data.problem) ? 'Save' : 'Test and save';
+    }
+  }
+
+  function extRenderForm(box, data, opts) {
+    const store = data?.store;
+    const isEdit = !!store;
+    if (!EXT.draft) EXT.draft = extDraftFrom(data);
+    const d = EXT.draft;
+    const test = EXT.test;
+    const running = test && (test.state === 'running' || test.state === 'question');
+
+    const head = h('div', { class: 'ext-head' },
+      h('span', { class: 'ext-title', text: 'External storage' }),
+      isEdit ? extPill(data.status, store.mode) : null);
+    box.append(head);
+
+    // Panel 2 / Panel 12 focused question view when already past resolve step
+    if (test && test.state === 'question' && (test.question?.kind === 'certificate' || test.question?.kind === 'existing_folder')) {
+      box.append(extRenderSteps(test.steps), extRenderQuestion(test));
+      if (EXT.error) box.append(h('p', { class: 'error', role: 'alert', text: EXT.error }));
+      if (opts?.focusQuestion) box.querySelector('.ext-question')?.focus();
+      return;
+    }
+
+    const urlInput = h('input', {
+      id: 'ext-url', type: 'url', value: d.url, placeholder: 'https://nas.example/dav',
+      disabled: !!running, autocomplete: 'off',
+      oninput: (ev) => { d.url = ev.target.value; extUpdateEditMeta(); },
+    });
+    const userInput = h('input', {
+      id: 'ext-user', type: 'text', value: d.username, placeholder: 'lyra',
+      disabled: !!running, autocomplete: 'username',
+      oninput: (ev) => { d.username = ev.target.value; extUpdateEditMeta(); },
+    });
+    const passInput = h('input', {
+      id: 'ext-pass', type: 'password', value: d.password,
+      placeholder: isEdit ? 'Leave blank to keep saved password' : '',
+      disabled: !!running, autocomplete: 'new-password',
+      oninput: (ev) => { d.password = ev.target.value; extUpdateEditMeta(); },
+    });
+    const moveInput = h('input', {
+      id: 'ext-move-over', type: 'number', min: '0', step: '1', value: d.moveOverMb,
+      disabled: !!running,
+      oninput: (ev) => { d.moveOverMb = ev.target.value; },
+    });
+    const cacheInput = h('input', {
+      id: 'ext-cache', type: 'number', min: '0', step: '0.5', value: d.cacheGb,
+      disabled: !!running,
+      oninput: (ev) => { d.cacheGb = ev.target.value; },
+    });
+
+    const changed = extBoundChanged(d, store);
+    const passHint = h('div', {
+      id: 'ext-pass-hint',
+      class: 'ext-field-hint ' + (isEdit && changed && !d.password ? 'is-warn' : 'muted'),
+      text: isEdit && changed && !d.password
+        ? `You changed the ${changed}, so enter the password again.`
+        : 'Encrypted on this server and never shown again.',
+    });
+
+    const form = h('form', {
+      class: 'ext-form',
+      onsubmit: (ev) => { ev.preventDefault(); extStartTestOrPatch(); },
+    },
+      h('div', { class: 'ext-field' },
+        h('label', { for: 'ext-url', text: 'Address (WebDAV)' }),
+        urlInput,
+        h('div', { class: 'ext-field-hint muted', text: 'A NAS, OpenList or AList, Nextcloud, or any other WebDAV server.' })),
+      h('div', { class: 'ext-row2' },
+        h('div', { class: 'ext-field' }, h('label', { for: 'ext-user', text: 'User' }), userInput),
+        h('div', { class: 'ext-field' }, h('label', { for: 'ext-pass', text: 'Password' }), passInput, passHint)),
+      h('div', { class: 'ext-row2' },
+        h('div', { class: 'ext-field' },
+          h('label', { for: 'ext-move-over', text: 'Move files over' }),
+          h('div', { class: 'ext-unit-wrap' }, moveInput, h('span', { class: 'ext-unit muted', text: 'MB' }))),
+        h('div', { class: 'ext-field' },
+          h('label', { for: 'ext-cache', text: 'Read cache here' }),
+          h('div', { class: 'ext-unit-wrap' }, cacheInput, h('span', { class: 'ext-unit muted', text: 'GB' })))),
+      !running ? h('div', { class: 'ext-actions' },
+        h('button', { id: 'ext-save-btn', type: 'submit', class: 'primary ctl-face', disabled: EXT.busy },
+          isEdit && !changed && !d.password && !data.problem ? 'Save' : 'Test and save'),
+        isEdit ? h('button', { type: 'button', class: 'ghost ctl-face', onclick: () => {
+          EXT.editing = false; EXT.draft = null; EXT.test = null; EXT.error = ''; renderExternalStore();
+        } }, 'Cancel') : null) : null);
+
+    box.append(form);
+    if (test) box.append(extRenderSteps(test.steps));
+    if (test && test.state === 'question') {
+      box.append(extRenderQuestion(test));
+      if (opts?.focusQuestion) box.querySelector('.ext-question')?.focus();
+    }
+    if (EXT.error) box.append(h('p', { class: 'error', role: 'alert', text: EXT.error }));
+
+    // Panel 4 bottom: Going back controls
+    if (isEdit && !running) {
+      const storedCount = data.stats?.stored_files || 0;
+      const hasActive = storedCount > 0 || (data.stats?.waiting_files || 0) > 0;
+      const divider = h('div', { class: 'ext-foot' });
+      if (storedCount > 0) {
+        divider.append(
+          h('p', { class: 'muted ext-foot-note', text: 'To stop using external storage, bring the files back first.' }),
+          h('div', { class: 'ext-actions' },
+            h('button', { type: 'button', class: 'ghost ctl-face', disabled: EXT.busy,
+              onclick: () => extRunAction('return') }, 'Bring files back'),
+            h('button', { type: 'button', class: 'ext-danger-ghost ctl-face', disabled: EXT.busy,
+              onclick: () => extOpenGiveUpDialog() }, 'The storage is lost')));
+      } else {
+        divider.append(
+          h('p', { class: 'muted ext-foot-note', text: hasActive ? 'No files are stored only on external storage.' : 'Disconnect external storage from this server.' }),
+          h('div', { class: 'ext-actions' },
+            h('button', { type: 'button', class: 'ext-danger-ghost ctl-face', disabled: EXT.busy,
+              onclick: () => extRemoveConnection() }, 'Remove connection')));
+      }
+      if (EXT.roomError) divider.append(h('p', { class: 'error', role: 'alert', text: EXT.roomError }));
+      box.append(divider);
+    }
+  }
+
+  function extRenderResumeMissing() {
+    if (!EXT.resumeMissing) return null;
+    return h('div', { class: 'ext-question', role: 'status', tabindex: '-1' },
+      h('strong', { class: 'ext-q-title', text: `${fmtNum(EXT.resumeMissing.missing)} of ${fmtNum(EXT.resumeMissing.checked)} checked files are missing` }),
+      h('p', { class: 'ext-q-text', text: 'Resume only if you know why those files are gone from the storage.' }),
+      h('div', { class: 'ext-actions' },
+        h('button', { type: 'button', class: 'primary ctl-face', disabled: EXT.busy,
+          onclick: () => extRunAction('resume', { confirm_missing: true }) }, 'Resume anyway'),
+        h('button', { type: 'button', class: 'ghost ctl-face', onclick: () => { EXT.resumeMissing = null; renderExternalStore(); } }, 'Cancel')));
+  }
+
+  function renderExternalStore(opts) {
+    const sec = extEnsureSection();
+    if (!sec) return;
+    const isOwner = S.role === 'owner' && !isGuest() && !!S.board;
+    const wasUnavail = sec.dataset.govUnavailable === '1';
+    sec.dataset.govUnavailable = isOwner ? '' : '1';
+    if (!isOwner) {
+      sec.hidden = true;
+      extStopTimers();
+      if (!wasUnavail) syncGovNav();
+      return;
+    }
+    sec.hidden = false;
+    if (wasUnavail) syncGovNav();
+
+    const box = clear($('external-store-body'));
+    if (!EXT.data) {
+      if (EXT.error) box.append(h('p', { class: 'error', role: 'alert', text: EXT.error }));
+      else box.append(h('p', { class: 'muted', text: 'Loading external storage…' }));
+      if (!EXT.loading) extLoad();
+      return;
+    }
+
+    const data = EXT.data;
+    const st = data.store;
+    const stats = data.stats || {};
+    const worker = data.worker || {};
+
+    // Panel 3: Tested and saved summary
+    if (EXT.summaryTest && st) {
+      const t = EXT.summaryTest;
+      const upM = extMbit(t.speed_up_bps);
+      const downM = extMbit(t.speed_down_bps);
+      box.append(
+        h('div', { class: 'ext-head' },
+          h('span', { class: 'ext-title', text: 'External storage' }),
+          extPill(data.status, st.mode)),
+        extRenderSteps(t.steps),
+        h('p', { class: 'ext-summary-line', text: `Speed: ${upM} Mbit/s to the storage, ${downM} Mbit/s back. A video from there loads at up to ${downM} Mbit/s.` }),
+        t.recovered_count > 0 ? h('p', { class: 'ext-summary-line', text: `Recovered ${fmtNum(t.recovered_count)} existing ${t.recovered_count === 1 ? 'file' : 'files'} from this folder.` }) : null,
+        h('p', { class: 'muted ext-summary-note', text: `Files over ${extMbLabel(st.move_over_bytes)} start moving now, and each one stays here for another day. Once older backups expire, ${st.host} has the only copy, so back it up too.` }),
+        h('div', { class: 'ext-actions' },
+          h('button', { type: 'button', class: 'primary ctl-face', onclick: () => { EXT.summaryTest = null; renderExternalStore(); } }, 'Done'),
+          h('button', { type: 'button', class: 'ghost ctl-face', onclick: () => extRunAction('pause') }, 'Pause')));
+      return;
+    }
+
+    // Panel 1 (unconfigured) or Panel 4 (editing)
+    if (!data.configured || EXT.editing) {
+      extRenderForm(box, data, opts);
+      if (EXT.notice) box.append(h('p', { class: 'muted ext-notice', role: 'status', text: EXT.notice }));
+      return;
+    }
+
+    // Panel 6: Needs you (stopped on purpose)
+    if (data.status === 'needs_you') {
+      const [msg, btnLabel, act] = extProblemCopy(data.problem, st.host);
+      box.append(
+        h('div', { class: 'ext-head' },
+          h('span', { class: 'ext-title', text: 'External storage' }),
+          extPill('needs_you'),
+          h('div', { class: 'ext-head-acts' },
+            h('button', { type: 'button', class: 'primary ctl-face', disabled: EXT.busy,
+              onclick: () => {
+                if (act === 'resume') extRunAction('resume');
+                else { EXT.editing = true; EXT.draft = extDraftFrom(data); renderExternalStore(); if (act === 'edit-pass') $('ext-pass')?.focus(); }
+              } }, btnLabel))),
+        h('p', { class: 'ext-problem-text', text: msg }),
+        extRenderResumeMissing());
+      if (EXT.error) box.append(h('p', { class: 'error', role: 'alert', text: EXT.error }));
+      if (EXT.resumeMissing && opts?.focusQuestion) box.querySelector('.ext-question')?.focus();
+      return;
+    }
+
+    // Panel 7: Bringing files back
+    if (data.status === 'returning') {
+      const doneN = worker.files_done || 0;
+      const totalN = worker.files_total || Math.max(doneN + (stats.stored_files || 0), stats.stored_files || 0);
+      const totalB = worker.bytes_total || Math.max((worker.bytes_done || 0) + (stats.stored_bytes || 0), stats.stored_bytes || 1);
+      const doneB = Math.min(totalB, (worker.bytes_done || 0) + (worker.current_done_bytes || 0));
+      const pctW = Math.max(4, Math.min(100, Math.round(100 * doneB / Math.max(1, totalB))));
+      const bar = h('div', { class: 'ext-progress' }, h('span', { style: `width:${pctW}%` }));
+      box.append(
+        h('div', { class: 'ext-head' },
+          h('span', { class: 'ext-title', text: 'External storage' }),
+          extPill('returning'),
+          h('div', { class: 'ext-head-acts' },
+            h('button', { type: 'button', class: 'ghost ctl-face', disabled: EXT.busy,
+              onclick: () => extRunAction('stop-return') }, 'Stop'))),
+        bar,
+        h('p', { class: 'muted ext-sub', text: `${fmtNum(doneN)} of ${fmtNum(totalN)} files, ${fmtBytes(doneB)} of ${fmtBytes(totalB)}. A file leaves the storage only after its copy here has been checked.` }));
+      if (EXT.error) box.append(h('p', { class: 'error', role: 'alert', text: EXT.error }));
+      return;
+    }
+
+    // Panel 11: Restored from a backup (mode === 'restored')
+    if (st.mode === 'restored') {
+      box.append(
+        h('div', { class: 'ext-head' },
+          h('span', { class: 'ext-title', text: 'External storage' }),
+          extPill('paused', 'restored')),
+        extRenderResumeMissing()
+        || h('div', { class: 'ext-question', role: 'status' },
+          h('strong', { class: 'ext-q-title', text: 'This server was restored from a backup' }),
+          h('p', { class: 'ext-q-text', text: `Files on ${st.host} can be opened. Lyra doesn't move or delete anything there yet. Resume only after the old server is switched off, or both would work in the same folder.` }),
+          h('div', { class: 'ext-actions' },
+            h('button', { type: 'button', class: 'primary ctl-face', disabled: EXT.busy,
+              onclick: () => extRunAction('resume') }, 'Resume'),
+            h('button', { type: 'button', class: 'ghost ctl-face', disabled: EXT.busy,
+              onclick: () => extRunAction('pause') }, 'Not now'))));
+      if (EXT.error) box.append(h('p', { class: 'error', role: 'alert', text: EXT.error }));
+      if (opts?.focusQuestion) box.querySelector('.ext-question')?.focus();
+      return;
+    }
+
+    // Panel 10: Offline (Lyra carries on by itself)
+    if (data.status === 'offline') {
+      const reason = data.offline_reason;
+      const is429 = reason === 'rate_limited';
+      let msg;
+      if (reason === 'marker_missing') {
+        msg = `${st.host} answers, but Lyra's folder isn't there. Is a disk not mounted? Nothing is written or deleted until it is back. Lyra checks every minute and then carries on by itself.`;
+      } else if (is429) {
+        msg = `${st.host} is refusing sign-ins for a few minutes. Lyra tries again at ${extClockHHMM(data.retry_at)}. Trying earlier would make it take longer.`;
+      } else if (reason === 'auth_retry') {
+        msg = `${st.host} refused the password. Lyra tries once more at ${extClockHHMM(data.retry_at)} before stopping.`;
+      } else {
+        msg = `Can't reach ${st.host} right now. Lyra checks every minute and carries on when it is back.`;
+      }
+      box.append(
+        h('div', { class: 'ext-head' },
+          h('span', { class: 'ext-title', text: 'External storage' }),
+          extPill('offline'),
+          h('div', { class: 'ext-head-acts' },
+            !is429 ? h('button', { type: 'button', class: 'ghost ctl-face', disabled: EXT.busy,
+              onclick: () => extRunAction('retry') }, 'Try now') : null,
+            h('button', { type: 'button', class: 'ghost ctl-face', onclick: () => {
+              EXT.editing = true; EXT.draft = extDraftFrom(data); renderExternalStore();
+            } }, 'Edit'))),
+        h('p', { class: 'muted ext-sub', text: msg }));
+      if (EXT.error) box.append(h('p', { class: 'error', role: 'alert', text: EXT.error }));
+      return;
+    }
+
+    // Panel 5: Connected (or Paused)
+    const isPaused = data.status === 'paused';
+    const tile = (label, val, sub) => h('div', { class: 'ext-stat' },
+      h('dt', { text: label }),
+      h('dd', {}, h('span', { class: 'ext-stat-val', text: val }), sub ? h('span', { class: 'ext-stat-sub', text: sub }) : null));
+    box.append(
+      h('div', { class: 'ext-head' },
+        h('span', { class: 'ext-title', text: 'External storage' }),
+        extPill(data.status, st.mode),
+        h('div', { class: 'ext-head-acts' },
+          isPaused
+            ? h('button', { type: 'button', class: 'primary ctl-face', disabled: EXT.busy, onclick: () => extRunAction('resume') }, 'Resume')
+            : h('button', { type: 'button', class: 'ghost ctl-face', disabled: EXT.busy, onclick: () => extRunAction('pause') }, 'Pause'),
+          h('button', { type: 'button', class: 'ghost ctl-face', onclick: () => {
+            EXT.editing = true; EXT.draft = extDraftFrom(data); renderExternalStore();
+          } }, 'Edit'))),
+      h('p', { class: 'muted ext-sub', text: isPaused
+        ? `${st.host}, paused. Files already stored there can still be opened.`
+        : `${st.host}, checked ${extAgo(data.last_checked_at)}. New files over ${extMbLabel(st.move_over_bytes)} move there after they are sent.` }));
+
+    if (!isPaused && (worker.activity === 'moving' || (stats.waiting_files || 0) > 0)) {
+      const doneB = worker.current_done_bytes || 0;
+      const totB = worker.current_total_bytes || stats.waiting_bytes || 1;
+      const pctW = Math.max(4, Math.min(100, Math.round(100 * doneB / Math.max(1, totB))));
+      box.append(
+        h('div', { class: 'ext-progress' }, h('span', { style: `width:${pctW}%` })),
+        h('p', { class: 'muted ext-sub', text: `Moving 1 of ${fmtNum(Math.max(1, stats.waiting_files || 1))} ${stats.waiting_files === 1 ? 'file' : 'files'}, ${fmtBytes(doneB)} of ${fmtBytes(totB)}` }));
+    }
+
+    box.append(h('dl', { class: 'ext-stats' },
+      tile('Stored there', fmtBytes(stats.stored_bytes || 0), `${fmtNum(stats.stored_files || 0)} ${stats.stored_files === 1 ? 'file' : 'files'}`),
+      tile('Waiting to move', fmtBytes(stats.waiting_bytes || 0), `${fmtNum(stats.waiting_files || 0)} ${stats.waiting_files === 1 ? 'file' : 'files'}`),
+      tile('Read cache here', fmtBytes(stats.cache_bytes || 0), `of ${fmtBytes(stats.cache_limit_bytes || 0)}`),
+      tile('Leaves this server later', fmtBytes(stats.leaves_later_bytes || 0), 'when older backups expire')));
+
+    if (stats.damaged_files > 0) {
+      box.append(h('p', { class: 'ext-problem-text', text: `${fmtNum(stats.damaged_files)} ${stats.damaged_files === 1 ? 'file failed' : 'files failed'} the read-back check on ${st.host}.` }));
+    }
+    if (EXT.resumeMissing) {
+      box.append(extRenderResumeMissing());
+      if (opts?.focusQuestion) box.querySelector('.ext-question')?.focus();
+    }
+    if (EXT.roomError) box.append(h('p', { class: 'error', role: 'alert', text: EXT.roomError }));
+    if (EXT.error) box.append(h('p', { class: 'error', role: 'alert', text: EXT.error }));
+    if (EXT.notice) box.append(h('p', { class: 'muted ext-notice', role: 'status', text: EXT.notice }));
+  }
+
   function renderBody(storage) {
     const hooksSec = $('manage-hooks').closest('section');
     const hooksAvail = B.canManageHooks(S.me?.role);
@@ -2378,6 +3171,7 @@
     renderSenators();
     renderSenateOrgMemory();
     renderRoles();
+    renderExternalStore();
     syncGovNav();
     renderControl();
     renderAdmin();
@@ -2386,6 +3180,12 @@
 
   function resetSession() {
     cleanupSeq++;
+    extStopTimers();
+    if (EXT.giveUpDlg) { EXT.giveUpDlg.close(); EXT.giveUpDlg = null; }
+    EXT.data = null; EXT.loading = false; EXT.editing = false; EXT.summaryTest = null;
+    EXT.test = null; EXT.draft = null; EXT.error = ''; EXT.roomError = ''; EXT.resumeMissing = null; EXT.notice = '';
+    EXT.busy = false; EXT.lastQKey = '';
+    $('external-store-section')?.remove();
     root.LyraSpend?.reset();
     shownStorage = null;
     SB.page = 1;

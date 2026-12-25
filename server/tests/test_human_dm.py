@@ -559,7 +559,7 @@ class HumanDmAndMentionsTests(ServerCase):
 
   def test_v22_to_v23_migration_and_restart_persistence(self):
     self.assertIn('message_mentions', backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 70)
+    self.assertEqual(SCHEMA_VERSION, 71)
 
     data_dir = Path(tmpdir())
     try:

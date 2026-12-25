@@ -767,3 +767,86 @@ button.senate-count:hover, .senate-count[aria-expanded="true"] { box-shadow: 0 0
   #senator-form .primary { position: relative; }
   #senator-form .primary::after { content: ''; position: absolute; inset: calc(50% - 22px) 0; }
 }
+
+/* Task #465 step 2: Senate External storage panel (lazy inside senate.css, 0 B cold). */
+.ext-sr-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); margin: 0; }
+.ext-body { display: grid; gap: .75rem; min-width: 0; }
+.ext-head { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .6rem; min-width: 0; }
+.ext-title { font-size: 1rem; font-weight: 650; line-height: 1.3; }
+.ext-head-acts { margin-left: auto; display: flex; flex-wrap: wrap; gap: .4rem; }
+.ext-pill-info { background: var(--info-wash); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+.ext-sub { margin: 0; font-size: .84rem; line-height: 1.45; }
+.ext-problem-text { margin: 0; font-size: .84rem; line-height: 1.45; color: var(--bad); }
+.ext-notice { margin: 0; font-size: .82rem; }
+.ext-summary-line { margin: 0; font-size: .84rem; line-height: 1.45; }
+.ext-summary-note { margin: 0; font-size: .82rem; line-height: 1.45; }
+
+.ext-form { display: grid; gap: .7rem; min-width: 0; }
+.ext-row2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem .85rem; }
+.ext-field { display: grid; gap: .25rem; min-width: 0; align-content: start; }
+.ext-field label { font-size: .8rem; font-weight: 550; color: var(--text); }
+.ext-field input { width: 100%; min-width: 0; }
+.ext-field-hint { font-size: .76rem; line-height: 1.35; }
+.ext-field-hint.is-warn { color: var(--warn); }
+.ext-unit-wrap { display: flex; align-items: center; gap: .45rem; }
+.ext-unit-wrap input { flex: 1 1 auto; }
+.ext-unit { flex: none; font-size: .8rem; }
+
+.ext-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.ext-danger-ghost { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); background: transparent; }
+.ext-danger-ghost:hover { background: var(--bad-wash); }
+
+.ext-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: .28rem; font-size: .82rem; }
+.ext-step { display: flex; align-items: baseline; gap: .45rem; line-height: 1.35; }
+.ext-step.is-done .ext-step-mark { color: var(--ok); font-weight: 700; }
+.ext-step.is-failed .ext-step-mark, .ext-step.is-failed .ext-step-detail { color: var(--bad); }
+.ext-step.is-running .ext-step-mark { color: var(--accent); }
+
+.ext-question { display: grid; gap: .45rem; padding: .8rem .9rem; border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line)); background: var(--info-wash); }
+.ext-question:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
+.ext-q-title { font-size: .88rem; font-weight: 650; }
+.ext-q-text { margin: 0; font-size: .82rem; line-height: 1.45; }
+.ext-fp { margin: .1rem 0; padding: .55rem .7rem; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--card); font-family: var(--font-mono); font-size: .78rem; line-height: 1.5;
+  overflow-x: auto; white-space: pre; }
+
+.ext-progress { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.ext-progress > span { display: block; height: 100%; border-radius: 3px; background: var(--accent); }
+
+.ext-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .55rem; margin: 0; }
+.ext-stat { border: 1px solid var(--line); border-radius: 10px; padding: .55rem .65rem; background: var(--bg);
+  display: grid; gap: .12rem; align-content: start; min-width: 0; }
+.ext-stat dt { font-size: .74rem; color: var(--muted); }
+.ext-stat dd { margin: 0; display: grid; gap: .1rem; }
+.ext-stat-val { font-size: .95rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.ext-stat-sub { font-size: .74rem; color: var(--muted); line-height: 1.3; }
+
+.ext-foot { display: grid; gap: .5rem; padding-top: .75rem; border-top: 1px solid var(--line); }
+.ext-foot-note { margin: 0; font-size: .8rem; }
+
+/* Panel 8 dialog: disabled Give-Up button uses grey on flat fill (>= 5.4:1 light, >= 6.7:1 dark) and turns red only when exact count matches. */
+.ext-giveup-dlg { width: min(460px, calc(100vw - 2rem)); padding: 1.15rem 1.25rem; border: 1px solid var(--line);
+  border-radius: 14px; background: var(--card); color: var(--text); box-shadow: var(--shadow-float); }
+.ext-giveup-dlg::backdrop { background: rgb(0 0 0 / .45); }
+.ext-giveup-dlg h3 { margin: 0 0 .55rem; font-size: 1.05rem; font-weight: 650; }
+.ext-giveup-dlg p { margin: 0 0 .5rem; font-size: .84rem; line-height: 1.45; }
+.ext-giveup-label { display: block; margin: .65rem 0 .3rem; font-size: .8rem; font-weight: 600; }
+.ext-giveup-dlg input { width: 100%; margin-bottom: .75rem; }
+#ext-giveup-dialog .ext-giveup-btn {
+  --ctl-bg: var(--bad); --ctl-bd: var(--bad); background: var(--bad); border-color: var(--bad); color: #fff; font-weight: 600;
+}
+#ext-giveup-dialog .ext-giveup-btn:disabled {
+  opacity: 1; cursor: not-allowed;
+  --ctl-bg: light-dark(#e5e7eb, #2b2d33);
+  --ctl-bd: light-dark(#d1d5db, #3c4049);
+  background: light-dark(#e5e7eb, #2b2d33);
+  border-color: light-dark(#d1d5db, #3c4049);
+  color: light-dark(#4b5563, #b6bcc6);
+}
+
+@media (max-width: 639px) {
+  .ext-row2 { grid-template-columns: minmax(0, 1fr); }
+  .ext-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ext-field input, .ext-giveup-dlg input { min-height: 44px; font-size: 16px; }
+}

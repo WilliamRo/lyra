@@ -1119,13 +1119,17 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
       code = load_script('downgrade_v69').main([str(a) for a in args])
     return code, out.getvalue(), err.getvalue()
 
+  def _to_v70(self, path):
+    with redirect_stdout(io.StringIO()):
+      self.assertEqual(load_script('downgrade_v70').main([str(path), '--yes']), 0)
+
   @staticmethod
   def shape(conn):
     return {(*r[:3], ''.join((r[3] or '').split())) for r in conn.execute(
       "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
 
   def test_schema_v70_backup_downgrade_v69_and_prune(self):
-    self.assertEqual(SCHEMA_VERSION, 70)
+    self.assertEqual(SCHEMA_VERSION, 71)
     self.assertIn('agent_wakeups', backup.TABLES)
     self.assertIn('agent_wakeup_audit', backup.TABLES)
     script = ROOT / 'scripts' / 'downgrade_v69.py'
@@ -1162,6 +1166,7 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
         current = self.shape(db.conn)
       down = None
       for _ in range(2):
+        self._to_v70(empty)
         code, out, _ = self.script(empty, '--dry-run')
         self.assertEqual((code, 'open wakeups: 0' in out, 'Dry run' in out), (0, True, True))
         self.assertEqual(self.script(empty, '--yes')[0], 0)
@@ -1177,8 +1182,8 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
           down = self.shape(raw)
         self.assertEqual(self.script(empty, '--yes')[0], 2)  # already v69
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (70, 70, current))
-          db._migrate_v70()  # idempotent
+          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (71, 71, current))
+          db._migrate_v70(), db._migrate_v71()  # idempotent
           self.assertEqual(self.shape(db.conn), current)
       with closing(Database(fixture)):
         pass
@@ -1188,6 +1193,7 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
 
       # Populated DB with open wakeup: refuses without --force --export; succeeds with both & 0600 export!
       export = tmp / 'wakeups.json'
+      self._to_v70(copy)
       raw_bytes = copy.read_bytes()
       for args in (('--yes',), ('--yes', '--force'), ('--yes', '--export', export)):
         self.assertEqual(self.script(copy, *args)[0], 2)
@@ -1203,11 +1209,12 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
       with closing(sqlite3.connect(copy)) as raw:
         self.assertIsNotNone(raw.execute('SELECT id FROM messages WHERE id=?', (fired_mid,)).fetchone())
       # Never overwrites existing export file.
+      self._to_v70(snap)
       self.assertEqual(self.script(snap, '--yes', '--force', '--export', export)[0], 2)
-      # Re-upgrade cleanly to v70.
+      # Re-upgrade cleanly to v71.
       with closing(Database(copy)) as db:
         self.assertEqual((db._version(), self.shape(db.conn), db.one('SELECT COUNT(*) FROM agent_wakeups')[0]),
-                         (70, current, 0))
+                         (71, current, 0))
         self.assertEqual((db.all('PRAGMA foreign_key_check'), db.one('PRAGMA integrity_check')[0]), ([], 'ok'))
 
     # 30-day pruning deletes old terminal wakeups while preserving armed wakeups and audit rows.

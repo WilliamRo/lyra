@@ -3,7 +3,23 @@ from contextlib import closing
 import sqlite3
 
 
+def as_v70(path):
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '71':
+      raise AssertionError('fixture must be schema 71')
+    if c.execute('SELECT 1 FROM external_store UNION ALL SELECT 1 FROM remote_files UNION ALL SELECT 1 FROM store_deletes LIMIT 1').fetchone():
+      raise AssertionError('unexpected v71 external store rows')
+    c.execute('BEGIN')
+    c.execute('DROP INDEX IF EXISTS ix_remote_files_state')
+    c.execute('DROP TABLE store_deletes')
+    c.execute('DROP TABLE remote_files')
+    c.execute('DROP TABLE external_store')
+    c.execute("UPDATE meta SET value='70' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=70')
+
+
 def as_v69(path):
+  as_v70(path)
   with closing(sqlite3.connect(path)) as c, c:
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '70':
       raise AssertionError('fixture must be schema 70')

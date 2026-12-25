@@ -218,7 +218,7 @@ class SkillMigrationTests(SkillCase):
     for i in range(2):
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 70)
+        self.assertEqual(db._version(), 71)
         db._migrate_v42()
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.one('PRAGMA integrity_check')[0], 'ok')

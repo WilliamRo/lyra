@@ -2066,3 +2066,48 @@ CREATE TABLE IF NOT EXISTS agent_wakeup_audit (
 CREATE INDEX IF NOT EXISTS ix_agent_wakeup_audit_created
   ON agent_wakeup_audit(created_at DESC, id DESC);
 -- Agent wakeups v70 end
+
+-- External store v71 begin
+-- Task #465 step 2: optional WebDAV external storage for large message attachments. Switched off until configured.
+CREATE TABLE IF NOT EXISTS external_store (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  scheme TEXT NOT NULL CHECK (scheme IN ('http', 'https')),
+  host TEXT NOT NULL,
+  port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+  path TEXT NOT NULL CHECK (path LIKE '/%' AND path LIKE '%/'),
+  username TEXT NOT NULL,
+  password_sealed TEXT NOT NULL,
+  network TEXT NOT NULL CHECK (network IN ('public', 'private', 'loopback')),
+  address TEXT NOT NULL DEFAULT '',
+  cert_sha256 TEXT NOT NULL DEFAULT '',
+  folder_id TEXT NOT NULL,
+  writer TEXT NOT NULL,
+  move_over_bytes INTEGER NOT NULL CHECK (move_over_bytes >= 0),
+  cache_bytes INTEGER NOT NULL CHECK (cache_bytes >= 0),
+  mode TEXT NOT NULL DEFAULT 'on' CHECK (mode IN ('on', 'paused', 'restored', 'returning')),
+  problem TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS remote_files (
+  sha256 TEXT PRIMARY KEY CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+  size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+  part_bytes INTEGER NOT NULL CHECK (part_bytes > 0),
+  parts_done INTEGER NOT NULL DEFAULT 0 CHECK (parts_done >= 0),
+  block_hashes BLOB NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('copying', 'checked', 'moved', 'lost')),
+  checked_at REAL,
+  moved_at REAL,
+  read_back_at REAL,
+  damaged_at REAL
+);
+CREATE INDEX IF NOT EXISTS ix_remote_files_state ON remote_files(state);
+
+CREATE TABLE IF NOT EXISTS store_deletes (
+  object_name TEXT PRIMARY KEY,
+  size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+  queued_at REAL NOT NULL,
+  tries INTEGER NOT NULL DEFAULT 0 CHECK (tries >= 0)
+);
+-- External store v71 end

@@ -1065,9 +1065,58 @@ def h_roster_order(ctx):
   return ctx.app.set_roster_order(ctx.body())
 
 
+def _require_owner(ctx):
+  if not ctx.principal or ctx.principal['kind'] != 'owner':
+    raise ApiError(403, 'owner_only', 'owner access required')
+
+
+@route('GET', r'/api/v1/admin/external-store', ADMIN_API)
+def h_ext_store_get(ctx):
+  _require_owner(ctx)
+  return ctx.app.external_store_view()
+
+
+@route('POST', r'/api/v1/admin/external-store/test', ADMIN_API)
+def h_ext_store_test_start(ctx):
+  _require_owner(ctx)
+  ctx.response_status = 202
+  return ctx.app.start_external_store_test(ctx.body())
+
+
+@route('GET', r'/api/v1/admin/external-store/test/([0-9a-f]{32})', ADMIN_API)
+def h_ext_store_test_get(ctx, tid):
+  _require_owner(ctx)
+  return ctx.app.get_external_store_test(tid)
+
+
+@route('POST', r'/api/v1/admin/external-store/test/([0-9a-f]{32})', ADMIN_API)
+def h_ext_store_test_answer(ctx, tid):
+  _require_owner(ctx)
+  return ctx.app.answer_external_store_test(tid, ctx.body())
+
+
+@route('PATCH', r'/api/v1/admin/external-store', ADMIN_API)
+def h_ext_store_patch(ctx):
+  _require_owner(ctx)
+  return ctx.app.patch_external_store(ctx.body())
+
+
+@route('POST', r'/api/v1/admin/external-store/(pause|resume|retry|return|stop-return|give-up)', ADMIN_API)
+def h_ext_store_action(ctx, action):
+  _require_owner(ctx)
+  return ctx.app.external_store_action(action, ctx.body() if ctx.h.headers.get('Content-Length') not in (None, '0') else {})
+
+
+@route('DELETE', r'/api/v1/admin/external-store', ADMIN_API)
+def h_ext_store_delete(ctx):
+  _require_owner(ctx)
+  return ctx.app.delete_external_store()
+
+
 @route('GET', r'/api/v1/admin/storage', ADMIN)
 def h_storage(ctx):
-  return {'storage': ctx.app.storage_view()}
+  is_owner = bool(ctx.principal and ctx.principal['kind'] == 'owner')
+  return {'storage': ctx.app.storage_view(include_external=is_owner)}
 
 
 @route('POST', r'/api/v1/admin/cleanup', ADMIN)
@@ -1834,6 +1883,8 @@ def _send_large_file(ctx, row, name, scope):
            'Vary': 'Cookie, Authorization', 'Accept-Ranges': 'bytes', 'ETag': etag, 'X-Accel-Buffering': 'no'}
   cache = 'private, no-cache' if owner else 'private, no-store'
   if owner and etag_matches(h.headers.get('If-None-Match'), etag):
+    if not (ctx.app.settings.attachments_path / row['storage_relpath']).is_file():
+      ctx.app.check_external_availability(row, pid=ctx.principal['id'])
     h._headers(304, row['mime_type'], None, extra, cache=cache)
     return
   if_range = h.headers.get('If-Range')
@@ -1846,7 +1897,18 @@ def _send_large_file(ctx, row, name, scope):
     try:
       f = open(ctx.app.settings.attachments_path / row['storage_relpath'], 'rb')
     except FileNotFoundError:
-      raise ApiError(410, 'attachment_gone', 'No longer available') from None
+      def _send_headers():
+        if part:
+          extra['Content-Range'] = f'bytes {first}-{last}/{size}'
+        h._headers(206 if part else 200, row['mime_type'], last - first + 1, extra, cache=cache)
+
+      ctx.app.stream_external_file(
+        ctx, row, first, last,
+        on_first_ready=_send_headers,
+        recheck_fn=lambda: _recheck_download(ctx, row, scope),
+        recheck_sec=STREAM_RECHECK_SEC,
+      )
+      return
     with f:
       if part:
         extra['Content-Range'] = f'bytes {first}-{last}/{size}'
@@ -1911,6 +1973,8 @@ def _send_image(ctx, aid):
       raise ApiError(403, 'attachment_forbidden')
     _finish_agent_read(ctx, scope, 'read_attachment', attachment=row)
   if metadata_only:
+    if is_large_row(row):
+      ctx.app.check_external_availability(row, pid=ctx.principal['id'])
     return {'available': True}
   name = thumbnail_filename(row['filename']) if is_webp else row['filename']
   mime = 'image/webp' if is_webp else row['mime_type']

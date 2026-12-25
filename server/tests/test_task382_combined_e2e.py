@@ -685,7 +685,7 @@ class Task382CombinedE2ETests(unittest.TestCase):
     self._assert_clean_page(c)
 
   def test_migration_backup_and_downgrade_roundtrip_with_real_widget_only_images(self):
-    self.assertEqual(SCHEMA_VERSION, 70)
+    self.assertEqual(SCHEMA_VERSION, 71)
     att_wo = self._upload_png(self.home.agents['dario'], IMG_A, 'backup_widget_only.png', cid=self.conv)
     wmsg = self.home.agents['dario'].call('POST', f'/api/v1/conversations/{self.conv}/widgets', {
       'html': COMBINED_WIDGET_HTML, 'mode': 'static', 'title': 'Backup Media',
@@ -703,7 +703,7 @@ class Task382CombinedE2ETests(unittest.TestCase):
         pass
       as_v55(v55_db)
       with closing(Database(v55_db)) as upgraded:
-        self.assertEqual(upgraded._version(), 70)
+        self.assertEqual(upgraded._version(), 71)
         self.assertEqual(upgraded.all('PRAGMA foreign_key_check'), [])
 
       # (b) Real backup + restore preserves widget_attachments rows and widget-only PNG bytes on disk.
@@ -716,6 +716,7 @@ class Task382CombinedE2ETests(unittest.TestCase):
       self.assertEqual((copy.parent / 'attachments' / rel).read_bytes(), IMG_A)
 
       # (c) Step down v57 -> v56, then downgrade_v55.py: --dry-run, refused without --force, --yes --force --export (0600).
+      self.assertEqual(load_script('downgrade_v70').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v69').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v68').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v67').main([str(copy), '--yes']), 0)
@@ -750,8 +751,8 @@ class Task382CombinedE2ETests(unittest.TestCase):
 
       # (d) Re-upgrade v55 -> v57 cleanly.
       with closing(Database(copy)) as reopened:
-        self.assertEqual(reopened._version(), 70)
-        self.assertEqual(reopened.one('PRAGMA user_version')[0], 70)
+        self.assertEqual(reopened._version(), 71)
+        self.assertEqual(reopened.one('PRAGMA user_version')[0], 71)
         self.assertEqual(reopened.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(reopened.one('PRAGMA integrity_check')[0], 'ok')
 

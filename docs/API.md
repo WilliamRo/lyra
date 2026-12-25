@@ -192,6 +192,24 @@ The defaults are 10 MiB per image, eight per message, and 24 hours before an unu
 - **Types:** MP4, MOV, WebM, common audio formats and PDF keep their own type when the name and the first bytes agree. Everything else is `application/octet-stream` and is only ever downloaded.
 - **Downloads:** `GET /api/v1/attachments/{id}` streams the file and accepts one `Range` (`206`). A request for several ranges gets the whole file (`200`). Access is checked again every 30 seconds during a download. A person can have 8 open downloads (`429 too_many_downloads`).
 
+### External storage over WebDAV (Task #465, schema 71)
+
+One optional WebDAV storage per Lyra server, switched off until the Owner tests and saves a connection in Senate. Every route below is Owner-only (`ADMIN_API` + `kind='owner'`; Consuls, agents and Guests get `403`). Passwords are never returned by any endpoint.
+
+| Method and path | Request | Result |
+| --- | --- | --- |
+| `GET /admin/external-store` | none | Status (`off`, `connected`, `offline`, `needs_you`, `paused`, `returning`), saved settings (`password_saved` only), counts, worker progress, active test and Owner-only test log. |
+| `POST /admin/external-store/test` | JSON `url`, `username`, `password` (optional when editing unchanged connection), `move_over_bytes`, `cache_bytes` | `202 {"test_id", "test"}`. Starts the 6-step background test (resolve, TLS, auth/marker, full-part roundtrip, middle Range `206`, cleanup) and saves atomically if all 6 pass. Rate-limited to 10/hour, 1 at a time. |
+| `GET /admin/external-store/test/{id}` | none | Current test steps, status, measured speeds, and any pending confirmation question (`private_network`, `certificate`, `existing_folder`, `missing_files`). |
+| `POST /admin/external-store/test/{id}` | JSON `accept` (bool), optional `password` | Answers the pending test question or cancels the test. |
+| `PATCH /admin/external-store` | JSON `move_over_bytes` and/or `cache_bytes` | Updates limits without re-running the test and trims the local block cache. |
+| `POST /admin/external-store/{action}` | `pause`, `resume`, `retry`, `return`, `stop-return`, or `give-up` (`{"confirm_count": N}`) | Controls moving, bringing files back (`507 storage_full` when 2x free space is unavailable), or marking unreachable files as `lost` after recovering local/backup/cache copies first. |
+| `DELETE /admin/external-store` | none | Removes the connection once no non-`lost` files remain; returns remaining `objects_to_delete` referenced by older backups and empties `store_deletes`. |
+
+- **Download errors (identical for Owner, Guests and agents; never mention storage, host or path):** `503 attachment_unavailable` (offline, rate-limited, needs Owner, or no storage connection slot), `502 attachment_damaged` (`cause: "damaged" | "missing"` when block checksum fails twice or object returns 404/403 while marker is present), `410 attachment_gone` (given up or missing). Message views add `away: true` on files not locally present when storage is known to be down; cards poll `GET /api/v1/attachments/{id}?metadata=1` every 30 s while on screen.
+- **Storage view:** `GET /api/v1/admin/storage` adds `cache_bytes` (counted in `total_bytes`) and includes an `external` summary for the Owner only.
+- **Downgrade:** `scripts/downgrade_v70.py` restores backup-backed files first, refuses with `"Bring the files back first"` while active remote rows remain (unless `--force --export FILE`), requires only `--export FILE` when only `store_deletes` remain, and clears `<data>/cache/external`.
+
 ## 5. Delivery (bearer)
 
 | Method and path | Body | Result |

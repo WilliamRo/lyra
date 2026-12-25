@@ -15,6 +15,7 @@
   const TRIES = 7;                                     // 1 + 2 + 4 + 8 + 15 + 15 s apart, then the person decides
   const STALL_MS = 60000;                              // a part that stops moving is sent again
   const REST_MS = 20000;                               // how long a paused player may keep its connection
+  let CARD_POLL_MS = 30000;                            // Spec 5: failed cards poll ?metadata=1 every 30 s while on screen
 
   Object.assign(ICONS, {
     video: 'M3.5 6.5h11.5v11h-11.5zM15 10.8l5.5-3.3v9l-5.5-3.3',
@@ -46,6 +47,216 @@
     return plainExt(ext) ? ext : media(f) || (f.mime_type === 'application/pdf' ? 'pdf' : KINDS[ext] || 'txt');
   }
 
+  // --- Task #465 step 2: failed / offline external file cards (Panel 9) & 30 s visible-card auto-recovery ----------
+
+  const cardFaults = new Map();                        // attachment id -> 'offline' | 'damaged' | 'missing' | 'gone'
+  const cardPolls = new Map();                         // attachment id -> { chip, f, visible, timer }
+  let cardObserver = null;
+  let faultsAbortBound = false;
+
+  function ensureFaultsSessionCleanup() {
+    if (faultsAbortBound || !S.session?.signal) return;
+    faultsAbortBound = true;
+    S.session.signal.addEventListener('abort', () => {
+      faultsAbortBound = false;
+      for (const p of cardPolls.values()) clearInterval(p.timer);
+      cardPolls.clear();
+      cardFaults.clear();
+      if (cardObserver) { cardObserver.disconnect(); cardObserver = null; }
+    }, { once: true });
+  }
+
+  function metaUrl(id) {
+    const base = attachmentUrl(id);
+    return base + (base.includes('?') ? '&' : '?') + 'metadata=1';
+  }
+
+  function isOwnerBoard() {
+    return S.role === 'owner' && !isGuest();
+  }
+
+  function faultLabel(kind) {
+    const owner = isOwnerBoard();
+    if (kind === 'offline') return owner ? 'External storage offline' : 'Temporarily unavailable';
+    if (kind === 'missing') return owner ? 'Missing on the external storage' : "Can't be opened";
+    if (kind === 'damaged') return owner ? 'Damaged on the external storage' : "Can't be opened";
+    return 'No longer available';
+  }
+
+  function stopCardPoll(id) {
+    const entry = cardPolls.get(id);
+    if (!entry) return;
+    clearInterval(entry.timer);
+    if (cardObserver && entry.chip) cardObserver.unobserve(entry.chip);
+    cardPolls.delete(id);
+  }
+
+  function ensureCardObserver() {
+    if (cardObserver || typeof IntersectionObserver !== 'function') return cardObserver;
+    cardObserver = new IntersectionObserver((entries) => {
+      for (const ev of entries) {
+        const id = Number(ev.target.dataset.attachmentId);
+        const rec = cardPolls.get(id);
+        if (rec) rec.visible = ev.isIntersecting;
+      }
+    }, { threshold: 0.05 });
+    return cardObserver;
+  }
+
+  function startCardPoll(chip, f) {
+    ensureFaultsSessionCleanup();
+    const prev = cardPolls.get(f.id);
+    if (prev) {
+      if (cardObserver && prev.chip !== chip) {
+        cardObserver.unobserve(prev.chip);
+        cardObserver.observe(chip);
+      }
+      prev.chip = chip;
+      prev.f = f;
+      return;
+    }
+    const rec = { chip, f, visible: true, timer: 0 };
+    const obs = ensureCardObserver();
+    if (obs) obs.observe(chip);
+    rec.timer = setInterval(() => {
+      if (!rec.chip.isConnected) { stopCardPoll(f.id); return; }
+      if (!rec.visible || doc.hidden) return;
+      probeCard(rec.chip, rec.f, { silent: true });
+    }, CARD_POLL_MS);
+    cardPolls.set(f.id, rec);
+  }
+
+  async function probeCard(chip, f, opts) {
+    if (chip.dataset.probing === '1') return false;
+    chip.dataset.probing = '1';
+    const retryBtn = chip.querySelector('.file-retry');
+    if (retryBtn && !opts?.silent) retryBtn.disabled = true;
+    try {
+      const resp = await fetch(metaUrl(f.id), { credentials: 'same-origin' });
+      if (!chip.isConnected) return false;
+      if (resp.ok) {
+        const hadFault = cardFaults.delete(f.id) || !!f.away
+          || chip.classList.contains('is-away') || chip.classList.contains('is-bad') || chip.classList.contains('is-gone');
+        delete f.away;
+        f.available = true;
+        stopCardPoll(f.id);
+        if (hadFault) paintNormalCard(chip, f);
+        return true;
+      }
+      let data = {};
+      try { data = await resp.json(); } catch (_e) {}
+      if (resp.status === 410) {
+        f.available = false;
+        delete f.away;
+        cardFaults.set(f.id, 'gone');
+        stopCardPoll(f.id);
+        paintFaultCard(chip, f, 'gone');
+      } else if (resp.status === 502) {
+        const kind = data.cause === 'missing' ? 'missing' : 'damaged';
+        cardFaults.set(f.id, kind);
+        paintFaultCard(chip, f, kind);
+      } else {
+        cardFaults.set(f.id, 'offline');
+        paintFaultCard(chip, f, 'offline');
+      }
+      return false;
+    } catch (_e) {
+      if (chip.isConnected) {
+        cardFaults.set(f.id, 'offline');
+        paintFaultCard(chip, f, 'offline');
+      }
+      return false;
+    } finally {
+      chip.dataset.probing = '';
+      const rb = chip.querySelector('.file-retry');
+      if (rb) rb.disabled = false;
+    }
+  }
+
+  function paintFaultCard(chip, f, faultKind) {
+    closePlayer(players.get(f.id));
+    const kind = kindOf(f);
+    chip.dataset.kind = kind;
+    chip.classList.remove('is-away', 'is-bad', 'is-gone');
+    if (faultKind === 'offline') chip.classList.add('is-away');
+    else if (faultKind === 'missing' || faultKind === 'damaged') chip.classList.add('is-bad');
+    else chip.classList.add('is-gone');
+    const ico = chip.querySelector('.file-ico');
+    if (ico) {
+      const span = h('span', { class: 'file-ico' }, icon(kind, 20));
+      ico.replaceWith(span);
+    }
+    const meta = chip.querySelector('.file-meta');
+    if (meta) meta.replaceChildren(h('span', { class: 'file-fault-text', text: faultLabel(faultKind) }));
+    const oldDl = chip.querySelector('.file-dl');
+    if (faultKind === 'gone') {
+      const inert = h('span', { class: 'file-dl', 'aria-disabled': 'true' },
+        icon('download', 16), h('span', { class: 'file-dl-text', text: 'Download' }));
+      if (oldDl) oldDl.replaceWith(inert);
+      else chip.append(inert);
+      stopCardPoll(f.id);
+      return;
+    }
+    const retryBtn = h('button', {
+      type: 'button', class: 'file-dl file-retry ctl-face',
+      'aria-label': 'Retry ' + (f.filename || 'file'),
+      onclick: () => probeCard(chip, f),
+    }, 'Retry');
+    if (oldDl) oldDl.replaceWith(retryBtn);
+    else chip.append(retryBtn);
+    startCardPoll(chip, f);
+  }
+
+  function paintNormalCard(chip, f) {
+    const name = f.filename || 'File #' + f.id;
+    const kind = kindOf(f);
+    chip.dataset.kind = kind;
+    chip.classList.remove('is-away', 'is-bad', 'is-gone');
+    const ico = chip.querySelector('.file-ico');
+    if (ico) {
+      if (media(f)) {
+        ico.replaceWith(h('button', { type: 'button', class: 'file-ico file-play ctl-face is-icon', onclick: () => togglePlayer(chip, f) }));
+        paintPlay(chip, f);
+      } else {
+        ico.replaceWith(h('span', { class: 'file-ico' }, icon(kind, 20)));
+      }
+    }
+    const meta = chip.querySelector('.file-meta');
+    if (meta) {
+      meta.replaceChildren(
+        h('span', { class: 'file-size', text: fmtBytes(f.size_bytes) }),
+        ...(!/^vid|^aud|pdf/.test(f.mime_type) && typeof fileHash === 'function' ? fileHash(f, name) : []),
+      );
+    }
+    const oldDl = chip.querySelector('.file-dl');
+    const link = f.mime_type === 'application/pdf'
+      ? action('newTab', 'Open', { href: attachmentUrl(f.id), target: '_blank', rel: 'noopener noreferrer',
+          'aria-label': 'Open ' + name + ', ' + fmtBytes(f.size_bytes) })
+      : action('download', 'Download', { href: attachmentUrl(f.id), download: name,
+          'aria-label': 'Download ' + name + ', ' + fmtBytes(f.size_bytes) });
+    bindLinkGuard(link, chip, f);
+    if (oldDl) oldDl.replaceWith(link);
+    else chip.append(link);
+  }
+
+  function bindLinkGuard(link, chip, f) {
+    if (!link || !isLarge(f)) return;
+    link.addEventListener('click', async (ev) => {
+      if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
+      ev.preventDefault();
+      const ok = await probeCard(chip, f, { silent: true });
+      if (!ok) return;
+      if (f.mime_type === 'application/pdf') {
+        root.open(attachmentUrl(f.id), '_blank', 'noopener,noreferrer');
+      } else {
+        const a = h('a', { href: attachmentUrl(f.id), download: f.filename || 'file' });
+        doc.body.append(a);
+        a.click();
+        a.remove();
+      }
+    });
+  }
+
   // --- cards in messages --------------------------------------------------------------------------------------------
 
   // The plain card is already there, with its name, its size and Download. The height of its row never changes here.
@@ -53,7 +264,10 @@
     const name = f.filename || 'File #' + f.id, kind = kindOf(f), ico = chip.querySelector('.file-ico');
     chip.dataset.kind = kind;
     ico.replaceChildren(icon(kind, 20));
-    if (f.available === false) { if (!ext) closePlayer(players.get(f.id)); return; }
+    if (f.available === false) {
+      if (!ext) closePlayer(players.get(f.id));
+      return;
+    }
     const meta = chip.querySelector('.file-meta');
     if (ext) {                                         // a joined chat: this board has no way to fetch or play it
       meta.append(h('span', { class: 'file-where', text: 'Open it on the joined server' }));
@@ -63,10 +277,16 @@
       }
       return;
     }
+    const fault = cardFaults.get(f.id) || (f.away ? 'offline' : null);
+    if (fault) {
+      paintFaultCard(chip, f, fault);
+      return;
+    }
     if (f.mime_type === 'application/pdf') {
       chip.querySelector('.file-dl').replaceWith(action('newTab', 'Open', { href: attachmentUrl(f.id), target: '_blank',
         rel: 'noopener noreferrer', 'aria-label': 'Open ' + name + ', ' + fmtBytes(f.size_bytes) }));
     }
+    bindLinkGuard(chip.querySelector('.file-dl'), chip, f);
     if (media(f)) {
       ico.replaceWith(h('button', { type: 'button', class: 'file-ico file-play ctl-face is-icon', onclick: () => togglePlayer(chip, f) }));
       const p = players.get(f.id);
@@ -220,11 +440,23 @@
   }
 
   async function playerFailed(p) {
-    let there = false;
-    try { there = (await fetch(attachmentUrl(p.f.id), { headers: { Range: 'bytes=0-0' } })).ok; } catch (_e) { /* offline */ }
+    let status = 0, data = {};
+    try {
+      const resp = await fetch(metaUrl(p.f.id), { credentials: 'same-origin' });
+      status = resp.status;
+      if (!resp.ok) { try { data = await resp.json(); } catch (_e) {} }
+    } catch (_e) { /* offline */ }
     if (players.get(p.f.id) !== p) return;
+    const chip = p.box.parentElement;
+    if (chip && (status === 503 || status === 502 || (status === 410 && (data.cause === 'lost' || data.error === 'attachment_removed')))) {
+      const fk = status === 410 ? 'gone' : status === 502 ? (data.cause === 'missing' ? 'missing' : 'damaged') : 'offline';
+      if (fk === 'gone') p.f.available = false;
+      cardFaults.set(p.f.id, fk);
+      paintFaultCard(chip, p.f, fk);
+      return;
+    }
+    const there = status === 200;
     const again = h('button', { type: 'button', class: 'ghost ctl-face', onclick: () => {
-      const chip = p.box.parentElement;
       closePlayer(p);
       openPlayer(chip, p.f);
     } }, 'Try again');
@@ -761,5 +993,8 @@
       h('button', { type: 'button', class: 'quiet ctl-face', onclick: () => repair() }, 'Remove missing files'));
   }
 
-  root.LyraFiles = { draw, take, remove, controls, recover, card, menu, busy };
+  root.LyraFiles = {
+    draw, take, remove, controls, recover, card, menu, busy,
+    _setPollMs: (ms) => { CARD_POLL_MS = Math.max(50, Number(ms) || 30000); },
+  };
 })(window);

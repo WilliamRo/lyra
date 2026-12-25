@@ -36,7 +36,7 @@ TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 
           'widget_state_audit', 'widget_edit_leases', 'widget_lifecycle_audit', 'widget_bot_checkpoints', 'widget_bot_wakes', 'widget_bot_events',
           'widget_audio_assets', 'atrium_folders', 'atrium_items', 'atrium_audit',
           'atrium_custom_icons', 'atrium_icon_audit',
-          'events', 'attachments', 'attachment_uploads', 'message_attachments', 'widget_attachments', 'widget_names', 'conversation_reads', 'message_progress',
+          'events', 'attachments', 'attachment_uploads', 'external_store', 'remote_files', 'store_deletes', 'message_attachments', 'widget_attachments', 'widget_names', 'conversation_reads', 'message_progress',
           'delivery_progress', 'projects', 'project_members', 'tasks', 'task_assignees', 'task_restore_settings',
           'host_aliases', 'agent_controls', 'infra_nodes', 'task_history', 'task_gantt_corrections', 'agent_model_config', 'role_badges',
           'guest_tokens', 'guest_shell_origins', 'guest_invites', 'guest_projects', 'guest_tasks',
@@ -305,43 +305,114 @@ def _live_paths(data_dir, rel):
     yield data_dir / 'incoming' / (rel[3:-4] + '.part')
 
 
-def _add_files(rows, data_dir, files, have):
-  """Copy what is not there yet. Returns the attachments whose bytes are gone or wrong: [(id, sha256, reason)].
+def _remote_states(conn):
+  """{sha256: state} from remote_files, or {} for schemas before v71."""
+  if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_files'").fetchone():
+    return {}
+  return {r[0]: r[1] for r in conn.execute('SELECT sha256, state FROM remote_files')}
 
-  A file that is already there with the right size is not read again; the weekly check does that.
+
+def _protected_external_shas(db_path):
+  """SHAs of moved files that have not yet completed one full read-back since moving (Claude Rule 4c).
+
+  Returns None if the database cannot be read (protecting all backup copies safely).
   """
-  wanted, added, missing = {}, [], []
+  if db_path is None:
+    return set()
+  p = Path(db_path)
+  if not p.is_file():
+    return set()
+  try:
+    with closing(sqlite3.connect(p.resolve().as_uri() + '?mode=ro', uri=True)) as c:
+      if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_files'").fetchone():
+        return set()
+      return {
+        r[0] for r in c.execute(
+          "SELECT sha256 FROM remote_files "
+          "WHERE state='moved' AND (read_back_at IS NULL OR moved_at IS NULL OR read_back_at < moved_at)"
+        )
+      }
+  except sqlite3.Error:
+    return None
+
+
+def _classify_files(rows, remote_states, data_dir, files, have):
+  """Unified per-content backup classification (Spec section 7 + Claude Rule 4a).
+
+  Decides ONCE per distinct sha256 across all its non-removed attachments:
+    - Any good copy on the server's live disk -> backup_shared_files (for ALL attachments with this sha).
+    - No good live copy AND remote_files.state in ('checked', 'moved', 'lost') -> backup_external_files.
+    - No good live copy AND remote_files.state in (None, 'copying'):
+        * already in `have` -> backup_shared_files
+        * else -> backup_missing_files ('damaged' if a live file existed with bad hash, else 'missing')
+
+  Returns (added_sizes, shared_entries, external_rows, missing_rows).
+  """
+  wanted = {}
   for aid, rel, sha, size in rows:
     wanted.setdefault(sha, []).append((aid, rel, size))
+  added, shared, external, missing = [], [], [], []
   for sha, users in wanted.items():
+    size = users[0][2]
     if not _SHA.fullmatch(sha or ''):
-      missing += [(aid, sha, 'damaged') for aid, _rel, _size in users]
+      missing += [(aid, sha, 'damaged') for aid, _rel, _sz in users]
       continue
-    if sha in have and have[sha][1] == users[0][2]:
+    rstate = remote_states.get(sha)
+    has_have = sha in have and have[sha][1] == size
+    if rstate not in ('checked', 'moved', 'lost') and has_have:
+      # Fast path for ordinary local files already present in the shared backup folder.
+      shared.append((sha, size))
       continue
-    reason = 'missing'
-    for _aid, rel, _size in users:
+
+    # Check live disk across all attachments with this content hash.
+    found_good = False
+    saw_damaged = False
+    for _aid, rel, _sz in users:
       for path in _live_paths(data_dir, rel):
+        if not path.is_file():
+          continue
         try:
-          if _copy_checked(path, _blob(files, sha), sha):
-            info = _blob(files, sha).stat()
-            have[sha] = (info.st_mtime, info.st_size)
-            added.append(info.st_size)
-            reason = None
-            break
-          reason = 'damaged'
+          if has_have:
+            if path.stat().st_size == size and _hash_file(path) == sha:
+              found_good = True
+              break
+            saw_damaged = True
+          else:
+            if _copy_checked(path, _blob(files, sha), sha):
+              info = _blob(files, sha).stat()
+              have[sha] = (info.st_mtime, info.st_size)
+              added.append(info.st_size)
+              found_good = True
+              break
+            saw_damaged = True
         except FileNotFoundError:
           continue
-      if reason is None:
+      if found_good:
         break
-    if reason:
-      missing += [(aid, sha, reason) for aid, _rel, _size in users]
+
+    if found_good:
+      shared.append((sha, size))
+    elif rstate in ('checked', 'moved', 'lost'):
+      external += [(aid, sha, rstate) for aid, _rel, _sz in users]
+    else:
+      reason = 'damaged' if saw_damaged else 'missing'
+      missing += [(aid, sha, reason) for aid, _rel, _sz in users]
+  return added, shared, external, missing
+
+
+def _add_files(rows, data_dir, files, have, remote_states=None):
+  """Backwards-compatible wrapper around _classify_files for Pass (i) pre-copying."""
+  added, _shared, _ext, missing = _classify_files(rows, remote_states or {}, data_dir, files, have)
   return added, missing
+
+
+def _has_table(conn, name):
+  return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
 def _file_rows(conn):
   """(id, path, sha256, size) of every attachment that should have a file. Older schemas know no removed files."""
-  if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'").fetchone():
+  if not _has_table(conn, 'attachments'):
     return []
   removed = 'removed_at' in {r[1] for r in conn.execute('PRAGMA table_info(attachments)')}
   return conn.execute('SELECT id, storage_relpath, sha256, size_bytes FROM attachments'
@@ -356,8 +427,8 @@ def _named_files(snapshot):
     return {r[0] for r in c.execute('SELECT sha256 FROM backup_shared_files')}
 
 
-def _drop_unnamed(folder):
-  """Delete the shared files no snapshot names. If one snapshot cannot be read, everything stays. Caller holds the lock."""
+def _drop_unnamed(folder, db_path=None):
+  """Delete shared files no snapshot names AND no unverified moved file still relies on. Caller holds the lock."""
   files, needed = folder / 'files', set()
   if not files.is_dir():
     return {'files_removed': 0, 'files_bytes_removed': 0}
@@ -366,6 +437,16 @@ def _drop_unnamed(folder):
       needed |= _named_files(snapshot)
   except sqlite3.Error as exc:
     return {'files_removed': 0, 'files_bytes_removed': 0, 'files_kept': f'{snapshot.name} cannot be read: {exc}'}
+  check_db = db_path
+  if check_db is None:
+    for cand in (folder.parent / 'lyra.sqlite', folder.parent / 'lyra.db'):
+      if cand.is_file():
+        check_db = cand
+        break
+  protected = _protected_external_shas(check_db)
+  if protected is None:
+    return {'files_removed': 0, 'files_bytes_removed': 0, 'files_kept': 'live database cannot be read for read-back check'}
+  needed |= protected
   count = size = 0
   for path in list(files.glob('??/*')):
     if path.name in needed or path.name.removesuffix('.damaged') in needed:
@@ -396,8 +477,8 @@ def _rotate(folder, keep, release_keep):
   return removed
 
 
-def prune_backups(folder, keep, *, wait=5.0):
-  """Senate's clean-up: keep only the newest snapshots of any kind, and the files they need."""
+def prune_backups(folder, keep, *, wait=5.0, db_path=None):
+  """Senate's clean-up: keep only the newest snapshots of any kind, and the files they or unverified moved files need."""
   folder = Path(folder)
   if not folder.is_dir():
     return {'removed': 0, 'files_removed': 0, 'files_bytes_removed': 0}
@@ -410,7 +491,7 @@ def prune_backups(folder, keep, *, wait=5.0):
         removed += 1
       except OSError:
         pass
-    return {'removed': removed, **_drop_unnamed(folder)}
+    return {'removed': removed, **_drop_unnamed(folder, db_path=db_path)}
 
 
 def _weekly_check(folder, data_dir, db_path, now=None, budget=FULL_CHECK_BUDGET_SEC):
@@ -482,6 +563,10 @@ def _snapshot(src, dst, db_path, widget_temp):
       data = path.read_bytes()
       _check_avatar(name, data)
       dst.execute('INSERT INTO backup_avatar_bytes VALUES (?, ?)', (name, data))
+  # Claude Smaller Point 5: write mode='restored' into the snapshot itself so opening a snapshot directly
+  # never moves or deletes anything on external storage until the Owner explicitly resumes.
+  if dst.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='external_store'").fetchone():
+    dst.execute("UPDATE external_store SET mode='restored' WHERE id=1")
 
 
 def backup(db_path, out=None, keep=14, release_keep=10):
@@ -508,7 +593,7 @@ def backup(db_path, out=None, keep=14, release_keep=10):
     result = _write_backup(db_path, target, files)
     result['rotated'] = _rotate(folder, 0 if out else keep, release_keep) if shared else []
     if shared:
-      result.update(_drop_unnamed(folder))
+      result.update(_drop_unnamed(folder, db_path=db_path))
     else:
       needed = _named_files(target)
       for path in list(files.glob('??/*')):       # left over from an earlier copy with the same name
@@ -529,7 +614,7 @@ def _write_backup(db_path, target, files):
   try:
     # i. Most files are copied before the snapshot, so that little can change between it and the end.
     have = _scan(files)
-    added, _missing = _add_files(_file_rows(src), db_path.parent, files, have)
+    added, _missing = _add_files(_file_rows(src), db_path.parent, files, have, remote_states=_remote_states(src))
     # ii. Small assets can be deleted while we read them. The next snapshot no longer asks for them.
     for left in (2, 1, 0):
       try:
@@ -539,21 +624,30 @@ def _write_backup(db_path, target, files):
         if not left:
           raise
         dst.rollback()
-    # iii. Files that arrived in the meantime. One that is gone is written down and does not stop the backup.
+    # iii. Unified per-content classification on the consistent snapshot (Spec section 7 + Claude Rule 4a).
     rows = _file_rows(dst)
-    more, missing = _add_files(rows, db_path.parent, files, have)
+    more, shared_list, external_list, missing = _classify_files(rows, _remote_states(dst), db_path.parent, files, have)
     added += more
-    gone = {aid for aid, _sha, _reason in missing}
     dst.execute('CREATE TABLE backup_shared_files (sha256 TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL)')
-    dst.executemany('INSERT OR IGNORE INTO backup_shared_files VALUES (?, ?)',
-                    ((sha, size) for aid, _rel, sha, size in rows if aid not in gone))
+    dst.executemany('INSERT OR IGNORE INTO backup_shared_files VALUES (?, ?)', shared_list)
     dst.execute('CREATE TABLE backup_missing_files (attachment_id INTEGER PRIMARY KEY, sha256 TEXT, reason TEXT NOT NULL)')
     dst.executemany('INSERT INTO backup_missing_files VALUES (?, ?, ?)', missing)
+    dst.execute('CREATE TABLE backup_external_files (attachment_id INTEGER PRIMARY KEY, sha256 TEXT NOT NULL, state TEXT NOT NULL)')
+    dst.executemany('INSERT INTO backup_external_files VALUES (?, ?, ?)', external_list)
     dst.commit()
     ok = dst.execute('PRAGMA integrity_check').fetchone()[0]
     if ok != 'ok':
       raise RuntimeError(f'backup integrity check failed: {ok}')
     count, size = dst.execute('SELECT count(*), coalesce(sum(size_bytes), 0) FROM backup_shared_files').fetchone()
+    if external_list and _has_table(dst, 'attachments'):
+      ext_count, ext_bytes = dst.execute(
+        'SELECT count(*), coalesce(sum(size_bytes), 0) FROM ('
+        '  SELECT e.sha256, MAX(a.size_bytes) AS size_bytes '
+        '  FROM backup_external_files e JOIN attachments a ON a.id=e.attachment_id GROUP BY e.sha256'
+        ')'
+      ).fetchone()
+    else:
+      ext_count, ext_bytes = 0, 0
     dst.close()
     has_widgets = widget_temp.exists()
     if has_widgets:
@@ -569,6 +663,7 @@ def _write_backup(db_path, target, files):
     Path(temp + '-journal').unlink(missing_ok=True)
   result = {'backup': str(target), 'integrity': ok, 'rows': row_counts(target), 'files_folder': str(files),
             'files': count, 'files_bytes': size, 'files_added': len(added), 'files_added_bytes': sum(added),
+            'external_files': int(ext_count), 'external_bytes': int(ext_bytes),
             'missing_files': [{'attachment_id': aid, 'reason': reason} for aid, _sha, reason in missing]}
   if result['rows'].get('widget_bundles'):
     result['widget_archive'] = str(widget_archive)
@@ -703,14 +798,41 @@ def _displaced_memory_high(db_path, work, checked_high, wal_stat):
 def _restore_files(conn, root, src, work, kinds, allow_missing):
   """Put every attachment back. An intact live file stays; everything is checked against its SHA-256 before it is used.
 
-  Returns the attachments that come back without their file: those the backup already lacked, and with allow_missing
-  also those whose copy is gone or damaged now.
+  External files listed in backup_external_files (or decided per-content when restoring a displaced live database
+  without backup_* lists, Claude Rule 4d) are skipped without needing storage or being reported missing.
   """
   known = ({r[0] for r in conn.execute('SELECT attachment_id FROM backup_missing_files')}
            if 'backup_missing_files' in kinds else set())
+  external = ({r[0] for r in conn.execute('SELECT attachment_id FROM backup_external_files')}
+              if 'backup_external_files' in kinds else set())
+  file_rows = _file_rows(conn)
+  live_good_by_sha = {}
+  # Pre-check existing live files so displaced-DB undo (Rule 4d) can decide per content.
+  if not (kinds & {'backup_external_files', 'backup_shared_files', 'backup_image_bytes'}):
+    rstates = _remote_states(conn)
+    if rstates:
+      by_sha = {}
+      for aid, rel, sha, size in file_rows:
+        by_sha.setdefault(sha, []).append((aid, rel, size))
+      for sha, users in by_sha.items():
+        if rstates.get(sha) not in ('checked', 'moved', 'lost'):
+          continue
+        good_live = None
+        for _aid, rel, size in users:
+          t = _asset_path(root, rel)
+          if t.is_file() and t.stat().st_size == size and _hash_file(t) == sha:
+            good_live = t
+            break
+        if good_live is None:
+          external.update(aid for aid, _rel, _sz in users)
+        else:
+          live_good_by_sha[sha] = good_live
+
   folders = (Path(str(src) + '.files'), src.parent / 'files')
   lost, plan, need = [], [], 0
-  for aid, rel, sha, size in _file_rows(conn):
+  for aid, rel, sha, size in file_rows:
+    if aid in external:
+      continue
     target = _asset_path(root, rel)
     if target.is_file() and target.stat().st_size == size and _hash_file(target) == sha:
       continue
@@ -720,7 +842,10 @@ def _restore_files(conn, root, src, work, kinds, allow_missing):
     raise RuntimeError(f'the attachments in this backup need {need} bytes of free disk space')
   for aid, target, sha in plan:
     good = False
-    if 'backup_image_bytes' in kinds:
+    if sha in live_good_by_sha:
+      root.mkdir(mode=0o700, exist_ok=True)
+      good = _copy_checked(live_good_by_sha[sha], target, sha)
+    if not good and 'backup_image_bytes' in kinds:
       row = conn.execute('SELECT content FROM backup_image_bytes WHERE id=?', (aid,)).fetchone()
       if row is not None and hashlib.sha256(row[0]).hexdigest() != sha:
         raise ValueError('attachment backup checksum mismatch')
@@ -855,13 +980,18 @@ def restore(src, db_path, force=False, *, memory_id_floor=None, allow_missing=Fa
       # Half-sent files are not part of a backup.
       unfinished = (staged_db.execute('DELETE FROM attachment_uploads').rowcount
                     if staged_db.execute("SELECT 1 FROM sqlite_master WHERE name='attachment_uploads'").fetchone() else 0)
+      # Spec section 7: a restored database always starts with external storage in 'restored' mode
+      # so it reads files safely but moves/deletes nothing until the Owner chooses "Resume".
+      ext_reset = (staged_db.execute("UPDATE external_store SET mode='restored' WHERE id=1").rowcount
+                   if staged_db.execute("SELECT 1 FROM sqlite_master WHERE name='external_store'").fetchone() else 0)
       ours = kinds & {'backup_image_bytes', 'backup_avatar_bytes', 'backup_atrium_icon_bytes', 'backup_shared_files',
-                      'backup_missing_files'}
-      if ours or unfinished:
+                      'backup_missing_files', 'backup_external_files'}
+      if ours or unfinished or ext_reset:
         for table in sorted(ours):
           staged_db.execute(f'DROP TABLE {table}')
         staged_db.commit()
-        staged_db.execute('VACUUM')
+        if ours or unfinished:
+          staged_db.execute('VACUUM')
     finally:
       staged_db.close()
     try:

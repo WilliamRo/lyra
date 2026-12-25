@@ -19,6 +19,7 @@ from .break_in import BreakInMixin
 from .ci import CiMixin
 from .db import Database, loads
 from .events import ApiError, EventLog
+from .external_store import ExternalStoreMixin
 from .favorites import FavoritesMixin
 from .federation import FederationMixin
 from .guests import GuestsMixin
@@ -64,7 +65,7 @@ def _file_sizes(paths):
 
 
 class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, FederationMixin, QuestionsMixin, MemoryMixin, SkillsMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, BreakInMixin, AtriumMixin, AtriumBarMixin, WidgetAudioMixin, WidgetsMixin, WidgetSharingMixin, WidgetRecordsMixin, IdlePolicyMixin, MessagingMixin, LargeFilesMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, WakeupsMixin, CiMixin, BillingMixin):
+           RegistryMixin, BreakInMixin, AtriumMixin, AtriumBarMixin, WidgetAudioMixin, WidgetsMixin, WidgetSharingMixin, WidgetRecordsMixin, IdlePolicyMixin, MessagingMixin, LargeFilesMixin, ExternalStoreMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, WakeupsMixin, CiMixin, BillingMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):
@@ -77,6 +78,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     self._init_guest_limits()
     self._init_messaging()
     self._init_large_files()
+    self._init_external_store()
     self._init_widgets()
     self._init_widget_records()
     self._init_widget_audio()
@@ -208,6 +210,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     self._sweeper = threading.Thread(target=loop, name='lyra-sweeper', daemon=True)
     self._sweeper.start()
     self.start_mcp_events_workers()
+    self.start_external_store_worker()
     if self.settings.p2p_stun_port > 0:
       self._stun = StunResponder(self.settings.p2p_stun_bind or '0.0.0.0', self.settings.p2p_stun_port)
       self._stun.start()
@@ -224,6 +227,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     if sweeper is not None and sweeper is not threading.current_thread():
       sweeper.join(timeout=30)        # no sweep or maintenance runs after stop() returns
     self.stop_mcp_events_workers()
+    self.stop_external_store_worker()
     self.flush_guest_activity(force=True)
     self.events.close()
     self.delivery_cv_notify()
@@ -280,7 +284,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       'active_tasks': active_tasks,
     }
 
-  def storage_view(self):
+  def storage_view(self, *, include_external=False):
     db_path = self.settings.db_path
     db_bytes = sum(_file_sizes((
       db_path, db_path.parent / (db_path.name + '-wal'), db_path.parent / (db_path.name + '-shm'),
@@ -298,6 +302,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     copies_bytes = sum(size for _mtime, size in copies.values())
     bk_bytes += copies_bytes
     att_bytes += self.incoming_bytes()                    # files still arriving, on top of the finished ones
+    cache_bytes = self.external_cache_bytes()
     with self.db.read() as c:
       events_count = c.execute('SELECT COUNT(*) FROM events').fetchone()[0]
       messages_count = c.execute('SELECT COUNT(*) FROM messages').fetchone()[0]
@@ -306,7 +311,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
         WHERE NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id)
           AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id)
       """).fetchone()
-    total_bytes = db_bytes + att_bytes + thumbs_bytes + bk_bytes
+    total_bytes = db_bytes + att_bytes + thumbs_bytes + bk_bytes + cache_bytes
     quota_bytes = max(1, int(float(self.settings.storage_quota_gb) * (1024 ** 3)))
     used_pct = round(100.0 * total_bytes / quota_bytes, 2)
     try:
@@ -314,7 +319,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       host_disk = {'total_bytes': disk.total, 'free_bytes': disk.free}
     except OSError:
       host_disk = {'total_bytes': None, 'free_bytes': None}
-    return {
+    out = {
       'quota_gb': self.settings.storage_quota_gb,
       'quota_bytes': quota_bytes,
       'total_bytes': total_bytes,
@@ -325,6 +330,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       'attachments_count': att_count,
       'thumbs_bytes': thumbs_bytes,
       'thumbs_count': thumbs_count,
+      'cache_bytes': cache_bytes,
       'orphan_attachments_count': int(orphan_row[0]),
       'orphan_attachments_bytes': int(orphan_row[1]),
       'backups_bytes': bk_bytes,
@@ -337,6 +343,9 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       'host_disk': host_disk,
       'uptime_sec': round(max(0.0, self.now() - self._started_at), 1),
     }
+    if include_external:
+      out['external'] = self.external_store_summary()
+    return out
 
   def cleanup_storage(self, action='all', keep_backups=5, event_days=None, orphan_grace_sec=None):
     if action not in ('all', 'sweep_orphans', 'prune_events', 'prune_backups', 'vacuum_wal'):
@@ -377,7 +386,11 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
         self.events.after_prune()
     if action in ('all', 'prune_backups'):
       try:
-        gone = prune_backups(self.settings.db_path.parent / 'backups', keep_backups)
+        bk_dir = self.settings.db_path.parent / 'backups'
+        if self.settings.db_path.name in ('lyra.sqlite', 'lyra.db'):
+          gone = prune_backups(bk_dir, keep_backups)
+        else:
+          gone = prune_backups(bk_dir, keep_backups, db_path=self.settings.db_path)
         cleaned['backups_removed'], cleaned['backup_files_removed'] = gone['removed'], gone['files_removed']
       except BackupBusy:
         if action == 'prune_backups':
@@ -386,7 +399,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       with self.db.lock:
         self.db.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
       cleaned['wal_checkpointed'] = True
-    return {'cleaned': cleaned, 'storage': self.storage_view()}
+    return {'cleaned': cleaned, 'storage': self.storage_view(include_external=True)}
 
   def board(self, *, include_storage=True):
     # One read snapshot across every query and latest_id(), so last_event_id never runs ahead of the rows read
@@ -442,7 +455,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       'has_saved_orgs': has_saved_orgs,
       'atrium_rev': atrium_rev,
       'atrium_count': atrium_count,
-      'server_storage': self.storage_view() if include_storage else None,
+      'server_storage': self.storage_view(include_external=True) if include_storage else None,
       'settings': {'question_legacy_cutoff_id': self.settings.question_legacy_cutoff_id,
                    'max_attachment_bytes': self.settings.max_attachment_bytes,
                    'max_file_attachment_bytes': self.settings.max_file_attachment_bytes,

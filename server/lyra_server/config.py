@@ -472,6 +472,8 @@ class Settings:
   max_large_file_bytes: int = 2 * 1024 * 1024 * 1024
   upload_ttl_sec: int = 7200
   storage_reserve_gb: float = 2.0
+  # Task #465 step 2: allow external WebDAV storage on loopback ONLY for one explicit port (never Lyra's own port).
+  external_store_loopback_port: int = 0
   max_avatar_bytes: int = 512 * 1024
   atrium_icon_max_upload_bytes: int = 1024 * 1024
   atrium_icon_max_count: int = 128
@@ -799,6 +801,10 @@ def validate(s):
     problems.append('LYRA_CHECKIN_BUSY_GRACE_SEC must be at least LYRA_CHECKIN_TTL_SEC')
   if min(s.max_large_file_bytes, s.backup_release_keep, s.storage_reserve_gb) < 0:
     problems.append('LYRA_MAX_LARGE_FILE_BYTES, LYRA_BACKUP_RELEASE_KEEP and LYRA_STORAGE_RESERVE_GB must be nonnegative')
+  if not 0 <= s.external_store_loopback_port <= 65535:
+    problems.append('LYRA_EXTERNAL_STORE_LOOPBACK_PORT must be between 0 and 65535')
+  elif s.external_store_loopback_port and s.external_store_loopback_port == s.port:
+    problems.append('LYRA_EXTERNAL_STORE_LOOPBACK_PORT must not equal LYRA_PORT')
   if s.upload_ttl_sec < 60:
     problems.append('LYRA_UPLOAD_TTL_SEC must be at least 60')
   if s.event_retention_days < 1:

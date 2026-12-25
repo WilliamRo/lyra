@@ -5,7 +5,14 @@
 .file-chip:is([data-kind="video"], [data-kind="audio"]) .file-ico:where(:not(.file-play)) { color: var(--accent); background: var(--info-wash); }
 .file-chip[data-kind="pdf"] .file-ico { color: var(--bad); background: var(--bad-wash); }
 .file-chip[data-kind="zip"] .file-ico, .file-chip[data-kind="data"] .file-ico { color: var(--hold); background: var(--hold-wash); }
+.file-chip.is-gone { background: var(--bg); opacity: .78; }
 .file-chip.is-gone .file-ico { color: var(--muted); background: var(--card); }
+.file-chip.is-away .file-ico { color: var(--warn); background: var(--warn-wash); }
+.file-chip.is-away .file-fault-text { color: var(--warn); }
+.file-chip.is-bad { border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); background: var(--bad-wash); }
+.file-chip.is-bad .file-ico { color: var(--bad); background: var(--card); }
+.file-chip.is-bad .file-fault-text { color: var(--bad); }
+.file-retry { color: var(--accent); font-weight: 550; }
 .file-where { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* The tile of a video or a recording is its Play button. */
