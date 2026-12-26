@@ -2674,6 +2674,8 @@ class Session:
                 self._checkin_timeout = HEARTBEAT_CHECKIN_TIMEOUT
                 try:
                     await self.checkin(self.presence(True, self.active_mid is not None))
+                except HEARTBEAT_TRANSIENT_ERRORS:
+                    pass
                 finally:
                     self._checkin_timeout = prev_timeout
 
@@ -5503,7 +5505,7 @@ class Session:
                         await self.checkin(self.presence(False, False))
                     finally:
                         self._checkin_timeout = prev_timeout
-                except LyraError:
+                except HEARTBEAT_TRANSIENT_ERRORS:
                     pass
 
     async def run(self, once=False):
@@ -5554,10 +5556,20 @@ class Session:
                         self.save(phase="incompatible", last_error=self.refusal.state["error"], message_id=None)
                         if once:
                             return False
+                        stop_wait = asyncio.create_task(self.stop.wait())
+                        restart_wait = asyncio.create_task(self.restart_requested.wait())
                         try:
-                            await asyncio.wait_for(self.restart_requested.wait(), timeout=1)
-                        except asyncio.TimeoutError:
-                            pass
+                            _, pending = await asyncio.wait(
+                                (stop_wait, restart_wait), timeout=1, return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            for task in pending:
+                                task.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                        finally:
+                            for task in (stop_wait, restart_wait):
+                                if not task.done():
+                                    task.cancel()
                         continue
                     if detached_replay:
                         await self._attach_provider(recovery_error, recovered_hooks=self._recovered_hooks)
@@ -5616,7 +5628,11 @@ class Session:
                     continue
                 except LyraError as exc:
                     self.save(phase="board unavailable", last_error=exc.code)
-                    if once or self.stop.is_set() or exc.status in (401, 403):
+                    if once:
+                        return False
+                    if self.stop.is_set():
+                        return True
+                    if exc.status in (401, 403):
                         return False
                     if self._wake_generation != pre_io_gen:
                         failures = 0
@@ -5634,10 +5650,11 @@ class Session:
                             else:
                                 board_failures += 1
                         continue
-                except (RpcError, TransportError, asyncio.TimeoutError, TimeoutError,
+                except (RpcError, TransportError, HTTPException, asyncio.TimeoutError, TimeoutError,
                         OSError, ValueError, KeyError) as exc:
                     from . import canary
-                    canary.outcome(config.state_dir(), self.cfg["provider"], self.handle, failed=True)
+                    if once or not self.stop.is_set():
+                        canary.outcome(config.state_dir(), self.cfg["provider"], self.handle, failed=True)
                     is_verification = getattr(exc, "kind", None) == VERIFICATION_ERROR_KIND
                     self._verification_backoff_pending = False
                     self.save(
@@ -5650,8 +5667,10 @@ class Session:
                             category=getattr(exc, "verification_category", None),
                             source="provider_stderr" if isinstance(exc, TransportError) else "provider_startup",
                         )
-                    if once or self.stop.is_set():
+                    if once:
                         return False
+                    if self.stop.is_set():
+                        return True
                     await self.disconnect()
                     if self._wake_generation != pre_io_gen:
                         failures = 0

@@ -79,6 +79,7 @@ async def run(root, configs, once=False, selection=None, *, service_managed=Fals
         deadline = None
         timer = None
         forcing = False
+        stop_requested = False
         cleanup = set()
 
         def force_due(at=None):
@@ -156,7 +157,8 @@ async def run(root, configs, once=False, selection=None, *, service_managed=Fals
                     cleanup.add(loop.create_task(worker.interrupt("shutdown")))
 
         def request_stop():
-            nonlocal deadline, timer
+            nonlocal deadline, timer, stop_requested
+            stop_requested = True
             if stop.is_set():
                 force()
                 return
@@ -274,6 +276,10 @@ async def run(root, configs, once=False, selection=None, *, service_managed=Fals
                     session.save(phase="stopped", message_id=None, last_error=type(result).__name__)
             if coordinator.rollback_exit_requested:
                 return False
+            if any(isinstance(result, BaseException) for result in results):
+                return False
+            if not once and stop_requested:
+                return True
             return all(result is True for result in results)
         finally:
             coordinator.close()

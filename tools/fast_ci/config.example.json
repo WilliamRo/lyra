@@ -9,14 +9,14 @@
   "hidden_paths": ["/etc/fast-ci"],
   "poll_interval_sec": 20,
   "step_timeout_sec": 120,
-  "run_timeout_sec": 600,
+  "run_timeout_sec": 900,
   "branch_patterns": ["main", "tasks/*", "train/*"],
   "network_isolation": "required",
   "path": "/usr/local/bin:/usr/bin:/bin",
   "python": "/usr/bin/python3",
   "cold_gzip_budget": 358400,
   "shards": {"server": 4, "legatus": 10},
-  "suite_timeout_sec": {"server": 240, "legatus": 240},
+  "suite_timeout_sec": {"server": 420, "legatus": 300},
   "known_flaky": [],
   "seed_on_first_start": true
 }

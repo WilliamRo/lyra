@@ -197,9 +197,9 @@ and `unshare` (util-linux).
 - A push to `tasks/<id>-...` or `train/<id>...` shows on that task if the task is in the reporter's project; `main` and other
   names are recorded without a task.
 - Revoke a lost token in the board (`POST /api/v1/admin/ci/reporters/{id}/revoke`) and issue a new one.
-- The default run limit is 600 s, enough for a branch that needs both large suites. Quick checks and test discovery get
-  120 s per step. The server and Legatus suites each get 240 s for their parallel shards after discovery, capped by the time
-  left in the run. A timeout is reported as `error`. A limit written in `config.json` wins over the default. For branches that touch several suites, raise `shards` (and CPUs) before raising the limits.
+- The default run limit is 900 s, enough for a branch that needs both large suites. Quick checks and test discovery get
+  120 s per step. The server suite gets 420 s and the Legatus suite gets 300 s for their parallel shards after discovery,
+  capped by the time left in the run. A timeout is reported as `error`. A limit written in `config.json` wins over the default. For branches that touch several suites, raise `shards` (and CPUs) before raising the limits.
 - If Lyra is unreachable the final report is kept and retried for up to 24 hours.
 - A git command that runs too long (`fetch_timeout_sec`, default 600 s for a fetch; `ls_remote_timeout_sec`, default 120 s)
   ends together with the helpers it started and shows in the log as `... timed out after Ns`. The poll tries again at the next

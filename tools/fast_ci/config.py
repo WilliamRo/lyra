@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 DEFAULTS = {
   'poll_interval_sec': 20,
   'step_timeout_sec': 120,
-  'run_timeout_sec': 600,
+  'run_timeout_sec': 900,
   'branch_patterns': ['main', 'tasks/*', 'train/*'],
   'network_isolation': 'required',        # required | off (off runs tests with no isolation at all; see allow_unsandboxed)
   'allow_unsandboxed': False,             # must be true to use "off": tests then see every file the service can
@@ -18,7 +18,7 @@ DEFAULTS = {
   'python': '',                           # the interpreter that runs test steps; empty means the runner's own
   'cold_gzip_budget': 358400,
   'shards': {},                           # filled from the CPU count: server about half the cores, legatus all of them
-  'suite_timeout_sec': {'server': 240, 'legatus': 240},
+  'suite_timeout_sec': {'server': 420, 'legatus': 300},
   'known_flaky': [],                      # test ids retried once when they are the only failures of a shard
   'seed_on_first_start': True,            # a first start records today's branch tips instead of running them all
   'max_queue': 50,

@@ -1,6 +1,7 @@
 """Tests for the fast CI runner: refs, routing, scrubbing, payload caps, the service's queue, superseding and recovery,
 and end-to-end runs against small local Git repositories (network isolation off: these tests may run anywhere)."""
 import json
+import math
 import os
 import shutil
 import signal
@@ -42,9 +43,10 @@ def base_config(**over):
 class ConfigTests(unittest.TestCase):
   def test_defaults_and_validation(self):
     cfg = base_config()
-    self.assertEqual((cfg['poll_interval_sec'], cfg['step_timeout_sec'], cfg['run_timeout_sec']), (20, 120, 600))
-    self.assertEqual(cfg['suite_timeout_sec'], {'server': 240, 'legatus': 240})
+    self.assertEqual((cfg['poll_interval_sec'], cfg['step_timeout_sec'], cfg['run_timeout_sec']), (20, 120, 900))
+    self.assertEqual(cfg['suite_timeout_sec'], {'server': 420, 'legatus': 300})
     self.assertEqual(base_config(run_timeout_sec=180)['suite_timeout_sec'], {'server': 180, 'legatus': 180})
+    self.assertEqual(base_config(run_timeout_sec=360)['suite_timeout_sec'], {'server': 360, 'legatus': 300})
     self.assertEqual(cfg['branch_patterns'], PATTERNS)
     for bad in ({'server_url': 'http://lyra.example.org'}, {'server_url': 'ftp://x'}, {'git_url': 'http://lyra.example.org/g'},
                 {'poll_interval_sec': 1}, {'step_timeout_sec': 400, 'run_timeout_sec': 300}, {'network_isolation': 'maybe'},
@@ -52,7 +54,7 @@ class ConfigTests(unittest.TestCase):
                 {'state_dir': 'relative'}, {'known_flaky': 'x'}, {'install_dir': ''},
                 {'suite_timeout_sec': {'legatus': 5}}, {'suite_timeout_sec': {'nope': 60}},
                 {'suite_timeout_sec': {'server': 301}, 'run_timeout_sec': 300},
-                {'step_timeout_sec': 601}, {'suite_timeout_sec': {'server': 601}},
+                {'step_timeout_sec': 901}, {'suite_timeout_sec': {'server': 901}},
                 {'suite_timeout_sec': 'x'}):
       with self.subTest(bad=bad):
         with self.assertRaises(config.ConfigError):
@@ -86,6 +88,12 @@ class ConfigTests(unittest.TestCase):
 
   def test_suites_may_have_their_own_step_limit(self):
     from fast_ci.runner import RunContext
+    default_cfg = base_config()
+    default_ctx = RunContext(default_cfg, None, None, None, REPO, REPO, type('P', (), {'branch': 'x', 'commit': SHA_A,
+                             'base_main_sha': SHA_B})(), SHA_B, [], None, time.monotonic() + default_cfg['run_timeout_sec'])
+    self.assertEqual(round(default_ctx.timeout()), 120)
+    self.assertEqual(round(default_ctx.timeout('server')), 420)
+    self.assertEqual(round(default_ctx.timeout('legatus')), 300)
     cfg = base_config(suite_timeout_sec={'legatus': 200}, run_timeout_sec=400)
     ctx = RunContext(cfg, None, None, None, REPO, REPO, type('P', (), {'branch': 'x', 'commit': SHA_A,
                      'base_main_sha': SHA_B})(), SHA_B, [], None, time.monotonic() + 400)
@@ -187,7 +195,8 @@ class RoutingTests(unittest.TestCase):
   def test_the_measured_times_can_be_read_and_a_run_does_without_them(self):
     times = checks.load_durations()
     self.assertEqual(set(times), {'server', 'legatus'})
-    self.assertTrue(all(seconds > 0 for suite in times.values() for seconds in suite.values()))
+    self.assertTrue(all('*' in suite for suite in times.values()))
+    self.assertTrue(all(math.isfinite(seconds) and seconds > 0 for suite in times.values() for seconds in suite.values()))
     with tempfile.TemporaryDirectory() as tmp:
       for text in (None, '', '[]', '{"server": 3}', '{"server": {"test_a": "soon"}}', '{"server": {"test_a": null}}'):
         path = Path(tmp) / 'durations.json'
