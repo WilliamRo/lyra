@@ -901,7 +901,7 @@
   // === Header lines (Task #461): what a widget may send, and how its time words read ===
   // A widget describes a short line as data and the board draws it. atrium_bar.py keeps the same rules for what is saved;
   // tests/js/fixtures/atrium_bar.json runs through both, so change them together.
-  var LINE_MAX = { on: 4, bytes: 4096, frames: 12, rows: 8, pieces: 6, text: 80 };
+  var LINE_MAX = { on: 4, bytes: 4096, frames: 12, rows: 8, pieces: 6, text: 80, widgets: 8 };
   var LINE_TIME_MIN = 946684800000, LINE_TIME_MAX = 4102444800000;       // the years 2000 to 2099
   var LINE_TONES = ['plain', 'accent', 'ok', 'warn'];
   var LINE_WORDS = ['clock', 'day', 'at', 'in', 'count'];
@@ -911,6 +911,9 @@
   var LINE_DROP_RE = /[\u00ad\u034f\u061c\u115f\u1160\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0\ufff9-\ufffb\ud800-\udfff\u{e0000}-\u{e007f}]/gu;
   var LINE_VISIBLE_RE = /[^ \u200c\u200d\u2800\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/u;
   var LINE_ZONE_RE = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/;
+  var LINE_FIELD_RE = /^[A-Za-z0-9_.-]{1,80}$/;
+  var LINE_FIELD_DEPTH = 4;
+  var LINE_FORBIDDEN_KEYS = ['__proto__', 'constructor', 'prototype'];
 
   function lineBad(message, code) { throw { code: code || 'bad_line', message: message }; }
 
@@ -951,7 +954,41 @@
     return ok ? value : lineBad(where + ': unknown time zone');
   }
 
+  function lineCleanText(text) {
+    return text.replace(LINE_DROP_RE, '').replace(LINE_SPACE_RE, ' ').replace(/^ | $/g, '');
+  }
+
+  function lineWidgetPiece(value, where) {
+    lineOnly(value, ['widget', 'field', 'max', 'fallback'], where);
+    var wid = value.widget;
+    if (!Number.isSafeInteger(wid) || wid <= 0) lineBad(where + ': expected a widget message number');
+    var field = value.field;
+    if (typeof field !== 'string' || !LINE_FIELD_RE.test(field)) lineBad(where + ': invalid widget field path');
+    var parts = field.split('.');
+    if (parts.length > LINE_FIELD_DEPTH || parts.some(function (seg) { return !seg || LINE_FORBIDDEN_KEYS.indexOf(seg) !== -1; })) {
+      lineBad(where + ': invalid widget field path');
+    }
+    var out = { widget: wid, field: field };
+    if (value.max != null) {
+      if (!Number.isInteger(value.max) || value.max < 1 || value.max > LINE_MAX.text) {
+        lineBad(where + ': max is 1 to ' + LINE_MAX.text);
+      }
+      out.max = value.max;
+    }
+    if (value.fallback != null) {
+      if (typeof value.fallback !== 'string') lineBad(where + ': fallback must be text');
+      var fb = lineCleanText(value.fallback);
+      if (Array.from(fb).length > LINE_MAX.text) lineBad(where + ': fallback up to ' + LINE_MAX.text + ' characters');
+      if (fb && LINE_VISIBLE_RE.test(fb)) out.fallback = fb;
+    }
+    return out;
+  }
+
   function lineWord(value, where) {
+    if (value && typeof value === 'object' && !Array.isArray(value)
+        && (Object.prototype.hasOwnProperty.call(value, 'widget') || Object.prototype.hasOwnProperty.call(value, 'field'))) {
+      return lineWidgetPiece(value, where);
+    }
     lineOnly(value, LINE_WORDS.concat('zone'), where);
     var names = Object.keys(value).filter(function (k) { return k !== 'zone'; });
     if (names.length !== 1) lineBad(where + ': a time word has one of clock, day, at, in or count');
@@ -1057,6 +1094,26 @@
     return out;
   }
 
+  function lineDocWidgetIds(doc) {
+    var ids = new Set();
+    var scan = function (obj) {
+      if (!obj || typeof obj !== 'object') return;
+      for (var k = 0; k < LINE_FIELDS.length; k++) {
+        var pieces = obj[LINE_FIELDS[k]];
+        if (!Array.isArray(pieces)) continue;
+        for (var i = 0; i < pieces.length; i++) {
+          var p = pieces[i];
+          if (p && typeof p === 'object' && Number.isSafeInteger(p.widget) && p.widget > 0) ids.add(p.widget);
+        }
+      }
+    };
+    if (doc && Array.isArray(doc.frames)) {
+      doc.frames.forEach(function (f) { scan(f); if (f && f.short) scan(f.short); if (f && f.min) scan(f.min); });
+    }
+    if (doc && Array.isArray(doc.rows)) doc.rows.forEach(scan);
+    return ids;
+  }
+
   // The line in its one stored form (defaults left out, fixed field order). Throws { code, message }.
   function checkLine(value) {
     lineOnly(value, ['v', 'frames', 'rows'], 'line');
@@ -1069,6 +1126,7 @@
       if (!(out.frames[i].from > (out.frames[i - 1].from || 0))) lineBad('frames[' + i + '].from: frames are in time order');
     }
     if (rows && rows.length) out.rows = Array.from(rows, function (r, i) { return lineRow(r, 'rows[' + i + ']'); });
+    if (lineDocWidgetIds(out).size > LINE_MAX.widgets) lineBad('line: at most ' + LINE_MAX.widgets + ' distinct widgets');
     if (utf8Bytes(JSON.stringify(out)).length > LINE_MAX.bytes) lineBad('A header line holds up to 4 KB.', 'too_large');
     return out;
   }
@@ -1082,9 +1140,37 @@
 
   function lineTwo(n) { return n < 10 ? '0' + n : String(n); }
 
+  function lineWidgetText(p, lookup) {
+    var fb = typeof p.fallback === 'string' ? p.fallback : '';
+    var pub = typeof lookup === 'function' ? lookup(p.widget)
+      : (lookup && typeof lookup === 'object' && Object.prototype.hasOwnProperty.call(lookup, p.widget) ? lookup[p.widget] : null);
+    if (!pub || typeof pub !== 'object' || Array.isArray(pub)) return fb;
+    var parts = typeof p.field === 'string' ? p.field.split('.') : [];
+    if (!parts.length || parts.length > LINE_FIELD_DEPTH) return fb;
+    var cur = pub;
+    for (var i = 0; i < parts.length; i++) {
+      var seg = parts[i];
+      if (!seg || LINE_FORBIDDEN_KEYS.indexOf(seg) !== -1) return fb;
+      if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return fb;
+      if (!Object.prototype.hasOwnProperty.call(cur, seg)) return fb;
+      cur = cur[seg];
+    }
+    var raw;
+    if (typeof cur === 'string') raw = cur;
+    else if (typeof cur === 'number' && Number.isFinite(cur)) raw = String(cur);
+    else if (typeof cur === 'boolean') raw = cur ? 'true' : 'false';
+    else return fb;
+    var clean = lineCleanText(raw);
+    if (!clean || !LINE_VISIBLE_RE.test(clean)) return fb;
+    var cap = Number.isInteger(p.max) && p.max >= 1 && p.max <= LINE_MAX.text ? p.max : LINE_MAX.text;
+    var chars = Array.from(clean);
+    return chars.length > cap ? chars.slice(0, cap).join('') : clean;
+  }
+
   // One piece of text at this moment. calm leaves the seconds out: that is what a screen reader hears.
-  function linePiece(p, now, calm) {
+  function linePiece(p, now, calm, lookup) {
     if (typeof p === 'string') return p;
+    if (p.widget) return lineWidgetText(p, lookup);
     if (p.clock) {
       return lineFormat(p.zone, Object.assign({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' },
         p.clock === 'hms' && !calm ? { second: '2-digit' } : {})).format(now);
@@ -1111,8 +1197,8 @@
     return m > 0 ? 'in ' + say : say + ' ago';
   }
 
-  function lineSay(pieces, now, calm) {
-    return (pieces || []).map(function (p) { return linePiece(p, now, calm); }).join('');
+  function lineSay(pieces, now, calm, lookup) {
+    return (pieces || []).map(function (p) { return linePiece(p, now, calm, lookup); }).join('');
   }
 
   // What a frame shows in full, short and smallest form.
@@ -6331,6 +6417,84 @@
     var lineBtns = new Map();                              // mid -> { btn, sig, spans }
     var lineFree = -1, lineShape = '', lineTight = { key: '', on: false }, lineSeq = 0;
     var lineFonts = false, lineAlone = false;
+    // Task #505: live public state cache for { widget, field } pieces in the Owner's desktop header bar.
+    // Keyed by `${targetMid}:${barMid}` so each header-bar widget fetches with `?by=<barMid>` under its own dual-principal ACL.
+    var lineWatchData = new Map();     // key -> { ok: boolean, pub: object | null }
+    var lineWatchInflight = new Map(); // key -> Promise
+    var lineWatchRefetch = new Set();  // key -> re-fetch queued while inflight
+    var lineWatchRefs = new Map();     // key -> { targetMid: number, barMid: number }
+    var lineWatchGen = 0;
+
+    function lineWatchKey(targetMid, barMid) {
+      return targetMid + ':' + barMid;
+    }
+
+    function lineLookupFor(barMid) {
+      return function (targetMid) {
+        var entry = lineWatchData.get(lineWatchKey(targetMid, barMid));
+        return entry && entry.ok ? entry.pub : null;
+      };
+    }
+
+    function collectLineWidgetRefs() {
+      var refs = new Map();
+      bar.items.forEach(function (it) {
+        var barMid = Number(it && it.message_id);
+        var docObj = lineDoc(it);
+        if (!docObj || !Number.isSafeInteger(barMid) || barMid <= 0) return;
+        lineDocWidgetIds(docObj).forEach(function (targetMid) {
+          refs.set(lineWatchKey(targetMid, barMid), { targetMid: targetMid, barMid: barMid });
+        });
+      });
+      return refs;
+    }
+
+    function fetchLineWidget(targetMid, barMid) {
+      var k = lineWatchKey(targetMid, barMid);
+      if (!isOwnerRole() || !lineMq() || !lineWatchRefs.has(k)) return;
+      if (lineWatchInflight.has(k)) { lineWatchRefetch.add(k); return; }
+      var gen = curGen(), sessGen = curSessionGen(), wGen = lineWatchGen;
+      var p = host.api('GET', '/api/v1/messages/' + targetMid + '/widget/public?by=' + barMid).then(function (res) {
+        if (gen !== curGen() || sessGen !== curSessionGen() || wGen !== lineWatchGen || !lineWatchRefs.has(k)) return;
+        var pub = res && typeof res === 'object' && res.public && typeof res.public === 'object' ? res.public : {};
+        lineWatchData.set(k, { ok: true, pub: pub });
+        if (lineBox) lineDraw();
+        else lineSync(true);
+      }, function () {
+        if (gen !== curGen() || sessGen !== curSessionGen() || wGen !== lineWatchGen || !lineWatchRefs.has(k)) return;
+        lineWatchData.set(k, { ok: false, pub: null });
+        if (lineBox) lineDraw();
+        else lineSync(true);
+      }).finally(function () {
+        if (lineWatchInflight.get(k) === p) lineWatchInflight.delete(k);
+        if (lineWatchRefetch.delete(k) && gen === curGen() && sessGen === curSessionGen()
+            && wGen === lineWatchGen && lineWatchRefs.has(k) && lineMq()) {
+          fetchLineWidget(targetMid, barMid);
+        }
+      });
+      lineWatchInflight.set(k, p);
+    }
+
+    function syncLineWidgetRefs(forceAll) {
+      var next = isOwnerRole() && lineMq() ? collectLineWidgetRefs() : new Map();
+      lineWatchRefs.forEach(function (_ref, k) {
+        if (!next.has(k)) {
+          lineWatchData.delete(k);
+          lineWatchRefetch.delete(k);
+        }
+      });
+      lineWatchRefs = next;
+      next.forEach(function (ref, k) {
+        if (forceAll || (!lineWatchData.has(k) && !lineWatchInflight.has(k))) {
+          fetchLineWidget(ref.targetMid, ref.barMid);
+        }
+      });
+    }
+
+    function refreshLineWidgets() {
+      if (!isOwnerRole() || !lineMq() || !lineWatchRefs.size) return;
+      lineWatchRefs.forEach(function (ref) { fetchLineWidget(ref.targetMid, ref.barMid); });
+    }
 
     var lineMedia = root.matchMedia ? root.matchMedia('(min-width: 1024px) and (pointer: fine)') : null;
 
@@ -6349,8 +6513,10 @@
 
     function applyBar(next) {
       if (!isOwnerRole() || !next || typeof next.rev !== 'number' || !Array.isArray(next.items) || next.rev < bar.rev) return;
+      var prevRev = bar.rev;
       bar = next;
       lineLast.forEach(function (last, mid) { if (!barItem(mid)) last.fresh = false; });
+      syncLineWidgetRefs(prevRev >= 0 && next.rev > prevRev);
       lineSync(true);
     }
 
@@ -6391,6 +6557,7 @@
         if (!last) return;
         last.gone = true;
         if (!last.fresh || last.taint) lineLast.delete(mid);
+        syncLineWidgetRefs();
         lineSync(true);
         return;
       }
@@ -6416,6 +6583,7 @@
         if (it) {
           // The same line again only moves "Updated ...", which the server does once an hour.
           if (!info.taint && (!same || (was && was.fresh) || Date.now() / 1000 - it.updated_at >= 3600)) lineSave(mid);
+          syncLineWidgetRefs();
           if (!same) lineSync(true);
         }
         info.reply(true, { on: !!it });
@@ -6589,6 +6757,7 @@
     function lineSync(redraw) {
       var tb = bar.items.length && isOwnerRole() && lineMq() ? lineTopbar() : null;
       if (!tb || !(tb.offsetWidth > 0)) { removeLine(); return; }
+      syncLineWidgetRefs(false);
       if (!lineBox || !lineBox.isConnected) {
         lineBox = makeNode(doc, 'div', { id: 'atrium-line', class: 'atrium-line', role: 'group', 'aria-label': 'From your widgets' });
         lineProbe = makeNode(doc, 'div', { class: 'atrium-line is-probe', 'aria-hidden': 'true' });
@@ -6625,8 +6794,9 @@
     // The same as long as only digits change: then the widths stay, and new text is written in place.
     function lineShapeOf(views, now) {
       return JSON.stringify(views.map(function (v) {
+        var lookup = lineLookupFor(v.it.message_id);
         return [v.it.message_id, v.it.title, !lineRows(v.line, now).length, v.frame.tone, v.frame.icon, typeof v.frame.progress, v.forms.map(function (f) {
-          return [f.icon].concat(LINE_FIELDS.map(function (k) { return lineSay(f[k], now); }));
+          return [f.icon].concat(LINE_FIELDS.map(function (k) { return lineSay(f[k], now, false, lookup); }));
         })];
       })).replace(/\d/g, '0');
     }
@@ -6648,10 +6818,11 @@
       } else if (form.icon) {
         kids.push(makeNode(doc, 'span', { class: 'atrium-line-ico' }, [makeSvg(doc, form.icon, 15, 1.8)]));
       }
+      var lookup = lineLookupFor(view.it.message_id);
       LINE_FIELDS.forEach(function (k) {
         if (!form[k]) return;
-        var timed = form[k].some(function (p) { return typeof p !== 'string'; });
-        var span = makeNode(doc, 'span', { class: 'is-' + k + (timed ? ' is-time' : ''), text: lineSay(form[k], now) });
+        var timed = form[k].some(function (p) { return typeof p !== 'string' && !p.widget; });
+        var span = makeNode(doc, 'span', { class: 'is-' + k + (timed ? ' is-time' : ''), text: lineSay(form[k], now, false, lookup) });
         spans.push({ el: span, pieces: form[k], timed: timed });
         kids.push(span);
       });
@@ -6698,14 +6869,14 @@
       if (left < 0) tier = [];
       var had = lineBtns, next = new Map(), order = [];
       for (i = 0; i < tier.length; i++) {
-        var v = views[i], mid = v.it.message_id, m = sizes[i][tier[i]], full = lineSayAll(v.frame, now);
+        var v = views[i], mid = v.it.message_id, m = sizes[i][tier[i]], full = lineSayAll(v.frame, now, false, mid);
         var cell = had.get(mid) || lineButton(mid);
         var more = Math.min(m.want - m.least, left);
         left -= more;
         cell.view = v;
         Object.assign(cell, lineFace(cell.btn, v, v.forms[tier[i]], now));
         if (m.flex >= 0) cell.spans[m.flex].el.style.maxWidth = m.least + more + 'px';
-        cell.btn.setAttribute('aria-label', v.it.title + ': ' + lineSayAll(v.frame, now, true));
+        cell.btn.setAttribute('aria-label', v.it.title + ': ' + lineSayAll(v.frame, now, true, mid));
         cell.cut = tier[i] > 0 || m.natural > m.least + more;
         if (cell.cut) cell.btn.setAttribute('data-tip', full);
         else cell.btn.removeAttribute('data-tip');
@@ -6729,8 +6900,9 @@
       lineArm(now);
     }
 
-    function lineSayAll(frame, now, calm) {
-      return LINE_FIELDS.map(function (k) { return lineSay(frame[k], now, calm); }).filter(Boolean).join(' ');
+    function lineSayAll(frame, now, calm, barMid) {
+      var lookup = lineLookupFor(barMid);
+      return LINE_FIELDS.map(function (k) { return lineSay(frame[k], now, calm, lookup); }).filter(Boolean).join(' ');
     }
 
     function lineButton(mid) {
@@ -6796,11 +6968,12 @@
       var now = Date.now();
       if (lineShapeOf(lineViews(now), now) !== lineShape) { lineDraw(); return; }
       lineBtns.forEach(function (c) {
-        c.spans.forEach(function (s) { lineWrite(s.el, lineSay(s.pieces, now)); });
+        var barMid = c.view.it.message_id, lookup = lineLookupFor(barMid);
+        c.spans.forEach(function (s) { lineWrite(s.el, lineSay(s.pieces, now, false, lookup)); });
         if (c.ring) lineFill(c.ring, now);
-        var label = c.view.it.title + ': ' + lineSayAll(c.view.frame, now, true);
+        var label = c.view.it.title + ': ' + lineSayAll(c.view.frame, now, true, barMid);
         if (c.btn.getAttribute('aria-label') !== label) c.btn.setAttribute('aria-label', label);
-        var full = c.cut && lineSayAll(c.view.frame, now);
+        var full = c.cut && lineSayAll(c.view.frame, now, false, barMid);
         if (full && c.btn.getAttribute('data-tip') !== full) c.btn.setAttribute('data-tip', full);
       });
       if (lineCard) linePaintCard(now);
@@ -6924,11 +7097,12 @@
           row = fresh;
         }
         row.lineTarget = r.open || null;
+        var rowLookup = lineLookupFor(view.it.message_id);
         LINE_FIELDS.forEach(function (k, at) {
-          var span = row.children[at], text = lineSay(r[k], now);
+          var span = row.children[at], text = lineSay(r[k], now, false, rowLookup);
           span.hidden = !text && k !== 'text' && !(k === 'lead' && leads);
           lineWrite(span, text);
-          if (text) texts.push({ el: span, pieces: r[k] });
+          if (text || (r[k] && r[k].some(function (p) { return typeof p !== 'string'; }))) texts.push({ el: span, pieces: r[k] });
         });
       });
       while (card.rows.children.length > list.length) {
@@ -6938,7 +7112,7 @@
       }
       // How old a line is matters only once it may be out of date, and never for a clock.
       var last = lineLast.get(card.mid), at = last && last.fresh ? last.at : view.it.updated_at * 1000;
-      var ticks = LINE_FIELDS.some(function (k) { return (view.frame[k] || []).some(function (p) { return p.clock || p.day; }); });
+      var ticks = LINE_FIELDS.some(function (k) { return (view.frame[k] || []).some(function (p) { return p.clock || p.day || p.widget; }); });
       lineWrite(card.note, !ticks && now - at > 864e5 ? 'Updated ' + linePiece({ in: at }, now) : '');
       card.texts = texts;
       linePlaceCard();
@@ -6990,6 +7164,11 @@
     }
 
     function lineReset() {
+      lineWatchGen += 1;
+      lineWatchData.clear();
+      lineWatchInflight.clear();
+      lineWatchRefetch.clear();
+      lineWatchRefs.clear();
       lineSaves.forEach(function (s) { root.clearTimeout(s.timer); });
       lineSaves.clear();
       lineLast.clear();
@@ -7004,7 +7183,7 @@
 
     function lineWake() {
       if (doc.hidden) { lineFlush(); root.clearTimeout(lineTimer); lineTimer = 0; }
-      else lineTick();
+      else { refreshLineWidgets(); lineTick(); }
     }
 
     function applyLayout(data, seq, gen, sessGen) {
@@ -7180,8 +7359,14 @@
     }
 
     function onWidgetEvent(d) {
-      if (!d || !layout) return;
+      if (!d) return;
       var mid = Number(d.message_id);
+      if (isOwnerRole() && lineMq() && mid > 0 && !d.record_op && typeof d.quick_listed !== 'boolean') {
+        lineWatchRefs.forEach(function (ref) {
+          if (ref.targetMid === mid || ref.barMid === mid) fetchLineWidget(ref.targetMid, ref.barMid);
+        });
+      }
+      if (!layout) return;
       // A widget may lose its place in the header, get it back, or come under a Guest's code: the server decides again.
       if (isOwnerRole() && (d.reopened || barItem(mid))) {
         var code = d.bundle_sha256 || barCode.get(mid);
@@ -7222,7 +7407,7 @@
     function onReconnect() {
       if (!layout) return;
       fetchLayout();
-      if (isOwnerRole()) lineRetry();
+      if (isOwnerRole()) { lineRetry(); refreshLineWidgets(); }
     }
 
     function fromWidget(action, info) {

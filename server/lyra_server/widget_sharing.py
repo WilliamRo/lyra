@@ -40,6 +40,36 @@ class WidgetSharingMixin:
   # --- reading a group ------------------------------------------------------
 
   @staticmethod
+  def _received_code_writer(c, mid, sha):
+    """Who wrote the code this widget got from another chat: None if it was written here, 0 if the history cannot say.
+
+    A copy's author is the person who placed it, and stays that person when the original changes. The history also
+    covers copies that were detached since.
+    """
+    writer, seen = None, set()
+    while mid not in seen:
+      seen.add(mid)
+      got = c.execute(
+        "SELECT code_group_id,event_kind FROM widget_code_audit WHERE message_id=? AND after_sha256=? "
+        "AND event_kind!='detach' AND NOT (event_kind='link' AND before_sha256 IS NOT NULL) ORDER BY id DESC LIMIT 1",
+        (mid, sha)).fetchone()
+      if got is None or got['event_kind'] == 'publish':
+        return writer
+      gid = got['code_group_id']
+      row = c.execute("SELECT actor_principal_id FROM widget_code_audit WHERE code_group_id=? AND event_kind='publish' "
+                      'AND after_sha256=? ORDER BY id DESC LIMIT 1', (gid, sha)).fetchone()
+      if row is not None:
+        return row[0]
+      # Never published in this group: it is the original's first code. The original may itself have received it.
+      row = c.execute("SELECT w.message_id,w.author_principal_id FROM widget_code_audit a "
+                      "JOIN widget_states w ON w.message_id=a.message_id WHERE a.code_group_id=? AND a.event_kind='link' "
+                      'AND a.before_sha256=? AND w.bundle_sha256=?', (gid, sha, sha)).fetchone()
+      if row is None or row['author_principal_id'] is None:
+        return 0
+      mid, writer = row['message_id'], row['author_principal_id']
+    return 0
+
+  @staticmethod
   def _code_link(c, mid):
     return c.execute(
       'SELECT l.message_id,l.media_customized,l.code_group_id,g.lead_message_id,g.bundle_sha256,g.code_rev '

@@ -1191,3 +1191,25 @@ dialog.sheet.history-sheet.is-gantt .th-head-actions {
     margin-left: 0;
   }
 }
+
+@media (pointer: coarse), (max-width: 959px) {
+  .tg-zoom-ctl,
+  .tg-coord-toggle,
+  .tg-coord-jump {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
+  .th-download-svg.icon-btn {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+  }
+  .tg-tab {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}

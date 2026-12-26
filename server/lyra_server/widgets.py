@@ -58,6 +58,7 @@ BOT_AGENT_MAX_TTL = 24 * 3600
 BOT_OWNER_MAX_TTL = 7 * DAY
 BOT_MIN_TTL = 60
 BOT_OFFLINE_SECONDS = 60.0
+WIDGET_PUBLIC_UNAVAILABLE = 'Widget state is not available.'
 BOT_LEASE_SECONDS = 30.0
 BOT_CLAIM_MAX_WAIT = 25.0
 BOT_CLAIM_BATCH = 16
@@ -982,7 +983,7 @@ class WidgetsMixin:
     return self._can_rename_widget_in_conv(c, live_viewer, cid, conv_kind)
 
   def _widget(self, c, actor, mid, *, post=False, controller=False, include_all=False):
-    w = c.execute('SELECT ' + EDITOR_COLUMNS + 'w.*, m.conversation_id,m.body,m.state AS msg_state,cv.kind AS conv_kind,'
+    w = c.execute('SELECT ' + EDITOR_COLUMNS + 'w.*, m.conversation_id,m.sender_id AS msg_sender_id,m.body,m.state AS msg_state,cv.kind AS conv_kind,'
                   'wn.name AS custom_name,p.handle,p.display_name,'
                   'oc.handle AS oc_handle,oc.display_name AS oc_display_name,oc.kind AS oc_kind,'
                   'au.handle AS au_handle,au.display_name AS au_display_name,au.kind AS au_kind '
@@ -1141,6 +1142,79 @@ class WidgetsMixin:
       if actor['kind'] != 'guest' and w['au_kind'] != 'guest':
         out['records_rev'] = self._records_rev(c, mid)
       return out
+
+  def _check_asking_widget_access(self, c, actor, by_mid, target_w, *, include_all=False):
+    """Dual-principal intersection: asking widget must be readable, non-Guest, and its author/editor/controller authorized.
+    For a copy of a widget from another chat, so must be whoever wrote the code it runs."""
+    if type(by_mid) is not int or not 0 < by_mid < 2**63:
+      raise ApiError(404, 'not_found', WIDGET_PUBLIC_UNAVAILABLE)
+    ask = self._widget(c, actor, by_mid, include_all=include_all)
+    if ask['msg_state'] == 'cancelled':
+      raise ApiError(404, 'not_found', WIDGET_PUBLIC_UNAVAILABLE)
+    if ask['au_kind'] == 'guest' or (ask['author_principal_id'] is None and ask['oc_kind'] == 'guest'):
+      raise ApiError(404, 'not_found', WIDGET_PUBLIC_UNAVAILABLE)
+    code_author_pid = ask['author_principal_id']
+    if code_author_pid is None:
+      code_author_pid = ask['original_creator_principal_id']
+    if code_author_pid is None:
+      code_author_pid = ask['msg_sender_id']
+    if code_author_pid is None:
+      raise ApiError(404, 'not_found', WIDGET_PUBLIC_UNAVAILABLE)
+    required_pids = [code_author_pid]
+    writer = self._received_code_writer(c, by_mid, ask['bundle_sha256'])     # a copy runs somebody else's code
+    if writer is not None and writer != code_author_pid:
+      required_pids.append(writer)                                          # 0 is nobody, so it is refused below
+    ed_kind = ask['last_edited_by_kind']
+    ed_pid = ask['last_edited_by_principal_id']
+    if ed_kind == 'bot':
+      if ask['mode'] != 'live' or ask['controller_principal_id'] is None:
+        raise ApiError(404, 'not_found', WIDGET_PUBLIC_UNAVAILABLE)
+    elif ed_pid is not None and ed_pid not in required_pids:
+      required_pids.append(ed_pid)
+    if ask['mode'] == 'live':
+      ctrl_pid = ask['controller_principal_id']
+      if ctrl_pid is None:
+        raise ApiError(404, 'not_found', WIDGET_PUBLIC_UNAVAILABLE)
+      if ctrl_pid not in required_pids:
+        required_pids.append(ctrl_pid)
+    target_cid = target_w['conversation_id']
+    target_kind = target_w['conv_kind']
+    for pid in required_pids:
+      p = self._principal(c, pid)
+      if not p or p['status'] != 'admitted':
+        raise ApiError(404, 'not_found', WIDGET_PUBLIC_UNAVAILABLE)
+      if p['kind'] == 'guest' and pid in (code_author_pid, ask['controller_principal_id']):
+        raise ApiError(404, 'not_found', WIDGET_PUBLIC_UNAVAILABLE)
+      # A Remote MCP Senator reads other chats only while the Owner's read-all switch is on (Task #242).
+      p_read_all = (p['kind'] == 'owner' or self._comment_observer(c, p)) and target_kind != 'human_dm'
+      self._widget_access(c, p, target_cid, post=False, include_all=p_read_all)
+
+  def widget_public_state(self, actor, mid, *, by_mid=None, include_all=False):
+    """Read-only cross-widget public state with identical 404 anti-oracle semantics."""
+    if type(mid) is not int or mid <= 0:
+      raise ApiError(404, 'not_found', WIDGET_PUBLIC_UNAVAILABLE)
+    with self.db.read() as c:
+      try:
+        w = self._widget(c, actor, mid, include_all=include_all)
+        if w['msg_state'] == 'cancelled':
+          raise ApiError(404, 'not_found', WIDGET_PUBLIC_UNAVAILABLE)
+        if by_mid is not None:
+          self._check_asking_widget_access(c, actor, by_mid, w, include_all=include_all)
+      except ApiError as exc:
+        if exc.status == 401:
+          raise
+        raise ApiError(404, 'not_found', WIDGET_PUBLIC_UNAVAILABLE) from None
+      display_name = w['custom_name'] if w['custom_name'] is not None else w['title']
+      return {
+        'message_id': mid,
+        'rev': w['rev'],
+        'mode': w['mode'],
+        'title': w['title'],
+        'display_name': display_name,
+        'ended': bool(w['ended']),
+        'updated_at': w['updated_at'],
+        'public': json.loads(w['public_json']),
+      }
 
   def _chat_page(self, c, actor, w, after_id, limit):
     if w['mode'] != 'live':

@@ -506,7 +506,7 @@ a.tl-chip:hover {
     height: 100%;
     max-height: 100dvh;
     --sheet-x: .8rem;
-    padding: .75rem var(--sheet-x) 0;
+    padding: max(.75rem, env(safe-area-inset-top)) var(--sheet-x) env(safe-area-inset-bottom, 0px);
   }
 
   .tl-kpis {
@@ -515,6 +515,31 @@ a.tl-chip:hover {
 
   .th-head {
     flex-wrap: wrap;
+  }
+}
+
+@media (pointer: coarse), (max-width: 959px) {
+  .th-detail-fold summary {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    min-width: 44px;
+    padding-block: .25rem;
+  }
+}
+
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
+  .th-close-x {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .tl-leg-btn,
+  .tl-leg-reset,
+  button.tl-chip,
+  a.tl-chip {
+    min-height: 44px;
+    min-width: 44px;
+    justify-content: center;
   }
 }
 

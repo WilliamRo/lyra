@@ -2053,6 +2053,22 @@ def h_widget_state(ctx, mid):
   return ctx.app.widget_state(ctx.principal, int(mid), include_all=ctx.can_read_all)
 
 
+@route('GET', r'/api/v1/messages/(\d{1,19})/widget/public', SHARED)
+def h_widget_public(ctx, mid):
+  q = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True)
+  if set(q) - {'passive', 'by'}:
+    raise ApiError(422, 'bad_query', 'invalid widget public query parameters')
+  if 'passive' in q and (len(q['passive']) != 1 or q['passive'][0] != '1'):
+    raise ApiError(422, 'bad_query', 'invalid widget public query parameters')
+  by_mid = None
+  if 'by' in q:
+    vals = q['by']
+    if len(vals) != 1 or not re.fullmatch(r'\d{1,19}', vals[0]):
+      raise ApiError(422, 'bad_query', 'invalid widget public query parameters')
+    by_mid = int(vals[0])
+  return ctx.app.widget_public_state(ctx.principal, int(mid), by_mid=by_mid, include_all=ctx.can_read_all)
+
+
 @route('GET', r'/api/v1/messages/(\d{1,19})/widget/media', SHARED)
 def h_widget_media_list(ctx, mid):
   q = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True)
@@ -2893,7 +2909,7 @@ _AGENT_READS = {
   h_convs: 'list_conversations', h_conv_get: 'get_conversation', h_conv_msgs: 'read_conversation',
   h_conv_pins_list: 'list_pins', h_msg_search: 'search_messages', h_msg_loc: 'get_message_location',
   h_lifecycle: 'message_lifecycle', h_comment_get: 'get_comment_thread',
-  h_widget_state: 'widget_state', h_widget_chat_list: 'widget_chat', h_widget_audit: 'widget_audit',
+  h_widget_state: 'widget_state', h_widget_public: 'widget_public', h_widget_chat_list: 'widget_chat', h_widget_audit: 'widget_audit',
   h_widget_bundle: 'widget_bundle', h_widget_media_list: 'widget_media_list',
   h_conv_widgets_list: 'list_conversation_widgets', h_widgets_search: 'search_widgets',
   h_records_list: 'widget_records', h_record_get: 'widget_records', h_records_search: 'widget_records',
@@ -2930,6 +2946,12 @@ def _read_conversations(ctx, fn, args, out):
     return read_scope.timeline_refs(ctx.app, out)
   if fn is h_projects:
     return read_scope.task_refs(ctx.app, (t for p in out['projects'] for t in p['tasks']))
+  if fn is h_widget_public:
+    mids = [int(args[0])]
+    raw_by = ctx.query().get('by')
+    if raw_by and raw_by.isdigit() and int(raw_by) > 0:
+      mids.append(int(raw_by))
+    return read_scope.message_convs(ctx.app, mids)
   return read_scope.message_convs(ctx.app, [int(args[0])])
 
 
@@ -2974,7 +2996,12 @@ def _agent_read(ctx, fn, args):
     out = fn(ctx, *args)
     ids = _read_conversations(ctx, fn, args, out)
     scope = read_scope.membership(ctx.app, ctx.principal, ids)
-  _finish_agent_read(ctx, scope, _AGENT_READS[fn])
+  try:
+    _finish_agent_read(ctx, scope, _AGENT_READS[fn])
+  except ApiError as exc:
+    if fn is h_widget_public and exc.code == 'not_member':
+      raise ApiError(404, 'not_found', 'Widget state is not available.') from None
+    raise
   return out
 
 
@@ -3133,7 +3160,7 @@ GUEST_API = frozenset((
   h_agent_me, h_projects, h_project_detail, h_avatar, h_convs, h_conv_get, h_conv_msgs, h_conv_compact_run,
   h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline, h_image, h_attachment_limits,
   h_read, h_conv_send, h_widget_upload, h_widget_send, h_widget_chat_list, h_widget_chat_send,
-  h_widget_state, h_widget_patch, h_widget_audit, h_widget_media_list, h_widget_media_get,
+  h_widget_state, h_widget_public, h_widget_patch, h_widget_audit, h_widget_media_list, h_widget_media_get,
   h_widget_lease_acquire, h_widget_lease_release,
   h_conv_widgets_list, h_widgets_search,
 ))
@@ -3141,7 +3168,7 @@ GUEST_SHELL_API = frozenset((
   h_agent_me, h_self_avatar, h_self_picture, h_projects, h_project_detail, h_avatar, h_convs,
   h_conv_get, h_conv_msgs, h_conv_compact_run, h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline,
   h_image, h_attachment_limits, h_upload, h_read, h_conv_send, h_guest_shell_logout,
-  h_widget_upload, h_widget_send, h_widget_bundle, h_widget_state, h_widget_action,
+  h_widget_upload, h_widget_send, h_widget_bundle, h_widget_state, h_widget_public, h_widget_action,
   h_widget_withdraw, h_widget_chat_list, h_widget_chat_send, h_widget_patch, h_widget_audit,
   h_widget_lease_acquire, h_widget_lease_release,
   h_widget_media_list, h_widget_media_get, h_conv_widgets_list, h_widgets_search,
@@ -3687,6 +3714,10 @@ class Handler(BaseHTTPRequestHandler):
               authored = {'public', 'private', 'title', 'summary'}
               projected = mask.project({k: v for k, v in out.items() if k not in authored})
               projected.update({k: mask.project(out[k], authored=True) for k in authored})
+            elif fn is h_widget_public:
+              authored = {'public', 'title', 'display_name'}
+              projected = mask.project({k: v for k, v in out.items() if k not in authored})
+              projected.update({k: mask.project(out[k], authored=True) for k in authored})
             else:
               projected = mask.project(out)
             if fn is h_widget_bundle and projected != out:
@@ -3702,7 +3733,7 @@ class Handler(BaseHTTPRequestHandler):
             cache = 'private, max-age=3600, immutable' if immutable else 'private, no-store'
             self._json(ctx.response_status, out, ctx.cookie_out, {'Vary': 'Cookie, Authorization'}, cache=cache)
           elif fn in (h_upload_start, h_upload_state, h_upload_part, h_attachment_remove,
-                        h_widget_state, h_widget_chat_list, h_widget_audit, h_widget_collaborators_get,
+                        h_widget_state, h_widget_public, h_widget_chat_list, h_widget_audit, h_widget_collaborators_get,
                         h_widget_media_list, h_widget_code, h_widget_rename, h_widget_lease_acquire,
                         h_widget_lease_release, h_widget_reopen, h_conv_widgets_list, h_widgets_search,
                         h_widget_bot_issue, h_widget_bot_get,

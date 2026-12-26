@@ -26,6 +26,7 @@ BAR_MAX_FRAMES = 12
 BAR_MAX_ROWS = 8
 BAR_MAX_PIECES = 6
 BAR_MAX_TEXT = 80
+BAR_MAX_WIDGET_REFS = 8
 BAR_TONES = ('accent', 'ok', 'warn')
 BAR_RATE_PER_MIN = 240
 BAR_TOUCH_SEC = 3600                  # sending the same line again moves updated_at at most this often
@@ -42,6 +43,9 @@ _DROP_RE = re.compile('[\u00ad\u034f\u061c\u115f\u1160\u180e\u200b\u200e\u200f\u
                       '\ufff9-\ufffb\ud800-\udfff\U000e0000-\U000e007f]')
 _VISIBLE_RE = re.compile('[^ \u200c\u200d\u2800\ufe00-\ufe0f\U000e0100-\U000e01ef]')
 _ZONE_RE = re.compile(r'[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*')
+_FIELD_RE = re.compile(r'^[A-Za-z0-9_.-]{1,80}$')
+_FIELD_DEPTH = 4
+_FORBIDDEN_FIELD_KEYS = frozenset(('__proto__', 'constructor', 'prototype'))
 _WORDS = ('clock', 'day', 'at', 'in', 'count')
 # Browsers still call these zones by their old names, also when they say where the reader is. Some hosts no longer ship
 # those names (Debian 13 has them in a package of its own), so the server knows them itself.
@@ -85,8 +89,40 @@ def _zone(value, where):
   return value
 
 
+def _widget_piece(value, where):
+  """A live read-only field read from another widget's public state."""
+  _only(value, ('widget', 'field', 'max', 'fallback'), where)
+  wid = value.get('widget')
+  if type(wid) is not int or not 0 < wid < 2**53:
+    _bad(f'{where}: expected a widget message number')
+  field = value.get('field')
+  if not isinstance(field, str) or not _FIELD_RE.fullmatch(field):
+    _bad(f'{where}: invalid widget field path')
+  parts = field.split('.')
+  if len(parts) > _FIELD_DEPTH or any(not seg or seg in _FORBIDDEN_FIELD_KEYS for seg in parts):
+    _bad(f'{where}: invalid widget field path')
+  out = {'widget': wid, 'field': field}
+  if value.get('max') is not None:
+    mx = value['max']
+    if type(mx) is not int or not 1 <= mx <= BAR_MAX_TEXT:
+      _bad(f'{where}: max is 1 to {BAR_MAX_TEXT}')
+    out['max'] = mx
+  if value.get('fallback') is not None:
+    fb = value['fallback']
+    if not isinstance(fb, str):
+      _bad(f'{where}: fallback must be text')
+    fb = _SPACE_RE.sub(' ', _DROP_RE.sub('', fb)).strip(' ')
+    if len(fb) > BAR_MAX_TEXT:
+      _bad(f'{where}: fallback up to {BAR_MAX_TEXT} characters')
+    if fb and _VISIBLE_RE.search(fb):
+      out['fallback'] = fb
+  return out
+
+
 def _word(value, where):
-  """One time word. The board fills it in, so a closed widget still shows the right time."""
+  """One dynamic piece: a time word or a live widget field."""
+  if isinstance(value, dict) and ('widget' in value or 'field' in value):
+    return _widget_piece(value, where)
   _only(value, _WORDS + ('zone',), where)
   names = [k for k in value if k != 'zone']
   if len(names) != 1:
@@ -219,6 +255,33 @@ def _row(value, where):
   return out
 
 
+def _doc_widget_ids(doc):
+  """Collect distinct target widget message IDs referenced anywhere in a validated bar doc."""
+  ids = set()
+  if not isinstance(doc, dict):
+    return ids
+
+  def scan(obj):
+    if not isinstance(obj, dict):
+      return
+    for field in ('lead', 'text', 'end'):
+      pieces = obj.get(field)
+      if not isinstance(pieces, list):
+        continue
+      for piece in pieces:
+        if isinstance(piece, dict) and type(piece.get('widget')) is int:
+          ids.add(piece['widget'])
+
+  for frame in doc.get('frames') or ():
+    scan(frame)
+    if isinstance(frame, dict):
+      scan(frame.get('short'))
+      scan(frame.get('min'))
+  for row in doc.get('rows') or ():
+    scan(row)
+  return ids
+
+
 def check_line(value):
   """Return the line in its one stored form (defaults left out, fixed field order), or raise bad_line or too_large."""
   _only(value, ('v', 'frames', 'rows'), 'line')
@@ -235,6 +298,8 @@ def check_line(value):
       _bad(f'frames[{i}].from: frames are in time order')
   if rows:
     out['rows'] = [_row(r, f'rows[{i}]') for i, r in enumerate(rows)]
+  if len(_doc_widget_ids(out)) > BAR_MAX_WIDGET_REFS:
+    _bad(f'line: at most {BAR_MAX_WIDGET_REFS} distinct widgets')
   if len(dumps(out).encode('utf-8')) > BAR_MAX_BYTES:
     raise ApiError(413, 'too_large', 'a header line holds up to 4 KB')
   return out
@@ -258,8 +323,23 @@ class AtriumBarMixin:
     return c.execute('SELECT COUNT(*) FROM atrium_bar').fetchone()[0]
 
   @staticmethod
-  def _atrium_bar_has(c, mid):
-    return c.execute('SELECT 1 FROM atrium_bar WHERE message_id=?', (mid,)).fetchone() is not None
+  def _doc_references_widget(doc_json, mid):
+    if not doc_json:
+      return False
+    try:
+      doc = loads(doc_json)
+    except (TypeError, ValueError):
+      return False
+    return mid in _doc_widget_ids(doc)
+
+  @classmethod
+  def _atrium_bar_has(cls, c, mid):
+    if c.execute('SELECT 1 FROM atrium_bar WHERE message_id=?', (mid,)).fetchone() is not None:
+      return True
+    for row in c.execute('SELECT doc_json FROM atrium_bar WHERE doc_json IS NOT NULL').fetchall():
+      if cls._doc_references_widget(row['doc_json'], mid):
+        return True
+    return False
 
   def _atrium_bar_changed(self, c):
     """Tell the Owner's other tabs that something changed. The event carries no text, and atrium_rev stays as it is."""

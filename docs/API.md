@@ -736,13 +736,15 @@ await LyraWidget.island.set({
 | Field | Meaning |
 | --- | --- |
 | `frames` | 1 to 12 looks of the line. The one with the latest `from` that has passed is shown, so a line can change while the widget is closed. Every frame after the first needs a `from`, later than the one before. |
-| `lead`, `text`, `end` | A string, or up to 6 strings and time words, with up to 80 characters of text. At least one must be visible. |
+| `lead`, `text`, `end` | A string, or up to 6 strings, time words, and live widget fields, with up to 80 characters of text. At least one must be visible. |
 | `icon`, `tone` | An Atrium icon name; `plain`, `accent`, `ok` or `warn`. |
 | `progress` | 0 to 1, or `{from, to}` for a ring that fills by itself. It replaces the icon. |
 | `short`, `min` | Smaller versions (`icon`, `lead`, `text`, `end`) for when room is tight. `icon: null` leaves the icon out. Without them the board shortens the line itself. |
 | `rows` | Up to 8 rows for the card that opens on a click. Without rows, a click opens the widget. `till` hides a row after that time. `open: {message}` or `open: {task}` makes the row a button for that widget, message or task; the widget never learns whether it exists. |
 
 Time words are filled in by the board: `{clock: 'hm' | 'hms', zone?}`, `{day: 'short' | 'long', zone?}`, `{at: ms}` (the time, with the day or date when it is not today), `{in: ms}` ("in 5 min") and `{count: ms}` (a countdown). Times are whole milliseconds from the year 2000 to 2099, and `zone` is an IANA name. Markup is shown as text, control and direction characters are removed, and an unknown field is refused. A line holds up to 4 KB.
+
+Live widget fields pull a scalar directly from another widget's public state: `{widget: <message_id>, field: "<dotted.key>", max?: 1..80, fallback?: "<str>"}`. `field` matches `[A-Za-z0-9_.-]{1,80}` with up to 4 dotted segments and rejects `__proto__`, `constructor` and `prototype`; a line may reference at most 8 distinct widget message IDs across frames, `short`, `min` and `rows`. On desktop viewports the board fetches `GET /api/v1/messages/{mid}/widget/public?by={bar_mid}` (enforcing dual-principal ACL on the bar widget's author/editor/controller as well as the viewer) and re-fetches on `widget` events, reconnects and tab visibility restore, so header pills and popover rows stay live even when the publishing widget is closed. Strings, finite numbers and booleans are cleaned and truncated to `max` (default 80); missing, non-scalar or unavailable targets render `fallback` (or empty text).
 
 A call can fail with `bad_line`, `too_large`, `rate_limited` (20 calls in 10 s), `not_allowed` or `offline`. After a widget has read a local file, its lines stay in that tab for the rest of the run and are not saved.
 
@@ -811,6 +813,35 @@ A link travels as `{type: 'lw:host', action, args}` over the widget's own channe
 Links add no route. For a message the board asks `GET /api/v1/messages/{id}/widget`, and `GET /api/v1/messages/{id}/location` when there is no widget to open. For a Guest both answer everything they may not see exactly like something that does not exist: `404 not_found` with the same body. A task needs no request, because the board holds every task the viewer may see.
 
 The state from `GET /api/v1/messages/{id}/widget` has `cancelled: true` once the widget's message was cancelled.
+
+## Reading and watching another widget's public state (Task #505)
+
+A widget can read or live-watch the `public` state of another widget in any chat that **both** the viewer **and** the asking widget's code author/editor/controller may already read. The board never grants extra access: every browser watch or header-bar read names the asking widget (`?by=<asking_mid>`), the server checks the dual-principal ACL intersection, and missing, non-widget, cancelled or unauthorized targets (or asking widgets) all answer identically.
+
+### HTTP
+
+- **`GET /api/v1/messages/{mid}/widget/public`** (`SHARED`, optional `?by=<asking_mid>` and `?passive=1`, `Cache-Control: private, no-store`): returns strictly `{message_id, rev, mode, title, display_name, ended, updated_at, public}` — never `private`, `bot`, `recent_chat`, `edit_lease`, `my_action` or internal IDs.
+- **Access, `?by=` dual-principal intersection & anti-oracle parity:**
+  - Direct REST calls without `?by=` enforce the viewer's own widget visibility ACL (Owner, chat member agent, audited Senator/Consul read-all, or a Guest with a live grant to that conversation; Guest responses run through Guest redaction with `authored=True` on `public`, `title` and `display_name`). Widget bots are refused (`403`).
+  - When `?by=<asking_mid>` is supplied (mandatory for all browser `LyraWidget.readPublic`/`watch` and desktop header-bar live-field requests), the server additionally requires that `asking_mid` is a valid, non-cancelled, non-Guest-authored widget readable by the viewer, AND that its executing code author, last principal editor (failing closed on bot edits without an authorized live controller), and live controller (when `mode == 'live'`) are all admitted and permitted to read `{mid}`. For a widget whose code came from another chat (`link_widget_message_id`), the person who wrote that code must be permitted too, also after a detach; if the history cannot name them, the answer is the same `404`. A Remote MCP Senator or Consul counts for other chats only while the Owner's read-all switch is on. An ordinary agent not in `{mid}`'s chat cannot use an Owner-opened widget as a confused deputy.
+  - Missing message, non-widget message, cancelled widget, unauthorized chat, or failed `?by=` check all return an identical opaque `404 not_found` (`Widget state is not available.` for Owner, agents, and browser Guests; token / joined-org Guests receive their standard identical `404 not_found` with message `resource not found` across every unavailable target).
+
+### In the widget
+
+`LyraWidget.features.watch` is true for this org's own local, non-remote, non-Guest-authored widgets (static or live, including minimized and header-bar widgets), for both the Owner and Guests.
+
+- **`await LyraWidget.readPublic(messageId)`** fetches one read-only snapshot (`{message_id, rev, mode, title, display_name, ended, updated_at, public}`).
+- **`const unsubscribe = LyraWidget.watch(messageId, (snapshot, error) => ...)`** subscribes to live updates and returns a synchronous `unsubscribe()` function. Each delivery invokes the callback with `(snapshot, null)` on success or `(null, error)` when unavailable or rejected.
+
+Watchers are isolated per `(target, askingWidget)` pair (preventing cache sharing across widgets with different code-author ACLs), deduplicated across multiple callbacks in the same widget, refreshed automatically on `widget` / cancellation / scope events (for either the target or asking widget), reconnects and tab visibility restore, and torn down when a widget closes, swaps to Guest-authored code, or switches accounts.
+
+| Error code | Meaning |
+| --- | --- |
+| `bad_args` | `messageId` is not a positive safe integer. |
+| `not_allowed` | This widget cannot watch other widgets here (remote or Guest-authored). |
+| `limit_reached` | A widget can watch at most 8 distinct message IDs at once. |
+| `rate_limited` | More than 10 new lookups (`readPublic` + new `watch` targets) in 10 seconds. |
+| `unavailable` | Target does not exist, is not a widget, was cancelled, or is not accessible to the viewer (`Widget state is not available.`). |
 
 ## Fast CI reports (schema v37, Task #262)
 

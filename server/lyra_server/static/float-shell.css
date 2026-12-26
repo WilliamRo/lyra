@@ -48,7 +48,7 @@
 }
 .float-shell[data-phone] { border-radius: 0; border: 0; box-shadow: none; }
 .float-shell[data-phone] .float-grip { display: none; }
-@media (pointer: coarse), (width < 640px) {
+@media (pointer: coarse), (max-width: 959px) {
   .float-shell > header { flex-basis: 46px; padding: 0 4px 0 6px; }
   .float-shell .float-close,
   .comment-sheet .float-close {
@@ -59,7 +59,7 @@
     padding: 0;
   }
 }
-@media (pointer: coarse) and (width >= 640px) {
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
   .float-shell .float-close.ctl-face,
   .comment-sheet .float-close.ctl-face {
     position: relative; isolation: isolate; --ctl-host-bg: transparent;

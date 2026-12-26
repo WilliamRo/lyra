@@ -40,10 +40,11 @@
 
 .md-list { margin: 0 0 .6em; padding-left: 1.4em; }
 .md-list .md-list { margin: .2em 0 .1em; }
-.md-list li { margin: .25em 0; padding-left: .1em; }
+.md-list li { margin: .25em 0; padding-left: .1em; min-width: 0; }
 .md-list li::marker { color: color-mix(in srgb, var(--muted, #5d6577) 80%, var(--text, #1f2328)); }
 ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; }
 .md-task { list-style: none; margin-left: -1.2em; display: flex; gap: .45em; align-items: baseline; }
+.md-task > .md-li-body { flex: 1 1 0; min-width: 0; }
 .md-task-box {
   flex: none; width: .9em; height: .9em; border-radius: 3px; transform: translateY(.1em);
   border: 1.5px solid var(--muted, #6b7385); box-sizing: border-box;
@@ -55,7 +56,7 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
 .md-task.is-done > .md-li-body { color: var(--muted, #6b7385); }
 
 .md-quote {
-  margin: 0 0 .5em; padding: .1em 0 .1em .75em;
+  min-width: 0; margin: 0 0 .5em; padding: .1em 0 .1em .75em;
   border-left: 3px solid var(--line-strong, var(--line, #d5dae2)); color: var(--muted, #5d6577);
 }
 
@@ -89,7 +90,7 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
   border-bottom: 1px dashed var(--muted); border-radius: 0; }
 .md-hash:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 
-.md-code-wrap { margin: 0 0 .5em; border: 1px solid var(--line, #e2e5ea); border-radius: 8px;
+.md-code-wrap { max-width: 100%; margin: 0 0 .5em; border: 1px solid var(--line, #e2e5ea); border-radius: 8px;
   overflow: hidden; background: var(--code, #eef1f5); }
 .md-code-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem;
   padding: .2rem .25rem .2rem .6rem; border-bottom: 1px solid var(--line, #e2e5ea);
@@ -102,7 +103,8 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
 }
 .md-code-copy:hover { --ctl-bg: var(--hover, rgba(45, 91, 210, .08)); background: var(--ctl-host-bg, var(--ctl-bg)); }
 .md-code-copy:focus-visible { outline: 2px solid var(--focus, var(--accent, #2d5bd2)); outline-offset: 1px; }
-.md-pre { margin: 0; padding: .6rem .7rem; overflow-x: auto; white-space: pre; tab-size: 2;
+.md-pre { max-width: 100%; margin: 0; padding: .6rem .7rem; overflow-x: auto; -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain; touch-action: pan-x pan-y pinch-zoom; white-space: pre; tab-size: 2;
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .84em; line-height: 1.5; }
 
 .md-table-wrap { margin: 0 0 .5em; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 8px;
@@ -133,7 +135,8 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
   .md-table th, .md-table td { padding: .36rem .55rem; }
 }
 
-.md-math-block { margin: .3em 0 .6em; overflow-x: auto; overflow-y: hidden; max-width: 100%; }
+.md-math-block { margin: .3em 0 .6em; overflow-x: auto; overflow-y: hidden; max-width: 100%;
+  -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; touch-action: pan-x pan-y pinch-zoom; }
 .md-math-inline .katex { font-size: 1.05em; }
 .md-math-fallback { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .88em;
   color: var(--muted, #5d6577); }
@@ -157,7 +160,7 @@ ol.md-list > li::marker { font-weight: 600; font-variant-numeric: tabular-nums; 
 
 /* GitHub-style callouts: a 3 px accent bar, a compact label with its icon, and a faint wash.
    Each kind sets --co (bar and label) and --co-wash; light-dark() follows the board theme. */
-.md-callout { --co: light-dark(#155ec4, #8ab4f8); --co-wash: light-dark(rgba(21, 94, 196, .055), rgba(138, 180, 248, .08));
+.md-callout { min-width: 0; --co: light-dark(#155ec4, #8ab4f8); --co-wash: light-dark(rgba(21, 94, 196, .055), rgba(138, 180, 248, .08));
   margin: 0 0 .6em; padding: .42em .8em .5em .78em; border-left: 3px solid var(--co); border-radius: 0 8px 8px 0;
   background: var(--co-wash); }
 .md-callout-tip { --co: light-dark(#147231, #81c995); --co-wash: light-dark(rgba(20, 114, 49, .055), rgba(129, 201, 149, .08)); }

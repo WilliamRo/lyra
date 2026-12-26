@@ -277,8 +277,10 @@
     const strReplace = String.prototype.replace, strIdxOf = String.prototype.indexOf;
     const strLower = String.prototype.toLowerCase;
     const arrFrom = Array.from, arrJoin = Array.prototype.join;
-    const setAdd = Set.prototype.add, setHas = Set.prototype.has, setClear = Set.prototype.clear;
+    const setAdd = Set.prototype.add, setHas = Set.prototype.has, setDel = Set.prototype.delete, setClear = Set.prototype.clear;
     const setForEach = Set.prototype.forEach;
+    const setSize = (desc(Set.prototype, 'size') || {}).get;
+    const MapCtor = Map, SetCtor = Set;
     const cmtColors = freeze(['amber', 'peach', 'rose', 'lilac', 'sky', 'mint']);
     const cmtColorSet = new Set(cmtColors);
     const EXCL_SEL = 'input,textarea,select,option,canvas,[contenteditable]:not([contenteditable="false"])';
@@ -894,7 +896,7 @@
       audio: !!(FEAT && FEAT.audio), media: !!(FEAT && FEAT.media),
       files: !!(FEAT && FEAT.files), hdf5: !!(FEAT && FEAT.files && FEAT.hdf5), records: !!(FEAT && FEAT.records),
       open: !!(FEAT && FEAT.open), openTask: !!(FEAT && FEAT.open), storage: !!(FEAT && FEAT.storage),
-      island: !!(FEAT && FEAT.island),
+      island: !!(FEAT && FEAT.island), watch: !!(FEAT && FEAT.watch),
     });
     const send = (msg) => { if (port) apply(post, port, [msg]); };
     const onCancelledRelease = (ev) => {
@@ -1852,6 +1854,90 @@
         clear() { return callMedia('lw:island', { json: null }); },
       });
     }
+    // Task #505: read-only cross-widget public state reads and live subscriptions (viewer ACL authoritative on server).
+    const watchSubs = new MapCtor();
+    const watchLatest = new MapCtor();
+    const watchClone = (v) => (v == null ? null : parse(stringify(v)));
+    if (feat.watch) {
+      listen(window, 'pagehide', () => {
+        bridgeClosed = true;
+        clearPreMedia('The widget is closing.');
+        apply(mapClear, watchSubs, []);
+        apply(mapClear, watchLatest, []);
+      }, false);
+      api.readPublic = (messageId) => {
+        if (!isSafeInt(messageId) || messageId <= 0) {
+          return promReject({ code: 'bad_args', message: 'Message ID must be a positive integer.' });
+        }
+        return callMedia('lw:watch-read', { messageId });
+      };
+      api.watch = (messageId, cb) => {
+        if (typeof cb !== 'function') return () => {};
+        if (!isSafeInt(messageId) || messageId <= 0) {
+          apply(promThen, promResolve(), [() => {
+            try { cb(null, { code: 'bad_args', message: 'Message ID must be a positive integer.' }); } catch (e) { report(e); }
+          }]);
+          return () => {};
+        }
+        let set = apply(mapGet, watchSubs, [messageId]);
+        const first = !set || !(setSize ? apply(setSize, set, []) : set.size);
+        if (!set) { set = new SetCtor(); apply(mapSet, watchSubs, [messageId, set]); }
+        apply(setAdd, set, [cb]);
+        let activeSub = true;
+        if (first) {
+          apply(promThen, callMedia('lw:watch-sub', { messageId }), [
+            () => {},
+            (err) => {
+              const curSet = apply(mapGet, watchSubs, [messageId]);
+              if (curSet !== set || !(setSize ? apply(setSize, curSet, []) : curSet.size)) return;
+              apply(mapDel, watchSubs, [messageId]);
+              apply(mapDel, watchLatest, [messageId]);
+              const eObj = err && typeof err === 'object'
+                ? objAssign({}, err)
+                : { code: 'unavailable', message: 'Widget state is not available.' };
+              const list = [];
+              apply(setForEach, curSet, [(fn) => apply(arrPush, list, [fn])]);
+              for (let i = 0; i < list.length; i++) {
+                try { list[i](null, objAssign({}, eObj)); } catch (e) { report(e); }
+              }
+            },
+          ]);
+        } else {
+          const cached = apply(mapGet, watchLatest, [messageId]);
+          if (cached) {
+            apply(promThen, promResolve(), [() => {
+              if (!activeSub) return;
+              try {
+                cb(cached.ok ? watchClone(cached.snap) : null, cached.ok ? null : objAssign({}, cached.err));
+              } catch (e) { report(e); }
+            }]);
+          }
+        }
+        return () => {
+          if (!activeSub) return;
+          activeSub = false;
+          const curSet = apply(mapGet, watchSubs, [messageId]);
+          if (!curSet) return;
+          apply(setDel, curSet, [cb]);
+          if (!(setSize ? apply(setSize, curSet, []) : curSet.size)) {
+            apply(mapDel, watchSubs, [messageId]);
+            apply(mapDel, watchLatest, [messageId]);
+            if (port) {
+              send({ type: 'lw:watch-unsub', messageId });
+            } else {
+              for (let i = preMediaQueue.length - 1; i >= 0; i--) {
+                const q = preMediaQueue[i];
+                if (q.type === 'lw:watch-sub' && q.data && q.data.messageId === messageId) {
+                  if (q.timer != null && clearTimer) clearTimer(q.timer);
+                  apply(arrSplice, preMediaQueue, [i, 1]);
+                  q.resolve(undefined);
+                }
+              }
+            }
+          }
+        };
+      };
+    }
     // Host-managed P2P audio (asset IDs only; URLs, Blobs, WebRTC and cache stay in the parent board).
     if (feat.audio) {
       const okAsset = (id) => typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
@@ -2208,6 +2294,22 @@
         if (feat.audio && m.state) emit('audio', m.state);
       } else if (m.type === 'lw:records') {
         if (feat.records) emit('records', { rev: m.rev });
+      } else if (m.type === 'lw:watch') {
+        if (feat.watch && isSafeInt(m.messageId) && m.messageId > 0) {
+          const curSet = apply(mapGet, watchSubs, [m.messageId]);
+          if (curSet && (setSize ? apply(setSize, curSet, []) : curSet.size)) {
+            const ok = m.ok === true && m.snapshot && typeof m.snapshot === 'object';
+            const snap = ok ? m.snapshot : null;
+            const err = ok ? null : (m.error && typeof m.error === 'object'
+              ? m.error : { code: 'unavailable', message: 'Widget state is not available.' });
+            apply(mapSet, watchLatest, [m.messageId, { ok, snap, err }]);
+            const list = [];
+            apply(setForEach, curSet, [(fn) => apply(arrPush, list, [fn])]);
+            for (let i = 0; i < list.length; i++) {
+              try { list[i](ok ? watchClone(snap) : null, ok ? null : objAssign({}, err)); } catch (e) { report(e); }
+            }
+          }
+        }
       } else if (m.type === 'lw:media-revoke') {
         if (feat.media) {
           if (m.all === true) mediaClearAll();
@@ -5643,6 +5745,7 @@
       const offered = features(W);
       W.storageOffered = offered.storage;
       W.islandOffered = offered.island;
+      W.watchOffered = offered.watch;
       W.html = bootHead + JSON.stringify(W.nonce) + ',' + JSON.stringify(offered) + ');</' + 'script></head>' + html;
       W.body.classList.remove('is-msg');
       if (!W.shell || W.shell.frame.parentNode !== W.body) mountShell(W);      // a hot swap, or the body was rebuilt meanwhile
@@ -5775,7 +5878,7 @@
       const nextH = bar.hidden ? 0 : bar.offsetHeight;
       if ((W.expanded || W.floating) && nextH !== prevH) fit(W);
     }
-    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W), records: recordsOn(W), open: openOn(W), storage: storageOn(W), island: islandOn(W) }; }
+    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W), records: recordsOn(W), open: openOn(W), storage: storageOn(W), island: islandOn(W), watch: watchOn(W) }; }
     // A frame only ever hears state for the bundle it runs: the newest such state, else the state it booted with.
     function frameState(W) {
       const s = W.state;
@@ -6289,6 +6392,188 @@
           }
         }
       }
+    }
+    // Task #505: read-only cross-widget public state reads & live subscriptions.
+    // Enabled only for this org's own local, non-remote, non-Guest-authored widgets (static or live, including minimized).
+    // Server ACL is authoritative; every failure collapses to one opaque unavailable error.
+    const MAX_WATCH_TARGETS = 8;
+    const WATCH_RATE_MAX = 10;
+    const WATCH_RATE_MS = 10000;
+    const WATCH_UNAVAILABLE = Object.freeze({ code: 'unavailable', message: 'Widget state is not available.' });
+    // Keyed by `${targetMid}:${askingMid}` so distinct asking widgets never share cached snapshots across different author ACLs.
+    const watchHub = new Map(); // wk -> { key, mid, byMid, subs: Set<W>, inflight: Promise|null, refetch: boolean, last: { ok, snapshot?, error? }|null }
+    let watchHubGen = 0;
+    function watchKey(mid, byMid) {
+      return `${mid}:${byMid}`;
+    }
+    function watchOn(W) {
+      return !!(W && W.scope === 'local' && !W.remote && !isGuestAuthored(W));
+    }
+    function watchAllowLookup(W) {
+      const now = Date.now();
+      const recent = W.watchCalls = (W.watchCalls || []).filter((t) => now - t < WATCH_RATE_MS && now >= t);
+      if (recent.length >= WATCH_RATE_MAX) return false;
+      recent.push(now);
+      return true;
+    }
+    function watchNormalizeSnapshot(res, mid) {
+      if (!res || typeof res !== 'object' || Number(res.message_id) !== mid) return null;
+      return {
+        message_id: mid,
+        rev: Number.isSafeInteger(res.rev) ? res.rev : 0,
+        mode: typeof res.mode === 'string' ? res.mode : 'live',
+        title: typeof res.title === 'string' ? res.title : '',
+        display_name: typeof res.display_name === 'string' ? res.display_name : (typeof res.title === 'string' ? res.title : ''),
+        ended: !!res.ended,
+        updated_at: typeof res.updated_at === 'number' ? res.updated_at : 0,
+        public: res.public && typeof res.public === 'object' ? res.public : {},
+      };
+    }
+    function watchPushTo(W, mid, entryLast) {
+      if (!W || !W.port || !W.watchOffered || !watchOn(W) || !W.watchMids || !W.watchMids.has(mid) || !entryLast) return;
+      try {
+        if (entryLast.ok) W.port.postMessage({ type: 'lw:watch', messageId: mid, ok: true, snapshot: entryLast.snapshot });
+        else W.port.postMessage({ type: 'lw:watch', messageId: mid, ok: false, error: { code: WATCH_UNAVAILABLE.code, message: WATCH_UNAVAILABLE.message } });
+      } catch (_e) { /* port closed */ }
+    }
+    function watchFetchUrl(mid, byMid, background) {
+      return `/api/v1/messages/${mid}/widget/public?by=${byMid}` + (background && viewerIsGuest() ? '&passive=1' : '');
+    }
+    function fetchWatchTarget(wk, background) {
+      const entry = watchHub.get(wk);
+      if (!entry || !entry.subs.size) return Promise.resolve(null);
+      if (entry.inflight) { entry.refetch = true; return entry.inflight; }
+      const sess0 = curSessionGen(), acct0 = curAccountGen(), hubGen = watchHubGen;
+      const p = host.api('GET', watchFetchUrl(entry.mid, entry.byMid, !!background)).then((res) => {
+        if (sess0 !== curSessionGen() || acct0 !== curAccountGen() || hubGen !== watchHubGen) return null;
+        const cur = watchHub.get(wk);
+        if (cur !== entry || !entry.subs.size) return null;
+        const snap = watchNormalizeSnapshot(res, entry.mid);
+        entry.last = snap ? { ok: true, snapshot: snap } : { ok: false, error: WATCH_UNAVAILABLE };
+        for (const subW of Array.from(entry.subs)) watchPushTo(subW, entry.mid, entry.last);
+        return entry.last;
+      }, () => {
+        if (sess0 !== curSessionGen() || acct0 !== curAccountGen() || hubGen !== watchHubGen) return null;
+        const cur = watchHub.get(wk);
+        if (cur !== entry || !entry.subs.size) return null;
+        entry.last = { ok: false, error: WATCH_UNAVAILABLE };
+        for (const subW of Array.from(entry.subs)) watchPushTo(subW, entry.mid, entry.last);
+        return entry.last;
+      }).finally(() => {
+        if (entry.inflight === p) entry.inflight = null;
+        if (entry.refetch && watchHub.get(wk) === entry && entry.subs.size
+            && sess0 === curSessionGen() && acct0 === curAccountGen() && hubGen === watchHubGen) {
+          entry.refetch = false;
+          fetchWatchTarget(wk, true);
+        } else {
+          entry.refetch = false;
+        }
+      });
+      entry.inflight = p;
+      return p;
+    }
+    function refreshWatchMatching(evMid) {
+      if (!evMid || !watchHub.size) return;
+      for (const entry of Array.from(watchHub.values())) {
+        if (entry.mid === evMid || entry.byMid === evMid) fetchWatchTarget(entry.key, true);
+      }
+    }
+    function refreshAllWatches() {
+      if (!watchHub.size) return;
+      for (const wk of Array.from(watchHub.keys())) fetchWatchTarget(wk, true);
+    }
+    function clearWidgetWatches(W) {
+      if (!W) return;
+      const byMid = posInt(W.mid);
+      if (W.watchMids) {
+        for (const mid of Array.from(W.watchMids)) {
+          const entry = byMid ? watchHub.get(watchKey(mid, byMid)) : null;
+          if (entry) {
+            entry.subs.delete(W);
+            if (!entry.subs.size) watchHub.delete(entry.key);
+          }
+        }
+        W.watchMids.clear();
+      }
+      W.watchCalls = null;
+    }
+    function clearAllWatches() {
+      watchHubGen += 1;
+      for (const entry of watchHub.values()) {
+        for (const W of entry.subs) {
+          if (W && W.watchMids) W.watchMids.clear();
+        }
+      }
+      watchHub.clear();
+    }
+    async function watchReadCall(W, port, m) {
+      const fail = (code, message) => answer(W, port, m.id, false, { error: { code, message } });
+      const byMid = posInt(W && W.mid);
+      if (!byMid || !W.watchOffered || !watchOn(W)) return fail('not_allowed', 'This widget cannot watch other widgets here.');
+      const mid = posInt(m.messageId);
+      if (!mid) return fail('bad_args', 'Message ID must be a positive integer.');
+      if (!watchAllowLookup(W)) return fail('rate_limited', 'Too many watch lookups at once. Wait a few seconds.');
+      const gen = W.gen, sess0 = curSessionGen(), acct0 = curAccountGen();
+      const stale = () => !port || W.port !== port || W.gen !== gen || cards.get(W.key) !== W
+        || sess0 !== curSessionGen() || acct0 !== curAccountGen() || !watchOn(W);
+      try {
+        const res = await host.api('GET', watchFetchUrl(mid, byMid, false));
+        if (stale()) return;
+        const snap = watchNormalizeSnapshot(res, mid);
+        if (!snap) { fail(WATCH_UNAVAILABLE.code, WATCH_UNAVAILABLE.message); return; }
+        answer(W, port, m.id, true, { result: snap });
+      } catch (_e) {
+        if (!stale()) fail(WATCH_UNAVAILABLE.code, WATCH_UNAVAILABLE.message);
+      }
+    }
+    function watchSubCall(W, port, m) {
+      const fail = (code, message) => answer(W, port, m.id, false, { error: { code, message } });
+      const byMid = posInt(W && W.mid);
+      if (!byMid || !W.watchOffered || !watchOn(W)) return fail('not_allowed', 'This widget cannot watch other widgets here.');
+      const mid = posInt(m.messageId);
+      if (!mid) return fail('bad_args', 'Message ID must be a positive integer.');
+      const wk = watchKey(mid, byMid);
+      if (!W.watchMids) W.watchMids = new Set();
+      if (W.watchMids.has(mid)) {
+        answer(W, port, m.id, true, { result: { message_id: mid } });
+        const existing = watchHub.get(wk);
+        if (existing && existing.last) watchPushTo(W, mid, existing.last);
+        return;
+      }
+      if (W.watchMids.size >= MAX_WATCH_TARGETS) {
+        return fail('limit_reached', `A widget can watch up to ${MAX_WATCH_TARGETS} targets.`);
+      }
+      if (!watchAllowLookup(W)) return fail('rate_limited', 'Too many watch lookups at once. Wait a few seconds.');
+      W.watchMids.add(mid);
+      let entry = watchHub.get(wk);
+      const isNew = !entry;
+      if (!entry) {
+        entry = { key: wk, mid, byMid, subs: new Set(), inflight: null, refetch: false, last: null };
+        watchHub.set(wk, entry);
+      }
+      entry.subs.add(W);
+      answer(W, port, m.id, true, { result: { message_id: mid } });
+      if (!isNew && entry.last && entry.last.ok) {
+        watchPushTo(W, mid, entry.last);
+        if (!entry.inflight) return;
+      }
+      if (!entry.inflight) fetchWatchTarget(wk, false);
+    }
+    function watchUnsubCall(W, m) {
+      const mid = posInt(m && m.messageId);
+      const byMid = posInt(W && W.mid);
+      if (!mid || !byMid || !W || !W.watchMids || !W.watchMids.has(mid)) return;
+      W.watchMids.delete(mid);
+      const entry = watchHub.get(watchKey(mid, byMid));
+      if (entry) {
+        entry.subs.delete(W);
+        if (!entry.subs.size) watchHub.delete(entry.key);
+      }
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && watchHub.size) refreshAllWatches();
+      });
     }
     // Only people the host already shows this viewer there (conversation, org); anyone else is null, like an unknown id.
     function faceFor(W, p) {
@@ -6855,6 +7140,12 @@
         storageCall(W, port, m);
       } else if (m.type === 'lw:island') {
         islandCall(W, port, m);
+      } else if (m.type === 'lw:watch-read') {
+        watchReadCall(W, port, m);
+      } else if (m.type === 'lw:watch-sub') {
+        watchSubCall(W, port, m);
+      } else if (m.type === 'lw:watch-unsub') {
+        watchUnsubCall(W, m);
       } else if (m.type === 'lw:avatars') {
         if (faceSource(W)) faces(W, m); else answer(W, W.port, m.id, true, { result: {} });
       } else if (m.type === 'lw:audio-present' || m.type === 'lw:audio-play' || m.type === 'lw:audio-pause' || m.type === 'lw:audio-seek') {
@@ -7232,6 +7523,7 @@
         if (fRes && fRes.hadLocalRead) W.local = null;
       }
       if (W.islandCalls) { W.lineSent = false; W.islandCalls = null; host.atrium('line', { mid: W.mid, gone: true }); }
+      clearWidgetWatches(W);
       if (W.filesBar && !W.filesBar.hidden) { W.filesBar.hidden = true; W.filesBar.replaceChildren(); }
       if (panW === W) endCardPan(W, true);
       if (W.zoomArmed) {
@@ -7679,6 +7971,12 @@
               if (Wc.m) Wc.m = Object.assign({}, Wc.m, { state: 'cancelled' });
               if (Wc.state) Wc.state = Object.assign({}, Wc.state, { cancelled: true });
             }
+            if (evScope === 'local') refreshWatchMatching(cMid);
+            // Only forward to an already-loaded, rendered Atrium bar (never eagerly lazy-load atrium.js on empty Atrium).
+            if (evScope === 'local' && root.LyraAtrium && typeof document !== 'undefined' && document.getElementById('atrium-line')
+                && typeof host.atrium === 'function' && host.atrium('can', true)) {
+              host.atrium('widget', { message_id: cMid, cancelled: true });
+            }
           }
         }
         return;
@@ -7730,6 +8028,9 @@
           notifyRuntimes();
         }
       }
+      if (type === 'widget' && evScope === 'local' && evId) {
+        refreshWatchMatching(evId);
+      }
       const W = evKey ? cards.get(evKey) : cards.get(key(evScope, d.message_id));
       if (!W) return;
       if (type === 'widget') {
@@ -7738,6 +8039,7 @@
           if (!W.authorEvent || !(r < W.authorEvent.rev)) W.authorEvent = { id: d.author_principal_id, guest: d.is_guest_author, rev: r };
           if (hdf5Mod && !filesEligible(W)) hdf5Mod.terminateWidget(W);
           if (filesMod && !filesEligible(W)) filesMod.revokeOpenHandles(W);
+          if (!watchOn(W)) clearWidgetWatches(W);
           if (W.card) paintAuthor(W);
         }
         if ('last_edited_by' in d) {
@@ -7866,6 +8168,7 @@
     }
     function refreshStaged() {
       for (const tok of pendingLaunches.values()) tok.stale = true;
+      refreshAllWatches();
       for (const W of Array.from(cards.values())) {
         if (!W.staged || W.remote) continue;
         if (W.card) paint(W);
@@ -7887,6 +8190,7 @@
       if (root.LyraWidgetEditor && typeof root.LyraWidgetEditor.onConnectionChange === 'function') {
         root.LyraWidgetEditor.onConnectionChange(up);
       }
+      if (up) refreshAllWatches();
       for (const W of cards.values()) {
         if (W.remote) continue;
         if (W.staged) {
@@ -7972,6 +8276,7 @@
       clearLastClosedWidget({ scope });
       if (lightboxOwner && lightboxOwner.W.scope === scope) closeWidgetLightbox(lightboxOwner.W);
       if (scope === 'local') {
+        clearAllWatches();
         clearWidgetEditorDrafts(viewerIdNow());
         stageSessionGen += 1;
         pendingLaunches.clear();
@@ -8015,6 +8320,7 @@
       cancelDeferredFocusRestore();
       const me = viewerIdNow();
       if (pid != null && me != null && String(pid) !== String(me)) return;
+      clearAllWatches();
       clearLastClosedWidget();
       if (lightboxOwner && lightboxOwner.W.scope === 'local') closeWidgetLightbox(lightboxOwner.W);
       stageSessionGen += 1;

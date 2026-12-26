@@ -794,6 +794,15 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
   .conv-group-head.is-tab-head > .pager-spacer { display: none; }
   .conv-group-head .list-pager-range { display: none; }
 }
+@media (width >= 640px) and (pointer: coarse) {
+  @container conv-list (max-width: 356px) {
+    .conv-group-head.is-tab-head { flex-wrap: wrap; row-gap: .25rem; }
+    .conv-group-head.is-tab-head .conv-seg { flex: 1 0 100%; }
+    .conv-group-head.is-tab-head > .pager { margin-left: auto; }
+    .conv-group-head.is-tab-head > .pager-spacer { display: none; }
+    .conv-group-head .list-pager-range { display: none; }
+  }
+}
 .conv-group-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: .4rem; min-height: 30px; padding: .2rem .35rem;
   font-size: .8rem; font-weight: 600; color: var(--muted); border-radius: 8px; text-align: left; }
 .conv-group-toggle:hover { --ctl-bg: var(--hover); color: var(--text); background: var(--ctl-host-bg, var(--ctl-bg)); }
@@ -1853,6 +1862,7 @@ dialog.sheet .sheet-form .sheet-actions {
   button.add-btn, .pager-btn, .pager-spacer-btn, .icon-btn, .conv-pin,
   .toast-close, .quota-alert .quota-hide { width: 44px; height: 44px; }
   .conv-expand { height: 44px; min-width: 44px; justify-content: center; }
+  .task-badge-btn { min-width: 44px; min-height: 44px; }
 }
 /* Phones: the sender's avatar moves into the bubble head, so the bubble gets the full row
    instead of a 28 px gutter that only made sense while the avatar was on screen. */
@@ -1909,7 +1919,7 @@ dialog.sheet .sheet-form .sheet-actions {
 .fav-foot svg { width: 12px; height: 12px; }
 .help-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 #fav-open[hidden], .fav-count[hidden], .fav-foot[hidden] { display: none; }
-@media (width >= 640px) and (pointer: coarse) {
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
   .fav-btn.icon-btn { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
 }
 @media (max-width: 440px) {
@@ -1921,7 +1931,7 @@ dialog.sheet .sheet-form .sheet-actions {
 .me-chip { display: inline-flex; align-items: center; justify-content: center; gap: .35rem;
   min-height: 36px; padding: 2px 6px; border: 0; background: transparent; color: var(--text); font-weight: 600; }
 .me-chip:hover:not(:disabled) { --ctl-bg: var(--hover); background: var(--ctl-host-bg, var(--ctl-bg)); }
-@media (width >= 640px) and (pointer: coarse) {
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
   .me-chip { min-width: 44px; min-height: 44px; }
 }
 @media (max-width: 359px) {
@@ -2182,7 +2192,8 @@ body.is-roster-dragging #lyra-tip { display: none; }
   .tab, .seg-btn, .filter, .conv-pin, .agent-actions button,
   .list-row button, .msg-foot .quiet, .conn-banner button, .rail-actions button,
   .quota-alert .quota-show, .mode-seg .seg-btn, .conv-group-toggle, .conv-more, .needs-more,
-  .load-earlier, .latest-pill, .toast-action, .task-pager .filter, .task-pager select, .lw-audit-btn { min-height: 44px; }
+  .load-earlier, .latest-pill, .toast-action, .task-pager .filter, .task-pager select, .lw-audit-btn,
+  .quiet-disclosure, .guest-disclosure { min-height: 44px; }
   .lyra-select .select-trigger, .lyra-select[data-size="compact"] .select-trigger { height: 44px; min-height: 44px; }
   .task-pager-num { min-width: 44px; }
   .list-pager .pager-btn { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }

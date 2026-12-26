@@ -18,3 +18,6 @@
 .wd-after select { width: auto; }
 .wd-after.is-off { color: var(--muted); }
 .wd-note { margin: 0; font-size: .78rem; color: var(--muted); line-height: 1.45; }
+@media (pointer: coarse), (max-width: 959px) {
+  .wd-section .wd-switch { min-height: 44px; }
+}

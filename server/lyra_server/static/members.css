@@ -35,10 +35,10 @@
   .auto-row { grid-template-columns: 24px minmax(0, 1fr); }
 }
 @media (pointer: coarse), (max-width: 959px) {
-  .reassign-strip .keep { min-height: 44px; }
+  .reassign-strip .keep, .reassign-strip button { min-height: 44px; }
 }
 @media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
-  .assign-mode button, .auto-count button, .reassign-strip button, .auto-empty button { min-height: 44px; }
+  .assign-mode button, .auto-count button, .auto-empty button { min-height: 44px; }
 }
 .gs-btn, .gs-mobile { display: inline-flex; align-items: center; min-width: 0; gap: .4rem;
   padding: .2rem .4rem; border: 1px solid transparent; background: transparent; color: var(--text); }
@@ -192,7 +192,8 @@ html[data-kb="1"] .drawer-sheet { padding-bottom: 0; }
   #members-close, #members-add, .drawer-prompt button, .drawer-actions button,
   .picker-heading button, .drawer-row .member-msg-btn { min-height: 44px; }
   #members-close, .member-controls .icon-btn, .member-chip .chip-remove { min-height: 44px; min-width: 44px; }
-  .lead-radio { min-height: 36px; min-width: 36px; }
+  .lead-radio { min-height: 44px; min-width: 44px; }
+  .member-memory { display: inline-flex; align-items: center; min-height: 44px; }
 }
 .drawer-settings { padding: .5rem .85rem .6rem; border-bottom: 1px solid var(--line); }
 .drawer-settings .hdr-ctl { justify-content: flex-end; }
@@ -330,4 +331,8 @@ html[data-kb="1"] .drawer-sheet { padding-bottom: 0; }
   .conv-header.is-group .conv-overflow-btn:active::before { background: var(--selected); border-color: var(--line); }
   .conv-header.is-group .conv-overflow-btn[aria-expanded="true"]::before { background: var(--info-wash); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
   .conv-header.is-group .conv-overflow-btn[aria-expanded="true"] { color: var(--accent); }
+}
+@media (pointer: coarse), (max-width: 959px) {
+  .conv-face-btn { min-width: 44px; min-height: 44px; }
+  .conv-actions-menu .ctx-item { min-height: 44px; }
 }

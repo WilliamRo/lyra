@@ -44,14 +44,15 @@ html[data-kb-fit="minimal"] .pinned-bar { display: none; }
 .pinned-pop-foot { flex: none; border-top: 1px solid var(--line); }
 .pinned-pop-foot .list-pager { margin-top: 0; border-top: 0; padding: .35rem .6rem; }
 
-@media (max-width: 640px), (hover: none), (pointer: coarse) {
+@media (max-width: 959px), (hover: none), (pointer: coarse) {
   .pinned-bar { height: 44px; min-height: 44px; padding-right: .35rem; }
   .pinned-bar-jump, .pinned-bar-count { height: 44px; min-height: 44px; }
   .pinned-bar-float { position: relative; z-index: 1; }
   .pinned-bar-float::after { content: ""; position: absolute; inset: -9px -5px; }
   .pinned-bar-count { padding: 0 .6rem; }
+  .pinned-row-main { min-height: 44px; align-items: center; }
 }
-@media (width >= 640px) and ((hover: none) or (pointer: coarse)), (width: 640px) {
+@media (640px <= width <= 959px), (width >= 640px) and ((hover: none) or (pointer: coarse)) {
   button.pinned-row-unpin, button.pinned-row-float { min-height: 44px; min-width: 44px; padding: .25rem .6rem; }
   .pinned-pop-close { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
   .pinned-pop-foot .pager-btn { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }

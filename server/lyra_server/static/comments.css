@@ -604,8 +604,8 @@ html[data-kb-fit="minimal"] .float-shell[data-phone] .comment-draft-input { max-
   .float-shell[data-phone] .comment-draft-input { max-height: 58px; }
 }
 
-/* Touch & phone (<640px) sizing: 16px inputs, >=44px hit targets, 34px/30px painted faces */
-@media (pointer: coarse), (width < 640px) {
+/* Touch, tablet (<=959px) & phone (<640px) sizing: 16px inputs, >=44px hit targets, 34px/30px painted faces */
+@media (pointer: coarse), (max-width: 959px) {
   .comment-reply-input,
   .comment-draft-input {
     font-size: max(16px, 1rem); line-height: 1.25;
@@ -661,7 +661,7 @@ html[data-kb-fit="minimal"] .float-shell[data-phone] .comment-draft-input { max-
   }
   .comment-composer-bar { padding: 0 6px; }
 }
-@media (pointer: coarse) and (width >= 640px) {
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
   :is(.comment-head-btn, .comment-jump, .comment-msg-status button.quiet, .comment-send-btn).ctl-face {
     position: relative; isolation: isolate; --ctl-host-bg: transparent;
     background: transparent; border: 0;

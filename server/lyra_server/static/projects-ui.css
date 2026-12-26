@@ -125,10 +125,9 @@
 }
 @media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
   .proj-card > .proj-chat, .task-side .task-chat { width: 44px; height: 44px; }
-}
-@media (width >= 640px) and (pointer: coarse) {
-  .project-guests-btn, .pg-actions button { min-height: 44px; }
+  .project-guests-btn, .pg-actions button { min-height: 44px; min-width: 44px; }
   .project-guests-btn { padding-inline: .6rem; }
+  #pane-projects .filter, .task-side .quiet { min-width: 44px; justify-content: center; }
 }
 @media (width < 640px) {
   .proj-list-wrap, .proj-detail { border: 0; border-radius: 0; }
