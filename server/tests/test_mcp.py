@@ -940,10 +940,10 @@ class McpPhase1Tests(unittest.TestCase):
       'read_attachment', 'upload_attachment', 'update_avatar',
       'widget_send', 'widget_state', 'widget_collaborators', 'widget_bot', 'widget_audit', 'widget_action', 'widget_reject', 'widget_chat_list', 'widget_chat_send',
       'widget_rename', 'widget_list', 'widget_search', 'widget_code',
-      'atrium', 'widget_records', 'wakeup',
+      'atrium', 'widget_records', 'widget_inspect', 'wakeup',
     }
-    self.assertEqual(len(expected_tools), 64)
-    self.assertEqual(len(d_tl['result']['tools']), 64)
+    self.assertEqual(len(expected_tools), 65)
+    self.assertEqual(len(d_tl['result']['tools']), 65)
     self.assertEqual(set(tools_by_name), expected_tools)
     for tname, tdef in tools_by_name.items():
       self.assertIs(tdef['inputSchema']['additionalProperties'], False, tname)

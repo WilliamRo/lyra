@@ -424,9 +424,35 @@ _RECORD_TOOLS = (
 )
 
 
+_WIDGET_INSPECT_TOOLS = (
+  _tool_schema(
+    'widget_inspect',
+    'Read-only inspection of any readable HTML widget in an isolated zero-network renderer: '
+    'op="outline" (default) discovers tabs, sub-controls, figures (svg/canvas/img/table), headings, captions, legends, CSS custom properties, and bounded rendered text; '
+    'op="figure" returns sanitized generated <svg> markup (format="auto"|"svg") or a crisp 2x DPR PNG/WebP image block (format="image" or non-SVG figures, optionally including the enclosing card); '
+    'op="snapshot" returns a crisp visual PNG/WebP image block of the active tab or full page (height capped at 4096 px) plus rendered text and figure index. '
+    'Runs strictly read-only with only public state plus the caller\'s own private state.',
+    ('message_id',),
+    message_id=_pos_int_schema(),
+    op={'type': 'string', 'enum': ['outline', 'figure', 'snapshot'], 'default': 'outline'},
+    tab={'type': 'string', 'maxLength': 120, 'description': 'Optional tab_id or tab label to inspect.'},
+    sub_control={'type': 'string', 'maxLength': 120, 'description': 'Optional sub-control button label to click before capturing.'},
+    figure_id={'type': 'string', 'maxLength': 120, 'description': 'Figure ID from outline (or element DOM id).'},
+    figure_index={'type': 'integer', 'minimum': 1, 'maximum': 500, 'description': '1-based figure index within the active or requested tab.'},
+    format={'type': 'string', 'enum': ['auto', 'svg', 'image'], 'default': 'auto'},
+    include_card={'type': 'boolean', 'default': True, 'description': 'When capturing a figure image, include its enclosing figure card (heading/caption/legend).'},
+    full_page={'type': 'boolean', 'default': False, 'description': 'For op="snapshot", capture the full vertical scroll height (capped at 4096 px).'},
+    theme={'type': 'string', 'enum': ['light', 'dark'], 'default': 'light'},
+    width={'type': 'integer', 'minimum': 360, 'maximum': 1600, 'default': 1280},
+    max_bytes={'type': 'integer', 'minimum': 1024, 'maximum': 262144},
+  ),
+)
+
+
 MCP_TOOLS = (
   *_SKILL_TOOLS,
   *_WIDGET_TOOLS,
+  *_WIDGET_INSPECT_TOOLS,
   *_RECORD_TOOLS,
   *_ATRIUM_TOOLS,
   # --- Core conversations, delivery queue & tasks (9) ----------------------
@@ -2084,9 +2110,47 @@ def _h_wakeup(app, principal, args):
   raise JsonRpcError(200, -32602, 'action must be set, list, or cancel')
 
 
+def _h_widget_inspect(app, principal, args):
+  _check_allowed_args(
+    'widget_inspect', args,
+    frozenset({
+      'message_id', 'op', 'tab', 'sub_control', 'figure_id', 'figure_index',
+      'format', 'include_card', 'full_page', 'theme', 'width', 'max_bytes',
+    }),
+  )
+  if principal['kind'] == 'guest':
+    raise ApiError(403, 'widget_inspect_forbidden', 'widget_inspect is not available to Guests')
+  if principal['kind'] != 'agent':
+    raise ApiError(403, 'agent_required')
+  mid = _req_int(args, 'message_id')
+  raw_opts = {k: v for k, v in args.items() if k != 'message_id'}
+
+  def _refresh():
+    read_scope.check_mcp_credential(app, principal)
+    return app._principal(app.db.conn, principal['id'])
+
+  def _check_ra(live_p):
+    return _read_all(app, live_p)
+
+  res = app.widget_inspect(
+    principal, mid, raw_opts,
+    check_read_all=_check_ra,
+    refresh_principal=_refresh,
+    audit_operation='widget_inspect',
+  )
+  meta = res['meta']
+  if res['image_bytes'] is not None:
+    b64 = base64.b64encode(res['image_bytes']).decode('ascii')
+    return 200, {}, _tool_ok_blocks(meta, [{'type': 'image', 'data': b64, 'mimeType': res['image_mime']}])
+  if res['svg'] is not None:
+    return 200, {}, _tool_ok_blocks(meta, [{'type': 'text', 'text': res['svg']}])
+  return 200, {}, _tool_ok(meta)
+
+
 _HANDLERS = {
   **{t['name']: _widget_handler(t) for t in _WIDGET_TOOLS},
   **{t['name']: _skill_handler(t) for t in _SKILL_TOOLS},
+  'widget_inspect': _h_widget_inspect,
   'widget_records': _h_widget_records,
   'atrium': _h_atrium,
   'wakeup': _h_wakeup,

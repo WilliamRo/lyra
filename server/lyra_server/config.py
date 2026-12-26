@@ -569,6 +569,12 @@ class Settings:
   p2p_turn_max_active_org: int = 4
   p2p_turn_max_mints_per_viewer_per_hour: int = 3
   p2p_turn_max_fallbacks_org_per_day: int = 20
+  # Task #516: read-only sandboxed HTML widget inspection (MCP widget_inspect + HTTP).
+  widget_inspect_chrome: str = ''
+  widget_inspect_max_concurrent: int = 2
+  widget_inspect_timeout_sec: int = 15
+  widget_inspect_cache_max_bytes: int = 64 * 1024 * 1024
+  widget_inspect_cache_max_entries: int = 200
   extra: dict = field(default_factory=dict)
 
   # --- derived -------------------------------------------------------------
@@ -596,6 +602,10 @@ class Settings:
   @property
   def atrium_icons_path(self):
     return self.data_path / 'atrium_icons'
+
+  @property
+  def widget_inspect_cache_path(self):
+    return self.data_path / 'widget_inspect_cache'
 
   @property
   def tls(self):
@@ -837,6 +847,12 @@ def validate(s):
     problems.append('LYRA_GUEST_SHELL_REMEMBER_DAYS must be between 1 and 90')
   if min(s.guest_max_sse_per_principal, s.guest_max_sse_total, s.guest_last_used_flush_sec) <= 0:
     problems.append('guest SSE caps and flush intervals must be positive')
+  if not 1 <= s.widget_inspect_max_concurrent <= 8:
+    problems.append('LYRA_WIDGET_INSPECT_MAX_CONCURRENT must be between 1 and 8')
+  if not 2 <= s.widget_inspect_timeout_sec <= 60:
+    problems.append('LYRA_WIDGET_INSPECT_TIMEOUT_SEC must be between 2 and 60')
+  if min(s.widget_inspect_cache_max_bytes, s.widget_inspect_cache_max_entries) < 0:
+    problems.append('LYRA_WIDGET_INSPECT_CACHE_MAX_BYTES and LYRA_WIDGET_INSPECT_CACHE_MAX_ENTRIES must be nonnegative')
   if s.guest_trusted_origins:
     try:
       parse_trusted_origins_csv(s.guest_trusted_origins)

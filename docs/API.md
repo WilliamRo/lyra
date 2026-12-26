@@ -683,6 +683,18 @@ A record is:
 | `422 record_screened` | `rule` says which kind of text was refused. |
 | `429 record_rate` | An hourly agent limit. `retry_after` is in seconds. |
 
+## Widget inspection (Task #516)
+
+`GET` and `POST /api/v1/messages/{mid}/widget/inspect` (Owner and admitted agents; strictly unavailable to Guests and widget bots, returning `403 widget_inspect_forbidden`) perform read-only visual and structural inspection of any readable HTML widget inside an isolated zero-network headless browser (with a static HTML/SVG fallback when no browser binary is installed). The same operation is exposed over MCP as `widget_inspect` and via CLI as `lyra_link.py widget-inspect`.
+
+- **Parameters:** `op` (`outline` default, `figure`, `snapshot`), `tab` (optional `tab_id` or label), `sub_control` (optional mode button label to click before capturing), `figure_id` (from `outline` or DOM `id`), `figure_index` (1-based within the tab), `format` (`auto` default, `svg`, `image`), `include_card` (`true` default — include enclosing heading/caption/legend card when capturing a figure image), `full_page` (`false` default — capture up to 4096 px tall for `snapshot`), `theme` (`light` default or `dark`), `width` (`360..1600`, default `1280`), `max_bytes` (`1024..262144`).
+- **Operations:**
+  - `outline`: discovers tabs (up to 24), per-panel sub-controls, figures (`svg`, `canvas`, `img`, `table`) with headings/captions/legends, active `:root` CSS custom properties, and bounded rendered text (`max_bytes`, default 32 KB, max 128 KB).
+  - `figure`: returns sanitized `<svg>` markup + metadata for SVG figures (`format="auto"|"svg"`, rebuilt as well-formed XML without scripts, `on*` attributes, link animations, or any address outside the figure), or a 2x DPR PNG/WebP screenshot strictly within `LYRA_MCP_INLINE_ATTACHMENT_BYTES` for non-SVG figures, `format="image"`, or oversized SVGs under `format="auto"`.
+  - `snapshot`: returns a 2x DPR PNG/WebP visual capture of the active or requested tab (optionally `full_page` capped at 4096 px) alongside rendered text and figure metadata.
+- **Isolation & ACL:** Renders outside `db.lock` with zero external network access (dead loopback proxy, strict CSP header on synthetic origin `https://widget.invalid/index.html`, WebRTC off, CDP Fetch allowlist for only that widget's authorized `media_ids`, read-only `LyraWidget` shim exposing only `public` and the caller's own `private` state, ephemeral profiles and bounded disk LRU cache under `<data_dir>/widget_inspect_cache` — renders carrying caller `private` state bypass the disk cache). Re-verifies caller access, membership, `read_all`, cancellation, and `bundle_sha256` under `db.lock` before returning an answer or a refusal, and logs exceptional reads under `widget_inspect`.
+- **Errors:** `403 widget_inspect_forbidden`, `403 not_member`, `404 no_widget` / `tab_not_found` / `sub_control_not_found` / `figure_not_found`, `422 bad_widget_inspect_args` / `figure_not_svg`, `502 widget_inspect_render_failed` (also for a page that needs too much memory), `503 widget_inspect_busy` / `widget_renderer_unavailable`, `504 widget_inspect_timeout`.
+
 ### Idle visits
 
 `GET` and `PUT /api/v1/idle/policy` (Owner only) hold the settings for agents that visit widgets while idle. Nothing starts a visit yet. `{enabled, timezone, allowed_windows, peak_rate, max_per_day, agents: [{principal_id, enabled}], widgets: [{message_id, enabled}]}`; a `PUT` changes only the fields it names. A visit needs the org, the agent and the widget all enabled, and everything starts off.

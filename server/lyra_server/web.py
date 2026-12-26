@@ -2,6 +2,7 @@
 # web.py: Stdlib HTTP(S) front end: routing, auth, static files, SSE.
 # =============================================================================
 
+import base64
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
@@ -2042,6 +2043,51 @@ def h_widget_bundle(ctx, mid):
     raise ApiError(422, 'bad_bundle_sha256')
   return ctx.app.widget_bundle(ctx.principal, int(mid), include_all=ctx.can_read_all,
                                sha256=stamps[0] if stamps else None)
+
+
+@route('GET', r'/api/v1/messages/(\d{1,19})/widget/inspect', SHARED)
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/inspect', SHARED)
+def h_widget_inspect(ctx, mid):
+  if ctx.is_guest or ctx.is_widget_bot or (ctx.principal and ctx.principal['kind'] == 'guest'):
+    raise ApiError(403, 'widget_inspect_forbidden', 'widget_inspect is not available to Guests')
+  if ctx.h.command == 'POST':
+    raw_args = ctx.body()
+  else:
+    q = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True)
+    if any(len(v) > 1 for v in q.values()):
+      raise ApiError(422, 'bad_widget_inspect_args', 'duplicate query parameter')
+    raw_args = {k: v[0] for k, v in q.items()}
+  is_agent = ctx.principal is not None and ctx.principal['kind'] == 'agent'
+
+  def _refresh():
+    if is_agent:
+      _refresh_agent(ctx)
+      return ctx.principal
+    tok = ctx.cookie()
+    user = ctx.app.user_for_cookie(tok, touch=False) if tok else None
+    if not user or user['role'] != 'admin':
+      raise ApiError(403, 'widget_inspect_forbidden', 'session is no longer active')
+    return ctx.app._principal(ctx.app.db.conn, user['principal_id'])
+
+  def _check_ra(live_p):
+    if is_agent:
+      return can_read_all(live_p, False)
+    return bool(ctx.is_admin)
+
+  res = ctx.app.widget_inspect(
+    ctx.principal, int(mid), raw_args,
+    check_read_all=_check_ra,
+    refresh_principal=_refresh,
+    audit_operation='rest:widget_inspect',
+  )
+  out = dict(res['meta'])
+  if res['svg'] is not None:
+    out['svg'] = res['svg']
+  if res['image_bytes'] is not None:
+    out['image_base64'] = base64.b64encode(res['image_bytes']).decode('ascii')
+    out['image_mime'] = res['image_mime']
+    out['image_bytes'] = len(res['image_bytes'])
+  return out
 
 
 @route('GET', r'/api/v1/messages/(\d{1,19})/widget', SHARED)

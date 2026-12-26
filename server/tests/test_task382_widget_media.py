@@ -676,7 +676,7 @@ class WidgetMediaSecurityGuestBotMcpTests(_WidgetMediaBase):
     # MCP parity: 0 new tools (58 total), widget_send/widget_state media_attachment_ids, and deterministic read_attachment!
     st_tl, tl_res = ctrl.call('POST', '/mcp', {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list', 'params': {}})
     self.assertEqual(st_tl, 200)
-    self.assertEqual(len(tl_res['result']['tools']), 64)
+    self.assertEqual(len(tl_res['result']['tools']), 65)
 
     k, sc_ws = self._mcp(ctrl, 'widget_state', {'message_id': mid})
     self.assertEqual(k, 'ok', sc_ws)

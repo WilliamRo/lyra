@@ -4517,6 +4517,101 @@ class TaskCliPolishTests(Base):
       self.assertEqual(calls[-1], ('cancel', 31, 'done'))
 
 
+class WidgetInspectCliTests(Base):
+  def test_client_and_cli_widget_inspect_outline_svg_and_image_out(self):
+    c = client.Client('http://localhost')
+    c.request = Mock(return_value={'op': 'outline', 'tabs': [], 'figures': []})
+    res = c.widget_inspect(
+      42, op='figure', tab='results', sub_control='Log Scale', figure_id='results:fig-1',
+      figure_index=1, format='image', include_card=False, full_page=False,
+      theme='dark', width=1024, max_bytes=65536,
+    )
+    self.assertEqual(res['op'], 'outline')
+    self.assertEqual(
+      c.request.call_args,
+      unittest.mock.call(
+        'POST',
+        '/api/v1/messages/42/widget/inspect',
+        {
+          'op': 'figure', 'tab': 'results', 'sub_control': 'Log Scale',
+          'figure_id': 'results:fig-1', 'figure_index': 1, 'format': 'image',
+          'include_card': False, 'full_page': False, 'theme': 'dark',
+          'width': 1024, 'max_bytes': 65536,
+        },
+        timeout=70,
+        retries=0,
+      ),
+    )
+
+    c_long = client.Client('http://localhost', timeout=95.0)
+    c_long.request = Mock(return_value={'op': 'outline'})
+    c_long.widget_inspect(42)
+    self.assertEqual(
+      c_long.request.call_args,
+      unittest.mock.call('POST', '/api/v1/messages/42/widget/inspect', {'op': 'outline'}, timeout=95.0, retries=0),
+    )
+
+    calls = []
+    png_bytes = b'\x89PNG\r\n\x1a\nFAKEPNG'
+    svg_text = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>'
+
+    class FakeClient:
+      def widget_inspect(self, mid, **kw):
+        calls.append((mid, kw))
+        if kw.get('format') == 'svg':
+          return {'message_id': mid, 'op': 'figure', 'format': 'svg', 'svg': svg_text, 'svg_bytes': len(svg_text)}
+        if kw.get('op') == 'snapshot':
+          return {
+            'message_id': mid, 'op': 'snapshot', 'format': 'image',
+            'image_mime': 'image/png', 'image_bytes': len(png_bytes),
+            'image_base64': base64.b64encode(png_bytes).decode('ascii'),
+          }
+        return {'message_id': mid, 'op': 'outline', 'renderer': 'chrome', 'tabs': [], 'figures': []}
+
+    with tempfile.TemporaryDirectory() as tmpdir, \
+         patch.object(lyra_link, '_client', return_value=FakeClient()), \
+         patch.object(lyra_link, '_resolve', side_effect=lambda h: h or 'bot'):
+      buf = io.StringIO()
+      with contextlib.redirect_stdout(buf):
+        rc = lyra_link.main(['widget-inspect', '77', '--handle', 'bot'])
+      self.assertEqual(rc, 0)
+      parsed = json.loads(buf.getvalue())
+      self.assertEqual(parsed['message_id'], 77)
+      self.assertEqual(calls[-1][0], 77)
+      self.assertEqual(calls[-1][1]['op'], 'outline')
+
+      svg_out = Path(tmpdir) / 'fig.svg'
+      buf = io.StringIO()
+      with contextlib.redirect_stdout(buf):
+        rc = lyra_link.main([
+          'widget-inspect', 'bot', '77', '--op', 'figure', '--tab', 't1',
+          '--sub-control', 'Mode B', '--figure', 't1:fig-1', '--format', 'svg',
+          '--out', str(svg_out),
+        ])
+      self.assertEqual(rc, 0)
+      parsed = json.loads(buf.getvalue())
+      self.assertEqual(parsed['written_to'], str(svg_out))
+      self.assertNotIn('svg', parsed)
+      self.assertEqual(svg_out.read_text(encoding='utf-8'), svg_text)
+      self.assertEqual(calls[-1][1]['sub_control'], 'Mode B')
+
+      png_out = Path(tmpdir) / 'snap.png'
+      buf = io.StringIO()
+      with contextlib.redirect_stdout(buf):
+        rc = lyra_link.main([
+          'widget-inspect', '--message', '77', '--handle', 'bot', '--op', 'snapshot',
+          '--full-page', '--theme', 'dark', '--width', '900', '--no-card', '--out', str(png_out),
+        ])
+      self.assertEqual(rc, 0)
+      parsed = json.loads(buf.getvalue())
+      self.assertEqual(parsed['written_to'], str(png_out))
+      self.assertNotIn('image_base64', parsed)
+      self.assertEqual(png_out.read_bytes(), png_bytes)
+      self.assertTrue(calls[-1][1]['full_page'])
+      self.assertIs(calls[-1][1]['include_card'], False)
+      self.assertEqual(calls[-1][1]['theme'], 'dark')
+      self.assertEqual(calls[-1][1]['width'], 900)
+
 
 if __name__ == '__main__':
   unittest.main()

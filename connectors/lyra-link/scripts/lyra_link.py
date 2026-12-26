@@ -3,6 +3,7 @@
 # =============================================================================
 
 import argparse
+import base64
 from datetime import datetime, timedelta, timezone
 import difflib
 import hashlib
@@ -1458,6 +1459,19 @@ def _normalize_cli_args(a, invoked=None, *, marker_exists=False):
     a.handle = handle
     _cleanup_parse_attrs(a, 'tokens', 'message_opt')
     return
+  if cmd == 'widget-inspect':
+    msg_id, handle = _parse_id_and_handle_tokens(
+      getattr(a, 'tokens', None), getattr(a, 'message_opt', None), opt_handle, 'message ID')
+    if msg_id is None:
+      if invoked is not None:
+        invoked.error('a message ID is required (positional or --message)')
+      raise ValueError('a positive message ID is required')
+    if msg_id <= 0 or msg_id >= 2**63:
+      raise ValueError('a positive message ID is required')
+    a.message = int(msg_id)
+    a.handle = handle
+    _cleanup_parse_attrs(a, 'tokens', 'message_opt')
+    return
   if cmd == 'history':
     handle = _resolve_handles(getattr(a, 'pos_handle', None), opt_handle)
     if a.with_ is not None and a.conversation is not None:
@@ -2020,6 +2034,64 @@ def widget_commands(sub):
     else:
       p.add_argument('--action-id', type=int, required=True)
       p.add_argument('--reason', required=True)
+
+  wi = sub.add_parser(
+    'widget-inspect',
+    help='read-only inspection of an HTML widget (tabs, figures, sanitized SVG, or PNG/WebP render)',
+  )
+  wi.add_argument('tokens', nargs='*', metavar='[handle] [message_id]',
+                  help='widget message ID (and optional handle)')
+  _add_handle_option(wi)
+  wi.add_argument('--message', '--message-id', dest='message_opt', type=int, metavar='ID',
+                  help='widget message ID')
+  wi.add_argument('--op', choices=('outline', 'figure', 'snapshot'), default='outline',
+                  help='inspection operation (default: outline)')
+  wi.add_argument('--tab', help='optional tab_id or tab label')
+  wi.add_argument('--sub-control', dest='sub_control', help='optional sub-control button label to click first')
+  wi.add_argument('--figure', '--figure-id', dest='figure_id', help='figure_id from outline or DOM id')
+  wi.add_argument('--figure-index', dest='figure_index', type=int, help='1-based figure index in tab')
+  wi.add_argument('--format', choices=('auto', 'svg', 'image'), default='auto',
+                  help='output format for op=figure (default: auto)')
+  wi.add_argument('--no-card', dest='no_card', action='store_true',
+                  help='crop figure image tightly without enclosing figure card')
+  wi.add_argument('--full-page', dest='full_page', action='store_true',
+                  help='for op=snapshot, capture full page height (up to 4096 px)')
+  wi.add_argument('--theme', choices=('light', 'dark'), default='light',
+                  help='color theme for rendering (default: light)')
+  wi.add_argument('--width', type=int, help='viewport width in CSS pixels (360..1600, default 1280)')
+  wi.add_argument('--max-bytes', dest='max_bytes', type=int, help='byte cap for rendered text or SVG (1024..262144)')
+  wi.add_argument('--out', type=Path, metavar='PATH',
+                  help='write returned image (PNG/WebP) or SVG payload to this file')
+
+
+def widget_inspect_command(a):
+  client = _client(_resolve(a.handle))
+  res = client.widget_inspect(
+    a.message,
+    op=a.op,
+    tab=a.tab,
+    sub_control=a.sub_control,
+    figure_id=a.figure_id,
+    figure_index=a.figure_index,
+    format=a.format,
+    include_card=False if a.no_card else None,
+    full_page=True if a.full_page else None,
+    theme=a.theme,
+    width=a.width,
+    max_bytes=a.max_bytes,
+  )
+  if a.out is not None and isinstance(res, dict):
+    out_path = Path(a.out)
+    if res.get('image_base64'):
+      raw = base64.b64decode(res['image_base64'])
+      store.atomic_write_bytes(out_path, raw)
+      res = {k: v for k, v in res.items() if k != 'image_base64'}
+      res['written_to'] = str(out_path)
+    elif res.get('svg') is not None:
+      store.atomic_write_bytes(out_path, str(res['svg']).encode('utf-8'))
+      res = {k: v for k, v in res.items() if k != 'svg'}
+      res['written_to'] = str(out_path)
+  return res
 
 
 def widget_command(a, access=None):
@@ -2978,6 +3050,8 @@ def main(argv=None):
       out(link.link(a.handle, SCRIPT))
     elif a.cmd in ('widget-state', 'widget-code', 'widget-reject'):
       out(widget_command(a))
+    elif a.cmd == 'widget-inspect':
+      out(widget_inspect_command(a))
     elif a.cmd == 'attachment-read':
       out(attachment_read(a))
     elif a.cmd == 'attachment-upload':

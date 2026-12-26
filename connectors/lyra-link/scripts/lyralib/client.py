@@ -758,6 +758,23 @@ class Client:
   def widget_code(self, mid, op):
     return self.request('POST', f'/api/v1/messages/{int(mid)}/widget/code', {'op': op}, retries=0)
 
+  def widget_inspect(self, mid, *, op='outline', tab=None, sub_control=None, figure_id=None,
+                     figure_index=None, format=None, include_card=None, full_page=None,
+                     theme=None, width=None, max_bytes=None):
+    mid = _require_int64(mid, 'message_id', minimum=1)
+    payload = {'op': op}
+    for key, val in (
+      ('tab', tab), ('sub_control', sub_control), ('figure_id', figure_id),
+      ('figure_index', figure_index), ('format', format), ('include_card', include_card),
+      ('full_page', full_page), ('theme', theme), ('width', width), ('max_bytes', max_bytes),
+    ):
+      if val is not None:
+        payload[key] = val
+    return self.request(
+      'POST', f'/api/v1/messages/{mid}/widget/inspect', payload,
+      timeout=max(self.timeout, 70), retries=0,
+    )
+
   def widget_records(self, method, mid, path='', data=None, params=None):
     """One call on a widget's records. Writes are never retried on their own; pass client_id to retry a create safely."""
     query = urlencode({k: v for k, v in (params or {}).items() if v is not None})

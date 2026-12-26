@@ -632,11 +632,11 @@ class Task381ListSearchPinsAtriumMcpTests(_Task381Base):
     self.assertEqual(set(redacted_item), {'id', 'folder_id', 'locked', 'pinned_by', 'icon_ref', 'hidden'})
     self.assertNotIn('Dash SecretB', json.dumps(redacted_item))
 
-    # MCP parity: 64 tools for agents, omitted from guest_mcp (lyg_*), plus audit logs & RBAC!
+    # MCP parity: 65 tools for agents, omitted from guest_mcp (lyg_*), plus audit logs & RBAC!
     st_tl, tl = consul.call('POST', '/mcp', {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list', 'params': {}})
     self.assertEqual(st_tl, 200)
     agent_tools = {t['name'] for t in tl['result']['tools']}
-    self.assertEqual(len(agent_tools), 64)
+    self.assertEqual(len(agent_tools), 65)
     self.assertTrue({'widget_rename', 'widget_list', 'widget_search'} <= agent_tools)
 
     st_gtl, gtl = gapi.call('POST', '/mcp', {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list', 'params': {}})

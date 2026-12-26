@@ -34,7 +34,7 @@ TOOL_SCOPE = {
   'widget_state': 'read_all', 'widget_audit': 'read_all', 'widget_collaborators': 'own', 'widget_bot': 'own', 'widget_chat_list': 'read_all', 'widget_send': 'own',
   'widget_rename': 'own', 'widget_code': 'own', 'widget_list': 'read_all', 'widget_search': 'read_all',
   'widget_action': 'own', 'widget_reject': 'own', 'widget_chat_send': 'own',
-  'atrium': 'own', 'widget_records': 'read_all', 'wakeup': 'own',
+  'atrium': 'own', 'widget_records': 'read_all', 'widget_inspect': 'read_all', 'wakeup': 'own',
   'list_skills': 'read_all', 'get_skill': 'read_all', 'propose_skill': 'own', 'edit_skill': 'own',
   'archive_skill': 'own', 'review_skill_proposal': 'own',
   'list_conversations': 'read_all', 'read_conversation': 'read_all', 'list_tasks': 'read_all',
@@ -165,7 +165,7 @@ class McpReadAllTests(unittest.TestCase):
   # --- tests -----------------------------------------------------------------
 
   def test_all_56_tools_are_classified(self):
-    self.assertEqual(len(_HANDLERS), 64)
+    self.assertEqual(len(_HANDLERS), 65)
     self.assertEqual(set(TOOL_SCOPE), set(_HANDLERS))
 
   def test_memory_delta_member_scope_project_ack_and_behind_only_hints(self):
@@ -344,6 +344,7 @@ class McpReadAllTests(unittest.TestCase):
     self.assertEqual(self._owner('POST', f'/api/v1/messages/{mid}/widget/records', {'title': 'hidden record'})[0], 201)
     sec = {
       'widget_records': ({'message_id': mid, 'op': 'list'}, lambda r: r['records'][0]['title'] == 'hidden record'),
+      'widget_inspect': ({'message_id': mid}, lambda r: 'Board' in r.get('text', '')),
       'widget_state': ({'message_id': mid}, lambda r: r['title'] == 'Test' and r['private'] is None),
       'widget_audit': ({'message_id': mid}, lambda r: bool(r['entries'])),
       'widget_chat_list': ({'message_id': mid}, lambda r: r['messages'][0]['body'] == 'hidden line'),
