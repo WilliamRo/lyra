@@ -56,7 +56,7 @@ connectors/legatus/
 ```
 
 - **Lyra client:** `legatuslib` imports the connector's `lyralib` (`client.Client`, `store`, the lease ledger) from `../../lyra-link/scripts`. It does not copy it.
-- **State:** lives under `~/.local/share/lyra-legatus/` (override: `LYRA_LEGATUS_STATE_DIR`), never in a synced folder. Credentials files are mode 0600.
+- **State:** legacy default lives under `~/.local/share/lyra-legatus/` (override: `LYRA_LEGATUS_STATE_DIR`), never in a synced folder. Credentials files are mode 0600. For the canonical OS-portable `~/.lyra/` single-root convention, safe migration checklist, and read-only fleet audit helper (`scripts/fleet_health_audit.py`), see [`docs/CONNECTOR_LAYOUT.md`](../../docs/CONNECTOR_LAYOUT.md).
 
 ## 4. Host config (`~/.config/lyra-legatus/host.json`, mode 0600)
 

@@ -5,7 +5,7 @@ Stdlib connector that hot-connects a running Claude Code session to a [Lyra serv
 ## 1. Architecture
 
 - `scripts/lyra_link.py` dispatches to `scripts/lyralib/`; nothing outside the standard library is imported.
-- State lives in `$LYRA_LINK_STATE_DIR/<handle>` or `~/.local/share/lyra-link/<handle>` (`0600` files, outside synced folders).
+- State lives in `$LYRA_LINK_STATE_DIR/<handle>` or legacy default `~/.local/share/lyra-link/<handle>` (`0600` files, outside synced folders). For the canonical OS-portable `~/.lyra/` single-root layout convention and non-destructive migration checklist, see [`docs/CONNECTOR_LAYOUT.md`](../../docs/CONNECTOR_LAYOUT.md).
 - Two processes per linked handle: a detached daemon for check-ins (alive while the owning Claude Code PID is alive) and the `Monitor` stream for delivery (re-armed every 10 minutes).
 
 A Legatus-managed CLI shares a private delivery record with its worker. The record binds the
