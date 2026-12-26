@@ -229,12 +229,16 @@
       var anchor = (bar && (bar.querySelector('.pinned-bar-count') || bar)) || null;
       var w = popover.offsetWidth || 360;
       var h = popover.offsetHeight || 240;
-      var vw = root.innerWidth || 1024;
-      var vh = root.innerHeight || 768;
+      var vv = root.visualViewport;
+      var okVv = vv && Math.abs((vv.scale || 1) - 1) < 0.01;
+      var vTop = okVv ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0;
+      var vLeft = okVv ? Math.max(0, Math.round(vv.offsetLeft || 0)) : 0;
+      var vw = okVv ? Math.round(vv.width || root.innerWidth || 1024) : (root.innerWidth || 1024);
+      var vh = okVv ? Math.round(vv.height || root.innerHeight || 768) : (root.innerHeight || 768);
       if (anchor && anchor.getBoundingClientRect) {
         var r = anchor.getBoundingClientRect();
-        var left = Math.max(8, Math.min(r.right - w, vw - w - 8));
-        var top = Math.max(8, Math.min(r.bottom + 6, vh - h - 8));
+        var left = Math.max(vLeft + 8, Math.min(r.right - w, vLeft + vw - w - 8));
+        var top = Math.max(vTop + 8, Math.min(r.bottom + 6, Math.max(vTop + 8, vTop + vh - h - 8)));
         popover.style.left = Math.round(left) + 'px';
         popover.style.top = Math.round(top) + 'px';
       }
@@ -650,6 +654,9 @@
 
     if (root && root.addEventListener) {
       on(root, 'resize', function () {
+        if (open) positionPopover();
+      });
+      on(root, 'lyra:kb', function () {
         if (open) positionPopover();
       });
     }

@@ -37,6 +37,7 @@
 /* Phones, upright or on their side: a bottom sheet. reaction-picker.js sets its height and lifts it over the keyboard. */
 .rx-picker.is-sheet { left: 0; right: 0; bottom: 0; top: auto; width: auto; max-width: 640px; margin-inline: auto; padding: 0 0 env(safe-area-inset-bottom);
   border-radius: 16px 16px 0 0; border-width: 1px 0 0; }
+html[data-kb="1"] .rx-picker.is-sheet { padding-bottom: 0; }
 .is-sheet .rp-handle { display: block; flex: none; height: 20px; }
 .is-sheet .rp-handle::before { content: ""; display: block; width: 36px; height: 4px; margin: 8px auto; border-radius: 2px; background: var(--line-strong); }
 /* Little room (a phone on its side with its keyboard up): the search box and the emoji. */

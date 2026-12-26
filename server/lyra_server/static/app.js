@@ -11190,7 +11190,7 @@ function renderComposerIdle() {
 
 // Never measures a hidden composer: a hidden textarea reads 0 and would collapse a grown draft.
 // Stage 5G keyboard state (see syncKeyboard below).
-const KB = { open: false, frame: 0, coarse: window.matchMedia('(pointer: coarse)') };
+const KB = { open: false, fit: 'full', frame: 0, coarse: window.matchMedia('(pointer: coarse)') };
 
 function autoGrow() {
   const comp = $('composer');
@@ -11198,7 +11198,7 @@ function autoGrow() {
   const el = $('compose-body');
   const vv = window.visualViewport;
   // With the soft keyboard open (Stage 5G) the textarea stays small, so the thread keeps its room.
-  const short = KB.open && document.documentElement.dataset.kbFit;    // a short keyboard: one line, then scroll
+  const short = Boolean(document.documentElement.dataset.kbFit);    // a short keyboard: one line, then scroll
   const cap = short ? 40 : KB.open && vv ? Math.min(120, vv.height * 0.28) : Math.min(220, window.innerHeight * 0.32);
   if (!B.growTextarea(el, cap, 40)) return;
   const hpx = comp.offsetHeight + 'px';
@@ -11213,8 +11213,49 @@ $('compose-send').addEventListener('pointerdown', (ev) => {
   if (document.activeElement === $('compose-body')) ev.preventDefault();
 });
 
-// --- Stage 5G: soft keyboard (iOS visualViewport, incl. sandboxed widget iframes) ---
+// --- Stage 5G / Task #497: soft keyboard (iOS visualViewport + Android resizes-content) ---
 const KB_SEL = 'input,textarea,[contenteditable="true"],iframe.lw-frame';
+const SHEET_FIELD_SEL = 'input:not([type="hidden"]),textarea,select,[contenteditable="true"]';
+const SHEET_HOST_SEL = '.atrium-pop, .is-sheet, dialog[open]';
+function ensureFocusedFieldVisible(el) {
+  if (!el || !el.isConnected || !el.matches?.(SHEET_FIELD_SEL)) return;
+  if (el.closest('#composer, .ext-composer, iframe')) return;
+  const host = el.closest(SHEET_HOST_SEL);
+  if (!host || host.hidden) return;
+  const vv = window.visualViewport;
+  const okVv = vv && Math.abs((vv.scale || 1) - 1) < 0.01;
+  const vTop = okVv ? Math.max(0, vv.offsetTop) : 0;
+  const vBottom = okVv ? vTop + vv.height : window.innerHeight;
+  const head = host.querySelector('.atrium-pop-head, .atrium-pop-title, .tf-head, .comment-sheet-head, .wk-head, .lw-dlg-head');
+  const foot = host.querySelector('.atrium-picker-foot, .tf-foot, .sheet-actions, .lw-dlg-foot, .comment-composer-bar');
+  let safeTop = vTop + 6;
+  let safeBottom = vBottom - 6;
+  if (head && head !== el && !head.contains(el)) {
+    const hr = head.getBoundingClientRect();
+    if (hr.height > 0 && hr.bottom <= vBottom) safeTop = Math.max(safeTop, hr.bottom + 4);
+  }
+  if (foot && foot !== el && !foot.contains(el)) {
+    const fr = foot.getBoundingClientRect();
+    if (fr.height > 0 && fr.top >= vTop) safeBottom = Math.min(safeBottom, fr.top - 4);
+  }
+  const r = el.getBoundingClientRect();
+  if (!r.height || (r.top >= safeTop && r.bottom <= safeBottom)) return;
+  try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (_) {}
+  const r2 = el.getBoundingClientRect();
+  if (r2.top >= safeTop && r2.bottom <= safeBottom) return;
+  let scroller = el.parentElement;
+  while (scroller && scroller !== document.body) {
+    const st = getComputedStyle(scroller);
+    if (/(auto|scroll)/.test(st.overflowY) && scroller.scrollHeight > scroller.clientHeight + 1) {
+      if (r2.bottom > safeBottom) scroller.scrollTop += Math.ceil(r2.bottom - safeBottom);
+      else if (r2.top < safeTop) scroller.scrollTop -= Math.ceil(safeTop - r2.top);
+      break;
+    }
+    if (scroller === host) break;
+    scroller = scroller.parentElement;
+  }
+}
+
 function syncKeyboard() {
   KB.frame = 0;
   const vv = window.visualViewport;
@@ -11232,27 +11273,35 @@ function syncKeyboard() {
     window.scrollTo(0, 0);
     state = read();
   }
+  const visH = vv && Math.abs((vv.scale || 1) - 1) < 0.01 ? Math.round(vv.height) : window.innerHeight;
+  const fit = B.viewportFit({ touch: KB.coarse.matches, kb: state.kb, appH: state.appH, visH, focused: typing });
   if (state.kb) {
+    const kbH = B.keyboardInset({ innerH: window.innerHeight, baseH: layoutH, kb: true, appH: state.appH, appTop: state.appTop });
     root.style.setProperty('--app-h', state.appH + 'px');
     root.style.setProperty('--app-top', state.appTop + 'px');
+    root.style.setProperty('--kb-h', kbH + 'px');
     if (root.dataset.kb !== '1') root.dataset.kb = '1';
-    const fit = B.keyboardFit(state.appH);
-    if (fit === 'full') delete root.dataset.kbFit;
-    else if (root.dataset.kbFit !== fit) root.dataset.kbFit = fit;
   } else if (KB.open) {
     delete root.dataset.kb;
-    delete root.dataset.kbFit;
     root.style.removeProperty('--app-h');
     root.style.removeProperty('--app-top');
+    root.style.removeProperty('--kb-h');
     if (scrolled) window.scrollTo(0, 0);
   }
-  const changed = state.kb !== KB.open;
+  if (fit === 'full') {
+    if ('kbFit' in root.dataset) delete root.dataset.kbFit;
+  } else if (root.dataset.kbFit !== fit) {
+    root.dataset.kbFit = fit;
+  }
+  const changed = state.kb !== KB.open || fit !== KB.fit;
   KB.open = state.kb;
+  KB.fit = fit;
   if (changed || state.kb) {
     autoGrow();
     if (commentsUI) commentsUI.growVisibleInputs();
     if (stick) box.scrollTop = box.scrollHeight;
     window.dispatchEvent(new Event('lyra:kb'));
+    if (typing) ensureFocusedFieldVisible(ae);
   }
 }
 
@@ -11262,10 +11311,16 @@ if (window.visualViewport) {
   window.visualViewport.addEventListener('resize', scheduleKeyboard);
   window.visualViewport.addEventListener('scroll', scheduleKeyboard);
 }
+window.addEventListener('resize', scheduleKeyboard);
 window.addEventListener('orientationchange', () => { scheduleKeyboard(); setTimeout(scheduleKeyboard, 320); });
 for (const type of ['focusin', 'focusout']) {
   document.addEventListener(type, (ev) => {
-    if (!ev.target.matches || !ev.target.matches(KB_SEL)) return;
+    const t = ev.target;
+    if (type === 'focusin' && t.matches?.(SHEET_FIELD_SEL) && t.closest?.(SHEET_HOST_SEL)) {
+      requestAnimationFrame(() => { if (document.activeElement === t) ensureFocusedFieldVisible(t); });
+      setTimeout(() => { if (document.activeElement === t) ensureFocusedFieldVisible(t); }, 140);
+    }
+    if (!t.matches || !t.matches(KB_SEL)) return;
     scheduleKeyboard();
     setTimeout(scheduleKeyboard, 320);
   });

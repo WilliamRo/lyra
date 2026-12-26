@@ -573,6 +573,7 @@ html[data-kb-fit="minimal"] #comment-sheet-quote .comment-quote-text {
 }
 html[data-kb-fit="minimal"] #comment-sheet-body { max-height: 58px; }
 html[data-kb="1"] dialog.float-shell[data-phone][open] {
+  --float-bottom: 0px;
   margin: 0;
   max-height: var(--app-h, 100dvh);
 }
@@ -678,6 +679,11 @@ html[data-kb-fit="minimal"] .float-shell[data-phone] .comment-draft-input { max-
   .comment-sheet[open] {
     width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0;
     border: 0; padding-top: env(safe-area-inset-top, 0px); margin: 0;
+  }
+  html[data-kb="1"] dialog.comment-sheet[open] {
+    top: var(--app-top, 0px); bottom: auto; margin: 0;
+    height: var(--app-h, 100dvh); max-height: var(--app-h, 100dvh);
+    border-radius: 0; border: 0; padding-bottom: 0;
   }
   .comment-sheet-head { flex-basis: 46px; }
 }

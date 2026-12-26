@@ -1155,6 +1155,26 @@
     return appH < KB_MINIMAL ? 'minimal' : appH < KB_COMPACT ? 'compact' : 'full';
   }
 
+  // Bottom inset (px) below the visual viewport while the iOS soft keyboard is open, so bottom-anchored
+  // sheets outside #app sit flush above the IME even when vv.offsetTop > 0.
+  function keyboardInset(v) {
+    var o = v || {};
+    if (!o.kb) return 0;
+    var base = Math.max(o.innerH || 0, o.baseH || 0);
+    var top = Math.max(0, Math.round(o.appTop || 0));
+    var h = Math.max(0, Math.round(o.appH || 0));
+    return Math.max(0, Math.round(base - (top + h)));
+  }
+
+  // Unified keyboard fit tier across iOS Safari (data-kb="1") and Android resizes-content (layout shrinks
+  // while a field is focused on a coarse-pointer viewport).
+  function viewportFit(v) {
+    var o = v || {};
+    if (o.kb) return keyboardFit(o.appH);
+    if (o.touch && o.focused && o.visH > 0) return keyboardFit(o.visH);
+    return 'full';
+  }
+
   // The civic pill beside an agent's name. The Consul keeps its gold and shows only "Consul" (it also
   // holds Senator standing, which the Senators block says); a Senator gets the neutral pill.
   function roleTag(role) {
@@ -1600,6 +1620,8 @@
     keyboardOpen: keyboardOpen,
     viewportState: viewportState,
     keyboardFit: keyboardFit,
+    keyboardInset: keyboardInset,
+    viewportFit: viewportFit,
     roleTag: roleTag,
     isAgentGuestAudit: agAudit,
     isTeam: isTeam,

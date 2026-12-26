@@ -365,6 +365,7 @@ dialog.sheet.wk-cancel-dialog {
 .wk-cancel-label input {
   width: 100%;
   box-sizing: border-box;
+  scroll-margin-bottom: 4.5rem;
 }
 .wk-cancel-err {
   margin: 0;
@@ -417,4 +418,14 @@ dialog.sheet.wk-cancel-dialog {
     width: calc(100dvw - 24px);
     max-width: calc(100% - 24px);
   }
+}
+html[data-kb="1"] .wk-body {
+  padding-bottom: .75rem;
+}
+html[data-kb-fit] .wk-cancel-form {
+  gap: .5rem;
+  padding-top: .65rem;
+}
+html[data-kb-fit="minimal"] .wk-confirm-warn {
+  display: none;
 }

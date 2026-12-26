@@ -2045,6 +2045,19 @@
     assert.deep([360, 260, 259, 230, 190, 189, 175, 155].map(LB.keyboardFit),
       ['full', 'full', 'compact', 'compact', 'compact', 'minimal', 'minimal', 'minimal']);
     assert.ok(LB.keyboardFit(0) === 'full' && LB.keyboardFit(null) === 'full' && LB.keyboardFit(NaN) === 'full');
+    // Task #497: keyboardInset computes bottom offset for sheets outside #app (incl. non-zero vvTop).
+    assert.eq(LB.keyboardInset({ kb: true, innerH: 844, baseH: 844, appH: 410, appTop: 28 }), 406);
+    assert.eq(LB.keyboardInset({ kb: true, innerH: 844, baseH: 844, appH: 400, appTop: 0 }), 444);
+    assert.eq(LB.keyboardInset({ kb: true, innerH: 844, baseH: 844, appH: 450, appTop: 500 }), 0, 'rubber-band overscroll floors at 0');
+    assert.eq(LB.keyboardInset({ kb: false, innerH: 844, baseH: 844, appH: 400, appTop: 0 }), 0, 'closed keyboard has 0 inset');
+    // Task #497: viewportFit unifies iOS data-kb and Android resizes-content short landscape.
+    assert.eq(LB.viewportFit({ touch: true, kb: true, appH: 220, visH: 220, focused: true }), 'compact');
+    assert.eq(LB.viewportFit({ touch: true, kb: true, appH: 180, visH: 180, focused: false }), 'minimal');
+    assert.eq(LB.viewportFit({ touch: true, kb: false, appH: null, visH: 220, focused: true }), 'compact', 'Android short landscape while typing');
+    assert.eq(LB.viewportFit({ touch: true, kb: false, appH: null, visH: 180, focused: true }), 'minimal', 'Android tiny landscape while typing');
+    assert.eq(LB.viewportFit({ touch: true, kb: false, appH: null, visH: 420, focused: true }), 'full', 'Android portrait keeps full chrome');
+    assert.eq(LB.viewportFit({ touch: true, kb: false, appH: null, visH: 200, focused: false }), 'full', 'Android unfocused reading keeps chrome');
+    assert.eq(LB.viewportFit({ touch: false, kb: false, appH: null, visH: 180, focused: true }), 'full', 'desktop never compacts');
   });
 
   test('board: the Unread quick list (Task #26): badge rule, mentions first, newest first, row labels', function () {

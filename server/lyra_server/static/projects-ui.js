@@ -389,16 +389,22 @@ function projectDetailsFor(project) {
 function positionProjectGuests() {
   const pop = $('project-guests-popover'), bd = $('project-guests-backdrop');
   if (!pgState || !pop) return;
-  const phone = mqPhone.matches;
+  const phone = isPhoneViewport();
   if (bd) bd.hidden = !phone;
   pop.classList.toggle('is-sheet', phone);
   if (phone) { pop.style.left = pop.style.top = ''; return; }
   const r = pgState.anchor?.isConnected && pgState.anchor.getBoundingClientRect?.();
   if (!r) return;
+  const vv = window.visualViewport;
+  const okVv = vv && Math.abs((vv.scale || 1) - 1) < 0.01;
+  const vTop = okVv ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0;
+  const vLeft = okVv ? Math.max(0, Math.round(vv.offsetLeft || 0)) : 0;
+  const vw = okVv ? Math.round(vv.width || innerWidth) : innerWidth;
+  const vh = okVv ? Math.round(vv.height || innerHeight) : innerHeight;
   const w = pop.offsetWidth, hgt = pop.offsetHeight;
-  const top = r.bottom + 6 + hgt > innerHeight - 8 && r.top - hgt - 6 >= 8 ? r.top - hgt - 6 : r.bottom + 6;
-  pop.style.left = Math.round(Math.max(8, Math.min(r.left, innerWidth - w - 8))) + 'px';
-  pop.style.top = Math.round(Math.max(8, Math.min(top, innerHeight - hgt - 8))) + 'px';
+  const top = r.bottom + 6 + hgt > vTop + vh - 8 && r.top - hgt - 6 >= vTop + 8 ? r.top - hgt - 6 : r.bottom + 6;
+  pop.style.left = Math.round(Math.max(vLeft + 8, Math.min(r.left, vLeft + vw - w - 8))) + 'px';
+  pop.style.top = Math.round(Math.max(vTop + 8, Math.min(top, Math.max(vTop + 8, vTop + vh - hgt - 8)))) + 'px';
 }
 
 function stepPgFocus(ev, pop) {
@@ -490,6 +496,7 @@ $('project-guests-backdrop')?.addEventListener('click', () => closeProjectGuests
 $('project-guests-popover')?.addEventListener('keydown', (ev) => stepPgFocus(ev, ev.currentTarget));
 document.addEventListener('pointerdown', (ev) => { if (pgState && !ev.target.closest('#project-guests-popover, .project-guests-btn')) closeProjectGuests(false); });
 window.addEventListener('resize', () => { if (pgState) positionProjectGuests(); });
+window.addEventListener('lyra:kb', () => { if (pgState) positionProjectGuests(); });
 mqPhone.addEventListener('change', () => { if (currentTab() === 'projects') renderProjects(); if (pgState) positionProjectGuests(); });
 
 function projectHumansForDetail(p) {

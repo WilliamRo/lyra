@@ -2164,9 +2164,10 @@
       }
     }
 
-    function restoreFocusOutsideBar() {
+    function restoreFocusOutsideBar(barOnly) {
       var active = doc.activeElement;
-      var inside = (barEl && barEl.contains(active)) || popStack.some(function (p) { return p.el && p.el.contains(active); });
+      var inside = (barEl && barEl.contains(active))
+        || (!barOnly && popStack.some(function (p) { return p.el && p.el.contains(active); }));
       if (!inside) return;
       var qs = typeof host.anchorBefore === 'function' ? host.anchorBefore() : doc.getElementById('qs-open');
       if (qs && qs.isConnected && !qs.hidden && typeof qs.focus === 'function') {
@@ -2178,12 +2179,15 @@
       if (fallback && typeof fallback.focus === 'function') fallback.focus({ preventScroll: true });
     }
 
-    function removeBarDom() {
+    function removeBarDom(closeAll) {
       clearClickSuppression();
       cancelDrag(false);
       cancelHold();
-      restoreFocusOutsideBar();
-      closePopovers(false);
+      var keepPin = closeAll === false && popStack.some(function (p) {
+        return p.kind === 'picker' && p.data && p.data.mode === 'pin';
+      });
+      restoreFocusOutsideBar(keepPin);
+      if (!keepPin) closePopovers(false);
       unwatchRow();
       if (barEl) { barEl.remove(); barEl = null; }
       if (liveEl) { liveEl.remove(); liveEl = null; }
@@ -2467,7 +2471,7 @@
       var temps = tempRuntimeEntries();
       var empties = emptyFoldersList();
       if (curated.length === 0 && temps.length === 0) {
-        removeBarDom();
+        removeBarDom(false);
         lineSync();
         return;
       }
@@ -3719,7 +3723,9 @@
       });
       var form = makeNode(doc, 'div', { class: 'atrium-picker-form' }, [
         makeNode(doc, 'div', { id: titleId, class: 'atrium-pop-title', text: copy.title }),
-        makeNode(doc, 'p', { id: descId, class: 'atrium-confirm-desc', text: copy.desc }),
+        makeNode(doc, 'div', { class: 'atrium-picker-body' }, [
+          makeNode(doc, 'p', { id: descId, class: 'atrium-confirm-desc', text: copy.desc }),
+        ]),
         makeNode(doc, 'div', { class: 'atrium-picker-foot' }, [
           jumpBtn,
           makeNode(doc, 'span', { class: 'atrium-spacer' }),
@@ -4077,7 +4083,7 @@
         top.el.style.minHeight = '';
         top.el.remove();
       }
-      if (popStack.length === 0 && scrimEl) { scrimEl.remove(); scrimEl = null; }
+      syncScrim();
       if (popStack.length === 0) doc.removeEventListener('pointerdown', onOutsidePointer, true);
       syncPopoverKeyListener();
       syncModalFallbackIsolation();
@@ -4108,7 +4114,7 @@
           p.el.remove();
         }
       }
-      if (scrimEl) { scrimEl.remove(); scrimEl = null; }
+      syncScrim();
       doc.removeEventListener('pointerdown', onOutsidePointer, true);
       syncPopoverKeyListener();
       syncModalFallbackIsolation();
@@ -4134,44 +4140,92 @@
       closePopovers(false);
     }
 
-    function ensureScrimIfPhone() {
-      if (!isPhone()) return;
-      if (!scrimEl) {
-        scrimEl = makeNode(doc, 'div', {
-          class: 'atrium-scrim',
-          'aria-hidden': 'true',
-          onclick: function () { closePopovers(true); setArranging(false); },
-        });
-        doc.body.appendChild(scrimEl);
+    function syncScrim() {
+      var need = popStack.length > 0 && isSheetPopover();
+      if (need) {
+        var hostEl = stageHost();
+        var firstPop = popStack[0] && popStack[0].el;
+        if (!scrimEl) {
+          scrimEl = makeNode(doc, 'div', {
+            class: 'atrium-scrim',
+            'aria-hidden': 'true',
+            onclick: function () { closePopovers(true); setArranging(false); },
+          });
+        }
+        if (firstPop && firstPop.parentNode === hostEl) {
+          if (scrimEl.parentNode !== hostEl || scrimEl.nextSibling !== firstPop) {
+            hostEl.insertBefore(scrimEl, firstPop);
+          }
+        } else if (scrimEl.parentNode !== hostEl) {
+          hostEl.appendChild(scrimEl);
+        }
+      } else if (scrimEl) {
+        scrimEl.remove();
+        scrimEl = null;
       }
     }
 
+    function isSheetPopover() {
+      return isPhone() || !!(root.matchMedia && root.matchMedia('(pointer: coarse) and (max-height: 500px)').matches);
+    }
+
+    function visualBounds() {
+      var vv = root.visualViewport;
+      if (vv && Math.abs((vv.scale || 1) - 1) < 0.01) {
+        var top = Math.max(0, Math.round(vv.offsetTop || 0));
+        var left = Math.max(0, Math.round(vv.offsetLeft || 0));
+        var w = Math.round(vv.width || root.innerWidth || 1280);
+        var h = Math.round(vv.height || root.innerHeight || 800);
+        return { left: left, top: top, width: w, height: h, right: left + w, bottom: top + h };
+      }
+      var rw = root.innerWidth || 1280;
+      var rh = root.innerHeight || 800;
+      return { left: 0, top: 0, width: rw, height: rh, right: rw, bottom: rh };
+    }
+
     function positionPopover(pop, anchor, alignEnd) {
-      if (isPhone()) {
+      if (isSheetPopover()) {
         pop.classList.add('is-sheet');
+        pop.style.left = '';
+        pop.style.top = '';
+        pop.style.maxHeight = '';
         return;
       }
       pop.classList.remove('is-sheet');
-      var vw = root.innerWidth || 1280;
-      var vh = root.innerHeight || 800;
-      var r = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : { left: vw - 340, bottom: 56, right: vw - 20, top: 20 };
-      var vpFn = typeof host.vp === 'function' ? host.vp : host.viewportState;
-      var vp = (typeof vpFn === 'function' ? vpFn() : null) || { scale: 1, tx: 0, ty: 0 };
-      if (vp.scale > 1) {
-        r = {
-          left: (r.left - (vp.tx || 0)) / vp.scale,
-          right: (r.right - (vp.tx || 0)) / vp.scale,
-          top: (r.top - (vp.ty || 0)) / vp.scale,
-          bottom: (r.bottom - (vp.ty || 0)) / vp.scale,
-        };
+      var vb = visualBounds();
+      var kbOpen = !!(doc.documentElement && doc.documentElement.dataset && doc.documentElement.dataset.kb === '1');
+      pop.style.maxHeight = kbOpen ? Math.max(120, vb.height - 16) + 'px' : '';
+      var r = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : null;
+      var collapsed = !r || (r.width === 0 && r.height === 0);
+      if (!collapsed) {
+        var vpFn = typeof host.vp === 'function' ? host.vp : host.viewportState;
+        var vp = (typeof vpFn === 'function' ? vpFn() : null) || { scale: 1, tx: 0, ty: 0 };
+        if (vp.scale > 1) {
+          r = {
+            left: (r.left - (vp.tx || 0)) / vp.scale,
+            right: (r.right - (vp.tx || 0)) / vp.scale,
+            top: (r.top - (vp.ty || 0)) / vp.scale,
+            bottom: (r.bottom - (vp.ty || 0)) / vp.scale,
+          };
+        }
       }
       var pw = pop.offsetWidth || 216;
       var ph = pop.offsetHeight || 200;
-      var left = Math.max(8, Math.min(vw - pw - 8, Math.round(alignEnd ? r.right - pw : r.left)));
-      var top = Math.round(r.bottom + 6);
-      if (top + ph > vh - 8 && r.top > ph + 14) top = Math.round(r.top - ph - 6);
+      var left, top;
+      if (collapsed) {
+        left = typeof pop._atLastLeft === 'number' ? pop._atLastLeft : Math.round(vb.left + (vb.width - pw) / 2);
+        top = typeof pop._atLastTop === 'number' ? pop._atLastTop : vb.top + 8;
+      } else {
+        left = Math.round(alignEnd ? r.right - pw : r.left);
+        top = Math.round(r.bottom + 6);
+        if (top + ph > vb.bottom - 8 && r.top - vb.top > ph + 14) top = Math.round(r.top - ph - 6);
+      }
+      left = Math.max(vb.left + 8, Math.min(vb.right - pw - 8, left));
+      top = Math.max(vb.top + 8, Math.min(Math.max(vb.top + 8, vb.bottom - ph - 8), top));
+      pop._atLastLeft = left;
+      pop._atLastTop = top;
       pop.style.left = left + 'px';
-      pop.style.top = Math.max(8, Math.min(vh - 64, top)) + 'px';
+      pop.style.top = top + 'px';
     }
 
     function pushPopover(kind, el, anchor, data, replaceKinds, focusKey) {
@@ -4185,7 +4239,6 @@
       }
       var effAnchor = (anchor && anchor.isConnected) ? anchor : (queryFocusByKey(focusKey) || anchor);
       lineClose(false);
-      ensureScrimIfPhone();
       if (kind === 'overflow' || kind === 'folder') watchBlankTap(el);
       stageHost().appendChild(el);
       positionPopover(el, effAnchor);
@@ -4198,6 +4251,7 @@
         returnFocusSpec: { key: focusKey || extractFocusKey(retEl), el: retEl },
         data: data || {},
       });
+      syncScrim();
       syncPopoverKeyListener();
       syncModalFallbackIsolation();
       syncSheetScrollLock();
@@ -5265,10 +5319,12 @@
       paintConfirm();
       var form = makeNode(doc, 'div', { class: 'atrium-picker-form' }, [
         titleEl,
-        descEl,
-        warnEl,
-        errEl,
-        makeNode(doc, 'div', { class: 'atrium-confirm-acts' }, [moveBtn, unpinBtn]),
+        makeNode(doc, 'div', { class: 'atrium-picker-body' }, [
+          descEl,
+          warnEl,
+          errEl,
+          makeNode(doc, 'div', { class: 'atrium-confirm-acts' }, [moveBtn, unpinBtn]),
+        ]),
         makeNode(doc, 'div', { class: 'atrium-picker-foot' }, [
           makeNode(doc, 'span', { class: 'atrium-spacer' }),
           makeNode(doc, 'button', { type: 'button', class: 'quiet ctl-face', text: 'Cancel', onclick: function () { closeTopPopover(true); } }),
@@ -5376,9 +5432,11 @@
         },
       }, [
         makeNode(doc, 'div', { class: 'atrium-pop-title', text: 'Rename folder' }),
-        input,
-        warnEl,
-        errEl,
+        makeNode(doc, 'div', { class: 'atrium-picker-body' }, [
+          input,
+          warnEl,
+          errEl,
+        ]),
         makeNode(doc, 'div', { class: 'atrium-picker-foot' }, [
           makeNode(doc, 'span', { class: 'atrium-spacer' }),
           makeNode(doc, 'button', { type: 'button', class: 'quiet ctl-face', text: 'Cancel', onclick: function () { closeTopPopover(true); } }),
@@ -5797,10 +5855,12 @@
         });
         var box = makeNode(doc, 'div', { class: 'atrium-picker-form' }, [
           makeNode(doc, 'div', { class: 'atrium-pop-title', text: 'Delete "' + icon.name + '"' }),
-          usage > 0 ? fbPreview : null,
-          makeNode(doc, 'p', { class: 'atrium-confirm-desc', text: copy }),
-          dErr,
-          makeNode(doc, 'div', { class: 'atrium-confirm-acts' }, [confirmBtn]),
+          makeNode(doc, 'div', { class: 'atrium-picker-body' }, [
+            usage > 0 ? fbPreview : null,
+            makeNode(doc, 'p', { class: 'atrium-confirm-desc', text: copy }),
+            dErr,
+            makeNode(doc, 'div', { class: 'atrium-confirm-acts' }, [confirmBtn]),
+          ]),
           makeNode(doc, 'div', { class: 'atrium-picker-foot' }, [
             makeNode(doc, 'span', { class: 'atrium-spacer' }),
             makeNode(doc, 'button', { type: 'button', class: 'quiet', text: 'Cancel', onclick: function () { closeTopPopover(true); } }),
@@ -6141,34 +6201,36 @@
         },
       }, [
         makeNode(doc, 'div', { class: 'atrium-pop-title', text: mode === 'pin' ? 'Pin to Atrium' : 'Customize icon' }),
-        makeNode(doc, 'div', { class: 'atrium-picker-preview' }, [
-          preview48Wrap,
-          preview28Wrap,
-          makeNode(doc, 'div', { class: 'atrium-preview-meta' }, [
-            previewName,
-            (isGuestWidget || (isRemPicker && remOrgName)) ? makeNode(doc, 'span', { class: 'atrium-pill-row' }, [
-              isGuestWidget ? makeNode(doc, 'span', { class: 'atrium-badge-pill is-guest', text: 'Guest' }) : null,
-              isRemPicker && remOrgName ? makeNode(doc, 'span', { class: 'atrium-badge-pill is-org', text: remOrgName }) : null,
-            ]) : null,
+        makeNode(doc, 'div', { class: 'atrium-picker-body' }, [
+          makeNode(doc, 'div', { class: 'atrium-picker-preview' }, [
+            preview48Wrap,
+            preview28Wrap,
+            makeNode(doc, 'div', { class: 'atrium-preview-meta' }, [
+              previewName,
+              (isGuestWidget || (isRemPicker && remOrgName)) ? makeNode(doc, 'span', { class: 'atrium-pill-row' }, [
+                isGuestWidget ? makeNode(doc, 'span', { class: 'atrium-badge-pill is-guest', text: 'Guest' }) : null,
+                isRemPicker && remOrgName ? makeNode(doc, 'span', { class: 'atrium-badge-pill is-org', text: remOrgName }) : null,
+              ]) : null,
+            ]),
           ]),
-        ]),
-        makeNode(doc, 'div', null, [
-          makeNode(doc, 'div', { class: 'atrium-field-head' }, [
-            makeNode(doc, 'span', { text: 'Label' }),
-            canEditLabel ? countEl : makeNode(doc, 'span', { class: 'atrium-readonly-hint', text: 'Only the pinner or Owner can rename' }),
+          makeNode(doc, 'div', null, [
+            makeNode(doc, 'div', { class: 'atrium-field-head' }, [
+              makeNode(doc, 'span', { text: 'Label' }),
+              canEditLabel ? countEl : makeNode(doc, 'span', { class: 'atrium-readonly-hint', text: 'Only the pinner or Owner can rename' }),
+            ]),
+            canEditLabel ? input : labelReadonlyEl,
           ]),
-          canEditLabel ? input : labelReadonlyEl,
+          folderSelect ? makeNode(doc, 'div', null, [
+            makeNode(doc, 'div', { class: 'atrium-picker-label', text: 'Place in' }),
+            folderSelect,
+          ]) : null,
+          canUseCustomIcons ? tabBar : null,
+          builtinPanel,
+          canUseCustomIcons ? customPanel : null,
+          warnEl,
+          errEl,
+          liveNote,
         ]),
-        folderSelect ? makeNode(doc, 'div', null, [
-          makeNode(doc, 'div', { class: 'atrium-picker-label', text: 'Place in' }),
-          folderSelect,
-        ]) : null,
-        canUseCustomIcons ? tabBar : null,
-        builtinPanel,
-        canUseCustomIcons ? customPanel : null,
-        warnEl,
-        errEl,
-        liveNote,
         makeNode(doc, 'div', { class: 'atrium-picker-foot' }, [
           makeNode(doc, 'button', {
             type: 'button',
@@ -7369,6 +7431,7 @@
           }
           positionPopover(p.el, p.anchor);
         }
+        syncScrim();
         syncPopoverKeyListener();
         syncModalFallbackIsolation();
         syncExpandedAttrs();
@@ -7392,8 +7455,24 @@
           pk.data.lockedMinH = 0;
           if (pk.el) pk.el.style.minHeight = '';
         }
+        if (pk.el) positionPopover(pk.el, pk.anchor);
       }
+      syncScrim();
+      syncSheetScrollLock();
       if (barEl) scheduleRender();
+    }
+    function onKeyboardChange() {
+      for (var k = 0; k < popStack.length; k++) {
+        var pk = popStack[k];
+        if (pk.el) positionPopover(pk.el, pk.anchor);
+      }
+      syncScrim();
+      syncSheetScrollLock();
+      if (lineCard && lineCard.el && lineCard.el.isConnected) {
+        var cell = lineItems.get(lineCard.mid);
+        if (cell && cell.btn && cell.btn.isConnected) positionPopover(lineCard.el, cell.btn, true);
+        else positionPopover(lineCard.el, null, true);
+      }
     }
     function onFedOrgState(ev) {
       var det = ev && ev.detail;
@@ -7416,6 +7495,7 @@
     }
     if (root && typeof root.addEventListener === 'function') {
       root.addEventListener('resize', onWindowResize);
+      root.addEventListener('lyra:kb', onKeyboardChange);
       root.addEventListener('lyra:fed-org-state', onFedOrgState);
       root.addEventListener('pagehide', lineFlush);
       root.addEventListener('pageshow', lineTick);
@@ -7471,6 +7551,7 @@
         reset();
         if (root && typeof root.removeEventListener === 'function') {
           root.removeEventListener('resize', onWindowResize);
+          root.removeEventListener('lyra:kb', onKeyboardChange);
           root.removeEventListener('lyra:fed-org-state', onFedOrgState);
         }
       },

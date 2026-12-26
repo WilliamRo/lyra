@@ -174,8 +174,9 @@
       if (!s.sheet) beside(v);
     }
     if (s.sheet) {
-      b.style.bottom = Math.max(0, root.innerHeight - v.bottom) + 'px';
-      b.style.height = Math.min(s.tall, room - (room < 500 ? EDGE : 48)) + 'px';
+      var baseH = Math.max(root.innerHeight || 0, doc.documentElement ? doc.documentElement.clientHeight : 0);
+      b.style.bottom = Math.max(0, baseH - v.bottom) + 'px';
+      b.style.height = Math.max(96, Math.min(s.tall, room - (room < 500 ? EDGE : 48))) + 'px';
     } else {
       var h = Math.min(s.high, room - 2 * EDGE);
       b.style.height = h + 'px';

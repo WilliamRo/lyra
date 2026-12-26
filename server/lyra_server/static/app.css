@@ -960,7 +960,10 @@ html:not([data-kb="1"]) :is(#task-dialog, #project-dialog) { max-height: calc(10
 .tf-panels { display: grid; }
 .tf-panels > * { grid-area: 1 / 1; display: grid; gap: .7rem; align-content: start; min-width: 0; }
 .tf-panels > [inert] { visibility: hidden; }
-.tf-panels :where(input, textarea, select, button) { scroll-margin-top: 7.5rem; }
+.tf-panels :where(input, textarea, select, button) { scroll-margin-top: 7.5rem; scroll-margin-bottom: 4.5rem; }
+html[data-kb-fit] .tf-head { position: static; padding-block: .4rem; gap: .3rem; }
+html[data-kb-fit] .tf-panels :where(input, textarea, select, button) { scroll-margin-top: .5rem; }
+html[data-kb-fit] .tf-foot .sheet-actions { padding-block: .45rem; }
 /* The error line rides with the actions, so it stays on screen on either tab (short phones included). */
 .tf-foot { position: sticky; bottom: 0; z-index: 2; margin-inline: calc(-1 * var(--sheet-x)); background: var(--raised);
   border-top: 1px solid var(--line); }
@@ -1747,6 +1750,10 @@ html[data-kb="1"] dialog[open]:not(.lyra-imgpop-dialog,.ext-lightbox,.drawer-she
   box-sizing: border-box; inset-inline: 0; margin: calc(var(--app-top,0px) + 8px) auto auto; max-height: calc(var(--app-h,100dvh) - 16px); }
 html[data-kb="1"] dialog[open]:is(.drawer-sheet,.cfg-drawer,.spend-sheet,.hooks-dialog) {
   top: var(--app-top,0px); bottom: auto; height: var(--app-h,100dvh); max-height: var(--app-h,100dvh); margin: 0 0 0 auto; }
+/* Task #497: shared mobile bottom-sheet IME clamp for overlays portaled outside #app. */
+html[data-kb="1"] :is(.atrium-pop.is-sheet,.pinned-popover.is-sheet,.project-guests-popover.is-sheet,.conv-actions-menu.is-sheet) {
+  top: auto; bottom: var(--kb-h, max(0px, calc(100dvh - var(--app-top,0px) - var(--app-h,100dvh))));
+  max-height: calc(var(--app-h,100dvh) - 8px); padding-bottom: 0; }
 /* Task #211: Chat-message-only text selection boundary (desktop + mobile). */
 .messages .msg-body,
 .messages .comment-msg-body {
@@ -2410,11 +2417,12 @@ html[data-kb-fit="minimal"] .dm-notice { display: none; }
   .pinned-row.has-unpin .pinned-row-float { width: 44px; padding: 0; --ctl-inset-x: 4px; }
   .pinned-bar.has-multi .pinned-float-lbl, .pinned-row.has-unpin .pinned-float-lbl { display: none; }
 }
-@media (max-width: 640px) {
-  .pinned-popover.is-sheet, .project-guests-popover.is-sheet { left: 0; right: 0; bottom: 0; top: auto; width: 100%; max-width: 100%;
-    max-height: min(74dvh, 560px); border-radius: 16px 16px 0 0; border-bottom: 0;
-    padding-bottom: env(safe-area-inset-bottom, 0px); }
-  .project-guests-popover.is-sheet .pg-list { max-height: none; }
+.pinned-popover.is-sheet, .project-guests-popover.is-sheet { left: 0; right: 0; bottom: 0; top: auto; width: 100%; max-width: 100%;
+  max-height: min(74dvh, 560px); border-radius: 16px 16px 0 0; border-bottom: 0;
+  padding-bottom: env(safe-area-inset-bottom, 0px); }
+.project-guests-popover.is-sheet .pg-list { max-height: none; }
+@media (max-height: 540px) {
+  .pinned-popover.is-sheet, .project-guests-popover.is-sheet { max-height: calc(100dvh - 8px); }
 }
 
 /* Expanded agent details */

@@ -44,6 +44,12 @@ html[data-kb="1"] dialog.qs .qs-list { max-height: none; }
 }
 html[data-kb="1"] dialog.qs .qs-foot { padding: .15rem .5rem; }
 html[data-kb="1"] dialog.qs .qs-foot .pager-btn { width: 30px; min-width: 30px; height: 30px; min-height: 30px; }
+@media (max-height: 460px) {
+  dialog.qs { margin-top: 8px; max-height: calc(100dvh - 16px); }
+  dialog.qs .qs-list { max-height: none; }
+}
+html[data-kb-fit] dialog.qs .qs-form { padding: .3rem .5rem; }
+html[data-kb-fit] dialog.qs .qs-foot { padding: .15rem .5rem; }
 
 /* Task #460: the "/" list above the message box is the @mention list's panel with its own columns. */
 .slash-item { gap: .6rem; }
