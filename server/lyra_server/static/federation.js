@@ -4297,7 +4297,8 @@
       return b;
     }
     if (selCtx) {
-      var cui = extCommentsUi(session, conv.id);
+      var cui = extCommentsUi(session, conv.id) || extCommentsFor(session, conv, convKey(session.org.id, conv.id));
+      if (cui && cui.hidePill) cui.hidePill();
       item('copy-selection', extCtxIcon('copy'), el('span', { class: 'ctx-label', text: 'Copy' }),
         function () { if (live()) { closeExtMenu(false); if (host && host.copyText) host.copyText(selCtx.quoteText); } });
       if (cui && !conv.read_only && isGroupConv(conv)) {
@@ -4379,8 +4380,19 @@
     var anchor = ev.currentTarget && ev.currentTarget.getBoundingClientRect ? ev.currentTarget : (row || ev.target);
     var r = anchor.getBoundingClientRect();
     var fromKeys = ev.type === 'keydown' || ev.type === 'click' || !ev.clientX;
-    var x = fromKeys ? r.left + (ev.type === 'click' ? 0 : 24) : ev.clientX;
-    var y = fromKeys ? (ev.type === 'click' ? r.bottom + 4 : r.top + 24) : ev.clientY;
+    var x, y;
+    if (ev.type === 'touch-selection') {
+      var sr = selCtx && selCtx.range && typeof selCtx.range.getBoundingClientRect === 'function'
+        ? selCtx.range.getBoundingClientRect() : null;
+      var cx = ev.clientX || (sr && sr.width ? sr.left + sr.width / 2 : r.left + 24);
+      x = cx - menu.offsetWidth / 2;
+      var below = sr && sr.height ? sr.bottom + 8 : ev.clientY + 8;
+      var above = sr && sr.height ? sr.top - menu.offsetHeight - 8 : ev.clientY - menu.offsetHeight - 8;
+      y = (below + menu.offsetHeight <= root.innerHeight - 8 || above < 8) ? below : above;
+    } else {
+      x = fromKeys ? r.left + (ev.type === 'click' ? 0 : 24) : ev.clientX;
+      y = fromKeys ? (ev.type === 'click' ? r.bottom + 4 : r.top + 24) : ev.clientY;
+    }
     menu.style.left = Math.max(8, Math.min(x, root.innerWidth - menu.offsetWidth - 8)) + 'px';
     menu.style.top = Math.max(8, Math.min(y, root.innerHeight - menu.offsetHeight - 8)) + 'px';
     var scroller = root.document.querySelector('#ext-thread-view .ext-thread-scroll');
@@ -6031,6 +6043,75 @@
     if (ui) ui.updateMobilePill();
   }
 
+  function isExtCommentSheetOpen() {
+    return !!(extComments && extComments.ui && extComments.ui.isSheetOpen && extComments.ui.isSheetOpen());
+  }
+
+  function hasExtHighlightAt(ev, mid) {
+    if (!activeThread) return false;
+    var ui = extCommentsUi(sessions.get(activeThread.orgId), activeThread.convId);
+    return !!(ui && ui.hasHighlightAt && ui.hasHighlightAt(ev, mid));
+  }
+
+  function ensureActiveExtComments() {
+    if (!activeThread || signedOut) return;
+    var session = sessions.get(activeThread.orgId);
+    if (!session) return;
+    var conv = findOrgConv(session, activeThread.convId);
+    var tv = root.document.getElementById('ext-thread-view');
+    if (conv && tv && !tv.hidden) ensureExtComments(tv, session, conv, convKey(session.org.id, conv.id));
+  }
+
+  function openExtTouchSelectionMenu(tap) {
+    if (!tap || !activeThread || signedOut) return Promise.resolve();
+    var session = sessions.get(activeThread.orgId);
+    if (!session) return Promise.resolve();
+    var convId = activeThread.convId;
+    var key = convKey(session.org.id, convId);
+    if (tap.threadKey && tap.threadKey !== key) return Promise.resolve();
+    var myAuthGen = authGen;
+    var gen = session.workerGen;
+    var load = (extCommentsSupported(session) && !root.LyraComments && host && host.ensureComments)
+      ? host.ensureComments().catch(function () {})
+      : Promise.resolve();
+    return load.then(function () {
+      if (signedOut || !isSessionCurrent(session, myAuthGen, gen) || !isMountedThread(session, convId)) return;
+      if (tap.isStale && tap.isStale()) return;
+      if (isExtCommentSheetOpen()) return;
+      var tv = root.document.getElementById('ext-thread-view');
+      var list = tv && tv.dataset.threadKey === key ? tv.querySelector('.ext-msg-list') : null;
+      if (!list || !tap.msgEl || !tap.msgEl.isConnected || !list.contains(tap.msgEl)) return;
+      if (!tap.range || !tap.range.startContainer.isConnected || !tap.range.endContainer.isConnected) return;
+      var conv = findOrgConv(session, convId);
+      if (!conv) return;
+      try {
+        var sel = root.getSelection && root.getSelection();
+        if (sel && sel.isCollapsed) {
+          sel.removeAllRanges();
+          sel.addRange(tap.range.cloneRange());
+        }
+      } catch (_e) {}
+      var fakeSel = { isCollapsed: false, rangeCount: 1, getRangeAt: function () { return tap.range; } };
+      var selCtx = root.LyraComments ? root.LyraComments.resolveSelectionContext(fakeSel, list, tap.msgId) : null;
+      if (!selCtx) {
+        var quoteText = String(tap.range.toString() || '').trim();
+        if (!quoteText) return;
+        selCtx = { messageId: tap.msgId, msgEl: tap.msgEl, anchorKind: 'body', quoteText: quoteText, range: tap.range };
+      }
+      var cur = extMsg(session, convId, selCtx.messageId) || { id: selCtx.messageId };
+      var ev = {
+        type: 'touch-selection',
+        clientX: tap.x,
+        clientY: tap.y,
+        target: tap.msgEl,
+        currentTarget: tap.msgEl,
+        preventDefault: function () {},
+        stopPropagation: function () {},
+      };
+      openExtMenu(ev, session, conv, cur, null, selCtx);
+    });
+  }
+
   // --- Members and roles: Home's drawer look, read-only (a guest changes no one's role on another org) ---
   function openExtMembers(session, convId, trigger) {
     closeExtPinsPopover();
@@ -7067,5 +7148,9 @@
     sameThreadToken: sameThreadToken,
     swipeCloseThread: swipeCloseThread,
     hasActiveThread: function () { return !!activeThread; },
+    isCommentSheetOpen: isExtCommentSheetOpen,
+    hasHighlightAt: hasExtHighlightAt,
+    ensureActiveComments: ensureActiveExtComments,
+    openTouchSelectionMenu: openExtTouchSelectionMenu,
   };
 }(window));

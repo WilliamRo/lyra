@@ -2802,7 +2802,7 @@
       }
       if (pill.dataset.widgetPill === '1' && !pill.hidden) return;
       var msgMenu = root.document.getElementById('msg-menu');
-      if (msgMenu && !msgMenu.hidden) { hidePill(); return; }
+      if ((msgMenu && !msgMenu.hidden) || root.document.querySelector('.ext-msg-menu:not([hidden])')) { hidePill(); return; }
       var conv = d.getConv ? d.getConv() : null;
       if (!conv || !canWrite(conv) || (d.hasModalOpen && d.hasModalOpen())) {
         hidePill();

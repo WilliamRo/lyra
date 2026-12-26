@@ -248,6 +248,25 @@ class BarTests(_BarBase):
     self.assertEqual(self.on(text, code=404)['error'], 'no_widget')
     self.assertEqual(self.bar()['items'], [])
 
+  def test_open_task_roundtrip_and_refusals(self):
+    mid = self.static('Memos')
+    doc = {'v': 1, 'frames': [{'text': 'Memos'}], 'rows': [
+      {'text': 'Fix bug', 'open': {'task': 493}},
+      {'text': 'See note', 'open': {'message': mid}},
+    ]}
+    out = self.on(mid, doc)
+    want_rows = [
+      {'text': ['Fix bug'], 'open': {'task': 493}},
+      {'text': ['See note'], 'open': {'message': mid}},
+    ]
+    self.assertEqual(out['bar']['items'][0]['doc']['rows'], want_rows)
+    self.assertEqual(self.bar()['items'][0]['doc']['rows'], want_rows)
+    for bad_open in ({}, {'message': mid, 'task': 493}, {'message': mid, 'task': None},
+                     {'task': 0}, {'task': -5}, {'task': True}, {'task': '493'}, {'task': 2**53}):
+      bad_doc = {'v': 1, 'frames': [{'text': 'Memos'}], 'rows': [{'text': 'Bad', 'open': bad_open}]}
+      self.assertEqual(self.send(mid, bad_doc, code=422)['error'], 'bad_line', bad_open)
+    self.assertEqual(self.bar()['items'][0]['doc']['rows'], want_rows)
+
   def test_only_the_owner(self):
     mid = self.static('Private')
     since = self.app.events.latest_id()

@@ -205,11 +205,17 @@ def _row(value, where):
   if value.get('till') is not None:
     out['till'] = _time(value['till'], f'{where}.till')
   if value.get('open') is not None:
-    _only(value['open'], ('message',), f'{where}.open')
-    mid = value['open'].get('message')
-    if type(mid) is not int or not 0 < mid < 2**53:
-      _bad(f'{where}.open: expected a message number')
-    out['open'] = {'message': mid}
+    open_val = value['open']
+    _only(open_val, ('message', 'task'), f'{where}.open')
+    has_msg = 'message' in open_val
+    has_task = 'task' in open_val
+    if has_msg == has_task:
+      _bad(f'{where}.open: expected a message or task number')
+    key = 'message' if has_msg else 'task'
+    target = open_val.get(key)
+    if type(target) is not int or not 0 < target < 2**53:
+      _bad(f'{where}.open: expected a {key} number')
+    out['open'] = {key: target}
   return out
 
 

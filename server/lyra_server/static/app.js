@@ -284,7 +284,7 @@ const callAtrium = (n, m, a, b) => {
     if (g !== widgetSession) return;
     (atriumUI ||= window.LyraAtrium.create({
       api, toast, copyText, isPhone: isPhoneViewport, viewer, ensureWidgets, ensureFederation, role: () => S.role,
-      jump: (x, c) => jumpToMessage(x, { convId: c }), getWidgets: () => widgetsUI,
+      jump: (x, c) => jumpToMessage(x, { convId: c }), task: openTaskChatById, getWidgets: () => widgetsUI,
       vp: () => viewportZoomUI?.getState(), sess: () => widgetSession,
     })).on(m, a, b);
   }, () => {});
@@ -735,6 +735,7 @@ if (typeof document !== 'undefined') {
     let suppressTouchEnd = false;
     let suppressCompat = false;
     let suppressTimer = null;
+    let suppressHeaderClick = null;
 
     function clearSuppress() {
       suppressTouchEnd = false;
@@ -822,7 +823,7 @@ if (typeof document !== 'undefined') {
       return [s, e];
     }
 
-    function resolveTextCaret(bodyEl, x, y) {
+    function probeTextCaret(bodyEl, x, y) {
       const pos = document.caretPositionFromPoint?.(x, y) || document.caretRangeFromPoint?.(x, y);
       if (!pos) return null;
       let node = pos.offsetNode || pos.startContainer;
@@ -852,7 +853,39 @@ if (typeof document !== 'undefined') {
       return { node, offset };
     }
 
-    function selectWordAtPoint(bodyEl, x, y) {
+    function resolveTextCaret(bodyEl, x, y) {
+      const direct = probeTextCaret(bodyEl, x, y);
+      if (direct) return direct;
+      // Near the top edge of line 1, caretPositionFromPoint can snap upward into .msg-head
+      // or hit .msg-sender-btn::after's bottom overhang.
+      const br = bodyEl.getBoundingClientRect();
+      if (br.height > 4 && y >= br.top - 10 && y <= br.top + 10) {
+        return probeTextCaret(bodyEl, x, Math.min(br.bottom - 1, br.top + Math.min(10, br.height / 2)));
+      }
+      return null;
+    }
+
+    function bodyUnderSenderOverhang(msgEl, t, x, y) {
+      if (!msgEl || !t || !t.closest('.msg-sender-btn')) return null;
+      const bodyEl = msgEl.querySelector(':scope > .bubble > .msg-body');
+      if (!bodyEl) return null;
+      const br = bodyEl.getBoundingClientRect();
+      if (!br || br.height <= 0 || x < br.left || x > br.right || y < br.top || y > br.bottom) return null;
+      if (typeof document.elementsFromPoint === 'function') {
+        const stack = document.elementsFromPoint(x, y);
+        for (let i = 0; i < stack.length; i++) {
+          const el = stack[i];
+          if (el.closest('.msg-head, .msg-sender-btn, .msg-avatar-btn')) continue;
+          if (!bodyEl.contains(el)) return null;
+          if (el.closest(EXCLUDED_SEL)) return null;
+          return bodyEl;
+        }
+        return null;
+      }
+      return bodyEl;
+    }
+
+    function selectWordAtPoint(bodyEl, x, y, isExt) {
       const caret = resolveTextCaret(bodyEl, x, y);
       if (!caret) return false;
       const bounds = findWordBounds(caret.node.nodeValue, caret.offset);
@@ -864,11 +897,29 @@ if (typeof document !== 'undefined') {
       if (!sel) return false;
       sel.removeAllRanges();
       sel.addRange(range);
-      ensureComments().catch(() => {});
+      if (isExt) window.LyraFederation?.ensureActiveComments?.();
+      else ensureComments().catch(() => {});
       return !sel.isCollapsed;
     }
 
     async function openTouchSelectionMenu(tap, seq) {
+      if (tap.isExt) {
+        if (seq !== touchMenuSeq || tap.session !== S.session || tap.navigation !== S.navigation) return;
+        if (!tap.msgEl.isConnected || anyDialogOpen() || window.LyraFederation?.isCommentSheetOpen?.()) return;
+        if (!tap.range.startContainer.isConnected || !tap.range.endContainer.isConnected) return;
+        try {
+          const sel = window.getSelection && window.getSelection();
+          if (sel && sel.isCollapsed) {
+            sel.removeAllRanges();
+            sel.addRange(tap.range.cloneRange());
+          }
+        } catch (_e) {}
+        await window.LyraFederation?.openTouchSelectionMenu?.({
+          ...tap,
+          isStale: () => seq !== touchMenuSeq || tap.session !== S.session || tap.navigation !== S.navigation || anyDialogOpen(),
+        });
+        return;
+      }
       try { await ensureComments(); } catch (_e) { /* Copy still works if comments failed */ }
       if (seq !== touchMenuSeq || tap.session !== S.session || tap.navigation !== S.navigation) return;
       if (!S.conv || S.conv.id !== tap.convId || !tap.msgEl.isConnected) return;
@@ -911,13 +962,15 @@ if (typeof document !== 'undefined') {
 
     document.addEventListener('pointerdown', (ev) => {
       clearSuppress();
+      const prevHeaderGuard = suppressHeaderClick;
+      suppressHeaderClick = null;
       touchMenuSeq++;
       if (ev.pointerType !== 'touch' || !ev.isPrimary) {
         cancelPending();
         lastTap = null;
         return;
       }
-      if ($('main')?.hidden || anyDialogOpen() || commentsUI?.isSheetOpen?.()) {
+      if ($('main')?.hidden || anyDialogOpen() || commentsUI?.isSheetOpen?.() || window.LyraFederation?.isCommentSheetOpen?.()) {
         cancelPending();
         lastTap = null;
         return;
@@ -928,13 +981,14 @@ if (typeof document !== 'undefined') {
         lastTap = null;
         return;
       }
-      if (!$('msg-menu')?.hidden) {
+      if (!$('msg-menu')?.hidden || document.querySelector('.ext-msg-menu:not([hidden])')) {
         cancelPending();
         lastTap = null;
         return;
       }
-      const box = $('messages');
-      if (!box || !box.contains(t) || window.LyraFederation?.hasActiveThread?.()) {
+      const isExt = !!window.LyraFederation?.hasActiveThread?.();
+      const box = isExt ? document.querySelector('#ext-thread-view .ext-msg-list') : $('messages');
+      if (!box || !box.contains(t)) {
         cancelPending();
         lastTap = null;
         return;
@@ -953,13 +1007,19 @@ if (typeof document !== 'undefined') {
             range: active.range.cloneRange(),
             msgEl: active.msgEl,
             msgId: active.msgId,
-            convId: S.conv?.id ?? null,
+            convId: isExt ? null : (S.conv?.id ?? null),
+            isExt,
+            threadKey: isExt ? (document.getElementById('ext-thread-view')?.dataset?.threadKey || null) : null,
             session: S.session,
             navigation: S.navigation,
           };
           window.LyraLongPress?.instance?.cancel?.();
-          ensureComments().catch(() => {});
-          MOD.lazy?.load('chat-menus').catch(() => {});
+          if (isExt) {
+            window.LyraFederation?.ensureActiveComments?.();
+          } else {
+            ensureComments().catch(() => {});
+            MOD.lazy?.load('chat-menus').catch(() => {});
+          }
         } else {
           pendingSelTap = null;
           pendingClearTap = { pointerId: ev.pointerId, x: ev.clientX, y: ev.clientY, t: Date.now() };
@@ -969,17 +1029,52 @@ if (typeof document !== 'undefined') {
       pendingSelTap = null;
       pendingClearTap = null;
       const msgEl = t.closest('.msg[data-msg-id]');
-      const bodyEl = msgEl ? t.closest('.msg-body') : null;
-      if (!msgEl || !bodyEl || t.closest(EXCLUDED_SEL)) {
+      let bodyEl = msgEl ? t.closest('.msg-body') : null;
+      const overhangBody = !bodyEl ? bodyUnderSenderOverhang(msgEl, t, ev.clientX, ev.clientY) : null;
+      if (overhangBody) bodyEl = overhangBody;
+      const headBoundaryTap2 = !!(
+        !bodyEl && msgEl && lastTap && lastTap.msgEl === msgEl && lastTap.isExt === isExt &&
+        t.closest('.msg-head, .msg-sender-btn, .msg-avatar-btn') &&
+        Date.now() - lastTap.t <= DOUBLE_TAP_MS &&
+        Math.hypot(ev.clientX - lastTap.x, ev.clientY - lastTap.y) <= DOUBLE_TAP_DIST
+      );
+      if (headBoundaryTap2) {
+        window.LyraLongPress?.instance?.cancel?.();
+        suppressHeaderClick = (prevHeaderGuard && prevHeaderGuard.msgEl === msgEl && Date.now() <= prevHeaderGuard.until)
+          ? prevHeaderGuard
+          : { msgEl, until: Date.now() + COMPAT_SUPPRESS_MS };
+        pendingTap = {
+          pointerId: ev.pointerId,
+          x: ev.clientX,
+          y: ev.clientY,
+          t: Date.now(),
+          msgEl,
+          bodyEl: lastTap.bodyEl,
+          isExt,
+          selectX: lastTap.x,
+          selectY: lastTap.y,
+        };
+        return;
+      }
+      if (!msgEl || !bodyEl || (!overhangBody && t.closest(EXCLUDED_SEL))) {
         pendingTap = null;
         lastTap = null;
         return;
       }
       const msgId = Number(msgEl.dataset.msgId);
-      if (commentsUI?.hasHighlightAt?.(ev, msgId)) {
+      const hitHighlight = isExt
+        ? window.LyraFederation?.hasHighlightAt?.(ev, msgId)
+        : commentsUI?.hasHighlightAt?.(ev, msgId);
+      if (hitHighlight) {
         pendingTap = null;
         lastTap = null;
         return;
+      }
+      if (overhangBody) {
+        window.LyraLongPress?.instance?.cancel?.();
+        suppressHeaderClick = { msgEl, until: Date.now() + COMPAT_SUPPRESS_MS };
+      } else if (prevHeaderGuard && prevHeaderGuard.msgEl === msgEl && Date.now() <= prevHeaderGuard.until) {
+        suppressHeaderClick = prevHeaderGuard;
       }
       pendingTap = {
         pointerId: ev.pointerId,
@@ -988,6 +1083,7 @@ if (typeof document !== 'undefined') {
         t: Date.now(),
         msgEl,
         bodyEl,
+        isExt,
       };
     }, true);
 
@@ -1040,12 +1136,19 @@ if (typeof document !== 'undefined') {
             nowMs - lastTap.t <= DOUBLE_TAP_MS &&
             Math.hypot(ev.clientX - lastTap.x, ev.clientY - lastTap.y) <= DOUBLE_TAP_DIST) {
           lastTap = null;
+          suppressHeaderClick = null;
           window.LyraLongPress?.instance?.cancel?.();
-          if (selectWordAtPoint(tap.bodyEl, ev.clientX, ev.clientY)) {
+          const sx = tap.selectX != null ? tap.selectX : ev.clientX;
+          const sy = tap.selectY != null ? tap.selectY : ev.clientY;
+          if (selectWordAtPoint(tap.bodyEl, sx, sy, tap.isExt) || tap.selectX != null) {
             armSuppress();
           }
+        } else if (tap.selectX != null) {
+          lastTap = null;
+          armSuppress();
         } else {
-          lastTap = { x: ev.clientX, y: ev.clientY, t: nowMs, bodyEl: tap.bodyEl };
+          lastTap = { x: ev.clientX, y: ev.clientY, t: nowMs, msgEl: tap.msgEl, bodyEl: tap.bodyEl, isExt: tap.isExt };
+          suppressHeaderClick = { msgEl: tap.msgEl, until: nowMs + COMPAT_SUPPRESS_MS };
         }
       }
     }, true);
@@ -1076,12 +1179,14 @@ if (typeof document !== 'undefined') {
       if (ev.touches && ev.touches.length > 1) {
         cancelPending();
         lastTap = null;
+        suppressHeaderClick = null;
       }
     }, { capture: true, passive: true });
 
     for (const type of ['pointercancel', 'touchcancel', 'contextmenu']) {
       document.addEventListener(type, () => {
         cancelPending();
+        suppressHeaderClick = null;
         if (type === 'contextmenu') lastTap = null;
       }, true);
     }
@@ -1090,6 +1195,7 @@ if (typeof document !== 'undefined') {
         cancelPending();
         lastTap = null;
       }
+      suppressHeaderClick = null;
     }, true);
     document.addEventListener('mousedown', (ev) => {
       if (!suppressCompat) return;
@@ -1097,13 +1203,27 @@ if (typeof document !== 'undefined') {
       ev.stopImmediatePropagation();
     }, true);
     document.addEventListener('click', (ev) => {
-      if (!suppressCompat || ev.detail === 0) return;
-      clearSuppress();
-      ev.preventDefault();
-      ev.stopImmediatePropagation();
+      if (ev.detail === 0) return;
+      if (suppressCompat) {
+        clearSuppress();
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        return;
+      }
+      if (suppressHeaderClick) {
+        const guard = suppressHeaderClick;
+        const t = elemOf(ev.target);
+        if (Date.now() > guard.until) {
+          suppressHeaderClick = null;
+        } else if (t && t.closest('.msg-sender-btn, .msg-avatar-btn') && guard.msgEl.contains(t)) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          return;
+        }
+      }
     }, true);
-    window.addEventListener('blur', () => { cancelPending(); lastTap = null; clearSuppress(); });
-    document.addEventListener('visibilitychange', () => { cancelPending(); lastTap = null; clearSuppress(); });
+    window.addEventListener('blur', () => { cancelPending(); lastTap = null; suppressHeaderClick = null; clearSuppress(); });
+    document.addEventListener('visibilitychange', () => { cancelPending(); lastTap = null; suppressHeaderClick = null; clearSuppress(); });
   })();
 }
 const B = window.LyraBoard;          // pure board rules (board.js)
@@ -10750,10 +10870,16 @@ function transcriptRow(message, ctx, previous) {
   const cardState = config => [config.state, config.stateLabel, config.note, config.deferNote, config.inert,
     config.shown, config.busy, config.error, !!config.onWithdraw];
   // A widget row rebuilds only for what it shows: its frame would reload. Live state, deliveries, the summary and a
-  // hot-swapped bundle change in place (the widget follows its own event stream and swaps its frame itself).
+  // hot-swapped bundle change in place (the widget follows its own event stream and swaps its frame itself),
+  // except when cancelled so waiting/Cancel footer controls clear live on SSE.
+  const hasCancelledDelivery = !!(message.widget && (message.deliveries || []).some((d) => d.state === 'cancelled'));
   const sigMsg = message.widget
     ? { id: message.id, sender: message.sender, created_at: message.created_at, reply_to: message.reply_to, attachments: message.attachments,
-        body: widgetBody(message), widget: message.widget.mode }
+        body: widgetBody(message), widget: message.widget.mode,
+        cancelled: message.state === 'cancelled',
+        cancelledDeliveries: (message.state === 'cancelled' || hasCancelledDelivery)
+          ? (message.deliveries || []).map((d) => [d.recipient_id, d.state, d.state_reason || ''])
+          : undefined }
     : Object.assign({}, message, { comment_threads: undefined });
   const pinInfo = pinnedInfoFor(message.id);
   const pinSig = pinInfo ? [pinInfo.pinned_at, pinInfo.pinned_by?.id, pinInfo.pinned_by?.display_name] : null;

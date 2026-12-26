@@ -290,6 +290,7 @@
     const c = st.items[i], more = st.more, typed = ta.value;
     back = null;
     dismiss();
+    closeMention();
     ta.value = '';
     ta.dispatchEvent(new Event('input', { bubbles: true }));
     c.run(more, typed);
@@ -317,7 +318,8 @@
   // Captured at the window, before the board's own Tab, Escape and arrow keys.
   root.addEventListener('keydown', (ev) => {
     if (ev.target !== ta || ev.isComposing || ev.keyCode === 229) return;
-    if (!(ev.key === 'Enter' ? again() : live())) return;            // back in its chat, the box may have kept the focus
+    const plainEnter = ev.key === 'Enter' && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey;
+    if (!(plainEnter && !S.mention?.open ? again() : live())) return; // back in its chat, the box may have kept the focus
     if (ev.altKey) { dismiss(); return; }                            // Alt+Up and Alt+Down switch chats
     if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
     const n = st.items.length, step = { ArrowDown: 1, ArrowUp: n - 1 }[ev.key];

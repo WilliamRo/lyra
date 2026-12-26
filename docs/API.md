@@ -740,7 +740,7 @@ await LyraWidget.island.set({
 | `icon`, `tone` | An Atrium icon name; `plain`, `accent`, `ok` or `warn`. |
 | `progress` | 0 to 1, or `{from, to}` for a ring that fills by itself. It replaces the icon. |
 | `short`, `min` | Smaller versions (`icon`, `lead`, `text`, `end`) for when room is tight. `icon: null` leaves the icon out. Without them the board shortens the line itself. |
-| `rows` | Up to 8 rows for the card that opens on a click. Without rows, a click opens the widget. `till` hides a row after that time. `open: {message}` makes the row a button for that widget or message; the widget never learns whether it exists. |
+| `rows` | Up to 8 rows for the card that opens on a click. Without rows, a click opens the widget. `till` hides a row after that time. `open: {message}` or `open: {task}` makes the row a button for that widget, message or task; the widget never learns whether it exists. |
 
 Time words are filled in by the board: `{clock: 'hm' | 'hms', zone?}`, `{day: 'short' | 'long', zone?}`, `{at: ms}` (the time, with the day or date when it is not today), `{in: ms}` ("in 5 min") and `{count: ms}` (a countdown). Times are whole milliseconds from the year 2000 to 2099, and `zone` is an IANA name. Markup is shown as text, control and direction characters are removed, and an unknown field is refused. A line holds up to 4 KB.
 

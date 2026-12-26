@@ -7670,7 +7670,16 @@
       if (type === 'message_state') {
         if (d && d.state === 'cancelled') {
           const cMid = posInt(Number(d.id ?? d.message_id));
-          if (cMid) clearLastClosedWidget({ key: key(evScope, cMid) });
+          if (cMid) {
+            const cKey = key(evScope, cMid);
+            clearLastClosedWidget({ key: cKey });
+            if (pendingLaunches.has(cKey)) pendingLaunches.get(cKey).stale = true;
+            const Wc = cards.get(cKey);
+            if (Wc) {
+              if (Wc.m) Wc.m = Object.assign({}, Wc.m, { state: 'cancelled' });
+              if (Wc.state) Wc.state = Object.assign({}, Wc.state, { cancelled: true });
+            }
+          }
         }
         return;
       }

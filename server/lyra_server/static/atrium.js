@@ -1044,9 +1044,15 @@
     if (!lineTexts(value, where, out)) lineBad(where + ': nothing to show');
     if (value.till != null) out.till = lineTime(value.till, where + '.till');
     if (value.open != null) {
-      lineOnly(value.open, ['message'], where + '.open');
-      if (!Number.isSafeInteger(value.open.message) || value.open.message <= 0) lineBad(where + '.open: expected a message number');
-      out.open = { message: value.open.message };
+      lineOnly(value.open, ['message', 'task'], where + '.open');
+      var hasMsg = Object.prototype.hasOwnProperty.call(value.open, 'message');
+      var hasTask = Object.prototype.hasOwnProperty.call(value.open, 'task');
+      if (hasMsg === hasTask) lineBad(where + '.open: expected a message or task number');
+      var openKey = hasMsg ? 'message' : 'task';
+      if (!Number.isSafeInteger(value.open[openKey]) || value.open[openKey] <= 0) {
+        lineBad(where + '.open: expected a ' + openKey + ' number');
+      }
+      out.open = hasMsg ? { message: value.open.message } : { task: value.open.task };
     }
     return out;
   }
@@ -6848,14 +6854,14 @@
       list.forEach(function (r, i) {
         var tag = r.open ? 'BUTTON' : 'DIV', row = card.rows.children[i];
         if (!row || row.tagName !== tag) {
-          var fresh = makeNode(doc, tag.toLowerCase(), r.open ? { type: 'button', class: 'atrium-line-row', onclick: function () { lineOpenMessage(fresh.lineTarget); } }
+          var fresh = makeNode(doc, tag.toLowerCase(), r.open ? { type: 'button', class: 'atrium-line-row', onclick: function () { lineOpenTarget(fresh.lineTarget); } }
             : { class: 'atrium-line-row' }, LINE_FIELDS.map(function (k) { return makeNode(doc, 'span', { class: 'is-' + k }); }));
           var focused = row && row === doc.activeElement;
           if (row) row.replaceWith(fresh); else card.rows.appendChild(fresh);
           if (focused) lineCardFocus(i);
           row = fresh;
         }
-        row.lineTarget = r.open ? r.open.message : 0;
+        row.lineTarget = r.open || null;
         LINE_FIELDS.forEach(function (k, at) {
           var span = row.children[at], text = lineSay(r[k], now);
           span.hidden = !text && k !== 'text' && !(k === 'lead' && leads);
@@ -6895,7 +6901,19 @@
       }).catch(function () {});
     }
 
-    // A row's link: the widget it names, or else the message. The widget that wrote the row hears nothing about it.
+    // A row's link: a task (viewer-ACL + anti-oracle via host.task), or a widget/message.
+    // The widget that wrote the row hears nothing about it.
+    function lineOpenTarget(target) {
+      if (!target || typeof target !== 'object') return;
+      if (target.task > 0) {
+        lineSeq += 1;
+        lineClose(false);
+        if (typeof host.task === 'function') host.task(target.task, 'Task #' + target.task + ' is not available.');
+        return;
+      }
+      if (target.message > 0) lineOpenMessage(target.message);
+    }
+
     function lineOpenMessage(id) {
       var seq = ++lineSeq, sess = curSessionGen();
       var over = function () { return seq !== lineSeq || sess !== curSessionGen(); };

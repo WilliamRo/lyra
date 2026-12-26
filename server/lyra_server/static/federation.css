@@ -202,3 +202,7 @@ html[data-kb-fit="minimal"] .ext-thread-head { display: none; }
   .fed-join-form button,
   .fed-toggle-join-btn { min-height: 44px; }
 }
+#ext-thread-view .ext-msg-list .msg-body { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
+@media (pointer: coarse) {
+  #ext-thread-view .ext-msg-list .msg-body { touch-action: manipulation; }
+}
