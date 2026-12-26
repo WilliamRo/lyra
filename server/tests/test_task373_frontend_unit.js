@@ -2427,7 +2427,8 @@ test('Task #399: cached <audio> error evicts & recovers, fresh error stays UNSUP
     fireErrorOnLoad = false;
     assert.notStrictEqual(ui.getControllerState(W1.key)?.state, P2P.STATES.UNSUPPORTED_FORMAT);
 
-    // 4. Fresh P2P transfer playback error -> still reports UNSUPPORTED_FORMAT.
+    // 4. Fresh P2P transfer playback error (Task #507): first error preserves verified IDB cache and retries once from IDB;
+    //    second error after retry exhausts reports UNSUPPORTED_FORMAT while still keeping the verified IDB entry intact.
     const W2 = { key: 'local:92', mid: 92, convId: 60, staged: false, m: { conversation_id: 60 }, card: mkEl('div'), audioHost: mkEl('div') };
     await ui.present(W2, 1);
     await ui.play(W2, 1);
@@ -2438,9 +2439,20 @@ test('Task #399: cached <audio> error evicts & recovers, fresh error stays UNSUP
     assert.strictEqual(ui.getControllerState(W2.key).state, P2P.STATES.CACHED);
     const a2 = [...createdAudios].reverse().find((a) => a.src && a !== a1);
     assert.ok(a2, 'expected W2 audio element with bound blob src');
+    const firstUrl = a2.src;
+    const assetsBeforeErr = idb.getRawStore(seedStore.dbName, 'assets').size;
+    assert.ok(assetsBeforeErr >= 1, 'expected W2 verified entry in IDB');
+    a2.error = { code: 4, message: 'MEDIA_ERR_SRC_NOT_SUPPORTED' };
     a2.dispatchEvent({ type: 'error' });
-    await new Promise((r) => setTimeout(r, 20));
-    assert.strictEqual(ui.getControllerState(W2.key).state, P2P.STATES.UNSUPPORTED_FORMAT, 'fresh transfer error must stay UNSUPPORTED_FORMAT');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.strictEqual(ui.getControllerState(W2.key).state, P2P.STATES.CACHED, 'first fresh transfer error must retry once from verified IDB');
+    assert.notStrictEqual(a2.src, firstUrl, 'retry must bind a fresh blob: URL');
+    assert.strictEqual(idb.getRawStore(seedStore.dbName, 'assets').size, assetsBeforeErr, 'verified IDB entry must not be wiped on first error');
+    a2.dispatchEvent({ type: 'error' });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.strictEqual(ui.getControllerState(W2.key).state, P2P.STATES.UNSUPPORTED_FORMAT, 'repeated fresh transfer error must report UNSUPPORTED_FORMAT');
+    assert.ok(String(ui.getControllerState(W2.key).error || '').includes('code 4'), 'diagnostic MediaError code must be reported');
+    assert.strictEqual(idb.getRawStore(seedStore.dbName, 'assets').size, assetsBeforeErr, 'verified IDB entry must remain preserved after repeated playback error');
   } finally {
     globalThis.document = prevDoc; globalThis.URL = prevUrl; globalThis.location = prevLoc;
     globalThis.indexedDB = prevIdb; globalThis.RTCPeerConnection = prevPc;

@@ -2757,6 +2757,13 @@
       var audio = document.createElement('audio');
       audio.preload = 'metadata';
       audio.className = 'lw-audio-el';
+      audio.playsInline = true;
+      if (typeof audio.setAttribute === 'function') {
+        audio.setAttribute('playsinline', '');
+        audio.setAttribute('webkit-playsinline', '');
+        audio.setAttribute('aria-hidden', 'true');
+      }
+      audio.hidden = true;
       var strip = mkEl('div', { class: 'lw-audio', 'data-audio-state': 'loading' });
       var liveEl = mkEl('div', { class: 'sr-only lw-audio-live', role: 'status', 'aria-live': 'polite' });
       c = {
@@ -2784,7 +2791,15 @@
         stored: false,
         fromCache: false,
         mediaSeq: 0,
+        cspSeq: 0,
         onAudioError: null,
+        onCspViolation: null,
+        cspBlocked: false,
+        cspReloadNeeded: false,
+        playbackRetryable: false,
+        playbackRetryCount: 0,
+        lastErrorCode: 0,
+        sessionBlob: null,
         playBlocked: false,
         playing: false,
         wantPlay: false,
@@ -2823,6 +2838,13 @@
       };
       audio.addEventListener('loadedmetadata', function () {
         if (controllers.get(c.key) !== c) return;
+        clearCspListener(c);
+        c.cspBlocked = false;
+        c.cspReloadNeeded = false;
+        c.playbackRetryable = false;
+        c.playbackRetryCount = 0;
+        c.lastErrorCode = 0;
+        c.sessionBlob = null;
         if (Number.isFinite(audio.duration) && audio.duration > 0) c.duration = audio.duration;
         if (c.pendingSeek !== null) {
           var target = c.pendingSeek;
@@ -2947,14 +2969,50 @@
       var W = c.W;
       if (!W || !W.audioHost) return;
       if (c.strip.parentNode !== W.audioHost) {
-        W.audioHost.replaceChildren(c.strip);
+        W.audioHost.replaceChildren(c.strip, c.audio);
+      } else if (c.audio.parentNode !== W.audioHost && typeof W.audioHost.append === 'function') {
+        W.audioHost.append(c.audio);
       }
       W.audioPresented = true;
       syncPlayer(W, hadFocus);
     }
 
-    function releaseMedia(c, skipEmptyLoad) {
+    // One automatic reload per tab. An extension or a proxy can keep blocking blob: media after the reload, and a
+    // widget may show its player on every load, so later blocks only offer the Reload button. A tab that cannot
+    // keep the note never reloads by itself.
+    var CSP_RELOAD_KEY = 'lyra.audio.cspReloadAt';
+    function canAutoReloadForCsp() {
+      try {
+        if (sessionStorage.getItem(CSP_RELOAD_KEY)) return false;
+        sessionStorage.setItem(CSP_RELOAD_KEY, String(Date.now()));
+        return !!sessionStorage.getItem(CSP_RELOAD_KEY);
+      } catch (_e) {
+        return false;
+      }
+    }
+
+    function clearCspListener(c) {
+      c.cspSeq = (c.cspSeq || 0) + 1;
+      if (c.onCspViolation && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        try { document.removeEventListener('securitypolicyviolation', c.onCspViolation); } catch (_e) { /* ignored */ }
+      }
+      c.onCspViolation = null;
+    }
+
+    function scheduleCspCleanup(c, token) {
+      setTimeout(function () {
+        if (controllers.get(c.key) === c && c.cspSeq === token) clearCspListener(c);
+      }, 0);
+    }
+
+    function formatAudioErrorDetail(mediaErr) {
+      var code = mediaErr && typeof mediaErr.code === 'number' ? mediaErr.code : 0;
+      return code > 0 ? ('Playback failed (code ' + code + ')') : 'Playback failed';
+    }
+
+    function releaseMedia(c, skipEmptyLoad, keepCsp) {
       c.mediaSeq = (c.mediaSeq || 0) + 1;
+      if (!keepCsp) clearCspListener(c);
       if (c.onAudioError && typeof c.audio.removeEventListener === 'function') {
         try { c.audio.removeEventListener('error', c.onAudioError); } catch (_e) { /* ignored */ }
       }
@@ -2967,6 +3025,11 @@
       c.loadedAssetId = null;
       c.loadedSha256 = null;
       c.pendingSeek = null;
+      c.cspBlocked = false;
+      c.cspReloadNeeded = false;
+      c.playbackRetryable = false;
+      c.lastErrorCode = 0;
+      c.sessionBlob = null;
       try { c.audio.pause(); } catch (_e) { /* ignored */ }
       c.playing = false;
       c.currentTime = 0;
@@ -3112,7 +3175,7 @@
       msgMap[STATES.DIRECT_FAILED] = c.lastAttemptMode === 'relay_fallback' ? 'Could not connect to audio source' : 'Could not connect directly';
       msgMap[STATES.ACCESS_DENIED] = 'Audio unavailable';
       msgMap[STATES.STORAGE_UNAVAILABLE] = 'Play for this session, will not be saved';
-      msgMap[STATES.UNSUPPORTED_FORMAT] = 'This browser cannot play this recording';
+      msgMap[STATES.UNSUPPORTED_FORMAT] = c.detail || 'This browser cannot play this recording';
       if (msgMap[nextState]) announce(c, msgMap[nextState]);
       emitState(c);
     }
@@ -3266,9 +3329,26 @@
           mkEl('span', { class: 'lw-audio-meta is-bad', text: 'Audio unavailable' })
         ));
       } else if (st === STATES.UNSUPPORTED_FORMAT) {
-        kids.push(mkEl('div', { class: 'lw-audio-controls' },
-          mkEl('span', { class: 'lw-audio-meta is-warn', text: 'This browser cannot play this recording' })
-        ));
+        var unsupText = c.detail || 'This browser cannot play this recording';
+        if (c.playbackRetryable) {
+          primaryBtn = mkEl('button', {
+            type: 'button',
+            class: 'lw-audio-btn ctl-face',
+            text: c.cspReloadNeeded ? 'Reload' : 'Retry',
+            onclick: function () {
+              if (c.cspReloadNeeded && typeof host.reloadForCsp === 'function') host.reloadForCsp();
+              else retryPlayback(c);
+            },
+          });
+          kids.push(mkEl('div', { class: 'lw-audio-controls' },
+            mkEl('span', { class: 'lw-audio-meta is-warn', text: unsupText }),
+            primaryBtn
+          ));
+        } else {
+          kids.push(mkEl('div', { class: 'lw-audio-controls' },
+            mkEl('span', { class: 'lw-audio-meta is-warn', text: unsupText })
+          ));
+        }
       }
 
       kids.push(c.liveEl);
@@ -3285,12 +3365,20 @@
       notifyResize(c);
     }
 
-    function bindBlobPlayback(c, blob, cacheKey, stored, nextState, assetId, sha256, initialSeek, fromCache) {
+    function bindBlobPlayback(c, blob, cacheKey, stored, nextState, assetId, sha256, initialSeek, fromCache, opts) {
       releaseMedia(c, true);
       var mySeq = ++c.mediaSeq;
+      var bindToken = ++c.cspSeq;
+      var retryCount = (opts && typeof opts.retryCount === 'number') ? opts.retryCount : 0;
+      c.playbackRetryCount = retryCount;
       var mime = (c.asset && c.asset.mime) || 'audio/mp4';
-      var playBlob = (blob && blob.type) ? blob : new Blob([blob], { type: mime });
-      c.blobUrl = URL.createObjectURL(playBlob);
+      var playBlob = (blob && typeof blob.type === 'string' && blob.type) ? blob : new Blob([blob], { type: mime });
+      var url = URL.createObjectURL(playBlob);
+      // Release raw JS Blob references immediately when persisted in IDB to minimize WebKit RAM spikes.
+      var fallbackBlob = stored ? null : playBlob;
+      blob = null;
+      playBlob = null;
+      c.blobUrl = url;
       c.cacheKey = cacheKey || null;
       c.stored = !!stored;
       c.fromCache = fromCache === undefined ? (!!stored && !!cacheKey) : !!fromCache;
@@ -3300,27 +3388,172 @@
         c.pendingSeek = initialSeek;
         c.currentTime = initialSeek;
       }
+
+      function handleCspBlocked() {
+        if (controllers.get(c.key) !== c || bindToken !== c.cspSeq) return;
+        c.opSeq++;
+        clearPlayIntent(c);
+        releaseMedia(c);
+        // Never wipe a verified IndexedDB entry when CSP media-src blocked blob: playback.
+        c.playbackRetryable = true;
+        c.cspReloadNeeded = true;
+        c.lastErrorCode = 4;
+        setState(c, STATES.UNSUPPORTED_FORMAT, 'Playback blocked by security policy — reload required');
+        if (typeof host.reloadForCsp === 'function' && canAutoReloadForCsp()) {
+          host.reloadForCsp();
+        }
+      }
+
+      c.onCspViolation = function (ev) {
+        if (controllers.get(c.key) !== c || bindToken !== c.cspSeq) return;
+        var dir = String((ev && (ev.effectiveDirective || ev.violatedDirective)) || '').toLowerCase();
+        if (dir.indexOf('media-src') !== 0) return;
+        var blocked = String((ev && ev.blockedURI) || '');
+        var evTarget = ev && ev.target;
+        if (evTarget && String(evTarget.tagName || '').toUpperCase() === 'AUDIO' && evTarget !== c.audio && blocked !== url) return;
+        var matchesTarget = (evTarget === c.audio) ||
+          blocked === 'blob' || blocked === url || blocked.indexOf('blob:') === 0;
+        if (!matchesTarget) return;
+        c.cspBlocked = true;
+        handleCspBlocked();
+      };
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('securitypolicyviolation', c.onCspViolation);
+      }
+
       c.onAudioError = function () {
         if (controllers.get(c.key) !== c || !c.blobUrl || mySeq !== c.mediaSeq) return;
         if (c.audio.src && c.audio.src !== c.blobUrl) return;
+        if (c.cspBlocked) {
+          handleCspBlocked();
+          return;
+        }
+        var mediaErr = c.audio && c.audio.error ? c.audio.error : null;
+        var errCode = mediaErr && typeof mediaErr.code === 'number' ? mediaErr.code : 0;
+        var errMsg = mediaErr && typeof mediaErr.message === 'string' ? mediaErr.message.trim() : '';
+        var isTransient = (errCode === 1 || errCode === 2);
+        var keepCsp = (errCode === 4);
         var wasFromCache = !!c.fromCache;
+        var wasStored = !!c.stored;
         var brokenKey = c.cacheKey;
         var brokenMid = c.mid;
         var brokenPid = c.pid;
+        var brokenAssetId = c.loadedAssetId;
+        var brokenSha = c.loadedSha256;
+        var savedSeek = c.pendingSeek !== null ? c.pendingSeek : (c.currentTime > 0 ? c.currentTime : undefined);
+        var savedWantPlay = !!(c.wantPlay && (!activeAudibleKey || activeAudibleKey === c.key));
+        var savedNextState = c.state;
         var offlineSender = !!(c.asset && c.asset.source_online === false);
-        clearPlayIntent(c);
-        releaseMedia(c);
-        if (wasFromCache && brokenKey) {
-          var cs = cacheFor(brokenPid);
-          if (cs) cs.deleteByKey(brokenKey, brokenMid).catch(function () {});
-          setState(c, offlineSender ? STATES.SENDER_UNAVAILABLE : STATES.UNCACHED);
-        } else {
-          if (brokenKey) {
-            var cs2 = cacheFor(brokenPid);
-            if (cs2) cs2.deleteByKey(brokenKey, brokenMid).catch(function () {});
-          }
-          setState(c, STATES.UNSUPPORTED_FORMAT, 'This browser cannot play this recording');
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn('[lyra-audio] playback error code=' + errCode + ' stored=' + wasStored +
+            ' fromCache=' + wasFromCache + ' retry=' + retryCount + (errMsg ? (' msg=' + errMsg) : ''));
         }
+        clearPlayIntent(c);
+        // Only keep the CSP listener across code === 4 (MEDIA_ERR_SRC_NOT_SUPPORTED) so a late
+        // securitypolicyviolation arriving on the tick after error is still caught without leaking listeners.
+        releaseMedia(c, false, keepCsp);
+
+        // Previously cached entry with non-transient decode/corrupt error: auto-evict and recover to uncached (Task #399).
+        // When code === 4 (MEDIA_ERR_SRC_NOT_SUPPORTED), defer one tick so a late securitypolicyviolation
+        // on media-src blob: can cancel eviction and preserve the verified IDB entry.
+        if (wasFromCache && brokenKey && !isTransient) {
+          var evictCached = function () {
+            clearCspListener(c);
+            var cs = cacheFor(brokenPid);
+            if (cs) cs.deleteByKey(brokenKey, brokenMid).catch(function () {});
+            setState(c, offlineSender ? STATES.SENDER_UNAVAILABLE : STATES.UNCACHED);
+          };
+          if (errCode === 4) {
+            var evictOp = ++c.opSeq;
+            var evictGen = currentGen();
+            setTimeout(function () {
+              if (c.cspBlocked || evictOp !== c.opSeq || currentGen() !== evictGen || controllers.get(c.key) !== c || c.suspended) {
+                if (controllers.get(c.key) === c && c.cspSeq === bindToken) clearCspListener(c);
+                return;
+              }
+              evictCached();
+            }, 0);
+            return;
+          }
+          evictCached();
+          return;
+        }
+
+        // Freshly SHA-256 + MP4-verified transfer (or transient ABORTED/NETWORK error): NEVER delete the verified IDB cache.
+        // Retry once by binding a fresh blob: URL (reading from IDB when stored so WebKit gets a fresh Blob).
+        if (retryCount < 1 && ((wasStored && brokenKey && brokenAssetId != null && brokenSha) || fallbackBlob)) {
+          var retryOp = ++c.opSeq;
+          var retryGen = currentGen();
+          var retryIntentSeq = 0;
+          var retryPageSeq = 0;
+          if (savedWantPlay) {
+            retryIntentSeq = ++c.playIntentSeq;
+            c.wantPlay = true;
+            retryPageSeq = ++globalAudibleSeq;
+            activeAudibleKey = c.key;
+          }
+          var retryStale = function () {
+            return retryOp !== c.opSeq || currentGen() !== retryGen || controllers.get(c.key) !== c || c.suspended;
+          };
+          if (wasStored && brokenKey && brokenAssetId != null && brokenSha) {
+            var csRetry = cacheFor(brokenPid);
+            if (csRetry) {
+              csRetry.getVerified({
+                org: currentOrg(),
+                principalId: brokenPid,
+                convId: c.convId,
+                messageId: brokenMid,
+                assetId: brokenAssetId,
+                sha256: brokenSha,
+              }).then(function (fresh) {
+                if (retryStale()) {
+                  if (keepCsp && controllers.get(c.key) === c && c.cspSeq === bindToken) clearCspListener(c);
+                  return;
+                }
+                if (fresh && fresh.hit) {
+                  bindBlobPlayback(c, fresh.record.blob, fresh.record.key, true, STATES.CACHED,
+                    brokenAssetId, brokenSha, savedSeek, wasFromCache, { retryCount: retryCount + 1 });
+                  if (savedWantPlay && canAutoPlayIntent(c, true, retryIntentSeq, retryPageSeq)) {
+                    attemptAutoPlay(c, savedSeek, retryIntentSeq, retryPageSeq);
+                  }
+                  return;
+                }
+                if (savedWantPlay && c.playIntentSeq === retryIntentSeq) clearPlayIntent(c);
+                c.playbackRetryable = true;
+                c.lastErrorCode = errCode;
+                setState(c, STATES.UNSUPPORTED_FORMAT, formatAudioErrorDetail(mediaErr));
+                if (keepCsp) scheduleCspCleanup(c, bindToken);
+              }, function () {
+                if (retryStale()) {
+                  if (keepCsp && controllers.get(c.key) === c && c.cspSeq === bindToken) clearCspListener(c);
+                  return;
+                }
+                if (savedWantPlay && c.playIntentSeq === retryIntentSeq) clearPlayIntent(c);
+                c.playbackRetryable = true;
+                c.lastErrorCode = errCode;
+                setState(c, STATES.UNSUPPORTED_FORMAT, formatAudioErrorDetail(mediaErr));
+                if (keepCsp) scheduleCspCleanup(c, bindToken);
+              });
+              return;
+            }
+          }
+          if (fallbackBlob) {
+            bindBlobPlayback(c, fallbackBlob, null, false, savedNextState || STATES.STORAGE_UNAVAILABLE,
+              brokenAssetId, brokenSha, savedSeek, false, { retryCount: retryCount + 1 });
+            if (savedWantPlay && canAutoPlayIntent(c, true, retryIntentSeq, retryPageSeq)) {
+              attemptAutoPlay(c, savedSeek, retryIntentSeq, retryPageSeq);
+            }
+            return;
+          }
+          if (savedWantPlay && c.playIntentSeq === retryIntentSeq) clearPlayIntent(c);
+        }
+
+        // After retry exhaustion (or unstored error): keep verified IDB cache intact and show diagnostic code + Retry.
+        if (!wasStored && fallbackBlob) c.sessionBlob = fallbackBlob;
+        c.playbackRetryable = true;
+        c.lastErrorCode = errCode;
+        setState(c, STATES.UNSUPPORTED_FORMAT, formatAudioErrorDetail(mediaErr));
+        if (keepCsp) scheduleCspCleanup(c, bindToken);
       };
       c.audio.addEventListener('error', c.onAudioError);
       c.audio.src = c.blobUrl;
@@ -3665,6 +3898,65 @@
       var iceT = dtlsT && dtlsT.iceTransport;
       if (iceT && (iceT.state === 'connected' || iceT.state === 'completed')) return true;
       return false;
+    }
+
+    async function retryPlayback(c, seekSec, expectedIntentSeq, expectedPageSeq) {
+      if (controllers.get(c.key) !== c || c.suspended || !cardConnected(c)) return snapshot(c);
+      if (typeof host.needsCspReload === 'function' && host.needsCspReload()) {
+        host.reloadForCsp();
+        return snapshot(c);
+      }
+      var initialSeek = (typeof seekSec === 'number' && Number.isFinite(seekSec) && seekSec >= 0) ? seekSec : undefined;
+      var savedSessionBlob = c.sessionBlob;
+      var targetAssetId = c.assetId;
+      var targetSha = (c.asset && c.asset.sha256) ? String(c.asset.sha256).toLowerCase() : null;
+      var pid = currentPid();
+      var gen = currentGen();
+      var cs = cacheFor(pid);
+      var myOp = ++c.opSeq;
+      clearCspListener(c);
+      var retryIntentSeq = expectedIntentSeq;
+      var retryPageSeq = expectedPageSeq;
+      if (retryIntentSeq == null) {
+        retryIntentSeq = ++c.playIntentSeq;
+        c.wantPlay = true;
+        retryPageSeq = ++globalAudibleSeq;
+        activeAudibleKey = c.key;
+        pauseOthers(c.key);
+      }
+      var stale = function () {
+        return myOp !== c.opSeq || currentGen() !== gen || controllers.get(c.key) !== c || c.suspended || !cardConnected(c);
+      };
+      if (cs && targetAssetId != null && targetSha) {
+        try {
+          var cached = await cs.getVerified({
+            org: currentOrg(),
+            principalId: pid,
+            convId: c.convId,
+            messageId: c.mid,
+            assetId: targetAssetId,
+            sha256: targetSha,
+          });
+          if (stale()) return snapshot(c);
+          if (cached && cached.hit) {
+            bindBlobPlayback(c, cached.record.blob, cached.record.key, true, STATES.CACHED,
+              targetAssetId, targetSha, initialSeek, false, { retryCount: 0 });
+            if (canAutoPlayIntent(c, true, retryIntentSeq, retryPageSeq)) {
+              attemptAutoPlay(c, initialSeek, retryIntentSeq, retryPageSeq);
+            }
+            return snapshot(c);
+          }
+        } catch (_e) { /* fall through to session blob or fresh transfer */ }
+      }
+      if (stale()) return snapshot(c);
+      var stillWant = canAutoPlayIntent(c, true, retryIntentSeq, retryPageSeq);
+      if (savedSessionBlob) {
+        bindBlobPlayback(c, savedSessionBlob, null, false, STATES.STORAGE_UNAVAILABLE,
+          targetAssetId, targetSha, initialSeek, false, { retryCount: 0 });
+        if (stillWant) attemptAutoPlay(c, initialSeek, retryIntentSeq, retryPageSeq);
+        return snapshot(c);
+      }
+      return startTransfer(c, stillWant, initialSeek);
     }
 
     async function retry(c) {
@@ -4253,7 +4545,8 @@
                     return;
                   }
                   var audioBuf = merged.buffer;
-                  var blob = new Blob([audioBuf], { type: 'audio/mp4' });
+                  var audioByteLen = audioBuf.byteLength;
+                  merged = null;
                   var storedRes = { stored: false, quotaFallback: true };
                   if (cs && !stagingFailed) {
                     storedRes = await cs.commitVerified({
@@ -4270,7 +4563,6 @@
                         durationMs: mp4.durationMs || Number(found.duration_ms) || 0,
                       },
                       bytes: audioBuf,
-                      blob: blob,
                       transferId: c.transferId,
                       activeKeys: activeCacheKeys(),
                       isStale: function () { return stale() || reportedFail || completed; },
@@ -4278,13 +4570,21 @@
                   } else if (cs) {
                     await cs.clearStage(c.transferId);
                   }
-                  if (stale() || reportedFail || (storedRes && storedRes.cancelled)) return;
+                  if (storedRes && storedRes.record) storedRes.record = null;
+                  if (stale() || reportedFail || (storedRes && storedRes.cancelled)) {
+                    audioBuf = null;
+                    return;
+                  }
                   // Final renomination check immediately before VERIFIED / complete.
                   var preVerifyPair = await verifyLivePair(pc, 1, function () {
                     return stale() || reportedFail || completed || c.pc !== pc;
                   }, abortCtl.signal, attemptMode, allowedRelayIps);
-                  if (stale() || reportedFail || completed || c.pc !== pc) return;
+                  if (stale() || reportedFail || completed || c.pc !== pc) {
+                    audioBuf = null;
+                    return;
+                  }
                   if (!preVerifyPair.ok) {
+                    audioBuf = null;
                     if (storedRes && storedRes.stored && storedRes.key && cs) {
                       await cs.deleteByKey(storedRes.key, c.mid).catch(function () {});
                     }
@@ -4299,7 +4599,7 @@
                     host.api('POST', '/api/v1/messages/' + c.mid + '/widget/audio/sessions/' + encodeURIComponent(sidDone) + '/signal', {
                       type: 'complete',
                       outcome: 'verified',
-                      bytes_transferred: audioBuf.byteLength,
+                      bytes_transferred: audioByteLen,
                     }).catch(function () {});
                   }
                   var finalSeek = c.pendingTransferSeek !== null ? c.pendingTransferSeek : initialSeek;
@@ -4310,7 +4610,10 @@
                   onDtlsState = null;
                   disposeTransfer(c, 'verified', false);
                   var targetState = storedRes.stored ? STATES.CACHED : STATES.STORAGE_UNAVAILABLE;
-                  bindBlobPlayback(c, blob, storedRes.key || null, !!storedRes.stored, targetState, found.id, found.sha256, finalSeek, false);
+                  var playBlob = new Blob([audioBuf], { type: 'audio/mp4' });
+                  audioBuf = null;
+                  bindBlobPlayback(c, playBlob, storedRes.key || null, !!storedRes.stored, targetState, found.id, found.sha256, finalSeek, false);
+                  playBlob = null;
                   tryAutoPlayFromTransfer(finalSeek);
                 }
               } else {
@@ -4715,6 +5018,14 @@
           attemptAutoPlay(c, seekSec, playIntent, playPage);
           return { ok: true, state: snapshot(c) };
         }
+        if (c.state === STATES.UNSUPPORTED_FORMAT && c.playbackRetryable) {
+          if (c.cspReloadNeeded && typeof host.reloadForCsp === 'function') {
+            host.reloadForCsp();
+            return { ok: true, reloading: true };
+          }
+          var retrySnap = await retryPlayback(c, seekSec, playIntent, playPage);
+          return { ok: true, state: retrySnap };
+        }
         var snap = await startTransfer(c, true, seekSec);
         return { ok: true, state: snap };
       },
@@ -4887,7 +5198,10 @@
         if (!c) return null;
         if (c.playing || (isTransferActive(c) && c.wantPlay)) pauseController(c);
         else if (c.blobUrl) attemptAutoPlay(c);
-        else startTransfer(c, true);
+        else if (c.state === STATES.UNSUPPORTED_FORMAT && c.playbackRetryable) {
+          if (c.cspReloadNeeded && typeof host.reloadForCsp === 'function') host.reloadForCsp();
+          else retryPlayback(c);
+        } else startTransfer(c, true);
         return snapshot(c);
       },
       pauseWidget: function (widgetKey) {

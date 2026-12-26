@@ -41,10 +41,10 @@ from .snapshots import CompactSnapshot, json_bytes
 
 log = logging.getLogger('lyra.web')
 
-# media-src: a guest who has just signed in is still on the login page's policy and may play a recording (Task #465).
+# media-src: include blob: on the base CSP so no tab (signed-out boot, cross-tab login, bfcache restore) can lack blob: media playback (Task #465 / #507).
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self'; "
        "style-src-attr 'unsafe-inline'; img-src 'self'; "
-       "connect-src 'self'; media-src 'self'; font-src 'self'; manifest-src 'self'; frame-src 'self'; frame-ancestors 'none'; "
+       "connect-src 'self'; media-src 'self' blob:; font-src 'self'; manifest-src 'self'; frame-src 'self'; frame-ancestors 'none'; "
        "base-uri 'none'; form-action 'self'")
 # Task #351 / #375: the message widget shell. Author code runs inline in an iframe sandbox="allow-scripts"
 # (an opaque origin) with no network, forms, plugins, workers, child frames, or base URL, framed only by
@@ -64,11 +64,8 @@ WIDGET_HDF5_WORKER_CSP = (
 )
 
 
-OWNER_INDEX_CSP = (
-  CSP.replace("img-src 'self';", "img-src 'self' blob:; worker-src 'self';")
-     .replace("media-src 'self';", "media-src 'self' blob:;")
-)
-GUEST_INDEX_CSP = CSP.replace("media-src 'self';", "media-src 'self' blob:;")
+OWNER_INDEX_CSP = CSP.replace("img-src 'self';", "img-src 'self' blob:; worker-src 'self';")
+GUEST_INDEX_CSP = CSP
 STATIC_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
                 '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml',
                 '.json': 'application/json', '.woff2': 'font/woff2', '.woff': 'font/woff',

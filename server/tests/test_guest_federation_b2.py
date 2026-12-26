@@ -222,8 +222,9 @@ class GuestFederationBackendTests(ServerCase):
     anon_csp = anon.last_headers['Content-Security-Policy']
     self.assertIn("img-src 'self';", anon_csp)
     self.assertIn("connect-src 'self';", anon_csp)
+    self.assertIn("media-src 'self' blob:;", anon_csp)
     self.assertNotIn('worker-src', anon_csp)
-    self.assertNotIn('blob:', anon_csp)
+    self.assertNotIn("img-src 'self' blob:", anon_csp)
     self.assertIn('Cookie', anon.last_headers['Vary'])
     anon_etag = anon.last_headers['ETag']
 

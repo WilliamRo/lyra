@@ -116,7 +116,7 @@
     "widget-files.js": "d5dc9863",
     "widget-hdf5-worker.js": "8d57f9b9",
     "widget-hdf5.js": "e1383114",
-    "widget-p2p.js": "2589d6f1",
+    "widget-p2p.js": "bc857f7f",
     "widgets.css": "02e23c68",
     "widgets.js": "d261631b",
     "work-inspector.css": "4670a4c9",
