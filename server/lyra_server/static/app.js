@@ -572,8 +572,7 @@ const fedHost = {
   getLocalHandles: () => (S.board?.agents || []).map((a) => a.handle).filter(Boolean),
   renderMarkdown: (text, opts) => renderBody(text, Object.assign({ external: true }, opts || {})),
   renderMessage: (m, ext) => messageNode(m, { ext }),
-  // Task #352: Home's header, task strip, search snippets, pins and members drawer parts for a joined org's thread.
-  threadHeader: (c, ctx) => extThreadHeader(c, ctx),
+  // Task #352: Home's task strip, search snippets, pins and members drawer parts for a joined org's thread.
   ensureComments: () => (MOD.lazy ? MOD.lazy.load('comments') : Promise.resolve()).then(() => window.LyraComments || null),
   ensureCompactRuns: () => ensureCompactRuns(),
   resetCompactRuns: (scope) => compactRunsUI?.resetConv?.(scope),
@@ -611,7 +610,7 @@ const fedHost = {
 };
 function ensureFederation() {
   if (isGuest()) return Promise.resolve(null);
-  if (window.LyraFederation) { window.LyraFederation.init(fedHost); return Promise.resolve(window.LyraFederation); }
+  if (MOD.lazy?.isLoaded('federation') && window.LyraFederation) { window.LyraFederation.init(fedHost); return Promise.resolve(window.LyraFederation); }
   return fedHostPromise || (fedHostPromise = (MOD.lazy ? MOD.lazy.load('federation') : Promise.resolve())
     .then(() => { window.LyraFederation?.init?.(fedHost); return window.LyraFederation || null; })
     .finally(() => { fedHostPromise = null; }));
@@ -660,6 +659,14 @@ function scheduleIdlePrefetch() {
   const run = () => {
     if (MOD.lazy.isSkewed() || MOD.lazy.isSaveData()) return;
     MOD.lazy.load('chat-menus').catch(() => {});
+    MOD.lazy.load('thread-search').catch(() => {});
+    MOD.lazy.load('ref-tips').catch(() => {});
+    MOD.lazy.load('notifications').catch(() => {});
+    MOD.lazy.load('dm-notice').catch(() => {});
+    if (canUseChatTabs()) MOD.lazy.load('chat-tabs-drag').catch(() => {});
+    if (matchMedia('(pointer: coarse)').matches || (navigator.maxTouchPoints || 0) > 0) {
+      MOD.lazy.load('touch-selection').catch(() => {});
+    }
     ensureMembers().catch(() => {});
     ensureImgPop().catch(() => {});
     ensureComments().catch(() => {});
@@ -712,59 +719,23 @@ if (typeof document !== 'undefined') {
     ensureImgPop().then((pop) => { if (pop?.openThumb) { pop.enhance(img); pop.openThumb(img); } }).catch(() => {});
   }, true);
 
-  // Task #482: touch-only double-tap word selection + single-tap selection menu (Copy / Comment…).
-  // Desktop fine-pointer / mouse events exit immediately on ev.pointerType !== 'touch'.
-  (function installTouchMsgSelection() {
-    const DOUBLE_TAP_MS = 340;
-    const DOUBLE_TAP_DIST = 28;
-    const TAP_MAX_MS = 360;
-    const SEL_TAP_MAX_MS = 450;
-    const MOVE_PX = 10;
-    const SEL_SLOP = 10;
-    const COMPAT_SUPPRESS_MS = 450;
-    const EXCLUDED_SEL = 'a, button, input, textarea, select, label, summary, [role="button"], [role="link"], ' +
-      '[contenteditable], .md-msg-ref, .md-att-ref, .md-hash, .md-code-copy, .md-code-head, .lw-card, ' +
-      '.comment-count, .rx-pill, .msg-head, .msg-foot, .image-strip, .file-list, .ctx-menu, [role="menu"]';
+  // Task #482 / #500: touch-only double-tap word selection + tap-on-selection menu lives in touch-selection.js.
+  // Desktop fine-pointer events exit immediately without loading the module; early touch gestures are buffered
+  // and handed off via LyraTouchSelection.adopt() so the first tap or double-tap is never dropped.
+  (function installTouchMsgSelectionLoader() {
+    const earlyBuf = [];
+    const ac = new AbortController();
+    const sig = { capture: true, signal: ac.signal };
+    let loading = null;
+    let earlySelTap = null;
 
-    let wordSeg = null;
-    let pendingSelTap = null;
-    let pendingClearTap = null;
-    let pendingTap = null;
-    let lastTap = null;
-    let touchMenuSeq = 0;
-    let suppressTouchEnd = false;
-    let suppressCompat = false;
-    let suppressTimer = null;
-    let suppressHeaderClick = null;
-
-    function clearSuppress() {
-      suppressTouchEnd = false;
-      suppressCompat = false;
-      if (suppressTimer) { clearTimeout(suppressTimer); suppressTimer = null; }
-    }
-
-    function armSuppress() {
-      clearSuppress();
-      suppressTouchEnd = true;
-      suppressCompat = true;
-      suppressTimer = setTimeout(() => {
-        suppressTouchEnd = false;
-        suppressCompat = false;
-        suppressTimer = null;
-      }, COMPAT_SUPPRESS_MS);
-    }
-
-    function elemOf(node) {
-      if (!node) return null;
-      return node.nodeType === 1 ? node : node.parentElement;
-    }
-
-    function activeMsgSelection(box) {
+    function quickActiveSel(box) {
       const sel = window.getSelection && window.getSelection();
       if (!sel || sel.isCollapsed || sel.rangeCount < 1) return null;
       const range = sel.getRangeAt(0);
       if (!range || range.collapsed) return null;
-      const sEl = elemOf(range.startContainer), eEl = elemOf(range.endContainer);
+      const elOf = (n) => (n ? (n.nodeType === 1 ? n : n.parentElement) : null);
+      const sEl = elOf(range.startContainer), eEl = elOf(range.endContainer);
       if (!sEl || !eEl || !box.contains(sEl) || !box.contains(eEl)) return null;
       const sMsg = sEl.closest('.msg[data-msg-id]'), eMsg = eEl.closest('.msg[data-msg-id]');
       if (!sMsg || !eMsg || sMsg !== eMsg) return null;
@@ -774,456 +745,77 @@ if (typeof document !== 'undefined') {
       if (sEl.closest(bad) || eEl.closest(bad)) return null;
       if (!sEl.closest('.msg-body, .md-q') || !eEl.closest('.msg-body, .md-q')) return null;
       const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 || r.height > 0);
-      if (!rects.length) return null;
-      return { range, rects, msgEl: sMsg, msgId };
+      return rects.length ? { range: range.cloneRange(), rects, msgEl: sMsg, msgId } : null;
     }
 
-    function pointInRects(x, y, rects, slop) {
-      for (let i = 0; i < rects.length; i++) {
-        const r = rects[i];
-        if (x >= r.left - slop && x <= r.right + slop && y >= r.top - slop && y <= r.bottom + slop) return true;
-      }
-      return false;
-    }
-
-    function findWordBounds(text, offset) {
-      const len = text.length;
-      if (!len) return null;
-      const pos = Math.min(Math.max(0, offset), len - 1);
-      if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
-        if (!wordSeg) wordSeg = new Intl.Segmenter(undefined, { granularity: 'word' });
-        const segs = Array.from(wordSeg.segment(text));
-        const at = (p) => segs.find((s) => p >= s.index && p < s.index + s.segment.length) || null;
-        let hit = at(pos);
-        if ((!hit || !hit.isWordLike) && offset > 0) {
-          const prev = at(offset - 1);
-          if (prev && prev.isWordLike) hit = prev;
-        }
-        if ((!hit || !hit.isWordLike) && pos + 1 < len) {
-          const next = at(pos + 1);
-          if (next && next.isWordLike) hit = next;
-        }
-        if (hit && hit.isWordLike) return [hit.index, hit.index + hit.segment.length];
-      }
-      const isWord = (ch) => /[\p{L}\p{N}_]/u.test(ch);
-      const isCjk = (ch) => /[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/.test(ch);
-      let i = pos;
-      if (!isWord(text[i]) && i > 0 && isWord(text[i - 1])) i--;
-      if (!isWord(text[i]) && i + 1 < len && isWord(text[i + 1])) i++;
-      if (!isWord(text[i])) return null;
-      if (isCjk(text[i])) {
-        let s = i, e = i + 1;
-        while (s > 0 && isCjk(text[s - 1]) && i - s < 2) s--;
-        while (e < len && isCjk(text[e]) && e - s < 4) e++;
-        return [s, e];
-      }
-      let s = i, e = i + 1;
-      while (s > 0 && isWord(text[s - 1])) s--;
-      while (e < len && isWord(text[e])) e++;
-      return [s, e];
-    }
-
-    function probeTextCaret(bodyEl, x, y) {
-      const pos = document.caretPositionFromPoint?.(x, y) || document.caretRangeFromPoint?.(x, y);
-      if (!pos) return null;
-      let node = pos.offsetNode || pos.startContainer;
-      let offset = pos.offset ?? pos.startOffset ?? 0;
-      if (!node) return null;
-      if (node.nodeType === 1) {
-        const kids = node.childNodes;
-        const cand = kids[offset] || kids[offset - 1] || null;
-        if (cand && cand.nodeType === 3) {
-          offset = cand === kids[offset] ? 0 : cand.nodeValue.length;
-          node = cand;
-        } else {
-          return null;
-        }
-      }
-      if (node.nodeType !== 3 || !node.nodeValue) return null;
-      const parent = node.parentElement;
-      if (!parent || !bodyEl.contains(parent) || parent.closest(EXCLUDED_SEL + ', .katex-mathml')) return null;
-      const probe = document.createRange();
-      const len = node.nodeValue.length;
-      const a = Math.max(0, Math.min(offset, len - 1));
-      probe.setStart(node, a);
-      probe.setEnd(node, Math.min(len, a + 1));
-      const pr = probe.getBoundingClientRect();
-      if (!pr || (!pr.width && !pr.height)) return null;
-      if (x < pr.left - 28 || x > pr.right + 28 || y < pr.top - 20 || y > pr.bottom + 20) return null;
-      return { node, offset };
-    }
-
-    function resolveTextCaret(bodyEl, x, y) {
-      const direct = probeTextCaret(bodyEl, x, y);
-      if (direct) return direct;
-      // Near the top edge of line 1, caretPositionFromPoint can snap upward into .msg-head
-      // or hit .msg-sender-btn::after's bottom overhang.
-      const br = bodyEl.getBoundingClientRect();
-      if (br.height > 4 && y >= br.top - 10 && y <= br.top + 10) {
-        return probeTextCaret(bodyEl, x, Math.min(br.bottom - 1, br.top + Math.min(10, br.height / 2)));
-      }
-      return null;
-    }
-
-    function bodyUnderSenderOverhang(msgEl, t, x, y) {
-      if (!msgEl || !t || !t.closest('.msg-sender-btn')) return null;
-      const bodyEl = msgEl.querySelector(':scope > .bubble > .msg-body');
-      if (!bodyEl) return null;
-      const br = bodyEl.getBoundingClientRect();
-      if (!br || br.height <= 0 || x < br.left || x > br.right || y < br.top || y > br.bottom) return null;
-      if (typeof document.elementsFromPoint === 'function') {
-        const stack = document.elementsFromPoint(x, y);
-        for (let i = 0; i < stack.length; i++) {
-          const el = stack[i];
-          if (el.closest('.msg-head, .msg-sender-btn, .msg-avatar-btn')) continue;
-          if (!bodyEl.contains(el)) return null;
-          if (el.closest(EXCLUDED_SEL)) return null;
-          return bodyEl;
-        }
-        return null;
-      }
-      return bodyEl;
-    }
-
-    function selectWordAtPoint(bodyEl, x, y, isExt) {
-      const caret = resolveTextCaret(bodyEl, x, y);
-      if (!caret) return false;
-      const bounds = findWordBounds(caret.node.nodeValue, caret.offset);
-      if (!bounds) return false;
-      const range = document.createRange();
-      range.setStart(caret.node, bounds[0]);
-      range.setEnd(caret.node, bounds[1]);
-      const sel = window.getSelection && window.getSelection();
-      if (!sel) return false;
-      sel.removeAllRanges();
-      sel.addRange(range);
-      if (isExt) window.LyraFederation?.ensureActiveComments?.();
-      else ensureComments().catch(() => {});
-      return !sel.isCollapsed;
-    }
-
-    async function openTouchSelectionMenu(tap, seq) {
-      if (tap.isExt) {
-        if (seq !== touchMenuSeq || tap.session !== S.session || tap.navigation !== S.navigation) return;
-        if (!tap.msgEl.isConnected || anyDialogOpen() || window.LyraFederation?.isCommentSheetOpen?.()) return;
-        if (!tap.range.startContainer.isConnected || !tap.range.endContainer.isConnected) return;
-        try {
-          const sel = window.getSelection && window.getSelection();
-          if (sel && sel.isCollapsed) {
-            sel.removeAllRanges();
-            sel.addRange(tap.range.cloneRange());
-          }
-        } catch (_e) {}
-        await window.LyraFederation?.openTouchSelectionMenu?.({
-          ...tap,
-          isStale: () => seq !== touchMenuSeq || tap.session !== S.session || tap.navigation !== S.navigation || anyDialogOpen(),
-        });
-        return;
-      }
-      try { await ensureComments(); } catch (_e) { /* Copy still works if comments failed */ }
-      if (seq !== touchMenuSeq || tap.session !== S.session || tap.navigation !== S.navigation) return;
-      if (!S.conv || S.conv.id !== tap.convId || !tap.msgEl.isConnected) return;
-      if (anyDialogOpen() || commentsUI?.isSheetOpen?.()) return;
-      if (!tap.range.startContainer.isConnected || !tap.range.endContainer.isConnected) return;
-      const box = $('messages');
-      if (!box || !box.contains(tap.msgEl)) return;
-      try {
-        const sel = window.getSelection && window.getSelection();
-        if (sel && sel.isCollapsed) {
-          sel.removeAllRanges();
-          sel.addRange(tap.range.cloneRange());
-        }
-      } catch (_e) {}
-      const fakeSel = { isCollapsed: false, rangeCount: 1, getRangeAt: () => tap.range };
-      let selCtx = MOD.comments ? MOD.comments.resolveSelectionContext(fakeSel, box, tap.msgId) : null;
-      if (!selCtx) {
-        const quoteText = String(tap.range.toString() || '').trim();
-        if (!quoteText) return;
-        selCtx = { messageId: tap.msgId, msgEl: tap.msgEl, anchorKind: 'body', quoteText, range: tap.range };
-      }
-      const cur = currentMsg(selCtx.messageId) || { id: selCtx.messageId };
-      const ev = {
-        type: 'touch-selection',
-        clientX: tap.x,
-        clientY: tap.y,
-        target: tap.msgEl,
-        currentTarget: tap.msgEl,
-        preventDefault() {},
-        stopPropagation() {},
-      };
-      openMsgSelectionMenu(ev, cur, selCtx);
-    }
-
-    function cancelPending() {
-      pendingSelTap = null;
-      pendingClearTap = null;
-      pendingTap = null;
+    function ensureTouchSelection() {
+      if (window.LyraTouchSelection) { ac.abort(); return; }
+      if (loading || !MOD.lazy) return;
+      loading = MOD.lazy.load('touch-selection').then(() => {
+        ac.abort();
+        earlySelTap = null;
+        window.LyraTouchSelection?.adopt(earlyBuf.splice(0));
+      }).catch(() => { earlyBuf.length = 0; earlySelTap = null; }).finally(() => { loading = null; });
     }
 
     document.addEventListener('pointerdown', (ev) => {
-      clearSuppress();
-      const prevHeaderGuard = suppressHeaderClick;
-      suppressHeaderClick = null;
-      touchMenuSeq++;
-      if (ev.pointerType !== 'touch' || !ev.isPrimary) {
-        cancelPending();
-        lastTap = null;
-        return;
-      }
-      if ($('main')?.hidden || anyDialogOpen() || commentsUI?.isSheetOpen?.() || window.LyraFederation?.isCommentSheetOpen?.()) {
-        cancelPending();
-        lastTap = null;
-        return;
-      }
-      const t = elemOf(ev.target);
-      if (!t || !t.closest || t.closest('#msg-menu, #comment-pill, .ctx-menu, [role="menu"]')) {
-        cancelPending();
-        lastTap = null;
-        return;
-      }
-      if (!$('msg-menu')?.hidden || document.querySelector('.ext-msg-menu:not([hidden])')) {
-        cancelPending();
-        lastTap = null;
-        return;
-      }
+      if (window.LyraTouchSelection) { ac.abort(); return; }
+      earlySelTap = null;
+      if (ev.pointerType !== 'touch' || !ev.isPrimary) return;
+      if ($('main')?.hidden || anyDialogOpen()) return;
+      const t = ev.target && (ev.target.nodeType === 1 ? ev.target : ev.target.parentElement);
+      if (!t || t.closest('#msg-menu, #comment-pill, .ctx-menu, [role="menu"]')) return;
       const isExt = !!window.LyraFederation?.hasActiveThread?.();
       const box = isExt ? document.querySelector('#ext-thread-view .ext-msg-list') : $('messages');
-      if (!box || !box.contains(t)) {
-        cancelPending();
-        lastTap = null;
-        return;
-      }
-      const active = activeMsgSelection(box);
-      if (active) {
-        pendingTap = null;
-        lastTap = null;
-        if (pointInRects(ev.clientX, ev.clientY, active.rects, SEL_SLOP)) {
-          pendingClearTap = null;
-          pendingSelTap = {
-            pointerId: ev.pointerId,
-            x: ev.clientX,
-            y: ev.clientY,
-            t: Date.now(),
-            range: active.range.cloneRange(),
-            msgEl: active.msgEl,
-            msgId: active.msgId,
-            convId: isExt ? null : (S.conv?.id ?? null),
-            isExt,
-            threadKey: isExt ? (document.getElementById('ext-thread-view')?.dataset?.threadKey || null) : null,
-            session: S.session,
-            navigation: S.navigation,
-          };
-          window.LyraLongPress?.instance?.cancel?.();
-          if (isExt) {
-            window.LyraFederation?.ensureActiveComments?.();
-          } else {
-            ensureComments().catch(() => {});
-            MOD.lazy?.load('chat-menus').catch(() => {});
-          }
-        } else {
-          pendingSelTap = null;
-          pendingClearTap = { pointerId: ev.pointerId, x: ev.clientX, y: ev.clientY, t: Date.now() };
-        }
-        return;
-      }
-      pendingSelTap = null;
-      pendingClearTap = null;
-      const msgEl = t.closest('.msg[data-msg-id]');
-      let bodyEl = msgEl ? t.closest('.msg-body') : null;
-      const overhangBody = !bodyEl ? bodyUnderSenderOverhang(msgEl, t, ev.clientX, ev.clientY) : null;
-      if (overhangBody) bodyEl = overhangBody;
-      const headBoundaryTap2 = !!(
-        !bodyEl && msgEl && lastTap && lastTap.msgEl === msgEl && lastTap.isExt === isExt &&
-        t.closest('.msg-head, .msg-sender-btn, .msg-avatar-btn') &&
-        Date.now() - lastTap.t <= DOUBLE_TAP_MS &&
-        Math.hypot(ev.clientX - lastTap.x, ev.clientY - lastTap.y) <= DOUBLE_TAP_DIST
-      );
-      if (headBoundaryTap2) {
+      if (!box || !box.contains(t)) return;
+      const activeSel = quickActiveSel(box);
+      if (activeSel && activeSel.rects.some((r) => ev.clientX >= r.left - 10 && ev.clientX <= r.right + 10 && ev.clientY >= r.top - 10 && ev.clientY <= r.bottom + 10)) {
+        earlySelTap = { x: ev.clientX, y: ev.clientY, t: Date.now() };
         window.LyraLongPress?.instance?.cancel?.();
-        suppressHeaderClick = (prevHeaderGuard && prevHeaderGuard.msgEl === msgEl && Date.now() <= prevHeaderGuard.until)
-          ? prevHeaderGuard
-          : { msgEl, until: Date.now() + COMPAT_SUPPRESS_MS };
-        pendingTap = {
-          pointerId: ev.pointerId,
-          x: ev.clientX,
-          y: ev.clientY,
-          t: Date.now(),
-          msgEl,
-          bodyEl: lastTap.bodyEl,
-          isExt,
-          selectX: lastTap.x,
-          selectY: lastTap.y,
-        };
-        return;
       }
-      if (!msgEl || !bodyEl || (!overhangBody && t.closest(EXCLUDED_SEL))) {
-        pendingTap = null;
-        lastTap = null;
-        return;
-      }
-      const msgId = Number(msgEl.dataset.msgId);
-      const hitHighlight = isExt
-        ? window.LyraFederation?.hasHighlightAt?.(ev, msgId)
-        : commentsUI?.hasHighlightAt?.(ev, msgId);
-      if (hitHighlight) {
-        pendingTap = null;
-        lastTap = null;
-        return;
-      }
-      if (overhangBody) {
-        window.LyraLongPress?.instance?.cancel?.();
-        suppressHeaderClick = { msgEl, until: Date.now() + COMPAT_SUPPRESS_MS };
-      } else if (prevHeaderGuard && prevHeaderGuard.msgEl === msgEl && Date.now() <= prevHeaderGuard.until) {
-        suppressHeaderClick = prevHeaderGuard;
-      }
-      pendingTap = {
-        pointerId: ev.pointerId,
-        x: ev.clientX,
-        y: ev.clientY,
-        t: Date.now(),
-        msgEl,
-        bodyEl,
-        isExt,
-      };
-    }, true);
+      if (earlyBuf.length >= 12) earlyBuf.shift();
+      earlyBuf.push({
+        kind: 'down', pointerId: ev.pointerId, pointerType: ev.pointerType, isPrimary: ev.isPrimary,
+        clientX: ev.clientX, clientY: ev.clientY, target: ev.target, ts: Date.now(),
+        session: S.session, navigation: S.navigation, activeSel,
+      });
+      ensureTouchSelection();
+    }, sig);
 
     document.addEventListener('pointermove', (ev) => {
-      if (pendingSelTap && ev.pointerId === pendingSelTap.pointerId &&
-          Math.hypot(ev.clientX - pendingSelTap.x, ev.clientY - pendingSelTap.y) > MOVE_PX) {
-        pendingSelTap = null;
+      if (window.LyraTouchSelection || !earlyBuf.length || ev.pointerType !== 'touch') return;
+      if (earlySelTap && Math.hypot(ev.clientX - earlySelTap.x, ev.clientY - earlySelTap.y) > 10) earlySelTap = null;
+      const last = earlyBuf[earlyBuf.length - 1];
+      if (last && last.kind === 'down' && last.pointerId === ev.pointerId && Math.hypot(ev.clientX - last.clientX, ev.clientY - last.clientY) > 10) {
+        earlyBuf.push({ kind: 'cancel', session: S.session, navigation: S.navigation });
       }
-      if (pendingClearTap && ev.pointerId === pendingClearTap.pointerId &&
-          Math.hypot(ev.clientX - pendingClearTap.x, ev.clientY - pendingClearTap.y) > MOVE_PX) {
-        pendingClearTap = null;
-      }
-      if (pendingTap && ev.pointerId === pendingTap.pointerId &&
-          Math.hypot(ev.clientX - pendingTap.x, ev.clientY - pendingTap.y) > MOVE_PX) {
-        pendingTap = null;
-        lastTap = null;
-      }
-    }, true);
+    }, sig);
 
     document.addEventListener('pointerup', (ev) => {
-      if (ev.pointerType !== 'touch') return;
-      const nowMs = Date.now();
-      if (pendingSelTap && ev.pointerId === pendingSelTap.pointerId) {
-        const tap = pendingSelTap;
-        pendingSelTap = null;
-        if (nowMs - tap.t <= SEL_TAP_MAX_MS && Math.hypot(ev.clientX - tap.x, ev.clientY - tap.y) <= MOVE_PX) {
-          armSuppress();
-          const seq = ++touchMenuSeq;
-          openTouchSelectionMenu(tap, seq);
-        }
-        return;
-      }
-      if (pendingClearTap && ev.pointerId === pendingClearTap.pointerId) {
-        const tap = pendingClearTap;
-        pendingClearTap = null;
-        if (nowMs - tap.t <= TAP_MAX_MS && Math.hypot(ev.clientX - tap.x, ev.clientY - tap.y) <= MOVE_PX) {
-          const sel = window.getSelection && window.getSelection();
-          if (sel && !sel.isCollapsed) sel.removeAllRanges();
-        }
-        return;
-      }
-      if (pendingTap && ev.pointerId === pendingTap.pointerId) {
-        const tap = pendingTap;
-        pendingTap = null;
-        if (nowMs - tap.t > TAP_MAX_MS || Math.hypot(ev.clientX - tap.x, ev.clientY - tap.y) > MOVE_PX) {
-          lastTap = null;
-          return;
-        }
-        if (lastTap && lastTap.bodyEl === tap.bodyEl &&
-            nowMs - lastTap.t <= DOUBLE_TAP_MS &&
-            Math.hypot(ev.clientX - lastTap.x, ev.clientY - lastTap.y) <= DOUBLE_TAP_DIST) {
-          lastTap = null;
-          suppressHeaderClick = null;
-          window.LyraLongPress?.instance?.cancel?.();
-          const sx = tap.selectX != null ? tap.selectX : ev.clientX;
-          const sy = tap.selectY != null ? tap.selectY : ev.clientY;
-          if (selectWordAtPoint(tap.bodyEl, sx, sy, tap.isExt) || tap.selectX != null) {
-            armSuppress();
-          }
-        } else if (tap.selectX != null) {
-          lastTap = null;
-          armSuppress();
-        } else {
-          lastTap = { x: ev.clientX, y: ev.clientY, t: nowMs, msgEl: tap.msgEl, bodyEl: tap.bodyEl, isExt: tap.isExt };
-          suppressHeaderClick = { msgEl: tap.msgEl, until: nowMs + COMPAT_SUPPRESS_MS };
-        }
-      }
-    }, true);
+      if (window.LyraTouchSelection || !earlyBuf.length || ev.pointerType !== 'touch') return;
+      earlySelTap = null;
+      earlyBuf.push({
+        kind: 'up', pointerId: ev.pointerId, pointerType: ev.pointerType, isPrimary: ev.isPrimary,
+        clientX: ev.clientX, clientY: ev.clientY, target: ev.target, ts: Date.now(),
+        session: S.session, navigation: S.navigation,
+      });
+    }, sig);
 
     document.addEventListener('touchend', (ev) => {
-      if (suppressTouchEnd) {
-        suppressTouchEnd = false;
-        if (ev.cancelable) ev.preventDefault();
-        return;
-      }
-      // Order-independent WebKit guard: if touchend precedes pointerup on a matched selection tap
-      // or double-tap, cancel default release behavior before Safari collapses selection or zooms.
+      if (window.LyraTouchSelection || !earlySelTap || !ev.cancelable) return;
       const ct = ev.changedTouches && ev.changedTouches[0];
-      if (!ct || !ev.cancelable) return;
-      const nowMs = Date.now();
-      if (pendingSelTap && nowMs - pendingSelTap.t <= SEL_TAP_MAX_MS &&
-          Math.hypot(ct.clientX - pendingSelTap.x, ct.clientY - pendingSelTap.y) <= MOVE_PX) {
-        ev.preventDefault();
-      } else if (pendingTap && lastTap && lastTap.bodyEl === pendingTap.bodyEl &&
-          nowMs - pendingTap.t <= TAP_MAX_MS && nowMs - lastTap.t <= DOUBLE_TAP_MS &&
-          Math.hypot(ct.clientX - pendingTap.x, ct.clientY - pendingTap.y) <= MOVE_PX &&
-          Math.hypot(ct.clientX - lastTap.x, ct.clientY - lastTap.y) <= DOUBLE_TAP_DIST) {
+      if (ct && Date.now() - earlySelTap.t <= 450 && Math.hypot(ct.clientX - earlySelTap.x, ct.clientY - earlySelTap.y) <= 10) {
         ev.preventDefault();
       }
-    }, { capture: true, passive: false });
+      earlySelTap = null;
+    }, { capture: true, passive: false, signal: ac.signal });
 
-    document.addEventListener('touchstart', (ev) => {
-      if (ev.touches && ev.touches.length > 1) {
-        cancelPending();
-        lastTap = null;
-        suppressHeaderClick = null;
-      }
-    }, { capture: true, passive: true });
-
-    for (const type of ['pointercancel', 'touchcancel', 'contextmenu']) {
+    for (const type of ['pointercancel', 'touchcancel', 'contextmenu', 'scroll']) {
       document.addEventListener(type, () => {
-        cancelPending();
-        suppressHeaderClick = null;
-        if (type === 'contextmenu') lastTap = null;
-      }, true);
+        earlySelTap = null;
+        if (earlyBuf.length) earlyBuf.push({ kind: 'cancel', session: S.session, navigation: S.navigation });
+      }, sig);
     }
-    document.addEventListener('scroll', () => {
-      if (pendingSelTap || pendingTap) {
-        cancelPending();
-        lastTap = null;
-      }
-      suppressHeaderClick = null;
-    }, true);
-    document.addEventListener('mousedown', (ev) => {
-      if (!suppressCompat) return;
-      ev.preventDefault();
-      ev.stopImmediatePropagation();
-    }, true);
-    document.addEventListener('click', (ev) => {
-      if (ev.detail === 0) return;
-      if (suppressCompat) {
-        clearSuppress();
-        ev.preventDefault();
-        ev.stopImmediatePropagation();
-        return;
-      }
-      if (suppressHeaderClick) {
-        const guard = suppressHeaderClick;
-        const t = elemOf(ev.target);
-        if (Date.now() > guard.until) {
-          suppressHeaderClick = null;
-        } else if (t && t.closest('.msg-sender-btn, .msg-avatar-btn') && guard.msgEl.contains(t)) {
-          ev.preventDefault();
-          ev.stopImmediatePropagation();
-          return;
-        }
-      }
-    }, true);
-    window.addEventListener('blur', () => { cancelPending(); lastTap = null; suppressHeaderClick = null; clearSuppress(); });
-    document.addEventListener('visibilitychange', () => { cancelPending(); lastTap = null; suppressHeaderClick = null; clearSuppress(); });
   })();
 }
 const B = window.LyraBoard;          // pure board rules (board.js)
@@ -2241,7 +1833,9 @@ async function boot(fromSignin = false) {
   try {
     const savedView = location.pathname === '/guest' ? null : ownerStore?.view.load();
     const savedConv = savedView?.selectedConvId;
-    if (savedView?.expandedAgentIds.length) MOD.lazy?.load('agent-details').catch(() => {});
+    if (savedView?.expandedAgentIds.length || savedView?.expandedMachineIds.length || savedView?.expandedPoolIds.length) {
+      MOD.lazy?.load('agent-details').catch(() => {});
+    }
     const savedTabIds = location.pathname === '/guest' || !ownerChatTabs ? []
       : ownerChatTabs.list()
           .filter((t) => t && t.type === 'conv' && t.id != null && (savedConv == null || Number(t.id) !== Number(savedConv)))
@@ -2341,7 +1935,7 @@ let loginAttempt = 0;
 async function openSignin(ended, error) {
   const seq = ++loginAttempt;
   try {
-    if (!window.showLoginState) await MOD.lazy.load('signin-prompt');
+    if (!MOD.lazy.isLoaded('signin-prompt')) await MOD.lazy.load('signin-prompt');
   } catch (err) {
     if (seq !== loginAttempt) return;
     $('login').hidden = $('login-error').hidden = false;
@@ -4189,38 +3783,55 @@ function renderNotifyToggle() {
   }
 }
 
+let notifyMenuSeq = 0;
+let notifyMenuLoading = false;
 function closeNotifyMenu(restore) {
+  notifyMenuSeq++;
+  const wasLoading = notifyMenuLoading;
+  notifyMenuLoading = false;
   const menu = $('notify-menu');
-  if (menu.hidden) return;
+  if (menu.hidden) {
+    if (wasLoading && restore) $('notifyToggle').focus({ preventScroll: true });
+    return;
+  }
   menu.hidden = true;
   $('notifyToggle').setAttribute('aria-expanded', 'false');
   if (restore) $('notifyToggle').focus({ preventScroll: true });
 }
 
-function positionNotifyMenu() {
-  const menu = $('notify-menu');
-  if (menu.hidden) return;
-  const r = $('notifyToggle').getBoundingClientRect();
-  menu.style.left = Math.max(8, Math.min(r.right, innerWidth - 8) - menu.offsetWidth) + 'px';
-  menu.style.top = Math.max(8, Math.min(r.bottom + 5, innerHeight - menu.offsetHeight - 8)) + 'px';
-}
-
 $('notifyToggle').addEventListener('click', () => {
   if (!$('notify-menu').hidden) { closeNotifyMenu(true); return; }
-  closeConvMenu(false); closeMsgMenu(false); closeUnreadMenu(false); closeAgentMenu(false); closeHostMenu(false); closeRefChoiceMenu(false); closeTaskPriorityMenu(false);
-  renderNotifyToggle();
-  $('notify-menu').hidden = false;
-  $('notifyToggle').setAttribute('aria-expanded', 'true');
-  positionNotifyMenu();
-  $('desktopNotify').focus();
+  if (window.LyraNotifications) { window.LyraNotifications.openMenu(); return; }
+  const seq = ++notifyMenuSeq, session = S.session;
+  const open0 = document.querySelectorAll('dialog[open]').length;
+  notifyMenuLoading = true;
+  MOD.lazy.load('notifications').then(() => {
+    if (seq !== notifyMenuSeq || session !== S.session || $('main').hidden || document.querySelectorAll('dialog[open]').length > open0) return;
+    notifyMenuLoading = false;
+    window.LyraNotifications?.openMenu();
+  }, (err) => {
+    if (seq !== notifyMenuSeq || session !== S.session) return;
+    notifyMenuLoading = false;
+    panelError(err);
+  });
 });
-window.addEventListener('resize', positionNotifyMenu);
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && notifyMenuLoading) { ev.preventDefault(); closeNotifyMenu(true); }
+}, true);
 document.addEventListener('pointerdown', ev => {
   if (!ev.target.closest('#notify-menu,#notifyToggle')) closeNotifyMenu(true);
 });
 bindMenuKeys('notify-menu', closeNotifyMenu, '#desktopNotify, #groupMentionToggle', false);
 $('groupMentionToggle').addEventListener('click', () => updateGroupSetting(null));
 $('av-group-mentions').addEventListener('click', () => updateGroupSetting(null));
+function primeAudio() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  if (!S.audio) { try { S.audio = new Ctx(); } catch (_e) { S.audio = null; } }
+  if (S.audio && S.audio.state === 'suspended') S.audio.resume().catch(() => {});
+  return S.audio;
+}
+function chime() { return window.LyraNotifications?.chime(); }
 async function toggleDesktopNotify() {
   if (!notifySupported() || Notification.permission === 'denied') return;
   const session = S.session;
@@ -4233,53 +3844,12 @@ async function toggleDesktopNotify() {
   S.view.notify = !S.view.notify && perm === 'granted';
   if (store) store.view.patch({ notify: S.view.notify });
   renderNotifyToggle();
+  if (S.view.notify && !window.LyraNotifications) MOD.lazy.load('notifications').catch(() => {});
 }
 $('desktopNotify').addEventListener('click', toggleDesktopNotify);
 $('av-desktop-notify').addEventListener('click', toggleDesktopNotify);
 
-function primeAudio() {
-  const Ctx = window.AudioContext || window.webkitAudioContext;
-  if (!Ctx) return null;
-  if (!S.audio) { try { S.audio = new Ctx(); } catch (_e) { S.audio = null; } }
-  if (S.audio && S.audio.state === 'suspended') S.audio.resume().catch(() => {});
-  return S.audio;
-}
-
-// Two short sine tones, quiet and soft-edged.
-function chime() {
-  const ctx = primeAudio();
-  if (!ctx) return;
-  const t0 = ctx.currentTime + 0.01;
-  [[880, 0], [1318.5, 0.11]].forEach(([freq, at]) => {
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.value = freq;
-    gain.gain.setValueAtTime(0.0001, t0 + at);
-    gain.gain.exponentialRampToValueAtTime(0.06, t0 + at + 0.015);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + at + 0.22);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start(t0 + at);
-    osc.stop(t0 + at + 0.25);
-  });
-}
-
 function isMuted(agentId) { return S.view.mutedAgentIds.includes(agentId); }
-
-function notify(title, body, tag, onOpen, opts) {
-  if (!S.view.notify || !document.hidden || !notifySupported() || Notification.permission !== 'granted') return false;
-  try {
-    const n = new Notification(title, { body, tag, icon: '/static/favicon.svg', silent: true });
-    const key = opts?.questionKey;
-    if (key != null) {
-      S.questionNotices.set(key, n);
-      n.onclose = () => { if (S.questionNotices.get(key) === n) S.questionNotices.delete(key); };
-    }
-    n.onclick = () => { window.focus(); if (key == null) n.close(); if (onOpen) onOpen(); };
-  } catch (_e) { return false; }
-  if (!opts || opts.chime !== false) chime();
-  return true;
-}
 
 function closeResolvedQuestionNotices(openKeys) {
   for (const [key, notice] of S.questionNotices) {
@@ -4290,15 +3860,12 @@ function closeResolvedQuestionNotices(openKeys) {
 }
 
 function notifyOpenQuestions(items) {
-  if (!S.view || !S.view.notify || !document.hidden || !notifySupported() || Notification.permission !== 'granted') return;
-  let chimed = false;
-  for (const q of (items || [])) {
-    if (!isGuest() && q.asker && isMuted(q.asker.id)) continue;
-    if (isGuest() && (q.asker?.id === viewer().id || (!q.mentions_me &&
-        B.groupMentionsOnly({ id: q.conversation_id, kind: q.conversation_kind }, S.view)))) continue;
-    const msg = B.questionNotifyContent(q);
-    if (notify(msg.title, msg.body, msg.tag, () => jumpToQuestion(q), { chime: !chimed, questionKey: B.questionKey(q) })) chimed = true;
-  }
+  if (!S.view || !S.view.notify || !document.hidden || !notifySupported() || Notification.permission !== 'granted' || !items?.length) return;
+  if (window.LyraNotifications) { window.LyraNotifications.notifyOpenQuestions(items); return; }
+  const session = S.session;
+  MOD.lazy.load('notifications').then(() => {
+    if (session === S.session && document.hidden) window.LyraNotifications?.notifyOpenQuestions(items);
+  }).catch(() => {});
 }
 
 function resetNoticeStream() {
@@ -4317,100 +3884,48 @@ function queueMessageNotice(event) {
   S.notifyConvs.get(event.conversation_id).set(event.id, event);
 }
 
-async function noticeMessage(c, event) {
-  const last = c.last?.id === event.id ? c.last : null;
-  const group = B.isGroup(c);
-  let sender = event.sender_id ?? last?.sender_id;
-  let mention = isGuest() ? (event.mentions_me ?? last?.mentions_me) : (event.mentions_owner ?? last?.mentions_owner);
-  let preview = last?.excerpt;
-  if (sender == null || (group && typeof mention !== 'boolean')) {
-    try {
-      const res = await api('GET', passiveRead('/api/v1/conversations/' + c.id + '/messages?' + B.aroundQuery(event.id)));
-      const exact = res.messages.find(m => m.id === event.id && m.conversation_id === c.id);
-      if (!exact) return null;
-      sender = exact.sender?.id;
-      const myHandle = isGuest() ? (viewer().handle || '').toLowerCase() : 'owner';
-      mention = myHandle ? (exact.mentions || []).includes(myHandle) : false;
-      preview = exact.body;
-    } catch (_error) { return null; }
-  }
-  if (sender == null || sender === viewer().id || isMuted(sender)) return null;
-  if (!group) {
-    if (c.kind === 'human_dm' || (c.kind === 'agent_guest' && !B.isTeam(c))) return { id: event.id, sender, mention: false, preview: preview && B.plainExcerpt(preview) };
-    if (c.kind !== 'owner_agent' || event.state !== 'delivered') return null;
-  }
-  return { id: event.id, sender, mention, preview: preview && B.plainExcerpt(preview) };
-}
-
-async function notifyBurst(c, events, epoch) {
-  const floor = S.noticeWatermarks.get(c.id) || 0;
-  let high = floor;
-  const candidates = [];
-  for (const event of events.values()) {
-    if (event.id <= Math.max(floor, c.last_read_message_id || 0)) continue;
-    high = Math.max(high, event.id);
-    const candidate = await noticeMessage(c, event);
-    if (epoch !== S.noticeEpoch) return;
-    if (candidate) candidates.push(candidate);
-  }
-  S.noticeWatermarks.set(c.id, high);
-  const current = S.convs.find(x => x.id === c.id);
-  if (!current) return;
-  const only = B.groupMentionsOnly(current, S.view);
-  const target = candidates.filter(x => x.id > (current.last_read_message_id || 0) &&
-    !isMuted(x.sender) && (!only || x.mention)).sort((a, b) => b.id - a.id)[0];
-  if (!target) return;
-  const sender = current.members?.find(m => m.id === target.sender) || current.guests?.find(m => m.id === target.sender);
-  const text = target.preview || (target.mention ? 'You were mentioned' : 'New message');
-  const body = B.isGroup(current) && sender && target.preview ? sender.display_name + ': ' + text : text;
-  const open = { user: true };
-  const threadId = events.get(target.id)?.thread_id;
-  if (threadId != null) Object.assign(open, { around: target.id, commentThreadId: threadId, commentMessageId: target.id });
-  else if (target.mention) Object.assign(open, { around: target.id, mentionId: target.id });
-  notify(convTitle(current), body, 'lyra-conv-' + c.id, () => openConv(c.id, open));
-}
-
 function notifyNewMessages() {
   const burst = S.notifyConvs, epoch = S.noticeEpoch;
   S.notifyConvs = new Map();
-  const drain = async () => {
-    if (epoch !== S.noticeEpoch) return;
-    const cards = [];
-    for (const events of burst.values()) {
-      for (const id of events.keys()) {
-        const card = S.questionMessages.get(id);
-        if (card) cards.push({ events, id, card });
-      }
-    }
-    // Usually the message-triggered /board read has already classified these. An older, in-flight
-    // conversation read can reach the drain first. Give those cards a post-event snapshot as well.
-    if (cards.some(({ card }) => card.after >= S.questionFetch.committed)) {
-      try { await loadQuestions({ passive: true }); } catch (_e) { /* the queued question read can still notify */ }
+  if (!burst.size) return S.noticeDrain;
+  if (window.LyraNotifications) return window.LyraNotifications.drainMessageNotices(burst, epoch);
+  if (S.view?.notify && document.hidden && notifySupported() && Notification.permission === 'granted') {
+    const drain = async () => {
       if (epoch !== S.noticeEpoch) return;
-    }
-    for (const { events, id, card } of cards) {
-      if (card.visible || card.after >= S.questionFetch.committed) events.delete(id);
+      try { await MOD.lazy.load('notifications'); } catch (_e) { return; }
+      if (epoch !== S.noticeEpoch || !window.LyraNotifications) return;
+      await window.LyraNotifications.runMessageDrain(burst, epoch);
+    };
+    S.noticeDrain = S.noticeDrain.then(drain, drain);
+    return S.noticeDrain;
+  }
+  for (const [cid, events] of burst) {
+    let high = S.noticeWatermarks.get(cid) || 0;
+    for (const id of events.keys()) {
+      if (id > high) high = id;
       S.questionMessages.delete(id);
     }
-    await Promise.all(Array.from(burst, ([id, events]) => {
-      const c = S.convs.find(x => x.id === id);
-      if (c && (B.isGroup(c) || c.kind === 'owner_agent' || c.kind === 'human_dm' || (c.kind === 'agent_guest' && !B.isTeam(c)))) return notifyBurst(c, events, epoch);
-    }));
-  };
-  S.noticeDrain = S.noticeDrain.then(drain, drain);
+    if (high) S.noticeWatermarks.set(cid, high);
+  }
   return S.noticeDrain;
 }
 
 function notifyNeeds(items) {
   const keys = new Set(items.flatMap((n) => n.kinds.map((k) => `${n.agent.id}:${k}`)));
+  const pending = [];
   if (S.needsKeys && !S.resync.pending) {
     for (const n of items) {
-      const k = `${n.agent.id}:${n.kind}`;
       if (n.kinds.every((x) => S.needsKeys.has(`${n.agent.id}:${x}`)) || isMuted(n.agent.id)) continue;
-      notify(`${n.agent.display_name} needs you`, n.why, `lyra-needs-${k}`, () => openWith(n.agent));
+      pending.push(n);
     }
   }
   S.needsKeys = keys;
+  if (!pending.length || !S.view?.notify || !document.hidden || !notifySupported() || Notification.permission !== 'granted') return;
+  if (window.LyraNotifications) { window.LyraNotifications.fireNeeds(pending); return; }
+  const session = S.session;
+  MOD.lazy.load('notifications').then(() => {
+    if (session === S.session && document.hidden) window.LyraNotifications?.fireNeeds(pending);
+  }).catch(() => {});
 }
 
 // =============================================================================
@@ -4467,17 +3982,6 @@ function taskChipInfo(taskId) {
   const hasChat = t.conversation_id != null && (S.convs.some((c) => c.id === t.conversation_id) || S.convArchive.archived_count > 0);
   const hint = hasChat ? `Click: ${thread ? 'thread' : 'task'} chat · Middle-click: Projects` : 'Click: Projects';
   return { tip: `${title}\n${hint}`, ariaLabel: title, fullTip: true };
-}
-
-function syncTaskChipTip(chip) {
-  if (!chip || !chip.dataset) return;
-  const id = Number(chip.dataset.taskId);
-  if (!Number.isSafeInteger(id) || id <= 0) return;
-  const info = taskChipInfo(id);
-  chip.dataset.tip = info.tip;
-  chip.setAttribute('aria-label', info.ariaLabel);
-  if (info.fullTip) chip.setAttribute('data-tip-full', '');
-  else chip.removeAttribute('data-tip-full');
 }
 
 function openTaskChatById(taskId, miss) {   // miss: a widget's own words; a chat passes its event
@@ -4599,18 +4103,6 @@ function resolveConv(id) {
   return p;
 }
 
-function syncConvChipTip(chip, allowFetch) {
-  const id = Number(chip.dataset.convId);
-  if (!Number.isSafeInteger(id) || id <= 0) return;
-  const apply = () => {
-    const info = convChipInfo(id);
-    applyChipTip(chip, info);
-    chip.setAttribute('aria-label', info.ariaLabel);
-  };
-  apply();
-  if (allowFetch && !knownConv(id)) resolveConv(id).then(() => { if (chip.isConnected) apply(); });
-}
-
 function convUnavailable(id) { toast(`Conv #${id} is not available to you.`, 'bad'); }
 
 function openConvRef(id) {
@@ -4627,17 +4119,6 @@ function openConvRefInNewTab(id, before) {
     if (!c || c.denied) convUnavailable(id);
     else openConvInNewTab(id, { background: true });
   });
-}
-
-function syncProjectChipTip(chip) {
-  if (!chip || !chip.dataset) return;
-  const id = Number(chip.dataset.projectId);
-  if (!Number.isSafeInteger(id) || id <= 0) return;
-  const info = projectChipInfo(id);
-  chip.dataset.tip = info.tip;
-  chip.setAttribute('aria-label', info.ariaLabel);
-  if (info.fullTip) chip.setAttribute('data-tip-full', '');
-  else chip.removeAttribute('data-tip-full');
 }
 
 function openProjectById(projectId) {
@@ -4662,295 +4143,39 @@ function openProjectChatById(projectId) {
   openProjectTab(p);
 }
 
-// Refresh inline Task #N, memory M#N, and message #N chip tooltips on hover/focus (Task #141).
-// Uses in-memory board/message/memory caches synchronously when available, and lazy-fetches + caches
-// once on desktop hover/focus for unloaded messages or project memory notes (with stale-hover abort).
+// Refresh inline Task #N, Project #N, Conv #N, memory M#N, and message #N chip tooltips on hover/focus
+// (Task #141; implementation in ref-tips.js since Task #500).
 const REF_TIP_CACHE_MAX = 200;
 const refTip = {
   msgCache: new Map(), memCache: new Map(), convCache: new Map(), convFetch: new Map(),
   msgVersion: 0, memVersion: 0, convVersion: 0,
   timer: null, inFlight: null, chip: null,
 };
-
-function abortRefTipFetch(prefix) {
-  if (!prefix || (refTip.chip && (
-    (prefix === 'mem:' && refTip.chip.matches('.md-memory-ref')) ||
-    (prefix === 'msg:' && refTip.chip.matches('.md-msg-ref[data-msg-id]'))
-  ))) {
-    clearTimeout(refTip.timer);
-    refTip.timer = null;
-    refTip.chip = null;
-  }
-  if (refTip.inFlight && (!prefix || refTip.inFlight.key.startsWith(prefix))) {
-    refTip.inFlight.abort.abort();
-    refTip.inFlight = null;
-  }
-}
+const REF_CHIP_SEL = '.md-task-ref[data-task-id], .md-project-ref[data-project-id], .md-conv-ref[data-conv-id], .md-memory-ref[data-memory-id], .md-msg-ref[data-msg-id]';
+let pendingRefTip = null;
 
 function clearRefTipMemoryCache(scopeId) {
+  if (window.LyraRefTips) { window.LyraRefTips.clearMemoryCache(scopeId); return; }
   refTip.memVersion += 1;
-  if (scopeId == null) refTip.memCache.clear();
-  else refTip.memCache.delete(scopeId);
-  abortRefTipFetch('mem:');
-}
-
-function refreshMountedMessageChips() {
-  for (const chip of document.querySelectorAll('.md-msg-ref[data-msg-id]')) {
-    syncMessageChipTip(chip, false);
-  }
 }
 
 function pruneRefTipMsgConv(convId) {
+  if (window.LyraRefTips) { window.LyraRefTips.pruneMsgConv(convId); return; }
   refTip.msgVersion += 1;
-  let removed = false;
-  for (const [mid, entry] of refTip.msgCache.entries()) {
-    if (entry && entry.convId === convId) {
-      refTip.msgCache.delete(mid);
-      removed = true;
-    }
-  }
-  abortRefTipFetch('msg:');
-  if (removed) refreshMountedMessageChips();
 }
 
 function syncRefTipMsgVisibility(prevIds, allowedIds) {
-  let removed = false;
-  let added = false;
-  for (const id of prevIds) { if (!allowedIds.has(id)) { removed = true; break; } }
-  for (const id of allowedIds) { if (!prevIds.has(id)) { added = true; break; } }
-  for (const [mid, entry] of refTip.msgCache.entries()) {
-    if (!entry) { refTip.msgCache.delete(mid); continue; }
-    if (entry.convId != null && !allowedIds.has(entry.convId)) {
-      refTip.msgCache.delete(mid);
-      removed = true;
-    } else if (added && entry.denied) {
-      refTip.msgCache.delete(mid);
-    }
-  }
-  if (removed || added) {
-    refTip.msgVersion += 1;
-    abortRefTipFetch('msg:');
-    refreshMountedMessageChips();
-  }
+  if (window.LyraRefTips) { window.LyraRefTips.syncMsgVisibility(prevIds, allowedIds); return; }
+  refTip.msgVersion += 1;
 }
 
 function resetRefTipCaches() {
+  pendingRefTip = null;
+  if (window.LyraRefTips) { window.LyraRefTips.resetCaches(); return; }
   refTip.msgVersion += 1;
   refTip.memVersion += 1;
   refTip.convVersion += 1;
-  abortRefTipFetch();
-  refTip.msgCache.clear();
-  refTip.memCache.clear();
   refTip.convCache.clear();
-}
-
-function trimTipText(raw, maxLen) {
-  const clean = String(raw || '').replace(/\s+/g, ' ').trim();
-  if (!clean) return '';
-  const chars = Array.from(clean);
-  return chars.length > maxLen ? chars.slice(0, maxLen).join('').trimEnd() + '…' : clean;
-}
-
-function setMsgTipCache(id, info) {
-  if (refTip.msgCache.has(id)) refTip.msgCache.delete(id);
-  refTip.msgCache.set(id, info);
-  while (refTip.msgCache.size > REF_TIP_CACHE_MAX) {
-    const oldest = refTip.msgCache.keys().next().value;
-    refTip.msgCache.delete(oldest);
-  }
-}
-
-function applyChipTip(chip, info) {
-  if (!chip || !chip.isConnected || !info) return;
-  if (info.fullTip) chip.setAttribute('data-tip-full', '');
-  else chip.removeAttribute('data-tip-full');
-  chip.dataset.tip = info.tip;
-}
-
-function formatMemoryTip(entry, scopeId) {
-  if (!entry) return null;
-  const scope = scopeId === 'org'
-    ? 'SPQR memory'
-    : String(scopeId).startsWith('charter:')
-      ? 'Senator memory'
-      : (projectById(scopeId)?.name || `Project #${scopeId}`);
-  const status = entry.status === 'proposed' ? ' (proposed)' : '';
-  const body = trimTipText(B.plainExcerpt ? B.plainExcerpt(entry.body || '') : entry.body, 200);
-  const head = `M${entry.id} · ${scope}${status}`;
-  return { tip: body ? `${head}\n${body}` : head, fullTip: true };
-}
-
-function findMemoryEntryNow(id, scopeId) {
-  const mc = getMemoryCitationsState();
-  if (scopeId === 'org') return (mc?.org || []).find((e) => e.id === id) || null;
-  if (String(scopeId).startsWith('charter:')) return (mc?.charter || []).find((e) => e.id === id) || null;
-  const cached = typeof projectMemory !== 'undefined' ? projectMemory.cache.get(scopeId) : null;
-  if (cached && !cached.dirty && cached.data && Array.isArray(cached.data.entries)) {
-    const hit = cached.data.entries.find((e) => e.id === id);
-    if (hit) return hit;
-  }
-  const lazy = refTip.memCache.get(scopeId);
-  return Array.isArray(lazy) ? (lazy.find((e) => e.id === id) || null) : null;
-}
-
-function syncMemoryChipTip(chip, allowFetch) {
-  if (!chip || !chip.dataset) return;
-  const id = Number(chip.dataset.memoryId);
-  if (!Number.isSafeInteger(id) || id <= 0) return;
-  const fallback = { tip: `Memory M${id}`, fullTip: false };
-  const mc = getMemoryCitationsState();
-  if (S.role !== 'owner' || !mc || !mc.index || !mc.index.has(id)) {
-    applyChipTip(chip, fallback);
-    return;
-  }
-  const scopeId = mc.index.get(id);
-  const hit = findMemoryEntryNow(id, scopeId);
-  if (hit) {
-    applyChipTip(chip, formatMemoryTip(hit, scopeId));
-    return;
-  }
-  applyChipTip(chip, fallback);
-  if (!allowFetch || scopeId === 'org' || !Number.isSafeInteger(Number(scopeId))) return;
-  const key = `mem:${scopeId}:${id}`;
-  if (refTip.inFlight && refTip.inFlight.key === key) return;
-  abortRefTipFetch();
-  const ver = refTip.memVersion;
-  refTip.chip = chip;
-  refTip.timer = setTimeout(async () => {
-    refTip.timer = null;
-    if (ver !== refTip.memVersion || !chip.isConnected || S.role !== 'owner') return;
-    const abort = new AbortController();
-    refTip.inFlight = { key, abort };
-    try {
-      const data = await api('GET', '/api/v1/memory?scope=project&id=' + encodeURIComponent(scopeId),
-        undefined, {}, { signal: abort.signal });
-      if (ver !== refTip.memVersion || abort.signal.aborted || S.role !== 'owner') return;
-      const entries = Array.isArray(data?.entries) ? data.entries : [];
-      refTip.memCache.set(scopeId, entries);
-      const entry = entries.find((e) => e.id === id && (e.status === 'active' || e.status === 'proposed'));
-      if (entry && chip.isConnected) applyChipTip(chip, formatMemoryTip(entry, scopeId));
-    } catch (_e) {
-      // Keep clean fallback on abort/error.
-    } finally {
-      if (refTip.inFlight && refTip.inFlight.abort === abort) refTip.inFlight = null;
-    }
-  }, 80);
-}
-
-function tipSenderLabel(sender) {
-  if (!sender) return '';
-  const myId = viewer().id;
-  if (myId != null && sender.id === myId) return 'You';
-  if (!isGuest() && (sender.kind === 'owner' || (ownerId() != null && sender.id === ownerId()))) return 'You';
-  return sender.display_name || sender.handle || (sender.kind === 'owner' ? 'Owner' : 'Unknown');
-}
-
-function convLastSenderLabel(c) {
-  const sid = c?.last?.sender_id;
-  if (sid == null) return c?.last?.sender_name || '';
-  const myId = viewer().id;
-  if (myId != null && sid === myId) return 'You';
-  const member = (c.members || []).find((m) => m.id === sid);
-  if (member) return tipSenderLabel(member);
-  const agent = agentById(sid);
-  if (agent) return agent.display_name || agent.handle || '';
-  if (S.board?.owner && S.board.owner.id === sid) return tipSenderLabel(S.board.owner);
-  return c.last.sender_name || '';
-}
-
-function formatMessageTip(m, convId) {
-  if (!m) return null;
-  const who = tipSenderLabel(m.sender) || 'Unknown';
-  const conv = convId != null ? S.convs.find((c) => c.id === convId) : null;
-  const where = conv ? convTitle(conv) : '';
-  const loc = where && where !== who ? `${who} in ${where}` : who;
-  let body = trimTipText(B.plainExcerpt ? B.plainExcerpt(m.body || '') : m.body, 180);
-  if (!body && Array.isArray(m.attachments) && m.attachments.length) {
-    body = m.attachments.length === 1
-      ? `[Attachment: ${m.attachments[0].filename || 'file'}]`
-      : `[${m.attachments.length} attachments]`;
-  }
-  const head = `#${m.id} · ${loc}`;
-  return { tip: body ? `${head}\n${body}` : head, fullTip: true, convId: convId != null ? Number(convId) : null, denied: false };
-}
-
-function findMessageTipNow(id) {
-  if (S.conv && S.msgsConvId === S.conv.id) {
-    const cur = S.msgs.find((m) => m.id === id);
-    if (cur) return formatMessageTip(cur, S.conv.id);
-  }
-  for (const [cid, entry] of S.cache.entries()) {
-    if (!S.convs.some((c) => c.id === cid)) continue;
-    const hit = (entry?.msgs || []).find((m) => m.id === id);
-    if (hit) return formatMessageTip(hit, cid);
-  }
-  for (const c of S.convs) {
-    if (c.last && c.last.id === id) {
-      const who = convLastSenderLabel(c);
-      if (!who && B.isGroup(c)) break;
-      const where = convTitle(c);
-      const loc = who && where && where !== who ? `${who} in ${where}` : (who || where);
-      const body = trimTipText(B.plainExcerpt ? B.plainExcerpt(c.last.excerpt || '') : c.last.excerpt, 180);
-      const head = loc ? `#${id} · ${loc}` : `#${id}`;
-      return { tip: body ? `${head}\n${body}` : head, fullTip: true, convId: c.id, denied: false };
-    }
-  }
-  const cached = refTip.msgCache.get(id) || null;
-  if (cached && cached.convId != null && !S.convs.some((c) => c.id === cached.convId)) {
-    refTip.msgCache.delete(id);
-    return null;
-  }
-  return cached;
-}
-
-function syncMessageChipTip(chip, allowFetch) {
-  if (!chip || !chip.dataset) return;
-  const id = Number(chip.dataset.msgId);
-  if (!Number.isSafeInteger(id) || id <= 0) return;
-  const cached = findMessageTipNow(id);
-  if (cached) {
-    applyChipTip(chip, cached);
-    return;
-  }
-  const fallback = { tip: `Message #${id}`, fullTip: false, convId: null, denied: false };
-  applyChipTip(chip, fallback);
-  if (!allowFetch || !S.board) return;
-  const key = `msg:${id}`;
-  if (refTip.inFlight && refTip.inFlight.key === key) return;
-  abortRefTipFetch();
-  const ver = refTip.msgVersion;
-  refTip.chip = chip;
-  refTip.timer = setTimeout(async () => {
-    refTip.timer = null;
-    if (ver !== refTip.msgVersion || !chip.isConnected || !S.board) return;
-    const abort = new AbortController();
-    refTip.inFlight = { key, abort };
-    try {
-      const loc = await api('GET', `/api/v1/messages/${id}/location`, undefined, {}, { signal: abort.signal });
-      if (ver !== refTip.msgVersion || abort.signal.aborted) return;
-      const cid = loc && loc.conversation_id != null ? Number(loc.conversation_id) : null;
-      if (cid == null || !S.convs.some((c) => c.id === cid)) {
-        setMsgTipCache(id, { tip: `Message #${id}`, fullTip: false, convId: null, denied: true });
-        return;
-      }
-      const win = await api('GET', `/api/v1/conversations/${cid}/messages?around=${id}&limit=1`,
-        undefined, {}, { signal: abort.signal });
-      if (ver !== refTip.msgVersion || abort.signal.aborted || !S.convs.some((c) => c.id === cid)) return;
-      const msg = (win?.messages || []).find((m) => m.id === id);
-      const info = msg
-        ? formatMessageTip(msg, cid)
-        : { tip: `Message #${id}`, fullTip: false, convId: cid, denied: true };
-      setMsgTipCache(id, info);
-      if (chip.isConnected) applyChipTip(chip, info);
-    } catch (e) {
-      if (ver !== refTip.msgVersion || abort.signal.aborted) return;
-      if (e && (e.status === 403 || e.status === 404)) {
-        setMsgTipCache(id, { tip: `Message #${id}`, fullTip: false, convId: null, denied: true });
-      }
-    } finally {
-      if (refTip.inFlight && refTip.inFlight.abort === abort) refTip.inFlight = null;
-    }
-  }, 80);
 }
 
 for (const evName of ['pointerover', 'focusin']) {
@@ -4959,24 +4184,27 @@ for (const evName of ['pointerover', 'focusin']) {
     const allowFetch = !isTouch && !mqNoHover.matches;
     const t = ev.target && ev.target.closest ? ev.target : null;
     if (!t || t.closest('#ext-thread-view')) return;   // remote ids
-    const taskChip = t.closest('.md-task-ref[data-task-id]');
-    if (taskChip) { syncTaskChipTip(taskChip); return; }
-    const projectChip = t.closest('.md-project-ref[data-project-id]');
-    if (projectChip) { syncProjectChipTip(projectChip); return; }
-    const convChip = t.closest('.md-conv-ref[data-conv-id]');
-    if (convChip) { syncConvChipTip(convChip, allowFetch); return; }
-    const memChip = t.closest('.md-memory-ref[data-memory-id]');
-    if (memChip) { syncMemoryChipTip(memChip, allowFetch); return; }
-    const msgChip = t.closest('.md-msg-ref[data-msg-id]');
-    if (msgChip) { syncMessageChipTip(msgChip, allowFetch); }
+    const chip = t.closest(REF_CHIP_SEL);
+    if (!chip) return;
+    if (window.LyraRefTips) { window.LyraRefTips.syncChip(chip, allowFetch); return; }
+    pendingRefTip = { chip, allowFetch, session: S.session };
+    MOD.lazy.load('ref-tips').then(() => {
+      const p = pendingRefTip;
+      pendingRefTip = null;
+      if (p && p.session === S.session && p.chip.isConnected) window.LyraRefTips?.syncChip(p.chip, p.allowFetch);
+    }).catch(() => { pendingRefTip = null; });
   }, true);
 }
 
 for (const evName of ['pointerout', 'focusout']) {
   document.addEventListener(evName, (ev) => {
+    if (pendingRefTip && pendingRefTip.chip && !pendingRefTip.chip.contains(ev.relatedTarget)
+        && ev.target && pendingRefTip.chip.contains(ev.target)) {
+      pendingRefTip = null;
+    }
     if (!refTip.chip) return;
     if (refTip.chip.contains(ev.relatedTarget)) return;
-    if (ev.target && refTip.chip.contains(ev.target)) abortRefTipFetch();
+    if (ev.target && refTip.chip.contains(ev.target)) window.LyraRefTips?.abortFetch();
   }, true);
 }
 
@@ -5223,17 +4451,18 @@ async function changeCompact(a, cancelId) {
   }
 }
 
-// The open part of a row is agent-details.js (Task #478). When a row was left open, boot() asks for it together with the
-// board, so it is there for the first paint.
+// The open part of an agent, machine or pool card is agent-details.js (Task #478 / #500). When a row was left open,
+// boot() asks for it together with the board, so it is there for the first paint.
 let agentDetailsLoad = null, agentDetailsError = null;
-function agentDetails(a, id) {
-  if (window.LyraAgentDetails) return LyraAgentDetails.render(a, id);
-  const box = h('div', { class: 'agent-wait' }, skelBars('Loading details\u2026', 3, 1));
+function lazySidebarDetails(render, id) {
+  if (MOD.lazy.isLoaded('agent-details') && window.LyraAgentDetails) return render(window.LyraAgentDetails);
+  const box = h('div', { class: 'agent-wait', id }, skelBars('Loading details\u2026', 3, 1));
   if (agentDetailsError) renderLazyError(box, () => { agentDetailsError = null; renderAgents(); }, agentDetailsError);
   else agentDetailsLoad ||= MOD.lazy.load('agent-details').catch((err) => { agentDetailsError = err; })
     .then(() => { agentDetailsLoad = null; renderAgents(); });
   return box;
 }
+function agentDetails(a, id) { return lazySidebarDetails((M) => M.render(a, id), id); }
 
 // --- Stage 4B control plane: consumer liveness and Consul wake ---------------------------
 
@@ -5477,54 +4706,7 @@ function renderByMachine(root, admitted) {
             ariaLabel: `${gpu.label} ${gpu.metricKind} ${Math.round(pct(gpu.p))}% used`,
           })
         : h('span', { class: 'rail-sub rail-gpu-only', 'data-tip': gpu.tip, text: `${gpu.label}: ${gpu.sub}` })) : null);
-    let details = null;
-    if (expanded) {
-      details = h('div', { class: 'rail-details', id: detailsId });
-      if (mem.p != null) details.append(meter('RAM', mem.p, mem.gb || `${Math.round(mem.p)}%`));
-      if (disk.p != null) details.append(meter(disk.label, disk.p, disk.gb || `${Math.round(disk.p)}% used`));
-      if (disk.vols.length > 1) {
-        const volList = h('div', { class: 'rail-submeters', 'aria-label': 'Disk volumes' });
-        for (const v of disk.vols) {
-          if (v.p != null) volList.append(meter(v.label, v.p, v.gb, { sub: true }));
-        }
-        if (volList.childElementCount) details.append(volList);
-      }
-      if (gpu) {
-        const gpuList = h('div', { class: 'rail-gpu-list', 'aria-label': 'GPUs' });
-        gpu.gpus.forEach((g, idx) => {
-          const title = gpu.gpus.length > 1 ? `GPU ${idx + 1} · ${g.name}` : g.name;
-          const item = h('div', { class: 'rail-gpu-item' },
-            h('div', { class: 'rail-gpu-head' },
-              h('span', { class: 'rail-gpu-name', text: title }),
-              g.util != null ? h('span', { class: 'rail-gpu-util', text: `Util ${Math.round(pct(g.util))}%` }) : null));
-          if (g.vPct != null) {
-            item.append(meter('VRAM', g.vPct, g.vText, { sub: true, ariaLabel: `${title} VRAM ${Math.round(pct(g.vPct))}% used` }));
-          } else if (g.util != null) {
-            item.append(meter('Compute', g.util, `${Math.round(pct(g.util))}%`, { sub: true, ariaLabel: `${title} compute ${Math.round(pct(g.util))}%` }));
-          } else {
-            item.append(h('span', { class: 'rail-sub', text: 'GPU telemetry unavailable' }));
-          }
-          gpuList.append(item);
-        });
-        details.append(gpuList);
-      }
-      const kv = h('dl', { class: 'kv' });
-      const add = (k, v) => { if (v != null && v !== '') kv.append(h('dt', { text: k }), h('dd', {}, v)); };
-      add('Host name', host.host);
-      add('System', [m.os, m.arch].filter(Boolean).join(', '));
-      add('CPU cores', m.cpu_count != null ? String(m.cpu_count) : null);
-      add('Address', m.ip);
-      add('Uptime', m.uptime_sec != null ? uptime(m.uptime_sec) : null);
-      add('Reported', agoNode(host.last_seen_at));
-      details.append(kv);
-      if (host.last_seen_at && now() - host.last_seen_at > 600) {
-        details.append(h('span', { class: 'stale-note', text: 'Telemetry is stale (no check-in for over 10 minutes).' }));
-      }
-      if (!Object.keys(m).length) details.append(h('p', { class: 'muted', text: 'No telemetry reported for this host yet.' }));
-      details.append(h('div', { class: 'rail-actions' },
-        h('button', { type: 'button', class: 'ghost ctl-face', onclick: () => openHostDialog(host), _d: host }, 'Rename machine'),
-        aliased ? h('button', { type: 'button', class: 'quiet ctl-face', onclick: () => saveHostAlias(host.host, null), _d: host }, 'Use the host name') : null));
-    }
+    const details = expanded ? lazySidebarDetails((M) => M.renderMachineDetails(host, mem, disk, gpu, aliased, detailsId), detailsId) : null;
     const hScope = 'host:' + host.host;
     const hShort = aliased ? name : name.replace(/\.local$/, '');
     const hGroup = railGroup(card, agents, details, host.online_count === 0, {
@@ -5992,35 +5174,7 @@ function poolGroup(pool, agents, opts) {
       : (plan ? h('span', { class: 'pill info', text: plan }) : null),
     local ? (localSummary ? h('span', { class: 'rail-sub local-summary tnum', text: localSummary }) : null)
       : api ? spendNode(pool) : quotaBars(pool));
-  let details = null;
-  if (expanded && !api) {
-    details = h('div', { class: 'rail-details', id: detailsId });
-    const kv = h('dl', { class: 'kv' });
-    const add = (k, v) => { if (v) kv.append(h('dt', { text: k }), h('dd', {}, v)); };
-    add('Provider', [prov(pool.provider, 14), ' ', providerName(pool.provider)]);
-    if (local) {
-      const vramBar = localVramBar(li);
-      if (vramBar) details.append(vramBar);
-      add('Model', localModelText(li));
-      add('Engine', li.engine);
-      add('Speed', localSpeedNode(li));
-      add('Context', formatContextTokens(li.context_tokens));
-      add('Slots', localSlotsText(li));
-      add('Updated', pool.reported_at ? agoNode(pool.reported_at) : 'waiting');
-      details.append(kv);
-    } else {
-      const rows = poolMeterRows(pool);
-      details.append(...(rows.length ? rows : [h('p', { class: 'muted', text: 'No usage reported yet.' })]));
-      add('Runtime', runtimeSummary);
-      add('Subscription', pool.subscription);
-      add('Reporter', pool.reporter ? pool.reporter.display_name : 'none assigned');
-      add('Reported', pool.reported_at ? agoNode(pool.reported_at) : 'never');
-      add('Notes', pool.notes);
-      details.append(kv);
-      if (pool.reporter && pool.stale) details.append(h('span', { class: 'stale-note', text: pool.reporter.online
-        ? 'Waiting for a fresh report (reporter online).' : 'Stale: reporter offline or no recent report.' }));
-    }
-  }
+  const details = expanded && !api ? lazySidebarDetails((M) => M.renderPoolDetails(pool, li, local, runtimeSummary, detailsId), detailsId) : null;
   const pScope = 'pool:' + pool.id;
   const rail = railGroup(card, agents, details, !agents.some((a) => a.presence.online), {
     page: S.agentPages.groups[pScope] || 1,
@@ -8934,18 +8088,6 @@ function closeRefChoiceMenu(restoreFocus) {
   if (restoreFocus && prior && prior.isConnected) prior.focus({ preventScroll: true });
 }
 
-function isAnchorVisibleInThread(anchor) {
-  if (!anchor || !anchor.isConnected) return false;
-  const r = anchor.getBoundingClientRect();
-  if (!r.width && !r.height) return false;
-  const box = $('messages');
-  if (box && box.contains(anchor)) {
-    const br = box.getBoundingClientRect();
-    if (r.bottom <= br.top || r.top >= br.bottom || r.right <= br.left || r.left >= br.right) return false;
-  }
-  return r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
-}
-
 async function handleMessageRefClick(targetId, ev) {
   const id = Number(targetId);
   if (!Number.isInteger(id) || id <= 0) return;
@@ -8969,7 +8111,7 @@ async function handleMessageRefClick(targetId, ev) {
     jumpToMessage(id);
     return;
   }
-  // 3. Locate message #N authoritatively using the shared S.jump.seq cancellation sequence.
+  // 3. Disambiguate against matching Task #N in ref-tips.js (shares S.jump.seq for cancellation).
   const seq = ++S.jump.seq;
   const navigation = S.navigation;
   const hostRow = anchor && anchor.closest ? anchor.closest('.msg[data-msg-id]') : null;
@@ -8978,56 +8120,27 @@ async function handleMessageRefClick(targetId, ev) {
     ? Array.from(hostRow.querySelectorAll(`.md-msg-ref[data-msg-id="${id}"]`)).indexOf(anchor)
     : -1;
   const box = $('messages');
-  refChoice.scrollTop = box ? box.scrollTop : 0;
-  refChoice.scrollLeft = box ? box.scrollLeft : 0;
-  const wasVisibleAtClick = isAnchorVisibleInThread(anchor);
-  const abort = new AbortController();
+  const r = anchor?.isConnected ? anchor.getBoundingClientRect() : null;
+  const br = r && box && box.contains(anchor) ? box.getBoundingClientRect() : null;
+  const wasVisibleAtClick = !!(r && (r.width || r.height)
+    && (!br || (r.bottom > br.top && r.top < br.bottom && r.right > br.left && r.left < br.right))
+    && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth);
+  const meta = { hostMsgId, chipIdx, wasVisibleAtClick, scrollTop: box ? box.scrollTop : 0, scrollLeft: box ? box.scrollLeft : 0 };
+  if (window.LyraRefTips) {
+    window.LyraRefTips.disambiguateMessageRef(id, anchor, seq, navigation, currentConvId, meta);
+    return;
+  }
   refChoice.pending = true;
   refChoice.anchor = anchor;
   refChoice.wasVisibleAtClick = wasVisibleAtClick;
-  refChoice.abort = abort;
-  let locatedConvId = null;
-  try {
-    const loc = await api('GET', `/api/v1/messages/${id}/location`, undefined, {}, { signal: abort.signal });
-    if (seq !== S.jump.seq || navigation !== S.navigation || abort.signal.aborted) return;
-    locatedConvId = loc && loc.conversation_id != null ? Number(loc.conversation_id) : null;
-  } catch (e) {
-    if (seq !== S.jump.seq || navigation !== S.navigation || abort.signal.aborted || (e && e.name === 'AbortError')) return;
-    toast(e.status === 403 ? `Message #${id} is in a conversation you are not part of.`
-      : e.status === 404 ? `Message #${id} does not exist.` : `Could not find message #${id}.`, 'bad');
-    return;
-  } finally {
-    if (refChoice.abort === abort) {
-      refChoice.pending = false;
-      refChoice.abort = null;
-    }
-  }
-  if (locatedConvId == null) {
-    toast(`Could not find message #${id}.`, 'bad');
-    return;
-  }
-  if (locatedConvId === currentConvId) {
-    jumpToMessage(id, { convId: locatedConvId });
-    return;
-  }
-  const freshTask = findTaskWithProject(id);
-  if (!freshTask) {
-    jumpToMessage(id, { convId: locatedConvId });
-    return;
-  }
-  let targetAnchor = anchor;
-  if (!targetAnchor || !targetAnchor.isConnected) {
-    targetAnchor = null;
-    if (hostMsgId != null) {
-      const row = document.querySelector(`#messages .msg[data-msg-id="${CSS.escape(hostMsgId)}"]`);
-      const chips = row ? Array.from(row.querySelectorAll(`.md-msg-ref[data-msg-id="${id}"]`)) : [];
-      targetAnchor = (chipIdx >= 0 && chips[chipIdx]) || chips[0] || null;
-    }
-  }
-  if (!targetAnchor || !targetAnchor.isConnected) return;
-  if (wasVisibleAtClick && !isAnchorVisibleInThread(targetAnchor)) return;
-  const jump = S.jump.seq;
-  withMenus(targetAnchor, (M) => { if (jump === S.jump.seq) M.openRefChoiceMenu(id, freshTask, targetAnchor, locatedConvId); });
+  MOD.lazy.load('ref-tips').then(() => {
+    if (seq !== S.jump.seq || navigation !== S.navigation || !refChoice.pending) return;
+    window.LyraRefTips?.disambiguateMessageRef(id, anchor, seq, navigation, currentConvId, meta);
+  }, (err) => {
+    if (seq !== S.jump.seq || navigation !== S.navigation) return;
+    refChoice.pending = false;
+    panelError(err);
+  });
 }
 
 bindMenuKeys('ref-choice-menu', closeRefChoiceMenu, '[role="menuitem"]');
@@ -9046,18 +8159,6 @@ document.addEventListener('pointerdown', (ev) => {
   closeRefChoiceMenu(false);
   refChoice.suppressAnchor = clickedAnchor;
   if (clickedAnchor) setTimeout(() => { if (refChoice.suppressAnchor === clickedAnchor) refChoice.suppressAnchor = null; }, 400);
-});
-$('messages').addEventListener('scroll', () => {
-  const menu = $('ref-choice-menu');
-  const box = $('messages');
-  if (!box) return;
-  if (menu && !menu.hidden && (box.scrollTop !== refChoice.scrollTop || box.scrollLeft !== refChoice.scrollLeft)) {
-    closeRefChoiceMenu(false);
-    return;
-  }
-  if (refChoice.pending && refChoice.wasVisibleAtClick && refChoice.anchor && refChoice.anchor.isConnected && !isAnchorVisibleInThread(refChoice.anchor)) {
-    closeRefChoiceMenu(false);
-  }
 });
 
 function goBackToList() {
@@ -9334,223 +8435,29 @@ window.addEventListener('resize', () => {
   if (next) next.focus({ preventScroll: true });
 });
 
-// Task #352: a joined org's chat header from Home's header parts (renderThreadHeader), as the guest the viewer is on
-// that org sees it: the face (project avatar, task or thread badge, the DM's peer), the title with its kind tag and
-// task status, the org line (ctx.orgLine) before Home's facts, the members stack and the search toggle. It reads and
-// changes nothing of Home's own open chat; ctx carries the org's people, projects and actions.
-function extThreadHeader(c, ctx) {
-  const projects = ctx.projects || [];
-  const phone = mqPhone.matches;
-  const back = h('button', { type: 'button', class: 'conv-back quiet ext-back-btn ctl-face is-icon', 'aria-label': 'Back to conversations',
-    onclick: ctx.onBack }, icon('back', 18),
-    h('span', { class: 'count-badge conv-back-badge', hidden: true, 'aria-hidden': 'true' }),
-    h('span', { class: 'sr-only', text: 'Conversations' }));
-  syncBackUnread(back);
-  const search = h('button', { type: 'button', class: 'icon-btn conv-search-btn ext-search-btn ctl-face is-icon', 'aria-label': 'Search this chat',
-    'data-tip': 'Search this chat (F)', 'aria-expanded': String(!!ctx.searchOpen), 'aria-controls': ctx.searchId,
-    onclick: ctx.onSearch }, icon('search', 17));
-  const sub = (facts, orgOpts) => h('span', { class: 'who-sub' }, ctx.orgLine(orgOpts), facts ? h('span', { class: 'ext-who-facts', text: ' · ' + facts }) : null);
-  const people = (Array.isArray(c.members) ? c.members : []).filter((p) => p && typeof p === 'object');
-  if (!B.isGroup(c)) {
-    const others = people.filter((p) => p.id !== ctx.viewerId);
-    const peer = c.kind === 'agent_guest' ? others.find((p) => p.kind !== 'guest') || others[0] : others[0];
-    const facts = [peer?.handle ? '@' + peer.handle : null, c.read_only ? 'read only' : null].filter(Boolean).join(' · ');
-    return [back, ctx.resolveAvatar(peer || {}, 'md', { status: null }),
-      h('div', { class: 'conv-who' }, h('div', { class: 'who-name' }, h('span', { text: peer ? peer.display_name || peer.handle : convTitle(c, ctx) })),
-        sub(facts, { group: false })), search];
-  }
-  const g = B.groupContext(c, projects);
-  const kind = c.kind;
-  const task = g.task;
-  const thread = !!(task && isThread(task));
-  const roster = people.filter((p) => p.status == null || p.status === 'admitted');
-  const n = roster.length;
-  const pm = roster.find((p) => p.id === (g.leaderId ?? g.project?.pm?.id));
-  const members = `${n} ${n === 1 ? 'member' : 'members'}`;
-  const project = c.project_id == null ? '' : `Project #${c.project_id}`;
-  const facts = phone ? `${members} ›`
-    : kind === 'project' ? [project, pm ? `managed by ${pm.display_name}` : 'no manager', members].filter(Boolean).join(', ') : '';
-  const title = h('span', { class: 'who-name' }, h('span', { text: convTitle(c, ctx) }),
-    h('span', { class: 'tag-group is-' + (thread ? 'thread' : kind), text: groupKindLabel(kind, task) }),
-    thread && task.status === 'closed' ? h('span', { class: 'thread-closed-pill', text: 'Closed' })
-      : task ? h('span', { class: 'pill ' + taskStatusCls(task.status), text: taskStatusLabel(task) }) : null);
-  let face;
-  if (kind === 'project') face = ctx.resolveProjectAvatar(g.project || convProject(c, projects), 'md');
-  else if (task) {
-    const where = g.project ? ` · Project #${g.project.id} (${g.project.name})` : project ? ' · ' + project : '';
-    const tip = [`${thread ? 'Thread' : 'Task'} #${task.id}${where}`,
-      `Status: ${taskStatusLabel(task)} · Priority: ${stateLabel(PRIORITIES, task.priority ?? 1)}`].join('\n');
-    face = h('span', { class: 'task-badge-static' + (thread ? ' is-thread' : ''), 'data-tip': tip, 'data-tip-full': '' },
-      taskBadge(task, { size: 'lg' }));
-  } else face = groupTile(kind);
-  const names = roster.map((p) => p.display_name || p.handle).join(', ');
-  const trigger = (cls, ...kids) => h('button', { type: 'button', class: cls, 'aria-label': `Members and roles, ${n}: ${names}`,
-    'data-tip': 'Members and roles', 'data-conv-id': c.id, 'aria-haspopup': 'dialog', 'aria-expanded': String(!!ctx.membersOpen),
-    onclick: (ev) => ctx.onMembers(ev.currentTarget) }, ...kids);
-  const who = h('span', { class: 'conv-who' }, title, sub(facts, { group: true, compact: phone }));
-  const stack = h('span', { class: 'avatar-stack' }, roster.slice(0, 4).map((p) => {
-    const f = ctx.resolveAvatar(p, 'sm', { label: p.display_name });
-    f.dataset.tip = p.display_name || p.handle || '';
-    return f;
-  }));
-  const pill = trigger('group-stack gs-btn', stack, h('span', { class: 'tnum', text: String(n) }), h('span', { 'aria-hidden': 'true', text: '›' }));
-  return [back].concat(phone ? [trigger('gs-mobile', face, who)] : [face, who], [pill, search]);
-}
-
 // Task #378: Home DM read-access notice (Joined Org chats render in federation.js).
 const DM_NOTICE_TEXT = 'Senator and Consul agents in this org can read this chat, including past and future messages and sent files.';
 function dmNoticeApplies(c) { return !!c && (c.kind === 'human_dm' || c.kind === 'agent_guest'); }
-// R2/R3: an unreadable notice holds the first DM Send until it is read; fitDmLayout keeps Send tappable.
+// R2/R3: held-first-Send gate and tight-viewport layout fit live in dm-notice.js (Task #500).
 const DMN = { ok: new Set(), gate: null };
-const DMN_DWELL_MS = 400;
+let dmSubmitSeq = 0;
 function dmGateKey(c) {
   const peer = c && c.kind === 'human_dm' ? convHumanPeer(c) : null;
   return peer ? 'h:' + peer.id : null;
 }
 function dmNoticeReadable() {
-  const el = $('dm-notice');
-  const text = el && el.querySelector('span');
+  const el = $('dm-notice'), text = el && el.querySelector('span');
   if (!text || el.hidden || !el.getClientRects().length) return false;
   if (text.scrollWidth > text.clientWidth + 1 || text.scrollHeight > text.clientHeight + 1) return false;
-  const r = el.getBoundingClientRect();
-  const vv = window.visualViewport;
-  const top = KB.open && vv ? vv.offsetTop : 0;
-  const bottom = KB.open && vv ? vv.offsetTop + vv.height : window.innerHeight;
+  const r = el.getBoundingClientRect(), vv = window.visualViewport;
+  const top = KB.open && vv ? vv.offsetTop : 0, bottom = KB.open && vv ? vv.offsetTop + vv.height : window.innerHeight;
   return r.height >= 8 && r.top >= top - 1 && r.bottom <= bottom + 1;
 }
-function dmSendReachable() {
-  const btn = $('compose-send');
-  if ($('composer').hidden || !btn.getClientRects().length) return true;
-  const r = btn.getBoundingClientRect();
-  const pane = btn.closest('.conv-view')?.getBoundingClientRect();
-  const vv = window.visualViewport;
-  const lo = Math.max(pane ? pane.top : 0, vv ? vv.offsetTop : 0);
-  const hi = Math.min(pane ? pane.bottom : window.innerHeight, vv ? vv.offsetTop + vv.height : window.innerHeight);
-  if (r.top < lo - 1 || r.bottom > hi + 1) return false;
-  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-  return !!hit && btn.contains(hit);
-}
-function dmDraftChip() {
-  let chip = $('dm-draft-chip');
-  if (!chip) {
-    chip = h('button', { type: 'button', id: 'dm-draft-chip', class: 'dm-draft-chip', 'aria-label': 'Edit draft',
-      onclick: () => editDmDraft() });
-    $('compose-body').before(chip);
-  }
-  const first = ($('compose-body').value || '').trim().split('\n')[0];
-  const n = S.staged.length;
-  const count = n ? `${n} image${n === 1 ? '' : 's'}` : '';
-  // R4 (#3800): the count goes first and never shrinks; only the draft preview is cut short.
-  chip.replaceChildren(...(count ? [h('span', { class: 'dm-draft-count', text: count + ' ·' })] : []),
-    h('span', { class: 'dm-draft-text', text: first ? 'Draft: ' + first : 'Draft' }));
-  chip.setAttribute('aria-label', count ? `Edit draft, ${count}` : 'Edit draft');
-  return chip;
-}
-let dmFitFrame = 0;
-function scheduleDmFit() { if (!dmFitFrame) dmFitFrame = requestAnimationFrame(() => { dmFitFrame = 0; fitDmLayout(); }); }
-function fitDmLayout() {
-  const el = $('dm-notice');
-  const comp = $('composer');
-  const pane = el?.parentElement;
-  if (!el || !pane) return;
-  const g = DMN.gate;
-  const held = !!g && !g.editing;
-  el.classList.remove('is-squeezed');
-  pane.classList.remove('dm-tight');
-  comp.classList.remove('is-dm-tight', 'is-dm-fold');
-  el.classList.toggle('is-gate', held);
-  comp.classList.toggle('is-dm-fold', held);
-  const cta = el.querySelector('.dm-notice-cta');
-  if (held && !cta) el.append(h('span', { class: 'dm-notice-cta', text: 'Select Send again to send your message.' }));
-  if (!held && cta) cta.remove();
-  if (el.hidden || dmSendReachable()) return;
-  // Not held: the notice gives way, then files fold. Held: the header goes, then the draft becomes a chip.
-  if (!held) {
-    el.classList.add('is-squeezed');
-    if (!dmSendReachable()) comp.classList.add('is-dm-fold');
-    return;
-  }
-  pane.classList.add('dm-tight');
-  if (dmSendReachable()) return;
-  dmDraftChip();
-  comp.classList.add('is-dm-tight');
-}
-function editDmDraft() {
-  const g = DMN.gate;
-  if (g) g.editing = true;
-  fitDmLayout();                   // unfold first: a hidden box drops focus
-  $('compose-body').focus();
-  scheduleDmFit();
-}
-function clearDmGate() {
-  const g = DMN.gate;
-  if (!g) return;
-  clearInterval(g.timer);
-  DMN.gate = null;
-  const el = $('dm-notice');
-  if (!el) return;
-  el.removeAttribute('tabindex');
-  fitDmLayout();
-}
-function holdDmSend() {
-  const g = DMN.gate;
-  const el = $('dm-notice');
-  g.editing = false;
-  el.tabIndex = -1;
-  fitDmLayout();
-  el.focus();                      // closes a soft keyboard; read out
-  el.scrollIntoView({ block: 'nearest' });
-  scheduleDmFit();
-  setTimeout(scheduleDmFit, 350);
-}
-function armDmGate(key) {
-  clearDmGate();
-  const g = { key, at: Date.now(), readySince: 0, seen: false, editing: false, timer: 0 };
-  DMN.gate = g;
-  holdDmSend();
-  g.timer = setInterval(() => {
-    if (DMN.gate !== g) { clearInterval(g.timer); return; }
-    if (!dmNoticeReadable()) { g.readySince = 0; return; }
-    g.readySince = g.readySince || Date.now();
-    if (Date.now() - g.readySince >= DMN_DWELL_MS) { g.seen = true; clearInterval(g.timer); }
-  }, 100);
-}
-function dmNoticeGatePass(c) {
-  const key = dmGateKey(c);
-  if (!key || DMN.ok.has(key)) return true;
-  const g = DMN.gate && DMN.gate.key === key ? DMN.gate : null;
-  if (g ? g.seen : dmNoticeReadable()) {
-    DMN.ok.add(key);
-    clearDmGate();
-    return true;
-  }
-  if (!g) armDmGate(key);
-  else holdDmSend();
-  return false;
-}
-$('compose-body').addEventListener('focusin', () => {
-  MOD.lazy.load('quick-refs').catch(() => {});
-  if (!DMN.gate || DMN.gate.editing) return;
-  DMN.gate.editing = true;
-  fitDmLayout();
-  scheduleDmFit();
-});
-$('dm-notice')?.addEventListener('keydown', (ev) => {
-  if (ev.key !== 'Escape' || !DMN.gate) return;
-  ev.preventDefault();
-  ev.stopPropagation();
-  editDmDraft();
-});
-if (window.ResizeObserver) {
-  const ro = new ResizeObserver(() => { if (dmNoticeApplies(S.conv)) scheduleDmFit(); });
-  ro.observe($('composer'));
-  ro.observe($('dm-notice').parentElement);
-}
-window.visualViewport?.addEventListener('resize', () => { if (dmNoticeApplies(S.conv)) { scheduleDmFit(); setTimeout(scheduleDmFit, 120); } });
-window.addEventListener('resize', () => { if (dmNoticeApplies(S.conv)) scheduleDmFit(); });
-for (const type of ['focusin', 'focusout']) {
-  document.addEventListener(type, () => { if (dmNoticeApplies(S.conv)) { scheduleDmFit(); setTimeout(scheduleDmFit, 340); } });
-}
+function dmDraftChip() { return window.LyraDmNotice?.draftChip(); }
+function scheduleDmFit() { window.LyraDmNotice?.scheduleFit(); }
+function clearDmGate() { dmSubmitSeq++; window.LyraDmNotice?.clearGate(); }
+function dmNoticeGatePass(c) { return window.LyraDmNotice ? window.LyraDmNotice.gatePass(c) : true; }
+$('compose-body').addEventListener('focusin', () => { MOD.lazy.load('quick-refs').catch(() => {}); });
 
 function syncDmNotice() {
   const el = $('dm-notice');
@@ -9559,7 +8466,12 @@ function syncDmNotice() {
   if (DMN.gate && DMN.gate.key !== dmGateKey(S.conv)) clearDmGate();
   if (on && !el.childNodes.length) el.append(icon('eye', 14), h('span', { text: DM_NOTICE_TEXT }));
   el.hidden = !on;
-  scheduleDmFit();
+  if (on) {
+    if (MOD.lazy.isLoaded('dm-notice')) scheduleDmFit();
+    else MOD.lazy.load('dm-notice').then(() => { if (dmNoticeApplies(S.conv)) scheduleDmFit(); }).catch(() => {});
+  } else {
+    scheduleDmFit();
+  }
   const body = $('compose-body');
   if (!body) return;
   const ids = (body.getAttribute('aria-describedby') || '').split(/\s+/).filter((t) => t && t !== 'dm-notice');
@@ -11915,6 +10827,17 @@ $('composer').addEventListener('submit', (ev) => {
   const peer = humanDm ? convHumanPeer(S.conv) : null;
   const agent = (group || humanDm) ? null : recipientAgent();
   if (humanDm ? !peer : (!group && !agent)) return;
+  if (humanDm && !MOD.lazy.isLoaded('dm-notice') && !DMN.ok.has(dmGateKey(S.conv))) {
+    const seq = ++dmSubmitSeq, session = S.session, nav = S.navigation, key = dmGateKey(S.conv);
+    MOD.lazy.load('dm-notice').then(() => {
+      if (seq !== dmSubmitSeq || session !== S.session || nav !== S.navigation || dmGateKey(S.conv) !== key) return;
+      $('composer').requestSubmit();
+    }, () => {
+      if (seq !== dmSubmitSeq || session !== S.session || nav !== S.navigation || dmGateKey(S.conv) !== key) return;
+      toast("Couldn't verify the DM notice. Try again.", 'bad');
+    });
+    return;
+  }
   const gated = humanDm && !!DMN.gate;
   if (humanDm && !dmNoticeGatePass(S.conv)) return;
   if (gated) $('compose-body').focus();
@@ -12176,7 +11099,7 @@ function renderProjects(passive = false, retry = false) {
     window.syncOpenHistory?.();
     return;
   }
-  if (window.paintProjects) return paintProjects(passive);
+  if (MOD.lazy.isLoaded('projects-ui') && window.paintProjects) return paintProjects(passive);
   // Leave Retry usable across background board updates. Selecting the tab also retries.
   if (!retry && $('projects').querySelector(':scope > .lazy-error')) return;
   const seq = ++projectRenderSeq, session = S.session;
@@ -12554,6 +11477,7 @@ function senderLabel(sender) {
   return sender.kind === 'owner' || sender.id === ownerId() ? 'You' : (sender.display_name || sender.handle || 'Agent');
 }
 
+let tsLoadSeq = 0;
 function openThreadSearch() {
   if (!S.conv || S.conv.id == null) return;
   const t = S.ts;
@@ -12563,14 +11487,26 @@ function openThreadSearch() {
   const input = $('ts-input');
   input.focus();
   input.select();
-  t.shown = !!t.q;
-  renderThreadSearch();
+  if (MOD.lazy.isLoaded('thread-search') && window.LyraThreadSearch) {
+    window.LyraThreadSearch.onOpen(false);
+    return;
+  }
+  const seq = ++tsLoadSeq, session = S.session, convId = S.conv.id;
+  MOD.lazy.load('thread-search').then(() => {
+    if (seq !== tsLoadSeq || session !== S.session || !S.ts.open || !S.conv || S.conv.id !== convId) return;
+    window.LyraThreadSearch?.onOpen(true);
+  }, (err) => {
+    if (seq !== tsLoadSeq || session !== S.session || !S.ts.open) return;
+    panelError(err);
+  });
 }
 
 // forget (leaving the conversation) also clears the query, the results and any request in flight.
 function closeThreadSearch(restoreFocus, forget) {
   const t = S.ts;
   const was = t.open;
+  tsLoadSeq++;
+  t.pendingEnter = false;
   clearTimeout(t.timer);
   if (forget) {
     t.seq++;
@@ -12581,140 +11517,23 @@ function closeThreadSearch(restoreFocus, forget) {
   t.open = false;
   t.shown = false;
   $('thread-search').hidden = true;
-  renderThreadSearch();
+  if (window.LyraThreadSearch) window.LyraThreadSearch.render();
+  else {
+    clear($('ts-results')).hidden = true;
+    $('ts-count').textContent = '';
+    $('ts-input').setAttribute('aria-expanded', 'false');
+    $('ts-input').removeAttribute('aria-activedescendant');
+    renderPagerSlot('ts-pager', 1, 1, 0, B.LIST_PAGE_SIZE, 'Search result pages', () => {});
+  }
   if (was && S.conv) renderThreadHeader();
   if (restoreFocus) { const b = $('conv-header').querySelector('.conv-search-btn'); if (b) b.focus(); }
 }
 
-function scheduleThreadSearch() {
-  const t = S.ts;
-  clearTimeout(t.timer);
-  t.timer = setTimeout(runThreadSearch, 180);
-}
-
-async function runThreadSearch() {
-  const t = S.ts;
-  const q = $('ts-input').value.trim();
-  const seq = ++t.seq;
-  if (t.abort) { t.abort.abort(); t.abort = null; }
-  if (!S.conv || S.conv.id == null || !B.searchable(q)) {
-    t.q = ''; t.results = []; t.sel = 0; t.page = 1; t.loading = false; t.error = ''; t.shown = false;
-    renderThreadSearch();
-    return;
-  }
-  const convId = S.conv.id;
-  const ac = new AbortController();
-  t.abort = ac;
-  t.loading = true;
-  t.shown = true;
-  renderThreadSearch();
-  try {
-    const r = await api('GET', B.searchPath(q, { convId, limit: 30 }), undefined, {}, { signal: ac.signal });
-    if (seq !== t.seq || !S.conv || S.conv.id !== convId) return;
-    t.q = q; t.results = r.results || []; t.sel = 0; t.page = 1; t.error = '';
-  } catch (e) {
-    if (seq !== t.seq || e.name === 'AbortError') return;
-    t.q = q; t.results = []; t.sel = 0; t.page = 1; t.error = e.status ? `Search failed: ${e.message}` : 'Search failed: network error';
-  }
-  if (t.abort === ac) t.abort = null;
-  t.loading = false;
-  renderThreadSearch();
-}
-
-function renderThreadSearch() {
-  const t = S.ts;
-  const list = clear($('ts-results'));
-  const input = $('ts-input');
-  const count = $('ts-count');
-  const typed = input.value.trim();
-  count.textContent = !t.open || !typed ? '' : t.loading ? 'Searching…' : t.error ? ''
-    : `${t.results.length}${t.results.length === 30 ? '+' : ''} match${t.results.length === 1 ? '' : 'es'}`;
-  const show = t.open && t.shown && !!typed && !t.loading;
-  list.hidden = !show;
-  input.setAttribute('aria-expanded', String(show));
-  if (!show || t.error || !t.results.length) {
-    renderPagerSlot('ts-pager', 1, 1, 0, B.LIST_PAGE_SIZE, 'Search result pages', () => {});
-  }
-  if (!show) { input.removeAttribute('aria-activedescendant'); return; }
-  if (t.error) { list.append(h('li', { class: 'ts-empty', role: 'presentation', text: t.error })); return; }
-  if (!t.results.length) { list.append(h('li', { class: 'ts-empty', role: 'presentation', text: 'No messages match.' })); return; }
-  const total = t.results.length;
-  t.sel = Math.max(0, Math.min(t.sel, total - 1));
-  const paged = B.paginate(t.results, t.page || 1, B.LIST_PAGE_SIZE);
-  t.page = paged.page;
-  const start = (paged.page - 1) * B.LIST_PAGE_SIZE;
-  if (paged.items.length && (t.sel < start || t.sel >= start + paged.items.length)) {
-    t.sel = start;
-  }
-  paged.items.forEach((r, offset) => {
-    const i = start + offset;
-    list.append(h('li', { id: 'ts-opt-' + i, role: 'option', class: 'ts-item', 'aria-selected': String(i === t.sel),
-      'data-msg-id': r.id,
-      onpointerdown: (ev) => ev.preventDefault(),        // keep focus in the field
-      onclick: () => pickThreadResult(i),
-      onmousemove: () => { if (t.sel !== i) { t.sel = i; renderThreadSearch(); } } },
-    h('span', { class: 'ts-meta' }, h('strong', { text: senderLabel(r.sender) }),
-      h('time', { datetime: new Date(r.created_at * 1000).toISOString(), 'data-tip': fullTime(r.created_at), text: shortTime(r.created_at) }),
-      h('span', { class: 'ts-id', text: '#' + r.id })),
-    snippetNode(B.plainExcerpt(r.snippet || r.excerpt || ''), t.q, 'ts-snippet')));
-  });
-  renderPagerSlot('ts-pager', paged.page, paged.pages, total, B.LIST_PAGE_SIZE, 'Search result pages',
-    (p) => {
-      t.page = p;
-      t.sel = (p - 1) * B.LIST_PAGE_SIZE;
-      const keep = !!B._hoverPaging;
-      renderThreadSearch();
-      if (!keep) input.focus({ preventScroll: true });
-    }, { compact: true, keepFocus: true });
-  input.setAttribute('aria-activedescendant', 'ts-opt-' + t.sel);
-  const active = $('ts-opt-' + t.sel);
-  if (active) active.scrollIntoView({ block: 'nearest' });
-}
-
-function pickThreadResult(i) {
-  const r = S.ts.results[i];
-  if (!r) return;
-  S.ts.sel = i;
-  S.ts.shown = false;                       // the list closes so the message is visible; typing reopens it
-  renderThreadSearch();
-  jumpToMessage(r.id, { convId: r.conversation_id });
-}
-
-$('ts-input').addEventListener('input', () => { S.ts.shown = true; S.ts.sel = 0; S.ts.page = 1; scheduleThreadSearch(); renderThreadSearch(); });
-$('ts-input').addEventListener('focus', () => { if (S.ts.q && !S.ts.shown) { S.ts.shown = true; renderThreadSearch(); } });
-$('ts-input').addEventListener('keydown', (ev) => {
-  const t = S.ts;
-  const n = t.results.length;
-  if (ev.key === 'Escape') {
-    ev.preventDefault();
-    ev.stopPropagation();
-    if (t.shown && n) { t.shown = false; renderThreadSearch(); } else closeThreadSearch(true);
-  } else if ((ev.key === 'ArrowDown' || ev.key === 'ArrowUp') && n) {
-    ev.preventDefault();
-    if (!t.shown) t.shown = true;
-    else {
-      t.sel = (t.sel + (ev.key === 'ArrowDown' ? 1 : -1) + n) % n;
-      t.page = B.pageForIndex(t.sel, B.LIST_PAGE_SIZE);
-    }
-    renderThreadSearch();
-  } else if ((ev.key === 'PageDown' || ev.key === 'PageUp') && n) {
-    ev.preventDefault();
-    t.shown = true;
-    t.sel = ev.key === 'PageDown'
-      ? Math.min(n - 1, t.sel + B.LIST_PAGE_SIZE)
-      : Math.max(0, t.sel - B.LIST_PAGE_SIZE);
-    t.page = B.pageForIndex(t.sel, B.LIST_PAGE_SIZE);
-    renderThreadSearch();
-  } else if (ev.key === 'Enter') {
-    ev.preventDefault();
-    clearTimeout(t.timer);
-    if (n && t.q === $('ts-input').value.trim()) pickThreadResult(t.sel);
-    else runThreadSearch();
-  }
-});
 $('ts-close').addEventListener('click', () => closeThreadSearch(true));
-document.addEventListener('pointerdown', (ev) => {
-  if (S.ts.shown && !ev.target.closest('#thread-search')) { S.ts.shown = false; renderThreadSearch(); }
+$('ts-input').addEventListener('keydown', (ev) => {
+  if (window.LyraThreadSearch) return;
+  if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeThreadSearch(true); }
+  else if (ev.key === 'Enter') { ev.preventDefault(); S.ts.pendingEnter = true; }
 });
 
 function openRecentTask(...args) { return openPanel('projects-ui', () => showRecentTask(...args)); }
@@ -13217,201 +12036,46 @@ function renderChatTabs() {
   }
 }
 
-function announceChatTabMove(title, index, total) {
-  const st = $('chat-tabs-status');
-  if (st) st.textContent = `${title} moved to position ${index + 1} of ${total}`;
+// Pointer drag-to-reorder and keyboard nav/reorder for #chat-tabs live in chat-tabs-drag.js (Task #500).
+let earlyTabDrag = null;
+let earlyTabKeySeq = 0;
+function clearEarlyTabDrag() {
+  if (!earlyTabDrag) return;
+  earlyTabDrag.cancelled = true;
+  earlyTabDrag.ac.abort();
+  earlyTabDrag = null;
 }
-
-function cleanupChatTabDrag(drag) {
-  if (!drag) return;
-  if (drag.rafId) cancelAnimationFrame(drag.rafId);
-  window.removeEventListener('pointermove', onChatTabDragMove);
-  window.removeEventListener('pointerup', onChatTabDragEnd);
-  window.removeEventListener('pointercancel', onChatTabDragCancel);
-  window.removeEventListener('keydown', onChatTabDragKey, true);
-  window.removeEventListener('blur', onChatTabDragCancel);
-  try { drag.li.releasePointerCapture?.(drag.pointerId); } catch (_e) { /* ignore */ }
-  const listEl = $('chat-tabs-list');
-  if (listEl) listEl.classList.remove('is-reordering');
-  drag.li.classList.remove('is-dragging');
-  for (const it of drag.items) it.el.style.transform = '';
-}
-
 function cancelChatTabDrag(rerender = true) {
-  if (!chatTabDrag) return;
-  const drag = chatTabDrag;
-  const wasActive = drag.active;
-  chatTabDrag = null;
-  cleanupChatTabDrag(drag);
-  if (wasActive) suppressChatTabClickUntil = Date.now() + 250;
-  if (rerender && (wasActive || chatTabsRenderPending)) renderChatTabs();
+  clearEarlyTabDrag();
+  window.LyraChatTabsDrag?.cancel(rerender);
 }
-
-function updateChatTabDragLayout(drag) {
-  const listEl = $('chat-tabs-list');
-  if (!listEl || !drag.active) return;
-  const deltaX = (drag.lastX - drag.startX) / (drag.scale || viewportScale()) + (listEl.scrollLeft - drag.startScrollLeft);
-  const clamped = Math.max(drag.minDelta, Math.min(drag.maxDelta, deltaX));
-  drag.li.style.transform = `translate3d(${clamped}px, 0, 0)`;
-  const dragLeft = drag.origLeft + clamped;
-  const dragRight = dragLeft + drag.origWidth;
-  let target = drag.origIdx;
-  if (clamped > 0) {
-    for (let i = drag.origIdx + 1; i < drag.items.length; i++) {
-      if (dragRight > drag.items[i].left + drag.items[i].width / 2) target = i;
-    }
-  } else if (clamped < 0) {
-    for (let i = drag.origIdx - 1; i >= 0; i--) {
-      if (dragLeft < drag.items[i].left + drag.items[i].width / 2) target = i;
-    }
-  }
-  drag.curIdx = target;
-  for (let i = 0; i < drag.items.length; i++) {
-    if (i === drag.origIdx) continue;
-    let shift = 0;
-    if (target > drag.origIdx && i > drag.origIdx && i <= target) shift = -drag.slotStride;
-    else if (target < drag.origIdx && i >= target && i < drag.origIdx) shift = drag.slotStride;
-    drag.items[i].el.style.transform = shift ? `translate3d(${shift}px, 0, 0)` : '';
-  }
-}
-
-function tickChatTabAutoScroll() {
-  const drag = chatTabDrag;
-  if (!drag || !drag.active || !drag.autoScrollDir) {
-    if (drag) drag.rafId = 0;
-    return;
-  }
-  const listEl = $('chat-tabs-list');
-  if (!listEl) { drag.rafId = 0; return; }
-  const maxScroll = Math.max(0, listEl.scrollWidth - listEl.clientWidth);
-  const next = Math.max(0, Math.min(maxScroll, listEl.scrollLeft + drag.autoScrollDir * 8));
-  if (next === listEl.scrollLeft) {
-    drag.autoScrollDir = 0;
-    drag.rafId = 0;
-    return;
-  }
-  listEl.scrollLeft = next;
-  updateChatTabDragLayout(drag);
-  drag.rafId = requestAnimationFrame(tickChatTabAutoScroll);
-}
-
-function updateChatTabAutoScroll(drag, clientX) {
-  const listEl = $('chat-tabs-list');
-  if (!listEl || listEl.scrollWidth <= listEl.clientWidth) {
-    drag.autoScrollDir = 0;
-    return;
-  }
-  const r = listEl.getBoundingClientRect();
-  const edge = 36;
-  const maxScroll = listEl.scrollWidth - listEl.clientWidth;
-  if (clientX < r.left + edge && listEl.scrollLeft > 0) drag.autoScrollDir = -1;
-  else if (clientX > r.right - edge && listEl.scrollLeft < maxScroll) drag.autoScrollDir = 1;
-  else drag.autoScrollDir = 0;
-  if (drag.autoScrollDir && !drag.rafId) drag.rafId = requestAnimationFrame(tickChatTabAutoScroll);
-}
-
-function onChatTabDragMove(ev) {
-  const drag = chatTabDrag;
-  if (!drag || ev.pointerId !== drag.pointerId) return;
-  drag.lastX = ev.clientX;
-  if (!drag.active) {
-    if (Math.abs(ev.clientX - drag.startX) < 6) return;
-    const listEl = $('chat-tabs-list');
-    if (!listEl) { cancelChatTabDrag(false); return; }
-    const nodes = Array.from(listEl.querySelectorAll('.chat-tab'));
-    const origIdx = nodes.indexOf(drag.li);
-    if (origIdx === -1 || nodes.length < 2) { cancelChatTabDrag(false); return; }
-    const scrollLeft = listEl.scrollLeft;
-    const sc = viewportScale();
-    drag.scale = sc;
-    drag.items = nodes.map((el) => {
-      const r = el.getBoundingClientRect();
-      return { el, key: el.dataset.tabKey, left: r.left / sc + scrollLeft, width: r.width / sc };
-    });
-    const gap = drag.items.length > 1 ? Math.max(0, drag.items[1].left - (drag.items[0].left + drag.items[0].width)) : 4;
-    drag.origIdx = origIdx;
-    drag.curIdx = origIdx;
-    drag.origLeft = drag.items[origIdx].left;
-    drag.origWidth = drag.items[origIdx].width;
-    drag.slotStride = drag.origWidth + gap;
-    drag.startScrollLeft = scrollLeft;
-    const first = drag.items[0];
-    const last = drag.items[drag.items.length - 1];
-    drag.minDelta = first.left - drag.origLeft;
-    drag.maxDelta = (last.left + last.width) - (drag.origLeft + drag.origWidth);
-    drag.active = true;
-    listEl.classList.add('is-reordering');
-    drag.li.classList.add('is-dragging');
-    try { drag.li.setPointerCapture?.(drag.pointerId); } catch (_e) { /* ignore */ }
-  }
-  ev.preventDefault();
-  updateChatTabAutoScroll(drag, ev.clientX);
-  updateChatTabDragLayout(drag);
-}
-
-function onChatTabDragEnd(ev) {
-  const drag = chatTabDrag;
-  if (!drag || ev.pointerId !== drag.pointerId) return;
-  const wasActive = drag.active;
-  const key = drag.key;
-  const origIdx = drag.origIdx;
-  const targetIdx = drag.curIdx;
-  const targetKey = drag.items[targetIdx]?.key || null;
-  chatTabDrag = null;
-  cleanupChatTabDrag(drag);
-  if (!wasActive) return;
-  suppressChatTabClickUntil = Date.now() + 250;
-  if (targetIdx !== origIdx && chatTabs && targetKey) {
-    const dest = chatTabs.indexOf(targetKey);
-    if (dest !== -1) chatTabs.move(key, dest);
-  }
-  renderChatTabs();
-}
-
-function onChatTabDragCancel() {
-  cancelChatTabDrag(true);
-}
-
-function onChatTabDragKey(ev) {
-  if (ev.key === 'Escape' && chatTabDrag) {
-    if (chatTabDrag.active) {
-      ev.preventDefault();
-      ev.stopPropagation();
-    }
-    cancelChatTabDrag(true);
-  }
-}
-
 $('chat-tabs-list').addEventListener('pointerdown', (ev) => {
+  if (window.LyraChatTabsDrag) return;
   if (ev.button !== 0 || !canUseChatTabs() || !chatTabs || chatTabs.size() < 2) return;
   if (ev.target?.closest?.('.chat-tab-close, .ct-nav, .ct-nav-btn')) return;
   const li = ev.target?.closest?.('.chat-tab');
   if (!li || !li.dataset.tabKey) return;
-  cancelChatTabDrag(false);
-  chatTabDrag = {
-    pointerId: ev.pointerId,
-    key: li.dataset.tabKey,
-    li,
-    startX: ev.clientX,
-    lastX: ev.clientX,
-    active: false,
-    origIdx: -1,
-    curIdx: -1,
-    origLeft: 0,
-    origWidth: 0,
-    slotStride: 0,
-    minDelta: 0,
-    maxDelta: 0,
-    startScrollLeft: 0,
-    items: [],
-    rafId: 0,
-    autoScrollDir: 0,
+  clearEarlyTabDrag();
+  const ac = new AbortController();
+  const buf = {
+    pointerId: ev.pointerId, key: li.dataset.tabKey, li,
+    startX: ev.clientX, lastX: ev.clientX, released: false, cancelled: false, ac, session: S.session,
   };
-  window.addEventListener('pointermove', onChatTabDragMove);
-  window.addEventListener('pointerup', onChatTabDragEnd);
-  window.addEventListener('pointercancel', onChatTabDragCancel);
-  window.addEventListener('keydown', onChatTabDragKey, true);
-  window.addEventListener('blur', onChatTabDragCancel);
+  earlyTabDrag = buf;
+  const sig = { signal: ac.signal };
+  window.addEventListener('pointermove', (m) => { if (m.pointerId === buf.pointerId) buf.lastX = m.clientX; }, sig);
+  window.addEventListener('pointerup', (u) => {
+    if (u.pointerId === buf.pointerId) { buf.lastX = u.clientX; buf.released = true; ac.abort(); }
+  }, sig);
+  window.addEventListener('pointercancel', () => clearEarlyTabDrag(), sig);
+  window.addEventListener('blur', () => clearEarlyTabDrag(), sig);
+  window.addEventListener('keydown', (k) => { if (k.key === 'Escape') clearEarlyTabDrag(); }, { capture: true, signal: ac.signal });
+  MOD.lazy.load('chat-tabs-drag').then(() => {
+    if (earlyTabDrag !== buf) return;
+    earlyTabDrag = null;
+    ac.abort();
+    if (!buf.cancelled && buf.session === S.session) window.LyraChatTabsDrag?.adoptPointer(buf);
+  }, () => { if (earlyTabDrag === buf) clearEarlyTabDrag(); });
 });
 mqChatTabs.addEventListener('change', () => {
   cancelChatTabDrag(false);
@@ -13431,41 +12095,18 @@ $('chat-tabs-list').addEventListener('wheel', (ev) => {
   }
 }, { passive: false });
 $('chat-tabs').addEventListener('keydown', (ev) => {
-  const nav = $('chat-tabs');
-  if (ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight')) {
-    const tabEl = ev.target?.closest?.('.chat-tab');
-    if (!tabEl || !chatTabs) return;
-    const key = tabEl.dataset.tabKey;
-    const listEl = $('chat-tabs-list');
-    const renderedKeys = Array.from(listEl.querySelectorAll('.chat-tab')).map((el) => el.dataset.tabKey);
-    const curIdx = renderedKeys.indexOf(key);
-    const nextIdx = curIdx + (ev.key === 'ArrowRight' ? 1 : -1);
-    ev.preventDefault();
-    if (curIdx === -1 || nextIdx < 0 || nextIdx >= renderedKeys.length) return;
-    const title = tabEl.querySelector('.chat-tab-title')?.textContent || '';
-    const dest = chatTabs.indexOf(renderedKeys[nextIdx]);
-    if (dest !== -1 && chatTabs.move(key, dest)) {
-      renderChatTabs();
-      announceChatTabMove(title, nextIdx, renderedKeys.length);
-    }
-    return;
-  }
-  if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
-  const openBtn = ev.target?.closest?.('.chat-tab-open');
-  if ((ev.key === 'Delete' || ev.key === 'Backspace') && openBtn) {
-    const key = openBtn.closest('.chat-tab')?.dataset.tabKey;
-    if (key) { ev.preventDefault(); closeChatTab(key, true); }
-    return;
-  }
-  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(ev.key)) return;
-  const items = Array.from(nav.querySelectorAll('.ct-nav-btn:not(:disabled), .chat-tab-open'));
-  if (!items.length) return;
-  const i = items.indexOf(ev.target);
-  if (i === -1) return;
+  if (window.LyraChatTabsDrag) return;
+  const isReorder = ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight');
+  const isDel = !ev.altKey && !ev.ctrlKey && !ev.metaKey && (ev.key === 'Delete' || ev.key === 'Backspace') && !!ev.target?.closest?.('.chat-tab-open');
+  const isNav = !ev.altKey && !ev.ctrlKey && !ev.metaKey && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(ev.key);
+  if (!isReorder && !isDel && !isNav) return;
   ev.preventDefault();
-  if (ev.key === 'Home') items[0].focus();
-  else if (ev.key === 'End') items[items.length - 1].focus();
-  else items[(i + (ev.key === 'ArrowRight' ? 1 : -1) + items.length) % items.length].focus();
+  const snap = { key: ev.key, altKey: ev.altKey, shiftKey: ev.shiftKey, ctrlKey: ev.ctrlKey, metaKey: ev.metaKey, target: ev.target };
+  const seq = ++earlyTabKeySeq, session = S.session;
+  MOD.lazy.load('chat-tabs-drag').then(() => {
+    if (seq !== earlyTabKeySeq || session !== S.session || !snap.target?.isConnected || !$('chat-tabs').contains(document.activeElement)) return;
+    window.LyraChatTabsDrag?.handleKey(snap);
+  }, () => {});
 });
 window.addEventListener('storage', (ev) => {
   if (chatTabs && ev.key === chatTabs.key) {
@@ -13941,48 +12582,143 @@ applyTheme();
 applySidebar();
 renderNotifyToggle();
 if (MOD.pop) { MOD.pop.bind(document.body); popBound = true; }
-const favorites = window.LyraFavorites({
-  loadCss: () => MOD.lazy?.loadCss?.('favorites.css'),
-  conversationTitle: item => {
-    const c = S.convs.find(row => row.id === item.conversation_id);
-    return c ? convTitle(c) : item.conversation_title;
-  },
-  synced: rows => {
-    if (S.board) S.board.favorites = rows.map(({item_type,item_id,created_at}) => ({item_type,item_id,created_at}));
-  },
-  changed: (type,id,entry) => {
-    if (!S.board) return;
-    const rows = (S.board.favorites || []).filter(f => f.item_type !== type || f.item_id !== id);
-    if (entry) rows.push({item_type:type,item_id:id,created_at:entry.created_at});
-    S.board.favorites = B.favoriteRows(rows,'all');
-  },
-  visible: f => {
-    if (!isGuest()) return true;
-    const projects = S.board?.projects || [];
-    if (f.item_type === 'project') return projects.some(p => p.id === f.item_id && p.conversation_id);
-    const cid = f.item.conversation_id;
-    return S.convs.some(c => c.id === cid) || projects.some(p => p.conversation_id === cid || p.tasks.some(t => t.conversation_id === cid));
-  },
-  api: (method,path,data) => api(method, passiveRead('/api/v1' + path, method === 'GET'), data),
-  error: message => toast(message,'bad'),
-  tile: (type,item) => type === 'project' ? projectAvatar({...item,name:item.title},'sm') :
-    type === 'message' ? avatar(item.sender,'sm') : null,
-  openQuestions: f => {
-    if (f.item_type === 'project') return S.questions.filter(q => q.project_id === f.item_id).length;
-    if (f.item_type === 'task') return S.questions.filter(q => q.task_id === f.item_id).length;
-    if (f.item_type === 'message') return S.questions.filter(q => q.message_id === f.item_id).length;
-    return 0;
-  },
-  jump: async f => {
-    if (f.item_type === 'message') await jumpToMessage(f.item_id,{convId:f.item.conversation_id});
-    else if (f.item_type === 'task') jumpToTaskId(f.item_id);
-    else {
-      const project = projectById(f.item_id);
-      if (!project) throw new Error('Project unavailable.');
-      S.view.projectStatusFilter = 'all'; openProjectTab(project);
-    }
+// Favorites: thin cold facade for the star badge and footers; favorites.js + favorites.css load on demand (Task #500).
+const favorites = (() => {
+  const opener = $('fav-open'), badge = $('fav-count'), ownerDlg = opener?.closest('dialog');
+  let real = null, loadP = null, active = new Set(), rowsSnap = null, openSeq = 0;
+  function starGlyph() {
+    const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('width', '16'); svg.setAttribute('height', '16');
+    svg.setAttribute('aria-hidden', 'true');
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', 'm12 2.8 2.85 5.77 6.37.93-4.61 4.49 1.09 6.34-5.7-3-5.7 3 1.09-6.34L2.78 9.5l6.37-.93Z');
+    svg.append(p); return svg;
   }
-});
+  if (opener && !opener.querySelector('svg')) opener.insertBefore(starGlyph(), opener.firstChild);
+  function paintBtn(btn) {
+    const on = active.has(btn.dataset.favKey);
+    btn.classList.toggle('on', on); btn.setAttribute('aria-pressed', String(on));
+    const tip = (on ? 'Unstar ' : 'Star ') + btn.dataset.favTitle;
+    btn.dataset.tip = tip; btn.setAttribute('aria-label', tip);
+  }
+  function paintCold() {
+    const n = active.size;
+    if (badge) { badge.textContent = n > 99 ? '99+' : n ? String(n) : ''; badge.hidden = !n; }
+    if (opener) opener.setAttribute('aria-label', n ? 'Favorites (' + n + ')' : 'Favorites');
+    document.querySelectorAll('.fav-btn').forEach(paintBtn);
+    document.querySelectorAll('[data-fav-foot]').forEach(el => { el.hidden = !active.has(el.dataset.favFoot); });
+  }
+  function mountReal() {
+    if (real || typeof window.LyraFavorites !== 'function') return real;
+    real = window.LyraFavorites({
+      loadCss: () => MOD.lazy?.loadCss?.('favorites.css'),
+      conversationTitle: item => {
+        const c = S.convs.find(row => row.id === item.conversation_id);
+        return c ? convTitle(c) : item.conversation_title;
+      },
+      synced: rows => {
+        if (S.board) S.board.favorites = rows.map(({item_type,item_id,created_at}) => ({item_type,item_id,created_at}));
+      },
+      changed: (type,id,entry) => {
+        if (!S.board) return;
+        const rows = (S.board.favorites || []).filter(f => f.item_type !== type || f.item_id !== id);
+        if (entry) rows.push({item_type:type,item_id:id,created_at:entry.created_at});
+        S.board.favorites = B.favoriteRows(rows,'all');
+      },
+      visible: f => {
+        if (!isGuest()) return true;
+        const projects = S.board?.projects || [];
+        if (f.item_type === 'project') return projects.some(p => p.id === f.item_id && p.conversation_id);
+        const cid = f.item.conversation_id;
+        return S.convs.some(c => c.id === cid) || projects.some(p => p.conversation_id === cid || p.tasks.some(t => t.conversation_id === cid));
+      },
+      api: (method,path,data) => api(method, passiveRead('/api/v1' + path, method === 'GET'), data),
+      error: message => toast(message,'bad'),
+      tile: (type,item) => type === 'project' ? projectAvatar({...item,name:item.title},'sm') :
+        type === 'message' ? avatar(item.sender,'sm') : null,
+      openQuestions: f => {
+        if (f.item_type === 'project') return S.questions.filter(q => q.project_id === f.item_id).length;
+        if (f.item_type === 'task') return S.questions.filter(q => q.task_id === f.item_id).length;
+        if (f.item_type === 'message') return S.questions.filter(q => q.message_id === f.item_id).length;
+        return 0;
+      },
+      jump: async f => {
+        if (f.item_type === 'message') await jumpToMessage(f.item_id,{convId:f.item.conversation_id});
+        else if (f.item_type === 'task') jumpToTaskId(f.item_id);
+        else {
+          const project = projectById(f.item_id);
+          if (!project) throw new Error('Project unavailable.');
+          S.view.projectStatusFilter = 'all'; openProjectTab(project);
+        }
+      },
+    });
+    if (rowsSnap) real.snapshot(rowsSnap);
+    return real;
+  }
+  function ensure() {
+    if (real) return Promise.resolve(real);
+    return loadP || (loadP = MOD.lazy.load('favorites').then(() => mountReal()).finally(() => { loadP = null; }));
+  }
+  ownerDlg?.addEventListener('close', () => { ++openSeq; });
+  if (opener) opener.onclick = async () => {
+    if (real) return real.open();
+    const seq = ++openSeq, session = S.session, view = ownerDlg?.dataset.view;
+    try {
+      const f = await ensure();
+      if (!f || seq !== openSeq || session !== S.session || $('main')?.hidden || opener.hidden
+          || (ownerDlg && (!ownerDlg.open || ownerDlg.dataset.view !== view))) return;
+      return f.open();
+    } catch (err) {
+      if (seq === openSeq && session === S.session) panelError(err);
+    }
+  };
+  return {
+    button(type, id, title) {
+      if (real) return real.button(type, id, title);
+      const btn = h('button', { type: 'button', class: 'icon-btn fav-btn ctl-face is-icon' }, starGlyph());
+      btn.dataset.favKey = B.favoriteKey(type, id); btn.dataset.favTitle = title || type;
+      paintBtn(btn);
+      btn.onclick = (ev) => { ev.stopPropagation(); this.toggle(type, id); };
+      return btn;
+    },
+    foot(id) {
+      if (real) return real.foot(id);
+      const k = B.favoriteKey('message', id);
+      const node = h('span', { class: 'fav-foot', hidden: !active.has(k) }, starGlyph(), 'Starred');
+      node.dataset.favFoot = k;
+      return node;
+    },
+    snapshot(rows) {
+      rowsSnap = rows || [];
+      if (real) { real.snapshot(rowsSnap); return; }
+      active = new Set(rowsSnap.map(f => B.favoriteKey(f.item_type, f.item_id)));
+      paintCold();
+    },
+    async refresh() {
+      if (real) return real.refresh();
+      const session = S.session;
+      try {
+        const data = await api('GET', passiveRead('/api/v1/favorites', true));
+        if (session !== S.session) return;
+        const rows = (data.favorites || []).map(({ item_type, item_id, created_at }) => ({ item_type, item_id, created_at }));
+        if (S.board) S.board.favorites = rows;
+        this.snapshot(rows);
+      } catch (_e) { /* background refresh stays silent when dialog is closed */ }
+    },
+    paint() { if (real) real.paint(); else paintCold(); },
+    toggle(type, id) {
+      if (real) return real.toggle(type, id);
+      const session = S.session;
+      return ensure().then((f) => { if (f && session === S.session) return f.toggle(type, id); },
+        (err) => { if (session === S.session) panelError(err); });
+    },
+    reset() {
+      ++openSeq; rowsSnap = null; active.clear();
+      if (real) real.reset(); else paintCold();
+    },
+    has(type, id) { return real ? real.has(type, id) : active.has(B.favoriteKey(type, id)); },
+  };
+})();
 let workInspector = null;
 let agentMemoryDrawer = null;
 let drawerResize = null;

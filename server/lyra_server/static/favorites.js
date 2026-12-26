@@ -24,7 +24,7 @@ window.LyraFavorites = function mountFavorites(options) {
     path.setAttribute('d','m12 2.8 2.85 5.77 6.37.93-4.61 4.49 1.09 6.34-5.7-3-5.7 3 1.09-6.34L2.78 9.5l6.37-.93Z');
     svg.append(path); return svg;
   }
-  opener.insertBefore(glyph(), opener.firstChild);
+  if (!opener.querySelector('svg')) opener.insertBefore(glyph(), opener.firstChild);
   function isOn(k) { return pending.has(k) ? pending.get(k).desired : active.has(k); }
   function paintButton(btn) {
     const on = isOn(btn.dataset.favKey);
@@ -193,7 +193,7 @@ window.LyraFavorites = function mountFavorites(options) {
   let openSeq = 0;
   const owner = opener.closest('dialog');
   owner?.addEventListener('close', () => { ++openSeq; });
-  opener.onclick = async () => {
+  async function openDialog() {
     const seq = ++openSeq, view = owner?.dataset.view;
     const loader = options.loadCss ? options.loadCss() : window.LyraLazy?.loadCss?.('favorites.css');
     if (loader && typeof loader.then === 'function') {
@@ -204,7 +204,8 @@ window.LyraFavorites = function mountFavorites(options) {
     jumping = false; filter = 'all'; page = 1; undo.clear(); items.clear(); list.replaceChildren();
     dialog.showModal(); focus(closeBtn);
     render(); hint.textContent = 'Loading…'; refresh();
-  };
+  }
+  opener.onclick = openDialog;
   closeBtn.onclick = () => dialog.close();
   dialog.addEventListener('click', ev => {
     if (ev.target !== dialog) return;
@@ -226,5 +227,5 @@ window.LyraFavorites = function mountFavorites(options) {
     if (hint) { hint.textContent = ''; hint.hidden = true; }
     paint();
   }
-  return {button,foot,snapshot,refresh,paint,toggle,reset,has:(type,id) => isOn(key(type,id))};
+  return {button,foot,snapshot,refresh,paint,toggle,reset,open:openDialog,has:(type,id) => isOn(key(type,id))};
 };

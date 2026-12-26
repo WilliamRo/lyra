@@ -1,0 +1,25 @@
+/* Lyra dm-notice.css: Task #378 R2/R3 held first Send (fitDmLayout) layout rules. Lazy since Task #500. */
+.dm-notice.is-squeezed:not(.is-gate) { display: none; }
+.dm-notice.is-gate, html[data-kb-fit="minimal"] .dm-notice.is-gate { display: flex; flex-wrap: wrap; color: var(--text);
+  box-shadow: inset 3px 0 0 var(--accent); }
+.dm-notice.is-gate > span:not(.dm-notice-cta) { flex: 1 1 0; min-width: 0; }
+.dm-notice.is-gate span, html[data-kb-fit] .dm-notice.is-gate span { white-space: normal; overflow: visible; }
+.dm-notice.is-gate:focus { outline: none; }
+.dm-notice.is-gate:focus-visible { outline: 2px solid var(--focus, var(--accent)); outline-offset: -2px; }
+.dm-notice-cta { flex-basis: 100%; padding-left: calc(14px + .4rem); font-weight: 600; }
+.composer.is-dm-fold { padding-top: .3rem; padding-bottom: .3rem; gap: .25rem; }
+.composer.is-dm-fold .compose-fit:not([hidden]) { display: block; }
+.composer.is-dm-fold #reply-to, .composer.is-dm-fold #compose-attachments, .composer.is-dm-fold #compose-image-note { display: none; }
+.composer.is-dm-fold textarea { max-height: 40px; }
+.conv-view.dm-tight .conv-header, .conv-view.dm-tight .chat-tabs { display: none; }
+.conv-view.dm-tight #messages { min-height: 0; flex-basis: 0; padding-top: 0; padding-bottom: 0; }
+/* #3812: room for wider fonts (Linux); Send, the chip and the text keep their size. */
+.conv-view.dm-tight .dm-notice.is-gate { padding-top: .2rem; padding-bottom: .2rem; row-gap: .1rem; line-height: 1.25; }
+.conv-view.dm-tight .composer.is-dm-fold { padding-top: .15rem; padding-bottom: .15rem; gap: .2rem; }
+.dm-draft-chip { display: none; }
+.composer.is-dm-fold.is-dm-tight > textarea, .composer.is-dm-fold.is-dm-tight .compose-fit:not([hidden]) { display: none; }
+.composer.is-dm-tight .dm-draft-chip { display: flex; align-items: center; gap: .3rem; width: 100%; min-height: 32px; margin: 0;
+  padding: .2rem .6rem; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--muted); font: inherit;
+  font-size: .8rem; text-align: left; white-space: nowrap; overflow: hidden; }
+.dm-draft-count { flex: none; color: var(--text); font-weight: 600; }
+.dm-draft-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }

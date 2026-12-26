@@ -1,0 +1,148 @@
+/* Lyra projects-ui.css: Projects pane split view, cards, tasks and project guest popover. Lazy since Task #500. */
+.pane-projects { min-height: 0; }
+.projects { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: .8rem; }
+.proj-list-wrap, .proj-detail { background: var(--card); border: 1px solid var(--line); border-radius: var(--r-card); min-height: 0; }
+.proj-list-wrap { position: relative; min-width: 0; }
+.proj-list { height: 100%; border-radius: inherit; overflow-y: auto; overscroll-behavior: contain; padding: .8rem; position: relative;
+  /* renderProjects restores these panes' scroll itself; the browser's scroll anchoring would shift it again (Task #90). */
+  overflow-anchor: none; }
+.proj-detail { overflow-y: auto; overscroll-behavior: contain; padding: .8rem; position: relative; overflow-anchor: none; }
+#proj-resizer { display: none; }
+.projects[data-view="list"] .proj-detail,
+.projects[data-view="detail"] .proj-list-wrap,
+.projects[data-view="detail"] .proj-list { display: none; }
+@media (min-width: 1200px) {          /* same breakpoint as the Chats split */
+  .projects { grid-template-columns: var(--proj-w, 300px) minmax(0, 1fr); }
+  #proj-resizer { display: block; }
+  .projects[data-view] .proj-list-wrap,
+  .projects[data-view] .proj-list,
+  .projects[data-view] .proj-detail { display: block; }
+  .proj-back { display: none !important; }
+}
+.proj-toolbar { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .6rem; }
+.proj-card { width: 100%; text-align: left; display: grid; gap: .35rem; padding: .6rem .65rem; border: 1px solid var(--line);
+  border-radius: 10px; margin-bottom: .45rem; background: var(--card); font-weight: 400; }
+.proj-card:hover { background: var(--hover); }
+.proj-card.active { border-color: var(--accent); background: var(--selected); }
+.proj-card-top { display: flex; align-items: center; justify-content: space-between; gap: .4rem; }
+.proj-card-name { font-weight: 650; }
+.proj-card-foot { display: flex; align-items: center; justify-content: space-between; gap: .4rem; font-size: .78rem; color: var(--muted); }
+.count-bar { display: flex; height: 6px; border-radius: 3px; overflow: hidden; background: var(--line); }
+.count-bar span { display: block; height: 100%; }
+.count-bar .cb-done { background: var(--ok); }
+.count-bar .cb-in_review { background: var(--accent); }
+.count-bar .cb-planning { background: color-mix(in srgb, var(--accent) 35%, transparent); }
+.count-bar .cb-in_progress { background: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.count-bar .cb-blocked { background: var(--bad); }
+.count-bar .cb-cancelled { background: var(--line-strong); }
+.proj-head { display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; padding-bottom: .7rem; border-bottom: 1px solid var(--line); margin-bottom: .6rem; }
+.proj-head-top { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+.proj-head-top .pane-title { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
+.proj-card-foot > .person { flex: 1; }
+.avatar-row, .project-counts { display: inline-flex; align-items: center; flex: none; }
+.avatar-row .avatar { width: 20px; height: 20px; box-shadow: 0 0 0 1px var(--card); }
+.avatar-row .avatar + .avatar { margin-left: -3px; }
+.members-more { margin-left: .25rem; padding: 0 .32rem; background: var(--code); color: var(--muted);
+  border-radius: var(--r-pill); font-size: .68rem; line-height: 1.6; font-variant-numeric: tabular-nums; }
+.project-counts { flex-direction: column; align-items: flex-end; gap: .12rem; white-space: nowrap; }
+.project-manager, .project-members, .project-owner { display: inline-flex; gap: .35rem; align-items: center; }
+.project-manager, .project-manager .person { min-width: 0; max-width: 100%; }
+.task { display: grid; grid-template-columns: 4.2rem minmax(0, 1fr) auto; align-items: center; gap: .3rem .7rem;
+  grid-template-areas: "prio title side" "num now now" ". desc desc" ". who who"; padding: .55rem .2rem; border-bottom: 1px solid var(--line); }
+.task:not(:has(> .task-now)) { grid-template-areas: "prio title side" "num desc desc" ". who who"; }
+.task .prio { grid-area: prio; justify-self: start; }
+.task-num { grid-area: num; justify-self: start; align-self: start; white-space: nowrap;
+  color: var(--muted); font-size: .78rem; line-height: 1.35; }
+.task-title { grid-area: title; font-weight: 600; font-size: .92rem; overflow-wrap: anywhere; }
+.task-side { grid-area: side; display: flex; align-items: center; gap: .5rem; }
+.task-desc { grid-area: desc; font-size: .8rem; color: var(--muted); display: grid; gap: .15rem; }
+.task-blocked { color: var(--bad); font-weight: 600; }
+.task-who { grid-area: who; display: flex; gap: .2rem; flex-wrap: wrap; }
+/* Stage 5F: the current-work line (the task's newest timeline row) and the History button. */
+.task-now-who { flex: none; display: inline-flex; align-self: center; }
+.task-now-label { flex: none; font-size: .74rem; font-weight: 600; color: var(--muted); }
+.task-now-label::after { content: ":"; }
+.task-now-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.task-now-when { flex: none; color: var(--muted); font-size: .74rem; font-variant-numeric: tabular-nums; }
+.task-history { display: inline-flex; align-items: center; gap: .3rem; }
+.task.is-cancelled .task-title { text-decoration: line-through; color: var(--muted); }
+.task.is-done .task-title { color: var(--muted); }
+.proj-toolbar > button, .proj-head-top > button { flex: none; white-space: nowrap; }
+@media (max-width: 1199px) {
+  .task { grid-template-columns: 4.2rem minmax(0, 1fr); row-gap: .5rem;
+    grid-template-areas: "prio title" "num now" "desc desc" "who who" "side side"; }
+  .task:not(:has(> .task-now)) { grid-template-areas: "prio title" "num desc" "who who" "side side"; }
+  .task .prio { align-self: start; margin-top: .15rem; }
+  .task-side { flex-wrap: wrap; justify-content: flex-start; }
+}
+.task:last-child { border-bottom: 0; }
+.task-side select { width: auto; min-height: 32px; padding: .2rem 1.6rem .2rem .5rem; font-size: .82rem;
+  background-position: calc(100% - .9rem) 52%, calc(100% - .6rem) 52%; }
+.task-who button { border: 0; padding: 0; min-height: 0; border-radius: 50%; }
+
+/* The main button shares the card's grid columns. Only its title reserves the columns
+   occupied by the sibling chat and favorite buttons, including their touch targets. */
+.proj-card { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 0; cursor: pointer; }
+.proj-card-main { grid-area: 1 / 1 / 2 / -1; display: grid; grid-template-columns: subgrid; row-gap: .45rem;
+  width: 100%; min-height: 0; padding: 0; border: 0; text-align: left; background: transparent; font-weight: 400; }
+.proj-card-main > * { grid-column: 1 / -1; }
+.proj-card-main > .proj-card-top { grid-column: 1; min-height: 32px; }
+.proj-card-main:hover { background: transparent; }
+.proj-card-main:focus-visible { outline-offset: 2px; }
+.proj-card > :is(.proj-chat, .fav-btn) { grid-row: 1; align-self: start; z-index: 1; margin-left: .25rem; }
+.proj-card > .proj-chat { grid-column: 2; width: 32px; height: 32px; justify-content: center; }
+.proj-card > .fav-btn { grid-column: 3; }
+@media (pointer: coarse), (max-width: 959px) {
+  .proj-card-main > .proj-card-top { min-height: 44px; }
+}
+.task-side .task-chat { width: 32px; height: 32px; }
+.proj-card-top .proj-card-name { flex: 1; }
+
+.project-guests-btn { display: inline-flex; align-items: center; gap: .38rem; min-height: 28px; padding: .15rem .5rem;
+  --ctl-bg: var(--card); --ctl-bd: var(--line); --ctl-r: var(--r-pill);
+  border-radius: var(--r-pill); border: 1px solid var(--ctl-host-bd, var(--ctl-bd));
+  background: var(--ctl-host-bg, var(--ctl-bg)); color: var(--muted);
+  font-size: .8rem; font-weight: 500; cursor: pointer; }
+.project-guests-btn:hover, .project-guests-btn[aria-expanded="true"] { --ctl-bg: var(--hover); --ctl-bd: var(--line-strong);
+  color: var(--text); background: var(--ctl-host-bg, var(--ctl-bg)); border-color: var(--ctl-host-bd, var(--ctl-bd)); }
+.project-guests-chev { display: inline-grid; place-items: center; transition: transform .12s ease-out; }
+.project-guests-btn[aria-expanded="true"] .project-guests-chev { transform: rotate(90deg); }
+.project-guests-popover { width: min(360px, calc(100vw - 16px)); }
+.pg-list { max-height: 320px; }
+.pg-row { display: flex; align-items: center; gap: .55rem; padding: .35rem .45rem; border-radius: 8px; min-width: 0; }
+.pg-row:hover { background: var(--hover); }
+.pg-meta { flex: 1 1 auto; min-width: 0; display: grid; gap: .08rem; }
+.pg-name-row { display: flex; align-items: center; gap: .35rem; min-width: 0; }
+.pg-name-row .person-name { font-size: .84rem; font-weight: 600; color: var(--text); }
+.pg-access { flex: none; font-size: .68rem; }
+.pg-handle { font-size: .74rem; }
+.pg-actions { flex: none; display: flex; align-items: center; gap: .3rem; }
+.pg-actions button { min-height: 28px; padding: .2rem .5rem; font-size: .78rem; }
+
+@media (pointer: coarse), (max-width: 959px) {
+  .task-side select { min-height: 44px; }
+  .task-who button { min-width: 44px; min-height: 44px; display: inline-grid; place-items: center; }
+}
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
+  .proj-card > .proj-chat, .task-side .task-chat { width: 44px; height: 44px; }
+}
+@media (width >= 640px) and (pointer: coarse) {
+  .project-guests-btn, .pg-actions button { min-height: 44px; }
+  .project-guests-btn { padding-inline: .6rem; }
+}
+@media (width < 640px) {
+  .proj-list-wrap, .proj-detail { border: 0; border-radius: 0; }
+  .proj-list, .proj-detail { padding: .45rem .6rem; }
+  #pane-projects .filters { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; gap: .25rem; margin: .15rem 0 .35rem; padding-inline: 2px; }
+  #pane-projects .filters::-webkit-scrollbar { display: none; }
+  #pane-projects .filters > .filter { flex: none; white-space: nowrap; }
+  #pane-projects .proj-head { gap: .3rem; padding-bottom: .45rem; margin-bottom: .3rem; }
+  #pane-projects .proj-head-top { gap: .35rem; }
+  #pane-projects .proj-memory { margin: .3rem 0 .4rem; }
+  #pane-projects .task { grid-template-columns: 3.4rem minmax(0, 1fr); gap: .22rem .45rem; padding: .4rem 0; }
+  #pane-projects .task-title { font-size: .88rem; line-height: 1.28; }
+  #pane-projects .task-desc { font-size: .78rem; line-height: 1.32; }
+  #pane-projects .task-now { font-size: .76rem; gap: .3rem; }
+  #pane-projects .task-side { gap: .25rem .35rem; }
+  .pg-actions button { min-height: var(--ctl-hit); padding-block: calc(var(--ctl-inset-y, 5px) + .25rem); }
+}

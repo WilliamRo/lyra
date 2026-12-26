@@ -302,5 +302,85 @@
     });
   }
 
-  root.LyraAgentDetails = { render: agentDetails };
+  function renderMachineDetails(host, mem, disk, gpu, aliased, detailsId) {
+    const m = host.metrics || {};
+    const details = h('div', { class: 'rail-details', id: detailsId });
+    if (mem.p != null) details.append(meter('RAM', mem.p, mem.gb || `${Math.round(mem.p)}%`));
+    if (disk.p != null) details.append(meter(disk.label, disk.p, disk.gb || `${Math.round(disk.p)}% used`));
+    if (disk.vols.length > 1) {
+      const volList = h('div', { class: 'rail-submeters', 'aria-label': 'Disk volumes' });
+      for (const v of disk.vols) {
+        if (v.p != null) volList.append(meter(v.label, v.p, v.gb, { sub: true }));
+      }
+      if (volList.childElementCount) details.append(volList);
+    }
+    if (gpu) {
+      const gpuList = h('div', { class: 'rail-gpu-list', 'aria-label': 'GPUs' });
+      gpu.gpus.forEach((g, idx) => {
+        const title = gpu.gpus.length > 1 ? `GPU ${idx + 1} · ${g.name}` : g.name;
+        const item = h('div', { class: 'rail-gpu-item' },
+          h('div', { class: 'rail-gpu-head' },
+            h('span', { class: 'rail-gpu-name', text: title }),
+            g.util != null ? h('span', { class: 'rail-gpu-util', text: `Util ${Math.round(pct(g.util))}%` }) : null));
+        if (g.vPct != null) {
+          item.append(meter('VRAM', g.vPct, g.vText, { sub: true, ariaLabel: `${title} VRAM ${Math.round(pct(g.vPct))}% used` }));
+        } else if (g.util != null) {
+          item.append(meter('Compute', g.util, `${Math.round(pct(g.util))}%`, { sub: true, ariaLabel: `${title} compute ${Math.round(pct(g.util))}%` }));
+        } else {
+          item.append(h('span', { class: 'rail-sub', text: 'GPU telemetry unavailable' }));
+        }
+        gpuList.append(item);
+      });
+      details.append(gpuList);
+    }
+    const kv = h('dl', { class: 'kv' });
+    const add = (k, v) => { if (v != null && v !== '') kv.append(h('dt', { text: k }), h('dd', {}, v)); };
+    add('Host name', host.host);
+    add('System', [m.os, m.arch].filter(Boolean).join(', '));
+    add('CPU cores', m.cpu_count != null ? String(m.cpu_count) : null);
+    add('Address', m.ip);
+    add('Uptime', m.uptime_sec != null ? uptime(m.uptime_sec) : null);
+    add('Reported', agoNode(host.last_seen_at));
+    details.append(kv);
+    if (host.last_seen_at && now() - host.last_seen_at > 600) {
+      details.append(h('span', { class: 'stale-note', text: 'Telemetry is stale (no check-in for over 10 minutes).' }));
+    }
+    if (!Object.keys(m).length) details.append(h('p', { class: 'muted', text: 'No telemetry reported for this host yet.' }));
+    details.append(h('div', { class: 'rail-actions' },
+      h('button', { type: 'button', class: 'ghost ctl-face', onclick: () => openHostDialog(host), _d: host }, 'Rename machine'),
+      aliased ? h('button', { type: 'button', class: 'quiet ctl-face', onclick: () => saveHostAlias(host.host, null), _d: host }, 'Use the host name') : null));
+    return details;
+  }
+
+  function renderPoolDetails(pool, li, local, runtimeSummary, detailsId) {
+    const details = h('div', { class: 'rail-details', id: detailsId });
+    const kv = h('dl', { class: 'kv' });
+    const add = (k, v) => { if (v) kv.append(h('dt', { text: k }), h('dd', {}, v)); };
+    add('Provider', [prov(pool.provider, 14), ' ', providerName(pool.provider)]);
+    if (local) {
+      const vramBar = localVramBar(li);
+      if (vramBar) details.append(vramBar);
+      add('Model', localModelText(li));
+      add('Engine', li.engine);
+      add('Speed', localSpeedNode(li));
+      add('Context', formatContextTokens(li.context_tokens));
+      add('Slots', localSlotsText(li));
+      add('Updated', pool.reported_at ? agoNode(pool.reported_at) : 'waiting');
+      details.append(kv);
+    } else {
+      const rows = poolMeterRows(pool);
+      details.append(...(rows.length ? rows : [h('p', { class: 'muted', text: 'No usage reported yet.' })]));
+      add('Runtime', runtimeSummary);
+      add('Subscription', pool.subscription);
+      add('Reporter', pool.reporter ? pool.reporter.display_name : 'none assigned');
+      add('Reported', pool.reported_at ? agoNode(pool.reported_at) : 'never');
+      add('Notes', pool.notes);
+      details.append(kv);
+      if (pool.reporter && pool.stale) details.append(h('span', { class: 'stale-note', text: pool.reporter.online
+        ? 'Waiting for a fresh report (reporter online).' : 'Stale: reporter offline or no recent report.' }));
+    }
+    return details;
+  }
+
+  root.LyraAgentDetails = { render: agentDetails, renderMachineDetails, renderPoolDetails };
 })(window);

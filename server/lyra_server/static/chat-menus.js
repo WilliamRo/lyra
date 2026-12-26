@@ -459,105 +459,6 @@
     // Enter and Space activate the row (a button); Tab is inert here, like in the other menus.
   });
 
-  // === "#ID": the choice between a task and a message ===
-
-  function positionRefChoiceMenu(anchor) {
-    const menu = $('ref-choice-menu');
-    if (!menu || menu.hidden || !anchor || !anchor.isConnected) return;
-    const r = anchor.getBoundingClientRect();
-    const w = menu.offsetWidth;
-    const h = menu.offsetHeight;
-    const left = Math.max(8, Math.min(r.left, innerWidth - w - 8));
-    let top = r.bottom + 6;
-    if (top + h > innerHeight - 8 && r.top - h - 6 >= 8) top = r.top - h - 6;
-    top = Math.max(8, Math.min(top, innerHeight - h - 8));
-    menu.style.left = left + 'px';
-    menu.style.top = top + 'px';
-  }
-
-  function messageChoiceSubtitle(id) {
-    const cached = findMessageTipNow(id);
-    if (!cached || !cached.fullTip || !cached.tip) return '';
-    const parts = String(cached.tip).split('\n');
-    const head = (parts[0] || '').replace(/^#\d+\s*·\s*/, '').trim();
-    const body = (parts.slice(1).join(' ') || '').trim();
-    if (head && body) return `${head}: ${body}`;
-    return body || head;
-  }
-
-  function openRefChoiceMenu(id, foundTask, anchor, knownConvId) {
-    const menu = $('ref-choice-menu');
-    if (!menu || !anchor || !anchor.isConnected) return;
-    closeMsgMenu(false);
-    const openSeq = ++S.jump.seq;
-    clear(menu);
-    refChoice.anchor = anchor;
-    const taskTitle = String(foundTask.task.title || '').replace(/\s+/g, ' ').trim() || `Task #${id}`;
-    const projectName = trimTipText(foundTask.project?.name, 80);
-    const taskBtn = h('button', {
-      type: 'button', role: 'menuitem', class: 'ref-choice-item', 'data-act': 'task',
-      'data-task-id': String(id),
-      onclick: () => { closeRefChoiceMenu(false); openTaskChatById(id); },
-    },
-      ctxIcon('task'),
-      h('span', { class: 'ref-choice-body' },
-        h('span', { class: 'ref-choice-title', text: `Open Task #${id}: ${taskTitle}` }),
-        projectName ? h('span', { class: 'ref-choice-sub', text: `${projectName} · Left-click: chat · Middle-click: Projects` }) : null));
-    taskBtn.addEventListener('mousedown', (ev) => {
-      if (ev.button === 1) { ev.preventDefault(); ev.stopPropagation(); }
-    });
-    taskBtn.addEventListener('auxclick', (ev) => {
-      if (ev.button !== 1) return;
-      ev.preventDefault();
-      ev.stopPropagation();
-      closeRefChoiceMenu(false);
-      jumpToTaskId(id);
-    });
-
-    const subText = messageChoiceSubtitle(id);
-    const msgSub = h('span', { class: 'ref-choice-sub', text: subText });
-    if (!subText) msgSub.hidden = true;
-    const msgBtn = h('button', {
-      type: 'button', role: 'menuitem', class: 'ref-choice-item', 'data-act': 'message',
-      'data-msg-id': String(id),
-      onclick: () => {
-        closeRefChoiceMenu(false);
-        jumpToMessage(id, knownConvId != null ? { convId: knownConvId } : undefined);
-      },
-    },
-      ctxIcon('chat'),
-      h('span', { class: 'ref-choice-body' },
-        h('span', { class: 'ref-choice-title', text: `Jump to Message #${id}` }),
-        msgSub));
-
-    menu.append(taskBtn, msgBtn);
-    menu.hidden = false;
-    positionRefChoiceMenu(anchor);
-    const box = $('messages');
-    refChoice.scrollTop = box ? box.scrollTop : 0;
-    refChoice.scrollLeft = box ? box.scrollLeft : 0;
-    taskBtn.focus({ preventScroll: true });
-
-    if (!subText && knownConvId != null && S.board && S.convs.some((c) => c.id === knownConvId)) {
-      const subAbort = new AbortController();
-      refChoice.abort = subAbort;
-      api('GET', `/api/v1/conversations/${knownConvId}/messages?around=${id}&limit=1`, undefined, {}, { signal: subAbort.signal }).then((win) => {
-        if (S.jump.seq !== openSeq || subAbort.signal.aborted || menu.hidden || !msgSub.isConnected) return;
-        if (!S.convs.some((c) => c.id === knownConvId)) return;
-        const msg = (win?.messages || []).find((m) => m.id === id);
-        if (!msg) return;
-        setMsgTipCache(id, formatMessageTip(msg, knownConvId));
-        const updated = messageChoiceSubtitle(id);
-        if (!updated) return;
-        msgSub.textContent = updated;
-        msgSub.hidden = false;
-        positionRefChoiceMenu(anchor);
-      }).catch(() => {}).finally(() => {
-        if (refChoice.abort === subAbort) refChoice.abort = null;
-      });
-    }
-  }
-
   // === Chat header: more actions of a DM, and the task and thread controls ===
 
   function openDmOverflowMenu(anchor) {
@@ -701,5 +602,5 @@
   }
 
   root.LyraChatMenus = { openMsgSelectionMenu, openMsgMenu, openAttachMenu, renderConvMenu, renderUnreadMenu,
-    openRefChoiceMenu, openDmOverflowMenu, openTaskPriorityMenu, openConvertTaskFlow };
+    openDmOverflowMenu, openTaskPriorityMenu, openConvertTaskFlow };
 })(window);

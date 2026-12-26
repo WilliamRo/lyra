@@ -5226,9 +5226,75 @@
       !!(st.search && st.search.open), !!(extMembers && extMembers.key === key), host && host.isPhone && host.isPhone()]);
   }
 
+  // Task #352 / #500: a joined org's chat header, built inside federation.js so Home's cold app.js skips it.
+  function buildExtThreadHeader(c, ctx) {
+    var B = root.LyraBoard;
+    var projects = ctx.projects || [];
+    var phone = !!(host && host.isPhone && host.isPhone());
+    var back = h('button', { type: 'button', class: 'conv-back quiet ext-back-btn ctl-face is-icon', 'aria-label': 'Back to conversations',
+      onclick: ctx.onBack }, host.icon('back', 18),
+      h('span', { class: 'count-badge conv-back-badge', hidden: true, 'aria-hidden': 'true' }),
+      h('span', { class: 'sr-only', text: 'Conversations' }));
+    host.syncBackUnread(back);
+    var search = h('button', { type: 'button', class: 'icon-btn conv-search-btn ext-search-btn ctl-face is-icon', 'aria-label': 'Search this chat',
+      'data-tip': 'Search this chat (F)', 'aria-expanded': String(!!ctx.searchOpen), 'aria-controls': ctx.searchId,
+      onclick: ctx.onSearch }, host.icon('search', 17));
+    var sub = function (facts, orgOpts) {
+      return h('span', { class: 'who-sub' }, ctx.orgLine(orgOpts), facts ? h('span', { class: 'ext-who-facts', text: ' · ' + facts }) : null);
+    };
+    var people = (Array.isArray(c.members) ? c.members : []).filter(function (p) { return p && typeof p === 'object'; });
+    if (!B.isGroup(c)) {
+      var others = people.filter(function (p) { return p.id !== ctx.viewerId; });
+      var peer = c.kind === 'agent_guest' ? others.find(function (p) { return p.kind !== 'guest'; }) || others[0] : others[0];
+      var facts0 = [peer && peer.handle ? '@' + peer.handle : null, c.read_only ? 'read only' : null].filter(Boolean).join(' · ');
+      return [back, ctx.resolveAvatar(peer || {}, 'md', { status: null }),
+        h('div', { class: 'conv-who' }, h('div', { class: 'who-name' }, h('span', { text: peer ? peer.display_name || peer.handle : convTitle(c, ctx) })),
+          sub(facts0, { group: false })), search];
+    }
+    var g = B.groupContext(c, projects);
+    var kind = c.kind;
+    var task = g.task;
+    var thread = !!(task && isThread(task));
+    var roster = people.filter(function (p) { return p.status == null || p.status === 'admitted'; });
+    var n = roster.length;
+    var pm = roster.find(function (p) { return p.id === (g.leaderId != null ? g.leaderId : g.project && g.project.pm && g.project.pm.id); });
+    var members = n + ' ' + (n === 1 ? 'member' : 'members');
+    var project = c.project_id == null ? '' : 'Project #' + c.project_id;
+    var facts = phone ? members + ' ›'
+      : kind === 'project' ? [project, pm ? 'managed by ' + pm.display_name : 'no manager', members].filter(Boolean).join(', ') : '';
+    var title = h('span', { class: 'who-name' }, h('span', { text: convTitle(c, ctx) }),
+      h('span', { class: 'tag-group is-' + (thread ? 'thread' : kind), text: groupKindLabel(kind, task) }),
+      thread && task.status === 'closed' ? h('span', { class: 'thread-closed-pill', text: 'Closed' })
+        : task ? h('span', { class: 'pill ' + taskStatusCls(task.status), text: taskStatusLabel(task) }) : null);
+    var face;
+    if (kind === 'project') face = ctx.resolveProjectAvatar(g.project || convProject(c, projects), 'md');
+    else if (task) {
+      var where = g.project ? ' · Project #' + g.project.id + ' (' + g.project.name + ')' : project ? ' · ' + project : '';
+      var tip = [(thread ? 'Thread' : 'Task') + ' #' + task.id + where,
+        'Status: ' + taskStatusLabel(task) + ' · Priority: ' + stateLabel(PRIORITIES, task.priority != null ? task.priority : 1)].join('\n');
+      face = h('span', { class: 'task-badge-static' + (thread ? ' is-thread' : ''), 'data-tip': tip, 'data-tip-full': '' },
+        taskBadge(task, { size: 'lg' }));
+    } else face = groupTile(kind);
+    var names = roster.map(function (p) { return p.display_name || p.handle; }).join(', ');
+    var trigger = function (cls) {
+      var kids = Array.prototype.slice.call(arguments, 1);
+      return h.apply(null, ['button', { type: 'button', class: cls, 'aria-label': 'Members and roles, ' + n + ': ' + names,
+        'data-tip': 'Members and roles', 'data-conv-id': c.id, 'aria-haspopup': 'dialog', 'aria-expanded': String(!!ctx.membersOpen),
+        onclick: function (ev) { ctx.onMembers(ev.currentTarget); } }].concat(kids));
+    };
+    var who = h('span', { class: 'conv-who' }, title, sub(facts, { group: true, compact: phone }));
+    var stack = h('span', { class: 'avatar-stack' }, roster.slice(0, 4).map(function (p) {
+      var f = ctx.resolveAvatar(p, 'sm', { label: p.display_name });
+      f.dataset.tip = p.display_name || p.handle || '';
+      return f;
+    }));
+    var pill = trigger('group-stack gs-btn', stack, h('span', { class: 'tnum', text: String(n) }), h('span', { 'aria-hidden': 'true', text: '›' }));
+    return [back].concat(phone ? [trigger('gs-mobile', face, who)] : [face, who], [pill, search]);
+  }
+
   function paintExtHeader(box, session, conv, key) {
     var head = box.querySelector('.ext-thread-head');
-    if (!head || !host || typeof host.threadHeader !== 'function') return;
+    if (!head || !host) return;
     var sig = extHeaderSig(session, conv, key);
     if (head.dataset.sig === sig) return;
     var ae = root.document.activeElement;
@@ -5236,7 +5302,7 @@
       ? ['.ext-search-btn', '.gs-btn', '.gs-mobile', '.ext-back-btn', '.conv-face-btn', '.task-badge-btn'].filter(function (s) { return ae.matches(s); })[0] : null;
     var nodes;
     try {
-      nodes = host.threadHeader(conv, {
+      nodes = buildExtThreadHeader(conv, {
         orgId: session.org.id,
         viewerId: session.me && (session.me.principal_id != null ? session.me.principal_id : session.me.id),
         projects: session.projects || [],

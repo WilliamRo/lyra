@@ -1,0 +1,63 @@
+/* Lyra pins.css: pinned messages bar, popover list and phone bottom sheet (Task #181). Lazy since Task #500. */
+.pinned-bar { flex: none; display: flex; align-items: center; gap: .35rem; min-width: 0; width: 100%;
+  height: 36px; min-height: 36px; padding: 0 .45rem 0 .8rem; box-shadow: inset 0 -1px 0 var(--line);
+  background: var(--raised); color: var(--muted); font-size: .8rem; overflow: hidden; }
+.pinned-bar-jump { flex: 1 1 auto; display: flex; align-items: center; gap: .45rem; min-width: 0; height: 100%;
+  min-height: 0; padding: 0 .25rem 0 0; border: 0; border-radius: 6px; background: transparent;
+  color: inherit; font: inherit; font-weight: 400; text-align: left; cursor: pointer; }
+.pinned-bar-jump svg { flex: none; color: var(--muted); }
+.pinned-bar-jump:hover, .pinned-bar-jump:focus-visible { color: var(--text); background: transparent; }
+.pinned-bar-jump:hover svg, .pinned-bar-jump:focus-visible svg { color: var(--accent); }
+.pinned-bar-jump:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.pinned-bar-text { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.pinned-bar-name { color: var(--text); font-weight: 600; }
+.pinned-bar-count, .pinned-bar-float { flex: none; display: inline-flex; align-items: center; gap: .25rem; height: 28px; min-height: 0;
+  padding: 0 .5rem; border: 0; border-radius: 6px; background: transparent; color: var(--muted);
+  font: inherit; font-size: .78rem; font-weight: 600; white-space: nowrap; cursor: pointer; }
+.pinned-bar-count:hover, .pinned-bar-count:focus-visible, .pinned-bar-count[aria-expanded="true"] {
+  color: var(--text); background: var(--hover); }
+.pinned-bar-float { color: var(--accent); background: var(--btn-primary-bg); border: 1px solid var(--btn-primary-border); }
+.pinned-row-float { --ctl-bg: var(--btn-primary-bg); --ctl-bd: var(--btn-primary-border);
+  color: var(--accent); background: var(--ctl-host-bg, var(--ctl-bg)); border: 1px solid var(--ctl-host-bd, var(--ctl-bd)); }
+.pinned-bar-count:focus-visible, .pinned-bar-float:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.pinned-chevron { transition: transform .15s ease; }
+.pinned-bar-count[aria-expanded="true"] .pinned-chevron { transform: rotate(180deg); }
+html[data-kb-fit="minimal"] .pinned-bar { display: none; }
+
+.pinned-popover { width: min(400px, calc(100vw - 16px)); }
+.pinned-row { display: flex; align-items: flex-start; gap: .35rem; padding: .15rem; border-radius: 8px; }
+.pinned-row:hover { background: var(--hover); }
+.pinned-row-main { flex: 1 1 auto; min-width: 0; display: flex; align-items: flex-start; gap: .55rem;
+  min-height: 0; padding: .35rem .45rem; border: 0; border-radius: 7px; background: transparent;
+  color: inherit; font: inherit; font-weight: 400; text-align: left; cursor: pointer; }
+.pinned-row-main:hover { background: transparent; }
+.pinned-row-main:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.pinned-row-body { flex: 1 1 auto; min-width: 0; display: grid; gap: .18rem; }
+.pinned-row-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: .15rem .4rem; font-size: .74rem; color: var(--muted); }
+.pinned-row-sender { color: var(--text); font-size: .82rem; font-weight: 600; }
+.pinned-row-time { font-size: .72rem; }
+.pinned-row-by { font-size: .72rem; }
+.pinned-row-excerpt { margin: 0; font-size: .84rem; line-height: 1.38; color: var(--text);
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  overflow-wrap: anywhere; }
+.pinned-row-unpin, .pinned-row-float { flex: none; align-self: center; display: inline-flex; align-items: center; justify-content: center; gap: .25rem; font-size: .75rem; min-height: 28px; padding: .2rem .5rem; }
+.pinned-pop-foot { flex: none; border-top: 1px solid var(--line); }
+.pinned-pop-foot .list-pager { margin-top: 0; border-top: 0; padding: .35rem .6rem; }
+
+@media (max-width: 640px), (hover: none), (pointer: coarse) {
+  .pinned-bar { height: 44px; min-height: 44px; padding-right: .35rem; }
+  .pinned-bar-jump, .pinned-bar-count { height: 44px; min-height: 44px; }
+  .pinned-bar-float { position: relative; z-index: 1; }
+  .pinned-bar-float::after { content: ""; position: absolute; inset: -9px -5px; }
+  .pinned-bar-count { padding: 0 .6rem; }
+}
+@media (width >= 640px) and ((hover: none) or (pointer: coarse)), (width: 640px) {
+  button.pinned-row-unpin, button.pinned-row-float { min-height: 44px; min-width: 44px; padding: .25rem .6rem; }
+  .pinned-pop-close { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+  .pinned-pop-foot .pager-btn { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
+}
+@media (max-width: 420px) {
+  .pinned-bar.has-multi .pinned-bar-float { width: 36px; padding: 0; justify-content: center; }
+  .pinned-row.has-unpin .pinned-row-float { width: 44px; padding: 0; --ctl-inset-x: 4px; }
+  .pinned-bar.has-multi .pinned-float-lbl, .pinned-row.has-unpin .pinned-float-lbl { display: none; }
+}

@@ -30,7 +30,8 @@ MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avata
 SCANNED = MODULES + ['alert-dialog.js', 'favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js', 'scroll-spy.js',
                      'projects-ui.js', 'avatar-editor.js', 'signin-prompt.js', 'quick-switcher.js', 'widgets.js',
                      'widget-hdf5.js', 'widget-hdf5-worker.js',
-                     'chat-menus.js', 'message-details.js', 'agent-details.js', 'editor-shell.js', 'wakeups-modal.js']
+                     'chat-menus.js', 'message-details.js', 'agent-details.js', 'editor-shell.js', 'wakeups-modal.js',
+                     'touch-selection.js', 'ref-tips.js', 'notifications.js', 'thread-search.js', 'chat-tabs-drag.js', 'dm-notice.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 RESULT_RE = re.compile(r'<pre id="lyra-result">(.*?)</pre>', re.S)
 
@@ -244,8 +245,13 @@ class StaticHygieneTests(unittest.TestCase):
                      '/static/quick-choices.js', '/static/quick-choices.css',
                      '/static/widget-files.js', '/static/widget-hdf5.js', '/static/widget-hdf5-worker.js',
                      '/static/chat-menus.js', '/static/message-details.js', '/static/message-details.css',
-                     '/static/agent-details.js', '/static/editor-shell.js', '/static/board-extra.js', '/static/select.js',
-                     '/static/wakeups-modal.js', '/static/wakeups-modal.css'):
+                     '/static/agent-details.js', '/static/agent-details.css', '/static/editor-shell.js', '/static/board-extra.js', '/static/select.js',
+                     '/static/wakeups-modal.js', '/static/wakeups-modal.css',
+                     '/static/touch-selection.js', '/static/ref-tips.js', '/static/notifications.js',
+                     '/static/thread-search.js', '/static/thread-search.css',
+                     '/static/chat-tabs-drag.js', '/static/dm-notice.js', '/static/dm-notice.css',
+                     '/static/favorites.js', '/static/favorites.css',
+                     '/static/signin-prompt.css', '/static/projects-ui.css', '/static/pins.css'):
       self.assertNotIn(deferred, stripped, f'{deferred} must be lazy-loaded, not eager in index.html')
 
   def test_static_asset_version_stamps_are_current(self):
@@ -368,6 +374,13 @@ class StaticHygieneTests(unittest.TestCase):
       ('quick-refs.js', 'quick-switcher.js'): {'quickConvLabel'},
       # Task #480: /wakeups in quick-refs.js awaits MOD.lazy.load('wakeups-modal') before calling LyraWakeupsModal.open().
       ('quick-refs.js', 'wakeups-modal.js'): {'LyraWakeupsModal'},
+      # Task #500: touch-selection.js optionally cancels active longpress and delegates remote-thread touches to federation.js;
+      # 'segment' is Intl.Segmenter.prototype.segment / SegmentData.segment property name, no cross-bundle dependency.
+      ('touch-selection.js', 'longpress.js'): {'LyraLongPress'},
+      ('touch-selection.js', 'federation.js'): {'LyraFederation'},
+      ('touch-selection.js', 'task-load.js'): {'segment'},
+      # Task #500: ref-tips.js checks optional typeof-guarded projectMemory cache from memory-citations.js.
+      ('ref-tips.js', 'memory-citations.js'): {'projectMemory'},
     }
     for bname, bfiles in bundles.items():
       bset = set(bfiles)

@@ -1,0 +1,99 @@
+/* Lyra agent-details.css: expanded agent, machine and pool details in the Agents sidebar. Lazy since Task #500. */
+.agent-details, .model-ctl { grid-template-columns: minmax(0, 1fr); }
+.agent-details, .agent-details > *, .model-ctl, .model-ctl > * { min-width: 0; }
+.rail-submeters { display: grid; gap: .3rem; padding-left: .5rem; border-left: 2px solid var(--line); }
+.rail-gpu-list { display: grid; gap: .45rem; padding-top: .15rem; }
+.rail-gpu-item { display: grid; gap: .25rem; min-width: 0; }
+.rail-gpu-head { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; min-width: 0; font-size: .78rem; }
+.rail-gpu-name { font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.rail-gpu-util { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; font-size: .74rem; }
+.agent-details { padding: .2rem .8rem .75rem 2.95rem; display: grid; gap: .6rem; }
+.rail-agents .agent-details { padding-left: .6rem; }
+.control-actions { gap: .4rem; }
+.is-hold[aria-checked=true] > .notify-switch { background: light-dark(#8430ce, #9b51e0); }
+.hold-inline-note { font-size: .74rem; color: var(--hold); font-weight: 400; margin-top: 1px; }
+.control-danger { padding-top: .45rem; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: .4rem; }
+
+.model-ctl { display: grid; gap: .45rem; margin: .2rem 0 .6rem; padding: .6rem .65rem; border: 1px solid var(--line);
+  border-radius: 10px; background: var(--bg); }
+.model-ctl-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .5rem; }
+.model-ctl-title { font-size: .82rem; font-weight: 600; color: var(--text); }
+.model-state { font-size: .72rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-ctl-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: .45rem; align-items: end; }
+.model-ctl-row label { min-width: 0; }
+.model-ctl-noeffort { margin: 0; font-size: .78rem; align-self: center; }
+.model-ctl-desc, .model-ctl-msg { margin: 0; font-size: .78rem; }
+.model-ctl-note { margin: 0; font-size: .8rem; color: var(--muted); padding-left: .55rem; border-left: 2px solid var(--line-strong); }
+.model-ctl-error { margin: 0; font-size: .8rem; }
+.model-ctl select { min-height: 32px; padding: .28rem 1.8rem .28rem .55rem; font-size: .86rem; }
+.model-ctl-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+@media (max-width: 480px) { .model-ctl-row { grid-template-columns: minmax(0, 1fr); } }
+
+@media (max-width: 959px) {
+  .agent-details { padding-left: .8rem; }
+}
+@media (pointer: coarse), (max-width: 959px) {
+  .model-ctl select { min-height: 44px; font-size: max(16px, 1rem); }
+  .model-ctl-actions { gap: .5rem; }
+}
+
+/* Expanded agent details */
+.agent-details { gap: .45rem; padding-top: .15rem; padding-bottom: .6rem; }
+.agent-details .model-ctl { margin: 0; gap: .32rem; border: 0; border-top: 1px solid var(--line);
+  border-radius: 0; background: none; padding: .5rem 0 0; }
+.agent-details .kv { gap: .14rem .55rem; }
+.rail-agents .agent-details .kv { grid-template-columns: 5.4rem minmax(0, 1fr); }
+.kv dt.is-warn, .kv dd.is-warn, .kv dd.is-warn .consumer.is-off { color: var(--warn); }
+
+.agent-links { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem 1rem; font-size: .8rem; }
+.agent-links .work-link > span { white-space: pre; }
+
+@media (min-width: 960px) {
+  @container (max-width: 260px) {
+    .agent-details { row-gap: 0; }
+    .rail-agents .agent-details .kv { grid-template-columns: fit-content(5.4rem) minmax(0, 1fr); column-gap: .3rem; }
+    .agent-links { column-gap: .4rem; }
+    .agent-details .model-ctl { gap: .1rem; padding-block: .15rem; }
+  }
+}
+
+.agent-diag { font-size: .8rem; }
+.agent-diag > summary { display: flex; align-items: center; gap: .45rem; min-height: 24px; cursor: pointer;
+  list-style: none; color: var(--muted); }
+.agent-diag > summary::-webkit-details-marker { display: none; }
+.agent-diag > summary::before { content: ""; flex: none; width: 6px; height: 6px; margin: 0 .25rem 0 .1rem;
+  box-sizing: border-box; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: translateX(-1px) rotate(-45deg); }
+.agent-diag[open] > summary::before { transform: translateY(-2px) rotate(45deg); }
+.agent-diag > summary > span:first-child { color: var(--text); flex: none; white-space: nowrap; }
+.agent-diag-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.agent-diag > .kv { margin-top: .3rem; padding-left: .95rem; }
+
+.agent-details .model-ctl-head { min-height: 26px; }
+.agent-details .model-ctl-head > .model-ctl-actions,
+.agent-details .model-ctl-head > .model-refresh { margin-left: auto; }
+button.model-refresh { display: inline-grid; place-items: center; width: 28px; height: 28px; min-height: 0;
+  padding: 0; color: var(--muted); --ctl-r: 7px; border-radius: 7px; }
+button.model-refresh:hover { --ctl-bg: var(--hover); color: var(--text); background: var(--ctl-host-bg, var(--ctl-bg)); }
+.agent-details .model-ctl-desc.is-clamped { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.model-ctl-foot { margin: 0; font-size: .78rem; color: var(--muted); }
+
+.control-ctl { container: ctl / inline-size; }
+.agent-details .control-switches { padding-top: .3rem; gap: .1rem; }
+.agent-details .control-switch-row { min-height: 30px; padding: .2rem .4rem; }
+.agent-details .control-danger { padding-top: .35rem; justify-content: flex-end; }
+@container ctl (min-width: 360px) {
+  .agent-details .control-switches { grid-template-columns: 1fr 1fr; column-gap: .5rem; }
+}
+
+@media (pointer: coarse), (max-width: 959px) {
+  .agent-diag > summary { min-height: 44px; align-items: center; }
+  .agent-links .work-link { display: inline-flex; align-items: center; min-height: 44px; }
+}
+@media (width < 640px), (pointer: coarse) {
+  .agent-details .control-switch-row { min-height: 44px; align-items: center; }
+}
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
+  .control-actions button, .control-danger button, .model-ctl-actions button { min-height: 44px; }
+  button.model-refresh { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
+}

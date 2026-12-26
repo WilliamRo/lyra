@@ -1,0 +1,31 @@
+/* Lyra thread-search.css: in-thread "Search chat" bar and floating result list. Lazy since Task #500. */
+.thread-search { position: relative; flex: none; padding: .45rem .75rem; border-bottom: 1px solid var(--line); background: var(--card); }
+.ts-bar { display: flex; align-items: center; gap: .45rem; min-height: 36px; padding: 0 .25rem 0 .7rem; background: var(--bg);
+  border: 1px solid var(--line); border-radius: var(--r-pill); transition: border-color .12s ease-out, box-shadow .12s ease-out; }
+.ts-bar:focus-within { border-color: var(--accent); background: var(--card);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.ts-icon { flex: none; color: var(--muted); }
+.ts-bar input { flex: 1; min-width: 0; min-height: 0; border: 0; padding: .3rem 0; background: transparent; box-shadow: none; }
+.ts-bar input:focus { box-shadow: none; }
+.ts-bar input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.ts-count { flex: none; font-size: .74rem; color: var(--muted); white-space: nowrap; }
+.ts-close { width: 28px; height: 28px; border-radius: 50%; }
+.ts-results { position: absolute; left: .75rem; right: .75rem; top: calc(100% - 4px); z-index: 6; list-style: none; margin: 0;
+  padding: .3rem; max-height: min(52dvh, 380px); overflow-y: auto; background: var(--raised); border: 1px solid var(--line);
+  border-radius: 12px; box-shadow: var(--shadow-float); }
+.ts-item { display: grid; gap: 1px; padding: .42rem .6rem; border-radius: 8px; cursor: pointer; min-width: 0; }
+.ts-item[aria-selected="true"] { background: var(--selected); }
+.ts-meta { display: flex; align-items: baseline; gap: .5rem; min-width: 0; font-size: .74rem; color: var(--muted);
+  font-variant-numeric: tabular-nums; }
+.ts-meta strong { color: var(--text); font-size: .8rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ts-id { margin-left: auto; }
+.ts-empty { padding: .55rem .6rem; font-size: .85rem; color: var(--muted); }
+.ts-pager .list-pager { margin-top: 0; padding: .28rem .55rem; background: var(--card); }
+.ts-pager[hidden] { display: none; }
+@media (pointer: coarse), (max-width: 959px) {
+  .ts-bar input { min-height: 44px; }
+  .ts-item { min-height: 44px; }
+}
+@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
+  .ts-close { width: 44px; height: 44px; }
+}
