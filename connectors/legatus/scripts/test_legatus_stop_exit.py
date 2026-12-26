@@ -282,6 +282,135 @@ class StopExitHostAndCliTests(Isolated, unittest.TestCase):
                 patch.object(auto_upgrade.AutoUpgradeCoordinator, "tick", trigger_rollback):
             self.assertFalse(asyncio.run(host.run(self.state, {self.handle: self.row})))
 
+    def test_host_once_mode_returns_false_even_when_stop_requested(self):
+        entered = asyncio.Event()
+
+        async def fail_on_stop(sess, once=False):
+            self.assertTrue(once)
+            entered.set()
+            await sess.stop.wait()
+            return False
+
+        async def exercise():
+            runner = asyncio.create_task(host.run(self.state, {self.handle: self.row}, once=True))
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            reply = await asyncio.to_thread(host.request, self.state, "stop")
+            self.assertTrue(reply["ok"])
+            return await asyncio.wait_for(runner, timeout=5.0)
+
+        with patch.object(Session, "run", fail_on_stop):
+            self.assertFalse(asyncio.run(exercise()))
+
+    def test_announce_draining_swallows_transient_errors_and_host_stop_exits_zero(self):
+        # 1. Direct unit check: transient check-in errors during announce_draining() must not escape.
+        for label, exc in (
+            ("lyra_503", LyraError(503, "unavailable", "down")),
+            ("os_error", OSError("connection reset")),
+            ("timeout_error", TimeoutError("timed out")),
+            ("http_exception", HTTPException("remote closed")),
+        ):
+            with self.subTest(case=label):
+                async def check_direct():
+                    worker = Session(self.row, asyncio.Event())
+                    worker.client = _StopFailingBoard(lambda _n, _p: exc)
+                    worker.adapter.connection = _DummyConn()
+                    await worker.announce_draining()
+                    self.assertEqual(worker.client.checkin_calls, 1)
+
+                asyncio.run(check_direct())
+
+        # 2. Host integration check: explicit stop triggers announce_draining(); a failing drain check-in
+        #    must produce zero unhandled loop/cleanup exceptions and still exit 0 (True).
+        draining_checked = threading.Event()
+        serving_ready = asyncio.Event()
+
+        def failing_drain_checkin(self_client, payload, *, timeout=15):
+            draining_checked.set()
+            raise OSError("network down during drain")
+
+        async def exercise():
+            loop_errors = []
+            loop = asyncio.get_running_loop()
+            prev_handler = loop.get_exception_handler()
+            loop.set_exception_handler(lambda _l, ctx: loop_errors.append(ctx))
+            try:
+                async def idle_until_stop(sess, once=False):
+                    sess.adapter.connection = _DummyConn()
+                    serving_ready.set()
+                    await sess.stop.wait()
+                    return True
+
+                with patch.object(Session, "run", idle_until_stop), \
+                        patch("legatuslib.session.ACPClient.checkin", failing_drain_checkin):
+                    runner = asyncio.create_task(host.run(self.state, {self.handle: self.row}))
+                    await asyncio.wait_for(serving_ready.wait(), timeout=5.0)
+                    reply = await asyncio.to_thread(host.request, self.state, "stop")
+                    self.assertTrue(reply["ok"])
+                    ok = await asyncio.wait_for(runner, timeout=5.0)
+                self.assertTrue(draining_checked.is_set())
+                self.assertEqual(loop_errors, [])
+                return ok
+            finally:
+                loop.set_exception_handler(prev_handler)
+
+        self.assertTrue(asyncio.run(exercise()))
+
+    def test_host_stop_during_probation_rollback_drain_forces_cleanly_and_exits_nonzero(self):
+        from legatuslib import auto_upgrade
+
+        modes = ["control"]
+        if os.name == "posix":
+            modes.append("sigterm")
+        for mode in modes:
+            with self.subTest(mode=mode):
+                async def exercise():
+                    rollback_draining = asyncio.Event()
+                    interrupted = asyncio.Event()
+                    interrupt_reasons = []
+                    force_due_after_interrupt = []
+                    loop_errors = []
+                    loop = asyncio.get_running_loop()
+                    prev_handler = loop.get_exception_handler()
+                    loop.set_exception_handler(lambda _l, ctx: loop_errors.append(ctx))
+                    try:
+                        async def draining_session(sess, once=False):
+                            # Hold open during rollback drain until force() interrupts with "shutdown".
+                            await sess.stop.wait()
+                            self.assertFalse(sess.force_due())
+                            rollback_draining.set()
+                            await asyncio.wait_for(interrupted.wait(), timeout=5.0)
+                            force_due_after_interrupt.append(sess.force_due())
+                            return True
+
+                        async def fake_interrupt(sess, reason="interrupt"):
+                            interrupt_reasons.append(reason)
+                            interrupted.set()
+                            return True
+
+                        async def trigger_rollback(self_coord):
+                            self_coord.rollback_exit_requested = True
+                            self_coord.stop_event.set()
+
+                        with patch.object(Session, "run", draining_session), \
+                                patch.object(Session, "interrupt", fake_interrupt), \
+                                patch.object(auto_upgrade.AutoUpgradeCoordinator, "tick", trigger_rollback):
+                            runner = asyncio.create_task(host.run(self.state, {self.handle: self.row}))
+                            await asyncio.wait_for(rollback_draining.wait(), timeout=5.0)
+                            if mode == "control":
+                                reply = await asyncio.to_thread(host.request, self.state, "stop")
+                                self.assertTrue(reply["ok"])
+                            else:
+                                os.kill(os.getpid(), signal.SIGTERM)
+                            ok = await asyncio.wait_for(runner, timeout=5.0)
+                        self.assertEqual(loop_errors, [])
+                        self.assertEqual(interrupt_reasons, ["shutdown"])
+                        self.assertEqual(force_due_after_interrupt, [True])
+                        return ok
+                    finally:
+                        loop.set_exception_handler(prev_handler)
+
+                self.assertFalse(asyncio.run(exercise()))
+
     def test_cli_legatus_stop_and_sigterm_exit_zero_during_failing_checkin_and_bad_config_exits_nonzero(self):
         # Bad config must still exit nonzero.
         bad_cfg = self.root / "bad-host.json"

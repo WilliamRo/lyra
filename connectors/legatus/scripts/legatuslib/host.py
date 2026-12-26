@@ -151,7 +151,8 @@ async def run(root, configs, once=False, selection=None, *, service_managed=Fals
         def force():
             nonlocal forcing, deadline
             if not forcing:
-                deadline = min(deadline, time.monotonic())
+                now = time.monotonic()
+                deadline = now if deadline is None else min(deadline, now)
                 forcing = True
                 for worker in sessions.values():
                     cleanup.add(loop.create_task(worker.interrupt("shutdown")))
