@@ -1792,11 +1792,13 @@
         list(opts) { return ask('list', opts); },
         get(id, opts) { return ask('get', withId(id, opts)); },
         search(opts) { return ask('search', opts); },
+        inbox(opts) { return ask('inbox', opts); },
         create(entry) { return write('create', entry); },
         edit(id, changes) { return write('edit', withId(id, changes)); },
         remove(id) { return write('remove', { id }); },
         moderate(id, opts) { return write('moderate', withId(id, opts)); },
         markRead(opts) { return ask('markRead', opts); },
+        markInboxRead() { return ask('markInboxRead'); },
         export() { return write('export'); },                          // the board saves the file: a frame cannot
         onChange(cb) {
           if (typeof cb !== 'function') return () => {};
@@ -6066,6 +6068,11 @@
         case 'search':
           q.set('q', text(a.q, 500, 'q')); query('topic', topic); query('cursor', cursor); query('limit', count(100));
           return get('/search');
+        case 'inbox':
+          if (has('unread_only') && typeof a.unread_only !== 'boolean') bad('unread_only');
+          if (a.unread_only === true) q.set('unread_only', '1');
+          query('cursor', cursor); query('limit', count(100));
+          return get('/inbox');
         case 'get':
           query('comment_limit', count(200)); query('comment_cursor', cursor);
           return get('/' + id(a.id));
@@ -6088,6 +6095,7 @@
           if (a.value !== 1 && a.value !== -1 && a.value !== 0) bad('value');
           return { method: 'PUT', path: `${base}/${id(a.id)}/reaction`, body: { value: a.value }, write: true };
         case 'markRead': return { method: 'POST', path: `${base}/${id(a.record_id, 'record_id')}/read` };
+        case 'markInboxRead': return { method: 'POST', path: `${base}/inbox/read` };
         case 'export': return { write: true, save: true };
         default: return bad('request');
       }

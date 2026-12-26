@@ -557,7 +557,7 @@ class AccessTests(_RecordsBase):
     bot.token = self.api(self.ann, 'POST', f'messages/{self.mid}/widget/bot', {
       'label': 'B', 'scopes': ['read_state', 'write_public'], 'delivery_mode': 'bot_strict', 'ttl_seconds': 3600}, 201)['token']
     routes = [(m, rx.pattern) for m, rx, _auth, _fn in web.ROUTES if '/widget/records' in rx.pattern or '/idle/' in rx.pattern]
-    self.assertEqual(len(routes), 12)
+    self.assertEqual(len(routes), 14)
     before = {t: self.app.db.one(f'SELECT COUNT(*) FROM {t}')[0] for t in TABLES}
     for method, pattern in routes:
       path = pattern.replace(r'(\d{1,19})', str(self.mid)).replace(r'(\d{1,18})', str(r)).strip('^$')

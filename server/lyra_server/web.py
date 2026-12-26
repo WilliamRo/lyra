@@ -2229,6 +2229,18 @@ def h_records_export(ctx, mid):
   return ctx.app.widget_records_export(ctx.principal, int(mid), include_all=ctx.can_read_all)
 
 
+@route('GET', RECORDS + '/inbox', EITHER)
+def h_records_inbox(ctx, mid):
+  q = _records_query(ctx, unread_only=bool, cursor=str, limit=int)
+  return ctx.app.widget_records_inbox(ctx.principal, int(mid), include_all=ctx.can_read_all, **q)
+
+
+@route('POST', RECORDS + '/inbox/read', EITHER)
+def h_records_inbox_read(ctx, mid):
+  _records_query(ctx)
+  return ctx.app.widget_records_inbox_read(ctx.principal, int(mid))
+
+
 @route('GET', RECORDS + r'/(\d{1,18})', EITHER)
 def h_record_get(ctx, mid, rid):
   q = _records_query(ctx, comment_limit=int, comment_cursor=str)

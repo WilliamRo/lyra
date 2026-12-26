@@ -1728,13 +1728,13 @@ def _normalize_cli_args(a, invoked=None, *, marker_exists=False):
           if rec_id is not None and rec_id != val:
             raise ValueError(f'conflicting record IDs: {rec_id} and {val}')
           rec_id = val
-        elif text in ('pin', 'unpin', 'lock', 'unlock', 'remove', 'restore') and action is None:
+        elif text in ('pin', 'unpin', 'lock', 'unlock', 'remove', 'restore', 'meta') and action is None:
           action = text
         else:
           handle = _resolve_handles(handle, text)
       if rec_id is None or action is None:
         if invoked is not None:
-          invoked.error('record ID and action (pin|unpin|lock|unlock|remove|restore) are required')
+          invoked.error('record ID and action (pin|unpin|lock|unlock|remove|restore|meta) are required')
         raise ValueError('record ID and action are required')
       a.record = int(rec_id)
       a.action = action
@@ -2363,10 +2363,16 @@ def record_commands(sub):
   content(add('edit', 'change your own record', token_meta='[handle] record'))
   add('remove', 'delete your own record for good', token_meta='[handle] record')
   p = add('moderate', "moderate a record, if you can edit the widget's code",
-          token_meta='[handle] record {pin,unpin,lock,unlock,remove,restore}')
+          token_meta='[handle] record {pin,unpin,lock,unlock,remove,restore,meta}')
   p.add_argument('--reason')
+  p.add_argument('--meta', help='a small JSON object (for action=meta)')
   add('react', 'react to a record', token_meta='[handle] record {up,down,clear}')
   add('mark-read', 'remember that you have read a thread', token_meta='[handle] record')
+  p = add('inbox', 'list direct replies to your records')
+  p.add_argument('--unread-only', action='store_true', help='show only unread replies')
+  p.add_argument('--cursor', help='next_cursor from the page before')
+  p.add_argument('--limit', type=int)
+  add('inbox-read', 'mark all unread inbox reply threads as read')
   add('export', 'everything you can read, as one JSON document')
 
 
@@ -2382,6 +2388,11 @@ def record_command(a):
     return client.widget_records('GET', a.message, path, params=dict(comment_limit=a.comment_limit, comment_cursor=a.comment_cursor))
   if a.op == 'export':
     return client.widget_records('GET', a.message, '/export')
+  if a.op == 'inbox':
+    return client.widget_records('GET', a.message, '/inbox',
+                                 params=dict(unread_only=1 if a.unread_only else None, cursor=a.cursor, limit=a.limit))
+  if a.op == 'inbox-read':
+    return client.widget_records('POST', a.message, '/inbox/read', {})
   if a.op == 'remove':
     return client.widget_records('DELETE', a.message, path)
   if a.op == 'mark-read':
@@ -2389,8 +2400,12 @@ def record_command(a):
   if a.op == 'react':
     return client.widget_records('PUT', a.message, path + '/reaction', {'value': {'up': 1, 'down': -1, 'clear': 0}[a.value]})
   if a.op == 'moderate':
-    return client.widget_records('POST', a.message, path + '/moderate',
-                                 {'action': a.action, **({'reason': a.reason} if a.reason is not None else {})})
+    payload = {'action': a.action, **({'reason': a.reason} if a.reason is not None else {})}
+    if a.meta is not None:
+      payload['meta'] = json.loads(a.meta)
+      if not isinstance(payload['meta'], dict):
+        raise ValueError('--meta must be a JSON object')
+    return client.widget_records('POST', a.message, path + '/moderate', payload)
   body = sys.stdin.read() if a.stdin else a.body
   data = {k: v for k, v in (('title', a.title), ('body', body)) if v is not None}
   if a.meta is not None:

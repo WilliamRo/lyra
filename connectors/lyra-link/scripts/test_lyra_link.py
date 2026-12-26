@@ -1416,15 +1416,22 @@ class WidgetCommandTests(Base):
         (['edit', '7', '--title', 'New'], ('PATCH', base + '/7', {'title': 'New'})),
         (['remove', '7'], ('DELETE', base + '/7', None)),
         (['moderate', '7', 'lock', '--reason', 'done'], ('POST', base + '/7/moderate', dict(action='lock', reason='done'))),
+        (['moderate', '7', 'meta', '--meta', '{"tag": "ok"}', '--reason', 'triage'],
+         ('POST', base + '/7/moderate', dict(action='meta', reason='triage', meta={'tag': 'ok'}))),
         (['react', '7', 'up'], ('PUT', base + '/7/reaction', {'value': 1})),
         (['react', '7', 'clear'], ('PUT', base + '/7/reaction', {'value': 0})),
-        (['mark-read', '7'], ('POST', base + '/7/read', {}))):
+        (['mark-read', '7'], ('POST', base + '/7/read', {})),
+        (['inbox'], ('GET', base + '/inbox')),
+        (['inbox', '--unread-only', '--cursor', 'c1', '--limit', '10'],
+         ('GET', base + '/inbox?unread_only=1&cursor=c1&limit=10')),
+        (['inbox-read'], ('POST', base + '/inbox/read', {}))):
       code, calls, kwargs = self.records(flags)
       self.assertEqual((code, calls), (0, [want]), flags)
       if want[0] != 'GET':
         self.assertEqual(kwargs, [{'retries': 0}], flags)
     self.assertEqual(self.records(['create', '--stdin'], 'Line one\nLine two')[1][0][2], {'body': 'Line one\nLine two'})
-    for flags in (['edit', '7'], ['create', '--title', 'T', '--meta', '[1]'], ['create', '--title', 'T', '--meta', 'x']):
+    for flags in (['edit', '7'], ['create', '--title', 'T', '--meta', '[1]'], ['create', '--title', 'T', '--meta', 'x'],
+                  ['moderate', '7', 'meta', '--meta', '[1]']):
       code, calls, _ = self.records(flags)
       self.assertEqual((code, calls), (1, []), flags)
 

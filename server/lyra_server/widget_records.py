@@ -35,6 +35,17 @@ HOURLY = {'record': 5, 'reply': 30, 'reaction': 120, 'edit': 30}
 ACTIONS = ('pin', 'unpin', 'lock', 'unlock', 'remove', 'restore', 'meta')
 COUNTS = ('human_up', 'human_down', 'agent_up', 'agent_down')
 OWN_TOPIC = "substr(COALESCE({0}topic,''),1,1)!='_'"     # a topic such as _settings is the widget's own data
+INBOX_PREVIEW_LIMIT, PARENT_EXCERPT_MAX, BODY_EXCERPT_MAX = 10, 180, 240
+_INBOX_FROM = (
+  'FROM widget_records c '
+  'JOIN widget_records p ON p.id=c.parent_id '
+  'JOIN widget_records t ON t.id=c.root_id '
+  'LEFT JOIN widget_record_reads d ON d.record_id=c.root_id AND d.principal_id=? '
+)
+_INBOX_WHERE = (
+  'c.message_id=? AND c.parent_id IS NOT NULL AND c.gone IS NULL '
+  'AND p.author_id=? AND c.author_id!=? AND t.gone IS NULL AND ' + OWN_TOPIC.format('t.')
+)
 SHA256 = re.compile(r'[0-9a-f]{64}')
 ASCII_LOWER = {n: n + 32 for n in range(ord('A'), ord('Z') + 1)}
 CONTROL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]')
@@ -151,6 +162,12 @@ def _ranks(up, down, created_at):
 def _fold(text):
   """Lower case as SQLite's LOWER() does it: A to Z only. The length never changes, so offsets stay valid."""
   return text.translate(ASCII_LOWER)
+
+
+def _excerpt(text, limit):
+  """A single-line trimmed excerpt, at most `limit` characters."""
+  clean = ' '.join((text or '').split())
+  return clean if len(clean) <= limit else clean[:limit - 1].rstrip() + '\u2026'
 
 
 def _around(text, needle, limit=200):
@@ -339,6 +356,7 @@ class WidgetRecordsMixin:
         out['topics'] = [dict(topic=r['topic'], count=r['n'], last_at=r['last_at']) for r in c.execute(
           'SELECT topic,COUNT(*) AS n,MAX(created_at) AS last_at FROM widget_records WHERE message_id=? AND parent_id IS NULL '
           'AND gone IS NULL AND topic IS NOT NULL AND ' + OWN_TOPIC.format('') + ' GROUP BY topic ORDER BY n DESC,topic LIMIT 100', (mid,))]
+        out['inbox'] = self._inbox_preview(c, s)
 
       def following(n):
         last = others[n - len(pins) - 1] if n > len(pins) else None
@@ -414,6 +432,60 @@ class WidgetRecordsMixin:
       return _page(dict(records_rev=self._records_rev(c, mid)), 'records',
                    [dict(self._record_view(s, r), excerpt=_around(r['body'] if low in _fold(r['body']) else r['title'], q))
                     for r in self._record_rows(c, s, ids[:limit])], len(ids), lambda n: _cursor(['search', ids[n - 1]]))
+
+  @staticmethod
+  def _parent_excerpt(s, row):
+    shown = row['p_gone'] is None or (row['p_gone'] == 'removed' and s.moderator)
+    return _excerpt(row['p_body'] or row['p_title'], PARENT_EXCERPT_MAX) if shown else ''
+
+  def _inbox_preview(self, c, s):
+    me = s.user['id']
+    args = (me, s.mid, me, me)
+    unread_count = c.execute(
+      'SELECT COUNT(*) ' + _INBOX_FROM + 'WHERE ' + _INBOX_WHERE + ' AND c.id>COALESCE(d.last_seen_reply_id,0)', args
+    ).fetchone()[0]
+    if not unread_count:
+      return dict(unread_count=0, items=[])
+    rows = c.execute(
+      'SELECT c.id,c.root_id,c.parent_id,c.body,c.created_at,a.display_name AS a_name,a.handle AS a_handle,a.kind AS a_kind,'
+      't.title AS root_title,p.title AS p_title,p.body AS p_body,p.gone AS p_gone '
+      + _INBOX_FROM + 'JOIN principals a ON a.id=c.author_id '
+      'WHERE ' + _INBOX_WHERE + ' AND c.id>COALESCE(d.last_seen_reply_id,0) '
+      'ORDER BY c.id DESC LIMIT ?', (*args, INBOX_PREVIEW_LIMIT)).fetchall()
+    return dict(unread_count=unread_count, items=[dict(
+      id=r['id'], root_id=r['root_id'], root_title=r['root_title'], parent_id=r['parent_id'],
+      parent_excerpt=self._parent_excerpt(s, r), author_name=r['a_name'], author_handle=r['a_handle'],
+      author_kind=r['a_kind'], body_excerpt=_excerpt(r['body'], BODY_EXCERPT_MAX), created_at=r['created_at'],
+    ) for r in rows])
+
+  def widget_records_inbox(self, actor, mid, *, unread_only=False, cursor=None, limit=25, include_all=False):
+    """Direct replies to the caller's own records in this widget, newest first."""
+    if type(unread_only) is not bool:
+      raise ApiError(422, 'bad_unread_only')
+    _limit(limit, 100)
+    kind = 'inbox_unread' if unread_only else 'inbox'
+    before = _parts(cursor, kind, int)[0] if cursor is not None else 2**62
+    with self.db.read() as c:
+      s = self._records_scope(c, actor, mid, include_all=include_all)
+      me = s.user['id']
+      args = (me, mid, me, me)
+      unread_count = c.execute(
+        'SELECT COUNT(*) ' + _INBOX_FROM + 'WHERE ' + _INBOX_WHERE + ' AND c.id>COALESCE(d.last_seen_reply_id,0)', args
+      ).fetchone()[0]
+      unread_sql = ' AND c.id>COALESCE(d.last_seen_reply_id,0)' if unread_only else ''
+      rows = c.execute(
+        'SELECT c.id,COALESCE(d.last_seen_reply_id,0) AS seen,t.title AS root_title,'
+        'p.title AS p_title,p.body AS p_body,p.gone AS p_gone '
+        + _INBOX_FROM + 'WHERE ' + _INBOX_WHERE + unread_sql + ' AND c.id<? ORDER BY c.id DESC LIMIT ?',
+        (*args, before, limit + 1)).fetchall()
+      meta = {r['id']: r for r in rows[:limit]}
+      views = [dict(self._record_view(s, r), unread=r['id'] > meta[r['id']]['seen'],
+                    root_title=meta[r['id']]['root_title'], parent_excerpt=self._parent_excerpt(s, meta[r['id']]))
+               for r in self._record_rows(c, s, list(meta))]
+      page = _page(dict(records_rev=self._records_rev(c, mid), unread_count=unread_count, has_more=False),
+                   'items', views, len(rows), lambda n: _cursor([kind, rows[n - 1]['id']]))
+      page['has_more'] = page['next_cursor'] is not None
+      return page
 
   def widget_records_export(self, actor, mid, *, include_all=False, limit_bytes=None):
     """Everything the caller may read, as one JSON document. Moderators also get removed text and the change log."""
@@ -675,6 +747,24 @@ class WidgetRecordsMixin:
                 'ON CONFLICT(record_id,principal_id) DO UPDATE SET read_at=excluded.read_at,'
                 'last_seen_reply_id=MAX(last_seen_reply_id,excluded.last_seen_reply_id)', (s.user['id'], root['id'], last, self.now()))
       return self._record_out(c, s, root['id'])
+
+  def widget_records_inbox_read(self, actor, mid):
+    """Mark every thread with unread inbox replies for the caller as read up to its latest live reply."""
+    with self.db.tx() as c:
+      s = self._records_scope(c, actor, mid)
+      self._records_member(s)
+      me = s.user['id']
+      roots = c.execute(
+        'SELECT c.root_id,(SELECT COALESCE(MAX(x.id),0) FROM widget_records x WHERE x.root_id=c.root_id AND x.gone IS NULL) AS last_id '
+        + _INBOX_FROM + 'WHERE ' + _INBOX_WHERE + ' AND c.id>COALESCE(d.last_seen_reply_id,0) GROUP BY c.root_id',
+        (me, mid, me, me)).fetchall()
+      now = self.now()
+      for r in roots:
+        c.execute('INSERT INTO widget_record_reads(principal_id,record_id,last_seen_reply_id,read_at) VALUES(?,?,?,?) '
+                  'ON CONFLICT(record_id,principal_id) DO UPDATE SET read_at=excluded.read_at,'
+                  'last_seen_reply_id=MAX(last_seen_reply_id,excluded.last_seen_reply_id)',
+                  (me, r['root_id'], r['last_id'], now))
+      return dict(marked_threads=len(roots), unread_count=0, records_rev=self._records_rev(c, mid))
 
   # --- deleting the widget itself ---------------------------------------------
 

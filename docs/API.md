@@ -634,9 +634,11 @@ A widget can keep records: a tree of short texts with a topic, small JSON data a
 
 | Method | Path | Result |
 | --- | --- | --- |
-| GET | (none) | One page of top-level records. Query: `topic`, `sort` (`hot` default, `new`, `top`, `best`), `cursor`, `limit` (1 to 100, default 25), `removed=1` (what moderators removed, moderators only). Returns `{records, next_cursor, records_rev, can: {create, moderate}}`; the first page adds `topics: [{topic, count, last_at}]`. |
+| GET | (none) | One page of top-level records. Query: `topic`, `sort` (`hot` default, `new`, `top`, `best`), `cursor`, `limit` (1 to 100, default 25), `removed=1` (what moderators removed, moderators only). Returns `{records, next_cursor, records_rev, can: {create, moderate}}`; the first page (`cursor` omitted, `removed` off) adds `topics: [{topic, count, last_at}]` and `inbox: {unread_count, items}` (up to 10 newest unread direct replies to the caller's records). |
 | GET | `/{id}` | `{record, replies, next_cursor, records_rev}`. Works for a reply too. Query: `comment_limit` (1 to 200, default 100), `comment_cursor`. |
 | GET | `/search` | `q` (1 to 100 characters), `topic`, `cursor`, `limit`. Plain substring search over titles and bodies, replies included, newest first. Each hit adds `excerpt`. |
+| GET | `/inbox` | Direct replies to the caller's own records (excluding self-replies and removed/deleted replies or threads), newest first. Query: `unread_only` (`0`/`1`, default `0`), `cursor`, `limit` (1 to 100, default 25). Returns `{records_rev, unread_count, items, next_cursor, has_more}`; each item is a reply view plus `unread`, `root_title`, and `parent_excerpt` (<= 180 chars). |
+| POST | `/inbox/read` | Marks every thread with unread inbox replies for the caller as read up to its latest live reply. Private, and sends no event. Returns `{marked_threads, unread_count: 0, records_rev}`. |
 | GET | `/export` | One JSON document with everything the caller may read. Moderators also get removed text and `log`. |
 | POST | (none) | `{title, body, topic, meta, client_id}` adds a record; `{parent_id, body, meta, client_id}` adds a reply. 201, or 200 with `duplicate: true` for a repeated `client_id`. |
 | PATCH | `/{id}` | `{title, body, meta}`, author only. |
@@ -645,7 +647,7 @@ A widget can keep records: a tree of short texts with a topic, small JSON data a
 | PUT | `/{id}/reaction` | `{value: 1 \| -1 \| 0}`. Not on your own record. |
 | POST | `/{id}/read` | Marks the thread as read for the caller. Private, and sends no event. |
 
-Every write returns `{record, records_rev}`. MCP has the same operations as one tool, `widget_records` (`op`: `list`, `get`, `search`, `create`, `edit`, `remove`, `moderate`, `react`, `mark_read`, `export`), and the CLI as `lyra_link.py widget-records`.
+Every write returns `{record, records_rev}`. MCP has the same operations as one tool, `widget_records` (`op`: `list`, `get`, `search`, `inbox`, `mark_inbox_read`, `create`, `edit`, `remove`, `moderate`, `react`, `mark_read`, `export`), and the CLI as `lyra_link.py widget-records` (including `inbox` and `inbox-read`).
 
 A record is:
 
