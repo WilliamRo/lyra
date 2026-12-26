@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
@@ -3949,6 +3950,62 @@ class TaskTimelineCLITests(Base):
       self.assertIn(ago, line)
       self.assertNotIn('first failure', line)
     self.assertIn('unknown time', lyra_link.ci_summary({'latest': [{**base, 'id': 2, 'state': 'queued'}], 'runs': []}, now=now))
+
+  def test_ci_summary_surfaces_prior_same_commit_failures_on_green_rerun(self):
+    now = 10_000.0
+    sha = 'a' * 40
+    data = {
+      'latest': [{
+        'id': 12, 'task_id': 508, 'branch': 'train/508-1', 'commit_sha': sha, 'state': 'passed',
+        'counts': {'total': 2, 'passed': 2, 'failed': 0}, 'updated_at': now - 20,
+        'prior_failures': 2,
+        'last_failure': {
+          'id': 11, 'branch': 'tasks/508-boris', 'state': 'failed',
+          'counts': {'total': 2, 'passed': 1, 'failed': 1}, 'updated_at': now - 90,
+        },
+      }],
+      'runs': [{
+        'id': 12, 'task_id': 508, 'branch': 'train/508-1', 'commit_sha': sha, 'state': 'passed',
+        'counts': {'total': 2, 'passed': 2, 'failed': 0}, 'updated_at': now - 20,
+        'checks': [{'name': 'server suite', 'state': 'passed', 'duration_ms': 0,
+                    'excerpt': f'reused from tasks/508-boris @ {sha[:7]} (100 tests)'}],
+      }],
+      'prior_failed_runs': [
+        {
+          'id': 11, 'task_id': 508, 'branch': 'tasks/508-boris', 'commit_sha': sha, 'state': 'failed',
+          'counts': {'total': 2, 'passed': 1, 'failed': 1}, 'updated_at': now - 90,
+          'checks': [{'name': 'server suite', 'state': 'failed', 'excerpt': 'FAIL: test_flaky_race'}],
+        },
+        {
+          'id': 10, 'task_id': 508, 'branch': 'tasks/508-boris', 'commit_sha': sha, 'state': 'error',
+          'counts': {'total': 1, 'passed': 0, 'failed': 1}, 'updated_at': now - 300,
+          'checks': [{'name': 'server suite', 'state': 'error', 'excerpt': 'timed out after 240s'}],
+        },
+      ],
+    }
+    compact = lyra_link.ci_summary(data, now=now, checks=False)
+    self.assertIn('PASSED', compact)
+    self.assertIn('2 prior failures', compact)
+    self.assertIn('prior failure: #11 failed on tasks/508-boris (1/2 passed, 1 failed, 1m ago) - server suite: FAIL: test_flaky_race', compact)
+    self.assertIn('[+1 older on commit]', compact)
+
+    verbose = lyra_link.ci_summary(data, now=now, checks=True)
+    self.assertIn(f'reused from tasks/508-boris @ {sha[:7]} (100 tests)', verbose)
+    self.assertIn('prior failure: #11 failed on tasks/508-boris', verbose)
+    self.assertIn('prior failure: #10 error on tasks/508-boris', verbose)
+    self.assertIn('timed out after 240s', verbose)
+
+  def test_ci_summary_keeps_the_failures_of_two_projects_apart(self):
+    now = 10_000.0
+
+    def run(rid, project, state):
+      return {'id': rid, 'project_id': project, 'task_id': None, 'branch': 'main', 'commit_sha': 'a' * 40, 'state': state,
+              'updated_at': now - 100 + rid, 'checks': [{'name': 'server suite', 'state': state}]}
+
+    runs = [run(6, 1, 'passed'), run(5, 2, 'passed'), run(4, 1, 'failed'), run(3, 2, 'failed'), run(2, 1, 'error'), run(1, 2, 'error')]
+    latest = [{**runs[0], 'prior_failures': 2, 'last_failure': runs[2]}, {**runs[1], 'prior_failures': 2, 'last_failure': runs[3]}]
+    text = lyra_link.ci_summary({'latest': latest, 'runs': runs}, now=now, checks=True)
+    self.assertEqual(re.findall(r'prior failure: #(\d)', text), ['4', '2', '3', '1'])
 
   def test_timeline_correction_guards_and_optional_reversal_evidence(self):
     from lyralib.client import Client

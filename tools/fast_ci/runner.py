@@ -87,10 +87,29 @@ class Executor:
         self.git.checkout(wt, job.branch, pins.commit)
         sandbox = Sandbox(self.cfg, run_dir, self.isolate)
         ctx = RunContext(self.cfg, self.git, sandbox, self.scrubber, self.install, wt, pins, base, changed, cancel, deadline)
+        checks_obj = checks_mod.Checks(ctx)
+        plan = checks_obj.plan()
+        has_reusable = any(name in checks_mod.REUSABLE_SUITES for name, _ in plan)
+        lookup_cache = getattr(hooks, 'lookup_cache', None)
+        cached_suites = lookup_cache(pins) if (has_reusable and callable(lookup_cache)) else None
+        reused_sources = {}
         numbers = {}
-        for name, fn in checks_mod.Checks(ctx).plan():
+        for name, fn in plan:
           if cancel.is_set():
             break
+          if cached_suites and name in checks_mod.REUSABLE_SUITES and name in cached_suites:
+            src = cached_suites[name]
+            # Never reuse a server suite that excluded test_js_modules unless static js suite is also verified or active.
+            unsafe_server = (name == 'server suite' and 'static' not in checks_obj.suites
+                             and src.get('excluded_static') and 'static js suite' not in cached_suites)
+            if not unsafe_server:
+              note = f"reused from {src['branch']} @ {src['commit'][:7]}"
+              if src.get('summary'):
+                note += f" ({src['summary']})"
+              done.append({'name': name, 'state': 'passed', 'duration_ms': 0, 'excerpt': note})
+              reused_sources[name] = src
+              hooks.update('running', done, numbers)
+              continue
           if ctx.remaining() <= 1:
             done.append({'name': name, 'state': 'error', 'excerpt': 'not run: the run time limit was reached'})
             continue
@@ -107,6 +126,10 @@ class Executor:
           hooks.update('running', done, numbers)
         state = 'cancelled' if cancel.is_set() else summarize(done)
         hooks.update(state, done, numbers)
+        if state == 'passed' and not cancel.is_set():
+          record_cache = getattr(hooks, 'record_cache', None)
+          if callable(record_cache):
+            record_cache(pins, state, done, reused_sources=reused_sources, suites=checks_obj.suites)
       except Exception as exc:                                         # noqa: BLE001 - the run must still be closed
         done.append({'name': 'runner', 'state': 'error',
                      'excerpt': self.scrubber.scrub(f'{type(exc).__name__}: {exc}', worktree=run_dir / 'wt')})

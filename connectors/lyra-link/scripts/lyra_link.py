@@ -542,11 +542,75 @@ def _ago(ts, now):
   return f'{secs // 3600}h ago' if secs < 172800 else f'{secs // 86400}d ago'
 
 
+def _format_prior_failure_line(item, full, now, *, extra_older=0):
+  rid = item.get('id')
+  state = item.get('state') or 'failed'
+  branch = item.get('branch') or '?'
+  counts = item.get('counts') or {}
+  ago = _ago(item.get('updated_at') or item.get('finished_at'), now)
+  parts = []
+  if counts.get('total'):
+    parts.append(f"{counts.get('passed', 0)}/{counts['total']} passed")
+    if counts.get('failed'):
+      parts.append(f"{counts['failed']} failed")
+  parts.append(ago)
+  line = f"    prior failure: #{rid} {state} on {branch} ({', '.join(parts)})"
+  bad = next((c for c in (full or {}).get('checks') or [] if isinstance(c, dict) and c.get('state') in ('failed', 'error')), None)
+  if bad:
+    first = (bad.get('excerpt') or '').strip().splitlines()[:1]
+    line += f" - {bad.get('name')}" + (f": {first[0][:140]}" if first else '')
+  if extra_older > 0:
+    line += f"  [+{extra_older} older on commit]"
+  return line
+
+
+def _prior_failure_lines(run, last_failure, prior_n, runs_by_id, now, *, all_priors=False):
+  lf_id = last_failure.get('id')
+  extra_older = max(0, prior_n - 1) if not all_priors else 0
+  lines = [_format_prior_failure_line(last_failure, runs_by_id.get(lf_id), now, extra_older=extra_older)]
+  if not all_priors or prior_n <= 1:
+    return lines
+  target_id = run.get('id')
+  target_sha = run.get('commit_sha')
+  target_task = run.get('task_id')
+  target_branch = run.get('branch')
+  target_ts = run.get('updated_at') or 0
+  older = []
+  for item in runs_by_id.values():
+    iid = item.get('id')
+    if iid is None or iid == lf_id:
+      continue
+    if target_id is not None and (item.get('updated_at') or 0, iid) >= (target_ts, target_id):
+      continue
+    if item.get('commit_sha') != target_sha:
+      continue
+    if target_task is not None:
+      if item.get('task_id') != target_task:
+        continue
+    elif item.get('task_id') is not None or (item.get('project_id'), item.get('branch')) != (run.get('project_id'), target_branch):
+      continue
+    if item.get('state') not in ('failed', 'error', 'timed_out', 'queued', 'running'):
+      continue
+    if item.get('state') in ('queued', 'running'):
+      ts = item.get('updated_at')
+      if not isinstance(ts, (int, float)) or ts >= now - 600:
+        continue
+      item = {**item, 'state': 'timed_out'}
+    older.append(item)
+  older.sort(key=lambda x: (x.get('updated_at') or 0, x.get('id') or 0), reverse=True)
+  for item in older[:4]:
+    lines.append(_format_prior_failure_line(item, item, now))
+  return lines
+
+
 def ci_summary(data, now=None, *, checks=False):
-  """A short human reading of GET /api/v1/ci/runs: one line per branch, then the first failure of a red run."""
+  """A short human reading of GET /api/v1/ci/runs: one line per branch, plus current or prior same-commit failures."""
   now = time.time() if now is None else now
   latest = (data or {}).get('latest') or []
-  runs = {r.get('id'): r for r in (data or {}).get('runs') or []}
+  runs = {}
+  for item in list((data or {}).get('runs') or []) + list((data or {}).get('prior_failed_runs') or []):
+    if isinstance(item, dict) and item.get('id') is not None and item['id'] not in runs:
+      runs[item['id']] = item
   if not latest:
     return 'No CI runs.'
   lines = []
@@ -570,6 +634,9 @@ def ci_summary(data, now=None, *, checks=False):
       extras.append(f"audit findings {r['audit_findings']}")
     if r.get('tier0_eligible') is not None:
       extras.append('Tier 0 eligible' if r['tier0_eligible'] else 'not Tier 0')
+    prior_n = r.get('prior_failures')
+    if type(prior_n) is int and prior_n > 0:
+      extras.append(f"{prior_n} prior failure{'s' if prior_n != 1 else ''}")
     line += f"  [{', '.join(extras)}]" if extras else ''
     lines.append(f"{line}  ({_ago(r.get('updated_at'), now)})")
     if checks:
@@ -587,6 +654,9 @@ def ci_summary(data, now=None, *, checks=False):
     if bad:
       first = (bad.get('excerpt') or '').strip().splitlines()[:1]
       lines.append(f"    first failure: {bad.get('name')}" + (f" - {first[0][:160]}" if first else ''))
+    lf = r.get('last_failure') if isinstance(r.get('last_failure'), dict) else None
+    if type(prior_n) is int and prior_n > 0 and lf is not None:
+      lines.extend(_prior_failure_lines(r, lf, prior_n, runs, now, all_priors=checks))
   return '\n'.join(lines)
 
 

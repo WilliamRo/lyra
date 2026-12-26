@@ -22,6 +22,7 @@ DEFAULTS = {
   'known_flaky': [],                      # test ids retried once when they are the only failures of a shard
   'seed_on_first_start': True,            # a first start records today's branch tips instead of running them all
   'max_queue': 50,
+  'passed_cache_limit': 64,               # passed suites kept per (tree, main) for reuse, least recently used out first; 0 = off
   'fetch_timeout_sec': 600,               # one git fetch from the remote; a cold first fetch of a large history is slow
   'ls_remote_timeout_sec': 120,
   'seed_cache_from_install': True,        # fill a brand new cache from the pinned install's history, when it is a full clone
@@ -67,8 +68,8 @@ def validate(raw):
   if not str(cfg['git_url']).startswith(('/', 'file:')):
     cfg['git_url'] = _url('git_url', cfg['git_url'], allow_plain_loopback=False)
   for key, low, high in (('poll_interval_sec', 5, 3600), ('step_timeout_sec', 10, 3600), ('run_timeout_sec', 30, 7200),
-                         ('cold_gzip_budget', 1, 10 ** 9), ('max_queue', 1, 1000), ('fetch_timeout_sec', 30, 7200),
-                         ('ls_remote_timeout_sec', 10, 600)):
+                         ('cold_gzip_budget', 1, 10 ** 9), ('max_queue', 1, 1000), ('passed_cache_limit', 0, 1000),
+                         ('fetch_timeout_sec', 30, 7200), ('ls_remote_timeout_sec', 10, 600)):
     if type(cfg[key]) is not int or not low <= cfg[key] <= high:
       raise ConfigError(f'{key} must be an integer from {low} to {high}')
   if cfg['step_timeout_sec'] > cfg['run_timeout_sec']:

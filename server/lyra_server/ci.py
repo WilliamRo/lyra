@@ -487,8 +487,8 @@ class CiMixin:
         args.extend(sorted(visible))
       clause = (' WHERE ' + ' AND '.join(where)) if where else ''
       latest = c.execute(
-        f'SELECT r.* FROM ci_runs r WHERE r.id IN (SELECT MAX(id) FROM (SELECT id, branch, updated_at FROM ci_runs{clause}) x '
-        'GROUP BY branch) ORDER BY r.updated_at DESC, r.id DESC LIMIT ?', (*args, HISTORY_MAX)).fetchall()
+        f'SELECT r.* FROM ci_runs r WHERE r.id IN (SELECT MAX(id) FROM (SELECT id, project_id, branch FROM ci_runs{clause}) x '
+        'GROUP BY project_id, branch) ORDER BY r.updated_at DESC, r.id DESC LIMIT ?', (*args, HISTORY_MAX)).fetchall()
       runs = c.execute(f'SELECT * FROM ci_runs{clause} ORDER BY updated_at DESC, id DESC LIMIT ?', (*args, limit)).fetchall()
       prior_meta, prior_rows, _ = _query_prior_failures(
         c, latest, now=self.now(), detail_limit=PRIOR_DETAIL_PER_RUN, branch_filter=branch)

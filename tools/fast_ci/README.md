@@ -13,7 +13,8 @@ keep them out of the repository.
 - Every 20 s it runs `git ls-remote` for `main`, `tasks/*` and `train/*` and ignores every other ref.
 - A changed branch is queued; only the newest commit of a branch ever runs. If a newer commit arrives while an older run is
   still going, the old run's process tree is killed and reported as `cancelled` ("superseded by ..."); the newest commit
-  then runs. One run at a time, oldest change first.
+  then runs. One run at a time: `main` and `train/*` first, then the others, the oldest change first in each group. A
+  running check is never stopped for another branch. Over `max_queue`, the oldest waiting `tasks/*` branch is dropped first.
 - A run fetches the branch and `main` into a private bare cache, makes a separate checkout of the commit in a throwaway
   directory, and runs the checks below. The result is posted as it goes (queued, running, then passed, failed, error or
   cancelled) with the pins (branch, commit, tree, base main), every check, and a few numbers.
@@ -47,6 +48,13 @@ By changed path (a docs-only change runs none of these):
 | `connectors/legatus/` | `legatus syntax` (Python 3.9 grammar) and `legatus suite`, split over `shards.legatus` processes; a failure confined to tests named in `known_flaky` is retried once and shown as `flaky` |
 | `connectors/lyra-link/` | `lyra-link suite` |
 | `tools/fast_ci/` | `fast ci suite` |
+
+A suite that already passed is not run again for another push with the same files (tree) on the same `main`, for example a
+`train/*` branch at the tested commit of its `tasks/*` branch. The check then reads `reused from <branch> @ <commit> (...)`,
+names the run that really executed it, and takes 0 ms. The checks that run on every push are never reused. Only a clean pass
+of a passed run counts, not `flaky`, and any new commit on `main` makes every suite run again. The last 64 results
+(`passed_cache_limit`) are kept in the state file, also over a restart and an upgrade of the runner. After changing the
+runner, `python` or the sandbox, start once with `"passed_cache_limit": 0`: that forgets them, and 0 also turns reuse off.
 
 The 270-test Chrome suite stays a release gate and is not part of fast CI.
 

@@ -13,11 +13,63 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
+from .checks import REUSABLE_SUITES
 from .gitcache import GitError
+from .refs import SHA_RE
 from .sandbox import remove_tree
 
 UNREPORTED_LIMIT = 20
 UNREPORTED_MAX_AGE = 24 * 3600
+PASSED_CACHE_LIMIT = 64
+
+
+def branch_priority(branch):
+  """Release trains and main run ahead of task branches; FIFO is preserved within each class."""
+  return 0 if (branch == 'main' or branch.startswith('train/')) else 1
+
+
+def _first_line(text, limit=120):
+  line = (str(text or '').strip().splitlines()[:1] or [''])[0].strip()
+  return line if len(line) <= limit else line[:limit - 1].rstrip() + '…'
+
+
+def _clean_passed_cache(raw, limit=PASSED_CACHE_LIMIT):
+  """Keep only well-formed persisted cache entries, preserving oldest-to-newest LRU order."""
+  if not isinstance(raw, list):
+    return []
+  out = []
+  seen = set()
+  for item in raw:
+    if not isinstance(item, dict):
+      continue
+    tree, base = item.get('tree_sha'), item.get('base_main_sha')
+    suites = item.get('suites')
+    if (not isinstance(tree, str) or not SHA_RE.fullmatch(tree)
+        or not isinstance(base, str) or not SHA_RE.fullmatch(base)
+        or not isinstance(suites, dict)):
+      continue
+    clean_suites = {}
+    for name, meta in suites.items():
+      if name not in REUSABLE_SUITES or not isinstance(meta, dict):
+        continue
+      br, sha = meta.get('branch'), meta.get('commit')
+      if not isinstance(br, str) or not br or not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+        continue
+      entry = {'branch': br, 'commit': sha}
+      summary = meta.get('summary')
+      if isinstance(summary, str) and summary:
+        entry['summary'] = _first_line(summary)
+      if meta.get('excluded_static') is True:
+        entry['excluded_static'] = True
+      clean_suites[name] = entry
+    if not clean_suites:
+      continue
+    key = (tree, base)
+    if key in seen:
+      out = [e for e in out if (e['tree_sha'], e['base_main_sha']) != key]
+    seen.add(key)
+    out.append({'tree_sha': tree, 'base_main_sha': base, 'at': item.get('at', 0), 'suites': clean_suites})
+  return out[-limit:] if limit else []
 
 
 class Job:
@@ -31,15 +83,22 @@ class Job:
 class State:
   """The persisted part, written atomically after every change."""
 
-  def __init__(self, path):
+  def __init__(self, path, cache_limit=PASSED_CACHE_LIMIT):
     self.path = Path(path)
-    self.data = {'seen': {}, 'active': None, 'unreported': [], 'seeded': False}
+    self.dirty = False
+    self.data = {'seen': {}, 'active': None, 'unreported': [], 'seeded': False, 'passed_cache': []}
+    loaded = None
     try:
-      loaded = json.loads(self.path.read_text(encoding='utf-8'))
-      if isinstance(loaded, dict):
-        self.data.update({k: loaded[k] for k in self.data if k in loaded})
+      raw = json.loads(self.path.read_text(encoding='utf-8'))
+      if isinstance(raw, dict):
+        loaded = raw
+        self.data.update({k: raw[k] for k in self.data if k in raw})
     except (OSError, ValueError):
       pass
+    cleaned = _clean_passed_cache(self.data.get('passed_cache'), cache_limit)
+    self.data['passed_cache'] = cleaned
+    if loaded is not None and 'passed_cache' in loaded and loaded['passed_cache'] != cleaned:
+      self.dirty = True
 
   def save(self):
     tmp = self.path.with_suffix('.tmp')
@@ -48,6 +107,7 @@ class State:
       handle.flush()
       os.fsync(handle.fileno())
     os.replace(tmp, self.path)
+    self.dirty = False
 
   def __getitem__(self, key):
     return self.data[key]
@@ -60,7 +120,8 @@ class Service:
   def __init__(self, cfg, git, reporter, executor, state_dir, log=print, clock=time.time):
     self.cfg, self.git, self.reporter, self.executor = cfg, git, reporter, executor
     self.state_dir, self.log, self.clock = Path(state_dir), log, clock
-    self.state = State(self.state_dir / 'state.json')
+    self.cache_limit = cfg.get('passed_cache_limit', PASSED_CACHE_LIMIT)     # 0: every suite always runs
+    self.state = State(self.state_dir / 'state.json', self.cache_limit)
     self.queue = OrderedDict()                 # branch -> sha, oldest change first
     self.active = None                         # the Job being run
     self.lock = threading.Lock()
@@ -88,24 +149,88 @@ class Service:
     return None, {}
 
   def remember_unreported(self, payload):
-    items = [p for p in self.state['unreported'] if p.get('run_id') != payload.get('run_id')]
-    items.append({'at': self.clock(), **payload})
-    self.state['unreported'] = items[-UNREPORTED_LIMIT:]
-    self.state.save()
+    with self.lock:
+      items = [p for p in self.state['unreported'] if p.get('run_id') != payload.get('run_id')]
+      items.append({'at': self.clock(), **payload})
+      self.state['unreported'] = items[-UNREPORTED_LIMIT:]
+      self.state.save()
 
   def flush_unreported(self):
-    keep = []
-    for item in self.state['unreported']:
+    with self.lock:
+      items = list(self.state['unreported'])
+    done = []
+    for item in items:                          # sent without the lock: the worker may add another report meanwhile
       if self.clock() - item.get('at', 0) > UNREPORTED_MAX_AGE:
+        done.append(item)
         continue
       payload = {k: v for k, v in item.items() if k != 'at'}
       status, _ = self.send(payload, attempts=1)
-      if status is None:
-        keep.append(item)
-      elif status >= 400 and status not in (404, 409, 401, 403, 422):
-        keep.append(item)
-    if keep != self.state['unreported']:
-      self.state['unreported'] = keep
+      if status is not None and (status < 400 or status in (404, 409, 401, 403, 422)):
+        done.append(item)
+    if done:
+      with self.lock:
+        self.state['unreported'] = [p for p in self.state['unreported'] if p not in done]
+        self.state.save()
+
+  # --- passed heavy-suite cache (bounded LRU keyed by (tree_sha, base_main_sha)) --------------------------------
+
+  def lookup_passed_cache(self, tree_sha, base_main_sha):
+    """Return cached passed suite metadata for (tree_sha, base_main_sha), bumping LRU recency on hit."""
+    if not (isinstance(tree_sha, str) and SHA_RE.fullmatch(tree_sha)
+            and isinstance(base_main_sha, str) and SHA_RE.fullmatch(base_main_sha)):
+      return None
+    with self.lock:
+      entries = self.state['passed_cache']
+      for idx, entry in enumerate(entries):
+        if entry.get('tree_sha') == tree_sha and entry.get('base_main_sha') == base_main_sha:
+          hit = entries.pop(idx)
+          hit['at'] = self.clock()
+          entries.append(hit)
+          self.state.save()
+          return {name: dict(meta) for name, meta in hit.get('suites', {}).items()}
+    return None
+
+  def record_passed_cache(self, pins, state, checks, reused_sources=None, suites=None):
+    """Persist passed reusable heavy-suite results for (tree_sha, base_main_sha). Never caches failed/cancelled runs."""
+    if state != 'passed' or not self.cache_limit:
+      return
+    tree_sha, base_main_sha = getattr(pins, 'tree', None), getattr(pins, 'base_main_sha', None)
+    if not (isinstance(tree_sha, str) and SHA_RE.fullmatch(tree_sha)
+            and isinstance(base_main_sha, str) and SHA_RE.fullmatch(base_main_sha)):
+      return
+    reused_sources = reused_sources or {}
+    suites_set = set(suites or ())
+    fresh = {}
+    for check in checks or ():
+      if not isinstance(check, dict):
+        continue
+      name = check.get('name')
+      if name not in REUSABLE_SUITES or check.get('state') != 'passed':
+        continue
+      if name in reused_sources:
+        fresh[name] = dict(reused_sources[name])
+      else:
+        meta = {'branch': pins.branch, 'commit': pins.commit}
+        summary = _first_line(check.get('excerpt', ''))
+        if summary:
+          meta['summary'] = summary
+        if name == 'server suite' and 'static' in suites_set:
+          meta['excluded_static'] = True
+        fresh[name] = meta
+    if not fresh:
+      return
+    with self.lock:
+      entries = self.state['passed_cache']
+      merged = {}
+      for idx, entry in enumerate(entries):
+        if entry.get('tree_sha') == tree_sha and entry.get('base_main_sha') == base_main_sha:
+          merged.update({k: dict(v) for k, v in entry.get('suites', {}).items()})
+          entries.pop(idx)
+          break
+      merged.update(fresh)
+      entries.append({'tree_sha': tree_sha, 'base_main_sha': base_main_sha, 'at': self.clock(), 'suites': merged})
+      if len(entries) > self.cache_limit:
+        del entries[:-self.cache_limit]
       self.state.save()
 
   # --- the run hooks --------------------------------------------------------------------------------------------
@@ -121,9 +246,10 @@ class Service:
         raise GitError(f'cannot register the run with Lyra (status {status})')
       self.run_id = body['run']['id']
       self.job.commit = pins.commit
-      s.state['active'] = {'branch': pins.branch, 'commit': pins.commit, 'run_id': self.run_id,
-                           'started_at': s.clock(), 'run_dir': str(run_dir)}
-      s.state.save()
+      with s.lock:
+        s.state['active'] = {'branch': pins.branch, 'commit': pins.commit, 'run_id': self.run_id,
+                             'started_at': s.clock(), 'run_dir': str(run_dir)}
+        s.state.save()
       return self.run_id
 
     def update(self, state, checks, numbers):
@@ -135,6 +261,20 @@ class Service:
       status, _ = s.send(payload, attempts=3 if state not in ('running',) else 1)
       if status is None and state in ('passed', 'failed', 'error', 'cancelled'):
         s.remember_unreported(payload)
+
+    # The cache only saves time: when it cannot be read or written, the suites run and the run keeps its result.
+    def lookup_cache(self, pins):
+      try:
+        return self.s.lookup_passed_cache(pins.tree, pins.base_main_sha)
+      except Exception as exc:                         # noqa: BLE001
+        self.s.log(f'suite cache not read: {type(exc).__name__}')
+        return None
+
+    def record_cache(self, pins, state, checks, reused_sources=None, suites=None):
+      try:
+        self.s.record_passed_cache(pins, state, checks, reused_sources=reused_sources, suites=suites)
+      except Exception as exc:                         # noqa: BLE001
+        self.s.log(f'suite cache not written: {type(exc).__name__}')
 
   # --- recovery --------------------------------------------------------------------------------------------------
 
@@ -159,8 +299,12 @@ class Service:
         if status is None:
           self.remember_unreported({'run_id': active['run_id'], 'state': 'error', 'checks': [
             {'name': 'runner', 'state': 'error', 'excerpt': 'interrupted by a host or service restart'}]})
-      self.state['active'] = None                                       # its tip stays unseen, so it runs again
-      self.state.save()
+      with self.lock:
+        self.state['active'] = None                                     # its tip stays unseen, so it runs again
+        self.state.save()
+    elif self.state.dirty:
+      with self.lock:
+        self.state.save()
     self.flush_unreported()
 
   # --- polling ---------------------------------------------------------------------------------------------------
@@ -187,7 +331,8 @@ class Service:
           self.queue.pop(branch, None)
           self.queue[branch] = sha
       while len(self.queue) > self.cfg['max_queue']:
-        self.queue.popitem(last=False)
+        victim = max(self.queue, key=branch_priority)
+        del self.queue[victim]
       act = self.active
       if act and not act.cancel.is_set():
         new = tips.get(act.branch)
@@ -205,7 +350,8 @@ class Service:
     with self.lock:
       if not self.queue:
         return None
-      branch, sha = self.queue.popitem(last=False)
+      branch = min(self.queue, key=branch_priority)
+      sha = self.queue.pop(branch)
       return Job(branch, sha)
 
   def process_next(self):

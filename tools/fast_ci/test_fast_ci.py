@@ -23,7 +23,7 @@ from fast_ci.gitcache import GitCache, GitError  # noqa: E402
 from fast_ci.runner import Executor, summarize  # noqa: E402
 from fast_ci.scrub import Scrubber, clip_bytes  # noqa: E402
 if os.name == 'posix':  # The service takes a POSIX file lock. Timing and reporting tests also run on Windows.
-  from fast_ci.service import Job, Service  # noqa: E402
+  from fast_ci.service import Job, Service, branch_priority  # noqa: E402
 
 requires_posix = unittest.skipUnless(os.name == 'posix', 'requires POSIX service, process or filesystem semantics')
 
@@ -1931,6 +1931,353 @@ class RealSandboxTests(unittest.TestCase):
       self.assertEqual(out.get(label), 'BLOCKED', res.output)
     self.assertEqual(out.get('own'), 'ALLOWED', 'its own checkout stays writable')
     self.assertEqual((self.state / 'gitconfig').read_text(), '[core]\n')
+
+
+@requires_posix
+class ServicePriorityQueueTests(ServiceBase):
+  def test_train_and_main_run_ahead_of_tasks_with_fifo_within_each_class(self):
+    s = self.service()
+    self.git.tips = {
+      'tasks/10-a': SHA_A,
+      'tasks/11-b': SHA_B,
+      'train/10-1': SHA_C,
+      'tasks/12-c': SHA_A,
+      'main': SHA_B,
+      'train/11-1': SHA_A,
+    }
+    s.poll()
+    while s.process_next():
+      pass
+    self.assertEqual(
+      [b for b, _, _ in s.executor.ran],
+      ['train/10-1', 'main', 'train/11-1', 'tasks/10-a', 'tasks/11-b', 'tasks/12-c'],
+    )
+    self.assertEqual(branch_priority('main'), 0)
+    self.assertEqual(branch_priority('train/508-1'), 0)
+    self.assertEqual(branch_priority('tasks/508-boris'), 1)
+
+  def test_max_queue_evicts_oldest_task_before_dropping_train_or_main(self):
+    self.cfg['max_queue'] = 3
+    s = self.service()
+    self.git.tips = {
+      'train/1-1': SHA_A,
+      'tasks/2-a': SHA_A,
+      'tasks/3-b': SHA_A,
+      'main': SHA_B,
+      'tasks/4-c': SHA_C,
+    }
+    s.poll()
+    self.assertEqual(set(s.queue), {'train/1-1', 'main', 'tasks/4-c'})
+    while s.process_next():
+      pass
+    self.assertEqual([b for b, _, _ in s.executor.ran], ['train/1-1', 'main', 'tasks/4-c'])
+
+  def test_queuing_tasks_or_other_train_never_cancels_running_train_job(self):
+    hold = threading.Event()
+    s = self.service(FakeExecutor(hold=hold))
+    self.git.tips = {'train/508-1': SHA_A}
+    s.poll()
+    worker = threading.Thread(target=s.process_next)
+    worker.start()
+    deadline = time.time() + 5
+    while s.active is None and time.time() < deadline:
+      time.sleep(0.01)
+    self.git.tips['tasks/509-x'] = SHA_B
+    self.git.tips['train/509-1'] = SHA_C
+    s.poll()
+    self.assertFalse(s.active.cancel.is_set(), 'other branches must not preempt an active train run')
+    hold.set()
+    worker.join(5)
+    s.executor.hold = None
+    while s.process_next():
+      pass
+    self.assertEqual(
+      [(b, st) for b, _, st in s.executor.ran],
+      [('train/508-1', 'passed'), ('train/509-1', 'passed'), ('tasks/509-x', 'passed')],
+    )
+
+  def test_passed_cache_lru_bound_touch_and_reload_validation(self):
+    self.cfg['passed_cache_limit'] = 2
+    s = self.service()
+    m1 = '1' * 40
+    t1, t2, t3 = 'a' * 40, 'b' * 40, 'c' * 40
+    ok_check = [{'name': 'server suite', 'state': 'passed', 'excerpt': '42 tests in 2 shards\nshard 0: 1.0s'}]
+
+    def pins(branch, commit, tree, base):
+      return type('P', (), {'branch': branch, 'commit': commit, 'tree': tree, 'base_main_sha': base})()
+
+    s.record_passed_cache(pins('tasks/1-a', SHA_A, t1, m1), 'passed', ok_check)
+    s.record_passed_cache(pins('tasks/2-b', SHA_B, t2, m1), 'passed', ok_check)
+    # Never cache failed/cancelled/flaky runs.
+    s.record_passed_cache(pins('tasks/3-fail', SHA_C, t3, m1), 'failed', ok_check)
+    s.record_passed_cache(pins('tasks/3-can', SHA_C, t3, m1), 'cancelled', ok_check)
+    s.record_passed_cache(pins('tasks/3-flaky', SHA_C, t3, m1), 'passed',
+                          [{'name': 'server suite', 'state': 'flaky', 'excerpt': 'passed on second try'}])
+    self.assertIsNone(s.lookup_passed_cache(t3, m1))
+    # Touch t1 so t2 becomes the LRU victim when t3 is added.
+    hit1 = s.lookup_passed_cache(t1, m1)
+    self.assertIsNotNone(hit1)
+    self.assertEqual(hit1['server suite']['summary'], '42 tests in 2 shards')
+    s.record_passed_cache(pins('tasks/3-ok', SHA_C, t3, m1), 'passed', ok_check)
+    self.assertIsNone(s.lookup_passed_cache(t2, m1), 'LRU entry t2 must be evicted')
+    self.assertIsNotNone(s.lookup_passed_cache(t1, m1), 'recently used t1 must survive')
+    self.assertIsNotNone(s.lookup_passed_cache(t3, m1), 'newest t3 must be present')
+    # Persisted state reloads cleanly across restart.
+    s2 = self.service()
+    self.assertIsNotNone(s2.lookup_passed_cache(t1, m1))
+    self.assertIsNone(s2.lookup_passed_cache(t1, '2' * 40), 'different base_main_sha must miss')
+
+  @staticmethod
+  def _pins(n, tree=None):
+    return type('P', (), {'branch': f'tasks/{n}-a', 'commit': f'{n:040x}', 'tree': tree or f'{n:040x}', 'base_main_sha': '1' * 40})()
+
+  def test_a_long_cache_survives_a_restart_and_limit_0_turns_reuse_off(self):
+    ok = [{'name': 'server suite', 'state': 'passed', 'excerpt': '1 tests'}]
+    self.cfg['passed_cache_limit'] = 70
+    s = self.service()
+    for n in range(1, 73):
+      s.record_passed_cache(self._pins(n), 'passed', ok)
+    self.assertEqual([e['tree_sha'] for e in self.service().state['passed_cache']], [f'{n:040x}' for n in range(3, 73)])
+    self.cfg['passed_cache_limit'] = 0
+    config.validate(self.cfg)
+    s0 = self.service()
+    self.assertTrue(s0.state.dirty)
+    s0.startup()
+    self.assertFalse(s0.state.dirty)
+    s0.record_passed_cache(self._pins(5), 'passed', ok)
+    self.assertIsNone(s0.lookup_passed_cache(f'{5:040x}', '1' * 40))
+    self.assertEqual(s0.state['passed_cache'], [])
+    self.assertEqual(json.loads((self.tmp / 'state.json').read_text(encoding='utf-8'))['passed_cache'], [])
+    s0.close()
+    # Restarting later with limit=64 must NOT resurrect pre-disable entries from state.json.
+    self.cfg['passed_cache_limit'] = 64
+    s64 = self.service()
+    self.assertFalse(s64.state.dirty)
+    self.assertEqual(s64.state['passed_cache'], [])
+    self.assertIsNone(s64.lookup_passed_cache(f'{5:040x}', '1' * 40))
+    self.assertEqual(json.loads((self.tmp / 'state.json').read_text(encoding='utf-8'))['passed_cache'], [])
+
+  def test_a_server_suite_remembers_over_a_restart_that_it_left_the_static_tests_out(self):
+    s = self.service()
+    both = [{'name': 'server suite', 'state': 'passed'}, {'name': 'static js suite', 'state': 'flaky'}]
+    s.record_passed_cache(self._pins(1), 'passed', both, suites={'server', 'static'})
+    s.record_passed_cache(self._pins(2), 'passed', both[:1], suites={'server'})
+    for svc in (s, self.service()):
+      self.assertIs(svc.lookup_passed_cache(f'{1:040x}', '1' * 40)['server suite'].get('excluded_static'), True)
+      self.assertNotIn('excluded_static', svc.lookup_passed_cache(f'{2:040x}', '1' * 40)['server suite'])
+
+  def test_every_save_holds_the_lock_and_a_report_added_during_a_flush_is_kept(self):
+    self.git.tips = {'train/1-1': SHA_A}
+    s = self.service()
+    free, save = [], s.state.save
+    s.state.save = lambda: (free.append(1) if not s.lock.locked() else None, save())
+    s.poll()
+    s.process_next()
+    s.record_passed_cache(self._pins(1), 'passed', [{'name': 'server suite', 'state': 'passed'}])
+    s.lookup_passed_cache(f'{1:040x}', '1' * 40)
+    s.remember_unreported({'run_id': 1, 'state': 'passed'})
+    post = self.reporter.post
+
+    def report(payload):                          # the worker finishes a run while an older report is on its way
+      s.remember_unreported({'run_id': 2, 'state': 'failed'})
+      return post(payload)
+
+    self.reporter.post = report
+    s.flush_unreported()
+    self.assertEqual([p['run_id'] for p in s.state['unreported']], [2])
+    self.assertEqual(free, [])
+
+
+@requires_posix
+class TreeReuseTests(RemoteBase):
+  def _push_ref(self, ref_name, commit_sha):
+    git(self.seed, 'push', '-q', '--force', 'origin', f'{commit_sha}:refs/heads/{ref_name}')
+
+  def _run_queue(self, svc=None):
+    svc = svc or self.service
+    svc.poll()
+    while svc.process_next():
+      pass
+
+  def _finals_for(self, branch):
+    run_ids = [i + 1 for i, p in enumerate(p for p in self.reporter.posts if 'run_id' not in p)
+               if p.get('branch') == branch]
+    return [p for p in self.reporter.posts
+            if p.get('run_id') in run_ids and p.get('state') in ('passed', 'failed', 'error', 'cancelled')]
+
+  def test_same_tree_and_base_reuses_heavy_suite_keeps_quick_checks_and_persists_across_restart(self):
+    self.service.startup()
+    self.addCleanup(self.service.close)
+    marker = self.tmp / 'scripts-ran.count'
+    test_src = (
+      'import pathlib, unittest\n'
+      f'P = pathlib.Path({str(marker)!r})\n'
+      'class T(unittest.TestCase):\n'
+      '  def test_count(self):\n'
+      '    P.write_text(str(int(P.read_text()) + 1 if P.exists() else 1))\n'
+    )
+    sha = self.branch('tasks/508-a', {'scripts/test_count.py': test_src})
+    self._run_queue()
+    self.assertEqual(marker.read_text(), '1')
+    f1 = self._finals_for('tasks/508-a')[-1]
+    self.assertEqual(f1['state'], 'passed')
+
+    # 1. Staging train/508-1 at the exact same commit reuses scripts suite without re-running it.
+    self._push_ref('train/508-1', sha)
+    self._run_queue()
+    self.assertEqual(marker.read_text(), '1', 'heavy suite must not re-run on cached (tree, base_main)')
+    f2 = self._finals_for('train/508-1')[-1]
+    self.assertEqual(f2['state'], 'passed')
+    by2 = {c['name']: c for c in f2['checks']}
+    self.assertEqual(by2['scripts suite']['state'], 'passed')
+    self.assertEqual(by2['scripts suite']['duration_ms'], 0)
+    self.assertIn(f'reused from tasks/508-a @ {sha[:7]}', by2['scripts suite']['excerpt'])
+    for quick in ('diff check', 'behind main', 'forbidden ancestors', 'public audit',
+                  'widget neutrality', 'py39 syntax', 'tier 0 eligibility'):
+      self.assertIn(quick, by2, f'quick check {quick!r} must still run on cache hit')
+      self.assertEqual(by2[quick]['state'], 'passed', quick)
+    self.assertEqual(f2['audit_findings'], 0)
+    self.assertIs(f2['tier0_eligible'], True)
+
+    # 2. Restarting the service reloads state.json and chained reuse still credits original tasks/508-a.
+    self.service.close()
+    svc2 = Service(self.cfg, self.git, self.reporter, self.executor, self.state, log=lambda m: None)
+    svc2.stop.set()
+    self.addCleanup(svc2.close)
+    svc2.startup()
+    # Different commit SHA with identical tree_sha and same base_main_sha.
+    git(self.seed, 'checkout', '-q', 'tasks/508-a')
+    git(self.seed, 'commit', '-q', '--amend', '-m', 'reworded commit message, identical tree')
+    git(self.seed, 'push', '-q', '--force', 'origin', 'HEAD:refs/heads/train/508-2')
+    self._run_queue(svc2)
+    self.assertEqual(marker.read_text(), '1', 'restarted service must reuse persisted cache')
+    f3 = self._finals_for('train/508-2')[-1]
+    self.assertEqual(f3['state'], 'passed')
+    by3 = {c['name']: c for c in f3['checks']}
+    self.assertIn(f'reused from tasks/508-a @ {sha[:7]}', by3['scripts suite']['excerpt'])
+
+    # 3. Advancing main invalidates the (tree_sha, base_main_sha) key even for the same commit.
+    self.branch('main', {'README.md': 'main moved\n'}, message='advance main')
+    self._push_ref('train/508-3', sha)
+    self._run_queue(svc2)
+    self.assertEqual(marker.read_text(), '2', 'new base_main_sha must invalidate cached tree result')
+    f4 = self._finals_for('train/508-3')[-1]
+    self.assertEqual(f4['state'], 'passed')
+    by4 = {c['name']: c for c in f4['checks']}
+    self.assertNotIn('reused from', by4['scripts suite'].get('excerpt', ''))
+
+  def test_a_cache_that_cannot_be_used_never_changes_a_run(self):
+    self.service.startup()
+    self.addCleanup(self.service.close)
+    sha = self.branch('tasks/508-a', {'scripts/x.py': 'x = 1\n'})
+    for name in ('record_passed_cache', 'lookup_passed_cache'):
+      with mock.patch.object(self.service, name, side_effect=OSError(28, 'No space left on device')):
+        self._push_ref(f'train/508-{name[0]}', sha)
+        self._run_queue()
+      finals = self._finals_for(f'train/508-{name[0]}')
+      self.assertEqual([f['state'] for f in finals], ['passed'], name)
+      self.assertNotIn('reused', json.dumps(finals), name)
+
+  def test_failed_and_cancelled_runs_are_never_cached_or_reused(self):
+    self.service.startup()
+    self.addCleanup(self.service.close)
+    gate = self.tmp / 'pass.flag'
+    test_src = (
+      'import pathlib, unittest\n'
+      f'G = pathlib.Path({str(gate)!r})\n'
+      'class F(unittest.TestCase):\n'
+      '  def test_flaky(self):\n'
+      '    self.assertTrue(G.exists())\n'
+    )
+    sha = self.branch('tasks/508-fail', {'scripts/test_gate.py': test_src})
+    fail_tree = subprocess.run(['git', 'rev-parse', sha + '^{tree}'], cwd=self.seed, capture_output=True, text=True).stdout.strip()
+    main_sha = subprocess.run(['git', 'rev-parse', 'origin/main'], cwd=self.seed, capture_output=True, text=True).stdout.strip()
+    self._run_queue()
+    self.assertEqual(self._finals_for('tasks/508-fail')[-1]['state'], 'failed')
+    self.assertIsNone(self.service.lookup_passed_cache(fail_tree, main_sha), 'failed tree must never be cached')
+
+    # Pushing train/508-fail at the same commit must NOT reuse the failed run; now with gate open it runs & passes.
+    gate.write_text('ok')
+    self._push_ref('train/508-fail', sha)
+    self._run_queue()
+    f_pass = self._finals_for('train/508-fail')[-1]
+    self.assertEqual(f_pass['state'], 'passed')
+    by = {c['name']: c for c in f_pass['checks']}
+    self.assertNotIn('reused from', by['scripts suite'].get('excerpt', ''))
+    self.assertIsNotNone(self.service.lookup_passed_cache(fail_tree, main_sha))
+
+    # A cancelled run must never populate the passed cache either.
+    started = self.tmp / 'slow.started'
+    slow_sha = self.branch('tasks/508-cancel', {
+      'scripts/test_slow.py': (
+        'import pathlib, time, unittest\n'
+        f'S = pathlib.Path({str(started)!r})\n'
+        'class Slow(unittest.TestCase):\n'
+        '  def test_slow(self):\n'
+        '    S.write_text("go")\n'
+        '    time.sleep(30)\n'
+      ),
+    })
+    slow_tree = subprocess.run(['git', 'rev-parse', slow_sha + '^{tree}'], cwd=self.seed, capture_output=True, text=True).stdout.strip()
+    self.service.poll()
+    worker = threading.Thread(target=self.service.process_next)
+    worker.start()
+    deadline = time.time() + 15
+    while not started.exists() and time.time() < deadline:
+      time.sleep(0.05)
+    self.assertTrue(started.exists(), 'slow suite should have started')
+    self.service.active.reason = 'superseded'
+    self.service.active.cancel.set()
+    worker.join(15)
+    self.assertEqual(self._finals_for('tasks/508-cancel')[-1]['state'], 'cancelled')
+    self.assertIsNone(self.service.lookup_passed_cache(slow_tree, main_sha), 'cancelled tree must never be cached')
+
+  def test_quick_check_failure_still_fails_run_even_when_tree_cache_matches(self):
+    self.service.startup()
+    self.addCleanup(self.service.close)
+    sha = self.branch('tasks/508-good', {'scripts/x.py': 'x = 1\n'}, message='clean commit')
+    self._run_queue()
+    self.assertEqual(self._finals_for('tasks/508-good')[-1]['state'], 'passed')
+
+    # Same exact tree_sha & base_main_sha, but commit message introduces a secret caught by public audit.
+    git(self.seed, 'checkout', '-q', 'tasks/508-good')
+    secret_msg = 'oops token ' + 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+    git(self.seed, 'commit', '-q', '--amend', '-m', secret_msg)
+    git(self.seed, 'push', '-q', '--force', 'origin', 'HEAD:refs/heads/train/508-badmsg')
+    self._run_queue()
+    f_bad = self._finals_for('train/508-badmsg')[-1]
+    self.assertEqual(f_bad['state'], 'failed')
+    by = {c['name']: c for c in f_bad['checks']}
+    self.assertEqual(by['public audit']['state'], 'failed')
+    self.assertIn(f'reused from tasks/508-good @ {sha[:7]}', by['scripts suite']['excerpt'])
+
+  def test_excluded_static_server_suite_is_not_reused_without_static_suite_verified(self):
+    self.service.startup()
+    self.addCleanup(self.service.close)
+    marker = self.tmp / 'server-ran.flag'
+    sha = self.branch('tasks/508-srv', {
+      'server/tests/test_only_srv.py': (
+        'import pathlib, unittest\n'
+        f'P = pathlib.Path({str(marker)!r})\n'
+        'class S(unittest.TestCase):\n'
+        '  def test_ok(self):\n'
+        '    P.write_text("ran")\n'
+      ),
+    })
+    tree = subprocess.run(['git', 'rev-parse', sha + '^{tree}'], cwd=self.seed, capture_output=True, text=True).stdout.strip()
+    main_sha = subprocess.run(['git', 'rev-parse', 'origin/main'], cwd=self.seed, capture_output=True, text=True).stdout.strip()
+    # Plant a partial cache entry where server suite excluded static tests and static js suite was never cached.
+    self.service.state['passed_cache'] = [{
+      'tree_sha': tree, 'base_main_sha': main_sha, 'at': time.time(),
+      'suites': {'server suite': {'branch': 'tasks/508-old', 'commit': sha, 'summary': '1 test', 'excluded_static': True}},
+    }]
+    self.service.state.save()
+    self._run_queue()
+    self.assertTrue(marker.exists(), 'server suite must run fresh when excluded_static=True and static js suite is absent')
+    f = self._finals_for('tasks/508-srv')[-1]
+    self.assertEqual(f['state'], 'passed')
+    by = {c['name']: c for c in f['checks']}
+    self.assertNotIn('reused from', by['server suite'].get('excerpt', ''))
 
 
 if __name__ == '__main__':

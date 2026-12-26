@@ -20,6 +20,10 @@ STRAY_NAMES = ('.orig', '.rej', '.pyc', '.DS_Store')
 MAX_FILE_BYTES = 2 * 1024 * 1024
 WIDGET_NEUTRALITY_TOKEN = 'lyd' + 'dit'
 WIDGET_NEUTRALITY_ROOTS = ('server/lyra_server', 'connectors')
+REUSABLE_SUITES = frozenset({
+  'scripts suite', 'server suite', 'static js suite',
+  'legatus syntax', 'legatus suite', 'lyra-link suite', 'fast ci suite',
+})
 FAIL_LINE = re.compile(r'^(FAIL|ERROR): (\S+) \(([\w.]+)\)', re.M)
 RAN_LINE = re.compile(r'^Ran (\d+) tests? in', re.M)
 
