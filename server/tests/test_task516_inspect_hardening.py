@@ -3,7 +3,10 @@
 import base64
 import json
 import os
+import shlex
+import shutil
 import socket
+import stat
 import struct
 import sys
 import tempfile
@@ -16,7 +19,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from lyra_server import widget_inspect
+from lyra_server import config, widget_inspect
 from lyra_server.widget_inspect import discover_chrome, sanitize_svg
 from test_task516_widget_inspect import BROWSER_TESTS, _InspectServerBase, _make_png
 
@@ -169,6 +172,119 @@ class InspectLimitTests(unittest.TestCase):
       session._buf.extend(b'x' * 65)
       with self.assertRaises(widget_inspect._InspectCdpError):
         session._take_message()
+
+
+# =============================================================================
+# Task #522: the folders of one Chrome, whose socket path must stay short
+# =============================================================================
+
+SERVICE_DATA = '/var/lib/lyra/data'  # as long as in production
+
+
+def socket_path(tmp_dir):
+  """The longest path of the socket that Chrome or Chromium makes below TMPDIR."""
+  return f'{tmp_dir}/org.chromium.Chromium.XXXXXX/SingletonSocket'
+
+
+def chrome_stand_in(folder, body):
+  path = Path(folder) / 'chrome'
+  path.write_text('#!/bin/sh\n' + body)
+  path.chmod(0o755)
+  return str(path)
+
+
+class InspectRunFolderTests(unittest.TestCase):
+  def setUp(self):
+    # The system's temp folder is long on macOS. The rules are those of Linux on every machine.
+    self.base = Path(tempfile.mkdtemp(prefix='wi', dir='/tmp'))
+    self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+    for patched in (patch.object(sys, 'platform', 'linux'), patch.object(tempfile, 'tempdir', str(self.base))):
+      patched.start()
+      self.addCleanup(patched.stop)
+
+  def deep(self, length):
+    path = self.base / ('d' * (length - len(str(self.base)) - 1))
+    self.assertEqual(len(str(path)), length)
+    path.mkdir(exist_ok=True)
+    return path
+
+  def test_the_socket_has_room_below_the_data_path(self):
+    self.assertEqual(widget_inspect._run_root(SERVICE_DATA), (SERVICE_DATA + '/wi', ''))
+    made = set()
+    for length in (len(SERVICE_DATA), 44):                      # 44 is the longest one that is used
+      data = self.deep(length)
+      for _ in range(3):
+        run_dir = widget_inspect._new_run_dir(data)
+        self.assertEqual((run_dir.parent, stat.S_IMODE(run_dir.stat().st_mode)), (data / 'wi', 0o700))
+        tmp = widget_inspect._sanitized_child_env(run_dir)['TMPDIR']
+        self.assertTrue(tmp.startswith(f'{run_dir}/') and os.path.isdir(tmp))
+        self.assertLess(len(tmp) + 44, 104)
+        self.assertLessEqual(len(socket_path(tmp)), 103)
+        made.add(run_dir)
+      self.assertEqual(stat.S_IMODE((data / 'wi').stat().st_mode), 0o700)
+    self.assertEqual(len(made), 6)
+    self.assertLess(len(socket_path(SERVICE_DATA + '/wi/XXXXXXXX/t')), 80)
+
+  def test_a_deep_data_path_uses_the_temp_folder(self):
+    for data in (self.deep(45), self.deep(90)):
+      run_dir = widget_inspect._new_run_dir(data)
+      self.assertEqual((run_dir.parent, stat.S_IMODE(run_dir.stat().st_mode)), (self.base, 0o700))
+      self.assertTrue(run_dir.name.startswith('lyra-wi-'))
+      self.assertLessEqual(len(socket_path(widget_inspect._sanitized_child_env(run_dir)['TMPDIR'])), 103)
+      self.assertEqual(list(data.iterdir()), [])
+
+  def test_no_folder_is_a_clear_error_without_a_path(self):
+    data = self.deep(90)
+    for temp in (str(self.deep(60)), str(self.base / 'gone')):  # too long as well, and not there
+      with patch.object(tempfile, 'tempdir', temp), self.assertLogs('lyra', 'ERROR') as logs, \
+           self.assertRaises(widget_inspect._InspectCdpError) as caught:
+        widget_inspect._new_run_dir(data)
+      self.assertEqual(str(caught.exception), 'the server has no usable folder for Chrome')
+      self.assertIn(str(data), logs.output[0])
+    with patch.object(tempfile, 'gettempdir', side_effect=FileNotFoundError('none')):
+      self.assertIsNone(widget_inspect._run_root(data))
+
+  def test_what_a_killed_server_left_is_removed_at_start(self):
+    data, deep = self.deep(30), self.deep(90)
+    old = time.time() - 3600
+    places = [(data / 'wi', ''), (data / 'widget_inspect_cache' / 'runs', ''), (self.base, 'lyra-wi-')]
+    for root, prefix in places:
+      root.mkdir(parents=True, exist_ok=True)
+      for name in ('stale', 'fresh'):
+        (root / (prefix + name) / 't').mkdir(parents=True)
+      os.utime(root / (prefix + 'stale'), (old, old))
+      (root / (prefix + 'link')).symlink_to(data)
+    (self.base / 'not-ours').mkdir()
+    os.utime(self.base / 'not-ours', (old, old))
+    for path in (data, deep):
+      server = widget_inspect.WidgetInspectMixin()
+      server.settings = config.Settings(data_dir=str(path))
+      server._init_widget_inspect()
+    for root, prefix in places:
+      left = {d.name for d in root.iterdir() if d.name.startswith(prefix) and d.name.endswith(('stale', 'fresh', 'link'))}
+      self.assertEqual(left, {prefix + 'fresh', prefix + 'link'}, root)
+    self.assertTrue((self.base / 'not-ours').is_dir())
+
+  def test_the_log_says_why_chrome_did_not_start(self):
+    data = self.deep(30)
+    reason = '[7:7:0101/000000.000000:FATAL:process_singleton_posix.cc:315] Socket path too long: /x/SingletonSocket.'
+    fds = len(os.listdir('/dev/fd'))
+    for body, said in (
+      (f'echo first >&2\necho "{reason}" >&2\necho "#0 0x55" >&2\nexit 133\n', reason),
+      ('exit 1\n', "it said ''"),
+      ('head -c 300000 /dev/zero >&2\nexit 1\n', 'did not start'),  # more than the pipe holds
+    ):
+      session = widget_inspect._SandboxedChromeSession(
+        chrome_stand_in(self.base, body), data, width=800, height=600, timeout_sec=10, html_bytes=b'<p>private words</p>', media_map={})
+      with self.assertLogs('lyra', 'ERROR') as logs, self.assertRaises(widget_inspect._InspectCdpError) as caught, session:
+        self.fail('it cannot have started')
+      self.assertIn(said, logs.output[0])
+      self.assertLess(len(logs.output[0]), 2000)
+      self.assertNotIn('private words', logs.output[0])
+      self.assertNotIn('FATAL', str(caught.exception))
+      self.assertNotIn(str(self.base), str(caught.exception))
+      self.assertEqual(list((data / 'wi').iterdir()), [])
+    self.assertLessEqual(len(os.listdir('/dev/fd')), fds)        # another test's server may close one meanwhile
 
 
 # =============================================================================
@@ -506,6 +622,51 @@ class InspectHostilePageTests(_FormerMemberBase):
     self.assertIn('PUB-OK|NO-PRIVATE', data['text'])
     self.assertNotIn('CON-FORMER-SECRET', data['text'])
     self.assertNotIn('ANN-SECRET', data['text'])
+
+
+@unittest.skipUnless(BROWSER_TESTS, 'set LYRA_BROWSER_TESTS=1 to run Chrome tests')
+@unittest.skipUnless(discover_chrome(), 'Chrome is not installed')
+class InspectSocketPathTests(_InspectServerBase):
+  """Real Chrome under the limit of Linux. Chrome on macOS has none, so the stand-in ends as Chrome on Linux does."""
+
+  @classmethod
+  def setUpClass(cls):
+    with patch.dict(os.environ, {'LYRA_TEST_TMP': '/tmp'}):
+      super().setUpClass()
+
+  def setUp(self):
+    super().setUp()
+    folder = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+    self.app.settings.widget_inspect_chrome = chrome_stand_in(folder, f"""
+if [ $((${{#TMPDIR}} + 41)) -gt 107 ]; then
+  echo "[1:1:FATAL:process_singleton_posix.cc:315] Socket path too long: $TMPDIR/com.google.Chrome.XXXXXX/SingletonSocket." >&2
+  exit 133
+fi
+exec {shlex.quote(discover_chrome())} "$@"
+""")
+
+  def test_chrome_starts_below_a_data_path_as_long_as_in_production(self):
+    data = self.app.settings.data_path
+    self.assertGreaterEqual(len(str(data)), len(SERVICE_DATA))
+    mid = self.publish_widget(self.ann, '<!doctype html><html><body><h1>It starts</h1></body></html>')
+    is_err, out, _ = self.mcp_inspect(self.ann, mid, op='outline')
+    self.assertFalse(is_err, out)
+    self.assertIn('It starts', out['text'])
+    self.assertEqual(list((data / 'wi').iterdir()), [])
+    self.assertFalse((data / 'widget_inspect_cache' / 'runs').exists())
+
+  def test_chrome_starts_below_the_longest_data_path(self):
+    base = Path(tempfile.mkdtemp(prefix='wi', dir='/tmp'))
+    self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+    data = base / ('d' * (43 - len(str(base))))
+    self.assertEqual(len(str(data)), 44)
+    with widget_inspect._SandboxedChromeSession(
+      self.app.settings.widget_inspect_chrome, data, width=800, height=600, timeout_sec=15, html_bytes=b'', media_map={},
+    ) as chrome:
+      self.assertEqual(chrome.eval_js('6 * 7'), 42)
+      self.assertEqual(len(list((data / 'wi').iterdir())), 1)
+    self.assertEqual(list((data / 'wi').iterdir()), [])
 
 
 if __name__ == '__main__':

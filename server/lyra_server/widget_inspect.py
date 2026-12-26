@@ -24,6 +24,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
@@ -72,6 +73,12 @@ MAX_CDP_MESSAGE_BYTES = 96 * 1024 * 1024
 MAX_CHROME_MEMORY_BYTES = 1280 * 1024 * 1024  # on top of what Chrome takes just to start
 DEVICE_SCALE = 2
 STALE_RUN_DIR_SEC = 600
+# Chrome puts a socket into a folder of its own below TMPDIR. A socket path holds 107 bytes on Linux and 103 on other
+# systems, and Chrome on Linux ends at once when it needs more. Chromium has the longest folder name.
+MAX_SOCKET_PATH_BYTES = 103
+CHROME_SOCKET_TAIL = '/org.chromium.Chromium.XXXXXX/SingletonSocket'
+RUN_DIR_NAME = 'wi'
+TEMP_RUN_PREFIX = 'lyra-wi-'
 MAX_TABS = 24
 MAX_MEDIA_ITEM_BYTES = 8 * 1024 * 1024
 MAX_MEDIA_TOTAL_BYTES = 24 * 1024 * 1024
@@ -649,6 +656,57 @@ def _chrome_launch_argv(chrome, profile_dir, width, height):
   return argv
 
 
+def _socket_fits(root, prefix=''):
+  """Whether a run folder made in root is short enough for the socket below its TMPDIR."""
+  if sys.platform == 'darwin':
+    return True  # Chrome takes its temp folder from the system there, not from TMPDIR.
+  return len(os.fsencode(f'{root}/{prefix}XXXXXXXX/t{CHROME_SOCKET_TAIL}')) <= MAX_SOCKET_PATH_BYTES
+
+
+def _run_root(data_path):
+  """Return (folder, name prefix) for the run folders, or None when every path is too long.
+
+  They belong below the data path: a hardened service can write nowhere else.
+  """
+  root = os.path.abspath(Path(data_path) / RUN_DIR_NAME)
+  if _socket_fits(root):
+    return root, ''
+  try:
+    root = os.path.abspath(tempfile.gettempdir())
+  except OSError:
+    return None
+  return (root, TEMP_RUN_PREFIX) if _socket_fits(root, TEMP_RUN_PREFIX) else None
+
+
+def _new_run_dir(data_path):
+  """Create the private folder of one Chrome process."""
+  try:
+    where = _run_root(data_path)
+    if where is None:
+      raise OSError(errno.ENAMETOOLONG, 'the data path is too long for the socket of Chrome')
+    root, prefix = where
+    if not prefix:
+      _ensure_private_dir(root)
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=root))
+  except OSError as exc:
+    log.error('widget_inspect: no folder for Chrome below %s: %s', data_path, exc)
+    raise _InspectCdpError('the server has no usable folder for Chrome') from None
+
+
+def _remove_stale_runs(root, prefix=''):
+  """A server that was killed during a render leaves its private run folder behind."""
+  try:
+    run_dirs = [d for d in Path(root).iterdir() if d.name.startswith(prefix)]
+  except OSError:
+    return
+  for run_dir in run_dirs:
+    try:
+      if time.time() - run_dir.lstat().st_mtime > STALE_RUN_DIR_SEC and not run_dir.is_symlink():
+        shutil.rmtree(str(run_dir), ignore_errors=True)
+    except OSError:
+      pass
+
+
 def _sanitized_child_env(run_dir):
   env = {}
   for key in ('PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'USER', 'LOGNAME',
@@ -656,7 +714,7 @@ def _sanitized_child_env(run_dir):
     val = os.environ.get(key)
     if val:
       env[key] = val
-  tmp_dir = _ensure_private_dir(run_dir / 'tmp')
+  tmp_dir = _ensure_private_dir(run_dir / 't')
   home_dir = _ensure_private_dir(run_dir / 'home')
   xdg_cfg = _ensure_private_dir(run_dir / 'xdg_config')
   xdg_cache = _ensure_private_dir(run_dir / 'xdg_cache')
@@ -718,11 +776,11 @@ def _process_tree_memory(pid, table=None):
 class _SandboxedChromeSession:
   """One ephemeral headless Chrome process per inspection with inline CDP Fetch firewall."""
 
-  def __init__(self, chrome_bin, cache_root, *, width, height, timeout_sec,
+  def __init__(self, chrome_bin, data_path, *, width, height, timeout_sec,
                html_bytes, media_map):
     self._chrome_bin = chrome_bin
-    self._run_dir = _ensure_private_dir(Path(cache_root) / 'runs' / uuid.uuid4().hex)
-    self._profile_dir = _ensure_private_dir(self._run_dir / 'profile')
+    self._run_dir = _new_run_dir(data_path)
+    self._profile_dir = _ensure_private_dir(self._run_dir / 'p')
     self._width = int(width)
     self._height = int(height)
     self._timeout_sec = max(1.0, float(timeout_sec))
@@ -732,6 +790,7 @@ class _SandboxedChromeSession:
     self._pid = None
     self._write_fd = None
     self._read_fd = None
+    self._err_fd = None
     self._buf = bytearray()
     self._scanned = 0
     self._next_id = 0
@@ -749,7 +808,8 @@ class _SandboxedChromeSession:
   def __enter__(self):
     try:
       self._start()
-    except BaseException:
+    except BaseException as exc:
+      self._log_failed_start(exc)
       self.close()
       raise
     return self
@@ -757,6 +817,15 @@ class _SandboxedChromeSession:
   def __exit__(self, exc_type, exc, tb):
     self.close()
     return False
+
+  def _log_failed_start(self, exc):
+    """Callers only hear that Chrome ended. Its own words go to our log; it has seen nothing of the widget yet."""
+    try:
+      lines = os.read(self._err_fd, 65536).decode('utf-8', 'replace').splitlines()
+    except (OSError, TypeError):  # it wrote nothing, or was never started
+      lines = []
+    said = next((line for line in lines if 'FATAL' in line), lines[-1] if lines else '')
+    log.error('widget_inspect: Chrome did not start: %s; it said %r', exc, said[:400])
 
   def _kill_process_group(self):
     with self._kill_lock:
@@ -790,24 +859,30 @@ class _SandboxedChromeSession:
     env = _sanitized_child_env(self._run_dir)
     p2c_r, p2c_w = os.pipe()
     c2p_r, c2p_w = os.pipe()
+    err_r, err_w = os.pipe()
     try:
       p2c_r = _dup_above_four(p2c_r)
       c2p_w = _dup_above_four(c2p_w)
+      err_w = _dup_above_four(err_w)
+      # Nobody reads this once Chrome runs: when the pipe is full, what it writes is lost and it goes on.
+      os.set_blocking(err_w, False)
+      os.set_blocking(err_r, False)
       if hasattr(os, 'posix_spawnp'):
         actions = [
           (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
           (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
-          (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0),
+          (os.POSIX_SPAWN_DUP2, err_w, 2),
           (os.POSIX_SPAWN_DUP2, p2c_r, 3),
           (os.POSIX_SPAWN_DUP2, c2p_w, 4),
           (os.POSIX_SPAWN_CLOSE, p2c_r),
           (os.POSIX_SPAWN_CLOSE, c2p_w),
+          (os.POSIX_SPAWN_CLOSE, err_w),
         ]
         self._pid = os.posix_spawnp(self._chrome_bin, argv, env, file_actions=actions, setsid=True)
       else:
         raise _InspectCdpError('POSIX pipe transport is unavailable on this platform')
     except BaseException:
-      for fd in (p2c_r, p2c_w, c2p_r, c2p_w):
+      for fd in (p2c_r, p2c_w, c2p_r, c2p_w, err_r, err_w):
         try:
           os.close(fd)
         except OSError:
@@ -815,9 +890,11 @@ class _SandboxedChromeSession:
       raise
     os.close(p2c_r)
     os.close(c2p_w)
+    os.close(err_w)
     os.set_blocking(c2p_r, False)
     self._write_fd = p2c_w
     self._read_fd = c2p_r
+    self._err_fd = err_r
 
     self._timer = threading.Timer(self._timeout_sec, self._on_timeout)
     self._timer.daemon = True
@@ -1057,7 +1134,7 @@ class _SandboxedChromeSession:
       except OSError:
         pass
     self._pid = None
-    for fd in (self._write_fd, self._read_fd):
+    for fd in (self._write_fd, self._read_fd, self._err_fd):
       if fd is not None:
         try:
           os.close(fd)
@@ -1065,6 +1142,7 @@ class _SandboxedChromeSession:
           pass
     self._write_fd = None
     self._read_fd = None
+    self._err_fd = None
     shutil.rmtree(str(self._run_dir), ignore_errors=True)
 
 
@@ -1857,7 +1935,7 @@ def _capture_bounded_image(cdp, clip, inline_cap):
   raise ApiError(413, 'image_too_large', f'captured widget image exceeds the {inline_cap} byte inline limit')
 
 
-def _inspect_with_chrome(chrome_bin, cache_root, snapshot, params, *, timeout_sec, inline_cap):
+def _inspect_with_chrome(chrome_bin, data_path, snapshot, params, *, timeout_sec, inline_cap):
   width = params['width']
   height = DEFAULT_VIEWPORT_HEIGHT
   theme = params['theme']
@@ -1878,7 +1956,7 @@ def _inspect_with_chrome(chrome_bin, cache_root, snapshot, params, *, timeout_se
   try:
     with _SandboxedChromeSession(
       chrome_bin,
-      cache_root,
+      data_path,
       width=width,
       height=height,
       timeout_sec=timeout_sec,
@@ -2505,13 +2583,10 @@ def normalize_widget_inspect_args(raw_args):
 
 class WidgetInspectMixin:
   def _init_widget_inspect(self):
-    # A server that was killed during a render leaves its private run folder behind.
-    try:
-      for run_dir in (self.settings.widget_inspect_cache_path / 'runs').iterdir():
-        if time.time() - run_dir.lstat().st_mtime > STALE_RUN_DIR_SEC and not run_dir.is_symlink():
-          shutil.rmtree(str(run_dir), ignore_errors=True)
-    except OSError:
-      pass
+    _remove_stale_runs(self.settings.widget_inspect_cache_path / 'runs')  # where they were before Task #522
+    run_root = _run_root(self.settings.data_path)
+    if run_root is not None:
+      _remove_stale_runs(*run_root)
     cap = max(1, int(getattr(self.settings, 'widget_inspect_max_concurrent', 2)))
     self._widget_inspect_sem = threading.BoundedSemaphore(cap)
     self._widget_inspect_cache = _InspectCache(
@@ -2658,12 +2733,11 @@ class WidgetInspectMixin:
           'widget inspection concurrency limit reached; retry shortly',
         )
       try:
-        cache_root = _ensure_private_dir(self.settings.widget_inspect_cache_path)
         timeout_sec = float(getattr(self.settings, 'widget_inspect_timeout_sec', 15))
         inline_cap = int(self.settings.mcp_inline_attachment_bytes)
         result = _inspect_with_chrome(
           chrome_bin,
-          cache_root,
+          self.settings.data_path,
           snapshot,
           params,
           timeout_sec=timeout_sec,

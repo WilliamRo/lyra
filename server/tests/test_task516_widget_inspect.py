@@ -708,10 +708,8 @@ class WidgetInspectChromeTests(_InspectServerBase):
     self.assertEqual((err_body['status'], err_body['error']), (504, 'widget_inspect_timeout'))
     self.assertLess(elapsed, 10.0)
 
-    # All ephemeral run directories inside widget_inspect_cache/runs must be cleaned up.
-    runs_dir = self.app.settings.widget_inspect_cache_path / 'runs'
-    if runs_dir.exists():
-      self.assertEqual(list(runs_dir.iterdir()), [])
+    # All ephemeral run directories must be cleaned up.
+    self.assertEqual(list((self.app.settings.data_path / 'wi').iterdir()), [])
 
     # Server and semaphore remain healthy for subsequent renders.
     self.app.settings.widget_inspect_timeout_sec = 15
