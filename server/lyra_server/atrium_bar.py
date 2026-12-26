@@ -1,9 +1,9 @@
 # =============================================================================
 # atrium_bar.py: widget lines in the Owner's desktop header (Task #461).
 #
-# A widget describes a short line as data and the board draws it. The Owner turns a widget on, and the latest line is kept
-# here so that it shows with the widget closed. static/atrium.js (LyraAtrium.line) checks the same rules in the browser;
-# tests/js/fixtures/atrium_bar.json runs through both.
+# A widget describes a short line, a figure that moves (Task #514), or both as data and the board draws it. The Owner turns a
+# widget on, and the latest line is kept here so that it shows with the widget closed. static/atrium.js (LyraAtrium.line)
+# checks the same rules in the browser; tests/js/fixtures/atrium_bar.json runs through both.
 # =============================================================================
 
 from functools import lru_cache
@@ -31,6 +31,13 @@ BAR_MAX_METERS = 2                    # in one frame, one smaller form or one ro
 BAR_MAX_NUMBER = 10**15
 BAR_TONES = ('accent', 'ok', 'warn')
 BAR_METER_KINDS = ('left', 'used', 'done')
+RUNWAY_MAX_BYTES = 12288              # the figure's own budget, next to the 4 KB of the line
+RUNWAY_FILLS = ('ink', 'ink2', 'mark', 'accent', 'ok', 'warn', 'muted')
+RUNWAY_MODES = ('auto', 'rest', 'sleep')
+RUNWAY_LOOPS = ('walk', 'sleep')      # clips that go round; every other clip is played once
+RUNWAY_PACE = (4, 40)                 # a walk, in px a second
+RUNWAY_CLIP_MS = 20_000
+RUNWAY_KEY = 'atrium_bar_runway:'     # + message number: a row of atrium_bar holds 4 KB, so a figure lies beside it in meta
 BAR_RATE_PER_MIN = 240
 BAR_TOUCH_SEC = 3600                  # sending the same line again moves updated_at at most this often
 BAR_SORT_STEP = 1024
@@ -48,6 +55,7 @@ _VISIBLE_RE = re.compile('[^ \u200c\u200d\u2800\ufe00-\ufe0f\U000e0100-\U000e01e
 _ZONE_RE = re.compile(r'[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*')
 _FIELD_RE = re.compile(r'^[A-Za-z0-9_.-]{1,80}$')
 _FIELD_DEPTH = 4
+_NAME_RE = re.compile('[a-z][A-Za-z0-9_-]{0,23}')          # never like a number: a browser would put such keys first
 _FORBIDDEN_FIELD_KEYS = frozenset(('__proto__', 'constructor', 'prototype'))
 _WORDS = ('clock', 'day', 'at', 'in', 'count')
 # Browsers still call these zones by their old names, also when they say where the reader is. Some hosts no longer ship
@@ -342,6 +350,177 @@ def _row(value, where):
   return out
 
 
+# --- 1.1 A figure that moves (Task #514) ---
+
+def _whole(value, low, high, where):
+  if type(value) is not int or not low <= value <= high:
+    _bad(f'{where}: a whole number from {low} to {high}')
+  return value
+
+
+def _list(value, low, high, where):
+  if not isinstance(value, list) or not low <= len(value) <= high:
+    _bad(f'{where}: a list of {low} to {high}')
+  return value
+
+
+def _names(value, high, where):
+  if not isinstance(value, dict) or not 1 <= len(value) <= high:
+    _bad(f'{where}: 1 to {high}, by name')
+  for name in value:
+    if not _NAME_RE.fullmatch(name):
+      _bad(f'{where}: a name is 1 to 24 letters, digits, - or _, and starts with a small letter')
+  return value
+
+
+def _label(value, where):
+  text = _SPACE_RE.sub(' ', _DROP_RE.sub('', value)).strip(' ') if isinstance(value, str) else ''
+  if len(text) > 40 or not _VISIBLE_RE.search(text):
+    _bad(f'{where}: 1 to 40 characters of text')
+  return text
+
+
+def _outline(value, box, points, where):
+  """A closed outline as x0, y0, x1, y1, ... in whole steps of the grid. No point lies outside the figure's box."""
+  if not isinstance(value, list) or len(value) % 2 or not 6 <= len(value) <= 80:
+    _bad(f'{where}: 3 to 40 points as x0, y0, x1, y1')
+  if points and len(value) != points:
+    _bad(f'{where}: as many points as in the first pose')
+  for i, at in enumerate(value):
+    if type(at) is not int or not 0 <= at <= box[i % 2]:
+      _bad(f'{where}: whole numbers from 0 to {box[0]} across and 0 to {box[1]} down')
+  return list(value)
+
+
+def _poses(value, shapes, box, where):
+  """Every pose has the same shapes with the same number of points, so one can turn into the next point by point."""
+  out, first = {}, None
+  for name, pose in _names(value, 40, where).items():
+    at = f'{where}.{name}'
+    if not isinstance(pose, list) or len(pose) != shapes:
+      _bad(f'{at}: one outline for each shape')
+    out[name] = [_outline(o, box, first and len(first[i]), f'{at}[{i}]') for i, o in enumerate(pose)]
+    first = first or out[name]
+  if 'rest' not in out:
+    _bad(f'{where}: needs a pose with the name rest')
+  return out
+
+
+def _each(value, low, high, count, where):
+  """One number for all poses of a clip, or a list with one for each."""
+  if isinstance(value, list):
+    if len(value) != count:
+      _bad(f'{where}: one number, or one for each pose')
+    return [_whole(v, low, high, where) for v in value]
+  return _whole(value, low, high, where)
+
+
+def _clip(name, value, poses, grid, where):
+  loop = name in RUNWAY_LOOPS
+  _only(value, ('poses', 'ms', 'step') if name == 'walk' else ('poses', 'ms') if loop else ('poses', 'ms', 'hold'), where)
+  names = _list(value.get('poses'), 1, 12, f'{where}.poses')
+  for pose in names:
+    if not isinstance(pose, str) or pose not in poses:
+      _bad(f'{where}.poses: names of poses')
+  out = {'poses': list(names)}
+  if loop:                                         # ms is once round
+    out['ms'] = _whole(value.get('ms'), 300, RUNWAY_CLIP_MS, f'{where}.ms')
+  else:                                            # ms leads to each pose, hold keeps it
+    out['ms'] = _each(value.get('ms'), 60, 5000, len(names), f'{where}.ms')
+    hold = _each(value['hold'], 0, 10_000, len(names), f'{where}.hold') if value.get('hold') is not None else 0
+    if any(hold) if isinstance(hold, list) else hold:
+      out['hold'] = hold
+    if sum(sum(v) if isinstance(v, list) else v * len(names) for v in (out['ms'], hold)) > RUNWAY_CLIP_MS:
+      _bad(f'{where}: up to {RUNWAY_CLIP_MS // 1000} seconds')
+  if name == 'walk':                               # the way of one round, so that a foot on the ground stays where it is
+    out['step'] = _whole(value.get('step'), 1, 10_000, f'{where}.step')
+    if not RUNWAY_PACE[0] * grid * out['ms'] <= out['step'] * 1000 <= RUNWAY_PACE[1] * grid * out['ms']:
+      _bad(f'{where}: goes {RUNWAY_PACE[0]} to {RUNWAY_PACE[1]} px a second')
+  return out
+
+
+def _played(name, clips, where):
+  if not isinstance(name, str) or name in RUNWAY_LOOPS or name not in clips:
+    _bad(f'{where}: the name of a clip that is played once')
+  return name
+
+
+def _mode(value, clips, where):
+  if not isinstance(value, str) or value not in RUNWAY_MODES:
+    _bad(f'{where}: auto, rest or sleep')
+  if value == 'sleep' and 'sleep' not in clips:
+    _bad(f'{where}: needs a clip with the name sleep')
+  return value
+
+
+def _action(value, clips, where):
+  """A button of the figure's card: play a clip once, walk to the far end, or turn a mode on and off again."""
+  _only(value, ('text', 'play', 'go', 'mode', 'off'), where)
+  kind = [k for k in ('play', 'go', 'mode') if value.get(k) is not None]
+  if len(kind) != 1:
+    _bad(f'{where}: one of play, go and mode')
+  out = {'text': _label(value.get('text'), f'{where}.text')}
+  if kind[0] == 'play':
+    out['play'] = _played(value['play'], clips, f'{where}.play')
+  elif kind[0] == 'go':
+    if value['go'] != 'far' or 'walk' not in clips:
+      _bad(f'{where}.go: far, with a clip with the name walk')
+    out['go'] = 'far'
+  else:
+    out['mode'] = _mode(value['mode'], clips, f'{where}.mode')
+    if out['mode'] == 'auto':
+      _bad(f'{where}.mode: rest or sleep')
+    out['off'] = _label(value.get('off'), f'{where}.off')
+  if kind[0] != 'mode' and value.get('off') is not None:
+    _bad(f'{where}: off goes with mode')
+  return out
+
+
+def _runway(value, where):
+  """A small figure for the free part of the header: shapes, poses made of points, and clips made of poses. It says nothing
+  about where it is or how often it moves. That is up to the board."""
+  _only(value, ('size', 'grid', 'shapes', 'poses', 'clips', 'idle', 'night', 'mode', 'actions'), where)
+  size = value.get('size')
+  if not isinstance(size, list) or len(size) != 2:
+    _bad(f'{where}.size: width and height in px')
+  out = {'size': [_whole(size[0], 8, 64, f'{where}.size'), _whole(size[1], 8, 36, f'{where}.size')]}
+  grid = 1 if value.get('grid') is None else _whole(value['grid'], 1, 8, f'{where}.grid')
+  if grid > 1:                                     # so many steps in one px
+    out['grid'] = grid
+  out['shapes'] = []
+  for i, shape in enumerate(_list(value.get('shapes'), 1, 16, f'{where}.shapes')):
+    at = f'{where}.shapes[{i}]'
+    _only(shape, ('fill', 'edge'), at)
+    if not isinstance(shape.get('fill'), str) or shape['fill'] not in RUNWAY_FILLS:
+      _bad(f'{at}.fill: {", ".join(RUNWAY_FILLS)}')
+    edge = shape.get('edge')
+    if edge is not None and (type(edge) not in (bool, int) or edge not in (0, 1)):
+      _bad(f'{at}.edge: true or false')
+    out['shapes'].append({'fill': shape['fill'], **({'edge': True} if edge else {})})
+  out['poses'] = _poses(value.get('poses'), len(out['shapes']), [n * grid for n in out['size']], f'{where}.poses')
+  clips = {}
+  if value.get('clips') is not None:
+    clips = out['clips'] = {name: _clip(name, clip, out['poses'], grid, f'{where}.clips.{name}')
+                            for name, clip in _names(value['clips'], 24, f'{where}.clips').items()}
+  if value.get('idle') is not None:                # a name that is there twice comes up twice as often
+    out['idle'] = [_played(name, clips, f'{where}.idle') for name in _list(value['idle'], 1, 12, f'{where}.idle')]
+  if value.get('night') is not None:
+    night = _list(value['night'], 2, 2, f'{where}.night')
+    if 'sleep' not in clips:
+      _bad(f'{where}.night: needs a clip with the name sleep')
+    out['night'] = [_whole(h, 0, 23, f'{where}.night') for h in night]
+    if night[0] == night[1]:
+      _bad(f'{where}.night: ends at another hour than it starts')
+  if value.get('mode') is not None and _mode(value['mode'], clips, f'{where}.mode') != 'auto':
+    out['mode'] = value['mode']
+  if value.get('actions') is not None:
+    out['actions'] = [_action(a, clips, f'{where}.actions[{i}]')
+                      for i, a in enumerate(_list(value['actions'], 1, 4, f'{where}.actions'))]
+  if len(dumps(out).encode('utf-8')) > RUNWAY_MAX_BYTES:
+    raise ApiError(413, 'too_large', 'a runway holds up to 12 KB')
+  return out
+
+
 def _doc_widget_ids(doc):
   """Collect distinct target widget message IDs referenced anywhere in a validated bar doc."""
   ids = set()
@@ -377,11 +556,14 @@ def _doc_widget_ids(doc):
 
 def check_line(value):
   """Return the line in its one stored form (defaults left out, fixed field order), or raise bad_line or too_large."""
-  _only(value, ('v', 'frames', 'rows'), 'line')
+  _only(value, ('v', 'frames', 'rows', 'runway'), 'line')
   if type(value.get('v')) is not int or value['v'] != 1:
     _bad('line: starts with v: 1')
-  frames, rows = value.get('frames'), value.get('rows')
-  if not isinstance(frames, list) or not 1 <= len(frames) <= BAR_MAX_FRAMES:
+  frames, rows, runway = value.get('frames'), value.get('rows'), value.get('runway')
+  least = 1 if runway is None else 0               # a figure needs no words
+  if frames is None and not least:
+    frames = []                                    # and is stored with an empty list, which boards from before can read
+  if not isinstance(frames, list) or not least <= len(frames) <= BAR_MAX_FRAMES:
     _bad(f'frames: 1 to {BAR_MAX_FRAMES}')
   if rows is not None and (not isinstance(rows, list) or len(rows) > BAR_MAX_ROWS):
     _bad(f'rows: up to {BAR_MAX_ROWS}')
@@ -395,6 +577,8 @@ def check_line(value):
     _bad(f'line: at most {BAR_MAX_WIDGET_REFS} distinct widgets')
   if len(dumps(out).encode('utf-8')) > BAR_MAX_BYTES:
     raise ApiError(413, 'too_large', 'a header line holds up to 4 KB')
+  if runway is not None:
+    out['runway'] = _runway(runway, 'runway')
   return out
 
 
@@ -434,8 +618,38 @@ class AtriumBarMixin:
         return True
     return False
 
+  @staticmethod
+  def _atrium_bar_stored(doc):
+    """A line as it is stored: its words, and its figure."""
+    if doc is None:
+      return None, None
+    return dumps({k: v for k, v in doc.items() if k != 'runway'}), dumps(doc['runway']) if 'runway' in doc else None
+
+  @staticmethod
+  def _atrium_bar_line(row):
+    """The other way round. Checked again, so what is shown never depends on what an older server has let through."""
+    if row['doc_json'] is None:
+      return None
+    try:
+      doc = loads(row['doc_json'])
+      if row['runway_json'] is not None:
+        doc['runway'] = loads(row['runway_json'])
+      return check_line(doc)
+    except (ApiError, TypeError, ValueError):     # one damaged line never hides the others
+      return None
+
+  @staticmethod
+  def _atrium_bar_set_runway(c, mid, runway):
+    if runway is None:
+      c.execute('DELETE FROM meta WHERE key=?', (f'{RUNWAY_KEY}{mid}',))
+    else:
+      c.execute('INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)', (f'{RUNWAY_KEY}{mid}', runway))
+
   def _atrium_bar_changed(self, c):
     """Tell the Owner's other tabs that something changed. The event carries no text, and atrium_rev stays as it is."""
+    # A figure goes with its widget, whether that was turned off, cancelled or has made room for another.
+    c.execute('DELETE FROM meta WHERE key GLOB ? AND NOT EXISTS (SELECT 1 FROM atrium_bar b WHERE meta.key=? || b.message_id)',
+              (RUNWAY_KEY + '*', RUNWAY_KEY))
     c.execute("INSERT INTO meta(key, value) VALUES ('atrium_bar_rev', '1') "
               'ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER) + 1')
     self.events.append(c, 'atrium', rev=self._atrium_rev(c), count=self._atrium_total_item_count(c),
@@ -449,6 +663,7 @@ class AtriumBarMixin:
 
   _BAR_WIDGET_SQL = (
     'SELECT b.message_id, b.sort_key, b.doc_json, b.enabled_at, b.updated_at, w.title, w.ended, wn.name AS custom_name, '
+    f"(SELECT value FROM meta WHERE key='{RUNWAY_KEY}' || b.message_id) AS runway_json, "
     'w.original_creator_principal_id, w.author_principal_id, m.sender_id, m.conversation_id, m.state, '
     'oc.kind AS oc_kind, oc.handle AS oc_handle, oc.display_name AS oc_display_name, '
     'au.kind AS au_kind, au.handle AS au_handle, au.display_name AS au_display_name, '
@@ -484,15 +699,11 @@ class AtriumBarMixin:
     for row, shown in self._atrium_bar_rows(c, live):
       if not shown:
         continue
-      try:
-        doc = check_line(loads(row['doc_json'])) if row['doc_json'] is not None else None
-      except (ApiError, ValueError):              # one damaged line never hides the others
-        doc = None
       items.append({
         'message_id': row['message_id'],
         'conversation_id': row['conversation_id'],
         'title': row['custom_name'] if row['custom_name'] is not None else row['title'],
-        'doc': doc,
+        'doc': self._atrium_bar_line(row),
         'updated_at': row['updated_at'],
       })
     return {'rev': self._atrium_bar_rev(c), 'items': items}
@@ -516,13 +727,14 @@ class AtriumBarMixin:
       self.events.notify()
     return {'bar': view}
 
-  @staticmethod
-  def _atrium_bar_save(c, mid, doc, now):
+  def _atrium_bar_save(self, c, mid, doc, now):
     """Keep a line for a widget that is on. Return True when it differs from the one before."""
-    raw = None if doc is None else dumps(doc)
-    row = c.execute('SELECT doc_json, updated_at FROM atrium_bar WHERE message_id=?', (mid,)).fetchone()
-    if row['doc_json'] != raw:
-      c.execute('UPDATE atrium_bar SET doc_json=?, updated_at=? WHERE message_id=?', (raw, now, mid))
+    words, runway = self._atrium_bar_stored(doc)
+    row = c.execute('SELECT doc_json, updated_at, (SELECT value FROM meta WHERE key=?) AS runway_json FROM atrium_bar '
+                    'WHERE message_id=?', (f'{RUNWAY_KEY}{mid}', mid)).fetchone()
+    if (row['doc_json'], row['runway_json']) != (words, runway):
+      c.execute('UPDATE atrium_bar SET doc_json=?, updated_at=? WHERE message_id=?', (words, now, mid))
+      self._atrium_bar_set_runway(c, mid, runway)
       return True
     if now - row['updated_at'] >= BAR_TOUCH_SEC:
       c.execute('UPDATE atrium_bar SET updated_at=? WHERE message_id=?', (now, mid))
@@ -549,8 +761,10 @@ class AtriumBarMixin:
         if sum(shown for _row_, shown in rows) >= BAR_MAX_ON:
           raise ApiError(409, 'bar_full', f'up to {BAR_MAX_ON} widgets can be in the header bar', max=BAR_MAX_ON)
       last = c.execute('SELECT COALESCE(MAX(sort_key), 0) FROM atrium_bar').fetchone()[0]
+      words, runway = self._atrium_bar_stored(doc)
       c.execute('INSERT INTO atrium_bar(message_id, sort_key, doc_json, enabled_at, updated_at) VALUES (?,?,?,?,?)',
-                (mid, last + BAR_SORT_STEP, None if doc is None else dumps(doc), now, now))
+                (mid, last + BAR_SORT_STEP, words, now, now))
+      self._atrium_bar_set_runway(c, mid, runway)
       return True
 
     return self._atrium_bar_write(actor, data, ('doc',), change)

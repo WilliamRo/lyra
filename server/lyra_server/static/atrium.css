@@ -1481,6 +1481,56 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 .atrium-line-sub .has-meter > span:not(.atrium-line-glyph) + .atrium-meter { margin-left: 5px; }
 .atrium-line-sub .has-meter > .atrium-meter + span:not(.atrium-line-glyph) { margin-left: 10px; }
 @media (prefers-reduced-motion: reduce) { .atrium-meter-fill { transition: none; } }
+
+/* A figure (Task #514): atrium-runway.js moves it in the free strip between the tabs and the lines, on the header's lower
+   edge. The strip lets every click through, only the figure takes them. */
+.topbar:has(> .atrium-runway) { position: relative; }
+.atrium-runway {
+  --runway-ink: light-dark(#1f2328, #ece7da);
+  --runway-ink2: light-dark(#63676d, #a29e93);
+  --runway-mark: light-dark(#b23a24, #d9654d);
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  overflow: clip;
+  pointer-events: none;
+}
+.atrium-figure {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  box-shadow: none;
+  cursor: pointer;
+  pointer-events: auto;
+  will-change: transform;
+  animation: atrium-figure-in .5s ease-out;
+}
+.atrium-figure:is(:hover, :active) { background: none; }
+.atrium-figure:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.atrium-figure::after { content: ""; position: absolute; inset: min(0px, 100% - 30px) min(0px, (100% - 30px) / 2) 0; }
+.atrium-figure svg { display: block; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.atrium-figure path { fill: var(--runway-ink); }
+.atrium-figure path[data-fill="ink2"] { fill: var(--runway-ink2); }
+.atrium-figure path[data-fill="mark"] { fill: var(--runway-mark); }
+.atrium-figure path[data-fill="accent"] { fill: var(--accent); }
+.atrium-figure path[data-fill="ok"] { fill: var(--ok); }
+.atrium-figure path[data-fill="warn"] { fill: var(--warn); }
+.atrium-figure path[data-fill="muted"] { fill: var(--muted); }
+.atrium-figure path[data-edge] { stroke: var(--bg-2); stroke-linejoin: round; paint-order: stroke; }
+@keyframes atrium-figure-in { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .atrium-figure { animation: none; } }
+@media (forced-colors: active) {
+  .atrium-figure path[data-fill] { fill: CanvasText; }
+  .atrium-figure path[data-edge] { stroke: Canvas; }
+}
+
 .atrium-pop.is-line {
   width: 332px;
   padding: 12px;
@@ -1510,7 +1560,7 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 }
 .atrium-pop.is-line button:hover { background: var(--hover); }
 .atrium-pop.is-line button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.atrium-pop.is-line .atrium-line-open {
+.atrium-pop.is-line :is(.atrium-line-open, .atrium-line-act) {
   height: 28px;
   padding: 0 12px;
   border: 1px solid var(--line-strong);
@@ -1540,6 +1590,7 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 .atrium-line-row .atrium-meter-num { min-width: 2.8em; text-align: right; }
 .atrium-line-row > [hidden] { display: none; }
 .atrium-line-row:first-child > :is(.is-lead, .is-end) { color: var(--text); }
+.atrium-line-acts { display: flex; flex-wrap: wrap; gap: 8px; padding: 2px 4px 4px; }
 .atrium-line-foot {
   display: flex;
   align-items: center;

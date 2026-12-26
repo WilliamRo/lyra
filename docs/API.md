@@ -719,7 +719,7 @@ A Home widget can describe a short line that the board draws in the free part of
 
 ### In the widget
 
-`LyraWidget.features.island` is true for the Owner's Home widgets, on phones too: what a phone sends shows at the desk. `LyraWidget.features.islandMeter` is true where a line may also hold [meters](#meters-in-a-line-task-511), and `LyraWidget.features.stackedHeaderLine` is true where frames and `short` forms may carry a compact second row (`sub`) and inline `{icon}` glyph pieces ([stacked frames & inline icons](#stacked-header-lines--inline-glyphs-task-515)); an older board has no such flags and refuses the whole line.
+`LyraWidget.features.island` is true for the Owner's Home widgets, on phones too: what a phone sends shows at the desk. `LyraWidget.features.islandMeter` is true where a line may also hold [meters](#meters-in-a-line-task-511), and `LyraWidget.features.stackedHeaderLine` is true where frames and `short` forms may carry a compact second row (`sub`) and inline `{icon}` glyph pieces ([stacked frames & inline icons](#stacked-header-lines--inline-glyphs-task-515)); an older board has no such flags and refuses the whole line. The same goes for `LyraWidget.features.headerRunway` and [a figure that moves](#a-figure-that-moves-task-514).
 
 - **`await LyraWidget.island.set(line)`** replaces the line and returns `{on}`. With `on: false` nothing is saved; the menu entry appears, and the line is used if the Owner turns the widget on while it is open.
 - **`await LyraWidget.island.clear()`** empties the line and leaves the widget on. Only the Owner turns it off.
@@ -737,7 +737,7 @@ await LyraWidget.island.set({
 
 | Field | Meaning |
 | --- | --- |
-| `frames` | 1 to 12 looks of the line. The one with the latest `from` that has passed is shown, so a line can change while the widget is closed. Every frame after the first needs a `from`, later than the one before. |
+| `frames` | 1 to 12 looks of the line, or none next to a `runway`. The one with the latest `from` that has passed is shown, so a line can change while the widget is closed. Every frame after the first needs a `from`, later than the one before. |
 | `lead`, `text`, `end` | A string, or up to 6 strings, time words, meters, inline `{icon}` glyphs, and live widget fields, with up to 80 characters of text. At least one must be visible. |
 | `sub` | Optional compact secondary row (`{lead?, text?, end?}`) on a frame or `short` form (not `min` or `rows`) for a 40 px tall 2-line stacked item. Shares the 2-meter-per-form and 8-widget-per-line budgets. |
 | `icon`, `tone` | An Atrium icon name (26 monochrome glyphs including `traffic` and `server`); `plain`, `accent`, `ok` or `warn`. |
@@ -745,7 +745,7 @@ await LyraWidget.island.set({
 | `short`, `min` | Smaller versions (`icon`, `lead`, `text`, `end`; plus optional `sub` on `short` only) for when room is tight. `icon: null` leaves the icon out. Without them the board shortens the line itself. |
 | `rows` | Up to 8 rows for the card that opens on a click. Without rows, a click opens the widget. `till` hides a row after that time. `open: {message}` or `open: {task}` makes the row a button for that widget, message or task; the widget never learns whether it exists. |
 
-Time words are filled in by the board: `{clock: 'hm' | 'hms', zone?}`, `{day: 'short' | 'long', zone?}`, `{at: ms}` (the time, with the day or date when it is not today), `{in: ms}` ("in 5 min") and `{count: ms}` (a countdown). Times are whole milliseconds from the year 2000 to 2099, and `zone` is an IANA name. Markup is shown as text, control and direction characters are removed, and an unknown field is refused. A line holds up to 4 KB.
+Time words are filled in by the board: `{clock: 'hm' | 'hms', zone?}`, `{day: 'short' | 'long', zone?}`, `{at: ms}` (the time, with the day or date when it is not today), `{in: ms}` ("in 5 min") and `{count: ms}` (a countdown). Times are whole milliseconds from the year 2000 to 2099, and `zone` is an IANA name. Markup is shown as text, control and direction characters are removed, and an unknown field is refused. A line holds up to 4 KB, not counting its `runway`.
 
 Live widget fields pull a scalar directly from another widget's public state: `{widget: <message_id>, field: "<dotted.key>", max?: 1..80, fallback?: "<str>"}`. `field` matches `[A-Za-z0-9_.-]{1,80}` with up to 4 dotted segments and rejects `__proto__`, `constructor` and `prototype`; a line may reference at most 8 distinct widget message IDs across frames, `short`, `min` and `rows`. On desktop viewports the board fetches `GET /api/v1/messages/{mid}/widget/public?by={bar_mid}` (enforcing dual-principal ACL on the bar widget's author/editor/controller as well as the viewer) and re-fetches on `widget` events, reconnects and tab visibility restore, so header pills and popover rows stay live even when the publishing widget is closed. Strings, finite numbers and booleans are cleaned and truncated to `max` (default 80); missing, non-scalar or unavailable targets render `fallback` (or empty text).
 
@@ -796,6 +796,53 @@ await LyraWidget.island.set({
 - **Budgets & validation.** `{icon}` accepts only the single `icon` key with a valid Atrium glyph name, counts toward the 6-piece limit per field, and renders `aria-hidden="true"` inline beside text or meters. `sub` accepts only `lead`, `text` and `end`, must contain at least one visible piece, and shares the 2-meter cap per frame/`short` and the 8 distinct widget-ID cap (and cancel-invalidation tracking) across the whole document. `sub` on `min` or `rows` is refused with `422 bad_line`.
 - **Layout.** Stacked items render `.atrium-line-top` (`12 px` / `14 px` line-height, `text` `500` weight) above `.atrium-line-sub` (`11.5 px` / `13 px` line-height, `12×12` inline glyph, `6 px` tall meter `56 px` full / `34 px` in `short` with `10 px` cutout pace mark), stretching flush across both rows while leaving single-line frames unchanged (`30 px` tall). In `min`, stacked frames collapse to a single line with meters drawn as `2 px` hairlines underneath.
 
+#### A figure that moves (Task #514)
+
+With `runway` a widget puts a small figure on the lower edge of the header, in the space between the tabs and the first line or app. It describes the figure as points and the board moves it, also with the widget closed. No paths, markup or addresses go in. A line may have words, a figure or both.
+
+```js
+const box = (x, y, w, h) => [x, y, x + w, y, x + w, y + h, x, y + h];
+const pose = (left, right, y = 4) => [box(left, 22, 4, 6), box(right, 22, 4, 6), box(4, y, 20, 26 - y)];
+await LyraWidget.island.set({
+  v: 1,
+  runway: {
+    size: [28, 28],
+    shapes: [{ fill: 'ink2' }, { fill: 'ink' }, { fill: 'ink', edge: 1 }],
+    poses: { rest: pose(6, 18, 8), stand: pose(12, 12), a: pose(8, 16), b: pose(16, 8), low: pose(6, 18, 14), lower: pose(6, 18, 15) },
+    clips: {
+      walk: { poses: ['a', 'stand', 'b', 'stand'], ms: 1000, step: 16 },
+      sleep: { poses: ['low', 'lower'], ms: 4000 },
+      nod: { poses: ['stand', 'rest'], ms: [200, 400], hold: [300, 0] },
+    },
+    idle: ['nod'],
+    night: [23, 7],
+    actions: [{ text: 'Walk to the other end', go: 'far' }, { text: 'Always asleep', mode: 'sleep', off: 'Wake up' }],
+  },
+});
+```
+
+| Field | Meaning |
+| --- | --- |
+| `size` | `[width, height]` in px, 8 to 64 by 8 to 36. |
+| `grid` | Steps in one px, 1 to 8 (1 if left out). Points and `step` count in these. |
+| `shapes` | 1 to 16 shapes from back to front, `{fill, edge?}`. `fill` is `ink`, `ink2`, `mark`, `accent`, `ok`, `warn` or `muted`, and each has a light and a dark colour. `edge: 1` sets a shape off from those behind it with a thin line in the colour of the header. |
+| `poses` | 1 to 40 poses by name. A pose has a list `[x, y, x, y, ...]` for each shape: 3 to 40 points as whole numbers, counted from the upper left corner. A shape has as many points in every pose as in the others, because each point moves on to its place in the next pose. The outline is a soft closed curve through the middle of each side. `rest` is required. Every pose faces right; the board mirrors it. |
+| `clips` | Up to 24 movements by name. `walk: {poses, ms, step}` and `sleep: {poses, ms}` go round and round: `ms` is the time of one round (300 to 20000) and `step` the way it goes in one, 4 to 40 px a second. Every other clip plays once: `{poses, ms, hold?}`, where `ms` (60 to 5000) is the time it takes to a pose and `hold` (up to 10000) the time it stays there, as one number for all poses or a list with one for each. A clip has up to 12 poses and takes up to 20 s. |
+| `idle` | Up to 12 names of clips that play now and then while it rests. A name that is listed twice plays more often. |
+| `night` | `[from, to]`, the hours on the reader's clock in which it sleeps. |
+| `mode` | `auto` (if left out), `rest` (it does not walk) or `sleep`. |
+| `actions` | Up to 4 buttons for the card that opens on a click: `{text, go: 'far'}` walks to the other end, `{text, play}` plays a clip, and `{text, mode, off}` switches to `rest` or `sleep` and, with the words in `off`, back again. |
+
+A name is a small letter and up to 23 more letters, digits, `_` or `-`. The board uses these if they are there: the poses `stand` (before and after a walk, close to the first pose of `walk`) and `turn` (the same from both sides; it changes direction in it), and the clips `start` and `stop` (to get up and to sit down again), `doze` and `wake`, `look` (the pointer is near; the last pose stays), `notice` (the reader was mentioned or asked something) and `stir` (the same while it sleeps).
+
+- **When it moves is up to the board.** It walks every two to five minutes, for 40 seconds at most, and rests in between without costing a frame. It does not set off while someone types, stops before the pointer reaches it, and turns to a pointer behind it. With reduced motion it shows `rest`, or the first pose of `sleep`, and stands still.
+- **Feet that do not slide.** A point on the ground has to go back by `step` divided by the number of poses from each pose of `walk` to the next. Then it stays where it is on the screen.
+- **Room.** Words come first, and nothing in the header moves for a figure. It walks with 120 px of free space, stays in place with 60, and is hidden with less. Only the first widget with a `runway` shows it.
+- **The Owner's choice.** A `mode` chosen in the card is saved with the line. A new line without `mode` keeps it, and one with `mode` replaces it (`auto` ends it).
+- **Size.** A `runway` holds up to 12 KB, next to the 4 KB of the line.
+
+With a `runway`, `set()` also returns how it stands in this window: `{on, runway: {on, state, width, taken, mode}}`. `state` is `roam`, `still` or `hidden`, `width` the free space in px, and `taken` is true while another widget's figure has the place. `LyraWidget.island.onRunway(callback)` reports the same at once and whenever it changes, and returns a function that ends it. A widget can use it to say why there is nothing to see.
+
 A call can fail with `bad_line`, `too_large`, `rate_limited` (20 calls in 10 s), `not_allowed` or `offline`. After a widget has read a local file, its lines stay in that tab for the rest of the run and are not saved.
 
 ### HTTP
@@ -820,7 +867,7 @@ All of it is Owner-only, with the board's cookie. Every call returns `{bar: {rev
 | `409 bar_full` | Four widgets are on already. |
 | `409 bar_off` | The widget is not on, so there is no line to replace. |
 | `409 stale_bar` | `message_ids` is not the current list. |
-| `413 too_large` | The line is over 4 KB. |
+| `413 too_large` | The line is over 4 KB, or its `runway` over 12 KB. |
 | `422 bad_line`, `422 bad_atrium_bar` | The line or the request is malformed. |
 | `429 rate_limited` | More than 240 changes in a minute, with `retry_after`. |
 

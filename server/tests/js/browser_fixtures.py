@@ -41,6 +41,8 @@ def quiet_tls_disconnects(case):
 
 
 class BrowserHTTPServer(ThreadingHTTPServer):
+  request_queue_size = 128          # like web.py: with Python's 5, a page that asks for all its files at once loses some
+
   def handle_error(self, request, client_address):
     if not isinstance(sys.exc_info()[1], CLIENT_DISCONNECTS):
       super().handle_error(request, client_address)

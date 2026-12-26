@@ -37,7 +37,7 @@
   const BUNDLE_KEEP = { count: 32, bytes: 8 * 1024 * 1024, waitMs: 250 };
   // Task #454: what widgets save in this browser. One JSON map per viewer and widget; the total is over all of them.
   const STORE_PREFIX = 'lyra:wstore:v1:';
-  const ISLAND_MAX = { json: 16384, calls: 20, callsMs: 10000, waitMs: 10000 };
+  const ISLAND_MAX = { json: 18432, calls: 20, callsMs: 10000, waitMs: 10000 };
   const STORE_MAX = { keyLength: 64, keys: 64, bytes: 64 * 1024, total: 1024 * 1024, calls: 300, callsMs: 10000 };
   const STORE_RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
   const FRAME_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; " +
@@ -823,7 +823,7 @@
     const unlisten = (target, type, fn, opts) => apply(off, target, [type, fn, typeof opts === 'object' && opts ? opts : !!opts]);
     const me = document.currentScript;
     if (me) me.remove();
-    const subs = { state: [], theme: [], viewport: [], restore: [], chat: [], avatars: [], audio: [], records: [] };
+    const subs = { state: [], theme: [], viewport: [], restore: [], chat: [], avatars: [], audio: [], records: [], runway: [] };
     const pending = new Map();
     const calls = new Map();                     // chat, avatar, audio and media requests waiting for the host's answer
     const faces = Object.create(null);           // principal id -> data: URI (or null) the host has given
@@ -896,7 +896,7 @@
       audio: !!(FEAT && FEAT.audio), media: !!(FEAT && FEAT.media),
       files: !!(FEAT && FEAT.files), hdf5: !!(FEAT && FEAT.files && FEAT.hdf5), records: !!(FEAT && FEAT.records),
       open: !!(FEAT && FEAT.open), openTask: !!(FEAT && FEAT.open), storage: !!(FEAT && FEAT.storage),
-      island: !!(FEAT && FEAT.island), islandMeter: !!(FEAT && FEAT.island), stackedHeaderLine: !!(FEAT && FEAT.island), watch: !!(FEAT && FEAT.watch),
+      island: !!(FEAT && FEAT.island), islandMeter: !!(FEAT && FEAT.island), stackedHeaderLine: !!(FEAT && FEAT.island), headerRunway: !!(FEAT && FEAT.island), watch: !!(FEAT && FEAT.watch),
     });
     const send = (msg) => { if (port) apply(post, port, [msg]); };
     const onCancelledRelease = (ev) => {
@@ -1845,6 +1845,7 @@
     }
     // Header line (Task #461): a short text the board shows in the Owner's desktop header, also while the widget is closed.
     // The widget describes it as data; only the Owner turns it on. set() resolves to { on }.
+    let runwayNow = null;
     if (feat.island) {
       api.island = freeze({
         set(line) {
@@ -1854,6 +1855,17 @@
             : promReject({ code: 'bad_line', message: 'A header line is an object that JSON can hold.' });
         },
         clear() { return callMedia('lw:island', { json: null }); },
+        // Task #514: how the widget's runway stands in this window: { on, state, width, taken, mode }. Known once set() has
+        // given one, and told again whenever it changes.
+        onRunway(cb) {
+          if (typeof cb !== 'function') return () => {};
+          subs.runway.push(cb);
+          if (runwayNow) { try { cb(runwayNow); } catch (e) { report(e); } }
+          return () => {
+            const idx = subs.runway.indexOf(cb);
+            if (idx >= 0) subs.runway.splice(idx, 1);
+          };
+        },
       });
     }
     // Task #505: read-only cross-widget public state reads and live subscriptions (viewer ACL authoritative on server).
@@ -2294,6 +2306,8 @@
         if (feat.avatars) emit('avatars', keepFaces(m.avatars));
       } else if (m.type === 'lw:audio-state') {
         if (feat.audio && m.state) emit('audio', m.state);
+      } else if (m.type === 'lw:runway') {
+        if (feat.island && m.state) { runwayNow = freeze(m.state); emit('runway', runwayNow); }
       } else if (m.type === 'lw:records') {
         if (feat.records) emit('records', { rev: m.rev });
       } else if (m.type === 'lw:watch') {
@@ -6316,12 +6330,13 @@
       if (++W.islandCalls.n > ISLAND_MAX.calls) return fail('rate_limited', 'Too many header updates. Wait a few seconds.');
       const json = m.json === null ? null : m.json;
       if (json !== null && typeof json !== 'string') return fail('bad_line', 'A header line is an object that JSON can hold.');
-      if (json && json.length > ISLAND_MAX.json) return fail('too_large', 'A header line holds up to 4 KB.');
+      if (json && json.length > ISLAND_MAX.json) return fail('too_large', 'A header line holds up to 4 KB, and 12 KB more for a runway.');
       // What a widget reads from local files ends with that run, as with storage: such a line stays in this tab.
       const files = filesMod && filesMod.getBarState(W);
       let timer = setTimeout(() => { timer = null; fail('offline', 'Lyra could not load the header bar.'); }, ISLAND_MAX.waitMs);
       host.atrium('line', {
         mid: W.mid, json, taint: !!(files && files.localRead), over: () => W.port !== port,
+        tell: (state) => { if (W.port === port) port.postMessage({ type: 'lw:runway', state }); },
         reply: (ok, result) => {
           if (timer == null) return;
           clearTimeout(timer);

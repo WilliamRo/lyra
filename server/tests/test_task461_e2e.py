@@ -162,7 +162,7 @@ class Task461E2E(_Line, unittest.TestCase):
     c.eval(SPY)
     self.show(c, mid)
     self.assertEqual(self.frame(c, 'Zones', '[LyraWidget.features.island, Object.isFrozen(LyraWidget.island), Object.keys(LyraWidget.island)]'),
-                     [True, True, ['set', 'clear']])
+                     [True, True, ['set', 'clear', 'onRunway']])
     self.assertEqual(self.frame(c, 'Zones', '__boot'), {'on': False})
     self.assertIsNone(self.seen(c))
     self.assertEqual(c.eval('__bar'), [])                                      # off means no request at all

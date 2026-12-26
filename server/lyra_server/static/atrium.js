@@ -917,6 +917,12 @@
   var LINE_FIELD_RE = /^[A-Za-z0-9_.-]{1,80}$/;
   var LINE_FIELD_DEPTH = 4;
   var LINE_FORBIDDEN_KEYS = ['__proto__', 'constructor', 'prototype'];
+  // Task #514: a figure that moves in the free part of the header, with a budget of its own.
+  var RUNWAY_MAX = { bytes: 12288, clipMs: 20000, slow: 4, fast: 40 };      // a walk, in px a second
+  var RUNWAY_FILLS = ['ink', 'ink2', 'mark', 'accent', 'ok', 'warn', 'muted'];
+  var RUNWAY_MODES = ['auto', 'rest', 'sleep'];
+  var RUNWAY_LOOPS = ['walk', 'sleep'];                                      // clips that go round; every other clip is played once
+  var RUNWAY_NAME_RE = /^[a-z][A-Za-z0-9_-]{0,23}$/;                         // never like a number: a browser would put such keys first
 
   function lineBad(message, code) { throw { code: code || 'bad_line', message: message }; }
 
@@ -1165,6 +1171,158 @@
     return out;
   }
 
+  // --- A figure that moves (Task #514) ---
+
+  function hasOwn(value, key) { return Object.prototype.hasOwnProperty.call(value, key); }
+
+  function runwayWhole(value, low, high, where) {
+    if (!Number.isInteger(value) || value < low || value > high) lineBad(where + ': a whole number from ' + low + ' to ' + high);
+    return value;
+  }
+
+  function runwayList(value, low, high, where) {
+    if (!Array.isArray(value) || value.length < low || value.length > high) lineBad(where + ': a list of ' + low + ' to ' + high);
+    return Array.from(value);
+  }
+
+  function runwayNames(value, high, where) {
+    var names = value && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value) : [];
+    if (!names.length || names.length > high) lineBad(where + ': 1 to ' + high + ', by name');
+    names.forEach(function (name) {
+      if (!RUNWAY_NAME_RE.test(name)) lineBad(where + ': a name is 1 to 24 letters, digits, - or _, and starts with a small letter');
+    });
+    return names;
+  }
+
+  function runwayLabel(value, where) {
+    var text = typeof value === 'string' ? lineCleanText(value) : '';
+    if (Array.from(text).length > 40 || !LINE_VISIBLE_RE.test(text)) lineBad(where + ': 1 to 40 characters of text');
+    return text;
+  }
+
+  // A closed outline as x0, y0, x1, y1, ... in whole steps of the grid. No point lies outside the figure's box.
+  function runwayOutline(value, box, points, where) {
+    if (!Array.isArray(value) || value.length % 2 || value.length < 6 || value.length > 80) lineBad(where + ': 3 to 40 points as x0, y0, x1, y1');
+    if (points && value.length !== points) lineBad(where + ': as many points as in the first pose');
+    return Array.from(value, function (at, i) {
+      if (!Number.isInteger(at) || at < 0 || at > box[i % 2]) {
+        lineBad(where + ': whole numbers from 0 to ' + box[0] + ' across and 0 to ' + box[1] + ' down');
+      }
+      return at;
+    });
+  }
+
+  // Every pose has the same shapes with the same number of points, so one can turn into the next point by point.
+  function runwayPoses(value, shapes, box, where) {
+    var out = {}, first = null;
+    runwayNames(value, 40, where).forEach(function (name) {
+      var at = where + '.' + name, pose = value[name];
+      if (!Array.isArray(pose) || pose.length !== shapes) lineBad(at + ': one outline for each shape');
+      out[name] = Array.from(pose, function (o, i) { return runwayOutline(o, box, first && first[i].length, at + '[' + i + ']'); });
+      first = first || out[name];
+    });
+    if (!hasOwn(out, 'rest')) lineBad(where + ': needs a pose with the name rest');
+    return out;
+  }
+
+  // One number for all poses of a clip, or a list with one for each.
+  function runwayEach(value, low, high, count, where) {
+    if (!Array.isArray(value)) return runwayWhole(value, low, high, where);
+    if (value.length !== count) lineBad(where + ': one number, or one for each pose');
+    return Array.from(value, function (v) { return runwayWhole(v, low, high, where); });
+  }
+
+  function runwayClip(name, value, poses, grid, where) {
+    var loop = RUNWAY_LOOPS.indexOf(name) !== -1;
+    lineOnly(value, name === 'walk' ? ['poses', 'ms', 'step'] : loop ? ['poses', 'ms'] : ['poses', 'ms', 'hold'], where);
+    var out = { poses: runwayList(value.poses, 1, 12, where + '.poses') }, count = out.poses.length;
+    if (!out.poses.every(function (pose) { return typeof pose === 'string' && hasOwn(poses, pose); })) lineBad(where + '.poses: names of poses');
+    if (loop) out.ms = runwayWhole(value.ms, 300, RUNWAY_MAX.clipMs, where + '.ms');         // once round
+    else {                                                                   // ms leads to each pose, hold keeps it
+      var sum = function (v) { return Array.isArray(v) ? v.reduce(function (n, m) { return n + m; }, 0) : v * count; };
+      out.ms = runwayEach(value.ms, 60, 5000, count, where + '.ms');
+      var hold = value.hold == null ? 0 : runwayEach(value.hold, 0, 10000, count, where + '.hold');
+      if (sum(hold)) out.hold = hold;
+      if (sum(out.ms) + sum(hold) > RUNWAY_MAX.clipMs) lineBad(where + ': up to ' + RUNWAY_MAX.clipMs / 1000 + ' seconds');
+    }
+    if (name === 'walk') {                                                   // the way of one round, so that a foot on the ground stays where it is
+      out.step = runwayWhole(value.step, 1, 10000, where + '.step');
+      if (out.step * 1000 < RUNWAY_MAX.slow * grid * out.ms || out.step * 1000 > RUNWAY_MAX.fast * grid * out.ms) {
+        lineBad(where + ': goes ' + RUNWAY_MAX.slow + ' to ' + RUNWAY_MAX.fast + ' px a second');
+      }
+    }
+    return out;
+  }
+
+  function runwayPlayed(name, clips, where) {
+    if (typeof name !== 'string' || RUNWAY_LOOPS.indexOf(name) !== -1 || !hasOwn(clips, name)) lineBad(where + ': the name of a clip that is played once');
+    return name;
+  }
+
+  function runwayMode(value, clips, where) {
+    if (RUNWAY_MODES.indexOf(value) === -1) lineBad(where + ': auto, rest or sleep');
+    if (value === 'sleep' && !hasOwn(clips, 'sleep')) lineBad(where + ': needs a clip with the name sleep');
+    return value;
+  }
+
+  // A button of the figure's card: play a clip once, walk to the far end, or turn a mode on and off again.
+  function runwayAction(value, clips, where) {
+    lineOnly(value, ['text', 'play', 'go', 'mode', 'off'], where);
+    var kind = ['play', 'go', 'mode'].filter(function (k) { return value[k] != null; });
+    if (kind.length !== 1) lineBad(where + ': one of play, go and mode');
+    var out = { text: runwayLabel(value.text, where + '.text') };
+    if (kind[0] === 'play') out.play = runwayPlayed(value.play, clips, where + '.play');
+    else if (kind[0] === 'go') {
+      if (value.go !== 'far' || !hasOwn(clips, 'walk')) lineBad(where + '.go: far, with a clip with the name walk');
+      out.go = 'far';
+    } else {
+      out.mode = runwayMode(value.mode, clips, where + '.mode');
+      if (out.mode === 'auto') lineBad(where + '.mode: rest or sleep');
+      out.off = runwayLabel(value.off, where + '.off');
+    }
+    if (kind[0] !== 'mode' && value.off != null) lineBad(where + ': off goes with mode');
+    return out;
+  }
+
+  // A small figure for the free part of the header: shapes, poses made of points, and clips made of poses. It says nothing about
+  // where it is or how often it moves. That is up to the board (atrium-runway.js).
+  function checkRunway(value, where) {
+    lineOnly(value, ['size', 'grid', 'shapes', 'poses', 'clips', 'idle', 'night', 'mode', 'actions'], where);
+    if (!Array.isArray(value.size) || value.size.length !== 2) lineBad(where + '.size: width and height in px');
+    var out = { size: [runwayWhole(value.size[0], 8, 64, where + '.size'), runwayWhole(value.size[1], 8, 36, where + '.size')] };
+    var grid = value.grid == null ? 1 : runwayWhole(value.grid, 1, 8, where + '.grid'), clips = {};
+    if (grid > 1) out.grid = grid;                                           // so many steps in one px
+    out.shapes = runwayList(value.shapes, 1, 16, where + '.shapes').map(function (shape, i) {
+      var at = where + '.shapes[' + i + ']';
+      lineOnly(shape, ['fill', 'edge'], at);
+      if (RUNWAY_FILLS.indexOf(shape.fill) === -1) lineBad(at + '.fill: ' + RUNWAY_FILLS.join(', '));
+      if (shape.edge != null && [true, false, 0, 1].indexOf(shape.edge) === -1) lineBad(at + '.edge: true or false');
+      return shape.edge ? { fill: shape.fill, edge: true } : { fill: shape.fill };
+    });
+    out.poses = runwayPoses(value.poses, out.shapes.length, out.size.map(function (n) { return n * grid; }), where + '.poses');
+    if (value.clips != null) {
+      runwayNames(value.clips, 24, where + '.clips').forEach(function (name) {
+        clips[name] = runwayClip(name, value.clips[name], out.poses, grid, where + '.clips.' + name);
+      });
+      out.clips = clips;
+    }
+    if (value.idle != null) {                                                // a name that is there twice comes up twice as often
+      out.idle = runwayList(value.idle, 1, 12, where + '.idle').map(function (name) { return runwayPlayed(name, clips, where + '.idle'); });
+    }
+    if (value.night != null) {
+      var night = runwayList(value.night, 2, 2, where + '.night');
+      if (!hasOwn(clips, 'sleep')) lineBad(where + '.night: needs a clip with the name sleep');
+      out.night = night.map(function (h) { return runwayWhole(h, 0, 23, where + '.night'); });
+      if (night[0] === night[1]) lineBad(where + '.night: ends at another hour than it starts');
+    }
+    if (value.mode != null && runwayMode(value.mode, clips, where + '.mode') !== 'auto') out.mode = value.mode;
+    if (value.actions != null) {
+      out.actions = runwayList(value.actions, 1, 4, where + '.actions').map(function (a, i) { return runwayAction(a, clips, where + '.actions[' + i + ']'); });
+    }
+    if (utf8Bytes(JSON.stringify(out)).length > RUNWAY_MAX.bytes) lineBad('A runway holds up to 12 KB.', 'too_large');
+    return out;
+  }
+
   function lineDocWidgetIds(doc) {
     var ids = new Set();
     var scan = function (obj) {
@@ -1194,10 +1352,11 @@
 
   // The line in its one stored form (defaults left out, fixed field order). Throws { code, message }.
   function checkLine(value) {
-    lineOnly(value, ['v', 'frames', 'rows'], 'line');
+    lineOnly(value, ['v', 'frames', 'rows', 'runway'], 'line');
     if (value.v !== 1) lineBad('line: starts with v: 1');
-    var frames = value.frames, rows = value.rows;
-    if (!Array.isArray(frames) || !frames.length || frames.length > LINE_MAX.frames) lineBad('frames: 1 to ' + LINE_MAX.frames);
+    var frames = value.frames, rows = value.rows, runway = value.runway, least = runway == null ? 1 : 0;     // a figure needs no words
+    if (frames == null && !least) frames = [];                               // and is stored with an empty list, which boards from before can read
+    if (!Array.isArray(frames) || frames.length < least || frames.length > LINE_MAX.frames) lineBad('frames: 1 to ' + LINE_MAX.frames);
     if (rows != null && (!Array.isArray(rows) || rows.length > LINE_MAX.rows)) lineBad('rows: up to ' + LINE_MAX.rows);
     var out = { v: 1, frames: Array.from(frames, function (f, i) { return lineFrame(f, 'frames[' + i + ']'); }) };
     for (var i = 1; i < out.frames.length; i++) {
@@ -1206,6 +1365,7 @@
     if (rows && rows.length) out.rows = Array.from(rows, function (r, i) { return lineRow(r, 'rows[' + i + ']'); });
     if (lineDocWidgetIds(out).size > LINE_MAX.widgets) lineBad('line: at most ' + LINE_MAX.widgets + ' distinct widgets');
     if (utf8Bytes(JSON.stringify(out)).length > LINE_MAX.bytes) lineBad('A header line holds up to 4 KB.', 'too_large');
+    if (runway != null) out.runway = checkRunway(runway, 'runway');
     return out;
   }
 
@@ -2479,7 +2639,7 @@
       if (tb && typeof root.ResizeObserver === 'function') {
         ro = new root.ResizeObserver(scheduleRowCheck);
         [tb].concat(Array.from(tb.children), nav ? Array.from(nav.children) : []).forEach(function (n) {
-          if (n !== barEl && n !== lineBox && n !== lineProbe) ro.observe(n);
+          if (n !== barEl && n !== lineBox && n !== lineProbe && !(runFig && n === runFig.box)) ro.observe(n);
         });
       }
       if (nav && typeof root.MutationObserver === 'function') {
@@ -6576,6 +6736,12 @@
     var lineBtns = new Map();                              // mid -> { btn, sig, spans }
     var lineFree = -1, lineShape = '', lineTight = { key: '', on: false }, lineSeq = 0;
     var lineFonts = false, lineAlone = false;
+    // Task #514: at most one figure, that of the first widget that has one, in the strip between the tabs and the lines.
+    var RUN = { roam: 120, still: 60, gap: 12 };           // px of the strip to walk in and to sit in; px kept free beside it
+    var run = { mid: 0, state: 'hidden', width: 0 }, runDoc = null, runFig = null, runCell = null, runLoading = false;
+    var runTell = new Map();                               // mid -> { over, tell, sig }: open widgets that want to know how it stands
+    var runCalls = null, runTyped = -Infinity, runFoot = 0;
+    var runCalm = root.matchMedia ? root.matchMedia('(prefers-reduced-motion: reduce)') : null;
     // Task #505: live public state cache for { widget, field } pieces in the Owner's desktop header bar.
     // Keyed by `${targetMid}:${barMid}` so each header-bar widget fetches with `?by=<barMid>` under its own dual-principal ACL.
     var lineWatchData = new Map();     // key -> { ok: boolean, pub: object | null }
@@ -6713,6 +6879,7 @@
       if (!info || !isOwnerRole()) return;
       var mid = Number(info.mid), last = lineLast.get(mid);
       if (info.gone) {
+        runTell.delete(mid);
         if (!last) return;
         last.gone = true;
         if (!last.fresh || last.taint) lineLast.delete(mid);
@@ -6720,10 +6887,9 @@
         lineSync(true);
         return;
       }
-      var line = null;
+      var line = null, given = null;
       try {
         if (info.json != null) {
-          var given = null;
           try { given = JSON.parse(info.json); } catch (_e) { /* refused below */ }
           line = checkLine(given);
         }
@@ -6735,8 +6901,12 @@
       (bar.rev < 0 ? fetchLayout() : Promise.resolve()).then(function () {
         if (sess !== curSessionGen() || info.over()) return;
         if (bar.rev < 0) { info.reply(false, { code: 'offline', message: 'Lyra is offline.' }); return; }
-        var it = barItem(mid), json = line && JSON.stringify(line);
-        var same = !!it && json === (lineDoc(it) && JSON.stringify(lineDoc(it)));
+        var it = barItem(mid), held = it && lineDoc(it), figure = !!(line && line.runway);
+        // A mode the Owner has chosen stays as long as the widget says nothing about it.
+        if (figure && given.runway.mode == null && held && held.runway && held.runway.mode) line = runWithMode(line, held.runway.mode) || line;
+        if (figure && info.tell) runTell.set(mid, { over: info.over, tell: info.tell, sig: '' });
+        else runTell.delete(mid);
+        var json = line && JSON.stringify(line), same = !!it && json === (held && JSON.stringify(held));
         var was = lineLast.get(mid);
         lineLast.set(mid, { doc: line, json: json, at: Date.now(), taint: !!info.taint, gone: false, fresh: !!it && (!same || !!(was && was.fresh)) });
         if (it) {
@@ -6745,7 +6915,8 @@
           syncLineWidgetRefs();
           if (!same) lineSync(true);
         }
-        info.reply(true, { on: !!it });
+        runReport();
+        info.reply(true, figure ? { on: !!it, runway: runState(mid) } : { on: !!it });
       });
     }
 
@@ -6845,10 +7016,11 @@
         applyBar(data && data.bar);
         if (!on || !barItem(mid)) return;
         if (cur && cur.fresh && !cur.taint) lineSave(mid);
-        var place = lineBtns.get(mid);
-        if (!place || !place.btn.isConnected) {
-          host.toast && host.toast(lineDoc(barItem(mid)) ? 'It is on, but the header has no room for it right now.'
-            : 'It is on. It shows as soon as the widget has something to say.');
+        var place = lineBtns.get(mid), line = lineDoc(barItem(mid));
+        if ((!place || !place.btn.isConnected) && !(run.mid === mid && run.state !== 'hidden')) {
+          host.toast && host.toast(!line ? 'It is on. It shows as soon as the widget has something to say.'
+            : line.runway && run.mid !== mid && run.mid ? 'It is on, but another widget already uses the free part of the header.'
+              : 'It is on, but the header has no room for it right now.');
         }
       }, function (err) {
         if (gen !== curGen() || sessGen !== curSessionGen()) return;
@@ -6868,8 +7040,10 @@
       var nav = tb.querySelector('.tabs');
       var tabs = nav ? Array.from(nav.querySelectorAll('.tab')).filter(function (t) { return t.getClientRects().length; }) : [];
       lineFonts = lineFonts || !doc.fonts || doc.fonts.status === 'loaded';       // later fonts are not the header's
-      var key = [root.innerWidth, curated.length, bar.items.map(function (it) { return it.message_id; }).join(), tabs.length, lineFonts].join('/');
+      var lines = bar.items.filter(function (it) { var line = lineDoc(it); return !(line && line.runway && !line.frames.length); });      // not for a figure alone
+      var key = [root.innerWidth, curated.length, lines.map(function (it) { return it.message_id; }).join(), tabs.length, lineFonts].join('/');
       if (key === lineTight.key) return lineTight.on;
+      if (!lines.length) { lineTight = { key: key, on: false }; return false; }
       var zoom = tb.offsetWidth > 0 ? tb.getBoundingClientRect().width / tb.offsetWidth : 1;
       var room = rowRoom() || 0;
       tabs.forEach(function (t) {
@@ -6895,6 +7069,7 @@
     }
 
     function removeLine() {
+      runDrop();
       lineClose(false);
       root.clearTimeout(lineTimer);
       lineTimer = 0;
@@ -6932,7 +7107,10 @@
       var free = Math.floor((rowRoom() || 0) + gain - (next === barEl ? barEl.offsetWidth + 8 : 0));
       lineBox.style.right = Math.round(tb.clientWidth - (next.getBoundingClientRect().left - tb.getBoundingClientRect().left) / zoom + 8) + 'px';
       if (redraw || free !== lineFree || lineAlone !== !barEl) { lineFree = free; lineDraw(); }
-      else if (lineCard) linePlaceCard();
+      else {
+        runSync();
+        linePlaceCard();
+      }
     }
 
     // --- 3. Drawing ---
@@ -7156,6 +7334,7 @@
       }
       lineAlone = !barEl;
       order.forEach(function (b, at) { b.setAttribute('tabindex', lineAlone && at === order.length - 1 ? '0' : '-1'); });
+      runSync();
       if (lineCard) linePaintCard(now);
       lineArm(now);
     }
@@ -7190,8 +7369,8 @@
 
     // Left and Right run through the lines and the apps as one row.
     function moveInRow(btn, k) {
-      var btns = [lineBox, barEl].reduce(function (all, box) {
-        return all.concat(box ? Array.from(box.querySelectorAll('.atrium-line-item, .atrium-cell')) : []);
+      var btns = [runFig && runFig.box, lineBox, barEl].reduce(function (all, box) {
+        return all.concat(box && !box.hidden ? Array.from(box.querySelectorAll('.atrium-figure, .atrium-line-item, .atrium-cell')) : []);
       }, []);
       var idx = btns.indexOf(btn);
       if (idx === -1) return;
@@ -7213,7 +7392,7 @@
     function lineArm(now) {
       root.clearTimeout(lineTimer);
       lineTimer = 0;
-      if (!lineBox || doc.hidden || !bar.items.some(lineDoc)) return;
+      if (!lineBox || doc.hidden || !(lineCard || bar.items.some(function (it) { var line = lineDoc(it); return !!line && line.frames.length > 0; }))) return;
       var quick = false, wait = 5000;
       var look = function (pieces) { quick = quick || pieces.some(function (p) { return p.clock === 'hms' || p.count; }); };
       lineBtns.forEach(function (c) {
@@ -7253,13 +7432,15 @@
 
     // --- 5. The opened card ---
 
-    function linePress(mid) {
-      if (lineCard && lineCard.mid === mid) { lineClose(true); return; }
+    // figure: pressed on the figure, not on words. Its card always opens: that is where it can be stopped or taken away.
+    function linePress(mid, figure) {
+      if (lineCard && lineCard.mid === mid && lineCard.figure === !!figure) { lineClose(true); return; }
       var it = barItem(mid), line = it && lineDoc(it), now = Date.now();
       if (!line) return;
-      if (!lineRows(line, now).length) { lineOpenWidget(it); return; }
+      if (!figure && !lineRows(line, now).length) { lineOpenWidget(it); return; }
       closePopovers(false);
       lineClose(false);
+      var acts = makeNode(doc, 'div', { class: 'atrium-line-acts', hidden: !figure });
       var rows = makeNode(doc, 'div', { class: 'atrium-line-rows' });
       var ico = makeNode(doc, 'span', { class: 'atrium-line-ico' });
       var title = makeNode(doc, 'h3');
@@ -7272,11 +7453,13 @@
       var el = makeNode(doc, 'div', { id: 'atrium-line-card', class: 'atrium-pop is-line', role: 'dialog', tabindex: '-1' }, [
         makeNode(doc, 'div', { class: 'atrium-line-head' }, [ico, title, open]),
         rows,
+        acts,
         makeNode(doc, 'div', { class: 'atrium-line-foot' }, [note, off]),
       ]);
-      lineCard = { mid: mid, el: el, rows: rows, ico: ico, title: title, note: note, icon: null, texts: [], held: 0 };
+      lineCard = { mid: mid, figure: !!figure, el: el, rows: rows, acts: acts, ico: ico, title: title, note: note, icon: null, texts: [], held: 0 };
       stageHost().appendChild(el);
       linePaintCard(now);
+      runHold();
       lineCardEvents('addEventListener');
       open.focus({ preventScroll: true });
       lineArm(now);
@@ -7289,26 +7472,33 @@
       root[how]('blur', lineBlur);
     }
 
+    // What the card hangs from: the words of a line, or the figure, as long as that is still the one of the same widget.
+    function lineCardCell() {
+      return lineCard && lineCard.figure ? (run.mid === lineCard.mid ? runCell : null) : lineCard && lineBtns.get(lineCard.mid);
+    }
+
     function lineClose(restoreFocus) {
       if (!lineCard) return;
-      var card = lineCard, cell = lineBtns.get(card.mid);
+      var card = lineCard, cell = lineCardCell(), hung = card.figure ? runCell : cell;       // all figures share one button
       var inside = card.el.contains(doc.activeElement);
       lineCard = null;
       root.clearTimeout(card.held);
       lineCardEvents('removeEventListener');
       card.el.remove();
-      if (cell) {
-        cell.btn.setAttribute('aria-expanded', 'false');
-        cell.btn.removeAttribute('aria-controls');
+      if (hung) {
+        hung.btn.setAttribute('aria-expanded', 'false');
+        hung.btn.removeAttribute('aria-controls');
       }
-      if (!restoreFocus && !inside) return;
-      if (cell && cell.btn.isConnected) cell.btn.focus({ preventScroll: true });
-      else lineFocusAway();
+      if (restoreFocus || inside) {
+        if (cell && cell.btn.isConnected) cell.btn.focus({ preventScroll: true });
+        else lineFocusAway();
+      }
+      runHold();
     }
 
     function lineOutside(ev) {
       var t = ev.target;
-      if (!lineCard || !t || lineCard.el.contains(t) || (lineBox && lineBox.contains(t))) return;
+      if (!lineCard || !t || lineCard.el.contains(t) || (lineBox && lineBox.contains(t)) || (runFig && runFig.box.contains(t))) return;
       if (ev.type === 'focusin' && t === doc.body) return;
       lineClose(false);
     }
@@ -7339,15 +7529,16 @@
 
     // Rows are kept and only their text changes, so neither the focus nor a press gets lost.
     function linePaintCard(now) {
-      var card = lineCard, cell = lineBtns.get(card.mid);
+      var card = lineCard, cell = lineCardCell();
       if (!cell) { lineClose(false); return; }
       if (card.el.querySelector('button:active')) {
         root.clearTimeout(card.held);
         card.held = root.setTimeout(function () { if (lineCard === card) linePaintCard(Date.now()); }, 150);
         return;
       }
-      var view = cell.view, texts = [];
-      var icon = view.frame.icon || 'spark';
+      var view = cell.view, texts = [], frame = view.frame || {};
+      var icon = frame.icon || 'spark';
+      card.ico.hidden = card.figure;
       if (card.icon !== icon) { card.icon = icon; card.ico.replaceChildren(makeSvg(doc, icon, 17, 1.8)); }
       lineWrite(card.title, view.it.title);
       card.el.setAttribute('aria-label', view.it.title);
@@ -7380,6 +7571,8 @@
         gone.remove();
         if (lost) lineCardFocus(card.rows.children.length - 1);
       }
+      card.rows.hidden = !list.length;
+      if (card.figure) runPaintActs(card, view.line.runway);
       // How old a line is matters only once it may be out of date, and never for a clock.
       var last = lineLast.get(card.mid), at = last && last.fresh ? last.at : view.it.updated_at * 1000;
       var hasLive = function (row) {
@@ -7389,8 +7582,9 @@
           });
         });
       };
-      var ticks = hasLive(view.frame) || hasLive(view.frame.sub);
-      lineWrite(card.note, !ticks && now - at > 864e5 ? 'Updated ' + linePiece({ in: at }, now) : '');
+      var ticks = card.figure || hasLive(frame) || hasLive(frame.sub);
+      lineWrite(card.note, card.figure && run.state === 'still' && (view.line.runway.clips || {}).walk ? 'No room to walk'
+        : !ticks && now - at > 864e5 ? 'Updated ' + linePiece({ in: at }, now) : '');
       card.texts = texts;
       linePlaceCard();
     }
@@ -7401,13 +7595,13 @@
     }
 
     function linePlaceCard() {
-      var cell = lineCard && lineBtns.get(lineCard.mid);
-      if (cell && cell.btn.isConnected) positionPopover(lineCard.el, cell.btn, true);
+      var cell = lineCardCell();
+      if (cell && cell.btn.isConnected) positionPopover(lineCard.el, cell.btn, !lineCard.figure);
     }
 
     function lineOpenWidget(it) {
       if (!it) return;
-      var cell = lineBtns.get(it.message_id);
+      var cell = lineCard && lineCard.mid === it.message_id ? lineCardCell() : lineBtns.get(it.message_id);
       lineClose(false);
       ensureWidgetsReady().then(function (w) {
         if (w) w.openRuntime(it.message_id, { convId: it.conversation_id, title: it.title, triggerEl: cell && cell.btn, focus: true });
@@ -7440,8 +7634,178 @@
       }).catch(function () {});
     }
 
+    // --- 6. The figure (Task #514): atrium-runway.js moves it, this part gives it its room and listens for it ---
+
+    // Its strip lies over the header between the last tab and the first line, app or the search box. Words come first: the
+    // lines have taken their room when this is measured. Nothing in the header ever moves for a figure.
+    function runSync() {
+      var tb = lineBox && lineTopbar(), it = null, left = 0, width = 0;
+      if (tb) it = bar.items.find(function (i) { var l = lineDoc(i); return !!(l && l.runway); }) || null;
+      if (!it) { runDrop(); return; }
+      var line = lineDoc(it), nav = tb.querySelector('.tabs'), box = tb.getBoundingClientRect(), zoom = box.width / tb.offsetWidth;
+      var next = lineBox.firstElementChild || (barEl && barEl.isConnected ? barEl : doc.getElementById('qs-open'));
+      if (nav) left = (nav.getBoundingClientRect().left - box.left) / zoom + tabsSpan(nav, nav.getBoundingClientRect(), zoom);
+      left = Math.ceil(left) + RUN.gap;
+      width = Math.max(0, Math.floor((next.getBoundingClientRect().left - box.left) / zoom) - RUN.gap - left);
+      run = { mid: it.message_id, width: width, state: width < Math.max(RUN.still, line.runway.size[0]) ? 'hidden' : width < RUN.roam ? 'still' : 'roam' };
+      runReport();
+      if (run.state === 'hidden') { runHide(); return; }
+      if (!runFig && !runMake(tb)) return;
+      runCell.view = { it: it, line: line, frame: null };
+      runFig.box.hidden = false;
+      runFig.box.setAttribute('data-state', run.state);
+      runFig.btn.setAttribute('tabindex', barEl || lineBox.firstElementChild ? '-1' : '0');
+      if (runDoc !== line) { runDoc = line; runFig.show(line.runway, it.title); }
+      runFig.place(left, width, run.state === 'roam');
+      runFig.pause(!!doc.hidden);
+      runFoot = box.bottom + 40 * zoom;
+      runHold();
+      runNotice();
+    }
+
+    // The file comes with the first figure. When it cannot be loaded, a later change in the header tries again.
+    function runMake(tb) {
+      if (!root.LyraRunway) {
+        if (runLoading || !root.LyraLazy) return false;
+        runLoading = true;
+        root.LyraLazy.load('atrium-runway').then(function () { runLoading = false; runSync(); },
+          function () { root.setTimeout(function () { runLoading = false; }, 30000); });
+        return false;
+      }
+      runFig = root.LyraRunway.create({
+        document: doc, now: lineClock, random: Math.random, hour: function () { return new Date().getHours(); },
+        frame: function (fn) { return root.requestAnimationFrame(fn); }, unframe: function (id) { root.cancelAnimationFrame(id); },
+        later: function (fn, ms) { return root.setTimeout(fn, ms); }, unlater: function (id) { root.clearTimeout(id); },
+        calm: function () { return !!(runCalm && runCalm.matches); }, typing: function () { return lineClock() - runTyped < 15000; },
+      });
+      runCell = { btn: runFig.btn, view: null };
+      runFig.btn.setAttribute('aria-haspopup', 'dialog');
+      runFig.btn.setAttribute('aria-expanded', 'false');
+      runFig.btn.addEventListener('click', function () { linePress(run.mid, true); });
+      runFig.btn.addEventListener('keydown', function (ev) {
+        if (ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey || ['ArrowLeft', 'ArrowRight', 'Home', 'End'].indexOf(ev.key) === -1) return;
+        ev.preventDefault();
+        moveInRow(runFig.btn, ev.key);
+      });
+      runFig.btn.addEventListener('focus', runHold);
+      runFig.btn.addEventListener('blur', runHold);
+      tb.insertBefore(runFig.box, lineBox);
+      runCalls = null;
+      runEvents('addEventListener');
+      return true;
+    }
+
+    function runEvents(how) {
+      doc[how]('pointermove', runPointer, { passive: true });
+      doc.documentElement[how]('pointerleave', runPointer);
+      doc[how]('input', runType, true);
+      if (runCalm && runCalm[how]) runCalm[how]('change', runRefresh);
+    }
+
+    function runRefresh() { if (runFig) runFig.refresh(); }
+    function runType() { runTyped = lineClock(); }
+
+    function runHide() {
+      if (!runFig) return;
+      if (lineCard && lineCard.figure) lineClose(false);
+      var held = runFig.btn === doc.activeElement;
+      runFig.box.hidden = true;
+      runFig.pause(true);
+      runCalls = null;
+      if (held) lineFocusAway();
+    }
+
+    function runDrop() {
+      runHide();
+      run = { mid: 0, state: 'hidden', width: 0 };
+      runDoc = null;
+      if (runFig) {
+        runEvents('removeEventListener');
+        runFig.destroy();
+        runFig = runCell = null;
+      }
+      runReport();
+    }
+
+    // It stays where it is while its card is open, the keyboard is on it, or the apps are being arranged.
+    function runHold() {
+      if (runFig) runFig.hold(arranging || !!(lineCard && lineCard.figure) || (runFig.btn === doc.activeElement && runFig.btn.matches(':focus-visible')));
+    }
+
+    // Only the header and a little below it count. Everywhere else the pointer costs one comparison.
+    function runPointer(ev) {
+      if (run.state === 'hidden') return;
+      if (ev.type !== 'pointermove' || ev.pointerType === 'touch' || ev.clientY > runFoot) { runFig.point(null); return; }
+      var box = runFig.box.getBoundingClientRect();
+      runFig.point((ev.clientX - box.left) * runFig.box.offsetWidth / (box.width || 1));
+    }
+
+    // The badges on the Chats tab count what waits for the reader: messages that mention them and questions to them. The figure
+    // notices when there are more of them, and nothing else that arrives.
+    function runNotice() {
+      var calls = ['tab-mentions', 'tab-questions'].map(function (id) {
+        var badge = doc.getElementById(id);
+        return badge && !badge.hidden ? parseInt(badge.textContent.replace(/\D/g, ''), 10) || 1 : 0;
+      });
+      var more = !!runCalls && calls.some(function (n, i) { return n > runCalls[i]; });
+      runCalls = calls;
+      if (more) runFig.notice();
+    }
+
+    // How it stands in this window, for the widget: it may say why there is nothing to see.
+    function runState(mid) {
+      var it = barItem(mid), line = it && lineDoc(it), mine = run.mid === mid;
+      return { on: !!it, state: mine ? run.state : 'hidden', width: run.width, taken: !!it && !mine && run.mid > 0,
+        mode: (line && line.runway && line.runway.mode) || 'auto' };
+    }
+
+    function runReport() {
+      runTell.forEach(function (w, mid) {
+        if (w.over()) { runTell.delete(mid); return; }
+        var state = runState(mid), sig = JSON.stringify(state);
+        if (sig === w.sig) return;
+        w.sig = sig;
+        w.tell(state);
+      });
+    }
+
+    // The same line with this mode, or null for a figure that cannot do that.
+    function runWithMode(line, mode) {
+      try { return checkLine(Object.assign({}, line, { runway: Object.assign({}, line.runway, { mode: mode }) })); } catch (_e) { return null; }
+    }
+
+    // The Owner's choice is part of the line, so it is saved like one and holds on every device.
+    function runSetMode(mid, mode) {
+      var it = barItem(mid), last = lineLast.get(mid), line = it && lineDoc(it), next = line && line.runway && runWithMode(line, mode);
+      if (!next) return;
+      lineLast.set(mid, { doc: next, json: JSON.stringify(next), at: Date.now(), taint: !!(last && last.fresh && last.taint), gone: !last || last.gone, fresh: true });
+      lineSave(mid);
+      lineSync(true);
+    }
+
+    function runPaintActs(card, runway) {
+      var mid = card.mid, list = (runway.actions || []).filter(function (a) {
+        return a.mode || (a.go ? run.state === 'roam' : !(runCalm && runCalm.matches));
+      });
+      var sig = JSON.stringify([list, runway.mode]);
+      card.acts.hidden = !list.length;
+      if (card.sig === sig) return;
+      card.sig = sig;
+      var held = card.acts.contains(doc.activeElement);
+      card.acts.replaceChildren.apply(card.acts, list.map(function (a) {
+        var on = !!a.mode && runway.mode === a.mode;
+        return makeNode(doc, 'button', { type: 'button', class: 'atrium-line-act', text: on ? a.off : a.text, onclick: function () {
+          lineClose(true);
+          if (a.mode) runSetMode(mid, on ? 'auto' : a.mode);
+          else if (runFig) runFig.act(a);
+        } });
+      }));
+      if (held) lineCardFocus(-1);
+    }
+
     function lineReset() {
       lineWatchGen += 1;
+      runTell.clear();
       lineWatchData.clear();
       lineWatchInflight.clear();
       lineWatchRefetch.clear();
@@ -7459,6 +7823,7 @@
     }
 
     function lineWake() {
+      if (runFig) runFig.pause(doc.hidden || run.state === 'hidden');
       if (doc.hidden) { lineFlush(); root.clearTimeout(lineTimer); lineTimer = 0; }
       else { refreshLineWidgets(); lineTick(); }
     }
@@ -7930,11 +8295,7 @@
       }
       syncScrim();
       syncSheetScrollLock();
-      if (lineCard && lineCard.el && lineCard.el.isConnected) {
-        var cell = lineItems.get(lineCard.mid);
-        if (cell && cell.btn && cell.btn.isConnected) positionPopover(lineCard.el, cell.btn, true);
-        else positionPopover(lineCard.el, null, true);
-      }
+      linePlaceCard();
     }
     function onFedOrgState(ev) {
       var det = ev && ev.detail;
