@@ -16290,15 +16290,18 @@ class WiredBoardTests(unittest.TestCase):
     tab_info = c.eval("""(() => {
       const list = document.getElementById('conv-list');
       const kids = [...list.children];
-      const segIdx = kids.findIndex(el => el.classList.contains('conv-seg'));
       const pinIdx = kids.findIndex(el => el.dataset.group === 'pinned');
       const dmIdx = kids.findIndex(el => el.dataset.group === 'dm');
       const teamIdx = kids.findIndex(el => el.dataset.group === 'team');
+      const seg = list.querySelector('.conv-seg');
+      const segHostIdx = kids.findIndex(el => el.contains(seg));
+      const dmBody = document.getElementById('conv-group-dm');
+      const segBeforeBody = !!(seg && dmBody && seg.getBoundingClientRect().bottom <= dmBody.getBoundingClientRect().top + 1);
       const btns = [...document.querySelectorAll('.conv-seg .seg-btn')];
       const teamToggle = document.querySelector('[data-group="team"] .conv-group-toggle');
       const projBtn = btns[1];
       return {
-        segAfterPin: pinIdx >= 0 && segIdx > pinIdx && dmIdx > segIdx && teamIdx > dmIdx,
+        segAfterPin: pinIdx >= 0 && segHostIdx === dmIdx && dmIdx > pinIdx && teamIdx > dmIdx && segBeforeBody,
         labels: btns.map(b => b.querySelector('.seg-label').textContent),
         checked: btns.map(b => b.getAttribute('aria-checked')),
         teamCollapsed: teamToggle?.getAttribute('aria-expanded') === 'false',
@@ -18163,10 +18166,10 @@ class WiredBoardTests(unittest.TestCase):
     self.press(c, 'Enter', 'Enter', 13, '\r')
     c.wait_for(f"!$('qs-dialog').open && S.conv?.id === {target_dm['id']} && S.dmPage === 2", timeout=5)
     c.wait_for("""document.querySelectorAll('#conv-list .conv-group[data-group="dm"] .conv-row').length <= 10
-      && document.querySelector('#conv-list .conv-group[data-group="dm"] .list-pager')?.textContent.includes('2/')""", timeout=3)
-    self.board_click(c, '#conv-list .conv-group[data-group="dm"] .list-pager [data-pager-dir="prev"]')
+      && document.querySelector('#conv-list .conv-group[data-group="dm"] > .conv-group-head .pager')?.textContent.includes('2/')""", timeout=3)
+    self.board_click(c, '#conv-list .conv-group[data-group="dm"] > .conv-group-head .pager [data-pager-dir="prev"]')
     c.wait_for("""document.querySelectorAll('#conv-list .conv-group[data-group="dm"] .conv-row').length === 10
-      && document.querySelector('#conv-list .conv-group[data-group="dm"] .list-pager')?.textContent.includes('1/')""", timeout=3)
+      && document.querySelector('#conv-list .conv-group[data-group="dm"] > .conv-group-head .pager')?.textContent.includes('1/')""", timeout=3)
 
     # 2. Global Tab remains untouched and opens #unread-menu (unread DM from gem).
     self.board_click(c, '#conv-header')

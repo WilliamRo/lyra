@@ -6911,8 +6911,8 @@ function stepBoardControl(event, root, selector, keys) {
 const convPanel = document.querySelector('.conv-list-wrap');
 convPanel.addEventListener('keydown', ev => {
   const keys = { ArrowUp: -1, ArrowDown: 1 };
-  if (ev.target.closest('.conv-kids-foot')) Object.assign(keys, { ArrowLeft: -1, ArrowRight: 1 });
-  stepBoardControl(ev, convPanel, '.conv-seg .seg-btn[tabindex="0"], .conv-group-toggle, .ext-org-group-toggle, .ext-offline-toggle, .conv-main, .conv-kids-foot button, .ext-org-pager button, #conv-resizer', keys);
+  if (ev.target.closest('.conv-kids-foot, .conv-group-head .pager')) Object.assign(keys, { ArrowLeft: -1, ArrowRight: 1 });
+  stepBoardControl(ev, convPanel, '.conv-seg .seg-btn[tabindex="0"], .conv-group-toggle, .conv-group-head .pager-btn, .ext-org-group-toggle, .ext-offline-toggle, .conv-main, .conv-kids-foot button, .ext-org-pager button, #conv-resizer', keys);
   if (ev.target.id === 'conv-resizer' && ev.key === 'ArrowDown' && !ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
     const next = visHdrBtn('.conv-work-btn, .conv-mem-btn, .conv-overflow-btn, .conv-face-btn, .task-badge-btn, .conv-search-btn');
     if (next) { ev.preventDefault(); next.focus(); }
@@ -7631,16 +7631,15 @@ function renderConvList(pagerFocus) {
   const paging = {
     pinned: g.pinnedPages > 1 ? listPagerFor(S.pinnedPage, g.pinnedPages, pinnedTotal, B.LIST_PAGE_SIZE, 'Pinned pages',
       (p, dir) => { S.pinnedPage = p; renderConvList({ group: 'pinned', dir }); }, { compact: true }) : null,
-    dm: g.dmPages > 1 ? listPagerFor(S.dmPage, g.dmPages, dmTotal, B.DM_PAGE_SIZE, 'Direct message pages',
-      (p, dir) => { S.dmPage = p; renderConvList({ group: 'dm', dir }); }, { compact: true }) : null,
+    dm: g.dmPages > 1 ? pager(S.dmPage, g.dmPages, 'Direct message pages', (p) => { S.dmPage = p; renderConvList(); }) : null,
     group: g.groupPages > 1 ? pager(g.groupPage, g.groupPages, 'Project and task chat pages', (p) => { S.groupPage = p; renderConvList(); }) : null,
     team: g.pages > 1 ? pager(g.page, g.pages, 'DM Between Agents pages', (p) => { S.teamPage = p; renderConvList(); }) : null,
   };
   const groupRowsFor = () => [].concat(...g.groupNodes.map((n) => projectBranch(n)));
-  const appendGroupSection = (id, title, { collapsible = true } = {}) => {
+  const appendGroupSection = (id, title, { collapsible = true, head: customHead = null, body: includeBody = true } = {}) => {
     const collapsed = collapsible && S.view.collapsedConvGroups.includes(id);
     const bodyId = 'conv-group-' + id;
-    const head = collapsible
+    const head = customHead || (collapsible
       ? h('div', { class: 'conv-group-head' },
           h('button', { type: 'button', class: 'conv-group-toggle ctl-face', 'data-group': id, 'aria-expanded': String(!collapsed),
             'aria-controls': bodyId, onclick: () => toggleConvGroup(id) },
@@ -7648,11 +7647,14 @@ function renderConvList(pagerFocus) {
             h('span', { class: 'conv-group-title', text: title }),
             h('span', { class: 'conv-group-count tnum', text: String(totals[id]) })),
           !collapsed ? paging[id] || null : null)
-      : (paging[id] ? h('div', { class: 'conv-group-head is-pager-only' }, paging[id]) : null);
-    const rows = id === 'group' ? groupRowsFor()
+      : null);
+    const rows = !includeBody ? null
+      : id === 'group' ? groupRowsFor()
       : id === 'pinned' ? [].concat(...lists.pinned.map((c) => g.pinnedTasks[c.id] ? projectBranch(g.pinnedTasks[c.id]) : [convRow(c)]))
       : lists[id].map((c) => convRow(c));
-    const body = h('div', { class: 'conv-group-body', id: bodyId, role: 'group', 'aria-label': title, hidden: collapsed }, rows);
+    const body = includeBody
+      ? h('div', { class: 'conv-group-body', id: bodyId, role: 'group', 'aria-label': title, hidden: collapsed }, rows)
+      : null;
     root.append(h('section', { class: 'conv-group', 'data-group': id }, head, body));
   };
 
@@ -7670,7 +7672,7 @@ function renderConvList(pagerFocus) {
           if (!['ArrowLeft', 'ArrowRight'].includes(ev.key) || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
           ev.preventDefault();
           ev.stopPropagation();
-          setConvTab(tab === 'dm' ? 'group' : 'dm', { focus: true });
+          setConvTab(activeConvTab() === 'dm' ? 'group' : 'dm', { focus: true });
         } });
       for (const [id, label] of [['dm', 'Direct'], ['group', 'Projects']]) {
         const on = id === tab;
@@ -7689,16 +7691,28 @@ function renderConvList(pagerFocus) {
           !on && st.unread ? h('span', { class: 'count-badge tnum', text: st.unread > 99 ? '99+' : String(st.unread) }) : null,
           !on && !st.unread && !st.questions && st.quiet ? h('span', { class: 'quiet-unread-dot', 'aria-hidden': 'true' }) : null));
       }
-      root.append(seg);
+      const activePager = paging[tab];
+      const otherPages = tab === 'dm' ? g.groupPages : g.dmPages;
+      const pagerSpacer = !activePager && otherPages > 1
+        ? h('span', { class: 'pager-spacer', 'aria-hidden': 'true' },
+            h('span', { class: 'pager-spacer-btn' }),
+            h('span', { class: 'pager-pos tnum', text: `1/${otherPages}` }),
+            h('span', { class: 'pager-spacer-btn' }))
+        : null;
+      const tabHead = h('div', {
+        class: 'conv-group-head is-tab-head' + (activePager || pagerSpacer ? ' has-pager' : ''),
+      }, seg, activePager || pagerSpacer);
       if (tab === 'dm') {
-        if (totals.dm) appendGroupSection('dm', 'Direct Message', { collapsible: false });
+        appendGroupSection('dm', 'Direct Message', { collapsible: false, head: tabHead, body: !!totals.dm });
         if (totals.team) appendGroupSection('team', 'DM Between Agents');
         if (!totals.dm && !totals.team && hasHome) {
           root.append(h('p', { class: 'conv-empty', text: 'No direct messages yet.' }));
         }
       } else {
-        if (totals.group) appendGroupSection('group', 'Project & task chats', { collapsible: false });
-        else if (hasHome) root.append(h('p', { class: 'conv-empty', text: 'No active project chats.' }));
+        appendGroupSection('group', 'Project & task chats', { collapsible: false, head: tabHead, body: !!totals.group });
+        if (!totals.group && hasHome) {
+          root.append(h('p', { class: 'conv-empty', text: 'No active project chats.' }));
+        }
       }
     }
   }

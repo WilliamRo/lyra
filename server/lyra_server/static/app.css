@@ -792,9 +792,10 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 @media (prefers-reduced-motion: reduce) { .unread-note { transition: none; } }
 
 /* Compact pager: "< 1/N >". */
-.pager { display: inline-flex; align-items: center; gap: 2px; flex: none; }
-.pager-btn { display: inline-grid; place-items: center; width: 26px; height: 26px; min-height: 0; padding: 0;
-  --ctl-r: 6px; border-radius: 6px; color: var(--muted); }
+.pager, .pager-spacer { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.pager-spacer { visibility: hidden; pointer-events: none; user-select: none; }
+.pager-btn, .pager-spacer-btn { display: inline-grid; place-items: center; width: 26px; height: 26px; min-height: 0; padding: 0; }
+.pager-btn { --ctl-r: 6px; border-radius: 6px; color: var(--muted); }
 .pager-btn:hover:not(:disabled) { --ctl-bg: var(--hover); color: var(--text); background: var(--ctl-host-bg, var(--ctl-bg)); }
 .pager-pos { font-size: .72rem; color: var(--muted); min-width: 2.4em; text-align: center; }
 
@@ -804,7 +805,7 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .pane-chats { min-height: 0; }
 .chats { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: .8rem; }
 .conv-list-wrap, .conv-view { background: var(--card); border: 1px solid var(--line); border-radius: var(--r-card); min-height: 0; }
-.conv-list-wrap { position: relative; min-width: 0; }
+.conv-list-wrap { position: relative; min-width: 0; container-type: inline-size; container-name: conv-list; }
 .conv-list-scroll { height: 100%; border-radius: inherit; padding: .75rem .55rem; }
 #conv-resizer { display: none; }
 .conv-list-wrap .pane-title { margin: 0 .25rem .5rem; }
@@ -822,11 +823,22 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .conv-group { display: grid; gap: 2px; }
 .conv-seg, .proj-seg { margin: .05rem .15rem .25rem; }
 .proj-seg { margin: 0 0 .55rem; }
+.conv-seg { grid-template-columns: minmax(max-content, 1fr) minmax(max-content, 1fr); padding: 2px; }
 .conv-seg .seg-btn, .proj-seg .seg-btn { display: inline-flex; align-items: center; justify-content: center; gap: .32rem; min-width: 0; }
+.conv-seg .seg-btn { font-size: .8rem; padding: .2rem .35rem; gap: .22rem; white-space: nowrap; }
 .conv-seg .count-badge, .proj-seg .count-badge { font-size: .66rem; min-width: 1.15rem; height: 1.15rem; padding: 0 .3rem; }
+.conv-seg .count-badge { font-size: .64rem; min-width: 1.05rem; height: 1.05rem; padding: 0 .24rem; }
 .conv-group-head { display: flex; align-items: center; justify-content: space-between; gap: .4rem; min-width: 0;
   padding: 0 .15rem 0 0; }
-.conv-group-head.is-pager-only { justify-content: flex-end; padding: 0 .15rem .15rem; }
+.conv-group-head.is-tab-head { flex-wrap: nowrap; gap: .35rem; padding: .05rem .15rem .25rem; }
+.conv-group-head.is-tab-head .conv-seg { flex: 1 1 0; min-width: 0; margin: 0; }
+@container conv-list (max-width: 277px) {
+  .conv-group-head.is-tab-head { flex-wrap: wrap; row-gap: .25rem; }
+  .conv-group-head.is-tab-head .conv-seg { flex: 1 0 100%; }
+  .conv-group-head.is-tab-head > .pager { margin-left: auto; }
+  .conv-group-head.is-tab-head > .pager-spacer { display: none; }
+  .conv-group-head .list-pager-range { display: none; }
+}
 .conv-group-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: .4rem; min-height: 30px; padding: .2rem .35rem;
   font-size: .8rem; font-weight: 600; color: var(--muted); border-radius: 8px; text-align: left; }
 .conv-group-toggle:hover { --ctl-bg: var(--hover); color: var(--text); background: var(--ctl-host-bg, var(--ctl-bg)); }
@@ -2010,7 +2022,7 @@ dialog.sheet .sheet-form .sheet-actions {
 }
 @media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
   button.add-btn, .toast-close { min-height: 44px; }
-  button.add-btn, .proj-card > .proj-chat, .pager-btn, .icon-btn, .conv-pin,
+  button.add-btn, .proj-card > .proj-chat, .pager-btn, .pager-spacer-btn, .icon-btn, .conv-pin,
   .task-side .task-chat, .toast-close, .quota-alert .quota-hide { width: 44px; height: 44px; }
   .conv-expand { height: 44px; min-width: 44px; justify-content: center; }
 }
@@ -2604,7 +2616,17 @@ body.is-roster-dragging #lyra-tip { display: none; }
   .admin-wrap { gap: 0; padding-bottom: 1.5rem; }
   .admin-section { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
   .gov-nav { padding: .1rem .5rem; }
-  .conv-list-scroll { padding: .45rem .5rem; }
+  .conv-list-scroll { padding: .25rem .5rem .45rem; }
+  .conv-list-wrap .pane-title { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+  .conv-group-toggle.ctl-face { display: flex; justify-content: flex-start; padding-inline: .35rem; --ctl-inset-x: 0; }
+  .conv-group-head .list-pager-range { display: none; }
+  .conv-group-head.is-tab-head { gap: 2px; padding: 0 0 .1rem; }
+  .conv-group-head.is-tab-head .pager,
+  .conv-group-head.is-tab-head .pager-spacer,
+  .conv-group-head .list-pager .pager { gap: 0; }
+  .conv-group-head .pager-pos { min-width: 2em; }
+  .conv-seg .seg-btn { padding-inline: .32rem; gap: .18rem; }
+  .pager-spacer-btn { width: var(--ctl-hit); min-width: var(--ctl-hit); height: var(--ctl-hit); min-height: var(--ctl-hit); }
   .proj-list, .proj-detail { padding: .45rem .6rem; }
   #pane-agents .pane-head { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 0 .35rem; padding: 0 .45rem; }
   #pane-agents .pane-title { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
@@ -2658,6 +2680,8 @@ body.is-roster-dragging #lyra-tip { display: none; }
 }
 @media (width < 360px) {
   #pane-agents .seg .seg-btn { padding-inline: .42rem; font-size: .76rem; }
+  .conv-seg .seg-btn { padding-inline: .26rem; font-size: .78rem; gap: .15rem; }
+  .conv-seg .count-badge { font-size: .62rem; min-width: 1rem; height: 1rem; padding: 0 .2rem; }
 }
 @media (width < 380px) {
   .conv-header .is-hdr-overflow { display: none; }
