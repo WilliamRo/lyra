@@ -105,7 +105,7 @@ function historyPane() {
 function historyCIKey() {
   if (!historyCI || isGuest()) return null;
   const summary = (historyTask() || historyCI.task).ci;
-  return summary ? summary.id + ':' + summary.updated_at : null;
+  return summary ? summary.id + ':' + summary.updated_at + ':' + (summary.prior_failures || 0) : null;
 }
 
 async function readHistoryCI(key) {
@@ -128,11 +128,94 @@ async function readHistoryCI(key) {
 }
 
 const CI_TONE = { Passed: 'ok', Failed: 'bad', Error: 'bad', Flaky: 'warn', 'Timed out': 'warn' };
+const CI_PRIOR_INLINE_LIMIT = 5;
 function ciBadge(label) {
   return h('span', { class: 'pill th-verdict-pill is-' + (CI_TONE[label] || 'muted'), text: label });
 }
 
-function renderCIRun(run) {
+function isEarlierCIRun(a, b) {
+  return a.updated_at < b.updated_at || (a.updated_at === b.updated_at && a.id < b.id);
+}
+
+function priorStatusOf(run) {
+  const [st] = ciStatus(run);
+  return st === 'Queued' || st === 'Running' ? 'Timed out' : st;
+}
+
+function priorFailLabel(count, lastStatus) {
+  if (count === 1) {
+    if (lastStatus === 'Timed out') return 'After 1 timed out';
+    if (lastStatus === 'Error') return 'After 1 error';
+    return 'After 1 failed';
+  }
+  return 'After ' + count + ' failed';
+}
+
+function renderPriorFailedRun(prior, currentBranch) {
+  const status = priorStatusOf(prior);
+  const { counts = { total: 0, passed: 0, failed: 0 }, checks = [] } = prior;
+  const ms = prior.finished_at != null && prior.started_at != null ? (prior.finished_at - prior.started_at) * 1000 : null;
+  const duration = ms == null ? '' : MOD.timeline.formatDuration(ms / 1000);
+  const at = prior.finished_at || prior.updated_at;
+  const failedChecks = checks.filter(c => c.state === 'failed' || c.state === 'error');
+  const shownChecks = failedChecks.length ? failedChecks
+    : status === 'Timed out' ? checks.filter(c => c.state === 'running' || c.state === 'queued') : [];
+  const first = failedChecks.find(c => c.excerpt) || checks.find(c => c.excerpt);
+  return h('article', { class: 'ci-prior-item', 'data-run-id': String(prior.id) },
+    h('div', { class: 'ci-prior-head' },
+      ciBadge(status),
+      h('span', { class: 'ci-prior-id tnum', text: '#' + prior.id }),
+      prior.branch && prior.branch !== currentBranch ? h('code', { class: 'ci-prior-branch', text: prior.branch }) : null,
+      counts.total ? h('span', { class: 'muted', text: counts.passed + '/' + counts.total + ' passed'
+        + (counts.failed ? ' · ' + counts.failed + ' failed' : '') }) : null,
+      h('span', { class: 'muted' }, duration, at ? agoNode(at, duration ? ' · ' : '') : null)),
+    shownChecks.length ? h('div', { class: 'ci-checks ci-prior-checks' },
+      h('ul', {}, shownChecks.map(check => h('li', {},
+        h('span', { text: check.name }), ciBadge(ciStatus(check)[0]),
+        h('span', { class: 'muted tnum', text: check.duration_ms == null ? '—'
+          : check.duration_ms < 1000 ? check.duration_ms + ' ms' : MOD.timeline.formatDuration(check.duration_ms / 1000) }))))) : null,
+    first ? h('div', { class: 'ci-excerpt' },
+      h('h4', { text: first.name + ' · First failure' }), h('pre', { text: first.excerpt })) : null);
+}
+
+function renderPriorPanel(run, priorInfo) {
+  if (!priorInfo || !priorInfo.count) return null;
+  const { count, lastStatus, inline, otherBranchLatest, alreadyShown, lastFailureSummary } = priorInfo;
+  const warnOnly = count === 1 && lastStatus === 'Timed out';
+  const expanded = inline.slice(0, CI_PRIOR_INLINE_LIMIT);
+  const overflow = inline.slice(CI_PRIOR_INLINE_LIMIT);
+  const items = [];
+  for (const p of expanded) items.push(renderPriorFailedRun(p, run.branch));
+  if (overflow.length) {
+    items.push(h('ul', { class: 'ci-earlier ci-prior-overflow' },
+      overflow.map(p => h('li', {}, ciBadge(priorStatusOf(p)), h('span', { class: 'tnum', text: '#' + p.id }),
+        p.branch !== run.branch ? h('span', { text: p.branch }) : null, agoNode(p.finished_at || p.updated_at)))));
+  }
+  for (const p of otherBranchLatest) {
+    items.push(h('p', { class: 'ci-prior-note' },
+      ciBadge(priorStatusOf(p)), ' ',
+      'Run #' + p.id + ' on ', h('code', { text: p.branch }), ' failed earlier on this commit (full details shown below).'));
+  }
+  if (!expanded.length && !otherBranchLatest.length && alreadyShown.length) {
+    items.push(h('p', { class: 'ci-prior-note',
+      text: 'Prior failed run' + (alreadyShown.length > 1 ? 's' : '') + ' on ' + run.commit_sha.slice(0, 7) + ' shown above.' }));
+  }
+  const accounted = inline.length + otherBranchLatest.length + alreadyShown.length;
+  if (!items.length && lastFailureSummary) {
+    items.push(renderPriorFailedRun(lastFailureSummary, run.branch));
+  } else if (count > accounted && accounted > 0) {
+    items.push(h('p', { class: 'ci-prior-note',
+      text: 'Showing latest ' + accounted + ' of ' + count + ' prior failed runs on this commit.' }));
+  }
+  return h('div', { class: 'ci-prior-panel' + (warnOnly ? ' is-warn' : '') },
+    h('h3', { class: 'ci-prior-heading' },
+      count === 1 ? 'Prior failed run on ' : 'Prior failed runs on ',
+      h('code', { text: run.commit_sha.slice(0, 7) }),
+      count > 1 ? ' (' + count + ')' : ''),
+    ...items);
+}
+
+function renderCIRun(run, priorInfo) {
   const [status] = ciStatus(run);
   const { counts, checks = [] } = run;
   const ms = run.finished_at != null && run.started_at != null ? (run.finished_at - run.started_at) * 1000 : null;
@@ -148,8 +231,13 @@ function renderCIRun(run) {
     h('dt', { text: label }), h('dd', {}, mono ? h('code', { text: value }) : String(value)),
   ]));
   const first = checks.find(c => (c.state === 'failed' || c.state === 'error') && c.excerpt);
+  const priorPill = priorInfo && priorInfo.count
+    ? h('span', {
+      class: 'pill th-verdict-pill is-' + (priorInfo.count === 1 && priorInfo.lastStatus === 'Timed out' ? 'warn' : 'bad') + ' ci-prior-pill',
+      text: priorFailLabel(priorInfo.count, priorInfo.lastStatus),
+    }) : null;
   return h('section', { class: 'ci-run' },
-    h('div', { class: 'ci-run-head' }, ciBadge(status),
+    h('div', { class: 'ci-run-head' }, ciBadge(status), priorPill,
       h('span', { class: 'muted', text: counts.total ? counts.passed + '/' + counts.total + ' passed'
         + (counts.failed ? ' · ' + counts.failed + ' failed' : '') : '' }),
       h('span', { class: 'muted' }, duration, run.finished_at ? agoNode(run.finished_at, duration ? ' · Finished ' : 'Finished ') : null)),
@@ -161,7 +249,8 @@ function renderCIRun(run) {
         h('span', { class: 'muted tnum', text: check.duration_ms == null ? '—'
           : check.duration_ms < 1000 ? check.duration_ms + ' ms' : MOD.timeline.formatDuration(check.duration_ms / 1000) }))))) : null,
     first ? h('div', { class: 'ci-excerpt' },
-      h('h3', { text: first.name + ' · First failure' }), h('pre', { text: first.excerpt })) : null);
+      h('h3', { text: first.name + ' · First failure' }), h('pre', { text: first.excerpt })) : null,
+    renderPriorPanel(run, priorInfo));
 }
 
 function renderHistoryCI() {
@@ -180,20 +269,56 @@ function renderHistoryCI() {
     if (!state.error) ciPane.append(h('p', { class: 'muted', role: 'status', text: 'Loading CI results…' }));
     return;
   }
-  const { latest, runs } = state.result;
+  const { latest, runs, prior_failed_runs: extraPriors = [] } = state.result;
   const reports = latest.length ? latest : runs.slice(0, 1);
-  const details = new Map(runs.map(run => [run.id, run]));
+  const detailMap = new Map();
+  for (const run of [...runs, ...extraPriors]) {
+    if (!detailMap.has(run.id)) detailMap.set(run.id, run);
+  }
+  const allRuns = [...detailMap.values()].sort((a, b) => (b.updated_at - a.updated_at) || (b.id - a.id));
+  const extraPriorIds = new Set(extraPriors.map(r => r.id));
   const latestIds = new Set(reports.map(run => run.id));
-  const earlier = runs.filter(run => !latestIds.has(run.id));
+  const surfacedIds = new Set();
+  const reportNodes = reports.map(summary => {
+    const run = detailMap.get(summary.id) || summary;
+    let priorInfo = null;
+    if (run.state === 'passed') {
+      const lastFailId = summary.last_failure?.id;
+      const matches = allRuns.filter(p => {
+        if (p.id === run.id || p.commit_sha !== run.commit_sha) return false;
+        const sameScope = run.task_id != null
+          ? p.task_id === run.task_id
+          : (p.task_id == null && p.project_id === run.project_id && p.branch === run.branch);
+        if (!sameScope || !isEarlierCIRun(p, run)) return false;
+        const [pst] = ciStatus(p);
+        return pst === 'Failed' || pst === 'Error' || pst === 'Timed out' || extraPriorIds.has(p.id) || p.id === lastFailId;
+      });
+      const count = Math.max(summary.prior_failures || 0, matches.length);
+      if (count > 0) {
+        const inline = [], otherBranchLatest = [], alreadyShown = [];
+        for (const p of matches) {
+          if (latestIds.has(p.id)) otherBranchLatest.push(p);
+          else if (surfacedIds.has(p.id)) alreadyShown.push(p);
+          else { inline.push(p); surfacedIds.add(p.id); }
+        }
+        const lastStatus = summary.last_failure ? priorStatusOf(summary.last_failure)
+          : (matches[0] ? priorStatusOf(matches[0]) : 'Failed');
+        priorInfo = { count, lastStatus, inline, otherBranchLatest, alreadyShown,
+          lastFailureSummary: summary.last_failure || null };
+      }
+    }
+    return renderCIRun(run, priorInfo);
+  });
+  const earlier = runs.filter(run => !latestIds.has(run.id) && !surfacedIds.has(run.id));
   if (reports.length > 1) ciPane.append(h('h3', { text: 'Latest per branch' }));
-  ciPane.append(...reports.map(run => renderCIRun(details.get(run.id) || run)));
+  ciPane.append(...reportNodes);
   if (earlier.length) {
     ciPane.append(h('h3', { text: 'Earlier runs' }), h('ul', { class: 'ci-earlier' },
       earlier.map(run => h('li', {}, ciBadge(ciStatus(run)[0]), h('code', { text: run.commit_sha.slice(0, 7) }),
         h('span', { text: run.branch }), agoNode(run.updated_at)))));
   }
   ciPane.scrollTop = top;
-  const next = Math.min(Infinity, ...[...reports, ...earlier].map(run => ciStatus(run)[1]).filter(ms => ms > 0));
+  const next = Math.min(Infinity, ...[...reports, ...allRuns].map(run => ciStatus(run)[1]).filter(ms => ms > 0));
   if (Number.isFinite(next)) state.timer = setTimeout(() => {
     if (TH.view === 'ci' && $('task-history-dialog').open) renderHistoryCI();
   }, next + 1);

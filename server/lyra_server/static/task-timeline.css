@@ -428,6 +428,67 @@ a.tl-chip:hover {
   overflow-wrap: anywhere;
 }
 .ci-earlier li { font-size: .8rem; padding-block: .16rem; }
+.ci-prior-panel {
+  margin-top: .75rem;
+  padding: .6rem .7rem;
+  border: 1px solid color-mix(in srgb, var(--bad) 32%, var(--line));
+  border-inline-start: 3px solid var(--bad);
+  border-radius: var(--r-ctl);
+  background: var(--bad-wash);
+}
+.ci-prior-panel.is-warn {
+  border-color: color-mix(in srgb, var(--warn) 38%, var(--line));
+  border-inline-start-color: var(--warn);
+  background: var(--warn-wash);
+}
+.ci-prior-panel > .ci-prior-heading {
+  margin: 0 0 .5rem;
+  color: var(--bad);
+}
+.ci-prior-panel.is-warn > .ci-prior-heading {
+  color: var(--warn);
+}
+.ci-prior-item {
+  padding: .5rem .6rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  background: var(--card);
+}
+.ci-prior-item + .ci-prior-item {
+  margin-top: .5rem;
+}
+.ci-prior-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .3rem .55rem;
+  font-size: .82rem;
+}
+.ci-prior-id {
+  font-weight: 600;
+  color: var(--text);
+}
+.ci-prior-branch {
+  font-size: .78rem;
+  color: var(--muted);
+}
+.ci-prior-checks {
+  margin-top: .45rem;
+}
+.ci-prior-panel .ci-excerpt h4 {
+  margin: .5rem 0 .28rem;
+  font-size: .79rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+.ci-prior-overflow {
+  margin-top: .45rem;
+}
+.ci-prior-note {
+  margin: .4rem 0 0;
+  font-size: .8rem;
+  color: var(--muted);
+}
 
 @media (max-width: 640px) {
   dialog.sheet.history-sheet {

@@ -12024,6 +12024,7 @@ const TH = { taskId: null, projectId: null, projectName: '', title: '', timeline
   view: 'log', viewPref: null, resizeTimer: null, ganttRendered: null };
 
 function ciStatus(run) {
+  if (run.state === 'timed_out') return ['Timed out', false];
   const left = /^(queued|running)$/.test(run.state) && run.updated_at * 1000 + 600000 - Date.now();
   return [left < 0 ? 'Timed out' : run.state[0].toUpperCase() + run.state.slice(1), left];
 }
@@ -12104,8 +12105,32 @@ function renderTaskStrip(task, opts) {
   if (ci) {
     const [status, left] = ciStatus(ci);
     const {total, passed, failed} = ci.counts;
-    const body = status + ' on ' + ci.commit_sha.slice(0, 7) + (total ? ' · ' + (failed ? failed + ' failed' : passed + '/' + total + ' checks') : '');
-    line('CI', body, body, null, ci.finished_at || ci.updated_at, body,
+    const pf = status === 'Passed' ? (ci.prior_failures || 0) : 0;
+    const lf = pf ? ci.last_failure : null;
+    const lfStatus = lf ? ciStatus(lf)[0] : '';
+    const priorText = pf ? (pf === 1
+      ? (lfStatus === 'Timed out' ? 'after 1 timed out' : lfStatus === 'Error' ? 'after 1 error' : 'after 1 failed')
+      : 'after ' + pf + ' failed') : '';
+    const head = status + ' on ' + ci.commit_sha.slice(0, 7);
+    const tail = total ? ' · ' + (failed ? failed + ' failed' : passed + '/' + total + ' checks') : '';
+    const full = head + (priorText ? ' (' + priorText + ')' : '') + tail;
+    const body = priorText ? [head + ' ', h('span', {
+      class: 'strip-ci-prior' + (pf === 1 && lfStatus === 'Timed out' ? ' is-warn' : ''),
+      text: '(' + priorText + ')',
+    }), tail] : full;
+    let tip = full;
+    if (pf) {
+      const lfBits = lf ? [
+        lfStatus,
+        lf.branch && lf.branch !== ci.branch ? 'on ' + lf.branch : '',
+        lf.counts?.failed ? lf.counts.failed + ' failed'
+          : lf.counts?.total ? lf.counts.passed + '/' + lf.counts.total + ' checks' : '',
+        (lf.finished_at || lf.updated_at) ? fullTime(lf.finished_at || lf.updated_at) : '',
+      ].filter(Boolean).join(' · ') : '';
+      tip = head + ' (' + priorText + ' on same commit'
+        + (lf ? '; last failure run #' + lf.id + (lfBits ? ': ' + lfBits : '') : '') + ')' + tail;
+    }
+    line('CI', body, full, null, ci.finished_at || ci.updated_at, tip,
       {Passed: ' is-ok', Failed: ' is-blocked', Error: ' is-blocked', 'Timed out': ' is-warn'}[status]);
     if (left > 0) ciStripTimer = setTimeout(() => renderTaskStrip(task), left + 1);
   }

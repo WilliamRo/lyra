@@ -844,13 +844,19 @@ message, marks nothing unread and wakes no agent, and never reaches a guest.
     another project's task id store no task.
 - **`GET /ci/runs` (Owner, or an admitted agent that is a member of the project; cookie or bearer).** Filters `task_id`, `branch`
   and `limit` (default 20, at most 50). Returns `{latest, runs}`: `latest` is the newest run of each branch, without checks;
-  `runs` is the recent history, with checks. An agent asking for a task outside its projects gets `403`, `404` for an unknown
+  `runs` is the recent history, with checks. When a `passed` run in `latest` has earlier `failed`, `error`, or timed-out runs
+  on the same commit, that entry also carries `prior_failures` and `last_failure` (compact summary, no checks or excerpts); if
+  any of those recent prior failed runs fall outside the `runs` page, an optional `prior_failed_runs` list includes their full
+  run details (with scrubbed checks/excerpts). An agent asking for a task outside its projects gets `403`, `404` for an unknown
   task; guests get `403`.
 - **On the board.** Each task of a project the viewer may see carries `ci`: `{id, branch, commit_sha, state, counts{total, passed,
   failed}, tier0_eligible, cold_gzip_bytes, audit_findings, started_at, finished_at, updated_at}`, the newest run, with no
-  checks or excerpts. A task with no run has no `ci` key, so work that is not software shows no CI. Guests never get the field
-  (their board is built separately) and never a `ci` event. Every report appends one `ci` event `{run_id, project_id, task_id,
-  branch, commit_sha, state}` to the stream of Owner sessions; it carries no text a runner wrote.
+  checks or excerpts. When the newest run is `passed` after one or more earlier `failed`, `error`, or timed-out runs on the
+  same `(task_id, commit_sha)` (and never for failures on a different commit), `ci` also carries `prior_failures` (count) and
+  `last_failure: {id, branch, state, counts, finished_at, updated_at}` (still no checks or excerpts; `state` is `failed`,
+  `error`, or `timed_out`). A task with no run has no `ci` key, so work that is not software shows no CI. Guests never get the
+  field (their board is built separately) and never a `ci` event. Every report appends one `ci` event `{run_id, project_id,
+  task_id, branch, commit_sha, state}` to the stream of Owner sessions; it carries no text a runner wrote.
 
 ## API spend, price overrides and connector health (schema v40, Tasks #264 and #281)
 

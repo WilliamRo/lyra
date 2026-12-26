@@ -11,6 +11,7 @@ free-text excerpt is scrubbed of secrets, local paths and private addresses befo
 
 import hmac
 import re
+import time
 
 from .db import dumps, loads
 from .events import ApiError
@@ -19,6 +20,9 @@ from .security import new_token, token_hash
 CI_STATES = ('queued', 'running', 'passed', 'failed', 'error', 'cancelled')
 FINAL_STATES = ('passed', 'failed', 'error', 'cancelled')
 CHECK_STATES = ('queued', 'running', 'passed', 'failed', 'skipped', 'flaky', 'error')
+CI_STALE_SEC = 600
+PRIOR_DETAIL_PER_RUN = 5
+_PRIOR_CHUNK = 100
 TOKEN_PREFIX = 'lyra_ci'
 MAX_BODY_BYTES = 20 * 1024
 MAX_EXCERPT = 2048
@@ -211,13 +215,122 @@ def reporter_view(r):
           'revoked_at': r['revoked_at'], 'last_used_at': r['last_used_at']}
 
 
-def latest_ci_by_task(c, project_id):
-  """{task_id: compact summary} for the newest run of each task in a project (one query, uses the task index)."""
+def _prior_failure_summary(r, stale_before):
+  """Compact summary of one prior failed/error/timed-out run: no checks, no excerpts."""
+  state = 'timed_out' if r['state'] in ('queued', 'running') and r['updated_at'] < stale_before else r['state']
+  return {
+    'id': r['id'], 'branch': r['branch'], 'state': state,
+    'counts': _counts(loads(r['checks_json'], [])),
+    'finished_at': r['finished_at'], 'updated_at': r['updated_at'],
+  }
+
+
+def _query_prior_failures(c, rows, now=None, *, detail_limit=1, branch_filter=None):
+  """Single bounded query per chunk returning prior failed/error/timed-out same-commit runs for passed targets.
+
+  Returns ({target_run_id: (total_count, latest_prior_summary)}, [prior_row, ...], stale_before).
+  Task-bound runs match on (task_id, commit_sha) via idx_ci_runs_task; branch-only runs (task_id IS NULL)
+  match on (project_id, branch, commit_sha) via idx_ci_runs_branch. Zero N+1 queries.
+  """
+  stale_before = (time.time() if now is None else now) - CI_STALE_SEC
+  passed = [r for r in rows if r['state'] == 'passed']
+  if not passed:
+    return {}, [], stale_before
+  task_targets = [r for r in passed if r['task_id'] is not None]
+  branch_targets = [r for r in passed if r['task_id'] is None]
+  branch_clause = ' AND r.branch = ?' if branch_filter is not None else ''
+  meta = {}
+  detail_rows = []
+  seen_detail_ids = set()
+
+  def _collect(fetched):
+    for row in fetched:
+      tid = row['key_id']
+      if row['rn'] == 1:
+        meta[tid] = (row['total_prior'], _prior_failure_summary(row, stale_before))
+      if detail_limit > 1 and row['id'] not in seen_detail_ids:
+        seen_detail_ids.add(row['id'])
+        detail_rows.append(row)
+
+  cols = ('r.*' if detail_limit > 1
+          else 'r.id, r.branch, r.state, r.checks_json, r.finished_at, r.updated_at')
+
+  for i in range(0, len(task_targets), _PRIOR_CHUNK):
+    chunk = task_targets[i:i + _PRIOR_CHUNK]
+    vals = ','.join('(?,?,?,?,?)' for _ in chunk)
+    params = []
+    for r in chunk:
+      params.extend((r['id'], r['task_id'], r['commit_sha'], r['updated_at'], r['id']))
+    params.append(stale_before)
+    if branch_filter is not None:
+      params.append(branch_filter)
+    params.append(detail_limit)
+    sql = (
+      f'WITH targets(key_id, task_id, commit_sha, updated_at, run_id) AS (VALUES {vals}), '
+      f'priors AS (SELECT {cols}, t.key_id AS key_id, '
+      'ROW_NUMBER() OVER (PARTITION BY t.key_id ORDER BY r.updated_at DESC, r.id DESC) AS rn, '
+      'COUNT(*) OVER (PARTITION BY t.key_id) AS total_prior '
+      'FROM targets t JOIN ci_runs r ON r.task_id = t.task_id AND r.commit_sha = t.commit_sha '
+      'WHERE (r.updated_at < t.updated_at OR (r.updated_at = t.updated_at AND r.id < t.run_id)) '
+      "AND (r.state IN ('failed', 'error') OR (r.state IN ('queued', 'running') AND r.updated_at < ?))"
+      f'{branch_clause}) '
+      'SELECT * FROM priors WHERE rn <= ? ORDER BY updated_at DESC, id DESC'
+    )
+    _collect(c.execute(sql, params).fetchall())
+
+  for i in range(0, len(branch_targets), _PRIOR_CHUNK):
+    chunk = branch_targets[i:i + _PRIOR_CHUNK]
+    vals = ','.join('(?,?,?,?,?,?)' for _ in chunk)
+    params = []
+    for r in chunk:
+      params.extend((r['id'], r['project_id'], r['branch'], r['commit_sha'], r['updated_at'], r['id']))
+    params.append(stale_before)
+    params.append(detail_limit)
+    sql = (
+      f'WITH targets(key_id, project_id, branch, commit_sha, updated_at, run_id) AS (VALUES {vals}), '
+      f'priors AS (SELECT {cols}, t.key_id AS key_id, '
+      'ROW_NUMBER() OVER (PARTITION BY t.key_id ORDER BY r.updated_at DESC, r.id DESC) AS rn, '
+      'COUNT(*) OVER (PARTITION BY t.key_id) AS total_prior '
+      'FROM targets t JOIN ci_runs r ON r.branch = t.branch AND r.project_id = t.project_id '
+      'AND r.task_id IS NULL AND r.commit_sha = t.commit_sha '
+      'WHERE (r.updated_at < t.updated_at OR (r.updated_at = t.updated_at AND r.id < t.run_id)) '
+      "AND (r.state IN ('failed', 'error') OR (r.state IN ('queued', 'running') AND r.updated_at < ?))) "
+      'SELECT * FROM priors WHERE rn <= ? ORDER BY updated_at DESC, id DESC'
+    )
+    _collect(c.execute(sql, params).fetchall())
+
+  detail_rows.sort(key=lambda r: (r['updated_at'], r['id']), reverse=True)
+  return meta, detail_rows[:HISTORY_MAX], stale_before
+
+
+def _enrich_task_ci_summaries(c, rows, now=None):
+  meta, _, _ = _query_prior_failures(c, rows, now=now, detail_limit=1)
+  out = {}
+  for r in rows:
+    summary = task_ci_summary(r)
+    prior = meta.get(r['id'])
+    if prior:
+      summary['prior_failures'], summary['last_failure'] = prior
+    out[r['task_id']] = summary
+  return out
+
+
+def latest_ci_by_task(c, project_id, now=None):
+  """{task_id: compact summary} for the newest run of each task in a project (bounded SQL, zero N+1)."""
   rows = c.execute(
     'SELECT r.* FROM ci_runs r WHERE r.task_id IN (SELECT id FROM tasks WHERE project_id=?) AND r.id = ('
     'SELECT r2.id FROM ci_runs r2 WHERE r2.task_id=r.task_id ORDER BY r2.updated_at DESC, r2.id DESC LIMIT 1)',
     (project_id,)).fetchall()
-  return {r['task_id']: task_ci_summary(r) for r in rows}
+  return _enrich_task_ci_summaries(c, rows, now=now)
+
+
+def latest_ci_for_task(c, task_id, now=None):
+  """Compact summary for one task's newest run, enriched with prior same-commit failure metadata if present."""
+  row = c.execute('SELECT * FROM ci_runs WHERE task_id=? ORDER BY updated_at DESC, id DESC LIMIT 1',
+                  (task_id,)).fetchone()
+  if row is None:
+    return None
+  return _enrich_task_ci_summaries(c, [row], now=now)[task_id]
 
 
 class CiMixin:
@@ -377,4 +490,18 @@ class CiMixin:
         f'SELECT r.* FROM ci_runs r WHERE r.id IN (SELECT MAX(id) FROM (SELECT id, branch, updated_at FROM ci_runs{clause}) x '
         'GROUP BY branch) ORDER BY r.updated_at DESC, r.id DESC LIMIT ?', (*args, HISTORY_MAX)).fetchall()
       runs = c.execute(f'SELECT * FROM ci_runs{clause} ORDER BY updated_at DESC, id DESC LIMIT ?', (*args, limit)).fetchall()
-    return {'latest': [run_summary(r) for r in latest], 'runs': [run_view(r) for r in runs]}
+      prior_meta, prior_rows, _ = _query_prior_failures(
+        c, latest, now=self.now(), detail_limit=PRIOR_DETAIL_PER_RUN, branch_filter=branch)
+    latest_views = []
+    for r in latest:
+      s = run_summary(r)
+      prior = prior_meta.get(r['id'])
+      if prior:
+        s['prior_failures'], s['last_failure'] = prior
+      latest_views.append(s)
+    run_ids = {r['id'] for r in runs}
+    extra_priors = [run_view(r) for r in prior_rows if r['id'] not in run_ids]
+    out = {'latest': latest_views, 'runs': [run_view(r) for r in runs]}
+    if extra_priors:
+      out['prior_failed_runs'] = extra_priors
+    return out

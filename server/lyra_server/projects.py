@@ -9,7 +9,7 @@ from .attachments import attachment_view
 from .db import loads
 from .events import ApiError
 from .guest_redact import guest_output, reject_secrets
-from .ci import latest_ci_by_task, task_ci_summary
+from .ci import latest_ci_by_task, latest_ci_for_task
 from .watchdog import FIELDS as WATCHDOG_FIELDS, clean_watchdog_fields, watchdog_view
 from .progress import AGENT_SHARED_GUESTS, GUEST_CHATS, PHASE_LABELS
 from .registry import (
@@ -445,7 +445,7 @@ class ProjectsMixin:
         if actor is None or admin or actor['kind'] == 'owner' or (
             actor['kind'] == 'agent' and any(m['id'] == actor['id'] for m in members)):
           by_id = {t['id']: t for t in tasks}
-          for tid, summary in latest_ci_by_task(c, pid).items():
+          for tid, summary in latest_ci_by_task(c, pid, now=self.now()).items():
             if tid in by_id:
               by_id[tid]['ci'] = summary
         counts = dict.fromkeys(('total', *TASK_STATES), 0)
@@ -496,10 +496,9 @@ class ProjectsMixin:
         return self._guest_task_item(c, actor, t, cid, work, live, blocked, stats[1])
       worker = t['active_worker_principal_id']
       item = _task_item(c, t, cid, work, live, blocked, stats[1], _people(c, [worker]).get(worker), True)
-      run = c.execute('SELECT * FROM ci_runs WHERE task_id=? ORDER BY updated_at DESC, id DESC LIMIT 1',
-                      (tid,)).fetchone()
-      if run:
-        item['ci'] = task_ci_summary(run)
+      ci_summary = latest_ci_for_task(c, tid, now=self.now())
+      if ci_summary:
+        item['ci'] = ci_summary
       if t['kind'] == 'thread':  # Only the Owner can reach this branch of the detail endpoint.
         saved = c.execute('SELECT * FROM task_restore_settings WHERE task_id=?', (tid,)).fetchone()
         item['restore_preview'] = ({**{k: saved[k] for k in RESTORE_FIELDS},

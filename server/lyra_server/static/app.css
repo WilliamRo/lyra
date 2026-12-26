@@ -1209,6 +1209,8 @@ html:not([data-kb="1"]) :is(#task-dialog, #project-dialog) { max-height: calc(10
 .strip-label.is-blocked { color: var(--bad); }
 .strip-label.is-warn { color: var(--warn); }
 .strip-label.is-ok { color: var(--ok); }
+.strip-ci-prior { font-weight: 600; color: var(--bad); }
+.strip-ci-prior.is-warn { color: var(--warn); }
 .strip-body, .strip-meta, .strip-action, .strip-worker > b {
   min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .strip-body { grid-column: 2; }
