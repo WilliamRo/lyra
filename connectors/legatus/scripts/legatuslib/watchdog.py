@@ -30,6 +30,11 @@ DEFAULT_SILENCE_RECIPIENT_THROTTLE_SECONDS = 60.0
 DEFAULT_SILENCE_BURST = 5
 DEFAULT_SILENCE_BURST_WINDOW_SECONDS = 60.0
 DEFAULT_SILENCE_ALERT_SEND_TIMEOUT_SECONDS = 10.0
+DEFAULT_VERIFICATION_ALERT_COOLDOWN_SECONDS = 900.0
+DEFAULT_VERIFICATION_ALERT_SEND_TIMEOUT_SECONDS = 10.0
+VERIFICATION_ALERT_FAILURE_RETRY_SECONDS = 60.0
+KNOWN_VERIFICATION_CATEGORIES = frozenset({"captcha", "account_verification"})
+KNOWN_VERIFICATION_SOURCES = frozenset({"provider_error", "provider_stderr", "provider_output", "provider_startup"})
 NO_REPLY = "<no-reply>"
 KNOWN_PROVIDER_LABELS = frozenset({
     "agy", "google", "gemini", "anthropic", "claude", "openai", "codex", "grok", "xai",
@@ -107,6 +112,7 @@ class WatchdogCoordinator:
         silence_recipient_throttle_seconds=DEFAULT_SILENCE_RECIPIENT_THROTTLE_SECONDS,
         silence_burst=DEFAULT_SILENCE_BURST,
         silence_burst_window_seconds=DEFAULT_SILENCE_BURST_WINDOW_SECONDS,
+        verification_alert_cooldown_seconds=DEFAULT_VERIFICATION_ALERT_COOLDOWN_SECONDS,
     ):
         self.sibling_configs = dict(sibling_configs or {})
         self.clock = clock
@@ -119,6 +125,7 @@ class WatchdogCoordinator:
         self.silence_recipient_throttle_seconds = float(silence_recipient_throttle_seconds)
         self.silence_burst = max(1, int(silence_burst))
         self.silence_burst_window_seconds = float(silence_burst_window_seconds)
+        self.verification_alert_cooldown_seconds = max(0.0, float(verification_alert_cooldown_seconds))
         self._lock = threading.Lock()
         self._in_flight_handle = None
         self._senator_cooldowns = {}
@@ -127,6 +134,8 @@ class WatchdogCoordinator:
         self._silence_active = set()
         self._silence_recipient_until = {}
         self._silence_burst_times = deque()
+        self._verification_active = set()
+        self._verification_cooldown_until = {}
 
     def _prune_triggers_locked(self, handle, now):
         bucket = self._worker_triggers.get(handle)
@@ -251,6 +260,33 @@ class WatchdogCoordinator:
                 self._in_flight_handle = None
             if senator_handle:
                 self._senator_cooldowns[senator_handle] = ts + self.senator_cooldown_seconds
+
+    def try_reserve_verification_alert(self, worker_handle, now=None):
+        """Atomically reserve one per-seat verification alert slot with cooldown deduplication."""
+        ts = self.clock() if now is None else now
+        with self._lock:
+            if worker_handle in self._verification_active:
+                return False
+            until = self._verification_cooldown_until.get(worker_handle)
+            if until is not None and ts < until:
+                return False
+            self._verification_active.add(worker_handle)
+            self._verification_cooldown_until[worker_handle] = ts + self.verification_alert_cooldown_seconds
+            return True
+
+    def release_verification_alert(self, worker_handle, *, retry_soon=False, now=None):
+        """Release the in-flight verification alert slot; optionally shorten cooldown on send error."""
+        ts = self.clock() if now is None else now
+        with self._lock:
+            self._verification_active.discard(worker_handle)
+            if retry_soon:
+                cap = min(self.verification_alert_cooldown_seconds, VERIFICATION_ALERT_FAILURE_RETRY_SECONDS)
+                self._verification_cooldown_until[worker_handle] = ts + cap
+
+    def clear_verification_alert_cooldown(self, worker_handle):
+        """Reset per-seat verification alert cooldown after a healthy provider turn completes."""
+        with self._lock:
+            self._verification_cooldown_until.pop(worker_handle, None)
 
 
 def select_senator(
@@ -819,3 +855,110 @@ async def run_silence_alert(
             return "FAILED", f"owner:{type(exc).__name__}"
     finally:
         coordinator.release_silence_alert(reserve_key)
+
+
+def build_owner_verification_alert(
+    *,
+    worker_handle,
+    incident_id=None,
+    provider="unknown",
+    runtime="unknown",
+    role="agent",
+    category="account_verification",
+    source="provider_error",
+    guest_turn=False,
+):
+    """Build a hook-safe, redacted Owner DM alert for a provider verification/CAPTCHA gate.
+
+    Uses strictly allow-listed scalar tokens (zero raw provider text, URLs, paths, hostnames,
+    or guest input), has no bracketed header or question mark, and ends in a period.
+    """
+    iid = _scalar_token(
+        incident_id if isinstance(incident_id, str) and incident_id else secrets.token_hex(8),
+        default=secrets.token_hex(8), limit=32,
+    )
+    short_id = _owner_token(iid[:8], default="unknown", limit=8)
+    provider_t = _provider_label(provider)
+    runtime_t = _owner_token(runtime)
+    role_t = _owner_token(role, default="agent")
+    worker_t = _owner_token(worker_handle, default="unknown", limit=64)
+    cat_t = category if category in KNOWN_VERIFICATION_CATEGORIES else "account_verification"
+    src_t = source if source in KNOWN_VERIFICATION_SOURCES else "provider_error"
+    gate_label = "a CAPTCHA or human-verification challenge" if cat_t == "captcha" else "an account verification prompt"
+    guest_clause = " during a Guest turn" if guest_turn else ""
+    body = (
+        f"Verification required: seat {worker_t} ({provider_t}/{runtime_t}, role={role_t}) hit "
+        f"{gate_label}{guest_clause} via {src_t} (incident {short_id}). "
+        "Raw provider output and URLs were withheld from chat. "
+        "Please complete provider verification on the host so this seat can resume."
+    )
+    body = body.replace("?", ".").replace("？", ".")
+    if not body.endswith("."):
+        body = body.rstrip(".") + "."
+    return iid, body
+
+
+async def run_verification_alert(
+    *,
+    client,
+    worker_handle,
+    coordinator,
+    provider="unknown",
+    runtime="unknown",
+    role="agent",
+    category="account_verification",
+    source="provider_error",
+    guest_turn=False,
+    incident_id=None,
+    timeout_seconds=DEFAULT_VERIFICATION_ALERT_SEND_TIMEOUT_SECONDS,
+    clock=time.monotonic,
+):
+    """Best-effort immediate Owner DM alert for provider verification gates (deduped + cooldown-bounded).
+
+    Never raises so failure settlement and backoff proceed cleanly even if the board is unreachable.
+    Returns ``(outcome, detail)``.
+    """
+    if client is None:
+        return "SKIP", "no_client"
+    if coordinator is None:
+        return "SKIP", "no_coordinator"
+    if not coordinator.try_reserve_verification_alert(worker_handle, now=clock()):
+        return "SKIP", "cooldown_or_busy"
+    iid, body = build_owner_verification_alert(
+        worker_handle=worker_handle,
+        incident_id=incident_id,
+        provider=provider,
+        runtime=runtime,
+        role=role,
+        category=category,
+        source=source,
+        guest_turn=guest_turn,
+    )
+    retry_soon = False
+    try:
+        await _bounded_transport(
+            client.send,
+            "owner",
+            body,
+            timeout=max(0.0, float(timeout_seconds)),
+            mode="queue",
+            client_msg_id=f"watchdog-verification-{worker_handle}-{iid}",
+        )
+        return "ALERTED", "owner"
+    except (asyncio.TimeoutError, TimeoutError):
+        # An ambiguous timeout may have committed the message; keep the full cooldown to prevent duplicates.
+        return "TIMEOUT", "owner"
+    except LyraError as exc:
+        # Retry soon only on explicit non-commit rate limiting (429). Ambiguous outcomes (0, 408, 5xx)
+        # and permanent rejections (400/401/403/404) keep the full cooldown.
+        if exc.status == 429:
+            retry_soon = True
+        return "FAILED", f"owner:{exc.status}"
+    except OSError as exc:
+        # Non-timeout local/connect OSError (e.g. ConnectionRefusedError) never committed; retry soon.
+        retry_soon = True
+        return "FAILED", f"owner:{type(exc).__name__}"
+    except Exception as exc:
+        return "FAILED", f"owner:{type(exc).__name__}"
+    finally:
+        coordinator.release_verification_alert(worker_handle, retry_soon=retry_soon, now=clock())

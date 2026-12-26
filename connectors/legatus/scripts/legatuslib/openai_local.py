@@ -17,6 +17,7 @@ from .events import DEFAULT_SHOW_PROGRAM_NAMES, ThoughtHeadline, normalize
 from .guardrails import ActiveTools, calibrated_context_pct
 from .jsonrpc import TransportError
 from .models import ModelChoices
+from .verification import VERIFICATION_ERROR_KIND, detect_provider_error_verification
 
 
 log = logging.getLogger(__name__)
@@ -307,6 +308,8 @@ def _is_context_full_error(status, body):
 def _error_kind_for_http(status, body=""):
     if _is_context_full_error(status, body):
         return "context_full"
+    if detect_provider_error_verification(body) is not None:
+        return VERIFICATION_ERROR_KIND
     if status in (401, 403):
         return "auth_required"
     if status == 429:
@@ -1154,7 +1157,13 @@ class OpenAILocalSession:
         if not self.guest_guard or self.policy != "deny_all" or self.history_path or self.shell_tool:
             raise TransportError("guest_isolation")
         messages = [{"role": "system", "content": system}, {"role": "user", "content": text}]
-        result = await self._call_model(messages, tools=None, tool_choice="none", emit_events=False)
+        try:
+            result = await self._call_model(messages, tools=None, tool_choice="none", emit_events=False)
+        except _HttpStatusError as exc:
+            vcat = detect_provider_error_verification(exc.body_text)
+            if vcat is not None:
+                raise TransportError(VERIFICATION_ERROR_KIND, verification_category=vcat) from None
+            raise
         self.guest_guard("in", result)
         self._record_usage(result)
         if result.get("finish_reason") != "stop":
@@ -1455,7 +1464,11 @@ class OpenAILocalSession:
         except _HttpStatusError as exc:
             rollback()
             ekind = _error_kind_for_http(exc.status, exc.body_text)
-            self.on_event({"kind": "error", "error_kind": ekind})
+            ev = {"kind": "error", "error_kind": ekind}
+            if ekind == VERIFICATION_ERROR_KIND:
+                ev["verification_category"] = detect_provider_error_verification(exc.body_text) or "account_verification"
+                ev["verification_source"] = "provider_error"
+            self.on_event(ev)
             return {"stopReason": "failed"}
         except TransportError as exc:
             rollback()

@@ -12,6 +12,7 @@ from .events import DEFAULT_SHOW_PROGRAM_NAMES, ThoughtHeadline, cancel_reply, n
 from .guardrails import ActiveTools
 from .jsonrpc import Connection, RpcError, TransportError
 from .policy import is_user_question, permission_choice, reject_choice
+from .verification import VERIFICATION_ERROR_KIND, detect_provider_error_verification
 from .versions import Incompatible, token
 
 
@@ -213,6 +214,15 @@ class AcpSession:
                                               resumed=resumed, failed=self._dsh_failed)
       self.on_event({'kind': 'session.opened', 'resumed': resumed})
       return self.session_id
+    except (RpcError, TransportError, OSError, asyncio.TimeoutError) as exc:
+      conn = self.connection
+      stderr_cat = None
+      if getattr(exc, 'kind', None) != VERIFICATION_ERROR_KIND and conn is not None and hasattr(conn, 'recent_stderr_text'):
+        stderr_cat = detect_provider_error_verification(conn.recent_stderr_text())
+      await self._disconnect()
+      if stderr_cat:
+        raise TransportError(VERIFICATION_ERROR_KIND, verification_category=stderr_cat) from exc
+      raise
     except BaseException:
       await self._disconnect()
       raise
@@ -750,6 +760,8 @@ class AcpSession:
       if self.prepare_prompt is not None:
         text = self.prepare_prompt(text)
       self._awaiting_prompt_after_load = False
+      if self.connection is not None and hasattr(self.connection, 'clear_recent_stderr'):
+        self.connection.clear_recent_stderr()
       try:
         result = await self.connection.request('session/prompt', {
           'sessionId': self.session_id, 'prompt': [{'type': 'text', 'text': text}]}, timeout=None)
@@ -780,7 +792,24 @@ class AcpSession:
     except (RpcError, TransportError, OSError, asyncio.TimeoutError) as exc:
       if stop.is_set():
         return self._stopped()
-      self.on_event({'kind': 'error', 'error_kind': getattr(exc, 'kind', 'rpc_error')})
+      ekind = getattr(exc, 'kind', 'rpc_error')
+      vcat = getattr(exc, 'verification_category', None)
+      vsrc = 'provider_stderr' if (ekind == VERIFICATION_ERROR_KIND and isinstance(exc, TransportError)) else 'provider_error'
+      upgraded = False
+      if ekind != VERIFICATION_ERROR_KIND and self.connection is not None and hasattr(self.connection, 'recent_stderr_text'):
+        stderr_cat = detect_provider_error_verification(self.connection.recent_stderr_text())
+        if stderr_cat:
+          ekind = VERIFICATION_ERROR_KIND
+          vcat = stderr_cat
+          vsrc = 'provider_stderr'
+          upgraded = True
+      ev = {'kind': 'error', 'error_kind': ekind}
+      if ekind == VERIFICATION_ERROR_KIND:
+        ev['verification_category'] = vcat or 'account_verification'
+        ev['verification_source'] = vsrc
+      self.on_event(ev)
+      if upgraded:
+        raise TransportError(VERIFICATION_ERROR_KIND, verification_category=vcat) from exc
       raise
     except asyncio.CancelledError:
       # A locally abandoned request cannot safely share the next turn's stream.

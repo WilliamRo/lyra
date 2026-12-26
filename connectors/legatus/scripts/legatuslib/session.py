@@ -38,8 +38,9 @@ from .openai_local import OpenAILocalSession
 from .watchdog import (
     DEFAULT_TRIAGE_AFTER_SECONDS, DEFAULT_TRIAGE_TIMEOUT_SECONDS, MAX_TRIAGES_PER_TURN,
     WatchdogCoordinator, is_control_dm, is_silence_alert_message, is_triage_message,
-    run_silence_alert, run_triage, should_enable_triage,
+    run_silence_alert, run_triage, run_verification_alert, should_enable_triage,
 )
+from .verification import VERIFICATION_ERROR_KIND, detect_plain_text_verification_gate
 from .worksteps import (
     MAX_BULLET_FULL_TEXT, MAX_BULLET_SUMMARY, PurposeFilter, TOOL_KINDS,
     apply_full_text_budget,
@@ -75,6 +76,7 @@ CANCEL_TIMEOUT = 25
 HEARTBEAT_CHECKIN_TIMEOUT = 8
 HEARTBEAT_RETRY_DELAY = 2.0
 BOARD_RETRY_DELAYS = (1, 2, 4, 5)
+DEFAULT_VERIFICATION_RETRY_SECONDS = 300.0
 HEARTBEAT_WARN_INTERVAL = 60.0
 HEARTBEAT_TRANSIENT_ERRORS = (LyraError, HTTPException, OSError, TimeoutError, asyncio.TimeoutError, ValueError)
 POST_CANCEL_CLOSE_TIMEOUT = 10.0
@@ -280,6 +282,8 @@ class Session:
     _memory_pending = None
     active_turn_priority = 0
     _silence_guard = None
+    _turn_verification = None
+    _verification_backoff_pending = False
     _silent_control_mid = None
     _client_clock_jump_seen = 0
     _clock_wall_anchor = None
@@ -509,6 +513,8 @@ class Session:
         self.summary.text.header_tag = self.header_tag
         self.turn_active = False
         self._guardrail = None
+        self._turn_verification = None
+        self._verification_backoff_pending = False
         self._cli_turn_id = None
         self.claim_cancel = None
         self.catalog_connection = None
@@ -756,6 +762,8 @@ class Session:
             return cancel_reply(self.cancel_reason, steer=self.cancel_steer), False
         if getattr(summary, "silent_guest_denial", False):
             return "", False
+        if getattr(summary, "error_kind", None) == VERIFICATION_ERROR_KIND and summary.reply:
+            return summary.reply, False
         if (stop_reason in ("end_turn", "max_tokens")
                 and (summary.last_denial is None
                      or (summary.guest and getattr(summary, "allow_silent_guest_denial", False)))
@@ -769,6 +777,56 @@ class Session:
             summary.silent_guest_denial = True
             return "", False
         return NO_TEXT, False
+
+    def _incoming_turn_texts(self):
+        return [m.get("body") or "" for m in (self._notice_msgs or ()) if isinstance(m, dict)]
+
+    def _turn_had_tools(self, summary=None):
+        for s in (summary, self.summary):
+            if s is None:
+                continue
+            if (
+                s.tools
+                or s.steps.active
+                or s.steps.recently_finished
+                or s.steps.finished_runs
+                or s.last_denial is not None
+            ):
+                return True
+        if self._silence_guard is not None and (
+            self._silence_guard.tool_calls_completed > 0 or bool(self._silence_guard.tools.tags())
+        ):
+            return True
+        if self._guardrail is not None and (
+            self._guardrail._tool_calls_completed > 0 or bool(self._guardrail._active_tools)
+        ):
+            return True
+        return False
+
+    async def _notify_verification_required(self, *, category=None, source="provider_error", guest_turn=False):
+        cat = category or "account_verification"
+        src = source or "provider_error"
+        logging.getLogger(__name__).warning(
+            "Provider verification gate detected for %s (category=%s, source=%s, guest_turn=%s)",
+            self.handle, cat, src, bool(guest_turn),
+        )
+        try:
+            return await run_verification_alert(
+                client=self.client,
+                worker_handle=self.handle,
+                coordinator=self.watchdog_coordinator,
+                provider=self.cfg.get("lyra_provider") or self.cfg.get("provider") or "unknown",
+                runtime=config.runtime(self.cfg),
+                role=(self.principal or {}).get("role") or "agent",
+                category=cat,
+                source=src,
+                guest_turn=bool(guest_turn),
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Verification Owner alert failed for %s (%s)", self.handle, type(exc).__name__,
+            )
+            return "FAILED", type(exc).__name__
 
     def on_event(self, event):
         kind = event["kind"]
@@ -869,12 +927,13 @@ class Session:
             self._guardrail.on_event(event)
         if self._silence_guard is not None and not recovering:
             self._silence_guard.on_event(event)
+        if kind == "error" and event.get("error_kind") == VERIFICATION_ERROR_KIND:
+            self._turn_verification = (
+                event.get("verification_category") or "account_verification",
+                event.get("verification_source") or "provider_error",
+            )
         target = self._recovery_summary if recovering else self.summary
         if kind == "turn.finished":
-            from . import canary
-            if self.active_mid is not None and not recovering:
-                canary.outcome(config.state_dir(), self.cfg["provider"], self.handle,
-                               failed=event.get("stop_reason") in ("failed", "error"), turn_id=self.active_mid)
             if self.turn_active and not recovering:
                 self.compaction.turns += 1
             if self.turn_active and self.active_mid is not None and self.force_due() and self.cancel_reason is None:
@@ -892,6 +951,48 @@ class Session:
             "turn.started", "approval.decided", "message.final", "error", "turn.finished"
         ):
             self.owner_summary.consume(event)
+        if (
+            kind == "turn.finished"
+            and self.cancel_reason is None
+            and event.get("stop_reason") not in ("cancelled", "failed", "error")
+            and not getattr(target, "error_notice", False)
+            and target.last_denial is None
+            and not getattr(target, "silent_guest_denial", False)
+        ):
+            vcat = detect_plain_text_verification_gate(
+                target.reply,
+                had_tools=self._turn_had_tools(target),
+                turn_failed=False,
+                incoming_texts=self._incoming_turn_texts(),
+            )
+            if vcat is not None:
+                self._turn_verification = (vcat, "provider_output")
+                target.force_error(VERIFICATION_ERROR_KIND)
+                if not recovering and self.owner_summary is not None:
+                    self.owner_summary.force_error(VERIFICATION_ERROR_KIND)
+                err_ev = {
+                    "kind": "error",
+                    "error_kind": VERIFICATION_ERROR_KIND,
+                    "verification_category": vcat,
+                    "verification_source": "provider_output",
+                }
+                if self._guardrail is not None and not recovering:
+                    self._guardrail.on_event(err_ev)
+                if self._silence_guard is not None and not recovering:
+                    self._silence_guard.on_event(err_ev)
+                tools = getattr(self.adapter, "tools", None)
+                if tools is not None and hasattr(tools, "clear"):
+                    tools.clear()
+        if kind == "turn.finished" and self.active_mid is not None and not recovering:
+            from . import canary
+            canary.outcome(
+                config.state_dir(), self.cfg["provider"], self.handle,
+                failed=(
+                    event.get("stop_reason") in ("failed", "error")
+                    or getattr(target, "error_kind", None) == VERIFICATION_ERROR_KIND
+                ),
+                turn_id=self.active_mid,
+            )
         if kind == "turn.started":
             self.turn_active = True
         elif kind in ("turn.finished", "error"):
@@ -3804,6 +3905,7 @@ class Session:
     async def _provider_turn(self, msg, policy, *, msgs=None):
         mid = msg["id"]
         turn_msgs = self._notice_msgs = msgs or [msg]
+        self._turn_verification = None
         if any(delivery_tier(m) == "guest" for m in turn_msgs):
             raise guest.Denied()
         cancelled = self.claim_cancel = self.claim_cancel or threading.Event()
@@ -4260,6 +4362,11 @@ class Session:
                             raise
                         self.profile_verified_at = None
                         reason, error = "error", getattr(exc, "kind", "agent_error")
+                        if error == VERIFICATION_ERROR_KIND and self._turn_verification is None:
+                            self._turn_verification = (
+                                getattr(exc, "verification_category", None) or "account_verification",
+                                "provider_stderr" if isinstance(exc, TransportError) else "provider_error",
+                            )
                         if not self.summary.reply:
                             self.summary.consume({"kind": "error", "error_kind": error})
                     if error is None and self._can_recover_empty_reply(reason):
@@ -4300,10 +4407,19 @@ class Session:
                                 if isinstance(exc, Incompatible):
                                     raise
                                 recovery_reason = getattr(exc, "kind", "agent_error")
+                                if recovery_reason == VERIFICATION_ERROR_KIND and self._turn_verification is None:
+                                    self._turn_verification = (
+                                        getattr(exc, "verification_category", None) or "account_verification",
+                                        "provider_error",
+                                    )
                                 if not recovery.reply and not getattr(recovery, "silent_guest_denial", False):
                                     recovery.consume({"kind": "error", "error_kind": recovery_reason})
                             body, recovered = self._recovery_outcome(recovery, recovery_reason)
-                            if not recovered and not getattr(recovery, "silent_guest_denial", False):
+                            if (
+                                not recovered
+                                and not getattr(recovery, "silent_guest_denial", False)
+                                and getattr(recovery, "error_kind", None) != VERIFICATION_ERROR_KIND
+                            ):
                                 had_tools = bool(self.summary.tools or self.summary.steps.active
                                                  or self.summary.steps.recently_finished
                                                  or self.summary.steps.finished_runs)
@@ -4317,12 +4433,32 @@ class Session:
                             body = ""
                         else:
                             body = self.summary.reply or ("The agent could not complete this turn." if error else NO_TEXT)
+                verification_hit = (
+                    self._turn_verification is not None
+                    or error == VERIFICATION_ERROR_KIND
+                    or getattr(outcome_summary, "error_kind", None) == VERIFICATION_ERROR_KIND
+                )
+                if verification_hit:
+                    vcat, vsrc = self._turn_verification or ("account_verification", "provider_error")
+                    error = VERIFICATION_ERROR_KIND
+                    if reason not in ("failed", "error", "cancelled"):
+                        reason = "failed"
+                    self.profile_verified_at = None
+                    self._verification_backoff_pending = True
+                    if self.cancel_reason is None:
+                        outcome_summary.force_error(VERIFICATION_ERROR_KIND)
+                        body = outcome_summary.reply
+                    await self._notify_verification_required(
+                        category=vcat, source=vsrc, guest_turn=bool(self.summary.guest),
+                    )
                 self.persist_session()
                 if (self.cancel_reason is None and reason not in ("cancelled", "failed", "error")
-                        and self.status.get("error_notice_chats")):
+                        and error is None and self.status.get("error_notice_chats")):
                     self.save(error_notice_chats=[])
-                if self.cancel_reason is None and reason == "end_turn" and not control_dm:
+                if self.cancel_reason is None and reason == "end_turn" and error is None and not control_dm:
                     self.watchdog_coordinator.clear_silence_flapping(self.handle)
+                    self.watchdog_coordinator.clear_verification_alert_cooldown(self.handle)
+                    self._verification_backoff_pending = False
                 rec = self._record_outcome_with_summary(
                     mid, body, outcome_summary, force_no_reply=pure_silence_alert,
                 )
@@ -4420,7 +4556,9 @@ class Session:
             self._poll_clock_jump()
             conn = self.adapter.connection
             if conn is None or conn.closed:
-                raise TransportError("agent_exited")
+                reason = getattr(conn, "_error", None) if conn is not None else None
+                vcat = getattr(conn, "_verification_category", None) if conn is not None else None
+                raise TransportError(reason or "agent_exited", verification_category=vcat)
             if refresh or time.monotonic() >= self.next_beat or conn is not self.catalog_connection or self.awaiting_reconciliation:
                 if presence_busy and _accepts_kwarg(self._beat_idle, "presence_busy"):
                     beat_task = asyncio.create_task(self._beat_idle(presence_busy=True))
@@ -5096,6 +5234,7 @@ class Session:
         guard = guest.Guard(self.on_event)
         self._guest_active = True
         self._last_steer_handoff = None
+        self._turn_verification = None
         outcome = None
         try:
             if self.force_due():
@@ -5120,6 +5259,15 @@ class Session:
                         if task.done() and not task.cancelled():
                             raw = task.result()
                             guest.require(not guard.tripped and not self.cancel_reason)
+                            vcat = detect_plain_text_verification_gate(
+                                raw,
+                                had_tools=False,
+                                turn_failed=False,
+                                incoming_texts=[m.get("body") or "" for m in msgs if isinstance(m, dict)],
+                            )
+                            if vcat is not None:
+                                self._turn_verification = (vcat, "provider_output")
+                                raise guest.Denied()
                             text = self.summary.clean_reply(raw)
                             guest.require(text.strip())
                             if "action_id" in bound:
@@ -5139,6 +5287,16 @@ class Session:
                             task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
                 except Exception as exc:
+                    if getattr(exc, "kind", None) == VERIFICATION_ERROR_KIND:
+                        self._turn_verification = (
+                            getattr(exc, "verification_category", None) or "account_verification",
+                            "provider_error",
+                        )
+                    elif getattr(guard, "verification_category", None) and self._turn_verification is None:
+                        self._turn_verification = (
+                            guard.verification_category,
+                            guard.verification_source or "provider_error",
+                        )
                     # No provider text or guest input in diagnostics. Never retry on the parent.
                     logging.getLogger(__name__).warning("Guest inference denied (%s)", type(exc).__name__)
         finally:
@@ -5150,6 +5308,16 @@ class Session:
                 self.next_beat = 0
                 store.write_json(self.guest_lock, {"message_id": mid})
                 logging.getLogger(__name__).error("Guest lane quarantined for %s, message %s", self.handle, mid)
+
+        if self._turn_verification is not None:
+            vcat, vsrc = self._turn_verification
+            self._turn_verification = None
+            self.profile_verified_at = None
+            self._verification_backoff_pending = True
+            await self._notify_verification_required(category=vcat, source=vsrc, guest_turn=True)
+        elif outcome and not guard.tripped and not self.cancel_reason:
+            self.watchdog_coordinator.clear_verification_alert_cooldown(self.handle)
+            self._verification_backoff_pending = False
 
         if guard.tripped or (not self.cancel_reason and not outcome):
             error = await asyncio.to_thread(self._deny_guest, mid, store.ledger_get(self.handle, mid) or {})
@@ -5190,8 +5358,10 @@ class Session:
                     break
                 except Incompatible:
                     raise
-                except (TransportError, RpcError, OSError, asyncio.TimeoutError):
+                except (TransportError, RpcError, OSError, asyncio.TimeoutError) as exc:
                     await self.adapter.close()
+                    if getattr(exc, "kind", None) == VERIFICATION_ERROR_KIND:
+                        raise
                     reopen = True
                 except LyraError as exc:
                     if self.cancel_reason or self.force_due():
@@ -5291,6 +5461,23 @@ class Session:
         planned = BOARD_RETRY_DELAYS[min(failures, len(BOARD_RETRY_DELAYS) - 1)]
         outcome = await self._wait_for_resume(planned)
         return outcome != "stop"
+
+    async def verification_retry_delay(self):
+        """Calm bounded backoff after a provider verification gate to avoid tight retry loops."""
+        planned = max(0.0, float(self.cfg.get("verification_retry_seconds", DEFAULT_VERIFICATION_RETRY_SECONDS)))
+        if planned <= 0:
+            return not self.stop.is_set()
+        deadline = asyncio.get_running_loop().time() + planned
+        entry_gen = getattr(self, "_wake_generation", 0)
+        while not self.stop.is_set() and not self.restart_requested.is_set():
+            if getattr(self, "_wake_generation", 0) > entry_gen:
+                self._retry_wake_seen = True
+                return True
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return True
+            await asyncio.sleep(min(0.25, remaining))
+        return not self.stop.is_set()
 
     async def disconnect(self):
         await self._drain_after_checkin()
@@ -5400,11 +5587,24 @@ class Session:
                         handled = await self.step(once)
                         board_failures = 0
                         failures = 0
+                        verification_backoff = self._verification_backoff_pending
+                        self._verification_backoff_pending = False
                         if once:
                             if recovery_error:
                                 self.save(last_error=recovery_error)
                                 return False
                             return not handled or self.status["last_error"] is None
+                        if verification_backoff and not self.stop.is_set():
+                            if await self.verification_retry_delay():
+                                if getattr(self, "_retry_wake_seen", False):
+                                    self._retry_wake_seen = False
+                                    failures = 0
+                                    board_failures = 0
+                                    last_wake_generation = self._wake_generation
+                            conn_now = getattr(self.adapter, "connection", None)
+                            if conn_now is None or getattr(conn_now, "closed", False):
+                                await self.disconnect()
+                                break
                 except Incompatible as exc:
                     from . import canary
                     canary.outcome(config.state_dir(), self.cfg["provider"], self.handle, failed=True)
@@ -5438,7 +5638,18 @@ class Session:
                         OSError, ValueError, KeyError) as exc:
                     from . import canary
                     canary.outcome(config.state_dir(), self.cfg["provider"], self.handle, failed=True)
-                    self.save(phase="offline", last_error=getattr(exc, "kind", type(exc).__name__), message_id=None)
+                    is_verification = getattr(exc, "kind", None) == VERIFICATION_ERROR_KIND
+                    self._verification_backoff_pending = False
+                    self.save(
+                        phase="offline",
+                        last_error=VERIFICATION_ERROR_KIND if is_verification else getattr(exc, "kind", type(exc).__name__),
+                        message_id=None,
+                    )
+                    if is_verification:
+                        await self._notify_verification_required(
+                            category=getattr(exc, "verification_category", None),
+                            source="provider_stderr" if isinstance(exc, TransportError) else "provider_startup",
+                        )
                     if once or self.stop.is_set():
                         return False
                     await self.disconnect()
@@ -5447,6 +5658,16 @@ class Session:
                         board_failures = 0
                         self.next_beat = 0
                         last_wake_generation = self._wake_generation
+                        continue
+                    if is_verification:
+                        if await self.verification_retry_delay():
+                            if getattr(self, "_retry_wake_seen", False):
+                                self._retry_wake_seen = False
+                                failures = 0
+                                board_failures = 0
+                                last_wake_generation = self._wake_generation
+                            else:
+                                failures += 1
                         continue
                 if await self.retry_delay(failures):
                     if getattr(self, "_retry_wake_seen", False):

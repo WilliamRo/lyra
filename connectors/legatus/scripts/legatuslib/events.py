@@ -40,6 +40,7 @@ ERROR_REPLY = 'The agent could not complete this turn.'
 ERROR_REPLIES = {
   'quota': 'The provider quota is exhausted.',
   'auth_required': 'Sign in to the provider on the host.',
+  'verification_required': 'Provider account verification is required on the host.',
   'context_full': 'The provider context window is full.',
   'upstream': 'The provider is temporarily unavailable.',
   'unsafe_provider_mode': 'Refused: provider mode could not be reset to manual approval.',
@@ -889,6 +890,15 @@ class Summary:
     self.reply = self._last = self._sent = None
     self._dirty = bool(self._break_in_label)
     self._closed = self._closed_by_error = self.error_notice = False
+    self.error_kind = None
+
+  def force_error(self, error_kind):
+    """Replace any resolved draft with a fixed neutral error notice."""
+    self._reset()
+    self._closed = self._closed_by_error = True
+    self.error_kind = error_kind
+    self.reply = ERROR_REPLIES.get(error_kind, ERROR_REPLY)
+    self.error_notice = True
 
   def restrict_operations(self):
     # A later check-in can withdraw the shared-chat capability during a running turn.
@@ -1079,16 +1089,15 @@ class Summary:
       self.chunks.clear()
       self._dirty = True
     elif kind == 'error':
-      if self.last_denial is not None:
+      err_kind = event.get('error_kind')
+      if self.last_denial is not None and err_kind != 'verification_required':
         transcript = ''.join(self.chunks) if self._final_transcript is None else self._final_transcript
         self.reply = self._resolve_reply(transcript, errored=True)
         self.chunks.clear()
+        self.error_kind = err_kind
         self._closed = self._closed_by_error = True
         return
-      self._reset()
-      self._closed = self._closed_by_error = True
-      self.reply = ERROR_REPLIES.get(event.get('error_kind'), ERROR_REPLY)
-      self.error_notice = True
+      self.force_error(err_kind)
     elif kind == 'turn.finished':
       cause = event.get('cancel_reason')
       if cause is not None:

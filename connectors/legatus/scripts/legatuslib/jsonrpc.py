@@ -1,6 +1,7 @@
 """Bidirectional newline-delimited JSON-RPC 2.0 for an ACP child process."""
 
 import asyncio
+from collections import deque
 import hashlib
 import json
 import logging
@@ -12,6 +13,12 @@ import signal
 import subprocess
 
 from .config import noninteractive_git_env
+from .verification import (
+    MAX_ERROR_TEXT_CHARS,
+    VERIFICATION_ERROR_KIND,
+    detect_provider_error_verification,
+    extract_error_text,
+)
 
 
 MAX_LINE = 8 * 1024 * 1024
@@ -211,19 +218,25 @@ async def _frames(stream, reject=None):
 
 class RpcError(Exception):
   def __init__(self, code, *, thinking_disabled=False, thread_fault=False, structured_non_thread_fault=False,
-               exclude_turns_unsupported=False, frame_bytes=None):
+               exclude_turns_unsupported=False, frame_bytes=None,
+               verification_required=False, verification_category=None):
     self.code = code
     self.thinking_disabled = bool(thinking_disabled)
     self.thread_fault = bool(thread_fault)
     self.structured_non_thread_fault = bool(structured_non_thread_fault)
     self.exclude_turns_unsupported = exclude_turns_unsupported
     self.frame_bytes = frame_bytes
+    self.verification_required = bool(verification_required)
+    self.verification_category = verification_category if self.verification_required else None
+    if self.verification_required:
+      self.kind = VERIFICATION_ERROR_KIND
     super().__init__('RPC error ' + str(code))
 
 
 class TransportError(Exception):
-  def __init__(self, kind):
+  def __init__(self, kind, *, verification_category=None):
     self.kind = kind
+    self.verification_category = verification_category
     super().__init__(kind)
 
 
@@ -249,6 +262,9 @@ class Connection:
     self.inbound_seq = 0
     self.last_response_seq = 0
     self._error = None
+    self._verification_category = None
+    self._recent_stderr = deque(maxlen=32)
+    self._recent_stderr_chars = 0
     self._reader = asyncio.create_task(self._read())
     self._stderr = asyncio.create_task(self._drain_stderr(log))
 
@@ -318,13 +334,35 @@ class Connection:
       raise
     return cls(child, log, on_notification, on_request, envelope=envelope, job=job, observer=observer)
 
+  def clear_recent_stderr(self):
+    self._recent_stderr.clear()
+    self._recent_stderr_chars = 0
+
+  def recent_stderr_text(self):
+    return '\n'.join(self._recent_stderr)
+
+  def _remember_stderr(self, text):
+    if not text:
+      return
+    piece = text[-4096:]
+    while self._recent_stderr and (
+      self._recent_stderr_chars + len(piece) > MAX_ERROR_TEXT_CHARS
+      or len(self._recent_stderr) >= self._recent_stderr.maxlen
+    ):
+      dropped = self._recent_stderr.popleft()
+      self._recent_stderr_chars = max(0, self._recent_stderr_chars - len(dropped))
+    self._recent_stderr.append(piece)
+    self._recent_stderr_chars += len(piece)
+
   async def _drain_stderr(self, log):
     try:
       while True:
         data = await self.process.stderr.read(8192)
         if not data:
           break
-        log.emit(logging.LogRecord('acp', logging.INFO, '', 0, data.decode('utf-8', 'replace').rstrip(), (), None))
+        decoded = data.decode('utf-8', 'replace').rstrip()
+        self._remember_stderr(decoded)
+        log.emit(logging.LogRecord('acp', logging.INFO, '', 0, decoded, (), None))
     finally:
       log.close()
 
@@ -332,12 +370,15 @@ class Connection:
     if self.observer:
       self.observer("out", message)
     if self._error:
-      raise TransportError(self._error)
+      raise TransportError(self._error, verification_category=self._verification_category)
     frame = json.dumps(message if self.envelope == 'lite' else dict(jsonrpc='2.0', **message), ensure_ascii=False, allow_nan=False)
     try:
       self.process.stdin.write(frame.encode('utf-8') + b'\n')
       await self.process.stdin.drain()
     except (BrokenPipeError, ConnectionResetError):
+      vcat = detect_provider_error_verification(self.recent_stderr_text())
+      if vcat:
+        raise TransportError(VERIFICATION_ERROR_KIND, verification_category=vcat) from None
       raise TransportError('agent_exited') from None
 
   async def request(self, method, params, timeout=30):
@@ -412,7 +453,8 @@ class Connection:
       data_code_norm = data_code.strip().lower() if isinstance(data_code, str) and data_code.strip() else None
       structured_present = (isinstance(data_info, str) and bool(data_info)) or (data_code_norm is not None)
       structured_thread_fault = (data_info == 'threadNotFound' or data_code_norm == 'thread_not_found')
-      if code not in (-32600, -32602):
+      verification_cat = detect_provider_error_verification(extract_error_text((detail, data)))
+      if verification_cat or code not in (-32600, -32602):
         thread_fault = False
         structured_non_thread_fault = False
       elif structured_thread_fault:
@@ -430,6 +472,8 @@ class Connection:
         thread_fault=thread_fault,
         structured_non_thread_fault=structured_non_thread_fault,
         exclude_turns_unsupported=exclude_turns_unsupported, frame_bytes=frame_bytes,
+        verification_required=bool(verification_cat),
+        verification_category=verification_cat,
       ))
     else:
       self.last_response_seq = self.inbound_seq
@@ -463,11 +507,21 @@ class Connection:
     except Exception:
       reason = 'protocol_error'
     finally:
+      if reason == 'agent_exited':
+        if not self._stderr.done() and not detect_provider_error_verification(self.recent_stderr_text()):
+          try:
+            await asyncio.wait_for(asyncio.shield(self._stderr), 0.15)
+          except Exception:
+            pass
+        vcat = detect_provider_error_verification(self.recent_stderr_text())
+        if vcat:
+          reason = VERIFICATION_ERROR_KIND
+          self._verification_category = vcat
       self._error = reason
       for pending in self._pending.values():
         if not pending.done():
-          pending.set_exception(TransportError(reason))
-      if reason == 'agent_exited':
+          pending.set_exception(TransportError(reason, verification_category=self._verification_category))
+      if reason in ('agent_exited', VERIFICATION_ERROR_KIND):
         await self._wait_process_exit(0.5)
       if self.process.returncode is None or self._job is not None or self._pgid is not None:
         try:

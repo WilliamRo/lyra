@@ -12,6 +12,7 @@ import logging
 import re
 
 from .jsonrpc import TransportError
+from .verification import VERIFICATION_ERROR_KIND
 
 
 LANES = ("guest", "idle")
@@ -191,6 +192,8 @@ class Guard:
         self.unknown = None
         self.unverified = False
         self.text = ""
+        self.verification_category = None
+        self.verification_source = None
 
     @property
     def stopped(self):
@@ -228,3 +231,6 @@ class Guard:
         self._check(event, lambda item: None if _listed(item["kind"], _EVENTS) else _name("event", item["kind"]))
         if not self.stopped and event["kind"] == "message.final":
             self.text = event["text"]
+        elif not self.stopped and event["kind"] == "error" and event.get("error_kind") == VERIFICATION_ERROR_KIND:
+            self.verification_category = event.get("verification_category")
+            self.verification_source = event.get("verification_source")

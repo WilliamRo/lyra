@@ -15,10 +15,11 @@ from .guardrails import PROVIDER_STEP, ActiveTools
 from .jsonrpc import Connection, ResumeFrameTooLarge, RpcError, TransportError, thread_log_id
 from .models import ModelChoices
 from .quota import MAX_AGE, Sample, openai_identity
+from .verification import VERIFICATION_ERROR_KIND, detect_provider_error_verification, extract_error_text
 
 
 LOG = logging.getLogger(__name__)
-_TRANSIENT_ERROR_KINDS = frozenset({"quota", "auth_required", "upstream"})
+_TRANSIENT_ERROR_KINDS = frozenset({"quota", "auth_required", "upstream", VERIFICATION_ERROR_KIND})
 _UPSTREAM_ERROR_INFO = frozenset({
     "serverOverloaded",
     "httpConnectionFailed",
@@ -244,7 +245,19 @@ def _parse_error(error):
     return info_key, info_payload, status, code_token
 
 
+def _verification_category(error):
+    if isinstance(error, dict):
+        text = extract_error_text((error.get("message"), error.get("additionalDetails"), error.get("codexErrorInfo")))
+    elif isinstance(error, str):
+        text = error
+    else:
+        text = ""
+    return detect_provider_error_verification(text)
+
+
 def error_kind(error):
+    if _verification_category(error) is not None:
+        return VERIFICATION_ERROR_KIND
     info, _payload, status, code_token = _parse_error(error)
     if info in ("usageLimitExceeded", "rateLimitExceeded"):
         return "quota"
@@ -644,6 +657,19 @@ class CodexSession:
             self.context_pct = None
             self.on_event({"kind": "session.opened", "resumed": resumed})
             return self.session_id
+        except (RpcError, TransportError, OSError, asyncio.TimeoutError) as exc:
+            conn = self.connection
+            stderr_cat = None
+            if (
+                getattr(exc, "kind", None) != VERIFICATION_ERROR_KIND
+                and conn is not None
+                and hasattr(conn, "recent_stderr_text")
+            ):
+                stderr_cat = detect_provider_error_verification(conn.recent_stderr_text())
+            await self.close()
+            if stderr_cat:
+                raise TransportError(VERIFICATION_ERROR_KIND, verification_category=stderr_cat) from exc
+            raise
         except BaseException:
             await self.close()
             raise
@@ -1034,7 +1060,8 @@ class CodexSession:
         done, _ = await asyncio.wait((self.terminal, self.connection.disconnected), return_when=asyncio.FIRST_COMPLETED)
         if self.terminal in done:
             return self.terminal.result()
-        raise TransportError("agent_exited")
+        reason = getattr(self.connection, "_error", None) or "agent_exited"
+        raise TransportError(reason, verification_category=getattr(self.connection, "_verification_category", None))
 
     async def prompt(self, text):
         # Every turn carries an explicit sandbox and approval policy from the authenticated sender tier.
@@ -1064,6 +1091,8 @@ class CodexSession:
             for key, value in (("model", self.model), ("effort", self.effort)):
                 if value:
                     params[key] = value
+            if self.connection is not None and hasattr(self.connection, "clear_recent_stderr"):
+                self.connection.clear_recent_stderr()
             started = await self.rpc("turn/start", params)
             ident = required_field(started, "turn.id", str)
             if self.turn_id and self.turn_id != ident:
@@ -1076,8 +1105,21 @@ class CodexSession:
                 raise TransportError("invalid_turn_status")
             if turn.get("status") == "failed" and not cancelled:
                 err = turn.get("error")
+                vcat = _verification_category(err)
                 kind = error_kind(err)
-                diag = error_diagnostic(err)
+                vsrc = "provider_error"
+                if (
+                    kind != VERIFICATION_ERROR_KIND
+                    and kind in ("model_error", "auth_required", "upstream")
+                    and self.connection is not None
+                    and hasattr(self.connection, "recent_stderr_text")
+                ):
+                    stderr_cat = detect_provider_error_verification(self.connection.recent_stderr_text())
+                    if stderr_cat:
+                        kind = VERIFICATION_ERROR_KIND
+                        vcat = stderr_cat
+                        vsrc = "provider_stderr"
+                diag = f"codex:{VERIFICATION_ERROR_KIND}:stderr"[:_DIAG_MAX_LEN] if vsrc == "provider_stderr" else error_diagnostic(err)
                 self.last_error = diag
                 non_transient = kind not in _TRANSIENT_ERROR_KINDS and not self._turn_denied
                 if non_transient:
@@ -1091,7 +1133,11 @@ class CodexSession:
                     self._resumed_thread, self._thread_turns_ok, self._consecutive_turn_failures,
                 )
                 self._emit_billing()
-                self.on_event({"kind": "error", "error_kind": kind})
+                ev = {"kind": "error", "error_kind": kind}
+                if kind == VERIFICATION_ERROR_KIND:
+                    ev["verification_category"] = vcat or "account_verification"
+                    ev["verification_source"] = vsrc
+                self.on_event(ev)
                 poisoned = non_transient and (
                     (self._resumed_thread and self._thread_turns_ok == 0)
                     or self._consecutive_turn_failures >= self.POISONED_FAILURE_THRESHOLD
@@ -1142,8 +1188,25 @@ class CodexSession:
                             self.on_event({"kind": "usage", "usage": {"unknown": True}})
                 else:
                     self._consecutive_turn_failures = 0
-            self.on_event({"kind": "error", "error_kind": getattr(exc, "kind", "model_error")})
+            ekind = getattr(exc, "kind", "model_error")
+            vcat = getattr(exc, "verification_category", None)
+            vsrc = "provider_stderr" if (ekind == VERIFICATION_ERROR_KIND and isinstance(exc, TransportError)) else "provider_error"
+            upgraded = False
+            if ekind != VERIFICATION_ERROR_KIND and self.connection is not None and hasattr(self.connection, "recent_stderr_text"):
+                stderr_cat = detect_provider_error_verification(self.connection.recent_stderr_text())
+                if stderr_cat:
+                    ekind = VERIFICATION_ERROR_KIND
+                    vcat = stderr_cat
+                    vsrc = "provider_stderr"
+                    upgraded = True
+            ev = {"kind": "error", "error_kind": ekind}
+            if ekind == VERIFICATION_ERROR_KIND:
+                ev["verification_category"] = vcat or "account_verification"
+                ev["verification_source"] = vsrc
+            self.on_event(ev)
             await self.close()
+            if upgraded:
+                raise TransportError(VERIFICATION_ERROR_KIND, verification_category=vcat) from exc
             raise
         except asyncio.CancelledError:
             # A cancelled task still spent what was counted, as with a lost connection.

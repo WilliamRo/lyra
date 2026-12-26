@@ -1,5 +1,6 @@
 """Claude Code CLI stdio NDJSON (stream-json + control_request) adapter."""
 import asyncio
+from collections import deque
 import json
 import logging
 import math
@@ -35,6 +36,12 @@ from .quota import (
     parse_iso_epoch_seconds,
 )
 from .versions import Incompatible
+from .verification import (
+    MAX_ERROR_TEXT_CHARS,
+    VERIFICATION_ERROR_KIND,
+    detect_provider_error_verification,
+    extract_error_text,
+)
 
 
 PROTOCOL = "claude-stream-json"
@@ -990,8 +997,25 @@ def doctor_preflight(cfg, *, _override_root=None, _platform=None, host_workspace
     return "api_key mode" if mode == "api_key" else "first-party individual plan verified"
 
 
+def _verification_category(payload, fallback_assistant=None):
+    data = payload if isinstance(payload, dict) else {}
+    fb = fallback_assistant if isinstance(fallback_assistant, dict) else {}
+    err_text = extract_error_text((
+        data.get("result"),
+        data.get("errors"),
+        data.get("error"),
+        data.get("message"),
+        fb.get("error"),
+        fb.get("message"),
+        fb.get("result"),
+    ))
+    return detect_provider_error_verification(err_text)
+
+
 def error_kind(payload, *, fallback_assistant=None):
     """Map Claude `result` / `assistant.error` fields to Legatus fixed error_kind tokens."""
+    if _verification_category(payload, fallback_assistant) is not None:
+        return VERIFICATION_ERROR_KIND
     data = payload if isinstance(payload, dict) else {}
     fb = fallback_assistant if isinstance(fallback_assistant, dict) else {}
     status = data.get("api_error_status")
@@ -1159,11 +1183,14 @@ class ClaudeConnection:
         self._pending = {}
         self._next_req = 1
         self._error = None
+        self._verification_category = None
         self.unknown_frames = 0
         self.stderr_lines = 0
         self.stderr_bytes = 0
         self._capture_startup_stderr = True
         self._startup_stderr = bytearray()
+        self._recent_stderr = deque(maxlen=32)
+        self._recent_stderr_chars = 0
         self._stderr_trailing_nonempty = False
         self._reader = asyncio.create_task(self._read())
         self._stderr = asyncio.create_task(self._drain_stderr())
@@ -1244,6 +1271,26 @@ class ClaudeConnection:
         self.clear_startup_stderr()
         return text
 
+    def clear_recent_stderr(self):
+        self._recent_stderr.clear()
+        self._recent_stderr_chars = 0
+
+    def recent_stderr_text(self):
+        return "\n".join(self._recent_stderr)
+
+    def _remember_stderr(self, text):
+        if not text:
+            return
+        piece = text[-4096:]
+        while self._recent_stderr and (
+            self._recent_stderr_chars + len(piece) > MAX_ERROR_TEXT_CHARS
+            or len(self._recent_stderr) >= self._recent_stderr.maxlen
+        ):
+            dropped = self._recent_stderr.popleft()
+            self._recent_stderr_chars = max(0, self._recent_stderr_chars - len(dropped))
+        self._recent_stderr.append(piece)
+        self._recent_stderr_chars += len(piece)
+
     async def _drain_stderr(self):
         try:
             while True:
@@ -1256,6 +1303,7 @@ class ClaudeConnection:
                 newlines = data.count(b"\n")
                 self.stderr_lines += newlines
                 self._stderr_trailing_nonempty = not data.endswith(b"\n")
+                self._remember_stderr(data.decode("utf-8", "replace").rstrip())
                 if self._capture_startup_stderr and len(self._startup_stderr) < STARTUP_STDERR_LIMIT:
                     room = STARTUP_STDERR_LIMIT - len(self._startup_stderr)
                     self._startup_stderr.extend(data[:room])
@@ -1266,7 +1314,7 @@ class ClaudeConnection:
         if self.observer is not None:
             self.observer("out", frame)
         if self._error is not None:
-            raise TransportError(self._error)
+            raise TransportError(self._error, verification_category=self._verification_category)
         encoded = json.dumps(frame, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n"
         try:
             self.process.stdin.write(encoded)
@@ -1274,6 +1322,9 @@ class ClaudeConnection:
                 on_write()
             await self.process.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError):
+            vcat = detect_provider_error_verification(self.recent_stderr_text())
+            if vcat:
+                raise TransportError(VERIFICATION_ERROR_KIND, verification_category=vcat) from None
             raise TransportError("agent_exited") from None
 
     async def control_request(self, request, timeout=30, *, on_write=None):
@@ -1440,7 +1491,7 @@ class ClaudeConnection:
                 waiters_woken = True
                 for future in list(self._pending.values()):
                     if not future.done():
-                        future.set_exception(TransportError(reason))
+                        future.set_exception(TransportError(reason, verification_category=self._verification_category))
                 self.on_close(self, reason)
 
             if reason != "agent_exited":
@@ -1481,6 +1532,11 @@ class ClaudeConnection:
                     await self._wait_job_empty(2.0)
                     await self._wait_pgid_empty(2.0)
                 await self._drain_stderr_bounded(0.5)
+                vcat = detect_provider_error_verification(self.recent_stderr_text())
+                if vcat:
+                    reason = VERIFICATION_ERROR_KIND
+                    self._verification_category = vcat
+                    self._error = reason
                 wake_waiters()
             if self.stderr_bytes > 0:
                 logging.getLogger(__name__).info(
@@ -1803,7 +1859,7 @@ class ClaudeSession:
                         },
                         self.control_timeout,
                     )
-                except (ClaudeControlError, TransportError) as exc:
+                except (ClaudeControlError, TransportError, asyncio.TimeoutError) as exc:
                     if isinstance(exc, ClaudeControlError) and exc.resume_rejected:
                         self._pre_prompt_resume_rejected = True
                     startup_stderr = conn.consume_startup_stderr()
@@ -1819,6 +1875,9 @@ class ClaudeSession:
                         await self.close()
                         sid_arg = None
                         continue
+                    vcat = detect_provider_error_verification(startup_stderr)
+                    if vcat:
+                        raise TransportError(VERIFICATION_ERROR_KIND, verification_category=vcat) from None
                     if isinstance(exc, ClaudeControlError):
                         raise TransportError("initialize_failed") from None
                     raise
@@ -1841,6 +1900,9 @@ class ClaudeSession:
                         await self.close()
                         sid_arg = None
                         continue
+                    vcat = getattr(conn, "_verification_category", None) or detect_provider_error_verification(startup_stderr)
+                    if vcat or getattr(conn, "_error", None) == VERIFICATION_ERROR_KIND:
+                        raise TransportError(VERIFICATION_ERROR_KIND, verification_category=vcat)
                     raise TransportError("agent_exited")
 
                 conn.clear_startup_stderr()
@@ -1893,7 +1955,9 @@ class ClaudeSession:
             return
         self._cancel_usage_poll(conn)
         if self.terminal is not None and not self.terminal.done():
-            self.terminal.set_exception(TransportError(reason))
+            self.terminal.set_exception(
+                TransportError(reason, verification_category=getattr(conn, "_verification_category", None))
+            )
 
     def _host_protected_dirs(self):
         home = Path.home().resolve(strict=True)
@@ -2777,7 +2841,8 @@ class ClaudeSession:
         done, _ = await asyncio.wait((self.terminal, conn.disconnected), return_when=asyncio.FIRST_COMPLETED)
         if self.terminal in done:
             return self.terminal.result()
-        raise TransportError("agent_exited")
+        reason = getattr(conn, "_error", None) or "agent_exited"
+        raise TransportError(reason, verification_category=getattr(conn, "_verification_category", None))
 
     def _note_call_usage(self, message):
         """Task #264: one API call's usage, keyed by message id; later frames of the same call only raise the counts."""
@@ -2833,6 +2898,8 @@ class ClaudeSession:
             prepared = self.prepare_prompt(text) if self.prepare_prompt else text
             self._prompt_sent = True
             sent = True
+            if hasattr(conn, "clear_recent_stderr"):
+                conn.clear_recent_stderr()
             await conn.write({
                 "type": "user",
                 "session_id": self.session_id or "",
@@ -2849,8 +2916,25 @@ class ClaudeSession:
             is_err = result.get("is_error")
             subtype = result.get("subtype")
             if not cancelled and (is_err or (isinstance(subtype, str) and subtype != "success")):
+                vcat = _verification_category(result, self._last_assistant_error)
                 kind = error_kind(result, fallback_assistant=self._last_assistant_error)
-                self.on_event({"kind": "error", "error_kind": kind})
+                vsrc = "provider_error"
+                if (
+                    kind != VERIFICATION_ERROR_KIND
+                    and kind in ("model_error", "auth_required", "upstream")
+                    and conn is not None
+                    and hasattr(conn, "recent_stderr_text")
+                ):
+                    stderr_cat = detect_provider_error_verification(conn.recent_stderr_text())
+                    if stderr_cat:
+                        kind = VERIFICATION_ERROR_KIND
+                        vcat = stderr_cat
+                        vsrc = "provider_stderr"
+                ev = {"kind": "error", "error_kind": kind}
+                if kind == VERIFICATION_ERROR_KIND:
+                    ev["verification_category"] = vcat or "account_verification"
+                    ev["verification_source"] = vsrc
+                self.on_event(ev)
                 return {"stopReason": "failed"}
             reason = "cancelled" if cancelled else "end_turn"
             if not cancelled:
@@ -2879,8 +2963,25 @@ class ClaudeSession:
                 self.on_event({"kind": "turn.finished", "stop_reason": "cancelled", "cancel_reason": "interrupt"})
                 await self.close()
                 return {"stopReason": "cancelled"}
-            self.on_event({"kind": "error", "error_kind": getattr(exc, "kind", "model_error")})
+            ekind = getattr(exc, "kind", "model_error")
+            vcat = getattr(exc, "verification_category", None)
+            vsrc = "provider_stderr" if (ekind == VERIFICATION_ERROR_KIND and isinstance(exc, TransportError)) else "provider_error"
+            upgraded = False
+            if ekind != VERIFICATION_ERROR_KIND and conn is not None and hasattr(conn, "recent_stderr_text"):
+                stderr_cat = detect_provider_error_verification(conn.recent_stderr_text())
+                if stderr_cat:
+                    ekind = VERIFICATION_ERROR_KIND
+                    vcat = stderr_cat
+                    vsrc = "provider_stderr"
+                    upgraded = True
+            ev = {"kind": "error", "error_kind": ekind}
+            if ekind == VERIFICATION_ERROR_KIND:
+                ev["verification_category"] = vcat or "account_verification"
+                ev["verification_source"] = vsrc
+            self.on_event(ev)
             await self.close()
+            if upgraded:
+                raise TransportError(VERIFICATION_ERROR_KIND, verification_category=vcat) from exc
             raise
         except asyncio.CancelledError:
             if sent:
