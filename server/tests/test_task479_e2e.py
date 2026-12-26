@@ -2,8 +2,8 @@
 
 Rules covered (all with real mouse and key input):
   1. a translucent preview of the Agents + Conversations place while dragging, the dock on release, the chat free
-  2. Escape, pointercancel, blur and a lost pointer give back the place the drag started from; an ordinary drag that
-     shows no preview keeps the place it reached (Task #390)
+  2. Escape, pointercancel and blur give back the place the drag started from; off-edge button releases with a visible
+     snap preview commit the dock (Task #513); an ordinary drag that shows no preview keeps the place it reached (Task #390)
   3. nothing happens where the rails are not beside the chat; the thread, the composer and Send stay usable
   4. the edge follows the live chat seam; dragging away brings the floating size back under the pointer; a header
      double-click goes snapped <-> full view; Backquote closes and reopens it snapped; Light and Dark
@@ -287,8 +287,8 @@ class Task479LeftEdgeSnapE2E(unittest.TestCase):
     c = self._page({mid: FLOAT})
     sel = self._open(c, mid)
     c.eval("""document.querySelector(%s + ' .lw-head').addEventListener('pointerdown', (e) => { window.__pid = e.pointerId; }, true), true""" % json.dumps(sel))
-    hows = ('escape', 'pointercancel', 'blur', 'lostpointercapture', 'button')
-    for how in hows:
+    aborts = ('escape', 'pointercancel', 'blur')
+    for how in aborts:
       self._drag(c, sel, (6, 420), release=False)
       self.assertIsNotNone(self._geo(c, sel)['preview'], how)
       self._abort(c, sel, how)
@@ -306,9 +306,9 @@ class Task479LeftEdgeSnapE2E(unittest.TestCase):
     self._settle(c)
     self._is_float(self._geo(c, sel), FLOAT, 'pointercancel right after the edge')
 
-    # Dragged away from the snap and aborted: snapped again, wherever the pointer was.
+    # Dragged away from the snap and aborted or lost: snapped again, wherever the pointer was.
     self._dock(c, sel)
-    for how in hows:
+    for how in ('escape', 'pointercancel', 'blur', 'lostpointercapture', 'button'):
       at = self._grab(c, sel, 0.5)
       self._move(c, at, (at[0] + 300, at[1] + 160))
       self.assertFalse(self._geo(c, sel)['snapped'], how)
@@ -709,6 +709,103 @@ class Task479LeftEdgeSnapE2E(unittest.TestCase):
     c.eval('setTab("projects"), setTab("chats"), true')
     self._settle(c)
     self.assertEqual(c.eval('document.querySelectorAll(".lw-card.is-snapped, .lw-snap").length'), 0)
+    self._clean(c)
+
+  # --- Task #513: fast-release snap reliability ---
+  def _undock_to_float(self, c, sel):
+    """Tear a snapped widget back out to a clean floating place."""
+    at = self._grab(c, sel, 0.5)
+    self._move(c, at, (760, 215))
+    self._mouse(c, 'mouseReleased', 760, 215, 0)
+    self._settle(c)
+    self.assertFalse(self._geo(c, sel)['snapped'])
+
+  def test_15_fast_release_rebound_and_off_edge_snap(self):
+    mid = self._widget('Fast Snap')
+    c = self._page({mid: FLOAT})
+    sel = self._open(c, mid)
+    c.eval("""document.querySelector(%s + ' .lw-head').addEventListener('pointerdown', (e) => { window.__pid = e.pointerId; }, true), true""" % json.dumps(sel))
+
+    # (a1) Fast fling + immediate release (< 16 ms, zero settle before mouseReleased): reliably docks.
+    self._grab(c, sel)
+    self._mouse(c, 'mouseMoved', 6, 420)
+    self._mouse(c, 'mouseReleased', 6, 420, 0)
+    self._settle(c)
+    g = self._geo(c, sel)
+    self.assertTrue(g['snapped'], f'fast fling did not dock: {g}')
+    self._covers_rails(g, 'card', 'fast fling')
+    self.assertEqual(g['saved'], FLOAT)
+
+    # (a2) Ultra-fast flick (< 16 ms, before rAF paints) with slight rightward lift rebound: still docks.
+    self._undock_to_float(c, sel)
+    saved_before = self._geo(c, sel)['saved']
+    self._grab(c, sel)
+    self._mouse(c, 'mouseMoved', 6, 420)
+    self._mouse(c, 'mouseReleased', 52, 420, 0)
+    self._settle(c)
+    g = self._geo(c, sel)
+    self.assertTrue(g['snapped'], f'fast flick + rebound did not dock: {g}')
+    self._covers_rails(g, 'card', 'fast flick + rebound')
+    self.assertEqual(g['saved'], saved_before)
+
+    # (b) Settled preview followed by finger-lift rightward micro-rebound (42 px inside hold & 84 px within 140 ms latch).
+    for release_x, label in ((48, '42px hold rebound'), (90, '84px latch rebound')):
+      self._undock_to_float(c, sel)
+      self._drag(c, sel, (6, 420), release=False)
+      self.assertIsNotNone(self._geo(c, sel)['preview'], label)
+      self._mouse(c, 'mouseReleased', release_x, 420, 0)
+      self._settle(c)
+      g = self._geo(c, sel)
+      self.assertTrue(g['snapped'], f'{label} failed to dock: {g}')
+      self._covers_rails(g, 'card', label)
+
+    # (c1) Intentional fast drag away ((6, 420) -> (240, 420)) clears preview and does NOT dock.
+    self._undock_to_float(c, sel)
+    self._drag(c, sel, (6, 420), release=False)
+    self.assertIsNotNone(self._geo(c, sel)['preview'])
+    self._mouse(c, 'mouseMoved', 240, 420)
+    self._mouse(c, 'mouseReleased', 240, 420, 0)
+    self._settle(c)
+    g = self._geo(c, sel)
+    self.assertFalse(g['snapped'], f'intentional drag away falsely docked: {g}')
+    self.assertIsNone(g['preview'])
+
+    # (c2) Dragging past hold zone to (110, 420) and pausing > 140 ms expires latch and does NOT dock.
+    self._drag(c, sel, (6, 420), release=False)
+    self.assertIsNotNone(self._geo(c, sel)['preview'])
+    self._move(c, (6, 420), (110, 420))
+    self.assertIsNone(self._geo(c, sel)['preview'], 'preview should clear past hold zone')
+    time.sleep(0.18)
+    self._mouse(c, 'mouseReleased', 110, 420, 0)
+    self._settle(c)
+    self.assertFalse(self._geo(c, sel)['snapped'], 'expired latch falsely docked')
+
+    # (d) Fast off-window button release (lostpointercapture buttons===0 & re-entry pointermove buttons===0) commits dock.
+    for how in ('lostpointercapture', 'button'):
+      self._drag(c, sel, (6, 420), release=False)
+      self.assertIsNotNone(self._geo(c, sel)['preview'], how)
+      self._abort(c, sel, how)
+      self._mouse(c, 'mouseReleased', 6, 420, 0)
+      self._settle(c)
+      g = self._geo(c, sel)
+      self.assertTrue(g['snapped'], f'{how} with visible preview failed to dock: {g}')
+      self._covers_rails(g, 'card', how)
+      self._undock_to_float(c, sel)
+
+    # Also verify pre-rAF pointermove at left edge + lostpointercapture(buttons=0) commits dock.
+    at = self._grab(c, sel)
+    self._move(c, at, (300, 420))
+    c.eval("""((sel) => {
+      const h = document.querySelector(sel + ' .lw-head');
+      window.dispatchEvent(new PointerEvent('pointermove', { pointerId: window.__pid, buttons: 1, clientX: 5, clientY: 420, pointerType: 'mouse', bubbles: true }));
+      h.dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: window.__pid, buttons: 0, bubbles: true }));
+      return true;
+    })(%s)""" % json.dumps(sel))
+    c.wait_for('!document.body.classList.contains("is-lw-dragging")', timeout=3)
+    self._settle(c)
+    g = self._geo(c, sel)
+    self.assertTrue(g['snapped'], f'pre-rAF lostpointercapture(buttons=0) failed to dock: {g}')
+    self._covers_rails(g, 'card', 'pre-rAF lostpointercapture')
     self._clean(c)
 
 

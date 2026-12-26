@@ -9077,7 +9077,7 @@
     // ---- Task #479: snap to the left edge ----
     // A widget dragged to the far-left edge takes the place of the Agents and Conversations rails, and the chat beside
     // them stays usable. Its own floatRect keeps the place it had before, so leaving the snap brings that back.
-    const SNAP = { edge: 24, push: 64, tear: 12, minW: 240 };
+    const SNAP = { edge: 36, hold: 48, rebound: 96, latchMs: 140, push: 64, tear: 12, minW: 240 };
     function boardPoint(cx, cy) {
       const v = typeof host.viewportState === 'function' ? host.viewportState() : null, s = v && v.scale > 1 ? v.scale : 1;
       return s > 1 ? { x: (cx - (Number(v.tx) || 0)) / s, y: (cy - (Number(v.ty) || 0)) / s } : { x: cx, y: cy };
@@ -9892,7 +9892,7 @@
       try { t.setPointerCapture(pid); } catch (_e) { /* the pointer is gone */ }
       if (!requireMove) beginCapture();
       let raf = 0, lostTimer = 0, last = null, finished = false;
-      const noteMove = (e) => {
+      const noteMove = (e, fromMove) => {
         if (!moved) {
           const dist = Math.hypot(e.clientX - sx, e.clientY - sy);
           if (deadzone > 0 ? dist < deadzone : dist <= 0) return false;
@@ -9900,14 +9900,15 @@
           beginCapture();
         }
         last = e;
+        if (fromMove && typeof o.onSample === 'function') o.onSample(e);
         return true;
       };
       const onMove = (e) => {
         if (e.pointerId !== pid) return;
-        if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) { done(false, true); return; }
+        if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) { done(false, 'released'); return; }
         if (lostTimer) { clearTimeout(lostTimer); lostTimer = 0; }
-        if (!noteMove(e)) return;
-        if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (!finished && last && W.floating && !W.minimized) move(last); });
+        if (!noteMove(e, true)) return;
+        if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (!finished && last && W.floating && !W.minimized) move(last, false); });
       };
       const onEsc = (e) => {
         if (e.key !== 'Escape') return;
@@ -9916,25 +9917,26 @@
         e.stopImmediatePropagation();
         done(true);
       };
-      const onBlur = () => done(false, true);
+      const onBlur = () => done(false, 'abort');
       const onCancelEv = (e) => {
         if (e.pointerId !== pid) return;
-        done(false, true);
+        done(false, 'abort');
       };
       const onLost = (e) => {
         if (e.pointerId !== pid) return;
         if ((e.buttons & 1) !== 0) return;
-        if (!lostTimer) lostTimer = root.setTimeout(() => { lostTimer = 0; done(false, true); }, 0);
+        if (!lostTimer) lostTimer = root.setTimeout(() => { lostTimer = 0; done(false, 'released'); }, 0);
       };
       // The release counts as a move: before the shield is drawn (one frame), a neighbor's frame still takes the moves that
       // land on it, and a quick hand may have no others (Task #486).
       const onUp = (e) => {
         if (e.pointerId !== pid) return;
-        noteMove(e);
+        noteMove(e, false);
         done(false);
       };
-      // lost: the pointer went away without a release (blur, pointercancel, lost capture). An ordinary drag or resize keeps
-      // the place it reached (Task #390); one that owns o.lost may say that it must go back instead (Task #479).
+      // lost: the pointer went away without a pointerup ('abort': blur, pointercancel, re-entrant track; 'released':
+      // lostpointercapture or mouse pointermove with buttons === 0 after an off-window release). An ordinary drag or resize
+      // keeps the place it reached (Task #390); one that owns o.lost decides whether to restore or commit (Task #479/#513).
       const done = (cancelled, lost) => {
         if (finished) return;
         finished = true;
@@ -9951,9 +9953,10 @@
           }
         } catch (_e) { /* already released */ }
         cancelAnimationFrame(raf);
+        const releasing = !cancelled && (!lost || lost === 'released');
         try {
-          if (!cancelled && moved && last && W.floating && !W.minimized) move(last);
-          if (!cancelled && moved && lost && typeof o.lost === 'function') cancelled = !!o.lost();
+          if (!cancelled && moved && last && W.floating && !W.minimized) move(last, releasing);
+          if (!cancelled && moved && lost && typeof o.lost === 'function') cancelled = !!o.lost(lost);
           if (cancelled) {
             if (moved && typeof onCancel === 'function') onCancel();
           } else if (moved && typeof o.commit === 'function') o.commit();
@@ -9992,29 +9995,46 @@
       // Task #479: held = it owns the snap (torn: and shows it now), home = the floating place a snap or a cancel keeps.
       const held = snapKey === W.key, torn = held && W.card.classList.contains('is-snapped');
       const home = torn ? W.floatRect : r0, from = boardPoint(sx, sy).x, edge = Math.min(SNAP.edge, from - 8);
-      let snap = null;
-      // At the edge means the pointer reached it, or the widget was pushed well past it. Once shown, the preview does not
-      // flicker at the limit.
-      const snapFor = (e, dx) => {
-        const m = W.motion, k = snap ? 16 : 0;
-        if (boardPoint(e.clientX, 0).x > edge + k && Math.max(0, r0.x) + dx > k - SNAP.push) return null;
+      const tearR0 = torn ? (() => {
+        const { w, h } = clampRect(home);
+        return { x: from - (from - r0.x) / r0.w * w, y: r0.y, w, h };
+      })() : r0;
+      let snap = null, lastSnapAt = 0;
+      const inSnapBand = (px, pushed, k, pushLimit) => px <= edge + k || pushed <= pushLimit;
+      const resolveSnap = () => {
+        const m = W.motion;
         if (m.snap === undefined) m.snap = hasExpanded() ? null : snapRect();
         return m.snap;
       };
-      track(W, ev, (e) => {
+      // At the edge means the pointer reached it, or the widget was pushed well past it. Once shown, the preview holds
+      // through small pointer jitter (SNAP.hold), and a quick finger-lift rebound on release still commits (Task #513).
+      const snapFor = (e, dx, releasing) => {
+        const px = boardPoint(e.clientX, 0).x, pushed = Math.max(0, r0.x) + dx, now = performance.now();
+        const k = snap ? SNAP.hold : 0;
+        if (inSnapBand(px, pushed, k, k - SNAP.push)) {
+          const target = resolveSnap();
+          if (target) lastSnapAt = now;
+          return target;
+        }
+        if (releasing && lastSnapAt && now - lastSnapAt <= SNAP.latchMs && inSnapBand(px, pushed, SNAP.rebound, 0)) {
+          return resolveSnap();
+        }
+        if (!inSnapBand(px, pushed, SNAP.rebound, 0)) lastSnapAt = 0;
+        return null;
+      };
+      track(W, ev, (e, releasing) => {
         if (W.dockMode) return;
         const fresh = !W.motion, m = W.motion || beginMotion(W, false), sc = zoomScale();
         if (fresh && held) {
           setSnap(null);
           if (torn) {
             // The floating size comes back under the pointer, held at the same share of the header.
-            const { w, h } = clampRect(home);
-            r0 = { x: from - (from - r0.x) / r0.w * w, y: r0.y, w, h };
+            r0 = Object.assign({}, tearR0);
             W.floatRect = r0;
             placeFloat(W);
           }
         }
-        const next = snapFor(e, (e.clientX - sx) / sc);
+        const next = snapFor(e, (e.clientX - sx) / sc, !!releasing);
         if (next !== snap) { snap = next; showSnapPreview(snap, W); }
         const r = W.floatRect = W.placedRect = clampRect({ x: r0.x + (e.clientX - sx) / sc, y: r0.y + (e.clientY - sy) / sc, w: r0.w, h: r0.h },
           false, false, motionBox(W));
@@ -10023,7 +10043,19 @@
         deadzone: torn ? SNAP.tear : 4,
         startX: sx,
         startY: sy,
-        lost: () => !!snap || torn,
+        onSample: (e) => {
+          const sc = zoomScale(), px = boardPoint(e.clientX, 0).x;
+          const base = W.motion ? r0 : tearR0;
+          const pushed = Math.max(0, base.x) + (e.clientX - sx) / sc;
+          if (inSnapBand(px, pushed, 0, -SNAP.push)) {
+            if (!hasExpanded() && (W.motion && W.motion.snap !== undefined ? W.motion.snap : snapRect())) {
+              lastSnapAt = performance.now();
+            }
+          } else if (!inSnapBand(px, pushed, SNAP.rebound, 0)) {
+            lastSnapAt = 0;
+          }
+        },
+        lost: (why) => (why === 'released' && !!snap && !torn) ? false : (!!snap || torn),
         commit: () => { if (snap && snapRect()) { W.floatRect = home; takeSnap(W); } },
         onEnd: (cancelled, moved) => {
           snap = null;
