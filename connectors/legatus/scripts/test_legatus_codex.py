@@ -1732,7 +1732,7 @@ class BoardIntegration(Isolated, fixture.ServerCase):
         creds = store.read_json(store.creds_path(self.h))
         client = ACPClient(self.base, creds["token"], self.cfg_row["ca_bundle"])
         reporting = PoolReporting(self.cfg_row, store.hdir(self.h), creds, QuotaCache())
-        reporting.remember_secret(client.checkin(dict(instance_id=self.h, provider="openai", connector="legatus",
+        reporting.remember_secret(client.checkin(dict(instance_id=f"legatus-{self.h}", provider="openai", connector="legatus",
                                                        status={"attached": False})))
         reporting.record(phase="moved", pool=pool_id, moved_to=None,
                          key=account.compute_key(reporting.secret, "openai", "fixture-user/account-A"))
@@ -1748,7 +1748,8 @@ class BoardIntegration(Isolated, fixture.ServerCase):
                 self.assertTrue(marker.exists(), "host did not start the membership read")
                 self.assertTrue(host.request(self.state, "stop")["ok"])
                 _, error = process.communicate(timeout=10)
-                self.assertEqual(process.returncode, 0, error.decode(errors="replace"))
+                status = store.read_json(store.hdir(self.h) / "status.json")
+                self.assertEqual(process.returncode, 0, f"{error.decode(errors='replace')} status={status!r}")
             finally:
                 if process.poll() is None:
                     process.kill()

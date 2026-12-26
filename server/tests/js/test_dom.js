@@ -3195,13 +3195,14 @@
       },
     });
     try {
-      // Desktop draft textarea starts single-line (rows="1") and grows post-mount on multiline input
+      // Draft textarea starts single-line (rows="1") at responsive CSS min-height (36px desktop, 27px <= 959px / coarse)
+      var minSingleH = window.matchMedia && window.matchMedia('(pointer: coarse), (max-width: 959px)').matches ? 27 : 36;
       ui.openCreate({ messageId: 80, quoteText: 'Check sizing', anchorKind: 'body' });
       var draftTa = document.querySelector('.float-shell .comment-draft-input');
       assert.ok(draftTa, 'draft textarea mounted');
       assert.eq(draftTa.getAttribute('rows'), '1');
       var hDraftSingle = parseFloat(draftTa.style.height);
-      assert.ok(hDraftSingle >= 36, 'draft initial height >= 36');
+      assert.ok(hDraftSingle >= minSingleH, 'draft initial height >= ' + minSingleH);
       draftTa.value = 'line 1\nline 2\nline 3\nline 4';
       draftTa.dispatchEvent(new Event('input', { bubbles: true }));
       assert.ok(parseFloat(draftTa.style.height) > hDraftSingle, 'draft grows on multiline input');
@@ -3258,7 +3259,7 @@
       var clearedTa = document.querySelector('.float-shell .comment-reply-input');
       assert.eq(clearedTa.value, '');
       assert.eq(clearedTa.style.overflowY, 'hidden');
-      assert.eq(parseFloat(clearedTa.style.height), 36, 'reply textarea resets to 36px min height after submit');
+      assert.eq(parseFloat(clearedTa.style.height), minSingleH, 'reply textarea resets to ' + minSingleH + 'px min height after submit');
 
       // Phone #comment-sheet-body grows when sheet is open and resets inline height on close
       phoneMode = true;
@@ -3271,6 +3272,7 @@
       ui.resetConv(true);
       assert.eq(sheetTa.style.height, '', 'closing sheet clears inline height');
     } finally {
+      ui.resetConv(true);
       sheet.remove();
     }
   });

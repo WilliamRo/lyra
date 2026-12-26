@@ -171,6 +171,41 @@ class Task485TaskLinksE2E(_Links):
     time.sleep(1.5)
     self.assertEqual(self.state(c)['conv'], task['conversation_id'])
 
+  def test_the_latest_press_wins_while_the_jump_code_loads(self):
+    """A press on a cold page waits for thread-nav.js. Two that wait together still end where the second one points."""
+    task, other = self.task(), self.other_conv()
+    far, near = self.text('A far one', other), self.text('A near one')
+    ref, quote = 'handleMessageRefClick(%d, null)', 'jumpToMessage(%d)'
+    self.assertGreater(near, far)
+    c = self.page()
+    self.open_conv(c)
+    c.eval("ensureThreadNav().then(() => { window.__nav = window.LyraThreadNav; return true; })")
+    # Takes the loaded file away again, until __arrive() brings it back.
+    cold = """(() => { const lazy = window.__lazy || (window.__lazy = MOD.lazy); window.LyraThreadNav = undefined;
+      const wait = new Promise((r) => { window.__arrive = () => { window.LyraThreadNav = window.__nav; r(); return true; }; });
+      MOD.lazy = Object.assign({}, lazy, { load: (name, o) => (name === 'thread-nav' ? wait : lazy.load(name, o)) }); return true; })()"""
+    to_near, to_far = {'conv': self.conv, 'mark': near}, {'conv': other, 'mark': far}
+    to_task = {'conv': task['conversation_id'], 'mark': None}
+    open_task = f"openTaskChatById({task['id']})"
+    # A press of the "next question" key waits in the same line, but takes no turn before the file is there.
+    key = f"ensureThreadNav().then((u) => u.jumpToMessage({far}))"
+    for first, second, want in ((ref % far, quote % near, to_near), (ref % near, quote % far, to_far), (ref % far, open_task, to_task),
+                                (quote % far, open_task, to_task), (quote % far, quote % near, to_near), (quote % far, ref % near, to_near),
+                                (ref % far, ref % near, to_near), (key, quote % near, to_near)):
+      with self.subTest(first=first, second=second):
+        c.eval(f'openConv({self.conv}, {{ user: true }}), true')
+        self.settles(c, {'conv': self.conv})
+        c.eval("S.jump.id = null, document.querySelectorAll('.is-jump-target').forEach((n) => n.classList.remove('is-jump-target')), true")
+        c.eval(cold)
+        c.eval(f'{first}, true')
+        c.eval(f'{second}, true')
+        time.sleep(.2)
+        c.eval('window.__arrive()')
+        time.sleep(.6)
+        state = self.state(c)
+        self.assertEqual({k: state[k] for k in want}, want)
+    self.clean(c)
+
   def test_a_task_link_in_a_chat_keeps_its_own_words(self):
     note = self.text('See Task #999999')
     c = self.page()

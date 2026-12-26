@@ -122,7 +122,11 @@ class Task511MeterE2E(t461._Line, t485._Links):
       got = self.look(c, mid)
       if got is None:
         break
-      key = lambda x: ([f[:2] for f in x['fields']], [m['look'] for m in x['meters']])
+      # Normalize live HH:MM clock digits so a minute tick mid-loop never creates a duplicate layout state.
+      key = lambda x: (
+        [(f[0], re.sub(r'\d\d:\d\d', 'HH:MM', f[1]) if 'is-time' in f[0] else f[1]) for f in x['fields']],
+        [m['look'] for m in x['meters']],
+      )
       if not looks or key(looks[-1]) != key(got):
         looks.append(got)
     self.assertIsNone(got, 'the line never ran out of room')

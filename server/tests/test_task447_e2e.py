@@ -228,6 +228,9 @@ class Task447E2E(unittest.TestCase):
     mid = self.widget('Drag me')
     c = self.page()
     self.float_at(c, mid)
+    # Freeze background SSE presence sweeps so SeededBoard's timer cannot inject an unrelated board repaint mid-drag.
+    c.eval('stopEvents(), true')
+    self.tick(c)
     c.send('Performance.enable')
     for zoomed in (False, True):
       with self.subTest(zoomed=zoomed):
@@ -235,32 +238,39 @@ class Task447E2E(unittest.TestCase):
           self.zoom(c)
         before = self.look(c, mid)
         x, y = self.grab(c, mid, '.lw-title')
-        self.mouse(c, 'mouseMoved', x - 20, y - 10)
-        self.tick(c)
-        n0, moves = self.layouts(c), 60
-        for i in range(moves):
-          k = i / moves * math.tau
-          self.mouse(c, 'mouseMoved', x - 60 + 40 * math.cos(k), y - 30 + 30 * math.sin(k))
-          c.eval('new Promise((r) => requestAnimationFrame(() => r(true)))')
-        self.mouse(c, 'mouseMoved', x - 90, y + 44)
-        self.tick(c)
-        laid_out = self.layouts(c) - n0
-        self.assertLessEqual(laid_out, 6, 'one layout for every move is what this replaced')
-        mid_drag = self.look(c, mid)
-        self.assertEqual(mid_drag['cls'], ['is-dragging'])
-        self.assertIn('translate3d', mid_drag['transform'])
-        self.assertEqual(mid_drag['style'], before['style'], 'left/top wait for the end of the drag')
-        for axis, moved in ((0, -90), (1, 44)):
-          self.assertAlmostEqual(mid_drag['at'][axis], before['at'][axis] + moved, delta=1.5)
-        self.mouse(c, 'mouseReleased', x - 90, y + 44)
-        self.tick(c)
-        after = self.look(c, mid)
-        self.assertEqual((after['cls'], after['transform']), ([], ''))
-        self.assertNotEqual(after['style'], before['style'])
-        for a, b in zip(after['at'], mid_drag['at']):
-          self.assertAlmostEqual(a, b, delta=1, msg='the card does not jump when it lands')
-        self.assertEqual({k: after['saved'][k] for k in 'xywh'}, {k: after['placed'][k] for k in 'xywh'})
-        self.assertEqual(after['nonce'], before['nonce'], 'the widget kept running')
+        released = False
+        try:
+          self.mouse(c, 'mouseMoved', x - 20, y - 10)
+          self.tick(c)
+          n0, moves = self.layouts(c), 60
+          for i in range(moves):
+            k = i / moves * math.tau
+            self.mouse(c, 'mouseMoved', x - 60 + 40 * math.cos(k), y - 30 + 30 * math.sin(k))
+            c.eval('new Promise((r) => requestAnimationFrame(() => r(true)))')
+          self.mouse(c, 'mouseMoved', x - 90, y + 44)
+          self.tick(c)
+          laid_out = self.layouts(c) - n0
+          self.assertLessEqual(laid_out, 6, 'one layout for every move is what this replaced')
+          mid_drag = self.look(c, mid)
+          self.assertEqual(mid_drag['cls'], ['is-dragging'])
+          self.assertIn('translate3d', mid_drag['transform'])
+          self.assertEqual(mid_drag['style'], before['style'], 'left/top wait for the end of the drag')
+          for axis, moved in ((0, -90), (1, 44)):
+            self.assertAlmostEqual(mid_drag['at'][axis], before['at'][axis] + moved, delta=1.5)
+          self.mouse(c, 'mouseReleased', x - 90, y + 44)
+          released = True
+          self.tick(c)
+          after = self.look(c, mid)
+          self.assertEqual((after['cls'], after['transform']), ([], ''))
+          self.assertNotEqual(after['style'], before['style'])
+          for a, b in zip(after['at'], mid_drag['at']):
+            self.assertAlmostEqual(a, b, delta=1, msg='the card does not jump when it lands')
+          self.assertEqual({k: after['saved'][k] for k in 'xywh'}, {k: after['placed'][k] for k in 'xywh'})
+          self.assertEqual(after['nonce'], before['nonce'], 'the widget kept running')
+        finally:
+          if not released:
+            self.mouse(c, 'mouseReleased', x - 90, y + 44)
+            self.tick(c)
     self.clean(c)
 
   def test_escape_returns_it_and_losing_the_window_keeps_it(self):

@@ -470,7 +470,15 @@ class Task461E2E(_Line, unittest.TestCase):
     desk = self.page()
     self.seen(desk, ['(icon) 0'])
     c = self.page(width=390, height=844)
-    self.show(c, mid)
+    # Task #475: on narrow phones (< 640px), inline widgets stay native preview cards until Full View is opened.
+    self.open_conv(c)
+    c.wait_for(f"!!document.querySelector({J(self.card(mid))})", timeout=10)
+    c.eval(f"document.querySelector({J(self.card(mid))}).scrollIntoView({{ block: 'center' }}); true")
+    if c.eval(f"document.querySelector({J(self.card(mid))})?.classList.contains('is-phone-card')"):
+      self.click(c, self.card(mid) + ' .lw-showall')
+      c.wait_for(f"document.querySelector({J(self.card(mid))})?.classList.contains('is-expanded')", timeout=8)
+    self.ready(c, mid)
+    time.sleep(.4)
     self.assertIsNone(self.seen(c))                                            # only a desktop header draws it
     self.assertTrue(self.frame(c, 'List', 'LyraWidget.features.island'))
     c.eval(SPY)

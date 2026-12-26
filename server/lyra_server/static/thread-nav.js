@@ -45,22 +45,29 @@
     node.focus({ preventScroll: true });
   }
 
-  async function jumpToQuestion(q) {
+  async function jumpToQuestion(q, reservedSeq) {
     if (!q) return;
+    if (reservedSeq != null && reservedSeq !== S.jump.seq) return;
     var key = B.questionKey(q);
     S.needsKey = key;
     S.currentQuestionKey = key;
     if (!isGuest()) renderNeeds();
     showThread();
-    await jumpToMessage(q.message_id, { convId: q.conversation_id, cardIndex: q.card_index });
+    await jumpToMessage(q.message_id, { convId: q.conversation_id, cardIndex: q.card_index }, reservedSeq);
   }
 
-  async function jumpToMessage(targetId, opts) {
+  async function jumpToMessage(targetId, opts, reservedSeq) {
     var id = Number(targetId);
     if (!Number.isInteger(id) || id <= 0) return;
     var o = opts || {};
-    closeRefChoiceMenu(false);
-    var seq = ++S.jump.seq;
+    var seq;
+    if (reservedSeq != null) {
+      if (reservedSeq !== S.jump.seq) return;
+      seq = reservedSeq;
+    } else {
+      closeRefChoiceMenu(false);
+      seq = ++S.jump.seq;
+    }
     var miss = function (text) { toast(o.miss || text, 'bad'); };
     var here = function () { return (S.conv && S.conv.id != null && S.msgsConvId === S.conv.id ? S.conv.id : null); };
     var ids = function () { return (here() != null ? S.msgs.map(function (m) { return m.id; }) : []); };

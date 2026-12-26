@@ -7343,11 +7343,11 @@ function scrollToMessage(id, opts) {
   return scrollToTarget(msgNode(id), opts);
 }
 
-let threadNavLoad = null;
+let threadNavLoad = null, threadNavSeq = 0;
 function ensureThreadNav() {
   if (window.LyraThreadNav) return Promise.resolve(window.LyraThreadNav);
   return threadNavLoad || (threadNavLoad = (MOD.lazy ? MOD.lazy.load('thread-nav') : Promise.resolve())
-    .then(() => window.LyraThreadNav).finally(() => { threadNavLoad = null; }));
+    .then(() => { threadNavSeq = S.jump.seq; return window.LyraThreadNav; }).finally(() => { threadNavLoad = null; }));
 }
 
 function showThread() {
@@ -7355,8 +7355,20 @@ function showThread() {
   if (!mqWide.matches && S.view.mobileChatView !== 'thread') { S.view.mobileChatView = 'thread'; saveView(); renderTabs(); }
 }
 
-function jumpToQuestion(q) { return ensureThreadNav().then((u) => u?.jumpToQuestion(q)); }
-function jumpToMessage(targetId, opts) { return ensureThreadNav().then((u) => u?.jumpToMessage(targetId, opts)); }
+// The latest press wins. One that waited for thread-nav.js gives way only to a press made after it, so it compares with
+// the count when the file arrived: older waiting presses run first and count on.
+function takeTurn(run) {
+  closeRefChoiceMenu(false);
+  const seq = ++S.jump.seq;
+  if (window.LyraThreadNav) return run(window.LyraThreadNav, seq);
+  return ensureThreadNav().then((u) => (u && seq === threadNavSeq ? run(u) : undefined));
+}
+function jumpToQuestion(q) { return q ? takeTurn((u, seq) => u.jumpToQuestion(q, seq)) : Promise.resolve(); }
+function jumpToMessage(targetId, opts) {
+  const id = Number(targetId);
+  if (!Number.isInteger(id) || id <= 0) return Promise.resolve();
+  return takeTurn((u, seq) => u.jumpToMessage(id, opts, seq));
+}
 
 // Task #142: cross-conversation bare "#N" disambiguation popover when a visible Task #N also exists.
 // Shares S.jump.seq with jumpToMessage so newer clicks or dismissals always cancel slower lookups.
@@ -7403,7 +7415,7 @@ function dispatchMessageRefDisambig(id, anchor, seq, navigation, currentConvId, 
 function handleMessageRefClick(targetId, ev) {
   const anchor = ev && ev.currentTarget && ev.currentTarget.getBoundingClientRect ? ev.currentTarget : null;
   const snap = anchor ? { currentTarget: anchor } : null;
-  return ensureThreadNav().then((u) => u?.handleMessageRefClick(targetId, snap));
+  return takeTurn((u) => u.handleMessageRefClick(targetId, snap));
 }
 
 bindMenuKeys('ref-choice-menu', closeRefChoiceMenu, '[role="menuitem"]');
