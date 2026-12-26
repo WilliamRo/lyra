@@ -346,10 +346,90 @@ class PlanOrderTests(unittest.TestCase):
     ctx = type('C', (), {'changed': [('M', 'server/lyra_server/web.py'), ('M', 'connectors/legatus/scripts/x.py')]})()
     names = [name for name, _ in Checks(ctx).plan()]
     self.assertLess(names.index('forbidden ancestors'), names.index('static hygiene'))
-    for pinned in ('static stamps', 'cold gzip', 'public audit', 'forbidden ancestors'):
+    for pinned in ('static stamps', 'cold gzip', 'public audit', 'widget neutrality', 'py39 syntax', 'forbidden ancestors'):
       self.assertLess(names.index(pinned), names.index('static hygiene'), pinned)
     self.assertEqual(names[:2], ['diff check', 'behind main'])
     self.assertIn('server suite', names)
+
+  def test_widget_neutrality_and_py39_syntax_run_even_for_docs_or_connector_only_pushes(self):
+    from fast_ci.checks import Checks
+    for changed in ([('M', 'docs/API.md')], [('M', 'connectors/lyra-link/scripts/test_x.py')], [('M', 'scripts/x.py')]):
+      ctx = type('C', (), {'changed': changed})()
+      names = [name for name, _ in Checks(ctx).plan()]
+      self.assertIn('widget neutrality', names)
+      self.assertIn('py39 syntax', names)
+      self.assertLess(names.index('widget neutrality'), names.index('static hygiene'))
+      self.assertLess(names.index('py39 syntax'), names.index('static hygiene'))
+
+
+class HygieneGuardsTests(unittest.TestCase):
+  def setUp(self):
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self.wt = Path(tmp.name) / 'wt'
+    self.wt.mkdir()
+    self.ctx = mock.Mock(wt=self.wt, changed=[])
+    self.ctx.scrub.side_effect = lambda text: text
+    self.checks = checks.Checks(self.ctx)
+
+  def test_widget_neutrality_matches_content_filename_and_directory_without_following_symlinks(self):
+    token = 'lyd' + 'dit'
+    # Clean checkout (even without server/ or connectors/) passes.
+    out = self.checks.widget_neutrality()
+    self.assertEqual(out.state, 'passed')
+    self.assertIn('0 hits', out.excerpt)
+
+    (self.wt / 'server' / 'lyra_server').mkdir(parents=True)
+    (self.wt / 'connectors' / 'lyra-link' / 'scripts').mkdir(parents=True)
+    (self.wt / 'server' / 'lyra_server' / 'clean.py').write_text('x = 1\n', encoding='utf-8')
+    # __pycache__ file content is ignored (matching server/tests parity).
+    pycache = self.wt / 'connectors' / 'lyra-link' / '__pycache__'
+    pycache.mkdir(parents=True)
+    (pycache / 'clean.pyc').write_bytes(token.encode('ascii'))
+    if os.name == 'posix':
+      # An escaping symlink must never be read.
+      outside = self.wt.parent / 'outside.txt'
+      outside.write_text(token, encoding='utf-8')
+      os.symlink(outside, self.wt / 'connectors' / 'escape.txt')
+    self.assertEqual(self.checks.widget_neutrality().state, 'passed')
+
+    # Forbidden token in connector content, server filename, and directory name all fail.
+    (self.wt / 'connectors' / 'lyra-link' / 'scripts' / 'test_note.py').write_text(
+      f'# mention {token.upper()} here\n', encoding='utf-8')
+    (self.wt / 'server' / 'lyra_server' / f'{token}_helper.py').write_text('x = 1\n', encoding='utf-8')
+    (self.wt / 'connectors' / f'{token}_dir').mkdir()
+    out = self.checks.widget_neutrality()
+    self.assertEqual(out.state, 'failed')
+    self.assertIn('connectors/lyra-link/scripts/test_note.py', out.excerpt)
+    self.assertIn(f'server/lyra_server/{token}_helper.py', out.excerpt)
+    self.assertIn(f'connectors/{token}_dir', out.excerpt)
+
+  def test_py39_syntax_checks_changed_py_files_skips_deleted_and_rejects_py310_and_symlinks(self):
+    (self.wt / 'scripts').mkdir()
+    (self.wt / 'connectors' / 'lyra-link' / 'scripts').mkdir(parents=True)
+    (self.wt / 'scripts' / 'ok.py').write_text('from __future__ import annotations\ndef f(x: int | None) -> int:\n  return x or 0\n', encoding='utf-8')
+    self.ctx.changed = [('A', 'scripts/ok.py'), ('D', 'scripts/removed.py'), ('M', 'README.md')]
+    out = self.checks.py39_syntax()
+    self.assertEqual(out.state, 'passed')
+    self.assertIn('1 changed .py files', out.excerpt)
+
+    (self.wt / 'connectors' / 'lyra-link' / 'scripts' / 'bad.py').write_text(
+      'def g(v):\n  match v:\n    case 1:\n      return True\n', encoding='utf-8')
+    changed = [
+      ('A', 'scripts/ok.py'),
+      ('M', 'connectors/lyra-link/scripts/bad.py'),
+    ]
+    if os.name == 'posix':
+      outside_py = self.wt.parent / 'secret.py'
+      outside_py.write_text('x = 1\n', encoding='utf-8')
+      os.symlink(outside_py, self.wt / 'scripts' / 'link.py')
+      changed.append(('A', 'scripts/link.py'))
+    self.ctx.changed = changed
+    out = self.checks.py39_syntax()
+    self.assertEqual(out.state, 'failed')
+    self.assertIn('connectors/lyra-link/scripts/bad.py', out.excerpt)
+    if os.name == 'posix':
+      self.assertIn('scripts/link.py', out.excerpt)
 
 
 class ScrubTests(unittest.TestCase):
@@ -882,6 +962,24 @@ class EndToEndTests(RemoteBase):
     self.assertIn('scripts/test_fail.py', by['scripts suite']['excerpt'])
     self.assertNotIn(str(self.tmp), json.dumps(final), 'no host path leaves the machine')
     self.assertEqual(by['behind main']['state'], 'passed')
+
+  def test_connector_only_branch_still_runs_widget_neutrality_and_py39_syntax(self):
+    token = 'lyd' + 'dit'
+    self.branch('tasks/501-hygiene-fail', {
+      'connectors/lyra-link/scripts/test_leak.py': (
+        f'# {token} should not be named here\n'
+        'def parse(v):\n  match v:\n    case 1:\n      return v\n'
+      ),
+    })
+    self.run_all()
+    final = [p for p in self.reporter.posts if p.get('state') in ('passed', 'failed', 'error')][-1]
+    by = {c['name']: c for c in final['checks']}
+    self.assertEqual(final['state'], 'failed')
+    self.assertNotIn('server suite', by)
+    self.assertEqual(by['widget neutrality']['state'], 'failed')
+    self.assertIn('connectors/lyra-link/scripts/test_leak.py', by['widget neutrality']['excerpt'])
+    self.assertEqual(by['py39 syntax']['state'], 'failed')
+    self.assertIn('connectors/lyra-link/scripts/test_leak.py', by['py39 syntax']['excerpt'])
 
   def test_the_server_suite_is_split_by_test_class_and_a_failure_is_reported(self):
     tiny = ('import unittest\n\nclass A(unittest.TestCase):\n  def test_one(self):\n    pass\n  def test_two(self):\n    pass\n\n'

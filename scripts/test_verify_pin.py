@@ -79,11 +79,15 @@ class VerifyPinTests(unittest.TestCase):
     self.assertEqual(report['cold_gzip_headroom'], verify_pin.COLD_GZIP_BUDGET - report['cold_gzip_bytes'])
     self.assertEqual(report['py39_ast_checked'], 1)
     self.assertTrue(report['py39_ast_ok'])
+    self.assertTrue(report['widget_neutrality_ok'])
+    self.assertGreater(report['widget_neutrality_checked'], 0)
+    self.assertEqual(report['widget_neutrality_hits'], [])
     self.assertEqual(report['public_audit_findings'], 0)
     self.assertTrue(report['verified'])
     text = verify_pin.format_report(report)
     self.assertIn('merge-tree == HEAD^{tree}: yes', text)
     self.assertIn('Py3.9 AST: ok (1 changed .py files)', text)
+    self.assertIn('widget neutrality: ok (', text)
     self.assertIn('VERIFIED', text)
     self.assertNotIn('  fix:', text)
     self.assertEqual(report['repair_hints'], [])
@@ -207,6 +211,43 @@ class VerifyPinTests(unittest.TestCase):
       text = verify_pin.format_report(missing_report)
       self.assertIn('cold gzip-6: FAIL - missing cold asset: missing.js', text)
       self.assertIn('  fix: Verify every /static/... reference', text)
+
+  def test_widget_neutrality_failure_and_deleted_py_file(self):
+    token = 'lyd' + 'dit'
+    self.git('checkout', '-q', 'feature')
+    # Deleting a .py file must not fail Py3.9 AST.
+    (self.root / 'scripts' / 'placeholder.py').unlink()
+    self.git('add', '-A')
+    self.git('commit', '-qm', 'Delete python file')
+    clean_report = verify_pin.build_report(self.root, ref='feature', base='main')
+    self.assertTrue(clean_report['py39_ast_ok'])
+    self.assertTrue(clean_report['widget_neutrality_ok'])
+    self.assertTrue(clean_report['verified'])
+
+    # Adding widget-specific name in connectors content, server filename, or dir name fails with repair hint.
+    (self.root / 'connectors' / 'legatus' / 'comment.py').write_text(f'# {token} note\n', encoding='utf-8')
+    (self.root / 'server' / 'lyra_server' / f'{token}_mod.py').write_text('X = 1\n', encoding='utf-8')
+    bad_dir = self.root / 'connectors' / f'{token}_sub'
+    bad_dir.mkdir(parents=True)
+    (bad_dir / 'ok.txt').write_text('clean\n', encoding='utf-8')
+    self.git('add', '-A')
+    self.git('commit', '-qm', 'Add widget-specific names')
+    report = verify_pin.build_report(self.root, ref='feature', base='main')
+    self.assertFalse(report['widget_neutrality_ok'])
+    self.assertFalse(report['verified'])
+    self.assertIn('connectors/legatus/comment.py', report['widget_neutrality_hits'])
+    self.assertIn(f'server/lyra_server/{token}_mod.py', report['widget_neutrality_hits'])
+    self.assertIn(f'connectors/{token}_sub', report['widget_neutrality_hits'])
+    checks = {item['check']: item['hint'] for item in report['repair_hints']}
+    self.assertIn('widget_neutrality', checks)
+    self.assertIn('test_the_server_and_connectors_name_no_particular_widget', checks['widget_neutrality'])
+    text = verify_pin.format_report(report)
+    self.assertIn('widget neutrality: FAIL - ', text)
+    self.assertIn('  fix: Remove widget-specific naming from server/lyra_server/ and connectors/', text)
+    self.assertEqual(text.splitlines()[-1], 'NOT VERIFIED')
+    res = self.run_cli('--ref', 'feature', '--base', 'main')
+    self.assertEqual(res.returncode, 1)
+    self.assertIn('widget neutrality: FAIL', res.stdout)
 
 
 if __name__ == '__main__':

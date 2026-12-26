@@ -19,6 +19,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 COLD_GZIP_BUDGET = 358400
 STATIC_PREFIX = 'server/lyra_server/static'
 SUBTREES = ('server', 'server/lyra_server', 'server/lyra_server/static', 'server/tests', 'scripts', 'connectors')
+WIDGET_NEUTRALITY_TOKEN = 'lyd' + 'dit'
+WIDGET_NEUTRALITY_ROOTS = ('server/lyra_server', 'connectors')
 
 
 def _git(root, *args, check=True):
@@ -52,8 +54,15 @@ def _merge_tree(root, base, head):
 
 
 def _diff_info(root, base, head):
-  names_res = _git(root, 'diff', '--name-only', '-z', f'{base}...{head}')
-  paths = [p.decode('utf-8', 'replace') for p in names_res.stdout.split(b'\0') if p]
+  names_res = _git(root, 'diff', '--name-status', '--no-renames', '-z', f'{base}...{head}')
+  parts = names_res.stdout.split(b'\0')
+  entries = []
+  for i in range(0, len(parts) - 1, 2):
+    if not parts[i]:
+      continue
+    entries.append((parts[i].decode('ascii', 'replace'), parts[i + 1].decode('utf-8', 'replace')))
+  paths = [path for _, path in entries]
+  present_paths = [path for status, path in entries if status != 'D']
   stat_res = _git(root, 'diff', '--shortstat', f'{base}...{head}')
   diffstat = stat_res.stdout.decode('utf-8', 'replace').strip()
   insertions = deletions = 0
@@ -63,8 +72,8 @@ def _diff_info(root, base, head):
   m = re.search(r'(\d+) deletions?\(-\)', diffstat)
   if m:
     deletions = int(m.group(1))
-  return paths, {'changed_files': len(paths), 'insertions': insertions,
-                 'deletions': deletions, 'diffstat': diffstat}
+  return present_paths, {'changed_files': len(paths), 'insertions': insertions,
+                         'deletions': deletions, 'diffstat': diffstat}
 
 
 def _materialize_static(root, commit, dest):
@@ -154,9 +163,70 @@ def _py39_ast(root, commit, paths):
     checked += 1
     try:
       ast.parse(text, filename=rel, feature_version=(3, 9))
-    except SyntaxError as exc:
-      failures.append(f'{rel}:{exc.lineno}: {exc.msg}')
+    except (SyntaxError, ValueError) as exc:
+      failures.append(f'{rel}:{getattr(exc, "lineno", 0)}: {getattr(exc, "msg", exc)}')
   return checked, failures
+
+
+def _widget_neutrality(root, commit):
+  """Check server/lyra_server and connectors at `commit` for widget-specific naming."""
+  needle = WIDGET_NEUTRALITY_TOKEN
+  needle_bytes = needle.encode('ascii')
+  res = _git(root, 'ls-tree', '-r', '-z', commit, '--', *WIDGET_NEUTRALITY_ROOTS, check=False)
+  if res.returncode:
+    return 0, [f'ls-tree failed for widget neutrality check at {commit}']
+  checked = 0
+  hits = set()
+  seen_dirs = set()
+  blobs = []
+  for entry in res.stdout.split(b'\0'):
+    if not entry:
+      continue
+    meta_b, sep, path_b = entry.partition(b'\t')
+    if not sep:
+      continue
+    parts = meta_b.decode('ascii', 'replace').split()
+    if len(parts) < 3:
+      continue
+    mode, obj_type, sha = parts[0], parts[1], parts[2]
+    rel = path_b.decode('utf-8', 'replace')
+    checked += 1
+    rel_parts = rel.split('/')
+    matched_root = next((r for r in WIDGET_NEUTRALITY_ROOTS if rel == r or rel.startswith(r + '/')), None)
+    root_depth = len(matched_root.split('/')) if matched_root else 0
+    for idx in range(root_depth, len(rel_parts) - 1):
+      dir_rel = '/'.join(rel_parts[:idx + 1])
+      if dir_rel not in seen_dirs:
+        seen_dirs.add(dir_rel)
+        if needle in rel_parts[idx].lower():
+          hits.add(dir_rel)
+    if needle in rel_parts[-1].lower():
+      hits.add(rel)
+      continue
+    if obj_type == 'blob' and mode != '120000' and '__pycache__' not in rel_parts:
+      blobs.append((sha, rel))
+  if blobs:
+    batch_in = ''.join(f'{sha}\n' for sha, _ in blobs).encode('ascii')
+    cat = subprocess.run(['git', '-C', str(root), 'cat-file', '--batch'], input=batch_in, capture_output=True)
+    if cat.returncode:
+      return checked, sorted(hits | {'git cat-file --batch failed during widget neutrality check'})
+    buf = cat.stdout
+    pos = 0
+    for _, rel in blobs:
+      nl = buf.find(b'\n', pos)
+      if nl == -1:
+        break
+      header = buf[pos:nl].decode('ascii', 'replace').split()
+      pos = nl + 1
+      if len(header) >= 3 and header[1] == 'blob' and header[2].isdigit():
+        size = int(header[2])
+        content = buf[pos:pos + size]
+        pos += size + 1
+        if needle_bytes in content.lower():
+          hits.add(rel)
+      else:
+        hits.add(f'{rel}: unreadable blob')
+  return checked, sorted(hits)
 
 
 def _public_audit(root, commit):
@@ -195,6 +265,7 @@ def build_report(root=REPO_ROOT, ref='HEAD', base='origin/main'):
   diff_check_output = diff_check_raw.decode('utf-8', 'replace').strip()
   schema_version = _schema_version(root, head)
   ast_checked, ast_failures = _py39_ast(root, head, changed_paths)
+  neutrality_checked, neutrality_hits = _widget_neutrality(root, head)
   audit_findings, audit_ok = _public_audit(root, head)
   report = {
     'head': head,
@@ -218,6 +289,9 @@ def build_report(root=REPO_ROOT, ref='HEAD', base='origin/main'):
     'py39_ast_ok': not ast_failures,
     'py39_ast_checked': ast_checked,
     'py39_ast_failures': ast_failures,
+    'widget_neutrality_ok': not neutrality_hits,
+    'widget_neutrality_checked': neutrality_checked,
+    'widget_neutrality_hits': neutrality_hits,
     'public_audit_findings': audit_findings,
     'public_audit_ok': audit_ok,
   }
@@ -243,7 +317,7 @@ def build_report(root=REPO_ROOT, ref='HEAD', base='origin/main'):
   })
   report['verified'] = bool(
     merge_matches and diff_check_ok and stamps_ok and cold_ok and not ast_failures
-    and audit_ok and audit_findings == 0
+    and not neutrality_hits and audit_ok and audit_findings == 0
   )
   report['repair_hints'] = [{'check': check, 'hint': hint} for check, hint in _repair_hints(report)]
   return report
@@ -308,6 +382,16 @@ def _repair_hints(report):
       'Update listed .py file(s) to Python 3.9-compatible syntax '
       '(use "from __future__ import annotations" for PEP 604 hints; avoid match/case).',
     ))
+  if not report.get('widget_neutrality_ok', True):
+    hits = report.get('widget_neutrality_hits') or []
+    sample = ', '.join(hits[:3])
+    suffix = f' ({sample})' if sample else ''
+    hints.append((
+      'widget_neutrality',
+      f'Remove widget-specific naming from server/lyra_server/ and connectors/{suffix} '
+      '(keep core server and connectors widget-neutral; matches '
+      'test_the_server_and_connectors_name_no_particular_widget).',
+    ))
   if not report.get('public_audit_ok') or report.get('public_audit_findings') != 0:
     hints.append((
       'public_audit',
@@ -355,6 +439,13 @@ def format_report(report):
     lines.append('Py3.9 AST: FAIL - ' + '; '.join(report['py39_ast_failures'][:3]))
   if 'py39_ast' in hint_map:
     lines.append(f"  fix: {hint_map['py39_ast']}")
+  if report.get('widget_neutrality_ok', True):
+    lines.append(f"widget neutrality: ok ({report.get('widget_neutrality_checked', 0)} files)")
+  else:
+    hits = report.get('widget_neutrality_hits') or []
+    lines.append('widget neutrality: FAIL - ' + '; '.join(hits[:5]))
+  if 'widget_neutrality' in hint_map:
+    lines.append(f"  fix: {hint_map['widget_neutrality']}")
   findings = report['public_audit_findings']
   lines.append(f"public audit: {findings if findings is not None else 'FAIL'} finding(s)")
   if 'public_audit' in hint_map:

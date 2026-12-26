@@ -4,6 +4,7 @@ Order: the quick checks that run on every push, then the suites that the changed
 under test only ever runs inside the sandbox; the scripts that audit it are the pinned install's own.
 """
 
+import ast
 import gzip
 import json
 import os
@@ -17,6 +18,8 @@ SKIPPED_TEST = 0.02                         # seconds: browser classes skip in f
 JS_MODULE, HYGIENE = 'test_js_modules', 'test_js_modules.StaticHygieneTests'
 STRAY_NAMES = ('.orig', '.rej', '.pyc', '.DS_Store')
 MAX_FILE_BYTES = 2 * 1024 * 1024
+WIDGET_NEUTRALITY_TOKEN = 'lyd' + 'dit'
+WIDGET_NEUTRALITY_ROOTS = ('server/lyra_server', 'connectors')
 FAIL_LINE = re.compile(r'^(FAIL|ERROR): (\S+) \(([\w.]+)\)', re.M)
 RAN_LINE = re.compile(r'^Ran (\d+) tests? in', re.M)
 
@@ -253,6 +256,77 @@ class Checks:
         problems.append(f'{p}: {size // 1024} KiB, over the 2 MiB limit')
     return Outcome('failed', c.scrub('\n'.join(problems[:10]))) if problems else Outcome('passed')
 
+  def widget_neutrality(self):
+    c = self.c
+    wt_root = c.wt.resolve()
+    needle = WIDGET_NEUTRALITY_TOKEN
+    needle_bytes = needle.encode('ascii')
+    hits, scanned = [], 0
+    for rel_root in WIDGET_NEUTRALITY_ROOTS:
+      root = c.wt / rel_root
+      if not root.exists():
+        continue
+      if root.is_symlink():
+        if needle in root.name.lower():
+          hits.append(rel_root)
+        continue
+      for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        base_dir = Path(dirpath)
+        for d in dirnames:
+          if needle in d.lower():
+            hits.append((base_dir / d).relative_to(c.wt).as_posix())
+        for fname in filenames:
+          fpath = base_dir / fname
+          rel = fpath.relative_to(c.wt)
+          rel_str = rel.as_posix()
+          if needle in fname.lower():
+            hits.append(rel_str)
+            scanned += 1
+            continue
+          if fpath.is_symlink():
+            scanned += 1
+            continue
+          real = Path(os.path.realpath(fpath))
+          if wt_root not in real.parents or not real.is_file():
+            continue
+          scanned += 1
+          if '__pycache__' not in rel.parts and needle_bytes in real.read_bytes().lower():
+            hits.append(rel_str)
+    if hits:
+      return Outcome('failed', c.scrub('widget-specific name found in:\n' + '\n'.join(hits[:12])))
+    return Outcome('passed', f'0 hits across {scanned} files')
+
+  def py39_syntax(self):
+    c = self.c
+    wt_root = c.wt.resolve()
+    checked, failures = 0, []
+    for status, rel in c.changed:
+      if status == 'D' or not rel.endswith('.py'):
+        continue
+      fpath = c.wt / rel
+      if fpath.is_symlink():
+        failures.append(f'{rel}: symlink .py file is not allowed')
+        continue
+      real = Path(os.path.realpath(fpath))
+      if wt_root not in real.parents or not real.is_file():
+        failures.append(f'{rel}: missing or not a plain file inside checkout')
+        continue
+      try:
+        text = real.read_bytes().decode('utf-8')
+      except UnicodeDecodeError as exc:
+        failures.append(f'{rel}: invalid UTF-8 ({exc})')
+        continue
+      checked += 1
+      try:
+        ast.parse(text, filename=rel, feature_version=(3, 9))
+      except (SyntaxError, ValueError) as exc:
+        failures.append(f'{rel}:{getattr(exc, "lineno", 0)}: {getattr(exc, "msg", exc)}')
+    if failures:
+      return Outcome('failed', c.scrub('\n'.join(failures[:12])))
+    return Outcome('passed', f'ok ({checked} changed .py files)')
+
   def static_hygiene(self):
     c = self.c
     if not (c.wt / 'server' / 'tests' / 'test_js_modules.py').is_file():
@@ -399,6 +473,7 @@ class Checks:
     quick = [('diff check', self.diff_check), ('behind main', self.behind_main),
              ('forbidden ancestors', self.forbidden_ancestors), ('static stamps', self.static_stamps),
              ('cold gzip', self.cold_gzip), ('public audit', self.public_audit), ('stray files', self.stray_files),
+             ('widget neutrality', self.widget_neutrality), ('py39 syntax', self.py39_syntax),
              ('static hygiene', self.static_hygiene), ('tier 0 eligibility', self.tier0)]
     suites = route([p for _, p in c.changed]) if len(c.changed) < 3000 else {'scripts', 'server', 'static', 'legatus', 'lyra_link', 'tools'}
     self.suites = suites
