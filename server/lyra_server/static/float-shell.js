@@ -100,9 +100,7 @@
       const safe = side => parseFloat(style.getPropertyValue('--float-' + side)) || 0;
       const left = x + safe('left'), top = y + safe('top');
       const right = x + (vv?.width || root.innerWidth) - safe('right');
-      let bottom = y + (vv?.height || root.innerHeight) - safe('bottom');
-      const bar = (composer?.() || doc.getElementById('composer'))?.getBoundingClientRect();
-      if (!phone && bar?.height && bar.top > top + minH && bar.top < bottom) bottom = bar.top - 6;
+      const bottom = y + (vv?.height || root.innerHeight) - safe('bottom');
       return {left, right, top, bottom};
     }
     function hide() {
@@ -151,7 +149,6 @@
       ac.abort();
       observer.disconnect();
       promoted.forEach(demote);
-      ro?.disconnect();
       hide();
       shell.remove();
       if (restore && trigger?.isConnected) trigger.focus({preventScroll: true});
@@ -214,9 +211,6 @@
     listen(vv, 'resize', layout);
     listen(vv, 'scroll', layout);
     listen(root, 'lyra:kb', layout);
-    const ro = root.ResizeObserver && new ResizeObserver(layout);
-    const bar = composer?.() || doc.getElementById('composer');
-    if (bar) ro?.observe(bar);
     const observer = new MutationObserver(entries => {
       if (entries.some(e => e.target.classList?.contains('lw-card') ||
           Array.from(e.removedNodes).some(n => n.matches?.('.lw-card.is-expanded')))) layout();

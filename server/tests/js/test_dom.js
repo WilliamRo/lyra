@@ -7375,4 +7375,110 @@
       Object.defineProperty(window, 'innerWidth', { value: oldW, configurable: true });
     }
   });
+
+  test('task 506: desktop float-shell drags and resizes past #composer down to viewport bottom without observing #composer', function () {
+    const FS = window.LyraFloatShell;
+    const oldW = window.innerWidth;
+    const oldRO = window.ResizeObserver;
+    const observed = [];
+    const vv = window.visualViewport;
+    const vpX = (vv && vv.offsetLeft) || 0;
+    const vpY = (vv && vv.offsetTop) || 0;
+    const vpW = (vv && vv.width) || 1280;
+    const vpH = (vv && vv.height) || window.innerHeight || 800;
+    const compH = Math.min(120, Math.max(60, Math.floor(vpH * 0.2)));
+    const compTop = vpY + vpH - compH;
+    const comp = document.createElement('div');
+    comp.id = 'composer';
+    comp.getBoundingClientRect = function () {
+      return { left: vpX, right: vpX + vpW, top: compTop, bottom: vpY + vpH, width: vpW, height: compH };
+    };
+    document.body.appendChild(comp);
+    let win = null;
+    try {
+      Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
+      window.ResizeObserver = function () {
+        return {
+          observe: function (el) { observed.push(el); },
+          disconnect: function () {},
+        };
+      };
+
+      const body = document.createElement('div');
+      win = FS.createFloat({
+        title: 'Comments',
+        body: body,
+        persistKey: 'test-506-float',
+        composer: function () { return comp; },
+      });
+      assert.eq(observed.length, 0, 'float-shell does not attach ResizeObserver to #composer');
+
+      // Show below a wide upper anchor; desktop bottom is no longer clamped above #composer.top.
+      win.show({ left: vpX, top: vpY, right: vpX + vpW, bottom: vpY + Math.max(40, vpH - 420 - 12) }, document.body);
+      const initTop = parseFloat(win.shell.style.top);
+      const initH = parseFloat(win.shell.style.height);
+      assert.ok(initTop + initH > compTop, 'initial lower placement extends past #composer.top');
+      assert.ok(Math.abs((initTop + initH) - (vpY + vpH)) <= 1, 'initial lower placement reaches viewport bottom');
+
+      const ptr = function (type, x, y) {
+        const ev = new Event(type, { bubbles: true, cancelable: true });
+        ev.isPrimary = true;
+        ev.button = 0;
+        ev.pointerId = 1;
+        ev.clientX = x;
+        ev.clientY = y;
+        return ev;
+      };
+      win.header.setPointerCapture = function () {};
+      const grip = win.shell.querySelector('.float-grip');
+      grip.setPointerCapture = function () {};
+
+      // Drag far down: reaches viewport bottom past #composer.top, still clamped inside viewport.
+      win.header.dispatchEvent(ptr('pointerdown', 300, initTop + 10));
+      win.header.dispatchEvent(ptr('pointermove', 300, initTop + vpH + 400));
+      win.header.dispatchEvent(new Event('lostpointercapture'));
+      const dragTop = parseFloat(win.shell.style.top);
+      const dragH = parseFloat(win.shell.style.height);
+      assert.ok(dragTop + dragH > compTop, 'dragged float extends past #composer.top');
+      assert.ok(Math.abs((dragTop + dragH) - (vpY + vpH)) <= 1, 'dragged float clamps cleanly at viewport bottom');
+
+      // Drag far up: still clamped at viewport top.
+      win.header.dispatchEvent(ptr('pointerdown', 300, dragTop + 10));
+      win.header.dispatchEvent(ptr('pointermove', 300, -500));
+      win.header.dispatchEvent(new Event('lostpointercapture'));
+      assert.ok(Math.abs(parseFloat(win.shell.style.top) - vpY) <= 1, 'dragged float clamps cleanly at viewport top');
+
+      // Respect --float-bottom safe area while resizing past #composer.top to viewport bottom - 12px.
+      win.shell.style.setProperty('--float-bottom', '12px');
+      const wantBottom = vpY + vpH - 12;
+      grip.dispatchEvent(ptr('pointerdown', 380, 420));
+      grip.dispatchEvent(ptr('pointermove', 380, 420 + vpH + 400));
+      grip.dispatchEvent(new Event('lostpointercapture'));
+      const resTop = parseFloat(win.shell.style.top);
+      const resH = parseFloat(win.shell.style.height);
+      assert.ok(resTop + resH > compTop, 'resized float extends past #composer.top');
+      assert.ok(Math.abs((resTop + resH) - wantBottom) <= 1, 'resized float clamps at viewport bottom - --float-bottom');
+
+      // Keyboard ArrowDown resize also stays clamped at wantBottom.
+      const kd = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+      grip.dispatchEvent(kd);
+      assert.ok(Math.abs((parseFloat(win.shell.style.top) + parseFloat(win.shell.style.height)) - wantBottom) <= 1, 'keyboard resize stays clamped at viewport bottom');
+
+      // Mobile data-phone + lyra:kb + --float-bottom behavior remains intact.
+      Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true });
+      win.shell.style.setProperty('--float-bottom', '24px');
+      window.dispatchEvent(new Event('lyra:kb'));
+      assert.ok(win.shell.hasAttribute('data-phone'), 'phone mode sets data-phone');
+      const safeTop = parseFloat(getComputedStyle(win.shell).getPropertyValue('--float-top')) || 0;
+      assert.ok(Math.abs(parseFloat(win.shell.style.height) - (vpH - safeTop - 24)) <= 1, 'phone mode respects --float-bottom on lyra:kb');
+
+      win.close(false);
+      win = null;
+    } finally {
+      if (win) win.close(false);
+      comp.remove();
+      window.ResizeObserver = oldRO;
+      Object.defineProperty(window, 'innerWidth', { value: oldW, configurable: true });
+    }
+  });
 })();

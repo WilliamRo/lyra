@@ -39,7 +39,7 @@
     "federation.css": "bad86e65",
     "federation.js": "257b8c52",
     "float-shell.css": "ea26a4c5",
-    "float-shell.js": "926c8cee",
+    "float-shell.js": "5b2ff44d",
     "guest-admin.js": "27beba35",
     "guest-token.js": "b0558eac",
     "guest.css": "cfeeb606",
