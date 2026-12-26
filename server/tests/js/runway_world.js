@@ -6,7 +6,8 @@ globalThis.world = (o = {}) => {
   const node = (tag) => {
     const n = { tag, attrs: {}, style: {}, kids: [],
       setAttribute(k, v) { if (k === 'd') w.draws += 1; n.attrs[k] = String(v); }, removeAttribute(k) { delete n.attrs[k]; },
-      appendChild(c) { n.kids.push(c); }, replaceChildren(...c) { n.kids = c; }, remove() { n.gone = true; } };
+      appendChild(c) { c.in = n; n.kids.push(c); }, insertBefore(c, at) { c.in = n; n.kids.splice(n.kids.indexOf(at), 0, c); }, replaceChildren(...c) { n.kids = c; },
+      remove() { n.gone = true; if (n.in) n.in.kids = n.in.kids.filter((k) => k !== n); } };
     return n;
   };
   w.random = () => (seed = seed * 16807 % 2147483647) / 2147483647;
@@ -27,13 +28,18 @@ globalThis.world = (o = {}) => {
     document: { createElement: node, createElementNS: (_ns, tag) => node(tag) }, now: () => t,
     frame: (fn) => { frames.set(++id, fn); return id; }, unframe: (i) => { frames.delete(i); },
     later: (fn, ms) => { if (!(ms > 0 && ms <= 600000)) throw Error('an odd wait: ' + ms); timers.set(++id, { fn, at: t + ms }); return id; }, unlater: (i) => { timers.delete(i); },
-    random: w.random, hour: () => (o.hour === undefined ? Math.floor(t / 3600000) % 24 : o.hour), calm: () => !!o.calm, typing: () => !!o.typing, pace: o.pace,
+    random: w.random, hour: () => (o.hour === undefined ? Math.floor(t / 3600000) % 24 : o.hour), calm: () => !!o.calm, typing: () => !!o.typing, told: () => { if (o.told && w.fig) o.told(w.fig.state().text); }, pace: o.pace,
   });
   const svg = w.fig.btn.kids[0];
   w.x = () => +/translateX\((-?[\d.]+)px\)/.exec(w.fig.btn.style.transform)[1] + parseFloat(w.fig.box.style.left);
   w.side = () => +(/scaleX\((-?[\d.]+)\)/.exec(svg.style.transform || '') || [0, 1])[1];
   w.is = () => w.fig.btn.attrs['data-is'];
   w.drawn = () => svg.kids.map((k) => k.attrs.d).join('');
+  // The props on the screen as { x, y (px in the header and from the ground up, of the lower left corner), left (mirrored), turned, shade, back, d }.
+  w.out = () => w.fig.box.kids.filter((n) => n.attrs.class).map((n) => {
+    const m = /^translate\((-?[\d.]+)px, (-?[\d.]+)px\)( scaleX\(-1\))?(?: rotate\((-?[\d.]+)deg\))?$/.exec(n.style.transform);
+    return { x: +m[1] + parseFloat(w.fig.box.style.left), y: 0 - m[2], left: !!m[3], turned: +(m[4] || 0), shade: +n.style.opacity, back: w.fig.box.kids.indexOf(n) < w.fig.box.kids.indexOf(w.fig.btn), d: n.kids.map((k) => k.attrs.d).join(' ') };
+  });
   w.points = (k) => [...svg.kids[k].attrs.d.matchAll(/Q(-?[\d.]+) (-?[\d.]+) /g)].map((m) => [+m[1], +m[2]]);      // of one shape, as drawn
   return w;
 };
@@ -53,3 +59,24 @@ globalThis.block = (more = {}) => {
 };
 // One in its room, at noon if nothing else is said.
 globalThis.placed = (o, more, left = 300, width = 600) => { const w = world(Object.assign({ hour: 12 }, o)); w.fig.show(block(more), 'Block'); w.fig.place(left, width, width >= 120); return w; };
+
+// The same block with things around it: a ball of 4 px, a crate it stands behind, a sum that is written, and some scenes.
+globalThis.busy = (more = {}, scenes) => block(Object.assign({
+  props: {
+    ball: { size: [4, 4], shapes: [{ fill: 'mark' }], poses: { rest: [[0, 0, 16, 0, 16, 16, 0, 16]], flat: [[0, 8, 16, 8, 16, 16, 0, 16]] }, loop: { poses: ['rest', 'flat'], ms: 200 } },
+    crate: { size: [12, 6], shapes: [{ fill: 'ink2' }, { fill: 'mark', open: true, width: 2 }], poses: { rest: [[0, 0, 48, 0, 40, 24, 8, 24], [8, 4, 40, 4]], empty: [[0, 0, 48, 0, 40, 24, 8, 24], [8, 20, 40, 20]] }, back: true },
+    sum: { size: [40, 12], fill: 'ink2', width: 3, strokes: [[0, 40, 40, 0], [60, 20, 100, 20], [160, 0, 160, 40]], ms: 3000, back: true } },
+  scenes: scenes || {
+    ball: { text: 'With the ball', room: [0, 60], steps: [{ play: 'nod', times: 2, props: { ball: [[44, 0], [84, 0, 800]] } }, { go: 20 }, { play: 'nod', props: { ball: null } }] },
+    crate: { text: 'A crate', room: [0, 20], hours: [11, 14], steps: [{ play: 'nod', props: { crate: [[42, 0]] } }, { wait: 600 }, { play: 'nod', props: { crate: 'empty' } }] },
+    sum: { often: 1, room: [40, 50], steps: [{ play: 'nod', times: 5, go: 40, props: { sum: [[0, 28]] } }, { turn: true }, { wait: 500 }] } },
+}, more));
+// The place of a prop as its scene says it: from the left side of the figure at x, which is 40 px wide and looks to this side.
+globalThis.place = (p, x, side, wide = 4) => (side > 0 ? p.x - x : x + 40 - wide - p.x);
+// How a scene went: rows of [ms since it began, ...what look says], and what is left of it a while later.
+globalThis.played = (w, name, look, ms = 60000, every = 1) => {
+  const rows = []; let from = 0, n = 0, text = null;
+  w.fig.act({ scene: name });
+  w.run(ms, (t) => { const s = w.fig.state(); if (!from && (s.text || w.out().length)) { from = t; text = s.text; } if (from && n++ % every === 0) rows.push([t - from].concat(look(t))); });
+  return { rows, text, left: w.out().length };
+};

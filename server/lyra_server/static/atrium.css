@@ -1482,13 +1482,29 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 .atrium-line-sub .has-meter > .atrium-meter + span:not(.atrium-line-glyph) { margin-left: 10px; }
 @media (prefers-reduced-motion: reduce) { .atrium-meter-fill { transition: none; } }
 
-/* A figure (Task #514): atrium-runway.js moves it in the free strip between the tabs and the lines, on the header's lower
-   edge. The strip lets every click through, only the figure takes them. */
-.topbar:has(> .atrium-runway) { position: relative; }
-.atrium-runway {
+/* A figure (Tasks #514 and #517): atrium-runway.js moves it in the free strip between the tabs and the lines, on the header's
+   lower edge. The strip lets every click through, only the figure takes them. Its props, and the pictures on the buttons of
+   its card, are drawn in the same way. */
+.atrium-drawn {
   --runway-ink: light-dark(#1f2328, #ece7da);
   --runway-ink2: light-dark(#63676d, #a29e93);
   --runway-mark: light-dark(#b23a24, #d9654d);
+  display: block;
+  overflow: visible;
+  pointer-events: none;
+}
+.atrium-drawn path { color: var(--runway-ink); fill: currentColor; }
+.atrium-drawn path[data-fill="ink2"] { color: var(--runway-ink2); }
+.atrium-drawn path[data-fill="mark"] { color: var(--runway-mark); }
+.atrium-drawn path[data-fill="accent"] { color: var(--accent); }
+.atrium-drawn path[data-fill="ok"] { color: var(--ok); }
+.atrium-drawn path[data-fill="warn"] { color: var(--warn); }
+.atrium-drawn path[data-fill="muted"] { color: var(--muted); }
+.atrium-drawn path[data-edge] { stroke: var(--runway-under, var(--bg-2)); stroke-linejoin: round; paint-order: stroke; }
+.atrium-drawn path[data-open] { fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
+.atrium-prop { position: absolute; bottom: 0; left: 0; }
+.topbar:has(> .atrium-runway) { position: relative; }
+.atrium-runway {
   position: absolute;
   top: 0;
   bottom: 0;
@@ -1515,20 +1531,12 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 .atrium-figure:is(:hover, :active) { background: none; }
 .atrium-figure:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .atrium-figure::after { content: ""; position: absolute; inset: min(0px, 100% - 30px) min(0px, (100% - 30px) / 2) 0; }
-.atrium-figure svg { display: block; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
-.atrium-figure path { fill: var(--runway-ink); }
-.atrium-figure path[data-fill="ink2"] { fill: var(--runway-ink2); }
-.atrium-figure path[data-fill="mark"] { fill: var(--runway-mark); }
-.atrium-figure path[data-fill="accent"] { fill: var(--accent); }
-.atrium-figure path[data-fill="ok"] { fill: var(--ok); }
-.atrium-figure path[data-fill="warn"] { fill: var(--warn); }
-.atrium-figure path[data-fill="muted"] { fill: var(--muted); }
-.atrium-figure path[data-edge] { stroke: var(--bg-2); stroke-linejoin: round; paint-order: stroke; }
+.atrium-figure svg { width: 100%; height: 100%; }
 @keyframes atrium-figure-in { from { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .atrium-figure { animation: none; } }
 @media (forced-colors: active) {
-  .atrium-figure path[data-fill] { fill: CanvasText; }
-  .atrium-figure path[data-edge] { stroke: Canvas; }
+  .atrium-drawn path[data-fill] { color: CanvasText; }
+  .atrium-drawn path[data-edge] { stroke: Canvas; }
 }
 
 .atrium-pop.is-line {
@@ -1560,7 +1568,7 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 }
 .atrium-pop.is-line button:hover { background: var(--hover); }
 .atrium-pop.is-line button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.atrium-pop.is-line :is(.atrium-line-open, .atrium-line-act) {
+.atrium-pop.is-line .atrium-line-open {
   height: 28px;
   padding: 0 12px;
   border: 1px solid var(--line-strong);
@@ -1590,7 +1598,6 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 .atrium-line-row .atrium-meter-num { min-width: 2.8em; text-align: right; }
 .atrium-line-row > [hidden] { display: none; }
 .atrium-line-row:first-child > :is(.is-lead, .is-end) { color: var(--text); }
-.atrium-line-acts { display: flex; flex-wrap: wrap; gap: 8px; padding: 2px 4px 4px; }
 .atrium-line-foot {
   display: flex;
   align-items: center;
@@ -1604,6 +1611,48 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 .atrium-line-foot > span { flex: 1; }
 .atrium-pop.is-line .atrium-line-foot button { padding: 3px 6px; border-radius: 6px; color: var(--muted); }
 .atrium-pop.is-line .atrium-line-foot button:hover { color: var(--text); }
+/* The card of a figure (Task #517): what it can do, drawn with its own poses on a strip of paper with a ground to stand on. */
+.atrium-pop.is-line.is-figure { width: max(236px, 14px + var(--acts, 3) * 67.5px); padding: 7px; border-radius: 16px; }
+.is-figure .atrium-line-head { align-items: baseline; gap: 8px; padding: 3px 7px 8px; }
+.is-figure .atrium-line-head h3 { flex: 0 1 auto; font: 600 13.5px/18px var(--font-ui); }
+.atrium-line-now { flex: none; max-width: 60%; margin-left: auto; overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.atrium-line-acts {
+  --runway-under: light-dark(#f4f1ea, #211f1c);
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(var(--acts, 3), minmax(0, 1fr));
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--runway-under);
+}
+.atrium-line-acts::after {
+  content: "";
+  position: absolute;
+  top: 47px;
+  right: 10px;
+  left: 10px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, light-dark(#a9a7a3, #6b6862) 9%, light-dark(#bfbcb7, #55524d) 88%, transparent);
+  pointer-events: none;
+}
+.atrium-pop.is-line .atrium-line-act {
+  display: grid;
+  align-content: start;
+  justify-items: center;
+  gap: 5px;
+  min-width: 0;
+  min-height: 74px;
+  padding: 1px 3px 6px;
+  border-radius: 10px;
+  color: light-dark(#474a4e, #c7c3b8);
+  font: 500 12px/16px var(--font-ui);
+}
+.atrium-line-act > svg { max-width: 100%; }
+.atrium-line-act > span { display: -webkit-box; overflow: hidden; max-width: 100%; text-align: center; text-wrap: balance; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.atrium-pop.is-line .atrium-line-act:hover { background: light-dark(rgba(60, 50, 30, .07), rgba(236, 231, 218, .07)); color: var(--text); }
+.is-figure .atrium-line-rows { padding-top: 5px; }
+.is-figure .atrium-line-foot { justify-content: space-between; margin: 0; padding: 5px 0 0; border: 0; }
+.atrium-pop.is-line.is-figure .atrium-line-foot button { height: 26px; padding: 0 7px; border: 0; border-radius: 7px; font: 400 12px/1 var(--font-ui); }
 /* When the apps fill the row, Search becomes an icon. The tabs keep the freed width as a margin: the apps are measured
    against the same room as before, so none is added or lost, and the line gets it. */
 @media (width >= 1024px) and (pointer: fine) {

@@ -917,13 +917,6 @@
   var LINE_FIELD_RE = /^[A-Za-z0-9_.-]{1,80}$/;
   var LINE_FIELD_DEPTH = 4;
   var LINE_FORBIDDEN_KEYS = ['__proto__', 'constructor', 'prototype'];
-  // Task #514: a figure that moves in the free part of the header, with a budget of its own.
-  var RUNWAY_MAX = { bytes: 12288, clipMs: 20000, slow: 4, fast: 40 };      // a walk, in px a second
-  var RUNWAY_FILLS = ['ink', 'ink2', 'mark', 'accent', 'ok', 'warn', 'muted'];
-  var RUNWAY_MODES = ['auto', 'rest', 'sleep'];
-  var RUNWAY_LOOPS = ['walk', 'sleep'];                                      // clips that go round; every other clip is played once
-  var RUNWAY_NAME_RE = /^[a-z][A-Za-z0-9_-]{0,23}$/;                         // never like a number: a browser would put such keys first
-
   function lineBad(message, code) { throw { code: code || 'bad_line', message: message }; }
 
   function lineOnly(value, keys, where) {
@@ -1171,158 +1164,6 @@
     return out;
   }
 
-  // --- A figure that moves (Task #514) ---
-
-  function hasOwn(value, key) { return Object.prototype.hasOwnProperty.call(value, key); }
-
-  function runwayWhole(value, low, high, where) {
-    if (!Number.isInteger(value) || value < low || value > high) lineBad(where + ': a whole number from ' + low + ' to ' + high);
-    return value;
-  }
-
-  function runwayList(value, low, high, where) {
-    if (!Array.isArray(value) || value.length < low || value.length > high) lineBad(where + ': a list of ' + low + ' to ' + high);
-    return Array.from(value);
-  }
-
-  function runwayNames(value, high, where) {
-    var names = value && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value) : [];
-    if (!names.length || names.length > high) lineBad(where + ': 1 to ' + high + ', by name');
-    names.forEach(function (name) {
-      if (!RUNWAY_NAME_RE.test(name)) lineBad(where + ': a name is 1 to 24 letters, digits, - or _, and starts with a small letter');
-    });
-    return names;
-  }
-
-  function runwayLabel(value, where) {
-    var text = typeof value === 'string' ? lineCleanText(value) : '';
-    if (Array.from(text).length > 40 || !LINE_VISIBLE_RE.test(text)) lineBad(where + ': 1 to 40 characters of text');
-    return text;
-  }
-
-  // A closed outline as x0, y0, x1, y1, ... in whole steps of the grid. No point lies outside the figure's box.
-  function runwayOutline(value, box, points, where) {
-    if (!Array.isArray(value) || value.length % 2 || value.length < 6 || value.length > 80) lineBad(where + ': 3 to 40 points as x0, y0, x1, y1');
-    if (points && value.length !== points) lineBad(where + ': as many points as in the first pose');
-    return Array.from(value, function (at, i) {
-      if (!Number.isInteger(at) || at < 0 || at > box[i % 2]) {
-        lineBad(where + ': whole numbers from 0 to ' + box[0] + ' across and 0 to ' + box[1] + ' down');
-      }
-      return at;
-    });
-  }
-
-  // Every pose has the same shapes with the same number of points, so one can turn into the next point by point.
-  function runwayPoses(value, shapes, box, where) {
-    var out = {}, first = null;
-    runwayNames(value, 40, where).forEach(function (name) {
-      var at = where + '.' + name, pose = value[name];
-      if (!Array.isArray(pose) || pose.length !== shapes) lineBad(at + ': one outline for each shape');
-      out[name] = Array.from(pose, function (o, i) { return runwayOutline(o, box, first && first[i].length, at + '[' + i + ']'); });
-      first = first || out[name];
-    });
-    if (!hasOwn(out, 'rest')) lineBad(where + ': needs a pose with the name rest');
-    return out;
-  }
-
-  // One number for all poses of a clip, or a list with one for each.
-  function runwayEach(value, low, high, count, where) {
-    if (!Array.isArray(value)) return runwayWhole(value, low, high, where);
-    if (value.length !== count) lineBad(where + ': one number, or one for each pose');
-    return Array.from(value, function (v) { return runwayWhole(v, low, high, where); });
-  }
-
-  function runwayClip(name, value, poses, grid, where) {
-    var loop = RUNWAY_LOOPS.indexOf(name) !== -1;
-    lineOnly(value, name === 'walk' ? ['poses', 'ms', 'step'] : loop ? ['poses', 'ms'] : ['poses', 'ms', 'hold'], where);
-    var out = { poses: runwayList(value.poses, 1, 12, where + '.poses') }, count = out.poses.length;
-    if (!out.poses.every(function (pose) { return typeof pose === 'string' && hasOwn(poses, pose); })) lineBad(where + '.poses: names of poses');
-    if (loop) out.ms = runwayWhole(value.ms, 300, RUNWAY_MAX.clipMs, where + '.ms');         // once round
-    else {                                                                   // ms leads to each pose, hold keeps it
-      var sum = function (v) { return Array.isArray(v) ? v.reduce(function (n, m) { return n + m; }, 0) : v * count; };
-      out.ms = runwayEach(value.ms, 60, 5000, count, where + '.ms');
-      var hold = value.hold == null ? 0 : runwayEach(value.hold, 0, 10000, count, where + '.hold');
-      if (sum(hold)) out.hold = hold;
-      if (sum(out.ms) + sum(hold) > RUNWAY_MAX.clipMs) lineBad(where + ': up to ' + RUNWAY_MAX.clipMs / 1000 + ' seconds');
-    }
-    if (name === 'walk') {                                                   // the way of one round, so that a foot on the ground stays where it is
-      out.step = runwayWhole(value.step, 1, 10000, where + '.step');
-      if (out.step * 1000 < RUNWAY_MAX.slow * grid * out.ms || out.step * 1000 > RUNWAY_MAX.fast * grid * out.ms) {
-        lineBad(where + ': goes ' + RUNWAY_MAX.slow + ' to ' + RUNWAY_MAX.fast + ' px a second');
-      }
-    }
-    return out;
-  }
-
-  function runwayPlayed(name, clips, where) {
-    if (typeof name !== 'string' || RUNWAY_LOOPS.indexOf(name) !== -1 || !hasOwn(clips, name)) lineBad(where + ': the name of a clip that is played once');
-    return name;
-  }
-
-  function runwayMode(value, clips, where) {
-    if (RUNWAY_MODES.indexOf(value) === -1) lineBad(where + ': auto, rest or sleep');
-    if (value === 'sleep' && !hasOwn(clips, 'sleep')) lineBad(where + ': needs a clip with the name sleep');
-    return value;
-  }
-
-  // A button of the figure's card: play a clip once, walk to the far end, or turn a mode on and off again.
-  function runwayAction(value, clips, where) {
-    lineOnly(value, ['text', 'play', 'go', 'mode', 'off'], where);
-    var kind = ['play', 'go', 'mode'].filter(function (k) { return value[k] != null; });
-    if (kind.length !== 1) lineBad(where + ': one of play, go and mode');
-    var out = { text: runwayLabel(value.text, where + '.text') };
-    if (kind[0] === 'play') out.play = runwayPlayed(value.play, clips, where + '.play');
-    else if (kind[0] === 'go') {
-      if (value.go !== 'far' || !hasOwn(clips, 'walk')) lineBad(where + '.go: far, with a clip with the name walk');
-      out.go = 'far';
-    } else {
-      out.mode = runwayMode(value.mode, clips, where + '.mode');
-      if (out.mode === 'auto') lineBad(where + '.mode: rest or sleep');
-      out.off = runwayLabel(value.off, where + '.off');
-    }
-    if (kind[0] !== 'mode' && value.off != null) lineBad(where + ': off goes with mode');
-    return out;
-  }
-
-  // A small figure for the free part of the header: shapes, poses made of points, and clips made of poses. It says nothing about
-  // where it is or how often it moves. That is up to the board (atrium-runway.js).
-  function checkRunway(value, where) {
-    lineOnly(value, ['size', 'grid', 'shapes', 'poses', 'clips', 'idle', 'night', 'mode', 'actions'], where);
-    if (!Array.isArray(value.size) || value.size.length !== 2) lineBad(where + '.size: width and height in px');
-    var out = { size: [runwayWhole(value.size[0], 8, 64, where + '.size'), runwayWhole(value.size[1], 8, 36, where + '.size')] };
-    var grid = value.grid == null ? 1 : runwayWhole(value.grid, 1, 8, where + '.grid'), clips = {};
-    if (grid > 1) out.grid = grid;                                           // so many steps in one px
-    out.shapes = runwayList(value.shapes, 1, 16, where + '.shapes').map(function (shape, i) {
-      var at = where + '.shapes[' + i + ']';
-      lineOnly(shape, ['fill', 'edge'], at);
-      if (RUNWAY_FILLS.indexOf(shape.fill) === -1) lineBad(at + '.fill: ' + RUNWAY_FILLS.join(', '));
-      if (shape.edge != null && [true, false, 0, 1].indexOf(shape.edge) === -1) lineBad(at + '.edge: true or false');
-      return shape.edge ? { fill: shape.fill, edge: true } : { fill: shape.fill };
-    });
-    out.poses = runwayPoses(value.poses, out.shapes.length, out.size.map(function (n) { return n * grid; }), where + '.poses');
-    if (value.clips != null) {
-      runwayNames(value.clips, 24, where + '.clips').forEach(function (name) {
-        clips[name] = runwayClip(name, value.clips[name], out.poses, grid, where + '.clips.' + name);
-      });
-      out.clips = clips;
-    }
-    if (value.idle != null) {                                                // a name that is there twice comes up twice as often
-      out.idle = runwayList(value.idle, 1, 12, where + '.idle').map(function (name) { return runwayPlayed(name, clips, where + '.idle'); });
-    }
-    if (value.night != null) {
-      var night = runwayList(value.night, 2, 2, where + '.night');
-      if (!hasOwn(clips, 'sleep')) lineBad(where + '.night: needs a clip with the name sleep');
-      out.night = night.map(function (h) { return runwayWhole(h, 0, 23, where + '.night'); });
-      if (night[0] === night[1]) lineBad(where + '.night: ends at another hour than it starts');
-    }
-    if (value.mode != null && runwayMode(value.mode, clips, where + '.mode') !== 'auto') out.mode = value.mode;
-    if (value.actions != null) {
-      out.actions = runwayList(value.actions, 1, 4, where + '.actions').map(function (a, i) { return runwayAction(a, clips, where + '.actions[' + i + ']'); });
-    }
-    if (utf8Bytes(JSON.stringify(out)).length > RUNWAY_MAX.bytes) lineBad('A runway holds up to 12 KB.', 'too_large');
-    return out;
-  }
-
   function lineDocWidgetIds(doc) {
     var ids = new Set();
     var scan = function (obj) {
@@ -1365,7 +1206,11 @@
     if (rows && rows.length) out.rows = Array.from(rows, function (r, i) { return lineRow(r, 'rows[' + i + ']'); });
     if (lineDocWidgetIds(out).size > LINE_MAX.widgets) lineBad('line: at most ' + LINE_MAX.widgets + ' distinct widgets');
     if (utf8Bytes(JSON.stringify(out)).length > LINE_MAX.bytes) lineBad('A header line holds up to 4 KB.', 'too_large');
-    if (runway != null) out.runway = checkRunway(runway, 'runway');
+    // A figure that moves (Tasks #514 and #517): its rules come with what moves it, so whoever brings one has loaded that.
+    if (runway != null) {
+      out.runway = root.LyraRunway.check(runway, 'runway', { bad: lineBad, only: lineOnly, clean: lineCleanText,
+        seen: function (text) { return LINE_VISIBLE_RE.test(text); }, bytes: utf8Bytes });
+    }
     return out;
   }
 
@@ -4621,7 +4466,7 @@
         left = typeof pop._atLastLeft === 'number' ? pop._atLastLeft : Math.round(vb.left + (vb.width - pw) / 2);
         top = typeof pop._atLastTop === 'number' ? pop._atLastTop : vb.top + 8;
       } else {
-        left = Math.round(alignEnd ? r.right - pw : r.left);
+        left = Math.round(alignEnd === 'middle' ? (r.left + r.right - pw) / 2 : alignEnd ? r.right - pw : r.left);
         top = Math.round(r.bottom + 6);
         if (top + ph > vb.bottom - 8 && r.top - vb.top > ph + 14) top = Math.round(r.top - ph - 6);
       }
@@ -6738,7 +6583,11 @@
     var lineFonts = false, lineAlone = false;
     // Task #514: at most one figure, that of the first widget that has one, in the strip between the tabs and the lines.
     var RUN = { roam: 120, still: 60, gap: 12 };           // px of the strip to walk in and to sit in; px kept free beside it
-    var run = { mid: 0, state: 'hidden', width: 0 }, runDoc = null, runFig = null, runCell = null, runLoading = false;
+    var run = { mid: 0, state: 'hidden', width: 0 }, runFig = null, runCell = null, runLoading = null;
+    // Task #517: a figure is large and hardly ever changes. A line only says which one it is, by its fingerprint: runway is
+    // { sha, mode, label } in every line of this file, and the figures themselves are in runPacks.
+    var runPacks = new Map();                              // sha -> { sha, data }
+    var runPack = null, runShown = '', runAsked = null;    // the one in the header, how it was given to it, and the request for the next one
     var runTell = new Map();                               // mid -> { over, tell, sig }: open widgets that want to know how it stands
     var runCalls = null, runTyped = -Infinity, runFoot = 0;
     var runCalm = root.matchMedia ? root.matchMedia('(prefers-reduced-motion: reduce)') : null;
@@ -6837,10 +6686,18 @@
     }
 
     function applyBar(next) {
-      if (!isOwnerRole() || !next || typeof next.rev !== 'number' || !Array.isArray(next.items) || next.rev < bar.rev) return;
+      if (!isOwnerRole() || !next || typeof next.rev !== 'number' || !Array.isArray(next.items)) return;
+      if (next.rev < bar.rev) { lineSync(true); return; }                    // nothing new, but a line of this tab may have ended with it
       var prevRev = bar.rev;
       bar = next;
+      bar.items.forEach(function (it) { if (it.doc) { delete it.doc.runway; if (it.runway) it.doc.runway = it.runway; } });
       lineLast.forEach(function (last, mid) { if (!barItem(mid)) last.fresh = false; });
+      runPacks.forEach(function (pack, sha) {
+        var named = function (line) { return !!line && !!line.runway && line.runway.sha === sha; }, used = pack === runPack;
+        bar.items.forEach(function (it) { used = used || named(it.doc); });
+        lineLast.forEach(function (last) { used = used || named(last.doc); });
+        if (!used) runPacks.delete(sha);
+      });
       syncLineWidgetRefs(prevRev >= 0 && next.rev > prevRev);
       lineSync(true);
     }
@@ -6887,37 +6744,38 @@
         lineSync(true);
         return;
       }
-      var line = null, given = null;
-      try {
-        if (info.json != null) {
-          try { given = JSON.parse(info.json); } catch (_e) { /* refused below */ }
-          line = checkLine(given);
-        }
-      } catch (e) {
-        info.reply(false, { code: e.code || 'bad_line', message: e.message || 'This line cannot be shown.' });
-        return;
-      }
-      var sess = curSessionGen();
-      (bar.rev < 0 ? fetchLayout() : Promise.resolve()).then(function () {
+      var given = null, sess = curSessionGen(), offline = { code: 'offline', message: 'Lyra is offline.' };
+      try { given = JSON.parse(info.json); } catch (_e) { /* refused below */ }
+      // What comes after a line with a figure waits as well, so that the last one sent stays the last.
+      (given && given.runway != null || runLoading ? runLib() : Promise.resolve()).then(function () { return bar.rev < 0 ? fetchLayout() : null; }).then(function () {
         if (sess !== curSessionGen() || info.over()) return;
-        if (bar.rev < 0) { info.reply(false, { code: 'offline', message: 'Lyra is offline.' }); return; }
-        var it = barItem(mid), held = it && lineDoc(it), figure = !!(line && line.runway);
-        // A mode the Owner has chosen stays as long as the widget says nothing about it.
-        if (figure && given.runway.mode == null && held && held.runway && held.runway.mode) line = runWithMode(line, held.runway.mode) || line;
+        var line = null;
+        try {
+          if (info.json != null) line = runSplit(checkLine(given));
+        } catch (e) {
+          info.reply(false, { code: e.code || 'bad_line', message: e.message || 'This line cannot be shown.' });
+          return;
+        }
+        if (bar.rev < 0) { info.reply(false, offline); return; }
+        var it = barItem(mid), held = it && lineDoc(it), figure = !!(line && line.runway), was = held && held.runway;
+        // What the Owner has chosen, a mode or a name, stays as long as the widget says nothing about it.
+        if (figure && was) {
+          line = runWith(line, { mode: given.runway.mode == null ? was.mode : line.runway.mode, label: given.runway.label == null ? was.label : line.runway.label });
+        }
         if (figure && info.tell) runTell.set(mid, { over: info.over, tell: info.tell, sig: '' });
         else runTell.delete(mid);
         var json = line && JSON.stringify(line), same = !!it && json === (held && JSON.stringify(held));
-        var was = lineLast.get(mid);
-        lineLast.set(mid, { doc: line, json: json, at: Date.now(), taint: !!info.taint, gone: false, fresh: !!it && (!same || !!(was && was.fresh)) });
+        var prev = lineLast.get(mid), fresh = !!(prev && prev.fresh);
+        lineLast.set(mid, { doc: line, json: json, at: Date.now(), taint: !!info.taint, gone: false, fresh: !!it && (!same || fresh) });
         if (it) {
-          // The same line again only moves "Updated ...", which the server does once an hour.
-          if (!info.taint && (!same || (was && was.fresh) || Date.now() / 1000 - it.updated_at >= 3600)) lineSave(mid);
+          // The same line again only moves "Updated ...", which the server does once an hour. Nobody reads that of a figure alone.
+          if (!info.taint && (!same || fresh || (line && line.frames.length > 0 && Date.now() / 1000 - it.updated_at >= 3600))) lineSave(mid);
           syncLineWidgetRefs();
           if (!same) lineSync(true);
         }
         runReport();
         info.reply(true, figure ? { on: !!it, runway: runState(mid) } : { on: !!it });
-      });
+      }, function () { info.reply(false, offline); });
     }
 
     // The first change is saved at once, then one every 5 s at most: the latest one wins.
@@ -6944,7 +6802,9 @@
       s.out += 1;
       s.mixed = s.mixed || s.out > 1;                                             // two on their way: the older may arrive last
       s.at = lineClock();
-      var gen = curGen(), sessGen = curSessionGen(), body = { doc: last.doc };
+      // The server has most figures already. Named by its fingerprint, one is also small enough to go out while the page closes.
+      var here = barItem(mid).runway, mine = last.doc && last.doc.runway, whole = !!mine && (s.whole || !here || here.sha !== mine.sha);
+      var gen = curGen(), sessGen = curSessionGen(), body = { doc: whole ? runWhole(last.doc) : last.doc };
       // A page that is closing cancels its requests, except the ones marked keepalive.
       var sent = !leaving || typeof root.fetch !== 'function' ? host.api('PUT', path, body)
         : root.fetch(path, { method: 'PUT', credentials: 'same-origin', keepalive: true,
@@ -6959,6 +6819,7 @@
         s.out -= 1;
         s.busy = s.out > 0;
         s.fails = 0;
+        s.whole = false;
         var now = lineLast.get(mid), kept = last.json, it;                        // null is an empty line, undefined: not known yet
         if (s.mixed) {                                                            // only the last answer says which one the server kept
           applyBar(data && data.bar);
@@ -6981,6 +6842,19 @@
         s.mixed = s.mixed && s.busy;
         var status = err && err.status;
         if (status === 401) return;
+        if (status === 409 && errCode(err) === 'runway_unknown') {                // another figure is there by now: all of this one
+          var held = lineLast.get(mid), named = held && held.doc && held.doc.runway;
+          if (named && !runPacks.has(named.sha)) {                                // which never got here, so there is nothing to send
+            s.want = false;
+            lineLast.delete(mid);
+            fetchBar();
+            return;
+          }
+          s.whole = s.want = true;
+          s.at = -Infinity;
+          linePump(mid, s);
+          return;
+        }
         if (status === 409 || status === 403 || status === 404) {                 // turned off somewhere else
           s.want = false;
           fetchBar();
@@ -7008,7 +6882,7 @@
 
     function lineSwitch(mid, on) {
       var last = lineLast.get(mid), gen = curGen(), sessGen = curSessionGen();
-      var body = on && last && !last.taint ? { doc: last.doc } : {};
+      var body = on && last && !last.taint ? { doc: runWhole(last.doc) } : {};
       host.api(on ? 'POST' : 'DELETE', '/api/v1/atrium/bar/' + mid, on ? body : undefined).then(function (data) {
         if (gen !== curGen() || sessGen !== curSessionGen()) return;
         var cur = lineLast.get(mid);
@@ -7440,20 +7314,25 @@
       if (!figure && !lineRows(line, now).length) { lineOpenWidget(it); return; }
       closePopovers(false);
       lineClose(false);
-      var acts = makeNode(doc, 'div', { class: 'atrium-line-acts', hidden: !figure });
+      var acts = makeNode(doc, 'div', { class: 'atrium-line-acts' });
       var rows = makeNode(doc, 'div', { class: 'atrium-line-rows' });
       var ico = makeNode(doc, 'span', { class: 'atrium-line-ico' });
       var title = makeNode(doc, 'h3');
-      var note = makeNode(doc, 'span');
+      var note = makeNode(doc, 'span', figure ? { class: 'atrium-line-now', role: 'status' } : null);
       var open = makeNode(doc, 'button', { type: 'button', class: 'atrium-line-open', text: 'Open', onclick: function () { lineOpenWidget(barItem(mid)); } });
       var off = makeNode(doc, 'button', { type: 'button', text: 'Remove from header bar', onclick: function () {
         lineClose(true);
         lineSwitch(mid, false);
       } });
-      var el = makeNode(doc, 'div', { id: 'atrium-line-card', class: 'atrium-pop is-line', role: 'dialog', tabindex: '-1' }, [
+      // Words: what they are about, their rows, and how old they are. A figure: what it can do, drawn with its own poses.
+      var el = makeNode(doc, 'div', { id: 'atrium-line-card', class: 'atrium-pop is-line' + (figure ? ' is-figure' : ''), role: 'dialog', tabindex: '-1' }, figure ? [
+        makeNode(doc, 'div', { class: 'atrium-line-head' }, [title, note]),
+        acts,
+        rows,
+        makeNode(doc, 'div', { class: 'atrium-line-foot' }, [open, off]),
+      ] : [
         makeNode(doc, 'div', { class: 'atrium-line-head' }, [ico, title, open]),
         rows,
-        acts,
         makeNode(doc, 'div', { class: 'atrium-line-foot' }, [note, off]),
       ]);
       lineCard = { mid: mid, figure: !!figure, el: el, rows: rows, acts: acts, ico: ico, title: title, note: note, icon: null, texts: [], held: 0 };
@@ -7461,7 +7340,7 @@
       linePaintCard(now);
       runHold();
       lineCardEvents('addEventListener');
-      open.focus({ preventScroll: true });
+      (acts.firstChild || open).focus({ preventScroll: true });
       lineArm(now);
     }
 
@@ -7516,15 +7395,29 @@
       if (!lineCard || ev.isComposing || ev.keyCode === 229 || ev.ctrlKey || ev.metaKey || ev.altKey) return;
       if (doc.querySelector('dialog[open]')) return;
       var k = ev.key;
-      if (['Tab', 'ArrowDown', 'ArrowUp', 'Home', 'End'].indexOf(k) === -1) return;
+      var flat = lineCard.figure && (k === 'ArrowLeft' || k === 'ArrowRight');                // buttons beside each other
+      if (!flat && ['Tab', 'ArrowDown', 'ArrowUp', 'Home', 'End'].indexOf(k) === -1) return;
       ev.preventDefault();
       ev.stopPropagation();
       if (k === 'Tab') return;
-      var btns = Array.from(lineCard.el.querySelectorAll('button')), idx = btns.indexOf(doc.activeElement);
-      var next = k === 'Home' ? 0 : k === 'End' ? btns.length - 1 : k === 'ArrowDown' ? (idx + 1) % btns.length
-        : (idx <= 0 ? btns.length : idx) - 1;
+      var btns = Array.from(lineCard.el.querySelectorAll('button')), idx = btns.indexOf(doc.activeElement), down = k === 'ArrowDown' || k === 'ArrowRight';
+      var next = k === 'Home' ? 0 : k === 'End' ? btns.length - 1 : lineCard.figure && !flat ? lineCardRow(btns, idx, down)
+        : down ? (idx + 1) % btns.length : (idx <= 0 ? btns.length : idx) - 1;
       btns[next].focus({ preventScroll: true });
       btns[next].scrollIntoView({ block: 'nearest' });
+    }
+
+    // The button above or below this one: of the next row there is, the one that is closest to it.
+    function lineCardRow(btns, idx, down) {
+      var at = btns.map(function (b) { return b.getBoundingClientRect(); }), me = at[idx];
+      if (!me) return 0;
+      var tops = Array.from(new Set(at.map(function (r) { return Math.round(r.top); }))).sort(function (a, b) { return a - b; });
+      var top = tops[(tops.indexOf(Math.round(me.top)) + (down ? 1 : tops.length - 1)) % tops.length], best = 0, far = Infinity;
+      at.forEach(function (r, i) {
+        var d = Math.abs(r.left + r.width / 2 - me.left - me.width / 2);
+        if (Math.round(r.top) === top && d < far) { best = i; far = d; }
+      });
+      return best;
     }
 
     // Rows are kept and only their text changes, so neither the focus nor a press gets lost.
@@ -7538,10 +7431,10 @@
       }
       var view = cell.view, texts = [], frame = view.frame || {};
       var icon = frame.icon || 'spark';
-      card.ico.hidden = card.figure;
+      var title = card.figure ? runName(view.it, view.line) : view.it.title;
       if (card.icon !== icon) { card.icon = icon; card.ico.replaceChildren(makeSvg(doc, icon, 17, 1.8)); }
-      lineWrite(card.title, view.it.title);
-      card.el.setAttribute('aria-label', view.it.title);
+      lineWrite(card.title, title);
+      card.el.setAttribute('aria-label', title);
       cell.btn.setAttribute('aria-expanded', 'true');
       cell.btn.setAttribute('aria-controls', card.el.id);
       var list = lineRows(view.line, now);
@@ -7582,9 +7475,8 @@
           });
         });
       };
-      var ticks = card.figure || hasLive(frame) || hasLive(frame.sub);
-      lineWrite(card.note, card.figure && run.state === 'still' && (view.line.runway.clips || {}).walk ? 'No room to walk'
-        : !ticks && now - at > 864e5 ? 'Updated ' + linePiece({ in: at }, now) : '');
+      var ticks = hasLive(frame) || hasLive(frame.sub);
+      lineWrite(card.note, card.figure ? runNow() : !ticks && now - at > 864e5 ? 'Updated ' + linePiece({ in: at }, now) : '');
       card.texts = texts;
       linePlaceCard();
     }
@@ -7594,9 +7486,13 @@
       (row && row.tagName === 'BUTTON' ? row : btns[0]).focus({ preventScroll: true });
     }
 
+    // Under the end of the words, or under the middle of the figure. That one may walk away from its card, which stays.
     function linePlaceCard() {
-      var cell = lineCardCell();
-      if (cell && cell.btn.isConnected) positionPopover(lineCard.el, cell.btn, !lineCard.figure);
+      var cell = lineCardCell(), card = lineCard;
+      if (!cell || !cell.btn.isConnected) return;
+      if (!card.figure) { positionPopover(card.el, cell.btn, true); return; }
+      if (card.wide !== root.innerWidth) { card.wide = root.innerWidth; card.spot = cell.btn.getBoundingClientRect(); }
+      positionPopover(card.el, { getBoundingClientRect: function () { return card.spot; } }, 'middle');
     }
 
     function lineOpenWidget(it) {
@@ -7642,20 +7538,33 @@
       var tb = lineBox && lineTopbar(), it = null, left = 0, width = 0;
       if (tb) it = bar.items.find(function (i) { var l = lineDoc(i); return !!(l && l.runway); }) || null;
       if (!it) { runDrop(); return; }
-      var line = lineDoc(it), nav = tb.querySelector('.tabs'), box = tb.getBoundingClientRect(), zoom = box.width / tb.offsetWidth;
-      var next = lineBox.firstElementChild || (barEl && barEl.isConnected ? barEl : doc.getElementById('qs-open'));
-      if (nav) left = (nav.getBoundingClientRect().left - box.left) / zoom + tabsSpan(nav, nav.getBoundingClientRect(), zoom);
-      left = Math.ceil(left) + RUN.gap;
-      width = Math.max(0, Math.floor((next.getBoundingClientRect().left - box.left) / zoom) - RUN.gap - left);
-      run = { mid: it.message_id, width: width, state: width < Math.max(RUN.still, line.runway.size[0]) ? 'hidden' : width < RUN.roam ? 'still' : 'roam' };
+      var line = lineDoc(it), pack = runPacks.get(line.runway.sha) || null;
+      if (pack) runAsked = null;
+      else {
+        runFetch(it.message_id, line.runway.sha);
+        pack = run.mid === it.message_id ? runPack : null;                   // the one from before stays until the new one is here
+      }
+      if (pack && tb.offsetWidth > 0) {                                      // a header that is not shown has no room
+        var nav = tb.querySelector('.tabs'), box = tb.getBoundingClientRect(), zoom = box.width / tb.offsetWidth;
+        var next = lineBox.firstElementChild || (barEl && barEl.isConnected ? barEl : doc.getElementById('qs-open'));
+        if (nav) left = (nav.getBoundingClientRect().left - box.left) / zoom + tabsSpan(nav, nav.getBoundingClientRect(), zoom);
+        left = Math.ceil(left) + RUN.gap;
+        width = Math.max(0, Math.floor((next.getBoundingClientRect().left - box.left) / zoom) - RUN.gap - left);
+      }
+      run = { mid: it.message_id, width: width, state: !pack || width < Math.max(RUN.still, pack.data.size[0]) ? 'hidden' : width < RUN.roam ? 'still' : 'roam' };
+      runPack = pack;
       runReport();
       if (run.state === 'hidden') { runHide(); return; }
-      if (!runFig && !runMake(tb)) return;
+      if (!runFig) runMake(tb);
       runCell.view = { it: it, line: line, frame: null };
       runFig.box.hidden = false;
       runFig.box.setAttribute('data-state', run.state);
       runFig.btn.setAttribute('tabindex', barEl || lineBox.firstElementChild ? '-1' : '0');
-      if (runDoc !== line) { runDoc = line; runFig.show(line.runway, it.title); }
+      var shown = JSON.stringify([pack.sha, line.runway.mode, runName(it, line)]);
+      if (runShown !== shown) {
+        runShown = shown;
+        runFig.show(Object.assign({}, pack.data, { sha: pack.sha, mode: line.runway.mode }), runName(it, line));
+      }
       runFig.place(left, width, run.state === 'roam');
       runFig.pause(!!doc.hidden);
       runFoot = box.bottom + 40 * zoom;
@@ -7663,20 +7572,46 @@
       runNotice();
     }
 
-    // The file comes with the first figure. When it cannot be loaded, a later change in the header tries again.
-    function runMake(tb) {
-      if (!root.LyraRunway) {
-        if (runLoading || !root.LyraLazy) return false;
-        runLoading = true;
-        root.LyraLazy.load('atrium-runway').then(function () { runLoading = false; runSync(); },
-          function () { root.setTimeout(function () { runLoading = false; }, 30000); });
-        return false;
+    function runName(it, line) { return line.runway.label || it.title; }
+
+    // The rules for figures, and what moves them.
+    function runLib() {
+      if (root.LyraRunway) return Promise.resolve();
+      if (!root.LyraLazy) return Promise.reject(new Error('no loader'));
+      if (!runLoading) {
+        runLoading = root.LyraLazy.load('atrium-runway');
+        runLoading.then(function () { runLoading = null; }, function () { runLoading = null; });
       }
+      return runLoading;
+    }
+
+    // A figure the server has. The browser keeps it for good, as its address has the fingerprint in it. When it does not arrive
+    // it is asked for again half a minute later, or as soon as Lyra is back. While the header lacks its figure there is always
+    // one request, or the wait after it: whoever ends runAsked calls runSync, which begins the next one if one is needed.
+    function runFetch(mid, sha) {
+      if (runAsked && runAsked.mid === mid && runAsked.sha === sha) return;  // both count: two widgets may have the same figure
+      var ask = runAsked = { mid: mid, sha: sha }, gen = curGen(), sessGen = curSessionGen();
+      var left = function () { return gen !== curGen() || sessGen !== curSessionGen(); };
+      Promise.all([host.api('GET', '/api/v1/atrium/bar/' + mid + '/runway?v=' + sha), runLib()]).then(function (got) {
+        if (left()) return;
+        var pack = { sha: root.LyraRunway.sha256(utf8Bytes(JSON.stringify(got[0]))), data: got[0] };
+        runPacks.set(pack.sha, pack);
+        runSync();
+        if (pack.sha !== sha) return Promise.reject({ status: 404 });        // there is another one by now, and a line that names it
+      }).catch(function (err) {
+        if (left() || runAsked !== ask) return;
+        if (err && err.status === 404) fetchBar();                           // it has been taken off, or replaced
+        root.setTimeout(function () { if (!left() && runAsked === ask) { runAsked = null; runSync(); } }, 30000);
+      });
+    }
+
+    function runMake(tb) {
       runFig = root.LyraRunway.create({
         document: doc, now: lineClock, random: Math.random, hour: function () { return new Date().getHours(); },
         frame: function (fn) { return root.requestAnimationFrame(fn); }, unframe: function (id) { root.cancelAnimationFrame(id); },
         later: function (fn, ms) { return root.setTimeout(fn, ms); }, unlater: function (id) { root.clearTimeout(id); },
         calm: function () { return !!(runCalm && runCalm.matches); }, typing: function () { return lineClock() - runTyped < 15000; },
+        told: function () { Promise.resolve().then(function () { if (lineCard && lineCard.figure) linePaintCard(Date.now()); }); },
       });
       runCell = { btn: runFig.btn, view: null };
       runFig.btn.setAttribute('aria-haspopup', 'dialog');
@@ -7692,7 +7627,6 @@
       tb.insertBefore(runFig.box, lineBox);
       runCalls = null;
       runEvents('addEventListener');
-      return true;
     }
 
     function runEvents(how) {
@@ -7718,7 +7652,8 @@
     function runDrop() {
       runHide();
       run = { mid: 0, state: 'hidden', width: 0 };
-      runDoc = null;
+      runPack = runAsked = null;
+      runShown = '';
       if (runFig) {
         runEvents('removeEventListener');
         runFig.destroy();
@@ -7756,7 +7691,7 @@
     function runState(mid) {
       var it = barItem(mid), line = it && lineDoc(it), mine = run.mid === mid;
       return { on: !!it, state: mine ? run.state : 'hidden', width: run.width, taken: !!it && !mine && run.mid > 0,
-        mode: (line && line.runway && line.runway.mode) || 'auto' };
+        mode: (line && line.runway && line.runway.mode) || 'auto', label: (line && line.runway && line.runway.label) || '' };
     }
 
     function runReport() {
@@ -7769,43 +7704,72 @@
       });
     }
 
-    // The same line with this mode, or null for a figure that cannot do that.
-    function runWithMode(line, mode) {
-      try { return checkLine(Object.assign({}, line, { runway: Object.assign({}, line.runway, { mode: mode }) })); } catch (_e) { return null; }
+    // A checked line with its figure put aside: from here on the line only names it.
+    function runSplit(line) {
+      if (!line.runway) return line;
+      var data = Object.assign({}, line.runway), head = { mode: data.mode, label: data.label };
+      delete data.mode;
+      delete data.label;
+      head.sha = root.LyraRunway.sha256(utf8Bytes(JSON.stringify(data)));
+      runPacks.set(head.sha, { sha: head.sha, data: data });
+      return runWith(Object.assign({}, line, { runway: head }), {});
+    }
+
+    // The same line with another mode or name, in the one form in which lines are compared. A figure that cannot sleep does not.
+    function runWith(line, change) {
+      var head = Object.assign({}, line.runway, change), pack = runPacks.get(head.sha), out = { sha: head.sha };
+      if (head.mode && head.mode !== 'auto' && (head.mode !== 'sleep' || (pack && (pack.data.clips || {}).sleep))) out.mode = head.mode;
+      if (head.label) out.label = head.label;
+      return Object.assign({}, line, { runway: out });
+    }
+
+    // A line with all of its figure, as the server takes one it does not know yet.
+    function runWhole(line) {
+      var head = line && line.runway, pack = head && runPacks.get(head.sha);
+      return pack ? Object.assign({}, line, { runway: Object.assign({}, pack.data, head.mode && { mode: head.mode }, head.label && { label: head.label }) }) : line;
     }
 
     // The Owner's choice is part of the line, so it is saved like one and holds on every device.
     function runSetMode(mid, mode) {
-      var it = barItem(mid), last = lineLast.get(mid), line = it && lineDoc(it), next = line && line.runway && runWithMode(line, mode);
-      if (!next) return;
+      var it = barItem(mid), last = lineLast.get(mid), line = it && lineDoc(it), next = line && line.runway && runWith(line, { mode: mode });
+      if (!next || !runPacks.has(next.runway.sha)) return;                   // the next figure is on its way: nobody knows yet what it can do
       lineLast.set(mid, { doc: next, json: JSON.stringify(next), at: Date.now(), taint: !!(last && last.fresh && last.taint), gone: !last || last.gone, fresh: true });
       lineSave(mid);
       lineSync(true);
     }
 
-    function runPaintActs(card, runway) {
-      var mid = card.mid, list = (runway.actions || []).filter(function (a) {
-        return a.mode || (a.go ? run.state === 'roam' : !(runCalm && runCalm.matches));
-      });
-      var sig = JSON.stringify([list, runway.mode]);
+    // What it is doing, in a word or two.
+    function runNow() {
+      var now = runFig.state();
+      return now.text || (now.is === 'asleep' ? 'Asleep' : run.state === 'still' && (runPack.data.clips || {}).walk ? 'No room to walk'
+        : now.is === 'up' ? 'Walking' : 'Resting');
+    }
+
+    // Its buttons, with what they do drawn on them. The card stays open: whoever has pressed one may want to see the next.
+    function runPaintActs(card, head) {
+      var mid = card.mid, fig = runPack.data, calm = !!(runCalm && runCalm.matches);
+      var list = (fig.actions || []).filter(function (a) { return a.mode || ((a.go || !calm) && runFig.can(a)); });
+      var sig = JSON.stringify([runPack.sha, list, head.mode]);
       card.acts.hidden = !list.length;
       if (card.sig === sig) return;
       card.sig = sig;
-      var held = card.acts.contains(doc.activeElement);
+      var at = Array.from(card.acts.children).indexOf(doc.activeElement);
+      card.el.style.setProperty('--acts', String(list.length));
       card.acts.replaceChildren.apply(card.acts, list.map(function (a) {
-        var on = !!a.mode && runway.mode === a.mode;
-        return makeNode(doc, 'button', { type: 'button', class: 'atrium-line-act', text: on ? a.off : a.text, onclick: function () {
-          lineClose(true);
+        var on = !!a.mode && head.mode === a.mode;
+        return makeNode(doc, 'button', { type: 'button', class: 'atrium-line-act', onclick: function () {
           if (a.mode) runSetMode(mid, on ? 'auto' : a.mode);
           else if (runFig) runFig.act(a);
-        } });
+        } }, [root.LyraRunway.picture(doc, fig, a, on), makeNode(doc, 'span', { text: on ? a.off : a.text })]);
       }));
-      if (held) lineCardFocus(-1);
+      if (at !== -1) (card.acts.children[Math.min(at, list.length - 1)] || card.el.querySelector('button')).focus({ preventScroll: true });
     }
 
     function lineReset() {
       lineWatchGen += 1;
       runTell.clear();
+      runPacks.clear();
+      runAsked = null;
       lineWatchData.clear();
       lineWatchInflight.clear();
       lineWatchRefetch.clear();
@@ -8048,6 +8012,7 @@
 
     function onReconnect() {
       if (!layout) return;
+      if (runAsked) { runAsked = null; runSync(); }                          // what was on its way may never arrive
       fetchLayout();
       if (isOwnerRole()) { lineRetry(); refreshLineWidgets(); }
     }

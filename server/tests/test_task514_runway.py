@@ -4,6 +4,7 @@ The shared cases in js/fixtures/atrium_bar.json also hold figures. They run thro
 """
 from contextlib import closing
 import copy
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -72,14 +73,14 @@ WRONG = [
   *[((k,), 'M0 0') for k in ('url', 'path', 'html', 'svg')], *[((k,), GONE) for k in ('size', 'shapes', 'poses')],
   *[(('size',), v) for v in ([12], [12, 10, 1], [7, 10], [65, 10], [12, 7], [12, 37], [12.5, 10], ['12', 10], [True, 10], {'w': 12, 'h': 10})],
   *[(('grid',), v) for v in (0, 9, 1.5, '2', True)],
-  *[(('shapes',), v) for v in ([], {}, [{'fill': 'ink'}] * 17, [{'fill': 'ink'}])], *[(('shapes', 0), v) for v in ({}, 'ink', {'fill': 'ink', 'd': 'M0 0'}, None)],
+  *[(('shapes',), v) for v in ([], {}, [{'fill': 'ink'}] * 25, [{'fill': 'ink'}])], *[(('shapes', 0), v) for v in ({}, 'ink', {'fill': 'ink', 'd': 'M0 0'}, None)],
   *[(('shapes', 0, 'fill'), v) for v in ('#ff0000', 'var(--bad)', 'bad', 'url(#a)', ['ink'], 'Ink', 0)], *[(('shapes', 0, 'edge'), v) for v in (2, '1', [1])],
   *[(('poses',), v) for v in ({}, [pose()], 'rest', {'lean': pose(), 'up': pose(), 'low': pose()})], *[(('poses', n), pose()) for n in NAMES],
   *[(('poses', 'up'), v) for v in (pose()[:1], pose() + pose()[:1], {'0': pose()[0], '1': pose()[1]}, None, 'M16 8L20 8Z')],
   *[(('poses', 'up', 1), v) for v in ([16, 8, 20, 8], [16, 8, 20, 8, 18, 12, 3], [16, 8, 20, 8, 18, 12, 17, 9], [[16, 8], [20, 8], [18, 12], [1, 1], [1, 1], [1, 1]], 'M16 8L20 8Z', {})],
   (('poses', 'rest', 1), [1, 1] * 41), (('poses', 'rest', 1), [1, 1]),
   *[(('poses', 'up', 1, 0), v) for v in (-1, 25, 16.5, '16', None, True, 1e300, [16])], (('poses', 'up', 1, 1), -1), (('poses', 'up', 1, 3), 21),
-  *[(('clips',), v) for v in ({}, [], {f'c{i}': ONCE for i in range(25)})], *[(('clips', n), ONCE) for n in NAMES],
+  *[(('clips',), v) for v in ({}, [], {f'c{i}': ONCE for i in range(97)})], *[(('clips', n), ONCE) for n in NAMES],
   *[(('clips', 'nod'), v) for v in (['up', 'rest'], None, {'poses': ['rest'] * 13, 'ms': 60}, {'poses': ['up', 'rest', 'up'], 'ms': 1000, 'hold': 6000}, {**ONCE, 'step': 5}, {**ONCE, 'sound': 'x'})],
   *[(('clips', 'nod', 'poses'), v) for v in ([], ['up', 'nope'], ['up', 'constructor'], ['up', 1], 'up')],
   *[(('clips', 'nod', 'ms'), v) for v in (GONE, 59, 5001, 200.5, '200', [200, 5001], [200], [200, 400, 60])], *[(('clips', 'nod', 'hold'), v) for v in (-1, 10001, [1, 2, 3], '5')],
@@ -94,8 +95,23 @@ WRONG = [
   (('actions', 1, 'go'), 'left'), *[(('actions', 2), v) for v in ({'text': 'Usual', 'mode': 'auto', 'off': 'Not'}, {'text': 'Sleep', 'mode': 'sleep'}, {'text': 'Sleep', 'mode': 'sleep', 'off': ''})]]
 
 
-def wide_figure(points, poses):
-  return {'size': [64, 36], 'grid': 8, 'shapes': [{'fill': 'ink'}], 'poses': {('rest' if not i else f'p{i}'): [[499, 288] * points] for i in range(poses)}}
+def wide_figure(points, poses, shapes=1):
+  return {'size': [64, 36], 'grid': 8, 'shapes': [{'fill': 'ink'}] * shapes,
+          'poses': {('rest' if not i else f'p{i}'): [[499, 288] * points for _ in range(shapes)] for i in range(poses)}}
+
+
+def whole(items, figures):
+  """{message: line} from items of the bar, each with the figure its fingerprint stands for."""
+  out = {}
+  for item in items:
+    doc, named = item['doc'], item.get('runway')
+    if named:
+      figure = figures[item['message_id']]
+      pack = {k: v for k, v in figure.items() if k not in ('mode', 'label')}
+      assert named == {'sha': hashlib.sha256(dumps(pack).encode()).hexdigest(), **{k: figure[k] for k in ('mode', 'label') if k in figure}}, named
+      doc = {**doc, 'runway': figure}
+    out[item['message_id']] = doc
+  return out
 
 
 # === 1. The rules ===
@@ -110,7 +126,7 @@ class RunwayRuleTests(unittest.TestCase):
     given = [J(line(changed(path, value))) for path, value in WRONG]
     given += [J(x) for x in (line([]), line('M0 0'), line({}), line(5), line(SMALL, frames='a'), line(SMALL, rows=5), line(SMALL, extra=1), {'v': 1, 'frames': [], 'runway': None},
                              line(changed(('night',), [23, 7], SMALL)), line(changed(('mode',), 'sleep', SMALL)), line(changed(('actions',), [{'text': 'Walk', 'go': 'far'}], SMALL)))]
-    given.append(J(line(changed(('poses',), {**{f'p{i}': SMALL['poses']['rest'] for i in range(40)}, **SMALL['poses']}, SMALL))))
+    given.append(J(line(changed(('poses',), {**{f'p{i}': SMALL['poses']['rest'] for i in range(160)}, **SMALL['poses']}, SMALL))))
     said = [refusal(json.loads(x)) for x in given]
     self.assertEqual([given[i] for i, s in enumerate(said) if s is None], [])
     self.assertEqual({s.split(':')[0] for s in said}, {'bad_line'})
@@ -136,23 +152,24 @@ class RunwayRuleTests(unittest.TestCase):
   done(wrong);""" % (J(line(FIGURE)), J(places))), [])
 
   def test_two_budgets(self):
-    """12 KB for the figure and 4 KB for the words, to the byte and on both sides."""
+    """128 KB for the figure and 4 KB for the words, to the byte and on both sides. The figure's mode and name are not in it."""
     size = lambda figure: len(dumps(figure).encode())
-    full = {**wide_figure(40, 36), 'actions': [{'text': 'x', 'mode': 'rest', 'off': 'x'} for _ in range(4)]}
+    full = {**wide_figure(40, 134, 3), 'actions': [{'text': 'x', 'mode': 'rest', 'off': 'x'} for _ in range(4)]}
     for button in full['actions']:                                                          # words of a button fill it up to the last byte
       for k in ('text', 'off'):
         button[k] += 'x' * min(39, RUNWAY_MAX_BYTES - size(full))
     self.assertEqual(size(check_line(line(full))['runway']), RUNWAY_MAX_BYTES)
+    self.assertEqual(size(check_line(line({**full, 'mode': 'rest', 'label': 'é' * 40}))['runway']), RUNWAY_MAX_BYTES + 14 + 91)
     more = copy.deepcopy(full)
     more['poses']['rest'][0][0] = 0
     more['poses']['q'] = more['poses']['rest']
     wide = copy.deepcopy(full)                                                              # as many characters, one byte more
     wide['actions'][0]['text'] = 'é' + full['actions'][0]['text'][1:]
     words = {'frames': [{'from': t461.T + i, 'text': 'x' * 80, 'lead': 'y' * 80, 'end': 'z' * 80} for i in range(12)], 'rows': [{'text': 'x' * 80, 'lead': 'y' * 80, 'end': 'z' * 80}] * 8}
-    given = [line(full), line(more), line(SMALL, **words), line(wide_figure(40, 38), **words), line(wide)]
+    given = [line(full), line(more), line(SMALL, **words), line(wide_figure(40, 135, 3), **words), line(wide)]
     said = [refusal(x) for x in given]
     self.assertEqual([(s or 'fine').split(':')[0] for s in said], ['fine', 'too_large', 'too_large', 'too_large', 'too_large'])
-    self.assertEqual((said[1], said[2]), ('too_large: a runway holds up to 12 KB', 'too_large: a header line holds up to 4 KB'))
+    self.assertEqual((said[1], said[2]), ('too_large: a runway holds up to 128 KB', 'too_large: a header line holds up to 4 KB'))
     self.assertEqual([s and s.lower() for s in self.browser(self.SAID + 'done(%s.map(say));' % J(given))], [s and s.lower() + '.' for s in said])
 
   def test_a_figure_needs_no_words_and_a_line_no_figure(self):
@@ -179,7 +196,7 @@ class RunwayStoreTests(t461._BarBase):
     self.on(second, t461.line('b'))
     want = check_line(line(FIGURE))
     rev = self.on(first, line(FIGURE))['bar']['rev']
-    get = lambda: {i['message_id']: i['doc'] for i in self.bar()['items']}
+    get = lambda: whole(self.bar()['items'], self.figures())
     self.assertEqual(get(), {second: t461.stored('b'), first: want})
     self.assertEqual(self.figures(), {first: want['runway']})
     self.clock.advance(10)
@@ -214,31 +231,34 @@ class RunwayStoreTests(t461._BarBase):
     self.assertEqual(self.figures(), {})
 
   def test_the_largest_line_there_is(self):
-    """The table holds 4 KB in a row; a figure of 12 KB lies beside it."""
+    """The table holds 4 KB in a row; a figure of 128 KB lies beside it."""
     mid, words = self.static('Full'), {'frames': [{'from': t461.T + i, 'text': 'é' * 80, 'end': 'z' * 60} for i in range(12)]}
-    figure = wide_figure(40, 37)
-    out = self.on(mid, line(figure, **words))['bar']['items'][0]['doc']
-    self.assertGreater(len(dumps(out).encode()), BAR_MAX_BYTES + 11000)
+    figure = wide_figure(40, 134, 3)
+    out = whole(self.on(mid, line(figure, **words))['bar']['items'], self.figures())[mid]
+    self.assertGreater(len(dumps(out).encode()), BAR_MAX_BYTES + 125_000)
     self.assertEqual(out, check_line(line(figure, **words)))
-    self.assertEqual(self.bar()['items'][0]['doc'], out)
-    self.assertEqual(self.send(mid, line(wide_figure(40, 38)), 413)['error'], 'too_large')
-    self.assertEqual(self.bar()['items'][0]['doc'], out)
+    self.assertEqual(whole(self.bar()['items'], self.figures())[mid], out)
+    self.assertEqual(self.send(mid, line(wide_figure(40, 135, 3)), 413)['error'], 'too_large')
+    self.assertEqual(whole(self.bar()['items'], self.figures())[mid], out)
 
   def test_a_damaged_figure_leaves_the_others(self):
     first, second = self.static('One'), self.static('Two')
     for mid in (first, second):
       self.on(mid, line(SMALL))
+    good = check_line(line(SMALL))['runway']
+    lines = lambda: list(whole(self.bar()['items'], {first: good, second: good}).values())
     for value in ('{', '[]', '{}', '5', 'null', J({**SMALL, 'poses': {}})):
       with self.app.db.tx() as c:
         c.execute('UPDATE meta SET value=? WHERE key=?', (value, f'{RUNWAY_KEY}{first}'))
-      self.assertEqual([i['doc'] for i in self.bar()['items']], [None, check_line(line(SMALL))], value)
+      self.assertEqual(lines(), [None, check_line(line(SMALL))], value)
     with self.app.db.tx() as c:                                                              # damaged words next to a good one
       c.execute('UPDATE meta SET value=? WHERE key=?', (J(SMALL), f'{RUNWAY_KEY}{first}')), c.execute("UPDATE atrium_bar SET doc_json='[]' WHERE message_id=?", (first,))
-    self.assertEqual([i['doc'] for i in self.bar()['items']], [None, check_line(line(SMALL))])
+    self.assertEqual(lines(), [None, check_line(line(SMALL))])
     with self.app.db.tx() as c:
       c.execute('DELETE FROM meta WHERE key=?', (f'{RUNWAY_KEY}{first}',))
     self.assertIsNone(self.bar()['items'][0]['doc'])
-    self.assertEqual(self.send(first, line(SMALL))['bar']['items'][0]['doc'], check_line(line(SMALL)))
+    self.send(first, line(SMALL))
+    self.assertEqual(lines(), [check_line(line(SMALL))] * 2)
 
   def test_backup_and_downgrade(self):
     mid = self.static('Kept')
@@ -268,8 +288,7 @@ class RunwayMotionTests(unittest.TestCase):
   """atrium-runway.js with a pretend clock and screen (js/runway_world.js)."""
 
   def play(self, script):
-    files = ''.join(p.read_text(encoding='utf-8') + '\n;' for p in (TESTS.parent / 'lyra_server/static/atrium-runway.js', TESTS / 'js/runway_world.js'))
-    return t461.RuleTests.browser(self, files + script)
+    return t461.RuleTests.browser(self, (TESTS / 'js/runway_world.js').read_text(encoding='utf-8') + '\n;' + script)
 
   def test_most_of_the_time_it_rests(self):
     out = self.play("""

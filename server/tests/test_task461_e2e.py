@@ -243,7 +243,7 @@ class Task461E2E(_Line, unittest.TestCase):
     self.saved(mid, None)
     for call, code in (('set(null)', 'bad_line'), ('set()', 'bad_line'), ("set({ v: 1, frames: [{ text: '<b>x</b>', link: 'x' }] })", 'bad_line'),
                        ("set({ v: 1, frames: [{ text: [{ clock: 'hm', zone: 'Mars/Base' }] }] })", 'bad_line'), ("set({ v: 1, frames: [{ text: ' ' }] })", 'bad_line'),
-                       ('set((() => { const o = {}; o.o = o; return o; })())', 'bad_line'), ("set({ v: 1, frames: [{ text: 'x'.repeat(20000) }] })", 'too_large'),
+                       ('set((() => { const o = {}; o.o = o; return o; })())', 'bad_line'), ("set({ v: 1, frames: [{ text: 'x'.repeat(150000) }] })", 'too_large'),
                        ("set({ v: 1, frames: Array.from({ length: 12 }, (_, i) => ({ from: 1.7e12 + i, lead: '好'.repeat(80), text: '好'.repeat(80) })) })", 'too_large')):
       self.assertEqual(self.island(c, 'List', call), code, call)
     self.seen(c, [])

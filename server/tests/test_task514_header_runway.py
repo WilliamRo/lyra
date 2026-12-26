@@ -30,10 +30,10 @@ from test_task514_runway import wide_figure  # noqa: E402
 J = json.dumps
 WIDTHS = (1100, 1280, 1440, 1728, 1920, 2560)
 # Shorter waits than a header has, always noon, and a count of what the figure is told. Only for a figure that is not there yet.
-FAST = """(() => { let made; Object.defineProperty(window, 'LyraRunway', { configurable: true, get: () => made, set: (v) => { made = { create: (env) => {
+FAST = """(() => { let made = window.LyraRunway; Object.defineProperty(window, 'LyraRunway', { configurable: true, get: () => made, set: (v) => { made = Object.assign({}, v, { create: (env) => {
   const fig = v.create(Object.assign({}, env, { hour: () => 12, pace: Object.assign({ first: [500, 501], walk: [600, 601], small: [600000, 600001], dozes: [99, 99], quiet: 300 }, window.__pace) }));
   window.__env = env; window.__told = []; for (const k of ['notice', 'pause', 'hold']) { const real = fig[k]; fig[k] = (a) => { __told.push(a === undefined ? k : k + ' ' + a); return real(a); }; }
-  return window.__fig = fig; } }; } }); return true; })()"""
+  return window.__fig = fig; } }); } }); return true; })()"""
 SLOW = 'window.__pace = { first: [600000, 600001] };' + FAST
 # Where everything in the header is, except the figure.
 HEADER = """(() => [...document.querySelectorAll('.topbar > :not(#atrium-runway):not(.is-probe), .topbar .tab, .topbar .atrium-cell, #atrium-line > *')].filter((n) => n.getClientRects().length && n.id !== 'atrium-line')
@@ -46,7 +46,7 @@ STRIP = """(() => { const q = (s) => document.querySelector(s), box = (n) => n.g
   return Object.assign(out, { state: strip.dataset.state, left: a.left - tabs, right: box(next).left - a.right, width: a.width, inside: b.left >= a.left - .1 && b.right <= a.right + .1,
     floor: box(q('.topbar')).bottom - b.bottom, size: [b.width, b.height], through: !strip.contains(at) && q('.topbar').contains(at) }); })()"""
 CARD = """(() => { const c = document.getElementById('atrium-line-card'); return c && { title: c.querySelector('h3').textContent, rows: [...c.querySelectorAll('.atrium-line-row')].map((r) => r.textContent),
-  acts: [...c.querySelectorAll('.atrium-line-act')].filter((b) => b.getClientRects().length).map((b) => b.textContent), icon: !c.querySelector('.atrium-line-ico').hidden, note: c.querySelector('.atrium-line-foot > span').textContent, at: document.activeElement.textContent }; })()"""
+  acts: [...c.querySelectorAll('.atrium-line-act')].filter((b) => b.getClientRects().length).map((b) => b.textContent), now: c.querySelector('.atrium-line-now').textContent, at: document.activeElement.textContent }; })()"""
 X = "document.querySelector('.atrium-figure').getBoundingClientRect().left"
 IS = "document.querySelector('.atrium-figure')?.dataset.is"
 
@@ -103,11 +103,15 @@ class _Runway(t461._Line):
   def act(self, c, text):
     c.eval(f"[...document.querySelectorAll('.atrium-line-act')].find((b) => b.textContent === {J(text)}).click(), true")
 
+  def shut(self, c):
+    self.key(c, 'Escape')
+    c.wait_for("!document.getElementById('atrium-line-card')", timeout=5)
+
   def kept(self, mid, want, timeout=9):
     """Wait until the server has this mode for the widget's figure."""
     end, got = time.time() + timeout, None
     while time.time() < end:
-      got = next((((i['doc'] or {}).get('runway') or {}).get('mode', 'auto') for i in self.bar() if i['message_id'] == mid), 'off')
+      got = next(((i.get('runway') or {}).get('mode', 'auto') for i in self.bar() if i['message_id'] == mid), 'off')
       if got == want:
         return
       time.sleep(.1)
@@ -300,8 +304,8 @@ class Task514FigureE2E(_Runway, t485._Links):
     c = self.page()
     c.eval(FAST)
     self.show(c, mid)
-    self.assertEqual(self.frame(c, 'Figure', '[LyraWidget.features.headerRunway, Object.isFrozen(LyraWidget.island), Object.keys(LyraWidget.island).join()]'), [True, True, 'set,clear,onRunway'])
-    off = {'on': False, 'state': 'hidden', 'width': 0, 'taken': False, 'mode': 'auto'}
+    self.assertEqual(self.frame(c, 'Figure', '[LyraWidget.features.headerRunway, Object.isFrozen(LyraWidget.island), Object.keys(LyraWidget.island).join()]'), [2, True, 'set,clear,onRunway'])
+    off = {'on': False, 'state': 'hidden', 'width': 0, 'taken': False, 'mode': 'auto', 'label': ''}
     self.assertEqual(self.frame(c, 'Figure', '__boot'), {'on': False, 'runway': off})
     self.assertEqual(self.frame(c, 'Figure', 'told'), [off])
     self.assertIsNone(c.eval("document.getElementById('atrium-runway')"))
@@ -324,10 +328,10 @@ class Task514FigureE2E(_Runway, t485._Links):
     self.assertEqual(self.frame(c, 'Figure', 'told.length'), n)                              # it no longer listens
     self.assertEqual(self.frame(c, 'Figure', f"code(LyraWidget.island.set({J(line(runway=figure(shapes=[{'fill': 'red'}] * 4)))}))"),
                      'bad_line: runway.shapes[0].fill: ink, ink2, mark, accent, ok, warn, muted')
-    self.assertRegex(self.frame(c, 'Figure', "code(LyraWidget.island.set({ v: 1, runway: 'x'.repeat(20000) }))"), '^too_large: ')
-    # The largest line there is: 4 KB of words and 12 KB of figure.
-    full = line(runway=wide_figure(40, 37), frames=[{'from': 1767225600000 + i, 'text': 'x' * 80, 'lead': 'y' * 80, 'end': 'z' * 80} for i in range(12)], rows=[{'text': 'x' * 64, 'end': 'z' * 74}] * 3)
-    self.assertGreater(len(dumps(check_line(full))), 16250)
+    self.assertRegex(self.frame(c, 'Figure', "code(LyraWidget.island.set({ v: 1, runway: 'x'.repeat(150000) }))"), '^too_large: ')
+    # The largest line there is: 4 KB of words and 128 KB of figure.
+    full = line(runway=wide_figure(40, 134, 3), frames=[{'from': 1767225600000 + i, 'text': 'x' * 80, 'lead': 'y' * 80, 'end': 'z' * 80} for i in range(12)], rows=[{'text': 'x' * 64, 'end': 'z' * 74}] * 3)
+    self.assertGreater(len(dumps(check_line(full))), 134_500)
     self.assertEqual(self.frame(c, 'Figure', f'code(LyraWidget.island.set({J(full)})).then((r) => [r.on, r.runway && r.runway.state])'), [True, 'roam'])
     self.assertEqual(self.frame(c, 'Figure', f'code(LyraWidget.island.set({J(line())})).then((r) => r.on)'), True)
     # Without the widget, and after a reload.
@@ -347,24 +351,26 @@ class Task514FigureE2E(_Runway, t485._Links):
   def test_its_card_by_mouse(self):
     quick = figure(clips={**figure()['clips'], 'walk': {**figure()['clips']['walk'], 'step': 160}})
     mid, c = self.bare({'v': 1, 'rows': [{'text': 'All is well'}], 'runway': quick}, fast=SLOW)
-    self.assertEqual(self.tap_figure(c), {'title': 'Figure', 'rows': ['All is well'], 'acts': ['Walk', 'Nod', 'Sleep'], 'icon': False, 'note': '', 'at': 'Open'})
+    self.assertEqual(self.tap_figure(c), {'title': 'Figure', 'rows': ['All is well'], 'acts': ['Walk', 'Nod', 'Sleep'], 'now': 'Resting', 'at': 'Walk'})
     self.assertEqual(c.eval("(() => { const f = document.querySelector('.atrium-figure'), c = document.getElementById('atrium-line-card').getBoundingClientRect(), r = f.getBoundingClientRect(); return [f.getAttribute('aria-expanded'), f.getAttribute('aria-haspopup'), f.getAttribute('aria-label'), c.top > r.bottom, c.left < r.right && c.right > r.left]; })()"),
                      ['true', 'dialog', 'Figure', True, True])
     self.tap(c, '.atrium-figure')                                                            # once more closes it
     c.wait_for("!document.getElementById('atrium-line-card')", timeout=5)
-    # Walk: to the other end of its room, and it sits down there.
+    # Walk: to the other end of its room, and it sits down there. The card stays open, in its place.
     self.tap_figure(c)
-    x = c.eval(X)
+    x, place = c.eval(X), "Object.values(document.getElementById('atrium-line-card').getBoundingClientRect().toJSON())"
+    was = c.eval(place)
     self.act(c, 'Walk')
-    self.assertIsNone(c.eval(CARD))
     self.figure_is(c, 'up')
+    c.wait_for(f"{CARD}.now === 'Walking'", timeout=5)
     self.figure_is(c, 'rest', timeout=40)
     self.assertGreater(abs(c.eval(X) - x), 60)
+    self.assertEqual((c.eval(CARD)['now'], c.eval(place)), ('Resting', was))
     # Sleep is a switch: it is kept by the server, holds after a reload, and says how to take it back.
-    self.tap_figure(c)
     self.act(c, 'Sleep')
     self.figure_is(c, 'asleep')
     self.kept(mid, 'sleep')
+    self.assertEqual((c.eval(CARD)['acts'], c.eval(CARD)['now']), (['Walk', 'Nod', 'Wake up'], 'Asleep'))
     c.eval('window.__old = true')
     c.send('Page.reload')
     c.wait_for('!window.__old && typeof S !== "undefined" && !!S.board', timeout=20)
@@ -372,11 +378,10 @@ class Task514FigureE2E(_Runway, t485._Links):
     self.assertEqual(self.tap_figure(c)['acts'], ['Walk', 'Nod', 'Wake up'])
     self.act(c, 'Wake up')
     self.kept(mid, 'auto')
-    # Not enough room to walk: the card says so, also while it is open.
-    self.tap_figure(c)
+    # Not enough room to walk: the card says so while it is open.
     wide = c.eval(STRIP)['width']
     c.eval("[...document.querySelectorAll('.tabs .tab')].filter((n) => n.getClientRects().length).at(-1).style.marginLeft = '%dpx', true" % (wide - 90))
-    c.wait_for(f"{CARD}?.note === 'No room to walk'", timeout=5)
+    c.wait_for(f"{CARD}?.now === 'No room to walk'", timeout=5)
     self.assertEqual(c.eval(CARD)['acts'], ['Nod', 'Sleep'])
     c.eval("[...document.querySelectorAll('.atrium-line-foot button')].at(-1).click(), true")
     c.wait_for("!document.getElementById('atrium-runway') && !document.getElementById('atrium-line-card')", timeout=5)
@@ -401,11 +406,11 @@ class Task514FigureE2E(_Runway, t485._Links):
     self.assertEqual((c.eval(X), c.eval(IS)), (x, 'rest'))
     self.key(c, 'Enter')
     c.wait_for("!!document.getElementById('atrium-line-card')", timeout=5)
-    self.assertEqual(c.eval(CARD)['at'], 'Open')
-    self.key(c, 'Tab')
-    self.assertEqual(c.eval(CARD)['at'], 'Open')
-    self.key(c, 'ArrowDown')
     self.assertEqual(c.eval(CARD)['at'], 'Walk')
+    for key, want in (('Tab', 'Walk'), ('ArrowRight', 'Nod'), ('ArrowRight', 'Sleep'), ('ArrowDown', 'Remove from header bar'), ('ArrowLeft', 'Open'), ('ArrowUp', 'Walk'),
+                      ('ArrowUp', 'Open'), ('ArrowDown', 'Walk'), ('ArrowLeft', 'Remove from header bar'), ('Home', 'Walk'), ('End', 'Remove from header bar'), ('ArrowRight', 'Walk')):
+      self.key(c, key)
+      self.assertEqual(c.eval(CARD)['at'], want, key)
     self.key(c, 'Escape')
     self.assertEqual((c.eval(CARD), now()), (None, 'atrium-figure'))
     self.key(c, 'ArrowRight')
@@ -485,7 +490,7 @@ class Task514FigureE2E(_Runway, t485._Links):
     self.tap(c, '.atrium-line-item')
     c.wait_for("!!document.getElementById('atrium-line-card')", timeout=5)
     self.assertEqual(c.eval("[...document.getElementById('atrium-line-card').children].map((n) => [n.className, n.getClientRects().length])"),
-                     [['atrium-line-head', 1], ['atrium-line-rows', 1], ['atrium-line-acts', 0], ['atrium-line-foot', 1]])
+                     [['atrium-line-head', 1], ['atrium-line-rows', 1], ['atrium-line-foot', 1]])
     self.clean(c)
 
   def test_it_stops_for_the_pointer(self):
@@ -531,7 +536,6 @@ class Task514FigureE2E(_Runway, t485._Links):
     self.assertEqual(self.tap_figure(c)['acts'], ['Walk', 'Sleep'])                          # what only plays is left out
     self.act(c, 'Walk')
     self.assertGreater(abs(c.eval(X) - x), 60)                                               # there at once
-    self.tap_figure(c)
     self.act(c, 'Sleep')
     self.figure_is(c, 'asleep')
     low = look()

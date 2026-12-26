@@ -731,7 +731,7 @@ A Home widget can describe a short line that the board draws in the free part of
 
 ### In the widget
 
-`LyraWidget.features.island` is true for the Owner's Home widgets, on phones too: what a phone sends shows at the desk. `LyraWidget.features.islandMeter` is true where a line may also hold [meters](#meters-in-a-line-task-511), and `LyraWidget.features.stackedHeaderLine` is true where frames and `short` forms may carry a compact second row (`sub`) and inline `{icon}` glyph pieces ([stacked frames & inline icons](#stacked-header-lines--inline-glyphs-task-515)); an older board has no such flags and refuses the whole line. The same goes for `LyraWidget.features.headerRunway` and [a figure that moves](#a-figure-that-moves-task-514).
+`LyraWidget.features.island` is true for the Owner's Home widgets, on phones too: what a phone sends shows at the desk. `LyraWidget.features.islandMeter` is true where a line may also hold [meters](#meters-in-a-line-task-511), and `LyraWidget.features.stackedHeaderLine` is true where frames and `short` forms may carry a compact second row (`sub`) and inline `{icon}` glyph pieces ([stacked frames & inline icons](#stacked-header-lines--inline-glyphs-task-515)); an older board has no such flags and refuses the whole line. The same goes for `LyraWidget.features.headerRunway` and [a figure that moves](#a-figure-that-moves-tasks-514-and-517): 2 where it may also hold props, scenes, open lines, a label and the larger numbers below, `true` on an older board, which refuses those.
 
 - **`await LyraWidget.island.set(line)`** replaces the line and returns `{on}`. With `on: false` nothing is saved; the menu entry appears, and the line is used if the Owner turns the widget on while it is open.
 - **`await LyraWidget.island.clear()`** empties the line and leaves the widget on. Only the Owner turns it off.
@@ -808,7 +808,7 @@ await LyraWidget.island.set({
 - **Budgets & validation.** `{icon}` accepts only the single `icon` key with a valid Atrium glyph name, counts toward the 6-piece limit per field, and renders `aria-hidden="true"` inline beside text or meters. `sub` accepts only `lead`, `text` and `end`, must contain at least one visible piece, and shares the 2-meter cap per frame/`short` and the 8 distinct widget-ID cap (and cancel-invalidation tracking) across the whole document. `sub` on `min` or `rows` is refused with `422 bad_line`.
 - **Layout.** Stacked items render `.atrium-line-top` (`12 px` / `14 px` line-height, `text` `500` weight) above `.atrium-line-sub` (`11.5 px` / `13 px` line-height, `12×12` inline glyph, `6 px` tall meter `56 px` full / `34 px` in `short` with `10 px` cutout pace mark), stretching flush across both rows while leaving single-line frames unchanged (`30 px` tall). In `min`, stacked frames collapse to a single line with meters drawn as `2 px` hairlines underneath.
 
-#### A figure that moves (Task #514)
+#### A figure that moves (Tasks #514 and #517)
 
 With `runway` a widget puts a small figure on the lower edge of the header, in the space between the tabs and the first line or app. It describes the figure as points and the board moves it, also with the widget closed. No paths, markup or addresses go in. A line may have words, a figure or both.
 
@@ -837,34 +837,78 @@ await LyraWidget.island.set({
 | --- | --- |
 | `size` | `[width, height]` in px, 8 to 64 by 8 to 36. |
 | `grid` | Steps in one px, 1 to 8 (1 if left out). Points and `step` count in these. |
-| `shapes` | 1 to 16 shapes from back to front, `{fill, edge?}`. `fill` is `ink`, `ink2`, `mark`, `accent`, `ok`, `warn` or `muted`, and each has a light and a dark colour. `edge: 1` sets a shape off from those behind it with a thin line in the colour of the header. |
-| `poses` | 1 to 40 poses by name. A pose has a list `[x, y, x, y, ...]` for each shape: 3 to 40 points as whole numbers, counted from the upper left corner. A shape has as many points in every pose as in the others, because each point moves on to its place in the next pose. The outline is a soft closed curve through the middle of each side. `rest` is required. Every pose faces right; the board mirrors it. |
-| `clips` | Up to 24 movements by name. `walk: {poses, ms, step}` and `sleep: {poses, ms}` go round and round: `ms` is the time of one round (300 to 20000) and `step` the way it goes in one, 4 to 40 px a second. Every other clip plays once: `{poses, ms, hold?}`, where `ms` (60 to 5000) is the time it takes to a pose and `hold` (up to 10000) the time it stays there, as one number for all poses or a list with one for each. A clip has up to 12 poses and takes up to 20 s. |
+| `shapes` | 1 to 24 shapes from back to front. `{fill, edge?}` is a filled outline: `fill` is `ink`, `ink2`, `mark`, `accent`, `ok`, `warn` or `muted`, each with a light and a dark colour, and `edge: 1` sets it off from what is behind it with a thin line in the colour of the header. `{fill, open: true, width?}` is a line with round ends, `width` 1 to 16 steps wide (1 px if left out). |
+| `poses` | 1 to 160 poses by name. A pose has a list `[x, y, x, y, ...]` for each shape: 3 to 40 points as whole numbers, counted from the upper left corner, or 2 to 40 for a line. A shape has as many points in every pose as in the others, because each point moves on to its place in the next pose. The outline is a soft closed curve through the middle of each side; a line runs just as softly from its first point to its last. `rest` is required. Every pose faces right; the board mirrors it. |
+| `clips` | Up to 96 movements by name. `walk: {poses, ms, step}` and `sleep: {poses, ms}` go round and round: `ms` is the time of one round (300 to 20000) and `step` the way it goes in one, 4 to 40 px a second. Every other clip plays once: `{poses, ms, hold?}`, where `ms` (60 to 5000) is the time it takes to a pose and `hold` (up to 10000) the time it stays there, as one number for all poses or a list with one for each. A clip has up to 12 poses and takes up to 20 s. |
 | `idle` | Up to 12 names of clips that play now and then while it rests. A name that is listed twice plays more often. |
 | `night` | `[from, to]`, the hours on the reader's clock in which it sleeps. |
-| `mode` | `auto` (if left out), `rest` (it does not walk) or `sleep`. |
-| `actions` | Up to 4 buttons for the card that opens on a click: `{text, go: 'far'}` walks to the other end, `{text, play}` plays a clip, and `{text, mode, off}` switches to `rest` or `sleep` and, with the words in `off`, back again. |
+| `props`, `scenes` | Things that come up beside it now and then, and what happens with them: see [below](#props-and-scenes). |
+| `actions` | Up to 4 buttons for the card that opens on a click: `{text, play}` plays a clip, `{text, scene}` a scene or, with a list of up to 48 names, another one with each press, `{text, go: 'far'}` walks to the other end, and `{text, mode, off}` switches to `rest` or `sleep` and, with the words in `off`, back again. On the button the figure itself is drawn: in the pose named with `pose`, or the one the clip holds longest, and with `prop: name, at: [x, y]` a prop next to it. |
+| `mode` | `auto` (if left out), `rest` (it walks no more and plays no scenes by itself) or `sleep`. |
+| `label` | What it is called, up to 40 characters: in the tooltip, for screen readers and in the card. Without it, or with `''`, it has the widget's title. |
 
 A name is a small letter and up to 23 more letters, digits, `_` or `-`. The board uses these if they are there: the poses `stand` (before and after a walk, close to the first pose of `walk`) and `turn` (the same from both sides; it changes direction in it), and the clips `start` and `stop` (to get up and to sit down again), `doze` and `wake`, `look` (the pointer is near; the last pose stays), `notice` (the reader was mentioned or asked something) and `stir` (the same while it sleeps).
 
-- **When it moves is up to the board.** It walks every two to five minutes, for 40 seconds at most, and rests in between without costing a frame. It does not set off while someone types, stops before the pointer reaches it, and turns to a pointer behind it. With reduced motion it shows `rest`, or the first pose of `sleep`, and stands still.
+- **When it moves is up to the board.** Every two to five minutes it plays a scene or takes a walk of 40 seconds at most, and it rests in between without costing a frame. It does not set off while someone types, stops before the pointer reaches it, and turns to a pointer behind it. With reduced motion it shows `rest`, or the first pose of `sleep`, and stands still.
 - **Feet that do not slide.** A point on the ground has to go back by `step` divided by the number of poses from each pose of `walk` to the next. Then it stays where it is on the screen.
 - **Room.** Words come first, and nothing in the header moves for a figure. It walks with 120 px of free space, stays in place with 60, and is hidden with less. Only the first widget with a `runway` shows it.
-- **The Owner's choice.** A `mode` chosen in the card is saved with the line. A new line without `mode` keeps it, and one with `mode` replaces it (`auto` ends it).
-- **Size.** A `runway` holds up to 12 KB, next to the 4 KB of the line.
+- **The Owner's choice.** A `mode` chosen in the card is saved with the line. A new line without `mode` keeps it, and one with `mode` replaces it (`auto` ends it). The same goes for `label`.
+- **Size.** A `runway` holds up to 128 KB, next to the 4 KB of the line. Sending the same one again costs nothing: the board knows it by its SHA-256 and saves only what is new.
 
-With a `runway`, `set()` also returns how it stands in this window: `{on, runway: {on, state, width, taken, mode}}`. `state` is `roam`, `still` or `hidden`, `width` the free space in px, and `taken` is true while another widget's figure has the place. `LyraWidget.island.onRunway(callback)` reports the same at once and whenever it changes, and returns a function that ends it. A widget can use it to say why there is nothing to see.
+With a `runway`, `set()` also returns how it stands in this window: `{on, runway: {on, state, width, taken, mode, label}}`. `state` is `roam`, `still` or `hidden`, `width` the free space in px, and `taken` is true while another widget's figure has the place. `LyraWidget.island.onRunway(callback)` reports the same at once and whenever it changes, and returns a function that ends it. A widget can use it to say why there is nothing to see.
+
+##### Props and scenes
+
+A scene is something that happens instead of a walk: the figure kicks a ball, follows something that flies past, or writes on the wall behind it. `props` says what the things look like and `scenes` what happens. When one is played is up to the board again: every scene comes up once before any comes up a second time.
+
+```js
+runway: {
+  // size, shapes, poses, clips and so on as above
+  props: {
+    ball: { size: [6, 6], shapes: [{ fill: 'mark' }], poses: { rest: [[0, 0, 6, 0, 6, 6, 0, 6]] } },
+    seven: { size: [8, 12], fill: 'ink2', strokes: [[0, 0, 8, 0, 3, 12], [1, 6, 7, 6]], ms: 900, back: true },
+  },
+  scenes: {
+    fetch: {
+      text: 'With the ball',
+      room: [0, 60],
+      steps: [
+        { play: 'nod', props: { ball: [[30, 0], [34, 14, 300], [44, 0, 300], [70, 0, 900, 360]] } },
+        { go: 40 },
+        { play: 'nod', times: 2 },
+      ],
+    },
+    count: { often: 1, steps: [{ play: 'nod', times: 3, props: { seven: [[2, 28]] } }, { wait: 2000 }] },
+  },
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `props` | Up to 96 things by name, `size` up to 200 by 48 px. Drawn like the figure: `{size, shapes, poses, loop?, back?}` with up to 8 shapes, up to 12 poses with a `rest` among them, and `loop: {poses, ms}` for one that moves by itself on its way (`ms` is once round, 100 to 20000). Or written by hand: `{size, fill, width?, strokes, ms?, back?}` with up to 80 lines of 2 to 40 points that appear one after the other in `ms` (200 to 20000, all at once if left out). `back: true` puts it behind the figure. |
+| `scenes` | Up to 96 by name, `{steps, text?, room?, often?, hours?}`. |
+| `text` | What the card says meanwhile, up to 40 characters. |
+| `room` | `[behind, ahead]`, the px (0 to 400) that have to be free on both sides of the figure as the scene begins. Without them it is not played. |
+| `often` | 1 to 5, 3 if left out: one with 5 comes up five times as often as one with 1. |
+| `hours` | `[from, to]` on the reader's clock, if it only fits then. |
+| `steps` | 1 to 12 steps, one after the other, 60 seconds at most without the walks. `{play, times?, go?}` plays a clip up to 20 times and gets on by `go` px (-200 to 400) meanwhile; `{go}` walks 1 to 400 px ahead; `{wait}` is 50 to 10000 ms; `{turn: true}` turns it round. |
+| `props` in a step | What becomes of up to 4 props as the step begins. A list of places is a way: `[x, y]` where the prop comes up, then `[x, y, ms]` or `[x, y, ms, degrees]` for each place it moves on to (up to 16 in all, x from -400 to 800, y from -48 to 60, 50 to 10000 ms each). One that is there already starts where it is, so all its places have a time. The name of one of its poses changes it, and `null` takes it away. What is left at the end goes with the scene. |
+
+- **Places.** `x` counts in px from the left side the figure had when the scene began, and `y` from the ground up, both for the lower left corner of the prop. When the figure looks to the left all of it is mirrored, except for writing: such a scene always looks to the right.
+- **Ways are soft.** A prop fades in and out, gathers speed and comes to rest by itself, and what comes down to the ground (`y` 0) bounces off it. It is only seen in the free strip of the header, so it never covers a tab or a line.
+- **What ends a scene.** A button, `sleep`, a hidden page, reduced motion or too little room. A pointer that comes closer does not. A button for a scene there is no room for is not on the card.
 
 A call can fail with `bad_line`, `too_large`, `rate_limited` (20 calls in 10 s), `not_allowed` or `offline`. After a widget has read a local file, its lines stay in that tab for the rest of the run and are not saved.
 
 ### HTTP
 
-All of it is Owner-only, with the board's cookie. Every call returns `{bar: {rev, items}}`; an item is `{message_id, conversation_id, title, doc, updated_at}`, and `doc` is `null` for an empty line.
+All of it is Owner-only, with the board's cookie. Every change returns `{bar: {rev, items}}`; an item is `{message_id, conversation_id, title, doc, updated_at}`, and `doc` is `null` for an empty line. A figure is not in `doc`. Next to it the item has `runway: {sha, mode?, label?}`, where `sha` is the SHA-256 of the figure without its `mode` and `label`, as the next call returns it.
 
 | Method | Path | Result |
 | --- | --- | --- |
 | POST | `/api/v1/atrium/bar/{mid}` | Turns the widget on. An optional `doc` is saved with it. |
-| PUT | `/api/v1/atrium/bar/{mid}` | `{doc}` replaces the line, and `{doc: null}` empties it. It never turns a widget on. |
+| PUT | `/api/v1/atrium/bar/{mid}` | `{doc}` replaces the line, and `{doc: null}` empties it. It never turns a widget on. For the figure that is there already, `doc.runway` may be `{sha, mode?, label?}` instead of all of it. |
+| GET | `/api/v1/atrium/bar/{mid}/runway?v={sha}` | The figure. With its current `sha` in `v` the browser may keep the answer for good (`immutable`), otherwise not at all. |
 | DELETE | `/api/v1/atrium/bar/{mid}` | Turns the widget off and deletes its line. |
 | PUT | `/api/v1/atrium/bar/order` | `{message_ids}` lists every shown widget. The first is next to the apps and gives way last. The board has no control for this yet. |
 
@@ -875,11 +919,13 @@ All of it is Owner-only, with the board's cookie. Every call returns `{bar: {rev
 | `403 owner_only` | Only the Owner has a header bar. |
 | `403 guest_widget` | A Guest wrote this widget's code. |
 | `404 no_widget` | There is no such widget, its message was cancelled, or the Owner cannot read it. |
+| `404 no_runway` | The widget is not on, or its line has no figure. |
 | `409 widget_ended` | The widget has ended. |
 | `409 bar_full` | Four widgets are on already. |
 | `409 bar_off` | The widget is not on, so there is no line to replace. |
+| `409 runway_unknown` | The `sha` is not that of the stored figure: send all of it. |
 | `409 stale_bar` | `message_ids` is not the current list. |
-| `413 too_large` | The line is over 4 KB, or its `runway` over 12 KB. |
+| `413 too_large` | The line is over 4 KB, or its `runway` over 128 KB. |
 | `422 bad_line`, `422 bad_atrium_bar` | The line or the request is malformed. |
 | `429 rate_limited` | More than 240 changes in a minute, with `retry_after`. |
 

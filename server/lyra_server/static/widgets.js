@@ -37,7 +37,7 @@
   const BUNDLE_KEEP = { count: 32, bytes: 8 * 1024 * 1024, waitMs: 250 };
   // Task #454: what widgets save in this browser. One JSON map per viewer and widget; the total is over all of them.
   const STORE_PREFIX = 'lyra:wstore:v1:';
-  const ISLAND_MAX = { json: 18432, calls: 20, callsMs: 10000, waitMs: 10000 };
+  const ISLAND_MAX = { json: 147456, calls: 20, callsMs: 10000, waitMs: 10000 };
   const STORE_MAX = { keyLength: 64, keys: 64, bytes: 64 * 1024, total: 1024 * 1024, calls: 300, callsMs: 10000 };
   const STORE_RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
   const FRAME_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; " +
@@ -896,7 +896,7 @@
       audio: !!(FEAT && FEAT.audio), media: !!(FEAT && FEAT.media),
       files: !!(FEAT && FEAT.files), hdf5: !!(FEAT && FEAT.files && FEAT.hdf5), records: !!(FEAT && FEAT.records),
       open: !!(FEAT && FEAT.open), openTask: !!(FEAT && FEAT.open), storage: !!(FEAT && FEAT.storage),
-      island: !!(FEAT && FEAT.island), islandMeter: !!(FEAT && FEAT.island), stackedHeaderLine: !!(FEAT && FEAT.island), headerRunway: !!(FEAT && FEAT.island), watch: !!(FEAT && FEAT.watch),
+      island: !!(FEAT && FEAT.island), islandMeter: !!(FEAT && FEAT.island), stackedHeaderLine: !!(FEAT && FEAT.island), headerRunway: FEAT && FEAT.island ? 2 : false, watch: !!(FEAT && FEAT.watch),
     });
     const send = (msg) => { if (port) apply(post, port, [msg]); };
     const onCancelledRelease = (ev) => {
@@ -1855,7 +1855,7 @@
             : promReject({ code: 'bad_line', message: 'A header line is an object that JSON can hold.' });
         },
         clear() { return callMedia('lw:island', { json: null }); },
-        // Task #514: how the widget's runway stands in this window: { on, state, width, taken, mode }. Known once set() has
+        // Task #514: how the widget's runway stands in this window: { on, state, width, taken, mode, label }. Known once set() has
         // given one, and told again whenever it changes.
         onRunway(cb) {
           if (typeof cb !== 'function') return () => {};
@@ -6330,7 +6330,7 @@
       if (++W.islandCalls.n > ISLAND_MAX.calls) return fail('rate_limited', 'Too many header updates. Wait a few seconds.');
       const json = m.json === null ? null : m.json;
       if (json !== null && typeof json !== 'string') return fail('bad_line', 'A header line is an object that JSON can hold.');
-      if (json && json.length > ISLAND_MAX.json) return fail('too_large', 'A header line holds up to 4 KB, and 12 KB more for a runway.');
+      if (json && json.length > ISLAND_MAX.json) return fail('too_large', 'A header line holds up to 4 KB, and 128 KB more for a runway.');
       // What a widget reads from local files ends with that run, as with storage: such a line stays in this tab.
       const files = filesMod && filesMod.getBarState(W);
       let timer = setTimeout(() => { timer = null; fail('offline', 'Lyra could not load the header bar.'); }, ISLAND_MAX.waitMs);

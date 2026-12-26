@@ -22,6 +22,7 @@ from .attachments import (
   shell_attachment_limits, shell_upload_limit, thumbnail_filename,
 )
 from .accounts import COOKIE_NAME
+from .atrium_bar import RUNWAY_BODY_BYTES
 from .config import is_loopback
 from .events import ApiError
 from .widgets import HTML_LIMIT
@@ -2585,12 +2586,29 @@ def h_atrium_bar_order(ctx):
 
 @route('POST', r'/api/v1/atrium/bar/(\d{1,19})', ADMIN_API)
 def h_atrium_bar_on(ctx, mid):
-  return ctx.app.atrium_bar_on(ctx.principal, int(mid), ctx.body(unique_fields=True))
+  return ctx.app.atrium_bar_on(ctx.principal, int(mid), ctx.body(RUNWAY_BODY_BYTES, unique_fields=True))
 
 
 @route('PUT', r'/api/v1/atrium/bar/(\d{1,19})', ADMIN_API)
 def h_atrium_bar_refresh(ctx, mid):
-  return ctx.app.atrium_bar_refresh(ctx.principal, int(mid), ctx.body(unique_fields=True))
+  return ctx.app.atrium_bar_refresh(ctx.principal, int(mid), ctx.body(RUNWAY_BODY_BYTES, unique_fields=True))
+
+
+@route('GET', r'/api/v1/atrium/bar/(\d{1,19})/runway', ADMIN_API)
+def h_atrium_bar_runway(ctx, mid):
+  q = ctx.query(keep_blank_values=True)
+  if set(q) - {'v'}:
+    raise ApiError(422, 'bad_atrium_bar', 'only the v query parameter is allowed')
+  pack, sha = ctx.app.atrium_bar_runway(ctx.principal, int(mid))
+  raw = pack.encode('utf-8')
+  # Only the cookie decides here, a token is refused before this. Chrome 160 never uses an answer again that varies by Authorization.
+  ctx.h._headers(
+    200, 'application/json; charset=utf-8', len(raw),
+    extra={'Vary': 'Cookie'},
+    cache='private, max-age=31536000, immutable' if q.get('v') == sha else 'private, no-store',
+    csp="default-src 'none'",
+  )
+  ctx.h.wfile.write(raw)
 
 
 @route('DELETE', r'/api/v1/atrium/bar/(\d{1,19})', ADMIN_API)

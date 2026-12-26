@@ -101,7 +101,7 @@ class RuleTests(unittest.TestCase):
     engine = JSC if os.path.exists(JSC) else shutil.which('node')
     if not engine:
       self.skipTest('needs Node or the engine that macOS has')
-    source = (TESTS.parent / 'lyra_server' / 'static' / 'atrium.js').read_text(encoding='utf-8')
+    source = '\n'.join((TESTS.parent / 'lyra_server/static' / f).read_text(encoding='utf-8') for f in ('atrium.js', 'atrium-runway.js'))
     with tempfile.TemporaryDirectory() as tmp:
       path = Path(tmp) / 'rules.js'
       path.write_text(f"""{source}
