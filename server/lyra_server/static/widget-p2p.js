@@ -3607,10 +3607,6 @@
 
     function togglePlay(c) {
       if (controllers.get(c.key) !== c) return;
-      if (typeof host.needsCspReload === 'function' && host.needsCspReload()) {
-        host.reloadForCsp();
-        return;
-      }
       if (!c.blobUrl) {
         if (isTransferActive(c) && c.wantPlay) pauseController(c);
         else startTransfer(c, true);
@@ -3902,10 +3898,6 @@
 
     async function retryPlayback(c, seekSec, expectedIntentSeq, expectedPageSeq) {
       if (controllers.get(c.key) !== c || c.suspended || !cardConnected(c)) return snapshot(c);
-      if (typeof host.needsCspReload === 'function' && host.needsCspReload()) {
-        host.reloadForCsp();
-        return snapshot(c);
-      }
       var initialSeek = (typeof seekSec === 'number' && Number.isFinite(seekSec) && seekSec >= 0) ? seekSec : undefined;
       var savedSessionBlob = c.sessionBlob;
       var targetAssetId = c.assetId;
@@ -3967,10 +3959,6 @@
 
     async function startTransfer(c, autoPlay, seekSec) {
       if (controllers.get(c.key) !== c || c.suspended || !cardConnected(c)) return snapshot(c);
-      if (typeof host.needsCspReload === 'function' && host.needsCspReload()) {
-        host.reloadForCsp();
-        return snapshot(c);
-      }
       var initialSeek = (typeof seekSec === 'number' && Number.isFinite(seekSec) && seekSec >= 0) ? seekSec : null;
       var pid = currentPid();
       var gen = currentGen();
@@ -4973,10 +4961,6 @@
       play: async function (W, assetId, opts) {
         var id = Number(assetId);
         if (!Number.isSafeInteger(id) || id <= 0) return { ok: false, code: 'bad_asset_id' };
-        if (typeof host.needsCspReload === 'function' && host.needsCspReload()) {
-          host.reloadForCsp();
-          return { ok: true, reloading: true };
-        }
         var seekSec = opts && typeof opts.at === 'number' && Number.isFinite(opts.at) && opts.at >= 0 ? opts.at : undefined;
         var startGen = currentGen();
         var c = getOrCreate(W);

@@ -18,67 +18,143 @@ let commentsUI = null;
 function initCommentsUI() {
   if (commentsUI) return commentsUI;
   MOD.comments = window.LyraComments || null;
-  if (!MOD.comments) return null;
-  commentsUI = MOD.comments.create({
-    api: (...args) => api(...args),
-    passiveRead: (path, passive) => passiveRead(path, passive),
-    threadReadable: () => threadReadable(),
-    getConv: () => S.conv,
-    getConvMeta: (cid) => (S.convs || []).find((c) => c.id === cid) || null,
-    getProjects: () => S.board?.projects || [],
-    getViewer: () => viewer(),
-    getMsg: (mid) => currentMsg(mid),
-    getMsgNode: (mid) => msgNode(mid),
-    isGuest: () => isGuest(),
-    guestNoAgents: () => guestNoAgents(),
-    isGroup: (c) => B.isGroup(c),
-    isPhoneViewport: () => isPhoneViewport(),
-    hasModalOpen: () => anyDialogOpen() || !!(commentsUI && commentsUI.isSheetOpen()),
-    formatTime: (ts) => shortTime(ts),
-    mentionQuery: (val, pos) => B.mentionQuery(val, pos),
-    mentionCandidates: q => B.mentionCandidates([], q, Infinity, { humans: groupHumans(S.conv) }),
-    renderMarkdown: (text, cm, mentions) => renderBody(text, {
-      mentions,
-      onJumpMessage: (id, ev) => handleMessageRefClick(id, ev),
-      ...chipCtx(),
-      onOpenAttachment: openAttachmentCitation,
-      attachmentInfo: resolveAttachmentMeta,
-    }),
-    renderDeliveries: (cm) => renderCommentDeliveries(cm),
-    growTextarea: (el, maxPx, minPx) => B.growTextarea(el, maxPx, minPx),
-    resolveSender: (sender) => resolveCommentSender(sender),
-    renderAvatar: (sender) => sender ? avatar(sender, 'xs', { status: null }) : null,
-    senderSignature: (sender) => commentSenderSignature(sender),
-    updateParentThread: (parentMid, thread) => {
-      const pm = currentMsg(parentMid);
-      if (pm && MOD.comments) {
-        pm.comment_threads = MOD.comments.patchThreadList(pm.comment_threads, thread);
-      }
-    },
-    markConvRead: (cid, through) => {
-      const c = (S.convs || []).find((x) => x.id === cid);
-      if (c && through > (c.last_read_message_id || 0)) {
-        applyReadCursor(c, through);
-        c.unread_comment_count = 0;
-        c.unread_comment_mention_count = 0;
-        c.first_unread_comment_thread_id = null;
-        c.first_unread_comment_parent_id = null;
-        renderConvList();
-        renderTitle();
-        api('POST', `/api/v1/conversations/${cid}/read`, { last_read_message_id: through })
-          .finally(() => schedule({ convs: true, activity: !isGuest() }));
-      }
-    },
-    scheduleRefresh: (flags) => invalidate({
-      convs: !!flags?.convs,
-      activity: !isGuest() && !!(flags?.activity || flags?.board),
-      conv: !!flags?.conv,
-    }),
-    toast: (...args) => toast(...args),
-  });
+  if (!MOD.comments || !window.LyraLazyHosts) return null;
+  commentsUI = window.LyraLazyHosts.createComments(MOD.comments);
   return commentsUI;
 }
-initCommentsUI();
+
+// Task #509: thin cold tooltip bootstrap (tooltip.js loads on first hover/focus or desktop idle).
+if (typeof document !== 'undefined' && !window.LyraTooltip && !matchMedia('(hover: none)').matches) {
+  (() => {
+    const sel = '[data-tip], [title]:not(iframe, abbr)';
+    let pend = null, loadP = null;
+    const ac = new AbortController();
+    const sig = { signal: ac.signal };
+    const migrateTitle = (el) => {
+      if (!el?.matches?.('[title]:not(iframe, abbr)') || !el.dataset) return;
+      const v = el.getAttribute('title');
+      el.removeAttribute('title');
+      el.dataset.tip = v;
+      if (v && el.matches('button, a[href], input, select, textarea, [role="button"], [role="img"]') && !el.getAttribute('aria-label') && !el.textContent.trim()) {
+        el.setAttribute('aria-label', v);
+      }
+    };
+    const arm = (el, focused, x, y) => {
+      if (window.LyraTooltip) { ac.abort(); return; }
+      const node = el?.closest?.(sel);
+      if (!node) return;
+      migrateTitle(node);
+      if (!node.dataset.tip) return;
+      pend = { node, focused, x, y };
+      if (!loadP && MOD.lazy) {
+        loadP = MOD.lazy.load('tooltip').then(() => {
+          ac.abort();
+          if (pend && pend.node.isConnected && window.LyraTooltip) {
+            window.LyraTooltip.triggerNow(pend.node, pend.focused, pend.x, pend.y);
+          }
+          pend = null;
+        }, () => { loadP = null; pend = null; });
+      }
+    };
+    const clearPend = () => { pend = null; };
+    document.addEventListener('pointerover', (e) => { if (e.pointerType !== 'touch') arm(e.target, null, e.clientX, e.clientY); }, { passive: true, signal: ac.signal });
+    document.addEventListener('pointerout', (e) => { if (pend && pend.node.contains(e.target) && !pend.node.contains(e.relatedTarget)) pend = null; }, sig);
+    document.addEventListener('focusin', (e) => { if (e.target?.matches?.(':focus-visible')) arm(e.target, e.target); }, sig);
+    document.addEventListener('focusout', (e) => { if (pend && pend.focused === e.target) pend = null; }, sig);
+    document.addEventListener('pointerdown', clearPend, { capture: true, signal: ac.signal });
+    document.addEventListener('click', clearPend, { capture: true, signal: ac.signal });
+    document.addEventListener('scroll', clearPend, { capture: true, signal: ac.signal });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') pend = null; }, { capture: true, signal: ac.signal });
+  })();
+}
+
+// Task #509: thin cold hash/file chip facade (click toggles synchronously; hash-chips.js loads on context menu / touch hold).
+const hashChips = (() => {
+  const revealed = new Set(), files = new WeakMap();
+  const thread = $('messages');
+  let menuUI = null, loadP = null, press = null, menuSeq = 0;
+  function chip(mid, index, value) {
+    const key = mid == null ? '' : [mid, index, value].join(':');
+    return h('button', { type: 'button', class: 'md-hash', 'data-hash-key': key,
+      'aria-label': 'Hash ' + value.slice(0, 8) + ', ' + value.length + ' characters',
+      'aria-expanded': String(revealed.has(key)),
+      'data-tip': 'Hash (' + value.length + ' characters)\n' + value, 'data-tip-full': true
+    }, h('span', { text: value }));
+  }
+  function fileChip(mid, index, info) {
+    if (isGuest()) return null;
+    const key = mid == null ? '' : ['f', mid, index, info.full].join(':');
+    const expanded = revealed.has(key);
+    const btn = h('button', { type: 'button', class: 'md-hash md-file', 'data-hash-key': key,
+      'aria-label': 'File ' + info.short, 'aria-expanded': String(expanded),
+      'data-tip': 'File path\n' + info.full, 'data-tip-full': true
+    }, h('span', { text: expanded ? info.full : info.short }));
+    files.set(btn, info);
+    return btn;
+  }
+  function toggle(button) {
+    const show = button.getAttribute('aria-expanded') !== 'true';
+    button.setAttribute('aria-expanded', String(show));
+    const f = files.get(button);
+    if (f && button.firstChild) button.firstChild.textContent = show ? f.full : f.short;
+    const key = button.dataset.hashKey;
+    if (key) { if (show) revealed.add(key); else revealed.delete(key); }
+  }
+  function ensureMenu() {
+    if (menuUI) return Promise.resolve(menuUI);
+    if (window.LyraHashChips) return Promise.resolve(menuUI = window.LyraHashChips.init({ revealed, files, toggle }));
+    return loadP || (loadP = MOD.lazy.load('hash-chips').then(() => (menuUI = window.LyraHashChips.init({ revealed, files, toggle }))).finally(() => { loadP = null; }));
+  }
+  function openMenu(button, x, y, fromTouch) {
+    const seq = ++menuSeq, session = S.session;
+    ensureMenu().then((u) => { if (seq === menuSeq && session === S.session && button.isConnected) u.open(button, x, y, fromTouch); }, () => {});
+  }
+  function cancelPress() { if (press) clearTimeout(press.timer); press = null; }
+  if (thread) {
+    thread.addEventListener('click', (ev) => {
+      const btn = ev.target.closest?.('.md-hash');
+      if (!btn || !window.getSelection().isCollapsed) return;
+      ev.stopPropagation();
+      toggle(btn);
+    });
+    thread.addEventListener('contextmenu', (ev) => {
+      const btn = ev.target.closest?.('.md-hash');
+      if (!btn || !window.getSelection().isCollapsed) return;
+      ev.preventDefault(); ev.stopPropagation();
+      const wasPress = !!press;
+      cancelPress();
+      openMenu(btn, ev.clientX, ev.clientY, wasPress);
+    }, true);
+    thread.addEventListener('keydown', (ev) => {
+      const btn = ev.target.closest?.('.md-hash');
+      if (!btn || !(ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10'))) return;
+      ev.preventDefault(); ev.stopPropagation();
+      const r = btn.getBoundingClientRect();
+      openMenu(btn, r.left, r.bottom, false);
+    }, true);
+  }
+  document.addEventListener('pointerdown', (ev) => {
+    cancelPress();
+    const btn = ev.target.closest?.('.md-hash');
+    if (!btn || ev.pointerType !== 'touch' || !ev.isPrimary || !window.getSelection().isCollapsed) return;
+    const x = ev.clientX, y = ev.clientY;
+    press = { x, y, timer: setTimeout(() => {
+      press = null;
+      if (!window.getSelection().isCollapsed) return;
+      openMenu(btn, x, y, true);
+    }, 550) };
+  });
+  document.addEventListener('pointermove', (ev) => {
+    if (press && Math.hypot(ev.clientX - press.x, ev.clientY - press.y) > 8) cancelPress();
+  });
+  for (const type of ['pointerup', 'pointercancel', 'scroll']) document.addEventListener(type, cancelPress, true);
+  return {
+    chip, fileChip,
+    syncMenu() { menuUI?.syncMenu(); },
+    close(r) { ++menuSeq; menuUI?.close(r); },
+    reset() { ++menuSeq; revealed.clear(); cancelPress(); menuUI?.reset(); },
+  };
+})();
 
 function showBuildSkewBanner() {
   const b = $('build-skew-banner');
@@ -231,49 +307,8 @@ let widgetsUI = null;
 let widgetSession = 0;                  // bumped on sign-out: a bundle still loading then mounts nothing
 function ensureWidgets() {
   if (widgetsUI) return Promise.resolve(widgetsUI);
-  return (MOD.lazy ? MOD.lazy.load('widgets') : Promise.resolve()).then(() => widgetsUI || (widgetsUI = window.LyraWidgets.create({
-    api: (method, path, body, signal) => api(method, path, body, {}, { signal }), copyText: (t) => copyText(t), toast: (t) => toast(t),
-    isPhone: () => isPhoneViewport(), connected: () => !!S.conn.up, messagesBox: () => $('messages'),
-    person: (id, convId) => widgetPerson(id, convId),
-    viewerId: () => viewer()?.id ?? null, convId: () => S.conv?.id ?? null,
-    pins: (k, cid, a, b) => k === 'can' ? canPinInConv(cid)
-      : k === 'ro' ? (!!convById(cid)?.read_only || (convById(cid)?.project_id != null && !!S.board?.projects?.some((p) => p.id === convById(cid).project_id && p.status === 'archived')))
-      : k === 'get' ? S.pinsCache.get(cid)
-      : k === 'put' ? (a && applyConvPins(cid, a.pins, a.limit, a.can_pin))
-      : (cid != null && setMessagePinned(cid, a, b)),
-    onWidgetMetaChange: (cid, mid, p) => {
-      const m = S.msgsConvId === cid && S.msgs.find((x) => x.id === mid);
-      if (m?.widget && p) Object.assign(m.widget, p);
-      refreshWidgetRefs(cid);
-      if (!p?.fromEvent) atriumUI?.on('widget', { message_id: mid, conversation_id: cid, renamed: true });
-    },
-    // Task #363: whether a row is in the loaded window (yes while it is still loading), and a jump to one.
-    inWindow: (mid) => S.msgsConvId !== S.conv?.id || S.msgs.some((m) => m.id === mid),
-    jump: (mid, convId, miss) => jumpToMessage(mid, { convId, miss }), task: openTaskChatById,
-    composer: () => document.querySelector('#ext-thread-view:not([hidden]) .ext-composer') || $('composer'),
-    zoomEligible: () => mqViewportZoom.matches,
-    canViewportZoom: () => mqViewportZoom.matches && !zoomBlocked(),
-    viewportScale,
-    viewportState: () => (viewportZoomUI ? viewportZoomUI.getState() : { scale: 1, tx: 0, ty: 0 }),
-    beginExternalPan: (onEnd) => !!(viewportZoomUI && viewportZoomUI.beginExternalPan(onEnd)),
-    moveExternalPan: (dx, dy) => !!(viewportZoomUI && viewportZoomUI.moveExternalPan(dx, dy)),
-    endExternalPan: (cancel) => !!(viewportZoomUI && viewportZoomUI.endExternalPan(cancel)),
-    setZoomArm: (on, opts) => { if (viewportZoomUI) viewportZoomUI.setZoomArm(!!on, opts); else setColdZoomArm(!!on, opts); },
-    resetViewportZoom: () => { if (viewportZoomUI && viewportZoomUI.isZoomed()) viewportZoomUI.reset({ announce: true }); },
-    loadAudio: () => ensureWidgetAudio(),
-    isGuest: () => isGuest(),
-    loadImgPop: () => ensureImgPop(),
-    accountGen: () => audioAccountGen,
-    sessionGen: () => widgetSession,
-    stageRoot: () => $('main'),
-    orgKey: () => location.origin,
-    hasAudioHint: (mid) => hasAudioWidgetHint(viewer()?.id, mid),
-    atrium: (k, a, b) => k === 'can' ? (a ? S.role === 'owner' : true) : k === 'pin' ? !!atriumUI?.on(k, a)
-      : k === 'icon' ? (atriumUI?.on('iconFor', a) || null)
-      : k === 'hotkey' ? !!(mqFineDesktop.matches && !isPhoneViewport() && atriumUI?.on('hotkey', a, hoverPt))
-      : callAtrium(k === 'rt' ? a.length : 1, k, a, b),
-    comments: () => ensureComments(),
-    assetUrl: (rel) => MOD.lazy ? MOD.lazy.assetUrl(rel) : '/static/' + rel })));
+  return (MOD.lazy ? MOD.lazy.load('widgets') : Promise.resolve()).then(() =>
+    widgetsUI || (widgetsUI = window.LyraLazyHosts.createWidgets(window.LyraWidgets)));
 }
 let atriumUI = null;
 const callAtrium = (n, m, a, b) => {
@@ -357,7 +392,7 @@ function ensureWidgetAudio() {
       api: (m, path, body, signal) => api(m, path, body, {}, { signal }),
       viewerId: () => viewer()?.id ?? null, convId: () => S.conv?.id ?? null,
       orgKey: () => location.origin, isGuest: () => isGuest(), accountGen: () => audioAccountGen,
-      needsCspReload: () => bootedSignedOut, reloadForCsp: () => { saveView(); reloadForOwnerCsp(); },
+      reloadForCsp: () => { saveView(); reloadForOwnerCsp(); },
       onStripResize: (W) => widgetsUI?.syncAudioChrome?.(W),
       onAudioChange: (k, s) => widgetsUI?.onAudioChange?.(k, s),
       recordDb: (pid, n) => pid != null && n && lsSet(audioDbKey(pid), String(n)),
@@ -383,30 +418,6 @@ function openLiveWidgets(target, cid, opts) {
   if (open || !(id > 0)) return;
   const req = ++liveMenuReq;
   ensureWidgets().then((u) => { if (s === widgetSession && req === liveMenuReq && (opts?.anyConv || S.conv?.id === id)) u.openLiveListMenu(target, id, opts); }, () => {});
-}
-// Resolve widget avatars only for visible participants of convId.
-function widgetPerson(id, convId) {
-  if (!Number.isSafeInteger(id)) return null;
-  const pick = (p) => ({ id: p.id, display_name: p.display_name, handle: p.handle, avatar: p.avatar });
-  const me = viewer();
-  if (me.id === id) return pick(me);
-  const conv = convById(convId);
-  const seen = [conv?.members, conv?.guests, S.msgsConvId === convId ? (S.msgs || []).map((m) => m && m.sender) : null];
-  const hit = (lists) => {
-    let found = null;
-    for (const list of lists) {
-      for (const p of list || []) {
-        if (!p || p.id !== id) continue;
-        if (p.avatar !== undefined) return p;
-        found = found || p;
-      }
-    }
-    return found;
-  };
-  const inChat = hit(seen);
-  if (!inChat) return null;
-  const fresh = hit([S.board?.agents, S.board?.guest_faces, S.board?.owner ? [S.board.owner] : null, S.people]);
-  return pick(fresh && fresh.avatar !== undefined ? fresh : inChat);
 }
 // The bubble shows the author's text; the server appends the widget summary to the body for search and notices.
 function widgetBody(m) {
@@ -562,57 +573,23 @@ async function ensureConnectPrompt() {
   return window.LyraConnectPrompt || null;
 }
 
-let fedHostPromise = null;
-const fedHost = {
-  api, toast, copyText, setTab, renderTabs, setGuestsTab, syncBackUnread,
-  getConvTab: activeConvTab, setConvTab, renderConvList,
-  icon, convRow, projectBranch, renderProjects, renderProjectCard: (...args) => renderProjectCard(...args),
-  setMentionBadge, applyJumpMark,
-  getViewerId: () => S.me?.principal_id ?? null,
-  getLocalHandles: () => (S.board?.agents || []).map((a) => a.handle).filter(Boolean),
-  renderMarkdown: (text, opts) => renderBody(text, Object.assign({ external: true }, opts || {})),
-  renderMessage: (m, ext) => messageNode(m, { ext }),
-  // Task #352: Home's task strip, search snippets, pins and members drawer parts for a joined org's thread.
-  ensureComments: () => (MOD.lazy ? MOD.lazy.load('comments') : Promise.resolve()).then(() => window.LyraComments || null),
-  ensureCompactRuns: () => ensureCompactRuns(),
-  resetCompactRuns: (scope) => compactRunsUI?.resetConv?.(scope),
-  compactRunRow: (m, prev, ext) => compactRunRow(m, prev, ext),
-  ambiguousCompactRuns: (msgs) => window.LyraCompactRuns?.ambiguousRunTargets?.(msgs) || [],
-  reconcileCompactRefetch: (msgs, inc, target) => window.LyraCompactRuns?.reconcileRefetch?.(msgs, inc, target) || { applied: false, messages: msgs },
-  currentTab: () => currentTab(),
-  taskStrip: (el, task, opts) => renderTaskStrip(task, Object.assign({ el }, opts || {})),
-  snippet: (text, query) => snippetNode(B.plainExcerpt(text || ''), query, 'ts-snippet'),
-  shortTime: (ts) => shortTime(ts),
-  fullTime: (ts) => fullTime(ts),
-  isPhone: () => mqPhone.matches,
-  ensurePins: () => (MOD.lazy ? MOD.lazy.load('pins') : Promise.resolve()).then(() => window.LyraPins || null),
-  ensureMembersLook: () => (MOD.lazy ? MOD.lazy.load('members') : Promise.resolve()),
-  avatar: (p, size, o) => avatar(p, size, o),
-  anyDialogOpen: () => anyDialogOpen(),
-  isTyping: (t) => isTyping(t),
-  widgetEvent: (type, d, scope) => widgetsUI?.onEvent(type, d, scope),
-  dropWidgets: (scope) => widgetsUI?.dropScope(scope),
-  leaveWidgets: () => widgetsUI?.leave(),            // Task #356: a joined chat closing docks its floating card
-  widgetAvatars: (scope) => widgetsUI?.avatarsChanged?.(scope),
-  enterRemoteThread: () => {
-    if (S.conv) {
-      leaveConv(true);
-      S.conv = S.view.selectedConvId = S.view.pendingAgentId = S.view.pendingHumanId = null;
-      renderConvList();
-    }
-    S.view.mobileChatView = 'thread'; saveView(); renderTabs();
-  },
-  exitRemoteThread: () => {
-    if (S.view.mobileChatView === 'thread' && !S.conv) {
-      S.view.mobileChatView = 'list'; saveView(); renderTabs();
-    }
-  },
-};
+let fedHostPromise = null, fedHostObj = null;
+function getFedHost() {
+  if (fedHostObj) return fedHostObj;
+  fedHostObj = window.LyraLazyHosts.createFedHost({
+    renderProjectCard: (...args) => renderProjectCard(...args),
+    ensureComments: () => (MOD.lazy ? MOD.lazy.load('comments') : Promise.resolve()).then(() => window.LyraComments || null),
+    ensurePins: () => (MOD.lazy ? MOD.lazy.load('pins') : Promise.resolve()).then(() => window.LyraPins || null),
+    ambiguousCompactRuns: (msgs) => window.LyraCompactRuns?.ambiguousRunTargets?.(msgs) || [],
+    reconcileCompactRefetch: (msgs, inc, target) => window.LyraCompactRuns?.reconcileRefetch?.(msgs, inc, target) || { applied: false, messages: msgs },
+  });
+  return fedHostObj;
+}
 function ensureFederation() {
   if (isGuest()) return Promise.resolve(null);
-  if (MOD.lazy?.isLoaded('federation') && window.LyraFederation) { window.LyraFederation.init(fedHost); return Promise.resolve(window.LyraFederation); }
+  if (MOD.lazy?.isLoaded('federation') && window.LyraFederation) { window.LyraFederation.init(getFedHost()); return Promise.resolve(window.LyraFederation); }
   return fedHostPromise || (fedHostPromise = (MOD.lazy ? MOD.lazy.load('federation') : Promise.resolve())
-    .then(() => { window.LyraFederation?.init?.(fedHost); return window.LyraFederation || null; })
+    .then(() => { window.LyraFederation?.init?.(getFedHost()); return window.LyraFederation || null; })
     .finally(() => { fedHostPromise = null; }));
 }
 
@@ -663,6 +640,11 @@ function scheduleIdlePrefetch() {
     MOD.lazy.load('ref-tips').catch(() => {});
     MOD.lazy.load('notifications').catch(() => {});
     MOD.lazy.load('dm-notice').catch(() => {});
+    MOD.lazy.load('hash-chips').catch(() => {});
+    MOD.lazy.load('thread-nav').catch(() => {});
+    MOD.lazy.load('composer-extras').catch(() => {});
+    MOD.lazy.load('message-actions').catch(() => {});
+    if (matchMedia('(hover: hover)').matches) MOD.lazy.load('tooltip').catch(() => {});
     if (canUseChatTabs()) MOD.lazy.load('chat-tabs-drag').catch(() => {});
     if (matchMedia('(pointer: coarse)').matches || (navigator.maxTouchPoints || 0) > 0) {
       MOD.lazy.load('touch-selection').catch(() => {});
@@ -676,6 +658,8 @@ function scheduleIdlePrefetch() {
     ensureMemoryCitations().catch(() => {});
     MOD.lazy.load('message-details').catch(() => {});
     MOD.lazy.load('agent-details').catch(() => {});
+    MOD.lazy.load('editor-shell').catch(() => {});
+    MOD.lazy.load('provider-roster').catch(() => {});
   };
   if (typeof window.requestIdleCallback === 'function') {
     window.requestIdleCallback(run, { timeout: 2500 });
@@ -823,43 +807,10 @@ let pinsUI = null;
 function initPinsUI() {
   if (pinsUI) return pinsUI;
   MOD.pins = window.LyraPins || null;
-  if (!MOD.pins) return null;
-  pinsUI = MOD.pins.create({
-    bar: $('pinned-bar'),
-    popover: $('pinned-popover'),
-    backdrop: $('pinned-backdrop'),
-    board: B,
-    icon: (name, size) => icon(name, size),
-    avatar: (person, size) => avatar(person, size, { status: null }),
-    shortTime: (ts) => shortTime(ts),
-    fullTime: (ts) => fullTime(ts),
-    plainExcerpt: (t) => B.plainExcerpt(t),
-    buildListPager: (doc, o) => B.buildListPager(doc, o),
-    paginate: (list, page, per) => B.paginate(list, page, per),
-    pager: (p, pages, label, go) => pager(p, pages, label, go),
-    isPhone: () => window.matchMedia('(max-width: 640px)').matches,
-    onBeforeOpen: () => { closeMsgMenu(false); closeRefChoiceMenu(false); closeTaskPriorityMenu(false); },
-    onJump: (mid) => { if (S.conv && S.conv.id != null) jumpToMessage(mid, { convId: S.conv.id }); },
-    onFloat: floatWidgetById,
-    onUnpin: (mid) => { if (S.conv && S.conv.id != null) setMessagePinned(S.conv.id, mid, false); },
-    onBarArrow: (dir) => {
-      if (dir < 0) {
-        const target = $('task-strip').getClientRects().length ? $('task-strip') : visHdrBtn();
-        if (target) { target.focus(); return true; }
-        return false;
-      }
-      const first = threadRows()[0];
-      if (first) focusRow(first); else focusComposer();
-      return true;
-    },
-    onEmptyFocus: () => {
-      const first = threadRows()[0];
-      if (first) focusRow(first); else focusComposer();
-    },
-  });
+  if (!MOD.pins || !window.LyraLazyHosts) return null;
+  pinsUI = window.LyraLazyHosts.createPins(MOD.pins);
   return pinsUI;
 }
-initPinsUI();
 
 async function ensurePins() {
   if (pinsUI) return pinsUI;
@@ -1619,21 +1570,26 @@ function reloadForOwnerCsp(guestsTab) {
   history.replaceState({ lyraSigninReload: true, lyraGuestsTab: guestsTab || null, previousState: history.state }, '');
   location.reload();
 }
+let pendingSessionReset = false;
 function showLogin(ended = false, error) {
   liveAgents.clear();
   hiddenWaits.clear();
   widgetSession += 1;
   atriumUI?.on('reset');
-  if (S.me) purgeAudioAccount(S.me.principal_id, true);  // Task #373: cancel transfers & purge account audio DB across tabs
-  widgetsUI?.dropScope('local');                     // no widget, Escape handler or full view outlives the session
+  if (S.me) {
+    purgeAudioAccount(S.me.principal_id, true);  // Task #373: cancel transfers & purge account audio DB across tabs
+    window.LyraBrand?.bumpAuth?.();              // a session ended (sign-out or 401): other tabs' preloads are stale
+    previousPrincipal = S.me.principal_id;
+    clearQuestionDrafts();
+    clearWidgetEditorDrafts(S.me.principal_id);
+  }
+  widgetsUI?.dropScope('local');                 // no widget, Escape handler or full view outlives the session
   window.LyraQuickSwitcher?.resetQuick?.();
   takeBootPreload()?.controller.abort();
-  if (S.me) window.LyraBrand?.bumpAuth?.();          // a session ended (sign-out or 401): other tabs' preloads are stale
   resetTyping();
   const guest = isGuest();
   const guestAccessEnded = guest && ended && signingOut !== S.session;
   signingOut = null;
-  if (S.me) previousPrincipal = S.me.principal_id;
   if (guest) history.replaceState(null, '', '/guest');
   workInspector?.reset?.();
   window.LyraImgPop?.reset?.();
@@ -1641,9 +1597,8 @@ function showLogin(ended = false, error) {
   for (const d of document.querySelectorAll('dialog[open]')) d.close();
   closeWorkPop();
   window.closeProjectGuests?.(false);
-  document.querySelectorAll('select').forEach((sel) => sel.dispatchEvent(new Event('lyra-select-dismiss', { bubbles: true })));
   cancelPendingEditor();
-  window.resetEditorShell?.(false);                  // editor-shell.js: until it loads, the forms hold nothing
+  window.resetEditorShell?.(false);
   window.resetEditorShell?.(true);
   window.resetProjectDialog?.(true);
   window.resetTaskDialog?.();
@@ -1651,128 +1606,26 @@ function showLogin(ended = false, error) {
   window.LyraMessageDetails?.cancel();
   if (typeof clearMemberSettings === 'function') clearMemberSettings();
   if (typeof memberDrawer !== 'undefined') memberDrawer = null;
-  if (S.me) { clearQuestionDrafts(); clearWidgetEditorDrafts(S.me.principal_id); }
-  S.role = null; S.me = null; delete document.body.dataset.role;
-  S.lastEventId = S.seenEventId = S.convsEventId = null; S.board = S.conv = S.msgsConvId = S.replyTo = null;
-  Object.assign(S.conn, { up: false, attempt: 0, retryAt: 0, wasDown: false, quiet: false, downSince: null, lastBeat: 0, replayEnds: 0 });
-  $('conn-banner').hidden = true;
-  S.msgs = []; S.convs = []; S.people = []; S.staged = []; S.optimistic = []; S.needs = []; S.needsKeys = null; S.needsKey = null;
-  S.failed = new Map(); S.dismissedFailed = null;
-  S.convArchive = freshConvArchive(); S.convFetches.clear();
-  S.readInFlight = {};
-  S.questions = []; S.questionKeys = null; S.questionFetch.noticeKeys = null; S.questionsExpanded = false; S.currentQuestionKey = null;
-  closeResolvedQuestionNotices(new Set());
-  cancelComposerFocus(); S.navigation++; S.win = freshWindow(S.win.gen + 1); S.qcards.clear(); resetNoticeStream(); S.noticeWatermarks.clear();
-  _zapClear(['messages', 'conv-list', 'projects', 'roster-groups', 'conv-header', 'guest-identity']);
-  renderTaskStrip(null);
-  _zapVal(['compose-body', 'compose-files', 'qs-input', 'members-filter', 'av-name', 'av-file']);
-  setComposeError('');
-  _zapText(['compose-fit', 'compose-route', 'compose-image-note'], true);
-  guestsJump = pendingFocusGuestId = null;
-  if ($('compose-route')) { delete $('compose-route').dataset.tip; delete $('compose-route').dataset.route; }
-  // Drafts and view state stay in localStorage (namespaced per account), so the same account restores cleanly.
-  // The ended session's work stops: no resync retries, no requests still in flight.
-  S.share?.stop();
-  S.share = null;
-  stopEvents();
-  closeTransientMenusForZoom();
-  _zapClear(['compose-attachments', 'conv-menu', 'agent-menu', 'msg-menu', 'ref-choice-menu', 'task-prio-menu', 'conv-overflow-menu', 'unread-menu', 'toasts', 'org-memory-host', 'sv-kind', 'sv-status', 'lifecycle-body', 'members-heading', 'members-subtitle', 'members-options', 'members-notice', 'members-body', 'av-preview-face']);
-  _zapClear(['reply-to', 'guest-needs', 'needs', 'pinned-bar', 'pinned-popover', 'project-guests-popover', 'qs-pager', 'qs-list', 'av-mcp'], true);
-  if ($('qs-list')) $('qs-list').hidden = false;
-  _zapHide(['pinned-backdrop', 'project-guests-backdrop', 'members-add-tray']);
-  $('hash-menu')?.querySelectorAll('.hash-menu-header span, .hash-menu-header code').forEach((n) => { n.textContent = ''; });
-  _zapText(['unread-note', 'sv-error', 'host-dialog-host', 'host-error', 'pool-dialog-detected', 'pool-dialog-error', 'av-preview-name', 'av-preview-handle', 'av-error']);
   if (window.LyraGuestAdmin && document.getElementById('guest-admin-content')) window.LyraGuestAdmin.clear();
   window.LyraGuestToken?.clear();
-  favorites.reset();
-  S.focusedAgentId = null;
-  S.lastEditable = null;
-  rosterReorderUI?.cancelDrag();
-  setColdZoomArm(false);
-  viewportZoomUI?.reset({ silent: true }); S.zoomScale = 1;
-  Object.assign(S, { rosterDrag: { active: false }, rosterRenderPending: false, rosterReorderMode: false, rosterOrderSaving: 0, rosterOrderPending: null, rosterOrderGen: (S.rosterOrderGen || 0) + 1, rosterOrderConfirmed: null, pendingRosterFocusKey: null });
-  $('pane-agents')?.classList.remove('is-reorder-mode');
-  S.dmPage = 1; S.pinnedPage = 1; S.teamPage = 1; S.groupPage = 1; S.taskPages = {};
-  S.controlPage = 1; S.projectsPage = 1; S.needsPage = 1;
-  S.poolsPage = 1; S.poolsLoosePage = 1; S.poolMemberPages = {}; S.pendingProjectPageId = null; S.revokedAdminPage = 1;
-  S.agentPages = { hosts: 1, groups: {}, pools: {}, revoked: 1 };
-  S.qs.page = 1; S.qs.sel = 0;
-  S.qs.msgSeq = (S.qs.msgSeq || 0) + 1;
-  S.qs.widgetSeq = (S.qs.widgetSeq || 0) + 1;
-  S.qs.remoteSeq = (S.qs.remoteSeq || 0) + 1;
-  clearTimeout(S.qs.remoteTimer);
-  clearTimeout(S.qs.msgTimer);
-  clearTimeout(S.qs.widgetTimer);
-  if (S.qs.msgAbort) { S.qs.msgAbort.abort(); S.qs.msgAbort = null; }
-  if (S.qs.widgetAbort) { S.qs.widgetAbort.abort(); S.qs.widgetAbort = null; }
-  S.qs.all = []; S.qs.items = []; S.qs.msgs = []; S.qs.msgQ = ''; S.qs.widgets = []; S.qs.widgetQ = '';
-  S.servers.page = 1; S.servers.loaded = S.servers.loading = false; S.servers.seq += 1;
-  senateLoadSeq += 1;
-  senateLoading = false;
-  senateCharterSeq += 1;
-  showCodeSeq += 1;
-  orgMemoryOpenSeq += 1;
-  if (MOD.senate) MOD.senate.resetSession();
-  else {
-    _zapClear(['invite-code'], true);
-    if ($('senate-status')) {
-      clear($('senate-status'));
-      delete $('senate-status').dataset.shape;
-      $('senate-status').classList.remove('has-consul');
-    }
-    _zapClear(['invites', 'storage', 'servers-list', 'servers-detail']);
-    _zapText(['invites-count', 'servers-error']);
-  }
-  paneRenderKeys.delete($('pane-senate'));
-  if (recentViews) recentViews.seed(null);
-  if (jumplist) jumplist.clear();
-  if (chatTabs) chatTabs.clear();
-  cancelChatTabDrag(false);
-  activeChatTabKey = null;
-  convScrollPos.clear();
-  lastScrolledChatTabKey = null;
-  renderChatTabs();
   if (typeof clearProjectMemory === 'function') clearProjectMemory();
   else { clearRefTipMemoryCache(); S.memoryCollapsed.clear(); }
-  storageSnapshot = null;
-  window.clearSenateNotebooks?.();             // senate-panel.js, only once the Senate bundle has loaded
-  safeResetMemoryCitations();
-  const omToasts = $('org-memory-dialog')?.querySelector('.toasts');
-  if (omToasts) clear(omToasts);
+  window.clearSenateNotebooks?.();
   window.LyraMemoryNotebook?.clearAllDrafts();
-  resetRefTipCaches();
-  closeRefChoiceMenu(false);
-  hashChips.reset();
-  if (commentsUI) commentsUI.resetConv(true);
-  if (pinsUI) pinsUI.reset();
-  S.pinsCache.clear();
-  S.pinsSeq += 1;
-  S.cache.clear();                            // transcripts never outlive the session
-  S.rx.writes.clear(); S.rx.probe.clear(); S.rx.shown.clear(); S.rx.inflight.clear();
-  const r = S.resync;
-  clearTimeout(r.timer);
-  clearTimeout(r.replayTimer);
-  r.pending = false; r.inflight = false; r.again = false; r.attempt = 0; r.initial = false; r.mode = null; r.replayTimer = null; r.dirty = null;
-  clearTimeout(S.pending.timer);
-  S.pending.dirty = emptyDirty();
-  S.pending.since = 0;
+  window.resetAvatarEditor?.();
+  window.endTaskHistory?.();
+  window.LyraWakeupsModal?.onAuthPurge?.();
+  S.role = null; S.me = null; delete document.body.dataset.role;
+  S.board = S.conv = S.msgsConvId = S.replyTo = null;
+  S.msgs = []; S.convs = []; S.people = [];
+  S.share?.stop(); S.share = null;
+  stopEvents();
+  S.cache.clear();                               // transcripts never outlive the session
   S.session.abort();
   S.pendingUploads.clear();
   S.session = new AbortController();
-  editingServer = null;
-  $('server-form')?.reset();
-  $('host-form')?.reset();
-  $('pool-rename-form')?.reset();
-  $('avatar-form')?.reset();
-  if ($('lifecycle-body')) delete $('lifecycle-body').dataset.messageId;
-  if ($('avatar-dialog')?.open) $('avatar-dialog').close();
-  if ($('pool-dialog') && $('pool-dialog').open) $('pool-dialog').close();
-  S.menuHost = null;
-  window.resetAvatarEditor?.();
-  if (agentMemoryDrawer) agentMemoryDrawer.reset();
-  S.agentDiagOpen.clear();
-  window.endTaskHistory?.();                           // never left open over the sign-in card (it sits in the top layer)
-  window.LyraWakeupsModal?.onAuthPurge?.();
+  if (typeof resetSessionUI === 'function') { pendingSessionReset = false; resetSessionUI(); }
+  else pendingSessionReset = true;
   $('main').hidden = true;
   return openSignin(guestAccessEnded, error);
 }
@@ -1836,6 +1689,7 @@ async function boot(fromSignin = false) {
     if (savedView?.expandedAgentIds.length || savedView?.expandedMachineIds.length || savedView?.expandedPoolIds.length) {
       MOD.lazy?.load('agent-details').catch(() => {});
     }
+    if (savedView?.agentGroupMode === 'provider') MOD.lazy?.load('provider-roster').catch(() => {});
     const savedTabIds = location.pathname === '/guest' || !ownerChatTabs ? []
       : ownerChatTabs.list()
           .filter((t) => t && t.type === 'conv' && t.id != null && (savedConv == null || Number(t.id) !== Number(savedConv)))
@@ -1944,6 +1798,10 @@ async function openSignin(ended, error) {
     renderLazyError($('login-error'), () => openSignin(ended, error), err);
     if (err?.code !== 'version_skew') toast("Couldn't load sign-in.", 'bad');
     return;
+  }
+  if (pendingSessionReset && !S.me && typeof resetSessionUI === 'function') {
+    pendingSessionReset = false;
+    resetSessionUI();
   }
   if (seq !== loginAttempt) return;
   $('login').hidden = false;
@@ -2189,7 +2047,7 @@ function renderTabs() {
   applySidebar();
   $('projects').dataset.view = projectViewMode();
   if (tab === 'senate') {
-    loadStorageSnapshot();
+    MOD.senate?.loadStorageSnapshot?.();
     if (S.board) renderSenate(true);
   }
   if (typeof syncProjectMemory === 'function') syncProjectMemory();
@@ -2297,37 +2155,27 @@ function setConvWidth(width, persist) {
   if (persist) store?.view.patch({ convListWidth: S.view.convListWidth });
 }
 
-function wireResizer(r, { current, set, initial }) {
-  let startX = 0; let startW = 0;
-  const move = (ev) => set(startW + (ev.clientX - startX) / viewportScale(), false);
-  const up = (ev) => {
-    try { r.releasePointerCapture(ev.pointerId); } catch (_e) { /* ignore */ }
-    r.classList.remove('is-dragging');
-    document.body.classList.remove('is-resizing');
-    r.removeEventListener('pointermove', move);
-    r.removeEventListener('pointerup', up);
-    r.removeEventListener('pointercancel', up);
-    if (current() !== startW) set(current(), true);
-  };
+function wireResizer(r, opts) {
+  if (window.LyraLazyHosts) { window.LyraLazyHosts.wireResizer(r, opts); return; }
+  const load = (drag) => MOD.lazy?.load('lazy-hosts').then(() => window.LyraLazyHosts?.wireResizer(r, opts, drag), () => {});
   r.addEventListener('pointerdown', (ev) => {
-    if (ev.button !== 0) return;
+    if (r._lyraResizerWired || ev.button !== 0) return;
     ev.preventDefault();
-    startX = ev.clientX;
-    startW = current();
-    try { r.setPointerCapture(ev.pointerId); } catch (_e) { /* ignore */ }
-    r.classList.add('is-dragging');
-    document.body.classList.add('is-resizing');
-    r.addEventListener('pointermove', move);
-    r.addEventListener('pointerup', up);
-    r.addEventListener('pointercancel', up);
+    const drag = { pointerId: ev.pointerId, startX: ev.clientX, lastX: ev.clientX, startW: opts.current(), released: false, cancelled: false };
+    if (window.LyraLazyHosts) { window.LyraLazyHosts.wireResizer(r, opts, drag); return; }
+    const ac = new AbortController(), sig = { signal: ac.signal };
+    window.addEventListener('pointermove', (m) => { if (m.pointerId === drag.pointerId) drag.lastX = m.clientX; }, sig);
+    window.addEventListener('pointerup', (u) => { if (u.pointerId === drag.pointerId) { drag.lastX = u.clientX; drag.released = true; ac.abort(); } }, sig);
+    window.addEventListener('pointercancel', () => { drag.cancelled = true; ac.abort(); }, sig);
+    load(drag)?.finally(() => ac.abort());
   });
-  r.addEventListener('dblclick', () => set(initial, true));
+  r.addEventListener('dblclick', () => { if (!r._lyraResizerWired) opts.set(opts.initial, true); });
   r.addEventListener('keydown', (ev) => {
-    const step = ev.shiftKey ? 48 : 16;
-    const keys = { ArrowLeft: -step, ArrowRight: step };
-    if (keys[ev.key]) { ev.preventDefault(); set(current() + keys[ev.key], true); }
-    else if (ev.key === 'Home') { ev.preventDefault(); set(Number(r.getAttribute('aria-valuemin')), true); }
-    else if (ev.key === 'End') { ev.preventDefault(); set(Number(r.getAttribute('aria-valuemax')), true); }
+    if (r._lyraResizerWired) return;
+    const step = ev.shiftKey ? 48 : 16, keys = { ArrowLeft: -step, ArrowRight: step };
+    if (keys[ev.key]) { ev.preventDefault(); opts.set(opts.current() + keys[ev.key], true); }
+    else if (ev.key === 'Home') { ev.preventDefault(); opts.set(Number(r.getAttribute('aria-valuemin')), true); }
+    else if (ev.key === 'End') { ev.preventDefault(); opts.set(Number(r.getAttribute('aria-valuemax')), true); }
   });
 }
 
@@ -4464,65 +4312,12 @@ function lazySidebarDetails(render, id) {
 }
 function agentDetails(a, id) { return lazySidebarDetails((M) => M.render(a, id), id); }
 
-// --- Stage 4B control plane: consumer liveness and Consul wake ---------------------------
-
-function wakeLabel(ctrl) {
-  const k = (ctrl && ctrl.wake_kind) || 'none';
-  return WAKE_KINDS[k] || k;
-}
-
-// Is a connector currently claiming (or recently claimed) this agent's messages?
-function consumerNode(a) {
-  const p = (a && a.presence) || {};
-  const on = !!p.consumer_active;
-  return h('span', { class: 'consumer ' + (on ? 'is-on' : 'is-off'),
-    'data-tip': on ? 'A connector is taking this agent\'s messages' : 'No connector is taking this agent\'s messages right now' },
-  h('span', { class: 'consumer-dot', 'aria-hidden': 'true' }), h('span', { text: on ? 'active' : 'inactive' }),
-  !on && p.last_claim_at ? h('span', { class: 'consumer-sub muted' }, agoNode(p.last_claim_at, 'last claim ')) : null);
-}
-
-function wakeNode(ctrl) {
-  const c = ctrl || {};
-  return h('span', { class: 'wake-info' }, h('span', { class: 'wake-kind', text: wakeLabel(c) }),
-    c.wake_target ? h('code', { class: 'wake-target', 'data-tip': c.wake_target, text: c.wake_target }) : null);
-}
-
-function wakeButton(a, cls) {
-  const ctrl = a.control || {};
-  const b = h('button', { type: 'button', class: (cls || 'ghost') + ' wake-btn ctl-face', 'data-wake': a.id,
-    'data-tip': ctrl.wake_kind && ctrl.wake_kind !== 'none' ? `Wake ${a.display_name} through ${wakeLabel(ctrl)}`
-      : `Signal ${a.display_name}'s waiting connector (no wake method registered)`,
-    onclick: () => wakeAgent(a, b) }, icon('wake', 14), h('span', { text: 'Wake' }));
-  return b;
-}
-
-async function wakeAgent(a, btn) {
-  const label = btn ? btn.querySelector('span') : null;
-  const hadFocus = !!btn && document.activeElement === btn;
-  const controlRowId = btn?.closest?.('#senate-control .control-row')?.dataset?.agentId || null;
-  if (btn) { btn.disabled = true; if (label) label.textContent = 'Waking…'; }
-  try {
-    const r = await api('POST', `/api/v1/consul/agents/${a.id}/wake`, { reason: 'woken by the owner from the board' });
-    const via = r.control && r.control.wake_kind && r.control.wake_kind !== 'none' ? ` through ${wakeLabel(r.control)}` : '';
-    toast(`Wake signal sent to ${a.display_name}${via}.`, 'ok');
-    schedule({ board: true });
-  } catch (e) {
-    if (e.name !== 'AbortError') toast(`Could not wake ${a.display_name}: ${e.message}`, 'bad');
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      if (label) label.textContent = 'Wake';
-      // Disabling a focused button clears activeElement to <body> (HTML focus-fixup); restore it for keyboard continuity.
-      if (hadFocus && (!document.activeElement || document.activeElement === document.body)) {
-        if (btn.isConnected) btn.focus({ preventScroll: true });
-        else if (controlRowId) {
-          const nextBtn = $('senate-control')?.querySelector(`.control-row[data-agent-id="${CSS.escape(controlRowId)}"] .wake-btn`);
-          if (nextBtn) nextBtn.focus({ preventScroll: true });
-        }
-      }
-    }
-  }
-}
+// --- Stage 4B control plane (implementations live in lazy-hosts.js) ---------------------------
+function wakeLabel(ctrl) { return window.LyraLazyHosts.wakeLabel(ctrl); }
+function consumerNode(a) { return window.LyraLazyHosts.consumerNode(a); }
+function wakeNode(ctrl) { return window.LyraLazyHosts.wakeNode(ctrl); }
+function wakeButton(a, cls) { return window.LyraLazyHosts.wakeButton(a, cls); }
+function wakeAgent(a, btn) { return window.LyraLazyHosts.wakeAgent(a, btn); }
 
 // Compact chevron for machine and pool cards, the same as agent rows (rotates when expanded).
 function railChev(expanded) {
@@ -4811,14 +4606,7 @@ function poolProviderRank(provider) {
   return i < 0 ? POOL_PROVIDER_ORDER.length : i;
 }
 
-function orderedPools(pools) {
-  return (pools || []).slice().sort((a, b) =>
-    poolProviderRank(a.provider) - poolProviderRank(b.provider)
-    || String(a.provider || '').localeCompare(String(b.provider || ''))
-    || String(a.label || '').localeCompare(String(b.label || ''))
-    || (a.created_at || 0) - (b.created_at || 0)
-    || a.id - b.id);
-}
+function orderedPools(pools) { return window.LyraLazyHosts.orderedPools(pools); }
 
 function poolDisplayNames(pools) {
   const list = (pools || []).slice().sort((a, b) =>
@@ -4840,362 +4628,36 @@ function poolDisplayName(pool) {
   return poolDisplayNames(S.board?.pools || []).get(pool.id) || pool.label || '';
 }
 
-function possessive(name) {
-  return name + (/s$/i.test(name) ? "'" : "'s");
-}
-
-function poolMeterRows(pool, { withPoolName = '' } = {}) {
-  const metrics = pool?.usage?.metrics || [];
-  const byGroup = new Map();
-  for (const metric of metrics) {
-    const group = String(metric.group || '').trim();
-    if (!byGroup.has(group)) byGroup.set(group, []);
-    byGroup.get(group).push(metric);
-  }
-  const grouped = [...byGroup.keys()].filter(Boolean).length > 1;
-  const ordered = grouped ? [...byGroup.values()].flat() : metrics;
-  const rows = [];
-  for (const m of ordered) {
-    const remain = typeof m.remaining_pct === 'number' ? m.remaining_pct : typeof m.used_pct === 'number' ? 100 - m.used_pct : null;
-    if (remain == null) continue;
-    const left = `${Math.round(remain)}% left`;
-    const group = String(m.group || '').trim();
-    const label = grouped && group && !m.name.startsWith(group) ? group + ', ' + m.name : m.name;
-    const displayLabel = label.replace(/(\d)-(?=hour\b)/gi, '$1\u2011');
-    const pace = pool.stale ? null : B.paceOf(m);
-    const ariaLabel = (withPoolName
-      ? `${withPoolName}, ${label}: ${quotaText(left, m.resets_at)}${remain < 10 ? ', low' : ''}`
-      : (remain < 10 ? quotaText(label + ': ' + left, m.resets_at) + ', low' : label + ' ' + left)) + paceText(pace);
-    const row = meter(displayLabel, remain, quotaText(left, m.resets_at) + paceText(pace),
-      { cls: B.remClass(remain, pace), ariaLabel, valAttrs: resetAttrs(left, m.resets_at), stacked: true });
-    paceTick(row, pace, remain, B.windowSec(m));
-    row.classList.toggle('is-low', remain < 10);
-    row.classList.toggle('is-zero', Math.round(remain) === 0);
-    if (Math.round(remain) === 0) row.querySelector('.fill').style.width = '0%';   // shown as 0%: no sliver
-    rows.push(row);
-  }
-  return rows;
-}
-
-function providerRosterItems(key, pools, unpooled, admitted) {
-  const items = stablePools(key, pools).map(pool => ({ pool, scope: 'pool:' + pool.id,
-    agents: stableAgents(admitted.filter(a => a.pool?.id === pool.id)) }));
-  const clients = new Map(), plain = [];
-  for (const agent of stableAgents(unpooled)) {
-    if (!onDemand(agent.presence)) { plain.push(agent); continue; }
-    const name = mcpLabel(agent.presence);
-    if (!clients.has(name)) clients.set(name, []);
-    clients.get(name).push(agent);
-  }
-  for (const [name, agents] of clients) items.push({ name, agents, scope: `mcp:${key}:${name}`, sub: 'Remote MCP · On-demand' });
-  if (plain.length) items.push({ name: 'Not in a pool', sub: 'No subscription account detected', scope: 'unpooled:' + key, agents: plain });
-  return items;
-}
-
-function renderByProvider(root, admitted) {
-  const pools = S.board.pools || [];
-  const byProvider = new Map();
-  const ensure = (key) => {
-    const k = providerKey(key);
-    if (!byProvider.has(k)) byProvider.set(k, { pools: [], unpooled: [] });
-    return byProvider.get(k);
-  };
-  pools.forEach((p) => ensure(p.provider).pools.push(p));
-  admitted.filter((a) => !a.pool).forEach((a) => ensure(a.presence && a.presence.provider).unpooled.push(a));
-  const collapsed = S.view.expandedProviderIds;   // stores collapsed provider keys
-  for (const [key, group] of B.sortWithOrder(Array.from(byProvider.entries()), currentRosterOrder().providers,
-    (e) => e[0], (x, y) => x[0].localeCompare(y[0]))) {
-    const isCollapsed = collapsed.includes(key);
-    const singlePool = group.pools.length === 1 && group.unpooled.length === 0 && !isCollapsed;
-    const mcpCount = group.unpooled.filter(a => onDemand(a.presence)).length;
-    const activeCount = admitted.filter((a) => (a.pool ? group.pools.some((p) => p.id === a.pool.id) : group.unpooled.includes(a))
-      && a.presence.online && !onDemand(a.presence)).length;
-    const section = h('section', { class: 'provider-section' + (singlePool ? ' is-single-pool' : ''), 'data-provider': key,
-      'data-reorder-scope': 'provider', 'data-reorder-key': key },
-      h('button', { type: 'button', class: 'provider-head quiet', 'data-focus': 'provider:' + key, 'aria-expanded': String(!isCollapsed),
-        onclick: () => { toggleIn(S.view.expandedProviderIds, key); renderAgents(); } },
-        h('span', { class: 'ph-name' }, rosterGrip(), prov(key, 18), providerName(key)),
-        isCollapsed && group.pools.some(p => B.quotaLowInfo(p)?.remaining < 10)
-          ? h('span', { class: 'pill bad', text: 'Quota low' }) : null,
-        h('span', { class: 'muted tnum', text: B.providerPoolCountText(group.pools, activeCount, mcpCount) })));
-    if (!isCollapsed) {
-      const poolItems = providerRosterItems(key, group.pools, group.unpooled, admitted);
-      const pagedPools = B.paginate(poolItems, S.agentPages.pools[key] || 1, B.LIST_PAGE_SIZE);
-      S.agentPages.pools[key] = pagedPools.page;
-      for (const item of pagedPools.items) {
-        section.append(item.pool ? poolGroup(item.pool, item.agents, { singlePool }) : unpooledRail(item));
-      }
-      if (pagedPools.pages > 1) {
-        const pScope = 'pools:' + key;
-        section.append(h('div', { 'data-pager-scope': pScope },
-          listPagerFor(pagedPools.page, pagedPools.pages, poolItems.length, B.LIST_PAGE_SIZE, `${providerName(key)} pool pages`,
-            (p, dir) => {
-              S.agentPages.pools[key] = p;
-              renderAgents();
-              focusListPager($('roster-groups')?.querySelector(`[data-pager-scope="${CSS.escape(pScope)}"]`), dir, liveControl($('roster-groups')));
-            }, { compact: true })));
-      }
-    }
-    section._k = 'prov:' + key;
-    root.append(section);
-  }
-  if (!byProvider.size) root.append(h('p', { class: 'list-empty', text: 'No account pools yet.' }));
-}
+function possessive(name) { return window.LyraLazyHosts.possessive(name); }
+function poolMeterRows(pool, opts) { return window.LyraLazyHosts.poolMeterRows(pool, opts); }
 
 function norm(v) { return String(v || '').trim().toLowerCase().replace(/\s+/g, ' '); }
-
-function isLocalPool(pool) { return Boolean(pool && pool.pool_kind === 'local'); }
-
-function formatCompactRate(n) {
-  if (typeof n !== 'number' || !Number.isFinite(n)) return null;
-  if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
-  return n >= 100 ? n.toFixed(1).replace(/\.0$/, '') : n.toFixed(1);
-}
-
-function formatContextTokens(n) {
-  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return null;
-  if (n >= 1048576) {
-    const m = n / 1048576;
-    return `${Number.isInteger(m) ? m : m.toFixed(1).replace(/\.0$/, '')}M ctx`;
-  }
-  if (n >= 1024) return `${Math.round(n / 1024)}K ctx`;
-  return `${Math.round(n)} ctx`;
-}
-
-function localModelText(info) {
-  if (!info) return null;
-  return [info.model, info.quant].filter(Boolean).join(' · ') || null;
-}
-
-function localSpeedText(info) {
-  if (!info) return null;
-  const parts = [];
-  if (typeof info.decode_tps === 'number' && Number.isFinite(info.decode_tps) && info.decode_tps > 0) {
-    parts.push(`${info.decode_tps.toFixed(1)} tok/s`);
-  }
-  if (typeof info.prefill_tps === 'number' && Number.isFinite(info.prefill_tps) && info.prefill_tps > 0) {
-    parts.push(`${formatCompactRate(info.prefill_tps)} prefill`);
-  }
-  return parts.join(' · ') || null;
-}
-
-function localSpeedNode(info) {
-  if (!info) return null;
-  const spd = localSpeedText(info);
-  const src = info.tps_source;
-  if (spd) {
-    if (src === 'measured' || src === 'configured') {
-      return [h('span', { class: 'tnum', text: spd }), h('span', { class: 'local-meta-tag', text: src })];
-    }
-    return h('span', { class: 'tnum', text: spd });
-  }
-  if (src === 'unavailable' || info.runtime_status === 'ready') {
-    return h('span', { class: 'muted', text: 'Unavailable' });
-  }
-  return null;
-}
-
-function localSlotsText(info) {
-  if (!info || typeof info.slots_total !== 'number') return null;
-  if (typeof info.slots_busy === 'number') return `${info.slots_busy} / ${info.slots_total} active`;
-  return `${info.slots_total} total · occupancy unknown`;
-}
-
-function localVramText(info) {
-  if (!info) return null;
-  const used = typeof info.vram_used_gb === 'number' && Number.isFinite(info.vram_used_gb) ? info.vram_used_gb : null;
-  const total = typeof info.vram_total_gb === 'number' && Number.isFinite(info.vram_total_gb) && info.vram_total_gb > 0
-    ? info.vram_total_gb : null;
-  if (used != null && total != null) return `${used.toFixed(1)} / ${total.toFixed(1)} GiB`;
-  if (total != null) return `${total.toFixed(1)} GiB VRAM`;
-  if (used != null) return `${used.toFixed(1)} GiB used`;
-  return null;
-}
-
-function localVramPct(info) {
-  if (!info) return null;
-  if (typeof info.vram_used_gb !== 'number' || typeof info.vram_total_gb !== 'number' || info.vram_total_gb <= 0) return null;
-  return Math.max(0, Math.min(100, (info.vram_used_gb / info.vram_total_gb) * 100));
-}
-
-function localHardwareText(info) {
-  if (!info) return null;
-  return [info.gpu, localVramText(info)].filter(Boolean).join(' · ') || null;
-}
-
-function localRailSummary(info) {
-  if (!info) return null;
-  const parts = [];
-  if (typeof info.decode_tps === 'number' && info.decode_tps > 0) parts.push(`${info.decode_tps.toFixed(1)} tok/s`);
-  const vram = localVramText(info);
-  if (vram) parts.push(vram);
-  else if (info.gpu) parts.push(info.gpu);
-  const ctx = formatContextTokens(info.context_tokens);
-  if (ctx) parts.push(ctx);
-  if (!parts.length) {
-    const model = localModelText(info);
-    if (model) parts.push(model);
-  }
-  return parts.join(' · ') || null;
-}
-
-function localVramBar(info) {
-  const pctVal = localVramPct(info);
-  const vramText = localVramText(info);
-  if (!info || (!info.gpu && !vramText)) return null;
-  const label = info.gpu || 'VRAM';
-  const fill = pctVal != null ? h('span', { class: 'fill local' }) : null;
-  if (fill) fill.style.width = pct(pctVal) + '%';
-  const aria = [label, vramText, pctVal != null ? `${Math.round(pctVal)}% used` : null].filter(Boolean).join(', ');
-  return h('div', { class: 'local-vram' },
-    h('div', { class: 'local-vram-head' },
-      h('span', { class: 'local-vram-gpu clip', text: label }),
-      vramText ? h('span', { class: 'local-vram-val tnum', text: vramText }) : null),
-    fill ? h('div', { class: 'track', role: 'img', 'aria-label': aria }, fill) : null);
-}
-
-// Remaining quota at a glance: the primary (weekly) window and, when reported, the 5 h or session window,
-// grouped when a pool reports multiple named model groups.
-function quotaBars(pool) {
-  const bars = B.quotaBars(pool);
-  if (!bars.length) return h('span', { class: 'rail-sub', text: 'quota unknown' });
-  const grouped = bars.some((b) => b.group);
-  const children = [];
-  let lastGroup = null, section = null;
-  for (const b of bars) {
-    if (grouped && b.group && b.group !== lastGroup) {
-      lastGroup = b.group;
-      // Task #362: each model group is one section; a low one carries the red accent, its header stays calm.
-      const low = B.quotaLevels(pool).some(level => level.group === b.group && level.remaining < 10);
-      section = h('span', { class: 'qbar-section' + (low ? ' is-low' : '') },
-        h('span', { class: 'qbar-group' + (low ? ' is-low' : ''), text: b.group }));   // is-low: a hook only, no colour
-      children.push(section);
-    }
-    const zero = Math.round(b.remaining) === 0;
-    const fill = h('span', { class: 'fill ' + b.cls });
-    fill.style.width = (zero ? 0 : pct(b.remaining)) + '%';      // shown as 0%: no sliver for 0.4% left
-    const prefix = `${b.name}: ${Math.round(b.remaining)}% left`;
-    const text = quotaText(prefix, b.resets_at) + paceText(b.pace);
-    const attrs = Object.assign(
-      { class: 'qbar' + (b.short ? ' is-short' : '') + (b.cls === 'bad' ? ' is-low' : '') + (zero ? ' is-zero' : ''),
-        'data-tip': text, 'data-window': b.label },
-      resetAttrs(prefix, b.resets_at));
-    if (b.group) attrs['data-group'] = b.group;
-    const ts = resetAt(b.resets_at), sec = ts == null ? 0 : Math.floor(ts - now());
-    const bar = h('span', attrs,
-      h('span', { class: 'qbar-label', text: b.label }),
-      h('span', { class: 'track', role: 'img', 'aria-label': text + (b.cls === 'bad' ? ', low' : '') }, fill),
-      h('span', { class: 'qbar-val tnum', text: `${Math.round(b.remaining)}%` }),
-      zero && sec > 0 ? h('span', { class: 'qbar-reset tnum', text: 'resets ' + uptime(sec) }) : null);
-    paceTick(bar, b.pace, b.remaining, b.win);
-    if (grouped && section && b.group) section.append(bar); else children.push(bar);
-  }
-  return h('span', { class: 'quota-bars' + (grouped ? ' is-grouped' : '') }, children);
-}
+function isLocalPool(pool) { return window.LyraLazyHosts.isLocalPool(pool); }
+function formatContextTokens(n) { return window.LyraLazyHosts.formatContextTokens(n); }
+function localModelText(info) { return window.LyraLazyHosts.localModelText(info); }
+function localSpeedText(info) { return window.LyraLazyHosts.localSpeedText(info); }
+function localSpeedNode(info) { return window.LyraLazyHosts.localSpeedNode(info); }
+function localSlotsText(info) { return window.LyraLazyHosts.localSlotsText(info); }
+function localVramText(info) { return window.LyraLazyHosts.localVramText(info); }
+function localVramPct(info) { return window.LyraLazyHosts.localVramPct(info); }
+function localHardwareText(info) { return window.LyraLazyHosts.localHardwareText(info); }
+function localRailSummary(info) { return window.LyraLazyHosts.localRailSummary(info); }
+function localVramBar(info) { return window.LyraLazyHosts.localVramBar(info); }
+function providerRosterItems(key, pools, unpooled, admitted) { return window.LyraLazyHosts.providerRosterItems(key, pools, unpooled, admitted); }
 
 // Task #264: the server formats the Owner's spend labels; the Spend Sheet loads with the Senate bundle.
 const openSpend = (q, el) => isGuest() ? Promise.resolve() : Promise.all([ensureSenate(), ensureDrawerResize()]).then(() => window.LyraSpend.open(q, el), () => toast('Could not load spend details', 'bad'));
-function spendNode(pool) {
-  const s = pool.spend || {}, m = pool.month;
-  let cap = null;
-  if (m && m.cap_nanos) {
-    const cls = m.over_cap ? 'bad' : m.warning ? 'warn' : 'ok';
-    const text = quotaText(`Month ${m.amount_text} of ${m.cap_text} cap`, m.resets_at) + ' · a soft cap, nothing is held';
-    const fill = h('span', { class: 'fill ' + cls });
-    fill.style.width = pct(m.used_pct) + '%';
-    cap = h('span', { class: 'qbar cap-bar' + (cls === 'bad' ? ' is-low' : ''), 'data-tip': text },
-      h('span', { class: 'qbar-label', text: 'Cap' }), h('span', { class: 'track', role: 'img', 'aria-label': text }, fill),
-      h('span', { class: 'qbar-val tnum', text: Math.round(m.used_pct) + '%' }));
-  }
-  return h('span', { class: 'spend tnum' }, s.text, s.chip ? h('span', { class: 'rail-sub', text: s.chip }) : null,
-    s.warning ? h('span', { class: 'spend-warn', text: s.warning }) : null, cap);
+
+let providerRosterLoad = null;
+function ensureProviderRoster() {
+  if (window.LyraProviderRoster) return Promise.resolve(window.LyraProviderRoster);
+  if (!MOD.lazy) return Promise.resolve(null);
+  return providerRosterLoad || (providerRosterLoad = MOD.lazy.load('provider-roster')
+    .then(() => window.LyraProviderRoster || null)
+    .finally(() => { providerRosterLoad = null; }));
 }
-
-const RUNTIME_LABELS = {
-  antigravity: 'Antigravity CLI',
-  codex: 'Codex CLI',
-  'claude-code': 'Claude Code',
-  claude: 'Claude Code',
-  grok: 'Grok CLI',
-  kimi: 'Kimi CLI',
-};
-
-// Legatus names every ACP client "acp".
-function runtimeLabel(rt, provider) {
-  let k = String(rt || '').trim().toLowerCase();
-  if (k === 'acp') k = { google: 'antigravity', moonshot: 'kimi', xai: 'grok' }[provider] || k;
-  return k ? RUNTIME_LABELS[k] || String(rt).trim() : null;
-}
-
-function poolRuntimeSummary(agents) {
-  const out = [];
-  for (const a of (agents || [])) {
-    const label = runtimeLabel(a?.presence?.runtime, a?.presence?.provider);
-    if (label && !out.includes(label)) out.push(label);
-  }
-  return out.join(', ');
-}
-
-function poolGroup(pool, agents, opts) {
-  const expanded = S.view.expandedPoolIds.includes(pool.id);
-  const detailsId = 'pool-details-' + pool.id;
-  const displayName = poolDisplayName(pool);
-  const local = isLocalPool(pool);
-  const li = local ? (pool.local_info || {}) : null;
-  // Show CLI/runtime instead of raw account_label (which may hold email addresses) in the sidebar.
-  const seen = [norm(pool.label), norm(displayName)];
-  const phrase = (hay, needle) => (' ' + hay + ' ').includes(' ' + needle + ' ');
-  const distinct = (v) => {
-    const k = norm(v);
-    if (!k || seen.some((x) => x === k || phrase(x, k) || (k.length >= 3 && x.includes(k)))) return null;   // also "Ultra" / "Grok" inside "SuperGrok Heavy"
-    seen.push(k);
-    return v;
-  };
-  const runtimeSummary = poolRuntimeSummary(agents);
-  const api = pool.pool_kind === 'api';
-  const runtimeSub = local ? distinct(localModelText(li) || runtimeSummary) : null;
-  const plan = local ? null : distinct(pool.subscription);
-  const low = !local && B.quotaLowInfo(pool)?.remaining < 10;
-  const localSummary = local ? localRailSummary(li) : null;
-  const tipParts = local
-    ? [displayName, 'Local · Unlimited', localModelText(li), li.engine, localHardwareText(li), localSpeedText(li)]
-    : [displayName, runtimeSummary, pool.subscription, api && pool.spend?.text, api && pool.spend?.warning].concat(low ? ['Quota low'] : []);
-  const card = h('button', { type: 'button', class: 'rail-card pool-card' + (low ? ' is-low' : '') + (local ? ' is-local' : ''),
-    'aria-expanded': !api && String(expanded), 'aria-controls': !api && detailsId, 'aria-haspopup': api && 'dialog',
-    'data-pool-id': pool.id, 'data-focus': 'pool-' + pool.id, 'data-tip': tipParts.filter(Boolean)
-      .filter((v, i, arr) => arr.findIndex((x) => norm(x) === norm(v)) === i).join(', '),
-    onclick: (ev) => api ? openSpend({ pool: pool.id }, ev.currentTarget) : (toggleIn(S.view.expandedPoolIds, pool.id), renderAgents()) },
-    h('span', { class: 'rail-title' }, rosterGrip(),
-      opts && opts.singlePool ? h('span', { class: 'pool-prov-ico', 'aria-hidden': 'true' }, prov(pool.provider, 16)) : null,
-      h('span', { class: 'rail-name', text: displayName }),
-      railChev(expanded && !api)),
-    runtimeSub ? h('span', { class: 'rail-sub', text: runtimeSub }) : null,
-    local ? h('span', { class: 'pill ok local-badge', text: 'Local · Unlimited' })
-      : (plan ? h('span', { class: 'pill info', text: plan }) : null),
-    local ? (localSummary ? h('span', { class: 'rail-sub local-summary tnum', text: localSummary }) : null)
-      : api ? spendNode(pool) : quotaBars(pool));
-  const details = expanded && !api ? lazySidebarDetails((M) => M.renderPoolDetails(pool, li, local, runtimeSummary, detailsId), detailsId) : null;
-  const pScope = 'pool:' + pool.id;
-  const rail = railGroup(card, agents, details, !agents.some((a) => a.presence.online), {
-    page: S.agentPages.groups[pScope] || 1,
-    scope: pScope,
-    label: `${displayName} agent pages`,
-    sync: (p) => { S.agentPages.groups[pScope] = p; },
-    onPage: (p, dir) => {
-      S.agentPages.groups[pScope] = p;
-      renderAgents();
-      focusListPager($('roster-groups')?.querySelector(`[data-pager-scope="${CSS.escape(pScope)}"]`), dir, liveControl($('roster-groups')));
-    },
-  });
-  rail.setAttribute('data-reorder-scope', 'pool');
-  rail.setAttribute('data-reorder-provider', providerKey(pool.provider));
-  rail.setAttribute('data-reorder-key', String(pool.id));
-  rail._k = pScope;
-  if (S.poolJump && S.poolJump.id === pool.id && Date.now() < S.poolJump.started + JUMP_MS) {
-    rail.classList.add('is-jump-target');
-    rail.style.animationDelay = (S.poolJump.started - Date.now()) + 'ms';
-  }
-  return rail;
+function showQuotaPool(pool) {
+  ensureProviderRoster().then((m) => m?.showQuotaPool(pool), () => {});
 }
 
 function quotaPreferences() {
@@ -5234,31 +4696,6 @@ function focusQuotaControl() {
   const next = document.querySelector('#quota-alert:not([hidden]) .quota-hide')
     || document.querySelector('.seg-btn[data-group][aria-checked="true"]');
   if (next) next.focus({ preventScroll: true });
-}
-
-function showQuotaPool(pool) {
-  const jump = { id: pool.id, started: Date.now() };
-  S.poolJump = jump;
-  S.view.agentGroupMode = 'provider';
-  if (!S.view.expandedPoolIds.includes(pool.id)) S.view.expandedPoolIds.push(pool.id);
-  const key = providerKey(pool.provider);
-  S.view.expandedProviderIds = S.view.expandedProviderIds.filter(k => k !== key);
-  const provPools = stablePools(key, (S.board?.pools || []).filter((p) => providerKey(p.provider) === key));
-  const poolIdx = provPools.findIndex((p) => p.id === pool.id);
-  if (poolIdx >= 0) S.agentPages.pools[key] = B.pageForIndex(poolIdx, B.LIST_PAGE_SIZE);
-  saveView(); renderAgents();
-  if (!mqDesktop.matches) setTab('agents');
-  const card = document.querySelector('.pool-card[data-pool-id="' + pool.id + '"]');
-  if (!card) return;
-  const group = card.closest('.rail-group');
-  group.scrollIntoView({ block: 'nearest' });
-  setTimeout(() => {
-    if (S.poolJump !== jump) return;
-    S.poolJump = null;
-    const current = document.querySelector('.pool-card[data-pool-id="' + pool.id + '"]');
-    if (current) current.closest('.rail-group').classList.remove('is-jump-target');
-  }, JUMP_MS);
-  card.focus({ preventScroll: true });
 }
 
 function renderQuotaAlert() {
@@ -5662,8 +5099,13 @@ function renderAgents() {
     if (!agents.length) {
       frag.append(h('p', { class: 'list-empty', text: 'No agents yet. Create an invite in Senate.' }));
     } else {
-      if (S.view.agentGroupMode === 'provider') renderByProvider(frag, admitted);
-      else renderByMachine(frag, admitted);
+      if (S.view.agentGroupMode === 'provider') {
+        if (window.LyraProviderRoster) window.LyraProviderRoster.renderByProvider(frag, admitted);
+        else {
+          frag.append(skelBars('Loading pools\u2026', 3, 1));
+          ensureProviderRoster().then((m) => { if (m && S.board && S.view?.agentGroupMode === 'provider') renderAgents(); }, () => {});
+        }
+      } else renderByMachine(frag, admitted);
       const revoked = stableAgents(agents.filter((a) => a.status !== 'admitted'), true);
       if (revoked.length) {
         const open = S.view.revokedExpanded;
@@ -5781,30 +5223,13 @@ document.querySelector('.seg-btn[data-group]').parentElement.addEventListener('k
   rb?.addEventListener('keydown', onKey, true);
 }
 
-async function revoke(a) {
-  if (!await confirmDialog('revoke', a)) return;
-  try { await api('POST', `/api/v1/admin/principals/${a.id}/revoke`, {}); schedule({ board: true, convs: true }); }
-  catch (e) { alertDialog('revoke', e, a); }
+function showReadmitInvite(r, a) {
+  window.LyraSenate?.goToSection?.('invite-title', { focus: false });
+  window.showInviteCode?.(r.code, a.display_name, a.handle);
 }
-
-async function readmit(a) {
-  try {
-    const r = await api('POST', '/api/v1/admin/invites', { target_principal_id: a.id });
-    setSenateTab('governance');
-    await ensureSenate();
-    window.LyraSenate?.goToSection?.('invite-title', { focus: false });
-    showInviteCode(r.code, a.display_name, a.handle);
-    schedule({ board: true });
-  } catch (e) { alertDialog('readmit', e, a); }
-}
-
-async function setHold(a, hold) {
-  try {
-    if (hold) await api('POST', `/api/v1/admin/principals/${a.id}/hold`, { reason: 'paused by the owner' });
-    else await api('DELETE', `/api/v1/admin/principals/${a.id}/hold`);
-    schedule({ board: true });
-  } catch (e) { alertDialog('hold', e, a); }
-}
+function revoke(a) { return window.LyraLazyHosts.revoke(a); }
+function readmit(a) { return window.LyraLazyHosts.readmit(a); }
+function setHold(a, hold) { return window.LyraLazyHosts.setHold(a, hold); }
 
 let hostMenuSeq = 0, hostMenuScroll = 0;
 function avatarEditor(open) { return openPanel('avatar-editor', open); }
@@ -6988,62 +6413,15 @@ function syncChatsTabPopup() {
   tab.dataset.tip = on ? 'Chats. Click again, or press Tab, for unread chats' : '';
 }
 
-function openUnreadMenu(opts) {
-  closeNotifyMenu(false);
-  closeTaskPriorityMenu(false);
-  const o = opts || {};
-  cancelOutsideRefocus();
-  closeConvMenu(false);
-  closeMsgMenu(false);
-  if (!B.unreadQuickList(S.convs, S.view).length) { closeUnreadMenu(false); showUnreadNote(); return; }
-  const back = o.back && o.back !== document.body && !o.back.closest('#unread-menu') ? o.back : null;
-  withMenus(null, (M) => {                         // back may be a chat row, too
-    S.unreadMenu = { back, page: 1 };
-    M.renderUnreadMenu({ focusFirst: true });
-  });
+let composerExtrasLoad = null;
+function ensureComposerExtras() {
+  if (window.LyraComposerExtras) return Promise.resolve(window.LyraComposerExtras);
+  return composerExtrasLoad || (composerExtrasLoad = (MOD.lazy ? MOD.lazy.load('composer-extras') : Promise.resolve())
+    .then(() => window.LyraComposerExtras).finally(() => { composerExtrasLoad = null; }));
 }
-
-function closeUnreadMenu(restoreFocus) {
-  const menu = $('unread-menu');
-  const m = S.unreadMenu;
-  S.unreadMenu = null;
-  const tab = chatsTab();
-  syncChatsTabPopup();
-  if (menu.hidden) return;
-  const hadFocus = menu.contains(document.activeElement);
-  menu.hidden = true;
-  if (!restoreFocus) return;
-  const back = m && m.back && m.back.isConnected && m.back.getClientRects().length ? m.back : tab;
-  if (hadFocus || document.activeElement === document.body) back.focus({ preventScroll: true });
-}
-
-function showUnreadNote() {
-  const note = $('unread-note');
-  clearTimeout(S.unreadNoteTimer);
-  note.classList.remove('is-shown');
-  note.textContent = '';
-  const r = chatsTab().getBoundingClientRect();
-  note.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 200)) + 'px';
-  note.style.top = (r.bottom + 6) + 'px';
-  // A fresh text in the live region each time, so it is announced again.
-  requestAnimationFrame(() => {
-    note.textContent = 'No unread chats';
-    note.classList.add('is-shown');
-    S.unreadNoteTimer = setTimeout(() => {
-      note.classList.remove('is-shown');
-      S.unreadNoteTimer = setTimeout(() => { note.textContent = ''; }, 400);
-    }, 1800);
-  });
-}
-
-// A click outside closes it (the Chats tab toggles it itself); programmatic clicks count too.
-document.addEventListener('pointerdown', (ev) => {
-  if (!S.unreadMenu || ev.target.closest('#unread-menu') || ev.target.closest('.tab[data-tab="chats"]')) return;
-  const m = S.unreadMenu;
-  const hadFocus = $('unread-menu').contains(document.activeElement);
-  closeUnreadMenu(false);
-  if (hadFocus) refocusAfterOutsideClick(m.back || chatsTab(), ev.pointerId);
-});
+function openUnreadMenu(opts) { ensureComposerExtras().then((u) => u?.openUnreadMenu(opts), () => {}); }
+function closeUnreadMenu(restoreFocus) { window.LyraComposerExtras?.closeUnreadMenu(restoreFocus); }
+function showUnreadNote() { ensureComposerExtras().then((u) => u?.showUnreadNote(), () => {}); }
 
 // Defer outside-click refocus until pointerup/compatibility mousedown completes (canceling prior pending refocus).
 function cancelOutsideRefocus() {
@@ -7078,9 +6456,6 @@ function refocusAfterOutsideClick(back, pointerId, isLost = (ae) => $('unread-me
   const entry = { cancel: () => { if (!done) stop(); } };
   S.unreadRefocus = entry;
 }
-document.addEventListener('click', (ev) => {
-  if (S.unreadMenu && !ev.target.closest('#unread-menu') && !ev.target.closest('.tab[data-tab="chats"]')) closeUnreadMenu(false);
-}, true);
 document.querySelector('.conv-list-scroll').addEventListener('scroll', () => closeConvMenu(false), { passive: true });
 
 bindMenuKeys('msg-menu', closeMsgMenu, '.rx-strip [tabindex="0"], [role="menuitem"]:not([disabled]):not([aria-disabled="true"], .rx-more)', false);
@@ -7968,19 +7343,11 @@ function scrollToMessage(id, opts) {
   return scrollToTarget(msgNode(id), opts);
 }
 
-function focusQuestionCard(msgId, cardIndex, opts) {
-  const node = msgNode(msgId);
-  if (!node) return;
-  const card = cardIndex != null
-    ? node.querySelector(`.md-q[data-q-index="${CSS.escape(String(cardIndex))}"]`)
-    : null;
-  if (card) {
-    scrollToTarget(card, opts);
-    card.focus({ preventScroll: true });
-    return;
-  }
-  scrollToTarget(node, opts);
-  node.focus({ preventScroll: true });
+let threadNavLoad = null;
+function ensureThreadNav() {
+  if (window.LyraThreadNav) return Promise.resolve(window.LyraThreadNav);
+  return threadNavLoad || (threadNavLoad = (MOD.lazy ? MOD.lazy.load('thread-nav') : Promise.resolve())
+    .then(() => window.LyraThreadNav).finally(() => { threadNavLoad = null; }));
 }
 
 function showThread() {
@@ -7988,81 +7355,8 @@ function showThread() {
   if (!mqWide.matches && S.view.mobileChatView !== 'thread') { S.view.mobileChatView = 'thread'; saveView(); renderTabs(); }
 }
 
-async function jumpToQuestion(q) {
-  if (!q) return;
-  const key = B.questionKey(q);
-  S.needsKey = key;
-  S.currentQuestionKey = key;
-  if (!isGuest()) renderNeeds();
-  showThread();
-  await jumpToMessage(q.message_id, { convId: q.conversation_id, cardIndex: q.card_index });
-}
-
-// targetId: a message id. opts.convId: where it lives when known (search results); otherwise a
-// message that is not loaded is located first (GET /messages/{id}/location).
-// opts.miss: one text for every failure.
-async function jumpToMessage(targetId, opts) {
-  const id = Number(targetId);
-  if (!Number.isInteger(id) || id <= 0) return;
-  const o = opts || {};
-  closeRefChoiceMenu(false);
-  const seq = ++S.jump.seq;
-  const miss = (text) => toast(o.miss || text, 'bad');
-  const here = () => (S.conv && S.conv.id != null && S.msgsConvId === S.conv.id ? S.conv.id : null);
-  const ids = () => (here() != null ? S.msgs.map((m) => m.id) : []);
-  let known = o.convId != null ? Number(o.convId) : null;
-  let plan = B.jumpPlan(id, ids(), here(), known);
-  if (plan === 'locate') {
-    try {
-      known = (await api('GET', `/api/v1/messages/${id}/location`)).conversation_id;
-    } catch (e) {
-      if (seq === S.jump.seq && e.name !== 'AbortError') {
-        miss(e.status === 403 ? `Message #${id} is in a conversation you are not part of.`
-          : e.status === 404 ? `Message #${id} does not exist.` : `Could not find message #${id}.`);
-      }
-      return;
-    }
-    if (seq !== S.jump.seq) return;
-    plan = B.jumpPlan(id, ids(), here(), known);
-  }
-  if (plan !== 'open' && !threadVisible()) { showThread(); if (!mqWide.matches) $('conv-back').focus({ preventScroll: true }); }
-  const curConv = here();
-  const hitRun = (curConv != null && (known === curConv || plan === 'scroll')) ? findRunForMsgId(id, curConv) : null;
-  if (hitRun) {
-    markJump(hitRun.id, o.cardIndex);
-    const node = msgNode(hitRun.id);
-    if (node) applyJumpMark(node, { id: hitRun.id });
-    scrollToMessage(hitRun.id, { smooth: false });
-    ensureCompactRuns().then((ui) => {
-      if (ui && here() === S.conv?.id) ui.open(msgNode(hitRun.id), hitRun, { targetId: id });
-    }).catch(() => {});
-    return;
-  }
-  if (plan === 'scroll') {
-    markJump(id, o.cardIndex);
-    const node = msgNode(id);
-    if (node) applyJumpMark(node, { id });
-    if (o.cardIndex != null) focusQuestionCard(id, o.cardIndex, { smooth: true });
-    else scrollToMessage(id, { smooth: true });
-  } else if (plan === 'around') {
-    await loadWindow(B.aroundQuery(id), { jumpTo: id, cardIndex: o.cardIndex });
-    if (o.cardIndex != null && seq === S.jump.seq) focusQuestionCard(id, o.cardIndex);
-  } else if (known != null) {
-    let hasConv = S.convs.some((c) => c.id === known);
-    if (!hasConv) {
-      try { hasConv = !!(await fetchConvById(known)); } catch (e) { if (e.name === 'AbortError') return; hasConv = false; }
-      if (seq !== S.jump.seq) return;
-    }
-    if (hasConv) {
-      await openConv(known, { user: true, around: id, cardIndex: o.cardIndex });
-      if (o.cardIndex != null && seq === S.jump.seq) focusQuestionCard(id, o.cardIndex);
-    } else {
-      miss(`Message #${id} is in a conversation that is not on your list.`);
-    }
-  } else {
-    miss(`Message #${id} is in a conversation that is not on your list.`);
-  }
-}
+function jumpToQuestion(q) { return ensureThreadNav().then((u) => u?.jumpToQuestion(q)); }
+function jumpToMessage(targetId, opts) { return ensureThreadNav().then((u) => u?.jumpToMessage(targetId, opts)); }
 
 // Task #142: cross-conversation bare "#N" disambiguation popover when a visible Task #N also exists.
 // Shares S.jump.seq with jumpToMessage so newer clicks or dismissals always cancel slower lookups.
@@ -8088,51 +7382,14 @@ function closeRefChoiceMenu(restoreFocus) {
   if (restoreFocus && prior && prior.isConnected) prior.focus({ preventScroll: true });
 }
 
-async function handleMessageRefClick(targetId, ev) {
-  const id = Number(targetId);
-  if (!Number.isInteger(id) || id <= 0) return;
-  const anchor = ev && ev.currentTarget && ev.currentTarget.getBoundingClientRect ? ev.currentTarget : null;
-  if (anchor && refChoice.suppressAnchor === anchor) {
-    refChoice.suppressAnchor = null;
-    return;
-  }
-  refChoice.suppressAnchor = null;
-  closeRefChoiceMenu(false);
-  const currentConvId = S.conv && S.conv.id != null ? S.conv.id : null;
-
-  // 1. Already in the current conversation: jump immediately.
-  if (currentConvId != null && S.msgsConvId === currentConvId && S.msgs.some((m) => m.id === id)) {
-    jumpToMessage(id);
-    return;
-  }
-  // 2. No visible Task #N (including guests without task access): jump immediately.
-  const foundTask = findTaskWithProject(id);
-  if (!foundTask) {
-    jumpToMessage(id);
-    return;
-  }
-  // 3. Disambiguate against matching Task #N in ref-tips.js (shares S.jump.seq for cancellation).
-  const seq = ++S.jump.seq;
-  const navigation = S.navigation;
-  const hostRow = anchor && anchor.closest ? anchor.closest('.msg[data-msg-id]') : null;
-  const hostMsgId = hostRow ? hostRow.dataset.msgId : null;
-  const chipIdx = hostRow && anchor
-    ? Array.from(hostRow.querySelectorAll(`.md-msg-ref[data-msg-id="${id}"]`)).indexOf(anchor)
-    : -1;
-  const box = $('messages');
-  const r = anchor?.isConnected ? anchor.getBoundingClientRect() : null;
-  const br = r && box && box.contains(anchor) ? box.getBoundingClientRect() : null;
-  const wasVisibleAtClick = !!(r && (r.width || r.height)
-    && (!br || (r.bottom > br.top && r.top < br.bottom && r.right > br.left && r.left < br.right))
-    && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth);
-  const meta = { hostMsgId, chipIdx, wasVisibleAtClick, scrollTop: box ? box.scrollTop : 0, scrollLeft: box ? box.scrollLeft : 0 };
+function dispatchMessageRefDisambig(id, anchor, seq, navigation, currentConvId, meta) {
   if (window.LyraRefTips) {
     window.LyraRefTips.disambiguateMessageRef(id, anchor, seq, navigation, currentConvId, meta);
     return;
   }
   refChoice.pending = true;
   refChoice.anchor = anchor;
-  refChoice.wasVisibleAtClick = wasVisibleAtClick;
+  refChoice.wasVisibleAtClick = meta.wasVisibleAtClick;
   MOD.lazy.load('ref-tips').then(() => {
     if (seq !== S.jump.seq || navigation !== S.navigation || !refChoice.pending) return;
     window.LyraRefTips?.disambiguateMessageRef(id, anchor, seq, navigation, currentConvId, meta);
@@ -8141,6 +7398,12 @@ async function handleMessageRefClick(targetId, ev) {
     refChoice.pending = false;
     panelError(err);
   });
+}
+
+function handleMessageRefClick(targetId, ev) {
+  const anchor = ev && ev.currentTarget && ev.currentTarget.getBoundingClientRect ? ev.currentTarget : null;
+  const snap = anchor ? { currentTarget: anchor } : null;
+  return ensureThreadNav().then((u) => u?.handleMessageRefClick(targetId, snap));
 }
 
 bindMenuKeys('ref-choice-menu', closeRefChoiceMenu, '[role="menuitem"]');
@@ -8699,46 +7962,15 @@ function answeredLabel(author) {
   return 'Answered by ' + (author.display_name || author.handle);
 }
 
-function showWithdrawnCard(mid, index) {
-  const msg = S.msgs.find(item => item.id === mid);
-  if (!msg || msg.question_states?.[index] === 'withdrawn') return;
-  msg.question_states = { ...msg.question_states, [index]: 'withdrawn' };
-  S.qcards.delete(`${mid}:${index}`);
-  renderMessages({});
+let messageActionsLoad = null;
+function ensureMessageActions() {
+  if (window.LyraMessageActions) return Promise.resolve(window.LyraMessageActions);
+  return messageActionsLoad || (messageActionsLoad = (MOD.lazy ? MOD.lazy.load('message-actions') : Promise.resolve())
+    .then(() => window.LyraMessageActions).finally(() => { messageActionsLoad = null; }));
 }
-
-function reopenQuestionCard(mid, index) {
-  const key = `${mid}:${index}`;
-  const msg = S.msgs.find(item => item.id === mid);
-  const hasReply = !!(msg?.question_replies && Object.prototype.hasOwnProperty.call(msg.question_replies, index));
-  const wasClosed = !!msg && (msg.question_states?.[index] !== 'open' || hasReply);
-  const hadSubmitted = S.qcards.get(key)?.state === 'submitted';
-  if (!wasClosed && !hadSubmitted) return;
-  S.qcards.delete(key);
-  if (!msg) return;
-  msg.question_states = { ...msg.question_states, [index]: 'open' };
-  if (hasReply) {
-    const nextReplies = { ...msg.question_replies };
-    delete nextReplies[index];
-    msg.question_replies = nextReplies;
-  }
-  renderMessages({});
-}
-
-async function withdrawCard(mid, index) {
-  const draft = S.qcards.get(`${mid}:${index}`);
-  if (draft) draft.busy = 'withdraw';
-  try {
-    await api('POST', `/api/v1/questions/${mid}/${index}/withdraw`, {});
-  } catch (error) {
-    if (draft) draft.busy = false;
-    if (error.status === 409 && S.msgs.some(msg => msg.id === mid)) invalidate({ conv: true });
-    throw error;
-  }
-  showWithdrawnCard(mid, index);
-  try { await loadQuestions({ passive: false }); } catch (_e) { scheduleQuestions(); }
-  invalidate({ convs: true });
-}
+function showWithdrawnCard(mid, index) { return ensureMessageActions().then((u) => u?.showWithdrawnCard(mid, index)); }
+function reopenQuestionCard(mid, index) { return ensureMessageActions().then((u) => u?.reopenQuestionCard(mid, index)); }
+function withdrawCard(mid, index) { return ensureMessageActions().then((u) => u?.withdrawCard(mid, index)); }
 
 function questionsFor(m) {
   if (!MOD.md || m.id == null || m.local) return null;
@@ -8789,61 +8021,8 @@ function questionsFor(m) {
   };
 }
 
-// Answers go back as a reply to the question message, so reply_to marks the card answered after a
-// reload. In a group chat the reply @mentions the asking agent: replies route by mention there.
-async function sendQuestionReply(m, spec, q, summary, action, index, fromCardFocus) {
-  if (q.busy) return;
-  allowDisplayedThreadRead();
-  const thread = S.conv, readLimit = thread?.mentionReadLimit;
-  const historyGen = S.win.hasAfter ? S.win.gen : null;
-  const group = B.isGroup(S.conv);
-  const asker = m.sender && m.sender.kind === 'agent' && m.sender.handle ? m.sender.handle : null;
-  const body = (group || action === 'defer') && asker ? `@${asker} ${summary}` : summary;
-  const agent = group ? null : recipientAgent();
-  const modes = (agent && agent.presence && agent.presence.modes) || ['queue'];
-  if (!q.clientMsgId || q.lastBody !== body) q.clientMsgId = clientId();
-  q.lastBody = body;
-  const cardSel = index != null
-    ? `.msg[data-msg-id="${CSS.escape(String(m.id))}"] .md-q[data-q-index="${CSS.escape(String(index))}"]` : null;
-  const aeCard = document.activeElement?.closest?.('.md-q');
-  const hadCardFocus = !!fromCardFocus || !!(aeCard && cardSel && aeCard.matches(cardSel));
-  q.busy = action;
-  q.error = '';
-  let sent;
-  try {
-    const payload = { body, mode: modes.includes('queue') ? 'queue' : modes[0],
-      client_msg_id: q.clientMsgId, client_sent_at: now() };
-    if (action === 'answer' && index != null) payload.question_card_index = index;
-    sent = await api('POST', `/api/v1/messages/${m.id}/reply`, payload);
-  } catch (e) {
-    q.busy = false;
-    q.error = `Not sent: ${e.status ? e.message : 'network error'}. ${action === 'defer' ? 'Your note is kept.' : 'Your answers are kept.'}`;
-    renderMessages({});
-    if (hadCardFocus && cardSel && (!document.activeElement || document.activeElement === document.body)) {
-      const btn = document.querySelector(`${cardSel} [data-focus="${action === 'defer' ? 'defer:submit' : 'submit'}"]`);
-      if (btn && !btn.disabled) btn.focus({ preventScroll: true });
-    }
-    throw e;
-  }
-  q.replyId = sent?.message?.id ?? null;
-  q.clientMsgId = null;
-  try {
-    if (action === 'answer') {
-      q.state = 'submitted';
-      q.shown = {};
-      spec.questions.forEach((x) => { q.shown[x.id] = MOD.md.answerText(x, q.answers[x.id]); });
-    }
-    try { await loadQuestions({ passive: false }); } catch (_e) { scheduleQuestions(); }
-    try { if (await loadConvs()) renderConvList(); } catch (_e) { schedule({ convs: true }); }
-    if (historyGen == null) await refreshAfterSend(thread, readLimit);
-    else if (S.conv === thread && S.win.gen === historyGen) await reloadConv();
-  } finally {
-    q.busy = false;
-    if (action === 'defer' && S.conv === thread && S.questionKeys?.has(B.questionKey({message_id: m.id, card_index: index}))) {
-      q.error = 'Note sent. The card is still open; check that its title identifies only one card.';
-      renderMessages({});
-    }
-  }
+function sendQuestionReply(m, spec, q, summary, action, index, fromCardFocus) {
+  return ensureMessageActions().then((u) => u?.sendQuestionReply(m, spec, q, summary, action, index, fromCardFocus));
 }
 
 // --- group chats: per-recipient delivery ---------------------------------------------------
@@ -9201,71 +8380,9 @@ function reactionRow(m) {
     onToggle: (emoji) => toggleReaction(m, emoji) });
 }
 
-// The full picker acts on the message's id, so a redraw underneath it changes nothing.
-function openPicker(m, anchor, at) {
-  const cid = S.conv.id, row = () => document.querySelector(`#messages .msg[data-msg-id="${CSS.escape(String(m.id))}"]`);
-  MOD.rx.openPicker({ anchor, at, row, user: viewer().id, composer: $('composer'),
-    live: () => S.conv?.id === cid,
-    mine: (e) => B.hasReacted(shownReactions(currentMsg(m.id) || m), viewer().id, e),
-    onPick: (e) => toggleReaction(m, e),
-    back: () => (anchor && row()?.querySelector('.rx-add')) || row() });
-}
-
 function currentMsg(id) { return S.msgs.find((x) => x && x.id === id) || null; }
-
-function toggleReaction(m0, emoji) {
-  if (!S.conv || !B.canReact(S.conv, m0)) return;
-  const convId = S.conv.id;
-  const mid = m0.id;
-  const m = currentMsg(mid) || m0;
-  const desired = !B.hasReacted(shownReactions(m), viewer().id, emoji);
-  let per = S.rx.writes.get(mid);
-  if (!per) { per = new Map(); S.rx.writes.set(mid, per); }
-  const step = B.rxWant(per.get(emoji), desired);
-  per.set(emoji, Object.assign(step.entry, { settled: false }));
-  paintReactions(mid);
-  if (step.send !== null) runReactionWrite(convId, mid, emoji, step.send);
-}
-
-// One PUT or DELETE; then either the follow-up the user asked for meanwhile, or settle and re-read.
-async function runReactionWrite(convId, mid, emoji, add) {
-  let failed = null;
-  try { await api(add ? 'PUT' : 'DELETE', B.reactionPath(mid, emoji)); } catch (e) { failed = e; }
-  const per = S.rx.writes.get(mid);
-  const w = per && per.get(emoji);
-  if (!w) return;                                        // signed out meanwhile
-  const next = B.rxDone(w);
-  Object.assign(w, next.entry);
-  if (next.send !== null) { runReactionWrite(convId, mid, emoji, next.send); return; }
-  if (failed) {
-    per.delete(emoji);                                   // back to what the server last said
-    if (!per.size) S.rx.writes.delete(mid);
-    paintReactions(mid);
-    if (failed.name !== 'AbortError') toast(`Reaction not saved: ${failed.status ? failed.message : 'network error'}`, 'bad');
-  } else {
-    w.settled = true;                                    // shown until the re-read below confirms it
-  }
-  probeReactions(convId, mid);
-}
-
-// An authoritative list for one message (from a re-read that started at `at`), written to the open
-// thread (if it shows it) and to the cache; settled wishes are now part of it and stop overlaying.
-function commitReactions(convId, mid, reactions, at) {
-  // A transcript or reconnect read of this message that started later has landed: this one is stale.
-  if (B.staleRead(S.rx.shown, mid, at)) return false;
-  B.pruneShown(S.rx.shown, S.rx.inflight, performance.now(), S.rx.keepMs);
-  S.rx.shown.set(mid, { at, reactions: reactions.slice() });
-  const per = S.rx.writes.get(mid);
-  if (per) {
-    per.forEach((w, emoji) => { if (w.settled) per.delete(emoji); });
-    if (!per.size) S.rx.writes.delete(mid);
-  }
-  if (S.conv && S.conv.id === convId && S.msgsConvId === convId) S.msgs = B.patchReactions(S.msgs, mid, reactions);
-  paintReactions(mid);
-  const entry = S.cache.get(convId);                     // get, not lruGet: an update is not a visit
-  if (entry) entry.msgs = B.patchReactions(entry.msgs, mid, reactions);
-  return true;
-}
+function openPicker(m, anchor, at) { ensureMessageActions().then((u) => u?.openPicker(m, anchor, at), () => {}); }
+function toggleReaction(m0, emoji) { ensureMessageActions().then((u) => u?.toggleReaction(m0, emoji), () => {}); }
 
 // The rows a transcript read installs (never rows it did not return): each keeps a newer shown list,
 // or becomes the newest record, so an older read still out (from before a reconnect, a held page)
@@ -9292,8 +8409,13 @@ async function readMessages(path, passive = false, track = true) {
   }
 }
 
+function paintReactions(mid) {
+  const m = currentMsg(mid), el = msgNode(mid), b = el && el.querySelector('.bubble');
+  if (m && b && MOD.rx) MOD.rx.paint(b, reactionRow(m));
+}
+function probeReactions(cid, mid) { return ensureMessageActions().then((u) => u?.probeReactions(cid, mid), () => {}); }
+
 // Re-read a reaction for a visible or cached message, or one that may be in the incoming window.
-// Its newer read takes precedence over a window snapshot already in flight.
 function onReactionEvent(d) {
   const cid = d.conversation_id;
   const mid = d.message_id;
@@ -9304,45 +8426,7 @@ function onReactionEvent(d) {
   if (open || cached) probeReactions(cid, mid);
 }
 
-async function probeReactions(cid, mid) {
-  const seq = (S.rx.probe.get(mid) || 0) + 1;
-  S.rx.probe.set(mid, seq);
-  try {
-    const { r, at } = await readMessages(`/api/v1/conversations/${cid}/messages?${B.reactionProbeQuery(mid)}`, false, false);
-    if (S.rx.probe.get(mid) !== seq) return;             // a newer re-read of this message owns it
-    const m = (r.messages || []).find((x) => x && x.id === mid);
-    if (m && !commitReactions(cid, mid, m.reactions || [], at)) {
-      // Stale: what is shown came from a newer read. Settled wishes are part of that read too.
-      const per = S.rx.writes.get(mid);
-      if (per) { per.forEach((w, emoji) => { if (w.settled) per.delete(emoji); }); if (!per.size) S.rx.writes.delete(mid); }
-      paintReactions(mid);
-    }
-  } catch (_e) {
-    if (S.rx.probe.get(mid) !== seq) return;
-    // No confirmation: stop overlaying settled wishes (the next event or revalidation re-reads it).
-    const per = S.rx.writes.get(mid);
-    if (per) { per.forEach((w, emoji) => { if (w.settled) per.delete(emoji); }); if (!per.size) S.rx.writes.delete(mid); }
-    paintReactions(mid);
-  }
-}
-
-// Redraw one message's pills and quick button in place: no full re-render, focus and scroll kept.
-function paintReactions(mid) {
-  const m = currentMsg(mid);
-  const node = m && MOD.rx && document.querySelector(`#messages .msg[data-msg-id="${CSS.escape(String(mid))}"]`);
-  if (!node) return;
-  const box = $('messages');
-  const stick = B.atBottom(box, 4);
-  MOD.rx.paint(node.querySelector(':scope > .bubble'), reactionRow(m));
-  if (stick) box.scrollTop = box.scrollHeight;
-}
-
-// --- keyboard route through the thread (no Tab, section 8) ------------------------------------
-// From the start of the composer, Up enters the staged attachments, then the newest message.
-// Up and Down (Home, End) move between messages;
-// Enter, Space, Shift+F10 or the ContextMenu key open the message menu; Right steps into the message's
-// controls (pills, Reply, React), Left steps back; Escape goes from a control to its message
-// and from a message to the composer.
+// --- keyboard route through the thread (delegated to lazy thread-nav.js) ---------------------
 
 function threadRows() {
   return Array.from($('messages').querySelectorAll('.msg[data-msg-id]:not(.live)')).filter((r) => r.dataset.msgId);
@@ -9365,78 +8449,29 @@ function focusComposer() {
 }
 
 function enterThread(ev) {
-  const newest = threadRows().at(-1);
-  if (newest) { ev.preventDefault(); focusRow(newest); }
-  else if (!$('pinned-bar').hidden && $('pinned-bar').querySelector('.pinned-bar-jump')) {
-    ev.preventDefault(); $('pinned-bar').querySelector('.pinned-bar-jump').focus();
-  }
-  else if ($('task-strip').getClientRects().length) { ev.preventDefault(); $('task-strip').focus(); }
-  else { const hb = visHdrBtn(); if (hb) { ev.preventDefault(); hb.focus(); } }
+  if (window.LyraThreadNav) { window.LyraThreadNav.enterThread(ev); return; }
+  if (ev?.preventDefault) ev.preventDefault();
+  ensureThreadNav().then((u) => u?.enterThread(null), () => {});
 }
 
 function onMsgKey(ev, m) {
-  const row = ev.currentTarget;
+  if (window.LyraThreadNav) { window.LyraThreadNav.onMsgKey(ev, m); return; }
   if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) { onMsgContextMenu(ev, m); return; }
   if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.isComposing) return;
-  if (ev.target === row) {
-    if (ev.key === 'Enter' || ev.key === ' ') {
-      ev.preventDefault();
-      if (B.messageRef(m)) openMsgMenu(ev, m);         // every stored message has a menu (at least its ID)
-      return;
-    }
-    if (ev.key === 'ArrowRight') {
-      const c = rowControls(row);
-      if (c.length) { ev.preventDefault(); c[0].focus(); }
-      return;
-    }
-    const rows = threadRows();
-    if (ev.key === 'ArrowUp' && row === rows[0]) {
-      const pinJump = !$('pinned-bar').hidden ? $('pinned-bar').querySelector('.pinned-bar-jump') : null;
-      const above = pinJump || ($('task-strip').getClientRects().length ? $('task-strip') : visHdrBtn());
-      if (above) { ev.preventDefault(); above.focus(); return; }
-    }
-    const to = B.rowStep(rows.length, rows.indexOf(row), ev.key);
-    if (to === null) return;
-    ev.preventDefault();
-    if (to === 'composer') focusComposer(); else focusRow(rows[to]);
-    return;
+  if (ev.target === ev.currentTarget) {
+    if (!['Enter', ' ', 'ArrowUp', 'ArrowDown', 'ArrowRight', 'Home', 'End'].includes(ev.key)) return;
+  } else {
+    const ctl = ev.target?.closest?.('button, a[href]');
+    if (!ctl || ctl.closest('.md-q')) return;
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Escape'].includes(ev.key)) return;
   }
-  const ctl = ev.target.closest('button, a[href]');
-  if (!ctl || ctl.closest('.md-q')) return;           // question cards keep their own keys
-  const c = rowControls(row);
-  const to = B.controlStep(c.length, c.indexOf(ctl), ev.key);
-  if (to === null) return;
+  const snap = { key: ev.key, target: ev.target, currentTarget: ev.currentTarget, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, isComposing: false, preventDefault() {} };
   ev.preventDefault();
-  if (to === 'row') focusRow(row); else c[to].focus();
+  ensureThreadNav().then((u) => u?.onMsgKey(snap, m), () => {});
 }
 
-// A thread re-render keeps the keyboard where it was: the same message, pill or button.
-// Any control is found again by what it is: a pill by its emoji, the React button by its act, anything
-// else (Reply, a receipt, a quote, an #id chip) by its class and label, then by its place in the row.
-function rowFocusMark(box) {
-  const ae = document.activeElement;
-  const row = ae && box.contains(ae) ? ae.closest('.msg[data-msg-id]') : null;
-  if (!row || !row.dataset.msgId || ae.closest('.md-q')) return null;
-  if (ae === row) return { mid: row.dataset.msgId };
-  return { mid: row.dataset.msgId, hashKey: ae.dataset.hashKey, emoji: ae.dataset.emoji || null, act: ae.dataset.act || null,
-    cls: ae.className, label: ae.textContent, index: rowControls(row).indexOf(ae) };
-}
-
-function rowFocusRestore(box, mark) {
-  if (!mark || (document.activeElement && document.activeElement !== document.body)) return;
-  const row = box.querySelector(`.msg[data-msg-id="${CSS.escape(mark.mid)}"]`);
-  if (!row) return;
-  let el = null;
-  if (mark.hashKey) el = row.querySelector(`.md-hash[data-hash-key="${CSS.escape(mark.hashKey)}"]`);
-  else if (mark.emoji) el = row.querySelector(`.rx-pill[data-emoji="${CSS.escape(mark.emoji)}"]`);
-  else if (mark.act) el = row.querySelector(`.msg-foot [data-act="${CSS.escape(mark.act)}"]`);
-  else if (mark.cls !== undefined) {
-    const c = rowControls(row);
-    el = c.find((x) => x.className === mark.cls && x.textContent === mark.label)
-      || (mark.index >= 0 && c[mark.index] && c[mark.index].className === mark.cls ? c[mark.index] : null);
-  }
-  (el || row).focus({ preventScroll: true });
-}
+function rowFocusMark(box) { return window.LyraThreadNav ? window.LyraThreadNav.rowFocusMark(box) : null; }
+function rowFocusRestore(box, mark) { if (mark && window.LyraThreadNav) window.LyraThreadNav.rowFocusRestore(box, mark); }
 
 // --- message menu: right-click, the keyboard menu keys, or a long press or the sender's name on touch ---
 
@@ -9618,37 +8653,13 @@ function canInsertAttachmentRef() {
 }
 
 function openAttachmentCitation(id, name, triggerEl) {
-  const info = resolveAttachmentMeta(id, name);
-  if (!info.available) {
-    toast('Attachment is no longer available', 'bad');
-    return;
-  }
-  if (info.isFile) {
-    const chip = document.querySelector(`.file-chip[data-attachment-id="${Number(id)}"]`);
-    if (chip) {
-      chip.scrollIntoView({ block: 'center' });
-      chip.classList.remove('is-jump-target');
-      void chip.offsetWidth;
-      chip.classList.add('is-jump-target');
-      return;
-    }
-    const a = h('a', { href: passiveRead('/api/v1/attachments/' + Number(id)), download: info.filename || '' });
-    a.click();
-    return;
-  }
-  ensureImgPop().then((pop) => {
-    pop?.openCitation?.(id, attachmentUrl(id), info.filename || ('Attachment #' + id), triggerEl || null);
-  }).catch(() => {});
+  ensureComposerExtras().then((u) => u?.openAttachmentCitation(id, name, triggerEl), () => {});
 }
-
 function openAttachMenuFromChip(ev, chip) {
-  const id = Number(chip.dataset.attId);
-  if (!Number.isFinite(id) || id <= 0) return;
-  const name = chip.dataset.attName || ('Attachment #' + id);
-  const raw = chip.dataset.attRaw || '';
-  const loaded = findLoadedAttachment(id);
-  const image = loaded || { id, filename: name, kind: chip.dataset.attKind === 'file' ? 'file' : 'image' };
-  openAttachMenu(ev, { image, name, raw, anchorEl: chip });
+  if (window.LyraComposerExtras) { window.LyraComposerExtras.openAttachMenuFromChip(ev, chip); return; }
+  ev.preventDefault(); ev.stopPropagation();
+  const snap = { type: ev.type, clientX: ev.clientX, clientY: ev.clientY, currentTarget: ev.currentTarget, preventDefault() {}, stopPropagation() {} };
+  ensureComposerExtras().then((u) => { if (chip?.isConnected) u?.openAttachMenuFromChip(snap, chip); }, () => {});
 }
 
 function postedThumb(image) {
@@ -10471,101 +9482,16 @@ function buildRoute(el) {
 
 function updateMention() {
   if (TY.ime) return;
+  if (window.LyraComposerExtras) { window.LyraComposerExtras.updateMention(); return; }
   const ta = $('compose-body');
-  if (!inGroup() || ta.selectionStart !== ta.selectionEnd) { closeMention(); return; }
-  const q = B.mentionQuery(ta.value, ta.selectionStart);
-  const items = q ? groupMentions(q.query) : [];
-  if (!q || !items.length) { closeMention(); return; }
-  const prev = S.mention.open && S.mention.items[S.mention.sel] ? S.mention.items[S.mention.sel].handle : null;
-  S.mention = { open: true, items, q, sel: Math.max(0, items.findIndex((p) => p.handle === prev)) };
-  renderMention();
+  if (!inGroup() || !ta || ta.selectionStart !== ta.selectionEnd || !ta.value.includes('@')) return;
+  ensureComposerExtras().then((u) => u?.updateMention(), () => {});
 }
-
-function renderMention() {
-  const top = $('mention-list').scrollTop;                // a rebuild keeps the list where it was
-  const list = clear($('mention-list'));
-  const ta = $('compose-body');
-  const m = S.mention;
-  list.hidden = !m.open;
-  if (!m.open) {
-    ta.removeAttribute('aria-activedescendant');
-    ta.removeAttribute('aria-controls');
-    $('mention-status').textContent = '';
-    return;
-  }
-  const g = groupInfo();
-  m.items.forEach((p, i) => {
-    const isHuman = p.kind === 'owner' || p.kind === 'guest';
-    const live = isHuman ? p : (agentById(p.id) || p);
-    list.append(h('li', { id: 'mention-opt-' + i, role: 'option', class: 'mention-item', 'aria-selected': String(i === m.sel),
-      'data-handle': p.handle,
-      onpointerdown: (ev) => { ev.preventDefault(); pickMention(i); },
-      onmousemove: () => { if (m.sel !== i) { m.sel = i; renderMention(); } } },
-    avatar(p, 'xs', { status: isHuman ? null : presenceDot(live) }),
-    h('span', { class: 'mention-name', text: p.display_name }),
-    h('span', { class: 'mention-handle', text: '@' + p.handle }),
-    isHuman ? h('span', { class: 'pill mention-role-pill', text: p.kind === 'owner' ? 'Owner' : 'Guest' }) : loadBadges(live),
-    !isHuman && p.id === g.leaderId ? h('span', { class: 'mention-tag', text: S.conv.kind === 'task' ? 'leader' : 'manager' }) : null));
-  });
-  ta.setAttribute('aria-controls', 'mention-list');
-  ta.setAttribute('aria-activedescendant', 'mention-opt-' + m.sel);
-  list.scrollTop = top;
-  const opt = list.children[m.sel];
-  if (opt && opt.offsetTop < list.scrollTop) list.scrollTop = opt.offsetTop - 4;
-  else if (opt && opt.offsetTop + opt.offsetHeight > list.scrollTop + list.clientHeight) {
-    list.scrollTop = opt.offsetTop + opt.offsetHeight - list.clientHeight + 4;
-  }
-  const n = m.items.length;
-  const hasHumans = m.items.some((p) => p.kind === 'owner' || p.kind === 'guest');
-  const noun = hasHumans ? (n === 1 ? 'member' : 'members') : (n === 1 ? 'agent' : 'agents');
-  const text = `${n} ${noun} to mention, ${m.items[m.sel].display_name} selected`;
-  if ($('mention-status').textContent !== text) $('mention-status').textContent = text;
-}
-
-function pickMention(i) {
-  const p = S.mention.items[i];
-  const ta = $('compose-body');
-  // The list may be a frame behind the text: pick only what the text at the caret still offers.
-  const q = B.mentionQuery(ta.value, ta.selectionStart);
-  if (TY.ime || !p || !q || !groupMentions(q.query).some((x) => x.handle === p.handle)) { closeMention(); return; }
-  const r = B.applyMention(ta.value, q, p.handle);
-  ta.value = r.text;
-  ta.focus();
-  ta.setSelectionRange(r.caret, r.caret);
-  closeMention();
-  saveDraft();
-  autoGrow();
-  renderImages();
-  renderRoute();
-}
-
-function closeMention() {
-  if (!S.mention.open && $('mention-list').hidden) return;
-  S.mention = { open: false, items: [], sel: 0, q: null };
-  renderMention();
-}
-
-// Insert "[Attachment #id: name]" at the active editor caret (main composer or open inline comment).
-function insertAttachmentRefIntoEditor(refText) {
-  const compose = $('compose-body');
-  const le = S.lastEditable;
-  const useComment = !!(le && le !== compose && le.isConnected && le.offsetParent !== null && !le.disabled && !le.readOnly);
-  const target = useComment ? le : compose;
-  if (!target || target.disabled || target.readOnly) return;
-  B.insertAtSelection(target, refText);
-  if (target === compose) {
-    autoGrow();
-    saveDraft();
-    renderImages();
-  } else {
-    target.dispatchEvent(new Event('input', { bubbles: true }));
-  }
-}
-
-function insertAttachmentRef(item) {
-  if (!item || !item.image) return;                          // still uploading
-  insertAttachmentRefIntoEditor(item.raw || B.attachmentRef(item.image, item.name));
-}
+function renderMention() { window.LyraComposerExtras?.renderMention(); }
+function pickMention(i) { window.LyraComposerExtras?.pickMention(i); }
+function closeMention() { if (S.mention.open || !$('mention-list').hidden) window.LyraComposerExtras?.closeMention(); }
+function insertAttachmentRefIntoEditor(refText) { ensureComposerExtras().then((u) => u?.insertAttachmentRefIntoEditor(refText), () => {}); }
+function insertAttachmentRef(item) { if (item?.image) ensureComposerExtras().then((u) => u?.insertAttachmentRef(item), () => {}); }
 
 function setAttachTip(text) {
   $('compose-attach-tip').setAttribute('data-tip', text);
@@ -10593,12 +9519,7 @@ function expiredAttachment(e) {
   return (e.status === 404 && e.data?.error === 'no_attachment') || (e.status === 410 && e.data?.error === 'attachment_gone');
 }
 
-// Only a definitive response can mark a draft attachment missing.
-async function missingAttachment(id) {
-  try { await api('GET', passiveRead('/api/v1/attachments/' + id + '?metadata=1'), undefined, {}, { timeoutMs: 10000 }); }
-  catch (e) { return expiredAttachment(e); }
-  return false;
-}
+function missingAttachment(id) { return ensureComposerExtras().then((u) => u ? u.missingAttachment(id) : false); }
 
 function canAttach() {
   if (!S.conv || S.conv.read_only) return false;
@@ -11299,29 +10220,11 @@ document.querySelectorAll('dialog [data-close]').forEach((b) => b.addEventListen
 // =============================================================================
 
 let storageSnapshot = null;
-
-function loadStorageSnapshot() {
-  if (isGuest() || !S.board || currentTab() !== 'senate' || senateTab() === 'servers'
-    || storageSnapshot?.loading || Date.now() - (storageSnapshot?.readAt || 0) < 30000) return;
-  const snapshot = { data: storageSnapshot?.data, loading: true };
-  storageSnapshot = snapshot;
-  api('GET', '/api/v1/admin/storage').then(({ storage }) => {
-    if (storageSnapshot !== snapshot) return;
-    Object.assign(snapshot, { data: storage, loading: false, readAt: Date.now() });
-    renderSenate(true);
-  }).catch(() => {
-    if (storageSnapshot === snapshot) Object.assign(snapshot, { loading: false, readAt: Date.now() });
-  });
-}
-
 let senateLoadSeq = 0;
 let senateLoading = false;
 function renderSenate(passive = false) {
-  if (isGuest() || !S.board) return;
-  if (currentTab() !== 'senate') return;
+  if (isGuest() || !S.board || currentTab() !== 'senate') return;
   renderSenateTabs();
-  loadStorageSnapshot();
-  const pane = $('pane-senate');
   if (!MOD.senate) {
     if (window.LyraSenate) {
       MOD.senate = window.LyraSenate;
@@ -11334,32 +10237,18 @@ function renderSenate(passive = false) {
         senateLoading = true;
         ensureSenate().then(() => {
           senateLoading = false;
-          if (seq !== senateLoadSeq || isGuest() || !S.board || currentTab() !== 'senate') return;
-          renderSenate(false);
+          if (seq === senateLoadSeq && !isGuest() && S.board && currentTab() === 'senate') renderSenate(false);
         }, (err) => {
           senateLoading = false;
-          if (seq !== senateLoadSeq || isGuest() || !S.board || currentTab() !== 'senate') return;
-          if (statusHost) renderLazyError(statusHost, () => renderSenate(false), err);
+          if (seq === senateLoadSeq && !isGuest() && S.board && currentTab() === 'senate' && statusHost) {
+            renderLazyError(statusHost, () => renderSenate(false), err);
+          }
         });
       }
       return;
     }
   }
-  const board = S.board;
-  const storage = board.server_storage || storageSnapshot?.data || null;
-  const signature = JSON.stringify([viewer(), board.owner, board.agents, board.consul, board.consuls, board.senators,
-    board.senate_invites, board.role_badges, board.read_own_ids, board.charter_revisions, board.charter_counts,
-    board.charter_migration_notice, board.invites, board.pools, currentRosterOrder(), storage,
-    S.view.senateTab, Math.floor(now() / 60)]);
-  if (passive && paneRenderKeys.get(pane) === signature) {
-    window.syncSenateNotebooks?.();
-    return;
-  }
-  B.preserveScroll(pane, () => {
-    MOD.senate.renderBody(storage);
-  });
-  paneRenderKeys.set(pane, signature);
-  window.syncSenateNotebooks?.();
+  MOD.senate.renderPane(passive);
 }
 
 const LAZY_SENATE_FORMS = new Set(['senate-form', 'role-badge-form', 'senator-form', 'pool-rename-form', 'invite-form',
@@ -11383,10 +10272,7 @@ const openSenateSubtab = setSenateTab;
 const mqReduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
 
-function boardConsuls() {
-  if (Array.isArray(S.board.consuls)) return S.board.consuls;
-  return S.board.consul ? [S.board.consul] : [];
-}
+function boardConsuls() { return window.LyraLazyHosts.boardConsuls(); }
 
 // The control a keyboard user lands on (Jobs #4698). select.js shows the native select on coarse pointers and its
 // own trigger otherwise, marking the other aria-hidden with tabindex -1, so take the first live control.
@@ -11427,30 +10313,9 @@ let showCodeSeq = 0;
 
 // --- Senate Servers: offline world map, filterable node list, add, edit and delete ---------
 
-async function loadServers() {
-  if (isGuest()) return;
-  const sv = S.servers;
-  const seq = ++sv.seq;
-  sv.loading = true;
-  try {
-    const r = await api('GET', '/api/v1/servers');
-    if (seq !== sv.seq) return;
-    sv.list = r.servers || [];
-    sv.loaded = true;
-    sv.forbidden = false;
-    sv.error = '';
-    if (sv.selectedId != null && !sv.list.some((n) => n.id === sv.selectedId)) sv.selectedId = null;
-  } catch (e) {
-    if (seq !== sv.seq) return;
-    if (e.status === 403) { sv.forbidden = true; sv.loaded = true; sv.list = []; sv.error = ''; }
-    else if (e.status !== 401 && e.name !== 'AbortError') {
-      sv.loaded = true;                       // the tab shows, with the error, and the next event retries
-      sv.error = `Could not load the servers: ${e.message}`;
-    }
-  }
-  if (seq === sv.seq) sv.loading = false;
-  if (S.board && S.view) renderSenateTabs(true);
-  if ($('qs-dialog')?.open) { S.qs.all = quickItems(); renderQuick(); }
+function loadServers() {
+  if (window.LyraLazyHosts) return window.LyraLazyHosts.loadServers();
+  return ensureSenate().then(() => window.LyraLazyHosts?.loadServers());
 }
 
 function scheduleServers() {
@@ -11552,89 +10417,9 @@ function agentProviderKey(a) {
   return providerKey(raw);
 }
 
-function ensureAgentPageVisible(agentId) {
-  if (!S.board) return;
-  const agents = S.board.agents || [];
-  const target = agentById(agentId);
-  if (!target) return;
-  const admitted = agents.filter((a) => a.status === 'admitted');
-  if (target.status !== 'admitted') {
-    const revoked = stableAgents(agents.filter((a) => a.status !== 'admitted'), true);
-    const idx = revoked.findIndex((a) => a.id === target.id);
-    if (idx >= 0) S.agentPages.revoked = B.pageForIndex(idx, B.LIST_PAGE_SIZE);
-    return;
-  }
-  const byProvider = S.view.agentGroupMode === 'provider';
-  const provKey = agentProviderKey(target);
-  let items;
-  if (byProvider) {
-    if (S.view.expandedProviderIds && S.view.expandedProviderIds.includes(provKey)) {
-      S.view.expandedProviderIds = S.view.expandedProviderIds.filter((k) => k !== provKey);
-    }
-    items = providerRosterItems(provKey, (S.board.pools || []).filter(p => providerKey(p.provider) === provKey),
-      admitted.filter(a => !a.pool && agentProviderKey(a) === provKey), admitted);
-  } else items = machineRosterItems(admitted);
-  for (const [index, item] of items.entries()) {
-    const ai = item.agents.findIndex(a => a.id === agentId);
-    if (ai >= 0) {
-      const page = B.pageForIndex(index, B.LIST_PAGE_SIZE);
-      if (byProvider) S.agentPages.pools[provKey] = page;
-      else S.agentPages.hosts = page;
-      S.agentPages.groups[item.scope] = B.pageForIndex(ai, B.LIST_PAGE_SIZE);
-      break;
-    }
-  }
-}
-
-function openRosterAgent(agentId) {
-  if (isGuest()) return;
-  const a = agentById(agentId);
-  if (!a || a.status !== 'admitted') return;
-  if (!S.view.expandedAgentIds.includes(a.id)) S.view.expandedAgentIds.push(a.id);
-  // In "By provider" mode, expandedProviderIds tracks collapsed providers: reveal only this agent's provider.
-  const provKey = agentProviderKey(a);
-  if (S.view.expandedProviderIds && S.view.expandedProviderIds.includes(provKey)) {
-    S.view.expandedProviderIds = S.view.expandedProviderIds.filter((k) => k !== provKey);
-  }
-  ensureAgentPageVisible(a.id);
-  S.focusedAgentId = a.id;
-  if (!mqDesktop.matches) S.view.activeTab = 'agents';
-  else if (S.view.sidebarCollapsed) { S.view.sidebarCollapsed = false; applySidebar(); }
-  saveView();
-  renderTabs();
-  renderAgents();
-  trackRecentView();
-  requestAnimationFrame(() => {
-    const row = Array.from(document.querySelectorAll(`.agent[data-agent-id="${a.id}"] .agent-main`))
-      .find((el) => el.getClientRects().length);
-    if (row) { row.scrollIntoView({ block: 'center' }); row.focus({ preventScroll: true }); }
-  });
-}
-
-function openSectionFromQuick(section) {
-  if (section === 'senate' || section === 'servers') { openSenateSubtab('governance'); return; }
-  if (section === 'chats') {
-    if (isPhoneViewport()) widgetsUI?.leave();     // Task #356 R3: the list replaces the thread on a phone
-    S.view.activeTab = 'chats';
-    S.view.mobileChatView = 'list';
-    saveView();
-    renderTabs();
-    trackRecentView();
-    maybeMarkRead();
-    return;
-  }
-  if (section === 'projects') {
-    widgetsUI?.leave();
-    S.view.activeTab = 'projects';
-    S.view.projectView = 'list';
-    saveView();
-    renderTabs();
-    renderProjects(false, true);
-    trackRecentView();
-    return;
-  }
-  setTab(section);
-}
+function ensureAgentPageVisible(agentId) { window.LyraLazyHosts?.ensureAgentPageVisible(agentId); }
+function openRosterAgent(agentId) { ensureThreadNav().then((u) => u?.openRosterAgent(agentId), () => {}); }
+function openSectionFromQuick(section) { ensureThreadNav().then((u) => u?.openSectionFromQuick(section), () => {}); }
 
 function currentView() {
   if (!S.view || !S.board) return null;
@@ -11780,30 +10565,8 @@ function syncChatTabFromView(v) {
   activeChatTabKey = MOD.recent ? MOD.recent.viewKey(v) : null;
 }
 
-async function openConvInNewTab(id, opts) {
-  const entry = { type: 'conv', id };
-  const bg = !!(opts && opts.background);
-  if (!S.convs.some((c) => c.id === id) && S.convArchive.archived_count > 0) {
-    try { await fetchConvById(id); } catch (e) { if (e.name === 'AbortError') return; }
-  }
-  if (chatTabs && isValidChatTab(entry)) {
-    const anchorKey = ensureActiveChatTabSeeded();
-    chatTabs.open(entry, anchorKey ? { activeKey: anchorKey, afterKey: anchorKey } : undefined);
-  }
-  if (bg) renderChatTabs();
-  else openConv(id, { user: true });
-}
-
-function openAgentInNewTab(a) {
-  if (!a || isGuest()) return;
-  const dm = convWithAgent(a.id);
-  const entry = dm ? { type: 'conv', id: dm.id } : { type: 'agent', id: a.id };
-  if (chatTabs && isValidChatTab(entry)) {
-    const anchorKey = ensureActiveChatTabSeeded();
-    chatTabs.open(entry, anchorKey ? { activeKey: anchorKey, afterKey: anchorKey } : undefined);
-  }
-  openWith(a);
-}
+function openConvInNewTab(id, opts) { return ensureThreadNav().then((u) => u?.openConvInNewTab(id, opts)); }
+function openAgentInNewTab(a) { ensureThreadNav().then((u) => u?.openAgentInNewTab(a), () => {}); }
 
 function jumplistValidator() {
   const all = jumpTargets();
@@ -11818,55 +10581,8 @@ function jumplistValidator() {
   return { byKey, isValid };
 }
 
-function nearestPriorOpenTabKey(excludeKey) {
-  if (!jumplist || !chatTabs || !MOD.recent) return null;
-  const list = jumplist.entries();
-  const curIdx = jumplist.index();
-  for (let i = curIdx - 1; i >= 0; i--) {
-    const e = list[i];
-    if (!e || (e.type !== 'conv' && e.type !== 'agent' && e.type !== 'human')) continue;
-    const k = MOD.recent.viewKey(e);
-    if (k && k !== excludeKey && chatTabs.has(k) && isValidChatTab(e)) return k;
-  }
-  return null;
-}
-
-function openChatTabEntry(entry, opts) {
-  if (!entry) return;
-  if (entry.type === 'conv') {
-    openConv(entry.id, { user: true });
-  } else if (entry.type === 'agent') {
-    const a = agentById(entry.id);
-    if (a) openWith(a, opts || undefined);
-  } else if (entry.type === 'human') {
-    const p = (S.people || []).find((x) => x.id === entry.id);
-    if (p) openWithHuman(p, opts || undefined);
-  }
-}
-
-function closeChatTab(key, focusNeighbor = false) {
-  if (!chatTabs || !MOD.recent) return;
-  const cur = activeChatView();
-  const curKey = cur ? MOD.recent.viewKey(cur) : null;
-  const wasSingle = chatTabs.size() <= 1;
-  if (wasSingle && key === curKey) return;
-  const priorKey = key === curKey ? nearestPriorOpenTabKey(key) : null;
-  const res = chatTabs.close(key, priorKey ? { priorKey } : undefined);
-  if (!res.removed) return;
-  if (key === curKey && res.next) {
-    activeChatTabKey = MOD.recent.viewKey(res.next);
-    openChatTabEntry(res.next, { focusComposer: false });
-  } else {
-    renderChatTabs();
-  }
-  if (focusNeighbor) {
-    const targetKey = res.next ? MOD.recent.viewKey(res.next) : null;
-    const list = $('chat-tabs-list');
-    const btn = (targetKey && list.querySelector(`.chat-tab[data-tab-key="${CSS.escape(targetKey)}"] .chat-tab-open`))
-      || list.querySelector('.chat-tab-open');
-    if (btn) btn.focus({ preventScroll: true });
-  }
-}
+function openChatTabEntry(entry, opts) { ensureThreadNav().then((u) => u?.openChatTabEntry(entry, opts), () => {}); }
+function closeChatTab(key, focusNeighbor = false) { ensureThreadNav().then((u) => u?.closeChatTab(key, focusNeighbor), () => {}); }
 
 function chatTabMeta(entry) {
   if (entry.type === 'conv') {
@@ -12128,21 +10844,9 @@ function hasFloatingOverlayOpen() {
 }
 
 function stepJumplist(dir) {
-  if (!jumplist || !S.board || $('main').hidden) return false;
-  const { byKey, isValid } = jumplistValidator();
-  const target = dir < 0 ? jumplist.back(isValid) : jumplist.forward(isValid);
-  if (!target) { renderChatTabs(); return false; }
-  const item = resolveRecentItem(target, byKey);
-  if (!item || typeof item.run !== 'function') { renderChatTabs(); return false; }
-  cancelComposerFocus();
-  jumplistRestoring = true;
-  try {
-    item.run();
-  } finally {
-    jumplistRestoring = false;
-    renderChatTabs();
-  }
-  return true;
+  if (window.LyraThreadNav) return window.LyraThreadNav.stepJumplist(dir);
+  ensureThreadNav().then((u) => u?.stepJumplist(dir), () => {});
+  return false;
 }
 
 // The chat tab back/forward buttons also need the current destinations before Search loads.
@@ -12255,69 +10959,9 @@ function openQuick() {
   });
 }
 
-function stepConversation(dir) {
-  const flat = orderedConvs().flat;
-  if (!flat.length) return;
-  const at = S.conv && S.conv.id != null ? flat.findIndex((c) => c.id === S.conv.id) : -1;
-  const next = flat[Math.max(0, Math.min(flat.length - 1, at === -1 ? 0 : at + dir))];
-  if (next) openConv(next.id, { user: true });
-}
-
-// Step through Needs you in display order.
-function stepNeeds(dir) {
-  const items = isGuest()
-    ? mentionNeeds().map((c) => ({ key: `m:${c.id}`, kind: 'mention', c }))
-    : (S.questions || []).map((q) => ({ key: B.questionKey(q), kind: 'question', q }))
-        .concat((S.board?.comment_needs || []).map((c) => ({ key: `c:${c.thread_id}`, kind: 'comment', c })))
-        .concat(policyWaits())
-        .concat(S.needs.map((n) => ({ key: `a:${n.agent.id}`, kind: 'agent', n })));
-  const nextKey = B.nextNeedsKey(items.map((x) => x.key), S.needsKey, dir);
-  if (!nextKey) return;
-  const next = items.find((x) => x.key === nextKey);
-  if (!next) return;
-  const idx = items.findIndex((x) => x.key === nextKey);
-  if (idx >= 0) {
-    if (!isGuest()) {
-      const qLen = (S.questions || []).length;
-      if (next.kind === 'question' && idx >= 3 && !S.questionsExpanded) S.questionsExpanded = true;
-      const hiddenCount = !S.questionsExpanded && qLen > 3 ? qLen - 3 : 0;
-      const rowIdx = next.kind === 'question' ? idx : idx - hiddenCount;
-      S.needsPage = B.pageForIndex(Math.max(0, rowIdx), B.LIST_PAGE_SIZE);
-    } else {
-      S.needsPage = B.pageForIndex(idx, B.LIST_PAGE_SIZE);
-    }
-  }
-  S.needsKey = next.key;
-  if (next.kind === 'mention') {
-    renderNeeds();
-    openConv(next.c.id, { user: true });
-    return;
-  }
-  if (next.kind === 'wait') { openPolicyWait(next); return; }
-  if (next.kind === 'comment') {
-    renderNeeds();
-    openConv(next.c.conversation_id, { user: true, around: next.c.message_id,
-      commentThreadId: next.c.thread_id, commentMessageId: next.c.message_id });
-    return;
-  }
-  if (next.kind === 'question') {
-    jumpToQuestion(next.q);
-    return;
-  }
-  S.currentQuestionKey = null;
-  renderNeeds();
-  openWith(next.n.agent);
-}
-
-// x: next unread conversation after the current one (wraps).
-function nextUnread() {
-  const flat = orderedConvs().all;
-  const at = S.conv && S.conv.id != null ? flat.findIndex((c) => c.id === S.conv.id) : -1;
-  for (let i = 1; i <= flat.length; i++) {
-    const c = flat[(at + i + flat.length) % flat.length];
-    if (B.ownerUnread(c, S.view)) { openConv(c.id, { user: true }); return; }
-  }
-}
+function stepConversation(dir) { ensureThreadNav().then((u) => u?.stepConversation(dir), () => {}); }
+function stepNeeds(dir) { ensureThreadNav().then((u) => u?.stepNeeds(dir), () => {}); }
+function nextUnread() { ensureThreadNav().then((u) => u?.nextUnread(), () => {}); }
 
 // Tab never moves focus between controls, except on sign-in; in-mention picks handle, plain idle Tab opens unread menu.
 document.addEventListener('keydown', (ev) => {
@@ -12338,63 +10982,15 @@ document.addEventListener('keydown', (ev) => {
 }, true);
 
 const hoverPt = { x: 0, y: 0, ok: 0 };
-const PAGER_SCOPE = '.conv-kids,.conv-group,.pool-tile,.pool-loose,.provider-section,.member-picker,.nb-root,.skill-root,.am-diary,.wi-section,#members-body,.invites-closed,#invites,.admin-section,.servers-list-col,.proj-list,.proj-detail,#thread-search,#unread-menu,#pinned-popover,#needs,#guest-needs,#roster-groups,.rail-group,.drawer-section-box,.ga-panel,dialog[open]';
 for (const ev of ['pointermove', 'pointerdown']) document.addEventListener(ev, (e) => {
   hoverPt.ok = e.pointerType !== 'touch' && (hoverPt.x = e.clientX, hoverPt.y = e.clientY, 1);
 }, { passive: true, capture: true });
 document.addEventListener('pointerleave', () => { hoverPt.ok = 0; });
 window.addEventListener('blur', () => { hoverPt.ok = 0; });
 
-function hoveredPagerAt(x, y) {
-  if ([...document.querySelectorAll('.ctx-menu:not(#unread-menu):not([hidden]),[role="listbox"]:not([hidden]),#lightbox:not([hidden])')].some((e) => e.getClientRects().length)) return null;
-  const scope = [...document.querySelectorAll('dialog[open]')].filter((d) => d.getClientRects().length).pop()
-    || [$('unread-menu'), $('pinned-popover')].find((e) => e && !e.hidden && e.getClientRects().length);
-  if (scope) {
-    const r = scope.getBoundingClientRect();
-    if (x < r.left || x > r.right || y < r.top || y > r.bottom) return null;
-  }
-  const root = scope || document.body;
-  const top = (document.elementsFromPoint(x, y) || []).find((e) => e instanceof Element && root.contains(e));
-  if (!top) return null;
-  const dir = top.closest('.pager,.task-pager');
-  if (dir && root.contains(dir) && dir.getClientRects().length) return { pager: dir, host: dir.closest(PAGER_SCOPE) || root };
-  for (let n = top; n && root.contains(n); n = n.parentElement) {
-    if (n.matches?.(PAGER_SCOPE)) {
-      const list = [...n.querySelectorAll('.pager,.task-pager')].filter((p) => {
-        if (!p.getClientRects().length) return false;
-        for (let c = p.parentElement; c && c !== n; c = c.parentElement) if (c.matches?.(PAGER_SCOPE) && !c.contains(top)) return false;
-        return true;
-      });
-      if (list.length) {
-        const dy = (p) => Math.abs(p.getBoundingClientRect().top - y);
-        return { pager: list.reduce((a, b) => (dy(a) <= dy(b) ? a : b)), host: n };
-      }
-    }
-    if (n === root) break;
-  }
-  return null;
-}
-
 document.addEventListener('keydown', (ev) => {
   if ($('main').hidden) return;
   const key = ev.key;
-  if ((key === 'a' || key === 'd') && !ev.defaultPrevented && !ev.ctrlKey && !ev.metaKey && !ev.altKey
-      && !ev.shiftKey && !ev.repeat && !ev.isComposing && ev.keyCode !== 229
-      && mqFineDesktop.matches && !isPhoneViewport() && hoverPt.ok
-      && !isTyping(ev.target) && !isTyping(document.activeElement)) {
-    const hit = hoveredPagerAt(hoverPt.x, hoverPt.y);
-    const btn = hit?.pager.querySelector(`[data-pager-dir="${key === 'a' ? 'prev' : 'next'}"]`);
-    if (btn && !btn.disabled) {
-      ev.preventDefault();
-      const prev = document.activeElement, inHost = !!(prev && prev !== document.body && hit.host.contains(prev));
-      B._hoverPaging = true;
-      try { btn.click(); } finally { B._hoverPaging = false; }
-      if (inHost && !prev.isConnected) hit.host.querySelector('.pager-btn:not(:disabled),.task-pager-step:not(:disabled),button:not(:disabled)')?.focus({ preventScroll: true });
-      else if (prev?.isConnected && document.activeElement !== prev) prev.focus({ preventScroll: true });
-      else if ((!prev || prev === document.body) && document.activeElement !== document.body) document.activeElement?.blur();
-    }
-    return;
-  }
   if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && key.toLowerCase() === 'k') {
     ev.preventDefault();
     openQuick();
@@ -12405,56 +11001,24 @@ document.addEventListener('keydown', (ev) => {
   if (key === 'Escape' && pgState) { ev.preventDefault(); closeProjectGuests(true); return; }
   if (key === 'Escape' && !$('host-menu').hidden) { closeHostMenu(true); return; }
   if (key === 'Escape' && !$('agent-menu').hidden) { closeAgentMenu(true); return; }
-  if (ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && !ev.isComposing
-    && (key.toLowerCase() === 'o' || key.toLowerCase() === 'i')) {
-    if (!S.board || $('main').hidden || isTyping(ev.target) || hasFloatingOverlayOpen() || isPhoneViewport()) return;
-    ev.preventDefault();
-    stepJumplist(key.toLowerCase() === 'o' ? -1 : 1);
-    return;
-  }
-  if (anyDialogOpen()) return;
-  if (ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && (key === 'ArrowUp' || key === 'ArrowDown')) {
-    ev.preventDefault();
-    stepConversation(key === 'ArrowUp' ? -1 : 1);
-    return;
-  }
-  if (isTyping(ev.target) || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-  if (key >= '0' && key <= '9' && !ev.defaultPrevented && !ev.shiftKey && !ev.repeat && !ev.isComposing && ev.keyCode !== 229
+  if (!anyDialogOpen() && !isTyping(ev.target) && !ev.ctrlKey && !ev.metaKey && !ev.altKey
+      && key >= '0' && key <= '9' && !ev.defaultPrevented && !ev.shiftKey && !ev.repeat && !ev.isComposing && ev.keyCode !== 229
       && mqFineDesktop.matches && !isPhoneViewport() && !isTyping(document.activeElement)
       && atriumUI?.on('key', ev, hoverPt)) return;
-  if (['j', 'k'].includes(key) && currentTab() === 'chats' && !ev.target.closest('[role="menu"], [role="listbox"], [role="combobox"]')) {
-    ev.preventDefault(); stepConversation(key === 'j' ? 1 : -1);
-  } else if (key.toLowerCase() === 'm' && currentTab() === 'chats' && S.conv && B.isGroup(S.conv)) {
-    ev.preventDefault(); lazyOpenMembers(S.conv.id, [...$('conv-header').querySelectorAll('[aria-controls="members-drawer"]')].find(b=>b.getClientRects().length));
-  } else if (key === 'i' && !ev.shiftKey && !ev.isComposing && !isPhoneViewport() && currentTab() === 'chats'
-      && !hasFloatingOverlayOpen() && !(ev.target && ev.target.closest && ev.target.closest('[role="menu"], [role="listbox"], [role="combobox"]'))) {
-    if (!$('composer').hidden && !$('compose-body').disabled && !$('compose-body').readOnly && $('compose-body').getClientRects().length) {
-      ev.preventDefault();
-      $('compose-body').focus();
-    }
-  } else if (key === '/') {
-    if (!$('composer').hidden) { ev.preventDefault(); setTab('chats'); $('compose-body').focus(); }
-  } else if (key === '?') {
-    ev.preventDefault();
-    $('help-dialog').showModal();
-  } else if (key === 'n' || key === 'N') {
-    ev.preventDefault();
-    stepNeeds(key === 'N' ? -1 : 1);
-  } else if (key.toLowerCase() === 'x') {
-    ev.preventDefault();
-    nextUnread();
-  } else if (key.toLowerCase() === 'h') {
-    ev.preventDefault();
-    toggleSidebar();
-  } else if (S.conv?.id != null && (key === 'f' || key === 'F' || ((key === 'w' || key === 'W') && !ev.shiftKey && !ev.isComposing && (!$('ext-thread-view') || $('ext-thread-view').hidden) && !ev.target.closest('[role="menu"],[role="listbox"],[role="combobox"]')))) {
-    ev.preventDefault();
-    showThread();
-    if (key === 'f' || key === 'F') openThreadSearch();
-    else {
-      const anchor = visHdrBtn('.conv-widgets-btn, .conv-face-btn, .task-badge-btn, .conv-overflow-btn') || { x: 24, y: 96 };
-      openLiveWidgets(anchor, S.conv.id, { triggerEl: document.activeElement });
-    }
-  }
+  if (window.LyraThreadNav) { window.LyraThreadNav.onGlobalKey(ev); return; }
+  const kl = key.toLowerCase();
+  const isJump = !isTyping(ev.target) && ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && !ev.isComposing && (kl === 'o' || kl === 'i');
+  const isAltStep = !anyDialogOpen() && ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && (key === 'ArrowUp' || key === 'ArrowDown');
+  const isPlain = !ev.ctrlKey && !ev.metaKey && !ev.altKey && !isTyping(ev.target)
+    && (((key === 'a' || key === 'd') && !ev.shiftKey && hoverPt.ok)
+      || (!anyDialogOpen() && ['j', 'k', 'm', 'i', '/', '?', 'n', 'x', 'h', 'f', 'w'].includes(kl)));
+  if (!isJump && !isAltStep && !isPlain) return;
+  if (isJump || isAltStep || (isPlain && key !== 'a' && key !== 'd' && (key !== '/' || !$('composer').hidden))) ev.preventDefault();
+  const snap = { key, ctrlKey: ev.ctrlKey, metaKey: ev.metaKey, altKey: ev.altKey, shiftKey: ev.shiftKey,
+    repeat: ev.repeat, isComposing: ev.isComposing, keyCode: ev.keyCode, target: ev.target, defaultPrevented: false };
+  const pt = { x: hoverPt.x, y: hoverPt.y, ok: hoverPt.ok };
+  const session = S.session;
+  ensureThreadNav().then((u) => { if (u && session === S.session && !$('main').hidden) u.onGlobalKey(snap, pt); }, () => {});
 });
 
 // =============================================================================
@@ -12490,86 +11054,24 @@ document.querySelectorAll('.logo-slot').forEach((slot) => {
   const mouse = matchMedia('(hover: hover) and (pointer: fine)');
   const standard = typeof root.requestFullscreen === 'function' && typeof document.exitFullscreen === 'function';
   if (!brand || (!standard && (!root.webkitRequestFullscreen || !document.webkitExitFullscreen))) return;
-  const available = () => mouse.matches &&
-    (standard ? document.fullscreenEnabled : document.webkitFullscreenEnabled) !== false;
+  const available = () => mouse.matches && (standard ? document.fullscreenEnabled : document.webkitFullscreenEnabled) !== false;
   const active = () => standard ? document.fullscreenElement : document.webkitFullscreenElement;
-
-  let lockAttempt = null, locked = false;
-  let deadline = 0, hint = null, timer = 0;
-  const layerEscapes = new WeakSet();
-
-  function clearExitHint() {
-    clearTimeout(timer);
-    hint?.remove();
-    hint = null;
-    deadline = 0;
-  }
-
-  function updateHint() {
-    if (available()) brand.dataset.tip = !active() ? 'Double-click for full screen'
-      : locked ? 'Exit full screen (or press Esc twice)' : 'Exit full screen';
+  const setTip = () => {
+    if (window.LyraLogoFullscreen) { window.LyraLogoFullscreen.updateHint(); return; }
+    if (available()) brand.dataset.tip = 'Double-click for full screen';
     else delete brand.dataset.tip;
-  }
-
-  function fullscreenChanged() {
-    if (active() !== root) {
-      lockAttempt?.keyboard.unlock?.();
-      lockAttempt = null;
-      locked = false;
-      clearExitHint();
-    }
-    updateHint();
-  }
-
-  // Native dialogs close after keydown. Menus and tooltips can close during dispatch.
-  // Remember which press belonged to a layer before its own Escape handler runs.
-  window.addEventListener('keydown', event => {
-    if (!locked || event.key !== 'Escape') return;
-    const layers = '[role="menu"], [role="listbox"], [role="tooltip"], [role="dialog"], [popover]';
-    if (anyDialogOpen() || [...document.querySelectorAll(layers)].some(el => el.getClientRects().length)) {
-      layerEscapes.add(event);
-      clearExitHint();
-    }
-  }, true);
-  window.addEventListener('keydown', event => {
-    if (!locked || active() !== root || event.key !== 'Escape' || layerEscapes.has(event) ||
-        event.defaultPrevented || event.repeat || event.isComposing ||
-        event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
-    event.preventDefault();
-    const time = performance.now();
-    if (hint && time < deadline) {
-      clearExitHint();
-      document.exitFullscreen().catch(updateHint);
-    } else {
-      clearExitHint();
-      deadline = time + 600;
-      hint = toast('Press Esc again to exit full screen');
-      timer = setTimeout(clearExitHint, 600);
-    }
-  });
-
-  brand.addEventListener('dblclick', async event => {
+  };
+  brand.addEventListener('dblclick', (event) => {
     if (event.button !== 0 || !available() || event.sourceCapabilities?.firesTouchEvents) return;
+    let p = null;
     try {
-      if (active()) await (standard ? document.exitFullscreen() : document.webkitExitFullscreen());
-      else {
-        await (standard ? root.requestFullscreen() : root.webkitRequestFullscreen());
-        if (standard && active() === root && typeof navigator.keyboard?.lock === 'function') {
-          const attempt = { keyboard: navigator.keyboard };
-          lockAttempt = attempt;
-          await attempt.keyboard.lock(['Escape']);
-          if (lockAttempt === attempt && active() === root) locked = true;
-          else if (!lockAttempt) attempt.keyboard.unlock?.();
-        }
-      }
-    } catch {
-      // A browser can grant full screen but decline the optional keyboard lock.
-    }
-    updateHint();
+      p = active() ? (standard ? document.exitFullscreen() : document.webkitExitFullscreen())
+        : (standard ? root.requestFullscreen() : root.webkitRequestFullscreen());
+    } catch (_e) { /* declined */ }
+    MOD.lazy?.load('logo-fullscreen').then(() => window.LyraLogoFullscreen?.afterToggle(brand, p), () => {});
   });
-  mouse.addEventListener('change', updateHint);
-  document.addEventListener(standard ? 'fullscreenchange' : 'webkitfullscreenchange', fullscreenChanged);
-  updateHint();
+  mouse.addEventListener('change', setTip);
+  setTip();
 })();
 if (MOD.brand) {
   const row = $('login-providers');
@@ -12609,49 +11111,8 @@ const favorites = (() => {
     document.querySelectorAll('[data-fav-foot]').forEach(el => { el.hidden = !active.has(el.dataset.favFoot); });
   }
   function mountReal() {
-    if (real || typeof window.LyraFavorites !== 'function') return real;
-    real = window.LyraFavorites({
-      loadCss: () => MOD.lazy?.loadCss?.('favorites.css'),
-      conversationTitle: item => {
-        const c = S.convs.find(row => row.id === item.conversation_id);
-        return c ? convTitle(c) : item.conversation_title;
-      },
-      synced: rows => {
-        if (S.board) S.board.favorites = rows.map(({item_type,item_id,created_at}) => ({item_type,item_id,created_at}));
-      },
-      changed: (type,id,entry) => {
-        if (!S.board) return;
-        const rows = (S.board.favorites || []).filter(f => f.item_type !== type || f.item_id !== id);
-        if (entry) rows.push({item_type:type,item_id:id,created_at:entry.created_at});
-        S.board.favorites = B.favoriteRows(rows,'all');
-      },
-      visible: f => {
-        if (!isGuest()) return true;
-        const projects = S.board?.projects || [];
-        if (f.item_type === 'project') return projects.some(p => p.id === f.item_id && p.conversation_id);
-        const cid = f.item.conversation_id;
-        return S.convs.some(c => c.id === cid) || projects.some(p => p.conversation_id === cid || p.tasks.some(t => t.conversation_id === cid));
-      },
-      api: (method,path,data) => api(method, passiveRead('/api/v1' + path, method === 'GET'), data),
-      error: message => toast(message,'bad'),
-      tile: (type,item) => type === 'project' ? projectAvatar({...item,name:item.title},'sm') :
-        type === 'message' ? avatar(item.sender,'sm') : null,
-      openQuestions: f => {
-        if (f.item_type === 'project') return S.questions.filter(q => q.project_id === f.item_id).length;
-        if (f.item_type === 'task') return S.questions.filter(q => q.task_id === f.item_id).length;
-        if (f.item_type === 'message') return S.questions.filter(q => q.message_id === f.item_id).length;
-        return 0;
-      },
-      jump: async f => {
-        if (f.item_type === 'message') await jumpToMessage(f.item_id,{convId:f.item.conversation_id});
-        else if (f.item_type === 'task') jumpToTaskId(f.item_id);
-        else {
-          const project = projectById(f.item_id);
-          if (!project) throw new Error('Project unavailable.');
-          S.view.projectStatusFilter = 'all'; openProjectTab(project);
-        }
-      },
-    });
+    if (real || typeof window.LyraFavorites !== 'function' || !window.LyraLazyHosts) return real;
+    real = window.LyraLazyHosts.createFavorites(window.LyraFavorites);
     if (rowsSnap) real.snapshot(rowsSnap);
     return real;
   }
@@ -12724,69 +11185,24 @@ let agentMemoryDrawer = null;
 let drawerResize = null;
 
 function initDrawerResize() {
-  if (!drawerResize && window.LyraDrawerResize) {
-    drawerResize = window.LyraDrawerResize.attach([$('org-memory-dialog'), $('members-drawer'), $('work-drawer'), $('agent-memory-dialog')], { getScale: viewportScale });
+  if (!drawerResize && window.LyraDrawerResize && window.LyraLazyHosts) {
+    drawerResize = window.LyraLazyHosts.attachDrawerResize(window.LyraDrawerResize);
   }
   return drawerResize;
 }
 
-function drawerCloseFallback(ctl, aid, trigger) {
-  if (trigger?.matches?.(`[aria-controls="${ctl}"]`)) {
-    const btn = $('conv-header').querySelector(`[aria-controls="${ctl}"][data-agent-id="${CSS.escape(String(aid))}"]`);
-    if (btn && btn.getClientRects().length) { btn.focus({ preventScroll: true }); return; }
-  }
-  const row = Array.from(document.querySelectorAll('.agent-main')).find((b) => b.closest('[data-agent-id]')?.dataset.agentId === String(aid));
-  if (row && row.getClientRects().length) row.focus({ preventScroll: true });
-}
-
 function initWorkInspector() {
   if (workInspector) return workInspector;
-  if (!window.LyraWorkInspector) return null;
-  workInspector = window.LyraWorkInspector.create({
-    dialog: $('work-drawer'),
-    api: (method, path, body, opts) => api(method, path, body, {}, opts || {}),
-    getAgent: (id) => agentById(id),
-    isGuest: () => isGuest(),
-    isHidden: () => $('main').hidden,
-    anyDialogOpen: () => anyDialogOpen(),
-    renderAvatar: (a) => {
-      const wrapped = { ...a, status: a.status || agentById(a.id)?.status || 'admitted', presence: { online: a.online, effective_status: a.effective_status } };
-      return avatar(wrapped, 'sm', { status: presenceDot(wrapped) });
-    },
-    renderStatusPill: (a) => statusPill({ ...a, status: a.status || agentById(a.id)?.status || 'admitted', presence: { online: a.online, effective_status: a.effective_status } }),
-    jumpToMessage: (mid, opts) => jumpToMessage(mid, opts),
-    staleSec: () => (S.board && S.board.settings && S.board.settings.progress_stale_sec) || 120,
-    onStateChange: () => syncWorkDrawerTriggers(),
-    onCloseFocusFallback: (aid, trigger) => drawerCloseFallback('work-drawer', aid, trigger),
-  });
+  if (!window.LyraWorkInspector || !window.LyraLazyHosts) return null;
+  workInspector = window.LyraLazyHosts.createWorkInspector(window.LyraWorkInspector);
   initDrawerResize();
   return workInspector;
 }
 
 function initAgentMemoryDrawer() {
   if (agentMemoryDrawer) return agentMemoryDrawer;
-  if (!window.LyraAgentMemory) return null;
-  agentMemoryDrawer = window.LyraAgentMemory.create({
-    dialog: $('agent-memory-dialog'),
-    api: (method, path, body, opts) => api(method, path, body, {}, opts || {}),
-    getAgent: (id) => agentById(id),
-    isGuest: () => isGuest(),
-    isHidden: () => $('main').hidden,
-    anyDialogOpen: () => anyDialogOpen(),
-    nbAdapters: () => nbSharedAdapters(),
-    renderAvatar: (a) => avatar(a, 'sm', { status: presenceDot(a) }),
-    renderRoleTag: (role) => roleBadge(role),
-    agoNode: (ts, prefix) => agoNode(ts, prefix),
-    fullTime: (ts) => fullTime(ts),
-    toast,
-    jumpToTask: (tid) => jumpToTaskId(tid),
-    jumpToMessage: (mid, opts) => jumpToMessage(mid, opts),
-    // Task #258 R5: the diary body gets chat's chips; each one closes the drawer (before) and then jumps.
-    renderRefs: (text, before) => (MOD.md ? MOD.md.renderInline(text, {
-      ...chipCtx(before), onJumpMessage: (id) => { before(); jumpToMessage(id); } }) : null),
-    onStateChange: () => syncAgentMemoryTriggers(),
-    onCloseFocusFallback: (aid, trigger) => drawerCloseFallback('agent-memory-dialog', aid, trigger),
-  });
+  if (!window.LyraAgentMemory || !window.LyraLazyHosts) return null;
+  agentMemoryDrawer = window.LyraLazyHosts.createAgentMemory(window.LyraAgentMemory, () => nbSharedAdapters());
   initDrawerResize();
   return agentMemoryDrawer;
 }

@@ -540,31 +540,10 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .rail-card[aria-expanded="true"] .rail-chev svg { transform: rotate(90deg); }
 .rail-card:hover .rail-chev { color: var(--text); }
 
-/* Remaining quota on pool cards: the primary window and the 5 h or session window. */
-.quota-bars { display: grid; gap: 6px; width: 100%; min-width: 0; }
-.quota-bars.is-grouped { gap: 10px; }
-/* Task #362: a model group is a section: an uppercase header with a hairline, its rows, and on a low group a red accent. */
-.qbar-section { display: grid; gap: 6px; min-width: 0; }
-.qbar-section.is-low { border-left: 2px solid var(--bad); padding-left: 7px; }
-.qbar-group { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; margin-bottom: -2px;
-  font-size: .62rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); line-height: 1.15;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.qbar-group::after { content: ''; flex: 1; height: 1px; background: var(--rail-line); opacity: .7; }
+/* Remaining quota on pool cards & provider sections live in lazy provider-roster.css (Task #509). */
 /* Task #362: the reset-time pip. A 2px needle overhanging the track, cut out of any fill by a halo in the surface colour. */
 .track > .pace { position: absolute; top: -2px; bottom: -2px; width: 2px; border-radius: 1px; background: var(--text);
   box-shadow: 0 0 0 1.5px var(--pace-halo, var(--card)); transform: translateX(-50%); pointer-events: none; }
-.pool-card { --pace-halo: var(--rail); }
-.pool-card:hover { --pace-halo: var(--rail-hover); }
-.rail-details { --pace-halo: var(--card); }
-.qbar { display: grid; grid-template-columns: 2.7em minmax(0, 1fr) 2.5em; align-items: start; gap: .3rem; min-width: 0;
-  font-size: .66rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.qbar .track { height: 6px; border-radius: 3px; margin-top: 3px; overflow: visible;
-  background: color-mix(in srgb, var(--line-strong) 70%, transparent); }
-.qbar-reset { grid-column: 2 / 4; font-size: .6rem; color: var(--muted); }
-.qbar-reset[hidden] { display: none; }
-.cap-bar .fill { margin-left: auto; }
-.qbar-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.qbar-val { text-align: right; white-space: nowrap; }
 .rail-agents { min-width: 0; display: grid; align-content: start; container-type: inline-size; grid-template-columns: minmax(0, 1fr); }
 .agent { min-width: 0; }
 .rail-details { grid-column: 1 / -1; border-top: 1px solid var(--line); padding: .6rem .7rem .7rem; display: grid; gap: .5rem;
@@ -603,11 +582,6 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .kv { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: .2rem .6rem; font-size: .8rem; margin: 0; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; min-width: 0; overflow-wrap: break-word; }
-.provider-section { display: grid; gap: .5rem; }
-.provider-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; text-align: left;
-  width: 100%; padding: .3rem .25rem; }
-.provider-head .ph-name { display: inline-flex; align-items: center; gap: .45rem; font-size: .95rem; font-weight: 650; }
-.stale-note { color: var(--warn); font-size: .76rem; font-weight: 600; }
 
 .agent { border-bottom: 1px solid var(--line); }
 .agent:last-child { border-bottom: 0; }
@@ -728,23 +702,7 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .ctx-item[aria-disabled="true"]:hover { background: transparent; }
 .ctx-sep { height: 1px; background: var(--line); margin: .25rem .3rem; }
 .ctx-empty { font-size: .8rem; color: var(--muted); padding: .2rem .65rem .4rem; }
-/* Task #26: the Unread quick list under the Chats tab, and its "No unread chats" note. */
-.unread-menu { width: min(22rem, calc(100vw - 16px)); max-height: min(70vh, 30rem); overflow-y: auto; overscroll-behavior: contain; }
-.um-head { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; padding: .25rem .65rem .3rem;
-  font-size: .74rem; font-weight: 600; color: var(--muted); }
-.um-hint { font-weight: 400; font-size: .7rem; }
-.unread-menu .um-row { gap: .6rem; min-height: 44px; padding: .4rem .55rem; }
-.um-lead { flex: none; width: 2rem; display: grid; place-items: center; }   /* tiles and avatars share one column */
-.um-text { display: grid; flex: 1; min-width: 0; gap: 1px; }
-.um-title { font-weight: 600; font-size: .86rem; color: var(--text); }
-.um-excerpt { font-size: .78rem; font-weight: 400; color: var(--muted); }
-.um-counts { display: inline-flex; align-items: center; gap: .25rem; flex: none; }
-.unread-note { position: fixed; z-index: 61; margin: 0; padding: .4rem .75rem; font-size: .84rem; color: var(--text);
-  background: var(--raised); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow-float);
-  opacity: 0; pointer-events: none; transition: opacity .25s ease-out; }
-.unread-note:empty { padding: 0; border: 0; box-shadow: none; }
-.unread-note.is-shown { opacity: 1; }
-@media (prefers-reduced-motion: reduce) { .unread-note { transition: none; } }
+/* Unread quick list (#unread-menu, #unread-note) and @mention popover styles live in lazy composer-extras.css. */
 
 /* Compact pager: "< 1/N >". */
 .pager, .pager-spacer { display: inline-flex; align-items: center; gap: 2px; flex: none; }
@@ -907,57 +865,8 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 }
 .thread-closed-pill { flex: none; font-size: .66rem; font-weight: 600; color: var(--muted);
   border: 1px solid var(--line-strong); border-radius: var(--r-pill); padding: 0 .38rem; line-height: 1.5; }
-/* Task #345/#349 editors */
-html:not([data-kb="1"]) :is(#task-dialog, #project-dialog) { max-height: calc(100dvh - 32px); }
-.tf-head { position: sticky; top: 0; z-index: 2; min-width: 0; display: grid; gap: .6rem; margin: -1.1rem calc(-1 * var(--sheet-x)) 0;
-  padding: 1rem var(--sheet-x) .6rem; background: var(--raised); border-bottom: 1px solid var(--line); }
-.tf-head-top { min-width: 0; display: flex; align-items: center; gap: .75rem; }
-.tf-head-top .pane-title { flex: 1; min-width: 0; margin: 0; }
-.tf-proj { min-width: 0; max-width: 50%; display: flex; align-items: center; gap: .4rem; margin: 0; font-size: .8rem; }
-.tf-proj b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-.tf-tabs { justify-self: start; grid-template-columns: none; grid-auto-flow: column; gap: 2px; }
-.tf-tabs .seg-btn { display: inline-flex; align-items: center; gap: .4rem; padding: .25rem .9rem; }
-.tf-count { min-width: 1.25rem; padding: 0 .35rem; border-radius: var(--r-pill); background: var(--bg); font-size: .72rem;
-  line-height: 1.25rem; color: var(--muted); }
-.tf-count:empty { display: none; }
-.tf-err { width: 6px; height: 6px; border-radius: 50%; background: var(--bad); }
-.tf-panels { display: grid; }
-.tf-panels > * { grid-area: 1 / 1; display: grid; gap: .7rem; align-content: start; min-width: 0; }
-.tf-panels > [inert] { visibility: hidden; }
-.tf-panels :where(input, textarea, select, button) { scroll-margin-top: 7.5rem; scroll-margin-bottom: 4.5rem; }
-html[data-kb-fit] .tf-head { position: static; padding-block: .4rem; gap: .3rem; }
-html[data-kb-fit] .tf-panels :where(input, textarea, select, button) { scroll-margin-top: .5rem; }
-html[data-kb-fit] .tf-foot .sheet-actions { padding-block: .45rem; }
-/* The error line rides with the actions, so it stays on screen on either tab (short phones included). */
-.tf-foot { position: sticky; bottom: 0; z-index: 2; margin-inline: calc(-1 * var(--sheet-x)); background: var(--raised);
-  border-top: 1px solid var(--line); }
-.tf-foot > .error { margin: 0; padding: .55rem var(--sheet-x) 0; }
-:is(#task-form, #project-form) .tf-foot .sheet-actions { position: static; margin-inline: 0; border-top: 0; }
-.tf-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 11rem); gap: .6rem; align-items: end; }
-.tf-meta { display: grid; grid-template-columns: max-content minmax(0, 1fr) minmax(0, 1fr); gap: .6rem; align-items: end; }
-.tf-meta:has(> [hidden]) { grid-template-columns: max-content minmax(0, 1fr); }
-.tf-typecell { display: grid; gap: .25rem; font-size: .82rem; color: var(--muted); }
-.tf-type { grid-template-columns: auto auto; }
-.tf-type .seg-btn { padding: .2rem .8rem; }
-@media (width < 640px) {
-  html:not([data-kb="1"]) :is(#task-dialog, #project-dialog) { height: calc(100dvh - 24px); max-height: calc(100dvh - 24px); }
-  :is(#task-form, #project-form) { box-sizing: border-box; min-height: 100%; grid-template-rows: auto 1fr; }
-  .tf-pair { grid-template-columns: 1fr; }
-  .tf-meta, .tf-meta:has(> [hidden]) { grid-template-columns: 1fr 1fr; }
-  .tf-typecell, .tf-meta:has(> [hidden]) .tf-statuscell { grid-column: 1 / -1; }
-  .tf-type { grid-template-columns: 1fr 1fr; }
-}
-.tf-convert-note { border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line)); background: var(--info-wash);
-  border-radius: 10px; padding: .6rem .75rem; display: grid; gap: .45rem; font-size: .84rem; }
-.tf-convert-note h3, .conv-confirm-card h3 { margin: 0; font-size: .92rem; }
-.tf-convert-note p, .conv-confirm-card p { margin: 0; color: var(--text); }
-.tf-convert-list { margin: 0; padding-left: 1.1rem; display: grid; gap: .2rem; font-size: .82rem; color: var(--muted); }
-.tf-convert-ack { display: flex; align-items: flex-start; gap: .5rem; font-size: .84rem; font-weight: 600; cursor: pointer; }
-.tf-convert-ack input { flex: none; width: 1rem; height: 1rem; min-height: 0; margin: .15rem 0 0; accent-color: var(--accent); }
+/* Task #345/#349 editors live in lazy editor-shell.css. */
 .prio.is-thread { color: var(--muted); border-color: var(--line-strong); background: var(--bg-2); font-weight: 600; }
-.conv-convert-preview { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .3rem .75rem; font-size: .84rem; }
-.conv-convert-preview dt { color: var(--muted); font-weight: 600; }
-.conv-convert-preview dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
 @media (max-width: 640px), (hover: none) and (pointer: coarse) {
   .task-badge-btn.is-thread { min-width: 44px; min-height: 44px; }
 }
@@ -1559,39 +1468,13 @@ html[data-kb-fit] #compose-error:not(:has(button)) { margin-top: 0; white-space:
 .conflict button { justify-self: start; }
 
 /* ============================================================================
-   8. Senate: Consul, invites, pools, server storage
+   8. Senate and Guests shell (layout rules live in lazy gov-layout.css; local-pool badges stay cold for Agents)
    ============================================================================ */
-.pane-admin { overflow-y: auto; overscroll-behavior: contain; }
-.admin-wrap { max-width: 1080px; display: grid; gap: .8rem; padding-bottom: 2rem; }
-.admin-section { background: var(--card); border: 1px solid var(--line); border-radius: var(--r-card); padding: 1rem; }
-.admin-section > .pane-title { margin-bottom: .4rem; }
-.lede { font-size: .88rem; margin-bottom: .7rem; max-width: 70ch; overflow-wrap: break-word; word-break: normal; hyphens: none; text-wrap: pretty; }
-.form-row { display: grid; gap: .6rem; align-items: end; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin: .5rem 0; }
-.form-row button { white-space: nowrap; }
-.list { display: grid; }
-.list-row { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem .7rem; padding: .5rem .1rem; border-bottom: 1px solid var(--line);
-  font-size: .88rem; }
-.list-row:last-child { border-bottom: 0; }
-.list-row .grow { flex: 1; min-width: 12rem; }
+.pane-admin { overflow-y: auto; overscroll-behavior: contain; container-type: inline-size; }
 .list-empty { color: var(--muted); font-size: .86rem; padding: .3rem 0; }
-.code-card { border: 1px solid var(--accent); border-radius: var(--r-card); padding: .8rem; display: grid; gap: .45rem; margin: .5rem 0;
-  background: var(--info-wash); }
-.code-card code { font-family: var(--font-mono); font-size: .9rem; overflow-wrap: anywhere; background: var(--card); padding: .45rem .55rem;
-  border-radius: 6px; border: 1px solid var(--line); }
-.local-badge { font-weight: 600; letter-spacing: .01em; }
-.local-meta-tag { font-family: inherit; font-size: .7rem; font-weight: 500; text-transform: lowercase; padding: 1px .4rem;
-  border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--muted); }
-.local-vram { display: grid; gap: .28rem; min-width: 0; padding: .45rem .55rem; border: 1px solid var(--line);
-  border-radius: 8px; background: var(--card); }
-.local-vram-head { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; min-width: 0; font-size: .8rem; }
-.local-vram-gpu { font-weight: 600; min-width: 0; }
-.local-vram-val { color: var(--muted); flex: none; font-size: .78rem; }
-.local-vram .track { height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; }
-.local-vram .fill.local { display: block; height: 100%; border-radius: 999px; background: var(--accent); }
-.rail-details .local-vram { margin-bottom: .45rem; background: var(--bg); }
-.rail-card .local-summary { font-size: .76rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.storage-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: .3rem .8rem; }
+/* Kept cold in app.css for Task #385 Phase 1 cold layout check (test_task385_phase1_e2e.py). */
 .storage-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .9rem; }
+/* Local pool badges & VRAM telemetry live in lazy provider-roster.css (Task #509). */
 
 /* ============================================================================
    9. Dialogs: quick switcher, help, details, forms
@@ -1649,9 +1532,7 @@ html[data-kb="1"] :is(.atrium-pop.is-sheet,.pinned-popover.is-sheet,.project-gue
     user-select: none;
   }
 }
-#selfhost-prompt,
-.code-card code,
-.code-card pre.connect-prompt {
+#selfhost-prompt {
   -webkit-user-select: text;
   user-select: text;
   -webkit-touch-callout: default;
@@ -1694,64 +1575,7 @@ dialog.sheet .sheet-form .sheet-actions {
 .toast-close:hover { --ctl-bg: var(--hover); color: var(--text); background: var(--ctl-host-bg, var(--ctl-bg)); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(6px); } }
 
-/* Control plane: consumer liveness, wake method and the Wake action. */
-.consumer { display: inline-flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
-.consumer-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); flex: none; }
-.consumer.is-on .consumer-dot { background: var(--ok); }
-.consumer.is-off { color: var(--muted); }
-.consumer-sub { flex-basis: 100%; padding-left: calc(8px + .35rem); font-size: .9em; }
-.wake-info { display: inline-flex; align-items: center; gap: .4rem; min-width: 0; flex-wrap: wrap; }
-.wake-target { font-family: var(--font-mono); font-size: .76rem; background: var(--code); padding: .02rem .35rem; border-radius: 5px;
-  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.wake-btn { display: inline-flex; align-items: center; gap: .35rem; }
-.wake-btn svg { flex: none; }
-
-.senate-panel { display: grid; gap: .8rem; }
-.senate-panel[hidden] { display: none; }
-/* Task #323: Senate and Guests are stacked pages under one N3 icon-row rail (scroll-spy.js marks the current link).
-   Desktop: a sticky column of 32 px rows under gold captions; below 960 px a sticky bar of chips, the current one solid. */
-#senate-governance, .guests-layout { grid-template-columns: 12.5rem minmax(0, 1fr); column-gap: 1.1rem; align-items: start; }
-.gov-body, .guests-body { display: grid; gap: .8rem; min-width: 0; }
-.gov-nav { position: sticky; top: .75rem; z-index: 2; min-width: 0;
-  max-height: calc(100dvh - 6.5rem); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
-.gov-nav-list { display: grid; gap: 2px; }
-.gov-nav-group { padding: .8rem .6rem .3rem; font-size: .7rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--brand-ink); }
-.gov-nav-group:first-child { padding-top: .1rem; }
-.gov-link { display: flex; align-items: center; gap: .55rem; min-height: 32px; padding: 0 .6rem; border-radius: 7px; color: var(--text);
-  font-size: .86rem; line-height: 1.25; text-decoration: none; }
-.gov-link svg { flex: none; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; color: var(--muted); }
-.gov-link:hover { background: var(--hover); }
-.gov-link[aria-current] { color: var(--accent); background: var(--info-wash); font-weight: 600; }
-.gov-link[aria-current] svg { color: inherit; }
-.gov-link:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.gov-body > .admin-section > h2:focus { outline: none; }
-/* Task #31 review: no child of a Senate section may widen its column on a phone (the pane scrolled sideways
-   by 8 px at 360 px before #31): the tracks shrink, the data directory path wraps, the role tabs slim down. */
-.admin-wrap:not(.guests-layout), .gov-body, .guests-body, .storage { grid-template-columns: minmax(0, 1fr); }
-.storage .note { overflow-wrap: anywhere; }
-.gov-body > .admin-section > h2:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: 4px; }
-@media (max-width: 959px) {
-  #senate-governance, .guests-layout { grid-template-columns: minmax(0, 1fr); }
-  .gov-nav { top: 0; max-height: none; overflow: visible; padding: .35rem 0; background: var(--bg); } /* no negative margin: it widened the pane (review) */
-  .gov-nav-list { display: flex; align-items: center; gap: .35rem; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
-  .gov-nav-list::-webkit-scrollbar { display: none; }
-  .gov-nav-list > * { flex: none; }
-  .gov-nav-group { padding: 0 .2rem 0 .5rem; }
-  .gov-nav-group:first-child { padding-left: .1rem; }
-  .gov-link { position: relative; min-height: 36px; padding: 0 .75rem; gap: .4rem; white-space: nowrap; border: 1px solid var(--line);
-    border-radius: var(--r-pill); background: var(--card); }
-  .gov-link[aria-current] { color: var(--btn-solid-text); background: var(--btn-solid-bg); border-color: transparent; }
-}
-@media (width < 640px) {
-  .gov-nav { padding: .15rem 0; }
-  .gov-link { z-index: 0; min-height: 44px; height: 44px; border-block-width: 0; border-color: transparent; background: transparent; }
-  .gov-link:hover, .gov-link[aria-current] { background: transparent; }
-  .gov-link:focus-visible { outline-offset: -5px; }
-  .gov-link::before { content: ''; position: absolute; inset: 5px 0; z-index: -1; box-sizing: border-box;
-    border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--card); }
-  .gov-link:not([aria-current]):hover::before { background: var(--hover); }
-  .gov-link[aria-current]::before { background: var(--btn-solid-bg); border-color: transparent; }
-}
+/* Control plane styles (.consumer*, .wake-*) live in lazy provider-roster.css (Task #509). */
 
 /* Project and task chats in Conversations: the project's rounded-square avatar or the task's square tile (people
    stay round), a kind tag, members. */
@@ -1793,18 +1617,6 @@ dialog.sheet .sheet-form .sheet-actions {
 .route-who { color: var(--accent); font-weight: 600; }
 .route-hint[data-route="none"] { color: var(--warn); }
 .route-unknown { color: var(--warn); margin-left: .2rem; overflow: hidden; text-overflow: ellipsis; }
-.mention-pop { position: absolute; left: .7rem; bottom: calc(100% - .35rem); z-index: 30; list-style: none; margin: 0; padding: .3rem;
-  width: min(380px, calc(100% - 1.4rem)); display: grid; gap: 1px; background: var(--raised); border: 1px solid var(--line);
-  border-radius: 10px; box-shadow: var(--shadow-float); max-height: min(280px, 40dvh); overflow-y: auto;
-  overscroll-behavior: contain; }
-.mention-item { display: flex; align-items: center; gap: .5rem; min-height: 36px; padding: .3rem .5rem; border-radius: 7px;
-  cursor: pointer; font-size: .86rem; min-width: 0; }
-.mention-item[aria-selected="true"] { background: var(--selected); }
-.mention-name { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mention-handle { color: var(--muted); font-size: .8rem; white-space: nowrap; }
-.mention-tag { margin-left: auto; flex: none; font-size: .68rem; color: var(--muted); border: 1px solid var(--line-strong);
-  border-radius: var(--r-pill); padding: 0 .4rem; }
-.mention-item .load-badges + .mention-tag { margin-left: .25rem; }
 
 .chat-btn { display: inline-flex; align-items: center; gap: .35rem; position: relative; }
 .chat-btn svg { flex: none; }
@@ -1813,14 +1625,6 @@ dialog.sheet .sheet-form .sheet-actions {
 .task-person { display: inline-flex; align-items: center; gap: .2rem; }
 .lead-tag { font-size: .66rem; font-weight: 650; color: var(--muted); border: 1px solid var(--line-strong); border-radius: var(--r-pill);
   padding: 0 .38rem; margin-right: .25rem; line-height: 1.5; }
-
-/* Project avatar row in Edit project. */
-.pf-avatar { display: flex; align-items: center; gap: .7rem; padding: .55rem .65rem; border: 1px solid var(--line);
-  border-radius: 12px; background: var(--bg); }
-.pf-avatar-face { display: inline-grid; place-items: center; flex: none; }
-.pf-avatar-text { display: grid; gap: .1rem; flex: 1; min-width: 0; }
-.pf-avatar-label { font-size: .82rem; color: var(--muted); }
-.pf-avatar > button { flex: none; white-space: nowrap; }
 
 .model-pending { display: inline-grid; place-items: center; width: 14px; height: 14px; flex: none; }
 .model-pending-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
@@ -1840,7 +1644,6 @@ dialog.sheet .sheet-form .sheet-actions {
   .topbar { gap: .4rem; flex-wrap: wrap; }
   .messages { padding: .7rem .6rem 1rem; }
   .msg { max-width: 96%; }
-  .form-row > button { grid-column: 1 / -1; }   /* full-width actions on phones */
 }
 @media (pointer: coarse), (max-width: 959px) {
   button, button.quiet, select, input:not([type="checkbox"]) { min-height: 44px; }
@@ -1851,7 +1654,6 @@ dialog.sheet .sheet-form .sheet-actions {
     background: rgba(15, 17, 20, .72); }
   .quote { display: flex; align-items: center; min-height: 36px; }
   .quote-text { flex: 1; }
-  .mention-item { min-height: 44px; }
   .theme-toggle { min-height: 44px; display: inline-grid; place-items: center; }
   input, select, textarea { font-size: max(16px, 1rem); }
   .composer textarea { font-size: 16px; }
@@ -1956,24 +1758,6 @@ dialog.sheet .sheet-form .sheet-actions {
   font-weight: 600; overflow-wrap: anywhere;
 }
 
-/* ============================================================================
-   Task #77: Senate and Guests layout (docs/design/SENATE_LAYOUT_UI.md)
-   ============================================================================ */
-/* §3: the admin panes fill their pane; breakpoints are container widths, so they follow the sidebar. The 2000 px cap
-   fills 1920 screens in both sidebar states (§15, chris #4676). */
-.pane-admin { container-type: inline-size; }
-.admin-wrap { width: 100%; max-width: min(100%, 2000px); margin-inline: auto; padding-inline: clamp(.75rem, 1.8vw, 1.5rem);
-  box-sizing: border-box; }
-.lede { max-width: 72ch; }
-@container (min-width: 1180px) {
-  .gov-body { grid-template-columns: repeat(12, minmax(0, 1fr)); column-gap: .8rem; align-items: start; }
-  .gov-body > .admin-section { grid-column: 1 / -1; }
-}
-
-/* §6: one Open invites table (Owner and Consul invites), closed Consul invites behind the quiet disclosure. */
-.count-head { display: flex; align-items: baseline; gap: .45rem; }
-.head-count { font-size: .78rem; font-weight: 600; color: var(--muted); }
-
 /* the list sits under the message text, above any images */
 .file-list { display: grid; gap: .35rem; margin-top: .45rem; max-width: 420px; }
 .file-chip { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: center; column-gap: .65rem;
@@ -2064,7 +1848,6 @@ dialog.sheet .sheet-form .sheet-actions {
 /* Task #157: hide desktop keyboard-shortcut hints on phones and touch-only devices. */
 @media (max-width: 640px), (hover: none) and (pointer: coarse) {
   .kbd-hint,
-  .um-hint,
   .search-trigger kbd { display: none; }
 }
 
@@ -2092,8 +1875,7 @@ dialog.sheet .sheet-form .sheet-actions {
   color: var(--muted); border-top: 1px solid var(--line); }
 .list-pager.is-compact { margin-top: 0; padding: .28rem .5rem; }
 .list-pager-range { font-variant-numeric: tabular-nums; white-space: nowrap; }
-.conv-group-head .list-pager, .um-head .list-pager { border-top: 0; padding: 0; margin-top: 0; gap: .35rem; }
-.um-head { flex-wrap: wrap; }
+.conv-group-head .list-pager { border-top: 0; padding: 0; margin-top: 0; gap: .35rem; }
 .nb-pager .list-pager { margin-top: 0; padding: .35rem .65rem; }
 .section-pager[hidden], .nb-pager[hidden] { display: none; }
 .grant-task-pager td { padding: .25rem .45rem; }
@@ -2150,21 +1932,8 @@ html[data-kb-fit="minimal"] .dm-notice { display: none; }
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
   #pane-agents:not(.is-reorder-mode) .roster-grip { display: none; }
 }
-#pane-agents.is-reorder-mode .roster-grip { display: inline-grid; width: 44px; min-width: 44px; height: 44px;
-  min-height: 44px; opacity: 1; background: color-mix(in srgb, var(--hover) 70%, transparent); color: var(--text); }
-#pane-agents.is-reorder-mode .roster-grip svg { width: 15px; height: 15px; }
-#pane-agents.is-reorder-mode .rail-group:not(.single) { grid-template-columns: clamp(124px, 38%, 190px) minmax(0, 1fr); }
-#pane-agents.is-reorder-mode .agent-row { padding-left: .35rem; }
-#pane-agents.is-reorder-mode .agent-face { padding-right: 1.15rem; }
-.rail-group.is-reordering-agents { overflow: visible; }
-.is-reordering > [data-reorder-scope] { transition: transform .15s cubic-bezier(.2, 0, 0, 1); }
-.is-reordering > [data-reorder-scope].is-dragging { position: relative; z-index: 4; transition: none;
-  background: var(--card); box-shadow: var(--shadow-float); cursor: grabbing; }
-.is-reordering > [data-reorder-scope].is-dragging .roster-grip { opacity: 1; color: var(--accent); cursor: grabbing; }
-body.is-roster-dragging { user-select: none; cursor: grabbing; }
-body.is-roster-dragging #lyra-tip { display: none; }
 @media (prefers-reduced-motion: reduce) {
-  .is-reordering > [data-reorder-scope], .roster-grip { transition: none; }
+  .roster-grip { transition: none; }
 }
 
 /* Task #351: a widget's placeholder before its lazy bundle arrives, and folded widget actions. */
@@ -2275,9 +2044,6 @@ body.is-roster-dragging #lyra-tip { display: none; }
   .pane-agents .roster { padding: 0 0 1rem; border-radius: 0; gap: 0; }
   .roster-groups { gap: 0; }
   .needs { margin: .45rem .5rem; }
-  .admin-wrap { gap: 0; padding-bottom: 1.5rem; }
-  .admin-section { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
-  .gov-nav { padding: .1rem .5rem; }
   .conv-list-scroll { padding: .25rem .5rem .45rem; }
   .conv-list-wrap .pane-title { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
   .conv-group-toggle.ctl-face { display: flex; justify-content: flex-start; padding-inline: .35rem; --ctl-inset-x: 0; }
@@ -2302,25 +2068,13 @@ body.is-roster-dragging #lyra-tip { display: none; }
   #pane-agents .roster-reorder-btn[aria-pressed="false"] .roster-reorder-lbl { display: none; }
   #pane-agents .roster-reorder-btn.ctl-face[aria-pressed="true"] { width: auto; padding-inline: .55rem; --ctl-inset-x: 0; --ctl-bd: color-mix(in srgb, var(--accent) 35%, transparent); }
   #pane-agents #quota-alert { grid-column: 1 / -1; margin: 0 0 .35rem; }
-  .provider-section { gap: 0; }
-  #pane-agents .provider-head { min-height: var(--ctl-hit); padding: .35rem .65rem; border-radius: 0; border-bottom: 1px solid var(--line); background: var(--bg-2); }
-  #pane-agents:not(.is-reorder-mode) .provider-section.is-single-pool > .provider-head { display: none; }
-  .provider-section.is-single-pool .pool-prov-ico { display: inline-flex; flex: none; }
-  .rail-group, #pane-agents.is-reorder-mode .rail-group:not(.single) { grid-template-columns: minmax(0, 1fr); border: 0; border-radius: 0; border-bottom: 1px solid var(--line); }
+  .rail-group { grid-template-columns: minmax(0, 1fr); border: 0; border-radius: 0; border-bottom: 1px solid var(--line); }
   .rail-card { grid-row: 1; flex-direction: row; flex-wrap: wrap; align-items: center; gap: .25rem .55rem; border-right: 0; border-bottom: 1px solid var(--line); min-height: var(--ctl-hit); padding: .35rem .65rem; }
   .rail-card .rail-title { flex: 0 1 auto; max-width: 100%; gap: .35rem; }
-  .rail-card:not(.pool-card) .rail-title, .pool-card:has(.quota-bars.is-grouped) .rail-title { flex: 1 0 100%; }
+  .rail-card:not(.pool-card) .rail-title { flex: 1 0 100%; }
   .rail-card .rail-chev { margin-left: .1rem; }
-  .rail-card:not(.pool-card) .rail-chev, .pool-card:has(.quota-bars.is-grouped) .rail-chev { margin-left: auto; }
-  .pool-card .rail-name { -webkit-line-clamp: 1; white-space: nowrap; }
+  .rail-card:not(.pool-card) .rail-chev { margin-left: auto; }
   .rail-card:not(.pool-card) .mini-meter { flex: 1 1 78px; min-width: 68px; }
-  .quota-bars:not(.is-grouped) { display: flex; flex-wrap: nowrap; align-items: center; gap: .5rem; flex: 1 1 10.5rem; width: auto; }
-  .quota-bars .qbar { flex: 1 1 0; grid-template-columns: auto minmax(28px, 1fr) auto; align-items: center; gap: .25rem; }
-  .quota-bars .qbar .track { margin-top: 0; }
-  .quota-bars.is-grouped { flex: 1 0 100%; gap: .25rem; }
-  .quota-bars.is-grouped .qbar-section { display: flex; align-items: center; gap: .4rem; }
-  .quota-bars.is-grouped .qbar-group { flex: none; width: 4.8rem; margin: 0; }
-  .quota-bars.is-grouped .qbar-group::after { display: none; }
   .rail-details { grid-row: 2; border-top: 0; border-bottom: 1px solid var(--line); padding: .5rem .65rem; }
   .rail-agents { grid-row: 3; }
   .agent-row { min-height: 48px; padding: .25rem .45rem; }

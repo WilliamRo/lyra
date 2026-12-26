@@ -1496,7 +1496,8 @@ class Task373E2E(unittest.TestCase):
     self.broker.add_asset(mid, asset_id=1, title='Shared track', source_online=True)
     self.broker.set_allow_guest(mid, False)
 
-    # First check anonymous boot -> bootedSignedOut=true -> sign in as Guest -> audio play triggers reload with media-src blob:
+    # Task #509: anonymous boot -> bootedSignedOut=true -> sign in as Guest -> first audio play works with zero board reload
+    # (Task #507 added media-src 'self' blob: to base CSP on / and /guest).
     c = Chrome().open_page(1440, 900)
     self.addCleanup(c.close)
     c.navigate(auth_proxy.base + '/guest')
@@ -1509,6 +1510,7 @@ class Task373E2E(unittest.TestCase):
     }})()''')
     c.wait_for('!!S.board', timeout=12)
     self.assertTrue(c.eval('bootedSignedOut === true'))
+    c.eval("window.__noReloadToken = 'task509-guest-stay'")
     self.open_conv(c)
     self.wait_ready(c, mid)
 
@@ -1516,12 +1518,20 @@ class Task373E2E(unittest.TestCase):
     self.click_frame_btn(c, mid, idx_offset_y=20, dx=44)
     self.wait_audio_state(c, mid, 'access_denied')
 
-    # Owner enables allow_guest_audio -> Guest sees uncached and clicking Get audio triggers bootedSignedOut CSP reload.
+    # Owner enables allow_guest_audio -> Guest sees uncached and clicking Get audio transfers directly without reloading.
     self.broker.set_allow_guest(mid, True)
+    sender = self.open_sender(mid)
     self.click_frame_btn(c, mid, idx_offset_y=20, dx=44)
     self.wait_audio_state(c, mid, 'uncached')
-    c.eval(f'document.querySelector({json.dumps(self.card(mid) + " .lw-audio-primary")}).click(), true')
-    c.wait_for("typeof S !== 'undefined' && !!S.board && bootedSignedOut === false", timeout=15)
+    card = 'document.querySelector(' + json.dumps(self.card(mid)) + ')'
+    c.eval(card + ".querySelector('.lw-audio-primary').click(), true")
+    self.wait_audio_state(c, mid, 'cached', timeout=20)
+    sender.wait_for('window.__senderStats.verified >= 1', timeout=10)
+    self.assertEqual(c.eval("window.__noReloadToken"), 'task509-guest-stay')
+    self.assertTrue(c.eval('bootedSignedOut === true'))
+    self.assertFalse(c.eval(card + ".querySelector('.lw-audio-host').hidden"))
+    self.assertTrue(c.eval(card + ".querySelector('.lw-audio-play').offsetHeight > 0"))
+    self.assert_clean_page(c)
 
     def check_native_player(page, widget_id):
       sender = self.open_sender(widget_id)
@@ -1538,7 +1548,6 @@ class Task373E2E(unittest.TestCase):
       self.assert_clean_page(page)
 
     # Neither a Guest viewer nor a Guest author may opt out of the native player.
-    check_native_player(c, mid)
     self.home.agents['dario'].call('POST', '/api/v1/checkin', {
       'instance_id': 'qa-dario', 'modes': ['queue', 'jump'], 'status': {},
       'capabilities': {'guest_widget_actions': True, 'guest_tool_mode': 'none'}})

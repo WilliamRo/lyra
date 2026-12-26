@@ -10,8 +10,6 @@
   var DM_PAGE_SIZE = 10;
   var GROUP_KINDS = ['project', 'task'];
   var MENTION_RE = /(^|[^A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_-]{0,31})/g;
-  var SERVER_STATUSES = ['active', 'maintenance', 'offline', 'retired'];
-  var SERVER_KINDS = ['server', 'pc', 'bastion', 'proxy'];
   var DELIVERY = {
     waiting: { label: 'waiting', cls: 'info' },
     unconfirmed: { label: 'unconfirmed', cls: 'warn' },
@@ -204,15 +202,6 @@
     return 'Question from ' + who + ': ' + title + ', ' + cnt + wait;
   }
 
-  function questionNotifyContent(q) {
-    var rawTitle = q && q.has_title !== false && typeof q.title === 'string' ? q.title.trim() : '';
-    var tag = questionTag(q);
-    if (rawTitle) return { title: 'Question for you: ' + rawTitle, body: questionSubline(q), tag: tag };
-    var body = (q && q.conversation_title)
-      || (q && q.asker && (q.asker.display_name || q.asker.handle) ? questionAskerName(q) + ', direct message' : 'Direct message');
-    return { title: 'Question for you', body: body, tag: tag };
-  }
-
   function nextNeedsKey(keys, currentKey, dir) {
     if (!Array.isArray(keys) || !keys.length) return null;
     var at = currentKey != null ? keys.indexOf(currentKey) : -1;
@@ -324,24 +313,6 @@
     var target = (preferred && !preferred.disabled) ? preferred
       : (container.querySelector('.pager-btn:not(:disabled)') || fallback);
     if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
-  }
-
-  function syncListPager(host, doc, opts) {
-    if (!host) return;
-    var o = opts || {};
-    var ae = doc && doc.activeElement;
-    var hadDir = ae && host.contains(ae) ? ae.getAttribute('data-pager-dir') : null;
-    if (o.pages > 1) {
-      host.replaceChildren(buildListPager(doc, o));
-      host.hidden = false;
-      if (hadDir) restoreListPagerFocus(host, hadDir, o.fallback);
-    } else {
-      host.hidden = true;
-      host.replaceChildren();
-      if (hadDir && o.fallback && typeof o.fallback.focus === 'function') {
-        o.fallback.focus({ preventScroll: true });
-      }
-    }
   }
 
   function isGroup(c) { return !!c && GROUP_KINDS.indexOf(c.kind) !== -1; }
@@ -942,18 +913,8 @@
     return n;
   }
 
-  // --- Stage 5D: per-agent model and effort, strictly from the connector's model_catalog ------------
-  // Nothing here knows a model name: every choice comes from agent.presence.model_catalog, and a
-  // missing or malformed catalog means no choices at all (never a fallback list).
+  // --- Stage 5D: per-agent model catalog (full selector & status rules live in lazy board-extra.js) --
   var MODEL_PENDING = ['queued', 'pending_turn_end', 'applying'];
-  var MODEL_STATUS = {
-    queued: { label: 'Queued', tone: 'info' },
-    pending_turn_end: { label: 'Pending after current turn', tone: 'info' },
-    applying: { label: 'Applying…', tone: 'info' },
-    applied: { label: 'Confirmed', tone: 'ok' },
-    failed: { label: 'Failed', tone: 'bad' },
-    cancelled: { label: 'Cancelled', tone: '' },
-  };
 
   function str(v) { return typeof v === 'string' && v.trim() ? v.trim() : null; }
 
@@ -979,21 +940,6 @@
              models: models };
   }
 
-  // Whether the controls can act, and the honest reason when they cannot.
-  function modelControl(agent) {
-    var a = agent || {};
-    var cat = modelCatalog(a);
-    var online = !!(a.presence && a.presence.online);
-    var out = { ready: false, reason: '', note: '', catalog: cat, online: online,
-                canRefresh: a.status === 'admitted' && online };
-    if (a.status && a.status !== 'admitted') { out.reason = 'revoked'; out.note = 'Not admitted'; out.canRefresh = false; }
-    else if (!cat || !cat.models.length) { out.reason = 'no_catalog'; out.note = 'Catalog not reported'; }
-    else if (!cat.hot_switch) { out.reason = 'no_hot_switch'; out.note = 'Hot-switch unsupported by connector'; }
-    else if (!online) { out.reason = 'offline'; out.note = 'Agent is offline'; }
-    else out.ready = true;
-    return out;
-  }
-
   function findModel(cat, key) {
     if (!cat || key == null) return null;
     var k = String(key).toLowerCase();
@@ -1001,119 +947,9 @@
       || cat.models.filter(function (m) { return m.label.toLowerCase() === k; })[0] || null;
   }
 
-  // The effort to show for a model: the wanted one if the model supports it, else its default, else
-  // its first non-Off effort (so a model-only switch never silently turns thinking off), else its
-  // first; null when the model has no effort options.
-  function pickEffort(model, wanted) {
-    if (!model || !model.efforts.length) return null;
-    if (model.efforts.indexOf(wanted) !== -1) return wanted;
-    var key = str(wanted);
-    if (key) {
-      var folded = key.toLowerCase();
-      var match = model.efforts.find(function (effort) { return effort.toLowerCase() === folded; });
-      if (match) return match;
-    }
-    return model.default_effort
-      || model.efforts.find(function (effort) { return effort.toLowerCase() !== 'off'; })
-      || model.efforts[0];
-  }
-
-  // Use the first catalog match from the draft, pending request, runtime report or applied request.
-  function modelSelection(agent, draft) {
-    var cat = modelCatalog(agent);
-    if (!cat || !cat.models.length) return { model: null, effort: null };
-    var cfg = (agent && agent.model_config) || null;
-    var st = (agent && agent.presence && agent.presence.status) || {};
-    var tries = [];
-    if (draft && draft.model) tries.push([draft.model, draft.effort]);
-    if (cfg && MODEL_PENDING.indexOf(cfg.status) !== -1) tries.push([cfg.desired_model, cfg.desired_effort || str(st.effort)]);
-    for (var i = 0; i < tries.length; i++) {
-      var m = findModel(cat, tries[i][0]);
-      if (m) return { model: m.id, effort: pickEffort(m, tries[i][1]) };
-    }
-    var live = findModel(cat, str(st.model));
-    var applied = cfg && cfg.status === 'applied' ? findModel(cat, cfg.applied_model || cfg.desired_model) : null;
-    var model = live || applied || cat.models[0];
-    var effort = live && str(st.effort);
-    if (!effort && model === applied) effort = cfg.applied_effort !== undefined ? cfg.applied_effort : cfg.desired_effort;
-    return { model: model.id, effort: pickEffort(model, effort) };
-  }
-
-  // The agent's actual baseline model and effort, keeping an explicitly confirmed null effort
-  // distinct from the suggested default shown in the Effort selector so Apply stays enabled.
-  function modelBaseline(agent) {
-    var cat = modelCatalog(agent);
-    if (!cat || !cat.models.length) return { model: null, effort: null };
-    var cfg = (agent && agent.model_config) || null;
-    var st = (agent && agent.presence && agent.presence.status) || {};
-    if (cfg && MODEL_PENDING.indexOf(cfg.status) !== -1) {
-      var pm = findModel(cat, cfg.desired_model);
-      if (pm) return { model: pm.id, effort: pickEffort(pm, cfg.desired_effort || str(st.effort)) };
-    }
-    var live = findModel(cat, str(st.model));
-    var applied = cfg && cfg.status === 'applied' ? findModel(cat, cfg.applied_model || cfg.desired_model) : null;
-    var model = live || applied || cat.models[0];
-    var effort = live && str(st.effort);
-    if (!effort && model === applied) {
-      if (cfg.applied_effort === null) return { model: model.id, effort: null };
-      effort = cfg.applied_effort !== undefined ? cfg.applied_effort : cfg.desired_effort;
-    } else if (!effort && cfg && cfg.confirmed_effort === null && findModel(cat, cfg.confirmed_model) === model
-        && live && Object.prototype.hasOwnProperty.call(st, 'effort') && st.effort === null) {
-      return { model: model.id, effort: null };
-    }
-    return { model: model.id, effort: pickEffort(model, effort) };
-  }
-
-  // True when the chosen model or effort differs from the agent's current baseline.
-  function modelChanged(agent, draft) {
-    var base = modelBaseline(agent);
-    if (!base.model) return false;
-    var sel = modelSelection(agent, draft);
-    return sel.model !== base.model || sel.effort !== base.effort;
-  }
-
-  // The status line for a model change request (null when there is none).
-  function modelStatus(config, catalog, reported) {
-    var c = config || null;
-    if (!c || !MODEL_STATUS[c.status]) return null;
-    var meta = MODEL_STATUS[c.status];
-    var name = function (id) { var m = findModel(catalog, id); return m ? m.label : id; };
-    var pair = function (m, e) { return m ? name(m) + (e ? ' (' + e + ')' : '') : (e ? 'effort ' + e : ''); };
-    var detail;
-    if (c.status === 'applied') {
-      var model = c.applied_model || c.desired_model;
-      var effort = c.applied_effort !== undefined ? c.applied_effort : c.desired_effort;
-      var reportedModel = reported && str(reported.model);
-      if (reportedModel) {
-        var live = findModel(catalog, reportedModel), applied = findModel(catalog, model);
-        if (!live || !applied || live.id !== applied.id) return null;
-        var reportedEffort = str(reported.effort);
-        if (reportedEffort && effort && reportedEffort.toLowerCase() !== effort.toLowerCase()) return null;
-      }
-      detail = pair(model, effort);
-    } else {
-      detail = c.status === 'failed' ? (str(c.error) || 'The connector could not switch.') : pair(c.desired_model, c.desired_effort);
-    }
-    return { status: c.status, label: meta.label, tone: meta.tone, detail: detail,
-             pending: MODEL_PENDING.indexOf(c.status) !== -1,
-             cancellable: c.status === 'queued' || c.status === 'pending_turn_end' };
-  }
-
   function modelPending(agent) {
     var c = agent && agent.model_config;
     return !!(c && MODEL_PENDING.indexOf(c.status) !== -1);
-  }
-
-  // The body for PUT /api/v1/admin/principals/<id>/model-config.
-  // A model-only change omits effort (null) so the server and connector distinguish a model-only
-  // fallback from an explicit effort request.
-  function modelRequest(selection, options) {
-    var modelOnly = !!(options && options.modelOnly);
-    return {
-      model: (selection && selection.model) || null,
-      effort: modelOnly ? null : ((selection && selection.effort) || null),
-      apply_when: 'turn_end',
-    };
   }
 
   // --- Stage 5G: is the soft keyboard covering the page (iOS Safari)? ------------------------------
@@ -1256,16 +1092,7 @@
     return 'locate';
   }
 
-  // --- Stage 4F: message search ---------------------------------------------------
-
-  function searchable(q, min) { return String(q == null ? '' : q).trim().length >= (min || 1); }
-
-  function searchPath(q, opts) {
-    var o = opts || {};
-    var text = String(q == null ? '' : q).trim().slice(0, 200);
-    return '/api/v1/messages/search?q=' + encodeURIComponent(text)
-      + (o.convId != null ? '&conversation_id=' + Number(o.convId) : '') + '&limit=' + (o.limit || 30);
-  }
+  // --- Stage 4F: message search (searchable/searchPath live in lazy board-extra.js) ---
 
   // Snippet runs with case-insensitive matches marked. "#123" also matches the bare "123".
   function highlightParts(text, query) {
@@ -1307,13 +1134,6 @@
       var mb = (b.unread_mention_count || 0) > 0 ? 1 : 0;
       return (mb - ma) || byActivity(a, b);           // mentions of the owner first, then the newest message
     });
-  }
-
-  function unreadRowLabel(title, unread, mentions, questions) {
-    var s = title + ', ' + unread + ' unread';
-    if (mentions) s += ', ' + mentions + ' mention' + (mentions === 1 ? '' : 's') + ' of you';
-    if (questions) s += ', ' + questionBadgeLabel(questions);
-    return s;
   }
 
   // --- reactions (Stage 5E) ------------------------------------------------------
@@ -1503,14 +1323,6 @@
     return { summary: cw.summary.trim(), at: cw.created_at || null, kind: cw.kind || null };
   }
 
-  // --- Senate servers ----------------------------------------------------------
-
-  function teamDmsWith(convs, agentId) {
-    return (convs || []).filter(function (c) {
-      return c.kind === 'agent_agent' && (c.members || []).some(function (m) { return m.id === agentId; });
-    }).slice().sort(byActivity);
-  }
-
   function attachmentRef(image, fallbackName) {
     var name = String((image && image.filename) || fallbackName || 'image').replace(/[\[\]\r\n]+/g, ' ').trim();
     return '[Attachment #' + Number(image && image.id) + ': ' + name + ']';
@@ -1548,12 +1360,6 @@
     el.style.height = next + 'px';
     el.style.overflowY = el.scrollHeight > next ? 'auto' : 'hidden';
     return true;
-  }
-
-  function attachmentLimit(settings) {
-    var s = settings || {};
-    var server = typeof s.max_attachment_bytes === 'number' && s.max_attachment_bytes > 0 ? s.max_attachment_bytes : ATTACHMENT_CAP;
-    return Math.min(server, ATTACHMENT_CAP);
   }
 
   function mbLabel(bytes) {
@@ -1629,13 +1435,7 @@
     MODEL_PENDING: MODEL_PENDING,
     modelCatalog: modelCatalog,
     findModel: findModel,
-    modelControl: modelControl,
-    pickEffort: pickEffort,
-    modelSelection: modelSelection,
-    modelChanged: modelChanged,
-    modelStatus: modelStatus,
     modelPending: modelPending,
-    modelRequest: modelRequest,
     refreshPeople: refreshPeople,
     cacheEntry: cacheEntry,
     lruGet: lruGet,
@@ -1651,12 +1451,9 @@
     atTop: atTop,
     atBottom: atBottom,
     jumpPlan: jumpPlan,
-    searchable: searchable,
-    searchPath: searchPath,
     highlightParts: highlightParts,
     tabAction: tabAction,
     unreadQuickList: unreadQuickList,
-    unreadRowLabel: unreadRowLabel,
     currentWork: currentWork,
     QUICK_EMOJIS: QUICK_EMOJIS,
     reactionPills: reactionPills,
@@ -1679,8 +1476,6 @@
     GROUP_PAGE_SIZE: GROUP_PAGE_SIZE,
     LIST_PAGE_SIZE: LIST_PAGE_SIZE,
     DM_PAGE_SIZE: DM_PAGE_SIZE,
-    SERVER_STATUSES: SERVER_STATUSES.slice(),
-    SERVER_KINDS: SERVER_KINDS.slice(),
     isGroup: isGroup,
     humanDmPeer: humanDmPeer,
     groupContext: groupContext,
@@ -1716,7 +1511,6 @@
     questionSubline: questionSubline,
     questionWaitText: questionWaitText,
     questionRowLabel: questionRowLabel,
-    questionNotifyContent: questionNotifyContent,
     canManageHooks: (role) => ['admin', 'owner', 'consul'].includes(role),
     nextNeedsKey: nextNeedsKey,
     paginate: paginate,
@@ -1724,7 +1518,6 @@
     pageRangeText: pageRangeText,
     buildListPager: buildListPager,
     restoreListPagerFocus: restoreListPagerFocus,
-    syncListPager: syncListPager,
     convGroups: convGroups,
     projectTree: projectTree,
     preserveScroll: preserveScroll,
@@ -1733,12 +1526,10 @@
     isActiveTask: isActiveTask,
     ACTIVE_TASK: ACTIVE_TASK,
     TASKS_SHOWN: TASKS_SHOWN,
-    teamDmsWith: teamDmsWith,
     attachmentRef: attachmentRef,
     insertAtSelection: insertAtSelection,
     bindMiddleClick: bindMiddleClick,
     growTextarea: growTextarea,
-    attachmentLimit: attachmentLimit,
     mbLabel: mbLabel,
     sanitizeRosterOrder: sanitizeRosterOrder,
     isSameRosterOrder: isSameRosterOrder,

@@ -1,0 +1,73 @@
+/* Task #509: Provider roster, pool quota/spend bars, local pool telemetry, and control-plane badges.
+   Loaded with provider-roster, agent-details, and senate bundles. */
+
+/* Remaining quota on pool cards: the primary window and the 5 h or session window. */
+.quota-bars { display: grid; gap: 6px; width: 100%; min-width: 0; }
+.quota-bars.is-grouped { gap: 10px; }
+/* Task #362: a model group is a section: an uppercase header with a hairline, its rows, and on a low group a red accent. */
+.qbar-section { display: grid; gap: 6px; min-width: 0; }
+.qbar-section.is-low { border-left: 2px solid var(--bad); padding-left: 7px; }
+.qbar-group { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; margin-bottom: -2px;
+  font-size: .62rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); line-height: 1.15;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.qbar-group::after { content: ''; flex: 1; height: 1px; background: var(--rail-line); opacity: .7; }
+.pool-card { --pace-halo: var(--rail); }
+.pool-card:hover { --pace-halo: var(--rail-hover); }
+.rail-details { --pace-halo: var(--card); }
+.qbar { display: grid; grid-template-columns: 2.7em minmax(0, 1fr) 2.5em; align-items: start; gap: .3rem; min-width: 0;
+  font-size: .66rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.qbar .track { height: 6px; border-radius: 3px; margin-top: 3px; overflow: visible;
+  background: color-mix(in srgb, var(--line-strong) 70%, transparent); }
+.qbar-reset { grid-column: 2 / 4; font-size: .6rem; color: var(--muted); }
+.qbar-reset[hidden] { display: none; }
+.cap-bar .fill { margin-left: auto; }
+.qbar-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.qbar-val { text-align: right; white-space: nowrap; }
+.provider-section { display: grid; gap: .5rem; }
+.provider-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; text-align: left;
+  width: 100%; padding: .3rem .25rem; }
+.provider-head .ph-name { display: inline-flex; align-items: center; gap: .45rem; font-size: .95rem; font-weight: 650; }
+.stale-note { color: var(--warn); font-size: .76rem; font-weight: 600; }
+
+/* Local pool badges and VRAM telemetry. */
+.local-badge { font-weight: 600; letter-spacing: .01em; }
+.local-meta-tag { font-family: inherit; font-size: .7rem; font-weight: 500; text-transform: lowercase; padding: 1px .4rem;
+  border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--muted); }
+.local-vram { display: grid; gap: .28rem; min-width: 0; padding: .45rem .55rem; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--card); }
+.local-vram-head { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; min-width: 0; font-size: .8rem; }
+.local-vram-gpu { font-weight: 600; min-width: 0; }
+.local-vram-val { color: var(--muted); flex: none; font-size: .78rem; }
+.local-vram .track { height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; }
+.local-vram .fill.local { display: block; height: 100%; border-radius: 999px; background: var(--accent); }
+.rail-details .local-vram { margin-bottom: .45rem; background: var(--bg); }
+.rail-card .local-summary { font-size: .76rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Control plane: consumer liveness, wake method and the Wake action. */
+.consumer { display: inline-flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
+.consumer-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); flex: none; }
+.consumer.is-on .consumer-dot { background: var(--ok); }
+.consumer.is-off { color: var(--muted); }
+.consumer-sub { flex-basis: 100%; padding-left: calc(8px + .35rem); font-size: .9em; }
+.wake-info { display: inline-flex; align-items: center; gap: .4rem; min-width: 0; flex-wrap: wrap; }
+.wake-target { font-family: var(--font-mono); font-size: .76rem; background: var(--code); padding: .02rem .35rem; border-radius: 5px;
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wake-btn { display: inline-flex; align-items: center; gap: .35rem; }
+.wake-btn svg { flex: none; }
+
+@media (width < 640px) {
+  .provider-section { gap: 0; }
+  #pane-agents .provider-head { min-height: var(--ctl-hit); padding: .35rem .65rem; border-radius: 0; border-bottom: 1px solid var(--line); background: var(--bg-2); }
+  #pane-agents:not(.is-reorder-mode) .provider-section.is-single-pool > .provider-head { display: none; }
+  .provider-section.is-single-pool .pool-prov-ico { display: inline-flex; flex: none; }
+  .pool-card:has(.quota-bars.is-grouped) .rail-title { flex: 1 0 100%; }
+  .pool-card:has(.quota-bars.is-grouped) .rail-chev { margin-left: auto; }
+  .pool-card .rail-name { -webkit-line-clamp: 1; white-space: nowrap; }
+  .quota-bars:not(.is-grouped) { display: flex; flex-wrap: nowrap; align-items: center; gap: .5rem; flex: 1 1 10.5rem; width: auto; }
+  .quota-bars .qbar { flex: 1 1 0; grid-template-columns: auto minmax(28px, 1fr) auto; align-items: center; gap: .25rem; }
+  .quota-bars .qbar .track { margin-top: 0; }
+  .quota-bars.is-grouped { flex: 1 0 100%; gap: .25rem; }
+  .quota-bars.is-grouped .qbar-section { display: flex; align-items: center; gap: .4rem; }
+  .quota-bars.is-grouped .qbar-group { flex: none; width: 4.8rem; margin: 0; }
+  .quota-bars.is-grouped .qbar-group::after { display: none; }
+}

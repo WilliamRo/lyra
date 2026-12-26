@@ -31,7 +31,8 @@ SCANNED = MODULES + ['alert-dialog.js', 'favorites.js', 'select.js', 'tooltip.js
                      'projects-ui.js', 'avatar-editor.js', 'signin-prompt.js', 'quick-switcher.js', 'widgets.js',
                      'widget-hdf5.js', 'widget-hdf5-worker.js',
                      'chat-menus.js', 'message-details.js', 'agent-details.js', 'editor-shell.js', 'wakeups-modal.js',
-                     'touch-selection.js', 'ref-tips.js', 'notifications.js', 'thread-search.js', 'chat-tabs-drag.js', 'dm-notice.js']
+                     'touch-selection.js', 'ref-tips.js', 'notifications.js', 'thread-search.js', 'chat-tabs-drag.js', 'dm-notice.js',
+                     'lazy-hosts.js', 'logo-fullscreen.js', 'thread-nav.js', 'composer-extras.js', 'message-actions.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 RESULT_RE = re.compile(r'<pre id="lyra-result">(.*?)</pre>', re.S)
 
@@ -230,7 +231,7 @@ class StaticHygieneTests(unittest.TestCase):
     scripts = re.findall(r'<script[^>]*src="([^"]+)"', src)
     stripped = [urlsplit(u).path for u in scripts]
     self.assertIn('/static/lazy.js', stripped)
-    self.assertEqual(stripped[-2:], ['/static/tooltip.js', '/static/app.js'])
+    self.assertEqual(stripped[-1:], ['/static/app.js'])
     for deferred in ('/static/worldmap.js', '/static/vendor/katex/katex.min.js', '/static/guest-admin.js',
                      '/static/work-inspector.js', '/static/agent-memory.js', '/static/task-timeline.js',
                      '/static/task-gantt.js', '/static/memory-notebook.js', '/static/connect-prompt.js',
@@ -251,7 +252,11 @@ class StaticHygieneTests(unittest.TestCase):
                      '/static/thread-search.js', '/static/thread-search.css',
                      '/static/chat-tabs-drag.js', '/static/dm-notice.js', '/static/dm-notice.css',
                      '/static/favorites.js', '/static/favorites.css',
-                     '/static/signin-prompt.css', '/static/projects-ui.css', '/static/pins.css'):
+                     '/static/signin-prompt.css', '/static/projects-ui.css', '/static/pins.css',
+                     '/static/tooltip.js', '/static/hash-chips.js', '/static/lazy-hosts.js', '/static/logo-fullscreen.js',
+                     '/static/thread-nav.js', '/static/composer-extras.js', '/static/composer-extras.css', '/static/message-actions.js',
+                     '/static/editor-shell.css', '/static/gov-layout.css', '/static/roster-reorder.css',
+                     '/static/provider-roster.js', '/static/provider-roster.css'):
       self.assertNotIn(deferred, stripped, f'{deferred} must be lazy-loaded, not eager in index.html')
 
   def test_static_asset_version_stamps_are_current(self):
@@ -294,7 +299,7 @@ class StaticHygieneTests(unittest.TestCase):
     # Parse bundle -> js list directly from BUNDLES in lazy.js.
     bundles = lazy_bundles(lazy_src)
     self.assertGreaterEqual(len(bundles), 13)
-    shared = ['board-extra.js', 'select.js', 'editor-shell.js']
+    shared = ['board-extra.js', 'select.js', 'editor-shell.js', 'lazy-hosts.js']
     self.assertEqual(bundles['members'], shared + ['task-load.js', 'members.js'])
     self.assertEqual(bundles['task-load'], shared + ['task-load.js', 'members.js'])
 

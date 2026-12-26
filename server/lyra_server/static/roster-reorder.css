@@ -1,0 +1,20 @@
+/* Task #509: lazy roster reorder drag and mobile reorder-mode styles (loaded with roster-reorder bundle). */
+#pane-agents.is-reorder-mode .roster-grip { display: inline-grid; width: 44px; min-width: 44px; height: 44px;
+  min-height: 44px; opacity: 1; background: color-mix(in srgb, var(--hover) 70%, transparent); color: var(--text); }
+#pane-agents.is-reorder-mode .roster-grip svg { width: 15px; height: 15px; }
+#pane-agents.is-reorder-mode .rail-group:not(.single) { grid-template-columns: clamp(124px, 38%, 190px) minmax(0, 1fr); }
+#pane-agents.is-reorder-mode .agent-row { padding-left: .35rem; }
+#pane-agents.is-reorder-mode .agent-face { padding-right: 1.15rem; }
+.rail-group.is-reordering-agents { overflow: visible; }
+.is-reordering > [data-reorder-scope] { transition: transform .15s cubic-bezier(.2, 0, 0, 1); }
+.is-reordering > [data-reorder-scope].is-dragging { position: relative; z-index: 4; transition: none;
+  background: var(--card); box-shadow: var(--shadow-float); cursor: grabbing; }
+.is-reordering > [data-reorder-scope].is-dragging .roster-grip { opacity: 1; color: var(--accent); cursor: grabbing; }
+body.is-roster-dragging { user-select: none; cursor: grabbing; }
+body.is-roster-dragging #lyra-tip { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .is-reordering > [data-reorder-scope] { transition: none; }
+}
+@media (width < 640px) {
+  #pane-agents.is-reorder-mode .rail-group:not(.single) { grid-template-columns: minmax(0, 1fr); border: 0; border-radius: 0; border-bottom: 1px solid var(--line); }
+}

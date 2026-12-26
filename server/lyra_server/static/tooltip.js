@@ -5,7 +5,7 @@
   const hintSelector = '[data-tip], [title]:not(iframe, abbr)';
   const overlays = 'dialog[open], [role="menu"]:not([hidden]), [role="listbox"]:not([hidden])';
   const noHover = matchMedia('(hover: none)');
-  const tip = doc.createElement('div');
+  const tip = doc.getElementById('lyra-tip') || doc.createElement('div');
   const content = doc.createElement('span');
   const text = doc.createElement('span');
   const key = doc.createElement('kbd');
@@ -17,8 +17,8 @@
   const layered = typeof tip.showPopover === 'function';
   if (layered) tip.popover = 'manual';
   content.append(text, key);
-  tip.append(content);
-  doc.body.append(tip);
+  tip.replaceChildren(content);
+  if (!tip.parentNode) doc.body.append(tip);
 
   let anchor, described, focusTarget, showTimer, x, y, touch = false;
   let lastVisible = -Infinity, frame = 0;
@@ -228,4 +228,12 @@
   window.addEventListener('lyra:zoom-change', hide);
   window.addEventListener('blur', hide);
   noHover.addEventListener('change', hide);
+  window.LyraTooltip = {
+    triggerNow(node, focused, px, py) {
+      if (typeof px === 'number') { x = px; y = py; }
+      touch = false;
+      schedule(trigger(node), focused || null);
+    },
+    hide,
+  };
 })();

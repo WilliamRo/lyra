@@ -1,0 +1,38 @@
+/* Task #509: lazy styles for Unread quick list (#unread-menu / #unread-note) and @mention / command popovers (.mention-pop). */
+.unread-menu { width: min(22rem, calc(100vw - 16px)); max-height: min(70vh, 30rem); overflow-y: auto; overscroll-behavior: contain; }
+.um-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem; padding: .25rem .65rem .3rem;
+  font-size: .74rem; font-weight: 600; color: var(--muted); }
+.um-head .list-pager { border-top: 0; padding: 0; margin-top: 0; gap: .35rem; }
+.um-hint { font-weight: 400; font-size: .7rem; }
+.unread-menu .um-row { gap: .6rem; min-height: 44px; padding: .4rem .55rem; }
+.um-lead { flex: none; width: 2rem; display: grid; place-items: center; }   /* tiles and avatars share one column */
+.um-text { display: grid; flex: 1; min-width: 0; gap: 1px; }
+.um-title { font-weight: 600; font-size: .86rem; color: var(--text); }
+.um-excerpt { font-size: .78rem; font-weight: 400; color: var(--muted); }
+.um-counts { display: inline-flex; align-items: center; gap: .25rem; flex: none; }
+.unread-note { position: fixed; z-index: 61; margin: 0; padding: .4rem .75rem; font-size: .84rem; color: var(--text);
+  background: var(--raised); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow-float);
+  opacity: 0; pointer-events: none; transition: opacity .25s ease-out; }
+.unread-note:empty { padding: 0; border: 0; box-shadow: none; }
+.unread-note.is-shown { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .unread-note { transition: none; } }
+
+.mention-pop { position: absolute; left: .7rem; bottom: calc(100% - .35rem); z-index: 30; list-style: none; margin: 0; padding: .3rem;
+  width: min(380px, calc(100% - 1.4rem)); display: grid; gap: 1px; background: var(--raised); border: 1px solid var(--line);
+  border-radius: 10px; box-shadow: var(--shadow-float); max-height: min(280px, 40dvh); overflow-y: auto;
+  overscroll-behavior: contain; }
+.mention-item { display: flex; align-items: center; gap: .5rem; min-height: 36px; padding: .3rem .5rem; border-radius: 7px;
+  cursor: pointer; font-size: .86rem; min-width: 0; }
+.mention-item[aria-selected="true"] { background: var(--selected); }
+.mention-name { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mention-handle { color: var(--muted); font-size: .8rem; white-space: nowrap; }
+.mention-tag { margin-left: auto; flex: none; font-size: .68rem; color: var(--muted); border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill); padding: 0 .4rem; }
+.mention-item .load-badges + .mention-tag { margin-left: .25rem; }
+
+@media (pointer: coarse), (max-width: 959px) {
+  .mention-item { min-height: 44px; }
+}
+@media (max-width: 640px), (hover: none) and (pointer: coarse) {
+  .um-hint { display: none; }
+}

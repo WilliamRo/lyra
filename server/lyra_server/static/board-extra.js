@@ -5,11 +5,21 @@
   'use strict';
 
   var LyraBoard = root.LyraBoard;
-  var SERVER_STATUSES = LyraBoard.SERVER_STATUSES, SERVER_KINDS = LyraBoard.SERVER_KINDS;
+  var SERVER_STATUSES = ['active', 'maintenance', 'offline', 'retired'];
+  var SERVER_KINDS = ['server', 'pc', 'bastion', 'proxy'];
   var compareAgentLoad = LyraBoard.compareAgentLoad, questionKey = LyraBoard.questionKey;
   var firstQuestionReply = LyraBoard.firstQuestionReply;
+  var MODEL_PENDING = LyraBoard.MODEL_PENDING;
+  var modelCatalog = LyraBoard.modelCatalog, findModel = LyraBoard.findModel;
+  var buildListPager = LyraBoard.buildListPager, restoreListPagerFocus = LyraBoard.restoreListPagerFocus;
+  var questionTag = LyraBoard.questionTag, questionSubline = LyraBoard.questionSubline;
+  var questionBadgeLabel = LyraBoard.questionBadgeLabel, ATTACHMENT_CAP = LyraBoard.ATTACHMENT_CAP;
 
   // The same one-liners as in board.js, which keeps them private.
+  function str(v) { return typeof v === 'string' && v.trim() ? v.trim() : null; }
+  function lastAt(c) { return (c && c.last && c.last.created_at) || 0; }
+  function byActivity(a, b) { return lastAt(b) - lastAt(a) || b.id - a.id; }
+  function questionAskerName(q) { return (q && q.asker && (q.asker.display_name || q.asker.handle)) || 'Agent'; }
   function sameId(a, b) { return a != null && b != null && String(a) === String(b); }
   function byId(a, b) { return (Number(a.id) || 0) - (Number(b.id) || 0); }
   function byName(a, b) {
@@ -387,7 +397,200 @@
     return list;
   }
 
+  // --- Task #509: lazy-only rules moved from board.js (Stage 5D model controls, search, pagers, alerts) ---
+  var MODEL_STATUS = {
+    queued: { label: 'Queued', tone: 'info' },
+    pending_turn_end: { label: 'Pending after current turn', tone: 'info' },
+    applying: { label: 'Applying…', tone: 'info' },
+    applied: { label: 'Confirmed', tone: 'ok' },
+    failed: { label: 'Failed', tone: 'bad' },
+    cancelled: { label: 'Cancelled', tone: '' },
+  };
+
+  function modelControl(agent) {
+    var a = agent || {};
+    var cat = modelCatalog(a);
+    var online = !!(a.presence && a.presence.online);
+    var out = { ready: false, reason: '', note: '', catalog: cat, online: online,
+                canRefresh: a.status === 'admitted' && online };
+    if (a.status && a.status !== 'admitted') { out.reason = 'revoked'; out.note = 'Not admitted'; out.canRefresh = false; }
+    else if (!cat || !cat.models.length) { out.reason = 'no_catalog'; out.note = 'Catalog not reported'; }
+    else if (!cat.hot_switch) { out.reason = 'no_hot_switch'; out.note = 'Hot-switch unsupported by connector'; }
+    else if (!online) { out.reason = 'offline'; out.note = 'Agent is offline'; }
+    else out.ready = true;
+    return out;
+  }
+
+  function pickEffort(model, wanted) {
+    if (!model || !model.efforts.length) return null;
+    if (model.efforts.indexOf(wanted) !== -1) return wanted;
+    var key = str(wanted);
+    if (key) {
+      var folded = key.toLowerCase();
+      var match = model.efforts.find(function (effort) { return effort.toLowerCase() === folded; });
+      if (match) return match;
+    }
+    return model.default_effort
+      || model.efforts.find(function (effort) { return effort.toLowerCase() !== 'off'; })
+      || model.efforts[0];
+  }
+
+  function modelSelection(agent, draft) {
+    var cat = modelCatalog(agent);
+    if (!cat || !cat.models.length) return { model: null, effort: null };
+    var cfg = (agent && agent.model_config) || null;
+    var st = (agent && agent.presence && agent.presence.status) || {};
+    var tries = [];
+    if (draft && draft.model) tries.push([draft.model, draft.effort]);
+    if (cfg && MODEL_PENDING.indexOf(cfg.status) !== -1) tries.push([cfg.desired_model, cfg.desired_effort || str(st.effort)]);
+    for (var i = 0; i < tries.length; i++) {
+      var m = findModel(cat, tries[i][0]);
+      if (m) return { model: m.id, effort: pickEffort(m, tries[i][1]) };
+    }
+    var live = findModel(cat, str(st.model));
+    var applied = cfg && cfg.status === 'applied' ? findModel(cat, cfg.applied_model || cfg.desired_model) : null;
+    var model = live || applied || cat.models[0];
+    var effort = live && str(st.effort);
+    if (!effort && model === applied) effort = cfg.applied_effort !== undefined ? cfg.applied_effort : cfg.desired_effort;
+    return { model: model.id, effort: pickEffort(model, effort) };
+  }
+
+  function modelBaseline(agent) {
+    var cat = modelCatalog(agent);
+    if (!cat || !cat.models.length) return { model: null, effort: null };
+    var cfg = (agent && agent.model_config) || null;
+    var st = (agent && agent.presence && agent.presence.status) || {};
+    if (cfg && MODEL_PENDING.indexOf(cfg.status) !== -1) {
+      var pm = findModel(cat, cfg.desired_model);
+      if (pm) return { model: pm.id, effort: pickEffort(pm, cfg.desired_effort || str(st.effort)) };
+    }
+    var live = findModel(cat, str(st.model));
+    var applied = cfg && cfg.status === 'applied' ? findModel(cat, cfg.applied_model || cfg.desired_model) : null;
+    var model = live || applied || cat.models[0];
+    var effort = live && str(st.effort);
+    if (!effort && model === applied) {
+      if (cfg.applied_effort === null) return { model: model.id, effort: null };
+      effort = cfg.applied_effort !== undefined ? cfg.applied_effort : cfg.desired_effort;
+    } else if (!effort && cfg && cfg.confirmed_effort === null && findModel(cat, cfg.confirmed_model) === model
+        && live && Object.prototype.hasOwnProperty.call(st, 'effort') && st.effort === null) {
+      return { model: model.id, effort: null };
+    }
+    return { model: model.id, effort: pickEffort(model, effort) };
+  }
+
+  function modelChanged(agent, draft) {
+    var base = modelBaseline(agent);
+    if (!base.model) return false;
+    var sel = modelSelection(agent, draft);
+    return sel.model !== base.model || sel.effort !== base.effort;
+  }
+
+  function modelStatus(config, catalog, reported) {
+    var c = config || null;
+    if (!c || !MODEL_STATUS[c.status]) return null;
+    var meta = MODEL_STATUS[c.status];
+    var name = function (id) { var m = findModel(catalog, id); return m ? m.label : id; };
+    var pair = function (m, e) { return m ? name(m) + (e ? ' (' + e + ')' : '') : (e ? 'effort ' + e : ''); };
+    var detail;
+    if (c.status === 'applied') {
+      var model = c.applied_model || c.desired_model;
+      var effort = c.applied_effort !== undefined ? c.applied_effort : c.desired_effort;
+      var reportedModel = reported && str(reported.model);
+      if (reportedModel) {
+        var live = findModel(catalog, reportedModel), applied = findModel(catalog, model);
+        if (!live || !applied || live.id !== applied.id) return null;
+        var reportedEffort = str(reported.effort);
+        if (reportedEffort && effort && reportedEffort.toLowerCase() !== effort.toLowerCase()) return null;
+      }
+      detail = pair(model, effort);
+    } else {
+      detail = c.status === 'failed' ? (str(c.error) || 'The connector could not switch.') : pair(c.desired_model, c.desired_effort);
+    }
+    return { status: c.status, label: meta.label, tone: meta.tone, detail: detail,
+             pending: MODEL_PENDING.indexOf(c.status) !== -1,
+             cancellable: c.status === 'queued' || c.status === 'pending_turn_end' };
+  }
+
+  function modelRequest(selection, options) {
+    var modelOnly = !!(options && options.modelOnly);
+    return {
+      model: (selection && selection.model) || null,
+      effort: modelOnly ? null : ((selection && selection.effort) || null),
+      apply_when: 'turn_end',
+    };
+  }
+
+  function searchable(q, min) { return String(q == null ? '' : q).trim().length >= (min || 1); }
+
+  function searchPath(q, opts) {
+    var o = opts || {};
+    var text = String(q == null ? '' : q).trim().slice(0, 200);
+    return '/api/v1/messages/search?q=' + encodeURIComponent(text)
+      + (o.convId != null ? '&conversation_id=' + Number(o.convId) : '') + '&limit=' + (o.limit || 30);
+  }
+
+  function unreadRowLabel(title, unread, mentions, questions) {
+    var s = title + ', ' + unread + ' unread';
+    if (mentions) s += ', ' + mentions + ' mention' + (mentions === 1 ? '' : 's') + ' of you';
+    if (questions) s += ', ' + questionBadgeLabel(questions);
+    return s;
+  }
+
+  function teamDmsWith(convs, agentId) {
+    return (convs || []).filter(function (c) {
+      return c.kind === 'agent_agent' && (c.members || []).some(function (m) { return m.id === agentId; });
+    }).slice().sort(byActivity);
+  }
+
+  function attachmentLimit(settings) {
+    var s = settings || {};
+    var server = typeof s.max_attachment_bytes === 'number' && s.max_attachment_bytes > 0 ? s.max_attachment_bytes : ATTACHMENT_CAP;
+    return Math.min(server, ATTACHMENT_CAP);
+  }
+
+  function questionNotifyContent(q) {
+    var rawTitle = q && q.has_title !== false && typeof q.title === 'string' ? q.title.trim() : '';
+    var tag = questionTag(q);
+    if (rawTitle) return { title: 'Question for you: ' + rawTitle, body: questionSubline(q), tag: tag };
+    var body = (q && q.conversation_title)
+      || (q && q.asker && (q.asker.display_name || q.asker.handle) ? questionAskerName(q) + ', direct message' : 'Direct message');
+    return { title: 'Question for you', body: body, tag: tag };
+  }
+
+  function syncListPager(host, doc, opts) {
+    if (!host) return;
+    var o = opts || {};
+    var ae = doc && doc.activeElement;
+    var hadDir = ae && host.contains(ae) ? ae.getAttribute('data-pager-dir') : null;
+    if (o.pages > 1) {
+      host.replaceChildren(buildListPager(doc, o));
+      host.hidden = false;
+      if (hadDir) restoreListPagerFocus(host, hadDir, o.fallback);
+    } else {
+      host.hidden = true;
+      host.replaceChildren();
+      if (hadDir && o.fallback && typeof o.fallback.focus === 'function') {
+        o.fallback.focus({ preventScroll: true });
+      }
+    }
+  }
+
   Object.assign(LyraBoard, {
+    SERVER_STATUSES: SERVER_STATUSES.slice(),
+    SERVER_KINDS: SERVER_KINDS.slice(),
+    modelControl: modelControl,
+    pickEffort: pickEffort,
+    modelSelection: modelSelection,
+    modelChanged: modelChanged,
+    modelStatus: modelStatus,
+    modelRequest: modelRequest,
+    searchable: searchable,
+    searchPath: searchPath,
+    unreadRowLabel: unreadRowLabel,
+    teamDmsWith: teamDmsWith,
+    attachmentLimit: attachmentLimit,
+    questionNotifyContent: questionNotifyContent,
+    syncListPager: syncListPager,
     ROLE_TIERS: ROLE_TIERS,
     textLength: textLength,
     tierLabel: tierLabel,

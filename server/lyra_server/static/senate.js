@@ -3289,12 +3289,48 @@
     if (sFilter) sFilter.value = '';
   }
 
+  function loadStorageSnapshot() {
+    if (isGuest() || !S.board || currentTab() !== 'senate' || senateTab() === 'servers'
+      || storageSnapshot?.loading || Date.now() - (storageSnapshot?.readAt || 0) < 30000) return;
+    const snapshot = { data: storageSnapshot?.data, loading: true };
+    storageSnapshot = snapshot;
+    api('GET', '/api/v1/admin/storage').then(({ storage }) => {
+      if (storageSnapshot !== snapshot) return;
+      Object.assign(snapshot, { data: storage, loading: false, readAt: Date.now() });
+      renderSenate(true);
+    }).catch(() => {
+      if (storageSnapshot === snapshot) Object.assign(snapshot, { loading: false, readAt: Date.now() });
+    });
+  }
+
+  function renderPane(passive) {
+    loadStorageSnapshot();
+    const pane = $('pane-senate');
+    const board = S.board;
+    const storage = board.server_storage || storageSnapshot?.data || null;
+    const signature = JSON.stringify([viewer(), board.owner, board.agents, board.consul, board.consuls, board.senators,
+      board.senate_invites, board.role_badges, board.read_own_ids, board.charter_revisions, board.charter_counts,
+      board.charter_migration_notice, board.invites, board.pools, currentRosterOrder(), storage,
+      S.view.senateTab, Math.floor(now() / 60)]);
+    if (passive && paneRenderKeys.get(pane) === signature) {
+      window.syncSenateNotebooks?.();
+      return;
+    }
+    B.preserveScroll(pane, () => {
+      renderBody(storage);
+    });
+    paneRenderKeys.set(pane, signature);
+    window.syncSenateNotebooks?.();
+  }
+
   root.renderConsul = renderConsul;
   root.renderPools = renderPools;
   root.renderRoleBadges = renderRoleBadges;
   root.LyraSenate = {
     init,
     renderBody,
+    renderPane,
+    loadStorageSnapshot,
     renderControl,
     filterControlByHost,
     renderRoleBadges,
