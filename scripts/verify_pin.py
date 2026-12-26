@@ -328,6 +328,8 @@ def _repair_hints(report):
   base_label = report.get('base_label') or 'origin/main'
   ref_label = report.get('ref_label') or 'HEAD'
   hints = []
+  # A rebase moves whatever is checked out, which need not be the commit that was verified.
+  there = '' if ref_label == 'HEAD' else f'with {ref_label} checked out, '
   if not report.get('merge_tree_matches_head'):
     behind = report.get('behind') or 0
     rebase_cmd = (
@@ -337,17 +339,17 @@ def _repair_hints(report):
     if behind > 0 and not report.get('merge_tree'):
       hints.append((
         'merge_tree',
-        f'Rebase onto {base_label} ({behind} behind) and resolve conflicts: {rebase_cmd}',
+        f'Rebase onto {base_label} ({behind} behind) and resolve conflicts: {there}{rebase_cmd}',
       ))
     elif behind > 0:
       hints.append((
         'merge_tree',
-        f'Branch is {behind} commit(s) behind {base_label}; rebase cleanly: {rebase_cmd}',
+        f'Branch is {behind} commit(s) behind {base_label}; rebase cleanly: {there}{rebase_cmd}',
       ))
     else:
       hints.append((
         'merge_tree',
-        f'Rebase onto {base_label} so merge-tree matches HEAD^{{tree}}: {rebase_cmd}',
+        f'Rebase onto {base_label} so merge-tree matches HEAD^{{tree}}: {there}{rebase_cmd}',
       ))
   if not report.get('diff_check_ok'):
     hints.append((

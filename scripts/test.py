@@ -161,13 +161,14 @@ def build_pythonpath(
       seen.add(key)
       entries.append(item)
 
+  # The folder of a named file comes first: a module of the same name in the repository must not run in its place.
+  for item in extra:
+    add(str(item))
   for rel in PYTHONPATH_DIRS:
     candidate = root / rel
     if candidate.is_dir():
       add(str(candidate))
   add(str(root))
-  for item in extra:
-    add(str(item))
   if existing:
     for item in existing.split(os.pathsep):
       add(item)
@@ -220,6 +221,22 @@ def _resolve_existing(raw_head: str, cwd: Path, repo_root: Path) -> Path | None:
   return None
 
 
+def _refuse_other_checkout(path: Path, repo_root: Path, token: str) -> None:
+  """A test of another checkout would run against this one's code, or not at all."""
+  for parent in path.parents:
+    if (parent / 'server' / 'lyra_server').is_dir():
+      if parent != repo_root:
+        raise ValueError(f'{token} is in another checkout; use the runner there: {parent / "scripts" / "test.py"}')
+      return
+
+
+def _has_tests(directory: Path) -> bool:
+  """Whether unittest discover would find a file: here, or in packages below."""
+  if any(directory.glob('test_*.py')):
+    return True
+  return any((d / '__init__.py').is_file() and _has_tests(d) for d in directory.iterdir() if d.is_dir())
+
+
 def _looks_like_path(token: str) -> bool:
   return token.endswith('.py') or '/' in token or '\\' in token or token in ('.', '..')
 
@@ -248,9 +265,12 @@ def normalize_target(
 
   existing = _resolve_existing(head, work_cwd, root)
   if existing is not None:
+    _refuse_other_checkout(existing.resolve(), root, token)
     if existing.is_dir():
       if suffix:
         raise ValueError(f'cannot apply :: selector to a directory: {token}')
+      if not _has_tests(existing):
+        raise ValueError(f'no test_*.py in {token}; name the folder that holds the tests, such as server/tests')
       return '', None, existing.resolve()
     if existing.is_file():
       if existing.suffix != '.py':
@@ -322,6 +342,7 @@ def translate_args(
     return [], [], False
 
   normalized_modules: list[str] = []
+  external: dict[str, str] = {}
   for raw in targets:
     mod, extra, dir_path = normalize_target(raw, repo_root=root, cwd=work_cwd)
     if dir_path is not None:
@@ -329,6 +350,9 @@ def translate_args(
     else:
       normalized_modules.append(mod)
       if extra:
+        name = mod.split('.')[0]
+        if external.setdefault(name, extra) != extra:
+          raise ValueError(f'two test files are named {name}.py; run them one at a time')
         extra_paths.append(extra)
 
   if dir_targets:
@@ -376,7 +400,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     return 2
 
-  cmd = [python_exe, '-m', 'unittest', *unittest_args]
+  # -P (Python 3.11+): the current folder is not searched, so standing in another checkout changes nothing.
+  cmd = [python_exe, '-P', '-m', 'unittest', *unittest_args]
   sys.stdout.flush()
   sys.stderr.flush()
   if os.name == 'nt':

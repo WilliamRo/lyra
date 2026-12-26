@@ -195,6 +195,48 @@ class PythonPathAndTargetsTests(unittest.TestCase):
 
 
 class TestRunnerEndToEndTests(unittest.TestCase):
+  def test_runs_the_named_file_and_no_other_of_that_name(self):
+    def write(path):
+      path.parent.mkdir(parents=True, exist_ok=True)
+      path.write_text(f'import unittest\nclass T(unittest.TestCase):\n  def test_x(self):\n    print("ran", {str(path)!r})\n',
+                      encoding='utf-8')
+      return path
+
+    def run(*args, cwd):
+      return subprocess.run([str(HERE / 'test.py'), *map(str, args)], cwd=cwd, capture_output=True, text=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp).resolve()
+      # 1. The same name as a test of this repository, and as another file.
+      mine = write(root / 'a' / 'test_public_audit.py')
+      res = run(mine, cwd=root)
+      self.assertEqual((res.returncode, res.stdout), (0, f'ran {mine}\n'), res.stderr)
+      res = run(mine, write(root / 'b' / 'test_public_audit.py'), cwd=root)
+      self.assertEqual(res.returncode, 2)
+      self.assertIn('two test files are named test_public_audit.py', res.stderr)
+      # 2. A file or folder of another checkout, by its full path and from inside that checkout.
+      other = root / 'other'
+      (other / 'server' / 'lyra_server').mkdir(parents=True)
+      test = write(other / 'server' / 'tests' / 'test_export_claude_skill.py')
+      for target, cwd in ((test, root), ('server/tests/test_export_claude_skill.py', other), (test.parent, root), ('.', test.parent)):
+        with self.subTest(target=str(target)):
+          res = run(target, cwd=cwd)
+          self.assertEqual((res.returncode, res.stdout), (2, ''))
+          self.assertIn(f'another checkout; use the runner there: {other / "scripts" / "test.py"}', res.stderr)
+      # 3. Standing there, a test of this repository is still this repository's.
+      for target in (HERE / 'test_export_claude_skill.py', 'test_export_claude_skill'):
+        res = run(target, cwd=test.parent)
+        self.assertEqual((res.returncode, 'ran' in res.stdout), (0, False), res.stderr)
+
+  def test_a_folder_without_tests_is_an_error(self):
+    for folder in ('server', 'deploy', 'connectors/legatus'):
+      res = subprocess.run([str(HERE / 'test.py'), folder], capture_output=True, text=True)
+      self.assertEqual(res.returncode, 2, folder)
+      self.assertIn(f'no test_*.py in {folder}', res.stderr)
+    for folder in ('scripts', 'server/tests', 'connectors/legatus/scripts'):
+      args, _, _ = test_runner.translate_args([folder], repo_root=REPO, cwd=REPO)
+      self.assertEqual(args[:2], ['discover', '-s'])
+
   def test_executes_external_test_under_py311_with_repo_pythonpath(self):
     with tempfile.TemporaryDirectory() as tmp:
       sample = Path(tmp) / 'test_runner_smoke.py'

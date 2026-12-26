@@ -119,7 +119,10 @@ class VerifyPinTests(unittest.TestCase):
     res = self.run_cli('--ref', 'feature', '--base', 'main')
     self.assertEqual(res.returncode, 1)
     self.assertIn('NOT VERIFIED', res.stdout)
-    self.assertIn('  fix: Branch is 1 commit(s) behind main', res.stdout)
+    self.assertIn('  fix: Branch is 1 commit(s) behind main; rebase cleanly: with feature checked out, git rebase main\n',
+                  res.stdout)
+    self.git('checkout', '-q', 'feature')
+    self.assertIn('rebase cleanly: git rebase main\n', self.run_cli('--base', 'main').stdout)
     self.assertEqual(res.stdout.strip().splitlines()[-1], 'NOT VERIFIED')
 
   def test_stale_stamps_whitespace_and_py39_syntax_are_reported(self):
