@@ -90,7 +90,7 @@ def add(root, args):
         if not args.workspace:
             workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
             if not (workspace / ".git").exists():
-                subprocess.run(["git", "-C", str(workspace), "init", "--quiet"], check=True,
+                subprocess.run(["git", "-C", str(workspace), "init", "--quiet"], stdin=subprocess.DEVNULL, check=True,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         elif not workspace.is_dir():
             raise ValueError("--workspace must name an existing directory")

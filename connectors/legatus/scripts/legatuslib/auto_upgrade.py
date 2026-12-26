@@ -464,6 +464,8 @@ def spawn_detached_switcher(root, settings_path, cfg, target, *, service_name=No
         pyw = python.with_name("pythonw.exe")
         if pyw.is_file():
             python = pyw
+        elif python.name.casefold().endswith(".exe") and python.name.casefold() != "pythonw.exe":
+            return False, "pythonw_unavailable"
     argv = [
         str(python), "-B", str(root / "legatus.py"), "_apply-auto-upgrade",
         "--state-dir", str(root),

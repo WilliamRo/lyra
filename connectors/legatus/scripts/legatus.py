@@ -58,6 +58,31 @@ def main(argv=None):
     sub.add_parser("stop")
     sub.add_parser("kimi-quota", help="query Moonshot Pool #3 usage from KIMI_CODE_HOME without consuming tokens")
     sub.add_parser("grok-quota", help="query Grok unified credits from auth.json without starting a turn")
+    vsj = sub.add_parser(
+        "verify-silent-job",
+        help="audit Windows silent-job XML, command, source spawns, or runtime console-flash behavior",
+    )
+    vsj.add_argument("--xml", help="path to Windows Task Scheduler XML file (or '-' for stdin)")
+    vsj.add_argument("--task-name", help="registered Windows Scheduled Task name to query read-only")
+    vsj.add_argument("--command-json", help="JSON argv array or command string to audit statically")
+    vsj.add_argument("--run-command-json", help="JSON argv array to execute under the Windows runtime monitor")
+    vsj.add_argument("--audit-sources", action="store_true", help="AST-audit Legatus subprocess spawns for Windows console safety")
+    vsj.add_argument("--scripts-dir", help="override scripts directory for --audit-sources")
+    vsj.add_argument("--logon-type", default="InteractiveToken", help="Task Scheduler LogonType for --command-json")
+    vsj.add_argument("--creationflags", help="optional integer creationflags (decimal or 0x hex) for direct-spawn checks")
+    vsj.add_argument("--hidden-checkbox", action="store_true", help="mark Task Scheduler Settings/Hidden=true for --command-json")
+    vsj.add_argument("--timeout", type=float, default=10.0, help="seconds to wait for --run-command-json")
+    vsj.add_argument("--settle", type=float, default=0.3, help="post-exit settle window in seconds for --run-command-json")
+    ua = sub.add_parser(
+        "upgrade-audit",
+        help="read-only readiness audit for manual connector upgrade against a target release tag",
+    )
+    ua.add_argument("--tag", help="target release tag (for example live-20261226-494-1)")
+    ua.add_argument("--from", dest="source", help="local Git checkout path (defaults to auto_upgrade.source or current repo)")
+    ua.add_argument("--state-dir", help="override Legatus state directory (read-only)")
+    ua.add_argument("--config", dest="config_path", help="override host.json path (read-only)")
+    ua.add_argument("--json", dest="as_json", action="store_true", help="output machine-readable JSON")
+    ua.add_argument("--strict", action="store_true", help="exit nonzero when upgrade blockers are present")
     apply_au = sub.add_parser("_apply-auto-upgrade", help=argparse.SUPPRESS)
     apply_au.add_argument("--state-dir", required=True)
     apply_au.add_argument("--config-path", required=True)
@@ -91,6 +116,12 @@ def main(argv=None):
         if args.command == "doctor":
             from legatuslib.health import doctor
             return doctor()
+        if args.command == "verify-silent-job":
+            from legatuslib.windows_silent_guard import cli_main as verify_silent_main
+            return verify_silent_main(args)
+        if args.command == "upgrade-audit":
+            from legatuslib.upgrade_audit import cli_main as upgrade_audit_main
+            return upgrade_audit_main(args)
         if args.command == "run" and args.service_paths:
             from legatuslib.service import configure_run
             configure_run(*(config.local_path(p) for p in args.service_paths))

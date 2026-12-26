@@ -166,7 +166,7 @@ def exclude_from_git(workspace):
         return
     result = subprocess.run(
         ["git", "-C", str(workspace), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        capture_output=True, text=True, encoding="utf-8", errors="surrogateescape",
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape",
         env={**config.noninteractive_git_env(), "LC_ALL": "C"},
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )

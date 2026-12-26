@@ -54,7 +54,8 @@ def _decode(stream):
   if not binary:
     raise OSError('zstd unavailable')
   with subprocess.Popen([binary, '-qdc', '-M32MB'], stdin=stream, stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL, env={}) as proc:
+                        stderr=subprocess.DEVNULL, env={},
+                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as proc:
     timer = threading.Timer(3, proc.kill)
     timer.start()
     try:

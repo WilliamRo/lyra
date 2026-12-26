@@ -50,7 +50,7 @@ def command_token(argv, cfg, timeout=10, *, output_fingerprint=False):
     reader = None
     try:
         child = subprocess.Popen(argv, cwd=cfg["workspace"], env=config.provider_environment(cfg),
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         def drain():
             while True:

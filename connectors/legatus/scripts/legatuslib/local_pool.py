@@ -397,7 +397,7 @@ def probe_nvidia_smi(gpu_index=0, *, timeout=NVIDIA_SMI_TIMEOUT_SECONDS):
     binary = shutil.which("nvidia-smi")
     if not binary:
         return {}
-    kwargs = dict(capture_output=True, text=True, timeout=timeout)
+    kwargs = dict(stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:

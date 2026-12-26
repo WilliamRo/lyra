@@ -478,6 +478,7 @@ foreach ($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentif
 }
 """
     result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            stdin=subprocess.DEVNULL,
                             env={**os.environ, "LEGATUS_ACL_PATH": str(path),
                                  "LEGATUS_ACL_PUBLIC_READ": "1" if allow_public_read else "0"}, capture_output=True,
                             timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
@@ -1521,5 +1522,6 @@ $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'Full
 [IO.Directory]::SetAccessControl($env:LEGATUS_ACL_PATH,$acl)
 """
     subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                   stdin=subprocess.DEVNULL,
                    env={**os.environ, "LEGATUS_ACL_PATH": str(path)}, capture_output=True, check=True,
                    timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
