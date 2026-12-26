@@ -197,7 +197,7 @@ class Task498CliTests(unittest.TestCase):
     return cli, calls
 
   # ---------------------------------------------------------------------------
-  # Part 1: project list & project get (Lyddit #31)
+  # Part 1: project list & project get (Task #498)
   # ---------------------------------------------------------------------------
   def test_project_list_and_get_json_brief_and_handle_conventions(self):
     cli, calls = self._http_client()
@@ -328,7 +328,7 @@ class Task498CliTests(unittest.TestCase):
     self.assertEqual(turnstate.snapshot(root)['reads'], 0)
 
   # ---------------------------------------------------------------------------
-  # Part 2A: standalone attachment-upload (Lyddit #37)
+  # Part 2A: standalone attachment-upload (Task #498)
   # ---------------------------------------------------------------------------
   def test_attachment_upload_auto_detection_content_types_and_brief(self):
     cli, calls = self._http_client()
@@ -461,7 +461,7 @@ class Task498CliTests(unittest.TestCase):
     self.assertNotIn('attachment-upload', lyra_link.TURN_POSTS)
 
   # ---------------------------------------------------------------------------
-  # Part 2B: task-event --image / --file (Lyddit #37)
+  # Part 2B: task-event --image / --file (Task #498)
   # ---------------------------------------------------------------------------
   def test_task_event_uploads_images_and_files_with_existing_attachments(self):
     cli, calls = self._http_client(next_id=201)

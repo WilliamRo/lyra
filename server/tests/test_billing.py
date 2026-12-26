@@ -262,19 +262,24 @@ class BillingSchemaTests(unittest.TestCase):
     self.assertRegex(cat['as_of'], r'^\d{4}-\d{2}-\d{2}$')
     self.assertIn('anthropic/claude-opus-5-5', cat['models'])
     m = billing.legatus_manifest()
-    # Task #371 Part 3 promotes live-20261219-371-2 with a soft usage_ledger recommendation only.
+    # Task #499 promotes live-20261226-494-1 with a soft usage_ledger recommendation only.
     self.assertEqual((m['target_tag'], m['root_tree'], m['legatus_tree']),
-                     ('live-20261219-371-2', 'e351b2c3ef82ff864becf084779606f307eacffa',
-                      'bfa3c276079f9ed3a09527fdb89f96e92e7b31ca'))
-    self.assertEqual(m['legatus_epoch'], 82)
+                     ('live-20261226-494-1', '43eb0d3d39888602ecf3815ac950d1db20a610ce',
+                      '0842145a6eddf1d66cc088ffcb2b2e83017f10d2'))
+    self.assertEqual(m['legatus_epoch'], 92)
     for older in ('eaac023cadcbd1602ada099e48e13f6662509fad', '295d665925d5ca7a3658506a9b71cb483e0f86c1',
                   '2793b8e704c57555d853ecac75b17a2f2662b070', '390ec92fb686dd88f57aa43d0703947d27dbb8cb',
                   'bdad8fe811b28ba0474b55a2e8e5ad5d57394b30', 'b28e11fff400ad42b72693d4e74af7b7e9359bc6',
                   '01c373469cb654f1040a2c75a9b41ff9de9647fa', '1247cf9c5b32ab93e1701febe2191f5c298f6f3d',
                   '425d395b56681958d150c23631e2b668f214dc52', '31bb8df983c3c07314893f5ba6a22c53c5d9e5fe',
-                  'c9eca85acc0a3a7b7a8e3cc96198968d7cc69f89', 'b0c54bef3ce5b928043fbbca6cdd856c85b0b088'):
+                  'c9eca85acc0a3a7b7a8e3cc96198968d7cc69f89', 'b0c54bef3ce5b928043fbbca6cdd856c85b0b088',
+                  '0358692561b242108924c37afe87859426ef2695', 'bfa3c276079f9ed3a09527fdb89f96e92e7b31ca',
+                  '2ccaa4c623f816245c593364d36902b955bfb584', '8b37d71bf28fb3a8ac27ab13cbd9d87b8c7ed7a7',
+                  '6875637f6f6a501422aab0c9c5f74cefbc3c0e10', '89f5c54d7c52bb44ab1825d066ee61696bde5bf3',
+                  '4b8951e1521cdb48f7f852131022e550adf38bd0', '76b5870fb0394ffd2da72ee26c0e3084110459cf',
+                  '5daa013112643d678259733052ddd62a6ddd6e87', 'b1a2506d31ef4f66af86a6ab18f3a68fb1b23026'):
       self.assertLess(m['known'][older]['epoch'], m['legatus_epoch'])
-    self.assertEqual(m['known']['0358692561b242108924c37afe87859426ef2695']['epoch'], m['legatus_epoch'] - 1)
+    self.assertEqual(m['known']['d9caa029387c40dd604da6aa1c7f798ce473e053']['epoch'], m['legatus_epoch'] - 1)
     self.assertEqual((m['min_protocol'], m['required_capabilities'], m['recommended_capabilities']), (1, [], ['usage_ledger']))
     self.assertEqual(m['legatus_epoch'], max(i['epoch'] for i in m['known'].values()))
     self.assertEqual(len({i['epoch'] for i in m['known'].values()}), len(m['known']))      # epochs are distinct
