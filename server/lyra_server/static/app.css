@@ -557,10 +557,10 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .fill { display: block; height: 100%; width: 0; background: var(--accent); border-radius: inherit;
   transition: width .2s ease-out; }
 .mini-meter .track { height: 5px; border-radius: 3px; }
-/* Task #362: bar fills are dimmed toward the card in dark mode (text, pills and badges keep the full colours). */
-:root { --ok-fill: light-dark(var(--ok), color-mix(in srgb, var(--ok) 72%, var(--card)));
-  --warn-fill: light-dark(var(--warn), color-mix(in srgb, var(--warn) 78%, var(--card)));
-  --bad-fill: light-dark(var(--bad), color-mix(in srgb, var(--bad) 82%, var(--card))); }
+/* Task #362, #511: bar fills are dimmed toward the card, more so in dark mode (text, pills and badges keep the full colours). */
+:root { --ok-fill: light-dark(color-mix(in srgb, var(--ok) 85%, var(--card)), color-mix(in srgb, var(--ok) 72%, var(--card)));
+  --warn-fill: light-dark(color-mix(in srgb, var(--warn) 85%, var(--card)), color-mix(in srgb, var(--warn) 78%, var(--card)));
+  --bad-fill: light-dark(color-mix(in srgb, var(--bad) 85%, var(--card)), color-mix(in srgb, var(--bad) 82%, var(--card))); }
 .fill.warn { background: var(--warn-fill); }
 .fill.bad { background: var(--bad-fill); }
 .fill.ok { background: var(--ok-fill); }

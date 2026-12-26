@@ -901,11 +901,12 @@
   // === Header lines (Task #461): what a widget may send, and how its time words read ===
   // A widget describes a short line as data and the board draws it. atrium_bar.py keeps the same rules for what is saved;
   // tests/js/fixtures/atrium_bar.json runs through both, so change them together.
-  var LINE_MAX = { on: 4, bytes: 4096, frames: 12, rows: 8, pieces: 6, text: 80, widgets: 8 };
+  var LINE_MAX = { on: 4, bytes: 4096, frames: 12, rows: 8, pieces: 6, text: 80, widgets: 8, meters: 2, number: 1e15 };
   var LINE_TIME_MIN = 946684800000, LINE_TIME_MAX = 4102444800000;       // the years 2000 to 2099
   var LINE_TONES = ['plain', 'accent', 'ok', 'warn'];
   var LINE_WORDS = ['clock', 'day', 'at', 'in', 'count'];
   var LINE_FIELDS = ['lead', 'text', 'end'];
+  var LINE_KINDS = ['left', 'used', 'done'];
   var LINE_SPACE_RE = /[\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/g;
   // Direction controls, zero-width fillers, tag characters and lone surrogates. ZWJ and ZWNJ stay: emoji and Persian need them.
   var LINE_DROP_RE = /[\u00ad\u034f\u061c\u115f\u1160\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0\ufff9-\ufffb\ud800-\udfff\u{e0000}-\u{e007f}]/gu;
@@ -984,7 +985,44 @@
     return out;
   }
 
+  // A number from 0 to top, or { widget, field } to read one from another widget's public state.
+  function lineNumber(value, where, top) {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      lineOnly(value, ['widget', 'field'], where);
+      return lineWidgetPiece(value, where);
+    }
+    if (typeof value !== 'number' || !(value >= 0 && value <= top)) lineBad(where + ': expected a number from 0 to ' + top + ', or a widget and field');
+    return value;
+  }
+
+  function lineIsMeter(p) { return !!p && typeof p === 'object' && Object.prototype.hasOwnProperty.call(p, 'meter'); }
+
+  // A small bar that shows how much is left, used or done. It says what its number means, never which colour it has: a saved
+  // line outlives its widget, and a saved green would still be green with nothing left.
+  function lineMeterPiece(value, where) {
+    lineOnly(value, ['meter', 'of', 'kind', 'mark', 'percent'], where);
+    var out = { meter: lineNumber(value.meter, where + '.meter', LINE_MAX.number) };
+    if (value.of != null) {
+      out.of = lineNumber(value.of, where + '.of', LINE_MAX.number);
+      if (out.of === 0) lineBad(where + '.of: more than 0');
+    } else if (out.meter > 1) lineBad(where + '.meter: 0 to 1, or more together with of');      // 97 for 97% would quietly show as full
+    if (value.kind != null) {
+      if (LINE_KINDS.indexOf(value.kind) === -1) lineBad(where + '.kind: left, used or done');
+      if (value.kind !== 'done') out.kind = value.kind;
+    }
+    if (value.mark != null) {
+      var timed = typeof value.mark === 'object' && 'from' in value.mark;
+      out.mark = timed ? lineProgress(value.mark, where + '.mark') : lineNumber(value.mark, where + '.mark', 1);
+    }
+    if (value.percent != null) {
+      if (typeof value.percent !== 'boolean') lineBad(where + '.percent: true or false');
+      if (!value.percent) out.percent = false;
+    }
+    return out;
+  }
+
   function lineWord(value, where) {
+    if (lineIsMeter(value)) return lineMeterPiece(value, where);
     if (value && typeof value === 'object' && !Array.isArray(value)
         && (Object.prototype.hasOwnProperty.call(value, 'widget') || Object.prototype.hasOwnProperty.call(value, 'field'))) {
       return lineWidgetPiece(value, where);
@@ -1006,6 +1044,8 @@
     return out;
   }
 
+  function lineVisible(pieces) { return pieces.some(function (p) { return typeof p !== 'string' || LINE_VISIBLE_RE.test(p); }); }
+
   // A text field as a list of strings and time words, or null when nothing of it can be seen.
   function lineText(value, where) {
     if (value == null) return null;
@@ -1024,15 +1064,16 @@
     out = out.filter(function (p) { return p !== ''; });
     var size = out.reduce(function (n, p) { return n + (typeof p === 'string' ? Array.from(p).length : 0); }, 0);
     if (size > LINE_MAX.text) lineBad(where + ': up to ' + LINE_MAX.text + ' characters');
-    return out.some(function (p) { return typeof p !== 'string' || LINE_VISIBLE_RE.test(p); }) ? out : null;
+    return lineVisible(out) ? out : null;
   }
 
   function lineTexts(value, where, out) {
-    var seen = false;
+    var seen = false, meters = 0;
     LINE_FIELDS.forEach(function (k) {
       var pieces = lineText(value[k], where + '.' + k);
-      if (pieces) { out[k] = pieces; seen = true; }
+      if (pieces) { out[k] = pieces; seen = true; meters += pieces.filter(lineIsMeter).length; }
     });
+    if (meters > LINE_MAX.meters) lineBad(where + ': up to ' + LINE_MAX.meters + ' meters');
     return seen;
   }
 
@@ -1103,7 +1144,9 @@
         if (!Array.isArray(pieces)) continue;
         for (var i = 0; i < pieces.length; i++) {
           var p = pieces[i];
-          if (p && typeof p === 'object' && Number.isSafeInteger(p.widget) && p.widget > 0) ids.add(p.widget);
+          if (p && typeof p === 'object') {
+            [p, p.meter, p.of, p.mark].forEach(function (q) { if (q && Number.isSafeInteger(q.widget) && q.widget > 0) ids.add(q.widget); });
+          }
         }
       }
     };
@@ -1140,22 +1183,24 @@
 
   function lineTwo(n) { return n < 10 ? '0' + n : String(n); }
 
-  function lineWidgetText(p, lookup) {
-    var fb = typeof p.fallback === 'string' ? p.fallback : '';
-    var pub = typeof lookup === 'function' ? lookup(p.widget)
+  // The value behind { widget, field }, or undefined when there is none to read.
+  function lineWidgetValue(p, lookup) {
+    var cur = typeof lookup === 'function' ? lookup(p.widget)
       : (lookup && typeof lookup === 'object' && Object.prototype.hasOwnProperty.call(lookup, p.widget) ? lookup[p.widget] : null);
-    if (!pub || typeof pub !== 'object' || Array.isArray(pub)) return fb;
     var parts = typeof p.field === 'string' ? p.field.split('.') : [];
-    if (!parts.length || parts.length > LINE_FIELD_DEPTH) return fb;
-    var cur = pub;
+    if (!parts.length || parts.length > LINE_FIELD_DEPTH) return undefined;
     for (var i = 0; i < parts.length; i++) {
       var seg = parts[i];
-      if (!seg || LINE_FORBIDDEN_KEYS.indexOf(seg) !== -1) return fb;
-      if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return fb;
-      if (!Object.prototype.hasOwnProperty.call(cur, seg)) return fb;
+      if (!seg || LINE_FORBIDDEN_KEYS.indexOf(seg) !== -1) return undefined;
+      if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return undefined;
+      if (!Object.prototype.hasOwnProperty.call(cur, seg)) return undefined;
       cur = cur[seg];
     }
-    var raw;
+    return cur;
+  }
+
+  function lineWidgetText(p, lookup) {
+    var fb = typeof p.fallback === 'string' ? p.fallback : '', cur = lineWidgetValue(p, lookup), raw;
     if (typeof cur === 'string') raw = cur;
     else if (typeof cur === 'number' && Number.isFinite(cur)) raw = String(cur);
     else if (typeof cur === 'boolean') raw = cur ? 'true' : 'false';
@@ -1167,10 +1212,41 @@
     return chars.length > cap ? chars.slice(0, cap).join('') : clean;
   }
 
+  // What a meter shows now, or null while its number is not known: how full it is, where its mark stands (null for none) and
+  // its colour. The colours are those of the quota bars on the Agents page (remClass in board.js): red under 10% left, amber
+  // more than 5 points behind the mark or, without a mark, under 30%, else green. Progress ('done') has no alarm.
+  function lineMeter(p, now, lookup) {
+    var num = function (v) {
+      var n = v && typeof v === 'object' ? lineWidgetValue(v, lookup) : v;
+      return typeof n === 'number' && Number.isFinite(n) ? n : null;
+    };
+    var kind = p.kind || 'done', value = num(p.meter), whole = p.of == null ? 1 : num(p.of), mark = null;
+    if (value === null || !(whole > 0)) return null;
+    var part = Math.min(1, Math.max(0, value / whole));
+    if (p.mark && p.mark.from) {
+      mark = (now - p.mark.from) / (p.mark.to - p.mark.from);
+      if (kind === 'left') mark = 1 - mark;
+    } else if (p.mark != null) mark = num(p.mark);
+    if (mark !== null && !(mark >= 0 && mark <= 1)) mark = null;                 // the cycle is over, or this is not a share
+    var points = function (share) { return Math.round(1e8 * (kind === 'used' ? 1 - share : share)) / 1e6; };    // 0.28 is 28, not 28.000000000000004
+    var left = points(part), pace = mark === null ? null : points(mark);
+    return { part: part, mark: mark, pct: Math.round(100 * part), kind: kind,
+      tone: kind === 'done' ? 'accent' : left < 10 ? 'bad' : left < (pace === null ? 30 : pace - 5) ? 'warn' : 'ok' };
+  }
+
+  function lineMeterSay(p, now, calm, lookup) {
+    var v = lineMeter(p, now, lookup);
+    if (!v) return calm ? 'not known' : '\u2013';
+    if (!calm) return v.pct + '%';
+    return v.pct + '% ' + v.kind + (v.mark === null || v.kind === 'done' ? ''
+      : ', ' + Math.round(100 * (v.kind === 'left' ? v.mark : 1 - v.mark)) + '% of the time to go');
+  }
+
   // One piece of text at this moment. calm leaves the seconds out: that is what a screen reader hears.
   function linePiece(p, now, calm, lookup) {
     if (typeof p === 'string') return p;
     if (p.widget) return lineWidgetText(p, lookup);
+    if (lineIsMeter(p)) return lineMeterSay(p, now, calm, lookup);
     if (p.clock) {
       return lineFormat(p.zone, Object.assign({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' },
         p.clock === 'hms' && !calm ? { second: '2-digit' } : {})).format(now);
@@ -1197,18 +1273,46 @@
     return m > 0 ? 'in ' + say : say + ' ago';
   }
 
+  function lineHasMeter(pieces) { return !!pieces && pieces.some(lineIsMeter); }
+
   function lineSay(pieces, now, calm, lookup) {
-    return (pieces || []).map(function (p) { return linePiece(p, now, calm, lookup); }).join('');
+    var say = (pieces || []).map(function (p) {
+      var words = linePiece(p, now, calm, lookup);
+      return lineIsMeter(p) ? ' ' + words + (calm ? ', ' : ' ') : words;
+    }).join('');
+    return lineHasMeter(pieces) ? say.replace(/ +/g, ' ').replace(/^ |[ ,]+$/g, '') : say;
   }
 
-  // What a frame shows in full, short and smallest form.
+  // A field without its meters, or undefined when nothing of it can be seen.
+  function lineWords(pieces) {
+    var rest = (pieces || []).map(function (p) { return lineIsMeter(p) ? ' ' : p; });
+    return lineVisible(rest) ? rest : undefined;
+  }
+
+  // What a frame shows in full, short and smallest form. Without a short form of its own the main words and the meter stay;
+  // two meters also keep the words before them, or nobody could tell them apart, and give up their numbers instead. In the
+  // smallest form a meter is a thin line under the icon or the main words: it takes no room, so it never pushes them out.
   function lineForms(frame) {
     var form = function (g) {
       return { icon: 'icon' in g ? g.icon : frame.icon || null, lead: g.lead, text: g.text, end: g.end };
     };
-    var short = form(frame.short || { text: frame.text || frame.lead || frame.end });
-    var bare = frame.icon || 'progress' in frame;
-    return [form(frame), short, frame.min ? form(frame.min) : bare ? form({}) : short];
+    var metersOf = function (g) {
+      return LINE_FIELDS.reduce(function (all, k) { return all.concat((g[k] || []).filter(lineIsMeter)); }, []);
+    };
+    var ring = 'progress' in frame, pair = metersOf(frame).length > 1, brief = {};
+    var main = ['text', 'lead', 'end'].find(function (k) { return lineWords(frame[k]); });
+    LINE_FIELDS.forEach(function (k) {
+      var kept = (frame[k] || []).filter(function (p, i, all) { return k === main || lineIsMeter(p) || (pair && lineIsMeter(all[i + 1])); });
+      if (pair) kept = kept.map(function (p) { return lineIsMeter(p) ? Object.assign({}, p, { percent: false }) : p; });
+      if (kept.length) brief[k === main && !frame.text ? 'text' : k] = kept;
+    });
+    var short = form(frame.short || brief), least = frame.min ? form(frame.min) : short, under = metersOf(least);
+    var thin = frame.min ? least : frame.icon || ring ? form({}) : frame.short ? short : form({ text: frame[main] });
+    if (under.length) {
+      thin = { icon: thin.icon, lead: lineWords(thin.lead), text: lineWords(thin.text), end: lineWords(thin.end), under: under };
+      if (!ring && !thin.icon && !thin.lead && !thin.text && !thin.end) thin = least;         // nothing to draw a line under
+    }
+    return [form(frame), short, thin];
   }
 
   function create(host) {
@@ -6458,12 +6562,12 @@
         if (gen !== curGen() || sessGen !== curSessionGen() || wGen !== lineWatchGen || !lineWatchRefs.has(k)) return;
         var pub = res && typeof res === 'object' && res.public && typeof res.public === 'object' ? res.public : {};
         lineWatchData.set(k, { ok: true, pub: pub });
-        if (lineBox) lineDraw();
+        if (lineBox) lineTick();                             // in place while only digits change, so a meter glides
         else lineSync(true);
       }, function () {
         if (gen !== curGen() || sessGen !== curSessionGen() || wGen !== lineWatchGen || !lineWatchRefs.has(k)) return;
         lineWatchData.set(k, { ok: false, pub: null });
-        if (lineBox) lineDraw();
+        if (lineBox) lineTick();
         else lineSync(true);
       }).finally(function () {
         if (lineWatchInflight.get(k) === p) lineWatchInflight.delete(k);
@@ -6791,12 +6895,17 @@
 
     function lineRows(line, now) { return (line.rows || []).filter(function (r) { return !(r.till <= now); }); }
 
+    // A red number is bold, so it is wider with the same digits.
+    function lineAlarm(pieces, now, lookup) {
+      return (pieces || []).filter(function (p) { return lineIsMeter(p) && (lineMeter(p, now, lookup) || {}).tone === 'bad'; }).map(function () { return '!'; }).join('');
+    }
+
     // The same as long as only digits change: then the widths stay, and new text is written in place.
     function lineShapeOf(views, now) {
       return JSON.stringify(views.map(function (v) {
         var lookup = lineLookupFor(v.it.message_id);
         return [v.it.message_id, v.it.title, !lineRows(v.line, now).length, v.frame.tone, v.frame.icon, typeof v.frame.progress, v.forms.map(function (f) {
-          return [f.icon].concat(LINE_FIELDS.map(function (k) { return lineSay(f[k], now, false, lookup); }));
+          return [f.icon].concat(LINE_FIELDS.map(function (k) { return lineSay(f[k], now, false, lookup) + lineAlarm(f[k], now, lookup); }));
         })];
       })).replace(/\d/g, '0');
     }
@@ -6807,9 +6916,57 @@
       ring.style.setProperty('--p', part.toFixed(3));
     }
 
+    // look: '', 'is-small' or 'is-tiny' (the thin line of the smallest form).
+    function lineMeterNode(look) {
+      var part = function (name, kids) { return makeNode(doc, 'span', { class: 'atrium-meter' + name }, kids); };
+      var node = part(look ? ' ' + look : '', [part('-bar', [part('-track', [part('-fill')]), part('-mark')])]);
+      node.setAttribute('role', 'img');
+      if (look !== 'is-tiny') node.appendChild(part('-num'));
+      return node;
+    }
+
+    function lineMeterPaint(node, p, now, lookup) {
+      var v = lineMeter(p, now, lookup), marked = !!v && v.mark !== null;
+      var put = function (k, to) { if (node.style.getPropertyValue(k) !== to) node.style.setProperty(k, to); };
+      node.setAttribute('data-tone', v ? v.tone : 'none');
+      node.setAttribute('aria-label', lineMeterSay(p, now, true, lookup));
+      put('--p', v && v.pct ? v.part.toFixed(3) : '0');                 // shown as 0%: no sliver
+      if (marked) put('--m', v.mark.toFixed(3));
+      node.classList.toggle('has-mark', marked);
+      // Without its number a meter still says when there is none to show, or it would look like 0%.
+      if (node.children[1]) lineWrite(node.children[1], v && p.percent === false ? '' : lineMeterSay(p, now, false, lookup));
+    }
+
+    // Get a field's span ready: one node for each run of words and for each meter, so each can change in place. Without a
+    // meter the span itself holds the words. Nodes are kept as long as the field is built the same way.
+    function lineRuns(span, pieces, look) {
+      var runs = [], some = lineHasMeter(pieces);
+      (pieces || []).forEach(function (p) {
+        var last = runs[runs.length - 1];
+        if (lineIsMeter(p)) runs.push({ pieces: [p], meter: p });
+        else if (last && !last.meter) last.pieces.push(p);
+        else runs.push({ pieces: [p] });
+      });
+      if (some) runs = runs.filter(function (r) { return r.meter || lineVisible(r.pieces); });
+      var built = !some ? '' : runs.map(function (r) { return r.meter ? 'meter' : 'words'; }).join();
+      if ((span.lineBuilt || '') !== built) {
+        span.lineBuilt = built;
+        span.classList.toggle('has-meter', some);
+        span.replaceChildren.apply(span, some ? runs.map(function (r) { return r.meter ? lineMeterNode(look) : makeNode(doc, 'span'); }) : []);
+      }
+      if (!some) return [{ el: span, pieces: pieces || [] }];
+      runs.forEach(function (r, i) { r.el = span.children[i]; });
+      return runs;
+    }
+
+    function linePaint(run, now, lookup) {
+      if (run.meter) lineMeterPaint(run.el, run.meter, now, lookup);
+      else lineWrite(run.el, lineSay(run.pieces, now, false, lookup));
+    }
+
     // Fill a button with one size of a line. The button itself stays, so a press or the focus is never lost.
-    function lineFace(btn, view, form, now) {
-      var kids = [], spans = [], ring = null;
+    function lineFace(btn, view, size, now) {
+      var form = view.forms[size], kids = [], spans = [], ring = null;
       if ('progress' in view.frame) {
         ring = makeNode(doc, 'span', { class: 'atrium-line-ring' });
         ring.lineProgress = view.frame.progress;
@@ -6818,14 +6975,25 @@
       } else if (form.icon) {
         kids.push(makeNode(doc, 'span', { class: 'atrium-line-ico' }, [makeSvg(doc, form.icon, 15, 1.8)]));
       }
-      var lookup = lineLookupFor(view.it.message_id);
       LINE_FIELDS.forEach(function (k) {
         if (!form[k]) return;
-        var timed = form[k].some(function (p) { return typeof p !== 'string' && !p.widget; });
-        var span = makeNode(doc, 'span', { class: 'is-' + k + (timed ? ' is-time' : ''), text: lineSay(form[k], now, false, lookup) });
-        spans.push({ el: span, pieces: form[k], timed: timed });
+        var span = makeNode(doc, 'span', { class: 'is-' + k });
+        lineRuns(span, form[k], size ? 'is-small' : '').forEach(function (run) {
+          run.main = k === 'text';
+          run.timed = !!run.meter || run.pieces.some(function (p) { return typeof p !== 'string' && !p.widget; });
+          if (run.timed && !run.meter) run.el.classList.add('is-time');
+          spans.push(run);
+        });
         kids.push(span);
       });
+      (form.under || []).forEach(function (p, i, all) {
+        var node = lineMeterNode('is-tiny');
+        if (all.length > 1) node.classList.add(i ? 'is-second' : 'is-first');
+        spans.push({ el: node, pieces: [p], meter: p, timed: true });
+        kids.push(node);
+      });
+      var lookup = lineLookupFor(view.it.message_id);
+      spans.forEach(function (run) { linePaint(run, now, lookup); });
       btn.replaceChildren.apply(btn, kids);
       btn.setAttribute('data-tone', view.frame.tone || 'plain');
       return { spans: spans, ring: ring };
@@ -6835,13 +7003,13 @@
     function lineMeasure(view, size, now) {
       var btn = makeNode(doc, 'span', { class: 'atrium-line-item' });
       lineProbe.replaceChildren(btn);
-      var spans = lineFace(btn, view, view.forms[size], now).spans;
+      var spans = lineFace(btn, view, size, now).spans;
       var wide = function (n) { return Math.ceil(root.getComputedStyle ? parseFloat(root.getComputedStyle(n).width) || 0 : n.offsetWidth); };
       var flex = -1, natural = 0;
       spans.forEach(function (s, i) {
-        if (s.timed || (flex >= 0 && spans[flex].el.className === 'is-text')) return;
+        if (s.timed || (flex >= 0 && spans[flex].main && !s.main)) return;
         var w = wide(s.el);
-        if (s.el.className === 'is-text' || w > natural) { flex = i; natural = w; }
+        if (w > natural || (s.main && !(flex >= 0 && spans[flex].main))) { flex = i; natural = w; }
       });
       var all = wide(btn), want = Math.min(natural, 260), least = Math.min(want, size ? 72 : 110);
       return { flex: flex, natural: natural, want: want, least: least, min: all - natural + least };
@@ -6874,7 +7042,7 @@
         var more = Math.min(m.want - m.least, left);
         left -= more;
         cell.view = v;
-        Object.assign(cell, lineFace(cell.btn, v, v.forms[tier[i]], now));
+        Object.assign(cell, lineFace(cell.btn, v, tier[i], now));
         if (m.flex >= 0) cell.spans[m.flex].el.style.maxWidth = m.least + more + 'px';
         cell.btn.setAttribute('aria-label', v.it.title + ': ' + lineSayAll(v.frame, now, true, mid));
         cell.cut = tier[i] > 0 || m.natural > m.least + more;
@@ -6902,7 +7070,10 @@
 
     function lineSayAll(frame, now, calm, barMid) {
       var lookup = lineLookupFor(barMid);
-      return LINE_FIELDS.map(function (k) { return lineSay(frame[k], now, calm, lookup); }).filter(Boolean).join(' ');
+      return LINE_FIELDS.reduce(function (out, k, at) {
+        var say = lineSay(frame[k], now, calm, lookup), near = lineHasMeter(frame[k]) || lineHasMeter(frame[LINE_FIELDS[at - 1]]);
+        return !say ? out : !out ? say : out + (calm && near ? ', ' : ' ') + say;
+      }, '');
     }
 
     function lineButton(mid) {
@@ -6969,7 +7140,7 @@
       if (lineShapeOf(lineViews(now), now) !== lineShape) { lineDraw(); return; }
       lineBtns.forEach(function (c) {
         var barMid = c.view.it.message_id, lookup = lineLookupFor(barMid);
-        c.spans.forEach(function (s) { lineWrite(s.el, lineSay(s.pieces, now, false, lookup)); });
+        c.spans.forEach(function (s) { linePaint(s, now, lookup); });
         if (c.ring) lineFill(c.ring, now);
         var label = c.view.it.title + ': ' + lineSayAll(c.view.frame, now, true, barMid);
         if (c.btn.getAttribute('aria-label') !== label) c.btn.setAttribute('aria-label', label);
@@ -7101,9 +7272,10 @@
         LINE_FIELDS.forEach(function (k, at) {
           var span = row.children[at], text = lineSay(r[k], now, false, rowLookup);
           span.hidden = !text && k !== 'text' && !(k === 'lead' && leads);
-          lineWrite(span, text);
+          lineRuns(span, r[k], '').forEach(function (run) { linePaint(run, now, rowLookup); });
           if (text || (r[k] && r[k].some(function (p) { return typeof p !== 'string'; }))) texts.push({ el: span, pieces: r[k] });
         });
+        row.classList.toggle('is-pair', row.querySelectorAll('.atrium-meter').length > 1);
       });
       while (card.rows.children.length > list.length) {
         var gone = card.rows.lastElementChild, lost = gone === doc.activeElement;
@@ -7112,7 +7284,7 @@
       }
       // How old a line is matters only once it may be out of date, and never for a clock.
       var last = lineLast.get(card.mid), at = last && last.fresh ? last.at : view.it.updated_at * 1000;
-      var ticks = LINE_FIELDS.some(function (k) { return (view.frame[k] || []).some(function (p) { return p.clock || p.day || p.widget; }); });
+      var ticks = LINE_FIELDS.some(function (k) { return (view.frame[k] || []).some(function (p) { return p.clock || p.day || p.widget || (p.meter && p.meter.widget); }); });
       lineWrite(card.note, !ticks && now - at > 864e5 ? 'Updated ' + linePiece({ in: at }, now) : '');
       card.texts = texts;
       linePlaceCard();
@@ -7774,7 +7946,7 @@
     writeHotkeysToStorage: writeHotkeysToStorage,
     bindHotkeyInMap: bindHotkeyInMap,
     unbindHotkeyInMap: unbindHotkeyInMap,
-    line: { check: checkLine, at: lineFrameAt, say: lineSay, forms: lineForms },
+    line: { check: checkLine, at: lineFrameAt, say: lineSay, forms: lineForms, meter: lineMeter },
     create: create,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

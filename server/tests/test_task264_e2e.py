@@ -774,7 +774,7 @@ class Task264PaceE2E(unittest.TestCase):
       for theme in ('light', 'dark'):
         with self.subTest(width=width, theme=theme):
           c = self.page(width, height, theme)
-          # Dimmed fills: dark mode draws bars from --ok-fill (toward the card); light keeps --ok itself.
+          # Dimmed fills: bars are drawn from --ok-fill, which leans toward the card in both themes (in light since Task #511).
           fills = c.eval(f"""(() => {{
             const probe = document.createElement('span'); document.body.append(probe);
             const col = (v) => {{ probe.style.color = v; return getComputedStyle(probe).color; }};
@@ -783,10 +783,7 @@ class Task264PaceE2E(unittest.TestCase):
             probe.remove(); return out;
           }})()""")
           self.assertEqual(fills['fill'], fills['okFill'], fills)
-          if theme == 'dark':
-            self.assertNotEqual(fills['okFill'], fills['ok'], fills)
-          else:
-            self.assertEqual(fills['okFill'], fills['ok'], fills)
+          self.assertNotEqual(fills['okFill'], fills['ok'], fills)
           # Group sections: uppercase muted headers with a hairline; the low group (Claude/GPT Week 7%) carries a 2px
           # red accent, its label stays muted and its value is bold red; the multi-group card has no whole-card accent.
           sec = c.eval(f"""(() => {{

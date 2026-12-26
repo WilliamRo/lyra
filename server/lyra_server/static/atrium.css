@@ -1340,6 +1340,75 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
   -webkit-mask: radial-gradient(circle 4.6px, transparent 97%, #000);
   mask: radial-gradient(circle 4.6px, transparent 97%, #000);
 }
+/* Task #511: a small meter, the quota bar of the Agents page inside a line of text. 7 px and the 1 px shift put it on whole
+   pixels, level with the digits; its mark is as tall as they are. The gap around the mark is cut out of the track instead of
+   painted, so it is right on every background: header, hover, open, card. */
+.atrium-meter { display: inline-flex; flex: none; align-items: center; gap: 7px; height: 18px; vertical-align: top; white-space: nowrap; }
+.atrium-meter-bar {
+  --x: clamp(1px, calc(var(--m, 0) * 100%), calc(100% - 1px));
+  position: relative;
+  top: 1px;
+  flex: none;
+  width: var(--meter-w, 48px);
+  height: 7px;
+}
+.atrium-meter-track {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: 3.5px;
+  background: color-mix(in srgb, var(--line-strong) 75%, transparent);
+}
+.atrium-meter-fill {
+  display: block;
+  width: calc(var(--p, 0) * 100%);
+  min-width: min(3px, calc(var(--p, 0) * 1000px));
+  height: 100%;
+  border-radius: inherit;
+  transition: width .3s ease-out;
+}
+.atrium-meter[data-tone="accent"] .atrium-meter-fill { background: color-mix(in srgb, var(--accent) 85%, var(--card)); }
+.atrium-meter[data-tone="ok"] .atrium-meter-fill { background: var(--ok-fill); }
+.atrium-meter[data-tone="warn"] .atrium-meter-fill { background: var(--warn-fill); }
+.atrium-meter[data-tone="bad"] .atrium-meter-fill { background: var(--bad-fill); }
+.atrium-meter[data-tone="bad"] .atrium-meter-track { background: color-mix(in srgb, var(--bad) 22%, transparent); }
+.atrium-meter-mark { display: none; }
+.atrium-meter.has-mark .atrium-meter-track {
+  -webkit-mask: linear-gradient(90deg, #000 calc(var(--x) - 2.5px), transparent 0, transparent calc(var(--x) + 2.5px), #000 0);
+  mask: linear-gradient(90deg, #000 calc(var(--x) - 2.5px), transparent 0, transparent calc(var(--x) + 2.5px), #000 0);
+}
+.atrium-meter.has-mark .atrium-meter-mark {
+  display: block;
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  left: var(--x);
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--text);
+}
+.atrium-meter-num { color: var(--muted); }
+.atrium-meter-num:empty { display: none; }
+.atrium-meter[data-tone="warn"] .atrium-meter-num { color: var(--warn); }
+.atrium-meter[data-tone="bad"] .atrium-meter-num { color: var(--bad); font-weight: 600; }
+.atrium-meter.is-small { --meter-w: 32px; }
+/* The smallest form: a thin line under the icon or the words, two of them side by side. */
+.atrium-meter.is-tiny { position: absolute; left: 9px; right: 9px; bottom: 3px; height: 2px; }
+.atrium-meter.is-tiny.is-first { right: calc(50% + 1px); }
+.atrium-meter.is-tiny.is-second { left: calc(50% + 1px); }
+.atrium-meter.is-tiny > .atrium-meter-bar { top: 0; width: 100%; height: 2px; }
+.atrium-meter.is-tiny .atrium-meter-track { border-radius: 1px; -webkit-mask: none; mask: none; }
+.atrium-meter.is-tiny .atrium-meter-mark { display: none; }
+/* A name sits close to its meter; a meter keeps clear of whatever comes after it. */
+.has-meter { display: inline-flex; align-items: center; min-width: 0; }
+.has-meter > span:not(.atrium-meter) { overflow: hidden; text-overflow: ellipsis; }
+.has-meter > span + .atrium-meter { margin-left: 7px; }
+.has-meter > .atrium-meter + span { margin-left: 14px; }
+.atrium-line-item > :is(.is-lead, .is-text) + .has-meter,
+.atrium-line-item > .has-meter:has(> .atrium-meter:last-child) + span { margin-left: 7px; }
+.atrium-line-item > .is-lead:not(.has-meter) + .has-meter:has(> .atrium-meter:first-child) { margin-left: 0; }
+@media (prefers-reduced-motion: reduce) { .atrium-meter-fill { transition: none; } }
 .atrium-pop.is-line {
   width: 332px;
   padding: 12px;
@@ -1390,6 +1459,13 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 .atrium-line-row > .is-text { flex: 1; min-width: 0; }
 .atrium-line-row > .is-end { flex: none; max-width: 120px; color: var(--muted); }
 .atrium-line-row > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.atrium-line-row > .has-meter { --meter-w: 72px; }
+.atrium-line-row > :is(.is-lead, .is-end).has-meter { flex-shrink: 1; max-width: 200px; }
+/* Two meters in a row, each with its name, need a wider card. */
+.atrium-pop.is-line:has(.is-pair) { width: 400px; }
+.is-pair > .has-meter { --meter-w: 48px; }
+.is-pair > :is(.is-lead, .is-end).has-meter { max-width: 270px; }
+.atrium-line-row .atrium-meter-num { min-width: 2.8em; text-align: right; }
 .atrium-line-row > [hidden] { display: none; }
 .atrium-line-row:first-child > :is(.is-lead, .is-end) { color: var(--text); }
 .atrium-line-foot {

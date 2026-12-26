@@ -27,7 +27,10 @@ BAR_MAX_ROWS = 8
 BAR_MAX_PIECES = 6
 BAR_MAX_TEXT = 80
 BAR_MAX_WIDGET_REFS = 8
+BAR_MAX_METERS = 2                    # in one frame, one smaller form or one row
+BAR_MAX_NUMBER = 10**15
 BAR_TONES = ('accent', 'ok', 'warn')
+BAR_METER_KINDS = ('left', 'used', 'done')
 BAR_RATE_PER_MIN = 240
 BAR_TOUCH_SEC = 3600                  # sending the same line again moves updated_at at most this often
 BAR_SORT_STEP = 1024
@@ -119,8 +122,52 @@ def _widget_piece(value, where):
   return out
 
 
+def _number(value, where, top):
+  """A number from 0 to top, or {widget, field} to read one from another widget's public state."""
+  if isinstance(value, dict):
+    _only(value, ('widget', 'field'), where)
+    return _widget_piece(value, where)
+  if type(value) not in (int, float) or not 0 <= value <= top:         # NaN fails the comparison
+    _bad(f'{where}: expected a number from 0 to {top}, or a widget and field')
+  return value
+
+
+def _meter(value, where):
+  """A small bar that shows how much is left, used or done. It says what its number means, never which colour it has: a
+  saved line outlives its widget, and a saved green would still be green with nothing left."""
+  _only(value, ('meter', 'of', 'kind', 'mark', 'percent'), where)
+  whole, kind, mark, percent = value.get('of'), value.get('kind'), value.get('mark'), value.get('percent')
+  out = {'meter': _number(value.get('meter'), f'{where}.meter', BAR_MAX_NUMBER)}
+  if whole is not None:
+    out['of'] = _number(whole, f'{where}.of', BAR_MAX_NUMBER)
+    if out['of'] == 0:
+      _bad(f'{where}.of: more than 0')
+  elif not isinstance(out['meter'], dict) and out['meter'] > 1:        # 97 for 97% would quietly show as full
+    _bad(f'{where}.meter: 0 to 1, or more together with of')
+  if kind is not None:
+    if kind not in BAR_METER_KINDS:
+      _bad(f'{where}.kind: left, used or done')
+    if kind != 'done':
+      out['kind'] = kind
+  if mark is not None:
+    timed = isinstance(mark, dict) and 'from' in mark
+    out['mark'] = _progress(mark, f'{where}.mark') if timed else _number(mark, f'{where}.mark', 1)
+  if percent is not None:
+    if type(percent) is not bool:
+      _bad(f'{where}.percent: true or false')
+    if not percent:
+      out['percent'] = False
+  return out
+
+
+def _is_meter(piece):
+  return isinstance(piece, dict) and 'meter' in piece
+
+
 def _word(value, where):
-  """One dynamic piece: a time word or a live widget field."""
+  """One dynamic piece: a time word, a meter or a live widget field."""
+  if _is_meter(value):
+    return _meter(value, where)
   if isinstance(value, dict) and ('widget' in value or 'field' in value):
     return _widget_piece(value, where)
   _only(value, _WORDS + ('zone',), where)
@@ -172,12 +219,15 @@ def _text(value, where):
 
 def _texts(value, where, out):
   """Copy lead, text and end. Return True when any of them can be seen."""
-  seen = False
+  seen, meters = False, 0
   for key in ('lead', 'text', 'end'):
     pieces = _text(value.get(key), f'{where}.{key}')
     if pieces is not None:
       out[key] = pieces
       seen = True
+      meters += sum(map(_is_meter, pieces))
+  if meters > BAR_MAX_METERS:
+    _bad(f'{where}: up to {BAR_MAX_METERS} meters')
   return seen
 
 
@@ -269,8 +319,10 @@ def _doc_widget_ids(doc):
       if not isinstance(pieces, list):
         continue
       for piece in pieces:
-        if isinstance(piece, dict) and type(piece.get('widget')) is int:
-          ids.add(piece['widget'])
+        if isinstance(piece, dict):
+          for ref in (piece, piece.get('meter'), piece.get('of'), piece.get('mark')):
+            if isinstance(ref, dict) and type(ref.get('widget')) is int:
+              ids.add(ref['widget'])
 
   for frame in doc.get('frames') or ():
     scan(frame)

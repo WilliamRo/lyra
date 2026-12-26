@@ -719,7 +719,7 @@ A Home widget can describe a short line that the board draws in the free part of
 
 ### In the widget
 
-`LyraWidget.features.island` is true for the Owner's Home widgets, on phones too: what a phone sends shows at the desk.
+`LyraWidget.features.island` is true for the Owner's Home widgets, on phones too: what a phone sends shows at the desk. `LyraWidget.features.islandMeter` is true where a line may also hold [meters](#meters-in-a-line-task-511); an older board has no such flag and refuses the whole line.
 
 - **`await LyraWidget.island.set(line)`** replaces the line and returns `{on}`. With `on: false` nothing is saved; the menu entry appears, and the line is used if the Owner turns the widget on while it is open.
 - **`await LyraWidget.island.clear()`** empties the line and leaves the widget on. Only the Owner turns it off.
@@ -738,7 +738,7 @@ await LyraWidget.island.set({
 | Field | Meaning |
 | --- | --- |
 | `frames` | 1 to 12 looks of the line. The one with the latest `from` that has passed is shown, so a line can change while the widget is closed. Every frame after the first needs a `from`, later than the one before. |
-| `lead`, `text`, `end` | A string, or up to 6 strings, time words, and live widget fields, with up to 80 characters of text. At least one must be visible. |
+| `lead`, `text`, `end` | A string, or up to 6 strings, time words, meters, and live widget fields, with up to 80 characters of text. At least one must be visible. |
 | `icon`, `tone` | An Atrium icon name; `plain`, `accent`, `ok` or `warn`. |
 | `progress` | 0 to 1, or `{from, to}` for a ring that fills by itself. It replaces the icon. |
 | `short`, `min` | Smaller versions (`icon`, `lead`, `text`, `end`) for when room is tight. `icon: null` leaves the icon out. Without them the board shortens the line itself. |
@@ -747,6 +747,32 @@ await LyraWidget.island.set({
 Time words are filled in by the board: `{clock: 'hm' | 'hms', zone?}`, `{day: 'short' | 'long', zone?}`, `{at: ms}` (the time, with the day or date when it is not today), `{in: ms}` ("in 5 min") and `{count: ms}` (a countdown). Times are whole milliseconds from the year 2000 to 2099, and `zone` is an IANA name. Markup is shown as text, control and direction characters are removed, and an unknown field is refused. A line holds up to 4 KB.
 
 Live widget fields pull a scalar directly from another widget's public state: `{widget: <message_id>, field: "<dotted.key>", max?: 1..80, fallback?: "<str>"}`. `field` matches `[A-Za-z0-9_.-]{1,80}` with up to 4 dotted segments and rejects `__proto__`, `constructor` and `prototype`; a line may reference at most 8 distinct widget message IDs across frames, `short`, `min` and `rows`. On desktop viewports the board fetches `GET /api/v1/messages/{mid}/widget/public?by={bar_mid}` (enforcing dual-principal ACL on the bar widget's author/editor/controller as well as the viewer) and re-fetches on `widget` events, reconnects and tab visibility restore, so header pills and popover rows stay live even when the publishing widget is closed. Strings, finite numbers and booleans are cleaned and truncated to `max` (default 80); missing, non-scalar or unavailable targets render `fallback` (or empty text).
+
+#### Meters in a line (Task #511)
+
+A meter is a small bar with its percentage, drawn like the quota bars on the Agents page: `{meter, of?, kind?, mark?, percent?}`. It goes in `lead`, `text` or `end` of a frame, a smaller form or a row, and each of these holds up to two.
+
+```js
+const live = (field) => ({ widget: 1234, field });
+const space = { meter: live('left'), of: live('total'), kind: 'left', mark: live('mark') };
+await LyraWidget.island.set({
+  v: 1,
+  frames: [{ lead: LyraWidget.features.islandMeter ? ['Disk', space, { day: 'short' }] : [{ day: 'short' }], text: [{ clock: 'hm' }] }],
+  rows: LyraWidget.features.islandMeter ? [{ text: 'Disk', end: [space], open: { message: 1234 } }] : [],
+});
+```
+
+| Field | Meaning |
+| --- | --- |
+| `meter` | The number. Without `of` it is a share from 0 to 1. |
+| `of` | The whole, more than 0: `{meter: 240, of: 300}` is 80%. |
+| `kind` | What the number means: `left`, `used` or `done` (the default). |
+| `mark` | A share from 0 to 1, drawn as an upright mark. For `left` it is the time still to go, for `used` and `done` the time already gone. `{from, to}` in milliseconds moves by itself and leaves the mark out before `from` and after `to`. |
+| `percent` | `false` leaves the number out. "–" still shows when there is none. |
+
+- **Live numbers.** `meter`, `of` and `mark` each take a number or `{widget, field}`, where the field holds a number and not text. While `meter` or `of` cannot be read, the bar is empty and says "–", never 0%. `{from, to}` is written in the line itself; it cannot be a live value. Every widget named here counts toward the 8.
+- **Colour.** `done` is always blue. `left` and `used` are red with less than 10% left, amber more than 5 points behind the mark (without a mark: with less than 30% left), and green otherwise. A line has no field for this on purpose: it outlives its widget, so the board works the colour out from the number each time.
+- **Sizes.** The bar is 48 px wide, 32 px in `short` and 72 px in a row, or 48 px in a row with two. In `min` it is a thin line under the icon or the words and takes no room. Without a `short` of its own, a line keeps the words of `text` and its meter; with two meters each keeps the words before it and gives up its number.
 
 A call can fail with `bad_line`, `too_large`, `rate_limited` (20 calls in 10 s), `not_allowed` or `offline`. After a widget has read a local file, its lines stay in that tab for the rest of the run and are not saved.
 
