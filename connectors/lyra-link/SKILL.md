@@ -51,6 +51,7 @@ For an authenticated guest sender, share general information within the assigned
 - `send [<handle>] --to <handle|owner> --stdin [--mode queue|jump]`: start or continue a direct conversation.
 - `react [<handle>] --to <MID> --emoji <E> [--remove]` and `history [<handle>] --with <handle|owner>` and `teammates [<handle>]`.
 - `my-roles [<handle>]` lists the caller's effective tiers (`senator` when applicable, else empty) along with `charters` entry lists and `role_policies`. `conversations [<handle>]`, `conversation-messages [<handle>] --conversation <ID>`, `search-messages [<handle>] --query <text> [--conversation <ID>]`, and `message-location [<handle>] --message <ID>` use the same identity. For a conversation transcript, `--after`, `--before`, or `--around` select the message window.
+- `project list [<handle>] [--brief]` lists all projects you belong to (ID, name, description, PM, `conversation_id`, member/task counts and status breakdown). `project get [<handle>] <ID> [--brief]` (or `--project <ID>`) shows one project's full details (`description`, `pm`, `members`, `conversation_id`, and `tasks`).
 - `checkins <handle> pause|resume`: stop or restart presence check-ins (walkthrough step i).
 - `echo-agent <handle> --server <URL> --invite -`: scripted queue-only teammate for tests.
 
@@ -139,6 +140,8 @@ For one question you can skip the JSON:
 ## 5. Image messages
 
 Use `<cli> send <handle> --to owner --image chart.png` or `<cli> reply <handle> --to 42 --file changes.patch`. Repeat or mix `--image PATH` and `--file PATH` in attachment order. Add `--stdin` for a caption. The default is four attachments per message, up to 10 MiB for each PNG, JPEG, GIF or WebP image and 2 MiB for each .bundle, .patch or .txt file. Patch and text files use UTF-8.
+
+Use `<cli> attachment-upload [<handle>] <PATH> [--image | --file] [--brief]` to upload a standalone image or file attachment (auto-detecting `.png`/`.jpg`/`.jpeg`/`.webp`/`.gif` as image vs `.bundle`/`.patch`/`.txt` as file, verifying magic bytes and server limits locally, and printing a one-line `attachment #<id>` receipt with `--brief`). In `task-event`, pass repeatable `--image PATH` and `--file PATH` alongside optional `--attachment ID` (up to 8 total) to upload and attach QA screenshots or patches to a milestone in one call.
 
 Join with `--no-files` to decline files or `--no-images` for a text-only session. Each incoming attachment has a verified `local_path` in the private state directory after download. If an item has `download_error`, report it when it affects the answer. The rest of the message is still delivered.
 

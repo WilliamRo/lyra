@@ -22,6 +22,13 @@ from . import store
 
 
 FILE_TYPES = {'.bundle': 'application/x-git-bundle', '.patch': 'text/x-patch', '.txt': 'text/plain'}
+IMAGE_TYPES = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+}
 ATTACHMENT_QUERIES = {'metadata': '?metadata=1', 'original': '', 'thumb': '?thumb=1', 'view': '?view=1'}
 ATRIUM_ICON_DEFAULT_MAX_BYTES = 1024 * 1024
 ATRIUM_ICON_ALLOWED_MIMES = frozenset({'image/png', 'image/jpeg', 'image/webp'})
@@ -30,14 +37,85 @@ CLOCK_JUMP_SECONDS = 5.0
 REQUEST_TIMEOUT_MARGIN_SECONDS = 5
 
 
-def _detect_atrium_icon_mime(data):
+def detect_image_mime(data):
   if data.startswith(b'\x89PNG\r\n\x1a\n'):
     return 'image/png'
   if data.startswith(b'\xff\xd8\xff'):
     return 'image/jpeg'
+  if data.startswith((b'GIF87a', b'GIF89a')):
+    return 'image/gif'
   if len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP':
     return 'image/webp'
   return None
+
+
+def _detect_atrium_icon_mime(data):
+  mime = detect_image_mime(data)
+  return mime if mime in ATRIUM_ICON_ALLOWED_MIMES else None
+
+
+def detect_attachment_is_file(path, *, force_image=False, force_file=False):
+  if force_image and force_file:
+    raise ValueError('choose either --image or --file, not both')
+  if force_file:
+    return True
+  if force_image:
+    return False
+  suffix = Path(path).suffix.lower()
+  if suffix in IMAGE_TYPES:
+    return False
+  if suffix in FILE_TYPES:
+    return True
+  label = suffix or '(none)'
+  raise ValueError(
+    f'unsupported attachment extension {label}: use .png, .jpg, .jpeg, .webp, .gif for images '
+    'or .bundle, .patch, .txt for files (or pass --image/--file)'
+  )
+
+
+def validate_attachment_file(path, *, file=False, limit=None):
+  path = Path(path)
+  mime = None
+  if file:
+    mime = FILE_TYPES.get(path.suffix.lower())
+    if not mime:
+      raise ValueError('Only .bundle, .patch and .txt files')
+  try:
+    st = path.stat()
+  except FileNotFoundError:
+    raise ValueError(f'attachment not found: {path}') from None
+  if not stat.S_ISREG(st.st_mode):
+    raise ValueError('choose a regular file to upload')
+  size = st.st_size
+  if limit is not None and size > limit:
+    raise ValueError(f'{path.name} exceeds the {limit}-byte attachment limit')
+  if not file:
+    if size == 0:
+      raise ValueError(f'{path.name} is empty (expected a PNG, JPEG, GIF, or WebP image)')
+    with path.open('rb') as source:
+      info = os.fstat(source.fileno())
+      if not stat.S_ISREG(info.st_mode):
+        raise ValueError('choose a regular file to upload')
+      size = info.st_size
+      if limit is not None and size > limit:
+        raise ValueError(f'{path.name} exceeds the {limit}-byte attachment limit')
+      if size == 0:
+        raise ValueError(f'{path.name} is empty (expected a PNG, JPEG, GIF, or WebP image)')
+      mime = detect_image_mime(source.read(12))
+    if not mime:
+      raise ValueError(f'{path.name} is not a supported image (expected PNG, JPEG, GIF, or WebP)')
+  elif path.suffix.lower() == '.bundle':
+    with path.open('rb') as source:
+      info = os.fstat(source.fileno())
+      if not stat.S_ISREG(info.st_mode):
+        raise ValueError('choose a regular file to upload')
+      size = info.st_size
+      if limit is not None and size > limit:
+        raise ValueError(f'{path.name} exceeds the {limit}-byte attachment limit')
+      head = source.read(32)
+    if head.partition(b'\n')[0] not in (b'# v2 git bundle', b'# v3 git bundle'):
+      raise ValueError('Only .bundle, .patch and .txt files')
+  return path, mime, size
 
 
 def _require_int64(value, field, *, minimum=1):
@@ -1011,20 +1089,33 @@ class Client:
     return self.request('POST', '/api/v1/me/steer/ack', payload,
                         timeout=timeout or 10, retries=0 if timeout else 1)
 
-  def upload_attachment(self, path, *, file=False):
+  def attachment_limits(self):
+    try:
+      data = self.request('GET', '/api/v1/attachments/limits')
+    except LyraError as e:
+      if e.status not in (404, 405):
+        raise
+      return {}  # Older servers still enforce their own limit when receiving a stream.
+    return data if isinstance(data, dict) else {}
+
+  def upload_attachment(self, path, *, file=False, _limits=None):
     path = Path(path)
-    mime = 'application/octet-stream'
+    mime = None
     if file:
       mime = FILE_TYPES.get(path.suffix.lower())
       if not mime:
         raise ValueError('Only .bundle, .patch and .txt files')
-    limit_key = 'max_file_attachment_bytes' if file else 'max_attachment_bytes'
     try:
-      limit = self.request('GET', '/api/v1/attachments/limits')[limit_key]
-    except LyraError as e:
-      if e.status not in (404, 405):
-        raise
-      limit = None  # Older servers still enforce their own limit when receiving a stream.
+      st = path.stat()
+    except FileNotFoundError:
+      raise ValueError(f'attachment not found: {path}') from None
+    if not stat.S_ISREG(st.st_mode):
+      raise ValueError('choose a regular file to upload')
+    if not file and st.st_size == 0:
+      raise ValueError(f'{path.name} is empty (expected a PNG, JPEG, GIF, or WebP image)')
+    limit_key = 'max_file_attachment_bytes' if file else 'max_attachment_bytes'
+    limits = self.attachment_limits() if _limits is None else _limits
+    limit = limits.get(limit_key) if isinstance(limits, dict) else None
     with path.open('rb') as source:
       info = os.fstat(source.fileno())
       if not stat.S_ISREG(info.st_mode):
@@ -1032,6 +1123,19 @@ class Client:
       size = info.st_size
       if limit is not None and size > limit:
         raise ValueError(f'{path.name} exceeds the {limit}-byte attachment limit')
+      if file:
+        if path.suffix.lower() == '.bundle':
+          head = source.read(32)
+          if head.partition(b'\n')[0] not in (b'# v2 git bundle', b'# v3 git bundle'):
+            raise ValueError('Only .bundle, .patch and .txt files')
+          source.seek(0)
+      else:
+        if size == 0:
+          raise ValueError(f'{path.name} is empty (expected a PNG, JPEG, GIF, or WebP image)')
+        mime = detect_image_mime(source.read(12))
+        if not mime:
+          raise ValueError(f'{path.name} is not a supported image (expected PNG, JPEG, GIF, or WebP)')
+        source.seek(0)
       def chunks():
         remaining = size
         while remaining:

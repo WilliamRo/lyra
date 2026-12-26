@@ -824,9 +824,14 @@ class ModelAdapterTests(Base):
     proc = subprocess.Popen([sys.executable, '-B', str(script)], env=dict(os.environ))
     ledger = model_adapter.ledger_path('worker')
     deadline = time.time() + 15
-    while not (store.read_json(ledger) or {}).get('mc_kill', {}).get('runner_pid') and time.time() < deadline:
+    claim = {}
+    while time.time() < deadline:
+      claim = (store.read_json(ledger) or {}).get('mc_kill') or {}
+      if claim.get('runner_pid') and claim.get('hook_pid_path') and Path(claim['hook_pid_path']).exists():
+        break
       time.sleep(0.02)
-    claim = store.read_json(ledger)['mc_kill']
+    self.assertTrue(claim.get('runner_pid') and claim.get('hook_pid_path') and Path(claim['hook_pid_path']).exists(),
+                    claim)
     os.kill(proc.pid, signal.SIGKILL)         # the daemon dies mid-switch; its runner survives
     proc.wait()
     self.assertFalse(marker.exists())

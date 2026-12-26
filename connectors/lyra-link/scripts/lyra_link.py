@@ -17,12 +17,15 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lyralib import activity, daemon, echo, link, questions, store, stream, turnstate  # noqa: E402
-from lyralib.client import ATTACHMENT_QUERIES, _UNSET, LyraError  # noqa: E402
+from lyralib.client import (  # noqa: E402
+  ATTACHMENT_QUERIES, Client, _UNSET, LyraError, detect_attachment_is_file, validate_attachment_file,
+)
 
 
 SCRIPT = Path(__file__).resolve()
 TASK_EVENT_SUMMARY_MAX = 240
 TASK_EVENT_DETAIL_MAX = 2000
+TASK_EVENT_MAX_ATTACHMENTS = 8
 TASK_EVENT_STAGES = ('request', 'spec', 'kickoff', 'build', 'review', 'rework', 'qa', 'release', 'blocked', 'note')
 TASK_EVENT_VERDICTS = ('approved', 'changes_requested', 'passed', 'failed',
                        'shipped', 'rolled_back', 'blocked', 'unblocked', 'cancelled')
@@ -170,6 +173,9 @@ def _brief_artifact_refs(refs):
   tag = refs.get('tag')
   if isinstance(tag, str) and tag:
     parts.append(tag)
+  aids = [str(i) for i in (refs.get('attachment_ids') or []) if type(i) is int]
+  if aids:
+    parts.append(f"att:{','.join(aids)}")
   return f" [{', '.join(parts)}]" if parts else ''
 
 
@@ -352,6 +358,173 @@ def task_event_brief(res):
   idem_s = ' (idempotent)' if res.get('idempotent') else ''
   summary = _brief_one_line(te.get('summary') or '', 120)
   return f"Task #{tid} milestone #{eid} [{tag}]{actor_s}{aw_s}{ref_s}{idem_s}: {summary}"
+
+
+_PROJECT_STATUS_ORDER = ('open', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled')
+
+
+def _format_bytes(size):
+  if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+    return None
+  if size < 1024:
+    return f'{size} B'
+  if size < 1024 * 1024:
+    return f'{size / 1024:.1f} KiB'
+  return f'{size / (1024 * 1024):.1f} MiB'
+
+
+def attachment_upload_brief(att, *, filename=None, mime=None, size_bytes=None):
+  att = att if isinstance(att, dict) else {}
+  aid = att.get('id', '?')
+  ct = att.get('mime_type') or mime
+  sz = att.get('size_bytes') if att.get('size_bytes') is not None else size_bytes
+  name = att.get('filename') or filename
+  parts = []
+  if ct:
+    parts.append(str(ct))
+  sz_txt = _format_bytes(sz)
+  if sz_txt:
+    parts.append(sz_txt)
+  if name:
+    parts.append(str(name))
+  return f"attachment #{aid} ({', '.join(parts)})" if parts else f"attachment #{aid}"
+
+
+def _project_task_counts(project):
+  raw = project.get('task_counts') if isinstance(project, dict) else None
+  if isinstance(raw, dict):
+    counts = {k: int(v) for k, v in raw.items() if isinstance(v, int) and not isinstance(v, bool)}
+    if 'total' not in counts:
+      counts['total'] = sum(v for k, v in counts.items() if k != 'total')
+    return counts
+  tasks = project.get('tasks') if isinstance(project, dict) and isinstance(project.get('tasks'), list) else []
+  counts = dict.fromkeys(('total', *_PROJECT_STATUS_ORDER), 0)
+  for t in tasks:
+    if not isinstance(t, dict) or t.get('kind') == 'thread':
+      continue
+    counts['total'] += 1
+    st = str(t.get('status') or 'open')
+    counts[st] = counts.get(st, 0) + 1
+  return counts
+
+
+def _project_summary(project):
+  members = project.get('members') if isinstance(project.get('members'), list) else []
+  tasks = project.get('tasks') if isinstance(project.get('tasks'), list) else []
+  counts = _project_task_counts(project)
+  pm = project.get('pm') if isinstance(project.get('pm'), dict) else None
+  pm_brief = ({k: pm[k] for k in ('id', 'handle', 'display_name', 'role') if k in pm} if pm else None)
+  return {
+    'id': project.get('id'),
+    'name': project.get('name'),
+    'description': project.get('description'),
+    'pm': pm_brief,
+    'conversation_id': project.get('conversation_id'),
+    'member_count': len(members),
+    'task_count': int(counts.get('total', len(tasks))),
+    'task_counts': counts,
+  }
+
+
+def _project_detail(project):
+  members = project.get('members') if isinstance(project.get('members'), list) else []
+  tasks = project.get('tasks') if isinstance(project.get('tasks'), list) else []
+  counts = _project_task_counts(project)
+  pm = project.get('pm') if isinstance(project.get('pm'), dict) else None
+  return {
+    **{k: v for k, v in project.items() if k != 'avatar'},
+    'id': project.get('id'),
+    'name': project.get('name'),
+    'description': project.get('description'),
+    'pm': pm,
+    'members': members,
+    'member_count': len(members),
+    'conversation_id': project.get('conversation_id'),
+    'task_count': int(counts.get('total', len(tasks))),
+    'task_counts': counts,
+    'tasks': tasks,
+  }
+
+
+def _task_counts_brief(counts):
+  if not isinstance(counts, dict):
+    return ''
+  ordered = list(_PROJECT_STATUS_ORDER) + [
+    k for k in counts if k != 'total' and k not in _PROJECT_STATUS_ORDER
+  ]
+  parts = [f'{counts[k]} {k}' for k in ordered if isinstance(counts.get(k), int) and counts[k] > 0]
+  return ', '.join(parts)
+
+
+def projects_brief(rows):
+  if not rows:
+    return 'No projects.'
+  lines = []
+  for p in rows:
+    if not isinstance(p, dict):
+      continue
+    pid = p.get('id', '?')
+    name = _brief_one_line(p.get('name') or 'untitled', 80)
+    meta = []
+    if p.get('conversation_id') is not None:
+      meta.append(f"conv #{p['conversation_id']}")
+    pm = p.get('pm') if isinstance(p.get('pm'), dict) else None
+    if pm and (pm.get('handle') or pm.get('display_name')):
+      meta.append(f"PM @{pm.get('handle') or pm.get('display_name')}")
+    meta.append(f"{int(p.get('member_count') or 0)} members")
+    total = int(p.get('task_count') or 0)
+    breakdown = _task_counts_brief(p.get('task_counts'))
+    meta.append(f"{total} tasks: {breakdown}" if breakdown else f"{total} tasks")
+    desc = _brief_one_line(p.get('description') or '', 120)
+    suffix = f' - {desc}' if desc else ''
+    lines.append(f"#{pid} {name} ({', '.join(meta)}){suffix}")
+  return '\n'.join(lines) if lines else 'No projects.'
+
+
+def project_detail_brief(project):
+  p = project if isinstance(project, dict) else {}
+  pid = p.get('id', '?')
+  name = _brief_one_line(p.get('name') or 'untitled', 100)
+  hdr_meta = []
+  if p.get('conversation_id') is not None:
+    hdr_meta.append(f"conv #{p['conversation_id']}")
+  pm = p.get('pm') if isinstance(p.get('pm'), dict) else None
+  if pm and (pm.get('handle') or pm.get('display_name')):
+    hdr_meta.append(f"PM @{pm.get('handle') or pm.get('display_name')}")
+  hdr = f"Project #{pid}: {name}" + (f" ({', '.join(hdr_meta)})" if hdr_meta else '')
+  lines = [hdr]
+  desc = _brief_one_line(p.get('description') or '', 200)
+  if desc:
+    lines.append(f"Description: {desc}")
+  members = [m for m in (p.get('members') or []) if isinstance(m, dict)]
+  member_labels = [f"@{m.get('handle') or m.get('display_name') or m.get('id', '?')}" for m in members]
+  lines.append(f"Members ({len(members)}): {', '.join(member_labels) if member_labels else 'none'}")
+  counts = _project_task_counts(p)
+  total = int(counts.get('total', 0))
+  breakdown = _task_counts_brief(counts)
+  lines.append(f"Tasks ({total}): {breakdown}" if breakdown else f"Tasks ({total})")
+  tasks = [t for t in (p.get('tasks') or []) if isinstance(t, dict)]
+  if not tasks:
+    lines.append('  (no tasks)')
+  else:
+    for t in tasks:
+      tid = t.get('id', '?')
+      status = t.get('status') or '?'
+      tag = f"thread/{status}" if t.get('kind') == 'thread' else str(status)
+      title = _brief_one_line(t.get('title') or 'untitled', 100)
+      extra = []
+      if t.get('conversation_id') is not None:
+        extra.append(f"conv #{t['conversation_id']}")
+      aw = t.get('active_worker') if isinstance(t.get('active_worker'), dict) else None
+      if aw and aw.get('handle'):
+        extra.append(f"active=@{aw['handle']}")
+      assignees = [f"@{a.get('handle') or a.get('display_name') or '?'}"
+                   for a in (t.get('assignees') or []) if isinstance(a, dict)]
+      if assignees:
+        extra.append(f"assignees={','.join(assignees)}")
+      tail = f" ({', '.join(extra)})" if extra else ''
+      lines.append(f"  #{tid} [{tag}] {title}{tail}")
+  return '\n'.join(lines)
 
 
 def out(obj):
@@ -538,12 +711,86 @@ class AttachmentArgument(argparse.Action):
     setattr(namespace, self.dest, parts)
 
 
+def _validate_attachment_limits(upload_items, limits):
+  if not isinstance(limits, dict):
+    return
+  for is_file, path in upload_items:
+    limit_key = 'max_file_attachment_bytes' if is_file else 'max_attachment_bytes'
+    limit = limits.get(limit_key)
+    if limit is not None:
+      validate_attachment_file(path, file=is_file, limit=limit)
+
+
+def _upload_validated_attachments(client, upload_items, *, limits=None):
+  ids = []
+  for is_file, path in upload_items:
+    if isinstance(client, Client):
+      att = client.upload_attachment(path, file=is_file, _limits=limits)
+    else:
+      att = client.upload_attachment(str(path), file=is_file)
+    ids.append(att['id'])
+  return ids
+
+
 def message_parts(args, client):
   body = sys.stdin.read() if args.stdin else ''
-  if not body.strip() and not args.attachments:
+  items = list(args.attachments or [])
+  if not body.strip() and not items:
     raise ValueError('provide a message with --stdin or attach with --image PATH or --file PATH')
-  return body, [client.upload_attachment(path, file=flag == '--file')['id']
-                for flag, path in (args.attachments or [])]
+  if not items:
+    return body, []
+  upload_items = [(flag == '--file', path) for flag, path in items]
+  if isinstance(client, Client):
+    for is_file, path in upload_items:
+      validate_attachment_file(path, file=is_file)
+    limits = client.attachment_limits()
+    _validate_attachment_limits(upload_items, limits)
+    return body, _upload_validated_attachments(client, upload_items, limits=limits)
+  return body, [client.upload_attachment(path, file=is_file)['id']
+                for is_file, path in upload_items]
+
+
+def attachment_upload_command(args):
+  is_file = detect_attachment_is_file(args.path, force_image=args.force_image, force_file=args.force_file)
+  path, mime, size = validate_attachment_file(args.path, file=is_file)
+  client = _client(_resolve(args.handle))
+  if isinstance(client, Client):
+    limits = client.attachment_limits()
+    _validate_attachment_limits([(is_file, path)], limits)
+    att = client.upload_attachment(path, file=is_file, _limits=limits)
+  else:
+    att = client.upload_attachment(str(path), file=is_file)
+  if args.brief:
+    print(attachment_upload_brief(att, filename=path.name, mime=mime, size_bytes=size))
+  else:
+    out({'attachment': att})
+
+
+def project_command(args):
+  client = _client(_resolve(args.handle))
+  data = client.projects()
+  projects = data.get('projects') if isinstance(data, dict) else data
+  project_dicts = [p for p in (projects or []) if isinstance(p, dict)]
+  if args.action == 'list':
+    rows = [_project_summary(p) for p in project_dicts]
+    if args.brief:
+      print(projects_brief(rows))
+    else:
+      out({'projects': rows})
+  elif args.action == 'get':
+    found = next((p for p in project_dicts if p.get('id') == args.project_id), None)
+    if found is None:
+      raise LyraError(
+        404, 'no_project',
+        f'project #{args.project_id} not found or you are not a member (run `project list` to see your projects)',
+      )
+    detail = _project_detail(found)
+    if args.brief:
+      print(project_detail_brief(detail))
+    else:
+      out({'project': detail})
+  else:
+    raise ValueError(f'unknown project action: {args.action}')
 
 
 def attachment_read(args):
@@ -973,6 +1220,12 @@ def _is_decimal_id(token):
   return isinstance(token, str) and token.isascii() and token.isdecimal()
 
 
+def _looks_like_path(token):
+  if not isinstance(token, str) or not token:
+    return False
+  return ('/' in token or '\\' in token or '.' in token or not _HANDLE_TOKEN_RE.fullmatch(token))
+
+
 def _parse_id_and_handle_tokens(tokens, id_opt, handle_opt, id_label):
   ident = id_opt
   handle = handle_opt
@@ -1062,6 +1315,52 @@ def _normalize_cli_args(a, invoked=None, *, marker_exists=False):
     a.id = int(raw)
     a.variant = a.variant[0] if a.variant else 'metadata'
     _cleanup_parse_attrs(a, 'tokens', 'id_opt')
+    return
+  if cmd == 'attachment-upload':
+    words = [str(t) for t in (getattr(a, 'tokens', None) or []) if str(t)]
+    pos_handle = None
+    path = None
+    if not words:
+      if invoked is not None:
+        invoked.error('a file path is required')
+      raise ValueError('a file path is required')
+    if len(words) == 1:
+      path = words[0]
+    elif len(words) == 2:
+      t0, t1 = words
+      p0, p1 = _looks_like_path(t0), _looks_like_path(t1)
+      if p0 and p1:
+        raise ValueError('attachment-upload accepts one file path at a time')
+      if p0 and not p1:
+        path, pos_handle = t0, t1
+      elif p1 and not p0:
+        pos_handle, path = t0, t1
+      elif Path(t0).exists() and not Path(t1).exists():
+        path, pos_handle = t0, t1
+      else:
+        pos_handle, path = t0, t1
+    else:
+      raise ValueError('too many positional arguments for attachment-upload')
+    a.path = path
+    a.handle = _resolve_handles(pos_handle, opt_handle)
+    _cleanup_parse_attrs(a, 'tokens')
+    return
+  if cmd == 'project':
+    if a.action == 'get':
+      project_id, handle = _parse_id_and_handle_tokens(
+        getattr(a, 'tokens', None), getattr(a, 'project_opt', None), opt_handle, 'project ID')
+      if project_id is None:
+        if invoked is not None:
+          invoked.error('a project ID is required (positional or --project)')
+        raise ValueError('a positive project ID is required')
+      if project_id <= 0 or project_id >= 2**63:
+        raise ValueError('a positive project ID is required')
+      a.project_id = int(project_id)
+      a.handle = handle
+      _cleanup_parse_attrs(a, 'tokens', 'project_opt')
+    else:
+      a.handle = _resolve_handles(getattr(a, 'pos_handle', None), opt_handle)
+      _cleanup_parse_attrs(a)
     return
   if cmd == 'conversation-messages':
     conv_id, handle = _parse_id_and_handle_tokens(
@@ -1178,6 +1477,20 @@ def _normalize_cli_args(a, invoked=None, *, marker_exists=False):
         )
     if a.stage == 'plan':
       a.stage = 'spec'
+    explicit_ids = []
+    for aid in (a.attachments or []):
+      if not isinstance(aid, int) or isinstance(aid, bool) or not 0 < aid < 2**63:
+        raise ValueError('--attachment must be a positive 64-bit integer')
+      if aid not in explicit_ids:
+        explicit_ids.append(aid)
+    upload_items = list(getattr(a, 'upload_attachments', None) or [])
+    if len(explicit_ids) + len(upload_items) > TASK_EVENT_MAX_ATTACHMENTS:
+      raise ValueError(
+        f'task-event accepts at most {TASK_EVENT_MAX_ATTACHMENTS} attachments total '
+        f'(got {len(explicit_ids) + len(upload_items)})'
+      )
+    a.attachments = explicit_ids
+    a.upload_attachments = upload_items
     a.task_id = int(task_id)
     a.summary = summary
     a.handle = _resolve_handles(pos_handle, opt_handle)
@@ -2274,6 +2587,33 @@ def main(argv=None):
   ar.add_argument('--variant', action='append', choices=tuple(ATTACHMENT_QUERIES),
                   help='default: metadata (availability only)')
 
+  au_att = sub.add_parser(
+    'attachment-upload',
+    help='upload a local image (.png/.jpg/.jpeg/.webp/.gif) or file (.bundle/.patch/.txt) attachment',
+  )
+  _add_handle_option(au_att)
+  au_att.add_argument('tokens', nargs='*', metavar='[handle] path',
+                      help='local path to upload (with optional handle)')
+  au_kind = au_att.add_mutually_exclusive_group()
+  au_kind.add_argument('--image', dest='force_image', action='store_true',
+                       help='force image upload (PNG, JPEG, WebP, or GIF; auto-detected by extension otherwise)')
+  au_kind.add_argument('--file', dest='force_file', action='store_true',
+                       help='force file upload (.bundle, .patch, or .txt; auto-detected by extension otherwise)')
+  au_att.add_argument('--brief', action='store_true',
+                      help='print a compact one-line attachment #<id> receipt instead of full JSON')
+
+  proj = sub.add_parser('project', help='inspect projects you belong to (list or get details)')
+  _add_handle_option(proj, dest='parent_handle_opt')
+  proj_subs = proj.add_subparsers(dest='action', required=True)
+  proj_list = proj_subs.add_parser('list', help='list projects you belong to with member and task counts')
+  _add_handle_args(proj_list)
+  proj_list.add_argument('--brief', action='store_true', help='print compact one-line-per-project summary')
+  proj_get = proj_subs.add_parser('get', help='read one project with description, PM, members, conversation ID, and tasks')
+  _add_handle_option(proj_get)
+  proj_get.add_argument('tokens', nargs='*', metavar='PROJECT_OR_HANDLE')
+  proj_get.add_argument('--project', '--id', dest='project_opt', type=int, metavar='ID', help='project ID')
+  proj_get.add_argument('--brief', action='store_true', help='print compact project summary and task lines')
+
   hs = sub.add_parser('history', help='recent messages with a teammate, the owner, or a conversation')
   _add_handle_args(hs)
   hs.add_argument('--with', dest='with_', default=None, help='teammate handle or owner (default: owner)')
@@ -2328,7 +2668,8 @@ def main(argv=None):
     help='record a structured execution timeline event on a task',
     description=(
       f'Record a structured execution timeline event on a task. '
-      f'Limits: summary <= {TASK_EVENT_SUMMARY_MAX} chars, detail <= {TASK_EVENT_DETAIL_MAX} chars. '
+      f'Limits: summary <= {TASK_EVENT_SUMMARY_MAX} chars, detail <= {TASK_EVENT_DETAIL_MAX} chars, '
+      f'up to {TASK_EVENT_MAX_ATTACHMENTS} attachments total (--attachment / --image / --file). '
       'The --handoff target must already be a task assignee (or "none" to clear). '
       'Leave --msg out for your own work (only leads citing another reply should pass --msg).'
     ),
@@ -2352,7 +2693,10 @@ def main(argv=None):
   te.add_argument('--branch', help='git branch name')
   te.add_argument('--tag', help='release tag name')
   te.add_argument('--attachment', dest='attachments', action='append', type=int, default=[],
-                  help='evidence attachment ID (repeatable)')
+                  help=f'evidence attachment ID (repeatable, up to {TASK_EVENT_MAX_ATTACHMENTS} total)')
+  te.add_argument('--image', '--file', dest='upload_attachments', action=AttachmentArgument, default=[],
+                  metavar='PATH',
+                  help='upload and attach a local PNG/JPEG/WebP/GIF image or .bundle/.patch/.txt file (repeatable)')
   te.add_argument('--handoff',
                   help='next active worker handle, @handle, principal ID (must be a task assignee), or "none" to clear')
   te.add_argument('--visibility', choices=('shared', 'internal'))
@@ -2551,6 +2895,10 @@ def main(argv=None):
       out(widget_command(a))
     elif a.cmd == 'attachment-read':
       out(attachment_read(a))
+    elif a.cmd == 'attachment-upload':
+      attachment_upload_command(a)
+    elif a.cmd == 'project':
+      project_command(a)
     elif a.cmd == 'avatar':
       if len(a.target or a.project or []) > 1:
         raise ValueError('supply only one avatar target')
@@ -2675,7 +3023,19 @@ def main(argv=None):
     elif a.cmd == 'comment':
       comment_command(a)
     elif a.cmd == 'task-event':
+      upload_items = [(flag == '--file', path) for flag, path in (a.upload_attachments or [])]
+      for is_file, path in upload_items:
+        validate_attachment_file(path, file=is_file)
       client, cfg, creds = _client_and_meta(_resolve(a.handle))
+      limits = None
+      if upload_items and isinstance(client, Client):
+        limits = client.attachment_limits()
+        _validate_attachment_limits(upload_items, limits)
+      handoff_to = _UNSET
+      if a.handoff is not None:
+        handoff_to = _resolve_handoff_target(client, cfg, creds, a.handoff, task_id=a.task_id)
+      uploaded_ids = _upload_validated_attachments(client, upload_items, limits=limits) if upload_items else []
+      all_attachment_ids = list(dict.fromkeys([*(a.attachments or []), *uploaded_ids]))
       refs = {}
       if a.commit is not None:
         refs['commit'] = a.commit
@@ -2683,11 +3043,8 @@ def main(argv=None):
         refs['branch'] = a.branch
       if a.tag is not None:
         refs['tag'] = a.tag
-      if a.attachments:
-        refs['attachment_ids'] = a.attachments
-      handoff_to = _UNSET
-      if a.handoff is not None:
-        handoff_to = _resolve_handoff_target(client, cfg, creds, a.handoff, task_id=a.task_id)
+      if all_attachment_ids:
+        refs['attachment_ids'] = all_attachment_ids
       res = client.task_event(
         a.task_id, a.summary, kind=a.kind, stage=a.stage, verdict=a.verdict, detail=a.detail,
         source_message_id=a.msg, artifact_refs=refs or None, visibility=a.visibility,
