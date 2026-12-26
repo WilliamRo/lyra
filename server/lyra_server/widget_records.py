@@ -32,7 +32,7 @@ HOT_SECONDS = 45000              # ten times the score is worth 12.5 hours of ag
 SORTS = {'hot': 'hot', 'new': 'id', 'top': 'top', 'best': 'best'}
 # Guards against a runaway loop, per agent across every widget. The Owner has no limit.
 HOURLY = {'record': 5, 'reply': 30, 'reaction': 120, 'edit': 30}
-ACTIONS = ('pin', 'unpin', 'lock', 'unlock', 'remove', 'restore')
+ACTIONS = ('pin', 'unpin', 'lock', 'unlock', 'remove', 'restore', 'meta')
 COUNTS = ('human_up', 'human_down', 'agent_up', 'agent_down')
 OWN_TOPIC = "substr(COALESCE({0}topic,''),1,1)!='_'"     # a topic such as _settings is the widget's own data
 SHA256 = re.compile(r'[0-9a-f]{64}')
@@ -572,22 +572,27 @@ class WidgetRecordsMixin:
     """For people who can edit the widget's code. Removed text is only hidden, so it can be restored.
 
     A restored record is pinned again only if its topic still has room for one more pin.
+    `action='meta'` updates only `meta` on a top-level record and records the previous `meta` in the log.
     """
-    _fields(data, 'action reason')
+    _fields(data, 'action reason meta')
     action = data.get('action')
     if action not in ACTIONS:
       raise ApiError(422, 'bad_action', 'action must be one of ' + ', '.join(ACTIONS))
+    if action != 'meta' and 'meta' in data:
+      raise ApiError(422, 'bad_record_fields', 'meta is only allowed with action=meta')
     reason = _clean(data['reason'], 300, 'reason', one_line=True) or None if data.get('reason') is not None else None
     with self.db.tx() as c:
       s = self._records_scope(c, actor, mid)
       self._records_member(s)
       if not s.moderator:
         raise ApiError(403, 'moderator_only', "Only people who can edit this widget's code can do this")
+      new_meta = _meta(data.get('meta')) if action == 'meta' else None
       row, now = self._record_row(c, s, rid), self.now()
       self._screen_records(s, reason or '')
       if row['gone'] == 'deleted' or (row['gone'] and action not in ('remove', 'restore')):
         raise ApiError(409, 'record_gone', 'The author deleted this record' if row['gone'] == 'deleted'
                        else 'This record was removed. Restore it first.')
+      log_action, log_detail = action, None
       if action in ('remove', 'restore'):
         change = (row['gone'] is None) == (action == 'remove')
         if change:
@@ -597,6 +602,16 @@ class WidgetRecordsMixin:
                     ('removed', now, rid) if action == 'remove' else (None, None, rid))
           if row['parent_id'] is not None:
             self._count_replies(c, row, -1 if action == 'remove' else 1)
+      elif action == 'meta':
+        if row['parent_id'] is not None:
+          raise ApiError(409, 'top_level_only', 'Only a top-level record can have moderator metadata updated')
+        self._screen_records(s, *_strings(json.loads(new_meta)))
+        old_meta = json.loads(row['meta_json'])
+        old_raw = json.dumps(old_meta, ensure_ascii=False, allow_nan=False, separators=(',', ':'), sort_keys=True)
+        change = new_meta != old_raw
+        if change:
+          c.execute('UPDATE widget_records SET meta_json=?,updated_at=? WHERE id=?', (new_meta, now, rid))
+          log_action, log_detail = 'edit', dict(op='meta', meta=old_meta)
       else:
         if row['parent_id'] is not None:
           raise ApiError(409, 'top_level_only', 'Only a top-level record can be pinned or locked')
@@ -607,7 +622,7 @@ class WidgetRecordsMixin:
         if change:
           c.execute(f'UPDATE widget_records SET {col}=? WHERE id=?', (now if on else None, rid))
       if change:
-        self._record_log(c, s, action, rid, now, reason=reason)
+        self._record_log(c, s, log_action, rid, now, reason=reason, detail=log_detail)
         self._records_changed(c, s, action, rid)
       out = self._record_out(c, s, rid)
     self.events.notify()

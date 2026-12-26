@@ -6078,8 +6078,12 @@
         case 'edit': fields(); return { method: 'PATCH', path: `${base}/${id(a.id)}`, body, write: true };
         case 'remove': return { method: 'DELETE', path: `${base}/${id(a.id)}`, write: true };
         case 'moderate':
-          if (!['pin', 'unpin', 'lock', 'unlock', 'remove', 'restore'].includes(a.action)) bad('action');
-          return { method: 'POST', path: `${base}/${id(a.id)}/moderate`, body: has('reason') ? { action: a.action, reason: text(a.reason, 300, 'reason') } : { action: a.action }, write: true };
+          if (!['pin', 'unpin', 'lock', 'unlock', 'remove', 'restore', 'meta'].includes(a.action)) bad('action');
+          body.action = a.action;
+          if (has('reason')) body.reason = text(a.reason, 300, 'reason');
+          if (a.action === 'meta') body.meta = has('meta') && Object.prototype.toString.call(a.meta) === '[object Object]' ? a.meta : bad('meta');
+          else if (a.meta !== undefined) bad('meta');
+          return { method: 'POST', path: `${base}/${id(a.id)}/moderate`, body, write: true };
         case 'react':
           if (a.value !== 1 && a.value !== -1 && a.value !== 0) bad('value');
           return { method: 'PUT', path: `${base}/${id(a.id)}/reaction`, body: { value: a.value }, write: true };
