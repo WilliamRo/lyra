@@ -896,7 +896,7 @@
       audio: !!(FEAT && FEAT.audio), media: !!(FEAT && FEAT.media),
       files: !!(FEAT && FEAT.files), hdf5: !!(FEAT && FEAT.files && FEAT.hdf5), records: !!(FEAT && FEAT.records),
       open: !!(FEAT && FEAT.open), openTask: !!(FEAT && FEAT.open), storage: !!(FEAT && FEAT.storage),
-      island: !!(FEAT && FEAT.island), islandMeter: !!(FEAT && FEAT.island), watch: !!(FEAT && FEAT.watch),
+      island: !!(FEAT && FEAT.island), islandMeter: !!(FEAT && FEAT.island), stackedHeaderLine: !!(FEAT && FEAT.island), watch: !!(FEAT && FEAT.watch),
     });
     const send = (msg) => { if (port) apply(post, port, [msg]); };
     const onCancelledRelease = (ev) => {

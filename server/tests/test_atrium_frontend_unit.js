@@ -30,7 +30,9 @@ check('palette and glyph catalog match frozen spec', () => {
   assert.strictEqual(A.FALLBACK_TONE, 'graphite');
   assert.ok(!A.PICKABLE_TONES.includes('graphite'));
   assert.ok(A.TONES.includes('graphite'));
-  assert.strictEqual(A.GLYPH_IDS.length, 24);
+  assert.strictEqual(A.GLYPH_IDS.length, 26);
+  assert.ok(A.GLYPH_IDS.includes('traffic'));
+  assert.ok(A.GLYPH_IDS.includes('server'));
   assert.ok(A.GLYPH_IDS.includes('spark'));
   for (const id of A.GLYPH_IDS) {
     const prims = A.GLYPHS[id];

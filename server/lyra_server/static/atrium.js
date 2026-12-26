@@ -27,7 +27,7 @@
     ochre: 'Ochre', olive: 'Olive', sage: 'Sage', teal: 'Teal', harbour: 'Harbour', graphite: 'Graphite',
   };
 
-  // Original 24 linear glyphs on a 24x24 grid (round caps & joins, path/shape primitives via createElementNS).
+  // 26 linear glyphs on a 24x24 grid (round caps & joins, path/shape primitives via createElementNS).
   var GLYPHS = {
     cards: [['rect', { x: 4, y: 5, width: 11, height: 15, rx: 2 }], ['path', { d: 'M9 3h9a2 2 0 0 1 2 2v12' }], ['path', { d: 'M9.5 10.5l1.5 2-1.5 2-1.5-2z' }]],
     dice: [['rect', { x: 4, y: 4, width: 16, height: 16, rx: 3 }], ['circle', { cx: 8.5, cy: 8.5, r: 1 }], ['circle', { cx: 15.5, cy: 8.5, r: 1 }], ['circle', { cx: 12, cy: 12, r: 1 }], ['circle', { cx: 8.5, cy: 15.5, r: 1 }], ['circle', { cx: 15.5, cy: 15.5, r: 1 }]],
@@ -52,6 +52,8 @@
     code: [['path', { d: 'M8.5 8l-4 4 4 4M15.5 8l4 4-4 4M13 6l-2 12' }]],
     term: [['rect', { x: 3.5, y: 5, width: 17, height: 14, rx: 2 }], ['path', { d: 'M7.5 10l2.5 2-2.5 2M12.5 14h4' }]],
     palette: [['path', { d: 'M12 4a8 8 0 1 0 0 16 1.8 1.8 0 0 0 1.6-2.6c-.4-.8.2-1.9 1.1-1.9H16a4 4 0 0 0 4-4C20 7.3 16.4 4 12 4z' }], ['circle', { cx: 8.5, cy: 10.5, r: 1 }], ['circle', { cx: 11.5, cy: 7.5, r: 1 }], ['circle', { cx: 15.5, cy: 9.5, r: 1 }]],
+    traffic: [['path', { d: 'M8 19V5M4.5 8.5L8 5l3.5 3.5' }], ['path', { d: 'M16 5v14M12.5 15.5L16 19l3.5-3.5' }]],
+    server: [['rect', { x: 4, y: 4.5, width: 16, height: 6.5, rx: 1.5 }], ['rect', { x: 4, y: 13, width: 16, height: 6.5, rx: 1.5 }], ['circle', { cx: 7.5, cy: 7.75, r: 0.75 }], ['circle', { cx: 7.5, cy: 16.25, r: 0.75 }], ['path', { d: 'M12 7.75h4.5M12 16.25h4.5' }]],
     spark: [['path', { d: 'M12 3.5l2 6 6 2.5-6 2-2 6.5-2.5-6.5-6-2 6-2.5z' }]],
   };
   var GLYPH_IDS = Object.keys(GLYPHS);
@@ -997,6 +999,13 @@
 
   function lineIsMeter(p) { return !!p && typeof p === 'object' && Object.prototype.hasOwnProperty.call(p, 'meter'); }
 
+  function lineIsIcon(p) { return !!p && typeof p === 'object' && Object.prototype.hasOwnProperty.call(p, 'icon'); }
+
+  function lineIconPiece(value, where) {
+    lineOnly(value, ['icon'], where);
+    return { icon: lineIcon(value.icon, where) };
+  }
+
   // A small bar that shows how much is left, used or done. It says what its number means, never which colour it has: a saved
   // line outlives its widget, and a saved green would still be green with nothing left.
   function lineMeterPiece(value, where) {
@@ -1023,6 +1032,7 @@
 
   function lineWord(value, where) {
     if (lineIsMeter(value)) return lineMeterPiece(value, where);
+    if (lineIsIcon(value)) return lineIconPiece(value, where);
     if (value && typeof value === 'object' && !Array.isArray(value)
         && (Object.prototype.hasOwnProperty.call(value, 'widget') || Object.prototype.hasOwnProperty.call(value, 'field'))) {
       return lineWidgetPiece(value, where);
@@ -1074,7 +1084,14 @@
       if (pieces) { out[k] = pieces; seen = true; meters += pieces.filter(lineIsMeter).length; }
     });
     if (meters > LINE_MAX.meters) lineBad(where + ': up to ' + LINE_MAX.meters + ' meters');
-    return seen;
+    return { seen: seen, meters: meters };
+  }
+
+  function lineSub(value, where) {
+    lineOnly(value, LINE_FIELDS, where);
+    var out = {}, res = lineTexts(value, where, out);
+    if (!res.seen) lineBad(where + ': nothing to show');
+    return { out: out, meters: res.meters };
   }
 
   function lineIcon(value, where) {
@@ -1092,17 +1109,24 @@
   }
 
   // The short or smallest form. A missing icon means the frame's own; null means none.
-  function lineSmaller(value, where, frame) {
-    lineOnly(value, ['icon'].concat(LINE_FIELDS), where);
+  function lineSmaller(value, where, frame, allowSub) {
+    lineOnly(value, (allowSub ? ['icon'].concat(LINE_FIELDS, ['sub']) : ['icon'].concat(LINE_FIELDS)), where);
     var out = {};
     if ('icon' in value) out.icon = value.icon === null ? null : lineIcon(value.icon, where);
     var icon = 'icon' in out ? out.icon : frame.icon;
-    if (!lineTexts(value, where, out) && !('progress' in frame) && !icon) lineBad(where + ': nothing to show');
+    var res = lineTexts(value, where, out);
+    if (allowSub && value.sub != null) {
+      if (!res.seen) lineBad(where + ': nothing to show');
+      var sub = lineSub(value.sub, where + '.sub');
+      if (res.meters + sub.meters > LINE_MAX.meters) lineBad(where + ': up to ' + LINE_MAX.meters + ' meters');
+      out.sub = sub.out;
+    }
+    if (!res.seen && !('progress' in frame) && !icon) lineBad(where + ': nothing to show');
     return out;
   }
 
   function lineFrame(value, where) {
-    lineOnly(value, ['from', 'icon', 'tone'].concat(LINE_FIELDS, ['progress', 'short', 'min']), where);
+    lineOnly(value, ['from', 'icon', 'tone'].concat(LINE_FIELDS, ['sub', 'progress', 'short', 'min']), where);
     var out = {};
     if (value.from != null) out.from = lineTime(value.from, where + '.from');
     if (value.icon != null) out.icon = lineIcon(value.icon, where);
@@ -1110,16 +1134,22 @@
       if (LINE_TONES.indexOf(value.tone) === -1) lineBad(where + ': unknown tone');
       if (value.tone !== 'plain') out.tone = value.tone;
     }
-    if (!lineTexts(value, where, out)) lineBad(where + ': nothing to show');
+    var res = lineTexts(value, where, out);
+    if (!res.seen) lineBad(where + ': nothing to show');
+    if (value.sub != null) {
+      var sub = lineSub(value.sub, where + '.sub');
+      if (res.meters + sub.meters > LINE_MAX.meters) lineBad(where + ': up to ' + LINE_MAX.meters + ' meters');
+      out.sub = sub.out;
+    }
     if (value.progress != null) out.progress = lineProgress(value.progress, where);
-    ['short', 'min'].forEach(function (k) { if (value[k] != null) out[k] = lineSmaller(value[k], where + '.' + k, out); });
+    ['short', 'min'].forEach(function (k) { if (value[k] != null) out[k] = lineSmaller(value[k], where + '.' + k, out, k === 'short'); });
     return out;
   }
 
   function lineRow(value, where) {
     lineOnly(value, LINE_FIELDS.concat('till', 'open'), where);
     var out = {};
-    if (!lineTexts(value, where, out)) lineBad(where + ': nothing to show');
+    if (!lineTexts(value, where, out).seen) lineBad(where + ': nothing to show');
     if (value.till != null) out.till = lineTime(value.till, where + '.till');
     if (value.open != null) {
       lineOnly(value.open, ['message', 'task'], where + '.open');
@@ -1151,7 +1181,12 @@
       }
     };
     if (doc && Array.isArray(doc.frames)) {
-      doc.frames.forEach(function (f) { scan(f); if (f && f.short) scan(f.short); if (f && f.min) scan(f.min); });
+      doc.frames.forEach(function (f) {
+        scan(f);
+        if (f && f.sub) scan(f.sub);
+        if (f && f.short) { scan(f.short); if (f.short.sub) scan(f.short.sub); }
+        if (f && f.min) scan(f.min);
+      });
     }
     if (doc && Array.isArray(doc.rows)) doc.rows.forEach(scan);
     return ids;
@@ -1247,6 +1282,7 @@
     if (typeof p === 'string') return p;
     if (p.widget) return lineWidgetText(p, lookup);
     if (lineIsMeter(p)) return lineMeterSay(p, now, calm, lookup);
+    if (lineIsIcon(p)) return '';
     if (p.clock) {
       return lineFormat(p.zone, Object.assign({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' },
         p.clock === 'hms' && !calm ? { second: '2-digit' } : {})).format(now);
@@ -1275,12 +1311,14 @@
 
   function lineHasMeter(pieces) { return !!pieces && pieces.some(lineIsMeter); }
 
+  function lineHasIcon(pieces) { return !!pieces && pieces.some(lineIsIcon); }
+
   function lineSay(pieces, now, calm, lookup) {
     var say = (pieces || []).map(function (p) {
       var words = linePiece(p, now, calm, lookup);
       return lineIsMeter(p) ? ' ' + words + (calm ? ', ' : ' ') : words;
     }).join('');
-    return lineHasMeter(pieces) ? say.replace(/ +/g, ' ').replace(/^ |[ ,]+$/g, '') : say;
+    return lineHasMeter(pieces) || lineHasIcon(pieces) ? say.replace(/ +/g, ' ').replace(/^ |[ ,]+$/g, '') : say;
   }
 
   // A field without its meters, or undefined when nothing of it can be seen.
@@ -1292,25 +1330,42 @@
   // What a frame shows in full, short and smallest form. Without a short form of its own the main words and the meter stay;
   // two meters also keep the words before them, or nobody could tell them apart, and give up their numbers instead. In the
   // smallest form a meter is a thin line under the icon or the main words: it takes no room, so it never pushes them out.
+  // A stacked frame (with sub) keeps its compact sub row in full and short, and collapses to single-line in min.
   function lineForms(frame) {
     var form = function (g) {
-      return { icon: 'icon' in g ? g.icon : frame.icon || null, lead: g.lead, text: g.text, end: g.end };
+      var out = { icon: 'icon' in g ? g.icon : frame.icon || null, lead: g.lead, text: g.text, end: g.end };
+      if (g.sub) out.sub = g.sub;
+      return out;
     };
-    var metersOf = function (g) {
-      return LINE_FIELDS.reduce(function (all, k) { return all.concat((g[k] || []).filter(lineIsMeter)); }, []);
+    var metersIn = function (g) {
+      return LINE_FIELDS.reduce(function (all, k) { return all.concat((g && g[k] || []).filter(lineIsMeter)); }, []);
     };
-    var ring = 'progress' in frame, pair = metersOf(frame).length > 1, brief = {};
-    var main = ['text', 'lead', 'end'].find(function (k) { return lineWords(frame[k]); });
-    LINE_FIELDS.forEach(function (k) {
-      var kept = (frame[k] || []).filter(function (p, i, all) { return k === main || lineIsMeter(p) || (pair && lineIsMeter(all[i + 1])); });
-      if (pair) kept = kept.map(function (p) { return lineIsMeter(p) ? Object.assign({}, p, { percent: false }) : p; });
-      if (kept.length) brief[k === main && !frame.text ? 'text' : k] = kept;
-    });
+    var metersOf = function (g) { return metersIn(g).concat(g && g.sub ? metersIn(g.sub) : []); };
+    var shrinkRow = function (row, pair, dropOthers) {
+      var out = {}, main = ['text', 'lead', 'end'].find(function (k) { return lineWords(row[k]); });
+      LINE_FIELDS.forEach(function (k) {
+        var kept = (row[k] || []).filter(function (p, i, all) {
+          return !dropOthers || k === main || lineIsMeter(p) || (pair && lineIsMeter(all[i + 1]));
+        });
+        if (pair) kept = kept.map(function (p) { return lineIsMeter(p) ? Object.assign({}, p, { percent: false }) : p; });
+        if (kept.length) out[dropOthers && k === main && !row.text ? 'text' : k] = kept;
+      });
+      return out;
+    };
+    var ring = 'progress' in frame, pair = metersOf(frame).length > 1;
+    var brief = shrinkRow(frame, pair, true);
+    if (frame.sub) brief.sub = shrinkRow(frame.sub, pair, false);
     var short = form(frame.short || brief), least = frame.min ? form(frame.min) : short, under = metersOf(least);
-    var thin = frame.min ? least : frame.icon || ring ? form({}) : frame.short ? short : form({ text: frame[main] });
+    var main = ['text', 'lead', 'end'].find(function (k) { return lineWords(frame[k]); });
+    var thin = frame.min ? least
+      : frame.icon || ring ? form({})
+      : frame.short ? { icon: short.icon, lead: short.lead, text: short.text, end: short.end }
+      : form({ text: frame[main] });
     if (under.length) {
       thin = { icon: thin.icon, lead: lineWords(thin.lead), text: lineWords(thin.text), end: lineWords(thin.end), under: under };
-      if (!ring && !thin.icon && !thin.lead && !thin.text && !thin.end) thin = least;         // nothing to draw a line under
+      if (!ring && !thin.icon && !thin.lead && !thin.text && !thin.end) {
+        thin = least.sub ? { icon: least.icon, lead: least.lead, text: least.text, end: least.end } : least;
+      }
     }
     return [form(frame), short, thin];
   }
@@ -6901,11 +6956,19 @@
     }
 
     // The same as long as only digits change: then the widths stay, and new text is written in place.
+    function lineRowShape(row, now, lookup) {
+      if (!row) return null;
+      return LINE_FIELDS.map(function (k) {
+        var icons = (row[k] || []).filter(lineIsIcon).map(function (p) { return p.icon; }).join(',');
+        return lineSay(row[k], now, false, lookup) + lineAlarm(row[k], now, lookup) + (icons ? '<' + icons + '>' : '');
+      });
+    }
+
     function lineShapeOf(views, now) {
       return JSON.stringify(views.map(function (v) {
         var lookup = lineLookupFor(v.it.message_id);
-        return [v.it.message_id, v.it.title, !lineRows(v.line, now).length, v.frame.tone, v.frame.icon, typeof v.frame.progress, v.forms.map(function (f) {
-          return [f.icon].concat(LINE_FIELDS.map(function (k) { return lineSay(f[k], now, false, lookup) + lineAlarm(f[k], now, lookup); }));
+        return [v.it.message_id, v.it.title, v.line.frames.indexOf(v.frame), !lineRows(v.line, now).length, v.frame.tone, v.frame.icon, typeof v.frame.progress, v.forms.map(function (f) {
+          return [f.icon, lineRowShape(f, now, lookup), lineRowShape(f.sub, now, lookup)];
         })];
       })).replace(/\d/g, '0');
     }
@@ -6937,55 +7000,79 @@
       if (node.children[1]) lineWrite(node.children[1], v && p.percent === false ? '' : lineMeterSay(p, now, false, lookup));
     }
 
-    // Get a field's span ready: one node for each run of words and for each meter, so each can change in place. Without a
-    // meter the span itself holds the words. Nodes are kept as long as the field is built the same way.
+    function lineIconNode(glyphId) {
+      return makeNode(doc, 'span', { class: 'atrium-line-glyph', 'aria-hidden': 'true' }, [makeSvg(doc, glyphId, 13, 1.9)]);
+    }
+
+    // Get a field's span ready: one node for each run of words, each inline icon and each meter, so each can change in place.
+    // Without a meter or inline icon the span itself holds the words. Nodes are kept as long as the field is built the same way.
     function lineRuns(span, pieces, look) {
-      var runs = [], some = lineHasMeter(pieces);
+      var runs = [], hasMeter = lineHasMeter(pieces), hasIcon = lineHasIcon(pieces), rich = hasMeter || hasIcon;
       (pieces || []).forEach(function (p) {
         var last = runs[runs.length - 1];
         if (lineIsMeter(p)) runs.push({ pieces: [p], meter: p });
-        else if (last && !last.meter) last.pieces.push(p);
+        else if (lineIsIcon(p)) runs.push({ pieces: [p], icon: p.icon });
+        else if (last && !last.meter && !last.icon) last.pieces.push(p);
         else runs.push({ pieces: [p] });
       });
-      if (some) runs = runs.filter(function (r) { return r.meter || lineVisible(r.pieces); });
-      var built = !some ? '' : runs.map(function (r) { return r.meter ? 'meter' : 'words'; }).join();
+      if (rich) runs = runs.filter(function (r) { return r.meter || r.icon || lineVisible(r.pieces); });
+      var built = !rich ? '' : runs.map(function (r) { return r.meter ? 'meter' : r.icon ? 'icon:' + r.icon : 'words'; }).join();
       if ((span.lineBuilt || '') !== built) {
         span.lineBuilt = built;
-        span.classList.toggle('has-meter', some);
-        span.replaceChildren.apply(span, some ? runs.map(function (r) { return r.meter ? lineMeterNode(look) : makeNode(doc, 'span'); }) : []);
+        span.classList.toggle('has-meter', hasMeter);
+        span.classList.toggle('has-rich', rich);
+        span.replaceChildren.apply(span, rich ? runs.map(function (r) {
+          return r.meter ? lineMeterNode(look) : r.icon ? lineIconNode(r.icon) : makeNode(doc, 'span');
+        }) : []);
       }
-      if (!some) return [{ el: span, pieces: pieces || [] }];
+      if (!rich) return [{ el: span, pieces: pieces || [] }];
       runs.forEach(function (r, i) { r.el = span.children[i]; });
       return runs;
     }
 
     function linePaint(run, now, lookup) {
       if (run.meter) lineMeterPaint(run.el, run.meter, now, lookup);
-      else lineWrite(run.el, lineSay(run.pieces, now, false, lookup));
+      else if (!run.icon) lineWrite(run.el, lineSay(run.pieces, now, false, lookup));
     }
 
     // Fill a button with one size of a line. The button itself stays, so a press or the focus is never lost.
     function lineFace(btn, view, size, now) {
-      var form = view.forms[size], kids = [], spans = [], ring = null;
+      var form = view.forms[size], kids = [], spans = [], ring = null, leadNode = null;
       if ('progress' in view.frame) {
         ring = makeNode(doc, 'span', { class: 'atrium-line-ring' });
         ring.lineProgress = view.frame.progress;
         lineFill(ring, now);
-        kids.push(ring);
+        leadNode = ring;
       } else if (form.icon) {
-        kids.push(makeNode(doc, 'span', { class: 'atrium-line-ico' }, [makeSvg(doc, form.icon, 15, 1.8)]));
+        leadNode = makeNode(doc, 'span', { class: 'atrium-line-ico' }, [makeSvg(doc, form.icon, 15, 1.8)]);
       }
-      LINE_FIELDS.forEach(function (k) {
-        if (!form[k]) return;
-        var span = makeNode(doc, 'span', { class: 'is-' + k });
-        lineRuns(span, form[k], size ? 'is-small' : '').forEach(function (run) {
-          run.main = k === 'text';
-          run.timed = !!run.meter || run.pieces.some(function (p) { return typeof p !== 'string' && !p.widget; });
-          if (run.timed && !run.meter) run.el.classList.add('is-time');
-          spans.push(run);
+      var buildFields = function (fieldsObj, isSub) {
+        var rowKids = [];
+        LINE_FIELDS.forEach(function (k) {
+          if (!fieldsObj[k]) return;
+          var span = makeNode(doc, 'span', { class: 'is-' + k });
+          lineRuns(span, fieldsObj[k], size ? 'is-small' : '').forEach(function (run) {
+            run.main = !isSub && k === 'text';
+            run.timed = !!run.meter || !!run.icon || run.pieces.some(function (p) { return typeof p !== 'string' && !p.widget; });
+            if (run.timed && !run.meter && !run.icon) run.el.classList.add('is-time');
+            spans.push(run);
+          });
+          rowKids.push(span);
         });
-        kids.push(span);
-      });
+        return rowKids;
+      };
+      if (form.sub) {
+        var topRow = makeNode(doc, 'span', { class: 'atrium-line-top' }, buildFields(form, false));
+        var subRow = makeNode(doc, 'span', { class: 'atrium-line-sub' }, buildFields(form.sub, true));
+        btn.classList.add('is-stacked');
+        btn.classList.toggle('has-ico', !!leadNode);
+        if (leadNode) kids.push(leadNode, makeNode(doc, 'span', { class: 'atrium-line-stack' }, [topRow, subRow]));
+        else kids.push(topRow, subRow);
+      } else {
+        btn.classList.remove('is-stacked', 'has-ico');
+        if (leadNode) kids.push(leadNode);
+        kids = kids.concat(buildFields(form, false));
+      }
       (form.under || []).forEach(function (p, i, all) {
         var node = lineMeterNode('is-tiny');
         if (all.length > 1) node.classList.add(i ? 'is-second' : 'is-first');
@@ -7011,8 +7098,13 @@
         var w = wide(s.el);
         if (w > natural || (s.main && !(flex >= 0 && spans[flex].main))) { flex = i; natural = w; }
       });
-      var all = wide(btn), want = Math.min(natural, 260), least = Math.min(want, size ? 72 : 110);
-      return { flex: flex, natural: natural, want: want, least: least, min: all - natural + least };
+      var all = wide(btn), want = Math.min(natural, 260), least = Math.min(want, size ? 72 : 110), min = all - natural + least;
+      if (btn.classList.contains('is-stacked') && flex >= 0 && least < natural) {
+        spans[flex].el.style.maxWidth = least + 'px';
+        min = wide(btn);
+        spans[flex].el.style.maxWidth = '';
+      }
+      return { flex: flex, natural: natural, want: want, least: least, min: min };
     }
 
     function lineDraw() {
@@ -7068,12 +7160,18 @@
       lineArm(now);
     }
 
-    function lineSayAll(frame, now, calm, barMid) {
-      var lookup = lineLookupFor(barMid);
+    function lineSayRow(row, now, calm, lookup) {
+      if (!row) return '';
       return LINE_FIELDS.reduce(function (out, k, at) {
-        var say = lineSay(frame[k], now, calm, lookup), near = lineHasMeter(frame[k]) || lineHasMeter(frame[LINE_FIELDS[at - 1]]);
+        var say = lineSay(row[k], now, calm, lookup), near = lineHasMeter(row[k]) || lineHasMeter(row[LINE_FIELDS[at - 1]]);
         return !say ? out : !out ? say : out + (calm && near ? ', ' : ' ') + say;
       }, '');
+    }
+
+    function lineSayAll(frame, now, calm, barMid) {
+      var lookup = lineLookupFor(barMid);
+      var top = lineSayRow(frame, now, calm, lookup), sub = lineSayRow(frame.sub, now, calm, lookup);
+      return !sub ? top : !top ? sub : top + (calm ? ', ' : ' \u00b7 ') + sub;
     }
 
     function lineButton(mid) {
@@ -7271,7 +7369,7 @@
         var rowLookup = lineLookupFor(view.it.message_id);
         LINE_FIELDS.forEach(function (k, at) {
           var span = row.children[at], text = lineSay(r[k], now, false, rowLookup);
-          span.hidden = !text && k !== 'text' && !(k === 'lead' && leads);
+          span.hidden = !text && !lineHasIcon(r[k]) && k !== 'text' && !(k === 'lead' && leads);
           lineRuns(span, r[k], '').forEach(function (run) { linePaint(run, now, rowLookup); });
           if (text || (r[k] && r[k].some(function (p) { return typeof p !== 'string'; }))) texts.push({ el: span, pieces: r[k] });
         });
@@ -7284,7 +7382,14 @@
       }
       // How old a line is matters only once it may be out of date, and never for a clock.
       var last = lineLast.get(card.mid), at = last && last.fresh ? last.at : view.it.updated_at * 1000;
-      var ticks = LINE_FIELDS.some(function (k) { return (view.frame[k] || []).some(function (p) { return p.clock || p.day || p.widget || (p.meter && p.meter.widget); }); });
+      var hasLive = function (row) {
+        return !!row && LINE_FIELDS.some(function (k) {
+          return (row[k] || []).some(function (p) {
+            return p.clock || p.day || p.widget || (p.meter && p.meter.widget) || (p.of && p.of.widget) || (p.mark && (p.mark.widget || p.mark.from));
+          });
+        });
+      };
+      var ticks = hasLive(view.frame) || hasLive(view.frame.sub);
       lineWrite(card.note, !ticks && now - at > 864e5 ? 'Updated ' + linePiece({ in: at }, now) : '');
       card.texts = texts;
       linePlaceCard();

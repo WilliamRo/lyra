@@ -299,7 +299,9 @@ class AtriumTriggerTests(_AtriumBase):
 # 3. Dario's icon_ref allowlist, keyword table, FNV-1a mod 11, immutability, sha256 rejection
 class AtriumIconAndTextTests(_AtriumBase):
   def test_icon_ref_catalog_keywords_fnv1a_and_text_validation(self):
-    self.assertEqual(len(atrium_mod.ATRIUM_GLYPHS), 24)
+    self.assertEqual(len(atrium_mod.ATRIUM_GLYPHS), 26)
+    self.assertIn('traffic', atrium_mod.ATRIUM_GLYPH_SET)
+    self.assertIn('server', atrium_mod.ATRIUM_GLYPH_SET)
     self.assertIn('spark', atrium_mod.ATRIUM_GLYPH_SET)
     self.assertEqual(len(atrium_mod.ATRIUM_PICKABLE_TONES), 11)
     self.assertEqual(len(atrium_mod.ATRIUM_TONES), 12)

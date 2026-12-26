@@ -164,10 +164,22 @@ def _is_meter(piece):
   return isinstance(piece, dict) and 'meter' in piece
 
 
+def _is_icon(piece):
+  return isinstance(piece, dict) and 'icon' in piece
+
+
+def _icon_piece(value, where):
+  """An inline monochrome glyph piece drawn beside text or a meter."""
+  _only(value, ('icon',), where)
+  return {'icon': _icon(value.get('icon'), where)}
+
+
 def _word(value, where):
-  """One dynamic piece: a time word, a meter or a live widget field."""
+  """One dynamic piece: a time word, a meter, an inline icon or a live widget field."""
   if _is_meter(value):
     return _meter(value, where)
+  if _is_icon(value):
+    return _icon_piece(value, where)
   if isinstance(value, dict) and ('widget' in value or 'field' in value):
     return _widget_piece(value, where)
   _only(value, _WORDS + ('zone',), where)
@@ -218,7 +230,7 @@ def _text(value, where):
 
 
 def _texts(value, where, out):
-  """Copy lead, text and end. Return True when any of them can be seen."""
+  """Copy lead, text and end. Return (seen, meters)."""
   seen, meters = False, 0
   for key in ('lead', 'text', 'end'):
     pieces = _text(value.get(key), f'{where}.{key}')
@@ -228,7 +240,17 @@ def _texts(value, where, out):
       meters += sum(map(_is_meter, pieces))
   if meters > BAR_MAX_METERS:
     _bad(f'{where}: up to {BAR_MAX_METERS} meters')
-  return seen
+  return seen, meters
+
+
+def _sub(value, where):
+  """Optional secondary row beneath a stacked header-bar frame or short form."""
+  _only(value, ('lead', 'text', 'end'), where)
+  out = {}
+  seen, meters = _texts(value, where, out)
+  if not seen:
+    _bad(f'{where}: nothing to show')
+  return out, meters
 
 
 def _icon(value, where):
@@ -250,19 +272,27 @@ def _progress(value, where):
   return int(n) if n in (0, 1) else n
 
 
-def _smaller(value, where, frame):
+def _smaller(value, where, frame, allow_sub=False):
   """The short or smallest form. A missing icon means the frame's own; null means none."""
-  _only(value, ('icon', 'lead', 'text', 'end'), where)
+  _only(value, ('icon', 'lead', 'text', 'end', 'sub') if allow_sub else ('icon', 'lead', 'text', 'end'), where)
   out = {}
   if 'icon' in value:
     out['icon'] = None if value['icon'] is None else _icon(value['icon'], where)
-  if not _texts(value, where, out) and 'progress' not in frame and not out.get('icon', frame.get('icon')):
+  seen, meters = _texts(value, where, out)
+  if allow_sub and value.get('sub') is not None:
+    if not seen:
+      _bad(f'{where}: nothing to show')
+    sub_out, sub_meters = _sub(value['sub'], f'{where}.sub')
+    if meters + sub_meters > BAR_MAX_METERS:
+      _bad(f'{where}: up to {BAR_MAX_METERS} meters')
+    out['sub'] = sub_out
+  if not seen and 'progress' not in frame and not out.get('icon', frame.get('icon')):
     _bad(f'{where}: nothing to show')
   return out
 
 
 def _frame(value, where):
-  _only(value, ('from', 'icon', 'tone', 'lead', 'text', 'end', 'progress', 'short', 'min'), where)
+  _only(value, ('from', 'icon', 'tone', 'lead', 'text', 'end', 'sub', 'progress', 'short', 'min'), where)
   out = {}
   if value.get('from') is not None:
     out['from'] = _time(value['from'], f'{where}.from')
@@ -273,20 +303,27 @@ def _frame(value, where):
       _bad(f'{where}: unknown tone')
     if value['tone'] != 'plain':
       out['tone'] = value['tone']
-  if not _texts(value, where, out):
+  seen, meters = _texts(value, where, out)
+  if not seen:
     _bad(f'{where}: nothing to show')
+  if value.get('sub') is not None:
+    sub_out, sub_meters = _sub(value['sub'], f'{where}.sub')
+    if meters + sub_meters > BAR_MAX_METERS:
+      _bad(f'{where}: up to {BAR_MAX_METERS} meters')
+    out['sub'] = sub_out
   if value.get('progress') is not None:
     out['progress'] = _progress(value['progress'], where)
   for key in ('short', 'min'):
     if value.get(key) is not None:
-      out[key] = _smaller(value[key], f'{where}.{key}', out)
+      out[key] = _smaller(value[key], f'{where}.{key}', out, allow_sub=(key == 'short'))
   return out
 
 
 def _row(value, where):
   _only(value, ('lead', 'text', 'end', 'till', 'open'), where)
   out = {}
-  if not _texts(value, where, out):
+  seen, _meters = _texts(value, where, out)
+  if not seen:
     _bad(f'{where}: nothing to show')
   if value.get('till') is not None:
     out['till'] = _time(value['till'], f'{where}.till')
@@ -327,7 +364,11 @@ def _doc_widget_ids(doc):
   for frame in doc.get('frames') or ():
     scan(frame)
     if isinstance(frame, dict):
-      scan(frame.get('short'))
+      scan(frame.get('sub'))
+      short = frame.get('short')
+      scan(short)
+      if isinstance(short, dict):
+        scan(short.get('sub'))
       scan(frame.get('min'))
   for row in doc.get('rows') or ():
     scan(row)

@@ -1284,7 +1284,7 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
   top: 0;
   bottom: 0;
   margin: auto 0;
-  height: 30px;
+  height: 40px;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -1319,7 +1319,10 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 .atrium-line-item + .atrium-line-item::before {
   content: "";
   position: absolute;
+  top: 0;
+  bottom: 0;
   left: -5px;
+  margin: auto 0;
   width: 1px;
   height: 14px;
   background: var(--line-strong);
@@ -1401,13 +1404,82 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 .atrium-meter.is-tiny .atrium-meter-track { border-radius: 1px; -webkit-mask: none; mask: none; }
 .atrium-meter.is-tiny .atrium-meter-mark { display: none; }
 /* A name sits close to its meter; a meter keeps clear of whatever comes after it. */
-.has-meter { display: inline-flex; align-items: center; min-width: 0; }
-.has-meter > span:not(.atrium-meter) { overflow: hidden; text-overflow: ellipsis; }
+.has-meter,
+.has-rich { display: inline-flex; align-items: center; min-width: 0; }
+.has-meter > span:not(.atrium-meter),
+.has-rich > span:not(.atrium-meter):not(.atrium-line-glyph) { overflow: hidden; text-overflow: ellipsis; }
 .has-meter > span + .atrium-meter { margin-left: 7px; }
 .has-meter > .atrium-meter + span { margin-left: 14px; }
+.atrium-line-glyph { display: inline-flex; flex: none; align-items: center; justify-content: center; color: var(--muted); }
+.has-rich > .atrium-line-glyph + span:not(.atrium-meter) { margin-left: 4px; }
+.has-rich > .atrium-line-glyph + .atrium-meter { margin-left: 5px; }
+.has-rich > span:not(.atrium-meter):not(.atrium-line-glyph) + .atrium-line-glyph { margin-left: 5px; }
+.has-rich > .atrium-meter + .atrium-line-glyph { margin-left: 10px; }
 .atrium-line-item > :is(.is-lead, .is-text) + .has-meter,
 .atrium-line-item > .has-meter:has(> .atrium-meter:last-child) + span { margin-left: 7px; }
 .atrium-line-item > .is-lead:not(.has-meter) + .has-meter:has(> .atrium-meter:first-child) { margin-left: 0; }
+/* Task #515: compact 2-line stacked header item (40 px tall inside the 56 px .topbar, matching .atrium-cell). */
+.atrium-line-item.is-stacked {
+  height: 40px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: stretch;
+  gap: 3px;
+  padding: 0 9px;
+  border-radius: 8px;
+  background: none;
+}
+.atrium-line-item.is-stacked:hover,
+.atrium-line-item.is-stacked[aria-expanded="true"] { background: var(--hover); }
+.atrium-line-item.is-stacked.has-ico {
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+}
+.atrium-line-stack {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: stretch;
+  gap: 3px;
+  min-width: 0;
+}
+.atrium-line-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 14px;
+}
+.atrium-line-top > :is(.is-lead, .is-text, .is-end):not(.is-time) { overflow: hidden; text-overflow: ellipsis; }
+.atrium-line-top > :is(.is-lead, .is-end) { color: var(--muted); }
+.atrium-line-top > .is-text { color: var(--text); font-weight: 500; }
+.atrium-line-item[data-tone="warn"] .atrium-line-top > .is-text { color: var(--warn); }
+.atrium-line-top .atrium-meter { --meter-w: 44px; height: 14px; gap: 5px; }
+.atrium-line-top .atrium-meter.is-small { --meter-w: 30px; }
+.atrium-line-top .atrium-meter-bar { top: 0; height: 6px; }
+.atrium-line-top .atrium-meter-track { border-radius: 3px; }
+.atrium-line-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  font-size: 11.5px;
+  line-height: 13px;
+  color: var(--muted);
+}
+.atrium-line-sub > :is(.is-lead, .is-text, .is-end):not(.is-time) { overflow: hidden; text-overflow: ellipsis; }
+.atrium-line-sub > .is-text { color: var(--text); }
+.atrium-line-sub .atrium-line-glyph svg { width: 12px; height: 12px; }
+.atrium-line-sub .atrium-meter { --meter-w: 56px; height: 13px; gap: 5px; }
+.atrium-line-sub .atrium-meter.is-small { --meter-w: 34px; }
+.atrium-line-sub .atrium-meter-bar { top: 0; height: 6px; }
+.atrium-line-sub .atrium-meter-track { border-radius: 3px; }
+.atrium-line-sub .atrium-meter.has-mark .atrium-meter-mark { top: -2px; bottom: -2px; }
+.atrium-line-sub .atrium-meter-num { text-align: right; }
+.atrium-line-sub .has-meter > span:not(.atrium-line-glyph) + .atrium-meter { margin-left: 5px; }
+.atrium-line-sub .has-meter > .atrium-meter + span:not(.atrium-line-glyph) { margin-left: 10px; }
 @media (prefers-reduced-motion: reduce) { .atrium-meter-fill { transition: none; } }
 .atrium-pop.is-line {
   width: 332px;

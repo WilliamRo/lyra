@@ -48,7 +48,7 @@ ATRIUM_ICON_ALLOWED_MIMES = frozenset({'image/png', 'image/jpeg', 'image/webp'})
 ATRIUM_ICON_WEBP_QUALITIES = (90, 82, 74, 65, 55, 45, 35)
 _PIL_MIN_VERSION = (10, 0, 1)
 
-# Dario's v1 catalog: 23 domain glyphs + spark fallback (24 total).
+# Monochrome glyph catalog: 25 domain glyphs + spark fallback (26 total).
 ATRIUM_GLYPHS = (
   'cards', 'dice', 'board', 'trophy',
   'note', 'radio', 'camera',
@@ -56,6 +56,7 @@ ATRIUM_GLYPHS = (
   'checklist', 'calendar', 'timer', 'chat',
   'doc', 'book', 'map', 'globe',
   'flask', 'code', 'term', 'palette',
+  'traffic', 'server',
   'spark',
 )
 ATRIUM_GLYPH_SET = frozenset(ATRIUM_GLYPHS)
