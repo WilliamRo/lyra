@@ -358,13 +358,14 @@ class StopExitHostAndCliTests(Isolated, unittest.TestCase):
     def test_host_stop_during_probation_rollback_drain_forces_cleanly_and_exits_nonzero(self):
         from legatuslib import auto_upgrade
 
-        modes = ["control"]
+        modes = ["control", "control_before_tick_returns"]
         if os.name == "posix":
             modes.append("sigterm")
         for mode in modes:
             with self.subTest(mode=mode):
                 async def exercise():
                     rollback_draining = asyncio.Event()
+                    release_tick = asyncio.Event()
                     interrupted = asyncio.Event()
                     interrupt_reasons = []
                     force_due_after_interrupt = []
@@ -390,15 +391,19 @@ class StopExitHostAndCliTests(Isolated, unittest.TestCase):
                         async def trigger_rollback(self_coord):
                             self_coord.rollback_exit_requested = True
                             self_coord.stop_event.set()
+                            if mode == "control_before_tick_returns":
+                                # Exercise the window where stop_event is set while deadline is still None.
+                                await asyncio.wait_for(release_tick.wait(), timeout=5.0)
 
                         with patch.object(Session, "run", draining_session), \
                                 patch.object(Session, "interrupt", fake_interrupt), \
                                 patch.object(auto_upgrade.AutoUpgradeCoordinator, "tick", trigger_rollback):
                             runner = asyncio.create_task(host.run(self.state, {self.handle: self.row}))
                             await asyncio.wait_for(rollback_draining.wait(), timeout=5.0)
-                            if mode == "control":
+                            if mode in ("control", "control_before_tick_returns"):
                                 reply = await asyncio.to_thread(host.request, self.state, "stop")
                                 self.assertTrue(reply["ok"])
+                                release_tick.set()
                             else:
                                 os.kill(os.getpid(), signal.SIGTERM)
                             ok = await asyncio.wait_for(runner, timeout=5.0)
@@ -407,9 +412,102 @@ class StopExitHostAndCliTests(Isolated, unittest.TestCase):
                         self.assertEqual(force_due_after_interrupt, [True])
                         return ok
                     finally:
+                        release_tick.set()
                         loop.set_exception_handler(prev_handler)
 
                 self.assertFalse(asyncio.run(exercise()))
+
+    def test_host_probation_rollback_drain_interrupts_hung_turn_after_drain_seconds_and_exits_nonzero(self):
+        from legatuslib import auto_upgrade
+
+        short_row = {**self.row, "drain_seconds": 0.15}
+        for trigger_via in ("tick", "on_serving"):
+            with self.subTest(trigger_via=trigger_via):
+                async def exercise():
+                    interrupted = asyncio.Event()
+                    interrupt_reasons = []
+                    force_due_timeline = []
+
+                    async def hung_turn_session(sess, once=False):
+                        await sess.stop.wait()
+                        force_due_timeline.append(sess.force_due())
+                        await asyncio.wait_for(interrupted.wait(), timeout=5.0)
+                        force_due_timeline.append(sess.force_due())
+                        return True
+
+                    async def fake_interrupt(sess, reason="interrupt"):
+                        interrupt_reasons.append(reason)
+                        interrupted.set()
+                        return True
+
+                    async def tick_rollback(self_coord):
+                        self_coord.rollback_exit_requested = True
+                        self_coord.stop_event.set()
+
+                    def on_serving_rollback(self_coord, serving):
+                        self_coord.rollback_exit_requested = True
+                        self_coord.stop_event.set()
+
+                    patches = [
+                        patch.object(Session, "run", hung_turn_session),
+                        patch.object(Session, "interrupt", fake_interrupt),
+                    ]
+                    if trigger_via == "tick":
+                        patches.append(patch.object(auto_upgrade.AutoUpgradeCoordinator, "tick", tick_rollback))
+                    else:
+                        patches.append(patch.object(auto_upgrade.AutoUpgradeCoordinator, "on_serving", on_serving_rollback))
+
+                    t0 = time.monotonic()
+                    with patches[0], patches[1], patches[2]:
+                        ok = await asyncio.wait_for(host.run(self.state, {self.handle: short_row}), timeout=5.0)
+                    elapsed = time.monotonic() - t0
+                    self.assertGreaterEqual(elapsed, 0.1)
+                    self.assertLess(elapsed, 2.0)
+                    self.assertEqual(interrupt_reasons, ["shutdown"])
+                    self.assertEqual(force_due_timeline, [False, True])
+                    return ok
+
+                self.assertFalse(asyncio.run(exercise()))
+
+    def test_host_probation_rollback_drain_allows_quick_turn_to_finish_before_exiting_nonzero(self):
+        from legatuslib import auto_upgrade
+
+        grace_row = {**self.row, "drain_seconds": 5}
+
+        async def exercise():
+            interrupt_reasons = []
+            force_due_on_finish = []
+            finished_cleanly = False
+
+            async def quick_turn_session(sess, once=False):
+                nonlocal finished_cleanly
+                await sess.stop.wait()
+                await asyncio.sleep(0.05)
+                force_due_on_finish.append(sess.force_due())
+                finished_cleanly = True
+                return True
+
+            async def fake_interrupt(sess, reason="interrupt"):
+                interrupt_reasons.append(reason)
+                return True
+
+            async def tick_rollback(self_coord):
+                self_coord.rollback_exit_requested = True
+                self_coord.stop_event.set()
+
+            t0 = time.monotonic()
+            with patch.object(Session, "run", quick_turn_session), \
+                    patch.object(Session, "interrupt", fake_interrupt), \
+                    patch.object(auto_upgrade.AutoUpgradeCoordinator, "tick", tick_rollback):
+                ok = await asyncio.wait_for(host.run(self.state, {self.handle: grace_row}), timeout=5.0)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(finished_cleanly)
+            self.assertEqual(interrupt_reasons, [])
+            self.assertEqual(force_due_on_finish, [False])
+            self.assertLess(elapsed, 2.0)
+            return ok
+
+        self.assertFalse(asyncio.run(exercise()))
 
     def test_cli_legatus_stop_and_sigterm_exit_zero_during_failing_checkin_and_bad_config_exits_nonzero(self):
         # Bad config must still exit nonzero.

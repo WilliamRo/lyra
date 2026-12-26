@@ -149,19 +149,20 @@ async def run(root, configs, once=False, selection=None, *, service_managed=Fals
             )
 
         def force():
-            nonlocal forcing, deadline
+            nonlocal forcing, deadline, timer
             if not forcing:
                 now = time.monotonic()
                 deadline = now if deadline is None else min(deadline, now)
                 forcing = True
+                if timer is not None:
+                    timer.cancel()
+                    timer = None
                 for worker in sessions.values():
                     cleanup.add(loop.create_task(worker.interrupt("shutdown")))
 
-        def request_stop():
-            nonlocal deadline, timer, stop_requested
-            stop_requested = True
-            if stop.is_set():
-                force()
+        def start_drain():
+            nonlocal deadline, timer
+            if deadline is not None or forcing:
                 return
             deadline = time.monotonic() + seconds
             stop.set()
@@ -169,6 +170,14 @@ async def run(root, configs, once=False, selection=None, *, service_managed=Fals
             for worker in sessions.values():
                 worker.save(phase="draining")
                 cleanup.add(loop.create_task(worker.announce_draining()))
+
+        def request_stop():
+            nonlocal stop_requested
+            stop_requested = True
+            if stop.is_set():
+                force()
+                return
+            start_drain()
         token = secrets.token_urlsafe(32) if os.name == "nt" else ""
         path = root / ("control.json" if os.name == "nt" else "control.sock")
         clients = set()
@@ -251,6 +260,8 @@ async def run(root, configs, once=False, selection=None, *, service_managed=Fals
             from .release import announce_serving
             serving = announce_serving(root, selection, watchdog_cancel=watchdog_cancel)
             coordinator.on_serving(serving)
+            if coordinator.rollback_exit_requested:
+                start_drain()
             tasks = [asyncio.create_task(session.run(once)) for session in sessions.values()]
             async def monitor_canaries():
                 from . import canary
@@ -269,6 +280,9 @@ async def run(root, configs, once=False, selection=None, *, service_managed=Fals
                             await coordinator.tick()
                         except Exception as exc:
                             print(f"auto-upgrade: local tick error ({type(exc).__name__})")
+                        if coordinator.rollback_exit_requested:
+                            start_drain()
+                            break
                         await asyncio.sleep(1)
                 cleanup.add(asyncio.create_task(monitor_auto_upgrade()))
             results = await asyncio.gather(*tasks, return_exceptions=True)
