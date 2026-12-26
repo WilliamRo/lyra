@@ -4828,7 +4828,8 @@ class StageFiveCAvatarTests(ServerCase):
       h = client.last_headers
       self.assertEqual(h['Content-Type'], 'image/png')
       self.assertEqual(h['X-Content-Type-Options'], 'nosniff')
-      self.assertEqual(h['Cache-Control'], 'private, max-age=31536000, immutable')
+      self.assertEqual(h['Cache-Control'], 'private, max-age=31536000, immutable' if client is o else 'private, no-store')
+      self.assertEqual(h['Vary'], 'Cookie' if client is o else 'Cookie, Authorization')
       self.assertIn("img-src 'self';", h['Content-Security-Policy'])
     anon = Client(self.base, origin=None)
     self.assertEqual(anon.call('GET', url)[0], 401)

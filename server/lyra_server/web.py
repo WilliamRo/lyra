@@ -241,6 +241,27 @@ def etag_matches(header, etag):
   target = etag[2:] if etag.startswith('W/') else etag
   return any((t[2:] if t.startswith('W/') else t) == target for t in tags)
 
+
+def _has_authorization(h):
+  """True when the request carries any Authorization header (alone or alongside Cookie)."""
+  headers = h.headers
+  if hasattr(headers, 'get_all'):
+    return bool(headers.get_all('Authorization'))
+  return any(k.lower() == 'authorization' for k in headers)
+
+
+def _auth_cache(h, cache):
+  """Return (Cache-Control, Vary) for authenticated cacheable routes (Task #521).
+
+  Chrome 160 ignores cached responses carrying `Vary: Authorization`, defeating browser
+  HTTP cache reuse. Cookie-only requests emit `Vary: Cookie` with the route's cache policy;
+  any request carrying an `Authorization` header (alone or alongside a cookie) is never
+  cacheable (`private, no-store`) and varies on both headers.
+  """
+  if _has_authorization(h):
+    return 'private, no-store', 'Cookie, Authorization'
+  return cache, 'Cookie'
+
 ROUTES = []
 
 
@@ -949,7 +970,8 @@ def h_avatar(ctx, name):
   #    Uploads are content-hashed, so their URL never changes meaning; operator-placed names may.
   cache = ('private, max-age=31536000, immutable' if AVATAR_HASHED_RE.fullmatch(name)
            else 'private, max-age=86400')
-  ctx.h._headers(200, mime, len(raw), cache='private, no-store' if ctx.is_guest else cache)
+  cache, vary = _auth_cache(ctx.h, 'private, no-store' if ctx.is_guest else cache)
+  ctx.h._headers(200, mime, len(raw), extra={'Vary': vary}, cache=cache)
   ctx.h.wfile.write(raw)
 
 
@@ -1875,13 +1897,13 @@ def _recheck_download(ctx, row, scope):
 def _send_large_file(ctx, row, name, scope):
   """Stream a large file, or the one range a player asks for (Task #465). No bytes are read under a database lock."""
   size, h = row['size_bytes'], ctx.h
-  owner = ctx.principal['kind'] == 'owner'
+  owner_cache = ctx.principal['kind'] == 'owner' and not _has_authorization(h)
   opens = row['mime_type'] in OPENABLE_TYPES
   etag = f'"{row["sha256"]}"'
+  cache, vary = _auth_cache(h, 'private, no-cache' if owner_cache else 'private, no-store')
   extra = {'Content-Disposition': f"{'inline' if opens else 'attachment'}; filename*=UTF-8''" + quote(name, safe=''),
-           'Vary': 'Cookie, Authorization', 'Accept-Ranges': 'bytes', 'ETag': etag, 'X-Accel-Buffering': 'no'}
-  cache = 'private, no-cache' if owner else 'private, no-store'
-  if owner and etag_matches(h.headers.get('If-None-Match'), etag):
+           'Vary': vary, 'Accept-Ranges': 'bytes', 'ETag': etag, 'X-Accel-Buffering': 'no'}
+  if owner_cache and etag_matches(h.headers.get('If-None-Match'), etag):
     if not (ctx.app.settings.attachments_path / row['storage_relpath']).is_file():
       ctx.app.check_external_availability(row, pid=ctx.principal['id'])
     h._headers(304, row['mime_type'], None, extra, cache=cache)
@@ -1944,7 +1966,7 @@ def _send_image(ctx, aid):
   metadata_only = q.get('metadata') == '1'
   want_thumb = q.get('thumb') == '1' and not metadata_only
   want_view = q.get('view') == '1' and not metadata_only and not want_thumb
-  owner_cache = ctx.principal['kind'] == 'owner'
+  owner_cache = ctx.principal['kind'] == 'owner' and not _has_authorization(ctx.h)
   inm = ctx.h.headers.get('If-None-Match') if owner_cache else None
   agent = ctx.principal['kind'] == 'agent'
   scope = None
@@ -1999,7 +2021,8 @@ def _send_image(ctx, aid):
     cache = 'private, max-age=31536000, immutable'
   else:
     cache = 'private, max-age=3600'
-  extra = {'Content-Disposition': disposition, 'Vary': 'Cookie, Authorization'}
+  cache, vary = _auth_cache(ctx.h, cache)
+  extra = {'Content-Disposition': disposition, 'Vary': vary}
   if owner_cache:
     digest = row['sha256'] or ''
     if _SHA256_RE.fullmatch(digest):
@@ -2136,7 +2159,7 @@ def h_widget_media_get(ctx, mid, aid):
   if want_thumb and want_view:
     raise ApiError(422, 'bad_query', 'thumb and view cannot be combined')
   variant = 'thumb' if want_thumb else ('view' if want_view else 'orig')
-  owner_cache = ctx.principal['kind'] == 'owner'
+  owner_cache = ctx.principal['kind'] == 'owner' and not _has_authorization(ctx.h)
   inm = ctx.h.headers.get('If-None-Match') if owner_cache else None
   agent = ctx.principal['kind'] == 'agent'
   if agent:
@@ -2167,8 +2190,8 @@ def h_widget_media_get(ctx, mid, aid):
     etag_variant = 'view-webp' if is_webp else 'view-fallback'
   else:
     etag_variant = 'orig'
-  cache = 'private, no-cache' if owner_cache else 'private, no-store'
-  extra = {'Content-Disposition': disposition, 'Vary': 'Cookie, Authorization'}
+  cache, vary = _auth_cache(ctx.h, 'private, no-cache' if owner_cache else 'private, no-store')
+  extra = {'Content-Disposition': disposition, 'Vary': vary}
   if owner_cache:
     digest = row['sha256'] or ''
     if _SHA256_RE.fullmatch(digest):
@@ -2601,11 +2624,11 @@ def h_atrium_bar_runway(ctx, mid):
     raise ApiError(422, 'bad_atrium_bar', 'only the v query parameter is allowed')
   pack, sha = ctx.app.atrium_bar_runway(ctx.principal, int(mid))
   raw = pack.encode('utf-8')
-  # Only the cookie decides here, a token is refused before this. Chrome 160 never uses an answer again that varies by Authorization.
+  cache, vary = _auth_cache(ctx.h, 'private, max-age=31536000, immutable' if q.get('v') == sha else 'private, no-store')
   ctx.h._headers(
     200, 'application/json; charset=utf-8', len(raw),
-    extra={'Vary': 'Cookie'},
-    cache='private, max-age=31536000, immutable' if q.get('v') == sha else 'private, no-store',
+    extra={'Vary': vary},
+    cache=cache,
     csp="default-src 'none'",
   )
   ctx.h.wfile.write(raw)
@@ -2648,10 +2671,11 @@ def h_atrium_icon_get(ctx, raw_sha):
   if ctx.is_guest:
     raise ApiError(404, 'no_atrium_icon', 'icon not found')
   mime, raw = ctx.app.atrium_icon_read(ctx.principal, unquote(raw_sha))
+  cache, vary = _auth_cache(ctx.h, 'private, max-age=31536000, immutable')
   ctx.h._headers(
     200, mime, len(raw),
-    extra={'Vary': 'Cookie, Authorization'},
-    cache='private, max-age=31536000, immutable',
+    extra={'Vary': vary},
+    cache=cache,
     csp="default-src 'none'",
   )
   ctx.h.wfile.write(raw)
@@ -3423,14 +3447,15 @@ class Handler(BaseHTTPRequestHandler):
       volatile = {'uptime_sec', 'db_bytes', 'total_bytes', 'free_bytes', 'used_pct', 'host_disk'}
       stable['server_storage'] = {k: v for k, v in stable['server_storage'].items() if k not in volatile}
     etag = 'W/"' + hashlib.sha256(json_bytes(stable, sort_keys=True)).hexdigest() + '"'
-    extra = {'ETag': etag, 'Vary': 'Cookie, Authorization'}
+    cache, vary = _auth_cache(self, 'private, no-cache')
+    extra = {'ETag': etag, 'Vary': vary}
     if cookie:
       extra['Set-Cookie'] = cookie
     if etag_matches(self.headers.get('If-None-Match'), etag):
-      self._headers(304, 'application/json; charset=utf-8', None, extra, cache='private, no-cache')
+      self._headers(304, 'application/json; charset=utf-8', None, extra, cache=cache)
       return
     data = json_bytes(obj)
-    self._headers(200, 'application/json; charset=utf-8', len(data), extra, cache='private, no-cache')
+    self._headers(200, 'application/json; charset=utf-8', len(data), extra, cache=cache)
     self.wfile.write(data)
 
   def _static(self, name, head_only=False, root=None):
@@ -3806,8 +3831,8 @@ class Handler(BaseHTTPRequestHandler):
             self._revalidated_json(out, ctx.cookie_out)
           elif fn in (h_widget_bundle, h_image):
             immutable = fn is h_widget_bundle and ctx.principal['kind'] == 'owner' and 'sha256' in ctx.query()
-            cache = 'private, max-age=3600, immutable' if immutable else 'private, no-store'
-            self._json(ctx.response_status, out, ctx.cookie_out, {'Vary': 'Cookie, Authorization'}, cache=cache)
+            cache, vary = _auth_cache(self, 'private, max-age=3600, immutable' if immutable else 'private, no-store')
+            self._json(ctx.response_status, out, ctx.cookie_out, {'Vary': vary}, cache=cache)
           elif fn in (h_upload_start, h_upload_state, h_upload_part, h_attachment_remove,
                         h_widget_state, h_widget_public, h_widget_chat_list, h_widget_audit, h_widget_collaborators_get,
                         h_widget_media_list, h_widget_code, h_widget_rename, h_widget_lease_acquire,

@@ -122,7 +122,7 @@ class ReadScopeTests(ServerCase):
         status, raw = viewer.call('GET', '/api/v1/' + path + variant, headers=headers)
         self.assertEqual(status, 200)
         self.assertEqual(viewer.last_headers['Cache-Control'], 'private, no-store')
-        self.assertEqual(viewer.last_headers['Vary'], 'Cookie, Authorization')
+        self.assertEqual(viewer.last_headers['Vary'], 'Cookie, Authorization' if viewer is actor else 'Cookie')
         self.assertIsNone(viewer.last_headers.get('ETag'))
         if not variant:
           self.assertEqual(raw, dm.TINY_PNG)

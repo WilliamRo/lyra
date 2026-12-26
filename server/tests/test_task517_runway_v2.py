@@ -187,6 +187,10 @@ class V2TransportTests(t461._BarBase):
     for query in ('', '?v=', '?v=' + 'a' * 64, '?v=' + sha.upper()):                          # asked for another one: this is what there is now, and it is not kept
       body, head = self.fetch(mid, query)
       self.assertEqual((body, head['Cache-Control']), (pack, 'private, no-store'), query)
+    for beside in ('', 'Basic abc', 'bearer abc'):                                             # the cookie still counts, but with such a header beside it nothing is kept
+      status, body = self.o.call('GET', f'/api/v1/atrium/bar/{mid}/runway?v={sha}', None, {'Authorization': beside})
+      head = self.o.last_headers
+      self.assertEqual((status, body, head['Cache-Control'], head['Vary']), (200, pack, 'private, no-store', 'Cookie, Authorization'), beside)
     self.fetch(mid, '?w=1', code=422)
 
   def test_only_the_owner_reads_it(self):

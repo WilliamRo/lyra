@@ -120,6 +120,7 @@ class StandInWebDav:
         pass
 
       def _record(self, method, path, status, *, has_auth=False, auth_ok=False):
+        # Always called before the answer goes out: a test that has its answer looks for the note at once.
         with dav.lock:
           dav.requests.append({
             'method': method,
@@ -164,13 +165,13 @@ class StandInWebDav:
             if len(dav._bad_auth_times) >= dav.lockout_limit:
               ra = {'Retry-After': str(dav.retry_after)} if dav.retry_after is not None else {}
               self._drain_body()
-              self._send_simple(429, b'locked', ra)
               self._record(method, path, 429, has_auth=has_auth, auth_ok=False)
+              self._send_simple(429, b'locked', ra)
               return False
           if dav.digest_only:
             self._drain_body()
-            self._send_simple(401, b'digest', {'WWW-Authenticate': 'Digest realm="lyra", nonce="abc"'})
             self._record(method, path, 401, has_auth=has_auth, auth_ok=False)
+            self._send_simple(401, b'digest', {'WWW-Authenticate': 'Digest realm="lyra", nonce="abc"'})
             return False
           expected = 'Basic ' + base64.b64encode(f'{dav.username}:{dav.password}'.encode('utf-8')).decode('ascii')
           ok = (raw == expected)
@@ -178,8 +179,8 @@ class StandInWebDav:
             if dav.openlist_lockout:
               dav._bad_auth_times.append(now)
             self._drain_body()
-            self._send_simple(401, b'unauthorized', {'WWW-Authenticate': 'Basic realm="lyra"'})
             self._record(method, path, 401, has_auth=has_auth, auth_ok=False)
+            self._send_simple(401, b'unauthorized', {'WWW-Authenticate': 'Basic realm="lyra"'})
             return False
         return True
 
@@ -196,8 +197,8 @@ class StandInWebDav:
           return None
         if method in dav.redirect_methods:
           self._drain_body()
-          self._send_simple(302, b'', {'Location': dav.redirect_location})
           self._record(method, path, 302, has_auth=bool(self.headers.get('Authorization')), auth_ok=False)
+          self._send_simple(302, b'', {'Location': dav.redirect_location})
           return None
         if not self._check_auth(method, path):
           return None
@@ -217,8 +218,8 @@ class StandInWebDav:
             hdrs['Retry-After'] = str(dav.retry_after)
           if forced == 401:
             hdrs.setdefault('WWW-Authenticate', 'Basic realm="lyra"')
-          self._send_simple(forced, b'', hdrs)
           self._record(method, path, forced, has_auth=True, auth_ok=(forced != 401))
+          self._send_simple(forced, b'', hdrs)
           return None
         return path
 
@@ -232,16 +233,16 @@ class StandInWebDav:
             dav.unmounted_writes.append(('MKCOL', path))
         target = self._resolve_fs(path)
         if target.exists():
-          self._send_simple(405)
           self._record('MKCOL', path, 405, has_auth=True, auth_ok=True)
+          self._send_simple(405)
           return
         if not target.parent.exists():
-          self._send_simple(409)
           self._record('MKCOL', path, 409, has_auth=True, auth_ok=True)
+          self._send_simple(409)
           return
         target.mkdir(parents=False, exist_ok=True)
-        self._send_simple(201)
         self._record('MKCOL', path, 201, has_auth=True, auth_ok=True)
+        self._send_simple(201)
 
       def do_PUT(self):
         path = self._precheck('PUT')
@@ -254,8 +255,8 @@ class StandInWebDav:
         target = self._resolve_fs(path)
         if not target.parent.exists():
           self._drain_body()
-          self._send_simple(409)
           self._record('PUT', path, 409, has_auth=True, auth_ok=True)
+          self._send_simple(409)
           return
         cut = dav.cut_off('PUT', path) if callable(dav.cut_off) else None
         tmp = target.with_name(f'.put-{threading.get_ident()}.tmp')
@@ -278,8 +279,8 @@ class StandInWebDav:
           existed = target.exists()
           os.replace(tmp, target)
           st = 204 if existed else 201
-          self._send_simple(st)
           self._record('PUT', path, st, has_auth=True, auth_ok=True)
+          self._send_simple(st)
         finally:
           if tmp.exists():
             tmp.unlink(missing_ok=True)
@@ -294,15 +295,15 @@ class StandInWebDav:
             dav.unmounted_writes.append(('DELETE', path))
         target = self._resolve_fs(path)
         if not target.exists():
-          self._send_simple(404)
           self._record('DELETE', path, 404, has_auth=True, auth_ok=True)
+          self._send_simple(404)
           return
         if target.is_dir():
           shutil.rmtree(target)
         else:
           target.unlink()
-        self._send_simple(204)
         self._record('DELETE', path, 204, has_auth=True, auth_ok=True)
+        self._send_simple(204)
 
       def do_GET(self):
         path = self._precheck('GET')
@@ -310,8 +311,8 @@ class StandInWebDav:
           return
         target = self._resolve_fs(path)
         if not target.is_file():
-          self._send_simple(404)
           self._record('GET', path, 404, has_auth=True, auth_ok=True)
+          self._send_simple(404)
           return
         data = target.read_bytes()
         total = len(data)
@@ -322,14 +323,14 @@ class StandInWebDav:
         if rng and not dav.status_200_on_range:
           m = _RANGE_RE.fullmatch(rng.strip())
           if not m:
-            self._send_simple(416, b'', {'Content-Range': f'bytes */{total}'})
             self._record('GET', path, 416, has_auth=True, auth_ok=True)
+            self._send_simple(416, b'', {'Content-Range': f'bytes */{total}'})
             return
           start = int(m.group(1))
           end = int(m.group(2)) if m.group(2) else total - 1
           if start >= total or end < start:
-            self._send_simple(416, b'', {'Content-Range': f'bytes */{total}'})
             self._record('GET', path, 416, has_auth=True, auth_ok=True)
+            self._send_simple(416, b'', {'Content-Range': f'bytes */{total}'})
             return
           end = min(end, total - 1)
           out = data[start:end + 1]
@@ -350,6 +351,7 @@ class StandInWebDav:
           hdrs['Content-Encoding'] = dav.content_encoding
         hdrs['Content-Length'] = str(len(out))
         hdrs.update(dav.extra_headers)
+        self._record('GET', path, status, has_auth=True, auth_ok=True)
         self.send_response(status)
         for k, v in hdrs.items():
           self.send_header(k, v)
@@ -374,7 +376,6 @@ class StandInWebDav:
               time.sleep(dav.slow_chunk_delay)
         except OSError:
           pass
-        self._record('GET', path, status, has_auth=True, auth_ok=True)
 
     self._httpd = _DualServer((host, 0), Handler)
     self._httpd.dav = self

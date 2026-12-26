@@ -622,8 +622,11 @@ class WidgetTests(_GuestFederationBase):
       self.assertEqual(self.api(viewer, 'GET', url + '?sha256=' + digest)['html'], new_html)
       expected = 'private, max-age=3600, immutable' if viewer is self.o else 'private, no-store'
       self.assertEqual(viewer.last_headers['Cache-Control'], expected)
-      self.assertIn('Cookie', viewer.last_headers['Vary'])
-      self.assertIn('Authorization', viewer.last_headers['Vary'])
+      if viewer in (self.o, guest):
+        self.assertEqual(viewer.last_headers['Vary'], 'Cookie')
+      else:
+        self.assertIn('Cookie', viewer.last_headers['Vary'])
+        self.assertIn('Authorization', viewer.last_headers['Vary'])
     for stamp in ('', 'Z' * 64, digest + '&sha256=' + original):
       self.api(self.ctrl, 'GET', url + '?sha256=' + stamp, expected=422)
     meta = self.api(self.ctrl, 'PATCH', self.path, dict(expected_rev=2, summary='Update'))

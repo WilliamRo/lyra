@@ -189,19 +189,21 @@ class Task391UploadAndServingTests(_IconBase):
     self.assertEqual(hdrs.get('X-Content-Type-Options'), 'nosniff')
     self.assertEqual(hdrs.get('Cache-Control'), 'private, max-age=31536000, immutable')
     self.assertEqual(hdrs.get('Content-Security-Policy'), "default-src 'none'")
-    self.assertIn('Authorization', hdrs.get('Vary', ''))
+    self.assertEqual(hdrs.get('Vary'), 'Cookie')
     self.assertEqual(hashlib.sha256(body).hexdigest(), sha)
 
     # Uppercase / traversal / unknown hex -> 404.
     for bad in (sha.upper(), 'deadbeef', '..%2F..%2Fetc%2Fpasswd', 'z' * 64):
       self.assertEqual(o.call('GET', f'/api/v1/atrium/icons/{bad}')[0], 404, bad)
 
-    # Guests get 404; plain agent gets 403; Senator & Consul get 200.
+    # Guests get 404; plain agent gets 403; Senator & Consul get 200 (Authorization -> private, no-store).
     plain = self.agent(o, 'ic_plain')
     guest = _signup_grants(self, o, 'ic_guest', can_message_agents=False, project_grants=[])
     self.assertEqual(guest.call('GET', f'/api/v1/atrium/icons/{sha}')[0], 404)
     self.assertEqual(plain.call('GET', f'/api/v1/atrium/icons/{sha}')[0], 403)
     self.assertEqual(sen1.call('GET', f'/api/v1/atrium/icons/{sha}')[0], 200)
+    self.assertEqual(sen1.last_headers.get('Cache-Control'), 'private, no-store')
+    self.assertEqual(sen1.last_headers.get('Vary'), 'Cookie, Authorization')
     self.assertEqual(con.call('GET', f'/api/v1/atrium/icons/{sha}')[0], 200)
 
     # Senator per-curator rate limit: 10/hr charged BEFORE decode (even on duplicate hits).
