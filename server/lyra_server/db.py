@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 72
+SCHEMA_VERSION = 73
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -966,6 +966,9 @@ COMMIT;""")
       if v < 72:
         self._migrate_v72()
         v = 72
+      if v < 73:
+        self._migrate_v73()
+        v = 73
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1160,6 +1163,26 @@ COMMIT;""")
     ]
     try:
       self.conn.executescript(''.join(steps))
+    except Exception:
+      if self.conn.in_transaction:
+        self.conn.rollback()
+      raise
+
+  def _migrate_v73(self):
+    """Install empty schedules. Older upgrades may already have the current wakeup columns."""
+    ddl = _schema_sql().split('-- Recurring wakeups v73 begin', 1)[1].split('-- Recurring wakeups v73 end', 1)[0]
+    columns = {r[1] for r in self.conn.execute('PRAGMA table_info(agent_wakeups)')}
+    steps = ['BEGIN IMMEDIATE;']
+    if 'schedule_id' not in columns:
+      steps.append('ALTER TABLE agent_wakeups ADD COLUMN schedule_id INTEGER '
+                   'REFERENCES agent_wakeup_schedules(id) ON DELETE SET NULL;')
+    if 'scheduled_for' not in columns:
+      steps.append('ALTER TABLE agent_wakeups ADD COLUMN scheduled_for REAL;')
+    # Install the same outcome trigger as a fresh database even on partial upgrades.
+    steps.append('DROP TRIGGER IF EXISTS agent_wakeup_schedule_outcome;')
+    try:
+      self.conn.executescript(''.join(steps) + ddl +
+                              "PRAGMA user_version=73; UPDATE meta SET value='73' WHERE key='schema_version'; COMMIT;")
     except Exception:
       if self.conn.in_transaction:
         self.conn.rollback()

@@ -1224,6 +1224,36 @@ def h_watchdog_dismiss(ctx, tid):
   return ctx.app.watchdog_dismiss(ctx.principal, ctx.is_admin, int(tid))
 
 
+@route('POST', r'/api/v1/wakeup-schedules', EITHER)
+def h_schedule_set(ctx):
+  result = ctx.app.wakeup_schedule_set(ctx.principal, ctx.body(object_status=422))
+  ctx.response_status = 201 if result['created'] else 200
+  return result
+
+
+@route('GET', r'/api/v1/wakeup-schedules', EITHER)
+def h_schedule_list(ctx):
+  q = ctx.query()
+  try:
+    cid = int(q['conversation_id']) if 'conversation_id' in q else None
+  except ValueError:
+    raise ApiError(422, 'bad_wakeup', 'conversation_id must be an integer') from None
+  return ctx.app.wakeup_schedule_list(ctx.principal, status=q.get('status'), conversation_id=cid)
+
+
+@route('GET', r'/api/v1/wakeup-schedules/(\d{1,19})/runs', EITHER)
+def h_schedule_runs(ctx, sid):
+  return ctx.app.wakeup_schedule_runs(ctx.principal, int(sid))
+
+
+@route('POST', r'/api/v1/wakeup-schedules/(\d{1,19})/(pause|resume|cancel)', EITHER)
+def h_schedule_control(ctx, sid, action):
+  body = ctx.body(object_status=422)
+  if set(body) - {'reason'}:
+    raise ApiError(422, 'bad_wakeup', 'only reason is supported')
+  return ctx.app.wakeup_schedule_control(ctx.principal, int(sid), action, body.get('reason'))
+
+
 @route('POST', r'/api/v1/wakeups', EITHER)
 def h_wakeup_set(ctx):
   out = ctx.app.wakeup_set(ctx.principal, ctx.body(object_status=422))
@@ -3876,6 +3906,7 @@ class Handler(BaseHTTPRequestHandler):
                         h_records_list, h_record_create, h_records_search, h_records_export, h_record_get, h_record_edit,
                         h_record_remove, h_record_moderate, h_record_react, h_record_read,
                         h_idle_policy, h_idle_policy_put,
+                        h_schedule_set, h_schedule_list, h_schedule_runs, h_schedule_control,
                         h_wakeup_set, h_wakeup_list, h_wakeup_cancel):
             self._json(ctx.response_status, out, ctx.cookie_out, cache='private, no-store')
           else:

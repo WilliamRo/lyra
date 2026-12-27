@@ -269,6 +269,41 @@ dialog.sheet.wk-dialog[open] {
   padding: 0 .62rem;
   font-size: .78rem;
 }
+.wk-plan {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.wk-plan .wk-kind-tag {
+  min-width: 0;
+}
+.wk-plan .wk-status {
+  gap: .25rem;
+}
+.wk-dates, .wk-run {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .22rem 1rem;
+}
+.wk-dates {
+  margin-top: .1rem;
+}
+.wk-history {
+  display: grid;
+  min-width: 0;
+  gap: .4rem;
+  padding-top: .6rem;
+  border-top: 1px solid var(--line);
+  font-size: .77rem;
+}
+.wk-run {
+  gap: .32rem .6rem;
+  justify-content: space-between;
+}
+.wk-run + .wk-run {
+  border-top: 1px solid var(--line);
+  padding-top: .4rem;
+}
 .wk-empty {
   display: grid;
   justify-items: center;
@@ -375,13 +410,9 @@ dialog.sheet.wk-cancel-dialog {
 }
 
 @media (width < 640px), (pointer: coarse) {
-  .wk-filter {
-    min-height: 36px;
-    padding: 0 .75rem;
-  }
-  .wk-act-btn,
-  .wk-refresh {
-    min-height: 40px;
+  .wk-filter, .wk-act-btn, .wk-refresh {
+    min-width: var(--ctl-hit);
+    min-height: var(--ctl-hit);
     padding: 0 .75rem;
   }
   .wk-cancel-label input {
@@ -401,12 +432,24 @@ dialog.sheet.wk-cancel-dialog {
   }
   .wk-filters {
     padding: .5rem .9rem;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
+    display: grid;
+    grid-template-columns: 1fr 1.35fr 1fr;
+    gap: 0 .25rem;
   }
   .wk-filter {
-    flex: none;
+    justify-content: center;
+    padding: 0 .15rem;
+    gap: .2rem;
+  }
+  .wk-plan .wk-row-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 .35rem;
+  }
+  .wk-plan .wk-act-btn, .wk-cancel-form .sheet-actions button {
+    padding: 0 .25rem;
+    min-width: var(--ctl-hit);
+    font-size: .76rem;
   }
   .wk-banner {
     padding: .45rem .9rem;

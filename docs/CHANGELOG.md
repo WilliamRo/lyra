@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Recurring wakeups (Task #529, schema 73, MCP 1.2.5).** Agents can set daily or weekly schedules
+  in a named time zone. By default the latest missed run is eligible for six hours. The Owner can
+  review recent runs in `/wakeups`, pause or resume a schedule, and cancel one run or the entire
+  schedule. The private note goes only to the agent claiming the run. Downgrading populated
+  schedules requires a private export with `downgrade_v72.py --yes --force --export FILE`.
+
 - **Widget version history (Task #532, schema 72, MCP 1.2.4).** Editors can preview up to 30 code snapshots
   from the widget menu. Restoring creates a new revision and updates active linked cards while preserving current
   data and attachments. The CLI and MCP also support listing revisions and restoring by sequence number.

@@ -1378,6 +1378,26 @@ class Client:
 
   # --- Durable agent wakeups (v70+) ----------------------------------------
 
+  def wakeup_schedule_set(self, payload):
+    return self.request('POST', '/api/v1/wakeup-schedules', payload, retries=0)
+
+  def wakeup_schedule_list(self, *, conversation_id=None, status=None):
+    params = {}
+    if conversation_id is not None:
+      params['conversation_id'] = _require_int64(conversation_id, 'conversation_id', minimum=1)
+    if status is not None:
+      params['status'] = status
+    return self.request('GET', '/api/v1/wakeup-schedules' + (('?' + urlencode(params)) if params else ''))
+
+  def wakeup_schedule_action(self, schedule_id, action, *, reason=None):
+    sid = _require_int64(schedule_id, 'schedule_id', minimum=1)
+    if action not in ('pause', 'resume', 'cancel', 'runs'):
+      raise ValueError('unknown schedule action')
+    path = f'/api/v1/wakeup-schedules/{sid}/{action}'
+    if action == 'runs':
+      return self.request('GET', path)
+    return self.request('POST', path, {'reason': reason} if reason else {}, retries=0)
+
   def wakeup_set(self, payload):
     if not isinstance(payload, dict):
       raise ValueError('wakeup payload must be a dict')

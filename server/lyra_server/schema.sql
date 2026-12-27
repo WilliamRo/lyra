@@ -2096,7 +2096,9 @@ CREATE TABLE IF NOT EXISTS agent_wakeups (
   cancelled_by INTEGER REFERENCES principals(id) ON DELETE SET NULL,
   created_at REAL NOT NULL,
   fired_at REAL,
-  finished_at REAL
+  finished_at REAL,
+  schedule_id INTEGER REFERENCES agent_wakeup_schedules(id) ON DELETE SET NULL,
+  scheduled_for REAL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_wakeups_armed_dedupe
   ON agent_wakeups(principal_id, conversation_id, dedupe_key) WHERE state = 'armed';
@@ -2121,6 +2123,70 @@ CREATE TABLE IF NOT EXISTS agent_wakeup_audit (
 CREATE INDEX IF NOT EXISTS ix_agent_wakeup_audit_created
   ON agent_wakeup_audit(created_at DESC, id DESC);
 -- Agent wakeups v70 end
+
+-- Recurring wakeups v73 begin
+CREATE TABLE IF NOT EXISTS agent_wakeup_schedules (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('daily', 'weekly')),
+  time_hhmm TEXT NOT NULL CHECK (time_hhmm GLOB '[0-2][0-9]:[0-5][0-9]' AND time_hhmm < '24:00'),
+  weekdays TEXT NOT NULL DEFAULT '',
+  timezone TEXT NOT NULL CHECK (length(timezone) > 0),
+  misfire_policy TEXT NOT NULL DEFAULT 'coalesce_latest' CHECK (misfire_policy IN ('coalesce_latest', 'skip')),
+  grace_sec INTEGER NOT NULL DEFAULT 21600 CHECK (grace_sec BETWEEN 60 AND 86400),
+  set_authority TEXT NOT NULL DEFAULT 'agent' CHECK (set_authority IN ('agent','system')),
+  note TEXT NOT NULL DEFAULT '' CHECK (length(note) <= 500),
+  dedupe_key TEXT NOT NULL CHECK (length(dedupe_key) BETWEEN 1 AND 128),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'cancelled')),
+  next_due_at REAL,
+  last_scheduled_for REAL,
+  last_fired_at REAL,
+  last_wakeup_id INTEGER REFERENCES agent_wakeups(id) ON DELETE SET NULL,
+  last_outcome TEXT CHECK (last_outcome IS NULL OR last_outcome IN
+    ('armed','fired','queued','skipped_misfire','cancelled','failed')),
+  paused_at REAL,
+  cancelled_at REAL,
+  cancelled_by INTEGER REFERENCES principals(id) ON DELETE SET NULL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  CHECK ((kind='daily' AND weekdays='') OR (kind='weekly' AND length(weekdays)>0)),
+  CHECK (status!='active' OR next_due_at IS NOT NULL)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_wakeup_schedules_live_dedupe
+  ON agent_wakeup_schedules(principal_id, conversation_id, dedupe_key) WHERE status IN ('active','paused');
+CREATE INDEX IF NOT EXISTS ix_agent_wakeup_schedules_due
+  ON agent_wakeup_schedules(status, next_due_at, id) WHERE status='active';
+CREATE TABLE IF NOT EXISTS agent_wakeup_schedule_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  schedule_id INTEGER NOT NULL REFERENCES agent_wakeup_schedules(id) ON DELETE CASCADE,
+  target_principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+  actor_principal_id INTEGER REFERENCES principals(id) ON DELETE SET NULL,
+  action TEXT NOT NULL CHECK (action IN ('create','update','pause','resume','cancel','misfire_skip')),
+  scheduled_for REAL,
+  reason TEXT,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_agent_wakeup_schedule_audit_recent
+  ON agent_wakeup_schedule_audit(schedule_id, action, scheduled_for DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_wakeups_schedule_slot
+  ON agent_wakeups(schedule_id, scheduled_for) WHERE schedule_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_agent_wakeups_schedule_recent
+  ON agent_wakeups(schedule_id, scheduled_for DESC, id DESC) WHERE schedule_id IS NOT NULL;
+-- Covers claim-time obsolescence and delivery failures as well as the ordinary sweep.
+CREATE TRIGGER IF NOT EXISTS agent_wakeup_schedule_outcome
+AFTER UPDATE OF state ON agent_wakeups
+WHEN NEW.schedule_id IS NOT NULL AND NEW.state != OLD.state
+BEGIN
+  UPDATE agent_wakeup_schedules
+     SET last_outcome=CASE NEW.state WHEN 'obsolete' THEN 'cancelled' ELSE NEW.state END,
+         last_fired_at=CASE WHEN NEW.state='fired' AND NEW.fired_at IS NOT NULL
+                            THEN NEW.fired_at ELSE last_fired_at END,
+         updated_at=COALESCE(NEW.finished_at, NEW.fired_at, updated_at)
+   WHERE id=NEW.schedule_id AND last_wakeup_id=NEW.id AND last_scheduled_for=NEW.scheduled_for;
+END;
+-- Recurring wakeups v73 end
 
 -- External store v71 begin
 -- Task #465 step 2: optional WebDAV external storage for large message attachments. Switched off until configured.

@@ -6,6 +6,7 @@
 
   const FILTERS = [
     { key: 'all', label: 'All' },
+    { key: 'recurring', label: 'Recurring' },
     { key: 'time', label: 'Timer' },
     { key: 'task', label: 'Task' },
     { key: 'release', label: 'Release' },
@@ -36,6 +37,9 @@
   let abortListener = null;
 
   let rows = [];
+  let schedules = [];
+  const histories = new Map();
+  const livePlans = () => schedules.filter((s) => s.status !== 'cancelled');
   let truncated = false;
   let serverSkew = 0;
   let loaded = false;
@@ -245,14 +249,17 @@
       summaryEl.textContent = 'Loading…';
       return;
     }
-    const armed = rows.filter((w) => w.state === 'armed').length;
-    const queued = rows.filter((w) => w.state === 'fired' && w.can_cancel === true).length;
-    const recent = rows.length - armed;
-    if (!rows.length) {
-      summaryEl.textContent = 'No wakeups in the last 30 days';
+    const singles = rows.filter((w) => !w.schedule_id);
+    const armed = singles.filter((w) => w.state === 'armed').length;
+    const queued = singles.filter((w) => w.state === 'fired' && w.can_cancel === true).length;
+    const recent = singles.length - armed;
+    const recurring = livePlans().length;
+    if (!singles.length && !recurring) {
+      summaryEl.textContent = schedules.length ? 'No active schedules or recent one-time wakeups' : 'No wakeups in the last 30 days';
       return;
     }
-    const parts = [`${armed} armed`];
+    const parts = singles.length ? [`${armed} armed`] : [];
+    if (recurring) parts.unshift(`${recurring} recurring`);
     if (queued > 0) parts.push(`${queued} queued`);
     if (recent > 0) parts.push(`${recent} recent`);
     summaryEl.textContent = parts.join(' · ');
@@ -260,8 +267,10 @@
 
   function renderFilters() {
     if (!filterBar) return;
-    const counts = { all: rows.length, time: 0, task: 0, release: 0, ci: 0 };
+    const recurring = livePlans().length;
+    const counts = { all: rows.filter((w) => !w.schedule_id).length + recurring, recurring, time: 0, task: 0, release: 0, ci: 0 };
     for (let i = 0; i < rows.length; i += 1) {
+      if (rows[i].schedule_id != null) continue;
       const b = triggerBucket(rows[i]);
       if (Object.prototype.hasOwnProperty.call(counts, b)) counts[b] += 1;
     }
@@ -343,6 +352,134 @@
     });
   }
 
+  const days = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+  function scheduleLabel(s) {
+    return s.kind === 'weekly'
+      ? 'Weekly · ' + s.weekdays.map((d) => days[d]).join(', ') + ' ' + s.time_hhmm
+      : 'Daily · ' + s.time_hhmm;
+  }
+
+  function scheduleTime(s, ts, short = false) {
+    if (ts == null) return '—';
+    try {
+      return new Intl.DateTimeFormat('en-GB', {
+        timeZone: s.timezone, ...(!short && { day: 'numeric', month: 'short' }),
+        hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+      }).format(ts * 1000);
+    } catch (_) {
+      return new Date(ts * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+    }
+  }
+
+  function runLabel(s, outcome, at) {
+    if (outcome === 'fired') return 'Woke ' + scheduleTime(s, at, true);
+    return ({ armed: 'Armed', queued: 'Queued', skipped_misfire: 'Skipped (misfire)',
+      cancelled: 'Cancelled (single run)', failed: 'Failed' })[outcome] || '—';
+  }
+
+  async function changeSchedule(s, action, btn) {
+    if (!dialog?.open || !isOwner() || btn.disabled) return;
+    const session = S.session;
+    const current = dialog;
+    btn.disabled = true;
+    try {
+      await api('POST', '/api/v1/wakeup-schedules/' + s.id + '/' + action, {}, {}, { signal: session.signal });
+    } catch (err) {
+      if (session === S.session && current.open && err?.name !== 'AbortError') {
+        toast(err?.message || 'Could not update the schedule.', 'bad');
+      }
+    } finally {
+      btn.disabled = false;
+      if (session === S.session && current.open) load({ silent: true });
+    }
+  }
+
+  async function refreshHistory(sid) {
+    const session = S.session;
+    const entry = histories.get(sid);
+    if (!entry) return;
+    const request = ++entry.seq;
+    const valid = () => histories.get(sid) === entry && entry.seq === request &&
+      session === S.session && dialog?.open && isOwner();
+    try {
+      const data = await api('GET', '/api/v1/wakeup-schedules/' + sid + '/runs', undefined, {}, { signal: session.signal });
+      if (!valid()) return;
+      entry.runs = data.runs;
+      entry.error = false;
+    } catch (err) {
+      if (!valid() || err?.name === 'AbortError') return;
+      entry.error = true;
+    }
+    render();
+  }
+
+  function renderHistory(s, entry) {
+    const panel = h('div', { class: 'wk-history', id: 'wk-history-' + s.id },
+      h('div', { class: 'muted', text: 'Recent runs (private notes omitted) · Single-run cancel keeps schedule active' }));
+    if (entry.error || !entry.runs?.length) {
+      panel.append(h('div', { class: 'muted', text: entry.error ? 'Could not load history.' :
+        (entry.runs ? 'No runs yet.' : 'Loading…') }));
+    } else {
+      for (const run of entry.runs) {
+        const single = { ...s, id: run.wakeup_id, schedule_id: s.id,
+          state: run.outcome === 'queued' ? 'fired' : run.outcome,
+          kind: 'time', due_at: run.scheduled_for, can_cancel: true };
+        panel.append(h('div', { class: 'wk-run' },
+          h('span', { class: 'tnum', text: scheduleTime(s, run.scheduled_for) }),
+          h('span', { class: 'pill' + (run.outcome === 'failed' ? ' bad' : ''),
+            text: runLabel(s, run.outcome, run.fired_at) }),
+          (run.outcome === 'armed' || run.outcome === 'queued') ? h('button', {
+            type: 'button', class: 'danger ctl-face wk-act-btn', 'data-wk-act': 'cancel-' + run.wakeup_id,
+            onclick: (ev) => openCancelDialog(single, ev.currentTarget),
+          }, 'Cancel run') : null));
+      }
+    }
+    return panel;
+  }
+
+  function renderSchedule(s) {
+    const active = s.status === 'active';
+    const cancelled = s.status === 'cancelled';
+    const entry = histories.get(s.id);
+    const action = active ? 'pause' : 'resume';
+    const status = active ? h('span', { class: 'pill info wk-status tnum' }, 'Active · ',
+      h('span', { 'data-wk-ts': String(s.next_due_at), text: countdownText('due', s.next_due_at) }))
+      : h('span', { class: 'pill wk-status', text: cancelled ? 'Cancelled' : 'Paused' });
+    const last = s.last_scheduled_for == null ? '—' : scheduleTime(s, s.last_scheduled_for)
+      + ' · ' + runLabel(s, s.last_outcome, s.last_fired_at);
+    return h('article', { class: 'wk-row wk-plan' + (active ? ' is-armed' : ''),
+      'data-schedule-id': String(s.id), 'data-schedule-status': s.status },
+    h('div', { class: 'wk-row-head' },
+      h('div', { class: 'wk-row-who' },
+        h('strong', { class: 'wk-agent', text: agentLabel(s) }),
+        h('span', { class: 'wk-kind-tag', text: scheduleLabel(s) }),
+        h('span', { class: 'wk-id muted', text: s.timezone + ' · #S-' + s.id })),
+      status),
+    h('div', { class: 'wk-row-main' },
+      h('div', { class: 'wk-trigger', text: s.conversation_kind === 'owner_agent' ? 'Direct chat · ' + agentLabel(s) : chatLabel(s) }),
+      h('div', { class: 'wk-where wk-dates tnum muted' },
+        h('span', { text: 'Next  ' + scheduleTime(s, s.next_due_at) }),
+        h('span', { text: 'Last  ' + last }))),
+    h('div', { class: 'wk-row-actions' },
+      h('button', { type: 'button', class: 'ghost ctl-face wk-act-btn', 'data-wk-act': 'open-chat',
+        onclick: () => openRowChat(s) }, 'Open chat'),
+      cancelled ? null : h('button', { type: 'button', class: (active ? 'ghost' : 'primary') + ' ctl-face wk-act-btn',
+        'data-wk-act': action, onclick: (ev) => changeSchedule(s, action, ev.currentTarget) }, active ? 'Pause' : 'Resume'),
+      h('button', { type: 'button', class: 'ghost ctl-face wk-act-btn', 'data-wk-act': 'history',
+        'aria-expanded': String(!!entry), onclick: () => {
+          if (entry) histories.delete(s.id);
+          else {
+            histories.set(s.id, { seq: 0 });
+            refreshHistory(s.id);
+          }
+          render();
+        } }, 'History (' + s.run_count + ') ' + (entry ? '▴' : '▾')),
+      cancelled ? null : h('button', { type: 'button', class: 'danger ctl-face wk-act-btn', 'data-wk-act': 'cancel',
+        onclick: (ev) => openCancelDialog(s, ev.currentTarget, true) }, 'Cancel schedule')),
+    entry ? renderHistory(s, entry) : null);
+  }
+
   function renderRow(w) {
     const bucket = triggerBucket(w);
     const kindText = KIND_LABELS[bucket] || w.kind || 'Wakeup';
@@ -411,7 +548,7 @@
     h('div', { class: 'wk-row-head' },
       h('div', { class: 'wk-row-who' },
         h('strong', { class: 'wk-agent', text: agentLabel(w) }),
-        h('span', { class: 'wk-kind-tag', text: kindText }),
+        h('span', { class: 'wk-kind-tag', text: w.schedule_id ? `Timer · #S-${w.schedule_id}` : kindText }),
         h('span', { class: 'wk-id tnum muted', text: `#${w.id}` }),
       ),
       renderStatusBadge(w),
@@ -432,7 +569,7 @@
         h('h3', { text: title }),
         h('span', { class: 'wk-section-count tnum', text: String(count) }),
       ),
-      h('div', { class: 'wk-list' }, ...items.map(renderRow)),
+      h('div', { class: 'wk-list' }, ...items.map(secKey === 'recurring' ? renderSchedule : renderRow)),
     );
   }
 
@@ -468,10 +605,10 @@
       return btn ? { type: 'filter', key: btn.dataset.wkFilter } : { type: 'fallback' };
     }
     if (listHost && listHost.contains(active)) {
-      const row = active.closest('[data-wakeup-id]');
+      const row = active.closest('[data-wakeup-id], [data-schedule-id]');
       const actBtn = active.closest('[data-wk-act]');
       if (row && actBtn) {
-        return { type: 'row-act', id: row.dataset.wakeupId, act: actBtn.dataset.wkAct };
+        return { type: 'row-act', id: row.dataset.wakeupId || row.dataset.scheduleId, schedule: !!row.dataset.scheduleId, act: actBtn.dataset.wkAct };
       }
       return { type: 'fallback' };
     }
@@ -488,7 +625,7 @@
       }
     } else if (snap.type === 'row-act' && listHost && snap.id) {
       const safeId = String(snap.id).replace(/[^0-9-]/g, '');
-      const row = listHost.querySelector(`[data-wakeup-id="${safeId}"]`);
+      const row = listHost.querySelector(snap.schedule ? `[data-schedule-id="${safeId}"]` : `[data-wakeup-id="${safeId}"]`);
       if (row) {
         const acts = row.querySelectorAll('[data-wk-act]');
         for (let i = 0; i < acts.length; i += 1) {
@@ -533,31 +670,38 @@
         return;
       }
 
-      const visible = filter === 'all' ? rows : rows.filter((w) => triggerBucket(w) === filter);
+      const plans = filter === 'all' ? livePlans() : (filter === 'recurring' ? schedules : []);
+      const visible = rows.filter((w) => !w.schedule_id && (filter === 'all' || triggerBucket(w) === filter));
       const armed = visible.filter((w) => w.state === 'armed');
       const recent = visible.filter((w) => w.state !== 'armed');
 
-      if (!visible.length) {
-        const msg = rows.length
-          ? `No ${FILTERS.find((f) => f.key === filter)?.label.toLowerCase() || ''} wakeups found.`
-          : 'No scheduled or recent wakeups.';
-        const sub = rows.length
-          ? 'Try switching to All to see other wakeup triggers.'
-          : 'Agents can schedule timers or wait on tasks, releases, and Fast CI runs.';
+      if (!visible.length && !plans.length) {
+        const historyOnly = schedules.length > 0 && !livePlans().length && !rows.some((w) => !w.schedule_id);
+        const hasOther = filter !== 'all' && (rows.length || schedules.length);
+        let msg = 'No scheduled or recent wakeups.';
+        let sub = 'Agents can schedule timers or wait on tasks, releases, and Fast CI runs.';
+        if (historyOnly) {
+          msg = 'No active schedules or recent one-time wakeups.';
+          sub = 'Cancelled schedules are available under Recurring.';
+        } else if (hasOther) {
+          msg = `No ${FILTERS.find((f) => f.key === filter)?.label.toLowerCase() || ''} wakeups found.`;
+          sub = 'Try switching to All to see other wakeup triggers.';
+        }
         listHost.replaceChildren(
           h('div', { class: 'wk-empty' },
             h('p', { class: 'wk-empty-title', text: msg }),
             h('p', { class: 'muted wk-empty-sub', text: sub }),
-            rows.length ? h('button', {
+            historyOnly || hasOther ? h('button', {
               type: 'button', class: 'ghost ctl-face',
-              onclick: () => { filter = 'all'; render(); },
-            }, 'Show all wakeups') : null,
+              onclick: () => { filter = historyOnly ? 'recurring' : 'all'; render(); },
+            }, historyOnly ? 'Show recurring history' : 'Show all wakeups') : null,
           ),
         );
         return;
       }
 
       const nodes = [];
+      if (plans.length) nodes.push(renderSection('Recurring schedules', plans.length, plans, 'recurring'));
       if (armed.length) nodes.push(renderSection('Armed', armed.length, armed, 'armed'));
       if (recent.length) nodes.push(renderSection('Recent (30 days)', recent.length, recent, 'recent'));
       listHost.replaceChildren(...nodes);
@@ -588,9 +732,17 @@
       render();
     }
     try {
-      const data = await api('GET', '/api/v1/wakeups', undefined, {}, { signal: ac.signal });
+      const [data, plans] = await Promise.all([
+        api('GET', '/api/v1/wakeups', undefined, {}, { signal: ac.signal }),
+        api('GET', '/api/v1/wakeup-schedules?status=all', undefined, {}, { signal: ac.signal }),
+      ]);
       if (seq !== fetchSeq || session !== S.session || !dialog || !dialog.open || !isOwner()) return;
       rows = Array.isArray(data?.wakeups) ? data.wakeups : [];
+      schedules = plans.schedules;
+      for (const sid of histories.keys()) {
+        if (schedules.some((s) => s.id === sid)) refreshHistory(sid);
+        else histories.delete(sid);
+      }
       truncated = !!data?.truncated;
       serverSkew = typeof data?.now === 'number' ? data.now - Date.now() / 1000 : 0;
       loaded = true;
@@ -658,11 +810,12 @@
     }
   }
 
-  function openCancelDialog(w, openerEl) {
-    if (!dialog || !dialog.open || !isOwner() || w.can_cancel !== true) return;
+  function openCancelDialog(w, openerEl, schedule = false) {
+    if (!dialog || !dialog.open || !isOwner() || (!schedule && w.can_cancel !== true)) return;
+    const noun = schedule ? 'schedule' : (w.schedule_id ? 'run' : 'wakeup');
     closeCancelDialog(false);
     cancelReturnEl = openerEl || null;
-    cancelReturnWakeupId = w.id;
+    cancelReturnWakeupId = schedule ? null : w.id;
 
     const isQueued = w.state === 'fired';
     const reasonInput = h('input', {
@@ -678,18 +831,18 @@
       type: 'button',
       class: 'ghost ctl-face',
       onclick: () => closeCancelDialog(true),
-    }, 'Keep wakeup');
+    }, 'Keep ' + noun);
     const confirmBtn = h('button', {
       type: 'submit',
       class: 'danger ctl-face wk-cancel-submit',
-    }, 'Cancel wakeup');
+    }, 'Cancel ' + noun);
 
     const summaryRows = [
       h('div', { class: 'wk-confirm-meta' },
         h('strong', { text: agentLabel(w) }),
-        h('span', { class: 'muted', text: ` · #${w.id} · ${chatLabel(w)}` }),
+        h('span', { class: 'muted', text: ` · #${schedule ? "S-" : ""}${w.id} · ${chatLabel(w)}` }),
       ),
-      h('div', { class: 'wk-confirm-trigger', text: triggerSummary(w) }),
+      h('div', { class: 'wk-confirm-trigger', text: schedule ? scheduleLabel(w) + ' · ' + w.timezone : triggerSummary(w) }),
     ];
     if (isQueued) {
       summaryRows.push(h('div', { class: 'wk-confirm-queued', text: 'Already fired and waiting in queue (not yet claimed by the agent).' }));
@@ -702,7 +855,7 @@
     let settled = false;
     const form = h('form', { class: 'sheet-form wk-cancel-form' },
       h('div', { class: 'wk-cancel-head' },
-        h('h3', { id: 'wk-cancel-title', text: 'Cancel wakeup?' }),
+        h('h3', { id: 'wk-cancel-title', text: 'Cancel ' + noun + '?' }),
         h('button', {
           type: 'button',
           class: 'icon-btn qs-close ctl-face is-icon',
@@ -712,7 +865,9 @@
       ),
       h('div', { class: 'wk-confirm-box' }, ...summaryRows),
       h('p', { class: 'wk-confirm-warn' },
-        'Cancelling does not notify the agent. It may stay idle until someone writes to it.',
+        schedule ? 'This stops all future runs and cancels any armed runs. Already queued messages stay in the queue.'
+          : w.schedule_id ? 'Only this run will be cancelled. The schedule stays unchanged.'
+          : 'Cancelling does not notify the agent. It may stay idle until someone writes to it.',
       ),
       h('label', { class: 'wk-cancel-label', for: 'wk-cancel-reason' },
         h('span', { text: 'Reason (optional)' }),
@@ -754,11 +909,12 @@
       cancelAbort = ac;
       const rawReason = reasonInput.value.trim();
       try {
-        await api('POST', `/api/v1/wakeups/${w.id}/cancel`, rawReason ? { reason: rawReason } : {}, {}, { signal: ac.signal });
+        const path = schedule ? 'wakeup-schedules' : 'wakeups';
+        await api('POST', `/api/v1/${path}/${w.id}/cancel`, rawReason ? { reason: rawReason } : {}, {}, { signal: ac.signal });
         if (session !== S.session || !dlg.open) return;
         settled = true;
         closeCancelDialog(false);
-        toast('Wakeup cancelled.', 'ok');
+        toast(schedule ? 'Schedule cancelled.' : (w.schedule_id ? 'Run cancelled.' : 'Wakeup cancelled.'), 'ok');
         load({ silent: true });
         if (dialog && dialog.open) {
           (dialog.querySelector('.wk-close') || dialog).focus({ preventScroll: true });
@@ -769,8 +925,8 @@
         if (err?.status === 409 && (code === 'wakeup_claimed' || code === 'wakeup_finished')) {
           settled = true;
           errEl.textContent = code === 'wakeup_claimed'
-            ? 'This wakeup was already claimed by the agent.'
-            : 'This wakeup has already finished.';
+            ? `This ${noun} was already claimed by the agent.`
+            : `This ${noun} has already finished.`;
           errEl.hidden = false;
           confirmBtn.disabled = true;
           confirmBtn.hidden = true;
@@ -823,6 +979,8 @@
   }
 
   function clearState() {
+    schedules = [];
+    histories.clear();
     rows = [];
     truncated = false;
     loaded = false;

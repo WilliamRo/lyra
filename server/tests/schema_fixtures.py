@@ -3,7 +3,26 @@ from contextlib import closing
 import sqlite3
 
 
+def as_v72(path):
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '73':
+      raise AssertionError('fixture must be schema 73')
+    if c.execute('SELECT 1 FROM agent_wakeup_schedules LIMIT 1').fetchone():
+      raise AssertionError('unexpected v73 schedules')
+    c.execute('BEGIN')
+    c.execute('DROP TRIGGER agent_wakeup_schedule_outcome')
+    c.execute('DROP INDEX ix_agent_wakeups_schedule_recent')
+    c.execute('DROP INDEX uq_agent_wakeups_schedule_slot')
+    c.execute('DROP TABLE agent_wakeup_schedule_audit')
+    c.execute('ALTER TABLE agent_wakeups DROP COLUMN scheduled_for')
+    c.execute('ALTER TABLE agent_wakeups DROP COLUMN schedule_id')
+    c.execute('DROP TABLE agent_wakeup_schedules')
+    c.execute("UPDATE meta SET value='72' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=72')
+
+
 def as_v71(path):
+  as_v72(path)
   with closing(sqlite3.connect(path)) as c, c:
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '72':
       raise AssertionError('fixture must be schema 72')

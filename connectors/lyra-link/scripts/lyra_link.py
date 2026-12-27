@@ -1801,7 +1801,11 @@ def _normalize_cli_args(a, invoked=None, *, marker_exists=False):
       _cleanup_parse_attrs(a)
     return
   if cmd == 'wakeup':
-    if a.action == 'cancel':
+    if a.action == 'schedule' and a.operation in ('pause', 'resume', 'cancel', 'runs'):
+      sid, a.handle = _parse_id_and_handle_tokens(a.tokens, None, opt_handle, 'schedule ID')
+      a.schedule_id = _require_positive_int(sid, 'schedule ID')
+      _cleanup_parse_attrs(a, 'tokens')
+    elif a.action == 'cancel':
       wid, handle = _parse_id_and_handle_tokens(
         getattr(a, 'tokens', None), getattr(a, 'id_opt', None), opt_handle, 'wakeup ID')
       if wid is None or wid <= 0:
@@ -2259,6 +2263,34 @@ def wakeup_commands(sub):
   _add_handle_option(root, dest='parent_handle_opt')
   wsub = root.add_subparsers(dest='action', required=True)
 
+  schedule = wsub.add_parser('schedule', help='manage recurring daily and weekly wakeups')
+  actions = schedule.add_subparsers(dest='operation', required=True)
+  create = actions.add_parser('set', help='create or update by agent, conversation and key')
+  _add_handle_args(create)
+  create.add_argument('--conversation', type=int, required=True)
+  rule = create.add_mutually_exclusive_group(required=True)
+  rule.add_argument('--daily', metavar='HH:MM')
+  rule.add_argument('--weekly', nargs=2, metavar=('mon,wed,fri', 'HH:MM'))
+  create.add_argument('--tz', required=True, help='IANA timezone, e.g. Asia/Shanghai')
+  create.add_argument('--misfire', choices=('coalesce_latest', 'skip'), default='coalesce_latest')
+  create.add_argument('--grace', default='6h')
+  create.add_argument('--key', help='dedupe key within this chat (default: default)')
+  notes = create.add_mutually_exclusive_group()
+  notes.add_argument('--note', help='private context for the receiving agent')
+  notes.add_argument('--stdin', action='store_true', help='read private note from stdin')
+  listing = actions.add_parser('list', help='list your recurring schedules')
+  _add_handle_args(listing)
+  listing.add_argument('--conversation', type=int)
+  listing.add_argument('--status', choices=('active', 'paused', 'cancelled', 'all'))
+  for op in ('pause', 'resume', 'cancel', 'runs'):
+    control = actions.add_parser(op)
+    _add_handle_option(control)
+    control.add_argument('tokens', nargs='+', metavar='[handle] schedule_id')
+    if op != 'runs':
+      control.add_argument('--reason')
+  for action in actions.choices.values():
+    action.add_argument('--json', action='store_true', help='print JSON (default)')
+
   ws = wsub.add_parser('set', help='schedule a wakeup in a conversation and end your turn')
   _add_handle_args(ws)
   ws.add_argument('--conversation', '--conversation-id', type=int, required=True, help='conversation ID (required)')
@@ -2294,8 +2326,35 @@ def wakeup_commands(sub):
   wc.add_argument('--json', action='store_true', help='print raw JSON response')
 
 
+def _schedule_command(client, a):
+  if a.operation == 'list':
+    return client.wakeup_schedule_list(conversation_id=a.conversation, status=a.status)
+  if a.operation != 'set':
+    return client.wakeup_schedule_action(a.schedule_id, a.operation, reason=getattr(a, 'reason', None))
+  grace = _parse_duration_sec(a.grace, '--grace')
+  if not 60 <= grace <= 86400:
+    raise ValueError('--grace must be between 1m and 24h')
+  payload = {'conversation_id': _require_positive_int(a.conversation, '--conversation'),
+             'kind': 'weekly' if a.weekly else 'daily', 'time_hhmm': a.weekly[1] if a.weekly else a.daily,
+             'timezone': a.tz, 'misfire_policy': a.misfire, 'grace_sec': grace}
+  if a.weekly:
+    days = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
+    parts = [name.strip().lower() for name in a.weekly[0].split(',')]
+    if len(set(parts)) != len(parts) or any(day not in days for day in parts):
+      raise ValueError('use distinct weekdays, e.g. mon,wed,fri')
+    payload['weekdays'] = sorted(days.index(day) + 1 for day in parts)
+  if a.key is not None:
+    payload['key'] = a.key
+  if a.stdin or a.note is not None:
+    payload['note'] = sys.stdin.read() if a.stdin else a.note
+  return client.wakeup_schedule_set(payload)
+
+
 def wakeup_command(a):
   client = _client(_resolve(a.handle))
+  if a.action == 'schedule':
+    out(_schedule_command(client, a))
+    return
   if a.action == 'list':
     res = client.wakeup_list(include_all=a.all, conversation_id=a.conversation, task_id=a.task, state=a.state)
     if a.json:

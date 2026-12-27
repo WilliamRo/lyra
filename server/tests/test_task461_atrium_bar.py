@@ -432,13 +432,14 @@ class SchemaTests(_BarBase):
 
   def to_v68(self, path):
     with redirect_stdout(io.StringIO()):
+      self.assertEqual(load_script('downgrade_v72').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v71').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v70').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v69').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v68').main([str(path), '--yes']), 0)
 
   def test_migration_backup_and_downgrade(self):
-    self.assertEqual(SCHEMA_VERSION, 72)
+    self.assertEqual(SCHEMA_VERSION, 73)
     self.assertIn('atrium_bar', backup.TABLES)
     script = TESTS.parents[1] / 'scripts/downgrade_v67.py'
     if os.name == 'posix':
@@ -475,8 +476,8 @@ class SchemaTests(_BarBase):
           down = self.shape(raw)
         self.assertEqual(self.script(empty, '--yes')[0], 2)                                 # already v67
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (72, 72, current))
-          db._migrate_v68(), db._migrate_v69(), db._migrate_v70(), db._migrate_v71(), db._migrate_v72()                           # safe to run again
+          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (73, 73, current))
+          db._migrate_v68(), db._migrate_v69(), db._migrate_v70(), db._migrate_v71(), db._migrate_v72(), db._migrate_v73()                           # safe to run again
           self.assertEqual((self.shape(db.conn), db.one("SELECT value FROM meta WHERE key='atrium_bar_rev'")[0]), (current, '0'))
       with closing(Database(fixture)):
         pass
@@ -499,9 +500,10 @@ class SchemaTests(_BarBase):
       self.assertEqual(backup.row_counts(copy), {k: v for k, v in counts.items()
                                                  if k not in ('widget_code_revisions', 'atrium_bar', 'guest_atrium_items', 'guest_atrium_state',
                                                               'agent_wakeups', 'agent_wakeup_audit',
+                                                              'agent_wakeup_schedules', 'agent_wakeup_schedule_audit',
                                                               'external_store', 'remote_files', 'store_deletes')})
       with closing(Database(copy)) as db:                                                   # and up again, empty
-        self.assertEqual((db._version(), self.shape(db.conn), db.one('SELECT COUNT(*) FROM atrium_bar')[0]), (72, current, 0))
+        self.assertEqual((db._version(), self.shape(db.conn), db.one('SELECT COUNT(*) FROM atrium_bar')[0]), (73, current, 0))
         self.assertEqual((db.all('PRAGMA foreign_key_check'), db.one('PRAGMA integrity_check')[0]), ([], 'ok'))
       self.to_v68(snap)
       self.assertEqual(self.script(snap, '--yes', '--force', '--export', export)[0], 2)     # never overwrites

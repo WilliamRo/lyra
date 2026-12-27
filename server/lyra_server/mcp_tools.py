@@ -1143,6 +1143,36 @@ MCP_TOOLS = (
     },
   },
   {
+    'name': 'wakeup_schedule',
+    'description': (
+      'Manage your recurring reminders in member conversations. Set daily or weekly HH:MM in an IANA timezone '
+      'with optional ISO weekdays (Monday=1), private note and per-chat key (default: default). '
+      'Coalesce the latest due slot within grace (default 6h) or use skip to fire only within 60 seconds '
+      'of the due time (inclusive). List and runs omit private notes.'
+    ),
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'action': {'type': 'string', 'enum': ['set', 'list', 'pause', 'resume', 'cancel', 'runs']},
+        'conversation_id': _pos_int_schema(),
+        'schedule_id': _pos_int_schema(),
+        'kind': {'type': 'string', 'enum': ['daily', 'weekly']},
+        'time_hhmm': {'type': 'string', 'pattern': '^([01][0-9]|2[0-3]):[0-5][0-9]$'},
+        'weekdays': {'type': 'array', 'items': {'type': 'integer', 'minimum': 1, 'maximum': 7},
+                     'maxItems': 7, 'uniqueItems': True},
+        'timezone': {'type': 'string', 'minLength': 1, 'maxLength': 128},
+        'misfire_policy': {'type': 'string', 'enum': ['coalesce_latest', 'skip']},
+        'grace_sec': {'type': 'integer', 'minimum': 60, 'maximum': 86400},
+        'note': {'type': 'string', 'maxLength': 500},
+        'key': {'type': 'string', 'minLength': 1, 'maxLength': 128},
+        'status': {'type': 'string', 'enum': ['active', 'paused', 'cancelled', 'all']},
+        'reason': {'type': 'string', 'maxLength': 200},
+      },
+      'required': ['action'],
+      'additionalProperties': False,
+    },
+  },
+  {
     'name': 'add_task_event',
     'description': 'Post a structured timeline milestone/status/note (and optional handoff) on an authorized task.',
     'inputSchema': {
@@ -2122,6 +2152,32 @@ def _h_atrium(app, principal, args):
   raise JsonRpcError(200, -32602, 'op must be list, list_icons, or apply')
 
 
+def _h_wakeup_schedule(app, principal, args):
+  # No read-all path, including for list and runs.
+  read_scope.check_mcp_credential(app, principal)
+  if principal['kind'] != 'agent':
+    raise ApiError(403, 'forbidden', 'agent credentials required')
+  action = _req_str(args, 'action')
+  if action == 'set':
+    fields = {'action', 'conversation_id', 'kind', 'time_hhmm', 'weekdays', 'timezone',
+              'misfire_policy', 'grace_sec', 'note', 'key'}
+    _check_allowed_args('wakeup_schedule set', args, frozenset(fields))
+    result = app.wakeup_schedule_set(principal, {k: v for k, v in args.items() if k != 'action'})
+  elif action == 'list':
+    _check_allowed_args('wakeup_schedule list', args, frozenset({'action', 'conversation_id', 'status'}))
+    result = app.wakeup_schedule_list(principal, conversation_id=_opt_int(args, 'conversation_id', minimum=1),
+                                      status=_opt_str(args, 'status'))
+  elif action == 'runs':
+    _check_allowed_args('wakeup_schedule runs', args, frozenset({'action', 'schedule_id'}))
+    result = app.wakeup_schedule_runs(principal, _req_int(args, 'schedule_id'))
+  elif action in ('pause', 'resume', 'cancel'):
+    _check_allowed_args('wakeup_schedule', args, frozenset({'action', 'schedule_id', 'reason'}))
+    result = app.wakeup_schedule_control(principal, _req_int(args, 'schedule_id'), action, _opt_str(args, 'reason'))
+  else:
+    raise JsonRpcError(200, -32602, 'invalid wakeup_schedule action')
+  return 200, {}, _tool_ok(result)
+
+
 def _h_wakeup(app, principal, args):
   _check_allowed_args(
     'wakeup', args,
@@ -2452,6 +2508,7 @@ _HANDLERS = {
   'widget_records': _h_widget_records,
   'atrium': _h_atrium,
   'wakeup': _h_wakeup,
+  'wakeup_schedule': _h_wakeup_schedule,
   'list_conversations': _h_list_conversations,
   'read_conversation': _h_read_conversation,
   'read_attachment': _h_read_attachment,

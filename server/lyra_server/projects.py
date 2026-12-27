@@ -329,6 +329,7 @@ class ProjectsMixin:
       wanted.add(owner['id'])
     existing = {r[0] for r in c.execute('SELECT principal_id FROM conversation_members WHERE conversation_id=?', (cid,))}
     removed = existing - wanted
+    wakeups_changed = False
     c.executemany('INSERT OR IGNORE INTO conversation_members(conversation_id, principal_id) VALUES (?, ?)',
                   ((cid, pid) for pid in wanted - existing))
     if removed:
@@ -353,7 +354,8 @@ class ProjectsMixin:
       for mid in synced:
         self._sync_group_message_state(c, mid, now)
       self._revoke_widget_bots_for_removed_members_in_tx(c, cid, removed, now)
-    return (cid, sorted(removed)) if return_removed else cid
+      wakeups_changed = self._retire_removed_schedules(c, cid, removed, now)
+    return (cid, sorted(removed), wakeups_changed) if return_removed else cid
 
   def task_now(self, task_chats, board_agents=None, *, guest=False):
     """Project live, message-specific work into just the requested task chats."""
@@ -725,7 +727,7 @@ class ProjectsMixin:
                 for t in c.execute('SELECT id, leader_principal_id, status FROM tasks WHERE project_id=?', (pid,)).fetchall()}
       self._set_members(c, pid, pm, data.get('member_ids'), now)
       proj_members = {r[0] for r in c.execute('SELECT principal_id FROM project_members WHERE project_id=?', (pid,))}
-      cid, proj_removed = self._ensure_group_conversation(
+      cid, proj_removed, wakeups_changed = self._ensure_group_conversation(
         c, 'project', f'project:{pid}', pid, None, proj_members, now, return_removed=True,
       )
       for t in c.execute('SELECT id, leader_principal_id FROM tasks WHERE project_id=?', (pid,)).fetchall():
@@ -749,16 +751,21 @@ class ProjectsMixin:
                   was[2], actor['id'], now, handoff=(was_active, None) if gone else None, stage='note')
           self.events.append(c, 'project', id=pid, project_id=pid, task_id=tid, action='task_history')
         task_members = set(assignees) | ({pm} if pm is not None else set())
-        t_cid, t_removed = self._ensure_group_conversation(
+        t_cid, t_removed, retired = self._ensure_group_conversation(
           c, 'task', f'task:{tid}', pid, tid, task_members, now, return_removed=True,
         )
+        wakeups_changed |= retired
         self.events.append(c, 'conversation', id=t_cid, conversation_id=t_cid, project_id=pid, task_id=tid,
                            **({'removed_member_ids': t_removed} if t_removed else {}))
       self.events.append(c, 'project', id=pid, project_id=pid)
       self.events.append(c, 'conversation', id=cid, conversation_id=cid, project_id=pid,
                          **({'removed_member_ids': proj_removed} if proj_removed else {}))
       self._questions_touch(c, project_id=pid)
+      if wakeups_changed:
+        self.events.append(c, 'wakeup')
       project = self.projects_view(pid, actor=actor, admin=admin)[0]
+    if wakeups_changed:
+      self._refresh_committed_wakeups()
     self.events.notify()
     self._widget_bot_notify()
     return {'project': project}
@@ -1385,7 +1392,7 @@ class ProjectsMixin:
       task_members = set(assignees)
       if project['pm_principal_id']:
         task_members.add(project['pm_principal_id'])
-      cid, removed = self._ensure_group_conversation(
+      cid, removed, wakeups_changed = self._ensure_group_conversation(
         c, 'task', f'task:{tid}', pid, tid, task_members, now, return_removed=True,
       )
       shared_changed = (
@@ -1415,6 +1422,10 @@ class ProjectsMixin:
       task = next(t for t in pv['tasks'] if t['id'] == tid)
       if not allow_read_all:
         self._scrub_agent_task_views(c, actor, [task], allow_read_all=False)
+      if wakeups_changed:
+        self.events.append(c, 'wakeup')
+    if wakeups_changed:
+      self._refresh_committed_wakeups()
     self.watchdog_note_enabled(wd_enabled)
     self.events.notify()
     self.note_wakeup_signal()

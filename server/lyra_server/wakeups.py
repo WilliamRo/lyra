@@ -25,6 +25,7 @@ import re
 import threading
 
 from .ci import BRANCH_RE as CI_BRANCH_RE, FINAL_STATES as CI_FINAL_STATES, MAX_BRANCH as CI_MAX_BRANCH, task_for_branch
+from . import wakeup_schedule
 from .events import ApiError
 from .registry import can_read_all
 from .guest_redact import reject_secrets
@@ -54,6 +55,11 @@ ROW_CAP = 24
 RETRY_DELAYS_SEC = (30, 60, 120, 240, 480)
 RETENTION_DAYS = 30
 SWEEP_FULL_INTERVAL_SEC = 60.0
+SCHEDULE_LIMIT = 20
+ON_TIME_TOLERANCE_SEC = 60
+# A lease means the agent already woke, even before the delivery acknowledgement.
+_QUEUED = ("m.state='waiting' AND (m.lease_until IS NULL OR m.lease_until < ?) "
+           "AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.message_id=m.id AND d.lease_until>=?)")
 
 _SET_FIELDS = frozenset((
   'conversation_id', 'kind', 'due_at', 'delay_sec', 'at', 'timeout_sec',
@@ -214,7 +220,9 @@ def _wakeup_row_view(row, *, include_note=True, principal=None, cancelled_by_pri
     'fired_at': row['fired_at'],
     'finished_at': row['finished_at'],
   }
-  if include_note:
+  if row['schedule_id'] is not None:
+    out.update(schedule_id=row['schedule_id'], scheduled_for=row['scheduled_for'])
+  elif include_note:
     out['note'] = row['note']
   if principal is not None:
     out['principal'] = {
@@ -262,8 +270,10 @@ class WakeupsMixin:
       "FROM agent_wakeups w JOIN messages m ON m.id=w.message_id "
       "WHERE w.state='fired' AND m.state='waiting'"
     ).fetchone()
+    scheduled = c.execute("SELECT min(next_due_at) FROM agent_wakeup_schedules WHERE status='active'").fetchone()[0]
     ttl = float(self.settings.message_ttl_sec)
     with self._wakeup_lock:
+      self._wakeup_next_schedule = scheduled
       self._wakeup_has_armed = bool(armed and armed['n'])
       self._wakeup_next_due = armed['next_due'] if (armed and armed['n']) else None
       self._wakeup_has_fired = bool(fired and fired['n'])
@@ -788,6 +798,10 @@ class WakeupsMixin:
 
       where = ["(w.state='armed' OR COALESCE(w.finished_at, w.fired_at, w.created_at) >= ?)"]
       args = [cutoff]
+      if actor['kind'] == 'agent':
+        where.append('(w.schedule_id IS NULL OR (w.principal_id=? AND EXISTS (SELECT 1 FROM conversation_members cm '
+                     'WHERE cm.conversation_id=w.conversation_id AND cm.principal_id=w.principal_id)))')
+        args.append(actor['id'])
       if not show_all:
         where.append('w.principal_id=?')
         args.append(actor['id'])
@@ -921,6 +935,9 @@ class WakeupsMixin:
       if not w:
         raise ApiError(404, 'no_wakeup', 'unknown wakeup')
       is_own = (w['principal_id'] == actor['id'])
+      if w['schedule_id'] is not None:
+        self._schedule_actor(c, actor, write=True)
+        self._schedule_access(c, actor, w['schedule_id'])
       if not is_own and not supervisor:
         raise ApiError(404, 'no_wakeup', 'unknown wakeup')
 
@@ -977,13 +994,251 @@ class WakeupsMixin:
                           (updated['principal_id'],)).fetchone()
       actor_p = c.execute('SELECT id, kind, handle, display_name, role FROM principals WHERE id=?',
                           (actor['id'],)).fetchone()
-      self._refresh_wakeup_cache(c)
       self.events.append(c, 'wakeup')
 
+    self._refresh_committed_wakeups()
     self.events.notify()
     return {'wakeup': _wakeup_row_view(
       updated, include_note=True, principal=owner_p, cancelled_by_principal=actor_p, can_cancel=False,
     )}
+
+  # Recurring schedules share delivery, rate limits and claim-time checks with one-time timers.
+  def _schedule_actor(self, c, actor, *, agent_only=False, write=False):
+    if not actor or actor['kind'] not in ('owner', 'agent') or (agent_only and actor['kind'] != 'agent'):
+      raise ApiError(403, 'forbidden', 'schedule access denied')
+    if actor['kind'] == 'agent':
+      if not c.execute("SELECT 1 FROM principals WHERE id=? AND kind='agent' AND status='admitted'",
+                       (actor['id'],)).fetchone():
+        raise ApiError(403, 'forbidden', 'agent is not admitted')
+      tiers = self._active_turn_tiers(c, actor['id'], self.now()) if write else ()
+      if 'guest' in tiers:
+        raise ApiError(403, 'wakeup_guest_turn', 'cannot manage schedules during a Guest or widget-bot turn')
+      return 'system' if 'system' in tiers else 'agent'
+
+  def _schedule_access(self, c, actor, sid):
+    row = c.execute('SELECT * FROM agent_wakeup_schedules WHERE id=?',
+                    (_clean_pos_int(sid, 'schedule_id'),)).fetchone()
+    if not row:
+      raise ApiError(404, 'no_schedule', 'unknown schedule')
+    if actor['kind'] != 'owner' and (actor['id'] != row['principal_id']
+                                    or not self._can_chat(c, row['conversation_id'], actor)):
+      raise ApiError(403, 'forbidden', 'schedule access denied')
+    return row
+
+  @staticmethod
+  def _schedule_audit(c, sid, pid, actor, action, now, *, slot=None, reason=None):
+    c.execute('INSERT INTO agent_wakeup_schedule_audit(schedule_id,target_principal_id,actor_principal_id,'
+              'action,scheduled_for,reason,created_at) VALUES (?,?,?,?,?,?,?)',
+              (sid, pid, actor['id'] if actor else None, action, slot, reason, now))
+
+  def _schedule_views(self, c, where, args):
+    # Allow-list only. Notes, dedupe keys, audit reasons and message contents stay private.
+    now = self.now()
+    rows = c.execute(f"""
+      SELECT s.id,s.principal_id,s.conversation_id,s.kind,s.time_hhmm,s.weekdays,s.timezone,
+             s.misfire_policy,s.grace_sec,s.status,s.next_due_at,s.last_scheduled_for,s.last_fired_at,
+             CASE WHEN s.last_outcome='fired' AND {_QUEUED} THEN 'queued'
+                  WHEN s.last_outcome='fired' AND m.state='cancelled' THEN 'cancelled'
+                  ELSE s.last_outcome END AS last_outcome,
+             cv.kind AS conversation_kind, COALESCE(t.title,p.name) AS conversation_title,
+             a.handle, a.display_name,
+             min(20,(SELECT count(*) FROM agent_wakeups w WHERE w.schedule_id=s.id) +
+                    (SELECT count(*) FROM agent_wakeup_schedule_audit h
+                     WHERE h.schedule_id=s.id AND h.action='misfire_skip')) AS run_count
+        FROM agent_wakeup_schedules s
+        JOIN principals a ON a.id=s.principal_id
+        JOIN conversations cv ON cv.id=s.conversation_id
+        LEFT JOIN tasks t ON t.id=cv.task_id
+        LEFT JOIN projects p ON p.id=cv.project_id
+        LEFT JOIN agent_wakeups last ON last.id=s.last_wakeup_id
+        LEFT JOIN messages m ON m.id=last.message_id
+       WHERE {where}
+       ORDER BY s.next_due_at IS NULL, s.next_due_at, s.updated_at DESC, s.id DESC
+    """, (now, now, *args))
+    items = []
+    for r in rows:
+      item = dict(r)
+      item['weekdays'] = [int(x) for x in r['weekdays'].split(',') if x]
+      item['principal'] = {'id': r['principal_id'], 'handle': item.pop('handle'),
+                           'display_name': item.pop('display_name')}
+      items.append(item)
+    return items
+
+  def wakeup_schedule_list(self, actor, *, status=None, conversation_id=None):
+    with self.db.read() as c:
+      self._schedule_actor(c, actor)
+      now = self.now()
+      where, args = [], []
+      if actor['kind'] == 'agent':
+        where.append('s.principal_id=? AND EXISTS (SELECT 1 FROM conversation_members cm '
+                     'WHERE cm.conversation_id=s.conversation_id AND cm.principal_id=s.principal_id)')
+        args.append(actor['id'])
+      if conversation_id is not None:
+        where.append('s.conversation_id=?')
+        args.append(_clean_pos_int(conversation_id, 'conversation_id'))
+      if status is None:
+        where.append("s.status IN ('active','paused')")
+      elif status in ('active', 'paused', 'cancelled', 'all'):
+        where.append("(s.status!='cancelled' OR s.cancelled_at>=?)")
+        args.append(now - RETENTION_DAYS * 86400)
+        if status != 'all':
+          where.append('s.status=?')
+          args.append(status)
+      else:
+        raise _bad('invalid schedule status')
+      return {'schedules': self._schedule_views(c, ' AND '.join(where), args), 'now': now}
+
+  def wakeup_schedule_runs(self, actor, sid):
+    with self.db.read() as c:
+      self._schedule_actor(c, actor)
+      self._schedule_access(c, actor, sid)
+      now = self.now()
+      runs = c.execute(f"""
+        SELECT w.id AS wakeup_id,w.scheduled_for,w.fired_at,
+               CASE WHEN w.state='fired' AND {_QUEUED} THEN 'queued'
+                    WHEN w.state='fired' AND m.state='cancelled' THEN 'cancelled'
+                    WHEN w.state='obsolete' THEN 'cancelled' ELSE w.state END AS outcome
+          FROM agent_wakeups w LEFT JOIN messages m ON m.id=w.message_id WHERE w.schedule_id=?
+        UNION ALL
+        SELECT NULL,scheduled_for,NULL,'skipped_misfire' FROM agent_wakeup_schedule_audit
+         WHERE schedule_id=? AND action='misfire_skip'
+        ORDER BY scheduled_for DESC, wakeup_id DESC LIMIT 20
+      """, (now, now, sid, sid))
+      return {'schedule_id': sid, 'runs': [dict(r) for r in runs]}
+
+  def _refresh_committed_wakeups(self):
+    # Read after commit under the writer lock so a stale snapshot can't overwrite a newer deadline.
+    with self.db.lock:
+      self._refresh_wakeup_cache(self.db.conn)
+
+  def _schedule_changed(self, c, sid):
+    self.events.append(c, 'wakeup')
+    return {'schedule': self._schedule_views(c, 's.id=?', (sid,))[0]}
+
+  def wakeup_schedule_set(self, actor, data):
+    with self.db.tx() as c:
+      authority = self._schedule_actor(c, actor, agent_only=True, write=True)
+      allowed = {'conversation_id', 'kind', 'time_hhmm', 'weekdays', 'timezone', 'misfire_policy',
+                 'grace_sec', 'note', 'key', 'dedupe_key'}
+      if not isinstance(data, dict) or set(data) - allowed or ('key' in data and 'dedupe_key' in data):
+        raise _bad('invalid schedule fields')
+      pid, cid = actor['id'], _clean_pos_int(data.get('conversation_id'), 'conversation_id')
+      conv = c.execute('SELECT kind,task_id FROM conversations WHERE id=?', (cid,)).fetchone()
+      if not conv or conv['kind'] not in ALLOWED_CONV_KINDS or not self._can_chat(c, cid, actor):
+        raise ApiError(403, 'not_member', 'a supported member conversation is required')
+      spec = wakeup_schedule.rule(data)
+      key = data.get('key', data.get('dedupe_key', 'default'))
+      if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}', key):
+        raise _bad('key must be 1 to 128 plain identifier characters')
+      note = _clean_note(data.get('note'))
+      now = self.now()
+      existing = c.execute("SELECT * FROM agent_wakeup_schedules WHERE principal_id=? AND conversation_id=? "
+                           "AND dedupe_key=? AND status IN ('active','paused')", (pid, cid, key)).fetchone()
+      due = wakeup_schedule.surrounding_slots(*spec[1:4], now)[1]
+      if existing:
+        sid, action = existing['id'], 'update'
+        # An idempotent retry must neither resume a paused schedule nor jump over an overdue slot.
+        if all(existing[k] == value for k, value in zip(('kind', 'time_hhmm', 'weekdays', 'timezone'), spec[:4])):
+          due = existing['next_due_at']
+        c.execute("UPDATE agent_wakeup_schedules SET kind=?,time_hhmm=?,weekdays=?,timezone=?,"
+                  "misfire_policy=?,grace_sec=?,set_authority=?,note=?,updated_at=?,next_due_at=? WHERE id=?",
+                  (*spec, authority, note, now, None if existing['status'] == 'paused' else due, sid))
+      else:
+        count = c.execute("SELECT count(*) FROM agent_wakeup_schedules WHERE principal_id=? "
+                          "AND status IN ('active','paused')", (pid,)).fetchone()[0]
+        if count >= SCHEDULE_LIMIT:
+          raise ApiError(429, 'schedule_limit', f'maximum of {SCHEDULE_LIMIT} active or paused schedules per agent')
+        action = 'create'
+        sid = c.execute('INSERT INTO agent_wakeup_schedules(principal_id,conversation_id,task_id,kind,time_hhmm,'
+                        'weekdays,timezone,misfire_policy,grace_sec,set_authority,note,dedupe_key,next_due_at,'
+                        'created_at,updated_at) '
+                        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                        (pid, cid, conv['task_id'], *spec, authority, note, key, due, now, now)).lastrowid
+      self._schedule_audit(c, sid, pid, actor, action, now)
+      result = self._schedule_changed(c, sid)
+    self._refresh_committed_wakeups()
+    self.events.notify()
+    return {**result, 'created': action == 'create'}
+
+  @staticmethod
+  def _cancel_schedule_in_tx(c, sid, cancelled_by, now):
+    c.execute("UPDATE agent_wakeups SET state='cancelled',cancelled_by=?,finished_at=?,reason='schedule cancelled' "
+              "WHERE schedule_id=? AND state='armed'", (cancelled_by, now, sid))
+    c.execute("UPDATE agent_wakeup_schedules SET status='cancelled',next_due_at=NULL,cancelled_at=?,"
+              "cancelled_by=?,updated_at=? WHERE id=?", (now, cancelled_by, now, sid))
+
+  def _retire_removed_schedules(self, c, cid, removed, now):
+    marks = ','.join('?' * len(removed))
+    plans = c.execute("SELECT id,principal_id FROM agent_wakeup_schedules WHERE conversation_id=? "
+                      f"AND principal_id IN ({marks}) AND status IN ('active','paused')",
+                      (cid, *removed)).fetchall()
+    for sid, pid in plans:
+      self._cancel_schedule_in_tx(c, sid, None, now)
+      self._schedule_audit(c, sid, pid, None, 'cancel', now, reason='removed from chat')
+    return bool(plans)
+
+  def wakeup_schedule_control(self, actor, sid, action, reason=None):
+    with self.db.tx() as c:
+      self._schedule_actor(c, actor, write=True)
+      s = self._schedule_access(c, actor, sid)
+      now = self.now()
+      reason = _clean_cancel_reason(reason)
+      if action == 'pause' and s['status'] == 'active':
+        c.execute("UPDATE agent_wakeup_schedules SET status='paused',next_due_at=NULL,paused_at=?,updated_at=? "
+                  "WHERE id=?", (now, now, sid))
+      elif action == 'resume' and s['status'] == 'paused':
+        due = wakeup_schedule.surrounding_slots(s['time_hhmm'], s['weekdays'], s['timezone'], now)[1]
+        c.execute("UPDATE agent_wakeup_schedules SET status='active',next_due_at=?,paused_at=NULL,updated_at=? "
+                  "WHERE id=?", (due, now, sid))
+      elif action == 'cancel' and s['status'] != 'cancelled':
+        self._cancel_schedule_in_tx(c, sid, actor['id'], now)
+      else:
+        raise ApiError(409, 'schedule_state', 'the schedule is no longer in the required state')
+      self._schedule_audit(c, sid, s['principal_id'], actor, action, now, reason=reason)
+      result = self._schedule_changed(c, sid)
+    self._refresh_committed_wakeups()
+    self.events.notify()
+    return result
+
+  def _materialize_schedules(self, c, now):
+    """Called in the sweep's BEGIN IMMEDIATE. Advance the calendar independently of delivery."""
+    due = c.execute("SELECT * FROM agent_wakeup_schedules WHERE status='active' AND next_due_at<=? "
+                    "ORDER BY next_due_at,id", (now,)).fetchall()
+    for s in due:
+      sid, pid, cid = s['id'], s['principal_id'], s['conversation_id']
+      try:
+        latest, future = wakeup_schedule.surrounding_slots(s['time_hhmm'], s['weekdays'], s['timezone'], now)
+      except ApiError:
+        # A removed timezone database must not stall unrelated wakeups.
+        c.execute("UPDATE agent_wakeup_schedules SET status='paused',paused_at=?,next_due_at=NULL,updated_at=? "
+                  "WHERE id=?", (now, now, sid))
+        self._schedule_audit(c, sid, pid, None, 'pause', now, reason='timezone unavailable')
+        continue
+      tolerance = ON_TIME_TOLERANCE_SEC if s['misfire_policy'] == 'skip' else s['grace_sec']
+      if now - latest > tolerance:
+        self._schedule_audit(c, sid, pid, None, 'misfire_skip', now, slot=latest, reason='skipped')
+        c.execute("UPDATE agent_wakeup_schedules SET next_due_at=?,last_scheduled_for=?,"
+                  "last_outcome='skipped_misfire',updated_at=? WHERE id=?", (future, latest, now, sid))
+        continue
+      if latest > s['next_due_at']:
+        self._schedule_audit(c, sid, pid, None, 'misfire_skip', now, slot=s['next_due_at'], reason='coalesced')
+      # The one-shot API namespaces user keys as custom:... and cannot produce schedule:...
+      task = c.execute('SELECT active_worker_principal_id,status FROM tasks WHERE id=?', (s['task_id'],)).fetchone()
+      cur = c.execute("""
+        INSERT INTO agent_wakeups(principal_id,conversation_id,task_id,kind,due_at,note,dedupe_key,
+          set_authority,set_worker_id,set_task_closed,set_message_id,created_at,schedule_id,scheduled_for)
+        VALUES (?,?,?,'time',?,?,?,?,?,?,(SELECT max(id) FROM messages WHERE conversation_id=?),?,?,?)
+        ON CONFLICT(schedule_id,scheduled_for) WHERE schedule_id IS NOT NULL DO NOTHING
+      """, (pid, cid, s['task_id'], now, s['note'], f'schedule:{sid}:{int(latest)}', s['set_authority'],
+            task['active_worker_principal_id'] if task else None,
+            int(bool(task and task['status'] in CLOSED_TASK_STATUSES)), cid, now, sid, latest))
+      if cur.rowcount:
+        c.execute("UPDATE agent_wakeup_schedules SET last_scheduled_for=?,last_wakeup_id=?,"
+                  "last_outcome='armed',updated_at=?,next_due_at=? WHERE id=?",
+                  (latest, cur.lastrowid, now, future, sid))
+      else:
+        c.execute('UPDATE agent_wakeup_schedules SET next_due_at=?,updated_at=? WHERE id=?', (future, now, sid))
+    return bool(due)
 
   # --- sweeper & firing ------------------------------------------------------
 
@@ -993,18 +1248,20 @@ class WakeupsMixin:
     with self._wakeup_lock:
       has_armed = self._wakeup_has_armed
       has_fired = self._wakeup_has_fired
-      if not has_armed and not has_fired:
-        return False
+      due_schedule = self._wakeup_next_schedule is not None and self._wakeup_next_schedule <= now
       sig_gen = self._wakeup_signal_gen
       full_due = has_armed and (self._wakeup_dirty or (now - self._wakeup_last_full >= SWEEP_FULL_INTERVAL_SEC))
       due_armed = has_armed and (full_due or (self._wakeup_next_due is not None and now >= self._wakeup_next_due))
       due_fired = has_fired and (self._wakeup_next_fired_exp is not None and now >= self._wakeup_next_fired_exp)
-      if not due_armed and not due_fired:
+      if not due_armed and not due_fired and not due_schedule:
         return False
 
     fired_any = False
     changed = False
     with self.db.tx() as c:
+      if due_schedule:
+        changed = self._materialize_schedules(c, now)
+        due_armed = True
       if due_armed:
         lyra = c.execute("SELECT * FROM principals WHERE kind='system' AND status='admitted' LIMIT 1").fetchone()
         armed = c.execute(
@@ -1327,7 +1584,7 @@ class WakeupsMixin:
   def _decorate_claimed_wakeup(self, c, agent, view, now):
     """Attach private note, live task/CI/chat state, fixed reminder, and authority on claim only."""
     w = c.execute('SELECT * FROM agent_wakeups WHERE message_id=?', (view['id'],)).fetchone()
-    if w is None:
+    if w is None or w['principal_id'] != agent['id']:
       return False
 
     lines = ['', '--- Private wakeup context (visible only to you) ---']

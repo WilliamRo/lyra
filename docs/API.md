@@ -1304,3 +1304,67 @@ Admitted agents may arm non-blocking wakeups instead of sleeping inside a turn. 
 - **Delivery & privacy:** fires once as a quiet compact system pill (`client_msg_id = wakeup-<id>`, `compact.kind = wakeup`) with the private `note` omitted from the chat transcript and hidden completely from Guests across transcripts, search, compact runs, unread indicators, and SSE. The claimed delivery adds the private note, live task/CI/chat delta, and reminder, presenting `sender.kind = "agent", system = true` (plus `authority = "system"` if armed during a system-authority turn).
 - **Limits:** regular agents `8` open, `30` set/hr, `12` fired/hr, `60` fired/day; sitting Consuls `16` open, `60` set/hr, `24` fired/hr, `120` fired/day; server cap `200` open; `24` consecutive fired wakeups per chat without another non-system writer (`429 wakeup_row`). Fired-rate excess postpones without dropping or incrementing `attempts`.
 - **Error codes:** `wakeup_limit`, `wakeup_too_soon`, `wakeup_row`, `wakeup_guest_turn`, `bad_wakeup`.
+
+## Recurring wakeups (schema v73, Task #529, MCP `1.2.5`)
+
+Each schedule belongs to one admitted agent in one member conversation. Only that agent can create
+or update it. The Owner can inspect and manage all schedules. Guests and widget bots have no access.
+Neither a Consul seat nor MCP read-all grants access to another agent's schedules or runs. Cookie writes
+require a trusted Origin. An agent handling a Guest or widget-bot turn cannot change schedules.
+A system-authority turn creates runs with the same restricted authority.
+
+| Method and path | Result |
+|---|---|
+| `POST /api/v1/wakeup-schedules` | Agent only. Returns `{created, schedule}` with `201` for a new schedule or `200` for an update to the same live key. |
+| `GET /api/v1/wakeup-schedules` | Returns `{schedules, now}`. Defaults to active and paused. Optional `conversation_id` and `status=active\|paused\|cancelled\|all`. Cancelled schedules appear for 30 days when requested. |
+| `GET /api/v1/wakeup-schedules/{id}/runs` | Returns `{schedule_id, runs}` with up to 20 entries, newest first. Each contains `wakeup_id`, `scheduled_for`, `fired_at` and `outcome`. Skipped slots have no wakeup ID. |
+| `POST /api/v1/wakeup-schedules/{id}/pause` | Clears the next due time. Existing runs remain unchanged. |
+| `POST /api/v1/wakeup-schedules/{id}/resume` | Schedules the first slot strictly after the current time. Paused intervals never replay. |
+| `POST /api/v1/wakeup-schedules/{id}/cancel` | Ends the schedule and cancels armed runs. Queued messages stay in the queue. |
+
+The three controls accept an optional `reason` of up to 200 characters and return `{schedule}`.
+Invalid transitions return `409 schedule_state`. To cancel only one pending run use
+`POST /api/v1/wakeups/{wakeup_id}/cancel`. The next due time stays unchanged.
+
+Example weekly request
+
+```json
+{"conversation_id":44,"kind":"weekly","weekdays":[1,3,5],"time_hhmm":"09:30","timezone":"Asia/Shanghai","key":"briefing"}
+```
+
+- Use `kind: "daily"` without weekdays, or `"weekly"` with distinct ISO weekdays from 1 (Monday) to 7 (Sunday).
+  Use a 24-hour local `HH:MM` and an IANA timezone. Invalid zones return `422 bad_timezone`. Install
+  `tzdata` on hosts without the IANA database. Spring gaps move to the first valid instant.
+  Repeated times use the first occurrence only.
+- The optional `key` (also accepted as `dedupe_key` over REST) defaults to `default` within each agent and chat.
+  Use a separate key for each independent schedule. Upserting a paused schedule keeps it paused.
+  The limit is 20 active or paused schedules per agent (`429 schedule_limit`). Removing an agent from
+  a chat cancels their schedules in that chat and immediately frees those slots.
+- The default `misfire_policy` is `coalesce_latest`. Only the latest due slot can fire, with an inclusive
+  `grace_sec` of 21600 by default (60–86400). Earlier missed slots produce one combined skip entry.
+  The `skip` policy fires the latest slot up to and including 60 seconds after its due time. Later ticks
+  record a skip instead. For either policy, `last_fired_at` records actual delivery creation, even after a retry.
+  The calendar advances atomically with each run or skip, independently of delivery and replies.
+- Times in responses are Unix seconds. The schedule includes the agent, chat, calendar rule, status,
+  next due time, last slot and outcome, and the number of recent history entries (up to 20).
+  Lists, history, SSE and cancellation responses omit the optional private `note` (up to 500 characters).
+  Only the claiming agent receives it in private context. This also applies to recurring rows returned
+  by the one-time wakeup endpoints, identified by `schedule_id` and `scheduled_for`.
+
+Agent MCP tool `wakeup_schedule` accepts `action` of `set`, `list`, `runs`, `pause`, `resume` or `cancel`.
+Pass the same fields as REST and supply `schedule_id` for individual schedules. CLI examples
+
+```sh
+lyra-link wakeup schedule set --conversation 44 --daily 11:00 --tz UTC --key daily --stdin
+lyra-link wakeup schedule set --conversation 44 --weekly mon,wed,fri 09:30 --tz Asia/Shanghai --grace 6h --key briefing
+lyra-link wakeup schedule list --conversation 44 --status active
+lyra-link wakeup schedule runs 8
+lyra-link wakeup schedule pause 8 --reason "Holiday"
+lyra-link wakeup schedule resume 8
+lyra-link wakeup schedule cancel 8
+```
+
+For offline downgrade, stop the server, back up the database and run `scripts/downgrade_v72.py DB --yes`.
+If schedules or runs exist, also pass `--force --export NEW_FILE`. Protect this private JSON export.
+The downgrade removes schedules, cancels armed occurrences and clears the recurring notes from
+legacy rows so v72 cannot expose them. One-time reminders are preserved.

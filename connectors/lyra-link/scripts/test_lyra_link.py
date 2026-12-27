@@ -4436,6 +4436,34 @@ class TaskCliPolishTests(Base):
     self.assertIn('FAILED    server suite  345 ms - FAIL: test_x', verbose)
     self.assertEqual(lyra_link.ci_summary({'latest': [], 'runs': []}, checks=True), 'No CI runs.')
 
+  def test_recurring_wakeup_cli(self):
+    from lyralib.client import Client
+    client = Client('http://127.0.0.1:8080')
+    base = '/api/v1/wakeup-schedules'
+    with patch.object(lyra_link, '_resolve', return_value='example'), patch.object(lyra_link, '_client', return_value=client), \
+         patch.object(client, 'request', return_value={}) as req, contextlib.redirect_stdout(io.StringIO()):
+      def run(*args):
+        self.assertEqual(lyra_link.main(['wakeup', 'schedule', *args, '--handle', 'example']), 0)
+      with patch.object(sys, 'stdin', io.StringIO('brief')):
+        run('set', '--conversation', '44', '--weekly', 'fri,mon,wed', '09:30', '--tz', 'Asia/Shanghai',
+            '--misfire', 'skip', '--grace', '1h30m', '--key', 'report', '--stdin')
+      req.assert_called_with('POST', base, {
+        'conversation_id': 44, 'kind': 'weekly', 'time_hhmm': '09:30', 'weekdays': [1, 3, 5],
+        'timezone': 'Asia/Shanghai', 'misfire_policy': 'skip', 'grace_sec': 5400, 'key': 'report', 'note': 'brief',
+      }, retries=0)
+      run('set', '--conversation', '44', '--daily', '11:00', '--tz', 'UTC', '--note', 'daily')
+      req.assert_called_with('POST', base, {
+        'conversation_id': 44, 'kind': 'daily', 'time_hhmm': '11:00', 'timezone': 'UTC',
+        'misfire_policy': 'coalesce_latest', 'grace_sec': 21600, 'note': 'daily',
+      }, retries=0)
+      run('list', '--conversation', '44', '--status', 'active')
+      req.assert_called_with('GET', base + '?conversation_id=44&status=active')
+      run('runs', '8')
+      req.assert_called_with('GET', base + '/8/runs')
+      for op in ('pause', 'resume', 'cancel'):
+        run(op, '8', '--reason', 'review')
+        req.assert_called_with('POST', base + '/8/' + op, {'reason': 'review'}, retries=0)
+
   def test_wakeup_cli_set_list_cancel_at_rollover_and_turnstate_exemption(self):
     from datetime import datetime, timezone, timedelta
     tz8 = timezone(timedelta(hours=8))
