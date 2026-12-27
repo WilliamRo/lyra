@@ -304,7 +304,7 @@ class Task514FigureE2E(_Runway, t485._Links):
     c = self.page()
     c.eval(FAST)
     self.show(c, mid)
-    self.assertEqual(self.frame(c, 'Figure', '[LyraWidget.features.headerRunway, Object.isFrozen(LyraWidget.island), Object.keys(LyraWidget.island).join()]'), [4, True, 'set,clear,onRunway'])
+    self.assertEqual(self.frame(c, 'Figure', '[LyraWidget.features.headerRunway, Object.isFrozen(LyraWidget.island), Object.keys(LyraWidget.island).join()]'), [5, True, 'set,clear,onRunway'])
     off = {'on': False, 'mobile': False, 'state': 'hidden', 'width': 0, 'taken': False, 'mode': 'auto', 'label': ''}
     self.assertEqual(self.frame(c, 'Figure', '__boot'), {'on': False, 'runway': off})
     self.assertEqual(self.frame(c, 'Figure', 'told'), [off])
@@ -441,6 +441,83 @@ class Task514FigureE2E(_Runway, t485._Links):
     self.assertEqual(said(clips=awake, actions=figure()['actions'][:2]), 'auto')             # a figure that cannot sleep
     self.assertEqual(said(mode='rest'), 'rest')                                              # the widget has asked the reader
     self.kept(mid, 'rest')
+    self.clean(c)
+
+  def test_authored_curves_outlive_the_app(self):
+    """Pin two paths, close the second app mid-stroke and reload in a chat without widgets."""
+    def drawing(curve=None):
+      # A stationary first dot provides exactly the same root and nib on every board clock.
+      pen = {'size': [36, 12], 'fill': 'ink', 'strokes': [[32, 0, 32, 0], [0, 0, 80, 0]], 'ms': 3600,
+             'brush': {'shape': 3, 'reach': 40, 'timing': [[3, 1], [9, 1]]}}
+      scene = {'steps': [{'wait': 3800, 'props': {'pen': [[0, 0]]}}]}
+      fig = figure(props={'pen': pen}, scenes={'draw': scene})
+      if curve is not None:
+        fig['curve'] = curve
+      return line(runway=fig)
+
+    # Shorten idle waits and disable random travel between scenes. Measure the actual SVG ribbon between its two edges.
+    clock = 'window.__pace = { scene: 1, stroll: 0, walk: [4600, 4601] };' + FAST
+    measure = r"""window.sample = () => {
+      const p = document.querySelectorAll('.atrium-figure path')[3], prop = document.querySelector('.atrium-prop');
+      const d = p?.getAttribute('d')?.match(/-?[\d.]+/g)?.map(Number);
+      if (!prop || d?.length !== 100) return;
+      const point = j => [0, 1].map(k => (d[2*j+k] + d[2*(49-j)+k]) / 2);
+      const [[x,y],[mx,my],[tx,ty]] = [0,12,24].map(point);
+      if (x !== 108 || y !== 58 || ty !== 64 || tx <= 0 || tx >= 80) return;
+      const dx = tx - x, dy = ty - y;
+      return {tx, prop, d, mid: [mx, my], bend: ((my-y)*dx - (mx-x)*dy) / (dx*dx + dy*dy)};
+    }; true"""
+    first, c = self.bare(drawing([0, 0]), fast=clock)
+    c.eval(measure)
+    c.wait_for('sample()?.tx === 32 && Math.abs(sample().bend) < .001 && (window.straight = sample().d, true)', timeout=10)
+    second = self.widget(self.HTML % ('Second', J(drawing([20, 20]))), 'Second')
+    self.turn_on(second)
+    self.launch(c, second)
+    self.assertTrue(self.frame(c, 'Second', '__boot.then(r => r.on)'))
+    end = time.time() + 8
+    while time.time() < end:
+      saved = [i['runway']['sha'] for i in self.bar() if i.get('runway')]
+      if len(saved) == 2:
+        break
+      time.sleep(.1)
+    self.assertEqual(len(set(saved)), 2)
+    self.owner.call('DELETE', f'/api/v1/atrium/bar/{first}')
+    arc = "document.querySelector('.atrium-figure')?.ariaLabel === 'Second' && Math.abs(sample()?.bend - .15) < .001"
+    c.wait_for(arc + ' && sample().tx === 32 && sample().d.join() !== straight.join()', timeout=12)
+    c.wait_for(arc + """ && sample().tx < 25 && (() => {
+      window.beforeClose = sample();
+      document.querySelector('.lw-card.is-floating .is-tl-red').click();
+      return true;
+    })()""", timeout=10)
+    closed = "!document.querySelector('.lw-card, iframe')"
+    c.wait_for(closed, timeout=5)
+    c.wait_for(arc + ' && sample().prop === beforeClose.prop && sample().tx > beforeClose.tx + 8', timeout=3)
+    c.wait_for(arc + ' && !beforeClose.prop.isConnected && sample().tx < 35', timeout=10)
+    self.assertTrue(c.eval(closed))
+    self.clean(c)
+
+    c.send('Page.addScriptToEvaluateOnNewDocument', {'source': clock})
+    c.send('Page.reload')
+    c.wait_for('!window.beforeClose && typeof S !== "undefined" && !!S.board', timeout=20)
+    c.eval(measure)
+    c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'forced-colors', 'value': 'active'}]})
+    c.wait_for(arc + ' && sample().tx < 35', timeout=12)
+    c.wait_for(arc + ' && sample().tx > 45', timeout=4)
+    self.assertTrue(c.eval(closed))
+    c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-reduced-motion', 'value': 'reduce'}]})
+    c.wait_for("!document.querySelector('.atrium-prop') && !sample()", timeout=5)
+    c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-reduced-motion', 'value': 'no-preference'}]})
+    c.wait_for(arc, timeout=10)
+    self.owner.call('DELETE', f'/api/v1/atrium/bar/{second}')
+    c.wait_for("!document.querySelector('#atrium-runway, .atrium-prop')", timeout=8)
+    self.assertEqual(self.bar(), [])
+
+    # Re-pin with no curve. At the same dot this is the original version 4 midpoint.
+    c.send('Emulation.setEmulatedMedia', {'features': []})
+    self.turn_on(first, drawing())
+    c.wait_for("sample()?.tx === 32 && (window.legacy = sample().mid, true)", timeout=10)
+    for got, want in zip(c.eval('legacy'), (66.77, 9.65)):
+      self.assertAlmostEqual(got, want, delta=.02)
     self.clean(c)
 
   def test_one_figure_at_a_time(self):

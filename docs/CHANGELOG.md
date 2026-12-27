@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **App-defined header curves (Task #538, no schema change).** With `LyraWidget.features.headerRunway >= 5`,
+  apps can set a shared `runway.curve` or a per-prop `brush.curve`. The saved figure plays independently
+  after the app closes and after a board reload. Existing figures keep their version 4 bend.
+
 - **Stroke tracking in the header (Task #533, no schema change).** A timed written prop can guide a flexible outline
   as it draws. Optional width profiles, stroke timing and tilt share the same pen position. Include the new
   `brush` field only when `LyraWidget.features.headerRunway >= 4`.

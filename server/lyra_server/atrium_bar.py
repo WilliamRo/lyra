@@ -511,13 +511,21 @@ def _mode(value, clips, where):
 
 # --- 1.2 What is there only for a while: props, and the scenes they come up in (Task #517) ---
 
+def _brush_curve(value, where):
+  # JSON numbers such as 1.0 and -0.0 are whole numbers in the browser. Store the same integers.
+  return [_whole(int(n) if type(n) is float and n.is_integer() else n, -100, 100, where)
+          for n in _list(value, 2, 2, where)]
+
+
 def _brush(value, shapes, pen, where):
   """A flexible shape that follows the nib, with optional stroke weights and timing."""
-  _only(value, ('shape', 'reach', 'aim', 'pressure', 'timing'), where)
+  _only(value, ('shape', 'reach', 'curve', 'aim', 'pressure', 'timing'), where)
   i = _whole(value.get('shape'), 0, len(shapes) - 1, f'{where}.shape')
   if shapes[i].get('open') or 'ms' not in pen:
     _bad(f'{where}: needs a closed shape and timed strokes')
   out = {'shape': i, 'reach': _whole(value.get('reach'), 1, 48, f'{where}.reach')}
+  if 'curve' in value:
+    out['curve'] = _brush_curve(value['curve'], f'{where}.curve')
   if value.get('aim') is not None:
     a, b = [_whole(v, 0, len(shapes) - 1, f'{where}.aim') for v in _list(value['aim'], 2, 2, f'{where}.aim')]
     if a > b or a <= i <= b:
@@ -676,7 +684,7 @@ def _action(value, runway, where):
 def _runway(value, where):
   """A small figure for the free part of the header: shapes, poses made of points, clips made of poses, and scenes made of
   clips and props. It says nothing about where it is or how often it moves. That is up to the board."""
-  _only(value, ('size', 'grid', 'shapes', 'poses', 'clips', 'idle', 'night', 'props', 'scenes', 'actions') + RUNWAY_HEAD, where)
+  _only(value, ('size', 'grid', 'shapes', 'poses', 'clips', 'idle', 'night', 'props', 'curve', 'scenes', 'actions') + RUNWAY_HEAD, where)
   out = {'size': _size(value.get('size'), (8, 64), (8, 36), f'{where}.size')}
   grid = 1 if value.get('grid') is None else _whole(value['grid'], 1, 8, f'{where}.grid')
   if grid > 1:                                     # so many steps in one px
@@ -695,6 +703,10 @@ def _runway(value, where):
     out['night'] = _hours(value['night'], f'{where}.night')
   if value.get('props') is not None:
     out['props'] = {name: _prop(prop, grid, out['shapes'], f'{where}.props.{name}') for name, prop in _names(value['props'], 96, f'{where}.props').items()}
+  if 'curve' in value:
+    if not any('brush' in prop for prop in out.get('props', {}).values()):
+      _bad(f'{where}.curve: needs a brush')
+    out['curve'] = _brush_curve(value['curve'], f'{where}.curve')
   if value.get('scenes') is not None:
     out['scenes'] = {name: _scene(scene, clips, out.get('props', {}), f'{where}.scenes.{name}')
                      for name, scene in _names(value['scenes'], 96, f'{where}.scenes').items()}

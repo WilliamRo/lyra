@@ -165,11 +165,16 @@
 
     // --- Props, and the scenes they come up in (Task #517) ---
 
+    function brushCurve(v, at) {
+      return list(v, 2, 2, at).map(function (n) { return whole(n, -100, 100, at); });
+    }
+
     function brush(v, pen, at) {
-      only(v, ['shape', 'reach', 'aim', 'pressure', 'timing'], at);
+      only(v, ['shape', 'reach', 'curve', 'aim', 'pressure', 'timing'], at);
       var last = fig.shapes.length - 1, i = whole(v.shape, 0, last, at + '.shape'), count = pen.strokes.length;
       if (fig.shapes[i].open || !pen.ms) bad(at + ': needs a closed shape and timed strokes');
       var out = { shape: i, reach: whole(v.reach, 1, 48, at + '.reach') };
+      if (hasOwn(v, 'curve')) out.curve = brushCurve(v.curve, at + '.curve');
       if (v.aim != null) {
         var aim = list(v.aim, 2, 2, at + '.aim').map(function (k) { return whole(k, 0, last, at + '.aim'); });
         if (aim[0] > aim[1] || (aim[0] <= i && i <= aim[1])) bad(at + '.aim: an ordered range excluding the brush');
@@ -304,7 +309,7 @@
 
     // --- The figure ---
 
-    only(value, ['size', 'grid', 'shapes', 'poses', 'clips', 'idle', 'night', 'props', 'scenes', 'actions', 'mode', 'label'], where);
+    only(value, ['size', 'grid', 'shapes', 'poses', 'clips', 'idle', 'night', 'props', 'curve', 'scenes', 'actions', 'mode', 'label'], where);
     var fig = { size: size(value.size, [8, 64], [8, 36], where + '.size') }, clips = {}, things = {}, scenes = {};
     var grid = value.grid == null ? 1 : whole(value.grid, 1, 8, where + '.grid');
     if (grid > 1) fig.grid = grid;                                           // so many steps in one px
@@ -319,6 +324,10 @@
       fig.night = hours(value.night, where + '.night');
     }
     if (value.props != null) things = fig.props = named(value.props, 96, where + '.props', prop);
+    if (hasOwn(value, 'curve')) {
+      if (!Object.keys(things).some(function (name) { return things[name].brush; })) bad(where + '.curve: needs a brush');
+      fig.curve = brushCurve(value.curve, where + '.curve');
+    }
     if (value.scenes != null) scenes = fig.scenes = named(value.scenes, 96, where + '.scenes', scene);
     if (value.actions != null) {
       fig.actions = list(value.actions, 1, 4, where + '.actions').map(function (a, i) { return action(a, where + '.actions[' + i + ']'); });
@@ -629,20 +638,29 @@
       var ox = (now[a] + now[b]) / 2, oy = (now[a + 1] + now[b + 1]) / 2;
       var dx = tx - ox, dy = ty - oy, span = Math.hypot(dx, dy), limit = brush.reach * grid;
       if (!weight || span > limit || span < .01) return;
-      // A short reach bends more. Retain the authored root width and taper to the nib.
       var width = Math.min(4 * grid, Math.hypot(now[b] - now[a], now[b + 1] - now[a + 1])) || grid;
-      var bow = Math.min(16 * grid, Math.sqrt(Math.max(0, limit * limit - span * span)) * .61) * Math.min(1, span / (8 * grid));
-      var nx = -dy / span, ny = dx / span, line = [];
-      var near = Math.min(7.6 * grid, nx * bow * .74), far = Math.min(10.65 * grid, nx * bow * .97);
+      var controls = brush.curve || data.curve, line = [];
+      if (!controls) {  // Version 4: a short reach bends more.
+        var bow = Math.min(16 * grid, Math.sqrt(Math.max(0, limit * limit - span * span)) * .61) * Math.min(1, span / (8 * grid));
+        var nx = -dy / span, ny = dx / span;
+        var near = Math.min(7.6 * grid, nx * bow * .74), far = Math.min(10.65 * grid, nx * bow * .97);
+      }
       // Blend to the authored spine at either end of the track.
       function spine(f, axis) {
         var p = f * (b - a) / 4, k = Math.floor(p), l = a + 2 * k + axis, r = b - 2 * k + axis;
         return ((now[l] + now[r]) * (1 - p + k) + (now[l + 2] + now[r - 2]) * (p - k)) / 2;
       }
       for (var j = 0; j <= 24; j++) {
-        var u = j / 24, v = 1 - u, bend = 3 * u * v * bow;
-        var px = ox + dx * u + 3 * u * v * (near * v + far * u);
-        var py = oy + dy * u + ny * bend - 7 * u * u * v * grid;
+        var u = j / 24, v = 1 - u, px = ox + dx * u, py = oy + dy * u;
+        if (controls) {
+          // Cubic handles at 1/3 and 2/3 along the chord, offset along its normal in percent of span.
+          var offset = 3 * u * v * (v * controls[0] + u * controls[1]) / 100;
+          px -= dy * offset;
+          py += dx * offset;
+        } else {
+          px += 3 * u * v * (near * v + far * u);
+          py = py + ny * (3 * u * v * bow) - 7 * u * u * v * grid;
+        }
         line.push([px * weight + (1 - weight) * spine(u, 0),
                    py * weight + (1 - weight) * spine(u, 1),
                    width * (1 - .19 * u) * Math.min(1, 6 * v)]);
