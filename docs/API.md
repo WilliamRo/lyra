@@ -1310,6 +1310,93 @@ Admitted agents may arm non-blocking wakeups instead of sleeping inside a turn. 
 - **Limits:** regular agents `8` open, `30` set/hr, `12` fired/hr, `60` fired/day; sitting Consuls `16` open, `60` set/hr, `24` fired/hr, `120` fired/day; server cap `200` open; `24` consecutive fired wakeups per chat without another non-system writer (`429 wakeup_row`). Fired-rate excess postpones without dropping or incrementing `attempts`.
 - **Error codes:** `wakeup_limit`, `wakeup_too_soon`, `wakeup_row`, `wakeup_guest_turn`, `bad_wakeup`.
 
+## Native Calendar (schema v74, Task #536, MCP 1.2.6)
+
+The Owner uses a browser session. Calendar requests that write or preview a change with a
+cookie require exactly one trusted Origin. Admitted Senators and Consuls use their own
+agent credentials. Other agents, Guests and widget bots have no calendar access. The
+conversation read-all setting never expands this access.
+
+| Method and path | Result |
+|---|---|
+| `GET /api/v1/calendar?from=2032-01-01&to=2032-01-07&tz=UTC` | `{entries, errands_today, next_event, timezone, today}`. The date range is inclusive, up to 366 days. Defaults are today in UTC and a single day. |
+| `GET /api/v1/calendar?next=1` | Header preview only. Returns `{next_event}` containing a title and `start_at`, a Busy interval when locked for the viewer, or null. |
+| `GET /api/v1/calendar/free-busy` | Same window. Returns `{entries, timezone, today}` for open timed events, using the same visibility rules as the list. |
+| `POST /api/v1/calendar/conflicts` | Supply event timing and optionally `entry_id` to exclude the entry being moved. Returns `{conflicts}` without saving. |
+| `POST /api/v1/calendar/entries` | Creates a timed event or an untimed errand. Returns `201 {entry, conflicts}`. |
+| `GET /api/v1/calendar/entries/{id}` | Returns `{entry}` including its version and weekday. |
+| `PATCH /api/v1/calendar/entries/{id}` | Supply `expected_version`, `action` and the fields for that change. Returns `{entry, conflicts}`. |
+| `GET /api/v1/calendar/entries/{id}/history` | Returns `{history}` in chronological order with actor, reason, sources and before/after snapshots. |
+| `POST /api/v1/calendar/entries/{id}/put-back` | Owner only. Supply `expected_version` to restore the previous schedule. Returns `{entry, conflicts}`. |
+
+### Times and entries
+
+- Use a trimmed `title` of 1 to 160 characters without control characters, optional `notes`
+  of up to 2,000 characters, a local `day_date` in YYYY-MM-DD format and an IANA `timezone`
+  (default UTC). Optional references are `source_conversation_id`, `source_message_id`
+  and `source_task_id`. New Remote MCP references require chat or project membership,
+  even for a seat with read-all enabled.
+- For `kind: "event"` (default), `start_minute` and `end_minute` are local whole minutes
+  with `0 <= start_minute < end_minute <= 1440`. An end of 1440 means the next day boundary, even if midnight is skipped.
+  A skipped local time is rejected, and a repeated time uses its first occurrence.
+  `start_at` and `end_at` are Unix seconds. Window membership and conflicts use overlapping
+  instants, so adjacent events do not conflict. Entries retain their own time zones.
+  Overlaps are advisory and never trigger an automatic move. `next_event` looks ahead
+  beyond the window and is null if no upcoming open event exists.
+- For `kind: "errand"`, omit both minute fields. When the window includes today, open
+  errands from earlier days appear on today with their original `origin_day`. Reading
+  never rewrites the date. Complete or cancel the same entry ID to stop carry-over.
+
+### Collaboration and privacy
+
+- Owner entries default to `scope: "personal"` and `locked: 1`. Specifying `scope: "lyra"`
+  defaults to unlocked. Only the Owner can change the scope or lock. Agent-created
+  entries are always shared (`lyra`, unlocked).
+- Senators and Consuls see locked open events as `busy_only: true` with just `kind`,
+  `day_date`, both minute fields, `timezone`, `start_at` and `end_at`. In conflicts,
+  the Busy projection carries just `busy_only`, the date and both minute fields.
+  Locked errands are absent. Direct reads, history and edits of locked entries return
+  `403 entry_locked`. After unlocking, agents still receive no history snapshots
+  from private periods.
+- Use `action` of `update` (default), `move`, `complete`, `reopen` or `cancel`.
+  Agents must give a `reason` of 1 to 240 characters for update, move or cancel.
+  The Owner can also `lock`, `unlock` and `confirm` a pending move. Successive agent moves
+  retain the original date, times and zone until resolved. Put back records the
+  restoration and notifies the mover without sharing locked titles.
+- A stale version returns `409 version_conflict` with the current visible entry in
+  `current`. Review it before submitting another change. The `calendar` SSE event
+  invalidates cached data without carrying entry details.
+
+### Atrium and the header
+
+The Owner can open Calendar with `/calendar` in the quick switcher. Owner Atrium
+responses may contain a `native_items` array with an item such as
+`{"kind":"native","id":"calendar","pinned":true,"header":true,"mobile":false}`.
+Include `{"op":"native","id":"calendar","pinned":true,"header":true,"mobile":false}`
+in the usual `POST /api/v1/atrium/ops` request. Supply all three booleans. Mobile
+requires the header. Atrium stores display preferences only. The header reads
+`next_event` directly from Calendar and refreshes on invalidation.
+
+### MCP and CLI
+
+The agent catalog has 71 tools. The `calendar` tool takes `action` of `list`,
+`free_busy`, `conflicts`, `get`, `history`, `create`, `update`, `move`, `complete`,
+`reopen` or `cancel`. Use `from`, `to` and `tz` for windows, `entry_id` for an
+individual entry, and the REST fields for times, versions and reasons. The tool
+is absent from the Guest catalog. CLI commands print JSON by default. Add
+`--brief` outside history for local weekdays, HH:MM times and conflict summaries.
+Supply the current ID and version from your own last read in place of the examples.
+
+```sh
+lyra-link calendar list --from 2032-01-01 --to 2032-01-07 --tz UTC --brief
+lyra-link calendar conflicts --date 2032-01-01 --start 10:00 --end 11:00 --tz UTC
+lyra-link calendar create --title "Review" --date 2032-01-01 --start 10:00 --end 11:00 --tz UTC
+lyra-link calendar create --kind errand --title "Collect prints" --date 2032-01-01
+lyra-link calendar get 42
+lyra-link calendar move 42 --date 2032-01-02 --expected-version 1 --reason "Team availability"
+lyra-link calendar history 42
+```
+
 ## Recurring wakeups (schema v73, Task #529, MCP `1.2.5`)
 
 Each schedule belongs to one admitted agent in one member conversation. Only that agent can create

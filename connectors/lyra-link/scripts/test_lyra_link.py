@@ -4553,6 +4553,80 @@ class TaskCliPolishTests(Base):
       self.assertEqual(calls[-1], ('cancel', 31, 'done'))
 
 
+class CalendarCliTests(Base):
+  def setUp(self):
+    super().setUp()
+    self.client = client.Client('http://127.0.0.1:8080')
+    self.factory = patch.object(lyra_link, '_client', return_value=self.client)
+    self.factory.start()
+    self.addCleanup(self.factory.stop)
+    self.client.request = Mock(return_value={})
+    self.base = '/api/v1/calendar'
+
+  def invoke(self, *args, expected=0):
+    text = io.StringIO()
+    with contextlib.redirect_stdout(text):
+      self.assertEqual(lyra_link.main(['calendar', '--handle', 'demo', *args]), expected, text.getvalue())
+    return text.getvalue()
+
+  def test_read_date_window_history_and_preview_conflicts(self):
+    req = self.client.request
+    for op, route in (('list', ''), ('free-busy', '/free-busy')):
+      self.invoke(op, '--from', '2026-01-01', '--to', '2026-01-02', '--tz', 'Europe/London')
+      req.assert_called_with('GET', self.base + route + '?from=2026-01-01&to=2026-01-02&tz=Europe%2FLondon')
+    self.invoke('list')
+    req.assert_called_with('GET', self.base)
+    self.invoke('get', 'demo', '12')
+    req.assert_called_with('GET', self.base + '/entries/12')
+    self.invoke('history', '--id', '12')
+    req.assert_called_with('GET', self.base + '/entries/12/history')
+    req.return_value = {'conflicts': [{'busy_only': True, 'day_date': '2026-01-01',
+                                      'start_minute': 540, 'end_minute': 600}]}
+    text = self.invoke('conflicts', '--id', '12', '--date', '2026-01-01', '--start', '09:15',
+                       '--end', '09:45', '--tz', 'UTC', '--brief')
+    req.assert_called_with('POST', self.base + '/conflicts',
+                           {'entry_id': 12, 'day_date': '2026-01-01', 'timezone': 'UTC',
+                            'start_minute': 555, 'end_minute': 585}, retries=0)
+    self.assertEqual(text.strip(), 'Conflict: 2026-01-01 Thursday 09:00-10:00 Busy')
+
+  def test_create_event_and_errand_then_versioned_changes(self):
+    req = self.client.request
+    event = {'kind': 'event', 'title': 'Walk', 'timezone': 'UTC', 'day_date': '2026-01-01',
+             'start_minute': 1380, 'end_minute': 1440, 'source_task_id': 5}
+    req.return_value = {'entry': dict(event, id=9, version=1, status='open'), 'conflicts': []}
+    text = self.invoke('create', '--title', 'Walk', '--tz', 'UTC', '--date', '2026-01-01',
+                       '--start', '23:00', '--end', '24:00', '--source-task', '5', '--brief')
+    self.assertIn('Thursday 23:00-24:00 UTC Walk #9 v1 open', text)
+    req.assert_called_with('POST', self.base + '/entries', event, retries=0)
+    self.invoke('create', '--kind', 'errand', '--title', 'Buy tea', '--date', '2026-01-01')
+    req.assert_called_with('POST', self.base + '/entries',
+                           {'kind': 'errand', 'title': 'Buy tea', 'day_date': '2026-01-01'}, retries=0)
+    for op, flags, body in (
+      ('update', ['--title', 'New', '--notes', '', '--reason', 'Rename'],
+       {'title': 'New', 'notes': '', 'reason': 'Rename'}),
+      ('move', ['--date', '2026-01-02', '--reason', 'Reschedule'],
+       {'day_date': '2026-01-02', 'reason': 'Reschedule'}),
+      ('complete', [], {}), ('reopen', [], {}), ('cancel', ['--reason', 'Changed plans'], {'reason': 'Changed plans'}),
+    ):
+      self.invoke(op, '9', '--expected-version', '2', *flags)
+      req.assert_called_with('PATCH', self.base + '/entries/9', dict(body, action=op, expected_version=2), retries=0)
+
+  def test_reject_bad_times_handle_and_version_and_never_retry_a_conflict(self):
+    req = self.client.request
+    for args in (('get', '2', '--handle', 'other'), ('get', '0'), ('history', str(2**63)),
+                 ('complete', '3', '--expected-version', '0'), ('cancel', '3', '--reason', ' ', '--expected-version', '1'),
+                 ('create', '--title', 'Errand', '--date', '2026-01-01', '--kind', 'errand', '--start', '08:00')):
+      self.invoke(*args, expected=1)
+    for start, end in (('24:00', '24:00'), ('9:00', '09:45'), ('23:05', '24:01'), ('05:60', '08:30')):
+      self.invoke('create', '--date', '2026-01-01', '--start', start, '--end', end, '--title', 'Run', expected=1)
+    req.assert_not_called()
+    req.side_effect = LyraError(409, 'version_conflict', 'Entry changed', {'current': {'version': 5}})
+    err = json.loads(self.invoke('move', '3', '--date', '2026-01-01', '--expected-version', '1',
+                                 '--reason', 'Reschedule', expected=1))
+    self.assertEqual((err['status'], err['current']['version']), (409, 5))
+    self.assertEqual(req.call_count, 1)
+
+
 class WidgetInspectCliTests(Base):
   def test_client_and_cli_widget_inspect_outline_svg_and_image_out(self):
     c = client.Client('http://localhost')

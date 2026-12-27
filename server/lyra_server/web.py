@@ -23,6 +23,7 @@ from .attachments import (
 )
 from .accounts import COOKIE_NAME
 from .atrium_bar import RUNWAY_BODY_BYTES
+from .calendar import calendar_allowed
 from .config import is_loopback
 from .events import ApiError
 from .widgets import HTML_LIMIT
@@ -131,6 +132,8 @@ def _parse_sse_cursor(raw_last, oldest, latest, *, enforce_cap=False):
 def personal_layer_audience(ev, principal):
   kind = ev.get('type')
   payload = ev.get('payload') or {}
+  if kind == 'calendar':
+    return calendar_allowed(principal)
   if kind in ('skill', 'skill_read', 'atrium', 'wakeup'):
     return bool(principal and principal['kind'] == 'owner')
   if kind == 'guest_atrium':
@@ -1222,6 +1225,62 @@ def h_edit_task(ctx, tid):
 @route('POST', r'/api/v1/tasks/(\d+)/watchdog/dismiss', EITHER)
 def h_watchdog_dismiss(ctx, tid):
   return ctx.app.watchdog_dismiss(ctx.principal, ctx.is_admin, int(tid))
+
+
+def _calendar_body(ctx):
+  if not calendar_allowed(ctx.principal):
+    raise ApiError(403, 'forbidden', 'Calendar access denied')
+  # authenticate(EITHER) checks allowed Origins on cookie writes. Calendar
+  # requires one explicit Origin even when the browser claims same-origin.
+  if ctx.is_admin and not ctx.h._single_origin():
+    raise ApiError(403, 'origin_required', 'One Origin header is required')
+  return ctx.body(object_status=422, unique_fields=True)
+
+
+@route('GET', r'/api/v1/calendar', EITHER)
+def h_calendar(ctx):
+  q = ctx.query(keep_blank_values=True)
+  if q.get('next') == '1':
+    return ctx.app.calendar_next(ctx.principal)
+  return ctx.app.calendar_list(ctx.principal, start=q.get('from'), end=q.get('to'), tz=q.get('tz'))
+
+
+@route('GET', r'/api/v1/calendar/free-busy', EITHER)
+def h_calendar_free_busy(ctx):
+  q = ctx.query(keep_blank_values=True)
+  return ctx.app.calendar_free_busy(ctx.principal, start=q.get('from'), end=q.get('to'), tz=q.get('tz'))
+
+
+@route('POST', r'/api/v1/calendar/conflicts', EITHER)
+def h_calendar_conflicts(ctx):
+  return ctx.app.calendar_conflicts(ctx.principal, _calendar_body(ctx))
+
+
+@route('POST', r'/api/v1/calendar/entries', EITHER)
+def h_calendar_create(ctx):
+  result = ctx.app.calendar_create(ctx.principal, _calendar_body(ctx))
+  ctx.response_status = 201
+  return result
+
+
+@route('GET', r'/api/v1/calendar/entries/([0-9]{1,19})', EITHER)
+def h_calendar_entry(ctx, eid):
+  return ctx.app.calendar_get(ctx.principal, int(eid))
+
+
+@route('PATCH', r'/api/v1/calendar/entries/([0-9]{1,19})', EITHER)
+def h_calendar_update(ctx, eid):
+  return ctx.app.calendar_update(ctx.principal, int(eid), _calendar_body(ctx))
+
+
+@route('POST', r'/api/v1/calendar/entries/([0-9]{1,19})/put-back', EITHER)
+def h_calendar_put_back(ctx, eid):
+  return ctx.app.calendar_put_back(ctx.principal, int(eid), _calendar_body(ctx))
+
+
+@route('GET', r'/api/v1/calendar/entries/([0-9]{1,19})/history', EITHER)
+def h_calendar_history(ctx, eid):
+  return ctx.app.calendar_history(ctx.principal, int(eid))
 
 
 @route('POST', r'/api/v1/wakeup-schedules', EITHER)
@@ -3711,6 +3770,8 @@ class Handler(BaseHTTPRequestHandler):
                   if re.match(r'(?i)^bearer\s+lygs_', a)]
     guest_auth = [a.split(None, 1)[1].strip() for a in auth_headers
                   if re.match(r'(?i)^bearer\s+lyg_', a)]
+    if (bot_auth or shell_auth or guest_auth) and (path == '/api/v1/calendar' or path.startswith('/api/v1/calendar/')):
+      return self._json(403, {'error': 'forbidden', 'message': 'Calendar access denied'})
     if bot_auth:
       ctx.is_widget_bot = True
       matched_fn = None
@@ -3900,6 +3961,8 @@ class Handler(BaseHTTPRequestHandler):
                         h_widget_audio_asset_delete, h_widget_audio_session_create,
                         h_widget_audio_relay_mint,
                         h_widget_audio_claim, h_widget_audio_signal_get, h_widget_audio_signal_post,
+                        h_calendar, h_calendar_free_busy, h_calendar_conflicts, h_calendar_create,
+                        h_calendar_entry, h_calendar_update, h_calendar_put_back, h_calendar_history,
                         h_atrium_get, h_atrium_ops, h_atrium_audit,
                         h_atrium_bar_order, h_atrium_bar_on, h_atrium_bar_refresh, h_atrium_bar_mobile, h_atrium_bar_off,
                         h_atrium_icons_list, h_atrium_icon_upload, h_atrium_icon_rename, h_atrium_icon_delete,

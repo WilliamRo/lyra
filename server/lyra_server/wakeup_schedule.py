@@ -1,6 +1,6 @@
 """Local calendar rules for recurring wakeups. No database or host timezone dependencies."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -34,16 +34,22 @@ def rule(data):
   return kind, hhmm, ','.join(map(str, sorted(days))), name, policy, grace
 
 
+def local_wall(stamp, tz):
+  # Windows' C runtime cannot round-trip pre-1970 dates or distant years.
+  instant = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=stamp)
+  return instant.astimezone(tz).replace(tzinfo=None)
+
+
 def _slot(wall, tz):
   # The first fold is canonical. A gap round-trips to a later wall time. Locate the
   # transition itself (even for half-hour jumps), rather than adding the jump to HH:MM.
   stamp = wall.replace(tzinfo=tz, fold=0).timestamp()
-  if datetime.fromtimestamp(stamp, tz).replace(tzinfo=None) == wall:
+  if local_wall(stamp, tz) == wall:
     return stamp
   low = wall.replace(tzinfo=tz, fold=1).timestamp()
   while stamp - low > 1:
     mid = (stamp + low) // 2
-    if datetime.fromtimestamp(mid, tz).replace(tzinfo=None) < wall:
+    if local_wall(mid, tz) < wall:
       low = mid
     else:
       stamp = mid

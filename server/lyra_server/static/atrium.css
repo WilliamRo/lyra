@@ -1,5 +1,14 @@
 /* Task #377 Stage 3: Atrium persistent top-bar widget launcher, folders, picker and arrange mode (lazy). */
 
+dialog.atrium-calendar-options { width: min(360px, calc(100% - 24px)); }
+.atrium-calendar-options h2 { margin: 0 0 .2rem; font-size: 1.05rem; }
+.atrium-calendar-options .sheet-form { gap: .25rem; }
+.atrium-calendar-options button[role=switch] {
+  display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+  min-height: var(--ctl-hit); color: var(--text); font-weight: 500;
+}
+.atrium-calendar-options .sheet-actions { margin-top: .45rem; }
+
 :root {
   --at-top-hi: light-dark(rgba(255, 255, 255, .36), rgba(255, 255, 255, .26));
   --at-bot-sh: light-dark(rgba(0, 0, 0, .20), rgba(0, 0, 0, .30));

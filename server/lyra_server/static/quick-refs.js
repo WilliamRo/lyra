@@ -32,6 +32,8 @@
       to: 'storage-title' },
     { cmd: 'wakeups', alias: ['timers', 'alarms'], label: 'Wakeups',
       sub: 'Scheduled timers and task, release or CI wakeups', ownerOnly: true, run: openWakeupsDialog },
+    { cmd: 'calendar', alias: ['schedule'], label: 'Calendar',
+      sub: 'Events, free time and errands', ownerOnly: true, run: openCalendar },
   ];
 
   // Opens the Senate's Governance tab and jumps to one section (its heading id).

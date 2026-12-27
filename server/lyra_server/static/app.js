@@ -318,12 +318,35 @@ const callAtrium = (n, m, a, b) => {
   MOD.lazy.load('atrium').then(() => {
     if (g !== widgetSession) return;
     (atriumUI ||= window.LyraAtrium.create({
-      api, toast, copyText, isPhone: isPhoneViewport, viewer, ensureWidgets, ensureFederation, role: () => S.role,
+      api, toast, copyText, isPhone: isPhoneViewport, viewer, ensureWidgets, ensureFederation, openCalendar, role: () => S.role,
       jump: (x, c) => jumpToMessage(x, { convId: c }), task: openTaskChatById, getWidgets: () => widgetsUI,
       vp: () => viewportZoomUI?.getState(), sess: () => widgetSession,
     })).on(m, a, b);
-  }, () => {});
+  }, err => { if (m === 'calendar-options' && g === widgetSession) panelError(err); });
 };
+function openCalendar() {
+  if (S.role !== 'owner') return;
+  return openPanel('calendar', () => {
+    if (S.role === 'owner') return window.LyraCalendar.open({
+      api, toast, isPhone: isPhoneViewport, ownerId: ownerId(),
+      person(id) {
+        const p = agentById(id) || personById(id) || { display_name: 'Former member' };
+        return { name: p.display_name || p.handle, avatar: avatar(p, 'xs', { status: null }) };
+      },
+      jump(cid, mid) {
+        if (mid) return jumpToMessage(mid, { convId: cid });
+        if (cid) openConvRef(cid);
+      },
+      shortcuts: el => callAtrium(1, 'calendar-options', el),
+      changed: () => atriumUI?.on('calendar'),
+    });
+  });
+}
+function invalidateCalendar() {
+  if (S.role !== 'owner') return;
+  window.LyraCalendar?.invalidate();
+  atriumUI?.on('calendar');
+}
 // Task #373: lazy P2P audio coordinator & cross-tab sign-out purge.
 let widgetAudioUI = null, widgetAudioPromise = null, audioAccountGen = 0;
 const AP = 'lyra.audio.', AP_PURGE = AP + 'purge.v1', AP_LAST = AP + 'lastPid.v1';
@@ -1621,6 +1644,7 @@ function showLogin(ended = false, error) {
   hiddenWaits.clear();
   widgetSession += 1;
   atriumUI?.on('reset');
+  window.LyraCalendar?.reset();
   if (S.me) {
     purgeAudioAccount(S.me.principal_id, true);  // Task #373: cancel transfers & purge account audio DB across tabs
     window.LyraBrand?.bumpAuth?.();              // a session ended (sign-out or 401): other tabs' preloads are stale
@@ -1767,7 +1791,10 @@ async function boot(fromSignin = false) {
     if (seq !== loginAttempt) return;
     S.me = identity;
     S.role = S.me.role === 'guest' ? 'guest' : 'owner';
-    if (previousPrincipal != null && previousPrincipal !== S.me.principal_id) atriumUI?.on('reset');
+    if (previousPrincipal != null && previousPrincipal !== S.me.principal_id) {
+      atriumUI?.on('reset');
+      window.LyraCalendar?.reset();
+    }
     document.body.dataset.role = S.role;
     noteAuthIdentity(S.role + ':' + S.me.principal_id);
     const prevAudioPid = lsGet(AP_LAST);
@@ -2983,7 +3010,7 @@ function invalidate(flags) {
 
 const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'roster_order', 'project', 'message', 'message_state',
   'message_progress', 'queue_reordered', 'reaction', 'question', 'comment', 'pin', 'conversation', 'server', 'role_badge', 'memory', 'memory_read',
-  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'wakeup', 'widget', 'widget_action', 'widget_chat', 'widget_lease', 'atrium', 'replay_end', 'reset', 'tick'];
+  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'wakeup', 'widget', 'widget_action', 'widget_chat', 'widget_lease', 'atrium', 'calendar', 'replay_end', 'reset', 'tick'];
 
 function stopEvents(keepGrace) {
   if (S.es) { S.es.close(); S.es = null; }
@@ -3167,7 +3194,7 @@ async function finishReplayResume(latestId) {
     if (S.conn.up) S.conn.downSince = null;
     S.lastEventId = S.seenEventId || r.latest || S.lastEventId;
     setConn(S.conn.up);
-    if (S.conn.up) { widgetsUI?.refreshStaged?.(); atriumUI?.on('sync'); }
+    if (S.conn.up) { widgetsUI?.refreshStaged?.(); atriumUI?.on('sync'); invalidateCalendar(); }
     finishSyncBanner();
   } catch (e) {
     if (session !== S.session) return;
@@ -3231,7 +3258,7 @@ async function startResync(latest, opts) {
     if (S.conn.up) S.conn.downSince = null;
     S.lastEventId = S.seenEventId || r.latest || S.lastEventId;
     setConn(S.conn.up);
-    if (S.conn.up) { widgetsUI?.refreshStaged?.(); atriumUI?.on('sync'); }
+    if (S.conn.up) { widgetsUI?.refreshStaged?.(); atriumUI?.on('sync'); invalidateCalendar(); }
     finishSyncBanner();
   } catch (e) {
     if (session !== S.session) return;
@@ -3426,6 +3453,7 @@ function onEvent(type, ev) {
       if (inConv && type === 'widget_action') invalidate(d.status === 'pending' ? { convAppend: true } : { convDirtyId: d.action_message_id });
       break;
     case 'atrium': callAtrium(d.count, 'atrium', d); break;
+    case 'calendar': invalidateCalendar(); break;
     case 'widget_chat':
     case 'widget_lease':
       widgetsUI?.onEvent(type, d, 'local');

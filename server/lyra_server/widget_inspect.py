@@ -10,7 +10,6 @@
 import base64
 from collections import OrderedDict
 import errno
-import fcntl
 import hashlib
 from html.parser import HTMLParser
 import io
@@ -613,6 +612,7 @@ class _InspectCdpError(Exception):
 
 
 def _dup_above_four(fd):
+  import fcntl
   if fd > 4:
     return fd
   new_fd = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 5)
@@ -855,6 +855,8 @@ class _SandboxedChromeSession:
     return left
 
   def _start(self):
+    if not hasattr(os, 'posix_spawnp'):
+      raise _InspectCdpError('POSIX pipe transport is unavailable on this platform')
     argv = _chrome_launch_argv(self._chrome_bin, self._profile_dir, self._width, self._height)
     env = _sanitized_child_env(self._run_dir)
     p2c_r, p2c_w = os.pipe()
@@ -867,20 +869,17 @@ class _SandboxedChromeSession:
       # Nobody reads this once Chrome runs: when the pipe is full, what it writes is lost and it goes on.
       os.set_blocking(err_w, False)
       os.set_blocking(err_r, False)
-      if hasattr(os, 'posix_spawnp'):
-        actions = [
-          (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
-          (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
-          (os.POSIX_SPAWN_DUP2, err_w, 2),
-          (os.POSIX_SPAWN_DUP2, p2c_r, 3),
-          (os.POSIX_SPAWN_DUP2, c2p_w, 4),
-          (os.POSIX_SPAWN_CLOSE, p2c_r),
-          (os.POSIX_SPAWN_CLOSE, c2p_w),
-          (os.POSIX_SPAWN_CLOSE, err_w),
-        ]
-        self._pid = os.posix_spawnp(self._chrome_bin, argv, env, file_actions=actions, setsid=True)
-      else:
-        raise _InspectCdpError('POSIX pipe transport is unavailable on this platform')
+      actions = [
+        (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+        (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
+        (os.POSIX_SPAWN_DUP2, err_w, 2),
+        (os.POSIX_SPAWN_DUP2, p2c_r, 3),
+        (os.POSIX_SPAWN_DUP2, c2p_w, 4),
+        (os.POSIX_SPAWN_CLOSE, p2c_r),
+        (os.POSIX_SPAWN_CLOSE, c2p_w),
+        (os.POSIX_SPAWN_CLOSE, err_w),
+      ]
+      self._pid = os.posix_spawnp(self._chrome_bin, argv, env, file_actions=actions, setsid=True)
     except BaseException:
       for fd in (p2c_r, p2c_w, c2p_r, c2p_w, err_r, err_w):
         try:

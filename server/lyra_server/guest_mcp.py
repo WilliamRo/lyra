@@ -140,6 +140,10 @@ def handle_guest_rpc(app, guest, req, protocol):
       result = {}
     elif method == 'tools/list':
       result = {'tools': list(TOOLS)}
+    elif method == 'tools/call' and name == 'calendar':
+      # Keep the closed Guest catalog unchanged. Deny every calendar operation
+      # before inspecting entry IDs, actions or any other supplied fields.
+      result = _tool_err('forbidden', 'Calendar access denied', status=403)
     elif method == 'tools/call':
       args = params.get('arguments', {})
       if name == 'widget_patch' and isinstance(args, dict):

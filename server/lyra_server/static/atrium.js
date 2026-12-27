@@ -322,6 +322,8 @@
       } else if (e.kind === 'item' || e.kind === 'remote_item') {
         if (e.kind === 'remote_item' && !isOwner) continue;
         pushItem(e.item);
+      } else if (e.kind === 'native' && isOwner) {
+        out.push(e);
       } else if (e.kind === 'temp') {
         var rt = e.rt;
         if (!rt || (rt.remote && !isOwner)) continue;
@@ -1762,6 +1764,19 @@
       }
       return false;
     }
+    function calendarSetting() {
+      return isOwnerRole() && layout && (layout.native_items || []).find(function (item) {
+        return item.kind === 'native' && item.id === 'calendar';
+      });
+    }
+
+    // Keep built-ins outside widget ordering, moving, grouping and runtime lookup.
+    function visibleTiles() {
+      var entries = visibleCuratedEntries(), cal = calendarSetting();
+      if (cal && cal.pinned) entries.push({ kind: 'native', id: cal.id,
+        item: { id: cal.id, label: 'Calendar', icon_ref: 'glyph:calendar:harbour' } });
+      return entries;
+    }
     function visibleCuratedEntries() {
       if (!layout) return [];
       var out = [];
@@ -2004,6 +2019,7 @@
     }
 
     function entryKey(entry) {
+      if (entry.kind === 'native') return 'n:' + entry.id;
       if (entry.kind === 'folder') return 'f:' + entry.id;
       if (entry.kind === 'remote_item') return 'r:' + entry.id;
       if (entry.kind === 'temp') return 't:' + entry.id;
@@ -2056,6 +2072,7 @@
       };
     }
     function sourceLine(entry) {
+      if (entry.kind === 'native') return '';
       var me = isCompactAtrium() ? tileOf(entry) : null;
       if (!me || !me.label) return '';
       var twins = ((layout && layout.items) || []).map(function (it) { return { kind: 'item', id: it.id, item: it }; })
@@ -2106,6 +2123,7 @@
     }
 
     function entryPerms(entry) {
+      if (entry.kind === 'native') return {};
       var role = curRole();
       var vid = curViewerId();
       if (entry.kind === 'temp') {
@@ -2291,6 +2309,7 @@
 
     function extractFocusKey(el) {
       if (!el || !el.getAttribute) return null;
+      if (el.getAttribute('data-at-native')) return 'native:' + el.getAttribute('data-at-native');
       var fid = el.getAttribute('data-at-folder');
       if (fid) return 'folder:' + fid;
       var riid = el.getAttribute('data-at-remote-item');
@@ -2317,6 +2336,7 @@
       var id = i === -1 ? '' : key.slice(i + 1);
       var sel = null;
       if (kind === 'folder') sel = '[data-at-folder="' + cssEsc(id) + '"]';
+      else if (kind === 'native') sel = '[data-at-native="' + cssEsc(id) + '"]';
       else if (kind === 'remote_item') sel = '[data-at-remote-item="' + cssEsc(id) + '"]';
       else if (kind === 'item') sel = '[data-at-item="' + cssEsc(id) + '"]';
       else if (kind === 'temp') sel = (id.startsWith('org:') || id.startsWith('local:'))
@@ -2523,7 +2543,7 @@
 
     function currentPlan() {
       var manage = arranging && emptyFoldersList().length > 0 && (curRole() === 'owner' || curRole() === 'consul');
-      return planStrip(visibleCuratedEntries(), tempRuntimeEntries(), manage);
+      return planStrip(visibleTiles(), tempRuntimeEntries(), manage);
     }
 
     function planKey(plan) {
@@ -2718,7 +2738,7 @@
     function render() {
       if (liveHold) { liveRenderWanted = true; return; }
       pruneOrgConnectSpin();
-      var curated = visibleCuratedEntries();
+      var curated = visibleTiles();
       var temps = tempRuntimeEntries();
       var empties = emptyFoldersList();
       if (curated.length === 0 && temps.length === 0) {
@@ -2889,6 +2909,10 @@
         attrs['data-at-folder'] = String(entry.id);
         attrs['aria-haspopup'] = 'dialog';
         attrs['aria-expanded'] = popStack.some(function (p) { return p.kind === 'folder' && p.data.folderId === entry.id; }) ? 'true' : 'false';
+      } else if (entry.kind === 'native') {
+        art = buildAppTile(itemIcon(entry.item), 34);
+        attrs['data-at-native'] = entry.id;
+        attrs['aria-haspopup'] = 'dialog';
       } else if (entry.kind === 'temp') {
         var trk = entry.rt.key || ('local:' + entry.rt.mid);
         art = buildAppTile(resolveAutoIcon(entry.rt.remote ? remoteAutoIconSeed(entry.rt.orgId, entry.rt.mid) : entry.rt.mid, entry.rt.title), 34, {
@@ -3179,7 +3203,7 @@
     }
 
     function bindTileInteractions(btn, entry, surface) {
-      bindWarm(btn);
+      if (entry.kind !== 'native') bindWarm(btn);
       btn.addEventListener('pointerenter', function (ev) {
         if (ev && ev.pointerType === 'touch') return;
         hoveredTileEl = btn;
@@ -3238,6 +3262,7 @@
       var timer = root.setTimeout(function () {
         cancelHold();
         armClickSuppression(btn, entryKey(entry), true, pid);
+        if (entry.kind === 'native') return openEntryMenu(entry, btn, true);
         if (canMutateRole(curRole())) {
           setArranging(true);
           notifyLive('Arrange mode enabled.');
@@ -3302,7 +3327,7 @@
         var cell = el.closest('.atrium-cell[data-at-key], .atrium-grid-cell[data-at-key]');
         if (!cell) return null;
         if (cell.getAttribute('data-at-key') === entryKey(entry)) return null;
-        if (cell.getAttribute('data-at-overflow') === '1' || cell.getAttribute('data-at-temp') === '1') return null;
+        if (cell.hasAttribute('data-at-native') || cell.getAttribute('data-at-overflow') === '1' || cell.getAttribute('data-at-temp') === '1') return null;
         return cell;
       }
 
@@ -3328,7 +3353,7 @@
         if (!box || !box.contains(btn)) return null;
         var cells = Array.prototype.filter.call(
           box.querySelectorAll(surface === 'bar' ? '.atrium-cell[data-at-key]' : '.atrium-grid-cell[data-at-key]'),
-          function (c) { return c.getAttribute('data-at-temp') !== '1' && c.getAttribute('data-at-overflow') !== '1'; }
+          function (c) { return !c.hasAttribute('data-at-native') && c.getAttribute('data-at-temp') !== '1' && c.getAttribute('data-at-overflow') !== '1'; }
         );
         var from = cells.indexOf(btn);
         if (from === -1) return null;
@@ -4184,6 +4209,11 @@
     }
 
     function activateEntry(entry, anchorBtn) {
+      if (entry.kind === 'native') {
+        closePopovers(false);
+        if (isOwnerRole()) host.openCalendar();
+        return;
+      }
       if (entry.kind === 'remote_item') {
         activateRemoteItem(entry.item, anchorBtn, 'launch');
         return;
@@ -4642,6 +4672,10 @@
       };
       if (entryChatSuffix(entry)) attrs['data-tip'] = attrs['aria-label'];
       if (entry.kind === 'folder') attrs['data-at-folder'] = String(entry.id);
+      else if (entry.kind === 'native') {
+        attrs['data-at-native'] = entry.id;
+        attrs['aria-haspopup'] = 'dialog';
+      }
       else if (entry.kind === 'temp') {
         var trk = entry.rt.key || ('local:' + entry.rt.mid);
         attrs['data-at-rtkey'] = trk;
@@ -4801,7 +4835,7 @@
       data.lockedMinH = 0;
       entryPop.el.classList.remove('is-folder');
       entryPop.el.style.minHeight = '';
-      var curated = visibleCuratedEntries();
+      var curated = visibleTiles();
       var temps = tempRuntimeEntries();
       var empties = emptyFoldersList();
       var showEmptyManage = arranging && empties.length > 0 && (curRole() === 'owner' || curRole() === 'consul');
@@ -4817,7 +4851,7 @@
     function toggleOverflowPopover(anchor, viaKeyboard) {
       var open = popStack.find(function (p) { return p.kind === 'overflow'; });
       if (open) { closePopovers(true); return; }
-      var curated = visibleCuratedEntries();
+      var curated = visibleTiles();
       var temps = tempRuntimeEntries();
       var empties = emptyFoldersList();
       var showEmptyManage = arranging && empties.length > 0 && (curRole() === 'owner' || curRole() === 'consul');
@@ -5128,6 +5162,7 @@
     }
 
     function openEntryMenu(entry, anchor, isSheet) {
+      if (entry.kind === 'native') return calendarOptions(anchor);
       var role = curRole();
       var perms = entryPerms(entry);
       var rows = [];
@@ -6685,7 +6720,120 @@
 
     function lineWide() { return !!(lineMedia && lineMedia.matches); }
     function lineHere(it) { return !!it && (it.mobile === true || lineWide()); }
-    function lineItems() { return isOwnerRole() ? bar.items.filter(lineHere) : []; }
+    // Calendar preferences live in the Owner's layout. The next event is kept
+    // only in memory, separate from all widget documents and their caches.
+    var calendarDialog = null, calendarEvent = null, calendarRead = null, calendarDue = 0;
+
+    function calendarOptions(anchor) {
+      if (!isOwnerRole() || calendarDialog || (anchor && !anchor.isConnected)) return;
+      if (!layout) {
+        var session = curSessionGen();
+        return fetchLayout().then(function () {
+          if (session !== curSessionGen()) return;
+          if (layout) calendarOptions(anchor);
+          else host.toast('Could not load Calendar shortcuts.', 'bad');
+        });
+      }
+      closePopovers(false);
+      lineClose(false);
+      if (arranging) setArranging(false);
+      var dialog = makeNode(doc, 'dialog', { class: 'sheet atrium-calendar-options', 'aria-label': 'Calendar shortcuts' });
+      var panel = makeNode(doc, 'div', { class: 'sheet-form' }, [makeNode(doc, 'h2', { text: 'Calendar shortcuts' })]);
+      var saving = false, toggles = {};
+      var paint = function () {
+        var pref = calendarSetting() || {};
+        Object.keys(toggles).forEach(function (k) {
+          toggles[k].setAttribute('aria-checked', String(!!pref[k]));
+          toggles[k].disabled = k === 'mobile' && !pref.header;
+        });
+      };
+      function toggle(k, label) {
+        toggles[k] = makeNode(doc, 'button', {
+          type: 'button', class: 'quiet ctl-face', role: 'switch', 'data-calendar-setting': k,
+          onclick: function () {
+            if (saving || !isOwnerRole()) return;
+            var cal = calendarSetting() || {};
+            var change = { op: 'native', id: 'calendar', pinned: !!cal.pinned, header: !!cal.header, mobile: !!cal.mobile };
+            change[k] = !change[k];
+            if (k === 'header') change.mobile = change.header && !lineWide();
+            saving = true;
+            dialog.setAttribute('aria-busy', 'true');
+            applyOps([change]).finally(function () {
+              saving = false;
+              dialog.removeAttribute('aria-busy');
+              paint();
+            });
+          },
+        }, [label, makeNode(doc, 'span', { class: 'notify-switch', 'aria-hidden': 'true' })]);
+        panel.appendChild(toggles[k]);
+      }
+      toggle('pinned', 'Pin to Atrium');
+      toggle('header', 'Show in header bar');
+      toggle('mobile', 'Show on mobile');
+      var close = makeNode(doc, 'button', { type: 'button', class: 'quiet ctl-face', text: 'Close', onclick: function () { dialog.close(); } });
+      panel.appendChild(makeNode(doc, 'div', { class: 'sheet-actions' }, [close]));
+      dialog.appendChild(panel);
+      dialog.addEventListener('keydown', function (ev) {
+        if (ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+        if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(ev.key)) return;
+        ev.preventDefault();
+        var buttons = Array.from(dialog.querySelectorAll('button:enabled')), idx = buttons.indexOf(doc.activeElement);
+        buttons[ev.key === 'Home' ? 0 : ev.key === 'End' ? buttons.length - 1 :
+          (idx + buttons.length + (ev.key === 'ArrowDown' ? 1 : -1)) % buttons.length].focus();
+      });
+      dialog.addEventListener('close', function () {
+        dialog.remove();
+        if (!calendarDialog || calendarDialog.el !== dialog) return;
+        calendarDialog = null;
+        if (anchor && anchor.isConnected) anchor.focus();
+      });
+      calendarDialog = { el: dialog, paint: paint };
+      paint();
+      doc.body.appendChild(dialog);
+      dialog.showModal();
+    }
+
+    function calendarHeader() {
+      var pref = calendarSetting();
+      return pref && pref.header && lineHere(pref);
+    }
+    function clearCalendarLine() {
+      calendarRead = calendarEvent = null;
+      calendarDue = 0;
+    }
+    function syncCalendarLine(force) {
+      if (!calendarHeader()) { clearCalendarLine(); return; }
+      if (force) calendarDue = 0;
+      if (calendarRead) { if (force) calendarRead.again = true; return; }
+      if (doc.hidden || lineAway || Date.now() < calendarDue) return;
+      var session = curSessionGen(), read = calendarRead = {};
+      function finish(event, failed) {
+        if (calendarRead !== read) return;        // disabled or signed out
+        calendarRead = null;
+        if (session !== curSessionGen() || !calendarHeader()) { clearCalendarLine(); return; }
+        if (read.again) { syncCalendarLine(true); return; }
+        var at = event && event.start_at * 1000;
+        calendarEvent = at ? { at: at, title: event.title } : null;
+        // No polling when empty. Refresh at the event boundary or on an invalidation.
+        calendarDue = failed ? Date.now() + 15000 : at ? Math.max(Date.now() + 5000, at + 1) : Infinity;
+        lineSync(true);
+      }
+      host.api('GET', '/api/v1/calendar?next=1&passive=1').then(function (data) { finish(data.next_event); }, function () { finish(null, true); });
+    }
+
+    function calendarFrame() {
+      if (!calendarEvent) return lineWide() ? { icon: 'calendar', text: ['Calendar'] } : { icon: 'calendar' };
+      var at = calendarEvent.at, when = [{ at: at }];        // with the day, unless it is today: a bare time would look like the clock
+      if (!lineWide()) return { icon: 'calendar', text: when, min: { icon: null, text: when } };
+      return { icon: 'calendar', lead: when, text: [calendarEvent.title], end: ['· ', { in: at }],
+        short: { text: when, end: [{ in: at }] }, min: { icon: null, text: when } };
+    }
+
+    function lineItems() {
+      var items = isOwnerRole() ? bar.items.filter(lineHere) : [];
+      if (calendarHeader()) items.unshift({ message_id: 'calendar', title: 'Calendar', doc: { frames: [calendarFrame()] } });
+      return items;
+    }
     function lineTopbar() { return typeof host.topbar === 'function' ? host.topbar() : doc.querySelector && doc.querySelector('.topbar'); }
     function lineClock() { return root.performance && root.performance.now ? root.performance.now() : Date.now(); }
 
@@ -6985,7 +7133,7 @@
     // own atrium.css says how wide it is.
     function lineTightNow(tb) {
       if (root.innerWidth < 960) return false;
-      var curated = visibleCuratedEntries();
+      var curated = visibleTiles();
       var nav = tb.querySelector('.tabs');
       var tabs = nav ? Array.from(nav.querySelectorAll('.tab')).filter(function (t) { return t.getClientRects().length; }) : [];
       lineFonts = lineFonts || !doc.fonts || doc.fonts.status === 'loaded';       // later fonts are not the header's
@@ -7041,12 +7189,13 @@
     function lineSync(redraw, again) {
       var shown = lineItems(), ids = shown.map(function (it) { return it.message_id; }).join(), tb = ids ? lineTopbar() : null, back = lineAway;
       lineAway = !!tb && !(tb.offsetWidth > 0);
+      syncCalendarLine();
       if (!lineAway && lineMissed) { lineMissed = false; again = true; }
       syncLineWidgetRefs(!!again);
       if (!tb) { removeLine(); return; }
       if (lineAway) { lineRest(tb); return; }
       if (!lineBox || !lineBox.isConnected) {
-        lineBox = makeNode(doc, 'div', { id: 'atrium-line', class: 'atrium-line', role: 'group', 'aria-label': 'From your widgets' });
+        lineBox = makeNode(doc, 'div', { id: 'atrium-line', class: 'atrium-line', role: 'group', 'aria-label': 'Header bar' });
         lineProbe = makeNode(doc, 'div', { class: 'atrium-line is-probe', 'aria-hidden': 'true' });
         tb.insertBefore(lineBox, barEl && barEl.parentNode === tb ? barEl : doc.getElementById('qs-open'));
         tb.appendChild(lineProbe);
@@ -7317,7 +7466,13 @@
     function lineButton(mid) {
       var btn = makeNode(doc, 'button', {
         type: 'button', class: 'atrium-line-item', 'data-at-line': mid,
-        onclick: function () { linePress(mid); },
+        oncontextmenu: mid === 'calendar' && function (ev) { ev.preventDefault(); calendarOptions(btn); },
+        onclick: function () {
+          if (mid !== 'calendar') { linePress(mid); return; }
+          closePopovers(false);
+          lineClose(false);
+          if (isOwnerRole()) host.openCalendar();
+        },
         onkeydown: function (ev) {
           if (ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
           if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].indexOf(ev.key) === -1) return;
@@ -7376,6 +7531,7 @@
     function lineTick() {
       if (!lineBox || lineAway) return;
       var now = Date.now();
+      syncCalendarLine();
       if (lineShapeOf(lineViews(now), now) !== lineShape) { lineDraw(); return; }
       lineBtns.forEach(function (c) {
         var barMid = c.view.it.message_id, lookup = lineLookupFor(barMid);
@@ -7930,6 +8086,7 @@
       });
       layout = data;
       rev = data.rev;
+      if (calendarDialog) calendarDialog.paint();
       if (activeRemoteLaunch && !isRemoteLaunchValid(activeRemoteLaunch)) {
         cancelRemoteLaunch(false);
       }
@@ -8064,7 +8221,7 @@
       if (w) attachWidgets(w);
       var bRev = typeof boardRev === 'number' ? boardRev : 0;
       var bCount = typeof boardCount === 'number' ? boardCount : 0;
-      var localCuratedCount = layout ? (layout.items.length + remoteItemsList().length) : 0;
+      var localCuratedCount = layout ? (layout.items.length + remoteItemsList().length + (calendarSetting() ? 1 : 0)) : 0;
       var barCount = isOwnerRole() ? bar.items.length : 0;
       if (bCount > 0 || (layout && (bRev > rev || localCuratedCount > 0 || barCount > 0))) {
         if (!layout || bRev > rev || bCount !== (localCuratedCount + barCount)) fetchLayout();
@@ -8210,6 +8367,8 @@
     }
 
     function reset() {
+      clearCalendarLine();
+      if (calendarDialog) { calendarDialog.el.close(); calendarDialog = null; }
       cancelRemoteLaunch(false);
       orgConnectSpin.forEach(function (entry) {
         if (entry && entry.timer) root.clearTimeout(entry.timer);
@@ -8424,6 +8583,8 @@
       if (k === 'atrium') return onEvent(a);
       if (k === 'widget') return onWidgetEvent(a);
       if (k === 'sync') return onReconnect();
+      if (k === 'calendar-options') return calendarOptions(a);
+      if (k === 'calendar') return syncCalendarLine(true);
       if (k === 'rt') return onRuntimes(a);
       if (k === 'act') return fromWidget(a, b);
       if (k === 'line') return lineFromWidget(a);

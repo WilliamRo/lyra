@@ -16,7 +16,7 @@ from .events import ApiError
 from .memory import MAX_KNOWN_ENTRIES, MAX_KNOWN_SKILLS
 from .skills import LIMITS as SKILL_LIMITS
 from .questions import Q_MAX, _clip, card_specs, parse_question_spec
-from .registry import AVATAR_TYPES, pool_kind_of
+from .registry import AVATAR_TYPES, is_senator, pool_kind_of
 
 
 FORBIDDEN_TOOL_ARGS = frozenset({
@@ -486,6 +486,26 @@ _WIDGET_READ_TOOLS = (
 )
 
 
+_CALENDAR_DAY = {'type': 'string', 'pattern': '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'}
+_CALENDAR_ZONE = {'type': 'string', 'minLength': 1, 'maxLength': 128, 'description': 'IANA timezone'}
+_CALENDAR_TIME = {'day_date', 'start_minute', 'end_minute', 'timezone'}
+_CALENDAR_DETAIL = {'title', 'notes', 'source_message_id', 'source_conversation_id', 'source_task_id'}
+_CALENDAR_CHANGE = {'entry_id', 'expected_version', 'reason'}
+_CALENDAR_FIELDS = {
+  'list': {'from', 'to', 'tz'},
+  'free_busy': {'from', 'to', 'tz'},
+  'get': {'entry_id'},
+  'history': {'entry_id'},
+  'conflicts': _CALENDAR_TIME | {'entry_id'},
+  'create': _CALENDAR_TIME | _CALENDAR_DETAIL | {'kind'},
+  'update': _CALENDAR_CHANGE | _CALENDAR_TIME | _CALENDAR_DETAIL,
+  'move': _CALENDAR_CHANGE | _CALENDAR_TIME,
+  'complete': _CALENDAR_CHANGE,
+  'reopen': _CALENDAR_CHANGE,
+  'cancel': _CALENDAR_CHANGE,
+}
+
+
 MCP_TOOLS = (
   *_SKILL_TOOLS,
   *_WIDGET_TOOLS,
@@ -499,6 +519,24 @@ MCP_TOOLS = (
                expected_rev=_pos_int_schema(), target_seq=_pos_int_schema(), note={'type': 'string', 'maxLength': 500}),
   *_RECORD_TOOLS,
   *_ATRIUM_TOOLS,
+  _tool_schema(
+    'calendar',
+    'Senators and Consuls only. List shared events and errands by inclusive local dates (from, to, tz), '
+    'check free_busy, or preview conflicts for a time range. Private events show only Busy. '
+    'To create, give kind, title, day_date and timezone. Events also need start_minute and end_minute '
+    'since local midnight. Get and history use entry_id. Changes require entry_id and expected_version. '
+    'Give a reason for update, move or cancel. Review conflicts before rescheduling.',
+    ('action',), action={'type': 'string', 'enum': list(_CALENDAR_FIELDS)},
+    **{'from': _CALENDAR_DAY, 'to': _CALENDAR_DAY, 'tz': _CALENDAR_ZONE},
+    entry_id=_pos_int_schema(), expected_version=_pos_int_schema(),
+    kind={'type': 'string', 'enum': ['event', 'errand']},
+    title={'type': 'string', 'minLength': 1, 'maxLength': 160},
+    notes={'type': 'string', 'maxLength': 2000}, reason={'type': 'string', 'maxLength': 240},
+    day_date=_CALENDAR_DAY, timezone=_CALENDAR_ZONE,
+    start_minute={'type': 'integer', 'minimum': 0, 'maximum': 1439},
+    end_minute={'type': 'integer', 'minimum': 1, 'maximum': 1440},
+    source_conversation_id=_pos_int_schema(), source_message_id=_pos_int_schema(), source_task_id=_pos_int_schema(),
+  ),
   # --- Core conversations, delivery queue & tasks (9) ----------------------
   {
     'name': 'list_conversations',
@@ -2152,6 +2190,31 @@ def _h_atrium(app, principal, args):
   raise JsonRpcError(200, -32602, 'op must be list, list_icons, or apply')
 
 
+def _h_calendar(app, principal, args):
+  # Read-all never widens calendar access. The service also checks live access
+  # in the same transaction as the projection or mutation.
+  read_scope.check_mcp_credential(app, principal)
+  if principal['kind'] != 'agent' or not is_senator(principal):
+    raise ApiError(403, 'forbidden', 'Calendar requires a Senator or Consul seat')
+  action = _req_str(args, 'action')
+  if action not in _CALENDAR_FIELDS:
+    raise JsonRpcError(200, -32602, 'invalid calendar action')
+  _check_allowed_args('calendar ' + action, args, _CALENDAR_FIELDS[action] | {'action'})
+  if action in ('list', 'free_busy'):
+    query = app.calendar_list if action == 'list' else app.calendar_free_busy
+    result = query(principal, start=_opt_str(args, 'from'), end=_opt_str(args, 'to'), tz=_opt_str(args, 'tz'))
+  elif action in ('get', 'history'):
+    query = app.calendar_get if action == 'get' else app.calendar_history
+    result = query(principal, _req_int(args, 'entry_id'))
+  elif action in ('create', 'conflicts'):
+    submit = app.calendar_create if action == 'create' else app.calendar_conflicts
+    result = submit(principal, {k: v for k, v in args.items() if k != 'action'})
+  else:
+    result = app.calendar_update(principal, _req_int(args, 'entry_id'),
+                                 {k: v for k, v in args.items() if k != 'entry_id'})
+  return 200, {}, _tool_ok(result)
+
+
 def _h_wakeup_schedule(app, principal, args):
   # No read-all path, including for list and runs.
   read_scope.check_mcp_credential(app, principal)
@@ -2507,6 +2570,7 @@ _HANDLERS = {
   'widget_media': _h_widget_media,
   'widget_records': _h_widget_records,
   'atrium': _h_atrium,
+  'calendar': _h_calendar,
   'wakeup': _h_wakeup,
   'wakeup_schedule': _h_wakeup_schedule,
   'list_conversations': _h_list_conversations,

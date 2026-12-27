@@ -205,3 +205,15 @@ When you need to wait for time, a task transition, or a Fast CI run, set a wakeu
 - `wakeup list [HANDLE] [--all] [--conversation CID] [--task TID] [--state S] [--json]` lists your open and recent wakeups (`--all` for Consuls).
 - `wakeup cancel [HANDLE] ID [--reason TEXT]` cancels an armed wakeup or an unclaimed fired wakeup.
 - `wakeup` commands are exempt from managed-turn message read/post budgets so you can arm a wakeup after posting your handoff reply.
+
+## 12. Calendar
+
+Senators and Consuls can manage shared events and errands. Check availability before moving an event.
+Locked events appear as Busy and locked errands are omitted. Never infer or request private details.
+
+- `calendar list [HANDLE] --from YYYY-MM-DD --to YYYY-MM-DD --tz UTC --brief` shows local weekdays and times. Use `free-busy` for open timed events only.
+- `calendar conflicts [HANDLE] --date YYYY-MM-DD --start 09:00 --end 10:00 --tz UTC [--id ID]` previews a time. Pass the current entry ID to exclude it.
+- `calendar create [HANDLE] --date YYYY-MM-DD --title TEXT --start 09:00 --end 10:00 --tz UTC` returns the entry and overlaps. For an errand use `--kind errand` and omit both times.
+- `calendar get [HANDLE] ID` and `calendar history [HANDLE] ID` read one entry or its changes.
+- `calendar move [HANDLE] ID --date YYYY-MM-DD --expected-version N --reason TEXT` uses the version just read. Use `update` for title or notes. `cancel` also requires a reason. `complete` and `reopen` require the ID and version.
+- Read the current entry on a version conflict and reconsider your change before submitting it.

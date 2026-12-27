@@ -733,7 +733,7 @@ class Schema71AndDowngradeTests(unittest.TestCase):
       data_dir = Path(td) / 'data'
       db_path = data_dir / 'lyra.db'
       d = db.Database(db_path)
-      self.assertEqual(d.one('PRAGMA user_version')[0], 73)
+      self.assertEqual(d.one('PRAGMA user_version')[0], 74)
       # Seed Task #473 (v69 guest_atrium_state) and Task #472 (v70 agent_wakeups) rows to prove coexistence!
       with d.tx() as c:
         uid0 = c.execute(
@@ -770,7 +770,7 @@ class Schema71AndDowngradeTests(unittest.TestCase):
       raw_v70.close()
 
       d2 = db.Database(db_path)
-      self.assertEqual(d2.one('PRAGMA user_version')[0], 73)
+      self.assertEqual(d2.one('PRAGMA user_version')[0], 74)
       self.assertEqual(d2.one("SELECT rev FROM guest_atrium_state WHERE principal_id=?", (g0,))[0], 3)
       self.assertEqual(d2.one("SELECT note FROM agent_wakeups WHERE dedupe_key='k-coexist'")[0], 'keep-me')
 
@@ -779,7 +779,7 @@ class Schema71AndDowngradeTests(unittest.TestCase):
       db.Database(v70_path).close()
       as_v70(v70_path)
       d3 = db.Database(v70_path)
-      self.assertEqual(d3.one('PRAGMA user_version')[0], 73)
+      self.assertEqual(d3.one('PRAGMA user_version')[0], 74)
       d3.close()
 
       # Add external_store + 2 moved files: one with a backup copy, one without.
@@ -859,7 +859,7 @@ class Schema71AndDowngradeTests(unittest.TestCase):
 
       # Re-opening upgrades back to 71 cleanly, with Guest Atrium + wakeups still intact.
       d4 = db.Database(db_path)
-      self.assertEqual(d4.one('PRAGMA user_version')[0], 73)
+      self.assertEqual(d4.one('PRAGMA user_version')[0], 74)
       self.assertEqual(d4.one("SELECT rev FROM guest_atrium_state WHERE principal_id=?", (g0,))[0], 3)
       self.assertEqual(d4.one("SELECT note FROM agent_wakeups WHERE dedupe_key='k-coexist'")[0], 'keep-me')
       d4.close()

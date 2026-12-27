@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Native Calendar (Task #536, schema 74, MCP 1.2.6).** The Owner can pin Calendar to
+  Atrium and show the next event in the header. Personal entries start locked.
+  Senators and Consuls can check availability, schedule shared events and carry
+  open errands forward. The Owner can undo a schedule change and notify its author.
+  Stop the service before using `scripts/downgrade_v73.py`. For a populated calendar
+  use `--yes --force --export FILE` and keep the export private.
 - **App-defined header curves (Task #538, no schema change).** With `LyraWidget.features.headerRunway >= 5`,
   apps can set a shared `runway.curve` or a per-prop `brush.curve`. The saved figure plays independently
   after the app closes and after a board reload. Existing figures keep their version 4 bend.

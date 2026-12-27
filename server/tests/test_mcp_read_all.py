@@ -36,7 +36,7 @@ TOOL_SCOPE = {
   'widget_action': 'own', 'widget_reject': 'own', 'widget_chat_send': 'own',
   'atrium': 'own', 'widget_records': 'read_all', 'widget_inspect': 'read_all',
   'widget_source': 'read_all', 'widget_media': 'read_all',
-  'widget_revisions': 'read_all', 'widget_rollback': 'own', 'wakeup': 'own', 'wakeup_schedule': 'own',
+  'widget_revisions': 'read_all', 'widget_rollback': 'own', 'wakeup': 'own', 'wakeup_schedule': 'own', 'calendar': 'own',
   'list_skills': 'read_all', 'get_skill': 'read_all', 'propose_skill': 'own', 'edit_skill': 'own',
   'archive_skill': 'own', 'review_skill_proposal': 'own',
   'list_conversations': 'read_all', 'read_conversation': 'read_all', 'list_tasks': 'read_all',
@@ -167,8 +167,81 @@ class McpReadAllTests(unittest.TestCase):
   # --- tests -----------------------------------------------------------------
 
   def test_all_56_tools_are_classified(self):
-    self.assertEqual(len(_HANDLERS), 70)
+    self.assertEqual(len(_HANDLERS), 71)
     self.assertEqual(set(TOOL_SCOPE), set(_HANDLERS))
+
+  def test_calendar_locked_entries_keep_the_same_boundary_with_read_all(self):
+    times = dict(day_date='2032-01-01', timezone='UTC', start_minute=600, end_minute=660)
+    window = {'from': times['day_date'], 'to': times['day_date'], 'tz': 'UTC'}
+    secret = 'Private calendar detail'
+    for fields in (dict(kind='errand', day_date=times['day_date']), dict(kind='event', **times)):
+      st, data = self._owner('POST', '/api/v1/calendar/entries', dict(fields, title=secret, notes=secret))
+      self.assertEqual(st, 201, data)
+      self.assertTrue(data['entry']['locked'])
+    eid = data['entry']['id']
+    self.assertEqual(self._denied('calendar', {'action': 'list'})['error'], 'forbidden')
+    self._appoint()
+    for grant in (False, True):
+      if grant:
+        self.assertEqual(self._grant()[0], 200)
+      for action in ('list', 'free_busy'):
+        result = self._tool('calendar', dict(window, action=action))
+        self.assertNotIn(secret, json.dumps(result))
+        self.assertEqual(json.loads(result['content'][0]['text']), result['structuredContent'])
+        busy, = result['structuredContent']['entries']
+        self.assertEqual(set(busy), {'busy_only', *times, 'kind', 'start_at', 'end_at'})
+        self.assertTrue(busy['busy_only'])
+        if action == 'list':
+          self.assertEqual(result['structuredContent']['next_event'], busy)
+      preview = self._ok('calendar', dict(times, action='conflicts'))
+      self.assertEqual(preview['conflicts'], [dict(busy_only=True, day_date=times['day_date'],
+                                                   start_minute=600, end_minute=660)])
+      for action in ('get', 'history', 'move', 'complete', 'reopen', 'cancel', 'update'):
+        args = dict(action=action, entry_id=eid)
+        if action not in ('get', 'history'):
+          args.update(expected_version=999, reason='Stale test')
+        err = self._denied('calendar', args)
+        self.assertEqual(err['error'], 'entry_locked')
+        self.assertNotIn('current', err)
+        self.assertNotIn(secret, json.dumps(err))
+
+  def test_calendar_source_writes_keep_membership_checks(self):
+    self._appoint()
+    fields = dict(action='create', kind='errand', day_date='2032-01-01', title='Follow up')
+    for grant in (False, True):
+      if grant:
+        self.assertEqual(self._grant()[0], 200)
+      for source in (dict(source_message_id=self.proj_msg['id']), dict(source_task_id=self.task['id']),
+                     dict(source_conversation_id=self.proj_cid), dict(source_conversation_id=self.hdm_cid)):
+        self.assertEqual(self._err('calendar', dict(fields, **source))['status'], 422)
+    self.assertFalse(self._ok('calendar', {'action': 'list', 'from': fields['day_date']})['entries'])
+
+  def test_calendar_collaborative_actions_and_version_conflicts(self):
+    self._appoint()
+    entry = self._ok('calendar', dict(action='create', kind='event', title='Review', day_date='2032-01-01',
+                                     timezone='UTC', start_minute=600, end_minute=660))['entry']
+    self.assertEqual((entry['locked'], entry['scope'], entry['weekday']), (0, 'lyra', 'Thursday'))
+    eid = entry['id']
+    self.assertEqual(self._ok('calendar', dict(action='get', entry_id=eid))['entry'], entry)
+    for fields in (dict(action='move', day_date='2032-01-02'), dict(action='update', title='New title'),
+                   dict(action='cancel')):
+      self.assertEqual(self._err('calendar', dict(fields, entry_id=eid, expected_version=1))['status'], 422)
+    for fields in (dict(action='update', locked=True), dict(action='put_back'), dict(action='unlock'),
+                   dict(action='complete', scope='personal')):
+      _, _, data = self._call_tool(self.base, self.tok, 'calendar', dict(fields, entry_id=eid, expected_version=1))
+      self.assertEqual(data['error']['code'], -32602, data)
+    changes = [dict(action='update', title='Updated', reason='Clarify'),
+               dict(action='move', day_date='2032-01-02', reason='Reschedule'),
+               dict(action='complete'), dict(action='reopen'), dict(action='cancel', reason='Cancelled')]
+    for version, fields in enumerate(changes, 1):
+      result = self._ok('calendar', dict(fields, entry_id=eid, expected_version=version))
+      self.assertEqual(result['entry']['version'], version + 1)
+      self.assertEqual(result['conflicts'], [])
+    self.assertEqual(result['entry']['status'], 'cancelled')
+    err = self._err('calendar', dict(action='reopen', entry_id=eid, expected_version=1))
+    self.assertEqual((err['status'], err['error'], err['current']), (409, 'version_conflict', result['entry']))
+    records = self._ok('calendar', dict(action='history', entry_id=eid))['history']
+    self.assertEqual([row['action'] for row in records], ['create'] + [x['action'] for x in changes])
 
   def test_memory_delta_member_scope_project_ack_and_behind_only_hints(self):
     self._appoint()
@@ -251,7 +324,7 @@ class McpReadAllTests(unittest.TestCase):
     self.assertNotIn('memory_sync_hint', self._ok('get_pending_messages'))
 
   def test_schema_v33_migration_and_backup_allowlist(self):
-    self.assertEqual(SCHEMA_VERSION, 73)
+    self.assertEqual(SCHEMA_VERSION, 74)
     self.assertIn('mcp_read_all_audit', backup.TABLES)
     cols = {r[1] for r in self.app.db.conn.execute('PRAGMA table_info(principals)')}
     self.assertTrue({'mcp_read_all', 'mcp_read_all_granted_at', 'mcp_read_all_granted_by'} <= cols)
@@ -266,7 +339,7 @@ class McpReadAllTests(unittest.TestCase):
     conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '73')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '74')
       self.assertIsNotNone(db.one("SELECT name FROM sqlite_master WHERE name='mcp_read_all_audit'"))
     finally:
       db.close()
@@ -329,7 +402,7 @@ class McpReadAllTests(unittest.TestCase):
       self.assertNotIn(word, text)
 
   def test_every_tool_with_flag_off_and_on(self):
-    """Each of the 56 tools is called with the flag off and on. Read-all tools reveal the hidden project only when
+    """Every tool is called with the flag off and on. Read-all tools reveal the hidden project only when
     it is on; every other tool gives the same outcome either way."""
     self._appoint()
     project = {'scope': 'project', 'project_id': self.proj['id']}
@@ -387,6 +460,7 @@ class McpReadAllTests(unittest.TestCase):
       'widget_code': dict(message_id=mid, op='detach'),
       'widget_rollback': dict(message_id=mid, expected_rev=1, target_seq=1),
       'atrium': dict(op='apply', expected_rev=0, ops=[dict(op='pin', widget_message_id=mid)]),
+      'calendar': {'action': 'list'},
       'wakeup': {'action': 'set', 'conversation_id': self.proj_cid, 'kind': 'time', 'delay_sec': 120},
       'wakeup_schedule': {'action': 'set', 'conversation_id': self.proj_cid, 'kind': 'daily',
                           'time_hhmm': '12:00', 'timezone': 'UTC'},

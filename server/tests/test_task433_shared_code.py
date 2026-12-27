@@ -1026,7 +1026,7 @@ class SharedCodeSchemaTests(_SharedCodeBase):
       "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
 
   def test_v64_backup_and_downgrade_v63(self):
-    self.assertEqual(SCHEMA_VERSION, 73)
+    self.assertEqual(SCHEMA_VERSION, 74)
     names = ('widget_code_groups', 'widget_code_links', 'widget_code_audit')
     self.assertEqual(backup.TABLES[-11:-8], names)
     script = TESTS.parents[1] / 'scripts/downgrade_v63.py'
@@ -1046,6 +1046,7 @@ class SharedCodeSchemaTests(_SharedCodeBase):
       def to_v64(path):
         with redirect_stdout(io.StringIO()):
           opts = ['--force', '--export', str(path) + '.history'] if path != empty else []
+          self.assertEqual(load_script('downgrade_v73').main([str(path), '--yes']), 0)
           self.assertEqual(load_script('downgrade_v72').main([str(path), '--yes']), 0)
           self.assertEqual(load_script('downgrade_v71').main([str(path), '--yes', *opts]), 0)
           self.assertEqual(load_script('downgrade_v70').main([str(path), '--yes']), 0)
@@ -1073,7 +1074,7 @@ class SharedCodeSchemaTests(_SharedCodeBase):
           self.assertEqual(raw.execute('PRAGMA user_version').fetchone()[0], 63)
         self.assertEqual(self.run_script(empty, '--yes')[0], 2)             # already v63
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0]), (73, 73))
+          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0]), (74, 74))
           self.assertEqual(self.schema(db.conn), current)
         self.assertEqual(to_v64(empty), v64)
       with closing(Database(empty)):
@@ -1110,7 +1111,7 @@ class SharedCodeSchemaTests(_SharedCodeBase):
         raw.rollback()
       self.assertEqual(self.run_script(copy, '--yes', '--force', '--export', tmp / 'x.json')[0], 2)
       with closing(Database(copy)) as db:
-        self.assertEqual((db._version(), db.one('SELECT COUNT(*) FROM widget_code_links')[0]), (73, 0))
+        self.assertEqual((db._version(), db.one('SELECT COUNT(*) FROM widget_code_links')[0]), (74, 0))
         self.assertEqual((db.all('PRAGMA foreign_key_check'), db.one('PRAGMA integrity_check')[0]), ([], 'ok'))
         self.assertEqual(self.schema(db.conn), current)
       # An existing export is never overwritten.

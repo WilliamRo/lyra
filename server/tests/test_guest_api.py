@@ -167,6 +167,8 @@ class GuestApiTests(ServerCase):
                         'mark_conversation_read', 'send_message', 'widget_send',
                         'widget_state', 'widget_patch', 'widget_audit'})
       self.assertEqual(len(catalog), 13)
+      for action in ('list', 'create', 'history'):
+        self.assertEqual(self.tool('calendar', status=403, action=action)['error'], 'forbidden')
       self.assertTrue(all(not t['inputSchema']['additionalProperties'] for t in catalog))
       for name in ('get_pending_messages', 'pin_message', 'write_diary', 'get_memory_delta', 'get_skill', 'react',
                    'update_avatar', 'ask_owner', 'upload_attachment', 'list_teammates', 'reply_message'):
@@ -484,7 +486,7 @@ class GuestApiTests(ServerCase):
     for _ in range(2):
       db = Database(path)
       try:
-        self.assertEqual(db._version(), 73)
+        self.assertEqual(db._version(), 74)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.one("SELECT count(*) FROM messages WHERE source!='human'")[0], 0)
         self.assertEqual(tuple(db.one('SELECT enabled,ceiling,token_hash FROM guest_tokens WHERE principal_id=?',

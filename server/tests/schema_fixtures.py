@@ -3,7 +3,22 @@ from contextlib import closing
 import sqlite3
 
 
+def as_v73(path):
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '74':
+      raise AssertionError('fixture must be schema 74')
+    c.execute('BEGIN')
+    if c.execute("SELECT 1 FROM calendar_entries UNION ALL SELECT 1 FROM calendar_entry_history "
+                 "UNION ALL SELECT 1 FROM meta WHERE key='atrium_native_calendar' LIMIT 1").fetchone():
+      raise AssertionError('unexpected v74 calendar data')
+    c.execute('DROP TABLE calendar_entry_history')
+    c.execute('DROP TABLE calendar_entries')
+    c.execute("UPDATE meta SET value='73' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=73')
+
+
 def as_v72(path):
+  as_v73(path)
   with closing(sqlite3.connect(path)) as c, c:
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '73':
       raise AssertionError('fixture must be schema 73')

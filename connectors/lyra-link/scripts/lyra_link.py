@@ -1800,6 +1800,11 @@ def _normalize_cli_args(a, invoked=None, *, marker_exists=False):
       a.handle = _resolve_handles(getattr(a, 'pos_handle', None), opt_handle)
       _cleanup_parse_attrs(a)
     return
+  if cmd == 'calendar' and hasattr(a, 'tokens'):
+    eid, a.handle = _parse_id_and_handle_tokens(a.tokens, a.id_opt, opt_handle, 'entry ID')
+    a.entry_id = _require_positive_int(eid, 'entry ID')
+    _cleanup_parse_attrs(a, 'tokens', 'id_opt')
+    return
   if cmd == 'wakeup':
     if a.action == 'schedule' and a.operation in ('pause', 'resume', 'cancel', 'runs'):
       sid, a.handle = _parse_id_and_handle_tokens(a.tokens, None, opt_handle, 'schedule ID')
@@ -2256,6 +2261,119 @@ def _fmt_wakeup_when(ts, *, local_tz=None, now_dt=None):
   if dt.date() == ref.date():
     return f'{dt.strftime("%H:%M")} ({tz_label})'
   return f'{dt.strftime("%Y-%m-%d %H:%M")} ({tz_label})'
+
+
+def _calendar_minute(raw, *, end=False):
+  if end and raw == '24:00':
+    return 1440
+  if not re.fullmatch(r'([01][0-9]|2[0-3]):[0-5][0-9]', raw):
+    raise ValueError('use HH:MM in local time (24:00 only for an end)')
+  return int(raw[:2]) * 60 + int(raw[3:])
+
+
+def calendar_commands(sub):
+  root = sub.add_parser('calendar', help='view and schedule events and errands (Senators and Consuls)')
+  _add_handle_option(root, dest='parent_handle_opt')
+  actions = root.add_subparsers(dest='action', required=True)
+  for op in ('list', 'free-busy', 'conflicts', 'get', 'history', 'create', 'update', 'move',
+             'complete', 'reopen', 'cancel'):
+    p = actions.add_parser(op)
+    change = op in ('update', 'move', 'complete', 'reopen', 'cancel')
+    if change or op in ('get', 'history'):
+      _add_handle_option(p)
+      p.add_argument('tokens', nargs='*', metavar='[handle] entry_id')
+      p.add_argument('--id', dest='id_opt', type=int)
+    else:
+      _add_handle_args(p)
+    if op != 'history':
+      fmt = p.add_mutually_exclusive_group()
+      fmt.add_argument('--brief', action='store_true', help='show local dates, weekdays, times and conflicts')
+      fmt.add_argument('--json', action='store_true', help='print the original JSON (default)')
+    if op in ('list', 'free-busy'):
+      p.add_argument('--from', dest='start_date', metavar='YYYY-MM-DD', help='first day (default today)')
+      p.add_argument('--to', dest='end_date', metavar='YYYY-MM-DD', help='last day, inclusive (default first day)')
+      p.add_argument('--tz', help='IANA timezone for the date window')
+    if op in ('create', 'update', 'move', 'conflicts'):
+      p.add_argument('--date', '--day', dest='day_date', metavar='YYYY-MM-DD', required=op in ('create', 'conflicts'))
+      p.add_argument('--tz', dest='timezone', help='IANA timezone for local times')
+      p.add_argument('--start', metavar='HH:MM', required=op == 'conflicts')
+      p.add_argument('--end', metavar='HH:MM', required=op == 'conflicts', help='use 24:00 for end of day')
+    if op == 'conflicts':
+      p.add_argument('--id', dest='entry_id', type=int, help='exclude this entry while previewing a move')
+    if op == 'create':
+      p.add_argument('--kind', choices=('event', 'errand'), default='event')
+    if op in ('create', 'update'):
+      p.add_argument('--title', required=op == 'create')
+      p.add_argument('--notes')
+      for key in ('conversation', 'message', 'task'):
+        p.add_argument('--source-' + key, dest=f'source_{key}_id', type=int)
+    if change:
+      p.add_argument('--expected-version', required=True, type=int)
+      p.add_argument('--reason', required=op in ('update', 'move', 'cancel'))
+
+
+def _calendar_brief(result):
+  weekdays = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
+
+  def line(row):
+    day = row['day_date']
+    bits = [day, row.get('weekday') or weekdays[datetime.fromisoformat(day).weekday()]]
+    if row.get('start_minute') is not None:
+      start, end = row['start_minute'], row['end_minute']
+      bits.append(f'{start // 60:02}:{start % 60:02}-{end // 60:02}:{end % 60:02}')
+      if row.get('timezone'):
+        bits.append(row['timezone'])
+    if row.get('busy_only'):
+      bits.append('Busy')
+    else:
+      bits.append(row['title'])
+      if 'id' in row:
+        bits.append(f"#{row['id']}")
+      if 'version' in row:
+        bits.append(f"v{row['version']}")
+      if 'status' in row:
+        bits.append(row['status'])
+      if row.get('origin_day'):
+        bits.append('since ' + row['origin_day'])
+    return ' '.join(bits)
+  entries = [result['entry']] if 'entry' in result else result.get('entries', [])
+  lines = [line(r) for r in entries]
+  lines.extend('Conflict: ' + line(r) for r in result.get('conflicts', ()))
+  return '\n'.join(lines) or ('No conflicts.' if 'conflicts' in result else 'No entries.')
+
+
+def calendar_command(a):
+  client = _client(_resolve(a.handle))
+  if a.action in ('list', 'free-busy'):
+    result = client.calendar_list(start=a.start_date, end=a.end_date, tz=a.tz, free_busy=a.action == 'free-busy')
+  elif a.action in ('get', 'history'):
+    result = client.calendar_get(a.entry_id, history=a.action == 'history')
+  else:
+    fields = ('kind', 'title', 'notes', 'day_date', 'timezone', 'reason', 'expected_version',
+              'source_conversation_id', 'source_message_id', 'source_task_id')
+    payload = {k: getattr(a, k) for k in fields if getattr(a, k, None) is not None}
+    for key in ('start', 'end'):
+      if getattr(a, key, None) is not None:
+        payload[key + '_minute'] = _calendar_minute(getattr(a, key), end=key == 'end')
+    if a.action == 'conflicts':
+      if a.entry_id is not None:
+        payload['entry_id'] = _require_positive_int(a.entry_id, 'entry ID')
+      result = client.calendar_conflicts(payload)
+    elif a.action == 'create':
+      if a.kind == 'event' and (a.start is None or a.end is None):
+        raise ValueError('events require --start and --end')
+      if a.kind == 'errand' and (a.start is not None or a.end is not None):
+        raise ValueError('errands do not have --start or --end')
+      result = client.calendar_create(payload)
+    else:
+      _require_positive_int(a.expected_version, 'expected version')
+      if a.action in ('update', 'move', 'cancel') and not a.reason.strip():
+        raise ValueError('give a reason for the change')
+      result = client.calendar_update(a.entry_id, dict(payload, action=a.action))
+  if getattr(a, 'brief', False):
+    print(_calendar_brief(result))
+  else:
+    out(result)
 
 
 def wakeup_commands(sub):
@@ -3055,6 +3173,7 @@ def main(argv=None):
   ci.add_argument('tokens', nargs='*', metavar='[handle] [task_id]')
   _add_handle_option(ci)
 
+  calendar_commands(sub)
   wakeup_commands(sub)
 
   sub.add_parser('hook', help='Claude Code hook entry (reads hook JSON on stdin)')
@@ -3234,6 +3353,8 @@ def main(argv=None):
         out(data)
       else:
         print(ci_summary(data, checks=a.checks))
+    elif a.cmd == 'calendar':
+      calendar_command(a)
     elif a.cmd == 'wakeup':
       wakeup_command(a)
     elif a.cmd == 'task-get':

@@ -383,6 +383,7 @@ class ScheduleTests(WakeupBase):
           wid = self.materialize(s)
         with closing(sqlite3.connect(path)) as c:
           self.app.db.conn.backup(c)
+        self.assertEqual(load_script('downgrade_v73').main([str(path), '--yes']), 0)
         if populated:
           for args in ([], ['--force'], ['--export', str(out)]):
             self.assertEqual(dg.main([str(path), '--yes', *args]), 2)
@@ -406,7 +407,7 @@ class ScheduleTests(WakeupBase):
                              ('cancelled',''))
           self.assertFalse(c.execute('PRAGMA foreign_key_check').fetchall())
         with closing(Database(path)) as db:
-          self.assertEqual(db._version(), 73)
+          self.assertEqual(db._version(), 74)
           self.assertEqual(db.one('SELECT count(*) FROM agent_wakeup_schedules')[0], 0)
           self.assertEqual(db.one('PRAGMA integrity_check')[0], 'ok')
           self.assertFalse(db.all('PRAGMA foreign_key_check'))

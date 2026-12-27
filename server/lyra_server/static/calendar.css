@@ -1,0 +1,195 @@
+/* Lyra Calendar, view "Columns". Everything lives below .cal; colours, fonts and radii are the tokens of app.css.
+   One idea carries the page: free time is the brightest surface, and nothing is ever drawn in it. */
+
+/* The scale. Every time on the page is a plain number of hours (19.5 = 19:30), so a block only knows its own start and end. */
+@property --h0 { syntax: '<number>'; inherits: true; initial-value: 8; }
+@property --hn { syntax: '<number>'; inherits: true; initial-value: 15; }
+
+.cal { position: relative; container: cal / inline-size; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font: 14px/1.3 var(--font-ui); -webkit-text-size-adjust: 100%; }
+.cal-page {
+  --cal-free: light-dark(#fff, #292b30);
+  --cal-lyra: light-dark(#f2b41c, #e9a60f); --cal-lyra-ink: light-dark(#2b1d00, #1d1300);
+  --cal-mine: light-dark(#5a5652, #a29b95); --cal-mine-ink: light-dark(#fff, #161412);
+  --cal-hair: light-dark(rgba(31, 35, 40, .065), rgba(232, 234, 237, .06));
+  --cal-hair-strong: light-dark(rgba(31, 35, 40, .2), rgba(232, 234, 237, .2));
+  --cal-track: light-dark(rgba(31, 35, 40, .07), rgba(232, 234, 237, .09));
+  --n: 3; --axis: 45px; --head: 46px; --bar: 56px; --gap: 5px; --foot: 10px; --hour-min: 28px;
+  --H: max(var(--day-h, 100%), calc(var(--head) + var(--hour-min) * var(--hn) + var(--foot)));     /* height of a day column */
+  position: relative; display: flex; flex-direction: column; height: 100%;
+}
+.cal-page[data-view="7"] { --n: 7; --gap: 3px; }
+:where(.cal) *, :where(.cal) *::before, :where(.cal) *::after { box-sizing: border-box; }
+:where(.cal) button { border-radius: 0; transition: none; font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; min-height: 0; text-align: left; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+:where(.cal) :is(h1, h2, h3, p, ul) { margin: 0; padding: 0; list-style: none; font-weight: inherit; }
+.cal input:focus { box-shadow: none; }
+:where(.cal) input { width: auto; min-height: 0; transition: none; font: inherit; color: inherit; background: none; border: 0; border-radius: 0; padding: 0; margin: 0; min-width: 0; outline: none; }
+:where(.cal) svg { flex: none; display: block; }
+.cal [hidden] { display: none !important; }
+.cal :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; } .cal .name:focus-visible, .cal .add input:focus-visible { outline: none; }     /* there the line and the text cursor say it */
+.cal .num { font-variant-numeric: tabular-nums; }
+
+/* === 1. Top line === */
+.cal-bar { flex: none; display: flex; align-items: center; gap: 10px; height: var(--bar); padding: 0 10px 0 16px; }
+.cal-month { display: flex; align-items: center; gap: 4px; height: 44px; border-radius: 8px; }
+.cal-month h1 { font: 400 25px/1 var(--font-display); white-space: nowrap; } .cal-month h1 span { color: var(--muted); display: none; } .cal-month svg { color: var(--muted); }
+.cal-grow { flex: 1; }
+.cal-step { display: none; align-items: center; gap: 2px; margin-left: 8px; } .cal-step button { display: grid; place-items: center; min-width: 34px; height: 34px; border-radius: 8px; color: var(--muted); } .cal-step .td { padding: 0 12px; font-weight: 500; color: var(--text); }
+.cal-seg { display: flex; padding: 2px; border-radius: 9px; background: var(--cal-track); } .cal-seg button { position: relative; height: 30px; padding: 0 11px; border-radius: 7px; font-size: 13px; font-weight: 500; color: var(--muted); }
+.cal-seg button::after, .cal-new::after { content: ''; position: absolute; inset: -7px 0; }             /* 44 px to touch, 30 and 34 px to see */
+.cal-seg [aria-checked="true"] { background: light-dark(#fff, #3a3d43); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, .14); }
+.cal-new { position: relative; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px; background: var(--accent); color: var(--accent-text); } .cal-new::after { inset: -5px; }
+
+/* === 2. The days: one scroller for both directions; the hours stay on the left, the day names on top === */
+.cal-body { flex: 1; min-height: 0; display: flex; }
+.cal-grid { position: relative; flex: 1; min-width: 0; margin-right: 4px; display: flex; overflow: auto; overscroll-behavior: contain auto; scroll-snap-type: x mandatory; scroll-padding-left: var(--axis); scrollbar-width: none; touch-action: pan-x pan-y; user-select: none; -webkit-user-select: none; transition: --h0 .22s ease, --hn .22s ease; }
+.cal-grid::-webkit-scrollbar { display: none; }
+.cal-axis { position: sticky; left: 0; z-index: 4; flex: 0 0 var(--axis); height: var(--H); display: flex; flex-direction: column; background: var(--bg); }
+.cal-corner { position: sticky; top: 0; z-index: 1; flex: 0 0 var(--head); display: grid; place-items: center; background: var(--bg); } .cal-corner button { position: relative; display: grid; place-items: center; width: 44px; height: 44px; color: var(--accent); } .cal-corner b { position: absolute; inset: 19.5px 0 auto; text-align: center; font-size: 9.5px; line-height: 12px; font-weight: 700; }
+.cal-hours { position: relative; flex: 1; margin-bottom: var(--foot); font-size: 11.5px; color: var(--muted); }
+.cal-hours span { position: absolute; right: 6px; top: calc((var(--at) - var(--h0)) / var(--hn) * 100%); transform: translateY(-50%); font-variant-numeric: tabular-nums; } .cal-hours .first { transform: none; } .cal-hours .main { color: var(--text); font-weight: 600; } .cal-hours .is-now { color: var(--text); font-weight: 700; }
+.cal-day { flex: 0 0 calc((100% - var(--axis)) / var(--n)); min-width: 0; height: var(--H); padding-right: var(--gap); display: flex; flex-direction: column; scroll-snap-align: start; content-visibility: auto; } .cal-day.on { content-visibility: visible; }
+.cal-day > .cal-head { position: sticky; top: 0; z-index: 3; flex: 0 0 var(--head); padding: 2px 0 0 3px; overflow: hidden; background: var(--bg); }
+.cal-head b { display: block; font-size: 15px; line-height: 18px; font-weight: 600; white-space: nowrap; } .cal-head .dt { font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.cal-head .er { position: absolute; right: 1px; top: 25px; display: flex; align-items: center; gap: 3px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.cal-lane { position: relative; flex: 1; margin-bottom: var(--foot); border-radius: 6px; background: var(--cal-free); }
+.cal-lane::before { content: ''; position: absolute; inset: 0; clip-path: inset(2px 0 0); background: repeating-linear-gradient(var(--cal-hair) 0 1px, transparent 1px calc(100% / var(--hn))); pointer-events: none; }
+.cal-lane::after { content: ''; position: absolute; left: 0; right: 0; top: calc((12 - var(--h0)) / var(--hn) * 100%); height: calc(6 / var(--hn) * 100% + 1px); border: solid var(--cal-hair-strong); border-width: 1px 0; pointer-events: none; }
+.is-past .cal-lane { background: none; } .is-today .cal-lane { background: linear-gradient(transparent calc((var(--now) - var(--h0)) / var(--hn) * 100%), var(--cal-free) 0); }
+.cal-now { position: absolute; z-index: 2; left: 0; right: 0; top: calc((var(--now) - var(--h0)) / var(--hn) * 100% - 1px); height: 2px; background: var(--text); pointer-events: none; } .cal-now::before { content: ''; position: absolute; left: -3px; top: -3px; width: 8px; height: 8px; border-radius: 50%; background: inherit; }
+
+/* === 3. Entries === */
+.cal-b, .cal-gap { position: absolute; top: calc((var(--a) - var(--h0)) / var(--hn) * 100%); height: calc((var(--z) - var(--a)) / var(--hn) * 100%); left: 0; width: 100%; }
+.cal-gap { border-radius: 6px; cursor: cell; } .cal-gap:focus-visible { outline-offset: -2px; }
+.cal-b { --c: var(--cal-mine); --ink: var(--cal-mine-ink); container: cal-b / size; z-index: 1; left: calc(100% / var(--of, 1) * var(--i, 0)); width: calc(100% / var(--of, 1)); }
+.cal-b.l { --c: var(--cal-lyra); --ink: var(--cal-lyra-ink); }
+.cal-b .in { position: absolute; inset: .5px 0; overflow: hidden; display: flex; flex-direction: column; padding: 4px 6px; border-radius: 5px; background: var(--c); color: var(--ink); font-size: 12.5px; line-height: 15px; transition: background-color .2s; } .cal-b.split .in { right: 1px; }
+.cal-b.past .in { background: color-mix(in srgb, var(--c) 22%, var(--bg)); color: var(--muted); } .cal-b.l.past .in { background: color-mix(in srgb, var(--c) 30%, var(--bg)); }
+.cal-b .t { flex: none; display: flex; font-size: 11.5px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; } .cal-b .x { flex: none; }
+.cal-b.sel .in { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent); } .cal-b.sel { z-index: 2; }
+.cal-b .by { position: absolute; right: 4px; top: 4px; width: 16px; height: 16px; border-radius: 50%; display: grid; place-items: center; background: #1d4ed8; color: #fff; font-size: 9px; font-weight: 700; line-height: 1; box-shadow: 0 0 0 1.5px var(--c); }
+.cal-b .lk { position: absolute; right: 5px; top: 5px; color: var(--ink); }
+.cal-b::after { content: ''; position: absolute; inset: min(0px, (100cqh - 32px) / 2) 0; }                                  /* a half hour is still easy to hit */
+/* The text follows the height a block really has. The time is never cut; a name that does not fit is left out. */
+@container cal-b (height < 52px) { .cal-b .x { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } }
+@container cal-b (height >= 52px) { .cal-b .x { overflow: hidden; max-height: calc(100cqh - 24px); max-height: round(down, 100cqh - 22px, 15px); } }
+@container cal-b (height < 37px) { .cal-b .in { padding: 1px 6px 0; line-height: 13.5px; } .cal-b .by { top: 1px; right: 2px; transform: scale(.88); } .cal-b .lk { top: 2px; } }
+@container cal-b (height < 26.5px) { .cal-b .in { flex-flow: row wrap; align-content: flex-start; gap: 12px 5px; padding: calc(50cqh - 8px) 6px 0; line-height: 15px; } .cal-b .x { text-overflow: clip; } }
+@container cal-b (width < 84px) { .cal-b .t { flex-direction: column; font-size: 11px; line-height: 13px; } .cal-b .to { display: none; } .cal-b .in { padding: 3px 4px; font-size: 11.5px; line-height: 13.5px; } .cal-b .x { white-space: normal; -webkit-hyphens: auto; hyphens: auto; overflow-wrap: anywhere; max-height: round(down, 100cqh - 31px, 13.5px); } .cal-b .by { top: auto; bottom: 3px; right: 3px; } .cal-b .lk { top: auto; bottom: 4px; } }
+@container cal-b (width < 84px) and (height < 46px) { .cal-b .x { display: none; } }
+@container cal-b (width < 84px) and (height < 28px) { .cal-b .in { padding: 0 4px; flex-flow: column; justify-content: center; } .cal-b .t { font-size: 10.5px; line-height: 10.5px; } }
+@container cal-b (width < 84px) and (height < 21px) { .cal-b .e { display: none; } }
+@container cal-b (width < 60px) { .cal-b .lk { display: none; } } @container cal-b (width < 36px) { .cal-b .in > * { visibility: hidden; } }
+/* 7 days on a phone: start on top, end at the bottom, no names */
+@container cal (width < 640px) {
+  [data-view="7"] .cal-head b { font-size: 13.5px; } [data-view="7"] .cal-head .er { display: none; }
+  [data-view="7"] .cal-b .x, [data-view="7"] .cal-b .lk { display: none; } [data-view="7"] .cal-b .t { flex: 1; justify-content: space-between; }
+  [data-view="7"] .cal-b .by { inset: -3px -3px auto auto; width: 9px; height: 9px; font-size: 0; transform: none; box-shadow: 0 0 0 1.5px var(--cal-free); }
+}
+/* where a click would write, on a computer */
+.cal-hint { position: absolute; z-index: 1; left: 0; right: 0; top: calc((var(--a) - var(--h0)) / var(--hn) * 100%); height: calc((var(--z) - var(--a)) / var(--hn) * 100%); border-radius: 5px; background: color-mix(in srgb, var(--accent) 9%, transparent); color: var(--accent); font-size: 12px; font-weight: 600; padding: 4px 8px; pointer-events: none; font-variant-numeric: tabular-nums; }
+
+/* === 4. Writing. The line stands on top, over the day names: the keyboard comes from below, and the grid does not move. === */
+.cal-write { position: absolute; z-index: 8; inset: 0 0 auto; height: calc(var(--bar) + var(--head)); padding: 6px 12px 0 2px; background: var(--card); box-shadow: 0 1px 0 var(--line), 0 6px 14px light-dark(rgba(32, 33, 36, .07), rgba(0, 0, 0, .3)); }
+.cal-write .w1, .cal-write .w2 { display: flex; align-items: center; height: 46px; } .cal-write .w1 { gap: 6px; }
+.cal-write .ic { flex: none; display: grid; place-items: center; width: 44px; height: 44px; color: var(--muted); }
+.cal-write .name { flex: 1; height: 38px; margin-left: -4px; font-size: 18px; border-bottom: 2px solid var(--accent); caret-color: var(--accent); } .cal-write .name::placeholder { color: var(--muted); opacity: .8; }
+.cal-save { flex: none; height: 34px; padding: 0 16px; border-radius: 9px; background: var(--accent); color: var(--accent-text); font-weight: 600; } .cal-save[disabled] { opacity: .4; }
+.cal-write .w2 { gap: 9px; padding-left: 14px; white-space: nowrap; }
+.cal-when { flex: 1; min-width: 0; height: 44px; font-weight: 600; font-variant-numeric: tabular-nums; } .cal-when span { border-bottom: 1px dashed var(--line-strong); padding-bottom: 1px; }
+.cal-exact { flex: 1; display: flex; align-items: center; gap: 6px; } .cal-exact input { height: 34px; padding: 0 6px; border-radius: 8px; background: var(--cal-track); font-size: 16px; } .cal-exact input[type="date"] { flex: 1 1 0; }
+.cal-who { flex: none; display: flex; padding: 2px; border-radius: 8px; background: var(--cal-track); } .cal-who button { display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 10px; border-radius: 6px; font-size: 12.5px; color: var(--muted); position: relative; } .cal-who button::after { content: ''; position: absolute; inset: -8px 0; }
+.cal-who [data-k="p"][aria-checked="true"] { background: var(--cal-mine); color: var(--cal-mine-ink); } .cal-who [data-k="l"][aria-checked="true"] { background: var(--cal-lyra); color: var(--cal-lyra-ink); }
+.cal-draft { position: absolute; z-index: 3; left: calc(var(--axis) + var(--col) * (100% - var(--axis)) / var(--n)); width: calc((100% - var(--axis)) / var(--n) - var(--gap)); top: calc(var(--head) + (var(--H) - var(--head) - var(--foot)) * (var(--a) - var(--h0)) / var(--hn)); height: calc((var(--H) - var(--head) - var(--foot)) * (var(--z) - var(--a)) / var(--hn)); container: cal-b / size; touch-action: none; cursor: grab; }
+.cal-draft .in { position: absolute; inset: .5px 0; overflow: hidden; padding: 4px 6px; border-radius: 5px; background: light-dark(#dce8fb, #23344f); color: var(--accent); box-shadow: inset 0 0 0 2px var(--accent); font-size: 12.5px; line-height: 15px; } .cal-draft .t { font-size: 11.5px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; } .cal-draft .x { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@container cal-b (height < 37px) { .cal-draft .in { padding: 1px 6px 0; line-height: 13.5px; } } @container cal-b (width < 84px) { .cal-draft .in { padding: 3px 5px; } .cal-draft .x, .cal-draft .to, .cal-draft .e { display: none; } }
+.cal-draft i { position: absolute; left: 0; right: 0; height: 30px; cursor: ns-resize; } .cal-draft i::after { content: ''; position: absolute; width: 10px; height: 10px; border-radius: 50%; background: var(--card); box-shadow: inset 0 0 0 2px var(--accent); } .cal-draft .up { top: -22px; } .cal-draft .up::after { right: min(14px, 8cqw); bottom: 3px; } .cal-draft .dn { bottom: -22px; } .cal-draft .dn::after { left: min(14px, 8cqw); top: 3px; }
+
+/* === 5. The slip of one entry === */
+.cal-slip { position: absolute; z-index: 9; width: 286px; max-width: calc(100% - 16px); padding: 13px 17px 8px; background: var(--card); border-radius: 12px; box-shadow: 0 0 0 1px var(--line), var(--shadow-float); line-height: 1.4; }
+.cal-slip h3 { color: inherit; padding-right: 34px; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; } .cal-slip .when { color: var(--muted); font-variant-numeric: tabular-nums; margin-bottom: 7px; } .cal-slip .edit { position: absolute; top: 3px; right: 4px; display: grid; place-items: center; width: 44px; height: 44px; color: var(--muted); }
+.cal-slip .by2 { display: flex; justify-content: space-between; gap: 10px; } .cal-slip .by2 b { font-weight: 500; } .cal-slip .by2 span { color: var(--muted); white-space: nowrap; }
+.cal-slip .acts { display: flex; gap: 20px; } .cal-slip .acts button { height: 44px; font-weight: 500; color: var(--muted); } .cal-slip .acts .back { color: var(--link); font-weight: 600; }
+.cal-slip .lock { display: flex; align-items: center; gap: 7px; height: 44px; color: var(--muted); font-size: 13.5px; } .cal-slip .lock button { height: 44px; margin-left: auto; color: var(--link); font-weight: 500; } .cal-slip .acts + .lock { border-top: 1px solid var(--line); margin-top: 2px; }
+
+/* === 6. Errands and month: a panel from the top on a phone, a list at the side on a computer === */
+.cal-panel { position: absolute; z-index: 7; inset: 0 0 auto; max-height: 100%; overflow: auto; padding: 6px 16px 12px; background: var(--card); border-radius: 0 0 14px 14px; box-shadow: 0 1px 0 var(--line), var(--shadow-float); }
+.cal-shade { position: absolute; z-index: 6; inset: 0; }
+.cal-ph { display: flex; align-items: center; height: 44px; } .cal-ph h2 { flex: 1; font-size: 17px; font-weight: 600; } .cal-ph button { display: grid; place-items: center; min-width: 44px; height: 44px; color: var(--muted); } .cal-ph button.txt { color: var(--link); font-weight: 500; padding: 0 8px; } .cal-ph .x { margin-right: -14px; }
+.cal-list li { display: flex; } .cal-list .er1, .cal-list .new { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; min-height: 44px; font-size: 16px; }
+.cal-list .bx { flex: none; display: grid; place-items: center; width: 18px; height: 18px; border: 1.6px solid var(--cal-mine); border-radius: 5px; color: transparent; } .cal-list .l .bx { border-color: light-dark(#c98d06, #e9a60f); } .cal-list small { display: block; font-size: 12.5px; color: var(--muted); }
+.cal-list [aria-checked="true"] { color: var(--muted); } .cal-list [aria-checked="true"] .tx { text-decoration: line-through; } .cal-list [aria-checked="true"] .bx { background: var(--cal-mine); color: var(--cal-mine-ink); } .cal-list .l [aria-checked="true"] .bx { background: var(--cal-lyra); border-color: var(--cal-lyra); color: var(--cal-lyra-ink); }
+.cal-list .add .bx { border-style: dashed; border-color: var(--muted); } .cal-list .add input { flex: 1; height: 40px; font-size: 16px; } .cal-list .add input::placeholder { color: var(--muted); opacity: 1; } .cal-list .add .cal-who { display: none; } .cal-list .new:focus-within .cal-who, .cal-list .new.has .cal-who { display: flex; }
+.cal-mm { display: grid; grid-template-columns: repeat(7, 1fr); text-align: center; font-variant-numeric: tabular-nums; } .cal-mm > * { height: 44px; line-height: 44px; } .cal-mm .w { height: 26px; line-height: 26px; font-size: 12.5px; color: var(--muted); } .cal-mm button { text-align: center; font-size: 15px; } .cal-mm .pa { color: var(--muted); }
+.cal-mm .vis { background: var(--cal-track); } .cal-mm .vis.s, .cal-mm .vis:nth-child(7n + 1) { border-radius: 9px 0 0 9px; } .cal-mm .vis.e, .cal-mm .vis:nth-child(7n) { border-radius: 0 9px 9px 0; } .cal-mm .vis.s.e { border-radius: 9px; } .cal-mm .td span { display: inline-block; min-width: 34px; height: 34px; line-height: 34px; border-radius: 9px; background: var(--text); color: var(--bg); font-weight: 600; }
+.cal-rail { display: none; }
+/* A message stands over the day names, on a wide window in the free part of the top line: it never covers an hour. A tap closes it. */
+.cal-toast { position: absolute; z-index: 10; left: 50%; top: calc(var(--bar) + 1px); transform: translateX(-50%); display: flex; align-items: center; gap: 4px; width: max-content; max-width: calc(100% - 16px); min-height: 44px; padding: 0 16px; border-radius: 12px; background: light-dark(#26292e, #e8eaed); color: light-dark(#fff, #1b1d20); box-shadow: var(--shadow-float); font-size: 14px; } .cal-toast button { height: 44px; padding: 0 0 0 12px; color: light-dark(#8ab4f8, #155ec4); font-weight: 600; white-space: nowrap; }
+.cal-panel, .cal-slip, .cal-write, .cal-toast { animation: cal-in .14s ease-out; } @keyframes cal-in { from { opacity: 0; translate: 0 -6px; } }
+
+/* === 7. Computer === */
+@container cal (width >= 640px) {
+  .cal-page, .cal-page[data-view="7"] { --n: 7; --axis: 66px; --head: 54px; --bar: 66px; --gap: 7px; --foot: 22px; }
+  .cal-bar { padding: 0 28px 0 30px; } .cal-seg { display: none; } .cal-step { display: flex; } .cal-month h1 { font-size: 30px; } .cal-month h1 span { display: inline; }
+  .cal-hours { font-size: 12px; } .cal-hours span { right: 10px; } .cal-head b { font-size: 16px; line-height: 21px; } .cal-head .dt { font-size: 13px; } .cal-head .er { top: 30px; right: 2px; }
+  .cal-b .in { padding: 5px 8px; font-size: 13.5px; line-height: 17px; } .cal-b .t { font-size: 12px; }
+  @container cal-b (height >= 52px) { .cal-b .x { max-height: round(down, 100cqh - 26px, 17px); } }
+  @container cal-b (height < 40px) { .cal-b .in { padding: 1.5px 8px 0; line-height: 15.5px; } } @container cal-b (height < 34px) { .cal-b .in { padding: .5px 8px 0; font-size: 12.5px; line-height: 13.5px; } } @container cal-b (height < 26.5px) { .cal-b .in { padding: calc(50cqh - 8.5px) 8px 0; line-height: 16px; } }
+  @container cal-b (width < 84px) { .cal-b .in { padding: 4px 5px; font-size: 12px; line-height: 14px; } .cal-b .t { font-size: 11.5px; } .cal-b .x { max-height: round(down, 100cqh - 31px, 14px); } } @container cal-b (width < 84px) and (height < 28px) { .cal-b .in { padding: 0 5px; } .cal-b .t { font-size: 10.5px; } }
+  .cal-write { inset: 0 auto auto 0; width: 372px; height: auto; padding: 8px 14px 8px 4px; border-radius: 12px; box-shadow: 0 0 0 1px var(--line), var(--shadow-float); } .cal-toast { top: calc(var(--bar) + 5px); } .cal-panel { left: 24px; right: auto; top: 60px; width: 340px; border-radius: 14px; box-shadow: 0 0 0 1px var(--line), var(--shadow-float); max-height: calc(100% - 72px); }
+}
+@container cal (width >= 1080px) {
+  .cal-toast { top: 11px; }
+  .cal-rail { display: block; flex: none; width: 262px; overflow: auto; padding: 0 28px 12px 22px; } .cal-month svg { display: none; } .cal-month { cursor: default; }
+  .cal-rail .cal-ph { height: 32px; margin-bottom: 4px; } .cal-rail .cal-ph h2 { font-size: 14px; } .cal-rail .cal-ph button { min-width: 30px; height: 30px; } .cal-rail .cal-ph button.txt { padding: 0 4px; font-size: 13px; } .cal-rail .cal-ph .x { display: none; }
+  .cal-rail .er1, .cal-rail .cal-list .new { min-height: 32px; gap: 10px; font-size: 14px; } .cal-rail .bx { width: 15px; height: 15px; border-radius: 4px; } .cal-rail .cal-list .add input { height: 30px; font-size: 14px; } .cal-rail .cal-list .new { flex-wrap: wrap; } .cal-rail .cal-list { margin-bottom: 30px; }
+  .cal-rail .cal-mm { margin: 0 -6px; } .cal-rail .cal-mm > * { height: 29px; line-height: 29px; } .cal-rail .cal-mm button { font-size: 12.5px; } .cal-rail .cal-mm .td span { min-width: 29px; height: 29px; line-height: 29px; border-radius: 8px; }
+}
+@media (hover: hover) { .cal-step button:hover, .cal-mm button:hover, .cal-month:hover { background: var(--cal-track); } .cal-slip button:hover, .cal-ph button:hover, .cal-list .er1:hover .tx { color: var(--text); } .cal-slip .acts .back:hover, .cal-slip .lock button:hover { color: var(--link); text-decoration: underline; } }
+@media (pointer: coarse) { .cal-rail .cal-list .add input { font-size: 16px; } }                 /* smaller, and an iPhone or iPad zooms in on it */
+@media (prefers-reduced-motion: reduce) { .cal *, .cal-grid { animation: none !important; transition: none !important; } }
+
+/* Native dialog chrome. Keep the drawing surface at the size of the visual
+   viewport. During text entry the writing line holds the day heights still. */
+dialog.calendar {
+  position: fixed; inset: var(--app-top, 0px) 0 auto; margin: 0;
+  width: 100%; max-width: none; height: 100vh; height: var(--app-h, 100dvh); max-height: none;
+  box-sizing: border-box; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  border: 0; border-radius: 0; overflow: hidden; background: var(--bg); color: var(--text);
+}
+html[data-kb="1"] dialog.calendar { padding-bottom: 0; }
+dialog.calendar::backdrop { background: var(--bg); }
+/* Until the entries are here nothing looks free. */
+.cal-body[inert] .cal-lane { background: none; }
+.cal-grow { display: flex; justify-content: flex-end; align-items: center; }
+.cal-grow button, .cal-exit { display: grid; place-items: center; color: var(--muted); width: 44px; height: 44px; border-radius: var(--r-ctl); }
+.cal-exit { flex: none; margin: 0 -8px 0 -5px; }
+.cal-grow button:hover, .cal-exit:hover { background: var(--hover); color: var(--text); }
+.cal-b .by .avatar { width: 100%; height: 100%; min-width: 0; font-size: inherit; border-radius: 50%; overflow: hidden; }
+.cal-b .by .avatar img { width: 100%; height: 100%; object-fit: cover; }
+.cal-b .by { pointer-events: none; }
+.cal-slip { max-height: calc(100% - 16px); overflow-y: auto; overflow-wrap: anywhere; }
+.cal-toast span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cal-toast:has([data-cal=latest]) { top: auto; bottom: 12px; }
+.cal-panel .cal-prefs { height: 44px; display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--link); }
+.cal-zone { color: var(--muted); font-size: 12px; padding: 0 14px 4px; }
+.cal-write:has(.cal-zone) { height: auto; }
+.cal-write[aria-busy=true] { pointer-events: none; }
+.cal-write[aria-busy=true] .cal-save, dialog.calendar[aria-busy=true] .cal-slip .acts { opacity: .4; transition: opacity .1s .2s; }      /* only when it takes a moment */
+.cal-save { position: relative; } .cal-save::after { content: ''; position: absolute; inset: -5px 0; }
+@container cal (width < 640px) {
+  .cal-grow { margin-inline: -5px; }
+  .cal-grow .cal-prefs { display: none; }
+  .cal-month { min-width: 0; }
+  .cal-month h1 { overflow: hidden; text-overflow: ellipsis; }
+  .cal-step, .cal-new, .cal-seg, .cal-grow { flex-shrink: 0; }
+  .cal-write ~ .cal-toast { top: auto; bottom: 12px; }
+}
+@container cal (width < 370px) {
+  .cal-grow { margin-inline: 0; }
+  .cal-bar { gap: 5px; padding-left: 10px; }
+  .cal-seg button { padding: 0 7px; }
+  .cal-month h1 { font-size: 21px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cal-panel, .cal-slip, .cal-write, .cal-toast, .cal-grid { animation: none; transition: none; }
+}

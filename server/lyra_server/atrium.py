@@ -114,6 +114,7 @@ _BIDI_CHARS = frozenset({
 })
 
 _OP_ALLOWED_KEYS = {
+  'native': frozenset({'op', 'id', 'pinned', 'header', 'mobile'}),
   'pin': frozenset({'op', 'widget_message_id', 'label', 'icon_ref', 'folder_id', 'before'}),
   'unpin': frozenset({'op', 'item_id'}),
   'move': frozenset({'op', 'target', 'folder_id', 'before'}),
@@ -564,9 +565,17 @@ class AtriumMixin:
     row = c.execute('SELECT COUNT(*) FROM atrium_remote_items').fetchone()
     return int(row[0]) if row else 0
 
+  @staticmethod
+  def _atrium_calendar(c):
+    # Native items carry only Owner display preferences. Calendar data never enters
+    # widget storage, the Atrium audit or an idempotent response.
+    row = c.execute("SELECT value FROM meta WHERE key='atrium_native_calendar'").fetchone()
+    return loads(row[0]) if row else None
+
   def _atrium_total_item_count(self, c):
-    """Everything that needs the Atrium code on the board: pins, remote pins and header bar lines."""
-    return self._atrium_item_count(c) + self._atrium_remote_item_count(c) + self._atrium_bar_count(c)
+    """Everything that needs the Atrium code on the board, counting each native item once."""
+    return (self._atrium_item_count(c) + self._atrium_remote_item_count(c)
+            + self._atrium_bar_count(c) + int(self._atrium_calendar(c) is not None))
 
   def atrium_summary(self, c):
     """Owner-only (atrium_rev, atrium_count) for core.py:board() including remote items and header bar lines."""
@@ -813,6 +822,9 @@ class AtriumMixin:
     }
     if include_remote:
       out['remote_items'] = remote_items_out
+      calendar = AtriumMixin._atrium_calendar(c)
+      if calendar:
+        out['native_items'] = [calendar]
     return out
 
   @staticmethod
@@ -1818,6 +1830,8 @@ class AtriumMixin:
       # Owner-only gate runs BEFORE unicode hashing, idempotency replay, rate limit, stale_rev, or target lookup.
       if _ops_touch_remote(ops) and actor_role != 'owner':
         raise ApiError(403, 'owner_only', 'only the Owner may manage remote Atrium items')
+      if actor_role != 'owner' and any(op['op'] == 'native' for op in ops):
+        raise ApiError(403, 'owner_only', 'only the Owner may manage native Atrium items')
 
       try:
         canonical_ops = json.dumps(ops, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
@@ -1869,7 +1883,23 @@ class AtriumMixin:
         if bad_keys:
           raise ApiError(422, 'bad_atrium_op', f'unexpected key(s) for {op_name}: {", ".join(sorted(bad_keys))}')
 
-        if op_name == 'folder_create':
+        if op_name == 'native':
+          flags = ('pinned', 'header', 'mobile')
+          if raw_op.get('id') != 'calendar' or any(type(raw_op.get(k)) is not bool for k in flags):
+            raise ApiError(422, 'bad_atrium_op', 'calendar requires pinned, header and mobile booleans')
+          if raw_op['mobile'] and not raw_op['header']:
+            raise ApiError(422, 'bad_atrium_op', 'mobile requires the header bar')
+          before = self._atrium_calendar(c)
+          after = None
+          if raw_op['pinned'] or raw_op['header']:
+            after = {'kind': 'native', 'id': 'calendar', **{k: raw_op[k] for k in flags}}
+            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('atrium_native_calendar', ?)", (dumps(after),))
+          else:
+            c.execute("DELETE FROM meta WHERE key='atrium_native_calendar'")
+          # Target zero is reserved for a native item, never a widget id.
+          pending_audits.append(('native', 'item', 0, None, before, after))
+
+        elif op_name == 'folder_create':
           touched_local = True
           if actor_role not in ('owner', 'consul'):
             raise ApiError(403, 'atrium_forbidden', 'only Owner or Consul may create folders')

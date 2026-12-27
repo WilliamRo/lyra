@@ -1376,6 +1376,28 @@ class Client:
     path = f'/api/v1/atrium/icons/{icon_id}' + ('?force=1' if force else '')
     return self.request('DELETE', path, retries=0)
 
+  # --- Shared calendar -----------------------------------------------------
+
+  def calendar_list(self, *, start=None, end=None, tz=None, free_busy=False):
+    params = {'from': start, 'to': end, 'tz': tz}
+    query = urlencode({k: v for k, v in params.items() if v is not None})
+    path = '/api/v1/calendar' + ('/free-busy' if free_busy else '')
+    return self.request('GET', path + ('?' + query if query else ''))
+
+  def calendar_get(self, entry_id, *, history=False):
+    eid = _require_int64(entry_id, 'entry_id')
+    return self.request('GET', f'/api/v1/calendar/entries/{eid}' + ('/history' if history else ''))
+
+  def calendar_conflicts(self, payload):
+    return self.request('POST', '/api/v1/calendar/conflicts', payload, retries=0)
+
+  def calendar_create(self, payload):
+    return self.request('POST', '/api/v1/calendar/entries', payload, retries=0)
+
+  def calendar_update(self, entry_id, payload):
+    eid = _require_int64(entry_id, 'entry_id')
+    return self.request('PATCH', f'/api/v1/calendar/entries/{eid}', payload, retries=0)
+
   # --- Durable agent wakeups (v70+) ----------------------------------------
 
   def wakeup_schedule_set(self, payload):

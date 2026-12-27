@@ -30,7 +30,7 @@ MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avata
 SCANNED = MODULES + ['alert-dialog.js', 'favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js', 'scroll-spy.js',
                      'projects-ui.js', 'avatar-editor.js', 'signin-prompt.js', 'quick-switcher.js', 'widgets.js',
                      'widget-hdf5.js', 'widget-hdf5-worker.js',
-                     'chat-menus.js', 'message-details.js', 'agent-details.js', 'editor-shell.js', 'wakeups-modal.js',
+                     'chat-menus.js', 'message-details.js', 'agent-details.js', 'editor-shell.js', 'wakeups-modal.js', 'calendar.js',
                      'touch-selection.js', 'ref-tips.js', 'notifications.js', 'thread-search.js', 'chat-tabs-drag.js', 'dm-notice.js',
                      'lazy-hosts.js', 'logo-fullscreen.js', 'thread-nav.js', 'composer-extras.js', 'message-actions.js']
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
@@ -248,6 +248,7 @@ class StaticHygieneTests(unittest.TestCase):
                      '/static/chat-menus.js', '/static/message-details.js', '/static/message-details.css',
                      '/static/agent-details.js', '/static/agent-details.css', '/static/editor-shell.js', '/static/board-extra.js', '/static/select.js',
                      '/static/wakeups-modal.js', '/static/wakeups-modal.css',
+                     '/static/calendar.js', '/static/calendar.css',
                      '/static/touch-selection.js', '/static/ref-tips.js', '/static/notifications.js',
                      '/static/thread-search.js', '/static/thread-search.css',
                      '/static/chat-tabs-drag.js', '/static/dm-notice.js', '/static/dm-notice.css',
